@@ -246,6 +246,7 @@ void ClusterLightLists::Reset()
     collectStatsResets = false;
     statsClearHistory = false;
     warnedAboutFullList = false;
+    ResetLightGrid();
 }
 
 thread_local ClusterLightLists::TopUpSlice *ClusterLightLists::activeSliceTls = nullptr;
@@ -268,6 +269,7 @@ void ClusterLightLists::BeginSources(const WorldLights &worldLightsRef,
     topUpCount = 0;
     topUpAllClusters = false;
     topUpStartMs = 0.0;
+    BeginLightGrid(uploadInfo);
 
     // The flags and the pass timings describe this frame alone: what is left of them on a frame
     // that composed nothing is exactly zero.
@@ -676,6 +678,8 @@ void ClusterLightLists::FinishSources()
                                                           uint32_t(statsResets.size()), statsClearHistory);
         stats.publicationMask = pendingLightManager->GetLastPublicationMask();
     }
+
+    UpdateLightGrid();
 
     stats.publishMs = float(NowMs() - tPublish);
     stats.totalMs = float(NowMs() - pipelineStartMs);
@@ -3103,6 +3107,137 @@ void ClusterLightLists::GetClusterTail(uint32_t cluster, uint64_t *pUniqueIds, f
         if (pAlias != nullptr)
             pAlias[i] = tailAlias[index];
     }
+}
+
+void ClusterLightLists::ResetLightGrid()
+{
+    lightGrid.Reset();
+    gridStats = {};
+    gridOracleDirty = false;
+    gridAllowed = false;
+    gridSources.clear();
+    for (int i = 0; i < 3; i++)
+    {
+        gridViewOrigin[i] = 0.0f;
+    }
+}
+
+void ClusterLightLists::BeginLightGrid(const QrClusterLightSourcesUploadInfo &uploadInfo)
+{
+    gridAllowed = uploadInfo.allowGrid != 0;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        gridViewOrigin[axis] = uploadInfo.viewOrigin.data[axis];
+    }
+}
+
+void ClusterLightLists::UpdateLightGrid()
+{
+    if (!gridAllowed)
+    {
+        ResetLightGrid();
+        return;
+    }
+
+    gridSources.clear();
+    gridSources.reserve(sources.size());
+    for (const Source &source : sources)
+    {
+        if (!source.tombstone)
+        {
+            gridSources.push_back({ source.uid, { source.origin[0], source.origin[1], source.origin[2] },
+                                    source.reach, source.radius, source.power });
+        }
+    }
+
+    gridStats = {};
+    gridStats.enabled = 1;
+    gridStats.cells = LightGrid::kCells;
+    gridStats.cascades = LightGrid::kCascades;
+    gridStats.sources = uint32_t(gridSources.size());
+
+    float snapOrigin[3] = {};
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const double value = std::isfinite(gridViewOrigin[axis]) ? double(gridViewOrigin[axis]) : 0.0;
+        snapOrigin[axis] = float(std::floor(value / double(LightGrid::kSnap)) * double(LightGrid::kSnap));
+    }
+
+    for (uint32_t cascade = 0; cascade < LightGrid::kCascades; cascade++)
+    {
+        const float cell = LightGrid::kBaseCell * float(1u << cascade);
+        const float bounds = cell * float(LightGrid::kDim);
+        gridStats.cellSize[cascade] = cell;
+        for (int axis = 0; axis < 3; axis++)
+        {
+            gridStats.origin[cascade].data[axis] = snapOrigin[axis] - bounds * 0.5f;
+        }
+    }
+
+    gridOracleDirty = true;
+
+    if (pendingLightManager != nullptr)
+    {
+        std::vector<uint64_t> overrideUids;
+        std::vector<float>    overrideReaches;
+        overrideUids.reserve(sources.size());
+        overrideReaches.reserve(sources.size());
+
+        for (const Source &source : sources)
+        {
+            if (!source.tombstone && source.reach > 0.0f)
+            {
+                overrideUids.push_back(source.uid);
+                overrideReaches.push_back(source.reach);
+            }
+        }
+
+        pendingLightManager->SetGridReachOverrides(overrideUids.data(), overrideReaches.data(),
+                                                   uint32_t(overrideUids.size()));
+    }
+}
+
+void ClusterLightLists::EnsureLightGridOracle() const
+{
+    if (!gridOracleDirty)
+    {
+        return;
+    }
+
+    gridOracleDirty = false;
+    if (!gridAllowed || gridSources.empty())
+    {
+        lightGrid.Reset();
+        return;
+    }
+
+    lightGrid.Build(gridSources.data(), uint32_t(gridSources.size()), gridViewOrigin);
+    gridStats = lightGrid.GetStats();
+}
+
+void ClusterLightLists::GetLightGridStats(QrLightGridStats *pStats) const
+{
+    if (pStats == nullptr)
+    {
+        return;
+    }
+
+    EnsureLightGridOracle();
+    *pStats = gridStats;
+}
+
+void ClusterLightLists::GetLightGridList(uint32_t cell, uint64_t *pUniqueIds, uint32_t maxCount,
+                                         uint32_t *pCount) const
+{
+    EnsureLightGridOracle();
+    lightGrid.GetCellList(cell, pUniqueIds, maxCount, pCount);
+}
+
+void ClusterLightLists::GetLightGridTail(uint32_t cell, QrLightGridTailEntry *pEntries, float *pBeta,
+                                         uint32_t maxCount, uint32_t *pCount) const
+{
+    EnsureLightGridOracle();
+    lightGrid.GetCellTail(cell, pEntries, pBeta, maxCount, pCount);
 }
 
 void ClusterLightLists::ValidateComposition(UserPrint *pUserPrint) const

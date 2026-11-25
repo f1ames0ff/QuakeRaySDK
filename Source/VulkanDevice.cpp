@@ -741,6 +741,77 @@ static void FillUniformTonemappingAndSky(ShGlobalUniform *gu,
     }
 }
 
+void FillIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIlluminationParams *illum)
+{
+    if (illum != nullptr && illum->idTech8Configured != QR_FALSE)
+    {
+        const uint32_t localVolumeCount = std::min<uint32_t>(illum->lightVolumeLocalCount, QR_LIGHT_VOLUME_MAX_LOCAL);
+        gu->lightVolumeParams[0] = 0.0f; // Wait until PR 2 enables GPU LightVolume pass
+        gu->lightVolumeParams[1] = std::clamp(illum->lightVolumeWeight, 0.0f, 1.0f);
+        gu->lightVolumeParams[2] = float(std::clamp(illum->lightVolumeRays, 16u, 64u));
+        gu->lightVolumeParams[3] = float(localVolumeCount);
+
+        gu->radianceCacheParams[0] = 0.0f; // Wait until PR 2 enables GPU RadianceCache
+        gu->radianceCacheParams[1] = std::max(illum->radianceCacheCellSize, 0.01f);
+        gu->radianceCacheParams[2] = std::max(illum->radianceCacheLodDistance, 1.0f);
+        gu->radianceCacheParams[3] = std::max(illum->radianceCacheAge, 0.0f);
+
+        for (uint32_t i = 0; i < 4; i++)
+        {
+            gu->radianceSplitParams[i] = 0u;
+            gu->giReservoirParams[i] = 0u;
+        }
+        gu->transparencyFroxelParams[0] = 0u;
+        gu->transparencyFroxelParams[1] = illum->transparencyFroxelQuality == 0u ? 32u :
+                                          (illum->transparencyFroxelQuality == 2u ? 128u : 64u);
+        gu->transparencyFroxelParams[2] = illum->transparencyFroxelQuality == 0u ? 16u :
+                                          (illum->transparencyFroxelQuality == 2u ? 64u : 32u);
+        gu->transparencyFroxelParams[3] = gu->transparencyFroxelParams[1];
+        gu->transparencyFroxelBlendParams[0] = std::clamp(illum->transparencyFroxelBlend, 0.0f, 1.0f);
+
+        for (uint32_t i = 0; i < 8; i++)
+        {
+            float *dst = &gu->lightVolumeLocalParams[i * 4];
+            if (i < localVolumeCount)
+            {
+                const QrLightVolumeLocal &src = illum->lightVolumeLocal[i];
+                dst[0] = src.origin.data[0];
+                dst[1] = src.origin.data[1];
+                dst[2] = src.origin.data[2];
+                dst[3] = std::max(src.bounds, 0.0f);
+            }
+            else
+            {
+                dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    gu->lightVolumeParams[0] = 0.0f;
+    gu->lightVolumeParams[1] = 0.25f;
+    gu->lightVolumeParams[2] = 16.0f;
+    gu->lightVolumeParams[3] = 0.0f;
+    gu->radianceCacheParams[0] = 0.0f;
+    gu->radianceCacheParams[1] = 0.25f;
+    gu->radianceCacheParams[2] = 25.6f;
+    gu->radianceCacheParams[3] = 30.0f;
+    for (uint32_t i = 0; i < 4; i++)
+    {
+        gu->radianceSplitParams[i] = 0u;
+        gu->giReservoirParams[i] = 0u;
+        gu->transparencyFroxelBlendParams[i] = i == 0 ? 1.0f : 0.0f;
+    }
+    gu->transparencyFroxelParams[0] = 0u;
+    gu->transparencyFroxelParams[1] = 64u;
+    gu->transparencyFroxelParams[2] = 32u;
+    gu->transparencyFroxelParams[3] = 64u;
+    for (uint32_t i = 0; i < 8 * 4; i++)
+    {
+        gu->lightVolumeLocalParams[i] = 0.0f;
+    }
+}
+
 void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const
 {
     const float IdentityMat4x4[16] =
@@ -939,7 +1010,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->q2LightStatsMode           = 1u;
         gu->reflRefrEarlyOut           = 1u;
         gu->neeLightSamples            = 1u;
-        gu->restirParams[0]            = 0u;
+        gu->restirParams[0]            = 1u;
         gu->restirParams[1]            = 8u;
         gu->restirParams[2]            = 0u;
         const bool externalUpscaler    = (nvrhiFrameSkeleton != nullptr)
@@ -952,6 +1023,8 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->sunBounce[0]               = 50.0f;
         gu->sunBounce[1]               = 1.0f;
     }
+
+    FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams);
 
     if( drawInfo.pBloomParams != nullptr )
     {
@@ -1879,6 +1952,7 @@ void VulkanDevice::DrawFrame(const QrDrawFrameInfo *drawInfo)
         {
             CpuProfileScope fillUniform(cpuProfiler, QR_CPU_PASS_PREPARE);
             FillUniform(uniform->GetData(), *drawInfo);
+            PrepareLightGridForFrame(*drawInfo, frameIndex);
         }
 
         {
@@ -3042,6 +3116,7 @@ void VulkanDevice::BeginClusterLightSources(const QrClusterLightSourcesUploadInf
     if (!spatialFrame.IsIdentity())
     {
         converted.topUpReach = spatialFrame.Length(pInfo->topUpReach);
+        converted.viewOrigin = spatialFrame.Point(pInfo->viewOrigin);
 
         if (pInfo->pLights != nullptr)
         {
@@ -3107,6 +3182,41 @@ void VulkanDevice::GetClusterLightTail(uint32_t cluster, uint64_t *pLightUniqueI
                                        uint32_t *pCount)
 {
     clusterLightLists->GetClusterTail(cluster, pLightUniqueIds, pProb, pMarginal, pAlias, pBeta, maxCount, pCount);
+}
+
+void VulkanDevice::PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex)
+{
+    if (scene == nullptr || scene->GetLightManager() == nullptr || uniform == nullptr)
+    {
+        return;
+    }
+
+    const QrDrawFrameIlluminationParams *illum = drawInfo.pIlluminationParams;
+    const bool gridEnabled =
+        (illum == nullptr || illum->idTech8Configured == QR_FALSE) ? true : (illum->lightGridEnabled != 0);
+    const ShGlobalUniform *gu = uniform->GetData();
+    scene->GetLightManager()->FinalizeLightGrid(frameIndex, gridEnabled, gu->cameraPosition, gu->frameId);
+}
+
+void VulkanDevice::GetLightGridStats(QrLightGridStats *pStats)
+{
+    if (pStats == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    scene->GetLightManager()->GetLightGridStats(pStats);
+}
+
+void VulkanDevice::GetLightGridList(uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount, uint32_t *pCount)
+{
+    scene->GetLightManager()->GetLightGridList(cell, pLightUniqueIds, maxCount, pCount);
+}
+
+void VulkanDevice::GetLightGridTail(uint32_t cell, QrLightGridTailEntry *pEntries, float *pBeta,
+                                    uint32_t maxCount, uint32_t *pCount)
+{
+    scene->GetLightManager()->GetLightGridTail(cell, pEntries, pBeta, maxCount, pCount);
 }
 
 void VulkanDevice::UploadWorldLights(const QrWorldLightsUploadInfo *pInfo)

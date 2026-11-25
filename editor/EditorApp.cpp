@@ -11966,6 +11966,17 @@ bool ApplyTypedGlobalText(const std::string &name, float value, int32_t integer,
     return true;
 }
 
+bool ApplyIdTech8GlobalText(const std::string &name, float value, EditorRenderSettings &settings)
+{
+    if (name == "rt_light_grid")
+    {
+        settings.lightGrid = value != 0.0f;
+        return true;
+    }
+
+    return false;
+}
+
 // One `name "value"` line of the game's config.cfg, which archives every cvar the Global tab
 // drives. The sky block owns its 25 keys and the rest are plain globals, so a name either lands
 // in the block's reader or in one of the fields beside it. Returns whether the line was one the
@@ -11994,7 +12005,8 @@ bool ApplyGlobalText(const std::string &name, const std::string &text, EditorRen
     const int32_t integer = int32_t(value);
 
     if (ApplyFloatTableGlobalText(name, value, settings) ||
-        ApplyTypedGlobalText(name, value, integer, settings))
+        ApplyTypedGlobalText(name, value, integer, settings) ||
+        ApplyIdTech8GlobalText(name, value, settings))
     {
         return true;
     }

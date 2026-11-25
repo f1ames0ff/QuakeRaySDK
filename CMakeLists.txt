@@ -130,6 +130,10 @@ set(renderer_SOURCES
     Source/RHI/RhiTextureSource.cpp
     Source/RHI/RhiTextureTable.cpp
     Source/RHI/RhiUiPass.cpp
+    Source/LightGrid.cpp
+    Source/LightVolume.cpp
+    Source/RadianceCache.cpp
+    Source/TransparencyFroxelVolume.cpp
     Source/WorldLights.cpp
 )
 
@@ -319,6 +323,44 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_worldlights_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
     add_test(NAME qray_worldlights_tests COMMAND qray_worldlights_tests)
     set_tests_properties(qray_worldlights_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_light_grid_tests Tests/LightGridTests.cpp Source/LightGrid.cpp)
+    target_compile_features(qray_light_grid_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_light_grid_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_light_grid_tests PRIVATE Include Source)
+    add_test(NAME qray_light_grid_tests COMMAND qray_light_grid_tests)
+    set_tests_properties(qray_light_grid_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_restir_reservoir_tests Tests/RestirReservoirTests.cpp)
+    target_compile_features(qray_restir_reservoir_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_restir_reservoir_tests PRIVATE Include Source)
+    add_test(NAME qray_restir_reservoir_tests COMMAND qray_restir_reservoir_tests)
+    set_tests_properties(qray_restir_reservoir_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_light_volume_tests Tests/LightVolumeTests.cpp Source/LightVolume.cpp)
+    target_compile_features(qray_light_volume_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_light_volume_tests PRIVATE Include Source)
+    add_test(NAME qray_light_volume_tests COMMAND qray_light_volume_tests)
+    set_tests_properties(qray_light_volume_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_radiance_cache_tests Tests/RadianceCacheTests.cpp Source/RadianceCache.cpp)
+    target_compile_features(qray_radiance_cache_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_radiance_cache_tests PRIVATE Include Source)
+    add_test(NAME qray_radiance_cache_tests COMMAND qray_radiance_cache_tests)
+    set_tests_properties(qray_radiance_cache_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_restir_gi_reservoir_tests Tests/RestirGiReservoirTests.cpp)
+    target_compile_features(qray_restir_gi_reservoir_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_restir_gi_reservoir_tests PRIVATE Include Source)
+    add_test(NAME qray_restir_gi_reservoir_tests COMMAND qray_restir_gi_reservoir_tests)
+    set_tests_properties(qray_restir_gi_reservoir_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_transparency_froxel_tests Tests/TransparencyFroxelTests.cpp
+        Source/TransparencyFroxelVolume.cpp)
+    target_compile_features(qray_transparency_froxel_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_transparency_froxel_tests PRIVATE Include Source)
+    add_test(NAME qray_transparency_froxel_tests COMMAND qray_transparency_froxel_tests)
+    set_tests_properties(qray_transparency_froxel_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_spatial_twin_gpu Tests/SpatialTwinGpu.cpp)
     target_compile_features(qray_spatial_twin_gpu PRIVATE cxx_std_20)

@@ -42,6 +42,25 @@ void MetersRelativePower(QrFloat3D &power)
     }
 }
 
+void MetersIlluminationParams(QrDrawFrameIlluminationParams &illumination)
+{
+    illumination.cellWorldSize = EditorMetersLength(illumination.cellWorldSize);
+    illumination.sunBounceRange = EditorMetersLength(illumination.sunBounceRange);
+    illumination.radianceCacheCellSize = EditorMetersLength(illumination.radianceCacheCellSize);
+    illumination.radianceCacheLodDistance = EditorMetersLength(illumination.radianceCacheLodDistance);
+
+    const uint32_t localCount =
+        illumination.lightVolumeLocalCount < QR_LIGHT_VOLUME_MAX_LOCAL
+            ? illumination.lightVolumeLocalCount
+            : QR_LIGHT_VOLUME_MAX_LOCAL;
+
+    for (uint32_t i = 0; i < localCount; i++)
+    {
+        EditorMetersPoint(illumination.lightVolumeLocal[i].origin);
+        illumination.lightVolumeLocal[i].bounds = EditorMetersLength(illumination.lightVolumeLocal[i].bounds);
+    }
+}
+
 } // namespace
 
 float EditorMetersLength(float units)
@@ -172,8 +191,7 @@ QrResult EditorDrawFrame(QrInstance instance, const QrDrawFrameInfo *drawInfo)
     if (drawInfo->pIlluminationParams != nullptr)
     {
         illumination = *drawInfo->pIlluminationParams;
-        illumination.cellWorldSize = EditorMetersLength(illumination.cellWorldSize);
-        illumination.sunBounceRange = EditorMetersLength(illumination.sunBounceRange);
+        MetersIlluminationParams(illumination);
         converted.pIlluminationParams = &illumination;
     }
 

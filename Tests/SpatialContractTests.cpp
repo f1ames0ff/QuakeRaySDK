@@ -89,6 +89,34 @@ QrSpatialConvention MakeConvention(QrAxis x, QrAxis y, QrAxis z)
     };
 }
 
+bool TestIlluminationSpatialContracts(const qray::SpatialFrame &upY)
+{
+    QrDrawFrameInfo frameInfo = {};
+    QrDrawFrameIlluminationParams illum = {};
+    illum.idTech8Configured = QR_TRUE;
+    illum.lightGridEnabled = 1u;
+    illum.cellWorldSize = 4.0f;
+    illum.sunBounceRange = 16.0f;
+    illum.radianceCacheCellSize = 2.0f;
+    illum.radianceCacheLodDistance = 20.0f;
+    illum.lightVolumeLocalCount = 1u;
+    illum.lightVolumeLocal[0].origin = { { 10.0f, 20.0f, 30.0f } };
+    illum.lightVolumeLocal[0].bounds = 8.0f;
+    frameInfo.pIlluminationParams = &illum;
+
+    qray::SpatialFrameDrawStorage convertedFrame = {};
+    qray::ConvertDrawFrame(upY, frameInfo, convertedFrame);
+    return Check(NearlyEqual(convertedFrame.illumination.radianceCacheCellSize, 2.0f) &&
+                 NearlyEqual(convertedFrame.illumination.radianceCacheLodDistance, 20.0f) &&
+                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].bounds, 8.0f) &&
+                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].origin.data[0], 10.0f) &&
+                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].origin.data[1], -30.0f) &&
+                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].origin.data[2], 20.0f) &&
+                 convertedFrame.illumination.idTech8Configured == QR_TRUE &&
+                 convertedFrame.illumination.lightGridEnabled == 1u,
+                 "illumination radiance cache and local volume bounds did not convert spatially");
+}
+
 bool TestGeometrySpatialContracts(const qray::SpatialFrame &upY, const QrTransform &transform)
 {
     QrGeometryUploadInfo glassGeometry = {};
@@ -135,8 +163,13 @@ bool TestGeometrySpatialContracts(const qray::SpatialFrame &upY, const QrTransfo
 
     sssGeometry.flags = 0;
     sssGeometry.subsurfaceRadius = -3.0f;
-    return Check(NearlyEqual(upY.Geometry(sssGeometry).subsurfaceRadius, -3.0f),
-                 "subsurface radius changed without subsurface flag");
+    if (!Check(NearlyEqual(upY.Geometry(sssGeometry).subsurfaceRadius, -3.0f),
+               "subsurface radius changed without subsurface flag"))
+    {
+        return false;
+    }
+
+    return TestIlluminationSpatialContracts(upY);
 }
 
 }

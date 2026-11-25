@@ -1,0 +1,227 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+#include "ShaderCommonHLSL.hlsli"
+
+[[vk::binding(0, 0)]] StructuredBuffer<uint> gridHeader;
+[[vk::binding(1, 0)]] StructuredBuffer<ShLightGridSource> gridSources;
+[[vk::binding(2, 0)]] RWStructuredBuffer<uint> gridOffsets;
+[[vk::binding(3, 0)]] RWStructuredBuffer<uint> gridIds;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> gridCounts;
+[[vk::binding(5, 0)]] RWStructuredBuffer<ShLightGridTail> gridTail;
+
+#define GRID_ID_INVALID 0xFFFFFFFFu
+
+uint q2GridHash(uint v)
+{
+    v ^= v >> 16u;
+    v *= 0x7feb352du;
+    v ^= v >> 15u;
+    v *= 0x846ca68bu;
+    v ^= v >> 16u;
+    return v;
+}
+
+void q2StreamTailCandidate(const uint candIndex, const float candScore, const uint cell,
+                           const uint frameSeed, inout uint tailCount, inout float tailWeightSum,
+                           inout uint tailSelectedIndex, inout float tailSelectedScore)
+{
+    if (!(candScore > 0.0) || candIndex >= uint(LIGHT_INDEX_NONE))
+    {
+        return;
+    }
+
+    tailCount++;
+    tailWeightSum += candScore;
+    const uint h = q2GridHash(cell ^ (tailCount * 0x9e3779b9u) ^ (candIndex * 0x85ebca6bu) ^ frameSeed);
+    const float u = float(h >> 8u) * (1.0 / 16777216.0);
+
+    if (tailSelectedIndex == uint(LIGHT_INDEX_NONE) || u * tailWeightSum < candScore)
+    {
+        tailSelectedIndex = candIndex;
+        tailSelectedScore = candScore;
+    }
+}
+
+[numthreads(64, 1, 1)]
+void main(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    const uint cell = dispatchThreadId.x;
+
+    if (cell < uint(Q2_LIGHT_GRID_HEADER_WORDS))
+    {
+        gridOffsets[cell] = gridHeader[cell];
+    }
+
+    if (cell >= uint(Q2_LIGHT_GRID_CELLS))
+    {
+        return;
+    }
+
+    const uint offsetBase = uint(Q2_LIGHT_GRID_HEADER_WORDS) + cell;
+    const uint base = cell * uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL);
+
+    gridOffsets[offsetBase] = base;
+    if (cell + 1u == uint(Q2_LIGHT_GRID_CELLS))
+    {
+        gridOffsets[offsetBase + 1u] = base + uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL);
+    }
+
+    gridCounts[cell] = 0u;
+
+    ShLightGridTail emptyTail;
+    emptyTail.packedIndexAndBeta = uint(LIGHT_INDEX_NONE);
+    emptyTail.tailInvProb = 0.0;
+    gridTail[cell] = emptyTail;
+
+    if (gridHeader[0] == 0u)
+    {
+        return;
+    }
+
+    const uint sourceCount = min(gridHeader[34], uint(Q2_LIGHT_GRID_SOURCE_CAPACITY));
+    if (sourceCount == 0u)
+    {
+        return;
+    }
+
+    const uint frameSeed = gridHeader[35];
+    const uint cellsPerCascade = uint(Q2_LIGHT_GRID_CELLS) / uint(Q2_LIGHT_GRID_CASCADES);
+    const uint cascade = cell / cellsPerCascade;
+    const uint local = cell % cellsPerCascade;
+    const uint x = local & 15u;
+    const uint y = (local >> 4u) & 15u;
+    const uint z = local >> 8u;
+
+    const float cellSize = asfloat(gridHeader[26u + cascade]);
+    const float3 origin = float3(
+        asfloat(gridHeader[2u + cascade * 3u + 0u]),
+        asfloat(gridHeader[2u + cascade * 3u + 1u]),
+        asfloat(gridHeader[2u + cascade * 3u + 2u]));
+    const float3 center = origin + (float3(x, y, z) + 0.5) * cellSize;
+    const float halfCell = cellSize * 0.5;
+
+    float bestScore[Q2_LIGHT_GRID_MAX_IDS_PER_CELL];
+    uint  bestIndex[Q2_LIGHT_GRID_MAX_IDS_PER_CELL];
+
+    for (uint i = 0u; i < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL); i++)
+    {
+        bestScore[i] = -1.0;
+        bestIndex[i] = GRID_ID_INVALID;
+    }
+
+    uint  tailCount = 0u;
+    float tailWeightSum = 0.0;
+    uint  tailSelectedIndex = uint(LIGHT_INDEX_NONE);
+    float tailSelectedScore = 0.0;
+
+    for (uint sourceIndex = 0u; sourceIndex < sourceCount; sourceIndex++)
+    {
+        const ShLightGridSource source = gridSources[sourceIndex];
+        if (source.lightIndex >= uint(LIGHT_INDEX_NONE))
+        {
+            continue;
+        }
+
+        const float influence = source.originReach.w + source.radius + 0.8;
+        const float3 delta = max(abs(source.originReach.xyz - center) - halfCell, 0.0);
+        const float dist2 = dot(delta, delta);
+        if (dist2 > influence * influence)
+        {
+            continue;
+        }
+
+        const float scale = max(6.25e-4, source.radius * source.radius);
+        const float weight = source.power > 0.0 ? source.power : 1.0;
+        const float score = weight / max(dist2, scale);
+        const uint candId = source.lightIndex & 0xFFFFu;
+
+        if (!(score > bestScore[0]))
+        {
+            q2StreamTailCandidate(candId, score, cell, frameSeed, tailCount, tailWeightSum,
+                                  tailSelectedIndex, tailSelectedScore);
+            continue;
+        }
+
+        if (bestIndex[0] != GRID_ID_INVALID)
+        {
+            q2StreamTailCandidate(bestIndex[0], bestScore[0], cell, frameSeed, tailCount, tailWeightSum,
+                                  tailSelectedIndex, tailSelectedScore);
+        }
+
+        bestScore[0] = score;
+        bestIndex[0] = candId;
+
+        uint root = 0u;
+        for (;;)
+        {
+            uint child = root * 2u + 1u;
+            if (child >= uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL))
+            {
+                break;
+            }
+
+            if (child + 1u < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL) && bestScore[child + 1u] < bestScore[child])
+            {
+                child++;
+            }
+
+            if (bestScore[child] >= bestScore[root])
+            {
+                break;
+            }
+
+            const float swapScore = bestScore[root];
+            const uint swapIndex = bestIndex[root];
+            bestScore[root] = bestScore[child];
+            bestIndex[root] = bestIndex[child];
+            bestScore[child] = swapScore;
+            bestIndex[child] = swapIndex;
+            root = child;
+        }
+    }
+
+    uint  count = 0u;
+    float fastMassSum = 0.0;
+    for (uint i = 0u; i < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL); i++)
+    {
+        if (bestIndex[i] != GRID_ID_INVALID)
+        {
+            gridIds[base + count] = bestIndex[i] & 0xFFFFu;
+            fastMassSum += max(bestScore[i], 0.0);
+            count++;
+        }
+    }
+
+    for (uint i = count; i < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL); i++)
+    {
+        gridIds[base + i] = GRID_ID_INVALID;
+    }
+
+    gridCounts[cell] = count;
+
+    if (tailSelectedIndex < uint(LIGHT_INDEX_NONE) && tailWeightSum > 0.0 && tailSelectedScore > 0.0)
+    {
+        const float rawBeta = tailWeightSum / max(fastMassSum + tailWeightSum, 1e-12);
+        const float beta = clamp(rawBeta, 0.05, 0.50);
+        const uint qBeta = uint(clamp(beta, 0.0, 1.0) * 65535.0 + 0.5) & 0xFFFFu;
+
+        ShLightGridTail tail;
+        tail.packedIndexAndBeta = (tailSelectedIndex & 0xFFFFu) | (qBeta << 16u);
+        tail.tailInvProb = tailWeightSum / tailSelectedScore;
+        gridTail[cell] = tail;
+    }
+}

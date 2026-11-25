@@ -19,12 +19,14 @@
 
 #include "RhiFrameContext.h"
 #include "RhiPipeline.h"
+#include "RhiResources.h"
 #include "RhiTextureSource.h"
 #include "RhiTextureTable.h"
 
 #include "../Framebuffers.h"
 #include "../Generated/ShaderCommonC.h"
 #include "../LightManager.h"
+#include "../RestirReservoir.h"
 
 #include <algorithm>
 #include <cstring>
@@ -117,7 +119,7 @@ struct FramebufferBinding
     bool isUAV;
 };
 
-constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 13;
+constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 18;
 constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_UNFILTERED_DIRECT,      true  }, //  14  framebufUnfilteredDirect
@@ -133,6 +135,11 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_RNG_SEED,            false }, // 245  framebufQ2RngSeed_Sampled
     { FB_IMAGE_INDEX_Q2_CLUSTER,             false }, // 247  framebufQ2Cluster_Sampled
     { FB_IMAGE_INDEX_Q2_SUBSURFACE,          false }, // 267  framebufQ2Subsurface_Sampled
+    { FB_IMAGE_INDEX_MOTION_DLSS,            false }, // 163  framebufMotionDlss_Sampled
+    { FB_IMAGE_INDEX_NORMAL_PREV,            false }, // 136  framebufNormal_Prev_Sampled
+    { FB_IMAGE_INDEX_NORMAL_GEOMETRY_PREV,   false }, // 138  framebufNormalGeometry_Prev_Sampled
+    { FB_IMAGE_INDEX_METALLIC_ROUGHNESS_PREV, false }, // 140 framebufMetallicRoughness_Prev_Sampled
+    { FB_IMAGE_INDEX_SURFACE_POSITION_PREV,  false }, // 152  framebufSurfacePosition_Prev_Sampled
 };
 
 // The engine raw binding of one entry: the UAV array for the storage images, the sampled array for
@@ -196,7 +203,7 @@ struct LightBufferBinding
     uint32_t structStride;
 };
 
-constexpr uint32_t LIGHT_BUFFER_COUNT = 8;
+constexpr uint32_t LIGHT_BUFFER_COUNT = 15;
 constexpr LightBufferBinding LIGHT_BUFFER_BINDINGS[LIGHT_BUFFER_COUNT] =
 {
     {
@@ -248,7 +255,52 @@ constexpr LightBufferBinding LIGHT_BUFFER_BINDINGS[LIGHT_BUFFER_COUNT] =
         uint64_t(sizeof(ShQ2LightTail)) * Q2_LIGHT_LIST_TAIL_CAPACITY,
         static_cast<uint32_t>(sizeof(ShQ2LightTail)),
     },
+    {
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS,
+        false,
+        uint64_t(sizeof(uint32_t)) * (Q2_LIGHT_GRID_HEADER_WORDS + Q2_LIGHT_GRID_CELLS + 1),
+        static_cast<uint32_t>(sizeof(uint32_t)),
+    },
+    {
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS,
+        false,
+        uint64_t(sizeof(uint32_t)) * Q2_LIGHT_GRID_CELLS * Q2_LIGHT_GRID_MAX_IDS_PER_CELL,
+        static_cast<uint32_t>(sizeof(uint32_t)),
+    },
+    {
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_HEADER,
+        false,
+        uint64_t(sizeof(uint32_t)) * Q2_LIGHT_GRID_HEADER_WORDS,
+        static_cast<uint32_t>(sizeof(uint32_t)),
+    },
+    {
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_SOURCES,
+        false,
+        uint64_t(sizeof(ShLightGridSource)) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
+        static_cast<uint32_t>(sizeof(ShLightGridSource)),
+    },
+    {
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS,
+        false,
+        uint64_t(sizeof(uint32_t)) * Q2_LIGHT_GRID_CELLS,
+        static_cast<uint32_t>(sizeof(uint32_t)),
+    },
+    {
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_TAIL,
+        false,
+        uint64_t(sizeof(ShLightGridTail)) * Q2_LIGHT_GRID_CELLS,
+        static_cast<uint32_t>(sizeof(ShLightGridTail)),
+    },
+    {
+        BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR,
+        false,
+        uint64_t(sizeof(uint32_t)) * LightManager::LIGHT_ARRAY_ENTRY_COUNT,
+        static_cast<uint32_t>(sizeof(uint32_t)),
+    },
 };
+
+static_assert(sizeof(RestirReservoir) == 16,
+              "the shader's ShRestirReservoir is four 4-byte fields (Shaders/Restir.hlsli)");
 
 // The statistics buffer of the table above: the only item the light-statistics fill touches, and
 // the only one whose automatic barrier state the pass drives by hand.
@@ -265,7 +317,7 @@ static_assert(sizeof(ShLightEncoded) == 160,
 // copies into: the light-array prefix (binding 0), the list offsets (4), the list words (5), the
 // sky visibility (8), the DTAL group members (9) and the two overflow tail buffers (10, 11). The
 // statistics buffer (6) has no copy. The order is `FrameCopies`'s.
-constexpr uint32_t LIGHT_COPY_COUNT = 7;
+constexpr uint32_t LIGHT_COPY_COUNT = 10;
 constexpr uint32_t LIGHT_COPY_BUFFER_INDICES[LIGHT_COPY_COUNT] =
 {
     0, // lights
@@ -275,6 +327,9 @@ constexpr uint32_t LIGHT_COPY_BUFFER_INDICES[LIGHT_COPY_COUNT] =
     5, // dtalMembers
     6, // tailOffsets
     7, // tailEntries
+    10, // gridHeader
+    11, // gridSources
+    14, // prevToCur
 };
 
 const char *const LIGHT_BUFFER_DEBUG_NAMES[LIGHT_BUFFER_COUNT] =
@@ -287,6 +342,13 @@ const char *const LIGHT_BUFFER_DEBUG_NAMES[LIGHT_BUFFER_COUNT] =
     "dtal group members",
     "q2 light list tail offsets",
     "q2 light list tail entries",
+    "q2 light grid offsets",
+    "q2 light grid ids",
+    "q2 light grid header",
+    "q2 light grid sources",
+    "q2 light grid counts",
+    "q2 light grid tail",
+    "light index prev to cur",
 };
 
 // The descriptor of a native wrap of an engine device-local buffer that a shader reads as a
@@ -311,7 +373,11 @@ nvrhi::BufferDesc MakeLightBufferDesc(const LightBufferBinding &binding, std::st
     nvrhi::BufferDesc desc;
     desc.byteSize = binding.byteSize;
     desc.structStride = binding.structStride;
-    desc.canHaveUAVs = binding.isUAV;
+    desc.canHaveUAVs = binding.isUAV ||
+                       binding.binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS ||
+                       binding.binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS ||
+                       binding.binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS ||
+                       binding.binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_TAIL;
     desc.initialState = binding.isUAV ? nvrhi::ResourceStates::UnorderedAccess
                                       : nvrhi::ResourceStates::CopyDest;
     desc.keepInitialState = true;
@@ -398,6 +464,10 @@ RhiRtDirectPass::~RhiRtDirectPass()
 
     lightLayout = nullptr;
     framebufferLayout = nullptr;
+    restirReservoir = nullptr;
+    restirReservoirElements = 0;
+    gridBuildPipeline = nullptr;
+    gridBuildLayout = nullptr;
     shadowAnyHitShader = nullptr;
     anyHitShader = nullptr;
     closestHitShader = nullptr;
@@ -495,63 +565,8 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The two layouts this module owns. Both carry the ray-tracing visibility, for the reason
-    // RhiDebugTracePass documents: the acceleration-structure-read barrier names the compute stage
-    // too (vulkan-constants.cpp:282-285) and this device has no rayQuery feature to make that
-    // legal (the A3.1 fix). The set-6 light layout additionally spans the vertex and compute
-    // stages, which the raster overlay's smoke vertex shader needs (see its block below).
+    if (!CreatePassLayouts())
     {
-        // Set 1: one item per image of `RtgDirect`, at the engine's raw binding of that image. A
-        // partial layout in the same sense the primary's set 1 is - only the 12 bindings the
-        // raygen declares have an item. Both kinds keep NVRHI's default shader-resource offset (0)
-        // and the UAV offset is set to 0 explicitly (its default is 384, nvrhi.h:2063-2066), so an
-        // item's slot is exactly the raw binding the generated arrays carry.
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(0)
-                                   .setUnorderedAccessViewOffset(0));
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-        {
-            const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
-
-            desc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
-                             ? nvrhi::BindingLayoutItem::Texture_UAV(rawBinding)
-                             : nvrhi::BindingLayoutItem::Texture_SRV(rawBinding));
-        }
-
-        framebufferLayout = device->createBindingLayout(desc);
-    }
-    {
-        // Set 6: the five light buffers at their raw bindings, the same offsets as set 1. The
-        // statistics buffer is the only UAV item; the other four are structured SRVs. The partial
-        // shape is right here too: the engine's layout has nine items, the raygen declares five.
-        // The vertex and compute stages are added to the ray-tracing visibility because the raster
-        // overlay's smoke shaders read the light list from their vertex stage, exactly as the
-        // engine's own set-6 layout spans VK_SHADER_STAGE_RAYGEN|COMPUTE|VERTEX
-        // (LightManager.cpp:1054); without them their pipeline creation fails with
-        // VUID-VkGraphicsPipelineCreateInfo-layout-07988.
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Vertex |
-                          nvrhi::ShaderType::Pixel | nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(0)
-                                   .setUnorderedAccessViewOffset(0));
-
-        for (uint32_t i = 0; i < LIGHT_BUFFER_COUNT; i++)
-        {
-            desc.addItem(LIGHT_BUFFER_BINDINGS[i].isUAV
-                             ? nvrhi::BindingLayoutItem::StructuredBuffer_UAV(LIGHT_BUFFER_BINDINGS[i].binding)
-                             : nvrhi::BindingLayoutItem::StructuredBuffer_SRV(LIGHT_BUFFER_BINDINGS[i].binding));
-        }
-
-        lightLayout = device->createBindingLayout(desc);
-    }
-
-    if (framebufferLayout == nullptr || lightLayout == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create a direct RT pass binding layout");
         return false;
     }
 
@@ -673,43 +688,8 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    if (pTopLevel == nullptr)
+    if (!ValidateRenderInputs(pTopLevel, pFramebuffers, pUniformBuffer, vertexData))
     {
-        if (!warnedMissingTopLevel)
-        {
-            warnedMissingTopLevel = true;
-            LogMessage(print, "Warning: RHI: the direct RT pass got no top-level acceleration structure, the trace is skipped");
-        }
-        return;
-    }
-
-    if (pFramebuffers == nullptr)
-    {
-        if (!warnedMissingFramebuffers)
-        {
-            warnedMissingFramebuffers = true;
-            LogMessage(print, "Warning: RHI: the direct RT pass got no engine framebuffers, the trace is skipped");
-        }
-        return;
-    }
-
-    if (pUniformBuffer == nullptr)
-    {
-        if (!warnedMissingUniform)
-        {
-            warnedMissingUniform = true;
-            LogMessage(print, "Warning: RHI: the direct RT pass got no global uniform, the trace is skipped");
-        }
-        return;
-    }
-
-    if (!vertexData.IsComplete())
-    {
-        if (!warnedMissingVertexData)
-        {
-            warnedMissingVertexData = true;
-            LogMessage(print, "Warning: RHI: the direct RT pass got no vertex-data buffers, the trace is skipped");
-        }
         return;
     }
 
@@ -823,10 +803,10 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    // Set 6, the four light copies and the light-statistics fill. The copies and the fill go before
-    // the state below, so the automatic barriers order each of them before the dispatch that reads
-    // or writes the buffer.
-    if (!EnsureLightSet(pCommandList, frameIndex, frameId, lightStatsMode))
+    // Set 6, the light copies, statistics fill and GPU light grid. The copies, fill and compute
+    // dispatch go before the state below, so the automatic barriers order each of them before the
+    // dispatch that reads or writes the buffer.
+    if (!EnsureLightSet(pCommandList, frameIndex, frameId, lightStatsMode, pUniformBuffer))
     {
         return;
     }
@@ -984,6 +964,11 @@ void RhiRtDirectPass::ReleaseLightTarget(Target &target)
             frameContext->Retire(target.lightSet);
         }
 
+        if (target.gridBuildSet != nullptr)
+        {
+            frameContext->Retire(target.gridBuildSet);
+        }
+
         for (nvrhi::BufferHandle &wrap : target.lightWraps)
         {
             if (wrap != nullptr)
@@ -1015,6 +1000,8 @@ void RhiRtDirectPass::ReleaseLightTarget(Target &target)
 
     std::memset(target.lightHandles, 0, sizeof(target.lightHandles));
     std::memset(target.lightStagingHandles, 0, sizeof(target.lightStagingHandles));
+    target.gridBuildSet = nullptr;
+    std::fill_n(target.gridBuildHandles, std::size(target.gridBuildHandles), VkBuffer(VK_NULL_HANDLE));
 }
 
 bool RhiRtDirectPass::PrepareTlasSet(Target &target, nvrhi::rt::IAccelStruct *pTopLevel)
@@ -1159,7 +1146,8 @@ bool RhiRtDirectPass::PrepareVertexDataSet(Target &target, const RhiRtPrimaryPas
 }
 
 bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
-                                     uint32_t frameId, uint32_t lightStatsMode)
+                                     uint32_t frameId, uint32_t lightStatsMode,
+                                     nvrhi::IBuffer *pUniformBuffer)
 {
     if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
@@ -1174,6 +1162,16 @@ bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t
     if (!PrepareLightSet(pCommandList, targets[frameIndex], frameIndex, frameId, lightStatsMode))
     {
         return false;
+    }
+
+    if (pUniformBuffer != nullptr)
+    {
+        PrepareUniformSet(targets[frameIndex], pUniformBuffer);
+    }
+
+    if (gridBuildPipeline != nullptr && PrepareGridBuildSet(targets[frameIndex]))
+    {
+        BuildLightGrid(pCommandList, frameIndex);
     }
 
     lightSetPrepared[frameIndex] = true;
@@ -1195,6 +1193,13 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
         buffers.dtalMembers,
         buffers.tailOffsets,
         buffers.tailEntries,
+        buffers.gridOffsets,
+        buffers.gridIds,
+        buffers.gridHeader,
+        buffers.gridSources,
+        buffers.gridCounts,
+        buffers.gridTail,
+        buffers.prevToCur,
     };
 
     for (uint32_t i = 0; i < LIGHT_BUFFER_COUNT; i++)
@@ -1253,36 +1258,175 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
         std::memcpy(target.lightHandles, rawBuffers, sizeof(target.lightHandles));
     }
 
-    if (target.lightSet == nullptr)
+    if (restirReservoir != nullptr)
     {
-        nvrhi::BindingSetDesc setDesc;
+        pCommandList->beginTrackingBufferState(restirReservoir, nvrhi::ResourceStates::UnorderedAccess);
+    }
+
+    if (!CreateTargetLightSet(target) || !RecordFrameLightCopies(pCommandList, target, frameIndex))
+    {
+        return false;
+    }
+
+    if (restirReservoirClearPending && restirReservoir != nullptr)
+    {
+        pCommandList->clearBufferUInt(restirReservoir, 0u);
+        pCommandList->setBufferState(restirReservoir, nvrhi::ResourceStates::UnorderedAccess);
+        restirReservoirClearPending = false;
+    }
+
+    // The statistics fill, on the same wrap the set binds and with the range the legacy
+    // ResetLightStats fills. It is the second thing this pass adds to the list before the
+    // dispatch that both reads the counters of slot frameId - 1 and accumulates into slot
+    // frameId; setRayTracingState is what commits the barriers that order it against them.
+    RecordLightStatsFill(pCommandList, target, buffers.lightStats, frameIndex, frameId, lightStatsMode);
+
+    return true;
+}
+
+bool RhiRtDirectPass::CreatePassLayouts()
+{
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(0)
+                                   .setUnorderedAccessViewOffset(0));
+
+        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+        {
+            const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
+
+            desc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
+                             ? nvrhi::BindingLayoutItem::Texture_UAV(rawBinding)
+                             : nvrhi::BindingLayoutItem::Texture_SRV(rawBinding));
+        }
+
+        framebufferLayout = device->createBindingLayout(desc);
+    }
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Vertex |
+                          nvrhi::ShaderType::Pixel | nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(0)
+                                   .setUnorderedAccessViewOffset(0));
 
         for (uint32_t i = 0; i < LIGHT_BUFFER_COUNT; i++)
         {
-            setDesc.addItem(LIGHT_BUFFER_BINDINGS[i].isUAV
-                                ? nvrhi::BindingSetItem::StructuredBuffer_UAV(LIGHT_BUFFER_BINDINGS[i].binding,
-                                                                               target.lightWraps[i])
-                                : nvrhi::BindingSetItem::StructuredBuffer_SRV(LIGHT_BUFFER_BINDINGS[i].binding,
-                                                                               target.lightWraps[i]));
+            desc.addItem(LIGHT_BUFFER_BINDINGS[i].isUAV
+                             ? nvrhi::BindingLayoutItem::StructuredBuffer_UAV(LIGHT_BUFFER_BINDINGS[i].binding)
+                             : nvrhi::BindingLayoutItem::StructuredBuffer_SRV(LIGHT_BUFFER_BINDINGS[i].binding));
         }
 
-        target.lightSet = device->createBindingSet(setDesc, lightLayout);
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
+            BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS));
 
-        if (target.lightSet == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the direct RT pass light-source binding set");
-            return false;
-        }
+        lightLayout = device->createBindingLayout(desc);
     }
 
-    // The frame's light copies, the RHI replacement for the `LightManager::CopyFromStaging` calls
-    // the `rhiframe` path bypasses (a42_recon.md §2.2, §5). `Copy::size == 0` means nothing is
-    // pending for that item. The prefix copy of the light array runs every frame and includes the
-    // sun slot at index 0; the two list buffers and the sky-visibility table run while their
-    // publication/update is pending. Unlike in A4.2a, the flags this accessor reports under are
-    // consumed once the copies are recorded, so an unchanged list buffer is not copied again on
-    // the next frame (a42_recon.md §2.4); the light-array prefix has no flag and keeps its
-    // every-frame copy.
+    if (framebufferLayout == nullptr || lightLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create a direct RT pass binding layout");
+        return false;
+    }
+
+    return CreateGridBuildPipeline() && CreateRestirReservoir(2u);
+}
+
+bool RhiRtDirectPass::ValidateRenderInputs(nvrhi::rt::IAccelStruct *pTopLevel,
+                                           const Framebuffers *pFramebuffers,
+                                           nvrhi::IBuffer *pUniformBuffer,
+                                           const RhiRtPrimaryPass::VertexData &vertexData)
+{
+    if (restirRequested && !restirEnabled)
+    {
+        if (!warnedRestirUnavailable)
+        {
+            warnedRestirUnavailable = true;
+            LogMessage(print, "Warning: RHI: the ReSTIR reservoir is unavailable, the direct trace is skipped");
+        }
+        return false;
+    }
+
+    if (pTopLevel == nullptr)
+    {
+        if (!warnedMissingTopLevel)
+        {
+            warnedMissingTopLevel = true;
+            LogMessage(print, "Warning: RHI: the direct RT pass got no top-level acceleration structure, the trace is skipped");
+        }
+        return false;
+    }
+
+    if (pFramebuffers == nullptr)
+    {
+        if (!warnedMissingFramebuffers)
+        {
+            warnedMissingFramebuffers = true;
+            LogMessage(print, "Warning: RHI: the direct RT pass got no engine framebuffers, the trace is skipped");
+        }
+        return false;
+    }
+
+    if (pUniformBuffer == nullptr)
+    {
+        if (!warnedMissingUniform)
+        {
+            warnedMissingUniform = true;
+            LogMessage(print, "Warning: RHI: the direct RT pass got no global uniform, the trace is skipped");
+        }
+        return false;
+    }
+
+    if (!vertexData.IsComplete())
+    {
+        if (!warnedMissingVertexData)
+        {
+            warnedMissingVertexData = true;
+            LogMessage(print, "Warning: RHI: the direct RT pass got no vertex-data buffers, the trace is skipped");
+        }
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtDirectPass::CreateTargetLightSet(Target &target)
+{
+    if (target.lightSet != nullptr)
+    {
+        return true;
+    }
+
+    nvrhi::BindingSetDesc setDesc;
+
+    for (uint32_t i = 0; i < LIGHT_BUFFER_COUNT; i++)
+    {
+        setDesc.addItem(LIGHT_BUFFER_BINDINGS[i].isUAV
+                            ? nvrhi::BindingSetItem::StructuredBuffer_UAV(LIGHT_BUFFER_BINDINGS[i].binding,
+                                                                           target.lightWraps[i])
+                            : nvrhi::BindingSetItem::StructuredBuffer_SRV(LIGHT_BUFFER_BINDINGS[i].binding,
+                                                                           target.lightWraps[i]));
+    }
+
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS, restirReservoir));
+
+    target.lightSet = device->createBindingSet(setDesc, lightLayout);
+
+    if (target.lightSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the direct RT pass light-source binding set");
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtDirectPass::RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, Target &target,
+                                             uint32_t frameIndex)
+{
     const LightManager::FrameCopies copies = lightManager->GetFrameCopies(frameIndex);
     const LightManager::Copy copyItems[LIGHT_COPY_COUNT] =
     {
@@ -1293,6 +1437,9 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
         copies.dtalMembers,
         copies.tailOffsets,
         copies.tailEntries,
+        copies.gridHeader,
+        copies.gridSources,
+        copies.prevToCur,
     };
 
     for (uint32_t i = 0; i < LIGHT_COPY_COUNT; i++)
@@ -1323,9 +1470,6 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
                 frameContext->Retire(target.lightStagingWraps[i]);
             }
 
-            // The key is cleared before the wrap that replaces it is made: a failed creation must
-            // not leave the old handle as the key of a null wrap, or the next frame that brings the
-            // same staging back would copy from a null source.
             target.lightStagingHandles[i] = VK_NULL_HANDLE;
             target.lightStagingWraps[i] = nullptr;
 
@@ -1347,26 +1491,229 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
             target.lightStagingHandles[i] = copy.staging;
         }
 
-        // The destination buffer is in this list's CopyDest claim, the source in its CopySource
-        // claim, so the automatic barrier pass needs no transition for either side; the shader use
-        // later in the list is what moves the destination to its shader state.
         pCommandList->copyBuffer(target.lightWraps[bufferIndex], 0, target.lightStagingWraps[i], 0, copy.size);
     }
 
-    /* Every item the accessor reported with a non-zero size was recorded above (a zero size means
-       nothing is pending), so the flags are consumed here - the same two clears CopyFromStaging
-       makes once it has copied. This is the only consumer of the flags that runs under `rhiframe`,
-       and it runs only after all copies were recorded: an early return above leaves the flags for
-       the next frame. */
     lightManager->ConsumeFrameCopies(frameIndex);
+    return true;
+}
 
-    // The statistics fill, on the same wrap the set binds and with the range the legacy
-    // ResetLightStats fills. It is the second thing this pass adds to the list before the
-    // dispatch that both reads the counters of slot frameId - 1 and accumulates into slot
-    // frameId; setRayTracingState is what commits the barriers that order it against them.
-    RecordLightStatsFill(pCommandList, target, buffers.lightStats, frameIndex, frameId, lightStatsMode);
+bool RhiRtDirectPass::CreateGridBuildPipeline()
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                               .setShaderResourceOffset(0)
+                               .setUnorderedAccessViewOffset(0));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(2));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(3));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(4));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(5));
+
+    gridBuildLayout = device->createBindingLayout(desc);
+
+    if (gridBuildLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the GPU light-grid binding layout");
+        return false;
+    }
+
+    nvrhi::ShaderHandle gridBuildShader;
+
+    if (LoadShader("CmBuildLightGrid.comp.spv", nvrhi::ShaderType::Compute, gridBuildShader))
+    {
+        nvrhi::ComputePipelineDesc computeDesc;
+        computeDesc.CS = gridBuildShader;
+        computeDesc.bindingLayouts.push_back(gridBuildLayout);
+        gridBuildPipeline = rhi::createComputePipeline(device, computeDesc, "RhiRtDirectPass grid build");
+    }
+
+    if (gridBuildPipeline == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: the GPU light-grid builder is unavailable; the CPU grid publication stays active");
+    }
 
     return true;
+}
+
+bool RhiRtDirectPass::PrepareGridBuildSet(Target &target)
+{
+    const LightManager::Buffers buffers = lightManager->GetBuffers();
+    const VkBuffer rawHandles[6] =
+    {
+        buffers.gridHeader,
+        buffers.gridSources,
+        buffers.gridOffsets,
+        buffers.gridIds,
+        buffers.gridCounts,
+        buffers.gridTail,
+    };
+
+    for (uint32_t i = 0; i < 6; i++)
+    {
+        if (rawHandles[i] == VK_NULL_HANDLE)
+        {
+            return false;
+        }
+    }
+
+    bool changed = false;
+
+    for (uint32_t i = 0; i < 6; i++)
+    {
+        changed = changed || target.gridBuildHandles[i] != rawHandles[i];
+    }
+
+    if (changed)
+    {
+        if (target.gridBuildSet != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(target.gridBuildSet);
+        }
+
+        target.gridBuildSet = nullptr;
+        std::copy_n(rawHandles, std::size(rawHandles), target.gridBuildHandles);
+    }
+
+    if (target.gridBuildSet == nullptr)
+    {
+        nvrhi::BindingSetDesc desc;
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, target.lightWraps[10]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, target.lightWraps[11]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, target.lightWraps[8]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, target.lightWraps[9]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(4, target.lightWraps[12]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, target.lightWraps[13]));
+
+        target.gridBuildSet = device->createBindingSet(desc, gridBuildLayout);
+
+        if (target.gridBuildSet == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the GPU light-grid binding set");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void RhiRtDirectPass::BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
+{
+    Target &target = targets[frameIndex];
+
+    if (gridBuildPipeline == nullptr || target.gridBuildSet == nullptr)
+    {
+        return;
+    }
+
+    nvrhi::ComputeState state;
+    state.pipeline = gridBuildPipeline;
+    state.addBindingSet(target.gridBuildSet);
+    pCommandList->setComputeState(state);
+
+    const uint32_t groups = (uint32_t(Q2_LIGHT_GRID_CELLS) + 63u) / 64u;
+    pCommandList->dispatch(groups, 1, 1);
+    pCommandList->commitBarriers();
+}
+
+bool RhiRtDirectPass::ConfigureRestir(uint32_t width, uint32_t height, bool enabled)
+{
+    if (!created || device == nullptr)
+    {
+        return false;
+    }
+
+    restirRequested = enabled;
+
+    const uint32_t targetW = (enabled && width > 0 && height > 0) ? width : 0;
+    const uint32_t targetH = targetW != 0 ? height : 0;
+    const bool wantsFull = targetW != 0;
+
+    if (restirReservoir != nullptr && restirEnabled == wantsFull &&
+        restirWidth == targetW && restirHeight == targetH)
+    {
+        return true;
+    }
+
+    const uint64_t desiredElements = wantsFull ? uint64_t(targetW) * targetH * 2u : 2u;
+
+    if (!CreateRestirReservoir(desiredElements))
+    {
+        restirEnabled = false;
+        restirWidth = 0;
+        restirHeight = 0;
+        InvalidateLightSets();
+        return false;
+    }
+
+    restirEnabled = wantsFull;
+    restirWidth = targetW;
+    restirHeight = targetH;
+    InvalidateLightSets();
+    return true;
+}
+
+bool RhiRtDirectPass::CreateRestirReservoir(uint64_t elementCount)
+{
+    if (elementCount == 0u)
+    {
+        return false;
+    }
+
+    nvrhi::BufferDesc desc;
+    desc.byteSize = elementCount * sizeof(RestirReservoir);
+    desc.structStride = static_cast<uint32_t>(sizeof(RestirReservoir));
+    desc.canHaveUAVs = true;
+    desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    desc.debugName = "RhiRtDirectPass restir reservoirs";
+
+    nvrhi::BufferHandle createdBuffer = rhi::createBuffer(device, desc, desc.debugName);
+
+    if (createdBuffer == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the direct-light ReSTIR reservoir buffer");
+        return false;
+    }
+
+    ReleaseRestirReservoir();
+
+    restirReservoir = createdBuffer;
+    restirReservoirElements = elementCount;
+    restirReservoirClearPending = true;
+    return true;
+}
+
+void RhiRtDirectPass::ReleaseRestirReservoir()
+{
+    if (restirReservoir != nullptr && frameContext != nullptr)
+    {
+        frameContext->Retire(restirReservoir);
+    }
+
+    restirReservoir = nullptr;
+    restirReservoirElements = 0;
+    restirReservoirClearPending = false;
+}
+
+void RhiRtDirectPass::InvalidateLightSets()
+{
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        if (targets[i].lightSet != nullptr)
+        {
+            if (frameContext != nullptr)
+            {
+                frameContext->Retire(targets[i].lightSet);
+            }
+
+            targets[i].lightSet = nullptr;
+        }
+
+        lightSetPrepared[i] = false;
+        lightSetPreparedFrame[i] = 0;
+    }
 }
 
 void RhiRtDirectPass::RecordLightStatsFill(nvrhi::ICommandList *pCommandList, const Target &target,
