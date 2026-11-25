@@ -59,8 +59,9 @@ The C++ contracts lower to `qray.h`; they do not create a second scene path.
 | [host-contract.md](host-contract.md) | Host/data boundary, material mapping and pre-2006 engine feature profiles. |
 | [host-driver-contract.md](host-driver-contract.md) | `QraySceneAsset`, frame views/updates, `IQrayHost`, `QraySidecar` and `QraySceneBinding`. |
 | [host-feature-matrix.md](host-feature-matrix.md) | Fast lookup from renderer feature to public interface. |
-| [lights-and-sampling.md](lights-and-sampling.md) | Light records, dlights, DTAL, clusters and NEE. |
-| [gi-and-denoiser.md](gi-and-denoiser.md) | GI, ReSTIR, denoiser and temporal history. |
+| [lights-and-sampling.md](lights-and-sampling.md) | Light records, dlights, DTAL, clusters, cascaded light grid and NEE. |
+| [gi-and-denoiser.md](gi-and-denoiser.md) | GI, ReSTIR GI, radiance cache, irradiance volumes and ASVGF denoiser. |
+| [idtech8-architecture.md](idtech8-architecture.md) | Six-module id Tech 8 lighting architecture, Set 6/9/10 bindings and defaults. |
 | [sky-and-atmosphere.md](sky-and-atmosphere.md) | Procedural sky, clouds, atmosphere and god rays. |
 | [sun-and-god-rays.md](sun-and-god-rays.md) | Visible solar disc, directional sun and shaft controls. |
 | [editor-parity.md](editor-parity.md) | Current editor implementation, UI behavior and parity evidence. |

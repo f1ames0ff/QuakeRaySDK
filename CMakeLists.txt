@@ -789,6 +789,7 @@ install(FILES
     docs/sun-and-god-rays.md
     docs/lights-and-sampling.md
     docs/gi-and-denoiser.md
+    docs/idtech8-architecture.md
     docs/host-feature-matrix.md
     docs/spatial-contract.md
     docs/embedding.md
