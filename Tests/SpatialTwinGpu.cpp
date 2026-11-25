@@ -43,11 +43,143 @@ namespace
 
 constexpr uint32_t kWidth = 640;
 constexpr uint32_t kHeight = 360;
+constexpr uint32_t kBlueNoiseSize = 128;
+constexpr uint32_t kBlueNoiseLayers = 128;
 
 struct FileBlob
 {
     std::vector<uint8_t> bytes;
 };
+
+void AppendBe32(std::vector<uint8_t> &out, uint32_t value)
+{
+    out.push_back(uint8_t((value >> 24u) & 0xFFu));
+    out.push_back(uint8_t((value >> 16u) & 0xFFu));
+    out.push_back(uint8_t((value >> 8u) & 0xFFu));
+    out.push_back(uint8_t(value & 0xFFu));
+}
+
+uint32_t UpdateCrc32(const uint8_t *data, size_t size)
+{
+    uint32_t state = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; i++)
+    {
+        state ^= data[i];
+        for (int bit = 0; bit < 8; bit++)
+        {
+            state = (state & 1u) != 0u ? ((state >> 1u) ^ 0xEDB88320u) : (state >> 1u);
+        }
+    }
+    return state ^ 0xFFFFFFFFu;
+}
+
+uint32_t ComputeAdler32(const uint8_t *data, size_t size)
+{
+    constexpr uint32_t kModAdler = 65521u;
+    uint32_t s1 = 1u;
+    uint32_t s2 = 0u;
+    for (size_t i = 0; i < size; i++)
+    {
+        s1 = (s1 + data[i]) % kModAdler;
+        s2 = (s2 + s1) % kModAdler;
+    }
+    return (s2 << 16u) | s1;
+}
+
+void WritePngChunk(std::vector<uint8_t> &out, const char type[4], const uint8_t *data, size_t size)
+{
+    AppendBe32(out, uint32_t(size));
+    const size_t typeOffset = out.size();
+    out.insert(out.end(), type, type + 4);
+    if (size > 0 && data != nullptr)
+    {
+        out.insert(out.end(), data, data + size);
+    }
+    AppendBe32(out, UpdateCrc32(out.data() + typeOffset, 4u + size));
+}
+
+std::vector<uint8_t> EncodeRgbaPngMemory(uint32_t width, uint32_t height, uint32_t rowPitch,
+                                         const uint8_t *rgba)
+{
+    const size_t rawStride = 1u + size_t(width) * 4u;
+    std::vector<uint8_t> raw(size_t(height) * rawStride, 0u);
+    for (uint32_t y = 0; y < height; y++)
+    {
+        uint8_t *dst = raw.data() + size_t(y) * rawStride;
+        dst[0] = 0u;
+        std::copy_n(rgba + size_t(y) * rowPitch, size_t(width) * 4u, dst + 1u);
+    }
+
+    std::vector<uint8_t> z;
+    z.reserve(raw.size() + 256u);
+    z.push_back(0x78u);
+    z.push_back(0x01u);
+
+    size_t offset = 0;
+    while (offset < raw.size())
+    {
+        const size_t blockLen = std::min<size_t>(65535u, raw.size() - offset);
+        const bool isFinal = (offset + blockLen) >= raw.size();
+        const uint16_t len16 = uint16_t(blockLen);
+        const uint16_t nlen16 = uint16_t(~len16);
+        z.push_back(isFinal ? 0x01u : 0x00u);
+        z.push_back(uint8_t(len16 & 0xFFu));
+        z.push_back(uint8_t(len16 >> 8u));
+        z.push_back(uint8_t(nlen16 & 0xFFu));
+        z.push_back(uint8_t(nlen16 >> 8u));
+        z.insert(z.end(), raw.data() + offset, raw.data() + offset + blockLen);
+        offset += blockLen;
+    }
+    AppendBe32(z, ComputeAdler32(raw.data(), raw.size()));
+
+    std::vector<uint8_t> png = { 137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u };
+    std::vector<uint8_t> ihdr;
+    AppendBe32(ihdr, width);
+    AppendBe32(ihdr, height);
+    ihdr.push_back(8u);
+    ihdr.push_back(6u);
+    ihdr.push_back(0u);
+    ihdr.push_back(0u);
+    ihdr.push_back(0u);
+    WritePngChunk(png, "IHDR", ihdr.data(), ihdr.size());
+    WritePngChunk(png, "IDAT", z.data(), z.size());
+    WritePngChunk(png, "IEND", nullptr, 0u);
+    return png;
+}
+
+uint32_t HashBlueNoiseU32(uint32_t x)
+{
+    x = (x ^ 61u) ^ (x >> 16u);
+    x += (x << 3u);
+    x ^= (x >> 4u);
+    x *= 0x27d4eb2du;
+    x ^= (x >> 15u);
+    return x;
+}
+
+std::vector<uint8_t> SynthesizeBlueNoisePng()
+{
+    const uint32_t height = kBlueNoiseSize * kBlueNoiseLayers;
+    std::vector<uint8_t> pixels(size_t(kBlueNoiseSize) * height * 4u, 0u);
+    for (uint32_t layer = 0; layer < kBlueNoiseLayers; layer++)
+    {
+        for (uint32_t y = 0; y < kBlueNoiseSize; y++)
+        {
+            for (uint32_t x = 0; x < kBlueNoiseSize; x++)
+            {
+                const uint32_t base = ((layer * kBlueNoiseSize + y) * kBlueNoiseSize + x) * 4u;
+                const uint32_t h0 = HashBlueNoiseU32(base ^ 0x13579BDFu);
+                const uint32_t h1 = HashBlueNoiseU32(base ^ 0x2468ACE0u);
+                const size_t idx = (size_t(layer * kBlueNoiseSize + y) * kBlueNoiseSize + x) * 4u;
+                pixels[idx + 0u] = uint8_t(h0 & 0xFFu);
+                pixels[idx + 1u] = uint8_t((h0 >> 16u) & 0xFFu);
+                pixels[idx + 2u] = uint8_t(h1 & 0xFFu);
+                pixels[idx + 3u] = uint8_t((h1 >> 16u) & 0xFFu);
+            }
+        }
+    }
+    return EncodeRgbaPngMemory(kBlueNoiseSize, height, kBlueNoiseSize * 4u, pixels.data());
+}
 
 void PrintMessage(const char *message, void *)
 {
@@ -109,6 +241,14 @@ void OpenFile(const char *path, void *, const void **data, uint32_t *size, void 
 
     if (!file)
     {
+        if (path != nullptr && std::string(path).find("BlueNoise") != std::string::npos)
+        {
+            auto *blob = new FileBlob();
+            blob->bytes = SynthesizeBlueNoisePng();
+            *data = blob->bytes.data();
+            *size = uint32_t(blob->bytes.size());
+            *fileHandle = blob;
+        }
         return;
     }
 
