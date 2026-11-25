@@ -969,6 +969,8 @@ public:
         tonemapping.tonemapType = 0;
 
         QrDrawFrameIlluminationParams illumination = {};
+        illumination.idTech8Configured = QR_TRUE;
+        illumination.lightGridEnabled = 1u;
         illumination.neeLightSamples = 1;
         illumination.giBounceRays = 0.0f;
         illumination.denoiserEnabled = 0;
