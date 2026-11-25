@@ -42,9 +42,10 @@
 #include "RhiSkyPass.h"
 #include "RhiTextureTable.h"
 
-#include <fstream>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <fstream>
 
 #include "../Const.h"
 #include "../Framebuffers.h"
@@ -73,6 +74,13 @@ const ShGlobalUniform *PrepareTracedFrameUniform(const GlobalUniform *globalUnif
     if (rtDirectPass != nullptr && uniform != nullptr)
     {
         rtDirectPass->ConfigureRestir(width, height, uniform->restirParams[0] != 0u);
+        const uint32_t localVolumeCount =
+            static_cast<uint32_t>(std::lround(std::clamp(uniform->lightVolumeParams[3], 0.0f, 8.0f)));
+        rtDirectPass->ConfigureLightVolume(uniform->lightVolumeParams[0] != 0.0f,
+                                           uniform->cameraPosition,
+                                           localVolumeCount,
+                                           uniform->lightVolumeLocalParams,
+                                           uniform->radianceSplitParams[0] != 0u);
     }
 
     return uniform;
