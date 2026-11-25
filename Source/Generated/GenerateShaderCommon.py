@@ -386,7 +386,7 @@ CONST = {
     "DEBUG_SHOW_FLAG_RAY_STATS"             : "1 << 10",
     "DEBUG_SHOW_FLAG_LUMA"                  : "1 << 11",
 
-    "RAY_STATS_CATEGORY_COUNT"              : 6,
+    "RAY_STATS_CATEGORY_COUNT"              : 10,
 
     "MAX_RAY_LENGTH"                        : "2.5e5",
 

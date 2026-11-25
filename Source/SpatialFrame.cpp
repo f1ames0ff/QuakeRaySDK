@@ -371,6 +371,26 @@ void SpatialFrame::ViewProjection(const float source[16], float destination[16])
     MultiplyColumnMajor(source, inverseFrame, destination);
 }
 
+namespace
+{
+
+void ConvertIlluminationParams(const SpatialFrame &frame, QrDrawFrameIlluminationParams &illumination)
+{
+    illumination.cellWorldSize = frame.Length(illumination.cellWorldSize);
+    illumination.sunBounceRange = frame.Length(illumination.sunBounceRange);
+    illumination.radianceCacheCellSize = frame.Length(illumination.radianceCacheCellSize);
+    illumination.radianceCacheLodDistance = frame.Length(illumination.radianceCacheLodDistance);
+
+    const uint32_t localCount = std::min<uint32_t>(illumination.lightVolumeLocalCount, QR_LIGHT_VOLUME_MAX_LOCAL);
+    for (uint32_t i = 0; i < localCount; i++)
+    {
+        illumination.lightVolumeLocal[i].origin = frame.Point(illumination.lightVolumeLocal[i].origin);
+        illumination.lightVolumeLocal[i].bounds = frame.Length(illumination.lightVolumeLocal[i].bounds);
+    }
+}
+
+} // namespace
+
 void ConvertDrawFrame(const SpatialFrame &frame, const QrDrawFrameInfo &source,
                       SpatialFrameDrawStorage &storage)
 {
@@ -386,8 +406,7 @@ void ConvertDrawFrame(const SpatialFrame &frame, const QrDrawFrameInfo &source,
     if (source.pIlluminationParams != nullptr)
     {
         storage.illumination = *source.pIlluminationParams;
-        storage.illumination.cellWorldSize = frame.Length(storage.illumination.cellWorldSize);
-        storage.illumination.sunBounceRange = frame.Length(storage.illumination.sunBounceRange);
+        ConvertIlluminationParams(frame, storage.illumination);
         storage.info.pIlluminationParams = &storage.illumination;
     }
 
