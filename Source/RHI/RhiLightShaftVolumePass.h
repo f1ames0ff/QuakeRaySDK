@@ -51,6 +51,7 @@ public:
     static constexpr uint32_t MAX_VOLUME_SIZE_Z = 128;
     static constexpr uint32_t GROUP_SIZE_X = 4;
     static constexpr uint32_t GROUP_SIZE_Y = 4;
+    static constexpr uint32_t GROUP_SIZE_Z = 4;
     static constexpr uint32_t LIGHT_LIST_CAPACITY = 32;
     static constexpr uint32_t LIGHT_LIST_TILE = 8;
     static constexpr uint32_t LIGHT_LIST_Z_BINS = 8;

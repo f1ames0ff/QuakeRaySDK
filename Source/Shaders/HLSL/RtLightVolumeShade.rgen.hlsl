@@ -128,7 +128,7 @@ void main()
     {
         const uint salt = Q2_RNG_VOLUME_BASE + ray * Q2_RNG_VOLUME_STRIDE;
         const float2 u = rnd16_2(seed, salt);
-        const float3 direction = sampleSphere(u.x, u.y);
+        const float3 direction = q2SampleVolumeRayDirection(ray, rayCount, u);
         const float3 rayOrigin = probePosition + direction * (0.01 * globalUniform.sceneUnitsPerHostUnit);
         const ShLightVolumeHit record = lightVolumeHits[invocation * Q2_LIGHT_VOLUME_MAX_RAYS + ray];
 
@@ -140,21 +140,27 @@ void main()
         }
         else
         {
-            const Surface hit = hitInfoToSurface_Indirect(
-                getHitInfoBounce(record.payload, rayOrigin, 1.0, 0.0), direction);
-            radiance = volumeHitCachedRadiance(hit, seed, salt + 1u);
+            bool usedCache = false;
+            if (((seed ^ (salt + 1u)) & 7u) != 0u)
+            {
+                float3 hitPos;
+                float3 hitNormalGeom;
+                getPayloadWorldPosAndNormal(record.payload, rayOrigin, hitPos, hitNormalGeom);
+                usedCache = q2RadianceCacheGet(hitPos, hitNormalGeom, radiance);
+            }
+
+            if (!usedCache)
+            {
+                const Surface hit = hitInfoToSurface_Indirect(
+                    getHitInfoBounce(record.payload, rayOrigin, 1.0, 0.0), direction);
+                radiance = volumeHitRadiance(hit, seed, salt + 1u);
+                q2RadianceCachePut(hit.position, hit.normalGeom, radiance);
+            }
         }
 
         q2LightVolumeAccumulate(direction, radiance, sh);
     }
 
     q2LightVolumeNormalize(sh, rayCount);
-
-    for (uint band = 0u; band < 4u; band++)
-    {
-        for (uint channel = 0u; channel < 3u; channel++)
-        {
-            lightVolumeProbes[probeIndex].sh[band][channel] = sh[band][channel];
-        }
-    }
+    q2StoreLightVolumeProbeEma(probeIndex, sh, 0.25);
 }

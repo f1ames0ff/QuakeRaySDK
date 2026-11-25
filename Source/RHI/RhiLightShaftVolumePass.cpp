@@ -534,7 +534,8 @@ bool RhiLightShaftVolumePass::Render(nvrhi::ICommandList *pCommandList,
 
     const uint32_t groupsX = (volumeSizeX + GROUP_SIZE_X - 1) / GROUP_SIZE_X;
     const uint32_t groupsY = (volumeSizeY + GROUP_SIZE_Y - 1) / GROUP_SIZE_Y;
-    pCommandList->dispatch(groupsX, groupsY, volumeSizeZ);
+    const uint32_t groupsZ = (volumeSizeZ + GROUP_SIZE_Z - 1) / GROUP_SIZE_Z;
+    pCommandList->dispatch(groupsX, groupsY, groupsZ);
 
     pCommandList->commitBarriers();
 

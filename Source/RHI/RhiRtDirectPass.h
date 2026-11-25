@@ -382,6 +382,8 @@ private:
     void InvalidateLightSets();
     bool CreateUavBuffer(uint64_t byteSize, uint32_t stride, const char *pDebugName,
                          nvrhi::BufferHandle &outBuffer);
+    bool EnsureLightVolumeHitsCapacity(bool needFullHits);
+    bool EnsureTransparencyFroxelsCapacity(uint32_t desiredProbes);
     bool CreateIdTech8PassBuffers();
     bool CreateRayTracingPipelines();
     bool BuildVolumePipeline(const nvrhi::ShaderHandle &shader, const char *pExportName,
@@ -433,6 +435,8 @@ private:
     nvrhi::BindingLayoutHandle lightLayout;
     nvrhi::BindingLayoutHandle gridBuildLayout;
     nvrhi::ComputePipelineHandle gridBuildPipeline;
+    uint64_t builtGridRevision = 0;
+    bool     gpuGridDisabledCleared = false;
 
     nvrhi::BufferHandle restirReservoir;
     uint64_t restirReservoirElements = 0;
@@ -444,6 +448,7 @@ private:
 
     nvrhi::BufferHandle lightVolumeProbes;
     nvrhi::BufferHandle lightVolumeHits;
+    uint64_t lightVolumeHitsByteSize = 0;
     nvrhi::rt::PipelineHandle volumePipeline;
     nvrhi::rt::ShaderTableHandle volumeShaderTable;
     nvrhi::rt::PipelineHandle volumeShadePipeline;
@@ -455,17 +460,20 @@ private:
     float    lightVolumeLocalPrev[8][4] = {};
     bool     lightVolumeEnabled = false;
     bool     lightVolumeSplitEnabled = false;
+    bool     lightVolumeOriginInitialized = false;
     bool     lightVolumeClearPending = false;
     bool     lightVolumeHitsClearPending = false;
 
     nvrhi::BufferHandle radianceCache;
     nvrhi::BufferHandle radianceCacheActiveTags;
     bool     radianceCacheClearPending = false;
+    bool     radianceCacheActiveTagsClearPending = false;
 
     nvrhi::BufferHandle transparencyFroxels;
     nvrhi::ShaderHandle froxelFillShader;
     nvrhi::ComputePipelineHandle froxelFillPipeline;
     uint32_t transparencyFroxelProbeCount = 64u * 32u * 64u;
+    uint32_t allocatedFroxelProbes = 0;
     bool     transparencyFroxelsEnabled = false;
     bool     transparencyFroxelsClearPending = false;
 

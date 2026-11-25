@@ -29,10 +29,9 @@
 #include "GlobalLightSampling.hlsli"
 #include "Restir.hlsli"
 
-#define Q2_RNG_RESTIR_FALLBACK_BASE 700
 #define Q2_RNG_RESTIR_TEMPORAL 600
 #define Q2_RNG_RESTIR_SPATIAL_BASE 608
-#define Q2_RESTIR_SPATIAL_TAPS 4u
+#define Q2_RESTIR_SPATIAL_TAPS 2u
 #define Q2_RESTIR_SPATIAL_STEP 2
 
 uint q2RestirPixelIndex(const int2 pix, const uint2 resolution)
@@ -44,15 +43,16 @@ uint q2RestirPixelIndex(const int2 pix, const uint2 resolution)
 
 int2 q2RestirSpatialOffset(const uint tap)
 {
-    if (tap == 0u)
+    const uint rotatedTap = (tap + ((globalUniform.frameId & 1u) * 2u)) & 3u;
+    if (rotatedTap == 0u)
     {
         return int2(Q2_RESTIR_SPATIAL_STEP, 0);
     }
-    if (tap == 1u)
+    if (rotatedTap == 1u)
     {
         return int2(-Q2_RESTIR_SPATIAL_STEP, 0);
     }
-    if (tap == 2u)
+    if (rotatedTap == 2u)
     {
         return int2(0, Q2_RESTIR_SPATIAL_STEP);
     }
@@ -60,7 +60,7 @@ int2 q2RestirSpatialOffset(const uint tap)
     return int2(0, -Q2_RESTIR_SPATIAL_STEP);
 }
 
-void q2RestirStoreEmpty(const int2 pix)
+void q2RestirStore(const int2 pix, const ShRestirReservoir reservoir)
 {
     const uint2 resolution = uint2(uint(globalUniform.renderWidth), uint(globalUniform.renderHeight));
 
@@ -69,15 +69,19 @@ void q2RestirStoreEmpty(const int2 pix)
         return;
     }
 
+    const uint parity = globalUniform.frameId & 1u;
+    const uint pixelCount = resolution.x * resolution.y;
+    restirReservoirs[parity * pixelCount + q2RestirPixelIndex(pix, resolution)] = reservoir;
+}
+
+void q2RestirStoreEmpty(const int2 pix)
+{
     ShRestirReservoir empty;
     empty.lightIndex = uint(LIGHT_INDEX_NONE);
     empty.sampleCount = 0u;
     empty.weightSum = 0.0;
     empty.selectedTarget = 0.0;
-
-    const uint parity = globalUniform.frameId & 1u;
-    const uint pixelCount = resolution.x * resolution.y;
-    restirReservoirs[parity * pixelCount + q2RestirPixelIndex(pix, resolution)] = empty;
+    q2RestirStore(pix, empty);
 }
 
 bool q2RestirSurfaceMatches(const Surface previous, const Surface current)
@@ -122,7 +126,8 @@ float q2RestirTarget(const ShLightEncoded encoded, const float3 p, const float3 
 void q2RestirMergeHistory(inout ShRestirReservoir reservoir, const uint historyBase,
                           const uint2 resolution, const int2 historyPacked,
                           const Surface surf, const float phongExp, const float phongScale,
-                          const float phongWeight, const uint seed, const uint salt)
+                          const float phongWeight, const uint maxSourceSamples,
+                          const uint seed, const uint salt)
 {
     const uint historyIndex = historyBase + q2RestirPixelIndex(historyPacked, resolution);
     ShRestirReservoir history = restirReservoirs[historyIndex];
@@ -142,6 +147,7 @@ void q2RestirMergeHistory(inout ShRestirReservoir reservoir, const uint historyB
     }
 
     history.lightIndex = remapped;
+    q2RestirClampSamples(history, maxSourceSamples);
 
     const float target = q2RestirTarget(lightSources[remapped], surf.position,
                                         surf.normal, surf.toViewerDir,
@@ -151,8 +157,8 @@ void q2RestirMergeHistory(inout ShRestirReservoir reservoir, const uint historyB
 }
 
 void q2SampleRestirLights(const uint seed, const int2 pix, const int2 regularPix, const Surface surf,
-                          const int gridCell, const float phongExp, const float phongScale,
-                          const float phongWeight,
+                          const uint cluster, const int gridCell, const float phongExp,
+                          const float phongScale, const float phongWeight,
                           out ShRestirReservoir outReservoir, out float outWeight)
 {
     outReservoir.lightIndex = uint(LIGHT_INDEX_NONE);
@@ -170,77 +176,48 @@ void q2SampleRestirLights(const uint seed, const int2 pix, const int2 regularPix
 
     const uint pixelCount = resolution.x * resolution.y;
     const uint parity = globalUniform.frameId & 1u;
-    const uint currentBase = parity * pixelCount;
     const uint historyBase = (parity ^ 1u) * pixelCount;
-    const uint currentIndex = currentBase + q2RestirPixelIndex(pix, resolution);
 
     const uint count = globalUniform.lightCount;
 
     if (count == 0u)
     {
-        restirReservoirs[currentIndex] = outReservoir;
         return;
     }
 
     const uint candidates = min(min(max(globalUniform.restirParams.y, 1u), count),
-                                Q2_RESTIR_MAX_CANDIDATES);
+                                min(Q2_RESTIR_MAX_CANDIDATES, 8u));
 
     for (uint j = 0u; j < candidates; j++)
     {
         const uint salt = (uint)Q2_RNG_RESTIR_BASE + j * 4u;
+        const float2 propRng = float2(rnd24(seed, salt), rnd24(seed, salt + 1u));
+
+        uint  lightIndex = uint(LIGHT_INDEX_NONE);
+        float lightPdf = 0.0;
 
         if (gridCell >= 0)
         {
-            const float3 rng = float3(
-                rnd24(seed, salt),
-                rnd24(seed, salt + 1u),
-                rnd24(seed, salt + 2u));
-
-            uint  lightIndex = uint(LIGHT_INDEX_NONE);
-            uint  lightSlot = 0u;
-            float lightPdf = 0.0;
-            float lightMass = 0.0;
-
-            q2SampleGridLights(gridCell, surf.position, surf.normal, surf.toViewerDir,
-                               phongExp, phongScale, phongWeight, rng,
-                               lightIndex, lightSlot, lightPdf, lightMass);
-
-            if (lightIndex != uint(LIGHT_INDEX_NONE) && lightPdf > 0.0)
-            {
-                const float target = q2RestirTarget(lightSources[lightIndex], surf.position,
-                                                    surf.normal, surf.toViewerDir,
-                                                    phongExp, phongScale, phongWeight);
-                q2RestirAddSample(outReservoir, lightIndex, target / lightPdf, target,
-                                  rnd16(seed, salt + 3u));
-            }
+            q2ProposeGridLightRestir(gridCell, propRng, lightIndex, lightPdf);
         }
-        else
-        {
-            const uint lightIndex = (uint)LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET +
-                min((uint)(rnd16(seed, salt) * float(count)), count - 1u);
-            const float target = q2RestirTarget(lightSources[lightIndex], surf.position,
-                                                surf.normal, surf.toViewerDir,
-                                                phongExp, phongScale, phongWeight);
 
-            q2RestirAddSample(outReservoir, lightIndex, target * float(count), target,
-                              rnd16(seed, salt + 1u));
+        if (lightIndex == uint(LIGHT_INDEX_NONE) || !(lightPdf > 0.0))
+        {
+            q2ProposeClusterLightRestir(cluster, propRng, lightIndex, lightPdf);
         }
-    }
 
-    if (!q2RestirIsUsable(outReservoir))
-    {
-        for (uint j = 0u; j < candidates; j++)
+        if (lightIndex == uint(LIGHT_INDEX_NONE) || !(lightPdf > 0.0))
         {
-            const uint salt = (uint)Q2_RNG_RESTIR_FALLBACK_BASE + j * 4u;
-            const uint lightIndex = (uint)LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET +
+            lightIndex = (uint)LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET +
                 min((uint)(rnd16(seed, salt + 2u) * float(count)), count - 1u);
-            const float target = q2RestirTarget(lightSources[lightIndex], surf.position,
-                                                surf.normal, surf.toViewerDir,
-                                                phongExp, phongScale, phongWeight);
-
-            q2RestirAddSample(outReservoir, lightIndex, target * float(count), target,
-                              rnd16(seed, salt + 3u));
+            lightPdf = 1.0 / float(count);
         }
+
+        const float target = q2RestirTarget(lightSources[lightIndex], surf.position,
+                                            surf.normal, surf.toViewerDir,
+                                            phongExp, phongScale, phongWeight);
+        q2RestirAddSample(outReservoir, lightIndex, target / lightPdf, target,
+                          rnd16(seed, salt + 3u));
     }
 
     if (globalUniform.frameId > 0u && globalUniform.restirParams.z == 0u)
@@ -271,30 +248,33 @@ void q2SampleRestirLights(const uint seed, const int2 pix, const int2 regularPix
             if (q2RestirSurfaceMatches(previousSurface, surf))
             {
                 q2RestirMergeHistory(outReservoir, historyBase, resolution, historyPacked, surf,
-                                     phongExp, phongScale, phongWeight, seed,
+                                     phongExp, phongScale, phongWeight, 16u, seed,
                                      Q2_RNG_RESTIR_TEMPORAL);
             }
         }
 
-        for (uint tap = 0u; tap < Q2_RESTIR_SPATIAL_TAPS; tap++)
+        if (count > 1u)
         {
-            const int2 tapPixel = clamp(historyRegular + q2RestirSpatialOffset(tap),
-                                        int2(0, 0), maxPixel);
-            const int2 tapPacked = getCheckerboardPix(tapPixel);
-            const Surface tapSurface = fetchGbufferSurface_NoAlbedoViewDir_Prev(tapPacked);
-
-            if (!q2RestirSurfaceMatches(tapSurface, surf))
+            for (uint tap = 0u; tap < Q2_RESTIR_SPATIAL_TAPS; tap++)
             {
-                continue;
-            }
+                const int2 tapPixel = clamp(historyRegular + q2RestirSpatialOffset(tap),
+                                            int2(0, 0), maxPixel);
+                const int2 tapPacked = getCheckerboardPix(tapPixel);
+                const Surface tapSurface = fetchGbufferSurface_NoAlbedoViewDir_Prev(tapPacked);
 
-            q2RestirMergeHistory(outReservoir, historyBase, resolution, tapPacked, surf,
-                                 phongExp, phongScale, phongWeight, seed,
-                                 Q2_RNG_RESTIR_SPATIAL_BASE + tap);
+                if (!q2RestirSurfaceMatches(tapSurface, surf))
+                {
+                    continue;
+                }
+
+                q2RestirMergeHistory(outReservoir, historyBase, resolution, tapPacked, surf,
+                                     phongExp, phongScale, phongWeight, 4u, seed,
+                                     Q2_RNG_RESTIR_SPATIAL_BASE + tap);
+            }
         }
     }
 
-    q2RestirClampSamples(outReservoir, Q2_RESTIR_MAX_SAMPLES);
+    q2RestirClampSamples(outReservoir, 24u);
 
     if (!q2RestirIsUsable(outReservoir))
     {
@@ -308,8 +288,6 @@ void q2SampleRestirLights(const uint seed, const int2 pix, const int2 regularPix
     {
         outWeight = q2RestirWeight(outReservoir);
     }
-
-    restirReservoirs[currentIndex] = outReservoir;
 }
 
 #endif

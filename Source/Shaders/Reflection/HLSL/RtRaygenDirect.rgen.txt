@@ -2,7 +2,7 @@
 # Toolchain: dxc libdxcompiler.so: 1.9(dev;5049-d72f75ee); spirv-dis SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee9
 === block set 11 binding 0
 
-[0] offset 0 array[6](uint32) stride 4
+[0] offset 0 array[10](uint32) stride 4
 === block set 2 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
@@ -131,6 +131,14 @@
 [123] offset 3376 uint32
 [124] offset 3380 uint32
 [125] offset 3384 uint32
+[126] offset 3388 uint32
+[127] offset 3392 v4(float32)
+[128] offset 3408 array[8](v4(float32)) stride 16
+[129] offset 3536 v4(float32)
+[130] offset 3552 v4(uint32)
+[131] offset 3568 v4(uint32)
+[132] offset 3584 v4(uint32)
+[133] offset 3600 v4(float32)
 === block set 6 binding 0
 
 [0] offset 0 v3(float32)
@@ -156,6 +164,28 @@
 [1] offset 4 uint32
 [2] offset 8 float32
 [3] offset 12 float32
+=== block set 6 binding 12
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 6 binding 13
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 6 binding 16
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 6 binding 17
+
+[0] offset 0 uint32
+[1] offset 4 uint32
+[2] offset 8 float32
+[3] offset 12 float32
+=== block set 6 binding 2
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 6 binding 23
+
+[0] offset 0 uint32
+[1] offset 4 float32
 === block set 6 binding 4
 
 [0] offset 0 array[](uint32) stride 4
@@ -225,6 +255,10 @@ image:2D:0:0:0:2:R32ui
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 140: storage class
 UniformConstant
+=== descriptor set 1 binding 141
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 141: storage class
+UniformConstant
 === descriptor set 1 binding 142
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 142: storage class
@@ -237,7 +271,15 @@ image:2D:0:0:0:2:R32ui
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 154: storage class
 UniformConstant
+=== descriptor set 1 binding 155
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 155: storage class
+UniformConstant
 === descriptor set 1 binding 15: storage class
+UniformConstant
+=== descriptor set 1 binding 166
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 166: storage class
 UniformConstant
 === descriptor set 1 binding 23
 image:2D:0:0:0:2:Rgba16f
@@ -294,6 +336,30 @@ StorageBuffer
 === descriptor set 6 binding 11
 struct nonwritable
 === descriptor set 6 binding 11: storage class
+StorageBuffer
+=== descriptor set 6 binding 12
+struct nonwritable
+=== descriptor set 6 binding 12: storage class
+StorageBuffer
+=== descriptor set 6 binding 13
+struct nonwritable
+=== descriptor set 6 binding 13: storage class
+StorageBuffer
+=== descriptor set 6 binding 16
+struct nonwritable
+=== descriptor set 6 binding 16: storage class
+StorageBuffer
+=== descriptor set 6 binding 17
+struct
+=== descriptor set 6 binding 17: storage class
+StorageBuffer
+=== descriptor set 6 binding 2
+struct nonwritable
+=== descriptor set 6 binding 23
+struct nonwritable
+=== descriptor set 6 binding 23: storage class
+StorageBuffer
+=== descriptor set 6 binding 2: storage class
 StorageBuffer
 === descriptor set 6 binding 4
 struct nonwritable

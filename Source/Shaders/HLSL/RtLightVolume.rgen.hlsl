@@ -166,7 +166,7 @@ void main()
     {
         const uint salt = Q2_RNG_VOLUME_BASE + ray * Q2_RNG_VOLUME_STRIDE;
         const float2 u = rnd16_2(seed, salt);
-        const float3 direction = sampleSphere(u.x, u.y);
+        const float3 direction = q2SampleVolumeRayDirection(ray, rayCount, u);
         const float3 rayOrigin = probePosition + direction * (0.01 * globalUniform.sceneUnitsPerHostUnit);
 
         if (globalUniform.radianceSplitParams.x != 0u)
@@ -200,12 +200,5 @@ void main()
     }
 
     q2LightVolumeNormalize(sh, rayCount);
-
-    for (uint band = 0u; band < 4u; band++)
-    {
-        for (uint channel = 0u; channel < 3u; channel++)
-        {
-            lightVolumeProbes[probeIndex].sh[band][channel] = sh[band][channel];
-        }
-    }
+    q2StoreLightVolumeProbeEma(probeIndex, sh, 0.25);
 }

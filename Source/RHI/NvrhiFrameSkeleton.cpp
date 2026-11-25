@@ -99,6 +99,33 @@ const ShGlobalUniform *PrepareTracedFrameUniform(const GlobalUniform *globalUnif
     return uniform;
 }
 
+void PatchUniformBeforeUpload(ShGlobalUniform *data, const rhi::RhiAccelStructs *accelStructs,
+                              uint32_t frameIndex, bool tracedFrame, bool resetHistory)
+{
+    data->restirParams[2] = resetHistory ? 1u : 0u;
+    if (!tracedFrame || accelStructs == nullptr)
+    {
+        return;
+    }
+
+    int32_t instanceGeomInfoOffset[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};
+    int32_t instanceGeomInfoCount[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};
+    const uint32_t instanceCount = accelStructs->GetInstanceGeometryInfo(
+        instanceGeomInfoOffset, instanceGeomInfoCount);
+
+    if (instanceCount > 0)
+    {
+        std::copy_n(instanceGeomInfoOffset, instanceCount, data->instanceGeomInfoOffset);
+        std::copy_n(instanceGeomInfoCount, instanceCount, data->instanceGeomCount);
+    }
+
+    // The traced particle half is effective only while this frame's TLAS really carries the
+    // proxy instance: the raster particle discard reads the same flag, and without the
+    // traced stand-ins it would leave holes where the sprites are.
+    data->glassParticles =
+        (data->glassParticles != 0u && accelStructs->GetParticleProxyBuffer(frameIndex) != nullptr) ? 1u : 0u;
+}
+
 // The present's constant buffer: exposure.x scales the linear source before the shader's
 // x / (1 + x) curve, exposure.y selects the vertical mirror of the sample coordinate (the traced
 // modes' images follow the engine's convention and the raster modes NVRHI's), exposure.z enables
@@ -1179,29 +1206,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
     // engine's own list. A frame whose build produced no instance list leaves the CPU copy alone.
     if (sky.uniform != nullptr && worldUniformBuffer != nullptr)
     {
-        sky.uniform->GetData()->restirParams[2] = resetHistory ? 1u : 0u;
-        if (tracedFrame && accelStructs != nullptr)
-        {
-            int32_t instanceGeomInfoOffset[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};
-            int32_t instanceGeomInfoCount[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};
-            const uint32_t instanceCount = accelStructs->GetInstanceGeometryInfo(
-                instanceGeomInfoOffset, instanceGeomInfoCount);
-
-            if (instanceCount > 0)
-            {
-                memcpy(sky.uniform->GetData()->instanceGeomInfoOffset, instanceGeomInfoOffset,
-                       instanceCount * sizeof(int32_t));
-                memcpy(sky.uniform->GetData()->instanceGeomCount, instanceGeomInfoCount,
-                       instanceCount * sizeof(int32_t));
-            }
-
-            // The traced particle half is effective only while this frame's TLAS really carries the
-            // proxy instance: the raster particle discard reads the same flag, and without the
-            // traced stand-ins it would leave holes where the sprites are.
-            sky.uniform->GetData()->glassParticles =
-                sky.uniform->GetData()->glassParticles != 0 &&
-                accelStructs->GetParticleProxyBuffer(frameIndex) != nullptr;
-        }
+        PatchUniformBeforeUpload(sky.uniform->GetData(), accelStructs, frameIndex, tracedFrame, resetHistory);
 
         // A4.5: fltEnable is no longer forced - the engine's cvar-driven value selects the
         // denoiser, and the traced branch below derives `filterEnabled` from the same bytes it

@@ -803,7 +803,7 @@ private:
         particle.position[2] = 1.85f;
         particle.packedColor = 0xE0E0E0E0u;
         particle.size = 0.9f;
-        particle.cluster = 0xFFFFFFFFu;
+        particle.cluster = 1u;
 
         QrParticleUploadInfo info = {};
         info.pPoints = &particle;

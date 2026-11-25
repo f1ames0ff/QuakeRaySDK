@@ -49,7 +49,7 @@ void TestDefaults()
     qray::LightVolume volume;
     const qray::LightVolume::Stats &stats = volume.GetStats();
 
-    CHECK(qray::LightVolume::kProbeCount == 152576u, "the probe count must be 6 * 16^3 + 128 * 10^3");
+    CHECK(qray::LightVolume::kProbeCount == 32576u, "the probe count must be 6 * 16^3 + 8 * 10^3");
     CHECK(stats.cascades == 6u, "six cascades");
     CHECK(stats.probesPerCascade == 4096u, "16^3 probes per cascade");
     CHECK(stats.localVolumes == qray::LightVolume::kMaxLocalVolumes, "the local slots are reported");
@@ -194,7 +194,7 @@ void TestLocalProbeIndex()
 {
     qray::LightVolume volume;
     const uint32_t first = volume.GetLocalProbeIndex(0, 0, 0, 0);
-    const uint32_t last = volume.GetLocalProbeIndex(127, 9, 9, 9);
+    const uint32_t last = volume.GetLocalProbeIndex(7, 9, 9, 9);
 
     CHECK(first == qray::LightVolume::kCascadeProbeCount, "local probes start after the cascades");
     CHECK(last < qray::LightVolume::kProbeCount, "the last local probe must be inside the storage");

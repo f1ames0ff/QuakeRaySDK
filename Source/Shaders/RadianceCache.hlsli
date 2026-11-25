@@ -183,6 +183,10 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const float3
     {
         rayStatsAdd(RAY_STATS_CATEGORY_CACHE_ACTIVE, 1);
     }
+    else if (radianceCache[chosenSlot].key == key)
+    {
+        return;
+    }
 
     // Multi-frame reuse: a revisited cell accumulates its radiance with an exponential moving
     // average capped at 64 samples, instead of overwriting the previous value. pad.x is the count.

@@ -678,6 +678,7 @@ GLOBAL_UNIFORM_MEMBERS = [
     (UINT32, 1, "__pad7",                         1),
     (UINT32, 1, "__pad8",                         1),
     (UINT32, 1, "__pad9",                         1),
+    (UINT32, 1, "__pad10",                        1),
 
     # id Tech 8 lighting uniforms appended at tail (16-byte aligned vec4/uvec4 members).
     (FLOAT32, 4, "lightVolumeParams",             1),

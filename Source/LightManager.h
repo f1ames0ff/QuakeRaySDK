@@ -118,6 +118,8 @@ public:
 
     void SetGridReachOverrides(const uint64_t *pUids, const float *pReaches, uint32_t count);
     void FinalizeLightGrid(uint32_t frameIndex, bool enabled, const float viewOrigin[3], uint32_t frameId);
+    bool IsFinalizedGridEnabled() const { return finalizedGridEnabled; }
+    uint64_t GetFinalizedGridRevision() const { return finalizedGridRevision; }
 
     void GetLightGridStats(QrLightGridStats *pStats) const;
     void GetLightGridList(uint32_t cell, uint64_t *pUniqueIds, uint32_t maxCount, uint32_t *pCount) const;
@@ -250,12 +252,17 @@ private:
     Buffer                      lightGridTail;
     bool                        gridSourcesCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
     uint32_t                    publishedGridSources[MAX_FRAMES_IN_FLIGHT] = {};
+    uint64_t                    publishedSlotGridHash[MAX_FRAMES_IN_FLIGHT] = {};
+    bool                        publishedSlotGridHashValid[MAX_FRAMES_IN_FLIGHT] = {};
     std::vector<LightGridSource> nativeGridSources;
     std::unordered_map<uint64_t, float> gridReachOverrides;
     bool                        gridReachOverridesActive = false;
     std::vector<LightGridSource> finalizedGridSources;
     float                       finalizedGridViewOrigin[3] = {};
     bool                        finalizedGridEnabled = false;
+    uint64_t                    finalizedGridHash = 0;
+    bool                        finalizedGridHashValid = false;
+    uint64_t                    finalizedGridRevision = 1;
     mutable LightGrid           lightGridOracle;
     mutable QrLightGridStats    lightGridStats{};
     mutable bool                lightGridOracleDirty = false;

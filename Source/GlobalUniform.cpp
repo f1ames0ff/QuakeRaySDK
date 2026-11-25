@@ -17,7 +17,16 @@
 
 #include "GlobalUniform.h"
 
+#include <cstddef>
+
 #include "Generated/ShaderCommonC.h"
+
+static_assert(offsetof(qray::ShGlobalUniform, lightVolumeParams) == 3392,
+              "ShGlobalUniform::lightVolumeParams must stay 16-byte aligned with HLSL cbuffer");
+static_assert(offsetof(qray::ShGlobalUniform, transparencyFroxelParams) == 3584,
+              "ShGlobalUniform::transparencyFroxelParams must match HLSL cbuffer offset");
+static_assert(sizeof(qray::ShGlobalUniform) == 3616 && (sizeof(qray::ShGlobalUniform) % 16) == 0,
+              "ShGlobalUniform size must match HLSL cbuffer layout");
 
 using namespace qray;
 

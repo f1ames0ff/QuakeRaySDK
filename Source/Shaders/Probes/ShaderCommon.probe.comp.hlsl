@@ -100,10 +100,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          float(globalUniform.glassBlur) + float(globalUniform.glassDenoise) +
          float(globalUniform.glassParticles) + globalUniform.sceneUnitsPerHostUnit +
          float(globalUniform.__pad7) + float(globalUniform.__pad8) + float(globalUniform.__pad9) +
-         globalUniform.lightVolumeParams.x + globalUniform.lightVolumeLocalParams[0].x +
-         globalUniform.radianceCacheParams.x + float(globalUniform.giReservoirParams.x) +
-         float(globalUniform.radianceSplitParams.x) + float(globalUniform.transparencyFroxelParams.x) +
-         globalUniform.transparencyFroxelBlendParams.x;
+         float(globalUniform.__pad10) + globalUniform.lightVolumeParams.x +
+         globalUniform.lightVolumeLocalParams[0].x + globalUniform.radianceCacheParams.x +
+         float(globalUniform.giReservoirParams.x) + float(globalUniform.radianceSplitParams.x) +
+         float(globalUniform.transparencyFroxelParams.x) + globalUniform.transparencyFroxelBlendParams.x;
 
     // ShVertPreprocessing
     v += float(pushConstant.push.tlasInstanceCount) + float(pushConstant.push.tlasInstanceIsDynamicBits[0]);

@@ -482,15 +482,19 @@ RhiRtDirectPass::~RhiRtDirectPass()
     restirReservoirElements = 0;
     lightVolumeProbes = nullptr;
     lightVolumeHits = nullptr;
+    lightVolumeHitsByteSize = 0;
     volumeShaderTable = nullptr;
     volumePipeline = nullptr;
     volumeShadeShaderTable = nullptr;
     volumeShadePipeline = nullptr;
     volumeRaygenShader = nullptr;
     volumeShadeShader = nullptr;
+    lightVolumeOriginInitialized = false;
     radianceCache = nullptr;
     radianceCacheActiveTags = nullptr;
+    radianceCacheActiveTagsClearPending = false;
     transparencyFroxels = nullptr;
+    allocatedFroxelProbes = 0;
     froxelFillPipeline = nullptr;
     froxelFillShader = nullptr;
     gridBuildPipeline = nullptr;
@@ -830,6 +834,13 @@ void RhiRtDirectPass::ReleaseTargets()
     {
         ReleaseTarget(target);
     }
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        lightSetPrepared[i] = false;
+        lightSetPreparedFrame[i] = 0;
+    }
+    builtGridRevision = 0;
+    gpuGridDisabledCleared = false;
 }
 
 void RhiRtDirectPass::ReleaseFramebufferTarget(Target &target)
@@ -1118,7 +1129,23 @@ bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t
 
     if (gridBuildPipeline != nullptr && PrepareGridBuildSet(targets[frameIndex]))
     {
-        BuildLightGrid(pCommandList, frameIndex);
+        const bool gridEnabled = lightManager->IsFinalizedGridEnabled();
+        const uint64_t gridRevision = lightManager->GetFinalizedGridRevision();
+        if (!gridEnabled)
+        {
+            if (!gpuGridDisabledCleared)
+            {
+                BuildLightGrid(pCommandList, frameIndex);
+                gpuGridDisabledCleared = true;
+                builtGridRevision = 0;
+            }
+        }
+        else if (builtGridRevision != gridRevision)
+        {
+            BuildLightGrid(pCommandList, frameIndex);
+            builtGridRevision = gridRevision;
+            gpuGridDisabledCleared = false;
+        }
     }
 
     if (froxelFillPipeline != nullptr && targets[frameIndex].uniformSet != nullptr)
@@ -1207,7 +1234,7 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
             }
         }
 
-        std::memcpy(target.lightHandles, rawBuffers, sizeof(target.lightHandles));
+        std::copy_n(rawBuffers, LIGHT_BUFFER_COUNT, target.lightHandles);
     }
 
     TrackOwnedLightBuffers(pCommandList);
@@ -1606,10 +1633,38 @@ void RhiRtDirectPass::CreateFroxelFillPipeline()
     }
 }
 
+bool RhiRtDirectPass::EnsureTransparencyFroxelsCapacity(uint32_t desiredProbes)
+{
+    if (!created || device == nullptr || desiredProbes == 0u || desiredProbes == allocatedFroxelProbes)
+    {
+        return true;
+    }
+
+    nvrhi::BufferHandle nextBuffer;
+    if (!CreateUavBuffer(uint64_t(desiredProbes) * sizeof(TransparencyFroxelProbe),
+                         static_cast<uint32_t>(sizeof(TransparencyFroxelProbe)),
+                         "RhiRtDirectPass transparency froxels", nextBuffer))
+    {
+        return false;
+    }
+
+    if (transparencyFroxels != nullptr && frameContext != nullptr)
+    {
+        frameContext->Retire(transparencyFroxels);
+    }
+
+    transparencyFroxels = nextBuffer;
+    allocatedFroxelProbes = desiredProbes;
+    transparencyFroxelsClearPending = true;
+    InvalidateLightSets();
+    return true;
+}
+
 void RhiRtDirectPass::ConfigureTransparencyFroxels(bool enabled, uint32_t probeCount)
 {
     transparencyFroxelsEnabled = enabled;
     transparencyFroxelProbeCount = std::clamp(probeCount, 1u, TransparencyFroxelVolume::kHighProbeCount);
+    EnsureTransparencyFroxelsCapacity(enabled ? transparencyFroxelProbeCount : 1u);
 }
 
 void RhiRtDirectPass::DispatchTransparencyFroxels(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
@@ -1734,6 +1789,8 @@ void RhiRtDirectPass::InvalidateLightSets()
         lightSetPrepared[i] = false;
         lightSetPreparedFrame[i] = 0;
     }
+    builtGridRevision = 0;
+    gpuGridDisabledCleared = false;
 }
 
 bool RhiRtDirectPass::CreateUavBuffer(uint64_t byteSize, uint32_t stride, const char *pDebugName,
@@ -1757,6 +1814,36 @@ bool RhiRtDirectPass::CreateUavBuffer(uint64_t byteSize, uint32_t stride, const 
     return true;
 }
 
+bool RhiRtDirectPass::EnsureLightVolumeHitsCapacity(bool needFullHits)
+{
+    const uint64_t desiredBytes = needFullHits
+        ? LIGHT_VOLUME_HIT_BYTE_SIZE
+        : uint64_t(LIGHT_VOLUME_HIT_STRIDE);
+
+    if (!created || device == nullptr || desiredBytes == lightVolumeHitsByteSize)
+    {
+        return true;
+    }
+
+    nvrhi::BufferHandle nextBuffer;
+    if (!CreateUavBuffer(desiredBytes, LIGHT_VOLUME_HIT_STRIDE,
+                         "RhiRtDirectPass light-volume hit records", nextBuffer))
+    {
+        return false;
+    }
+
+    if (lightVolumeHits != nullptr && frameContext != nullptr)
+    {
+        frameContext->Retire(lightVolumeHits);
+    }
+
+    lightVolumeHits = nextBuffer;
+    lightVolumeHitsByteSize = desiredBytes;
+    lightVolumeHitsClearPending = true;
+    InvalidateLightSets();
+    return true;
+}
+
 bool RhiRtDirectPass::CreateIdTech8PassBuffers()
 {
     static_assert(TransparencyFroxelVolume::kProbeCount == 64u * 32u * 64u,
@@ -1766,7 +1853,7 @@ bool RhiRtDirectPass::CreateIdTech8PassBuffers()
         !CreateUavBuffer(uint64_t(LIGHT_VOLUME_PROBE_COUNT) * sizeof(LightVolumeProbe),
                          static_cast<uint32_t>(sizeof(LightVolumeProbe)),
                          "RhiRtDirectPass light-volume probes", lightVolumeProbes) ||
-        !CreateUavBuffer(LIGHT_VOLUME_HIT_BYTE_SIZE, LIGHT_VOLUME_HIT_STRIDE,
+        !CreateUavBuffer(uint64_t(LIGHT_VOLUME_HIT_STRIDE), LIGHT_VOLUME_HIT_STRIDE,
                          "RhiRtDirectPass light-volume hit records", lightVolumeHits) ||
         !CreateUavBuffer(uint64_t(RadianceCache::kEntryCount) * sizeof(RadianceCacheEntry),
                          static_cast<uint32_t>(sizeof(RadianceCacheEntry)),
@@ -1774,16 +1861,19 @@ bool RhiRtDirectPass::CreateIdTech8PassBuffers()
         !CreateUavBuffer(uint64_t(RadianceCache::kEntryCount) * sizeof(uint32_t),
                          sizeof(uint32_t),
                          "RhiRtDirectPass radiance-cache active tags", radianceCacheActiveTags) ||
-        !CreateUavBuffer(uint64_t(TransparencyFroxelVolume::kHighProbeCount) * sizeof(TransparencyFroxelProbe),
+        !CreateUavBuffer(sizeof(TransparencyFroxelProbe),
                          static_cast<uint32_t>(sizeof(TransparencyFroxelProbe)),
                          "RhiRtDirectPass transparency froxels", transparencyFroxels))
     {
         return false;
     }
 
+    lightVolumeHitsByteSize = LIGHT_VOLUME_HIT_STRIDE;
+    allocatedFroxelProbes = 1u;
     lightVolumeClearPending = true;
     lightVolumeHitsClearPending = true;
     radianceCacheClearPending = true;
+    radianceCacheActiveTagsClearPending = true;
     transparencyFroxelsClearPending = true;
     return true;
 }
@@ -1930,11 +2020,12 @@ void RhiRtDirectPass::ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pComman
 {
     const std::pair<const nvrhi::BufferHandle &, bool *> items[] =
     {
-        { restirReservoir,     &restirReservoirClearPending },
-        { lightVolumeProbes,   &lightVolumeClearPending },
-        { lightVolumeHits,     &lightVolumeHitsClearPending },
-        { radianceCache,       &radianceCacheClearPending },
-        { transparencyFroxels, &transparencyFroxelsClearPending },
+        { restirReservoir,         &restirReservoirClearPending },
+        { lightVolumeProbes,       &lightVolumeClearPending },
+        { lightVolumeHits,         &lightVolumeHitsClearPending },
+        { radianceCache,           &radianceCacheClearPending },
+        { radianceCacheActiveTags, &radianceCacheActiveTagsClearPending },
+        { transparencyFroxels,     &transparencyFroxelsClearPending },
     };
 
     for (const auto &[buf, pending] : items)
@@ -1958,6 +2049,7 @@ bool RhiRtDirectPass::ConfigureLightVolume(bool enabled, const float cameraPosit
     }
 
     lightVolumeSplitEnabled = split;
+    EnsureLightVolumeHitsCapacity(enabled && split);
 
     const uint32_t localCount = std::min(localVolumeCount, 8u);
     static_assert(sizeof(lightVolumeLocalPrev) == 32 * sizeof(float));
@@ -1977,8 +2069,6 @@ bool RhiRtDirectPass::ConfigureLightVolume(bool enabled, const float cameraPosit
         {
             std::fill_n(&lightVolumeLocalPrev[0][0], 32, 0.0f);
         }
-
-        lightVolumeClearPending = true;
     }
 
     if (!enabled)
@@ -1994,10 +2084,17 @@ bool RhiRtDirectPass::ConfigureLightVolume(bool enabled, const float cameraPosit
         snapped[axis] = std::floor(cameraPosition[axis] / LightVolume::kSnap + 0.5f) * LightVolume::kSnap;
     }
 
-    if (!std::equal(snapped, snapped + 3, lightVolumeOrigin))
+    if (!lightVolumeOriginInitialized || !std::equal(snapped, snapped + 3, lightVolumeOrigin))
     {
+        const float dx = snapped[0] - lightVolumeOrigin[0];
+        const float dy = snapped[1] - lightVolumeOrigin[1];
+        const float dz = snapped[2] - lightVolumeOrigin[2];
+        if (!lightVolumeOriginInitialized || (dx * dx + dy * dy + dz * dz > 64.0f * 64.0f))
+        {
+            lightVolumeClearPending = true;
+        }
         std::copy_n(snapped, 3, lightVolumeOrigin);
-        lightVolumeClearPending = true;
+        lightVolumeOriginInitialized = true;
     }
 
     lightVolumeEnabled = true;
@@ -2025,7 +2122,9 @@ void RhiRtDirectPass::DispatchVolumeStage(nvrhi::ICommandList *pCommandList, con
     pCommandList->setRayTracingState(state);
 
     nvrhi::rt::DispatchRaysArguments args;
-    args.setDimensions(LightVolume::kProbesPerCascade + LightVolume::kProbesPerLocalVolume, 1, 1);
+    const uint32_t totalProbes = LightVolume::kProbesPerCascade +
+        (lightVolumeLocalCount > 0u ? LightVolume::kProbesPerLocalVolume : 0u);
+    args.setDimensions(totalProbes, 1, 1);
     pCommandList->dispatchRays(args);
 }
 
@@ -2053,8 +2152,10 @@ void RhiRtDirectPass::DispatchLightVolume(nvrhi::ICommandList *pCommandList, uin
         return;
     }
 
-    pCommandList->setBufferState(lightVolumeHits, nvrhi::ResourceStates::CopyDest);
+    pCommandList->setBufferState(lightVolumeHits, nvrhi::ResourceStates::ShaderResource);
+    pCommandList->commitBarriers();
     pCommandList->setBufferState(lightVolumeHits, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
     DispatchVolumeStage(pCommandList, target, frameIndex, volumeShadeShaderTable);
 }
 
