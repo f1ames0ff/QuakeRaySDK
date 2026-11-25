@@ -87,6 +87,8 @@
 #include "RaygenCommon.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Q2LightLists.hlsli"
+#include "LightVolumeGpu.hlsli"
+#include "RadianceCache.hlsli"
 
 #define Q2_RNG_INDIR_CELL_SELECT 220
 #define Q2_RNG_INDIR_LIGHT_POINT 223
@@ -239,35 +241,47 @@ float3 processSecondDiffuseBounce(const uint seed, const Surface surf, const flo
         return getSkyAmbientMultiplied( bounceDir, SKY_DIFFUSE_BOUNCE_LOD ) * oneOverPdf;
     }
 
-    // Q2RTX processes analytic lights only in the first bounce pass, so the second bounce
-    // of the diffuse path is lit by the sky it can reach and by the sun alone: the
-    // `get_direct_illumination` call sits behind `spec_bounce_index == 0` and the light
-    // list would otherwise be sampled twice for the same pixel.
-    const float sunAttenuation = q2SunBounceAttenuation(
-        length( hitSurf.position - surf.position ), globalUniform.sunBounce.x );
+    const float bounceBrdf = evalBRDFLambertian( 1.0 ) * max( dot( surf.normal, bounceDir ), 0.0 );
+
+    float3 cachedRadiance;
+    if ( q2RadianceCacheGet( hitSurf.position, hitSurf.normalGeom, cachedRadiance ) )
+    {
+        return bounceBrdf * cachedRadiance * oneOverPdf;
+    }
 
     float3 directDiffuse = (float3)0.0;
+    float3 volumeIrradiance;
 
-    if ( globalUniform.directionalLightExists != 0 && sunAttenuation > 0.0 )
+    if ( q2EvaluateLightVolumeIrradiance( hitSurf.position, hitSurf.normal, volumeIrradiance ) )
     {
-        const DirectionalLight sun =
-            decodeAsDirectionalLight( lightSources[ LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET ] );
-        const float2 sunRnd = rnd16_2( seed, Q2_RNG_INDIR2_SUN_DISK ) * 0.99;
-        const LightSample sunLight = sampleDirectionalLight( sun, hitSurf.position, sunRnd );
+        directDiffuse = volumeIrradiance * evalBRDFLambertian( 1.0 );
+    }
+    else
+    {
+        const float sunAttenuation = q2SunBounceAttenuation(
+            length( hitSurf.position - surf.position ), globalUniform.sunBounce.x );
 
-        if ( getLuminance( sunLight.color ) > 0.0 )
+        if ( globalUniform.directionalLightExists != 0 && sunAttenuation > 0.0 )
         {
-            bool sunTraced;
-            const float3 sunVis = traceSunVisibility( hitSurf, sunLight, sunTraced );
+            const DirectionalLight sun =
+                decodeAsDirectionalLight( lightSources[ LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET ] );
+            const float2 sunRnd = rnd16_2( seed, Q2_RNG_INDIR2_SUN_DISK ) * 0.99;
+            const LightSample sunLight = sampleDirectionalLight( sun, hitSurf.position, sunRnd );
 
-            if ( sunTraced )
+            if ( getLuminance( sunLight.color ) > 0.0 )
             {
-                rayStatsAdd( RAY_STATS_CATEGORY_SHADOW_INDIRECT, 1 );
-            }
+                bool sunTraced;
+                const float3 sunVis = traceSunVisibility( hitSurf, sunLight, sunTraced );
 
-            float3 d;
-            shadeDiffuse( hitSurf, sunLight, 1.0, d );
-            directDiffuse += d * sunVis * sunAttenuation * globalUniform.sunBounce.y;
+                if ( sunTraced )
+                {
+                    rayStatsAdd( RAY_STATS_CATEGORY_SHADOW_INDIRECT, 1 );
+                }
+
+                float3 d;
+                shadeDiffuse( hitSurf, sunLight, 1.0, d );
+                directDiffuse += d * sunVis * sunAttenuation * globalUniform.sunBounce.y;
+            }
         }
     }
 
@@ -280,7 +294,7 @@ float3 processSecondDiffuseBounce(const uint seed, const Surface surf, const flo
             hitSurf.emission * hitSurf.albedo, bounceDist, oneOverPdf, 18.0 );
     }
 
-    return radiance * oneOverPdf;
+    return bounceBrdf * radiance * oneOverPdf;
 }
 
 void q2ShadeIndirect(const Surface surf, const float3 hitPos, const float3 hitRadiance,
@@ -591,6 +605,8 @@ void main()
             hitRadiance += q2RegularizeBounceEmission(
                 hitSurf.emission * hitSurf.albedo, bounceDist, oneOverSourcePdf, bounceCap );
         }
+
+        q2RadianceCachePut( hitSurf.position, hitSurf.normalGeom, hitRadiance );
     }
 
     float3 diffuse, specular;
@@ -614,6 +630,12 @@ void main()
     {
         SH sh = irradianceToSH( diffuse * skyBsdfWeight, safeNormalize( hitPos - surf.position ) );
         accumulateSH( sh, irradianceToSH( q2SkyNee( surf, seed ), surf.normal ), 1.0 );
+
+        SH volumeSh;
+        if ( q2SampleLightVolumeSH( surf.position, globalUniform.lightVolumeParams.y, volumeSh ) )
+        {
+            accumulateSH( sh, volumeSh, 1.0 );
+        }
 
         if ( indirDbg( INDIR_DBG_SANITY ) )
         {

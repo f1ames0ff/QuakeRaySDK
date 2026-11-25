@@ -1222,6 +1222,7 @@ private:
         tm.tonemapType = 0;
 
         QrDrawFrameIlluminationParams illum = {};
+        illum.idTech8Configured = QR_TRUE;
         illum.cellWorldSize = 2.0f;
         illum.giBounceRays = 1.0f;
         illum.enableSecondBounceForIndirect = QR_FALSE;

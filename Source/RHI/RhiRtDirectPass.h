@@ -231,6 +231,10 @@ public:
 
     bool ConfigureRestir(uint32_t width, uint32_t height, bool enabled);
 
+    bool ConfigureLightVolume(bool enabled, const float cameraPosition[3],
+                              uint32_t localVolumeCount, const float *localVolumeParams,
+                              bool split);
+
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtPrimaryPass::Render of the same slot. 'frameId' is the engine counter
     // (`ShGlobalUniform::frameId`, i.e. sky.uniform->GetData()->frameId) and 'lightStatsMode' the
@@ -374,6 +378,19 @@ private:
     bool CreateRestirReservoir(uint64_t elementCount);
     void ReleaseRestirReservoir();
     void InvalidateLightSets();
+    bool CreateUavBuffer(uint64_t byteSize, uint32_t stride, const char *pDebugName,
+                         nvrhi::BufferHandle &outBuffer);
+    bool CreateIdTech8PassBuffers();
+    bool CreateRayTracingPipelines();
+    bool BuildVolumePipeline(const nvrhi::ShaderHandle &shader, const char *pExportName,
+                             nvrhi::rt::PipelineHandle &outPipeline,
+                             nvrhi::rt::ShaderTableHandle &outTable);
+    void CreateVolumePipelines();
+    void TrackOwnedLightBuffers(nvrhi::ICommandList *pCommandList);
+    void ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pCommandList);
+    void DispatchVolumeStage(nvrhi::ICommandList *pCommandList, const Target &target,
+                             uint32_t frameIndex, const nvrhi::rt::ShaderTableHandle &table);
+    void DispatchLightVolume(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
 
     // The ranged statistics fill of the frame: it is recorded on the set-6 wrap of the engine's
     // statistics buffer inside 'target' (the same wrap the binding set binds, which is what makes
@@ -420,6 +437,26 @@ private:
     bool     restirEnabled = false;
     bool     restirRequested = false;
     bool     restirReservoirClearPending = false;
+
+    nvrhi::BufferHandle lightVolumeProbes;
+    nvrhi::BufferHandle lightVolumeHits;
+    nvrhi::rt::PipelineHandle volumePipeline;
+    nvrhi::rt::ShaderTableHandle volumeShaderTable;
+    nvrhi::rt::PipelineHandle volumeShadePipeline;
+    nvrhi::rt::ShaderTableHandle volumeShadeShaderTable;
+    nvrhi::ShaderHandle volumeRaygenShader;
+    nvrhi::ShaderHandle volumeShadeShader;
+    float    lightVolumeOrigin[3] = {};
+    uint32_t lightVolumeLocalCount = 0;
+    float    lightVolumeLocalPrev[8][4] = {};
+    bool     lightVolumeEnabled = false;
+    bool     lightVolumeSplitEnabled = false;
+    bool     lightVolumeClearPending = false;
+    bool     lightVolumeHitsClearPending = false;
+
+    nvrhi::BufferHandle radianceCache;
+    nvrhi::BufferHandle radianceCacheActiveTags;
+    bool     radianceCacheClearPending = false;
 
     // The frame id each slot's set 6 was prepared for: one preparation per frame, whether
     // EnsureLightSet (the reflect/refract sibling asking early) or Render made it.
