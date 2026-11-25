@@ -142,6 +142,7 @@ public:
     struct Buffers
     {
         VkBuffer lights;
+        VkBuffer prevToCur;
         VkBuffer listOffsets;
         VkBuffer listLights;
         VkBuffer lightStats;
@@ -166,6 +167,7 @@ public:
     struct FrameCopies
     {
         Copy lights;
+        Copy prevToCur;
         Copy listOffsets;
         Copy listLights;
         Copy clusterSkyVis;

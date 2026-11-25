@@ -26,6 +26,7 @@
 #include "../Framebuffers.h"
 #include "../Generated/ShaderCommonC.h"
 #include "../LightManager.h"
+#include "../RestirReservoir.h"
 
 #include <algorithm>
 #include <cstring>
@@ -118,7 +119,7 @@ struct FramebufferBinding
     bool isUAV;
 };
 
-constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 13;
+constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 18;
 constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_UNFILTERED_DIRECT,      true  }, //  14  framebufUnfilteredDirect
@@ -134,6 +135,11 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_RNG_SEED,            false }, // 245  framebufQ2RngSeed_Sampled
     { FB_IMAGE_INDEX_Q2_CLUSTER,             false }, // 247  framebufQ2Cluster_Sampled
     { FB_IMAGE_INDEX_Q2_SUBSURFACE,          false }, // 267  framebufQ2Subsurface_Sampled
+    { FB_IMAGE_INDEX_MOTION_DLSS,            false }, // 163  framebufMotionDlss_Sampled
+    { FB_IMAGE_INDEX_NORMAL_PREV,            false }, // 136  framebufNormal_Prev_Sampled
+    { FB_IMAGE_INDEX_NORMAL_GEOMETRY_PREV,   false }, // 138  framebufNormalGeometry_Prev_Sampled
+    { FB_IMAGE_INDEX_METALLIC_ROUGHNESS_PREV, false }, // 140 framebufMetallicRoughness_Prev_Sampled
+    { FB_IMAGE_INDEX_SURFACE_POSITION_PREV,  false }, // 152  framebufSurfacePosition_Prev_Sampled
 };
 
 // The engine raw binding of one entry: the UAV array for the storage images, the sampled array for
@@ -197,7 +203,7 @@ struct LightBufferBinding
     uint32_t structStride;
 };
 
-constexpr uint32_t LIGHT_BUFFER_COUNT = 14;
+constexpr uint32_t LIGHT_BUFFER_COUNT = 15;
 constexpr LightBufferBinding LIGHT_BUFFER_BINDINGS[LIGHT_BUFFER_COUNT] =
 {
     {
@@ -285,7 +291,16 @@ constexpr LightBufferBinding LIGHT_BUFFER_BINDINGS[LIGHT_BUFFER_COUNT] =
         uint64_t(sizeof(ShLightGridTail)) * Q2_LIGHT_GRID_CELLS,
         static_cast<uint32_t>(sizeof(ShLightGridTail)),
     },
+    {
+        BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR,
+        false,
+        uint64_t(sizeof(uint32_t)) * LightManager::LIGHT_ARRAY_ENTRY_COUNT,
+        static_cast<uint32_t>(sizeof(uint32_t)),
+    },
 };
+
+static_assert(sizeof(RestirReservoir) == 16,
+              "the shader's ShRestirReservoir is four 4-byte fields (Shaders/Restir.hlsli)");
 
 // The statistics buffer of the table above: the only item the light-statistics fill touches, and
 // the only one whose automatic barrier state the pass drives by hand.
@@ -302,7 +317,7 @@ static_assert(sizeof(ShLightEncoded) == 160,
 // copies into: the light-array prefix (binding 0), the list offsets (4), the list words (5), the
 // sky visibility (8), the DTAL group members (9) and the two overflow tail buffers (10, 11). The
 // statistics buffer (6) has no copy. The order is `FrameCopies`'s.
-constexpr uint32_t LIGHT_COPY_COUNT = 9;
+constexpr uint32_t LIGHT_COPY_COUNT = 10;
 constexpr uint32_t LIGHT_COPY_BUFFER_INDICES[LIGHT_COPY_COUNT] =
 {
     0, // lights
@@ -314,6 +329,7 @@ constexpr uint32_t LIGHT_COPY_BUFFER_INDICES[LIGHT_COPY_COUNT] =
     7, // tailEntries
     10, // gridHeader
     11, // gridSources
+    14, // prevToCur
 };
 
 const char *const LIGHT_BUFFER_DEBUG_NAMES[LIGHT_BUFFER_COUNT] =
@@ -332,6 +348,7 @@ const char *const LIGHT_BUFFER_DEBUG_NAMES[LIGHT_BUFFER_COUNT] =
     "q2 light grid sources",
     "q2 light grid counts",
     "q2 light grid tail",
+    "light index prev to cur",
 };
 
 // The descriptor of a native wrap of an engine device-local buffer that a shader reads as a
@@ -447,6 +464,8 @@ RhiRtDirectPass::~RhiRtDirectPass()
 
     lightLayout = nullptr;
     framebufferLayout = nullptr;
+    restirReservoir = nullptr;
+    restirReservoirElements = 0;
     gridBuildPipeline = nullptr;
     gridBuildLayout = nullptr;
     shadowAnyHitShader = nullptr;
@@ -669,43 +688,8 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    if (pTopLevel == nullptr)
+    if (!ValidateRenderInputs(pTopLevel, pFramebuffers, pUniformBuffer, vertexData))
     {
-        if (!warnedMissingTopLevel)
-        {
-            warnedMissingTopLevel = true;
-            LogMessage(print, "Warning: RHI: the direct RT pass got no top-level acceleration structure, the trace is skipped");
-        }
-        return;
-    }
-
-    if (pFramebuffers == nullptr)
-    {
-        if (!warnedMissingFramebuffers)
-        {
-            warnedMissingFramebuffers = true;
-            LogMessage(print, "Warning: RHI: the direct RT pass got no engine framebuffers, the trace is skipped");
-        }
-        return;
-    }
-
-    if (pUniformBuffer == nullptr)
-    {
-        if (!warnedMissingUniform)
-        {
-            warnedMissingUniform = true;
-            LogMessage(print, "Warning: RHI: the direct RT pass got no global uniform, the trace is skipped");
-        }
-        return;
-    }
-
-    if (!vertexData.IsComplete())
-    {
-        if (!warnedMissingVertexData)
-        {
-            warnedMissingVertexData = true;
-            LogMessage(print, "Warning: RHI: the direct RT pass got no vertex-data buffers, the trace is skipped");
-        }
         return;
     }
 
@@ -1215,6 +1199,7 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
         buffers.gridSources,
         buffers.gridCounts,
         buffers.gridTail,
+        buffers.prevToCur,
     };
 
     for (uint32_t i = 0; i < LIGHT_BUFFER_COUNT; i++)
@@ -1273,9 +1258,21 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
         std::memcpy(target.lightHandles, rawBuffers, sizeof(target.lightHandles));
     }
 
+    if (restirReservoir != nullptr)
+    {
+        pCommandList->beginTrackingBufferState(restirReservoir, nvrhi::ResourceStates::UnorderedAccess);
+    }
+
     if (!CreateTargetLightSet(target) || !RecordFrameLightCopies(pCommandList, target, frameIndex))
     {
         return false;
+    }
+
+    if (restirReservoirClearPending && restirReservoir != nullptr)
+    {
+        pCommandList->clearBufferUInt(restirReservoir, 0u);
+        pCommandList->setBufferState(restirReservoir, nvrhi::ResourceStates::UnorderedAccess);
+        restirReservoirClearPending = false;
     }
 
     // The statistics fill, on the same wrap the set binds and with the range the legacy
@@ -1322,6 +1319,9 @@ bool RhiRtDirectPass::CreatePassLayouts()
                              : nvrhi::BindingLayoutItem::StructuredBuffer_SRV(LIGHT_BUFFER_BINDINGS[i].binding));
         }
 
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
+            BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS));
+
         lightLayout = device->createBindingLayout(desc);
     }
 
@@ -1331,7 +1331,65 @@ bool RhiRtDirectPass::CreatePassLayouts()
         return false;
     }
 
-    return CreateGridBuildPipeline();
+    return CreateGridBuildPipeline() && CreateRestirReservoir(2u);
+}
+
+bool RhiRtDirectPass::ValidateRenderInputs(nvrhi::rt::IAccelStruct *pTopLevel,
+                                           const Framebuffers *pFramebuffers,
+                                           nvrhi::IBuffer *pUniformBuffer,
+                                           const RhiRtPrimaryPass::VertexData &vertexData)
+{
+    if (restirRequested && !restirEnabled)
+    {
+        if (!warnedRestirUnavailable)
+        {
+            warnedRestirUnavailable = true;
+            LogMessage(print, "Warning: RHI: the ReSTIR reservoir is unavailable, the direct trace is skipped");
+        }
+        return false;
+    }
+
+    if (pTopLevel == nullptr)
+    {
+        if (!warnedMissingTopLevel)
+        {
+            warnedMissingTopLevel = true;
+            LogMessage(print, "Warning: RHI: the direct RT pass got no top-level acceleration structure, the trace is skipped");
+        }
+        return false;
+    }
+
+    if (pFramebuffers == nullptr)
+    {
+        if (!warnedMissingFramebuffers)
+        {
+            warnedMissingFramebuffers = true;
+            LogMessage(print, "Warning: RHI: the direct RT pass got no engine framebuffers, the trace is skipped");
+        }
+        return false;
+    }
+
+    if (pUniformBuffer == nullptr)
+    {
+        if (!warnedMissingUniform)
+        {
+            warnedMissingUniform = true;
+            LogMessage(print, "Warning: RHI: the direct RT pass got no global uniform, the trace is skipped");
+        }
+        return false;
+    }
+
+    if (!vertexData.IsComplete())
+    {
+        if (!warnedMissingVertexData)
+        {
+            warnedMissingVertexData = true;
+            LogMessage(print, "Warning: RHI: the direct RT pass got no vertex-data buffers, the trace is skipped");
+        }
+        return false;
+    }
+
+    return true;
 }
 
 bool RhiRtDirectPass::CreateTargetLightSet(Target &target)
@@ -1351,6 +1409,9 @@ bool RhiRtDirectPass::CreateTargetLightSet(Target &target)
                             : nvrhi::BindingSetItem::StructuredBuffer_SRV(LIGHT_BUFFER_BINDINGS[i].binding,
                                                                            target.lightWraps[i]));
     }
+
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS, restirReservoir));
 
     target.lightSet = device->createBindingSet(setDesc, lightLayout);
 
@@ -1378,6 +1439,7 @@ bool RhiRtDirectPass::RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, 
         copies.tailEntries,
         copies.gridHeader,
         copies.gridSources,
+        copies.prevToCur,
     };
 
     for (uint32_t i = 0; i < LIGHT_COPY_COUNT; i++)
@@ -1554,6 +1616,104 @@ void RhiRtDirectPass::BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t
     const uint32_t groups = (uint32_t(Q2_LIGHT_GRID_CELLS) + 63u) / 64u;
     pCommandList->dispatch(groups, 1, 1);
     pCommandList->commitBarriers();
+}
+
+bool RhiRtDirectPass::ConfigureRestir(uint32_t width, uint32_t height, bool enabled)
+{
+    if (!created || device == nullptr)
+    {
+        return false;
+    }
+
+    restirRequested = enabled;
+
+    const uint32_t targetW = (enabled && width > 0 && height > 0) ? width : 0;
+    const uint32_t targetH = targetW != 0 ? height : 0;
+    const bool wantsFull = targetW != 0;
+
+    if (restirReservoir != nullptr && restirEnabled == wantsFull &&
+        restirWidth == targetW && restirHeight == targetH)
+    {
+        return true;
+    }
+
+    const uint64_t desiredElements = wantsFull ? uint64_t(targetW) * targetH * 2u : 2u;
+
+    if (!CreateRestirReservoir(desiredElements))
+    {
+        restirEnabled = false;
+        restirWidth = 0;
+        restirHeight = 0;
+        InvalidateLightSets();
+        return false;
+    }
+
+    restirEnabled = wantsFull;
+    restirWidth = targetW;
+    restirHeight = targetH;
+    InvalidateLightSets();
+    return true;
+}
+
+bool RhiRtDirectPass::CreateRestirReservoir(uint64_t elementCount)
+{
+    if (elementCount == 0u)
+    {
+        return false;
+    }
+
+    nvrhi::BufferDesc desc;
+    desc.byteSize = elementCount * sizeof(RestirReservoir);
+    desc.structStride = static_cast<uint32_t>(sizeof(RestirReservoir));
+    desc.canHaveUAVs = true;
+    desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    desc.debugName = "RhiRtDirectPass restir reservoirs";
+
+    nvrhi::BufferHandle createdBuffer = rhi::createBuffer(device, desc, desc.debugName);
+
+    if (createdBuffer == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the direct-light ReSTIR reservoir buffer");
+        return false;
+    }
+
+    ReleaseRestirReservoir();
+
+    restirReservoir = createdBuffer;
+    restirReservoirElements = elementCount;
+    restirReservoirClearPending = true;
+    return true;
+}
+
+void RhiRtDirectPass::ReleaseRestirReservoir()
+{
+    if (restirReservoir != nullptr && frameContext != nullptr)
+    {
+        frameContext->Retire(restirReservoir);
+    }
+
+    restirReservoir = nullptr;
+    restirReservoirElements = 0;
+    restirReservoirClearPending = false;
+}
+
+void RhiRtDirectPass::InvalidateLightSets()
+{
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        if (targets[i].lightSet != nullptr)
+        {
+            if (frameContext != nullptr)
+            {
+                frameContext->Retire(targets[i].lightSet);
+            }
+
+            targets[i].lightSet = nullptr;
+        }
+
+        lightSetPrepared[i] = false;
+        lightSetPreparedFrame[i] = 0;
+    }
 }
 
 void RhiRtDirectPass::RecordLightStatsFill(nvrhi::ICommandList *pCommandList, const Target &target,
