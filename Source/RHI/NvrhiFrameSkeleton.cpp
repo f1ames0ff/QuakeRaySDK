@@ -82,6 +82,11 @@ const ShGlobalUniform *PrepareTracedFrameUniform(const GlobalUniform *globalUnif
                                            localVolumeCount,
                                            uniform->lightVolumeLocalParams,
                                            uniform->radianceSplitParams[0] != 0u);
+        const uint32_t froxelProbes = uniform->transparencyFroxelParams[1] *
+                                      uniform->transparencyFroxelParams[2] *
+                                      uniform->transparencyFroxelParams[3];
+        rtDirectPass->ConfigureTransparencyFroxels(uniform->transparencyFroxelParams[0] != 0u,
+                                                   froxelProbes);
     }
 
     if (rtIndirectPass != nullptr && uniform != nullptr)

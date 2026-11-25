@@ -442,7 +442,7 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
         // Visibility still has to be set: the validation device rejects a layout with
         // visibility = None (validation-device.cpp:1340-1344).
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Compute;
 
         holeLayout = device->createBindingLayout(desc);
         if (holeLayout == nullptr)

@@ -314,6 +314,8 @@ an optional optimization for hosts with parallel scene producers.
 | `qrGetClusterLightGrants` | Read how many clusters each frame light was granted or denied. |
 | `qrGetClusterLightList` | Inspect one cluster's fast light list. |
 | `qrGetClusterLightTail` | Inspect the statistical overflow tail of one cluster. |
+| `qrGetLightGridStats` | Inspect CPU light-grid oracle counts and cascade cell saturation statistics. |
+| `qrGetLightGridList` | Inspect the CPU light-grid light IDs resolved for a metric world position. |
 
 Hierarchy:
 

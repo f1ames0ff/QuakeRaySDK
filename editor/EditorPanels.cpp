@@ -1456,6 +1456,40 @@ void DrawComboSettingRow(const char *label, int32_t *value, int32_t baseValue,
     ResetIfClicked(*value, baseValue, &reset);
 }
 
+void DrawGlobalIdTech8Section(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    DrawBoolSettingRow("rt_restir_gi", &s.restirGi, b.restirGi,
+                       "Temporal + spatial ReSTIR resampling of 1-bounce indirect GI.");
+    DrawBoolSettingRow("rt_light_volume", &s.lightVolume, b.lightVolume,
+                       "Cascaded SH4 irradiance volume for diffuse bounce fallback.");
+    DrawIntSettingRow("rt_light_volume_rays", &s.lightVolumeRays, b.lightVolumeRays, 16, 64,
+                      "Probe update ray budget per volume update.");
+    DrawBoolSettingRow("rt_radiance_cache", &s.radianceCache, b.radianceCache,
+                       "World-space hash radiance cache queried by volume probes.");
+    DrawBoolSettingRow("rt_radiance_cache_split", &s.radianceCacheSplit, b.radianceCacheSplit,
+                       "Split volume probe updates into visibility and deferred shading passes.");
+    DrawBoolSettingRow("rt_transparency_froxel", &s.transparencyFroxel, b.transparencyFroxel,
+                       "32 m camera-centered SH4 froxel volume for glass paint and particles.");
+
+    static constexpr const char *kFroxelQualityItems[] = { "low (32x16x32)", "medium (64x32x64)", "high (128x64x128)" };
+    DrawComboSettingRow("rt_transparency_froxel_quality", &s.transparencyFroxelQuality,
+                        b.transparencyFroxelQuality, kFroxelQualityItems, 3,
+                        "Transparency froxel grid resolution tier.");
+
+    const FloatSettingRow idTech8Rows[] = {
+        { "rt_light_volume_weight", &s.lightVolumeWeight, b.lightVolumeWeight, 0.0f, 1.0f, "%.2f", nullptr },
+        { "rt_radiance_cache_cell_size", &s.radianceCacheCellSize, b.radianceCacheCellSize, 1.0f, 80.0f, "%.1f",
+          "World radiance cache cell size in Quake units (40 u = 1 m)." },
+        { "rt_radiance_cache_lod_distance", &s.radianceCacheLodDistance, b.radianceCacheLodDistance, 40.0f, 4096.0f, "%.0f",
+          "World radiance cache LOD distance in Quake units (40 u = 1 m)." },
+        { "rt_radiance_cache_age", &s.radianceCacheAge, b.radianceCacheAge, 1.0f, 300.0f, "%.0f",
+          "Radiance cache entry lifetime in frames." },
+        { "rt_transparency_froxel_blend", &s.transparencyFroxelBlend, b.transparencyFroxelBlend, 0.0f, 1.0f, "%.2f",
+          nullptr },
+    };
+    DrawFloatSettingRows(idTech8Rows, std::size(idTech8Rows));
+}
+
 void DrawGlobalLightingSection(EditorRenderSettings &s, const EditorRenderSettings &b)
 {
     EditorGuiSectionHeader("Lighting");
@@ -1495,6 +1529,7 @@ void DrawGlobalLightingSection(EditorRenderSettings &s, const EditorRenderSettin
           "Initial candidate count for direct ReSTIR." },
     };
     DrawFloatSettingRows(rows, std::size(rows));
+    DrawGlobalIdTech8Section(s, b);
 }
 
 void DrawGlobalSkySection(EditorRenderSettings &s, const EditorRenderSettings &b)

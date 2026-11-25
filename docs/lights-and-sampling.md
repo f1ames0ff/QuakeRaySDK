@@ -98,14 +98,21 @@ units. Omitting both PVS arrays requests the SDK's all-visible fallback.
 NEE evaluates explicit light samples in the direct pass:
 
 - `QrDrawFrameIlluminationParams.neeLightSamples` is clamped to `1..2`.
-- `restirEnabled` switches the direct pass to global-light RIS instead of the
-  per-cluster list.
+- `lightGridEnabled` builds a host-independent 8-cascade world-space light grid
+  on the GPU (`CmBuildLightGrid`, 128 IDs per cell plus per-cell streaming tail
+  reservoir) directly from the frame's uploaded metric lights; when the host
+  also calls `qrUploadClusterLightSources`, cluster reach bounds refine the
+  sources without blocking clusterless hosts.
+- `restirEnabled` enables temporal + spatial Direct ReSTIR resampling over the
+  light grid (or global light list when grid cells are uncovered), remapping
+  previous-frame light indices through `BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR`.
 - `restirCandidates` is clamped to `1..64`.
 - Invalid or lighting-less geometry should be rejected on the host; the SDK
   already drops zero/degenerate area lights.
 
-Quake maps `rt_nee_samples`, `rt_restir` and `rt_restir_candidates` to those
-fields. They are host controls, not renderer cvars.
+Quake maps `rt_nee_samples`, `rt_light_grid`, `rt_restir` and `rt_restir_candidates`
+to those fields. They are host controls, not renderer cvars. See
+[idtech8-architecture.md](idtech8-architecture.md) for buffer layouts and defaults.
 
 ## Validation
 

@@ -199,6 +199,24 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
     out.postEffects.localExposure = Clamp(settings.localExposure, 0.0f, 1.0f);
 }
 
+void PopulateIdTech8IlluminationParams(const EditorRenderSettings &settings, QrDrawFrameIlluminationParams &illum)
+{
+    illum.idTech8Configured = QR_TRUE;
+    illum.lightGridEnabled = settings.lightGrid ? 1u : 0u;
+    illum.restirGiEnabled = settings.restirGi ? 1u : 0u;
+    illum.lightVolumeEnabled = settings.lightVolume ? 1u : 0u;
+    illum.lightVolumeWeight = Clamp(settings.lightVolumeWeight, 0.0f, 1.0f);
+    illum.lightVolumeRays = uint32_t(std::clamp(settings.lightVolumeRays, 16, 64));
+    illum.radianceCacheEnabled = settings.radianceCache ? 1u : 0u;
+    illum.radianceCacheSplitEnabled = settings.radianceCacheSplit ? 1u : 0u;
+    illum.radianceCacheCellSize = std::max(settings.radianceCacheCellSize, 0.01f);
+    illum.radianceCacheLodDistance = std::max(settings.radianceCacheLodDistance, 1.0f);
+    illum.radianceCacheAge = std::max(settings.radianceCacheAge, 0.0f);
+    illum.transparencyFroxelEnabled = settings.transparencyFroxel ? 1u : 0u;
+    illum.transparencyFroxelQuality = uint32_t(std::clamp(settings.transparencyFroxelQuality, 0, 2));
+    illum.transparencyFroxelBlend = Clamp(settings.transparencyFroxelBlend, 0.0f, 1.0f);
+}
+
 void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFrameParams &out)
 {
     // The estimator the game runs. Every derivation here is VulkanDevice.cpp:575's, applied
@@ -226,8 +244,7 @@ void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFram
     out.illumination.sunBounceRange = std::max(settings.sunBounceRange, 0.0f);
     out.illumination.sunBounceScale = std::max(settings.sunBounceScale, 0.0f);
     out.illumination.lightUniqueIdIgnoreFirstPersonViewerShadows = nullptr;
-    out.illumination.idTech8Configured = QR_TRUE;
-    out.illumination.lightGridEnabled = settings.lightGrid ? 1u : 0u;
+    PopulateIdTech8IlluminationParams(settings, out.illumination);
 
     out.antifirefly = settings.antifirefly > 0.0f ? 1 : 0;
 }
