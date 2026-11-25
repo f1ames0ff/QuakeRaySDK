@@ -25,11 +25,6 @@
 // the fill compute pass and both transparency consumers (glass and particles).
 #define Q2_TRANSPARENCY_FROXEL_BOX_SIZE 32.0
 
-float3 q2TransparencyFroxelBoxOrigin()
-{
-    return globalUniform.cameraPosition.xyz - 0.5 * Q2_TRANSPARENCY_FROXEL_BOX_SIZE;
-}
-
 float3 q2TransparencyFroxelBoxSize()
 {
     return (float3)Q2_TRANSPARENCY_FROXEL_BOX_SIZE;
@@ -42,6 +37,14 @@ uint3 q2TransparencyFroxelDim()
     return uint3(globalUniform.transparencyFroxelParams.y,
                  globalUniform.transparencyFroxelParams.z,
                  globalUniform.transparencyFroxelParams.w);
+}
+
+float3 q2TransparencyFroxelBoxOrigin()
+{
+    const float3 size = q2TransparencyFroxelBoxSize();
+    const float3 cell = size / max(float3(q2TransparencyFroxelDim()), float3(1.0, 1.0, 1.0));
+    const float3 snappedCam = floor(globalUniform.cameraPosition.xyz / cell + 0.5) * cell;
+    return snappedCam - 0.5 * size;
 }
 
 uint q2TransparencyFroxelCount()
@@ -169,14 +172,14 @@ bool q2SampleTransparencyFroxel(const float3 position, const float3 normal,
         }
     }
 
-    const float n = normal.x * 0.488603;
-    const float m = normal.y * 0.488603;
-    const float l = normal.z * 0.488603;
+    const float lenSq = dot(normal, normal);
+    const float3 n = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
 
     for (uint channel = 0u; channel < 3u; channel++)
     {
-        outRgb[channel] = 0.886227 * sh[0][channel] +
-                          1.023328 * (sh[1][channel] * n + sh[2][channel] * m + sh[3][channel] * l);
+        const float irradiance = 0.886227 * sh[0][channel] +
+                                 1.023328 * (sh[1][channel] * n.x + sh[2][channel] * n.y + sh[3][channel] * n.z);
+        outRgb[channel] = max(irradiance, 0.0);
     }
 
     return true;

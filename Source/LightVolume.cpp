@@ -96,7 +96,7 @@ void LightVolume::SetCameraOrigin(const float origin[3])
 {
     for (int axis = 0; axis < 3; axis++)
     {
-        cameraOrigin[axis] = std::round(origin[axis] / kSnap) * kSnap;
+        cameraOrigin[axis] = std::floor(origin[axis] / kSnap + 0.5f) * kSnap;
     }
 }
 

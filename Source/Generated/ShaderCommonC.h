@@ -367,6 +367,7 @@ struct ShGlobalUniform
     uint32_t __pad7;
     uint32_t __pad8;
     uint32_t __pad9;
+    uint32_t __pad10;
     float lightVolumeParams[4];
     float lightVolumeLocalParams[32];
     float radianceCacheParams[4];

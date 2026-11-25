@@ -115,7 +115,7 @@ struct FramebufferBinding
     bool isUAV;
 };
 
-constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 17;
+constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 19;
 constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R,  true  }, //  16  framebufUnfilteredIndirectSH_R
@@ -126,9 +126,11 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_ALBEDO,                     false }, // 124  framebufAlbedo_Sampled
     { FB_IMAGE_INDEX_IS_SKY,                     false }, // 126  framebufIsSky_Sampled
     { FB_IMAGE_INDEX_NORMAL,                     false }, // 127  framebufNormal_Sampled
+    { FB_IMAGE_INDEX_NORMAL_PREV,                false }, // 136  framebufNormal_Prev_Sampled
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY,            false }, // 129  framebufNormalGeometry_Sampled
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY_PREV,       false }, // 130  framebufNormalGeometry_Prev_Sampled
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS,         false }, // 131  framebufMetallicRoughness_Sampled
+    { FB_IMAGE_INDEX_METALLIC_ROUGHNESS_PREV,    false }, // 140  framebufMetallicRoughness_Prev_Sampled
     { FB_IMAGE_INDEX_UNFILTERED_SPECULAR,        false }, // 139  framebufUnfilteredSpecular_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION,           false }, // 143  framebufSurfacePosition_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION_PREV,      false }, // 144  framebufSurfacePosition_Prev_Sampled

@@ -175,6 +175,14 @@
 [123] offset 3376 uint32
 [124] offset 3380 uint32
 [125] offset 3384 uint32
+[126] offset 3388 uint32
+[127] offset 3392 v4(float32)
+[128] offset 3408 array[8](v4(float32)) stride 16
+[129] offset 3536 v4(float32)
+[130] offset 3552 v4(uint32)
+[131] offset 3568 v4(uint32)
+[132] offset 3584 v4(uint32)
+[133] offset 3600 v4(float32)
 === block set 5 binding 0
 
 [0] offset 0 v3(float32)
@@ -273,4 +281,4 @@ GLCompute main
 === extension SPV_KHR_ray_query
 declared
 === workgroup size
-4 4 1
+4 4 4

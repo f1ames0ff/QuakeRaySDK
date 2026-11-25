@@ -90,20 +90,21 @@ void main()
         uint lightSlot = 0u;
         float lightPdf = 0.0;
         bool sampledFromGrid = false;
+        ShRestirReservoir chosenReservoir = (ShRestirReservoir)0;
+        chosenReservoir.lightIndex = uint(LIGHT_INDEX_NONE);
 
         if (useRestir)
         {
-            ShRestirReservoir reservoir;
-            float             reservoirWeight = 0.0;
-            const int2        regularPix = getRegularPixFromCheckerboardPix(pix);
+            float      reservoirWeight = 0.0;
+            const int2 regularPix = getRegularPixFromCheckerboardPix(pix);
 
-            q2SampleRestirLights(seed, pix, regularPix, surf, gridCell,
+            q2SampleRestirLights(seed, pix, regularPix, surf, cluster, gridCell,
                                  phongExp, phongScale, phongWeight,
-                                 reservoir, reservoirWeight);
+                                 chosenReservoir, reservoirWeight);
 
-            if (reservoir.lightIndex != uint(LIGHT_INDEX_NONE) && reservoirWeight > 0.0)
+            if (chosenReservoir.lightIndex != uint(LIGHT_INDEX_NONE) && reservoirWeight > 0.0)
             {
-                lightIndex = reservoir.lightIndex;
+                lightIndex = chosenReservoir.lightIndex;
                 lightPdf = 1.0 / reservoirWeight;
                 sampledFromGrid = true;
             }
@@ -185,6 +186,12 @@ void main()
                     rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
                 }
 
+                if (useRestir && (!lightTraced || !(getLuminance(vis) > 0.0)))
+                {
+                    chosenReservoir.weightSum = 0.0;
+                    chosenReservoir.selectedTarget = 0.0;
+                }
+
                 if (!useRestir && !sampledFromGrid &&
                     (lightSources[lightIndex].lightType == LIGHT_TYPE_TRIANGLE ||
                      lightSources[lightIndex].lightType == LIGHT_TYPE_TEXTURED_AREA ||
@@ -207,6 +214,16 @@ void main()
                     directDiffuse += shadeSubsurfaceBackLit(surf, light, oneOverPdf, sssData, lightIndex, false);
                 }
             }
+            else if (useRestir)
+            {
+                chosenReservoir.weightSum = 0.0;
+                chosenReservoir.selectedTarget = 0.0;
+            }
+        }
+
+        if (useRestir)
+        {
+            q2RestirStore(pix, chosenReservoir);
         }
     }
     directDiffuse  *= (1.0 / (float)numNeeSamples);

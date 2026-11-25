@@ -324,4 +324,33 @@ bool q2EvaluateLightVolumeIrradiance(const float3 position, const float3 normal,
     return true;
 }
 
+float3 q2SampleVolumeRayDirection(const uint rayIndex, const uint rayCount, const float2 u)
+{
+    const float denom = float(max(rayCount, 1u));
+    const float z = clamp(1.0 - 2.0 * (float(rayIndex) + clamp(u.x, 0.0, 0.9999)) / denom, -1.0, 1.0);
+    const float r = sqrt(max(1.0 - z * z, 0.0));
+    const float phi = 2.39996323 * float(rayIndex) + 6.28318530 * u.y;
+    return float3(r * cos(phi), r * sin(phi), z);
+}
+
+void q2StoreLightVolumeProbeEma(const uint probeIndex, const float sh[4][3], const float blendAlpha)
+{
+    const ShLightVolumeProbe prev = lightVolumeProbes[probeIndex];
+    const float prevSum = prev.sh[0][0] + prev.sh[0][1] + prev.sh[0][2];
+    const float prevMag = abs(prev.sh[0][0]) + abs(prev.sh[0][1]) + abs(prev.sh[0][2]);
+    const float alpha = (globalUniform.restirParams.z != 0u || !isfinite(prevSum) || !(prevMag > 1e-6))
+        ? 1.0
+        : saturate(blendAlpha);
+
+    for (uint band = 0u; band < 4u; band++)
+    {
+        for (uint channel = 0u; channel < 3u; channel++)
+        {
+            const float curVal = sh[band][channel];
+            const float prevVal = isfinite(prev.sh[band][channel]) ? prev.sh[band][channel] : curVal;
+            lightVolumeProbes[probeIndex].sh[band][channel] = lerp(prevVal, curVal, alpha);
+        }
+    }
+}
+
 #endif

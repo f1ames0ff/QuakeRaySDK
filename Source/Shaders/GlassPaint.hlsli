@@ -130,6 +130,8 @@ float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 ra
         }
     }
 
+    float3 ambient = getSkyAmbientMultiplied(surf.normal, SKY_DIFFUSE_BOUNCE_LOD);
+
     if (globalUniform.transparencyFroxelParams.x != 0u)
     {
         float3 froxel;
@@ -146,12 +148,12 @@ float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 ra
             else
             {
                 // The froxel stores irradiance; the glass path works in radiance/BRDF units.
-                direct += froxel / 3.14159265 * globalUniform.transparencyFroxelBlendParams.x;
+                const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x);
+                ambient = lerp(ambient, froxel / 3.14159265, froxelBlend);
             }
         }
     }
 
-    const float3 ambient = getSkyAmbientMultiplied(surf.normal, SKY_DIFFUSE_BOUNCE_LOD);
     const float3 lit = max(paint.rgb * (direct + ambient), (float3)0.0);
     return float4(lit * coverage, coverage);
 }

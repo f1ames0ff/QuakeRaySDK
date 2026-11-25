@@ -39,8 +39,8 @@ constexpr uint32_t kDims[3] =
 TransparencyFroxelVolume::TransparencyFroxelVolume()
     : probes(kProbeCount)
 {
-    const float defaultOrigin[3] = { -4096.0f, -2048.0f, -4096.0f };
-    const float defaultSize[3] = { 8192.0f, 4096.0f, 8192.0f };
+    const float defaultOrigin[3] = { -16.0f, -16.0f, -16.0f };
+    const float defaultSize[3] = { 32.0f, 32.0f, 32.0f };
     SetBounds(defaultOrigin, defaultSize);
 }
 
@@ -119,14 +119,17 @@ void TransparencyFroxelVolume::NormalizeSh(float sh[4][3], uint32_t sampleCount)
 void TransparencyFroxelVolume::EvaluateIrradiance(const float sh[4][3], const float normal[3],
                                                    float outRgb[3])
 {
-    const float n = normal[0] * 0.488603f;
-    const float m = normal[1] * 0.488603f;
-    const float l = normal[2] * 0.488603f;
+    const float lenSq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    const float invLen = (std::isfinite(lenSq) && lenSq > 1e-12f) ? (1.0f / std::sqrt(lenSq)) : 0.0f;
+    const float nx = invLen > 0.0f ? (normal[0] * invLen) : 0.0f;
+    const float ny = invLen > 0.0f ? (normal[1] * invLen) : 0.0f;
+    const float nz = invLen > 0.0f ? (normal[2] * invLen) : 1.0f;
 
     for (uint32_t channel = 0; channel < 3; channel++)
     {
-        outRgb[channel] = 0.886227f * sh[0][channel] +
-                          1.023328f * (sh[1][channel] * n + sh[2][channel] * m + sh[3][channel] * l);
+        const float irradiance = 0.886227f * sh[0][channel] +
+                                 1.023328f * (sh[1][channel] * nx + sh[2][channel] * ny + sh[3][channel] * nz);
+        outRgb[channel] = std::max(irradiance, 0.0f);
     }
 }
 

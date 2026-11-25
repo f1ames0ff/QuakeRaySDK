@@ -175,9 +175,56 @@ float q2GiTarget(const float3 radiance, const float3 receiverNormal, const float
     return luminance * cosTheta;
 }
 
+void q2GiAddSampleWithNormal(inout ShRestirGiReservoir reservoir,
+                             const float3 direction, const float distance, const float3 radiance,
+                             const float3 sampleNormal, const bool hasSampleNormal,
+                             const float weight, const float target, const float u);
+
 void q2GiAddSample(inout ShRestirGiReservoir reservoir,
                    const float3 direction, const float distance, const float3 radiance,
                    const float weight, const float target, const float u)
+{
+    q2GiAddSampleWithNormal(reservoir, direction, distance, radiance, float3(0.0, 0.0, 0.0), false,
+                            weight, target, u);
+}
+
+float q2GiPackSampleNormal(const float3 normal)
+{
+    const float lenSq = dot(normal, normal);
+    if (!isfinite(lenSq) || !(lenSq > 1e-12))
+    {
+        return 0.0;
+    }
+
+    const float2 e = q2GiOctEncode(normal * rsqrt(lenSq));
+    const uint qx = uint(clamp(e.x * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5);
+    const uint qy = uint(clamp(e.y * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5);
+    return float(0x10000u | (qy << 8u) | qx);
+}
+
+bool q2GiUnpackSampleNormal(const float packedFloat, out float3 outNormal)
+{
+    outNormal = float3(0.0, 0.0, 1.0);
+    if (!isfinite(packedFloat) || packedFloat < 65536.0 || packedFloat > 131071.5)
+    {
+        return false;
+    }
+
+    const uint packed = uint(packedFloat + 0.5);
+    if ((packed & 0x10000u) == 0u)
+    {
+        return false;
+    }
+
+    const float2 e = float2(float(packed & 0xFFu), float((packed >> 8u) & 0xFFu)) / 255.0 * 2.0 - 1.0;
+    outNormal = q2GiOctDecode(e);
+    return true;
+}
+
+void q2GiAddSampleWithNormal(inout ShRestirGiReservoir reservoir,
+                             const float3 direction, const float distance, const float3 radiance,
+                             const float3 sampleNormal, const bool hasSampleNormal,
+                             const float weight, const float target, const float u)
 {
     float safeWeight = weight;
     float safeTarget = target;
@@ -197,10 +244,68 @@ void q2GiAddSample(inout ShRestirGiReservoir reservoir,
     if (safeWeight > 0.0 && safeTarget > 0.0 && u * reservoir.weightSum < safeWeight)
     {
         reservoir.direction = float4(direction, distance);
-        // .w is padding matching RestirGiReservoir::radiance[3]; W carries the combined weight.
-        reservoir.radiance = float4(radiance, 0.0);
+        reservoir.radiance = float4(radiance, hasSampleNormal ? q2GiPackSampleNormal(sampleNormal) : 0.0);
         reservoir.selectedTarget = safeTarget;
     }
+}
+
+void q2GiClampSamples(inout ShRestirGiReservoir reservoir, const uint maxSamples)
+{
+    if (maxSamples == 0u || reservoir.sampleCount <= maxSamples)
+    {
+        return;
+    }
+
+    const float scale = float(maxSamples) / float(reservoir.sampleCount);
+    reservoir.sampleCount = maxSamples;
+    reservoir.weightSum *= scale;
+}
+
+float q2GiShiftJacobian(const float3 dstPos, const float3 srcPos, const ShRestirGiReservoir src,
+                        out float3 outDirToSample, out float outDistToSample)
+{
+    outDirToSample = src.direction.xyz;
+    outDistToSample = src.direction.w;
+
+    if (!(src.direction.w > 1e-4) || !q2GiUsable(src))
+    {
+        return 0.0;
+    }
+
+    float3 sampleNormal;
+    if (src.direction.w >= globalUniform.rayLength * 0.5 ||
+        !q2GiUnpackSampleNormal(src.radiance.w, sampleNormal))
+    {
+        return 1.0;
+    }
+
+    const float3 samplePos = srcPos + src.direction.xyz * src.direction.w;
+    const float3 delta = samplePos - dstPos;
+    const float distSq = dot(delta, delta);
+    if (!isfinite(distSq) || !(distSq > 1e-6))
+    {
+        return 0.0;
+    }
+
+    const float distToSample = sqrt(distSq);
+    const float3 dirToSample = delta / distToSample;
+    const float cosSrc = abs(dot(sampleNormal, -src.direction.xyz));
+    const float cosDst = abs(dot(sampleNormal, -dirToSample));
+
+    if (!(cosSrc > 1e-4) || !(cosDst > 1e-4))
+    {
+        return 0.0;
+    }
+
+    const float jacobian = (cosDst / cosSrc) * ((src.direction.w * src.direction.w) / distSq);
+    if (!isfinite(jacobian) || jacobian < 0.05 || jacobian > 20.0)
+    {
+        return 0.0;
+    }
+
+    outDirToSample = dirToSample;
+    outDistToSample = distToSample;
+    return clamp(jacobian, 0.1, 10.0);
 }
 
 void q2GiMerge(inout ShRestirGiReservoir destination,
@@ -230,16 +335,45 @@ void q2GiMerge(inout ShRestirGiReservoir destination,
     }
 }
 
-void q2GiClampHistory(inout ShRestirGiReservoir reservoir)
+void q2GiMergeShifted(inout ShRestirGiReservoir destination,
+                      const ShRestirGiReservoir source,
+                      const float3 shiftedDir, const float shiftedDist,
+                      const float targetAtNewPixel, const float jacobian,
+                      const uint maxSourceSamples, const float u,
+                      out bool outSelected)
 {
-    if (reservoir.sampleCount <= Q2_GI_MAX_SAMPLES)
+    outSelected = false;
+
+    if (!q2GiUsable(source) || !isfinite(targetAtNewPixel) || !(targetAtNewPixel > 0.0) ||
+        !isfinite(jacobian) || !(jacobian > 0.0))
     {
         return;
     }
 
-    const float scale = float(Q2_GI_MAX_SAMPLES) / float(reservoir.sampleCount);
-    reservoir.sampleCount = Q2_GI_MAX_SAMPLES;
-    reservoir.weightSum *= scale;
+    ShRestirGiReservoir clamped = source;
+    q2GiClampSamples(clamped, maxSourceSamples);
+
+    const float weight = targetAtNewPixel * jacobian * (clamped.weightSum / clamped.selectedTarget);
+    if (!isfinite(weight) || !(weight > 0.0))
+    {
+        return;
+    }
+
+    destination.sampleCount += clamped.sampleCount;
+    destination.weightSum += weight;
+
+    if (u * destination.weightSum < weight)
+    {
+        destination.direction = float4(shiftedDir, shiftedDist);
+        destination.radiance = clamped.radiance;
+        destination.selectedTarget = targetAtNewPixel;
+        outSelected = true;
+    }
+}
+
+void q2GiClampHistory(inout ShRestirGiReservoir reservoir)
+{
+    q2GiClampSamples(reservoir, Q2_GI_MAX_SAMPLES);
 }
 
 bool q2GiSurfaceMatches(const Surface previous, const Surface current)

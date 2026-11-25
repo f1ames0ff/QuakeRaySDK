@@ -1916,6 +1916,8 @@ void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllo
     {
         memset(lightGridHeader->GetMapped(i), 0, sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS);
         gridSourcesCopyPending[i] = true;
+        publishedSlotGridHash[i] = 0;
+        publishedSlotGridHashValid[i] = false;
         std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(i)),
                     kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
         std::fill_n(static_cast<uint32_t *>(curToPrevIndex->GetMapped(i)),
@@ -1937,6 +1939,9 @@ void qray::LightManager::ResetLightGridState()
     gridReachOverridesActive = false;
     finalizedGridSources.clear();
     finalizedGridEnabled = false;
+    finalizedGridHash = 0;
+    finalizedGridHashValid = false;
+    finalizedGridRevision++;
     lightGridOracle.Reset();
     lightGridStats = {};
     lightGridOracleDirty = false;
@@ -1948,6 +1953,8 @@ void qray::LightManager::ResetLightGridState()
     {
         gridSourcesCopyPending[i] = false;
         publishedGridSources[i] = 0;
+        publishedSlotGridHash[i] = 0;
+        publishedSlotGridHashValid[i] = false;
     }
 }
 
@@ -1993,19 +2000,61 @@ void qray::LightManager::SetGridReachOverrides(const uint64_t *pUids, const floa
 namespace
 {
 
-void FillLightGridHeaderWords(uint32_t *pHeader, const float *viewOrigin, uint32_t frameId,
-                              QrLightGridStats &stats, float outViewOrigin[3])
+uint64_t Fnv1aMixBytes(uint64_t hash, const void *pData, size_t byteCount)
 {
-    memset(pHeader, 0, sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS);
+    const auto *pBytes = static_cast<const uint8_t *>(pData);
+    for (size_t i = 0; i < byteCount; i++)
+    {
+        hash ^= uint64_t(pBytes[i]);
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
 
-    float snapOrigin[3] = {};
+template <typename T>
+uint64_t Fnv1aMixPod(uint64_t hash, const T &value)
+{
+    return Fnv1aMixBytes(hash, &value, sizeof(T));
+}
+
+void ComputeGridSnapOrigin(const float *viewOrigin, float outViewOrigin[3], float outSnapOrigin[3])
+{
     for (int axis = 0; axis < 3; axis++)
     {
         const float v = (viewOrigin != nullptr && std::isfinite(viewOrigin[axis])) ? viewOrigin[axis] : 0.0f;
         outViewOrigin[axis] = v;
-        snapOrigin[axis] = float(std::floor(double(v) / double(qray::LightGrid::kSnap)) *
-                                 double(qray::LightGrid::kSnap));
+        outSnapOrigin[axis] = float(std::floor(double(v) / double(qray::LightGrid::kSnap)) *
+                                    double(qray::LightGrid::kSnap));
     }
+}
+
+uint64_t ComputeLightGridContentHash(bool enabled, const float snapOrigin[3],
+                                     const ShLightGridSource *pSources, uint32_t count)
+{
+    uint64_t hash = 14695981039346656037ull;
+    const uint32_t enabledFlag = enabled ? 1u : 0u;
+    hash = Fnv1aMixPod(hash, enabledFlag);
+    if (!enabled)
+    {
+        return hash;
+    }
+
+    hash = Fnv1aMixBytes(hash, snapOrigin, sizeof(float) * 3u);
+    hash = Fnv1aMixPod(hash, count);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        hash = Fnv1aMixBytes(hash, pSources[i].originReach, sizeof(pSources[i].originReach));
+        hash = Fnv1aMixPod(hash, pSources[i].radius);
+        hash = Fnv1aMixPod(hash, pSources[i].power);
+        hash = Fnv1aMixPod(hash, pSources[i].lightIndex);
+    }
+    return hash;
+}
+
+void FillLightGridHeaderWords(uint32_t *pHeader, const float snapOrigin[3], uint32_t gridSeed,
+                              QrLightGridStats &stats)
+{
+    memset(pHeader, 0, sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS);
 
     for (uint32_t cascade = 0; cascade < Q2_LIGHT_GRID_CASCADES; cascade++)
     {
@@ -2024,7 +2073,7 @@ void FillLightGridHeaderWords(uint32_t *pHeader, const float *viewOrigin, uint32
     pHeader[0] = stats.enabled;
     pHeader[1] = Q2_LIGHT_GRID_CASCADES;
     pHeader[34] = stats.sources;
-    pHeader[35] = frameId;
+    pHeader[35] = gridSeed;
 }
 
 } // namespace
@@ -2033,6 +2082,7 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
                                            const float viewOrigin[3], uint32_t frameId)
 {
     assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    (void)frameId;
     std::lock_guard<std::mutex> registryLock(registryMutex);
 
     uint32_t *pHeader = static_cast<uint32_t *>(lightGridHeader->GetMapped(frameIndex));
@@ -2048,12 +2098,14 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
     lightGridStats.cascades = LightGrid::kCascades;
     lightGridStats.enabled = finalizedGridEnabled ? 1u : 0u;
     lightGridStats.sources = count;
-    FillLightGridHeaderWords(pHeader, viewOrigin, frameId, lightGridStats, finalizedGridViewOrigin);
 
+    float snapOrigin[3] = {};
+    ComputeGridSnapOrigin(viewOrigin, finalizedGridViewOrigin, snapOrigin);
+
+    ShLightGridSource *pDst = static_cast<ShLightGridSource *>(lightGridSources->GetMapped(frameIndex));
     if (count > 0u)
     {
         const uint32_t gen = BeginResolveCache(resolveCache, resolveCacheGeneration);
-        ShLightGridSource *pDst = static_cast<ShLightGridSource *>(lightGridSources->GetMapped(frameIndex));
         const ShLightEncoded *pEncodedLights =
             static_cast<const ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex));
 
@@ -2090,9 +2142,27 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
         }
     }
 
+    const uint64_t contentHash = ComputeLightGridContentHash(finalizedGridEnabled, snapOrigin, pDst, count);
+    FillLightGridHeaderWords(pHeader, snapOrigin, static_cast<uint32_t>(contentHash), lightGridStats);
+
+    const bool contentChanged = !finalizedGridHashValid || finalizedGridHash != contentHash;
+    if (contentChanged)
+    {
+        finalizedGridHash = contentHash;
+        finalizedGridHashValid = true;
+        finalizedGridRevision++;
+        lightGridOracleDirty = true;
+    }
+
+    const bool copyNeeded =
+        !publishedSlotGridHashValid[frameIndex] || publishedSlotGridHash[frameIndex] != contentHash;
     publishedGridSources[frameIndex] = count;
-    gridSourcesCopyPending[frameIndex] = true;
-    lightGridOracleDirty = true;
+    if (copyNeeded)
+    {
+        gridSourcesCopyPending[frameIndex] = true;
+        publishedSlotGridHash[frameIndex] = contentHash;
+        publishedSlotGridHashValid[frameIndex] = true;
+    }
 }
 
 void qray::LightManager::EnsureLightGridOracle() const

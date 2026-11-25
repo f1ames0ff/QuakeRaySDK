@@ -119,6 +119,12 @@ float3 volumeHitRadiance(const Surface hit, const uint seed, const uint salt)
 
     direct += volumeHitLocalLights(hit, seed, salt + 2u);
 
+    float3 prevVolIrr;
+    if (q2EvaluateLightVolumeIrradiance(hit.position, hit.normal, prevVolIrr))
+    {
+        direct += prevVolIrr * (1.0 / M_PI) * 0.85;
+    }
+
     float3 radiance = direct * hit.albedo;
 
     if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0)
@@ -136,7 +142,8 @@ float3 volumeHitCachedRadiance(const Surface hit, const uint seed, const uint sa
 {
     float3 cached;
 
-    if (q2RadianceCacheGet(hit.position, hit.normalGeom, cached))
+    if (((seed ^ salt) & 7u) != 0u &&
+        q2RadianceCacheGet(hit.position, hit.normalGeom, cached))
     {
         return cached;
     }

@@ -44,7 +44,7 @@ public:
     static constexpr uint32_t kProbesPerCascade = kDim * kDim * kDim;
     static constexpr uint32_t kLocalDim = 10;
     static constexpr uint32_t kProbesPerLocalVolume = kLocalDim * kLocalDim * kLocalDim;
-    static constexpr uint32_t kMaxLocalVolumes = 128;
+    static constexpr uint32_t kMaxLocalVolumes = 8;
     static constexpr uint32_t kCascadeProbeCount = kCascades * kProbesPerCascade;
     static constexpr uint32_t kProbeCount = kCascadeProbeCount + kMaxLocalVolumes * kProbesPerLocalVolume;
     static constexpr float kBaseBounds = 32.0f;

@@ -535,6 +535,52 @@ ShHitInfo getHitInfoBounce(
     return h;
 }
 
+#if defined(HITINFO_INL_INDIR)
+void getPayloadWorldPosAndNormal(const ShPayload pl, const float3 rayOrigin, out float3 outPos, out float3 outNormalGeom)
+{
+    int instanceId, instCustomIndex;
+    int geomIndex, primIndex;
+
+    unpackInstanceIdAndCustomIndex(pl.instIdAndIndex, instanceId, instCustomIndex);
+    unpackGeometryAndPrimitiveIndex(pl.geomAndPrimIndex, geomIndex, primIndex);
+
+    const int globalGeometryIndex = getGeometryIndex(instanceId, geomIndex);
+    const ShGeometryInstance inst = geometryInstances[globalGeometryIndex];
+    const float3x3 positions = getOnlyCurPositions(globalGeometryIndex, instCustomIndex, primIndex);
+
+    const float2 inBaryCoords = pl.baryCoords;
+    const float3 baryCoords = float3(1.0f - inBaryCoords.x - inBaryCoords.y, inBaryCoords.x, inBaryCoords.y);
+    outPos = mul(positions, baryCoords);
+
+    if ((inst.flags & GEOM_INST_FLAG_EXACT_NORMALS) == 0u)
+    {
+        const bool isDynamic = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
+        const uint3 vertIndices = isDynamic
+            ? getVertIndicesDynamic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex)
+            : getVertIndicesStatic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex);
+        const float3x3 model3 = (float3x3)inst.model;
+        const float3 n0 = safeNormalize(transformNormalInverseTranspose(model3,
+            isDynamic ? getDynamicVerticesNormals(vertIndices[0]) : getStaticVerticesNormals(vertIndices[0])));
+        const float3 n1 = safeNormalize(transformNormalInverseTranspose(model3,
+            isDynamic ? getDynamicVerticesNormals(vertIndices[1]) : getStaticVerticesNormals(vertIndices[1])));
+        const float3 n2 = safeNormalize(transformNormalInverseTranspose(model3,
+            isDynamic ? getDynamicVerticesNormals(vertIndices[2]) : getStaticVerticesNormals(vertIndices[2])));
+        outNormalGeom = safeNormalize(mul(transpose(float3x3(n0, n1, n2)), baryCoords));
+    }
+    else
+    {
+        outNormalGeom = safeNormalize(
+            cross(getColumn(positions, 1) - getColumn(positions, 0),
+                  getColumn(positions, 2) - getColumn(positions, 0)));
+
+        if (dot(outNormalGeom, outPos - rayOrigin) > 0.0)
+        {
+            outNormalGeom *= -1.0;
+        }
+    }
+}
+#endif
+
 #endif
 #endif
 #endif

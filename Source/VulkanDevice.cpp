@@ -784,6 +784,9 @@ void FillConfiguredIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIllumin
     gu->transparencyFroxelParams[2] = froxelHeight;
     gu->transparencyFroxelParams[3] = froxelWidth;
     gu->transparencyFroxelBlendParams[0] = std::clamp(illum.transparencyFroxelBlend, 0.0f, 1.0f);
+    gu->transparencyFroxelBlendParams[1] = 0.0f;
+    gu->transparencyFroxelBlendParams[2] = 0.0f;
+    gu->transparencyFroxelBlendParams[3] = 0.0f;
 
     for (uint32_t i = 0; i < 8; i++)
     {
@@ -1029,7 +1032,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->polyLightSpotlightFactor   = 2.0f;
         gu->indirSecondBounce          = false;
         gu->lightIndexIgnoreFPVShadows = LIGHT_INDEX_NONE;
-        gu->cellWorldSize              = 0.025f;
+        gu->cellWorldSize              = 2.0f;
         gu->gradientMultDiffuse        = 0.5f;
         gu->gradientMultIndirect       = 0.2f;
         gu->gradientMultSpecular       = 0.5f;

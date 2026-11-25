@@ -24,6 +24,22 @@
 [[vk::binding(5, 0)]] RWStructuredBuffer<ShLightGridTail> gridTail;
 
 #define GRID_ID_INVALID 0xFFFFFFFFu
+#define LIGHT_GRID_TILE_SIZE 256u
+
+groupshared uint s_tileCount;
+groupshared uint s_tileIndices[LIGHT_GRID_TILE_SIZE];
+
+uint q2PackGridEntry(const float score, const uint candId)
+{
+    const float clampedScore = min(score, 1.0e30);
+    const uint  qScore = clamp(asuint(clampedScore) >> 15u, 1u, 0xFFFEu);
+    return (qScore << 16u) | (candId & 0xFFFFu);
+}
+
+float q2UnpackGridScore(const uint packed)
+{
+    return asfloat((packed >> 16u) << 15u);
+}
 
 uint q2GridHash(uint v)
 {
@@ -57,7 +73,7 @@ void q2StreamTailCandidate(const uint candIndex, const float candScore, const ui
 }
 
 [numthreads(64, 1, 1)]
-void main(uint3 dispatchThreadId : SV_DispatchThreadID)
+void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : SV_GroupThreadID)
 {
     const uint cell = dispatchThreadId.x;
 
@@ -100,6 +116,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     const uint frameSeed = gridHeader[35];
     const uint cellsPerCascade = uint(Q2_LIGHT_GRID_CELLS) / uint(Q2_LIGHT_GRID_CASCADES);
+    const uint groupBaseCell = cell & ~63u;
     const uint cascade = cell / cellsPerCascade;
     const uint local = cell % cellsPerCascade;
     const uint x = local & 15u;
@@ -114,104 +131,177 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float3 center = origin + (float3(x, y, z) + 0.5) * cellSize;
     const float halfCell = cellSize * 0.5;
 
-    float bestScore[Q2_LIGHT_GRID_MAX_IDS_PER_CELL];
-    uint  bestIndex[Q2_LIGHT_GRID_MAX_IDS_PER_CELL];
+    // All 64 threads of a workgroup form one 16 x 4 x 1 cell brick within one cascade.
+    const uint groupLocalBase = groupBaseCell % cellsPerCascade;
+    const uint yBase = (groupLocalBase >> 4u) & 12u;
+    const float3 brickCenter = origin + float3(8.0, float(yBase) + 2.0, float(z) + 0.5) * cellSize;
+    const float3 brickHalf = float3(8.0, 2.0, 0.5) * cellSize;
 
-    for (uint i = 0u; i < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL); i++)
-    {
-        bestScore[i] = -1.0;
-        bestIndex[i] = GRID_ID_INVALID;
-    }
+    uint bestPacked[Q2_LIGHT_GRID_MAX_IDS_PER_CELL];
+    uint heapCount = 0u;
 
     uint  tailCount = 0u;
     float tailWeightSum = 0.0;
     uint  tailSelectedIndex = uint(LIGHT_INDEX_NONE);
     float tailSelectedScore = 0.0;
 
-    for (uint sourceIndex = 0u; sourceIndex < sourceCount; sourceIndex++)
+    for (uint tileBase = 0u; tileBase < sourceCount; tileBase += LIGHT_GRID_TILE_SIZE)
     {
-        const ShLightGridSource source = gridSources[sourceIndex];
-        if (source.lightIndex >= uint(LIGHT_INDEX_NONE))
+        if (groupThreadId.x == 0u)
         {
-            continue;
+            s_tileCount = 0u;
         }
+        GroupMemoryBarrierWithGroupSync();
 
-        const float influence = source.originReach.w + source.radius + 0.8;
-        const float3 delta = max(abs(source.originReach.xyz - center) - halfCell, 0.0);
-        const float dist2 = dot(delta, delta);
-        if (dist2 > influence * influence)
+        const uint tileEnd = min(sourceCount, tileBase + LIGHT_GRID_TILE_SIZE);
+        for (uint srcIdx = tileBase + groupThreadId.x; srcIdx < tileEnd; srcIdx += 64u)
         {
-            continue;
+            const ShLightGridSource source = gridSources[srcIdx];
+            if (source.lightIndex >= uint(LIGHT_INDEX_NONE))
+            {
+                continue;
+            }
+
+            const float influence = source.originReach.w + source.radius + 0.8;
+            const float3 delta = max(abs(source.originReach.xyz - brickCenter) - brickHalf, 0.0);
+            if (dot(delta, delta) <= influence * influence)
+            {
+                uint slot;
+                InterlockedAdd(s_tileCount, 1u, slot);
+                s_tileIndices[slot] = srcIdx;
+            }
         }
+        GroupMemoryBarrierWithGroupSync();
 
-        const float scale = max(6.25e-4, source.radius * source.radius);
-        const float weight = source.power > 0.0 ? source.power : 1.0;
-        const float score = weight / max(dist2, scale);
-        const uint candId = source.lightIndex & 0xFFFFu;
-
-        if (!(score > bestScore[0]))
+        const uint tileCount = s_tileCount;
+        for (uint tileItem = 0u; tileItem < tileCount; tileItem++)
         {
-            q2StreamTailCandidate(candId, score, cell, frameSeed, tailCount, tailWeightSum,
-                                  tailSelectedIndex, tailSelectedScore);
-            continue;
+            const ShLightGridSource source = gridSources[s_tileIndices[tileItem]];
+            const float influence = source.originReach.w + source.radius + 0.8;
+            const float3 delta = max(abs(source.originReach.xyz - center) - halfCell, 0.0);
+            const float dist2 = dot(delta, delta);
+            if (dist2 > influence * influence)
+            {
+                continue;
+            }
+
+            const float scale = max(6.25e-4, source.radius * source.radius);
+            const float weight = source.power > 0.0 ? source.power : 1.0;
+            const float score = weight / max(dist2, scale);
+            if (!(score > 0.0) || isinf(score))
+            {
+                continue;
+            }
+
+            const uint candId = source.lightIndex & 0xFFFFu;
+            const uint entry = q2PackGridEntry(score, candId);
+
+            if (heapCount < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL))
+            {
+                bestPacked[heapCount] = entry;
+                uint idx = heapCount;
+                heapCount++;
+
+                while (idx > 0u)
+                {
+                    const uint parent = (idx - 1u) >> 1u;
+                    if (bestPacked[parent] <= bestPacked[idx])
+                    {
+                        break;
+                    }
+                    const uint swapVal = bestPacked[parent];
+                    bestPacked[parent] = bestPacked[idx];
+                    bestPacked[idx] = swapVal;
+                    idx = parent;
+                }
+            }
+            else if (entry <= bestPacked[0])
+            {
+                q2StreamTailCandidate(candId, score, cell, frameSeed, tailCount, tailWeightSum,
+                                      tailSelectedIndex, tailSelectedScore);
+            }
+            else
+            {
+                const uint evicted = bestPacked[0];
+                q2StreamTailCandidate(evicted & 0xFFFFu, q2UnpackGridScore(evicted), cell, frameSeed,
+                                      tailCount, tailWeightSum, tailSelectedIndex, tailSelectedScore);
+                bestPacked[0] = entry;
+
+                uint root = 0u;
+                for (;;)
+                {
+                    uint child = root * 2u + 1u;
+                    if (child >= uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL))
+                    {
+                        break;
+                    }
+
+                    if (child + 1u < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL) && bestPacked[child + 1u] < bestPacked[child])
+                    {
+                        child++;
+                    }
+
+                    if (bestPacked[child] >= bestPacked[root])
+                    {
+                        break;
+                    }
+
+                    const uint swapVal = bestPacked[root];
+                    bestPacked[root] = bestPacked[child];
+                    bestPacked[child] = swapVal;
+                    root = child;
+                }
+            }
         }
+        GroupMemoryBarrierWithGroupSync();
+    }
 
-        if (bestIndex[0] != GRID_ID_INVALID)
-        {
-            q2StreamTailCandidate(bestIndex[0], bestScore[0], cell, frameSeed, tailCount, tailWeightSum,
-                                  tailSelectedIndex, tailSelectedScore);
-        }
+    // Heapsort min-heap into strictly descending order so prefix-limited readers (froxels, glass,
+    // smoke, and top-K importance sampling) see the strongest cell lights in slots 0..K-1.
+    for (uint sortEnd = heapCount; sortEnd > 1u; sortEnd--)
+    {
+        const uint minVal = bestPacked[0];
+        bestPacked[0] = bestPacked[sortEnd - 1u];
+        bestPacked[sortEnd - 1u] = minVal;
 
-        bestScore[0] = score;
-        bestIndex[0] = candId;
-
+        const uint heapLimit = sortEnd - 1u;
         uint root = 0u;
         for (;;)
         {
             uint child = root * 2u + 1u;
-            if (child >= uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL))
+            if (child >= heapLimit)
             {
                 break;
             }
-
-            if (child + 1u < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL) && bestScore[child + 1u] < bestScore[child])
+            if (child + 1u < heapLimit && bestPacked[child + 1u] < bestPacked[child])
             {
                 child++;
             }
-
-            if (bestScore[child] >= bestScore[root])
+            if (bestPacked[child] >= bestPacked[root])
             {
                 break;
             }
-
-            const float swapScore = bestScore[root];
-            const uint swapIndex = bestIndex[root];
-            bestScore[root] = bestScore[child];
-            bestIndex[root] = bestIndex[child];
-            bestScore[child] = swapScore;
-            bestIndex[child] = swapIndex;
+            const uint swapVal = bestPacked[root];
+            bestPacked[root] = bestPacked[child];
+            bestPacked[child] = swapVal;
             root = child;
         }
     }
 
-    uint  count = 0u;
     float fastMassSum = 0.0;
-    for (uint i = 0u; i < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL); i++)
+    for (uint i = 0u; i < heapCount; i++)
     {
-        if (bestIndex[i] != GRID_ID_INVALID)
-        {
-            gridIds[base + count] = bestIndex[i] & 0xFFFFu;
-            fastMassSum += max(bestScore[i], 0.0);
-            count++;
-        }
+        const uint packed = bestPacked[i];
+        gridIds[base + i] = packed & 0xFFFFu;
+        fastMassSum += q2UnpackGridScore(packed);
     }
 
-    for (uint i = count; i < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL); i++)
+    for (uint i = heapCount; i < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL); i++)
     {
         gridIds[base + i] = GRID_ID_INVALID;
     }
 
-    gridCounts[cell] = count;
+    gridCounts[cell] = heapCount;
 
     if (tailSelectedIndex < uint(LIGHT_INDEX_NONE) && tailWeightSum > 0.0 && tailSelectedScore > 0.0)
     {

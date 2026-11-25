@@ -102,7 +102,17 @@ void shaftMediumSigma(float3 p, out float scatteringSigma, out float extinctionS
     }
 
     scatteringSigma = max(ambientSigma * QUAKES_PER_METER + localSigma, 0.0);
-    extinctionSigma = max(ambientSigma + localSigma, 0.0);
+    extinctionSigma = max(ambientSigma * QUAKES_PER_METER + localSigma, 0.0);
+}
+
+uint volumeHash(uint v)
+{
+    v ^= v >> 16u;
+    v *= 0x7feb352du;
+    v ^= v >> 15u;
+    v *= 0x846ca68bu;
+    v ^= v >> 16u;
+    return v;
 }
 
 float3 volumeRayDirection(float2 cellUv)
@@ -235,7 +245,7 @@ bool sampleVolumeHistory(int3 cell, float3 center, out float4 history, out float
 }
 
 bool evaluateRectAreaShaft(const LightShaft_BT shaft, float3 evalPos, float3 toViewer,
-                           float reach, uint samples,
+                           float reach, uint samples, float2 areaJitter, bool useJitter,
                            out float3 outRadiance, out float3 outVisTarget)
 {
     outRadiance = (float3)0;
@@ -315,14 +325,17 @@ bool evaluateRectAreaShaft(const LightShaft_BT shaft, float3 evalPos, float3 toV
     float3 sampleSum = (float3)0;
     float3 visTargetSum = (float3)0;
     float visWeightSum = 0.0;
-    const float invSamples = 1.0 / (float)samples;
+    const uint sampleGrid = useJitter ? 1u : samples;
+    const float invSamples = 1.0 / (float)sampleGrid;
 
-    for (uint sy = 0; sy < samples; sy++)
+    for (uint sy = 0; sy < sampleGrid; sy++)
     {
-        const float vSample = lerp(vLo, vHi, ((float)sy + 0.5) * invSamples);
-        for (uint sx = 0; sx < samples; sx++)
+        const float vNorm = useJitter ? areaJitter.y : (((float)sy + 0.5) * invSamples);
+        const float vSample = lerp(vLo, vHi, vNorm);
+        for (uint sx = 0; sx < sampleGrid; sx++)
         {
-            const float uSample = lerp(uLo, uHi, ((float)sx + 0.5) * invSamples);
+            const float uNorm = useJitter ? areaJitter.x : (((float)sx + 0.5) * invSamples);
+            const float uSample = lerp(uLo, uHi, uNorm);
             const float3 pos = origin + U * uSample + V * vSample;
             const DirectionAndLength lightToCell = calcDirectionAndLength(pos, evalPos);
             if (lightToCell.len < 0.001 || (reach > 0.0 && lightToCell.len >= reach))
@@ -365,13 +378,14 @@ bool evaluateRectAreaShaft(const LightShaft_BT shaft, float3 evalPos, float3 toV
         return false;
     }
 
-    outRadiance = sampleSum / (float)(samples * samples);
+    outRadiance = sampleSum / (float)(sampleGrid * sampleGrid);
     outVisTarget = (visTargetSum / visWeightSum) + N * 0.002;
     return max(outRadiance.r, max(outRadiance.g, outRadiance.b)) > 1e-7;
 }
 
 bool evaluateProjectedAreaCandidate(const LightShaft_BT shaft, float3 evalPos, float3 toViewer,
-                                    float reach, out float3 outRadiance, out float3 outVisTarget)
+                                    float reach, float2 areaJitter, bool useJitter,
+                                    out float3 outRadiance, out float3 outVisTarget)
 {
     outRadiance = (float3)0;
     outVisTarget = shaft.positionRadius.xyz;
@@ -415,7 +429,8 @@ bool evaluateProjectedAreaCandidate(const LightShaft_BT shaft, float3 evalPos, f
         return false;
     }
 
-    const LightSample ls = sampleProjectedAreaLight(tal, evalPos, float2(0.5, 0.5));
+    const float2 uvRnd = useJitter ? areaJitter : float2(0.5, 0.5);
+    const LightSample ls = sampleProjectedAreaLight(tal, evalPos, uvRnd);
     if (!(ls.dw > 0.0))
     {
         return false;
@@ -438,7 +453,7 @@ bool evaluateProjectedAreaCandidate(const LightShaft_BT shaft, float3 evalPos, f
 }
 
 bool evaluateSourceLightCandidate(const LightShaft_BT shaft, float3 evalPos, float3 toViewer,
-                                  float reach, uint samples,
+                                  float reach, uint samples, float2 areaJitter, bool useJitter,
                                   out float3 outRadiance, out float3 outVisTarget)
 {
     outRadiance = (float3)0;
@@ -452,13 +467,16 @@ bool evaluateSourceLightCandidate(const LightShaft_BT shaft, float3 evalPos, flo
     float3 sampleSum = (float3)0;
     float3 visTargetSum = (float3)0;
     float visWeightSum = 0.0;
-    const float invSamples = 1.0 / (float)samples;
+    const uint sampleGrid = useJitter ? 1u : samples;
+    const float invSamples = 1.0 / (float)sampleGrid;
 
-    for (uint sy = 0; sy < samples; sy++)
+    for (uint sy = 0; sy < sampleGrid; sy++)
     {
-        for (uint sx = 0; sx < samples; sx++)
+        for (uint sx = 0; sx < sampleGrid; sx++)
         {
-            const float2 rnd = float2(((float)sx + 0.5) * invSamples, ((float)sy + 0.5) * invSamples);
+            const float2 rnd = useJitter
+                ? areaJitter
+                : float2(((float)sx + 0.5) * invSamples, ((float)sy + 0.5) * invSamples);
             const LightSample ls = sampleLight(encoded, evalPos, rnd);
             if (!(ls.dw > 0.0))
             {
@@ -498,7 +516,7 @@ bool evaluateSourceLightCandidate(const LightShaft_BT shaft, float3 evalPos, flo
         return false;
     }
 
-    outRadiance = sampleSum / (float)(samples * samples);
+    outRadiance = sampleSum / (float)(sampleGrid * sampleGrid);
     const float3 dir = shaft.direction.xyz;
     const float3 normalOffset = dot(dir, dir) > 1e-6 ? normalize(dir) * 0.002 : (float3)0;
     outVisTarget = (visTargetSum / visWeightSum) + normalOffset;
@@ -546,9 +564,14 @@ bool evaluateAnalyticShaftCandidate(const LightShaft_BT shaft, float3 evalPos, f
     return true;
 }
 
-float3 accumulateShaft(const LightShaft_BT shaft, float3 segStart, float3 segEnd,
-                       float evalT, float3 toViewer)
+bool evaluateShaftUnoccluded(const LightShaft_BT shaft, float3 segStart, float3 segEnd,
+                             float evalT, float3 toViewer, float2 areaJitter, bool useJitter,
+                             out float3 outContrib, out float3 outEvalPos, out float3 outVisTarget)
 {
+    outContrib = (float3)0;
+    outEvalPos = segStart;
+    outVisTarget = shaft.positionRadius.xyz;
+
     float3 pa = segStart;
     float3 pb = segEnd;
     float segWeight = 1.0;
@@ -563,7 +586,7 @@ float3 accumulateShaft(const LightShaft_BT shaft, float3 segStart, float3 segEnd
         const float h1 = dot(N, segEnd - shaft.positionRadius.xyz);
         if (h0 < minH && h1 < minH)
         {
-            return (float3)0;
+            return false;
         }
 
         float s0 = 0.0;
@@ -584,7 +607,7 @@ float3 accumulateShaft(const LightShaft_BT shaft, float3 segStart, float3 segEnd
         segWeight = saturate(s1 - s0);
         if (segWeight <= 1e-4)
         {
-            return (float3)0;
+            return false;
         }
 
         pa = lerp(segStart, segEnd, s0);
@@ -592,17 +615,18 @@ float3 accumulateShaft(const LightShaft_BT shaft, float3 segStart, float3 segEnd
     }
 
     const float3 evalPos = lerp(pa, pb, evalT);
+    outEvalPos = evalPos;
 
     const float reach = shaft.emission.y;
     const float boundsRadius = max(shaft.source.w, shaft.positionRadius.w);
     if (reach > 0.0 && length(evalPos - shaft.positionRadius.xyz) - boundsRadius > reach)
     {
-        return (float3)0;
+        return false;
     }
 
     if (!shaftConeAllows(shaft, evalPos, boundsRadius))
     {
-        return (float3)0;
+        return false;
     }
 
     const uint samples = max(1u, min(params.lightShaftSamples, 2u));
@@ -616,17 +640,17 @@ float3 accumulateShaft(const LightShaft_BT shaft, float3 segStart, float3 segEnd
         dot(shaft.tangentV.xyz, shaft.tangentV.xyz) > 1e-6)
     {
         hasCandidate = evaluateRectAreaShaft(shaft, evalPos, toViewer, reach, samples,
-                                             radiance, visTarget);
+                                             areaJitter, useJitter, radiance, visTarget);
     }
     else if (shaft.emission.x > 0.5 && (shaft.surface.y > 0.5 || shaft.source.x > 0.5))
     {
         hasCandidate = evaluateProjectedAreaCandidate(shaft, evalPos, toViewer, reach,
-                                                      radiance, visTarget);
+                                                      areaJitter, useJitter, radiance, visTarget);
     }
     else if (shaft.source.x > 0.5)
     {
         hasCandidate = evaluateSourceLightCandidate(shaft, evalPos, toViewer, reach, samples,
-                                                    radiance, visTarget);
+                                                    areaJitter, useJitter, radiance, visTarget);
     }
     else
     {
@@ -636,18 +660,15 @@ float3 accumulateShaft(const LightShaft_BT shaft, float3 segStart, float3 segEnd
 
     if (!hasCandidate || max(radiance.r, max(radiance.g, radiance.b)) <= 1e-7)
     {
-        return (float3)0;
+        return false;
     }
 
-    if (!lightShaftVisible(evalPos, visTarget))
-    {
-        return (float3)0;
-    }
-
-    return radiance * segWeight;
+    outContrib = radiance * segWeight;
+    outVisTarget = visTarget;
+    return true;
 }
 
-[numthreads(4, 4, 1)]
+[numthreads(4, 4, 4)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
     const int3 cell = int3(dispatchThreadID);
@@ -690,13 +711,86 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         ? min(lightList[listBase], params.lightListCapacity)
         : shaftCount;
 
-    for (uint i = 0; i < loopCount; i++)
+    const bool temporalJitter = (params.temporalEnabled != 0u && params.historyValid != 0u &&
+                                 params.debugMode != 2u);
+    const uint cellSeed = volumeHash(
+        (uint(cell.x) * 73856093u) ^ (uint(cell.y) * 19349663u) ^
+        (uint(cell.z) * 83492791u) ^ (globalUniform.frameId * 0x9e3779b9u));
+    const float2 areaJitter = float2(
+        float(volumeHash(cellSeed ^ 1u) & 0xFFFFu) + 0.5,
+        float(volumeHash(cellSeed ^ 2u) & 0xFFFFu) + 0.5) * (1.0 / 65536.0);
+
+    if (loopCount <= 2u || !temporalJitter)
     {
-        const uint shaftIndex = clusterCount > 0u ? lightList[listBase + 1u + i] : i;
-        if (shaftIndex < shaftCount)
+        for (uint i = 0; i < loopCount; i++)
         {
-            radiance += accumulateShaft(params.lightShafts[shaftIndex], segStart, segEnd,
-                                        jitter.z, toViewer);
+            const uint shaftIndex = clusterCount > 0u ? lightList[listBase + 1u + i] : i;
+            if (shaftIndex < shaftCount)
+            {
+                float3 contrib;
+                float3 evalPos;
+                float3 visTarget;
+                if (evaluateShaftUnoccluded(params.lightShafts[shaftIndex], segStart, segEnd,
+                                            jitter.z, toViewer, areaJitter, temporalJitter,
+                                            contrib, evalPos, visTarget) &&
+                    lightShaftVisible(evalPos, visTarget))
+                {
+                    radiance += contrib;
+                }
+            }
+        }
+    }
+    else
+    {
+        float3 resContrib[2] = { (float3)0, (float3)0 };
+        float3 resEvalPos[2] = { segStart, segStart };
+        float3 resVisTarget[2] = { (float3)0, (float3)0 };
+        float  resWeightSum[2] = { 0.0, 0.0 };
+        float  resSelectedWeight[2] = { 0.0, 0.0 };
+
+        for (uint i = 0; i < loopCount; i++)
+        {
+            const uint shaftIndex = clusterCount > 0u ? lightList[listBase + 1u + i] : i;
+            if (shaftIndex >= shaftCount)
+            {
+                continue;
+            }
+
+            const uint r = i & 1u;
+            const float2 sampleJit = frac(areaJitter + float2((float)i * 0.381966, (float)i * 0.618034));
+            float3 contrib;
+            float3 evalPos;
+            float3 visTarget;
+            if (!evaluateShaftUnoccluded(params.lightShafts[shaftIndex], segStart, segEnd,
+                                         jitter.z, toViewer, sampleJit, true,
+                                         contrib, evalPos, visTarget))
+            {
+                continue;
+            }
+
+            const float w = max(contrib.r, max(contrib.g, contrib.b));
+            if (!(w > 0.0))
+            {
+                continue;
+            }
+
+            resWeightSum[r] += w;
+            const float u = float(volumeHash(cellSeed ^ (i * 0x85ebca6bu + 17u)) >> 8u) * (1.0 / 16777216.0);
+            if (resSelectedWeight[r] <= 0.0 || u * resWeightSum[r] < w)
+            {
+                resContrib[r] = contrib;
+                resEvalPos[r] = evalPos;
+                resVisTarget[r] = visTarget;
+                resSelectedWeight[r] = w;
+            }
+        }
+
+        for (uint r = 0u; r < 2u; r++)
+        {
+            if (resSelectedWeight[r] > 0.0 && lightShaftVisible(resEvalPos[r], resVisTarget[r]))
+            {
+                radiance += resContrib[r] * (resWeightSum[r] / resSelectedWeight[r]);
+            }
         }
     }
 

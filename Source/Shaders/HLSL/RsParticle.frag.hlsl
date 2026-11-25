@@ -87,7 +87,8 @@ RsParticleFragOutput main( [[vk::location(0)]] float4 inColor     : COLOR0,
             }
             else
             {
-                ambient += froxel / 3.14159265 * globalUniform.transparencyFroxelBlendParams.x;
+                const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x);
+                ambient = lerp(ambient, froxel / 3.14159265, froxelBlend);
             }
         }
     }
