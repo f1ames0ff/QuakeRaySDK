@@ -47,6 +47,7 @@ See [docs/agent-integration-guide.md § Part 3](docs/agent-integration-guide.md#
 - **Pitfall 6 (Stale `EditorMaterialBakes`):** Call `m_materialBakes.Destroy(m_instance)` and `m_previewMaterialBakes.Destroy(m_instance)` whenever generated or procedural texture pixels are replaced in place.
 - **Pitfall 7 (Hidden Multi-Part Models / `./` Paths):** Normalize paths with `NormalizeEditorAssetPath` and collapse multi-mesh characters cleanly in `postProcessModelCatalog` without hiding standalone `.md3` props.
 - **Pitfall 8 (CI Quality Gate Failures):** Comply with `clang-tidy`, `cppcheck`, `lizard` (`CCN <= 15`, `NLOC <= 120`, `params <= 7`), and `ruff`. Never call `std::system()`.
+- **Pitfall 9 (Benchmarking in Editor):** Never use `quakerayeditor` to validate runtime performance or FPS — it has no FPS counter or pass/ray telemetry. Run performance and end-to-end rendering benchmarks in a real host engine (`vkquake-rt` `Release` build, sanitizers off, uncapped `vid_vsync 3`).
 
 ---
 
