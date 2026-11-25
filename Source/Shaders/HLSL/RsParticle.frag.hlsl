@@ -3,9 +3,11 @@
 #define DESC_SET_TEXTURES       0
 #define DESC_SET_GLOBAL_UNIFORM 1
 #define DESC_SET_FRAMEBUFFERS   4
+#define DESC_SET_LIGHT_SOURCES  6
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Smoke.hlsli"
+#include "TransparencyFroxels.hlsli"
 
 struct RasterizerFrag_BT
 {
@@ -59,7 +61,37 @@ RsParticleFragOutput main( [[vk::location(0)]] float4 inColor     : COLOR0,
     lf.shY /= Q2_STORAGE_SCALE_LF;
     lf.CoCg /= Q2_STORAGE_SCALE_LF;
 
-    const float3 ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+    float3 ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+
+    if (globalUniform.transparencyFroxelParams.x != 0u)
+    {
+        // Reconstruct the sprite's world position from fragCoord and its own view depth
+        // (inViewDepth) using invProjection and invView so particles sample the froxel at
+        // their own depth rather than the opaque wall behind them.
+        const float2 resolution = max(float2(globalUniform.renderWidth, globalUniform.renderHeight), float2(1.0, 1.0));
+        const float2 ndcXY = (fragCoord.xy / resolution) * 2.0 - 1.0;
+        const float4 viewTarget = mul(globalUniform.invProjection, float4(ndcXY, 1.0, 1.0));
+        const float3 viewDir = abs(viewTarget.w) > 1e-6 ? (viewTarget.xyz / viewTarget.w) : viewTarget.xyz;
+        const float3 viewPos = viewDir * (max(inViewDepth, 0.0) / max(-viewDir.z, 1e-4));
+        const float3 particlePos = mul(globalUniform.invView, float4(viewPos, 1.0)).xyz;
+        const float3 rayDir = safeNormalize(particlePos - globalUniform.cameraPosition.xyz);
+        float3 froxel;
+        const float3 origin = q2TransparencyFroxelBoxOrigin();
+        const float3 size = q2TransparencyFroxelBoxSize();
+
+        if (q2SampleTransparencyFroxel(particlePos, -rayDir, origin, size, froxel))
+        {
+            if (globalUniform.transparencyFroxelParams.x == 2u)
+            {
+                ambient += float3(0.0, 10.0, 0.0);
+            }
+            else
+            {
+                ambient += froxel / 3.14159265 * globalUniform.transparencyFroxelBlendParams.x;
+            }
+        }
+    }
+
     const float3 factor  = selfLit ? (float3)lightGain : lightGain * max(inLit + ambient, (float3)lightFloor);
 
     const float4 albedo = getTextureSample(rasterizerFragInfo.textureIndex, inTexCoord);

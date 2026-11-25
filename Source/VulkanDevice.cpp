@@ -777,7 +777,9 @@ void FillConfiguredIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIllumin
         froxelWidth = 128u;
         froxelHeight = 64u;
     }
-    gu->transparencyFroxelParams[0] = 0u;
+    gu->transparencyFroxelParams[0] = illum.transparencyFroxelEnabled == 2u
+        ? 2u
+        : (illum.transparencyFroxelEnabled != 0u ? 1u : 0u);
     gu->transparencyFroxelParams[1] = froxelWidth;
     gu->transparencyFroxelParams[2] = froxelHeight;
     gu->transparencyFroxelParams[3] = froxelWidth;
@@ -827,7 +829,7 @@ void FillIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIlluminationParam
         gu->giReservoirParams[i] = i == 0 ? 1u : 0u;
         gu->transparencyFroxelBlendParams[i] = i == 0 ? 1.0f : 0.0f;
     }
-    gu->transparencyFroxelParams[0] = 0u;
+    gu->transparencyFroxelParams[0] = 1u;
     gu->transparencyFroxelParams[1] = 64u;
     gu->transparencyFroxelParams[2] = 32u;
     gu->transparencyFroxelParams[3] = 64u;

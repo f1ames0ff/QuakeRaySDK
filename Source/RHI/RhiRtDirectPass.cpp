@@ -29,6 +29,7 @@
 #include "../LightVolume.h"
 #include "../RadianceCache.h"
 #include "../RestirReservoir.h"
+#include "../TransparencyFroxelVolume.h"
 
 #include <algorithm>
 #include <cmath>
@@ -489,6 +490,9 @@ RhiRtDirectPass::~RhiRtDirectPass()
     volumeShadeShader = nullptr;
     radianceCache = nullptr;
     radianceCacheActiveTags = nullptr;
+    transparencyFroxels = nullptr;
+    froxelFillPipeline = nullptr;
+    froxelFillShader = nullptr;
     gridBuildPipeline = nullptr;
     gridBuildLayout = nullptr;
     shadowAnyHitShader = nullptr;
@@ -1117,6 +1121,11 @@ bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t
         BuildLightGrid(pCommandList, frameIndex);
     }
 
+    if (froxelFillPipeline != nullptr && targets[frameIndex].uniformSet != nullptr)
+    {
+        DispatchTransparencyFroxels(pCommandList, frameIndex);
+    }
+
     lightSetPrepared[frameIndex] = true;
     lightSetPreparedFrame[frameIndex] = frameId;
     return true;
@@ -1264,6 +1273,8 @@ bool RhiRtDirectPass::CreatePassLayouts()
             BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS));
         desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
             BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
+            BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS));
 
         lightLayout = device->createBindingLayout(desc);
     }
@@ -1274,6 +1285,7 @@ bool RhiRtDirectPass::CreatePassLayouts()
         return false;
     }
 
+    CreateFroxelFillPipeline();
     return CreateGridBuildPipeline() && CreateIdTech8PassBuffers();
 }
 
@@ -1363,6 +1375,8 @@ bool RhiRtDirectPass::CreateTargetLightSet(Target &target)
         BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE, radianceCacheActiveTags));
     setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
         BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS, lightVolumeHits));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS, transparencyFroxels));
 
     target.lightSet = device->createBindingSet(setDesc, lightLayout);
 
@@ -1569,6 +1583,61 @@ void RhiRtDirectPass::BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t
     pCommandList->commitBarriers();
 }
 
+void RhiRtDirectPass::CreateFroxelFillPipeline()
+{
+    if (LoadShader("CmBuildTransparencyFroxels.comp.spv", nvrhi::ShaderType::Compute, froxelFillShader))
+    {
+        nvrhi::ComputePipelineDesc desc;
+        desc.CS = froxelFillShader;
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 0
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 1
+        desc.bindingLayouts.push_back(primaryPass->GetUniformLayout()); // 2
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 3
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 4
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 5
+        desc.bindingLayouts.push_back(lightLayout);                     // 6
+        froxelFillPipeline = rhi::createComputePipeline(
+            device, desc, "RhiRtDirectPass transparency froxels");
+    }
+
+    if (froxelFillPipeline == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: the transparency froxel fill pipeline is unavailable");
+    }
+}
+
+void RhiRtDirectPass::ConfigureTransparencyFroxels(bool enabled, uint32_t probeCount)
+{
+    transparencyFroxelsEnabled = enabled;
+    transparencyFroxelProbeCount = std::clamp(probeCount, 1u, TransparencyFroxelVolume::kHighProbeCount);
+}
+
+void RhiRtDirectPass::DispatchTransparencyFroxels(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
+{
+    Target &target = targets[frameIndex];
+
+    if (!transparencyFroxelsEnabled || froxelFillPipeline == nullptr ||
+        target.lightSet == nullptr || target.uniformSet == nullptr)
+    {
+        return;
+    }
+
+    nvrhi::ComputeState state;
+    state.pipeline = froxelFillPipeline;
+    state.addBindingSet(primaryPass->GetHoleSet());  // 0
+    state.addBindingSet(primaryPass->GetHoleSet());  // 1
+    state.addBindingSet(target.uniformSet);          // 2
+    state.addBindingSet(primaryPass->GetHoleSet());  // 3
+    state.addBindingSet(primaryPass->GetHoleSet());  // 4
+    state.addBindingSet(primaryPass->GetHoleSet());  // 5
+    state.addBindingSet(target.lightSet);            // 6
+    pCommandList->setComputeState(state);
+
+    const uint32_t groups = (transparencyFroxelProbeCount + 63u) / 64u;
+    pCommandList->dispatch(groups, 1, 1);
+    pCommandList->commitBarriers();
+}
+
 bool RhiRtDirectPass::ConfigureRestir(uint32_t width, uint32_t height, bool enabled)
 {
     if (!created || device == nullptr)
@@ -1690,6 +1759,9 @@ bool RhiRtDirectPass::CreateUavBuffer(uint64_t byteSize, uint32_t stride, const 
 
 bool RhiRtDirectPass::CreateIdTech8PassBuffers()
 {
+    static_assert(TransparencyFroxelVolume::kProbeCount == 64u * 32u * 64u,
+                  "RhiRtDirectPass.h default probe count must match medium froxel tier");
+
     if (!CreateRestirReservoir(2u) ||
         !CreateUavBuffer(uint64_t(LIGHT_VOLUME_PROBE_COUNT) * sizeof(LightVolumeProbe),
                          static_cast<uint32_t>(sizeof(LightVolumeProbe)),
@@ -1701,7 +1773,10 @@ bool RhiRtDirectPass::CreateIdTech8PassBuffers()
                          "RhiRtDirectPass world radiance cache", radianceCache) ||
         !CreateUavBuffer(uint64_t(RadianceCache::kEntryCount) * sizeof(uint32_t),
                          sizeof(uint32_t),
-                         "RhiRtDirectPass radiance-cache active tags", radianceCacheActiveTags))
+                         "RhiRtDirectPass radiance-cache active tags", radianceCacheActiveTags) ||
+        !CreateUavBuffer(uint64_t(TransparencyFroxelVolume::kHighProbeCount) * sizeof(TransparencyFroxelProbe),
+                         static_cast<uint32_t>(sizeof(TransparencyFroxelProbe)),
+                         "RhiRtDirectPass transparency froxels", transparencyFroxels))
     {
         return false;
     }
@@ -1709,6 +1784,7 @@ bool RhiRtDirectPass::CreateIdTech8PassBuffers()
     lightVolumeClearPending = true;
     lightVolumeHitsClearPending = true;
     radianceCacheClearPending = true;
+    transparencyFroxelsClearPending = true;
     return true;
 }
 
@@ -1838,6 +1914,7 @@ void RhiRtDirectPass::TrackOwnedLightBuffers(nvrhi::ICommandList *pCommandList)
         lightVolumeHits,
         radianceCache,
         radianceCacheActiveTags,
+        transparencyFroxels,
     };
 
     for (const nvrhi::BufferHandle &buf : buffers)
@@ -1853,10 +1930,11 @@ void RhiRtDirectPass::ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pComman
 {
     const std::pair<const nvrhi::BufferHandle &, bool *> items[] =
     {
-        { restirReservoir,   &restirReservoirClearPending },
-        { lightVolumeProbes, &lightVolumeClearPending },
-        { lightVolumeHits,   &lightVolumeHitsClearPending },
-        { radianceCache,     &radianceCacheClearPending },
+        { restirReservoir,     &restirReservoirClearPending },
+        { lightVolumeProbes,   &lightVolumeClearPending },
+        { lightVolumeHits,     &lightVolumeHitsClearPending },
+        { radianceCache,       &radianceCacheClearPending },
+        { transparencyFroxels, &transparencyFroxelsClearPending },
     };
 
     for (const auto &[buf, pending] : items)

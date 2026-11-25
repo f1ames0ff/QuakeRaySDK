@@ -235,6 +235,8 @@ public:
                               uint32_t localVolumeCount, const float *localVolumeParams,
                               bool split);
 
+    void ConfigureTransparencyFroxels(bool enabled, uint32_t probeCount);
+
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtPrimaryPass::Render of the same slot. 'frameId' is the engine counter
     // (`ShGlobalUniform::frameId`, i.e. sky.uniform->GetData()->frameId) and 'lightStatsMode' the
@@ -388,6 +390,8 @@ private:
     void CreateVolumePipelines();
     void TrackOwnedLightBuffers(nvrhi::ICommandList *pCommandList);
     void ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pCommandList);
+    void CreateFroxelFillPipeline();
+    void DispatchTransparencyFroxels(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
     void DispatchVolumeStage(nvrhi::ICommandList *pCommandList, const Target &target,
                              uint32_t frameIndex, const nvrhi::rt::ShaderTableHandle &table);
     void DispatchLightVolume(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
@@ -457,6 +461,13 @@ private:
     nvrhi::BufferHandle radianceCache;
     nvrhi::BufferHandle radianceCacheActiveTags;
     bool     radianceCacheClearPending = false;
+
+    nvrhi::BufferHandle transparencyFroxels;
+    nvrhi::ShaderHandle froxelFillShader;
+    nvrhi::ComputePipelineHandle froxelFillPipeline;
+    uint32_t transparencyFroxelProbeCount = 64u * 32u * 64u;
+    bool     transparencyFroxelsEnabled = false;
+    bool     transparencyFroxelsClearPending = false;
 
     // The frame id each slot's set 6 was prepared for: one preparation per frame, whether
     // EnsureLightSet (the reflect/refract sibling asking early) or Render made it.

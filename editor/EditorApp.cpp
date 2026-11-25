@@ -11872,6 +11872,11 @@ bool ApplyFloatTableGlobalText(const std::string &name, float value, EditorRende
         { "rt_denoiser", &EditorRenderSettings::denoiser },
         { "rt_restir", &EditorRenderSettings::restir },
         { "rt_restir_candidates", &EditorRenderSettings::restirCandidates },
+        { "rt_light_volume_weight", &EditorRenderSettings::lightVolumeWeight },
+        { "rt_radiance_cache_cell_size", &EditorRenderSettings::radianceCacheCellSize },
+        { "rt_radiance_cache_lod_distance", &EditorRenderSettings::radianceCacheLodDistance },
+        { "rt_radiance_cache_age", &EditorRenderSettings::radianceCacheAge },
+        { "rt_transparency_froxel_blend", &EditorRenderSettings::transparencyFroxelBlend },
         { "rt_gi_level", &EditorRenderSettings::giLevel },
         { "rt_nee_samples", &EditorRenderSettings::neeSamples },
         { "rt_sensit_dir", &EditorRenderSettings::sensitivityDirect },
@@ -11966,11 +11971,42 @@ bool ApplyTypedGlobalText(const std::string &name, float value, int32_t integer,
     return true;
 }
 
-bool ApplyIdTech8GlobalText(const std::string &name, float value, EditorRenderSettings &settings)
+bool ApplyIdTech8GlobalText(const std::string &name, float value, int32_t integer,
+                            EditorRenderSettings &settings)
 {
-    if (name == "rt_light_grid")
+    struct BoolSettingBinding
     {
-        settings.lightGrid = value != 0.0f;
+        const char *name;
+        bool EditorRenderSettings::*field;
+    };
+
+    static constexpr BoolSettingBinding kBoolBindings[] = {
+        { "rt_light_grid", &EditorRenderSettings::lightGrid },
+        { "rt_restir_gi", &EditorRenderSettings::restirGi },
+        { "rt_light_volume", &EditorRenderSettings::lightVolume },
+        { "rt_radiance_cache", &EditorRenderSettings::radianceCache },
+        { "rt_radiance_cache_split", &EditorRenderSettings::radianceCacheSplit },
+        { "rt_transparency_froxel", &EditorRenderSettings::transparencyFroxel },
+    };
+
+    for (const BoolSettingBinding &binding : kBoolBindings)
+    {
+        if (name == binding.name)
+        {
+            settings.*(binding.field) = value != 0.0f;
+            return true;
+        }
+    }
+
+    if (name == "rt_light_volume_rays")
+    {
+        settings.lightVolumeRays = std::clamp(integer, 16, 64);
+        return true;
+    }
+
+    if (name == "rt_transparency_froxel_quality")
+    {
+        settings.transparencyFroxelQuality = std::clamp(integer, 0, 2);
         return true;
     }
 
@@ -12006,7 +12042,7 @@ bool ApplyGlobalText(const std::string &name, const std::string &text, EditorRen
 
     if (ApplyFloatTableGlobalText(name, value, settings) ||
         ApplyTypedGlobalText(name, value, integer, settings) ||
-        ApplyIdTech8GlobalText(name, value, settings))
+        ApplyIdTech8GlobalText(name, value, integer, settings))
     {
         return true;
     }

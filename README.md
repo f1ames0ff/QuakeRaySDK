@@ -35,8 +35,9 @@ Its meter conversion and generic authoring core remain future editor work.
   frame protocol for NVRHI hosts.
 - `docs/sky-and-atmosphere.md` — procedural sky, volumetric clouds, god rays and units.
 - `docs/sun-and-god-rays.md` — visible sun, directional lighting and shafts.
-- `docs/lights-and-sampling.md` — light records, dlights, DTAL, clusters and NEE.
-- `docs/gi-and-denoiser.md` — GI, ReSTIR, denoiser and temporal lifecycle.
+- `docs/lights-and-sampling.md` — light records, dlights, DTAL, clusters, light grid and NEE.
+- `docs/gi-and-denoiser.md` — GI, ReSTIR, radiance cache, denoiser and temporal lifecycle.
+- `docs/idtech8-architecture.md` — id Tech 8 lighting pipeline, GPU bindings and host-independent defaults.
 - `docs/host-feature-matrix.md` — feature-to-ABI cross-reference for new hosts.
 - `docs/spatial-contract.md` — meter-valued inputs, orientation, and conversion contract.
 - `docs/embedding.md` — host integration guide.
