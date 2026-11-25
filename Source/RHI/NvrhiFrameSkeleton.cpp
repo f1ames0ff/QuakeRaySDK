@@ -67,6 +67,7 @@ const char *const PIXEL_SHADER_FILE_NAME = "RhiPresent.frag.spv";
 
 const ShGlobalUniform *PrepareTracedFrameUniform(const GlobalUniform *globalUniform,
                                                  RhiRtDirectPass *rtDirectPass,
+                                                 RhiRtIndirectPass *rtIndirectPass,
                                                  uint32_t width, uint32_t height)
 {
     const ShGlobalUniform *uniform = globalUniform != nullptr ? globalUniform->GetData() : nullptr;
@@ -81,6 +82,13 @@ const ShGlobalUniform *PrepareTracedFrameUniform(const GlobalUniform *globalUnif
                                            localVolumeCount,
                                            uniform->lightVolumeLocalParams,
                                            uniform->radianceSplitParams[0] != 0u);
+    }
+
+    if (rtIndirectPass != nullptr && uniform != nullptr)
+    {
+        const bool halfResGi = uniform->giBounceRays[0] > 0.25f && uniform->giBounceRays[0] < 0.75f;
+        rtIndirectPass->ConfigureGiReservoirs(width, height, halfResGi,
+                                              uniform->giReservoirParams[0] != 0u);
     }
 
     return uniform;
@@ -1296,7 +1304,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         // The uniform bytes the traced raygens read; the passes below take their per-frame inputs
         // from the same CPU copy the write above uploaded.
         const ShGlobalUniform *uniform =
-            PrepareTracedFrameUniform(sky.uniform.get(), rtDirectPass, sky.width, sky.height);
+            PrepareTracedFrameUniform(sky.uniform.get(), rtDirectPass, rtIndirectPass, sky.width, sky.height);
 
         // The procedural sky (A5.4): the default frame's cube content, the same RenderCubemap ->
         // DrawProcedural call the legacy frame records before the trace (VulkanDevice.cpp:862), so

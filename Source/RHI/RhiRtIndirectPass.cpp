@@ -27,6 +27,7 @@
 
 #include "../Framebuffers.h"
 #include "../Generated/ShaderCommonC.h"
+#include "../RestirGiReservoir.h"
 
 #include <cstring>
 #include <string>
@@ -114,7 +115,7 @@ struct FramebufferBinding
     bool isUAV;
 };
 
-constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 15;
+constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 17;
 constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R,  true  }, //  16  framebufUnfilteredIndirectSH_R
@@ -126,9 +127,11 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_IS_SKY,                     false }, // 126  framebufIsSky_Sampled
     { FB_IMAGE_INDEX_NORMAL,                     false }, // 127  framebufNormal_Sampled
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY,            false }, // 129  framebufNormalGeometry_Sampled
+    { FB_IMAGE_INDEX_NORMAL_GEOMETRY_PREV,       false }, // 130  framebufNormalGeometry_Prev_Sampled
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS,         false }, // 131  framebufMetallicRoughness_Sampled
     { FB_IMAGE_INDEX_UNFILTERED_SPECULAR,        false }, // 139  framebufUnfilteredSpecular_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION,           false }, // 143  framebufSurfacePosition_Sampled
+    { FB_IMAGE_INDEX_SURFACE_POSITION_PREV,      false }, // 144  framebufSurfacePosition_Prev_Sampled
     { FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS,           false }, // 239  framebufQ2GradSmplPos_Sampled
     { FB_IMAGE_INDEX_Q2_RNG_SEED,                false }, // 245  framebufQ2RngSeed_Sampled
     { FB_IMAGE_INDEX_Q2_CLUSTER,                 false }, // 247  framebufQ2Cluster_Sampled
@@ -261,6 +264,8 @@ RhiRtIndirectPass::~RhiRtIndirectPass()
     for (Target &target : targets)
     {
         target.framebufferSet = nullptr;
+        target.motionSet = nullptr;
+        target.motionTexture = nullptr;
         for (nvrhi::TextureHandle &texture : target.framebufferTextures)
         {
             texture = nullptr;
@@ -279,6 +284,10 @@ RhiRtIndirectPass::~RhiRtIndirectPass()
         target.height = 0;
     }
 
+    giReservoirSet = nullptr;
+    giReservoirs = nullptr;
+    giMotionLayout = nullptr;
+    giReservoirLayout = nullptr;
     renderCubemapSet = nullptr;
     renderCubemapSetSampler = nullptr;
     renderCubemapSampler = nullptr;
@@ -411,81 +420,8 @@ bool RhiRtIndirectPass::Create(nvrhi::IDevice *pDevice,
         }
     }
 
-    // The four layouts this module owns. Every one is AllRayTracing visibility, for the reason
-    // RhiDebugTracePass documents: the acceleration-structure-read barrier names the compute stage
-    // too (vulkan-constants.cpp:282-285) and this device has no rayQuery feature to make that legal
-    // (the A3.1 fix).
+    if (!CreatePassLayouts() || !CreateGiLayouts())
     {
-        // Set 1: one item per image of the raygen, at the engine's raw binding of that image. A
-        // partial layout in the same sense the direct pass's set 1 is - only the 14 bindings the
-        // post-fix raygen declares have an item. Both kinds keep an offset of 0, so an item's slot
-        // is exactly the raw binding the generated arrays carry (the UAV offset's default is 384,
-        // nvrhi.h:2063-2066).
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(0)
-                                   .setUnorderedAccessViewOffset(0));
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-        {
-            const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
-
-            desc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
-                             ? nvrhi::BindingLayoutItem::Texture_UAV(rawBinding)
-                             : nvrhi::BindingLayoutItem::Texture_SRV(rawBinding));
-        }
-
-        framebufferLayout = device->createBindingLayout(desc);
-    }
-    {
-        // Set 5: the single blue-noise array SRV at raw binding 0, no sampler. The shader declares
-        // `Texture2DArray<float4> blueNoiseTextures` and reads it with a plain `Load`, so the only
-        // descriptor is the image; the wrap SetBlueNoiseTexture takes is a Texture2DArray of 128
-        // layers.
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_BLUE_NOISE));
-
-        blueNoiseLayout = device->createBindingLayout(desc);
-    }
-    {
-        // Set 7: `globalCubemaps[]` is a runtime descriptor array of cubes (measured in the blob),
-        // so the set has to be a bindless table - a regular single-item layout cannot express the
-        // engine's array. The primary's cubemap layout and table are private and have no accessors,
-        // so this module owns a second bindless layout, filled with the same 1x1 placeholder cube
-        // (a43_recon.md §8.9). The register-space order makes the textures binding 0 and the
-        // samplers binding 1, the numbers the shader declares.
-        nvrhi::BindlessLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
-        desc.maxCapacity = CUBEMAP_TABLE_CAPACITY;
-        desc.layoutType = nvrhi::BindlessLayoutDesc::LayoutType::Immutable;
-        desc.addRegisterSpace(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_CUBEMAPS));
-        desc.addRegisterSpace(nvrhi::BindingLayoutItem::Sampler(BINDING_CUBEMAPS_SAMPLER));
-
-        cubemapLayout = device->createBindlessLayout(desc);
-    }
-    {
-        // Set 8: the four items the blob declares - `renderCubemap` at raw 0, `renderCubemapEnv` at
-        // raw 1 and their samplers at raw 2/3. The primary's raygen declares only 0/2, which is why
-        // this module owns its own layout instead of reusing the primary's. A sampler offset of 0
-        // keeps the slot as the raw binding.
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setSamplerOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_RENDER_CUBEMAP));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_RENDER_CUBEMAP_ENV));
-        desc.addItem(nvrhi::BindingLayoutItem::Sampler(BINDING_RENDER_CUBEMAP_SAMPLER));
-        desc.addItem(nvrhi::BindingLayoutItem::Sampler(BINDING_RENDER_CUBEMAP_ENV_SAMPLER));
-
-        renderCubemapLayout = device->createBindingLayout(desc);
-    }
-
-    if (framebufferLayout == nullptr || blueNoiseLayout == nullptr || cubemapLayout == nullptr ||
-        renderCubemapLayout == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create an indirect RT pass binding layout");
         return false;
     }
 
@@ -601,8 +537,8 @@ bool RhiRtIndirectPass::Create(nvrhi::IDevice *pDevice,
         desc.addBindingLayout(directPass->GetLightLayout());           // 6
         desc.addBindingLayout(cubemapLayout);                          // 7
         desc.addBindingLayout(renderCubemapLayout);                    // 8
-        desc.addBindingLayout(primaryPass->GetHoleLayout());           // 9
-        desc.addBindingLayout(primaryPass->GetHoleLayout());           // 10
+        desc.addBindingLayout(giReservoirLayout);                      // 9
+        desc.addBindingLayout(giMotionLayout);                         // 10
         desc.addBindingLayout(primaryPass->GetRayStatsLayout());       // 11
         desc.addBindingLayout(cloudShadowBinding.GetLayout());
 
@@ -733,6 +669,308 @@ void RhiRtIndirectPass::SetRenderCubemaps(nvrhi::ITexture *pCubemap, nvrhi::ITex
     renderCubemapSampler = pSampler;
 }
 
+bool RhiRtIndirectPass::CreateGiLayouts()
+{
+    {
+        // Set 9: the ReSTIR GI history buffer (two slots, UAV).
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(0)
+                                   .setUnorderedAccessViewOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
+        giReservoirLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        // Set 10: screen-space motion vectors SRV, kept outside set 1.
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(0)
+                                   .setUnorderedAccessViewOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0));
+        giMotionLayout = device->createBindingLayout(desc);
+    }
+
+    if (giReservoirLayout == nullptr || giMotionLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the ReSTIR GI binding layouts");
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtIndirectPass::CreatePassLayouts()
+{
+    // Every layout here uses AllRayTracing visibility (matching the A3.1 rayQuery-free rule).
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(0)
+                                   .setUnorderedAccessViewOffset(0));
+
+        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+        {
+            const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
+
+            desc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
+                             ? nvrhi::BindingLayoutItem::Texture_UAV(rawBinding)
+                             : nvrhi::BindingLayoutItem::Texture_SRV(rawBinding));
+        }
+
+        framebufferLayout = device->createBindingLayout(desc);
+    }
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_BLUE_NOISE));
+
+        blueNoiseLayout = device->createBindingLayout(desc);
+    }
+    {
+        nvrhi::BindlessLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.maxCapacity = CUBEMAP_TABLE_CAPACITY;
+        desc.layoutType = nvrhi::BindlessLayoutDesc::LayoutType::Immutable;
+        desc.addRegisterSpace(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_CUBEMAPS));
+        desc.addRegisterSpace(nvrhi::BindingLayoutItem::Sampler(BINDING_CUBEMAPS_SAMPLER));
+
+        cubemapLayout = device->createBindlessLayout(desc);
+    }
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setSamplerOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_RENDER_CUBEMAP));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_RENDER_CUBEMAP_ENV));
+        desc.addItem(nvrhi::BindingLayoutItem::Sampler(BINDING_RENDER_CUBEMAP_SAMPLER));
+        desc.addItem(nvrhi::BindingLayoutItem::Sampler(BINDING_RENDER_CUBEMAP_ENV_SAMPLER));
+
+        renderCubemapLayout = device->createBindingLayout(desc);
+    }
+
+    if (framebufferLayout == nullptr || blueNoiseLayout == nullptr || cubemapLayout == nullptr ||
+        renderCubemapLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create an indirect RT pass binding layout");
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtIndirectPass::RebuildGiReservoirs(uint32_t targetWidth, uint32_t targetHeight,
+                                            bool targetHalfRes, bool enabled)
+{
+    nvrhi::BufferDesc bufferDesc;
+    bufferDesc.byteSize = uint64_t(targetWidth) * uint64_t(targetHeight) * kRestirGiSlots *
+        sizeof(RestirGiReservoir);
+    bufferDesc.structStride = static_cast<uint32_t>(sizeof(RestirGiReservoir));
+    bufferDesc.canHaveUAVs = true;
+    bufferDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    bufferDesc.debugName = "RhiRtIndirectPass ReSTIR GI reservoirs";
+
+    nvrhi::BufferHandle createdBuffer = rhi::createBuffer(device, bufferDesc, bufferDesc.debugName);
+
+    if (createdBuffer == nullptr)
+    {
+        return false;
+    }
+
+    nvrhi::BindingSetDesc setDesc;
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, createdBuffer));
+    nvrhi::BindingSetHandle createdSet = device->createBindingSet(setDesc, giReservoirLayout);
+
+    if (createdSet == nullptr)
+    {
+        return false;
+    }
+
+    if (frameContext != nullptr && giReservoirSet != nullptr)
+    {
+        frameContext->Retire(giReservoirSet);
+    }
+    if (frameContext != nullptr && giReservoirs != nullptr)
+    {
+        frameContext->Retire(giReservoirs);
+    }
+
+    giReservoirs = createdBuffer;
+    giReservoirSet = createdSet;
+    giReservoirWidth = targetWidth;
+    giReservoirHeight = targetHeight;
+    giReservoirHalfRes = targetHalfRes;
+    giReservoirEnabled = enabled;
+    giReservoirClearPending = true;
+    return true;
+}
+
+bool RhiRtIndirectPass::ConfigureGiReservoirs(uint32_t width, uint32_t height, bool halfRes, bool enabled)
+{
+    if (!created || device == nullptr || width == 0 || height == 0)
+    {
+        return false;
+    }
+
+    const uint32_t rows = halfRes ? (height + 1u) / 2u : height;
+    const uint32_t targetWidth = enabled ? width : 1u;
+    const uint32_t targetHeight = enabled ? rows : 1u;
+    const bool targetHalfRes = enabled && halfRes;
+
+    if (giReservoirSet != nullptr && giReservoirEnabled == enabled &&
+        giReservoirWidth == targetWidth && giReservoirHeight == targetHeight &&
+        giReservoirHalfRes == targetHalfRes)
+    {
+        return true;
+    }
+
+    return RebuildGiReservoirs(targetWidth, targetHeight, targetHalfRes, enabled);
+}
+
+bool RhiRtIndirectPass::PrepareFramebufferTarget(Target &target, uint32_t frameIndex,
+                                                 const Framebuffers *pFramebuffers,
+                                                 uint32_t width, uint32_t height)
+{
+    const ResolutionState resolutionState = { width, height, width, height };
+    uint64_t imageHandles[FRAMEBUFFER_BINDING_COUNT] = {};
+    uint64_t imageViews[FRAMEBUFFER_BINDING_COUNT] = {};
+    VkFormat imageFormats[FRAMEBUFFER_BINDING_COUNT] = {};
+    VkExtent2D imageExtents[FRAMEBUFFER_BINDING_COUNT] = {};
+
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const auto [image, view, format, extent] =
+            pFramebuffers->GetImageHandles(FRAMEBUFFER_BINDINGS[i].image, frameIndex, resolutionState);
+
+        imageHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+        imageViews[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
+        imageFormats[i] = format;
+        imageExtents[i] = extent;
+
+        if (imageHandles[i] == 0)
+        {
+            if (!warnedMissingFramebuffers)
+            {
+                warnedMissingFramebuffers = true;
+                LogMessage(print, "Warning: RHI: the indirect RT pass got no framebuffer image, the trace is skipped");
+            }
+            return false;
+        }
+    }
+
+    bool framebuffersChanged = target.width != width || target.height != height;
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != imageHandles[i];
+    }
+
+    if (!framebuffersChanged)
+    {
+        return true;
+    }
+
+    ReleaseFramebufferTarget(target);
+
+    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    {
+        const std::string debugName = std::string("RhiRtIndirectPass ") +
+                                      ShFramebuffers_DebugNames[FRAMEBUFFER_BINDINGS[i].image] +
+                                      " frame " + std::to_string(frameIndex);
+
+        target.framebufferTextures[i] = rhi::wrapEngineStorageImage(
+            device, imageHandles[i], imageViews[i], imageFormats[i],
+            imageExtents[i].width, imageExtents[i].height, debugName);
+
+        if (target.framebufferTextures[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to wrap an indirect RT pass framebuffer image");
+            ReleaseFramebufferTarget(target);
+            return false;
+        }
+    }
+
+    std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
+    target.width = width;
+    target.height = height;
+    return true;
+}
+
+bool RhiRtIndirectPass::PrepareMotionSet(Target &target, uint32_t frameIndex,
+                                         const Framebuffers *pFramebuffers,
+                                         uint32_t width, uint32_t height)
+{
+    if (target.motionSet != nullptr)
+    {
+        return true;
+    }
+
+    const ResolutionState resolutionState = { width, height, width, height };
+    const auto [motionImage, motionView, motionFormat, motionExtent] =
+        pFramebuffers->GetImageHandles(FB_IMAGE_INDEX_MOTION_DLSS, frameIndex, resolutionState);
+
+    if (motionImage != 0)
+    {
+        target.motionTexture = rhi::wrapEngineStorageImage(
+            device, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(motionImage)),
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(motionView)),
+            motionFormat, motionExtent.width, motionExtent.height,
+            "RhiRtIndirectPass GI motion");
+    }
+
+    if (target.motionTexture == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to wrap the GI motion vectors");
+        return false;
+    }
+
+    nvrhi::BindingSetDesc motionDesc;
+    motionDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, target.motionTexture));
+    target.motionSet = device->createBindingSet(motionDesc, giMotionLayout);
+
+    if (target.motionSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the GI motion set");
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtIndirectPass::PrepareGiDispatchState(nvrhi::ICommandList *pCommandList, const Target &target,
+                                               uint32_t width, uint32_t giRows)
+{
+    if (giReservoirs == nullptr || giReservoirSet == nullptr)
+    {
+        return false;
+    }
+
+    if (giReservoirEnabled && (giReservoirWidth != width || giReservoirHeight != giRows))
+    {
+        return false;
+    }
+
+    pCommandList->beginTrackingBufferState(giReservoirs, nvrhi::ResourceStates::UnorderedAccess);
+
+    if (giReservoirClearPending)
+    {
+        pCommandList->clearBufferUInt(giReservoirs, 0u);
+        pCommandList->setBufferState(giReservoirs, nvrhi::ResourceStates::UnorderedAccess);
+        giReservoirClearPending = false;
+    }
+
+    if (target.motionTexture != nullptr)
+    {
+        pCommandList->beginTrackingTextureState(target.motionTexture, nvrhi::AllSubresources,
+                                                nvrhi::ResourceStates::UnorderedAccess);
+    }
+
+    return true;
+}
+
 bool RhiRtIndirectPass::ValidateRenderInputs(nvrhi::rt::IAccelStruct *pTopLevel,
                                              const Framebuffers *pFramebuffers,
                                              nvrhi::IBuffer *pUniformBuffer,
@@ -829,77 +1067,9 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
 
     Target &target = targets[frameIndex];
 
-    // The 14 images of this slot. `GetImageHandles` resolves the engine's ping-pong swap
-    // (Framebuffers.cpp:33-53), so the handle of a `_Prev`-paired variable is the slot's current
-    // image, which is the one the engine's own per-slot descriptor set binds to the variable's fixed
-    // raw binding - the shader never sees the swap. The 4-tuple overload is what supplies the one
-    // image that is not render-sized: Q2_GRAD_SMPL_POS carries FORCE_SIZE_1_3
-    // (ShaderCommonCFramebuf.cpp) and its extent is ((w+1)/3, (h+1)/3) (Framebuffers.cpp:654-691);
-    // the render-sized images answer with exactly the width/height passed in. None of these images
-    // is upscaled-sized, so the render size stands in for the upscaled fields of the resolution
-    // state - a future set-1 image with that flag would be a wrong wrap.
-    const ResolutionState resolutionState = { width, height, width, height };
-
-    uint64_t imageHandles[FRAMEBUFFER_BINDING_COUNT] = {};
-    uint64_t imageViews[FRAMEBUFFER_BINDING_COUNT] = {};
-    VkFormat imageFormats[FRAMEBUFFER_BINDING_COUNT] = {};
-    VkExtent2D imageExtents[FRAMEBUFFER_BINDING_COUNT] = {};
-
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+    if (!PrepareFramebufferTarget(target, frameIndex, pFramebuffers, width, height))
     {
-        const auto [image, view, format, extent] =
-            pFramebuffers->GetImageHandles(FRAMEBUFFER_BINDINGS[i].image, frameIndex, resolutionState);
-
-        imageHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
-        imageViews[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
-        imageFormats[i] = format;
-        imageExtents[i] = extent;
-
-        if (imageHandles[i] == 0)
-        {
-            if (!warnedMissingFramebuffers)
-            {
-                warnedMissingFramebuffers = true;
-                LogMessage(print, "Warning: RHI: the indirect RT pass got no framebuffer image, the trace is skipped");
-            }
-            return;
-        }
-    }
-
-    bool framebuffersChanged = target.width != width || target.height != height;
-    for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-    {
-        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != imageHandles[i];
-    }
-
-    if (framebuffersChanged)
-    {
-        // The engine re-created its framebuffers (a resize or an image-format change): the wraps and
-        // the set over them are retired and rebuilt. Retiring first is safe even if the rebuild
-        // below fails - the next frame retries, and the trace is skipped until it succeeds.
-        ReleaseFramebufferTarget(target);
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-        {
-            const std::string debugName = std::string("RhiRtIndirectPass ") +
-                                          ShFramebuffers_DebugNames[FRAMEBUFFER_BINDINGS[i].image] +
-                                          " frame " + std::to_string(frameIndex);
-
-            target.framebufferTextures[i] = rhi::wrapEngineStorageImage(
-                device, imageHandles[i], imageViews[i], imageFormats[i],
-                imageExtents[i].width, imageExtents[i].height, debugName);
-
-            if (target.framebufferTextures[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap an indirect RT pass framebuffer image");
-                ReleaseFramebufferTarget(target);
-                return;
-            }
-        }
-
-        std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
-        target.width = width;
-        target.height = height;
+        return;
     }
 
     // Set 1 over the wraps; rebuilt exactly when ReleaseFramebufferTarget nulled it. The item slots
@@ -933,7 +1103,8 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
     // second Create.
     if (!PrepareTlasSet(target, pTopLevel) ||
         !PrepareUniformSet(target, pUniformBuffer) ||
-        !PrepareVertexDataSet(target, vertexData))
+        !PrepareVertexDataSet(target, vertexData) ||
+        !PrepareMotionSet(target, frameIndex, pFramebuffers, width, height))
     {
         return;
     }
@@ -941,38 +1112,20 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
     // The image state contract, spelled out on Render in the header: the engine leaves every
     // framebuffer image in VK_IMAGE_LAYOUT_GENERAL - NVRHI's UnorderedAccess - and this native wrap
     // keeps no state between command lists (RhiTextureSource.h), so every list announces that state
-    // for all 14 images before the first use. The direct pass wrote 15 and 23 through its own wraps
-    // on this list; the physical layout it left them in is exactly this GENERAL state, so the
-    // announcement is the truth and the automatic transitions of this pass's own bindings (the
-    // 9 SRV-only images move to the read-only layout) start from it.
+    // for all 17 images before the first use.
     for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
     {
         pCommandList->beginTrackingTextureState(
             target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
     }
 
-    // The shared table's slots wrapped since the last frame need their first-use state declared in
-    // the list that samples them (RhiTextureTable.h); the primary and direct passes do this too, and
-    // a repeated call is a no-op.
     textureTable->TrackPendingTextures(pCommandList);
 
-    // Set 8 over the coordinator's render-cubemap pair, or over the placeholder pair until
-    // SetRenderCubemaps delivered the real cubes; a changed key rebuilds the set through the retire
-    // queue. It runs before the clear below, which reads the current set's keys.
     if (!PrepareRenderCubemapSet())
     {
         return;
     }
 
-    // The set-8 placeholder is cleared to black once, on the first list that binds the placeholder:
-    // the PROCEDURAL sky path - which `rt_physical_sky 1`, the default, selects - samples
-    // `renderCubemapEnv` (RaygenCommon.hlsli:397-407) and would otherwise read the undefined
-    // contents a never-cleared dummy has (a43_recon.md §8.3). The real cubes need no clear, so the
-    // recorded clear follows the placeholder set: while the placeholder is current and still
-    // uncleared, this list clears it. NVRHI's clear is a vkCmdClearColorImage behind the automatic
-    // barrier pair (CopyDest in, the SRV requirement of the binding out), and the texture is
-    // NVRHI-created, so it carries TRANSFER_DST; this is one 1x1x6 write on one list of the pass's
-    // lifetime.
     if (!dummyCubemapCleared && renderCubemapSetTexture == nullptr)
     {
         pCommandList->clearTextureFloat(dummyCubemapTexture, nvrhi::AllSubresources,
@@ -980,11 +1133,16 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
         dummyCubemapCleared = true;
     }
 
-    // The twelve sets, in the layout order the pipeline was built with; the pinned backend's legacy
-    // binding mode binds the list positionally (vulkan-resource-bindings.cpp:940-958). Sets 9 and 10
-    // are the primary's empty set: the blob declares nothing there, but the automatic-barrier pass
-    // dereferences every entry, so a real empty set has to fill each position. Set 6 is the direct
-    // pass's per-slot set, the same object its own dispatch used.
+    const bool halfRes = numBounceRays > HALF_RES_MIN_BOUNCE_RAYS &&
+                         numBounceRays < HALF_RES_MAX_BOUNCE_RAYS;
+    const uint32_t giRows = halfRes ? (height + 1u) / 2u : height;
+
+    if (!PrepareGiDispatchState(pCommandList, target, width, giRows))
+    {
+        return;
+    }
+
+    // The thirteen sets, in the layout order the pipeline was built with.
     nvrhi::rt::State state;
     state.setShaderTable(shaderTable);
     state.addBindingSet(target.tlasSet);                  // 0
@@ -996,30 +1154,17 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(lightSet);                        // 6
     state.addBindingSet(cubemapTable);                    // 7
     state.addBindingSet(renderCubemapSet);                // 8
-    state.addBindingSet(primaryPass->GetHoleSet());       // 9
-    state.addBindingSet(primaryPass->GetHoleSet());       // 10
+    state.addBindingSet(giReservoirSet);                  // 9
+    state.addBindingSet(target.motionSet);                // 10
     state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex)); // 11
     state.addBindingSet(cloudShadowBinding.GetSet());
 
     pCommandList->setRayTracingState(state);
 
-    // The dispatch: the full render resolution normally, the half-height one when the uniform's
-    // `giBounceRays[0]` selects the half mode - the exact condition of PathTracer.cpp:203-210, and
-    // the same uniform member the raygen reads for its row mapping. The raygen's DispatchRaysIndex
-    // is the checkerboard-packed texel itself, so the images stay at the render size and no dispatch
-    // index is unused. The width is never halved.
-    const bool halfRes = numBounceRays > HALF_RES_MIN_BOUNCE_RAYS &&
-                         numBounceRays < HALF_RES_MAX_BOUNCE_RAYS;
-
     nvrhi::rt::DispatchRaysArguments args;
-    args.setDimensions(width, halfRes ? (height + 1) / 2 : height, 1);
+    args.setDimensions(width, giRows, 1);
     pCommandList->dispatchRays(args);
 
-    // The sampled images end the list in the read-only layout (vulkan-resource-bindings.cpp:
-    // 398-435), but the engine's framebuffer images rest in GENERAL, and the next frame's primary,
-    // direct and indirect passes write 8 of these 9 as storage images. Move every image that is
-    // bound as an SRV and by no UAV back to UnorderedAccess; the five UAV images (15-18, 23) are
-    // already there. The compose chain announces and restores 16-18 on its own list.
     for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
     {
         if (!FRAMEBUFFER_BINDINGS[i].isUAV)
@@ -1028,6 +1173,8 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
                 target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
         }
     }
+    pCommandList->setTextureState(
+        target.motionTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
 }
 
 void RhiRtIndirectPass::ReleaseTargets()
@@ -1051,6 +1198,16 @@ void RhiRtIndirectPass::ReleaseFramebufferTarget(Target &target)
             frameContext->Retire(target.framebufferSet);
         }
 
+        if (target.motionSet != nullptr)
+        {
+            frameContext->Retire(target.motionSet);
+        }
+
+        if (target.motionTexture != nullptr)
+        {
+            frameContext->Retire(target.motionTexture);
+        }
+
         for (nvrhi::TextureHandle &texture : target.framebufferTextures)
         {
             if (texture != nullptr)
@@ -1061,6 +1218,8 @@ void RhiRtIndirectPass::ReleaseFramebufferTarget(Target &target)
     }
 
     target.framebufferSet = nullptr;
+    target.motionSet = nullptr;
+    target.motionTexture = nullptr;
 
     for (nvrhi::TextureHandle &texture : target.framebufferTextures)
     {
