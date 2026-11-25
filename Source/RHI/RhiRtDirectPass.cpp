@@ -26,9 +26,12 @@
 #include "../Framebuffers.h"
 #include "../Generated/ShaderCommonC.h"
 #include "../LightManager.h"
+#include "../LightVolume.h"
+#include "../RadianceCache.h"
 #include "../RestirReservoir.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <tuple>
@@ -47,6 +50,8 @@ namespace
 // engine's SBT indices are fixed, so `RtMiss` has to fill index 0 for the shadow miss to stay at
 // index 1.
 const char *const RAYGEN_SHADER_FILE_NAME = "RtRaygenDirect.rgen.spv";
+const char *const VOLUME_RAYGEN_SHADER_FILE_NAME = "RtLightVolume.rgen.spv";
+const char *const VOLUME_SHADE_SHADER_FILE_NAME = "RtLightVolumeShade.rgen.spv";
 const char *const MISS_SHADER_FILE_NAME = "RtMiss.rmiss.spv";
 const char *const SHADOW_MISS_SHADER_FILE_NAME = "RtMissShadowCheck.rmiss.spv";
 const char *const CLOSEST_HIT_SHADER_FILE_NAME = "RtClsOpaque.rchit.spv";
@@ -63,6 +68,8 @@ const char *const ANY_HIT_SHADOW_SHADER_FILE_NAME = "RtAlphaTestShadow.rahit.spv
 // (instanceShaderBindingTableRecordOffset 0/1, ASManager.cpp:976-991). The names carry this
 // module's prefix so a message or a capture can tell the two pipelines' groups apart.
 const char *const RAYGEN_EXPORT_NAME = "RhiRtDirectRGen";
+const char *const VOLUME_RAYGEN_EXPORT_NAME = "RhiRtVolumeRGen";
+const char *const VOLUME_SHADE_EXPORT_NAME = "RhiRtVolumeShade";
 const char *const MISS_EXPORT_NAME = "RhiRtDirectRMiss";
 const char *const SHADOW_MISS_EXPORT_NAME = "RhiRtDirectRMissShadow";
 const char *const HIT_GROUP_OPAQUE_EXPORT_NAME = "RhiRtDirectRClsOpaque";
@@ -302,6 +309,12 @@ constexpr LightBufferBinding LIGHT_BUFFER_BINDINGS[LIGHT_BUFFER_COUNT] =
 static_assert(sizeof(RestirReservoir) == 16,
               "the shader's ShRestirReservoir is four 4-byte fields (Shaders/Restir.hlsli)");
 
+constexpr uint32_t LIGHT_VOLUME_PROBE_COUNT = LightVolume::kProbeCount;
+constexpr uint32_t LIGHT_VOLUME_HIT_STRIDE = 64u;
+constexpr uint64_t LIGHT_VOLUME_HIT_BYTE_SIZE =
+    uint64_t(LightVolume::kProbesPerCascade + LightVolume::kProbesPerLocalVolume) *
+    64ull * LIGHT_VOLUME_HIT_STRIDE;
+
 // The statistics buffer of the table above: the only item the light-statistics fill touches, and
 // the only one whose automatic barrier state the pass drives by hand.
 constexpr uint32_t LIGHT_STATS_BUFFER_INDEX = 3;
@@ -466,6 +479,16 @@ RhiRtDirectPass::~RhiRtDirectPass()
     framebufferLayout = nullptr;
     restirReservoir = nullptr;
     restirReservoirElements = 0;
+    lightVolumeProbes = nullptr;
+    lightVolumeHits = nullptr;
+    volumeShaderTable = nullptr;
+    volumePipeline = nullptr;
+    volumeShadeShaderTable = nullptr;
+    volumeShadePipeline = nullptr;
+    volumeRaygenShader = nullptr;
+    volumeShadeShader = nullptr;
+    radianceCache = nullptr;
+    radianceCacheActiveTags = nullptr;
     gridBuildPipeline = nullptr;
     gridBuildLayout = nullptr;
     shadowAnyHitShader = nullptr;
@@ -570,96 +593,14 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The pipeline: one raygen (RGenDirect, no specialization), the engine's two miss shaders as
-    // two GENERAL groups, and the engine's two hit groups in the order the instance records address
-    // (fully opaque first, alpha tested second). The twelve layouts are added in set order; the
-    // shared positions (0, 2, 3, 5, 7, 8, 9, 10, 11) are the primary pass's own handles, and set 4
-    // is the table's layout, so a set of the host's or the primary's makes it through
-    // validation-commandlist.cpp:509-520. Per-shader and per-hit-group binding layouts stay null -
-    // the Vulkan backend rejects them with NotSupported (vulkan-raytracing.cpp:1531-1535,
-    // :1543-1547).
+    if (!LoadShader(VOLUME_RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, volumeRaygenShader) ||
+        !LoadShader(VOLUME_SHADE_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, volumeShadeShader))
     {
-        if (!cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
-        {
-            return false;
-        }
-        nvrhi::rt::PipelineDesc desc;
-
-        desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                           .setExportName(RAYGEN_EXPORT_NAME)
-                           .setShader(raygenShader));
-        desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                           .setExportName(MISS_EXPORT_NAME)
-                           .setShader(missShader));
-        desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                           .setExportName(SHADOW_MISS_EXPORT_NAME)
-                           .setShader(shadowMissShader));
-        desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                             .setExportName(HIT_GROUP_OPAQUE_EXPORT_NAME)
-                             .setClosestHitShader(closestHitShader));
-        desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                             .setExportName(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME)
-                             .setClosestHitShader(closestHitShader)
-                             .setAnyHitShader(anyHitShader));
-        desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                             .setExportName(HIT_GROUP_SHADOW_OPAQUE_EXPORT_NAME));
-        desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                             .setExportName(HIT_GROUP_SHADOW_ALPHA_TESTED_EXPORT_NAME)
-                             .setAnyHitShader(shadowAnyHitShader));
-
-        desc.addBindingLayout(primaryPass->GetTlasLayout());           // 0
-        desc.addBindingLayout(framebufferLayout);                      // 1
-        desc.addBindingLayout(primaryPass->GetUniformLayout());        // 2
-        desc.addBindingLayout(primaryPass->GetVertexDataLayout());     // 3
-        desc.addBindingLayout(textureTable->GetLayout());              // 4
-        desc.addBindingLayout(primaryPass->GetHoleLayout());           // 5
-        desc.addBindingLayout(lightLayout);                            // 6
-        desc.addBindingLayout(primaryPass->GetHoleLayout());           // 7
-        desc.addBindingLayout(primaryPass->GetHoleLayout());           // 8
-        desc.addBindingLayout(primaryPass->GetHoleLayout());           // 9
-        desc.addBindingLayout(primaryPass->GetHoleLayout());           // 10
-        desc.addBindingLayout(primaryPass->GetRayStatsLayout());       // 11
-        desc.addBindingLayout(cloudShadowBinding.GetLayout());
-
-        desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
-        desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);
-        desc.setMaxRecursionDepth(MAX_RECURSION_DEPTH);
-
-        pipeline = device->createRayTracingPipeline(desc);
+        LogMessage(print, "Warning: RHI: the light-volume update shader is unavailable");
     }
 
-    if (pipeline == nullptr)
+    if (!CreateRayTracingPipelines())
     {
-        LogMessage(print, "Warning: RHI: failed to create the direct RT pass ray-tracing pipeline");
-        return false;
-    }
-
-    // The table: one raygen, two misses and four hit groups, at the engine's own SBT indices. The
-    // returned indices are verified against the SBT_INDEX_* contract, so a shader-table shape
-    // regression cannot pass silently - the shadow rays address miss 1, so the order is load
-    // bearing. Uncached (the ShaderTableDesc default): with five entries the per-list bake of the
-    // uncached path is cheaper than a cached buffer (vulkan-raytracing.cpp:1710-1736). The
-    // per-entry binding-set argument must stay null on Vulkan (:1771-1836).
-    shaderTable = pipeline->createShaderTable(nvrhi::rt::ShaderTableDesc());
-    if (shaderTable == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the direct RT pass shader table");
-        return false;
-    }
-
-    shaderTable->setRayGenerationShader(RAYGEN_EXPORT_NAME);
-
-    if (shaderTable->addMissShader(MISS_EXPORT_NAME) != SBT_INDEX_MISS_DEFAULT ||
-        shaderTable->addMissShader(SHADOW_MISS_EXPORT_NAME) != SBT_INDEX_MISS_SHADOW ||
-        shaderTable->addHitGroup(HIT_GROUP_OPAQUE_EXPORT_NAME) != SBT_INDEX_HITGROUP_FULLY_OPAQUE ||
-        shaderTable->addHitGroup(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME) != SBT_INDEX_HITGROUP_ALPHA_TESTED ||
-        shaderTable->addHitGroup(HIT_GROUP_SHADOW_OPAQUE_EXPORT_NAME) != SBT_INDEX_HITGROUP_SHADOW_FULLY_OPAQUE ||
-        shaderTable->addHitGroup(HIT_GROUP_SHADOW_ALPHA_TESTED_EXPORT_NAME) != SBT_INDEX_HITGROUP_SHADOW_ALPHA_TESTED)
-    {
-        // findShaderGroup already logged the missing export name through the device's message
-        // callback; the pass only records that its table is unusable.
-        LogMessage(print, "Warning: RHI: the direct RT pass shader table does not match the engine's SBT indices");
-        shaderTable = nullptr;
         return false;
     }
 
@@ -828,6 +769,8 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
     // the list that samples them (RhiTextureTable.h); the primary pass does this too, and a
     // repeated call is a no-op.
     textureTable->TrackPendingTextures(pCommandList);
+
+    DispatchLightVolume(pCommandList, frameIndex);
 
     // The twelve sets, in the layout order the pipeline was built with; the pinned backend's legacy
     // binding mode binds the list positionally (vulkan-resource-bindings.cpp:940-958). Sets 5, 7, 8,
@@ -1258,22 +1201,14 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
         std::memcpy(target.lightHandles, rawBuffers, sizeof(target.lightHandles));
     }
 
-    if (restirReservoir != nullptr)
-    {
-        pCommandList->beginTrackingBufferState(restirReservoir, nvrhi::ResourceStates::UnorderedAccess);
-    }
+    TrackOwnedLightBuffers(pCommandList);
 
     if (!CreateTargetLightSet(target) || !RecordFrameLightCopies(pCommandList, target, frameIndex))
     {
         return false;
     }
 
-    if (restirReservoirClearPending && restirReservoir != nullptr)
-    {
-        pCommandList->clearBufferUInt(restirReservoir, 0u);
-        pCommandList->setBufferState(restirReservoir, nvrhi::ResourceStates::UnorderedAccess);
-        restirReservoirClearPending = false;
-    }
+    ClearPendingOwnedLightBuffers(pCommandList);
 
     // The statistics fill, on the same wrap the set binds and with the range the legacy
     // ResetLightStats fills. It is the second thing this pass adds to the list before the
@@ -1321,6 +1256,14 @@ bool RhiRtDirectPass::CreatePassLayouts()
 
         desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
             BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
+            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
+            BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
+            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
+            BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE));
 
         lightLayout = device->createBindingLayout(desc);
     }
@@ -1331,7 +1274,7 @@ bool RhiRtDirectPass::CreatePassLayouts()
         return false;
     }
 
-    return CreateGridBuildPipeline() && CreateRestirReservoir(2u);
+    return CreateGridBuildPipeline() && CreateIdTech8PassBuffers();
 }
 
 bool RhiRtDirectPass::ValidateRenderInputs(nvrhi::rt::IAccelStruct *pTopLevel,
@@ -1412,6 +1355,14 @@ bool RhiRtDirectPass::CreateTargetLightSet(Target &target)
 
     setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
         BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS, restirReservoir));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES, lightVolumeProbes));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE, radianceCache));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE, radianceCacheActiveTags));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS, lightVolumeHits));
 
     target.lightSet = device->createBindingSet(setDesc, lightLayout);
 
@@ -1714,6 +1665,319 @@ void RhiRtDirectPass::InvalidateLightSets()
         lightSetPrepared[i] = false;
         lightSetPreparedFrame[i] = 0;
     }
+}
+
+bool RhiRtDirectPass::CreateUavBuffer(uint64_t byteSize, uint32_t stride, const char *pDebugName,
+                                      nvrhi::BufferHandle &outBuffer)
+{
+    nvrhi::BufferDesc desc;
+    desc.byteSize = byteSize;
+    desc.structStride = stride;
+    desc.canHaveUAVs = true;
+    desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    desc.debugName = pDebugName;
+
+    outBuffer = rhi::createBuffer(device, desc, pDebugName);
+
+    if (outBuffer == nullptr)
+    {
+        LogMessage(print, std::string("Warning: RHI: failed to create ") + pDebugName);
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtDirectPass::CreateIdTech8PassBuffers()
+{
+    if (!CreateRestirReservoir(2u) ||
+        !CreateUavBuffer(uint64_t(LIGHT_VOLUME_PROBE_COUNT) * sizeof(LightVolumeProbe),
+                         static_cast<uint32_t>(sizeof(LightVolumeProbe)),
+                         "RhiRtDirectPass light-volume probes", lightVolumeProbes) ||
+        !CreateUavBuffer(LIGHT_VOLUME_HIT_BYTE_SIZE, LIGHT_VOLUME_HIT_STRIDE,
+                         "RhiRtDirectPass light-volume hit records", lightVolumeHits) ||
+        !CreateUavBuffer(uint64_t(RadianceCache::kEntryCount) * sizeof(RadianceCacheEntry),
+                         static_cast<uint32_t>(sizeof(RadianceCacheEntry)),
+                         "RhiRtDirectPass world radiance cache", radianceCache) ||
+        !CreateUavBuffer(uint64_t(RadianceCache::kEntryCount) * sizeof(uint32_t),
+                         sizeof(uint32_t),
+                         "RhiRtDirectPass radiance-cache active tags", radianceCacheActiveTags))
+    {
+        return false;
+    }
+
+    lightVolumeClearPending = true;
+    lightVolumeHitsClearPending = true;
+    radianceCacheClearPending = true;
+    return true;
+}
+
+bool RhiRtDirectPass::BuildVolumePipeline(const nvrhi::ShaderHandle &shader, const char *pExportName,
+                                          nvrhi::rt::PipelineHandle &outPipeline,
+                                          nvrhi::rt::ShaderTableHandle &outTable)
+{
+    if (shader == nullptr)
+    {
+        return false;
+    }
+
+    nvrhi::rt::PipelineDesc desc;
+    desc.addShader(nvrhi::rt::PipelineShaderDesc()
+                       .setExportName(pExportName)
+                       .setShader(shader));
+    desc.addShader(nvrhi::rt::PipelineShaderDesc()
+                       .setExportName(MISS_EXPORT_NAME)
+                       .setShader(missShader));
+    desc.addShader(nvrhi::rt::PipelineShaderDesc()
+                       .setExportName(SHADOW_MISS_EXPORT_NAME)
+                       .setShader(shadowMissShader));
+    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
+                         .setExportName(HIT_GROUP_OPAQUE_EXPORT_NAME)
+                         .setClosestHitShader(closestHitShader));
+    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
+                         .setExportName(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME)
+                         .setClosestHitShader(closestHitShader)
+                         .setAnyHitShader(anyHitShader));
+    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
+                         .setExportName(HIT_GROUP_SHADOW_OPAQUE_EXPORT_NAME));
+    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
+                         .setExportName(HIT_GROUP_SHADOW_ALPHA_TESTED_EXPORT_NAME)
+                         .setAnyHitShader(shadowAnyHitShader));
+
+    desc.addBindingLayout(primaryPass->GetTlasLayout());
+    desc.addBindingLayout(framebufferLayout);
+    desc.addBindingLayout(primaryPass->GetUniformLayout());
+    desc.addBindingLayout(primaryPass->GetVertexDataLayout());
+    desc.addBindingLayout(textureTable->GetLayout());
+    desc.addBindingLayout(primaryPass->GetHoleLayout());
+    desc.addBindingLayout(lightLayout);
+    desc.addBindingLayout(primaryPass->GetHoleLayout());
+    desc.addBindingLayout(primaryPass->GetHoleLayout());
+    desc.addBindingLayout(primaryPass->GetHoleLayout());
+    desc.addBindingLayout(primaryPass->GetHoleLayout());
+    desc.addBindingLayout(primaryPass->GetRayStatsLayout());
+    desc.addBindingLayout(cloudShadowBinding.GetLayout());
+
+    desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
+    desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);
+    desc.setMaxRecursionDepth(MAX_RECURSION_DEPTH);
+
+    outPipeline = device->createRayTracingPipeline(desc);
+
+    if (outPipeline == nullptr)
+    {
+        return false;
+    }
+
+    outTable = outPipeline->createShaderTable(nvrhi::rt::ShaderTableDesc());
+
+    if (outTable == nullptr)
+    {
+        outPipeline = nullptr;
+        return false;
+    }
+
+    outTable->setRayGenerationShader(pExportName);
+
+    if (outTable->addMissShader(MISS_EXPORT_NAME) != SBT_INDEX_MISS_DEFAULT ||
+        outTable->addMissShader(SHADOW_MISS_EXPORT_NAME) != SBT_INDEX_MISS_SHADOW ||
+        outTable->addHitGroup(HIT_GROUP_OPAQUE_EXPORT_NAME) != SBT_INDEX_HITGROUP_FULLY_OPAQUE ||
+        outTable->addHitGroup(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME) != SBT_INDEX_HITGROUP_ALPHA_TESTED ||
+        outTable->addHitGroup(HIT_GROUP_SHADOW_OPAQUE_EXPORT_NAME) != SBT_INDEX_HITGROUP_SHADOW_FULLY_OPAQUE ||
+        outTable->addHitGroup(HIT_GROUP_SHADOW_ALPHA_TESTED_EXPORT_NAME) != SBT_INDEX_HITGROUP_SHADOW_ALPHA_TESTED)
+    {
+        LogMessage(print, "Warning: RHI: light-volume shader table does not match engine SBT indices");
+        outTable = nullptr;
+        outPipeline = nullptr;
+        return false;
+    }
+
+    return true;
+}
+
+void RhiRtDirectPass::CreateVolumePipelines()
+{
+    if (!BuildVolumePipeline(volumeRaygenShader, VOLUME_RAYGEN_EXPORT_NAME,
+                             volumePipeline, volumeShaderTable))
+    {
+        LogMessage(print, "Warning: RHI: the light-volume update pipeline is unavailable");
+        return;
+    }
+
+    if (volumeShadeShader != nullptr &&
+        !BuildVolumePipeline(volumeShadeShader, VOLUME_SHADE_EXPORT_NAME,
+                             volumeShadePipeline, volumeShadeShaderTable))
+    {
+        LogMessage(print, "Warning: RHI: the split light-volume shade pipeline is unavailable");
+    }
+}
+
+bool RhiRtDirectPass::CreateRayTracingPipelines()
+{
+    if (!cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
+    {
+        return false;
+    }
+
+    if (!BuildVolumePipeline(raygenShader, RAYGEN_EXPORT_NAME, pipeline, shaderTable))
+    {
+        LogMessage(print, "Warning: RHI: failed to create the direct RT pass pipeline or shader table");
+        return false;
+    }
+
+    CreateVolumePipelines();
+    return true;
+}
+
+void RhiRtDirectPass::TrackOwnedLightBuffers(nvrhi::ICommandList *pCommandList)
+{
+    const nvrhi::BufferHandle buffers[] =
+    {
+        restirReservoir,
+        lightVolumeProbes,
+        lightVolumeHits,
+        radianceCache,
+        radianceCacheActiveTags,
+    };
+
+    for (const nvrhi::BufferHandle &buf : buffers)
+    {
+        if (buf != nullptr)
+        {
+            pCommandList->beginTrackingBufferState(buf, nvrhi::ResourceStates::UnorderedAccess);
+        }
+    }
+}
+
+void RhiRtDirectPass::ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pCommandList)
+{
+    const std::pair<const nvrhi::BufferHandle &, bool *> items[] =
+    {
+        { restirReservoir,   &restirReservoirClearPending },
+        { lightVolumeProbes, &lightVolumeClearPending },
+        { lightVolumeHits,   &lightVolumeHitsClearPending },
+        { radianceCache,     &radianceCacheClearPending },
+    };
+
+    for (const auto &[buf, pending] : items)
+    {
+        if (*pending && buf != nullptr)
+        {
+            pCommandList->clearBufferUInt(buf, 0u);
+            pCommandList->setBufferState(buf, nvrhi::ResourceStates::UnorderedAccess);
+            *pending = false;
+        }
+    }
+}
+
+bool RhiRtDirectPass::ConfigureLightVolume(bool enabled, const float cameraPosition[3],
+                                           uint32_t localVolumeCount, const float *localVolumeParams,
+                                           bool split)
+{
+    if (!created || device == nullptr)
+    {
+        return false;
+    }
+
+    lightVolumeSplitEnabled = split;
+
+    const uint32_t localCount = std::min(localVolumeCount, 8u);
+    static_assert(sizeof(lightVolumeLocalPrev) == 32 * sizeof(float));
+    const bool localChanged = localCount != lightVolumeLocalCount ||
+        (localVolumeParams != nullptr &&
+         !std::equal(localVolumeParams, localVolumeParams + 32, &lightVolumeLocalPrev[0][0]));
+
+    if (localChanged)
+    {
+        lightVolumeLocalCount = localCount;
+
+        if (localVolumeParams != nullptr)
+        {
+            std::copy_n(localVolumeParams, 32, &lightVolumeLocalPrev[0][0]);
+        }
+        else
+        {
+            std::fill_n(&lightVolumeLocalPrev[0][0], 32, 0.0f);
+        }
+
+        lightVolumeClearPending = true;
+    }
+
+    if (!enabled)
+    {
+        lightVolumeEnabled = false;
+        return true;
+    }
+
+    float snapped[3] = {};
+
+    for (int axis = 0; axis < 3; axis++)
+    {
+        snapped[axis] = std::floor(cameraPosition[axis] / LightVolume::kSnap + 0.5f) * LightVolume::kSnap;
+    }
+
+    if (!std::equal(snapped, snapped + 3, lightVolumeOrigin))
+    {
+        std::copy_n(snapped, 3, lightVolumeOrigin);
+        lightVolumeClearPending = true;
+    }
+
+    lightVolumeEnabled = true;
+    return true;
+}
+
+void RhiRtDirectPass::DispatchVolumeStage(nvrhi::ICommandList *pCommandList, const Target &target,
+                                          uint32_t frameIndex, const nvrhi::rt::ShaderTableHandle &table)
+{
+    nvrhi::rt::State state;
+    state.setShaderTable(table);
+    state.addBindingSet(target.tlasSet);
+    state.addBindingSet(target.framebufferSet);
+    state.addBindingSet(target.uniformSet);
+    state.addBindingSet(target.vertexDataSet);
+    state.addBindingSet(textureTable->GetTable());
+    state.addBindingSet(primaryPass->GetHoleSet());
+    state.addBindingSet(target.lightSet);
+    state.addBindingSet(primaryPass->GetHoleSet());
+    state.addBindingSet(primaryPass->GetHoleSet());
+    state.addBindingSet(primaryPass->GetHoleSet());
+    state.addBindingSet(primaryPass->GetHoleSet());
+    state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex));
+    state.addBindingSet(cloudShadowBinding.GetSet());
+    pCommandList->setRayTracingState(state);
+
+    nvrhi::rt::DispatchRaysArguments args;
+    args.setDimensions(LightVolume::kProbesPerCascade + LightVolume::kProbesPerLocalVolume, 1, 1);
+    pCommandList->dispatchRays(args);
+}
+
+void RhiRtDirectPass::DispatchLightVolume(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
+{
+    if (!lightVolumeEnabled || volumePipeline == nullptr || volumeShaderTable == nullptr ||
+        frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+
+    const Target &target = targets[frameIndex];
+
+    if (target.tlasSet == nullptr || target.framebufferSet == nullptr ||
+        target.uniformSet == nullptr || target.vertexDataSet == nullptr ||
+        target.lightSet == nullptr)
+    {
+        return;
+    }
+
+    DispatchVolumeStage(pCommandList, target, frameIndex, volumeShaderTable);
+
+    if (!lightVolumeSplitEnabled || volumeShadeShaderTable == nullptr)
+    {
+        return;
+    }
+
+    pCommandList->setBufferState(lightVolumeHits, nvrhi::ResourceStates::CopyDest);
+    pCommandList->setBufferState(lightVolumeHits, nvrhi::ResourceStates::UnorderedAccess);
+    DispatchVolumeStage(pCommandList, target, frameIndex, volumeShadeShaderTable);
 }
 
 void RhiRtDirectPass::RecordLightStatsFill(nvrhi::ICommandList *pCommandList, const Target &target,
