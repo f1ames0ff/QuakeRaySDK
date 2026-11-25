@@ -1478,9 +1478,9 @@ void DrawGlobalIdTech8Section(EditorRenderSettings &s, const EditorRenderSetting
 
     const FloatSettingRow idTech8Rows[] = {
         { "rt_light_volume_weight", &s.lightVolumeWeight, b.lightVolumeWeight, 0.0f, 1.0f, "%.2f", nullptr },
-        { "rt_radiance_cache_cell_size", &s.radianceCacheCellSize, b.radianceCacheCellSize, 1.0f, 80.0f, "%.1f",
+        { "rt_radiance_cache_cell", &s.radianceCacheCellSize, b.radianceCacheCellSize, 1.0f, 80.0f, "%.1f",
           "World radiance cache cell size in Quake units (40 u = 1 m)." },
-        { "rt_radiance_cache_lod_distance", &s.radianceCacheLodDistance, b.radianceCacheLodDistance, 40.0f, 4096.0f, "%.0f",
+        { "rt_radiance_cache_lod", &s.radianceCacheLodDistance, b.radianceCacheLodDistance, 40.0f, 4096.0f, "%.0f",
           "World radiance cache LOD distance in Quake units (40 u = 1 m)." },
         { "rt_radiance_cache_age", &s.radianceCacheAge, b.radianceCacheAge, 1.0f, 300.0f, "%.0f",
           "Radiance cache entry lifetime in frames." },
