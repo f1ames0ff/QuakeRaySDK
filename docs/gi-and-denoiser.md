@@ -24,6 +24,19 @@ There are no separate "enable GI" or "run denoiser" calls.
 | `sunBounceScale` | Multiplier on indirect sunlight | Non-negative |
 | `fixedAlbedo` | Diagnostic fixed albedo override; `0` is normal | Non-negative |
 | `lightUniqueIdIgnoreFirstPersonViewerShadows` | Optional pointer to one light ID | May be null |
+| `idTech8Configured` | Enables explicit control of all id Tech 8 fields; `QR_FALSE` selects SDK defaults ON | Default `QR_FALSE` |
+| `lightGridEnabled` | Enables GPU cascaded light grid construction & sampling | Default ON (`1`) |
+| `lightVolumeEnabled`, `lightVolumeWeight`, `lightVolumeRays`, `lightVolumeLocalCount`, `lightVolumeLocal` | Cascaded SH4 irradiance volume + up to 8 metric local cubes (`weight` `0..1`, `rays` `16..64`) | Default ON (`1`, `0.25`, `16`) |
+| `radianceCacheEnabled`, `radianceCacheCellSize`, `radianceCacheLodDistance`, `radianceCacheAge`, `radianceCacheSplitEnabled` | World radiance hash cache (`cellSize`/`lodDistance` in host units, converted to meters) and split trace/shade update | Default ON (`1`, `0.25 m`, `25.6 m`, `30`, `1`) |
+| `restirGiEnabled` | Enables temporal + spatial ReSTIR GI reuse (Sets 9/10) feeding ASVGF | Default ON (`1`) |
+| `transparencyFroxelEnabled`, `transparencyFroxelQuality`, `transparencyFroxelBlend` | 32 m camera-centered SH4 froxel volume for glass & particles (`0..2` quality, `0..1` blend) | Default ON (`1`, `1` = 64x32x64, `1.0`) |
+
+When `idTech8Configured == QR_FALSE` (or `pIlluminationParams == nullptr`), the
+SDK enables `lightGridEnabled`, `lightVolumeEnabled`, `radianceCacheEnabled`,
+`radianceCacheSplitEnabled`, `restirGiEnabled`, and `transparencyFroxelEnabled`
+automatically with their documented defaults. Hosts requiring deterministic
+baseline output should set `idTech8Configured = QR_TRUE` and populate these
+fields explicitly; see [idtech8-architecture.md](idtech8-architecture.md).
 
 The current indirect shader treats `giBounceRays` in `[0.25, 0.75)` as half
 resolution and values `< 0.25` as disabled. Hosts should use the meaningful Quake levels:

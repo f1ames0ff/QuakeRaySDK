@@ -18,9 +18,14 @@ by the SDK.
 | Polygonal/textured area lights | `qrUploadPolygonalLight`, `qrUploadTexturedAreaLight(s)` | Geometry and material are host-supplied. |
 | DTAL | `qrUploadDtalGroups` | Group/member arrays, per-frame; see [lights-and-sampling.md](lights-and-sampling.md). |
 | Cluster light lists | `qrUploadWorldLights`, `qrUploadClusterLightSources`, sliced API | Topology and PVS belong to host; IDs are not meters. |
+| Cascaded light grid | `lightGridEnabled` (`rt_light_grid`) | Host-independent GPU 8-cascade grid (`CmBuildLightGrid`); optional BSP reach. |
 | NEE | `neeLightSamples` | `rt_nee_samples`, clamped to `1..2`. |
-| ReSTIR | `restirEnabled`, `restirCandidates` | `rt_restir`, `rt_restir_candidates`; global-light RIS path. |
+| ReSTIR | `restirEnabled`, `restirCandidates` | `rt_restir`, `rt_restir_candidates`; grid/global RIS with `prevToCur` remap. |
 | Indirect GI | `giBounceRays`, `enableSecondBounceForIndirect` | `rt_gi_level`; `rt_indir2bounces` is ignored. |
+| ReSTIR GI | `restirGiEnabled` | `rt_restir_gi`; temporal/spatial bounce reuse on sets 9/10 with ASVGF. |
+| Irradiance volumes | `lightVolumeEnabled`, `lightVolumeWeight`, `lightVolumeRays`, `lightVolumeLocal*` | `rt_light_volume*`; 6 cascades + up to 8 local SH4 cubes. |
+| World radiance cache | `radianceCacheEnabled`, `radianceCacheCellSize`, `radianceCacheLodDistance`, `radianceCacheAge`, `radianceCacheSplitEnabled` | `rt_radiance_cache*`; 262k-entry GPU hash cache + split volume update. |
+| Transparency froxels | `transparencyFroxelEnabled`, `transparencyFroxelQuality`, `transparencyFroxelBlend` | `rt_transparency_froxel*`; 32 m SH4 volume for glass paint and particles. |
 | Denoiser | `denoiserEnabled` | `rt_denoiser`; no public history-reset function. |
 | Sun in GI | `sunBounceRange`, `sunBounceScale` | `rt_sky_sun_bounce_range/scale`; range is meters. |
 | Reflection/refraction | `QrDrawFrameReflectRefractParams` | `rt_reflrefr_depth`, IOR, water/acid, glass flags. |
