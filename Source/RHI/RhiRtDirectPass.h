@@ -227,7 +227,7 @@ public:
     // prepared and records nothing twice. Returns false when the light buffers or a pending copy
     // source are missing - the caller treats it as "no light data for this frame".
     bool EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t frameId,
-                        uint32_t lightStatsMode);
+                        uint32_t lightStatsMode, nvrhi::IBuffer *pUniformBuffer = nullptr);
 
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtPrimaryPass::Render of the same slot. 'frameId' is the engine counter
@@ -322,14 +322,17 @@ private:
         nvrhi::IBuffer *vertexBuffers[7] = {};
         nvrhi::BindingSetHandle vertexDataSet;
 
-        // Set 6: the eight device-local engine buffers as the slot wraps them (the raw handles are
-        // the key) and the set over the wraps, plus the seven copy-source wraps of this slot's
+        // Set 6: the fourteen device-local engine buffers as the slot wraps them (the raw handles
+        // are the key) and the set over the wraps, plus the nine copy-source wraps of this slot's
         // pending light copies, keyed by their staging handles.
-        VkBuffer lightHandles[8] = {};
-        nvrhi::BufferHandle lightWraps[8];
+        VkBuffer lightHandles[14] = {};
+        nvrhi::BufferHandle lightWraps[14];
         nvrhi::BindingSetHandle lightSet;
-        VkBuffer lightStagingHandles[7] = {};
-        nvrhi::BufferHandle lightStagingWraps[7];
+        VkBuffer lightStagingHandles[9] = {};
+        nvrhi::BufferHandle lightStagingWraps[9];
+
+        VkBuffer gridBuildHandles[6] = {};
+        nvrhi::BindingSetHandle gridBuildSet;
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
@@ -357,6 +360,12 @@ private:
     // Returns false when an engine buffer or a pending copy source is missing.
     bool PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex,
                          uint32_t frameId, uint32_t lightStatsMode);
+    bool CreatePassLayouts();
+    bool CreateTargetLightSet(Target &target);
+    bool RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex);
+    bool CreateGridBuildPipeline();
+    bool PrepareGridBuildSet(Target &target);
+    void BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
 
     // The ranged statistics fill of the frame: it is recorded on the set-6 wrap of the engine's
     // statistics buffer inside 'target' (the same wrap the binding set binds, which is what makes
@@ -393,6 +402,8 @@ private:
     // items). Every other layout is the primary's.
     nvrhi::BindingLayoutHandle framebufferLayout;
     nvrhi::BindingLayoutHandle lightLayout;
+    nvrhi::BindingLayoutHandle gridBuildLayout;
+    nvrhi::ComputePipelineHandle gridBuildPipeline;
 
     // The frame id each slot's set 6 was prepared for: one preparation per frame, whether
     // EnsureLightSet (the reflect/refract sibling asking early) or Render made it.

@@ -1563,7 +1563,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
                 if (rtDirectPass != nullptr)
                 {
                     rtDirectPass->EnsureLightSet(commandList, frameIndex, uniform->frameId,
-                                                 uniform->q2LightStatsMode);
+                                                 uniform->q2LightStatsMode, worldUniformBuffer.Get());
                     lightSet = rtDirectPass->GetLightSet(frameIndex);
                 }
 
@@ -3043,7 +3043,7 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
     if (modes.lightShaftsActive && rtDirectPass != nullptr && pUniform != nullptr)
     {
         rtDirectPass->EnsureLightSet(pCommandList, frameIndex, pUniform->frameId,
-                                     pUniform->q2LightStatsMode);
+                                     pUniform->q2LightStatsMode, worldUniformBuffer.Get());
     }
 
     BeginGpuPass(pCommandList, frameIndex, GPU_PASS_GODRAYS);

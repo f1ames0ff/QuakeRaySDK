@@ -462,12 +462,27 @@ void main()
                 rnd24( seed, Q2_RNG_INDIR_CELL_SELECT + 1u ),
                 rnd24( seed, Q2_RNG_INDIR_CELL_SELECT + 2u ) );
 
-            uint  lightIndex = LIGHT_INDEX_NONE;
-            uint  lightSlot  = 0u;
-            float lightPdf   = 0.0;
-            q2SampleClusterLights( cluster, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
-                                   phongExp, phongScale, phongWeight, isGradient, rng,
-                                   lightIndex, lightSlot, lightPdf );
+            const int  gridCell = q2GetLightGridCell( hitSurf.position );
+            uint       lightIndex = LIGHT_INDEX_NONE;
+            uint       lightSlot  = 0u;
+            float      lightPdf   = 0.0;
+            bool       sampledFromGrid = false;
+
+            if ( gridCell >= 0 )
+            {
+                float lightMass = 0.0;
+                q2SampleGridLights( gridCell, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
+                                    phongExp, phongScale, phongWeight, rng,
+                                    lightIndex, lightSlot, lightPdf, lightMass );
+                sampledFromGrid = lightIndex != LIGHT_INDEX_NONE;
+            }
+
+            if ( !sampledFromGrid )
+            {
+                q2SampleClusterLights( cluster, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
+                                       phongExp, phongScale, phongWeight, isGradient, rng,
+                                       lightIndex, lightSlot, lightPdf );
+            }
 
             if ( lightIndex != LIGHT_INDEX_NONE && lightPdf > 0.0 )
             {
@@ -503,9 +518,10 @@ void main()
                         rayStatsAdd( RAY_STATS_CATEGORY_SHADOW_INDIRECT, 1 );
                     }
 
-                    if ( lightSources[ lightIndex ].lightType == LIGHT_TYPE_TRIANGLE ||
-                         lightSources[ lightIndex ].lightType == LIGHT_TYPE_TEXTURED_AREA ||
-                         lightSources[ lightIndex ].lightType == LIGHT_TYPE_DTAL_GROUP )
+                    if ( !sampledFromGrid &&
+                         ( lightSources[ lightIndex ].lightType == LIGHT_TYPE_TRIANGLE ||
+                           lightSources[ lightIndex ].lightType == LIGHT_TYPE_TEXTURED_AREA ||
+                           lightSources[ lightIndex ].lightType == LIGHT_TYPE_DTAL_GROUP ) )
                     {
                         q2AccumulateLightStats( cluster, lightSlot, hitSurf.normal, getLuminance( vis ), 0u );
                     }

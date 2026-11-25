@@ -3175,6 +3175,26 @@ void ClusterLightLists::UpdateLightGrid()
     }
 
     gridOracleDirty = true;
+
+    if (pendingLightManager != nullptr)
+    {
+        std::vector<uint64_t> overrideUids;
+        std::vector<float>    overrideReaches;
+        overrideUids.reserve(sources.size());
+        overrideReaches.reserve(sources.size());
+
+        for (const Source &source : sources)
+        {
+            if (!source.tombstone && source.reach > 0.0f)
+            {
+                overrideUids.push_back(source.uid);
+                overrideReaches.push_back(source.reach);
+            }
+        }
+
+        pendingLightManager->SetGridReachOverrides(overrideUids.data(), overrideReaches.data(),
+                                                   uint32_t(overrideUids.size()));
+    }
 }
 
 void ClusterLightLists::EnsureLightGridOracle() const
