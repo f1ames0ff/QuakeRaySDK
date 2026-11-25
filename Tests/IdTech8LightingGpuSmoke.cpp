@@ -1,0 +1,1343 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+#include <qray/qray.h>
+
+#ifdef _WIN32
+    #include <windows.h>
+#else
+    #include <X11/Xlib.h>
+    #undef None
+    #undef Success
+    #undef Always
+    #undef Bool
+    #undef Status
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace
+{
+
+constexpr uint32_t kWidth = 640;
+constexpr uint32_t kHeight = 360;
+constexpr uint32_t kBlueNoiseSize = 128;
+constexpr uint32_t kBlueNoiseLayers = 128;
+
+struct FileBlob
+{
+    std::vector<uint8_t> bytes;
+};
+
+struct RoiStats
+{
+    double meanR = 0.0;
+    double meanG = 0.0;
+    double meanB = 0.0;
+    double meanLum = 0.0;
+    uint32_t nonFiniteCount = 0u;
+    uint64_t pixelCount = 0u;
+};
+
+struct Rgba16fImage
+{
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    std::vector<float> rgba;
+};
+
+struct QuadSpec
+{
+    QrMaterial mat0 = QR_NO_MATERIAL;
+    QrMaterial mat1 = QR_NO_MATERIAL;
+    uint64_t uniqueID = 0ull;
+    QrGeometryPassThroughType passThrough = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    uint32_t flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    float pts[4][3] = {};
+    float normal[3] = {};
+    float color[3] = {};
+    float roughness = 0.7f;
+    float metallic = 0.0f;
+    float emission = 0.0f;
+    float glassThickness = 0.0f;
+};
+
+bool ContainsAnyTag(const char *msg)
+{
+    static constexpr const char *kErrorTags[] = {
+        "NVRHI::ERROR",
+        "Validation Error",
+        "VUID-",
+        "VK_ERROR",
+    };
+    for (const char *tag : kErrorTags)
+    {
+        if (std::strstr(msg, tag) != nullptr)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void PrintMessage(const char *message, void *userData)
+{
+    if (message == nullptr)
+    {
+        return;
+    }
+    if (userData != nullptr && ContainsAnyTag(message))
+    {
+        auto *errorCount = static_cast<uint32_t *>(userData);
+        (*errorCount)++;
+    }
+    std::fprintf(stderr, "%s\n", message);
+}
+
+bool CheckQr(QrResult result, const char *what)
+{
+    if (result != QR_SUCCESS)
+    {
+        std::fprintf(stderr, "FAIL %s: %s\n", what, qrGetResultDescription(result));
+        return false;
+    }
+    return true;
+}
+
+bool Require(bool condition, const char *what)
+{
+    if (!condition)
+    {
+        std::fprintf(stderr, "ASSERTION FAILED: %s\n", what);
+        return false;
+    }
+    return true;
+}
+
+void AppendBe32(std::vector<uint8_t> &out, uint32_t value)
+{
+    out.push_back(uint8_t((value >> 24u) & 0xFFu));
+    out.push_back(uint8_t((value >> 16u) & 0xFFu));
+    out.push_back(uint8_t((value >> 8u) & 0xFFu));
+    out.push_back(uint8_t(value & 0xFFu));
+}
+
+uint32_t UpdateCrc32(const uint8_t *data, size_t size)
+{
+    uint32_t state = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; i++)
+    {
+        state ^= data[i];
+        for (int bit = 0; bit < 8; bit++)
+        {
+            state = (state & 1u) != 0u ? ((state >> 1u) ^ 0xEDB88320u) : (state >> 1u);
+        }
+    }
+    return state ^ 0xFFFFFFFFu;
+}
+
+uint32_t ComputeAdler32(const uint8_t *data, size_t size)
+{
+    constexpr uint32_t kModAdler = 65521u;
+    uint32_t s1 = 1u;
+    uint32_t s2 = 0u;
+    for (size_t i = 0; i < size; i++)
+    {
+        s1 = (s1 + data[i]) % kModAdler;
+        s2 = (s2 + s1) % kModAdler;
+    }
+    return (s2 << 16u) | s1;
+}
+
+void WritePngChunk(std::vector<uint8_t> &out, const char type[4], const uint8_t *data, size_t size)
+{
+    AppendBe32(out, uint32_t(size));
+    const size_t typeOffset = out.size();
+    out.insert(out.end(), type, type + 4);
+    if (size > 0 && data != nullptr)
+    {
+        out.insert(out.end(), data, data + size);
+    }
+    AppendBe32(out, UpdateCrc32(out.data() + typeOffset, 4u + size));
+}
+
+std::vector<uint8_t> EncodeRgbaPngMemory(uint32_t width, uint32_t height, uint32_t rowPitch,
+                                         const uint8_t *rgba)
+{
+    const size_t rawStride = 1u + size_t(width) * 4u;
+    std::vector<uint8_t> raw(size_t(height) * rawStride, 0u);
+    for (uint32_t y = 0; y < height; y++)
+    {
+        uint8_t *dst = raw.data() + size_t(y) * rawStride;
+        dst[0] = 0u;
+        std::copy_n(rgba + size_t(y) * rowPitch, size_t(width) * 4u, dst + 1u);
+    }
+
+    std::vector<uint8_t> z = { 0x78u, 0x01u };
+    size_t offset = 0;
+    while (offset < raw.size())
+    {
+        const size_t blockLen = std::min<size_t>(65535u, raw.size() - offset);
+        const bool isFinal = (offset + blockLen) >= raw.size();
+        const uint16_t len16 = uint16_t(blockLen);
+        const uint16_t nlen16 = uint16_t(~len16);
+        z.push_back(isFinal ? 0x01u : 0x00u);
+        z.push_back(uint8_t(len16 & 0xFFu));
+        z.push_back(uint8_t(len16 >> 8u));
+        z.push_back(uint8_t(nlen16 & 0xFFu));
+        z.push_back(uint8_t(nlen16 >> 8u));
+        z.insert(z.end(), raw.data() + offset, raw.data() + offset + blockLen);
+        offset += blockLen;
+    }
+    AppendBe32(z, ComputeAdler32(raw.data(), raw.size()));
+
+    std::vector<uint8_t> png = { 137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u };
+    std::vector<uint8_t> ihdr;
+    AppendBe32(ihdr, width);
+    AppendBe32(ihdr, height);
+    ihdr.push_back(8u);
+    ihdr.push_back(6u);
+    ihdr.push_back(0u);
+    ihdr.push_back(0u);
+    ihdr.push_back(0u);
+    WritePngChunk(png, "IHDR", ihdr.data(), ihdr.size());
+    WritePngChunk(png, "IDAT", z.data(), z.size());
+    WritePngChunk(png, "IEND", nullptr, 0u);
+    return png;
+}
+
+uint32_t HashU32(uint32_t x)
+{
+    x = (x ^ 61u) ^ (x >> 16u);
+    x += (x << 3u);
+    x ^= (x >> 4u);
+    x *= 0x27d4eb2du;
+    x ^= (x >> 15u);
+    return x;
+}
+
+std::vector<uint8_t> SynthesizeBlueNoisePng()
+{
+    const uint32_t height = kBlueNoiseSize * kBlueNoiseLayers;
+    std::vector<uint8_t> pixels(size_t(kBlueNoiseSize) * height * 4u, 0u);
+    for (uint32_t layer = 0; layer < kBlueNoiseLayers; layer++)
+    {
+        for (uint32_t y = 0; y < kBlueNoiseSize; y++)
+        {
+            for (uint32_t x = 0; x < kBlueNoiseSize; x++)
+            {
+                const uint32_t base = ((layer * kBlueNoiseSize + y) * kBlueNoiseSize + x) * 4u;
+                const uint32_t h0 = HashU32(base ^ 0x13579BDFu);
+                const uint32_t h1 = HashU32(base ^ 0x2468ACE0u);
+                const size_t idx = (size_t(layer * kBlueNoiseSize + y) * kBlueNoiseSize + x) * 4u;
+                pixels[idx + 0u] = uint8_t(h0 & 0xFFu);
+                pixels[idx + 1u] = uint8_t((h0 >> 16u) & 0xFFu);
+                pixels[idx + 2u] = uint8_t(h1 & 0xFFu);
+                pixels[idx + 3u] = uint8_t((h1 >> 16u) & 0xFFu);
+            }
+        }
+    }
+    return EncodeRgbaPngMemory(kBlueNoiseSize, height, kBlueNoiseSize * 4u, pixels.data());
+}
+
+void OpenFile(const char *path, void *, const void **data, uint32_t *size, void **fileHandle)
+{
+    *data = nullptr;
+    *size = 0u;
+    *fileHandle = nullptr;
+    if (path == nullptr)
+    {
+        return;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path fsPath(path);
+    if (std::filesystem::is_regular_file(fsPath, ec))
+    {
+        std::ifstream file(fsPath, std::ios::binary | std::ios::ate);
+        if (file)
+        {
+            const std::streamsize length = file.tellg();
+            if (length > 0)
+            {
+                auto *blob = new FileBlob();
+                blob->bytes.resize(size_t(length));
+                file.seekg(0);
+                file.read(reinterpret_cast<char *>(blob->bytes.data()), length);
+                if (file)
+                {
+                    *data = blob->bytes.data();
+                    *size = uint32_t(blob->bytes.size());
+                    *fileHandle = blob;
+                    return;
+                }
+                delete blob;
+            }
+        }
+    }
+
+    if (std::strstr(path, "BlueNoise") != nullptr)
+    {
+        auto *blob = new FileBlob();
+        blob->bytes = SynthesizeBlueNoisePng();
+        *data = blob->bytes.data();
+        *size = uint32_t(blob->bytes.size());
+        *fileHandle = blob;
+    }
+}
+
+void CloseFile(void *fileHandle, void *)
+{
+    delete static_cast<FileBlob *>(fileHandle);
+}
+
+struct TestWindow
+{
+#ifdef _WIN32
+    HWND handle = nullptr;
+#else
+    Display *display = nullptr;
+    ::Window handle = 0;
+#endif
+
+    TestWindow() = default;
+    TestWindow(const TestWindow &) = delete;
+    TestWindow &operator=(const TestWindow &) = delete;
+
+    ~TestWindow()
+    {
+        Destroy();
+    }
+
+    bool Create()
+    {
+#ifdef _WIN32
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"QuakeRayIdTech8GpuSmoke";
+        if (RegisterClassExW(&wc) == 0)
+        {
+            return false;
+        }
+        handle = CreateWindowExW(0, wc.lpszClassName, L"QuakeRay idTech8 GPU Smoke",
+                                 WS_OVERLAPPEDWINDOW, 0, 0, int(kWidth), int(kHeight),
+                                 nullptr, nullptr, wc.hInstance, nullptr);
+        if (handle == nullptr)
+        {
+            return false;
+        }
+        ShowWindow(handle, SW_SHOWNOACTIVATE);
+        SetWindowPos(handle, nullptr, -32000, -32000, int(kWidth), int(kHeight),
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return true;
+#else
+        display = XOpenDisplay(nullptr);
+        if (display == nullptr)
+        {
+            std::fprintf(stderr, "open X11 display failed\n");
+            return false;
+        }
+        XSetWindowAttributes attributes = {};
+        attributes.override_redirect = True;
+        handle = XCreateWindow(display, DefaultRootWindow(display), -32000, -32000, kWidth, kHeight,
+                               0, CopyFromParent, InputOutput, CopyFromParent, CWOverrideRedirect,
+                               &attributes);
+        if (handle == 0)
+        {
+            Destroy();
+            return false;
+        }
+        XStoreName(display, handle, "QuakeRay idTech8 GPU Smoke");
+        XMapWindow(display, handle);
+        XSync(display, False);
+        return true;
+#endif
+    }
+
+    void Destroy()
+    {
+#ifdef _WIN32
+        if (handle != nullptr)
+        {
+            DestroyWindow(handle);
+            handle = nullptr;
+        }
+#else
+        if (display != nullptr)
+        {
+            if (handle != 0)
+            {
+                XDestroyWindow(display, handle);
+                handle = 0;
+            }
+            XCloseDisplay(display);
+            display = nullptr;
+        }
+#endif
+    }
+};
+
+RoiStats AnalyzeRoi(const Rgba16fImage &img, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+    RoiStats out;
+    const uint32_t ex0 = std::min(x0, img.width);
+    const uint32_t ey0 = std::min(y0, img.height);
+    const uint32_t ex1 = std::min(x1, img.width);
+    const uint32_t ey1 = std::min(y1, img.height);
+    double sumR = 0.0;
+    double sumG = 0.0;
+    double sumB = 0.0;
+    for (uint32_t y = ey0; y < ey1; y++)
+    {
+        for (uint32_t x = ex0; x < ex1; x++)
+        {
+            const size_t idx = (size_t(y) * img.width + x) * 4u;
+            const float r = img.rgba[idx + 0u];
+            const float g = img.rgba[idx + 1u];
+            const float b = img.rgba[idx + 2u];
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b) || !std::isfinite(img.rgba[idx + 3u]))
+            {
+                out.nonFiniteCount++;
+                continue;
+            }
+            sumR += r;
+            sumG += g;
+            sumB += b;
+            out.pixelCount++;
+        }
+    }
+    if (out.pixelCount > 0u)
+    {
+        out.meanR = sumR / double(out.pixelCount);
+        out.meanG = sumG / double(out.pixelCount);
+        out.meanB = sumB / double(out.pixelCount);
+        out.meanLum = 0.2126 * out.meanR + 0.7152 * out.meanG + 0.0722 * out.meanB;
+    }
+    return out;
+}
+
+void LookAtRhZUp(const float eye[3], const float target[3], float outView[16])
+{
+    const float fx = target[0] - eye[0];
+    const float fy = target[1] - eye[1];
+    const float fz = target[2] - eye[2];
+    const float flen = std::sqrt(fx * fx + fy * fy + fz * fz);
+    const float fwd[3] = { fx / flen, fy / flen, fz / flen };
+
+    float sx = fwd[1];
+    float sy = -fwd[0];
+    const float slen = std::sqrt(sx * sx + sy * sy);
+    sx /= slen;
+    sy /= slen;
+
+    const float ux = -sy * fwd[2];
+    const float uy = sx * fwd[2];
+    const float uz = sx * fwd[1] - sy * fwd[0];
+
+    outView[0] = sx;
+    outView[1] = ux;
+    outView[2] = -fwd[0];
+    outView[3] = 0.0f;
+    outView[4] = sy;
+    outView[5] = uy;
+    outView[6] = -fwd[1];
+    outView[7] = 0.0f;
+    outView[8] = 0.0f;
+    outView[9] = uz;
+    outView[10] = -fwd[2];
+    outView[11] = 0.0f;
+    outView[12] = -(sx * eye[0] + sy * eye[1]);
+    outView[13] = -(ux * eye[0] + uy * eye[1] + uz * eye[2]);
+    outView[14] = fwd[0] * eye[0] + fwd[1] * eye[1] + fwd[2] * eye[2];
+    outView[15] = 1.0f;
+}
+
+void MakeIdentityTransform(QrTransform &t)
+{
+    t = {};
+    t.matrix[0][0] = 1.0f;
+    t.matrix[1][1] = 1.0f;
+    t.matrix[2][2] = 1.0f;
+}
+
+bool UploadQuad(QrInstance instance, const QuadSpec &spec)
+{
+    const float uvs[4][2] = {
+        { 0.0f, 0.0f },
+        { 1.0f, 0.0f },
+        { 1.0f, 1.0f },
+        { 0.0f, 1.0f },
+    };
+    QrVertex verts[4] = {};
+    for (int i = 0; i < 4; i++)
+    {
+        verts[i].position[0] = spec.pts[i][0];
+        verts[i].position[1] = spec.pts[i][1];
+        verts[i].position[2] = spec.pts[i][2];
+        verts[i].normal[0] = spec.normal[0];
+        verts[i].normal[1] = spec.normal[1];
+        verts[i].normal[2] = spec.normal[2];
+        verts[i].texCoord[0] = uvs[i][0];
+        verts[i].texCoord[1] = uvs[i][1];
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = spec.uniqueID;
+    geom.flags = spec.flags;
+    geom.geomType = QR_GEOMETRY_TYPE_STATIC;
+    geom.passThroughType = spec.passThrough;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { spec.color[0], spec.color[1], spec.color[2], 1.0f };
+    if (spec.passThrough == QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT)
+    {
+        geom.layerColors[1] = { 0.90f, 0.94f, 0.98f, 0.0f };
+        geom.layerColors[2] = { 1.5f, spec.glassThickness, 0.0f, 0.0f };
+    }
+    else
+    {
+        geom.layerColors[2] = { 0.0f, spec.glassThickness, 0.0f, 0.0f };
+    }
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = spec.mat0;
+    geom.geomMaterial.layerMaterials[1] = spec.mat1;
+    geom.defaultRoughness = spec.roughness;
+    geom.defaultMetallicity = spec.metallic;
+    geom.defaultEmission = spec.emission;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload smoke quad");
+}
+
+struct SmokeHarness
+{
+    bool Init(const std::string &shaderFolder)
+    {
+        m_shaderDir = shaderFolder;
+        if (!m_shaderDir.empty() && m_shaderDir.back() != '/' && m_shaderDir.back() != '\\')
+        {
+            m_shaderDir.push_back('/');
+        }
+        if (!m_window.Create())
+        {
+            return false;
+        }
+        return CreateRendererInstance() && CreateMaterials() && UploadScene();
+    }
+
+    void Shutdown()
+    {
+        if (m_instance != nullptr)
+        {
+            if (m_whiteMat != QR_NO_MATERIAL)
+            {
+                qrDestroyMaterial(m_instance, m_whiteMat);
+                m_whiteMat = QR_NO_MATERIAL;
+            }
+            if (m_paintMat != QR_NO_MATERIAL)
+            {
+                qrDestroyMaterial(m_instance, m_paintMat);
+                m_paintMat = QR_NO_MATERIAL;
+            }
+            qrDestroyInstance(m_instance);
+            m_instance = nullptr;
+        }
+        m_window.Destroy();
+    }
+
+    QrDrawFrameIlluminationParams MakeBaseIllum() const
+    {
+        QrDrawFrameIlluminationParams illum = {};
+        illum.idTech8Configured = QR_TRUE;
+        illum.cellWorldSize = 2.0f;
+        illum.giBounceRays = 1.0f;
+        illum.neeLightSamples = 1u;
+        illum.denoiserEnabled = QR_TRUE;
+        illum.directDiffuseSensitivityToChange = 0.5f;
+        illum.indirectDiffuseSensitivityToChange = 0.5f;
+        illum.specularSensitivityToChange = 0.5f;
+        illum.q2DepthGradMode = 1u;
+        illum.q2LightStatsMode = 1u;
+        illum.reflRefrEarlyOut = QR_TRUE;
+        illum.restirCandidates = 8u;
+        illum.radianceCacheCellSize = 0.25f;
+        illum.radianceCacheLodDistance = 25.6f;
+        illum.radianceCacheAge = 30.0f;
+        illum.lightVolumeWeight = 0.25f;
+        illum.lightVolumeRays = 16u;
+        illum.transparencyFroxelQuality = 1u;
+        illum.transparencyFroxelBlend = 1.0f;
+        return illum;
+    }
+
+    template <typename UploadLightsFn>
+    bool RunFramesAndCapture(uint32_t frameCount, const float eye[3],
+                             const QrDrawFrameIlluminationParams *pIllum,
+                             uint32_t renderWidth, uint32_t renderHeight,
+                             bool uploadParticle, UploadLightsFn &&uploadLights,
+                             Rgba16fImage &outImage)
+    {
+        for (uint32_t i = 0; i < frameCount + 6u; i++)
+        {
+            QrStartFrameInfo start = {};
+            start.presentMode = QR_PRESENT_MODE_IMMEDIATE;
+            start.maxFrameLatency = 1;
+            start.hasFocus = 1;
+            if (!CheckQr(qrStartFrame(m_instance, &start), "start frame") ||
+                !CheckQr(qrAcquireFrame(m_instance), "acquire frame"))
+            {
+                return false;
+            }
+
+            if (uploadParticle && !UploadLeftParticle())
+            {
+                return false;
+            }
+
+            if (!uploadLights(m_frameCounter))
+            {
+                return false;
+            }
+
+            const bool captureNow = (i + 1u >= frameCount);
+            if (!TrySetupReadback(captureNow, outImage))
+            {
+                return false;
+            }
+
+            const float movingEye[3] = {
+                eye[0] + 0.01f * float(i % 4u),
+                eye[1],
+                eye[2],
+            };
+            if (!SubmitFrame(movingEye, pIllum, renderWidth, renderHeight))
+            {
+                return false;
+            }
+
+            m_frameCounter++;
+
+            if (m_readbackActive)
+            {
+                QrBool32 done = QR_FALSE;
+                if (!CheckQr(qrGetFrameReadbackStatus(m_instance, m_readbackId, &done),
+                             "readback status"))
+                {
+                    return false;
+                }
+                if (done != QR_FALSE)
+                {
+                    m_readbackActive = false;
+                    ConvertRgba8BytesToFloats(outImage);
+                    return CheckWholeFrameHealth(outImage);
+                }
+            }
+        }
+        std::fprintf(stderr, "FAIL: frame readback timed out\n");
+        return false;
+    }
+
+    uint32_t ValidationErrors() const { return m_validationErrors; }
+    QrInstance Instance() const { return m_instance; }
+
+private:
+    bool CreateRendererInstance()
+    {
+        m_blueNoisePath = "BlueNoise_LDR_RGBA_128.png";
+#ifdef _WIN32
+        QrWin32SurfaceCreateInfo surface = { GetModuleHandleW(nullptr), m_window.handle };
+#else
+        QrXlibSurfaceCreateInfo surface = { m_window.display, m_window.handle };
+#endif
+        QrInstanceCreateInfo info = {};
+        info.pAppName = "QuakeRay idTech8 GPU Smoke";
+        info.pAppGUID = "9e2c11ab-7b3c-4f22-910e-idtech8smoke";
+#ifdef _WIN32
+        info.pWin32SurfaceInfo = &surface;
+#else
+        info.pXlibSurfaceCreateInfo = &surface;
+#endif
+        info.pfnPrint = PrintMessage;
+        info.pUserPrintData = &m_validationErrors;
+        info.pfnOpenFile = OpenFile;
+        info.pfnCloseFile = CloseFile;
+        info.pShaderFolderPath = m_shaderDir.c_str();
+        info.pBlueNoiseFilePath = m_blueNoisePath.c_str();
+        info.primaryRaysMaxAlbedoLayers = 2;
+        info.indirectIlluminationMaxAlbedoLayers = 1;
+        info.rayCullBackFacingTriangles = 1;
+        info.allowGeometryWithSkyFlag = 1;
+        info.rasterizedMaxVertexCount = 1u << 16;
+        info.rasterizedMaxIndexCount = 1u << 17;
+        info.rasterizedVertexColorGamma = 1;
+        info.rasterizedSkyCubemapSize = 64;
+        info.maxTextureCount = 256;
+        info.textureSamplerForceMinificationFilterLinear = 1;
+        info.textureSamplerForceNormalMapFilterLinear = 1;
+        info.originalAlbedoAlphaTextureIsSRGB = 1;
+        info.overridenAlbedoAlphaTextureIsSRGB = 1;
+
+        if (!CheckQr(qrCreateInstance(&info, &m_instance), "create renderer instance"))
+        {
+            return false;
+        }
+
+        QrSpatialConvention conv = {};
+        conv.size = sizeof(QrSpatialConvention);
+        conv.version = QR_SPATIAL_CONVENTION_VERSION;
+        conv.sceneXAxis = QR_AXIS_POSITIVE_X;
+        conv.sceneYAxis = QR_AXIS_POSITIVE_Y;
+        conv.sceneZAxis = QR_AXIS_POSITIVE_Z;
+        conv.hostIsRightHanded = QR_TRUE;
+        return CheckQr(qrSetSpatialConvention(m_instance, &conv), "set spatial convention");
+    }
+
+    bool CreateMaterials()
+    {
+        const uint8_t white[16] = {
+            255, 255, 255, 255, 255, 255, 255, 255,
+            255, 255, 255, 255, 255, 255, 255, 255,
+        };
+        const uint8_t paintWhite[16] = {
+            235, 235, 235, 200, 235, 235, 235, 200,
+            235, 235, 235, 200, 235, 235, 235, 200,
+        };
+
+        QrMaterialCreateInfo whiteInfo = {};
+        whiteInfo.size = { 2, 2 };
+        whiteInfo.textures.pDataAlbedoAlpha = white;
+        whiteInfo.filter = QR_SAMPLER_FILTER_LINEAR;
+        whiteInfo.addressModeU = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+        whiteInfo.addressModeV = QR_SAMPLER_ADDRESS_MODE_REPEAT;
+
+        QrMaterialCreateInfo paintInfo = whiteInfo;
+        paintInfo.textures.pDataAlbedoAlpha = paintWhite;
+
+        return CheckQr(qrCreateMaterial(m_instance, &whiteInfo, &m_whiteMat), "create white material") &&
+               CheckQr(qrCreateMaterial(m_instance, &paintInfo, &m_paintMat), "create paint material");
+    }
+
+    bool UploadScene()
+    {
+        if (!CheckQr(qrBeginStaticGeometries(m_instance), "begin static geometries"))
+        {
+            return false;
+        }
+
+        const std::array<QuadSpec, 7> quads = { {
+            { m_whiteMat, QR_NO_MATERIAL, 1ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -3.2f, -0.5f, 0.0f }, { 3.2f, -0.5f, 0.0f }, { 3.2f, 7.5f, 0.0f }, { -3.2f, 7.5f, 0.0f } },
+              { 0.0f, 0.0f, 1.0f }, { 0.65f, 0.65f, 0.65f }, 0.85f, 0.0f, 0.0f, 0.0f },
+            { m_whiteMat, QR_NO_MATERIAL, 2ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -3.2f, 7.5f, 3.4f }, { 3.2f, 7.5f, 3.4f }, { 3.2f, -0.5f, 3.4f }, { -3.2f, -0.5f, 3.4f } },
+              { 0.0f, 0.0f, -1.0f }, { 0.72f, 0.72f, 0.72f }, 0.90f, 0.0f, 0.0f, 0.0f },
+            { m_whiteMat, QR_NO_MATERIAL, 3ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -3.2f, -0.5f, 0.0f }, { -3.2f, 7.5f, 0.0f }, { -3.2f, 7.5f, 3.4f }, { -3.2f, -0.5f, 3.4f } },
+              { 1.0f, 0.0f, 0.0f }, { 0.70f, 0.30f, 0.28f }, 0.80f, 0.0f, 0.0f, 0.0f },
+            { m_whiteMat, QR_NO_MATERIAL, 4ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { 3.2f, 7.5f, 0.0f }, { 3.2f, -0.5f, 0.0f }, { 3.2f, -0.5f, 3.4f }, { 3.2f, 7.5f, 3.4f } },
+              { -1.0f, 0.0f, 0.0f }, { 0.28f, 0.38f, 0.70f }, 0.80f, 0.0f, 0.0f, 0.0f },
+            { m_whiteMat, QR_NO_MATERIAL, 5ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -3.2f, 7.5f, 0.0f }, { 3.2f, 7.5f, 0.0f }, { 3.2f, 7.5f, 3.4f }, { -3.2f, 7.5f, 3.4f } },
+              { 0.0f, -1.0f, 0.0f }, { 0.60f, 0.60f, 0.62f }, 0.80f, 0.0f, 0.0f, 0.0f },
+            { m_whiteMat, QR_NO_MATERIAL, 6ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { 3.2f, -0.5f, 0.0f }, { -3.2f, -0.5f, 0.0f }, { -3.2f, -0.5f, 3.4f }, { 3.2f, -0.5f, 3.4f } },
+              { 0.0f, 1.0f, 0.0f }, { 0.55f, 0.55f, 0.55f }, 0.85f, 0.0f, 0.0f, 0.0f },
+            { m_whiteMat, m_paintMat, 7ull, QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { 0.5f, 2.8f, 1.3f }, { 2.1f, 2.8f, 1.3f }, { 2.1f, 2.8f, 2.3f }, { 0.5f, 2.8f, 2.3f } },
+              { 0.0f, -1.0f, 0.0f }, { 0.90f, 0.92f, 0.95f }, 0.08f, 0.0f, 0.0f, 0.02f },
+        } };
+
+        for (const QuadSpec &spec : quads)
+        {
+            if (!UploadQuad(m_instance, spec))
+            {
+                return false;
+            }
+        }
+        return CheckQr(qrSubmitStaticGeometries(m_instance), "submit static geometries");
+    }
+
+    bool UploadLeftParticle()
+    {
+        QrParticlePoint particle = {};
+        particle.position[0] = -1.1f;
+        particle.position[1] = 2.8f;
+        particle.position[2] = 1.85f;
+        particle.packedColor = 0xE0E0E0E0u;
+        particle.size = 0.9f;
+        particle.cluster = 0xFFFFFFFFu;
+
+        QrParticleUploadInfo info = {};
+        info.pPoints = &particle;
+        info.count = 1u;
+        info.material = m_whiteMat;
+        info.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                             QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
+                             QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
+                             QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+        info.smokeLook = { { 0.0f, 1.0f, 4.0f, 0.0f } };
+        info.viewRight = { { 1.0f, 0.0f, 0.0f } };
+        info.viewUp = { { 0.0f, 0.0f, 1.0f } };
+        return CheckQr(qrUploadParticles(m_instance, &info), "upload smoke particle");
+    }
+
+    bool TrySetupReadback(bool captureNow, Rgba16fImage &outImage)
+    {
+        if (!captureNow || m_readbackActive)
+        {
+            return true;
+        }
+        uint32_t rowPitch = 0u;
+        uint64_t bufferSize = 0u;
+        if (!CheckQr(qrGetFrameReadbackRequirements(m_instance, QR_FRAME_READBACK_FORMAT_RGBA8_UNORM,
+                                                    QR_TRUE, &outImage.width, &outImage.height,
+                                                    &rowPitch, &bufferSize),
+                     "get readback requirements"))
+        {
+            return false;
+        }
+        m_readbackRowPitch = rowPitch;
+        m_readbackRaw.assign(size_t(bufferSize), 0u);
+        outImage.rgba.assign(size_t(outImage.width) * outImage.height * 4u, 0.0f);
+
+        QrFrameReadbackInfo rb = {};
+        rb.width = outImage.width;
+        rb.height = outImage.height;
+        rb.rowPitch = rowPitch;
+        rb.bufferSize = bufferSize;
+        rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
+        rb.includeUi = QR_TRUE;
+        rb.pDst = m_readbackRaw.data();
+        rb.frameId = QR_FRAME_ID_LATEST;
+
+        const QrResult res = qrRequestFrameReadback(m_instance, &rb, &m_readbackId);
+        if (res == QR_SUCCESS)
+        {
+            m_readbackActive = true;
+            return true;
+        }
+        return res == QR_READBACK_BUSY ? true : CheckQr(res, "request frame readback");
+    }
+
+    void ConvertRgba8BytesToFloats(Rgba16fImage &outImage) const
+    {
+        for (uint32_t y = 0; y < outImage.height; y++)
+        {
+            const uint8_t *row = m_readbackRaw.data() + size_t(y) * m_readbackRowPitch;
+            for (uint32_t x = 0; x < outImage.width; x++)
+            {
+                const size_t srcIdx = size_t(x) * 4u;
+                const size_t dstIdx = (size_t(y) * outImage.width + x) * 4u;
+                for (int c = 0; c < 4; c++)
+                {
+                    outImage.rgba[dstIdx + size_t(c)] = float(row[srcIdx + size_t(c)]) / 255.0f;
+                }
+            }
+        }
+    }
+
+    bool CheckWholeFrameHealth(const Rgba16fImage &img) const
+    {
+        const RoiStats whole = AnalyzeRoi(img, 0u, 0u, img.width, img.height);
+        return Require(m_validationErrors == 0u, "zero Vulkan/NVRHI validation errors") &&
+               Require(whole.nonFiniteCount == 0u, "zero NaN/Inf pixels in frame readback");
+    }
+
+    bool SubmitFrame(const float eye[3], const QrDrawFrameIlluminationParams *pIllum,
+                     uint32_t renderWidth, uint32_t renderHeight)
+    {
+        const float target[3] = { eye[0], eye[1] + 5.8f, eye[2] };
+
+        QrDrawFrameRenderResolutionParams res = {};
+        res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
+        res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+        res.resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
+        res.customRenderSize = { renderWidth, renderHeight };
+
+        QrDrawFrameSkyParams sky = {};
+        sky.skyType = QR_SKY_TYPE_COLOR;
+
+        QrDrawFrameTexturesParams tex = {};
+        tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
+        tex.normalMapStrength = 1.0f;
+        tex.minRoughness = 0.05f;
+        std::fill(std::begin(tex.lightStyleScales), std::end(tex.lightStyleScales), 1.0f);
+
+        QrDrawFrameReflectRefractParams rr = {};
+        rr.maxReflectRefractDepth = 2u;
+        rr.indexOfRefractionGlass = 1.5f;
+        rr.indexOfRefractionWater = 1.33f;
+        rr.glassParticles = QR_TRUE;
+
+        QrDrawFrameTonemappingParams tm = {};
+        tm.minLogLuminance = -8.0f;
+        tm.maxLogLuminance = 4.0f;
+        tm.luminanceWhitePoint = 8.0f;
+        tm.tonemapPower = 1.0f;
+        tm.chromaPreservation = 1.0f;
+        tm.minAdaptedLuminance = 0.25f;
+        tm.maxAdaptedLuminance = 0.25f;
+
+        QrDrawFrameInfo draw = {};
+        LookAtRhZUp(eye, target, draw.view);
+        draw.worldUpVector = { { 0.0f, 0.0f, 1.0f } };
+        draw.fovYRadians = 1.0471975512f;
+        draw.cameraNear = 0.05f;
+        draw.cameraFar = 100.0f;
+        draw.rayLength = 100.0f;
+        draw.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT | QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
+        draw.currentTime = double(m_frameCounter) / 60.0;
+        draw.disableEyeAdaptation = 1;
+        draw.pRenderResolutionParams = &res;
+        draw.pSkyParams = &sky;
+        draw.pTexturesParams = &tex;
+        draw.pReflectRefractParams = &rr;
+        draw.pTonemappingParams = &tm;
+        draw.pIlluminationParams = pIllum;
+        return CheckQr(qrDrawFrame(m_instance, &draw), "draw idTech8 smoke frame");
+    }
+
+    std::string m_shaderDir;
+    std::string m_blueNoisePath;
+    TestWindow m_window;
+    QrInstance m_instance = nullptr;
+    QrMaterial m_whiteMat = QR_NO_MATERIAL;
+    QrMaterial m_paintMat = QR_NO_MATERIAL;
+    uint32_t m_validationErrors = 0u;
+    uint32_t m_frameCounter = 0u;
+    uint32_t m_readbackRowPitch = 0u;
+    uint64_t m_readbackId = 0ull;
+    bool m_readbackActive = false;
+    std::vector<uint8_t> m_readbackRaw;
+};
+
+bool UploadSpherical(QrInstance instance, uint64_t uniqueID, const float pos[3],
+                     const float color[3], float radius)
+{
+    QrSphericalLightUploadInfo light = {};
+    light.uniqueID = uniqueID;
+    light.color = { { color[0], color[1], color[2] } };
+    light.position = { { pos[0], pos[1], pos[2] } };
+    light.radius = radius;
+    return CheckQr(qrUploadSphericalLight(instance, &light), "upload spherical light");
+}
+
+bool UploadUpSpot(QrInstance instance, uint64_t uniqueID, const float pos[3], const float color[3])
+{
+    QrSpotLightUploadInfo spot = {};
+    spot.uniqueID = uniqueID;
+    spot.color = { { color[0], color[1], color[2] } };
+    spot.position = { { pos[0], pos[1], pos[2] } };
+    spot.direction = { { 0.0f, 0.0f, 1.0f } };
+    spot.radius = 0.20f;
+    spot.angleInner = 0.45f;
+    spot.angleOuter = 0.90f;
+    return CheckQr(qrUploadSpotLight(instance, &spot), "upload spot light");
+}
+
+bool RunScenario1DefaultOn(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    auto uploadMixedLights = [&](uint32_t) -> bool {
+        const float sphPos[3] = { -1.2f, 3.6f, 2.4f };
+        const float sphCol[3] = { 12.0f, 10.0f, 8.0f };
+        const float spotPos[3] = { 1.1f, 3.8f, 2.3f };
+        const float spotCol[3] = { 14.0f, 14.0f, 12.0f };
+        QrPolygonalLightUploadInfo poly = {};
+        poly.uniqueID = 103ull;
+        poly.color = { { 6.0f, 5.0f, 4.0f } };
+        poly.positions[0] = { { -0.4f, 5.0f, 2.9f } };
+        poly.positions[1] = { { 0.4f, 5.0f, 2.9f } };
+        poly.positions[2] = { { 0.0f, 5.4f, 2.9f } };
+        return UploadSpherical(h.Instance(), 101ull, sphPos, sphCol, 0.2f) &&
+               UploadUpSpot(h.Instance(), 102ull, spotPos, spotCol) &&
+               CheckQr(qrUploadPolygonalLight(h.Instance(), &poly), "upload poly light");
+    };
+
+    Rgba16fImage imgNull;
+    if (!h.RunFramesAndCapture(6u, eye, nullptr, kWidth, kHeight, true, uploadMixedLights, imgNull))
+    {
+        return false;
+    }
+    const RoiStats sNull = AnalyzeRoi(imgNull, 60u, 40u, 580u, 320u);
+
+    QrDrawFrameIlluminationParams zeroIllum = {};
+    Rgba16fImage imgZero;
+    if (!h.RunFramesAndCapture(4u, eye, &zeroIllum, kWidth, kHeight, true, uploadMixedLights, imgZero))
+    {
+        return false;
+    }
+    const RoiStats sZero = AnalyzeRoi(imgZero, 60u, 40u, 580u, 320u);
+    std::printf("Scenario 1 (Default-ON): nullLum=%.4f zeroLum=%.4f\n", sNull.meanLum, sZero.meanLum);
+    return Require(sNull.meanLum > 1e-3 && sZero.meanLum > 1e-3, "Scenario 1 non-trivial illumination");
+}
+
+bool RunScenario2DenseLightGrid(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_FALSE;
+
+    Rgba16fImage imgDark;
+    auto noLights = [](uint32_t) -> bool { return true; };
+    if (!h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, noLights, imgDark))
+    {
+        return false;
+    }
+    const RoiStats darkStats = AnalyzeRoi(imgDark, 120u, 180u, 520u, 320u);
+
+    auto uploadDenseLights = [&](uint32_t) -> bool {
+        for (uint32_t i = 0; i < 180u; i++)
+        {
+            const uint32_t colIdx = i % 6u;
+            const uint32_t rowIdx = (i / 6u) % 6u;
+            const uint32_t layerIdx = i / 36u;
+            const float px = -2.2f + float(colIdx) * 0.85f;
+            const float py = 2.6f + float(rowIdx) * 0.65f;
+            const float pz = 0.6f + float(layerIdx) * 0.45f;
+            const float pos[3] = { px, py, pz };
+            const float col[3] = { 0.35f, 0.30f, 0.25f };
+            if (!UploadSpherical(h.Instance(), 2000ull + i, pos, col, 0.14f))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    Rgba16fImage imgLit;
+    if (!h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, false, uploadDenseLights, imgLit))
+    {
+        return false;
+    }
+
+    QrLightGridStats gridStats = {};
+    if (!CheckQr(qrGetLightGridStats(h.Instance(), &gridStats), "get light grid stats"))
+    {
+        return false;
+    }
+
+    const float cs = gridStats.cellSize[0] > 0.0f ? gridStats.cellSize[0] : 2.0f;
+    const uint32_t cx = uint32_t(std::clamp(int(std::floor((0.0f - gridStats.origin[0].data[0]) / cs)), 0, 15));
+    const uint32_t cy = uint32_t(std::clamp(int(std::floor((3.5f - gridStats.origin[0].data[1]) / cs)), 0, 15));
+    const uint32_t cz = uint32_t(std::clamp(int(std::floor((1.5f - gridStats.origin[0].data[2]) / cs)), 0, 15));
+    const uint32_t queryCell = (cz * 16u + cy) * 16u + cx;
+
+    std::array<uint64_t, 128> listIds = {};
+    uint32_t listCount = 0u;
+    if (!CheckQr(qrGetLightGridList(h.Instance(), queryCell, listIds.data(), 128u, &listCount),
+                 "get light grid cell list"))
+    {
+        return false;
+    }
+
+    const RoiStats litStats = AnalyzeRoi(imgLit, 120u, 180u, 520u, 320u);
+    std::printf("Scenario 2 (Dense Grid): sources=%u cellsWithTail=%u tailEntries=%u candMax=%u listCount=%u litLum=%.4f darkLum=%.4f\n",
+                gridStats.sources, gridStats.cellsWithTail, gridStats.tailEntries,
+                gridStats.candidateMax, listCount, litStats.meanLum, darkStats.meanLum);
+
+    return Require(gridStats.enabled != 0u && gridStats.sources >= 180u, "Scenario 2 grid enabled & sources >= 180") &&
+           Require(listCount == 128u, "Scenario 2 occupied cell capped at 128 IDs") &&
+           Require(gridStats.cellsWithTail > 0u && gridStats.tailEntries > 0u, "Scenario 2 tail reservoir populated") &&
+           Require(gridStats.candidateMax >= 180u, "Scenario 2 candidateMax >= 180") &&
+           Require(litStats.meanLum > darkStats.meanLum + 0.01, "Scenario 2 dense lights brighten scene");
+}
+
+bool RunScenario3RestirChurn(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.restirCandidates = 16u;
+
+    auto uploadChurnLights = [&](uint32_t frame) -> bool {
+        for (uint32_t i = 0; i < 12u; i++)
+        {
+            const float pos[3] = { -2.0f + float(i) * 0.35f, 4.5f, 2.5f };
+            const float col[3] = { 2.5f, 2.0f, 1.5f };
+            if (!UploadSpherical(h.Instance(), 5000ull + uint64_t(frame) * 32ull + i, pos, col, 0.16f))
+            {
+                return false;
+            }
+        }
+        for (uint32_t i = 0; i < 8u; i++)
+        {
+            const float pos[3] = { -1.8f + float(i) * 0.5f, 3.8f, 1.6f };
+            const float col[3] = { 3.5f, 3.2f, 2.8f };
+            if (!UploadSpherical(h.Instance(), 1000ull + i, pos, col, 0.18f))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    Rgba16fImage img;
+    if (!h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, uploadChurnLights, img))
+    {
+        return false;
+    }
+    const RoiStats s = AnalyzeRoi(img, 120u, 180u, 520u, 320u);
+    std::printf("Scenario 3 (Direct ReSTIR prevToCur churn): meanLum=%.4f\n", s.meanLum);
+    return Require(s.meanLum > 1e-3 && s.meanLum < 200.0, "Scenario 3 bounded finite ReSTIR luminance");
+}
+
+bool RunScenario4VolumesAndCache(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    const float jumpEye[3] = { 0.0f, 20.2f, 1.3f };
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.giBounceRays = 1.0f;
+    illum.radianceCacheEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+    illum.lightVolumeWeight = 0.8f;
+    illum.lightVolumeRays = 32u;
+    illum.lightVolumeLocalCount = 2u;
+    illum.lightVolumeLocal[0] = { { { -1.2f, 4.0f, 1.6f } }, 6.0f };
+    illum.lightVolumeLocal[1] = { { { 1.2f, 4.0f, 1.6f } }, 6.0f };
+
+    auto uploadUpLights = [&](uint32_t) -> bool {
+        const float p0[3] = { -1.0f, 3.8f, 2.4f };
+        const float p1[3] = { 1.0f, 3.8f, 2.4f };
+        const float col[3] = { 40.0f, 36.0f, 30.0f };
+        return UploadUpSpot(h.Instance(), 7001ull, p0, col) &&
+               UploadUpSpot(h.Instance(), 7002ull, p1, col);
+    };
+
+    illum.radianceCacheSplitEnabled = 0u;
+    Rgba16fImage imgMono;
+    if (!h.RunFramesAndCapture(10u, eye, &illum, kWidth, kHeight, false, uploadUpLights, imgMono))
+    {
+        return false;
+    }
+
+    illum.radianceCacheSplitEnabled = 1u;
+    Rgba16fImage imgSplit;
+    if (!h.RunFramesAndCapture(10u, eye, &illum, kWidth, kHeight, false, uploadUpLights, imgSplit))
+    {
+        return false;
+    }
+
+    Rgba16fImage imgJump;
+    if (!h.RunFramesAndCapture(2u, jumpEye, &illum, kWidth, kHeight, false, uploadUpLights, imgJump) ||
+        !h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadUpLights, imgJump))
+    {
+        return false;
+    }
+
+    const RoiStats sMono = AnalyzeRoi(imgMono, 160u, 240u, 480u, 330u);
+    const RoiStats sSplit = AnalyzeRoi(imgSplit, 160u, 240u, 480u, 330u);
+    const RoiStats sJump = AnalyzeRoi(imgJump, 160u, 240u, 480u, 330u);
+    std::printf("Scenario 4 (Volumes + Cache): mono=%.4f split=%.4f postSnap=%.4f\n",
+                sMono.meanLum, sSplit.meanLum, sJump.meanLum);
+    return Require(sMono.meanLum > 1e-3 && sSplit.meanLum > 1e-3 && sJump.meanLum > 1e-3,
+                   "Scenario 4 monolithic, split, and snap clear all illuminate");
+}
+
+bool RunScenario5RestirGiAndResize(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+    illum.giBounceRays = 1.0f;
+    illum.restirGiEnabled = 1u;
+
+    auto uploadUpLights = [&](uint32_t) -> bool {
+        const float p0[3] = { 0.0f, 3.8f, 2.4f };
+        const float col[3] = { 55.0f, 50.0f, 44.0f };
+        return UploadUpSpot(h.Instance(), 8001ull, p0, col);
+    };
+
+    Rgba16fImage imgFull;
+    Rgba16fImage imgHalf;
+    Rgba16fImage imgOff;
+    Rgba16fImage imgResized;
+    Rgba16fImage imgRestored;
+
+    if (!h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadUpLights, imgFull))
+    {
+        return false;
+    }
+
+    illum.giBounceRays = 0.5f;
+    if (!h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadUpLights, imgHalf))
+    {
+        return false;
+    }
+
+    illum.giBounceRays = 1.0f;
+    illum.restirGiEnabled = 0u;
+    if (!h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadUpLights, imgOff))
+    {
+        return false;
+    }
+
+    illum.restirGiEnabled = 1u;
+    if (!h.RunFramesAndCapture(4u, eye, &illum, 480u, 270u, false, uploadUpLights, imgResized) ||
+        !h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadUpLights, imgRestored))
+    {
+        return false;
+    }
+
+    const RoiStats sFull = AnalyzeRoi(imgFull, 160u, 240u, 480u, 330u);
+    const RoiStats sHalf = AnalyzeRoi(imgHalf, 160u, 240u, 480u, 330u);
+    const RoiStats sOff = AnalyzeRoi(imgOff, 160u, 240u, 480u, 330u);
+    const RoiStats sRes = AnalyzeRoi(imgRestored, 160u, 240u, 480u, 330u);
+    std::printf("Scenario 5 (ReSTIR GI): full=%.4f half=%.4f offStandIn=%.4f postResize=%.4f\n",
+                sFull.meanLum, sHalf.meanLum, sOff.meanLum, sRes.meanLum);
+    return Require(sFull.meanLum > 1e-3 && sHalf.meanLum > 1e-3, "Scenario 5 full & half-res GI active") &&
+           Require(sOff.meanLum > 1e-3, "Scenario 5 indirect pass stays active with restirGiEnabled=0 stand-in") &&
+           Require(sRes.meanLum > 1e-3, "Scenario 5 resize recovery valid");
+}
+
+bool RunScenario6Froxels(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.giBounceRays = 1.0f;
+    illum.restirGiEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.transparencyFroxelBlend = 1.0f;
+
+    auto uploadFroxelLights = [&](uint32_t) -> bool {
+        const float pPart[3] = { -1.1f, 2.8f, 2.4f };
+        const float pGlass[3] = { 1.3f, 2.8f, 2.4f };
+        const float colPart[3] = { 8.0f, 3.0f, 2.0f };
+        const float colGlass[3] = { 2.0f, 4.0f, 9.0f };
+        return UploadSpherical(h.Instance(), 9001ull, pPart, colPart, 0.2f) &&
+               UploadSpherical(h.Instance(), 9002ull, pGlass, colGlass, 0.2f);
+    };
+
+    illum.transparencyFroxelEnabled = 0u;
+    illum.transparencyFroxelQuality = 1u;
+    Rgba16fImage imgOff;
+    if (!h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, true, uploadFroxelLights, imgOff))
+    {
+        return false;
+    }
+    const RoiStats basePart = AnalyzeRoi(imgOff, 160u, 88u, 216u, 140u);
+    const RoiStats baseGlass = AnalyzeRoi(imgOff, 415u, 90u, 535u, 155u);
+
+    illum.transparencyFroxelEnabled = 2u;
+    illum.transparencyFroxelQuality = 1u;
+    Rgba16fImage imgGreen;
+    if (!h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, true, uploadFroxelLights, imgGreen))
+    {
+        return false;
+    }
+    const RoiStats greenPart = AnalyzeRoi(imgGreen, 160u, 88u, 216u, 140u);
+    const RoiStats greenGlass = AnalyzeRoi(imgGreen, 415u, 90u, 535u, 155u);
+    std::printf("Scenario 6 (Froxels dev green): partG %.4f->%.4f glassG %.4f->%.4f\n",
+                basePart.meanG, greenPart.meanG, baseGlass.meanG, greenGlass.meanG);
+
+    if (!Require(greenPart.meanG - basePart.meanG > 0.05, "Scenario 6 particle froxel green signal") ||
+        !Require(greenGlass.meanG - baseGlass.meanG > 0.05, "Scenario 6 glass-paint froxel green signal"))
+    {
+        return false;
+    }
+
+    illum.transparencyFroxelEnabled = 1u;
+    for (uint32_t tier = 0u; tier < 3u; tier++)
+    {
+        illum.transparencyFroxelQuality = tier;
+        Rgba16fImage imgTier;
+        if (!h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, true, uploadFroxelLights, imgTier))
+        {
+            return false;
+        }
+        const RoiStats sPart = AnalyzeRoi(imgTier, 160u, 88u, 216u, 140u);
+        const RoiStats sGlass = AnalyzeRoi(imgTier, 415u, 90u, 535u, 155u);
+        std::printf("Scenario 6 (Froxels tier %u): partLum=%.4f glassLum=%.4f\n",
+                    tier, sPart.meanLum, sGlass.meanLum);
+        if (!Require(sPart.meanLum > 1e-4 && sGlass.meanLum > 1e-4, "Scenario 6 froxel tier lit"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char **argv)
+{
+    if (argc < 2 || argv[1] == nullptr)
+    {
+        std::fprintf(stderr, "Usage: %s <shader_build_dir>\n", argv[0]);
+        return 2;
+    }
+
+    SmokeHarness harness;
+    if (!harness.Init(argv[1]))
+    {
+        harness.Shutdown();
+        return 1;
+    }
+
+    const bool ok = RunScenario1DefaultOn(harness) &&
+                    RunScenario2DenseLightGrid(harness) &&
+                    RunScenario3RestirChurn(harness) &&
+                    RunScenario4VolumesAndCache(harness) &&
+                    RunScenario5RestirGiAndResize(harness) &&
+                    RunScenario6Froxels(harness) &&
+                    Require(harness.ValidationErrors() == 0u, "zero Vulkan/NVRHI validation errors overall");
+
+    harness.Shutdown();
+    if (!ok)
+    {
+        std::fprintf(stderr, "qray_idtech8_lighting_gpu FAILED\n");
+        return 1;
+    }
+    std::printf("qray_idtech8_lighting_gpu PASSED (all 6 scenarios clean)\n");
+    return 0;
+}
