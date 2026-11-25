@@ -166,8 +166,9 @@ struct EditorRenderSettings
     // below are the values the game ships in id1/config.cfg, so a preview of a level with
     // no config file is still the estimator the game would run on it.
     float denoiser = 1.0f;              // rt_denoiser
-    float restir = 0.0f;                // rt_restir
+    float restir = 1.0f;                // rt_restir
     float restirCandidates = 8.0f;      // rt_restir_candidates
+    bool lightGrid = true;              // rt_light_grid
     float giLevel = 1.0f;               // rt_gi_level
     float neeSamples = 2.0f;            // rt_nee_samples
     uint32_t shadowRays = 2;            // rt_shadowrays

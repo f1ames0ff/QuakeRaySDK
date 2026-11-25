@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "qray/qray.h"
@@ -26,6 +27,7 @@
 #include "Containers.h"
 #include "AutoBuffer.h"
 #include "LightDefs.h"
+#include "LightGrid.h"
 
 namespace qray
 {
@@ -114,6 +116,14 @@ public:
     void RunClusterListPublishSlice(uint32_t slice, uint32_t sliceCount);
     void CommitClusterListPublication();
 
+    void SetGridReachOverrides(const uint64_t *pUids, const float *pReaches, uint32_t count);
+    void FinalizeLightGrid(uint32_t frameIndex, bool enabled, const float viewOrigin[3], uint32_t frameId);
+
+    void GetLightGridStats(QrLightGridStats *pStats) const;
+    void GetLightGridList(uint32_t cell, uint64_t *pUniqueIds, uint32_t maxCount, uint32_t *pCount) const;
+    void GetLightGridTail(uint32_t cell, QrLightGridTailEntry *pEntries, float *pBeta,
+                          uint32_t maxCount, uint32_t *pCount) const;
+
     uint32_t GetLastPublicationMask() const { return publicationMask; }
 
     void SetClusterSkyVisibility(const uint8_t *pBits, uint32_t numClusters);
@@ -132,6 +142,7 @@ public:
     struct Buffers
     {
         VkBuffer lights;
+        VkBuffer prevToCur;
         VkBuffer listOffsets;
         VkBuffer listLights;
         VkBuffer lightStats;
@@ -139,6 +150,12 @@ public:
         VkBuffer dtalMembers;
         VkBuffer tailOffsets;
         VkBuffer tailEntries;
+        VkBuffer gridOffsets;
+        VkBuffer gridIds;
+        VkBuffer gridHeader;
+        VkBuffer gridSources;
+        VkBuffer gridCounts;
+        VkBuffer gridTail;
     };
 
     struct Copy
@@ -150,12 +167,15 @@ public:
     struct FrameCopies
     {
         Copy lights;
+        Copy prevToCur;
         Copy listOffsets;
         Copy listLights;
         Copy clusterSkyVis;
         Copy dtalMembers;
         Copy tailOffsets;
         Copy tailEntries;
+        Copy gridHeader;
+        Copy gridSources;
     };
 
     Buffers GetBuffers() const;
@@ -179,10 +199,18 @@ private:
 
     LightArrayIndex GetIndex(const ShLightEncoded &encodedLight) const;
     void IncrementCount(const ShLightEncoded &encodedLight);
-    void AddLight(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight);
+    bool AddLight(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight);
+    void AddLightWithGrid(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight,
+                          const LightGridSource &gridSource);
     void AddLightShaft(const LightShaft &shaft);
     void AddDtalGroupLightShafts(const QrDtalGroupUploadInfo &info, const QrDtalMemberUpload *pMembers,
                                  uint32_t textureIndex);
+
+    void CreateLightGridBuffers(const std::shared_ptr<MemoryAllocator> &allocator);
+    void BeginLightGridFrame();
+    void ResetLightGridState();
+    void FillGridFrameCopies(uint32_t frame, FrameCopies &copies) const;
+    void EnsureLightGridOracle() const;
 
     void FillMatchPrev(uint32_t curFrameIndex, LightArrayIndex lightIndexInCurFrame, UniqueLightID uniqueID, uint32_t ordinal);
 
@@ -213,6 +241,24 @@ private:
     std::vector<LightShaft>     lightShafts;
     uint32_t                    dtalMemberCount = 0;
     bool                        dtalMembersCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
+
+    Buffer                      lightGridOffsets;
+    Buffer                      lightGridIds;
+    std::shared_ptr<AutoBuffer> lightGridHeader;
+    std::shared_ptr<AutoBuffer> lightGridSources;
+    Buffer                      lightGridCounts;
+    Buffer                      lightGridTail;
+    bool                        gridSourcesCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    publishedGridSources[MAX_FRAMES_IN_FLIGHT] = {};
+    std::vector<LightGridSource> nativeGridSources;
+    std::unordered_map<uint64_t, float> gridReachOverrides;
+    bool                        gridReachOverridesActive = false;
+    std::vector<LightGridSource> finalizedGridSources;
+    float                       finalizedGridViewOrigin[3] = {};
+    bool                        finalizedGridEnabled = false;
+    mutable LightGrid           lightGridOracle;
+    mutable QrLightGridStats    lightGridStats{};
+    mutable bool                lightGridOracleDirty = false;
 
     bool     lightListCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
     bool     publishedListValid[MAX_FRAMES_IN_FLIGHT] = {};

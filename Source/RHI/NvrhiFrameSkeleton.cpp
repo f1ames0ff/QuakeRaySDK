@@ -64,6 +64,20 @@ namespace
 const char *const VERTEX_SHADER_FILE_NAME = "RhiSkeleton.vert.spv";
 const char *const PIXEL_SHADER_FILE_NAME = "RhiPresent.frag.spv";
 
+const ShGlobalUniform *PrepareTracedFrameUniform(const GlobalUniform *globalUniform,
+                                                 RhiRtDirectPass *rtDirectPass,
+                                                 uint32_t width, uint32_t height)
+{
+    const ShGlobalUniform *uniform = globalUniform != nullptr ? globalUniform->GetData() : nullptr;
+
+    if (rtDirectPass != nullptr && uniform != nullptr)
+    {
+        rtDirectPass->ConfigureRestir(width, height, uniform->restirParams[0] != 0u);
+    }
+
+    return uniform;
+}
+
 // The present's constant buffer: exposure.x scales the linear source before the shader's
 // x / (1 + x) curve, exposure.y selects the vertical mirror of the sample coordinate (the traced
 // modes' images follow the engine's convention and the raster modes NVRHI's), exposure.z enables
@@ -1273,7 +1287,8 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
 
         // The uniform bytes the traced raygens read; the passes below take their per-frame inputs
         // from the same CPU copy the write above uploaded.
-        const ShGlobalUniform *uniform = sky.uniform != nullptr ? sky.uniform->GetData() : nullptr;
+        const ShGlobalUniform *uniform =
+            PrepareTracedFrameUniform(sky.uniform.get(), rtDirectPass, sky.width, sky.height);
 
         // The procedural sky (A5.4): the default frame's cube content, the same RenderCubemap ->
         // DrawProcedural call the legacy frame records before the trace (VulkanDevice.cpp:862), so
@@ -1563,7 +1578,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
                 if (rtDirectPass != nullptr)
                 {
                     rtDirectPass->EnsureLightSet(commandList, frameIndex, uniform->frameId,
-                                                 uniform->q2LightStatsMode);
+                                                 uniform->q2LightStatsMode, worldUniformBuffer.Get());
                     lightSet = rtDirectPass->GetLightSet(frameIndex);
                 }
 
@@ -3043,7 +3058,7 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
     if (modes.lightShaftsActive && rtDirectPass != nullptr && pUniform != nullptr)
     {
         rtDirectPass->EnsureLightSet(pCommandList, frameIndex, pUniform->frameId,
-                                     pUniform->q2LightStatsMode);
+                                     pUniform->q2LightStatsMode, worldUniformBuffer.Get());
     }
 
     BeginGpuPass(pCommandList, frameIndex, GPU_PASS_GODRAYS);

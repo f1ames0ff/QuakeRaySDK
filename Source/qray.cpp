@@ -461,6 +461,23 @@ QrResult qrGetClusterLightTail(QrInstance qrInstance, uint32_t cluster, uint64_t
                 pAlias, pBeta, maxCount, pCount);
 }
 
+QrResult qrGetLightGridStats(QrInstance qrInstance, QrLightGridStats *pStats)
+{
+    return Call(qrInstance, &VulkanDevice::GetLightGridStats, pStats);
+}
+
+QrResult qrGetLightGridList(QrInstance qrInstance, uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount,
+                            uint32_t *pCount)
+{
+    return Call(qrInstance, &VulkanDevice::GetLightGridList, cell, pLightUniqueIds, maxCount, pCount);
+}
+
+QrResult qrGetLightGridTail(QrInstance qrInstance, uint32_t cell, QrLightGridTailEntry *pEntries,
+                            float *pBeta, uint32_t maxCount, uint32_t *pCount)
+{
+    return Call(qrInstance, &VulkanDevice::GetLightGridTail, cell, pEntries, pBeta, maxCount, pCount);
+}
+
 QrResult qrUploadWorldLights(QrInstance qrInstance, const QrWorldLightsUploadInfo *pUploadInfo)
 {
     return Call(qrInstance, &VulkanDevice::UploadWorldLights, pUploadInfo);

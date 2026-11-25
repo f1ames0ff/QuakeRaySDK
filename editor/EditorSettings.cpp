@@ -226,6 +226,8 @@ void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFram
     out.illumination.sunBounceRange = std::max(settings.sunBounceRange, 0.0f);
     out.illumination.sunBounceScale = std::max(settings.sunBounceScale, 0.0f);
     out.illumination.lightUniqueIdIgnoreFirstPersonViewerShadows = nullptr;
+    out.illumination.idTech8Configured = QR_TRUE;
+    out.illumination.lightGridEnabled = settings.lightGrid ? 1u : 0u;
 
     out.antifirefly = settings.antifirefly > 0.0f ? 1 : 0;
 }
