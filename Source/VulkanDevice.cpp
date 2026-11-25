@@ -759,7 +759,8 @@ void FillConfiguredIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIllumin
     {
         gu->radianceSplitParams[i] = 0u;
     }
-    for (uint32_t i = 0; i < 4; i++)
+    gu->giReservoirParams[0] = illum.restirGiEnabled != 0 ? 1u : 0u;
+    for (uint32_t i = 1; i < 4; i++)
     {
         gu->giReservoirParams[i] = 0u;
     }
@@ -823,7 +824,7 @@ void FillIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIlluminationParam
     }
     for (uint32_t i = 0; i < 4; i++)
     {
-        gu->giReservoirParams[i] = 0u;
+        gu->giReservoirParams[i] = i == 0 ? 1u : 0u;
         gu->transparencyFroxelBlendParams[i] = i == 0 ? 1.0f : 0.0f;
     }
     gu->transparencyFroxelParams[0] = 0u;
