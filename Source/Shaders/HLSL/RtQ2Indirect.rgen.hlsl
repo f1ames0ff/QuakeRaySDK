@@ -81,6 +81,8 @@
 #define DESC_SET_LIGHT_SOURCES 6
 #define DESC_SET_CUBEMAPS 7
 #define DESC_SET_RENDER_CUBEMAP 8
+#define DESC_SET_GI_RESERVOIRS 9
+#define DESC_SET_GI_MOTION 10
 #define DESC_SET_RAY_STATS 11
 #define DESC_SET_CLOUD_SHADOW 12
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_INDIR)
@@ -89,6 +91,10 @@
 #include "Q2LightLists.hlsli"
 #include "LightVolumeGpu.hlsli"
 #include "RadianceCache.hlsli"
+#include "RestirGi.hlsli"
+
+[[vk::binding(0, DESC_SET_GI_MOTION)]]
+Texture2D<float4> giMotionTexture;
 
 #define Q2_RNG_INDIR_CELL_SELECT 220
 #define Q2_RNG_INDIR_LIGHT_POINT 223
@@ -610,7 +616,130 @@ void main()
     }
 
     float3 diffuse, specular;
-    q2ShadeIndirect( surf, hitPos, hitRadiance, oneOverSourcePdf, diffuse, specular );
+    float shadingWeight = oneOverSourcePdf;
+    if ( globalUniform.giReservoirParams.x != 0u )
+    {
+        const int2 regularPix = getRegularPixFromCheckerboardPix( pix );
+        const uint stride = q2GiSlotBase( 1u );
+        const uint currentSlot = globalUniform.frameId & 1u;
+        const uint previousSlot = currentSlot ^ 1u;
+        const float2 resolution = float2( globalUniform.renderWidth, globalUniform.renderHeight );
+        const float2 currentUV = ( float2( regularPix ) + 0.5 ) / resolution;
+        const float2 motion = giMotionTexture.Load( int3( regularPix, 0 ) ).rg;
+        float2 previousUV;
+
+        if ( all( isfinite( motion ) ) )
+        {
+            previousUV = currentUV + motion;
+        }
+        else
+        {
+            const float4 previousView = mul( globalUniform.viewPrev, float4( surf.position, 1.0 ) );
+            const float4 previousClip = mul( globalUniform.projectionPrev, previousView );
+            previousUV = abs( previousClip.w ) > 1e-6
+                ? previousClip.xy / previousClip.w * 0.5 + 0.5
+                : (float2)2.0;
+        }
+
+        ShRestirGiReservoir current = (ShRestirGiReservoir)0;
+        const float3 currentDir = safeNormalize( hitPos - surf.position );
+        const float currentDistance = length( hitPos - surf.position );
+        const float3 currentRadiance = hitRadiance;
+        const float currentTarget = q2GiTarget( currentRadiance, surf.normal, currentDir );
+        const float currentWeight = currentTarget * max( oneOverSourcePdf, 0.0 );
+        q2GiAddSample( current, currentDir, currentDistance, currentRadiance,
+                       currentWeight, currentTarget, rnd16( seed, 900u ) );
+
+        ShRestirGiReservoir reservoir = current;
+
+        if ( globalUniform.frameId > 0u && all( isfinite( previousUV ) ) &&
+             all( previousUV >= (float2)0.0 ) && all( previousUV < (float2)1.0 ) )
+        {
+            const int2 maxPixel = int2( int( globalUniform.renderWidth ) - 1,
+                                        int( globalUniform.renderHeight ) - 1 );
+            const int2 historyPix = clamp( int2( floor( previousUV * resolution ) ),
+                                           int2( 0, 0 ), maxPixel );
+            const ShRestirGiReservoir history =
+                giReservoirs[previousSlot * stride + q2GiPixelIndex( historyPix )];
+            const Surface historySurface =
+                fetchGbufferSurface_NoAlbedoViewDir_Prev( getCheckerboardPix( historyPix ) );
+            const bool historyValid = q2GiUsable( history ) &&
+                                      q2GiHistoryValid( history, surf.normalGeom ) &&
+                                      q2GiSurfaceMatches( historySurface, surf );
+
+            if ( historyValid )
+            {
+                const float historyTarget =
+                    q2GiTarget( history.radiance.xyz, surf.normal, history.direction.xyz );
+                q2GiMerge( reservoir, history, historyTarget, rnd16( seed, 901u ) );
+            }
+
+            // Four spatial taps in regular pixel space from the previous frame's read-only slot.
+            for ( uint tap = 0u; tap < 4u; tap++ )
+            {
+                const int2 offset = tap == 0u ? int2( 2, 0 ) :
+                                    tap == 1u ? int2( -2, 0 ) :
+                                    tap == 2u ? int2( 0, 2 ) : int2( 0, -2 );
+                const int2 tapPix = clamp( historyPix + offset, int2( 0, 0 ), maxPixel );
+                const ShRestirGiReservoir tapReservoir =
+                    giReservoirs[previousSlot * stride + q2GiPixelIndex( tapPix )];
+
+                if ( !q2GiUsable( tapReservoir ) || !q2GiHistoryValid( tapReservoir, surf.normalGeom ) )
+                {
+                    continue;
+                }
+
+                const Surface tapSurface =
+                    fetchGbufferSurface_NoAlbedoViewDir_Prev( getCheckerboardPix( tapPix ) );
+
+                if ( !q2GiSurfaceMatches( tapSurface, surf ) )
+                {
+                    continue;
+                }
+
+                const float tapTarget =
+                    q2GiTarget( tapReservoir.radiance.xyz, surf.normal, tapReservoir.direction.xyz );
+                q2GiMerge( reservoir, tapReservoir, tapTarget, rnd16( seed, 910u + tap ) );
+            }
+
+            q2GiClampHistory( reservoir );
+        }
+
+        const bool selectedHistory =
+            q2GiUsable( reservoir ) &&
+            !( dot( reservoir.direction.xyz, current.direction.xyz ) > 0.9999 &&
+               abs( reservoir.direction.w - current.direction.w ) <= 0.01 );
+
+        if ( selectedHistory )
+        {
+            const float3 dir = reservoir.direction.xyz;
+            const float distanceToHit = reservoir.direction.w;
+            const float3 expected = surf.position + dir * distanceToHit;
+            const Surface check = traceBounce( surf.position + surf.normalGeom * 2.5e-4,
+                                               surf.roughness, surf.instCustomIndex, dir,
+                                               FIRST_BOUNCE_MIP_BIAS );
+
+            const float tolerance = 0.5 + 0.005 * distanceToHit;
+            const bool visible = !check.isSky && distance( check.position, expected ) <= tolerance;
+
+            if ( visible )
+            {
+                hitPos = expected;
+                hitRadiance = reservoir.radiance.xyz;
+                skyBsdfWeight = 1.0;
+            }
+            else
+            {
+                reservoir = current;
+            }
+        }
+
+        shadingWeight = q2GiWeight( reservoir );
+        q2GiUpdateReceiver( reservoir, surf.normalGeom, globalUniform.frameId );
+        giReservoirs[currentSlot * stride + q2GiPixelIndex( regularPix )] = reservoir;
+    }
+
+    q2ShadeIndirect( surf, hitPos, hitRadiance, shadingWeight, diffuse, specular );
 
     {
         const float3 direct = texelFetchUnfilteredSpecular( pix );

@@ -310,6 +310,11 @@ public:
     // blue-noise texture is not set, the direct pass has no light set for the slot, the TLAS or the
     // framebuffers are missing, or the uniform/vertex-data inputs are missing or in a shape NVRHI's
     // validation refuses.
+    // Creates or resizes the ReSTIR GI history buffer outside the frame's command list. The
+    // skeleton calls it with the render size before Render; when disabled it keeps a 1x1 stand-in
+    // so Set 9 stays bound without wasting 48-99 MiB.
+    bool ConfigureGiReservoirs(uint32_t width, uint32_t height, bool halfRes, bool enabled);
+
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 float numBounceRays,
@@ -339,16 +344,21 @@ private:
     // bind whatever set the direct pass's own dispatch used.
     struct Target
     {
-        // Set 1: the 14 engine images (the .cpp's FRAMEBUFFER_BINDINGS table) the slot currently
+        // Set 1: the 17 engine images (the .cpp's FRAMEBUFFER_BINDINGS table) the slot currently
         // wraps and the set over them. The handles are kept in the form Render received them, not as
         // VkImages, because they are what the change detection compares; a change in any of them or
         // in the size means the engine re-created the framebuffers and the wraps and the set have to
         // follow.
-        uint64_t imageHandles[15] = {};
+        uint64_t imageHandles[17] = {};
         uint32_t width = 0;
         uint32_t height = 0;
-        nvrhi::TextureHandle framebufferTextures[15];
+        nvrhi::TextureHandle framebufferTextures[17];
         nvrhi::BindingSetHandle framebufferSet;
+
+        // Set 10: the engine's screen-space motion vectors, wrapped separately so set 1 keeps its
+        // own interface.
+        nvrhi::TextureHandle motionTexture;
+        nvrhi::BindingSetHandle motionSet;
 
         // Set 0: the pointer is only the cache key that tells whether the set still addresses the
         // current AS; the set itself holds the reference that keeps the AS alive.
@@ -370,6 +380,9 @@ private:
 
     bool ValidateCreateBaseInputs();
     bool ValidateCreatePassDependencies();
+    bool CreatePassLayouts();
+    bool CreateGiLayouts();
+    bool RebuildGiReservoirs(uint32_t targetWidth, uint32_t targetHeight, bool targetHalfRes, bool enabled);
     bool ValidateRenderInputs(nvrhi::rt::IAccelStruct *pTopLevel,
                               const Framebuffers *pFramebuffers,
                               nvrhi::IBuffer *pUniformBuffer,
@@ -382,6 +395,12 @@ private:
 
     // The per-slot sets 0-3, rebuilt when their key changed. Return false when the input is unusable
     // for this frame (the caller skips the dispatch).
+    bool PrepareFramebufferTarget(Target &target, uint32_t frameIndex, const Framebuffers *pFramebuffers,
+                                  uint32_t width, uint32_t height);
+    bool PrepareMotionSet(Target &target, uint32_t frameIndex, const Framebuffers *pFramebuffers,
+                          uint32_t width, uint32_t height);
+    bool PrepareGiDispatchState(nvrhi::ICommandList *pCommandList, const Target &target,
+                                uint32_t width, uint32_t giRows);
     bool PrepareTlasSet(Target &target, nvrhi::rt::IAccelStruct *pTopLevel);
     bool PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer);
     bool PrepareVertexDataSet(Target &target, const RhiRtPrimaryPass::VertexData &vertexData);
@@ -432,6 +451,18 @@ private:
     nvrhi::TextureHandle blueNoiseTexture;
     nvrhi::ITexture *blueNoiseSetTexture = nullptr;
     nvrhi::BindingSetHandle blueNoiseSet;
+
+    // ReSTIR GI: two history slots over the render width and full/half height (48 bytes per pixel).
+    // Disabled paths keep a 1x1 stand-in so Set 9 stays bound without wasting memory.
+    nvrhi::BindingLayoutHandle giReservoirLayout;
+    nvrhi::BindingLayoutHandle giMotionLayout;
+    nvrhi::BufferHandle giReservoirs;
+    nvrhi::BindingSetHandle giReservoirSet;
+    uint32_t giReservoirWidth = 0;
+    uint32_t giReservoirHeight = 0;
+    bool     giReservoirHalfRes = false;
+    bool     giReservoirEnabled = false;
+    bool     giReservoirClearPending = false;
 
     // The two placeholder cube sets: the 32-slot bindless table for set 7 and the two-cube set for
     // set 8, all backed by the same 1x1 dummy texture (the primary pass's placeholder, until the
