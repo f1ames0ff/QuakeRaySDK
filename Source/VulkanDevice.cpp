@@ -1010,7 +1010,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->q2LightStatsMode           = 1u;
         gu->reflRefrEarlyOut           = 1u;
         gu->neeLightSamples            = 1u;
-        gu->restirParams[0]            = 0u;
+        gu->restirParams[0]            = 1u;
         gu->restirParams[1]            = 8u;
         gu->restirParams[2]            = 0u;
         const bool externalUpscaler    = (nvrhiFrameSkeleton != nullptr)

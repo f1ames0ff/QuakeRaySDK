@@ -903,6 +903,11 @@ void qray::LightManager::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameInde
     registeredLightOrder[frameIndex].clear();
     registeredLightIndex[frameIndex].clear();
     BeginLightGridFrame();
+
+    std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(frameIndex)),
+                kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
+    std::fill_n(static_cast<uint32_t *>(curToPrevIndex->GetMapped(frameIndex)),
+                kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
 }
 
 void qray::LightManager::Reset()
@@ -928,6 +933,11 @@ void qray::LightManager::Reset()
         clusterSkyVisCopyPending[i] = true;
 
         dtalMembersCopyPending[i] = false;
+
+        std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(i)),
+                    kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
+        std::fill_n(static_cast<uint32_t *>(curToPrevIndex->GetMapped(i)),
+                    kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
     }
 
     dtalMemberCount = 0;
@@ -1087,8 +1097,10 @@ bool qray::LightManager::AddLight(uint32_t frameIndex, uint64_t uniqueId,
     entry.arrayIndex = index.GetArrayIndex();
     entry.uniqueID = uniqueId;
 
+    const uint32_t ordinal = static_cast<uint32_t>(registeredLightOrder[frameIndex].size());
     registeredLightOrder[frameIndex].push_back(uniqueId);
     registeredLightIndex[frameIndex].push_back(index.GetArrayIndex());
+    FillMatchPrev(frameIndex, index, uniqueId, ordinal);
     return true;
 }
 
@@ -1433,6 +1445,7 @@ qray::LightManager::Buffers qray::LightManager::GetBuffers() const
     return Buffers
     {
         lightsBuffer->GetDeviceLocal(),
+        prevToCurIndex->GetDeviceLocal(),
         lightListOffsets->GetDeviceLocal(),
         lightListLights->GetDeviceLocal(),
         lightStats.GetBuffer(),
@@ -1459,6 +1472,12 @@ qray::LightManager::FrameCopies qray::LightManager::GetFrameCopies(uint32_t fram
     {
         lightsBuffer->GetStaging(frame),
         sizeof(ShLightEncoded) * GetLightArrayEnd(regLightCount, dirLightCount),
+    };
+
+    copies.prevToCur =
+    {
+        prevToCurIndex->GetStaging(frame),
+        sizeof(uint32_t) * kLightArrayMaxSize,
     };
 
     if (lightListCopyPending[frame])
@@ -1885,10 +1904,22 @@ void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllo
     lightGridTail.Init(allocator, sizeof(ShLightGridTail) * Q2_LIGHT_GRID_CELLS,
                        kGpuGridUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light grid tail");
 
+    constexpr VkBufferUsageFlags kMatchUsage =
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    prevToCurIndex = std::make_shared<AutoBuffer>(device, allocator);
+    prevToCurIndex->Create(sizeof(uint32_t) * kLightArrayMaxSize, kMatchUsage, "Light index prev to cur");
+    curToPrevIndex = std::make_shared<AutoBuffer>(device, allocator);
+    curToPrevIndex->Create(sizeof(uint32_t) * kLightArrayMaxSize, kMatchUsage, "Light index cur to prev");
+
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         memset(lightGridHeader->GetMapped(i), 0, sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS);
         gridSourcesCopyPending[i] = true;
+        std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(i)),
+                    kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
+        std::fill_n(static_cast<uint32_t *>(curToPrevIndex->GetMapped(i)),
+                    kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
     }
 }
 

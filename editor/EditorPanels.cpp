@@ -1473,12 +1473,26 @@ void DrawGlobalLightingSection(EditorRenderSettings &s, const EditorRenderSettin
                        "rt_model_lights: light character models from emissive geometry (DTAL).");
     DrawBoolSettingRow("DTAL level lights", &s.levelLights, b.levelLights,
                        "rt_level_lights: light level flame/torch models from emissive geometry.");
+    DrawBoolSettingRow("rt_light_grid", &s.lightGrid, b.lightGrid,
+                       "Cascaded GPU light grid for direct and indirect NEE.");
+
+    bool restirOn = s.restir > 0.0f;
+    bool restirReset = false;
+    if (EditorGuiCheckbox("rt_restir", &restirOn,
+                          { (s.restir > 0.0f) != (b.restir > 0.0f), true,
+                            "Temporal + spatial direct-light ReSTIR resampling.", nullptr, &restirReset }))
+    {
+        s.restir = restirOn ? 1.0f : 0.0f;
+    }
+    ResetIfClicked(s.restir, b.restir, &restirReset);
 
     const FloatSettingRow rows[] = {
         { "rt_brightness", &s.brightness, b.brightness, 0.1f, 4.0f, "%.2f", nullptr },
         { "rt_globallight_mult", &s.globalLightMult, b.globalLightMult, 0.0f, 32.0f, "%.2f", nullptr },
         { "rt_emis_mapboost", &s.emissionMapBoost, b.emissionMapBoost, 0.0f, 100.0f, "%.1f", nullptr },
         { "rt_emis_light_intensity", &s.emissionLightIntensity, b.emissionLightIntensity, 0.0f, 8.0f, "%.2f", nullptr },
+        { "rt_restir_candidates", &s.restirCandidates, b.restirCandidates, 1.0f, 64.0f, "%.0f",
+          "Initial candidate count for direct ReSTIR." },
     };
     DrawFloatSettingRows(rows, std::size(rows));
 }
