@@ -295,14 +295,15 @@ bool q2EvaluateLightVolumeIrradiance(const float3 position, const float3 normal,
 {
     outIrradiance = (float3)0.0;
 
+    const float lenSq = dot(normal, normal);
+    const float3 n = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+
     float integrated[4][3];
-    if (!q2InterpolateLightVolumeSh(position, integrated))
+    if (!q2InterpolateLightVolumeSh(position + n * 0.35, integrated))
     {
         return false;
     }
 
-    const float lenSq = dot(normal, normal);
-    const float3 n = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
     const float basis[4] =
     {
         0.886227,
@@ -338,7 +339,9 @@ void q2StoreLightVolumeProbeEma(const uint probeIndex, const float sh[4][3], con
     const ShLightVolumeProbe prev = lightVolumeProbes[probeIndex];
     const float prevSum = prev.sh[0][0] + prev.sh[0][1] + prev.sh[0][2];
     const float prevMag = abs(prev.sh[0][0]) + abs(prev.sh[0][1]) + abs(prev.sh[0][2]);
-    const float alpha = (globalUniform.restirParams.z != 0u || !isfinite(prevSum) || !(prevMag > 1e-6))
+    const float alpha = (globalUniform.frameId < Q2_LIGHT_VOLUME_CASCADES ||
+                         globalUniform.restirParams.z != 0u ||
+                         !isfinite(prevSum) || !(prevMag > 1e-6))
         ? 1.0
         : saturate(blendAlpha);
 

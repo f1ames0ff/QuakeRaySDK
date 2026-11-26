@@ -123,10 +123,12 @@ bool q2RadianceCacheGet(const float3 position, const float3 normal, out float3 r
 
 void q2RadianceCachePut(const float3 position, const float3 normal, const float3 radiance)
 {
-    if (!(globalUniform.radianceCacheParams.x > 0.0))
+    if (!(globalUniform.radianceCacheParams.x > 0.0) || !all(isfinite(radiance)))
     {
         return;
     }
+
+    const float3 cleanRad = clamp(radiance, (float3)0.0, (float3)28.0);
 
     uint index;
     uint key;
@@ -179,20 +181,18 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const float3
     uint       previousTag;
     InterlockedExchange(radianceCacheActiveTags[chosenSlot], frameTag, previousTag);
 
-    if (previousTag != frameTag)
-    {
-        rayStatsAdd(RAY_STATS_CATEGORY_CACHE_ACTIVE, 1);
-    }
-    else if (radianceCache[chosenSlot].key == key)
+    if (previousTag == frameTag)
     {
         return;
     }
+
+    rayStatsAdd(RAY_STATS_CATEGORY_CACHE_ACTIVE, 1);
 
     // Multi-frame reuse: a revisited cell accumulates its radiance with an exponential moving
     // average capped at 64 samples, instead of overwriting the previous value. pad.x is the count.
     const RadianceCacheEntry previous = radianceCache[chosenSlot];
     uint  samples = 1u;
-    float3 value = radiance;
+    float3 value = cleanRad;
 
     if (previous.key == key && previous.frame != 0u && previous.pad.x > 0u)
     {
@@ -202,7 +202,18 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const float3
             globalUniform.frameId - storedFrame <= maxAge)
         {
             samples = min(previous.pad.x + 1u, Q2_RADIANCE_CACHE_MAX_SAMPLES);
-            value = lerp(previous.radiance.xyz, radiance, 1.0 / float(samples));
+            float3 clampedSample = cleanRad;
+            if (previous.pad.x >= 2u)
+            {
+                const float prevLum = getLuminance(previous.radiance.xyz);
+                const float sampleLum = getLuminance(cleanRad);
+                const float maxAllowed = max(prevLum, 0.25) * 6.0;
+                if (sampleLum > maxAllowed)
+                {
+                    clampedSample *= maxAllowed / sampleLum;
+                }
+            }
+            value = lerp(previous.radiance.xyz, clampedSample, 1.0 / float(samples));
         }
     }
 

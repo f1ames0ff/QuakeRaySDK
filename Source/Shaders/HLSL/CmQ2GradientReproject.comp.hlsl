@@ -211,11 +211,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    // busy marker + position of the sample inside the stratum (current frame)
+    // busy marker + position of the sample inside the stratum (current frame) +
+    // previous checkerboard coordinate for gradient reservoir replay in direct ReSTIR.
     uint gradient_idx =
           (1u << 31)
         | ((uint)found_offset.x << (Q2_STRATUM_OFFSET_SHIFT * 0))
-        | ((uint)found_offset.y << (Q2_STRATUM_OFFSET_SHIFT * 1));
+        | ((uint)found_offset.y << (Q2_STRATUM_OFFSET_SHIFT * 1))
+        | (((uint)found_pos_prev.x & 0xFFFu) << 6u)
+        | (((uint)found_pos_prev.y & 0xFFFu) << 18u);
 
     framebufQ2GradSmplPos[pos_grad] = (uint4)gradient_idx;
     framebufQ2GradHFSpecPing[pos_grad] = float4(found_prev_lum, 0.0, 0.0);

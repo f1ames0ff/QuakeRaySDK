@@ -473,6 +473,75 @@ SH q2FetchReconstructedIndirectSH(const int2 pix, const int width, const int hei
     return newSH();
 }
 
+SH q2AntiFireflySH(const int2 pix, const SH center, const int width, const int height)
+{
+    const float centerLum = (0.25 * center.r.x + 0.5 * center.g.x + 0.25 * center.b.x) * Q2_LF_CHROMA_TO_RADIANCE;
+    if (!isfinite(centerLum))
+    {
+        return newSH();
+    }
+    if (centerLum < Q2_FIREFLY_MIN_LUM)
+    {
+        return center;
+    }
+
+    const int halfWidth = width / 2;
+    const int field_left = (pix.x >= halfWidth) ? halfWidth : 0;
+    const int field_right = (pix.x >= halfWidth) ? width : halfWidth;
+    const bool halfRes = globalUniform.giBounceRays.x < 0.75;
+    const int currParity = (int)(globalUniform.frameId & 1u);
+    const int rY = halfRes ? 2 : 1;
+
+    float max1 = 1.5;
+    float max2 = 1.5;
+    for (int yy = -rY; yy <= rY; yy++)
+    {
+        for (int xx = -1; xx <= 1; xx++)
+        {
+            if (xx == 0 && yy == 0)
+            {
+                continue;
+            }
+
+            const int2 p = pix + int2(xx, yy);
+            if (p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= height)
+            {
+                continue;
+            }
+            if (halfRes && ((p.y & 1) != currParity))
+            {
+                continue;
+            }
+
+            const SH nSh = texelFetchUnfilteredIndirectSH(p);
+            const float lum = (0.25 * nSh.r.x + 0.5 * nSh.g.x + 0.25 * nSh.b.x) * Q2_LF_CHROMA_TO_RADIANCE;
+            if (!isfinite(lum) || lum < 0.0)
+            {
+                continue;
+            }
+            if (lum > max1)
+            {
+                max2 = max1;
+                max1 = lum;
+            }
+            else if (lum > max2)
+            {
+                max2 = lum;
+            }
+        }
+    }
+
+    const float limit = max(Q2_FIREFLY_MIN_LUM, max2 * 6.0);
+    if (centerLum > limit)
+    {
+        SH clamped = center;
+        multiplySH(clamped, limit / centerLum);
+        return clamped;
+    }
+
+    return center;
+}
+
 // Composites the raw, unfiltered ReSTIR signal. Used when the denoiser is
 // disabled (Q2RTX flt_enable = 0): the lighting channels come straight from the
 // path tracer instead of the ASVGF reconstructions, so the image is noisy but
@@ -577,7 +646,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float3 directSpec = q2AntiFirefly(pix, texelFetchUnfilteredSpecular(pix), framebufUnfilteredSpecular_Sampled, width, height);
     const float3 indirectSpec = q2FetchReconstructedIndirectSpec(pix, width, height, true);
     const float3 specular = directSpec + indirectSpec;
-    const SH indir = q2FetchReconstructedIndirectSH(pix, width, height);
+    const SH rawIndir = q2FetchReconstructedIndirectSH(pix, width, height);
+    const SH indir = q2AntiFireflySH(pix, rawIndir, width, height);
 
     const float3 hf = diffuse * Q2_STORAGE_SCALE_HF;
     framebufQ2ColorHF[pix] = (uint4)q2PackRGBE(hf);

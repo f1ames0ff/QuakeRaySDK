@@ -32,6 +32,12 @@
 #define Q2_FROXEL_MAX_LIGHTS 8u
 #define Q2_FROXEL_PI 3.14159265358979323846
 
+bool q2FinishFroxelLight(inout float3 outRadiance)
+{
+    outRadiance = min(outRadiance, (float3)16.0);
+    return max(outRadiance.r, max(outRadiance.g, outRadiance.b)) > 1e-6;
+}
+
 bool q2EvaluateFroxelLight(const ShLightEncoded encoded, const float3 froxelPos,
                            out float3 outDir, out float3 outRadiance)
 {
@@ -58,7 +64,7 @@ bool q2EvaluateFroxelLight(const ShLightEncoded encoded, const float3 froxelPos,
         }
 
         outRadiance = encoded.color * (atten * 1.5);
-        return max(outRadiance.r, max(outRadiance.g, outRadiance.b)) > 1e-6;
+        return q2FinishFroxelLight(outRadiance);
     }
 
     if (encoded.lightType == uint(LIGHT_TYPE_TRIANGLE))
@@ -76,7 +82,7 @@ bool q2EvaluateFroxelLight(const ShLightEncoded encoded, const float3 froxelPos,
         const float cosNL = abs(dot(normal, -outDir));
         const float solidAngle = clamp(area * cosNL / (dist2 + max(area * 0.159155, 6.25e-4)), 0.0, 2.0 * Q2_FROXEL_PI);
         outRadiance = encoded.color * solidAngle;
-        return max(outRadiance.r, max(outRadiance.g, outRadiance.b)) > 1e-6;
+        return q2FinishFroxelLight(outRadiance);
     }
 
     if (encoded.lightType == uint(LIGHT_TYPE_TEXTURED_AREA))
@@ -117,7 +123,7 @@ bool q2EvaluateFroxelLight(const ShLightEncoded encoded, const float3 froxelPos,
         const float solidAngle = clamp(area * meanEmiss * cosNL / (dist2 + max(area * 0.159155, 6.25e-4)),
                                        0.0, 2.0 * Q2_FROXEL_PI);
         outRadiance = encoded.color * solidAngle;
-        return max(outRadiance.r, max(outRadiance.g, outRadiance.b)) > 1e-6;
+        return q2FinishFroxelLight(outRadiance);
     }
 
     if (encoded.lightType == uint(LIGHT_TYPE_DTAL_GROUP))
@@ -148,7 +154,7 @@ bool q2EvaluateFroxelLight(const ShLightEncoded encoded, const float3 froxelPos,
         const float solidAngle = clamp(area * meanEmiss * cosNL / (dist2 + max(area * 0.159155, 6.25e-4)),
                                        0.0, 2.0 * Q2_FROXEL_PI);
         outRadiance = encoded.color * solidAngle;
-        return max(outRadiance.r, max(outRadiance.g, outRadiance.b)) > 1e-6;
+        return q2FinishFroxelLight(outRadiance);
     }
 
     return false;

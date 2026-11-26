@@ -530,26 +530,44 @@ void q2ProposeGridLightRestir(
 
     const float u = clamp(rng.y, 0.0, 0.999999);
     const uint  base = q2LightGridOffsets[uint(Q2_LIGHT_GRID_HEADER_WORDS) + cell];
+    const uint  totalCdf = (q2LightGridIds[base + fastCount - 1u] >> 16u) & 0x3FFFu;
     uint        slot = 0u;
     float       slotProb = 0.0;
 
-    if (fastCount <= 16u)
+    if (totalCdf > 0u)
     {
-        slot = min(uint(u * float(fastCount)), fastCount - 1u);
-        slotProb = 1.0 / float(fastCount);
-    }
-    else if (u < 0.75)
-    {
-        const float topU = clamp(u * (1.0 / 0.75), 0.0, 0.999999);
-        slot = min(uint(topU * 16.0), 15u);
-        slotProb = 0.75 / 16.0;
+        const uint targetCdf = min(uint(u * float(totalCdf)) + 1u, totalCdf);
+        uint lo = 0u;
+        uint hi = fastCount - 1u;
+
+        for (uint step = 0u; step < 7u; step++)
+        {
+            if (lo >= hi)
+            {
+                break;
+            }
+            const uint mid = (lo + hi) >> 1u;
+            const uint midCdf = (q2LightGridIds[base + mid] >> 16u) & 0x3FFFu;
+            if (midCdf < targetCdf)
+            {
+                lo = mid + 1u;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        slot = lo;
+        const uint curCdf = (q2LightGridIds[base + slot] >> 16u) & 0x3FFFu;
+        const uint prevCdf = (slot > 0u) ? ((q2LightGridIds[base + slot - 1u] >> 16u) & 0x3FFFu) : 0u;
+        const uint binWidth = (curCdf > prevCdf) ? (curCdf - prevCdf) : 1u;
+        slotProb = float(binWidth) / float(totalCdf);
     }
     else
     {
-        const uint  remCount = fastCount - 16u;
-        const float remU = clamp((u - 0.75) * (1.0 / 0.25), 0.0, 0.999999);
-        slot = 16u + min(uint(remU * float(remCount)), remCount - 1u);
-        slotProb = 0.25 / float(remCount);
+        slot = min(uint(u * u * float(fastCount)), fastCount - 1u);
+        slotProb = sqrt(float(slot + 1u) / float(fastCount)) - sqrt(float(slot) / float(fastCount));
     }
 
     const uint id = q2LightGridIds[base + slot];

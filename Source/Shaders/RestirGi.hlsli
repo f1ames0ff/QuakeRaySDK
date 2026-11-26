@@ -298,14 +298,14 @@ float q2GiShiftJacobian(const float3 dstPos, const float3 srcPos, const ShRestir
     }
 
     const float jacobian = (cosDst / cosSrc) * ((src.direction.w * src.direction.w) / distSq);
-    if (!isfinite(jacobian) || jacobian < 0.05 || jacobian > 20.0)
+    if (!isfinite(jacobian) || jacobian < 0.1 || jacobian > 6.0)
     {
         return 0.0;
     }
 
     outDirToSample = dirToSample;
     outDistToSample = distToSample;
-    return clamp(jacobian, 0.1, 10.0);
+    return clamp(jacobian, 0.2, 4.0);
 }
 
 void q2GiMerge(inout ShRestirGiReservoir destination,
