@@ -72,6 +72,18 @@ float3 volumeHitLocalLights(const Surface hit, const uint seed, const uint salt)
     float memberPdf = 1.0;
     LightSample light = sampleLightNee(lightSources[lightIndex], hit.position, pointRnd, memberRnd, memberPdf);
 
+    const uint lightType = lightSources[lightIndex].lightType;
+    if (lightType == LIGHT_TYPE_SPHERE || lightType == LIGHT_TYPE_SPOT)
+    {
+        light.dw = min(light.dw, 0.02);
+    }
+    else if (lightType == LIGHT_TYPE_TRIANGLE ||
+             lightType == LIGHT_TYPE_TEXTURED_AREA ||
+             lightType == LIGHT_TYPE_DTAL_GROUP)
+    {
+        light.dw = min(light.dw, 0.5);
+    }
+
     if (getLuminance(light.color) <= 0.0)
     {
         return (float3)0.0;
@@ -87,7 +99,7 @@ float3 volumeHitLocalLights(const Surface hit, const uint seed, const uint salt)
 
     float3 diffuse;
     shadeDiffuse(hit, light, 1.0 / max(lightPdf * memberPdf, 1e-9), diffuse);
-    return diffuse * visibility;
+    return min(diffuse * visibility, (float3)20.0);
 }
 
 float3 volumeHitRadiance(const Surface hit, const uint seed, const uint salt)
@@ -125,11 +137,12 @@ float3 volumeHitRadiance(const Surface hit, const uint seed, const uint salt)
         direct += prevVolIrr * (1.0 / M_PI) * 0.85;
     }
 
+    direct = clamp(direct, (float3)0.0, (float3)28.0);
     float3 radiance = direct * hit.albedo;
 
     if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0)
     {
-        radiance += hit.emission * hit.albedo;
+        radiance += min(hit.emission * hit.albedo, (float3)18.0);
     }
 
     return radiance;

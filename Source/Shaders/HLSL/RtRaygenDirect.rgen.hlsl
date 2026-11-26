@@ -27,19 +27,17 @@
 #define DESC_SET_RAY_STATS 11
 #define DESC_SET_CLOUD_SHADOW 12
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_DIRECT)
+#define Q2_RNG_CELL_SELECT 200
+#define Q2_RNG_LIGHT_POINT 208
+#define Q2_RNG_LIGHT_MEMBER 216
+#define Q2_RNG_SUN_DISK 212
+
 #include "RaygenCommon.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Q2LightLists.hlsli"
 #include "GlobalLightSampling.hlsli"
 #include "RestirSampling.hlsli"
 #include "SubsurfaceTranslucency.hlsli"
-
-#define Q2_RNG_CELL_SELECT 200
-#define Q2_RNG_LIGHT_POINT 208
-#define Q2_RNG_LIGHT_MEMBER 216
-#define Q2_RNG_SUN_DISK 212
-
-#define Q2_DIRECT_MAX_SPHERE_SOLID_ANGLE (2.0 * M_PI)
 
 [shader("raygeneration")]
 void main()
@@ -65,7 +63,7 @@ void main()
         return;
     }
 
-    const bool isGradient = useRestir ? false : q2GetIsGradient(pix);
+    const bool isGradient = q2GetIsGradient(pix);
     const uint cluster = framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r;
     const int  gridCell = q2GetLightGridCell(surf.position);
 
@@ -93,14 +91,28 @@ void main()
         ShRestirReservoir chosenReservoir = (ShRestirReservoir)0;
         chosenReservoir.lightIndex = uint(LIGHT_INDEX_NONE);
 
+        uint        cachedLightIndex = uint(LIGHT_INDEX_NONE);
+        LightSample cachedLight = (LightSample)0;
+        float       cachedMemberPdf = 1.0;
+        float3      cachedVis = (float3)0.0;
+        bool        cachedTraced = false;
+
         if (useRestir)
         {
-            float      reservoirWeight = 0.0;
-            const int2 regularPix = getRegularPixFromCheckerboardPix(pix);
-
-            q2SampleRestirLights(seed, pix, regularPix, surf, cluster, gridCell,
-                                 phongExp, phongScale, phongWeight,
-                                 chosenReservoir, reservoirWeight);
+            float reservoirWeight = 0.0;
+            if (isGradient)
+            {
+                q2ReplayGradientRestir(pix, chosenReservoir, reservoirWeight);
+            }
+            else
+            {
+                const int2 regularPix = getRegularPixFromCheckerboardPix(pix);
+                q2SampleRestirLights(seed, pix, regularPix, surf, cluster, gridCell,
+                                     phongExp, phongScale, phongWeight,
+                                     chosenReservoir, reservoirWeight,
+                                     cachedLightIndex, cachedLight, cachedMemberPdf,
+                                     cachedVis, cachedTraced);
+            }
 
             if (chosenReservoir.lightIndex != uint(LIGHT_INDEX_NONE) && reservoirWeight > 0.0)
             {
@@ -136,54 +148,41 @@ void main()
 
         if (lightIndex != LIGHT_INDEX_NONE && lightPdf > 0.0)
         {
-            const float2 pointRnd = rnd16_2(seed, (uint)Q2_RNG_LIGHT_POINT + (uint)s * 2u);
-            const float2 memberRnd = float2(
-                rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u),
-                rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u + 1u));
+            LightSample light;
             float memberPdf = 1.0;
-            LightSample light = sampleLightNee(lightSources[lightIndex], surf.position, pointRnd, memberRnd, memberPdf);
-
-            const uint lightType = lightSources[lightIndex].lightType;
-            if (lightType == LIGHT_TYPE_SPHERE ||
-                lightType == LIGHT_TYPE_SPOT)
+            const bool reusePretraced = useRestir && !isGradient && (lightIndex == cachedLightIndex);
+            if (reusePretraced)
             {
-                light.dw = min(light.dw, Q2_DIRECT_MAX_SPHERE_SOLID_ANGLE);
+                light = cachedLight;
+                memberPdf = cachedMemberPdf;
             }
-            else if (lightType == LIGHT_TYPE_TRIANGLE ||
-                     lightType == LIGHT_TYPE_TEXTURED_AREA ||
-                     lightType == LIGHT_TYPE_DTAL_GROUP)
+            else
             {
-                float lightArea = 1.0;
-                if (lightType == LIGHT_TYPE_TEXTURED_AREA)
-                {
-                    lightArea = lightSources[lightIndex].data_7.w;
-                }
-                else if (lightType == LIGHT_TYPE_DTAL_GROUP)
-                {
-                    lightArea = lightSources[lightIndex].data_1.y;
-                }
-                else
-                {
-                    lightArea = length(float3(lightSources[lightIndex].data_0.w,
-                                              lightSources[lightIndex].data_1.w,
-                                              lightSources[lightIndex].data_2.w)) * 0.5;
-                }
-                const float dwCap = 0.5 * lerp(1.0, M_PI, saturate(lightArea * 2.0));
-                if (light.dw > dwCap)
-                {
-                    const float excess = light.dw - dwCap;
-                    light.dw = dwCap + excess / (1.0 + excess / dwCap);
-                }
+                const float2 pointRnd = rnd16_2(seed, (uint)Q2_RNG_LIGHT_POINT + (uint)s * 2u);
+                const float2 memberRnd = float2(
+                    rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u),
+                    rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u + 1u));
+                light = sampleLightNee(lightSources[lightIndex], surf.position, pointRnd, memberRnd, memberPdf);
+                q2ApplyDirectLightSolidAngleCap(lightIndex, light);
             }
 
             if (getLuminance(light.color) > 0.0)
             {
-                bool lightTraced;
-                const float3 vis = traceLightVisibility(surf, light, lightIndex, lightTraced);
-
-                if (lightTraced)
+                bool lightTraced = false;
+                float3 vis = (float3)0.0;
+                if (reusePretraced)
                 {
-                    rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
+                    lightTraced = cachedTraced;
+                    vis = cachedVis;
+                }
+                else
+                {
+                    vis = traceLightVisibility(surf, light, lightIndex, lightTraced);
+
+                    if (lightTraced)
+                    {
+                        rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
+                    }
                 }
 
                 if (useRestir && (!lightTraced || !(getLuminance(vis) > 0.0)))
@@ -223,7 +222,14 @@ void main()
 
         if (useRestir)
         {
-            q2RestirStore(pix, chosenReservoir);
+            if (isGradient)
+            {
+                q2RestirStoreEmpty(pix);
+            }
+            else
+            {
+                q2RestirStore(pix, chosenReservoir);
+            }
         }
     }
     directDiffuse  *= (1.0 / (float)numNeeSamples);
@@ -237,25 +243,28 @@ void main()
         const float2 sunRnd = rnd16_2(seed, Q2_RNG_SUN_DISK) * 0.99;
         const LightSample sunLight = sampleDirectionalLight(sun, surf.position, sunRnd);
 
-        bool sunTraced;
-        const float3 sunVis = traceSunVisibility(surf, sunLight, sunTraced);
-
-        if (sunTraced)
+        if (getLuminance(sunLight.color) > 0.0)
         {
-            rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
-        }
+            bool sunTraced;
+            const float3 sunVis = traceSunVisibility(surf, sunLight, sunTraced);
 
-        float3 d, s;
-        shade(surf, sunLight, 1.0, d, s);
-        const float3 sunSpec = s * sunVis;
-        directDiffuse += d * sunVis;
-        directSpecular += sunSpec;
-        const float sunSpecLum = getLuminance(sunSpec);
-        directSpecHitDistSum += Q2_MAX_VIEW_DIR_HIT_DIST * sunSpecLum;
-        directSpecHitLumSum += sunSpecLum;
-        if (!sunTraced && getLuminance(sunLight.color) > 0.0)
-        {
-            directDiffuse += shadeSubsurfaceBackLit(surf, sunLight, 1.0, sssData, LIGHT_INDEX_NONE, true);
+            if (sunTraced)
+            {
+                rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
+            }
+
+            float3 d, s;
+            shade(surf, sunLight, 1.0, d, s);
+            const float3 sunSpec = s * sunVis;
+            directDiffuse += d * sunVis;
+            directSpecular += sunSpec;
+            const float sunSpecLum = getLuminance(sunSpec);
+            directSpecHitDistSum += Q2_MAX_VIEW_DIR_HIT_DIST * sunSpecLum;
+            directSpecHitLumSum += sunSpecLum;
+            if (!sunTraced)
+            {
+                directDiffuse += shadeSubsurfaceBackLit(surf, sunLight, 1.0, sssData, LIGHT_INDEX_NONE, true);
+            }
         }
     }
 

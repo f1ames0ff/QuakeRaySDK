@@ -291,9 +291,29 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : SV
     float fastMassSum = 0.0;
     for (uint i = 0u; i < heapCount; i++)
     {
+        fastMassSum += q2UnpackGridScore(bestPacked[i]);
+    }
+
+    const uint cdfBudget = (heapCount > 0u && heapCount <= 16383u) ? (16383u - heapCount) : 0u;
+    const float invFastMassSum = (fastMassSum > 1e-12) ? (1.0 / fastMassSum) : 0.0;
+    float accumScore = 0.0;
+    uint prevCdf = 0u;
+
+    for (uint i = 0u; i < heapCount; i++)
+    {
         const uint packed = bestPacked[i];
-        gridIds[base + i] = packed & 0xFFFFu;
-        fastMassSum += q2UnpackGridScore(packed);
+        const float score = q2UnpackGridScore(packed);
+        accumScore += score;
+
+        uint cdfVal = (i + 1u) + uint(clamp(accumScore * invFastMassSum, 0.0, 1.0) * float(cdfBudget) + 0.5);
+        const uint maxCdf = 16383u - (heapCount - 1u - i);
+        cdfVal = clamp(cdfVal, prevCdf + 1u, maxCdf);
+        if (i + 1u == heapCount)
+        {
+            cdfVal = 16383u;
+        }
+        prevCdf = cdfVal;
+        gridIds[base + i] = (packed & 0xFFFFu) | ((cdfVal & 0x3FFFu) << 16u);
     }
 
     for (uint i = heapCount; i < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL); i++)

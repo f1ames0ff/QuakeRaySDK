@@ -29,9 +29,11 @@
 #include "../Generated/ShaderCommonC.h"
 #include "../RestirGiReservoir.h"
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <tuple>
+#include <type_traits>
 
 using namespace qray;
 
@@ -115,7 +117,7 @@ struct FramebufferBinding
     bool isUAV;
 };
 
-constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 19;
+constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 23;
 constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R,  true  }, //  16  framebufUnfilteredIndirectSH_R
@@ -134,6 +136,10 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_UNFILTERED_SPECULAR,        false }, // 139  framebufUnfilteredSpecular_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION,           false }, // 143  framebufSurfacePosition_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION_PREV,      false }, // 144  framebufSurfacePosition_Prev_Sampled
+    { FB_IMAGE_INDEX_Q2_GRAD_SAVED_SURF_POS,     false }, // 174  framebufQ2GradSavedSurfPos_Sampled
+    { FB_IMAGE_INDEX_Q2_GRAD_SAVED_VIEW_DIR,     false }, // 176  framebufQ2GradSavedViewDir_Sampled
+    { FB_IMAGE_INDEX_Q2_BASE_COLOR,              false }, // 218  framebufQ2BaseColor_Sampled
+    { FB_IMAGE_INDEX_Q2_METALLIC,                false }, // 220  framebufQ2Metallic_Sampled
     { FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS,           false }, // 239  framebufQ2GradSmplPos_Sampled
     { FB_IMAGE_INDEX_Q2_RNG_SEED,                false }, // 245  framebufQ2RngSeed_Sampled
     { FB_IMAGE_INDEX_Q2_CLUSTER,                 false }, // 247  framebufQ2Cluster_Sampled
@@ -895,7 +901,9 @@ bool RhiRtIndirectPass::PrepareFramebufferTarget(Target &target, uint32_t frameI
         }
     }
 
-    std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
+    static_assert(std::extent_v<decltype(Target::imageHandles)> == FRAMEBUFFER_BINDING_COUNT);
+    static_assert(std::extent_v<decltype(Target::framebufferTextures)> == FRAMEBUFFER_BINDING_COUNT);
+    std::copy_n(imageHandles, FRAMEBUFFER_BINDING_COUNT, target.imageHandles);
     target.width = width;
     target.height = height;
     return true;
