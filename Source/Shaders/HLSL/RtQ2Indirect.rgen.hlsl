@@ -244,13 +244,17 @@ float3 processSecondDiffuseBounce(const uint seed, const Surface surf, const flo
 
     if ( hitSurf.isSky )
     {
+        if ( surf.cluster > 0u && !q2ClusterSeesSky( surf.cluster ) )
+        {
+            return (float3)0.0;
+        }
         return getSkyAmbientMultiplied( bounceDir, SKY_DIFFUSE_BOUNCE_LOD ) * oneOverPdf;
     }
 
     const float bounceBrdf = evalBRDFLambertian( 1.0 ) * max( dot( surf.normal, bounceDir ), 0.0 );
 
     float3 cachedRadiance;
-    if ( q2RadianceCacheGet( hitSurf.position, hitSurf.normalGeom, cachedRadiance ) )
+    if ( q2RadianceCacheGet( hitSurf.position, hitSurf.normalGeom, hitSurf.cluster, cachedRadiance ) )
     {
         return bounceBrdf * cachedRadiance * oneOverPdf;
     }
@@ -399,6 +403,11 @@ float3 q2SkyNee( const Surface surf, const uint seed )
 
 float q2GiSurfaceTarget( const Surface s, const float3 rad, const float3 dir )
 {
+    if ( !( dot( s.normalGeom, dir ) > 0.0 ) )
+    {
+        return 0.0;
+    }
+
     const float baseTarget = q2GiTarget( rad, s.normal, dir );
     if ( !( baseTarget > 0.0 ) )
     {
@@ -477,9 +486,17 @@ void main()
     }
 
     float oneOverSourcePdf;
-    const float3 bounceDir = getSpecularBounce(
+    float3 bounceDir = getSpecularBounce(
         seed, 1, surf.normal, surf.roughness, surf.specularColor, surf.toViewerDir,
         oneOverSourcePdf );
+    if ( dot( bounceDir, surf.normalGeom ) <= 0.0 )
+    {
+        bounceDir = getDiffuseBounce( seed, 1u, surf.normalGeom, oneOverSourcePdf );
+        if ( dot( bounceDir, surf.normalGeom ) <= 0.0 )
+        {
+            oneOverSourcePdf = 0.0;
+        }
+    }
 
     const Surface hitSurf = traceBounce(
         surf.position + surf.normalGeom * 2.5e-4,
@@ -488,11 +505,14 @@ void main()
     float3 hitPos;
     float3 hitRadiance;
     float skyBsdfWeight = 1.0;
+    bool cacheHit = false;
     if ( hitSurf.isSky )
     {
         skyBsdfWeight = q2SkyNeeBsdfWeight( surf, bounceDir );
         hitPos      = surf.position + bounceDir * globalUniform.rayLength;
-        hitRadiance = getSkyAmbientMultiplied( bounceDir, surf.roughness * ( SKY_MIP_COUNT - 1.0 ) );
+        hitRadiance = ( surf.cluster > 0u && !q2ClusterSeesSky( surf.cluster ) )
+            ? (float3)0.0
+            : getSkyAmbientMultiplied( bounceDir, surf.roughness * ( SKY_MIP_COUNT - 1.0 ) );
     }
     else
     {
@@ -503,9 +523,10 @@ void main()
         hitPos = hitSurf.position;
 
         if ( allowCacheGather && !refreshCache &&
-             q2RadianceCacheGet( hitSurf.position, hitSurf.normalGeom, cachedOutRad ) )
+             q2RadianceCacheGet( hitSurf.position, hitSurf.normalGeom, hitSurf.cluster, cachedOutRad ) )
         {
             hitRadiance = cachedOutRad;
+            cacheHit = true;
         }
         else
         {
@@ -628,6 +649,8 @@ void main()
                 }
             }
 
+            const float3 directOnlyDiffuse = clamp( directDiffuse, (float3)0.0, (float3)28.0 );
+
             float3 secondBounce = (float3)0.0;
             float3 volBounceIrr = (float3)0.0;
             const bool hasVolBounce = ( globalUniform.lightVolumeParams.x > 0.0 ) &&
@@ -660,11 +683,15 @@ void main()
 
             if ( surf.roughness >= 0.35 )
             {
-                q2RadianceCachePut( hitSurf.position, hitSurf.normalGeom, hitRadiance );
+                const float3 emissiveCache = ( ( hitSurf.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY ) != 0 )
+                    ? min( hitSurf.emission * hitSurf.albedo, (float3)18.0 )
+                    : (float3)0.0;
+                q2RadianceCachePut( hitSurf.position, hitSurf.normalGeom, hitSurf.cluster,
+                                    directOnlyDiffuse * hitSurf.albedo + emissiveCache );
             }
         }
 
-        if ( ( hitSurf.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY ) != 0 )
+        if ( !cacheHit && ( hitSurf.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY ) != 0 )
         {
             const float bounceDist = length( hitSurf.position - surf.position );
             const float bounceCap = lerp( 50.0, 20.0, smoothstep( 0.08, 0.45, surf.roughness ) );
@@ -676,9 +703,14 @@ void main()
     float3 diffuse, specular;
     q2ShadeIndirect( surf, hitPos, hitRadiance, oneOverSourcePdf, diffuse, specular );
 
+    const float3 weightedHitRadiance = hitRadiance * skyBsdfWeight;
     float3 giHitPos = hitPos;
-    float3 giHitRadiance = hitRadiance;
-    float  giSkyBsdfWeight = skyBsdfWeight;
+    float3 giHitRadiance = weightedHitRadiance;
+
+    if ( globalUniform.giReservoirParams.x == 0u )
+    {
+        diffuse *= skyBsdfWeight;
+    }
 
     if ( globalUniform.giReservoirParams.x != 0u )
     {
@@ -707,7 +739,7 @@ void main()
         ShRestirGiReservoir current = (ShRestirGiReservoir)0;
         const float3 currentDir = safeNormalize( hitPos - surf.position );
         const float currentDistance = length( hitPos - surf.position );
-        const float3 currentRadiance = hitRadiance;
+        const float3 currentRadiance = weightedHitRadiance;
         const float currentTarget = q2GiSurfaceTarget( surf, currentRadiance, currentDir );
         const float boundedSourcePdf = min( max( oneOverSourcePdf, 0.0 ), 8.0 );
         const float currentWeight = currentTarget * boundedSourcePdf;
@@ -815,8 +847,39 @@ void main()
                 const float  distanceToHit = reservoir.direction.w;
                 const float3 expected = surf.position + dir * distanceToHit;
                 const bool movedReceiver = historyValid && length( surf.position - historySurface.position ) > 0.04;
+                const bool isSkySample = distanceToHit >= globalUniform.rayLength * 0.5;
 
-                if ( ( selectedSpatial || movedReceiver ) && distanceToHit < globalUniform.rayLength * 0.5 )
+                if ( isSkySample )
+                {
+                    const bool clusterBlocksSky = surf.cluster > 0u && !q2ClusterSeesSky( surf.cluster );
+                    float3 skyVis = clusterBlocksSky ? (float3)0.0 : (float3)1.0;
+                    if ( !clusterBlocksSky && ( selectedSpatial || movedReceiver ) )
+                    {
+                        skyVis = traceSkyVisibility( surf, dir );
+                        rayStatsAdd( RAY_STATS_CATEGORY_SHADOW_INDIRECT, 1 );
+                    }
+
+                    if ( getLuminance( skyVis ) > 0.0 )
+                    {
+                        giHitPos = expected;
+                        giHitRadiance = reservoir.radiance.xyz * skyVis;
+                    }
+                    else if ( !clusterBlocksSky && selectedSpatial && !movedReceiver &&
+                              q2GiUsable( temporalReservoir ) &&
+                              temporalReservoir.direction.w < globalUniform.rayLength * 0.5 &&
+                              !( dot( temporalReservoir.direction.xyz, current.direction.xyz ) > 0.9999 &&
+                                 abs( temporalReservoir.direction.w - current.direction.w ) <= 0.01 ) )
+                    {
+                        reservoir = temporalReservoir;
+                        giHitPos = surf.position + reservoir.direction.xyz * reservoir.direction.w;
+                        giHitRadiance = reservoir.radiance.xyz;
+                    }
+                    else
+                    {
+                        reservoir = current;
+                    }
+                }
+                else if ( selectedSpatial || movedReceiver )
                 {
                     const float3 shadowStart = surf.position + surf.normalGeom * 1e-3;
                     const float3 shadowEnd = expected - dir * max( 0.02, 0.01 * distanceToHit );
@@ -827,17 +890,17 @@ void main()
                     {
                         giHitPos = expected;
                         giHitRadiance = reservoir.radiance.xyz * shadowVis;
-                        giSkyBsdfWeight = 1.0;
                     }
                     else if ( selectedSpatial && !movedReceiver &&
                               q2GiUsable( temporalReservoir ) &&
+                              !( surf.cluster > 0u && !q2ClusterSeesSky( surf.cluster ) &&
+                                 temporalReservoir.direction.w >= globalUniform.rayLength * 0.5 ) &&
                               !( dot( temporalReservoir.direction.xyz, current.direction.xyz ) > 0.9999 &&
                                  abs( temporalReservoir.direction.w - current.direction.w ) <= 0.01 ) )
                     {
                         reservoir = temporalReservoir;
                         giHitPos = surf.position + reservoir.direction.xyz * reservoir.direction.w;
                         giHitRadiance = reservoir.radiance.xyz;
-                        giSkyBsdfWeight = 1.0;
                     }
                     else
                     {
@@ -848,7 +911,6 @@ void main()
                 {
                     giHitPos = expected;
                     giHitRadiance = reservoir.radiance.xyz;
-                    giSkyBsdfWeight = 1.0;
                 }
             }
         }
@@ -880,7 +942,7 @@ void main()
     }
 
     {
-        SH sh = irradianceToSH( diffuse * giSkyBsdfWeight, safeNormalize( giHitPos - surf.position ) );
+        SH sh = irradianceToSH( diffuse, safeNormalize( giHitPos - surf.position ) );
         accumulateSH( sh, irradianceToSH( q2SkyNee( surf, seed ), surf.normal ), 1.0 );
 
         if ( indirDbg( INDIR_DBG_SANITY ) )

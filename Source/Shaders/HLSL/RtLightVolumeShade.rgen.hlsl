@@ -79,11 +79,11 @@ void main()
         const uint salt = Q2_RNG_VOLUME_BASE + ray * Q2_RNG_VOLUME_STRIDE;
         const float2 u = rnd16_2(seed, salt);
         const float3 direction = q2SampleVolumeRayDirection(ray, rayCount, u);
-        const float3 rayOrigin = inv.probePosition + direction * (0.01 * globalUniform.sceneUnitsPerHostUnit);
+        const float3 rayOrigin = inv.probePosition;
         const ShLightVolumeHit record = lightVolumeHits[invocation * Q2_LIGHT_VOLUME_MAX_RAYS + ray];
 
         q2VolumeShadeAndAccumulateHit(
-            record.payload, inv, rayOrigin, direction, seed, salt + 1u, record.valid != 0u, sh, accum);
+            record.payload, inv, rayOrigin, direction, seed, salt + 1u, record.valid, sh, accum);
     }
 
     q2FinalizeAndStoreVolumeProbe(inv, rayCount, sh, accum, 0.35);

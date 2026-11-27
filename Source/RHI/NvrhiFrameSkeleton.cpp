@@ -1008,6 +1008,22 @@ bool NvrhiFrameSkeleton::GetGpuTimings(float *pFrameMs, float *pPassMs) const
     return true;
 }
 
+static bool DidCameraTeleport(const NvrhiFrameSkeleton::SkyFrameInputs &sky)
+{
+    if (sky.uniform == nullptr || sky.uniform->GetData() == nullptr)
+    {
+        return false;
+    }
+
+    const float *cur = sky.uniform->GetData()->cameraPosition;
+    const float *prev = sky.uniform->GetData()->cameraPositionPrev;
+    const float dx = cur[0] - prev[0];
+    const float dy = cur[1] - prev[1];
+    const float dz = cur[2] - prev[2];
+    constexpr float kTeleportDistSq = 2.5f * 2.5f;
+    return (dx * dx + dy * dy + dz * dz) > kTeleportDistSq;
+}
+
 bool NvrhiFrameSkeleton::ShouldResetHistory(const SkyFrameInputs &sky, bool &outFilterEnabled) const
 {
     outFilterEnabled = (sky.uniform != nullptr && sky.uniform->GetData() != nullptr) &&
@@ -1016,7 +1032,8 @@ bool NvrhiFrameSkeleton::ShouldResetHistory(const SkyFrameInputs &sky, bool &out
     {
         return false;
     }
-    return previousFrameUiOnly || pendingHistoryReset || (!previousFilterEnabled && outFilterEnabled);
+    return previousFrameUiOnly || pendingHistoryReset || DidCameraTeleport(sky) ||
+           (!previousFilterEnabled && outFilterEnabled);
 }
 
 void NvrhiFrameSkeleton::UpdateHistoryTracking(bool renderUiOnly, bool filterEnabledNow)

@@ -778,7 +778,7 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
     // repeated call is a no-op.
     textureTable->TrackPendingTextures(pCommandList);
 
-    DispatchLightVolume(pCommandList, frameIndex);
+    DispatchVolumeAndFroxels(pCommandList, frameIndex);
 
     // The twelve sets, in the layout order the pipeline was built with; the pinned backend's legacy
     // binding mode binds the list positionally (vulkan-resource-bindings.cpp:940-958). Sets 5, 7, 8,
@@ -1146,11 +1146,6 @@ bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t
             builtGridRevision = gridRevision;
             gpuGridDisabledCleared = false;
         }
-    }
-
-    if (froxelFillPipeline != nullptr && targets[frameIndex].uniformSet != nullptr)
-    {
-        DispatchTransparencyFroxels(pCommandList, frameIndex);
     }
 
     lightSetPrepared[frameIndex] = true;
@@ -1607,7 +1602,6 @@ void RhiRtDirectPass::BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t
 
     const uint32_t groups = (uint32_t(Q2_LIGHT_GRID_CELLS) + 63u) / 64u;
     pCommandList->dispatch(groups, 1, 1);
-    pCommandList->commitBarriers();
 }
 
 void RhiRtDirectPass::CreateFroxelFillPipeline()
@@ -1690,7 +1684,6 @@ void RhiRtDirectPass::DispatchTransparencyFroxels(nvrhi::ICommandList *pCommandL
 
     const uint32_t groups = (transparencyFroxelProbeCount + 63u) / 64u;
     pCommandList->dispatch(groups, 1, 1);
-    pCommandList->commitBarriers();
 }
 
 bool RhiRtDirectPass::ConfigureRestir(uint32_t width, uint32_t height, bool enabled)
@@ -2164,11 +2157,41 @@ void RhiRtDirectPass::DispatchLightVolume(nvrhi::ICommandList *pCommandList, uin
         return;
     }
 
-    pCommandList->setBufferState(lightVolumeHits, nvrhi::ResourceStates::ShaderResource);
-    pCommandList->commitBarriers();
     pCommandList->setBufferState(lightVolumeHits, nvrhi::ResourceStates::UnorderedAccess);
     pCommandList->commitBarriers();
     DispatchVolumeStage(pCommandList, target, frameIndex, volumeShadeShaderTable);
+}
+
+void RhiRtDirectPass::DispatchVolumeAndFroxels(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
+{
+    DispatchLightVolume(pCommandList, frameIndex);
+
+    if (lightVolumeEnabled)
+    {
+        if (lightVolumeProbes != nullptr)
+        {
+            pCommandList->setBufferState(lightVolumeProbes, nvrhi::ResourceStates::UnorderedAccess);
+        }
+        if (radianceCache != nullptr)
+        {
+            pCommandList->setBufferState(radianceCache, nvrhi::ResourceStates::UnorderedAccess);
+        }
+        if (radianceCacheActiveTags != nullptr)
+        {
+            pCommandList->setBufferState(radianceCacheActiveTags, nvrhi::ResourceStates::UnorderedAccess);
+        }
+        pCommandList->commitBarriers();
+    }
+
+    if (froxelFillPipeline != nullptr && targets[frameIndex].uniformSet != nullptr)
+    {
+        DispatchTransparencyFroxels(pCommandList, frameIndex);
+        if (transparencyFroxelsEnabled && transparencyFroxels != nullptr)
+        {
+            pCommandList->setBufferState(transparencyFroxels, nvrhi::ResourceStates::UnorderedAccess);
+            pCommandList->commitBarriers();
+        }
+    }
 }
 
 void RhiRtDirectPass::RecordLightStatsFill(nvrhi::ICommandList *pCommandList, const Target &target,

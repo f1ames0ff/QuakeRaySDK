@@ -58,6 +58,17 @@ uint q2RadianceHash(const uint value)
     return x;
 }
 
+uint q2RadianceHash2(const uint value)
+{
+    uint x = value;
+    x ^= x >> 16;
+    x *= 0x27d4eb2du;
+    x ^= x >> 15;
+    x *= 0x165667b1u;
+    x ^= x >> 16;
+    return x;
+}
+
 uint q2RadianceQuantizeNormal(const float3 normal)
 {
     const float lenSq = dot(normal, normal);
@@ -66,7 +77,9 @@ uint q2RadianceQuantizeNormal(const float3 normal)
     return bins.x | (bins.y << 3u) | (bins.z << 6u);
 }
 
-void q2RadianceCacheLookup(const float3 position, const float3 normal, out uint index, out uint key)
+void q2RadianceCacheLookup(
+    const float3 position, const float3 normal, const uint cluster,
+    out uint index, out uint key, out uint key2)
 {
     const float3 delta = position - globalUniform.cameraPosition.xyz;
     const float distance = length(delta);
@@ -76,12 +89,15 @@ void q2RadianceCacheLookup(const float3 position, const float3 normal, out uint 
     const int3 cellPosition = int3(floor(position / cell));
     const uint normalCode = q2RadianceQuantizeNormal(normal);
 
-    key = q2RadianceHash(normalCode + q2RadianceHash(lod + q2RadianceHash(uint(cellPosition.z) +
-        q2RadianceHash(uint(cellPosition.y) + q2RadianceHash(uint(cellPosition.x))))));
+    key = q2RadianceHash(cluster + q2RadianceHash(normalCode + q2RadianceHash(lod + q2RadianceHash(uint(cellPosition.z) +
+        q2RadianceHash(uint(cellPosition.y) + q2RadianceHash(uint(cellPosition.x)))))));
+    key2 = q2RadianceHash2((cluster ^ 0x9e3779b9u) + q2RadianceHash2(uint(cellPosition.x) +
+        q2RadianceHash2(uint(cellPosition.y) + q2RadianceHash2(uint(cellPosition.z) +
+            q2RadianceHash2(lod + q2RadianceHash2(normalCode))))));
     index = key & (Q2_RADIANCE_CACHE_SIZE - 1u);
 }
 
-bool q2RadianceCacheGet(const float3 position, const float3 normal, out float3 radiance)
+bool q2RadianceCacheGet(const float3 position, const float3 normal, const uint cluster, out float3 radiance)
 {
     radiance = (float3)0.0;
 
@@ -92,7 +108,8 @@ bool q2RadianceCacheGet(const float3 position, const float3 normal, out float3 r
 
     uint index;
     uint key;
-    q2RadianceCacheLookup(position, normal, index, key);
+    uint key2;
+    q2RadianceCacheLookup(position, normal, cluster, index, key, key2);
 
     const uint maxAge = min(uint(globalUniform.radianceCacheParams.w), Q2_RADIANCE_CACHE_MAX_AGE);
 
@@ -101,7 +118,7 @@ bool q2RadianceCacheGet(const float3 position, const float3 normal, out float3 r
         const uint slot = (index + step) & (Q2_RADIANCE_CACHE_SIZE - 1u);
         const RadianceCacheEntry entry = radianceCache[slot];
 
-        if (entry.frame == 0u || entry.key != key)
+        if (entry.frame == 0u || entry.key != key || entry.pad.y != key2)
         {
             continue;
         }
@@ -121,7 +138,7 @@ bool q2RadianceCacheGet(const float3 position, const float3 normal, out float3 r
     return false;
 }
 
-void q2RadianceCachePut(const float3 position, const float3 normal, const float3 radiance)
+void q2RadianceCachePut(const float3 position, const float3 normal, const uint cluster, const float3 radiance)
 {
     if (!(globalUniform.radianceCacheParams.x > 0.0) || !all(isfinite(radiance)))
     {
@@ -132,7 +149,8 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const float3
 
     uint index;
     uint key;
-    q2RadianceCacheLookup(position, normal, index, key);
+    uint key2;
+    q2RadianceCacheLookup(position, normal, cluster, index, key, key2);
 
     const uint maxAge = min(uint(globalUniform.radianceCacheParams.w), Q2_RADIANCE_CACHE_MAX_AGE);
     uint chosenSlot = index;
@@ -147,7 +165,7 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const float3
         const uint slot = (index + step) & (Q2_RADIANCE_CACHE_SIZE - 1u);
         const RadianceCacheEntry candidate = radianceCache[slot];
 
-        if (candidate.frame != 0u && candidate.key == key)
+        if (candidate.frame != 0u && candidate.key == key && candidate.pad.y == key2)
         {
             chosenSlot = slot;
             foundMatch = true;
@@ -194,7 +212,7 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const float3
     uint  samples = 1u;
     float3 value = cleanRad;
 
-    if (previous.key == key && previous.frame != 0u && previous.pad.x > 0u)
+    if (previous.key == key && previous.pad.y == key2 && previous.frame != 0u && previous.pad.x > 0u)
     {
         const uint storedFrame = previous.frame - 1u;
 
@@ -226,7 +244,7 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const float3
     entry.radiance = float4(value, 0.0);
     entry.key = key;
     entry.frame = frameTag;
-    entry.pad = uint2(samples, 0u);
+    entry.pad = uint2(samples, key2);
     radianceCache[chosenSlot] = entry;
 }
 

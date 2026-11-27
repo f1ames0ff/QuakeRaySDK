@@ -445,7 +445,7 @@ bool q2AccumulateLightVolumeBox(
         }
     }
 
-    if (!(weightSum > 1e-4))
+    if (!(weightSum > 0.05))
     {
         return false;
     }
@@ -500,7 +500,8 @@ bool q2InterpolateLightVolumeShOriented(
     const int firstCascade = q2LightVolumeFindCascade(position);
     if (firstCascade >= 0)
     {
-        for (uint cascade = uint(firstCascade); cascade < Q2_LIGHT_VOLUME_CASCADES; cascade++)
+        const uint maxCascade = min(uint(firstCascade) + 2u, Q2_LIGHT_VOLUME_CASCADES);
+        for (uint cascade = uint(firstCascade); cascade < maxCascade; cascade++)
         {
             const float bounds = q2LightVolumeBounds(cascade);
             const float3 origin = q2LightVolumeCascadeOrigin(cascade);

@@ -421,6 +421,47 @@ void TestFastDarkeningConvergence()
           "five darkening updates must decay below 25 percent of peak luminance");
 }
 
+void TestClusterSeparation()
+{
+    qray::RadianceCache cache;
+    const float camera[3] = { 0.0f, 0.0f, 0.0f };
+    const float pos[3] = { 1.0f, 2.0f, 3.0f };
+    const float normal[3] = { 0.0f, 0.0f, 1.0f };
+
+    const qray::RadianceCache::Lookup c1 =
+        qray::RadianceCache::MakeLookup(pos, normal, camera, 0.25f, 25.6f, 1u);
+    const qray::RadianceCache::Lookup c2 =
+        qray::RadianceCache::MakeLookup(pos, normal, camera, 0.25f, 25.6f, 2u);
+
+    CHECK(c1.key != c2.key && c1.key2 != c2.key2, "distinct clusters must produce distinct 64-bit keys");
+
+    const float rad1[3] = { 3.0f, 1.0f, 0.5f };
+    cache.Put(c1, 5u, rad1);
+
+    float out[3] = {};
+    CHECK(cache.Get(c1, 5u, 10u, out) && out[0] == rad1[0], "cluster 1 hits its own entry");
+    CHECK(!cache.Get(c2, 5u, 10u, out), "cluster 2 misses cluster 1 entry at identical position");
+}
+
+void TestSecondaryKeyValidation()
+{
+    qray::RadianceCache cache;
+    const float camera[3] = { 0.0f, 0.0f, 0.0f };
+    const float pos[3] = { 4.0f, 5.0f, 6.0f };
+    const float normal[3] = { 0.0f, 1.0f, 0.0f };
+
+    const qray::RadianceCache::Lookup lookup =
+        qray::RadianceCache::MakeLookup(pos, normal, camera, 0.25f, 25.6f, 7u);
+    const float rad[3] = { 1.5f, 2.5f, 3.5f };
+    cache.Put(lookup, 3u, rad);
+    CHECK(cache.Entry(lookup.index).pad[1] == lookup.key2, "put must record secondary key checksum");
+
+    qray::RadianceCache::Lookup forged = lookup;
+    forged.key2 ^= 1u;
+    float out[3] = {};
+    CHECK(!cache.Get(forged, 3u, 10u, out), "mismatched secondary checksum must reject collision");
+}
+
 } // namespace
 
 int main()
@@ -437,6 +478,8 @@ int main()
     TestNormalSeparation();
     TestLinearProbing();
     TestFastDarkeningConvergence();
+    TestClusterSeparation();
+    TestSecondaryKeyValidation();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
