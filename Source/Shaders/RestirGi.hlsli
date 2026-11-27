@@ -376,11 +376,16 @@ void q2GiClampHistory(inout ShRestirGiReservoir reservoir)
     q2GiClampSamples(reservoir, Q2_GI_MAX_SAMPLES);
 }
 
-bool q2GiSurfaceMatches(const Surface previous, const Surface current)
+bool q2GiSurfaceMatches(const Surface previous, const Surface current, const bool isSplitSurface)
 {
+    const bool isDynamic =
+        ((current.instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u) &&
+        ((previous.instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u);
     const float3 delta = previous.position - current.position;
     const float distanceToCamera = length(current.position - globalUniform.cameraPosition.xyz);
-    const float tolerance = 0.05 + 0.002 * distanceToCamera;
+    const float tolerance = isSplitSurface
+        ? (0.35 + 0.05 * distanceToCamera)
+        : (isDynamic ? (0.08 + 0.005 * distanceToCamera) : (0.05 + 0.002 * distanceToCamera));
 
     if (!isfinite(tolerance) || dot(delta, delta) > tolerance * tolerance)
     {
@@ -395,8 +400,9 @@ bool q2GiSurfaceMatches(const Surface previous, const Surface current)
         return false;
     }
 
+    const float minDot = (isSplitSurface || isDynamic) ? 0.75 : 0.9;
     return dot(previous.normalGeom * rsqrt(previousLengthSq),
-               current.normalGeom * rsqrt(currentLengthSq)) > 0.9;
+               current.normalGeom * rsqrt(currentLengthSq)) > minDot;
 }
 
 uint q2GiReservoirRows()

@@ -328,7 +328,9 @@ void q2ShadeIndirect(const Surface surf, const float3 hitPos, const float3 hitRa
 
     // Path-space firefly clamping for 1-spp specular: preserve crisp bright peaks on mirrors
     // while bounding high-variance emissive/radiance spikes on rougher surfaces.
-    const float  specMaxRadiance = lerp( 50.0, 10.0, smoothstep( 0.08, 0.40, surf.roughness ) );
+    const float  specMaxRadiance = ( globalUniform.antiFireflyEnabled != 0u )
+        ? lerp( 36.0, 8.0, smoothstep( 0.05, 0.40, surf.roughness ) )
+        : 50.0;
     const float  specLum         = getLuminance( radiance );
     const float3 specRadiance    = ( specLum > specMaxRadiance ) ? radiance * ( specMaxRadiance / specLum ) : radiance;
 
@@ -470,6 +472,18 @@ void main()
         surf.position = savedSurfPos.xyz;
         surf.instCustomIndex = asuint( savedSurfPos.w );
         surf.normal = decodeNormal( restoredNormalEnc );
+        const int2 gradResolution = int2( int( globalUniform.renderWidth ), int( globalUniform.renderHeight ) );
+        if ( q2InGradBounds( pix, gradResolution.x, gradResolution.y ) )
+        {
+            const uint gradWord = framebufQ2GradSmplPos_Sampled.Load( int3( gradPix, 0 ) ).r;
+            if ( ( gradWord & ( 1u << 31 ) ) != 0u )
+            {
+                const int2 prevCheckerPix = clamp(
+                    int2( int( ( gradWord >> 6u ) & 0xFFFu ), int( ( gradWord >> 18u ) & 0xFFFu ) ),
+                    int2( 0, 0 ), gradResolution - int2( 1, 1 ) );
+                surf.normalGeom = texelFetchNormalGeometry_Prev( prevCheckerPix );
+            }
+        }
         surf.specularColor = getSpecularColor( surf.albedo, savedMr.x );
         surf.roughness = savedMr.y;
         surf.toViewerDir = -savedViewDir.xyz;
@@ -533,15 +547,6 @@ void main()
             const bool isGradient = q2GetIsGradient( pix );
             const uint cluster    = hitSurf.cluster;
 
-            const float regRoughness = max( hitSurf.roughness, surf.roughness );
-            const float alpha       = square( regRoughness );
-            const float phongExp    = q2RoughnessSquareToSpecPower( alpha );
-            const float phongScale  = min( 100.0, 1.0 / ( M_PI * max( alpha * alpha, 1e-4 ) ) );
-            const float phongWeight = clamp(
-                getLuminance( hitSurf.specularColor ) /
-                    ( getLuminance( hitSurf.specularColor ) + getLuminance( hitSurf.albedo ) ),
-                0.0, 0.9 );
-
             float3 directDiffuse = (float3)0.0;
             {
                 const float3 rng = float3(
@@ -559,7 +564,7 @@ void main()
                 {
                     float lightMass = 0.0;
                     q2SampleGridLights( gridCell, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
-                                        phongExp, phongScale, phongWeight, rng,
+                                        1.0, 1.0, 0.0, rng,
                                         lightIndex, lightSlot, lightPdf, lightMass );
                     sampledFromGrid = lightIndex != LIGHT_INDEX_NONE;
                 }
@@ -567,7 +572,7 @@ void main()
                 if ( !sampledFromGrid )
                 {
                     q2SampleClusterLights( cluster, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
-                                           phongExp, phongScale, phongWeight, isGradient, rng,
+                                           1.0, 1.0, 0.0, isGradient, rng,
                                            lightIndex, lightSlot, lightPdf );
                 }
 
@@ -719,7 +724,12 @@ void main()
         const uint currentSlot = globalUniform.frameId & 1u;
         const uint previousSlot = currentSlot ^ 1u;
         const float2 resolution = float2( globalUniform.renderWidth, globalUniform.renderHeight );
-        const float2 currentUV = ( float2( regularPix ) + 0.5 ) / resolution;
+        const float2 jitterDelta = float2(
+            globalUniform.jitterX - globalUniform.jitterPrevX,
+            globalUniform.jitterY - globalUniform.jitterPrevY );
+        const float2 currentUV = ( float2( regularPix ) + 0.5 + jitterDelta ) / resolution;
+        const bool isSplitSurface = framebufThroughput_Sampled.Load( int3( pix, 0 ) ).a > 0.5;
+        const int targetFieldOdd = isCheckerboardPixOdd( pix );
         const float2 motion = giMotionTexture.Load( int3( regularPix, 0 ) ).rg;
         float2 previousUV;
 
@@ -758,18 +768,30 @@ void main()
         {
             const int2 maxPixel = int2( int( globalUniform.renderWidth ) - 1,
                                         int( globalUniform.renderHeight ) - 1 );
-            const int2 historyPix = clamp( int2( floor( previousUV * resolution ) ),
-                                           int2( 0, 0 ), maxPixel );
-            const int2 historySurfPix = halfRes
-                ? int2( historyPix.x, clamp( ( historyPix.y & ~1 ) | int( previousSlot ), 0, maxPixel.y ) )
-                : historyPix;
+            int2 historyPix = clamp( int2( floor( previousUV * resolution ) ),
+                                     int2( 0, 0 ), maxPixel );
+            const int prevSurfY = halfRes
+                ? clamp( ( historyPix.y & ~1 ) | int( previousSlot ), 0, maxPixel.y )
+                : historyPix.y;
+            if ( isSplitSurface && isRegularPixOdd( int2( historyPix.x, prevSurfY ) ) != targetFieldOdd )
+            {
+                const float targetX = previousUV.x * resolution.x - 0.5;
+                const int dir = ( float( historyPix.x ) <= targetX ) ? 1 : -1;
+                int candX = historyPix.x + dir;
+                if ( candX < 0 || candX > maxPixel.x )
+                {
+                    candX = historyPix.x - dir;
+                }
+                historyPix.x = clamp( candX, 0, maxPixel.x );
+            }
+            const int2 historySurfPix = int2( historyPix.x, prevSurfY );
             const ShRestirGiReservoir history =
                 giReservoirs[previousSlot * stride + q2GiPixelIndex( historyPix )];
             historySurface =
                 fetchGbufferSurface_NoAlbedoViewDir_Prev( getCheckerboardPix( historySurfPix ) );
             historyValid = q2GiUsable( history ) &&
                            q2GiHistoryValid( history, surf.normalGeom ) &&
-                           q2GiSurfaceMatches( historySurface, surf );
+                           q2GiSurfaceMatches( historySurface, surf, isSplitSurface );
 
             if ( historyValid )
             {
@@ -796,10 +818,15 @@ void main()
                 const int2 offset = rotatedTap == 0u ? int2( 2, 0 ) :
                                     rotatedTap == 1u ? int2( -2, 0 ) :
                                     rotatedTap == 2u ? int2( 0, 2 ) : int2( 0, -2 );
-                const int2 tapPix = clamp( historyPix + offset, int2( 0, 0 ), maxPixel );
-                const int2 tapSurfPix = halfRes
-                    ? int2( tapPix.x, clamp( ( tapPix.y & ~1 ) | int( previousSlot ), 0, maxPixel.y ) )
-                    : tapPix;
+                int2 tapPix = clamp( historyPix + offset, int2( 0, 0 ), maxPixel );
+                const int tapSurfY = halfRes
+                    ? clamp( ( tapPix.y & ~1 ) | int( previousSlot ), 0, maxPixel.y )
+                    : tapPix.y;
+                if ( isSplitSurface && isRegularPixOdd( int2( tapPix.x, tapSurfY ) ) != targetFieldOdd )
+                {
+                    tapPix.x += ( tapPix.x > 0 ) ? -1 : 1;
+                }
+                const int2 tapSurfPix = int2( tapPix.x, tapSurfY );
                 const ShRestirGiReservoir tapReservoir =
                     giReservoirs[previousSlot * stride + q2GiPixelIndex( tapPix )];
 
@@ -811,7 +838,7 @@ void main()
                 const Surface tapSurface =
                     fetchGbufferSurface_NoAlbedoViewDir_Prev( getCheckerboardPix( tapSurfPix ) );
 
-                if ( !q2GiSurfaceMatches( tapSurface, surf ) )
+                if ( !q2GiSurfaceMatches( tapSurface, surf, isSplitSurface ) )
                 {
                     continue;
                 }
@@ -928,7 +955,10 @@ void main()
 
     {
         const float3 direct = texelFetchUnfilteredSpecular( pix );
-        const float3 demodIndir = min( demodulateSpecular( specular, surf.specularColor ), (float3)32768.0 );
+        const float3 rawDemodIndir = demodulateSpecular( specular, surf.specularColor );
+        const float3 demodIndir = ( globalUniform.antiFireflyEnabled != 0u )
+            ? q2RegularizeDemodulatedSpecular( rawDemodIndir, surf.roughness )
+            : min( max( rawDemodIndir, (float3)0.0 ), (float3)32768.0 );
         const float indirLum = getLuminance( demodIndir );
         const float4 prevViewDir = framebufViewDirection.Load( pix );
         if ( indirLum > 1e-5 && ( prevViewDir.w < 0.0 || getLuminance( direct ) < indirLum ) )

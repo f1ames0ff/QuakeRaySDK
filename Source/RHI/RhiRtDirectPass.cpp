@@ -127,7 +127,7 @@ struct FramebufferBinding
     bool isUAV;
 };
 
-constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 18;
+constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 19;
 constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_UNFILTERED_DIRECT,      true  }, //  14  framebufUnfilteredDirect
@@ -139,6 +139,7 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY,        false }, // 129  framebufNormalGeometry_Sampled
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS,     false }, // 131  framebufMetallicRoughness_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION,       false }, // 143  framebufSurfacePosition_Sampled
+    { FB_IMAGE_INDEX_THROUGHPUT,             false }, // 150  framebufThroughput_Sampled
     { FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS,       false }, // 239  framebufQ2GradSmplPos_Sampled
     { FB_IMAGE_INDEX_Q2_RNG_SEED,            false }, // 245  framebufQ2RngSeed_Sampled
     { FB_IMAGE_INDEX_Q2_CLUSTER,             false }, // 247  framebufQ2Cluster_Sampled
@@ -956,8 +957,8 @@ void RhiRtDirectPass::ReleaseLightTarget(Target &target)
         wrap = nullptr;
     }
 
-    std::memset(target.lightHandles, 0, sizeof(target.lightHandles));
-    std::memset(target.lightStagingHandles, 0, sizeof(target.lightStagingHandles));
+    std::fill_n(target.lightHandles, std::size(target.lightHandles), VkBuffer(VK_NULL_HANDLE));
+    std::fill_n(target.lightStagingHandles, std::size(target.lightStagingHandles), VkBuffer(VK_NULL_HANDLE));
     target.gridBuildSet = nullptr;
     std::fill_n(target.gridBuildHandles, std::size(target.gridBuildHandles), VkBuffer(VK_NULL_HANDLE));
 }

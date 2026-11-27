@@ -67,17 +67,56 @@
 // (the raw LF signal is too sparse for the per-sample HF approach).
 float2 q2GetLFGradient(int2 ipos, int width, int height, float inv_width, float inv_height)
 {
-    float4 motion = framebufMotion_Sampled.Load(int3(ipos, 0));
-    int2 ipos_flat = q2CheckerToFlat(ipos, width);
-    float2 pos_prev_flat = (float2(ipos_flat) + (float2)0.5) * float2(inv_width, inv_height) + motion.xy;
-    int2 pp_flat = int2(floor(pos_prev_flat * float2(width, height)));
-
-    if (pp_flat.x < 0 || pp_flat.x >= width || pp_flat.y < 0 || pp_flat.y >= height)
+    const float depth_curr = framebufQ2ViewDepth_Sampled.Load(int3(ipos, 0)).r;
+    if (abs(depth_curr) > globalUniform.rayLength)
     {
         return (float2)0;
     }
 
-    int2 pp = q2FlatToChecker(pp_flat, width);
+    float4 motion = framebufMotion_Sampled.Load(int3(ipos, 0));
+    const float2 jitter_delta = float2(
+        globalUniform.jitterX - globalUniform.jitterPrevX,
+        globalUniform.jitterY - globalUniform.jitterPrevY);
+    const bool is_checkerboarded_surface = framebufThroughput_Sampled.Load(int3(ipos, 0)).a > 0.5;
+
+    int2 pp;
+    if (!is_checkerboarded_surface)
+    {
+        int2 ipos_flat = q2CheckerToFlat(ipos, width);
+        float2 pos_prev_flat = (float2(ipos_flat) + (float2)0.5 + jitter_delta) * float2(inv_width, inv_height) + motion.xy;
+        int2 pp_flat = int2(floor(pos_prev_flat * float2(width, height)));
+
+        if (pp_flat.x < 0 || pp_flat.x >= width || pp_flat.y < 0 || pp_flat.y >= height)
+        {
+            return (float2)0;
+        }
+
+        pp = q2FlatToChecker(pp_flat, width);
+    }
+    else
+    {
+        int field_left = 0;
+        int field_right = width / 2;
+        if (ipos.x >= field_right)
+        {
+            field_left = field_right;
+            field_right = width;
+        }
+
+        float2 pos_prev = (float2(ipos) + (float2)0.5 + float2(0.5 * jitter_delta.x, jitter_delta.y)) + motion.xy * float2(width / 2, height);
+        pp = int2(floor(pos_prev));
+
+        if (pp.x < field_left || pp.x >= field_right || pp.y < 0 || pp.y >= height)
+        {
+            return (float2)0;
+        }
+    }
+
+    const float depth_prev = framebufQ2ViewDepth_Prev_Sampled.Load(int3(pp, 0)).r;
+    if (abs(depth_prev) > globalUniform.rayLength || (depth_curr * depth_prev) <= 0.0)
+    {
+        return (float2)0;
+    }
 
     float lum_curr = framebufQ2ColorLF_SH_Sampled.Load(int3(ipos, 0)).w;
     float lum_prev = framebufQ2HistColorLF_SH_Prev_Sampled.Load(int3(pp, 0)).w;
