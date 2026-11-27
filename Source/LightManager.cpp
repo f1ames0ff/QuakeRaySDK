@@ -657,6 +657,16 @@ namespace
         };
     }
 
+    float ComputeAreaLightGridPower(const float color[3], float rawArea, float rawMeanEmiss, float radius)
+    {
+        const float area = SafePositiveFloat(rawArea);
+        const float effectiveArea =
+            area > 0.0f ? area : std::max(static_cast<float>(kPi) * radius * radius, 1.0e-4f);
+        const float meanEmiss = SafePositiveFloat(rawMeanEmiss);
+        const float effectiveEmiss = meanEmiss > 0.0f ? meanEmiss : 1.0f;
+        return ComputeColorLuminance(color) * effectiveArea * effectiveEmiss;
+    }
+
     LightGridSource MakeTexturedAreaGridSource(const QrTexturedAreaLightUploadInfo &info)
     {
         const int numVerts = std::clamp(info.numVerts, 0, MAX_TEXTURED_AREA_LIGHT_VERTS);
@@ -691,9 +701,8 @@ namespace
             radius = std::max(radius, Utils::Length(d));
         }
 
-        const float area = std::max(SafePositiveFloat(info.area), 1.0f);
-        const float meanEmiss = std::max(SafePositiveFloat(info.meanEmiss), 1.0f);
-        const float power = ComputeColorLuminance(info.color.data) * area * meanEmiss;
+        const float power =
+            std::max(ComputeAreaLightGridPower(info.color.data, info.area, info.meanEmiss, radius), 1.0e-6f);
         return {
             info.uniqueID,
             { origin[0], origin[1], origin[2] },
@@ -706,10 +715,11 @@ namespace
     LightGridSource MakeDtalGridSource(const QrDtalGroupUploadInfo &info)
     {
         const float radius = SafePositiveFloat(info.boundsRadius);
-        const float fallbackPower = ComputeColorLuminance(info.color.data) *
-                                    std::max(SafePositiveFloat(info.area), 1.0f) *
-                                    std::max(SafePositiveFloat(info.meanEmiss), 1.0f);
-        const float power = info.estimatedPower > 0.0f ? info.estimatedPower : fallbackPower;
+        const float metricPower =
+            ComputeAreaLightGridPower(info.color.data, info.area, info.meanEmiss, radius);
+        const float power = metricPower > 0.0f
+                                ? metricPower
+                                : std::max(SafePositiveFloat(info.estimatedPower), 1.0e-6f);
         const float reach = (std::isfinite(info.reach) && info.reach > 0.0f)
                                 ? info.reach
                                 : EstimateNativeLightReach(power, radius);

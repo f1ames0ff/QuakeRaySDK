@@ -185,9 +185,10 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : SV
                 continue;
             }
 
-            const float scale = max(6.25e-4, source.radius * source.radius);
+            const float cellScale = halfCell * halfCell * 0.5;
+            const float scale = max(cellScale, max(6.25e-4, source.radius * source.radius));
             const float weight = source.power > 0.0 ? source.power : 1.0;
-            const float score = weight / max(dist2, scale);
+            const float score = weight / (dist2 + scale);
             if (!(score > 0.0) || isinf(score))
             {
                 continue;
@@ -296,6 +297,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : SV
 
     const uint cdfBudget = (heapCount > 0u && heapCount <= 16383u) ? (16383u - heapCount) : 0u;
     const float invFastMassSum = (fastMassSum > 1e-12) ? (1.0 / fastMassSum) : 0.0;
+    const float invHeapCount = (heapCount > 0u) ? (1.0 / float(heapCount)) : 0.0;
     float accumScore = 0.0;
     uint prevCdf = 0u;
 
@@ -305,7 +307,11 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID, uint3 groupThreadId : SV
         const float score = q2UnpackGridScore(packed);
         accumScore += score;
 
-        uint cdfVal = (i + 1u) + uint(clamp(accumScore * invFastMassSum, 0.0, 1.0) * float(cdfBudget) + 0.5);
+        const float scoreFrac = clamp(accumScore * invFastMassSum, 0.0, 1.0);
+        const float unifFrac = float(i + 1u) * invHeapCount;
+        const float mixFrac = 0.75 * scoreFrac + 0.25 * unifFrac;
+
+        uint cdfVal = (i + 1u) + uint(mixFrac * float(cdfBudget) + 0.5);
         const uint maxCdf = 16383u - (heapCount - 1u - i);
         cdfVal = clamp(cdfVal, prevCdf + 1u, maxCdf);
         if (i + 1u == heapCount)

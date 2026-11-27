@@ -210,6 +210,38 @@ void TestDeterminism()
           "two builds from the same inputs must produce the same tail reservoir");
 }
 
+void TestInCellWeakLightDoesNotDominateBrightRoomLight()
+{
+    qray::LightGrid grid;
+    const float     camera[3] = { 0.0f, 0.0f, 0.0f };
+
+    qray::LightGridSource weakInCell{};
+    weakInCell.uid = 10;
+    weakInCell.origin[0] = 1.0f;
+    weakInCell.origin[1] = 1.0f;
+    weakInCell.origin[2] = 1.0f;
+    weakInCell.reach = 4.0f;
+    weakInCell.radius = 0.025f;
+    weakInCell.power = 0.002f;
+
+    qray::LightGridSource brightRoomLight{};
+    brightRoomLight.uid = 20;
+    brightRoomLight.origin[0] = 1.0f;
+    brightRoomLight.origin[1] = 1.0f;
+    brightRoomLight.origin[2] = 4.5f;
+    brightRoomLight.reach = 20.0f;
+    brightRoomLight.radius = 0.25f;
+    brightRoomLight.power = 15.0f;
+
+    const qray::LightGridSource sources[2] = { weakInCell, brightRoomLight };
+    grid.Build(sources, 2u, camera);
+
+    const std::vector<uint64_t> list = ReadList(grid, CenterCell(0));
+    CHECK(list.size() == 2u, "both weak in-cell and bright room light must appear in center cell");
+    CHECK(list.size() >= 2u && list[0] == 20u && list[1] == 10u,
+          "bright room light must rank ahead of weak tiny in-cell light");
+}
+
 } // namespace
 
 int main()
@@ -219,6 +251,7 @@ int main()
     TestFastTailCapacity();
     TestNoOverlapWhenOutOfCascade();
     TestDeterminism();
+    TestInCellWeakLightDoesNotDominateBrightRoomLight();
 
     std::printf("%i checks, %i failures\n", g_checks, g_failures);
 
