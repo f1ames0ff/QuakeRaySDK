@@ -544,6 +544,41 @@ void TestUpdateSchedule()
     CHECK(cascade == 1u && local == 5, "frame 7 must wrap both schedules");
 }
 
+void TestCascadeFallbackCap()
+{
+    qray::LightVolume volume;
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    volume.SetCameraOrigin(origin);
+    // Leave cascades 0 and 1 empty/stale while populating cascade 2 (4 m cells).
+    FillCascadeMeta(volume, 2, 3.0f);
+
+    const float samplePos[3] = { 0.5f, 0.5f, 0.5f };
+    const float unoriented[3] = { 0.0f, 0.0f, 0.0f };
+    float rgb[3] = {};
+    CHECK(!volume.SampleIrradiance(samplePos, unoriented, rgb),
+          "cascade lookup must stop after cascade first+1 instead of leaking coarse cascades");
+}
+
+void TestTinyWeightSumRejection()
+{
+    qray::LightVolume volume;
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    volume.SetCameraOrigin(origin);
+
+    const int32_t cornerCell[3] = { 0, 0, 0 };
+    const uint32_t cornerIdx = volume.GetCascadeToroidalProbeIndex(0, cornerCell);
+    volume.Probe(cornerIdx).sh[0][0] = 50.0f;
+    qray::LightVolume::SetProbeMeta(
+        volume.Probe(cornerIdx), 1.0f, 0.0f, 0.0f, qray::LightVolume::PackCellTag(0, cornerCell));
+
+    // Only corner (0,0,0) has a valid tag; its trilinear weight is 0.02^3, below 0.05.
+    const float samplePos[3] = { 1.48f, 1.48f, 1.48f };
+    const float unoriented[3] = { 0.0f, 0.0f, 0.0f };
+    float rgb[3] = {};
+    CHECK(!volume.SampleIrradiance(samplePos, unoriented, rgb),
+          "weight sums at or below 0.05 must be rejected instead of amplified");
+}
+
 void TestProbeAccess()
 {
     qray::LightVolume volume;
@@ -579,6 +614,8 @@ int main()
     TestShDirectionalLobe();
     TestShZeroSamples();
     TestUpdateSchedule();
+    TestCascadeFallbackCap();
+    TestTinyWeightSumRejection();
     TestProbeAccess();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);

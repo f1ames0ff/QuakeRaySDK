@@ -289,8 +289,8 @@ float q2GiShiftJacobian(const float3 dstPos, const float3 srcPos, const ShRestir
 
     const float distToSample = sqrt(distSq);
     const float3 dirToSample = delta / distToSample;
-    const float cosSrc = abs(dot(sampleNormal, -src.direction.xyz));
-    const float cosDst = abs(dot(sampleNormal, -dirToSample));
+    const float cosSrc = dot(sampleNormal, -src.direction.xyz);
+    const float cosDst = dot(sampleNormal, -dirToSample);
 
     if (!(cosSrc > 1e-4) || !(cosDst > 1e-4))
     {

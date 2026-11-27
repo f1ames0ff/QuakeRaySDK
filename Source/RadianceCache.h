@@ -48,6 +48,7 @@ public:
     {
         uint32_t index;
         uint32_t key;
+        uint32_t key2;
         uint32_t lod;
     };
 
@@ -61,11 +62,12 @@ public:
     };
 
     static uint32_t Hash(uint32_t value);
+    static uint32_t Hash2(uint32_t value);
     static uint32_t QuantizeNormal(const float normal[3]);
 
     static Lookup MakeLookup(const float position[3], const float normal[3],
                              const float cameraPosition[3],
-                             float baseCellSize, float lodDistance);
+                             float baseCellSize, float lodDistance, uint32_t cluster = 0u);
     static Lookup MakeLookup(const float position[3], const float cameraPosition[3],
                              float baseCellSize, float lodDistance);
 

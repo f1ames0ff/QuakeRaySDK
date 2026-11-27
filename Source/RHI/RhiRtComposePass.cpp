@@ -413,10 +413,10 @@ constexpr ComposeBinding TEMPORAL_BINDINGS[TEMPORAL_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS,           false, false }, // 239  framebufQ2GradSmplPos_Sampled
 };
 
-// CmQ2AtrousLF: 4 storage images and 3 sampled images; the A4.5 pair fix reads the ping/pong LF
-// pair through its storage images, so the measured item count is 7 instead of the pre-fix 11. The
+// CmQ2AtrousLF: 4 storage images and 4 sampled images; the A4.5 pair fix reads the ping/pong LF
+// pair through its storage images, so the measured item count is 8 instead of the pre-fix 12. The
 // same 4-byte push constant carries the iteration, dispatched at 1/3 resolution.
-constexpr uint32_t ATROUS_LF_BINDING_COUNT = 7;
+constexpr uint32_t ATROUS_LF_BINDING_COUNT = 8;
 constexpr ComposeBinding ATROUS_LF_BINDINGS[ATROUS_LF_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H,     true, false }, // 101  framebufQ2AtrousPingLF_SH
@@ -425,6 +425,7 @@ constexpr ComposeBinding ATROUS_LF_BINDINGS[ATROUS_LF_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_ATROUS_PONG_L_F_C_O_C_G, true, false }, // 104  framebufQ2AtrousPongLF_COCG
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY,            false, false }, // 129  framebufNormalGeometry_Sampled
     { FB_IMAGE_INDEX_DEPTH_GRAD,                 false, false }, // 135  framebufDepthGrad_Sampled
+    { FB_IMAGE_INDEX_SURFACE_POSITION,           false, false }, // 143  framebufSurfacePosition_Sampled
     { FB_IMAGE_INDEX_Q2_VIEW_DEPTH,              false, false }, // 205  framebufQ2ViewDepth_Sampled
 };
 

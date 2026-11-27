@@ -59,7 +59,7 @@ ShPayload traceVolumeRay(const float3 origin, const float3 direction)
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
-    ray.TMin = 0.001 * globalUniform.sceneUnitsPerHostUnit;
+    ray.TMin = 0.0005 * globalUniform.sceneUnitsPerHostUnit;
     ray.TMax = globalUniform.rayLength;
 
     TraceRay(topLevelAS, RAY_FLAG_NONE, getIndirectIlluminationCullMask(0u),
@@ -98,17 +98,17 @@ void main()
         const uint salt = Q2_RNG_VOLUME_BASE + ray * Q2_RNG_VOLUME_STRIDE;
         const float2 u = rnd16_2(seed, salt);
         const float3 direction = q2SampleVolumeRayDirection(ray, rayCount, u);
-        const float3 rayOrigin = inv.probePosition + direction * (0.01 * globalUniform.sceneUnitsPerHostUnit);
+        const float3 rayOrigin = inv.probePosition;
 
         const ShPayload payload = traceVolumeRay(rayOrigin, direction);
         rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
-        const bool validHit = doesPayloadContainHitInfo(payload);
+        const uint hitKind = q2ClassifyPayloadHit(payload);
 
         if (globalUniform.radianceSplitParams.x != 0u)
         {
             ShLightVolumeHit record;
             record.payload = payload;
-            record.valid = validHit ? 1u : 0u;
+            record.valid = hitKind;
             record.pad0 = 0u;
             record.pad1 = 0u;
             record.pad2 = 0u;
@@ -117,7 +117,7 @@ void main()
         else
         {
             q2VolumeShadeAndAccumulateHit(
-                payload, inv, rayOrigin, direction, seed, salt + 1u, validHit, sh, accum);
+                payload, inv, rayOrigin, direction, seed, salt + 1u, hitKind, sh, accum);
         }
     }
 

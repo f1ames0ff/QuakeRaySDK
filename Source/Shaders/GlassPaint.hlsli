@@ -130,7 +130,9 @@ float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 ra
         }
     }
 
-    float3 ambient = getSkyAmbientMultiplied(surf.normal, SKY_DIFFUSE_BOUNCE_LOD);
+    float3 ambient = (surf.cluster == 0u || q2ClusterSeesSky(surf.cluster))
+        ? getSkyAmbientMultiplied(surf.normal, SKY_DIFFUSE_BOUNCE_LOD)
+        : (float3)0.0;
 
     if (globalUniform.transparencyFroxelParams.x != 0u)
     {

@@ -165,22 +165,22 @@ uint getAdditionalRayFlags()
 
 
 
-bool doesPayloadContainHitInfo(const ShPayload p)
+uint q2ClassifyPayloadHit(const ShPayload p)
 {
     if (p.instIdAndIndex == UINT32_MAX || p.geomAndPrimIndex == UINT32_MAX)
     {
-        return false;
+        return 0u; // True TLAS miss
     }
 
     int instanceId, instanceCustomIndex;
     unpackInstanceIdAndCustomIndex(p.instIdAndIndex, instanceId, instanceCustomIndex);
 
-    if ((instanceCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0)
-    {
-        return false;
-    }
+    return ((instanceCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0) ? 2u : 1u;
+}
 
-    return true;
+bool doesPayloadContainHitInfo(const ShPayload p)
+{
+    return q2ClassifyPayloadHit(p) == 1u;
 }
 
 void resetPayload(inout ShPayload g_payload)
@@ -263,7 +263,7 @@ ShPayload traceIndirectRay(uint surfInstCustomIndex, float3 surfPosition, float3
 
     TraceRay(
         topLevelAS,
-        getAdditionalRayFlags(),
+        RAY_FLAG_NONE,
         cullMask,
         0, 0,
         SBT_INDEX_MISS_DEFAULT,
@@ -439,7 +439,7 @@ float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool i
 
         TraceRay(
             topLevelAS,
-            RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | getAdditionalRayFlags(),
+            RAY_FLAG_SKIP_CLOSEST_HIT_SHADER | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
             cullMask,
             SBT_INDEX_HITGROUP_SHADOW_OFFSET, 0,
             SBT_INDEX_MISS_SHADOW,

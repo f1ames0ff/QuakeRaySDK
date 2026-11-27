@@ -399,6 +399,7 @@ private:
     void DispatchVolumeStage(nvrhi::ICommandList *pCommandList, const Target &target,
                              uint32_t frameIndex, const nvrhi::rt::ShaderTableHandle &table);
     void DispatchLightVolume(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
+    void DispatchVolumeAndFroxels(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
 
     // The ranged statistics fill of the frame: it is recorded on the set-6 wrap of the engine's
     // statistics buffer inside 'target' (the same wrap the binding set binds, which is what makes

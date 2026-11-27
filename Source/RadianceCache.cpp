@@ -40,7 +40,7 @@ uint32_t SelectPutSlot(const std::vector<RadianceCacheEntry> &entries, const Rad
         const uint32_t slot = (lookup.index + step) & (RadianceCache::kEntryCount - 1u);
         const RadianceCacheEntry &candidate = entries[slot];
 
-        if (candidate.frame != 0u && candidate.key == lookup.key)
+        if (candidate.frame != 0u && candidate.key == lookup.key && candidate.pad[1] == lookup.key2)
         {
             return slot;
         }
@@ -83,6 +83,16 @@ uint32_t RadianceCache::Hash(uint32_t value)
     return value;
 }
 
+uint32_t RadianceCache::Hash2(uint32_t value)
+{
+    value ^= value >> 16;
+    value *= 0x27d4eb2du;
+    value ^= value >> 15;
+    value *= 0x165667b1u;
+    value ^= value >> 16;
+    return value;
+}
+
 uint32_t RadianceCache::QuantizeNormal(const float normal[3])
 {
     const float lenSq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
@@ -102,7 +112,8 @@ uint32_t RadianceCache::QuantizeNormal(const float normal[3])
 
 RadianceCache::Lookup RadianceCache::MakeLookup(const float position[3], const float normal[3],
                                                 const float cameraPosition[3],
-                                                float baseCellSize, float lodDistance)
+                                                float baseCellSize, float lodDistance,
+                                                uint32_t cluster)
 {
     const float dx = position[0] - cameraPosition[0];
     const float dy = position[1] - cameraPosition[1];
@@ -118,12 +129,15 @@ RadianceCache::Lookup RadianceCache::MakeLookup(const float position[3], const f
     const int32_t z = int32_t(std::floor(position[2] / cell));
     const uint32_t normalCode = QuantizeNormal(normal);
 
-    const uint32_t key = Hash(normalCode +
-        Hash(lod + Hash(uint32_t(z) + Hash(uint32_t(y) + Hash(uint32_t(x))))));
+    const uint32_t key = Hash(cluster + Hash(normalCode +
+        Hash(lod + Hash(uint32_t(z) + Hash(uint32_t(y) + Hash(uint32_t(x)))))));
+    const uint32_t key2 = Hash2((cluster ^ 0x9e3779b9u) + Hash2(uint32_t(x) +
+        Hash2(uint32_t(y) + Hash2(uint32_t(z) + Hash2(lod + Hash2(normalCode))))));
 
     Lookup lookup;
     lookup.index = key & (kEntryCount - 1u);
     lookup.key = key;
+    lookup.key2 = key2;
     lookup.lod = lod;
     return lookup;
 }
@@ -153,7 +167,7 @@ bool RadianceCache::Get(const Lookup &lookup, uint32_t frame, uint32_t maxAge, f
         const uint32_t slot = (lookup.index + step) & (kEntryCount - 1u);
         const RadianceCacheEntry &entry = entries[slot];
 
-        if (entry.frame == 0u || entry.key != lookup.key)
+        if (entry.frame == 0u || entry.key != lookup.key || entry.pad[1] != lookup.key2)
         {
             continue;
         }
@@ -193,7 +207,7 @@ void RadianceCache::Put(const Lookup &lookup, uint32_t frame, const float radian
     uint32_t samples = 1u;
     float    value[3] = { radiance[0], radiance[1], radiance[2] };
 
-    if (entry.key == lookup.key && entry.frame != 0u && entry.pad[0] > 0u)
+    if (entry.key == lookup.key && entry.pad[1] == lookup.key2 && entry.frame != 0u && entry.pad[0] > 0u)
     {
         const uint32_t storedFrame = entry.frame - 1u;
         if (frame >= storedFrame && frame - storedFrame <= effectiveMaxAge)
@@ -223,8 +237,8 @@ void RadianceCache::Put(const Lookup &lookup, uint32_t frame, const float radian
     entry.radiance[2] = value[2];
     entry.key = lookup.key;
     entry.frame = frameTag;
-    std::memset(entry.pad, 0, sizeof(entry.pad));
     entry.pad[0] = samples;
+    entry.pad[1] = lookup.key2;
 }
 
 }

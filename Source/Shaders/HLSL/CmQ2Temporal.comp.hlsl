@@ -307,7 +307,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         // Virtual-point parallax reprojection for SPEC: reflect hit distance into virtual
         // reflected world point, blending back to surface motion for rough, curved, or
         // dynamically moving reflectors (disabled on sky and secondary refl/refr surfaces).
-        const bool validPrimarySurface = (depth_curr > 1e-4) && (dot(geo_normal_curr, geo_normal_curr) > 0.5);
+        const bool validPrimarySurface = (depth_curr > 1e-4) && (depth_curr <= globalUniform.rayLength) && (dot(geo_normal_curr, geo_normal_curr) > 0.5);
         const float3 surfPos = framebufSurfacePosition_Sampled.Load(int3(ipos, 0)).xyz;
         const float4 viewDirAndDist = framebufViewDirection_Sampled.Load(int3(ipos, 0));
         float hitDist = (viewDirAndDist.w >= 0.0) ? min(viewDirAndDist.w, Q2_MAX_VIEW_DIR_HIT_DIST) : -1.0;
@@ -439,6 +439,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 }
 
                 float depth_prev = framebufQ2ViewDepth_Prev_Sampled.Load(int3(p, 0)).r;
+                if (abs(depth_curr) > globalUniform.rayLength || abs(depth_prev) > globalUniform.rayLength ||
+                    (depth_curr * depth_prev) <= 0.0)
+                    continue;
+
                 float3  normal_prev = texelFetchNormal_Prev(p);
                 float3  geo_normal_prev = texelFetchNormalGeometry_Prev(p);
                 float3  surf_pos_prev = framebufSurfacePosition_Prev_Sampled.Load(int3(p, 0)).xyz;
@@ -460,10 +464,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 const float diff_plane_dist = validPrimarySurface
                     ? (abs(dot(surfPos - surf_pos_prev, geo_normal_curr)) / max(abs(depth_curr), 0.25))
                     : 1.0;
-                const bool depth_ok_diff = (dist_depth < 0.1) ||
-                    (validPrimarySurface && grazing_factor > 0.0 && diff_plane_dist < 0.025 && dist_depth < grazing_depth_tol);
+                const bool plane_ok = !validPrimarySurface || diff_plane_dist < 0.035;
+                const bool depth_ok_diff = plane_ok && ((dist_depth < 0.1) ||
+                    (validPrimarySurface && grazing_factor > 0.0 && dist_depth < grazing_depth_tol));
 
-                if(depth_ok_diff && dot_geo_normals > 0.5)
+                if(depth_ok_diff && dot_geo_normals > 0.80)
                 {
                     float w_diff = w[i] * max(dot_normals, 0);
 
@@ -675,7 +680,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
             // Adjust the history length, taking the antilag factors into account
             float hist_len_hf = min(temporal_moments_histlen_hf.b * pow(1.0 - antilag_alpha_hf, 10) + 1.0, 256.0);
-            float hist_len_lf = min(temporal_moments_histlen_hf.a * pow(1.0 - antilag_alpha_lf, 10) + 1.0, 256.0);
+            float hist_len_lf = min(temporal_moments_histlen_hf.a * pow(1.0 - antilag_alpha_lf, 10) + 1.0, 48.0);
 
             // Compute the blending weights based on history length, so that the filter
             // converges faster (first frame weight 1.0, second 1/2, third 1/3, ...).
@@ -827,32 +832,49 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
     const float lf_depth_tol = lerp(2.0, 3.5, lf_grazing);
 
     // Average the anchor pixel color with the relevant neighborhood
-    for(int yy = -1; yy <= 1; yy++)
+    if (abs(center_depth) <= globalUniform.rayLength)
     {
-        for(int xx = -1; xx <= 1; xx++)
+        const float3 center_pos = framebufSurfacePosition_Sampled.Load(int3(center_ipos, 0)).xyz;
+        for(int yy = -1; yy <= 1; yy++)
         {
-            if(yy == 0 && xx == 0)
-                continue;
-
-            const int2 p_ipos = center_ipos + int2(xx, yy);
-            if (p_ipos.x < lf_field_left || p_ipos.x >= lf_field_right || p_ipos.y < 0 || p_ipos.y >= height)
-                continue;
-
-            float3 p_normal = float3(unpackHalf2x16(s_normal_lum[center_shared_pos.y + FILTER_RADIUS + yy][center_shared_pos.x + FILTER_RADIUS + xx].x),
-                                     unpackHalf2x16(s_normal_lum[center_shared_pos.y + FILTER_RADIUS + yy][center_shared_pos.x + FILTER_RADIUS + xx].y).x);
-            float p_depth = s_depth[center_shared_pos.y + FILTER_RADIUS + yy][center_shared_pos.x + FILTER_RADIUS + xx];
-
-            float dist_depth = abs(p_depth - center_depth) * depth_width;
-            if(dist_depth < lf_depth_tol)
+            for(int xx = -1; xx <= 1; xx++)
             {
-                float w = pow(max(dot(p_normal, center_normal), 0), 8);
+                if(yy == 0 && xx == 0)
+                    continue;
 
-                Q2SH p_lf;
-                p_lf.shY = s_lf_shy[center_shared_pos.y + yy][center_shared_pos.x + xx];
-                p_lf.CoCg = s_lf_cocg[center_shared_pos.y + yy][center_shared_pos.x + xx];
+                const int2 p_ipos = center_ipos + int2(xx, yy);
+                if (p_ipos.x < lf_field_left || p_ipos.x >= lf_field_right || p_ipos.y < 0 || p_ipos.y >= height)
+                    continue;
 
-                q2AccumulateSH(sum_lf, p_lf, w);
-                sum_w += w;
+                float p_depth = s_depth[center_shared_pos.y + FILTER_RADIUS + yy][center_shared_pos.x + FILTER_RADIUS + xx];
+                if (abs(p_depth) > globalUniform.rayLength || (p_depth * center_depth) <= 0.0)
+                    continue;
+
+                float3 p_normal = float3(unpackHalf2x16(s_normal_lum[center_shared_pos.y + FILTER_RADIUS + yy][center_shared_pos.x + FILTER_RADIUS + xx].x),
+                                         unpackHalf2x16(s_normal_lum[center_shared_pos.y + FILTER_RADIUS + yy][center_shared_pos.x + FILTER_RADIUS + xx].y).x);
+                const float nd = dot(p_normal, center_normal);
+                if (nd < 0.80)
+                    continue;
+
+                float dist_depth = abs(p_depth - center_depth) * depth_width;
+                if(dist_depth < lf_depth_tol)
+                {
+                    const float3 p_pos = framebufSurfacePosition_Sampled.Load(int3(p_ipos, 0)).xyz;
+                    const float plane_dist =
+                        abs(dot(p_pos - center_pos, center_normal)) /
+                        max(min(abs(center_depth), abs(p_depth)), 0.25);
+                    if (plane_dist > 0.04)
+                        continue;
+
+                    float w = pow(nd, 8);
+
+                    Q2SH p_lf;
+                    p_lf.shY = s_lf_shy[center_shared_pos.y + yy][center_shared_pos.x + xx];
+                    p_lf.CoCg = s_lf_cocg[center_shared_pos.y + yy][center_shared_pos.x + xx];
+
+                    q2AccumulateSH(sum_lf, p_lf, w);
+                    sum_w += w;
+                }
             }
         }
     }

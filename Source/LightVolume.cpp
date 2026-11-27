@@ -478,7 +478,7 @@ bool SampleCascadeBox(const LightVolume &volume, uint32_t cascade, const ProbeQu
         }
     }
 
-    if (weightSum <= kEpsilon)
+    if (weightSum <= 0.05f)
     {
         return false;
     }
@@ -540,7 +540,7 @@ bool SampleLocalBox(const LightVolume &volume, uint32_t localVolume, uint32_t ba
         }
     }
 
-    if (weightSum <= kEpsilon)
+    if (weightSum <= 0.05f)
     {
         return false;
     }
@@ -573,7 +573,8 @@ bool LightVolume::SampleIrradiance(const float position[3], const float normal[3
         return false;
     }
 
-    for (uint32_t cascade = uint32_t(firstCascade); cascade < kCascades; cascade++)
+    const uint32_t maxCascade = std::min(uint32_t(firstCascade) + 2u, kCascades);
+    for (uint32_t cascade = uint32_t(firstCascade); cascade < maxCascade; cascade++)
     {
         if (SampleCascadeBox(*this, cascade, query, outRgb))
         {

@@ -536,9 +536,9 @@ ShHitInfo getHitInfoBounce(
 }
 
 #if defined(HITINFO_INL_INDIR)
-void getPayloadWorldPosAndNormalWithFacing(
+void getPayloadWorldPosAndNormalWithFacingCluster(
     const ShPayload pl, const float3 rayOrigin,
-    out float3 outPos, out float3 outNormalGeom, out bool outIsBackface)
+    out float3 outPos, out float3 outNormalGeom, out bool outIsBackface, out uint outCluster)
 {
     int instanceId, instCustomIndex;
     int geomIndex, primIndex;
@@ -554,12 +554,29 @@ void getPayloadWorldPosAndNormalWithFacing(
     const float3 baryCoords = float3(1.0f - inBaryCoords.x - inBaryCoords.y, inBaryCoords.x, inBaryCoords.y);
     outPos = mul(positions, baryCoords);
 
+    const bool isDynamic = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
+    const uint3 vertIndices = isDynamic
+        ? getVertIndicesDynamic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex)
+        : getVertIndicesStatic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex);
+
+    outCluster = inst.clusterOverride != 0u
+        ? inst.clusterOverride
+        : (isDynamic ? g_dynamicVertices[vertIndices[0]].cluster : g_staticVertices[vertIndices[0]].cluster);
+
+    float3 faceNormal = safeNormalize(
+        cross(getColumn(positions, 1) - getColumn(positions, 0),
+              getColumn(positions, 2) - getColumn(positions, 0)));
+    if ((inst.flags & GEOM_INST_FLAG_INVERTED_NORMALS) != 0u)
+    {
+        faceNormal *= -1.0;
+    }
+
+    const bool isDoubleSidedCutout =
+        (inst.flags & (GEOM_INST_FLAG_ALPHA_TRANSMISSION | GEOM_INST_FLAG_GLASS_CUTOUT)) != 0u;
+    outIsBackface = !isDoubleSidedCutout && (dot(faceNormal, outPos - rayOrigin) > 0.0);
+
     if ((inst.flags & GEOM_INST_FLAG_EXACT_NORMALS) == 0u)
     {
-        const bool isDynamic = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
-        const uint3 vertIndices = isDynamic
-            ? getVertIndicesDynamic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex)
-            : getVertIndicesStatic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex);
         const float3x3 model3 = (float3x3)inst.model;
         const float3 n0 = safeNormalize(transformNormalInverseTranspose(model3,
             isDynamic ? getDynamicVerticesNormals(vertIndices[0]) : getStaticVerticesNormals(vertIndices[0])));
@@ -568,21 +585,21 @@ void getPayloadWorldPosAndNormalWithFacing(
         const float3 n2 = safeNormalize(transformNormalInverseTranspose(model3,
             isDynamic ? getDynamicVerticesNormals(vertIndices[2]) : getStaticVerticesNormals(vertIndices[2])));
         const float3 unflippedN = safeNormalize(mul(transpose(float3x3(n0, n1, n2)), baryCoords));
-        outIsBackface = dot(unflippedN, outPos - rayOrigin) > 0.0;
-        outNormalGeom = unflippedN;
+        outNormalGeom = (dot(unflippedN, outPos - rayOrigin) > 0.0) ? -unflippedN : unflippedN;
     }
     else
     {
-        float3 unflippedN = safeNormalize(
-            cross(getColumn(positions, 1) - getColumn(positions, 0),
-                  getColumn(positions, 2) - getColumn(positions, 0)));
-        if ((inst.flags & GEOM_INST_FLAG_INVERTED_NORMALS) != 0u)
-        {
-            unflippedN *= -1.0;
-        }
-        outIsBackface = dot(unflippedN, outPos - rayOrigin) > 0.0;
-        outNormalGeom = outIsBackface ? -unflippedN : unflippedN;
+        outNormalGeom = outIsBackface ? -faceNormal : faceNormal;
     }
+}
+
+void getPayloadWorldPosAndNormalWithFacing(
+    const ShPayload pl, const float3 rayOrigin,
+    out float3 outPos, out float3 outNormalGeom, out bool outIsBackface)
+{
+    uint unusedCluster = 0u;
+    getPayloadWorldPosAndNormalWithFacingCluster(
+        pl, rayOrigin, outPos, outNormalGeom, outIsBackface, unusedCluster);
 }
 
 void getPayloadWorldPosAndNormal(const ShPayload pl, const float3 rayOrigin, out float3 outPos, out float3 outNormalGeom)
