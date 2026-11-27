@@ -315,6 +315,8 @@ public:
     // so Set 9 stays bound without wasting 48-99 MiB.
     bool ConfigureGiReservoirs(uint32_t width, uint32_t height, bool halfRes, bool enabled);
 
+    void InvalidateHistory();
+
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 float numBounceRays,

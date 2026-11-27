@@ -233,6 +233,7 @@
 === block set 6 binding 18
 
 [0] offset 0 array[4](array[3](float32)) stride 12
+[1] offset 48 v4(float32)
 === block set 6 binding 19
 
 [0] offset 0 v4(float32)

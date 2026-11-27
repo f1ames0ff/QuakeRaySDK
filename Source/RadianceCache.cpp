@@ -199,7 +199,18 @@ void RadianceCache::Put(const Lookup &lookup, uint32_t frame, const float radian
         if (frame >= storedFrame && frame - storedFrame <= effectiveMaxAge)
         {
             samples = std::min<uint32_t>(entry.pad[0] + 1u, kMaxSamples);
-            const float blend = 1.0f / float(samples);
+            float blend = 1.0f / float(samples);
+            if (entry.pad[0] >= 2u)
+            {
+                const float prevLum =
+                    0.2126f * entry.radiance[0] + 0.7152f * entry.radiance[1] + 0.0722f * entry.radiance[2];
+                const float sampleLum =
+                    0.2126f * radiance[0] + 0.7152f * radiance[1] + 0.0722f * radiance[2];
+                if (prevLum > 0.05f && sampleLum < prevLum * 0.5f)
+                {
+                    blend = std::max(blend, 0.25f);
+                }
+            }
             for (int i = 0; i < 3; i++)
             {
                 value[i] = entry.radiance[i] + (radiance[i] - entry.radiance[i]) * blend;

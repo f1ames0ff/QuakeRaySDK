@@ -950,6 +950,11 @@ bool RhiRtIndirectPass::PrepareMotionSet(Target &target, uint32_t frameIndex,
     return true;
 }
 
+void RhiRtIndirectPass::InvalidateHistory()
+{
+    giReservoirClearPending = true;
+}
+
 bool RhiRtIndirectPass::PrepareGiDispatchState(nvrhi::ICommandList *pCommandList, const Target &target,
                                                uint32_t width, uint32_t giRows)
 {

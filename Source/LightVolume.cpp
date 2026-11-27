@@ -31,9 +31,38 @@ namespace
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kEpsilon = 1e-4f;
 
+uint32_t HashMix32(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+uint32_t WrapCascadeSlot(int32_t worldCell)
+{
+    static_assert((LightVolume::kDim & (LightVolume::kDim - 1u)) == 0u, "kDim must be a power of two");
+    return uint32_t(worldCell) & (LightVolume::kDim - 1u);
+}
+
+int32_t UnwrapCascadeWorldCell(int32_t baseCell, uint32_t slot)
+{
+    const uint32_t baseSlot = WrapCascadeSlot(baseCell);
+    const uint32_t offset = (slot - baseSlot) & (LightVolume::kDim - 1u);
+    return baseCell + int32_t(offset);
+}
+
 float Clamp01(float value)
 {
     return std::max(0.0f, std::min(1.0f, value));
+}
+
+float SmoothStep01(float edge0, float edge1, float value)
+{
+    const float t = Clamp01((value - edge0) / (edge1 - edge0));
+    return t * t * (3.0f - 2.0f * t);
 }
 
 bool ContainsBox(const float position[3], const float center[3], float bounds)
@@ -76,6 +105,78 @@ void ComputeTrilinearBaseAndWeights(const float position[3], const float center[
     }
 }
 
+struct ProbeQuery
+{
+    float position[3];
+    float normal[3];
+    float normalLen;
+    bool useNormalWeight;
+};
+
+struct ProbeCorner
+{
+    uint32_t probeIndex;
+    uint32_t expectedTag;
+    float position[3];
+    float trilinearWeight;
+};
+
+ProbeQuery MakeProbeQuery(const float position[3], const float normal[3])
+{
+    ProbeQuery query = {};
+    std::memcpy(query.position, position, sizeof(query.position));
+    std::memcpy(query.normal, normal, sizeof(query.normal));
+    const float lenSq = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
+    query.normalLen = lenSq > 1e-6f ? std::sqrt(lenSq) : 0.0f;
+    query.useNormalWeight = query.normalLen > 0.0f;
+    return query;
+}
+
+float ComputeCornerWeight(const ProbeQuery &query, const LightVolumeProbe &probe,
+                          const ProbeCorner &corner, float cellSize)
+{
+    if (corner.trilinearWeight <= 0.0f || LightVolume::GetProbeCellTag(probe) != corner.expectedTag)
+    {
+        return 0.0f;
+    }
+
+    const float validity = probe.meta[0];
+    if (!(validity > 0.0f))
+    {
+        return 0.0f;
+    }
+
+    float weight = corner.trilinearWeight * std::min(validity, 1.0f);
+    const float dx = corner.position[0] - query.position[0];
+    const float dy = corner.position[1] - query.position[1];
+    const float dz = corner.position[2] - query.position[2];
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+    if (query.useNormalWeight && dist > kEpsilon)
+    {
+        const float dotN = (dx * query.normal[0] + dy * query.normal[1] + dz * query.normal[2]) /
+                           (dist * query.normalLen);
+        if (dotN <= 0.0f)
+        {
+            return 0.0f;
+        }
+        weight *= SmoothStep01(0.0f, 0.25f, dotN);
+    }
+
+    const float meanDist = probe.meta[1];
+    if (meanDist > 0.0f && dist > meanDist)
+    {
+        const float meanDistSq = probe.meta[2];
+        const float minVar = (cellSize * 0.05f) * (cellSize * 0.05f);
+        const float variance = std::max(std::fabs(meanDistSq - meanDist * meanDist), minVar);
+        const float diff = dist - meanDist;
+        const float chebyshev = variance / (variance + diff * diff);
+        weight *= chebyshev * chebyshev * chebyshev;
+    }
+
+    return weight;
+}
+
 } // namespace
 
 LightVolume::LightVolume()
@@ -94,15 +195,26 @@ void LightVolume::Reset()
 
 void LightVolume::SetCameraOrigin(const float origin[3])
 {
-    for (int axis = 0; axis < 3; axis++)
-    {
-        cameraOrigin[axis] = std::floor(origin[axis] / kSnap + 0.5f) * kSnap;
-    }
+    std::memcpy(cameraOrigin, origin, sizeof(cameraOrigin));
 }
 
 void LightVolume::GetCameraOrigin(float outOrigin[3]) const
 {
     std::memcpy(outOrigin, cameraOrigin, sizeof(cameraOrigin));
+}
+
+void LightVolume::GetCascadeBaseCell(uint32_t cascade, int32_t outBaseCell[3]) const
+{
+    assert(cascade < kCascades);
+
+    const float bounds = kBaseBounds * std::exp2(float(cascade));
+    const float cellSize = bounds / float(kDim);
+    const int32_t halfDim = int32_t(kDim / 2u);
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const int32_t centerCell = int32_t(std::floor(cameraOrigin[axis] / cellSize + 0.5f));
+        outBaseCell[axis] = centerCell - halfDim;
+    }
 }
 
 void LightVolume::GetCascade(uint32_t cascade, Cascade &outCascade) const
@@ -111,7 +223,13 @@ void LightVolume::GetCascade(uint32_t cascade, Cascade &outCascade) const
 
     outCascade.bounds = kBaseBounds * std::exp2(float(cascade));
     outCascade.cellSize = outCascade.bounds / float(kDim);
-    std::memcpy(outCascade.origin, cameraOrigin, sizeof(cameraOrigin));
+
+    int32_t baseCell[3] = {};
+    GetCascadeBaseCell(cascade, baseCell);
+    for (int axis = 0; axis < 3; axis++)
+    {
+        outCascade.origin[axis] = (float(baseCell[axis]) + float(kDim) * 0.5f) * outCascade.cellSize;
+    }
 }
 
 int32_t LightVolume::FindCascade(const float position[3]) const
@@ -170,6 +288,12 @@ uint32_t LightVolume::GetCascadeProbeIndex(uint32_t cascade, uint32_t x, uint32_
     return cascade * kProbesPerCascade + (z * kDim + y) * kDim + x;
 }
 
+uint32_t LightVolume::GetCascadeToroidalProbeIndex(uint32_t cascade, const int32_t worldCell[3]) const
+{
+    return GetCascadeProbeIndex(
+        cascade, WrapCascadeSlot(worldCell[0]), WrapCascadeSlot(worldCell[1]), WrapCascadeSlot(worldCell[2]));
+}
+
 uint32_t LightVolume::GetLocalProbeIndex(uint32_t localVolume, uint32_t x, uint32_t y, uint32_t z) const
 {
     assert(localVolume < kMaxLocalVolumes && x < kLocalDim && y < kLocalDim && z < kLocalDim);
@@ -184,10 +308,6 @@ bool LightVolume::GetProbePosition(uint32_t probeIndex, float outPosition[3], fl
         return false;
     }
 
-    float center[3] = {};
-    float bounds = 0.0f;
-    uint32_t coordinates[3] = {};
-
     if (probeIndex < kCascadeProbeCount)
     {
         const uint32_t cascade = probeIndex / kProbesPerCascade;
@@ -195,37 +315,64 @@ bool LightVolume::GetProbePosition(uint32_t probeIndex, float outPosition[3], fl
         Cascade description;
         GetCascade(cascade, description);
         outCellSize = description.cellSize;
-        bounds = description.bounds;
-        std::memcpy(center, description.origin, sizeof(center));
-        coordinates[0] = local % kDim;
-        coordinates[1] = (local / kDim) % kDim;
-        coordinates[2] = local / (kDim * kDim);
-    }
-    else
-    {
-        const uint32_t localIndex = (probeIndex - kCascadeProbeCount) / kProbesPerLocalVolume;
-        const uint32_t local = (probeIndex - kCascadeProbeCount) % kProbesPerLocalVolume;
-        if (localIndex >= kMaxLocalVolumes || !localVolumes[localIndex].enabled)
+
+        int32_t baseCell[3] = {};
+        GetCascadeBaseCell(cascade, baseCell);
+        const uint32_t slots[3] = {local % kDim, (local / kDim) % kDim, local / (kDim * kDim)};
+        for (int axis = 0; axis < 3; axis++)
         {
-            return false;
+            const int32_t worldCell = UnwrapCascadeWorldCell(baseCell[axis], slots[axis]);
+            outPosition[axis] = (float(worldCell) + 0.5f) * outCellSize;
         }
-
-        const LocalVolume &volume = localVolumes[localIndex];
-        outCellSize = volume.bounds / float(kLocalDim);
-        bounds = volume.bounds;
-        std::memcpy(center, volume.origin, sizeof(center));
-        coordinates[0] = local % kLocalDim;
-        coordinates[1] = (local / kLocalDim) % kLocalDim;
-        coordinates[2] = local / (kLocalDim * kLocalDim);
+        return true;
     }
 
+    const uint32_t localIndex = (probeIndex - kCascadeProbeCount) / kProbesPerLocalVolume;
+    const uint32_t local = (probeIndex - kCascadeProbeCount) % kProbesPerLocalVolume;
+    if (localIndex >= kMaxLocalVolumes || !localVolumes[localIndex].enabled)
+    {
+        return false;
+    }
+
+    const LocalVolume &volume = localVolumes[localIndex];
+    outCellSize = volume.bounds / float(kLocalDim);
+    const uint32_t coordinates[3] = {
+        local % kLocalDim,
+        (local / kLocalDim) % kLocalDim,
+        local / (kLocalDim * kLocalDim),
+    };
     for (int axis = 0; axis < 3; axis++)
     {
-        outPosition[axis] = center[axis] - bounds * 0.5f +
+        outPosition[axis] = volume.origin[axis] - volume.bounds * 0.5f +
             (float(coordinates[axis]) + 0.5f) * outCellSize;
     }
 
     return true;
+}
+
+uint32_t LightVolume::PackCellTag(uint32_t volumeId, const int32_t cellCoord[3])
+{
+    uint32_t hash = HashMix32(volumeId + 1u);
+    hash = HashMix32(hash ^ uint32_t(cellCoord[0]));
+    hash = HashMix32(hash ^ uint32_t(cellCoord[1]));
+    hash = HashMix32(hash ^ uint32_t(cellCoord[2]));
+    return (hash & 0x1FFFFFFFu) | 0x40000000u;
+}
+
+void LightVolume::SetProbeMeta(LightVolumeProbe &probe, float validity, float meanDist,
+                               float meanDistSq, uint32_t cellTag)
+{
+    probe.meta[0] = validity;
+    probe.meta[1] = meanDist;
+    probe.meta[2] = meanDistSq;
+    std::memcpy(&probe.meta[3], &cellTag, sizeof(cellTag));
+}
+
+uint32_t LightVolume::GetProbeCellTag(const LightVolumeProbe &probe)
+{
+    uint32_t cellTag = 0u;
+    std::memcpy(&cellTag, &probe.meta[3], sizeof(cellTag));
+    return cellTag;
 }
 
 bool LightVolume::GetCascadeLookup(const float position[3], uint32_t &outCascade,
@@ -240,10 +387,19 @@ bool LightVolume::GetCascadeLookup(const float position[3], uint32_t &outCascade
     Cascade description;
     GetCascade(uint32_t(cascade), description);
 
-    uint32_t base[3] = {};
-    ComputeTrilinearBaseAndWeights(position, description.origin, description.cellSize, kDim, base, outWeights);
+    uint32_t localBase[3] = {};
+    ComputeTrilinearBaseAndWeights(position, description.origin, description.cellSize, kDim, localBase, outWeights);
+
+    int32_t gridBase[3] = {};
+    GetCascadeBaseCell(uint32_t(cascade), gridBase);
+    const int32_t worldBase[3] = {
+        gridBase[0] + int32_t(localBase[0]),
+        gridBase[1] + int32_t(localBase[1]),
+        gridBase[2] + int32_t(localBase[2]),
+    };
+
     outCascade = uint32_t(cascade);
-    outBaseIndex = GetCascadeProbeIndex(uint32_t(cascade), base[0], base[1], base[2]);
+    outBaseIndex = GetCascadeToroidalProbeIndex(uint32_t(cascade), worldBase);
     return true;
 }
 
@@ -266,50 +422,166 @@ bool LightVolume::GetLocalLookup(const float position[3], uint32_t &outLocalVolu
     return true;
 }
 
-bool LightVolume::SampleIrradiance(const float position[3], const float normal[3], float outRgb[3]) const
+namespace
 {
-    outRgb[0] = outRgb[1] = outRgb[2] = 0.0f;
 
-    uint32_t baseIndex = 0;
-    uint32_t localVolume = 0;
-    uint32_t cascade = 0;
-    uint32_t dim = kDim;
+bool SampleCascadeBox(const LightVolume &volume, uint32_t cascade, const ProbeQuery &query, float outRgb[3])
+{
+    LightVolume::Cascade description;
+    volume.GetCascade(cascade, description);
+
+    uint32_t localBase[3] = {};
     float weights[2][2][2] = {};
+    ComputeTrilinearBaseAndWeights(
+        query.position, description.origin, description.cellSize, LightVolume::kDim, localBase, weights);
 
-    if (GetLocalLookup(position, localVolume, baseIndex, weights))
-    {
-        dim = kLocalDim;
-    }
-    else if (!GetCascadeLookup(position, cascade, baseIndex, weights))
-    {
-        return false;
-    }
+    int32_t gridBase[3] = {};
+    volume.GetCascadeBaseCell(cascade, gridBase);
 
+    float accum[3] = {};
+    float weightSum = 0.0f;
     for (uint32_t dz = 0; dz < 2; dz++)
     {
         for (uint32_t dy = 0; dy < 2; dy++)
         {
             for (uint32_t dx = 0; dx < 2; dx++)
             {
-                const float weight = weights[dz][dy][dx];
-                if (weight <= 0.0f)
+                const int32_t cellCoord[3] = {
+                    gridBase[0] + int32_t(localBase[0] + dx),
+                    gridBase[1] + int32_t(localBase[1] + dy),
+                    gridBase[2] + int32_t(localBase[2] + dz),
+                };
+                ProbeCorner corner = {};
+                corner.probeIndex = volume.GetCascadeToroidalProbeIndex(cascade, cellCoord);
+                corner.expectedTag = LightVolume::PackCellTag(cascade, cellCoord);
+                corner.trilinearWeight = weights[dz][dy][dx];
+                for (int axis = 0; axis < 3; axis++)
+                {
+                    corner.position[axis] = (float(cellCoord[axis]) + 0.5f) * description.cellSize;
+                }
+
+                const LightVolumeProbe &probe = volume.Probe(corner.probeIndex);
+                const float w = ComputeCornerWeight(query, probe, corner, description.cellSize);
+                if (w <= 0.0f)
                 {
                     continue;
                 }
 
-                const uint32_t probeIndex = baseIndex + dx + dim * dy + dim * dim * dz;
                 float irradiance[3] = {};
-                EvaluateIrradiance(probes[probeIndex].sh, normal, irradiance);
-
+                LightVolume::EvaluateIrradiance(probe.sh, query.normal, irradiance);
                 for (int channel = 0; channel < 3; channel++)
                 {
-                    outRgb[channel] += irradiance[channel] * weight;
+                    accum[channel] += irradiance[channel] * w;
                 }
+                weightSum += w;
             }
         }
     }
 
+    if (weightSum <= kEpsilon)
+    {
+        return false;
+    }
+    for (int channel = 0; channel < 3; channel++)
+    {
+        outRgb[channel] = accum[channel] / weightSum;
+    }
     return true;
+}
+
+bool SampleLocalBox(const LightVolume &volume, uint32_t localVolume, uint32_t baseIndex,
+                    const ProbeQuery &query, const float weights[2][2][2], float outRgb[3])
+{
+    const uint32_t volumeStart = LightVolume::kCascadeProbeCount + localVolume * LightVolume::kProbesPerLocalVolume;
+    const uint32_t localBaseFlat = baseIndex - volumeStart;
+    const uint32_t baseX = localBaseFlat % LightVolume::kLocalDim;
+    const uint32_t baseY = (localBaseFlat / LightVolume::kLocalDim) % LightVolume::kLocalDim;
+    const uint32_t baseZ = localBaseFlat / (LightVolume::kLocalDim * LightVolume::kLocalDim);
+
+    float accum[3] = {};
+    float weightSum = 0.0f;
+    for (uint32_t dz = 0; dz < 2; dz++)
+    {
+        for (uint32_t dy = 0; dy < 2; dy++)
+        {
+            for (uint32_t dx = 0; dx < 2; dx++)
+            {
+                const int32_t cellCoord[3] = {
+                    int32_t(baseX + dx),
+                    int32_t(baseY + dy),
+                    int32_t(baseZ + dz),
+                };
+                ProbeCorner corner = {};
+                corner.probeIndex = volume.GetLocalProbeIndex(localVolume, baseX + dx, baseY + dy, baseZ + dz);
+                corner.expectedTag = LightVolume::PackCellTag(LightVolume::kCascades + localVolume, cellCoord);
+                corner.trilinearWeight = weights[dz][dy][dx];
+
+                float cellSize = 0.0f;
+                if (!volume.GetProbePosition(corner.probeIndex, corner.position, cellSize))
+                {
+                    continue;
+                }
+
+                const LightVolumeProbe &probe = volume.Probe(corner.probeIndex);
+                const float w = ComputeCornerWeight(query, probe, corner, cellSize);
+                if (w <= 0.0f)
+                {
+                    continue;
+                }
+
+                float irradiance[3] = {};
+                LightVolume::EvaluateIrradiance(probe.sh, query.normal, irradiance);
+                for (int channel = 0; channel < 3; channel++)
+                {
+                    accum[channel] += irradiance[channel] * w;
+                }
+                weightSum += w;
+            }
+        }
+    }
+
+    if (weightSum <= kEpsilon)
+    {
+        return false;
+    }
+    for (int channel = 0; channel < 3; channel++)
+    {
+        outRgb[channel] = accum[channel] / weightSum;
+    }
+    return true;
+}
+
+} // namespace
+
+bool LightVolume::SampleIrradiance(const float position[3], const float normal[3], float outRgb[3]) const
+{
+    outRgb[0] = outRgb[1] = outRgb[2] = 0.0f;
+    const ProbeQuery query = MakeProbeQuery(position, normal);
+
+    uint32_t localVolume = 0;
+    uint32_t localBaseIndex = 0;
+    float localWeights[2][2][2] = {};
+    if (GetLocalLookup(position, localVolume, localBaseIndex, localWeights) &&
+        SampleLocalBox(*this, localVolume, localBaseIndex, query, localWeights, outRgb))
+    {
+        return true;
+    }
+
+    const int32_t firstCascade = FindCascade(position);
+    if (firstCascade < 0)
+    {
+        return false;
+    }
+
+    for (uint32_t cascade = uint32_t(firstCascade); cascade < kCascades; cascade++)
+    {
+        if (SampleCascadeBox(*this, cascade, query, outRgb))
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 void LightVolume::AccumulateRadiance(const float direction[3], const float rgb[3], float sh[4][3])

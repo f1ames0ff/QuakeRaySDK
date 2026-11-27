@@ -2060,6 +2060,7 @@ bool RhiRtDirectPass::ConfigureLightVolume(bool enabled, const float cameraPosit
     if (localChanged)
     {
         lightVolumeLocalCount = localCount;
+        lightVolumeClearPending = true;
 
         if (localVolumeParams != nullptr)
         {
@@ -2089,7 +2090,7 @@ bool RhiRtDirectPass::ConfigureLightVolume(bool enabled, const float cameraPosit
         const float dx = snapped[0] - lightVolumeOrigin[0];
         const float dy = snapped[1] - lightVolumeOrigin[1];
         const float dz = snapped[2] - lightVolumeOrigin[2];
-        if (!lightVolumeOriginInitialized || (dx * dx + dy * dy + dz * dz > 64.0f * 64.0f))
+        if (!lightVolumeOriginInitialized || (dx * dx + dy * dy + dz * dz > 128.0f * 128.0f))
         {
             lightVolumeClearPending = true;
         }
@@ -2099,6 +2100,17 @@ bool RhiRtDirectPass::ConfigureLightVolume(bool enabled, const float cameraPosit
 
     lightVolumeEnabled = true;
     return true;
+}
+
+void RhiRtDirectPass::InvalidateWorldCaches()
+{
+    restirReservoirClearPending = true;
+    lightVolumeClearPending = true;
+    lightVolumeHitsClearPending = true;
+    radianceCacheClearPending = true;
+    radianceCacheActiveTagsClearPending = true;
+    transparencyFroxelsClearPending = true;
+    lightVolumeOriginInitialized = false;
 }
 
 void RhiRtDirectPass::DispatchVolumeStage(nvrhi::ICommandList *pCommandList, const Target &target,

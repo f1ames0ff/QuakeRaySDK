@@ -103,6 +103,7 @@ void TestEntryLayout()
 {
     CHECK(sizeof(qray::RadianceCacheEntry) == 32u, "the cache entry stays at 32 bytes");
     CHECK(qray::RadianceCache::kEntryCount == 262144u, "the cache has 2^18 entries");
+    CHECK(qray::RadianceCache::kMaxSamples == 16u, "max sample window is capped at 16 for rapid decay");
     CHECK((qray::RadianceCache::kEntryCount & (qray::RadianceCache::kEntryCount - 1u)) == 0u,
           "the entry count is a power of two");
 }
@@ -388,6 +389,38 @@ void TestLinearProbing()
           "newer 3 keys plus 5th key must all remain live after eviction");
 }
 
+void TestFastDarkeningConvergence()
+{
+    qray::RadianceCache cache;
+    const float camera[3] = { 0.0f, 0.0f, 0.0f };
+    const float pos[3] = { 2.0f, 2.0f, 2.0f };
+    const qray::RadianceCache::Lookup lookup =
+        qray::RadianceCache::MakeLookup(pos, camera, 0.25f, 25.6f);
+
+    const float bright[3] = { 4.0f, 4.0f, 4.0f };
+    const float dark[3] = { 0.0f, 0.0f, 0.0f };
+
+    for (uint32_t i = 0u; i < qray::RadianceCache::kMaxSamples; i++)
+    {
+        cache.Put(lookup, i, bright);
+    }
+
+    float out[3] = {};
+    CHECK(cache.Get(lookup, 20u, 30u, out) && std::fabs(out[0] - 4.0f) < 1e-4f,
+          "steady bright cell converges to bright");
+
+    cache.Put(lookup, 21u, dark);
+    CHECK(cache.Get(lookup, 21u, 30u, out) && out[0] <= 3.01f,
+          "single darkening update must blend by at least 0.25 instead of 1/16");
+
+    for (uint32_t f = 22u; f < 26u; f++)
+    {
+        cache.Put(lookup, f, dark);
+    }
+    CHECK(cache.Get(lookup, 26u, 30u, out) && out[0] < 1.0f,
+          "five darkening updates must decay below 25 percent of peak luminance");
+}
+
 } // namespace
 
 int main()
@@ -403,6 +436,7 @@ int main()
     TestMetricCellScale();
     TestNormalSeparation();
     TestLinearProbing();
+    TestFastDarkeningConvergence();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

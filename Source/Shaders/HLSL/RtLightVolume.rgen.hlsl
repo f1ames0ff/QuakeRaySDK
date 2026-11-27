@@ -67,87 +67,17 @@ ShPayload traceVolumeRay(const float3 origin, const float3 direction)
     return payload;
 }
 
-Surface traceVolumeBounce(const float3 origin, const float3 direction)
-{
-    const ShPayload payload = traceVolumeRay(origin, direction);
-    rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
-
-    if (!doesPayloadContainHitInfo(payload))
-    {
-        Surface surface;
-        surface.isSky = true;
-        surface.geometryInstanceFlags = 0u;
-        return surface;
-    }
-
-    return hitInfoToSurface_Indirect(
-        getHitInfoBounce(payload, origin, 1.0, 0.0), direction);
-}
-
 [shader("raygeneration")]
 void main()
 {
     const uint invocation = DispatchRaysIndex().x;
-    const uint localVolumeCount = q2LightVolumeLocalCount();
-
-    uint probeIndex;
-    uint probeLocalIndex;
-    uint dim;
-    float bounds;
-    float3 origin;
-    uint seedSalt;
-
-    if (invocation < Q2_LIGHT_VOLUME_PROBES_PER_CASCADE)
+    ShLightVolumeInvocation inv;
+    if (!q2LightVolumeResolveInvocation(invocation, inv))
     {
-        const uint cascade = globalUniform.frameId % Q2_LIGHT_VOLUME_CASCADES;
-        dim = Q2_LIGHT_VOLUME_DIM;
-        bounds = q2LightVolumeBounds(cascade);
-        origin = q2LightVolumeOrigin();
-        probeLocalIndex = invocation;
-        probeIndex = cascade * Q2_LIGHT_VOLUME_PROBES_PER_CASCADE + invocation;
-        seedSalt = cascade;
-    }
-    else
-    {
-        // One local volume per frame, matching the report's interleaved schedule. The host
-        // clears the atlas when the local-volume list changes.
-        if (localVolumeCount == 0u)
-        {
-            return;
-        }
-
-        const uint localProbe = invocation - Q2_LIGHT_VOLUME_PROBES_PER_CASCADE;
-
-        if (localProbe >= Q2_LIGHT_VOLUME_PROBES_PER_LOCAL)
-        {
-            return;
-        }
-
-        const uint slot = globalUniform.frameId % localVolumeCount;
-        const float4 volume = globalUniform.lightVolumeLocalParams[slot];
-
-        if (!(volume.w > 0.0))
-        {
-            return;
-        }
-
-        dim = Q2_LIGHT_VOLUME_LOCAL_DIM;
-        bounds = volume.w;
-        origin = volume.xyz;
-        probeLocalIndex = localProbe;
-        probeIndex = Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT +
-            slot * Q2_LIGHT_VOLUME_PROBES_PER_LOCAL + localProbe;
-        seedSalt = Q2_LIGHT_VOLUME_CASCADES + slot;
+        return;
     }
 
-    const float cell = bounds / float(dim);
-    const uint x = probeLocalIndex % dim;
-    const uint y = (probeLocalIndex / dim) % dim;
-    const uint z = probeLocalIndex / (dim * dim);
-    const float3 probePosition = origin - bounds * 0.5 +
-        (float3(float(x), float(y), float(z)) + 0.5) * cell;
-
-    const uint seed = getRandomSeed(int2(int(probeLocalIndex), int(seedSalt)), globalUniform.frameId);
+    const uint seed = getRandomSeed(int2(int(inv.probeLocalIndex), int(inv.seedSalt)), globalUniform.frameId);
 
     float sh[4][3];
 
@@ -159,6 +89,7 @@ void main()
         }
     }
 
+    ShVolumeProbeAccum accum = (ShVolumeProbeAccum)0;
     const uint rayCount = clamp(uint(globalUniform.lightVolumeParams.z + 0.5),
                                 Q2_LIGHT_VOLUME_MIN_RAYS, Q2_LIGHT_VOLUME_MAX_RAYS);
 
@@ -167,16 +98,17 @@ void main()
         const uint salt = Q2_RNG_VOLUME_BASE + ray * Q2_RNG_VOLUME_STRIDE;
         const float2 u = rnd16_2(seed, salt);
         const float3 direction = q2SampleVolumeRayDirection(ray, rayCount, u);
-        const float3 rayOrigin = probePosition + direction * (0.01 * globalUniform.sceneUnitsPerHostUnit);
+        const float3 rayOrigin = inv.probePosition + direction * (0.01 * globalUniform.sceneUnitsPerHostUnit);
+
+        const ShPayload payload = traceVolumeRay(rayOrigin, direction);
+        rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
+        const bool validHit = doesPayloadContainHitInfo(payload);
 
         if (globalUniform.radianceSplitParams.x != 0u)
         {
-            const ShPayload payload = traceVolumeRay(rayOrigin, direction);
-            rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
-
             ShLightVolumeHit record;
             record.payload = payload;
-            record.valid = doesPayloadContainHitInfo(payload) ? 1u : 0u;
+            record.valid = validHit ? 1u : 0u;
             record.pad0 = 0u;
             record.pad1 = 0u;
             record.pad2 = 0u;
@@ -184,12 +116,8 @@ void main()
         }
         else
         {
-            const Surface hit = traceVolumeBounce(rayOrigin, direction);
-            const float3 radiance = hit.isSky
-                ? volumeSkyRadiance()
-                : volumeHitCachedRadiance(hit, seed, salt + 1u);
-
-            q2LightVolumeAccumulate(direction, radiance, sh);
+            q2VolumeShadeAndAccumulateHit(
+                payload, inv, rayOrigin, direction, seed, salt + 1u, validHit, sh, accum);
         }
     }
 
@@ -199,6 +127,5 @@ void main()
         return;
     }
 
-    q2LightVolumeNormalize(sh, rayCount);
-    q2StoreLightVolumeProbeEma(probeIndex, sh, 0.25);
+    q2FinalizeAndStoreVolumeProbe(inv, rayCount, sh, accum, 0.35);
 }
