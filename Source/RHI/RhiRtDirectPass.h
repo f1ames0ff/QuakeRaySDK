@@ -237,6 +237,8 @@ public:
 
     void ConfigureTransparencyFroxels(bool enabled, uint32_t probeCount);
 
+    void InvalidateWorldCaches();
+
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtPrimaryPass::Render of the same slot. 'frameId' is the engine counter
     // (`ShGlobalUniform::frameId`, i.e. sky.uniform->GetData()->frameId) and 'lightStatsMode' the

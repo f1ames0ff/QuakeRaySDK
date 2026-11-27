@@ -65,6 +65,23 @@ namespace
 const char *const VERTEX_SHADER_FILE_NAME = "RhiSkeleton.vert.spv";
 const char *const PIXEL_SHADER_FILE_NAME = "RhiPresent.frag.spv";
 
+void InvalidateTracedCachesIfNeeded(bool resetHistory, bool preprocessStatic,
+                                    RhiRtDirectPass *rtDirectPass, RhiRtIndirectPass *rtIndirectPass)
+{
+    if (!resetHistory && !preprocessStatic)
+    {
+        return;
+    }
+    if (rtDirectPass != nullptr)
+    {
+        rtDirectPass->InvalidateWorldCaches();
+    }
+    if (rtIndirectPass != nullptr)
+    {
+        rtIndirectPass->InvalidateHistory();
+    }
+}
+
 const ShGlobalUniform *PrepareTracedFrameUniform(const GlobalUniform *globalUniform,
                                                  RhiRtDirectPass *rtDirectPass,
                                                  RhiRtIndirectPass *rtIndirectPass,
@@ -1310,6 +1327,8 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         passVertexData.geometryInstances = vertexData.geometryInstances;
         passVertexData.dynamicVerticesPrev = vertexData.previousDynamicVertices;
         passVertexData.prevDynamicIndices = vertexData.previousDynamicIndices;
+
+        InvalidateTracedCachesIfNeeded(resetHistory, sky.preprocessStatic, rtDirectPass, rtIndirectPass);
 
         // The uniform bytes the traced raygens read; the passes below take their per-frame inputs
         // from the same CPU copy the write above uploaded.

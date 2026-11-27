@@ -134,7 +134,7 @@ float3 volumeHitRadiance(const Surface hit, const uint seed, const uint salt)
     float3 prevVolIrr;
     if (q2EvaluateLightVolumeIrradiance(hit.position, hit.normal, prevVolIrr))
     {
-        direct += prevVolIrr * (1.0 / M_PI) * 0.85;
+        direct += prevVolIrr * (1.0 / M_PI) * 0.50;
     }
 
     direct = clamp(direct, (float3)0.0, (float3)28.0);
@@ -155,7 +155,7 @@ float3 volumeHitCachedRadiance(const Surface hit, const uint seed, const uint sa
 {
     float3 cached;
 
-    if (((seed ^ salt) & 7u) != 0u &&
+    if (((seed ^ salt) & 3u) != 0u &&
         q2RadianceCacheGet(hit.position, hit.normalGeom, cached))
     {
         return cached;
@@ -164,6 +164,90 @@ float3 volumeHitCachedRadiance(const Surface hit, const uint seed, const uint sa
     const float3 radiance = volumeHitRadiance(hit, seed, salt);
     q2RadianceCachePut(hit.position, hit.normalGeom, radiance);
     return radiance;
+}
+
+struct ShVolumeProbeAccum
+{
+    uint  frontHits;
+    uint  backHits;
+    uint  skyMisses;
+    float distSum;
+    float distSqSum;
+};
+
+void q2VolumeShadeAndAccumulateHit(
+    const ShPayload payload,
+    const ShLightVolumeInvocation inv,
+    const float3 rayOrigin,
+    const float3 direction,
+    const uint seed,
+    const uint salt,
+    const bool validHit,
+    inout float sh[4][3],
+    inout ShVolumeProbeAccum accum)
+{
+    if (!validHit)
+    {
+        q2LightVolumeAccumulate(direction, volumeSkyRadiance(), sh);
+        const float skyDist = inv.cellSize * 4.0;
+        accum.skyMisses += 1u;
+        accum.distSum += skyDist;
+        accum.distSqSum += skyDist * skyDist;
+        return;
+    }
+
+    float3 hitPos;
+    float3 hitNormalGeom;
+    bool isBackface = false;
+    getPayloadWorldPosAndNormalWithFacing(payload, rayOrigin, hitPos, hitNormalGeom, isBackface);
+    if (isBackface)
+    {
+        accum.backHits += 1u;
+        return;
+    }
+
+    const float hitDist = max(length(hitPos - inv.probePosition), 1e-3);
+    accum.frontHits += 1u;
+    accum.distSum += hitDist;
+    accum.distSqSum += hitDist * hitDist;
+
+    float3 radiance;
+    bool usedCache = false;
+    if (((seed ^ salt) & 3u) != 0u)
+    {
+        usedCache = q2RadianceCacheGet(hitPos, hitNormalGeom, radiance);
+    }
+
+    if (!usedCache)
+    {
+        const Surface hit = hitInfoToSurface_Indirect(
+            getHitInfoBounce(payload, rayOrigin, 1.0, 0.0), direction);
+        radiance = volumeHitRadiance(hit, seed, salt);
+        q2RadianceCachePut(hit.position, hit.normalGeom, radiance);
+    }
+
+    q2LightVolumeAccumulate(direction, radiance, sh);
+}
+
+void q2FinalizeAndStoreVolumeProbe(
+    const ShLightVolumeInvocation inv,
+    const uint rayCount,
+    inout float sh[4][3],
+    const ShVolumeProbeAccum accum,
+    const float blendAlpha)
+{
+    const uint validRays = accum.frontHits + accum.skyMisses;
+    if (validRays == 0u || accum.backHits * 4u > rayCount)
+    {
+        q2StoreLightVolumeProbeEma(inv.probeIndex, sh, 0.0, 0.0, 0.0, inv.cellTag, blendAlpha);
+        return;
+    }
+
+    q2LightVolumeNormalize(sh, validRays);
+    const float validity = saturate(1.0 - float(accum.backHits) / float(max(rayCount, 1u)));
+    const float meanDist = accum.distSum / float(validRays);
+    const float meanDistSq = accum.distSqSum / float(validRays);
+    q2StoreLightVolumeProbeEma(inv.probeIndex, sh, validity, meanDist, meanDistSq, inv.cellTag, blendAlpha);
 }
 
 #endif

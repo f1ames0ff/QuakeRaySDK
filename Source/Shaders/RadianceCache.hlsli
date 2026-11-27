@@ -25,7 +25,7 @@
 
 #define Q2_RADIANCE_CACHE_SIZE 262144u
 #define Q2_RADIANCE_CACHE_MAX_AGE 600u
-#define Q2_RADIANCE_CACHE_MAX_SAMPLES 64u
+#define Q2_RADIANCE_CACHE_MAX_SAMPLES 16u
 #define Q2_RADIANCE_CACHE_PROBE_STEPS 4u
 
 struct RadianceCacheEntry
@@ -189,7 +189,7 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const float3
     rayStatsAdd(RAY_STATS_CATEGORY_CACHE_ACTIVE, 1);
 
     // Multi-frame reuse: a revisited cell accumulates its radiance with an exponential moving
-    // average capped at 64 samples, instead of overwriting the previous value. pad.x is the count.
+    // average capped at 16 samples, instead of overwriting the previous value. pad.x is the count.
     const RadianceCacheEntry previous = radianceCache[chosenSlot];
     uint  samples = 1u;
     float3 value = cleanRad;
@@ -203,6 +203,7 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const float3
         {
             samples = min(previous.pad.x + 1u, Q2_RADIANCE_CACHE_MAX_SAMPLES);
             float3 clampedSample = cleanRad;
+            float blend = 1.0 / float(samples);
             if (previous.pad.x >= 2u)
             {
                 const float prevLum = getLuminance(previous.radiance.xyz);
@@ -212,8 +213,12 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const float3
                 {
                     clampedSample *= maxAllowed / sampleLum;
                 }
+                if (prevLum > 0.05 && sampleLum < prevLum * 0.5)
+                {
+                    blend = max(blend, 0.25);
+                }
             }
-            value = lerp(previous.radiance.xyz, clampedSample, 1.0 / float(samples));
+            value = lerp(previous.radiance.xyz, clampedSample, blend);
         }
     }
 

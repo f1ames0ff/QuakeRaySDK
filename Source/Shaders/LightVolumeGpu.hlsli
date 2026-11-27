@@ -32,16 +32,43 @@
 #define Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT (Q2_LIGHT_VOLUME_CASCADES * Q2_LIGHT_VOLUME_PROBES_PER_CASCADE)
 #define Q2_LIGHT_VOLUME_MAX_LOCAL 8u
 // The renderer scene is metric (the camera uniform is in meters, e.g. camera.x 12 for
-// Quake x 480). The report's 1280 u / 640 u snap are Quake units: 1280 * 0.025 and
-// 640 * 0.025. Keeping the Quake values made the probe cube 1280 m wide, so every
-// cascade probe sat outside the ~50 m map and the volume saw only sky.
-#define Q2_LIGHT_VOLUME_BASE_BOUNDS 32.0
-#define Q2_LIGHT_VOLUME_SNAP 16.0
+// Quake x 480). Cascade 0 spans 16 m at 1 m probe spacing and each cascade scrolls on a
+// world-aligned toroidal integer lattice so moving cameras never invalidate stationary interior probes.
+#define Q2_LIGHT_VOLUME_BASE_BOUNDS 16.0
+#define Q2_LIGHT_VOLUME_SNAP 1.0
 #define Q2_LIGHT_VOLUME_PI 3.14159265358979323846
 
 struct ShLightVolumeProbe
 {
-    float sh[4][3];
+    float  sh[4][3];
+    // x: validity [0,1], y: mean frontface hit distance (m),
+    // z: mean squared frontface hit distance (m^2), w: bit-cast uint packed world cell tag.
+    float4 meta;
+};
+
+struct ShLightVolumeInvocation
+{
+    uint   probeIndex;
+    uint   probeLocalIndex;
+    uint   seedSalt;
+    uint   cellTag;
+    float  cellSize;
+    float3 probePosition;
+};
+
+struct ShLightVolumeBoxQuery
+{
+    float3 position;
+    float3 normal;
+    bool   useNormalWeight;
+};
+
+struct ShLightVolumeCorner
+{
+    uint   probeIndex;
+    uint   expectedTag;
+    float3 position;
+    float  trilinearWeight;
 };
 
 #define Q2_LIGHT_VOLUME_MAX_RAYS 64u
@@ -65,9 +92,35 @@ RWStructuredBuffer<ShLightVolumeProbe> lightVolumeProbes;
 RWStructuredBuffer<ShLightVolumeHit> lightVolumeHits;
 #endif
 
-float3 q2LightVolumeOrigin()
+uint q2LightVolumeHashMix32(uint x)
 {
-    return floor(globalUniform.cameraPosition.xyz / Q2_LIGHT_VOLUME_SNAP + 0.5) * Q2_LIGHT_VOLUME_SNAP;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+uint q2LightVolumeWrapSlot(const int worldCell)
+{
+    return uint(worldCell) & (Q2_LIGHT_VOLUME_DIM - 1u);
+}
+
+int q2LightVolumeUnwrapWorldCell(const int baseCell, const uint slot)
+{
+    const uint baseSlot = q2LightVolumeWrapSlot(baseCell);
+    const uint offset = (slot - baseSlot) & (Q2_LIGHT_VOLUME_DIM - 1u);
+    return baseCell + int(offset);
+}
+
+uint q2LightVolumePackCellTag(const uint volumeId, const int3 cellCoord)
+{
+    uint hash = q2LightVolumeHashMix32(volumeId + 1u);
+    hash = q2LightVolumeHashMix32(hash ^ uint(cellCoord.x));
+    hash = q2LightVolumeHashMix32(hash ^ uint(cellCoord.y));
+    hash = q2LightVolumeHashMix32(hash ^ uint(cellCoord.z));
+    return (hash & 0x1FFFFFFFu) | 0x40000000u;
 }
 
 float q2LightVolumeBounds(const uint cascade)
@@ -75,17 +128,49 @@ float q2LightVolumeBounds(const uint cascade)
     return Q2_LIGHT_VOLUME_BASE_BOUNDS * exp2(float(cascade));
 }
 
+float q2LightVolumeCascadeCellSize(const uint cascade)
+{
+    return q2LightVolumeBounds(cascade) / float(Q2_LIGHT_VOLUME_DIM);
+}
+
+int3 q2LightVolumeCascadeBaseCell(const uint cascade)
+{
+    const float cellSize = q2LightVolumeCascadeCellSize(cascade);
+    const int halfDim = int(Q2_LIGHT_VOLUME_DIM / 2u);
+    return int3(floor(globalUniform.cameraPosition.xyz / cellSize + 0.5)) - halfDim;
+}
+
+float3 q2LightVolumeCascadeOrigin(const uint cascade)
+{
+    const float cellSize = q2LightVolumeCascadeCellSize(cascade);
+    const int3 baseCell = q2LightVolumeCascadeBaseCell(cascade);
+    return (float3(baseCell) + float(Q2_LIGHT_VOLUME_DIM) * 0.5) * cellSize;
+}
+
+float3 q2LightVolumeOrigin()
+{
+    return q2LightVolumeCascadeOrigin(0u);
+}
+
+uint q2LightVolumeCascadeToroidalIndex(const uint cascade, const int3 worldCell)
+{
+    const uint x = q2LightVolumeWrapSlot(worldCell.x);
+    const uint y = q2LightVolumeWrapSlot(worldCell.y);
+    const uint z = q2LightVolumeWrapSlot(worldCell.z);
+    return cascade * Q2_LIGHT_VOLUME_PROBES_PER_CASCADE +
+           (z * Q2_LIGHT_VOLUME_DIM + y) * Q2_LIGHT_VOLUME_DIM + x;
+}
+
 // Finest cascade containing the point, or -1 outside all of them.
 int q2LightVolumeFindCascade(const float3 position)
 {
-    const float3 origin = q2LightVolumeOrigin();
-
     for (uint cascade = 0u; cascade < Q2_LIGHT_VOLUME_CASCADES; cascade++)
     {
         const float half = q2LightVolumeBounds(cascade) * 0.5;
+        const float3 origin = q2LightVolumeCascadeOrigin(cascade);
         const float3 delta = abs(position - origin);
 
-        if (delta.x <= half && delta.y <= half && delta.z <= half)
+        if (delta.x <= half + 1e-4 && delta.y <= half + 1e-4 && delta.z <= half + 1e-4)
         {
             return int(cascade);
         }
@@ -175,7 +260,213 @@ int q2LightVolumeFindLocal(const float3 position)
     return best;
 }
 
-bool q2InterpolateLightVolumeSh(const float3 position, out float outIntegrated[4][3])
+bool q2LightVolumeResolveInvocation(const uint invocation, out ShLightVolumeInvocation outInv)
+{
+    outInv = (ShLightVolumeInvocation)0;
+
+    if (invocation < Q2_LIGHT_VOLUME_PROBES_PER_CASCADE)
+    {
+        const uint cascade = globalUniform.frameId % Q2_LIGHT_VOLUME_CASCADES;
+        const uint slotX = invocation % Q2_LIGHT_VOLUME_DIM;
+        const uint slotY = (invocation / Q2_LIGHT_VOLUME_DIM) % Q2_LIGHT_VOLUME_DIM;
+        const uint slotZ = invocation / (Q2_LIGHT_VOLUME_DIM * Q2_LIGHT_VOLUME_DIM);
+        const int3 baseCell = q2LightVolumeCascadeBaseCell(cascade);
+        const int3 worldCell = int3(
+            q2LightVolumeUnwrapWorldCell(baseCell.x, slotX),
+            q2LightVolumeUnwrapWorldCell(baseCell.y, slotY),
+            q2LightVolumeUnwrapWorldCell(baseCell.z, slotZ));
+
+        outInv.probeIndex = cascade * Q2_LIGHT_VOLUME_PROBES_PER_CASCADE + invocation;
+        outInv.probeLocalIndex = invocation;
+        outInv.seedSalt = cascade;
+        outInv.cellTag = q2LightVolumePackCellTag(cascade, worldCell);
+        outInv.cellSize = q2LightVolumeCascadeCellSize(cascade);
+        outInv.probePosition = (float3(worldCell) + 0.5) * outInv.cellSize;
+        return true;
+    }
+
+    const uint localVolumeCount = q2LightVolumeLocalCount();
+    if (localVolumeCount == 0u)
+    {
+        return false;
+    }
+
+    const uint localProbe = invocation - Q2_LIGHT_VOLUME_PROBES_PER_CASCADE;
+    if (localProbe >= Q2_LIGHT_VOLUME_PROBES_PER_LOCAL)
+    {
+        return false;
+    }
+
+    const uint slot = globalUniform.frameId % localVolumeCount;
+    const float4 volume = globalUniform.lightVolumeLocalParams[slot];
+    if (!(volume.w > 0.0))
+    {
+        return false;
+    }
+
+    const uint x = localProbe % Q2_LIGHT_VOLUME_LOCAL_DIM;
+    const uint y = (localProbe / Q2_LIGHT_VOLUME_LOCAL_DIM) % Q2_LIGHT_VOLUME_LOCAL_DIM;
+    const uint z = localProbe / (Q2_LIGHT_VOLUME_LOCAL_DIM * Q2_LIGHT_VOLUME_LOCAL_DIM);
+
+    outInv.probeIndex = Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT +
+        slot * Q2_LIGHT_VOLUME_PROBES_PER_LOCAL + localProbe;
+    outInv.probeLocalIndex = localProbe;
+    outInv.seedSalt = Q2_LIGHT_VOLUME_CASCADES + slot;
+    outInv.cellTag = q2LightVolumePackCellTag(
+        Q2_LIGHT_VOLUME_CASCADES + slot, int3(int(x), int(y), int(z)));
+    outInv.cellSize = volume.w / float(Q2_LIGHT_VOLUME_LOCAL_DIM);
+    outInv.probePosition = volume.xyz - volume.w * 0.5 +
+        (float3(float(x), float(y), float(z)) + 0.5) * outInv.cellSize;
+    return true;
+}
+
+float q2LightVolumeComputeCornerWeight(
+    const ShLightVolumeBoxQuery query,
+    const ShLightVolumeProbe probe,
+    const ShLightVolumeCorner corner,
+    const float cellSize)
+{
+    if (corner.trilinearWeight <= 0.0 || asuint(probe.meta.w) != corner.expectedTag)
+    {
+        return 0.0;
+    }
+
+    const float validity = probe.meta.x;
+    if (!isfinite(validity) || !(validity > 0.0))
+    {
+        return 0.0;
+    }
+
+    float weight = corner.trilinearWeight * min(validity, 1.0);
+    const float3 delta = corner.position - query.position;
+    const float dist = length(delta);
+
+    if (query.useNormalWeight && dist > 1e-4)
+    {
+        const float dotN = dot(delta / dist, query.normal);
+        if (dotN <= 0.0)
+        {
+            return 0.0;
+        }
+        weight *= smoothstep(0.0, 0.25, dotN);
+    }
+
+    const float meanDist = probe.meta.y;
+    if (isfinite(meanDist) && meanDist > 0.0 && dist > meanDist)
+    {
+        const float meanDistSq = isfinite(probe.meta.z) ? probe.meta.z : (meanDist * meanDist);
+        const float minVar = (cellSize * 0.05) * (cellSize * 0.05);
+        const float variance = max(abs(meanDistSq - meanDist * meanDist), minVar);
+        const float diff = dist - meanDist;
+        const float chebyshev = variance / (variance + diff * diff);
+        weight *= chebyshev * chebyshev * chebyshev;
+    }
+
+    return weight;
+}
+
+bool q2AccumulateLightVolumeBox(
+    const bool isCascade,
+    const uint volumeIndex,
+    const float3 boxOrigin,
+    const float bounds,
+    const ShLightVolumeBoxQuery query,
+    out float outIntegrated[4][3])
+{
+    for (uint band = 0u; band < 4u; band++)
+    {
+        for (uint channel = 0u; channel < 3u; channel++)
+        {
+            outIntegrated[band][channel] = 0.0;
+        }
+    }
+
+    const uint dim = isCascade ? Q2_LIGHT_VOLUME_DIM : Q2_LIGHT_VOLUME_LOCAL_DIM;
+    const float cellSize = bounds / float(dim);
+    const float3 index = (query.position - boxOrigin) / cellSize + float(dim) * 0.5;
+
+    int3 base;
+    float3 frac;
+    for (uint axis = 0u; axis < 3u; axis++)
+    {
+        const float baseValue = floor(index[axis] - 0.5);
+        base[axis] = clamp(int(baseValue), 0, int(dim) - 2);
+        frac[axis] = clamp(index[axis] - 0.5 - float(base[axis]), 0.0, 1.0);
+    }
+
+    const int3 gridBase = isCascade ? q2LightVolumeCascadeBaseCell(volumeIndex) : int3(0, 0, 0);
+    const uint volumeTagId = isCascade ? volumeIndex : (Q2_LIGHT_VOLUME_CASCADES + volumeIndex);
+    const uint localVolumeStart = Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT +
+        volumeIndex * Q2_LIGHT_VOLUME_PROBES_PER_LOCAL;
+
+    float weightSum = 0.0;
+    for (uint dz = 0u; dz < 2u; dz++)
+    {
+        const float wz = dz != 0u ? frac.z : (1.0 - frac.z);
+        for (uint dy = 0u; dy < 2u; dy++)
+        {
+            const float wy = dy != 0u ? frac.y : (1.0 - frac.y);
+            for (uint dx = 0u; dx < 2u; dx++)
+            {
+                const float wx = dx != 0u ? frac.x : (1.0 - frac.x);
+                const int3 cellCoord = gridBase + base + int3(int(dx), int(dy), int(dz));
+
+                ShLightVolumeCorner corner;
+                corner.trilinearWeight = wx * wy * wz;
+                corner.expectedTag = q2LightVolumePackCellTag(volumeTagId, cellCoord);
+                if (isCascade)
+                {
+                    corner.probeIndex = q2LightVolumeCascadeToroidalIndex(volumeIndex, cellCoord);
+                    corner.position = (float3(cellCoord) + 0.5) * cellSize;
+                }
+                else
+                {
+                    corner.probeIndex = localVolumeStart +
+                        uint((cellCoord.z * int(dim) + cellCoord.y) * int(dim) + cellCoord.x);
+                    corner.position = boxOrigin - bounds * 0.5 + (float3(cellCoord) + 0.5) * cellSize;
+                }
+
+                const ShLightVolumeProbe probe = lightVolumeProbes[corner.probeIndex];
+                const float w = q2LightVolumeComputeCornerWeight(query, probe, corner, cellSize);
+                if (w <= 0.0)
+                {
+                    continue;
+                }
+
+                for (uint band = 0u; band < 4u; band++)
+                {
+                    for (uint channel = 0u; channel < 3u; channel++)
+                    {
+                        outIntegrated[band][channel] += probe.sh[band][channel] * w;
+                    }
+                }
+                weightSum += w;
+            }
+        }
+    }
+
+    if (!(weightSum > 1e-4))
+    {
+        return false;
+    }
+
+    const float invWeight = 1.0 / weightSum;
+    for (uint band = 0u; band < 4u; band++)
+    {
+        for (uint channel = 0u; channel < 3u; channel++)
+        {
+            outIntegrated[band][channel] *= invWeight;
+        }
+    }
+
+    return true;
+}
+
+bool q2InterpolateLightVolumeShOriented(
+    const float3 position,
+    const float3 normal,
+    const bool useNormalWeight,
+    out float outIntegrated[4][3])
 {
     for (uint band = 0u; band < 4u; band++)
     {
@@ -190,77 +481,49 @@ bool q2InterpolateLightVolumeSh(const float3 position, out float outIntegrated[4
         return false;
     }
 
-    uint dim;
-    float bounds;
-    float3 origin;
-    uint baseProbe;
+    const float lenSq = dot(normal, normal);
+    ShLightVolumeBoxQuery query;
+    query.position = position;
+    query.normal = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+    query.useNormalWeight = useNormalWeight && isfinite(lenSq) && lenSq > 1e-12;
 
     const int local = q2LightVolumeFindLocal(position);
-
     if (local >= 0)
     {
         const float4 volume = globalUniform.lightVolumeLocalParams[uint(local)];
-        dim = Q2_LIGHT_VOLUME_LOCAL_DIM;
-        bounds = volume.w;
-        origin = volume.xyz;
-        baseProbe = Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT +
-            uint(local) * Q2_LIGHT_VOLUME_PROBES_PER_LOCAL;
-    }
-    else
-    {
-        const int cascade = q2LightVolumeFindCascade(position);
-
-        if (cascade < 0)
+        if (q2AccumulateLightVolumeBox(false, uint(local), volume.xyz, volume.w, query, outIntegrated))
         {
-            return false;
+            return true;
         }
-
-        dim = Q2_LIGHT_VOLUME_DIM;
-        bounds = q2LightVolumeBounds(uint(cascade));
-        origin = q2LightVolumeOrigin();
-        baseProbe = uint(cascade) * Q2_LIGHT_VOLUME_PROBES_PER_CASCADE;
     }
 
-    const float cell = bounds / float(dim);
-    const float3 index = (position - origin) / cell + float(dim) * 0.5;
-
-    int3 base;
-    float3 frac;
-
-    for (uint axis = 0u; axis < 3u; axis++)
+    const int firstCascade = q2LightVolumeFindCascade(position);
+    if (firstCascade >= 0)
     {
-        const float baseValue = floor(index[axis] - 0.5);
-        base[axis] = clamp(int(baseValue), 0, int(dim) - 2);
-        frac[axis] = clamp(index[axis] - 0.5 - float(base[axis]), 0.0, 1.0);
-    }
-
-    baseProbe += uint((base.z * int(dim) + base.y) * int(dim) + base.x);
-
-    for (uint dz = 0u; dz < 2u; dz++)
-    {
-        for (uint dy = 0u; dy < 2u; dy++)
+        for (uint cascade = uint(firstCascade); cascade < Q2_LIGHT_VOLUME_CASCADES; cascade++)
         {
-            for (uint dx = 0u; dx < 2u; dx++)
+            const float bounds = q2LightVolumeBounds(cascade);
+            const float3 origin = q2LightVolumeCascadeOrigin(cascade);
+            if (q2AccumulateLightVolumeBox(true, cascade, origin, bounds, query, outIntegrated))
             {
-                const float wx = dx ? frac.x : (1.0 - frac.x);
-                const float wy = dy ? frac.y : (1.0 - frac.y);
-                const float wz = dz ? frac.z : (1.0 - frac.z);
-                const float w = wx * wy * wz;
-                const uint probeIndex = baseProbe + dx + dim * dy + dim * dim * dz;
-                const ShLightVolumeProbe probe = lightVolumeProbes[probeIndex];
-
-                for (uint band = 0u; band < 4u; band++)
-                {
-                    for (uint channel = 0u; channel < 3u; channel++)
-                    {
-                        outIntegrated[band][channel] += probe.sh[band][channel] * w;
-                    }
-                }
+                return true;
             }
         }
     }
 
-    return true;
+    for (uint band = 0u; band < 4u; band++)
+    {
+        for (uint channel = 0u; channel < 3u; channel++)
+        {
+            outIntegrated[band][channel] = 0.0;
+        }
+    }
+    return false;
+}
+
+bool q2InterpolateLightVolumeSh(const float3 position, out float outIntegrated[4][3])
+{
+    return q2InterpolateLightVolumeShOriented(position, float3(0.0, 0.0, 1.0), false, outIntegrated);
 }
 
 // Samples the integrated radiance SH and converts it to the screen-space SH layout used by
@@ -299,7 +562,7 @@ bool q2EvaluateLightVolumeIrradiance(const float3 position, const float3 normal,
     const float3 n = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
 
     float integrated[4][3];
-    if (!q2InterpolateLightVolumeSh(position + n * 0.35, integrated))
+    if (!q2InterpolateLightVolumeShOriented(position, n, isfinite(lenSq) && lenSq > 1e-12, integrated))
     {
         return false;
     }
@@ -334,14 +597,37 @@ float3 q2SampleVolumeRayDirection(const uint rayIndex, const uint rayCount, cons
     return float3(r * cos(phi), r * sin(phi), z);
 }
 
-void q2StoreLightVolumeProbeEma(const uint probeIndex, const float sh[4][3], const float blendAlpha)
+void q2StoreLightVolumeProbeEma(
+    const uint probeIndex,
+    const float sh[4][3],
+    const float validity,
+    const float meanDist,
+    const float meanDistSq,
+    const uint cellTag,
+    const float blendAlpha)
 {
+    if (!isfinite(validity) || !(validity > 0.0))
+    {
+        for (uint band = 0u; band < 4u; band++)
+        {
+            for (uint channel = 0u; channel < 3u; channel++)
+            {
+                lightVolumeProbes[probeIndex].sh[band][channel] = 0.0;
+            }
+        }
+        lightVolumeProbes[probeIndex].meta = float4(0.0, 0.0, 0.0, asfloat(cellTag));
+        return;
+    }
+
     const ShLightVolumeProbe prev = lightVolumeProbes[probeIndex];
+    const uint prevTag = asuint(prev.meta.w);
+    const float prevValidity = prev.meta.x;
     const float prevSum = prev.sh[0][0] + prev.sh[0][1] + prev.sh[0][2];
-    const float prevMag = abs(prev.sh[0][0]) + abs(prev.sh[0][1]) + abs(prev.sh[0][2]);
     const float alpha = (globalUniform.frameId < Q2_LIGHT_VOLUME_CASCADES ||
                          globalUniform.restirParams.z != 0u ||
-                         !isfinite(prevSum) || !(prevMag > 1e-6))
+                         prevTag != cellTag ||
+                         !isfinite(prevValidity) || !(prevValidity > 0.0) ||
+                         !isfinite(prevSum))
         ? 1.0
         : saturate(blendAlpha);
 
@@ -349,11 +635,28 @@ void q2StoreLightVolumeProbeEma(const uint probeIndex, const float sh[4][3], con
     {
         for (uint channel = 0u; channel < 3u; channel++)
         {
-            const float curVal = sh[band][channel];
+            const float curVal = isfinite(sh[band][channel]) ? sh[band][channel] : 0.0;
             const float prevVal = isfinite(prev.sh[band][channel]) ? prev.sh[band][channel] : curVal;
-            lightVolumeProbes[probeIndex].sh[band][channel] = lerp(prevVal, curVal, alpha);
+            lightVolumeProbes[probeIndex].sh[band][channel] =
+                alpha >= 1.0 ? curVal : lerp(prevVal, curVal, alpha);
         }
     }
+
+    const float safeValidity = saturate(validity);
+    if (alpha >= 1.0)
+    {
+        lightVolumeProbes[probeIndex].meta = float4(safeValidity, meanDist, meanDistSq, asfloat(cellTag));
+        return;
+    }
+
+    const float safePrevValidity = isfinite(prevValidity) ? saturate(prevValidity) : safeValidity;
+    const float prevDist = isfinite(prev.meta.y) ? prev.meta.y : meanDist;
+    const float prevDistSq = isfinite(prev.meta.z) ? prev.meta.z : meanDistSq;
+    lightVolumeProbes[probeIndex].meta = float4(
+        lerp(safePrevValidity, safeValidity, alpha),
+        lerp(prevDist, meanDist, alpha),
+        lerp(prevDistSq, meanDistSq, alpha),
+        asfloat(cellTag));
 }
 
 #endif

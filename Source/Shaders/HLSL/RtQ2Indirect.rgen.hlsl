@@ -497,7 +497,7 @@ void main()
     else
     {
         const bool allowCacheGather = ( surf.roughness >= 0.35 ) && !indirDbg( INDIR_DBG_BOUNCE2_X50 );
-        const bool refreshCache = ( ( seed ^ 0x51a7u ) & 7u ) == 0u;
+        const bool refreshCache = ( ( seed ^ 0x51a7u ) & 3u ) == 0u;
         float3 cachedOutRad = (float3)0.0;
 
         hitPos = hitSurf.position;
@@ -882,16 +882,6 @@ void main()
     {
         SH sh = irradianceToSH( diffuse * giSkyBsdfWeight, safeNormalize( giHitPos - surf.position ) );
         accumulateSH( sh, irradianceToSH( q2SkyNee( surf, seed ), surf.normal ), 1.0 );
-
-        SH volumeSh;
-        const float volBlend = min( saturate( globalUniform.lightVolumeParams.y ), 0.08 );
-        if ( volBlend > 0.0 && q2SampleLightVolumeSH( surf.position + surf.normalGeom * 0.35, volBlend, volumeSh ) )
-        {
-            sh.r *= ( 1.0 - volBlend );
-            sh.g *= ( 1.0 - volBlend );
-            sh.b *= ( 1.0 - volBlend );
-            accumulateSH( sh, volumeSh, 1.0 );
-        }
 
         if ( indirDbg( INDIR_DBG_SANITY ) )
         {

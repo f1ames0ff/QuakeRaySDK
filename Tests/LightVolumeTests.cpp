@@ -44,31 +44,89 @@ bool NearlyEqual(float a, float b, float epsilon = 1e-4f)
     return std::fabs(a - b) <= epsilon * (1.0f + std::fabs(a) + std::fabs(b));
 }
 
+void FillCascadeMeta(qray::LightVolume &volume, uint32_t cascade, float sh0, float validity = 1.0f)
+{
+    int32_t baseCell[3] = {};
+    volume.GetCascadeBaseCell(cascade, baseCell);
+    for (int32_t dz = 0; dz < int32_t(qray::LightVolume::kDim); dz++)
+    {
+        for (int32_t dy = 0; dy < int32_t(qray::LightVolume::kDim); dy++)
+        {
+            for (int32_t dx = 0; dx < int32_t(qray::LightVolume::kDim); dx++)
+            {
+                const int32_t cell[3] = { baseCell[0] + dx, baseCell[1] + dy, baseCell[2] + dz };
+                const uint32_t idx = volume.GetCascadeToroidalProbeIndex(cascade, cell);
+                qray::LightVolumeProbe &probe = volume.Probe(idx);
+                probe.sh[0][0] = sh0;
+                qray::LightVolume::SetProbeMeta(
+                    probe, validity, 0.0f, 0.0f, qray::LightVolume::PackCellTag(cascade, cell));
+            }
+        }
+    }
+}
+
+void FillLocalMeta(qray::LightVolume &volume, uint32_t localVolume, float sh0, float validity = 1.0f)
+{
+    for (uint32_t z = 0; z < qray::LightVolume::kLocalDim; z++)
+    {
+        for (uint32_t y = 0; y < qray::LightVolume::kLocalDim; y++)
+        {
+            for (uint32_t x = 0; x < qray::LightVolume::kLocalDim; x++)
+            {
+                const int32_t cell[3] = { int32_t(x), int32_t(y), int32_t(z) };
+                const uint32_t idx = volume.GetLocalProbeIndex(localVolume, x, y, z);
+                qray::LightVolumeProbe &probe = volume.Probe(idx);
+                probe.sh[0][0] = sh0;
+                qray::LightVolume::SetProbeMeta(
+                    probe,
+                    validity,
+                    0.0f,
+                    0.0f,
+                    qray::LightVolume::PackCellTag(qray::LightVolume::kCascades + localVolume, cell));
+            }
+        }
+    }
+}
+
 void TestDefaults()
 {
     qray::LightVolume volume;
     const qray::LightVolume::Stats &stats = volume.GetStats();
 
+    CHECK(sizeof(qray::LightVolumeProbe) == 64u, "the probe record must be 64 bytes (SH4 + meta)");
     CHECK(qray::LightVolume::kProbeCount == 32576u, "the probe count must be 6 * 16^3 + 8 * 10^3");
     CHECK(stats.cascades == 6u, "six cascades");
     CHECK(stats.probesPerCascade == 4096u, "16^3 probes per cascade");
     CHECK(stats.localVolumes == qray::LightVolume::kMaxLocalVolumes, "the local slots are reported");
     CHECK(stats.activeLocalVolumes == 0u, "a reset volume has no active local volume");
     CHECK(stats.baseBounds == qray::LightVolume::kBaseBounds, "the base bounds match the metric constant");
+    CHECK(NearlyEqual(qray::LightVolume::kBaseBounds, 16.0f), "cascade 0 base bounds must be 16 m");
+    CHECK(NearlyEqual(qray::LightVolume::kSnap, 1.0f), "camera snap constant must be 1 m");
 }
 
 void TestCameraSnap()
 {
     qray::LightVolume volume;
-    const float origin[3] = { 17.5f, -17.5f, 0.0f };
-    float snapped[3];
+    const float origin[3] = { 17.3f, -17.3f, 0.2f };
+    float stored[3] = {};
 
     volume.SetCameraOrigin(origin);
-    volume.GetCameraOrigin(snapped);
+    volume.GetCameraOrigin(stored);
 
-    CHECK(NearlyEqual(snapped[0], 16.0f), "x must snap to 16.0 m");
-    CHECK(NearlyEqual(snapped[1], -16.0f), "y must snap to -16.0 m");
-    CHECK(NearlyEqual(snapped[2], 0.0f), "z must stay at zero");
+    CHECK(NearlyEqual(stored[0], 17.3f), "raw camera x must be preserved");
+    CHECK(NearlyEqual(stored[1], -17.3f), "raw camera y must be preserved");
+    CHECK(NearlyEqual(stored[2], 0.2f), "raw camera z must be preserved");
+
+    qray::LightVolume::Cascade c0;
+    volume.GetCascade(0, c0);
+    CHECK(NearlyEqual(c0.origin[0], 17.0f), "cascade 0 origin x must snap to 1 m cell grid");
+    CHECK(NearlyEqual(c0.origin[1], -17.0f), "cascade 0 origin y must snap to 1 m cell grid");
+    CHECK(NearlyEqual(c0.origin[2], 0.0f), "cascade 0 origin z must snap to 1 m cell grid");
+
+    qray::LightVolume::Cascade c1;
+    volume.GetCascade(1, c1);
+    CHECK(NearlyEqual(c1.origin[0], 18.0f), "cascade 1 origin x must snap to 2 m cell grid");
+    CHECK(NearlyEqual(c1.origin[1], -18.0f), "cascade 1 origin y must snap to 2 m cell grid");
 }
 
 void TestCascadeSelection()
@@ -78,19 +136,19 @@ void TestCascadeSelection()
     volume.SetCameraOrigin(origin);
 
     const float originPoint[3] = { 0.0f, 0.0f, 0.0f };
-    const float insideZero[3] = { 15.0f, 0.0f, 0.0f };
-    const float edgeZero[3] = { 16.0f, 0.0f, 0.0f };
-    const float cascadeOne[3] = { 17.5f, 0.0f, 0.0f };
-    const float cascadeTwo[3] = { 33.5f, 0.0f, 0.0f };
-    const float cascadeThree[3] = { 76.2f, 0.0f, 0.0f };
-    const float outside[3] = { 1270.0f, 0.0f, 0.0f };
+    const float insideZero[3] = { 7.0f, 0.0f, 0.0f };
+    const float edgeZero[3] = { 8.0f, 0.0f, 0.0f };
+    const float cascadeOne[3] = { 9.5f, 0.0f, 0.0f };
+    const float cascadeTwo[3] = { 17.5f, 0.0f, 0.0f };
+    const float cascadeThree[3] = { 36.2f, 0.0f, 0.0f };
+    const float outside[3] = { 300.0f, 0.0f, 0.0f };
 
     CHECK(volume.FindCascade(originPoint) == 0, "the origin must be in cascade 0");
-    CHECK(volume.FindCascade(insideZero) == 0, "15 m must be in cascade 0");
+    CHECK(volume.FindCascade(insideZero) == 0, "7 m must be in cascade 0");
     CHECK(volume.FindCascade(edgeZero) == 0, "the cascade boundary is inclusive");
-    CHECK(volume.FindCascade(cascadeOne) == 1, "17.5 m must be in cascade 1");
-    CHECK(volume.FindCascade(cascadeTwo) == 2, "33.5 m must be in cascade 2");
-    CHECK(volume.FindCascade(cascadeThree) == 3, "76.2 m must be in cascade 3");
+    CHECK(volume.FindCascade(cascadeOne) == 1, "9.5 m must be in cascade 1");
+    CHECK(volume.FindCascade(cascadeTwo) == 2, "17.5 m must be in cascade 2");
+    CHECK(volume.FindCascade(cascadeThree) == 3, "36.2 m must be in cascade 3");
     CHECK(volume.FindCascade(outside) == -1, "a point outside all cascades must be rejected");
 }
 
@@ -100,27 +158,37 @@ void TestProbePositions()
     const float origin[3] = { 0.0f, 0.0f, 0.0f };
     volume.SetCameraOrigin(origin);
 
-    const uint32_t probe = volume.GetCascadeProbeIndex(0, 0, 0, 0);
+    const int32_t firstCell[3] = { -8, -8, -8 };
+    const uint32_t firstProbe = volume.GetCascadeToroidalProbeIndex(0, firstCell);
     float position[3];
     float cellSize = 0.0f;
 
-    CHECK(volume.GetProbePosition(probe, position, cellSize), "the first probe must resolve");
-    CHECK(NearlyEqual(cellSize, 2.0f), "cascade 0 must have 2.0 m cells");
-    CHECK(NearlyEqual(position[0], -15.0f), "the first probe must sit half a cell inside the boundary");
-    CHECK(NearlyEqual(position[1], -15.0f), "the first probe must sit half a cell inside the boundary");
-    CHECK(NearlyEqual(position[2], -15.0f), "the first probe must sit half a cell inside the boundary");
+    CHECK(volume.GetProbePosition(firstProbe, position, cellSize), "the first toroidal probe must resolve");
+    CHECK(NearlyEqual(cellSize, 1.0f), "cascade 0 must have 1.0 m cells");
+    CHECK(NearlyEqual(position[0], -7.5f), "the first probe must sit half a cell inside -8 m");
+    CHECK(NearlyEqual(position[1], -7.5f), "the first probe must sit half a cell inside -8 m");
+    CHECK(NearlyEqual(position[2], -7.5f), "the first probe must sit half a cell inside -8 m");
 
-    const uint32_t last = volume.GetCascadeProbeIndex(0, 15, 15, 15);
+    const int32_t lastCell[3] = { 7, 7, 7 };
+    const uint32_t last = volume.GetCascadeToroidalProbeIndex(0, lastCell);
     CHECK(volume.GetProbePosition(last, position, cellSize), "the last cascade probe must resolve");
-    CHECK(NearlyEqual(position[0], 15.0f), "the last probe must sit half a cell inside the boundary");
+    CHECK(NearlyEqual(position[0], 7.5f), "the last probe must sit half a cell inside +8 m");
 
-    const uint32_t center = volume.GetCascadeProbeIndex(0, 8, 8, 8);
-    CHECK(volume.GetProbePosition(center, position, cellSize), "the center probe must resolve");
-    CHECK(NearlyEqual(position[0], 1.0f), "the center probe must be one cell away from the origin");
+    const int32_t zeroCell[3] = { 0, 0, 0 };
+    const uint32_t zeroIdxBefore = volume.GetCascadeToroidalProbeIndex(0, zeroCell);
+    CHECK(volume.GetProbePosition(zeroIdxBefore, position, cellSize), "world cell (0,0,0) must resolve");
+    CHECK(NearlyEqual(position[0], 0.5f), "cell (0,0,0) must be at +0.5 m");
+
+    const float shifted[3] = { 2.0f, 0.0f, 0.0f };
+    volume.SetCameraOrigin(shifted);
+    const uint32_t zeroIdxAfter = volume.GetCascadeToroidalProbeIndex(0, zeroCell);
+    CHECK(zeroIdxAfter == zeroIdxBefore, "toroidal indexing must keep stationary cell (0,0,0) at the same slot");
+    CHECK(volume.GetProbePosition(zeroIdxAfter, position, cellSize), "shifted toroidal slot must still resolve to +0.5 m");
+    CHECK(NearlyEqual(position[0], 0.5f), "stationary probe position must stay at +0.5 m after camera shift");
 
     const uint32_t farProbe = volume.GetCascadeProbeIndex(5, 0, 0, 0);
     CHECK(volume.GetProbePosition(farProbe, position, cellSize), "the last cascade probe must resolve");
-    CHECK(NearlyEqual(cellSize, 64.0f), "cascade 5 must have 64.0 m cells");
+    CHECK(NearlyEqual(cellSize, 32.0f), "cascade 5 must have 32.0 m cells");
 }
 
 void TestTrilinearWeights()
@@ -129,18 +197,19 @@ void TestTrilinearWeights()
     const float origin[3] = { 0.0f, 0.0f, 0.0f };
     volume.SetCameraOrigin(origin);
 
-    const float probeCenter[3] = { 1.0f, 1.0f, 1.0f };
+    const int32_t cellZero[3] = { 0, 0, 0 };
+    const float probeCenter[3] = { 0.5f, 0.5f, 0.5f };
     uint32_t cascade = 0;
     uint32_t base = 0;
     float weights[2][2][2] = {};
 
     CHECK(volume.GetCascadeLookup(probeCenter, cascade, base, weights), "a probe centre must resolve");
     CHECK(cascade == 0u, "the centre must stay in cascade 0");
-    CHECK(base == volume.GetCascadeProbeIndex(0, 8, 8, 8), "the base corner must be the centre probe");
+    CHECK(base == volume.GetCascadeToroidalProbeIndex(0, cellZero), "the base corner must be world cell (0,0,0)");
     CHECK(NearlyEqual(weights[0][0][0], 1.0f), "a probe centre must give all weight to its corner");
     CHECK(NearlyEqual(weights[1][1][1], 0.0f), "the far corner must have no weight");
 
-    const float between[3] = { 2.0f, 1.0f, 1.0f };
+    const float between[3] = { 1.0f, 0.5f, 0.5f };
     CHECK(volume.GetCascadeLookup(between, cascade, base, weights), "a point between probes must resolve");
 
     float sum = 0.0f;
@@ -210,15 +279,11 @@ void TestLocalPreference()
     volume.SetCameraOrigin(origin);
     volume.SetLocalVolume(0, localOrigin, 2.5f, true);
 
-    for (uint32_t index = 0; index < qray::LightVolume::kCascadeProbeCount; index++)
+    for (uint32_t cascade = 0; cascade < qray::LightVolume::kCascades; cascade++)
     {
-        volume.Probe(index).sh[0][0] = 2.0f;
+        FillCascadeMeta(volume, cascade, 2.0f);
     }
-
-    for (uint32_t index = 0; index < qray::LightVolume::kProbesPerLocalVolume; index++)
-    {
-        volume.Probe(qray::LightVolume::kCascadeProbeCount + index).sh[0][0] = 1.0f;
-    }
+    FillLocalMeta(volume, 0, 1.0f);
 
     const float normal[3] = { 0.0f, 0.0f, 1.0f };
     const float localPoint[3] = { 2.5f, 0.0f, 0.0f };
@@ -237,34 +302,139 @@ void TestProbeCornerMapping()
     qray::LightVolume volume;
     const float origin[3] = { 0.0f, 0.0f, 0.0f };
     volume.SetCameraOrigin(origin);
+    FillCascadeMeta(volume, 0, 0.0f);
 
-    volume.Probe(volume.GetCascadeProbeIndex(0, 8, 8, 8)).sh[0][0] = 1.0f;
-    volume.Probe(volume.GetCascadeProbeIndex(0, 9, 8, 8)).sh[0][0] = 2.0f;
-    volume.Probe(volume.GetCascadeProbeIndex(0, 8, 9, 8)).sh[0][0] = 3.0f;
-    volume.Probe(volume.GetCascadeProbeIndex(0, 8, 8, 9)).sh[0][0] = 4.0f;
+    const int32_t c000[3] = { 0, 0, 0 };
+    const int32_t c100[3] = { 1, 0, 0 };
+    const int32_t c010[3] = { 0, 1, 0 };
+    const int32_t c001[3] = { 0, 0, 1 };
+    volume.Probe(volume.GetCascadeToroidalProbeIndex(0, c000)).sh[0][0] = 1.0f;
+    volume.Probe(volume.GetCascadeToroidalProbeIndex(0, c100)).sh[0][0] = 2.0f;
+    volume.Probe(volume.GetCascadeToroidalProbeIndex(0, c010)).sh[0][0] = 3.0f;
+    volume.Probe(volume.GetCascadeToroidalProbeIndex(0, c001)).sh[0][0] = 4.0f;
 
-    const float normal[3] = { 0.0f, 0.0f, 1.0f };
-    const float centre[3] = { 1.0f, 1.0f, 1.0f };
-    const float betweenX[3] = { 2.0f, 1.0f, 1.0f };
+    const float unoriented[3] = { 0.0f, 0.0f, 0.0f };
+    const float centre[3] = { 0.5f, 0.5f, 0.5f };
+    const float betweenX[3] = { 1.0f, 0.5f, 0.5f };
     float colour[3];
 
-    CHECK(volume.SampleIrradiance(centre, normal, colour), "the centre sample must resolve");
-    CHECK(NearlyEqual(colour[0], 0.886227f), "the centre must read probe (8,8,8)");
+    CHECK(volume.SampleIrradiance(centre, unoriented, colour), "the centre sample must resolve");
+    CHECK(NearlyEqual(colour[0], 0.886227f), "the centre must read cell (0,0,0)");
 
-    CHECK(volume.SampleIrradiance(betweenX, normal, colour), "the halfway sample must resolve");
+    CHECK(volume.SampleIrradiance(betweenX, unoriented, colour), "the halfway sample must resolve");
     CHECK(NearlyEqual(colour[0], 0.5f * 0.886227f + 0.5f * 1.772454f),
-          "the halfway x sample must blend probes (8,8,8) and (9,8,8)");
+          "the halfway x sample must blend cells (0,0,0) and (1,0,0)");
 
-    const float betweenY[3] = { 1.0f, 2.0f, 1.0f };
-    const float betweenZ[3] = { 1.0f, 1.0f, 2.0f };
+    const float betweenY[3] = { 0.5f, 1.0f, 0.5f };
+    const float betweenZ[3] = { 0.5f, 0.5f, 1.0f };
 
-    CHECK(volume.SampleIrradiance(betweenY, normal, colour), "the y sample must resolve");
+    CHECK(volume.SampleIrradiance(betweenY, unoriented, colour), "the y sample must resolve");
     CHECK(NearlyEqual(colour[0], 0.5f * 0.886227f + 0.5f * 2.658681f),
-          "the halfway y sample must blend probes (8,8,8) and (8,9,8)");
+          "the halfway y sample must blend cells (0,0,0) and (0,1,0)");
 
-    CHECK(volume.SampleIrradiance(betweenZ, normal, colour), "the z sample must resolve");
+    CHECK(volume.SampleIrradiance(betweenZ, unoriented, colour), "the z sample must resolve");
     CHECK(NearlyEqual(colour[0], 0.5f * 0.886227f + 0.5f * 3.544908f),
-          "the halfway z sample must blend probes (8,8,8) and (8,8,9)");
+          "the halfway z sample must blend cells (0,0,0) and (0,0,1)");
+}
+
+void TestTagMismatchAndCascadeFallback()
+{
+    qray::LightVolume volume;
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    volume.SetCameraOrigin(origin);
+    FillCascadeMeta(volume, 1, 2.0f);
+
+    const float samplePos[3] = { 0.5f, 0.5f, 0.5f };
+    const float unoriented[3] = { 0.0f, 0.0f, 0.0f };
+    float rgb[3] = {};
+
+    const int32_t staleCell[3] = { 99, 99, 99 };
+    const int32_t zeroCell[3] = { 0, 0, 0 };
+    const uint32_t slot = volume.GetCascadeToroidalProbeIndex(0, zeroCell);
+    volume.Probe(slot).sh[0][0] = 100.0f;
+    qray::LightVolume::SetProbeMeta(
+        volume.Probe(slot), 1.0f, 0.0f, 0.0f, qray::LightVolume::PackCellTag(0, staleCell));
+
+    CHECK(volume.SampleIrradiance(samplePos, unoriented, rgb),
+          "stale tag in cascade 0 must fall back to cascade 1");
+    CHECK(NearlyEqual(rgb[0], 1.772454f), "fallback must return cascade 1 irradiance without cascade 0 leak");
+
+    FillCascadeMeta(volume, 0, 5.0f);
+    CHECK(volume.SampleIrradiance(samplePos, unoriented, rgb), "fresh cascade 0 tags must resolve");
+    CHECK(NearlyEqual(rgb[0], 5.0f * 0.886227f), "fresh cascade 0 probes must take precedence");
+}
+
+void TestInvalidProbeExclusion()
+{
+    qray::LightVolume volume;
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    volume.SetCameraOrigin(origin);
+    FillCascadeMeta(volume, 0, 1.0f, 1.0f);
+
+    const int32_t invalidCell[3] = { 1, 0, 0 };
+    const uint32_t invalidIdx = volume.GetCascadeToroidalProbeIndex(0, invalidCell);
+    qray::LightVolumeProbe &invalidProbe = volume.Probe(invalidIdx);
+    invalidProbe.sh[0][0] = 500.0f;
+    qray::LightVolume::SetProbeMeta(
+        invalidProbe, 0.0f, 0.0f, 0.0f, qray::LightVolume::PackCellTag(0, invalidCell));
+
+    const float samplePos[3] = { 1.0f, 0.5f, 0.5f };
+    const float unoriented[3] = { 0.0f, 0.0f, 0.0f };
+    float rgb[3] = {};
+    CHECK(volume.SampleIrradiance(samplePos, unoriented, rgb), "remaining valid corners must resolve");
+    CHECK(NearlyEqual(rgb[0], 0.886227f), "invalid validity==0 probe must not leak");
+}
+
+void TestNormalSideRejection()
+{
+    qray::LightVolume volume;
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    volume.SetCameraOrigin(origin);
+
+    const int32_t behindCell[3] = { 0, 0, 0 };
+    const int32_t frontCell[3] = { 1, 0, 0 };
+    const uint32_t behindIdx = volume.GetCascadeToroidalProbeIndex(0, behindCell);
+    const uint32_t frontIdx = volume.GetCascadeToroidalProbeIndex(0, frontCell);
+    volume.Probe(behindIdx).sh[0][0] = 200.0f;
+    qray::LightVolume::SetProbeMeta(
+        volume.Probe(behindIdx), 1.0f, 0.0f, 0.0f, qray::LightVolume::PackCellTag(0, behindCell));
+    volume.Probe(frontIdx).sh[0][0] = 1.0f;
+    qray::LightVolume::SetProbeMeta(
+        volume.Probe(frontIdx), 1.0f, 0.0f, 0.0f, qray::LightVolume::PackCellTag(0, frontCell));
+
+    const float pos[3] = { 0.9f, 0.5f, 0.5f };
+    const float normal[3] = { 1.0f, 0.0f, 0.0f };
+    float rgb[3] = {};
+    CHECK(volume.SampleIrradiance(pos, normal, rgb), "front probe must satisfy oriented query");
+    CHECK(NearlyEqual(rgb[0], 0.886227f), "probe behind wall normal must receive zero weight");
+}
+
+void TestChebyshevOcclusion()
+{
+    qray::LightVolume volume;
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    volume.SetCameraOrigin(origin);
+
+    const int32_t occludedCell[3] = { 0, 0, 0 };
+    const int32_t clearCell[3] = { 1, 0, 0 };
+    const uint32_t occludedIdx = volume.GetCascadeToroidalProbeIndex(0, occludedCell);
+    const uint32_t clearIdx = volume.GetCascadeToroidalProbeIndex(0, clearCell);
+
+    // Distance to occluded probe at (0.5, 0.5, 0.5) from (1.0, 0.5, 0.5) is 0.5 m.
+    // Set meanDist = 0.05 m (wall very close to probe) -> strong Chebyshev occlusion.
+    volume.Probe(occludedIdx).sh[0][0] = 100.0f;
+    qray::LightVolume::SetProbeMeta(
+        volume.Probe(occludedIdx), 1.0f, 0.05f, 0.0025f, qray::LightVolume::PackCellTag(0, occludedCell));
+
+    volume.Probe(clearIdx).sh[0][0] = 1.0f;
+    qray::LightVolume::SetProbeMeta(
+        volume.Probe(clearIdx), 1.0f, 4.0f, 16.0f, qray::LightVolume::PackCellTag(0, clearCell));
+
+    const float pos[3] = { 1.0f, 0.5f, 0.5f };
+    const float unoriented[3] = { 0.0f, 0.0f, 0.0f };
+    float rgb[3] = {};
+    CHECK(volume.SampleIrradiance(pos, unoriented, rgb), "unoccluded corner must resolve");
+    CHECK(rgb[0] < 1.2f * 0.886227f, "Chebyshev test must strongly attenuate occluded bright probe");
 }
 
 void TestShConstantEnvironment()
@@ -401,6 +571,10 @@ int main()
     TestLocalProbeIndex();
     TestLocalPreference();
     TestProbeCornerMapping();
+    TestTagMismatchAndCascadeFallback();
+    TestInvalidProbeExclusion();
+    TestNormalSideRejection();
+    TestChebyshevOcclusion();
     TestShConstantEnvironment();
     TestShDirectionalLobe();
     TestShZeroSamples();

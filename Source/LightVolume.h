@@ -32,9 +32,12 @@ struct LightVolumeProbe
 {
     // Integrated SH coefficients: L0, L1x, L1y, L1z, one RGB triple per band.
     float sh[4][3];
+    // x: validity [0,1], y: mean frontface hit distance (m),
+    // z: mean squared frontface hit distance (m^2), w: bit-cast uint32 packed world cell tag.
+    float meta[4];
 };
 
-static_assert(sizeof(LightVolumeProbe) == 48, "LightVolumeProbe has to keep the 48-byte SH4 RGB layout");
+static_assert(sizeof(LightVolumeProbe) == 64, "LightVolumeProbe has to keep the 64-byte SH4+meta layout");
 
 class LightVolume
 {
@@ -47,8 +50,8 @@ public:
     static constexpr uint32_t kMaxLocalVolumes = 8;
     static constexpr uint32_t kCascadeProbeCount = kCascades * kProbesPerCascade;
     static constexpr uint32_t kProbeCount = kCascadeProbeCount + kMaxLocalVolumes * kProbesPerLocalVolume;
-    static constexpr float kBaseBounds = 32.0f;
-    static constexpr float kSnap = 16.0f;
+    static constexpr float kBaseBounds = 16.0f;
+    static constexpr float kSnap = 1.0f;
 
     struct Cascade
     {
@@ -81,14 +84,21 @@ public:
     void GetCameraOrigin(float outOrigin[3]) const;
 
     void GetCascade(uint32_t cascade, Cascade &outCascade) const;
+    void GetCascadeBaseCell(uint32_t cascade, int32_t outBaseCell[3]) const;
     int32_t FindCascade(const float position[3]) const;
 
     void SetLocalVolume(uint32_t index, const float origin[3], float bounds, bool enabled);
     int32_t FindLocalVolume(const float position[3]) const;
 
     uint32_t GetCascadeProbeIndex(uint32_t cascade, uint32_t x, uint32_t y, uint32_t z) const;
+    uint32_t GetCascadeToroidalProbeIndex(uint32_t cascade, const int32_t worldCell[3]) const;
     uint32_t GetLocalProbeIndex(uint32_t localVolume, uint32_t x, uint32_t y, uint32_t z) const;
     bool GetProbePosition(uint32_t probeIndex, float outPosition[3], float &outCellSize) const;
+
+    static uint32_t PackCellTag(uint32_t volumeId, const int32_t cellCoord[3]);
+    static void SetProbeMeta(LightVolumeProbe &probe, float validity, float meanDist,
+                             float meanDistSq, uint32_t cellTag);
+    static uint32_t GetProbeCellTag(const LightVolumeProbe &probe);
 
     bool GetCascadeLookup(const float position[3], uint32_t &outCascade,
                           uint32_t &outBaseIndex, float outWeights[2][2][2]) const;
