@@ -336,7 +336,7 @@ constexpr ComposeBinding ADAPTER_BINDINGS[ADAPTER_BINDING_COUNT] =
 // dead-stripped; restoring the gradient sample's current-frame normal & MR adds UAV writes for
 // `framebufNormal` and `framebufMetallicRoughness` plus SRV reads for `framebufQ2BaseColor` and
 // `framebufQ2Metallic` (12 items total).
-constexpr uint32_t GRADIENT_IMG_BINDING_COUNT = 16;
+constexpr uint32_t GRADIENT_IMG_BINDING_COUNT = 19;
 constexpr ComposeBinding GRADIENT_IMG_BINDINGS[GRADIENT_IMG_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_NORMAL,                true, false }, //   3  framebufNormal
@@ -346,11 +346,14 @@ constexpr ComposeBinding GRADIENT_IMG_BINDINGS[GRADIENT_IMG_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_GRAD_L_F_PING,      true, false }, // 111  framebufQ2GradLFPing
     { FB_IMAGE_INDEX_Q2_GRAD_H_F_SPEC_PING, true, false }, // 113  framebufQ2GradHFSpecPing
     { FB_IMAGE_INDEX_MOTION,                false, false }, // 137  framebufMotion_Sampled
+    { FB_IMAGE_INDEX_THROUGHPUT,            false, false }, // 150  framebufThroughput_Sampled
     { FB_IMAGE_INDEX_Q2_GRAD_SAVED_SURF_POS, false, false }, // 171  framebufQ2GradSavedSurfPos_Sampled
     { FB_IMAGE_INDEX_Q2_GRAD_SAVED_VIEW_DIR, false, false }, // 173  framebufQ2GradSavedViewDir_Sampled
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_S_H,      false, false }, // 197  framebufQ2ColorLF_SH_Sampled
     { FB_IMAGE_INDEX_Q2_COLOR_H_F,          false, false }, // 201  framebufQ2ColorHF_Sampled
     { FB_IMAGE_INDEX_Q2_COLOR_SPEC,         false, false }, // 203  framebufQ2ColorSpec_Sampled
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH,         false, false }, // 205  framebufQ2ViewDepth_Sampled
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH_PREV,    false, false }, // 206  framebufQ2ViewDepth_Prev_Sampled
     { FB_IMAGE_INDEX_Q2_BASE_COLOR,         false, false }, // 207  framebufQ2BaseColor_Sampled
     { FB_IMAGE_INDEX_Q2_METALLIC,           false, false }, // 209  framebufQ2Metallic_Sampled
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_L_F_S_H_PREV, false, false }, // 216 framebufQ2HistColorLF_SH_Prev_Sampled

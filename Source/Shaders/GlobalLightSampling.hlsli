@@ -105,11 +105,14 @@ float globalLightTarget(const ShLightEncoded encoded, const float3 p, const floa
         return 0.0;
     }
 
-    const float mass  = q2LightSelectionMass(encoded, p, n, V, phongExp, phongScale, phongWeight);
-    const float proxy = globalLightSolidAngleProxy(encoded, p);
-    const float scale = globalLightAreaScale(encoded);
+    const float mass = q2LightSelectionMass(encoded, p, n, V, phongExp, phongScale, phongWeight);
+    if (mass <= 0.0)
+    {
+        return 0.0;
+    }
 
-    return max(mass, proxy * kGlobalLightTargetFloor) * max(getLuminance(encoded.color), 0.0) * scale;
+    const float proxy = globalLightSolidAngleProxy(encoded, p);
+    return max(mass, proxy * kGlobalLightTargetFloor) * max(getLuminance(encoded.color), 0.0);
 }
 
 float globalLightTargetUnfloored(const ShLightEncoded encoded, const float3 p, const float3 n,
@@ -121,10 +124,8 @@ float globalLightTargetUnfloored(const ShLightEncoded encoded, const float3 p, c
         return 0.0;
     }
 
-    const float mass  = q2LightSelectionMass(encoded, p, n, V, phongExp, phongScale, phongWeight);
-    const float scale = globalLightAreaScale(encoded);
-
-    return mass * max(getLuminance(encoded.color), 0.0) * scale;
+    const float mass = q2LightSelectionMass(encoded, p, n, V, phongExp, phongScale, phongWeight);
+    return mass * max(getLuminance(encoded.color), 0.0);
 }
 
 void q2SampleGlobalLightsRIS(const uint seed, const uint sampleIndex,

@@ -120,11 +120,16 @@ void q2RestirStoreEmpty(const int2 pix)
     q2RestirStore(pix, empty);
 }
 
-bool q2RestirSurfaceMatches(const Surface previous, const Surface current)
+bool q2RestirSurfaceMatches(const Surface previous, const Surface current, const bool isSplitSurface)
 {
+    const bool isDynamic =
+        ((current.instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u) &&
+        ((previous.instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u);
     const float3 delta = previous.position - current.position;
     const float distanceToCamera = length(current.position - globalUniform.cameraPosition.xyz);
-    const float tolerance = 0.05 + 0.002 * distanceToCamera;
+    const float tolerance = isSplitSurface
+        ? (0.35 + 0.05 * distanceToCamera)
+        : (isDynamic ? (0.08 + 0.005 * distanceToCamera) : (0.05 + 0.002 * distanceToCamera));
 
     if (!q2RestirIsFinite(tolerance) || dot(delta, delta) > tolerance * tolerance)
     {
@@ -141,12 +146,15 @@ bool q2RestirSurfaceMatches(const Surface previous, const Surface current)
 
     const float3 prevGeomN = previous.normalGeom * rsqrt(previousLengthSq);
     const float3 curGeomN = current.normalGeom * rsqrt(currentLengthSq);
-    if (dot(prevGeomN, curGeomN) <= 0.9)
+    const float minGeomDot = (isSplitSurface || isDynamic) ? 0.75 : 0.9;
+    if (dot(prevGeomN, curGeomN) <= minGeomDot)
     {
         return false;
     }
 
-    const float planeTolerance = 0.02 + 0.002 * distanceToCamera;
+    const float planeTolerance = isSplitSurface
+        ? (0.06 + 0.01 * distanceToCamera)
+        : (isDynamic ? (0.04 + 0.004 * distanceToCamera) : (0.02 + 0.002 * distanceToCamera));
     if (abs(dot(delta, curGeomN)) > planeTolerance)
     {
         return false;
@@ -159,8 +167,9 @@ bool q2RestirSurfaceMatches(const Surface previous, const Surface current)
         return false;
     }
 
+    const float minShadDot = (isSplitSurface || isDynamic) ? 0.70 : 0.9;
     return dot(previous.normal * rsqrt(prevShadLenSq),
-               current.normal * rsqrt(curShadLenSq)) > 0.9;
+               current.normal * rsqrt(curShadLenSq)) > minShadDot;
 }
 
 float q2RestirTarget(const ShLightEncoded encoded, const float3 p, const float3 n,
@@ -179,8 +188,7 @@ float q2RestirTarget(const ShLightEncoded encoded, const float3 p, const float3 
         return 0.0;
     }
 
-    const float scale = globalLightAreaScale(encoded);
-    return mass * max(getLuminance(encoded.color), 0.0) * scale;
+    return mass * max(getLuminance(encoded.color), 0.0);
 }
 
 void q2RestirMergeHistory(inout ShRestirReservoir reservoir, const uint historyBase,
@@ -385,29 +393,61 @@ void q2SampleRestirLights(const uint seed, const int2 pix, const int2 regularPix
     if (globalUniform.frameId > 0u && globalUniform.restirParams.z == 0u)
     {
         const float2 resolutionF = float2(resolution);
-        const float2 currentUV = (float2(regularPix) + 0.5) / resolutionF;
         const float2 motion = framebufMotionDlss_Sampled.Load(int3(regularPix, 0)).rg;
-
-        float2 previousUV = currentUV + motion;
-
-        if (!all(isfinite(previousUV)))
-        {
-            previousUV = currentUV;
-        }
-
-        const bool reprojectionValid =
-            all(previousUV >= (float2)0.0) && all(previousUV < (float2)1.0);
+        const float2 jitterDelta = float2(
+            globalUniform.jitterX - globalUniform.jitterPrevX,
+            globalUniform.jitterY - globalUniform.jitterPrevY);
+        const bool isSplitSurface = framebufThroughput_Sampled.Load(int3(pix, 0)).a > 0.5;
         const int2 maxPixel = int2(resolution) - int2(1, 1);
-        const int2 historyRegular = reprojectionValid
-            ? clamp(int2(floor(previousUV * resolutionF)), int2(0, 0), maxPixel)
-            : regularPix;
+
+        const int halfWidth = int(resolution.x) / 2;
+        const int fieldLeft = (pix.x >= halfWidth) ? halfWidth : 0;
+        const int fieldRight = (pix.x >= halfWidth) ? int(resolution.x) : halfWidth;
+
+        bool reprojectionValid = false;
+        int2 historyRegular = regularPix;
+        int2 historyPacked = pix;
+
+        if (!isSplitSurface)
+        {
+            const float2 currentUV = (float2(regularPix) + 0.5 + jitterDelta) / resolutionF;
+            float2 previousUV = currentUV + motion;
+
+            if (!all(isfinite(previousUV)))
+            {
+                previousUV = currentUV;
+            }
+
+            reprojectionValid =
+                all(previousUV >= (float2)0.0) && all(previousUV < (float2)1.0);
+            if (reprojectionValid)
+            {
+                historyRegular = clamp(int2(floor(previousUV * resolutionF)), int2(0, 0), maxPixel);
+                historyPacked = getCheckerboardPix(historyRegular);
+            }
+        }
+        else if (halfWidth > 0)
+        {
+            const float2 safeMotion = all(isfinite(motion)) ? motion : (float2)0.0;
+            const float2 prevChecker =
+                float2(pix) + 0.5 + float2(0.5 * jitterDelta.x, jitterDelta.y) +
+                safeMotion * float2(float(halfWidth), resolutionF.y);
+
+            reprojectionValid =
+                prevChecker.x >= float(fieldLeft) && prevChecker.x < float(fieldRight) &&
+                prevChecker.y >= 0.0 && prevChecker.y < resolutionF.y;
+            if (reprojectionValid)
+            {
+                historyPacked = clamp(int2(floor(prevChecker)),
+                                      int2(fieldLeft, 0), int2(fieldRight - 1, maxPixel.y));
+            }
+        }
 
         if (reprojectionValid)
         {
-            const int2 historyPacked = getCheckerboardPix(historyRegular);
             const Surface previousSurface = fetchGbufferSurface_NoAlbedoViewDir_Prev(historyPacked);
 
-            if (q2RestirSurfaceMatches(previousSurface, surf))
+            if (q2RestirSurfaceMatches(previousSurface, surf, isSplitSurface))
             {
                 q2RestirMergeHistory(outReservoir, historyBase, resolution, historyPacked, surf,
                                      phongExp, phongScale, phongWeight, 16u, seed,
@@ -415,16 +455,27 @@ void q2SampleRestirLights(const uint seed, const int2 pix, const int2 regularPix
             }
         }
 
-        if (count > 1u)
+        if (count > 1u && (!isSplitSurface || halfWidth > 0))
         {
             for (uint tap = 0u; tap < Q2_RESTIR_SPATIAL_TAPS; tap++)
             {
-                const int2 tapPixel = clamp(historyRegular + q2RestirSpatialOffset(tap),
-                                            int2(0, 0), maxPixel);
-                const int2 tapPacked = getCheckerboardPix(tapPixel);
+                int2 offset = q2RestirSpatialOffset(tap);
+                int2 tapPacked;
+                if (isSplitSurface)
+                {
+                    offset.x >>= 1;
+                    tapPacked = clamp(historyPacked + offset,
+                                      int2(fieldLeft, 0), int2(fieldRight - 1, maxPixel.y));
+                }
+                else
+                {
+                    const int2 tapPixel = clamp(historyRegular + offset, int2(0, 0), maxPixel);
+                    tapPacked = getCheckerboardPix(tapPixel);
+                }
+
                 const Surface tapSurface = fetchGbufferSurface_NoAlbedoViewDir_Prev(tapPacked);
 
-                if (!q2RestirSurfaceMatches(tapSurface, surf))
+                if (!q2RestirSurfaceMatches(tapSurface, surf, isSplitSurface))
                 {
                     continue;
                 }

@@ -117,7 +117,7 @@ struct FramebufferBinding
     bool isUAV;
 };
 
-constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 23;
+constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 24;
 constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R,  true  }, //  16  framebufUnfilteredIndirectSH_R
@@ -136,6 +136,7 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_UNFILTERED_SPECULAR,        false }, // 139  framebufUnfilteredSpecular_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION,           false }, // 143  framebufSurfacePosition_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION_PREV,      false }, // 144  framebufSurfacePosition_Prev_Sampled
+    { FB_IMAGE_INDEX_THROUGHPUT,                 false }, // 150  framebufThroughput_Sampled
     { FB_IMAGE_INDEX_Q2_GRAD_SAVED_SURF_POS,     false }, // 174  framebufQ2GradSavedSurfPos_Sampled
     { FB_IMAGE_INDEX_Q2_GRAD_SAVED_VIEW_DIR,     false }, // 176  framebufQ2GradSavedViewDir_Sampled
     { FB_IMAGE_INDEX_Q2_BASE_COLOR,              false }, // 218  framebufQ2BaseColor_Sampled
