@@ -263,7 +263,7 @@ void q2ReplayGradientRestir(const int2 pix, out ShRestirReservoir outReservoir, 
 
     history.lightIndex = remapped;
     outReservoir = history;
-    outWeight = min(q2RestirWeight(outReservoir), 32.0);
+    outWeight = min(q2RestirWeight(outReservoir), 64.0);
 }
 
 void q2SampleRestirLights(const uint seed, const int2 pix, const int2 regularPix, const Surface surf,
@@ -335,7 +335,7 @@ void q2SampleRestirLights(const uint seed, const int2 pix, const int2 regularPix
                                             surf.normal, surf.toViewerDir,
                                             phongExp, phongScale, phongWeight);
         const float weight = (lightPdf > 0.0 && target > 0.0)
-            ? min(target / lightPdf, target * 64.0)
+            ? min(target / lightPdf, target * 1024.0)
             : 0.0;
         q2RestirAddSample(outReservoir, lightIndex, weight, target,
                           rnd16(seed, salt + 3u));
@@ -448,7 +448,7 @@ void q2SampleRestirLights(const uint seed, const int2 pix, const int2 regularPix
     }
     else
     {
-        outWeight = min(q2RestirWeight(outReservoir), 32.0);
+        outWeight = min(q2RestirWeight(outReservoir), 64.0);
     }
 }
 

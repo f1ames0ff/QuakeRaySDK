@@ -88,9 +88,11 @@ SourceBox ComputeSourceBox(const LightGridSource &source, const float origin[3],
     const float reach = std::isfinite(source.reach) && source.reach > 0.0f ? source.reach : 0.0f;
     const float radius = std::isfinite(source.radius) && source.radius > 0.0f ? source.radius : 0.0f;
     const float influence = reach + radius + LightGrid::kInfluenceMargin;
+    const double halfCell = double(cellSize) * 0.5;
+    const double cellScale = halfCell * halfCell * 0.5;
 
     box.influence2 = influence * influence;
-    box.scale = std::max(LightGrid::kMinDistanceScaleSq, double(radius) * double(radius));
+    box.scale = std::max(cellScale, std::max(LightGrid::kMinDistanceScaleSq, double(radius) * double(radius)));
     box.power = std::isfinite(source.power) && source.power > 0.0f ? double(source.power) : 0.0;
     box.inside = true;
 
@@ -144,7 +146,7 @@ void VisitSourceCells(const LightGridSource &source, const float origin[3], floa
                 if (dist2 <= double(box.influence2))
                 {
                     const uint32_t local = uint32_t((z * int(LightGrid::kDim) + y) * int(LightGrid::kDim) + x);
-                    const float mass = float(box.power / std::max(dist2, box.scale));
+                    const float mass = float(box.power / (dist2 + box.scale));
                     visitor(cellBase + local, mass);
                 }
             }
