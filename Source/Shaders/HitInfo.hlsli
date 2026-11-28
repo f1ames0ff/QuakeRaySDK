@@ -609,12 +609,18 @@ void getPayloadWorldPosAndNormalWithFacingCluster(
     if ((inst.flags & GEOM_INST_FLAG_EXACT_NORMALS) == 0u)
     {
         const float3x3 model3 = (float3x3)inst.model;
-        const float3 n0 = safeNormalize(transformNormalInverseTranspose(model3,
+        float3 n0 = safeNormalize(transformNormalInverseTranspose(model3,
             isDynamic ? getDynamicVerticesNormals(vertIndices[0]) : getStaticVerticesNormals(vertIndices[0])));
-        const float3 n1 = safeNormalize(transformNormalInverseTranspose(model3,
+        float3 n1 = safeNormalize(transformNormalInverseTranspose(model3,
             isDynamic ? getDynamicVerticesNormals(vertIndices[1]) : getStaticVerticesNormals(vertIndices[1])));
-        const float3 n2 = safeNormalize(transformNormalInverseTranspose(model3,
+        float3 n2 = safeNormalize(transformNormalInverseTranspose(model3,
             isDynamic ? getDynamicVerticesNormals(vertIndices[2]) : getStaticVerticesNormals(vertIndices[2])));
+        if ((inst.flags & GEOM_INST_FLAG_GENERATE_NORMALS) != 0u)
+        {
+            n0 = clampGeneratedVertexNormalToFace(n0, faceNormal);
+            n1 = clampGeneratedVertexNormalToFace(n1, faceNormal);
+            n2 = clampGeneratedVertexNormalToFace(n2, faceNormal);
+        }
         const float3 unflippedN = safeNormalize(mul(transpose(float3x3(n0, n1, n2)), baryCoords));
         outNormalGeom = (dot(unflippedN, outPos - rayOrigin) > 0.0) ? -unflippedN : unflippedN;
     }
