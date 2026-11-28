@@ -729,6 +729,8 @@ void main()
             globalUniform.jitterY - globalUniform.jitterPrevY );
         const float2 currentUV = ( float2( regularPix ) + 0.5 + jitterDelta ) / resolution;
         const bool isSplitSurface = framebufThroughput_Sampled.Load( int3( pix, 0 ) ).a > 0.5;
+        const bool isDynamicSurf = ( surf.instCustomIndex & uint( INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC ) ) != 0u;
+        const float giMinNormalDot = ( isSplitSurface || isDynamicSurf ) ? 0.75 : 0.9;
         const int targetFieldOdd = isCheckerboardPixOdd( pix );
         const float2 motion = giMotionTexture.Load( int3( regularPix, 0 ) ).rg;
         float2 previousUV;
@@ -790,7 +792,7 @@ void main()
             historySurface =
                 fetchGbufferSurface_NoAlbedoViewDir_Prev( getCheckerboardPix( historySurfPix ) );
             historyValid = q2GiUsable( history ) &&
-                           q2GiHistoryValid( history, surf.normalGeom ) &&
+                           q2GiHistoryValidTol( history, surf.normalGeom, giMinNormalDot ) &&
                            q2GiSurfaceMatches( historySurface, surf, isSplitSurface );
 
             if ( historyValid )
@@ -830,7 +832,7 @@ void main()
                 const ShRestirGiReservoir tapReservoir =
                     giReservoirs[previousSlot * stride + q2GiPixelIndex( tapPix )];
 
-                if ( !q2GiUsable( tapReservoir ) || !q2GiHistoryValid( tapReservoir, surf.normalGeom ) )
+                if ( !q2GiUsable( tapReservoir ) || !q2GiHistoryValidTol( tapReservoir, surf.normalGeom, giMinNormalDot ) )
                 {
                     continue;
                 }

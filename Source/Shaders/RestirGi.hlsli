@@ -103,7 +103,7 @@ void q2GiTouch(inout ShRestirGiReservoir reservoir, const uint frame)
     reservoir.pad = (reservoir.pad & 0xFFFFu) | ((frame & 0xFFFFu) << 16);
 }
 
-bool q2GiHistoryValid(const ShRestirGiReservoir reservoir, const float3 currentNormal)
+bool q2GiHistoryValidTol(const ShRestirGiReservoir reservoir, const float3 currentNormal, const float minNormalDot)
 {
     const uint age = (globalUniform.frameId - q2GiUnpackFrame(reservoir.pad)) & 0xFFFFu;
 
@@ -114,7 +114,12 @@ bool q2GiHistoryValid(const ShRestirGiReservoir reservoir, const float3 currentN
 
     const float3 historyNormal = q2GiUnpackNormal(reservoir.pad);
     const float3 normal = normalize(currentNormal);
-    return dot(historyNormal, normal) >= 0.9;
+    return dot(historyNormal, normal) >= minNormalDot;
+}
+
+bool q2GiHistoryValid(const ShRestirGiReservoir reservoir, const float3 currentNormal)
+{
+    return q2GiHistoryValidTol(reservoir, currentNormal, 0.9);
 }
 
 bool q2GiUsable(const ShRestirGiReservoir reservoir)
