@@ -79,6 +79,14 @@ float globalLightSolidAngleProxy(const ShLightEncoded encoded, const float3 p)
         return calcSolidAngleForSphere(r, max(distance(l.center, p), r));
     }
 
+    else if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+    {
+        const DtalGroupLight g = decodeAsDtalGroupLight(encoded);
+        const float r = max(g.boundsRadius, 2.5e-6);
+
+        return calcSolidAngleForSphere(r, max(distance(g.center, p), r));
+    }
+
     return calcSolidAngleForSphere(encoded.data_0.w, max(length(encoded.data_0.xyz - p), encoded.data_0.w));
 }
 

@@ -1,3 +1,20 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+
 #pragma once
 
 #include <cstddef>
@@ -235,4 +252,29 @@ const EditorLight *BaselineMapLightAt(int32_t lightIndex,
 const EditorLight *BaselineCustomLightAt(int32_t customIndex,
                                          const std::vector<EditorLight> &customLights,
                                          const std::vector<EditorLight> &baselineCustomLights);
+
+struct EditorLightClipboard
+{
+    std::vector<EditorLight> lights;
+    float copyCameraPos[3] = {};
+    float copyCameraForward[3] = {};
+    uint32_t pasteCount = 0;
+};
+
+// Snapshots selected scene and/or custom lights into sanitized templates (offset folded into
+// position, emitter/classname metadata cleared) ordered ascending by index.
+std::vector<EditorLight> BuildCopiedLights(const std::vector<EditorLight> &sceneLights,
+                                           const std::vector<int32_t> &selectedScene,
+                                           int32_t singleScene,
+                                           const std::vector<EditorLight> &customLights,
+                                           const std::vector<int32_t> &selectedCustom,
+                                           int32_t singleCustom);
+
+// Produces pasted custom lights from `clipboard` at the current camera: steps upward in place when
+// the camera has barely moved/turned, or places the group's centroid ahead of the moved camera.
+std::vector<EditorLight> BuildPastedLights(EditorLightClipboard &clipboard,
+                                           const float cameraPos[3],
+                                           const float cameraForward[3],
+                                           float stepUnits = 16.0f,
+                                           float spawnDistanceUnits = 96.0f);
 

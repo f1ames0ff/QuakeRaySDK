@@ -17,7 +17,12 @@
 
 #pragma once
 
+#include <cstdint>
+#include <string>
+
 #include <qray/qray.h>
+
+struct EditorLevelSky;
 
 // The Global tab of the game editor, as a record. Every field mirrors one of the
 // `QRE_G_*` rows in Quake/qr_editor.c and defaults to the cvar value the game ships
@@ -67,6 +72,23 @@ struct EditorRenderSettings
     float sunDiscScale = 4.0f;
     float sunColor[3] = { 1.0f, 0.933f, 0.749f };
     float sunDiscSize = 1.0f;
+
+    // Procedural sky: time of day, atmosphere, moon and night starfield.
+    bool timeOfDayEnable = false;           // rt_sky_time_enable
+    float timeOfDay = 14.0f;                // rt_sky_time (0..24 h)
+    float timeOfDaySpeed = 0.0f;            // rt_sky_time_speed (hours per real minute)
+    float skyLatitude = 35.0f;              // rt_sky_latitude (-80..80 deg)
+    float skyAzimuth = 0.0f;                // rt_sky_azimuth (-180..180 deg)
+    float atmosphereDensity = 1.0f;         // rt_sky_atmosphere_density (0..4)
+    float atmosphereMie = 1.0f;             // rt_sky_mie (0..4)
+    float atmosphereOzone = 1.0f;           // rt_sky_ozone (0..4)
+    bool starsEnabled = true;               // rt_sky_stars_enable
+    float starDensity = 1.0f;               // rt_sky_stars_density (0..4)
+    float starIntensity = 1.0f;             // rt_sky_stars (0..5)
+    float moonIntensity = 1.0f;             // rt_sky_moon (0..4)
+    float moonColor[3] = { 190.0f / 255.0f, 210.0f / 255.0f, 1.0f }; // rt_sky_moon_color
+    float moonSize = 1.0f;                  // rt_sky_moon_size (0..10)
+    float moonPhase = 0.85f;                // rt_sky_moon_phase (0..1, <0 auto)
 
     // God rays
     bool godRays = true;
@@ -181,8 +203,9 @@ struct EditorRenderSettings
     bool transparencyFroxel = true;     // rt_transparency_froxel
     int32_t transparencyFroxelQuality = 1; // rt_transparency_froxel_quality (0..2)
     float transparencyFroxelBlend = 1.0f; // rt_transparency_froxel_blend
-    float giLevel = 1.0f;               // rt_gi_level
+    float giLevel = 2.0f;               // rt_gi_level
     float neeSamples = 2.0f;            // rt_nee_samples
+    bool emissiveNee = true;            // rt_emissive_nee
     uint32_t shadowRays = 2;            // rt_shadowrays
     float sensitivityDirect = 0.4f;     // rt_sensit_dir
     float sensitivityIndirect = 0.06f;  // rt_sensit_indir
@@ -232,7 +255,7 @@ struct EditorRenderSettings
 
     // System / DTAL (Direct Triangular Area Lights) cvars matching qr_editor.c.
     bool pauseWorld = false;
-    bool dtalProxy = true;                 // rt_dtal_proxy
+    bool dtalProxy = false;                // rt_dtal_proxy
     float dtalClearance = 1.0f;            // rt_dtal_clearance
     int32_t dtalMaxPolys = 64;             // rt_dtal_maxpolys
     float dtalMinArea = 0.0f;              // rt_dtal_minarea
@@ -325,8 +348,19 @@ struct EditorFrameParams
 // fog's ambient, and a scene without a sky texture -- or a null pointer -- falls back to
 // the authored sky colour, which is the only colour such a scene has to stand for its sky.
 void BuildEditorFrameParams(const EditorRenderSettings &settings, const float sunDirection[3],
+                            const float moonDirection[3], float celestialRotationRad,
                             float sunIntensity, const float viewerPosition[3],
                             const float *skyFlatColor, EditorFrameParams &out);
+
+// Computes celestial sun/moon unit directions (pointing toward the bodies) and diurnal rotation
+// from time-of-day settings or manual pitch/yaw.
+void ComputeEditorCelestialFrame(const EditorRenderSettings &settings, const EditorSunState &sun,
+                                 double elapsedSeconds, float outSunDir[3], float outMoonDir[3],
+                                 float &outCelestialRotationRad);
+
+// Evaluates ground-level atmospheric transmittance for directional world sun lighting.
+void EvalEditorSunGroundTransmittance(const EditorRenderSettings &settings,
+                                      const float sunDirection[3], float outTrans[3]);
 
 // The vertical field of view the game draws `settings` at in a window of this size, ported
 // from AdaptFovx and CalcFovy (Quake/gl_screen.c). The game states a 4:3 horizontal `fov`,
@@ -337,3 +371,19 @@ float EditorFovYRadians(const EditorRenderSettings &settings, float width, float
 
 // Computes sun pitch/yaw matching RT_UpdateSunEditor from a unit view/ray direction towards the sun.
 void ApplySunDirectionFromRay(const float direction[3], EditorSunState &sun);
+
+// Parses and applies one `sky:` key or global `config.cfg` cvar text to `settings`/`sun`.
+void ApplyEditorSkyText(const std::string &name, const std::string &text,
+                        EditorRenderSettings &settings, EditorSunState &sun);
+void ApplyEditorSkyScope(const EditorLevelSky &sky, bool onlySet,
+                         EditorRenderSettings &settings, EditorSunState &sun);
+bool ApplyEditorGlobalSettingText(const std::string &name, const std::string &text,
+                                  EditorRenderSettings &settings, EditorSunState &sun);
+int ApplyEditorConfigText(const std::string &text, EditorRenderSettings &settings,
+                          EditorSunState &sun);
+
+// Unit direction vector pointing towards the authored sun from `sun.pitch`/`sun.yaw`.
+void EditorSunDirectionToSun(const EditorSunState &sun, float outDir[3]);
+
+// Evaluates Quake's 12 standard light style strings (0..11) at `timeSeconds` (10 Hz).
+float EvaluateEditorLightStyle(int32_t styleIndex, double timeSeconds);

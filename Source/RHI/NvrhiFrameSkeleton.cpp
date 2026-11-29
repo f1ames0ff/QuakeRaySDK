@@ -185,9 +185,9 @@ const RhiPresentParams PRESENT_PARAMS =
 const uint32_t PRESENT_PARAMS_VERSIONS = 4;
 
 constexpr uint32_t kLightShaftVolumeSizes[3][3] = {
-    { 256u, 144u,  80u },
-    { 384u, 216u,  96u },
-    { 448u, 256u, 128u },
+    { 128u,  72u,  64u },
+    { 192u, 108u,  96u },
+    { 256u, 144u, 128u },
 };
 
 constexpr float kLightShaftTeleportDistMeters = 6.4f;
@@ -269,6 +269,36 @@ void PopulateGodRaysParams(const NvrhiFrameSkeleton::SkyFrameInputs::GodRays &sr
     dst.accumDebugMode = src.lightShaftDebug;
 
     CopySkyLightShafts(src, dst.lightShafts);
+}
+
+struct CloudShadowTargets
+{
+    RhiRtDirectPass *direct = nullptr;
+    RhiRtIndirectPass *indirect = nullptr;
+    RhiRtGodRaysPass *godRays = nullptr;
+    RhiLightShaftVolumePass *lightShaftVolume = nullptr;
+};
+
+void BindCloudShadowTargets(const CloudShadowTargets &targets,
+                            nvrhi::ITexture *shadowTexture,
+                            nvrhi::ISampler *shadowSampler)
+{
+    if (targets.direct != nullptr)
+    {
+        targets.direct->SetCloudShadow(shadowTexture, shadowSampler);
+    }
+    if (targets.indirect != nullptr)
+    {
+        targets.indirect->SetCloudShadow(shadowTexture, shadowSampler);
+    }
+    if (targets.godRays != nullptr)
+    {
+        targets.godRays->SetCloudShadow(shadowTexture, shadowSampler);
+    }
+    if (targets.lightShaftVolume != nullptr)
+    {
+        targets.lightShaftVolume->SetCloudShadow(shadowTexture, shadowSampler);
+    }
 }
 
 }
@@ -1591,18 +1621,14 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
                                                     sky.cloudsShadowParams, sky.cloudsQuality);
                 EndGpuPass(commandList, frameIndex, GPU_PASS_CLOUDS);
                 proceduralSkyPass->SetCloudLayer(cloudsPass->GetLayerTexture(), cloudsPass->GetLayerSampler());
-                if (rtDirectPass != nullptr)
-                {
-                    rtDirectPass->SetCloudShadow(cloudsPass->GetShadowTexture(), cloudsPass->GetShadowSampler());
-                }
-                if (rtIndirectPass != nullptr)
-                {
-                    rtIndirectPass->SetCloudShadow(cloudsPass->GetShadowTexture(), cloudsPass->GetShadowSampler());
-                }
-                if (godRaysPass != nullptr)
-                {
-                    godRaysPass->SetCloudShadow(cloudsPass->GetShadowTexture(), cloudsPass->GetShadowSampler());
-                }
+                BindCloudShadowTargets(
+                    { rtDirectPass, rtIndirectPass, godRaysPass, lightShaftVolumePass },
+                    cloudsPass->GetShadowTexture(), cloudsPass->GetShadowSampler());
+            }
+            else
+            {
+                BindCloudShadowTargets({ nullptr, nullptr, nullptr, lightShaftVolumePass },
+                                       nullptr, nullptr);
             }
 
             BeginGpuPass(commandList, frameIndex, GPU_PASS_SKY);
@@ -3248,11 +3274,12 @@ bool NvrhiFrameSkeleton::TryRenderGodRaysShadowMap(nvrhi::ICommandList *pCommand
 
 bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *pCommandList,
                                                             uint32_t frameIndex,
-                                                            const SkyFrameInputs::GodRays &godRays,
+                                                            const SkyFrameInputs &sky,
                                                             const ShGlobalUniform *pUniform,
                                                             bool froxelSunActive,
                                                             RhiRtGodRaysPass::Params &godRaysParams)
 {
+    const SkyFrameInputs::GodRays &godRays = sky.godRays;
     const bool lightShaftsActive = godRaysParams.lightShaftCount > 0u;
     if (!lightShaftsActive || lightShaftVolumePass == nullptr || !lightShaftVolumePass->IsCreated())
     {
@@ -3299,10 +3326,13 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
 
     nvrhi::BindingSetHandle volumeLightSet =
         rtDirectPass != nullptr ? rtDirectPass->GetLightSet(frameIndex) : nullptr;
+    const RhiLightShaftVolumePass::DepthBoundsInput depthBounds{
+        sky.framebuffers, sky.width, sky.height,
+    };
     if (lightShaftVolumePass->Render(
             pCommandList, frameIndex, worldUniformBuffer.Get(),
             accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
-            volumeLightSet.Get(), volumeParams))
+            volumeLightSet.Get(), volumeParams, depthBounds))
     {
         godRaysPass->SetLightShaftVolume(lightShaftVolumePass->GetTexture(frameIndex),
                                          lightShaftVolumePass->GetInjectionTexture(frameIndex),
@@ -3370,7 +3400,7 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
         effectiveModes.sunShadowMapNeeded = shadowRendered;
         effectiveModes.traceReflections = modes.traceReflections && shadowRendered;
         PopulateGodRaysParams(sky.godRays, shadowMapVP, shadowMapDepthScale, effectiveModes, godRaysParams);
-        PrepareLightShaftVolumeForGodRays(pCommandList, frameIndex, sky.godRays, pUniform,
+        PrepareLightShaftVolumeForGodRays(pCommandList, frameIndex, sky, pUniform,
                                           effectiveModes.froxelSunActive, godRaysParams);
         reflectionsPending = godRaysPass->RenderInput(
             pCommandList, frameIndex, sky.framebuffers, sky.width, sky.height,

@@ -82,7 +82,6 @@ void main()
 
     const uint cluster = framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r;
     const int  gridCell = q2GetLightGridCell(surf.position);
-
     const float metallic = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).x;
     const float ndotv = max(dot(surf.normal, surf.toViewerDir), 0.0);
     const float f0Lum = lerp(BRDF_MIN_SPECULAR_COLOR, 0.85, metallic);
