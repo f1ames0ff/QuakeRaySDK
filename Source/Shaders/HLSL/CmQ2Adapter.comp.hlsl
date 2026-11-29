@@ -591,6 +591,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     // LF: indirect diffuse SH converted to the YCoCg luma-SH + chroma format
     const Q2SH lf = q2IrradianceToSH(indir.r, indir.g, indir.b);
-    framebufQ2ColorLF_SH[pix] = lf.shY * Q2_STORAGE_SCALE_LF;
-    framebufQ2ColorLF_COCG[pix] = float4(lf.CoCg * Q2_LF_CHROMA_TO_RADIANCE * Q2_STORAGE_SCALE_LF, 0.0, 0.0);
+    const float4 rawLfShY = lf.shY * Q2_STORAGE_SCALE_LF;
+    const float2 rawLfCoCg = lf.CoCg * Q2_LF_CHROMA_TO_RADIANCE * Q2_STORAGE_SCALE_LF;
+    const float4 lfShY = all(isfinite(rawLfShY))
+        ? clamp(rawLfShY, (float4)-65000.0, (float4)65000.0)
+        : (float4)0.0;
+    const float2 lfCoCg = all(isfinite(rawLfCoCg))
+        ? clamp(rawLfCoCg, (float2)-65000.0, (float2)65000.0)
+        : (float2)0.0;
+    framebufQ2ColorLF_SH[pix] = float4(lfShY.xyz, max(lfShY.w, 0.0));
+    framebufQ2ColorLF_COCG[pix] = float4(lfCoCg, 0.0, 0.0);
 }

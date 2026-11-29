@@ -200,15 +200,6 @@ void filter_image(
 
             Q2SH c_lf = q2LoadSH(img_lf_shY, img_lf_CoCg, p_lowres);
 
-            const float center_lum_safe = max(color_center_lf.shY.w, 1e-4);
-            const float lum_ratio = max(c_lf.shY.w, 0.0) / center_lum_safe;
-            // Suppress bright-outlier samples unconditionally so dark indoor pixels never
-            // pull high-luminance neighbours across corners or apertures.
-            if(push.iteration == 3)
-                w_lf *= clamp(1.5 - lum_ratio * 0.25, 0.0, 1.0);
-            else
-                w_lf *= clamp(2.0 - lum_ratio * 0.0625, 0.0, 1.0);
-
             q2AccumulateSH(sum_color_lf, c_lf, w_lf);
             sum_w_lf += w_lf;
         }
@@ -244,6 +235,11 @@ void deflicker_image(
     Q2SH color_center_lf = q2LoadSH(img_lf_shY, img_lf_CoCg, ipos_lowres);
 
     const float lum_center = color_center_lf.shY.w;
+    if(!isfinite(lum_center))
+    {
+        filtered_lf = q2InitSH();
+        return;
+    }
     if(lum_center <= 0.0)
     {
         filtered_lf = color_center_lf;
@@ -310,8 +306,10 @@ void deflicker_image(
                 continue;
 
             const float n_lum = q2LoadSH(img_lf_shY, img_lf_CoCg, p_lowres).shY.w;
-            sum_lum += n_lum;
-            max_lum1 = max(max_lum1, n_lum);
+            if(!isfinite(n_lum))
+                continue;
+            sum_lum += max(n_lum, 0.0);
+            max_lum1 = max(max_lum1, max(n_lum, 0.0));
             num_neighbors++;
         }
     }
@@ -333,7 +331,8 @@ void deflicker_image(
         trimmed_count -= 1;
     }
 
-    float limit = (max(0.0, trimmed_sum) / (float)max(trimmed_count, 1)) * Q2_FLT_ATROUS_DEFLICKER_LF;
+    const float mean_limit = (max(0.0, trimmed_sum) / (float)max(trimmed_count, 1)) * Q2_FLT_ATROUS_DEFLICKER_LF;
+    const float limit = max(mean_limit, 0.5 * Q2_STORAGE_SCALE_LF);
     if(lum_center > limit)
     {
         float ratio = limit / lum_center;
