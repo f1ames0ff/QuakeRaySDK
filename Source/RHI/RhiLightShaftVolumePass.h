@@ -122,6 +122,8 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
+    bool HasAllocatedTargets() const { return targetsAllocated; }
+    void ReleaseTargets();
 
     bool Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
@@ -189,9 +191,10 @@ private:
     nvrhi::ComputePipelineHandle assignPipeline;
     nvrhi::SamplerHandle sampler;
 
-    uint32_t volumeSizeX = VOLUME_SIZE_X;
-    uint32_t volumeSizeY = VOLUME_SIZE_Y;
-    uint32_t volumeSizeZ = VOLUME_SIZE_Z;
+    uint32_t volumeSizeX = 0;
+    uint32_t volumeSizeY = 0;
+    uint32_t volumeSizeZ = 0;
+    bool targetsAllocated = false;
     bool historyReset = true;
 
     Target targets[MAX_FRAMES_IN_FLIGHT];

@@ -20,6 +20,7 @@
 #include "Smoke.hlsli"
 #include "Q2ClusterLights.hlsli"
 #include "SmokeLight.hlsli"
+#include "TransparencyFroxels.hlsli"
 
 // Like DESC_SET_RANDOM in RaygenPrimary.hlsli this is the position itself: the reflect/refract
 // pipeline's fifth layout is this module's one-item proxy layout.
@@ -176,7 +177,7 @@ bool intersectParticleTriangle(const ShParticleProxy proxy, const float3 origin,
     return true;
 }
 
-float3 particleProxyAmbient(const int2 cbPix)
+float3 particleProxyAmbient(const int2 cbPix, const float3 worldPos)
 {
     const int2 lfPix = int2(clamp(cbPix / Q2_GRAD_DWN, (int2)0,
                                   int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN -
@@ -188,7 +189,8 @@ float3 particleProxyAmbient(const int2 cbPix)
     lf.shY /= Q2_STORAGE_SCALE_LF;
     lf.CoCg /= Q2_STORAGE_SCALE_LF;
 
-    return q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+    const float3 ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+    return q2BlendTransparencyFroxelAmbient(worldPos, ambient, SMOKE_AMBIENT_GAIN);
 }
 
 // The one inline query of the pixel: the same shadow-ray flags-and-commit shape SmokeLight.hlsli
@@ -301,9 +303,11 @@ ShParticleHit traceParticleProxy(const float3 origin, const float3 dir, const fl
     else
     {
         const float3 normDir = normalize(dir);
-        const float3 lighting = smokeLightAt(origin + t * normDir, proxy.cluster, 0.0,
+        const float3 hitPos = origin + t * normDir;
+        const float3 lighting = smokeLightAt(hitPos, proxy.cluster, 0.0,
                                              proxy.direct, 0.0);
-        const float3 factor = proxy.gain * max(lighting + particleProxyAmbient(cbPix), (float3)proxy.lightFloor);
+        const float3 factor = proxy.gain * max(lighting + particleProxyAmbient(cbPix, hitPos),
+                                               (float3)proxy.lightFloor);
         rgb = texel.rgb * vertexColor.rgb * factor;
     }
 

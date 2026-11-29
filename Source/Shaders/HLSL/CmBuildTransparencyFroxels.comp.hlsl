@@ -47,7 +47,9 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float3 position = Q2_FROXEL_BOX_ORIGIN + (float3(x, y, z) + 0.5) * cell;
 
     float sh[4][3];
-    const bool hasVolume = q2InterpolateLightVolumeSh(position, sh);
+    const bool hasVolume = globalUniform.lightVolumeParams.x > 0.5 &&
+                           q2InterpolateLightVolumeSh(position, sh) &&
+                           isfinite(sh[0][0]);
 
     if (!hasVolume)
     {
@@ -55,16 +57,22 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         {
             for (uint channel = 0u; channel < 3u; channel++)
             {
-                sh[band][channel] = 0.0;
+                transparencyFroxels[probeIndex].sh[band][channel] = 0.0;
             }
         }
+        // Negative L0.r sentinel marks invalid/unlit wall or disabled-volume probes so trilinear
+        // consumers normalize only valid corners and preserve fallback ambient.
+        transparencyFroxels[probeIndex].sh[0][0] = -1.0;
+        return;
     }
 
     for (uint band = 0u; band < 4u; band++)
     {
         for (uint channel = 0u; channel < 3u; channel++)
         {
-            transparencyFroxels[probeIndex].sh[band][channel] = isfinite(sh[band][channel]) ? sh[band][channel] : 0.0;
+            const float value = isfinite(sh[band][channel]) ? sh[band][channel] : 0.0;
+            transparencyFroxels[probeIndex].sh[band][channel] =
+                (band == 0u) ? max(value, 0.0) : value;
         }
     }
 }

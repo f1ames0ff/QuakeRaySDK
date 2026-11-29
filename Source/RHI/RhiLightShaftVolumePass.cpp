@@ -249,14 +249,29 @@ bool RhiLightShaftVolumePass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    if (!CreateVolumeTargets())
-    {
-        LogMessage(print, "Warning: RHI: failed to create a light-shaft volume target");
-        return false;
-    }
-
+    // 3D volume targets (90-448 MiB depending on quality) are allocated lazily on the first
+    // active Render() so disabled or unused light shafts consume zero 3D target VRAM.
     created = true;
     return true;
+}
+
+void RhiLightShaftVolumePass::ReleaseTargets()
+{
+    if (!targetsAllocated)
+    {
+        return;
+    }
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        RetireTarget(targets[i]);
+    }
+
+    volumeSizeX = 0;
+    volumeSizeY = 0;
+    volumeSizeZ = 0;
+    targetsAllocated = false;
+    historyReset = true;
 }
 
 void RhiLightShaftVolumePass::RetireTarget(Target &target)
@@ -371,6 +386,10 @@ bool RhiLightShaftVolumePass::CreateVolumeTargets()
         RetireTarget(targets[i]);
         if (!AllocateTargetResources(i, lightListEntries))
         {
+            for (uint32_t j = 0; j < MAX_FRAMES_IN_FLIGHT; j++)
+            {
+                RetireTarget(targets[j]);
+            }
             return false;
         }
     }
@@ -379,6 +398,10 @@ bool RhiLightShaftVolumePass::CreateVolumeTargets()
     {
         if (!CreateTargetBindingSets(i))
         {
+            for (uint32_t j = 0; j < MAX_FRAMES_IN_FLIGHT; j++)
+            {
+                RetireTarget(targets[j]);
+            }
             return false;
         }
     }
@@ -453,7 +476,8 @@ bool RhiLightShaftVolumePass::EnsureVolumeSize(const Params &params)
     const uint32_t requestedY = std::clamp(params.volumeSizeY, 32u, 512u);
     const uint32_t requestedZ = std::clamp(params.volumeSizeZ, 16u, 256u);
 
-    if (requestedX == volumeSizeX && requestedY == volumeSizeY && requestedZ == volumeSizeZ)
+    if (targetsAllocated &&
+        requestedX == volumeSizeX && requestedY == volumeSizeY && requestedZ == volumeSizeZ)
     {
         return true;
     }
@@ -461,7 +485,16 @@ bool RhiLightShaftVolumePass::EnsureVolumeSize(const Params &params)
     volumeSizeX = requestedX;
     volumeSizeY = requestedY;
     volumeSizeZ = requestedZ;
-    return CreateVolumeTargets();
+    targetsAllocated = CreateVolumeTargets();
+    if (!targetsAllocated)
+    {
+        LogMessage(print, "Warning: RHI: failed to create a light-shaft volume target");
+        volumeSizeX = 0;
+        volumeSizeY = 0;
+        volumeSizeZ = 0;
+        return false;
+    }
+    return true;
 }
 
 bool RhiLightShaftVolumePass::IsTargetReady(const Target &target) const

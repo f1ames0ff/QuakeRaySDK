@@ -33,10 +33,12 @@
 #include "Const.h"
 #include "Generated/ShaderCommonC.h"
 #include "GeometryBounds.h"
+#include "TransparencyFroxelVolume.h"
 #include "RHI/NvrhiContext.h"
 #include "RHI/NvrhiFrameSkeleton.h"
 #include "RHI/RhiAccelStructs.h"
 #include "RHI/RhiFrameContext.h"
+#include "RHI/RhiRtDirectPass.h"
 
 using namespace qray;
 
@@ -741,9 +743,45 @@ static void FillUniformTonemappingAndSky(ShGlobalUniform *gu,
     }
 }
 
-void FillConfiguredIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIlluminationParams &illum)
+static uint32_t CompactLocalLightVolumes(const QrDrawFrameIlluminationParams &illum,
+                                         float (&outLocalParams)[32])
 {
-    const uint32_t localVolumeCount = std::min<uint32_t>(illum.lightVolumeLocalCount, QR_LIGHT_VOLUME_MAX_LOCAL);
+    const uint32_t requested = std::min<uint32_t>(illum.lightVolumeLocalCount, QR_LIGHT_VOLUME_MAX_LOCAL);
+    uint32_t activeCount = 0u;
+
+    for (uint32_t i = 0; i < requested; i++)
+    {
+        const QrLightVolumeLocal &src = illum.lightVolumeLocal[i];
+        const bool validOrigin = std::isfinite(src.origin.data[0]) &&
+                                 std::isfinite(src.origin.data[1]) &&
+                                 std::isfinite(src.origin.data[2]);
+        if (!validOrigin || !std::isfinite(src.bounds) || !(src.bounds > 0.0f))
+        {
+            continue;
+        }
+
+        float *dst = &outLocalParams[activeCount * 4u];
+        dst[0] = src.origin.data[0];
+        dst[1] = src.origin.data[1];
+        dst[2] = src.origin.data[2];
+        dst[3] = src.bounds;
+        activeCount++;
+    }
+
+    for (uint32_t i = activeCount; i < 8u; i++)
+    {
+        float *dst = &outLocalParams[i * 4u];
+        dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
+    }
+
+    return activeCount;
+}
+
+void FillConfiguredIdTech8Uniforms(ShGlobalUniform *gu,
+                                   const QrDrawFrameIlluminationParams &illum,
+                                   bool volumeSplitReady)
+{
+    const uint32_t localVolumeCount = CompactLocalLightVolumes(illum, gu->lightVolumeLocalParams);
     gu->lightVolumeParams[0] = illum.lightVolumeEnabled != 0 ? 1.0f : 0.0f;
     gu->lightVolumeParams[1] = std::clamp(illum.lightVolumeWeight, 0.0f, 1.0f);
     gu->lightVolumeParams[2] = float(std::clamp(illum.lightVolumeRays, 16u, 64u));
@@ -751,10 +789,10 @@ void FillConfiguredIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIllumin
 
     gu->radianceCacheParams[0] = illum.radianceCacheEnabled != 0 ? 1.0f : 0.0f;
     gu->radianceCacheParams[1] = std::max(illum.radianceCacheCellSize, 0.01f);
-    gu->radianceCacheParams[2] = std::max(illum.radianceCacheLodDistance, 1.0f);
+    gu->radianceCacheParams[2] = std::max(illum.radianceCacheLodDistance, 0.25f);
     gu->radianceCacheParams[3] = std::max(illum.radianceCacheAge, 0.0f);
 
-    gu->radianceSplitParams[0] = illum.radianceCacheSplitEnabled != 0 ? 1u : 0u;
+    gu->radianceSplitParams[0] = (illum.radianceCacheSplitEnabled != 0 && volumeSplitReady) ? 1u : 0u;
     for (uint32_t i = 1; i < 4; i++)
     {
         gu->radianceSplitParams[i] = 0u;
@@ -765,52 +803,28 @@ void FillConfiguredIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIllumin
         gu->giReservoirParams[i] = 0u;
     }
 
-    uint32_t froxelWidth = 64u;
-    uint32_t froxelHeight = 32u;
-    if (illum.transparencyFroxelQuality == 0u)
-    {
-        froxelWidth = 32u;
-        froxelHeight = 16u;
-    }
-    else if (illum.transparencyFroxelQuality == 2u)
-    {
-        froxelWidth = 128u;
-        froxelHeight = 64u;
-    }
+    uint32_t froxelDims[3] = {};
+    TransparencyFroxelVolume::GetTierDimensions(illum.transparencyFroxelQuality, froxelDims);
     gu->transparencyFroxelParams[0] = illum.transparencyFroxelEnabled == 2u
         ? 2u
         : (illum.transparencyFroxelEnabled != 0u ? 1u : 0u);
-    gu->transparencyFroxelParams[1] = froxelWidth;
-    gu->transparencyFroxelParams[2] = froxelHeight;
-    gu->transparencyFroxelParams[3] = froxelWidth;
+    gu->transparencyFroxelParams[1] = froxelDims[0];
+    gu->transparencyFroxelParams[2] = froxelDims[1];
+    gu->transparencyFroxelParams[3] = froxelDims[2];
     gu->transparencyFroxelBlendParams[0] = std::clamp(illum.transparencyFroxelBlend, 0.0f, 1.0f);
     gu->transparencyFroxelBlendParams[1] = 0.0f;
     gu->transparencyFroxelBlendParams[2] = 0.0f;
     gu->transparencyFroxelBlendParams[3] = 0.0f;
-
-    for (uint32_t i = 0; i < 8; i++)
-    {
-        float *dst = &gu->lightVolumeLocalParams[i * 4];
-        if (i < localVolumeCount)
-        {
-            const QrLightVolumeLocal &src = illum.lightVolumeLocal[i];
-            dst[0] = src.origin.data[0];
-            dst[1] = src.origin.data[1];
-            dst[2] = src.origin.data[2];
-            dst[3] = std::max(src.bounds, 0.0f);
-        }
-        else
-        {
-            dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
-        }
-    }
 }
 
-void FillIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIlluminationParams *illum)
+void FillIdTech8Uniforms(ShGlobalUniform *gu,
+                         const QrDrawFrameIlluminationParams *illum,
+                         const RhiRtDirectPass *rtDirectPass)
 {
+    const bool volumeSplitReady = rtDirectPass != nullptr && rtDirectPass->IsVolumeSplitReady();
     if (illum != nullptr && illum->idTech8Configured != QR_FALSE)
     {
-        FillConfiguredIdTech8Uniforms(gu, *illum);
+        FillConfiguredIdTech8Uniforms(gu, *illum, volumeSplitReady);
         return;
     }
 
@@ -822,7 +836,7 @@ void FillIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIlluminationParam
     gu->radianceCacheParams[1] = 0.25f;
     gu->radianceCacheParams[2] = 25.6f;
     gu->radianceCacheParams[3] = 30.0f;
-    gu->radianceSplitParams[0] = 1u;
+    gu->radianceSplitParams[0] = volumeSplitReady ? 1u : 0u;
     for (uint32_t i = 1; i < 4; i++)
     {
         gu->radianceSplitParams[i] = 0u;
@@ -833,9 +847,9 @@ void FillIdTech8Uniforms(ShGlobalUniform *gu, const QrDrawFrameIlluminationParam
         gu->transparencyFroxelBlendParams[i] = i == 0 ? 1.0f : 0.0f;
     }
     gu->transparencyFroxelParams[0] = 1u;
-    gu->transparencyFroxelParams[1] = 64u;
-    gu->transparencyFroxelParams[2] = 32u;
-    gu->transparencyFroxelParams[3] = 64u;
+    gu->transparencyFroxelParams[1] = TransparencyFroxelVolume::kDimX;
+    gu->transparencyFroxelParams[2] = TransparencyFroxelVolume::kDimY;
+    gu->transparencyFroxelParams[3] = TransparencyFroxelVolume::kDimZ;
     for (uint32_t i = 0; i < 8 * 4; i++)
     {
         gu->lightVolumeLocalParams[i] = 0.0f;
@@ -1054,7 +1068,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->sunBounce[1]               = 1.0f;
     }
 
-    FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams);
+    FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams, rhiRtDirectPass.get());
 
     if( drawInfo.pBloomParams != nullptr )
     {

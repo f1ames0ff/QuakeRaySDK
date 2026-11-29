@@ -17,12 +17,15 @@ cluster-less hosts and Quake BSP hosts.
    - Temporal history remaps `prev.lightIndex` through `BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR` before G-buffer surface validation and 4 spatial taps, eliminating single-frame flashes when dynamic lights spawn or expire.
 
 3. **World Radiance Cache (`RadianceCache.{h,cpp}`, `RadianceCache.hlsli`)**
-   - 262,144 entries x 32 B (8 MiB, Set 6 bindings 19 & 22) keyed by spatial cell, LOD distance, 9-bit quantized normal, and 4-slot linear probing.
+   - 262,144 entries x 32 B (8 MiB, Set 6 binding 19) + 262,144 x 4 B active tags (1 MiB, Set 6 binding 22) = **9 MiB total**, keyed by spatial cell, LOD distance, 9-bit quantized normal, and 4-slot linear probing.
    - Populated on first indirect bounces (`RtQ2Indirect.rgen.hlsl`) and queried/populated during volume probe shading.
+   - Automatically cleared when runtime `radianceCacheParams` (`cellSize` / `lodDistance`) change or on world-cache invalidation.
 
-4. **Cascaded & Local Irradiance Volumes (`LightVolume.{h,cpp}`, `LightVolumeGpu.hlsli`, `LightVolumeShade.hlsli`, `RtLightVolume*.rgen.hlsl`)**
-   - 6 spatial cascades (16^3 each) + up to 8 host-placed 10^3 local SH4 probe volumes (48 B/probe, 7.3 MiB, Set 6 binding 18).
-   - Supports monolithic trace+shade (`RtLightVolume.rgen.hlsl`) and split visibility + deferred cache shading (`RtLightVolumeShade.rgen.hlsl` over Set 6 binding 21 hit records).
+4. **Cascaded & Local Irradiance Volumes (`LightVolume.{h,cpp}`, `LightVolumeGpu.hlsli`, `LightVolumeShade.hlsli`, `RtLightVolume*.rgen.hlsl`, `CmCommitLightVolume.comp.hlsl`)**
+   - 6 spatial cascades (`16^3` each = 24,576 probes) + up to 8 host-placed `10^3` local SH4 probe volumes (8,000 probes) + a 5,096-probe commit staging tail (`37,672 x 64 B` = **2.30 MiB** at Set 6 binding 18).
+   - Probe updates write staged results into the tail (`offset 32,576`) while multi-bounce reads sample the immutable `[0..32,575]` range; `CmCommitLightVolume.comp.hlsl` commits updated probes after shading so intra-dispatch sibling reads never race.
+   - Supports monolithic trace+shade (`RtLightVolume.rgen.hlsl`) and split visibility + deferred cache shading (`RtLightVolumeShade.rgen.hlsl` over Set 6 binding 21 hit records, gated on `RhiRtDirectPass::IsVolumeSplitReady()`). Split hit records are lazily sized to `activeProbes x configuredRays x 64 B` (**4.00 MiB** at default 16 rays / 0 local volumes up to **19.91 MiB** at 64 rays + local volumes; 64 B stand-in when disabled or monolithic).
+   - Editing local volumes performs a ranged clear of only the local-volume probe region (`[24,576..32,575]`), preserving all 6 cascades.
 
 5. **ReSTIR GI + ASVGF Integration (`RestirGiReservoir.h`, `RestirGi.hlsli`, `RtQ2Indirect.rgen.hlsl`)**
    - Ping-pong bounce reservoirs (2 x W x R x 48 B at Set 9 binding 0) paired with screen-space motion vectors (`FB_IMAGE_INDEX_MOTION_DLSS` at Set 10 binding 0).
@@ -30,20 +33,26 @@ cluster-less hosts and Quake BSP hosts.
    - Allocates a 96-byte stand-in buffer when disabled at runtime.
 
 6. **Camera-Centered Transparency Froxels (`TransparencyFroxelVolume.{h,cpp}`, `TransparencyFroxels.hlsli`, `CmBuildTransparencyFroxels.comp.hlsl`)**
-   - Camera-centered 32.0 m SH4 probe cube (Set 6 binding 20, pre-allocated for high tier 128 x 64 x 128).
-   - Quality tiers: `0` = 32x16x32, `1` = 64x32x64, `2` = 128x64x128.
-   - Read by glass paint shading (`GlassPaint.hlsli`) and rasterized particles reconstructed at their view depth (`RsParticle.frag.hlsl`).
+   - Camera-centered 32.0 m Z-up SH4 probe cube (Set 6 binding 20), **lazily allocated for the active tier** (`48 B` stand-in when off, `0.75 MiB` low, `6.00 MiB` medium, `48.00 MiB` high).
+   - Z-up quality tiers (`X x Y x Z`): `0` = `32x32x16`, `1` = `64x64x32`, `2` = `128x128x64`.
+   - Unlit/wall probes and disabled-volume frames write a `sh[0][0] = -1.0` sentinel; trilinear consumers gate on `lightVolumeParams.x > 0.5`, renormalize only valid (`sh[0][0] >= 0.0`) corners, and preserve fallback ambient when no valid corner exists.
+   - Sampled by glass paint shading (`GlassPaint.hlsli`), traced particle stand-ins behind glass (`ParticleProxies.hlsli`), rasterized particles reconstructed at view depth (`RsParticle.frag.hlsl`), and smoke billboards (`RsSmoke.frag.hlsl`) with aligned `SMOKE_AMBIENT_GAIN` scaling and smooth 16 m box-boundary fading.
 
 ## GPU Descriptor Layout & Frame Ordering
 
 - **Set 6 (`RhiRtDirectPass::lightLayout`)** adds bindings:
-  - `12..16, 23`: `Q2_LIGHT_GRID_{OFFSETS,IDS,HEADER,SOURCES,COUNTS,TAIL}`
+  - `12..16, 23`: `Q2_LIGHT_GRID_{OFFSETS,IDS,HEADER,SOURCES,COUNTS,TAIL}` (`CmBuildLightGrid` dispatches `4x4x32` workgroups of `[numthreads(4,4,4)]`)
   - `17`: `Q2_RESTIR_RESERVOIRS`
   - `18, 21`: `Q2_LIGHT_VOLUME_{PROBES,HITS}`
   - `19, 22`: `Q2_RADIANCE_CACHE{,_ACTIVE}`
   - `20`: `Q2_TRANSPARENCY_FROXELS`
 - **Set 9 & Set 10 (`RhiRtIndirectPass`)**: ReSTIR GI reservoirs (UAV 0) and GI motion vectors (SRV 0).
-- **Idempotent `EnsureLightSet`**: `RhiRtDirectPass::EnsureLightSet` caches `frameId` per slot so light copies, light stats fill, `CmBuildLightGrid`, and `CmBuildTransparencyFroxels` execute once per frame before `RhiRtLightShaftVolumePass`, `RhiRtReflRefrPass`, `RhiRtDirectPass`, `RhiRtIndirectPass`, and `RhiRasterOverlayPass`.
+- **Hoisted Prepass & Frame Ordering**: `NvrhiFrameSkeleton::RecordIdTech8LightingPrepass` executes after primary visibility/decals and **before** `RhiLightShaftVolumePass`, `RhiRtReflRefrPass` (`GlassPaint` / `ParticleProxies`), `RhiRtDirectPass`, `RhiRtIndirectPass`, and `RhiRasterOverlayPass`:
+  1. `RhiRtDirectPass::EnsureLightSet` (idempotent per `frameId`: light copies, pending clears, stats fill, and `CmBuildLightGrid`).
+  2. `RhiRtDirectPass::DispatchLightVolume` (monolithic or split `RtLightVolume*.rgen` -> `CmCommitLightVolume.comp` -> UAV barrier on probes & WRC).
+  3. `RhiRtDirectPass::DispatchTransparencyFroxels` (`CmBuildTransparencyFroxels.comp` -> UAV barrier on froxels).
+  Each stage uses its own internal GPU timer query outside `GPU_PASS_REFLREFR` and `GPU_PASS_DIRECT` without altering `QR_GPU_PASS_COUNT`.
+- **Lazy Volumetric Targets & Cache Invalidation Policy**: `RhiLightShaftVolumePass` allocates its 3D frustum targets lazily on the first active frame (and releases them when disabled/idle). Screen-space history invalidation (`InvalidateScreenHistory` on `>2.5 m` jumps, UI returns, or denoiser toggles) is separated from world-cache invalidation (`InvalidateWorldCaches` on static-geometry reload / `preprocessStatic` or `>128 m` teleports).
 
 ## C ABI Defaults & Metric Boundary
 

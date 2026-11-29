@@ -14,8 +14,8 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
-// CPU reference for the transparency froxel irradiance volume: 64 x 32 x 64 froxels,
-// each holding a 4-coefficient RGB SH probe.
+// CPU reference for the transparency froxel irradiance volume: Z-up 64 x 64 x 32 froxels
+// (32 x 32 x 16 low, 128 x 128 x 64 high), each holding a 4-coefficient RGB SH probe.
 
 #pragma once
 
@@ -37,22 +37,33 @@ class TransparencyFroxelVolume
 {
 public:
     static constexpr uint32_t kDimX = 64;
-    static constexpr uint32_t kDimY = 32;
-    static constexpr uint32_t kDimZ = 64;
+    static constexpr uint32_t kDimY = 64;
+    static constexpr uint32_t kDimZ = 32;
     static constexpr uint32_t kProbeCount = kDimX * kDimY * kDimZ;
 
     static constexpr uint32_t kLowDimX = 32;
-    static constexpr uint32_t kLowDimY = 16;
-    static constexpr uint32_t kLowDimZ = 32;
+    static constexpr uint32_t kLowDimY = 32;
+    static constexpr uint32_t kLowDimZ = 16;
+    static constexpr uint32_t kLowProbeCount = kLowDimX * kLowDimY * kLowDimZ;
     static constexpr uint32_t kHighDimX = 128;
-    static constexpr uint32_t kHighDimY = 64;
-    static constexpr uint32_t kHighDimZ = 128;
+    static constexpr uint32_t kHighDimY = 128;
+    static constexpr uint32_t kHighDimZ = 64;
     static constexpr uint32_t kHighProbeCount = kHighDimX * kHighDimY * kHighDimZ;
 
-    TransparencyFroxelVolume();
+    explicit TransparencyFroxelVolume(uint32_t dimX = kDimX,
+                                      uint32_t dimY = kDimY,
+                                      uint32_t dimZ = kDimZ);
+
+    static void GetTierDimensions(uint32_t quality, uint32_t outDims[3]);
+    static void ComputeSnappedOrigin(const float cameraPosition[3],
+                                     const float boxSize[3],
+                                     const uint32_t gridDims[3],
+                                     float outOrigin[3]);
 
     void SetBounds(const float origin[3], const float size[3]);
     bool GetBounds(float outOrigin[3], float outSize[3]) const;
+    void GetDimensions(uint32_t outDims[3]) const;
+    uint32_t GetProbeCount() const;
 
     bool SampleIrradiance(const float position[3], const float normal[3], float outRgb[3]) const;
 
@@ -64,6 +75,7 @@ public:
     static void EvaluateIrradiance(const float sh[4][3], const float normal[3], float outRgb[3]);
 
 private:
+    uint32_t dims[3] = { kDimX, kDimY, kDimZ };
     float origin[3] = {};
     float size[3] = {};
     std::vector<TransparencyFroxelProbe> probes;

@@ -47,11 +47,13 @@
 #define DESC_SET_GLOBAL_UNIFORM 1
 #define DESC_SET_TONEMAPPING    2
 #define DESC_SET_FRAMEBUFFERS   4
+#define DESC_SET_LIGHT_SOURCES  6
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Exposure.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Smoke.hlsli"
 #include "SmokeShade.hlsli"
+#include "TransparencyFroxels.hlsli"
 
 struct RasterizerSmoke_BT
 {
@@ -111,7 +113,8 @@ RsSmokeFragOutput main( [[vk::location(0)]] float4 inColor    : TEXCOORD0,
     lf.shY /= Q2_STORAGE_SCALE_LF;
     lf.CoCg /= Q2_STORAGE_SCALE_LF;
 
-    const float3 ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+    float3 ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+    ambient = q2BlendTransparencyFroxelAmbient(inWorldPos, ambient, SMOKE_AMBIENT_GAIN);
 
     RsSmokeFragOutput o;
     o.outColor = smokeColor(inColor.rgb, inLit + ambient, alpha);

@@ -637,7 +637,7 @@ struct SmokeHarness
 
             const float movingEye[3] = {
                 eye[0] + 0.01f * float(i % 4u),
-                eye[1],
+                eye[1] + m_eyeStepY * float(i % 2u),
                 eye[2],
             };
             if (!SubmitFrame(movingEye, pIllum, renderWidth, renderHeight))
@@ -669,6 +669,7 @@ struct SmokeHarness
 
     uint32_t ValidationErrors() const { return m_validationErrors; }
     QrInstance Instance() const { return m_instance; }
+    void SetEyeStepY(float stepY) { m_eyeStepY = stepY; }
 
 private:
     bool CreateRendererInstance()
@@ -946,6 +947,7 @@ private:
     uint32_t m_readbackRowPitch = 0u;
     uint64_t m_readbackId = 0ull;
     bool m_readbackActive = false;
+    float m_eyeStepY = 0.0f;
     std::vector<uint8_t> m_readbackRaw;
 };
 
@@ -1236,6 +1238,121 @@ bool RunScenario5RestirGiAndResize(SmokeHarness &h)
            Require(sRes.meanLum > 1e-3, "Scenario 5 resize recovery valid");
 }
 
+bool RunScenario6FroxelFallbackPreservation(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.giBounceRays = 1.0f;
+    illum.restirGiEnabled = 1u;
+    illum.lightVolumeEnabled = 0u;
+    illum.radianceCacheEnabled = 0u;
+    illum.radianceCacheSplitEnabled = 0u;
+    illum.transparencyFroxelQuality = 1u;
+    illum.transparencyFroxelBlend = 1.0f;
+
+    auto uploadIndirectOnlyLight = [&](uint32_t) -> bool {
+        const float spotPos[3] = { 0.0f, 4.0f, 2.4f };
+        const float spotCol[3] = { 60.0f, 52.0f, 44.0f };
+        return UploadUpSpot(h.Instance(), 9101ull, spotPos, spotCol);
+    };
+
+    illum.transparencyFroxelEnabled = 0u;
+    Rgba16fImage imgOff;
+    if (!h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, true, uploadIndirectOnlyLight, imgOff))
+    {
+        return false;
+    }
+
+    illum.transparencyFroxelEnabled = 1u;
+    Rgba16fImage imgOnNoVol;
+    if (!h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, true, uploadIndirectOnlyLight, imgOnNoVol))
+    {
+        return false;
+    }
+
+    const RoiStats offPart = AnalyzeRoi(imgOff, 160u, 88u, 216u, 140u);
+    const RoiStats onPart = AnalyzeRoi(imgOnNoVol, 160u, 88u, 216u, 140u);
+    const RoiStats offGlass = AnalyzeRoi(imgOff, 415u, 90u, 535u, 155u);
+    const RoiStats onGlass = AnalyzeRoi(imgOnNoVol, 415u, 90u, 535u, 155u);
+    std::printf("Scenario 6 (lightVolume=0 + froxel=1 fallback): part %.4f->%.4f glass %.4f->%.4f\n",
+                offPart.meanLum, onPart.meanLum, offGlass.meanLum, onGlass.meanLum);
+
+    const bool partPreserved = onPart.meanLum > 1e-3 && onPart.meanLum >= offPart.meanLum * 0.65;
+    const bool glassPreserved = onGlass.meanLum > 1e-4 && onGlass.meanLum >= offGlass.meanLum * 0.65;
+    return Require(partPreserved, "Scenario 6 particle fallback ambient preserved when lightVolume=0") &&
+           Require(glassPreserved, "Scenario 6 glass-paint fallback ambient preserved when lightVolume=0");
+}
+
+bool RunScenario6MovingFroxelFreshness(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    constexpr float kCellCrossStepY = 0.55f;
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.giBounceRays = 1.0f;
+    illum.restirGiEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.transparencyFroxelBlend = 1.0f;
+
+    auto uploadFroxelLights = [&](uint32_t) -> bool {
+        const float pPart[3] = { -1.1f, 2.8f, 2.4f };
+        const float pGlass[3] = { 1.3f, 2.8f, 2.4f };
+        const float colPart[3] = { 8.0f, 3.0f, 2.0f };
+        const float colGlass[3] = { 2.0f, 4.0f, 9.0f };
+        return UploadSpherical(h.Instance(), 9001ull, pPart, colPart, 0.2f) &&
+               UploadSpherical(h.Instance(), 9002ull, pGlass, colGlass, 0.2f);
+    };
+
+    // Baseline at moving camera with froxels off, plus warmup at tier 0 before switching tiers.
+    h.SetEyeStepY(kCellCrossStepY);
+    illum.transparencyFroxelEnabled = 0u;
+    illum.transparencyFroxelQuality = 0u;
+    Rgba16fImage imgBaseMoved;
+    if (!h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, true, uploadFroxelLights, imgBaseMoved))
+    {
+        h.SetEyeStepY(0.0f);
+        return false;
+    }
+
+    // Immediately switch from tier 0 to tier 1 (triggering froxel reallocation + clear) while
+    // crossing a 0.5 m froxel cell boundary on frame 1 so GlassPaint must see freshly filled froxels.
+    illum.transparencyFroxelEnabled = 2u;
+    illum.transparencyFroxelQuality = 1u;
+    Rgba16fImage imgGreenFirst;
+    if (!h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, true, uploadFroxelLights, imgGreenFirst))
+    {
+        h.SetEyeStepY(0.0f);
+        return false;
+    }
+
+    illum.transparencyFroxelEnabled = 1u;
+    illum.transparencyFroxelQuality = 2u;
+    Rgba16fImage imgLitMoved;
+    if (!h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, true, uploadFroxelLights, imgLitMoved))
+    {
+        h.SetEyeStepY(0.0f);
+        return false;
+    }
+    h.SetEyeStepY(0.0f);
+
+    const RoiStats baseGlass = AnalyzeRoi(imgBaseMoved, 415u, 90u, 535u, 155u);
+    const RoiStats greenGlass = AnalyzeRoi(imgGreenFirst, 415u, 90u, 535u, 155u);
+    const RoiStats litPart = AnalyzeRoi(imgLitMoved, 160u, 88u, 216u, 140u);
+    const RoiStats litGlass = AnalyzeRoi(imgLitMoved, 415u, 90u, 535u, 155u);
+    std::printf("Scenario 6 (Moving froxel freshness): glassG %.4f->%.4f litPart=%.4f litGlass=%.4f\n",
+                baseGlass.meanG, greenGlass.meanG, litPart.meanLum, litGlass.meanLum);
+
+    return Require(greenGlass.meanG - baseGlass.meanG > 0.05,
+                   "Scenario 6 moving-camera glass-paint sees fresh froxels on tier-switch frame") &&
+           Require(litPart.meanLum > 1e-4 && litGlass.meanLum > 1e-4,
+                   "Scenario 6 moving-camera froxels stay lit across cell crossings");
+}
+
 bool RunScenario6Froxels(SmokeHarness &h)
 {
     const float eye[3] = { 0.0f, 0.2f, 1.3f };
@@ -1304,7 +1421,9 @@ bool RunScenario6Froxels(SmokeHarness &h)
             return false;
         }
     }
-    return true;
+
+    return RunScenario6FroxelFallbackPreservation(h) &&
+           RunScenario6MovingFroxelFreshness(h);
 }
 
 } // namespace

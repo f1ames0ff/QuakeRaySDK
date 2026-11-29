@@ -150,7 +150,8 @@ float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 ra
             else
             {
                 // The froxel stores irradiance; the glass path works in radiance/BRDF units.
-                const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x);
+                const float edgeFade = q2TransparencyFroxelEdgeFade(surf.position, origin, size);
+                const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * edgeFade;
                 ambient = lerp(ambient, froxel / 3.14159265, froxelBlend);
             }
         }
