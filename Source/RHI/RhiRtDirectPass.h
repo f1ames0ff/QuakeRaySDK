@@ -194,6 +194,7 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
+    bool IsVolumeSplitReady() const { return volumeShadeShaderTable != nullptr; }
 
     void SetCloudShadow(nvrhi::ITexture *texture, nvrhi::ISampler *sampler)
     {
@@ -233,11 +234,24 @@ public:
 
     bool ConfigureLightVolume(bool enabled, const float cameraPosition[3],
                               uint32_t localVolumeCount, const float *localVolumeParams,
-                              bool split);
+                              uint32_t raysPerProbe, bool split);
+
+    void ConfigureRadianceCache(bool enabled, float cellSize, float lodDistance);
 
     void ConfigureTransparencyFroxels(bool enabled, uint32_t probeCount);
 
+    void InvalidateScreenHistory();
     void InvalidateWorldCaches();
+
+    void DispatchLightVolume(nvrhi::ICommandList *pCommandList,
+                             uint32_t frameIndex,
+                             nvrhi::rt::IAccelStruct *pTopLevel,
+                             nvrhi::IBuffer *pUniformBuffer,
+                             const RhiRtPrimaryPass::VertexData &vertexData);
+
+    void DispatchTransparencyFroxels(nvrhi::ICommandList *pCommandList,
+                                     uint32_t frameIndex,
+                                     nvrhi::IBuffer *pUniformBuffer);
 
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtPrimaryPass::Render of the same slot. 'frameId' is the engine counter
@@ -384,22 +398,32 @@ private:
     void InvalidateLightSets();
     bool CreateUavBuffer(uint64_t byteSize, uint32_t stride, const char *pDebugName,
                          nvrhi::BufferHandle &outBuffer);
-    bool EnsureLightVolumeHitsCapacity(bool needFullHits);
+    bool EnsureLightVolumeHitsCapacity(uint64_t desiredHitCount);
     bool EnsureTransparencyFroxelsCapacity(uint32_t desiredProbes);
     bool CreateIdTech8PassBuffers();
     bool CreateRayTracingPipelines();
     bool BuildVolumePipeline(const nvrhi::ShaderHandle &shader, const char *pExportName,
+                             nvrhi::IBindingLayout *pSet1Layout,
                              nvrhi::rt::PipelineHandle &outPipeline,
                              nvrhi::rt::ShaderTableHandle &outTable);
     void CreateVolumePipelines();
+    void CreateVolumeCommitPipeline();
     void TrackOwnedLightBuffers(nvrhi::ICommandList *pCommandList);
+    void ClearLocalLightVolumeProbes(nvrhi::ICommandList *pCommandList);
     void ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pCommandList);
     void CreateFroxelFillPipeline();
-    void DispatchTransparencyFroxels(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
+    void UpdateLocalLightVolumes(uint32_t localCount, const float *localVolumeParams);
+    void UpdateLightVolumeOrigin(const float cameraPosition[3]);
+    uint32_t GetActiveLightVolumeProbeCount() const;
+    bool CanDispatchLightVolume(nvrhi::ICommandList *pCommandList,
+                                uint32_t frameIndex,
+                                nvrhi::rt::IAccelStruct *pTopLevel,
+                                nvrhi::IBuffer *pUniformBuffer,
+                                const RhiRtPrimaryPass::VertexData &vertexData) const;
+    void BarrierLightVolumeOutputs(nvrhi::ICommandList *pCommandList);
     void DispatchVolumeStage(nvrhi::ICommandList *pCommandList, const Target &target,
                              uint32_t frameIndex, const nvrhi::rt::ShaderTableHandle &table);
-    void DispatchLightVolume(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
-    void DispatchVolumeAndFroxels(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
+    void DispatchVolumeCommit(nvrhi::ICommandList *pCommandList, const Target &target);
 
     // The ranged statistics fill of the frame: it is recorded on the set-6 wrap of the engine's
     // statistics buffer inside 'target' (the same wrap the binding set binds, which is what makes
@@ -458,24 +482,31 @@ private:
     nvrhi::rt::ShaderTableHandle volumeShadeShaderTable;
     nvrhi::ShaderHandle volumeRaygenShader;
     nvrhi::ShaderHandle volumeShadeShader;
+    nvrhi::ShaderHandle volumeCommitShader;
+    nvrhi::ComputePipelineHandle volumeCommitPipeline;
     float    lightVolumeOrigin[3] = {};
     uint32_t lightVolumeLocalCount = 0;
+    uint32_t lightVolumeRaysPerProbe = 16u;
     float    lightVolumeLocalPrev[8][4] = {};
     bool     lightVolumeEnabled = false;
     bool     lightVolumeSplitEnabled = false;
     bool     lightVolumeOriginInitialized = false;
     bool     lightVolumeClearPending = false;
+    bool     lightVolumeLocalClearPending = false;
     bool     lightVolumeHitsClearPending = false;
 
     nvrhi::BufferHandle radianceCache;
     nvrhi::BufferHandle radianceCacheActiveTags;
     bool     radianceCacheClearPending = false;
     bool     radianceCacheActiveTagsClearPending = false;
+    bool     radianceCacheParamsInitialized = false;
+    float    radianceCacheCellSizePrev = 0.0f;
+    float    radianceCacheLodDistancePrev = 0.0f;
 
     nvrhi::BufferHandle transparencyFroxels;
     nvrhi::ShaderHandle froxelFillShader;
     nvrhi::ComputePipelineHandle froxelFillPipeline;
-    uint32_t transparencyFroxelProbeCount = 64u * 32u * 64u;
+    uint32_t transparencyFroxelProbeCount = 64u * 64u * 32u;
     uint32_t allocatedFroxelProbes = 0;
     bool     transparencyFroxelsEnabled = false;
     bool     transparencyFroxelsClearPending = false;

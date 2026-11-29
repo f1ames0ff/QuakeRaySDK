@@ -74,23 +74,7 @@ RsParticleFragOutput main( [[vk::location(0)]] float4 inColor     : COLOR0,
         const float3 viewDir = abs(viewTarget.w) > 1e-6 ? (viewTarget.xyz / viewTarget.w) : viewTarget.xyz;
         const float3 viewPos = viewDir * (max(inViewDepth, 0.0) / max(-viewDir.z, 1e-4));
         const float3 particlePos = mul(globalUniform.invView, float4(viewPos, 1.0)).xyz;
-        const float3 rayDir = safeNormalize(particlePos - globalUniform.cameraPosition.xyz);
-        float3 froxel;
-        const float3 origin = q2TransparencyFroxelBoxOrigin();
-        const float3 size = q2TransparencyFroxelBoxSize();
-
-        if (q2SampleTransparencyFroxel(particlePos, -rayDir, origin, size, froxel))
-        {
-            if (globalUniform.transparencyFroxelParams.x == 2u)
-            {
-                ambient += float3(0.0, 10.0, 0.0);
-            }
-            else
-            {
-                const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x);
-                ambient = lerp(ambient, froxel / 3.14159265, froxelBlend);
-            }
-        }
+        ambient = q2BlendTransparencyFroxelAmbient(particlePos, ambient, SMOKE_AMBIENT_GAIN);
     }
 
     const float3 factor  = selfLit ? (float3)lightGain : lightGain * max(inLit + ambient, (float3)lightFloor);

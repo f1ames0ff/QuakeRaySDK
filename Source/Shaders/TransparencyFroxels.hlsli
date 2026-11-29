@@ -30,8 +30,8 @@ float3 q2TransparencyFroxelBoxSize()
     return (float3)Q2_TRANSPARENCY_FROXEL_BOX_SIZE;
 }
 
-// Active tier dimensions come from transparencyFroxelParams.yzw (32/16/32, 64/32/64, or
-// 128/64/128); the buffer is allocated for the high tier.
+// Active Z-up tier dimensions come from transparencyFroxelParams.yzw (32x32x16, 64x64x32,
+// or 128x128x64); RhiRtDirectPass lazily allocates the exact active tier buffer.
 uint3 q2TransparencyFroxelDim()
 {
     return uint3(globalUniform.transparencyFroxelParams.y,
@@ -108,15 +108,38 @@ void q2TransparencyFroxelNormalize(inout float sh[4][3], const uint sampleCount)
     }
 }
 
+float q2TransparencyFroxelEdgeFade(const float3 position,
+                                   const float3 volumeOrigin,
+                                   const float3 volumeSize)
+{
+    const float3 halfSize = max(volumeSize * 0.5, (float3)1e-4);
+    const float3 center = volumeOrigin + halfSize;
+    const float3 normDist = abs(position - center) / halfSize;
+    const float maxAxis = max(normDist.x, max(normDist.y, normDist.z));
+    return smoothstep(1.0, 0.85, maxAxis);
+}
+
 // Trilinear froxel lookup followed by the Lambertian SH convolution, the shader twin of
-// TransparencyFroxelVolume::SampleIrradiance.
+// TransparencyFroxelVolume::SampleIrradiance. Corners with sentinel sh[0][0] < 0.0 are excluded
+// and remaining valid corners are renormalized so wall interiors or disabled volumes never black
+// out fallback ambient. A zero normal evaluates isotropic L0 irradiance.
 bool q2SampleTransparencyFroxel(const float3 position, const float3 normal,
                                 const float3 volumeOrigin, const float3 volumeSize,
                                 out float3 outRgb)
 {
     outRgb = (float3)0.0;
 
+    if (!(globalUniform.lightVolumeParams.x > 0.5))
+    {
+        return false;
+    }
+
     const uint3 dim = q2TransparencyFroxelDim();
+    if (any(dim < uint3(2u, 2u, 2u)))
+    {
+        return false;
+    }
+
     const float3 cell = volumeSize / float3(dim);
     const float3 index = (position - volumeOrigin) / cell - float3(0.5, 0.5, 0.5);
 
@@ -146,6 +169,8 @@ bool q2SampleTransparencyFroxel(const float3 position, const float3 normal,
         }
     }
 
+    float validWeight = 0.0;
+
     for (uint dz = 0u; dz < 2u; dz++)
     {
         for (uint dy = 0u; dy < 2u; dy++)
@@ -161,6 +186,12 @@ bool q2SampleTransparencyFroxel(const float3 position, const float3 normal,
                     uint(base.x + int(dx));
                 const ShTransparencyFroxel probe = transparencyFroxels[probeIndex];
 
+                if (!isfinite(probe.sh[0][0]) || probe.sh[0][0] < 0.0)
+                {
+                    continue;
+                }
+
+                validWeight += w;
                 for (uint band = 0u; band < 4u; band++)
                 {
                     for (uint channel = 0u; channel < 3u; channel++)
@@ -172,8 +203,22 @@ bool q2SampleTransparencyFroxel(const float3 position, const float3 normal,
         }
     }
 
+    if (!(validWeight > 1e-6))
+    {
+        return false;
+    }
+
+    const float invValidWeight = 1.0 / validWeight;
+    for (uint band = 0u; band < 4u; band++)
+    {
+        for (uint channel = 0u; channel < 3u; channel++)
+        {
+            sh[band][channel] *= invValidWeight;
+        }
+    }
+
     const float lenSq = dot(normal, normal);
-    const float3 n = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+    const float3 n = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : (float3)0.0;
 
     for (uint channel = 0u; channel < 3u; channel++)
     {
@@ -183,6 +228,34 @@ bool q2SampleTransparencyFroxel(const float3 position, const float3 normal,
     }
 
     return true;
+}
+
+float3 q2BlendTransparencyFroxelAmbient(const float3 worldPos,
+                                        const float3 fallbackAmbient,
+                                        const float ambientGain)
+{
+    if (globalUniform.transparencyFroxelParams.x == 0u)
+    {
+        return fallbackAmbient;
+    }
+
+    float3 froxel;
+    const float3 origin = q2TransparencyFroxelBoxOrigin();
+    const float3 size = q2TransparencyFroxelBoxSize();
+
+    if (!q2SampleTransparencyFroxel(worldPos, (float3)0.0, origin, size, froxel))
+    {
+        return fallbackAmbient;
+    }
+
+    if (globalUniform.transparencyFroxelParams.x == 2u)
+    {
+        return fallbackAmbient + float3(0.0, 10.0, 0.0);
+    }
+
+    const float edgeFade = q2TransparencyFroxelEdgeFade(worldPos, origin, size);
+    const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * edgeFade;
+    return lerp(fallbackAmbient, (froxel / 3.14159265) * ambientGain, froxelBlend);
 }
 
 #endif

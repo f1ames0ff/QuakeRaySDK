@@ -508,6 +508,7 @@ public:
     // QR_GPU_PASS_COUNT entries in the order of qrGetGpuPassName. Returns false until the first
     // frame's timestamps could be read back (and forever when the timer queries are unavailable).
     bool GetGpuTimings(float *pFrameMs, float *pPassMs) const;
+    bool GetInternalIdTech8GpuTimings(float *pLightGridMs, float *pLightVolumeMs, float *pFroxelsMs) const;
 
 private:
     static nvrhi::Format ConvertSurfaceFormat(VkFormat format);
@@ -836,13 +837,30 @@ private:
         GPU_PASS_COUNT
     };
 
+    enum InternalGpuPassIndex
+    {
+        INTERNAL_GPU_PASS_LIGHT_GRID = 0,
+        INTERNAL_GPU_PASS_LIGHT_VOLUME,
+        INTERNAL_GPU_PASS_FROXELS,
+        INTERNAL_GPU_PASS_COUNT
+    };
+
     void CreateGpuTimers();
-    bool ShouldResetHistory(const SkyFrameInputs &sky, bool &outFilterEnabled) const;
+    void CreateInternalGpuTimers(bool &ready);
+    bool PollInternalGpuTimers(uint32_t frameIndex) const;
+    void ResetPublicGpuTimers(uint32_t frameIndex, nvrhi::ITimerQuery *frameQuery, uint32_t recordedPasses);
+    void ReadAndResetInternalGpuTimers(uint32_t frameIndex, bool complete);
+    bool ShouldResetHistory(const SkyFrameInputs &sky, bool &outFilterEnabled, bool &outResetWorldCaches) const;
     void UpdateHistoryTracking(bool renderUiOnly, bool filterEnabledNow);
     static QrCpuPassIndex CpuPassForGpuPass(uint32_t pass);
     void ReadGpuTimings(uint32_t frameIndex);
     void BeginGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
     void EndGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
+    void BeginInternalGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
+    void EndInternalGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
+    void RecordIdTech8LightingPrepass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                      const ShGlobalUniform *pUniform);
+    void ReleaseLightShaftTargetsIfIdle(bool active, bool forceRelease);
 
     // One timer query pair per frame slot and measured section, plus one for the whole frame. The
     // queries are per slot because a query cannot be reset and re-used while the submission that
@@ -853,14 +871,18 @@ private:
     nvrhi::TimerQueryHandle gpuFrameQueries[MAX_FRAMES_IN_FLIGHT];
     nvrhi::TimerQueryHandle gpuPassQueries[MAX_FRAMES_IN_FLIGHT][GPU_PASS_COUNT];
     uint32_t gpuPassMasks[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::TimerQueryHandle internalGpuPassQueries[MAX_FRAMES_IN_FLIGHT][INTERNAL_GPU_PASS_COUNT];
+    uint32_t internalGpuPassMasks[MAX_FRAMES_IN_FLIGHT] = {};
 
     // The most recent timings read back, in milliseconds, with 0.0f for a section that has not run
     // yet since the renderer started.
     float gpuFrameMs = 0.0f;
     float gpuPassMs[GPU_PASS_COUNT] = {};
+    float internalGpuPassMs[INTERNAL_GPU_PASS_COUNT] = {};
     bool gpuTimingValid = false;
     float lightShaftPrevCamera[3] = {};
     bool lightShaftPrevCameraValid = false;
+    uint32_t lightShaftIdleFrames = 0;
 
     // Set after the one-time warning that there is no ALBEDO wrap to present.
     bool warnedMissingAlbedo = false;
