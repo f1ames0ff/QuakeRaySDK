@@ -284,7 +284,7 @@ void PopulateLightShaftSkySettings(const QrDrawFrameSkyParams *pSkyParams,
     out.lightShaftIntensity = 1.0f;
     out.lightShaftSteps = 12u;
     out.lightShaftSamples = 1u;
-    out.lightShaftDensity = 0.002f;
+    out.lightShaftDensity = 0.08f;
     out.lightShaftAlbedo = 1.0f;
     out.lightShaftLocalFogScale = 1.0f;
     out.lightShaftTemporal = false;

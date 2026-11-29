@@ -3356,6 +3356,7 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
     bool reflectionsPending = false;
     if (!shadowRendered && !modes.lightShaftsActive)
     {
+        ReleaseLightShaftTargetsIfIdle(false, false);
         godRaysPass->SetLightShaftVolume(nullptr, nullptr, nullptr);
         godRaysParams.godRaysIntensity = 0.0f;
         godRaysParams.godRaysEccentricity = sky.godRays.eccentricity;

@@ -38,7 +38,6 @@
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_VOLUME), vk::image_format("rgba16f")]] RWTexture3D<float4> lightShaftVolume;
 
 static const float PI = 3.1415926535;
-static const float QUAKES_PER_METER = 40.0;
 static const float LOCAL_SHAFT_PHASE_G = 0.2;
 
 float shaftPhase(float cosTheta, float asymmetry)
@@ -101,8 +100,8 @@ void shaftMediumSigma(float3 p, out float scatteringSigma, out float extinctionS
         localSigma += max(density, 0.0) * max(params.mediumLocalScale, 0.0);
     }
 
-    scatteringSigma = max(ambientSigma * QUAKES_PER_METER + localSigma, 0.0);
-    extinctionSigma = max(ambientSigma * QUAKES_PER_METER + localSigma, 0.0);
+    scatteringSigma = max(ambientSigma + localSigma, 0.0);
+    extinctionSigma = max(ambientSigma + localSigma, 0.0);
 }
 
 uint volumeHash(uint v)

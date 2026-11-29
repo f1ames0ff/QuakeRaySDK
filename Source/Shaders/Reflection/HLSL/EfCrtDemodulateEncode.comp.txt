@@ -147,11 +147,11 @@ declared
 === constant_id 0
 uint32 = 0
 === descriptor set 0 binding 29
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 29: storage class
 UniformConstant
 === descriptor set 0 binding 30
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 30: storage class
 UniformConstant
 === descriptor set 1 binding 0

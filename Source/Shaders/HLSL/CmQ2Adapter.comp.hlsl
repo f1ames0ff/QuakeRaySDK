@@ -553,7 +553,7 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
     illuminated = fogAccum.rgb + illuminated * (1.0 - fogAccum.a);
 
     framebufQ2Color[pix] = float4(max((float3)0.0, illuminated), 0);
-    framebufQ2SssDiffuse[pix] = float4(sssDiffuse, 0);
+    imageStoreQ2SssDiffuse(pix, sssDiffuse);
 }
 
 [numthreads(16, 16, 1)]

@@ -1758,6 +1758,7 @@ void VerifyHighResAtrousNoRinging(nvrhi::IDevice *device, const std::filesystem:
     ShGlobalUniform gu{};
     gu.renderWidth = static_cast<float>(hw);
     gu.renderHeight = static_cast<float>(hh);
+    gu.rayLength = 1000.0f;
     gu.fltEnable[0] = 1.0f;
     gu.debugShowFlags = DEBUG_SHOW_FLAG_ONLY_SPECULAR;
     cmd->writeBuffer(guBuf, &gu, sizeof(gu));

@@ -1451,6 +1451,7 @@ typedef struct QrDrawFrameSkyParams
     QrBool32    lightShaftsEnabled;
     float       lightShaftsIntensity;
     uint32_t    lightShaftsResolution;
+    /* Uniform volumetric light-shaft medium density in 1/m (inverse meters). */
     float       lightShaftsDensity;
     float       lightShaftsAlbedo;
     float       lightShaftsLocalFogScale;

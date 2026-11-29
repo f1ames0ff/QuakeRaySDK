@@ -233,6 +233,7 @@ QrResult EditorDrawFrame(QrInstance instance, const QrDrawFrameInfo *drawInfo)
     {
         sky = *drawInfo->pSkyParams;
         EditorMetersPoint(sky.skyViewerPosition);
+        sky.lightShaftsDensity = EditorMetersPerUnitRate(sky.lightShaftsDensity);
 
         if (sky.skyType == QR_SKY_TYPE_PROCEDURAL)
         {
