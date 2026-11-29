@@ -221,7 +221,7 @@ struct EditorRenderSettings
     bool lightShafts = true;               // rt_light_shafts
     float lightShaftsIntensity = 1.0f;     // rt_light_shafts_intensity
     int32_t lightShaftsResolution = 1;     // rt_light_shafts_resolution
-    float lightShaftsDensity = 0.002f;     // rt_light_shafts_density
+    float lightShaftsDensity = 0.002f;     // rt_light_shafts_density (1/Quake unit; converted to 1/m in EditorSpatial.cpp)
     float lightShaftsAlbedo = 1.0f;        // rt_light_shafts_albedo
     float lightShaftsLocalFogScale = 1.0f; // rt_light_shafts_local_fog
     float lightShaftsEmissive[3] = { 0.0f, 0.0f, 0.0f }; // rt_light_shafts_emissive_r/g/b

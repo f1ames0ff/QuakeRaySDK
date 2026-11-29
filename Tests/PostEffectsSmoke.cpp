@@ -315,7 +315,7 @@ void CheckVignette(nvrhi::IDevice *device, const std::string &shaders)
         nvrhi::TextureDesc desc;
         desc.width = size[0];
         desc.height = size[1];
-        desc.format = nvrhi::Format::R11G11B10_FLOAT;
+        desc.format = nvrhi::Format::RGBA16_FLOAT;
         desc.isUAV = true;
         desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
         desc.keepInitialState = true;
@@ -455,7 +455,7 @@ void CheckGameplayColor(nvrhi::IDevice *device, const std::string &shaders)
     nvrhi::TextureDesc desc;
     desc.width = width;
     desc.height = height;
-    desc.format = nvrhi::Format::R11G11B10_FLOAT;
+    desc.format = nvrhi::Format::RGBA16_FLOAT;
     desc.isUAV = true;
     desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
     desc.keepInitialState = true;
@@ -536,7 +536,7 @@ void CheckFilmGrain(nvrhi::IDevice *device, const std::string &shaders)
     nvrhi::TextureDesc desc;
     desc.width = width;
     desc.height = height;
-    desc.format = nvrhi::Format::R11G11B10_FLOAT;
+    desc.format = nvrhi::Format::RGBA16_FLOAT;
     desc.isUAV = true;
     desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
     desc.keepInitialState = true;
@@ -798,7 +798,7 @@ void CheckTaauHistoryReset(nvrhi::IDevice *device, const std::string &shaderFold
     desc.isUAV = true;
     desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
     auto history = device->createTexture(desc);
-    desc.format = nvrhi::Format::R11G11B10_FLOAT;
+    desc.format = nvrhi::Format::RGBA16_FLOAT;
     auto output = device->createTexture(desc);
     Require(current && motion && previous && history && output, "create TAAU reset textures");
 

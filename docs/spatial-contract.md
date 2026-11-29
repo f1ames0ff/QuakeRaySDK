@@ -215,8 +215,8 @@ twin frame cannot make the light visible.
 `cellWorldSize`, `sunBounceRange`, `volumetricFar`, fog volume corners and
 `halfExtinctionDistance` are meter-valued lengths.
 
-Level fog density and volumetric scattering are per meter; the SDK keeps them
-on that meter basis. Fog volume `pointA` and `pointB` keep their
+Level fog density, volumetric scattering, and `lightShaftsDensity` are per meter;
+the SDK keeps them on that meter basis. Fog volume `pointA` and `pointB` keep their
 order; `softface` parity continues to name the `pointA`/`pointB` side while its
 axis is remapped to canonical space. The `acidDensity` coefficient is an
 artistic dimensionless density multiplier; it is not converted. Hosts that

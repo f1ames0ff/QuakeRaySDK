@@ -229,7 +229,7 @@ public:
             float eccentricity = 0.75f;
             float sunStepScale = 1.0f;
             float lightShaftIntensity = 0.0f;
-            float lightShaftDensity = 0.002f;
+            float lightShaftDensity = 0.08f;
             float lightShaftAlbedo = 1.0f;
             float lightShaftLocalFogScale = 1.0f;
             float lightShaftEmissive[3] = {};

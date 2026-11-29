@@ -423,13 +423,14 @@ void RhiBloomPass::Render(nvrhi::ICommandList *pCommandList,
     const nvrhi::TextureDesc &sourceDesc = pHdrSource->getDesc();
 
     if (sourceDesc.dimension != nvrhi::TextureDimension::Texture2D ||
-        sourceDesc.format != nvrhi::Format::R11G11B10_FLOAT ||
+        (sourceDesc.format != nvrhi::Format::RGBA16_FLOAT &&
+         sourceDesc.format != nvrhi::Format::R11G11B10_FLOAT) ||
         sourceDesc.width != width || sourceDesc.height != height)
     {
         if (!warnedBadSource)
         {
             warnedBadSource = true;
-            LogMessage(print, "Warning: RHI: the bloom pass needs the render-sized r11g11b10f bloom input");
+            LogMessage(print, "Warning: RHI: the bloom pass needs a render-sized rgba16f or r11g11b10f bloom input");
         }
         return;
     }

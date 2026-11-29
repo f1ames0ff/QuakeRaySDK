@@ -691,6 +691,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         illuminated = fogAccum.rgb + illuminated * (1.0 - fogAccum.a);
 
         framebufQ2Color[ipos] = float4(max((float3)0.0, illuminated), 0);
-        framebufQ2SssDiffuse[ipos] = float4(sssDiffuse, 0);
+        imageStoreQ2SssDiffuse(ipos, sssDiffuse);
     }
 }

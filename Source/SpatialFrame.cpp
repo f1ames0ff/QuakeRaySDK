@@ -445,6 +445,7 @@ void ConvertDrawFrame(const SpatialFrame &frame, const QrDrawFrameInfo &source,
         storage.sky = *source.pSkyParams;
         storage.sky.skyViewerPosition = frame.Point(storage.sky.skyViewerPosition);
         storage.sky.godRaysSkyDirection = frame.Direction(storage.sky.godRaysSkyDirection);
+        storage.sky.lightShaftsDensity *= frame.InvScale();
 
         if (storage.sky.skyType == QR_SKY_TYPE_CUBEMAP)
         {

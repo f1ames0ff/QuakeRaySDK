@@ -186,8 +186,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 float4(framebufQ2Metallic_Sampled.Load(int3(grad_sample_pos_curr, 0)).xy, 0.0, 0.0);
             framebufSurfacePosition[grad_sample_pos_curr] = framebufQ2GradSavedSurfPos_Sampled.Load(int3(ipos, 0));
             const float4 savedViewDir = framebufQ2GradSavedViewDir_Sampled.Load(int3(ipos, 0));
-            const float currHitDist = framebufViewDirection.Load(grad_sample_pos_curr).w;
-            framebufViewDirection[grad_sample_pos_curr] = float4(savedViewDir.xyz, currHitDist);
+            // Gradient pixels were traced at the previous frame's surface/view ray, so their
+            // ViewDirection.w hit distance belongs to the replayed pixel rather than the restored
+            // current-frame surface. Reset to -1.0 so CmQ2Temporal reconstructs hitDist from
+            // depth-validated current-frame neighbors instead of crossing occlusion steps.
+            framebufViewDirection[grad_sample_pos_curr] = float4(savedViewDir.xyz, -1.0);
         }
     }
 

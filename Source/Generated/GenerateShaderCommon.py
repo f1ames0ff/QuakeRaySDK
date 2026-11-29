@@ -911,11 +911,11 @@ FRAMEBUFFERS = {
     "ViewDirection"                     : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
     "PrimaryToReflRefr"                 : (UINT32,    CHANNELS_RGBA, 0),
     "Throughput"                        : (FLOAT16,   CHANNELS_RGBA, 0),
-    "PreFinal"                          : (PACKED_11, CHANNELS_RGB,  0),
-    "Final"                             : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT),
+    "PreFinal"                          : (FLOAT16,   CHANNELS_RGBA, 0),
+    "Final"                             : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT),
 
-    "UpscaledPing"                      : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
-    "UpscaledPong"                      : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
+    "UpscaledPing"                      : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
+    "UpscaledPong"                      : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
 
     "MotionDlss"                        : (FLOAT16,   CHANNELS_RG,   0),
 
@@ -949,9 +949,9 @@ FRAMEBUFFERS = {
 
     "ScreenEmisRT"                      : (PACKED_11, CHANNELS_RGB,  0),
     "ScreenEmission"                    : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT),
-    "GodRays"                           : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_2),
+    "GodRays"                           : (PACKED_E5, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_2),
     "GodRaysFiltered"                   : (FLOAT16,   CHANNELS_RGBA, 0),
-    "BloomInput"                        : (PACKED_11, CHANNELS_RGB,  0),
+    "BloomInput"                        : (FLOAT16,   CHANNELS_RGBA, 0),
     "Bloom_Mip1"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_2  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
     "Bloom_Mip2"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_4  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
     "Bloom_Mip3"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_8  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
@@ -1029,8 +1029,8 @@ if Q2_CORE_ENABLED:
         # one-field signal at half weight and made a moving particle flicker.
         "Q2ParticleLayer"               : (FLOAT16,   CHANNELS_RGBA, 0),
         "Q2Subsurface"                  : (FLOAT16,   CHANNELS_RGBA, 0),
-        "Q2SssDiffuse"                  : (PACKED_11, CHANNELS_RGB,  0),
-        "Q2SssTemp"                     : (PACKED_11, CHANNELS_RGB,  0),
+        "Q2SssDiffuse"                  : (PACKED_E5, CHANNELS_RGB,  0),
+        "Q2SssTemp"                     : (PACKED_E5, CHANNELS_RGB,  0),
     })
 
 

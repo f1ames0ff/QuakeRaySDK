@@ -48,8 +48,8 @@ float3 blurSubsurfaceAxis(
 {
     const int2 centerCb = getCheckerboardPix(pix);
     const float3 centerSignal = (axis == 0u)
-        ? framebufQ2SssDiffuse_Sampled.Load(int3(centerCb, 0)).rgb
-        : framebufQ2SssTemp.Load(pix).rgb;
+        ? texelFetchQ2SssDiffuse(centerCb)
+        : decodeE5B9G9R9(framebufQ2SssTemp.Load(pix).r);
 
     const float3 sssD = getSubsurfaceMeanFreePath(centerSss);
     const float maxD = max(sssD.r, max(sssD.g, sssD.b));
@@ -105,8 +105,8 @@ float3 blurSubsurfaceAxis(
         const float3 weight = evalBurleyDiffusion1D(absWorldDist, sssD) * deltaMeters * depthWeight * maskWeight;
 
         const float3 tapColor = (axis == 0u)
-            ? framebufQ2SssDiffuse_Sampled.Load(int3(sampleCb, 0)).rgb
-            : framebufQ2SssTemp.Load(samplePix).rgb;
+            ? texelFetchQ2SssDiffuse(sampleCb)
+            : decodeE5B9G9R9(framebufQ2SssTemp.Load(samplePix).r);
 
         colorSum += tapColor * weight;
         weightSum += weight;
@@ -134,7 +134,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         if (axis == 0u)
         {
-            framebufQ2SssTemp[pix] = (float4)0.0;
+            imageStoreQ2SssTemp(pix, (float3)0.0);
         }
         return;
     }
@@ -146,7 +146,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         if (axis == 0u)
         {
-            framebufQ2SssTemp[pix] = (float4)0.0;
+            imageStoreQ2SssTemp(pix, (float3)0.0);
         }
         return;
     }
@@ -154,7 +154,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float3 blurred = blurSubsurfaceAxis(pix, dims, centerSss, axis);
     if (axis == 0u)
     {
-        framebufQ2SssTemp[pix] = float4(blurred, 0.0);
+        imageStoreQ2SssTemp(pix, blurred);
         return;
     }
 

@@ -363,6 +363,7 @@ int main()
     QrDrawFrameSkyParams sky = {};
     QrDrawFrameReflectRefractParams reflect = {};
     sky.skyType = QR_SKY_TYPE_PROCEDURAL;
+    sky.lightShaftsDensity = 0.08f;
     float *cloudSettings = &sky.skyCubemapRotationTransform.matrix[0][0];
     cloudSettings[7] = 100.0f;
     cloudSettings[8] = 50.0f;
@@ -392,6 +393,7 @@ int main()
         !Check(NearlyEqual(storage.reflectRefract.waterColor.data[0], 0.25f),
                "water transmittance conversion failed") ||
         !Check(NearlyEqual(storage.reflectRefract.acidDensity, 25.0f), "acid density changed") ||
+        !Check(NearlyEqual(storage.sky.lightShaftsDensity, 0.08f), "light shafts density conversion failed") ||
         !Check(NearlyEqual(convertedCloudSettings[7], 100.0f) &&
                NearlyEqual(convertedCloudSettings[8], 50.0f),
                "cloud altitude conversion failed"))
