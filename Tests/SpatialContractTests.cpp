@@ -92,6 +92,8 @@ QrSpatialConvention MakeConvention(QrAxis x, QrAxis y, QrAxis z)
 bool TestIlluminationSpatialContracts(const qray::SpatialFrame &upY)
 {
     QrDrawFrameInfo frameInfo = {};
+    QrDrawFrameSkyParams sky = {};
+    sky.lightShaftsDensity = 0.08f;
     QrDrawFrameIlluminationParams illum = {};
     illum.idTech8Configured = QR_TRUE;
     illum.lightGridEnabled = 1u;
@@ -102,6 +104,7 @@ bool TestIlluminationSpatialContracts(const qray::SpatialFrame &upY)
     illum.lightVolumeLocalCount = 1u;
     illum.lightVolumeLocal[0].origin = { { 10.0f, 20.0f, 30.0f } };
     illum.lightVolumeLocal[0].bounds = 8.0f;
+    frameInfo.pSkyParams = &sky;
     frameInfo.pIlluminationParams = &illum;
 
     qray::SpatialFrameDrawStorage convertedFrame = {};
@@ -112,6 +115,7 @@ bool TestIlluminationSpatialContracts(const qray::SpatialFrame &upY)
                  NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].origin.data[0], 10.0f) &&
                  NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].origin.data[1], -30.0f) &&
                  NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].origin.data[2], 20.0f) &&
+                 NearlyEqual(convertedFrame.sky.lightShaftsDensity, 0.08f) &&
                  convertedFrame.illumination.idTech8Configured == QR_TRUE &&
                  convertedFrame.illumination.lightGridEnabled == 1u,
                  "illumination radiance cache and local volume bounds did not convert spatially");
@@ -176,7 +180,7 @@ bool TestGeometrySpatialContracts(const qray::SpatialFrame &upY, const QrTransfo
 
 int main()
 {
-    if (!Check(std::strcmp(QR_API_VERSION, "1.06.0000") == 0, "unexpected QR_API_VERSION") ||
+    if (!Check(std::strcmp(QR_API_VERSION, "1.07.0000") == 0, "unexpected QR_API_VERSION") ||
         !Check(sizeof(QrSpatialConvention) == 44, "unexpected QrSpatialConvention size") ||
         !Check(offsetof(QrSpatialConvention, reserved0) == 24, "unexpected QrSpatialConvention layout"))
     {
@@ -363,7 +367,6 @@ int main()
     QrDrawFrameSkyParams sky = {};
     QrDrawFrameReflectRefractParams reflect = {};
     sky.skyType = QR_SKY_TYPE_PROCEDURAL;
-    sky.lightShaftsDensity = 0.08f;
     float *cloudSettings = &sky.skyCubemapRotationTransform.matrix[0][0];
     cloudSettings[7] = 100.0f;
     cloudSettings[8] = 50.0f;
@@ -393,7 +396,6 @@ int main()
         !Check(NearlyEqual(storage.reflectRefract.waterColor.data[0], 0.25f),
                "water transmittance conversion failed") ||
         !Check(NearlyEqual(storage.reflectRefract.acidDensity, 25.0f), "acid density changed") ||
-        !Check(NearlyEqual(storage.sky.lightShaftsDensity, 0.08f), "light shafts density conversion failed") ||
         !Check(NearlyEqual(convertedCloudSettings[7], 100.0f) &&
                NearlyEqual(convertedCloudSettings[8], 50.0f),
                "cloud altitude conversion failed"))

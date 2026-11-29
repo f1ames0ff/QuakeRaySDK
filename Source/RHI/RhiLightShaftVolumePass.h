@@ -27,9 +27,12 @@
 #include <nvrhi/vulkan.h>
 
 #include "../Common.h"
+#include "RhiCloudShadowBinding.h"
 
 namespace qray
 {
+
+class Framebuffers;
 
 namespace rhi
 {
@@ -37,17 +40,24 @@ class RhiFrameContext;
 class RhiTextureTable;
 }
 
+struct DepthBoundsInput
+{
+    const Framebuffers *framebuffers = nullptr;
+    uint32_t renderWidth = 0;
+    uint32_t renderHeight = 0;
+};
+
 class RhiLightShaftVolumePass final
 {
 public:
     using PrintFunction = std::function<void(const char *)>;
 
     static constexpr uint32_t MAX_LIGHT_SHAFTS = 64;
-    static constexpr uint32_t VOLUME_SIZE_X = 384;
-    static constexpr uint32_t VOLUME_SIZE_Y = 216;
+    static constexpr uint32_t VOLUME_SIZE_X = 192;
+    static constexpr uint32_t VOLUME_SIZE_Y = 108;
     static constexpr uint32_t VOLUME_SIZE_Z = 96;
-    static constexpr uint32_t MAX_VOLUME_SIZE_X = 448;
-    static constexpr uint32_t MAX_VOLUME_SIZE_Y = 256;
+    static constexpr uint32_t MAX_VOLUME_SIZE_X = 256;
+    static constexpr uint32_t MAX_VOLUME_SIZE_Y = 144;
     static constexpr uint32_t MAX_VOLUME_SIZE_Z = 128;
     static constexpr uint32_t GROUP_SIZE_X = 4;
     static constexpr uint32_t GROUP_SIZE_Y = 4;
@@ -102,7 +112,7 @@ public:
         uint32_t historyValid;
         uint32_t sunEnabled;
         uint32_t temporalEnabled;
-        uint32_t pad0;
+        uint32_t depthBoundsEnabled;
         LightShaft lightShafts[MAX_LIGHT_SHAFTS];
     };
 
@@ -125,28 +135,38 @@ public:
     bool HasAllocatedTargets() const { return targetsAllocated; }
     void ReleaseTargets();
 
+    using DepthBoundsInput = qray::DepthBoundsInput;
+
     bool Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 nvrhi::IBuffer *pUniformBuffer,
                 nvrhi::rt::IAccelStruct *pTopLevel,
                 nvrhi::IBindingSet *pLightSet,
-                const Params &params);
+                const Params &params,
+                const DepthBoundsInput &depthBounds = {});
 
     nvrhi::ITexture *GetTexture(uint32_t frameIndex) const;
     nvrhi::ITexture *GetInjectionTexture(uint32_t frameIndex) const;
     nvrhi::ISampler *GetSampler() const { return sampler; }
     bool ConsumeHistoryReset();
+    void SetCloudShadow(nvrhi::ITexture *pTexture, nvrhi::ISampler *pSampler)
+    {
+        cloudShadowBinding.SetTexture(pTexture, pSampler);
+    }
 
 private:
     struct Target
     {
         nvrhi::TextureHandle texture;
         nvrhi::TextureHandle integratedTexture;
+        nvrhi::TextureHandle depthBoundsTexture;
+        nvrhi::TextureHandle depthWorldTexture;
         nvrhi::BindingSetHandle uavSet;
         nvrhi::BindingSetHandle integratedUavSet;
         nvrhi::BindingSetHandle prefixSet;
         nvrhi::BindingSetHandle paramsSet;
         nvrhi::BindingSetHandle assignSet;
+        nvrhi::BindingSetHandle depthBoundsSet;
         nvrhi::BindingSetHandle uniformSet;
         nvrhi::BindingSetHandle tlasSet;
         nvrhi::BufferHandle paramsBuffer;
@@ -155,6 +175,9 @@ private:
         nvrhi::BufferHandle rayCounterBuffer;
         nvrhi::IBuffer *uniformBuffer = nullptr;
         nvrhi::rt::IAccelStruct *topLevel = nullptr;
+        uint64_t depthWorldHandle = 0;
+        uint32_t depthWorldWidth = 0;
+        uint32_t depthWorldHeight = 0;
     };
 
     bool LoadShaders();
@@ -168,6 +191,12 @@ private:
     bool IsTargetReady(const Target &target) const;
     bool PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer);
     bool PrepareTlasSet(Target &target, nvrhi::rt::IAccelStruct *pTopLevel);
+    void RetireDepthBoundsResources(Target &target);
+    bool PrepareDepthBoundsSet(Target &target,
+                               uint32_t frameIndex,
+                               const DepthBoundsInput &depthBounds);
+    void ClearDepthBoundsIfNeeded(nvrhi::ICommandList *pCommandList);
+    void DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target);
 
     nvrhi::IDevice *device = nullptr;
     rhi::RhiFrameContext *frameContext = nullptr;
@@ -180,15 +209,18 @@ private:
     nvrhi::ShaderHandle volumeShader;
     nvrhi::ShaderHandle prefixShader;
     nvrhi::ShaderHandle assignShader;
+    nvrhi::ShaderHandle depthBoundsShader;
     nvrhi::BindingLayoutHandle tlasLayout;
     nvrhi::BindingLayoutHandle paramsLayout;
     nvrhi::BindingLayoutHandle uniformLayout;
     nvrhi::BindingLayoutHandle volumeLayout;
     nvrhi::BindingLayoutHandle prefixLayout;
     nvrhi::BindingLayoutHandle assignLayout;
+    nvrhi::BindingLayoutHandle depthBoundsLayout;
     nvrhi::ComputePipelineHandle volumePipeline;
     nvrhi::ComputePipelineHandle prefixPipeline;
     nvrhi::ComputePipelineHandle assignPipeline;
+    nvrhi::ComputePipelineHandle depthBoundsPipeline;
     nvrhi::SamplerHandle sampler;
 
     uint32_t volumeSizeX = 0;
@@ -196,7 +228,9 @@ private:
     uint32_t volumeSizeZ = 0;
     bool targetsAllocated = false;
     bool historyReset = true;
+    bool depthBoundsCleared = false;
 
+    rhi::RhiCloudShadowBinding cloudShadowBinding;
     Target targets[MAX_FRAMES_IN_FLIGHT];
 };
 

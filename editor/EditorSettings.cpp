@@ -19,7 +19,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 
+#include "EditorSession.h"
 #include "Scene.h"
 
 namespace
@@ -87,7 +90,9 @@ void PopulateVolumetricParams(const EditorRenderSettings &settings, const float 
                               ambientBase[2] * ambientScale } };
 }
 
-void PopulateSkyParams(const EditorRenderSettings &settings, const float viewerPosition[3],
+void PopulateSkyParams(const EditorRenderSettings &settings, const float sunDirection[3],
+                       const float moonDirection[3], float celestialRotationRad,
+                       float sunIntensity, const float viewerPosition[3],
                        QrDrawFrameSkyParams &sky)
 {
     const float skyBrightness = kSkyRadianceScale * settings.skyBrightness * settings.brightness;
@@ -132,6 +137,29 @@ void PopulateSkyParams(const EditorRenderSettings &settings, const float viewerP
         clouds[6] = settings.clouds ? 1.0f : 0.0f;
         clouds[7] = settings.cloudsHeight;
         clouds[8] = settings.cloudsThickness;
+
+        sky.proceduralAtmosphereConfigured = 1;
+        sky.proceduralSunEnabled =
+            (sunIntensity > 0.0f || settings.timeOfDayEnable || settings.sunDiscScale > 0.0f) ? 1 : 0;
+        sky.proceduralSunDirection = { { sunDirection[0], sunDirection[1], sunDirection[2] } };
+        sky.proceduralSunTint = { { settings.sunColor[0], settings.sunColor[1], settings.sunColor[2] } };
+        sky.proceduralSunStrength = (sunIntensity > 0.0f)
+            ? std::max(sunIntensity / kEditorSkySunRadiance, 0.25f)
+            : 1.0f;
+        sky.proceduralMoonDirection = { { moonDirection[0], moonDirection[1], moonDirection[2] } };
+        const float moonGain = std::max(0.0f, settings.moonIntensity);
+        sky.proceduralMoonColor = { { settings.moonColor[0] * moonGain,
+                                      settings.moonColor[1] * moonGain,
+                                      settings.moonColor[2] * moonGain } };
+        sky.proceduralMoonSize = Clamp(settings.moonSize, 0.0f, 10.0f);
+        sky.proceduralMoonPhase = settings.moonPhase;
+        sky.proceduralStarsEnabled = settings.starsEnabled ? 1 : 0;
+        sky.proceduralStarDensity = Clamp(settings.starDensity, 0.0f, 4.0f);
+        sky.proceduralStarIntensity = Clamp(settings.starIntensity, 0.0f, 5.0f);
+        sky.celestialRotationRadians = celestialRotationRad;
+        sky.atmosphereDensity = Clamp(settings.atmosphereDensity, 0.0f, 4.0f);
+        sky.atmosphereMie = Clamp(settings.atmosphereMie, 0.0f, 4.0f);
+        sky.atmosphereOzone = Clamp(settings.atmosphereOzone, 0.0f, 4.0f);
     }
     else
     {
@@ -252,10 +280,12 @@ void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFram
 } // namespace
 
 void BuildEditorFrameParams(const EditorRenderSettings &settings, const float sunDirection[3],
+                            const float moonDirection[3], float celestialRotationRad,
                             float sunIntensity, const float viewerPosition[3],
                             const float *skyFlatColor, EditorFrameParams &out)
 {
-    PopulateSkyParams(settings, viewerPosition, out.sky);
+    PopulateSkyParams(settings, sunDirection, moonDirection, celestialRotationRad, sunIntensity,
+                      viewerPosition, out.sky);
 
     out.tonemap = {};
     out.tonemap.minLogLuminance = settings.tonemapMinLog;
@@ -391,4 +421,710 @@ void ApplySunDirectionFromRay(const float direction[3], EditorSunState &sun)
     }
     sun.yaw = yaw;
     sun.enabled = true;
+}
+
+void ComputeEditorCelestialFrame(const EditorRenderSettings &settings, const EditorSunState &sun,
+                                 double elapsedSeconds, float outSunDir[3], float outMoonDir[3],
+                                 float &outCelestialRotationRad)
+{
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kDegToRad = kPi / 180.0f;
+
+    if (!settings.timeOfDayEnable)
+    {
+        const float pitch = sun.pitch * kDegToRad;
+        const float yaw = sun.yaw * kDegToRad;
+        const float cosPitch = std::cos(pitch);
+        outSunDir[0] = -cosPitch * std::cos(yaw);
+        outSunDir[1] = -cosPitch * std::sin(yaw);
+        outSunDir[2] = std::sin(pitch);
+
+        float mx = -outSunDir[0] + 0.15f;
+        float my = -outSunDir[1] - 0.10f;
+        float mz = -outSunDir[2];
+        const float mLen = std::sqrt(mx * mx + my * my + mz * mz);
+        const float invMLen = mLen > 1e-6f ? 1.0f / mLen : 1.0f;
+        outMoonDir[0] = mx * invMLen;
+        outMoonDir[1] = my * invMLen;
+        outMoonDir[2] = mz * invMLen;
+        outCelestialRotationRad = 0.0f;
+        return;
+    }
+
+    double hours = double(settings.timeOfDay) +
+                   elapsedSeconds * (double(std::max(0.0f, settings.timeOfDaySpeed)) / 60.0);
+    hours = std::fmod(hours, 24.0);
+    if (hours < 0.0)
+    {
+        hours += 24.0;
+    }
+
+    const float hourAngle = float((hours - 12.0) * (kPi / 12.0));
+    const float lat = Clamp(settings.skyLatitude, -80.0f, 80.0f) * kDegToRad;
+    const float az = settings.skyAzimuth * kDegToRad;
+    const float cosAz = std::cos(az);
+    const float sinAz = std::sin(az);
+
+    const auto arcDir = [&](float hAngle, float latRad, float outVec[3]) {
+        const float localEast = -std::sin(hAngle);
+        const float localNorth = -std::cos(hAngle) * std::sin(latRad);
+        const float localUp = std::cos(hAngle) * std::cos(latRad);
+        outVec[0] = localEast * cosAz - localNorth * sinAz;
+        outVec[1] = localEast * sinAz + localNorth * cosAz;
+        outVec[2] = localUp;
+    };
+
+    arcDir(hourAngle, lat, outSunDir);
+    const float moonLatDeg = Clamp(settings.skyLatitude + (settings.skyLatitude >= 0.0f ? 15.0f : -15.0f),
+                                   -70.0f, 70.0f);
+    arcDir(hourAngle + kPi + 0.30f, moonLatDeg * kDegToRad, outMoonDir);
+    outCelestialRotationRad = hourAngle;
+}
+
+void EvalEditorSunGroundTransmittance(const EditorRenderSettings &settings,
+                                      const float sunDirection[3], float outTrans[3])
+{
+    const float z = sunDirection[2];
+    const float horizon = Clamp((z + 0.024f) / 0.039f, 0.0f, 1.0f);
+    const float smoothHorizon = horizon * horizon * (3.0f - 2.0f * horizon);
+    if (smoothHorizon <= 0.0f)
+    {
+        outTrans[0] = outTrans[1] = outTrans[2] = 0.0f;
+        return;
+    }
+
+    const float density = Clamp(settings.atmosphereDensity, 0.0f, 4.0f);
+    if (density <= 1e-5f)
+    {
+        outTrans[0] = outTrans[1] = outTrans[2] = smoothHorizon;
+        return;
+    }
+
+    const float mie = Clamp(settings.atmosphereMie, 0.0f, 4.0f);
+    const float ozone = Clamp(settings.atmosphereOzone, 0.0f, 4.0f);
+    const float skyPeak = std::max({ settings.skyColor[0], settings.skyColor[1], settings.skyColor[2], 0.0f });
+    const float invPeak = skyPeak > 1e-5f ? 1.0f / skyPeak : 0.0f;
+    const float skyNorm[3] = {
+        skyPeak > 1e-5f ? settings.skyColor[0] * invPeak : 0.0f,
+        skyPeak > 1e-5f ? settings.skyColor[1] * invPeak : 0.663f,
+        skyPeak > 1e-5f ? settings.skyColor[2] * invPeak : 1.0f,
+    };
+
+    const float earthExt[3] = { 5.8e-6f, 12.2e-6f, 30.0e-6f };
+    const float ozoneExt[3] = { 0.65e-6f * ozone * density, 1.88e-6f * ozone * density, 0.085e-6f * ozone * density };
+    const float mieExt = 4.7e-6f * mie * density;
+    float rayExt[3];
+    for (int c = 0; c < 3; c++)
+    {
+        const float custom = std::max(skyNorm[c], 0.08f) * 26.0e-6f;
+        rayExt[c] = (earthExt[c] + (custom - earthExt[c]) * 0.22f) * density;
+    }
+
+    constexpr float kPlanetR = 6360000.0f;
+    constexpr float kTopR = 6440000.0f;
+    const float roZ = kPlanetR + 10.0f;
+    const float rdZ = std::max(z, 0.022f);
+    const float rdH = std::sqrt(std::max(0.0f, 1.0f - rdZ * rdZ));
+    const float b = roZ * rdZ;
+    const float cTerm = roZ * roZ - kTopR * kTopR;
+    const float rayLen = std::max(0.0f, -b + std::sqrt(std::max(0.0f, b * b - cTerm)));
+
+    float odR = 0.0f, odM = 0.0f, odO = 0.0f;
+    const float stepLen = rayLen * 0.25f;
+    for (int i = 0; i < 4; i++)
+    {
+        const float dist = (float(i) + 0.5f) * stepLen;
+        const float px = rdH * dist;
+        const float pz = roZ + rdZ * dist;
+        const float h = std::max(std::sqrt(px * px + pz * pz) - kPlanetR, 0.0f);
+        odR += std::exp(-h / 8000.0f) * stepLen;
+        odM += std::exp(-h / 1200.0f) * stepLen;
+        odO += std::max(0.0f, 1.0f - std::abs(h - 25000.0f) / 15000.0f) * stepLen;
+    }
+
+    float directT[3];
+    for (int ch = 0; ch < 3; ch++)
+    {
+        const float tau = rayExt[ch] * odR + mieExt * odM + ozoneExt[ch] * odO;
+        directT[ch] = std::exp(-tau);
+    }
+    const float peakT = std::max({ directT[0], directT[1], directT[2] });
+    const float grazingT = std::clamp(std::max(z, 0.0f) / 0.18f, 0.0f, 1.0f);
+    const float grazing = 1.0f - grazingT * grazingT * (3.0f - 2.0f * grazingT);
+    const float floorVal = peakT * 0.36f;
+    for (int ch = 0; ch < 3; ch++)
+    {
+        const float ms = std::max(directT[ch], floorVal);
+        outTrans[ch] = smoothHorizon * (directT[ch] + (ms - directT[ch]) * (grazing * 0.42f));
+    }
+}
+
+namespace
+{
+
+template <typename FieldPtr>
+bool ApplyNamedFloat(const std::string &name, float value, const std::pair<const char *, FieldPtr> *table,
+                     size_t count, EditorRenderSettings &settings)
+{
+    for (size_t i = 0; i < count; i++)
+    {
+        if (name == table[i].first)
+        {
+            settings.*(table[i].second) = value;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ApplySkyColorText(const std::string &name, const std::string &text,
+                       EditorRenderSettings &settings)
+{
+    if (name != "rt_sky_color" && name != "rt_sky_clouds_color" &&
+        name != "rt_sky_sun_color" && name != "rt_sky_moon_color")
+    {
+        return false;
+    }
+
+    float color[3] = { 0.0f, 0.0f, 0.0f };
+    if (std::sscanf(text.c_str(), "%f %f %f", &color[0], &color[1], &color[2]) != 3)
+    {
+        return true;
+    }
+
+    const float scale =
+        (color[0] > 1.0f || color[1] > 1.0f || color[2] > 1.0f) ? (1.0f / 255.0f) : 1.0f;
+    float *target = name == "rt_sky_color"        ? settings.skyColor
+                    : name == "rt_sky_clouds_color" ? settings.cloudsColor
+                    : name == "rt_sky_sun_color"    ? settings.sunColor
+                                                    : settings.moonColor;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        target[axis] = color[axis] * scale;
+    }
+    return true;
+}
+
+bool ApplySkyFloatSetting(const std::string &name, float value, EditorRenderSettings &settings,
+                          EditorSunState &sun)
+{
+    static constexpr std::pair<const char *, float EditorRenderSettings::*> kSkyFloats[] = {
+        { "rt_sky", &EditorRenderSettings::skyScale },
+        { "rt_sky_brightness", &EditorRenderSettings::skyBrightness },
+        { "rt_sky_light_mult", &EditorRenderSettings::skyLightMultiplier },
+        { "rt_sky_clouds_alpha", &EditorRenderSettings::cloudsAlpha },
+        { "rt_sky_clouds_coverage", &EditorRenderSettings::cloudsCoverage },
+        { "rt_sky_clouds_density", &EditorRenderSettings::cloudsDensity },
+        { "rt_sky_clouds_speed", &EditorRenderSettings::cloudsSpeed },
+        { "rt_sky_clouds_height", &EditorRenderSettings::cloudsHeight },
+        { "rt_sky_clouds_thickness", &EditorRenderSettings::cloudsThickness },
+        { "rt_sky_sun_size", &EditorRenderSettings::sunDiscSize },
+        { "rt_sky_godrays_intensity", &EditorRenderSettings::godRaysIntensity },
+        { "rt_sky_godrays_sky_threshold", &EditorRenderSettings::godRaysSkyThreshold },
+        { "rt_sky_time", &EditorRenderSettings::timeOfDay },
+        { "rt_sky_time_speed", &EditorRenderSettings::timeOfDaySpeed },
+        { "rt_sky_latitude", &EditorRenderSettings::skyLatitude },
+        { "rt_sky_azimuth", &EditorRenderSettings::skyAzimuth },
+        { "rt_sky_atmosphere_density", &EditorRenderSettings::atmosphereDensity },
+        { "rt_sky_mie", &EditorRenderSettings::atmosphereMie },
+        { "rt_sky_ozone", &EditorRenderSettings::atmosphereOzone },
+        { "rt_sky_stars_density", &EditorRenderSettings::starDensity },
+        { "rt_sky_stars", &EditorRenderSettings::starIntensity },
+        { "rt_sky_moon", &EditorRenderSettings::moonIntensity },
+        { "rt_sky_moon_size", &EditorRenderSettings::moonSize },
+        { "rt_sky_moon_phase", &EditorRenderSettings::moonPhase },
+    };
+    if (ApplyNamedFloat(name, value, kSkyFloats, sizeof(kSkyFloats) / sizeof(kSkyFloats[0]),
+                        settings))
+    {
+        return true;
+    }
+    if (name == "rt_sky_sun")
+    {
+        sun.radiance = value * kEditorSkySunRadiance;
+        return true;
+    }
+    if (name == "rt_sky_sun_pitch")
+    {
+        sun.pitch = value;
+        return true;
+    }
+    if (name == "rt_sky_sun_yaw")
+    {
+        sun.yaw = value;
+        return true;
+    }
+    return false;
+}
+
+void ApplySkyScalarSetting(const std::string &name, float value, int32_t integer,
+                           EditorRenderSettings &settings, EditorSunState &sun)
+{
+    if (ApplySkyFloatSetting(name, value, settings, sun))
+    {
+        return;
+    }
+    if (name == "rt_sky_ambient_lod")
+    {
+        settings.skyAmbientLod = integer;
+    }
+    else if (name == "rt_sky_nee")
+    {
+        settings.skyNee = integer != 0;
+    }
+    else if (name == "rt_physical_sky")
+    {
+        if (integer != 0)
+        {
+            settings.skyType = QR_SKY_TYPE_PROCEDURAL;
+        }
+        else if (settings.skyType == QR_SKY_TYPE_PROCEDURAL)
+        {
+            settings.skyType = QR_SKY_TYPE_RASTERIZED_GEOMETRY;
+        }
+    }
+    else if (name == "rt_sky_clouds")
+    {
+        settings.clouds = integer != 0;
+    }
+    else if (name == "rt_sky_clouds_quality")
+    {
+        settings.cloudsQuality = integer;
+    }
+    else if (name == "rt_physical_sun")
+    {
+        sun.enabled = integer != 0;
+    }
+    else if (name == "rt_sky_godrays")
+    {
+        settings.godRays = integer != 0;
+    }
+    else if (name == "rt_sky_time_enable")
+    {
+        settings.timeOfDayEnable = integer != 0;
+    }
+    else if (name == "rt_sky_stars_enable")
+    {
+        settings.starsEnabled = integer != 0;
+    }
+}
+
+bool ApplyWaterColorText(const std::string &name, const std::string &text,
+                         EditorRenderSettings &settings)
+{
+    if (name != "rt_water_color" && name != "rt_water_acidcolor")
+    {
+        return false;
+    }
+
+    float color[3] = { 0.0f, 0.0f, 0.0f };
+    if (std::sscanf(text.c_str(), "%f %f %f", &color[0], &color[1], &color[2]) != 3)
+    {
+        return true;
+    }
+
+    float *target = name == "rt_water_color" ? settings.waterColor : settings.acidColor;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        target[axis] = Clamp(color[axis] * (1.0f / 255.0f), 0.0f, 1.0f);
+    }
+    return true;
+}
+
+bool ApplyDtalSetting(const std::string &name, float value, int32_t integer,
+                      EditorRenderSettings &settings)
+{
+    static constexpr std::pair<const char *, float EditorRenderSettings::*> kDtalFloats[] = {
+        { "rt_dtal_clearance", &EditorRenderSettings::dtalClearance },
+        { "rt_dtal_minarea", &EditorRenderSettings::dtalMinArea },
+        { "rt_dtal_proxy_minarea", &EditorRenderSettings::dtalProxyMinArea },
+        { "rt_dtal_proxy_model_minarea", &EditorRenderSettings::dtalProxyModelMinArea },
+        { "rt_dtal_spacing", &EditorRenderSettings::dtalSpacing },
+        { "rt_dtal_model_minarea", &EditorRenderSettings::dtalModelMinArea },
+    };
+    if (ApplyNamedFloat(name, value, kDtalFloats, sizeof(kDtalFloats) / sizeof(kDtalFloats[0]),
+                        settings))
+    {
+        return true;
+    }
+
+    static constexpr std::pair<const char *, int32_t EditorRenderSettings::*> kDtalInts[] = {
+        { "rt_dtal_maxpolys", &EditorRenderSettings::dtalMaxPolys },
+        { "rt_dtal_groups", &EditorRenderSettings::dtalGroups },
+        { "rt_dtal_maxgroups", &EditorRenderSettings::dtalMaxGroups },
+        { "rt_level_light_maxpolys", &EditorRenderSettings::levelLightMaxPolys },
+        { "rt_dtal_debug", &EditorRenderSettings::dtalDebug },
+        { "rt_dtal_model_maxpolys", &EditorRenderSettings::dtalModelMaxPolys },
+        { "rt_dtal_model_budget", &EditorRenderSettings::dtalModelBudget },
+    };
+    for (const auto &entry : kDtalInts)
+    {
+        if (name == entry.first)
+        {
+            settings.*(entry.second) = integer;
+            return true;
+        }
+    }
+    if (name == "rt_dtal_proxy")
+    {
+        settings.dtalProxy = integer != 0;
+        return true;
+    }
+    return false;
+}
+
+bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderSettings &settings)
+{
+    static constexpr std::pair<const char *, float EditorRenderSettings::*> kGlobalFloats[] = {
+        { "rt_truelight", &EditorRenderSettings::truelight },
+        { "rt_brightness", &EditorRenderSettings::brightness },
+        { "rt_globallight_mult", &EditorRenderSettings::globalLightMult },
+        { "rt_sky_sun_disc", &EditorRenderSettings::sunDiscScale },
+        { "rt_tonemap_white", &EditorRenderSettings::tonemapWhite },
+        { "rt_tonemap_chroma", &EditorRenderSettings::tonemapChroma },
+        { "rt_tonemap_desat", &EditorRenderSettings::tonemapDesat },
+        { "rt_tonemap_max_log", &EditorRenderSettings::tonemapMaxLog },
+        { "rt_tonemap_min_log", &EditorRenderSettings::tonemapMinLog },
+        { "rt_volume_scatter", &EditorRenderSettings::volumeScatter },
+        { "rt_volume_ambient", &EditorRenderSettings::volumeAmbient },
+        { "rt_volume_far", &EditorRenderSettings::volumeFar },
+        { "rt_volume_lintensity", &EditorRenderSettings::volumeLightIntensity },
+        { "rt_volume_lassymetry", &EditorRenderSettings::volumeAsymmetry },
+        { "rt_normalmap_stren", &EditorRenderSettings::normalMapStrength },
+        { "rt_emis_mapboost", &EditorRenderSettings::emissionMapBoost },
+        { "rt_emis_light_intensity", &EditorRenderSettings::emissionLightIntensity },
+        { "rt_emis_maxscrcolor", &EditorRenderSettings::emissionMaxScreenColor },
+        { "rt_emis_sharpmask", &EditorRenderSettings::emissionSharpMask },
+        { "rt_tal_selflit", &EditorRenderSettings::talSelfLitOffset },
+        { "rt_roughmin", &EditorRenderSettings::minRoughness },
+        { "rt_denoiser", &EditorRenderSettings::denoiser },
+        { "rt_restir", &EditorRenderSettings::restir },
+        { "rt_restir_candidates", &EditorRenderSettings::restirCandidates },
+        { "rt_light_volume_weight", &EditorRenderSettings::lightVolumeWeight },
+        { "rt_radiance_cache_cell", &EditorRenderSettings::radianceCacheCellSize },
+        { "rt_radiance_cache_cell_size", &EditorRenderSettings::radianceCacheCellSize },
+        { "rt_radiance_cache_lod", &EditorRenderSettings::radianceCacheLodDistance },
+        { "rt_radiance_cache_lod_distance", &EditorRenderSettings::radianceCacheLodDistance },
+        { "rt_radiance_cache_age", &EditorRenderSettings::radianceCacheAge },
+        { "rt_transparency_froxel_blend", &EditorRenderSettings::transparencyFroxelBlend },
+        { "rt_gi_level", &EditorRenderSettings::giLevel },
+        { "rt_nee_samples", &EditorRenderSettings::neeSamples },
+        { "rt_sensit_dir", &EditorRenderSettings::sensitivityDirect },
+        { "rt_sensit_indir", &EditorRenderSettings::sensitivityIndirect },
+        { "rt_sensit_spec", &EditorRenderSettings::sensitivitySpecular },
+        { "rt_sky_sun_bounce_range", &EditorRenderSettings::sunBounceRange },
+        { "rt_sky_sun_bounce_scale", &EditorRenderSettings::sunBounceScale },
+        { "rt_no_textures", &EditorRenderSettings::noTextures },
+        { "rt_antifirefly", &EditorRenderSettings::antifirefly },
+        { "rt_renderscale", &EditorRenderSettings::renderScale },
+        { "rt_bloom_emis_mult", &EditorRenderSettings::bloomEmissionMultiplier },
+        { "rt_bloom_intensity", &EditorRenderSettings::bloomIntensity },
+        { "rt_bloom_threshold", &EditorRenderSettings::bloomThreshold },
+        { "rt_bloom_knee", &EditorRenderSettings::bloomKnee },
+        { "rt_bloom_scatter", &EditorRenderSettings::bloomScatter },
+        { "rt_bloom_radius", &EditorRenderSettings::bloomRadius },
+        { "rt_vignette", &EditorRenderSettings::vignetteIntensity },
+        { "rt_vignette_start", &EditorRenderSettings::vignetteStart },
+        { "rt_vignette_end", &EditorRenderSettings::vignetteEnd },
+        { "rt_vignette_roundness", &EditorRenderSettings::vignetteRoundness },
+        { "rt_filmgrain", &EditorRenderSettings::filmGrainIntensity },
+        { "rt_filmgrain_size", &EditorRenderSettings::filmGrainSize },
+        { "rt_sharpen_strength", &EditorRenderSettings::sharpenStrength },
+        { "rt_local_exposure", &EditorRenderSettings::localExposure },
+        { "fov", &EditorRenderSettings::fovDegrees },
+        { "rt_water_speed", &EditorRenderSettings::waterSpeed },
+        { "rt_water_normstren", &EditorRenderSettings::waterNormalStrength },
+        { "rt_water_normsharp", &EditorRenderSettings::waterNormalSharpness },
+        { "rt_water_scale", &EditorRenderSettings::waterScale },
+        { "m_yaw", &EditorRenderSettings::mouseYaw },
+        { "m_pitch", &EditorRenderSettings::mousePitch },
+        { "rt_light_shafts_intensity", &EditorRenderSettings::lightShaftsIntensity },
+    };
+    if (ApplyNamedFloat(name, value, kGlobalFloats,
+                        sizeof(kGlobalFloats) / sizeof(kGlobalFloats[0]), settings))
+    {
+        return true;
+    }
+    if (name == "sensitivity")
+    {
+        settings.mouseSensitivity = Clamp(value, 0.1f, 50.0f);
+        return true;
+    }
+    return false;
+}
+
+bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t integer,
+                                 EditorRenderSettings &settings)
+{
+    static constexpr std::pair<const char *, bool EditorRenderSettings::*> kBoolBindings[] = {
+        { "rt_pause_world", &EditorRenderSettings::pauseWorld },
+        { "rt_level_lights", &EditorRenderSettings::levelLights },
+        { "rt_model_lights", &EditorRenderSettings::modelLights },
+        { "rt_ef_crt", &EditorRenderSettings::crtEnabled },
+        { "fov_adapt", &EditorRenderSettings::fovAdapt },
+        { "rt_emissive_nee", &EditorRenderSettings::emissiveNee },
+        { "rt_light_shafts", &EditorRenderSettings::lightShafts },
+        { "rt_light_grid", &EditorRenderSettings::lightGrid },
+        { "rt_restir_gi", &EditorRenderSettings::restirGi },
+        { "rt_light_volume", &EditorRenderSettings::lightVolume },
+        { "rt_radiance_cache", &EditorRenderSettings::radianceCache },
+        { "rt_radiance_cache_split", &EditorRenderSettings::radianceCacheSplit },
+        { "rt_transparency_froxel", &EditorRenderSettings::transparencyFroxel },
+    };
+    for (const auto &entry : kBoolBindings)
+    {
+        if (name == entry.first)
+        {
+            settings.*(entry.second) = value != 0.0f;
+            return true;
+        }
+    }
+    if (name == "rt_reflrefr_earlyout")
+    {
+        settings.reflRefrEarlyOut = value > 0.0f;
+        return true;
+    }
+    if (name == "rt_tonemap")
+    {
+        settings.tonemapType = std::clamp(integer, 0, 4);
+        return true;
+    }
+    if (name == "rt_volume_type")
+    {
+        settings.volumeType = std::clamp(integer, 0, 2);
+        return true;
+    }
+    if (name == "rt_q2_depthgrad")
+    {
+        settings.q2DepthGrad = integer;
+        return true;
+    }
+    if (name == "rt_q2_lightstats")
+    {
+        settings.q2LightStats = integer;
+        return true;
+    }
+    if (name == "rt_bloom_quality")
+    {
+        settings.bloomQuality = integer;
+        return true;
+    }
+    if (name == "rt_light_shafts_resolution")
+    {
+        settings.lightShaftsResolution = std::clamp(integer, 0, 2);
+        return true;
+    }
+    if (name == "rt_shadowrays")
+    {
+        settings.shadowRays = uint32_t(std::clamp(integer, 0, 8));
+        return true;
+    }
+    if (name == "rt_upscale_fsr31")
+    {
+        settings.upscaleFsr31 = std::clamp(integer, 0, 6);
+        return true;
+    }
+    if (name == "rt_upscale_dlss")
+    {
+        settings.upscaleDlss = std::clamp(integer, 0, 5);
+        return true;
+    }
+    if (name == "rt_sharpen")
+    {
+        settings.sharpenMode = std::clamp(integer, 0, 2);
+        return true;
+    }
+    return false;
+}
+
+bool ApplyIdTech8IntSetting(const std::string &name, int32_t integer, EditorRenderSettings &settings)
+{
+    if (name == "rt_light_volume_rays")
+    {
+        settings.lightVolumeRays = std::clamp(integer, 16, 64);
+        return true;
+    }
+    if (name == "rt_transparency_froxel_quality")
+    {
+        settings.transparencyFroxelQuality = std::clamp(integer, 0, 2);
+        return true;
+    }
+    return false;
+}
+
+void TrimAsciiEdges(std::string &text)
+{
+    size_t first = 0;
+    while (first < text.size() &&
+           (text[first] == ' ' || text[first] == '\t' || text[first] == '\r'))
+    {
+        first++;
+    }
+    if (first > 0)
+    {
+        text.erase(0, first);
+    }
+    while (!text.empty() &&
+           (text.back() == ' ' || text.back() == '\t' || text.back() == '\r'))
+    {
+        text.pop_back();
+    }
+}
+
+void StripSetCommandPrefix(std::string &name)
+{
+    TrimAsciiEdges(name);
+    for (const char *prefix : { "seta ", "seta\t", "set ", "set\t" })
+    {
+        const size_t len = std::strlen(prefix);
+        if (name.compare(0, len, prefix) == 0)
+        {
+            name.erase(0, len);
+            TrimAsciiEdges(name);
+            return;
+        }
+    }
+}
+
+bool ParseConfigLine(const std::string &line, std::string &name, std::string &value)
+{
+    const size_t open = line.find('"');
+    if (open == std::string::npos || open == 0)
+    {
+        return false;
+    }
+    const size_t close = line.find('"', open + 1);
+    if (close == std::string::npos)
+    {
+        return false;
+    }
+    name = line.substr(0, open);
+    value = line.substr(open + 1, close - open - 1);
+    StripSetCommandPrefix(name);
+    return !name.empty() && name[0] != '/' && name[0] != '#';
+}
+
+} // namespace
+
+void ApplyEditorSkyText(const std::string &name, const std::string &text,
+                        EditorRenderSettings &settings, EditorSunState &sun)
+{
+    if (ApplySkyColorText(name, text, settings))
+    {
+        return;
+    }
+
+    float value = 0.0f;
+    if (std::sscanf(text.c_str(), "%f", &value) != 1)
+    {
+        return;
+    }
+    ApplySkyScalarSetting(name, value, int32_t(value), settings, sun);
+}
+
+void ApplyEditorSkyScope(const EditorLevelSky &sky, bool onlySet,
+                         EditorRenderSettings &settings, EditorSunState &sun)
+{
+    for (int32_t i = 0; i < kEditorSkyKeyCount; i++)
+    {
+        if (sky.values[i].empty() || (onlySet && !sky.set[i]))
+        {
+            continue;
+        }
+        ApplyEditorSkyText(kEditorSkyKeyNames[i], sky.values[i], settings, sun);
+    }
+}
+
+bool ApplyEditorGlobalSettingText(const std::string &name, const std::string &text,
+                                  EditorRenderSettings &settings, EditorSunState &sun)
+{
+    if (EditorSkyKeyIndex(name) >= 0)
+    {
+        ApplyEditorSkyText(name, text, settings, sun);
+        return true;
+    }
+    if (ApplyWaterColorText(name, text, settings))
+    {
+        return true;
+    }
+
+    float value = 0.0f;
+    if (std::sscanf(text.c_str(), "%f", &value) != 1)
+    {
+        return false;
+    }
+    const int32_t integer = int32_t(value);
+    return ApplyGlobalFloatSetting(name, value, settings) ||
+           ApplyGlobalBoolOrIntSetting(name, value, integer, settings) ||
+           ApplyIdTech8IntSetting(name, integer, settings) ||
+           ApplyDtalSetting(name, value, integer, settings);
+}
+
+int ApplyEditorConfigText(const std::string &text, EditorRenderSettings &settings,
+                          EditorSunState &sun)
+{
+    std::string name;
+    std::string value;
+    int applied = 0;
+    size_t offset = 0;
+    while (offset < text.size())
+    {
+        size_t end = text.find('\n', offset);
+        if (end == std::string::npos)
+        {
+            end = text.size();
+        }
+        const std::string line = text.substr(offset, end - offset);
+        offset = end + 1;
+        if (ParseConfigLine(line, name, value) &&
+            ApplyEditorGlobalSettingText(name, value, settings, sun))
+        {
+            applied++;
+        }
+    }
+    return applied;
+}
+
+void EditorSunDirectionToSun(const EditorSunState &sun, float outDir[3])
+{
+    const float pitch = sun.pitch * 0.01745329252f;
+    const float yaw = sun.yaw * 0.01745329252f;
+    const float cosPitch = std::cos(pitch);
+    outDir[0] = -cosPitch * std::cos(yaw);
+    outDir[1] = -cosPitch * std::sin(yaw);
+    outDir[2] = std::sin(pitch);
+}
+
+float EvaluateEditorLightStyle(int32_t styleIndex, double timeSeconds)
+{
+    if (styleIndex <= 0 || styleIndex >= kEditorStyleCount)
+    {
+        return 1.0f;
+    }
+
+    static constexpr const char *kStylePatterns[kEditorStyleCount] = {
+        "m",
+        "mmnmmommommnonmmonqnmmo",
+        "abcdefghijklmnopqrstuvwxyzyxwvutsrqponmlkjihgfedcba",
+        "mmmmmaaaaammmmmaaaaaabcdefgabcdefg",
+        "mamamamamama",
+        "jklmnopqrstuvwxyzyxwvutsrqponmlkj",
+        "nmonqnmomnmomomno",
+        "mmmaaaabcdefgmmmmaaaammmaamm",
+        "mmmaaammmaaammmabcdefaaaammmmabcdefmmmaaaa",
+        "aaaaaaaazzzzzzzz",
+        "mmamammmmammamamaaamammma",
+        "abcdefghijklmnopqrrqponmlkjihgfedcba",
+    };
+
+    const char *pattern = kStylePatterns[styleIndex];
+    const size_t len = std::strlen(pattern);
+    if (len == 0)
+    {
+        return 1.0f;
+    }
+
+    const int frame = std::max(0, static_cast<int>(std::floor(std::max(0.0, timeSeconds) * 10.0)));
+    const char ch = pattern[static_cast<size_t>(frame) % len];
+    return std::max(0.0f, static_cast<float>(ch - 'a') / 12.0f);
 }

@@ -41,6 +41,11 @@ constexpr uint32_t BLOOM_SRV_SLOT = 0;
 constexpr uint32_t BLOOM_SAMPLER_SLOT = 1;
 constexpr uint32_t BLOOM_DESTINATION_SLOT = 0;
 
+bool IsSupportedBloomSourceFormat(nvrhi::Format format)
+{
+    return format == nvrhi::Format::RGBA16_FLOAT || format == nvrhi::Format::R11G11B10_FLOAT;
+}
+
 struct BloomDownsamplePush
 {
     uint32_t extract;
@@ -423,8 +428,7 @@ void RhiBloomPass::Render(nvrhi::ICommandList *pCommandList,
     const nvrhi::TextureDesc &sourceDesc = pHdrSource->getDesc();
 
     if (sourceDesc.dimension != nvrhi::TextureDimension::Texture2D ||
-        (sourceDesc.format != nvrhi::Format::RGBA16_FLOAT &&
-         sourceDesc.format != nvrhi::Format::R11G11B10_FLOAT) ||
+        !IsSupportedBloomSourceFormat(sourceDesc.format) ||
         sourceDesc.width != width || sourceDesc.height != height)
     {
         if (!warnedBadSource)

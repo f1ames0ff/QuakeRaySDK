@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.2.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.60.0 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -304,7 +304,8 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_spatial_contract_tests COMMAND qray_spatial_contract_tests)
     set_tests_properties(qray_spatial_contract_tests PROPERTIES TIMEOUT 30)
 
-    add_executable(qray_subsurface_tests Tests/SubsurfaceTests.cpp editor/EditorMaterial.cpp)
+    add_executable(qray_subsurface_tests Tests/SubsurfaceTests.cpp editor/EditorMaterial.cpp
+        editor/Assets.cpp editor/Scene.cpp Source/Stb/stb_image.cpp)
     target_compile_features(qray_subsurface_tests PRIVATE cxx_std_20)
     target_compile_definitions(qray_subsurface_tests PRIVATE QR_STATIC)
     if(WIN32)
@@ -312,7 +313,7 @@ if(QR_BUILD_TESTS)
     else()
         target_compile_definitions(qray_subsurface_tests PRIVATE QR_USE_SURFACE_XLIB)
     endif()
-    target_include_directories(qray_subsurface_tests PRIVATE Include Source editor)
+    target_include_directories(qray_subsurface_tests PRIVATE Include Source Source/Stb editor)
     add_test(NAME qray_subsurface_tests COMMAND qray_subsurface_tests)
     set_tests_properties(qray_subsurface_tests PROPERTIES TIMEOUT 30)
 
@@ -383,8 +384,15 @@ if(QR_BUILD_TESTS)
                 "$<TARGET_FILE_DIR:qray_spatial_twin_gpu>/libamd_fidelityfx_vk.so"
             VERBATIM)
     endif()
+    if(DEFINED QR_EDITOR_TEXTURE_DIR AND EXISTS "${QR_EDITOR_TEXTURE_DIR}/BlueNoise_LDR_RGBA_128.png")
+        set(QR_TEST_TEXTURE_DIR "${QR_EDITOR_TEXTURE_DIR}")
+    elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../gfx/textures/BlueNoise_LDR_RGBA_128.png")
+        set(QR_TEST_TEXTURE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../gfx/textures")
+    else()
+        set(QR_TEST_TEXTURE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Assets/textures")
+    endif()
     add_test(NAME qray_spatial_twin_gpu COMMAND qray_spatial_twin_gpu
-        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${CMAKE_CURRENT_SOURCE_DIR}/../gfx/textures")
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
     set_tests_properties(qray_spatial_twin_gpu PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
@@ -410,7 +418,7 @@ if(QR_BUILD_TESTS)
             VERBATIM)
     endif()
     add_test(NAME qray_emissive_denoiser_gpu COMMAND qray_emissive_denoiser_benchmark
-        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_EDITOR_TEXTURE_DIR}")
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
     set_tests_properties(qray_emissive_denoiser_gpu PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
@@ -776,7 +784,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.2.0")
+set(QRAY_RENDERER_VERSION "0.60.0")
 
 if(WIN32)
     install(TARGETS renderer
@@ -802,10 +810,20 @@ else()
     )
     install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
+    if(EXISTS "${QR_FFX_SDK_ROOT}/ffx-api/include/ffx_api")
+        install(DIRECTORY "${QR_FFX_SDK_ROOT}/ffx-api/include/ffx_api"
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
+    endif()
+    if(EXISTS "${QR_FFX_VK_SO}")
+        install(PROGRAMS "${QR_FFX_VK_SO}"
+            DESTINATION ${CMAKE_INSTALL_LIBDIR})
+    endif()
 endif()
 
 install(FILES
+    AGENTS.md
     docs/README.md
+    docs/agent-integration-guide.md
     docs/api.md
     docs/editor-parity.md
     docs/gpu-context.md

@@ -463,6 +463,11 @@ std::string FormatColor(const float color[3])
 void AppendSssOwnedValues(const EditorMaterialParams &params,
                           std::vector<std::pair<const char *, std::string>> &values)
 {
+    if (!params.sssEnabled &&
+        (!params.textureSss.empty() || params.sssStrength > 0.0f || !params.sssBlocks.empty()))
+    {
+        values.emplace_back("sss_enabled", "false");
+    }
     if (!params.textureSss.empty())
     {
         values.emplace_back("texture_sss", params.textureSss);
@@ -495,12 +500,16 @@ void AppendSssOwnedValues(const EditorMaterialParams &params,
     }
 }
 
-void AppendOwnedTailValues(const EditorMaterialParams &params,
-                           std::vector<std::pair<const char *, std::string>> &values)
+void AppendOwnedLightAndShaftTailValues(const EditorMaterialParams &params,
+                                        std::vector<std::pair<const char *, std::string>> &values)
 {
-    if (!params.enabled)
+    if (params.lightMinArea > 0.0f)
     {
-        values.emplace_back("enabled", "false");
+        values.emplace_back("light_min_area", FormatFloat(params.lightMinArea));
+    }
+    if (params.disabledStagesMask != 0u)
+    {
+        values.emplace_back("disabled_stages", std::to_string(params.disabledStagesMask));
     }
     if (params.lightShafts)
     {
@@ -518,6 +527,36 @@ void AppendOwnedTailValues(const EditorMaterialParams &params,
     {
         values.emplace_back("light_shafts_falloff", FormatFloat(params.lightShaftsFalloff));
     }
+}
+
+void AppendOwnedSectionToggleValues(
+    const EditorMaterialParams &params,
+    std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (!params.emissiveEnabled &&
+        (!params.emissiveTexture.empty() || params.hasColorEmissive ||
+         !params.emissiveBlocks.empty() || params.emissiveFactor != 1.0f || params.lumaBlend >= 0))
+    {
+        values.emplace_back("emissive_enabled", "false");
+    }
+    if (!params.glossEnabled &&
+        (!params.glossTexture.empty() || params.roughnessOverride >= 0.0f ||
+         params.metalnessFactor > 0.0f || params.metalnessFromNormalAlpha ||
+         params.hasColorGloss || !params.glossBlocks.empty()))
+    {
+        values.emplace_back("gloss_enabled", "false");
+    }
+}
+
+void AppendOwnedTailValues(const EditorMaterialParams &params,
+                           std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (!params.enabled)
+    {
+        values.emplace_back("enabled", "false");
+    }
+    AppendOwnedLightAndShaftTailValues(params, values);
+    AppendOwnedSectionToggleValues(params, values);
     if (params.hasColorEmissive && !params.emissiveBlocks.empty())
     {
         values.emplace_back("luma", std::string());
@@ -545,6 +584,63 @@ void AppendOwnedTailValues(const EditorMaterialParams &params,
     AppendSssOwnedValues(params, values);
 }
 
+void AppendOwnedTextureAndBumpValues(
+    const EditorMaterialParams &params,
+    std::vector<std::pair<const char *, std::string>> &values)
+{
+    auto append = [&values](const char *key, const std::string &value) {
+        values.emplace_back(key, value);
+    };
+    if (!params.baseTexture.empty())
+    {
+        append("texture_base", params.baseTexture);
+    }
+    if (!params.normalTexture.empty())
+    {
+        append("texture_normals", params.normalTexture);
+    }
+    if (!params.heightTexture.empty())
+    {
+        append("texture_height", params.heightTexture);
+    }
+    if (!params.emissiveTexture.empty())
+    {
+        append("texture_emissive", params.emissiveTexture);
+    }
+    if (!params.overlayTexture.empty())
+    {
+        append("texture_overlay", params.overlayTexture);
+    }
+    if (!params.glossTexture.empty())
+    {
+        append("texture_gloss", params.glossTexture);
+    }
+    if (params.textureScaleU != 1.0f)
+    {
+        append("texture_scale_u", FormatFloat(params.textureScaleU));
+    }
+    if (params.textureScaleV != 1.0f)
+    {
+        append("texture_scale_v", FormatFloat(params.textureScaleV));
+    }
+    if (params.textureOffsetU != 0.0f)
+    {
+        append("texture_offset_u", FormatFloat(params.textureOffsetU));
+    }
+    if (params.textureOffsetV != 0.0f)
+    {
+        append("texture_offset_v", FormatFloat(params.textureOffsetV));
+    }
+    if (params.bumpScale != 1.0f)
+    {
+        append("bump_scale", FormatFloat(params.bumpScale));
+    }
+    if (params.parallaxScale != 0.0f)
+    {
+        append("parallax_scale", FormatFloat(params.parallaxScale));
+    }
+}
+
 // The owned keys of `params`, in canonical order, as `key`/`value` pairs. A key at its file
 // default is left out, which is what keeps a save from growing the file by eleven dead lines.
 std::vector<std::pair<const char *, std::string>> OwnedValues(const EditorMaterialParams &params)
@@ -556,55 +652,7 @@ std::vector<std::pair<const char *, std::string>> OwnedValues(const EditorMateri
     };
 
     // The game writes the diffuse image first, before the scale and offset pair.
-    if (!params.baseTexture.empty())
-    {
-        append("texture_base", params.baseTexture);
-    }
-
-    if (!params.normalTexture.empty())
-    {
-        append("texture_normals", params.normalTexture);
-    }
-
-    if (!params.emissiveTexture.empty())
-    {
-        append("texture_emissive", params.emissiveTexture);
-    }
-
-    if (!params.overlayTexture.empty())
-    {
-        append("texture_overlay", params.overlayTexture);
-    }
-
-    if (!params.glossTexture.empty())
-    {
-        append("texture_gloss", params.glossTexture);
-    }
-
-    if (params.textureScaleU != 1.0f)
-    {
-        append("texture_scale_u", FormatFloat(params.textureScaleU));
-    }
-
-    if (params.textureScaleV != 1.0f)
-    {
-        append("texture_scale_v", FormatFloat(params.textureScaleV));
-    }
-
-    if (params.textureOffsetU != 0.0f)
-    {
-        append("texture_offset_u", FormatFloat(params.textureOffsetU));
-    }
-
-    if (params.textureOffsetV != 0.0f)
-    {
-        append("texture_offset_v", FormatFloat(params.textureOffsetV));
-    }
-
-    if (params.bumpScale != 1.0f)
-    {
-        append("bump_scale", FormatFloat(params.bumpScale));
-    }
+    AppendOwnedTextureAndBumpValues(params, values);
 
     if (params.roughnessOverride >= 0.0f)
     {
@@ -824,12 +872,13 @@ void AppendGlossBlocksYaml(std::string &out, const std::string &indent,
     }
 }
 
-void AppendSssBlocksYaml(std::string &out, const std::string &indent,
-                         const EditorMaterialParams &params)
+template <typename Block>
+void AppendFactorBlocksYaml(std::string &out, const std::string &indent, const char *headerKey,
+                            const std::vector<Block> &blocks)
 {
-    out += indent + "sss:\n";
+    out += indent + headerKey + ":\n";
 
-    for (const EditorSssBlock &block : params.sssBlocks)
+    for (const Block &block : blocks)
     {
         AppendPolygonOrBrushYaml(out, indent, block);
         out += indent + "    feather: " + FormatFloat(block.feather) + "\n";
@@ -837,8 +886,8 @@ void AppendSssBlocksYaml(std::string &out, const std::string &indent,
     }
 }
 
-// One owned key as YAML. Every key but `luma`, `gloss` and `sss` is a scalar on its own line;
-// `luma`, `gloss` and `sss` are lists of colour / polygon blocks.
+// One owned key as YAML. Every key but `luma`, `gloss` and `sss` is a scalar
+// on its own line; `luma`, `gloss` and `sss` are lists of colour / polygon blocks.
 void AppendOwnedValue(std::string &out, const std::string &indent, const char *key,
                       const std::string &value, const EditorMaterialParams &params)
 {
@@ -858,9 +907,10 @@ void AppendOwnedValue(std::string &out, const std::string &indent, const char *k
 
     if (keyView == "sss")
     {
-        AppendSssBlocksYaml(out, indent, params);
+        AppendFactorBlocksYaml(out, indent, "sss", params.sssBlocks);
         return;
     }
+
 
     out += indent;
     out += key;
@@ -1084,12 +1134,13 @@ std::string_view TrimBrushWhitespace(std::string_view text)
 
 float ParseBlockFeather(std::string_view value, float fallback)
 {
+    const float maxFeather = float(kEditorMaskFeatherMax);
     const float pixels = FloatOf(value, fallback);
     if (!std::isfinite(pixels))
     {
-        return std::clamp(fallback, 0.0f, 16.0f);
+        return std::clamp(fallback, 0.0f, maxFeather);
     }
-    return float(std::lround(std::clamp(pixels, 0.0f, 16.0f)));
+    return float(std::lround(std::clamp(pixels, 0.0f, maxFeather)));
 }
 
 bool ParseBrushRleToken(std::string_view token, size_t remaining, size_t &outCount,
@@ -1476,8 +1527,8 @@ bool IsSssBlockHeaderKey(std::string_view key)
     return key == "sss";
 }
 
-void ApplySssBlockKey(std::string_view key, std::string_view value, EditorSssBlock &block,
-                      uint32_t &has)
+template <typename Block>
+void ApplyFactorBlockKey(std::string_view key, std::string_view value, Block &block, uint32_t &has)
 {
     if (ApplyCommonMaskBlockKey(key, value, block, has))
     {
@@ -1490,20 +1541,22 @@ void ApplySssBlockKey(std::string_view key, std::string_view value, EditorSssBlo
     }
 }
 
-void ApplySssBlockDefaults(EditorMaterialParams &params, const std::vector<uint32_t> &has)
+template <typename Block>
+void ApplyFactorBlockDefaults(std::vector<Block> &blocks, float defaultThreshold,
+                              float defaultFeather, const std::vector<uint32_t> &has)
 {
-    for (size_t b = 0; b < params.sssBlocks.size() && b < has.size(); b++)
+    for (size_t b = 0; b < blocks.size() && b < has.size(); b++)
     {
-        EditorSssBlock &block = params.sssBlocks[b];
+        Block &block = blocks[b];
 
         if ((has[b] & kOwnedThreshold) == 0)
         {
-            block.threshold = params.sssThreshold;
+            block.threshold = defaultThreshold;
         }
 
         if ((has[b] & kOwnedFeather) == 0)
         {
-            block.feather = params.sssFeather;
+            block.feather = defaultFeather;
         }
 
         if ((has[b] & kOwnedFactor) == 0)
@@ -1519,8 +1572,8 @@ void ReadSssBlocks(const std::string &text, const std::vector<TextLine> &lines, 
     std::vector<uint32_t> has;
     const YamlEntrySlice slice{ text, lines, begin, end, keyIndent };
     ReadMaskBlockList<EditorSssBlock, kEditorSssBlockMax>(
-        slice, params.sssBlocks, has, IsSssBlockHeaderKey, ApplySssBlockKey);
-    ApplySssBlockDefaults(params, has);
+        slice, params.sssBlocks, has, IsSssBlockHeaderKey, ApplyFactorBlockKey<EditorSssBlock>);
+    ApplyFactorBlockDefaults(params.sssBlocks, params.sssThreshold, params.sssFeather, has);
 }
 
 void ApplyGlossScalarKey(std::string_view key, std::string_view value, EditorMaterialParams &params)
@@ -1536,6 +1589,15 @@ void ApplyGlossScalarKey(std::string_view key, std::string_view value, EditorMat
     else if (key == "gloss_feather")
     {
         params.glossFeather = FloatOf(value, params.glossFeather);
+    }
+    else if (key == "light_min_area")
+    {
+        params.lightMinArea = std::max(0.0f, FloatOf(value, params.lightMinArea));
+    }
+    else if (key == "disabled_stages")
+    {
+        const float raw = FloatOf(value, 0.0f);
+        params.disabledStagesMask = raw > 0.0f ? uint32_t(raw + 0.5f) : 0u;
     }
 }
 
@@ -1578,12 +1640,35 @@ void ResetMaterialBlockState(EditorMaterialParams &params)
     params.sssBlocks.clear();
 }
 
+struct MaterialReadToggleFlags
+{
+    bool hasSssStrength = false;
+    bool hasEmissiveEnabled = false;
+    bool hasGlossEnabled = false;
+    bool hasSssEnabled = false;
+};
+
 void ApplyExtraMaterialScalarKey(std::string_view key, std::string_view value,
-                                 EditorMaterialParams &params, bool &hasSssStrength)
+                                 EditorMaterialParams &params, MaterialReadToggleFlags &flags)
 {
     if (key == "enabled")
     {
         params.enabled = BoolOf(value, params.enabled);
+    }
+    else if (key == "emissive_enabled")
+    {
+        params.emissiveEnabled = BoolOf(value, params.emissiveEnabled);
+        flags.hasEmissiveEnabled = true;
+    }
+    else if (key == "gloss_enabled")
+    {
+        params.glossEnabled = BoolOf(value, params.glossEnabled);
+        flags.hasGlossEnabled = true;
+    }
+    else if (key == "sss_enabled")
+    {
+        params.sssEnabled = BoolOf(value, params.sssEnabled);
+        flags.hasSssEnabled = true;
     }
     else if (key == "light_shafts")
     {
@@ -1622,17 +1707,40 @@ void ApplyExtraMaterialScalarKey(std::string_view key, std::string_view value,
     else
     {
         ApplyGlossScalarKey(key, value, params);
-        ApplySssScalarKey(key, value, params, hasSssStrength);
+        ApplySssScalarKey(key, value, params, flags.hasSssStrength);
     }
 }
 
-void FinalizeExtraMaterialRead(EditorMaterialParams &params, bool hasSssStrength)
+void InferMissingEmissiveAndGlossToggles(EditorMaterialParams &params,
+                                         const MaterialReadToggleFlags &flags)
+{
+    if (!flags.hasEmissiveEnabled)
+    {
+        params.emissiveEnabled = params.emissiveEnabled || !params.emissiveTexture.empty() ||
+                                 params.hasColorEmissive || params.emissiveFactor != 1.0f ||
+                                 params.lumaBlend >= 0;
+    }
+    if (!flags.hasGlossEnabled)
+    {
+        params.glossEnabled = params.glossEnabled || !params.glossTexture.empty() ||
+                              params.roughnessOverride >= 0.0f || params.metalnessFactor > 0.0f ||
+                              params.metalnessFromNormalAlpha || params.hasColorGloss;
+    }
+}
+
+void FinalizeExtraMaterialRead(EditorMaterialParams &params, const MaterialReadToggleFlags &flags)
 {
     params.hasColorEmissive = params.hasColorEmissive || !params.emissiveBlocks.empty();
     params.hasColorGloss = params.hasColorGloss || !params.glossBlocks.empty();
-    if (!hasSssStrength && (!params.textureSss.empty() || !params.sssBlocks.empty()))
+    InferMissingEmissiveAndGlossToggles(params, flags);
+    if (!flags.hasSssStrength && (!params.textureSss.empty() || !params.sssBlocks.empty()))
     {
         params.sssStrength = 1.0f;
+    }
+    if (!flags.hasSssEnabled)
+    {
+        params.sssEnabled = params.sssEnabled || !params.textureSss.empty() ||
+                            params.sssStrength > 0.0f || !params.sssBlocks.empty();
     }
 }
 
@@ -2039,6 +2147,21 @@ const char *const kEditorSkyKeyNames[kEditorSkyKeyCount] = {
     "rt_sky_godrays",
     "rt_sky_godrays_intensity",
     "rt_sky_godrays_sky_threshold",
+    "rt_sky_time_enable",
+    "rt_sky_time",
+    "rt_sky_time_speed",
+    "rt_sky_latitude",
+    "rt_sky_azimuth",
+    "rt_sky_atmosphere_density",
+    "rt_sky_mie",
+    "rt_sky_ozone",
+    "rt_sky_stars_enable",
+    "rt_sky_stars_density",
+    "rt_sky_stars",
+    "rt_sky_moon",
+    "rt_sky_moon_color",
+    "rt_sky_moon_size",
+    "rt_sky_moon_phase",
 };
 
 // One value as the block spells it: the console's own text, so the game's cvar parser and the
@@ -2541,16 +2664,76 @@ std::string MergeEmitterLightsText(const std::string &doc,
 bool IsEmittedMaterialKey(std::string_view key,
                           const std::vector<std::pair<const char *, std::string>> &values)
 {
-    static constexpr const char *kAlwaysReplacedKeys[] = {
-        "enabled",         "luma",        "color_emissive", "gloss",
-        "color_gloss",     "gloss_threshold", "gloss_feather",
-        "texture_sss",     "sss_strength", "sss_color",     "sss_radius",
-        "sss",             "sss_threshold", "sss_feather",
+    // Any key managed by ReadMaterial / OwnedValues must be replaced from the panel's current
+    // state on save so clearing or resetting a field back to its default deletes the old YAML line.
+    static constexpr const char *kOwnedMaterialKeys[] = {
+        "enabled",
+        "emissive_enabled",
+        "gloss_enabled",
+        "sss_enabled",
+        "texture_base",
+        "texture_normals",
+        "texture_height",
+        "texture_emissive",
+        "texture_overlay",
+        "texture_gloss",
+        "texture_scale_u",
+        "texture_scale_v",
+        "texture_offset_u",
+        "texture_offset_v",
+        "bump_scale",
+        "parallax_scale",
+        "roughness_override",
+        "metalness_factor",
+        "metalness_from_normal_alpha",
+        "base_factor",
+        "emissive_factor",
+        "luma_blend",
+        "emissive_blend",
+        "transparency",
+        "is_light",
+        "exact_normals",
+        "force_rasterize",
+        "light_styles",
+        "light_color",
+        "light_brightness",
+        "light_focus",
+        "light_focus_soft",
+        "light_projector",
+        "light_min_area",
+        "disabled_stages",
+        "light_shafts",
+        "light_shafts_power",
+        "light_shafts_distance",
+        "light_shafts_falloff",
+        "mirror",
+        "material_glass",
+        "material_water",
+        "glass_ior",
+        "glass_thickness",
+        "glass_color",
+        "luma",
+        "color_emissive",
+        "luma_threshold",
+        "color_emissive_threshold",
+        "luma_feather",
+        "color_emissive_feather",
+        "gloss",
+        "color_gloss",
+        "gloss_threshold",
+        "gloss_feather",
+        "texture_sss",
+        "sss_strength",
+        "sss_color",
+        "sss_radius",
+        "sss",
+        "sss_threshold",
+        "sss_feather",
     };
 
-    for (const char *replaced : kAlwaysReplacedKeys)
+    for (const char *owned : kOwnedMaterialKeys)
     {
-        if (key == replaced)
+        if (key == owned)
         {
             return true;
         }
@@ -2678,6 +2861,33 @@ bool EditorMaterialsDocument::Load(const std::string &path, std::string &error)
     return true;
 }
 
+bool EditorMaterialsDocument::LoadFromText(std::string text)
+{
+    m_text = std::move(text);
+    m_exists = true;
+    return true;
+}
+
+std::vector<std::string> EditorMaterialsDocument::MaterialNames() const
+{
+    std::vector<std::string> names;
+    if (m_text.empty())
+    {
+        return names;
+    }
+
+    const std::vector<TextLine> lines = SplitLines(m_text);
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        std::string found;
+        if (NameOf(lines[i].View(m_text), found))
+        {
+            names.push_back(std::move(found));
+        }
+    }
+    return names;
+}
+
 size_t EditorMaterialsDocument::FindEntry(const std::string &name) const
 {
     const std::vector<TextLine> lines = SplitLines(m_text);
@@ -2764,6 +2974,72 @@ size_t InferMaterialKeyIndent(const std::vector<TextLine> &lines, const std::str
     return keyIndent;
 }
 
+bool ApplyMaterialTextureAndBumpKey(std::string_view key, std::string_view value,
+                                    EditorMaterialParams &params)
+{
+    if (key == "texture_base")
+    {
+        params.baseTexture = TextOf(value);
+        return true;
+    }
+    if (key == "texture_normals")
+    {
+        params.normalTexture = TextOf(value);
+        return true;
+    }
+    if (key == "texture_height")
+    {
+        params.heightTexture = TextOf(value);
+        return true;
+    }
+    if (key == "texture_emissive")
+    {
+        params.emissiveTexture = TextOf(value);
+        return true;
+    }
+    if (key == "texture_gloss")
+    {
+        params.glossTexture = TextOf(value);
+        return true;
+    }
+    if (key == "texture_overlay")
+    {
+        params.overlayTexture = TextOf(value);
+        return true;
+    }
+    if (key == "texture_scale_u")
+    {
+        params.textureScaleU = FloatOf(value, params.textureScaleU);
+        return true;
+    }
+    if (key == "texture_scale_v")
+    {
+        params.textureScaleV = FloatOf(value, params.textureScaleV);
+        return true;
+    }
+    if (key == "texture_offset_u")
+    {
+        params.textureOffsetU = FloatOf(value, params.textureOffsetU);
+        return true;
+    }
+    if (key == "texture_offset_v")
+    {
+        params.textureOffsetV = FloatOf(value, params.textureOffsetV);
+        return true;
+    }
+    if (key == "bump_scale")
+    {
+        params.bumpScale = FloatOf(value, params.bumpScale);
+        return true;
+    }
+    if (key == "parallax_scale")
+    {
+        params.parallaxScale = FloatOf(value, params.parallaxScale);
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 bool EditorMaterialsDocument::ReadMaterial(const std::string &name, EditorMaterialParams &params) const
@@ -2778,7 +3054,7 @@ bool EditorMaterialsDocument::ReadMaterial(const std::string &name, EditorMateri
     const std::vector<TextLine> lines = SplitLines(m_text);
     bool glass = false;
     bool water = false;
-    bool hasSssStrength = false;
+    MaterialReadToggleFlags toggleFlags;
 
     ResetMaterialBlockState(params);
 
@@ -2803,49 +3079,13 @@ bool EditorMaterialsDocument::ReadMaterial(const std::string &name, EditorMateri
 
         const std::string_view value = ValueOf(line);
 
-        if (key == "texture_base")
+        if (ApplyMaterialTextureAndBumpKey(key, value, params))
         {
-            params.baseTexture = TextOf(value);
+            continue;
         }
-        else if (key == "texture_normals")
-        {
-            params.normalTexture = TextOf(value);
-        }
-        else if (key == "texture_emissive")
-        {
-            params.emissiveTexture = TextOf(value);
-        }
-        else if (key == "texture_gloss")
-        {
-            params.glossTexture = TextOf(value);
-        }
-        else if (key == "texture_overlay")
-        {
-            params.overlayTexture = TextOf(value);
-        }
-        else if (key == "texture_scale_u")
-        {
-            params.textureScaleU = FloatOf(value, params.textureScaleU);
-        }
-        else if (key == "texture_scale_v")
-        {
-            params.textureScaleV = FloatOf(value, params.textureScaleV);
-        }
-        else if (key == "texture_offset_u")
-        {
-            params.textureOffsetU = FloatOf(value, params.textureOffsetU);
-        }
-        else if (key == "texture_offset_v")
-        {
-            params.textureOffsetV = FloatOf(value, params.textureOffsetV);
-        }
-        else if (key == "roughness_override")
+        if (key == "roughness_override")
         {
             params.roughnessOverride = FloatOf(value, params.roughnessOverride);
-        }
-        else if (key == "bump_scale")
-        {
-            params.bumpScale = FloatOf(value, params.bumpScale);
         }
         else if (key == "metalness_factor")
         {
@@ -2943,7 +3183,7 @@ bool EditorMaterialsDocument::ReadMaterial(const std::string &name, EditorMateri
         }
         else
         {
-            ApplyExtraMaterialScalarKey(key, value, params, hasSssStrength);
+            ApplyExtraMaterialScalarKey(key, value, params, toggleFlags);
         }
     }
 
@@ -2951,13 +3191,130 @@ bool EditorMaterialsDocument::ReadMaterial(const std::string &name, EditorMateri
     ReadEmissiveBlocks(m_text, lines, head + 1, end, keyIndent, params);
     ReadGlossBlocks(m_text, lines, head + 1, end, keyIndent, params);
     ReadSssBlocks(m_text, lines, head + 1, end, keyIndent, params);
-    FinalizeExtraMaterialRead(params, hasSssStrength);
+    FinalizeExtraMaterialRead(params, toggleFlags);
 
     // a material that asks for both is glass, as the loader decides
     params.type = glass ? EditorMaterialType::Glass
                         : (water ? EditorMaterialType::Water : EditorMaterialType::None);
     return true;
 }
+
+namespace
+{
+
+std::vector<std::pair<const char *, std::string>>
+OwnedEntryValues(const EditorMaterialEntry &entry)
+{
+    std::vector<std::pair<const char *, std::string>> values = OwnedValues(entry.params);
+    if (entry.clearDefaultEmissive && entry.params.emissiveTexture.empty())
+    {
+        values.emplace_back("texture_emissive", "NONE");
+    }
+    if (entry.clearDefaultMirror && !entry.params.mirror)
+    {
+        values.emplace_back("mirror", "false");
+    }
+    return values;
+}
+
+size_t FindTouchedMaterialEntry(const std::vector<EditorMaterialEntry> &entries,
+                                const std::vector<bool> &written, std::string_view line)
+{
+    std::string found;
+    if (!NameOf(line, found))
+    {
+        return size_t(-1);
+    }
+
+    for (size_t e = 0; e < entries.size(); e++)
+    {
+        // The same resolution a read uses, so an entry the file already carries under the
+        // game's key form is updated in place rather than appended a second time under
+        // the scene's bare miptex name.
+        if (!written[e] && MaterialNameMatches(entries[e].name, found))
+        {
+            return e;
+        }
+    }
+
+    return size_t(-1);
+}
+
+void SkipNestedMaterialBlock(const std::string &text, const std::vector<TextLine> &lines,
+                             size_t body, size_t keyIndent, size_t &k)
+{
+    for (k++; k < body; k++)
+    {
+        const std::string_view nested = lines[k].View(text);
+        if (!IsBlankLine(nested) && LeadingWhitespace(nested) <= keyIndent)
+        {
+            break;
+        }
+    }
+
+    if (k < body)
+    {
+        k--;
+    }
+}
+
+size_t AppendMergedExistingMaterialEntry(const std::string &text,
+                                         const std::vector<TextLine> &lines, size_t head,
+                                         const EditorMaterialEntry &entry, std::string &merged)
+{
+    const std::string_view line = lines[head].View(text);
+    merged += line;
+    if (!line.empty() && line.back() != '\n')
+    {
+        merged += '\n';
+    }
+
+    const size_t body = FindMaterialEntryEnd(lines, text, head);
+    const size_t keyIndent = InferMaterialKeyIndent(lines, text, head + 1, body);
+    const std::string indent(keyIndent != size_t(-1) ? keyIndent : LeadingWhitespace(line) + 2,
+                             ' ');
+    const std::vector<std::pair<const char *, std::string>> values = OwnedEntryValues(entry);
+
+    for (const auto &[key, value] : values)
+    {
+        AppendOwnedValue(merged, indent, key, value, entry.params);
+    }
+
+    for (size_t k = head + 1; k < body; k++)
+    {
+        const std::string_view bodyLine = lines[k].View(text);
+        const std::string_view key = KeyOf(bodyLine);
+        const bool emitted = !key.empty() && LeadingWhitespace(bodyLine) == keyIndent &&
+                             IsEmittedMaterialKey(key, values);
+        if (emitted)
+        {
+            SkipNestedMaterialBlock(text, lines, body, keyIndent, k);
+            continue;
+        }
+
+        merged += bodyLine;
+    }
+
+    return body - 1;
+}
+
+void AppendNewMaterialEntry(const EditorMaterialEntry &entry, std::string &merged)
+{
+    // A file whose last line had no terminator would otherwise swallow the new entry.
+    if (!merged.empty() && merged.back() != '\n')
+    {
+        merged += '\n';
+    }
+
+    merged += "  - name: " + MaterialKeyName(entry.name) + "\n";
+
+    for (const auto &[key, value] : OwnedEntryValues(entry))
+    {
+        AppendOwnedValue(merged, std::string(4, ' '), key, value, entry.params);
+    }
+}
+
+} // namespace
 
 std::string EditorMaterialsDocument::WriteMerged(const std::vector<EditorMaterialEntry> &entries) const
 {
@@ -2975,23 +3332,7 @@ std::string EditorMaterialsDocument::WriteMerged(const std::vector<EditorMateria
     for (size_t i = 0; i < lines.size(); i++)
     {
         const std::string_view line = lines[i].View(m_text);
-        std::string found;
-        size_t entry = size_t(-1);
-
-        if (NameOf(line, found))
-        {
-            for (size_t e = 0; e < entries.size(); e++)
-            {
-                // The same resolution a read uses, so an entry the file already carries under the
-                // game's key form is updated in place rather than appended a second time under
-                // the scene's bare miptex name.
-                if (!written[e] && MaterialNameMatches(entries[e].name, found))
-                {
-                    entry = e;
-                    break;
-                }
-            }
-        }
+        const size_t entry = FindTouchedMaterialEntry(entries, written, line);
 
         if (entry == size_t(-1))
         {
@@ -2999,123 +3340,15 @@ std::string EditorMaterialsDocument::WriteMerged(const std::vector<EditorMateria
             continue;
         }
 
-        merged += line;
-
-        if (!line.empty() && line.back() != '\n')
-        {
-            merged += '\n';
-        }
-
-        // the rest of the entry is kept as it was: the keys the editor cannot express, the
-        // comments, the nested luma blocks and the original ordering
-        size_t body = i + 1;
-
-        for (; body < lines.size(); body++)
-        {
-            const std::string_view bodyLine = lines[body].View(m_text);
-            std::string nextName;
-
-            // A sequence item of its own name starts the next entry whatever indentation the file
-            // happens to use, so it never becomes part of this entry's body.
-            if (!IsBodyLine(bodyLine) || NameOf(bodyLine, nextName))
-            {
-                break;
-            }
-        }
-
-        // The entry's own keys sit at the shallowest indentation of its body; a nested block is
-        // deeper, so a key the editor owns that appears inside one stays with that block.
-        size_t keyIndent = size_t(-1);
-
-        for (size_t k = i + 1; k < body; k++)
-        {
-            const std::string_view bodyLine = lines[k].View(m_text);
-
-            if (KeyOf(bodyLine).empty())
-            {
-                continue;
-            }
-
-            const size_t level = LeadingWhitespace(bodyLine);
-
-            if (level < keyIndent)
-            {
-                keyIndent = level;
-            }
-        }
-
-        // New values take the indentation the entry already used, so a hand-written file keeps its
-        // shape; an entry with no keys at all gets the writer's own two spaces deeper.
-        const std::string indent(keyIndent != size_t(-1) ? keyIndent : LeadingWhitespace(line) + 2, ' ');
-
-        const std::vector<std::pair<const char *, std::string>> values =
-            OwnedValues(entries[entry].params);
-
-        for (const auto &[key, value] : values)
-        {
-            AppendOwnedValue(merged, indent, key, value, entries[entry].params);
-        }
-
-        for (size_t k = i + 1; k < body; k++)
-        {
-            const std::string_view bodyLine = lines[k].View(m_text);
-            const std::string_view key = KeyOf(bodyLine);
-            bool emitted = false;
-
-            // Only a key the writer just wrote is taken out of the body: one it left at its file
-            // default stays where it was, so an untouched value keeps its own line.
-            if (!key.empty() && LeadingWhitespace(bodyLine) == keyIndent)
-            {
-                emitted = IsEmittedMaterialKey(key, values);
-            }
-
-            if (emitted)
-            {
-                // A list-valued key carries everything nested under it, so the block goes with the
-                // key line; leaving it behind would duplicate the blocks the writer just wrote.
-                for (k++; k < body; k++)
-                {
-                    const std::string_view nested = lines[k].View(m_text);
-
-                    if (!IsBlankLine(nested) && LeadingWhitespace(nested) <= keyIndent)
-                    {
-                        break;
-                    }
-                }
-
-                if (k < body)
-                {
-                    k--;
-                }
-
-                continue;
-            }
-
-            merged += bodyLine;
-        }
-
+        i = AppendMergedExistingMaterialEntry(m_text, lines, i, entries[entry], merged);
         written[entry] = true;
-        i = body - 1;
     }
 
     for (size_t e = 0; e < entries.size(); e++)
     {
-        if (written[e])
+        if (!written[e])
         {
-            continue;
-        }
-
-        // A file whose last line had no terminator would otherwise swallow the new entry.
-        if (!merged.empty() && merged.back() != '\n')
-        {
-            merged += '\n';
-        }
-
-        merged += "  - name: " + MaterialKeyName(entries[e].name) + "\n";
-
-        for (const auto &[key, value] : OwnedValues(entries[e].params))
-        {
-            AppendOwnedValue(merged, std::string(4, ' '), key, value, entries[e].params);
+            AppendNewMaterialEntry(entries[e], merged);
         }
     }
 
@@ -3208,6 +3441,17 @@ bool EditorLevelDocument::Load(const std::string &path, std::string &error)
         m_text += '\n';
     }
 
+    return true;
+}
+
+bool EditorLevelDocument::LoadFromText(std::string text)
+{
+    m_text = std::move(text);
+    if (!m_text.empty() && m_text.back() != '\n')
+    {
+        m_text += '\n';
+    }
+    m_exists = true;
     return true;
 }
 
