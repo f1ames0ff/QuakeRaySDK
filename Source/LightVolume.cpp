@@ -635,12 +635,14 @@ void LightVolume::EvaluateIrradiance(const float sh[4][3], const float normal[3]
 
     for (uint32_t channel = 0; channel < 3; channel++)
     {
-        outRgb[channel] = 0.0f;
+        float irradiance = 0.0f;
 
         for (uint32_t band = 0; band < 4; band++)
         {
-            outRgb[channel] += sh[band][channel] * basis[band];
+            irradiance += sh[band][channel] * basis[band];
         }
+
+        outRgb[channel] = std::max(irradiance, 0.0f);
     }
 }
 

@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <vector>
 
 namespace
@@ -462,6 +463,106 @@ void TestSecondaryKeyValidation()
     CHECK(!cache.Get(forged, 3u, 10u, out), "mismatched secondary checksum must reject collision");
 }
 
+void TestSameFrameSemanticsAndCollisionRetry()
+{
+    qray::RadianceCache cache;
+    const float camera[3] = { 0.0f, 0.0f, 0.0f };
+    const float pos[3] = { 3.0f, 4.0f, 5.0f };
+    const qray::RadianceCache::Lookup lookup =
+        qray::RadianceCache::MakeLookup(pos, camera, 0.25f, 25.6f);
+
+    const float first[3] = { 2.0f, 2.0f, 2.0f };
+    const float second[3] = { 10.0f, 10.0f, 10.0f };
+    cache.Put(lookup, 5u, first);
+    cache.Put(lookup, 5u, second);
+
+    float out[3] = {};
+    CHECK(cache.Get(lookup, 5u, 10u, out) && std::fabs(out[0] - 2.0f) < 1e-4f,
+          "duplicate same-frame put must return early without re-blending");
+    CHECK(cache.Entry(lookup.index).pad[0] == 1u,
+          "duplicate same-frame put must not increment sample count");
+
+    uint32_t targetBucket = 0u;
+    const std::vector<qray::RadianceCache::Lookup> keys = FindCollidingBucketKeys(5u, targetBucket);
+    CHECK(keys.size() == 5u, "must find 5 colliding keys for same-frame probe retry test");
+    if (keys.size() < 5u)
+    {
+        return;
+    }
+
+    qray::RadianceCache sameFrameCache;
+    for (uint32_t i = 0u; i < 5u; i++)
+    {
+        const float color[3] = { float(i + 1u), 0.0f, 0.0f };
+        sameFrameCache.Put(keys[i], 9u, color, 30u);
+    }
+
+    for (uint32_t i = 0u; i < 4u; i++)
+    {
+        CHECK(sameFrameCache.Get(keys[i], 9u, 30u, out) && std::fabs(out[0] - float(i + 1u)) < 1e-4f,
+              "same-frame colliding inserts must retry probe steps 0..3 instead of dropping");
+    }
+    CHECK(!sameFrameCache.Get(keys[4], 9u, 30u, out),
+          "5th colliding insert in the same frame must not clobber already-claimed active slots");
+}
+
+void TestClampAndNonFiniteRejection()
+{
+    qray::RadianceCache cache;
+    const float camera[3] = { 0.0f, 0.0f, 0.0f };
+    const float pos[3] = { 1.0f, 1.0f, 1.0f };
+    const qray::RadianceCache::Lookup lookup =
+        qray::RadianceCache::MakeLookup(pos, camera, 0.25f, 25.6f);
+
+    const float nanRad[3] = { std::numeric_limits<float>::quiet_NaN(), 1.0f, 1.0f };
+    const float infRad[3] = { 1.0f, std::numeric_limits<float>::infinity(), 1.0f };
+    cache.Put(lookup, 1u, nanRad);
+    cache.Put(lookup, 1u, infRad);
+    float out[3] = {};
+    CHECK(!cache.Get(lookup, 1u, 10u, out), "non-finite radiance must be rejected");
+
+    const float extreme[3] = { -5.0f, 100.0f, 14.0f };
+    cache.Put(lookup, 2u, extreme);
+    CHECK(cache.Get(lookup, 2u, 10u, out), "finite extreme radiance must insert");
+    CHECK(out[0] == 0.0f && out[1] == 28.0f && out[2] == 14.0f,
+          "inserted radiance must clamp to [0, 28] matching GPU shader");
+}
+
+void TestFireflyClampAndFastBrightening()
+{
+    qray::RadianceCache fireflyCache;
+    const float camera[3] = { 0.0f, 0.0f, 0.0f };
+    const float pos[3] = { 2.0f, 3.0f, 4.0f };
+    const qray::RadianceCache::Lookup lookup =
+        qray::RadianceCache::MakeLookup(pos, camera, 0.25f, 25.6f);
+
+    const float steady[3] = { 1.0f, 1.0f, 1.0f };
+    for (uint32_t f = 0u; f < qray::RadianceCache::kMaxSamples; f++)
+    {
+        fireflyCache.Put(lookup, f, steady);
+    }
+
+    const float spike[3] = { 28.0f, 28.0f, 28.0f };
+    fireflyCache.Put(lookup, 20u, spike);
+    float out[3] = {};
+    CHECK(fireflyCache.Get(lookup, 20u, 30u, out) && out[0] < 2.0f,
+          "single-frame firefly spike must be clamped and damped");
+
+    qray::RadianceCache brightCache;
+    const float dark[3] = { 0.0f, 0.0f, 0.0f };
+    const float lit[3] = { 4.0f, 4.0f, 4.0f };
+    for (uint32_t f = 0u; f < qray::RadianceCache::kMaxSamples; f++)
+    {
+        brightCache.Put(lookup, f, dark);
+    }
+    for (uint32_t f = 20u; f < 25u; f++)
+    {
+        brightCache.Put(lookup, f, lit);
+    }
+    CHECK(brightCache.Get(lookup, 25u, 30u, out) && out[0] > 3.0f,
+          "dark converged cell brightening suddenly must adapt rapidly instead of locking at 1/16");
+}
+
 } // namespace
 
 int main()
@@ -480,6 +581,9 @@ int main()
     TestFastDarkeningConvergence();
     TestClusterSeparation();
     TestSecondaryKeyValidation();
+    TestSameFrameSemanticsAndCollisionRetry();
+    TestClampAndNonFiniteRejection();
+    TestFireflyClampAndFastBrightening();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

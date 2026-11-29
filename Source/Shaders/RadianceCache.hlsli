@@ -38,13 +38,13 @@ struct RadianceCacheEntry
 
 #if defined(DESC_SET_LIGHT_SOURCES)
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE, DESC_SET_LIGHT_SOURCES)]]
-RWStructuredBuffer<RadianceCacheEntry> radianceCache;
+globallycoherent RWStructuredBuffer<RadianceCacheEntry> radianceCache;
 
 // One frame tag per hash slot. A slot is "active" in the frame when its first cache insert of the
 // frame exchanges the tag; this is the counter the report uses to size the cache-shading dispatch.
 // Slots are hash-indexed, so colliding cells share a tag exactly as they share an entry.
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE, DESC_SET_LIGHT_SOURCES)]]
-RWStructuredBuffer<uint> radianceCacheActiveTags;
+globallycoherent RWStructuredBuffer<uint> radianceCacheActiveTags;
 #endif
 
 uint q2RadianceHash(const uint value)
@@ -116,22 +116,36 @@ bool q2RadianceCacheGet(const float3 position, const float3 normal, const uint c
     for (uint step = 0u; step < Q2_RADIANCE_CACHE_PROBE_STEPS; step++)
     {
         const uint slot = (index + step) & (Q2_RADIANCE_CACHE_SIZE - 1u);
-        const RadianceCacheEntry entry = radianceCache[slot];
-
-        if (entry.frame == 0u || entry.key != key || entry.pad.y != key2)
+        const uint frameBefore = radianceCache[slot].frame;
+        if (frameBefore == 0u)
         {
             continue;
         }
 
-        const uint storedFrame = entry.frame - 1u;
-
-        if (globalUniform.frameId >= storedFrame &&
-            globalUniform.frameId - storedFrame <= maxAge)
+        const uint storedFrame = frameBefore - 1u;
+        if (globalUniform.frameId < storedFrame ||
+            globalUniform.frameId - storedFrame > maxAge)
         {
-            rayStatsAdd(RAY_STATS_CATEGORY_CACHE_HIT, 1);
-            radiance = entry.radiance.xyz;
-            return true;
+            continue;
         }
+
+        const uint entryKey = radianceCache[slot].key;
+        const uint entryKey2 = radianceCache[slot].pad.y;
+        if (entryKey != key || entryKey2 != key2)
+        {
+            continue;
+        }
+
+        const float3 entryRad = radianceCache[slot].radiance.xyz;
+        const uint frameAfter = radianceCache[slot].frame;
+        if (frameAfter != frameBefore || !all(isfinite(entryRad)))
+        {
+            continue;
+        }
+
+        rayStatsAdd(RAY_STATS_CATEGORY_CACHE_HIT, 1);
+        radiance = entryRad;
+        return true;
     }
 
     rayStatsAdd(RAY_STATS_CATEGORY_CACHE_MISS, 1);
@@ -153,22 +167,30 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const uint c
     q2RadianceCacheLookup(position, normal, cluster, index, key, key2);
 
     const uint maxAge = min(uint(globalUniform.radianceCacheParams.w), Q2_RADIANCE_CACHE_MAX_AGE);
+    const uint frameTag = globalUniform.frameId + 1u;
     uint chosenSlot = index;
-    bool foundMatch = false;
-    uint freeSlot = index;
-    bool foundFree = false;
-    uint oldestSlot = index;
-    uint oldestFrame = 0xFFFFFFFFu;
+    bool claimed = false;
+    uint freeMask = 0u;
+    uint slotFrames[Q2_RADIANCE_CACHE_PROBE_STEPS];
 
+    // Pass 1: update existing key in place (returning early on same-frame tag contention to avoid
+    // duplicating the key) while recording free/expired slots and ages for collision probing.
     for (uint step = 0u; step < Q2_RADIANCE_CACHE_PROBE_STEPS; step++)
     {
         const uint slot = (index + step) & (Q2_RADIANCE_CACHE_SIZE - 1u);
         const RadianceCacheEntry candidate = radianceCache[slot];
+        slotFrames[step] = candidate.frame;
 
         if (candidate.frame != 0u && candidate.key == key && candidate.pad.y == key2)
         {
+            uint previousTag;
+            InterlockedExchange(radianceCacheActiveTags[slot], frameTag, previousTag);
+            if (previousTag == frameTag)
+            {
+                return;
+            }
             chosenSlot = slot;
-            foundMatch = true;
+            claimed = true;
             break;
         }
 
@@ -176,30 +198,73 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const uint c
         const uint storedFrame = candidate.frame - 1u;
         const bool expired = !empty && (globalUniform.frameId < storedFrame ||
                                         globalUniform.frameId - storedFrame > maxAge);
-
-        if ((empty || expired) && !foundFree)
+        if (empty || expired)
         {
-            freeSlot = slot;
-            foundFree = true;
-        }
-
-        if (!empty && candidate.frame < oldestFrame)
-        {
-            oldestFrame = candidate.frame;
-            oldestSlot = slot;
+            freeMask |= (1u << step);
         }
     }
 
-    if (!foundMatch)
+    // Pass 2: retry linear-probing steps 0..3 on empty/expired slots when another key claimed the
+    // first free slot this frame.
+    if (!claimed)
     {
-        chosenSlot = foundFree ? freeSlot : oldestSlot;
+        for (uint step = 0u; step < Q2_RADIANCE_CACHE_PROBE_STEPS; step++)
+        {
+            if ((freeMask & (1u << step)) == 0u)
+            {
+                continue;
+            }
+            const uint slot = (index + step) & (Q2_RADIANCE_CACHE_SIZE - 1u);
+            uint previousTag;
+            InterlockedExchange(radianceCacheActiveTags[slot], frameTag, previousTag);
+            if (previousTag != frameTag)
+            {
+                chosenSlot = slot;
+                claimed = true;
+                break;
+            }
+        }
     }
 
-    const uint frameTag = globalUniform.frameId + 1u;
-    uint       previousTag;
-    InterlockedExchange(radianceCacheActiveTags[chosenSlot], frameTag, previousTag);
+    // Pass 3: if all free/expired slots were claimed (or none existed), evict the oldest unclaimed
+    // slot across probe steps 0..3.
+    if (!claimed)
+    {
+        uint triedMask = freeMask;
+        for (uint attempt = 0u; attempt < Q2_RADIANCE_CACHE_PROBE_STEPS; attempt++)
+        {
+            uint oldestStep = Q2_RADIANCE_CACHE_PROBE_STEPS;
+            uint oldestFrame = 0xFFFFFFFFu;
+            for (uint step = 0u; step < Q2_RADIANCE_CACHE_PROBE_STEPS; step++)
+            {
+                if ((triedMask & (1u << step)) != 0u)
+                {
+                    continue;
+                }
+                if (slotFrames[step] < oldestFrame)
+                {
+                    oldestFrame = slotFrames[step];
+                    oldestStep = step;
+                }
+            }
+            if (oldestStep >= Q2_RADIANCE_CACHE_PROBE_STEPS)
+            {
+                break;
+            }
+            triedMask |= (1u << oldestStep);
+            const uint slot = (index + oldestStep) & (Q2_RADIANCE_CACHE_SIZE - 1u);
+            uint previousTag;
+            InterlockedExchange(radianceCacheActiveTags[slot], frameTag, previousTag);
+            if (previousTag != frameTag)
+            {
+                chosenSlot = slot;
+                claimed = true;
+                break;
+            }
+        }
+    }
 
-    if (previousTag == frameTag)
+    if (!claimed)
     {
         return;
     }
@@ -211,6 +276,7 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const uint c
     const RadianceCacheEntry previous = radianceCache[chosenSlot];
     uint  samples = 1u;
     float3 value = cleanRad;
+    bool sameLiveKey = false;
 
     if (previous.key == key && previous.pad.y == key2 && previous.frame != 0u && previous.pad.x > 0u)
     {
@@ -219,6 +285,7 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const uint c
         if (globalUniform.frameId >= storedFrame &&
             globalUniform.frameId - storedFrame <= maxAge)
         {
+            sameLiveKey = true;
             samples = min(previous.pad.x + 1u, Q2_RADIANCE_CACHE_MAX_SAMPLES);
             float3 clampedSample = cleanRad;
             float blend = 1.0 / float(samples);
@@ -226,26 +293,45 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const uint c
             {
                 const float prevLum = getLuminance(previous.radiance.xyz);
                 const float sampleLum = getLuminance(cleanRad);
-                const float maxAllowed = max(prevLum, 0.25) * 6.0;
+                const float maxAllowed = max(prevLum, 0.5) * 6.0;
                 if (sampleLum > maxAllowed)
                 {
                     clampedSample *= maxAllowed / sampleLum;
                 }
                 if (prevLum > 0.05 && sampleLum < prevLum * 0.5)
                 {
-                    blend = max(blend, 0.25);
+                    samples = max(previous.pad.x / 2u, 2u);
+                    blend = max(1.0 / float(samples), 0.25);
+                }
+                else if (sampleLum > max(prevLum * 2.5, prevLum + 0.25))
+                {
+                    samples = max(previous.pad.x / 2u, 2u);
+                    blend = 1.0 / float(samples);
                 }
             }
             value = lerp(previous.radiance.xyz, clampedSample, blend);
         }
     }
 
-    RadianceCacheEntry entry;
-    entry.radiance = float4(value, 0.0);
-    entry.key = key;
-    entry.frame = frameTag;
-    entry.pad = uint2(samples, key2);
-    radianceCache[chosenSlot] = entry;
+    // Minimize torn-read risk against concurrent readers: when replacing a key, clear frame to 0
+    // before mutating key/key2/radiance and publish the new frameTag last after a device barrier.
+    if (!sameLiveKey)
+    {
+        radianceCache[chosenSlot].frame = 0u;
+        DeviceMemoryBarrier();
+        radianceCache[chosenSlot].radiance = float4(value, 0.0);
+        radianceCache[chosenSlot].key = key;
+        radianceCache[chosenSlot].pad = uint2(samples, key2);
+        DeviceMemoryBarrier();
+        radianceCache[chosenSlot].frame = frameTag;
+    }
+    else
+    {
+        radianceCache[chosenSlot].radiance = float4(value, 0.0);
+        radianceCache[chosenSlot].pad.x = samples;
+        DeviceMemoryBarrier();
+        radianceCache[chosenSlot].frame = frameTag;
+    }
 }
 
 #endif
