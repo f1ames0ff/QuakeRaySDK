@@ -22,6 +22,15 @@
 #include <cstdio>
 #include <vector>
 
+namespace qray
+{
+
+uint32_t ComputeLightGridFrameSeed(uint64_t contentHash, uint32_t frameId);
+bool LightGridNeedsSourcesCopy(bool deviceHashValid, uint64_t deviceHash, uint64_t contentHash);
+bool LightGridNeedsHeaderCopy(bool sourcesCopyNeeded, bool deviceSeedValid, uint32_t deviceSeed, uint32_t gridSeed);
+
+} // namespace qray
+
 namespace
 {
 
@@ -120,11 +129,51 @@ void TestCenteredLight()
     grid.Build(&source, 1, snappedCamera);
     const QrLightGridStats &snappedStats = grid.GetStats();
     CHECK(std::fabs(snappedStats.origin[0].data[0] - 0.0f) < 1e-5f,
-          "viewOrigin.x 17.5 m snaps to 16 m (origin 0 m)");
-    CHECK(std::fabs(snappedStats.origin[0].data[1] + 48.0f) < 1e-5f,
-          "viewOrigin.y -17.5 m floors to -32 m (origin -48 m)");
-    CHECK(std::fabs(snappedStats.origin[0].data[2] + 16.0f) < 1e-5f,
-          "viewOrigin.z 15.9 m floors to 0 m (origin -16 m)");
+          "viewOrigin.x 17.5 m rounds to 16 m (origin 0 m)");
+    CHECK(std::fabs(snappedStats.origin[0].data[1] + 32.0f) < 1e-5f,
+          "viewOrigin.y -17.5 m rounds to -16 m (origin -32 m)");
+    CHECK(std::fabs(snappedStats.origin[0].data[2] - 0.0f) < 1e-5f,
+          "viewOrigin.z 15.9 m rounds to 16 m (origin 0 m)");
+}
+
+void TestRoundToNearestSnapMargin()
+{
+    qray::LightGrid grid;
+    const qray::LightGridSource source = MakeSource(1, 0.0f, 0.0f, 0.0f, 2.5f);
+    const float testCoords[6] = { -17.5f, -8.1f, -7.9f, 7.9f, 8.1f, 15.9f };
+
+    for (float coord : testCoords)
+    {
+        const float camera[3] = { coord, coord, coord };
+        grid.Build(&source, 1, camera);
+        const QrLightGridStats &stats = grid.GetStats();
+        const float minBound = stats.origin[0].data[0];
+        const float maxBound = minBound + stats.cellSize[0] * float(qray::LightGrid::kDim);
+        const float forwardMargin = maxBound - coord;
+        const float backwardMargin = coord - minBound;
+
+        CHECK(forwardMargin >= 8.0f - 1e-4f && backwardMargin >= 8.0f - 1e-4f,
+              "round-to-nearest snap must preserve >= 8 m Cascade-0 margin on both sides (coord=%.2f)", coord);
+    }
+}
+
+void TestZeroPowerParityWithGpu()
+{
+    qray::LightGrid grid;
+    const float     camera[3] = { 0.0f, 0.0f, 0.0f };
+
+    qray::LightGridSource nearZeroPower = MakeSource(101, 1.0f, 1.0f, 1.0f, 8.0f);
+    nearZeroPower.power = 0.0f;
+
+    qray::LightGridSource farNegPower = MakeSource(202, 5.0f, 1.0f, 1.0f, 8.0f);
+    farNegPower.power = -3.0f;
+
+    const qray::LightGridSource sources[2] = { farNegPower, nearZeroPower };
+    grid.Build(sources, 2u, camera);
+
+    const std::vector<uint64_t> list = ReadList(grid, CenterCell(0));
+    CHECK(list.size() == 2u && list[0] == 101u && list[1] == 202u,
+          "non-positive power lights must fall back to weight 1.0 like GPU so closer light ranks first");
 }
 
 void TestFastTailCapacity()
@@ -242,16 +291,86 @@ void TestInCellWeakLightDoesNotDominateBrightRoomLight()
           "bright room light must rank ahead of weak tiny in-cell light");
 }
 
+void TestMultiFrameAbaSyncAndSeedRotation()
+{
+    const uint64_t kHashA = 0x1111222233334444ull;
+    const uint64_t kHashB = 0x5555666677778888ull;
+    const uint64_t kHashDisabled = 0x9999aaaabbbbccccull;
+
+    bool     deviceHashValid = false;
+    uint64_t deviceHash = 0;
+    bool     deviceSeedValid = false;
+    uint32_t deviceSeed = 0;
+
+    auto stepFrame = [&](bool enabled, uint64_t contentHash, uint32_t frameId,
+                         bool &outSourcesCopy, bool &outHeaderCopy)
+    {
+        const uint32_t seed = enabled ? qray::ComputeLightGridFrameSeed(contentHash, frameId) : 0u;
+        outSourcesCopy = qray::LightGridNeedsSourcesCopy(deviceHashValid, deviceHash, contentHash);
+        outHeaderCopy = qray::LightGridNeedsHeaderCopy(outSourcesCopy, deviceSeedValid, deviceSeed, seed);
+        if (outSourcesCopy)
+        {
+            deviceHash = contentHash;
+            deviceHashValid = true;
+        }
+        if (outHeaderCopy)
+        {
+            deviceSeed = seed;
+            deviceSeedValid = true;
+        }
+    };
+
+    bool srcCopy = false;
+    bool hdrCopy = false;
+
+    // Frame 0 (slot 0): state A -> initial upload copies both sources and header.
+    stepFrame(true, kHashA, 0u, srcCopy, hdrCopy);
+    CHECK(srcCopy && hdrCopy, "initial enabled frame must copy both grid sources and header");
+
+    // Frame 1 (slot 1): state B -> replaces device buffer with B.
+    stepFrame(true, kHashB, 1u, srcCopy, hdrCopy);
+    CHECK(srcCopy && hdrCopy, "state change A->B must copy both grid sources and header");
+
+    // Frame 2 (slot 0): returns to state A (A->B->A desync regression).
+    // Even though staging slot 0 held A earlier, device memory holds B so sources MUST be copied.
+    stepFrame(true, kHashA, 2u, srcCopy, hdrCopy);
+    CHECK(srcCopy && hdrCopy, "A->B->A transition must re-copy sources and header over stale device state B");
+
+    // Frame 3 (slot 1): static enabled state A with advancing frameId -> header rotates seed only.
+    const uint32_t seed2 = qray::ComputeLightGridFrameSeed(kHashA, 2u);
+    const uint32_t seed3 = qray::ComputeLightGridFrameSeed(kHashA, 3u);
+    const uint32_t seed4 = qray::ComputeLightGridFrameSeed(kHashA, 4u);
+    CHECK(seed2 != seed3 && seed3 != seed4 && seed2 != seed4,
+          "consecutive frameIds must produce distinct streaming-tail seeds");
+
+    stepFrame(true, kHashA, 3u, srcCopy, hdrCopy);
+    CHECK(!srcCopy && hdrCopy,
+          "unchanged enabled sources with new frameId must rotate 256B header without re-copying sources");
+
+    // Enabled -> Disabled -> Enabled sequence must copy both on re-enable.
+    stepFrame(false, kHashDisabled, 4u, srcCopy, hdrCopy);
+    CHECK(srcCopy && hdrCopy, "disabling grid must upload disabled header and update device hash");
+
+    stepFrame(false, kHashDisabled, 5u, srcCopy, hdrCopy);
+    CHECK(!srcCopy && !hdrCopy, "steady disabled grid must perform zero copies");
+
+    stepFrame(true, kHashA, 6u, srcCopy, hdrCopy);
+    CHECK(srcCopy && hdrCopy, "re-enabling grid after disabled state must re-copy both sources and header");
+}
+
 } // namespace
 
 int main()
 {
     TestEmptyBuild();
     TestCenteredLight();
+    TestRoundToNearestSnapMargin();
+    TestZeroPowerParityWithGpu();
     TestFastTailCapacity();
     TestNoOverlapWhenOutOfCascade();
     TestDeterminism();
     TestInCellWeakLightDoesNotDominateBrightRoomLight();
+    TestMultiFrameAbaSyncAndSeedRotation();
 
     std::printf("%i checks, %i failures\n", g_checks, g_failures);
 

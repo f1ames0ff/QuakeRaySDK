@@ -33,7 +33,7 @@ namespace qray
 {
 
 inline constexpr uint32_t kRestirLightIndexNone = 32767u; // LIGHT_INDEX_NONE
-inline constexpr uint32_t kRestirMaxSamples = 64u;
+inline constexpr uint32_t kRestirMaxSamples = 128u;
 
 struct RestirReservoir
 {
@@ -50,6 +50,11 @@ inline bool RestirIsFinite(float value)
     return std::isfinite(value);
 }
 
+inline bool RestirIsNonNegativeFinite(float value)
+{
+    return RestirIsFinite(value) && value >= 0.0f;
+}
+
 inline bool RestirIsUsable(const RestirReservoir &reservoir)
 {
     return reservoir.lightIndex < kRestirLightIndexNone &&
@@ -59,6 +64,22 @@ inline bool RestirIsUsable(const RestirReservoir &reservoir)
            reservoir.weightSum > 0.0f &&
            RestirIsFinite(reservoir.selectedTarget) &&
            reservoir.selectedTarget > 0.0f;
+}
+
+// Valid-but-occluded (or zero-target) history reservoir: took M > 0 samples that yielded zero
+// radiance. Distinguishes genuine occluded history from an empty (sampleCount == 0) or corrupted
+// reservoir so neighbors still account for its sampleCount M during Pairwise MIS.
+inline bool RestirIsValidZero(const RestirReservoir &reservoir)
+{
+    return reservoir.sampleCount > 0u &&
+           reservoir.sampleCount <= kRestirMaxSamples &&
+           reservoir.weightSum == 0.0f &&
+           reservoir.selectedTarget == 0.0f;
+}
+
+inline bool RestirHasValidHistory(const RestirReservoir &reservoir)
+{
+    return RestirIsUsable(reservoir) || RestirIsValidZero(reservoir);
 }
 
 inline float RestirWeight(const RestirReservoir &reservoir)
@@ -99,11 +120,18 @@ inline void RestirAddSample(RestirReservoir &reservoir,
 }
 
 // Remaps the previous-frame light index into the current frame's light array via prevToCur.
-// Resets the reservoir when the selected light vanished or shifted out of range.
+// Preserves valid-zero (occluded) reservoirs so their sample count M stays accounted for; resets
+// the reservoir when a lit light vanished or shifted out of range.
 inline bool RestirRemapHistory(RestirReservoir &reservoir,
                                const uint32_t *prevToCur,
                                uint32_t prevCapacity)
 {
+    if (RestirIsValidZero(reservoir))
+    {
+        reservoir.lightIndex = kRestirLightIndexNone;
+        return true;
+    }
+
     if (!RestirIsUsable(reservoir) || prevToCur == nullptr || reservoir.lightIndex >= prevCapacity)
     {
         reservoir = RestirReservoir{};
@@ -121,33 +149,64 @@ inline bool RestirRemapHistory(RestirReservoir &reservoir,
     return true;
 }
 
-// Merges a reservoir produced at another pixel or in another frame, with `targetAtNewPixel` the
-// target of its selected light evaluated at the receiving pixel. `u` in [0, 1) is the reservoir
-// draw for the merged candidate.
+inline float RestirPairwiseWeight(float cTotal, float targetAtDest, float denom, float weightSum)
+{
+    if (!(denom > 0.0f) || !(targetAtDest > 0.0f))
+    {
+        return 0.0f;
+    }
+
+    const float contribution = cTotal * (targetAtDest / denom) * weightSum;
+    return (RestirIsFinite(contribution) && contribution > 0.0f) ? contribution : 0.0f;
+}
+
+// Merges a reservoir produced at another pixel or in another frame using Wyman 2023 confidence-
+// weighted Pairwise MIS.
+//   - `targetAtNewPixel`: p_dest(x_source), source's selected light evaluated at the receiving pixel.
+//   - `canonicalTargetAtSource`: p_source(x_dest), destination's selected light evaluated at source.
+// Valid-but-occluded (weightSum == 0) and zero-target (targetAtNewPixel == 0) neighbors still
+// contribute their sampleCount M to the Pairwise MIS balance so shadow boundaries do not inflate.
 inline void RestirMerge(RestirReservoir &destination,
                         const RestirReservoir &source,
                         float targetAtNewPixel,
+                        float canonicalTargetAtSource,
                         float u)
 {
-    if (!RestirIsUsable(source) || !RestirIsFinite(targetAtNewPixel) || !(targetAtNewPixel > 0.0f))
+    if (!RestirHasValidHistory(source) ||
+        !RestirIsNonNegativeFinite(targetAtNewPixel) ||
+        !RestirIsNonNegativeFinite(canonicalTargetAtSource))
     {
         return;
     }
 
-    const float contribution = targetAtNewPixel * (source.weightSum / source.selectedTarget);
+    const float cDest = float(destination.sampleCount);
+    const float cSrc = float(source.sampleCount);
+    const float cTotal = cDest + cSrc;
 
-    if (!RestirIsFinite(contribution) || !(contribution > 0.0f))
-    {
-        return;
-    }
+    const float wDest = RestirIsUsable(destination)
+        ? RestirPairwiseWeight(cTotal, destination.selectedTarget,
+                               cDest * destination.selectedTarget + cSrc * canonicalTargetAtSource,
+                               destination.weightSum)
+        : 0.0f;
+
+    const float wSrc = RestirIsUsable(source)
+        ? RestirPairwiseWeight(cTotal, targetAtNewPixel,
+                               cSrc * source.selectedTarget + cDest * targetAtNewPixel,
+                               source.weightSum)
+        : 0.0f;
 
     destination.sampleCount += source.sampleCount;
-    destination.weightSum += contribution;
+    destination.weightSum = wDest + wSrc;
 
-    if (u * destination.weightSum < contribution)
+    if (wSrc > 0.0f && (!(wDest > 0.0f) || u * destination.weightSum < wSrc))
     {
         destination.lightIndex = source.lightIndex;
         destination.selectedTarget = targetAtNewPixel;
+    }
+    else if (!(wDest > 0.0f))
+    {
+        destination.lightIndex = kRestirLightIndexNone;
+        destination.selectedTarget = 0.0f;
     }
 }
 

@@ -25,7 +25,7 @@
 #ifndef RESTIR_HLSLI_
 #define RESTIR_HLSLI_
 
-#define Q2_RESTIR_MAX_SAMPLES 64u
+#define Q2_RESTIR_MAX_SAMPLES 128u
 
 struct ShRestirReservoir
 {
@@ -45,6 +45,11 @@ bool q2RestirIsFinite(const float value)
     return isfinite(value);
 }
 
+bool q2RestirIsNonNegativeFinite(const float value)
+{
+    return q2RestirIsFinite(value) && value >= 0.0;
+}
+
 bool q2RestirIsUsable(const ShRestirReservoir reservoir)
 {
     return reservoir.lightIndex < uint(LIGHT_INDEX_NONE) &&
@@ -54,6 +59,19 @@ bool q2RestirIsUsable(const ShRestirReservoir reservoir)
            reservoir.weightSum > 0.0 &&
            q2RestirIsFinite(reservoir.selectedTarget) &&
            reservoir.selectedTarget > 0.0;
+}
+
+bool q2RestirIsValidZero(const ShRestirReservoir reservoir)
+{
+    return reservoir.sampleCount > 0u &&
+           reservoir.sampleCount <= Q2_RESTIR_MAX_SAMPLES &&
+           reservoir.weightSum == 0.0 &&
+           reservoir.selectedTarget == 0.0;
+}
+
+bool q2RestirHasValidHistory(const ShRestirReservoir reservoir)
+{
+    return q2RestirIsUsable(reservoir) || q2RestirIsValidZero(reservoir);
 }
 
 float q2RestirWeight(const ShRestirReservoir reservoir)
@@ -88,29 +106,57 @@ void q2RestirAddSample(inout ShRestirReservoir reservoir, const uint lightIndex,
     }
 }
 
-void q2RestirMerge(inout ShRestirReservoir destination, const ShRestirReservoir source,
-                   const float targetAtNewPixel, const float u)
+float q2RestirPairwiseWeight(const float cTotal, const float targetAtDest,
+                             const float denom, const float weightSum)
 {
-    if (!q2RestirIsUsable(source) ||
-        !q2RestirIsFinite(targetAtNewPixel) || !(targetAtNewPixel > 0.0))
+    if (!(denom > 0.0) || !(targetAtDest > 0.0))
+    {
+        return 0.0;
+    }
+
+    const float contribution = cTotal * (targetAtDest / denom) * weightSum;
+    return (q2RestirIsFinite(contribution) && contribution > 0.0) ? contribution : 0.0;
+}
+
+// Wyman 2023 confidence-weighted Pairwise MIS merge. Mirrors qray::RestirMerge.
+void q2RestirMerge(inout ShRestirReservoir destination, const ShRestirReservoir source,
+                   const float targetAtNewPixel, const float canonicalTargetAtSource, const float u)
+{
+    if (!q2RestirHasValidHistory(source) ||
+        !q2RestirIsNonNegativeFinite(targetAtNewPixel) ||
+        !q2RestirIsNonNegativeFinite(canonicalTargetAtSource))
     {
         return;
     }
 
-    const float contribution = targetAtNewPixel * (source.weightSum / source.selectedTarget);
+    const float cDest = float(destination.sampleCount);
+    const float cSrc = float(source.sampleCount);
+    const float cTotal = cDest + cSrc;
 
-    if (!q2RestirIsFinite(contribution) || !(contribution > 0.0))
-    {
-        return;
-    }
+    const float wDest = q2RestirIsUsable(destination)
+        ? q2RestirPairwiseWeight(cTotal, destination.selectedTarget,
+                                 cDest * destination.selectedTarget + cSrc * canonicalTargetAtSource,
+                                 destination.weightSum)
+        : 0.0;
+
+    const float wSrc = q2RestirIsUsable(source)
+        ? q2RestirPairwiseWeight(cTotal, targetAtNewPixel,
+                                 cSrc * source.selectedTarget + cDest * targetAtNewPixel,
+                                 source.weightSum)
+        : 0.0;
 
     destination.sampleCount += source.sampleCount;
-    destination.weightSum += contribution;
+    destination.weightSum = wDest + wSrc;
 
-    if (u * destination.weightSum < contribution)
+    if (wSrc > 0.0 && (!(wDest > 0.0) || u * destination.weightSum < wSrc))
     {
         destination.lightIndex = source.lightIndex;
         destination.selectedTarget = targetAtNewPixel;
+    }
+    else if (!(wDest > 0.0))
+    {
+        destination.lightIndex = uint(LIGHT_INDEX_NONE);
+        destination.selectedTarget = 0.0;
     }
 }
 
