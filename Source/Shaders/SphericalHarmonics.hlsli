@@ -69,10 +69,13 @@ float3 SHToIrradiance(const SH sh, const float3 normal)
     float3 L_1_0 = float3(sh.r[2], sh.g[2], sh.b[2]);
     float3 L_1_1 = float3(sh.r[3], sh.g[3], sh.b[3]);
 
-    return A_hat_0 * L_0_0 * Y_0_0 +
-           A_hat_1 * L_1m1 * Y_1m1 +
-           A_hat_1 * L_1_0 * Y_1_0 +
-           A_hat_1 * L_1_1 * Y_1_1;
+    // Match Q2RTX's q2SHToIrradiance 2.0x calibration so unfiltered (flt_enable=0) and
+    // debug indirect views match filtered brightness identically.
+    return max(2.0 * (A_hat_0 * L_0_0 * Y_0_0 +
+                      A_hat_1 * L_1m1 * Y_1m1 +
+                      A_hat_1 * L_1_0 * Y_1_0 +
+                      A_hat_1 * L_1_1 * Y_1_1),
+               (float3)0.0);
 }
 
 float3 getSHColor(const SH sh)

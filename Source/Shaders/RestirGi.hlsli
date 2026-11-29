@@ -122,9 +122,14 @@ bool q2GiHistoryValid(const ShRestirGiReservoir reservoir, const float3 currentN
     return q2GiHistoryValidTol(reservoir, currentNormal, 0.9);
 }
 
+bool q2GiHasSamples(const ShRestirGiReservoir reservoir)
+{
+    return reservoir.sampleCount > 0u && reservoir.sampleCount <= Q2_GI_MAX_SAMPLES;
+}
+
 bool q2GiUsable(const ShRestirGiReservoir reservoir)
 {
-    if (reservoir.sampleCount == 0u || reservoir.sampleCount > Q2_GI_MAX_SAMPLES)
+    if (!q2GiHasSamples(reservoir))
     {
         return false;
     }
@@ -303,14 +308,16 @@ float q2GiShiftJacobian(const float3 dstPos, const float3 srcPos, const ShRestir
     }
 
     const float jacobian = (cosDst / cosSrc) * ((src.direction.w * src.direction.w) / distSq);
-    if (!isfinite(jacobian) || jacobian < 0.1 || jacobian > 6.0)
+    // Symmetric acceptance bounds [0.25, 4.0] preserve exact reciprocity
+    // (J_{i->q} in [0.25, 4.0] iff J_{q->i} = 1 / J_{i->q} in [0.25, 4.0]) with zero clamp bias.
+    if (!isfinite(jacobian) || jacobian < 0.25 || jacobian > 4.0)
     {
         return 0.0;
     }
 
     outDirToSample = dirToSample;
     outDistToSample = distToSample;
-    return clamp(jacobian, 0.2, 4.0);
+    return jacobian;
 }
 
 void q2GiMerge(inout ShRestirGiReservoir destination,
@@ -340,40 +347,141 @@ void q2GiMerge(inout ShRestirGiReservoir destination,
     }
 }
 
-void q2GiMergeShifted(inout ShRestirGiReservoir destination,
-                      const ShRestirGiReservoir source,
-                      const float3 shiftedDir, const float shiftedDist,
-                      const float targetAtNewPixel, const float jacobian,
-                      const uint maxSourceSamples, const float u,
-                      out bool outSelected)
+struct ShRestirGiPairwiseInput
 {
-    outSelected = false;
+    ShRestirGiReservoir source;
+    float3 shiftedDir;
+    float  shiftedDist;
+    float  targetAtNewPixel;
+    float  jacobian;
+    float  canonicalTargetAtSource;
+    float  canonicalJacobianToSource;
+    uint   maxSourceSamples;
+};
 
-    if (!q2GiUsable(source) || !isfinite(targetAtNewPixel) || !(targetAtNewPixel > 0.0) ||
-        !isfinite(jacobian) || !(jacobian > 0.0))
+struct ShRestirGiPairwiseContext
+{
+    ShRestirGiReservoir reservoir;
+    float               canonicalMisWeight;
+    float               canonicalTarget;
+    uint                canonicalSamples;
+    uint                totalNeighborSamples;
+};
+
+ShRestirGiPairwiseContext q2GiPairwiseBegin(const ShRestirGiReservoir canonical,
+                                            const uint totalNeighborSamples)
+{
+    ShRestirGiPairwiseContext ctx;
+    ctx.reservoir = (ShRestirGiReservoir)0;
+    ctx.canonicalMisWeight = (totalNeighborSamples == 0u) ? 1.0 : 0.0;
+    ctx.canonicalTarget = q2GiUsable(canonical) ? canonical.selectedTarget : 0.0;
+    ctx.canonicalSamples = q2GiHasSamples(canonical) ? canonical.sampleCount : 0u;
+    ctx.totalNeighborSamples = totalNeighborSamples;
+    return ctx;
+}
+
+// GRIS defensive pairwise MIS merge for a surface-matched neighbor reservoir.
+// Partition of unity holds for every sample y in the destination domain:
+//   m_i(y) = (M_i * p_i(x_i)) / (M_other * p_i(x_i) + M_c * p_q(y) * J_{i->q})
+//   m_c(y) = sum_i (M_i / M_other) * (M_c * p_q(y)) / (M_c * p_q(y) + M_other * p_i(T_{q->i}(y)) * J_{q->i})
+// Occluded/zero-weight neighbors with sampleCount > 0 still account for their M_i and canonical MIS share.
+bool q2GiMergeShifted(inout ShRestirGiPairwiseContext ctx,
+                      const ShRestirGiPairwiseInput input,
+                      const float u)
+{
+    if (!q2GiHasSamples(input.source) || input.maxSourceSamples == 0u || ctx.totalNeighborSamples == 0u)
     {
-        return;
+        return false;
     }
 
-    ShRestirGiReservoir clamped = source;
-    q2GiClampSamples(clamped, maxSourceSamples);
+    const uint mi = min(input.source.sampleCount, input.maxSourceSamples);
+    const float m_i = float(mi);
+    const float m_other = float(ctx.totalNeighborSamples);
+    const float m_c = float(ctx.canonicalSamples);
 
-    const float weight = targetAtNewPixel * jacobian * (clamped.weightSum / clamped.selectedTarget);
+    const float canonicalAtSrc =
+        (isfinite(input.canonicalTargetAtSource) && input.canonicalTargetAtSource > 0.0 &&
+         isfinite(input.canonicalJacobianToSource) && input.canonicalJacobianToSource > 0.0)
+        ? (input.canonicalTargetAtSource * input.canonicalJacobianToSource)
+        : 0.0;
+    const float canonDenom = m_c * ctx.canonicalTarget + m_other * canonicalAtSrc;
+    const float canonPair = (ctx.canonicalTarget > 0.0 && isfinite(canonDenom) && canonDenom > 0.0)
+        ? ((m_c * ctx.canonicalTarget) / canonDenom)
+        : 1.0;
+    ctx.canonicalMisWeight += (m_i / m_other) * canonPair;
+    ctx.reservoir.sampleCount += mi;
+
+    if (!q2GiUsable(input.source) ||
+        !isfinite(input.targetAtNewPixel) || !(input.targetAtNewPixel > 0.0) ||
+        !isfinite(input.jacobian) || !(input.jacobian > 0.0))
+    {
+        return false;
+    }
+
+    const float pDstShifted = input.targetAtNewPixel * input.jacobian;
+    const float pSrc = input.source.selectedTarget;
+    const float pairDenom = m_other * pSrc + m_c * pDstShifted;
+    if (!isfinite(pairDenom) || !(pairDenom > 0.0))
+    {
+        return false;
+    }
+
+    const float misWeight = (m_i * pSrc) / pairDenom;
+    const float weight = misWeight * pDstShifted * q2GiWeight(input.source);
     if (!isfinite(weight) || !(weight > 0.0))
     {
-        return;
+        return false;
     }
 
-    destination.sampleCount += clamped.sampleCount;
-    destination.weightSum += weight;
-
-    if (u * destination.weightSum < weight)
+    const float prevWeightSum = ctx.reservoir.weightSum;
+    ctx.reservoir.weightSum += weight;
+    if (prevWeightSum <= 0.0 || u * ctx.reservoir.weightSum < weight)
     {
-        destination.direction = float4(shiftedDir, shiftedDist);
-        destination.radiance = clamped.radiance;
-        destination.selectedTarget = targetAtNewPixel;
-        outSelected = true;
+        ctx.reservoir.direction = float4(input.shiftedDir, input.shiftedDist);
+        ctx.reservoir.radiance = input.source.radiance;
+        ctx.reservoir.selectedTarget = input.targetAtNewPixel;
+        return true;
     }
+
+    return false;
+}
+
+bool q2GiPairwiseFinalize(inout ShRestirGiPairwiseContext ctx,
+                          const ShRestirGiReservoir canonical,
+                          const float u)
+{
+    bool selectedCanonical = false;
+
+    if (q2GiHasSamples(canonical))
+    {
+        ctx.reservoir.sampleCount += canonical.sampleCount;
+
+        if (q2GiUsable(canonical) && isfinite(ctx.canonicalMisWeight) && ctx.canonicalMisWeight > 0.0)
+        {
+            const float weight = ctx.canonicalMisWeight * canonical.selectedTarget * q2GiWeight(canonical);
+            if (isfinite(weight) && weight > 0.0)
+            {
+                const float prevWeightSum = ctx.reservoir.weightSum;
+                ctx.reservoir.weightSum += weight;
+                if (prevWeightSum <= 0.0 || u * ctx.reservoir.weightSum < weight)
+                {
+                    ctx.reservoir.direction = canonical.direction;
+                    ctx.reservoir.radiance = canonical.radiance;
+                    ctx.reservoir.selectedTarget = canonical.selectedTarget;
+                    selectedCanonical = true;
+                }
+            }
+        }
+    }
+
+    // Store normalized GRIS weightSum scaled by sampleCount so q2GiWeight(r) = weightSum / (M * target)
+    // and q2GiClampSamples(r, cap) preserve the exact unbiased contribution weight W.
+    if (ctx.reservoir.sampleCount > 0u)
+    {
+        ctx.reservoir.weightSum *= float(ctx.reservoir.sampleCount);
+    }
+
+    return selectedCanonical;
 }
 
 void q2GiClampHistory(inout ShRestirGiReservoir reservoir)
@@ -410,10 +518,15 @@ bool q2GiSurfaceMatches(const Surface previous, const Surface current, const boo
                current.normalGeom * rsqrt(currentLengthSq)) > minDot;
 }
 
+bool q2GiIsHalfRes()
+{
+    return globalUniform.giBounceRays.x >= 0.25 && globalUniform.giBounceRays.x < 0.75;
+}
+
 uint q2GiReservoirRows()
 {
     const uint height = uint(globalUniform.renderHeight);
-    return globalUniform.giBounceRays.x < 0.75 ? ((height + 1u) / 2u) : height;
+    return q2GiIsHalfRes() ? ((height + 1u) / 2u) : height;
 }
 
 uint q2GiPixelIndex(const int2 regularPix)
@@ -423,7 +536,7 @@ uint q2GiPixelIndex(const int2 regularPix)
     const uint x = min(uint(max(regularPix.x, 0)), width - 1u);
     uint y = min(uint(max(regularPix.y, 0)), uint(globalUniform.renderHeight) - 1u);
 
-    if (globalUniform.giBounceRays.x < 0.75)
+    if (q2GiIsHalfRes())
     {
         y >>= 1;
     }

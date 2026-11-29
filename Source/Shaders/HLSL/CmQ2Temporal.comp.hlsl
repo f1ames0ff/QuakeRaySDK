@@ -334,7 +334,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 {
                     const int2 np = int2(ipos.x, ny);
                     const float nDepth = framebufQ2ViewDepth_Sampled.Load(int3(np, 0)).r;
-                    if (abs(depth_curr - nDepth) / max(abs(depth_curr), 1e-3) < 0.05
+                    if (abs(nDepth) <= globalUniform.rayLength && (depth_curr * nDepth) > 0.0
+                        && abs(depth_curr - nDepth) / max(abs(depth_curr), 1e-3) < 0.05
                         && dot(normal_curr, texelFetchNormal(np)) > 0.95)
                     {
                         const float4 nView = framebufViewDirection_Sampled.Load(int3(np, 0));
@@ -368,7 +369,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     if (hp.x < cb_left || hp.x >= cb_right || hp.y < 0 || hp.y >= height)
                         continue;
                     const float d_n = framebufQ2ViewDepth_Sampled.Load(int3(hp, 0)).r;
-                    if (abs(depth_curr - d_n) / max(abs(depth_curr), 1e-3) >= 0.05)
+                    if (abs(d_n) > globalUniform.rayLength || (depth_curr * d_n) <= 0.0
+                        || abs(depth_curr - d_n) / max(abs(depth_curr), 1e-3) >= 0.05)
                         continue;
                     if (dot(geo_normal_curr, texelFetchNormalGeometry(hp)) <= 0.90)
                         continue;
@@ -405,7 +407,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             float3 nCard;
             float lumCard;
             get_shared_data(groupThreadID, cardOffsets[ci], dCard, nCard, lumCard);
-            if (validPrimarySurface && abs(depth_curr - dCard) / max(abs(depth_curr), 1e-3) < 0.05)
+            if (validPrimarySurface && abs(dCard) <= globalUniform.rayLength && (depth_curr * dCard) > 0.0
+                && abs(depth_curr - dCard) / max(abs(depth_curr), 1e-3) < 0.05)
             {
                 normalVar = max(normalVar, 1.0 - dot(normal_curr, nCard));
             }
@@ -551,8 +554,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     p_s = q2FlatToChecker(p_s, width);
                 }
 
-                const float3 surfPosPrev = framebufSurfacePosition_Prev_Sampled.Load(int3(p_s, 0)).xyz;
                 const float depth_prev_s = framebufQ2ViewDepth_Prev_Sampled.Load(int3(p_s, 0)).r;
+                if (abs(depth_curr) > globalUniform.rayLength || abs(depth_prev_s) > globalUniform.rayLength ||
+                    (depth_curr * depth_prev_s) <= 0.0)
+                    continue;
+
+                const float3 surfPosPrev = framebufSurfacePosition_Prev_Sampled.Load(int3(p_s, 0)).xyz;
                 const float3 geo_normal_prev_s = texelFetchNormalGeometry_Prev(p_s);
                 const float rough_prev = framebufMetallicRoughness_Prev_Sampled.Load(int3(p_s, 0)).y;
 
@@ -613,6 +620,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         get_shared_spec_data(groupThreadID, (int2)0, lum_curr_spec, rough_curr_shared, is_grad_curr);
         float2 spatial_moments_hf = float2(lum_curr_hf, lum_curr_hf * lum_curr_hf);
 
+        if (abs(depth_curr) <= globalUniform.rayLength)
         {
             float spatial_sum_w_hf = 1.0;
             for(int yy = -FILTER_RADIUS; yy <= FILTER_RADIUS; yy++)
@@ -630,6 +638,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     float3 normal;
                     float lum_p_hf;
                     get_shared_data(groupThreadID, int2(xx, yy), depth, normal, lum_p_hf);
+
+                    if (abs(depth) > globalUniform.rayLength || (depth_curr * depth) <= 0.0)
+                        continue;
 
                     float dist_z = abs(depth_curr - depth) * gradDepth;
                     const float spatial_depth_tol = lerp(2.0, 3.5, grazing_factor);
@@ -663,7 +674,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         float surfMax2 = minSeedMax2;
         int surfCount = 0;
 
-        for (int yyS = -FILTER_RADIUS; yyS <= FILTER_RADIUS; yyS++)
+        for (int yyS = -FILTER_RADIUS; yyS <= FILTER_RADIUS && abs(depth_curr) <= globalUniform.rayLength; yyS++)
         {
             for (int xxS = -FILTER_RADIUS; xxS <= FILTER_RADIUS; xxS++)
             {
@@ -677,6 +688,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 float3 n_n;
                 float lum_hf_n;
                 get_shared_data(groupThreadID, int2(xxS, yyS), d_n, n_n, lum_hf_n);
+                if (abs(d_n) > globalUniform.rayLength || (depth_curr * d_n) <= 0.0)
+                    continue;
                 if (abs(depth_curr - d_n) * gradDepth >= spatial_depth_tol_s)
                     continue;
 
@@ -721,7 +734,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         float sp_w = is_grad_curr ? 0.0 : 1.0;
 
         const bool needSpecNbColors = is_grad_curr || (metal_rough.y > 0.045);
-        for (int yyP = -FILTER_RADIUS; yyP <= FILTER_RADIUS; yyP++)
+        for (int yyP = -FILTER_RADIUS; yyP <= FILTER_RADIUS && abs(depth_curr) <= globalUniform.rayLength; yyP++)
         {
             for (int xxP = -FILTER_RADIUS; xxP <= FILTER_RADIUS; xxP++)
             {
@@ -735,6 +748,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 float3 n_n;
                 float lum_hf_n;
                 get_shared_data(groupThreadID, int2(xxP, yyP), d_n, n_n, lum_hf_n);
+                if (abs(d_n) > globalUniform.rayLength || (depth_curr * d_n) <= 0.0)
+                    continue;
                 if (abs(depth_curr - d_n) * gradDepth >= spatial_depth_tol_s)
                     continue;
 
@@ -828,9 +843,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
         if(temporal_sample_valid_diff)
         {
-            float antilag_alpha_lf = clamp(lerp(1.0, Q2_FLT_ANTILAG_LF * grad_lf, Q2_FLT_TEMPORAL_LF), 0, 1);
+            const float antilag_lf_mult = (globalUniform.gradientMultIndirect > 1e-4)
+                ? (globalUniform.gradientMultIndirect * (2.0 * Q2_FLT_ANTILAG_LF))
+                : Q2_FLT_ANTILAG_LF;
+            const float antilag_hf_mult = (globalUniform.gradientMultDiffuse > 1e-4)
+                ? (globalUniform.gradientMultDiffuse * (2.0 * Q2_FLT_ANTILAG_HF))
+                : Q2_FLT_ANTILAG_HF;
+            float antilag_alpha_lf = clamp(lerp(1.0, antilag_lf_mult * grad_lf, Q2_FLT_TEMPORAL_LF), 0, 1);
             const float grad_hf_clean = saturate((grad_hf_spec.x - 0.02) / 0.98);
-            float antilag_alpha_hf = clamp(lerp(1.0, Q2_FLT_ANTILAG_HF * grad_hf_clean, Q2_FLT_TEMPORAL_HF), 0, 1);
+            float antilag_alpha_hf = clamp(lerp(1.0, antilag_hf_mult * grad_hf_clean, Q2_FLT_TEMPORAL_HF), 0, 1);
 
             // Adjust the history length, taking the antilag factors into account
             float hist_len_hf = min(temporal_moments_histlen_hf.b * pow(1.0 - antilag_alpha_hf, 10) + 1.0, 256.0);
@@ -897,7 +918,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             : out_moments_spec;
 
         float2 atrous_moments_hf = out_moments_histlen_hf.xy;
-        if (out_moments_histlen_hf.b < 4.0)
+        if (out_moments_histlen_hf.b < 4.0 && abs(depth_curr) <= globalUniform.rayLength)
         {
             float2 sum_mom5 = float2(lum_curr_hf, lum_curr_hf * lum_curr_hf);
             float sum_w5 = 1.0;
@@ -912,6 +933,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     if (mp5.x < cb_left || mp5.x >= cb_right || mp5.y < 0 || mp5.y >= height)
                         continue;
                     const float d5 = framebufQ2ViewDepth_Sampled.Load(int3(mp5, 0)).r;
+                    if (abs(d5) > globalUniform.rayLength || (depth_curr * d5) <= 0.0)
+                        continue;
                     const float3 n5 = texelFetchNormal(mp5);
                     const float dz5 = abs(depth_curr - d5) * gradDepth;
                     const float nd5 = max(0.0, dot(normal_curr, n5));
@@ -971,8 +994,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
     const int lf_field_left = (center_ipos.x < lf_half_width) ? 0 : lf_half_width;
     const int lf_field_right = (center_ipos.x < lf_half_width) ? lf_half_width : width;
 
-    float3 center_normal = float3(unpackHalf2x16(s_normal_lum[center_shared_pos.y + FILTER_RADIUS][center_shared_pos.x + FILTER_RADIUS].x),
-                                  unpackHalf2x16(s_normal_lum[center_shared_pos.y + FILTER_RADIUS][center_shared_pos.x + FILTER_RADIUS].y).x);
+    const float3 center_normal = texelFetchNormalGeometry(center_ipos);
     float center_depth = s_depth[center_shared_pos.y + FILTER_RADIUS][center_shared_pos.x + FILTER_RADIUS];
     float depth_width = s_depth_width[lowres_local_id.y][lowres_local_id.x];
 
@@ -1008,8 +1030,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 if (abs(p_depth) > globalUniform.rayLength || (p_depth * center_depth) <= 0.0)
                     continue;
 
-                float3 p_normal = float3(unpackHalf2x16(s_normal_lum[center_shared_pos.y + FILTER_RADIUS + yy][center_shared_pos.x + FILTER_RADIUS + xx].x),
-                                         unpackHalf2x16(s_normal_lum[center_shared_pos.y + FILTER_RADIUS + yy][center_shared_pos.x + FILTER_RADIUS + xx].y).x);
+                const float3 p_normal = texelFetchNormalGeometry(p_ipos);
                 const float nd = dot(p_normal, center_normal);
                 if (nd < 0.80)
                     continue;

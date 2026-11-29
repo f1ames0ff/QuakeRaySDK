@@ -237,8 +237,9 @@ constexpr uint32_t BLUE_NOISE_LAYER_COUNT = BLUE_NOISE_TEXTURE_COUNT;
 constexpr uint32_t BLUE_NOISE_EXTENT = BLUE_NOISE_TEXTURE_SIZE;
 
 // The half-res decision of PathTracer.cpp:203-210: the dispatch height is halved exactly when
-// `giBounceRays[0]` is in this open interval. The raygen reads the same uniform member for its own
-// row mapping and for the GI-off zero store, so the host and the shader cannot disagree.
+// `giBounceRays[0]` is in the half-open interval [0.25, 0.75). The raygen reads the same uniform
+// member for its own row mapping and for the GI-off zero store, so the host and the shader cannot
+// disagree.
 constexpr float HALF_RES_MIN_BOUNCE_RAYS = 0.25f;
 constexpr float HALF_RES_MAX_BOUNCE_RAYS = 0.75f;
 
@@ -1149,7 +1150,7 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
         dummyCubemapCleared = true;
     }
 
-    const bool halfRes = numBounceRays > HALF_RES_MIN_BOUNCE_RAYS &&
+    const bool halfRes = numBounceRays >= HALF_RES_MIN_BOUNCE_RAYS &&
                          numBounceRays < HALF_RES_MAX_BOUNCE_RAYS;
     const uint32_t giRows = halfRes ? (height + 1u) / 2u : height;
 

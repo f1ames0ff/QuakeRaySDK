@@ -120,6 +120,8 @@ float2 q2GetLFGradient(int2 ipos, int width, int height, float inv_width, float 
 
     float lum_curr = framebufQ2ColorLF_SH_Sampled.Load(int3(ipos, 0)).w;
     float lum_prev = framebufQ2HistColorLF_SH_Prev_Sampled.Load(int3(pp, 0)).w;
+    lum_curr = isfinite(lum_curr) ? max(lum_curr, 0.0) : 0.0;
+    lum_prev = isfinite(lum_prev) ? max(lum_prev, 0.0) : 0.0;
 
     // Return raw colors; normalization happens after the blur (gradient atrous).
     return float2(lum_curr, lum_prev);
@@ -184,11 +186,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 float4(framebufQ2Metallic_Sampled.Load(int3(grad_sample_pos_curr, 0)).xy, 0.0, 0.0);
             framebufSurfacePosition[grad_sample_pos_curr] = framebufQ2GradSavedSurfPos_Sampled.Load(int3(ipos, 0));
             const float4 savedViewDir = framebufQ2GradSavedViewDir_Sampled.Load(int3(ipos, 0));
-            framebufViewDirection[grad_sample_pos_curr] = float4(savedViewDir.xyz, -1.0);
+            const float currHitDist = framebufViewDirection.Load(grad_sample_pos_curr).w;
+            framebufViewDirection[grad_sample_pos_curr] = float4(savedViewDir.xyz, currHitDist);
         }
     }
 
-    // Accumulate the LF luminances over the whole 3x3 square
+    // Accumulate and average the LF luminances over the whole 3x3 square, keeping FP16 finite
     for (int yy = 0; yy < Q2_GRAD_DWN; yy++)
     {
         for (int xx = 0; xx < Q2_GRAD_DWN; xx++)
@@ -200,6 +203,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             }
         }
     }
+
+    grad_lf *= (1.0 / (float)(Q2_GRAD_DWN * Q2_GRAD_DWN));
+    const float max_grad_lf = max(grad_lf.x, grad_lf.y);
+    if (max_grad_lf > 60000.0)
+    {
+        grad_lf *= (60000.0 / max_grad_lf);
+    }
+    grad_lf = all(isfinite(grad_lf)) ? clamp(grad_lf, (float2)0.0, (float2)60000.0) : (float2)0.0;
 
     framebufQ2GradLFPing[ipos] = float4(grad_lf, 0, 0);
     framebufQ2GradHFSpecPing[ipos] = float4(grad_hf, grad_spec, 0, 0);

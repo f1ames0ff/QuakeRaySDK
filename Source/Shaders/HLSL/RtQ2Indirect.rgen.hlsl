@@ -242,16 +242,16 @@ float3 processSecondDiffuseBounce(const uint seed, const Surface surf, const flo
         surf.position + surf.normalGeom * 2.5e-4,
         surf.roughness, surf.instCustomIndex, bounceDir, SECOND_BOUNCE_MIP_BIAS );
 
+    const float bounceBrdf = evalBRDFLambertian( 1.0 ) * max( dot( surf.normal, bounceDir ), 0.0 );
+
     if ( hitSurf.isSky )
     {
         if ( surf.cluster > 0u && !q2ClusterSeesSky( surf.cluster ) )
         {
             return (float3)0.0;
         }
-        return getSkyAmbientMultiplied( bounceDir, SKY_DIFFUSE_BOUNCE_LOD ) * oneOverPdf;
+        return bounceBrdf * getSkyAmbientMultiplied( bounceDir, SKY_DIFFUSE_BOUNCE_LOD ) * oneOverPdf;
     }
-
-    const float bounceBrdf = evalBRDFLambertian( 1.0 ) * max( dot( surf.normal, bounceDir ), 0.0 );
 
     float3 cachedRadiance;
     if ( q2RadianceCacheGet( hitSurf.position, hitSurf.normalGeom, hitSurf.cluster, cachedRadiance ) )
@@ -357,8 +357,10 @@ float q2SkyNeeBsdfWeight( const Surface surf, const float3 direction )
     return pdfBsdf / max( pdfBsdf + pdfSky, 1e-8 );
 }
 
-float3 q2SkyNee( const Surface surf, const uint seed )
+float3 q2SkyNee( const Surface surf, const uint seed, out float3 outSkyDirection )
 {
+    outSkyDirection = surf.normal;
+
     if ( globalUniform.skyNee == 0.0 )
     {
         return (float3)0.0;
@@ -375,6 +377,7 @@ float3 q2SkyNee( const Surface surf, const uint seed )
 
     float oneOverPdfSky;
     const float3 skyDirection = sampleLambertian( surf.normal, u[ 0 ], u[ 1 ], oneOverPdfSky );
+    outSkyDirection = skyDirection;
 
     const float nl = dot( surf.normal, skyDirection );
     const float ngl = dot( surf.normalGeom, skyDirection );
@@ -410,13 +413,20 @@ float q2GiSurfaceTarget( const Surface s, const float3 rad, const float3 dir )
         return 0.0;
     }
 
-    const float baseTarget = q2GiTarget( rad, s.normal, dir );
-    if ( !( baseTarget > 0.0 ) )
+    return q2GiTarget( rad, s.normal, dir );
+}
+
+void q2GiWriteEmptyReservoir( const int2 pix )
+{
+    if ( globalUniform.giReservoirParams.x == 0u )
     {
-        return 0.0;
+        return;
     }
 
-    return baseTarget * max( getLuminance( s.albedo ), 0.05 );
+    const int2 regularPix = getRegularPixFromCheckerboardPix( pix );
+    const uint stride = q2GiSlotBase( 1u );
+    const uint currentSlot = globalUniform.frameId & 1u;
+    giReservoirs[currentSlot * stride + q2GiPixelIndex( regularPix )] = (ShRestirGiReservoir)0;
 }
 
 [shader("raygeneration")]
@@ -428,6 +438,7 @@ void main()
     {
         imageStoreUnfilteredIndirectSH( pix, irradianceToSH( (float3)0.0, float3( 0.0, 0.0, 1.0 ) ) );
         framebufUnfilteredIndirectSpecular[pix] = float4( 0.0, 0.0, 0.0, 0.0 );
+        q2GiWriteEmptyReservoir( pix );
         return;
     }
 
@@ -449,6 +460,10 @@ void main()
 
         if ( pix.y >= (int)seedTexHeight )
         {
+            if ( pixOther.y < (int)seedTexHeight )
+            {
+                q2GiWriteEmptyReservoir( pixOther );
+            }
             return;
         }
     }
@@ -472,18 +487,6 @@ void main()
         surf.position = savedSurfPos.xyz;
         surf.instCustomIndex = asuint( savedSurfPos.w );
         surf.normal = decodeNormal( restoredNormalEnc );
-        const int2 gradResolution = int2( int( globalUniform.renderWidth ), int( globalUniform.renderHeight ) );
-        if ( q2InGradBounds( pix, gradResolution.x, gradResolution.y ) )
-        {
-            const uint gradWord = framebufQ2GradSmplPos_Sampled.Load( int3( gradPix, 0 ) ).r;
-            if ( ( gradWord & ( 1u << 31 ) ) != 0u )
-            {
-                const int2 prevCheckerPix = clamp(
-                    int2( int( ( gradWord >> 6u ) & 0xFFFu ), int( ( gradWord >> 18u ) & 0xFFFu ) ),
-                    int2( 0, 0 ), gradResolution - int2( 1, 1 ) );
-                surf.normalGeom = texelFetchNormalGeometry_Prev( prevCheckerPix );
-            }
-        }
         surf.specularColor = getSpecularColor( surf.albedo, savedMr.x );
         surf.roughness = savedMr.y;
         surf.toViewerDir = -savedViewDir.xyz;
@@ -496,6 +499,7 @@ void main()
     {
         imageStoreUnfilteredIndirectSH( pix, irradianceToSH( (float3)0.0, float3( 0.0, 0.0, 1.0 ) ) );
         framebufUnfilteredIndirectSpecular[pix] = float4( 0.0, 0.0, 0.0, 0.0 );
+        q2GiWriteEmptyReservoir( pix );
         return;
     }
 
@@ -522,7 +526,9 @@ void main()
     bool cacheHit = false;
     if ( hitSurf.isSky )
     {
-        skyBsdfWeight = q2SkyNeeBsdfWeight( surf, bounceDir );
+        skyBsdfWeight = ( globalUniform.giReservoirParams.x == 0u )
+            ? q2SkyNeeBsdfWeight( surf, bounceDir )
+            : 1.0;
         hitPos      = surf.position + bounceDir * globalUniform.rayLength;
         hitRadiance = ( surf.cluster > 0u && !q2ClusterSeesSky( surf.cluster ) )
             ? (float3)0.0
@@ -531,6 +537,7 @@ void main()
     else
     {
         const bool allowCacheGather = ( surf.roughness >= 0.35 ) && !indirDbg( INDIR_DBG_BOUNCE2_X50 );
+        const bool canWriteCache = ( globalUniform.radianceCacheParams.x > 0.0 ) && allowCacheGather;
         const bool refreshCache = ( ( seed ^ 0x51a7u ) & 3u ) == 0u;
         float3 cachedOutRad = (float3)0.0;
 
@@ -539,6 +546,8 @@ void main()
         if ( allowCacheGather && !refreshCache &&
              q2RadianceCacheGet( hitSurf.position, hitSurf.normalGeom, hitSurf.cluster, cachedOutRad ) )
         {
+            // WRC stores view-independent direct + bounded volume multi-bounce + emission (Option A,
+            // matching LightVolumeShade.hlsli), so cache hits consume cachedOutRad directly.
             hitRadiance = cachedOutRad;
             cacheHit = true;
         }
@@ -547,7 +556,7 @@ void main()
             const bool isGradient = q2GetIsGradient( pix );
             const uint cluster    = hitSurf.cluster;
 
-            float3 directDiffuse = (float3)0.0;
+            float3 localDirectDiffuse = (float3)0.0;
             {
                 const float3 rng = float3(
                     rnd24( seed, Q2_RNG_INDIR_CELL_SELECT ),
@@ -559,17 +568,27 @@ void main()
                 uint       lightSlot  = 0u;
                 float      lightPdf   = 0.0;
                 bool       sampledFromGrid = false;
+                bool       gridCellPopulated = false;
 
                 if ( gridCell >= 0 )
                 {
-                    float lightMass = 0.0;
-                    q2SampleGridLights( gridCell, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
-                                        1.0, 1.0, 0.0, rng,
-                                        lightIndex, lightSlot, lightPdf, lightMass );
-                    sampledFromGrid = lightIndex != LIGHT_INDEX_NONE;
+                    uint  tmpTailIdx = LIGHT_INDEX_NONE;
+                    float tmpTailBeta = 0.0;
+                    float tmpTailInvProb = 0.0;
+                    gridCellPopulated =
+                        ( q2GetLightGridCount( gridCell ) > 0u ) ||
+                        q2TryReadLightGridTail( uint( gridCell ), tmpTailIdx, tmpTailBeta, tmpTailInvProb );
+                    if ( gridCellPopulated )
+                    {
+                        float lightMass = 0.0;
+                        q2SampleGridLights( gridCell, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
+                                            1.0, 1.0, 0.0, rng,
+                                            lightIndex, lightSlot, lightPdf, lightMass );
+                        sampledFromGrid = true;
+                    }
                 }
 
-                if ( !sampledFromGrid )
+                if ( !gridCellPopulated )
                 {
                     q2SampleClusterLights( cluster, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
                                            1.0, 1.0, 0.0, isGradient, rng,
@@ -620,18 +639,22 @@ void main()
 
                         float3 d;
                         shadeDiffuse( hitSurf, light, 1.0 / max( lightPdf * memberPdf, 1e-9 ), d );
-                        directDiffuse += min( d * vis, (float3)20.0 );
+                        localDirectDiffuse += min( d * vis, (float3)20.0 );
                     }
                 }
             }
 
-            // The first bounce ray is the specular one, so its sun bounce range shrinks with the
-            // primary roughness the same way Q2RTX shortens it for is_specular_ray.
+            // World-space radiance cache entries must stay view-independent (scaled only by
+            // globalUniform.sunBounce.y). Viewer-roughness/distance attenuation is applied only to
+            // local non-cached shading results.
             const float sunAttenuation = q2SunBounceAttenuation(
                 length( hitSurf.position - surf.position ),
                 globalUniform.sunBounce.x * ( 1.0 - sqrt( surf.roughness ) ) );
+            float3 sunDirectViewIndep = (float3)0.0;
 
-            if ( globalUniform.directionalLightExists != 0 && sunAttenuation > 0.0 )
+            if ( globalUniform.directionalLightExists != 0 &&
+                 globalUniform.sunBounce.y > 0.0 &&
+                 ( sunAttenuation > 0.0 || canWriteCache ) )
             {
                 const DirectionalLight sun =
                     decodeAsDirectionalLight( lightSources[ LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET ] );
@@ -650,20 +673,25 @@ void main()
 
                     float3 d;
                     shadeDiffuse( hitSurf, sunLight, 1.0, d );
-                    directDiffuse += d * sunVis * sunAttenuation * globalUniform.sunBounce.y;
+                    sunDirectViewIndep = d * sunVis * globalUniform.sunBounce.y;
                 }
             }
 
-            const float3 directOnlyDiffuse = clamp( directDiffuse, (float3)0.0, (float3)28.0 );
+            float3 directDiffuse = localDirectDiffuse +
+                ( canWriteCache ? sunDirectViewIndep : ( sunDirectViewIndep * sunAttenuation ) );
+            const float3 cacheDirectDiffuse = clamp( localDirectDiffuse + sunDirectViewIndep, (float3)0.0, (float3)28.0 );
 
             float3 secondBounce = (float3)0.0;
             float3 volBounceIrr = (float3)0.0;
             const bool hasVolBounce = ( globalUniform.lightVolumeParams.x > 0.0 ) &&
                                       !indirDbg( INDIR_DBG_BOUNCE2_X50 ) &&
                                       q2EvaluateLightVolumeIrradiance( hitSurf.position, hitSurf.normal, volBounceIrr );
+            const float3 cacheVolBounce = hasVolBounce
+                ? min( volBounceIrr * evalBRDFLambertian( 1.0 ) * 0.35, (float3)12.0 )
+                : (float3)0.0;
             if ( hasVolBounce )
             {
-                secondBounce = volBounceIrr * evalBRDFLambertian( 1.0 );
+                secondBounce = cacheVolBounce;
                 directDiffuse += secondBounce;
             }
             else if ( globalUniform.indirSecondBounce != 0u )
@@ -686,13 +714,13 @@ void main()
 
             hitRadiance = clamp( directDiffuse, (float3)0.0, (float3)28.0 ) * hitSurf.albedo;
 
-            if ( surf.roughness >= 0.35 )
+            if ( canWriteCache )
             {
                 const float3 emissiveCache = ( ( hitSurf.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY ) != 0 )
                     ? min( hitSurf.emission * hitSurf.albedo, (float3)18.0 )
                     : (float3)0.0;
                 q2RadianceCachePut( hitSurf.position, hitSurf.normalGeom, hitSurf.cluster,
-                                    directOnlyDiffuse * hitSurf.albedo + emissiveCache );
+                                    ( cacheDirectDiffuse + cacheVolBounce ) * hitSurf.albedo + emissiveCache );
             }
         }
 
@@ -708,17 +736,16 @@ void main()
     float3 diffuse, specular;
     q2ShadeIndirect( surf, hitPos, hitRadiance, oneOverSourcePdf, diffuse, specular );
 
-    const float3 weightedHitRadiance = hitRadiance * skyBsdfWeight;
     float3 giHitPos = hitPos;
-    float3 giHitRadiance = weightedHitRadiance;
+    float3 giHitRadiance = hitRadiance;
 
     if ( globalUniform.giReservoirParams.x == 0u )
     {
         diffuse *= skyBsdfWeight;
     }
-
-    if ( globalUniform.giReservoirParams.x != 0u )
+    else
     {
+        diffuse = (float3)0.0;
         const int2 regularPix = getRegularPixFromCheckerboardPix( pix );
         const uint stride = q2GiSlotBase( 1u );
         const uint currentSlot = globalUniform.frameId & 1u;
@@ -748,10 +775,11 @@ void main()
                 : (float2)2.0;
         }
 
+        // Store unweighted hitRadiance so sky MIS weight is evaluated at destination shading time.
         ShRestirGiReservoir current = (ShRestirGiReservoir)0;
         const float3 currentDir = safeNormalize( hitPos - surf.position );
         const float currentDistance = length( hitPos - surf.position );
-        const float3 currentRadiance = weightedHitRadiance;
+        const float3 currentRadiance = hitRadiance;
         const float currentTarget = q2GiSurfaceTarget( surf, currentRadiance, currentDir );
         const float boundedSourcePdf = min( max( oneOverSourcePdf, 0.0 ), 8.0 );
         const float currentWeight = currentTarget * boundedSourcePdf;
@@ -760,6 +788,7 @@ void main()
                                  currentWeight, currentTarget, rnd16( seed, 900u ) );
 
         ShRestirGiReservoir reservoir = current;
+        bool selectedTemporal = false;
         bool selectedSpatial = false;
         bool historyValid = false;
         Surface historySurface = (Surface)0;
@@ -791,27 +820,36 @@ void main()
                 giReservoirs[previousSlot * stride + q2GiPixelIndex( historyPix )];
             historySurface =
                 fetchGbufferSurface_NoAlbedoViewDir_Prev( getCheckerboardPix( historySurfPix ) );
-            historyValid = q2GiUsable( history ) &&
+            historyValid = q2GiHasSamples( history ) &&
                            q2GiHistoryValidTol( history, surf.normalGeom, giMinNormalDot ) &&
                            q2GiSurfaceMatches( historySurface, surf, isSplitSurface );
 
+            ShRestirGiPairwiseInput neighbors[3];
+            bool neighborValid[3] = { false, false, false };
+            uint totalNeighborSamples = 0u;
+
             if ( historyValid )
             {
-                float3 shiftedDir;
-                float  shiftedDist;
-                const float jacobian =
-                    q2GiShiftJacobian( surf.position, historySurface.position, history, shiftedDir, shiftedDist );
-                if ( jacobian > 0.0 )
-                {
-                    const float historyTarget =
-                        q2GiSurfaceTarget( surf, history.radiance.xyz, shiftedDir );
-                    bool temporalSelected;
-                    q2GiMergeShifted( reservoir, history, shiftedDir, shiftedDist, historyTarget, jacobian,
-                                      12u, rnd16( seed, 901u ), temporalSelected );
-                }
-            }
+                ShRestirGiPairwiseInput inp = (ShRestirGiPairwiseInput)0;
+                inp.source = history;
+                inp.maxSourceSamples = 12u;
+                inp.jacobian = q2GiShiftJacobian(
+                    surf.position, historySurface.position, history, inp.shiftedDir, inp.shiftedDist );
+                inp.targetAtNewPixel = ( inp.jacobian > 0.0 )
+                    ? q2GiSurfaceTarget( surf, history.radiance.xyz, inp.shiftedDir )
+                    : 0.0;
+                float3 invDir;
+                float  invDist;
+                inp.canonicalJacobianToSource = q2GiShiftJacobian(
+                    historySurface.position, surf.position, current, invDir, invDist );
+                inp.canonicalTargetAtSource = ( inp.canonicalJacobianToSource > 0.0 )
+                    ? q2GiSurfaceTarget( historySurface, current.radiance.xyz, invDir )
+                    : 0.0;
 
-            const ShRestirGiReservoir temporalReservoir = reservoir;
+                neighbors[0] = inp;
+                neighborValid[0] = true;
+                totalNeighborSamples += min( history.sampleCount, 12u );
+            }
 
             // Two frame-rotated spatial taps in regular pixel space from the previous frame's read-only slot.
             for ( uint tap = 0u; tap < 2u; tap++ )
@@ -832,7 +870,8 @@ void main()
                 const ShRestirGiReservoir tapReservoir =
                     giReservoirs[previousSlot * stride + q2GiPixelIndex( tapPix )];
 
-                if ( !q2GiUsable( tapReservoir ) || !q2GiHistoryValidTol( tapReservoir, surf.normalGeom, giMinNormalDot ) )
+                if ( !q2GiHasSamples( tapReservoir ) ||
+                     !q2GiHistoryValidTol( tapReservoir, surf.normalGeom, giMinNormalDot ) )
                 {
                     continue;
                 }
@@ -845,30 +884,56 @@ void main()
                     continue;
                 }
 
-                float3 shiftedDir;
-                float  shiftedDist;
-                const float jacobian =
-                    q2GiShiftJacobian( surf.position, tapSurface.position, tapReservoir, shiftedDir, shiftedDist );
-                if ( jacobian > 0.0 )
+                ShRestirGiPairwiseInput inp = (ShRestirGiPairwiseInput)0;
+                inp.source = tapReservoir;
+                inp.maxSourceSamples = 3u;
+                inp.jacobian = q2GiShiftJacobian(
+                    surf.position, tapSurface.position, tapReservoir, inp.shiftedDir, inp.shiftedDist );
+                inp.targetAtNewPixel = ( inp.jacobian > 0.0 )
+                    ? q2GiSurfaceTarget( surf, tapReservoir.radiance.xyz, inp.shiftedDir )
+                    : 0.0;
+                float3 invDir;
+                float  invDist;
+                inp.canonicalJacobianToSource = q2GiShiftJacobian(
+                    tapSurface.position, surf.position, current, invDir, invDist );
+                inp.canonicalTargetAtSource = ( inp.canonicalJacobianToSource > 0.0 )
+                    ? q2GiSurfaceTarget( tapSurface, current.radiance.xyz, invDir )
+                    : 0.0;
+
+                neighbors[1u + tap] = inp;
+                neighborValid[1u + tap] = true;
+                totalNeighborSamples += min( tapReservoir.sampleCount, 3u );
+            }
+
+            if ( totalNeighborSamples > 0u )
+            {
+                ShRestirGiPairwiseContext pw = q2GiPairwiseBegin( current, totalNeighborSamples );
+                if ( neighborValid[0] && q2GiMergeShifted( pw, neighbors[0], rnd16( seed, 901u ) ) )
                 {
-                    const float tapTarget =
-                        q2GiSurfaceTarget( surf, tapReservoir.radiance.xyz, shiftedDir );
-                    bool tapSelected;
-                    q2GiMergeShifted( reservoir, tapReservoir, shiftedDir, shiftedDist, tapTarget, jacobian,
-                                      3u, rnd16( seed, 910u + tap ), tapSelected );
-                    if ( tapSelected )
-                    {
-                        selectedSpatial = true;
-                    }
+                    selectedTemporal = true;
+                    selectedSpatial = false;
                 }
+                if ( neighborValid[1] && q2GiMergeShifted( pw, neighbors[1], rnd16( seed, 910u ) ) )
+                {
+                    selectedSpatial = true;
+                    selectedTemporal = false;
+                }
+                if ( neighborValid[2] && q2GiMergeShifted( pw, neighbors[2], rnd16( seed, 911u ) ) )
+                {
+                    selectedSpatial = true;
+                    selectedTemporal = false;
+                }
+                if ( q2GiPairwiseFinalize( pw, current, rnd16( seed, 912u ) ) )
+                {
+                    selectedTemporal = false;
+                    selectedSpatial = false;
+                }
+                reservoir = pw.reservoir;
             }
 
             q2GiClampSamples( reservoir, 16u );
 
-            const bool selectedHistory =
-                q2GiUsable( reservoir ) &&
-                !( dot( reservoir.direction.xyz, current.direction.xyz ) > 0.9999 &&
-                   abs( reservoir.direction.w - current.direction.w ) <= 0.01 );
+            const bool selectedHistory = q2GiUsable( reservoir ) && ( selectedTemporal || selectedSpatial );
 
             if ( selectedHistory )
             {
@@ -893,25 +958,19 @@ void main()
                         giHitPos = expected;
                         giHitRadiance = reservoir.radiance.xyz * skyVis;
                     }
-                    else if ( !clusterBlocksSky && selectedSpatial && !movedReceiver &&
-                              q2GiUsable( temporalReservoir ) &&
-                              temporalReservoir.direction.w < globalUniform.rayLength * 0.5 &&
-                              !( dot( temporalReservoir.direction.xyz, current.direction.xyz ) > 0.9999 &&
-                                 abs( temporalReservoir.direction.w - current.direction.w ) <= 0.01 ) )
-                    {
-                        reservoir = temporalReservoir;
-                        giHitPos = surf.position + reservoir.direction.xyz * reservoir.direction.w;
-                        giHitRadiance = reservoir.radiance.xyz;
-                    }
                     else
                     {
-                        reservoir = current;
+                        reservoir.weightSum = 0.0;
+                        reservoir.selectedTarget = 0.0;
+                        giHitRadiance = (float3)0.0;
                     }
                 }
                 else if ( selectedSpatial || movedReceiver )
                 {
-                    const float3 shadowStart = surf.position + surf.normalGeom * 1e-3;
-                    const float3 shadowEnd = expected - dir * max( 0.02, 0.01 * distanceToHit );
+                    const float shadowStartBias = min( 1e-3, distanceToHit * 0.25 );
+                    const float shadowEndBias = min( max( 0.02, 0.01 * distanceToHit ), distanceToHit * 0.5 );
+                    const float3 shadowStart = surf.position + surf.normalGeom * shadowStartBias;
+                    const float3 shadowEnd = expected - dir * shadowEndBias;
                     const float3 shadowVis = traceShadowRay( surf.instCustomIndex, shadowStart, shadowEnd, false );
                     rayStatsAdd( RAY_STATS_CATEGORY_SHADOW_INDIRECT, 1 );
 
@@ -920,20 +979,11 @@ void main()
                         giHitPos = expected;
                         giHitRadiance = reservoir.radiance.xyz * shadowVis;
                     }
-                    else if ( selectedSpatial && !movedReceiver &&
-                              q2GiUsable( temporalReservoir ) &&
-                              !( surf.cluster > 0u && !q2ClusterSeesSky( surf.cluster ) &&
-                                 temporalReservoir.direction.w >= globalUniform.rayLength * 0.5 ) &&
-                              !( dot( temporalReservoir.direction.xyz, current.direction.xyz ) > 0.9999 &&
-                                 abs( temporalReservoir.direction.w - current.direction.w ) <= 0.01 ) )
-                    {
-                        reservoir = temporalReservoir;
-                        giHitPos = surf.position + reservoir.direction.xyz * reservoir.direction.w;
-                        giHitRadiance = reservoir.radiance.xyz;
-                    }
                     else
                     {
-                        reservoir = current;
+                        reservoir.weightSum = 0.0;
+                        reservoir.selectedTarget = 0.0;
+                        giHitRadiance = (float3)0.0;
                     }
                 }
                 else
@@ -947,8 +997,13 @@ void main()
         const float giDiffuseWeight = min( q2GiWeight( reservoir ), 6.0 );
         if ( giDiffuseWeight > 0.0 )
         {
+            float3 finalGiRadiance = giHitRadiance;
+            if ( reservoir.direction.w >= globalUniform.rayLength * 0.5 )
+            {
+                finalGiRadiance *= q2SkyNeeBsdfWeight( surf, safeNormalize( giHitPos - surf.position ) );
+            }
             float3 giDiffuse, giUnusedSpec;
-            q2ShadeIndirect( surf, giHitPos, giHitRadiance, giDiffuseWeight, giDiffuse, giUnusedSpec );
+            q2ShadeIndirect( surf, giHitPos, finalGiRadiance, giDiffuseWeight, giDiffuse, giUnusedSpec );
             diffuse = giDiffuse;
         }
         q2GiUpdateReceiver( reservoir, surf.normalGeom, globalUniform.frameId );
@@ -975,7 +1030,9 @@ void main()
 
     {
         SH sh = irradianceToSH( diffuse, safeNormalize( giHitPos - surf.position ) );
-        accumulateSH( sh, irradianceToSH( q2SkyNee( surf, seed ), surf.normal ), 1.0 );
+        float3 skyNeeDir;
+        const float3 skyNeeColor = q2SkyNee( surf, seed, skyNeeDir );
+        accumulateSH( sh, irradianceToSH( skyNeeColor, skyNeeDir ), 1.0 );
 
         if ( indirDbg( INDIR_DBG_SANITY ) )
         {

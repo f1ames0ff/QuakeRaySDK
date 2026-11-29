@@ -109,8 +109,16 @@ filter_image(
 
     float3 normal_center = texelFetchNormal(ipos);
     float depth_center = framebufQ2ViewDepth_Sampled.Load(int3( ipos, 0 )).r;
+    if (abs(depth_center) > globalUniform.rayLength)
+    {
+        filtered_hf = color_center_hf;
+        filtered_spec = color_center_spec;
+        filtered_moments = moments_center;
+        return;
+    }
     float fwidth_depth = framebufDepthGrad_Sampled.Load(int3( ipos, 0 )).r;
     float roughness_center = framebufMetallicRoughness_Sampled.Load(int3( ipos, 0 )).y;
+    const float3 pos_center = framebufSurfacePosition_Sampled.Load(int3( ipos, 0 )).xyz;
 
     float lum_mean_hf = 0;
     float sigma_l_hf = 0;
@@ -166,6 +174,8 @@ filter_image(
                     continue;
 
                 const float nDepth = framebufQ2ViewDepth_Sampled.Load(int3(np, 0)).r;
+                if (abs(nDepth) > globalUniform.rayLength || (depth_center * nDepth) <= 0.0)
+                    continue;
                 const float dist_z_n = abs(depth_center - nDepth) * fwidth_depth * Q2_FLT_ATROUS_DEPTH;
                 if(dist_z_n > 2.5)
                     continue;
@@ -290,7 +300,8 @@ filter_image(
             {
                 const int2 np = int2(ipos.x, ny);
                 const float nDepth = framebufQ2ViewDepth_Sampled.Load(int3(np, 0)).r;
-                if (abs(depth_center - nDepth) / max(abs(depth_center), 1e-3) < 0.05
+                if (abs(nDepth) <= globalUniform.rayLength && (depth_center * nDepth) > 0.0
+                    && abs(depth_center - nDepth) / max(abs(depth_center), 1e-3) < 0.05
                     && dot(normal_center, texelFetchNormal(np)) > 0.95)
                 {
                     const float nDist = framebufViewDirection_Sampled.Load(int3(np, 0)).w;
@@ -359,39 +370,45 @@ filter_image(
                 && all(p_spec < int2(field_right, height));
 
             float3 normal_spec = normal_center;
+            float3 geo_normal_spec = geo_normal_center;
             float depth_spec = depth_center;
+            bool spec_valid = false;
             const bool do_spec = spec_in_bounds && (Q2_ATROUS_ITERATIONS_SPEC > q2AtrousIteration) && (spec_filter_width_scale > 0.0);
             if (do_spec)
             {
-                normal_spec = texelFetchNormal(p_spec);
                 depth_spec = framebufQ2ViewDepth_Sampled.Load(int3(p_spec, 0)).r;
-                const float roughness = framebufMetallicRoughness_Sampled.Load(int3(p_spec, 0)).y;
-                const float dist_z = abs(depth_center - depth_spec) * fwidth_depth * Q2_FLT_ATROUS_DEPTH;
-                float w_spec = exp(-dist_z / (float)step_size) * kernel_w;
-
-                const float3 c_spec = q2UnpackRGBE(img_spec.Load(p_spec).r);
-                const float4 c_mom_s = img_moments.Load(p_spec);
-                const float l_spec = getLuminance(c_spec.rgb);
-                const float dist_l_spec = abs(lum_mean_spec - l_spec);
-                if(inv_lum_scale_spec > 0.0)
+                if (abs(depth_spec) <= globalUniform.rayLength && (depth_center * depth_spec) > 0.0)
                 {
-                    w_spec *= exp(-dist_l_spec * inv_lum_scale_spec);
+                    spec_valid = true;
+                    normal_spec = texelFetchNormal(p_spec);
+                    geo_normal_spec = texelFetchNormalGeometry(p_spec);
+                    const float roughness = framebufMetallicRoughness_Sampled.Load(int3(p_spec, 0)).y;
+                    const float dist_z = abs(depth_center - depth_spec) * fwidth_depth * Q2_FLT_ATROUS_DEPTH;
+                    float w_spec = exp(-dist_z / (float)step_size) * kernel_w;
+
+                    const float3 c_spec = q2UnpackRGBE(img_spec.Load(p_spec).r);
+                    const float4 c_mom_s = img_moments.Load(p_spec);
+                    const float l_spec = getLuminance(c_spec.rgb);
+                    const float dist_l_spec = abs(lum_mean_spec - l_spec);
+                    if(inv_lum_scale_spec > 0.0)
+                    {
+                        w_spec *= exp(-dist_l_spec * inv_lum_scale_spec);
+                    }
+                    w_spec *= exp(-abs(roughness - roughness_center) * rough_sharpness);
+                    w_spec *= spec_filter_width_scale;
+
+                    w_spec *= q2SafePow(max(0.0, dot(geo_normal_center, geo_normal_spec)), 16.0);
+
+                    const float NdotN_s = max(0.0, dot(normal_center, normal_spec));
+                    if(normal_weight_spec > 0)
+                    {
+                        w_spec *= q2SafePow(NdotN_s, normal_weight_spec);
+                    }
+
+                    sum_color_spec += c_spec.rgb * w_spec;
+                    sum_moments.zw += c_mom_s.zw * w_spec;
+                    sum_w_spec     += w_spec;
                 }
-                w_spec *= exp(-abs(roughness - roughness_center) * rough_sharpness);
-                w_spec *= spec_filter_width_scale;
-
-                const float3 geo_normal_spec = texelFetchNormalGeometry(p_spec);
-                w_spec *= q2SafePow(max(0.0, dot(geo_normal_center, geo_normal_spec)), 16.0);
-
-                const float NdotN_s = max(0.0, dot(normal_center, normal_spec));
-                if(normal_weight_spec > 0)
-                {
-                    w_spec *= q2SafePow(NdotN_s, normal_weight_spec);
-                }
-
-                sum_color_spec += c_spec.rgb * w_spec;
-                sum_moments.zw += c_mom_s.zw * w_spec;
-                sum_w_spec     += w_spec;
             }
 
             if (Q2_ATROUS_ITERATIONS_HF > q2AtrousIteration)
@@ -401,27 +418,48 @@ filter_image(
                     && all(p_hf < int2(field_right, height));
                 if (hf_in_bounds)
                 {
-                    const bool reuse_spec = (hf_rot == 0) && do_spec;
-                    const float3 normal_hf = reuse_spec ? normal_spec : texelFetchNormal(p_hf);
-                    const float depth_hf = reuse_spec ? depth_spec : framebufQ2ViewDepth_Sampled.Load(int3(p_hf, 0)).r;
-                    const float dist_z_hf = abs(depth_center - depth_hf) * fwidth_depth * Q2_FLT_ATROUS_DEPTH;
-                    float w_hf = exp(-dist_z_hf / hf_eff_step) * kernel_w;
-
-                    const float3 c_hf = q2UnpackRGBE(img_hf.Load(p_hf).r);
-                    const float4 c_mom_hf = img_moments.Load(p_hf);
-                    const float l_hf = getLuminance(c_hf.rgb);
-                    const float dist_l_hf = abs(lum_mean_hf - l_hf);
-                    w_hf *= exp(-dist_l_hf * dist_l_hf * sigma_l_hf);
-
-                    const float NdotN_hf = max(0.0, dot(normal_center, normal_hf));
-                    if(normal_weight_hf > 0)
+                    const bool same_tap_as_spec = (hf_rot == 0) && do_spec;
+                    const float depth_hf = same_tap_as_spec
+                        ? depth_spec
+                        : framebufQ2ViewDepth_Sampled.Load(int3(p_hf, 0)).r;
+                    if (abs(depth_hf) <= globalUniform.rayLength && (depth_center * depth_hf) > 0.0)
                     {
-                        w_hf *= q2SafePow(NdotN_hf, normal_weight_hf);
-                    }
+                        const float3 geo_normal_hf = (same_tap_as_spec && spec_valid)
+                            ? geo_normal_spec
+                            : texelFetchNormalGeometry(p_hf);
+                        const float dot_geo_hf = dot(geo_normal_center, geo_normal_hf);
+                        if (dot_geo_hf >= 0.25)
+                        {
+                            const float3 pos_hf = framebufSurfacePosition_Sampled.Load(int3(p_hf, 0)).xyz;
+                            const float3 delta_pos_hf = pos_hf - pos_center;
+                            const float plane_dist_hf =
+                                max(abs(dot(delta_pos_hf, geo_normal_center)), abs(dot(delta_pos_hf, geo_normal_hf))) /
+                                max(min(abs(depth_center), abs(depth_hf)), 1e-3);
 
-                    sum_color_hf   += c_hf.rgb * w_hf;
-                    sum_moments.xy += c_mom_hf.xy * w_hf;
-                    sum_w_hf       += w_hf;
+                            const float3 normal_hf = (same_tap_as_spec && spec_valid)
+                                ? normal_spec
+                                : texelFetchNormal(p_hf);
+                            const float dist_z_hf = abs(depth_center - depth_hf) * fwidth_depth * Q2_FLT_ATROUS_DEPTH;
+                            float w_hf = exp(-dist_z_hf / hf_eff_step) * exp(-plane_dist_hf * 50.0) * kernel_w;
+                            w_hf *= q2SafePow(dot_geo_hf, 8.0);
+
+                            const float3 c_hf = q2UnpackRGBE(img_hf.Load(p_hf).r);
+                            const float4 c_mom_hf = img_moments.Load(p_hf);
+                            const float l_hf = getLuminance(c_hf.rgb);
+                            const float dist_l_hf = abs(lum_mean_hf - l_hf);
+                            w_hf *= exp(-dist_l_hf * dist_l_hf * sigma_l_hf);
+
+                            const float NdotN_hf = max(0.0, dot(normal_center, normal_hf));
+                            if(normal_weight_hf > 0)
+                            {
+                                w_hf *= q2SafePow(NdotN_hf, normal_weight_hf);
+                            }
+
+                            sum_color_hf   += c_hf.rgb * w_hf;
+                            sum_moments.xy += c_mom_hf.xy * w_hf;
+                            sum_w_hf       += w_hf;
+                        }
+                    }
                 }
             }
         }
