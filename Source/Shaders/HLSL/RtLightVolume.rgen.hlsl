@@ -25,7 +25,7 @@
 // quality tier (64/32/16 -> lightVolumeParams.z); the loop and the normalization use the actual
 // count.
 
-#define MATERIAL_MAX_ALBEDO_LAYERS 0
+#define MATERIAL_MAX_ALBEDO_LAYERS 1
 #define DESC_SET_TLAS 0
 #define DESC_SET_FRAMEBUFFERS 1
 #define DESC_SET_GLOBAL_UNIFORM 2
@@ -44,9 +44,11 @@
 #include "LightVolumeShade.hlsli"
 
 #define Q2_LIGHT_VOLUME_MIN_RAYS 16u
+#ifndef Q2_LIGHT_VOLUME_MAX_RAYS
 #define Q2_LIGHT_VOLUME_MAX_RAYS 64u
+#endif
 #define Q2_RNG_VOLUME_BASE 800u
-#define Q2_RNG_VOLUME_STRIDE 8u
+#define Q2_RNG_VOLUME_STRIDE 12u
 
 // The probe rays start at arbitrary cells (including inside solids) and must see both sides of
 // the single-sided Quake geometry: the primary pass's front-face cull makes every probe ray miss
@@ -112,12 +114,12 @@ void main()
             record.pad0 = 0u;
             record.pad1 = 0u;
             record.pad2 = 0u;
-            lightVolumeHits[invocation * Q2_LIGHT_VOLUME_MAX_RAYS + ray] = record;
+            lightVolumeHits[invocation * rayCount + ray] = record;
         }
         else
         {
             q2VolumeShadeAndAccumulateHit(
-                payload, inv, rayOrigin, direction, seed, salt + 1u, hitKind, sh, accum);
+                payload, inv, rayOrigin, direction, seed, ray, salt + 1u, hitKind, sh, accum);
         }
     }
 

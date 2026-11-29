@@ -22,8 +22,6 @@
 #ifndef LIGHT_VOLUME_GPU_HLSLI_
 #define LIGHT_VOLUME_GPU_HLSLI_
 
-#include "SphericalHarmonics.hlsli"
-
 #define Q2_LIGHT_VOLUME_CASCADES 6u
 #define Q2_LIGHT_VOLUME_DIM 16u
 #define Q2_LIGHT_VOLUME_PROBES_PER_CASCADE (Q2_LIGHT_VOLUME_DIM * Q2_LIGHT_VOLUME_DIM * Q2_LIGHT_VOLUME_DIM)
@@ -31,6 +29,9 @@
 #define Q2_LIGHT_VOLUME_PROBES_PER_LOCAL (Q2_LIGHT_VOLUME_LOCAL_DIM * Q2_LIGHT_VOLUME_LOCAL_DIM * Q2_LIGHT_VOLUME_LOCAL_DIM)
 #define Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT (Q2_LIGHT_VOLUME_CASCADES * Q2_LIGHT_VOLUME_PROBES_PER_CASCADE)
 #define Q2_LIGHT_VOLUME_MAX_LOCAL 8u
+#define Q2_LIGHT_VOLUME_TOTAL_PROBES (Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT + Q2_LIGHT_VOLUME_MAX_LOCAL * Q2_LIGHT_VOLUME_PROBES_PER_LOCAL)
+#define Q2_LIGHT_VOLUME_STAGE_OFFSET Q2_LIGHT_VOLUME_TOTAL_PROBES
+#define Q2_LIGHT_VOLUME_STAGE_COUNT (Q2_LIGHT_VOLUME_PROBES_PER_CASCADE + Q2_LIGHT_VOLUME_PROBES_PER_LOCAL)
 // The renderer scene is metric (the camera uniform is in meters, e.g. camera.x 12 for
 // Quake x 480). Cascade 0 spans 16 m at 1 m probe spacing and each cascade scrolls on a
 // world-aligned toroidal integer lattice so moving cameras never invalidate stationary interior probes.
@@ -49,6 +50,7 @@ struct ShLightVolumeProbe
 struct ShLightVolumeInvocation
 {
     uint   probeIndex;
+    uint   stageIndex;
     uint   probeLocalIndex;
     uint   seedSalt;
     uint   cellTag;
@@ -250,7 +252,7 @@ int q2LightVolumeFindLocal(const float3 position)
         const float half = volume.w * 0.5;
         const float3 delta = abs(position - volume.xyz);
 
-        if (delta.x <= half && delta.y <= half && delta.z <= half && volume.w < bestBounds)
+        if (delta.x <= half + 1e-4 && delta.y <= half + 1e-4 && delta.z <= half + 1e-4 && volume.w < bestBounds)
         {
             best = int(i);
             bestBounds = volume.w;
@@ -277,6 +279,7 @@ bool q2LightVolumeResolveInvocation(const uint invocation, out ShLightVolumeInvo
             q2LightVolumeUnwrapWorldCell(baseCell.z, slotZ));
 
         outInv.probeIndex = cascade * Q2_LIGHT_VOLUME_PROBES_PER_CASCADE + invocation;
+        outInv.stageIndex = Q2_LIGHT_VOLUME_STAGE_OFFSET + invocation;
         outInv.probeLocalIndex = invocation;
         outInv.seedSalt = cascade;
         outInv.cellTag = q2LightVolumePackCellTag(cascade, worldCell);
@@ -310,6 +313,7 @@ bool q2LightVolumeResolveInvocation(const uint invocation, out ShLightVolumeInvo
 
     outInv.probeIndex = Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT +
         slot * Q2_LIGHT_VOLUME_PROBES_PER_LOCAL + localProbe;
+    outInv.stageIndex = Q2_LIGHT_VOLUME_STAGE_OFFSET + invocation;
     outInv.probeLocalIndex = localProbe;
     outInv.seedSalt = Q2_LIGHT_VOLUME_CASCADES + slot;
     outInv.cellTag = q2LightVolumePackCellTag(
@@ -527,33 +531,6 @@ bool q2InterpolateLightVolumeSh(const float3 position, out float outIntegrated[4
     return q2InterpolateLightVolumeShOriented(position, float3(0.0, 0.0, 1.0), false, outIntegrated);
 }
 
-// Samples the integrated radiance SH and converts it to the screen-space SH layout used by
-// SphericalHarmonics.hlsli: (L0, Ly, Lz, Lx), radiance coefficients (the volume's integral is
-// divided by 4*pi). The weight comes from lightVolumeParams.y.
-bool q2SampleLightVolumeSH(const float3 position, const float weight, out SH outSh)
-{
-    outSh = newSH();
-
-    if (!(weight > 0.0))
-    {
-        return false;
-    }
-
-    float integrated[4][3];
-    if (!q2InterpolateLightVolumeSh(position, integrated))
-    {
-        return false;
-    }
-
-    const float scale = weight / (4.0 * Q2_LIGHT_VOLUME_PI);
-
-    // The stored order is (L0, Lx, Ly, Lz); the screen SH order is (L0, Ly, Lz, Lx).
-    outSh.r = float4(integrated[0][0], integrated[2][0], integrated[3][0], integrated[1][0]) * scale;
-    outSh.g = float4(integrated[0][1], integrated[2][1], integrated[3][1], integrated[1][1]) * scale;
-    outSh.b = float4(integrated[0][2], integrated[2][2], integrated[3][2], integrated[1][2]) * scale;
-    return true;
-}
-
 // Evaluates Ramamoorthi-Hanrahan irradiance matching LightVolume::EvaluateIrradiance on the CPU.
 bool q2EvaluateLightVolumeIrradiance(const float3 position, const float3 normal, out float3 outIrradiance)
 {
@@ -599,7 +576,8 @@ float3 q2SampleVolumeRayDirection(const uint rayIndex, const uint rayCount, cons
 }
 
 void q2StoreLightVolumeProbeEma(
-    const uint probeIndex,
+    const uint readProbeIndex,
+    const uint writeStageIndex,
     const float sh[4][3],
     const float validity,
     const float meanDist,
@@ -607,30 +585,50 @@ void q2StoreLightVolumeProbeEma(
     const uint cellTag,
     const float blendAlpha)
 {
+    const ShLightVolumeProbe prev = lightVolumeProbes[readProbeIndex];
+    const uint prevTag = asuint(prev.meta.w);
+    const float prevValidity = prev.meta.x;
+    const float prevSum = prev.sh[0][0] + prev.sh[0][1] + prev.sh[0][2];
+    const bool hasValidHistory =
+        (globalUniform.frameId >= Q2_LIGHT_VOLUME_CASCADES) &&
+        (globalUniform.restirParams.z == 0u) &&
+        (prevTag == cellTag) &&
+        isfinite(prevValidity) && (prevValidity > 0.0) &&
+        isfinite(prevSum);
+
     if (!isfinite(validity) || !(validity > 0.0))
     {
+        const float decayAlpha = clamp(blendAlpha, 0.1, 1.0);
+        const float decayedValidity = hasValidHistory ? (saturate(prevValidity) * (1.0 - decayAlpha)) : 0.0;
+        if (decayedValidity >= 0.2)
+        {
+            for (uint band = 0u; band < 4u; band++)
+            {
+                for (uint channel = 0u; channel < 3u; channel++)
+                {
+                    lightVolumeProbes[writeStageIndex].sh[band][channel] =
+                        isfinite(prev.sh[band][channel]) ? prev.sh[band][channel] : 0.0;
+                }
+            }
+            const float prevDist = isfinite(prev.meta.y) ? prev.meta.y : 0.0;
+            const float prevDistSq = isfinite(prev.meta.z) ? prev.meta.z : 0.0;
+            lightVolumeProbes[writeStageIndex].meta =
+                float4(decayedValidity, prevDist, prevDistSq, asfloat(cellTag));
+            return;
+        }
+
         for (uint band = 0u; band < 4u; band++)
         {
             for (uint channel = 0u; channel < 3u; channel++)
             {
-                lightVolumeProbes[probeIndex].sh[band][channel] = 0.0;
+                lightVolumeProbes[writeStageIndex].sh[band][channel] = 0.0;
             }
         }
-        lightVolumeProbes[probeIndex].meta = float4(0.0, 0.0, 0.0, asfloat(cellTag));
+        lightVolumeProbes[writeStageIndex].meta = float4(0.0, 0.0, 0.0, asfloat(cellTag));
         return;
     }
 
-    const ShLightVolumeProbe prev = lightVolumeProbes[probeIndex];
-    const uint prevTag = asuint(prev.meta.w);
-    const float prevValidity = prev.meta.x;
-    const float prevSum = prev.sh[0][0] + prev.sh[0][1] + prev.sh[0][2];
-    const float alpha = (globalUniform.frameId < Q2_LIGHT_VOLUME_CASCADES ||
-                         globalUniform.restirParams.z != 0u ||
-                         prevTag != cellTag ||
-                         !isfinite(prevValidity) || !(prevValidity > 0.0) ||
-                         !isfinite(prevSum))
-        ? 1.0
-        : saturate(blendAlpha);
+    const float alpha = hasValidHistory ? saturate(blendAlpha) : 1.0;
 
     for (uint band = 0u; band < 4u; band++)
     {
@@ -638,7 +636,7 @@ void q2StoreLightVolumeProbeEma(
         {
             const float curVal = isfinite(sh[band][channel]) ? sh[band][channel] : 0.0;
             const float prevVal = isfinite(prev.sh[band][channel]) ? prev.sh[band][channel] : curVal;
-            lightVolumeProbes[probeIndex].sh[band][channel] =
+            lightVolumeProbes[writeStageIndex].sh[band][channel] =
                 alpha >= 1.0 ? curVal : lerp(prevVal, curVal, alpha);
         }
     }
@@ -646,14 +644,14 @@ void q2StoreLightVolumeProbeEma(
     const float safeValidity = saturate(validity);
     if (alpha >= 1.0)
     {
-        lightVolumeProbes[probeIndex].meta = float4(safeValidity, meanDist, meanDistSq, asfloat(cellTag));
+        lightVolumeProbes[writeStageIndex].meta = float4(safeValidity, meanDist, meanDistSq, asfloat(cellTag));
         return;
     }
 
     const float safePrevValidity = isfinite(prevValidity) ? saturate(prevValidity) : safeValidity;
     const float prevDist = isfinite(prev.meta.y) ? prev.meta.y : meanDist;
     const float prevDistSq = isfinite(prev.meta.z) ? prev.meta.z : meanDistSq;
-    lightVolumeProbes[probeIndex].meta = float4(
+    lightVolumeProbes[writeStageIndex].meta = float4(
         lerp(safePrevValidity, safeValidity, alpha),
         lerp(prevDist, meanDist, alpha),
         lerp(prevDistSq, meanDistSq, alpha),

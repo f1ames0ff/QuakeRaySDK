@@ -46,32 +46,33 @@ float3 volumeHitLocalLights(const Surface hit, const uint seed, const uint salt)
         rnd24(seed, salt + 1u),
         rnd24(seed, salt + 2u));
 
-    const float alpha = square(hit.roughness);
-    const float phongExp = q2RoughnessSquareToSpecPower(alpha);
-    const float phongScale = min(100.0, 1.0 / (M_PI * max(alpha * alpha, 1e-4)));
-    const float phongWeight = clamp(
-        getLuminance(hit.specularColor) /
-            (getLuminance(hit.specularColor) + getLuminance(hit.albedo)),
-        0.0, 0.9);
-
     uint lightIndex = LIGHT_INDEX_NONE;
     uint lightSlot = 0u;
     float lightPdf = 0.0;
-    bool sampledFromGrid = false;
+    bool gridCellPopulated = false;
 
-    if (gridCell >= 0)
+    if (gridCell >= 0 && gridCell < int(Q2_LIGHT_GRID_CELLS))
     {
-        float lightMass = 0.0;
-        q2SampleGridLights(gridCell, hit.position, hit.normal, hit.toViewerDir,
-                           phongExp, phongScale, phongWeight, rng,
-                           lightIndex, lightSlot, lightPdf, lightMass);
-        sampledFromGrid = lightIndex != LIGHT_INDEX_NONE;
+        uint tailIdx = 0u;
+        float tailBeta = 0.0;
+        float tailInvProb = 0.0;
+        gridCellPopulated =
+            (q2GetLightGridCount(gridCell) > 0u) ||
+            q2TryReadLightGridTail(uint(gridCell), tailIdx, tailBeta, tailInvProb);
+
+        if (gridCellPopulated)
+        {
+            float lightMass = 0.0;
+            q2SampleGridLights(gridCell, hit.position, hit.normal, hit.toViewerDir,
+                               1.0, 1.0, 0.0, rng,
+                               lightIndex, lightSlot, lightPdf, lightMass);
+        }
     }
 
-    if (!sampledFromGrid)
+    if (!gridCellPopulated)
     {
         q2SampleClusterLights(hit.cluster, hit.position, hit.normal, hit.toViewerDir,
-                              phongExp, phongScale, phongWeight, false, rng,
+                              1.0, 1.0, 0.0, false, rng,
                               lightIndex, lightSlot, lightPdf);
     }
 
@@ -119,7 +120,7 @@ float3 volumeHitDirectRadiance(const Surface hit, const uint seed, const uint sa
 {
     float3 direct = (float3)0.0;
 
-    if (globalUniform.directionalLightExists != 0)
+    if (globalUniform.directionalLightExists != 0 && globalUniform.sunBounce.y > 0.0)
     {
         const DirectionalLight sun =
             decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
@@ -138,11 +139,11 @@ float3 volumeHitDirectRadiance(const Surface hit, const uint seed, const uint sa
 
             float3 diffuse;
             shadeDiffuse(hit, sunLight, 1.0, diffuse);
-            direct += diffuse * sunVis;
+            direct += diffuse * sunVis * globalUniform.sunBounce.y;
         }
     }
 
-    direct += volumeHitLocalLights(hit, seed, salt + 2u);
+    direct += volumeHitLocalLights(hit, seed, salt + 1u);
     direct = clamp(direct, (float3)0.0, (float3)28.0);
     float3 radiance = direct * hit.albedo;
 
@@ -166,23 +167,6 @@ float3 volumeHitMultiBounceRadiance(const Surface hit, const float3 directRadian
     return radiance;
 }
 
-// World radiance cache: a hit reuses the direct-bounce shaded radiance of a previously seen cell,
-// cluster, and surface normal without storing volume-to-volume feedback.
-float3 volumeHitCachedRadiance(const Surface hit, const uint seed, const uint salt)
-{
-    float3 cached;
-
-    if (((seed ^ salt) & 3u) != 0u &&
-        q2RadianceCacheGet(hit.position, hit.normalGeom, hit.cluster, cached))
-    {
-        return volumeHitMultiBounceRadiance(hit, cached);
-    }
-
-    const float3 directRadiance = volumeHitDirectRadiance(hit, seed, salt);
-    q2RadianceCachePut(hit.position, hit.normalGeom, hit.cluster, directRadiance);
-    return volumeHitMultiBounceRadiance(hit, directRadiance);
-}
-
 struct ShVolumeProbeAccum
 {
     uint  frontHits;
@@ -198,6 +182,7 @@ void q2VolumeShadeAndAccumulateHit(
     const float3 rayOrigin,
     const float3 direction,
     const uint seed,
+    const uint ray,
     const uint salt,
     const uint hitKind,
     inout float sh[4][3],
@@ -258,7 +243,7 @@ void q2VolumeShadeAndAccumulateHit(
 
     float3 radiance;
     bool usedCache = false;
-    if (((seed ^ salt) & 3u) != 0u)
+    if (((seed ^ (ray * 0x9e3779b9u)) & 3u) != 0u)
     {
         usedCache = q2RadianceCacheGet(hitPos, hitNormalGeom, hitCluster, radiance);
     }
@@ -268,8 +253,8 @@ void q2VolumeShadeAndAccumulateHit(
         const Surface hit = hitInfoToSurface_Indirect(
             getHitInfoBounce(payload, rayOrigin, 1.0, 0.0), direction);
         const float3 directRadiance = volumeHitDirectRadiance(hit, seed, salt);
-        q2RadianceCachePut(hit.position, hit.normalGeom, hit.cluster, directRadiance);
         radiance = volumeHitMultiBounceRadiance(hit, directRadiance);
+        q2RadianceCachePut(hit.position, hit.normalGeom, hit.cluster, radiance);
     }
 
     q2LightVolumeAccumulate(direction, radiance, sh);
@@ -285,7 +270,11 @@ void q2FinalizeAndStoreVolumeProbe(
     const uint validRays = accum.frontHits + accum.skyMisses;
     if (validRays == 0u || accum.backHits * 10u > rayCount)
     {
-        q2StoreLightVolumeProbeEma(inv.probeIndex, sh, 0.0, 0.0, 0.0, inv.cellTag, blendAlpha);
+        const float rejectDecay = (validRays == 0u || accum.backHits * 2u >= rayCount)
+            ? max(blendAlpha, 0.5)
+            : blendAlpha;
+        q2StoreLightVolumeProbeEma(
+            inv.probeIndex, inv.stageIndex, sh, 0.0, 0.0, 0.0, inv.cellTag, rejectDecay);
         return;
     }
 
@@ -293,7 +282,8 @@ void q2FinalizeAndStoreVolumeProbe(
     const float validity = saturate(1.0 - float(accum.backHits) / float(max(rayCount, 1u)));
     const float meanDist = accum.distSum / float(validRays);
     const float meanDistSq = accum.distSqSum / float(validRays);
-    q2StoreLightVolumeProbeEma(inv.probeIndex, sh, validity, meanDist, meanDistSq, inv.cellTag, blendAlpha);
+    q2StoreLightVolumeProbeEma(
+        inv.probeIndex, inv.stageIndex, sh, validity, meanDist, meanDistSq, inv.cellTag, blendAlpha);
 }
 
 #endif

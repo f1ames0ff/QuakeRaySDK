@@ -213,7 +213,13 @@ ShHitInfo getHitInfoBounce(
 
     if( ( tr.geometryInstanceFlags & GEOM_INST_FLAG_EXACT_NORMALS ) == 0 )
     {
-        h.normalGeom = normalize( mul(tr.normals, baryCoords) );
+        h.normalGeom = safeNormalize( mul(tr.normals, baryCoords) );
+    #if defined(HITINFO_INL_INDIR)
+        if( dot( h.normalGeom, h.hitPosition - rayOrigin ) > 0 )
+        {
+            h.normalGeom *= -1;
+        }
+    #endif
     }
     else
     {
@@ -604,7 +610,8 @@ void getPayloadWorldPosAndNormalWithFacingCluster(
 
     const bool isDoubleSidedCutout =
         (inst.flags & (GEOM_INST_FLAG_ALPHA_TRANSMISSION | GEOM_INST_FLAG_GLASS_CUTOUT)) != 0u;
-    outIsBackface = !isDoubleSidedCutout && (dot(faceNormal, outPos - rayOrigin) > 0.0);
+    const bool faceAwayFromRay = dot(faceNormal, outPos - rayOrigin) > 0.0;
+    outIsBackface = !isDoubleSidedCutout && faceAwayFromRay;
 
     if ((inst.flags & GEOM_INST_FLAG_EXACT_NORMALS) == 0u)
     {
@@ -626,7 +633,7 @@ void getPayloadWorldPosAndNormalWithFacingCluster(
     }
     else
     {
-        outNormalGeom = outIsBackface ? -faceNormal : faceNormal;
+        outNormalGeom = faceAwayFromRay ? -faceNormal : faceNormal;
     }
 }
 

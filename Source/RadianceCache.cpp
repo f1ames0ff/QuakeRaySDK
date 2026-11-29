@@ -27,13 +27,98 @@ namespace qray
 namespace
 {
 
-uint32_t SelectPutSlot(const std::vector<RadianceCacheEntry> &entries, const RadianceCache::Lookup &lookup,
-                       uint32_t frame, uint32_t effectiveMaxAge)
+bool IsEntryExpired(uint32_t entryFrame, uint32_t frame, uint32_t effectiveMaxAge)
 {
-    uint32_t freeSlot = lookup.index;
-    bool     foundFree = false;
-    uint32_t oldestSlot = lookup.index;
+    if (entryFrame == 0u)
+    {
+        return true;
+    }
+    const uint32_t storedFrame = entryFrame - 1u;
+    return frame < storedFrame || frame - storedFrame > effectiveMaxAge;
+}
+
+float ComputeLuminance(const float rgb[3])
+{
+    return 0.2125f * rgb[0] + 0.7154f * rgb[1] + 0.0721f * rgb[2];
+}
+
+bool TryClaimSlot(std::vector<uint32_t> &activeFrames, uint32_t slot, uint32_t frameTag)
+{
+    if (activeFrames[slot] == frameTag)
+    {
+        return false;
+    }
+    activeFrames[slot] = frameTag;
+    return true;
+}
+
+bool ClaimFromFreeMask(std::vector<uint32_t> &activeFrames, uint32_t baseIndex, uint32_t frameTag,
+                       uint32_t freeMask, uint32_t &outSlot)
+{
+    for (uint32_t step = 0u; step < RadianceCache::kProbeSteps; step++)
+    {
+        if ((freeMask & (1u << step)) == 0u)
+        {
+            continue;
+        }
+        const uint32_t slot = (baseIndex + step) & (RadianceCache::kEntryCount - 1u);
+        if (TryClaimSlot(activeFrames, slot, frameTag))
+        {
+            outSlot = slot;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t FindOldestStep(const std::vector<RadianceCacheEntry> &entries, uint32_t baseIndex, uint32_t triedMask)
+{
+    uint32_t oldestStep = RadianceCache::kProbeSteps;
     uint32_t oldestFrame = std::numeric_limits<uint32_t>::max();
+    for (uint32_t step = 0u; step < RadianceCache::kProbeSteps; step++)
+    {
+        if ((triedMask & (1u << step)) != 0u)
+        {
+            continue;
+        }
+        const uint32_t slot = (baseIndex + step) & (RadianceCache::kEntryCount - 1u);
+        if (entries[slot].frame < oldestFrame)
+        {
+            oldestFrame = entries[slot].frame;
+            oldestStep = step;
+        }
+    }
+    return oldestStep;
+}
+
+bool ClaimOldestUnclaimed(const std::vector<RadianceCacheEntry> &entries, std::vector<uint32_t> &activeFrames,
+                          uint32_t baseIndex, uint32_t frameTag, uint32_t freeMask, uint32_t &outSlot)
+{
+    uint32_t triedMask = freeMask;
+    for (uint32_t attempt = 0u; attempt < RadianceCache::kProbeSteps; attempt++)
+    {
+        const uint32_t oldestStep = FindOldestStep(entries, baseIndex, triedMask);
+        if (oldestStep >= RadianceCache::kProbeSteps)
+        {
+            return false;
+        }
+        triedMask |= (1u << oldestStep);
+        const uint32_t slot = (baseIndex + oldestStep) & (RadianceCache::kEntryCount - 1u);
+        if (TryClaimSlot(activeFrames, slot, frameTag))
+        {
+            outSlot = slot;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SelectAndClaimPutSlot(const std::vector<RadianceCacheEntry> &entries, std::vector<uint32_t> &activeFrames,
+                           const RadianceCache::Lookup &lookup, uint32_t frame, uint32_t effectiveMaxAge,
+                           uint32_t &outSlot)
+{
+    const uint32_t frameTag = frame + 1u;
+    uint32_t freeMask = 0u;
 
     for (uint32_t step = 0u; step < RadianceCache::kProbeSteps; step++)
     {
@@ -42,27 +127,64 @@ uint32_t SelectPutSlot(const std::vector<RadianceCacheEntry> &entries, const Rad
 
         if (candidate.frame != 0u && candidate.key == lookup.key && candidate.pad[1] == lookup.key2)
         {
-            return slot;
+            if (!TryClaimSlot(activeFrames, slot, frameTag))
+            {
+                return false;
+            }
+            outSlot = slot;
+            return true;
         }
 
-        const bool empty = (candidate.frame == 0u);
-        const uint32_t storedFrame = candidate.frame - 1u;
-        const bool expired = !empty && (frame < storedFrame || frame - storedFrame > effectiveMaxAge);
-
-        if ((empty || expired) && !foundFree)
+        if (candidate.frame == 0u || IsEntryExpired(candidate.frame, frame, effectiveMaxAge))
         {
-            freeSlot = slot;
-            foundFree = true;
-        }
-
-        if (!empty && candidate.frame < oldestFrame)
-        {
-            oldestFrame = candidate.frame;
-            oldestSlot = slot;
+            freeMask |= (1u << step);
         }
     }
 
-    return foundFree ? freeSlot : oldestSlot;
+    if (ClaimFromFreeMask(activeFrames, lookup.index, frameTag, freeMask, outSlot))
+    {
+        return true;
+    }
+
+    return ClaimOldestUnclaimed(entries, activeFrames, lookup.index, frameTag, freeMask, outSlot);
+}
+
+void BlendCachedRadiance(const RadianceCacheEntry &previous, const float cleanRad[3],
+                         float outValue[3], uint32_t &outSamples)
+{
+    uint32_t samples = std::min<uint32_t>(previous.pad[0] + 1u, RadianceCache::kMaxSamples);
+    float clampedSample[3] = { cleanRad[0], cleanRad[1], cleanRad[2] };
+    float blend = 1.0f / float(samples);
+
+    if (previous.pad[0] >= 2u)
+    {
+        const float prevLum = ComputeLuminance(previous.radiance);
+        const float sampleLum = ComputeLuminance(cleanRad);
+        const float maxAllowed = std::max(prevLum, 0.5f) * 6.0f;
+        if (sampleLum > maxAllowed)
+        {
+            const float scale = maxAllowed / sampleLum;
+            clampedSample[0] *= scale;
+            clampedSample[1] *= scale;
+            clampedSample[2] *= scale;
+        }
+        if (prevLum > 0.05f && sampleLum < prevLum * 0.5f)
+        {
+            samples = std::max(previous.pad[0] / 2u, 2u);
+            blend = std::max(1.0f / float(samples), 0.25f);
+        }
+        else if (sampleLum > std::max(prevLum * 2.5f, prevLum + 0.25f))
+        {
+            samples = std::max(previous.pad[0] / 2u, 2u);
+            blend = 1.0f / float(samples);
+        }
+    }
+
+    outSamples = samples;
+    for (int i = 0; i < 3; i++)
+    {
+        outValue[i] = previous.radiance[i] + (clampedSample[i] - previous.radiance[i]) * blend;
+    }
 }
 
 } // namespace
@@ -190,53 +312,45 @@ bool RadianceCache::Get(const Lookup &lookup, uint32_t frame, uint32_t maxAge, f
 
 void RadianceCache::Put(const Lookup &lookup, uint32_t frame, const float radiance[3], uint32_t maxAge)
 {
-    stats.puts++;
-
-    const uint32_t effectiveMaxAge = std::min(maxAge, kMaxAgeFrames);
-    const uint32_t chosenSlot = SelectPutSlot(entries, lookup, frame, effectiveMaxAge);
-    const uint32_t frameTag = frame + 1u;
-
-    if (activeFrames[chosenSlot] != frameTag)
+    if (!std::isfinite(radiance[0]) || !std::isfinite(radiance[1]) || !std::isfinite(radiance[2]))
     {
-        activeFrames[chosenSlot] = frameTag;
-        stats.activeCells++;
+        return;
     }
 
-    RadianceCacheEntry &entry = entries[chosenSlot];
+    stats.puts++;
 
-    uint32_t samples = 1u;
-    float    value[3] = { radiance[0], radiance[1], radiance[2] };
+    const float cleanRad[3] = {
+        std::clamp(radiance[0], 0.0f, 28.0f),
+        std::clamp(radiance[1], 0.0f, 28.0f),
+        std::clamp(radiance[2], 0.0f, 28.0f),
+    };
 
-    if (entry.key == lookup.key && entry.pad[1] == lookup.key2 && entry.frame != 0u && entry.pad[0] > 0u)
+    const uint32_t effectiveMaxAge = std::min(maxAge, kMaxAgeFrames);
+    uint32_t chosenSlot = lookup.index;
+    if (!SelectAndClaimPutSlot(entries, activeFrames, lookup, frame, effectiveMaxAge, chosenSlot))
     {
-        const uint32_t storedFrame = entry.frame - 1u;
-        if (frame >= storedFrame && frame - storedFrame <= effectiveMaxAge)
-        {
-            samples = std::min<uint32_t>(entry.pad[0] + 1u, kMaxSamples);
-            float blend = 1.0f / float(samples);
-            if (entry.pad[0] >= 2u)
-            {
-                const float prevLum =
-                    0.2126f * entry.radiance[0] + 0.7152f * entry.radiance[1] + 0.0722f * entry.radiance[2];
-                const float sampleLum =
-                    0.2126f * radiance[0] + 0.7152f * radiance[1] + 0.0722f * radiance[2];
-                if (prevLum > 0.05f && sampleLum < prevLum * 0.5f)
-                {
-                    blend = std::max(blend, 0.25f);
-                }
-            }
-            for (int i = 0; i < 3; i++)
-            {
-                value[i] = entry.radiance[i] + (radiance[i] - entry.radiance[i]) * blend;
-            }
-        }
+        return;
+    }
+
+    stats.activeCells++;
+
+    RadianceCacheEntry &entry = entries[chosenSlot];
+    uint32_t samples = 1u;
+    float    value[3] = { cleanRad[0], cleanRad[1], cleanRad[2] };
+
+    if (entry.key == lookup.key && entry.pad[1] == lookup.key2 &&
+        entry.frame != 0u && entry.pad[0] > 0u &&
+        !IsEntryExpired(entry.frame, frame, effectiveMaxAge))
+    {
+        BlendCachedRadiance(entry, cleanRad, value, samples);
     }
 
     entry.radiance[0] = value[0];
     entry.radiance[1] = value[1];
     entry.radiance[2] = value[2];
+    entry.radiance[3] = 0.0f;
     entry.key = lookup.key;
-    entry.frame = frameTag;
+    entry.frame = frame + 1u;
     entry.pad[0] = samples;
     entry.pad[1] = lookup.key2;
 }

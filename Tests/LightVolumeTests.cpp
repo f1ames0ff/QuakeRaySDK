@@ -490,7 +490,8 @@ void TestShDirectionalLobe()
 
     CHECK(upIrradiance[0] > downIrradiance[0], "the lobe must favour its own direction");
     CHECK(upIrradiance[0] > 0.0f, "the lobe must be positive along its direction");
-    CHECK(downIrradiance[0] < 0.0f, "the opposite direction must not be brighter than zero");
+    CHECK(NearlyEqual(downIrradiance[0], 0.0f) && downIrradiance[0] >= 0.0f,
+          "negative opposite-hemisphere SH ringing must be clamped to zero");
 }
 
 void TestShZeroSamples()
@@ -593,6 +594,56 @@ void TestProbeAccess()
           "a probe past the storage must be rejected");
 }
 
+void TestLocalBoundaryEpsilonAndNonNegativeSample()
+{
+    qray::LightVolume volume;
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    const float localOrigin[3] = { 2.0f, 0.0f, 0.0f };
+    volume.SetCameraOrigin(origin);
+    volume.SetLocalVolume(0, localOrigin, 4.0f, true);
+
+    const float insideEps[3] = { 4.00005f, 0.0f, 0.0f };
+    const float outsideEps[3] = { 4.0002f, 0.0f, 0.0f };
+    CHECK(volume.FindLocalVolume(insideEps) == 0,
+          "local volume boundary must include points within +1e-4 epsilon");
+    CHECK(volume.FindLocalVolume(outsideEps) == -1,
+          "local volume boundary must reject points beyond +1e-4 epsilon");
+
+    float sh[4][3] = {};
+    const float direction[3] = { 0.0f, 0.0f, 1.0f };
+    const float radiance[3] = { 2.0f, 2.0f, 2.0f };
+    qray::LightVolume::AccumulateRadiance(direction, radiance, sh);
+    qray::LightVolume::NormalizeSh(sh, 1u);
+
+    for (uint32_t z = 0; z < qray::LightVolume::kLocalDim; z++)
+    {
+        for (uint32_t y = 0; y < qray::LightVolume::kLocalDim; y++)
+        {
+            for (uint32_t x = 0; x < qray::LightVolume::kLocalDim; x++)
+            {
+                const int32_t cell[3] = { int32_t(x), int32_t(y), int32_t(z) };
+                qray::LightVolumeProbe &probe = volume.Probe(volume.GetLocalProbeIndex(0, x, y, z));
+                for (uint32_t b = 0; b < 4; b++)
+                {
+                    for (uint32_t c = 0; c < 3; c++)
+                    {
+                        probe.sh[b][c] = sh[b][c];
+                    }
+                }
+                qray::LightVolume::SetProbeMeta(
+                    probe, 1.0f, 0.0f, 0.0f,
+                    qray::LightVolume::PackCellTag(qray::LightVolume::kCascades, cell));
+            }
+        }
+    }
+
+    const float down[3] = { 0.0f, 0.0f, -1.0f };
+    float rgb[3] = { -1.0f, -1.0f, -1.0f };
+    CHECK(volume.SampleIrradiance(localOrigin, down, rgb), "local sample must resolve");
+    CHECK(rgb[0] >= 0.0f && rgb[1] >= 0.0f && rgb[2] >= 0.0f,
+          "sampled irradiance must never be negative");
+}
+
 } // namespace
 
 int main()
@@ -617,6 +668,7 @@ int main()
     TestCascadeFallbackCap();
     TestTinyWeightSumRejection();
     TestProbeAccess();
+    TestLocalBoundaryEpsilonAndNonNegativeSample();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
