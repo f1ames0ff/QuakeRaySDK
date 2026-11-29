@@ -3160,7 +3160,7 @@ void ClusterLightLists::UpdateLightGrid()
     for (int axis = 0; axis < 3; axis++)
     {
         const double value = std::isfinite(gridViewOrigin[axis]) ? double(gridViewOrigin[axis]) : 0.0;
-        snapOrigin[axis] = float(std::floor(value / double(LightGrid::kSnap)) * double(LightGrid::kSnap));
+        snapOrigin[axis] = float(std::floor(value / double(LightGrid::kSnap) + 0.5) * double(LightGrid::kSnap));
     }
 
     for (uint32_t cascade = 0; cascade < LightGrid::kCascades; cascade++)

@@ -46,9 +46,9 @@ int q2GetLightGridCell(const float3 p)
 
         const float3 local = (p - origin) / cell;
 
-        if (local.x < 0.0 || local.y < 0.0 || local.z < 0.0 ||
-            local.x >= float(Q2_LIGHT_GRID_DIM) || local.y >= float(Q2_LIGHT_GRID_DIM) ||
-            local.z >= float(Q2_LIGHT_GRID_DIM))
+        if (!(local.x >= 0.0 && local.y >= 0.0 && local.z >= 0.0 &&
+              local.x < float(Q2_LIGHT_GRID_DIM) && local.y < float(Q2_LIGHT_GRID_DIM) &&
+              local.z < float(Q2_LIGHT_GRID_DIM)))
         {
             continue;
         }
@@ -113,6 +113,24 @@ bool q2TryReadLightGridTail(const uint cell, out uint outLightIndex, out float o
     outBeta = beta;
     outTailInvProb = tail.tailInvProb;
     return true;
+}
+
+bool q2IsLightGridCellPopulated(const int gridCell)
+{
+    if (gridCell < 0 || gridCell >= int(Q2_LIGHT_GRID_CELLS))
+    {
+        return false;
+    }
+
+    if (q2GetLightGridCount(gridCell) > 0u)
+    {
+        return true;
+    }
+
+    uint  tailLight;
+    float tailBeta;
+    float tailInvProb;
+    return q2TryReadLightGridTail(uint(gridCell), tailLight, tailBeta, tailInvProb);
 }
 
 #endif

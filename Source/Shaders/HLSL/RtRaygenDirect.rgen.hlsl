@@ -107,30 +107,40 @@ void main()
         uint lightSlot = 0u;
         float lightPdf = 0.0;
         bool sampledFromGrid = false;
+        bool gradientStoreEmpty = false;
         ShRestirReservoir chosenReservoir = (ShRestirReservoir)0;
         chosenReservoir.lightIndex = uint(LIGHT_INDEX_NONE);
-
-        uint        cachedLightIndex = uint(LIGHT_INDEX_NONE);
-        LightSample cachedLight = (LightSample)0;
-        float       cachedMemberPdf = 1.0;
-        float3      cachedVis = (float3)0.0;
-        bool        cachedTraced = false;
 
         if (useRestir)
         {
             float reservoirWeight = 0.0;
             if (isGradient)
             {
-                q2ReplayGradientRestir(pix, chosenReservoir, reservoirWeight);
+                const uint replayStatus = q2ReplayGradientRestir(
+                    pix, gridCell, surf, phongExp, phongScale, phongWeight,
+                    chosenReservoir, reservoirWeight);
+
+                if (replayStatus == Q2_RESTIR_REPLAY_FALLBACK)
+                {
+                    const int2 regularPix = getRegularPixFromCheckerboardPix(pix);
+                    q2SampleRestirLights(seed, pix, regularPix, surf, cluster, gridCell,
+                                         phongExp, phongScale, phongWeight,
+                                         chosenReservoir, reservoirWeight);
+                    gradientStoreEmpty = true;
+                }
+                else if ((surf.instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u)
+                {
+                    // Dynamic surface position/normal is restored to frame t in CmQ2GradientImg;
+                    // do not store a frame t-1 dynamic reservoir into frame t's slot.
+                    gradientStoreEmpty = true;
+                }
             }
             else
             {
                 const int2 regularPix = getRegularPixFromCheckerboardPix(pix);
                 q2SampleRestirLights(seed, pix, regularPix, surf, cluster, gridCell,
                                      phongExp, phongScale, phongWeight,
-                                     chosenReservoir, reservoirWeight,
-                                     cachedLightIndex, cachedLight, cachedMemberPdf,
-                                     cachedVis, cachedTraced);
+                                     chosenReservoir, reservoirWeight);
             }
 
             if (chosenReservoir.lightIndex != uint(LIGHT_INDEX_NONE) && reservoirWeight > 0.0)
@@ -148,16 +158,18 @@ void main()
                 rnd24(seed, saltBase + 1u),
                 rnd24(seed, saltBase + 2u));
 
-            if (gridCell >= 0)
+            // Fall back to cluster lists ONLY when outside the grid or the cell is genuinely
+            // empty; never fall back when a populated grid cell's stratum yields zero mass.
+            const bool useGridCell = q2IsLightGridCellPopulated(gridCell);
+            if (useGridCell)
             {
                 float lightMass = 0.0;
                 q2SampleGridLights(gridCell, surf.position, surf.normal, surf.toViewerDir,
                                    phongExp, phongScale, phongWeight, rng,
                                    lightIndex, lightSlot, lightPdf, lightMass);
-                sampledFromGrid = lightIndex != LIGHT_INDEX_NONE;
+                sampledFromGrid = true;
             }
-
-            if (!sampledFromGrid)
+            else
             {
                 q2SampleClusterLights(cluster, surf.position, surf.normal, surf.toViewerDir,
                                       phongExp, phongScale, phongWeight, isGradient, rng,
@@ -167,45 +179,27 @@ void main()
 
         if (lightIndex != LIGHT_INDEX_NONE && lightPdf > 0.0)
         {
-            LightSample light;
             float memberPdf = 1.0;
-            const bool reusePretraced = useRestir && !isGradient && (lightIndex == cachedLightIndex);
-            if (reusePretraced)
-            {
-                light = cachedLight;
-                memberPdf = cachedMemberPdf;
-            }
-            else
-            {
-                const float2 pointRnd = rnd16_2(seed, (uint)Q2_RNG_LIGHT_POINT + (uint)s * 2u);
-                const float2 memberRnd = float2(
-                    rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u),
-                    rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u + 1u));
-                light = sampleLightNee(lightSources[lightIndex], surf.position, pointRnd, memberRnd, memberPdf);
-                q2ApplyDirectLightSolidAngleCap(lightIndex, light);
-            }
+            const float2 pointRnd = rnd16_2(seed, (uint)Q2_RNG_LIGHT_POINT + (uint)s * 2u);
+            const float2 memberRnd = float2(
+                rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u),
+                rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u + 1u));
+            LightSample light = sampleLightNee(lightSources[lightIndex], surf.position, pointRnd, memberRnd, memberPdf);
+            q2ApplyDirectLightSolidAngleCap(lightIndex, light);
 
             if (getLuminance(light.color) > 0.0)
             {
                 bool lightTraced = false;
-                float3 vis = (float3)0.0;
-                if (reusePretraced)
-                {
-                    lightTraced = cachedTraced;
-                    vis = cachedVis;
-                }
-                else
-                {
-                    vis = traceLightVisibility(surf, light, lightIndex, lightTraced);
+                const float3 vis = traceLightVisibility(surf, light, lightIndex, lightTraced);
 
-                    if (lightTraced)
-                    {
-                        rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
-                    }
+                if (lightTraced)
+                {
+                    rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
                 }
 
                 if (useRestir && (!lightTraced || !(getLuminance(vis) > 0.0)))
                 {
+                    chosenReservoir.lightIndex = uint(LIGHT_INDEX_NONE);
                     chosenReservoir.weightSum = 0.0;
                     chosenReservoir.selectedTarget = 0.0;
                 }
@@ -234,6 +228,7 @@ void main()
             }
             else if (useRestir)
             {
+                chosenReservoir.lightIndex = uint(LIGHT_INDEX_NONE);
                 chosenReservoir.weightSum = 0.0;
                 chosenReservoir.selectedTarget = 0.0;
             }
@@ -241,11 +236,18 @@ void main()
 
         if (useRestir)
         {
-            if (isGradient)
+            if (gradientStoreEmpty)
             {
-                q2RestirClampSamples(chosenReservoir, 16u);
+                q2RestirStoreEmpty(pix);
             }
-            q2RestirStore(pix, chosenReservoir);
+            else
+            {
+                if (isGradient)
+                {
+                    q2RestirClampSamples(chosenReservoir, 16u);
+                }
+                q2RestirStore(pix, chosenReservoir);
+            }
         }
     }
     directDiffuse  *= (1.0 / (float)numNeeSamples);
@@ -284,7 +286,10 @@ void main()
         }
     }
 
-    imageStoreUnfilteredDirect(pix, directDiffuse);
+    const float3 safeDirectDiffuse = all(isfinite(directDiffuse))
+        ? min(max(directDiffuse, (float3)0.0), (float3)32768.0)
+        : (float3)0.0;
+    imageStoreUnfilteredDirect(pix, safeDirectDiffuse);
     const float3 demodDirectSpec = demodulateSpecular(directSpecular, surf.specularColor);
     const float3 safeDirectSpec = (globalUniform.antiFireflyEnabled != 0u)
         ? q2RegularizeDemodulatedSpecular(demodDirectSpec, surf.roughness)

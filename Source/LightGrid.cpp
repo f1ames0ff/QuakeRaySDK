@@ -68,7 +68,7 @@ void ComputeSnapOrigin(const float viewOrigin[3], float outSnap[3])
     for (int axis = 0; axis < 3; axis++)
     {
         const double value = std::isfinite(viewOrigin[axis]) ? double(viewOrigin[axis]) : 0.0;
-        outSnap[axis] = float(std::floor(value / double(LightGrid::kSnap)) * double(LightGrid::kSnap));
+        outSnap[axis] = float(std::floor(value / double(LightGrid::kSnap) + 0.5) * double(LightGrid::kSnap));
     }
 }
 
@@ -93,7 +93,7 @@ SourceBox ComputeSourceBox(const LightGridSource &source, const float origin[3],
 
     box.influence2 = influence * influence;
     box.scale = std::max(cellScale, std::max(LightGrid::kMinDistanceScaleSq, double(radius) * double(radius)));
-    box.power = std::isfinite(source.power) && source.power > 0.0f ? double(source.power) : 0.0;
+    box.power = (std::isfinite(source.power) && source.power > 0.0f) ? double(source.power) : 1.0;
     box.inside = true;
 
     for (int axis = 0; axis < 3; axis++)
@@ -433,6 +433,28 @@ void LightGrid::GetCellTail(uint32_t cell, QrLightGridTailEntry *pEntries, float
     pEntries[0].prob = tail.weightSum > 0.0f ? (tail.selectedMass / tail.weightSum) : 1.0f;
     pEntries[0].marginal = tail.weightSum;
     pEntries[0].alias = 0u;
+}
+
+uint32_t ComputeLightGridFrameSeed(uint64_t contentHash, uint32_t frameId)
+{
+    uint32_t seed = static_cast<uint32_t>(contentHash ^ (contentHash >> 32u));
+    seed ^= frameId * 0x9e3779b9u;
+    seed ^= seed >> 16u;
+    seed *= 0x7feb352du;
+    seed ^= seed >> 15u;
+    seed *= 0x846ca68bu;
+    seed ^= seed >> 16u;
+    return seed;
+}
+
+bool LightGridNeedsSourcesCopy(bool deviceHashValid, uint64_t deviceHash, uint64_t contentHash)
+{
+    return !deviceHashValid || deviceHash != contentHash;
+}
+
+bool LightGridNeedsHeaderCopy(bool sourcesCopyNeeded, bool deviceSeedValid, uint32_t deviceSeed, uint32_t gridSeed)
+{
+    return sourcesCopyNeeded || !deviceSeedValid || deviceSeed != gridSeed;
 }
 
 }

@@ -107,13 +107,18 @@ void TestTemporalMerge()
     const qray::RestirReservoir history = MakeReservoir(7u, 3u, 70.0f, 5.0f);
     qray::RestirReservoir       current = MakeReservoir(1u, 3u, 70.0f, 5.0f);
 
-    qray::RestirMerge(current, history, 6.0f, 0.0f);
+    qray::RestirMerge(current, history, 6.0f, 5.0f, 0.0f);
+
+    const float expectedWDest = 6.0f * (5.0f / (3.0f * 5.0f + 3.0f * 5.0f)) * 70.0f;
+    const float expectedWSrc = 6.0f * (6.0f / (3.0f * 5.0f + 3.0f * 6.0f)) * 70.0f;
+    const float expectedSum = expectedWDest + expectedWSrc;
 
     CHECK(current.lightIndex == 7u, "a zero draw must take the merged history sample");
     CHECK(current.sampleCount == 6u, "the merged history must add its source-sample count");
-    CHECK(NearlyEqual(current.weightSum, 154.0f), "the merged weight sum must use the target ratio");
+    CHECK(NearlyEqual(current.weightSum, expectedSum),
+          "the merged weight sum must use Wyman 2023 Pairwise MIS");
     CHECK(NearlyEqual(current.selectedTarget, 6.0f), "the selected target must be evaluated at the new pixel");
-    CHECK(NearlyEqual(qray::RestirWeight(current), 154.0f / (6.0f * 6.0f)),
+    CHECK(NearlyEqual(qray::RestirWeight(current), expectedSum / (6.0f * 6.0f)),
           "the merged weight must use the combined sample count");
 }
 
@@ -122,11 +127,12 @@ void TestTemporalMergeKeepsCurrentOnHighDraw()
     const qray::RestirReservoir history = MakeReservoir(7u, 3u, 30.0f, 5.0f);
     qray::RestirReservoir       current = MakeReservoir(1u, 2u, 100.0f, 4.0f);
 
-    qray::RestirMerge(current, history, 5.0f, 0.99f);
+    qray::RestirMerge(current, history, 5.0f, 4.0f, 0.99f);
 
     CHECK(current.lightIndex == 1u, "a high draw must keep the current representative");
     CHECK(current.sampleCount == 5u, "a rejected representative still contributes its samples");
-    CHECK(NearlyEqual(current.weightSum, 130.0f), "a rejected representative still contributes its weight");
+    CHECK(NearlyEqual(current.weightSum, 130.0f),
+          "matching targets must preserve exact balance-heuristic weight sum");
     CHECK(NearlyEqual(current.selectedTarget, 4.0f), "a rejected representative must not change the target");
 }
 
@@ -138,11 +144,12 @@ void TestMergeRejectsUnusableSources()
     const qray::RestirReservoir nanWeight = MakeReservoir(7u, 2u, std::numeric_limits<float>::quiet_NaN(), 5.0f);
     const qray::RestirReservoir tooMany = MakeReservoir(7u, qray::kRestirMaxSamples + 1u, 30.0f, 5.0f);
 
-    qray::RestirMerge(current, zeroCount, 5.0f, 0.0f);
-    qray::RestirMerge(current, zeroTarget, 5.0f, 0.0f);
-    qray::RestirMerge(current, nanWeight, 5.0f, 0.0f);
-    qray::RestirMerge(current, tooMany, 5.0f, 0.0f);
-    qray::RestirMerge(current, MakeReservoir(7u, 2u, 30.0f, 5.0f), std::numeric_limits<float>::quiet_NaN(), 0.0f);
+    qray::RestirMerge(current, zeroCount, 5.0f, 4.0f, 0.0f);
+    qray::RestirMerge(current, zeroTarget, 5.0f, 4.0f, 0.0f);
+    qray::RestirMerge(current, nanWeight, 5.0f, 4.0f, 0.0f);
+    qray::RestirMerge(current, tooMany, 5.0f, 4.0f, 0.0f);
+    qray::RestirMerge(current, MakeReservoir(7u, 2u, 30.0f, 5.0f), std::numeric_limits<float>::quiet_NaN(), 4.0f, 0.0f);
+    qray::RestirMerge(current, MakeReservoir(7u, 2u, 30.0f, 5.0f), 5.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f);
 
     CHECK(current.sampleCount == 2u, "invalid merges must not add samples");
     CHECK(NearlyEqual(current.weightSum, 100.0f), "invalid merges must not add weight");
@@ -178,7 +185,7 @@ void TestRepeatedMergeAccumulates()
 
     for (int i = 0; i < 7; i++)
     {
-        qray::RestirMerge(current, same, 1.0f, 0.99f);
+        qray::RestirMerge(current, same, 1.0f, 1.0f, 0.99f);
     }
 
     CHECK(current.sampleCount == 8u, "each merge must add one source sample");
@@ -221,12 +228,101 @@ void TestConsistentTargetMergePreservesEstimator()
     qray::RestirReservoir current;
     qray::RestirAddSample(current, 5u, unifiedTarget / currentPdf, unifiedTarget, 0.0f);
 
-    qray::RestirMerge(current, history, unifiedTarget, 0.0f);
+    qray::RestirMerge(current, history, unifiedTarget, unifiedTarget, 0.0f);
 
     const float expectedCombinedWeight = 0.5f * ((1.0f / historyPdf) + (1.0f / currentPdf));
     CHECK(current.sampleCount == 2u, "consistent merge must combine source sample counts");
     CHECK(NearlyEqual(qray::RestirWeight(current), expectedCombinedWeight),
           "consistent target evaluation across history and current must preserve the mean 1/pdf weight");
+}
+
+void TestOccludedAndZeroTargetNeighborsAccountForM()
+{
+    const qray::RestirReservoir occluded = MakeReservoir(qray::kRestirLightIndexNone, 4u, 0.0f, 0.0f);
+    CHECK(!qray::RestirIsUsable(occluded), "an occluded reservoir must not be usable as a lit sample");
+    CHECK(qray::RestirIsValidZero(occluded) && qray::RestirHasValidHistory(occluded),
+          "a valid-zero occluded reservoir must be recognized as valid history");
+
+    // Same-domain occluded neighbor halves canonical W when M matches (no shadow-edge inflation).
+    qray::RestirReservoir lit = MakeReservoir(2u, 4u, 80.0f, 10.0f); // W = 2.0
+    qray::RestirMerge(lit, occluded, 0.0f, 10.0f, 0.5f);
+    CHECK(lit.sampleCount == 8u, "occluded neighbor must add its M to sampleCount");
+    CHECK(NearlyEqual(qray::RestirWeight(lit), 1.0f),
+          "same-domain occluded neighbor must dilute canonical W by M_c / (M_c + M_s)");
+
+    // Occluded neighbor that cannot see canonical's light (canonicalTargetAtSource == 0) preserves W.
+    qray::RestirReservoir protectedCanonical = MakeReservoir(2u, 4u, 80.0f, 10.0f); // W = 2.0
+    qray::RestirMerge(protectedCanonical, occluded, 0.0f, 0.0f, 0.5f);
+    CHECK(protectedCanonical.sampleCount == 8u, "disjoint-domain neighbor still adds M");
+    CHECK(NearlyEqual(qray::RestirWeight(protectedCanonical), 2.0f),
+          "Pairwise MIS must preserve canonical W when neighbor cannot sample canonical's light");
+
+    // Zero-target lit neighbor (targetAtNewPixel == 0) still contributes its M.
+    const qray::RestirReservoir backfacing = MakeReservoir(9u, 4u, 40.0f, 5.0f);
+    qray::RestirReservoir receiver = MakeReservoir(2u, 4u, 80.0f, 10.0f); // W = 2.0
+    qray::RestirMerge(receiver, backfacing, 0.0f, 10.0f, 0.0f);
+    CHECK(receiver.sampleCount == 8u, "zero-target neighbor must add its M to sampleCount");
+    CHECK(receiver.lightIndex == 2u, "zero-target neighbor must never replace the representative");
+    CHECK(NearlyEqual(qray::RestirWeight(receiver), 1.0f),
+          "zero-target neighbor covering canonical's light must account for M in W");
+}
+
+void TestPairwiseMisUnbiasedAcrossMismatchedDomains()
+{
+    // Two lights with mismatched targets between destination q and neighbor n.
+    // Analytical expectation E[W_out * p_q(y_out)] must equal p_q(0) + p_q(1) = 5.0.
+    const float pDest[2] = { 4.0f, 1.0f };
+    const float pNbr[2] = { 1.0f, 9.0f };
+    const float pdf = 0.5f;
+
+    float expectedIntegral = 0.0f;
+    for (uint32_t d = 0u; d < 2u; d++)
+    {
+        for (uint32_t n = 0u; n < 2u; n++)
+        {
+            qray::RestirReservoir dest;
+            qray::RestirAddSample(dest, d, pDest[d] / pdf, pDest[d], 0.0f);
+            qray::RestirReservoir nbr;
+            qray::RestirAddSample(nbr, n, pNbr[n] / pdf, pNbr[n], 0.0f);
+
+            // Evaluate exact expectation over the merge draw u: W_out * p_q(y_out) == weightSum / M.
+            qray::RestirMerge(dest, nbr, pDest[n], pNbr[d], 0.0f);
+            const float estimate = dest.weightSum / float(dest.sampleCount);
+            expectedIntegral += 0.25f * estimate;
+        }
+    }
+
+    CHECK(NearlyEqual(expectedIntegral, pDest[0] + pDest[1], 1e-4f),
+          "Wyman 2023 Pairwise MIS must be exactly unbiased across mismatched target domains (got %.5f)",
+          expectedIntegral);
+}
+
+void TestDenseCellHighWeightAnd64Candidates()
+{
+    // 256 equal lights: unbiased W == 256.0 (exceeds legacy 64.0 clamp).
+    qray::RestirReservoir dense;
+    const float pdf = 1.0f / 256.0f;
+    const float target = 3.0f;
+    for (uint32_t j = 0u; j < 64u; j++)
+    {
+        qray::RestirAddSample(dense, j + 1u, target / pdf, target, 0.0f);
+    }
+
+    CHECK(dense.sampleCount == 64u, "64 initial candidates must be tracked without truncation");
+    CHECK(NearlyEqual(qray::RestirWeight(dense), 256.0f),
+          "dense cell with 256 equal lights must preserve W == 256.0");
+
+    // 64 initial + 16 temporal + 4 spatial + 4 spatial = 88 <= kRestirMaxSamples.
+    const qray::RestirReservoir temporal = MakeReservoir(1u, 16u, 16.0f * target * 256.0f, target);
+    const qray::RestirReservoir spatial = MakeReservoir(2u, 4u, 4.0f * target * 256.0f, target);
+    qray::RestirMerge(dense, temporal, target, target, 0.99f);
+    qray::RestirMerge(dense, spatial, target, target, 0.99f);
+    qray::RestirMerge(dense, spatial, target, target, 0.99f);
+
+    CHECK(dense.sampleCount == 88u && qray::RestirIsUsable(dense),
+          "64 candidates + temporal(16) + 2*spatial(4) must stay usable below kRestirMaxSamples");
+    CHECK(NearlyEqual(qray::RestirWeight(dense), 256.0f),
+          "dense merges must preserve unbiased W == 256.0");
 }
 
 void TestHistoryPrevToCurRemap()
@@ -240,6 +336,11 @@ void TestHistoryPrevToCurRemap()
     qray::RestirReservoir removed = MakeReservoir(1u, 4u, 20.0f, 2.5f);
     CHECK(!qray::RestirRemapHistory(removed, prevToCur, 4u), "a deleted dynamic light must drop history");
     CHECK(!qray::RestirIsUsable(removed) && removed.sampleCount == 0u, "a dropped history reservoir resets cleanly");
+
+    qray::RestirReservoir occluded = MakeReservoir(1u, 12u, 0.0f, 0.0f);
+    CHECK(qray::RestirRemapHistory(occluded, prevToCur, 4u), "a valid-zero occluded history must survive remap");
+    CHECK(qray::RestirIsValidZero(occluded) && occluded.sampleCount == 12u,
+          "remapping an occluded history must preserve sampleCount M");
 }
 
 } // namespace
@@ -258,6 +359,9 @@ int main()
     TestRepeatedMergeAccumulates();
     TestLuminanceScaleTargetPreservesInversePdf();
     TestConsistentTargetMergePreservesEstimator();
+    TestOccludedAndZeroTargetNeighborsAccountForM();
+    TestPairwiseMisUnbiasedAcrossMismatchedDomains();
+    TestDenseCellHighWeightAnd64Candidates();
     TestHistoryPrevToCurRemap();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
