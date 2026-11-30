@@ -88,6 +88,30 @@ float shaftDistanceAttenuation(float distance, float reach, float falloff)
     return radial * window;
 }
 
+float shaftDiskDistanceAttenuation(float distance, float emitterRadius, float reach, float falloff)
+{
+    if (reach > 0.0 && distance >= reach)
+    {
+        return 0.0;
+    }
+
+    const float rCore = 0.75;
+    const float r2 = rCore * rCore;
+    const float f = clamp(falloff > 0.0 ? falloff : 1.0, 0.01, 4.0);
+    const float d2 = distance * distance + emitterRadius * emitterRadius;
+    const float radial = pow((1.0 + r2) / (d2 + r2), 0.5 * f);
+
+    float window = 1.0;
+    if (reach > 0.0)
+    {
+        const float ratio = distance / reach;
+        const float w = saturate(1.0 - ratio * ratio);
+        window = w * w;
+    }
+
+    return radial * window;
+}
+
 float shaftWorldMask(float3 p)
 {
     const float3 distance = abs((p - params.worldCenter.xyz) * params.worldHalfSizeInv.xyz);
@@ -277,7 +301,7 @@ bool sampleVolumeHistory(int3 cell, float3 center, out float4 history, out float
 }
 
 bool evaluateRectAreaShaft(const LightShaft_BT shaft, float3 evalPos, float3 toViewer,
-                           float reach, uint samples, float2 areaRnd, bool singleSampleArea,
+                           float reach, float2 areaRnd, bool singleSampleArea,
                            out float3 outRadiance, out float3 outVisTarget)
 {
     outRadiance = (float3)0;
@@ -285,7 +309,8 @@ bool evaluateRectAreaShaft(const LightShaft_BT shaft, float3 evalPos, float3 toV
 
     const float3 origin = shaft.positionRadius.xyz;
     const float3 N = normalize(shaft.direction.xyz);
-    const float h = dot(N, evalPos - origin);
+    const float3 rel = evalPos - origin;
+    const float h = dot(N, rel);
     if (h <= 1e-4 || (reach > 0.0 && h >= reach))
     {
         return false;
@@ -296,48 +321,25 @@ bool evaluateRectAreaShaft(const LightShaft_BT shaft, float3 evalPos, float3 toV
     const float halfU = shaft.tangentU.w;
     const float halfV = shaft.tangentV.w;
 
-    const float3 rel = evalPos - origin;
     const float uPerp = dot(rel, U);
     const float vPerp = dot(rel, V);
+    const float uClosest = clamp(uPerp, -halfU, halfU);
+    const float vClosest = clamp(vPerp, -halfV, halfV);
+    const float3 closestPos = origin + U * uClosest + V * vClosest;
 
-    float uLo = -halfU;
-    float uHi = halfU;
-    float vLo = -halfV;
-    float vHi = halfV;
-
-    bool hasRMax = false;
-    float rMax = 0.0;
-    if (reach > 0.0)
-    {
-        rMax = sqrt(max(reach * reach - h * h, 0.0));
-        hasRMax = true;
-    }
-    if (shaft.cone.y > 0.0)
-    {
-        const float rCone = h * sqrt(max(1.0 - shaft.cone.y * shaft.cone.y, 0.0)) /
-                            max(shaft.cone.y, 0.05);
-        rMax = hasRMax ? min(rMax, rCone) : rCone;
-        hasRMax = true;
-    }
-
-    if (hasRMax)
-    {
-        uLo = max(uLo, uPerp - rMax);
-        uHi = min(uHi, uPerp + rMax);
-        vLo = max(vLo, vPerp - rMax);
-        vHi = min(vHi, vPerp + rMax);
-    }
-
-    if (!(uLo < uHi && vLo < vHi))
+    const float du = uPerp - uClosest;
+    const float dv = vPerp - vClosest;
+    const float dClosest = sqrt(h * h + du * du + dv * dv);
+    if (dClosest < 0.001 || (reach > 0.0 && dClosest >= reach))
     {
         return false;
     }
 
-    const float2 uvClosest = clamp(float2(uPerp, vPerp), float2(uLo, vLo), float2(uHi, vHi));
-    const float3 closestPos = origin + U * uvClosest.x + V * uvClosest.y;
-    const DirectionAndLength closestToCell = calcDirectionAndLength(closestPos, evalPos);
-    if ((reach > 0.0 && closestToCell.len >= reach) ||
-        (shaft.cone.y > 0.0 && dot(N, closestToCell.dir) <= shaft.cone.y))
+    const float cosClosest = h / dClosest;
+    const float spotlight = (shaft.cone.y > 0.0)
+        ? getSpotFactor(cosClosest, shaft.cone.x, shaft.cone.y)
+        : sqrt(cosClosest);
+    if (!(spotlight > 0.0))
     {
         return false;
     }
@@ -346,73 +348,52 @@ bool evaluateRectAreaShaft(const LightShaft_BT shaft, float3 evalPos, float3 toV
     const float polyArea = shaft.positionRadius.w > 0.0
         ? (PI * shaft.positionRadius.w * shaft.positionRadius.w)
         : rectArea;
-    const float windowArea = polyArea * (((uHi - uLo) * (vHi - vLo)) / rectArea);
     const float meanEmiss = max(shaft.surface.w, 0.0);
-    if (!(windowArea > 0.0) || !(meanEmiss > 0.0))
+    if (!(polyArea > 0.0) || !(meanEmiss > 0.0))
     {
         return false;
     }
 
     const float falloff = shaft.emission.z > 0.0 ? shaft.emission.z : 1.0;
-    float3 sampleSum = (float3)0;
-    float3 visTargetSum = (float3)0;
-    float visWeightSum = 0.0;
-    const uint sampleCount = singleSampleArea ? 1u : samples;
-    const float invSamples = 1.0 / (float)sampleCount;
-
-    for (uint sy = 0; sy < sampleCount; sy++)
-    {
-        const float vFrac = singleSampleArea ? areaRnd.y : (((float)sy + 0.5) * invSamples);
-        const float vSample = lerp(vLo, vHi, vFrac);
-        for (uint sx = 0; sx < sampleCount; sx++)
-        {
-            const float uFrac = singleSampleArea ? areaRnd.x : (((float)sx + 0.5) * invSamples);
-            const float uSample = lerp(uLo, uHi, uFrac);
-            const float3 pos = origin + U * uSample + V * vSample;
-            const DirectionAndLength lightToCell = calcDirectionAndLength(pos, evalPos);
-            if (lightToCell.len < 0.001 || (reach > 0.0 && lightToCell.len >= reach))
-            {
-                continue;
-            }
-
-            const float cosNL = max(dot(N, lightToCell.dir), 0.0);
-            const float spotlight = (shaft.cone.y > 0.0)
-                ? getSpotFactor(cosNL, shaft.cone.x, shaft.cone.y)
-                : sqrt(cosNL);
-            if (!(spotlight > 0.0))
-            {
-                continue;
-            }
-
-            const float atten = shaftDistanceAttenuation(lightToCell.len, reach, falloff);
-            const float dw = safeSolidAngle(meanEmiss * windowArea * cosNL * atten);
-            if (!(dw > 0.0))
-            {
-                continue;
-            }
-
-            const float phase = shaftPhase(dot(-lightToCell.dir, toViewer), LOCAL_SHAFT_PHASE_G);
-            const float3 contrib = shaft.color.rgb * (spotlight * dw * phase);
-            const float lum = max(contrib.r, max(contrib.g, contrib.b));
-            if (lum <= 1e-8)
-            {
-                continue;
-            }
-
-            sampleSum += contrib;
-            visTargetSum += pos * lum;
-            visWeightSum += lum;
-        }
-    }
-
-    if (!(visWeightSum > 0.0))
+    const float atten = shaftDistanceAttenuation(dClosest, reach, falloff);
+    const float dw = safeSolidAngle(meanEmiss * polyArea * cosClosest * atten);
+    if (!(dw > 0.0))
     {
         return false;
     }
 
-    outRadiance = sampleSum / (float)(sampleCount * sampleCount);
-    outVisTarget = (visTargetSum / visWeightSum) + N * 0.002;
-    return max(outRadiance.r, max(outRadiance.g, outRadiance.b)) > 1e-7;
+    const float3 lightDir = (evalPos - closestPos) / dClosest;
+    const float phase = shaftPhase(dot(-lightDir, toViewer), LOCAL_SHAFT_PHASE_G);
+    outRadiance = shaft.color.rgb * (spotlight * dw * phase);
+    if (max(outRadiance.r, max(outRadiance.g, outRadiance.b)) <= 1e-7)
+    {
+        return false;
+    }
+
+    float3 visPos = closestPos;
+    if (singleSampleArea)
+    {
+        float uLo = -halfU;
+        float uHi = halfU;
+        float vLo = -halfV;
+        float vHi = halfV;
+        if (shaft.cone.y > 0.0)
+        {
+            const float rCone = h * sqrt(max(1.0 - shaft.cone.y * shaft.cone.y, 0.0)) /
+                                max(shaft.cone.y, 0.05);
+            uLo = max(uLo, uPerp - rCone);
+            uHi = min(uHi, uPerp + rCone);
+            vLo = max(vLo, vPerp - rCone);
+            vHi = min(vHi, vPerp + rCone);
+        }
+        if (uLo < uHi && vLo < vHi)
+        {
+            visPos = origin + U * lerp(uLo, uHi, areaRnd.x) + V * lerp(vLo, vHi, areaRnd.y);
+        }
+    }
+
+    outVisTarget = visPos + N * 0.002;
+    return true;
 }
 
 bool evaluateProjectedAreaCandidate(const LightShaft_BT shaft, float3 evalPos, float3 toViewer,
@@ -431,8 +412,10 @@ bool evaluateProjectedAreaCandidate(const LightShaft_BT shaft, float3 evalPos, f
         tal.A = m.A;
         tal.B = m.B;
         tal.C = m.C;
-        tal.normal = m.normal;
-        tal.area = m.area;
+        tal.normal = dot(m.normal, m.normal) > 1e-6 ? m.normal : shaft.direction.xyz;
+        tal.area = m.area > 0.0
+            ? m.area
+            : (shaft.positionRadius.w > 0.0 ? (PI * shaft.positionRadius.w * shaft.positionRadius.w) : 0.0);
         tal.textureIndex = asfloat((uint)shaft.surface.z);
         tal.meanEmiss = shaft.surface.w;
         tal.coneCosInner = shaft.cone.x;
@@ -461,6 +444,13 @@ bool evaluateProjectedAreaCandidate(const LightShaft_BT shaft, float3 evalPos, f
         return false;
     }
 
+    const float normalLen2 = dot(tal.normal, tal.normal);
+    if (!(normalLen2 > 1e-6))
+    {
+        return false;
+    }
+    tal.normal = tal.normal * rsqrt(normalLen2);
+
     const float2 rnd = singleSampleArea ? areaRnd : float2(0.5, 0.5);
     const LightSample ls = sampleProjectedAreaLight(tal, evalPos, rnd);
     if (!(ls.dw > 0.0))
@@ -475,12 +465,87 @@ bool evaluateProjectedAreaCandidate(const LightShaft_BT shaft, float3 evalPos, f
         return false;
     }
 
+    const float3 lightDir = fromLight / distToLight;
+    const float cosNL = max(dot(tal.normal, lightDir), 0.0);
+    const float emiss = (asuint(tal.textureIndex) != 0u) ? 1.0 : max(tal.meanEmiss, 0.0);
     const float falloff = shaft.emission.z > 0.0 ? shaft.emission.z : 1.0;
     const float shapedDw = safeSolidAngle(
-        ls.dw * (distToLight * distToLight) * shaftDistanceAttenuation(distToLight, reach, falloff));
-    const float phase = shaftPhase(dot(-fromLight / distToLight, toViewer), LOCAL_SHAFT_PHASE_G);
+        emiss * max(tal.area, 0.0) * cosNL * shaftDistanceAttenuation(distToLight, reach, falloff));
+    const float phase = shaftPhase(dot(-lightDir, toViewer), LOCAL_SHAFT_PHASE_G);
     outRadiance = ls.color * (shapedDw * powerScale * phase);
-    outVisTarget = ls.position + normalize(tal.normal) * 0.002;
+    outVisTarget = ls.position + tal.normal * 0.002;
+    return max(outRadiance.r, max(outRadiance.g, outRadiance.b)) > 1e-7;
+}
+
+bool evaluateSpotDiskShaft(const LightShaft_BT shaft, float3 evalPos, float3 toViewer,
+                           float reach, float2 areaRnd, bool singleSampleArea,
+                           out float3 outRadiance, out float3 outVisTarget)
+{
+    outRadiance = (float3)0;
+    const float3 origin = shaft.positionRadius.xyz;
+    const float radius = max(shaft.positionRadius.w, 0.001);
+    const float3 N = normalize(shaft.direction.xyz);
+    outVisTarget = origin + N * 0.002;
+
+    const float3 rel = evalPos - origin;
+    const float h = dot(rel, N);
+    if (h <= 1e-4 && shaft.cone.y >= 0.0)
+    {
+        return false;
+    }
+
+    const float3 tangent = rel - N * h;
+    const float rPerp = length(tangent);
+    const float dRim = max(rPerp - radius, 0.0);
+    const float dClosest = sqrt(h * h + dRim * dRim);
+    if (dClosest < 0.001 || (reach > 0.0 && dClosest >= reach))
+    {
+        return false;
+    }
+
+    const float cosClosest = h / dClosest;
+    const float spotlight = getSpotFactor(cosClosest, shaft.cone.x, shaft.cone.y);
+    if (!(spotlight > 0.0))
+    {
+        return false;
+    }
+
+    const float3 radialDir = rPerp > 1e-6 ? (tangent / rPerp) : (float3)0;
+    const float3 closestPos = origin + radialDir * min(rPerp, radius);
+
+    float3 visPos = closestPos;
+    if (singleSampleArea && radius > 0.002)
+    {
+        const float3x3 basis = getONB(N);
+        const float3 uAxis = getColumn(basis, 0);
+        const float3 vAxis = getColumn(basis, 1);
+        if (shaft.cone.y > 0.0 && h > 1e-4)
+        {
+            const float rCone = h * sqrt(max(1.0 - shaft.cone.y * shaft.cone.y, 0.0)) /
+                                max(shaft.cone.y, 0.05);
+            const float2 pCenter = float2(dot(closestPos - origin, uAxis),
+                                          dot(closestPos - origin, vAxis));
+            float2 pt = pCenter + sampleDisk(min(radius, rCone), areaRnd.x, areaRnd.y);
+            const float ptLen = length(pt);
+            if (ptLen > radius)
+            {
+                pt *= radius / ptLen;
+            }
+            visPos = origin + uAxis * pt.x + vAxis * pt.y;
+        }
+        else
+        {
+            const float2 disk = sampleDisk(radius, areaRnd.x, areaRnd.y);
+            visPos = origin + uAxis * disk.x + vAxis * disk.y;
+        }
+    }
+
+    const float falloff = shaft.emission.z > 0.0 ? shaft.emission.z : 1.0;
+    const float atten = shaftDiskDistanceAttenuation(dClosest, radius, reach, falloff);
+    const float3 lightDir = (evalPos - closestPos) / dClosest;
+    const float phase = shaftPhase(dot(-lightDir, toViewer), LOCAL_SHAFT_PHASE_G);
+    outRadiance = shaft.color.rgb * (spotlight * atten * phase);
+    outVisTarget = visPos + N * 0.002;
     return max(outRadiance.r, max(outRadiance.g, outRadiance.b)) > 1e-7;
 }
 
@@ -664,19 +729,25 @@ bool evaluateShaftCandidate(const LightShaft_BT shaft, float3 segStart, float3 s
     float3 radiance = (float3)0;
     float3 visTarget = shaft.positionRadius.xyz;
     bool hasCandidate = false;
+    const bool hasRectExtent = shaft.tangentU.w > 0.0 && shaft.tangentV.w > 0.0 &&
+                               dot(shaft.tangentU.xyz, shaft.tangentU.xyz) > 1e-6 &&
+                               dot(shaft.tangentV.xyz, shaft.tangentV.xyz) > 1e-6;
+    const bool hasDirection = dirLen2 > 1e-6;
 
-    if (shaft.emission.x <= 0.5 &&
-        shaft.tangentU.w > 0.0 && shaft.tangentV.w > 0.0 &&
-        dot(shaft.tangentU.xyz, shaft.tangentU.xyz) > 1e-6 &&
-        dot(shaft.tangentV.xyz, shaft.tangentV.xyz) > 1e-6)
-    {
-        hasCandidate = evaluateRectAreaShaft(shaft, evalPos, toViewer, reach, samples,
-                                             areaRnd, singleSampleArea, radiance, visTarget);
-    }
-    else if (shaft.emission.x > 0.5 && (shaft.surface.y > 0.5 || shaft.source.x > 0.5))
+    if (shaft.emission.x > 0.5 && (shaft.surface.y > 0.5 || shaft.source.x > 0.5))
     {
         hasCandidate = evaluateProjectedAreaCandidate(shaft, evalPos, toViewer, reach,
                                                       areaRnd, singleSampleArea, radiance, visTarget);
+    }
+    else if (hasRectExtent)
+    {
+        hasCandidate = evaluateRectAreaShaft(shaft, evalPos, toViewer, reach,
+                                             areaRnd, singleSampleArea, radiance, visTarget);
+    }
+    else if (hasDirection)
+    {
+        hasCandidate = evaluateSpotDiskShaft(shaft, evalPos, toViewer, reach,
+                                             areaRnd, singleSampleArea, radiance, visTarget);
     }
     else if (shaft.source.x > 0.5)
     {

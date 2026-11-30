@@ -249,6 +249,97 @@ void TestExtinctionAlphaEncoding()
     }
 }
 
+void TestSpotDiskFrustum()
+{
+    const float radius = 0.5f;
+    const float outerAngle = static_cast<float>(qray::kLightShaftPi / 6.0);
+    const float cosOuter = std::cos(outerAngle);
+
+    CHECK(NearlyEqual(qray::SpotDiskConeCos(0.05f, 0.0f, radius), 1.0f),
+          "spot disk axis near lamp stays inside full cone");
+    CHECK(NearlyEqual(qray::SpotDiskConeCos(0.05f, 0.45f, radius), 1.0f),
+          "spot disk edge near lamp stays inside full cone (trapezoid base)");
+
+    const float h = 2.0f;
+    const float exactRimEdge = radius + h * std::tan(outerAngle);
+    CHECK(NearlyEqual(qray::SpotDiskConeCos(h, exactRimEdge, radius), cosOuter, 1e-4f),
+          "spot disk cone boundary expands linearly from disk rim");
+    CHECK(qray::SpotDiskConeCos(h, exactRimEdge + 0.1f, radius) < cosOuter,
+          "points outside expanded spot disk frustum fall outside outer angle");
+    CHECK(NearlyEqual(qray::SpotDiskConeCos(h, 0.8f, 0.0f),
+                      h / std::sqrt(h * h + 0.8f * 0.8f), 1e-5f),
+          "zero-radius spotlight reduces to classic point-cone cosine");
+    CHECK(qray::SpotDiskConeCos(-0.5f, 0.2f, radius) < 0.0f,
+          "points behind emitter plane yield negative cosine");
+}
+
+void TestRectAreaFrustum()
+{
+    const float halfU = 0.5f;
+    const float halfV = 0.25f;
+    float dist = 0.0f;
+    float cosVal = 0.0f;
+
+    CHECK(qray::RectAreaFrustumDistanceAndCos(0.05f, 0.45f, 0.20f, halfU, halfV, dist, cosVal),
+          "point over rectangular lamp near surface succeeds");
+    CHECK(NearlyEqual(dist, 0.05f) && NearlyEqual(cosVal, 1.0f),
+          "point inside rectangular footprint has axial distance and unit cosine (no center pinch)");
+
+    const float outerAngle = static_cast<float>(qray::kLightShaftPi / 6.0);
+    const float cosOuter = std::cos(outerAngle);
+    const float h = 1.5f;
+    const float edgeU = halfU + h * std::tan(outerAngle);
+    CHECK(qray::RectAreaFrustumDistanceAndCos(h, edgeU, 0.0f, halfU, halfV, dist, cosVal),
+          "point on side trapezoid boundary evaluates");
+    CHECK(NearlyEqual(cosVal, cosOuter, 1e-4f),
+          "rectangular area frustum boundary expands linearly from rectangle edge");
+    CHECK(!qray::RectAreaFrustumDistanceAndCos(-0.1f, 0.0f, 0.0f, halfU, halfV, dist, cosVal),
+          "points behind rectangle plane are rejected");
+}
+
+void TestProjectorFrustum()
+{
+    const float maskRadius = 0.5f;
+    const float outerAngle = static_cast<float>(qray::kLightShaftPi / 4.0);
+    const float outerCos = std::cos(outerAngle);
+    const float focal = maskRadius / std::tan(outerAngle);
+    float scale = 0.0f;
+    float cosApex = 0.0f;
+
+    CHECK(qray::ProjectorFrustumAt(1e-3f, 0.45f, maskRadius, outerCos, scale, cosApex),
+          "projector frustum evaluates near lamp face");
+    CHECK(NearlyEqual(scale, 1.0f, 3e-3f) && cosApex > outerCos,
+          "projector scale approaches 1 near face so full polygon emits instead of apex");
+
+    const float h = 2.0f;
+    const float edgeRadius = maskRadius * (h + focal) / focal;
+    CHECK(qray::ProjectorFrustumAt(h, edgeRadius, maskRadius, outerCos, scale, cosApex),
+          "projector frustum evaluates at outer frustum boundary");
+    CHECK(NearlyEqual(cosApex, outerCos, 1e-4f),
+          "projector cone boundary passes through mask edge at h = 0");
+
+    CHECK(qray::ProjectorFrustumAt(100.0f, 0.0f, maskRadius, outerCos, scale, cosApex),
+          "projector frustum evaluates in far field");
+    CHECK(NearlyEqual(scale, focal / (100.0f + focal), 1e-5f),
+          "projector scale transitions smoothly to focal/h in far field");
+}
+
+void TestDiskDistanceAttenuation()
+{
+    const float reach = 10.0f;
+    CHECK(qray::ShaftDiskDistanceAttenuation(10.0f, 0.5f, reach, 1.0f) == 0.0f,
+          "disk attenuation is zero at reach");
+    CHECK(NearlyEqual(qray::ShaftDiskDistanceAttenuation(2.0f, 0.0f, reach, 1.5f),
+                      qray::ShaftDistanceAttenuation(2.0f, reach, 1.5f), 1e-5f),
+          "zero-radius disk attenuation matches standard shaft attenuation");
+
+    const float nearSmall = qray::ShaftDiskDistanceAttenuation(0.05f, 0.05f, reach, 1.0f);
+    const float nearLarge = qray::ShaftDiskDistanceAttenuation(0.05f, 1.0f, reach, 1.0f);
+    const float midLarge = qray::ShaftDiskDistanceAttenuation(3.0f, 1.0f, reach, 1.0f);
+    CHECK(std::isfinite(nearLarge) && nearSmall > nearLarge && nearLarge > midLarge,
+          "larger emitter radius dilutes near-field peak while remaining monotonic with distance");
+}
+
 }
 
 int main()
@@ -259,6 +350,10 @@ int main()
     TestShaftPhase();
     TestBeerLambertPrefixAndTerminal();
     TestExtinctionAlphaEncoding();
+    TestSpotDiskFrustum();
+    TestRectAreaFrustum();
+    TestProjectorFrustum();
+    TestDiskDistanceAttenuation();
 
     std::printf("LightShaftTests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
