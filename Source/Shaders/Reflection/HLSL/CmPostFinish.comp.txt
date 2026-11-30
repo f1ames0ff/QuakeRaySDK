@@ -1,5 +1,5 @@
 # Format: 1
-# Toolchain: dxc dxcompiler.dll: 1.9 - 1.8.0.4973 (8f5595872); spirv-dis SPIRV-Tools v2025.3 v2025.3.rc1-0-g33e02568
+# Toolchain: dxc libdxcompiler.so: 1.9(dev;5049-d72f75ee); spirv-dis SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee9
 === block set 1 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
@@ -79,8 +79,8 @@
 [74] offset 968 float32
 [75] offset 972 float32
 [76] offset 976 uint32
-[77] offset 980 uint32
-[78] offset 984 uint32
+[77] offset 980 float32
+[78] offset 984 float32
 [79] offset 988 uint32
 [80] offset 992 uint32
 [81] offset 996 float32
@@ -128,6 +128,17 @@
 [123] offset 3376 uint32
 [124] offset 3380 uint32
 [125] offset 3384 uint32
+=== block set 2 binding 0
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
+[4] offset 64 v4(float32)
+[5] offset 80 v4(float32)
+[6] offset 96 v4(float32)
+[7] offset 112 v4(float32)
+[8] offset 128 v4(float32)
 === builtin GlobalInvocationId
 v3(int32)
 === capability ImageQuery
@@ -149,6 +160,10 @@ UniformConstant
 === descriptor set 1 binding 0
 struct
 === descriptor set 1 binding 0: storage class
+Uniform
+=== descriptor set 2 binding 0
+struct
+=== descriptor set 2 binding 0: storage class
 Uniform
 === entry point
 GLCompute main

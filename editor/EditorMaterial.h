@@ -280,6 +280,10 @@ struct EditorMaterialParams
     float lightShaftsPower = 1.0f;
     float lightShaftsDistance = 0.0f;
     float lightShaftsFalloff = 1.0f;
+    bool heatHaze = false;
+    float heatHazeStrength = 1.0f;
+    float heatHazeRadius = 0.0f;
+    float heatHazeHeight = 1.5f;
     bool enabled = true;
     // Bitmask of disabled overlay shader stages (bit i = 1 disables stage i).
     uint32_t disabledStagesMask = 0;

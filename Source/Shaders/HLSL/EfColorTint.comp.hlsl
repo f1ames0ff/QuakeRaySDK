@@ -29,9 +29,11 @@ struct EffectColorTint_PushConst
 
 float3 applyTint(float3 color)
 {
-    float3 tint = float3(push.custom.r, push.custom.g, push.custom.b);
+    const float3 tint = float3(push.custom.r, push.custom.g, push.custom.b);
+    const float safeIntensity = isfinite(push.custom.intensity) ? max(push.custom.intensity, 0.0) : 0.0;
+    const float safeColorLum = isfinite(getLuminance(color)) ? getLuminance(color) : 0.0;
 
-    float t = push.custom.intensity * clamp(getLuminance(color), 0.05, 1.0) * getProgress();
+    const float t = safeIntensity * clamp(safeColorLum, 0.05, 1.0) * getProgress();
     return colorApplyTint(color, tint, t);
 }
 
@@ -47,13 +49,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
+    const float2 c = effect_getCenteredFromPix(pix);
 #if APPLY_RADIAL_OFFSET
-    float2 c = effect_getCenteredFromPix(pix);
-    c *= lerp(1, 0.985, getProgress());
-
-    float3 rgb = lerp(effect_loadFromSource(pix), applyTint(effect_loadFromSource_Centered(c)), 0.5 * dot(c, c));
+    const float2 zoomed = c * lerp(1.0, 0.985, getProgress());
+    const float3 baseColor = effect_sampleFromSourceBilinear_Centered(c);
+    const float3 zoomedColor = effect_sampleFromSourceBilinear_Centered(zoomed);
+    const float3 rgb = lerp(baseColor, applyTint(zoomedColor), saturate(0.5 * dot(c, c)));
 #else
-    float3 rgb = applyTint(effect_loadFromSource(pix));
+    const float3 rgb = applyTint(effect_sampleFromSourceBilinear_Centered(c));
 #endif
 
     effect_storeToTarget(colorLimitPreserveHue(rgb, 1.0), pix);

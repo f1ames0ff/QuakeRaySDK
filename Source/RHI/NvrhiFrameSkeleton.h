@@ -46,7 +46,10 @@ class GlobalUniform;
 class RenderResolutionHelper;
 class RhiBloomPass;
 class RhiDecalPass;
+class RhiDistortionPass;
 class RhiFsrPass;
+class RhiLensFlarePass;
+class RhiMotionBlurPass;
 class RhiPostEffectPass;
 class RhiRasterOverlayPass;
 class RhiRasterSkyPass;
@@ -63,6 +66,7 @@ class RhiUiPass;
 class Swapchain;
 class Tonemapping;
 class VertexCollector;
+struct DistortionPrimitive;
 struct ShGlobalUniform;
 
 namespace rhi
@@ -308,6 +312,10 @@ public:
         // wipe reads it.
         QrDrawFramePostEffectsParams postEffectParams = {};
         uint32_t postEffectFrameId = 0;
+        float currentTime = 0.0f;
+        float cameraAngle = 0.0f;
+        const DistortionPrimitive *distortionPrimitives = nullptr;
+        uint32_t distortionPrimitiveCount = 0;
 
         // The engine's global uniform: the world shader's set 1, the source of the bytes the
         // skeleton writes into the uniform wrap every frame, and the CPU copy the host-only exposure
@@ -454,6 +462,9 @@ public:
     ~NvrhiFrameSkeleton() override;
 
     void SetLightShaftVolumePass(RhiLightShaftVolumePass *pPass) { lightShaftVolumePass = pPass; }
+    void SetDistortionPass(RhiDistortionPass *pPass) { distortionPass = pPass; }
+    void SetLensFlarePass(RhiLensFlarePass *pPass) { lensFlarePass = pPass; }
+    void SetMotionBlurPass(RhiMotionBlurPass *pPass) { motionBlurPass = pPass; }
 
     NvrhiFrameSkeleton(const NvrhiFrameSkeleton &other) = delete;
     NvrhiFrameSkeleton(NvrhiFrameSkeleton &&other) noexcept = delete;
@@ -575,6 +586,26 @@ private:
                                      const ShGlobalUniform *pUniform,
                                      const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
                                      RhiRtGodRaysPass::Params &godRaysParams);
+    void RecordComposeAndPost(nvrhi::ICommandList *commandList,
+                              uint32_t frameIndex,
+                              const SkyFrameInputs &sky,
+                              bool filterEnabled,
+                              bool resetHistory);
+    void RecordComposePass(nvrhi::ICommandList *commandList,
+                           uint32_t frameIndex,
+                           const SkyFrameInputs &sky,
+                           bool filterEnabled);
+    void RecordUpscale(nvrhi::ICommandList *commandList,
+                       uint32_t frameIndex,
+                       const SkyFrameInputs &sky,
+                       bool resetHistory);
+    void RecordMotionBlur(nvrhi::ICommandList *commandList,
+                          uint32_t frameIndex,
+                          const SkyFrameInputs &sky);
+    void RecordPostEffects(nvrhi::ICommandList *commandList,
+                           uint32_t frameIndex,
+                           const SkyFrameInputs &sky);
+    void ReleaseOptionalEffectTargets();
 
     nvrhi::vulkan::IDevice *device;
     PrintFunction print;
@@ -686,6 +717,9 @@ private:
     RhiPostEffectPass *postEffectPass = nullptr;
 
     RhiBloomPass *bloomPass = nullptr;
+    RhiDistortionPass *distortionPass = nullptr;
+    RhiLensFlarePass *lensFlarePass = nullptr;
+    RhiMotionBlurPass *motionBlurPass = nullptr;
 
     // The wraps of the engine DecalManager buffers (A5.6): the per-slot staging as a copy source and
     // the device-local instance array once as the pass's set 3 buffer (stride

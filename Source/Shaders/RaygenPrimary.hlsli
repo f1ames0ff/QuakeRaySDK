@@ -455,7 +455,11 @@ void main()
 
     framebufIsSky[pix]                      = (uint4)0;
     framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
-    framebufScreenEmisRT[getRegularPixFromCheckerboardPix(pix)] = float4((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_LUMA) != 0 ? (float3)screenEmission : h.albedo * screenEmission * throughput , 0.0);
+    framebufScreenEmisRT[getRegularPixFromCheckerboardPix(pix)] = float4(
+        (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_LUMA) != 0
+            ? ((float3)screenEmission + h.vertexEmission)
+            : (h.albedo * screenEmission + h.vertexEmission) * throughput,
+        0.0);
     framebufAcidFogRT[getRegularPixFromCheckerboardPix(pix)] = float4(getGlowingMediaFog(currentRayMedia, firstHitDepthLinear), 0);
     imageStoreNormal(                       pix, h.normal);
     imageStoreNormalGeometry(               pix, h.normalGeom);
@@ -719,7 +723,7 @@ void main()
         fullPathLength += rayLen;
         q2LastSegmentLen = rayLen;
         prevHitPosition = h.hitPosition;
-        screenEmission += h.albedo * emis * throughput;
+        screenEmission += (h.albedo * emis + h.vertexEmission) * throughput;
         acidFog += getGlowingMediaFog(currentRayMedia, rayLen) * (doSplit ? 2.0 : 1.0);
     }
 
@@ -1203,7 +1207,7 @@ void main()
         fullPathLength += rayLen;
         q2LastSegmentLen = rayLen;
         prevHitPosition = h.hitPosition;
-        screenEmission += h.albedo * emis * throughput;
+        screenEmission += (h.albedo * emis + h.vertexEmission) * throughput;
         acidFog += getGlowingMediaFog(currentRayMedia, rayLen) * (doSplit ? 2.0 : 1.0);
     }
 

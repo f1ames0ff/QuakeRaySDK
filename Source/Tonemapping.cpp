@@ -102,7 +102,7 @@ void Tonemapping::PrepareExposureParams(uint32_t frameIndex, const std::shared_p
     tm->tmKneeStart         = 0.6f;
     tm->tmWhitePoint        = bounded(params.luminanceWhitePoint, 1.05f, 40.0f, 20.0f);
     tm->highlightDesaturation = bounded(params.highlightDesaturation, 0.0f, 1.0f, 0.0f);
-    tm->chromaPreservation    = bounded(params.chromaPreservation, 0.0f, 1.0f, 0.8f);
+    tm->chromaPreservation    = bounded(params.chromaPreservation, 0.0f, 1.0f, 0.15f);
     tm->tmSlopeBlurSigma    = 12.0f;
     const auto *frame = uniform->GetData();
     tm->frameTime = bounded(frame->timeDelta, 0.0f, 0.25f, 0.0f);
