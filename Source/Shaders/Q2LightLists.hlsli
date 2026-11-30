@@ -510,7 +510,7 @@ void q2SampleClusterLights(
 
         outLightIndex = chosenEntry.lightIndex;
         outSlot = Q2_LIGHT_LIST_INVALID_SLOT;
-        outPdf = beta * chosenEntry.marginalProb;
+        outPdf = (hasFast ? beta : 1.0) * chosenEntry.marginalProb;
         return;
     }
 
