@@ -90,6 +90,7 @@ void applyVectorFields(const float3 worldPos, inout float3 vel, inout uint flags
 {
     const uint volumeCount = min(simParams.counts.z, MAX_GPU_VECTOR_FIELD_VOLUMES);
     const float simTime = simParams.timeAndGravity.x;
+    float3 workVel = (flags & GPU_PARTICLE_FLAG_RESTING) != 0u ? (float3)0.0 : vel;
 
     for (uint i = 0u; i < volumeCount; i++)
     {
@@ -114,18 +115,264 @@ void applyVectorFields(const float3 worldPos, inout float3 vel, inout uint flags
         const float maxSpeed = max(vol.params0.y, 0.0);
         const float tightness = saturate(vol.params0.z);
 
-        vel += fieldVec * (intensity * (1.0 - tightness) * weight * dt);
+        workVel += fieldVec * (intensity * (1.0 - tightness) * weight * dt);
         if (tightness > 0.0)
         {
             const float3 targetVel = maxSpeed > 0.0 ? fieldVec * maxSpeed : fieldVec * intensity;
             const float blend = saturate(tightness * weight * (1.0 - exp(-8.0 * dt)));
-            vel = lerp(vel, targetVel, blend);
+            workVel = lerp(workVel, targetVel, blend);
+        }
+    }
+
+    if ((flags & GPU_PARTICLE_FLAG_RESTING) != 0u)
+    {
+        if (length(workVel) > simParams.timeAndGravity.z * 1.5)
+        {
+            vel = workVel;
+            flags &= ~(GPU_PARTICLE_FLAG_RESTING | GPU_PARTICLE_FLAG_RESTING_MOVABLE | GPU_PARTICLE_FLAG_RESTING_DYNAMIC);
+        }
+    }
+    else
+    {
+        vel = workVel;
+    }
+}
+
+float computeParticleClearance(float curSize, uint mode)
+{
+    return (mode == GPU_PARTICLE_MODE_RETRO_SQUARE || mode == GPU_PARTICLE_MODE_BILLBOARD)
+        ? max(0.5 * curSize, 0.008)
+        : max(0.45 * curSize, 0.008);
+}
+
+bool isDynamicInstance(int instCustomIdx)
+{
+    return (instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
+}
+
+bool isStaticMovableGeom(int instIdx, int instCustomIdx, int geomIdx, out uint outGlobalGeomIdx)
+{
+    const int globalIdx = getGeometryIndex(instIdx, geomIdx);
+    outGlobalGeomIdx = uint(max(globalIdx, 0));
+    if (isDynamicInstance(instCustomIdx) || globalIdx < 0)
+    {
+        return false;
+    }
+    return (geometryInstances[globalIdx].flags & GEOM_INST_FLAG_IS_MOVABLE) != 0;
+}
+
+void wakeRestingParticle(inout float3 vel, inout uint flags)
+{
+    vel = (float3)0.0;
+    flags &= ~(GPU_PARTICLE_FLAG_RESTING | GPU_PARTICLE_FLAG_RESTING_MOVABLE | GPU_PARTICLE_FLAG_RESTING_DYNAMIC);
+}
+
+void updateRestingOnStaticMovable(
+    inout float3 pos,
+    inout float3 vel,
+    inout uint cluster,
+    inout uint flags,
+    const uint2 attachMeta,
+    const float curSize,
+    const uint mode)
+{
+    if (simParams.counts.w == 0u || (flags & GPU_PARTICLE_FLAG_COLLIDE_WORLD) == 0u)
+    {
+        wakeRestingParticle(vel, flags);
+        return;
+    }
+
+    const ShGeometryInstance inst = geometryInstances[attachMeta.x];
+    if ((inst.flags & GEOM_INST_FLAG_IS_MOVABLE) == 0)
+    {
+        wakeRestingParticle(vel, flags);
+        return;
+    }
+
+    const uint3 vi = getVertIndicesStatic(inst.baseVertexIndex, inst.baseIndexIndex, attachMeta.y);
+    const float3 p0 = mul(inst.model, float4(getStaticVerticesPositions(vi.x), 1.0)).xyz;
+    const float3 p1 = mul(inst.model, float4(getStaticVerticesPositions(vi.y), 1.0)).xyz;
+    const float3 p2 = mul(inst.model, float4(getStaticVerticesPositions(vi.z), 1.0)).xyz;
+
+    const float3 rawCross = cross(p1 - p0, p2 - p0);
+    const float crossLen = length(rawCross);
+    if (crossLen <= 1e-8)
+    {
+        wakeRestingParticle(vel, flags);
+        return;
+    }
+
+    const float3 worldUp = safeNormalize(simParams.worldUpAndDt.xyz);
+    const float3 N = (rawCross / crossLen) * (vel.z < 0.0 ? -1.0 : 1.0);
+    if (dot(N, worldUp) <= 0.55)
+    {
+        wakeRestingParticle(vel, flags);
+        return;
+    }
+
+    const float w0 = 1.0 - vel.x - vel.y;
+    const float3 surfPos = p0 * w0 + p1 * vel.x + p2 * vel.y;
+    const float rClear = computeParticleClearance(curSize, mode);
+    const float3 newPos = surfPos + N * (rClear + 5e-4);
+
+    const float3 moveVec = newPos - pos;
+    const float dz = dot(moveVec, worldUp);
+    const float3 sweepStart = pos + worldUp * max(dz, 0.0);
+    const float3 sweepVec = newPos - sweepStart;
+    const float sweepLen = length(sweepVec);
+    if (sweepLen > 1e-4)
+    {
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+        RayDesc rayDesc;
+        rayDesc.Origin    = sweepStart;
+        rayDesc.Direction = sweepVec / sweepLen;
+        rayDesc.TMin      = 0.0;
+        rayDesc.TMax      = sweepLen + rClear;
+
+        query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, globalUniform.rayCullMaskWorld, rayDesc);
+        while (query.Proceed())
+        {
         }
 
-        if (length(vel) > simParams.timeAndGravity.z * 1.5)
+        if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
-            flags &= ~GPU_PARTICLE_FLAG_RESTING;
+            uint hitMovIdx = 0u;
+            const int hitInstIdx = (int)query.CommittedInstanceIndex();
+            const int hitCustomIdx = (int)query.CommittedInstanceID();
+            const int hitGeomIdx = (int)query.CommittedGeometryIndex();
+            if (!isDynamicInstance(hitCustomIdx) && !isStaticMovableGeom(hitInstIdx, hitCustomIdx, hitGeomIdx, hitMovIdx))
+            {
+                const float safeTravel = max(query.CommittedRayT() - rClear, 0.0);
+                pos = sweepStart + (sweepVec / sweepLen) * safeTravel;
+                wakeRestingParticle(vel, flags);
+                return;
+            }
         }
+    }
+
+    pos = newPos;
+    const uint nextCluster = inst.clusterOverride != 0u ? inst.clusterOverride : g_staticVertices[vi.x].cluster;
+    if (nextCluster != 0u)
+    {
+        cluster = nextCluster;
+    }
+}
+
+void updateRestingOnDynamic(
+    inout float3 pos,
+    inout float3 vel,
+    inout uint cluster,
+    inout uint flags,
+    inout uint2 attachMeta,
+    const float curSize,
+    const uint mode,
+    const float dt)
+{
+    if (simParams.counts.w == 0u || (flags & GPU_PARTICLE_FLAG_COLLIDE_WORLD) == 0u)
+    {
+        wakeRestingParticle(vel, flags);
+        return;
+    }
+
+    const float3 worldUp = safeNormalize(simParams.worldUpAndDt.xyz);
+    const float rClear = computeParticleClearance(curSize, mode);
+    const float probeUp = clamp(dt * 6.0, 0.06, 0.25);
+    const float probeDown = clamp(dt * 6.0, 0.06, 0.25);
+    const float3 probeOrigin = pos + worldUp * probeUp;
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+    RayDesc rayDesc;
+    rayDesc.Origin    = probeOrigin;
+    rayDesc.Direction = -worldUp;
+    rayDesc.TMin      = 0.0;
+    rayDesc.TMax      = probeUp + rClear + probeDown;
+
+    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, globalUniform.rayCullMaskWorld, rayDesc);
+    while (query.Proceed())
+    {
+    }
+
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    {
+        wakeRestingParticle(vel, flags);
+        return;
+    }
+
+    const int instIdx       = (int)query.CommittedInstanceIndex();
+    const int instCustomIdx = (int)query.CommittedInstanceID();
+    const int geomIdx       = (int)query.CommittedGeometryIndex();
+    const int primIdx       = (int)query.CommittedPrimitiveIndex();
+    const ShTriangle tr     = getTriangle(instIdx, instCustomIdx, geomIdx, primIdx);
+
+    const float3 p0 = getColumn(tr.positions, 0);
+    const float3 p1 = getColumn(tr.positions, 1);
+    const float3 p2 = getColumn(tr.positions, 2);
+    const float3 rawCross = cross(p1 - p0, p2 - p0);
+    float3 N = safeNormalize(rawCross);
+    if (dot(N, worldUp) < 0.0)
+    {
+        N = -N;
+    }
+
+    if (dot(N, worldUp) <= 0.55)
+    {
+        wakeRestingParticle(vel, flags);
+        return;
+    }
+
+    const float3 hitPos = probeOrigin - worldUp * query.CommittedRayT();
+    const float heightError = dot(hitPos - pos, worldUp) + rClear;
+    const float2 bary = query.CommittedTriangleBarycentrics();
+    uint hitMovIdx = 0u;
+
+    if (isDynamicInstance(instCustomIdx))
+    {
+        const float w0 = 1.0 - bary.x - bary.y;
+        const float3 curHit  = p0 * w0 + p1 * bary.x + p2 * bary.y;
+        const float3 pp0     = getColumn(tr.prevPositions, 0);
+        const float3 pp1     = getColumn(tr.prevPositions, 1);
+        const float3 pp2     = getColumn(tr.prevPositions, 2);
+        const float3 prevHit = pp0 * w0 + pp1 * bary.x + pp2 * bary.y;
+        const float3 surfDelta = curHit - prevHit;
+        float3 surfDeltaHoriz = surfDelta - worldUp * dot(surfDelta, worldUp);
+        if (length(surfDeltaHoriz) > 0.5)
+        {
+            surfDeltaHoriz = (float3)0.0;
+        }
+
+        pos = hitPos + N * (rClear + 5e-4) + surfDeltaHoriz;
+        if (tr.cluster != 0u)
+        {
+            cluster = tr.cluster;
+        }
+        return;
+    }
+
+    if (isStaticMovableGeom(instIdx, instCustomIdx, geomIdx, hitMovIdx))
+    {
+        const float normalSign = dot(rawCross, N) >= 0.0 ? 1.0 : -1.0;
+        vel = float3(bary.x, bary.y, normalSign);
+        attachMeta = uint2(hitMovIdx, uint(max(primIdx, 0)));
+        flags = (flags & ~GPU_PARTICLE_FLAG_RESTING_DYNAMIC) | GPU_PARTICLE_FLAG_RESTING_MOVABLE;
+        pos = hitPos + N * (rClear + 5e-4);
+        if (tr.cluster != 0u)
+        {
+            cluster = tr.cluster;
+        }
+        return;
+    }
+
+    if (abs(heightError) <= 0.025)
+    {
+        flags &= ~GPU_PARTICLE_FLAG_RESTING_DYNAMIC;
+        if (tr.cluster != 0u)
+        {
+            cluster = tr.cluster;
+        }
+    }
+    else
+    {
+        wakeRestingParticle(vel, flags);
     }
 }
 
@@ -135,6 +382,7 @@ void advanceWithWorldCollision(
     inout float spinSpeed,
     inout uint cluster,
     inout uint flags,
+    inout uint2 attachMeta,
     const float4 physics,
     const float curSize,
     const uint mode,
@@ -147,9 +395,7 @@ void advanceWithWorldCollision(
     }
 
     const float3 worldUp = safeNormalize(simParams.worldUpAndDt.xyz);
-    const float rClear = (mode == GPU_PARTICLE_MODE_RETRO_SQUARE || mode == GPU_PARTICLE_MODE_BILLBOARD)
-        ? max(0.5 * curSize, 0.008)
-        : max(0.45 * curSize, 0.008);
+    const float rClear = computeParticleClearance(curSize, mode);
 
     float remDt = dt;
     [loop]
@@ -182,16 +428,18 @@ void advanceWithWorldCollision(
             break;
         }
 
-        const ShTriangle tr = getTriangle(
-            (int)query.CommittedInstanceIndex(),
-            (int)query.CommittedInstanceID(),
-            (int)query.CommittedGeometryIndex(),
-            (int)query.CommittedPrimitiveIndex());
+        const int instIdx       = (int)query.CommittedInstanceIndex();
+        const int instCustomIdx = (int)query.CommittedInstanceID();
+        const int geomIdx       = (int)query.CommittedGeometryIndex();
+        const int primIdx       = (int)query.CommittedPrimitiveIndex();
+        const float2 bary       = query.CommittedTriangleBarycentrics();
+        const ShTriangle tr     = getTriangle(instIdx, instCustomIdx, geomIdx, primIdx);
 
         const float3 p0 = getColumn(tr.positions, 0);
         const float3 p1 = getColumn(tr.positions, 1);
         const float3 p2 = getColumn(tr.positions, 2);
-        float3 N = safeNormalize(cross(p1 - p0, p2 - p0));
+        const float3 rawCross = cross(p1 - p0, p2 - p0);
+        float3 N = safeNormalize(rawCross);
         if (dot(N, stepDir) > 0.0)
         {
             N = -N;
@@ -228,9 +476,27 @@ void advanceWithWorldCollision(
             dot(N, worldUp) > 0.55 &&
             length(vel) < simParams.timeAndGravity.z)
         {
-            vel = (float3)0.0;
-            spinSpeed = 0.0;
-            flags |= GPU_PARTICLE_FLAG_RESTING;
+            uint hitMovIdx = 0u;
+            if (isStaticMovableGeom(instIdx, instCustomIdx, geomIdx, hitMovIdx))
+            {
+                const float normalSign = dot(rawCross, N) >= 0.0 ? 1.0 : -1.0;
+                vel = float3(bary.x, bary.y, normalSign);
+                attachMeta = uint2(hitMovIdx, uint(max(primIdx, 0)));
+                spinSpeed = 0.0;
+                flags = (flags & ~GPU_PARTICLE_FLAG_RESTING_DYNAMIC) | GPU_PARTICLE_FLAG_RESTING | GPU_PARTICLE_FLAG_RESTING_MOVABLE;
+            }
+            else if (isDynamicInstance(instCustomIdx))
+            {
+                vel = (float3)0.0;
+                spinSpeed = 0.0;
+                flags = (flags & ~GPU_PARTICLE_FLAG_RESTING_MOVABLE) | GPU_PARTICLE_FLAG_RESTING | GPU_PARTICLE_FLAG_RESTING_DYNAMIC;
+            }
+            else
+            {
+                vel = (float3)0.0;
+                spinSpeed = 0.0;
+                flags = (flags & ~(GPU_PARTICLE_FLAG_RESTING_MOVABLE | GPU_PARTICLE_FLAG_RESTING_DYNAMIC)) | GPU_PARTICLE_FLAG_RESTING;
+            }
             break;
         }
 
@@ -276,6 +542,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 pos = p.posAndAge.xyz;
     float3 vel = p.velAndLife.xyz;
     float spinSpeed = p.spinData.y;
+    uint2 attachMeta = uint2(asuint(p.spinData.z), asuint(p.spinData.w));
     uint cluster = p.meta.z;
 
     if (dt > 0.0)
@@ -285,13 +552,22 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
             applyVectorFields(pos, vel, flags, dt);
         }
 
+        if ((flags & GPU_PARTICLE_FLAG_RESTING_MOVABLE) != 0u)
+        {
+            updateRestingOnStaticMovable(pos, vel, cluster, flags, attachMeta, curSize, mode);
+        }
+        else if ((flags & GPU_PARTICLE_FLAG_RESTING_DYNAMIC) != 0u)
+        {
+            updateRestingOnDynamic(pos, vel, cluster, flags, attachMeta, curSize, mode, dt);
+        }
+
         if ((flags & GPU_PARTICLE_FLAG_RESTING) == 0u)
         {
             const float3 worldUp = safeNormalize(simParams.worldUpAndDt.xyz);
             vel -= worldUp * (simParams.timeAndGravity.y * p.physics.x * dt);
             vel *= exp(-max(p.physics.y, 0.0) * dt);
 
-            advanceWithWorldCollision(pos, vel, spinSpeed, cluster, flags,
+            advanceWithWorldCollision(pos, vel, spinSpeed, cluster, flags, attachMeta,
                                       p.physics, curSize, mode, dt);
             p.spinData.x += spinSpeed * dt;
         }
@@ -302,6 +578,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     p.meta.x = mode | (flags << 8u);
     p.meta.z = cluster;
     p.spinData.y = spinSpeed;
+    p.spinData.z = asfloat(attachMeta.x);
+    p.spinData.w = asfloat(attachMeta.y);
     particlePool[slot] = p;
 
     uint bucket = GPU_PARTICLE_BUCKET_DEBRIS_3D;

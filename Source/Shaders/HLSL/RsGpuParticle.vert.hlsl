@@ -150,7 +150,7 @@ void main(
 
         if (renderMode == GPU_PARTICLE_MODE_SPARK)
         {
-            const float3 vel = p.velAndLife.xyz;
+            const float3 vel = (flags & GPU_PARTICLE_FLAG_RESTING) != 0u ? (float3)0.0 : p.velAndLife.xyz;
             const float3 viewVel = vel - camForward * dot(vel, camForward);
             const float viewVelLen = length(viewVel);
             const float3 tangent = viewVelLen > 1e-3 ? (viewVel / viewVelLen) : camRight;
