@@ -115,6 +115,19 @@ public:
         uint32_t textureIndex = 0u;
     };
 
+    struct EmitterRuntimeState
+    {
+        float accumulator = 0.0f;
+        float prevLightStyleScale = -1.0f;
+        float lightStyleCooldownLeft = 0.0f;
+    };
+
+    struct LightStyleTableView
+    {
+        const float *scales = nullptr;
+        uint32_t count = 0u;
+    };
+
     struct VolumeSubmission
     {
         QrVectorFieldVolume volume = {};
@@ -181,6 +194,12 @@ public:
     static void ResampleVectorFieldToBrick(const QrVectorFieldCreateInfo &src,
                                            const SpatialFrame &spatial,
                                            std::vector<uint16_t> &outHalfRgba);
+    static void StepEmitterSpawns(const QrParticleEmitterInfo &emitter,
+                                  uint32_t textureIndex,
+                                  float dt,
+                                  const LightStyleTableView &lightStyles,
+                                  EmitterRuntimeState &ioState,
+                                  std::vector<SpawnSubmission> &outSpawns);
     uint32_t AllocateVectorFieldSlot(const std::vector<uint16_t> &brickHalfRgba);
     void FreeVectorFieldSlot(uint32_t slot);
     void RequestReset();

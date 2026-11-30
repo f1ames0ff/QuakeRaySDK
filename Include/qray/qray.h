@@ -766,11 +766,26 @@ typedef struct QrParticleBurstInfo
     QrGpuParticleFlags          flags;
 } QrParticleBurstInfo;
 
+typedef enum QrParticleLightStyleMode QR_ENUM_UINT32
+{
+    QR_PARTICLE_LIGHT_STYLE_NONE = 0,          /* ignore light styles (default) */
+    QR_PARTICLE_LIGHT_STYLE_MODULATE = 1,      /* scale spawnRate and emission by lightStyleScales[style] */
+    QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST = 2, /* short-circuit: fire burst.count when style jumps by >= threshold */
+    QR_PARTICLE_LIGHT_STYLE_ON_LOW = 3,        /* emit continuously while lightStyleScales[style] <= threshold */
+    QR_PARTICLE_LIGHT_STYLE_ON_HIGH = 4,       /* emit continuously while lightStyleScales[style] >= threshold */
+} QrParticleLightStyleMode;
+
+#define QR_PARTICLE_NO_LIGHT_STYLE 0xFFFFFFFFu
+
 typedef struct QrParticleEmitterInfo
 {
     uint64_t                    uniqueID;
     float                       spawnRate;              /* particles per second */
     QrParticleBurstInfo         burst;
+    uint32_t                    lightStyleIndex;        /* 0..QR_LIGHT_STYLE_COUNT-1 or QR_PARTICLE_NO_LIGHT_STYLE */
+    QrParticleLightStyleMode    lightStyleMode;         /* 0 = disabled (zero-init safe) */
+    float                       lightStyleThreshold;    /* delta for FLICKER_BURST (0 -> 0.18), level for ON_LOW/ON_HIGH (0 -> 0.5) */
+    float                       lightStyleCooldown;     /* min seconds between FLICKER_BURST triggers */
 } QrParticleEmitterInfo;
 
 #define QR_MAX_VECTOR_FIELD_VOLUMES 16

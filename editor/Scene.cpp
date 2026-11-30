@@ -2115,6 +2115,10 @@ void PopulateBspSpawnAndLights(const std::vector<BspEntity> &entities, bool mult
         {
             light.style = std::atoi(styleText.c_str());
         }
+        else if (className == "light_fluorospark")
+        {
+            light.style = 10;
+        }
 
         SetEditorLightIntensity(light, intensity);
         scene.lights.push_back(std::move(light));

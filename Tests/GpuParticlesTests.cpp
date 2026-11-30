@@ -20,6 +20,7 @@
 #include "EditorParticles.h"
 #include "EditorSpatial.h"
 #include "RHI/RhiGpuParticlePass.h"
+#include "Scene.h"
 #include "SpatialFrame.h"
 
 #include <bit>
@@ -359,6 +360,169 @@ void TestExplosionHdrPresetAndEmissionScale()
           "Unlit QuakeRetroShotgun emission must stay 0 under emissionScale");
 }
 
+void TestStepEmitterFlickerAndModulateModes()
+{
+    using Pass = qray::RhiGpuParticlePass;
+    std::vector<Pass::SpawnSubmission> spawns;
+    float scales[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
+    const Pass::LightStyleTableView view{ scales, 4u };
+
+    // 1. NONE ignores lightStyleScales and emits continuous spawnRate.
+    QrParticleEmitterInfo noneEm = {};
+    noneEm.spawnRate = 20.0f;
+    noneEm.burst.emission = 10.0f;
+    noneEm.lightStyleIndex = 1u;
+    noneEm.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_NONE;
+    Pass::EmitterRuntimeState st;
+    Pass::StepEmitterSpawns(noneEm, 0u, 0.25f, view, st, spawns);
+    Check(spawns.size() == 1u && spawns[0].burst.count == 5u && Near(spawns[0].burst.emission, 10.0f),
+          "NONE lightStyleMode should emit baseline continuous particles");
+
+    // 2. FLICKER_BURST: no frame-0 trigger, fires on >= threshold jump, obeys cooldown.
+    spawns.clear();
+    QrParticleEmitterInfo flicker = {};
+    flicker.burst.count = 18u;
+    flicker.burst.emission = 40.0f;
+    flicker.lightStyleIndex = 1u;
+    flicker.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST;
+    flicker.lightStyleThreshold = 0.2f;
+    flicker.lightStyleCooldown = 0.1f;
+    Pass::EmitterRuntimeState fst;
+    scales[1] = 1.0f;
+    Pass::StepEmitterSpawns(flicker, 3u, 0.02f, view, fst, spawns);
+    Check(spawns.empty(), "First frame must record baseline without false short-circuit burst");
+
+    scales[1] = 0.1f; // delta = 0.9 >= 0.2 -> trigger!
+    Pass::StepEmitterSpawns(flicker, 3u, 0.02f, view, fst, spawns);
+    Check(spawns.size() == 1u && spawns[0].burst.count == 18u && spawns[0].burst.emission > 40.0f &&
+              spawns[0].textureIndex == 3u,
+          "FLICKER_BURST failed to fire boosted spark burst on brightness jump");
+
+    spawns.clear();
+    scales[1] = 1.0f; // delta = 0.9 within cooldown (< 0.1s) -> suppressed!
+    Pass::StepEmitterSpawns(flicker, 3u, 0.03f, view, fst, spawns);
+    Check(spawns.empty(), "FLICKER_BURST cooldown failed to suppress immediate retrigger");
+
+    scales[1] = 0.1f; // dt = 0.12s expires cooldown and triggers again.
+    Pass::StepEmitterSpawns(flicker, 3u, 0.12f, view, fst, spawns);
+    Check(spawns.size() == 1u && spawns[0].burst.count == 18u,
+          "FLICKER_BURST should trigger again once cooldown expires");
+
+    // 3. MODULATE, ON_LOW, and ON_HIGH modes.
+    spawns.clear();
+    QrParticleEmitterInfo mod = noneEm;
+    mod.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_MODULATE;
+    Pass::EmitterRuntimeState mst;
+    scales[1] = 0.0f;
+    Pass::StepEmitterSpawns(mod, 0u, 0.25f, view, mst, spawns);
+    Check(spawns.empty(), "MODULATE should emit 0 particles when light style is 0");
+    scales[1] = 0.5f;
+    Pass::StepEmitterSpawns(mod, 0u, 0.5f, view, mst, spawns);
+    Check(spawns.size() == 1u && spawns[0].burst.count == 5u && Near(spawns[0].burst.emission, 5.0f),
+          "MODULATE should scale spawnRate and emission linearly");
+
+    spawns.clear();
+    QrParticleEmitterInfo onLow = noneEm;
+    onLow.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_ON_LOW;
+    onLow.lightStyleThreshold = 0.4f;
+    Pass::EmitterRuntimeState lst;
+    scales[1] = 0.8f;
+    Pass::StepEmitterSpawns(onLow, 0u, 0.25f, view, lst, spawns);
+    Check(spawns.empty(), "ON_LOW should stay silent above threshold");
+    scales[1] = 0.2f;
+    Pass::StepEmitterSpawns(onLow, 0u, 0.25f, view, lst, spawns);
+    Check(spawns.size() == 1u && spawns[0].burst.count == 5u, "ON_LOW should emit below threshold");
+
+    spawns.clear();
+    QrParticleEmitterInfo onHigh = noneEm;
+    onHigh.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_ON_HIGH;
+    onHigh.lightStyleThreshold = 0.6f;
+    Pass::EmitterRuntimeState hst;
+    Pass::StepEmitterSpawns(onHigh, 0u, 0.25f, view, hst, spawns);
+    Check(spawns.empty(), "ON_HIGH should stay silent below threshold");
+    scales[1] = 0.9f;
+    Pass::StepEmitterSpawns(onHigh, 0u, 0.25f, view, hst, spawns);
+    Check(spawns.size() == 1u && spawns[0].burst.count == 5u, "ON_HIGH should emit above threshold");
+}
+
+void TestAutoNearestLightStyleAndYamlRoundTrip()
+{
+    EditorScene scene;
+    EditorLight steadyMap;
+    steadyMap.position[0] = 5.0f;
+    steadyMap.style = 0; // steady, ignored
+    scene.lights.push_back(steadyMap);
+
+    EditorLight bspFlicker;
+    bspFlicker.position[0] = 64.0f;
+    bspFlicker.style = 10;
+    scene.bspLights.push_back(bspFlicker);
+
+    EditorLight customClose;
+    customClose.position[0] = 24.0f;
+    customClose.style = 4;
+    std::vector<EditorLight> customLights{ customClose };
+
+    EditorParticleEmitterDef em;
+    ApplyEditorParticlePreset(EditorParticlePreset::ElectricShortCircuit, em);
+    Check(em.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST && em.lightStyleAuto &&
+              Near(em.spawnRate, 0.0f),
+          "ElectricShortCircuit preset defaults mismatch");
+
+    float dist = 0.0f;
+    Check(ResolveEditorEmitterLightStyle(em, scene, customLights, 256.0f, &dist) == 4u &&
+              Near(dist, 24.0f, 1e-3f),
+          "Auto-link should pick closest enabled animated light across custom/scene/bsp lists");
+    Check(ResolveEditorEmitterLightStyle(em, scene, customLights, 10.0f, &dist) ==
+              QR_PARTICLE_NO_LIGHT_STYLE,
+          "Auto-link should return QR_PARTICLE_NO_LIGHT_STYLE outside search radius");
+
+    em.lightStyleAuto = false;
+    em.lightStyleIndex = 0;
+    Check(ResolveEditorEmitterLightStyle(em, scene, customLights) == 0u,
+          "Manual lightStyleIndex 0 should pass style 0 cleanly");
+    em.lightStyleIndex = 22;
+    Check(ResolveEditorEmitterLightStyle(em, scene, customLights) == 22u,
+          "Manual lightStyleIndex should pass custom style index cleanly");
+
+    std::vector<QrParticleBurstInfo> scBursts;
+    const float o[3] = { 0.0f, 0.0f, 0.0f }, n[3] = { 0.0f, 0.0f, 1.0f };
+    BuildEditorPresetBurstsQuakeUnits(EditorParticlePreset::ElectricShortCircuit, o, n, 1u, 1.0f,
+                                      scBursts);
+    Check(scBursts.size() == 2u && scBursts[0].renderMode == QR_GPU_PARTICLE_RENDER_SPARK &&
+              scBursts[1].renderMode == QR_GPU_PARTICLE_RENDER_BILLBOARD,
+          "ElectricShortCircuit preset burst should emit sparks + arc flash billboard");
+
+    std::string yaml = "e1m1:\n  fog:\n    density: 0\n";
+    em.name = "short_circuit_lamp";
+    em.lightStyleAuto = true;
+    em.lightStyleIndex = 10;
+    em.lightStyleThreshold = 0.25f;
+    em.lightStyleCooldown = 0.12f;
+    MergeEditorLevelParticlesYaml(yaml, "e1m1", { em }, {});
+    Check(yaml.find("light_style_mode: flicker_burst") != std::string::npos,
+          "YAML missing light_style_mode");
+
+    std::vector<EditorParticleEmitterDef> parsedEmitters;
+    std::vector<EditorVectorFieldDef> parsedFields;
+    ReadEditorLevelParticlesYaml(yaml, "e1m1", parsedEmitters, parsedFields);
+    Check(parsedEmitters.size() == 1u &&
+              parsedEmitters[0].lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST &&
+              parsedEmitters[0].lightStyleAuto &&
+              parsedEmitters[0].lightStyleIndex == 10 &&
+              Near(parsedEmitters[0].lightStyleThreshold, 0.25f, 1e-3f) &&
+              Near(parsedEmitters[0].lightStyleCooldown, 0.12f, 1e-3f),
+          "YAML light style fields round-trip mismatch");
+
+    EditorParticleEmitterDef plainEm;
+    plainEm.name = "plain";
+    plainEm.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_NONE;
+    std::string plainYaml = "e1m1:\n  fog:\n    density: 0\n";
+    MergeEditorLevelParticlesYaml(plainYaml, "e1m1", { plainEm }, {});
+    Check(plainYaml.find("light_style") == std::string::npos,
+          "NONE mode must not emit light_style keys into YAML");
+}
+
 } // namespace
 
 int main()
@@ -372,6 +536,8 @@ int main()
         TestPublicApiValidation();
         TestRotationMathAndVectorFieldAxis();
         TestExplosionHdrPresetAndEmissionScale();
+        TestStepEmitterFlickerAndModulateModes();
+        TestAutoNearestLightStyleAndYamlRoundTrip();
         std::cout << "qray_gpu_particles_tests: all checks passed\n";
         return 0;
     }

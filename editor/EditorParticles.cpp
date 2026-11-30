@@ -18,6 +18,7 @@
 #include "EditorParticles.h"
 
 #include "Assets.h"
+#include "Scene.h"
 
 #include <algorithm>
 #include <array>
@@ -27,6 +28,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace
@@ -262,6 +264,85 @@ QrVectorFieldKind ParseFieldKindName(std::string_view val)
     return QR_VECTOR_FIELD_KIND_CURL_NOISE;
 }
 
+QrParticleLightStyleMode ParseLightStyleModeName(std::string_view val)
+{
+    static constexpr struct
+    {
+        const char *name;
+        QrParticleLightStyleMode mode;
+    } kModes[] = {
+        { "none", QR_PARTICLE_LIGHT_STYLE_NONE },
+        { "modulate", QR_PARTICLE_LIGHT_STYLE_MODULATE },
+        { "flicker_burst", QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST },
+        { "on_low", QR_PARTICLE_LIGHT_STYLE_ON_LOW },
+        { "on_high", QR_PARTICLE_LIGHT_STYLE_ON_HIGH },
+    };
+    val = UnquoteSv(val);
+    for (const auto &entry : kModes)
+    {
+        if (val == entry.name)
+        {
+            return entry.mode;
+        }
+    }
+    return QR_PARTICLE_LIGHT_STYLE_NONE;
+}
+
+int32_t ParseLightStyleIndex(std::string_view val)
+{
+    static constexpr const char *kStyleNames[] = {
+        "steady",        "flicker",      "slow strong pulse", "candle",       "fast strobe",
+        "gentle pulse",  "flicker B",    "candle B",          "candle C",     "slow strobe",
+        "fluorescent",   "slow pulse",
+    };
+    std::string lower(UnquoteSv(val));
+    for (char &ch : lower)
+    {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    for (int32_t i = 0; i < int32_t(std::size(kStyleNames)); i++)
+    {
+        std::string pattern(kStyleNames[i]);
+        for (char &ch : pattern)
+        {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (lower == pattern)
+        {
+            return i;
+        }
+    }
+    char *end = nullptr;
+    const long parsed = std::strtol(lower.c_str(), &end, 10);
+    if (end != lower.c_str())
+    {
+        return std::clamp(int32_t(parsed), 0, int32_t(QR_LIGHT_STYLE_COUNT) - 1);
+    }
+    return 0;
+}
+
+void ScanNearestAnimatedLights(const float origin[3], const std::vector<EditorLight> &lights,
+                               float maxDistSq, float &bestDistSq, int32_t &bestStyle)
+{
+    for (const EditorLight &light : lights)
+    {
+        if (!light.enabled || !light.hasStyle || light.style <= 0 ||
+            light.style >= int32_t(QR_LIGHT_STYLE_COUNT))
+        {
+            continue;
+        }
+        const float dx = light.position[0] - origin[0];
+        const float dy = light.position[1] - origin[1];
+        const float dz = light.position[2] - origin[2];
+        const float distSq = dx * dx + dy * dy + dz * dz;
+        if (distSq <= maxDistSq && distSq < bestDistSq)
+        {
+            bestDistSq = distSq;
+            bestStyle = light.style;
+        }
+    }
+}
+
 template <typename T>
 struct YamlFieldBinding
 {
@@ -318,6 +399,11 @@ void ApplyEmitterField(std::string_view key, std::string_view val, EditorParticl
         { "self_lit", [](EditorParticleEmitterDef &d, std::string_view v) { d.selfLit = ParseBoolValue(v, d.selfLit); } },
         { "additive_blend", [](EditorParticleEmitterDef &d, std::string_view v) { d.additiveBlend = ParseBoolValue(v, d.additiveBlend); } },
         { "texture", [](EditorParticleEmitterDef &d, std::string_view v) { d.textureName = std::string(UnquoteSv(v)); } },
+        { "light_style_mode", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleMode = ParseLightStyleModeName(v); } },
+        { "light_style_auto", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleAuto = ParseBoolValue(v, d.lightStyleAuto); } },
+        { "light_style", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleIndex = ParseLightStyleIndex(v); } },
+        { "light_style_threshold", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleThreshold = ParseFloatValue(v, d.lightStyleThreshold); } },
+        { "light_style_cooldown", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleCooldown = ParseFloatValue(v, d.lightStyleCooldown); } },
     };
     ApplyYamlBinding(kBindings, key, val, dst);
 }
@@ -525,6 +611,13 @@ constexpr PresetTemplate kPresetTemplates[] = {
         { 0.62f, 0.04f, 0.03f, 1.0f }, { 0.42f, 0.02f, 0.02f, 1.0f },
         0.0f, 0.0f, true, true, false, false, false,
     },
+    {
+        EditorParticlePreset::ElectricShortCircuit, QR_GPU_PARTICLE_RENDER_SPARK,
+        65.0f, 0.0f, 32u, 150.0f, 440.0f, 1.6f, 3.4f, 0.12f, 0.042f, 0.45f, 1.25f,
+        1.30f, 0.45f, 0.72f, 0.18f,
+        { 0.72f, 0.94f, 1.0f, 1.0f }, { 0.22f, 0.52f, 1.0f, 0.0f },
+        44.0f, 0.0f, true, false, true, true, true,
+    },
 };
 
 void AppendEmitterYaml(std::string &out, const EditorParticleEmitterDef &e)
@@ -563,6 +656,15 @@ void AppendEmitterYaml(std::string &out, const EditorParticleEmitterDef &e)
     if (!e.textureName.empty())
     {
         out += "      texture: \"" + e.textureName + "\"\n";
+    }
+    if (e.lightStyleMode != QR_PARTICLE_LIGHT_STYLE_NONE)
+    {
+        out += std::string("      light_style_mode: ") +
+               EditorParticleLightStyleModeLabel(e.lightStyleMode) + "\n";
+        out += std::string("      light_style_auto: ") + (e.lightStyleAuto ? "1" : "0") + "\n";
+        out += "      light_style: " + std::to_string(e.lightStyleIndex) + "\n";
+        out += "      light_style_threshold: " + FormatFloatCompact(e.lightStyleThreshold) + "\n";
+        out += "      light_style_cooldown: " + FormatFloatCompact(e.lightStyleCooldown) + "\n";
     }
 }
 
@@ -752,6 +854,39 @@ void AppendLightningPresetBursts(const EditorParticleEmitterDef &base, float cla
     outBursts.push_back(BuildEditorBurstQuakeUnits(dust));
 }
 
+void AppendShortCircuitPresetBursts(const EditorParticleEmitterDef &base, float clampedScale,
+                                    std::vector<QrParticleBurstInfo> &outBursts)
+{
+    EditorParticleEmitterDef sparks = base;
+    sparks.burstCount = std::max(6u, uint32_t(std::round(32.0f * clampedScale)));
+    outBursts.push_back(BuildEditorBurstQuakeUnits(sparks));
+
+    EditorParticleEmitterDef arcFlash = base;
+    arcFlash.renderMode = QR_GPU_PARTICLE_RENDER_BILLBOARD;
+    arcFlash.coneHalfAngleDeg = 75.0f;
+    arcFlash.burstCount = std::max(2u, uint32_t(std::round(6.0f * clampedScale)));
+    arcFlash.originJitterUnits = 3.5f;
+    arcFlash.speedMinUnits = 15.0f;
+    arcFlash.speedMaxUnits = 65.0f;
+    arcFlash.sizeStartMinUnits = 6.0f;
+    arcFlash.sizeStartMaxUnits = 12.0f;
+    arcFlash.sizeEndScale = 0.45f;
+    arcFlash.velocityStretch = 0.0f;
+    arcFlash.lifetimeMin = 0.08f;
+    arcFlash.lifetimeMax = 0.18f;
+    arcFlash.gravityScale = 0.0f;
+    arcFlash.drag = 4.5f;
+    arcFlash.collideWorld = false;
+    arcFlash.restOnFloor = false;
+    arcFlash.affectedByVectorFields = false;
+    arcFlash.selfLit = true;
+    arcFlash.additiveBlend = true;
+    arcFlash.colorStart[0] = 0.80f; arcFlash.colorStart[1] = 0.96f; arcFlash.colorStart[2] = 1.0f; arcFlash.colorStart[3] = 0.95f;
+    arcFlash.colorEnd[0] = 0.25f;   arcFlash.colorEnd[1] = 0.55f;   arcFlash.colorEnd[2] = 1.0f;   arcFlash.colorEnd[3] = 0.0f;
+    arcFlash.emission = 56.0f;
+    outBursts.push_back(BuildEditorBurstQuakeUnits(arcFlash));
+}
+
 } // namespace
 
 const char *EditorParticlePresetLabel(EditorParticlePreset preset)
@@ -765,6 +900,7 @@ const char *EditorParticlePresetLabel(EditorParticlePreset preset)
         "WindDust",
         "QuakeRetroShotgun",
         "QuakeRetroBlood",
+        "ElectricShortCircuit",
     };
     const uint32_t idx = uint32_t(preset);
     return idx < std::size(kLabels) ? kLabels[idx] : "Custom";
@@ -777,11 +913,62 @@ const char *EditorParticleRenderModeLabel(QrGpuParticleRenderMode mode)
     return idx < std::size(kLabels) ? kLabels[idx] : "spark";
 }
 
+const char *EditorParticleLightStyleModeLabel(QrParticleLightStyleMode mode)
+{
+    static constexpr const char *kLabels[] = {
+        "none", "modulate", "flicker_burst", "on_low", "on_high"
+    };
+    const uint32_t idx = uint32_t(mode);
+    return idx < std::size(kLabels) ? kLabels[idx] : "none";
+}
+
 const char *EditorVectorFieldKindLabel(QrVectorFieldKind kind)
 {
     static constexpr const char *kLabels[] = { "lut_3d", "curl_noise", "vortex", "point_force", "directional" };
     const uint32_t idx = uint32_t(kind);
     return idx < std::size(kLabels) ? kLabels[idx] : "curl_noise";
+}
+
+uint32_t ResolveEditorEmitterLightStyle(const EditorParticleEmitterDef &def,
+                                        const EditorScene &scene,
+                                        const std::vector<EditorLight> &customLights,
+                                        float maxSearchUnits,
+                                        float *outDistanceUnits)
+{
+    if (outDistanceUnits != nullptr)
+    {
+        *outDistanceUnits = -1.0f;
+    }
+    if (def.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_NONE)
+    {
+        return QR_PARTICLE_NO_LIGHT_STYLE;
+    }
+    if (!def.lightStyleAuto)
+    {
+        if (def.lightStyleIndex < 0 || def.lightStyleIndex >= int32_t(QR_LIGHT_STYLE_COUNT))
+        {
+            return QR_PARTICLE_NO_LIGHT_STYLE;
+        }
+        return static_cast<uint32_t>(def.lightStyleIndex);
+    }
+
+    const float clampedSearch = std::max(1.0f, maxSearchUnits);
+    const float maxDistSq = clampedSearch * clampedSearch;
+    float bestDistSq = std::numeric_limits<float>::infinity();
+    int32_t bestStyle = -1;
+    ScanNearestAnimatedLights(def.origin, customLights, maxDistSq, bestDistSq, bestStyle);
+    ScanNearestAnimatedLights(def.origin, scene.lights, maxDistSq, bestDistSq, bestStyle);
+    ScanNearestAnimatedLights(def.origin, scene.bspLights, maxDistSq, bestDistSq, bestStyle);
+
+    if (bestStyle <= 0)
+    {
+        return QR_PARTICLE_NO_LIGHT_STYLE;
+    }
+    if (outDistanceUnits != nullptr)
+    {
+        *outDistanceUnits = std::sqrt(bestDistSq);
+    }
+    return static_cast<uint32_t>(bestStyle);
 }
 
 void ApplyEditorParticlePreset(EditorParticlePreset preset, EditorParticleEmitterDef &ioDef)
@@ -818,6 +1005,19 @@ void ApplyEditorParticlePreset(EditorParticlePreset preset, EditorParticleEmitte
         ioDef.affectedByVectorFields = t.affectedByFields;
         ioDef.selfLit = t.selfLit;
         ioDef.additiveBlend = t.additiveBlend;
+        if (preset == EditorParticlePreset::ElectricShortCircuit)
+        {
+            ioDef.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST;
+            ioDef.lightStyleAuto = true;
+            ioDef.lightStyleIndex = 10;
+            ioDef.lightStyleThreshold = 0.18f;
+            ioDef.lightStyleCooldown = 0.08f;
+        }
+        else
+        {
+            ioDef.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_NONE;
+            ioDef.lightStyleAuto = false;
+        }
         return;
     }
 }
@@ -888,6 +1088,10 @@ void BuildEditorPresetBurstsQuakeUnits(EditorParticlePreset preset, const float 
     else if (preset == EditorParticlePreset::LightningConcreteHit)
     {
         AppendLightningPresetBursts(base, clampedScale, outBursts);
+    }
+    else if (preset == EditorParticlePreset::ElectricShortCircuit)
+    {
+        AppendShortCircuitPresetBursts(base, clampedScale, outBursts);
     }
     else
     {

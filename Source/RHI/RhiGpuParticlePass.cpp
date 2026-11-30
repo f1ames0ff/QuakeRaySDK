@@ -283,6 +283,67 @@ void ConfigureModeBlendAndDepth(uint32_t bucket, nvrhi::GraphicsPipelineDesc &de
     desc.renderState.blendState.setRenderTarget(1, rt1);
 }
 
+bool HasValidEmitterStyle(const QrParticleEmitterInfo &emitter,
+                          const RhiGpuParticlePass::LightStyleTableView &lightStyles,
+                          float &outStyleValue)
+{
+    if (emitter.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_NONE || lightStyles.scales == nullptr ||
+        emitter.lightStyleIndex >= lightStyles.count)
+    {
+        return false;
+    }
+    const float raw = lightStyles.scales[emitter.lightStyleIndex];
+    outStyleValue = std::isfinite(raw) ? std::max(raw, 0.0f) : 1.0f;
+    return true;
+}
+
+void EmitContinuousRate(const QrParticleEmitterInfo &emitter, uint32_t textureIndex, float dt,
+                        float effectiveRate, float emissionScale,
+                        RhiGpuParticlePass::EmitterRuntimeState &ioState,
+                        std::vector<RhiGpuParticlePass::SpawnSubmission> &outSpawns)
+{
+    if (effectiveRate <= 0.0f)
+    {
+        return;
+    }
+    ioState.accumulator += effectiveRate * dt;
+    const uint32_t emitCount = static_cast<uint32_t>(std::floor(ioState.accumulator));
+    if (emitCount == 0u)
+    {
+        return;
+    }
+    ioState.accumulator -= float(emitCount);
+    QrParticleBurstInfo burst = emitter.burst;
+    burst.count = emitCount;
+    burst.emission *= std::max(emissionScale, 0.0f);
+    outSpawns.push_back({ burst, textureIndex });
+}
+
+void StepFlickerBurst(const QrParticleEmitterInfo &emitter, uint32_t textureIndex, float dt,
+                      float styleVal, RhiGpuParticlePass::EmitterRuntimeState &ioState,
+                      std::vector<RhiGpuParticlePass::SpawnSubmission> &outSpawns)
+{
+    if (ioState.prevLightStyleScale >= 0.0f)
+    {
+        const float delta = std::abs(styleVal - ioState.prevLightStyleScale);
+        const float threshold =
+            emitter.lightStyleThreshold > 0.0f ? emitter.lightStyleThreshold : 0.18f;
+        if (delta >= threshold && ioState.lightStyleCooldownLeft <= 0.0f &&
+            emitter.burst.count > 0u)
+        {
+            QrParticleBurstInfo burst = emitter.burst;
+            burst.emission *= std::clamp(0.80f + delta * 0.45f, 0.80f, 1.60f);
+            outSpawns.push_back({ burst, textureIndex });
+            ioState.lightStyleCooldownLeft = std::max(0.0f, emitter.lightStyleCooldown);
+        }
+    }
+    ioState.prevLightStyleScale = styleVal;
+    if (emitter.spawnRate > 0.0f && styleVal > 0.01f)
+    {
+        EmitContinuousRate(emitter, textureIndex, dt, emitter.spawnRate, 1.0f, ioState, outSpawns);
+    }
+}
+
 } // namespace
 
 RhiGpuParticlePass::RhiGpuParticlePass() = default;
@@ -323,6 +384,51 @@ void RhiGpuParticlePass::ResampleVectorFieldToBrick(const QrVectorFieldCreateInf
                 outHalfRgba[dst + 3u] = FloatToHalfBits(1.0f);
             }
         }
+    }
+}
+
+void RhiGpuParticlePass::StepEmitterSpawns(const QrParticleEmitterInfo &emitter,
+                                           uint32_t textureIndex,
+                                           float dt,
+                                           const LightStyleTableView &lightStyles,
+                                           EmitterRuntimeState &ioState,
+                                           std::vector<SpawnSubmission> &outSpawns)
+{
+    if (dt <= 0.0f)
+    {
+        return;
+    }
+
+    ioState.lightStyleCooldownLeft = std::max(0.0f, ioState.lightStyleCooldownLeft - dt);
+
+    float styleVal = 1.0f;
+    if (!HasValidEmitterStyle(emitter, lightStyles, styleVal))
+    {
+        EmitContinuousRate(emitter, textureIndex, dt, emitter.spawnRate, 1.0f, ioState, outSpawns);
+        return;
+    }
+
+    if (emitter.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST)
+    {
+        StepFlickerBurst(emitter, textureIndex, dt, styleVal, ioState, outSpawns);
+        return;
+    }
+
+    ioState.prevLightStyleScale = styleVal;
+    if (emitter.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_MODULATE)
+    {
+        EmitContinuousRate(emitter, textureIndex, dt, emitter.spawnRate * styleVal,
+                           std::clamp(styleVal, 0.0f, 2.0f), ioState, outSpawns);
+        return;
+    }
+
+    const float threshold = emitter.lightStyleThreshold > 0.0f ? emitter.lightStyleThreshold : 0.5f;
+    const bool active = emitter.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_ON_LOW
+                            ? (styleVal <= threshold)
+                            : (styleVal >= threshold);
+    if (active)
+    {
+        EmitContinuousRate(emitter, textureIndex, dt, emitter.spawnRate, 1.0f, ioState, outSpawns);
     }
 }
 

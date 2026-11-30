@@ -2802,6 +2802,46 @@ void EditorApp::AdvanceCelestialClock(float deltaSeconds)
     m_runtime.AdvanceCelestialClock(deltaSeconds);
 }
 
+namespace
+{
+
+bool ShouldAnimateEditorLightStyles(EditorApp::EditorMode mode, bool previewLightStyles,
+                                    const std::vector<EditorParticleEmitterDef> &emitters)
+{
+    if (!previewLightStyles)
+    {
+        return false;
+    }
+    if (mode == EditorApp::EditorMode::Particles)
+    {
+        return true;
+    }
+    for (const EditorParticleEmitterDef &em : emitters)
+    {
+        if (em.enabled && em.lightStyleMode != QR_PARTICLE_LIGHT_STYLE_NONE)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SyncPreviewLightStyleScales(EditorApp::EditorMode mode, bool previewLightStyles,
+                                 const std::vector<EditorParticleEmitterDef> &emitters,
+                                 EditorFrameParams &outFrameParams)
+{
+    if (ShouldAnimateEditorLightStyles(mode, previewLightStyles, emitters))
+    {
+        return;
+    }
+    for (float &scale : outFrameParams.textures.lightStyleScales)
+    {
+        scale = 1.0f;
+    }
+}
+
+} // namespace
+
 void EditorApp::RenderSceneFrameContents(float deltaSeconds)
 {
     if (m_sceneLoaded)
@@ -2904,6 +2944,7 @@ void EditorApp::Frame()
     const auto now = std::chrono::steady_clock::now();
     float deltaSeconds = std::chrono::duration<float>(now - m_lastFrameTime).count();
     m_lastFrameTime = now;
+    m_frameTimeSeconds = std::chrono::duration<double>(now - m_startTime).count();
 
     if (!(deltaSeconds > 0.0f) || deltaSeconds > 0.25f)
     {
@@ -2977,12 +3018,13 @@ void EditorApp::SubmitSceneFrame()
     draw.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT |
                             QR_DRAW_FRAME_RAY_CULL_WORLD_1_BIT |
                             QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
-    draw.currentTime = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - m_startTime).count();
+    draw.currentTime = m_frameTimeSeconds;
     draw.renderUiOnly = m_sceneLoaded ? 0 : 1;
     draw.enableCpuProfiling = 0;
 
     m_runtime.PopulateDrawFrame(m_instance, eye, m_clientWidth, m_clientHeight, m_frameParams, draw);
+    SyncPreviewLightStyleScales(m_editorMode, m_previewLightStyles, m_runtime.particleEmitters,
+                                m_frameParams);
 
     if (m_sceneLoaded)
     {
@@ -3698,7 +3740,9 @@ void EditorApp::UploadLight(const EditorLight &light, uint64_t uniqueID, QrResul
 void EditorApp::UploadLights()
 {
     const auto logFn = [this](const char *msg) { PrintMessage(msg, this); };
-    QrResult lastResult = m_runtime.UploadLights(m_instance, 0.0, false, logFn);
+    const bool animateStyles = ShouldAnimateEditorLightStyles(
+        m_editorMode, m_previewLightStyles, m_runtime.particleEmitters);
+    QrResult lastResult = m_runtime.UploadLights(m_instance, m_frameTimeSeconds, animateStyles, logFn);
 
     if (m_torchMode && lastResult == QR_SUCCESS)
     {
@@ -4216,10 +4260,8 @@ void EditorApp::RefreshGeneratedLightsIfSettingsChanged()
 
 void EditorApp::UploadEmissiveLights()
 {
-    const float timeSeconds = float(
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - m_startTime).count());
     m_runtime.UploadEmissiveLights(
-        m_instance, timeSeconds, nullptr,
+        m_instance, float(m_frameTimeSeconds), nullptr,
         [this](const char *msg) { PrintMessage(msg, this); });
 }
 
