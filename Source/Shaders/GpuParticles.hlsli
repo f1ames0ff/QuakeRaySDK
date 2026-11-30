@@ -58,7 +58,9 @@ bool gpuParticleBucketIsAdditive(uint bucket)
 #define GPU_PARTICLE_FLAG_VECTOR_FIELDS (1u << 2)
 #define GPU_PARTICLE_FLAG_SELF_LIT      (1u << 3)
 #define GPU_PARTICLE_FLAG_ADDITIVE      (1u << 4)
-#define GPU_PARTICLE_FLAG_RESTING       (1u << 5)
+#define GPU_PARTICLE_FLAG_RESTING         (1u << 5)
+#define GPU_PARTICLE_FLAG_RESTING_MOVABLE (1u << 6)
+#define GPU_PARTICLE_FLAG_RESTING_DYNAMIC (1u << 7)
 
 #define GPU_VECTOR_FIELD_LUT_3D         0u
 #define GPU_VECTOR_FIELD_CURL_NOISE     1u
