@@ -162,10 +162,15 @@ if(QR_BUILD_TESTS)
         EditorAiTexture.cpp
         EditorAiWorkerClient.cpp
         EditorAiWorkerProtocol.cpp
-        EditorLightSelection.cpp
+        EditorDtalPipeline.cpp
         EditorGui.cpp
-        EditorSession.cpp
+        EditorLightSelection.cpp
         EditorMaterial.cpp
+        EditorOverlayPipeline.cpp
+        EditorSceneRuntime.cpp
+        EditorSession.cpp
+        EditorSettings.cpp
+        EditorSpatial.cpp
         EditorUi.cpp
         EditorViewport.cpp
         Scene.cpp

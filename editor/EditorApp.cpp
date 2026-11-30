@@ -2141,7 +2141,8 @@ void EditorApp::DestroyOverlayMaterials()
 
 void EditorApp::UploadOverlayGeometry(float timeSeconds)
 {
-    if (m_instance == nullptr || m_scene.overlaySurfaces.empty())
+    if (m_instance == nullptr ||
+        (m_scene.overlaySurfaces.empty() && !m_runtime.HasForceRasterizedSurfaces()))
     {
         return;
     }
@@ -2891,7 +2892,12 @@ void EditorApp::FlushPendingSceneUpdates()
         return;
     }
 
-    if (m_materialsChanged)
+    if (!m_materialsChanged)
+    {
+        RefreshGeneratedLightsIfSettingsChanged();
+    }
+
+    if (m_materialsChanged || m_runtime.HasForceRasterizedSetChanged())
     {
         m_materialsChanged = false;
         if (UploadStaticGeometry())
@@ -2899,8 +2905,6 @@ void EditorApp::FlushPendingSceneUpdates()
             PrintMessage("materials applied: static scene re-uploaded", this);
         }
     }
-
-    RefreshGeneratedLightsIfSettingsChanged();
 }
 
 void EditorApp::MaintainFlyLookCapture()
@@ -4270,8 +4274,24 @@ void EditorApp::ResetEntityEmitterLight(int32_t lightIndex)
     const EditorLight &light = m_scene.lights[size_t(lightIndex)];
     if (light.emitterUniqueID == 0)
     {
-        if (const EditorLight *base =
-                BaselineMapLightAt(lightIndex, m_scene.lights, m_baselineMapLights))
+        if (m_mapLightGroupEdit && !light.className.empty())
+        {
+            const std::string targetLower = LowercaseName(light.className);
+            for (size_t i = 0; i < m_scene.lights.size(); ++i)
+            {
+                if (m_scene.lights[i].emitterUniqueID == 0 &&
+                    LowercaseName(m_scene.lights[i].className) == targetLower)
+                {
+                    if (const EditorLight *base =
+                            BaselineMapLightAt(int32_t(i), m_scene.lights, m_baselineMapLights))
+                    {
+                        m_scene.lights[i] = *base;
+                    }
+                }
+            }
+        }
+        else if (const EditorLight *base =
+                     BaselineMapLightAt(lightIndex, m_scene.lights, m_baselineMapLights))
         {
             m_scene.lights[size_t(lightIndex)] = *base;
         }
@@ -4534,6 +4554,19 @@ void EditorApp::ClearSelection()
     m_pickCluster = 0;
 }
 
+void EditorApp::ClearLightSelection()
+{
+    m_selectedLight = -1;
+    m_selectedCustomLight = -1;
+    m_selectedLights.clear();
+    m_selectedCustomLights.clear();
+    if (m_editorMode == EditorMode::Light)
+    {
+        m_hasPickPoint = false;
+        m_pickCluster = 0;
+    }
+}
+
 EditorLight *EditorApp::SelectedLight()
 {
     if (m_selectedLight >= 0 && size_t(m_selectedLight) < m_scene.lights.size())
@@ -4761,8 +4794,6 @@ void EditorApp::PasteCopiedLights()
     m_selectedLights.clear();
     m_selectedCustomLights = std::move(newIndices);
     m_selectedCustomLight = m_selectedCustomLights.back();
-    m_selectedSurface = -1;
-    m_selectedFace = -1;
     m_lightTab = 1;
 
     const EditorLight &last = m_customLights[size_t(m_selectedCustomLight)];
@@ -4797,23 +4828,28 @@ std::vector<int32_t> CollectUniqueIndicesDesc(const std::vector<int32_t> &multi,
 
 std::string FormatLightRemoveMessage(size_t removedEntity, int32_t lastEntityIdx,
                                      size_t removedCustom, int32_t lastCustomIdx,
-                                     size_t disabledEmitters)
+                                     size_t disabledProtected)
 {
     const size_t totalRemoved = removedEntity + removedCustom;
-    if (totalRemoved == 1 && disabledEmitters == 0)
+    if (totalRemoved == 1 && disabledProtected == 0)
     {
         return (removedEntity == 1) ? ("light " + std::to_string(lastEntityIdx) + ": removed")
                                     : ("custom " + std::to_string(lastCustomIdx) + ": removed");
+    }
+    if (totalRemoved > 0 && disabledProtected > 0)
+    {
+        return "removed " + std::to_string(totalRemoved) + " lights, disabled " +
+               std::to_string(disabledProtected) + " model lights";
     }
     if (totalRemoved > 0)
     {
         return "removed " + std::to_string(totalRemoved) + " lights";
     }
-    if (disabledEmitters == 1)
+    if (disabledProtected == 1)
     {
-        return "emitter " + std::to_string(lastEntityIdx) + ": disabled";
+        return "light " + std::to_string(lastEntityIdx) + ": disabled";
     }
-    return "disabled " + std::to_string(disabledEmitters) + " emitter lights";
+    return "disabled " + std::to_string(disabledProtected) + " model lights";
 }
 } // namespace
 
@@ -4829,24 +4865,32 @@ void EditorApp::RemoveSelectedLights()
         return;
     }
 
+    const std::vector<std::string> lightModels = ActiveLightModels();
     size_t removedEntity = 0;
     size_t disabledEmitters = 0;
+    size_t disabledMapModels = 0;
     int32_t lastEntityIdx = -1;
     for (int32_t idx : entityIndices)
     {
         lastEntityIdx = idx;
-        if (m_scene.lights[size_t(idx)].emitterUniqueID == 0)
+        EditorLight &light = m_scene.lights[size_t(idx)];
+        if (light.emitterUniqueID != 0)
         {
-            m_scene.lights.erase(m_scene.lights.begin() + std::ptrdiff_t(idx));
-            removedEntity++;
+            EditorEmitterLightOverride ov = EffectiveEmitterOverride(idx);
+            ov.enabled = false;
+            ov.groupEdit = false;
+            ApplyEntityEmitterEdit(idx, ov, false);
+            disabledEmitters++;
             continue;
         }
-
-        EditorEmitterLightOverride ov = EffectiveEmitterOverride(idx);
-        ov.enabled = false;
-        ov.groupEdit = false;
-        ApplyEntityEmitterEdit(idx, ov, false);
-        disabledEmitters++;
+        if (IsProtectedModelLight(m_scene, light, lightModels))
+        {
+            light.enabled = false;
+            disabledMapModels++;
+            continue;
+        }
+        m_scene.lights.erase(m_scene.lights.begin() + std::ptrdiff_t(idx));
+        removedEntity++;
     }
 
     if (disabledEmitters > 0)
@@ -4863,7 +4907,7 @@ void EditorApp::RemoveSelectedLights()
         removedCustom++;
     }
 
-    ClearSelection();
+    ClearLightSelection();
     FinishGizmoDrag(false);
     FinishLightGrab(false);
     m_customPlacing = false;
@@ -4871,8 +4915,9 @@ void EditorApp::RemoveSelectedLights()
     m_hoverLight = -1;
     m_hoverCustomLight = -1;
 
-    const std::string msg = FormatLightRemoveMessage(removedEntity, lastEntityIdx, removedCustom,
-                                                     lastCustomIdx, disabledEmitters);
+    const std::string msg =
+        FormatLightRemoveMessage(removedEntity, lastEntityIdx, removedCustom, lastCustomIdx,
+                                 disabledEmitters + disabledMapModels);
     PrintMessage(msg.c_str(), this);
 }
 
@@ -4901,7 +4946,7 @@ void EditorApp::RemoveSelectedCustomLight()
         m_hoverCustomLight = -1;
         if (m_selectedLights.empty())
         {
-            ClearSelection();
+            ClearLightSelection();
         }
         else
         {
@@ -4932,7 +4977,7 @@ void EditorApp::RemoveSelectedCustomLight()
     {
         // The lights past the removed one shift down, so an index that named one of them would now
         // silently name its neighbour: drop the selection rather than point at a different light.
-        ClearSelection();
+        ClearLightSelection();
     }
     else
     {
@@ -4963,8 +5008,6 @@ void EditorApp::SelectLight(int32_t index, bool custom)
     {
         m_selectedLights.push_back(index);
     }
-    m_selectedSurface = -1;
-    m_selectedFace = -1;
 
     const EditorLight &light = lights[size_t(index)];
 
@@ -5061,8 +5104,6 @@ void EditorApp::CommitMarqueeSelection()
     const MarqueeLightSelectionResult res =
         SelectVisibleLightsInMarquee(cam, m_scene.lights, m_customLights, query);
 
-    m_selectedSurface = -1;
-    m_selectedFace = -1;
     m_selectedLights = res.mapIndices;
     m_selectedCustomLights = res.customIndices;
     SyncPrimaryLightSelection();
@@ -5070,7 +5111,7 @@ void EditorApp::CommitMarqueeSelection()
     const size_t total = TotalSelectedLights();
     if (total == 0)
     {
-        ClearSelection();
+        ClearLightSelection();
         PrintMessage("marquee: no visible lights in selection box", this);
         return;
     }
@@ -6844,7 +6885,7 @@ void EditorApp::DrawPanel(float deltaSeconds)
 
                 if (ImGui::Button("Clear selection"))
                 {
-                    ClearSelection();
+                    ClearLightSelection();
                 }
 
                 ImGui::Separator();
@@ -7079,17 +7120,17 @@ void EditorApp::DrawGlobalSettings()
         // level-wide action of the tab the fog belongs to rather than a material edit.
         ImGui::Separator();
 
-        if (ImGui::Button("Regenerate from map"))
+        if (ImGui::Button("Generate lights from map"))
         {
             m_regenPrompt = 1;
         }
 
-        LogRect("regenerate from map");
+        LogRect("generate lights from map");
 
         if (ImGui::IsItemHovered())
         {
-            ImGui::SetTooltip("Restore the level's standard predefined lights from the map and "
-                              "save them to qray.lights.yaml.");
+            ImGui::SetTooltip("Parse the map's light sources into dlights and save them to "
+                              "qray.lights.yaml.");
         }
     }
 
@@ -7338,15 +7379,15 @@ void EditorApp::DrawMaterials()
         {
             changed |= ImGui::Checkbox("Exact normals##model", &material.exactNormals);
 
-            // The game's force_rasterize only reaches alias models and sprites, which this editor
-            // does not upload, and the SDK's upload info has no such flag. The checkbox exists so
-            // the key survives a trip through the editor, and the tooltip says it changes nothing.
+            // Draws alias/sprite models using this material in the rasterized path instead of
+            // ray-tracing so attached lights do not cast self-shadows from them.
             changed |= ImGui::Checkbox("Force rasterize##model", &material.forceRasterize);
 
             if (ImGui::IsItemHovered())
             {
-                ImGui::SetTooltip("The game reads this for alias models and sprites only; "
-                                  "BSP surfaces and the traced path ignore it.");
+                ImGui::SetTooltip("Draw alias/sprite models using this material in the rasterized "
+                                  "path instead of ray-tracing (prevents self-shadowing from "
+                                  "attached lights).");
             }
         }
 
@@ -8729,7 +8770,7 @@ std::vector<EditorLevelLight> EditorApp::LevelLights() const
 
 bool EditorApp::ShouldWriteEmptyLightsBlock() const
 {
-    return !m_scene.bspLights.empty() || m_levelDocument.ReadLevel(m_sessionPaths.level).hasLights;
+    return m_levelDocument.ReadLevel(m_sessionPaths.level).hasLights;
 }
 
 EditorLevelSky EditorApp::LevelSky() const
@@ -9236,7 +9277,7 @@ void EditorApp::LoadGameConfigGlobals()
 
     // The lighting model decides whether a light entity is a light source at all, so say which one
     // the file asked for: a viewport that ignores it looks lit when the game's frame is not.
-    if (m_settings.truelight > 0.0f && !m_scene.usesExternalLightingModel)
+    if (!m_scene.lights.empty() && m_settings.truelight > 0.0f && !m_scene.usesExternalLightingModel)
     {
         std::snprintf(message, sizeof(message),
                       "lights: materials lighting (rt_truelight %.1f), %d map lights not uploaded",
@@ -9657,7 +9698,7 @@ void EditorApp::DiscardSession()
     FinishEffectGizmoDrag(false);
     if (m_sceneLoaded)
     {
-        m_scene.lights = m_scene.bspLights;
+        m_scene.lights.clear();
     }
     m_settings = m_baselineSettings;
     m_sun = m_baselineSun;
@@ -9749,7 +9790,7 @@ void EditorApp::ResetSession()
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
-    m_scene.lights = m_scene.bspLights;
+    m_scene.lights.clear();
 
     LoadMaterialsSession();
     LoadLightsSession();
@@ -10456,11 +10497,224 @@ void EditorApp::DrawResetPrompt()
     }
 }
 
+std::vector<std::string> EditorApp::ActiveLightModels() const
+{
+    if (!m_lightModelsInitialized)
+    {
+        return DefaultEditorLightModels();
+    }
+    return ParseEditorLightModelList(m_lightModelsText);
+}
+
+void EditorApp::ResetLightModelsToDefault()
+{
+    m_lightModelsText = FormatEditorLightModelList(DefaultEditorLightModels());
+    m_lightModelsInitialized = true;
+}
+
+bool EditorApp::EnsureBspLightsExtracted()
+{
+    if (!m_sceneLoaded)
+    {
+        return false;
+    }
+    if (m_scene.bspLightsExtracted && m_scene.bspLightsMultiplayer == m_multiplayerMode)
+    {
+        return true;
+    }
+
+    EditorSceneLoadOptions options;
+    options.assets = &m_assets;
+    options.multiplayer = m_multiplayerMode;
+    options.includeInlineSubmodels = true;
+    options.parseBspLights = true;
+
+    std::vector<EditorLight> extracted;
+    std::string error;
+    if (!ExtractEditorSceneBspLights(m_scenePath, m_scene, extracted, error, options))
+    {
+        PrintMessage(("session: failed to generate map lights: " + error).c_str(), this);
+        Notify("failed to generate map lights: " + error);
+        return false;
+    }
+    m_scene.bspLights = std::move(extracted);
+    m_scene.bspLightsExtracted = true;
+    m_scene.bspLightsMultiplayer = m_multiplayerMode;
+    return true;
+}
+
+const EditorAliasInstance *EditorApp::FindSelectedAliasInstance() const
+{
+    if (m_selectedSurface < 0 || size_t(m_selectedSurface) >= m_scene.surfaces.size())
+    {
+        return nullptr;
+    }
+    const EditorSurface &surf = m_scene.surfaces[size_t(m_selectedSurface)];
+    if (m_selectedFace < 0 || size_t(m_selectedFace) >= surf.faces.size())
+    {
+        return nullptr;
+    }
+    const uint32_t aliasId = surf.faces[size_t(m_selectedFace)].aliasInstanceId;
+    if (aliasId == 0u)
+    {
+        return nullptr;
+    }
+    for (const EditorAliasInstance &inst : m_scene.aliasInstances)
+    {
+        if (inst.aliasInstanceId == aliasId)
+        {
+            return &inst;
+        }
+    }
+    return nullptr;
+}
+
+void EditorApp::EnableEmitterLightsByUniqueIds(const std::vector<uint64_t> &uids)
+{
+    if (uids.empty())
+    {
+        return;
+    }
+    bool anyChanged = false;
+    for (uint64_t uid : uids)
+    {
+        for (size_t i = 0; i < m_scene.lights.size(); i++)
+        {
+            if (m_scene.lights[i].emitterUniqueID == uid)
+            {
+                EditorEmitterLightOverride ov = EffectiveEmitterOverride(int32_t(i));
+                ov.enabled = true;
+                ov.groupEdit = false;
+                ApplyEntityEmitterEdit(int32_t(i), ov, false);
+                anyChanged = true;
+                break;
+            }
+        }
+    }
+    if (anyChanged)
+    {
+        ReapplyGeneratedLights();
+    }
+}
+
+void EditorApp::GenerateOrRestoreLightForAliasInstance(uint32_t aliasInstanceId)
+{
+    if (!m_sceneLoaded || aliasInstanceId == 0u)
+    {
+        return;
+    }
+    const EditorAliasInstance *inst = nullptr;
+    for (const EditorAliasInstance &cand : m_scene.aliasInstances)
+    {
+        if (cand.aliasInstanceId == aliasInstanceId)
+        {
+            inst = &cand;
+            break;
+        }
+    }
+    if (inst == nullptr)
+    {
+        return;
+    }
+
+    const int32_t existingBefore = FindEditorLightForAliasInstance(m_scene, *inst);
+    EnsureBspLightsExtracted();
+    const ModelLightRestoreResult res =
+        RestoreLightsForAliasInstances(m_scene, m_scene.bspLights, { inst });
+    EnableEmitterLightsByUniqueIds(res.emitterUniqueIDsToEnable);
+
+    if (res.added > 0u || res.reenabledMap > 0u)
+    {
+        m_levelTouched = true;
+    }
+
+    const int32_t lightIdx = FindEditorLightForAliasInstance(m_scene, *inst);
+    if (lightIdx >= 0)
+    {
+        SelectLight(lightIdx, false);
+        m_editorMode = EditorMode::Light;
+        m_lightTab = 0;
+    }
+
+    if (res.added > 0u)
+    {
+        PrintMessage("light: generated model light", this);
+        Notify("generated model light");
+    }
+    else if (res.reenabledMap > 0u || !res.emitterUniqueIDsToEnable.empty())
+    {
+        PrintMessage("light: enabled model light", this);
+        Notify("enabled model light");
+    }
+    else if (existingBefore >= 0)
+    {
+        PrintMessage("light: selected attached light", this);
+    }
+}
+
+namespace
+{
+
+void DrawRegenLightModelsRow(std::string &text, bool &initialized, float scale,
+                             const std::function<void()> &resetDefaults)
+{
+    ImGui::TextUnformatted("Light models:");
+    const float resetW = EditorGuiFitButtonWidth("Reset");
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float inputW = std::max(160.0f * scale, ImGui::GetContentRegionAvail().x - resetW - spacing);
+    char modelBuf[512] = {};
+    std::snprintf(modelBuf, sizeof(modelBuf), "%s", text.c_str());
+    ImGui::SetNextItemWidth(inputW);
+    if (ImGui::InputTextWithHint("##light_models", "flame.mdl flame2.mdl ...", modelBuf,
+                                 sizeof(modelBuf)))
+    {
+        text = modelBuf;
+        initialized = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset##light_models_reset", ImVec2(resetW, 0.0f)))
+    {
+        resetDefaults();
+    }
+}
+
+void DrawRegenActionRow(int32_t &answer, float scale,
+                        const std::function<void(const char *)> &noteRect)
+{
+    const float btnH = std::max(30.0f * scale, ImGui::GetFrameHeight() + 4.0f * scale);
+    const float buttonWidth =
+        (ImGui::GetContentRegionAvail().x - 2.0f * ImGui::GetStyle().ItemSpacing.x) / 3.0f;
+
+    if (ImGui::Button("Model lights", ImVec2(buttonWidth, btnH)))
+    {
+        answer = 1;
+    }
+    noteRect("Model lights");
+    ImGui::SameLine();
+    if (ImGui::Button("All map lights", ImVec2(buttonWidth, btnH)))
+    {
+        answer = 2;
+    }
+    noteRect("All map lights");
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(buttonWidth, btnH)))
+    {
+        answer = 3;
+    }
+    noteRect("Cancel");
+}
+
+} // namespace
+
 void EditorApp::DrawRegenPrompt()
 {
     if (m_regenPrompt == 0)
     {
         return;
+    }
+    if (!m_lightModelsInitialized)
+    {
+        ResetLightModelsToDefault();
     }
 
     const ImGuiViewport *viewport = ImGui::GetMainViewport();
@@ -10470,13 +10724,12 @@ void EditorApp::DrawRegenPrompt()
                                    viewport->Pos.y + viewport->Size.y * 0.5f),
                             ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(
-        ImVec2(std::min(viewport->Size.x - 32.0f * scale, 560.0f * scale), 0.0f),
+        ImVec2(std::min(viewport->Size.x - 32.0f * scale, 600.0f * scale), 0.0f),
         ImGuiCond_Always);
 
     bool open = true;
     int32_t answer = 0;
     std::string layout;
-
     const auto noteRect = [&layout](const char *label) {
         const ImVec2 min = ImGui::GetItemRectMin();
         const ImVec2 max = ImGui::GetItemRectMax();
@@ -10485,38 +10738,21 @@ void EditorApp::DrawRegenPrompt()
                   std::to_string(int(max.y));
     };
 
-    if (ImGui::Begin("Regenerate from map?", &open,
+    if (ImGui::Begin("Generate lights from map?", &open,
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoResize))
     {
-        ImGui::TextWrapped("This restores all predefined lights from the map into the standard "
-                           "Entity lights list, resets emitter light overrides, and saves the "
-                           "level's lights to qray.lights.yaml (created if missing).");
+        ImGui::TextWrapped("Restore or generate dlights for matching light models without adding "
+                           "other room lights, or regenerate all predefined lights from the map.");
+        ImGui::Spacing();
+        DrawRegenLightModelsRow(m_lightModelsText, m_lightModelsInitialized, scale,
+                                [this]() { ResetLightModelsToDefault(); });
         ImGui::Spacing();
         ImGui::TextWrapped("%s", m_sessionPaths.lights.c_str());
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
-
-        const float btnH = std::max(30.0f * scale, ImGui::GetFrameHeight() + 4.0f * scale);
-        const float buttonWidth =
-            (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-
-        if (ImGui::Button("Yes", ImVec2(buttonWidth, btnH)))
-        {
-            answer = 1;
-        }
-
-        noteRect("Yes");
-
-        ImGui::SameLine();
-
-        if (ImGui::Button("No", ImVec2(buttonWidth, btnH)))
-        {
-            answer = 2;
-        }
-
-        noteRect("No");
+        DrawRegenActionRow(answer, scale, noteRect);
 
         const ImVec2 pos = ImGui::GetWindowPos();
         const ImVec2 size = ImGui::GetWindowSize();
@@ -10528,46 +10764,68 @@ void EditorApp::DrawRegenPrompt()
     ImGui::End();
 
     const uint64_t layoutKey = std::hash<std::string>{}(layout) | 1u;
-
     if (layoutKey != m_loggedRegenLayout)
     {
         m_loggedRegenLayout = layoutKey;
         PrintMessage(("panel regen prompt:" + layout).c_str(), this);
     }
 
-    if (answer == 0 && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+    if (answer == 0 && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || !open))
     {
-        answer = 2;
-    }
-
-    if (answer == 0 && !open)
-    {
-        answer = 2;
+        answer = 3;
     }
 
     if (answer == 1)
     {
         m_regenPrompt = 0;
-        RegenerateLightModels();
+        RegenerateConfiguredModelLights();
     }
     else if (answer == 2)
+    {
+        m_regenPrompt = 0;
+        RegenerateLightModels();
+    }
+    else if (answer == 3)
     {
         m_regenPrompt = 0;
         PrintMessage("session: regenerate dismissed", this);
     }
 }
 
-void EditorApp::RegenerateLightModels()
+void EditorApp::RegenerateConfiguredModelLights()
 {
     if (!m_sceneLoaded)
     {
         return;
     }
 
-    m_scene.lights = m_scene.bspLights;
-    m_emitterLightOverrides.clear();
-    ReapplyGeneratedLights();
-    ClearSelection();
+    const std::vector<std::string> lightModels = ActiveLightModels();
+    std::vector<const EditorAliasInstance *> targets;
+    for (const EditorAliasInstance &inst : m_scene.aliasInstances)
+    {
+        if (EditorAliasMatchesLightModelList(inst, lightModels))
+        {
+            targets.push_back(&inst);
+        }
+    }
+
+    if (targets.empty())
+    {
+        PrintMessage("session: no matching light models found", this);
+        Notify("no matching light models found");
+        return;
+    }
+
+    if (!EnsureBspLightsExtracted())
+    {
+        return;
+    }
+
+    const ModelLightRestoreResult res =
+        RestoreLightsForAliasInstances(m_scene, m_scene.bspLights, targets);
+    EnableEmitterLightsByUniqueIds(res.emitterUniqueIDsToEnable);
+
+    ClearLightSelection();
     FinishGizmoDrag(false);
     FinishLightGrab(false);
     m_customPlacing = false;
@@ -10577,7 +10835,9 @@ void EditorApp::RegenerateLightModels()
 
     const bool hasPersistedLights =
         m_levelDocument.Exists() && m_levelDocument.ReadLevel(m_sessionPaths.level).hasLights;
-    if (LevelFingerprint() != m_levelFingerprint || !hasPersistedLights)
+    if (LevelFingerprint() != m_levelFingerprint ||
+        m_emitterLightOverrides != m_baselineEmitterOverrides ||
+        (!LevelLights().empty() && !hasPersistedLights))
     {
         if (!SaveLevelLightsSession())
         {
@@ -10594,9 +10854,62 @@ void EditorApp::RegenerateLightModels()
     m_baselineEmitterOverrides = m_emitterLightOverrides;
     ClearDirtyFlagIfClean();
 
+    const size_t restored = res.added + res.reenabledMap + res.emitterUniqueIDsToEnable.size();
+    const std::string countText = std::to_string(restored);
+    const std::string msg = restored > 0u ? ("restored " + countText + " model lights")
+                                          : std::string("all model lights already active");
+    PrintMessage(("session: " + msg).c_str(), this);
+    Notify(msg);
+}
+
+void EditorApp::RegenerateLightModels()
+{
+    if (!m_sceneLoaded || !EnsureBspLightsExtracted())
+    {
+        return;
+    }
+
+    m_scene.lights = m_scene.bspLights;
+    m_emitterLightOverrides.clear();
+    ReapplyGeneratedLights();
+    ClearLightSelection();
+    FinishGizmoDrag(false);
+    FinishLightGrab(false);
+    m_customPlacing = false;
+    m_customCloning = -1;
+    m_hoverLight = -1;
+    m_hoverCustomLight = -1;
+
+    const bool hasPersistedLights =
+        m_levelDocument.Exists() && m_levelDocument.ReadLevel(m_sessionPaths.level).hasLights;
+    if (LevelFingerprint() != m_levelFingerprint ||
+        (!LevelLights().empty() && !hasPersistedLights))
+    {
+        if (!SaveLevelLightsSession())
+        {
+            return;
+        }
+        if (m_touchedMaterials.empty())
+        {
+            m_sessionDirty = false;
+        }
+    }
+
+    m_baselineCustomLights = m_customLights;
+    m_baselineMapLights = m_scene.lights;
+    m_baselineEmitterOverrides = m_emitterLightOverrides;
+    ClearDirtyFlagIfClean();
+
+    if (m_scene.lights.empty())
+    {
+        PrintMessage("session: no map lights found", this);
+        Notify("no map lights found");
+        return;
+    }
+
     const std::string countText = std::to_string(m_scene.lights.size());
-    PrintMessage(("session: regenerated " + countText + " map lights").c_str(), this);
-    Notify("regenerated " + countText + " map lights");
+    PrintMessage(("session: generated " + countText + " map lights").c_str(), this);
+    Notify("generated " + countText + " map lights");
 }
 
 void EditorApp::DrawNotification()
@@ -10995,6 +11308,10 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
     CreateUi();
     m_window.GetClientSize(m_clientWidth, m_clientHeight);
     InitEditorSessionMode();
+    if (!m_lightModelsInitialized)
+    {
+        ResetLightModelsToDefault();
+    }
     if (m_noPanel)
     {
         SetCursorMode(false);
