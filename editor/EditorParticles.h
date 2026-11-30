@@ -25,6 +25,8 @@
 #include <qray/qray.h>
 
 class EditorAssetSource;
+struct EditorScene;
+struct EditorLight;
 
 enum class EditorParticlePreset : uint32_t
 {
@@ -36,6 +38,7 @@ enum class EditorParticlePreset : uint32_t
     WindDust,
     QuakeRetroShotgun,
     QuakeRetroBlood,
+    ElectricShortCircuit,
     Count,
 };
 
@@ -74,6 +77,11 @@ struct EditorParticleEmitterDef
     bool additiveBlend = true;
     std::string textureName;
     uint32_t cluster = 0u;
+    bool lightStyleAuto = false;
+    int32_t lightStyleIndex = 0;
+    QrParticleLightStyleMode lightStyleMode = QR_PARTICLE_LIGHT_STYLE_NONE;
+    float lightStyleThreshold = 0.18f;
+    float lightStyleCooldown = 0.08f;
 };
 
 struct EditorVectorFieldDef
@@ -106,7 +114,14 @@ struct EditorFgaGrid
 
 const char *EditorParticlePresetLabel(EditorParticlePreset preset);
 const char *EditorParticleRenderModeLabel(QrGpuParticleRenderMode mode);
+const char *EditorParticleLightStyleModeLabel(QrParticleLightStyleMode mode);
 const char *EditorVectorFieldKindLabel(QrVectorFieldKind kind);
+
+uint32_t ResolveEditorEmitterLightStyle(const EditorParticleEmitterDef &def,
+                                        const EditorScene &scene,
+                                        const std::vector<EditorLight> &customLights,
+                                        float maxSearchUnits = 256.0f,
+                                        float *outDistanceUnits = nullptr);
 
 void ApplyEditorParticlePreset(EditorParticlePreset preset, EditorParticleEmitterDef &ioDef);
 

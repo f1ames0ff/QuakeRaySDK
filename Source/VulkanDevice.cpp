@@ -1511,22 +1511,16 @@ struct GpuParticleFrameBuilder
 
         if (dt > 0.0f)
         {
+            const RhiGpuParticlePass::LightStyleTableView styleView{
+                globalUniform != nullptr ? globalUniform->lightStyleScales : nullptr,
+                QR_LIGHT_STYLE_COUNT,
+            };
             for (size_t i = 0; i < dev.activeParticleEmitters.size(); i++)
             {
-                const QrParticleEmitterInfo &emitter = dev.activeParticleEmitters[i];
-                if (emitter.spawnRate <= 0.0f)
-                {
-                    continue;
-                }
-                dev.activeEmitterAccumulators[i] += emitter.spawnRate * dt;
-                const uint32_t emitCount = static_cast<uint32_t>(std::floor(dev.activeEmitterAccumulators[i]));
-                if (emitCount > 0u)
-                {
-                    dev.activeEmitterAccumulators[i] -= float(emitCount);
-                    QrParticleBurstInfo burst = emitter.burst;
-                    burst.count = emitCount;
-                    outSpawns.push_back({ burst, dev.activeEmitterTextureIndices[i] });
-                }
+                RhiGpuParticlePass::StepEmitterSpawns(dev.activeParticleEmitters[i],
+                                                      dev.activeEmitterTextureIndices[i], dt,
+                                                      styleView, dev.activeEmitterStates[i],
+                                                      outSpawns);
             }
         }
 
@@ -3476,30 +3470,30 @@ QrResult VulkanDevice::UploadParticleEmitters(uint32_t count, const QrParticleEm
     }
 
     std::lock_guard<std::mutex> lock(gpuParticleMutex);
-    std::unordered_map<uint64_t, float> prevAccumulators;
+    std::unordered_map<uint64_t, RhiGpuParticlePass::EmitterRuntimeState> prevStates;
     for (size_t i = 0; i < activeParticleEmitters.size(); i++)
     {
         if (activeParticleEmitters[i].uniqueID != 0u)
         {
-            prevAccumulators[activeParticleEmitters[i].uniqueID] = activeEmitterAccumulators[i];
+            prevStates[activeParticleEmitters[i].uniqueID] = activeEmitterStates[i];
         }
     }
 
-    std::vector<float> accumulators(count, 0.0f);
+    std::vector<RhiGpuParticlePass::EmitterRuntimeState> states(count);
     for (uint32_t i = 0; i < count; i++)
     {
         if (converted[i].uniqueID != 0u)
         {
-            const auto it = prevAccumulators.find(converted[i].uniqueID);
-            if (it != prevAccumulators.end())
+            const auto it = prevStates.find(converted[i].uniqueID);
+            if (it != prevStates.end())
             {
-                accumulators[i] = it->second;
+                states[i] = it->second;
             }
         }
     }
 
     activeParticleEmitters = std::move(converted);
-    activeEmitterAccumulators = std::move(accumulators);
+    activeEmitterStates = std::move(states);
     activeEmitterTextureIndices = std::move(textureIndices);
     return QR_SUCCESS;
 }
@@ -3509,7 +3503,8 @@ QrResult VulkanDevice::ResetGpuParticles()
     std::lock_guard<std::mutex> lock(gpuParticleMutex);
     pendingParticleBursts.clear();
     pendingParticleBurstTextureIndices.clear();
-    std::fill(activeEmitterAccumulators.begin(), activeEmitterAccumulators.end(), 0.0f);
+    std::fill(activeEmitterStates.begin(), activeEmitterStates.end(),
+              RhiGpuParticlePass::EmitterRuntimeState{});
     gpuParticleSimTime = 0.0f;
     if (rhiGpuParticlePass != nullptr)
     {

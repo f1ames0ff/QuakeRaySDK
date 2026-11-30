@@ -1903,6 +1903,10 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
     const float activeSunIntensity = ResolveEditorSunIntensity(settings, sun);
     BuildEditorFrameParams(settings, toSun, toMoon, celestialRotRad, activeSunIntensity, viewerPos,
                            scene.hasSkyFlatColor ? scene.skyFlatColor : nullptr, outFrameParams);
+    for (int32_t i = 1; i < kEditorStyleCount; i++)
+    {
+        outFrameParams.textures.lightStyleScales[i] = EvaluateEditorLightStyle(i, ioDraw.currentTime);
+    }
     ApplyEditorResolutionParams(instance, settings, clientWidth, clientHeight,
                                 outFrameParams.resolution);
 
@@ -2078,7 +2082,9 @@ void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const Editor
     for (size_t i = 0; i < particleEmitters.size(); i++)
     {
         const EditorParticleEmitterDef &def = particleEmitters[i];
-        if (!def.enabled || def.spawnRate <= 0.0f)
+        const bool flickerBurstActive =
+            def.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST && def.burstCount > 0u;
+        if (!def.enabled || (def.spawnRate <= 0.0f && !flickerBurstActive))
         {
             continue;
         }
@@ -2101,6 +2107,10 @@ void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const Editor
         info.spawnRate = def.spawnRate;
         info.burst = BuildEditorBurstQuakeUnits(def, mat);
         info.burst.cluster = cluster;
+        info.lightStyleIndex = ResolveEditorEmitterLightStyle(def, scene, customLights);
+        info.lightStyleMode = def.lightStyleMode;
+        info.lightStyleThreshold = std::max(0.0f, def.lightStyleThreshold);
+        info.lightStyleCooldown = std::max(0.0f, def.lightStyleCooldown);
         EditorMetersParticleEmitter(info);
         gpuEmitters.push_back(info);
     }

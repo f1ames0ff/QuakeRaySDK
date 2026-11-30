@@ -627,6 +627,7 @@ private:
     EditorParticlePreset m_burstTestPreset = EditorParticlePreset::ExplosionSparks;
     float m_burstTestScale = 1.0f;
     float m_burstTestEmissionScale = 1.0f;
+    bool m_previewLightStyles = true;
     float m_pickNormal[3] = { 0.0f, 0.0f, 1.0f };
     bool m_torchMode = false;
     bool m_customPlacing = false;
@@ -794,6 +795,7 @@ private:
     bool m_notifyActive = false;
 
     float m_frameTimeMs = 0.0f;
+    double m_frameTimeSeconds = 0.0;
     uint32_t m_clientWidth = 0;
     uint32_t m_clientHeight = 0;
     uint32_t m_framesSinceSceneLoad = 0;

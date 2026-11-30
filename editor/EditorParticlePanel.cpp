@@ -18,6 +18,7 @@
 #include "EditorApp.h"
 #include "EditorGui.h"
 #include "EditorParticles.h"
+#include "EditorSession.h"
 #include "EditorSpatial.h"
 
 #include <imgui.h>
@@ -830,6 +831,7 @@ struct ParticleUiContext
     const float *pickPoint = nullptr;
     const float *pickNormal = nullptr;
     EditorApp::ParticleGizmoState &gizmo;
+    bool &previewLightStyles;
 };
 
 void DrawParticleHdrBloomSection(EditorRenderSettings &settings,
@@ -877,6 +879,7 @@ void DrawBurstTesterTab(const ParticleUiContext &ctx, bool &clickArmed,
         EditorParticlePresetLabel(EditorParticlePreset::WindDust),
         EditorParticlePresetLabel(EditorParticlePreset::QuakeRetroShotgun),
         EditorParticlePresetLabel(EditorParticlePreset::QuakeRetroBlood),
+        EditorParticlePresetLabel(EditorParticlePreset::ElectricShortCircuit),
     };
     int32_t presetIdx = std::clamp(int32_t(preset) - 1, 0, kPresetCount - 1);
     if (EditorGuiCombo("burst_preset", &presetIdx, kPresetNames, kPresetCount))
@@ -981,6 +984,74 @@ void DrawEmitterAppearanceAndPhysics(EditorParticleEmitterDef &em, bool &dirty)
     dirty |= EditorGuiCheckbox("additive_blend", &em.additiveBlend);
 }
 
+void DrawEmitterLightStyleStatus(const ParticleUiContext &ctx, const EditorParticleEmitterDef &em)
+{
+    float distUnits = -1.0f;
+    const uint32_t resolved = ResolveEditorEmitterLightStyle(
+        em, ctx.runtime.scene, ctx.runtime.customLights, 256.0f, &distUnits);
+    if (resolved == QR_PARTICLE_NO_LIGHT_STYLE)
+    {
+        ImGui::TextDisabled("Auto-link: no animated light within 256 u");
+        return;
+    }
+    const char *name = resolved < uint32_t(kEditorStyleCount) ? kEditorStyleNames[resolved] : "custom";
+    ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Auto-linked: #%u %s (%.0f u)",
+                       resolved, name, distUnits);
+}
+
+void DrawEmitterLightStyleSection(const ParticleUiContext &ctx, EditorParticleEmitterDef &em,
+                                  bool &dirty)
+{
+    EditorGuiSectionHeader("Light Style Sync (Short-Circuit / Flicker)",
+                           "Drive emitter bursts or spawn rate from lightStyleScales[style].");
+    static constexpr const char *kStyleModes[5] = {
+        "None", "Modulate", "Flicker Burst (Short-Circuit)", "On Low", "On High"
+    };
+    int32_t modeIdx = std::clamp(int32_t(em.lightStyleMode), 0, 4);
+    if (EditorGuiCombo("light_style_mode", &modeIdx, kStyleModes, 5))
+    {
+        em.lightStyleMode = static_cast<QrParticleLightStyleMode>(modeIdx);
+        dirty = true;
+    }
+    if (em.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_NONE)
+    {
+        return;
+    }
+
+    dirty |= EditorGuiCheckbox("auto_nearest_light", &em.lightStyleAuto,
+                               { false, true, "Follow nearest animated light on map (<= 256 u)." });
+    if (em.lightStyleAuto)
+    {
+        DrawEmitterLightStyleStatus(ctx, em);
+    }
+    else
+    {
+        int32_t presetStyle = std::clamp(em.lightStyleIndex, 0, kEditorStyleCount - 1);
+        if (EditorGuiCombo("style_preset", &presetStyle, kEditorStyleNames, kEditorStyleCount))
+        {
+            em.lightStyleIndex = presetStyle;
+            dirty = true;
+        }
+        dirty |= EditorGuiSliderInt("style_index", &em.lightStyleIndex, 0,
+                                    int32_t(QR_LIGHT_STYLE_COUNT) - 1,
+                                    { false, true, "0..63 style index (12..63 = custom switchable)." });
+    }
+
+    const char *thrTip = em.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST
+                             ? "Minimum style brightness delta between frames to trigger a spark burst."
+                             : "Brightness cutoff for active emission.";
+    dirty |= EditorGuiSliderFloat("style_threshold", &em.lightStyleThreshold, 0.02f, 1.50f,
+                                  { false, true, thrTip, "%.2f" });
+    if (em.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST)
+    {
+        dirty |= EditorGuiSliderFloat("style_cooldown", &em.lightStyleCooldown, 0.0f, 1.0f,
+                                      { false, true, "Minimum seconds between short-circuit bursts.",
+                                        "%.2f s" });
+    }
+    EditorGuiCheckbox("preview_light_styles", &ctx.previewLightStyles,
+                      { false, true, "Animate light styles in real time inside editor viewport." });
+}
+
 void SpawnEmitterItem(const ParticleUiContext &ctx, int32_t &selectedIdx, const float pos[3])
 {
     EditorParticleEmitterDef em;
@@ -1051,7 +1122,8 @@ void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_
     int32_t presetIdx = static_cast<int32_t>(em.preset);
     static constexpr const char *kPresets[int32_t(EditorParticlePreset::Count)] = {
         "Custom", "ExplosionSparks", "MetalStrikeSparks", "LightningConcreteHit",
-        "FireEmbers", "WindDust", "QuakeRetroShotgun", "QuakeRetroBlood"
+        "FireEmbers", "WindDust", "QuakeRetroShotgun", "QuakeRetroBlood",
+        "ElectricShortCircuit"
     };
     if (EditorGuiCombo("apply_preset", &presetIdx, kPresets, int32_t(EditorParticlePreset::Count)))
     {
@@ -1068,6 +1140,7 @@ void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_
     DrawEmitterQuickBurstButton(ctx, em);
     DrawEmitterTransformAndRates(em, dirty);
     DrawEmitterAppearanceAndPhysics(em, dirty);
+    DrawEmitterLightStyleSection(ctx, em, dirty);
     if (dirty)
     {
         ctx.runtime.particlesDirty = true;
@@ -1432,7 +1505,7 @@ void EditorApp::DrawParticleEditorPanel()
     ViewBasis(side, up, fwd);
     const ParticleUiContext ctx{
         m_runtime, m_baselineSettings, m_instance, m_cameraPosition, fwd, m_hasPickPoint,
-        m_pickPoint, m_pickNormal, m_particleGizmo
+        m_pickPoint, m_pickNormal, m_particleGizmo, m_previewLightStyles
     };
     ParticleGizmoContext gCtx{
         m_runtime, m_selectedParticleEmitter, m_selectedVectorField, m_particleTab,

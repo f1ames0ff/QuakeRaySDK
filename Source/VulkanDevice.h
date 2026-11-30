@@ -58,6 +58,7 @@
 #include "ClusterLightLists.h"
 #include "RayStats.h"
 #include "CpuFrameProfiler.h"
+#include "RHI/RhiGpuParticlePass.h"
 
 namespace qray
 {
@@ -370,11 +371,11 @@ private:
     std::mutex                              gpuParticleMutex;
     uint32_t                                nextVectorFieldHandle = 1u;
     std::unordered_map<QrVectorField, uint32_t> vectorFieldSlots;
-    std::vector<QrVectorFieldVolume>        activeVectorFieldVolumes;
-    std::vector<uint32_t>                   activeVectorFieldAtlasSlots;
-    std::vector<QrParticleEmitterInfo>      activeParticleEmitters;
-    std::vector<float>                      activeEmitterAccumulators;
-    std::vector<uint32_t>                   activeEmitterTextureIndices;
+    std::vector<QrVectorFieldVolume>                      activeVectorFieldVolumes;
+    std::vector<uint32_t>                                 activeVectorFieldAtlasSlots;
+    std::vector<QrParticleEmitterInfo>                    activeParticleEmitters;
+    std::vector<RhiGpuParticlePass::EmitterRuntimeState>  activeEmitterStates;
+    std::vector<uint32_t>                                 activeEmitterTextureIndices;
     std::vector<QrParticleBurstInfo>        pendingParticleBursts;
     std::vector<uint32_t>                   pendingParticleBurstTextureIndices;
     float                                   gpuParticleSimTime = 0.0f;
