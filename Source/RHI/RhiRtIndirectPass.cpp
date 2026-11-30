@@ -735,7 +735,7 @@ bool RhiRtIndirectPass::CreatePassLayouts()
     }
     {
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Compute;
         desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_BLUE_NOISE));
 
@@ -743,7 +743,7 @@ bool RhiRtIndirectPass::CreatePassLayouts()
     }
     {
         nvrhi::BindlessLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Compute;
         desc.maxCapacity = CUBEMAP_TABLE_CAPACITY;
         desc.layoutType = nvrhi::BindlessLayoutDesc::LayoutType::Immutable;
         desc.addRegisterSpace(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_CUBEMAPS));
@@ -753,7 +753,7 @@ bool RhiRtIndirectPass::CreatePassLayouts()
     }
     {
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Compute;
         desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setSamplerOffset(0));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_RENDER_CUBEMAP));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_RENDER_CUBEMAP_ENV));
@@ -1138,16 +1138,9 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
 
     textureTable->TrackPendingTextures(pCommandList);
 
-    if (!PrepareRenderCubemapSet())
+    if (!PrepareCubemapSets(pCommandList))
     {
         return;
-    }
-
-    if (!dummyCubemapCleared && renderCubemapSetTexture == nullptr)
-    {
-        pCommandList->clearTextureFloat(dummyCubemapTexture, nvrhi::AllSubresources,
-                                        nvrhi::Color(0.f, 0.f, 0.f, 1.f));
-        dummyCubemapCleared = true;
     }
 
     const bool halfRes = numBounceRays >= HALF_RES_MIN_BOUNCE_RAYS &&
@@ -1523,6 +1516,23 @@ bool RhiRtIndirectPass::PrepareRenderCubemapSet()
     renderCubemapEnvSetTexture = renderCubemapEnvTexture.Get();
     renderCubemapSetSampler = renderCubemapSampler.Get();
     return true;
+}
+
+bool RhiRtIndirectPass::PrepareCubemapSets(nvrhi::ICommandList *pCommandList)
+{
+    if (!created || pCommandList == nullptr || !PrepareRenderCubemapSet())
+    {
+        return false;
+    }
+
+    if (!dummyCubemapCleared && renderCubemapSetTexture == nullptr && dummyCubemapTexture != nullptr)
+    {
+        pCommandList->clearTextureFloat(dummyCubemapTexture, nvrhi::AllSubresources,
+                                        nvrhi::Color(0.f, 0.f, 0.f, 1.f));
+        dummyCubemapCleared = true;
+    }
+
+    return cubemapTable != nullptr && renderCubemapSet != nullptr;
 }
 
 bool RhiRtIndirectPass::LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result)

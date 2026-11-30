@@ -51,6 +51,7 @@
 #define SMOKE_LIGHT_HLSLI_
 
 #include "Q2LightGrid.hlsli"
+#include "TransparencyFroxels.hlsli"
 
 #ifndef SMOKE_LIGHT_EXTERNAL_TLAS
 #define SMOKE_TLAS_SET 5
@@ -190,6 +191,21 @@ float smokeLightWeight(const ShLightEncoded e, const float3 p)
 float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed, const float strength, const float minLight)
 {
     const float3 toViewer = safeNormalize(globalUniform.cameraPosition.xyz - worldPos);
+
+    if (globalUniform.transparencyFroxelParams.x != 0u)
+    {
+        float3 froxel;
+        float  edgeFade;
+        if (q2SampleTransparencyFroxel(worldPos, -toViewer, froxel, edgeFade))
+        {
+            const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * edgeFade;
+            if (froxelBlend >= 0.999)
+            {
+                return max((froxel / 3.14159265) * (0.5 * strength), (float3)minLight);
+            }
+        }
+    }
+
     const float2 rnd      = float2(smokeHash(float3(seed, 1.7, 3.1)), smokeHash(float3(seed, 5.3, 7.9)));
 
     float3 light = (float3)0.0;

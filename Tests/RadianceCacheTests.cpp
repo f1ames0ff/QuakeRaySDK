@@ -102,11 +102,24 @@ std::vector<qray::RadianceCache::Lookup> FindCollidingBucketKeys(uint32_t needed
 
 void TestEntryLayout()
 {
-    CHECK(sizeof(qray::RadianceCacheEntry) == 32u, "the cache entry stays at 32 bytes");
+    CHECK(sizeof(qray::RadianceCacheEntry) == 16u, "the cache entry stays at 16 bytes");
     CHECK(qray::RadianceCache::kEntryCount == 262144u, "the cache has 2^18 entries");
     CHECK(qray::RadianceCache::kMaxSamples == 16u, "max sample window is capped at 16 for rapid decay");
     CHECK((qray::RadianceCache::kEntryCount & (qray::RadianceCache::kEntryCount - 1u)) == 0u,
           "the entry count is a power of two");
+
+    const float hdr[3] = { 1.5f, 0.25f, 12.75f };
+    const uint32_t packed = qray::RadianceCache::EncodeRgb9E5(hdr);
+    float unpacked[3] = {};
+    qray::RadianceCache::DecodeRgb9E5(packed, unpacked);
+    CHECK(std::fabs(unpacked[0] - hdr[0]) < 0.05f &&
+          std::fabs(unpacked[1] - hdr[1]) < 0.05f &&
+          std::fabs(unpacked[2] - hdr[2]) < 0.05f,
+          "RGB9E5 round-trip preserves HDR range");
+
+    const uint32_t packedMeta = qray::RadianceCache::PackKey2AndSamples(0x12345678u, 7u);
+    CHECK(qray::RadianceCache::UnpackKey2(packedMeta) == 0x00345678u, "24-bit key2 unpacks cleanly");
+    CHECK(qray::RadianceCache::UnpackSamples(packedMeta) == 7u, "8-bit sample count unpacks cleanly");
 }
 
 void TestHash()
@@ -243,16 +256,22 @@ void TestOverwrite()
     cache.Put(lookup, 11u, second);
 
     CHECK(cache.Get(lookup, 11u, 30u, out), "the revisited cell hits");
-    CHECK(out[0] == 2.5f && out[1] == 3.5f && out[2] == 4.5f,
+    CHECK(std::fabs(out[0] - 2.5f) < 0.02f &&
+          std::fabs(out[1] - 3.5f) < 0.02f &&
+          std::fabs(out[2] - 4.5f) < 0.02f,
           "two samples average the cell radiance");
-    CHECK(cache.Entry(lookup.index).pad[0] == 2u, "the sample count accumulates");
+    CHECK(qray::RadianceCache::UnpackSamples(cache.Entry(lookup.index).key2AndSamples) == 2u,
+          "the sample count accumulates");
 
     const float third[3] = { 7.0f, 8.0f, 9.0f };
     cache.Put(lookup, 12u, third);
     CHECK(cache.Get(lookup, 12u, 30u, out), "the third sample hits");
-    CHECK(out[0] == 4.0f && out[1] == 5.0f && out[2] == 6.0f,
+    CHECK(std::fabs(out[0] - 4.0f) < 0.05f &&
+          std::fabs(out[1] - 5.0f) < 0.05f &&
+          std::fabs(out[2] - 6.0f) < 0.05f,
           "three samples use the running average");
-    CHECK(cache.Entry(lookup.index).pad[0] == 3u, "the sample count reaches three");
+    CHECK(qray::RadianceCache::UnpackSamples(cache.Entry(lookup.index).key2AndSamples) == 3u,
+          "the sample count reaches three");
 }
 
 void TestMetricCellScale()
@@ -313,9 +332,9 @@ void TestNormalSeparation()
     cache.Put(lPosX, 5u, green);
 
     float out[3] = {};
-    CHECK(cache.Get(lPosZ, 5u, 10u, out) && out[0] == warm[0], "+Z wall keeps its own radiance");
-    CHECK(cache.Get(lNegZ, 5u, 10u, out) && out[2] == cool[2], "-Z wall keeps its own radiance");
-    CHECK(cache.Get(lPosX, 5u, 10u, out) && out[1] == green[1], "+X wall keeps its own radiance");
+    CHECK(cache.Get(lPosZ, 5u, 10u, out) && std::fabs(out[0] - warm[0]) < 0.01f, "+Z wall keeps its own radiance");
+    CHECK(cache.Get(lNegZ, 5u, 10u, out) && std::fabs(out[2] - cool[2]) < 0.01f, "-Z wall keeps its own radiance");
+    CHECK(cache.Get(lPosX, 5u, 10u, out) && std::fabs(out[1] - green[1]) < 0.01f, "+X wall keeps its own radiance");
 }
 
 void TestLinearProbing()
@@ -351,9 +370,10 @@ void TestLinearProbing()
 
     const float k2Second[3] = { 7.0f, 0.0f, 0.0f };
     cache.Put(bucketKeys[2], 16u, k2Second, 30u);
-    CHECK(cache.Get(bucketKeys[2], 16u, 30u, out) && out[0] == 5.0f,
+    CHECK(cache.Get(bucketKeys[2], 16u, 30u, out) && std::fabs(out[0] - 5.0f) < 0.05f,
           "revisiting a non-zero probe step must average in place");
-    CHECK(cache.Entry((targetBucket + 2u) & (qray::RadianceCache::kEntryCount - 1u)).pad[0] == 2u,
+    CHECK(qray::RadianceCache::UnpackSamples(
+              cache.Entry((targetBucket + 2u) & (qray::RadianceCache::kEntryCount - 1u)).key2AndSamples) == 2u,
           "non-zero probe step update must increment sample count");
     CHECK(cache.Get(bucketKeys[0], 16u, 30u, out) && cache.Get(bucketKeys[1], 16u, 30u, out) &&
               cache.Get(bucketKeys[3], 16u, 30u, out),
@@ -366,9 +386,10 @@ void TestLinearProbing()
     expiryCache.Put(bucketKeys[2], 10u, colors[2], 30u);
     expiryCache.Put(bucketKeys[3], 11u, colors[3], 30u);
     expiryCache.Put(bucketKeys[4], 12u, colors[4], 3u);
-    CHECK(expiryCache.Get(bucketKeys[4], 12u, 3u, out) && out[0] == colors[4][0],
+    CHECK(expiryCache.Get(bucketKeys[4], 12u, 3u, out) && std::fabs(out[0] - colors[4][0]) < 0.05f,
           "new key must hit after reclaiming expired slot");
-    CHECK(expiryCache.Entry((targetBucket + 1u) & (qray::RadianceCache::kEntryCount - 1u)).pad[0] == 1u,
+    CHECK(qray::RadianceCache::UnpackSamples(
+              expiryCache.Entry((targetBucket + 1u) & (qray::RadianceCache::kEntryCount - 1u)).key2AndSamples) == 1u,
           "reclaimed expired slot must reset sample count to 1");
     CHECK(!expiryCache.Get(bucketKeys[1], 12u, 3u, out), "reclaimed expired key must miss");
     CHECK(expiryCache.Get(bucketKeys[0], 12u, 3u, out) &&
@@ -455,7 +476,9 @@ void TestSecondaryKeyValidation()
         qray::RadianceCache::MakeLookup(pos, normal, camera, 0.25f, 25.6f, 7u);
     const float rad[3] = { 1.5f, 2.5f, 3.5f };
     cache.Put(lookup, 3u, rad);
-    CHECK(cache.Entry(lookup.index).pad[1] == lookup.key2, "put must record secondary key checksum");
+    CHECK(qray::RadianceCache::UnpackKey2(cache.Entry(lookup.index).key2AndSamples) ==
+          (lookup.key2 & 0x00FFFFFFu),
+          "put must record 24-bit secondary key checksum");
 
     qray::RadianceCache::Lookup forged = lookup;
     forged.key2 ^= 1u;
@@ -479,7 +502,7 @@ void TestSameFrameSemanticsAndCollisionRetry()
     float out[3] = {};
     CHECK(cache.Get(lookup, 5u, 10u, out) && std::fabs(out[0] - 2.0f) < 1e-4f,
           "duplicate same-frame put must return early without re-blending");
-    CHECK(cache.Entry(lookup.index).pad[0] == 1u,
+    CHECK(qray::RadianceCache::UnpackSamples(cache.Entry(lookup.index).key2AndSamples) == 1u,
           "duplicate same-frame put must not increment sample count");
 
     uint32_t targetBucket = 0u;

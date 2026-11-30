@@ -29,6 +29,7 @@
 #include "LightShafts.hlsli"
 #include "Light.hlsli"
 #include "CloudShadowWorld.hlsli"
+#include "TransparencyFroxels.hlsli"
 
 [[vk::binding(0, DESC_SET_TLAS)]] RaytracingAccelerationStructure topLevelAS;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_PARAMS)]] ConstantBuffer<LightShaftVolumeParams_BT> params;
@@ -874,6 +875,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
         visibility *= getCloudSunTransmittance(center, sunDirection, true);
         radiance += params.sunColor.rgb * visibility * shaftPhase(dot(sunDirection, toViewer), 0.5);
+    }
+
+    if (globalUniform.transparencyFroxelParams.x == 1u)
+    {
+        float3 froxelIrr;
+        float  froxelFade;
+        if (q2SampleTransparencyFroxel(center, (float3)0.0, froxelIrr, froxelFade))
+        {
+            const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
+            radiance += froxelIrr * (1.0 / (4.0 * PI)) * 0.35 * froxelBlend;
+        }
     }
 
     float4 current = float4(radiance * sigmaS, extinctionSigma);

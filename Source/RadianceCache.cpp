@@ -118,6 +118,7 @@ bool SelectAndClaimPutSlot(const std::vector<RadianceCacheEntry> &entries, std::
                            uint32_t &outSlot)
 {
     const uint32_t frameTag = frame + 1u;
+    const uint32_t expectedKey2 = lookup.key2 & 0x00FFFFFFu;
     uint32_t freeMask = 0u;
 
     for (uint32_t step = 0u; step < RadianceCache::kProbeSteps; step++)
@@ -125,7 +126,8 @@ bool SelectAndClaimPutSlot(const std::vector<RadianceCacheEntry> &entries, std::
         const uint32_t slot = (lookup.index + step) & (RadianceCache::kEntryCount - 1u);
         const RadianceCacheEntry &candidate = entries[slot];
 
-        if (candidate.frame != 0u && candidate.key == lookup.key && candidate.pad[1] == lookup.key2)
+        if (candidate.frame != 0u && candidate.key == lookup.key &&
+            RadianceCache::UnpackKey2(candidate.key2AndSamples) == expectedKey2)
         {
             if (!TryClaimSlot(activeFrames, slot, frameTag))
             {
@@ -152,13 +154,17 @@ bool SelectAndClaimPutSlot(const std::vector<RadianceCacheEntry> &entries, std::
 void BlendCachedRadiance(const RadianceCacheEntry &previous, const float cleanRad[3],
                          float outValue[3], uint32_t &outSamples)
 {
-    uint32_t samples = std::min<uint32_t>(previous.pad[0] + 1u, RadianceCache::kMaxSamples);
+    float prevRad[3] = {};
+    RadianceCache::DecodeRgb9E5(previous.packedRadiance, prevRad);
+
+    const uint32_t prevSamples = RadianceCache::UnpackSamples(previous.key2AndSamples);
+    uint32_t samples = std::min<uint32_t>(prevSamples + 1u, RadianceCache::kMaxSamples);
     float clampedSample[3] = { cleanRad[0], cleanRad[1], cleanRad[2] };
     float blend = 1.0f / float(samples);
 
-    if (previous.pad[0] >= 2u)
+    if (prevSamples >= 2u)
     {
-        const float prevLum = ComputeLuminance(previous.radiance);
+        const float prevLum = ComputeLuminance(prevRad);
         const float sampleLum = ComputeLuminance(cleanRad);
         const float maxAllowed = std::max(prevLum, 0.5f) * 6.0f;
         if (sampleLum > maxAllowed)
@@ -170,12 +176,12 @@ void BlendCachedRadiance(const RadianceCacheEntry &previous, const float cleanRa
         }
         if (prevLum > 0.05f && sampleLum < prevLum * 0.5f)
         {
-            samples = std::max(previous.pad[0] / 2u, 2u);
+            samples = std::max(prevSamples / 2u, 2u);
             blend = std::max(1.0f / float(samples), 0.25f);
         }
         else if (sampleLum > std::max(prevLum * 2.5f, prevLum + 0.25f))
         {
-            samples = std::max(previous.pad[0] / 2u, 2u);
+            samples = std::max(prevSamples / 2u, 2u);
             blend = 1.0f / float(samples);
         }
     }
@@ -183,11 +189,64 @@ void BlendCachedRadiance(const RadianceCacheEntry &previous, const float cleanRa
     outSamples = samples;
     for (int i = 0; i < 3; i++)
     {
-        outValue[i] = previous.radiance[i] + (clampedSample[i] - previous.radiance[i]) * blend;
+        outValue[i] = prevRad[i] + (clampedSample[i] - prevRad[i]) * blend;
     }
 }
 
 } // namespace
+
+uint32_t RadianceCache::EncodeRgb9E5(const float rgb[3])
+{
+    constexpr int kMantissaBits = 9;
+    constexpr int kMantissaValues = 1 << kMantissaBits;
+    constexpr int kExpBias = 15;
+    constexpr float kSharedExpMax = 65408.0f;
+
+    const float r = std::clamp(rgb[0], 0.0f, kSharedExpMax);
+    const float g = std::clamp(rgb[1], 0.0f, kSharedExpMax);
+    const float b = std::clamp(rgb[2], 0.0f, kSharedExpMax);
+    const float maxC = std::max(r, std::max(g, b));
+    if (maxC <= 0.0f)
+    {
+        return 0u;
+    }
+
+    const int expSharedP = std::max(-kExpBias - 1, int(std::floor(std::log2(maxC)))) + 1 + kExpBias;
+    const int maxS = int(std::llround(maxC * std::exp2(float(-(expSharedP - kExpBias - kMantissaBits)))));
+    const int expShared = (maxS != kMantissaValues) ? expSharedP : (expSharedP + 1);
+    const float s = std::exp2(float(-(expShared - kExpBias - kMantissaBits)));
+
+    const uint32_t ur = std::min<uint32_t>(511u, uint32_t(std::llround(r * s)));
+    const uint32_t ug = std::min<uint32_t>(511u, uint32_t(std::llround(g * s)));
+    const uint32_t ub = std::min<uint32_t>(511u, uint32_t(std::llround(b * s)));
+    return (uint32_t(expShared) << 27u) | (ub << 18u) | (ug << 9u) | ur;
+}
+
+void RadianceCache::DecodeRgb9E5(uint32_t packed, float outRgb[3])
+{
+    constexpr int kMantissaBits = 9;
+    constexpr int kExpBias = 15;
+    const int expShared = int(packed >> 27u);
+    const float s = std::exp2(float(expShared - kExpBias - kMantissaBits));
+    outRgb[0] = float(packed & 511u) * s;
+    outRgb[1] = float((packed >> 9u) & 511u) * s;
+    outRgb[2] = float((packed >> 18u) & 511u) * s;
+}
+
+uint32_t RadianceCache::PackKey2AndSamples(uint32_t key2, uint32_t samples)
+{
+    return ((std::min(samples, 255u) & 0xFFu) << 24u) | (key2 & 0x00FFFFFFu);
+}
+
+uint32_t RadianceCache::UnpackKey2(uint32_t key2AndSamples)
+{
+    return key2AndSamples & 0x00FFFFFFu;
+}
+
+uint32_t RadianceCache::UnpackSamples(uint32_t key2AndSamples)
+{
+    return (key2AndSamples >> 24u) & 0xFFu;
+}
 
 RadianceCache::RadianceCache()
     : entries(kEntryCount)
@@ -283,13 +342,14 @@ bool RadianceCache::Get(const Lookup &lookup, uint32_t frame, uint32_t maxAge, f
     stats.lookups++;
 
     const uint32_t effectiveMaxAge = std::min(maxAge, kMaxAgeFrames);
+    const uint32_t expectedKey2 = lookup.key2 & 0x00FFFFFFu;
 
     for (uint32_t step = 0u; step < kProbeSteps; step++)
     {
         const uint32_t slot = (lookup.index + step) & (kEntryCount - 1u);
         const RadianceCacheEntry &entry = entries[slot];
 
-        if (entry.frame == 0u || entry.key != lookup.key || entry.pad[1] != lookup.key2)
+        if (entry.frame == 0u || entry.key != lookup.key || UnpackKey2(entry.key2AndSamples) != expectedKey2)
         {
             continue;
         }
@@ -299,9 +359,7 @@ bool RadianceCache::Get(const Lookup &lookup, uint32_t frame, uint32_t maxAge, f
         if (frame >= storedFrame && frame - storedFrame <= effectiveMaxAge)
         {
             stats.hits++;
-            outRadiance[0] = entry.radiance[0];
-            outRadiance[1] = entry.radiance[1];
-            outRadiance[2] = entry.radiance[2];
+            DecodeRgb9E5(entry.packedRadiance, outRadiance);
             return true;
         }
     }
@@ -337,22 +395,19 @@ void RadianceCache::Put(const Lookup &lookup, uint32_t frame, const float radian
     RadianceCacheEntry &entry = entries[chosenSlot];
     uint32_t samples = 1u;
     float    value[3] = { cleanRad[0], cleanRad[1], cleanRad[2] };
+    const uint32_t expectedKey2 = lookup.key2 & 0x00FFFFFFu;
 
-    if (entry.key == lookup.key && entry.pad[1] == lookup.key2 &&
-        entry.frame != 0u && entry.pad[0] > 0u &&
+    if (entry.key == lookup.key && UnpackKey2(entry.key2AndSamples) == expectedKey2 &&
+        entry.frame != 0u && UnpackSamples(entry.key2AndSamples) > 0u &&
         !IsEntryExpired(entry.frame, frame, effectiveMaxAge))
     {
         BlendCachedRadiance(entry, cleanRad, value, samples);
     }
 
-    entry.radiance[0] = value[0];
-    entry.radiance[1] = value[1];
-    entry.radiance[2] = value[2];
-    entry.radiance[3] = 0.0f;
+    entry.packedRadiance = EncodeRgb9E5(value);
     entry.key = lookup.key;
+    entry.key2AndSamples = PackKey2AndSamples(lookup.key2, samples);
     entry.frame = frame + 1u;
-    entry.pad[0] = samples;
-    entry.pad[1] = lookup.key2;
 }
 
 }

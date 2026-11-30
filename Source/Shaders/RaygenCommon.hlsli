@@ -193,6 +193,7 @@ void resetPayload(inout ShPayload g_payload)
     g_payload.glassFilter = (float4)0.0;
 }
 
+#if !defined(COMPUTE_SHADER_INLINE_RT)
 ShPayload tracePrimaryRay(float3 origin, float3 direction)
 {
     ShPayload g_payload;
@@ -272,6 +273,7 @@ ShPayload traceIndirectRay(uint surfInstCustomIndex, float3 surfPosition, float3
 
     return g_payload;
 }
+#endif
 
 
 
@@ -388,6 +390,13 @@ float evalSkyNeePdf(const float3 n, const float3 direction)
 /* One segment per pane the light may cross, plus the segment that reaches it. */
 #define GLASS_SHADOW_MAX_SEGMENTS 3
 
+#if defined(COMPUTE_SHADER_INLINE_RT)
+float3 traceInlineShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool ignoreFirstPersonViewer);
+float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool ignoreFirstPersonViewer)
+{
+    return traceInlineShadowRay(surfInstCustomIndex, start, end, ignoreFirstPersonViewer);
+}
+#else
 float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool ignoreFirstPersonViewer  )
 {
     ShPayloadShadow g_payloadShadow;
@@ -498,6 +507,7 @@ float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool i
        of the path is taken as clear, rather than turning the light off. */
     return transmittance;
 }
+#endif
 
 float3 traceVisibility(const Surface surf, const float3 lightPosition, uint lightIndex)
 {

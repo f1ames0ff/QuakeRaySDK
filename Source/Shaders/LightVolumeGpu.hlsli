@@ -28,10 +28,13 @@
 #define Q2_LIGHT_VOLUME_LOCAL_DIM 10u
 #define Q2_LIGHT_VOLUME_PROBES_PER_LOCAL (Q2_LIGHT_VOLUME_LOCAL_DIM * Q2_LIGHT_VOLUME_LOCAL_DIM * Q2_LIGHT_VOLUME_LOCAL_DIM)
 #define Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT (Q2_LIGHT_VOLUME_CASCADES * Q2_LIGHT_VOLUME_PROBES_PER_CASCADE)
-#define Q2_LIGHT_VOLUME_MAX_LOCAL 8u
+#define Q2_LIGHT_VOLUME_MAX_LOCAL 100u
 #define Q2_LIGHT_VOLUME_TOTAL_PROBES (Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT + Q2_LIGHT_VOLUME_MAX_LOCAL * Q2_LIGHT_VOLUME_PROBES_PER_LOCAL)
-#define Q2_LIGHT_VOLUME_STAGE_OFFSET Q2_LIGHT_VOLUME_TOTAL_PROBES
-#define Q2_LIGHT_VOLUME_STAGE_COUNT (Q2_LIGHT_VOLUME_PROBES_PER_CASCADE + Q2_LIGHT_VOLUME_PROBES_PER_LOCAL)
+#define Q2_LIGHT_VOLUME_OCTA_INNER 8u
+#define Q2_LIGHT_VOLUME_OCTA_BORDER 1u
+#define Q2_LIGHT_VOLUME_OCTA_STRIDE 10u
+#define Q2_LIGHT_VOLUME_OCTA_PROBES_PER_ROW 256u
+#define Q2_LIGHT_VOLUME_MAX_DIRTY_AABBS 16u
 // The renderer scene is metric (the camera uniform is in meters, e.g. camera.x 12 for
 // Quake x 480). Cascade 0 spans 16 m at 1 m probe spacing and each cascade scrolls on a
 // world-aligned toroidal integer lattice so moving cameras never invalidate stationary interior probes.
@@ -74,17 +77,36 @@ struct ShLightVolumeCorner
 };
 
 #define Q2_LIGHT_VOLUME_MAX_RAYS 64u
+#define Q2_LIGHT_VOLUME_HIT_FLAG_VALID 1u
+#define Q2_LIGHT_VOLUME_HIT_FLAG_SKY 2u
+#define Q2_LIGHT_VOLUME_HIT_FLAG_SHADED 4u
+#define Q2_LIGHT_VOLUME_HIT_FLAG_READ_WRC_SLOT 8u
 
-// One packed visibility record per probe ray for the split update: the raygen writes it, the
-// cache-shading raygen reconstructs the hit from it.
+// Compact 16-byte probe hit record for compute trace -> DispatchIndirect shade -> octahedral integrate.
 struct ShLightVolumeHit
 {
-    ShPayload payload;
-    uint     valid;
-    uint     pad0;
-    uint     pad1;
-    uint     pad2;
+    uint word0;
+    uint word1;
+    uint packedBaryAndFlags;
+    uint hitDistanceBits;
 };
+
+uint q2PackLightVolumeHitBaryAndFlags(const float2 bary, const uint flags)
+{
+    const uint bu = uint(clamp(bary.x, 0.0, 1.0) * 16383.0 + 0.5) & 0x3FFFu;
+    const uint bv = uint(clamp(bary.y, 0.0, 1.0) * 16383.0 + 0.5) & 0x3FFFu;
+    return bu | (bv << 14u) | ((flags & 0xFu) << 28u);
+}
+
+float2 q2UnpackLightVolumeHitBary(const uint packed)
+{
+    return float2(float(packed & 0x3FFFu), float((packed >> 14u) & 0x3FFFu)) * (1.0 / 16383.0);
+}
+
+uint q2UnpackLightVolumeHitFlags(const uint packed)
+{
+    return (packed >> 28u) & 0xFu;
+}
 
 #if defined(DESC_SET_LIGHT_SOURCES)
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES, DESC_SET_LIGHT_SOURCES)]]
@@ -92,6 +114,18 @@ RWStructuredBuffer<ShLightVolumeProbe> lightVolumeProbes;
 
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS, DESC_SET_LIGHT_SOURCES)]]
 RWStructuredBuffer<ShLightVolumeHit> lightVolumeHits;
+
+[[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL, DESC_SET_LIGHT_SOURCES)]]
+StructuredBuffer<float4> q2LightVolumeLocal;
+
+[[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, DESC_SET_LIGHT_SOURCES), vk::image_format("r32ui")]]
+RWTexture2D<uint4> q2LightVolumeOctaColor;
+
+[[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS, DESC_SET_LIGHT_SOURCES), vk::image_format("rg16f")]]
+RWTexture2D<float4> q2LightVolumeOctaVis;
+
+[[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS, DESC_SET_LIGHT_SOURCES)]]
+StructuredBuffer<float4> q2LightVolumeDirtyAabbs;
 #endif
 
 uint q2LightVolumeHashMix32(uint x)
@@ -242,7 +276,7 @@ int q2LightVolumeFindLocal(const float3 position)
 
     for (uint i = 0u; i < count; i++)
     {
-        const float4 volume = globalUniform.lightVolumeLocalParams[i];
+        const float4 volume = q2LightVolumeLocal[i];
 
         if (!(volume.w > 0.0))
         {
@@ -279,7 +313,7 @@ bool q2LightVolumeResolveInvocation(const uint invocation, out ShLightVolumeInvo
             q2LightVolumeUnwrapWorldCell(baseCell.z, slotZ));
 
         outInv.probeIndex = cascade * Q2_LIGHT_VOLUME_PROBES_PER_CASCADE + invocation;
-        outInv.stageIndex = Q2_LIGHT_VOLUME_STAGE_OFFSET + invocation;
+        outInv.stageIndex = outInv.probeIndex;
         outInv.probeLocalIndex = invocation;
         outInv.seedSalt = cascade;
         outInv.cellTag = q2LightVolumePackCellTag(cascade, worldCell);
@@ -301,7 +335,7 @@ bool q2LightVolumeResolveInvocation(const uint invocation, out ShLightVolumeInvo
     }
 
     const uint slot = globalUniform.frameId % localVolumeCount;
-    const float4 volume = globalUniform.lightVolumeLocalParams[slot];
+    const float4 volume = q2LightVolumeLocal[slot];
     if (!(volume.w > 0.0))
     {
         return false;
@@ -313,7 +347,7 @@ bool q2LightVolumeResolveInvocation(const uint invocation, out ShLightVolumeInvo
 
     outInv.probeIndex = Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT +
         slot * Q2_LIGHT_VOLUME_PROBES_PER_LOCAL + localProbe;
-    outInv.stageIndex = Q2_LIGHT_VOLUME_STAGE_OFFSET + invocation;
+    outInv.stageIndex = outInv.probeIndex;
     outInv.probeLocalIndex = localProbe;
     outInv.seedSalt = Q2_LIGHT_VOLUME_CASCADES + slot;
     outInv.cellTag = q2LightVolumePackCellTag(
@@ -494,7 +528,7 @@ bool q2InterpolateLightVolumeShOriented(
     const int local = q2LightVolumeFindLocal(position);
     if (local >= 0)
     {
-        const float4 volume = globalUniform.lightVolumeLocalParams[uint(local)];
+        const float4 volume = q2LightVolumeLocal[uint(local)];
         if (q2AccumulateLightVolumeBox(false, uint(local), volume.xyz, volume.w, query, outIntegrated))
         {
             return true;
@@ -656,6 +690,280 @@ void q2StoreLightVolumeProbeEma(
         lerp(prevDist, meanDist, alpha),
         lerp(prevDistSq, meanDistSq, alpha),
         asfloat(cellTag));
+}
+
+bool q2LightVolumeIsPointDirty(const float3 position, const float expandMargin)
+{
+    const uint dirtyCount = min(globalUniform.finalGatherParams.z, Q2_LIGHT_VOLUME_MAX_DIRTY_AABBS);
+    for (uint i = 0u; i < dirtyCount; i++)
+    {
+        const float3 bmin = q2LightVolumeDirtyAabbs[i * 2u].xyz - expandMargin;
+        const float3 bmax = q2LightVolumeDirtyAabbs[i * 2u + 1u].xyz + expandMargin;
+        if (all(position >= bmin) && all(position <= bmax))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+float2 q2OctaEncode(const float3 direction)
+{
+    const float absSum = abs(direction.x) + abs(direction.y) + abs(direction.z);
+    if (!(absSum > 1e-6))
+    {
+        return float2(0.5, 0.5);
+    }
+
+    float3 p = direction / absSum;
+    if (p.z < 0.0)
+    {
+        const float2 signNotZero = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+        p.xy = (1.0 - abs(p.yx)) * signNotZero;
+    }
+
+    return clamp(p.xy * 0.5 + 0.5, (float2)0.0, (float2)1.0);
+}
+
+float3 q2OctaDecode(const float2 uv)
+{
+    const float2 oct = clamp(uv, (float2)0.0, (float2)1.0) * 2.0 - 1.0;
+    float3 n = float3(oct.x, oct.y, 1.0 - abs(oct.x) - abs(oct.y));
+    if (n.z < 0.0)
+    {
+        const float2 signNotZero = float2(n.x >= 0.0 ? 1.0 : -1.0, n.y >= 0.0 ? 1.0 : -1.0);
+        n.xy = (1.0 - abs(n.yx)) * signNotZero;
+    }
+    return safeNormalize(n);
+}
+
+int2 q2ProbeAtlasOrigin(const uint probeIndex)
+{
+    const uint perRow = max(globalUniform.lightVolumeAtlasParams.z, 1u);
+    return int2(
+        int((probeIndex % perRow) * Q2_LIGHT_VOLUME_OCTA_STRIDE),
+        int((probeIndex / perRow) * Q2_LIGHT_VOLUME_OCTA_STRIDE));
+}
+
+int2 q2MapOctaBorderTexel(const int2 localCoord)
+{
+    const int maxInner = int(Q2_LIGHT_VOLUME_OCTA_INNER);
+    const int lastTile = int(Q2_LIGHT_VOLUME_OCTA_STRIDE) - 1;
+    const bool xMin = (localCoord.x == 0);
+    const bool xMax = (localCoord.x == lastTile);
+    const bool yMin = (localCoord.y == 0);
+    const bool yMax = (localCoord.y == lastTile);
+
+    if ((xMin || xMax) && (yMin || yMax))
+    {
+        return int2(xMin ? maxInner : 1, yMin ? maxInner : 1);
+    }
+    if (xMin || xMax)
+    {
+        return int2(xMin ? 1 : maxInner, (maxInner + 1) - clamp(localCoord.y, 1, maxInner));
+    }
+    if (yMin || yMax)
+    {
+        return int2((maxInner + 1) - clamp(localCoord.x, 1, maxInner), yMin ? 1 : maxInner);
+    }
+    return clamp(localCoord, int2(1, 1), int2(maxInner, maxInner));
+}
+
+float3 q2SampleOctaColorTile4Tap(const int2 tileOrigin, const float2 uv)
+{
+    const float2 f = uv * float(Q2_LIGHT_VOLUME_OCTA_INNER) + 0.5;
+    const int2 p0 = clamp(int2(floor(f)), int2(0, 0), int2(int(Q2_LIGHT_VOLUME_OCTA_STRIDE) - 2, int(Q2_LIGHT_VOLUME_OCTA_STRIDE) - 2));
+    const float2 t = saturate(f - float2(p0));
+
+    const float3 c00 = decodeE5B9G9R9(q2LightVolumeOctaColor[tileOrigin + p0].x);
+    const float3 c10 = decodeE5B9G9R9(q2LightVolumeOctaColor[tileOrigin + p0 + int2(1, 0)].x);
+    const float3 c01 = decodeE5B9G9R9(q2LightVolumeOctaColor[tileOrigin + p0 + int2(0, 1)].x);
+    const float3 c11 = decodeE5B9G9R9(q2LightVolumeOctaColor[tileOrigin + p0 + int2(1, 1)].x);
+
+    return lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
+}
+
+float2 q2SampleOctaVisTile4Tap(const int2 tileOrigin, const float2 uv)
+{
+    const float2 f = uv * float(Q2_LIGHT_VOLUME_OCTA_INNER) + 0.5;
+    const int2 p0 = clamp(int2(floor(f)), int2(0, 0), int2(int(Q2_LIGHT_VOLUME_OCTA_STRIDE) - 2, int(Q2_LIGHT_VOLUME_OCTA_STRIDE) - 2));
+    const float2 t = saturate(f - float2(p0));
+
+    const float2 v00 = q2LightVolumeOctaVis[tileOrigin + p0].xy;
+    const float2 v10 = q2LightVolumeOctaVis[tileOrigin + p0 + int2(1, 0)].xy;
+    const float2 v01 = q2LightVolumeOctaVis[tileOrigin + p0 + int2(0, 1)].xy;
+    const float2 v11 = q2LightVolumeOctaVis[tileOrigin + p0 + int2(1, 1)].xy;
+
+    return lerp(lerp(v00, v10, t.x), lerp(v01, v11, t.x), t.y);
+}
+
+bool q2AccumulateOctahedralBox(
+    const bool isCascade,
+    const uint volumeIndex,
+    const float3 boxOrigin,
+    const float bounds,
+    const float3 position,
+    const float3 normal,
+    const float2 normalUv,
+    out float3 outIrradiance)
+{
+    outIrradiance = (float3)0.0;
+    const uint maxAtlasProbes = globalUniform.lightVolumeAtlasParams.w;
+    if (globalUniform.lightVolumeAtlasParams.x == 0u || maxAtlasProbes == 0u)
+    {
+        return false;
+    }
+
+    const uint dim = isCascade ? Q2_LIGHT_VOLUME_DIM : Q2_LIGHT_VOLUME_LOCAL_DIM;
+    const float cellSize = bounds / float(dim);
+    const float3 index = (position - boxOrigin) / cellSize + float(dim) * 0.5;
+
+    int3 base;
+    float3 frac;
+    for (uint axis = 0u; axis < 3u; axis++)
+    {
+        const float baseValue = floor(index[axis] - 0.5);
+        base[axis] = clamp(int(baseValue), 0, int(dim) - 2);
+        frac[axis] = clamp(index[axis] - 0.5 - float(base[axis]), 0.0, 1.0);
+    }
+
+    const int3 gridBase = isCascade ? q2LightVolumeCascadeBaseCell(volumeIndex) : int3(0, 0, 0);
+    const uint volumeTagId = isCascade ? volumeIndex : (Q2_LIGHT_VOLUME_CASCADES + volumeIndex);
+    const uint localVolumeStart = Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT +
+        volumeIndex * Q2_LIGHT_VOLUME_PROBES_PER_LOCAL;
+
+    float3 irrSum = (float3)0.0;
+    float weightSum = 0.0;
+    bool hitUnallocatedProbe = false;
+
+    for (uint dz = 0u; dz < 2u; dz++)
+    {
+        const float wz = dz != 0u ? frac.z : (1.0 - frac.z);
+        for (uint dy = 0u; dy < 2u; dy++)
+        {
+            const float wy = dy != 0u ? frac.y : (1.0 - frac.y);
+            for (uint dx = 0u; dx < 2u; dx++)
+            {
+                const float wx = dx != 0u ? frac.x : (1.0 - frac.x);
+                const int3 cellCoord = gridBase + base + int3(int(dx), int(dy), int(dz));
+                const uint probeIdx = isCascade
+                    ? q2LightVolumeCascadeToroidalIndex(volumeIndex, cellCoord)
+                    : (localVolumeStart + uint((cellCoord.z * int(dim) + cellCoord.y) * int(dim) + cellCoord.x));
+                if (probeIdx >= maxAtlasProbes)
+                {
+                    hitUnallocatedProbe = true;
+                    continue;
+                }
+
+                const ShLightVolumeProbe probe = lightVolumeProbes[probeIdx];
+                const uint expectedTag = q2LightVolumePackCellTag(volumeTagId, cellCoord);
+                const float validity = probe.meta.x;
+                if (asuint(probe.meta.w) != expectedTag || !isfinite(validity) || !(validity > 0.0))
+                {
+                    continue;
+                }
+
+                const float3 probePos = isCascade
+                    ? ((float3(cellCoord) + 0.5) * cellSize)
+                    : (boxOrigin - bounds * 0.5 + (float3(cellCoord) + 0.5) * cellSize);
+
+                float w = wx * wy * wz * min(validity, 1.0);
+                const float3 toProbe = probePos - position;
+                const float dist = length(toProbe);
+                if (dist > 1e-4)
+                {
+                    const float dotN = dot(toProbe / dist, normal);
+                    if (dotN <= 0.0)
+                    {
+                        continue;
+                    }
+                    w *= smoothstep(0.0, 0.25, dotN);
+                }
+
+                const int2 tileOrigin = q2ProbeAtlasOrigin(probeIdx);
+                const float2 visUv = (dist > 1e-4) ? q2OctaEncode(-toProbe / dist) : normalUv;
+                const float2 visMoments = q2SampleOctaVisTile4Tap(tileOrigin, visUv);
+                const float dirMeanDist = (isfinite(visMoments.x) && visMoments.x > 0.0) ? visMoments.x : probe.meta.y;
+                const float dirMeanDistSq = (isfinite(visMoments.x) && visMoments.x > 0.0 && isfinite(visMoments.y))
+                    ? visMoments.y
+                    : probe.meta.z;
+
+                if (isfinite(dirMeanDist) && dirMeanDist > 0.0 && dist > dirMeanDist)
+                {
+                    const float minVar = (cellSize * 0.05) * (cellSize * 0.05);
+                    const float variance = max(abs(dirMeanDistSq - dirMeanDist * dirMeanDist), minVar);
+                    const float diff = dist - dirMeanDist;
+                    const float chebyshev = variance / (variance + diff * diff);
+                    w *= chebyshev * chebyshev * chebyshev;
+                }
+
+                if (w <= 0.0)
+                {
+                    continue;
+                }
+
+                const float3 tileIrr = q2SampleOctaColorTile4Tap(tileOrigin, normalUv);
+                irrSum += tileIrr * w;
+                weightSum += w;
+            }
+        }
+    }
+
+    if (hitUnallocatedProbe && !(weightSum > 0.05))
+    {
+        return false;
+    }
+    if (!(weightSum > 0.05))
+    {
+        return false;
+    }
+
+    outIrradiance = max(irrSum / weightSum, (float3)0.0);
+    return true;
+}
+
+bool q2SampleLightVolumeOctahedral(
+    const float3 position, const float3 normal, const float3 viewDir, out float3 outIrradiance)
+{
+    outIrradiance = (float3)0.0;
+    if (!(globalUniform.lightVolumeParams.x > 0.0))
+    {
+        return false;
+    }
+
+    const float lenSq = dot(normal, normal);
+    const float3 n = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : float3(0.0, 0.0, 1.0);
+    const float2 normalUv = q2OctaEncode(n);
+
+    if (globalUniform.lightVolumeAtlasParams.x > 0u && globalUniform.lightVolumeAtlasParams.w > 0u)
+    {
+        const int local = q2LightVolumeFindLocal(position);
+        if (local >= 0)
+        {
+            const float4 volume = q2LightVolumeLocal[uint(local)];
+            if (q2AccumulateOctahedralBox(false, uint(local), volume.xyz, volume.w, position, n, normalUv, outIrradiance))
+            {
+                return true;
+            }
+        }
+
+        const int firstCascade = q2LightVolumeFindCascade(position);
+        if (firstCascade >= 0)
+        {
+            const uint maxCascade = min(uint(firstCascade) + 2u, Q2_LIGHT_VOLUME_CASCADES);
+            for (uint cascade = uint(firstCascade); cascade < maxCascade; cascade++)
+            {
+                const float bounds = q2LightVolumeBounds(cascade);
+                const float3 origin = q2LightVolumeCascadeOrigin(cascade);
+                if (q2AccumulateOctahedralBox(true, cascade, origin, bounds, position, n, normalUv, outIrradiance))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    return q2EvaluateLightVolumeIrradiance(position, n, outIrradiance);
 }
 
 #endif

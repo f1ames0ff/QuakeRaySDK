@@ -20,6 +20,7 @@
 #include "RhiFrameContext.h"
 #include "RhiPipeline.h"
 #include "RhiResources.h"
+#include "RhiRtIndirectPass.h"
 #include "RhiTextureSource.h"
 #include "RhiTextureTable.h"
 
@@ -51,8 +52,6 @@ namespace
 // engine's SBT indices are fixed, so `RtMiss` has to fill index 0 for the shadow miss to stay at
 // index 1.
 const char *const RAYGEN_SHADER_FILE_NAME = "RtRaygenDirect.rgen.spv";
-const char *const VOLUME_RAYGEN_SHADER_FILE_NAME = "RtLightVolume.rgen.spv";
-const char *const VOLUME_SHADE_SHADER_FILE_NAME = "RtLightVolumeShade.rgen.spv";
 const char *const MISS_SHADER_FILE_NAME = "RtMiss.rmiss.spv";
 const char *const SHADOW_MISS_SHADER_FILE_NAME = "RtMissShadowCheck.rmiss.spv";
 const char *const CLOSEST_HIT_SHADER_FILE_NAME = "RtClsOpaque.rchit.spv";
@@ -69,8 +68,6 @@ const char *const ANY_HIT_SHADOW_SHADER_FILE_NAME = "RtAlphaTestShadow.rahit.spv
 // (instanceShaderBindingTableRecordOffset 0/1, ASManager.cpp:976-991). The names carry this
 // module's prefix so a message or a capture can tell the two pipelines' groups apart.
 const char *const RAYGEN_EXPORT_NAME = "RhiRtDirectRGen";
-const char *const VOLUME_RAYGEN_EXPORT_NAME = "RhiRtVolumeRGen";
-const char *const VOLUME_SHADE_EXPORT_NAME = "RhiRtVolumeShade";
 const char *const MISS_EXPORT_NAME = "RhiRtDirectRMiss";
 const char *const SHADOW_MISS_EXPORT_NAME = "RhiRtDirectRMissShadow";
 const char *const HIT_GROUP_OPAQUE_EXPORT_NAME = "RhiRtDirectRClsOpaque";
@@ -311,15 +308,14 @@ constexpr LightBufferBinding LIGHT_BUFFER_BINDINGS[LIGHT_BUFFER_COUNT] =
 static_assert(sizeof(RestirReservoir) == 16,
               "the shader's ShRestirReservoir is four 4-byte fields (Shaders/Restir.hlsli)");
 
-constexpr uint32_t LIGHT_VOLUME_STAGE_COUNT =
-    LightVolume::kProbesPerCascade + LightVolume::kProbesPerLocalVolume;
-constexpr uint32_t LIGHT_VOLUME_BUFFER_PROBE_COUNT =
-    LightVolume::kProbeCount + LIGHT_VOLUME_STAGE_COUNT;
-static_assert(LightVolume::kProbeCount == 32576u &&
-              LIGHT_VOLUME_STAGE_COUNT == 5096u &&
-              LIGHT_VOLUME_BUFFER_PROBE_COUNT == 37672u,
-              "lightVolumeProbes must append the 5,096-probe commit staging tail at offset 32,576");
-constexpr uint32_t LIGHT_VOLUME_HIT_STRIDE = 64u;
+constexpr uint32_t LIGHT_VOLUME_BUFFER_PROBE_COUNT = LightVolume::kProbeCount;
+static_assert(LightVolume::kMaxLocalVolumes == 100u &&
+              LIGHT_VOLUME_BUFFER_PROBE_COUNT == 124576u,
+              "lightVolumeProbes must cover 6x16^3 cascades plus 100x10^3 local probes");
+constexpr uint32_t LIGHT_VOLUME_HIT_STRIDE = 16u;
+constexpr uint32_t WRC_MAX_ACTIVE_CELLS = 65536u;
+constexpr uint32_t OCTA_LOCAL_CHUNK = 16u;
+constexpr uint32_t DIRTY_AABB_FLOAT4_COUNT = 32u;
 
 // The statistics buffer of the table above: the only item the light-statistics fill touches, and
 // the only one whose automatic barrier state the pass drives by hand.
@@ -387,10 +383,11 @@ const char *const LIGHT_BUFFER_DEBUG_NAMES[LIGHT_BUFFER_COUNT] =
 //    and back into that claim. keepInitialState makes the claim stick for every later list instead
 //    of reporting an unknown prior state (state-tracking.cpp:290-297); the automatic barrier pass
 //    then turns the copy, the fill or the shader use into a transition out of that claim.
-nvrhi::BufferDesc MakeLightBufferDesc(const LightBufferBinding &binding, std::string debugName)
+nvrhi::BufferDesc MakeLightBufferDesc(const LightBufferBinding &binding, std::string debugName,
+                                      uint64_t overrideByteSize = 0)
 {
     nvrhi::BufferDesc desc;
-    desc.byteSize = binding.byteSize;
+    desc.byteSize = overrideByteSize > 0 ? overrideByteSize : binding.byteSize;
     desc.structStride = binding.structStride;
     desc.canHaveUAVs = binding.isUAV ||
                        binding.binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS ||
@@ -483,21 +480,36 @@ RhiRtDirectPass::~RhiRtDirectPass()
 
     lightLayout = nullptr;
     framebufferLayout = nullptr;
+    cubemapSource = nullptr;
     restirReservoir = nullptr;
     restirReservoirElements = 0;
     lightVolumeProbes = nullptr;
     lightVolumeHits = nullptr;
+    wrcActiveCells = nullptr;
+    wrcIndirectArgs = nullptr;
+    wrcDispatchArgsBuf = nullptr;
+    lightVolumeLocalBuf = nullptr;
+    dirtyAabbsBuf = nullptr;
+    lightVolumeOctaColor = nullptr;
+    lightVolumeOctaVis = nullptr;
     lightVolumeHitsByteSize = 0;
-    volumeShaderTable = nullptr;
-    volumePipeline = nullptr;
-    volumeShadeShaderTable = nullptr;
+    lightVolumeOctaLocalSlots = 0;
+    lightVolumeAtlasWidth = 0;
+    lightVolumeAtlasHeight = 0;
+    lightVolumeMaxAllocatedProbes = 0;
+    lightVolumeOctaClearPending = false;
+    volumeTracePipeline = nullptr;
+    volumePrepareIndirectPipeline = nullptr;
     volumeShadePipeline = nullptr;
-    volumeRaygenShader = nullptr;
+    volumeIntegratePipeline = nullptr;
+    volumeTraceShader = nullptr;
+    volumePrepareIndirectShader = nullptr;
     volumeShadeShader = nullptr;
-    volumeCommitPipeline = nullptr;
-    volumeCommitShader = nullptr;
+    volumeIntegrateShader = nullptr;
     lightVolumeOriginInitialized = false;
     lightVolumeLocalClearPending = false;
+    lightVolumeLocalUploadPending = false;
+    hasStagedLocalLightVolumes = false;
     radianceCache = nullptr;
     radianceCacheActiveTags = nullptr;
     radianceCacheActiveTagsClearPending = false;
@@ -608,12 +620,6 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
     if (!CreatePassLayouts())
     {
         return false;
-    }
-
-    if (!LoadShader(VOLUME_RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, volumeRaygenShader) ||
-        !LoadShader(VOLUME_SHADE_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, volumeShadeShader))
-    {
-        LogMessage(print, "Warning: RHI: the light-volume update shader is unavailable");
     }
 
     if (!CreateRayTracingPipelines())
@@ -1163,6 +1169,7 @@ bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t
 bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target,
                                       uint32_t frameIndex, uint32_t frameId, uint32_t lightStatsMode)
 {
+    lightManager->EnsureLightStatsAllocated(lightStatsMode != 0);
     const LightManager::Buffers buffers = lightManager->GetBuffers();
     const VkBuffer rawBuffers[LIGHT_BUFFER_COUNT] =
     {
@@ -1223,10 +1230,12 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
                                           LIGHT_BUFFER_DEBUG_NAMES[i] +
                                           " frame " + std::to_string(frameIndex);
 
+            const uint64_t byteSizeOverride =
+                (i == LIGHT_STATS_BUFFER_INDEX) ? uint64_t(lightManager->GetLightStatsByteSize()) : 0u;
             target.lightWraps[i] = device->createHandleForNativeBuffer(
                 nvrhi::ObjectTypes::VK_Buffer,
                 nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rawBuffers[i]))),
-                MakeLightBufferDesc(LIGHT_BUFFER_BINDINGS[i], debugName));
+                MakeLightBufferDesc(LIGHT_BUFFER_BINDINGS[i], debugName, byteSizeOverride));
 
             if (target.lightWraps[i] == nullptr)
             {
@@ -1238,8 +1247,6 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
 
         std::copy_n(rawBuffers, LIGHT_BUFFER_COUNT, target.lightHandles);
     }
-
-    TrackOwnedLightBuffers(pCommandList);
 
     if (!CreateTargetLightSet(target) || !RecordFrameLightCopies(pCommandList, target, frameIndex))
     {
@@ -1304,6 +1311,18 @@ bool RhiRtDirectPass::CreatePassLayouts()
             BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE));
         desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
             BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
+            BINDING_LIGHT_SOURCES_Q2_WRC_ACTIVE_CELLS));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
+            BINDING_LIGHT_SOURCES_Q2_WRC_INDIRECT_ARGS));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(
+            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(
+            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(
+            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(
+            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS));
 
         lightLayout = device->createBindingLayout(desc);
     }
@@ -1315,7 +1334,6 @@ bool RhiRtDirectPass::CreatePassLayouts()
     }
 
     CreateFroxelFillPipeline();
-    CreateVolumeCommitPipeline();
     return CreateGridBuildPipeline() && CreateIdTech8PassBuffers();
 }
 
@@ -1407,6 +1425,18 @@ bool RhiRtDirectPass::CreateTargetLightSet(Target &target)
         BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS, lightVolumeHits));
     setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
         BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS, transparencyFroxels));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_LIGHT_SOURCES_Q2_WRC_ACTIVE_CELLS, wrcActiveCells));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+        BINDING_LIGHT_SOURCES_Q2_WRC_INDIRECT_ARGS, wrcIndirectArgs));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL, lightVolumeLocalBuf));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, lightVolumeOctaColor));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS, lightVolumeOctaVis));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS, dirtyAabbsBuf));
 
     target.lightSet = device->createBindingSet(setDesc, lightLayout);
 
@@ -1613,27 +1643,104 @@ void RhiRtDirectPass::BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t
     pCommandList->dispatch(4u, 4u, 32u);
 }
 
-void RhiRtDirectPass::CreateVolumeCommitPipeline()
+void RhiRtDirectPass::SetCubemapSource(RhiRtIndirectPass *pIndirectPass)
 {
-    const std::string path = shaderFolderPath + "CmCommitLightVolume.comp.spv";
-    volumeCommitShader = rhi::loadShader(
-        device, path, nvrhi::ShaderType::Compute, "CmCommitLightVolume.comp.spv");
-    if (volumeCommitShader == nullptr)
+    cubemapSource = pIndirectPass;
+    volumeTracePipeline = nullptr;
+    if (created && cubemapSource != nullptr)
+    {
+        CreateVolumeTracePipeline();
+    }
+}
+
+void RhiRtDirectPass::CreateVolumeTracePipeline()
+{
+    if (device == nullptr || primaryPass == nullptr || lightLayout == nullptr || cubemapSource == nullptr ||
+        cubemapSource->GetCubemapLayout() == nullptr || cubemapSource->GetRenderCubemapLayout() == nullptr)
+    {
+        return;
+    }
+
+    if (volumeTraceShader == nullptr &&
+        !LoadShader("CmLightVolumeTrace.comp.spv", nvrhi::ShaderType::Compute, volumeTraceShader))
     {
         return;
     }
 
     nvrhi::ComputePipelineDesc desc;
-    desc.CS = volumeCommitShader;
-    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 0
-    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 1
-    desc.bindingLayouts.push_back(primaryPass->GetUniformLayout()); // 2
-    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 3
-    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 4
-    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 5
-    desc.bindingLayouts.push_back(lightLayout);                     // 6
-    volumeCommitPipeline = rhi::createComputePipeline(
-        device, desc, "RhiRtDirectPass light-volume commit");
+    desc.CS = volumeTraceShader;
+    desc.bindingLayouts.push_back(primaryPass->GetTlasLayout());            // 0
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());            // 1
+    desc.bindingLayouts.push_back(primaryPass->GetUniformLayout());         // 2
+    desc.bindingLayouts.push_back(primaryPass->GetVertexDataLayout());      // 3
+    desc.bindingLayouts.push_back(textureTable->GetLayout());               // 4
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());            // 5
+    desc.bindingLayouts.push_back(lightLayout);                             // 6
+    desc.bindingLayouts.push_back(cubemapSource->GetCubemapLayout());       // 7
+    desc.bindingLayouts.push_back(cubemapSource->GetRenderCubemapLayout()); // 8
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());            // 9
+    desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());            // 10
+    desc.bindingLayouts.push_back(primaryPass->GetRayStatsLayout());        // 11
+    volumeTracePipeline = rhi::createComputePipeline(
+        device, desc, "RhiRtDirectPass light-volume trace");
+}
+
+void RhiRtDirectPass::CreateVolumeComputePipelines()
+{
+    if (LoadShader("CmPrepareWrcIndirect.comp.spv", nvrhi::ShaderType::Compute, volumePrepareIndirectShader))
+    {
+        nvrhi::ComputePipelineDesc desc;
+        desc.CS = volumePrepareIndirectShader;
+        for (uint32_t s = 0; s < 6u; s++)
+        {
+            desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());
+        }
+        desc.bindingLayouts.push_back(lightLayout);
+        volumePrepareIndirectPipeline = rhi::createComputePipeline(
+            device, desc, "RhiRtDirectPass prepare wrc indirect");
+    }
+
+    if (cloudShadowBinding.GetLayout() != nullptr &&
+        LoadShader("CmLightVolumeShade.comp.spv", nvrhi::ShaderType::Compute, volumeShadeShader))
+    {
+        nvrhi::ComputePipelineDesc desc;
+        desc.CS = volumeShadeShader;
+        desc.bindingLayouts.push_back(primaryPass->GetTlasLayout());       // 0
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 1
+        desc.bindingLayouts.push_back(primaryPass->GetUniformLayout());    // 2
+        desc.bindingLayouts.push_back(primaryPass->GetVertexDataLayout()); // 3
+        desc.bindingLayouts.push_back(textureTable->GetLayout());          // 4
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 5
+        desc.bindingLayouts.push_back(lightLayout);                        // 6
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 7
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 8
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 9
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 10
+        desc.bindingLayouts.push_back(primaryPass->GetRayStatsLayout());   // 11
+        desc.bindingLayouts.push_back(cloudShadowBinding.GetLayout());     // 12
+        volumeShadePipeline = rhi::createComputePipeline(
+            device, desc, "RhiRtDirectPass light-volume shade");
+    }
+
+    if (LoadShader("CmLightVolumeIntegrate.comp.spv", nvrhi::ShaderType::Compute, volumeIntegrateShader))
+    {
+        nvrhi::ComputePipelineDesc desc;
+        desc.CS = volumeIntegrateShader;
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 0
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 1
+        desc.bindingLayouts.push_back(primaryPass->GetUniformLayout()); // 2
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 3
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 4
+        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 5
+        desc.bindingLayouts.push_back(lightLayout);                     // 6
+        volumeIntegratePipeline = rhi::createComputePipeline(
+            device, desc, "RhiRtDirectPass light-volume integrate");
+    }
+
+    if (cubemapSource != nullptr)
+    {
+        CreateVolumeTracePipeline();
+    }
 }
 
 void RhiRtDirectPass::CreateFroxelFillPipeline()
@@ -1642,11 +1749,11 @@ void RhiRtDirectPass::CreateFroxelFillPipeline()
     {
         nvrhi::ComputePipelineDesc desc;
         desc.CS = froxelFillShader;
-        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 0
+        desc.bindingLayouts.push_back(primaryPass->GetTlasLayout());    // 0
         desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 1
         desc.bindingLayouts.push_back(primaryPass->GetUniformLayout()); // 2
         desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 3
-        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 4
+        desc.bindingLayouts.push_back(textureTable->GetLayout());       // 4
         desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 5
         desc.bindingLayouts.push_back(lightLayout);                     // 6
         froxelFillPipeline = rhi::createComputePipeline(
@@ -1695,32 +1802,36 @@ void RhiRtDirectPass::ConfigureTransparencyFroxels(bool enabled, uint32_t probeC
 
 void RhiRtDirectPass::DispatchTransparencyFroxels(nvrhi::ICommandList *pCommandList,
                                                   uint32_t frameIndex,
+                                                  nvrhi::rt::IAccelStruct *pTopLevel,
                                                   nvrhi::IBuffer *pUniformBuffer)
 {
     if (!created || !transparencyFroxelsEnabled || froxelFillPipeline == nullptr ||
-        pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+        pCommandList == nullptr || pTopLevel == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return;
     }
 
     Target &target = targets[frameIndex];
-    if (pUniformBuffer != nullptr && !PrepareUniformSet(target, pUniformBuffer))
+    if (!PrepareTlasSet(target, pTopLevel) ||
+        (pUniformBuffer != nullptr && !PrepareUniformSet(target, pUniformBuffer)))
     {
         return;
     }
 
-    if (target.lightSet == nullptr || target.uniformSet == nullptr)
+    if (target.lightSet == nullptr || target.uniformSet == nullptr || target.tlasSet == nullptr)
     {
         return;
     }
+
+    textureTable->TrackPendingTextures(pCommandList);
 
     nvrhi::ComputeState state;
     state.pipeline = froxelFillPipeline;
-    state.addBindingSet(primaryPass->GetHoleSet());  // 0
+    state.addBindingSet(target.tlasSet);            // 0
     state.addBindingSet(primaryPass->GetHoleSet());  // 1
     state.addBindingSet(target.uniformSet);          // 2
     state.addBindingSet(primaryPass->GetHoleSet());  // 3
-    state.addBindingSet(primaryPass->GetHoleSet());  // 4
+    state.addBindingSet(textureTable->GetTable());   // 4
     state.addBindingSet(primaryPass->GetHoleSet());  // 5
     state.addBindingSet(target.lightSet);            // 6
     pCommandList->setComputeState(state);
@@ -1784,6 +1895,7 @@ bool RhiRtDirectPass::CreateRestirReservoir(uint64_t elementCount)
     desc.structStride = static_cast<uint32_t>(sizeof(RestirReservoir));
     desc.canHaveUAVs = true;
     desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    desc.keepInitialState = true;
     desc.debugName = "RhiRtDirectPass restir reservoirs";
 
     nvrhi::BufferHandle createdBuffer = rhi::createBuffer(device, desc, desc.debugName);
@@ -1843,6 +1955,7 @@ bool RhiRtDirectPass::CreateUavBuffer(uint64_t byteSize, uint32_t stride, const 
     desc.structStride = stride;
     desc.canHaveUAVs = true;
     desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    desc.keepInitialState = true;
     desc.debugName = pDebugName;
 
     outBuffer = rhi::createBuffer(device, desc, pDebugName);
@@ -1885,29 +1998,143 @@ bool RhiRtDirectPass::EnsureLightVolumeHitsCapacity(uint64_t desiredHitCount)
     return true;
 }
 
+bool RhiRtDirectPass::EnsureOctahedralAtlasCapacity(uint32_t localCount)
+{
+    if (device == nullptr)
+    {
+        return false;
+    }
+
+    const uint32_t clampedLocal = std::min(localCount, LightVolume::kMaxLocalVolumes);
+    const uint32_t requestedSlots = std::min<uint32_t>(
+        LightVolume::kMaxLocalVolumes,
+        std::max<uint32_t>(OCTA_LOCAL_CHUNK, ((clampedLocal + OCTA_LOCAL_CHUNK - 1u) / OCTA_LOCAL_CHUNK) * OCTA_LOCAL_CHUNK));
+    if (requestedSlots <= lightVolumeOctaLocalSlots &&
+        lightVolumeOctaColor != nullptr && lightVolumeOctaVis != nullptr)
+    {
+        return true;
+    }
+
+    const uint32_t totalProbes = LightVolume::kCascadeProbeCount +
+                                 requestedSlots * LightVolume::kProbesPerLocalVolume;
+    const uint32_t rows = (totalProbes + LightVolume::kOctaProbesPerRow - 1u) / LightVolume::kOctaProbesPerRow;
+    const uint32_t atlasWidth = LightVolume::kOctaProbesPerRow * LightVolume::kOctaTileStride;
+    const uint32_t atlasHeight = rows * LightVolume::kOctaTileStride;
+
+    nvrhi::TextureDesc colorDesc;
+    colorDesc.width = atlasWidth;
+    colorDesc.height = atlasHeight;
+    colorDesc.format = nvrhi::Format::R32_UINT;
+    colorDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    colorDesc.isUAV = true;
+    colorDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    colorDesc.keepInitialState = true;
+    colorDesc.debugName = "RhiRtDirectPass light-volume octa color";
+
+    nvrhi::TextureDesc visDesc = colorDesc;
+    visDesc.format = nvrhi::Format::RG16_FLOAT;
+    visDesc.debugName = "RhiRtDirectPass light-volume octa vis";
+
+    nvrhi::TextureHandle nextColor = device->createTexture(colorDesc);
+    nvrhi::TextureHandle nextVis = device->createTexture(visDesc);
+    if (nextColor == nullptr || nextVis == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create octahedral light-volume atlas textures");
+        return false;
+    }
+
+    if (lightVolumeOctaColor != nullptr && frameContext != nullptr)
+    {
+        frameContext->Retire(lightVolumeOctaColor);
+    }
+    if (lightVolumeOctaVis != nullptr && frameContext != nullptr)
+    {
+        frameContext->Retire(lightVolumeOctaVis);
+    }
+
+    lightVolumeOctaColor = nextColor;
+    lightVolumeOctaVis = nextVis;
+    lightVolumeOctaLocalSlots = requestedSlots;
+    lightVolumeAtlasWidth = atlasWidth;
+    lightVolumeAtlasHeight = atlasHeight;
+    lightVolumeMaxAllocatedProbes = totalProbes;
+    lightVolumeOctaClearPending = true;
+    lightVolumeClearPending = true;
+    InvalidateLightSets();
+    return true;
+}
+
 bool RhiRtDirectPass::CreateIdTech8PassBuffers()
 {
-    static_assert(TransparencyFroxelVolume::kDimX == 64u &&
-                  TransparencyFroxelVolume::kDimY == 64u &&
-                  TransparencyFroxelVolume::kDimZ == 32u &&
-                  TransparencyFroxelVolume::kProbeCount == 64u * 64u * 32u,
-                  "RhiRtDirectPass.h default probe count must match Z-up medium froxel tier");
+    static_assert(TransparencyFroxelVolume::kDimX == 96u &&
+                  TransparencyFroxelVolume::kDimY == 54u &&
+                  TransparencyFroxelVolume::kDimZ == 48u &&
+                  TransparencyFroxelVolume::kProbeCount == 96u * 54u * 48u,
+                  "RhiRtDirectPass.h default probe count must match frustum medium froxel tier");
 
-    if (!CreateRestirReservoir(2u) ||
-        !CreateUavBuffer(uint64_t(LIGHT_VOLUME_BUFFER_PROBE_COUNT) * sizeof(LightVolumeProbe),
-                         static_cast<uint32_t>(sizeof(LightVolumeProbe)),
-                         "RhiRtDirectPass light-volume probes", lightVolumeProbes) ||
-        !CreateUavBuffer(uint64_t(LIGHT_VOLUME_HIT_STRIDE), LIGHT_VOLUME_HIT_STRIDE,
-                         "RhiRtDirectPass light-volume hit records", lightVolumeHits) ||
-        !CreateUavBuffer(uint64_t(RadianceCache::kEntryCount) * sizeof(RadianceCacheEntry),
-                         static_cast<uint32_t>(sizeof(RadianceCacheEntry)),
-                         "RhiRtDirectPass world radiance cache", radianceCache) ||
-        !CreateUavBuffer(uint64_t(RadianceCache::kEntryCount) * sizeof(uint32_t),
-                         sizeof(uint32_t),
-                         "RhiRtDirectPass radiance-cache active tags", radianceCacheActiveTags) ||
-        !CreateUavBuffer(sizeof(TransparencyFroxelProbe),
-                         static_cast<uint32_t>(sizeof(TransparencyFroxelProbe)),
-                         "RhiRtDirectPass transparency froxels", transparencyFroxels))
+    if (!CreateRestirReservoir(2u))
+    {
+        return false;
+    }
+
+    struct CoreUavSpec
+    {
+        uint64_t byteSize;
+        uint32_t stride;
+        const char *debugName;
+        nvrhi::BufferHandle RhiRtDirectPass::*target;
+    };
+    static const CoreUavSpec kCoreUavs[] = {
+        { uint64_t(LIGHT_VOLUME_BUFFER_PROBE_COUNT) * sizeof(LightVolumeProbe),
+          static_cast<uint32_t>(sizeof(LightVolumeProbe)),
+          "RhiRtDirectPass light-volume probes", &RhiRtDirectPass::lightVolumeProbes },
+        { uint64_t(LIGHT_VOLUME_HIT_STRIDE), LIGHT_VOLUME_HIT_STRIDE,
+          "RhiRtDirectPass light-volume hit records", &RhiRtDirectPass::lightVolumeHits },
+        { uint64_t(RadianceCache::kEntryCount) * sizeof(RadianceCacheEntry),
+          static_cast<uint32_t>(sizeof(RadianceCacheEntry)),
+          "RhiRtDirectPass world radiance cache", &RhiRtDirectPass::radianceCache },
+        { uint64_t(RadianceCache::kEntryCount) * sizeof(uint32_t),
+          sizeof(uint32_t),
+          "RhiRtDirectPass radiance-cache active tags", &RhiRtDirectPass::radianceCacheActiveTags },
+        { uint64_t(WRC_MAX_ACTIVE_CELLS) * 8ull,
+          8u, "RhiRtDirectPass WRC active cells", &RhiRtDirectPass::wrcActiveCells },
+        { 256u, 4u, "RhiRtDirectPass WRC indirect args", &RhiRtDirectPass::wrcIndirectArgs },
+        { sizeof(TransparencyFroxelProbe),
+          static_cast<uint32_t>(sizeof(TransparencyFroxelProbe)),
+          "RhiRtDirectPass transparency froxels", &RhiRtDirectPass::transparencyFroxels },
+    };
+    for (const CoreUavSpec &spec : kCoreUavs)
+    {
+        if (!CreateUavBuffer(spec.byteSize, spec.stride, spec.debugName, this->*spec.target))
+        {
+            return false;
+        }
+    }
+
+    nvrhi::BufferDesc indirectDesc;
+    indirectDesc.byteSize = 256u;
+    indirectDesc.structStride = 4u;
+    indirectDesc.isDrawIndirectArgs = true;
+    indirectDesc.initialState = nvrhi::ResourceStates::IndirectArgument;
+    indirectDesc.keepInitialState = true;
+    indirectDesc.debugName = "RhiRtDirectPass WRC indirect dispatch";
+    wrcDispatchArgsBuf = rhi::createBuffer(device, indirectDesc, indirectDesc.debugName);
+
+    nvrhi::BufferDesc localSrvDesc;
+    localSrvDesc.byteSize = uint64_t(LightVolume::kMaxLocalVolumes) * 16ull;
+    localSrvDesc.structStride = 16u;
+    localSrvDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+    localSrvDesc.keepInitialState = true;
+    localSrvDesc.debugName = "RhiRtDirectPass local light volumes";
+    lightVolumeLocalBuf = rhi::createBuffer(device, localSrvDesc, localSrvDesc.debugName);
+
+    nvrhi::BufferDesc dirtySrvDesc = localSrvDesc;
+    dirtySrvDesc.byteSize = uint64_t(DIRTY_AABB_FLOAT4_COUNT) * 16ull;
+    dirtySrvDesc.debugName = "RhiRtDirectPass light-volume dirty AABBs";
+    dirtyAabbsBuf = rhi::createBuffer(device, dirtySrvDesc, dirtySrvDesc.debugName);
+
+    if (wrcDispatchArgsBuf == nullptr || lightVolumeLocalBuf == nullptr || dirtyAabbsBuf == nullptr ||
+        !EnsureOctahedralAtlasCapacity(OCTA_LOCAL_CHUNK))
     {
         return false;
     }
@@ -1916,6 +2143,7 @@ bool RhiRtDirectPass::CreateIdTech8PassBuffers()
     allocatedFroxelProbes = 1u;
     lightVolumeClearPending = true;
     lightVolumeLocalClearPending = false;
+    lightVolumeLocalUploadPending = true;
     lightVolumeHitsClearPending = true;
     radianceCacheClearPending = true;
     radianceCacheActiveTagsClearPending = true;
@@ -1923,10 +2151,10 @@ bool RhiRtDirectPass::CreateIdTech8PassBuffers()
     return true;
 }
 
-bool RhiRtDirectPass::BuildVolumePipeline(const nvrhi::ShaderHandle &shader, const char *pExportName,
-                                          nvrhi::IBindingLayout *pSet1Layout,
-                                          nvrhi::rt::PipelineHandle &outPipeline,
-                                          nvrhi::rt::ShaderTableHandle &outTable)
+bool RhiRtDirectPass::BuildRayTracingPipeline(const nvrhi::ShaderHandle &shader, const char *pExportName,
+                                              nvrhi::IBindingLayout *pSet1Layout,
+                                              nvrhi::rt::PipelineHandle &outPipeline,
+                                              nvrhi::rt::ShaderTableHandle &outTable)
 {
     if (shader == nullptr || pSet1Layout == nullptr)
     {
@@ -2007,60 +2235,23 @@ bool RhiRtDirectPass::BuildVolumePipeline(const nvrhi::ShaderHandle &shader, con
     return true;
 }
 
-void RhiRtDirectPass::CreateVolumePipelines()
-{
-    if (!BuildVolumePipeline(volumeRaygenShader, VOLUME_RAYGEN_EXPORT_NAME,
-                             primaryPass->GetHoleLayout(), volumePipeline, volumeShaderTable))
-    {
-        LogMessage(print, "Warning: RHI: the light-volume update pipeline is unavailable");
-        return;
-    }
-
-    if (volumeShadeShader != nullptr &&
-        !BuildVolumePipeline(volumeShadeShader, VOLUME_SHADE_EXPORT_NAME,
-                             primaryPass->GetHoleLayout(), volumeShadePipeline, volumeShadeShaderTable))
-    {
-        LogMessage(print, "Warning: RHI: the split light-volume shade pipeline is unavailable");
-    }
-}
-
 bool RhiRtDirectPass::CreateRayTracingPipelines()
 {
-    if (!cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
+    if (!cloudShadowBinding.Create(device, frameContext,
+                                   nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Compute))
     {
         return false;
     }
 
-    if (!BuildVolumePipeline(raygenShader, RAYGEN_EXPORT_NAME,
-                             framebufferLayout, pipeline, shaderTable))
+    if (!BuildRayTracingPipeline(raygenShader, RAYGEN_EXPORT_NAME,
+                                 framebufferLayout, pipeline, shaderTable))
     {
         LogMessage(print, "Warning: RHI: failed to create the direct RT pass pipeline or shader table");
         return false;
     }
 
-    CreateVolumePipelines();
+    CreateVolumeComputePipelines();
     return true;
-}
-
-void RhiRtDirectPass::TrackOwnedLightBuffers(nvrhi::ICommandList *pCommandList)
-{
-    const nvrhi::BufferHandle buffers[] =
-    {
-        restirReservoir,
-        lightVolumeProbes,
-        lightVolumeHits,
-        radianceCache,
-        radianceCacheActiveTags,
-        transparencyFroxels,
-    };
-
-    for (const nvrhi::BufferHandle &buf : buffers)
-    {
-        if (buf != nullptr)
-        {
-            pCommandList->beginTrackingBufferState(buf, nvrhi::ResourceStates::UnorderedAccess);
-        }
-    }
 }
 
 void RhiRtDirectPass::ClearLocalLightVolumeProbes(nvrhi::ICommandList *pCommandList)
@@ -2097,6 +2288,7 @@ void RhiRtDirectPass::ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pComman
     if (lightVolumeClearPending)
     {
         lightVolumeLocalClearPending = false;
+        lightVolumeOctaClearPending = true;
     }
 
     const std::pair<const nvrhi::BufferHandle &, bool *> items[] =
@@ -2119,32 +2311,89 @@ void RhiRtDirectPass::ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pComman
         }
     }
 
+    if (lightVolumeOctaClearPending)
+    {
+        if (lightVolumeOctaColor != nullptr)
+        {
+            pCommandList->clearTextureUInt(lightVolumeOctaColor, nvrhi::AllSubresources, 0u);
+            pCommandList->setTextureState(
+                lightVolumeOctaColor, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        }
+        if (lightVolumeOctaVis != nullptr)
+        {
+            pCommandList->clearTextureFloat(
+                lightVolumeOctaVis, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+            pCommandList->setTextureState(
+                lightVolumeOctaVis, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        }
+        lightVolumeOctaClearPending = false;
+    }
+
     ClearLocalLightVolumeProbes(pCommandList);
+}
+
+void RhiRtDirectPass::SetLocalLightVolumes(uint32_t count, const float *pParams400)
+{
+    const uint32_t clamped = std::min(count, LightVolume::kMaxLocalVolumes);
+    std::fill_n(&lightVolumeLocalStaging[0][0], LightVolume::kMaxLocalVolumes * 4u, 0.0f);
+    if (clamped > 0u && pParams400 != nullptr)
+    {
+        std::copy_n(pParams400, clamped * 4u, &lightVolumeLocalStaging[0][0]);
+    }
+    hasStagedLocalLightVolumes = true;
+}
+
+void RhiRtDirectPass::SetDirtyDynamicAabbs(const rhi::RhiAccelStructs::DirtyDynamicAabb *pAabbs, uint32_t count)
+{
+    dirtyDynamicAabbCount = (pAabbs != nullptr)
+        ? std::min(count, rhi::RhiAccelStructs::kMaxDirtyDynamicAabbs)
+        : 0u;
+    if (dirtyDynamicAabbCount > 0u)
+    {
+        std::copy_n(pAabbs, dirtyDynamicAabbCount, dirtyDynamicAabbs);
+    }
+}
+
+void RhiRtDirectPass::GetLightVolumeAtlasParams(uint32_t outParams[4]) const
+{
+    if (outParams == nullptr)
+    {
+        return;
+    }
+    outParams[0] = lightVolumeAtlasWidth;
+    outParams[1] = lightVolumeAtlasHeight;
+    outParams[2] = LightVolume::kOctaProbesPerRow;
+    outParams[3] = lightVolumeMaxAllocatedProbes;
 }
 
 void RhiRtDirectPass::UpdateLocalLightVolumes(uint32_t localCount, const float *localVolumeParams)
 {
-    static_assert(sizeof(lightVolumeLocalPrev) == 32 * sizeof(float));
-    const bool localChanged = localCount != lightVolumeLocalCount ||
-        (localVolumeParams != nullptr &&
-         !std::equal(localVolumeParams, localVolumeParams + 32, &lightVolumeLocalPrev[0][0]));
+    const uint32_t clampedCount = std::min(localCount, LightVolume::kMaxLocalVolumes);
+    if (!hasStagedLocalLightVolumes)
+    {
+        std::fill_n(&lightVolumeLocalStaging[0][0], LightVolume::kMaxLocalVolumes * 4u, 0.0f);
+        if (localVolumeParams != nullptr && clampedCount > 0u)
+        {
+            const uint32_t copyCount = std::min(clampedCount, 8u);
+            std::copy_n(localVolumeParams, copyCount * 4u, &lightVolumeLocalStaging[0][0]);
+        }
+    }
+
+    const size_t totalFloats = LightVolume::kMaxLocalVolumes * 4u;
+    const bool localChanged = clampedCount != lightVolumeLocalCount ||
+        !std::equal(&lightVolumeLocalStaging[0][0],
+                    &lightVolumeLocalStaging[0][0] + totalFloats,
+                    &lightVolumeLocalPrev[0][0]);
 
     if (!localChanged)
     {
         return;
     }
 
-    lightVolumeLocalCount = localCount;
+    lightVolumeLocalCount = clampedCount;
     lightVolumeLocalClearPending = true;
-
-    if (localVolumeParams != nullptr)
-    {
-        std::copy_n(localVolumeParams, 32, &lightVolumeLocalPrev[0][0]);
-    }
-    else
-    {
-        std::fill_n(&lightVolumeLocalPrev[0][0], 32, 0.0f);
-    }
+    lightVolumeLocalUploadPending = true;
+    std::copy_n(&lightVolumeLocalStaging[0][0], totalFloats, &lightVolumeLocalPrev[0][0]);
 }
 
 void RhiRtDirectPass::UpdateLightVolumeOrigin(const float cameraPosition[3])
@@ -2178,15 +2427,16 @@ bool RhiRtDirectPass::ConfigureLightVolume(bool enabled, const float cameraPosit
         return false;
     }
 
-    const uint32_t localCount = std::min(localVolumeCount, 8u);
+    const uint32_t localCount = std::min(localVolumeCount, LightVolume::kMaxLocalVolumes);
     const uint32_t clampedRays = std::clamp(raysPerProbe, 16u, 64u);
     const bool effectiveSplit = split && IsVolumeSplitReady();
 
     UpdateLocalLightVolumes(localCount, localVolumeParams);
+    EnsureOctahedralAtlasCapacity(localCount);
 
     lightVolumeSplitEnabled = effectiveSplit;
     lightVolumeRaysPerProbe = clampedRays;
-    const uint64_t desiredHits = (enabled && effectiveSplit)
+    const uint64_t desiredHits = enabled
         ? uint64_t(GetActiveLightVolumeProbeCount()) * clampedRays
         : 1ull;
     EnsureLightVolumeHitsCapacity(desiredHits);
@@ -2244,63 +2494,14 @@ uint32_t RhiRtDirectPass::GetActiveLightVolumeProbeCount() const
            (lightVolumeLocalCount > 0u ? LightVolume::kProbesPerLocalVolume : 0u);
 }
 
-void RhiRtDirectPass::DispatchVolumeStage(nvrhi::ICommandList *pCommandList, const Target &target,
-                                          uint32_t frameIndex, const nvrhi::rt::ShaderTableHandle &table)
-{
-    nvrhi::rt::State state;
-    state.setShaderTable(table);
-    state.addBindingSet(target.tlasSet);
-    state.addBindingSet(primaryPass->GetHoleSet());
-    state.addBindingSet(target.uniformSet);
-    state.addBindingSet(target.vertexDataSet);
-    state.addBindingSet(textureTable->GetTable());
-    state.addBindingSet(primaryPass->GetHoleSet());
-    state.addBindingSet(target.lightSet);
-    state.addBindingSet(primaryPass->GetHoleSet());
-    state.addBindingSet(primaryPass->GetHoleSet());
-    state.addBindingSet(primaryPass->GetHoleSet());
-    state.addBindingSet(primaryPass->GetHoleSet());
-    state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex));
-    state.addBindingSet(cloudShadowBinding.GetSet());
-    pCommandList->setRayTracingState(state);
-
-    nvrhi::rt::DispatchRaysArguments args;
-    args.setDimensions(GetActiveLightVolumeProbeCount(), 1, 1);
-    pCommandList->dispatchRays(args);
-}
-
-void RhiRtDirectPass::DispatchVolumeCommit(nvrhi::ICommandList *pCommandList, const Target &target)
-{
-    if (volumeCommitPipeline == nullptr || lightVolumeProbes == nullptr)
-    {
-        return;
-    }
-
-    pCommandList->setBufferState(lightVolumeProbes, nvrhi::ResourceStates::UnorderedAccess);
-    pCommandList->commitBarriers();
-
-    nvrhi::ComputeState state;
-    state.pipeline = volumeCommitPipeline;
-    state.addBindingSet(primaryPass->GetHoleSet());  // 0
-    state.addBindingSet(primaryPass->GetHoleSet());  // 1
-    state.addBindingSet(target.uniformSet);          // 2
-    state.addBindingSet(primaryPass->GetHoleSet());  // 3
-    state.addBindingSet(primaryPass->GetHoleSet());  // 4
-    state.addBindingSet(primaryPass->GetHoleSet());  // 5
-    state.addBindingSet(target.lightSet);            // 6
-    pCommandList->setComputeState(state);
-
-    const uint32_t totalProbes = GetActiveLightVolumeProbeCount();
-    pCommandList->dispatch((totalProbes + 63u) / 64u, 1u, 1u);
-}
-
 bool RhiRtDirectPass::CanDispatchLightVolume(nvrhi::ICommandList *pCommandList,
                                              uint32_t frameIndex,
                                              nvrhi::rt::IAccelStruct *pTopLevel,
                                              nvrhi::IBuffer *pUniformBuffer,
                                              const RhiRtPrimaryPass::VertexData &vertexData) const
 {
-    if (!created || !lightVolumeEnabled || volumePipeline == nullptr || volumeShaderTable == nullptr)
+    if (!created || !lightVolumeEnabled || !IsVolumeSplitReady() || cubemapSource == nullptr ||
+        wrcActiveCells == nullptr || wrcIndirectArgs == nullptr || wrcDispatchArgsBuf == nullptr)
     {
         return false;
     }
@@ -2311,10 +2512,13 @@ bool RhiRtDirectPass::CanDispatchLightVolume(nvrhi::ICommandList *pCommandList,
 
 void RhiRtDirectPass::BarrierLightVolumeOutputs(nvrhi::ICommandList *pCommandList)
 {
-    const nvrhi::BufferHandle outputs[3] = {
+    const nvrhi::BufferHandle outputs[] = {
         lightVolumeProbes,
+        lightVolumeHits,
         radianceCache,
         radianceCacheActiveTags,
+        wrcActiveCells,
+        wrcIndirectArgs,
     };
 
     for (const nvrhi::BufferHandle &buf : outputs)
@@ -2323,6 +2527,16 @@ void RhiRtDirectPass::BarrierLightVolumeOutputs(nvrhi::ICommandList *pCommandLis
         {
             pCommandList->setBufferState(buf, nvrhi::ResourceStates::UnorderedAccess);
         }
+    }
+    if (lightVolumeOctaColor != nullptr)
+    {
+        pCommandList->setTextureState(
+            lightVolumeOctaColor, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
+    if (lightVolumeOctaVis != nullptr)
+    {
+        pCommandList->setTextureState(
+            lightVolumeOctaVis, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
     }
     pCommandList->commitBarriers();
 }
@@ -2342,22 +2556,106 @@ void RhiRtDirectPass::DispatchLightVolume(nvrhi::ICommandList *pCommandList,
     if (target.lightSet == nullptr ||
         !PrepareTlasSet(target, pTopLevel) ||
         !PrepareUniformSet(target, pUniformBuffer) ||
-        !PrepareVertexDataSet(target, vertexData))
+        !PrepareVertexDataSet(target, vertexData) ||
+        !cubemapSource->PrepareCubemapSets(pCommandList))
     {
         return;
     }
 
-    textureTable->TrackPendingTextures(pCommandList);
-    DispatchVolumeStage(pCommandList, target, frameIndex, volumeShaderTable);
-
-    if (lightVolumeSplitEnabled && volumeShadeShaderTable != nullptr)
+    if (lightVolumeLocalUploadPending && lightVolumeLocalBuf != nullptr)
     {
-        pCommandList->setBufferState(lightVolumeHits, nvrhi::ResourceStates::UnorderedAccess);
-        pCommandList->commitBarriers();
-        DispatchVolumeStage(pCommandList, target, frameIndex, volumeShadeShaderTable);
+        pCommandList->writeBuffer(
+            lightVolumeLocalBuf, &lightVolumeLocalPrev[0][0],
+            sizeof(lightVolumeLocalPrev), 0u);
+        lightVolumeLocalUploadPending = false;
+    }
+    if (dirtyDynamicAabbCount > 0u && dirtyAabbsBuf != nullptr)
+    {
+        pCommandList->writeBuffer(
+            dirtyAabbsBuf, dirtyDynamicAabbs,
+            size_t(dirtyDynamicAabbCount) * sizeof(rhi::RhiAccelStructs::DirtyDynamicAabb), 0u);
     }
 
-    DispatchVolumeCommit(pCommandList, target);
+    pCommandList->clearBufferUInt(wrcIndirectArgs, 0u);
+    BarrierLightVolumeOutputs(pCommandList);
+    textureTable->TrackPendingTextures(pCommandList);
+
+    const uint32_t activeProbes = GetActiveLightVolumeProbeCount();
+    const uint32_t totalRays = activeProbes * lightVolumeRaysPerProbe;
+
+    {
+        nvrhi::ComputeState state;
+        state.pipeline = volumeTracePipeline;
+        state.addBindingSet(target.tlasSet);
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(target.uniformSet);
+        state.addBindingSet(target.vertexDataSet);
+        state.addBindingSet(textureTable->GetTable());
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(target.lightSet);
+        state.addBindingSet(cubemapSource->GetCubemapTable());
+        state.addBindingSet(cubemapSource->GetRenderCubemapSet());
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex));
+        pCommandList->setComputeState(state);
+        pCommandList->dispatch((totalRays + 63u) / 64u, 1u, 1u);
+    }
+
+    BarrierLightVolumeOutputs(pCommandList);
+
+    {
+        nvrhi::ComputeState state;
+        state.pipeline = volumePrepareIndirectPipeline;
+        for (uint32_t s = 0u; s < 6u; s++)
+        {
+            state.addBindingSet(primaryPass->GetHoleSet());
+        }
+        state.addBindingSet(target.lightSet);
+        pCommandList->setComputeState(state);
+        pCommandList->dispatch(1u, 1u, 1u);
+    }
+
+    pCommandList->copyBuffer(wrcDispatchArgsBuf, 0u, wrcIndirectArgs, 0u, 16u);
+    BarrierLightVolumeOutputs(pCommandList);
+
+    {
+        nvrhi::ComputeState state;
+        state.pipeline = volumeShadePipeline;
+        state.setIndirectParams(wrcDispatchArgsBuf);
+        state.addBindingSet(target.tlasSet);
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(target.uniformSet);
+        state.addBindingSet(target.vertexDataSet);
+        state.addBindingSet(textureTable->GetTable());
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(target.lightSet);
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex));
+        state.addBindingSet(cloudShadowBinding.GetSet());
+        pCommandList->setComputeState(state);
+        pCommandList->dispatchIndirect(0u);
+    }
+
+    BarrierLightVolumeOutputs(pCommandList);
+
+    {
+        nvrhi::ComputeState state;
+        state.pipeline = volumeIntegratePipeline;
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(target.uniformSet);
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(primaryPass->GetHoleSet());
+        state.addBindingSet(target.lightSet);
+        pCommandList->setComputeState(state);
+        pCommandList->dispatch(activeProbes, 1u, 1u);
+    }
+
     BarrierLightVolumeOutputs(pCommandList);
 }
 
@@ -2373,7 +2671,7 @@ void RhiRtDirectPass::RecordLightStatsFill(nvrhi::ICommandList *pCommandList, co
        (Q2LightLists.hlsli:110, 192-197), so a fill would be dead transfer work and the A4.2a
        no-fill behavior is exactly what a disabled mode has to keep. The host passes the mode of the
        uniform the raygen reads, so the fill and the shader can never disagree. */
-    if (lightStatsMode == 0)
+    if (lightStatsMode == 0 || lightManager->GetLightStatsByteSize() <= 256u)
     {
         return;
     }

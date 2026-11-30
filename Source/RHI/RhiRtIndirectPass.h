@@ -282,6 +282,15 @@ public:
     // set survive ReleaseTargets exactly like the placeholder's.
     void SetRenderCubemaps(nvrhi::ITexture *pCubemap, nvrhi::ITexture *pEnvCubemap, nvrhi::ISampler *pSampler);
 
+    bool PrepareCubemapSets(nvrhi::ICommandList *pCommandList);
+    nvrhi::BindingLayoutHandle GetCubemapLayout() const { return cubemapLayout; }
+    nvrhi::BindingSetHandle GetCubemapTable() const { return cubemapTable; }
+    nvrhi::BindingLayoutHandle GetRenderCubemapLayout() const { return renderCubemapLayout; }
+    nvrhi::BindingSetHandle GetRenderCubemapSet() const { return renderCubemapSet; }
+    bool EnsureBlueNoiseSet(nvrhi::ICommandList *pCommandList) { return PrepareBlueNoiseSet(pCommandList); }
+    nvrhi::BindingLayoutHandle GetBlueNoiseLayout() const { return blueNoiseLayout; }
+    nvrhi::BindingSetHandle GetBlueNoiseSet() const { return blueNoiseSet; }
+
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtDirectPass::Render and before the compose chain of the same slot. 'numBounceRays' is
     // `ShGlobalUniform::giBounceRays[0]` exactly as the host wrote it into this frame's uniform

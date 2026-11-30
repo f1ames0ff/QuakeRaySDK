@@ -103,7 +103,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          float(globalUniform.__pad10) + globalUniform.lightVolumeParams.x +
          globalUniform.lightVolumeLocalParams[0].x + globalUniform.radianceCacheParams.x +
          float(globalUniform.giReservoirParams.x) + float(globalUniform.radianceSplitParams.x) +
-         float(globalUniform.transparencyFroxelParams.x) + globalUniform.transparencyFroxelBlendParams.x;
+         float(globalUniform.transparencyFroxelParams.x) + globalUniform.transparencyFroxelBlendParams.x +
+         float(globalUniform.finalGatherParams.x) + globalUniform.ssdoParams.x +
+         float(globalUniform.lightVolumeAtlasParams.x);
 
     // ShVertPreprocessing
     v += float(pushConstant.push.tlasInstanceCount) + float(pushConstant.push.tlasInstanceIsDynamicBits[0]);

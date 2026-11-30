@@ -793,10 +793,12 @@ qray::LightManager::LightManager(
                                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                  "Q2 light list tail entries");
 
-    lightStats.Init(_allocator, GetLightStatsSlotSize() * LIGHT_STATS_SLOT_COUNT,
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light stats");
+    statsAllocator = _allocator;
+    lightStatsStub.Init(_allocator, 256,
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light stats stub");
+    lightStatsFullAllocated = false;
 
     clusterSkyVis = std::make_shared<AutoBuffer>(device, _allocator);
     clusterSkyVis->Create(sizeof(uint32_t) * CLUSTER_SKY_VIS_WORD_COUNT,
@@ -1469,7 +1471,7 @@ qray::LightManager::Buffers qray::LightManager::GetBuffers() const
         prevToCurIndex->GetDeviceLocal(),
         lightListOffsets->GetDeviceLocal(),
         lightListLights->GetDeviceLocal(),
-        lightStats.GetBuffer(),
+        lightStatsFullAllocated ? lightStats.GetBuffer() : lightStatsStub.GetBuffer(),
         clusterSkyVis->GetDeviceLocal(),
         dtalMembersBuffer->GetDeviceLocal(),
         lightListTailOffsets->GetDeviceLocal(),
@@ -1589,6 +1591,26 @@ uint32_t qray::LightManager::GetLightStatsClusterTarget() const
 VkDeviceSize qray::LightManager::GetLightStatsClusterSize() const
 {
     return GetLightStatsSlotSize() / LIGHT_STATS_CLUSTER_COUNT;
+}
+
+void qray::LightManager::EnsureLightStatsAllocated(bool needed)
+{
+    if (!needed || lightStatsFullAllocated || statsAllocator == nullptr)
+    {
+        return;
+    }
+
+    lightStats.Init(statsAllocator, GetLightStatsSlotSize() * LIGHT_STATS_SLOT_COUNT,
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light stats");
+    lightStatsFullAllocated = true;
+    memset(statsClusterCleared, 0, sizeof(statsClusterCleared));
+}
+
+VkDeviceSize qray::LightManager::GetLightStatsByteSize() const
+{
+    return lightStatsFullAllocated ? lightStats.GetSize() : lightStatsStub.GetSize();
 }
 
 const uint32_t *qray::LightManager::GetClusterStatsResets(uint32_t frameIndex, uint32_t &count, bool &clearHistory) const
@@ -2514,6 +2536,11 @@ void qray::LightManager::SetClusterSkyVisibility(const uint8_t *pBits, uint32_t 
 
 void qray::LightManager::ResetLightStats(VkCommandBuffer cmd, uint32_t frameIndex, uint32_t frameId)
 {
+    if (!lightStatsFullAllocated)
+    {
+        return;
+    }
+
     const uint32_t slot = frameId % LIGHT_STATS_SLOT_COUNT;
 
     const VkDeviceSize slotSize = GetLightStatsSlotSize();
@@ -2539,7 +2566,7 @@ void qray::LightManager::BarrierQ2ClusterLists(VkCommandBuffer cmd, uint32_t fra
     {
         lightListOffsets->GetDeviceLocal(),
         lightListLights->GetDeviceLocal(),
-        lightStats.GetBuffer(),
+        lightStatsFullAllocated ? lightStats.GetBuffer() : lightStatsStub.GetBuffer(),
     };
 
     VkBufferMemoryBarrier2 barriers[std::size(buffers)] = {};
@@ -2687,7 +2714,7 @@ void qray::LightManager::UpdateDescriptors(uint32_t frameIndex)
         curToPrevIndex->GetDeviceLocal(),
         lightListOffsets->GetDeviceLocal(),
         lightListLights->GetDeviceLocal(),
-        lightStats.GetBuffer(),
+        lightStatsFullAllocated ? lightStats.GetBuffer() : lightStatsStub.GetBuffer(),
         talCdf,
         clusterSkyVis->GetDeviceLocal(),
         dtalMembersBuffer->GetDeviceLocal(),

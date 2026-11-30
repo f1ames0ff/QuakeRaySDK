@@ -28,13 +28,13 @@ namespace qray
 
 struct RadianceCacheEntry
 {
-    float    radiance[4];
-    uint32_t key;
-    uint32_t frame;
-    uint32_t pad[2];
+    uint32_t packedRadiance = 0u;
+    uint32_t key = 0u;
+    uint32_t key2AndSamples = 0u;
+    uint32_t frame = 0u;
 };
 
-static_assert(sizeof(RadianceCacheEntry) == 32, "RadianceCacheEntry has to keep the 32-byte layout");
+static_assert(sizeof(RadianceCacheEntry) == 16, "RadianceCacheEntry has to keep the 16-byte layout");
 
 class RadianceCache
 {
@@ -64,6 +64,11 @@ public:
     static uint32_t Hash(uint32_t value);
     static uint32_t Hash2(uint32_t value);
     static uint32_t QuantizeNormal(const float normal[3]);
+    static uint32_t EncodeRgb9E5(const float rgb[3]);
+    static void DecodeRgb9E5(uint32_t packed, float outRgb[3]);
+    static uint32_t PackKey2AndSamples(uint32_t key2, uint32_t samples);
+    static uint32_t UnpackKey2(uint32_t key2AndSamples);
+    static uint32_t UnpackSamples(uint32_t key2AndSamples);
 
     static Lookup MakeLookup(const float position[3], const float normal[3],
                              const float cameraPosition[3],

@@ -46,21 +46,21 @@ bool NearlyEqual(float a, float b, float epsilon = 1e-4f)
 
 void TestLayout()
 {
-    CHECK(qray::TransparencyFroxelVolume::kDimX == 64u, "medium X is 64");
-    CHECK(qray::TransparencyFroxelVolume::kDimY == 64u, "medium Y is 64");
-    CHECK(qray::TransparencyFroxelVolume::kDimZ == 32u, "medium Z is 32");
-    CHECK(qray::TransparencyFroxelVolume::kLowProbeCount == 16384u, "32 * 32 * 16 probes");
-    CHECK(qray::TransparencyFroxelVolume::kProbeCount == 131072u, "64 * 64 * 32 probes");
-    CHECK(qray::TransparencyFroxelVolume::kHighProbeCount == 1048576u, "128 * 128 * 64 probes");
+    CHECK(qray::TransparencyFroxelVolume::kDimX == 96u, "medium X is 96");
+    CHECK(qray::TransparencyFroxelVolume::kDimY == 54u, "medium Y is 54");
+    CHECK(qray::TransparencyFroxelVolume::kDimZ == 48u, "medium Z is 48");
+    CHECK(qray::TransparencyFroxelVolume::kLowProbeCount == 73728u, "64 * 36 * 32 probes");
+    CHECK(qray::TransparencyFroxelVolume::kProbeCount == 248832u, "96 * 54 * 48 probes");
+    CHECK(qray::TransparencyFroxelVolume::kHighProbeCount == 589824u, "128 * 72 * 64 probes");
     CHECK(sizeof(qray::TransparencyFroxelProbe) == 48u, "the probe keeps the 48-byte SH4 layout");
 }
 
 void TestTierDimensions()
 {
     const uint32_t expected[3][3] = {
-        { 32u, 32u, 16u },
-        { 64u, 64u, 32u },
-        { 128u, 128u, 64u },
+        { 64u, 36u, 32u },
+        { 96u, 54u, 48u },
+        { 128u, 72u, 64u },
     };
 
     for (uint32_t tier = 0; tier < 3u; tier++)
@@ -69,9 +69,9 @@ void TestTierDimensions()
         qray::TransparencyFroxelVolume::GetTierDimensions(tier, dims);
         const bool match = dims[0] == expected[tier][0] && dims[1] == expected[tier][1] &&
                            dims[2] == expected[tier][2];
-        CHECK(match, "tier %u resolves Z-up dimensions", tier);
-        CHECK(dims[0] == dims[1], "tier %u horizontal X and Y resolution match", tier);
-        CHECK(dims[2] * 2u == dims[0], "tier %u vertical Z resolution is half horizontal", tier);
+        CHECK(match, "tier %u resolves 16:9 frustum dimensions", tier);
+        CHECK(dims[0] * 9u == dims[1] * 16u, "tier %u X and Y keep 16:9 aspect", tier);
+        CHECK(dims[2] * 2u == dims[0], "tier %u depth slice resolution is half X", tier);
     }
 }
 
@@ -294,6 +294,34 @@ void TestInvalidSentinelAndIsotropic()
           "wall-adjacent lookup renormalizes valid corners and zero normal evaluates isotropic L0");
 }
 
+void TestFrustumSliceRoundTrip()
+{
+    constexpr float nearD = 0.08f;
+    constexpr float farD = 64.0f;
+
+    float prevDist = 0.0f;
+    float prevDelta = 0.0f;
+    for (uint32_t i = 0; i <= 16u; i++)
+    {
+        const float slice = float(i) / 16.0f;
+        const float dist = qray::TransparencyFroxelVolume::FrustumSliceToDistance(slice, nearD, farD);
+        const float back = qray::TransparencyFroxelVolume::FrustumDistanceToSlice(dist, nearD, farD);
+        CHECK(NearlyEqual(back, slice, 1e-3f), "frustum exponential slice round-trip matches at step %u", i);
+        if (i > 0u)
+        {
+            const float delta = dist - prevDist;
+            CHECK(delta > prevDelta, "exponential frustum slice spacing grows monotonically");
+            prevDelta = delta;
+        }
+        prevDist = dist;
+    }
+
+    CHECK(qray::TransparencyFroxelVolume::FrustumDistanceToSlice(nearD * 0.5f, nearD, farD) < 0.0f,
+          "distance nearer than near plane is rejected");
+    CHECK(qray::TransparencyFroxelVolume::FrustumDistanceToSlice(farD * 1.5f, nearD, farD) > 1.0f,
+          "distance beyond far plane is rejected");
+}
+
 void TestShHelpers()
 {
     float sh[4][3] = {};
@@ -328,6 +356,7 @@ int main()
     TestTierSnapping();
     TestAllTiersSampling();
     TestInvalidSentinelAndIsotropic();
+    TestFrustumSliceRoundTrip();
     TestShHelpers();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);

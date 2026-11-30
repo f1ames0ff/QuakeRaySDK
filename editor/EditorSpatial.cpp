@@ -48,6 +48,7 @@ void MetersIlluminationParams(QrDrawFrameIlluminationParams &illumination)
     illumination.sunBounceRange = EditorMetersLength(illumination.sunBounceRange);
     illumination.radianceCacheCellSize = EditorMetersLength(illumination.radianceCacheCellSize);
     illumination.radianceCacheLodDistance = EditorMetersLength(illumination.radianceCacheLodDistance);
+    illumination.ssdoRadius = EditorMetersLength(illumination.ssdoRadius);
 
     const uint32_t localCount =
         illumination.lightVolumeLocalCount < QR_LIGHT_VOLUME_MAX_LOCAL

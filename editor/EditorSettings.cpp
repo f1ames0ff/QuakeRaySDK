@@ -243,6 +243,12 @@ void PopulateIdTech8IlluminationParams(const EditorRenderSettings &settings, QrD
     illum.transparencyFroxelEnabled = settings.transparencyFroxel ? 1u : 0u;
     illum.transparencyFroxelQuality = uint32_t(std::clamp(settings.transparencyFroxelQuality, 0, 2));
     illum.transparencyFroxelBlend = Clamp(settings.transparencyFroxelBlend, 0.0f, 1.0f);
+    illum.finalGatherEnabled = settings.finalGather ? 1u : 0u;
+    illum.finalGatherQuality = uint32_t(std::clamp(settings.finalGatherQuality, 0, 1));
+    illum.ssdoEnabled = settings.ssdo ? 1u : 0u;
+    illum.ssdoStrength = Clamp(settings.ssdoStrength, 0.0f, 2.0f);
+    illum.ssdoRadius = Clamp(settings.ssdoRadius, 2.0f, 160.0f);
+    illum.asyncComputeEnabled = settings.asyncCompute ? 1u : 0u;
 }
 
 void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFrameParams &out)
@@ -807,6 +813,8 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "rt_radiance_cache_lod_distance", &EditorRenderSettings::radianceCacheLodDistance },
         { "rt_radiance_cache_age", &EditorRenderSettings::radianceCacheAge },
         { "rt_transparency_froxel_blend", &EditorRenderSettings::transparencyFroxelBlend },
+        { "rt_ssdo_strength", &EditorRenderSettings::ssdoStrength },
+        { "rt_ssdo_radius", &EditorRenderSettings::ssdoRadius },
         { "rt_gi_level", &EditorRenderSettings::giLevel },
         { "rt_nee_samples", &EditorRenderSettings::neeSamples },
         { "rt_sensit_dir", &EditorRenderSettings::sensitivityDirect },
@@ -870,6 +878,9 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_radiance_cache", &EditorRenderSettings::radianceCache },
         { "rt_radiance_cache_split", &EditorRenderSettings::radianceCacheSplit },
         { "rt_transparency_froxel", &EditorRenderSettings::transparencyFroxel },
+        { "rt_final_gather", &EditorRenderSettings::finalGather },
+        { "rt_ssdo", &EditorRenderSettings::ssdo },
+        { "rt_async_compute", &EditorRenderSettings::asyncCompute },
     };
     for (const auto &entry : kBoolBindings)
     {
@@ -947,6 +958,11 @@ bool ApplyIdTech8IntSetting(const std::string &name, int32_t integer, EditorRend
     if (name == "rt_transparency_froxel_quality")
     {
         settings.transparencyFroxelQuality = std::clamp(integer, 0, 2);
+        return true;
+    }
+    if (name == "rt_final_gather_quality")
+    {
+        settings.finalGatherQuality = std::clamp(integer, 0, 1);
         return true;
     }
     return false;

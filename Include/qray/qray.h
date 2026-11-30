@@ -1556,7 +1556,7 @@ typedef struct QrDrawFrameDebugParams
     QrDebugDrawFlags drawFlags;
 } QrDrawFrameDebugParams;
 
-#define QR_LIGHT_VOLUME_MAX_LOCAL 8
+#define QR_LIGHT_VOLUME_MAX_LOCAL 100
 
 typedef struct QrLightVolumeLocal
 {
@@ -1662,6 +1662,22 @@ typedef struct QrDrawFrameIlluminationParams
     // Weight of the transparency froxel irradiance in glass/particle consumers:
     // 0 = off, 1 = full. Host cvar rt_transparency_froxel_blend.
     float       transparencyFroxelBlend;
+
+    // 1: 0-shading 3-tier Final Gather at half/quarter resolution + FP16 SH
+    // denoiser + Mattausch temporal filter, bypassing traced indirect shadow rays.
+    uint32_t    finalGatherEnabled;
+    // 0 = (1/2)x(1/2) half-res (default), 1 = (1/4)x(1/4) quarter-res.
+    uint32_t    finalGatherQuality;
+
+    // 1: screen-space horizon SSDO + bent normal + Specular Occlusion.
+    uint32_t    ssdoEnabled;
+    // Strength multiplier in [0, 2] (default 1.0).
+    float       ssdoStrength;
+    // Screen-space horizon search radius in host/game units (metric default 0.45 m).
+    float       ssdoRadius;
+
+    // 1: overlap lighting prepass on Async Compute queue when safe.
+    uint32_t    asyncComputeEnabled;
 } QrDrawFrameIlluminationParams;
 
 typedef struct QrDrawFrameVolumetricParams

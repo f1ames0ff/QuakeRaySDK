@@ -59,6 +59,30 @@ float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 ra
     surf.position += surf.normalGeom * 5e-4;
     surf.albedo = paint.rgb;
     surf.roughness = 1.0;
+
+    bool   hasFroxel = false;
+    float3 froxelIrr = (float3)0.0;
+    float  froxelFade = 0.0;
+    if (globalUniform.transparencyFroxelParams.x != 0u)
+    {
+        hasFroxel = q2SampleTransparencyFroxel(surf.position, surf.normal, froxelIrr, froxelFade);
+        if (hasFroxel)
+        {
+            if (globalUniform.transparencyFroxelParams.x == 2u)
+            {
+                const float3 litGreen = max(paint.rgb * float3(0.0, 10.0, 0.0), (float3)0.0);
+                return float4(litGreen * coverage, coverage);
+            }
+
+            const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
+            if (froxelBlend >= 0.999)
+            {
+                const float3 litFroxel = max(paint.rgb * (froxelIrr / 3.14159265), (float3)0.0);
+                return float4(litFroxel * coverage, coverage);
+            }
+        }
+    }
+
     float3 direct = (float3)0.0;
     if (globalUniform.directionalLightExists != 0 && q2ClusterSeesSky(surf.cluster))
     {
@@ -130,34 +154,18 @@ float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 ra
         }
     }
 
-    float3 ambient = (surf.cluster == 0u || q2ClusterSeesSky(surf.cluster))
+    const float3 ambient = (surf.cluster == 0u || q2ClusterSeesSky(surf.cluster))
         ? getSkyAmbientMultiplied(surf.normal, SKY_DIFFUSE_BOUNCE_LOD)
         : (float3)0.0;
 
-    if (globalUniform.transparencyFroxelParams.x != 0u)
+    float3 totalLight = direct + ambient;
+    if (hasFroxel)
     {
-        float3 froxel;
-        const float3 origin = q2TransparencyFroxelBoxOrigin();
-        const float3 size = q2TransparencyFroxelBoxSize();
-
-        if (q2SampleTransparencyFroxel(surf.position, surf.normal, origin, size, froxel))
-        {
-            if (globalUniform.transparencyFroxelParams.x == 2u)
-            {
-                // Developer proof: value 2 makes the contribution visible as green.
-                direct += float3(0.0, 10.0, 0.0);
-            }
-            else
-            {
-                // The froxel stores irradiance; the glass path works in radiance/BRDF units.
-                const float edgeFade = q2TransparencyFroxelEdgeFade(surf.position, origin, size);
-                const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * edgeFade;
-                ambient = lerp(ambient, froxel / 3.14159265, froxelBlend);
-            }
-        }
+        const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
+        totalLight = lerp(totalLight, froxelIrr / 3.14159265, froxelBlend);
     }
 
-    const float3 lit = max(paint.rgb * (direct + ambient), (float3)0.0);
+    const float3 lit = max(paint.rgb * totalLight, (float3)0.0);
     return float4(lit * coverage, coverage);
 }
 

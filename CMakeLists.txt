@@ -122,6 +122,7 @@ set(renderer_SOURCES
     Source/RHI/RhiRtGodRaysPass.cpp
     Source/RHI/RhiLightShaftVolumePass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
+    Source/RHI/RhiIdTech8GiPass.cpp
     Source/RHI/RhiRtPrimaryPass.cpp
     Source/RHI/RhiRtReflRefrPass.cpp
     Source/RHI/RhiShadowMapPass.cpp
@@ -338,7 +339,7 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_restir_reservoir_tests COMMAND qray_restir_reservoir_tests)
     set_tests_properties(qray_restir_reservoir_tests PROPERTIES TIMEOUT 30)
 
-    add_executable(qray_light_volume_tests Tests/LightVolumeTests.cpp Source/LightVolume.cpp)
+    add_executable(qray_light_volume_tests Tests/LightVolumeTests.cpp Source/LightVolume.cpp Source/RadianceCache.cpp)
     target_compile_features(qray_light_volume_tests PRIVATE cxx_std_20)
     target_include_directories(qray_light_volume_tests PRIVATE Include Source)
     add_test(NAME qray_light_volume_tests COMMAND qray_light_volume_tests)

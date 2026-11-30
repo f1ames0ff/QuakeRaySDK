@@ -265,6 +265,12 @@ CONST = {
     "BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS"       : 21,
     "BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE"   : 22,
     "BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_TAIL"         : 23,
+    "BINDING_LIGHT_SOURCES_Q2_WRC_ACTIVE_CELLS"        : 24,
+    "BINDING_LIGHT_SOURCES_Q2_WRC_INDIRECT_ARGS"       : 25,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL"      : 26,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR" : 27,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS"   : 28,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS": 29,
     "BINDING_DECAL_INSTANCES"                   : 0,
     "BINDING_PORTAL_INSTANCES"                  : 0,
     "BINDING_LPM_PARAMS"                        : 0,
@@ -688,6 +694,11 @@ GLOBAL_UNIFORM_MEMBERS = [
     (UINT32,  4, "radianceSplitParams",           1),
     (UINT32,  4, "transparencyFroxelParams",      1),
     (FLOAT32, 4, "transparencyFroxelBlendParams", 1),
+
+    # Wave 2 id Tech 8 parity uniforms (16-byte aligned vec4/uvec4 members).
+    (UINT32,  4, "finalGatherParams",             1),
+    (FLOAT32, 4, "ssdoParams",                    1),
+    (UINT32,  4, "lightVolumeAtlasParams",        1),
 ]
 
 GEOM_INSTANCE_MEMBERS = [

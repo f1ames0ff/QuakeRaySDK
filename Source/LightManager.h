@@ -135,6 +135,8 @@ public:
 
     uint32_t GetLightStatsClusterTarget() const;
     VkDeviceSize GetLightStatsClusterSize() const;
+    void EnsureLightStatsAllocated(bool needed);
+    VkDeviceSize GetLightStatsByteSize() const;
 
     const uint32_t *GetClusterStatsResets(uint32_t frameIndex, uint32_t &count, bool &clearHistory) const;
 
@@ -355,7 +357,10 @@ private:
     bool TryDeferUpload(uint32_t frameIndex, DeferredUploadKind kind, const void *pPayload, size_t payloadSize,
                         uint32_t textureIndex);
 
+    std::shared_ptr<MemoryAllocator> statsAllocator;
+    Buffer lightStatsStub;
     Buffer lightStats;
+    bool lightStatsFullAllocated = false;
 
     uint32_t statsClusterTarget = LIGHT_STATS_CLUSTER_COUNT;
     uint32_t statsClusterCleared[LIGHT_STATS_SLOT_COUNT] = {};

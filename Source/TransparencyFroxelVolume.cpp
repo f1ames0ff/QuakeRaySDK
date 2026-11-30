@@ -122,6 +122,29 @@ void TransparencyFroxelVolume::GetTierDimensions(uint32_t quality, uint32_t outD
     }
 }
 
+float TransparencyFroxelVolume::FrustumSliceToDistance(float slice01, float nearD, float farD)
+{
+    const float safeNear = std::max(nearD, 0.05f);
+    const float safeFar = std::max(farD, safeNear + 1.0f);
+    const float t = std::clamp(slice01, 0.0f, 1.0f);
+    return safeNear * std::pow(safeFar / safeNear, t);
+}
+
+float TransparencyFroxelVolume::FrustumDistanceToSlice(float dist, float nearD, float farD)
+{
+    const float safeNear = std::max(nearD, 0.05f);
+    const float safeFar = std::max(farD, safeNear + 1.0f);
+    if (!std::isfinite(dist) || !(dist >= safeNear))
+    {
+        return -1.0f;
+    }
+    if (dist > safeFar)
+    {
+        return 2.0f;
+    }
+    return std::log(dist / safeNear) / std::log(safeFar / safeNear);
+}
+
 void TransparencyFroxelVolume::ComputeSnappedOrigin(const float cameraPosition[3],
                                                     const float boxSize[3],
                                                     const uint32_t gridDims[3],

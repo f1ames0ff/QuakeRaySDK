@@ -136,6 +136,9 @@
 [131] offset 3568 v4(uint32)
 [132] offset 3584 v4(uint32)
 [133] offset 3600 v4(float32)
+[134] offset 3616 v4(uint32)
+[135] offset 3632 v4(float32)
+[136] offset 3648 v4(uint32)
 === builtin GlobalInvocationId
 v3(int32)
 === capability Shader
@@ -186,6 +189,10 @@ UniformConstant
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 153: storage class
 UniformConstant
+=== descriptor set 0 binding 158
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 158: storage class
+UniformConstant
 === descriptor set 0 binding 161
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 161: storage class
@@ -193,6 +200,10 @@ UniformConstant
 === descriptor set 0 binding 175
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 175: storage class
+UniformConstant
+=== descriptor set 0 binding 196
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 196: storage class
 UniformConstant
 === descriptor set 0 binding 216
 image:2D:0:0:0:1:Unknown
@@ -234,6 +245,18 @@ UniformConstant
 struct
 === descriptor set 1 binding 0: storage class
 Uniform
+=== descriptor set 2 binding 0
+image:2D:0:0:0:1:Unknown
+=== descriptor set 2 binding 0: storage class
+UniformConstant
+=== descriptor set 2 binding 1
+image:2D:0:0:0:1:Unknown
+=== descriptor set 2 binding 1: storage class
+UniformConstant
+=== descriptor set 2 binding 2
+image:2D:0:0:0:1:Unknown
+=== descriptor set 2 binding 2: storage class
+UniformConstant
 === entry point
 GLCompute main
 === workgroup size

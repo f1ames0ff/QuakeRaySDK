@@ -1,6 +1,6 @@
 # Format: 1
 # Toolchain: dxc libdxcompiler.so: 1.9(dev;5049-d72f75ee); spirv-dis SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee9
-=== block set 2 binding 0
+=== block set 1 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
 [1] offset 64 m4(v4(float32)) matrixstride 16
@@ -136,23 +136,46 @@
 [131] offset 3568 v4(uint32)
 [132] offset 3584 v4(uint32)
 [133] offset 3600 v4(float32)
-=== block set 6 binding 18
-
-[0] offset 0 array[4](array[3](float32)) stride 12
-[1] offset 48 v4(float32)
+[134] offset 3616 v4(uint32)
+[135] offset 3632 v4(float32)
+[136] offset 3648 v4(uint32)
 === builtin GlobalInvocationId
 v3(int32)
 === capability Shader
 declared
-=== descriptor set 2 binding 0
+=== descriptor set 0 binding 0
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 0: storage class
+UniformConstant
+=== descriptor set 0 binding 16
+image:2D:0:0:0:2:Rgba16f
+=== descriptor set 0 binding 16: storage class
+UniformConstant
+=== descriptor set 0 binding 2
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 2: storage class
+UniformConstant
+=== descriptor set 0 binding 4
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 4: storage class
+UniformConstant
+=== descriptor set 0 binding 5
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 5: storage class
+UniformConstant
+=== descriptor set 0 binding 6
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 6: storage class
+UniformConstant
+=== descriptor set 0 binding 7
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 7: storage class
+UniformConstant
+=== descriptor set 1 binding 0
 struct
-=== descriptor set 2 binding 0: storage class
+=== descriptor set 1 binding 0: storage class
 Uniform
-=== descriptor set 6 binding 18
-struct
-=== descriptor set 6 binding 18: storage class
-StorageBuffer
 === entry point
 GLCompute main
 === workgroup size
-64 1 1
+8 8 1

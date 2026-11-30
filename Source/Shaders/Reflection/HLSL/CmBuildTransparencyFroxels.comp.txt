@@ -136,6 +136,34 @@
 [131] offset 3568 v4(uint32)
 [132] offset 3584 v4(uint32)
 [133] offset 3600 v4(float32)
+[134] offset 3616 v4(uint32)
+[135] offset 3632 v4(float32)
+[136] offset 3648 v4(uint32)
+=== block set 6 binding 0
+
+[0] offset 0 v3(float32)
+[1] offset 12 uint32
+[2] offset 16 v4(float32)
+[3] offset 32 v4(float32)
+[4] offset 48 v4(float32)
+[5] offset 64 v4(float32)
+[6] offset 80 v4(float32)
+[7] offset 96 v4(float32)
+[8] offset 112 v4(float32)
+[9] offset 128 v4(float32)
+[10] offset 144 float32
+[11] offset 148 float32
+[12] offset 152 float32
+[13] offset 156 uint32
+=== block set 6 binding 12
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 6 binding 13
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 6 binding 16
+
+[0] offset 0 array[](uint32) stride 4
 === block set 6 binding 18
 
 [0] offset 0 array[4](array[3](float32)) stride 12
@@ -143,14 +171,68 @@
 === block set 6 binding 20
 
 [0] offset 0 array[4](array[3](float32)) stride 12
+=== block set 6 binding 26
+
+[0] offset 0 array[](v4(float32)) stride 16
+=== block set 6 binding 9
+
+[0] offset 0 v3(float32)
+[1] offset 12 float32
+[2] offset 16 v3(float32)
+[3] offset 28 float32
+[4] offset 32 v3(float32)
+[5] offset 44 float32
+[6] offset 48 v3(float32)
+[7] offset 60 float32
+[8] offset 64 array[8](v2(float32)) stride 8
+[9] offset 128 uint32
+[10] offset 132 array[3](uint32) stride 4
 === builtin GlobalInvocationId
 v3(int32)
+=== capability RayQueryKHR
+declared
+=== capability RuntimeDescriptorArray
+declared
+=== capability SampledImageArrayNonUniformIndexing
+declared
 === capability Shader
 declared
+=== capability ShaderNonUniform
+declared
+=== capability StorageImageExtendedFormats
+declared
+=== descriptor set 0 binding 0
+accelerationstructure
+=== descriptor set 0 binding 0: storage class
+UniformConstant
 === descriptor set 2 binding 0
 struct
 === descriptor set 2 binding 0: storage class
 Uniform
+=== descriptor set 4 binding 0
+image:2D:0:0:0:1:Unknown
+=== descriptor set 4 binding 0: storage class
+UniformConstant
+=== descriptor set 4 binding 1
+sampler
+=== descriptor set 4 binding 1: storage class
+UniformConstant
+=== descriptor set 6 binding 0
+struct nonwritable
+=== descriptor set 6 binding 0: storage class
+StorageBuffer
+=== descriptor set 6 binding 12
+struct nonwritable
+=== descriptor set 6 binding 12: storage class
+StorageBuffer
+=== descriptor set 6 binding 13
+struct nonwritable
+=== descriptor set 6 binding 13: storage class
+StorageBuffer
+=== descriptor set 6 binding 16
+struct nonwritable
+=== descriptor set 6 binding 16: storage class
+StorageBuffer
 === descriptor set 6 binding 18
 struct
 === descriptor set 6 binding 18: storage class
@@ -159,7 +241,17 @@ StorageBuffer
 struct
 === descriptor set 6 binding 20: storage class
 StorageBuffer
+=== descriptor set 6 binding 26
+struct nonwritable
+=== descriptor set 6 binding 26: storage class
+StorageBuffer
+=== descriptor set 6 binding 9
+struct nonwritable
+=== descriptor set 6 binding 9: storage class
+StorageBuffer
 === entry point
 GLCompute main
+=== extension SPV_KHR_ray_query
+declared
 === workgroup size
 64 1 1

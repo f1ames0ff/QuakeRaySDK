@@ -14,8 +14,8 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
-// CPU reference for the transparency froxel irradiance volume: Z-up 64 x 64 x 32 froxels
-// (32 x 32 x 16 low, 128 x 128 x 64 high), each holding a 4-coefficient RGB SH probe.
+// CPU reference for the unified frustum transparency froxel irradiance volume:
+// 96 x 54 x 48 froxels (64 x 36 x 32 low, 128 x 72 x 64 high), each holding a 4-coefficient RGB SH probe.
 
 #pragma once
 
@@ -36,17 +36,17 @@ static_assert(sizeof(TransparencyFroxelProbe) == 48,
 class TransparencyFroxelVolume
 {
 public:
-    static constexpr uint32_t kDimX = 64;
-    static constexpr uint32_t kDimY = 64;
-    static constexpr uint32_t kDimZ = 32;
+    static constexpr uint32_t kDimX = 96;
+    static constexpr uint32_t kDimY = 54;
+    static constexpr uint32_t kDimZ = 48;
     static constexpr uint32_t kProbeCount = kDimX * kDimY * kDimZ;
 
-    static constexpr uint32_t kLowDimX = 32;
-    static constexpr uint32_t kLowDimY = 32;
-    static constexpr uint32_t kLowDimZ = 16;
+    static constexpr uint32_t kLowDimX = 64;
+    static constexpr uint32_t kLowDimY = 36;
+    static constexpr uint32_t kLowDimZ = 32;
     static constexpr uint32_t kLowProbeCount = kLowDimX * kLowDimY * kLowDimZ;
     static constexpr uint32_t kHighDimX = 128;
-    static constexpr uint32_t kHighDimY = 128;
+    static constexpr uint32_t kHighDimY = 72;
     static constexpr uint32_t kHighDimZ = 64;
     static constexpr uint32_t kHighProbeCount = kHighDimX * kHighDimY * kHighDimZ;
 
@@ -55,6 +55,8 @@ public:
                                       uint32_t dimZ = kDimZ);
 
     static void GetTierDimensions(uint32_t quality, uint32_t outDims[3]);
+    static float FrustumSliceToDistance(float slice01, float nearD, float farD);
+    static float FrustumDistanceToSlice(float dist, float nearD, float farD);
     static void ComputeSnappedOrigin(const float cameraPosition[3],
                                      const float boxSize[3],
                                      const uint32_t gridDims[3],

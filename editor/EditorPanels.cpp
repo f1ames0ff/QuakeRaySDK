@@ -1684,12 +1684,23 @@ void DrawGlobalIdTech8Section(EditorRenderSettings &s, const EditorRenderSetting
     DrawBoolSettingRow("rt_radiance_cache_split", &s.radianceCacheSplit, b.radianceCacheSplit,
                        "Split volume probe updates into visibility and deferred shading passes.");
     DrawBoolSettingRow("rt_transparency_froxel", &s.transparencyFroxel, b.transparencyFroxel,
-                       "32 m camera-centered SH4 froxel volume for glass paint and particles.");
+                       "Frustum-aligned SH4 froxel volume for glass paint, particles, and light shafts.");
 
-    static constexpr const char *kFroxelQualityItems[] = { "low (32x16x32)", "medium (64x32x64)", "high (128x64x128)" };
+    static constexpr const char *kFroxelQualityItems[] = { "low (64x36x32)", "medium (96x54x48)", "high (128x72x64)" };
     DrawComboSettingRow("rt_transparency_froxel_quality", &s.transparencyFroxelQuality,
                         b.transparencyFroxelQuality, kFroxelQualityItems, 3,
                         "Transparency froxel grid resolution tier.");
+
+    DrawBoolSettingRow("rt_final_gather", &s.finalGather, b.finalGather,
+                       "0-shading 3-tier Final Gather (screen cache -> WRC -> octahedral light volume).");
+    static constexpr const char *kFgQualityItems[] = { "half (1/2)", "quarter (1/4)" };
+    DrawComboSettingRow("rt_final_gather_quality", &s.finalGatherQuality,
+                        b.finalGatherQuality, kFgQualityItems, 2,
+                        "Final Gather dispatch resolution divisor.");
+    DrawBoolSettingRow("rt_ssdo", &s.ssdo, b.ssdo,
+                       "Horizon SSDO micro-occlusion and bent-normal specular occlusion.");
+    DrawBoolSettingRow("rt_async_compute", &s.asyncCompute, b.asyncCompute,
+                       "Overlap LightVolume + Frustum Froxels on compute queue with Primary/Decals.");
 
     const FloatSettingRow idTech8Rows[] = {
         { "rt_light_volume_weight", &s.lightVolumeWeight, b.lightVolumeWeight, 0.0f, 1.0f, "%.2f", nullptr },
@@ -1701,6 +1712,10 @@ void DrawGlobalIdTech8Section(EditorRenderSettings &s, const EditorRenderSetting
           "Radiance cache entry lifetime in frames." },
         { "rt_transparency_froxel_blend", &s.transparencyFroxelBlend, b.transparencyFroxelBlend, 0.0f, 1.0f, "%.2f",
           nullptr },
+        { "rt_ssdo_strength", &s.ssdoStrength, b.ssdoStrength, 0.0f, 2.0f, "%.2f",
+          "SSDO ambient & specular occlusion crevice strength." },
+        { "rt_ssdo_radius", &s.ssdoRadius, b.ssdoRadius, 2.0f, 160.0f, "%.1f",
+          "SSDO screen-space micro-occlusion radius in Quake units (40 u = 1 m)." },
     };
     DrawFloatSettingRows(idTech8Rows, std::size(idTech8Rows));
 }

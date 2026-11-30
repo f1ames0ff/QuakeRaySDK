@@ -101,6 +101,67 @@ float3 getHitInfoAlbedoOnly(ShPayload pl)
 
     return processAlbedo(tr.geometryInstanceFlags, texCoords, tr.materials, tr.materialColors, 0);
 }
+
+ShPayload makePayloadFromCompactHit(
+    const uint instIdAndIndex, const uint geomAndPrimIndex, const float2 baryCoords)
+{
+    ShPayload pl;
+    pl.baryCoords = baryCoords;
+    pl.instIdAndIndex = instIdAndIndex;
+    pl.geomAndPrimIndex = geomAndPrimIndex;
+    pl.glassTint = (float3)1.0;
+    pl.glassDistance = 0.0;
+    pl.glassFilter = (float4)0.0;
+    return pl;
+}
+
+void getCompactHitSurfaceBasic(
+    const uint instIdAndIndex,
+    const uint geomAndPrimIndex,
+    const float2 baryCoords,
+    const float3 rayOrigin,
+    out float3 hitPos,
+    out float3 normalGeom,
+    out uint cluster,
+    out bool isSky,
+    out bool isBackface)
+{
+    int instanceId, instCustomIndex;
+    int geomIndex, primIndex;
+    unpackInstanceIdAndCustomIndex(instIdAndIndex, instanceId, instCustomIndex);
+    unpackGeometryAndPrimitiveIndex(geomAndPrimIndex, geomIndex, primIndex);
+
+    isSky = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0;
+
+    const ShTriangle tr = getTriangle(instanceId, instCustomIndex, geomIndex, primIndex);
+    const float3 bary = float3(1.0 - baryCoords.x - baryCoords.y, baryCoords.x, baryCoords.y);
+    hitPos = mul(tr.positions, bary);
+    cluster = tr.cluster;
+
+    float3 faceN = safeNormalize(cross(
+        getColumn(tr.positions, 1) - getColumn(tr.positions, 0),
+        getColumn(tr.positions, 2) - getColumn(tr.positions, 0)));
+    if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_INVERTED_NORMALS) != 0u)
+    {
+        faceN *= -1.0;
+    }
+
+    const float3 toHit = hitPos - rayOrigin;
+    isBackface = dot(faceN, toHit) > 0.0;
+
+    if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_EXACT_NORMALS) == 0u)
+    {
+        normalGeom = safeNormalize(mul(tr.normals, bary));
+    }
+    else
+    {
+        normalGeom = faceN;
+    }
+    if (dot(normalGeom, toHit) > 0.0)
+    {
+        normalGeom *= -1.0;
+    }
+}
 #endif
 
 
