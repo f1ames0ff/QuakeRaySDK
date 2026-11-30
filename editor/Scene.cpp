@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -192,6 +193,8 @@ void AppendObjFacePolygon(const std::vector<ObjCorner> &corners, const ObjMeshTa
         face.texCoords.push_back(uv);
     }
 
+    face.firstIndex = uint32_t(scene.indices.size());
+    face.indexCount = corners.size() >= 3 ? uint32_t(corners.size() - 2) * 3u : 0u;
     faces.push_back(std::move(face));
 
     for (size_t i = 1; i + 1 < corners.size(); i++)
@@ -2053,8 +2056,7 @@ int ResolveBspLightStyle(const BspEntity &entity, const std::string &className)
     return className == "light_fluorospark" ? 10 : 0;
 }
 
-void PopulateBspSpawnAndLights(const std::vector<BspEntity> &entities, bool multiplayer,
-                               EditorScene &scene)
+void PopulateBspSpawn(const std::vector<BspEntity> &entities, bool multiplayer, EditorScene &scene)
 {
     scene.skyboxName = ExtractWorldspawnSkyboxName(entities);
     static constexpr const char *kSpOrder[3] = {
@@ -2092,6 +2094,12 @@ void PopulateBspSpawnAndLights(const std::vector<BspEntity> &entities, bool mult
             scene.hasCamera = true;
         }
     }
+}
+
+void ExtractBspEntityLights(const std::vector<BspEntity> &entities, bool multiplayer,
+                            const EditorScene &scene, std::vector<EditorLight> &outLights)
+{
+    outLights.clear();
 
     for (const BspEntity &entity : entities)
     {
@@ -2123,10 +2131,8 @@ void PopulateBspSpawnAndLights(const std::vector<BspEntity> &entities, bool mult
         light.style = ResolveBspLightStyle(entity, className);
 
         SetEditorLightIntensity(light, intensity);
-        scene.lights.push_back(std::move(light));
+        outLights.push_back(std::move(light));
     }
-
-    scene.bspLights = scene.lights;
 }
 
 void ReadBspFaceEntry(const std::vector<uint8_t> &bytes, size_t offset, int32_t bsp2, BspFace &face)
@@ -2411,6 +2417,7 @@ struct ParsedExternalBspModel
 
 struct EntityModelSpec
 {
+    std::string className;
     std::string modelPath;
     int32_t skin = 0;
     int32_t frame = 0;
@@ -3133,6 +3140,7 @@ bool ResolveEntityModelSpec(const BspEntity &entity, int32_t worldType, EntityMo
     }
 
     const std::string &className = entity.Value("classname");
+    out.className = className;
     const int32_t spawnFlags = std::atoi(entity.Value("spawnflags").c_str());
 
     if (!ParseVec3Text(entity.Value("angles"), out.angles))
@@ -3257,6 +3265,8 @@ void AppendAliasTriangle(const ParsedAliasModel &mdl, const std::vector<AliasPos
     std::copy_n(geomNormal, 3, face.normal);
     face.cluster = resolvedCluster;
     face.aliasInstanceId = aliasInstanceId;
+    face.firstIndex = uint32_t(surface.indices.size());
+    face.indexCount = 3u;
     for (int corner = 0; corner < 3; corner++)
     {
         face.positions.push_back({ p[corner][0], p[corner][1], p[corner][2] });
@@ -3371,6 +3381,7 @@ void AppendAliasModelInstance(const ParsedAliasModel &mdl, const EntityModelSpec
     const uint32_t resolvedCluster = cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? 0 : cluster;
 
     EditorAliasInstance instance;
+    instance.className = spec.className;
     instance.modelName = Lowercase(spec.modelPath);
     instance.textureName = texName;
     std::copy_n(spec.origin, 3, instance.origin);
@@ -3537,6 +3548,8 @@ void AppendTransformedBspFacePolygon(const ExtractedBspPolygon &extracted, const
         surface.vertices.push_back(vertex);
     }
 
+    lightFace.firstIndex = uint32_t(surface.indices.size());
+    lightFace.indexCount = cornerCount >= 3 ? uint32_t(cornerCount - 2) * 3u : 0u;
     surface.faces.push_back(std::move(lightFace));
 
     for (size_t corner = 1; corner + 1 < cornerCount; corner++)
@@ -3733,6 +3746,8 @@ void AppendBspFacePolygon(EditorSurface &surface, const BspTexInfo *texInfo,
         surface.vertices.push_back(vertex);
     }
 
+    lightFace.firstIndex = uint32_t(surface.indices.size());
+    lightFace.indexCount = cornerCount >= 3 ? uint32_t(cornerCount - 2) * 3u : 0u;
     surface.faces.push_back(std::move(lightFace));
 
     for (size_t corner = 1; corner + 1 < cornerCount; corner++)
@@ -4170,6 +4185,13 @@ const EditorFormatAdapter *GetEditorFormatAdapter()
     return registry.registered ? &registry.adapter : nullptr;
 }
 
+void UnregisterEditorFormatAdapter()
+{
+    EditorFormatAdapterRegistry &registry = FormatAdapterRegistry();
+    registry.registered = false;
+    registry.adapter = EditorFormatAdapter{};
+}
+
 std::string NormalizeEditorAssetPath(std::string_view raw)
 {
     std::string out;
@@ -4363,6 +4385,160 @@ void OffsetEditorVerticesAlongSmoothNormals(std::vector<QrVertex> &vertices,
     }
 }
 
+namespace
+{
+
+std::string LowercaseFileExtension(const std::string &path)
+{
+    std::string extension;
+    const size_t dot = path.find_last_of('.');
+    const size_t slash = path.find_last_of("\\/");
+    if (dot == std::string::npos || (slash != std::string::npos && dot <= slash))
+    {
+        return extension;
+    }
+
+    extension = path.substr(dot);
+    for (char &character : extension)
+    {
+        character = char(std::tolower(static_cast<unsigned char>(character)));
+    }
+    return extension;
+}
+
+bool ReadRegularBspBytes(const std::string &path, std::vector<uint8_t> &bytes, std::string &error)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec))
+    {
+        error = "cannot open " + path;
+        return false;
+    }
+
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file)
+    {
+        error = "cannot open " + path;
+        return false;
+    }
+
+    const std::streamsize length = file.tellg();
+    if (length < 124)
+    {
+        error = "invalid BSP header in " + path;
+        return false;
+    }
+
+    bytes.assign(static_cast<size_t>(length), 0);
+    file.seekg(0);
+    file.read(reinterpret_cast<char *>(bytes.data()), length);
+    if (!file)
+    {
+        error = "cannot read " + path;
+        return false;
+    }
+    return true;
+}
+
+void FinalizeAdapterBspLights(EditorScene &scene, const EditorSceneLoadOptions &options)
+{
+    if (!options.parseBspLights)
+    {
+        // Guard against host adapters that still populate scene.lights/bspLights on load.
+        if (scene.bspLights.empty() && !scene.lights.empty())
+        {
+            scene.bspLights = std::move(scene.lights);
+        }
+        scene.lights.clear();
+        if (!scene.bspLights.empty())
+        {
+            scene.bspLightsExtracted = true;
+            scene.bspLightsMultiplayer = options.multiplayer;
+        }
+        return;
+    }
+
+    if (scene.bspLights.empty() && !scene.lights.empty())
+    {
+        scene.bspLights = scene.lights;
+    }
+    else if (scene.lights.empty() && !scene.bspLights.empty())
+    {
+        scene.lights = scene.bspLights;
+    }
+    scene.bspLightsExtracted = true;
+    scene.bspLightsMultiplayer = options.multiplayer;
+}
+
+struct BspLightsExtractQuery
+{
+    const std::vector<uint8_t> &bytes;
+    const std::string &sourceName;
+    const EditorScene &scene;
+    const EditorSceneLoadOptions &options;
+};
+
+bool ExtractAdapterBspLightsMemory(const EditorFormatAdapter &adapter,
+                                   const BspLightsExtractQuery &query,
+                                   std::vector<EditorLight> &outLights, std::string &error)
+{
+    EditorSceneLoadOptions parseOpts = query.options;
+    parseOpts.parseBspLights = true;
+    if (adapter.extractBspLightsMemory != nullptr)
+    {
+        return adapter.extractBspLightsMemory(query.bytes, query.sourceName, query.scene, outLights,
+                                              error, parseOpts);
+    }
+
+    EditorScene tempScene;
+    if (!adapter.loadBspSceneMemory(query.bytes, query.sourceName, tempScene, error, parseOpts))
+    {
+        return false;
+    }
+
+    outLights = !tempScene.bspLights.empty() ? std::move(tempScene.bspLights)
+                                             : std::move(tempScene.lights);
+    return true;
+}
+
+bool ExtractBuiltInBspLightsMemory(const BspLightsExtractQuery &query,
+                                   std::vector<EditorLight> &outLights, std::string &error)
+{
+    BspLump lumps[15] = {};
+    BspGeometryTables tables;
+    if (!ValidateBspHeaderAndLumps(query.bytes, query.sourceName, lumps, tables.format, error))
+    {
+        return false;
+    }
+
+    std::vector<BspEntity> entities;
+    if (!ParseBspEntities(query.bytes, lumps[0], entities))
+    {
+        error = "malformed BSP entity lump in " + query.sourceName;
+        return false;
+    }
+
+    if (query.scene.nodes.empty() || query.scene.worldClusters.numLeafs == 0u)
+    {
+        EditorScene clusterScene;
+        ReadBspPlanes(query.bytes, lumps[1], tables.planes);
+        std::string treeError;
+        if (!ParseBspTreeAndVis(query.bytes, lumps, tables.planes, tables.format, clusterScene,
+                                treeError))
+        {
+            error = treeError + " in " + query.sourceName;
+            return false;
+        }
+        ExtractBspEntityLights(entities, query.options.multiplayer, clusterScene, outLights);
+        return true;
+    }
+
+    ExtractBspEntityLights(entities, query.options.multiplayer, query.scene, outLights);
+    return true;
+}
+
+} // namespace
+
 bool LoadEditorSceneBspMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
                               const uint8_t *palette768, EditorScene &scene, std::string &error,
                               const EditorSceneLoadOptions &options)
@@ -4373,7 +4549,12 @@ bool LoadEditorSceneBspMemory(const std::vector<uint8_t> &bytes, const std::stri
         adapter != nullptr && adapter->canLoadBspMemory != nullptr &&
         adapter->loadBspSceneMemory != nullptr && adapter->canLoadBspMemory(bytes))
     {
-        return adapter->loadBspSceneMemory(bytes, sourceName, scene, error, options);
+        if (!adapter->loadBspSceneMemory(bytes, sourceName, scene, error, options))
+        {
+            return false;
+        }
+        FinalizeAdapterBspLights(scene, options);
+        return true;
     }
 
     BspLump lumps[15] = {};
@@ -4399,7 +4580,14 @@ bool LoadEditorSceneBspMemory(const std::vector<uint8_t> &bytes, const std::stri
         return false;
     }
 
-    PopulateBspSpawnAndLights(entities, options.multiplayer, scene);
+    PopulateBspSpawn(entities, options.multiplayer, scene);
+    if (options.parseBspLights)
+    {
+        ExtractBspEntityLights(entities, options.multiplayer, scene, scene.bspLights);
+        scene.lights = scene.bspLights;
+        scene.bspLightsExtracted = true;
+        scene.bspLightsMultiplayer = options.multiplayer;
+    }
 
     if (!ReadBspGeometryTables(bytes, lumps, sourceName, tables, error))
     {
@@ -4423,29 +4611,9 @@ bool LoadEditorSceneBspMemory(const std::vector<uint8_t> &bytes, const std::stri
 bool LoadEditorSceneBsp(const std::string &path, const uint8_t *palette768, EditorScene &scene,
                         std::string &error, const EditorSceneLoadOptions &options)
 {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-
-    if (!file)
+    std::vector<uint8_t> bytes;
+    if (!ReadRegularBspBytes(path, bytes, error))
     {
-        error = "cannot open " + path;
-        return false;
-    }
-
-    const std::streamsize length = file.tellg();
-
-    if (length < 124)
-    {
-        error = "invalid BSP header in " + path;
-        return false;
-    }
-
-    std::vector<uint8_t> bytes(static_cast<size_t>(length), 0);
-    file.seekg(0);
-    file.read(reinterpret_cast<char *>(bytes.data()), length);
-
-    if (!file)
-    {
-        error = "cannot read " + path;
         return false;
     }
 
@@ -4455,26 +4623,70 @@ bool LoadEditorSceneBsp(const std::string &path, const uint8_t *palette768, Edit
 bool LoadEditorScene(const std::string &path, const uint8_t *palette768, EditorScene &scene,
                      std::string &error, const EditorSceneLoadOptions &options)
 {
-    std::string extension;
-    const size_t dot = path.find_last_of('.');
-    const size_t slash = path.find_last_of("\\/");
-
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
-    {
-        extension = path.substr(dot);
-
-        for (char &character : extension)
-        {
-            character = char(std::tolower(static_cast<unsigned char>(character)));
-        }
-    }
-
-    if (extension == ".bsp")
+    if (LowercaseFileExtension(path) == ".bsp")
     {
         return LoadEditorSceneBsp(path, palette768, scene, error, options);
     }
 
     return LoadEditorSceneObj(path, scene, error);
+}
+
+bool ExtractEditorSceneBspLightsMemory(const std::vector<uint8_t> &bytes,
+                                       const std::string &sourceName, const EditorScene &scene,
+                                       std::vector<EditorLight> &outLights, std::string &error,
+                                       const EditorSceneLoadOptions &options)
+{
+    outLights.clear();
+    error.clear();
+
+    const BspLightsExtractQuery query{ bytes, sourceName, scene, options };
+    if (const EditorFormatAdapter *adapter = GetEditorFormatAdapter();
+        adapter != nullptr && adapter->canLoadBspMemory != nullptr &&
+        (adapter->extractBspLightsMemory != nullptr || adapter->loadBspSceneMemory != nullptr) &&
+        adapter->canLoadBspMemory(bytes))
+    {
+        return ExtractAdapterBspLightsMemory(*adapter, query, outLights, error);
+    }
+
+    return ExtractBuiltInBspLightsMemory(query, outLights, error);
+}
+
+bool ExtractEditorSceneBspLights(const std::string &path, const EditorScene &scene,
+                                 std::vector<EditorLight> &outLights, std::string &error,
+                                 const EditorSceneLoadOptions &options)
+{
+    outLights.clear();
+    error.clear();
+
+    if (LowercaseFileExtension(path) != ".bsp")
+    {
+        return true;
+    }
+
+    std::vector<uint8_t> bytes;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(path, ec))
+    {
+        if (!ReadRegularBspBytes(path, bytes, error))
+        {
+            return false;
+        }
+    }
+    else if (options.assets != nullptr && options.assets->ReadFile(path, bytes))
+    {
+        if (bytes.size() < 124)
+        {
+            error = "invalid BSP header in " + path;
+            return false;
+        }
+    }
+    else
+    {
+        error = "cannot open " + path;
+        return false;
+    }
+
+    return ExtractEditorSceneBspLightsMemory(bytes, path, scene, outLights, error, options);
 }
 
 bool LoadEditorAliasModel(const std::string &modelPath, const EditorAssetSource &assets,

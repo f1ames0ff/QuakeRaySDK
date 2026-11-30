@@ -107,6 +107,8 @@ public:
     bool LoadBspSceneMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
                             const uint8_t *palette768, const EditorSceneLoadOptions &options,
                             std::string &error);
+    bool ExtractBspLightsMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
+                                const EditorSceneLoadOptions &options, std::string &error);
 
     void ApplySceneRenderDefaults();
     EditorMaterialParams DefaultMaterialParamsFor(const std::string &name) const;
@@ -142,6 +144,9 @@ public:
 
     bool UploadStaticGeometry(QrInstance instance, const EditorAssetSource &assets,
                               QrMaterial fallbackMaterial, const EditorRuntimeLogFn &log = {});
+    bool HasForceRasterizedSurfaces() const;
+    bool HasForceRasterizedSetChanged() const;
+    void UploadForceRasterizedSurfaces(QrInstance instance) const;
     void BuildEmissiveLights(QrInstance instance, const EditorAssetSource &assets,
                              QrMaterial fallbackMaterial, const EditorRuntimeLogFn &log = {});
     bool UploadWorldClusters(QrInstance instance, const EditorRuntimeLogFn &log = {});
@@ -191,6 +196,37 @@ public:
     void ResetGpuHandlesOnly();
 
 private:
+    struct ForceRasterizedBatch
+    {
+        std::vector<QrVertex> meterVertices;
+        std::vector<uint32_t> indices;
+        QrMaterial material = QR_NO_MATERIAL;
+        QrFloat4D color = { 1.0f, 1.0f, 1.0f, 1.0f };
+        QrFloat2D texCoordScale = { 1.0f, 1.0f };
+        QrFloat2D texCoordOffset = { 0.0f, 0.0f };
+        uint32_t pipelineState = 0;
+    };
+
+    struct TracedUploadSlice
+    {
+        const QrVertex *verts = nullptr;
+        uint32_t vertCount = 0;
+        const uint32_t *indices = nullptr;
+        uint32_t indexCount = 0;
+        bool hasTraced = false;
+    };
+
+    std::vector<uint32_t> CollectForceRasterizedAliasInstances() const;
+    TracedUploadSlice PartitionSurfaceForUpload(const EditorSurface &surface,
+                                                const EditorMaterialParams &params,
+                                                QrMaterial material,
+                                                std::vector<QrVertex> &tracedVertsScratch,
+                                                std::vector<uint32_t> &tracedIndicesScratch);
+    static ForceRasterizedBatch MakeForceRasterizedBatch(const EditorSurface &surface,
+                                                         const EditorMaterialParams &params,
+                                                         QrMaterial material,
+                                                         std::vector<QrVertex> &&verts,
+                                                         std::vector<uint32_t> &&indices);
     bool UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
                                size_t surfaceIndex, QrMaterial fallbackMaterial,
                                std::vector<QrVertex> &meterVertices,
@@ -205,4 +241,6 @@ private:
     DocumentNameIndex m_activeDocIndex;
     DocumentNameIndex m_baseDocIndex;
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
+    std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
+    std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
 };

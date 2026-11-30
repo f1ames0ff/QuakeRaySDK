@@ -725,6 +725,118 @@ std::string LowerAscii(const std::string &text)
     return out;
 }
 
+bool SameOffsetVec3(const float a[3], const float b[3])
+{
+    return FloatNear(a[0], b[0]) && FloatNear(a[1], b[1]) && FloatNear(a[2], b[2]);
+}
+
+struct MapLightClassDiff
+{
+    bool enabled = false;
+    bool hasOffset = false;
+    bool offset = false;
+    bool radius = false;
+    bool intensity = false;
+    bool color = false;
+    bool style = false;
+    bool spot = false;
+    bool direction = false;
+    bool angleInner = false;
+    bool angleOuter = false;
+    bool forceRasterize = false;
+
+    bool any() const
+    {
+        return enabled || hasOffset || offset || radius || intensity || color || style || spot ||
+               direction || angleInner || angleOuter || forceRasterize;
+    }
+};
+
+MapLightClassDiff ComputeMapLightClassDiff(const EditorLight &before, const EditorLight &after)
+{
+    MapLightClassDiff d;
+    d.enabled = after.enabled != before.enabled;
+    d.hasOffset = after.hasOffset != before.hasOffset;
+    d.offset = !SameOffsetVec3(after.offset, before.offset);
+    d.radius = !FloatNear(after.radius, before.radius);
+    d.intensity = !FloatNear(after.intensity, before.intensity);
+    d.color = (after.hasColor != before.hasColor) || !ColorNear(after.tint, before.tint);
+    d.style = after.style != before.style;
+    d.spot = after.spot != before.spot;
+    d.direction = !SameOffsetVec3(after.direction, before.direction);
+    d.angleInner = !FloatNear(after.angleInner, before.angleInner);
+    d.angleOuter = !FloatNear(after.angleOuter, before.angleOuter);
+    d.forceRasterize = after.forceRasterize != before.forceRasterize;
+    return d;
+}
+
+void ApplyMapLightBasicDiff(const EditorScene &scene, const MapLightClassDiff &diff,
+                            const EditorLight &after, EditorLight &peer)
+{
+    if (diff.enabled)
+    {
+        peer.enabled = after.enabled;
+    }
+    if (diff.hasOffset)
+    {
+        peer.hasOffset = after.hasOffset;
+    }
+    if (diff.offset)
+    {
+        std::copy_n(after.offset, 3, peer.offset);
+    }
+    if (diff.hasOffset || diff.offset)
+    {
+        ResolveLightClusterFromEffectivePos(scene, peer);
+    }
+    if (diff.radius)
+    {
+        peer.radius = after.radius;
+    }
+    if (diff.intensity)
+    {
+        SetEditorLightIntensity(peer, after.intensity);
+    }
+    if (diff.color)
+    {
+        SetEditorLightTint(peer, after.tint);
+        peer.hasColor = after.hasColor;
+    }
+}
+
+void ApplyMapLightSpotAndStyleDiff(const MapLightClassDiff &diff, const EditorLight &after,
+                                   EditorLight &peer)
+{
+    if (diff.style)
+    {
+        peer.style = after.style;
+    }
+    if (diff.spot)
+    {
+        peer.spot = after.spot;
+    }
+    if (diff.direction)
+    {
+        std::copy_n(after.direction, 3, peer.direction);
+    }
+    if (diff.angleInner)
+    {
+        peer.angleInner = after.angleInner;
+    }
+    if (diff.angleOuter)
+    {
+        peer.angleOuter = after.angleOuter;
+    }
+    if (diff.angleInner || diff.angleOuter || diff.spot)
+    {
+        ClampEditorLightCone(peer);
+    }
+    if (diff.forceRasterize)
+    {
+        peer.forceRasterize = after.forceRasterize;
+    }
+}
+
 bool MatchesAnyOverrideKey(const std::string &name, const std::vector<std::string> &keys)
 {
     const std::string lower = LowerAscii(name);
@@ -908,6 +1020,56 @@ size_t CountLeadingBspLights(const std::vector<EditorLight> &lights)
     return count;
 }
 
+size_t CountMapLightsInClass(const std::vector<EditorLight> &lights, const std::string &className)
+{
+    if (className.empty())
+    {
+        return 0;
+    }
+    const std::string target = LowerAscii(className);
+    size_t count = 0;
+    for (const EditorLight &l : lights)
+    {
+        if (l.emitterUniqueID == 0 && LowerAscii(l.className) == target)
+        {
+            count++;
+        }
+    }
+    return count;
+}
+
+size_t PropagateMapLightClassEdit(const EditorScene &scene, std::vector<EditorLight> &lights,
+                                  size_t editedIndex, const EditorLight &before)
+{
+    if (editedIndex >= lights.size() || lights[editedIndex].emitterUniqueID != 0 ||
+        lights[editedIndex].className.empty())
+    {
+        return 0;
+    }
+
+    const EditorLight after = lights[editedIndex];
+    const MapLightClassDiff diff = ComputeMapLightClassDiff(before, after);
+    if (!diff.any())
+    {
+        return 0;
+    }
+
+    const std::string targetClass = LowerAscii(after.className);
+    size_t updated = 0;
+    for (size_t i = 0; i < lights.size(); ++i)
+    {
+        if (i == editedIndex || lights[i].emitterUniqueID != 0 ||
+            LowerAscii(lights[i].className) != targetClass)
+        {
+            continue;
+        }
+        ApplyMapLightBasicDiff(scene, diff, after, lights[i]);
+        ApplyMapLightSpotAndStyleDiff(diff, after, lights[i]);
+        updated++;
+    }
+    return updated;
+}
+
 const EditorLight *BaselineMapLightAt(int32_t lightIndex,
                                       const std::vector<EditorLight> &sceneLights,
                                       const std::vector<EditorLight> &baselineMapLights)
@@ -1073,4 +1235,374 @@ std::vector<EditorLight> BuildPastedLights(EditorLightClipboard &clipboard,
     std::copy_n(cameraForward, 3, clipboard.copyCameraForward);
     clipboard.pasteCount = 0u;
     return clipboard.lights;
+}
+
+namespace
+{
+
+bool IsStaticTorchOrFlameClass(std::string_view className)
+{
+    std::string lower(className);
+    for (char &ch : lower)
+    {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return lower == "light_torch_small_walltorch" || lower == "light_flame_large_yellow" ||
+           lower == "light_flame_small_yellow" || lower == "light_flame_small_white" ||
+           lower == "light_candle" || lower == "light_flame_gas" || lower == "light_lantern";
+}
+
+float PointDistSq3(const float a[3], const float b[3])
+{
+    const float dx = a[0] - b[0];
+    const float dy = a[1] - b[1];
+    const float dz = a[2] - b[2];
+    return dx * dx + dy * dy + dz * dz;
+}
+
+int32_t FindBestMatchingBspLight(const std::vector<EditorLight> &bspLights,
+                                 const std::vector<bool> &usedBsp,
+                                 const EditorAliasInstance &inst)
+{
+    int32_t bestIdx = -1;
+    float bestDistSq = 0.0f;
+    for (size_t b = 0; b < bspLights.size(); b++)
+    {
+        if (usedBsp[b] || !EditorMapLightMatchesAliasInstance(bspLights[b], inst))
+        {
+            continue;
+        }
+        const float distSq = PointDistSq3(bspLights[b].position, inst.origin);
+        if (bestIdx < 0 || distSq < bestDistSq)
+        {
+            bestIdx = int32_t(b);
+            bestDistSq = distSq;
+        }
+    }
+    return bestIdx;
+}
+
+void MarkAlreadyUsedBspLights(const std::vector<EditorLight> &sceneLights,
+                              const std::vector<EditorLight> &bspLights,
+                              std::vector<bool> &usedBsp)
+{
+    for (const EditorLight &existingLight : sceneLights)
+    {
+        if (existingLight.emitterUniqueID != 0u)
+        {
+            continue;
+        }
+        for (size_t b = 0; b < bspLights.size(); b++)
+        {
+            if (!usedBsp[b] &&
+                PointDistSq3(existingLight.position, bspLights[b].position) <= 4.0f)
+            {
+                usedBsp[b] = true;
+                break;
+            }
+        }
+    }
+}
+
+bool MapLightMatchesAliasOrigin(const EditorLight &light, const EditorAliasInstance &inst)
+{
+    const bool sameXy = std::fabs(light.position[0] - inst.origin[0]) <= 2.0f &&
+                        std::fabs(light.position[1] - inst.origin[1]) <= 2.0f;
+    if (!sameXy)
+    {
+        return false;
+    }
+    if (std::fabs(light.position[2] - inst.origin[2]) <= 2.0f)
+    {
+        return true;
+    }
+    return IsStaticTorchOrFlameClass(light.className) &&
+           std::fabs(light.position[2] - (inst.origin[2] + 0.75f * kEditorUnitsPerMeter)) <=
+               2.0f;
+}
+
+bool MapLightInsideAliasBounds(const EditorLight &light, const EditorAliasInstance &inst)
+{
+    if (!inst.hasBounds)
+    {
+        return false;
+    }
+    const float offX = light.hasOffset ? light.offset[0] : 0.0f;
+    const float offY = light.hasOffset ? light.offset[1] : 0.0f;
+    const float offZ = light.hasOffset ? light.offset[2] : 0.0f;
+    const float eff[3] = { light.position[0] + offX, light.position[1] + offY,
+                           light.position[2] + offZ };
+    return eff[0] >= inst.boundsMin[0] && eff[0] <= inst.boundsMax[0] &&
+           eff[1] >= inst.boundsMin[1] && eff[1] <= inst.boundsMax[1] &&
+           eff[2] >= inst.boundsMin[2] && eff[2] <= inst.boundsMax[2];
+}
+
+} // namespace
+
+bool EditorMapLightMatchesAliasInstance(const EditorLight &light, const EditorAliasInstance &inst)
+{
+    return inst.aliasInstanceId != 0u &&
+           (MapLightMatchesAliasOrigin(light, inst) || MapLightInsideAliasBounds(light, inst));
+}
+
+std::string EditorLightModelBaseName(std::string_view name)
+{
+    while (!name.empty() && (name.front() == '"' || name.front() == '\''))
+    {
+        name.remove_prefix(1);
+    }
+    while (!name.empty() && (name.back() == '"' || name.back() == '\''))
+    {
+        name.remove_suffix(1);
+    }
+    const size_t slashForward = name.rfind('/');
+    const size_t slashBack = name.rfind('\\');
+    size_t start = 0u;
+    if (slashForward != std::string_view::npos)
+    {
+        start = slashForward + 1u;
+    }
+    if (slashBack != std::string_view::npos && slashBack + 1u > start)
+    {
+        start = slashBack + 1u;
+    }
+    std::string_view base = name.substr(start);
+    const size_t colonPos = base.find(':');
+    const size_t hashPos = base.find('#');
+    const size_t end = std::min(colonPos, hashPos);
+    if (end != std::string_view::npos)
+    {
+        base = base.substr(0u, end);
+    }
+    std::string out(base);
+    for (char &ch : out)
+    {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+std::vector<std::string> DefaultEditorLightModels()
+{
+    if (const EditorFormatAdapter *adapter = GetEditorFormatAdapter(); adapter != nullptr)
+    {
+        return adapter->defaultLightModels;
+    }
+    return {
+        "flame.mdl",  "flame2.mdl",    "flame3.mdl",     "candle.mdl",   "lantern.mdl",
+        "lavaball.mdl", "proj_balllava.mdl", "laser.mdl", "s_light.spr", "b_light.spr",
+    };
+}
+
+std::vector<std::string> ParseEditorLightModelList(std::string_view text)
+{
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    size_t pos = 0u;
+    while (pos < text.size())
+    {
+        const auto isSep = [](unsigned char c) {
+            return std::isspace(c) != 0 || c == ',' || c == ';';
+        };
+        while (pos < text.size() && isSep(static_cast<unsigned char>(text[pos])))
+        {
+            pos++;
+        }
+        const size_t start = pos;
+        while (pos < text.size() && !isSep(static_cast<unsigned char>(text[pos])))
+        {
+            pos++;
+        }
+        if (pos > start)
+        {
+            std::string normalized = EditorLightModelBaseName(text.substr(start, pos - start));
+            if (!normalized.empty() && seen.insert(normalized).second)
+            {
+                out.push_back(std::move(normalized));
+            }
+        }
+    }
+    return out;
+}
+
+std::string FormatEditorLightModelList(const std::vector<std::string> &models)
+{
+    std::string out;
+    for (size_t i = 0; i < models.size(); i++)
+    {
+        if (models[i].empty())
+        {
+            continue;
+        }
+        if (!out.empty())
+        {
+            out += ' ';
+        }
+        out += models[i];
+    }
+    return out;
+}
+
+bool EditorAliasMatchesLightModelList(const EditorAliasInstance &inst,
+                                      const std::vector<std::string> &models)
+{
+    if (models.empty())
+    {
+        return false;
+    }
+    const std::string modelBase = EditorLightModelBaseName(inst.modelName);
+    const std::string texBase = EditorLightModelBaseName(inst.textureName);
+    for (const std::string &entry : models)
+    {
+        const std::string entryBase = EditorLightModelBaseName(entry);
+        if (entryBase.empty())
+        {
+            continue;
+        }
+        if ((!modelBase.empty() && modelBase == entryBase) ||
+            (!texBase.empty() && texBase == entryBase))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+const EditorAliasInstance *FindAttachedAliasInstanceForLight(const EditorScene &scene,
+                                                             const EditorLight &light)
+{
+    for (const EditorAliasInstance &inst : scene.aliasInstances)
+    {
+        if (light.emitterUniqueID != 0u)
+        {
+            if (inst.uniqueID == light.emitterUniqueID)
+            {
+                return &inst;
+            }
+        }
+        else if (EditorMapLightMatchesAliasInstance(light, inst))
+        {
+            return &inst;
+        }
+    }
+    return nullptr;
+}
+
+bool IsProtectedModelLight(const EditorScene &scene, const EditorLight &light,
+                           const std::vector<std::string> &models)
+{
+    if (light.emitterUniqueID != 0u)
+    {
+        return true;
+    }
+    const EditorAliasInstance *inst = FindAttachedAliasInstanceForLight(scene, light);
+    return inst != nullptr && EditorAliasMatchesLightModelList(*inst, models);
+}
+
+int32_t FindEditorLightForAliasInstance(const EditorScene &scene, const EditorAliasInstance &inst)
+{
+    if (inst.uniqueID != 0u)
+    {
+        for (size_t i = 0; i < scene.lights.size(); i++)
+        {
+            if (scene.lights[i].emitterUniqueID == inst.uniqueID)
+            {
+                return int32_t(i);
+            }
+        }
+    }
+    int32_t disabledMatch = -1;
+    for (size_t i = 0; i < scene.lights.size(); i++)
+    {
+        const EditorLight &l = scene.lights[i];
+        if (l.emitterUniqueID != 0u || !EditorMapLightMatchesAliasInstance(l, inst))
+        {
+            continue;
+        }
+        if (l.enabled)
+        {
+            return int32_t(i);
+        }
+        if (disabledMatch < 0)
+        {
+            disabledMatch = int32_t(i);
+        }
+    }
+    return disabledMatch;
+}
+
+EditorLight BuildFallbackLightForAliasInstance(const EditorScene &scene,
+                                               const EditorAliasInstance &inst)
+{
+    EditorLight light;
+    std::copy_n(inst.origin, 3, light.position);
+    if (IsStaticTorchOrFlameClass(inst.className))
+    {
+        light.position[2] += 0.75f * kEditorUnitsPerMeter;
+    }
+    light.radius = 0.4f * kEditorUnitsPerMeter;
+    light.className = !inst.className.empty() ? inst.className : std::string("light");
+    light.enabled = true;
+    static constexpr float kWhite[3] = { 1.0f, 1.0f, 1.0f };
+    SetEditorLightTint(light, kWhite);
+    SetEditorLightIntensity(light, 300.0f);
+    light.cluster = ResolveEditorLightCluster(scene, light.position);
+    if (light.cluster == 0u || light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+    {
+        light.cluster = ResolveEditorLightCluster(scene, inst.origin);
+    }
+    return light;
+}
+
+ModelLightRestoreResult RestoreLightsForAliasInstances(
+    EditorScene &scene, const std::vector<EditorLight> &bspLights,
+    const std::vector<const EditorAliasInstance *> &targets)
+{
+    ModelLightRestoreResult result;
+    std::vector<bool> usedBsp(bspLights.size(), false);
+    MarkAlreadyUsedBspLights(scene.lights, bspLights, usedBsp);
+
+    for (const EditorAliasInstance *inst : targets)
+    {
+        if (inst == nullptr)
+        {
+            continue;
+        }
+        const int32_t existing = FindEditorLightForAliasInstance(scene, *inst);
+        if (existing >= 0)
+        {
+            EditorLight &light = scene.lights[size_t(existing)];
+            if (light.emitterUniqueID != 0u)
+            {
+                if (!light.enabled)
+                {
+                    result.emitterUniqueIDsToEnable.push_back(light.emitterUniqueID);
+                }
+            }
+            else if (!light.enabled)
+            {
+                light.enabled = true;
+                result.reenabledMap++;
+            }
+            continue;
+        }
+
+        const int32_t bspIdx = FindBestMatchingBspLight(bspLights, usedBsp, *inst);
+        EditorLight restored;
+        if (bspIdx >= 0)
+        {
+            usedBsp[size_t(bspIdx)] = true;
+            restored = bspLights[size_t(bspIdx)];
+            restored.enabled = true;
+        }
+        else
+        {
+            restored = BuildFallbackLightForAliasInstance(scene, *inst);
+        }
+        const size_t insertPos = CountLeadingBspLights(scene.lights);
+        scene.lights.insert(scene.lights.begin() + std::ptrdiff_t(insertPos),
+                            std::move(restored));
+        result.added++;
+    }
+    return result;
 }
