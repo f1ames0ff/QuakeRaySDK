@@ -2043,6 +2043,16 @@ std::string ExtractWorldspawnSkyboxName(const std::vector<BspEntity> &entities)
     return {};
 }
 
+int ResolveBspLightStyle(const BspEntity &entity, const std::string &className)
+{
+    const std::string &styleText = entity.Value("style");
+    if (!styleText.empty())
+    {
+        return std::atoi(styleText.c_str());
+    }
+    return className == "light_fluorospark" ? 10 : 0;
+}
+
 void PopulateBspSpawnAndLights(const std::vector<BspEntity> &entities, bool multiplayer,
                                EditorScene &scene)
 {
@@ -2110,15 +2120,7 @@ void PopulateBspSpawnAndLights(const std::vector<BspEntity> &entities, bool mult
         light.cluster = ResolveLightCluster(scene, light.position);
         light.className = className;
 
-        const std::string &styleText = entity.Value("style");
-        if (!styleText.empty())
-        {
-            light.style = std::atoi(styleText.c_str());
-        }
-        else if (className == "light_fluorospark")
-        {
-            light.style = 10;
-        }
+        light.style = ResolveBspLightStyle(entity, className);
 
         SetEditorLightIntensity(light, intensity);
         scene.lights.push_back(std::move(light));
