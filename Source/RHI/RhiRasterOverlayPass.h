@@ -220,6 +220,8 @@ public:
         nvrhi::ICommandList *pCommandList = nullptr;
         nvrhi::IFramebuffer *pFramebuffer = nullptr;
         nvrhi::ITexture *pDepthTexture = nullptr;
+        nvrhi::ITexture *pDepthWorldTexture = nullptr;
+        nvrhi::ITexture *pPreFinalTexture = nullptr;
         nvrhi::ITexture *pPingLfShTexture = nullptr;
         nvrhi::ITexture *pPingLfCocgTexture = nullptr;
         nvrhi::ITexture *pPongHfTexture = nullptr;
@@ -446,10 +448,12 @@ private:
         VkImage smokePingLfShImage = VK_NULL_HANDLE;
         VkImage smokePingLfCocgImage = VK_NULL_HANDLE;
         VkImage directPongHfImage = VK_NULL_HANDLE;
+        VkImage preFinalImage = VK_NULL_HANDLE;
         nvrhi::TextureHandle smokeDepthWorldTexture;
         nvrhi::TextureHandle smokePingLfShTexture;
         nvrhi::TextureHandle smokePingLfCocgTexture;
         nvrhi::TextureHandle directPongHfTexture;
+        nvrhi::TextureHandle preFinalTexture;
 
         // The glass mask and the traced pane depth the particle vertex stage reads to
         // shift lit particles like the traced background behind the same pane.
@@ -487,11 +491,20 @@ private:
                              const std::tuple<VkImage, VkImageView, VkFormat> &smokePingLfCocg,
                              const std::tuple<VkImage, VkImageView, VkFormat> &glassMask,
                              uint32_t frameIndex, uint32_t width, uint32_t height);
+    struct OptionalStorageSlot
+    {
+        uint32_t imageIndex;
+        const char *debugName;
+        VkImage &image;
+        nvrhi::TextureHandle &texture;
+    };
+
     bool UpdateBufferSets(Target &target, uint32_t frameIndex, nvrhi::IBuffer *pUniformBuffer);
     bool PrepareSmokeTlasSet(Target &target, nvrhi::rt::IAccelStruct *pSmokeTopLevel);
-    void PrepareDirectHfTarget(nvrhi::ICommandList *pCommandList, Target &target,
-                               const Framebuffers &framebuffers, uint32_t frameIndex,
-                               uint32_t width, uint32_t height);
+    void PrepareOptionalStorageTarget(nvrhi::ICommandList *pCommandList,
+                                      const Framebuffers &framebuffers, uint32_t frameIndex,
+                                      uint32_t width, uint32_t height,
+                                      const OptionalStorageSlot &slot);
 
     bool ValidateRenderInputs(uint32_t frameIndex, const float *pView, const float *pProj,
                               const float jitter[2], nvrhi::IBuffer *pUniformBuffer);

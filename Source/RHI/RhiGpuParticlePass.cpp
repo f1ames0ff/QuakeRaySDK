@@ -527,7 +527,7 @@ bool RhiGpuParticlePass::CreateFluidLayout()
     nvrhi::BindingLayoutDesc d;
     d.visibility = nvrhi::ShaderType::Pixel;
     d.setBindingOffsets(zeroOffsets);
-    for (uint32_t b = 0u; b < 5u; b++)
+    for (uint32_t b = 0u; b < 7u; b++)
     {
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
     }
@@ -1367,8 +1367,13 @@ bool RhiGpuParticlePass::EnsureFluidTargets(FrameResources &slot, const RenderIn
     nvrhi::ITexture *shTex = inputs.pPingLfShTexture != nullptr ? inputs.pPingLfShTexture : dummyZeroTexture.Get();
     nvrhi::ITexture *cocgTex = inputs.pPingLfCocgTexture != nullptr ? inputs.pPingLfCocgTexture : dummyZeroTexture.Get();
     nvrhi::ITexture *pongHfTex = inputs.pPongHfTexture != nullptr ? inputs.pPongHfTexture : dummyZeroUintTexture.Get();
+    nvrhi::ITexture *depthWorldTex =
+        inputs.pDepthWorldTexture != nullptr ? inputs.pDepthWorldTexture : dummyZeroTexture.Get();
+    nvrhi::ITexture *preFinalTex =
+        inputs.pPreFinalTexture != nullptr ? inputs.pPreFinalTexture : dummyZeroTexture.Get();
     if (slot.fluidResolveSet == nullptr || slot.fluidPingLfShRef != shTex ||
-        slot.fluidPingLfCocgRef != cocgTex || slot.fluidPongHfRef != pongHfTex)
+        slot.fluidPingLfCocgRef != cocgTex || slot.fluidPongHfRef != pongHfTex ||
+        slot.fluidDepthWorldRef != depthWorldTex || slot.fluidPreFinalRef != preFinalTex)
     {
         RetireSlotHandle(frameContext, slot.fluidResolveSet);
         nvrhi::BindingSetDesc d;
@@ -1377,10 +1382,14 @@ bool RhiGpuParticlePass::EnsureFluidTargets(FrameResources &slot, const RenderIn
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, shTex));
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, cocgTex));
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, pongHfTex));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, depthWorldTex));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, preFinalTex));
         slot.fluidResolveSet = device->createBindingSet(d, fluidResolveLayout);
         slot.fluidPingLfShRef = shTex;
         slot.fluidPingLfCocgRef = cocgTex;
         slot.fluidPongHfRef = pongHfTex;
+        slot.fluidDepthWorldRef = depthWorldTex;
+        slot.fluidPreFinalRef = preFinalTex;
     }
 
     return slot.fluidFramebuffer != nullptr && slot.fluidResolveSet != nullptr;
@@ -1500,6 +1509,8 @@ void RhiGpuParticlePass::ReleaseScreenTargets()
         slot.fluidWidth = 0u;
         slot.fluidHeight = 0u;
         slot.fluidDepthRef = nullptr;
+        slot.fluidDepthWorldRef = nullptr;
+        slot.fluidPreFinalRef = nullptr;
         slot.fluidPingLfShRef = nullptr;
         slot.fluidPingLfCocgRef = nullptr;
         slot.fluidPongHfRef = nullptr;
@@ -1538,6 +1549,8 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.pingLfShRef = nullptr;
     slot.pingLfCocgRef = nullptr;
     slot.fluidDepthRef = nullptr;
+    slot.fluidDepthWorldRef = nullptr;
+    slot.fluidPreFinalRef = nullptr;
     slot.fluidPingLfShRef = nullptr;
     slot.fluidPingLfCocgRef = nullptr;
     slot.fluidPongHfRef = nullptr;

@@ -1039,6 +1039,8 @@ void NvrhiFrameSkeleton::ConfigureGpuParticleOverlay(uint32_t frameIndex,
             ri.frameIndex = frameIndex;
             ri.pFramebuffer = ctx.pFramebuffer;
             ri.pDepthTexture = ctx.pDepthTexture;
+            ri.pDepthWorldTexture = ctx.pDepthWorldTexture;
+            ri.pPreFinalTexture = ctx.pPreFinalTexture;
             ri.pPingLfShTexture = ctx.pPingLfShTexture;
             ri.pPingLfCocgTexture = ctx.pPingLfCocgTexture;
             ri.pPongHfTexture = ctx.pPongHfTexture;

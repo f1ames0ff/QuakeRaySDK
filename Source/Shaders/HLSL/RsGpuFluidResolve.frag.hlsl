@@ -26,6 +26,8 @@
 [[vk::binding(2, 0)]] Texture2D<float4> pingLfShTex;
 [[vk::binding(3, 0)]] Texture2D<float4> pingLfCocgTex;
 [[vk::binding(4, 0)]] Texture2D<uint>   pongHfTex;
+[[vk::binding(5, 0)]] Texture2D<float4> depthWorldTex;
+[[vk::binding(6, 0)]] Texture2D<float4> preFinalTex;
 
 static const float kFluidThreshold = 0.26;
 static const float kFluidEdgeSoft  = 0.08;
@@ -38,7 +40,7 @@ struct RsGpuFluidResolveOutput
 
 float evalLiquidHeight(float density)
 {
-    return smoothstep(0.0, 1.0, saturate((density - (kFluidThreshold - kFluidEdgeSoft)) / 0.85));
+    return smoothstep(0.0, 1.0, saturate((density - (kFluidThreshold - kFluidEdgeSoft)) / 0.42));
 }
 
 float sampleNeighborHeight(int2 pix, int2 maxPix, float refDepth)
@@ -68,18 +70,126 @@ float evalWetGgx(float3 N, float3 V, float3 L, float roughness)
 
     const float3 H = safeNormalize(V + L);
     const float NdotH = saturate(dot(N, H));
-    const float a = max(roughness * roughness, 0.002);
+    const float a = max(roughness * roughness, 0.0005);
     const float a2 = a * a;
 
     const float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    const float ndf = a2 / (M_PI * max(denom * denom, 1e-5));
+    const float ndf = a2 / (M_PI * max(denom * denom, 1e-6));
 
     const float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
     const float gV = NdotV / (NdotV * (1.0 - k) + k);
     const float gL = NdotL / (NdotL * (1.0 - k) + k);
 
     const float brdf = (ndf * gV * gL) / max(4.0 * NdotV * NdotL, 1e-3);
-    return min(brdf * NdotL, 28.0);
+    return min(brdf * NdotL, 120.0);
+}
+
+bool projectWorldToScreen(float3 worldPos, int2 renderMax, out float2 outUv, out int2 outPix)
+{
+    const float4 clipPos = mul(globalUniform.projection, mul(globalUniform.view, float4(worldPos, 1.0)));
+    if (clipPos.w <= 1e-4)
+    {
+        outUv = (float2)0.0;
+        outPix = (int2)0;
+        return false;
+    }
+
+    outUv = (clipPos.xy / clipPos.w) * 0.5 + 0.5;
+    if (any(outUv < 0.0) || any(outUv >= 1.0))
+    {
+        outPix = (int2)0;
+        return false;
+    }
+
+    outPix = clamp(int2(outUv * float2(globalUniform.renderWidth, globalUniform.renderHeight)), (int2)0, renderMax);
+    return true;
+}
+
+float3 traceLiquidSsr(float3 worldPos, float3 N, float3 V, float3 camPos, float3 camForward,
+                      int2 renderMax, const Q2SH lf)
+{
+    const float3 R = reflect(-V, N);
+    float3 reflRgb = q2SHToIrradiance(lf, R) * 0.14;
+
+    if (dot(R, camForward) < -0.55)
+    {
+        return reflRgb;
+    }
+
+    const float3 origin = worldPos + N * 0.025;
+    float tPrev = 0.0;
+    float2 hitUv = (float2)0.0;
+    int2 hitPix = (int2)0;
+    bool hitFound = false;
+
+    for (int i = 0; i < 14; i++)
+    {
+        const float tCur = 0.08 * pow(1.42, float(i));
+        const float3 probe = origin + R * tCur;
+
+        float2 probeUv;
+        int2 probePix;
+        if (!projectWorldToScreen(probe, renderMax, probeUv, probePix))
+        {
+            break;
+        }
+
+        const float probeDist = length(probe - camPos);
+        const float sceneDist = abs(depthWorldTex.Load(int3(getCheckerboardPix(probePix), 0)).r);
+        const float delta = probeDist - sceneDist;
+        const float maxThick = max(0.14, (tCur - tPrev) * 1.40 + 0.03 * probeDist);
+
+        if (delta > 0.015 && delta < maxThick)
+        {
+            float lo = tPrev;
+            float hi = tCur;
+            hitUv = probeUv;
+            hitPix = probePix;
+            for (int b = 0; b < 3; b++)
+            {
+                const float mid = 0.5 * (lo + hi);
+                const float3 midPos = origin + R * mid;
+                float2 midUv;
+                int2 midPix;
+                if (!projectWorldToScreen(midPos, renderMax, midUv, midPix))
+                {
+                    break;
+                }
+                const float midScene = abs(depthWorldTex.Load(int3(getCheckerboardPix(midPix), 0)).r);
+                if (length(midPos - camPos) > midScene)
+                {
+                    hi = mid;
+                    hitUv = midUv;
+                    hitPix = midPix;
+                }
+                else
+                {
+                    lo = mid;
+                }
+            }
+            hitFound = true;
+            break;
+        }
+
+        if (i == 13 && sceneDist > globalUniform.rayLength)
+        {
+            hitUv = probeUv;
+            hitPix = probePix;
+            hitFound = true;
+        }
+
+        tPrev = tCur;
+    }
+
+    if (hitFound)
+    {
+        const float edge = min(min(hitUv.x, 1.0 - hitUv.x), min(hitUv.y, 1.0 - hitUv.y));
+        const float fade = smoothstep(0.0, 0.08, edge);
+        const float3 ssrSample = max(preFinalTex.Load(int3(hitPix, 0)).rgb, (float3)0.0);
+        reflRgb = lerp(reflRgb, ssrSample, fade);
+    }
+
+    return reflRgb;
 }
 
 RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
@@ -115,6 +225,8 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float2 uv = getPixelUVWithJitter(pix);
     const float3 rayCenter   = getRayDir(uv);
     const float3 V           = safeNormalize(-rayCenter);
+    const float3 camPos      = globalUniform.cameraPosition.xyz;
+    const float3 camForward  = -getColumn(globalUniform.invView, 2).xyz;
     const float3 screenRight = safeNormalize(getRayDirAX(uv) - rayCenter);
     const float3 screenDown  = safeNormalize(getRayDirAY(uv) - rayCenter);
 
@@ -123,8 +235,8 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float3 dirRight = length(tRight) > 0.05 ? normalize(tRight) : screenRight;
     const float3 dirDown  = length(tDown)  > 0.05 ? normalize(tDown)  : screenDown;
 
-    float3 N = safeNormalize(baseN + (-dHx * dirRight - dHy * dirDown) * 1.45);
-    N = safeNormalize(N + V * max(0.0, 0.08 - dot(N, V)));
+    float3 N = safeNormalize(baseN + (-dHx * dirRight - dHy * dirDown) * 0.85);
+    N = safeNormalize(N + V * max(0.0, 0.06 - dot(N, V)));
 
     const int2 cbPix = getCheckerboardPix(pix);
     const int2 lfMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - 1, (int2)0);
@@ -137,14 +249,30 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float3 directHf = q2UnpackRGBE(pongHfTex.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
     const float3 indirect = q2SHToIrradiance(lf, N);
 
-    const float thickness = saturate((D - kFluidThreshold) / 1.35);
-    const float3 albedo   = rawColor * lerp(1.00, 0.36, thickness);
+    uint dwW = 0u, dwH = 0u;
+    depthWorldTex.GetDimensions(dwW, dwH);
+    const bool hasSceneBuffers = dwW > 1u && dwH > 1u;
+
+    const float rayT = refDepth / max(dot(rayCenter, camForward), 1e-4);
+    const float3 worldPos = camPos + rayCenter * rayT;
+    const float sceneDistHere = hasSceneBuffers ? abs(depthWorldTex.Load(int3(cbPix, 0)).r) : rayT;
+    const bool isAirborne = hasSceneBuffers && ((sceneDistHere - rayT) > 0.18);
+
+    const float thickness = saturate((D - kFluidThreshold) / 1.15);
+    const float opticalDepth = (isAirborne ? 1.15 : 0.40) + thickness * 2.60;
+    const float3 transmittance = exp(-float3(1.6, 26.0, 40.0) * opticalDepth);
+
+    const float3 bgColor = hasSceneBuffers ? max(preFinalTex.Load(int3(pix, 0)).rgb, (float3)0.0) : (float3)0.0;
+    const float3 albedo = rawColor * lerp(1.00, 0.35, thickness);
+    const float3 scatterRgb = albedo * max(directHf + indirect, (float3)0.008) * (1.0 - transmittance.r);
+    const float3 bodyRgb = bgColor * transmittance + scatterRgb;
 
     const float NdotV = saturate(dot(N, V));
-    const float F     = 0.045 + 0.955 * pow(1.0 - NdotV, 5.0);
+    const float F = 0.030 + 0.970 * pow(1.0 - NdotV, 5.0);
 
-    const float3 diffuseRgb = albedo * max(directHf + indirect, (float3)0.015) * (1.0 - F);
-    const float3 envRefl    = q2SHToIrradiance(lf, reflect(-V, N)) * 0.45;
+    const float3 reflRgb = hasSceneBuffers
+        ? traceLiquidSsr(worldPos, N, V, camPos, camForward, renderMax, lf)
+        : (q2SHToIrradiance(lf, reflect(-V, N)) * 0.14);
 
     float3 specRgb = (float3)0.0;
     const float shDirLen = length(lf.shY.xyz);
@@ -152,25 +280,26 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     {
         const float3 L_sh = lf.shY.xyz / shDirLen;
         const float shDirectness = saturate(shDirLen / max(lf.shY.w * 1.15, 1e-4));
-        specRgb += (directHf * 0.85 + indirect * 0.35) * evalWetGgx(N, V, L_sh, 0.13) * (0.45 + 0.55 * shDirectness) * F;
+        specRgb += (directHf * 1.10 + indirect * 0.25) * evalWetGgx(N, V, L_sh, 0.042) *
+                   (0.35 + 0.65 * shDirectness) * max(F, 0.04);
     }
 
-    const float3 L_top = safeNormalize(baseN + V * 0.25);
-    specRgb += directHf * evalWetGgx(N, V, L_top, 0.16) * 0.35 * F;
+    const float3 L_top = safeNormalize(baseN + V * 0.15);
+    specRgb += directHf * evalWetGgx(N, V, L_top, 0.038) * 0.65 * max(F, 0.04);
 
     if (globalUniform.directionalLightExists != 0u)
     {
         const ShLightEncoded sunEnc = lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET];
         const float3 toSun = safeNormalize(-sunEnc.data_0.xyz);
         const float sunVis = saturate(dot(directHf, float3(0.2126, 0.7152, 0.0722)) * 2.5);
-        specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.09) * sunVis * F * 0.75;
+        specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.028) * sunVis * max(F, 0.04) * 1.10;
     }
 
-    const float3 finalRgb = diffuseRgb + envRefl * F + specRgb;
-    const float coverage  = smoothstep(kFluidThreshold - kFluidEdgeSoft, kFluidThreshold + kFluidEdgeSoft, D);
+    const float3 finalRgb = bodyRgb * (1.0 - F) + reflRgb * F + specRgb;
+    const float coverage = smoothstep(kFluidThreshold - kFluidEdgeSoft, kFluidThreshold + kFluidEdgeSoft, D);
 
     RsGpuFluidResolveOutput o;
-    o.outColor          = float4(min(finalRgb, (float3)32000.0), coverage * lerp(0.86, 0.985, thickness));
+    o.outColor          = float4(min(finalRgb, (float3)32000.0), coverage);
     o.outScreenEmission = float4(0.0, 0.0, 0.0, 0.0);
     return o;
 }
