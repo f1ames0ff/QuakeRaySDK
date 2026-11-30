@@ -28,6 +28,7 @@
 #include "../Utils.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
@@ -169,7 +170,7 @@ bool HasValidRenderInputs(const RhiMotionBlurPass::RenderInputs &inputs)
 struct DispatchArgs
 {
     nvrhi::IComputePipeline *pPipeline = nullptr;
-    std::initializer_list<nvrhi::IBindingSet *> sets = {};
+    std::array<nvrhi::IBindingSet *, 3> sets{};
     uint32_t groupsX = 0;
     uint32_t groupsY = 0;
     const void *pPushData = nullptr;
@@ -182,7 +183,10 @@ void DispatchCompute(nvrhi::ICommandList *pCommandList, const DispatchArgs &args
     state.setPipeline(args.pPipeline);
     for (nvrhi::IBindingSet *pSet : args.sets)
     {
-        state.addBindingSet(pSet);
+        if (pSet != nullptr)
+        {
+            state.addBindingSet(pSet);
+        }
     }
 
     pCommandList->setComputeState(state);
