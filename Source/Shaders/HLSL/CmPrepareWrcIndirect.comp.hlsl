@@ -14,32 +14,20 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
-// Commits staged irradiance-volume probe updates from the staging tail
-// [Q2_LIGHT_VOLUME_STAGE_OFFSET .. Q2_LIGHT_VOLUME_STAGE_OFFSET + totalProbes - 1]
-// into their live cascade/local probe slots [0 .. Q2_LIGHT_VOLUME_TOTAL_PROBES - 1]
-// so multi-bounce volume reads during shading never race with sibling probe writes.
+// Converts the atomic active-cell counter accumulated by CmLightVolumeTrace into a clamped
+// VkDispatchIndirectCommand (groupsX, 1, 1) plus clamped active cell count for CmLightVolumeShade.
 
 #define DESC_SET_GLOBAL_UNIFORM 2
 #define DESC_SET_LIGHT_SOURCES 6
-
-#include "ShaderCommonHLSL.hlsli"
 #include "ShaderCommonHLSLFunc.hlsli"
-#include "LightVolumeGpu.hlsli"
+#include "RadianceCache.hlsli"
 
-[numthreads(64, 1, 1)]
-void main(uint3 dispatchThreadId : SV_DispatchThreadID)
+[numthreads(1, 1, 1)]
+void main()
 {
-    if (!(globalUniform.lightVolumeParams.x > 0.0))
-    {
-        return;
-    }
-
-    const uint dispatchIndex = dispatchThreadId.x;
-    ShLightVolumeInvocation inv;
-    if (!q2LightVolumeResolveInvocation(dispatchIndex, inv))
-    {
-        return;
-    }
-
-    lightVolumeProbes[inv.probeIndex] = lightVolumeProbes[inv.stageIndex];
+    const uint activeCount = min(q2WrcIndirectArgs[3], Q2_WRC_MAX_ACTIVE_CELLS);
+    q2WrcIndirectArgs[0] = (activeCount + 63u) / 64u;
+    q2WrcIndirectArgs[1] = 1u;
+    q2WrcIndirectArgs[2] = 1u;
+    q2WrcIndirectArgs[3] = activeCount;
 }

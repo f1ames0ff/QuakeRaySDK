@@ -28,6 +28,9 @@ bool q2SceneUsesSkyGeometry()
 
 float3 volumeSkyRadiance(const float3 direction)
 {
+#ifdef DESC_SET_CUBEMAPS
+    return max(getSkyAmbientMultiplied(direction, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0);
+#else
     const float upGate = smoothstep(-0.1, 0.2, direction.z);
     if (!(upGate > 0.0))
     {
@@ -36,6 +39,7 @@ float3 volumeSkyRadiance(const float3 direction)
 
     const float3 baseSky = max(globalUniform.skyColorDefault.xyz * max(globalUniform.skyColorMultiplier, 0.0), (float3)0.0);
     return baseSky * max(globalUniform.skyLightMultiplier, 0.0) * upGate;
+#endif
 }
 
 float3 volumeHitLocalLights(const Surface hit, const uint seed, const uint salt)
@@ -159,12 +163,21 @@ float3 volumeHitMultiBounceRadiance(const Surface hit, const float3 directRadian
 {
     float3 radiance = directRadiance;
     float3 prevVolIrr;
-    if (q2EvaluateLightVolumeIrradiance(hit.position, hit.normal, prevVolIrr))
+    if (q2SampleLightVolumeOctahedral(hit.position, hit.normal, hit.toViewerDir, prevVolIrr))
     {
         radiance += min(prevVolIrr * (1.0 / M_PI) * 0.35, (float3)12.0) * hit.albedo;
     }
 
     return radiance;
+}
+
+float3 q2ShadeLightVolumeHitDirectAndBounce(
+    const ShPayload payload, const float3 rayOrigin, const float3 direction, const uint seed, const uint salt)
+{
+    const Surface hit = hitInfoToSurface_Indirect(
+        getHitInfoBounce(payload, rayOrigin, 1.0, 0.0), direction);
+    const float3 directRadiance = volumeHitDirectRadiance(hit, seed, salt);
+    return volumeHitMultiBounceRadiance(hit, directRadiance);
 }
 
 struct ShVolumeProbeAccum

@@ -70,10 +70,13 @@
 
 #define DESC_SET_FRAMEBUFFERS 0
 #define DESC_SET_GLOBAL_UNIFORM 1
+#define DESC_SET_IDTECH8_GI 2
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "BRDF.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Subsurface.hlsli"
+#include "IdTech8GiCompose.hlsli"
+#include "SsdoMicroOcclusion.hlsli"
 
 [[vk::constant_id(0)]] const uint q2AtrousIteration = 0;
 
@@ -599,15 +602,22 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // Perform compositing on the last iteration
     if(q2AtrousIteration == 3)
     {
-        Q2SH filtered_lf = interpolate_lf(framebufQ2AtrousPingLF_SH_Sampled, framebufQ2AtrousPingLF_COCG_Sampled, ipos);
+        const bool useFg = (globalUniform.finalGatherParams.x != 0u);
+        const int2 regPix = getRegularPixFromCheckerboardPix(ipos);
+        Q2SH filtered_lf = q2InitSH();
+        if (!useFg)
+        {
+            filtered_lf = interpolate_lf(framebufQ2AtrousPingLF_SH_Sampled, framebufQ2AtrousPingLF_COCG_Sampled, ipos);
+            filtered_lf.shY /= Q2_STORAGE_SCALE_LF;
+            filtered_lf.CoCg /= Q2_STORAGE_SCALE_LF;
+        }
 
-        filtered_lf.shY /= Q2_STORAGE_SCALE_LF;
-        filtered_lf.CoCg /= Q2_STORAGE_SCALE_LF;
         filtered_hf /= Q2_STORAGE_SCALE_HF;
         filtered_spec /= Q2_STORAGE_SCALE_SPEC;
 
-        float3 albedo = framebufAlbedo_Sampled.Load(int3( getRegularPixFromCheckerboardPix(ipos), 0 )).rgb;
-        float3 throughput = framebufThroughput_Sampled.Load(int3( ipos, 0 )).rgb;
+        float3 albedo = framebufAlbedo_Sampled.Load(int3( regPix, 0 )).rgb;
+        const float4 throughputSample = framebufThroughput_Sampled.Load(int3( ipos, 0 ));
+        float3 throughput = throughputSample.rgb;
 
         float3 illuminated;
         float3 sssDiffuse = (float3)0.0;
@@ -621,18 +631,43 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float roughness = mrFb.y;
 
             const float3 diffuse = filtered_hf;
-            const float3 indirect = q2SHToIrradiance(filtered_lf, normal);
+            float3 indirect = useFg
+                ? g_giUpscaledDiffuse.Load(int3(regPix, 0)).rgb
+                : q2SHToIrradiance(filtered_lf, normal);
 
             // Blend ultra-rough specular into total irradiance (direct + indirect) near 1.0
             // so direct highlights stay crisp through 0..0.82 and rough metals retain direct light.
-            const float3 specular = lerp(
-                filtered_spec,
-                diffuse + indirect,
-                smoothstep(
-                        FAKE_ROUGH_SPECULAR_THRESHOLD,
-                        FAKE_ROUGH_SPECULAR_THRESHOLD + FAKE_ROUGH_SPECULAR_LENGTH,
-                        roughness
-                ));
+            const float roughBlend = smoothstep(
+                FAKE_ROUGH_SPECULAR_THRESHOLD,
+                FAKE_ROUGH_SPECULAR_THRESHOLD + FAKE_ROUGH_SPECULAR_LENGTH,
+                roughness);
+            float3 directSpecOut = lerp(filtered_spec, diffuse, roughBlend);
+            float3 indirectSpec = useFg ? g_giUpscaledSpecular.Load(int3(regPix, 0)).rgb : (float3)0.0;
+            float3 combinedWave1Spec = useFg ? (float3)0.0 : lerp(filtered_spec, diffuse + indirect, roughBlend);
+
+            if (globalUniform.ssdoParams.x > 0.5 &&
+                !wasSplit(throughputSample.a) &&
+                getLuminance(framebufScreenEmisRT_Sampled.Load(int3(regPix, 0)).rgb) <= 0.05)
+            {
+                const float4 ssdoVal = g_ssdoBentNormalVis.Load(int3(regPix, 0));
+                const float effVis = lerp(1.0, saturate(ssdoVal.w), saturate(globalUniform.ssdoParams.y));
+                indirect *= q2MultiBounceAO(effVis, albedo);
+                const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(ipos, 0)).xyz);
+                const float NdotV = saturate(dot(normal, toViewerDir));
+                const float3 R = reflect(-toViewerDir, normal);
+                const float specOcc = q2SpecularOcclusion(
+                    NdotV, ssdoVal.w, roughness, R, ssdoVal.xyz, globalUniform.ssdoParams.y);
+                if (useFg)
+                {
+                    directSpecOut *= lerp(1.0, specOcc, 0.70);
+                    indirectSpec *= specOcc;
+                }
+                else
+                {
+                    combinedWave1Spec *= lerp(1.0, specOcc, 0.80);
+                }
+            }
+            const float3 specular = useFg ? (directSpecOut + indirectSpec) : combinedWave1Spec;
 
             const float3 ro_s = getSpecularColor(albedo, metallic);
             float3 ro_d = albedo * (1.0 - metallic);

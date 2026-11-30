@@ -56,6 +56,12 @@
 #define BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS (21)
 #define BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE (22)
 #define BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_TAIL (23)
+#define BINDING_LIGHT_SOURCES_Q2_WRC_ACTIVE_CELLS (24)
+#define BINDING_LIGHT_SOURCES_Q2_WRC_INDIRECT_ARGS (25)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL (26)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR (27)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS (28)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS (29)
 #define BINDING_DECAL_INSTANCES (0)
 #define BINDING_PORTAL_INSTANCES (0)
 #define BINDING_LPM_PARAMS (0)
@@ -372,6 +378,9 @@ struct ShGlobalUniform
     uint4 radianceSplitParams;
     uint4 transparencyFroxelParams;
     float4 transparencyFroxelBlendParams;
+    uint4 finalGatherParams;
+    float4 ssdoParams;
+    uint4 lightVolumeAtlasParams;
 };
 
 struct ShGeometryInstance

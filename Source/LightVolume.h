@@ -47,9 +47,13 @@ public:
     static constexpr uint32_t kProbesPerCascade = kDim * kDim * kDim;
     static constexpr uint32_t kLocalDim = 10;
     static constexpr uint32_t kProbesPerLocalVolume = kLocalDim * kLocalDim * kLocalDim;
-    static constexpr uint32_t kMaxLocalVolumes = 8;
+    static constexpr uint32_t kMaxLocalVolumes = 100;
     static constexpr uint32_t kCascadeProbeCount = kCascades * kProbesPerCascade;
     static constexpr uint32_t kProbeCount = kCascadeProbeCount + kMaxLocalVolumes * kProbesPerLocalVolume;
+    static constexpr uint32_t kOctaTileInner = 8;
+    static constexpr uint32_t kOctaTileBorder = 1;
+    static constexpr uint32_t kOctaTileStride = kOctaTileInner + 2u * kOctaTileBorder;
+    static constexpr uint32_t kOctaProbesPerRow = 256;
     static constexpr float kBaseBounds = 16.0f;
     static constexpr float kSnap = 1.0f;
 
@@ -110,6 +114,13 @@ public:
     static void AccumulateRadiance(const float direction[3], const float rgb[3], float sh[4][3]);
     static void NormalizeSh(float sh[4][3], uint32_t sampleCount);
     static void EvaluateIrradiance(const float sh[4][3], const float normal[3], float outRgb[3]);
+
+    static void EncodeOctahedral(const float direction[3], float outUv[2]);
+    static void DecodeOctahedral(const float uv[2], float outDirection[3]);
+    static void GetProbeAtlasTileOrigin(uint32_t probeIndex, uint32_t &outTexelX, uint32_t &outTexelY);
+    static void MapOctaBorderTexel(uint32_t localX, uint32_t localY, uint32_t &outInnerX, uint32_t &outInnerY);
+    static void SampleOctahedralTileRgb9E5(const uint32_t tileTexels[kOctaTileStride * kOctaTileStride],
+                                            const float direction[3], float outRgb[3]);
 
     void GetUpdateSchedule(uint32_t frameIndex, uint32_t &outCascade, int32_t &outLocalVolume) const;
 

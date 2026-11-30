@@ -142,6 +142,9 @@
 [131] offset 3568 v4(uint32)
 [132] offset 3584 v4(uint32)
 [133] offset 3600 v4(float32)
+[134] offset 3616 v4(uint32)
+[135] offset 3632 v4(float32)
+[136] offset 3648 v4(uint32)
 === builtin GlobalInvocationId
 v3(int32)
 === capability ImageQuery

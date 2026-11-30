@@ -380,6 +380,7 @@ void ConvertIlluminationParams(const SpatialFrame &frame, QrDrawFrameIlluminatio
     illumination.sunBounceRange = frame.Length(illumination.sunBounceRange);
     illumination.radianceCacheCellSize = frame.Length(illumination.radianceCacheCellSize);
     illumination.radianceCacheLodDistance = frame.Length(illumination.radianceCacheLodDistance);
+    illumination.ssdoRadius = frame.Length(illumination.ssdoRadius);
 
     const uint32_t localCount = std::min<uint32_t>(illumination.lightVolumeLocalCount, QR_LIGHT_VOLUME_MAX_LOCAL);
     for (uint32_t i = 0; i < localCount; i++)

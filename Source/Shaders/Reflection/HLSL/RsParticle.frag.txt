@@ -142,6 +142,9 @@
 [131] offset 3568 v4(uint32)
 [132] offset 3584 v4(uint32)
 [133] offset 3600 v4(float32)
+[134] offset 3616 v4(uint32)
+[135] offset 3632 v4(float32)
+[136] offset 3648 v4(uint32)
 === block set 6 binding 20
 
 [0] offset 0 array[4](array[3](float32)) stride 12
@@ -182,7 +185,7 @@ image:2D:0:0:0:1:Unknown
 === descriptor set 4 binding 260: storage class
 UniformConstant
 === descriptor set 6 binding 20
-struct
+struct nonwritable
 === descriptor set 6 binding 20: storage class
 StorageBuffer
 === entry point

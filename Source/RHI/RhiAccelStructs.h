@@ -331,6 +331,14 @@ public:
                                       int32_t *pInstanceGeomInfoCount) const;
     bool HasGlassInstances() const { return hasGlassInstances; }
 
+    struct DirtyDynamicAabb
+    {
+        float min[4];
+        float max[4];
+    };
+    static constexpr uint32_t kMaxDirtyDynamicAabbs = 16;
+    uint32_t GetDirtyDynamicAabbs(DirtyDynamicAabb *outAabbs, uint32_t maxCount) const;
+
     // The slot's particle proxy records (ShParticleProxy stride, ParticleProxies.h) as the last
     // BuildTopLevel uploaded them, or null while the slot has none. The reflect/refract pass binds
     // it at its set 5; the caller does not own the handle and every non-null one stays valid until
@@ -767,10 +775,15 @@ private:
     uint32_t tlasInstanceCount = 0;
     bool hasGlassInstances = false;
 
+    void UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeometryInstance *stagingRecords);
+
     // The one-time warning for a non-empty filter without an RHI BLAS.
     bool warnedUnresolvedInstance = false;
     // The one-time warning for a TLAS build that would need more instances than the module's bound.
     bool warnedInstanceOverflow = false;
+
+    std::vector<DirtyDynamicAabb> dirtyDynamicAabbs;
+    std::vector<DirtyDynamicAabb> prevDynamicFrameAabbs;
 };
 
 }

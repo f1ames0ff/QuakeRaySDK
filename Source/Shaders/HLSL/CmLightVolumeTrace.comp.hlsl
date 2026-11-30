@@ -1,0 +1,201 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+// Stage 1 of the compute LightVolume update: traces probe rays inline with RayQuery,
+// evaluates sky hits via Set 7/8 cubemaps, reads/claims 16-byte WRC cells, and compacts unique
+// misses/refreshes into q2WrcActiveCells for DispatchIndirect shading.
+
+#define COMPUTE_SHADER_INLINE_RT 1
+#define MATERIAL_MAX_ALBEDO_LAYERS 1
+#define DESC_SET_TLAS 0
+#define DESC_SET_FRAMEBUFFERS 1
+#define DESC_SET_GLOBAL_UNIFORM 2
+#define DESC_SET_VERTEX_DATA 3
+#define DESC_SET_TEXTURES 4
+#define DESC_SET_RANDOM 5
+#define DESC_SET_LIGHT_SOURCES 6
+#define DESC_SET_CUBEMAPS 7
+#define DESC_SET_RENDER_CUBEMAP 8
+#define DESC_SET_RAY_STATS 11
+#define DESC_SET_CLOUD_SHADOW 12
+#define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_INDIR)
+#include "RaygenCommon.hlsli"
+#include "AlphaTestInline.hlsli"
+#include "Q2Asvgf.hlsli"
+#include "Q2LightLists.hlsli"
+#include "LightVolumeGpu.hlsli"
+#include "RadianceCache.hlsli"
+#include "LightVolumeShade.hlsli"
+
+#define Q2_LIGHT_VOLUME_MIN_RAYS 16u
+#define Q2_RNG_VOLUME_BASE 800u
+#define Q2_RNG_VOLUME_STRIDE 12u
+
+void queueWrcActiveCell(const uint cacheSlot, const uint hitIndex, const uint instIdAndIndex,
+                        const uint geomAndPrimIndex, const float2 baryCoords, const float clampedDist,
+                        const float3 hitPos, const float3 hitNormalGeom, const uint hitCluster)
+{
+    uint activeIdx = 0u;
+    InterlockedAdd(q2WrcIndirectArgs[3], 1u, activeIdx);
+
+    ShLightVolumeHit record;
+    record.hitDistanceBits = asuint(clampedDist);
+
+    if (activeIdx < Q2_WRC_MAX_ACTIVE_CELLS)
+    {
+        ShWrcActiveCell cell;
+        cell.cacheSlot = cacheSlot;
+        cell.hitIndex = hitIndex;
+        q2WrcActiveCells[activeIdx] = cell;
+
+        record.word0 = instIdAndIndex;
+        record.word1 = geomAndPrimIndex;
+        record.packedBaryAndFlags = q2PackLightVolumeHitBaryAndFlags(
+            baryCoords, Q2_LIGHT_VOLUME_HIT_FLAG_VALID);
+    }
+    else
+    {
+        float3 staleRad = (float3)0.0;
+        if (cacheSlot != 0xFFFFFFFFu)
+        {
+            q2RadianceCacheGet(hitPos, hitNormalGeom, hitCluster, staleRad);
+        }
+        record.word0 = encodeE5B9G9R9(staleRad);
+        record.word1 = 0u;
+        record.packedBaryAndFlags = q2PackLightVolumeHitBaryAndFlags(
+            baryCoords, Q2_LIGHT_VOLUME_HIT_FLAG_VALID | Q2_LIGHT_VOLUME_HIT_FLAG_SHADED);
+    }
+
+    lightVolumeHits[hitIndex] = record;
+}
+
+[numthreads(64, 1, 1)]
+void main(uint3 globalInvocationID : SV_DispatchThreadID)
+{
+    const uint rayCount = clamp(uint(globalUniform.lightVolumeParams.z + 0.5),
+                                Q2_LIGHT_VOLUME_MIN_RAYS, Q2_LIGHT_VOLUME_MAX_RAYS);
+    const uint flatIndex = globalInvocationID.x;
+    const uint invocation = flatIndex / rayCount;
+    const uint ray = flatIndex % rayCount;
+
+    ShLightVolumeInvocation inv;
+    if (!q2LightVolumeResolveInvocation(invocation, inv))
+    {
+        return;
+    }
+
+    const uint hitIndex = invocation * rayCount + ray;
+    const uint seed = getRandomSeed(int2(int(inv.probeLocalIndex), int(inv.seedSalt)), globalUniform.frameId);
+    const uint salt = Q2_RNG_VOLUME_BASE + ray * Q2_RNG_VOLUME_STRIDE;
+    const float2 u = rnd16_2(seed, salt);
+    const float3 direction = q2SampleVolumeRayDirection(ray, rayCount, u);
+    const float tMin = 0.0005 * globalUniform.sceneUnitsPerHostUnit;
+
+    float hitT = globalUniform.rayLength;
+    const ShPayload payload = traceInlineRay(
+        inv.probePosition, direction, RAY_FLAG_NONE, getIndirectIlluminationCullMask(0u),
+        tMin, globalUniform.rayLength, hitT);
+    rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
+
+    ShLightVolumeHit record;
+    record.word0 = 0u;
+    record.word1 = 0u;
+    record.packedBaryAndFlags = 0u;
+    record.hitDistanceBits = 0u;
+
+    if (payload.instIdAndIndex == UINT32_MAX || payload.geomAndPrimIndex == UINT32_MAX)
+    {
+        if (!q2SceneUsesSkyGeometry())
+        {
+            record.word0 = encodeE5B9G9R9(volumeSkyRadiance(direction));
+            record.packedBaryAndFlags = q2PackLightVolumeHitBaryAndFlags(
+                (float2)0.0, Q2_LIGHT_VOLUME_HIT_FLAG_SKY | Q2_LIGHT_VOLUME_HIT_FLAG_SHADED);
+            record.hitDistanceBits = asuint(inv.cellSize * 1.5);
+        }
+        lightVolumeHits[hitIndex] = record;
+        return;
+    }
+
+    float3 hitPos;
+    float3 hitNormalGeom;
+    uint hitCluster = 0u;
+    bool isSky = false;
+    bool isBackface = false;
+    getCompactHitSurfaceBasic(
+        payload.instIdAndIndex, payload.geomAndPrimIndex, payload.baryCoords, inv.probePosition,
+        hitPos, hitNormalGeom, hitCluster, isSky, isBackface);
+
+    if (isBackface)
+    {
+        lightVolumeHits[hitIndex] = record;
+        return;
+    }
+
+    const float clampedDist = min(max(hitT, 1e-3), inv.cellSize * 1.5);
+    if (isSky)
+    {
+        record.word0 = encodeE5B9G9R9(volumeSkyRadiance(direction));
+        record.packedBaryAndFlags = q2PackLightVolumeHitBaryAndFlags(
+            (float2)0.0, Q2_LIGHT_VOLUME_HIT_FLAG_SKY | Q2_LIGHT_VOLUME_HIT_FLAG_SHADED);
+        record.hitDistanceBits = asuint(clampedDist);
+        lightVolumeHits[hitIndex] = record;
+        return;
+    }
+
+    if (!(globalUniform.radianceCacheParams.x > 0.0))
+    {
+        queueWrcActiveCell(
+            0xFFFFFFFFu, hitIndex, payload.instIdAndIndex, payload.geomAndPrimIndex,
+            payload.baryCoords, clampedDist, hitPos, hitNormalGeom, hitCluster);
+        return;
+    }
+
+    const bool hitDirty = q2LightVolumeIsPointDirty(hitPos, inv.cellSize);
+    const bool probeDirty = q2LightVolumeIsPointDirty(inv.probePosition, inv.cellSize);
+    const bool allowRead = !hitDirty && !probeDirty && (((seed ^ (ray * 0x9e3779b9u)) & 3u) != 0u);
+
+    uint wrcSlot = 0xFFFFFFFFu;
+    uint wrcKey = 0u;
+    uint wrcKey2 = 0u;
+    float3 cachedRad = (float3)0.0;
+    const uint status = q2RadianceCacheGetOrClaimSlot(
+        hitPos, hitNormalGeom, hitCluster, allowRead, wrcSlot, wrcKey, wrcKey2, cachedRad);
+
+    if (status == Q2_WRC_LOOKUP_HIT)
+    {
+        record.word0 = encodeE5B9G9R9(cachedRad);
+        record.packedBaryAndFlags = q2PackLightVolumeHitBaryAndFlags(
+            payload.baryCoords, Q2_LIGHT_VOLUME_HIT_FLAG_VALID | Q2_LIGHT_VOLUME_HIT_FLAG_SHADED);
+        record.hitDistanceBits = asuint(clampedDist);
+        lightVolumeHits[hitIndex] = record;
+        return;
+    }
+
+    if (status == Q2_WRC_LOOKUP_DUP_CLAIMED && wrcSlot < Q2_RADIANCE_CACHE_SIZE)
+    {
+        record.word0 = wrcSlot;
+        record.packedBaryAndFlags = q2PackLightVolumeHitBaryAndFlags(
+            payload.baryCoords, Q2_LIGHT_VOLUME_HIT_FLAG_VALID | Q2_LIGHT_VOLUME_HIT_FLAG_READ_WRC_SLOT);
+        record.hitDistanceBits = asuint(clampedDist);
+        lightVolumeHits[hitIndex] = record;
+        return;
+    }
+
+    const uint targetSlot = (status == Q2_WRC_LOOKUP_CLAIMED_NEW) ? wrcSlot : 0xFFFFFFFFu;
+    queueWrcActiveCell(
+        targetSlot, hitIndex, payload.instIdAndIndex, payload.geomAndPrimIndex,
+        payload.baryCoords, clampedDist, hitPos, hitNormalGeom, hitCluster);
+}

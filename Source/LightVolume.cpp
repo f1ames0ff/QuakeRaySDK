@@ -15,6 +15,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include "LightVolume.h"
+#include "RadianceCache.h"
 
 #include <algorithm>
 #include <cassert>
@@ -685,6 +686,141 @@ const LightVolumeProbe &LightVolume::Probe(uint32_t probeIndex) const
 {
     assert(probeIndex < kProbeCount);
     return probes[probeIndex];
+}
+
+void LightVolume::EncodeOctahedral(const float direction[3], float outUv[2])
+{
+    const float absSum = std::fabs(direction[0]) + std::fabs(direction[1]) + std::fabs(direction[2]);
+    if (absSum <= kEpsilon)
+    {
+        outUv[0] = 0.5f;
+        outUv[1] = 0.5f;
+        return;
+    }
+
+    float ox = direction[0] / absSum;
+    float oy = direction[1] / absSum;
+    const float oz = direction[2] / absSum;
+    if (oz < 0.0f)
+    {
+        const float sx = ox >= 0.0f ? 1.0f : -1.0f;
+        const float sy = oy >= 0.0f ? 1.0f : -1.0f;
+        const float nx = (1.0f - std::fabs(oy)) * sx;
+        const float ny = (1.0f - std::fabs(ox)) * sy;
+        ox = nx;
+        oy = ny;
+    }
+
+    outUv[0] = std::clamp(ox * 0.5f + 0.5f, 0.0f, 1.0f);
+    outUv[1] = std::clamp(oy * 0.5f + 0.5f, 0.0f, 1.0f);
+}
+
+void LightVolume::DecodeOctahedral(const float uv[2], float outDirection[3])
+{
+    const float ox = std::clamp(uv[0], 0.0f, 1.0f) * 2.0f - 1.0f;
+    const float oy = std::clamp(uv[1], 0.0f, 1.0f) * 2.0f - 1.0f;
+    float nx = ox;
+    float ny = oy;
+    const float nz = 1.0f - std::fabs(ox) - std::fabs(oy);
+    if (nz < 0.0f)
+    {
+        const float sx = nx >= 0.0f ? 1.0f : -1.0f;
+        const float sy = ny >= 0.0f ? 1.0f : -1.0f;
+        const float fx = (1.0f - std::fabs(ny)) * sx;
+        const float fy = (1.0f - std::fabs(nx)) * sy;
+        nx = fx;
+        ny = fy;
+    }
+
+    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (len <= kEpsilon)
+    {
+        outDirection[0] = 0.0f;
+        outDirection[1] = 0.0f;
+        outDirection[2] = 1.0f;
+        return;
+    }
+
+    const float invLen = 1.0f / len;
+    outDirection[0] = nx * invLen;
+    outDirection[1] = ny * invLen;
+    outDirection[2] = nz * invLen;
+}
+
+void LightVolume::GetProbeAtlasTileOrigin(uint32_t probeIndex, uint32_t &outTexelX, uint32_t &outTexelY)
+{
+    outTexelX = (probeIndex % kOctaProbesPerRow) * kOctaTileStride;
+    outTexelY = (probeIndex / kOctaProbesPerRow) * kOctaTileStride;
+}
+
+void LightVolume::MapOctaBorderTexel(uint32_t localX, uint32_t localY, uint32_t &outInnerX, uint32_t &outInnerY)
+{
+    const uint32_t maxInner = kOctaTileInner;
+    const uint32_t lastTile = kOctaTileStride - 1u;
+    const bool xMin = (localX == 0u);
+    const bool xMax = (localX == lastTile);
+    const bool yMin = (localY == 0u);
+    const bool yMax = (localY == lastTile);
+
+    if ((xMin || xMax) && (yMin || yMax))
+    {
+        outInnerX = xMin ? maxInner : 1u;
+        outInnerY = yMin ? maxInner : 1u;
+        return;
+    }
+    if (xMin || xMax)
+    {
+        outInnerX = xMin ? 1u : maxInner;
+        outInnerY = (kOctaTileInner + 1u) - std::clamp(localY, 1u, maxInner);
+        return;
+    }
+    if (yMin || yMax)
+    {
+        outInnerX = (kOctaTileInner + 1u) - std::clamp(localX, 1u, maxInner);
+        outInnerY = yMin ? 1u : maxInner;
+        return;
+    }
+
+    outInnerX = std::clamp(localX, 1u, maxInner);
+    outInnerY = std::clamp(localY, 1u, maxInner);
+}
+
+void LightVolume::SampleOctahedralTileRgb9E5(const uint32_t tileTexels[kOctaTileStride * kOctaTileStride],
+                                             const float direction[3], float outRgb[3])
+{
+    float uv[2] = {};
+    EncodeOctahedral(direction, uv);
+
+    const float fx = uv[0] * float(kOctaTileInner) + 0.5f;
+    const float fy = uv[1] * float(kOctaTileInner) + 0.5f;
+    const uint32_t x0 = uint32_t(std::clamp(int(std::floor(fx)), 0, int(kOctaTileStride - 2u)));
+    const uint32_t y0 = uint32_t(std::clamp(int(std::floor(fy)), 0, int(kOctaTileStride - 2u)));
+    const float tx = std::clamp(fx - float(x0), 0.0f, 1.0f);
+    const float ty = std::clamp(fy - float(y0), 0.0f, 1.0f);
+    const float weights[4] = {
+        (1.0f - tx) * (1.0f - ty),
+        tx * (1.0f - ty),
+        (1.0f - tx) * ty,
+        tx * ty,
+    };
+    const uint32_t coords[4][2] = {
+        { x0, y0 },
+        { x0 + 1u, y0 },
+        { x0, y0 + 1u },
+        { x0 + 1u, y0 + 1u },
+    };
+
+    outRgb[0] = 0.0f;
+    outRgb[1] = 0.0f;
+    outRgb[2] = 0.0f;
+    for (int tap = 0; tap < 4; tap++)
+    {
+        float decoded[3] = {};
+        RadianceCache::DecodeRgb9E5(tileTexels[coords[tap][1] * kOctaTileStride + coords[tap][0]], decoded);
+        outRgb[0] += decoded[0] * weights[tap];
+        outRgb[1] += decoded[1] * weights[tap];
+        outRgb[2] += decoded[2] * weights[tap];
+    }
 }
 
 void LightVolume::RebuildStats()

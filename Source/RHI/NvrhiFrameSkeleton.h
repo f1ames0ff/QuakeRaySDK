@@ -55,6 +55,7 @@ class RhiRtDirectPass;
 class RhiLightShaftVolumePass;
 class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
+class RhiIdTech8GiPass;
 class RhiRtPrimaryPass;
 class RhiRtReflRefrPass;
 class RhiShadowMapPass;
@@ -454,6 +455,7 @@ public:
     ~NvrhiFrameSkeleton() override;
 
     void SetLightShaftVolumePass(RhiLightShaftVolumePass *pPass) { lightShaftVolumePass = pPass; }
+    void SetIdTech8GiPass(RhiIdTech8GiPass *pPass) { idTech8GiPass = pPass; }
 
     NvrhiFrameSkeleton(const NvrhiFrameSkeleton &other) = delete;
     NvrhiFrameSkeleton(NvrhiFrameSkeleton &&other) noexcept = delete;
@@ -714,6 +716,7 @@ private:
     RhiShadowMapPass *shadowMapPass = nullptr;
     RhiRtGodRaysPass *godRaysPass = nullptr;
     RhiLightShaftVolumePass *lightShaftVolumePass = nullptr;
+    RhiIdTech8GiPass *idTech8GiPass = nullptr;
 
     // The 2D-UI pass (RhiUiPass, RHI/RhiUiPass.h), driven in the traced chain once the compose ran:
     // it draws the frame's SWAPCHAIN overlay into the compose's upscaled image. Not owned; null
@@ -859,8 +862,23 @@ private:
     void EndGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
     void BeginInternalGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
     void EndInternalGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
+    bool PrepareIdTech8LightSet(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                const ShGlobalUniform *pUniform);
+    void RecordIdTech8VolumeAndFroxels(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                       const ShGlobalUniform *pUniform,
+                                       bool recordTimers = true);
     void RecordIdTech8LightingPrepass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                       const ShGlobalUniform *pUniform);
+    uint64_t StartAsyncIdTech8PrepassIfEnabled(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                             const ShGlobalUniform *pUniform, bool &outLightPrepared);
+    void FinishIdTech8Prepass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                              const ShGlobalUniform *pUniform, bool lightPrepared,
+                              uint64_t asyncComputeInstance);
+    void RecordIndirectOrIdTech8GiPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                       const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
+                                       const RhiRtPrimaryPass::VertexData &passVertexData);
+    void PrepareComposeIdTech8Gi(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                 const ShGlobalUniform *pUniform);
     void ReleaseLightShaftTargetsIfIdle(bool active, bool forceRelease);
 
     // One timer query pair per frame slot and measured section, plus one for the whole frame. The

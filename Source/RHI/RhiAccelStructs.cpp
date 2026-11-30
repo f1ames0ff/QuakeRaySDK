@@ -2097,6 +2097,8 @@ void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommand
 
         vertexDataCopyBytes += size;
     }
+
+    UpdateDirtyDynamicAabbs(frameIndex, stagingRecords);
 }
 
 void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
@@ -2522,6 +2524,7 @@ void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
     dynamicCopyBytes = 0;
     vertexDataCopyBytes = 0;
     tlasInstanceCount = 0;
+    dirtyDynamicAabbs.clear();
     hasGlassInstances = false;
     particleProxyActive[frameIndex] = false;
 
@@ -2701,6 +2704,164 @@ uint32_t RhiAccelStructs::GetInstanceGeometryInfo(int32_t *pInstanceGeomInfoOffs
     }
 
     return tlasInstanceCount;
+}
+
+namespace
+{
+
+void TransformPointColMajor(const float m[16], const float p[3], float out[3])
+{
+    out[0] = m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12];
+    out[1] = m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13];
+    out[2] = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
+}
+
+bool ModelMatricesDiffer(const float a[16], const float b[16])
+{
+    for (int i = 0; i < 16; i++)
+    {
+        if (std::fabs(a[i] - b[i]) > 1e-3f)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ExpandAabbPoint(RhiAccelStructs::DirtyDynamicAabb &aabb, const float p[3])
+{
+    for (int k = 0; k < 3; k++)
+    {
+        aabb.min[k] = std::min(aabb.min[k], p[k]);
+        aabb.max[k] = std::max(aabb.max[k], p[k]);
+    }
+}
+
+bool ComputeDynamicRecordAabb(const ShGeometryInstance &rec, const ShVertex *dynVerts, uint64_t dynVertCount,
+                              bool isStaticMovable, RhiAccelStructs::DirtyDynamicAabb &outAabb)
+{
+    outAabb = {};
+    outAabb.min[0] = outAabb.min[1] = outAabb.min[2] = 1e30f;
+    outAabb.max[0] = outAabb.max[1] = outAabb.max[2] = -1e30f;
+
+    const bool hasVerts = !isStaticMovable && dynVerts != nullptr && rec.vertexCount > 0u &&
+                          uint64_t(rec.baseVertexIndex) + uint64_t(rec.vertexCount) <= dynVertCount;
+    if (hasVerts)
+    {
+        const uint32_t step = std::max(1u, rec.vertexCount / 8u);
+        for (uint32_t v = 0u; v < rec.vertexCount; v += step)
+        {
+            const ShVertex &vert = dynVerts[rec.baseVertexIndex + v];
+            float wp[3] = {};
+            TransformPointColMajor(rec.model, vert.position, wp);
+            ExpandAabbPoint(outAabb, wp);
+        }
+    }
+    else
+    {
+        const float curOrigin[3] = { rec.model[12], rec.model[13], rec.model[14] };
+        const float prevOrigin[3] = { rec.prevModel[12], rec.prevModel[13], rec.prevModel[14] };
+        ExpandAabbPoint(outAabb, curOrigin);
+        ExpandAabbPoint(outAabb, prevOrigin);
+        for (int k = 0; k < 3; k++)
+        {
+            outAabb.min[k] -= 1.0f;
+            outAabb.max[k] += 1.0f;
+        }
+    }
+
+    for (int k = 0; k < 3; k++)
+    {
+        outAabb.min[k] -= 0.5f;
+        outAabb.max[k] += 0.5f;
+    }
+    return outAabb.min[0] <= outAabb.max[0];
+}
+
+bool MatchesPreviousDynamicAabb(const RhiAccelStructs::DirtyDynamicAabb &cur,
+                                const std::vector<RhiAccelStructs::DirtyDynamicAabb> &prevList)
+{
+    for (const RhiAccelStructs::DirtyDynamicAabb &prev : prevList)
+    {
+        bool same = true;
+        for (int k = 0; k < 3; k++)
+        {
+            if (std::fabs(cur.min[k] - prev.min[k]) > 0.05f ||
+                std::fabs(cur.max[k] - prev.max[k]) > 0.05f)
+            {
+                same = false;
+                break;
+            }
+        }
+        if (same)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+void RhiAccelStructs::UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeometryInstance *stagingRecords)
+{
+    dirtyDynamicAabbs.clear();
+    if (stagingRecords == nullptr)
+    {
+        prevDynamicFrameAabbs.clear();
+        return;
+    }
+
+    const std::shared_ptr<VertexCollector> &dynCollector =
+        (asManager != nullptr) ? asManager->GetDynamicCollector(frameIndex) : nullptr;
+    const ShVertex *dynVerts = (dynCollector != nullptr) ? dynCollector->GetStagingVertexData() : nullptr;
+    const uint64_t dynVertCount = dynamicCopies[frameIndex].vertexBytes / sizeof(ShVertex);
+
+    std::vector<DirtyDynamicAabb> currentAabbs;
+    currentAabbs.reserve(32);
+
+    for (uint32_t i = 0; i < tlasInstanceCount; i++)
+    {
+        if (instanceGeomInfo[i].isStatic && !instanceGeomInfo[i].movable)
+        {
+            continue;
+        }
+
+        for (uint32_t g = 0; g < uint32_t(instanceGeomInfo[i].count) && currentAabbs.size() < 64u; g++)
+        {
+            const ShGeometryInstance &rec = stagingRecords[instanceGeomInfo[i].offset + g];
+            DirtyDynamicAabb aabb = {};
+            if (!ComputeDynamicRecordAabb(rec, dynVerts, dynVertCount, instanceGeomInfo[i].movable, aabb))
+            {
+                continue;
+            }
+
+            currentAabbs.push_back(aabb);
+            const bool moved = ModelMatricesDiffer(rec.model, rec.prevModel) ||
+                               !MatchesPreviousDynamicAabb(aabb, prevDynamicFrameAabbs);
+            if (moved && dirtyDynamicAabbs.size() < kMaxDirtyDynamicAabbs)
+            {
+                dirtyDynamicAabbs.push_back(aabb);
+            }
+        }
+    }
+
+    prevDynamicFrameAabbs.swap(currentAabbs);
+}
+
+uint32_t RhiAccelStructs::GetDirtyDynamicAabbs(DirtyDynamicAabb *outAabbs, uint32_t maxCount) const
+{
+    if (outAabbs == nullptr || maxCount == 0u)
+    {
+        return 0u;
+    }
+
+    const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(dirtyDynamicAabbs.size()), maxCount);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        outAabbs[i] = dirtyDynamicAabbs[i];
+    }
+    return count;
 }
 
 bool RhiAccelStructs::IsSummaryDue()

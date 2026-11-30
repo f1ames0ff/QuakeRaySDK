@@ -203,6 +203,12 @@ struct EditorRenderSettings
     bool transparencyFroxel = true;     // rt_transparency_froxel
     int32_t transparencyFroxelQuality = 1; // rt_transparency_froxel_quality (0..2)
     float transparencyFroxelBlend = 1.0f; // rt_transparency_froxel_blend
+    bool finalGather = false;           // rt_final_gather
+    int32_t finalGatherQuality = 0;     // rt_final_gather_quality (0=1/2, 1=1/4)
+    bool ssdo = false;                  // rt_ssdo
+    float ssdoStrength = 1.0f;          // rt_ssdo_strength
+    float ssdoRadius = 18.0f;           // rt_ssdo_radius (Quake units, 40 u = 1 m)
+    bool asyncCompute = false;          // rt_async_compute
     float giLevel = 2.0f;               // rt_gi_level
     float neeSamples = 2.0f;            // rt_nee_samples
     bool emissiveNee = true;            // rt_emissive_nee

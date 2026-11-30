@@ -525,8 +525,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 {
                     float w_diff = w[i] * max(dot_normals, 0);
 
-                    Q2SH hist_color_lf = q2LoadSH(framebufQ2HistColorLF_SH_Prev_Sampled, framebufQ2HistColorLF_COCG_Prev_Sampled, p);
-                    q2AccumulateSH(temporal_color_lf, hist_color_lf, w_diff);
+                    if (globalUniform.finalGatherParams.x == 0u)
+                    {
+                        Q2SH hist_color_lf = q2LoadSH(framebufQ2HistColorLF_SH_Prev_Sampled, framebufQ2HistColorLF_COCG_Prev_Sampled, p);
+                        q2AccumulateSH(temporal_color_lf, hist_color_lf, w_diff);
+                    }
 
                     temporal_color_hf           += q2UnpackRGBE(framebufQ2HistColorHF_Prev_Sampled.Load(int3(p, 0)).r) * w_diff;
                     temporal_moments_histlen_hf += framebufQ2HistMomentsHF_Prev_Sampled.Load(int3(p, 0)).rgba * w_diff;
@@ -955,11 +958,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         // Store the outputs for further processing by the a-trous filter
         framebufQ2HistMomentsHF[ipos] = out_moments_histlen_hf;
         framebufQ2HistMomentsSpec[ipos] = float4(out_moments_spec, 0.0, 0.0);
-        Q2_STORE_SH(framebufQ2HistColorLF_SH, framebufQ2HistColorLF_COCG, ipos, out_color_lf);
+        if (globalUniform.finalGatherParams.x == 0u)
+        {
+            Q2_STORE_SH(framebufQ2HistColorLF_SH, framebufQ2HistColorLF_COCG, ipos, out_color_lf);
+        }
         framebufQ2AtrousPingHF[ipos] = (uint4)q2PackRGBE(out_color_hf);
         framebufQ2AtrousPingSpec[ipos] = (uint4)q2PackRGBE(out_color_histlen_spec.rgb);
         framebufQ2AtrousPingMoments[ipos] = float4(atrous_moments_hf, atrous_moments_spec);
         framebufQ2FilteredSpec[ipos] = out_color_histlen_spec;
+    }
+
+    if (globalUniform.finalGatherParams.x != 0u)
+    {
+        return;
     }
 
     GroupMemoryBarrierWithGroupSync();

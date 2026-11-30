@@ -33,6 +33,7 @@ namespace qray
 
 class Framebuffers;
 class RhiBloomPass;
+class RhiIdTech8GiPass;
 class Tonemapping;
 
 namespace rhi
@@ -239,6 +240,8 @@ public:
     bool IsCreated() const { return created; }
 
     void SetBloomPass(RhiBloomPass *pBloom);
+    void SetIdTech8GiPass(RhiIdTech8GiPass *pIdTech8Gi);
+    void SetFinalGatherActive(bool active) { finalGatherActive = active; }
 
     // The pre-direct step of a denoised frame: the host calls it between
     // RhiRtPrimaryPass::Render and RhiRtDirectPass::Render, only when
@@ -480,7 +483,8 @@ private:
 
     void RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
                              Target &target,
-                             const ComposeDispatchDims &dims);
+                             const ComposeDispatchDims &dims,
+                             nvrhi::IBindingSet *pGiComposeSet);
 
     void RecordDispatch(nvrhi::ICommandList *pCommandList,
                         nvrhi::IComputePipeline *pPipeline,
@@ -505,6 +509,8 @@ private:
     rhi::RhiFrameContext *frameContext = nullptr;
 
     RhiBloomPass *bloomPass = nullptr;
+    RhiIdTech8GiPass *idTech8GiPass = nullptr;
+    bool finalGatherActive = false;
 
     // The thirteen engine blobs. Only `CmQ2Atrous` declares a specialization constant
     // (`SpecId 0`); its four iterations are the derived `atrousIterationShaders` below.
@@ -598,6 +604,8 @@ private:
     nvrhi::TextureHandle opticalDummyTexture;
     nvrhi::SamplerHandle opticalDummySampler;
     bool opticalDummyCleared = false;
+    nvrhi::BindingLayoutHandle fallbackGiComposeLayout;
+    nvrhi::BindingSetHandle fallbackGiComposeSet;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];

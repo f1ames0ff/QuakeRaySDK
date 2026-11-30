@@ -71,6 +71,7 @@
 #include "RHI/RhiLightShaftVolumePass.h"
 #include "RHI/RhiRtGodRaysPass.h"
 #include "RHI/RhiRtIndirectPass.h"
+#include "RHI/RhiIdTech8GiPass.h"
 #include "RHI/RhiRtPrimaryPass.h"
 #include "RHI/RhiRtReflRefrPass.h"
 #include "RHI/RhiShadowMapPass.h"
@@ -465,6 +466,10 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                         else
                         {
                             rhiRtIndirectPass->SetBlueNoiseTexture(blueNoiseTexture);
+                            if (rhiRtDirectPass != nullptr)
+                            {
+                                rhiRtDirectPass->SetCubemapSource(rhiRtIndirectPass.get());
+                            }
                             InitGodRaysAndLightShaftPasses(info);
                             if (rhiRtGodRaysPass != nullptr)
                             {
@@ -510,7 +515,28 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                 }
 
                 {
+                    if (rhiRtIndirectPass != nullptr && rhiRtDirectPass != nullptr &&
+                        rhiRtPrimaryPass != nullptr && rhiTextureTable != nullptr)
+                    {
+                        rhiIdTech8GiPass = std::make_shared<RhiIdTech8GiPass>();
+                        RhiIdTech8GiPass::CreateDesc giDesc;
+                        giDesc.device = nvrhi->GetDevice();
+                        giDesc.frameContext = rhiFrameContext.get();
+                        giDesc.textureTable = rhiTextureTable.get();
+                        giDesc.primaryPass = rhiRtPrimaryPass.get();
+                        giDesc.directPass = rhiRtDirectPass.get();
+                        giDesc.indirectPass = rhiRtIndirectPass.get();
+                        giDesc.shaderFolderPath = info->pShaderFolderPath;
+                        giDesc.print = [this](const char *pMessage) { Print(pMessage); };
+                        if (!rhiIdTech8GiPass->Create(giDesc))
+                        {
+                            rhiIdTech8GiPass.reset();
+                            Print("Warning: RHI: the idTech8 GI pass is unavailable");
+                        }
+                    }
+
                     rhiRtComposePass = std::make_shared<RhiRtComposePass>();
+                    rhiRtComposePass->SetIdTech8GiPass(rhiIdTech8GiPass.get());
                     if (!rhiRtComposePass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
                                                   tonemapping.get(),
                                                   info->pShaderFolderPath,
@@ -574,6 +600,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                 [this](const char *pMessage) { Print(pMessage); });
 
             nvrhiFrameSkeleton->SetLightShaftVolumePass(rhiLightShaftVolumePass.get());
+            nvrhiFrameSkeleton->SetIdTech8GiPass(rhiIdTech8GiPass.get());
             swapchain->Subscribe(nvrhiFrameSkeleton);
 
             if (RhiSkyPass *skyPass = nvrhiFrameSkeleton->GetSkyPass())
@@ -644,6 +671,7 @@ void VulkanDevice::Destroy() noexcept
     nvrhiFrameSkeleton.reset();
 
     rhiRtComposePass.reset();
+    rhiIdTech8GiPass.reset();
     rhiBloomPass.reset();
     rhiRtGodRaysPass.reset();
     rhiLightShaftVolumePass.reset();

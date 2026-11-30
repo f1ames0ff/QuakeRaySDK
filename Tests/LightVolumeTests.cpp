@@ -15,6 +15,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include "LightVolume.h"
+#include "RadianceCache.h"
 
 #include <cmath>
 #include <cstdint>
@@ -94,7 +95,8 @@ void TestDefaults()
     const qray::LightVolume::Stats &stats = volume.GetStats();
 
     CHECK(sizeof(qray::LightVolumeProbe) == 64u, "the probe record must be 64 bytes (SH4 + meta)");
-    CHECK(qray::LightVolume::kProbeCount == 32576u, "the probe count must be 6 * 16^3 + 8 * 10^3");
+    CHECK(qray::LightVolume::kMaxLocalVolumes == 100u, "must support up to 100 local light volumes");
+    CHECK(qray::LightVolume::kProbeCount == 124576u, "the probe count must be 6 * 16^3 + 100 * 10^3");
     CHECK(stats.cascades == 6u, "six cascades");
     CHECK(stats.probesPerCascade == 4096u, "16^3 probes per cascade");
     CHECK(stats.localVolumes == qray::LightVolume::kMaxLocalVolumes, "the local slots are reported");
@@ -644,6 +646,82 @@ void TestLocalBoundaryEpsilonAndNonNegativeSample()
           "sampled irradiance must never be negative");
 }
 
+void TestOctahedralEncodingAndBorders()
+{
+    const float dirs[6][3] = {
+        { 1.0f, 0.0f, 0.0f },
+        { -1.0f, 0.0f, 0.0f },
+        { 0.0f, 1.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f },
+        { 0.0f, 0.0f, -1.0f },
+        { 0.35f, -0.60f, 0.719f },
+    };
+
+    for (const float *dir : dirs)
+    {
+        const float len = std::sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]);
+        const float unit[3] = { dir[0] / len, dir[1] / len, dir[2] / len };
+        float uv[2] = {};
+        float decoded[3] = {};
+        qray::LightVolume::EncodeOctahedral(unit, uv);
+        qray::LightVolume::DecodeOctahedral(uv, decoded);
+        const float err = std::fabs(unit[0] - decoded[0]) + std::fabs(unit[1] - decoded[1]) +
+                          std::fabs(unit[2] - decoded[2]);
+        CHECK(err < 1e-4f, "octahedral encode/decode round-trip must preserve unit direction");
+    }
+
+    uint32_t tx = 0u;
+    uint32_t ty = 0u;
+    qray::LightVolume::GetProbeAtlasTileOrigin(258u, tx, ty);
+    CHECK(tx == 20u && ty == 10u, "atlas tile origin maps probeIndex into 256-column 10x10 tiles");
+
+    struct BorderExpectation
+    {
+        uint32_t lx;
+        uint32_t ly;
+        uint32_t ix;
+        uint32_t iy;
+    };
+    const BorderExpectation expected[] = {
+        { 0u, 0u, 8u, 8u },
+        { 9u, 0u, 1u, 8u },
+        { 0u, 9u, 8u, 1u },
+        { 9u, 9u, 1u, 1u },
+        { 0u, 2u, 1u, 7u },
+        { 9u, 2u, 8u, 7u },
+        { 3u, 0u, 6u, 1u },
+        { 3u, 9u, 6u, 8u },
+        { 4u, 5u, 4u, 5u },
+    };
+    for (const BorderExpectation &e : expected)
+    {
+        uint32_t ix = 0u;
+        uint32_t iy = 0u;
+        qray::LightVolume::MapOctaBorderTexel(e.lx, e.ly, ix, iy);
+        CHECK(ix == e.ix && iy == e.iy, "10x10 octahedral border mapping matches mirrored wrap");
+    }
+}
+
+void TestOctahedralRgb9E5Sampling()
+{
+    uint32_t tile[qray::LightVolume::kOctaTileStride * qray::LightVolume::kOctaTileStride] = {};
+    for (uint32_t y = 0u; y < qray::LightVolume::kOctaTileStride; y++)
+    {
+        for (uint32_t x = 0u; x < qray::LightVolume::kOctaTileStride; x++)
+        {
+            const float color[3] = { 1.5f, 0.75f, 0.25f };
+            tile[y * qray::LightVolume::kOctaTileStride + x] = qray::RadianceCache::EncodeRgb9E5(color);
+        }
+    }
+
+    const float dir[3] = { 0.0f, 0.0f, 1.0f };
+    float out[3] = {};
+    qray::LightVolume::SampleOctahedralTileRgb9E5(tile, dir, out);
+    CHECK(std::fabs(out[0] - 1.5f) < 0.01f && std::fabs(out[1] - 0.75f) < 0.01f &&
+              std::fabs(out[2] - 0.25f) < 0.01f,
+          "uniform RGB9E5 octahedral tile must reconstruct irradiance accurately");
+}
+
 } // namespace
 
 int main()
@@ -669,6 +747,8 @@ int main()
     TestTinyWeightSumRejection();
     TestProbeAccess();
     TestLocalBoundaryEpsilonAndNonNegativeSample();
+    TestOctahedralEncodingAndBorders();
+    TestOctahedralRgb9E5Sampling();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

@@ -390,7 +390,7 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
     {
         // Set 0: the top-level AS at raw binding 0.
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Compute;
         desc.addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(BINDING_ACCELERATION_STRUCTURE_MAIN));
 
         tlasLayout = device->createBindingLayout(desc);
@@ -423,7 +423,7 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
         // Set 3: the vertex-data storage buffers at their raw bindings (shaderResource offset 0 is
         // NVRHI's default; it is set explicitly to document that the slot is the raw binding).
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Compute;
         desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
 
         for (uint32_t i = 0; i < VERTEX_DATA_BUFFER_COUNT; i++)
@@ -481,7 +481,8 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
     {
         // Set 11: rtStats at raw binding 0 as an RWStructuredBuffer.
         nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllGraphics | nvrhi::ShaderType::AllRayTracing;
+        desc.visibility = nvrhi::ShaderType::AllGraphics | nvrhi::ShaderType::AllRayTracing |
+                          nvrhi::ShaderType::Compute;
         desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setUnorderedAccessViewOffset(0));
         desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(0));
 
