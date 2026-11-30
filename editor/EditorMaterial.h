@@ -175,6 +175,7 @@ struct EditorMaterialParams
     // baseTexture. Empty leaves the packed slot to what the surface already carries: no gloss
     // image means the roughness slider decides, no emissive image means emissiveFactor does.
     std::string normalTexture;
+    std::string heightTexture;
     std::string emissiveTexture;
     std::string glossTexture;
 
@@ -195,6 +196,9 @@ struct EditorMaterialParams
     // Textures, bump_scale: how hard the normal image's xy is pushed away from flat, 1 leaving
     // it alone. Needs a normal image to act on, which is what the game's key does too.
     float bumpScale = 1.0f;
+
+    // Textures, parallax_scale: POM relief depth fraction relative to UV tile size (0 disables).
+    float parallaxScale = 0.0f;
 
     // Surface. roughnessOverride < 0 leaves the shading default (kEditorDefaultRoughness)
     // in charge, which is how the game's roughness_override slider at 0 behaves.
@@ -236,6 +240,7 @@ struct EditorMaterialParams
     // 1 (rt_material.c's rt_mat_reset), which is what a light material's colour is scaled by.
     float emissiveFactor = 1.0f;
     bool luma = false;
+    bool emissiveEnabled = false;
     bool hasColorEmissive = false;
 
     // Luma, luma_blend: -1 follows the global rt_emis_blend the way the game's cvar value does,
@@ -256,6 +261,7 @@ struct EditorMaterialParams
     float lumaFeather = 0.0f;
 
     // Gloss: procedural roughness/metalness mask blocks evaluated when texture_gloss is empty.
+    bool glossEnabled = false;
     bool hasColorGloss = false;
     std::vector<EditorGlossBlock> glossBlocks;
     float glossThreshold = 0.02f;
@@ -291,6 +297,7 @@ struct EditorMaterialParams
     // Subsurface scattering: optional explicit mask texture, global strength in [0, 1], linear
     // scatter tint, scatter radius in meters (clamped to [0, 1]), and colour-key / polygon
     // blocks that bake per-pixel SSS strength into Normal.a.
+    bool sssEnabled = false;
     std::string textureSss;
     float sssStrength = 0.0f;
     float sssColor[3] = { 1.0f, 0.35f, 0.2f };
@@ -408,8 +415,8 @@ public:
     void Destroy(QrInstance instance);
 
     // Releases only the cached bakes that reference `textureIndex` in any texture slot
-    // (albedo, gloss, normal, emissive, overlay). Returns true if at least one entry was
-    // invalidated so the caller knows whether static scene geometry needs a re-upload.
+    // (albedo, gloss, normal, height, emissive, overlay, sss). Returns true if at least one entry
+    // was invalidated so the caller knows whether static scene geometry needs a re-upload.
     bool InvalidateTexture(QrInstance instance, int32_t textureIndex);
 
     // Call before re-uploading the scene: Get marks what the pass keeps, EndPass releases the
@@ -440,6 +447,7 @@ private:
         int32_t albedo = -1;
         int32_t gloss = -1;
         int32_t normal = -1;
+        int32_t heightTex = -1;
         int32_t emissive = -1;
         int32_t overlay = -1;
         int32_t emissiveStageIndex = -1;
@@ -455,6 +463,8 @@ private:
         int32_t lumaBlend = -1;
         bool metalnessFromNormalAlpha = false;
         bool hasRoughnessOverride = false;
+        bool useEmbeddedPbrMasks = false;
+        bool hasParallaxHeight = false;
         bool mirror = false;
         bool neutralMirrorAlbedo = false;
         bool enabled = true;
@@ -486,11 +496,14 @@ enum class EditorAiMapKind
     Normals,
     Emissive,
     Gloss,
+    Delight,
+    Height,
+    Upscale,
 };
 
-// Generates a seamless RGBA texture map (`Normals`, `Emissive`, or `Gloss`) from a diffuse RGBA
-// image (`width` x `height` x 4). Optionally incorporates `fullbrightMask` (`width` x `height` bytes)
-// for `Emissive` when available.
+// Generates a seamless RGBA texture map (`Normals`, `Emissive`, `Gloss`, `Delight`, `Height`, or
+// `Upscale`) from a diffuse RGBA image (`width` x `height` x 4). Optionally incorporates
+// `fullbrightMask` (`width` x `height` bytes) for `Emissive` when available.
 bool GenerateEditorAiTextureFromDiffuse(const uint8_t *diffuseRgba, uint32_t width, uint32_t height,
                                         const uint8_t *fullbrightMask, EditorAiMapKind kind,
                                         std::vector<uint8_t> &outRgba);

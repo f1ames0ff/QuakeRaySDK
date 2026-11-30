@@ -44,6 +44,17 @@ float3 getSpecularColor(const float3 albedo, float metallic)
     return lerp(minSpec, albedo, metallic);
 }
 
+// Effective specular reflectance for compositing: glossy dielectrics (roughness <= 0.5)
+// keep full F0 = 0.04 and metals keep full albedo F0 at all roughnesses, while matte
+// dielectrics (roughness 0.5..0.85+) smoothly fade their achromatic 0.04 plastic coat
+// so dark rough stone/brick walls do not bleach white.
+float3 q2GetCompositeSpecularColor(const float3 albedo, float metallic, float roughness)
+{
+    const float dielectricFade = 1.0 - smoothstep(0.50, 0.85, roughness);
+    const float3 dielectricF0 = (float3)(BRDF_MIN_SPECULAR_COLOR * dielectricFade);
+    return lerp(dielectricF0, albedo, saturate(metallic));
+}
+
 #define AO_ALBEDO_THRESHOLD 0.02
 
 float getMaterialAmbient(const float3 albedo)
@@ -58,6 +69,30 @@ float getMaterialAmbient(const float3 albedo)
 float3 demodulateSpecular(const float3 contrib, const float3 surfSpecularColor)
 {
     return contrib / max((float3)0.01, surfSpecularColor);
+}
+
+// Path-space soft-knee firefly limiter on demodulated 1-spp specular: keeps mirrors (<= 0.05)
+// and moderate highlights intact while smoothly compressing rough grazing dielectric outliers.
+float3 q2RegularizeDemodulatedSpecular(const float3 demodSpec, float roughness)
+{
+    const float lum = dot(demodSpec, float3(0.2125, 0.7154, 0.0721));
+    if (!isfinite(lum) || lum <= 0.0)
+    {
+        return (float3)0.0;
+    }
+    const float roughT = smoothstep(0.05, 0.40, roughness);
+    if (roughT <= 0.0)
+    {
+        return min(demodSpec, (float3)32768.0);
+    }
+    const float cap = lerp(48.0, 8.0, roughT);
+    if (lum <= cap)
+    {
+        return demodSpec;
+    }
+    const float excess = lum - cap;
+    const float regLum = cap + (excess * cap) / (excess + cap * 2.0);
+    return demodSpec * (regLum / lum);
 }
 
 float3 getFresnelSchlick(float nl, const float3 specularColor)
@@ -106,10 +141,10 @@ float3 evalBRDFSmithGGX(const float3 n, const float3 v, const float3 l, float ro
     }
 
     const float3  h = normalize( v + l );
-    const float3 F = getFresnelSchlick(
-        clamp(dot(v, h), 0.0, 1.0),
-        specularColor
-        );
+    // Damp unphysical grazing Schlick Fresnel -> 1.0 on rough surfaces;
+    // glossy surfaces (roughness <= 0.5) keep full Fresnel.
+    const float3 fresnelMax = max((float3)(1.0 - smoothstep(0.50, 1.0, roughness)), specularColor);
+    const float3 F = specularColor + (fresnelMax - specularColor) * pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0);
     const float D = D_GGX( dot( n, h ), alpha );
 
     float G2Modif;
