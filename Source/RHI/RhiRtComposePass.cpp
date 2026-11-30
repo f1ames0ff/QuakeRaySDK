@@ -1573,20 +1573,9 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
         pushConstantLayout = device->createBindingLayout(desc);
     }
 
+    if (!CreateFallbackGiComposeLayout())
     {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
-        for (uint32_t b = 0; b < 3; b++)
-        {
-            desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
-        }
-        fallbackGiComposeLayout = device->createBindingLayout(desc);
-        if (fallbackGiComposeLayout == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the compose fallback GI binding layout");
-            return false;
-        }
+        return false;
     }
 
     {
@@ -1707,15 +1696,12 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
         }
     }
 
-    nvrhi::BindingLayoutHandle activeGiComposeLayout =
-        (idTech8GiPass != nullptr && idTech8GiPass->GetComposeBindingLayout() != nullptr)
-            ? idTech8GiPass->GetComposeBindingLayout()
-            : fallbackGiComposeLayout;
+    nvrhi::IBindingLayout *const activeGiComposeLayout = GetActiveGiComposeLayout();
 
     gradientReprojectPipeline = CreateComposePipeline(device, gradientReprojectShader,
                                                       { gradientReprojectFramebufferLayout, uniformLayout });
     adapterPipeline = CreateComposePipeline(device, adapterShader,
-                                            { adapterFramebufferLayout, uniformLayout, activeGiComposeLayout.Get() });
+                                            { adapterFramebufferLayout, uniformLayout, activeGiComposeLayout });
     gradientImgPipeline = CreateComposePipeline(device, gradientImgShader,
                                                 { gradientImgFramebufferLayout, uniformLayout });
     gradientAtrousPipeline = CreateComposePipeline(device, gradientAtrousShader,
@@ -1731,7 +1717,7 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     {
         atrousPipelines[i] = CreateComposePipeline(device, atrousIterationShaders[i],
                                                    { atrousFramebufferLayout, uniformLayout,
-                                                     activeGiComposeLayout.Get() });
+                                                     activeGiComposeLayout });
     }
 
     interleavePipeline = CreateComposePipeline(device, interleaveShader,
@@ -1775,72 +1761,9 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
         }
     }
 
-    // The engine's per-slot `ShTonemapping` buffers as module-owned native wraps, and the two sets
-    // over each. What the wrap has to declare, measured in the pinned NVRHI:
-    //  - `structStride != 0` for either structured kind (validation-device.cpp:1693-1699), which the
-    //    backend also asserts when the set is created (vulkan-resource-bindings.cpp:535-536);
-    //  - `canHaveUAVs` for the StructuredBuffer_UAV of the exposure pair
-    //    (validation-device.cpp:1709-1713);
-    //  - `initialState = UnorderedAccess` with `keepInitialState = true`: the exposure pair writes
-    //    the buffer on every list and the final composition reads it later in the same list, so the
-    //    slot starts in the state the first UAV binding requires. A buffer has no image layout, so
-    //    the choice only decides the direction of the memory-dependency barriers; the raster mode's
-    //    separate SRV wrap (NvrhiFrameSkeleton::PrepareWorld) is never alive at the same time.
-    // The engine buffer is created once in the Tonemapping constructor and `OnShaderReload` only
-    // rebuilds its pipelines, so the wraps and the sets never have to follow a handle change.
+    if (!WrapTonemappingBuffers(pTonemapping))
     {
-        const uint32_t elementSize = pTonemapping->GetElementSize();
-
-        if (elementSize == 0)
-        {
-            LogMessage(print, "Warning: RHI: the engine tonemapping buffer has no element size");
-            return false;
-        }
-
-        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-        {
-            const uint64_t bufferHandle =
-                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pTonemapping->GetBuffer(i)));
-
-            if (bufferHandle == 0)
-            {
-                LogMessage(print, "Warning: RHI: the engine tonemapping buffer is null");
-                return false;
-            }
-
-            nvrhi::BufferDesc desc;
-            desc.byteSize = elementSize;
-            desc.structStride = elementSize;
-            desc.canHaveUAVs = true;
-            desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-            desc.keepInitialState = true;
-            desc.debugName = "RhiRtComposePass tonemapping wrap " + std::to_string(i);
-
-            tonemappingBuffers[i] = device->createHandleForNativeBuffer(
-                nvrhi::ObjectTypes::VK_Buffer, nvrhi::Object(bufferHandle), desc);
-
-            if (tonemappingBuffers[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap the engine tonemapping buffer");
-                return false;
-            }
-
-            nvrhi::BindingSetDesc uavSetDesc;
-            uavSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-                BINDING_LUM_HISTOGRAM, tonemappingBuffers[i]));
-            tonemappingUavSets[i] = device->createBindingSet(uavSetDesc, tonemappingUavLayout);
-
-            nvrhi::BindingSetDesc srvSetDesc;
-            srvSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
-                BINDING_LUM_HISTOGRAM, tonemappingBuffers[i]));
-            tonemappingSrvSets[i] = device->createBindingSet(srvSetDesc, tonemappingSrvLayout);
-
-            if (tonemappingUavSets[i] == nullptr || tonemappingSrvSets[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to create a compose pass tonemapping binding set");
-                return false;
-            }
-        }
+        return false;
     }
 
     // The one real empty set the average's position 0 and the final composition's position 3 bind.
@@ -1930,20 +1853,179 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
             return false;
         }
 
-        nvrhi::BindingSetDesc giFallbackDesc;
-        giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, opticalDummyTexture));
-        giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, opticalDummyTexture));
-        giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, opticalDummyTexture));
-        fallbackGiComposeSet = device->createBindingSet(giFallbackDesc, fallbackGiComposeLayout);
-        if (fallbackGiComposeSet == nullptr)
+        if (!CreateFallbackGiComposeSet())
         {
-            LogMessage(print, "Warning: RHI: failed to create the compose fallback GI binding set");
             return false;
         }
     }
 
     created = CreateSssBlurResources();
     return created;
+}
+
+bool RhiRtComposePass::CreateFallbackGiComposeLayout()
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+    for (uint32_t b = 0; b < 3; b++)
+    {
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
+    }
+    fallbackGiComposeLayout = device->createBindingLayout(desc);
+    if (fallbackGiComposeLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the compose fallback GI binding layout");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::CreateFallbackGiComposeSet()
+{
+    nvrhi::BindingSetDesc giFallbackDesc;
+    giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, opticalDummyTexture));
+    giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, opticalDummyTexture));
+    giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, opticalDummyTexture));
+    fallbackGiComposeSet = device->createBindingSet(giFallbackDesc, fallbackGiComposeLayout);
+    if (fallbackGiComposeSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the compose fallback GI binding set");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::WrapTonemappingBuffers(const Tonemapping *pTonemapping)
+{
+    // The engine's per-slot `ShTonemapping` buffers as module-owned native wraps, and the two sets
+    // over each. What the wrap has to declare, measured in the pinned NVRHI:
+    //  - `structStride != 0` for either structured kind (validation-device.cpp:1693-1699), which the
+    //    backend also asserts when the set is created (vulkan-resource-bindings.cpp:535-536);
+    //  - `canHaveUAVs` for the StructuredBuffer_UAV of the exposure pair
+    //    (validation-device.cpp:1709-1713);
+    //  - `initialState = UnorderedAccess` with `keepInitialState = true`: the exposure pair writes
+    //    the buffer on every list and the final composition reads it later in the same list, so the
+    //    slot starts in the state the first UAV binding requires. A buffer has no image layout, so
+    //    the choice only decides the direction of the memory-dependency barriers; the raster mode's
+    //    separate SRV wrap (NvrhiFrameSkeleton::PrepareWorld) is never alive at the same time.
+    // The engine buffer is created once in the Tonemapping constructor and `OnShaderReload` only
+    // rebuilds its pipelines, so the wraps and the sets never have to follow a handle change.
+    const uint32_t elementSize = pTonemapping->GetElementSize();
+
+    if (elementSize == 0)
+    {
+        LogMessage(print, "Warning: RHI: the engine tonemapping buffer has no element size");
+        return false;
+    }
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        const uint64_t bufferHandle =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pTonemapping->GetBuffer(i)));
+
+        if (bufferHandle == 0)
+        {
+            LogMessage(print, "Warning: RHI: the engine tonemapping buffer is null");
+            return false;
+        }
+
+        nvrhi::BufferDesc desc;
+        desc.byteSize = elementSize;
+        desc.structStride = elementSize;
+        desc.canHaveUAVs = true;
+        desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        desc.keepInitialState = true;
+        desc.debugName = "RhiRtComposePass tonemapping wrap " + std::to_string(i);
+
+        tonemappingBuffers[i] = device->createHandleForNativeBuffer(
+            nvrhi::ObjectTypes::VK_Buffer, nvrhi::Object(bufferHandle), desc);
+
+        if (tonemappingBuffers[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to wrap the engine tonemapping buffer");
+            return false;
+        }
+
+        nvrhi::BindingSetDesc uavSetDesc;
+        uavSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+            BINDING_LUM_HISTOGRAM, tonemappingBuffers[i]));
+        tonemappingUavSets[i] = device->createBindingSet(uavSetDesc, tonemappingUavLayout);
+
+        nvrhi::BindingSetDesc srvSetDesc;
+        srvSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
+            BINDING_LUM_HISTOGRAM, tonemappingBuffers[i]));
+        tonemappingSrvSets[i] = device->createBindingSet(srvSetDesc, tonemappingSrvLayout);
+
+        if (tonemappingUavSets[i] == nullptr || tonemappingSrvSets[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create a compose pass tonemapping binding set");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+nvrhi::IBindingLayout *RhiRtComposePass::GetActiveGiComposeLayout() const
+{
+    if (idTech8GiPass != nullptr && idTech8GiPass->GetComposeBindingLayout() != nullptr)
+    {
+        return idTech8GiPass->GetComposeBindingLayout();
+    }
+    return fallbackGiComposeLayout.Get();
+}
+
+nvrhi::IBindingSet *RhiRtComposePass::GetGiComposeSetForFrame(uint32_t frameIndex) const
+{
+    if (idTech8GiPass != nullptr && idTech8GiPass->IsCreated())
+    {
+        nvrhi::BindingSetHandle set = idTech8GiPass->GetComposeBindingSet(frameIndex);
+        if (set != nullptr)
+        {
+            return set.Get();
+        }
+    }
+    return fallbackGiComposeSet.Get();
+}
+
+void RhiRtComposePass::CaptureGiScreenRadianceIfActive(nvrhi::ICommandList *pCommandList,
+                                                     const Target &target,
+                                                     uint32_t width,
+                                                     uint32_t height)
+{
+    if (finalGatherActive && idTech8GiPass != nullptr)
+    {
+        idTech8GiPass->CaptureScreenRadiance(
+            pCommandList, target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get(), width, height);
+    }
+}
+
+void RhiRtComposePass::RecordExposurePasses(nvrhi::ICommandList *pCommandList,
+                                            uint32_t frameIndex,
+                                            const Target &target,
+                                            uint32_t groupsX,
+                                            uint32_t groupsY)
+{
+    if (previousExposureSlot < MAX_FRAMES_IN_FLIGHT && previousExposureSlot != frameIndex)
+    {
+        rhi::transferExposureHistory(pCommandList, tonemappingBuffers[previousExposureSlot],
+                                     tonemappingBuffers[frameIndex]);
+    }
+    else if (previousExposureSlot >= MAX_FRAMES_IN_FLIGHT)
+    {
+        const uint32_t reset = 1;
+        pCommandList->writeBuffer(tonemappingBuffers[frameIndex], &reset, sizeof(reset), offsetof(ShTonemapping, resetCurve));
+    }
+
+    RecordDispatch(pCommandList, histogramPipeline,
+                   { target.histogramSet, target.uniformSet, tonemappingUavSets[frameIndex] },
+                   groupsX, groupsY, 1);
+    RecordDispatch(pCommandList, averagePipeline,
+                   { emptySet, target.uniformSet, tonemappingUavSets[frameIndex] },
+                   1, 1, 1);
+
+    previousExposureSlot = frameIndex;
 }
 
 RhiRtComposePass::Target *RhiRtComposePass::PrepareFrame(nvrhi::ICommandList *pCommandList,
@@ -2183,21 +2265,14 @@ void RhiRtComposePass::Render(nvrhi::ICommandList *pCommandList,
     // The adapter always runs; it dispatches by the switch itself (CmQ2Adapter.comp.hlsl:193-213),
     // so it either composites the raw ReSTIR signal into Q2_COLOR or anti-fireflies it into the
     // ASVGF channel images the chain below filters (Q2Denoiser.cpp:410-426).
-    nvrhi::BindingSetHandle giComposeSetHandle =
-        (idTech8GiPass != nullptr && idTech8GiPass->IsCreated())
-            ? idTech8GiPass->GetComposeBindingSet(frameIndex)
-            : fallbackGiComposeSet;
-    if (giComposeSetHandle == nullptr)
-    {
-        giComposeSetHandle = fallbackGiComposeSet;
-    }
+    nvrhi::IBindingSet *const giComposeSet = GetGiComposeSetForFrame(frameIndex);
 
-    RecordDispatch(pCommandList, adapterPipeline, { target.adapterSet, target.uniformSet, giComposeSetHandle.Get() },
+    RecordDispatch(pCommandList, adapterPipeline, { target.adapterSet, target.uniformSet, giComposeSet },
                    groupsX, groupsY, 1);
 
     if (filterEnabled)
     {
-        RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSetHandle.Get());
+        RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSet);
     }
 
     // The interleave resolves the checkerboard-packed Q2_COLOR into PRE_FINAL, which the exposure
@@ -2209,28 +2284,7 @@ void RhiRtComposePass::Render(nvrhi::ICommandList *pCommandList,
 
     RecordSssBlur(pCommandList, target, groupsX, groupsY);
 
-    // The exposure pair on the fresh PRE_FINAL and the slot's tonemapping buffer: the histogram
-    // over the render resolution, then the average over exactly the 128 bins in one workgroup
-    // (Tonemapping.cpp:171-208).
-    if (previousExposureSlot < MAX_FRAMES_IN_FLIGHT && previousExposureSlot != frameIndex)
-    {
-        rhi::transferExposureHistory(pCommandList, tonemappingBuffers[previousExposureSlot],
-                                     tonemappingBuffers[frameIndex]);
-    }
-    else if (previousExposureSlot >= MAX_FRAMES_IN_FLIGHT)
-    {
-        const uint32_t reset = 1;
-        pCommandList->writeBuffer(tonemappingBuffers[frameIndex], &reset, sizeof(reset), offsetof(ShTonemapping, resetCurve));
-    }
-
-    RecordDispatch(pCommandList, histogramPipeline,
-                   { target.histogramSet, target.uniformSet, tonemappingUavSets[frameIndex] },
-                   groupsX, groupsY, 1);
-    RecordDispatch(pCommandList, averagePipeline,
-                   { emptySet, target.uniformSet, tonemappingUavSets[frameIndex] },
-                    1, 1, 1);
-
-    previousExposureSlot = frameIndex;
+    RecordExposurePasses(pCommandList, frameIndex, target, groupsX, groupsY);
 
     RecordDispatch(pCommandList, checkerboardPipeline, { target.checkerboardSet, target.uniformSet },
                    groupsX, groupsY, 1);
@@ -2268,11 +2322,7 @@ void RhiRtComposePass::Render(nvrhi::ICommandList *pCommandList,
     RecordDispatch(pCommandList, prepareHdrPipeline, { target.prepareHdrSet, target.uniformSet },
                     groupsX, groupsY, 1);
 
-    if (finalGatherActive && idTech8GiPass != nullptr)
-    {
-        idTech8GiPass->CaptureScreenRadiance(
-            pCommandList, target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get(), width, height);
-    }
+    CaptureGiScreenRadianceIfActive(pCommandList, target, width, height);
 
     if (glassBlurEnabled)
     {

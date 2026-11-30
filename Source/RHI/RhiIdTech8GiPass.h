@@ -129,6 +129,9 @@ private:
         nvrhi::BindingSetHandle finalGatherSet;
     };
 
+    bool ValidateCreateDependencies() const;
+    bool ValidateRenderInputs(uint32_t frameIndex, const RenderInputs &inputs);
+    void UpdateEnableTransitions(bool finalGatherEnabled, bool ssdoEnabled);
     bool CreateLayouts();
     bool CreateFallbackTextures();
     bool LoadAndCreatePipelines();
@@ -142,6 +145,12 @@ private:
     bool PrepareSharedSets(FrameTarget &target, const RenderInputs &inputs);
     bool EnsureFinalGatherSet(FrameTarget &target, nvrhi::ITexture *pScreenPrev);
     bool EnsureDenoiseSets(uint32_t frameIndex, const FrameTarget &target);
+    void DispatchSeparableDenoisePair(nvrhi::ICommandList *pCommandList,
+                                      uint32_t frameIndex,
+                                      const FrameTarget &target,
+                                      nvrhi::IBindingSet *setH,
+                                      const uint32_t fgDims[2],
+                                      uint32_t stride);
     bool EnsureUpscaleSet(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot, bool ssdoEnabled);
     bool EnsureSsdoSets(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot);
     void DispatchFinalGather(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
@@ -235,6 +244,7 @@ private:
     bool prevSsdoEnabled = false;
 
     nvrhi::BindingSetHandle denoiseSetH[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BindingSetHandle denoiseSetH2[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle denoiseSetV[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle upscaleSet[MAX_FRAMES_IN_FLIGHT][2];
     nvrhi::ITexture *upscaleSsdoKey[MAX_FRAMES_IN_FLIGHT][2] = {};

@@ -124,6 +124,45 @@ void VulkanDevice::InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *in
     }
 }
 
+void VulkanDevice::InitIdTech8GiAndComposePasses(const QrInstanceCreateInfo *info)
+{
+    if (rhiRtDirectPass != nullptr && rhiRtIndirectPass != nullptr)
+    {
+        rhiRtDirectPass->SetCubemapSource(rhiRtIndirectPass.get());
+    }
+
+    if (rhiRtIndirectPass != nullptr && rhiRtDirectPass != nullptr &&
+        rhiRtPrimaryPass != nullptr && rhiTextureTable != nullptr)
+    {
+        rhiIdTech8GiPass = std::make_shared<RhiIdTech8GiPass>();
+        RhiIdTech8GiPass::CreateDesc giDesc;
+        giDesc.device = nvrhi->GetDevice();
+        giDesc.frameContext = rhiFrameContext.get();
+        giDesc.textureTable = rhiTextureTable.get();
+        giDesc.primaryPass = rhiRtPrimaryPass.get();
+        giDesc.directPass = rhiRtDirectPass.get();
+        giDesc.indirectPass = rhiRtIndirectPass.get();
+        giDesc.shaderFolderPath = info->pShaderFolderPath;
+        giDesc.print = [this](const char *pMessage) { Print(pMessage); };
+        if (!rhiIdTech8GiPass->Create(giDesc))
+        {
+            rhiIdTech8GiPass.reset();
+            Print("Warning: RHI: the idTech8 GI pass is unavailable");
+        }
+    }
+
+    rhiRtComposePass = std::make_shared<RhiRtComposePass>();
+    rhiRtComposePass->SetIdTech8GiPass(rhiIdTech8GiPass.get());
+    if (!rhiRtComposePass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
+                                  tonemapping.get(),
+                                  info->pShaderFolderPath,
+                                  [this](const char *pMessage) { Print(pMessage); }))
+    {
+        rhiRtComposePass.reset();
+        Print("Warning: RHI: the compose pass is unavailable, the diagnostic present is kept");
+    }
+}
+
 VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                             const QrayGpuRequirements* pGpuRequirements )
     : instance( VK_NULL_HANDLE )
@@ -466,10 +505,6 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                         else
                         {
                             rhiRtIndirectPass->SetBlueNoiseTexture(blueNoiseTexture);
-                            if (rhiRtDirectPass != nullptr)
-                            {
-                                rhiRtDirectPass->SetCubemapSource(rhiRtIndirectPass.get());
-                            }
                             InitGodRaysAndLightShaftPasses(info);
                             if (rhiRtGodRaysPass != nullptr)
                             {
@@ -514,38 +549,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                     }
                 }
 
-                {
-                    if (rhiRtIndirectPass != nullptr && rhiRtDirectPass != nullptr &&
-                        rhiRtPrimaryPass != nullptr && rhiTextureTable != nullptr)
-                    {
-                        rhiIdTech8GiPass = std::make_shared<RhiIdTech8GiPass>();
-                        RhiIdTech8GiPass::CreateDesc giDesc;
-                        giDesc.device = nvrhi->GetDevice();
-                        giDesc.frameContext = rhiFrameContext.get();
-                        giDesc.textureTable = rhiTextureTable.get();
-                        giDesc.primaryPass = rhiRtPrimaryPass.get();
-                        giDesc.directPass = rhiRtDirectPass.get();
-                        giDesc.indirectPass = rhiRtIndirectPass.get();
-                        giDesc.shaderFolderPath = info->pShaderFolderPath;
-                        giDesc.print = [this](const char *pMessage) { Print(pMessage); };
-                        if (!rhiIdTech8GiPass->Create(giDesc))
-                        {
-                            rhiIdTech8GiPass.reset();
-                            Print("Warning: RHI: the idTech8 GI pass is unavailable");
-                        }
-                    }
-
-                    rhiRtComposePass = std::make_shared<RhiRtComposePass>();
-                    rhiRtComposePass->SetIdTech8GiPass(rhiIdTech8GiPass.get());
-                    if (!rhiRtComposePass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
-                                                  tonemapping.get(),
-                                                  info->pShaderFolderPath,
-                                                  [this](const char *pMessage) { Print(pMessage); }))
-                    {
-                        rhiRtComposePass.reset();
-                        Print("Warning: RHI: the compose pass is unavailable, the diagnostic present is kept");
-                    }
-                }
+                InitIdTech8GiAndComposePasses(info);
 
                 rhiBloomPass = std::make_shared<RhiBloomPass>();
                 if (!rhiBloomPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
