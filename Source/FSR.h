@@ -28,6 +28,29 @@ namespace qray
 
     namespace FidelityFX
     {
+        struct FsrReactiveMask
+        {
+            VkImage image = VK_NULL_HANDLE;
+            VkFormat format = VK_FORMAT_UNDEFINED;
+            uint32_t width = 0;
+            uint32_t height = 0;
+        };
+
+        struct FsrApplyParams
+        {
+            VkCommandBuffer cmd = VK_NULL_HANDLE;
+            uint32_t frameIndex = 0;
+            const Framebuffers *pFramebuffers = nullptr;
+            const RenderResolutionHelper *pRenderResolution = nullptr;
+            QrFloat2D jitterOffset = {};
+            float timeDelta = 0.0f;
+            float nearPlane = 0.0f;
+            float farPlane = 0.0f;
+            float fovVerticalRad = 0.0f;
+            bool resetAccumulation = false;
+            const FsrReactiveMask *pReactiveMask = nullptr;
+        };
+
         class FSR : public IFramebuffersDependency
         {
         public:
@@ -41,6 +64,8 @@ namespace qray
 
             void SetUpscaleVersion(QrRenderUpscaleTechnique technique);
             void OnFramebuffersSizeChange(const ResolutionState& resolutionState) override;
+
+            FramebufferImageIndex Apply(const FsrApplyParams& params);
 
             FramebufferImageIndex Apply(
                 VkCommandBuffer cmd,

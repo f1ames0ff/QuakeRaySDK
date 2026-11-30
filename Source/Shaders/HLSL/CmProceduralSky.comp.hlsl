@@ -172,10 +172,8 @@ float3 evalStarfield(float3 dir, float skyLuma, float3 starParams, float celesti
 
     uint sizeX, sizeY, sizeZ;
     cubemapOut.GetDimensions(sizeX, sizeY, sizeZ);
-    if (sizeX < 1024)
-    {
-        return (float3)0.0;
-    }
+    const uint minSize = min(sizeX, sizeY);
+    const float lowResAtten = lerp(0.35, 1.0, saturate(((float)minSize - 256.0) / 768.0));
 
     float texelRad = 1.5707963 / (float)max(sizeX, sizeY);
 
@@ -191,7 +189,7 @@ float3 evalStarfield(float3 dir, float skyLuma, float3 starParams, float celesti
     stars += evalStarTier(rotDir, 150.0, 0.13, 0.00028, 0.0, 0.28, 3.8,
                           densityScale, twinkleClock, horizonScint, texelRad);
 
-    return stars * vis;
+    return stars * (vis * lowResAtten);
 }
 
 void evalMoon(float3 dir, float3 moonDir, float moonRadius, float3 moonColor,
@@ -295,7 +293,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float2 ndc = (float2(ipos.xy) + (float2)0.5) / (float2)size * 2.0 - 1.0;
     float3 dir = normalize(ndc.x * right + (-ndc.y) * up + forward);
 
-    float3 sunDir       = normalize(params.sunDirection.xyz);
+    float3 sunDir = dot(params.sunDirection.xyz, params.sunDirection.xyz) > 1.0e-8
+        ? normalize(params.sunDirection.xyz)
+        : float3(0.0, 0.0, 1.0);
     float3 skyColor     = max(params.skyColor.xyz, (float3)0.0);
     bool  aaaMode       = params.skyColor.w > 0.5;
     float sunAmount     = params.sunDirection.w;
@@ -335,7 +335,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : 0.0;
     float cosAng = cos(sunAngRad + 4.0 / float(max(size.x, size.y)));
 
-    float3 moonDir = length(params.moonDirection.xyz) > 1.0e-5
+    float3 moonDir = dot(params.moonDirection.xyz, params.moonDirection.xyz) > 1.0e-8
         ? normalize(params.moonDirection.xyz)
         : -sunDir;
     float moonAngRad = max(params.moonDirection.w, 0.0);
@@ -348,7 +348,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         if (aaaMode && params.cloudLayer.x > 0.0 && params.cloudLayer.y > 0.0)
         {
             float nearSunCos = cos(min(max(sunAngRad * 3.0, 0.06), 0.35));
-            float nearMoonCos = cos(min(max(moonAngRad * 2.5, 0.05), 0.35));
+            float nearMoonCos = cos(min(moonAngRad + 0.05, 1.2));
             bool nearSun = sunAmount > 0.0 && sunAngRad > 0.0 && dot(dir, sunDir) > nearSunCos;
             bool nearMoon = moonAngRad > 0.0 && dot(dir, moonDir) > nearMoonCos;
 
@@ -430,7 +430,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float moonMask;
     evalMoon(dir, moonDir, moonAngRad, max(params.moonParams.xyz, (float3)0.0),
              params.moonParams.w, sunDir, atmo, moonRadiance, moonMask);
-    moonRadiance *= lerp(1.0, discTransmittance, moonMask * 0.75 + 0.25);
+    moonRadiance *= lerp(cloudTransmittance, discTransmittance, moonMask);
 
     if (moonEnabled > 0.5 && moonAngRad > 0.0)
     {

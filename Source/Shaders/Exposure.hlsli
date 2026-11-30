@@ -25,15 +25,19 @@
 
 float getManualEV100( float aperture, float shutterTime, float iso )
 {
-    return log2( square( aperture ) / shutterTime * 100.0 / iso );
+    const float safeShutter = max( abs( shutterTime ), 1e-6 );
+    const float safeIso     = max( abs( iso ), 1e-4 );
+    return log2( max( square( aperture ) / safeShutter * 100.0 / safeIso, 1e-6 ) );
 }
 
 float getAutoEV100()
 {
-    const float lumAverage = max( 0.0, tonemapping[0].avgLuminance );
+    const float lumAverage = isfinite( tonemapping[0].avgLuminance )
+        ? max( 1e-4, tonemapping[0].avgLuminance )
+        : 1e-4;
     const float S          = 100;
     const float K          = 12.5;
-    return log2( lumAverage * S / K );
+    return log2( max( lumAverage * S / K, 1e-6 ) );
 }
 
 float getCurrentEV100()

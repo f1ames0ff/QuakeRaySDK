@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "Common.h"
+#include "DistortionMath.h"
 
 #include "CommandBufferManager.h"
 #include "PhysicalDevice.h"
@@ -64,7 +65,10 @@ class NvrhiContext;
 class NvrhiFrameSkeleton;
 class RhiBloomPass;
 class RhiDecalPass;
+class RhiDistortionPass;
 class RhiFsrPass;
+class RhiLensFlarePass;
+class RhiMotionBlurPass;
 class RhiPostEffectPass;
 class RhiProceduralSkyPass;
 class RhiCloudsPass;
@@ -148,6 +152,7 @@ public:
     void UploadWorldLights(const QrWorldLightsUploadInfo *pInfo);
 
     void SetFogVolumes(uint32_t count, const QrFogVolume *pVolumes);
+    void UploadDistortions(uint32_t count, const QrDistortionPrimitive *pPrimitives);
 
     void CreateMaterial(const QrMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
     void CreateAnimatedMaterial(const QrAnimatedMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
@@ -225,6 +230,8 @@ private:
     void CreateDevice(const QrayGpuRequirements &gpuRequirements);
     void CreateNvrhiDevice(const QrayGpuRequirements &gpuRequirements);
     void InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *info);
+    void InitOpticalAndPostPasses(const QrInstanceCreateInfo *info);
+    void WireOpticalPassesToSkeleton();
     void CreateSyncPrimitives();
     static VkSurfaceKHR GetSurfaceFromUser(VkInstance instance, const QrInstanceCreateInfo &info);
     void ValidateCreateInfo(const QrInstanceCreateInfo *pInfo);
@@ -348,6 +355,9 @@ private:
     std::shared_ptr<RhiRtIndirectPass>      rhiRtIndirectPass;
     std::shared_ptr<RhiRtComposePass>       rhiRtComposePass;
     std::shared_ptr<RhiBloomPass>           rhiBloomPass;
+    std::shared_ptr<RhiDistortionPass>      rhiDistortionPass;
+    std::shared_ptr<RhiLensFlarePass>       rhiLensFlarePass;
+    std::shared_ptr<RhiMotionBlurPass>      rhiMotionBlurPass;
     std::shared_ptr<RhiShadowMapPass>       rhiShadowMapPass;
     std::shared_ptr<RhiRtGodRaysPass>       rhiRtGodRaysPass;
     std::shared_ptr<RhiLightShaftVolumePass> rhiLightShaftVolumePass;
@@ -378,6 +388,10 @@ private:
     std::array<QrFogVolume, QR_MAX_FOG_VOLUMES> fogVolumes{};
     uint32_t                                    fogVolumeCount = 0;
 
+    static constexpr size_t                     kMaxFrameDistortionPrimitives = 256;
+    std::vector<QrDistortionPrimitive>          frameDistortions;
+    std::vector<DistortionPrimitive>            convertedDistortions;
+
     bool                                    rayCullBackFacingTriangles;
     bool                                    allowGeometryWithSkyFlag;
 
@@ -401,6 +415,7 @@ private:
     std::mutex                              rasterUploadMutex;
     std::mutex                              decalUploadMutex;
     std::mutex                              portalUploadMutex;
+    std::mutex                              distortionUploadMutex;
     std::atomic<uint64_t>                   uploadLockWaitSumNs[QR_UPLOAD_LANE_COUNT]{};
     std::atomic<uint64_t>                   uploadLockWaitMaxNs[QR_UPLOAD_LANE_COUNT]{};
     std::atomic<uint64_t>                   uploadLockHoldSumNs[QR_UPLOAD_LANE_COUNT]{};

@@ -68,6 +68,7 @@ namespace
             { VK_FORMAT_R16G16_SFLOAT,              FFX_API_SURFACE_FORMAT_R16G16_FLOAT },
             { VK_FORMAT_R16_SFLOAT,                 FFX_API_SURFACE_FORMAT_R16_FLOAT },
             { VK_FORMAT_R8G8B8A8_UNORM,             FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM },
+            { VK_FORMAT_R8_UNORM,                   FFX_API_SURFACE_FORMAT_R8_UNORM },
             { VK_FORMAT_B8G8R8A8_UNORM,             FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM },
             { VK_FORMAT_B10G11R11_UFLOAT_PACK32,    FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT },
             { VK_FORMAT_A2B10G10R10_UNORM_PACK32,   FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM },
@@ -109,53 +110,127 @@ namespace
         return res;
     }
 
-    template <size_t N>
-    void InsertBarriers(
-        VkCommandBuffer cmd, uint32_t frameIndex,
-        qray::Framebuffers& framebuffers,
-        const qray::FramebufferImageIndex (&inputsAndOutput)[N],
+    bool IsValidReactiveMask(const qray::FidelityFX::FsrReactiveMask *pReactiveMask)
+    {
+        return pReactiveMask != nullptr &&
+               pReactiveMask->image != VK_NULL_HANDLE &&
+               pReactiveMask->width > 0 &&
+               pReactiveMask->height > 0 &&
+               MapVkFormat(pReactiveMask->format) != FFX_API_SURFACE_FORMAT_UNKNOWN;
+    }
+
+    FfxApiResource ToReactiveFfxResource(const qray::FidelityFX::FsrReactiveMask &reactiveMask)
+    {
+        FfxApiResource res = {};
+        res.resource = (void *)reactiveMask.image;
+        res.description.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
+        res.description.format = MapVkFormat(reactiveMask.format);
+        res.description.width = reactiveMask.width;
+        res.description.height = reactiveMask.height;
+        res.description.depth = 1;
+        res.description.mipCount = 1;
+        res.description.flags = FFX_API_RESOURCE_FLAGS_NONE;
+        res.description.usage = FFX_API_RESOURCE_USAGE_READ_ONLY;
+        res.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        return res;
+    }
+
+    VkImageMemoryBarrier2 MakeFsrBarrier(VkImage image, bool isOutput, bool isBackwards)
+    {
+        VkImageMemoryBarrier2 b = {};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        b.srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b.dstAccessMask = isOutput ? VK_ACCESS_2_SHADER_WRITE_BIT : VK_ACCESS_2_SHADER_READ_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.newLayout = isOutput ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = image;
+        b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        b.subresourceRange.baseMipLevel = 0;
+        b.subresourceRange.levelCount = 1;
+        b.subresourceRange.baseArrayLayer = 0;
+        b.subresourceRange.layerCount = 1;
+
+        if (isBackwards)
+        {
+            std::swap(b.srcStageMask, b.dstStageMask);
+            std::swap(b.srcAccessMask, b.dstAccessMask);
+            std::swap(b.oldLayout, b.newLayout);
+            std::swap(b.srcQueueFamilyIndex, b.dstQueueFamilyIndex);
+        }
+
+        return b;
+    }
+
+    void InsertFsrBarriers(
+        VkCommandBuffer cmd,
+        uint32_t frameIndex,
+        const qray::Framebuffers &framebuffers,
+        VkImage reactiveImage,
         bool isBackwards)
     {
-        assert(std::find(std::begin(inputsAndOutput), std::end(inputsAndOutput), OUTPUT_IMAGE_INDEX) != std::end(inputsAndOutput));
-
-        VkImageMemoryBarrier2 barriers[N];
-        for (size_t i = 0; i < N; i++)
+        using FI = qray::FramebufferImageIndex;
+        static constexpr FI kBaseImages[4] =
         {
-            const bool isOutput = inputsAndOutput[i] == OUTPUT_IMAGE_INDEX;
+            FI::FB_IMAGE_INDEX_FINAL,
+            FI::FB_IMAGE_INDEX_DEPTH_NDC,
+            FI::FB_IMAGE_INDEX_MOTION_DLSS,
+            OUTPUT_IMAGE_INDEX
+        };
 
-            VkImageMemoryBarrier2& b = barriers[i];
-            b = {};
-            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            b.srcStageMask = VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            b.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT;
-            b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            b.dstAccessMask = isOutput ? VK_ACCESS_2_SHADER_WRITE_BIT : VK_ACCESS_2_SHADER_READ_BIT;
-            b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-            b.newLayout = isOutput ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.image = framebuffers.GetImage(inputsAndOutput[i], frameIndex);
-            b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            b.subresourceRange.baseMipLevel = 0;
-            b.subresourceRange.levelCount = 1;
-            b.subresourceRange.baseArrayLayer = 0;
-            b.subresourceRange.layerCount = 1;
+        VkImageMemoryBarrier2 barriers[5];
+        uint32_t barrierCount = 0;
+        for (FI fbImage : kBaseImages)
+        {
+            barriers[barrierCount++] = MakeFsrBarrier(
+                framebuffers.GetImage(fbImage, frameIndex),
+                fbImage == OUTPUT_IMAGE_INDEX,
+                isBackwards);
+        }
 
-            if (isBackwards)
-            {
-                std::swap(b.srcStageMask, b.dstStageMask);
-                std::swap(b.srcAccessMask, b.dstAccessMask);
-                std::swap(b.oldLayout, b.newLayout);
-                std::swap(b.srcQueueFamilyIndex, b.dstQueueFamilyIndex);
-            }
+        if (reactiveImage != VK_NULL_HANDLE)
+        {
+            barriers[barrierCount++] = MakeFsrBarrier(reactiveImage, false, isBackwards);
         }
 
         VkDependencyInfoKHR depInfo = {};
         depInfo.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO_KHR;
-        depInfo.imageMemoryBarrierCount = static_cast<uint32_t>(N);
+        depInfo.imageMemoryBarrierCount = barrierCount;
         depInfo.pImageMemoryBarriers = barriers;
 
         qray::svkCmdPipelineBarrier2KHR(cmd, &depInfo);
+    }
+
+    void LogFirstDispatchIfNeeded(
+        bool &loggedFirstDispatch,
+        qray::UserPrint *pUserPrint,
+        const qray::ResolutionState &resolutionState,
+        uint32_t displayWidth,
+        uint32_t displayHeight,
+        const qray::FidelityFX::FsrApplyParams &params)
+    {
+        if (loggedFirstDispatch)
+        {
+            return;
+        }
+
+        loggedFirstDispatch = true;
+
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+            "FSR: upscale dispatch %ux%u -> %ux%u (jitter %.3f, %.3f, reset=%d)",
+            resolutionState.renderWidth, resolutionState.renderHeight,
+            displayWidth, displayHeight,
+            (double)params.jitterOffset.data[0], (double)params.jitterOffset.data[1],
+            params.resetAccumulation ? 1 : 0);
+        OutputDebugStringA(buf);
+        if (pUserPrint)
+        {
+            pUserPrint->Print(buf);
+        }
     }
 }
 
@@ -350,14 +425,7 @@ void qray::FidelityFX::FSR::DestroyContext()
     s_contextForJitter = nullptr;
 }
 
-qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(
-    VkCommandBuffer cmd, uint32_t frameIndex,
-    const std::shared_ptr<Framebuffers>& framebuffers,
-    const RenderResolutionHelper& renderResolution,
-    QrFloat2D jitterOffset,
-    float timeDelta,
-    float nearPlane, float farPlane, float fovVerticalRad,
-    bool resetAccumulation)
+qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(const FsrApplyParams& params)
 {
     if (!m_context)
     {
@@ -370,31 +438,33 @@ qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(
         return FB_IMAGE_INDEX_FINAL;
     }
 
+    if (params.cmd == VK_NULL_HANDLE || params.pFramebuffers == nullptr || params.pRenderResolution == nullptr)
+    {
+        return FB_IMAGE_INDEX_FINAL;
+    }
+
     using FI = qray::FramebufferImageIndex;
 
-    FI rs[] =
-    {
-        FI::FB_IMAGE_INDEX_FINAL,
-        FI::FB_IMAGE_INDEX_DEPTH_NDC,
-        FI::FB_IMAGE_INDEX_MOTION_DLSS,
-        OUTPUT_IMAGE_INDEX
-    };
-    InsertBarriers(cmd, frameIndex, *framebuffers, rs, false);
+    const bool hasReactiveMask = IsValidReactiveMask(params.pReactiveMask);
+    const VkImage reactiveImage = hasReactiveMask ? params.pReactiveMask->image : VK_NULL_HANDLE;
+    bool barriersInserted = false;
+    InsertFsrBarriers(params.cmd, params.frameIndex, *params.pFramebuffers, reactiveImage, false);
+    barriersInserted = true;
 
-    const qray::ResolutionState& resolutionState = renderResolution.GetResolutionState();
+    const qray::ResolutionState& resolutionState = params.pRenderResolution->GetResolutionState();
 
     ffxDispatchDescUpscale info = {};
     info.header.type       = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
-    info.commandList       = cmd;
-    info.color             = ToFfxApiResource(FI::FB_IMAGE_INDEX_FINAL,       frameIndex, *framebuffers, resolutionState);
-    info.depth             = ToFfxApiResource(FI::FB_IMAGE_INDEX_DEPTH_NDC,   frameIndex, *framebuffers, resolutionState);
-    info.motionVectors     = ToFfxApiResource(FI::FB_IMAGE_INDEX_MOTION_DLSS, frameIndex, *framebuffers, resolutionState);
+    info.commandList       = params.cmd;
+    info.color             = ToFfxApiResource(FI::FB_IMAGE_INDEX_FINAL,       params.frameIndex, *params.pFramebuffers, resolutionState);
+    info.depth             = ToFfxApiResource(FI::FB_IMAGE_INDEX_DEPTH_NDC,   params.frameIndex, *params.pFramebuffers, resolutionState);
+    info.motionVectors     = ToFfxApiResource(FI::FB_IMAGE_INDEX_MOTION_DLSS, params.frameIndex, *params.pFramebuffers, resolutionState);
     info.exposure          = {};
-    info.reactive          = {};
+    info.reactive          = hasReactiveMask ? ToReactiveFfxResource(*params.pReactiveMask) : FfxApiResource{};
     info.transparencyAndComposition = {};
-    info.output            = ToFfxApiResource(OUTPUT_IMAGE_INDEX, frameIndex, *framebuffers, resolutionState);
-    info.jitterOffset.x    = -jitterOffset.data[0];
-    info.jitterOffset.y    = -jitterOffset.data[1];
+    info.output            = ToFfxApiResource(OUTPUT_IMAGE_INDEX, params.frameIndex, *params.pFramebuffers, resolutionState);
+    info.jitterOffset.x    = -params.jitterOffset.data[0];
+    info.jitterOffset.y    = -params.jitterOffset.data[1];
     info.motionVectorScale.x = static_cast<float>(resolutionState.renderWidth);
     info.motionVectorScale.y = static_cast<float>(resolutionState.renderHeight);
     info.renderSize.width  = resolutionState.renderWidth;
@@ -403,12 +473,12 @@ qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(
     info.upscaleSize.height = m_displayHeight;
     info.enableSharpening  = false;
     info.sharpness         = 0.0f;
-    info.frameTimeDelta    = timeDelta * 1000.0f;
+    info.frameTimeDelta    = params.timeDelta * 1000.0f;
     info.preExposure       = 1.0f;
-    info.reset             = resetAccumulation;
-    info.cameraNear        = nearPlane;
-    info.cameraFar         = farPlane;
-    info.cameraFovAngleVertical = fovVerticalRad;
+    info.reset             = params.resetAccumulation;
+    info.cameraNear        = params.nearPlane;
+    info.cameraFar         = params.farPlane;
+    info.cameraFovAngleVertical = params.fovVerticalRad;
     info.viewSpaceToMetersFactor = 1.0f;
     info.flags             = 0;
 
@@ -418,30 +488,41 @@ qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(
         char buf[128];
         snprintf(buf, sizeof(buf), "[FSR] ffxDispatch FAILED: r=%u\n", (unsigned)r);
         OutputDebugStringA(buf);
+        if (barriersInserted)
+        {
+            InsertFsrBarriers(params.cmd, params.frameIndex, *params.pFramebuffers, reactiveImage, true);
+        }
         return FB_IMAGE_INDEX_FINAL;
     }
 
-    InsertBarriers(cmd, frameIndex, *framebuffers, rs, true);
-
-    if (!m_loggedFirstDispatch)
-    {
-        m_loggedFirstDispatch = true;
-
-        char buf[256];
-        snprintf(buf, sizeof(buf),
-            "FSR: upscale dispatch %ux%u -> %ux%u (jitter %.3f, %.3f, reset=%d)",
-            resolutionState.renderWidth, resolutionState.renderHeight,
-            m_displayWidth, m_displayHeight,
-            (double)jitterOffset.data[0], (double)jitterOffset.data[1],
-            resetAccumulation ? 1 : 0);
-        OutputDebugStringA(buf);
-        if (m_pUserPrint)
-        {
-            m_pUserPrint->Print(buf);
-        }
-    }
+    InsertFsrBarriers(params.cmd, params.frameIndex, *params.pFramebuffers, reactiveImage, true);
+    LogFirstDispatchIfNeeded(
+        m_loggedFirstDispatch, m_pUserPrint, resolutionState, m_displayWidth, m_displayHeight, params);
 
     return OUTPUT_IMAGE_INDEX;
+}
+
+qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(
+    VkCommandBuffer cmd, uint32_t frameIndex,
+    const std::shared_ptr<Framebuffers>& framebuffers,
+    const RenderResolutionHelper& renderResolution,
+    QrFloat2D jitterOffset,
+    float timeDelta,
+    float nearPlane, float farPlane, float fovVerticalRad,
+    bool resetAccumulation)
+{
+    FsrApplyParams params;
+    params.cmd = cmd;
+    params.frameIndex = frameIndex;
+    params.pFramebuffers = framebuffers.get();
+    params.pRenderResolution = &renderResolution;
+    params.jitterOffset = jitterOffset;
+    params.timeDelta = timeDelta;
+    params.nearPlane = nearPlane;
+    params.farPlane = farPlane;
+    params.fovVerticalRad = fovVerticalRad;
+    params.resetAccumulation = resetAccumulation;
+    return Apply(params);
 }
 
 QrFloat2D qray::FidelityFX::FSR::GetJitter(const ResolutionState& resolutionState, uint32_t frameId)

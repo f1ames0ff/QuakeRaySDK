@@ -162,8 +162,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     int sunSlices = (int)volumeZ;
 
     float3 albedo = max(params.cloudColor.xyz, float3(0.0, 0.0, 0.0));
-    float3 sunDir = normalize(params.sunDirection.xyz);
-    float3 moonDir = length(params.moonDirection.xyz) > 1.0e-5
+    float3 sunDir = dot(params.sunDirection.xyz, params.sunDirection.xyz) > 1.0e-8
+        ? normalize(params.sunDirection.xyz)
+        : float3(0.0, 0.0, 1.0);
+    float3 moonDir = dot(params.moonDirection.xyz, params.moonDirection.xyz) > 1.0e-8
         ? normalize(params.moonDirection.xyz)
         : -sunDir;
 
@@ -205,7 +207,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : (legacySunColor.r + legacySunColor.g + legacySunColor.b > 0.0 ||
            legacySkyLight.r + legacySkyLight.g + legacySkyLight.b > 0.0);
 
-    if (dir.z > 0.0 && lit && opacity > 0.0 && params.cloudParams.w > 0.5 &&
+    const float horizonFade = smoothstep(1.5e-3, 0.035, dir.z);
+    const float effectiveOpacity = opacity * horizonFade;
+
+    if (dir.z > 1.5e-3 && lit && effectiveOpacity > 0.0 && params.cloudParams.w > 0.5 &&
         layer.coverage < 1.0 && layer.density > 0.0)
     {
         float tIn = layer.altitude / dir.z;
@@ -323,5 +328,5 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
     }
 
-    cloudCubemapOut[int3(ipos.xy, face)] = float4(inscatter * albedo * opacity, lerp(1.0, transmittance, opacity));
+    cloudCubemapOut[int3(ipos.xy, face)] = float4(inscatter * albedo * effectiveOpacity, lerp(1.0, transmittance, effectiveOpacity));
 }

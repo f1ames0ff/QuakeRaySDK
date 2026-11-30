@@ -503,6 +503,46 @@ bool DrawMaterialLightFocusAndConeRows(EditorMaterialParams &params, const Edito
     return edited;
 }
 
+bool DrawMaterialHeatHazeControls(EditorMaterialParams &params, const EditorMaterialParams &base)
+{
+    bool edited = false;
+
+    bool hhReset = false;
+    edited |= EditorGuiCheckbox(
+        "heat_haze", &params.heatHaze,
+        { params.heatHaze != base.heatHaze, true,
+          "Emit refractive rising heat haze distortion above surfaces with this material.", nullptr,
+          &hhReset });
+    edited |= ResetIfClicked(params.heatHaze, base.heatHaze, &hhReset);
+    if (!params.heatHaze)
+    {
+        return edited;
+    }
+
+    bool hhsReset = false;
+    edited |= EditorGuiSliderFloat(
+        "heat_haze_strength", &params.heatHazeStrength, 0.0f, 8.0f,
+        { !AlmostEq(params.heatHazeStrength, base.heatHazeStrength), true,
+          "Strength multiplier of the heat haze distortion.", "%.2f", &hhsReset });
+    edited |= ResetIfClicked(params.heatHazeStrength, base.heatHazeStrength, &hhsReset);
+
+    bool hhrReset = false;
+    const char *radFmt = params.heatHazeRadius <= 0.0f ? "auto" : "%.2f m";
+    edited |= EditorGuiSliderFloat(
+        "heat_haze_radius", &params.heatHazeRadius, 0.0f, 10.0f,
+        { !AlmostEq(params.heatHazeRadius, base.heatHazeRadius), true,
+          "Plume radius in meters (0 = auto from surface bounds).", radFmt, &hhrReset });
+    edited |= ResetIfClicked(params.heatHazeRadius, base.heatHazeRadius, &hhrReset);
+
+    bool hhhReset = false;
+    edited |= EditorGuiSliderFloat(
+        "heat_haze_height", &params.heatHazeHeight, 0.1f, 10.0f,
+        { !AlmostEq(params.heatHazeHeight, base.heatHazeHeight), true,
+          "Height of the rising heat plume in meters.", "%.2f m", &hhhReset });
+    edited |= ResetIfClicked(params.heatHazeHeight, base.heatHazeHeight, &hhhReset);
+    return edited;
+}
+
 bool DrawMaterialLightSection(EditorMaterialParams &params, const EditorMaterialParams &base,
                               float globalMinArea)
 {
@@ -516,54 +556,55 @@ bool DrawMaterialLightSection(EditorMaterialParams &params, const EditorMaterial
           "Treat surfaces using this material as RT area light sources.", nullptr, &isLightReset });
     edited |= ResetIfClicked(params.luma, base.luma, &isLightReset);
 
-    if (!params.luma)
+    if (params.luma)
     {
-        return edited;
+        bool stReset = false;
+        edited |= EditorGuiCheckbox(
+            "light_styles", &params.lightStyles,
+            { params.lightStyles != base.lightStyles, true, nullptr, nullptr, &stReset });
+        edited |= ResetIfClicked(params.lightStyles, base.lightStyles, &stReset);
+
+        bool lcReset = false;
+        const bool lcChanged = params.hasLightColor != base.hasLightColor ||
+                               !ColorEq(params.lightColor, base.lightColor);
+        if (EditorGuiColorHex("light_color", params.lightColor,
+                              { lcChanged, true, "Override emitted area-light tint.", nullptr,
+                                &lcReset }))
+        {
+            params.hasLightColor = true;
+            edited = true;
+        }
+        if (lcReset)
+        {
+            params.hasLightColor = base.hasLightColor;
+            std::copy_n(base.lightColor, 3, params.lightColor);
+            edited = true;
+        }
+
+        bool lbReset = false;
+        edited |= EditorGuiSliderFloat(
+            "light_brightness", &params.lightBrightness, 0.0f, 32.0f,
+            { !AlmostEq(params.lightBrightness, base.lightBrightness), true, nullptr, "%.2f",
+              &lbReset });
+        edited |= ResetIfClicked(params.lightBrightness, base.lightBrightness, &lbReset);
+
+        edited |= DrawMaterialLightMinAreaRow(params, base, globalMinArea);
+        edited |= DrawMaterialLightFocusAndConeRows(params, base);
+
+        bool lsReset = false;
+        edited |= EditorGuiCheckbox(
+            "light_shafts", &params.lightShafts,
+            { params.lightShafts != base.lightShafts, true,
+              "Enable volumetric light shafts from this material.", nullptr, &lsReset });
+        edited |= ResetIfClicked(params.lightShafts, base.lightShafts, &lsReset);
+
+        if (params.lightShafts)
+        {
+            edited |= DrawMaterialLightShaftSliders(params, base);
+        }
     }
 
-    bool stReset = false;
-    edited |= EditorGuiCheckbox(
-        "light_styles", &params.lightStyles,
-        { params.lightStyles != base.lightStyles, true, nullptr, nullptr, &stReset });
-    edited |= ResetIfClicked(params.lightStyles, base.lightStyles, &stReset);
-
-    bool lcReset = false;
-    const bool lcChanged =
-        params.hasLightColor != base.hasLightColor || !ColorEq(params.lightColor, base.lightColor);
-    if (EditorGuiColorHex("light_color", params.lightColor,
-                          { lcChanged, true, "Override emitted area-light tint.", nullptr, &lcReset }))
-    {
-        params.hasLightColor = true;
-        edited = true;
-    }
-    if (lcReset)
-    {
-        params.hasLightColor = base.hasLightColor;
-        std::copy_n(base.lightColor, 3, params.lightColor);
-        edited = true;
-    }
-
-    bool lbReset = false;
-    edited |= EditorGuiSliderFloat(
-        "light_brightness", &params.lightBrightness, 0.0f, 32.0f,
-        { !AlmostEq(params.lightBrightness, base.lightBrightness), true, nullptr, "%.2f", &lbReset });
-    edited |= ResetIfClicked(params.lightBrightness, base.lightBrightness, &lbReset);
-
-    edited |= DrawMaterialLightMinAreaRow(params, base, globalMinArea);
-    edited |= DrawMaterialLightFocusAndConeRows(params, base);
-
-    bool lsReset = false;
-    edited |= EditorGuiCheckbox(
-        "light_shafts", &params.lightShafts,
-        { params.lightShafts != base.lightShafts, true,
-          "Enable volumetric light shafts from this material.", nullptr, &lsReset });
-    edited |= ResetIfClicked(params.lightShafts, base.lightShafts, &lsReset);
-
-    if (params.lightShafts)
-    {
-        edited |= DrawMaterialLightShaftSliders(params, base);
-    }
-
+    edited |= DrawMaterialHeatHazeControls(params, base);
     return edited;
 }
 
@@ -1321,6 +1362,58 @@ void DrawSpotLightFields(EditorLight &light, const EditorLight *baseLight, bool 
     DrawSpotConeAnglesAndShafts(light, baseLight, isCustom);
 }
 
+struct LightFloatRowSpec
+{
+    const char *label = nullptr;
+    float *value = nullptr;
+    float baseValue = 0.0f;
+    bool hasBase = false;
+    float minValue = 0.0f;
+    float maxValue = 1.0f;
+    const char *fmt = "%.2f";
+    const char *tooltip = nullptr;
+};
+
+void DrawLightHeatHazeFloatRow(const LightFloatRowSpec &row)
+{
+    const bool diff = row.hasBase && !AlmostEq(*row.value, row.baseValue);
+    bool reset = false;
+    EditorGuiSliderFloat(row.label, row.value, row.minValue, row.maxValue,
+                         { diff, true, row.tooltip, row.fmt, row.hasBase ? &reset : nullptr });
+    if (row.hasBase)
+    {
+        ResetIfClicked(*row.value, row.baseValue, &reset);
+    }
+}
+
+void DrawLightHeatHazeControls(EditorLight &light, const EditorLight *baseLight)
+{
+    const bool hasBase = baseLight != nullptr;
+    const bool hhDiff = hasBase && light.heatHaze != baseLight->heatHaze;
+    bool hhReset = false;
+    EditorGuiCheckbox("heat_haze", &light.heatHaze,
+                      { hhDiff, true, "Emit refractive rising heat haze plume from this light.",
+                        nullptr, hasBase ? &hhReset : nullptr });
+    if (hasBase)
+    {
+        ResetIfClicked(light.heatHaze, baseLight->heatHaze, &hhReset);
+    }
+    if (!light.heatHaze)
+    {
+        return;
+    }
+
+    DrawLightHeatHazeFloatRow({ "heat_haze_strength", &light.heatHazeStrength,
+                                hasBase ? baseLight->heatHazeStrength : 1.0f, hasBase, 0.0f, 8.0f,
+                                "%.2f", "Strength multiplier of the heat haze distortion." });
+    DrawLightHeatHazeFloatRow({ "heat_haze_radius", &light.heatHazeRadius,
+                                hasBase ? baseLight->heatHazeRadius : 0.75f, hasBase, 0.05f, 10.0f,
+                                "%.2f m", "Radius of the heat haze plume in meters." });
+    DrawLightHeatHazeFloatRow({ "heat_haze_height", &light.heatHazeHeight,
+                                hasBase ? baseLight->heatHazeHeight : 1.5f, hasBase, 0.1f, 10.0f,
+                                "%.2f m", "Height of the rising heat haze plume in meters." });
+}
+
 void DrawSystemDtalSection(EditorRenderSettings &s, const EditorRenderSettings &b)
 {
     EditorGuiSectionHeader("System / DTAL", "Direct Triangular Area Light & geometry emission limits.");
@@ -1493,13 +1586,6 @@ void DrawSystemSurfaceAndPostControls(EditorRenderSettings &s, const EditorRende
                          { !AlmostEq(s.normalMapStrength, b.normalMapStrength), true,
                            "Global normal-map / bump strength multiplier.", "%.2f", &nmReset });
     ResetIfClicked(s.normalMapStrength, b.normalMapStrength, &nmReset);
-
-    bool fgReset = false;
-    EditorGuiSliderFloat("rt_filmgrain", &s.filmGrainIntensity, 0.0f, 1.0f,
-                         { !AlmostEq(s.filmGrainIntensity, b.filmGrainIntensity), true,
-                           "Post-process film grain intensity (set to 0 to remove grain in dark areas).",
-                           "%.2f", &fgReset });
-    ResetIfClicked(s.filmGrainIntensity, b.filmGrainIntensity, &fgReset);
 }
 
 void DrawSystemRenderSection(EditorRenderSettings &s, const EditorRenderSettings &b)
@@ -1530,7 +1616,7 @@ void DrawSystemRenderSection(EditorRenderSettings &s, const EditorRenderSettings
                    { s.upscaleFsr31 != b.upscaleFsr31, true, nullptr, nullptr, &fsrReset });
     ResetIfClicked(s.upscaleFsr31, b.upscaleFsr31, &fsrReset);
 
-    static constexpr const char *kSharpenItems[] = { "off", "CAS", "FSR RCAS" };
+    static constexpr const char *kSharpenItems[] = { "off", "naive", "AMD CAS" };
     bool shReset = false;
     EditorGuiCombo("rt_sharpen", &s.sharpenMode, kSharpenItems, 3,
                    { s.sharpenMode != b.sharpenMode, true, nullptr, nullptr, &shReset });
@@ -1630,6 +1716,164 @@ void DrawComboSettingRow(const char *label, int32_t *value, int32_t baseValue,
         *value = clamped;
     }
     ResetIfClicked(*value, baseValue, &reset);
+}
+
+void DrawClampedVec3SettingRow(const char *label, float vec[3], const float baseVec[3],
+                               float lo, float hi, const char *tip)
+{
+    bool reset = false;
+    if (EditorGuiVec3Input(label, vec, 0.01f,
+                           { !Vec3Eq(vec, baseVec), true, tip, nullptr, &reset }))
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            vec[axis] = std::clamp(vec[axis], lo, hi);
+        }
+    }
+    ResetVec3IfClicked(vec, baseVec, &reset);
+}
+
+void DrawPostBloomControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::TextDisabled("Bloom");
+    DrawBoolSettingRow("rt_bloom", &s.bloomEnabled, b.bloomEnabled,
+                       "Enable screen-space HDR bloom.");
+    if (!s.bloomEnabled)
+    {
+        return;
+    }
+    const FloatSettingRow rows[] = {
+        { "rt_bloom_intensity", &s.bloomIntensity, b.bloomIntensity, 0.0f, 0.4f, "%.3f",
+          "Screen-space HDR bloom intensity (0 disables bloom)." },
+        { "rt_bloom_threshold", &s.bloomThreshold, b.bloomThreshold, 0.0f, 20.0f, "%.2f", nullptr },
+        { "rt_bloom_knee", &s.bloomKnee, b.bloomKnee, 0.0f, 1.0f, "%.2f", nullptr },
+        { "rt_bloom_scatter", &s.bloomScatter, b.bloomScatter, 0.0f, 1.0f, "%.2f", nullptr },
+        { "rt_bloom_radius", &s.bloomRadius, b.bloomRadius, 0.005f, 0.15f, "%.3f", nullptr },
+        { "rt_bloom_emis_mult", &s.bloomEmissionMultiplier, b.bloomEmissionMultiplier, 0.0f, 200.0f,
+          "%.1f", nullptr },
+    };
+    DrawFloatSettingRows(rows, std::size(rows));
+    static constexpr const char *kBloomQuality[] = { "low", "medium", "high" };
+    DrawComboSettingRow("rt_bloom_quality", &s.bloomQuality, b.bloomQuality, kBloomQuality, 3,
+                        nullptr);
+}
+
+void DrawPostLensFlareControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::Separator();
+    DrawBoolSettingRow("Spherical Lens Flare", &s.lensFlareEnabled, b.lensFlareEnabled,
+                       "Peripheral lens-rim arcs, chromatic dispersion and anti-reflective glass ghosts.");
+    if (!s.lensFlareEnabled)
+    {
+        return;
+    }
+    const FloatSettingRow rowsA[] = {
+        { "flare intensity", &s.lensFlareIntensity, b.lensFlareIntensity, 0.0f, 2.0f, "%.3f", nullptr },
+        { "flare threshold", &s.lensFlareThreshold, b.lensFlareThreshold, 0.5f, 32.0f, "%.2f", nullptr },
+        { "flare knee", &s.lensFlareKnee, b.lensFlareKnee, 0.0f, 1.0f, "%.2f", nullptr },
+        { "center exclusion", &s.lensFlareCenterExclusion, b.lensFlareCenterExclusion, 0.0f, 0.9f, "%.2f",
+          "Screen-center deadzone keeping the crosshair completely clean." },
+        { "edge fade", &s.lensFlareEdgeFade, b.lensFlareEdgeFade, 0.1f, 1.5f, "%.2f", nullptr },
+    };
+    DrawFloatSettingRows(rowsA, std::size(rowsA));
+    DrawIntSettingRow("ghost count", &s.lensFlareGhostCount, b.lensFlareGhostCount, 0, 8, nullptr);
+    const FloatSettingRow rowsB[] = {
+        { "ghost dispersal", &s.lensFlareGhostDispersal, b.lensFlareGhostDispersal, 0.05f, 1.0f, "%.2f", nullptr },
+        { "Rim Arc Intensity", &s.lensFlareArcIntensity, b.lensFlareArcIntensity, 0.0f, 4.0f, "%.2f", nullptr },
+        { "Rim Arc Radius", &s.lensFlareArcRadius, b.lensFlareArcRadius, 0.2f, 1.2f, "%.2f", nullptr },
+        { "Rim Arc Width", &s.lensFlareArcWidth, b.lensFlareArcWidth, 0.01f, 0.5f, "%.2f", nullptr },
+        { "veiling glare", &s.lensFlareVeiling, b.lensFlareVeiling, 0.0f, 2.0f, "%.2f", nullptr },
+        { "flare chromatic", &s.lensFlareChromatic, b.lensFlareChromatic, 0.0f, 5.0f, "%.2f", nullptr },
+        { "Anamorphic Streak", &s.lensFlareAnamorphic, b.lensFlareAnamorphic, 0.0f, 2.0f, "%.2f", nullptr },
+    };
+    DrawFloatSettingRows(rowsB, std::size(rowsB));
+    static constexpr const char *kFlareQuality[] = { "quarter", "half" };
+    DrawComboSettingRow("flare quality", &s.lensFlareQuality, b.lensFlareQuality, kFlareQuality, 2,
+                        nullptr);
+}
+
+void DrawPostMotionBlurControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::Separator();
+    DrawBoolSettingRow("Per-Object Motion Blur", &s.motionBlurEnabled, b.motionBlurEnabled,
+                       "Depth-aware velocity blur isolated to moving objects.");
+    if (!s.motionBlurEnabled)
+    {
+        return;
+    }
+    const FloatSettingRow rows[] = {
+        { "blur intensity", &s.motionBlurIntensity, b.motionBlurIntensity, 0.0f, 2.0f, "%.2f", nullptr },
+        { "camera motion scale", &s.motionBlurCameraScale, b.motionBlurCameraScale, 0.0f, 1.0f, "%.2f",
+          "Blend of camera turn blur on top of per-object motion (0 = per-object only)." },
+        { "max blur radius", &s.motionBlurMaxRadius, b.motionBlurMaxRadius, 1.0f, 64.0f, "%.1f px",
+          nullptr },
+    };
+    DrawFloatSettingRows(rows, std::size(rows));
+    DrawIntSettingRow("blur samples", &s.motionBlurSamples, b.motionBlurSamples, 4, 16, nullptr);
+    DrawBoolSettingRow("blur first-person weapon", &s.motionBlurWeapon, b.motionBlurWeapon, nullptr);
+}
+
+void DrawPostWaterDropsControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::Separator();
+    DrawBoolSettingRow("Water Droplets", &s.waterDropsEnabled, b.waterDropsEnabled,
+                       "Procedural trickling screen water droplets when surfacing from liquid.");
+    if (!s.waterDropsEnabled)
+    {
+        return;
+    }
+    const FloatSettingRow rows[] = {
+        { "droplet intensity", &s.waterDropsIntensity, b.waterDropsIntensity, 0.0f, 2.0f, "%.2f", nullptr },
+        { "drying duration", &s.waterDropsDuration, b.waterDropsDuration, 1.0f, 12.0f, "%.1f s", nullptr },
+        { "droplet density", &s.waterDropsDensity, b.waterDropsDensity, 0.25f, 2.0f, "%.2f", nullptr },
+    };
+    DrawFloatSettingRows(rows, std::size(rows));
+}
+
+void DrawPostColorGradingControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::Separator();
+    DrawBoolSettingRow("Color Grading", &s.colorGradingEnabled, b.colorGradingEnabled,
+                       "Filmic white balance, log contrast, vibrance and lift/gamma/gain.");
+    if (!s.colorGradingEnabled)
+    {
+        return;
+    }
+    const FloatSettingRow rows[] = {
+        { "temperature", &s.gradeTemperature, b.gradeTemperature, -1.0f, 1.0f, "%.2f", nullptr },
+        { "tint", &s.gradeTint, b.gradeTint, -1.0f, 1.0f, "%.2f", nullptr },
+        { "contrast", &s.gradeContrast, b.gradeContrast, 0.0f, 3.0f, "%.2f", nullptr },
+        { "contrast pivot", &s.gradeContrastPivot, b.gradeContrastPivot, 0.01f, 1.0f, "%.2f", nullptr },
+        { "saturation", &s.gradeSaturation, b.gradeSaturation, 0.0f, 3.0f, "%.2f", nullptr },
+        { "vibrance", &s.gradeVibrance, b.gradeVibrance, -1.0f, 2.0f, "%.2f", nullptr },
+    };
+    DrawFloatSettingRows(rows, std::size(rows));
+    DrawClampedVec3SettingRow("lift", s.gradeLift, b.gradeLift, -1.0f, 1.0f, nullptr);
+    DrawClampedVec3SettingRow("gamma", s.gradeGamma, b.gradeGamma, 0.1f, 4.0f, nullptr);
+    DrawClampedVec3SettingRow("gain", s.gradeGain, b.gradeGain, 0.0f, 4.0f, nullptr);
+}
+
+void DrawPostFinishingControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::Separator();
+    ImGui::TextDisabled("Finishing & Optics");
+    const FloatSettingRow rows[] = {
+        { "chromatic aberration", &s.chromaticAberration, b.chromaticAberration, 0.0f, 4.0f, "%.2f",
+          "Optical lateral chromatic aberration at screen edges." },
+        { "rt_local_exposure", &s.localExposure, b.localExposure, 0.0f, 1.0f, "%.2f",
+          "Edge-preserving bilateral local exposure boost." },
+        { "rt_vignette", &s.vignetteIntensity, b.vignetteIntensity, 0.0f, 1.0f, "%.2f", nullptr },
+        { "rt_vignette_start", &s.vignetteStart, b.vignetteStart, 0.0f, 0.99f, "%.2f", nullptr },
+        { "rt_vignette_end", &s.vignetteEnd, b.vignetteEnd, 0.01f, 2.0f, "%.2f", nullptr },
+        { "rt_vignette_roundness", &s.vignetteRoundness, b.vignetteRoundness, 0.0f, 1.0f, "%.2f",
+          nullptr },
+        { "rt_filmgrain", &s.filmGrainIntensity, b.filmGrainIntensity, 0.0f, 1.0f, "%.2f",
+          "Photographic perceptual film grain intensity." },
+        { "rt_filmgrain_size", &s.filmGrainSize, b.filmGrainSize, 0.25f, 8.0f, "%.2f", nullptr },
+        { "rt_sharpen_strength", &s.sharpenStrength, b.sharpenStrength, 0.0f, 1.0f, "%.2f",
+          "Perceptual CAS sharpening strength." },
+    };
+    DrawFloatSettingRows(rows, std::size(rows));
 }
 
 void DrawGlobalLightingSection(EditorRenderSettings &s, const EditorRenderSettings &b)
@@ -1912,6 +2156,7 @@ void EditorApp::ApplyBaselineCapture()
     m_baselineSun = m_sun;
     m_baselineCustomLights = m_customLights;
     m_baselineMapLights = m_scene.lights;
+    m_baselineEffects = m_levelEffects;
     m_baselineEmitterOverrides = m_emitterLightOverrides;
 }
 
@@ -1954,6 +2199,16 @@ void EditorApp::InitEditorSessionMode()
             m_editorMode = EditorMode::Material;
             m_materialTab = 2;
         }
+        else if (EqualsIgnoreCase(m_initialTab, "Effects") || EqualsIgnoreCase(m_initialTab, "Volumes"))
+        {
+            m_editorMode = EditorMode::Effects;
+            m_effectsTab = 0;
+        }
+        else if (EqualsIgnoreCase(m_initialTab, "EffectsGlobal"))
+        {
+            m_editorMode = EditorMode::Effects;
+            m_effectsTab = 1;
+        }
         else if (EqualsIgnoreCase(m_initialTab, "System") || EqualsIgnoreCase(m_initialTab, "Render"))
         {
             m_editorMode = EditorMode::Material;
@@ -1979,6 +2234,8 @@ void EditorApp::StartEditorMode(EditorMode mode)
     m_customPlacing = false;
     m_customCloning = -1;
     m_placingSun = false;
+    m_effectPlacing = false;
+    FinishEffectGizmoDrag(false);
     if (m_sceneLoaded && m_materialsChanged)
     {
         m_materialsChanged = false;
@@ -1999,6 +2256,8 @@ void EditorApp::BackToChooser()
     m_customPlacing = false;
     m_customCloning = -1;
     m_placingSun = false;
+    m_effectPlacing = false;
+    FinishEffectGizmoDrag(false);
     m_choosingMode = true;
     SetCursorMode(true);
 }
@@ -2024,7 +2283,7 @@ bool EditorApp::CancelActivePlacementOrDialog()
         RequestEditorExit();
         return true;
     }
-    if (m_placingSun || m_customPlacing || m_customCloning >= 0)
+    if (m_placingSun || m_customPlacing || m_customCloning >= 0 || m_effectPlacing)
     {
         if (m_placingSun)
         {
@@ -2033,6 +2292,7 @@ bool EditorApp::CancelActivePlacementOrDialog()
         m_placingSun = false;
         m_customPlacing = false;
         m_customCloning = -1;
+        m_effectPlacing = false;
         SetCursorMode(true);
         return true;
     }
@@ -2051,10 +2311,11 @@ bool EditorApp::HandleEditorModeKeyDown(int key)
     {
         return true;
     }
-    if (m_gizmoDragging || m_grabDragging)
+    if (m_gizmoDragging || m_grabDragging || m_effectGizmoDragging)
     {
         FinishGizmoDrag(false);
         FinishLightGrab(false);
+        FinishEffectGizmoDrag(false);
     }
     else if (!m_textureBrowserMaterial.empty())
     {
@@ -2717,6 +2978,13 @@ void EditorApp::DrawModeMenu()
         StartEditorMode(EditorMode::Light);
     }
 
+    if (ImGui::MenuItem("Effects Editor", nullptr,
+                        m_sceneLoaded && !m_choosingMode && m_editorMode == EditorMode::Effects,
+                        m_sceneLoaded))
+    {
+        StartEditorMode(EditorMode::Effects);
+    }
+
     if (ImGui::MenuItem("Mode Chooser...", nullptr, m_sceneLoaded && m_choosingMode, m_sceneLoaded))
     {
         BackToChooser();
@@ -3203,9 +3471,13 @@ void EditorApp::DrawEditorOverlay(float deltaSeconds)
         {
             DrawMaterialEditorPanel();
         }
-        else
+        else if (m_editorMode == EditorMode::Light)
         {
             DrawLightEditorPanel();
+        }
+        else
+        {
+            DrawEffectsEditorPanel();
         }
     }
     else
@@ -3220,15 +3492,18 @@ void EditorApp::DrawEditorOverlay(float deltaSeconds)
 void EditorApp::DrawModeChooser()
 {
     EditorGuiBackdrop(float(m_clientWidth), float(m_clientHeight), 0.52f);
-    static constexpr const char *kButtons[] = { "Material Editor", "Light Editor", "Exit" };
+    static constexpr const char *kButtons[] = {
+        "Material Editor", "Light Editor", "Effects Editor", "Exit",
+    };
     static constexpr const char *kDescs[] = {
         "Edit texture overrides, PBR parameters, is_light emission and DTAL system cvars.",
         "Inspect entity lights, place custom spotlights/lights and adjust sky & sun.",
+        "Author 3D heat haze boxes (lava pools), plumes, and screen post-processing effects.",
         "Quit QuakeRay Editor (prompts if there are unsaved session changes).",
     };
     const int32_t choice = EditorGuiDialogVertical(
         "##ModeChooser", "QuakeRay Editor", "Choose the editor to run on this level (Esc closes).",
-        kButtons, kDescs, 3);
+        kButtons, kDescs, 4);
     if (choice == 0)
     {
         StartEditorMode(EditorMode::Material);
@@ -3238,6 +3513,10 @@ void EditorApp::DrawModeChooser()
         StartEditorMode(EditorMode::Light);
     }
     else if (choice == 2)
+    {
+        StartEditorMode(EditorMode::Effects);
+    }
+    else if (choice == 3)
     {
         RequestEditorExit();
     }
@@ -4874,10 +5153,52 @@ void EditorApp::DrawMaterialEditorEntitiesTab()
     }
 }
 
+void EditorApp::DrawPostProcessingSection()
+{
+    EditorGuiSectionHeader(
+        "Post-Processing",
+        "HDR bloom, spherical lens flare, screen distortion, motion blur, color grading and finishing.");
+    DrawPostBloomControls(m_settings, m_baselineSettings);
+    DrawPostLensFlareControls(m_settings, m_baselineSettings);
+
+    ImGui::Separator();
+    DrawBoolSettingRow("Distortion", &m_settings.distortionEnabled, m_baselineSettings.distortionEnabled,
+                       "3D heat haze plumes, shockwaves, vortices and underwater waves.");
+    if (m_settings.distortionEnabled)
+    {
+        const FloatSettingRow distRows[] = {
+            { "heat haze scale", &m_settings.heatHazeScale, m_baselineSettings.heatHazeScale, 0.0f, 4.0f, "%.2f", nullptr },
+            { "shockwave scale", &m_settings.shockwaveScale, m_baselineSettings.shockwaveScale, 0.0f, 4.0f, "%.2f", nullptr },
+            { "vortex scale", &m_settings.vortexScale, m_baselineSettings.vortexScale, 0.0f, 4.0f, "%.2f", nullptr },
+            { "distortion chromatic", &m_settings.distortionChromatic, m_baselineSettings.distortionChromatic, 0.0f, 4.0f, "%.2f", nullptr },
+            { "distortion max offset", &m_settings.distortionMaxOffset, m_baselineSettings.distortionMaxOffset, 0.0f, 64.0f, "%.1f px", nullptr },
+        };
+        DrawFloatSettingRows(distRows, std::size(distRows));
+    }
+    if (ImGui::Button("Trigger Test Shockwave"))
+    {
+        TriggerTestShockwave();
+    }
+    EditorGuiCheckbox("Preview Heat Haze", &m_previewHeatHaze,
+                      { m_previewHeatHaze, true,
+                        "Place a preview heat haze emitter 3m in front of the camera.", nullptr,
+                        nullptr });
+
+    DrawPostMotionBlurControls(m_settings, m_baselineSettings);
+    DrawPostWaterDropsControls(m_settings, m_baselineSettings);
+    if (m_settings.waterDropsEnabled && ImGui::Button("Test Water Droplets"))
+    {
+        TriggerTestWaterDrops();
+    }
+    DrawPostColorGradingControls(m_settings, m_baselineSettings);
+    DrawPostFinishingControls(m_settings, m_baselineSettings);
+}
+
 void EditorApp::DrawSystemTab()
 {
     DrawSystemDtalSection(m_settings, m_baselineSettings);
     DrawSystemRenderSection(m_settings, m_baselineSettings);
+    DrawPostProcessingSection();
 }
 
 void EditorApp::ResetSystemTab()
@@ -5021,6 +5342,7 @@ void DrawEntityLightFields(EditorLight &light, const EditorLight *base, float ca
         ResolveLightClusterFromEffectivePos(scene, light);
     }
     DrawSpotLightFields(light, base, false, camYaw, camPitch);
+    DrawLightHeatHazeControls(light, base);
 
     bool frReset = false;
     EditorGuiCheckbox("force_rasterize", &light.forceRasterize,
@@ -6141,6 +6463,7 @@ void EditorApp::DrawLightEditorCustomTab()
         light.cluster = ResolveEditorLightCluster(m_scene, light.position);
     }
     DrawSpotLightFields(light, base, true, m_cameraYaw, m_cameraPitch);
+    DrawLightHeatHazeControls(light, base);
 }
 
 void EditorApp::DrawLightEditorGlobalTab()

@@ -52,6 +52,7 @@ struct EditorLevelApplyResult
     bool hasSky = false;
     bool hasFog = false;
     bool hasLights = false;
+    bool hasEffects = false;
     bool replacedStandardLights = false;
     EditorLevelDocument::ReadResult read;
 };
@@ -77,6 +78,8 @@ public:
     EditorSunState sun;
     double celestialClockSeconds = 0.0;
     std::vector<EditorLight> customLights;
+    std::vector<EditorLevelEffect> levelEffects;
+    bool hasSavedEffects = false;
     std::vector<EditorEmissiveLight> emissiveLights;
     std::vector<EditorGeneratedLightBase> generatedLightBases;
     std::vector<EditorEmitterLightOverride> emitterLightOverrides;
@@ -162,6 +165,8 @@ public:
     QrResult UploadClusterLightSources(QrInstance instance,
                                        const EditorClusterLightUploadExtras *extras = nullptr,
                                        const EditorRuntimeLogFn &log = {}) const;
+    QrResult UploadDistortions(QrInstance instance,
+                               const std::vector<QrDistortionPrimitive> *extraPrimitives = nullptr) const;
 
     void PopulateDrawFrame(QrInstance instance, const float viewerPos[3], uint32_t clientWidth,
                            uint32_t clientHeight, EditorFrameParams &outFrameParams,
