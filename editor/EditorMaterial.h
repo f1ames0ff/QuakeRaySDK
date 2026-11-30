@@ -159,10 +159,9 @@ inline constexpr size_t kEditorSssBlockMax = 10;
 // The subset of the game's rt_material_t the editor expresses. The keys whose only consumer is
 // a packed material texture -- the extra images, bump_scale, transparency, luma_blend -- are
 // baked into the albedo / normal / roughness-metallic-emission set by EditorMaterialBakes, the
-// way the game's texture manager synthesizes a material texture at load. force_rasterize has no
-// slot in the SDK upload at all: its consumers are alias models and sprites, not the surfaces
-// this editor uploads, so it is carried as data and changes nothing; the light_* group is
-// carried the same way, because that is what "Regenerate from map" writes.
+// way the game's texture manager synthesizes a material texture at load. force_rasterize routes
+// alias model geometry through the rasterized overlay path in EditorSceneRuntime instead of
+// ray-tracing it (matching the game's model/sprite behavior); the light_* group feeds DTAL.
 struct EditorMaterialParams
 {
     // The game's texture_base: the image the surface shows instead of its own. An embedder that
@@ -231,9 +230,9 @@ struct EditorMaterialParams
     // Model
     bool exactNormals = false;
 
-    // Model, force_rasterize: the game lets a model or sprite material skip its rasterized
-    // emitter. Those are paths this editor does not upload, and QrGeometryUploadInfo has no such
-    // flag, so the value is carried through the session and reaches nothing.
+    // Model, force_rasterize: routes alias/sprite model geometry through the rasterized overlay
+    // path in EditorSceneRuntime rather than the ray-traced static BLAS so attached lights do
+    // not cast self-shadows from it.
     bool forceRasterize = false;
 
     // Luma. defaultEmission is clamped to [0, 1] by the renderer. The game's material default is
@@ -468,8 +467,6 @@ private:
         bool mirror = false;
         bool neutralMirrorAlbedo = false;
         bool enabled = true;
-        bool uniformLightGlow = false;
-        float lightColor[3] = { 1.0f, 1.0f, 1.0f };
         bool sssEnabled = false;
         // The colour blocks, serialized: two materials that differ in any block's colour,
         // threshold, feather, factor, blend or polygon are different bakes.

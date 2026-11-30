@@ -271,7 +271,260 @@ bool HexToColor(const char *text, float outRgb[3])
     return true;
 }
 
+float KelvinColorDistSq(float kelvin, const float targetRgb[3])
+{
+    float curve[3] = {};
+    EditorKelvinToRgb(kelvin, curve);
+    const float dr = curve[0] - targetRgb[0];
+    const float dg = curve[1] - targetRgb[1];
+    const float db = curve[2] - targetRgb[2];
+    return dr * dr + dg * dg + db * db;
+}
+
+EditorLightColorMode ResolveLightColorMode(ImGuiID modeKey, const float rgb[3], bool mixed,
+                                           EditorLightColorMode *callerMode)
+{
+    if (callerMode != nullptr)
+    {
+        return *callerMode;
+    }
+    ImGuiStorage *storage = ImGui::GetStateStorage();
+    const int stored = storage->GetInt(modeKey, -1);
+    if (stored == int(EditorLightColorMode::Kelvin) || stored == int(EditorLightColorMode::Rgb))
+    {
+        return static_cast<EditorLightColorMode>(stored);
+    }
+    const EditorLightColorMode initial =
+        (mixed || rgb == nullptr || EditorIsNearKelvinColor(rgb)) ? EditorLightColorMode::Kelvin
+                                                                   : EditorLightColorMode::Rgb;
+    storage->SetInt(modeKey, int(initial));
+    return initial;
+}
+
+ImU32 KelvinStopColorU32(float kelvin, uint8_t alpha)
+{
+    float rgb[3] = {};
+    EditorKelvinToRgb(kelvin, rgb);
+    const auto toByte = [](float v) {
+        return uint8_t(std::clamp(std::lround(v * 255.0f), 0l, 255l));
+    };
+    return IM_COL32(toByte(rgb[0]), toByte(rgb[1]), toByte(rgb[2]), alpha);
+}
+
+void DrawKelvinSpectrumBar(ImDrawList *drawList, ImVec2 rMin, ImVec2 rMax, bool enabled)
+{
+    if (drawList == nullptr || rMax.x <= rMin.x + 4.0f || rMax.y <= rMin.y + Scaled(3.0f))
+    {
+        return;
+    }
+
+    static constexpr float kStops[] = {
+        1000.0f, 2000.0f, 3500.0f, 6500.0f, 9000.0f, 12000.0f,
+    };
+    const float xStart = rMin.x + 2.0f;
+    const float xSpan = (rMax.x - 2.0f) - xStart;
+    const float y0 = rMax.y - Scaled(3.0f);
+    const float y1 = rMax.y - 1.0f;
+    const float kSpan = kEditorLightKelvinMax - kEditorLightKelvinMin;
+    const uint8_t alpha = enabled ? 210u : 110u;
+
+    for (size_t i = 0; i + 1 < std::size(kStops); ++i)
+    {
+        const float f0 = (kStops[i] - kEditorLightKelvinMin) / kSpan;
+        const float f1 = (kStops[i + 1] - kEditorLightKelvinMin) / kSpan;
+        const float sx0 = xStart + f0 * xSpan;
+        const float sx1 = xStart + f1 * xSpan;
+        const ImU32 colL = KelvinStopColorU32(kStops[i], alpha);
+        const ImU32 colR = KelvinStopColorU32(kStops[i + 1], alpha);
+        drawList->AddRectFilledMultiColor(ImVec2(sx0, y0), ImVec2(sx1, y1), colL, colR, colR, colL);
+    }
+}
+
+void DrawKelvinSwatchPreview(const float rgb[3], float swatchSize, bool mixed)
+{
+    const ImVec4 swatchCol =
+        mixed ? ImVec4(0.24f, 0.26f, 0.30f, 1.0f) : ImVec4(rgb[0], rgb[1], rgb[2], 1.0f);
+    ImGui::ColorButton("##kswatch", swatchCol,
+                       ImGuiColorEditFlags_NoPicker | ImGuiColorEditFlags_NoDragDrop |
+                           ImGuiColorEditFlags_Float,
+                       ImVec2(swatchSize, swatchSize));
+    if (mixed)
+    {
+        const ImVec2 rMin = ImGui::GetItemRectMin();
+        const ImVec2 rMax = ImGui::GetItemRectMax();
+        const ImVec2 qSz = ImGui::CalcTextSize("?");
+        ImGui::GetWindowDrawList()->AddText(
+            ImVec2(std::round(0.5f * (rMin.x + rMax.x - qSz.x)),
+                   std::round(0.5f * (rMin.y + rMax.y - qSz.y))),
+            ColorImU32(170, 178, 190, 255), "?");
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled))
+    {
+        if (mixed)
+        {
+            ImGui::SetTooltip("Mixed colors");
+        }
+        else
+        {
+            char hex[8] = {};
+            ColorToHex(rgb, hex);
+            ImGui::SetTooltip("%.0f K (#%s)", double(EditorRgbToKelvin(rgb)), hex);
+        }
+    }
+}
+
+bool DrawKelvinLightControls(float rgb[3], float controlWidth, const EditorGuiRowOpts &opts)
+{
+    const float swatchSize = ImGui::GetFrameHeight();
+    DrawKelvinSwatchPreview(rgb, swatchSize, opts.mixed);
+
+    ImGui::SameLine();
+    const float sliderW =
+        std::max(Scaled(48.0f), controlWidth - swatchSize - ImGui::GetStyle().ItemSpacing.x);
+    ImGui::SetNextItemWidth(sliderW);
+
+    float editVal = opts.mixed ? (kEditorLightKelvinMin - 110.0f) : EditorRgbToKelvin(rgb);
+    if (opts.mixed)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, ColorU8(148, 156, 168));
+        ImGui::PushStyleColor(ImGuiCol_SliderGrab, ColorU8(96, 104, 116, 180));
+        ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ColorU8(120, 130, 145, 220));
+    }
+    const bool edited = ImGui::SliderFloat("##kelvin", &editVal, kEditorLightKelvinMin,
+                                           kEditorLightKelvinMax, opts.mixed ? "?" : "%.0f K",
+                                           ImGuiSliderFlags_AlwaysClamp);
+    if (opts.mixed)
+    {
+        ImGui::PopStyleColor(3);
+    }
+    DrawKelvinSpectrumBar(ImGui::GetWindowDrawList(), ImGui::GetItemRectMin(),
+                          ImGui::GetItemRectMax(), opts.enabled);
+    if (edited)
+    {
+        EditorKelvinToRgb(editVal, rgb);
+    }
+    ReportItemRect(opts);
+    ShowTooltip(opts.tooltip);
+    return edited;
+}
+
+bool DrawLightColorModeButton(EditorLightColorMode mode, float toggleX, float toggleW)
+{
+    ImGui::SameLine(toggleX);
+    const char *btnLabel = mode == EditorLightColorMode::Kelvin ? "K##clrmode" : "RGB##clrmode";
+    const bool clicked = ImGui::Button(btnLabel, ImVec2(toggleW, 0.0f));
+    const char *tip = mode == EditorLightColorMode::Kelvin
+                          ? "Color mode: Kelvin temperature (click to switch to RGB)"
+                          : "Color mode: RGB (click to switch to Kelvin)";
+    ShowTooltip(tip, true);
+    return clicked;
+}
+
 } // namespace
+
+void EditorKelvinToRgb(float kelvin, float outRgb[3])
+{
+    if (outRgb == nullptr)
+    {
+        return;
+    }
+
+    const float clamped = std::clamp(kelvin, 1000.0f, 40000.0f);
+    const double t = double(clamped) / 100.0;
+    constexpr double kPivot = 65.0;
+    const double gLoPivot = 99.4708025861 * std::log(kPivot) - 161.1195681661;
+    const double bLoPivot = 138.5177312231 * std::log(kPivot - 10.0) - 305.0447927307;
+    const double rHiPivot = 329.698727446 * std::pow(kPivot - 60.0, -0.1332047592);
+    const double gHiPivot = 288.1221695283 * std::pow(kPivot - 60.0, -0.0755148492);
+
+    double r = 1.0;
+    double g = 1.0;
+    double b = 1.0;
+    if (t <= kPivot)
+    {
+        r = 1.0;
+        g = (99.4708025861 * std::log(t) - 161.1195681661) / gLoPivot;
+        b = (t <= 19.0) ? 0.0
+                        : ((138.5177312231 * std::log(t - 10.0) - 305.0447927307) / bLoPivot);
+    }
+    else
+    {
+        r = (329.698727446 * std::pow(t - 60.0, -0.1332047592)) / rHiPivot;
+        g = (288.1221695283 * std::pow(t - 60.0, -0.0755148492)) / gHiPivot;
+        b = 1.0;
+    }
+
+    outRgb[0] = std::clamp(float(r), 0.0f, 1.0f);
+    outRgb[1] = std::clamp(float(g), 0.0f, 1.0f);
+    outRgb[2] = std::clamp(float(b), 0.0f, 1.0f);
+}
+
+float EditorRgbToKelvin(const float rgb[3])
+{
+    if (rgb == nullptr)
+    {
+        return kEditorLightKelvinDefault;
+    }
+
+    const float maxC = std::max({ rgb[0], rgb[1], rgb[2] });
+    if (!(maxC > 1.0e-6f))
+    {
+        return kEditorLightKelvinDefault;
+    }
+
+    const float nr[3] = {
+        std::clamp(rgb[0] / maxC, 0.0f, 1.0f),
+        std::clamp(rgb[1] / maxC, 0.0f, 1.0f),
+        std::clamp(rgb[2] / maxC, 0.0f, 1.0f),
+    };
+
+    float bestK = kEditorLightKelvinDefault;
+    float bestD = (std::numeric_limits<float>::max)();
+    for (int i = 0; i <= 44; ++i)
+    {
+        const float k = kEditorLightKelvinMin + float(i) * 250.0f;
+        const float d = KelvinColorDistSq(k, nr);
+        if (d < bestD)
+        {
+            bestD = d;
+            bestK = k;
+        }
+    }
+
+    float lo = std::max(kEditorLightKelvinMin, bestK - 250.0f);
+    float hi = std::min(kEditorLightKelvinMax, bestK + 250.0f);
+    constexpr float kPhi = 0.61803398875f;
+    for (int iter = 0; iter < 28; ++iter)
+    {
+        const float span = hi - lo;
+        const float x1 = hi - kPhi * span;
+        const float x2 = lo + kPhi * span;
+        if (KelvinColorDistSq(x1, nr) < KelvinColorDistSq(x2, nr))
+        {
+            hi = x2;
+        }
+        else
+        {
+            lo = x1;
+        }
+    }
+    return 0.5f * (lo + hi);
+}
+
+bool EditorIsNearKelvinColor(const float rgb[3])
+{
+    if (rgb == nullptr)
+    {
+        return false;
+    }
+    const float k = EditorRgbToKelvin(rgb);
+    float curve[3] = {};
+    EditorKelvinToRgb(k, curve);
+    const float dr = rgb[0] - curve[0];
+    const float dg = rgb[1] - curve[1];
+    const float db = rgb[2] - curve[2];
+    return (dr * dr + dg * dg + db * db) <= (0.08f * 0.08f);
+}
 
 void EditorGuiApplyStyle(float displayWidth, float displayHeight)
 {
@@ -1009,6 +1262,53 @@ bool EditorGuiColorHex(const char *label, float rgb[3], const EditorGuiRowOpts &
     const TwoColumnRowLayout layout = BeginTwoColumnRow(label, opts, 0.0f);
     const bool edited = EditorGuiColorRow("##clrrow", rgb, opts);
     EndTwoColumnRow("##rst_clr", opts, layout);
+    ImGui::PopID();
+    return edited;
+}
+
+bool EditorGuiLightColor(const char *label, float rgb[3], EditorLightColorMode *mode,
+                         const EditorGuiRowOpts &opts)
+{
+    ImGui::PushID(label);
+    const float spacingX = ImGui::GetStyle().ItemSpacing.x;
+    const float toggleW = EditorGuiFitButtonWidth("RGB", 40.0f);
+    const TwoColumnRowLayout layout = BeginTwoColumnRow(label, opts, toggleW + spacingX);
+    const ImGuiID modeKey = ImGui::GetID("##clrmode_state");
+    const EditorLightColorMode activeMode = ResolveLightColorMode(modeKey, rgb, opts.mixed, mode);
+
+    ImGui::BeginDisabled(!opts.enabled);
+    bool edited = false;
+    if (activeMode == EditorLightColorMode::Kelvin)
+    {
+        edited = DrawKelvinLightControls(rgb, layout.controlWidth, opts);
+    }
+    else
+    {
+        edited = EditorGuiColorRow("##clrrow", rgb, opts);
+        ReportItemRect(opts);
+        ShowTooltip(opts.tooltip);
+    }
+
+    if (DrawLightColorModeButton(activeMode, layout.resetX - spacingX - toggleW, toggleW))
+    {
+        const EditorLightColorMode nextMode = (activeMode == EditorLightColorMode::Kelvin)
+                                                  ? EditorLightColorMode::Rgb
+                                                  : EditorLightColorMode::Kelvin;
+        if (mode != nullptr)
+        {
+            *mode = nextMode;
+        }
+        else
+        {
+            ImGui::GetStateStorage()->SetInt(modeKey, int(nextMode));
+        }
+    }
+    ImGui::EndDisabled();
+
+    EditorGuiRowOpts endOpts = opts;
+    endOpts.tooltip = nullptr;
+    endOpts.logRect = nullptr;
+    EndTwoColumnRow("##rst_lclr", endOpts, layout);
     ImGui::PopID();
     return edited;
 }
