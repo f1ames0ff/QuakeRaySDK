@@ -567,6 +567,11 @@ QrResult qrSetFogVolumes(QrInstance qrInstance, uint32_t count, const QrFogVolum
     return Call(qrInstance, &VulkanDevice::SetFogVolumes, count, pVolumes);
 }
 
+QrResult qrUploadDistortions(QrInstance qrInstance, uint32_t count, const QrDistortionPrimitive *pPrimitives)
+{
+    return Call(qrInstance, &VulkanDevice::UploadDistortions, count, pPrimitives);
+}
+
 QrBool32 qrIsRenderUpscaleTechniqueAvailable(QrInstance qrInstance, QrRenderUpscaleTechnique technique)
 {
     return Call(qrInstance, &VulkanDevice::IsRenderUpscaleTechniqueAvailable, technique);

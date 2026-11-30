@@ -27,7 +27,9 @@
 
 float postEffectsExtractExposure()
 {
-    return clamp(0.18 / max(tonemapping[0].avgLuminance, 1e-4), 1e-4, 1e4);
+    const float rawLum = tonemapping[0].avgLuminance;
+    const float safeLum = (isnan(rawLum) || isinf(rawLum)) ? 0.18 : clamp(rawLum, 0.08, 0.30);
+    return 0.18 / safeLum;
 }
 
 float3 postEffectsSanitize(float3 color)
@@ -55,6 +57,20 @@ float3 postEffectsExtract(float3 color, float threshold, float knee)
     return color * weight;
 }
 
+float3 bloomPrefilterExtract(float3 color, float threshold, float knee)
+{
+    const float exposure = postEffectsExtractExposure();
+    const float3 c = postEffectsSanitize(color) * exposure;
+    const float lum = knee > 0.0
+        ? lerp(getLuminance(c), colorPeak(c), 0.25)
+        : getLuminance(c);
+    const float weight = postEffectsSoftKneeWeight(lum, threshold, knee);
+    float3 extracted = c * weight;
+    const float excess = max(lum - 64.0, 0.0);
+    extracted /= (1.0 + excess / 256.0);
+    return postEffectsSanitize(extracted / exposure);
+}
+
 float3 postEffectsExtractWithExposure(float3 color, float threshold, float knee)
 {
     const float exposure = postEffectsExtractExposure();
@@ -74,41 +90,92 @@ float3 postEffectsDownsampleBox4(Texture2D<float4> source, SamplerState sourceSa
     return postEffectsSanitize(sum);
 }
 
+struct PostEffectsDownsampleQuads
+{
+    float3 center;
+    float3 topLeft;
+    float3 topRight;
+    float3 bottomLeft;
+    float3 bottomRight;
+};
+
+static const float2 kPostEffectsDownsample13Offsets[13] = {
+    float2(-2.0, -2.0),
+    float2( 0.0, -2.0),
+    float2( 2.0, -2.0),
+    float2(-1.0, -1.0),
+    float2( 1.0, -1.0),
+    float2(-2.0,  0.0),
+    float2( 0.0,  0.0),
+    float2( 2.0,  0.0),
+    float2(-1.0,  1.0),
+    float2( 1.0,  1.0),
+    float2(-2.0,  2.0),
+    float2( 0.0,  2.0),
+    float2( 2.0,  2.0),
+};
+
+PostEffectsDownsampleQuads postEffectsBuildDownsampleQuads(const float3 taps[13])
+{
+    PostEffectsDownsampleQuads quads;
+    quads.center = (taps[3] + taps[4] + taps[8] + taps[9]) * 0.25;
+    quads.topLeft = (taps[0] + taps[1] + taps[5] + taps[6]) * 0.25;
+    quads.topRight = (taps[1] + taps[2] + taps[6] + taps[7]) * 0.25;
+    quads.bottomLeft = (taps[5] + taps[6] + taps[10] + taps[11]) * 0.25;
+    quads.bottomRight = (taps[6] + taps[7] + taps[11] + taps[12]) * 0.25;
+
+    return quads;
+}
+
+PostEffectsDownsampleQuads postEffectsSampleDownsampleQuads(Texture2D<float4> source, SamplerState sourceSampler, float2 uv, float2 sourceTexelSize)
+{
+    float3 taps[13];
+    [unroll]
+    for (int i = 0; i < 13; ++i)
+    {
+        taps[i] = postEffectsSanitize(
+            source.SampleLevel(sourceSampler, uv + kPostEffectsDownsample13Offsets[i] * sourceTexelSize, 0).rgb);
+    }
+
+    return postEffectsBuildDownsampleQuads(taps);
+}
+
+float postEffectsKarisWeight(float3 quadAvg)
+{
+    return 1.0 / (1.0 + max(getLuminance(quadAvg), 0.0));
+}
+
+float3 postEffectsCombineKarisQuads(PostEffectsDownsampleQuads quads)
+{
+    const float wCenter = 0.5 * postEffectsKarisWeight(quads.center);
+    const float wTopLeft = 0.125 * postEffectsKarisWeight(quads.topLeft);
+    const float wTopRight = 0.125 * postEffectsKarisWeight(quads.topRight);
+    const float wBottomLeft = 0.125 * postEffectsKarisWeight(quads.bottomLeft);
+    const float wBottomRight = 0.125 * postEffectsKarisWeight(quads.bottomRight);
+
+    const float weightSum = max(wCenter + wTopLeft + wTopRight + wBottomLeft + wBottomRight, POST_EFFECTS_EPSILON);
+    const float3 numerator = quads.center * wCenter +
+                             quads.topLeft * wTopLeft +
+                             quads.topRight * wTopRight +
+                             quads.bottomLeft * wBottomLeft +
+                             quads.bottomRight * wBottomRight;
+
+    return postEffectsSanitize(numerator / weightSum);
+}
+
 float3 postEffectsDownsample13(Texture2D<float4> source, SamplerState sourceSampler, float2 uv, float2 sourceTexelSize)
 {
-    const float4 offset = sourceTexelSize.xyxy * float4(-1.0, -1.0, 1.0, 1.0);
+    const PostEffectsDownsampleQuads quads = postEffectsSampleDownsampleQuads(source, sourceSampler, uv, sourceTexelSize);
+    const float3 result = quads.center * 0.5 +
+        (quads.topLeft + quads.topRight + quads.bottomLeft + quads.bottomRight) * 0.125;
 
-    float3 sum = source.SampleLevel(sourceSampler, uv + offset.xy, 0).rgb * 0.0625;
-    sum += source.SampleLevel(sourceSampler, uv + offset.zy, 0).rgb * 0.0625;
-    sum += source.SampleLevel(sourceSampler, uv + offset.xw, 0).rgb * 0.0625;
-    sum += source.SampleLevel(sourceSampler, uv + offset.zw, 0).rgb * 0.0625;
-    sum += source.SampleLevel(sourceSampler, uv + float2(offset.x, 0.0), 0).rgb * 0.125;
-    sum += source.SampleLevel(sourceSampler, uv + float2(offset.z, 0.0), 0).rgb * 0.125;
-    sum += source.SampleLevel(sourceSampler, uv + float2(0.0, offset.y), 0).rgb * 0.125;
-    sum += source.SampleLevel(sourceSampler, uv + float2(0.0, offset.w), 0).rgb * 0.125;
-    sum += source.SampleLevel(sourceSampler, uv, 0).rgb * 0.25;
-
-    return postEffectsSanitize(sum);
+    return postEffectsSanitize(result);
 }
 
 float3 postEffectsDownsample13Karis(Texture2D<float4> source, SamplerState sourceSampler, float2 uv, float2 sourceTexelSize)
 {
-    const float3 corner0 = postEffectsSanitize(source.SampleLevel(sourceSampler, uv + float2(-sourceTexelSize.x, -sourceTexelSize.y), 0).rgb);
-    const float3 corner1 = postEffectsSanitize(source.SampleLevel(sourceSampler, uv + float2(sourceTexelSize.x, -sourceTexelSize.y), 0).rgb);
-    const float3 corner2 = postEffectsSanitize(source.SampleLevel(sourceSampler, uv + float2(-sourceTexelSize.x, sourceTexelSize.y), 0).rgb);
-    const float3 corner3 = postEffectsSanitize(source.SampleLevel(sourceSampler, uv + float2(sourceTexelSize.x, sourceTexelSize.y), 0).rgb);
-    const float3 center = postEffectsSanitize(source.SampleLevel(sourceSampler, uv, 0).rgb);
-
-    const float weight0 = 1.0 / (1.0 + getLuminance(corner0));
-    const float weight1 = 1.0 / (1.0 + getLuminance(corner1));
-    const float weight2 = 1.0 / (1.0 + getLuminance(corner2));
-    const float weight3 = 1.0 / (1.0 + getLuminance(corner3));
-    const float weight4 = 1.0 / (1.0 + getLuminance(center));
-
-    const float denominator = 0.125 * (weight0 + weight1 + weight2 + weight3) + 0.25 * weight4;
-    const float3 numerator = 0.125 * (corner0 * weight0 + corner1 * weight1 + corner2 * weight2 + corner3 * weight3) + 0.25 * center * weight4;
-
-    return postEffectsSanitize(numerator / denominator);
+    return postEffectsCombineKarisQuads(
+        postEffectsSampleDownsampleQuads(source, sourceSampler, uv, sourceTexelSize));
 }
 
 float3 postEffectsTent9(Texture2D<float4> source, SamplerState sourceSampler, float2 uv, float2 sourceTexelSize)

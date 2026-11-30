@@ -255,6 +255,10 @@ struct EditorLight
     float lightShaftsPower = 1.0f;
     float lightShaftsDistance = 0.0f;
     float lightShaftsFalloff = 1.0f;
+    bool heatHaze = false;
+    float heatHazeStrength = 1.0f;
+    float heatHazeRadius = 0.75f;
+    float heatHazeHeight = 1.5f;
     bool hasColor = false;
     bool forceRasterize = false;
     // The light style index the game animates the light with, the same index the map's `style`

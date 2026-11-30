@@ -42,7 +42,7 @@
     #define QR_ENUM_UINT32
 #endif
 
-#define QR_API_VERSION "1.07.0000"
+#define QR_API_VERSION "1.08.0000"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -375,6 +375,10 @@ typedef enum QrGeometryUploadFlagBits
        opaque / alpha-tested materials using subsurfaceColor, subsurfaceRadius,
        and subsurfaceStrength (plus Normal.a when a normal map is bound). */
     QR_GEOMETRY_UPLOAD_SUBSURFACE_BIT = 4096,
+
+    /* Add per-vertex emissive radiance from QrVertex::packedColor
+       (squared RGB scaled by alpha) onto the surface's screen emission. */
+    QR_GEOMETRY_UPLOAD_VERTEX_EMISSION_BIT = 8192,
 } QrGeometryUploadFlagBits;
 typedef QrFlags QrGeometryUploadFlags;
 
@@ -1651,11 +1655,6 @@ typedef struct QrPostEffectColorTint
     QrFloat3D   color;
 } QrPostEffectColorTint;
 
-typedef struct QrPostEffectCRT
-{
-    QrBool32    isActive;
-} QrPostEffectCRT;
-
 typedef struct QrPostEffectsBloomParams
 {
     QrBool32    isActive;
@@ -1705,6 +1704,97 @@ typedef struct QrPostEffectsFilmGrainParams
     float       size;
 } QrPostEffectsFilmGrainParams;
 
+typedef struct QrPostEffectsLensFlareParams
+{
+    QrBool32    isActive;
+    float       intensity;
+    float       threshold;
+    float       knee;
+    float       centerExclusion;
+    float       edgeFade;
+    uint32_t    ghostCount;
+    float       ghostDispersal;
+    float       arcIntensity;
+    float       arcRadius;
+    float       arcWidth;
+    float       veilingIntensity;
+    float       chromaticDispersion;
+    float       anamorphicIntensity;
+    uint32_t    quality;
+} QrPostEffectsLensFlareParams;
+
+typedef struct QrPostEffectsColorGradingParams
+{
+    QrBool32    isActive;
+    float       temperature;
+    float       tint;
+    float       contrast;
+    float       contrastPivot;
+    float       saturation;
+    float       vibrance;
+    QrFloat3D   lift;
+    QrFloat3D   gamma;
+    QrFloat3D   gain;
+} QrPostEffectsColorGradingParams;
+
+typedef struct QrPostEffectsDistortionParams
+{
+    QrBool32    isActive;
+    float       heatHazeScale;
+    float       shockwaveScale;
+    float       vortexScale;
+    float       chromaticScale;
+    float       maxPixelOffset;
+    uint32_t    quality;
+} QrPostEffectsDistortionParams;
+
+typedef struct QrPostEffectsMotionBlurParams
+{
+    QrBool32    isActive;
+    float       intensity;
+    float       cameraMotionScale;
+    float       maxBlurRadiusPx;
+    uint32_t    sampleCount;
+    QrBool32    blurFirstPersonWeapon;
+} QrPostEffectsMotionBlurParams;
+
+typedef struct QrPostEffectsWaterDropsParams
+{
+    QrBool32    isActive;
+    float       wetness;        /* [0..1] overall wetness envelope (0 = dry/skip) */
+    float       elapsed;        /* seconds since surfacing */
+    float       intensity;      /* [0..2] optical refraction multiplier */
+    float       density;        /* [0.25..2.0] droplet grid density multiplier */
+    float       flowSpeed;      /* [0.1..3.0] trickling speed multiplier */
+    QrFloat3D   tint;           /* linear refraction/meniscus tint ({1,1,1} for water) */
+} QrPostEffectsWaterDropsParams;
+
+typedef enum QrDistortionType QR_ENUM_UINT32
+{
+    QR_DISTORTION_TYPE_HEAT_HAZE = 0,
+    QR_DISTORTION_TYPE_SHOCKWAVE = 1,
+    QR_DISTORTION_TYPE_VORTEX = 2,
+    QR_DISTORTION_TYPE_HEAT_BOX = 3,
+} QrDistortionType;
+
+typedef struct QrDistortionPrimitive
+{
+    QrDistortionType    type;
+    QrFloat3D           position;       /* world-space meters (for HEAT_BOX: box center) */
+    QrFloat3D           axis;           /* direction (HEAT_HAZE/VORTEX), {0,0,0}=worldUp, or half-extents (HEAT_BOX) */
+    float               radius;         /* meters (HEAT_BOX: optional horizontal edge feather, 0 = auto) */
+    float               height;         /* meters (plume height, shell thickness, or HEAT_BOX height) */
+    float               strength;
+    float               frequency;
+    float               speed;
+    float               dispersion;
+    float               rimHighlight;
+    float               fade;
+    float               seed;
+} QrDistortionPrimitive;
+
+#define QR_MAX_DISTORTION_PRIMITIVES 64
+
 typedef struct QrDrawFramePostEffectsParams
 {
     const QrPostEffectWipe                  *pWipe;
@@ -1715,14 +1805,18 @@ typedef struct QrDrawFramePostEffectsParams
     const QrPostEffectDistortedSides        *pDistortedSides;
     const QrPostEffectWaves                 *pWaves;
     const QrPostEffectColorTint             *pColorTint;
-    const QrPostEffectCRT                   *pCRT;
     const QrPostEffectsBloomParams          *pBloom;
     const QrPostEffectsNearDofParams        *pNearDof;
     const QrPostEffectsSharpenParams        *pSharpen;
     const QrPostEffectsGameplayFeedback     *pGameplayFeedback;
-    const QrPostEffectsVignetteParams        *pVignette;
-    const QrPostEffectsFilmGrainParams       *pFilmGrain;
-    float                                  localExposure;
+    const QrPostEffectsVignetteParams       *pVignette;
+    const QrPostEffectsFilmGrainParams      *pFilmGrain;
+    float                                   localExposure;
+    const QrPostEffectsLensFlareParams      *pLensFlare;
+    const QrPostEffectsColorGradingParams   *pColorGrading;
+    const QrPostEffectsDistortionParams     *pDistortion;
+    const QrPostEffectsMotionBlurParams     *pMotionBlur;
+    const QrPostEffectsWaterDropsParams     *pWaterDrops;
 } QrDrawFramePostEffectsParams;
 
 typedef enum QrMediaType
@@ -1857,6 +1951,11 @@ QRAPI QrResult QRCONV qrSetFogVolumes(
     QrInstance                          qrInstance,
     uint32_t                            count,
     const QrFogVolume                   *pVolumes);
+
+QRAPI QrResult QRCONV qrUploadDistortions(
+    QrInstance                          qrInstance,
+    uint32_t                            count,
+    const QrDistortionPrimitive         *pPrimitives);
 
 QRAPI QrBool32 QRCONV qrIsRenderUpscaleTechniqueAvailable(
     QrInstance                          qrInstance,

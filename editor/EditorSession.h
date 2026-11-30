@@ -23,6 +23,9 @@
 
 #include "EditorMaterial.h"
 
+struct EditorScene;
+struct QrDistortionPrimitive;
+
 // The session of the game editor: an edit lives in memory until Apply writes it into
 // qray.materials.yaml for a material and into the level's own section of qray.lights.yaml for the
 // sky, the fog and the custom lights, and Save keeps the previous file as
@@ -68,6 +71,10 @@ struct EditorLevelLight
     float lightShaftsPower = 1.0f;
     float lightShaftsDistance = 0.0f;
     float lightShaftsFalloff = 1.0f;
+    bool heatHaze = false;
+    float heatHazeStrength = 1.0f;
+    float heatHazeRadius = 0.75f;
+    float heatHazeHeight = 1.5f;
     int32_t style = 0;
     bool enabled = true;
     bool forceRasterize = false;
@@ -153,13 +160,45 @@ struct EditorEmitterLightOverride
 constexpr int32_t kEditorStyleCount = 12;
 extern const char *const kEditorStyleNames[kEditorStyleCount];
 
-// The section as the editor writes it: `<level>:` with a `sky:` block, a `fog:` block and, when
-// the level has custom lights, a `lights:` block -- the order QR_CustomWriteLevel writes them. It
-// is also the fingerprint the session compares against to tell whether the level needs saving.
+// Authorable 3D volume effects saved per level in `qray.lights.yaml` under `<level>: effects:`.
+enum class EditorEffectShape : uint8_t
+{
+    HeatBox = 0,
+    HeatCylinder = 1,
+};
+
+struct EditorLevelEffect
+{
+    EditorEffectShape shape = EditorEffectShape::HeatBox;
+    std::string name;
+    float origin[3] = {};                 // Map-space Quake units (bottom-center on floor/lava)
+    float size[3] = { 3.2f, 3.2f, 2.0f }; // Meters (width X, depth Y, height Z) for HeatBox
+    float radius = 0.0f;                  // Meters: plume radius (HeatCylinder) or edge feather 0=auto (HeatBox)
+    float height = 1.5f;                  // Meters: plume height (HeatCylinder)
+    float strength = 0.65f;
+    float frequency = 1.15f;
+    float speed = 0.75f;
+    float dispersion = 0.14f;
+    bool enabled = true;
+
+    bool operator==(const EditorLevelEffect &) const = default;
+};
+
+// The section as the editor writes it: `<level>:` with a `sky:` block, a `fog:` block, a `lights:`
+// block, and an `effects:` block -- the order QR_CustomWriteLevel / EditorSession writes them.
 std::string RenderEditorLevelSection(const std::string &level, const EditorLevelSky &sky,
                                      const EditorLevelFog &fog,
                                      const std::vector<EditorLevelLight> &lights,
-                                     bool includeEmptyLights = false);
+                                     bool includeEmptyLights = false,
+                                     const std::vector<EditorLevelEffect> &effects = {},
+                                     bool includeEmptyEffects = false);
+
+std::vector<EditorLevelEffect> GenerateLavaHeatEffectsFromScene(const EditorScene &scene);
+void ComputeEffectBoundsUnits(const EditorLevelEffect &effect, float outMin[3], float outMax[3]);
+int32_t PickEffectVolume(const std::vector<EditorLevelEffect> &effects, const float rayOrigin[3],
+                         const float rayDir[3], float &outDistance);
+QrDistortionPrimitive MakeDistortionPrimitiveFromEffect(const EditorLevelEffect &effect,
+                                                      uint32_t seedIndex);
 
 bool IsSavedStandardLightEntry(const EditorLevelLight &entry);
 bool HasSavedStandardLightsBlock(const std::vector<EditorLevelLight> &entries);
@@ -235,21 +274,25 @@ public:
         // The level carries a `sky:` block: that is what opens the game's editor in
         // level scope rather than in global scope.
         bool hasSky = false;
+        bool hasEffects = false;
         EditorLevelSky sky;
         EditorLevelFog fog;
         std::vector<EditorLevelLight> lights;
+        std::vector<EditorLevelEffect> effects;
     };
 
     ReadResult ReadLevel(const std::string &level) const;
     std::vector<EditorEmitterLightOverride> ReadEmitterLights() const;
 
-    // The merged text. The section's `sky:`, `fog:` and `lights:` blocks are replaced where they
-    // stand and appended to a section that does not carry them yet; a level the file did not
-    // carry at all gets its section appended at the end.
+    // The merged text. The section's `sky:`, `fog:`, `lights:` and `effects:` blocks are replaced
+    // where they stand and appended to a section that does not carry them yet; a level the file did
+    // not carry at all gets its section appended at the end.
     std::string WriteMerged(const std::string &level, const EditorLevelSky &sky,
                             const EditorLevelFog &fog,
                             const std::vector<EditorLevelLight> &lights,
-                            bool includeEmptyLights = false) const;
+                            bool includeEmptyLights = false,
+                            const std::vector<EditorLevelEffect> &effects = {},
+                            bool includeEmptyEffects = false) const;
 
 private:
     std::string m_text;

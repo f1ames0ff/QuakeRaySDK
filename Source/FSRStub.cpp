@@ -52,6 +52,13 @@ void FSR::OnFramebuffersSizeChange(const ResolutionState &resolutionState)
     m_hasSize = true;
 }
 
+FramebufferImageIndex FSR::Apply(const FsrApplyParams &params)
+{
+    (void)params;
+
+    return FB_IMAGE_INDEX_FINAL;
+}
+
 FramebufferImageIndex FSR::Apply(VkCommandBuffer cmd,
                                  uint32_t frameIndex,
                                  const std::shared_ptr<Framebuffers> &framebuffers,
@@ -63,18 +70,18 @@ FramebufferImageIndex FSR::Apply(VkCommandBuffer cmd,
                                  float fovVerticalRad,
                                  bool resetAccumulation)
 {
-    (void)cmd;
-    (void)frameIndex;
-    (void)framebuffers;
-    (void)renderResolution;
-    (void)jitterOffset;
-    (void)timeDelta;
-    (void)nearPlane;
-    (void)farPlane;
-    (void)fovVerticalRad;
-    (void)resetAccumulation;
-
-    return FB_IMAGE_INDEX_FINAL;
+    FsrApplyParams params;
+    params.cmd = cmd;
+    params.frameIndex = frameIndex;
+    params.pFramebuffers = framebuffers.get();
+    params.pRenderResolution = &renderResolution;
+    params.jitterOffset = jitterOffset;
+    params.timeDelta = timeDelta;
+    params.nearPlane = nearPlane;
+    params.farPlane = farPlane;
+    params.fovVerticalRad = fovVerticalRad;
+    params.resetAccumulation = resetAccumulation;
+    return Apply(params);
 }
 
 QrFloat2D FSR::GetJitter(const ResolutionState &resolutionState, uint32_t frameId)
