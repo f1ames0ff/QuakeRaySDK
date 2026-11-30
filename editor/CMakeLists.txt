@@ -169,6 +169,7 @@ if(QR_BUILD_TESTS)
         EditorLightSelection.cpp
         EditorMaterial.cpp
         EditorOverlayPipeline.cpp
+        EditorParticles.cpp
         EditorSceneRuntime.cpp
         EditorSession.cpp
         EditorSettings.cpp
