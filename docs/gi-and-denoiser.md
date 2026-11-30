@@ -24,19 +24,23 @@ There are no separate "enable GI" or "run denoiser" calls.
 | `sunBounceScale` | Multiplier on indirect sunlight | Non-negative |
 | `fixedAlbedo` | Diagnostic fixed albedo override; `0` is normal | Non-negative |
 | `lightUniqueIdIgnoreFirstPersonViewerShadows` | Optional pointer to one light ID | May be null |
-| `idTech8Configured` | Enables explicit control of all id Tech 8 fields; `QR_FALSE` selects SDK defaults ON | Default `QR_FALSE` |
+| `idTech8Configured` | Enables explicit control of all id Tech 8 fields; `QR_FALSE` selects Wave 2 SDK defaults ON | Default `QR_FALSE` |
 | `lightGridEnabled` | Enables GPU cascaded light grid construction & sampling | Default ON (`1`) |
-| `lightVolumeEnabled`, `lightVolumeWeight`, `lightVolumeRays`, `lightVolumeLocalCount`, `lightVolumeLocal` | Cascaded SH4 irradiance volume + up to 8 metric local cubes (`weight` `0..1`, `rays` `16..64`) | Default ON (`1`, `0.25`, `16`) |
-| `radianceCacheEnabled`, `radianceCacheCellSize`, `radianceCacheLodDistance`, `radianceCacheAge`, `radianceCacheSplitEnabled` | World radiance hash cache (`cellSize`/`lodDistance` in host units, converted to meters) and split trace/shade update | Default ON (`1`, `0.25 m`, `25.6 m`, `30`, `1`) |
-| `restirGiEnabled` | Enables temporal + spatial ReSTIR GI reuse (Sets 9/10) feeding ASVGF | Default ON (`1`) |
-| `transparencyFroxelEnabled`, `transparencyFroxelQuality`, `transparencyFroxelBlend` | 32 m camera-centered SH4 froxel volume for glass & particles (`0..2` quality, `0..1` blend) | Default ON (`1`, `1` = 64x32x64, `1.0`) |
+| `lightVolumeEnabled`, `lightVolumeWeight`, `lightVolumeRays`, `lightVolumeLocalCount`, `lightVolumeLocal` | Compute `RayQuery` 6 cascades + octahedral atlas + up to `100` metric local `10^3` cubes (`weight` `0..1`, `rays` `16..64`) | Default ON (`1`, `0.25`, `16`) |
+| `radianceCacheEnabled`, `radianceCacheCellSize`, `radianceCacheLodDistance`, `radianceCacheAge`, `radianceCacheSplitEnabled` | 16 B world radiance hash cache (`cellSize`/`lodDistance` in host units, converted to meters) and compacted `DispatchIndirect` split shade | Default ON (`1`, `0.25 m`, `25.6 m`, `30`, `1`) |
+| `finalGatherEnabled`, `finalGatherQuality` | 0-shading 3-tier Final Gather (Tier 1 Screen-Space Cache -> Tier 2 WRC -> Tier 3 LightVolume) + 2-stride FP16 `groupshared` SH denoiser (`0` = `1/2`, `1` = `1/4`) | Default ON (`1`, `0`) |
+| `ssdoEnabled`, `ssdoStrength`, `ssdoRadius` | Screen-space horizon SSDO + bent normal + Specular Occlusion (`radius` in host units, converted to meters) | Default ON (`1`, `1.0`, `0.45 m`) |
+| `asyncComputeEnabled` | Overlaps id Tech 8 volume & froxel prepasses on Async Compute Queue when available | Default ON (`1`) |
+| `restirGiEnabled` | Fallback temporal + spatial ReSTIR GI reuse (Sets 9/10) feeding ASVGF when `finalGatherEnabled == 0` | Default `0` |
+| `transparencyFroxelEnabled`, `transparencyFroxelQuality`, `transparencyFroxelBlend` | Unified frustum-aligned SH4 froxel volume (`0`=`64x36x32`, `1`=`96x54x48`, `2`=`128x72x64`, `0..1` blend) | Default ON (`1`, `1`, `1.0`) |
 
 When `idTech8Configured == QR_FALSE` (or `pIlluminationParams == nullptr`), the
 SDK enables `lightGridEnabled`, `lightVolumeEnabled`, `radianceCacheEnabled`,
-`radianceCacheSplitEnabled`, `restirGiEnabled`, and `transparencyFroxelEnabled`
-automatically with their documented defaults. Hosts requiring deterministic
-baseline output should set `idTech8Configured = QR_TRUE` and populate these
-fields explicitly; see [idtech8-architecture.md](idtech8-architecture.md).
+`radianceCacheSplitEnabled`, `finalGatherEnabled`, `ssdoEnabled`,
+`asyncComputeEnabled`, and `transparencyFroxelEnabled` (with
+`restirGiEnabled = 0`) using their documented metric defaults. Hosts requiring
+deterministic baseline output should set `idTech8Configured = QR_TRUE` and
+populate these fields explicitly; see [idtech8-architecture.md](idtech8-architecture.md).
 
 The current indirect shader treats `giBounceRays` in `[0.25, 0.75)` as half
 resolution and values `< 0.25` as disabled. Hosts should use the meaningful Quake levels:

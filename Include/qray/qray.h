@@ -1612,8 +1612,10 @@ typedef struct QrDrawFrameIlluminationParams
     uint64_t    *lightUniqueIdIgnoreFirstPersonViewerShadows;
 
     // Set to QR_TRUE by hosts/editor code configuring the id Tech 8 lighting fields below.
-    // When QR_FALSE (legacy zero-initialized host structs), the SDK enables lightGridEnabled
-    // by default and fills metric defaults for the remaining id Tech 8 fields.
+    // When QR_FALSE (legacy zero-initialized host structs), the SDK enables Wave 2
+    // id Tech 8 defaults (lightGridEnabled, lightVolumeEnabled, radianceCacheEnabled,
+    // radianceCacheSplitEnabled, transparencyFroxelEnabled, finalGatherEnabled,
+    // ssdoEnabled, asyncComputeEnabled; restirGiEnabled = 0) and metric defaults.
     QrBool32    idTech8Configured;
 
     // 1: enables the cascaded world-space light grid (host cvar rt_light_grid).
@@ -1634,49 +1636,50 @@ typedef struct QrDrawFrameIlluminationParams
 
     // Hand-placed local irradiance volumes (10^3 probes each). 'origin' is the
     // cube centre and 'bounds' the full side length in host/game units.
-    // Default: 0 slots
+    // Default: 0 slots (up to QR_LIGHT_VOLUME_MAX_LOCAL = 100)
     uint32_t    lightVolumeLocalCount;
     QrLightVolumeLocal lightVolumeLocal[QR_LIGHT_VOLUME_MAX_LOCAL];
 
     // World radiance cache for volume probe hits (host cvar rt_radiance_cache).
     // cellSize and lodDistance are in host/game units; age is in frames.
-    // Default: 0, 0.25 m / 10 u cells, 25.6 m / 1024 u LOD distance, 30 frames
+    // Default: 1, 0.25 m / 10 u cells, 25.6 m / 1024 u LOD distance, 30 frames
     uint32_t    radianceCacheEnabled;
     float       radianceCacheCellSize;
     float       radianceCacheLodDistance;
     float       radianceCacheAge;
 
     // 1: split the volume probe update into visibility + cache-shading passes
-    // (host cvar rt_radiance_cache_split).
+    // (host cvar rt_radiance_cache_split). Default: 1
     uint32_t    radianceCacheSplitEnabled;
 
     // ReSTIR GI: reuse the previous frame's indirect bounce sample
-    // (host cvar rt_restir_gi).
+    // (host cvar rt_restir_gi). Used when finalGatherEnabled == 0. Default: 0
     uint32_t    restirGiEnabled;
 
     // 1: glass and particle shading adds the transparency froxel irradiance
-    // (host cvar rt_transparency_froxel).
+    // (host cvar rt_transparency_froxel). Default: 1
     uint32_t    transparencyFroxelEnabled;
-    // 0 = 32 x 16 x 32, 1 = 64 x 32 x 64, 2 = 128 x 64 x 128.
+    // 0 = 64 x 36 x 32, 1 = 96 x 54 x 48, 2 = 128 x 72 x 64. Default: 1
     uint32_t    transparencyFroxelQuality;
     // Weight of the transparency froxel irradiance in glass/particle consumers:
-    // 0 = off, 1 = full. Host cvar rt_transparency_froxel_blend.
+    // 0 = off, 1 = full. Host cvar rt_transparency_froxel_blend. Default: 1.0
     float       transparencyFroxelBlend;
 
     // 1: 0-shading 3-tier Final Gather at half/quarter resolution + FP16 SH
     // denoiser + Mattausch temporal filter, bypassing traced indirect shadow rays.
+    // Default: 1
     uint32_t    finalGatherEnabled;
     // 0 = (1/2)x(1/2) half-res (default), 1 = (1/4)x(1/4) quarter-res.
     uint32_t    finalGatherQuality;
 
-    // 1: screen-space horizon SSDO + bent normal + Specular Occlusion.
+    // 1: screen-space horizon SSDO + bent normal + Specular Occlusion. Default: 1
     uint32_t    ssdoEnabled;
     // Strength multiplier in [0, 2] (default 1.0).
     float       ssdoStrength;
     // Screen-space horizon search radius in host/game units (metric default 0.45 m).
     float       ssdoRadius;
 
-    // 1: overlap lighting prepass on Async Compute queue when safe.
+    // 1: overlap lighting prepass on Async Compute queue when safe. Default: 1
     uint32_t    asyncComputeEnabled;
 } QrDrawFrameIlluminationParams;
 

@@ -1045,7 +1045,7 @@ void FillIdTech8Uniforms(ShGlobalUniform *gu,
     }
     for (uint32_t i = 0; i < 4; i++)
     {
-        gu->giReservoirParams[i] = i == 0 ? 1u : 0u;
+        gu->giReservoirParams[i] = 0u;
         gu->transparencyFroxelBlendParams[i] = i == 0 ? 1.0f : 0.0f;
     }
     gu->transparencyFroxelParams[0] = 1u;
@@ -1057,13 +1057,14 @@ void FillIdTech8Uniforms(ShGlobalUniform *gu,
         gu->lightVolumeLocalParams[i] = 0.0f;
     }
 
-    for (uint32_t i = 0; i < 4; i++)
-    {
-        gu->finalGatherParams[i] = 0u;
-        gu->ssdoParams[i] = 0.0f;
-    }
+    gu->finalGatherParams[0] = 1u;
+    gu->finalGatherParams[1] = 0u;
+    gu->finalGatherParams[2] = 0u;
+    gu->finalGatherParams[3] = 1u;
+    gu->ssdoParams[0] = 1.0f;
     gu->ssdoParams[1] = 1.0f;
     gu->ssdoParams[2] = 0.45f;
+    gu->ssdoParams[3] = 0.0f;
     gu->lightVolumeAtlasParams[0] = 0u;
     gu->lightVolumeAtlasParams[1] = 0u;
     gu->lightVolumeAtlasParams[2] = LightVolume::kOctaProbesPerRow;

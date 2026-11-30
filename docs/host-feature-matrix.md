@@ -21,11 +21,13 @@ by the SDK.
 | Cascaded light grid | `lightGridEnabled` (`rt_light_grid`) | Host-independent GPU 8-cascade grid (`CmBuildLightGrid`); optional BSP reach. |
 | NEE | `neeLightSamples` | `rt_nee_samples`, clamped to `1..2`. |
 | ReSTIR | `restirEnabled`, `restirCandidates` | `rt_restir`, `rt_restir_candidates`; grid/global RIS with `prevToCur` remap. |
-| Indirect GI | `giBounceRays`, `enableSecondBounceForIndirect` | `rt_gi_level`; `rt_indir2bounces` is ignored. |
-| ReSTIR GI | `restirGiEnabled` | `rt_restir_gi`; temporal/spatial bounce reuse on sets 9/10 with ASVGF. |
-| Irradiance volumes | `lightVolumeEnabled`, `lightVolumeWeight`, `lightVolumeRays`, `lightVolumeLocal*` | `rt_light_volume*`; 6 cascades + up to 8 local SH4 cubes. |
-| World radiance cache | `radianceCacheEnabled`, `radianceCacheCellSize`, `radianceCacheLodDistance`, `radianceCacheAge`, `radianceCacheSplitEnabled` | `rt_radiance_cache*`; 262k-entry GPU hash cache + split volume update. |
-| Transparency froxels | `transparencyFroxelEnabled`, `transparencyFroxelQuality`, `transparencyFroxelBlend` | `rt_transparency_froxel*`; 32 m SH4 volume for glass paint and particles. |
+| 0-shading Final Gather | `finalGatherEnabled`, `finalGatherQuality`, `giBounceRays` | `rt_final_gather*`; 3-tier `(1/2)x(1/2)` or `(1/4)x(1/4)` diffuse/specular gather + separable FP16 denoiser (`rt_gi_level` controls bounce fallback when off). |
+| ReSTIR GI | `restirGiEnabled` | `rt_restir_gi`; temporal/spatial bounce reuse on sets 9/10 with ASVGF when `finalGatherEnabled == 0`. |
+| Irradiance volumes | `lightVolumeEnabled`, `lightVolumeWeight`, `lightVolumeRays`, `lightVolumeLocal*` | `rt_light_volume*`; compute `RayQuery` 6 cascades + octahedral atlas + up to `100` local `10^3` cubes + dirty-AABB invalidation. |
+| World radiance cache | `radianceCacheEnabled`, `radianceCacheCellSize`, `radianceCacheLodDistance`, `radianceCacheAge`, `radianceCacheSplitEnabled` | `rt_radiance_cache*`; 262k-entry 16 B GPU hash cache + compacted `DispatchIndirect` compute shade. |
+| Transparency froxels | `transparencyFroxelEnabled`, `transparencyFroxelQuality`, `transparencyFroxelBlend` | `rt_transparency_froxel*`; unified frustum SH4 volume (`64x36x32` / `96x54x48` / `128x72x64`) for glass, volumetric fog, and particles. |
+| Micro-occlusion (SSDO) | `ssdoEnabled`, `ssdoStrength`, `ssdoRadius` | `rt_ssdo*`; screen-space horizon AO, bent normal, and Specular Occlusion. |
+| Async Compute | `asyncComputeEnabled` | `rt_async_compute`; overlaps volume & froxel prepasses on the compute queue when available. |
 | Denoiser | `denoiserEnabled` | `rt_denoiser`; no public history-reset function. |
 | Sun in GI | `sunBounceRange`, `sunBounceScale` | `rt_sky_sun_bounce_range/scale`; range is meters. |
 | Reflection/refraction | `QrDrawFrameReflectRefractParams` | `rt_reflrefr_depth`, IOR, water/acid, glass flags. |
