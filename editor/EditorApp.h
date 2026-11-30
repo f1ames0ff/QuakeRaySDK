@@ -68,11 +68,14 @@ public:
     {
         Base,
         Normals,
+        Height,
         Emissive,
         Overlay,
         Gloss,
         Subsurface,
     };
+
+    static void AutoEnableMaterialSlot(EditorMaterialParams &params, EditorTextureSlot slot);
 
     enum class GizmoPart
     {
@@ -484,6 +487,8 @@ private:
     void DrawModeChooser();
     void DrawMaterialEditorPanel();
     void DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeader);
+    void DrawMaterialPbrSectionsTail(const std::string &matName, EditorMaterialParams &params,
+                                     const EditorMaterialParams &base, int32_t materialIndex);
     void DrawMaterialEditorMaterialsTab();
     void DrawMaterialEditorModelsTab();
     void DrawModelTabSkinSelector();
@@ -555,8 +560,10 @@ private:
     void SetSingleLightSelection(int32_t light, bool lightCustom);
     void HandleLightModePick(const float direction[3], float surfaceDistance, bool hitSurface);
     void OpenTextureBrowserForSlot(const std::string &materialName, EditorTextureSlot slot);
+    void ApplyTextureBrowserSelection();
     void OpenAiTextureGeneratorDialog(int32_t materialIndex, EditorTextureSlot slot);
     void DrawAiTextureGeneratorDialog();
+    void ApplyGeneratedAiTextureToMaterial(EditorAiDialogState &state);
     bool IsAiTextureDialogOpen() const;
     bool CancelAiTextureGeneratorDialog();
     void ShutdownAiTextureGeneratorDialog();
