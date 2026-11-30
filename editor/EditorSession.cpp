@@ -522,6 +522,100 @@ void AppendOwnedHeatHazeTailValues(const EditorMaterialParams &params,
     }
 }
 
+void AppendWaterOpticsOwnedValues(const EditorMaterialParams &params,
+                                  std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (params.waterMode == EditorWaterMode::Volume)
+    {
+        values.emplace_back("water_mode", "volume");
+    }
+    else if (params.waterMode == EditorWaterMode::Waterfall)
+    {
+        values.emplace_back("water_mode", "waterfall");
+    }
+    if (params.hasWaterColor)
+    {
+        values.emplace_back("water_color", FormatColor(params.waterColor));
+    }
+    if (params.waterTransparency != 1.0f)
+    {
+        values.emplace_back("water_transparency", FormatFloat(params.waterTransparency));
+    }
+    if (params.waterIor > 0.0f)
+    {
+        values.emplace_back("water_ior", FormatFloat(params.waterIor));
+    }
+    if (params.waterThickness != 0.15f)
+    {
+        values.emplace_back("water_thickness", FormatFloat(params.waterThickness));
+    }
+    if (params.waterReflection != 1.0f)
+    {
+        values.emplace_back("water_reflection", FormatFloat(params.waterReflection));
+    }
+}
+
+void AppendWaterFlowAndFoamOwnedValues(
+    const EditorMaterialParams &params,
+    std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (params.waterWaveSpeed != 1.0f)
+    {
+        values.emplace_back("water_wave_speed", FormatFloat(params.waterWaveSpeed));
+    }
+    if (params.waterWaveStrength != 1.0f)
+    {
+        values.emplace_back("water_wave_strength", FormatFloat(params.waterWaveStrength));
+    }
+    if (params.waterWaveScale != 1.0f)
+    {
+        values.emplace_back("water_wave_scale", FormatFloat(params.waterWaveScale));
+    }
+    if (params.waterFlowStretch != 3.0f)
+    {
+        values.emplace_back("water_flow_stretch", FormatFloat(params.waterFlowStretch));
+    }
+    if (params.waterTextureBlend >= 0.0f)
+    {
+        values.emplace_back("water_texture_blend", FormatFloat(params.waterTextureBlend));
+    }
+    if (params.hasWaterScroll)
+    {
+        values.emplace_back("water_scroll_u", FormatFloat(params.waterScrollU));
+        values.emplace_back("water_scroll_v", FormatFloat(params.waterScrollV));
+    }
+    if (params.waterFoamIntensity != 0.0f)
+    {
+        values.emplace_back("water_foam_intensity", FormatFloat(params.waterFoamIntensity));
+    }
+    if (params.waterFoamWidth != 0.45f)
+    {
+        values.emplace_back("water_foam_width", FormatFloat(params.waterFoamWidth));
+    }
+    if (params.waterFoamScale != 1.0f)
+    {
+        values.emplace_back("water_foam_scale", FormatFloat(params.waterFoamScale));
+    }
+    const bool defaultFoamColor = params.waterFoamColor[0] == 0.92f &&
+                                  params.waterFoamColor[1] == 0.96f &&
+                                  params.waterFoamColor[2] == 1.0f;
+    if (!defaultFoamColor)
+    {
+        values.emplace_back("water_foam_color", FormatColor(params.waterFoamColor));
+    }
+    if (params.waterKeepOverlays)
+    {
+        values.emplace_back("water_keep_overlays", "true");
+    }
+}
+
+void AppendWaterOwnedValues(const EditorMaterialParams &params,
+                            std::vector<std::pair<const char *, std::string>> &values)
+{
+    AppendWaterOpticsOwnedValues(params, values);
+    AppendWaterFlowAndFoamOwnedValues(params, values);
+}
+
 void AppendOwnedLightAndShaftTailValues(const EditorMaterialParams &params,
                                         std::vector<std::pair<const char *, std::string>> &values)
 {
@@ -605,6 +699,7 @@ void AppendOwnedTailValues(const EditorMaterialParams &params,
         values.emplace_back("gloss_feather", FormatFloat(params.glossFeather));
     }
     AppendSssOwnedValues(params, values);
+    AppendWaterOwnedValues(params, values);
 }
 
 void AppendOwnedTextureAndBumpValues(
@@ -1654,6 +1749,111 @@ void ApplySssScalarKey(std::string_view key, std::string_view value, EditorMater
     }
 }
 
+void ApplyWaterOpticsScalarKey(std::string_view key, std::string_view value,
+                               EditorMaterialParams &params)
+{
+    if (key == "water_mode")
+    {
+        std::string mode = TextOf(value);
+        for (char &ch : mode)
+        {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (mode == "volume")
+        {
+            params.waterMode = EditorWaterMode::Volume;
+        }
+        else if (mode == "waterfall")
+        {
+            params.waterMode = EditorWaterMode::Waterfall;
+        }
+        else
+        {
+            params.waterMode = EditorWaterMode::Auto;
+        }
+    }
+    else if (key == "water_color")
+    {
+        params.hasWaterColor = true;
+        ParseColor(value, params.waterColor);
+    }
+    else if (key == "water_transparency")
+    {
+        params.waterTransparency = std::clamp(FloatOf(value, params.waterTransparency), 0.0f, 1.0f);
+    }
+    else if (key == "water_ior")
+    {
+        const float raw = FloatOf(value, params.waterIor);
+        params.waterIor = raw > 0.0f ? std::clamp(raw, 1.0f, 2.5f) : 0.0f;
+    }
+    else if (key == "water_thickness")
+    {
+        params.waterThickness = std::clamp(FloatOf(value, params.waterThickness), 0.0f, 4.0f);
+    }
+    else if (key == "water_reflection")
+    {
+        params.waterReflection = std::clamp(FloatOf(value, params.waterReflection), 0.0f, 2.0f);
+    }
+}
+
+void ApplyWaterFlowFoamScalarKey(std::string_view key, std::string_view value,
+                                 EditorMaterialParams &params)
+{
+    if (key == "water_wave_speed")
+    {
+        params.waterWaveSpeed = std::clamp(FloatOf(value, params.waterWaveSpeed), 0.0f, 4.0f);
+    }
+    else if (key == "water_wave_strength")
+    {
+        params.waterWaveStrength =
+            std::clamp(FloatOf(value, params.waterWaveStrength), 0.0f, 4.0f);
+    }
+    else if (key == "water_wave_scale")
+    {
+        params.waterWaveScale = std::clamp(FloatOf(value, params.waterWaveScale), 0.1f, 4.0f);
+    }
+    else if (key == "water_flow_stretch")
+    {
+        params.waterFlowStretch = std::clamp(FloatOf(value, params.waterFlowStretch), 1.0f, 8.0f);
+    }
+    else if (key == "water_texture_blend")
+    {
+        const float raw = FloatOf(value, -1.0f);
+        params.waterTextureBlend = raw < 0.0f ? -1.0f : std::clamp(raw, 0.0f, 1.0f);
+    }
+    else if (key == "water_scroll_u")
+    {
+        params.hasWaterScroll = true;
+        params.waterScrollU = std::clamp(FloatOf(value, params.waterScrollU), -8.0f, 8.0f);
+    }
+    else if (key == "water_scroll_v")
+    {
+        params.hasWaterScroll = true;
+        params.waterScrollV = std::clamp(FloatOf(value, params.waterScrollV), -8.0f, 8.0f);
+    }
+    else if (key == "water_foam_intensity")
+    {
+        params.waterFoamIntensity =
+            std::clamp(FloatOf(value, params.waterFoamIntensity), 0.0f, 2.0f);
+    }
+    else if (key == "water_foam_width")
+    {
+        params.waterFoamWidth = std::clamp(FloatOf(value, params.waterFoamWidth), 0.05f, 2.0f);
+    }
+    else if (key == "water_foam_scale")
+    {
+        params.waterFoamScale = std::clamp(FloatOf(value, params.waterFoamScale), 0.25f, 4.0f);
+    }
+    else if (key == "water_foam_color")
+    {
+        ParseColor(value, params.waterFoamColor);
+    }
+    else if (key == "water_keep_overlays")
+    {
+        params.waterKeepOverlays = BoolOf(value, params.waterKeepOverlays);
+    }
+}
+
 void ResetMaterialBlockState(EditorMaterialParams &params)
 {
     params.emissiveBlocks.clear();
@@ -1753,6 +1953,8 @@ void ApplyExtraMaterialScalarKey(std::string_view key, std::string_view value,
         ApplyGlossScalarKey(key, value, params);
         ApplySssScalarKey(key, value, params, flags.hasSssStrength);
         ApplyHeatHazeScalarKey(key, value, params);
+        ApplyWaterOpticsScalarKey(key, value, params);
+        ApplyWaterFlowFoamScalarKey(key, value, params);
     }
 }
 
@@ -2979,6 +3181,24 @@ bool IsEmittedMaterialKey(std::string_view key,
         "glass_ior",
         "glass_thickness",
         "glass_color",
+        "water_mode",
+        "water_color",
+        "water_transparency",
+        "water_ior",
+        "water_thickness",
+        "water_reflection",
+        "water_wave_speed",
+        "water_wave_strength",
+        "water_wave_scale",
+        "water_flow_stretch",
+        "water_texture_blend",
+        "water_scroll_u",
+        "water_scroll_v",
+        "water_foam_intensity",
+        "water_foam_width",
+        "water_foam_scale",
+        "water_foam_color",
+        "water_keep_overlays",
         "luma",
         "color_emissive",
         "luma_threshold",

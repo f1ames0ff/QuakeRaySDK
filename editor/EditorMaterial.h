@@ -38,6 +38,13 @@ enum class EditorMaterialType
     Water,
 };
 
+enum class EditorWaterMode : uint8_t
+{
+    Auto = 0,
+    Volume = 1,
+    Waterfall = 2,
+};
+
 // One colour-emissive block, the game's rt_emissive_t: a colour and the tone controls that work
 // for it alone. A block whose own keys are absent inherits the material-level ones, so what the
 // editor holds is always resolved.
@@ -305,8 +312,32 @@ struct EditorMaterialParams
     float sssThreshold = 0.02f;
     float sssFeather = 0.0f;
 
+    // Per-material water optics, animated texture blending, and shore/edge foam.
+    EditorWaterMode waterMode = EditorWaterMode::Auto;
+    bool hasWaterColor = false;
+    float waterColor[3] = { 171.0f / 255.0f, 193.0f / 255.0f, 210.0f / 255.0f };
+    float waterTransparency = 1.0f;
+    float waterIor = 0.0f;
+    float waterThickness = 0.15f;
+    float waterReflection = 1.0f;
+    float waterWaveSpeed = 1.0f;
+    float waterWaveStrength = 1.0f;
+    float waterWaveScale = 1.0f;
+    float waterFlowStretch = 3.0f;
+    float waterTextureBlend = -1.0f;
+    bool hasWaterScroll = false;
+    float waterScrollU = 0.0f;
+    float waterScrollV = 0.0f;
+    float waterFoamIntensity = 0.0f;
+    float waterFoamWidth = 0.45f;
+    float waterFoamScale = 1.0f;
+    float waterFoamColor[3] = { 0.92f, 0.96f, 1.0f };
+    bool waterKeepOverlays = false;
+
     bool operator==(const EditorMaterialParams &) const = default;
 };
+
+struct EditorTexture;
 
 // Default roughness matching the game's rt_brush_rough ("1.0") when a material has no override.
 inline constexpr float kEditorDefaultRoughness = 0.8f;
@@ -331,6 +362,12 @@ std::vector<uint8_t> BuildEditorSssMask(const EditorMaterialParams &params,
 void ApplyEditorMaterial(const EditorMaterialParams &material,
                          QrGeometryPassThroughType derivedPassThrough,
                          QrGeometryUploadInfo &upload);
+
+void ResolveEditorWaterShaderScroll(const EditorTexture *texture, float &outScrollU,
+                                    float &outScrollV);
+
+void ApplyEditorWaterTextureDefaults(const EditorMaterialParams &material,
+                                     const EditorTexture *texture, QrGeometryUploadInfo &upload);
 
 // One material per texture name, the way the game keys rt_material_t: two surfaces that share
 // a texture share a material, so editing it changes every face that uses it.
