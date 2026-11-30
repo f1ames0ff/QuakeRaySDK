@@ -117,7 +117,7 @@ void main(
         const float3 tangent    = viewVelLen > 1e-3 ? (viewVel / viewVelLen) : camRight;
         const float3 perp       = safeNormalize(cross(camForward, tangent));
 
-        const float minPixelRadius = 1.15 * distToCam / max(float(drawPush.renderSize.y), 1.0);
+        const float minPixelRadius = 0.75 * distToCam / max(float(drawPush.renderSize.y), 1.0);
         const float baseRadius     = max(curSize * 1.45, minPixelRadius);
         const float stretchSec     = max(p.sizeAndStretch.z, 0.010);
         const float halfLen        = min(baseRadius * 3.2, max(baseRadius, baseRadius + 0.5 * speed * stretchSec));

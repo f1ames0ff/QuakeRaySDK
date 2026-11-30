@@ -138,13 +138,13 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float3 indirect = q2SHToIrradiance(lf, N);
 
     const float thickness = saturate((D - kFluidThreshold) / 1.35);
-    const float3 albedo   = rawColor * lerp(1.35, 0.42, thickness);
+    const float3 albedo   = rawColor * lerp(1.00, 0.36, thickness);
 
     const float NdotV = saturate(dot(N, V));
     const float F     = 0.045 + 0.955 * pow(1.0 - NdotV, 5.0);
 
     const float3 diffuseRgb = albedo * max(directHf + indirect, (float3)0.015) * (1.0 - F);
-    const float3 envRefl    = q2SHToIrradiance(lf, reflect(-V, N)) * 0.40;
+    const float3 envRefl    = q2SHToIrradiance(lf, reflect(-V, N)) * 0.45;
 
     float3 specRgb = (float3)0.0;
     const float shDirLen = length(lf.shY.xyz);
