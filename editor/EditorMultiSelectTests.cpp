@@ -192,6 +192,57 @@ QrResult QRCONV qrUploadDistortions(QrInstance qrInstance, uint32_t count,
     return QR_SUCCESS;
 }
 
+QrResult QRCONV qrSpawnParticleBurst(QrInstance qrInstance, const QrParticleBurstInfo *pBurstInfo)
+{
+    (void)qrInstance;
+    (void)pBurstInfo;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUploadParticleEmitters(QrInstance qrInstance, uint32_t count,
+                                         const QrParticleEmitterInfo *pEmitters)
+{
+    (void)qrInstance;
+    (void)count;
+    (void)pEmitters;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrResetGpuParticles(QrInstance qrInstance)
+{
+    (void)qrInstance;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrCreateVectorField(QrInstance qrInstance,
+                                    const QrVectorFieldCreateInfo *pCreateInfo,
+                                    QrVectorField *pResult)
+{
+    (void)qrInstance;
+    (void)pCreateInfo;
+    if (pResult != nullptr)
+    {
+        *pResult = QR_EMPTY_VECTOR_FIELD;
+    }
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrDestroyVectorField(QrInstance qrInstance, QrVectorField vectorField)
+{
+    (void)qrInstance;
+    (void)vectorField;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrSetVectorFieldVolumes(QrInstance qrInstance, uint32_t count,
+                                        const QrVectorFieldVolume *pVolumes)
+{
+    (void)qrInstance;
+    (void)count;
+    (void)pVolumes;
+    return QR_SUCCESS;
+}
+
 QrBool32 QRCONV qrIsRenderUpscaleTechniqueAvailable(QrInstance qrInstance,
                                                     QrRenderUpscaleTechnique technique)
 {
