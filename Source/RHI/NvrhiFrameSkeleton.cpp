@@ -1038,8 +1038,10 @@ void NvrhiFrameSkeleton::ConfigureGpuParticleOverlay(uint32_t frameIndex,
             RhiGpuParticlePass::RenderInputs ri = {};
             ri.frameIndex = frameIndex;
             ri.pFramebuffer = ctx.pFramebuffer;
+            ri.pDepthTexture = ctx.pDepthTexture;
             ri.pPingLfShTexture = ctx.pPingLfShTexture;
             ri.pPingLfCocgTexture = ctx.pPingLfCocgTexture;
+            ri.pPongHfTexture = ctx.pPongHfTexture;
             ri.pUniformBuffer = pUniform;
             ri.pTonemappingBuffer = ctx.pTonemappingBuffer;
             ri.pTopLevel = pTopLevel;
@@ -2976,6 +2978,10 @@ void NvrhiFrameSkeleton::ReleaseFramebufferTargets()
     if (rasterOverlayPass != nullptr)
     {
         rasterOverlayPass->ReleaseTargets();
+    }
+    if (gpuParticlePass != nullptr)
+    {
+        gpuParticlePass->ReleaseScreenTargets();
     }
 
     // The decal pass wraps ALBEDO and the surface-position image, so it drops them here as well; the

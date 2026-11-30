@@ -737,6 +737,7 @@ typedef enum QrGpuParticleRenderMode QR_ENUM_UINT32
     QR_GPU_PARTICLE_RENDER_BILLBOARD = 1,
     QR_GPU_PARTICLE_RENDER_RETRO_SQUARE = 2,
     QR_GPU_PARTICLE_RENDER_DEBRIS_3D = 3,
+    QR_GPU_PARTICLE_RENDER_LIQUID = 4,
 } QrGpuParticleRenderMode;
 
 typedef enum QrGpuParticleFlagBits
