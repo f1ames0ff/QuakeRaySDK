@@ -156,6 +156,80 @@ inline float ShaftDistanceAttenuation(float distance, float reach, float falloff
     return radial * window;
 }
 
+inline float ShaftDiskDistanceAttenuation(float distance, float emitterRadius, float reach, float falloff)
+{
+    if (!std::isfinite(distance) || distance < 0.0f || (reach > 0.0f && distance >= reach))
+    {
+        return 0.0f;
+    }
+
+    const float r2 = kLightShaftFalloffCoreMeters * kLightShaftFalloffCoreMeters;
+    const float f = SanitizeLightShaftFalloff(falloff);
+    const float safeRadius = (std::isfinite(emitterRadius) && emitterRadius > 0.0f) ? emitterRadius : 0.0f;
+    const float d2 = distance * distance + safeRadius * safeRadius;
+    const float radial = std::pow((1.0f + r2) / (d2 + r2), 0.5f * f);
+
+    float window = 1.0f;
+    if (reach > 0.0f)
+    {
+        const float ratio = distance / reach;
+        const float w = std::clamp(1.0f - ratio * ratio, 0.0f, 1.0f);
+        window = w * w;
+    }
+
+    return radial * window;
+}
+
+inline float SpotDiskConeCos(float axialHeight, float radialDistance, float emitterRadius)
+{
+    const float rRim = std::max(0.0f, std::fabs(radialDistance) - std::max(emitterRadius, 0.0f));
+    const float dAxis = std::sqrt(axialHeight * axialHeight + rRim * rRim);
+    if (dAxis <= 1e-6f)
+    {
+        return axialHeight >= 0.0f ? 1.0f : -1.0f;
+    }
+    return axialHeight / dAxis;
+}
+
+inline bool RectAreaFrustumDistanceAndCos(float axialHeight, float uPerp, float vPerp,
+                                          float halfU, float halfV,
+                                          float &outDist, float &outCos)
+{
+    if (!(axialHeight > 1e-4f) || !(halfU > 0.0f) || !(halfV > 0.0f))
+    {
+        outDist = 0.0f;
+        outCos = 0.0f;
+        return false;
+    }
+
+    const float uClosest = std::clamp(uPerp, -halfU, halfU);
+    const float vClosest = std::clamp(vPerp, -halfV, halfV);
+    const float du = uPerp - uClosest;
+    const float dv = vPerp - vClosest;
+    outDist = std::sqrt(axialHeight * axialHeight + du * du + dv * dv);
+    outCos = outDist > 1e-6f ? (axialHeight / outDist) : 1.0f;
+    return true;
+}
+
+inline bool ProjectorFrustumAt(float axialHeight, float radialDistance, float maskRadius,
+                               float outerCos, float &outScale, float &outCosApex)
+{
+    if (!(axialHeight > 1e-4f) || !(maskRadius > 2.5e-6f))
+    {
+        outScale = 0.0f;
+        outCosApex = 0.0f;
+        return false;
+    }
+
+    const float angleOuter = std::max(std::acos(std::clamp(outerCos, 0.001f, 1.0f)), 1e-3f);
+    const float focal = maskRadius / std::tan(angleOuter);
+    const float hApex = axialHeight + focal;
+    const float apexDist = std::sqrt(hApex * hApex + radialDistance * radialDistance);
+    outScale = focal / hApex;
+    outCosApex = apexDist > 1e-6f ? (hApex / apexDist) : 1.0f;
+    return true;
+}
+
 inline bool EncodeLightShaftCone(float angleInner, float angleOuter, bool isProjector, bool isSpot, float outCone[2])
 {
     if (outCone == nullptr)
