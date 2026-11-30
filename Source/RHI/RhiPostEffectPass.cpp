@@ -1369,31 +1369,48 @@ bool RhiPostEffectPass::SetupSimple(EffectId effect, float currentTime, bool isA
                                     float transitionDurationIn, float transitionDurationOut)
 {
     Transition &transition = effects[effect].transition;
+    const float safeTime = std::isfinite(currentTime) ? currentTime : 0.0f;
+    const float safeIn = ClampFiniteOrDefault(transitionDurationIn, 0.0f, 1e6f, 0.0f);
+    const float safeOut = ClampFiniteOrDefault(transitionDurationOut, 0.0f, 1e6f, 0.0f);
 
     const bool wasActivePreviously = transition.isCurrentlyActive;
     transition.isCurrentlyActive = isActive;
 
-    if (!wasActivePreviously && transition.isCurrentlyActive)
+    if (wasActivePreviously != transition.isCurrentlyActive)
     {
-        transition.transitionType = 0;
-        transition.transitionBeginTime = currentTime;
-        transition.transitionDuration = transitionDurationIn;
-    }
-    else if (wasActivePreviously && !transition.isCurrentlyActive)
-    {
-        transition.transitionType = 1;
-        transition.transitionBeginTime = currentTime;
-        transition.transitionDuration = transitionDurationOut;
+        transition.transitionType = transition.isCurrentlyActive ? 0u : 1u;
+        transition.transitionBeginTime = safeTime;
+        transition.transitionDuration = transition.isCurrentlyActive ? safeIn : safeOut;
     }
 
-    return
-        transition.isCurrentlyActive ||
-        (transition.transitionType == 1 && currentTime - transition.transitionBeginTime <= transition.transitionDuration);
+    if (safeTime < transition.transitionBeginTime)
+    {
+        if (!transition.isCurrentlyActive)
+        {
+            transition = {};
+            return false;
+        }
+        transition.transitionBeginTime = safeTime;
+    }
+
+    if (transition.isCurrentlyActive)
+    {
+        return true;
+    }
+
+    if (transition.transitionType == 1 && transition.transitionDuration > 0.0f &&
+        (safeTime - transition.transitionBeginTime) < transition.transitionDuration)
+    {
+        return true;
+    }
+
+    transition = {};
+    return false;
 }
 
 void RhiPostEffectPass::SetupNull(EffectId effect)
 {
-    effects[effect].transition.isCurrentlyActive = false;
+    effects[effect].transition = {};
 }
 
 nvrhi::IBindingSet *RhiPostEffectPass::SelectFramebufferBindingSet(const Target &target,
@@ -1498,6 +1515,13 @@ bool RhiPostEffectPass::RecordWipe(const WipeArgs &args)
         wipePush.startFrameId = args.currentFrameId;
         wipePush.beginTime = args.currentTime;
         wipePush.endTime = args.currentTime + args.pParams->duration;
+    }
+
+    if (args.currentTime < wipePush.beginTime)
+    {
+        wipePush.beginTime = 0.0f;
+        wipePush.endTime = 0.0f;
+        return false;
     }
 
     if (wipePush.stripWidthInPixels == 0 ||

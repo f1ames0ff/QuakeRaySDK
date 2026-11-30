@@ -516,6 +516,39 @@ void CheckVignette(nvrhi::IDevice *device, const std::string &shaders)
     }
 }
 
+template <typename RunFn, typename MatchFn>
+void CheckNonAdditiveOpticalMode(const RunFn &run, const MatchFn &matches,
+                                 uint32_t mode, float strength, const std::string &label)
+{
+    const nvrhi::Color base(0.3f, 0.2f, 0.1f, 1.0f);
+    const nvrhi::Color halo(2.0f, 0.5f, 0.25f, 1.0f);
+    const nvrhi::Color extreme(20.0f, 5.0f, 2.5f, 1.0f);
+    const nvrhi::Color bright(0.9f, 0.85f, 0.8f, 1.0f);
+    const nvrhi::Color darkGray(0.1f, 0.1f, 0.1f, 1.0f);
+    const nvrhi::Color brightGray(0.8f, 0.8f, 0.8f, 1.0f);
+    const nvrhi::Color nanColor(std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f, 1.0f);
+
+    matches(run(mode, base, halo, 0.0f), {0.3f, 0.2f, 0.1f}, label + " disabled leaves scene unchanged");
+    matches(run(mode, base, nvrhi::Color(0.0f), strength), {0.3f, 0.2f, 0.1f}, label + " zero layer is identity");
+    matches(run(mode, base, nanColor, strength), {0.3f, 0.2f, 0.1f}, label + " NaN layer leaves scene unchanged");
+
+    const auto extremeOut = run(mode, bright, extreme, strength);
+    Require(extremeOut[0] > bright.r && extremeOut[1] > bright.g && extremeOut[2] > bright.b &&
+        extremeOut[0] <= 1.0f && extremeOut[1] <= 1.0f && extremeOut[2] <= 1.0f,
+        label + " lifts highlights while staying bounded");
+
+    const auto darkOut = run(mode, darkGray, halo, strength);
+    const auto brightOut = run(mode, brightGray, halo, strength);
+    Require((brightOut[0] - brightGray.r) < (darkOut[0] - darkGray.r) * 0.35f,
+        label + " screen attenuates lift over bright base");
+
+    const auto blackHue = run(mode, nvrhi::Color(0.0f), nvrhi::Color(4.0f, 1.0f, 0.5f, 1.0f), strength);
+    Require(blackHue[0] > 0.0f && blackHue[1] > 0.0f && blackHue[2] > 0.0f &&
+        std::abs(blackHue[0] / blackHue[1] - 4.0f) < 0.02f &&
+        std::abs(blackHue[1] / blackHue[2] - 2.0f) < 0.02f,
+        label + " preserves optical source hue on black");
+}
+
 void CheckColorCompositing(nvrhi::IDevice *device, const std::string &probes)
 {
     auto layout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
@@ -590,12 +623,8 @@ void CheckColorCompositing(nvrhi::IDevice *device, const std::string &probes)
         {0.0f, 0.0f, 0.0f}, "invalid radiance input is black");
     const nvrhi::Color base(0.3f, 0.2f, 0.1f, 1.0f);
     const nvrhi::Color halo(2.0f, 0.5f, 0.25f, 1.0f);
-    matches(run(3, base, halo, 0.2f), {0.7f, 0.3f, 0.15f}, "bloom adds HDR energy without alpha");
-    matches(run(3, base, halo), {0.3f, 0.2f, 0.1f}, "disabled bloom leaves scene unchanged");
-    matches(run(3, base, base, 0.2f, false),
-        {0.3f, 0.2f, 0.1f}, "thresholdless bloom conserves uniform scene energy");
-    matches(run(3, base, nvrhi::Color(0.0f), 0.2f, false),
-        {0.24f, 0.16f, 0.08f}, "thresholdless bloom redistributes rather than adds scene energy");
+    CheckNonAdditiveOpticalMode(run, matches, 3u, 0.2f, "bloom");
+    CheckNonAdditiveOpticalMode(run, matches, 6u, 1.0f, "lens flare");
     matches(run(5, base, nvrhi::Color(1.0f, 0.15f, 0.1f, 1.0f), 0.5f),
         {0.3f, 0.115f, 0.055f}, "tint filters scene instead of adding a pale layer");
     matches(run(5, nvrhi::Color(0.0f), halo, 1.0f),
@@ -909,6 +938,8 @@ void CheckBilinearEffects(nvrhi::IDevice *device, const std::string &shaders)
     FillRect(edge, width, 26u, width, 0u, height, 0.75f);
     const std::array<uint32_t, 4> activePush = {0u, 0u, std::bit_cast<uint32_t>(0.25f), 0u};
     const std::array<uint32_t, 4> zeroPush = {1u, 0u, std::bit_cast<uint32_t>(0.25f), 0u};
+    const std::array<uint32_t, 4> staleFadeOutPush = {
+        1u, std::bit_cast<uint32_t>(50.0f), std::bit_cast<uint32_t>(2.0f), 0u};
 
     for (auto *pipeline : {radialBlur.Get(), distortedSides.Get()})
     {
@@ -921,6 +952,12 @@ void CheckBilinearEffects(nvrhi::IDevice *device, const std::string &shaders)
         Require(std::abs(idOut[(16u * width + 25u) * 4] - 0.25f) < 0.002f &&
             std::abs(idOut[(16u * width + 26u) * 4] - 0.75f) < 0.002f,
             "bilinear effect at zero progress is identity");
+
+        auto staleOut = probe.Run(pipeline, width, height, edge,
+            staleFadeOutPush.data(), sizeof(staleFadeOutPush));
+        Require(std::abs(staleOut[(16u * width + 25u) * 4] - 0.25f) < 0.002f &&
+            std::abs(staleOut[(16u * width + 26u) * 4] - 0.75f) < 0.002f,
+            "bilinear effect stays identity after backward clock reset");
     }
 
     auto blurOut = probe.Run(radialBlur, width, height, edge, activePush.data(), sizeof(activePush));
@@ -1535,10 +1572,18 @@ public:
                            float avgLum = 0.18f,
                            bool isSky = false)
     {
+        const std::vector<uint8_t> skyMask(size_t(SRC_W) * SRC_H, isSky ? 1u : 0u);
+        return RunWithSkyMask(pixels, skyMask, push, avgLum);
+    }
+
+    std::vector<float> RunWithSkyMask(const std::vector<float> &pixels,
+                                      const std::vector<uint8_t> &skyMask,
+                                      const LensFlareTestPush &push,
+                                      float avgLum = 0.18f)
+    {
         auto cmd = device->createCommandList();
         cmd->open();
         cmd->writeTexture(srcTex, 0, 0, pixels.data(), size_t(SRC_W) * sizeof(float) * 4);
-        const std::vector<uint8_t> skyMask(size_t(SRC_W) * SRC_H, isSky ? 1u : 0u);
         cmd->writeTexture(isSkyTex, 0, 0, skyMask.data(), size_t(SRC_W));
 
         ShTonemapping tm{};
@@ -1618,19 +1663,7 @@ private:
 
     void RecordStreakAndHalo(nvrhi::ICommandList *cmd, const LensFlareTestPush &push)
     {
-        if (push.anamorphicIntensity > 1e-4f)
-        {
-            DispatchBlur(cmd, bright, streakA,
-                {3u, std::bit_cast<uint32_t>(1.0f), std::bit_cast<uint32_t>(0.78f), 0u});
-            DispatchBlur(cmd, streakA, streakB,
-                {3u, std::bit_cast<uint32_t>(4.0f), std::bit_cast<uint32_t>(0.72f), 0u});
-            DispatchBlur(cmd, streakB, streakA,
-                {3u, std::bit_cast<uint32_t>(16.0f), std::bit_cast<uint32_t>(0.68f), 0u});
-        }
-        else
-        {
-            cmd->clearTextureFloat(streakA.tex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
-        }
+        cmd->clearTextureFloat(streakA.tex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
 
         if (push.arcIntensity > 1e-4f || push.ghostCount > 0u)
         {
@@ -1680,77 +1713,99 @@ void RequireWarmHuePreserved(const std::vector<float> &values, uint32_t x, uint3
 }
 
 void CheckTrueColorFlareHues(LensFlareProbe &probe,
-                             const LensFlareTestPush &defaultPush,
-                             const LensFlareTestPush &anamorphicPush)
+                             const LensFlareTestPush &defaultPush)
 {
     const std::array<float, 3> yellowRgb = {200.0f, 170.0f, 20.0f};
     const std::array<float, 3> warmWhiteRgb = {200.0f, 184.0f, 150.0f};
     for (const auto &lampColor : {yellowRgb, warmWhiteRgb})
     {
-        auto coloredLight = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
-        FillColoredRect(coloredLight, LensFlareProbe::SRC_W, 328u, 352u, 56u, 80u, lampColor);
+        auto coloredSun = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+        FillColoredRect(coloredSun, LensFlareProbe::SRC_W, 328u, 352u, 56u, 80u, lampColor);
 
-        auto circular = probe.Run(coloredLight, defaultPush);
-        RequireWarmHuePreserved(circular, 88u, 17u, "local circular glare preserves warm lamp hue");
-        RequireWarmHuePreserved(circular, 44u, 46u, "circular rim arc preserves warm lamp hue without blue shift");
-
-        auto streaked = probe.Run(coloredLight, anamorphicPush);
-        RequireWarmHuePreserved(streaked, 100u, 17u,
-            "optional horizontal streak preserves true yellow/warm-white hue without turning green or blue");
+        auto sunFlare = probe.Run(coloredSun, defaultPush, 0.18f, true);
+        RequireWarmHuePreserved(sunFlare, 88u, 17u, "sun corona preserves warm solar hue");
+        RequireWarmHuePreserved(sunFlare, 44u, 46u, "sun rim arc preserves warm solar hue without blue shift");
     }
+}
+
+void ExpectZeroFlareRgb(const std::vector<float> &values, const char *label)
+{
+    for (size_t i = 0; i < values.size(); i += 4)
+        for (size_t c = 0; c < 3; c++)
+            Require(values[i + c] < 1e-5f, label);
+}
+
+void CheckSunOnlyNonSkyRejection(LensFlareProbe &probe, const LensFlareTestPush &defaultPush)
+{
+    ExpectZeroFlareRgb(probe.Run(Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 2.0f), defaultPush, 0.005f, true),
+        "sub-threshold sky never triggers sun flare");
+
+    auto centerLamp = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+    FillRect(centerLamp, LensFlareProbe::SRC_W, 248u, 264u, 120u, 136u, 20.0f);
+    ExpectZeroFlareRgb(probe.Run(centerLamp, defaultPush, 1.5f, false),
+        "centered indoor lamp produces zero lens flare");
+
+    auto offAxisLamp = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+    FillRect(offAxisLamp, LensFlareProbe::SRC_W, 328u, 352u, 56u, 80u, 200.0f);
+    ExpectZeroFlareRgb(probe.Run(offAxisLamp, defaultPush, 0.18f, false),
+        "off-axis indoor lamp produces zero lens flare");
+
+    LensFlareTestPush anamorphicPush = defaultPush;
+    anamorphicPush.anamorphicIntensity = 0.35f;
+    auto blazingLamp = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+    FillRect(blazingLamp, LensFlareProbe::SRC_W, 248u, 264u, 120u, 136u, 300.0f);
+    ExpectZeroFlareRgb(probe.Run(blazingLamp, anamorphicPush, 0.18f, false),
+        "non-sky blazing lamp emits zero anamorphic or circular flare");
+
+    auto borderScene = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+    FillRect(borderScene, LensFlareProbe::SRC_W, 240u, 256u, 112u, 144u, 300.0f);
+    std::vector<uint8_t> borderMask(size_t(LensFlareProbe::SRC_W) * LensFlareProbe::SRC_H, 0u);
+    for (uint32_t y = 0; y < LensFlareProbe::SRC_H; y++)
+        for (uint32_t x = 256u; x < LensFlareProbe::SRC_W; x++)
+        {
+            const uint32_t cbX = ((x + (y & 1u)) & 1u) * (LensFlareProbe::SRC_W / 2u) + (x / 2u);
+            borderMask[size_t(y) * LensFlareProbe::SRC_W + cbX] = 1u;
+        }
+    ExpectZeroFlareRgb(probe.RunWithSkyMask(borderScene, borderMask, anamorphicPush, 0.18f),
+        "non-sky lamp touching sky border does not bleed flare into adjacent sky");
 }
 
 void CheckSphericalLensFlare(nvrhi::IDevice *device, const std::string &shaders)
 {
     LensFlareProbe probe(device, shaders);
     const LensFlareTestPush defaultPush;
-    const auto expectZeroRgb = [](const std::vector<float> &values, const char *label) {
-        for (size_t i = 0; i < values.size(); i += 4)
-            for (size_t c = 0; c < 3; c++)
-                Require(values[i + c] < 1e-5f, label);
-    };
     const auto lumAt = [](const std::vector<float> &values, uint32_t x, uint32_t y) {
         const size_t idx = (y * LensFlareProbe::DST_W + x) * 4u;
         return std::max({values[idx], values[idx + 1], values[idx + 2]});
     };
 
-    expectZeroRgb(probe.Run(Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 2.0f), defaultPush, 0.005f),
-        "dark-room sub-threshold never triggers lens flare");
+    CheckSunOnlyNonSkyRejection(probe, defaultPush);
 
-    auto centerLamp = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
-    FillRect(centerLamp, LensFlareProbe::SRC_W, 248u, 264u, 120u, 136u, 20.0f);
-    auto centerFlare = probe.Run(centerLamp, defaultPush, 1.5f);
-    Require(lumAt(centerFlare, 66u, 32u) > 0.005f && lumAt(centerFlare, 64u, 34u) > 0.005f,
-        "close centered bright lamp radiates isotropic local glare");
-    Require(lumAt(centerFlare, 108u, 32u) < 1e-4f,
-        "default settings produce zero pasted-on horizontal bar");
-    Require(lumAt(centerFlare, 64u, 44u) < 1e-3f, "close centered bright lamp has no vertical bleed");
-    Require(lumAt(centerFlare, 64u, 57u) < 1e-4f, "close centered bright lamp has zero vertical rim blowout");
-
-    auto offAxisLight = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
-    FillRect(offAxisLight, LensFlareProbe::SRC_W, 328u, 352u, 56u, 80u, 200.0f);
-    auto flare = probe.Run(offAxisLight, defaultPush);
+    auto offAxisSun = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+    FillRect(offAxisSun, LensFlareProbe::SRC_W, 328u, 352u, 56u, 80u, 200.0f);
+    auto flare = probe.Run(offAxisSun, defaultPush, 0.18f, true);
     const size_t centerIdx = (32u * LensFlareProbe::DST_W + 64u) * 4u;
     const size_t rimIdx = (46u * LensFlareProbe::DST_W + 44u) * 4u;
-    const size_t streakIdx = (17u * LensFlareProbe::DST_W + 100u) * 4u;
+    LensFlareTestPush coronaOnlyPush = defaultPush;
+    coronaOnlyPush.ghostCount = 0u;
+    coronaOnlyPush.arcIntensity = 0.0f;
+    coronaOnlyPush.veilingIntensity = 0.0f;
+    auto coronaOnly = probe.Run(offAxisSun, coronaOnlyPush, 0.18f, true);
     for (size_t c = 0; c < 3; c++)
-        Require(flare[centerIdx + c] < 1e-5f, "center crosshair stays clean with off-axis flare");
+        Require(std::abs(flare[centerIdx + c] - coronaOnly[centerIdx + c]) < 1e-5f,
+            "off-axis sun ghosts and rim arc stay out of center crosshair");
     Require(std::max(flare[rimIdx], flare[rimIdx + 2]) > 0.02f,
-        "off-axis intense light produces circular rim arc");
+        "off-axis intense sun produces circular rim arc");
     Require(lumAt(flare, 42u, 44u) > 0.005f && lumAt(flare, 46u, 48u) > 0.005f,
-        "circular rim arc stays continuous across adjacent angles");
+        "sun circular rim arc stays continuous across adjacent angles");
 
     LensFlareTestPush rotatedPush = defaultPush;
     rotatedPush.cameraAngle = 1.2f;
-    auto rotated = probe.Run(offAxisLight, rotatedPush);
-    Require(rotated[rimIdx] != flare[rimIdx], "cameraAngle modulates azimuthal lens shimmer");
+    auto rotated = probe.Run(offAxisSun, rotatedPush, 0.18f, true);
+    Require(rotated[rimIdx] != flare[rimIdx], "cameraAngle modulates azimuthal solar shimmer");
 
     LensFlareTestPush anamorphicPush = defaultPush;
     anamorphicPush.anamorphicIntensity = 0.35f;
-    auto anamorphic = probe.Run(offAxisLight, anamorphicPush);
-    Require(anamorphic[streakIdx + 2] > flare[streakIdx + 2] + 0.01f,
-        "explicit anamorphic intensity adds crisp horizontal lamp streak");
-
     auto sunScene = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.8f);
     FillRect(sunScene, LensFlareProbe::SRC_W, 248u, 264u, 120u, 136u, 300.0f);
     auto sunFlare = probe.Run(sunScene, anamorphicPush, 0.18f, true);
@@ -1764,11 +1819,8 @@ void CheckSphericalLensFlare(nvrhi::IDevice *device, const std::string &shaders)
         "sun corona radiates isotropically rather than stretching into a horizontal strip");
     Require(lumAt(sunFlare, 108u, 32u) < 1e-3f,
         "sun produces zero distant horizontal bar");
-    auto lampSameSpot = probe.Run(sunScene, anamorphicPush, 0.18f, false);
-    Require(lumAt(lampSameSpot, 108u, 32u) > lumAt(sunFlare, 108u, 32u) + 0.003f,
-        "non-sky bright lamp still emits horizontal streak when enabled");
 
-    CheckTrueColorFlareHues(probe, defaultPush, anamorphicPush);
+    CheckTrueColorFlareHues(probe, defaultPush);
 }
 
 void CheckLensFlareWidescreenFlank(nvrhi::IDevice *device, const std::string &shaders)
@@ -1783,18 +1835,21 @@ void CheckLensFlareWidescreenFlank(nvrhi::IDevice *device, const std::string &sh
     };
 
     const LensFlareTestPush defaultPush;
-    const auto fullFlare = probe.Run(flankScene, defaultPush);
+    const auto fullFlare = probe.Run(flankScene, defaultPush, 0.18f, true);
     Require(channelPeakAt(fullFlare, 64u, 32u) < 1e-5f,
-        "widescreen flank lamp leaves screen center clean");
+        "widescreen flank sun leaves screen center clean");
     Require(channelPeakAt(fullFlare, 39u, 32u) > 0.005f,
-        "widescreen flank lamp produces visible opposite rim arc at aspect=2.0");
+        "widescreen flank sun produces visible opposite rim arc at aspect=2.0");
 
     LensFlareTestPush rimOnlyPush = defaultPush;
     rimOnlyPush.ghostCount = 0u;
     rimOnlyPush.veilingIntensity = 0.0f;
-    const auto rimOnly = probe.Run(flankScene, rimOnlyPush);
+    const auto rimOnly = probe.Run(flankScene, rimOnlyPush, 0.18f, true);
     Require(channelPeakAt(rimOnly, 39u, 32u) > 0.005f,
-        "isolated widescreen rim arc stays visible for outer flank lamps");
+        "isolated widescreen rim arc stays visible for outer flank sun");
+
+    ExpectZeroFlareRgb(probe.Run(flankScene, defaultPush, 0.18f, false),
+        "non-sky widescreen flank lamp produces zero flare");
 }
 
 std::vector<float> ReadTextureR8(nvrhi::IDevice *device, nvrhi::ITexture *texture)

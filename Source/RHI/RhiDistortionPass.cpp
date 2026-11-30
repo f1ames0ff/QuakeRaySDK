@@ -90,7 +90,7 @@ float ComputeTransitionProgress(bool isCurrentlyActive,
         return std::clamp(std::max(elapsed, 0.001f) / safeDuration, 0.0f, 1.0f);
     }
 
-    if (transitionType == 1 && duration > 0.0f && elapsed <= duration)
+    if (transitionType == 1 && duration > 0.0f && elapsed >= 0.0f && elapsed < duration)
     {
         return 1.0f - std::clamp(std::max(elapsed, 0.001f) / safeDuration, 0.0f, 1.0f);
     }
@@ -334,6 +334,11 @@ RhiDistortionPass::WavesEval RhiDistortionPass::EvaluateWaves(const WavesInput &
 
     if (safeTime < wavesTransition.transitionBeginTime)
     {
+        if (!wavesTransition.isCurrentlyActive)
+        {
+            wavesTransition = {};
+            return result;
+        }
         wavesTransition.transitionBeginTime = safeTime;
     }
 
