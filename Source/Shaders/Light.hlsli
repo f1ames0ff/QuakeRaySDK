@@ -521,11 +521,9 @@ LightSample sampleProjectedAreaLight(const TexturedAreaLight l, const float3 sur
     r.dw = 0.0;
 
     const float3 center = getTexturedAreaLightCenter(l);
-    const DirectionAndLength centerToSurf = calcDirectionAndLength(center, surfPosition);
-    const float cosNL = dot(l.normal, centerToSurf.dir);
-    const float spotlight = getSpotFactor(max(cosNL, 0.0), l.coneCosInner, l.coneCosOuter);
-
-    if (!(spotlight > 0.0))
+    const float3 centerToSurf = surfPosition - center;
+    const float h = dot(l.normal, centerToSurf);
+    if (!(h > 1e-4))
     {
         return r;
     }
@@ -547,9 +545,18 @@ LightSample sampleProjectedAreaLight(const TexturedAreaLight l, const float3 sur
     const float angleInner = max(acos(clamp(l.coneCosInner, 0.001, 1.0)), 1e-3);
     const float maskLod = clamp((angleOuter - angleInner) / angleOuter, 0.0, 1.0) * 8.0;
     const float focal = maskRadius / tan(angleOuter);
-    const float cosNLClamped = max(cosNL, 1e-3);
-    const float3 tangentDirection = centerToSurf.dir - l.normal * cosNL;
-    const float3 pos = center + tangentDirection * (focal / cosNLClamped);
+    const float hApex = h + focal;
+    const float3 tangentOffset = centerToSurf - l.normal * h;
+    const float apexDist = sqrt(hApex * hApex + dot(tangentOffset, tangentOffset));
+    const float cosApex = hApex / max(apexDist, 1e-6);
+    const float spotlight = getSpotFactor(max(cosApex, 0.0), l.coneCosInner, l.coneCosOuter);
+
+    if (!(spotlight > 0.0))
+    {
+        return r;
+    }
+
+    const float3 pos = center + tangentOffset * (focal / hApex);
     const float3 rel = pos - l.C;
 
     const float a11 = dot(l.A, l.A);
@@ -688,6 +695,24 @@ LightSample sampleDtalGroup(const ShLightEncoded encoded, const float3 surfPosit
     return memberSample;
 }
 
+float getDiskSpotFactor(const float3 center, const float3 direction, float radius,
+                        float cosAngleInner, float cosAngleOuter, const float3 targetPos)
+{
+    const float3 rel = targetPos - center;
+    const float h = dot(rel, direction);
+    if (h <= 0.0 && cosAngleOuter >= 0.0)
+    {
+        return 0.0;
+    }
+
+    const float3 tangent = rel - direction * h;
+    const float rPerp = length(tangent);
+    const float dRim = max(rPerp - max(radius, 0.0), 0.0);
+    const float dAxis = sqrt(h * h + dRim * dRim);
+    const float cosA = dAxis > 1e-6 ? (h / dAxis) : (h >= 0.0 ? 1.0 : -1.0);
+    return getSpotFactor(cosA, cosAngleInner, cosAngleOuter);
+}
+
 LightSample sampleSpotLight(const SpotLight l, const float3 surfPosition, const float2 pointRnd)
 {
     LightSample r;
@@ -698,10 +723,11 @@ LightSample sampleSpotLight(const SpotLight l, const float3 surfPosition, const 
         r.position = l.center + getColumn(basis, 0) * disk.x + getColumn(basis, 1) * disk.y;
     }
 
+    const float spotlight = getDiskSpotFactor(
+        l.center, l.direction, l.radius, l.cosAngleInner, l.cosAngleOuter, surfPosition);
     const DirectionAndLength toLightCenter = calcDirectionAndLength(surfPosition, l.center);
-    const float cosA = max(dot(l.direction, -toLightCenter.dir), 0.0);
 
-    r.color = l.color * getSpotFactor(cosA, l.cosAngleInner, l.cosAngleOuter);
+    r.color = l.color * spotlight;
     r.dw = calcSolidAngleForSphere(l.radius, toLightCenter.len);
 
     return r;
