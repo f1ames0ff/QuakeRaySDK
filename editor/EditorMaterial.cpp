@@ -1519,8 +1519,7 @@ bool ShouldMaskEmission(const EditorMaterialParams &params, int32_t emissive)
 
 float BakeEmissionFactor(const EditorMaterialParams &params)
 {
-    return (params.enabled && (params.emissiveEnabled || params.luma)) ? params.emissiveFactor
-                                                                       : 0.0f;
+    return (params.enabled && params.emissiveEnabled) ? params.emissiveFactor : 0.0f;
 }
 
 bool ShouldBlendEmission(const EditorMaterialParams &params)
@@ -1576,7 +1575,6 @@ struct BakeNeedFlags
     bool masksGloss = false;
     bool paintsOverlay = false;
     bool fullbright = false;
-    bool uniformLightGlow = false;
     bool needsSss = false;
     bool neutralMirrorAlbedo = false;
 };
@@ -1595,8 +1593,8 @@ bool NeedsMaterialBake(const BakeNeedFlags &f)
 {
     return f.gloss >= 0 || f.wantsNormal || f.heightTex >= 0 || f.emissive >= 0 ||
            f.passesLight || f.blendsEmission || f.metalFromNormalAlpha || f.masksEmission ||
-           f.masksGloss || f.paintsOverlay || f.fullbright || f.uniformLightGlow ||
-           f.needsSss || f.neutralMirrorAlbedo;
+           f.masksGloss || f.paintsOverlay || f.fullbright || f.needsSss ||
+           f.neutralMirrorAlbedo;
 }
 
 SourceImage SelectBakeFallbackImage(const SourceImage &albedo, const SourceImage &gloss,
@@ -1970,26 +1968,6 @@ EditorMaterialEmission BuildBakeEmissionSummary(bool valid, size_t pixels, uint3
     return emissionInfo;
 }
 
-void ApplyUniformLightGlowToPixel(bool uniformLightGlow, const float lightColor[3],
-                                  float emissionFactor, uint8_t blendCode, uint8_t *albedoRgba,
-                                  float &outEmission, uint8_t &outBlend)
-{
-    if (!uniformLightGlow)
-    {
-        return;
-    }
-
-    const float glow = std::clamp(emissionFactor, 0.0f, 1.0f);
-    for (int c = 0; c < 3; c++)
-    {
-        const float target = std::clamp(lightColor[c], 0.0f, 1.0f) * 255.0f;
-        const float blended = float(albedoRgba[c]) + (target - float(albedoRgba[c])) * glow;
-        albedoRgba[c] = uint8_t(std::clamp(std::lround(blended), 0l, 255l));
-    }
-    outEmission = glow;
-    outBlend = (blendCode != 0u) ? blendCode : 2u;
-}
-
 struct BakeResolvedContext
 {
     int32_t albedo = -1;
@@ -2006,7 +1984,6 @@ struct BakeResolvedContext
     bool masksEmission = false;
     bool masksGloss = false;
     bool activeFullbright = false;
-    bool uniformLightGlow = false;
     bool emissiveIsAnimatedUnderlay = false;
     bool sssEnabled = false;
     bool needsSss = false;
@@ -2033,7 +2010,6 @@ struct BakeResolvedContext
     std::string emissiveMask;
     std::string glossMask;
     std::string sssMask;
-    float lightColor[3] = { 1.0f, 1.0f, 1.0f };
     uint32_t targetWidth = 0;
     uint32_t targetHeight = 0;
 };
@@ -2190,12 +2166,6 @@ void ComputeBakeTargetDimensions(const BakeResolvedContext &ctx, uint32_t &outW,
     outH = h;
 }
 
-bool ComputeUniformLightGlow(const EditorMaterialParams &params, int32_t emissive,
-                             bool masksEmission, bool activeFullbright)
-{
-    return params.enabled && params.luma && emissive < 0 && !masksEmission && !activeFullbright;
-}
-
 void PopulateBakeScalarsAndMasks(const EditorMaterialParams &params, bool paintsOverlay,
                                  BakeResolvedContext &out)
 {
@@ -2224,10 +2194,6 @@ void PopulateBakeScalarsAndMasks(const EditorMaterialParams &params, bool paints
     if (out.sssEnabled)
     {
         out.sssMask = SerializeFactorBlocks(params.sssBlocks);
-    }
-    if (out.uniformLightGlow)
-    {
-        std::copy_n(params.lightColor, 3, out.lightColor);
     }
 }
 
@@ -2318,8 +2284,6 @@ void PopulateBakeFeatureFlags(
     out.masksEmission = ShouldMaskEmission(params, out.emissive);
     out.masksGloss = ShouldMaskGloss(params, out.gloss);
     out.activeFullbright = params.emissiveEnabled && HasActiveFullbright(out.albedoTex);
-    out.uniformLightGlow = ComputeUniformLightGlow(params, out.emissive, out.masksEmission,
-                                                   out.activeFullbright);
     out.needsSss = ShouldBakeSss(params, out.normal, out.sssTex, out.glass);
     out.heightTex = (!out.glass && !out.needsSss) ? resolveTexture(params.heightTexture) : -1;
 }
@@ -2361,7 +2325,6 @@ bool ResolveBakeContext(const std::string &name, const EditorMaterialParams &par
                                    out.masksGloss,
                                    paintsOverlay,
                                    NeedsFullbrightBake(out.albedoTex, params),
-                                   out.uniformLightGlow,
                                    out.needsSss,
                                    out.neutralMirrorAlbedo };
     if (!NeedsMaterialBake(needFlags))
@@ -2436,7 +2399,7 @@ void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeR
     const uint8_t blendCode = params.lumaBlend < 0 ? 0 : uint8_t(params.lumaBlend + 1);
     const bool metalFromNormalAlpha =
         params.glossEnabled && params.metalnessFromNormalAlpha && ctx.normalImage.Valid();
-    const bool emitEnabled = params.enabled && (params.emissiveEnabled || ctx.uniformLightGlow);
+    const bool emitEnabled = params.enabled && params.emissiveEnabled;
 
     std::vector<float> colorEmission;
     std::vector<uint8_t> colorBlend;
@@ -2498,10 +2461,6 @@ void RasterizeMaterialBakePixels(const EditorMaterialParams &params, const BakeR
             AccumulatePixelEmissionStats(emissRgb, hasEmissRgb, emission, albedoData.data() + offset,
                                          x, y, emissAccum);
 
-            ApplyUniformLightGlowToPixel(ctx.uniformLightGlow, params.lightColor, ctx.emission,
-                                         blendCode, albedoData.data() + offset, emission,
-                                         pixelBlend);
-
             rmeData[offset + 0] = uint8_t(std::min(255.0f, std::max(0.0f, roughness * 255.0f)));
             rmeData[offset + 1] = uint8_t(std::min(255.0f, std::max(0.0f, metallic * 255.0f)));
             rmeData[offset + 2] = uint8_t(std::min(255.0f, std::max(0.0f, emission * 255.0f)));
@@ -2548,8 +2507,6 @@ QrMaterial EditorMaterialBakes::Get(QrInstance instance, const std::string &name
     key.lumaBlend = params.lumaBlend;
     key.metalnessFromNormalAlpha = params.glossEnabled && params.metalnessFromNormalAlpha;
     key.enabled = params.enabled;
-    key.uniformLightGlow = ctx.uniformLightGlow;
-    std::copy_n(ctx.lightColor, 3, key.lightColor);
     key.sssEnabled = ctx.sssEnabled;
     key.emissiveMask = ctx.emissiveMask;
     key.glossMask = ctx.glossMask;
@@ -2602,8 +2559,8 @@ QrMaterial EditorMaterialBakes::Get(QrInstance instance, const std::string &name
 
     const size_t pixels = size_t(ctx.targetWidth) * size_t(ctx.targetHeight);
     const bool emissionValid = IsBakeEmissionValid(
-        key.enabled && (params.emissiveEnabled || ctx.uniformLightGlow), ctx.emissiveImage.Valid(),
-        hasColorEmission, ctx.activeFullbright, emissAccum.meanBase);
+        key.enabled && params.emissiveEnabled, ctx.emissiveImage.Valid(), hasColorEmission,
+        ctx.activeFullbright, emissAccum.meanBase);
     const EditorMaterialEmission emissionInfo = BuildBakeEmissionSummary(
         emissionValid, pixels, ctx.targetWidth, ctx.targetHeight, emissAccum);
 

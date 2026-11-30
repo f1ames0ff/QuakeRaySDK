@@ -753,6 +753,199 @@ bool BuildCelestialDirectionalLight(const EditorRenderSettings &settings, const 
     return false;
 }
 
+enum class ForceRasterSplitKind
+{
+    AllTraced,
+    AllRasterized,
+    Mixed,
+};
+
+struct ForceRasterSplitResult
+{
+    ForceRasterSplitKind kind = ForceRasterSplitKind::AllTraced;
+    std::vector<QrVertex> tracedVerts;
+    std::vector<uint32_t> tracedIndices;
+    std::vector<QrVertex> rasterVerts;
+    std::vector<uint32_t> rasterIndices;
+};
+
+bool FaceIsForceRasterized(const EditorSurfaceFace &face, bool materialForceRasterize,
+                           const std::vector<uint32_t> &rasterizedAliasIds)
+{
+    return face.aliasInstanceId != 0u &&
+           (materialForceRasterize || std::binary_search(rasterizedAliasIds.begin(),
+                                                         rasterizedAliasIds.end(),
+                                                         face.aliasInstanceId));
+}
+
+bool HasExplicitFaceIndexRanges(const EditorSurface &surface)
+{
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        if (face.positions.size() >= 3u &&
+            (face.indexCount == 0u ||
+             uint64_t(face.firstIndex) + uint64_t(face.indexCount) > surface.indices.size()))
+        {
+            return false;
+        }
+    }
+    return !surface.faces.empty();
+}
+
+bool HasSequentialFaceIndexCounts(const EditorSurface &surface)
+{
+    uint64_t total = 0u;
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        if (face.positions.size() >= 3u)
+        {
+            total += uint64_t(face.positions.size() - 2u) * 3u;
+        }
+    }
+    return total > 0u && total == uint64_t(surface.indices.size());
+}
+
+void CompactSurfaceSubset(const EditorSurface &surface, const std::vector<uint32_t> &srcIndices,
+                          std::vector<QrVertex> &outVerts, std::vector<uint32_t> &outIndices)
+{
+    outVerts.clear();
+    outIndices.clear();
+    if (srcIndices.empty() || surface.vertices.empty())
+    {
+        return;
+    }
+
+    std::vector<uint32_t> remap(surface.vertices.size(), UINT32_MAX);
+    outIndices.reserve(srcIndices.size());
+    for (const uint32_t idx : srcIndices)
+    {
+        if (idx >= surface.vertices.size())
+        {
+            continue;
+        }
+        if (remap[idx] == UINT32_MAX)
+        {
+            remap[idx] = uint32_t(outVerts.size());
+            outVerts.push_back(surface.vertices[idx]);
+        }
+        outIndices.push_back(remap[idx]);
+    }
+}
+
+void AppendFaceTriangleFan(const EditorSurfaceFace &face, std::vector<QrVertex> &outVerts,
+                           std::vector<uint32_t> &outIndices)
+{
+    if (face.positions.size() < 3u)
+    {
+        return;
+    }
+    const uint32_t base = uint32_t(outVerts.size());
+    const size_t count = face.positions.size();
+    for (size_t i = 0; i < count; i++)
+    {
+        QrVertex v = {};
+        std::copy_n(face.positions[i].data, 3, v.position);
+        std::copy_n(face.normal, 3, v.normal);
+        if (i < face.texCoords.size())
+        {
+            v.texCoord[0] = face.texCoords[i].data[0];
+            v.texCoord[1] = face.texCoords[i].data[1];
+        }
+        v.packedColor = 0xFFFFFFFFu;
+        v.cluster = face.cluster;
+        outVerts.push_back(v);
+    }
+    for (size_t c = 1; c + 1 < count; c++)
+    {
+        outIndices.push_back(base);
+        outIndices.push_back(base + uint32_t(c));
+        outIndices.push_back(base + uint32_t(c + 1));
+    }
+}
+
+void CollectMixedIndexedSubsets(const EditorSurface &surface, bool explicitRanges,
+                                bool materialForceRasterize,
+                                const std::vector<uint32_t> &rasterizedAliasIds,
+                                ForceRasterSplitResult &out)
+{
+    std::vector<uint32_t> rawTraced;
+    std::vector<uint32_t> rawRaster;
+    uint32_t cursor = 0u;
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        const uint32_t count =
+            explicitRanges
+                ? face.indexCount
+                : (face.positions.size() >= 3u ? uint32_t(face.positions.size() - 2u) * 3u : 0u);
+        const uint32_t first = explicitRanges ? face.firstIndex : cursor;
+        cursor += count;
+        std::vector<uint32_t> &dst =
+            FaceIsForceRasterized(face, materialForceRasterize, rasterizedAliasIds) ? rawRaster
+                                                                                     : rawTraced;
+        dst.insert(dst.end(), surface.indices.begin() + first,
+                   surface.indices.begin() + first + count);
+    }
+    CompactSurfaceSubset(surface, rawTraced, out.tracedVerts, out.tracedIndices);
+    CompactSurfaceSubset(surface, rawRaster, out.rasterVerts, out.rasterIndices);
+}
+
+ForceRasterSplitResult SplitSurfaceForceRasterized(
+    const EditorSurface &surface, bool materialForceRasterize,
+    const std::vector<uint32_t> &rasterizedAliasIds)
+{
+    ForceRasterSplitResult out;
+    if (surface.faces.empty() || (!materialForceRasterize && rasterizedAliasIds.empty()))
+    {
+        return out;
+    }
+
+    bool anyTraced = false;
+    bool anyRasterized = false;
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        if (FaceIsForceRasterized(face, materialForceRasterize, rasterizedAliasIds))
+        {
+            anyRasterized = true;
+        }
+        else
+        {
+            anyTraced = true;
+        }
+    }
+
+    if (!anyRasterized)
+    {
+        return out;
+    }
+    if (!anyTraced)
+    {
+        out.kind = ForceRasterSplitKind::AllRasterized;
+        return out;
+    }
+
+    out.kind = ForceRasterSplitKind::Mixed;
+    const bool explicitRanges = HasExplicitFaceIndexRanges(surface);
+    if (explicitRanges || HasSequentialFaceIndexCounts(surface))
+    {
+        CollectMixedIndexedSubsets(surface, explicitRanges, materialForceRasterize,
+                                   rasterizedAliasIds, out);
+        return out;
+    }
+
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        if (FaceIsForceRasterized(face, materialForceRasterize, rasterizedAliasIds))
+        {
+            AppendFaceTriangleFan(face, out.rasterVerts, out.rasterIndices);
+        }
+        else
+        {
+            AppendFaceTriangleFan(face, out.tracedVerts, out.tracedIndices);
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings &settings,
@@ -816,6 +1009,23 @@ bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
     }
     levelEffects = GenerateLavaHeatEffectsFromScene(scene);
     hasSavedEffects = false;
+    return true;
+}
+
+bool EditorSceneRuntime::ExtractBspLightsMemory(const std::vector<uint8_t> &bytes,
+                                                const std::string &sourceName,
+                                                const EditorSceneLoadOptions &options,
+                                                std::string &error)
+{
+    std::vector<EditorLight> extracted;
+    if (!ExtractEditorSceneBspLightsMemory(bytes, sourceName, scene, extracted, error, options))
+    {
+        return false;
+    }
+
+    scene.bspLights = std::move(extracted);
+    scene.bspLightsExtracted = true;
+    scene.bspLightsMultiplayer = options.multiplayer;
     return true;
 }
 
@@ -1314,6 +1524,181 @@ EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
     return result;
 }
 
+EditorSceneRuntime::ForceRasterizedBatch EditorSceneRuntime::MakeForceRasterizedBatch(
+    const EditorSurface &surface, const EditorMaterialParams &params, QrMaterial material,
+    std::vector<QrVertex> &&verts, std::vector<uint32_t> &&indices)
+{
+    ForceRasterizedBatch batch;
+    batch.meterVertices = std::move(verts);
+    for (QrVertex &v : batch.meterVertices)
+    {
+        v.position[0] = EditorMetersLength(v.position[0]);
+        v.position[1] = EditorMetersLength(v.position[1]);
+        v.position[2] = EditorMetersLength(v.position[2]);
+    }
+    batch.indices = std::move(indices);
+    batch.material = material;
+    const float base = std::max(0.0f, params.baseFactor);
+    batch.color = { base, base, base, 1.0f };
+    batch.texCoordScale = { params.textureScaleU, params.textureScaleV };
+    batch.texCoordOffset = { params.textureOffsetU, params.textureOffsetV };
+    batch.pipelineState =
+        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
+    if (surface.kind == EditorSurfaceKind::Fence)
+    {
+        batch.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_ALPHA_TEST;
+    }
+    if (params.textureScaleU != 1.0f || params.textureScaleV != 1.0f ||
+        params.textureOffsetU != 0.0f || params.textureOffsetV != 0.0f)
+    {
+        batch.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM;
+    }
+    return batch;
+}
+
+std::vector<uint32_t> EditorSceneRuntime::CollectForceRasterizedAliasInstances() const
+{
+    std::vector<uint32_t> ids;
+    if (scene.aliasInstances.empty())
+    {
+        return ids;
+    }
+
+    for (const EditorAliasInstance &inst : scene.aliasInstances)
+    {
+        if (inst.aliasInstanceId == 0u)
+        {
+            continue;
+        }
+        int32_t matIdx = materials.IndexOf(inst.textureName);
+        if (matIdx < 0 && !inst.modelName.empty())
+        {
+            matIdx = materials.IndexOf(inst.modelName);
+        }
+        if (matIdx >= 0 && materials.At(size_t(matIdx)).forceRasterize)
+        {
+            ids.push_back(inst.aliasInstanceId);
+        }
+    }
+
+    for (const EditorLight &light : scene.lights)
+    {
+        if (!light.forceRasterize)
+        {
+            continue;
+        }
+        for (const EditorAliasInstance &inst : scene.aliasInstances)
+        {
+            if (inst.aliasInstanceId == 0u)
+            {
+                continue;
+            }
+            const bool matched = light.emitterUniqueID != 0u
+                                     ? (inst.uniqueID == light.emitterUniqueID)
+                                     : EditorMapLightMatchesAliasInstance(light, inst);
+            if (matched)
+            {
+                ids.push_back(inst.aliasInstanceId);
+            }
+        }
+    }
+
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+bool EditorSceneRuntime::HasForceRasterizedSurfaces() const
+{
+    return !m_forceRasterizedBatches.empty();
+}
+
+bool EditorSceneRuntime::HasForceRasterizedSetChanged() const
+{
+    return CollectForceRasterizedAliasInstances() != m_uploadedForceRasterizedAliasIds;
+}
+
+void EditorSceneRuntime::UploadForceRasterizedSurfaces(QrInstance instance) const
+{
+    if (instance == nullptr)
+    {
+        return;
+    }
+    for (const ForceRasterizedBatch &batch : m_forceRasterizedBatches)
+    {
+        if (batch.meterVertices.empty() || batch.indices.empty() ||
+            batch.material == QR_NO_MATERIAL)
+        {
+            continue;
+        }
+        QrRasterizedGeometryUploadInfo upload = {};
+        upload.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+        upload.vertexCount = uint32_t(batch.meterVertices.size());
+        upload.pVertices = batch.meterVertices.data();
+        upload.indexCount = uint32_t(batch.indices.size());
+        upload.pIndices = batch.indices.data();
+        upload.transform.matrix[0][0] = 1.0f;
+        upload.transform.matrix[1][1] = 1.0f;
+        upload.transform.matrix[2][2] = 1.0f;
+        upload.color = batch.color;
+        upload.texCoordScale[0] = batch.texCoordScale.data[0];
+        upload.texCoordScale[1] = batch.texCoordScale.data[1];
+        upload.texCoordOffset[0] = batch.texCoordOffset.data[0];
+        upload.texCoordOffset[1] = batch.texCoordOffset.data[1];
+        upload.material = batch.material;
+        upload.pipelineState = batch.pipelineState;
+        qrUploadRasterizedGeometry(instance, &upload, nullptr, nullptr);
+    }
+}
+
+EditorSceneRuntime::TracedUploadSlice EditorSceneRuntime::PartitionSurfaceForUpload(
+    const EditorSurface &surface, const EditorMaterialParams &params, QrMaterial material,
+    std::vector<QrVertex> &tracedVertsScratch, std::vector<uint32_t> &tracedIndicesScratch)
+{
+    TracedUploadSlice slice;
+    ForceRasterSplitResult split = SplitSurfaceForceRasterized(
+        surface, params.forceRasterize, m_uploadedForceRasterizedAliasIds);
+    if (split.kind == ForceRasterSplitKind::AllRasterized)
+    {
+        if (!surface.vertices.empty() && !surface.indices.empty())
+        {
+            m_forceRasterizedBatches.push_back(MakeForceRasterizedBatch(
+                surface, params, material, std::vector<QrVertex>(surface.vertices),
+                std::vector<uint32_t>(surface.indices)));
+        }
+        return slice;
+    }
+
+    if (split.kind == ForceRasterSplitKind::Mixed)
+    {
+        if (!split.rasterVerts.empty() && !split.rasterIndices.empty())
+        {
+            m_forceRasterizedBatches.push_back(MakeForceRasterizedBatch(
+                surface, params, material, std::move(split.rasterVerts),
+                std::move(split.rasterIndices)));
+        }
+        if (split.tracedVerts.empty() || split.tracedIndices.empty())
+        {
+            return slice;
+        }
+        tracedVertsScratch = std::move(split.tracedVerts);
+        tracedIndicesScratch = std::move(split.tracedIndices);
+        slice.verts = tracedVertsScratch.data();
+        slice.vertCount = uint32_t(tracedVertsScratch.size());
+        slice.indices = tracedIndicesScratch.data();
+        slice.indexCount = uint32_t(tracedIndicesScratch.size());
+        slice.hasTraced = true;
+        return slice;
+    }
+
+    slice.verts = surface.vertices.data();
+    slice.vertCount = uint32_t(surface.vertices.size());
+    slice.indices = surface.indices.data();
+    slice.indexCount = uint32_t(surface.indices.size());
+    slice.hasTraced = true;
+    return slice;
+}
+
 bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
                                                size_t surfaceIndex, QrMaterial fallbackMaterial,
                                                std::vector<QrVertex> &meterVertices,
@@ -1337,6 +1722,15 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
     const QrMaterial material = SurfaceMaterialWithOverride(instance, assets, surface,
                                                             effectiveParams, fallbackMaterial);
 
+    std::vector<QrVertex> tracedVertsScratch;
+    std::vector<uint32_t> tracedIndicesScratch;
+    const TracedUploadSlice slice = PartitionSurfaceForUpload(
+        surface, params, material, tracedVertsScratch, tracedIndicesScratch);
+    if (!slice.hasTraced)
+    {
+        return true;
+    }
+
     const bool isSkySurface = surface.kind == EditorSurfaceKind::Sky;
     QrGeometryUploadInfo upload = {};
     upload.uniqueID = uint32_t(surfaceIndex) + 1u;
@@ -1346,10 +1740,10 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
     upload.geomType = QR_GEOMETRY_TYPE_STATIC;
     upload.visibilityType =
         isSkySurface ? QR_GEOMETRY_VISIBILITY_TYPE_SKY : QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-    upload.vertexCount = uint32_t(surface.vertices.size());
-    upload.pVertices = surface.vertices.data();
-    upload.indexCount = uint32_t(surface.indices.size());
-    upload.pIndices = surface.indices.data();
+    upload.vertexCount = slice.vertCount;
+    upload.pVertices = slice.verts;
+    upload.indexCount = slice.indexCount;
+    upload.pIndices = slice.indices;
     upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
     upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     upload.geomMaterial.layerMaterials[0] = material;
@@ -1427,6 +1821,9 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
     }
 
     materialBakes.BeginPass();
+    m_forceRasterizedBatches.clear();
+    BuildEmissiveLights(instance, assets, fallbackMaterial, log);
+    m_uploadedForceRasterizedAliasIds = CollectForceRasterizedAliasInstances();
     uint32_t uploadedSurfaces = 0;
     std::vector<QrVertex> meterVertices;
     for (size_t i = 0; i < scene.surfaces.size(); i++)
@@ -1470,7 +1867,6 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
     }
 
     EmitLog(log, "geometry upload: " + std::to_string(uploadedSurfaces) + " surfaces");
-    BuildEmissiveLights(instance, assets, fallbackMaterial, log);
 
     const QrResult submitResult = qrSubmitStaticGeometries(instance);
     if (submitResult == QR_SUCCESS)
@@ -1696,11 +2092,18 @@ void EditorSceneRuntime::UploadWorldOverlays(
     QrInstance instance, const EditorAssetSource &assets, const EditorCameraBasis &cam,
     float timeSeconds, const std::vector<const std::vector<EditorTexture> *> *extraTextureLists)
 {
-    const EditorOverlaySceneUploadOptions options{
-        &scene, &materials, &assets, &cam, settings.truelight > 0.0f, settings.emissiveNee,
-        timeSeconds, extraTextureLists,
-    };
-    UploadEditorOverlaySurfaces(instance, options, overlayCache);
+    if (!scene.overlaySurfaces.empty())
+    {
+        const EditorOverlaySceneUploadOptions options{
+            &scene, &materials, &assets, &cam, settings.truelight > 0.0f, settings.emissiveNee,
+            timeSeconds, extraTextureLists,
+        };
+        UploadEditorOverlaySurfaces(instance, options, overlayCache);
+    }
+    if (!m_forceRasterizedBatches.empty())
+    {
+        UploadForceRasterizedSurfaces(instance);
+    }
 }
 
 void EditorSceneRuntime::AdvanceCelestialClock(float deltaSeconds)
@@ -2249,6 +2652,8 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
     emitterLightOverrides.clear();
     customLights.clear();
     m_dynamicMaterialCache.clear();
+    m_uploadedForceRasterizedAliasIds.clear();
+    m_forceRasterizedBatches.clear();
     m_activeDocIndex = {};
     m_baseDocIndex = {};
     scene = EditorScene{};
@@ -2264,6 +2669,8 @@ void EditorSceneRuntime::ResetGpuHandlesOnly()
     textureIndexByName.clear();
     missingExternalTextures.clear();
     m_dynamicMaterialCache.clear();
+    m_uploadedForceRasterizedAliasIds.clear();
+    m_forceRasterizedBatches.clear();
     overlayCache.ResetHandlesOnly();
     skySolidMaterial = QR_NO_MATERIAL;
     skyAlphaMaterial = QR_NO_MATERIAL;

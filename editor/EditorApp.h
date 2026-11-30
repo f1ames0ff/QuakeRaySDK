@@ -245,10 +245,20 @@ private:
     void DrawSessionBar();
     void DrawSessionPrompt();
     void DrawResetPrompt();
-    // The game's regen_prompt: a question whose "Yes" marks every model in the list as a light
-    // material and writes their entries, the way QRE_RegenerateLights does.
+    // Confirmation prompt that extracts predefined map lights on demand and writes them to
+    // qray.lights.yaml.
     void DrawRegenPrompt();
     void RegenerateLightModels();
+    std::vector<std::string> ActiveLightModels() const;
+    void ResetLightModelsToDefault();
+    bool EnsureBspLightsExtracted();
+    const EditorAliasInstance *FindSelectedAliasInstance() const;
+    void EnableEmitterLightsByUniqueIds(const std::vector<uint64_t> &uids);
+    void GenerateOrRestoreLightForAliasInstance(uint32_t aliasInstanceId);
+    void RegenerateConfiguredModelLights();
+    void DrawSelectedModelLightAction(const std::string *expectedMaterialName = nullptr);
+    void HandleEntityLightActionButton(EditorLight &light, int32_t action, bool isProtected);
+    void DrawSelectedMapEntityLightSection(EditorLight &light, const EditorLight *base);
     void DrawNotification();
     void Notify(const std::string &text);
     // The Entity tab of the game editor: every light the frame uploads, map lights first, and
@@ -280,6 +290,7 @@ private:
     void DrawViewportOverlay();
     void DrawViewportMarquee(ImDrawList *draw, float width, float height) const;
     void ClearSelection();
+    void ClearLightSelection();
 
     // Projects a world point the way ViewBasis casts a ray, so an overlay marker or a gizmo grab
     // lands on the geometry the click resolved. False when the point is behind the camera.
@@ -776,9 +787,11 @@ private:
     // The reset question the game's tab bar opens when the open tab is clicked again: 1 shows the
     // prompt, 0 means no prompt, and Escape returns to editing like the game's own dialog.
     int32_t m_resetPrompt = 0;
-    // The regenerate question: 1 shows it, 0 means none. Restores standard predefined lights from
+    // Generate-from-map prompt: 1 shows it, 0 means none. Extracts predefined lights from
     // the map into `m_scene.lights` and writes them to qray.lights.yaml.
     int32_t m_regenPrompt = 0;
+    std::string m_lightModelsText;
+    bool m_lightModelsInitialized = false;
     // The panel tab that was open last frame: a click that lands on it again is the reset
     // gesture rather than a switch to another tab.
     std::string m_activePanelTab;
@@ -805,6 +818,7 @@ private:
     int32_t m_selectedFace = -1;
     int32_t m_selectedLight = -1;
     std::vector<int32_t> m_selectedLights;
+    bool m_mapLightGroupEdit = false;
     int32_t m_hoverSurface = -1;
     int32_t m_hoverFace = -1;
     int32_t m_hoverLight = -1;
