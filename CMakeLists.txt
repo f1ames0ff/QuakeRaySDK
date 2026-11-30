@@ -110,8 +110,11 @@ set(renderer_SOURCES
     Source/RHI/RhiCloudShadowBinding.cpp
     Source/RHI/RhiDecalPass.cpp
     Source/RHI/RhiDescriptors.cpp
+    Source/RHI/RhiDistortionPass.cpp
     Source/RHI/RhiFrameContext.cpp
     Source/RHI/RhiFsrPass.cpp
+    Source/RHI/RhiLensFlarePass.cpp
+    Source/RHI/RhiMotionBlurPass.cpp
     Source/RHI/RhiPipeline.cpp
     Source/RHI/RhiPostEffectPass.cpp
     Source/RHI/RhiProceduralSkyPass.cpp
@@ -300,6 +303,13 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_spatial_contract_tests PRIVATE Include Source)
     add_test(NAME qray_spatial_contract_tests COMMAND qray_spatial_contract_tests)
     set_tests_properties(qray_spatial_contract_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_distortion_tests Tests/DistortionTests.cpp)
+    target_compile_features(qray_distortion_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_distortion_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_distortion_tests PRIVATE Include Source)
+    add_test(NAME qray_distortion_tests COMMAND qray_distortion_tests)
+    set_tests_properties(qray_distortion_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_subsurface_tests Tests/SubsurfaceTests.cpp editor/EditorMaterial.cpp
         editor/Assets.cpp editor/Scene.cpp Source/Stb/stb_image.cpp)

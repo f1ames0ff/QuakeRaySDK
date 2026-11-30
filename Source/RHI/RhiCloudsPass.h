@@ -108,6 +108,9 @@ public:
                 uint32_t quality = 2);
 
     static std::array<float, 4> MakeShadowPlacement(const LayerParams &params);
+    std::array<float, 4> ResolveShadowPlacement(const LayerParams &params,
+                                                const ShadowParams &shadowParams,
+                                                uint32_t requestedQuality = 2) const;
 
     nvrhi::ITexture *GetLayerTexture() const { return layerTexture.Get(); }
     nvrhi::ISampler *GetLayerSampler() const { return layerSampler.Get(); }
@@ -152,6 +155,7 @@ private:
     bool shadowValid = false;
     uint32_t quality = 2;
     uint32_t nextLayerFacePhase = 0;
+    uint32_t pendingLayerPhases = 0;
 };
 
 static_assert(sizeof(RhiCloudsPass::LayerParams) == 528,

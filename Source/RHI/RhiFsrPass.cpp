@@ -67,6 +67,57 @@ const char *const FSR_IMAGE_DEBUG_NAMES[FSR_IMAGE_COUNT] =
     "UPSCALED_PING",
 };
 
+VkFormat MapReactiveMaskFormat(nvrhi::Format format)
+{
+    switch (format)
+    {
+        case nvrhi::Format::R8_UNORM:
+            return VK_FORMAT_R8_UNORM;
+        case nvrhi::Format::RGBA8_UNORM:
+            return VK_FORMAT_R8G8B8A8_UNORM;
+        case nvrhi::Format::R16_FLOAT:
+            return VK_FORMAT_R16_SFLOAT;
+        default:
+            return VK_FORMAT_UNDEFINED;
+    }
+}
+
+bool BuildReactiveMask(nvrhi::ITexture *pReactiveMask,
+                       const ResolutionState &resolutionState,
+                       const RhiFsrPass::PrintFunction &print,
+                       bool &warnedInvalidReactiveMask,
+                       FidelityFX::FsrReactiveMask &outMask)
+{
+    if (pReactiveMask == nullptr)
+    {
+        return false;
+    }
+
+    const nvrhi::TextureDesc &desc = pReactiveMask->getDesc();
+    const VkFormat vkFormat = MapReactiveMaskFormat(desc.format);
+    const VkImage image = static_cast<VkImage>(
+        pReactiveMask->getNativeObject(nvrhi::ObjectTypes::VK_Image).pointer);
+
+    if (vkFormat == VK_FORMAT_UNDEFINED ||
+        image == VK_NULL_HANDLE ||
+        desc.width != resolutionState.renderWidth ||
+        desc.height != resolutionState.renderHeight)
+    {
+        if (!warnedInvalidReactiveMask)
+        {
+            warnedInvalidReactiveMask = true;
+            LogMessage(print, "Warning: RHI: ignoring invalid FSR reactive mask texture");
+        }
+        return false;
+    }
+
+    outMask.image = image;
+    outMask.format = vkFormat;
+    outMask.width = desc.width;
+    outMask.height = desc.height;
+    return true;
+}
+
 }
 
 RhiFsrPass::RhiFsrPass() = default;
@@ -131,58 +182,32 @@ bool RhiFsrPass::Create(nvrhi::IDevice *pDevice,
     return true;
 }
 
-bool RhiFsrPass::Render(nvrhi::ICommandList *pCommandList,
-                        uint32_t frameIndex,
-                        const Framebuffers *pFramebuffers,
-                        const RenderResolutionHelper &renderResolution,
-                        QrFloat2D jitterOffset,
-                        float timeDelta,
-                        float nearPlane,
-                        float farPlane,
-                        float fovVerticalRad,
-                        bool resetAccumulation)
+bool RhiFsrPass::Render(const RenderParams &params)
 {
-    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    ResolutionState resolutionState = {};
+    if (!ValidateRenderInputs(params, resolutionState))
     {
         return false;
     }
 
-    if (pFramebuffers == nullptr)
-    {
-        if (!warnedMissingFramebuffers)
-        {
-            warnedMissingFramebuffers = true;
-            LogMessage(print, "Warning: RHI: the FSR pass got no engine framebuffers, the upscale is skipped");
-        }
-        return false;
-    }
-
-    // The resolution the host sized the framebuffers and the uniform for. `GetResolutionState` is
-    // the same four values `FSR::Apply` receives through the helper (FSR.cpp:404-418); a zero one
-    // means the frame has no usable size yet and neither the images nor the dispatch can exist.
-    const ResolutionState resolutionState = renderResolution.GetResolutionState();
-    if (resolutionState.renderWidth == 0 || resolutionState.renderHeight == 0 ||
-        resolutionState.upscaledWidth == 0 || resolutionState.upscaledHeight == 0)
+    Target &target = targets[params.frameIndex];
+    if (!PrepareTarget(params.frameIndex, target, *params.pFramebuffers, resolutionState))
     {
         return false;
     }
 
-    Target &target = targets[frameIndex];
-    if (!PrepareTarget(frameIndex, target, *pFramebuffers, resolutionState))
-    {
-        return false;
-    }
+    FidelityFX::FsrReactiveMask reactiveMask = {};
+    const bool hasReactiveMask = BuildReactiveMask(
+        params.pReactiveMask, resolutionState, print, warnedInvalidReactiveMask, reactiveMask);
+    nvrhi::ITexture *const activeReactiveTexture = hasReactiveMask ? params.pReactiveMask : nullptr;
 
-    // The interop discipline (the class comment): declare the engine's resting state for all four
-    // wraps, queue the same-state UAV requirement for each and flush every barrier NVRHI still
-    // holds pending on this list - before the native FFX call records its own barriers.
-    AnnounceAndFlushStates(pCommandList, target);
+    // The interop discipline (the class comment): declare the engine's resting state for all
+    // wraps (and flush the optional reactive mask to UnorderedAccess) before the native FFX call
+    // records its own barriers.
+    AnnounceAndFlushStates(params.pCommandList, target, activeReactiveTexture);
 
-    // The open VkCommandBuffer of the very list NVRHI records to (vulkan-commandlist.cpp:50-58).
-    // Fetched after the flush so the engine's own barriers are recorded after every NVRHI barrier
-    // of the frame.
     const VkCommandBuffer nativeCmdBuffer = static_cast<VkCommandBuffer>(
-        pCommandList->getNativeObject(nvrhi::ObjectTypes::VK_CommandBuffer).pointer);
+        params.pCommandList->getNativeObject(nvrhi::ObjectTypes::VK_CommandBuffer).pointer);
 
     if (nativeCmdBuffer == VK_NULL_HANDLE)
     {
@@ -194,81 +219,52 @@ bool RhiFsrPass::Render(nvrhi::ICommandList *pCommandList,
         return false;
     }
 
-    // `FSR::Apply` takes `const std::shared_ptr<Framebuffers>&` although it only dereferences it -
-    // it reads the images through `GetImageHandles`/`GetImage` and never stores or copies the
-    // pointer (FSR.cpp:399-439) - so the module passes a non-owning alias of the registry it was
-    // handed: the aliasing constructor of an empty shared_ptr allocates no control block and
-    // carries no ownership, and the engine object stays alive through the host for the call's
-    // duration.
-    const std::shared_ptr<Framebuffers> framebuffersAlias{
-        std::shared_ptr<Framebuffers>{}, const_cast<Framebuffers *>(pFramebuffers)};
+    FidelityFX::FsrApplyParams applyParams;
+    applyParams.cmd = nativeCmdBuffer;
+    applyParams.frameIndex = params.frameIndex;
+    applyParams.pFramebuffers = params.pFramebuffers;
+    applyParams.pRenderResolution = params.pRenderResolution;
+    applyParams.jitterOffset = params.jitterOffset;
+    applyParams.timeDelta = params.timeDelta;
+    applyParams.nearPlane = params.nearPlane;
+    applyParams.farPlane = params.farPlane;
+    applyParams.fovVerticalRad = params.fovVerticalRad;
+    applyParams.resetAccumulation = params.resetAccumulation;
+    applyParams.pReactiveMask = hasReactiveMask ? &reactiveMask : nullptr;
 
-    const FramebufferImageIndex output = fsr->Apply(
-        nativeCmdBuffer, frameIndex, framebuffersAlias, renderResolution,
-        jitterOffset, timeDelta, nearPlane, farPlane, fovVerticalRad, resetAccumulation);
-
+    const FramebufferImageIndex output = fsr->Apply(applyParams);
     if (output != FB_IMAGE_INDEX_UPSCALED_PING)
     {
-        // `Apply` answered FINAL, which happens in two sub-cases that its return value cannot tell
-        // apart:
-        //  (a) the engine object has no context (the technique is not FSR, or the DLL has no
-        //      provider - FSR.cpp:379-388): nothing was recorded, all four images are still in the
-        //      GENERAL this module announced;
-        //  (b) the context existed and `ffxDispatch` failed (FSR.cpp:430-437): the forward barrier
-        //      was already recorded, so the three inputs are in SHADER_READ_ONLY_OPTIMAL and the
-        //      output in GENERAL, and the engine's early return skips the backwards barrier that
-        //      would have returned them.
-        // The DLL-level provider query separates the two: with no provider at all no context can
-        // have existed (RecreateContext returns before creating one), while a provider plus the
-        // host's technique gate means the context existed and the forward barrier ran. In (b) the
-        // inputs are declared to be where the engine left them and the UnorderedAccess requirement
-        // then queues their return to GENERAL; in (a) everything is a same-state no-op. The queued
-        // transitions are recorded by the next state set - the TAAU fallback's dispatch, the
-        // present's - or at the list's close (vulkan-commandlist.cpp:74-80). The cost of the
-        // assumption is the mis-wiring case (the host calls Render although the technique is not
-        // FSR, with a provider still in the DLL): the declaration would then be wrong; the
-        // class comment's host contract forbids that call, and a `HasContext` accessor on
-        // `FidelityFX::FSR` would make the choice exact instead of inferred.
-        nvrhi::ITexture *const inputs[3] =
-        {
-            target.finalTexture.Get(),
-            target.depthNdcTexture.Get(),
-            target.motionTexture.Get(),
-        };
-
-        const bool providerAvailable =
-            FidelityFX::FSR::IsUpscaleVersionAvailable(QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3);
-
-        if (providerAvailable)
-        {
-            for (nvrhi::ITexture *texture : inputs)
-            {
-                pCommandList->beginTrackingTextureState(texture, nvrhi::AllSubresources,
-                                                        nvrhi::ResourceStates::ShaderResource);
-            }
-        }
-
-        for (nvrhi::ITexture *texture : inputs)
-        {
-            pCommandList->setTextureState(texture, nvrhi::AllSubresources,
-                                          nvrhi::ResourceStates::UnorderedAccess);
-        }
-        pCommandList->setTextureState(target.outputTexture, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::UnorderedAccess);
-
-        if (!warnedFailedDispatch)
-        {
-            warnedFailedDispatch = true;
-            LogMessage(print, "Warning: RHI: the FSR upscale produced no output, the TAAU path has to cover the frame");
-        }
+        RecoverFailedDispatch(params.pCommandList, target, activeReactiveTexture);
         return false;
     }
 
-    // Here the four images are physically VK_IMAGE_LAYOUT_GENERAL again: the engine's backwards
-    // barrier returned the inputs and left the output there (FSR.cpp:439), which is exactly the
-    // UnorderedAccess this module's wraps claimed before the call. No correction is needed on this
-    // path.
     return true;
+}
+
+bool RhiFsrPass::Render(nvrhi::ICommandList *pCommandList,
+                        uint32_t frameIndex,
+                        const Framebuffers *pFramebuffers,
+                        const RenderResolutionHelper &renderResolution,
+                        QrFloat2D jitterOffset,
+                        float timeDelta,
+                        float nearPlane,
+                        float farPlane,
+                        float fovVerticalRad,
+                        bool resetAccumulation)
+{
+    RenderParams params;
+    params.pCommandList = pCommandList;
+    params.frameIndex = frameIndex;
+    params.pFramebuffers = pFramebuffers;
+    params.pRenderResolution = &renderResolution;
+    params.jitterOffset = jitterOffset;
+    params.timeDelta = timeDelta;
+    params.nearPlane = nearPlane;
+    params.farPlane = farPlane;
+    params.fovVerticalRad = fovVerticalRad;
+    params.resetAccumulation = resetAccumulation;
+    return Render(params);
 }
 
 nvrhi::ITexture *RhiFsrPass::GetOutputTexture(uint32_t frameIndex) const
@@ -464,7 +460,33 @@ void RhiFsrPass::ReleaseTarget(Target &target)
     target.valid = false;
 }
 
-void RhiFsrPass::AnnounceAndFlushStates(nvrhi::ICommandList *pCommandList, const Target &target) const
+bool RhiFsrPass::ValidateRenderInputs(const RenderParams &params, ResolutionState &outResolution)
+{
+    if (!created || params.pCommandList == nullptr ||
+        params.frameIndex >= MAX_FRAMES_IN_FLIGHT ||
+        params.pRenderResolution == nullptr)
+    {
+        return false;
+    }
+
+    if (params.pFramebuffers == nullptr)
+    {
+        if (!warnedMissingFramebuffers)
+        {
+            warnedMissingFramebuffers = true;
+            LogMessage(print, "Warning: RHI: the FSR pass got no engine framebuffers, the upscale is skipped");
+        }
+        return false;
+    }
+
+    outResolution = params.pRenderResolution->GetResolutionState();
+    return outResolution.renderWidth > 0 && outResolution.renderHeight > 0 &&
+           outResolution.upscaledWidth > 0 && outResolution.upscaledHeight > 0;
+}
+
+void RhiFsrPass::AnnounceAndFlushStates(nvrhi::ICommandList *pCommandList,
+                                        const Target &target,
+                                        nvrhi::ITexture *pReactiveMask) const
 {
     nvrhi::ITexture *const textures[IMAGE_COUNT] =
     {
@@ -485,6 +507,12 @@ void RhiFsrPass::AnnounceAndFlushStates(nvrhi::ICommandList *pCommandList, const
                                                 nvrhi::ResourceStates::UnorderedAccess);
     }
 
+    if (pReactiveMask != nullptr && !pReactiveMask->getDesc().keepInitialState)
+    {
+        pCommandList->beginTrackingTextureState(pReactiveMask, nvrhi::AllSubresources,
+                                                nvrhi::ResourceStates::UnorderedAccess);
+    }
+
     for (nvrhi::ITexture *texture : textures)
     {
         // The same-state UnorderedAccess requirement queues NVRHI's same-state UAV barrier
@@ -496,15 +524,55 @@ void RhiFsrPass::AnnounceAndFlushStates(nvrhi::ICommandList *pCommandList, const
                                       nvrhi::ResourceStates::UnorderedAccess);
     }
 
+    if (pReactiveMask != nullptr)
+    {
+        pCommandList->setTextureState(pReactiveMask, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::UnorderedAccess);
+    }
+
     // The flush, and the point of the whole sequence: NVRHI records the barriers it queued on this
     // list here, before the engine's own FFX barriers are recorded on the same native command
     // buffer. Without it a pending barrier - the compose's restore of the images it sampled and
     // wrote, FINAL and MOTION_DLSS among them - would be recorded after the FFX dispatch and the
-    // engine's `oldLayout = GENERAL` would name a layout the image is not in. This is the A4.2b
-    // mechanism (RhiRtDirectPass.cpp:1320-1332): "Into the fill's state and out of the
-    // UnorderedAccess claim the wrap starts every list with, committed before the native fill: a
-    // pending barrier would otherwise be flushed after it and the fill would run unordered against
-    // the previous frame's raygen atomics it overwrites." `commitBarriers` is a no-op when nothing
-    // is pending (vulkan-commandlist.cpp:296-304).
+    // engine's `oldLayout = GENERAL` would name a layout the image is not in.
     pCommandList->commitBarriers();
+}
+
+void RhiFsrPass::RecoverFailedDispatch(nvrhi::ICommandList *pCommandList,
+                                       const Target &target,
+                                       nvrhi::ITexture *pReactiveMask)
+{
+    nvrhi::ITexture *const inputs[3] =
+    {
+        target.finalTexture.Get(),
+        target.depthNdcTexture.Get(),
+        target.motionTexture.Get(),
+    };
+
+    for (nvrhi::ITexture *texture : inputs)
+    {
+        pCommandList->beginTrackingTextureState(texture, nvrhi::AllSubresources,
+                                                nvrhi::ResourceStates::UnorderedAccess);
+        pCommandList->setTextureState(texture, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::UnorderedAccess);
+    }
+    if (pReactiveMask != nullptr)
+    {
+        if (!pReactiveMask->getDesc().keepInitialState)
+        {
+            pCommandList->beginTrackingTextureState(pReactiveMask, nvrhi::AllSubresources,
+                                                    nvrhi::ResourceStates::UnorderedAccess);
+        }
+        pCommandList->setTextureState(pReactiveMask, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::UnorderedAccess);
+    }
+    pCommandList->setTextureState(target.outputTexture, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
+
+    if (!warnedFailedDispatch)
+    {
+        warnedFailedDispatch = true;
+        LogMessage(print, "Warning: RHI: the FSR upscale produced no output, the TAAU path has to cover the frame");
+    }
 }

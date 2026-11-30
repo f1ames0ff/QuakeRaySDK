@@ -3184,6 +3184,109 @@ bool TestMaterialYamlClearAndDefaultResetRoundTrip()
     return checksOk;
 }
 
+bool VerifyHeatHazeLightsRoundTrip()
+{
+    EditorLevelLight pointLight = MakeSampleLevelLight("light", 40.0f, true, false, false);
+    pointLight.heatHaze = true;
+    pointLight.heatHazeStrength = 2.25f;
+    pointLight.heatHazeRadius = 1.4f;
+    pointLight.heatHazeHeight = 2.8f;
+
+    EditorLevelLight spotLight = MakeSampleLevelLight("custom", 120.0f, true, false, true);
+    spotLight.heatHaze = true;
+    spotLight.heatHazeStrength = 0.65f;
+    spotLight.heatHazeRadius = 0.5f;
+    spotLight.heatHazeHeight = 3.2f;
+
+    EditorLevelDocument doc;
+    const std::string saved =
+        doc.WriteMerged("test_level", EditorLevelSky{}, EditorLevelFog{}, { pointLight, spotLight });
+    if (!Check(saved.find("heat_haze: true") != std::string::npos &&
+                   saved.find("heat_haze_strength:") != std::string::npos &&
+                   saved.find("heat_haze_radius:") != std::string::npos &&
+                   saved.find("heat_haze_height:") != std::string::npos,
+               "heat_haze keys missing from serialized lights YAML"))
+    {
+        return false;
+    }
+
+    EditorLevelDocument reloaded;
+    reloaded.LoadFromText(saved);
+    const EditorLevelDocument::ReadResult read = reloaded.ReadLevel("test_level");
+    if (!Check(read.hasLights && read.lights.size() == 2u, "heat_haze light count mismatch"))
+    {
+        return false;
+    }
+    const bool roundTripOk =
+        read.lights[0].heatHaze && Near(read.lights[0].heatHazeStrength, 2.25f) &&
+        Near(read.lights[0].heatHazeRadius, 1.4f) && Near(read.lights[0].heatHazeHeight, 2.8f) &&
+        read.lights[1].heatHaze && Near(read.lights[1].heatHazeStrength, 0.65f) &&
+        Near(read.lights[1].heatHazeRadius, 0.5f) && Near(read.lights[1].heatHazeHeight, 3.2f);
+    if (!Check(roundTripOk, "heat_haze light values failed YAML round-trip"))
+    {
+        return false;
+    }
+
+    EditorLevelLight resetLight = pointLight;
+    resetLight.heatHaze = false;
+    resetLight.heatHazeStrength = 1.0f;
+    resetLight.heatHazeRadius = 0.75f;
+    resetLight.heatHazeHeight = 1.5f;
+    const std::string resetSaved =
+        reloaded.WriteMerged("test_level", EditorLevelSky{}, EditorLevelFog{}, { resetLight });
+    return Check(resetSaved.find("heat_haze") == std::string::npos,
+                 "resetting light heat_haze to defaults must drop heat_haze keys");
+}
+
+bool VerifyHeatHazeMaterialsRoundTrip()
+{
+    EditorMaterialEntry entry;
+    entry.name = "textures/test_brazier";
+    entry.params.heatHaze = true;
+    entry.params.heatHazeStrength = 1.85f;
+    entry.params.heatHazeRadius = 0.9f;
+    entry.params.heatHazeHeight = 2.4f;
+
+    EditorMaterialsDocument doc;
+    const std::string saved = doc.WriteMerged({ entry });
+    if (!Check(saved.find("heat_haze: true") != std::string::npos &&
+                   saved.find("heat_haze_strength:") != std::string::npos &&
+                   saved.find("heat_haze_radius:") != std::string::npos &&
+                   saved.find("heat_haze_height:") != std::string::npos,
+               "heat_haze keys missing from serialized materials YAML"))
+    {
+        return false;
+    }
+
+    EditorMaterialsDocument reloaded;
+    reloaded.LoadFromText(saved);
+    EditorMaterialParams parsed;
+    if (!Check(reloaded.ReadMaterial("textures/test_brazier", parsed),
+               "failed to read heat_haze material back"))
+    {
+        return false;
+    }
+    const bool parsedOk = parsed.heatHaze && Near(parsed.heatHazeStrength, 1.85f) &&
+                          Near(parsed.heatHazeRadius, 0.9f) && Near(parsed.heatHazeHeight, 2.4f);
+    if (!Check(parsedOk, "heat_haze material values failed YAML round-trip"))
+    {
+        return false;
+    }
+
+    entry.params.heatHaze = false;
+    entry.params.heatHazeStrength = 1.0f;
+    entry.params.heatHazeRadius = 0.0f;
+    entry.params.heatHazeHeight = 1.5f;
+    const std::string resetSaved = reloaded.WriteMerged({ entry });
+    return Check(resetSaved.find("heat_haze") == std::string::npos,
+                 "resetting material heat_haze to defaults must drop heat_haze keys");
+}
+
+bool TestHeatHazeYamlRoundTrip()
+{
+    return VerifyHeatHazeLightsRoundTrip() && VerifyHeatHazeMaterialsRoundTrip();
+}
+
 EditorLightClipboard BuildSampleLightClipboard()
 {
     EditorLight sceneLight;
@@ -3949,6 +4052,144 @@ bool TestAiModelDownloadSpecsAndSha256()
     }
 
     return VerifyOnlineDownloadBehavior();
+}
+
+bool VerifyLevelEffectsYamlReadAndMerge(EditorLevelDocument &reloaded, EditorLevelFog &outFog)
+{
+    EditorLevelDocument doc;
+    doc.LoadFromText(
+        "start:\n"
+        "  fog:\n"
+        "    color: ffffff\n"
+        "    density: 0\n"
+        "    enabled: false\n"
+        "  effects:\n"
+        "    - shape: heat_box\n"
+        "      name: custom_zone\n"
+        "      origin: 10 20 30\n"
+        "      size: 4 6 2.5\n"
+        "      custom_tag: keep_me\n"
+        "      strength: 0.72\n");
+
+    const EditorLevelDocument::ReadResult initial = doc.ReadLevel("start");
+    if (!Check(initial.hasEffects && initial.effects.size() == 1 &&
+                   initial.effects[0].name == "custom_zone" &&
+                   initial.effects[0].shape == EditorEffectShape::HeatBox &&
+                   std::fabs(initial.effects[0].size[1] - 6.0f) < 1e-4f,
+               "ReadLevel must parse existing effects block"))
+    {
+        return false;
+    }
+
+    EditorLevelEffect box = initial.effects[0];
+    box.radius = 0.45f;
+    box.enabled = false;
+    EditorLevelEffect cyl;
+    cyl.shape = EditorEffectShape::HeatCylinder;
+    cyl.name = "torch_1";
+    cyl.origin[0] = 80.0f;
+    cyl.origin[1] = -40.0f;
+    cyl.origin[2] = 16.0f;
+    cyl.radius = 0.55f;
+    cyl.height = 1.6f;
+    cyl.strength = 0.85f;
+    cyl.frequency = 2.4f;
+    cyl.speed = 1.3f;
+    cyl.dispersion = 0.16f;
+
+    const std::string merged = doc.WriteMerged(
+        "start", EditorLevelSky{}, initial.fog, {}, false, { box, cyl }, true);
+    if (!Check(merged.find("custom_tag: keep_me") != std::string::npos &&
+                   merged.find("edge_feather: 0.45") != std::string::npos &&
+                   merged.find("enabled: false") != std::string::npos &&
+                   merged.find("- shape: heat_cylinder") != std::string::npos,
+               "WriteMerged must serialize both shapes and preserve unknown keys"))
+    {
+        return false;
+    }
+
+    outFog = initial.fog;
+    reloaded.LoadFromText(merged);
+    return true;
+}
+
+bool VerifyLevelEffectsYamlRoundTripAndEmpty(const EditorLevelDocument &reloaded,
+                                             const EditorLevelFog &fog)
+{
+    const EditorLevelDocument::ReadResult roundTrip = reloaded.ReadLevel("start");
+    if (!Check(roundTrip.hasEffects && roundTrip.effects.size() == 2 &&
+                   roundTrip.effects[0].shape == EditorEffectShape::HeatBox &&
+                   !roundTrip.effects[0].enabled &&
+                   std::fabs(roundTrip.effects[0].radius - 0.45f) < 1e-4f &&
+                   roundTrip.effects[1].shape == EditorEffectShape::HeatCylinder &&
+                   roundTrip.effects[1].name == "torch_1" &&
+                   std::fabs(roundTrip.effects[1].radius - 0.55f) < 1e-4f,
+               "Reloaded effects YAML round-trip mismatch"))
+    {
+        return false;
+    }
+
+    const std::string emptyMerged =
+        reloaded.WriteMerged("start", EditorLevelSky{}, fog, {}, false, {}, true);
+    EditorLevelDocument cleared;
+    cleared.LoadFromText(emptyMerged);
+    const EditorLevelDocument::ReadResult emptyRead = cleared.ReadLevel("start");
+    return Check(emptyRead.hasEffects && emptyRead.effects.empty() &&
+                     emptyMerged.find("effects: []") != std::string::npos,
+                 "Empty effects deletion must persist as effects: []");
+}
+
+bool VerifyLavaHeatEffectClusteringAndPick()
+{
+    EditorScene scene;
+    EditorSurface lava;
+    lava.kind = EditorSurfaceKind::Lava;
+    auto addQuad = [&lava](float x0, float y0, float x1, float y1, float z) {
+        EditorSurfaceFace f;
+        f.positions = {
+            { { x0, y0, z } }, { { x1, y0, z } }, { { x1, y1, z } }, { { x0, y1, z } },
+        };
+        lava.faces.push_back(std::move(f));
+    };
+    addQuad(0.0f, 0.0f, 80.0f, 80.0f, -64.0f);
+    addQuad(80.0f, 0.0f, 160.0f, 80.0f, -64.0f);
+    addQuad(400.0f, 0.0f, 520.0f, 120.0f, -64.0f);
+    scene.surfaces.push_back(std::move(lava));
+
+    const std::vector<EditorLevelEffect> lavaEffects = GenerateLavaHeatEffectsFromScene(scene);
+    if (!Check(lavaEffects.size() == 2 &&
+                   std::fabs(lavaEffects[0].size[0] - 4.0f) < 1e-3f &&
+                   std::fabs(lavaEffects[0].size[1] - 2.0f) < 1e-3f &&
+                   std::fabs(lavaEffects[1].size[0] - 3.0f) < 1e-3f &&
+                   std::fabs(lavaEffects[1].size[1] - 3.0f) < 1e-3f,
+               "GenerateLavaHeatEffectsFromScene must merge touching faces and separate pits"))
+    {
+        return false;
+    }
+
+    const QrDistortionPrimitive prim = MakeDistortionPrimitiveFromEffect(lavaEffects[0], 1u);
+    if (!Check(prim.type == QR_DISTORTION_TYPE_HEAT_BOX &&
+                   std::fabs(prim.axis.data[0] - 2.0f) < 1e-4f &&
+                   std::fabs(prim.axis.data[2] - 1.1f) < 1e-4f,
+               "MakeDistortionPrimitiveFromEffect HeatBox conversion mismatch"))
+    {
+        return false;
+    }
+
+    const float rayOrg[3] = { 80.0f, -200.0f, -30.0f };
+    const float rayDir[3] = { 0.0f, 1.0f, 0.0f };
+    float pickDist = 0.0f;
+    return Check(PickEffectVolume(lavaEffects, rayOrg, rayDir, pickDist) == 0 && pickDist > 100.0f,
+                 "PickEffectVolume must hit the front lava box");
+}
+
+bool TestLevelEffectsYamlAndLavaClustering()
+{
+    EditorLevelDocument reloaded;
+    EditorLevelFog fog;
+    return VerifyLevelEffectsYamlReadAndMerge(reloaded, fog) &&
+           VerifyLevelEffectsYamlRoundTripAndEmpty(reloaded, fog) &&
+           VerifyLavaHeatEffectClusteringAndPick();
 }
 
 bool VerifyDisplayFitButtonsAndCombos()
@@ -4782,6 +5023,7 @@ int main()
         TestParallaxHeightBakeUploadAndYamlRoundTrip,
         TestBakeInvalidateTexturePreservesUnrelatedMapBakes,
         TestMaterialYamlClearAndDefaultResetRoundTrip,
+        TestHeatHazeYamlRoundTrip,
         TestLightClipboardCopy,
         TestLightClipboardPaste,
         TestAiLocalConfigAndUpscaleFit,
@@ -4790,6 +5032,7 @@ int main()
         TestAiCppLotusPrepPoissonAndWorker,
         TestAiWorkerProtocolAndVramBudget,
         TestAiModelDownloadSpecsAndSha256,
+        TestLevelEffectsYamlAndLavaClustering,
         TestRealPlksrUpscaleAdjustmentsAndLiveWorker,
         TestLotusDepthPrepAndDetrend,
         TestEditorGuiSpacingAndButtonFitConsistency,
