@@ -146,6 +146,8 @@
 [13] offset 156 uint32
 === builtin FragCoord
 v4(float32)
+=== capability ImageQuery
+declared
 === capability Shader
 declared
 === descriptor set 0 binding 0
@@ -167,6 +169,14 @@ UniformConstant
 === descriptor set 0 binding 4
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 4: storage class
+UniformConstant
+=== descriptor set 0 binding 5
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 5: storage class
+UniformConstant
+=== descriptor set 0 binding 6
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 6: storage class
 UniformConstant
 === descriptor set 1 binding 0
 struct

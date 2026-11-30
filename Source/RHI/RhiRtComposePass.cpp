@@ -903,7 +903,7 @@ constexpr FramebufferImageIndex TAAU_RESTORE_IMAGES[TAAU_RESTORE_COUNT] =
 // passes are covered the same way. The glass mask is not here: the callback announces it as a
 // ShaderResource and only samples it, so the compose leaves it in the read-only state the
 // checkerboard left it in.
-constexpr uint32_t RASTER_OVERLAY_HANDOFF_COUNT = 8;
+constexpr uint32_t RASTER_OVERLAY_HANDOFF_COUNT = 9;
 constexpr FramebufferImageIndex RASTER_OVERLAY_HANDOFF_IMAGES[RASTER_OVERLAY_HANDOFF_COUNT] =
 {
     FB_IMAGE_INDEX_FINAL,
@@ -914,6 +914,7 @@ constexpr FramebufferImageIndex RASTER_OVERLAY_HANDOFF_IMAGES[RASTER_OVERLAY_HAN
     FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H,
     FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G,
     FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F,
+    FB_IMAGE_INDEX_PRE_FINAL,
 };
 
 // The images each iteration of an iterative pass writes, in the order the barrier requirement is

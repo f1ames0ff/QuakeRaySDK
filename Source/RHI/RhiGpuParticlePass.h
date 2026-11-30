@@ -156,6 +156,8 @@ public:
         uint32_t frameIndex = 0u;
         nvrhi::IFramebuffer *pFramebuffer = nullptr;
         nvrhi::ITexture *pDepthTexture = nullptr;
+        nvrhi::ITexture *pDepthWorldTexture = nullptr;
+        nvrhi::ITexture *pPreFinalTexture = nullptr;
         nvrhi::ITexture *pPingLfShTexture = nullptr;
         nvrhi::ITexture *pPingLfCocgTexture = nullptr;
         nvrhi::ITexture *pPongHfTexture = nullptr;
@@ -249,6 +251,8 @@ private:
         uint32_t fluidWidth = 0u;
         uint32_t fluidHeight = 0u;
         nvrhi::ITexture *fluidDepthRef = nullptr;
+        nvrhi::ITexture *fluidDepthWorldRef = nullptr;
+        nvrhi::ITexture *fluidPreFinalRef = nullptr;
         nvrhi::ITexture *fluidPingLfShRef = nullptr;
         nvrhi::ITexture *fluidPingLfCocgRef = nullptr;
         nvrhi::ITexture *fluidPongHfRef = nullptr;
