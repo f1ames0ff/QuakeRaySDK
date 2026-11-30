@@ -92,4 +92,7 @@ struct SpatialFrameDrawStorage
 void ConvertDrawFrame(const SpatialFrame &frame, const QrDrawFrameInfo &source,
                       SpatialFrameDrawStorage &storage);
 
+QrDistortionPrimitive SpatialDistortionPrimitive(const SpatialFrame &frame,
+                                               const QrDistortionPrimitive &src);
+
 }

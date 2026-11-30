@@ -41,6 +41,12 @@ float nearDofRadius(float depth, float strength, float focusDistance, float maxR
     return saturate(strength) * max(maxRadius, 0.0) * saturate(1.0 - depth / focusDistance);
 }
 
+float nearDofIgn(const int2 pix)
+{
+    const float3 magic = float3(0.06711056, 0.00583715, 52.9829189);
+    return frac(magic.z * frac(dot(float2(pix) + 0.5, magic.xy)));
+}
+
 float3 nearDofFilter(Texture2D<float4> source, Texture2D<float4> depthTexture,
                      Texture2D<float4> surface, int2 pix, float axisFactor,
                      float strength, float focusDistance, float maxRadius)
@@ -49,28 +55,34 @@ float3 nearDofFilter(Texture2D<float4> source, Texture2D<float4> depthTexture,
     uint height;
     source.GetDimensions(width, height);
     pix = clamp(pix, int2(0, 0), int2(width - 1, height - 1));
-    const float3 center = source.Load(int3(pix, 0)).rgb;
+    const float3 rawCenter = source.Load(int3(pix, 0)).rgb;
+    const bool centerValid = all(isfinite(rawCenter));
+    const float3 center = centerValid ? max(rawCenter, (float3)0.0) : (float3)0.0;
     if (strength <= 0.0 || !nearDofIsWeapon(surface, pix, int(width)))
     {
         return center;
     }
 
+    const float resScale = (height >= 256u) ? (float(height) / 1080.0) : 1.0;
     const float depth = depthTexture.Load(int3(nearDofCheckerboardPix(pix, int(width)), 0)).r;
-    const float radius = nearDofRadius(depth * axisFactor, strength, focusDistance, maxRadius);
+    const float radius = nearDofRadius(depth * axisFactor, strength, focusDistance, maxRadius * resScale);
     if (radius <= 1e-4)
     {
         return center;
     }
 
+    static const float GOLDEN_ANGLE = 2.39996323;
+    static const float TWO_PI = 6.28318530718;
     const uint tapCount = (uint)clamp(radius * 2.0 + 8.0, 16.0, 48.0);
+    const float ign = nearDofIgn(pix);
     float3 sum = center;
-    float weightSum = 1.0;
-    for (uint tap = 0; tap < tapCount; tap++)
+    float weightSum = centerValid ? 1.0 : 0.0;
+    for (uint i = 0; i < tapCount; i++)
     {
-        const float radial = sqrt(((float)tap + 0.5) / (float)tapCount);
+        const float radial = sqrt(((float)i + 0.5) / (float)tapCount);
         const float radialWeight = exp(-2.0 * radial * radial);
-        const float angle = float(tap) * 2.39996323;
-        const float2 samplePosition = float2(pix) + float2(cos(angle), sin(angle)) * radial * radius;
+        const float theta = float(i) * GOLDEN_ANGLE + ign * TWO_PI;
+        const float2 samplePosition = float2(pix) + float2(cos(theta), sin(theta)) * radial * radius;
         const int2 basePix = int2(floor(samplePosition));
         const float2 fraction = frac(samplePosition);
         for (int y = 0; y < 2; y++)
@@ -105,14 +117,20 @@ float3 nearDofFilter(Texture2D<float4> source, Texture2D<float4> depthTexture,
                     continue;
                 }
 
+                const float3 tap = source.Load(int3(samplePix, 0)).rgb;
+                if (!all(isfinite(tap)))
+                {
+                    continue;
+                }
+
                 const float weight = radialWeight * wx * wy;
-                sum += source.Load(int3(samplePix, 0)).rgb * weight;
+                sum += max(tap, (float3)0.0) * weight;
                 weightSum += weight;
             }
         }
     }
 
-    return sum / weightSum;
+    return weightSum > 0.0 ? (sum / weightSum) : center;
 }
 
 #endif

@@ -493,4 +493,69 @@ void ConvertDrawFrame(const SpatialFrame &frame, const QrDrawFrameInfo &source,
     }
 }
 
+namespace
+{
+
+float SanitizeNonNegativeLength(const SpatialFrame &frame, float value)
+{
+    if (!std::isfinite(value) || value <= 0.0f)
+    {
+        return 0.0f;
+    }
+
+    return frame.Length(value);
+}
+
+QrFloat3D TransformDistortionAxis(const SpatialFrame &frame, const QrFloat3D &axis)
+{
+    if (!std::isfinite(axis.data[0]) ||
+        !std::isfinite(axis.data[1]) ||
+        !std::isfinite(axis.data[2]))
+    {
+        return { { 0.0f, 0.0f, 0.0f } };
+    }
+
+    if (axis.data[0] == 0.0f && axis.data[1] == 0.0f && axis.data[2] == 0.0f)
+    {
+        return { { 0.0f, 0.0f, 0.0f } };
+    }
+
+    return frame.IsIdentity() ? axis : frame.Direction(axis);
+}
+
+QrFloat3D TransformBoxHalfExtents(const SpatialFrame &frame, const QrFloat3D &extents)
+{
+    const float hx = SanitizeNonNegativeLength(frame, extents.data[0]);
+    const float hy = SanitizeNonNegativeLength(frame, extents.data[1]);
+    const float hz = SanitizeNonNegativeLength(frame, extents.data[2]);
+    if (frame.IsIdentity())
+    {
+        return { { hx, hy, hz } };
+    }
+
+    const QrFloat3D rx = frame.Direction({ { hx, 0.0f, 0.0f } });
+    const QrFloat3D ry = frame.Direction({ { 0.0f, hy, 0.0f } });
+    const QrFloat3D rz = frame.Direction({ { 0.0f, 0.0f, hz } });
+    return { {
+        std::fabs(rx.data[0]) + std::fabs(ry.data[0]) + std::fabs(rz.data[0]),
+        std::fabs(rx.data[1]) + std::fabs(ry.data[1]) + std::fabs(rz.data[1]),
+        std::fabs(rx.data[2]) + std::fabs(ry.data[2]) + std::fabs(rz.data[2]),
+    } };
+}
+
+}
+
+QrDistortionPrimitive SpatialDistortionPrimitive(const SpatialFrame &frame,
+                                               const QrDistortionPrimitive &src)
+{
+    QrDistortionPrimitive result = src;
+    result.position = frame.IsIdentity() ? src.position : frame.Point(src.position);
+    result.axis = (src.type == QR_DISTORTION_TYPE_HEAT_BOX)
+        ? TransformBoxHalfExtents(frame, src.axis)
+        : TransformDistortionAxis(frame, src.axis);
+    result.radius = SanitizeNonNegativeLength(frame, src.radius);
+    result.height = SanitizeNonNegativeLength(frame, src.height);
+    return result;
+}
+
 }

@@ -18,12 +18,15 @@
 #include "RhiRtComposePass.h"
 
 #include "RhiBloomPass.h"
+#include "RhiDistortionPass.h"
 #include "RhiFrameContext.h"
 #include "RhiExposureHistory.h"
+#include "RhiLensFlarePass.h"
 #include "RhiPipeline.h"
 #include "RhiResources.h"
 #include "RhiTextureSource.h"
 
+#include "../DistortionMath.h"
 #include "../Framebuffers.h"
 #include "../Generated/ShaderCommonC.h"
 #include "../Tonemapping.h"
@@ -89,12 +92,18 @@ constexpr uint32_t COMPOSE_STRATA_SIZE = 3;
 // the legacy writes exactly that (Q2Denoiser.cpp:472, :518)).
 constexpr uint32_t COMPOSE_ITERATION_PUSH_SIZE = 4;
 
-constexpr uint32_t COMPOSE_OPTICAL_CONTROL_PUSH_SIZE = 48;
+constexpr uint32_t COMPOSE_OPTICAL_CONTROL_PUSH_SIZE = 64;
 
 constexpr uint32_t COMPOSE_BLOOM_RESULT_BINDING = 500;
+constexpr uint32_t COMPOSE_LENS_FLARE_RESULT_BINDING = 501;
 constexpr uint32_t COMPOSE_OPTICAL_SAMPLER_BINDING = 502;
+constexpr uint32_t TAAU_REACTIVE_MASK_BINDING = 503;
 static_assert(COMPOSE_BLOOM_RESULT_BINDING >= ShFramebuffers_Count * 3,
               "COMPOSE_BLOOM_RESULT_BINDING must stay above the generated framebuffer bindings");
+static_assert(COMPOSE_LENS_FLARE_RESULT_BINDING >= ShFramebuffers_Count * 3,
+              "COMPOSE_LENS_FLARE_RESULT_BINDING must stay above the generated framebuffer bindings");
+static_assert(TAAU_REACTIVE_MASK_BINDING >= ShFramebuffers_Count * 3,
+              "TAAU_REACTIVE_MASK_BINDING must stay above the generated framebuffer bindings");
 
 // The iteration counts: 7 for the gradient filter (LF in all, HF/SPEC in the first 3, normalized in
 // the last one, Q2Denoiser.h:88-91) and the engine's 4 for both LF and HF/SPEC a-trous
@@ -115,7 +124,9 @@ constexpr uint32_t FRAMEBUFFER_SRV_OFFSET = ShFramebuffers_Count;
 constexpr uint32_t FRAMEBUFFER_SAMPLER_OFFSET = ShFramebuffers_Count * 2;
 
 constexpr uint32_t COMPOSE_BLOOM_RESULT_SLOT = COMPOSE_BLOOM_RESULT_BINDING - FRAMEBUFFER_SRV_OFFSET;
+constexpr uint32_t COMPOSE_LENS_FLARE_RESULT_SLOT = COMPOSE_LENS_FLARE_RESULT_BINDING - FRAMEBUFFER_SRV_OFFSET;
 constexpr uint32_t COMPOSE_OPTICAL_SAMPLER_SLOT = COMPOSE_OPTICAL_SAMPLER_BINDING - FRAMEBUFFER_SAMPLER_OFFSET;
+constexpr uint32_t TAAU_REACTIVE_MASK_SLOT = TAAU_REACTIVE_MASK_BINDING - FRAMEBUFFER_SRV_OFFSET;
 
 // The size class of one union image: the engine's `GetFramebufSize` maps the generated flags onto
 // the render size, the `(render + 1) / 2` half (FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_FORCE_SIZE_1_2: the
@@ -1106,10 +1117,12 @@ static_assert(UPSCALED_IMAGE_SLOT != COMPOSE_IMAGE_NONE,
 
 constexpr uint32_t BLOOM_INPUT_IMAGE_SLOT = FindComposeImage(FB_IMAGE_INDEX_BLOOM_INPUT);
 
-
-
 static_assert(BLOOM_INPUT_IMAGE_SLOT != COMPOSE_IMAGE_NONE,
               "BLOOM_INPUT has to be part of the compose image union");
+
+constexpr uint32_t IS_SKY_IMAGE_SLOT = FindComposeImage(FB_IMAGE_INDEX_IS_SKY);
+static_assert(IS_SKY_IMAGE_SLOT != COMPOSE_IMAGE_NONE,
+              "IS_SKY has to be part of the compose image union");
 
 // The exact set-0 layout of one pass: Compute visibility (the RT passes' AllRayTracing layouts have
 // no Compute bit and the pinned backend would skip them for a compute pipeline,
@@ -1171,8 +1184,41 @@ nvrhi::BindingLayoutHandle CreatePrepareFinalLayout(nvrhi::IDevice *device)
     }
 
     desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(COMPOSE_BLOOM_RESULT_SLOT));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(COMPOSE_LENS_FLARE_RESULT_SLOT));
     desc.addItem(nvrhi::BindingLayoutItem::Sampler(COMPOSE_OPTICAL_SAMPLER_SLOT));
 
+    return device->createBindingLayout(desc);
+}
+
+nvrhi::BindingLayoutHandle CreateTaauLayout(nvrhi::IDevice *device)
+{
+    if (device == nullptr)
+    {
+        return nullptr;
+    }
+
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                               .setShaderResourceOffset(FRAMEBUFFER_SRV_OFFSET)
+                               .setUnorderedAccessViewOffset(FRAMEBUFFER_UAV_OFFSET)
+                               .setSamplerOffset(FRAMEBUFFER_SAMPLER_OFFSET));
+
+    for (uint32_t i = 0; i < TAAU_BINDING_COUNT; i++)
+    {
+        if (TAAU_BINDINGS[i].isSampler)
+        {
+            desc.addItem(nvrhi::BindingLayoutItem::Sampler(GetComposeSlot(TAAU_BINDINGS[i])));
+        }
+        else
+        {
+            desc.addItem(TAAU_BINDINGS[i].isUAV
+                             ? nvrhi::BindingLayoutItem::Texture_UAV(GetComposeSlot(TAAU_BINDINGS[i]))
+                             : nvrhi::BindingLayoutItem::Texture_SRV(GetComposeSlot(TAAU_BINDINGS[i])));
+        }
+    }
+
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(TAAU_REACTIVE_MASK_SLOT));
     return device->createBindingLayout(desc);
 }
 
@@ -1258,10 +1304,12 @@ nvrhi::BindingSetHandle CreateFramebufferSet(nvrhi::IDevice *device,
 nvrhi::BindingSetHandle CreatePrepareFinalSet(nvrhi::IDevice *device,
                                              const nvrhi::TextureHandle *pEngineTextures,
                                              nvrhi::ITexture *pBloomTexture,
+                                             nvrhi::ITexture *pLensFlareTexture,
                                              nvrhi::ISampler *pSampler,
                                              nvrhi::IBindingLayout *pLayout)
 {
-    if (device == nullptr || pLayout == nullptr || pBloomTexture == nullptr || pSampler == nullptr)
+    if (device == nullptr || pLayout == nullptr || pBloomTexture == nullptr ||
+        pLensFlareTexture == nullptr || pSampler == nullptr)
     {
         return nullptr;
     }
@@ -1291,9 +1339,162 @@ nvrhi::BindingSetHandle CreatePrepareFinalSet(nvrhi::IDevice *device,
     }
 
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(COMPOSE_BLOOM_RESULT_SLOT, pBloomTexture));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(COMPOSE_LENS_FLARE_RESULT_SLOT, pLensFlareTexture));
     setDesc.addItem(nvrhi::BindingSetItem::Sampler(COMPOSE_OPTICAL_SAMPLER_SLOT, pSampler));
 
     return device->createBindingSet(setDesc, pLayout);
+}
+
+nvrhi::BindingSetHandle CreateTaauSet(nvrhi::IDevice *device,
+                                      const nvrhi::TextureHandle *pEngineTextures,
+                                      nvrhi::ISampler *pTaauSampler,
+                                      nvrhi::ITexture *pReactiveTexture,
+                                      nvrhi::IBindingLayout *pLayout)
+{
+    if (device == nullptr || pLayout == nullptr || pTaauSampler == nullptr || pReactiveTexture == nullptr)
+    {
+        return nullptr;
+    }
+
+    nvrhi::BindingSetDesc setDesc;
+
+    for (uint32_t i = 0; i < TAAU_BINDING_COUNT; i++)
+    {
+        if (TAAU_BINDINGS[i].isSampler)
+        {
+            setDesc.addItem(nvrhi::BindingSetItem::Sampler(GetComposeSlot(TAAU_BINDINGS[i]), pTaauSampler));
+            continue;
+        }
+
+        const uint32_t imageSlot = FindComposeImage(TAAU_BINDINGS[i].image);
+        nvrhi::ITexture *texture =
+            imageSlot != COMPOSE_IMAGE_NONE ? pEngineTextures[imageSlot].Get() : nullptr;
+
+        if (texture == nullptr)
+        {
+            return nullptr;
+        }
+
+        setDesc.addItem(TAAU_BINDINGS[i].isUAV
+                            ? nvrhi::BindingSetItem::Texture_UAV(GetComposeSlot(TAAU_BINDINGS[i]), texture)
+                            : nvrhi::BindingSetItem::Texture_SRV(GetComposeSlot(TAAU_BINDINGS[i]), texture));
+    }
+
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(TAAU_REACTIVE_MASK_SLOT, pReactiveTexture));
+    return device->createBindingSet(setDesc, pLayout);
+}
+
+RhiBloomPass::Settings BuildBloomSettings(const QrPostEffectsBloomParams &params)
+{
+    RhiBloomPass::Settings settings;
+    settings.intensity = params.intensity;
+    settings.threshold = params.threshold;
+    settings.knee = params.knee;
+    settings.scatter = params.scatter;
+    settings.radius = params.radius;
+    settings.quality = params.quality;
+    return settings;
+}
+
+RhiLensFlarePass::Settings BuildLensFlareSettings(const QrPostEffectsLensFlareParams &params)
+{
+    RhiLensFlarePass::Settings settings;
+    settings.isActive = params.isActive != 0;
+    settings.intensity = params.intensity;
+    settings.threshold = params.threshold;
+    settings.knee = params.knee;
+    settings.centerExclusion = params.centerExclusion;
+    settings.edgeFade = params.edgeFade;
+    settings.ghostCount = params.ghostCount;
+    settings.ghostDispersal = params.ghostDispersal;
+    settings.arcIntensity = params.arcIntensity;
+    settings.arcRadius = params.arcRadius;
+    settings.arcWidth = params.arcWidth;
+    settings.veilingIntensity = params.veilingIntensity;
+    settings.chromaticDispersion = params.chromaticDispersion;
+    settings.anamorphicIntensity = params.anamorphicIntensity;
+    settings.quality = params.quality;
+    return settings;
+}
+
+float SanitizePositiveOrZero(float value)
+{
+    return (std::isfinite(value) && value > 0.0f) ? value : 0.0f;
+}
+
+float SanitizeClamped(float value, float minVal, float maxVal)
+{
+    if (!std::isfinite(value))
+    {
+        return minVal;
+    }
+    return std::clamp(value, minVal, maxVal);
+}
+
+float ComputeOpticalCaProgress(bool isCurrentlyActive,
+                               uint32_t &transitionType,
+                               float beginTime,
+                               float duration,
+                               float safeTime)
+{
+    const float elapsed = safeTime - beginTime;
+    if (isCurrentlyActive)
+    {
+        return duration > 0.0f
+            ? std::clamp(std::max(elapsed, 0.001f) / duration, 0.0f, 1.0f)
+            : 1.0f;
+    }
+
+    if (transitionType == 1 && duration > 0.0f && elapsed >= 0.0f && elapsed < duration)
+    {
+        return 1.0f - std::clamp(std::max(elapsed, 0.001f) / duration, 0.0f, 1.0f);
+    }
+
+    transitionType = 0;
+    return 0.0f;
+}
+
+struct OpticalControlPush
+{
+    float data[16] = {};
+};
+static_assert(sizeof(OpticalControlPush) == COMPOSE_OPTICAL_CONTROL_PUSH_SIZE);
+
+OpticalControlPush BuildOpticalControlPush(const RhiRtComposePass::RenderInputs &inputs,
+                                           float bloomStrength,
+                                           bool hasBloom,
+                                           bool hasLensFlare,
+                                           float opticalCaStrength)
+{
+    OpticalControlPush push;
+    push.data[0] = bloomStrength;
+    push.data[1] = hasLensFlare ? 1.0f : 0.0f;
+    push.data[2] = hasBloom ? 1.0f : 0.0f;
+
+    if (inputs.postEffectParams.pBloom != nullptr)
+    {
+        push.data[3] = SanitizePositiveOrZero(inputs.postEffectParams.pBloom->threshold);
+    }
+
+    if (const auto *feedback = inputs.postEffectParams.pGameplayFeedback)
+    {
+        push.data[4] = feedback->damage;
+        push.data[5] = feedback->liquid;
+        push.data[6] = feedback->aberration;
+        push.data[8] = feedback->suit;
+    }
+
+    push.data[7] = SanitizeClamped(inputs.postEffectParams.localExposure, 0.0f, 1.0f);
+
+    if (const auto *dof = inputs.postEffectParams.pNearDof)
+    {
+        push.data[9] = SanitizeClamped(dof->strength, 0.0f, 1.0f);
+        push.data[10] = SanitizePositiveOrZero(dof->focusDistance);
+        push.data[11] = SanitizeClamped(dof->maxRadius, 0.0f, 1024.0f);
+    }
+
+    push.data[12] = opticalCaStrength;
+    return push;
 }
 
 void LogMessage(const RhiRtComposePass::PrintFunction &print, const std::string &message)
@@ -1311,6 +1512,16 @@ RhiRtComposePass::RhiRtComposePass() = default;
 void RhiRtComposePass::SetBloomPass(RhiBloomPass *pBloom)
 {
     bloomPass = pBloom;
+}
+
+void RhiRtComposePass::SetDistortionPass(RhiDistortionPass *pDistortion)
+{
+    distortionPass = pDistortion;
+}
+
+void RhiRtComposePass::SetLensFlarePass(RhiLensFlarePass *pLensFlare)
+{
+    lensFlarePass = pLensFlare;
 }
 
 RhiRtComposePass::~RhiRtComposePass()
@@ -1341,6 +1552,8 @@ RhiRtComposePass::~RhiRtComposePass()
         target.prepareFinalSet = nullptr;
         target.taauSet = nullptr;
         target.prepareFinalBloomTexture = nullptr;
+        target.prepareFinalLensFlareTexture = nullptr;
+        target.taauReactiveTexture = nullptr;
 
         for (nvrhi::TextureHandle &texture : target.engineTextures)
         {
@@ -1373,6 +1586,7 @@ RhiRtComposePass::~RhiRtComposePass()
 
     opticalDummySampler = nullptr;
     opticalDummyTexture = nullptr;
+    reactiveDummyTexture = nullptr;
 
     for (nvrhi::ComputePipelineHandle &pipeline : atrousPipelines)
     {
@@ -1532,8 +1746,7 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     glassBlurFramebufferLayout =
         CreateFramebufferLayout(device, GLASS_BLUR_BINDINGS, GLASS_BLUR_BINDING_COUNT);
     prepareFinalFramebufferLayout = CreatePrepareFinalLayout(device);
-    taauFramebufferLayout =
-        CreateFramebufferLayout(device, TAAU_BINDINGS, TAAU_BINDING_COUNT);
+    taauFramebufferLayout = CreateTaauLayout(device);
 
     // Set 1 for all thirteen passes: the engine's global uniform at raw binding 0
     // (ShaderCommonHLSL.hlsli:104 spells it with BINDING_GLOBAL_UNIFORM and DESC_SET_GLOBAL_UNIFORM).
@@ -1816,13 +2029,17 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The 1x1x1 volumetric dummy of set 4. `applyVolumetrics` returns before touching the volume
-    // when `coreQ2RTX != 0` (CmPrepareFinal.comp.hlsl:269-280) and FillUniform forces that value
-    // (VulkanDevice.cpp:330), so a one-texel RGBA16F volume is behaviourally exact; a real wrap of
-    // the engine's 160x88x64 GENERAL-layout image would need a Volumetric accessor and a state
-    // announcement for zero pixels. The dummy is cleared to zero once, on the first list that binds
-    // it (Render): isUAV is what `clearTextureFloat`'s validation requires and the state below is
-    // the compute-visibility SRV resting state, which keeps the cleared contents across lists.
+    if (!CreateDummyResources())
+    {
+        return false;
+    }
+
+    created = CreateSssBlurResources();
+    return created;
+}
+
+bool RhiRtComposePass::CreateDummyResources()
+{
     {
         nvrhi::TextureDesc desc;
         desc.dimension = nvrhi::TextureDimension::Texture3D;
@@ -1895,8 +2112,31 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
         }
     }
 
-    created = CreateSssBlurResources();
-    return created;
+    {
+        nvrhi::TextureDesc desc;
+        desc.dimension = nvrhi::TextureDimension::Texture2D;
+        desc.width = 1;
+        desc.height = 1;
+        desc.depth = 1;
+        desc.mipLevels = 1;
+        desc.arraySize = 1;
+        desc.format = nvrhi::Format::R8_UNORM;
+        desc.isShaderResource = true;
+        desc.isUAV = true;
+        desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+        desc.keepInitialState = true;
+        desc.debugName = "RhiRtComposePass reactive dummy (1x1)";
+
+        reactiveDummyTexture = rhi::createTexture(device, desc, desc.debugName);
+
+        if (reactiveDummyTexture == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the compose pass reactive dummy");
+            return false;
+        }
+    }
+
+    return true;
 }
 
 RhiRtComposePass::Target *RhiRtComposePass::PrepareFrame(nvrhi::ICommandList *pCommandList,
@@ -2070,35 +2310,20 @@ void RhiRtComposePass::RequireImageUnorderedAccess(nvrhi::ICommandList *pCommand
     }
 }
 
-void RhiRtComposePass::Render(nvrhi::ICommandList *pCommandList,
-                              uint32_t frameIndex,
-                              const Framebuffers *pFramebuffers,
-                              uint32_t width,
-                              uint32_t height,
-                              uint32_t upscaledWidth,
-                              uint32_t upscaledHeight,
-                              bool filterEnabled,
-                              bool glassBlurEnabled,
-
-                              nvrhi::IBuffer *pUniformBuffer,
-                              const QrDrawFramePostEffectsParams &postEffectParams,
-                              const std::function<void(nvrhi::ICommandList *)> &pfnRasterOverlay)
+void RhiRtComposePass::EnsureReactiveDummyCleared(nvrhi::ICommandList *pCommandList)
 {
-    Target *pTarget = PrepareFrame(pCommandList, frameIndex, pFramebuffers,
-                                   width, height, upscaledWidth, upscaledHeight, pUniformBuffer);
-    if (pTarget == nullptr)
+    if (!reactiveDummyCleared && reactiveDummyTexture != nullptr)
     {
-        return;
+        pCommandList->clearTextureFloat(reactiveDummyTexture, nvrhi::AllSubresources,
+                                        nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+        pCommandList->setTextureState(reactiveDummyTexture, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::NonPixelShaderResource);
+        reactiveDummyCleared = true;
     }
+}
 
-    Target &target = *pTarget;
-
-    AnnounceFrameImages(pCommandList, target);
-
-    // The volumetric dummy, cleared to zero once per pass lifetime on the first list that binds it
-    // (`coreQ2RTX = 1` makes the shader's read unreachable, but the descriptor has to be valid and
-    // a defined texel costs one 1x1 clear). clearTextureFloat moves it to CopyDest and the explicit
-    // state call puts it back to the resting state of the compute-visibility SRV binding.
+void RhiRtComposePass::EnsureDummyTexturesCleared(nvrhi::ICommandList *pCommandList)
+{
     if (!volumetricDummyCleared)
     {
         pCommandList->clearTextureFloat(volumetricDummyTexture, nvrhi::AllSubresources,
@@ -2117,15 +2342,243 @@ void RhiRtComposePass::Render(nvrhi::ICommandList *pCommandList,
         opticalDummyCleared = true;
     }
 
-    // `Utils::GetWorkGroupCount` computes `ceil(size / groupSize)` (minimum 1); the shaders'
-    // bounds checks discard trailing lanes. Gradient and LF-a-trous dispatches run over the
-    // ceil(1/3) strata grid `(width + 2) / 3`, matching `ComposeImageSize::Third`.
-    const uint32_t groupsX = Utils::GetWorkGroupCount(width, COMPOSE_GROUP_SIZE);
-    const uint32_t groupsY = Utils::GetWorkGroupCount(height, COMPOSE_GROUP_SIZE);
-    const uint32_t temporalGroupsX = Utils::GetWorkGroupCount(width, TEMPORAL_GROUP_SIZE_X);
-    const uint32_t temporalGroupsY = Utils::GetWorkGroupCount(height, TEMPORAL_GROUP_SIZE_Y);
-    const uint32_t gradWidth = (width + COMPOSE_STRATA_SIZE - 1u) / COMPOSE_STRATA_SIZE;
-    const uint32_t gradHeight = (height + COMPOSE_STRATA_SIZE - 1u) / COMPOSE_STRATA_SIZE;
+    EnsureReactiveDummyCleared(pCommandList);
+}
+
+void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &target)
+{
+    if (distortionPass == nullptr || !distortionPass->IsCreated())
+    {
+        return;
+    }
+
+    RhiDistortionPass::RenderInputs dInputs;
+    dInputs.pCommandList = inputs.pCommandList;
+    dInputs.frameIndex = inputs.frameIndex;
+    dInputs.pFramebuffers = inputs.pFramebuffers;
+    dInputs.pHdrSource = target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get();
+    dInputs.width = inputs.width;
+    dInputs.height = inputs.height;
+    dInputs.pUniformBuffer = inputs.pUniformBuffer;
+    dInputs.pInvView = inputs.pInvView;
+    dInputs.pProjection = inputs.pProjection;
+    dInputs.pWorldUp = inputs.pWorldUp;
+    dInputs.cameraNear = inputs.cameraNear;
+    dInputs.cameraFar = inputs.cameraFar;
+    dInputs.currentTime = inputs.currentTime;
+    dInputs.pPrimitives = inputs.pDistortionPrimitives;
+    dInputs.primitiveCount = inputs.distortionPrimitiveCount;
+
+    if (const auto *pDistortion = inputs.postEffectParams.pDistortion)
+    {
+        dInputs.settings.isActive = pDistortion->isActive != 0;
+        dInputs.settings.heatHazeScale = pDistortion->heatHazeScale;
+        dInputs.settings.shockwaveScale = pDistortion->shockwaveScale;
+        dInputs.settings.vortexScale = pDistortion->vortexScale;
+        dInputs.settings.chromaticScale = pDistortion->chromaticScale;
+        dInputs.settings.maxPixelOffset = pDistortion->maxPixelOffset;
+        dInputs.settings.quality = pDistortion->quality;
+    }
+
+    if (const auto *pWaves = inputs.postEffectParams.pWaves)
+    {
+        dInputs.waves.present = true;
+        dInputs.waves.isActive = pWaves->isActive != 0;
+        dInputs.waves.durationIn = pWaves->transitionDurationIn;
+        dInputs.waves.durationOut = pWaves->transitionDurationOut;
+        dInputs.waves.amplitude = pWaves->amplitude;
+        dInputs.waves.speed = pWaves->speed;
+        dInputs.waves.xMultiplier = pWaves->xMultiplier;
+    }
+
+    RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_BLOOM_INPUT);
+    RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_DEPTH_WORLD);
+    RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_SURFACE_POSITION);
+    inputs.pCommandList->commitBarriers();
+    distortionPass->Render(dInputs);
+}
+
+float RhiRtComposePass::EvaluateOpticalCa(const QrPostEffectChromaticAberration *pChromaticAberration,
+                                          float currentTime)
+{
+    const float safeTime = std::isfinite(currentTime) ? currentTime : 0.0f;
+    if (pChromaticAberration == nullptr)
+    {
+        opticalCaTransition = {};
+        return 0.0f;
+    }
+
+    const bool wasActivePrev = opticalCaTransition.isCurrentlyActive;
+    opticalCaTransition.isCurrentlyActive = (pChromaticAberration->isActive != 0);
+
+    const float rawIntensity = SanitizePositiveOrZero(pChromaticAberration->intensity);
+    if (opticalCaTransition.isCurrentlyActive)
+    {
+        opticalCaTransition.lastIntensity = rawIntensity;
+    }
+
+    if (!wasActivePrev && opticalCaTransition.isCurrentlyActive)
+    {
+        opticalCaTransition.transitionType = 0;
+        opticalCaTransition.transitionBeginTime = safeTime;
+        opticalCaTransition.transitionDuration =
+            SanitizePositiveOrZero(pChromaticAberration->transitionDurationIn);
+    }
+    else if (wasActivePrev && !opticalCaTransition.isCurrentlyActive)
+    {
+        opticalCaTransition.transitionType = 1;
+        opticalCaTransition.transitionBeginTime = safeTime;
+        opticalCaTransition.transitionDuration =
+            SanitizePositiveOrZero(pChromaticAberration->transitionDurationOut);
+    }
+
+    if (safeTime < opticalCaTransition.transitionBeginTime)
+    {
+        if (!opticalCaTransition.isCurrentlyActive)
+        {
+            opticalCaTransition = {};
+            return 0.0f;
+        }
+        opticalCaTransition.transitionBeginTime = safeTime;
+    }
+
+    const float progress = ComputeOpticalCaProgress(opticalCaTransition.isCurrentlyActive,
+                                                    opticalCaTransition.transitionType,
+                                                    opticalCaTransition.transitionBeginTime,
+                                                    opticalCaTransition.transitionDuration,
+                                                    safeTime);
+    const float effectiveIntensity =
+        (opticalCaTransition.isCurrentlyActive || rawIntensity > 0.0f)
+            ? rawIntensity
+            : opticalCaTransition.lastIntensity;
+    return progress * effectiveIntensity;
+}
+
+nvrhi::ITexture *RhiRtComposePass::DispatchBloomPass(const RenderInputs &inputs,
+                                                     nvrhi::ITexture *pHdrSource,
+                                                     float &outBloomStrength)
+{
+    outBloomStrength = 0.0f;
+    const auto *pBloom = inputs.postEffectParams.pBloom;
+    if (bloomPass == nullptr || !bloomPass->IsCreated() || pBloom == nullptr || !pBloom->isActive)
+    {
+        return nullptr;
+    }
+
+    if (!std::isfinite(pBloom->intensity) || !(pBloom->intensity > 0.0f))
+    {
+        return nullptr;
+    }
+
+    bloomPass->Render(inputs.pCommandList, inputs.frameIndex, pHdrSource,
+                      inputs.width, inputs.height, BuildBloomSettings(*pBloom));
+
+    nvrhi::ITexture *const pResult = bloomPass->GetResultTexture(inputs.frameIndex);
+    if (pResult != nullptr)
+    {
+        outBloomStrength = pBloom->intensity;
+    }
+    return pResult;
+}
+
+nvrhi::ITexture *RhiRtComposePass::DispatchLensFlarePass(const RenderInputs &inputs,
+                                                         Target &target,
+                                                         nvrhi::ITexture *pHdrSource)
+{
+    const auto *pFlare = inputs.postEffectParams.pLensFlare;
+    if (lensFlarePass == nullptr || !lensFlarePass->IsCreated() || pFlare == nullptr || !pFlare->isActive)
+    {
+        return nullptr;
+    }
+
+    if (!std::isfinite(pFlare->intensity) || !(pFlare->intensity > 0.0f))
+    {
+        return nullptr;
+    }
+
+    RequireImageUnorderedAccess(inputs.pCommandList, target, FB_IMAGE_INDEX_IS_SKY);
+    inputs.pCommandList->commitBarriers();
+
+    RhiLensFlarePass::RenderInputs flareInputs;
+    flareInputs.pCommandList = inputs.pCommandList;
+    flareInputs.frameIndex = inputs.frameIndex;
+    flareInputs.pHdrSource = pHdrSource;
+    flareInputs.pBloomDownsample = nullptr;
+    flareInputs.pIsSkyTexture = target.engineTextures[IS_SKY_IMAGE_SLOT].Get();
+    flareInputs.width = inputs.width;
+    flareInputs.height = inputs.height;
+    flareInputs.cameraAngle = inputs.cameraAngle;
+
+    lensFlarePass->Render(flareInputs, BuildLensFlareSettings(*pFlare));
+    return lensFlarePass->GetResultTexture(inputs.frameIndex);
+}
+
+void RhiRtComposePass::RunOpticalAndPrepareFinal(const RenderInputs &inputs,
+                                                 Target &target,
+                                                 uint32_t groupsX,
+                                                 uint32_t groupsY)
+{
+    nvrhi::ITexture *const pHdrSource = target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get();
+
+    float bloomStrength = 0.0f;
+    nvrhi::ITexture *const pBloomResult = DispatchBloomPass(inputs, pHdrSource, bloomStrength);
+    nvrhi::ITexture *const pLensFlareResult = DispatchLensFlarePass(inputs, target, pHdrSource);
+
+    nvrhi::ITexture *const pBloomTexture =
+        pBloomResult != nullptr ? pBloomResult : opticalDummyTexture.Get();
+    nvrhi::ITexture *const pLensFlareTexture =
+        pLensFlareResult != nullptr ? pLensFlareResult : opticalDummyTexture.Get();
+
+    const float opticalCaStrength =
+        EvaluateOpticalCa(inputs.postEffectParams.pChromaticAberration, inputs.currentTime);
+    const OpticalControlPush push = BuildOpticalControlPush(
+        inputs, bloomStrength, pBloomResult != nullptr, pLensFlareResult != nullptr, opticalCaStrength);
+
+    if (PreparePrepareFinalSet(target, pBloomTexture, pLensFlareTexture))
+    {
+        RecordDispatch(inputs.pCommandList, prepareFinalPipeline,
+                       { target.prepareFinalSet, target.uniformSet,
+                         tonemappingSrvSets[inputs.frameIndex], emptySet, volumetricSet },
+                       groupsX, groupsY, 1,
+                       reinterpret_cast<const uint32_t *>(push.data),
+                       COMPOSE_OPTICAL_CONTROL_PUSH_SIZE);
+    }
+
+    if (pBloomResult != nullptr)
+    {
+        inputs.pCommandList->setTextureState(pBloomResult, nvrhi::AllSubresources,
+                                             nvrhi::ResourceStates::UnorderedAccess);
+    }
+    if (pLensFlareResult != nullptr)
+    {
+        inputs.pCommandList->setTextureState(pLensFlareResult, nvrhi::AllSubresources,
+                                             nvrhi::ResourceStates::UnorderedAccess);
+    }
+}
+
+void RhiRtComposePass::Render(const RenderInputs &inputs)
+{
+    Target *pTarget = PrepareFrame(inputs.pCommandList, inputs.frameIndex, inputs.pFramebuffers,
+                                   inputs.width, inputs.height,
+                                   inputs.upscaledWidth, inputs.upscaledHeight,
+                                   inputs.pUniformBuffer);
+    if (pTarget == nullptr)
+    {
+        return;
+    }
+
+    Target &target = *pTarget;
+    nvrhi::ICommandList *const pCommandList = inputs.pCommandList;
+
+    AnnounceFrameImages(pCommandList, target);
+    EnsureDummyTexturesCleared(pCommandList);
+
+    const uint32_t groupsX = Utils::GetWorkGroupCount(inputs.width, COMPOSE_GROUP_SIZE);
+    const uint32_t groupsY = Utils::GetWorkGroupCount(inputs.height, COMPOSE_GROUP_SIZE);
+    const uint32_t temporalGroupsX = Utils::GetWorkGroupCount(inputs.width, TEMPORAL_GROUP_SIZE_X);
+    const uint32_t temporalGroupsY = Utils::GetWorkGroupCount(inputs.height, TEMPORAL_GROUP_SIZE_Y);
+    const uint32_t gradWidth = (inputs.width + COMPOSE_STRATA_SIZE - 1u) / COMPOSE_STRATA_SIZE;
+    const uint32_t gradHeight = (inputs.height + COMPOSE_STRATA_SIZE - 1u) / COMPOSE_STRATA_SIZE;
     const uint32_t gradientGroupsX = Utils::GetWorkGroupCount(gradWidth, COMPOSE_GROUP_SIZE);
     const uint32_t gradientGroupsY = Utils::GetWorkGroupCount(gradHeight, COMPOSE_GROUP_SIZE);
 
@@ -2133,196 +2586,75 @@ void RhiRtComposePass::Render(nvrhi::ICommandList *pCommandList,
         groupsX, groupsY, temporalGroupsX, temporalGroupsY, gradientGroupsX, gradientGroupsY
     };
 
-    // The adapter always runs; it dispatches by the switch itself (CmQ2Adapter.comp.hlsl:193-213),
-    // so it either composites the raw ReSTIR signal into Q2_COLOR or anti-fireflies it into the
-    // ASVGF channel images the chain below filters (Q2Denoiser.cpp:410-426).
     RecordDispatch(pCommandList, adapterPipeline, { target.adapterSet, target.uniformSet },
                    groupsX, groupsY, 1);
 
-    if (filterEnabled)
+    if (inputs.filterEnabled)
     {
         RecordAsvgfDenoiser(pCommandList, target, dims);
     }
 
-    // The interleave resolves the checkerboard-packed Q2_COLOR into PRE_FINAL, which the exposure
-    // pair then histograms and averages into the slot's tonemapping buffer. In the unfiltered branch
-    // it follows the adapter directly (the legacy `InterleaveCheckerboard` short-circuit,
-    // Q2Denoiser.cpp:428-436); in the filtered one it follows the composite.
     RecordDispatch(pCommandList, interleavePipeline, { target.interleaveSet, target.uniformSet },
                    groupsX, groupsY, 1);
 
     RecordSssBlur(pCommandList, target, groupsX, groupsY);
 
-    // The exposure pair on the fresh PRE_FINAL and the slot's tonemapping buffer: the histogram
-    // over the render resolution, then the average over exactly the 128 bins in one workgroup
-    // (Tonemapping.cpp:171-208).
-    if (previousExposureSlot < MAX_FRAMES_IN_FLIGHT && previousExposureSlot != frameIndex)
+    if (previousExposureSlot < MAX_FRAMES_IN_FLIGHT && previousExposureSlot != inputs.frameIndex)
     {
         rhi::transferExposureHistory(pCommandList, tonemappingBuffers[previousExposureSlot],
-                                     tonemappingBuffers[frameIndex]);
+                                     tonemappingBuffers[inputs.frameIndex]);
     }
     else if (previousExposureSlot >= MAX_FRAMES_IN_FLIGHT)
     {
         const uint32_t reset = 1;
-        pCommandList->writeBuffer(tonemappingBuffers[frameIndex], &reset, sizeof(reset), offsetof(ShTonemapping, resetCurve));
+        pCommandList->writeBuffer(tonemappingBuffers[inputs.frameIndex], &reset, sizeof(reset),
+                                  offsetof(ShTonemapping, resetCurve));
     }
 
     RecordDispatch(pCommandList, histogramPipeline,
-                   { target.histogramSet, target.uniformSet, tonemappingUavSets[frameIndex] },
+                   { target.histogramSet, target.uniformSet, tonemappingUavSets[inputs.frameIndex] },
                    groupsX, groupsY, 1);
     RecordDispatch(pCommandList, averagePipeline,
-                   { emptySet, target.uniformSet, tonemappingUavSets[frameIndex] },
-                    1, 1, 1);
+                   { emptySet, target.uniformSet, tonemappingUavSets[inputs.frameIndex] },
+                   1, 1, 1);
 
-    previousExposureSlot = frameIndex;
+    previousExposureSlot = inputs.frameIndex;
 
     RecordDispatch(pCommandList, checkerboardPipeline, { target.checkerboardSet, target.uniformSet },
                    groupsX, groupsY, 1);
 
-    // The legacy `Rasterizer::DrawToFinalImage` window: the host's raster-overlay callback records
-    // the `DEFAULT` draw list into FINAL (28) and SCREEN_EMISSION (62) exactly here, between the
-    // checkerboard resolve that wrote them and the prepare-final that reads them - the legacy
-    // order checkerboard (:1066) -> overlay (:1071) -> `Finalize` (:1085) of VulkanDevice.cpp.
-    // The callback owns the state discipline of the images it uses and has to leave them in the
-    // engine's GENERAL state, i.e. back to UnorderedAccess (the header's `Render` contract); the
-    // compose's own wraps are untouched and their announced UAV claims stay true, so the
-    // prepare-final reads what the callback left. The one reason this is a callback and not a
-    // second public entry point is spelled out on `Render`: the overlay's only contract with this
-    // chain is this window, and keeping the pre-TAAU chain one atomic host call avoids exposing
-    // the module's intermediate wrap/set state.
-    //
-    // The hand-off: the callback's own wraps announce UnorderedAccess for the images it uses
-    // (RhiRasterOverlayPass::PrepareTarget), so each has to really be in GENERAL when it is
-    // called. The checkerboard left FINAL, SCREEN_EMISSION and DEPTH_NDC there, but the
-    // interleave read PRIMARY_TO_REFL_REFR as a sampled image and the earlier chain passes read
-    // the smoke images the same way; these requirements move each one back through the compose
-    // wraps before the callback's announces claim it. The glass mask is not in the list: the
-    // callback announces it read-only and only samples it, so it stays in the state the
-    // checkerboard left it in.
-    if (pfnRasterOverlay)
+    if (inputs.pfnRasterOverlay)
     {
         for (uint32_t i = 0; i < RASTER_OVERLAY_HANDOFF_COUNT; i++)
         {
             RequireImageUnorderedAccess(pCommandList, target, RASTER_OVERLAY_HANDOFF_IMAGES[i]);
         }
 
-        pfnRasterOverlay(pCommandList);
+        inputs.pfnRasterOverlay(pCommandList);
     }
 
     RecordDispatch(pCommandList, prepareHdrPipeline, { target.prepareHdrSet, target.uniformSet },
-                    groupsX, groupsY, 1);
+                   groupsX, groupsY, 1);
 
-    if (glassBlurEnabled)
+    if (inputs.glassBlurEnabled)
     {
         for (uint32_t axis = 0; axis < 2; axis++)
         {
             pCommandList->setTextureState(target.engineTextures[BLOOM_INPUT_IMAGE_SLOT], nvrhi::AllSubresources,
                                           nvrhi::ResourceStates::UnorderedAccess);
-            pCommandList->setTextureState(target.engineTextures[FindComposeImage(FB_IMAGE_INDEX_PRE_FINAL)], nvrhi::AllSubresources,
+            pCommandList->setTextureState(target.engineTextures[FindComposeImage(FB_IMAGE_INDEX_PRE_FINAL)],
+                                          nvrhi::AllSubresources,
                                           nvrhi::ResourceStates::UnorderedAccess);
             pCommandList->commitBarriers();
             RecordDispatch(pCommandList, glassBlurPipeline, { target.glassBlurSet, target.uniformSet },
-                            groupsX, groupsY, 1, &axis, sizeof(axis));
+                           groupsX, groupsY, 1, &axis, sizeof(axis));
         }
     }
 
-    float bloomStrength = 0.0f;
-    nvrhi::ITexture *pBloomResult = nullptr;
+    RunDistortionPass(inputs, target);
+    RunOpticalAndPrepareFinal(inputs, target, groupsX, groupsY);
 
-    if (bloomPass != nullptr && bloomPass->IsCreated() &&
-        postEffectParams.pBloom != nullptr && postEffectParams.pBloom->isActive &&
-        std::isfinite(postEffectParams.pBloom->intensity) && postEffectParams.pBloom->intensity > 0.0f)
-    {
-        RhiBloomPass::Settings settings;
-        settings.intensity = postEffectParams.pBloom->intensity;
-        settings.threshold = postEffectParams.pBloom->threshold;
-        settings.knee = postEffectParams.pBloom->knee;
-        settings.scatter = postEffectParams.pBloom->scatter;
-        settings.radius = postEffectParams.pBloom->radius;
-        settings.quality = postEffectParams.pBloom->quality;
-
-        bloomPass->Render(pCommandList, frameIndex,
-                          target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get(),
-                          width, height, settings);
-
-        pBloomResult = bloomPass->GetResultTexture(frameIndex);
-
-        if (pBloomResult != nullptr)
-        {
-            bloomStrength = postEffectParams.pBloom->intensity;
-        }
-    }
-
-    nvrhi::ITexture *const pBloomTexture =
-        pBloomResult != nullptr ? pBloomResult : opticalDummyTexture.Get();
-    const bool hasOpticalResult = pBloomResult != nullptr;
-
-    float damage = 0.0f;
-    float liquid = 0.0f;
-    float aberration = 0.0f;
-    float suit = 0.0f;
-
-    if (postEffectParams.pGameplayFeedback != nullptr)
-    {
-        damage = postEffectParams.pGameplayFeedback->damage;
-        liquid = postEffectParams.pGameplayFeedback->liquid;
-        aberration = postEffectParams.pGameplayFeedback->aberration;
-        suit = postEffectParams.pGameplayFeedback->suit;
-    }
-
-    const float bloomThreshold =
-        (postEffectParams.pBloom != nullptr && std::isfinite(postEffectParams.pBloom->threshold))
-            ? std::max(postEffectParams.pBloom->threshold, 0.0f)
-            : 0.0f;
-
-    const auto *dof = postEffectParams.pNearDof;
-    const float dofStrength = dof != nullptr && std::isfinite(dof->strength) ? std::clamp(dof->strength, 0.0f, 1.0f) : 0.0f;
-    const float dofFocus = dof != nullptr && std::isfinite(dof->focusDistance) ? std::max(dof->focusDistance, 0.0f) : 0.0f;
-    const float dofRadius = dof != nullptr && std::isfinite(dof->maxRadius) ? std::clamp(dof->maxRadius, 0.0f, 1024.0f) : 0.0f;
-
-    const float opticalControl[12] =
-    {
-        bloomStrength,
-        0.0f,
-        hasOpticalResult ? 1.0f : 0.0f,
-        bloomThreshold,
-        damage,
-        liquid,
-        aberration,
-        std::isfinite(postEffectParams.localExposure) ? std::clamp(postEffectParams.localExposure, 0.0f, 1.0f) : 0.0f,
-        suit,
-        dofStrength,
-        dofFocus,
-        dofRadius,
-    };
-
-    // The final composition: set 3 is the dead LPM hole, set 4 the volumetric dummy, and the
-    // tonemapping buffer is bound read-only, after the exposure pair wrote it in this list.
-    if (PreparePrepareFinalSet(target, pBloomTexture))
-    {
-        RecordDispatch(pCommandList, prepareFinalPipeline,
-                       { target.prepareFinalSet, target.uniformSet, tonemappingSrvSets[frameIndex],
-                         emptySet, volumetricSet },
-                       groupsX, groupsY, 1,
-                       reinterpret_cast<const uint32_t *>(opticalControl),
-                       COMPOSE_OPTICAL_CONTROL_PUSH_SIZE);
-    }
-
-    if (pBloomResult != nullptr)
-    {
-        pCommandList->setTextureState(pBloomResult, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::UnorderedAccess);
-    }
-
-    // The images whose last use was a sampled read rest in the read-only layout now; move them back
-    // to UnorderedAccess, the engine's GENERAL, so the next frame's passes start from the state
-    // their own announcements claim and their UAV writes are legal. The unfiltered path restores
-    // A4.4's list plus the god-rays images (which includes 27 and 117: without them the next
-    // frame's interleave and adapter UAV writes would run against a read-only image); the filtered
-    // path restores the chain's list as well. 64 is the god-rays image this module samples; 63/89
-    // end in a same-state requirement that only names the god-rays module's hand-off (the restore
-    // lists' comment).
-    if (filterEnabled)
+    if (inputs.filterEnabled)
     {
         for (uint32_t i = 0; i < CHAIN_RESTORE_COUNT; i++)
         {
@@ -2336,6 +2668,38 @@ void RhiRtComposePass::Render(nvrhi::ICommandList *pCommandList,
             RequireImageUnorderedAccess(pCommandList, target, COMPOSE_RESTORE_IMAGES[i]);
         }
     }
+
+    pCommandList->commitBarriers();
+}
+
+void RhiRtComposePass::Render(nvrhi::ICommandList *pCommandList,
+                              uint32_t frameIndex,
+                              const Framebuffers *pFramebuffers,
+                              uint32_t width,
+                              uint32_t height,
+                              uint32_t upscaledWidth,
+                              uint32_t upscaledHeight,
+                              bool filterEnabled,
+                              bool glassBlurEnabled,
+
+                              nvrhi::IBuffer *pUniformBuffer,
+                              const QrDrawFramePostEffectsParams &postEffectParams,
+                              const std::function<void(nvrhi::ICommandList *)> &pfnRasterOverlay)
+{
+    RenderInputs inputs;
+    inputs.pCommandList = pCommandList;
+    inputs.frameIndex = frameIndex;
+    inputs.pFramebuffers = pFramebuffers;
+    inputs.width = width;
+    inputs.height = height;
+    inputs.upscaledWidth = upscaledWidth;
+    inputs.upscaledHeight = upscaledHeight;
+    inputs.filterEnabled = filterEnabled;
+    inputs.glassBlurEnabled = glassBlurEnabled;
+    inputs.pUniformBuffer = pUniformBuffer;
+    inputs.postEffectParams = postEffectParams;
+    inputs.pfnRasterOverlay = pfnRasterOverlay;
+    Render(inputs);
 }
 
 void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
@@ -2451,6 +2815,61 @@ void RhiRtComposePass::RenderGradientReproject(nvrhi::ICommandList *pCommandList
     }
 }
 
+void RhiRtComposePass::RenderTaaU(const TaauRenderInputs &inputs)
+{
+    Target *pTarget = PrepareFrame(inputs.pCommandList, inputs.frameIndex, inputs.pFramebuffers,
+                                   inputs.width, inputs.height,
+                                   inputs.upscaledWidth, inputs.upscaledHeight,
+                                   inputs.pUniformBuffer);
+    if (pTarget == nullptr)
+    {
+        return;
+    }
+
+    Target &target = *pTarget;
+
+    AnnounceFrameImages(inputs.pCommandList, target);
+    EnsureReactiveDummyCleared(inputs.pCommandList);
+
+    nvrhi::ITexture *const pReactiveTexture =
+        inputs.pReactiveMask != nullptr ? inputs.pReactiveMask : reactiveDummyTexture.Get();
+    if (!PrepareTaauSet(target, pReactiveTexture))
+    {
+        return;
+    }
+
+    if (inputs.pReactiveMask != nullptr && !inputs.pReactiveMask->getDesc().keepInitialState)
+    {
+        inputs.pCommandList->beginTrackingTextureState(inputs.pReactiveMask, nvrhi::AllSubresources,
+                                                       nvrhi::ResourceStates::UnorderedAccess);
+    }
+
+    // The dispatch runs over the upscaled size; the shader maps the output pixel to the render
+    // resolution with the ratio of the two uniform sizes (CmQ2TAAU.comp.hlsl:134-150,
+    // Q2Denoiser.cpp:652-653).
+    const uint32_t groupsX = Utils::GetWorkGroupCount(inputs.upscaledWidth, COMPOSE_GROUP_SIZE);
+    const uint32_t groupsY = Utils::GetWorkGroupCount(inputs.upscaledHeight, COMPOSE_GROUP_SIZE);
+
+    RecordDispatch(inputs.pCommandList, taauPipeline, { target.taauSet, target.uniformSet },
+                   groupsX, groupsY, 1);
+
+    // The TAAU reads FINAL, MOTION_DLSS and the previous history as sampled images; restore them to
+    // UnorderedAccess so the next frame's checkerboard/primary writes and this frame's present find
+    // the engine's GENERAL layout.
+    for (uint32_t i = 0; i < TAAU_RESTORE_COUNT; i++)
+    {
+        RequireImageUnorderedAccess(inputs.pCommandList, target, TAAU_RESTORE_IMAGES[i]);
+    }
+
+    if (inputs.pReactiveMask != nullptr)
+    {
+        inputs.pCommandList->setTextureState(inputs.pReactiveMask, nvrhi::AllSubresources,
+                                             nvrhi::ResourceStates::UnorderedAccess);
+    }
+
+    inputs.pCommandList->commitBarriers();
+}
+
 void RhiRtComposePass::RenderTaaU(nvrhi::ICommandList *pCommandList,
                                   uint32_t frameIndex,
                                   const Framebuffers *pFramebuffers,
@@ -2460,33 +2879,16 @@ void RhiRtComposePass::RenderTaaU(nvrhi::ICommandList *pCommandList,
                                   uint32_t upscaledHeight,
                                   nvrhi::IBuffer *pUniformBuffer)
 {
-    Target *pTarget = PrepareFrame(pCommandList, frameIndex, pFramebuffers,
-                                   width, height, upscaledWidth, upscaledHeight, pUniformBuffer);
-    if (pTarget == nullptr)
-    {
-        return;
-    }
-
-    Target &target = *pTarget;
-
-    AnnounceFrameImages(pCommandList, target);
-
-    // The dispatch runs over the upscaled size; the shader maps the output pixel to the render
-    // resolution with the ratio of the two uniform sizes (CmQ2TAAU.comp.hlsl:134-150,
-    // Q2Denoiser.cpp:652-653).
-    const uint32_t groupsX = Utils::GetWorkGroupCount(upscaledWidth, COMPOSE_GROUP_SIZE);
-    const uint32_t groupsY = Utils::GetWorkGroupCount(upscaledHeight, COMPOSE_GROUP_SIZE);
-
-    RecordDispatch(pCommandList, taauPipeline, { target.taauSet, target.uniformSet },
-                   groupsX, groupsY, 1);
-
-    // The TAAU reads FINAL, MOTION_DLSS and the previous history as sampled images; restore them to
-    // UnorderedAccess so the next frame's checkerboard/primary writes and this frame's present find
-    // the engine's GENERAL layout.
-    for (uint32_t i = 0; i < TAAU_RESTORE_COUNT; i++)
-    {
-        RequireImageUnorderedAccess(pCommandList, target, TAAU_RESTORE_IMAGES[i]);
-    }
+    TaauRenderInputs inputs;
+    inputs.pCommandList = pCommandList;
+    inputs.frameIndex = frameIndex;
+    inputs.pFramebuffers = pFramebuffers;
+    inputs.width = width;
+    inputs.height = height;
+    inputs.upscaledWidth = upscaledWidth;
+    inputs.upscaledHeight = upscaledHeight;
+    inputs.pUniformBuffer = pUniformBuffer;
+    RenderTaaU(inputs);
 }
 
 nvrhi::ITexture *RhiRtComposePass::GetFinalTexture(uint32_t frameIndex) const
@@ -2608,6 +3010,8 @@ void RhiRtComposePass::ReleaseFramebufferSets(Target &target)
     target.prepareFinalSet = nullptr;
     target.taauSet = nullptr;
     target.prepareFinalBloomTexture = nullptr;
+    target.prepareFinalLensFlareTexture = nullptr;
+    target.taauReactiveTexture = nullptr;
 }
 
 void RhiRtComposePass::ReleaseFramebufferTarget(Target &target)
@@ -2652,8 +3056,6 @@ void RhiRtComposePass::ReleaseTarget(Target &target)
 
 bool RhiRtComposePass::PrepareFramebufferSets(Target &target)
 {
-    nvrhi::ISampler *const taauSampler = taauHistorySampler.Get();
-
     if (target.gradientReprojectSet == nullptr)
     {
         target.gradientReprojectSet = CreateFramebufferSet(
@@ -2846,31 +3248,16 @@ bool RhiRtComposePass::PrepareFramebufferSets(Target &target)
         return false;
     }
 
-    if (target.taauSet == nullptr)
-    {
-        target.taauSet = CreateFramebufferSet(device, TAAU_BINDINGS, TAAU_BINDING_COUNT,
-                                              target.engineTextures, taauSampler,
-                                              taauFramebufferLayout);
-
-        if (target.taauSet == nullptr)
-        {
-            if (!warnedBadTable)
-            {
-                warnedBadTable = true;
-                LogMessage(print, "Warning: RHI: failed to create the compose pass TAAU binding set");
-            }
-            return false;
-        }
-    }
-
     return true;
 }
 
 bool RhiRtComposePass::PreparePrepareFinalSet(Target &target,
-                                              nvrhi::ITexture *pBloomTexture)
+                                              nvrhi::ITexture *pBloomTexture,
+                                              nvrhi::ITexture *pLensFlareTexture)
 {
     if (target.prepareFinalSet != nullptr &&
-        target.prepareFinalBloomTexture == pBloomTexture)
+        target.prepareFinalBloomTexture == pBloomTexture &&
+        target.prepareFinalLensFlareTexture == pLensFlareTexture)
     {
         return true;
     }
@@ -2882,9 +3269,11 @@ bool RhiRtComposePass::PreparePrepareFinalSet(Target &target,
 
     target.prepareFinalSet = CreatePrepareFinalSet(device, target.engineTextures,
                                                    pBloomTexture,
+                                                   pLensFlareTexture,
                                                    opticalDummySampler.Get(),
                                                    prepareFinalFramebufferLayout);
     target.prepareFinalBloomTexture = pBloomTexture;
+    target.prepareFinalLensFlareTexture = pLensFlareTexture;
 
     if (target.prepareFinalSet == nullptr)
     {
@@ -2892,6 +3281,35 @@ bool RhiRtComposePass::PreparePrepareFinalSet(Target &target,
         {
             warnedBadTable = true;
             LogMessage(print, "Warning: RHI: failed to create the compose pass prepare-final binding set");
+        }
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiRtComposePass::PrepareTaauSet(Target &target, nvrhi::ITexture *pReactiveTexture)
+{
+    if (target.taauSet != nullptr && target.taauReactiveTexture == pReactiveTexture)
+    {
+        return true;
+    }
+
+    if (target.taauSet != nullptr && frameContext != nullptr)
+    {
+        frameContext->Retire(target.taauSet);
+    }
+
+    target.taauSet = CreateTaauSet(device, target.engineTextures, taauHistorySampler.Get(),
+                                   pReactiveTexture, taauFramebufferLayout);
+    target.taauReactiveTexture = pReactiveTexture;
+
+    if (target.taauSet == nullptr)
+    {
+        if (!warnedBadTable)
+        {
+            warnedBadTable = true;
+            LogMessage(print, "Warning: RHI: failed to create the compose pass TAAU binding set");
         }
         return false;
     }

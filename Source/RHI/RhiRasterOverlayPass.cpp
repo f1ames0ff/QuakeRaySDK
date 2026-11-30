@@ -1384,31 +1384,7 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
         pCommandList->setTextureState(target.storageTexture, nvrhi::AllSubresources,
                                       nvrhi::ResourceStates::UnorderedAccess);
 
-        if (target.smokeDepthWorldTexture != nullptr)
-        {
-            pCommandList->setTextureState(target.smokeDepthWorldTexture, nvrhi::AllSubresources,
-                                          nvrhi::ResourceStates::UnorderedAccess);
-        }
-        if (target.smokePingLfShTexture != nullptr)
-        {
-            pCommandList->setTextureState(target.smokePingLfShTexture, nvrhi::AllSubresources,
-                                          nvrhi::ResourceStates::UnorderedAccess);
-        }
-        if (target.smokePingLfCocgTexture != nullptr)
-        {
-            pCommandList->setTextureState(target.smokePingLfCocgTexture, nvrhi::AllSubresources,
-                                          nvrhi::ResourceStates::UnorderedAccess);
-        }
-        if (target.directPongHfTexture != nullptr)
-        {
-            pCommandList->setTextureState(target.directPongHfTexture, nvrhi::AllSubresources,
-                                          nvrhi::ResourceStates::UnorderedAccess);
-        }
-        if (target.preFinalTexture != nullptr)
-        {
-            pCommandList->setTextureState(target.preFinalTexture, nvrhi::AllSubresources,
-                                          nvrhi::ResourceStates::UnorderedAccess);
-        }
+        RestoreOptionalTextureStates(pCommandList, target);
     }
     else if (particleTimerQuery != nullptr)
     {
@@ -2445,16 +2421,9 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
         {
             frameContext->Retire(target.smokePingLfCocgTexture);
         }
-        if (target.directPongHfTexture != nullptr)
-        {
-            frameContext->Retire(target.directPongHfTexture);
-        }
-        if (target.preFinalTexture != nullptr)
-        {
-            frameContext->Retire(target.preFinalTexture);
-        }
     }
 
+    ReleaseOptionalStorageTargets(target);
     target.framebuffer = nullptr;
     target.depthCopyFramebuffer = nullptr;
     target.depthTexture = nullptr;
@@ -2466,8 +2435,6 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     target.glassMaskTexture = nullptr;
     target.smokePingLfShTexture = nullptr;
     target.smokePingLfCocgTexture = nullptr;
-    target.directPongHfTexture = nullptr;
-    target.preFinalTexture = nullptr;
     target.uniformSet = nullptr;
     target.tonemappingSet = nullptr;
     target.depthCopySet = nullptr;
@@ -2485,11 +2452,48 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     target.smokeDepthWorldImage = VK_NULL_HANDLE;
     target.smokePingLfShImage = VK_NULL_HANDLE;
     target.smokePingLfCocgImage = VK_NULL_HANDLE;
-    target.directPongHfImage = VK_NULL_HANDLE;
-    target.preFinalImage = VK_NULL_HANDLE;
     target.width = 0;
     target.height = 0;
     target.valid = false;
+}
+
+void RhiRasterOverlayPass::RestoreOptionalTextureStates(nvrhi::ICommandList *pCommandList,
+                                                        const Target &target) const
+{
+    nvrhi::ITexture *const textures[] = {
+        target.smokeDepthWorldTexture.Get(),
+        target.smokePingLfShTexture.Get(),
+        target.smokePingLfCocgTexture.Get(),
+        target.directPongHfTexture.Get(),
+        target.preFinalTexture.Get(),
+    };
+    for (nvrhi::ITexture *tex : textures)
+    {
+        if (tex != nullptr)
+        {
+            pCommandList->setTextureState(tex, nvrhi::AllSubresources,
+                                          nvrhi::ResourceStates::UnorderedAccess);
+        }
+    }
+}
+
+void RhiRasterOverlayPass::ReleaseOptionalStorageTargets(Target &target) const
+{
+    if (frameContext != nullptr)
+    {
+        if (target.directPongHfTexture != nullptr)
+        {
+            frameContext->Retire(target.directPongHfTexture);
+        }
+        if (target.preFinalTexture != nullptr)
+        {
+            frameContext->Retire(target.preFinalTexture);
+        }
+    }
+    target.directPongHfTexture = nullptr;
+    target.preFinalTexture = nullptr;
+    target.directPongHfImage = VK_NULL_HANDLE;
+    target.preFinalImage = VK_NULL_HANDLE;
 }
 
 void RhiRasterOverlayPass::ReleasePipelineCache()

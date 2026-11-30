@@ -1322,48 +1322,55 @@ bool RhiGpuParticlePass::CreatePipelines(nvrhi::Format color0Format, nvrhi::Form
     return true;
 }
 
-bool RhiGpuParticlePass::EnsureFluidTargets(FrameResources &slot, const RenderInputs &inputs)
+bool RhiGpuParticlePass::EnsureFluidTextures(FrameResources &slot, const RenderInputs &inputs)
 {
-    if (slot.fluidWidth != inputs.width || slot.fluidHeight != inputs.height ||
-        slot.fluidFieldTex == nullptr || slot.fluidGeomTex == nullptr)
+    if (slot.fluidWidth == inputs.width && slot.fluidHeight == inputs.height &&
+        slot.fluidFieldTex != nullptr && slot.fluidGeomTex != nullptr)
     {
-        RetireSlotHandle(frameContext, slot.fluidFramebuffer);
-        RetireSlotHandle(frameContext, slot.fluidResolveSet);
-        RetireSlotHandle(frameContext, slot.fluidFieldTex);
-        RetireSlotHandle(frameContext, slot.fluidGeomTex);
-
-        nvrhi::TextureDesc td;
-        td.width = inputs.width;
-        td.height = inputs.height;
-        td.dimension = nvrhi::TextureDimension::Texture2D;
-        td.format = nvrhi::Format::RGBA16_FLOAT;
-        td.isRenderTarget = true;
-        td.isShaderResource = true;
-        td.keepInitialState = true;
-        td.initialState = nvrhi::ResourceStates::ShaderResource;
-
-        const std::string tag = " frame " + std::to_string(inputs.frameIndex);
-        slot.fluidFieldTex = rhi::createTexture(device, td, "RhiGpuFluid field" + tag);
-        slot.fluidGeomTex = rhi::createTexture(device, td, "RhiGpuFluid geom" + tag);
-        slot.fluidWidth = inputs.width;
-        slot.fluidHeight = inputs.height;
-        if (slot.fluidFieldTex == nullptr || slot.fluidGeomTex == nullptr)
-        {
-            return false;
-        }
+        return true;
     }
 
-    if (slot.fluidFramebuffer == nullptr || slot.fluidDepthRef != inputs.pDepthTexture)
+    RetireSlotHandle(frameContext, slot.fluidFramebuffer);
+    RetireSlotHandle(frameContext, slot.fluidResolveSet);
+    RetireSlotHandle(frameContext, slot.fluidFieldTex);
+    RetireSlotHandle(frameContext, slot.fluidGeomTex);
+
+    nvrhi::TextureDesc td;
+    td.width = inputs.width;
+    td.height = inputs.height;
+    td.dimension = nvrhi::TextureDimension::Texture2D;
+    td.format = nvrhi::Format::RGBA16_FLOAT;
+    td.isRenderTarget = true;
+    td.isShaderResource = true;
+    td.keepInitialState = true;
+    td.initialState = nvrhi::ResourceStates::ShaderResource;
+
+    const std::string tag = " frame " + std::to_string(inputs.frameIndex);
+    slot.fluidFieldTex = rhi::createTexture(device, td, "RhiGpuFluid field" + tag);
+    slot.fluidGeomTex = rhi::createTexture(device, td, "RhiGpuFluid geom" + tag);
+    slot.fluidWidth = inputs.width;
+    slot.fluidHeight = inputs.height;
+    return slot.fluidFieldTex != nullptr && slot.fluidGeomTex != nullptr;
+}
+
+void RhiGpuParticlePass::EnsureFluidFramebuffer(FrameResources &slot, const RenderInputs &inputs)
+{
+    if (slot.fluidFramebuffer != nullptr && slot.fluidDepthRef == inputs.pDepthTexture)
     {
-        RetireSlotHandle(frameContext, slot.fluidFramebuffer);
-        nvrhi::FramebufferDesc fbDesc;
-        fbDesc.addColorAttachment(slot.fluidFieldTex);
-        fbDesc.addColorAttachment(slot.fluidGeomTex);
-        fbDesc.setDepthAttachment(inputs.pDepthTexture);
-        slot.fluidFramebuffer = device->createFramebuffer(fbDesc);
-        slot.fluidDepthRef = inputs.pDepthTexture;
+        return;
     }
 
+    RetireSlotHandle(frameContext, slot.fluidFramebuffer);
+    nvrhi::FramebufferDesc fbDesc;
+    fbDesc.addColorAttachment(slot.fluidFieldTex);
+    fbDesc.addColorAttachment(slot.fluidGeomTex);
+    fbDesc.setDepthAttachment(inputs.pDepthTexture);
+    slot.fluidFramebuffer = device->createFramebuffer(fbDesc);
+    slot.fluidDepthRef = inputs.pDepthTexture;
+}
+
+void RhiGpuParticlePass::EnsureFluidResolveSet(FrameResources &slot, const RenderInputs &inputs)
+{
     nvrhi::ITexture *shTex = inputs.pPingLfShTexture != nullptr ? inputs.pPingLfShTexture : dummyZeroTexture.Get();
     nvrhi::ITexture *cocgTex = inputs.pPingLfCocgTexture != nullptr ? inputs.pPingLfCocgTexture : dummyZeroTexture.Get();
     nvrhi::ITexture *pongHfTex = inputs.pPongHfTexture != nullptr ? inputs.pPongHfTexture : dummyZeroUintTexture.Get();
@@ -1371,27 +1378,40 @@ bool RhiGpuParticlePass::EnsureFluidTargets(FrameResources &slot, const RenderIn
         inputs.pDepthWorldTexture != nullptr ? inputs.pDepthWorldTexture : dummyZeroTexture.Get();
     nvrhi::ITexture *preFinalTex =
         inputs.pPreFinalTexture != nullptr ? inputs.pPreFinalTexture : dummyZeroTexture.Get();
-    if (slot.fluidResolveSet == nullptr || slot.fluidPingLfShRef != shTex ||
-        slot.fluidPingLfCocgRef != cocgTex || slot.fluidPongHfRef != pongHfTex ||
-        slot.fluidDepthWorldRef != depthWorldTex || slot.fluidPreFinalRef != preFinalTex)
+
+    if (slot.fluidResolveSet != nullptr && slot.fluidPingLfShRef == shTex &&
+        slot.fluidPingLfCocgRef == cocgTex && slot.fluidPongHfRef == pongHfTex &&
+        slot.fluidDepthWorldRef == depthWorldTex && slot.fluidPreFinalRef == preFinalTex)
     {
-        RetireSlotHandle(frameContext, slot.fluidResolveSet);
-        nvrhi::BindingSetDesc d;
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(0u, slot.fluidFieldTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, slot.fluidGeomTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, shTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, cocgTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, pongHfTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, depthWorldTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, preFinalTex));
-        slot.fluidResolveSet = device->createBindingSet(d, fluidResolveLayout);
-        slot.fluidPingLfShRef = shTex;
-        slot.fluidPingLfCocgRef = cocgTex;
-        slot.fluidPongHfRef = pongHfTex;
-        slot.fluidDepthWorldRef = depthWorldTex;
-        slot.fluidPreFinalRef = preFinalTex;
+        return;
     }
 
+    RetireSlotHandle(frameContext, slot.fluidResolveSet);
+    nvrhi::BindingSetDesc d;
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(0u, slot.fluidFieldTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, slot.fluidGeomTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, shTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, cocgTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, pongHfTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, depthWorldTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, preFinalTex));
+    slot.fluidResolveSet = device->createBindingSet(d, fluidResolveLayout);
+    slot.fluidPingLfShRef = shTex;
+    slot.fluidPingLfCocgRef = cocgTex;
+    slot.fluidPongHfRef = pongHfTex;
+    slot.fluidDepthWorldRef = depthWorldTex;
+    slot.fluidPreFinalRef = preFinalTex;
+}
+
+bool RhiGpuParticlePass::EnsureFluidTargets(FrameResources &slot, const RenderInputs &inputs)
+{
+    if (!EnsureFluidTextures(slot, inputs))
+    {
+        return false;
+    }
+
+    EnsureFluidFramebuffer(slot, inputs);
+    EnsureFluidResolveSet(slot, inputs);
     return slot.fluidFramebuffer != nullptr && slot.fluidResolveSet != nullptr;
 }
 

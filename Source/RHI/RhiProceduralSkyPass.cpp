@@ -374,9 +374,14 @@ bool RhiProceduralSkyPass::SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISamp
         frameContext->Retire(skySets[frame]);
         skySets[frame] = std::move(nextSets[frame]);
     }
+    const bool textureChanged = cloudLayerTexture != pTexture;
     cloudLayerTexture = pTexture;
     cloudLayerSampler = pSampler;
     cloudLayerReal = true;
+    if (textureChanged)
+    {
+        Invalidate();
+    }
     return true;
 }
 

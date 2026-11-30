@@ -234,6 +234,10 @@ EditorLight EditorLightFromLevelEntry(const EditorScene &scene, const EditorLeve
     light.lightShaftsPower = entry.lightShaftsPower;
     light.lightShaftsDistance = entry.lightShaftsDistance;
     light.lightShaftsFalloff = entry.lightShaftsFalloff;
+    light.heatHaze = entry.heatHaze;
+    light.heatHazeStrength = entry.heatHazeStrength;
+    light.heatHazeRadius = entry.heatHazeRadius;
+    light.heatHazeHeight = entry.heatHazeHeight;
     light.style = entry.style;
     light.forceRasterize = entry.forceRasterize;
     light.enabled = entry.enabled;
@@ -806,7 +810,13 @@ bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
                                             std::string &error)
 {
     m_dynamicMaterialCache.clear();
-    return LoadEditorSceneBspMemory(bytes, sourceName, palette768, scene, error, options);
+    if (!LoadEditorSceneBspMemory(bytes, sourceName, palette768, scene, error, options))
+    {
+        return false;
+    }
+    levelEffects = GenerateLavaHeatEffectsFromScene(scene);
+    hasSavedEffects = false;
+    return true;
 }
 
 void EditorSceneRuntime::ApplySceneRenderDefaults()
@@ -968,6 +978,18 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
         }
     }
     particlesDirty = true;
+
+    if (result.read.hasEffects)
+    {
+        levelEffects = result.read.effects;
+        hasSavedEffects = true;
+        result.hasEffects = true;
+    }
+    else
+    {
+        levelEffects = GenerateLavaHeatEffectsFromScene(scene);
+        hasSavedEffects = false;
+    }
 
     return result;
 }
@@ -1895,6 +1917,225 @@ QrResult EditorSceneRuntime::UploadClusterLightSources(
     return result;
 }
 
+namespace
+{
+
+struct HeatHazeBoundsCluster
+{
+    float minPos[3] = {};
+    float maxPos[3] = {};
+    uint32_t aliasInstanceId = 0;
+};
+
+void ExpandBoundsPoint(const float p[3], float minPos[3], float maxPos[3], bool &hasBounds)
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        if (!hasBounds)
+        {
+            minPos[axis] = p[axis];
+            maxPos[axis] = p[axis];
+        }
+        else
+        {
+            minPos[axis] = std::min(minPos[axis], p[axis]);
+            maxPos[axis] = std::max(maxPos[axis], p[axis]);
+        }
+    }
+    hasBounds = true;
+}
+
+bool BoundsOverlapWithGap(const HeatHazeBoundsCluster &a, const float minB[3],
+                          const float maxB[3], float gap)
+{
+    return a.maxPos[0] + gap >= minB[0] && a.minPos[0] - gap <= maxB[0] &&
+           a.maxPos[1] + gap >= minB[1] && a.minPos[1] - gap <= maxB[1] &&
+           a.maxPos[2] + gap >= minB[2] && a.minPos[2] - gap <= maxB[2];
+}
+
+void MergeBoundsCluster(HeatHazeBoundsCluster &dst, const float minB[3], const float maxB[3])
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        dst.minPos[axis] = std::min(dst.minPos[axis], minB[axis]);
+        dst.maxPos[axis] = std::max(dst.maxPos[axis], maxB[axis]);
+    }
+}
+
+void CollectSurfaceHeatHazeClusters(const EditorSurface &surface,
+                                    std::vector<HeatHazeBoundsCluster> &clusters)
+{
+    constexpr float kClusterGapUnits = 48.0f;
+    if (surface.faces.empty())
+    {
+        HeatHazeBoundsCluster box;
+        bool hasBounds = false;
+        for (const QrVertex &v : surface.vertices)
+        {
+            ExpandBoundsPoint(v.position, box.minPos, box.maxPos, hasBounds);
+        }
+        if (hasBounds)
+        {
+            clusters.push_back(box);
+        }
+        return;
+    }
+
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        float fMin[3] = {};
+        float fMax[3] = {};
+        bool hasBounds = false;
+        for (const QrFloat3D &p : face.positions)
+        {
+            ExpandBoundsPoint(p.data, fMin, fMax, hasBounds);
+        }
+        if (!hasBounds)
+        {
+            continue;
+        }
+        bool merged = false;
+        for (HeatHazeBoundsCluster &cluster : clusters)
+        {
+            const bool sameAlias = face.aliasInstanceId != 0 &&
+                                   cluster.aliasInstanceId == face.aliasInstanceId;
+            const bool nearbyWorld = face.aliasInstanceId == 0 && cluster.aliasInstanceId == 0 &&
+                                     BoundsOverlapWithGap(cluster, fMin, fMax, kClusterGapUnits);
+            if (sameAlias || nearbyWorld)
+            {
+                MergeBoundsCluster(cluster, fMin, fMax);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged)
+        {
+            HeatHazeBoundsCluster next;
+            std::copy_n(fMin, 3, next.minPos);
+            std::copy_n(fMax, 3, next.maxPos);
+            next.aliasInstanceId = face.aliasInstanceId;
+            clusters.push_back(next);
+        }
+    }
+}
+
+QrDistortionPrimitive MakeHeatHazePrimitiveFromLight(const EditorLight &light, uint32_t seedIndex)
+{
+    QrDistortionPrimitive prim = {};
+    prim.type = QR_DISTORTION_TYPE_HEAT_HAZE;
+    prim.position = {
+        light.position[0] + (light.hasOffset ? light.offset[0] : 0.0f),
+        light.position[1] + (light.hasOffset ? light.offset[1] : 0.0f),
+        light.position[2] + (light.hasOffset ? light.offset[2] : 0.0f),
+    };
+    EditorMetersPoint(prim.position);
+    prim.axis = { 0.0f, 0.0f, 0.0f };
+    prim.radius = std::max(0.05f, light.heatHazeRadius);
+    prim.height = std::max(0.05f, light.heatHazeHeight);
+    prim.strength = std::max(0.0f, light.heatHazeStrength);
+    prim.frequency = 1.0f;
+    prim.speed = 1.0f;
+    prim.dispersion = 0.25f;
+    prim.rimHighlight = 0.0f;
+    prim.fade = 1.0f;
+    prim.seed = float(seedIndex) * 0.73f;
+    return prim;
+}
+
+QrDistortionPrimitive MakeHeatHazePrimitiveFromBounds(const HeatHazeBoundsCluster &box,
+                                                      const EditorMaterialParams &params,
+                                                      uint32_t seedIndex)
+{
+    QrDistortionPrimitive prim = {};
+    prim.type = QR_DISTORTION_TYPE_HEAT_HAZE;
+    prim.position = {
+        0.5f * (box.minPos[0] + box.maxPos[0]),
+        0.5f * (box.minPos[1] + box.maxPos[1]),
+        0.5f * (box.minPos[2] + box.maxPos[2]),
+    };
+    EditorMetersPoint(prim.position);
+    prim.axis = { 0.0f, 0.0f, 0.0f };
+    const float dx = box.maxPos[0] - box.minPos[0];
+    const float dy = box.maxPos[1] - box.minPos[1];
+    const float autoRadius = std::clamp(EditorMetersLength(0.5f * std::hypot(dx, dy)), 0.30f, 8.0f);
+    prim.radius = params.heatHazeRadius > 0.0f ? std::max(0.05f, params.heatHazeRadius) : autoRadius;
+    prim.height = std::max(0.05f, params.heatHazeHeight);
+    prim.strength = std::max(0.0f, params.heatHazeStrength);
+    prim.frequency = 1.0f;
+    prim.speed = 1.0f;
+    prim.dispersion = 0.25f;
+    prim.rimHighlight = 0.0f;
+    prim.fade = 1.0f;
+    prim.seed = float(seedIndex) * 0.61f;
+    return prim;
+}
+
+void AppendLightHeatHazePrimitives(const std::vector<EditorLight> &lights, uint32_t &seedCounter,
+                                   std::vector<QrDistortionPrimitive> &out)
+{
+    for (const EditorLight &light : lights)
+    {
+        if (light.enabled && light.heatHaze && light.heatHazeStrength > 0.0f)
+        {
+            out.push_back(MakeHeatHazePrimitiveFromLight(light, seedCounter++));
+        }
+    }
+}
+
+} // namespace
+
+QrResult EditorSceneRuntime::UploadDistortions(
+    QrInstance instance, const std::vector<QrDistortionPrimitive> *extraPrimitives) const
+{
+    if (instance == nullptr)
+    {
+        return QR_SUCCESS;
+    }
+
+    std::vector<QrDistortionPrimitive> primitives;
+    uint32_t seedCounter = 1u;
+    AppendLightHeatHazePrimitives(scene.lights, seedCounter, primitives);
+    AppendLightHeatHazePrimitives(customLights, seedCounter, primitives);
+
+    for (const EditorLevelEffect &effect : levelEffects)
+    {
+        if (effect.enabled && effect.strength > 0.0f)
+        {
+            primitives.push_back(MakeDistortionPrimitiveFromEffect(effect, seedCounter++));
+        }
+    }
+
+    std::vector<HeatHazeBoundsCluster> clusters;
+    for (const EditorSurface &surface : scene.surfaces)
+    {
+        if (surface.kind == EditorSurfaceKind::Sky)
+        {
+            continue;
+        }
+        const EditorMaterialParams &params = materials.For(surface);
+        if (!params.enabled || !params.heatHaze || !(params.heatHazeStrength > 0.0f))
+        {
+            continue;
+        }
+        clusters.clear();
+        CollectSurfaceHeatHazeClusters(surface, clusters);
+        for (const HeatHazeBoundsCluster &box : clusters)
+        {
+            primitives.push_back(MakeHeatHazePrimitiveFromBounds(box, params, seedCounter++));
+        }
+    }
+
+    if (extraPrimitives != nullptr && !extraPrimitives->empty())
+    {
+        primitives.insert(primitives.end(), extraPrimitives->begin(), extraPrimitives->end());
+    }
+    if (primitives.empty())
+    {
+        return QR_SUCCESS;
+    }
+    return qrUploadDistortions(instance, uint32_t(primitives.size()), primitives.data());
+}
+
 void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float viewerPos[3],
                                            uint32_t clientWidth, uint32_t clientHeight,
                                            EditorFrameParams &outFrameParams,
@@ -1916,10 +2157,15 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
                                 outFrameParams.resolution);
 
     outFrameParams.postEffects.pBloom = &outFrameParams.bloomEffect;
+    outFrameParams.postEffects.pChromaticAberration = &outFrameParams.chromaticAberration;
     outFrameParams.postEffects.pVignette = &outFrameParams.vignette;
     outFrameParams.postEffects.pFilmGrain = &outFrameParams.filmGrain;
     outFrameParams.postEffects.pSharpen = &outFrameParams.sharpen;
-    outFrameParams.postEffects.pCRT = &outFrameParams.crt;
+    outFrameParams.postEffects.pLensFlare = &outFrameParams.lensFlare;
+    outFrameParams.postEffects.pColorGrading = &outFrameParams.colorGrading;
+    outFrameParams.postEffects.pDistortion = &outFrameParams.distortion;
+    outFrameParams.postEffects.pMotionBlur = &outFrameParams.motionBlur;
+    outFrameParams.postEffects.pWaterDrops = &outFrameParams.waterDrops;
 
     ioDraw.pSkyParams = &outFrameParams.sky;
     ioDraw.pTonemappingParams = &outFrameParams.tonemap;

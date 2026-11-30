@@ -79,8 +79,8 @@
 [74] offset 968 float32
 [75] offset 972 float32
 [76] offset 976 uint32
-[77] offset 980 uint32
-[78] offset 984 uint32
+[77] offset 980 float32
+[78] offset 984 float32
 [79] offset 988 uint32
 [80] offset 992 uint32
 [81] offset 996 float32
@@ -191,6 +191,10 @@ UniformConstant
 === descriptor set 0 binding 146
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 146: storage class
+UniformConstant
+=== descriptor set 0 binding 154
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 154: storage class
 UniformConstant
 === descriptor set 0 binding 158
 image:2D:0:0:0:1:Unknown

@@ -62,16 +62,19 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     else if (push.mode == 3)
     {
-        color = colorComposeBloom(input, bloom.Load(int3(id.xy, 0)).rgb,
-                                  push.bloomStrength, push.thresholdedBloom != 0);
+        color = colorComposeBloom(input, bloom.Load(int3(id.xy, 0)).rgb, push.bloomStrength);
     }
     else if (push.mode == 4)
     {
         color = colorLimitPreserveHue(input, 60000.0);
     }
-    else
+    else if (push.mode == 5)
     {
         color = colorApplyTint(input, bloom.Load(int3(id.xy, 0)).rgb, push.bloomStrength);
+    }
+    else
+    {
+        color = colorComposeLensFlare(input, bloom.Load(int3(id.xy, 0)).rgb, push.bloomStrength);
     }
 
     output[id.xy] = float4(color, 1.0);

@@ -17,6 +17,12 @@
 
 #include "EfSimple.hlsli"
 
+float effectRadialBlurIgn(float2 p)
+{
+    const float3 magic = float3(0.06711056, 0.00583715, 52.9829189);
+    return frac(magic.z * frac(dot(p, magic.xy)));
+}
+
 [numthreads(COMPUTE_EFFECT_GROUP_SIZE_X, COMPUTE_EFFECT_GROUP_SIZE_Y, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
@@ -27,24 +33,28 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    float2 toCenter = effect_getCenteredFromPix(pix);
-    float d = length(toCenter);
+    const int2 size = effect_getFramebufSize();
+    const float aspect = float(size.x) / max(float(size.y), 1.0);
+    const float2 c = effect_getCenteredFromPix(pix);
+    const float2 radial = float2(c.x * aspect, c.y) / max(aspect, 1.0);
+    const float2 offset = 0.1 * getProgress() * c * length(radial);
 
-    float2 c = effect_getCenteredFromPix(pix);
-    float2 offset = 0.1 * getProgress() * c * length(c);
-
-    const int MAX_ITERATIONS = 8;
-    int iterCount = clamp(int(length(effect_getFramebufSize() * offset / 2.0)), 3, MAX_ITERATIONS);
-    float2 delta = offset / iterCount;
+    const int TAP_COUNT = 12;
+    const float invTapCount = 1.0 / float(TAP_COUNT);
+    const float jitter = effectRadialBlurIgn(float2(pix) + 0.5 + float(globalUniform.frameId & 63u) * 5.588238);
 
     float3 color = (float3)0.0;
 
-    for (int i = 0; i < iterCount; i++)
+    for (int i = 0; i < TAP_COUNT; i++)
     {
-        float3 a = effect_loadFromSource_Centered(c - delta * i);
-
-        color += a / float(iterCount);
+        const float t = (float(i) + jitter) * invTapCount;
+        color += effect_sampleFromSourceBilinear_Centered(c - offset * t);
     }
 
-    effect_storeToTarget(color, pix);
+    float3 result = color * invTapCount;
+    if (any(isnan(result)) || any(isinf(result)))
+    {
+        result = (float3)0.0;
+    }
+    effect_storeToTarget(max(result, (float3)0.0), pix);
 }

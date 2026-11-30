@@ -59,7 +59,10 @@
 #include "RHI/RhiAccelStructs.h"
 #include "RHI/RhiBloomPass.h"
 #include "RHI/RhiDecalPass.h"
+#include "RHI/RhiDistortionPass.h"
 #include "RHI/RhiFsrPass.h"
+#include "RHI/RhiLensFlarePass.h"
+#include "RHI/RhiMotionBlurPass.h"
 #include "RHI/RhiPostEffectPass.h"
 #include "RHI/RhiProceduralSkyPass.h"
 #include "RHI/RhiCloudsPass.h"
@@ -155,6 +158,58 @@ void VulkanDevice::InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *in
         rhiLightShaftVolumePass.reset();
         Print("Warning: RHI: the light-shaft volume pass is unavailable, the frame is drawn without light shafts");
     }
+}
+
+void VulkanDevice::InitOpticalAndPostPasses(const QrInstanceCreateInfo *info)
+{
+    const auto printFn = [this](const char *pMessage) { Print(pMessage); };
+
+    rhiBloomPass = std::make_shared<RhiBloomPass>();
+    if (!rhiBloomPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
+                              tonemapping.get(), info->pShaderFolderPath, printFn))
+    {
+        rhiBloomPass.reset();
+        Print("Warning: RHI: the bloom pass is unavailable, the frame is drawn without bloom");
+    }
+
+    rhiDistortionPass = std::make_shared<RhiDistortionPass>();
+    if (!rhiDistortionPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
+                                   info->pShaderFolderPath, printFn))
+    {
+        rhiDistortionPass.reset();
+        Print("Warning: RHI: the distortion pass is unavailable, the frame is drawn without distortion");
+    }
+
+    rhiLensFlarePass = std::make_shared<RhiLensFlarePass>();
+    if (!rhiLensFlarePass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
+                                  tonemapping.get(), info->pShaderFolderPath, printFn))
+    {
+        rhiLensFlarePass.reset();
+        Print("Warning: RHI: the lens flare pass is unavailable, the frame is drawn without lens flare");
+    }
+
+    rhiMotionBlurPass = std::make_shared<RhiMotionBlurPass>();
+    if (!rhiMotionBlurPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
+                                   info->pShaderFolderPath, printFn))
+    {
+        rhiMotionBlurPass.reset();
+        Print("Warning: RHI: the motion blur pass is unavailable, the frame is drawn without motion blur");
+    }
+
+    if (rhiRtComposePass != nullptr)
+    {
+        rhiRtComposePass->SetBloomPass(rhiBloomPass.get());
+        rhiRtComposePass->SetDistortionPass(rhiDistortionPass.get());
+        rhiRtComposePass->SetLensFlarePass(rhiLensFlarePass.get());
+    }
+}
+
+void VulkanDevice::WireOpticalPassesToSkeleton()
+{
+    nvrhiFrameSkeleton->SetLightShaftVolumePass(rhiLightShaftVolumePass.get());
+    nvrhiFrameSkeleton->SetDistortionPass(rhiDistortionPass.get());
+    nvrhiFrameSkeleton->SetLensFlarePass(rhiLensFlarePass.get());
+    nvrhiFrameSkeleton->SetMotionBlurPass(rhiMotionBlurPass.get());
 }
 
 VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
@@ -548,19 +603,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                     }
                 }
 
-                rhiBloomPass = std::make_shared<RhiBloomPass>();
-                if (!rhiBloomPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
-                                          tonemapping.get(), info->pShaderFolderPath,
-                                          [this](const char *pMessage) { Print(pMessage); }))
-                {
-                    rhiBloomPass.reset();
-                    Print("Warning: RHI: the bloom pass is unavailable, the frame is drawn without bloom");
-                }
-
-                if (rhiRtComposePass != nullptr)
-                {
-                    rhiRtComposePass->SetBloomPass(rhiBloomPass.get());
-                }
+                InitOpticalAndPostPasses(info);
 
                 rhiUiPass = std::make_shared<RhiUiPass>();
                 if (!rhiUiPass->Create(nvrhi->GetDevice(), rhiTextureTable.get(),
@@ -600,7 +643,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                 frameMode,
                 [this](const char *pMessage) { Print(pMessage); });
 
-            nvrhiFrameSkeleton->SetLightShaftVolumePass(rhiLightShaftVolumePass.get());
+            WireOpticalPassesToSkeleton();
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
             swapchain->Subscribe(nvrhiFrameSkeleton);
 
@@ -672,6 +715,9 @@ void VulkanDevice::Destroy() noexcept
     nvrhiFrameSkeleton.reset();
 
     rhiRtComposePass.reset();
+    rhiMotionBlurPass.reset();
+    rhiLensFlarePass.reset();
+    rhiDistortionPass.reset();
     rhiBloomPass.reset();
     rhiRtGodRaysPass.reset();
     rhiLightShaftVolumePass.reset();

@@ -270,6 +270,9 @@ private:
     bool EnsureSimBindingSets(FrameResources &slot, const SimInputs &inputs);
     bool EnsureDrawUniformAndTlasSets(FrameResources &slot, const RenderInputs &inputs);
     bool EnsureDrawTonemappingSet(FrameResources &slot, const RenderInputs &inputs);
+    bool EnsureFluidTextures(FrameResources &slot, const RenderInputs &inputs);
+    void EnsureFluidFramebuffer(FrameResources &slot, const RenderInputs &inputs);
+    void EnsureFluidResolveSet(FrameResources &slot, const RenderInputs &inputs);
     bool EnsureFluidTargets(FrameResources &slot, const RenderInputs &inputs);
     void RenderFluidPass(nvrhi::ICommandList *pCommandList, FrameResources &slot,
                          const RenderInputs &inputs, const nvrhi::Viewport &viewport,

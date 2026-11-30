@@ -466,6 +466,82 @@ void NormalizeDirectionOrFallback(const float inVec[3], const float fallback[3],
     outVec[2] = fallback[2];
 }
 
+DistortionPrimitive ConvertQrDistortionPrimitive(const QrDistortionPrimitive &src)
+{
+    DistortionPrimitive dst;
+    dst.type = static_cast<DistortionPrimitiveType>(src.type);
+    for (int i = 0; i < 3; ++i)
+    {
+        dst.position[i] = src.position.data[i];
+        dst.axis[i] = src.axis.data[i];
+    }
+    dst.radius = src.radius;
+    dst.height = src.height;
+    dst.strength = src.strength;
+    dst.frequency = src.frequency;
+    dst.speed = src.speed;
+    dst.dispersion = src.dispersion;
+    dst.rimHighlight = src.rimHighlight;
+    dst.fade = src.fade;
+    dst.seed = src.seed;
+    return dst;
+}
+
+void CrossVec3(const float a[3], const float b[3], float out[3])
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+float ComputeCameraAzimuthAngle(const float invView[16], const float worldUp[3])
+{
+    static constexpr float kDefaultUp[3] = { 0.0f, 1.0f, 0.0f };
+    float up[3] = {};
+    NormalizeDirectionOrFallback(worldUp, kDefaultUp, up);
+
+    const float ref[3] = {
+        std::fabs(up[2]) < 0.9f ? 0.0f : 1.0f,
+        0.0f,
+        std::fabs(up[2]) < 0.9f ? 1.0f : 0.0f,
+    };
+
+    float rawE0[3] = {};
+    CrossVec3(up, ref, rawE0);
+    float e0[3] = { 1.0f, 0.0f, 0.0f };
+    NormalizeDirectionOrFallback(rawE0, e0, e0);
+
+    float e1[3] = {};
+    CrossVec3(up, e0, e1);
+
+    const float dot0 = invView[0] * e0[0] + invView[1] * e0[1] + invView[2] * e0[2];
+    const float dot1 = invView[0] * e1[0] + invView[1] * e1[1] + invView[2] * e1[2];
+    const float angle = std::atan2(dot1, dot0);
+    return std::isfinite(angle) ? angle : 0.0f;
+}
+
+void PopulateDistortionAndOpticalInputs(std::mutex &distortionUploadMutex,
+                                        const std::vector<QrDistortionPrimitive> &frameDistortions,
+                                        std::vector<DistortionPrimitive> &convertedDistortions,
+                                        const ShGlobalUniform &globalUniform,
+                                        NvrhiFrameSkeleton::SkyFrameInputs &sky)
+{
+    sky.currentTime = globalUniform.time;
+    sky.cameraAngle = ComputeCameraAzimuthAngle(globalUniform.invView, globalUniform.worldUpVector);
+
+    convertedDistortions.clear();
+    {
+        std::lock_guard<std::mutex> lock(distortionUploadMutex);
+        convertedDistortions.reserve(frameDistortions.size());
+        for (const QrDistortionPrimitive &prim : frameDistortions)
+        {
+            convertedDistortions.push_back(ConvertQrDistortionPrimitive(prim));
+        }
+    }
+    sky.distortionPrimitives = convertedDistortions.empty() ? nullptr : convertedDistortions.data();
+    sky.distortionPrimitiveCount = static_cast<uint32_t>(convertedDistortions.size());
+}
+
 float SanitizeClamped(float value, float lo, float hi, float fallback)
 {
     return std::isfinite(value) ? std::clamp(value, lo, hi) : fallback;
@@ -567,6 +643,43 @@ bool ConfigureProceduralSkySunAndTint(const QrDrawFrameSkyParams *pSkyParams,
     sunDiscSize = std::isfinite(sunDiscSize) ? std::clamp(sunDiscSize, 0.0f, 10.0f) : 1.0f;
     p.skyParams[3] = 0.025f * sunDiscSize;
     return !configured && hasSun;
+}
+
+void AssignCloudShadowPlacement(const RhiCloudsPass *pCloudsPass,
+                                const RhiCloudsPass::LayerParams &clouds,
+                                const RhiCloudsPass::ShadowParams &shadow,
+                                uint32_t cloudsQuality,
+                                bool volumeEnabled,
+                                ShGlobalUniform *pUniform)
+{
+    if (pUniform == nullptr)
+    {
+        return;
+    }
+    if (!volumeEnabled || pCloudsPass == nullptr)
+    {
+        std::memset(pUniform->cloudShadowPlacement, 0, sizeof(pUniform->cloudShadowPlacement));
+        return;
+    }
+    const auto placement = pCloudsPass->ResolveShadowPlacement(clouds, shadow, cloudsQuality);
+    std::memcpy(pUniform->cloudShadowPlacement, placement.data(), sizeof(pUniform->cloudShadowPlacement));
+}
+
+void SyncRenderedCloudShadowPlacement(const RhiCloudsPass *pCloudsPass,
+                                      ShGlobalUniform *pUniform,
+                                      bool renderUiOnly)
+{
+    if (renderUiOnly || pUniform == nullptr || pCloudsPass == nullptr || !pCloudsPass->IsCreated())
+    {
+        return;
+    }
+    if (pUniform->skyType != SKY_TYPE_PROCEDURAL || pUniform->cloudLayerMotion[1] <= 0.0f)
+    {
+        return;
+    }
+    std::memcpy(pUniform->cloudShadowPlacement,
+                pCloudsPass->GetShadowPlacement(),
+                sizeof(pUniform->cloudShadowPlacement));
 }
 
 }
@@ -1704,6 +1817,8 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 
     sky.postEffectParams = drawInfo.postEffectParams;
     sky.postEffectFrameId = frameId;
+    PopulateDistortionAndOpticalInputs(distortionUploadMutex, frameDistortions,
+                                       convertedDistortions, *globalUniform, sky);
 
     if (!drawInfo.renderUiOnly)
     {
@@ -1816,12 +1931,8 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         cloudUniform->cloudLayerMotion[1] = volumeEnabled ? cloudAltitude : 0.0f;
         cloudUniform->cloudLayerMotion[2] = volumeEnabled ? cloudThickness : 0.0f;
         cloudUniform->cloudLayerMotion[3] = cloudsEnabled ? std::clamp(p.skyParams[1], 0.0f, 1.0f) : 0.0f;
-        const auto placement = RhiCloudsPass::MakeShadowPlacement(clouds);
-        memcpy(cloudUniform->cloudShadowPlacement, placement.data(), sizeof(cloudUniform->cloudShadowPlacement));
-        if (!volumeEnabled)
-        {
-            cloudUniform->cloudShadowPlacement[0] = 0.0f;
-        }
+        AssignCloudShadowPlacement(
+            rhiCloudsPass.get(), clouds, cloudsShadow, cloudsQuality, volumeEnabled, cloudUniform);
 
         sky.proceduralSkyParams = p;
     }
@@ -1904,6 +2015,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         }
         return false;
     }
+    SyncRenderedCloudShadowPlacement(rhiCloudsPass.get(), uniform->GetData(), drawInfo.renderUiOnly != 0);
 
     if (sky.preprocessStatic)
     {
@@ -1984,6 +2096,10 @@ void VulkanDevice::StartFrame(const QrStartFrameInfo *startInfo)
     }
 
     frameAcquireGate.Reset();
+    {
+        std::lock_guard<std::mutex> distortionLock(distortionUploadMutex);
+        frameDistortions.clear();
+    }
     VkCommandBuffer newFrameCmd = BeginFrame(*startInfo);
     currentFrameState.OnBeginFrame(newFrameCmd);
 }
@@ -3622,6 +3738,32 @@ QrResult VulkanDevice::SetVectorFieldVolumes(uint32_t count, const QrVectorField
     activeVectorFieldVolumes = std::move(nextVolumes);
     activeVectorFieldAtlasSlots = std::move(nextSlots);
     return QR_SUCCESS;
+}
+
+void VulkanDevice::UploadDistortions(uint32_t count, const QrDistortionPrimitive *pPrimitives)
+{
+    if (count == 0)
+    {
+        return;
+    }
+
+    if (pPrimitives == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    LockSpatialFrame();
+
+    std::lock_guard<std::mutex> distortionLock(distortionUploadMutex);
+    const size_t remaining = kMaxFrameDistortionPrimitives > frameDistortions.size()
+                                 ? (kMaxFrameDistortionPrimitives - frameDistortions.size())
+                                 : 0;
+    const size_t toAppend = std::min(static_cast<size_t>(count), remaining);
+
+    for (size_t i = 0; i < toAppend; i++)
+    {
+        frameDistortions.push_back(SpatialDistortionPrimitive(spatialFrame, pPrimitives[i]));
+    }
 }
 
 void VulkanDevice::CreateMaterial(const QrMaterialCreateInfo *createInfo, QrMaterial *result)

@@ -41,18 +41,11 @@ struct EffectSimplePush_BT
 
 float getProgress()
 {
-    float progress =
-        max(globalUniform.time - push.transitionBeginTime, 0.001) /
-        max(push.transitionDuration, 0.001);
-
-    progress = clamp(progress, 0.0, 1.0);
-
-    if (push.transitionType == 1)
+    if (globalUniform.time < push.transitionBeginTime || push.transitionDuration <= 0.001)
     {
-        return 1.0 - progress;
+        return (push.transitionType == 1) ? 0.0 : 1.0;
     }
-    else
-    {
-        return progress;
-    }
+
+    const float progress = saturate((globalUniform.time - push.transitionBeginTime) / push.transitionDuration);
+    return (push.transitionType == 1) ? (1.0 - progress) : progress;
 }
