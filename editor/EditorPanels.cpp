@@ -171,65 +171,117 @@ bool ResetVec3IfClicked(float dst[3], const float base[3], bool *resetClicked)
     return false;
 }
 
-// Draws the perspective wireframe cone of a spotlight matching QRE_DrawSpotCone.
-void DrawSpotCone(ImDrawList *drawList, const std::function<bool(const float[3], float &, float &)> &project,
-                  const float origin[3], const float dirIn[3], float angleDeg, ImU32 color)
+struct SpotConeGeom
 {
-    float dir[3] = { dirIn[0], dirIn[1], dirIn[2] };
+    const float *origin = nullptr;
+    const float *direction = nullptr;
+    float baseRadius = 0.0f;
+    float angleDeg = 0.0f;
+};
+
+constexpr int kSpotConeSegments = 24;
+
+struct SpotConeRing
+{
+    std::array<ImVec2, kSpotConeSegments> pts = {};
+    std::array<bool, kSpotConeSegments> ok = {};
+};
+
+void ProjectSpotConeRing(const std::function<bool(const float[3], float &, float &)> &project,
+                         const float center[3], const float right[3], const float up[3],
+                         float ringRadius, SpotConeRing &outRing)
+{
+    for (int i = 0; i < kSpotConeSegments; ++i)
+    {
+        const float theta = 2.0f * kPi * float(i) / float(kSpotConeSegments);
+        const float cs = std::cos(theta) * ringRadius;
+        const float sn = std::sin(theta) * ringRadius;
+        const float worldPos[3] = {
+            center[0] + right[0] * cs + up[0] * sn,
+            center[1] + right[1] * cs + up[1] * sn,
+            center[2] + right[2] * cs + up[2] * sn,
+        };
+        float sx = 0.0f;
+        float sy = 0.0f;
+        outRing.ok[size_t(i)] = project(worldPos, sx, sy);
+        outRing.pts[size_t(i)] = ImVec2(sx, sy);
+    }
+}
+
+void DrawSpotConeRingLines(ImDrawList *drawList, const SpotConeRing &ring, ImU32 color)
+{
+    for (int i = 0; i < kSpotConeSegments; ++i)
+    {
+        const int next = (i + 1) % kSpotConeSegments;
+        if (ring.ok[size_t(i)] && ring.ok[size_t(next)])
+        {
+            drawList->AddLine(ring.pts[size_t(i)], ring.pts[size_t(next)], color, 2.0f);
+        }
+    }
+}
+
+// Draws the perspective wireframe frustum of a spotlight from its disc radius to the far cone ring.
+void DrawSpotCone(ImDrawList *drawList, const std::function<bool(const float[3], float &, float &)> &project,
+                  const SpotConeGeom &geom, ImU32 color)
+{
+    if (geom.origin == nullptr || geom.direction == nullptr)
+    {
+        return;
+    }
+
+    float dir[3] = { geom.direction[0], geom.direction[1], geom.direction[2] };
     if (!NormalizeVec3(dir))
     {
         return;
     }
 
     constexpr float kConeLen = 96.0f;
-    constexpr int kSegments = 24;
     constexpr int kRays = 6;
 
-    const float angle = std::clamp(angleDeg * kDegToRad, 0.0f, 89.5f * kDegToRad);
-    const float radius = kConeLen * std::tan(angle);
+    const float baseRadius = std::max(0.0f, geom.baseRadius);
+    const float angle = std::clamp(geom.angleDeg * kDegToRad, 0.0f, 89.5f * kDegToRad);
+    const float farRadius = baseRadius + kConeLen * std::tan(angle);
 
     float right[3] = {};
     float up[3] = {};
     BuildOrthoBasis(dir, right, up);
 
-    std::array<ImVec2, kSegments> rimPts = {};
-    std::array<bool, kSegments> rimOk = {};
-    for (int i = 0; i < kSegments; ++i)
+    const float farCenter[3] = {
+        geom.origin[0] + dir[0] * kConeLen,
+        geom.origin[1] + dir[1] * kConeLen,
+        geom.origin[2] + dir[2] * kConeLen,
+    };
+    SpotConeRing farRing;
+    ProjectSpotConeRing(project, farCenter, right, up, farRadius, farRing);
+    DrawSpotConeRingLines(drawList, farRing, color);
+
+    if (baseRadius > 0.5f)
     {
-        const float theta = 2.0f * kPi * float(i) / float(kSegments);
-        const float cs = std::cos(theta) * radius;
-        const float sn = std::sin(theta) * radius;
-        const float worldPos[3] = {
-            origin[0] + dir[0] * kConeLen + right[0] * cs + up[0] * sn,
-            origin[1] + dir[1] * kConeLen + right[1] * cs + up[1] * sn,
-            origin[2] + dir[2] * kConeLen + right[2] * cs + up[2] * sn,
-        };
-        float sx = 0.0f;
-        float sy = 0.0f;
-        rimOk[size_t(i)] = project(worldPos, sx, sy);
-        rimPts[size_t(i)] = ImVec2(sx, sy);
+        SpotConeRing nearRing;
+        ProjectSpotConeRing(project, geom.origin, right, up, baseRadius, nearRing);
+        DrawSpotConeRingLines(drawList, nearRing, color);
+        for (int r = 0; r < kRays; ++r)
+        {
+            const int idx = r * kSpotConeSegments / kRays;
+            if (nearRing.ok[size_t(idx)] && farRing.ok[size_t(idx)])
+            {
+                drawList->AddLine(nearRing.pts[size_t(idx)], farRing.pts[size_t(idx)], color, 2.0f);
+            }
+        }
+        return;
     }
 
     float ox = 0.0f;
     float oy = 0.0f;
-    if (project(origin, ox, oy))
+    if (project(geom.origin, ox, oy))
     {
         for (int r = 0; r < kRays; ++r)
         {
-            const int idx = r * kSegments / kRays;
-            if (rimOk[size_t(idx)])
+            const int idx = r * kSpotConeSegments / kRays;
+            if (farRing.ok[size_t(idx)])
             {
-                drawList->AddLine(ImVec2(ox, oy), rimPts[size_t(idx)], color, 2.0f);
+                drawList->AddLine(ImVec2(ox, oy), farRing.pts[size_t(idx)], color, 2.0f);
             }
-        }
-    }
-
-    for (int i = 0; i < kSegments; ++i)
-    {
-        const int next = (i + 1) % kSegments;
-        if (rimOk[size_t(i)] && rimOk[size_t(next)])
-        {
-            drawList->AddLine(rimPts[size_t(i)], rimPts[size_t(next)], color, 2.0f);
         }
     }
 }
@@ -2696,8 +2748,11 @@ void DrawViewportLightList(ImDrawList *draw, const std::vector<EditorLight> &lig
                                lights[i].direction[2] * lights[i].direction[2];
         if (lights[i].spot && dirLenSq > 0.0f)
         {
-            DrawSpotCone(draw, state.project, pos, lights[i].direction, lights[i].angleOuter, color);
-            DrawSpotCone(draw, state.project, pos, lights[i].direction, lights[i].angleInner,
+            DrawSpotCone(draw, state.project,
+                         { pos, lights[i].direction, lights[i].radius, lights[i].angleOuter },
+                         color);
+            DrawSpotCone(draw, state.project,
+                         { pos, lights[i].direction, lights[i].radius, lights[i].angleInner },
                          IM_COL32(200, 235, 255, 255));
         }
     }
