@@ -215,6 +215,25 @@ class RhiRasterOverlayPass final
 public:
     using PrintFunction = std::function<void(const char *)>;
 
+    struct CustomOverlayDrawContext
+    {
+        nvrhi::ICommandList *pCommandList = nullptr;
+        nvrhi::IFramebuffer *pFramebuffer = nullptr;
+        nvrhi::ITexture *pDepthTexture = nullptr;
+        nvrhi::ITexture *pDepthWorldTexture = nullptr;
+        nvrhi::ITexture *pPreFinalTexture = nullptr;
+        nvrhi::ITexture *pPingLfShTexture = nullptr;
+        nvrhi::ITexture *pPingLfCocgTexture = nullptr;
+        nvrhi::ITexture *pPongHfTexture = nullptr;
+        nvrhi::IBuffer *pTonemappingBuffer = nullptr;
+        const float *pDefaultViewProj = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        nvrhi::Format color0Format = nvrhi::Format::UNKNOWN;
+        nvrhi::Format color1Format = nvrhi::Format::UNKNOWN;
+    };
+    using CustomOverlayCallback = std::function<void(const CustomOverlayDrawContext &)>;
+
     RhiRasterOverlayPass();
     ~RhiRasterOverlayPass();
 
@@ -280,6 +299,7 @@ public:
     bool SetRayStatsLayout(nvrhi::BindingLayoutHandle pRayStatsLayout);
 
     void SetParticleTimer(nvrhi::ITimerQuery *pParticleTimerQuery);
+    void SetCustomOverlayCallback(CustomOverlayCallback callback);
 
     // One call per frame, on the frame context's open command list of 'frameIndex', inside the
     // compose's window (see the class comment). It (re)resolves the engine images, (re)wraps them
@@ -427,9 +447,13 @@ private:
         VkImage smokeDepthWorldImage = VK_NULL_HANDLE;
         VkImage smokePingLfShImage = VK_NULL_HANDLE;
         VkImage smokePingLfCocgImage = VK_NULL_HANDLE;
+        VkImage directPongHfImage = VK_NULL_HANDLE;
+        VkImage preFinalImage = VK_NULL_HANDLE;
         nvrhi::TextureHandle smokeDepthWorldTexture;
         nvrhi::TextureHandle smokePingLfShTexture;
         nvrhi::TextureHandle smokePingLfCocgTexture;
+        nvrhi::TextureHandle directPongHfTexture;
+        nvrhi::TextureHandle preFinalTexture;
 
         // The glass mask and the traced pane depth the particle vertex stage reads to
         // shift lit particles like the traced background behind the same pane.
@@ -467,8 +491,20 @@ private:
                              const std::tuple<VkImage, VkImageView, VkFormat> &smokePingLfCocg,
                              const std::tuple<VkImage, VkImageView, VkFormat> &glassMask,
                              uint32_t frameIndex, uint32_t width, uint32_t height);
+    struct OptionalStorageSlot
+    {
+        uint32_t imageIndex;
+        const char *debugName;
+        VkImage &image;
+        nvrhi::TextureHandle &texture;
+    };
+
     bool UpdateBufferSets(Target &target, uint32_t frameIndex, nvrhi::IBuffer *pUniformBuffer);
     bool PrepareSmokeTlasSet(Target &target, nvrhi::rt::IAccelStruct *pSmokeTopLevel);
+    void PrepareOptionalStorageTarget(nvrhi::ICommandList *pCommandList,
+                                      const Framebuffers &framebuffers, uint32_t frameIndex,
+                                      uint32_t width, uint32_t height,
+                                      const OptionalStorageSlot &slot);
 
     bool ValidateRenderInputs(uint32_t frameIndex, const float *pView, const float *pProj,
                               const float jitter[2], nvrhi::IBuffer *pUniformBuffer);
@@ -495,6 +531,29 @@ private:
                                   const RasterizedDataCollector::ParticlePointDrawInfo *pDraws,
                                   uint32_t drawCount, nvrhi::IBindingSet *pLightSet,
                                   nvrhi::IBindingSet *pRayStatsSet);
+    void InvokeCustomOverlay(nvrhi::ICommandList *pCommandList, const Target &target,
+                             uint32_t width, uint32_t height, const float *defaultViewProj) const;
+    void RestoreOptionalTextureStates(nvrhi::ICommandList *pCommandList, const Target &target) const;
+    void ReleaseOptionalStorageTargets(Target &target) const;
+
+    struct ParticleOverlayParams
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        const float *defaultViewProj = nullptr;
+        bool particleDrawable = false;
+        bool particlePointDrawable = false;
+        bool customDrawable = false;
+        const RasterizedDataCollector::DrawInfo *pParticleDraws = nullptr;
+        uint32_t particleDrawCount = 0;
+        const RasterizedDataCollector::ParticlePointDrawInfo *pParticlePointDraws = nullptr;
+        uint32_t particlePointDrawCount = 0;
+        nvrhi::IBindingSet *pSmokeLightSet = nullptr;
+        nvrhi::IBindingSet *pRayStatsSet = nullptr;
+    };
+    void RecordEmptyOverlayTimer(nvrhi::ICommandList *pCommandList) const;
+    void RecordParticleAndCustomOverlays(nvrhi::ICommandList *pCommandList, const Target &target,
+                                         const ParticleOverlayParams &params);
 
     void ReleaseTarget(Target &target);
     void ReleasePipelineCache();
@@ -598,6 +657,7 @@ private:
 
     nvrhi::BindingLayoutHandle rayStatsLayout;
     nvrhi::ITimerQuery *particleTimerQuery = nullptr;
+    CustomOverlayCallback customOverlayCallback;
 
     // One smoke pipeline per state key, like worldPipelines but with no vertex-gamma bit: the smoke
     // shaders declare no specialization constant. Built lazily against smokeLightLayout.

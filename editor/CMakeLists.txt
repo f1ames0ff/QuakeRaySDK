@@ -39,6 +39,8 @@ set(QR_EDITOR_COMMON_SOURCES
     EditorOverlayPipeline.cpp
     EditorEffectsPanel.cpp
     EditorPanels.cpp
+    EditorParticlePanel.cpp
+    EditorParticles.cpp
     EditorMaterial.cpp
     EditorSceneRuntime.cpp
     EditorSettings.cpp
@@ -167,6 +169,7 @@ if(QR_BUILD_TESTS)
         EditorLightSelection.cpp
         EditorMaterial.cpp
         EditorOverlayPipeline.cpp
+        EditorParticles.cpp
         EditorSceneRuntime.cpp
         EditorSession.cpp
         EditorSettings.cpp

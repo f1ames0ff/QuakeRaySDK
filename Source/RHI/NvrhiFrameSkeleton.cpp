@@ -1039,6 +1039,117 @@ void NvrhiFrameSkeleton::UpdateHistoryTracking(bool renderUiOnly, bool filterEna
     }
 }
 
+void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *commandList,
+                                                     uint32_t frameIndex,
+                                                     const SkyFrameInputs &sky,
+                                                     bool tracedFrame)
+{
+    if (!tracedFrame || gpuParticlePass == nullptr || !gpuParticlePass->IsCreated() ||
+        accelStructs == nullptr || worldUniformBuffer == nullptr)
+    {
+        return;
+    }
+
+    RhiGpuParticlePass::SimInputs sim = {};
+    sim.frameIndex = frameIndex;
+    sim.pUniformBuffer = worldUniformBuffer.Get();
+    sim.pTopLevel = accelStructs->GetTopLevel(frameIndex);
+    sim.vertexData = accelStructs->GetVertexDataBuffers(frameIndex);
+    sim.pSpawns = sky.gpuParticles.pSpawns;
+    sim.spawnCount = sky.gpuParticles.spawnCount;
+    sim.pVolumes = sky.gpuParticles.pVolumes;
+    sim.volumeCount = sky.gpuParticles.volumeCount;
+    sim.dt = sky.gpuParticles.dt;
+    sim.time = sky.gpuParticles.time;
+    sim.worldUp[0] = sky.gpuParticles.worldUp[0];
+    sim.worldUp[1] = sky.gpuParticles.worldUp[1];
+    sim.worldUp[2] = sky.gpuParticles.worldUp[2];
+    sim.enableCollision = sky.gpuParticles.enableCollision;
+    gpuParticlePass->Simulate(commandList, sim);
+}
+
+void NvrhiFrameSkeleton::ConfigureGpuParticleOverlay(uint32_t frameIndex,
+                                                     const SkyFrameInputs &sky,
+                                                     bool enabled)
+{
+    if (rasterOverlayPass == nullptr)
+    {
+        return;
+    }
+
+    if (!enabled || sky.disableRasterization || gpuParticlePass == nullptr ||
+        !gpuParticlePass->IsCreated() || accelStructs == nullptr ||
+        worldUniformBuffer == nullptr || rtDirectPass == nullptr || rtPrimaryPass == nullptr)
+    {
+        rasterOverlayPass->SetCustomOverlayCallback({});
+        return;
+    }
+
+    nvrhi::IBuffer *pUniform = worldUniformBuffer.Get();
+    nvrhi::rt::IAccelStruct *pTopLevel = accelStructs->GetTopLevel(frameIndex);
+    nvrhi::IBindingSet *pLightSet = rtDirectPass->GetLightSet(frameIndex).Get();
+    nvrhi::IBindingSet *pRayStatsSet = rtPrimaryPass->GetRayStatsSet(frameIndex).Get();
+    RhiGpuParticlePass *pPass = gpuParticlePass;
+
+    rasterOverlayPass->SetCustomOverlayCallback(
+        [pPass, frameIndex, pUniform, pTopLevel, pLightSet, pRayStatsSet](
+            const RhiRasterOverlayPass::CustomOverlayDrawContext &ctx) {
+            RhiGpuParticlePass::RenderInputs ri = {};
+            ri.frameIndex = frameIndex;
+            ri.pFramebuffer = ctx.pFramebuffer;
+            ri.pDepthTexture = ctx.pDepthTexture;
+            ri.pDepthWorldTexture = ctx.pDepthWorldTexture;
+            ri.pPreFinalTexture = ctx.pPreFinalTexture;
+            ri.pPingLfShTexture = ctx.pPingLfShTexture;
+            ri.pPingLfCocgTexture = ctx.pPingLfCocgTexture;
+            ri.pPongHfTexture = ctx.pPongHfTexture;
+            ri.pUniformBuffer = pUniform;
+            ri.pTonemappingBuffer = ctx.pTonemappingBuffer;
+            ri.pTopLevel = pTopLevel;
+            ri.pLightSet = pLightSet;
+            ri.pRayStatsSet = pRayStatsSet;
+            ri.pViewProj = ctx.pDefaultViewProj;
+            ri.width = ctx.width;
+            ri.height = ctx.height;
+            ri.color0Format = ctx.color0Format;
+            ri.color1Format = ctx.color1Format;
+            pPass->Render(ctx.pCommandList, ri);
+        });
+}
+
+bool NvrhiFrameSkeleton::HasActiveGpuParticles(const SkyFrameInputs &sky) const
+{
+    return !sky.disableRasterization &&
+           gpuParticlePass != nullptr &&
+           gpuParticlePass->IsCreated() &&
+           (gpuParticlePass->GetActiveSlotLimit() > 0u || sky.gpuParticles.spawnCount > 0u);
+}
+
+void NvrhiFrameSkeleton::InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverlayList, uint32_t frameIndex,
+                                                    const SkyFrameInputs &sky)
+{
+    rasterOverlayPass->SetParticleTimer(
+        gpuTimersReady ? gpuPassQueries[frameIndex][GPU_PASS_PARTICLES].Get() : nullptr);
+
+    rasterOverlayPass->Render(
+        pOverlayList, frameIndex, sky.framebuffers,
+        sky.width, sky.height, sky.jitter,
+        worldUniformBuffer.Get(),
+        sky.worldDraws, sky.worldDrawCount,
+        sky.view, sky.projection, sky.applyVertexColorGamma,
+        sky.smokeDraws, sky.smokeDrawCount,
+        sky.particleDraws, sky.particleDrawCount,
+        sky.particlePointDraws, sky.particlePointDrawCount,
+        accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
+        rtDirectPass != nullptr ? rtDirectPass->GetLightSet(frameIndex).Get() : nullptr,
+        rtPrimaryPass != nullptr ? rtPrimaryPass->GetRayStatsSet(frameIndex).Get() : nullptr);
+
+    if (gpuTimersReady)
+    {
+        gpuPassMasks[frameIndex] |= 1u << GPU_PASS_PARTICLES;
+    }
+}
+
 bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex, const SkyFrameInputs &sky,
                                 FrameSubmissionSynchronization &submission)
 {
@@ -1278,6 +1389,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
                                                     worldUniformBuffer.Get(),
                                                     sky.preprocessStatic);
             EndGpuPass(commandList, frameIndex, GPU_PASS_SETUP_PREPROC);
+            RecordGpuParticleSimulation(commandList, frameIndex, sky, tracedFrame);
         }
     }
 
@@ -2340,36 +2452,19 @@ void NvrhiFrameSkeleton::RecordComposePass(nvrhi::ICommandList *commandList,
                                            bool filterEnabled)
 {
     const ShGlobalUniform *uniform = sky.uniform != nullptr ? sky.uniform->GetData() : nullptr;
-    const bool overlayRuns =
-        HasOverlayDraws(sky) && rasterOverlayPass != nullptr && rasterOverlayPass->IsCreated() && uniform != nullptr;
+    const bool hasGpuParticles = HasActiveGpuParticles(sky);
+    const bool overlayRuns = (HasOverlayDraws(sky) || hasGpuParticles) &&
+                             rasterOverlayPass != nullptr && rasterOverlayPass->IsCreated() && uniform != nullptr;
 
     BeginGpuPass(commandList, frameIndex, GPU_PASS_COMPOSE);
 
     std::function<void(nvrhi::ICommandList *)> overlayCallback;
     if (overlayRuns)
     {
-        overlayCallback = [&](nvrhi::ICommandList *pOverlayList)
+        ConfigureGpuParticleOverlay(frameIndex, sky, hasGpuParticles);
+        overlayCallback = [this, frameIndex, &sky](nvrhi::ICommandList *pOverlayList)
         {
-            rasterOverlayPass->SetParticleTimer(
-                gpuTimersReady ? gpuPassQueries[frameIndex][GPU_PASS_PARTICLES].Get() : nullptr);
-
-            rasterOverlayPass->Render(
-                pOverlayList, frameIndex, sky.framebuffers,
-                sky.width, sky.height, sky.jitter,
-                worldUniformBuffer.Get(),
-                sky.worldDraws, sky.worldDrawCount,
-                sky.view, sky.projection, sky.applyVertexColorGamma,
-                sky.smokeDraws, sky.smokeDrawCount,
-                sky.particleDraws, sky.particleDrawCount,
-                sky.particlePointDraws, sky.particlePointDrawCount,
-                accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
-                rtDirectPass != nullptr ? rtDirectPass->GetLightSet(frameIndex).Get() : nullptr,
-                rtPrimaryPass != nullptr ? rtPrimaryPass->GetRayStatsSet(frameIndex).Get() : nullptr);
-
-            if (gpuTimersReady)
-            {
-                gpuPassMasks[frameIndex] |= 1u << GPU_PASS_PARTICLES;
-            }
+            InvokeComposeRasterOverlay(pOverlayList, frameIndex, sky);
         };
     }
 
@@ -2397,6 +2492,10 @@ void NvrhiFrameSkeleton::RecordComposePass(nvrhi::ICommandList *commandList,
     composeInputs.pfnRasterOverlay = overlayCallback;
 
     rtComposePass->Render(composeInputs);
+    if (rasterOverlayPass != nullptr)
+    {
+        rasterOverlayPass->SetCustomOverlayCallback({});
+    }
     EndGpuPass(commandList, frameIndex, GPU_PASS_COMPOSE);
 }
 
@@ -3018,10 +3117,7 @@ void NvrhiFrameSkeleton::ReleaseFramebufferTargets()
 
     // The raster overlay wraps FINAL, SCREEN_EMISSION, DEPTH_NDC and the emissive-blend image and
     // owns its per-slot D32 depth, so it drops them here as well.
-    if (rasterOverlayPass != nullptr)
-    {
-        rasterOverlayPass->ReleaseTargets();
-    }
+    ReleaseOverlayAndParticleTargets();
 
     // The decal pass wraps ALBEDO and the surface-position image, so it drops them here as well; the
     // instance-buffer wraps are the host's and outlive the pass.
@@ -3056,6 +3152,18 @@ void NvrhiFrameSkeleton::ReleaseFramebufferTargets()
         presentDirectImageHandles[i] = 0;
         uiFrameTextures[i] = nullptr;
         uiFrameImageHandles[i] = 0;
+    }
+}
+
+void NvrhiFrameSkeleton::ReleaseOverlayAndParticleTargets()
+{
+    if (rasterOverlayPass != nullptr)
+    {
+        rasterOverlayPass->ReleaseTargets();
+    }
+    if (gpuParticlePass != nullptr)
+    {
+        gpuParticlePass->ReleaseScreenTargets();
     }
 }
 

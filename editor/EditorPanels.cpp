@@ -2221,6 +2221,8 @@ void EditorApp::ApplyBaselineCapture()
     m_baselineMapLights = m_scene.lights;
     m_baselineEffects = m_levelEffects;
     m_baselineEmitterOverrides = m_emitterLightOverrides;
+    m_baselineParticleEmitters = m_runtime.particleEmitters;
+    m_baselineVectorFields = m_runtime.vectorFields;
 }
 
 bool EditorApp::HasUnsavedEditorChanges() const
@@ -2234,59 +2236,63 @@ bool EditorApp::HasUnsavedEditorChanges() const
 void EditorApp::InitEditorSessionMode()
 {
     ApplyBaselineCapture();
-    if (!m_initialTab.empty() || m_maxFrames > 0)
+    if (m_initialTab.empty() && m_maxFrames <= 0)
     {
-        m_choosingMode = false;
-        if (EqualsIgnoreCase(m_initialTab, "Entity"))
-        {
-            m_editorMode = EditorMode::Light;
-            m_lightTab = 0;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "Custom"))
-        {
-            m_editorMode = EditorMode::Light;
-            m_lightTab = 1;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "Global"))
-        {
-            m_editorMode = EditorMode::Light;
-            m_lightTab = 2;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "Models") || EqualsIgnoreCase(m_initialTab, "MDL"))
-        {
-            m_editorMode = EditorMode::Material;
-            m_materialTab = 1;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "Entities"))
-        {
-            m_editorMode = EditorMode::Material;
-            m_materialTab = 2;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "Effects") || EqualsIgnoreCase(m_initialTab, "Volumes"))
-        {
-            m_editorMode = EditorMode::Effects;
-            m_effectsTab = 0;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "EffectsGlobal"))
-        {
-            m_editorMode = EditorMode::Effects;
-            m_effectsTab = 1;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "System") || EqualsIgnoreCase(m_initialTab, "Render"))
-        {
-            m_editorMode = EditorMode::Material;
-            m_materialTab = 3;
-        }
-        else
-        {
-            m_editorMode = EditorMode::Material;
-            m_materialTab = 0;
-        }
+        m_choosingMode = true;
         SetCursorMode(true);
         return;
     }
 
-    m_choosingMode = true;
+    struct InitialTabSpec
+    {
+        const char *name;
+        EditorMode mode;
+        int32_t tabIndex;
+    };
+    static constexpr InitialTabSpec kSpecs[] = {
+        { "Entity", EditorMode::Light, 0 },
+        { "Custom", EditorMode::Light, 1 },
+        { "Global", EditorMode::Light, 2 },
+        { "Models", EditorMode::Material, 1 },
+        { "MDL", EditorMode::Material, 1 },
+        { "Entities", EditorMode::Material, 2 },
+        { "Effects", EditorMode::Effects, 0 },
+        { "Volumes", EditorMode::Effects, 0 },
+        { "EffectsGlobal", EditorMode::Effects, 1 },
+        { "System", EditorMode::Material, 3 },
+        { "Render", EditorMode::Material, 3 },
+        { "Particles", EditorMode::Particles, 0 },
+        { "VFX", EditorMode::Particles, 0 },
+    };
+
+    m_choosingMode = false;
+    m_editorMode = EditorMode::Material;
+    m_materialTab = 0;
+    for (const InitialTabSpec &spec : kSpecs)
+    {
+        if (!EqualsIgnoreCase(m_initialTab, spec.name))
+        {
+            continue;
+        }
+        m_editorMode = spec.mode;
+        if (spec.mode == EditorMode::Light)
+        {
+            m_lightTab = spec.tabIndex;
+        }
+        else if (spec.mode == EditorMode::Effects)
+        {
+            m_effectsTab = spec.tabIndex;
+        }
+        else if (spec.mode == EditorMode::Particles)
+        {
+            m_particleTab = spec.tabIndex;
+        }
+        else
+        {
+            m_materialTab = spec.tabIndex;
+        }
+        break;
+    }
     SetCursorMode(true);
 }
 
@@ -2374,11 +2380,12 @@ bool EditorApp::HandleEditorModeKeyDown(int key)
     {
         return true;
     }
-    if (m_gizmoDragging || m_grabDragging || m_effectGizmoDragging)
+    if (m_gizmoDragging || m_grabDragging || m_effectGizmoDragging || m_particleGizmo.dragging)
     {
         FinishGizmoDrag(false);
         FinishLightGrab(false);
         FinishEffectGizmoDrag(false);
+        FinishParticleGizmoDrag(false);
     }
     else if (!m_textureBrowserMaterial.empty())
     {
@@ -3025,25 +3032,24 @@ void EditorApp::DrawModeMenu()
         return;
     }
 
-    if (ImGui::MenuItem("Material Editor", nullptr,
-                        m_sceneLoaded && !m_choosingMode && m_editorMode == EditorMode::Material,
-                        m_sceneLoaded))
+    struct ModeMenuEntry
     {
-        StartEditorMode(EditorMode::Material);
-    }
-
-    if (ImGui::MenuItem("Light Editor", nullptr,
-                        m_sceneLoaded && !m_choosingMode && m_editorMode == EditorMode::Light,
-                        m_sceneLoaded))
+        const char *label;
+        EditorMode mode;
+    };
+    static constexpr ModeMenuEntry kEntries[] = {
+        { "Material Editor", EditorMode::Material },
+        { "Light Editor", EditorMode::Light },
+        { "Effects Editor", EditorMode::Effects },
+        { "Particles & VFX", EditorMode::Particles },
+    };
+    for (const ModeMenuEntry &entry : kEntries)
     {
-        StartEditorMode(EditorMode::Light);
-    }
-
-    if (ImGui::MenuItem("Effects Editor", nullptr,
-                        m_sceneLoaded && !m_choosingMode && m_editorMode == EditorMode::Effects,
-                        m_sceneLoaded))
-    {
-        StartEditorMode(EditorMode::Effects);
+        const bool selected = m_sceneLoaded && !m_choosingMode && m_editorMode == entry.mode;
+        if (ImGui::MenuItem(entry.label, nullptr, selected, m_sceneLoaded))
+        {
+            StartEditorMode(entry.mode);
+        }
     }
 
     if (ImGui::MenuItem("Mode Chooser...", nullptr, m_sceneLoaded && m_choosingMode, m_sceneLoaded))
@@ -3556,9 +3562,13 @@ void EditorApp::DrawEditorOverlay(float deltaSeconds)
         {
             DrawLightEditorPanel();
         }
-        else
+        else if (m_editorMode == EditorMode::Effects)
         {
             DrawEffectsEditorPanel();
+        }
+        else
+        {
+            DrawParticleEditorPanel();
         }
     }
     else
@@ -3574,17 +3584,18 @@ void EditorApp::DrawModeChooser()
 {
     EditorGuiBackdrop(float(m_clientWidth), float(m_clientHeight), 0.52f);
     static constexpr const char *kButtons[] = {
-        "Material Editor", "Light Editor", "Effects Editor", "Exit",
+        "Material Editor", "Light Editor", "Effects Editor", "Particles & VFX", "Exit",
     };
     static constexpr const char *kDescs[] = {
         "Edit texture overrides, PBR parameters, is_light emission and DTAL system cvars.",
         "Inspect entity lights, place custom spotlights/lights and adjust sky & sun.",
         "Author 3D heat haze boxes (lava pools), plumes, and screen post-processing effects.",
+        "Author GPU physics particles, surface burst presets, and 3D vector fields.",
         "Quit QuakeRay Editor (prompts if there are unsaved session changes).",
     };
     const int32_t choice = EditorGuiDialogVertical(
         "##ModeChooser", "QuakeRay Editor", "Choose the editor to run on this level (Esc closes).",
-        kButtons, kDescs, 4);
+        kButtons, kDescs, 5);
     if (choice == 0)
     {
         StartEditorMode(EditorMode::Material);
@@ -3598,6 +3609,10 @@ void EditorApp::DrawModeChooser()
         StartEditorMode(EditorMode::Effects);
     }
     else if (choice == 3)
+    {
+        StartEditorMode(EditorMode::Particles);
+    }
+    else if (choice == 4)
     {
         RequestEditorExit();
     }
