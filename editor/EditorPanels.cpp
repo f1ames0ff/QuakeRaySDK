@@ -1800,8 +1800,8 @@ void DrawPostBloomControls(EditorRenderSettings &s, const EditorRenderSettings &
 void DrawPostLensFlareControls(EditorRenderSettings &s, const EditorRenderSettings &b)
 {
     ImGui::Separator();
-    DrawBoolSettingRow("Spherical Lens Flare", &s.lensFlareEnabled, b.lensFlareEnabled,
-                       "Peripheral lens-rim arcs, chromatic dispersion and anti-reflective glass ghosts.");
+    DrawBoolSettingRow("Sun Lens Flare", &s.lensFlareEnabled, b.lensFlareEnabled,
+                       "Sun-only optical corona, peripheral lens-rim arcs, and anti-reflective glass ghosts.");
     if (!s.lensFlareEnabled)
     {
         return;

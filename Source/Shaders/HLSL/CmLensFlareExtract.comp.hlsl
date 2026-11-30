@@ -44,47 +44,49 @@ float computeFlareExposure(float rawAvgLum, float minAvgLum, float maxAvgLum)
     return 0.18 / clampedLum;
 }
 
-float sampleSkyWeight(float2 uv, uint2 dstSize)
+bool sampleIsSkyRegPix(int2 regPix, uint2 skySize)
 {
-    uint skyW = 0u;
-    uint skyH = 0u;
-    lensFlareIsSky.GetDimensions(skyW, skyH);
-
-    if (skyW <= 1u && skyH <= 1u)
+    if (skySize.x <= 1u && skySize.y <= 1u)
     {
-        return lensFlareIsSky.Load(int3(0, 0, 0)).r != 0u ? 1.0 : 0.0;
+        return lensFlareIsSky.Load(int3(0, 0, 0)).r != 0u;
     }
 
-    const float2 centerPix = uv * float2(skyW, skyH);
-    const float2 footprintStep = max(
-        float2(skyW, skyH) / float2(max(dstSize.x, 1u), max(dstSize.y, 1u)) * 0.5,
-        float2(2.0, 2.0));
-    const int2 maxReg = int2(max((int)skyW - 1, 0), max((int)skyH - 1, 0));
-    const int sep = int(skyW) / 2;
+    const int2 maxReg = int2(max((int)skySize.x - 1, 0), max((int)skySize.y - 1, 0));
+    const int2 clamped = clamp(regPix, int2(0, 0), maxReg);
+    const int sep = int(skySize.x) / 2;
+    const int isOdd = (clamped.x + (clamped.y & 1)) & 1;
+    const int2 cbPix = int2(isOdd * sep + clamped.x / 2, clamped.y);
+    return lensFlareIsSky.Load(int3(cbPix, 0)).r != 0u;
+}
 
-    float skySum = 0.0;
-    float centerSky = 0.0;
+float3 sampleSkyOnlyDownsample13Karis(float2 uv, float2 sourceTexelSize, uint2 sourceSize, uint2 skySize)
+{
+    const int2 maxSrc = int2(max((int)sourceSize.x - 1, 0), max((int)sourceSize.y - 1, 0));
+    const float2 srcScale = float2(max(sourceSize.x, 1u), max(sourceSize.y, 1u));
+    const float2 skyScale = float2(max(skySize.x, 1u), max(skySize.y, 1u));
+    const float2 halfTexel = sourceTexelSize * 0.5;
+
+    float3 taps[13];
     [unroll]
-    for (int dy = -1; dy <= 1; ++dy)
+    for (int i = 0; i < 13; ++i)
     {
-        [unroll]
-        for (int dx = -1; dx <= 1; ++dx)
+        const float2 tapUv = clamp(uv + kPostEffectsDownsample13Offsets[i] * sourceTexelSize,
+                                   halfTexel, 1.0 - halfTexel);
+        const int2 srcPix = clamp(int2(floor(tapUv * srcScale)), int2(0, 0), maxSrc);
+        const int2 skyPix = int2(floor(((float2)srcPix + 0.5) * sourceTexelSize * skyScale));
+        if (sampleIsSkyRegPix(skyPix, skySize))
         {
-            const int2 regPix = clamp(
-                int2(floor(centerPix + float2((float)dx, (float)dy) * footprintStep)),
-                int2(0, 0), maxReg);
-            const int isOdd = (regPix.x + (regPix.y & 1)) & 1;
-            const int2 cbPix = int2(isOdd * sep + regPix.x / 2, regPix.y);
-            const float isSky = lensFlareIsSky.Load(int3(cbPix, 0)).r != 0u ? 1.0 : 0.0;
-            skySum += isSky;
-            if (dx == 0 && dy == 0)
-            {
-                centerSky = isSky;
-            }
+            const float2 exactUv = ((float2)srcPix + 0.5) * sourceTexelSize;
+            taps[i] = postEffectsSanitize(
+                lensFlareExtractSource.SampleLevel(lensFlareExtractSource_Sampler, exactUv, 0).rgb);
+        }
+        else
+        {
+            taps[i] = (float3)0.0;
         }
     }
 
-    return max(centerSky, skySum * (1.0 / 9.0));
+    return postEffectsCombineKarisQuads(postEffectsBuildDownsampleQuads(taps));
 }
 
 [numthreads(16, 16, 1)]
@@ -104,10 +106,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     uint sourceHeight;
     lensFlareExtractSource.GetDimensions(sourceWidth, sourceHeight);
 
+    uint skyW = 0u;
+    uint skyH = 0u;
+    lensFlareIsSky.GetDimensions(skyW, skyH);
+
     const float2 uv = ((float2)pixel + 0.5) / float2(width, height);
     const float2 sourceTexelSize = 1.0 / float2(max(sourceWidth, 1u), max(sourceHeight, 1u));
-    const float3 raw = postEffectsDownsample13Karis(
-        lensFlareExtractSource, lensFlareExtractSource_Sampler, uv, sourceTexelSize);
+    const float3 raw = sampleSkyOnlyDownsample13Karis(
+        uv, sourceTexelSize, uint2(sourceWidth, sourceHeight), uint2(skyW, skyH));
 
     const float flareExposure = computeFlareExposure(
         tonemapping[0].avgLuminance, push.minAvgLum, push.maxAvgLum);
@@ -116,30 +122,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     const float threshold = max(push.threshold, 0.0);
     const float knee = saturate(push.knee);
-    const float tier1Weight = postEffectsSoftKneeWeight(lum, threshold, knee);
-    const float3 tier1Color = exposed * tier1Weight;
-    const float tier1Lum = getLuminance(tier1Color);
-    const float rolloff = 1.0 / (1.0 + tier1Lum * 0.015);
-    const float3 extractedColor = postEffectsSanitize((tier1Color * rolloff) / flareExposure);
-
-    const float blindingThreshold = threshold * 2.25;
-    const float blindingWeight = saturate(postEffectsSoftKneeWeight(lum, blindingThreshold, knee));
-    const float3 blindingRaw = exposed * blindingWeight;
-    const float blindingRolloff = 1.0 / (1.0 + getLuminance(blindingRaw) * 0.015);
-    const float3 lampBlinding = postEffectsSanitize((blindingRaw * blindingRolloff) / flareExposure);
-
     const float sunThreshold = max(threshold * 1.5, threshold + 2.0);
     const float sunWeight = saturate(postEffectsSoftKneeWeight(lum, sunThreshold, knee));
     const float3 sunRaw = exposed * sunWeight;
     const float sunRolloff = 1.0 / (1.0 + getLuminance(sunRaw) * 0.008);
 
-    const float skyWeight = sampleSkyWeight(uv, uint2(width, height));
-    const float lampWeight = 1.0 - skyWeight;
-    const float3 sunColor = postEffectsSanitize((sunRaw * sunRolloff) / flareExposure) * skyWeight;
-    const float3 blindingColor = postEffectsSanitize(
-        lerp(lampBlinding, sunColor * 1.25, skyWeight));
+    const float3 sunColor = postEffectsSanitize((sunRaw * sunRolloff) / flareExposure);
+    const float3 blindingColor = postEffectsSanitize(sunColor * 1.25);
 
-    lensFlareLampOut[pixel] = float4(extractedColor * lampWeight, 1.0);
+    lensFlareLampOut[pixel] = float4(0.0, 0.0, 0.0, 1.0);
     lensFlareSunOut[pixel] = float4(sunColor, 1.0);
     lensFlareBlindingOut[pixel] = float4(blindingColor, 1.0);
 }

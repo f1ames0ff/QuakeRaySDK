@@ -1443,7 +1443,7 @@ float ComputeOpticalCaProgress(bool isCurrentlyActive,
             : 1.0f;
     }
 
-    if (transitionType == 1 && duration > 0.0f && elapsed <= duration)
+    if (transitionType == 1 && duration > 0.0f && elapsed >= 0.0f && elapsed < duration)
     {
         return 1.0f - std::clamp(std::max(elapsed, 0.001f) / duration, 0.0f, 1.0f);
     }
@@ -2430,7 +2430,15 @@ float RhiRtComposePass::EvaluateOpticalCa(const QrPostEffectChromaticAberration 
             SanitizePositiveOrZero(pChromaticAberration->transitionDurationOut);
     }
 
-    opticalCaTransition.transitionBeginTime = std::min(opticalCaTransition.transitionBeginTime, safeTime);
+    if (safeTime < opticalCaTransition.transitionBeginTime)
+    {
+        if (!opticalCaTransition.isCurrentlyActive)
+        {
+            opticalCaTransition = {};
+            return 0.0f;
+        }
+        opticalCaTransition.transitionBeginTime = safeTime;
+    }
 
     const float progress = ComputeOpticalCaProgress(opticalCaTransition.isCurrentlyActive,
                                                     opticalCaTransition.transitionType,

@@ -908,20 +908,9 @@ void RhiLensFlarePass::RecordBlurDispatch(nvrhi::ICommandList *pCommandList,
 
 void RhiLensFlarePass::RecordStreakPasses(nvrhi::ICommandList *pCommandList,
                                           const Target &target,
-                                          const Settings &settings)
+                                          const Settings & /*settings*/)
 {
-    const float anamorphic = SanitizeRange(settings.anamorphicIntensity, 0.0f, 0.0f, 8.0f);
-    if (anamorphic <= 1e-4f)
-    {
-        pCommandList->clearTextureFloat(target.streakA.texture, nvrhi::AllSubresources, nvrhi::Color(0.0f));
-        return;
-    }
-
-    const float targetWidth = static_cast<float>(target.bright.texture->getDesc().width);
-    const float baseStride = std::max(1.0f, targetWidth / 480.0f);
-    RecordBlurDispatch(pCommandList, target.bright, target.streakA, { 3u, baseStride, 0.78f, baseStride });
-    RecordBlurDispatch(pCommandList, target.streakA, target.streakB, { 3u, baseStride * 4.0f, 0.72f, baseStride });
-    RecordBlurDispatch(pCommandList, target.streakB, target.streakA, { 3u, baseStride * 16.0f, 0.68f, baseStride });
+    pCommandList->clearTextureFloat(target.streakA.texture, nvrhi::AllSubresources, nvrhi::Color(0.0f));
 }
 
 void RhiLensFlarePass::RecordHaloAndGhostPasses(nvrhi::ICommandList *pCommandList,

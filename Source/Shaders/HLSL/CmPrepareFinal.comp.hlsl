@@ -525,7 +525,7 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     const float2 inverseSize = 1.0 / max( float2( globalUniform.renderWidth, globalUniform.renderHeight ), (float2)1.0 );
     const float2 screenUV = ( float2( pix ) + 0.5 ) * inverseSize;
 
-    // Apply local exposure to the base scene before bloom and lens flare so shadow lifting does not amplify haloes.
+    // Apply local exposure to the base scene before volumetrics and fog so shadow lifting preserves depth attenuation.
     if( postEffectsControl.gameplayFeedback.w > 0.0 )
     {
         const float correction = localExposureCorrection( framebufBloomInput_Sampled, opticalResultSampler,
@@ -534,34 +534,6 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
             ? max( postEffectsControl.gameplayFeedback.w, 0.0 )
             : 0.0;
         hdr *= exp2( correction * localWeight );
-    }
-
-    if( postEffectsControl.opticalControl.z != 0.0 )
-    {
-        float3 bloom = bloomResultTexture.SampleLevel( opticalResultSampler, screenUV, 0.0 ).rgb;
-        if( any( isnan( bloom ) ) || any( isinf( bloom ) ) )
-        {
-            bloom = (float3)0.0;
-        }
-        bloom = max( bloom, (float3)0.0 );
-        if( postEffectsControl.opticalControl.w > 0.0 )
-        {
-            hdr = colorComposeBloom( hdr, bloom, postEffectsControl.opticalControl.x, true );
-        }
-        else
-        {
-            hdr += max( bloom - scene, (float3)0.0 ) * postEffectsControl.opticalControl.x;
-        }
-    }
-
-    if( postEffectsControl.opticalControl.y > 0.0 )
-    {
-        float3 lensFlare = lensFlareResultTexture.SampleLevel( opticalResultSampler, screenUV, 0.0 ).rgb;
-        if( any( isnan( lensFlare ) ) || any( isinf( lensFlare ) ) )
-        {
-            lensFlare = (float3)0.0;
-        }
-        hdr += max( lensFlare, (float3)0.0 ) * postEffectsControl.opticalControl.y;
     }
 
     const float exposureScale = computeExposureScale();
@@ -580,6 +552,31 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     const float virtualdepth = framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r;
     const bool isSky = isSkyPix( pix, virtualdepth );
     float3 color = finalizeColor( hdr, isSky, exposureScale );
+
+    if( postEffectsControl.opticalControl.z != 0.0 )
+    {
+        float3 bloom = bloomResultTexture.SampleLevel( opticalResultSampler, screenUV, 0.0 ).rgb;
+        if( any( isnan( bloom ) ) || any( isinf( bloom ) ) )
+        {
+            bloom = (float3)0.0;
+        }
+        bloom = max( bloom, (float3)0.0 );
+        const float3 bloomHdr = ( postEffectsControl.opticalControl.w > 0.0 )
+            ? bloom
+            : max( bloom - scene, (float3)0.0 );
+        color = colorComposeBloom( color, bloomHdr * exposureScale, postEffectsControl.opticalControl.x );
+    }
+
+    if( postEffectsControl.opticalControl.y > 0.0 )
+    {
+        float3 lensFlare = lensFlareResultTexture.SampleLevel( opticalResultSampler, screenUV, 0.0 ).rgb;
+        if( any( isnan( lensFlare ) ) || any( isinf( lensFlare ) ) )
+        {
+            lensFlare = (float3)0.0;
+        }
+        color = colorComposeLensFlare( color, max( lensFlare, (float3)0.0 ) * exposureScale,
+                                       postEffectsControl.opticalControl.y );
+    }
 
 
     if( globalUniform.debugShowFlags != 0 )
