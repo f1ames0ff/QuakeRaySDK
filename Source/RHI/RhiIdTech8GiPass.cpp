@@ -146,6 +146,23 @@ RhiIdTech8GiPass::~RhiIdTech8GiPass()
     Destroy();
 }
 
+bool RhiIdTech8GiPass::ValidateCreateDependencies() const
+{
+    if (device == nullptr || frameContext == nullptr || !frameContext->IsCreated() ||
+        textureTable == nullptr || !textureTable->IsCreated() ||
+        primaryPass == nullptr || !primaryPass->IsCreated() ||
+        directPass == nullptr || !directPass->IsCreated() ||
+        indirectPass == nullptr || !indirectPass->IsCreated() ||
+        indirectPass->GetBlueNoiseLayout() == nullptr ||
+        indirectPass->GetCubemapLayout() == nullptr ||
+        indirectPass->GetRenderCubemapLayout() == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: idTech8 GI pass missing required RHI dependencies");
+        return false;
+    }
+    return true;
+}
+
 bool RhiIdTech8GiPass::Create(const CreateDesc &desc)
 {
     if (created)
@@ -162,16 +179,8 @@ bool RhiIdTech8GiPass::Create(const CreateDesc &desc)
     print = desc.print;
     shaderFolderPath = desc.shaderFolderPath != nullptr ? desc.shaderFolderPath : "";
 
-    if (device == nullptr || frameContext == nullptr || !frameContext->IsCreated() ||
-        textureTable == nullptr || !textureTable->IsCreated() ||
-        primaryPass == nullptr || !primaryPass->IsCreated() ||
-        directPass == nullptr || !directPass->IsCreated() ||
-        indirectPass == nullptr || !indirectPass->IsCreated() ||
-        indirectPass->GetBlueNoiseLayout() == nullptr ||
-        indirectPass->GetCubemapLayout() == nullptr ||
-        indirectPass->GetRenderCubemapLayout() == nullptr)
+    if (!ValidateCreateDependencies())
     {
-        LogMessage(print, "Warning: RHI: idTech8 GI pass missing required RHI dependencies");
         return false;
     }
 
@@ -196,94 +205,40 @@ bool RhiIdTech8GiPass::Create(const CreateDesc &desc)
     return true;
 }
 
+static nvrhi::BindingLayoutHandle CreateSrvUavComputeLayout(
+    nvrhi::IDevice *device,
+    uint32_t srvCount,
+    uint32_t uavStart,
+    uint32_t uavCount)
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(DirectRawOffsets());
+    for (uint32_t b = 0; b < srvCount; b++)
+    {
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
+    }
+    for (uint32_t b = 0; b < uavCount; b++)
+    {
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(uavStart + b));
+    }
+    return device->createBindingLayout(desc);
+}
+
 bool RhiIdTech8GiPass::CreateLayouts()
 {
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(DirectRawOffsets());
-        for (uint32_t b = 0; b <= 15; b++)
-        {
-            desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
-        }
-        for (uint32_t b = 16; b <= 18; b++)
-        {
-            desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(b));
-        }
-        finalGatherLayout = device->createBindingLayout(desc);
-    }
-
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(DirectRawOffsets());
-        for (uint32_t b = 0; b <= 7; b++)
-        {
-            desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
-        }
-        for (uint32_t b = 16; b <= 18; b++)
-        {
-            desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(b));
-        }
-        denoiseLayout = device->createBindingLayout(desc);
-    }
-
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(DirectRawOffsets());
-        for (uint32_t b = 0; b <= 17; b++)
-        {
-            desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
-        }
-        for (uint32_t b = 18; b <= 20; b++)
-        {
-            desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(b));
-        }
-        upscaleLayout = device->createBindingLayout(desc);
-    }
+    finalGatherLayout = CreateSrvUavComputeLayout(device, 16u, 16u, 3u);
+    denoiseLayout = CreateSrvUavComputeLayout(device, 8u, 16u, 3u);
+    upscaleLayout = CreateSrvUavComputeLayout(device, 18u, 18u, 3u);
+    ssdoTraceLayout = CreateSrvUavComputeLayout(device, 8u, 16u, 1u);
+    ssdoDenoiseLayout = CreateSrvUavComputeLayout(device, 12u, 16u, 2u);
+    composeBindingLayout = CreateSrvUavComputeLayout(device, 3u, 0u, 0u);
 
     {
         nvrhi::BindingLayoutDesc desc;
         desc.visibility = nvrhi::ShaderType::Compute;
         desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)));
         pushConstantLayout = device->createBindingLayout(desc);
-    }
-
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(DirectRawOffsets());
-        for (uint32_t b = 0; b <= 7; b++)
-        {
-            desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
-        }
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(16));
-        ssdoTraceLayout = device->createBindingLayout(desc);
-    }
-
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(DirectRawOffsets());
-        for (uint32_t b = 0; b <= 11; b++)
-        {
-            desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
-        }
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(16));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(17));
-        ssdoDenoiseLayout = device->createBindingLayout(desc);
-    }
-
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(DirectRawOffsets());
-        for (uint32_t b = 0; b < 3; b++)
-        {
-            desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
-        }
-        composeBindingLayout = device->createBindingLayout(desc);
     }
 
     if (finalGatherLayout == nullptr || denoiseLayout == nullptr ||
@@ -435,6 +390,7 @@ void RhiIdTech8GiPass::InvalidateFgSets()
         RetireBindingSet(targets[f].finalGatherSet);
         targets[f].boundScreenPrev = nullptr;
         RetireBindingSet(denoiseSetH[f]);
+        RetireBindingSet(denoiseSetH2[f]);
         RetireBindingSet(denoiseSetV[f]);
         for (uint32_t p = 0; p < 2; p++)
         {
@@ -507,7 +463,7 @@ void RhiIdTech8GiPass::ReleaseTargets()
         RetireBindingSet(target.uniformSet);
         target.uniformBuffer = nullptr;
         RetireBindingSet(target.vertexDataSet);
-        std::memset(target.vertexBuffers, 0, sizeof(target.vertexBuffers));
+        std::fill_n(target.vertexBuffers, VERTEX_DATA_BUFFER_COUNT, nullptr);
         for (uint32_t i = 0; i < FB_INPUT_COUNT; i++)
         {
             if (target.fbTextures[i] != nullptr && frameContext != nullptr)
@@ -844,7 +800,7 @@ bool RhiIdTech8GiPass::PrepareSharedSets(FrameTarget &target, const RenderInputs
     nvrhi::IBuffer *buffers[VERTEX_DATA_BUFFER_COUNT] = {};
     FillVertexDataBufferArray(inputs.vertexData, buffers);
     const bool vdChanged = target.vertexDataSet == nullptr ||
-        std::memcmp(target.vertexBuffers, buffers, sizeof(target.vertexBuffers)) != 0;
+        !std::equal(target.vertexBuffers, target.vertexBuffers + VERTEX_DATA_BUFFER_COUNT, buffers);
     if (vdChanged)
     {
         RetireBindingSet(target.vertexDataSet);
@@ -854,7 +810,7 @@ bool RhiIdTech8GiPass::PrepareSharedSets(FrameTarget &target, const RenderInputs
             desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(kVertexDataBindings[i], buffers[i]));
         }
         target.vertexDataSet = device->createBindingSet(desc, primaryPass->GetVertexDataLayout());
-        std::memcpy(target.vertexBuffers, buffers, sizeof(target.vertexBuffers));
+        std::copy_n(buffers, VERTEX_DATA_BUFFER_COUNT, target.vertexBuffers);
     }
 
     return target.tlasSet != nullptr && target.uniformSet != nullptr && target.vertexDataSet != nullptr;
@@ -931,43 +887,65 @@ void RhiIdTech8GiPass::DispatchFinalGather(nvrhi::ICommandList *pCommandList, ui
     pCommandList->dispatch((fgW + 7u) / 8u, (fgH + 7u) / 8u, 1u);
 }
 
+struct DenoiseIoTextures
+{
+    nvrhi::ITexture *in[3];
+    nvrhi::ITexture *out[3];
+};
+
+static nvrhi::BindingSetHandle BuildDenoiseBindingSet(
+    nvrhi::IDevice *device,
+    nvrhi::IBindingLayout *denoiseLayout,
+    const nvrhi::TextureHandle *fbTextures,
+    const DenoiseIoTextures &io)
+{
+    nvrhi::BindingSetDesc desc;
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, io.in[0]));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, io.in[1]));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, io.in[2]));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, fbTextures[0])); // Normal
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4, fbTextures[1])); // NormalGeometry
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5, fbTextures[2])); // MetallicRoughness
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, fbTextures[9])); // ViewDepth
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(7, fbTextures[4])); // ViewDirection
+    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(16, io.out[0]));
+    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(17, io.out[1]));
+    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(18, io.out[2]));
+    return device->createBindingSet(desc, denoiseLayout);
+}
+
 bool RhiIdTech8GiPass::EnsureDenoiseSets(uint32_t frameIndex, const FrameTarget &target)
 {
     if (denoiseSetH[frameIndex] == nullptr)
     {
-        nvrhi::BindingSetDesc desc;
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, fgDiffuseShY));
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, fgDiffuseCoCg));
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, fgSpecularRaw));
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, target.fbTextures[0])); // Normal
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4, target.fbTextures[1])); // NormalGeometry
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5, target.fbTextures[2])); // MetallicRoughness
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, target.fbTextures[9])); // ViewDepth
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(7, target.fbTextures[4])); // ViewDirection
-        desc.addItem(nvrhi::BindingSetItem::Texture_UAV(16, fgDiffuseShYH));
-        desc.addItem(nvrhi::BindingSetItem::Texture_UAV(17, fgDiffuseCoCgH));
-        desc.addItem(nvrhi::BindingSetItem::Texture_UAV(18, fgSpecularH));
-        denoiseSetH[frameIndex] = device->createBindingSet(desc, denoiseLayout);
+        const DenoiseIoTextures io = {
+            { fgDiffuseShY.Get(), fgDiffuseCoCg.Get(), fgSpecularRaw.Get() },
+            { fgDiffuseShYH.Get(), fgDiffuseCoCgH.Get(), fgSpecularH.Get() },
+        };
+        denoiseSetH[frameIndex] = BuildDenoiseBindingSet(device, denoiseLayout, target.fbTextures, io);
     }
 
     if (denoiseSetV[frameIndex] == nullptr)
     {
-        nvrhi::BindingSetDesc desc;
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, fgDiffuseShYH));
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, fgDiffuseCoCgH));
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, fgSpecularH));
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, target.fbTextures[0])); // Normal
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4, target.fbTextures[1])); // NormalGeometry
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5, target.fbTextures[2])); // MetallicRoughness
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, target.fbTextures[9])); // ViewDepth
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(7, target.fbTextures[4])); // ViewDirection
-        desc.addItem(nvrhi::BindingSetItem::Texture_UAV(16, fgDiffuseShYDenoised));
-        desc.addItem(nvrhi::BindingSetItem::Texture_UAV(17, fgDiffuseCoCgDenoised));
-        desc.addItem(nvrhi::BindingSetItem::Texture_UAV(18, fgSpecularDenoised));
-        denoiseSetV[frameIndex] = device->createBindingSet(desc, denoiseLayout);
+        const DenoiseIoTextures io = {
+            { fgDiffuseShYH.Get(), fgDiffuseCoCgH.Get(), fgSpecularH.Get() },
+            { fgDiffuseShYDenoised.Get(), fgDiffuseCoCgDenoised.Get(), fgSpecularDenoised.Get() },
+        };
+        denoiseSetV[frameIndex] = BuildDenoiseBindingSet(device, denoiseLayout, target.fbTextures, io);
     }
 
-    return denoiseSetH[frameIndex] != nullptr && denoiseSetV[frameIndex] != nullptr;
+    if (denoiseSetH2[frameIndex] == nullptr)
+    {
+        const DenoiseIoTextures io = {
+            { fgDiffuseShYDenoised.Get(), fgDiffuseCoCgDenoised.Get(), fgSpecularDenoised.Get() },
+            { fgDiffuseShYH.Get(), fgDiffuseCoCgH.Get(), fgSpecularH.Get() },
+        };
+        denoiseSetH2[frameIndex] = BuildDenoiseBindingSet(device, denoiseLayout, target.fbTextures, io);
+    }
+
+    return denoiseSetH[frameIndex] != nullptr &&
+           denoiseSetV[frameIndex] != nullptr &&
+           denoiseSetH2[frameIndex] != nullptr;
 }
 
 bool RhiIdTech8GiPass::EnsureUpscaleSet(uint32_t frameIndex, const FrameTarget &target,
@@ -1011,6 +989,41 @@ bool RhiIdTech8GiPass::EnsureUpscaleSet(uint32_t frameIndex, const FrameTarget &
     return upscaleSet[frameIndex][curSlot] != nullptr;
 }
 
+void RhiIdTech8GiPass::DispatchSeparableDenoisePair(nvrhi::ICommandList *pCommandList,
+                                                    uint32_t frameIndex,
+                                                    const FrameTarget &target,
+                                                    nvrhi::IBindingSet *setH,
+                                                    const uint32_t fgDims[2],
+                                                    uint32_t stride)
+{
+    const uint32_t fgW = fgDims[0];
+    const uint32_t fgH = fgDims[1];
+    const uint32_t groupsH = (((fgW + stride - 1u) / stride + 63u) / 64u) * stride;
+    const uint32_t groupsV = (((fgH + stride - 1u) / stride + 63u) / 64u) * stride;
+    const uint32_t pushH = stride << 1u;
+    const uint32_t pushV = (stride << 1u) | 1u;
+
+    {
+        nvrhi::ComputeState state;
+        state.pipeline = giDenoisePipeline;
+        state.addBindingSet(setH);
+        state.addBindingSet(target.uniformSet);
+        pCommandList->setComputeState(state);
+        pCommandList->setPushConstants(&pushH, sizeof(pushH));
+        pCommandList->dispatch(groupsH, fgH, 1u);
+    }
+
+    {
+        nvrhi::ComputeState state;
+        state.pipeline = giDenoisePipeline;
+        state.addBindingSet(denoiseSetV[frameIndex]);
+        state.addBindingSet(target.uniformSet);
+        pCommandList->setComputeState(state);
+        pCommandList->setPushConstants(&pushV, sizeof(pushV));
+        pCommandList->dispatch(groupsV, fgW, 1u);
+    }
+}
+
 void RhiIdTech8GiPass::DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                                    FrameTarget &target, uint32_t width, uint32_t height,
                                                    uint32_t fgStep, bool ssdoEnabled)
@@ -1020,30 +1033,10 @@ void RhiIdTech8GiPass::DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommand
         return;
     }
 
-    const uint32_t fgW = (width + fgStep - 1u) / fgStep;
-    const uint32_t fgH = (height + fgStep - 1u) / fgStep;
+    const uint32_t fgDims[2] = { (width + fgStep - 1u) / fgStep, (height + fgStep - 1u) / fgStep };
 
-    {
-        const uint32_t axisH = 0u;
-        nvrhi::ComputeState state;
-        state.pipeline = giDenoisePipeline;
-        state.addBindingSet(denoiseSetH[frameIndex]);
-        state.addBindingSet(target.uniformSet);
-        pCommandList->setComputeState(state);
-        pCommandList->setPushConstants(&axisH, sizeof(axisH));
-        pCommandList->dispatch((fgW + 63u) / 64u, fgH, 1u);
-    }
-
-    {
-        const uint32_t axisV = 1u;
-        nvrhi::ComputeState state;
-        state.pipeline = giDenoisePipeline;
-        state.addBindingSet(denoiseSetV[frameIndex]);
-        state.addBindingSet(target.uniformSet);
-        pCommandList->setComputeState(state);
-        pCommandList->setPushConstants(&axisV, sizeof(axisV));
-        pCommandList->dispatch((fgH + 63u) / 64u, fgW, 1u);
-    }
+    DispatchSeparableDenoisePair(pCommandList, frameIndex, target, denoiseSetH[frameIndex].Get(), fgDims, 1u);
+    DispatchSeparableDenoisePair(pCommandList, frameIndex, target, denoiseSetH2[frameIndex].Get(), fgDims, 3u);
 
     nvrhi::BindingSetHandle lightSet = directPass->GetLightSet(frameIndex);
     if (lightSet == nullptr)
@@ -1190,19 +1183,14 @@ void RhiIdTech8GiPass::RefreshComposeSets(uint32_t frameIndex, bool finalGatherE
     cache.ssdo = pSsdo;
 }
 
-void RhiIdTech8GiPass::Render(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs)
+bool RhiIdTech8GiPass::ValidateRenderInputs(uint32_t frameIndex, const RenderInputs &inputs)
 {
-    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
-    {
-        return;
-    }
-
     if (!inputs.finalGatherEnabled && !inputs.ssdoEnabled)
     {
         prevFinalGatherEnabled = false;
         prevSsdoEnabled = false;
         RefreshComposeSets(frameIndex, false, false);
-        return;
+        return false;
     }
 
     if (inputs.width == 0 || inputs.height == 0 || inputs.topLevel == nullptr ||
@@ -1210,19 +1198,34 @@ void RhiIdTech8GiPass::Render(nvrhi::ICommandList *pCommandList, uint32_t frameI
         !ValidateVertexBuffers(inputs.vertexData))
     {
         RefreshComposeSets(frameIndex, false, false);
-        return;
+        return false;
     }
+    return true;
+}
 
-    if (inputs.finalGatherEnabled && !prevFinalGatherEnabled)
+void RhiIdTech8GiPass::UpdateEnableTransitions(bool finalGatherEnabled, bool ssdoEnabled)
+{
+    if (finalGatherEnabled && !prevFinalGatherEnabled)
     {
         fgHistoryResetPending = true;
         fgTexturesClearPending = fgTexturesClearPending || hasFgTargets;
     }
-    if (inputs.ssdoEnabled && !prevSsdoEnabled)
+    if (ssdoEnabled && !prevSsdoEnabled)
     {
         ssdoHistoryResetPending = true;
         ssdoTexturesClearPending = ssdoTexturesClearPending || hasSsdoTargets;
     }
+}
+
+void RhiIdTech8GiPass::Render(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs)
+{
+    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
+        !ValidateRenderInputs(frameIndex, inputs))
+    {
+        return;
+    }
+
+    UpdateEnableTransitions(inputs.finalGatherEnabled, inputs.ssdoEnabled);
 
     const uint32_t fgStep = (inputs.finalGatherQuality != 0u) ? 4u : 2u;
     if (!EnsureRenderTargets(inputs.width, inputs.height, fgStep, inputs.finalGatherEnabled, inputs.ssdoEnabled))

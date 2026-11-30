@@ -184,15 +184,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             continue;
         }
 
-        const float3 tapNorm = decodeNormal(g_upNormal.Load(int3(tapCb, 0)).r);
-        const float nDot = saturate(dot(surfNorm, tapNorm));
-        if (nDot <= 0.35)
+        const float3 tapGeoNorm = decodeNormal(g_upNormalGeometry.Load(int3(tapCb, 0)).r);
+        const float geoDot = saturate(dot(surfGeoNorm, tapGeoNorm));
+        if (geoDot <= 0.45)
         {
             continue;
         }
 
         const float wPlane = exp(-square(tapPlaneErr / max(planeTol * 0.5, 1e-3)));
-        const float wNorm = pow(nDot, 16.0);
+        const float wNorm = pow(geoDot, 8.0);
         const float wSpatial = exp(-0.5 * dot(rotOff, rotOff));
         const float wDiff = wPlane * wNorm * wSpatial;
         if (wDiff <= 1e-5)
@@ -213,14 +213,20 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const float tapRough = g_upMetallicRoughness.Load(int3(tapCb, 0)).y;
         if (roughness < Q2_FG_SPEC_ROUGHNESS_CUTOFF && tapRough < Q2_FG_SPEC_ROUGHNESS_CUTOFF)
         {
-            const float4 tapSpec = g_upSpecular.Load(int3(tapFg, 0));
-            const float wRough = exp(-square((tapRough - roughness) / max(0.08, 0.25 * roughness)));
-            const float wSpec = wDiff * wRough;
-            sumSpec += tapSpec.rgb * wSpec;
-            sumSpecHit += tapSpec.w * wSpec;
-            sumSpecW += wSpec;
-            specMin = min(specMin, tapSpec.rgb);
-            specMax = max(specMax, tapSpec.rgb);
+            const float3 tapNorm = decodeNormal(g_upNormal.Load(int3(tapCb, 0)).r);
+            const float nDot = saturate(dot(surfNorm, tapNorm));
+            if (nDot > 0.20)
+            {
+                const float4 tapSpec = g_upSpecular.Load(int3(tapFg, 0));
+                const float wSpecNorm = pow(nDot, lerp(24.0, 4.0, saturate(roughness * 1.5)));
+                const float wRough = exp(-square((tapRough - roughness) / max(0.08, 0.25 * roughness)));
+                const float wSpec = wPlane * wSpecNorm * wSpatial * wRough;
+                sumSpec += tapSpec.rgb * wSpec;
+                sumSpecHit += tapSpec.w * wSpec;
+                sumSpecW += wSpec;
+                specMin = min(specMin, tapSpec.rgb);
+                specMax = max(specMax, tapSpec.rgb);
+            }
         }
     }
 
@@ -314,13 +320,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         {
             histDiff /= wAcc;
             histLenAcc /= wAcc;
-            if (hasTapBounds)
-            {
-                const float3 margin = max((diffMax - diffMin) * 0.75, (float3)0.05);
-                histDiff = clamp(histDiff, max(diffMin - margin, (float3)0.0), diffMax + margin);
-            }
-            outDiffHistLen = min(histLenAcc + 1.0, 32.0);
-            const float alphaDiff = max(1.0 / outDiffHistLen, 0.03125);
+            outDiffHistLen = min(histLenAcc + 1.0, 24.0);
+            const float alphaDiff = max(1.0 / outDiffHistLen, 1.0 / 24.0);
             outDiff = lerp(histDiff, currDiff, alphaDiff);
         }
     }
@@ -399,7 +400,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             if (sumSpecW > 1e-4)
             {
                 const float3 specMargin = max((specMax - specMin) * 0.85, (float3)0.05);
-                histSpec = clamp(histSpec, max(specMin - specMargin, (float3)0.0), specMax + specMargin);
+                const float3 clampedSpec = clamp(histSpec, max(specMin - specMargin, (float3)0.0), specMax + specMargin);
+                histSpec = lerp(clampedSpec, histSpec, smoothstep(0.15, 0.45, roughness));
             }
             const float resScale = 1080.0 / max(float(height), 1.0);
             const float motionPx = length(motion.xy * float2(float(width), float(height))) * resScale * (1.0 - 0.90 * specVirtWeight);

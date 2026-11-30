@@ -485,6 +485,20 @@ private:
                              Target &target,
                              const ComposeDispatchDims &dims,
                              nvrhi::IBindingSet *pGiComposeSet);
+    bool CreateFallbackGiComposeLayout();
+    bool CreateFallbackGiComposeSet();
+    bool WrapTonemappingBuffers(const Tonemapping *pTonemapping);
+    nvrhi::IBindingLayout *GetActiveGiComposeLayout() const;
+    nvrhi::IBindingSet *GetGiComposeSetForFrame(uint32_t frameIndex) const;
+    void CaptureGiScreenRadianceIfActive(nvrhi::ICommandList *pCommandList,
+                                         const Target &target,
+                                         uint32_t width,
+                                         uint32_t height);
+    void RecordExposurePasses(nvrhi::ICommandList *pCommandList,
+                              uint32_t frameIndex,
+                              const Target &target,
+                              uint32_t groupsX,
+                              uint32_t groupsY);
 
     void RecordDispatch(nvrhi::ICommandList *pCommandList,
                         nvrhi::IComputePipeline *pPipeline,

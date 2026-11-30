@@ -2659,6 +2659,56 @@ void RhiRtDirectPass::DispatchLightVolume(nvrhi::ICommandList *pCommandList,
     BarrierLightVolumeOutputs(pCommandList);
 }
 
+struct ClusterStatsResetLayout
+{
+    VkDeviceSize slotSize = 0;
+    VkDeviceSize clusterSize = 0;
+    uint32_t clusterTarget = 0;
+};
+
+static void RecordClusterStatsResets(VkCommandBuffer nativeCmdBuffer,
+                                     VkBuffer statsBuffer,
+                                     const ClusterStatsResetLayout &layout,
+                                     const uint32_t readSlots[2],
+                                     const uint32_t *pStatsResets,
+                                     uint32_t statsResetCount)
+{
+    std::vector<uint32_t> resets(pStatsResets, pStatsResets + statsResetCount);
+    std::sort(resets.begin(), resets.end());
+    resets.erase(std::unique(resets.begin(), resets.end()), resets.end());
+
+    const VkDeviceSize slotBytes = VkDeviceSize(sizeof(uint32_t) * 2 * Q2_LIGHT_LIST_STATS_SIDES);
+
+    size_t i = 0;
+    while (i < resets.size())
+    {
+        const uint32_t first = resets[i];
+        const uint32_t cluster = first / uint32_t(Q2_LIGHT_LIST_MAX_PER_CELL);
+        const uint32_t slotInCluster = first % uint32_t(Q2_LIGHT_LIST_MAX_PER_CELL);
+
+        size_t j = i + 1;
+        while (j < resets.size() && resets[j] == resets[j - 1] + 1 &&
+               resets[j] / uint32_t(Q2_LIGHT_LIST_MAX_PER_CELL) == cluster)
+        {
+            j++;
+        }
+
+        if (cluster < layout.clusterTarget)
+        {
+            const VkDeviceSize byteOffset = VkDeviceSize(cluster) * layout.clusterSize +
+                                            VkDeviceSize(slotInCluster) * slotBytes;
+            const VkDeviceSize byteSize = VkDeviceSize(j - i) * slotBytes;
+
+            for (uint32_t r = 0; r < 2; r++)
+            {
+                vkCmdFillBuffer(nativeCmdBuffer, statsBuffer, layout.slotSize * readSlots[r] + byteOffset, byteSize, 0);
+            }
+        }
+
+        i = j;
+    }
+}
+
 void RhiRtDirectPass::RecordLightStatsFill(nvrhi::ICommandList *pCommandList, const Target &target,
                                            VkBuffer statsBuffer, uint32_t frameIndex, uint32_t frameId,
                                            uint32_t lightStatsMode)
@@ -2762,42 +2812,9 @@ void RhiRtDirectPass::RecordLightStatsFill(nvrhi::ICommandList *pCommandList, co
 
         if (statsResetCount > 0 && pStatsResets != nullptr)
         {
-            std::vector<uint32_t> resets(pStatsResets, pStatsResets + statsResetCount);
-            std::sort(resets.begin(), resets.end());
-            resets.erase(std::unique(resets.begin(), resets.end()), resets.end());
-
-            const VkDeviceSize slotBytes = VkDeviceSize(sizeof(uint32_t) * 2 * Q2_LIGHT_LIST_STATS_SIDES);
-
-            size_t i = 0;
-
-            while (i < resets.size())
-            {
-                const uint32_t first = resets[i];
-                const uint32_t cluster = first / uint32_t(Q2_LIGHT_LIST_MAX_PER_CELL);
-                const uint32_t slotInCluster = first % uint32_t(Q2_LIGHT_LIST_MAX_PER_CELL);
-
-                size_t j = i + 1;
-
-                while (j < resets.size() && resets[j] == resets[j - 1] + 1 &&
-                       resets[j] / uint32_t(Q2_LIGHT_LIST_MAX_PER_CELL) == cluster)
-                {
-                    j++;
-                }
-
-                if (cluster < clusterTarget)
-                {
-                    const VkDeviceSize byteOffset = VkDeviceSize(cluster) * clusterSize +
-                                                    VkDeviceSize(slotInCluster) * slotBytes;
-                    const VkDeviceSize byteSize = VkDeviceSize(j - i) * slotBytes;
-
-                    for (uint32_t r = 0; r < 2; r++)
-                    {
-                        vkCmdFillBuffer(nativeCmdBuffer, statsBuffer, slotSize * readSlots[r] + byteOffset, byteSize, 0);
-                    }
-                }
-
-                i = j;
-            }
+            const ClusterStatsResetLayout resetLayout = { slotSize, clusterSize, clusterTarget };
+            RecordClusterStatsResets(
+                nativeCmdBuffer, statsBuffer, resetLayout, readSlots, pStatsResets, statsResetCount);
         }
     }
 

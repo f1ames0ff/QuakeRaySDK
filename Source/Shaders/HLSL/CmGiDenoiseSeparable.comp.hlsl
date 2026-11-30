@@ -46,11 +46,12 @@ struct GiDenoisePush
 #define GI_DENOISE_RADIUS 3
 #define GI_DENOISE_TILE (GI_DENOISE_GROUP_THREADS + 2 * GI_DENOISE_RADIUS)
 
-// Total LDS per group: 70 * (4 * 8B + 4B) = 2520 bytes (< 3 KiB).
+// Total LDS per group: 70 * (5 * 8B + 4B) = 3080 bytes (< 4 KiB).
 groupshared uint2 s_shY[GI_DENOISE_TILE];
 groupshared uint2 s_coCgHit[GI_DENOISE_TILE];
 groupshared uint2 s_spec[GI_DENOISE_TILE];
 groupshared uint2 s_normRough[GI_DENOISE_TILE];
+groupshared uint2 s_geoNorm[GI_DENOISE_TILE];
 groupshared float s_depth[GI_DENOISE_TILE];
 
 uint2 packHalf4(const float4 v)
@@ -82,18 +83,20 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
 
     const int step = q2FgGridStep(globalUniform.finalGatherParams.y);
     const int2 gridDim = q2FgGridDim(width, height, step);
-    const int axis = (g_giDenoisePush.passAxis != 0u) ? 1 : 0;
+    const int axis = (g_giDenoisePush.passAxis & 1u) != 0u ? 1 : 0;
+    const int stride = max(int(g_giDenoisePush.passAxis >> 1u), 1);
     const int tid = int(groupThreadID.x);
 
-    const int2 tileBase = (axis == 0)
-        ? int2(int(groupID.x) * GI_DENOISE_GROUP_THREADS - GI_DENOISE_RADIUS, int(groupID.y))
-        : int2(int(groupID.y), int(groupID.x) * GI_DENOISE_GROUP_THREADS - GI_DENOISE_RADIUS);
+    const uint blockIdx = groupID.x / uint(stride);
+    const uint lanePhase = groupID.x % uint(stride);
+    const int base1D = int(blockIdx * GI_DENOISE_GROUP_THREADS) * stride + int(lanePhase);
 
     for (int slot = tid; slot < GI_DENOISE_TILE; slot += GI_DENOISE_GROUP_THREADS)
     {
+        const int coord1D = base1D + (slot - GI_DENOISE_RADIUS) * stride;
         const int2 rawFg = (axis == 0)
-            ? int2(tileBase.x + slot, tileBase.y)
-            : int2(tileBase.x, tileBase.y + slot);
+            ? int2(coord1D, int(groupID.y))
+            : int2(int(groupID.y), coord1D);
         const int2 fg = clamp(rawFg, int2(0, 0), max(gridDim - int2(1, 1), int2(0, 0)));
         const bool inGrid = rawFg.x >= 0 && rawFg.y >= 0 && rawFg.x < gridDim.x && rawFg.y < gridDim.y;
 
@@ -104,6 +107,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         float4 coCg = g_inDiffuseCoCg.Load(int3(fg, 0));
         const float4 spec = g_inSpecular.Load(int3(fg, 0));
         const float3 normal = decodeNormal(g_inNormal.Load(int3(cbPix, 0)).r);
+        const float3 geoNorm = decodeNormal(g_inNormalGeometry.Load(int3(cbPix, 0)).r);
         const float rough = g_inMetallicRoughness.Load(int3(cbPix, 0)).y;
         const float depth = g_inViewDepth.Load(int3(cbPix, 0)).r;
 
@@ -116,15 +120,17 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         s_coCgHit[slot] = packHalf4(coCg);
         s_spec[slot] = packHalf4(spec);
         s_normRough[slot] = packHalf4(float4(normal, rough));
+        s_geoNorm[slot] = packHalf4(float4(geoNorm, 0.0));
         s_depth[slot] = depth;
     }
 
     GroupMemoryBarrierWithGroupSync();
 
+    const int out1D = base1D + tid * stride;
     const int2 fgCoord = (axis == 0)
-        ? int2(int(groupID.x) * GI_DENOISE_GROUP_THREADS + tid, int(groupID.y))
-        : int2(int(groupID.y), int(groupID.x) * GI_DENOISE_GROUP_THREADS + tid);
-    if (fgCoord.x >= gridDim.x || fgCoord.y >= gridDim.y)
+        ? int2(out1D, int(groupID.y))
+        : int2(int(groupID.y), out1D);
+    if (fgCoord.x < 0 || fgCoord.y < 0 || fgCoord.x >= gridDim.x || fgCoord.y >= gridDim.y)
     {
         return;
     }
@@ -135,6 +141,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const float4 cSpec = unpackHalf4(s_spec[cSlot]);
     const float4 cNormRough = unpackHalf4(s_normRough[cSlot]);
     const float3 cNorm = safeNormalize(cNormRough.xyz);
+    const float3 cGeoNorm = safeNormalize(unpackHalf4(s_geoNorm[cSlot]).xyz);
     const float cRough = cNormRough.w;
     const float cDepth = s_depth[cSlot];
 
@@ -148,14 +155,15 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
 
     const int2 cRegPix = q2FgSampleCoord(fgCoord, step, globalUniform.frameId, width, height);
     const int2 cCbPix = getCheckerboardPix(cRegPix);
-    const float3 cGeoNorm = decodeNormal(g_inNormalGeometry.Load(int3(cCbPix, 0)).r);
     const float3 cViewDir = safeNormalize(g_inViewDirection.Load(int3(cCbPix, 0)).xyz);
     const float grazing = smoothstep(0.45, 0.10, abs(dot(cGeoNorm, cViewDir)));
-    const float depthRelTol = max(abs(cDepth) * lerp(0.06, 0.28, grazing), 0.05);
+    const float depthRelTol = max(
+        abs(cDepth) * lerp((stride > 1) ? 0.08 : 0.06, (stride > 1) ? 0.32 : 0.28, grazing),
+        (stride > 1) ? 0.08 : 0.05);
 
     const float diffHitC = cCoCg.z;
     const float specHitC = cSpec.w;
-    const float sigmaDiff = lerp(1.1, 3.0, saturate(diffHitC / 2.5));
+    const float sigmaDiff = lerp(1.5, 3.0, saturate(diffHitC / 2.5));
     const float sigmaSpec = lerp(0.6, 2.8, saturate(cRough * 1.5)) *
                             lerp(0.65, 1.4, saturate(specHitC * 0.25));
 
@@ -187,40 +195,46 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
             continue;
         }
 
-        const float4 jNormRough = unpackHalf4(s_normRough[jSlot]);
-        const float3 jNorm = safeNormalize(jNormRough.xyz);
-        const float nDot = saturate(dot(cNorm, jNorm));
-        if (nDot <= 0.35)
+        const float3 jGeoNorm = safeNormalize(unpackHalf4(s_geoNorm[jSlot]).xyz);
+        const float geoDot = saturate(dot(cGeoNorm, jGeoNorm));
+        if (geoDot <= 0.45)
         {
             continue;
         }
 
-        const float wNorm = pow(nDot, 16.0);
+        const float wGeoNorm = pow(geoDot, 8.0);
         const float wDepth = exp(-square((jDepth - cDepth) / depthRelTol));
-        const float wBase = wNorm * wDepth;
-        if (wBase <= 1e-4)
+        const float wBaseDiffuse = wGeoNorm * wDepth;
+        if (wBaseDiffuse <= 1e-4)
         {
             continue;
         }
 
         const float fr = float(r);
-        const float wHitDiff = exp(-square((jCoCg.z - diffHitC) / max(min(jCoCg.z, diffHitC) * 0.5 + 0.5, 0.5)));
         const float wSpatDiff = exp(-0.5 * (fr * fr) / (sigmaDiff * sigmaDiff));
-        const float wDiff = wBase * wHitDiff * wSpatDiff;
+        const float wDiff = wBaseDiffuse * wSpatDiff;
 
         sumShY += unpackHalf4(s_shY[jSlot]) * wDiff;
         sumCoCg += jCoCg * wDiff;
         sumDiffW += wDiff;
 
+        const float4 jNormRough = unpackHalf4(s_normRough[jSlot]);
         if (filterSpec && jNormRough.w < Q2_FG_SPEC_ROUGHNESS_CUTOFF)
         {
-            const float4 jSpec = unpackHalf4(s_spec[jSlot]);
-            const float wRough = exp(-square((jNormRough.w - cRough) / max(0.08, 0.25 * cRough)));
-            const float wHitSpec = exp(-square((jSpec.w - specHitC) / max(min(jSpec.w, specHitC) * 0.5 + 0.5, 0.5)));
-            const float wSpatSpec = exp(-0.5 * (fr * fr) / (sigmaSpec * sigmaSpec));
-            const float wSpec = wBase * wRough * wHitSpec * wSpatSpec;
-            sumSpec += jSpec * wSpec;
-            sumSpecW += wSpec;
+            const float3 jNorm = safeNormalize(jNormRough.xyz);
+            const float nDot = saturate(dot(cNorm, jNorm));
+            if (nDot > 0.20)
+            {
+                const float4 jSpec = unpackHalf4(s_spec[jSlot]);
+                const float wSpecNorm = pow(nDot, lerp(32.0, 4.0, saturate(cRough * 1.5)));
+                const float wRough = exp(-square((jNormRough.w - cRough) / max(0.08, 0.25 * cRough)));
+                const float rawWHitSpec = exp(-square((jSpec.w - specHitC) / max(min(jSpec.w, specHitC) * 0.5 + 0.5, 0.5)));
+                const float wHitSpec = lerp(rawWHitSpec, 1.0, smoothstep(0.05, 0.20, cRough));
+                const float wSpatSpec = exp(-0.5 * (fr * fr) / (sigmaSpec * sigmaSpec));
+                const float wSpec = wSpecNorm * wDepth * wRough * wHitSpec * wSpatSpec;
+                sumSpec += jSpec * wSpec;
+                sumSpecW += wSpec;
+            }
         }
     }
 
