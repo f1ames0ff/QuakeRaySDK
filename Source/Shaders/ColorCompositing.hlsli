@@ -53,10 +53,56 @@ float3 colorHighlightShoulder(float3 color, float kneeStart, float kneeW, float 
     return color * (mappedPeak / max(peak, 1e-6));
 }
 
-float3 colorComposeBloom(float3 scene, float3 bloom, float bloomStrength, bool thresholdedBloom)
+float3 colorMapOpticalRadiance(float3 exposedColor, float midScale, float toe)
 {
-    const float3 glare = thresholdedBloom ? bloom : bloom - scene;
-    return scene + glare * bloomStrength;
+    if (any(isnan(exposedColor)) || any(isinf(exposedColor)))
+    {
+        return (float3)0.0;
+    }
+
+    const float3 clean = max(exposedColor, (float3)0.0);
+    const float peak = colorPeak(clean);
+    if (peak <= 1e-6)
+    {
+        return (float3)0.0;
+    }
+
+    const float safeMid = max(midScale, 1e-4);
+    const float safeToe = max(toe, 0.0);
+    const float mappedPeak = (peak * peak) / max(peak * peak + safeMid * peak + safeToe, 1e-6);
+    return clean * (mappedPeak / peak);
+}
+
+float3 colorComposeScreen(float3 baseColor, float3 opticalLayer)
+{
+    const float3 base = colorLimitPreserveHue(baseColor, 1.0);
+    const float3 layer = colorLimitPreserveHue(opticalLayer, 1.0);
+    return base + layer * ((float3)1.0 - base);
+}
+
+float3 colorComposeBloom(float3 displayBase, float3 exposedBloom, float bloomStrength)
+{
+    const float safeStrength = isfinite(bloomStrength) ? max(bloomStrength, 0.0) : 0.0;
+    if (safeStrength <= 0.0)
+    {
+        return colorLimitPreserveHue(displayBase, 1.0);
+    }
+
+    const float3 bloomMapped = colorMapOpticalRadiance(exposedBloom, 1.6, 0.45);
+    const float3 bloomLayer = colorLimitPreserveHue(bloomMapped * (safeStrength * 2.4), 1.0);
+    return colorComposeScreen(displayBase, bloomLayer);
+}
+
+float3 colorComposeLensFlare(float3 displayBase, float3 exposedFlare, float flareScale)
+{
+    const float safeScale = isfinite(flareScale) ? max(flareScale, 0.0) : 0.0;
+    if (safeScale <= 0.0)
+    {
+        return colorLimitPreserveHue(displayBase, 1.0);
+    }
+
+    const float3 flareLayer = colorMapOpticalRadiance(exposedFlare * safeScale, 1.15, 0.08);
+    return colorComposeScreen(displayBase, flareLayer);
 }
 
 float3 colorApplyTint(float3 color, float3 tint, float amount)

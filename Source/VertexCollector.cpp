@@ -83,70 +83,9 @@ namespace
         return r;
     }
 
-    uint32_t GetGeometryInstanceUploadFlags(
-        const QrGeometryUploadInfo &info, VertexCollectorFilterTypeFlags geomFlags )
+    uint32_t GetGeometryPassThroughFlags( const QrGeometryUploadInfo &info )
     {
         uint32_t flags = 0;
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT )
-        {
-            flags |= GEOM_INST_FLAG_GENERATE_NORMALS;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT )
-        {
-            flags |= GEOM_INST_FLAG_GENERATE_NORMALS;
-            flags |= GEOM_INST_FLAG_INVERTED_NORMALS;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT )
-        {
-            flags |= GEOM_INST_FLAG_EXACT_NORMALS;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_NO_MEDIA_CHANGE_ON_REFRACT_BIT )
-        {
-            flags |= GEOM_INST_FLAG_NO_MEDIA_CHANGE;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT )
-        {
-            flags |= GEOM_INST_FLAG_REFL_REFR_ALBEDO_MULT;
-        }
-        else if( info.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_ADD_BIT )
-        {
-            flags |= GEOM_INST_FLAG_REFL_REFR_ALBEDO_ADD;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_TURB_WARP_BIT )
-        {
-            flags |= GEOM_INST_FLAG_TURB_WARP;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_IGNORE_REFRACT_AFTER_REFRACT_BIT )
-        {
-            flags |= GEOM_INST_FLAG_IGNORE_REFRACT_AFTER;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_ALPHA_TRANSMISSION_BIT )
-        {
-            flags |= GEOM_INST_FLAG_ALPHA_TRANSMISSION;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_GLASS_CUTOUT_BIT )
-        {
-            flags |= GEOM_INST_FLAG_GLASS_CUTOUT;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT )
-        {
-            flags |= GEOM_INST_FLAG_EMISSION_RAY_ONLY;
-        }
-
-        if( geomFlags & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE )
-        {
-            flags |= GEOM_INST_FLAG_IS_MOVABLE;
-        }
 
         switch( info.passThroughType )
         {
@@ -186,6 +125,57 @@ namespace
 
             default: break;
         }
+
+        return flags;
+    }
+
+    uint32_t GetGeometryInstanceUploadFlags(
+        const QrGeometryUploadInfo &info, VertexCollectorFilterTypeFlags geomFlags )
+    {
+        struct UploadFlagMapping
+        {
+            uint32_t uploadBit;
+            uint32_t instFlags;
+        };
+        static constexpr UploadFlagMapping kFlagMap[] = {
+            { QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT, GEOM_INST_FLAG_GENERATE_NORMALS },
+            { QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT,
+              GEOM_INST_FLAG_GENERATE_NORMALS | GEOM_INST_FLAG_INVERTED_NORMALS },
+            { QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT, GEOM_INST_FLAG_EXACT_NORMALS },
+            { QR_GEOMETRY_UPLOAD_NO_MEDIA_CHANGE_ON_REFRACT_BIT, GEOM_INST_FLAG_NO_MEDIA_CHANGE },
+            { QR_GEOMETRY_UPLOAD_TURB_WARP_BIT, GEOM_INST_FLAG_TURB_WARP },
+            { QR_GEOMETRY_UPLOAD_IGNORE_REFRACT_AFTER_REFRACT_BIT, GEOM_INST_FLAG_IGNORE_REFRACT_AFTER },
+            { QR_GEOMETRY_UPLOAD_ALPHA_TRANSMISSION_BIT, GEOM_INST_FLAG_ALPHA_TRANSMISSION },
+            { QR_GEOMETRY_UPLOAD_GLASS_CUTOUT_BIT, GEOM_INST_FLAG_GLASS_CUTOUT },
+            { QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT, GEOM_INST_FLAG_EMISSION_RAY_ONLY },
+            { QR_GEOMETRY_UPLOAD_VERTEX_EMISSION_BIT, GEOM_INST_FLAG_VERTEX_EMISSION },
+        };
+
+        uint32_t flags = 0;
+
+        for( const UploadFlagMapping &entry : kFlagMap )
+        {
+            if( info.flags & entry.uploadBit )
+            {
+                flags |= entry.instFlags;
+            }
+        }
+
+        if( info.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT )
+        {
+            flags |= GEOM_INST_FLAG_REFL_REFR_ALBEDO_MULT;
+        }
+        else if( info.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_ADD_BIT )
+        {
+            flags |= GEOM_INST_FLAG_REFL_REFR_ALBEDO_ADD;
+        }
+
+        if( geomFlags & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE )
+        {
+            flags |= GEOM_INST_FLAG_IS_MOVABLE;
+        }
+
+        flags |= GetGeometryPassThroughFlags( info );
 
         return flags;
     }

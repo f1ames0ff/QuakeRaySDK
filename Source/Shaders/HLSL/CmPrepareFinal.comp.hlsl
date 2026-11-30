@@ -36,11 +36,13 @@ struct PostEffectsControl_BT
     float4 opticalControl;
     float4 gameplayFeedback;
     float4 suitControl;
+    float4 opticalCaControl;
 };
 
 [[vk::push_constant]] ConstantBuffer<PostEffectsControl_BT> postEffectsControl;
 
 [[vk::binding(500, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> bloomResultTexture;
+[[vk::binding(501, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> lensFlareResultTexture;
 [[vk::binding(502, DESC_SET_FRAMEBUFFERS)]] SamplerState opticalResultSampler;
 
 
@@ -68,27 +70,30 @@ struct LpmParams_BT
 
 float3 uncharted2TonemapOp(const float3 x)
 {
-    float A = 0.15;
-    float B = 0.50;
-    float C = 0.10;
-    float D = 0.20;
-    float E = 0.02;
-    float F = 0.30;
+    const float A = 0.15;
+    const float B = 0.50;
+    const float C = 0.10;
+    const float D = 0.20;
+    const float E = 0.02;
+    const float F = 0.30;
 
-    return ((x*(A*x+C*B)+D*E)/(x*(A*x+B)+D*F))-E/F;
+    const float3 num = x * (A * x + C * B) + D * E;
+    const float3 denom = max(x * (A * x + B) + D * F, (float3)1e-5);
+    return (num / denom) - (E / F);
 }
 
 float3 uncharted2Tonemap(const float3 color, float whitePoint)
 {
-    return uncharted2TonemapOp(2.0 * color) / uncharted2TonemapOp((float3)whitePoint);
+    const float3 whiteDenom = max(uncharted2TonemapOp((float3)max(whitePoint, 1e-4)), (float3)1e-5);
+    return uncharted2TonemapOp(2.0 * max(color, (float3)0.0)) / whiteDenom;
 }
 
 
 float3 reinhard(const float3 c)
 {
     const float3 c1 = clamp(c, exp2(globalUniform.minLogLuminance), exp2(globalUniform.maxLogLuminance));
-    const float w2 = globalUniform.luminanceWhitePoint * globalUniform.luminanceWhitePoint;
-    return c * (1.0 + c1 / w2) / (1.0 + c1);
+    const float w2 = max(globalUniform.luminanceWhitePoint * globalUniform.luminanceWhitePoint, 1e-4);
+    return c * (1.0 + c1 / w2) / max(1.0 + c1, (float3)1e-5);
 }
 
 
@@ -118,9 +123,10 @@ float3 acesFilmic( const float3 color )
         -0.10208,  1.10813, -0.00605,
         -0.00327, -0.07276,  1.07602);
 
-    const float3 v = mul( acesIn, color / 0.6 );
+    const float3 clamped = min( max( color, (float3)0.0 ), (float3)1e12 );
+    const float3 v = mul( acesIn, clamped / 0.6 );
     const float3 a = v * ( v + 0.0245786 ) - 0.000090537;
-    const float3 b = v * ( 0.983729 * v + 0.4329510 ) + 0.238081;
+    const float3 b = max( v * ( 0.983729 * v + 0.4329510 ) + 0.238081, (float3)1e-5 );
 
     return saturate( mul( acesOut, a / b ) );
 }
@@ -160,9 +166,34 @@ float3 agxFilmic( const float3 color )
 }
 
 
-float3 finalizeColor( const float3 input_color, bool isSky )
+float computeExposureScale()
 {
-    const float lum = max( getLuminance( input_color ), exp2( min_log_luminance ) );
+    const float safeAdapted = isfinite( tonemapping[0].adaptedLuminance )
+        ? max( tonemapping[0].adaptedLuminance, 1e-4 )
+        : 1e-4;
+    const float safeBias = isfinite( tonemapping[0].tmExposureBias )
+        ? clamp( tonemapping[0].tmExposureBias, -16.0, 16.0 )
+        : 0.0;
+    return exp2( safeBias - 2.0 ) / safeAdapted;
+}
+
+bool isSkyPix( const int2 pix, const float virtualdepth )
+{
+    const float3 surfPos = framebufSurfacePosition_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).xyz;
+    const bool invalidSurf = !all( isfinite( surfPos ) ) ||
+                             max( abs( surfPos.x ), max( abs( surfPos.y ), abs( surfPos.z ) ) ) >=
+                             ( SURFACE_POSITION_INCORRECT - 1.0 );
+    const bool invalidDepth = !isfinite( virtualdepth ) || virtualdepth <= 0.0 ||
+                              virtualdepth >= globalUniform.rayLength * 1.5;
+    return invalidSurf || invalidDepth;
+}
+
+float3 finalizeColor( const float3 input_color, const bool isSky, const float exposure_scale )
+{
+    const float3 clean_input = ( any( isnan( input_color ) ) || any( isinf( input_color ) ) )
+        ? (float3)0.0
+        : max( input_color, (float3)0.0 );
+    const float lum = max( getLuminance( clean_input ), exp2( min_log_luminance ) );
 
     const float biased_log_luminance = log2( lum ) * log_luminance_scale + log_luminance_bias;
     const float histogram_bin = clamp( biased_log_luminance * HISTOGRAM_BINS, 0.0, (float)( HISTOGRAM_BINS - 1 ) );
@@ -171,16 +202,21 @@ float3 finalizeColor( const float3 input_color, bool isSky )
     const float right_weight_F = frac( histogram_bin );
     const float left_weight_F  = 1.0 - right_weight_F;
 
-    const float out_log_luminance = left_weight_F * tonemapping[0].curve[left_bin] +
-                                    right_weight_F * tonemapping[0].curve[right_bin];
-    const float out_luminance = exp2( out_log_luminance + tonemapping[0].tmExposureBias );
+    const float raw_out_log = left_weight_F * tonemapping[0].curve[left_bin] +
+                              right_weight_F * tonemapping[0].curve[right_bin];
+    const float safe_out_log = isfinite( raw_out_log ) ? clamp( raw_out_log, -32.0, 32.0 ) : 0.0;
+    const float safe_bias = isfinite( tonemapping[0].tmExposureBias )
+        ? clamp( tonemapping[0].tmExposureBias, -16.0, 16.0 )
+        : 0.0;
+    const float out_luminance = exp2( safe_out_log + safe_bias );
 
-    const float white_point          = tonemapping[0].tmWhitePoint;
-    const float white_point_squared  = white_point * white_point;
-    const float exposure_scale       = exp2( tonemapping[0].tmExposureBias - 2.0 ) / tonemapping[0].adaptedLuminance;
-    const float3 exposed_color       = input_color * exposure_scale;
+    const float white_point = isfinite( tonemapping[0].tmWhitePoint )
+        ? max( tonemapping[0].tmWhitePoint, 0.0 )
+        : 20.0;
+    const float white_point_squared = max( white_point * white_point, 1e-4 );
+    const float3 exposed_color      = min( clean_input * exposure_scale, (float3)1e12 );
 
-    float3 curve_color = input_color * out_luminance / lum;
+    float3 curve_color = clean_input * out_luminance / lum;
 
     curve_color = colorHighlightShoulder( curve_color, tonemapping[0].tmKneeStart,
                                           tonemapping[0].kneeW, tonemapping[0].kneeA, tonemapping[0].kneeB );
@@ -214,7 +250,7 @@ float3 finalizeColor( const float3 input_color, bool isSky )
 
     if( tonemap_type != 0u && tonemapping[0].chromaPreservation > 0.0 )
     {
-        const float3 input_positive = max( input_color, (float3)0.0 );
+        const float3 input_positive = clean_input;
         const float input_peak = colorPeak( input_positive );
         const float mapped_peak = colorPeak( max( mapped_color, (float3)0.0 ) );
         if( input_peak > 1e-6 && mapped_peak > 0.0 )
@@ -226,16 +262,19 @@ float3 finalizeColor( const float3 input_color, bool isSky )
     }
 
     const float exposed_peak = colorPeak( exposed_color );
-    const float highlight_amount = !isSky && ( tonemap_type == 1u || tonemap_type == 2u ) ?
-        smoothstep( white_point, white_point * 2.0, exposed_peak ) *
-        saturate( tonemapping[0].highlightDesaturation ) : 0.0;
+    const float highlight_ramp = ( white_point > 1e-4 )
+        ? smoothstep( white_point, white_point * 2.0, exposed_peak )
+        : 0.0;
+    const float highlight_amount = !isSky && ( tonemap_type == 1u || tonemap_type == 2u )
+        ? highlight_ramp * saturate( tonemapping[0].highlightDesaturation )
+        : 0.0;
     mapped_color = colorDesaturateHighlights( mapped_color, highlight_amount );
 
     return colorLimitPreserveHue( mapped_color, 1.0 );
 }
 
 
-float3 applyVolumetrics( const int2 pix, const float3 color )
+float3 applyVolumetrics( const int2 pix, const float3 color, const float invExposure )
 {
     if( globalUniform.volumeEnableType == VOLUME_ENABLE_NONE )
     {
@@ -253,12 +292,13 @@ float3 applyVolumetrics( const int2 pix, const float3 color )
     const float2 inUV         = getPixelUVWithJitter( pix );
     const float3 cameraRayDir = getRayDir( inUV );
 
-    float virtualdepth = framebufDepthWorld_Sampled.Load(int3( getCheckerboardPix( pix ), 0 )).r;
-    bool  isSky        = virtualdepth > globalUniform.rayLength;
+    const float virtualdepth = framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r;
+    const bool  isSky        = isSkyPix( pix, virtualdepth );
 
     if( globalUniform.volumeEnableType == VOLUME_ENABLE_VOLUMETRIC )
     {
-        float3 position = globalUniform.cameraPosition.xyz + cameraRayDir * virtualdepth;
+        const float safeDepth = isSky ? globalUniform.rayLength : max( virtualdepth, 0.0 );
+        const float3 position = globalUniform.cameraPosition.xyz + cameraRayDir * safeDepth;
 
 #ifdef DEBUG_VOLUME_ILLUMINATION
         float3 sp = volume_toSamplePosition_T(
@@ -268,16 +308,21 @@ float3 applyVolumetrics( const int2 pix, const float3 color )
 #endif
 
         float4 v = volume_sampleDithered( position, rnd, 2.0 );
-        return color * v.a + v.rgb;
+        if( any( isnan( v ) ) || any( isinf( v ) ) )
+        {
+            v = float4( 0.0, 0.0, 0.0, 1.0 );
+        }
+        return color * saturate( v.a ) + max( v.rgb, (float3)0.0 ) * invExposure;
     }
     else
     {
-        float density = globalUniform.volumeScattering * 0.001;
+        const float density = max( globalUniform.volumeScattering, 0.0 ) * 0.001;
 
         if( !isSky )
         {
-            float f = exp( -virtualdepth * density );
-            return lerp( globalUniform.volumeAmbient.rgb, color, f );
+            const float f = exp( -max( virtualdepth, 0.0 ) * density );
+            const float3 volumeAmbientHdr = max( globalUniform.volumeAmbient.rgb, (float3)0.0 ) * invExposure;
+            return lerp( volumeAmbientHdr, color, f );
         }
         else
         {
@@ -298,20 +343,20 @@ float getViewAxisFactor( const int2 pix )
 }
 
 
-float3 applyLevelFog( const int2 pix, const float3 color )
+float3 applyLevelFog( const int2 pix, const float3 color, const float invExposure )
 {
     const float density  = globalUniform.levelFogColorDensity.w;
-    const float skyBlend = globalUniform.levelFogSkyBlend.x;
+    const float skyBlend = saturate( globalUniform.levelFogSkyBlend.x );
 
-    if( density <= 0.0 )
+    if( !isfinite( density ) || density <= 0.0 )
     {
         return color;
     }
 
-    const float depth = framebufDepthWorld_Sampled.Load(int3( getCheckerboardPix( pix ), 0 )).r;
+    const float depth = framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r;
 
     float fog;
-    if( depth > globalUniform.rayLength )
+    if( isSkyPix( pix, depth ) )
     {
         fog = 1.0 - skyBlend;
     }
@@ -321,7 +366,8 @@ float3 applyLevelFog( const int2 pix, const float3 color )
         fog = exp( -d * d );
     }
 
-    return lerp( globalUniform.levelFogColorDensity.rgb, color, fog );
+    const float3 fogColorHdr = max( globalUniform.levelFogColorDensity.rgb, (float3)0.0 ) * invExposure;
+    return lerp( fogColorHdr, color, fog );
 }
 
 
@@ -331,50 +377,52 @@ float3 sampleScene( const int2 pix )
     {
         return framebufBloomInput_Sampled.Load( int3( pix, 0 ) ).rgb;
     }
-    const float displayHeight = globalUniform.upscaledRenderHeight > 0.0 ?
-        globalUniform.upscaledRenderHeight : globalUniform.renderHeight;
-    const float radiusScale = globalUniform.renderHeight / max( displayHeight, 1.0 );
     return nearDofFilter( framebufBloomInput_Sampled, framebufDepthWorld_Sampled,
                           framebufSurfacePosition_Sampled, pix, getViewAxisFactor( pix ),
                           postEffectsControl.suitControl.y, postEffectsControl.suitControl.z,
-                          postEffectsControl.suitControl.w * radiusScale );
+                          postEffectsControl.suitControl.w );
 }
 
-float3 sampleSceneUV( const float2 uv )
+float sampleWeaponDofRadius( const int2 pix )
 {
-    if( postEffectsControl.suitControl.y <= 0.0 )
+    if( postEffectsControl.suitControl.y <= 0.0 ||
+        !nearDofIsWeapon( framebufSurfacePosition_Sampled, pix, int( globalUniform.renderWidth ) ) )
     {
-        return framebufBloomInput_Sampled.SampleLevel( opticalResultSampler, uv, 0.0 ).rgb;
+        return 0.0;
     }
-    const int2 pix = clamp( int2( uv * float2( globalUniform.renderWidth, globalUniform.renderHeight ) ),
-                            int2( 0, 0 ), int2( globalUniform.renderWidth - 1, globalUniform.renderHeight - 1 ) );
-    if( !nearDofIsWeapon( framebufSurfacePosition_Sampled, pix, int( globalUniform.renderWidth ) ) )
-    {
-        return framebufBloomInput_Sampled.SampleLevel( opticalResultSampler, uv, 0.0 ).rgb;
-    }
-    return sampleScene( pix );
+    const float resScale = ( globalUniform.renderHeight >= 256.0 ) ? ( globalUniform.renderHeight / 1080.0 ) : 1.0;
+    const float depth = framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r;
+    return nearDofRadius( depth * getViewAxisFactor( pix ),
+                          postEffectsControl.suitControl.y,
+                          postEffectsControl.suitControl.z,
+                          postEffectsControl.suitControl.w * resScale );
 }
 
 float3 applyChromaticAberration( const int2 pix )
 {
+    const float3 centerScene = sampleScene( pix );
     const float damage     = postEffectsControl.gameplayFeedback.x;
     const float liquid     = postEffectsControl.gameplayFeedback.y;
     const float aberration = postEffectsControl.gameplayFeedback.z;
     const float suit       = postEffectsControl.suitControl.x;
+    const float opticalCa  = max( postEffectsControl.opticalCaControl.x, 0.0 );
 
-    if( damage <= 0.0 && liquid <= 0.0 && suit <= 0.0 )
+    if( damage <= 0.0 && liquid <= 0.0 && suit <= 0.0 && opticalCa <= 0.0 )
     {
-        return sampleScene( pix );
+        return centerScene;
     }
 
-    const float2 uv = ( float2( pix ) + 0.5 ) /
-                      float2( globalUniform.renderWidth, globalUniform.renderHeight );
+    const float2 invRenderSize = 1.0 / max( float2( globalUniform.renderWidth, globalUniform.renderHeight ), (float2)1.0 );
+    const float2 uv = ( float2( pix ) + 0.5 ) * invRenderSize;
+    const float aspect = float( globalUniform.renderWidth ) / max( float( globalUniform.renderHeight ), 1.0 );
+    const float2 centered = float2( ( uv.x - 0.5 ) * aspect, uv.y - 0.5 ) * 2.0;
+    const float2 radialNorm = centered / max( aspect, 1.0 );
+    const float r2 = dot( radialNorm, radialNorm );
 
     const float2 outside = saturate( ( abs( uv - 0.5 ) - 0.15 ) / 0.35 );
     const float edgeMask = smoothstep( 0.0, 1.0, length( outside ) );
-
-    const float damageDistance = length( ( uv - 0.5 ) * 2.0 );
-    const float damageMask = smoothstep( 0.8, 1.0, damageDistance );
+    const float damageRadius = length( centered ) / max( length( float2( aspect, 1.0 ) ), 1e-4 );
+    const float damageMask = smoothstep( 0.55, 0.95, damageRadius );
 
     float displayHeight = globalUniform.upscaledRenderHeight;
     if( displayHeight <= 0.0 )
@@ -383,42 +431,44 @@ float3 applyChromaticAberration( const int2 pix )
     }
 
     const float heightScale = displayHeight / 1080.0;
-    const float damageAmount = 270.0 * damage * damageMask;
-    const float liquidAmount = ( 180.0 * liquid + 4.0 * suit ) * edgeMask;
-    const float splitPixels = min( ( damageAmount + liquidAmount ) * ( aberration / 0.3 ), 200.0 ) * heightScale;
+    const float damageAmount = 24.0 * damage * damageMask;
+    const float liquidAmount = ( 18.0 * liquid + 4.0 * suit ) * edgeMask;
+    const float gameplaySplit = ( damageAmount + liquidAmount ) * ( max( aberration, 0.0 ) / 0.3 );
 
-    float3 color;
-    if( splitPixels <= 1e-3 )
+    const float opticalSplit = 14.0 * opticalCa * r2;
+    const float splitPixels = min( gameplaySplit + opticalSplit, 24.0 ) * heightScale;
+
+    float3 color = centerScene;
+    if( splitPixels > 1e-3 )
     {
-        color = sampleScene( pix );
-    }
-    else
-    {
-        const float aspect = globalUniform.renderWidth / globalUniform.renderHeight;
-        const float2 centered = float2( ( uv.x - 0.5 ) * aspect, uv.y - 0.5 );
-        const float2 direction = normalize( centered + float2( 1e-5, 1e-5 ) );
-        const float2 offset = direction * ( splitPixels / displayHeight );
+        const float dirLenSq = dot( centered, centered );
+        const float2 dirScreen = dirLenSq > 1e-8 ? centered * rsqrt( dirLenSq ) : (float2)0.0;
+        const float2 offset = float2( dirScreen.x / max( aspect, 1e-4 ), dirScreen.y ) *
+                              ( splitPixels / max( displayHeight, 1.0 ) );
+        const float2 halfTexel = min( 0.5 * invRenderSize, (float2)0.5 );
 
         const int tapCount = 7;
-
-        color = (float3)0.0;
+        float3 accum = (float3)0.0;
         float3 weight = (float3)0.0;
 
         for( int i = 0; i < tapCount; i++ )
         {
             const float t = ( i + 0.5 ) / (float)tapCount;
             const float3 w = float3( t, 1.0 - abs( 2.0 * t - 1.0 ), 1.0 - t );
-            const float2 sampleUV = clamp( uv + offset * ( t - 0.5 ), (float2)0.0, (float2)1.0 );
+            const float2 sampleUV = clamp( uv + offset * ( t - 0.5 ), halfTexel, (float2)1.0 - halfTexel );
 
-            color  += sampleSceneUV( sampleUV ) * w;
+            // Evaluate near-DOF at center tap once; read pre-tonemap HDR directly for off-center chromatic offsets.
+            const float3 tapColor = ( i == 3 )
+                ? centerScene
+                : framebufBloomInput_Sampled.SampleLevel( opticalResultSampler, sampleUV, 0.0 ).rgb;
+            accum  += max( tapColor, (float3)0.0 ) * w;
             weight += w;
         }
 
-        color /= weight;
+        const float3 caColor = accum / max( weight, (float3)1e-6 );
+        const float dofRadius = sampleWeaponDofRadius( pix );
+        color = lerp( caColor, centerScene, saturate( dofRadius * 0.5 ) );
     }
-
-    const float redness = saturate( damage * 2.0 ) * damageMask * 0.5;
-    color = colorApplyTint( color, float3( 1.0, 0.15, 0.10 ), redness );
 
     return color;
 }
@@ -464,38 +514,69 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
         return;
     }
 
-    const float3 scene = applyChromaticAberration( pix );
+    float3 scene = applyChromaticAberration( pix );
+    if( any( isnan( scene ) ) || any( isinf( scene ) ) )
+    {
+        scene = (float3)0.0;
+    }
+    scene = max( scene, (float3)0.0 );
     float3 hdr = scene;
+
+    const float2 inverseSize = 1.0 / max( float2( globalUniform.renderWidth, globalUniform.renderHeight ), (float2)1.0 );
+    const float2 screenUV = ( float2( pix ) + 0.5 ) * inverseSize;
+
+    // Apply local exposure to the base scene before volumetrics and fog so shadow lifting preserves depth attenuation.
+    if( postEffectsControl.gameplayFeedback.w > 0.0 )
+    {
+        const float correction = localExposureCorrection( framebufBloomInput_Sampled, opticalResultSampler,
+                                                          screenUV, inverseSize, tonemapping[0].adaptedLuminance );
+        const float localWeight = isfinite( postEffectsControl.gameplayFeedback.w )
+            ? max( postEffectsControl.gameplayFeedback.w, 0.0 )
+            : 0.0;
+        hdr *= exp2( correction * localWeight );
+    }
+
+    const float exposureScale = computeExposureScale();
+    const float invExposure = 1.0 / max( exposureScale, 1e-4 );
+    hdr = applyVolumetrics( pix, hdr, invExposure );
+#if SHIPPING_HACK
+    float3 acidFog = framebufAcidFog_Sampled.Load( int3( pix, 0 ) ).rgb;
+    if( any( isnan( acidFog ) ) || any( isinf( acidFog ) ) )
+    {
+        acidFog = (float3)0.0;
+    }
+    hdr += max( acidFog, (float3)0.0 ) * invExposure;
+#endif
+    hdr = applyLevelFog( pix, hdr, invExposure );
+
+    const float virtualdepth = framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r;
+    const bool isSky = isSkyPix( pix, virtualdepth );
+    float3 color = finalizeColor( hdr, isSky, exposureScale );
 
     if( postEffectsControl.opticalControl.z != 0.0 )
     {
-        const float2 opticalUV = (float2( pix ) + 0.5) /
-                                 float2( globalUniform.renderWidth, globalUniform.renderHeight );
-
-        const float3 bloom = bloomResultTexture.SampleLevel( opticalResultSampler, opticalUV, 0.0 ).rgb;
-        hdr = colorComposeBloom( scene, bloom, postEffectsControl.opticalControl.x,
-                                 postEffectsControl.opticalControl.w > 0.0 );
+        float3 bloom = bloomResultTexture.SampleLevel( opticalResultSampler, screenUV, 0.0 ).rgb;
+        if( any( isnan( bloom ) ) || any( isinf( bloom ) ) )
+        {
+            bloom = (float3)0.0;
+        }
+        bloom = max( bloom, (float3)0.0 );
+        const float3 bloomHdr = ( postEffectsControl.opticalControl.w > 0.0 )
+            ? bloom
+            : max( bloom - scene, (float3)0.0 );
+        color = colorComposeBloom( color, bloomHdr * exposureScale, postEffectsControl.opticalControl.x );
     }
 
-    if (postEffectsControl.gameplayFeedback.w > 0.0)
+    if( postEffectsControl.opticalControl.y > 0.0 )
     {
-        const float2 inverseSize = 1.0 / float2(globalUniform.renderWidth, globalUniform.renderHeight);
-        const float2 uv = (float2(pix) + 0.5) * inverseSize;
-        const float correction = localExposureCorrection(framebufBloomInput_Sampled, opticalResultSampler,
-                                                           uv, inverseSize, tonemapping[0].adaptedLuminance);
-        hdr *= exp2(correction * postEffectsControl.gameplayFeedback.w);
+        float3 lensFlare = lensFlareResultTexture.SampleLevel( opticalResultSampler, screenUV, 0.0 ).rgb;
+        if( any( isnan( lensFlare ) ) || any( isinf( lensFlare ) ) )
+        {
+            lensFlare = (float3)0.0;
+        }
+        color = colorComposeLensFlare( color, max( lensFlare, (float3)0.0 ) * exposureScale,
+                                       postEffectsControl.opticalControl.y );
     }
-
-    const float virtualdepth = framebufDepthWorld_Sampled.Load(int3( getCheckerboardPix( pix ), 0 )).r;
-    const bool isSky = virtualdepth > globalUniform.rayLength;
-    float3 color = finalizeColor( hdr, isSky );
-
-    color = applyVolumetrics( pix, color );
-#if SHIPPING_HACK
-    color += framebufAcidFog_Sampled.Load(int3( pix, 0 )).rgb;
-#endif
-
-    color = applyLevelFog( pix, color );
 
 
     if( globalUniform.debugShowFlags != 0 )
