@@ -1125,6 +1125,42 @@ void RhiRasterOverlayPass::SetParticleTimer(nvrhi::ITimerQuery *pParticleTimerQu
     particleTimerQuery = pParticleTimerQuery;
 }
 
+void RhiRasterOverlayPass::SetCustomOverlayCallback(CustomOverlayCallback callback)
+{
+    customOverlayCallback = std::move(callback);
+}
+
+void RhiRasterOverlayPass::InvokeCustomOverlay(nvrhi::ICommandList *pCommandList,
+                                               const Target &target,
+                                               uint32_t width,
+                                               uint32_t height,
+                                               const float *defaultViewProj) const
+{
+    if (!customOverlayCallback || target.framebuffer == nullptr)
+    {
+        return;
+    }
+
+    CustomOverlayDrawContext ctx{};
+    ctx.pCommandList = pCommandList;
+    ctx.pFramebuffer = target.framebuffer;
+    ctx.pDepthTexture = target.depthTexture;
+    ctx.pDepthWorldTexture = target.smokeDepthWorldTexture;
+    ctx.pPreFinalTexture = target.preFinalTexture;
+    ctx.pPingLfShTexture = target.smokePingLfShTexture;
+    ctx.pPingLfCocgTexture = target.smokePingLfCocgTexture;
+    ctx.pPongHfTexture = target.directPongHfTexture;
+    ctx.pTonemappingBuffer = target.tonemappingBuffer;
+    ctx.pDefaultViewProj = defaultViewProj;
+    ctx.width = width;
+    ctx.height = height;
+    ctx.color0Format = target.finalTexture != nullptr ? target.finalTexture->getDesc().format
+                                                      : pipelineColor0Format;
+    ctx.color1Format = target.screenEmissionTexture != nullptr ? target.screenEmissionTexture->getDesc().format
+                                                               : pipelineColor1Format;
+    customOverlayCallback(ctx);
+}
+
 bool RhiRasterOverlayPass::ValidateRenderInputs(uint32_t frameIndex, const float *pView,
                                                 const float *pProj, const float jitter[2],
                                                 nvrhi::IBuffer *pUniformBuffer)
@@ -1225,14 +1261,11 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
         (pDraws != nullptr && drawCount > 0) ||
         (pSmokeDraws != nullptr && smokeDrawCount > 0) ||
         (pParticleDraws != nullptr && particleDrawCount > 0) ||
-        (pParticlePointDraws != nullptr && particlePointDrawCount > 0);
+        (pParticlePointDraws != nullptr && particlePointDrawCount > 0) ||
+        static_cast<bool>(customOverlayCallback);
     if (!hasAnyRequestedDraws)
     {
-        if (particleTimerQuery != nullptr)
-        {
-            pCommandList->beginTimerQuery(particleTimerQuery);
-            pCommandList->endTimerQuery(particleTimerQuery);
-        }
+        RecordEmptyOverlayTimer(pCommandList);
         return;
     }
 
@@ -1288,7 +1321,9 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
         LogMessage(print, "Warning: RHI: the raster overlay particle point draws are not drawable (a shader, the light layout/set or the TLAS is missing), the particle point draws are skipped");
     }
 
-    if (worldDrawable || smokeDrawable || particleDrawable || particlePointDrawable)
+    const bool customDrawable = static_cast<bool>(customOverlayCallback);
+
+    if (worldDrawable || smokeDrawable || particleDrawable || particlePointDrawable || customDrawable)
     {
         RecordDepthCopy(pCommandList, target, width, height);
 
@@ -1318,28 +1353,20 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
                              pDraws, drawCount, applyVertexColorGamma, smokeDrawable, particleDrawable);
         }
 
-        if (particleTimerQuery != nullptr)
-        {
-            pCommandList->beginTimerQuery(particleTimerQuery);
-        }
-
-        if (particleDrawable)
-        {
-            RecordParticleDraws(pCommandList, target, width, height, defaultViewProj,
-                                pParticleDraws, particleDrawCount, pSmokeLightSet, pRayStatsSet);
-        }
-
-        if (particlePointDrawable)
-        {
-            RecordParticlePointDraws(pCommandList, target, width, height, defaultViewProj,
-                                     pParticlePointDraws, particlePointDrawCount, pSmokeLightSet,
-                                     pRayStatsSet);
-        }
-
-        if (particleTimerQuery != nullptr)
-        {
-            pCommandList->endTimerQuery(particleTimerQuery);
-        }
+        ParticleOverlayParams overlayParams;
+        overlayParams.width = width;
+        overlayParams.height = height;
+        overlayParams.defaultViewProj = defaultViewProj;
+        overlayParams.particleDrawable = particleDrawable;
+        overlayParams.particlePointDrawable = particlePointDrawable;
+        overlayParams.customDrawable = customDrawable;
+        overlayParams.pParticleDraws = pParticleDraws;
+        overlayParams.particleDrawCount = particleDrawCount;
+        overlayParams.pParticlePointDraws = pParticlePointDraws;
+        overlayParams.particlePointDrawCount = particlePointDrawCount;
+        overlayParams.pSmokeLightSet = pSmokeLightSet;
+        overlayParams.pRayStatsSet = pRayStatsSet;
+        RecordParticleAndCustomOverlays(pCommandList, target, overlayParams);
 
         if (smokeDrawable)
         {
@@ -1357,26 +1384,55 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
         pCommandList->setTextureState(target.storageTexture, nvrhi::AllSubresources,
                                       nvrhi::ResourceStates::UnorderedAccess);
 
-        if (target.smokeDepthWorldTexture != nullptr)
-        {
-            pCommandList->setTextureState(target.smokeDepthWorldTexture, nvrhi::AllSubresources,
-                                          nvrhi::ResourceStates::UnorderedAccess);
-        }
-        if (target.smokePingLfShTexture != nullptr)
-        {
-            pCommandList->setTextureState(target.smokePingLfShTexture, nvrhi::AllSubresources,
-                                          nvrhi::ResourceStates::UnorderedAccess);
-        }
-        if (target.smokePingLfCocgTexture != nullptr)
-        {
-            pCommandList->setTextureState(target.smokePingLfCocgTexture, nvrhi::AllSubresources,
-                                          nvrhi::ResourceStates::UnorderedAccess);
-        }
+        RestoreOptionalTextureStates(pCommandList, target);
     }
     else if (particleTimerQuery != nullptr)
     {
         pCommandList->beginTimerQuery(particleTimerQuery);
         pCommandList->endTimerQuery(particleTimerQuery);
+    }
+}
+
+void RhiRasterOverlayPass::PrepareOptionalStorageTarget(
+    nvrhi::ICommandList *pCommandList, const Framebuffers &framebuffers, uint32_t frameIndex,
+    uint32_t width, uint32_t height, const OptionalStorageSlot &slot)
+{
+    const std::tuple<VkImage, VkImageView, VkFormat> handles =
+        framebuffers.GetImageHandles(static_cast<FramebufferImageIndex>(slot.imageIndex), frameIndex);
+    const VkImage img = std::get<0>(handles);
+    const VkImageView view = std::get<1>(handles);
+    const VkFormat fmt = std::get<2>(handles);
+
+    if (img == VK_NULL_HANDLE || view == VK_NULL_HANDLE || fmt == VK_FORMAT_UNDEFINED)
+    {
+        if (slot.texture != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(slot.texture);
+        }
+        slot.texture = nullptr;
+        slot.image = VK_NULL_HANDLE;
+        return;
+    }
+
+    if (slot.image != img || slot.texture == nullptr)
+    {
+        if (slot.texture != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(slot.texture);
+        }
+        slot.texture = rhi::wrapEngineStorageImage(
+            device,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(img)),
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view)),
+            fmt, width, height,
+            std::string(slot.debugName) + " frame " + std::to_string(frameIndex));
+        slot.image = slot.texture != nullptr ? img : VK_NULL_HANDLE;
+    }
+
+    if (slot.texture != nullptr)
+    {
+        pCommandList->beginTrackingTextureState(slot.texture, nvrhi::AllSubresources,
+                                                nvrhi::ResourceStates::UnorderedAccess);
     }
 }
 
@@ -1518,6 +1574,17 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
         pCommandList->beginTrackingTextureState(target.glassMaskTexture, nvrhi::AllSubresources,
                                                 nvrhi::ResourceStates::ShaderResource);
     }
+
+    PrepareOptionalStorageTarget(
+        pCommandList, framebuffers, frameIndex, width, height,
+        OptionalStorageSlot{ static_cast<uint32_t>(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F),
+                             "RhiRasterOverlay Q2_ATROUS_PONG_HF",
+                             target.directPongHfImage, target.directPongHfTexture });
+    PrepareOptionalStorageTarget(
+        pCommandList, framebuffers, frameIndex, width, height,
+        OptionalStorageSlot{ static_cast<uint32_t>(FB_IMAGE_INDEX_PRE_FINAL),
+                             "RhiRasterOverlay PRE_FINAL",
+                             target.preFinalImage, target.preFinalTexture });
 
     // The smoke TLAS set: a valid one is part of the smoke half's drawability, a failure (or a null
     // TLAS) is not fatal to the world half.
@@ -2356,6 +2423,7 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
         }
     }
 
+    ReleaseOptionalStorageTargets(target);
     target.framebuffer = nullptr;
     target.depthCopyFramebuffer = nullptr;
     target.depthTexture = nullptr;
@@ -2387,6 +2455,45 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     target.width = 0;
     target.height = 0;
     target.valid = false;
+}
+
+void RhiRasterOverlayPass::RestoreOptionalTextureStates(nvrhi::ICommandList *pCommandList,
+                                                        const Target &target) const
+{
+    nvrhi::ITexture *const textures[] = {
+        target.smokeDepthWorldTexture.Get(),
+        target.smokePingLfShTexture.Get(),
+        target.smokePingLfCocgTexture.Get(),
+        target.directPongHfTexture.Get(),
+        target.preFinalTexture.Get(),
+    };
+    for (nvrhi::ITexture *tex : textures)
+    {
+        if (tex != nullptr)
+        {
+            pCommandList->setTextureState(tex, nvrhi::AllSubresources,
+                                          nvrhi::ResourceStates::UnorderedAccess);
+        }
+    }
+}
+
+void RhiRasterOverlayPass::ReleaseOptionalStorageTargets(Target &target) const
+{
+    if (frameContext != nullptr)
+    {
+        if (target.directPongHfTexture != nullptr)
+        {
+            frameContext->Retire(target.directPongHfTexture);
+        }
+        if (target.preFinalTexture != nullptr)
+        {
+            frameContext->Retire(target.preFinalTexture);
+        }
+    }
+    target.directPongHfTexture = nullptr;
+    target.preFinalTexture = nullptr;
+    target.directPongHfImage = VK_NULL_HANDLE;
+    target.preFinalImage = VK_NULL_HANDLE;
 }
 
 void RhiRasterOverlayPass::ReleasePipelineCache()
@@ -2912,4 +3019,46 @@ bool RhiRasterOverlayPass::LoadShader(const char *pFileName, nvrhi::ShaderType t
     }
 
     return true;
+}
+
+void RhiRasterOverlayPass::RecordEmptyOverlayTimer(nvrhi::ICommandList *pCommandList) const
+{
+    if (particleTimerQuery != nullptr)
+    {
+        pCommandList->beginTimerQuery(particleTimerQuery);
+        pCommandList->endTimerQuery(particleTimerQuery);
+    }
+}
+
+void RhiRasterOverlayPass::RecordParticleAndCustomOverlays(nvrhi::ICommandList *pCommandList, const Target &target,
+                                                           const ParticleOverlayParams &params)
+{
+    if (particleTimerQuery != nullptr)
+    {
+        pCommandList->beginTimerQuery(particleTimerQuery);
+    }
+
+    if (params.particleDrawable)
+    {
+        RecordParticleDraws(pCommandList, target, params.width, params.height, params.defaultViewProj,
+                            params.pParticleDraws, params.particleDrawCount, params.pSmokeLightSet,
+                            params.pRayStatsSet);
+    }
+
+    if (params.particlePointDrawable)
+    {
+        RecordParticlePointDraws(pCommandList, target, params.width, params.height, params.defaultViewProj,
+                                 params.pParticlePointDraws, params.particlePointDrawCount,
+                                 params.pSmokeLightSet, params.pRayStatsSet);
+    }
+
+    if (params.customDrawable)
+    {
+        InvokeCustomOverlay(pCommandList, target, params.width, params.height, params.defaultViewProj);
+    }
+
+    if (particleTimerQuery != nullptr)
+    {
+        pCommandList->endTimerQuery(particleTimerQuery);
+    }
 }
