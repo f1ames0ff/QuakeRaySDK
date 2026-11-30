@@ -243,6 +243,18 @@ QrGeometryUploadInfo SpatialFrame::Geometry(const QrGeometryUploadInfo &value) c
         result.subsurfaceRadius = Length(value.subsurfaceRadius);
     }
 
+    if ((value.flags & QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT) != 0u)
+    {
+        result.waterParams.thickness = Length(value.waterParams.thickness);
+        result.waterParams.foamWidth = Length(value.waterParams.foamWidth);
+        if (value.waterParams.useCustomColor != QR_FALSE)
+        {
+            result.waterParams.color.data[0] = Transmittance(value.waterParams.color.data[0]);
+            result.waterParams.color.data[1] = Transmittance(value.waterParams.color.data[1]);
+            result.waterParams.color.data[2] = Transmittance(value.waterParams.color.data[2]);
+        }
+    }
+
     return result;
 }
 

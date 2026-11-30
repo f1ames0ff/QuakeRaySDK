@@ -1979,7 +1979,9 @@ void UploadPreviewSectionOverlaySlice(const PreviewSectionUploadContext &ctx,
     input.metallicEnvBase = sec.metallicEnvBase;
     input.suppressEnvironmentStages =
         state.params.mirror && state.params.type == EditorMaterialType::None;
-    input.promotedOverlayToTraced = state.promoteOverlayToTraced;
+    input.promotedOverlayToTraced =
+        state.promoteOverlayToTraced &&
+        !(state.params.type == EditorMaterialType::Water && state.params.waterKeepOverlays);
     input.surfaceLight = sec.surfaceLight;
     input.colorScale = state.params.baseFactor;
     input.alphaScale =

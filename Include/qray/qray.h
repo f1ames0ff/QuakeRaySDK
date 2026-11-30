@@ -380,12 +380,45 @@ typedef enum QrGeometryUploadFlagBits
        opaque / alpha-tested materials using subsurfaceColor, subsurfaceRadius,
        and subsurfaceStrength (plus Normal.a when a normal map is bound). */
     QR_GEOMETRY_UPLOAD_SUBSURFACE_BIT = 4096,
-
     /* Add per-vertex emissive radiance from QrVertex::packedColor
        (squared RGB scaled by alpha) onto the surface's screen emission. */
     QR_GEOMETRY_UPLOAD_VERTEX_EMISSION_BIT = 8192,
+
+    /* Enable per-material water optics, animated texture blending, and
+       shore/edge foam from QrGeometryUploadInfo::waterParams on water pass-through
+       geometries. */
+    QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT = 16384,
 } QrGeometryUploadFlagBits;
 typedef QrFlags QrGeometryUploadFlags;
+
+typedef enum QrWaterMode
+{
+    QR_WATER_MODE_AUTO = 0,      /* Vertical faces (>= 60 deg) use thin waterfall optics; horizontal use volume */
+    QR_WATER_MODE_VOLUME = 1,    /* Classic volumetric water with Beer-Lambert depth absorption */
+    QR_WATER_MODE_WATERFALL = 2, /* Thin flowing curtain with slab refraction & anisotropic flow */
+} QrWaterMode;
+
+typedef struct QrWaterMaterialParams
+{
+    QrWaterMode mode;           /* Auto / Volume / Waterfall */
+    QrBool32    useCustomColor; /* QR_TRUE uses color below; QR_FALSE inherits frame global waterColor */
+    QrFloat3D   color;          /* Linear RGB water transmittance over 1 meter / tint [0, 1] */
+    float       transparency;   /* Clarity / transmission [0, 1] (default 1.0) */
+    float       ior;            /* Per-surface IOR (0 = frame default ~1.333, else [1.0, 2.5]) */
+    float       thickness;      /* Thin-sheet refraction slab thickness in meters [0, 4.0] (default 0.15) */
+    float       reflection;     /* Fresnel reflection intensity multiplier [0, 2.0] (default 1.0) */
+    float       waveSpeed;      /* Wave speed multiplier relative to frame waterWaveSpeed [0, 4.0] (default 1.0) */
+    float       waveStrength;   /* Wave normal strength multiplier [0, 4.0] (default 1.0) */
+    float       waveScale;      /* Wave spatial scale multiplier [0.1, 4.0] (default 1.0) */
+    float       flowStretch;    /* Anisotropic flow elongation along gravity/flow [1.0, 8.0] (default 3.0) */
+    float       textureBlend;   /* Lit original surface texture blend [0, 1] (default 0.0) */
+    float       scrollU;        /* Original surface texture UV scroll U (UV/sec, [-8, 8]) */
+    float       scrollV;        /* Original surface texture UV scroll V (UV/sec, [-8, 8]) */
+    float       foamIntensity;  /* Edge / shore / waterfall-splash foam intensity [0, 2.0] (default 0.0) */
+    float       foamWidth;      /* Edge/shore proximity distance in meters [0.05, 2.0] (default 0.45) */
+    float       foamScale;      /* Procedural foam pattern scale [0.25, 4.0] (default 1.0) */
+    QrFloat3D   foamColor;      /* Linear RGB foam tint [0, 1] (default {0.92, 0.96, 1.0}) */
+} QrWaterMaterialParams;
 
 typedef struct QrGeometryUploadInfo
 {
@@ -442,6 +475,9 @@ typedef struct QrGeometryUploadInfo
     float                           subsurfaceStrength;
     /* Optional per-instance cluster override (0 preserves per-vertex cluster). */
     uint32_t                        clusterOverride;
+    /* Per-material water parameters when QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT
+       is set on water pass-through geometry. */
+    QrWaterMaterialParams           waterParams;
 } QrGeometryUploadInfo;
 
 typedef struct QrUpdateTransformInfo
