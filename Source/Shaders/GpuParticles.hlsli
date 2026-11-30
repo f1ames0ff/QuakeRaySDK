@@ -22,14 +22,16 @@
 #define GPU_PARTICLE_MODE_BILLBOARD     1u
 #define GPU_PARTICLE_MODE_RETRO_SQUARE  2u
 #define GPU_PARTICLE_MODE_DEBRIS_3D     3u
-#define GPU_PARTICLE_MODE_COUNT         4u
+#define GPU_PARTICLE_MODE_LIQUID        4u
+#define GPU_PARTICLE_MODE_COUNT         5u
 
 #define GPU_PARTICLE_BUCKET_SPARK           0u
 #define GPU_PARTICLE_BUCKET_BILLBOARD_ALPHA 1u
 #define GPU_PARTICLE_BUCKET_BILLBOARD_ADD   2u
 #define GPU_PARTICLE_BUCKET_RETRO_SQUARE    3u
 #define GPU_PARTICLE_BUCKET_DEBRIS_3D       4u
-#define GPU_PARTICLE_BUCKET_COUNT           5u
+#define GPU_PARTICLE_BUCKET_LIQUID          5u
+#define GPU_PARTICLE_BUCKET_COUNT           6u
 
 uint gpuParticleBucketToMode(uint bucket)
 {
@@ -44,6 +46,10 @@ uint gpuParticleBucketToMode(uint bucket)
     if (bucket == GPU_PARTICLE_BUCKET_RETRO_SQUARE)
     {
         return GPU_PARTICLE_MODE_RETRO_SQUARE;
+    }
+    if (bucket == GPU_PARTICLE_BUCKET_LIQUID)
+    {
+        return GPU_PARTICLE_MODE_LIQUID;
     }
     return GPU_PARTICLE_MODE_DEBRIS_3D;
 }

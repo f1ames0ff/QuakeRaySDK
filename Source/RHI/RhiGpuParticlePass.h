@@ -53,7 +53,8 @@ public:
     static constexpr uint32_t VECTOR_FIELD_BRICK_RES = 32u;
     static constexpr uint32_t VECTOR_FIELD_INTERIOR_RES = 30u;
     static constexpr uint32_t VECTOR_FIELD_ATLAS_DEPTH = MAX_VECTOR_FIELD_SLOTS * VECTOR_FIELD_BRICK_RES;
-    static constexpr uint32_t DRAW_BUCKET_COUNT = 5u;
+    static constexpr uint32_t DRAW_BUCKET_COUNT = 6u;
+    static constexpr uint32_t STANDARD_BUCKET_COUNT = 5u;
 
     struct alignas(16) ShGpuParticle
     {
@@ -154,8 +155,10 @@ public:
     {
         uint32_t frameIndex = 0u;
         nvrhi::IFramebuffer *pFramebuffer = nullptr;
+        nvrhi::ITexture *pDepthTexture = nullptr;
         nvrhi::ITexture *pPingLfShTexture = nullptr;
         nvrhi::ITexture *pPingLfCocgTexture = nullptr;
+        nvrhi::ITexture *pPongHfTexture = nullptr;
         nvrhi::IBuffer *pUniformBuffer = nullptr;
         nvrhi::IBuffer *pTonemappingBuffer = nullptr;
         nvrhi::rt::IAccelStruct *pTopLevel = nullptr;
@@ -206,6 +209,7 @@ public:
 
     bool Simulate(nvrhi::ICommandList *pCommandList, const SimInputs &inputs);
     bool Render(nvrhi::ICommandList *pCommandList, const RenderInputs &inputs);
+    void ReleaseScreenTargets();
     void ReleaseTargets();
 
     uint32_t GetMaxParticles() const { return maxParticles; }
@@ -238,18 +242,34 @@ private:
         nvrhi::IBuffer *drawTonemappingRef = nullptr;
         nvrhi::ITexture *pingLfShRef = nullptr;
         nvrhi::ITexture *pingLfCocgRef = nullptr;
+        nvrhi::TextureHandle fluidFieldTex;
+        nvrhi::TextureHandle fluidGeomTex;
+        nvrhi::FramebufferHandle fluidFramebuffer;
+        nvrhi::BindingSetHandle fluidResolveSet;
+        uint32_t fluidWidth = 0u;
+        uint32_t fluidHeight = 0u;
+        nvrhi::ITexture *fluidDepthRef = nullptr;
+        nvrhi::ITexture *fluidPingLfShRef = nullptr;
+        nvrhi::ITexture *fluidPingLfCocgRef = nullptr;
+        nvrhi::ITexture *fluidPongHfRef = nullptr;
     };
 
     bool LoadShaders();
     bool CreateDrawLayouts();
+    bool CreateFluidLayout();
     bool CreateLayouts();
     bool CreateSharedBuffers();
     bool CreatePipelines(nvrhi::Format color0Format, nvrhi::Format color1Format);
+    bool CreateFluidPipelines(nvrhi::Format color0Format, nvrhi::Format color1Format);
     void RetireFrameResources(FrameResources &slot);
     bool EnsureFrameBuffers(FrameResources &slot, uint32_t frameIndex);
     bool EnsureSimBindingSets(FrameResources &slot, const SimInputs &inputs);
     bool EnsureDrawUniformAndTlasSets(FrameResources &slot, const RenderInputs &inputs);
     bool EnsureDrawTonemappingSet(FrameResources &slot, const RenderInputs &inputs);
+    bool EnsureFluidTargets(FrameResources &slot, const RenderInputs &inputs);
+    void RenderFluidPass(nvrhi::ICommandList *pCommandList, FrameResources &slot,
+                         const RenderInputs &inputs, const nvrhi::Viewport &viewport,
+                         const nvrhi::Rect &scissor);
     bool HasValidRenderInputs(const RenderInputs &inputs) const;
     bool EnsureDrawBindingSets(FrameResources &slot, const RenderInputs &inputs);
     void BuildSpawnCommands(const SpawnSubmission *pSpawns, uint32_t spawnCount,
@@ -271,6 +291,10 @@ private:
     nvrhi::ShaderHandle simShader;
     nvrhi::ShaderHandle drawVertShader;
     nvrhi::ShaderHandle drawFragShader;
+    nvrhi::ShaderHandle fluidFieldVertShader;
+    nvrhi::ShaderHandle fluidFieldFragShader;
+    nvrhi::ShaderHandle fullscreenQuadVertShader;
+    nvrhi::ShaderHandle fluidResolveFragShader;
 
     nvrhi::BindingLayoutHandle spawnLayout;
     nvrhi::BindingLayoutHandle simLayout;
@@ -282,10 +306,13 @@ private:
     nvrhi::BindingLayoutHandle drawFramebuffersLayout;
     nvrhi::BindingLayoutHandle drawTlasLayout;
     nvrhi::BindingLayoutHandle drawTonemappingLayout;
+    nvrhi::BindingLayoutHandle fluidResolveLayout;
 
     nvrhi::ComputePipelineHandle spawnPipeline;
     nvrhi::ComputePipelineHandle simPipeline;
-    nvrhi::GraphicsPipelineHandle drawPipelines[DRAW_BUCKET_COUNT];
+    nvrhi::GraphicsPipelineHandle drawPipelines[STANDARD_BUCKET_COUNT];
+    nvrhi::GraphicsPipelineHandle fluidFieldPipeline;
+    nvrhi::GraphicsPipelineHandle fluidResolvePipeline;
     nvrhi::Format pipelineColor0Format = nvrhi::Format::UNKNOWN;
     nvrhi::Format pipelineColor1Format = nvrhi::Format::UNKNOWN;
 
@@ -293,6 +320,7 @@ private:
     nvrhi::TextureHandle vectorFieldAtlas;
     nvrhi::SamplerHandle vectorFieldSampler;
     nvrhi::TextureHandle dummyZeroTexture;
+    nvrhi::TextureHandle dummyZeroUintTexture;
     nvrhi::SamplerHandle dummySampler;
     nvrhi::BufferHandle dummyTonemappingBuffer;
 
@@ -304,6 +332,7 @@ private:
     uint32_t ringWriteCursor = 0u;
     uint32_t activeSlotLimit = 0u;
     float remainingMaxLifetime = 0.0f;
+    float remainingLiquidLifetime = 0.0f;
     uint32_t frameSeedCounter = 1u;
     bool pendingPoolReset = true;
 };

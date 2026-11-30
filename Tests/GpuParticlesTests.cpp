@@ -268,6 +268,22 @@ void TestPresetsAndYamlRoundTrip()
 
     MergeEditorLevelParticlesYaml(merged, "q1dm4", {}, {});
     Check(merged == baseYaml, "Clearing particles/fields did not restore exact original YAML");
+
+    EditorParticleEmitterDef liquidEm;
+    ApplyEditorParticlePreset(EditorParticlePreset::QuakeRetroBlood, liquidEm);
+    liquidEm.name = "blood_puddle";
+    liquidEm.renderMode = QR_GPU_PARTICLE_RENDER_LIQUID;
+    Check(std::string(EditorParticleRenderModeLabel(QR_GPU_PARTICLE_RENDER_LIQUID)) == "liquid",
+          "Liquid render mode label mismatch");
+    std::string liquidYaml = baseYaml;
+    MergeEditorLevelParticlesYaml(liquidYaml, "q1dm4", { liquidEm }, {});
+    Check(liquidYaml.find("render_mode: liquid") != std::string::npos,
+          "YAML missing render_mode: liquid");
+    std::vector<EditorParticleEmitterDef> liquidOut;
+    std::vector<EditorVectorFieldDef> liquidVf;
+    ReadEditorLevelParticlesYaml(liquidYaml, "q1dm4", liquidOut, liquidVf);
+    Check(liquidOut.size() == 1u && liquidOut[0].renderMode == QR_GPU_PARTICLE_RENDER_LIQUID,
+          "YAML liquid render_mode round-trip mismatch");
 }
 
 void TestPublicApiValidation()

@@ -1144,8 +1144,10 @@ void RhiRasterOverlayPass::InvokeCustomOverlay(nvrhi::ICommandList *pCommandList
     CustomOverlayDrawContext ctx{};
     ctx.pCommandList = pCommandList;
     ctx.pFramebuffer = target.framebuffer;
+    ctx.pDepthTexture = target.depthTexture;
     ctx.pPingLfShTexture = target.smokePingLfShTexture;
     ctx.pPingLfCocgTexture = target.smokePingLfCocgTexture;
+    ctx.pPongHfTexture = target.directPongHfTexture;
     ctx.pTonemappingBuffer = target.tonemappingBuffer;
     ctx.pDefaultViewProj = defaultViewProj;
     ctx.width = width;
@@ -1395,11 +1397,59 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
             pCommandList->setTextureState(target.smokePingLfCocgTexture, nvrhi::AllSubresources,
                                           nvrhi::ResourceStates::UnorderedAccess);
         }
+        if (target.directPongHfTexture != nullptr)
+        {
+            pCommandList->setTextureState(target.directPongHfTexture, nvrhi::AllSubresources,
+                                          nvrhi::ResourceStates::UnorderedAccess);
+        }
     }
     else if (particleTimerQuery != nullptr)
     {
         pCommandList->beginTimerQuery(particleTimerQuery);
         pCommandList->endTimerQuery(particleTimerQuery);
+    }
+}
+
+void RhiRasterOverlayPass::PrepareDirectHfTarget(nvrhi::ICommandList *pCommandList, Target &target,
+                                                 const Framebuffers &framebuffers, uint32_t frameIndex,
+                                                 uint32_t width, uint32_t height)
+{
+    const std::tuple<VkImage, VkImageView, VkFormat> pongHf =
+        framebuffers.GetImageHandles(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, frameIndex);
+    const VkImage img = std::get<0>(pongHf);
+    const VkImageView view = std::get<1>(pongHf);
+    const VkFormat fmt = std::get<2>(pongHf);
+
+    if (img == VK_NULL_HANDLE || view == VK_NULL_HANDLE || fmt == VK_FORMAT_UNDEFINED)
+    {
+        if (target.directPongHfTexture != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(target.directPongHfTexture);
+        }
+        target.directPongHfTexture = nullptr;
+        target.directPongHfImage = VK_NULL_HANDLE;
+        return;
+    }
+
+    if (target.directPongHfImage != img || target.directPongHfTexture == nullptr)
+    {
+        if (target.directPongHfTexture != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(target.directPongHfTexture);
+        }
+        target.directPongHfTexture = rhi::wrapEngineStorageImage(
+            device,
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(img)),
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view)),
+            fmt, width, height,
+            "RhiRasterOverlay Q2_ATROUS_PONG_HF frame " + std::to_string(frameIndex));
+        target.directPongHfImage = target.directPongHfTexture != nullptr ? img : VK_NULL_HANDLE;
+    }
+
+    if (target.directPongHfTexture != nullptr)
+    {
+        pCommandList->beginTrackingTextureState(target.directPongHfTexture, nvrhi::AllSubresources,
+                                                nvrhi::ResourceStates::UnorderedAccess);
     }
 }
 
@@ -1541,6 +1591,8 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
         pCommandList->beginTrackingTextureState(target.glassMaskTexture, nvrhi::AllSubresources,
                                                 nvrhi::ResourceStates::ShaderResource);
     }
+
+    PrepareDirectHfTarget(pCommandList, target, framebuffers, frameIndex, width, height);
 
     // The smoke TLAS set: a valid one is part of the smoke half's drawability, a failure (or a null
     // TLAS) is not fatal to the world half.
@@ -2377,6 +2429,10 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
         {
             frameContext->Retire(target.smokePingLfCocgTexture);
         }
+        if (target.directPongHfTexture != nullptr)
+        {
+            frameContext->Retire(target.directPongHfTexture);
+        }
     }
 
     target.framebuffer = nullptr;
@@ -2390,6 +2446,7 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     target.glassMaskTexture = nullptr;
     target.smokePingLfShTexture = nullptr;
     target.smokePingLfCocgTexture = nullptr;
+    target.directPongHfTexture = nullptr;
     target.uniformSet = nullptr;
     target.tonemappingSet = nullptr;
     target.depthCopySet = nullptr;
@@ -2407,6 +2464,7 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     target.smokeDepthWorldImage = VK_NULL_HANDLE;
     target.smokePingLfShImage = VK_NULL_HANDLE;
     target.smokePingLfCocgImage = VK_NULL_HANDLE;
+    target.directPongHfImage = VK_NULL_HANDLE;
     target.width = 0;
     target.height = 0;
     target.valid = false;

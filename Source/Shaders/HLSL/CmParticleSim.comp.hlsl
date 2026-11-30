@@ -140,6 +140,10 @@ void applyVectorFields(const float3 worldPos, inout float3 vel, inout uint flags
 
 float computeParticleClearance(float curSize, uint mode)
 {
+    if (mode == GPU_PARTICLE_MODE_LIQUID)
+    {
+        return 0.005;
+    }
     return (mode == GPU_PARTICLE_MODE_RETRO_SQUARE || mode == GPU_PARTICLE_MODE_BILLBOARD)
         ? max(0.5 * curSize, 0.008)
         : max(0.45 * curSize, 0.008);
@@ -493,7 +497,7 @@ void advanceWithWorldCollision(
             }
             else
             {
-                vel = (float3)0.0;
+                vel = (mode == GPU_PARTICLE_MODE_LIQUID) ? N : (float3)0.0;
                 spinSpeed = 0.0;
                 flags = (flags & ~(GPU_PARTICLE_FLAG_RESTING_MOVABLE | GPU_PARTICLE_FLAG_RESTING_DYNAMIC)) | GPU_PARTICLE_FLAG_RESTING;
             }
@@ -596,6 +600,10 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     else if (mode == GPU_PARTICLE_MODE_RETRO_SQUARE)
     {
         bucket = GPU_PARTICLE_BUCKET_RETRO_SQUARE;
+    }
+    else if (mode == GPU_PARTICLE_MODE_LIQUID)
+    {
+        bucket = GPU_PARTICLE_BUCKET_LIQUID;
     }
 
     uint dstIdx = 0u;

@@ -946,12 +946,12 @@ void DrawEmitterTransformAndRates(EditorParticleEmitterDef &em, bool &dirty)
 
 void DrawEmitterAppearanceAndPhysics(EditorParticleEmitterDef &em, bool &dirty)
 {
-    static constexpr const char *kModeNames[4] = {
-        "Spark", "Billboard", "Retro Square", "Debris 3D"
+    static constexpr const char *kModeNames[5] = {
+        "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid"
     };
     EditorGuiSectionHeader("Rendering & Physics");
     int32_t modeIdx = static_cast<int32_t>(em.renderMode);
-    if (EditorGuiCombo("render_mode", &modeIdx, kModeNames, 4))
+    if (EditorGuiCombo("render_mode", &modeIdx, kModeNames, 5))
     {
         em.renderMode = static_cast<QrGpuParticleRenderMode>(modeIdx);
         dirty = true;
