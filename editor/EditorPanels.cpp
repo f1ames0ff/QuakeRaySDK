@@ -427,7 +427,9 @@ bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMateri
     edited |= EditorGuiCheckbox(
         "force_rasterize", &params.forceRasterize,
         { params.forceRasterize != base.forceRasterize, true,
-          "Skip rasterized emitter on alias/sprite models.", nullptr, &frReset });
+          "Draw alias/sprite models using this material in the rasterized path instead of "
+          "ray-tracing (prevents self-shadowing from attached lights).",
+          nullptr, &frReset });
     edited |= ResetIfClicked(params.forceRasterize, base.forceRasterize, &frReset);
     return edited;
 }
@@ -516,6 +518,12 @@ bool DrawMaterialLightFocusAndConeRows(EditorMaterialParams &params, const Edito
     }
     edited |= ResetIfClicked(params.lightFocusSoft, base.lightFocusSoft, &lfsReset);
 
+    bool stReset = false;
+    edited |= EditorGuiCheckbox(
+        "light_styles", &params.lightStyles,
+        { params.lightStyles != base.lightStyles, true, nullptr, nullptr, &stReset });
+    edited |= ResetIfClicked(params.lightStyles, base.lightStyles, &stReset);
+
     bool gpReset = false;
     edited |= EditorGuiCheckbox(
         "light_projector", &params.lightProjector,
@@ -566,8 +574,8 @@ bool DrawMaterialHeatHazeControls(EditorMaterialParams &params, const EditorMate
     return edited;
 }
 
-bool DrawMaterialLightSection(EditorMaterialParams &params, const EditorMaterialParams &base,
-                              float globalMinArea)
+bool DrawMaterialLightSection(const std::string &matName, EditorMaterialParams &params,
+                              const EditorMaterialParams &base, float globalMinArea)
 {
     EditorGuiSectionHeader("Light", "Area light emission parameters when surface casts light.");
     bool edited = false;
@@ -581,18 +589,15 @@ bool DrawMaterialLightSection(EditorMaterialParams &params, const EditorMaterial
 
     if (params.luma)
     {
-        bool stReset = false;
-        edited |= EditorGuiCheckbox(
-            "light_styles", &params.lightStyles,
-            { params.lightStyles != base.lightStyles, true, nullptr, nullptr, &stReset });
-        edited |= ResetIfClicked(params.lightStyles, base.lightStyles, &stReset);
-
         bool lcReset = false;
-        const bool lcChanged = params.hasLightColor != base.hasLightColor ||
-                               !ColorEq(params.lightColor, base.lightColor);
-        if (EditorGuiColorHex("light_color", params.lightColor,
-                              { lcChanged, true, "Override emitted area-light tint.", nullptr,
-                                &lcReset }))
+        const bool lcChanged =
+            params.hasLightColor != base.hasLightColor || !ColorEq(params.lightColor, base.lightColor);
+        ImGui::PushID(matName.c_str());
+        const bool lcEdited = EditorGuiLightColor(
+            "light_color", params.lightColor, nullptr,
+            { lcChanged, true, "Override emitted area-light tint.", nullptr, &lcReset });
+        ImGui::PopID();
+        if (lcEdited)
         {
             params.hasLightColor = true;
             edited = true;
@@ -1251,8 +1256,8 @@ bool DrawLightCommonFields(EditorLight &light, const EditorLight *baseLight, boo
     float tint[3] = { light.tint[0], light.tint[1], light.tint[2] };
     const bool clrDiff = baseLight != nullptr && !ColorEq(light.tint, baseLight->tint);
     bool clrReset = false;
-    if (EditorGuiColorHex("color", tint,
-                          { clrDiff, true, nullptr, nullptr, baseLight ? &clrReset : nullptr }))
+    if (EditorGuiLightColor("color", tint, nullptr,
+                            { clrDiff, true, nullptr, nullptr, baseLight ? &clrReset : nullptr }))
     {
         SetEditorLightTint(light, tint);
         light.hasColor = true;
@@ -2190,6 +2195,21 @@ void DrawGlobalAtmosphereSection(EditorRenderSettings &s, const EditorRenderSett
     DrawGlobalTonemapSection(s, b);
 }
 
+void DrawGenerateLightsFromMapButton(int32_t &regenPrompt, uint64_t &loggedRegenLayout)
+{
+    if (ImGui::Button("Generate lights from map",
+                      ImVec2(EditorGuiFitButtonWidth("Generate lights from map"), 0.0f)))
+    {
+        regenPrompt = 1;
+        loggedRegenLayout = 0;
+    }
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Restore dlights for configured light models or parse all predefined "
+                          "map lights into qray.lights.yaml.");
+    }
+}
+
 } // namespace
 
 void EditorApp::ApplyBaselineCapture()
@@ -2495,8 +2515,6 @@ void EditorApp::HandleLightModePick(const float direction[3], float surfaceDista
     const int32_t light = PickLight(m_cameraPosition, direction, lightDistance, lightCustom);
     const bool additive = m_pendingAdditivePick || m_keys[size_t(EditorKey::Ctrl)] ||
                           m_keys[size_t(EditorKey::Shift)];
-    m_selectedSurface = -1;
-    m_selectedFace = -1;
     m_hasPickPoint = hitSurface;
     if (additive)
     {
@@ -3041,7 +3059,7 @@ void EditorApp::DrawModeMenu()
 
     ImGui::Separator();
 
-    if (ImGui::MenuItem("Regenerate Lights from Map...", nullptr, false, m_sceneLoaded))
+    if (ImGui::MenuItem("Generate Lights from Map...", nullptr, false, m_sceneLoaded))
     {
         m_regenPrompt = 1;
         m_loggedRegenLayout = 0;
@@ -4997,10 +5015,14 @@ void EditorApp::DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeade
     edited |= DrawMaterialEditorShaderStages(matName, params);
     edited |= DrawMaterialSurfaceSection(params, base);
     const bool wasLight = params.luma;
-    edited |= DrawMaterialLightSection(params, base, m_settings.dtalMinArea);
+    edited |= DrawMaterialLightSection(matName, params, base, m_settings.dtalMinArea);
     edited |= MaybeBindSelectedStageOnLightEnable(
         wasLight, GetSceneTexturePtr(m_scene, TextureIndexByName(matName)), m_selectedShaderStage,
         m_selectedStageAnimFrame, params);
+    if (showFaceHeader)
+    {
+        DrawSelectedModelLightAction(&matName);
+    }
     edited |= DrawMaterialLumaToggleSection(params, base, m_selectedLumaBlock);
 
     if (edited)
@@ -5267,6 +5289,48 @@ void EditorApp::DrawMaterialEditorModelsTab()
     }
 }
 
+void EditorApp::DrawSelectedModelLightAction(const std::string *expectedMaterialName)
+{
+    const EditorAliasInstance *inst = FindSelectedAliasInstance();
+    if (inst == nullptr)
+    {
+        return;
+    }
+    if (expectedMaterialName != nullptr &&
+        !EqualsIgnoreCase(inst->textureName, expectedMaterialName->c_str()) &&
+        !EqualsIgnoreCase(inst->modelName, expectedMaterialName->c_str()))
+    {
+        return;
+    }
+
+    const int32_t lightIdx = FindEditorLightForAliasInstance(m_scene, *inst);
+    const bool inModelList = EditorAliasMatchesLightModelList(*inst, ActiveLightModels());
+    if (lightIdx < 0 && !inModelList)
+    {
+        return;
+    }
+
+    const char *label = "Generate Light";
+    if (lightIdx >= 0)
+    {
+        label = m_scene.lights[size_t(lightIdx)].enabled ? "Select Attached Light" : "Enable Light";
+    }
+    if (ImGui::Button(label, ImVec2(EditorGuiFitButtonWidth(label), 0.0f)))
+    {
+        if (lightIdx >= 0 && m_scene.lights[size_t(lightIdx)].enabled)
+        {
+            SelectLight(lightIdx, false);
+            m_editorMode = EditorMode::Light;
+            m_lightTab = 0;
+        }
+        else
+        {
+            GenerateOrRestoreLightForAliasInstance(inst->aliasInstanceId);
+        }
+    }
+    ImGui::Spacing();
+}
+
 void EditorApp::DrawMaterialEditorEntitiesTab()
 {
     if (m_selectedMaterial >= 0 && size_t(m_selectedMaterial) < m_materials.Count())
@@ -5299,6 +5363,7 @@ void EditorApp::DrawMaterialEditorEntitiesTab()
                 m_materialTab = 0;
             }
         }
+        DrawSelectedModelLightAction(nullptr);
     }
     else
     {
@@ -5306,11 +5371,7 @@ void EditorApp::DrawMaterialEditorEntitiesTab()
     }
 
     EditorGuiSectionHeader("Emissive Tools");
-    if (ImGui::Button("Regenerate from map",
-                      ImVec2(EditorGuiFitButtonWidth("Regenerate from map"), 0.0f)))
-    {
-        m_regenPrompt = 1;
-    }
+    DrawGenerateLightsFromMapButton(m_regenPrompt, m_loggedRegenLayout);
     ImGui::Spacing();
 }
 
@@ -5465,9 +5526,14 @@ void DrawEntityLightSummary(const std::vector<EditorLight> &lights, int32_t sele
         }
         ImGui::TextDisabled("%s", kindLabel);
     }
-    else
+    else if (hasEntityLights)
     {
         ImGui::TextDisabled("aim at a light wireframe and press the fire button");
+    }
+    else
+    {
+        ImGui::TextWrapped("No map lights generated. Click 'Generate lights from map' to parse "
+                           "BSP light sources, or add lights in the Custom tab.");
     }
     ImGui::Spacing();
     const int32_t liveCount = hasEntityLights ? int32_t(lights.size()) : 0;
@@ -5507,8 +5573,10 @@ void DrawEntityLightFields(EditorLight &light, const EditorLight *base, float ca
 
     bool frReset = false;
     EditorGuiCheckbox("force_rasterize", &light.forceRasterize,
-                      { base && light.forceRasterize != base->forceRasterize, true, nullptr, nullptr,
-                        base ? &frReset : nullptr });
+                      { base && light.forceRasterize != base->forceRasterize, true,
+                        "Draw the attached alias model in the rasterized path so this light does "
+                        "not cast shadows from it.",
+                        nullptr, base ? &frReset : nullptr });
     if (base != nullptr)
     {
         ResetIfClicked(light.forceRasterize, base->forceRasterize, &frReset);
@@ -5593,9 +5661,9 @@ void DrawEmitterColorField(EditorEmitterLightOverride &ov,
     const bool modified =
         baseOv != nullptr && (ov.hasColor != baseOv->hasColor || !ColorEq(ov.color, baseOv->color));
     bool clrReset = false;
-    if (EditorGuiColorHex("light_color", ov.color,
-                          { modified, true, "Explicit color for the emitter light.", nullptr,
-                            baseOv != nullptr ? &clrReset : nullptr }))
+    if (EditorGuiLightColor("light_color", ov.color, nullptr,
+                            { modified, true, "Explicit color for the emitter light.", nullptr,
+                              baseOv != nullptr ? &clrReset : nullptr }))
     {
         ov.hasColor = true;
         changed = true;
@@ -5649,6 +5717,25 @@ const EditorEmitterLightOverride *FindBaselineOverrideForKey(
         }
     }
     return nullptr;
+}
+
+void DrawEmitterForceRasterizeRow(EditorEmitterLightOverride &ov,
+                                  const EditorEmitterLightOverride *baseOv, bool &changed)
+{
+    bool frReset = false;
+    const bool diff = baseOv != nullptr && ov.forceRasterize != baseOv->forceRasterize;
+    if (EditorGuiCheckbox("force_rasterize", &ov.forceRasterize,
+                          { diff, true,
+                            "Draw the emitter model in the rasterized path so this light does not "
+                            "cast shadows from it.",
+                            nullptr, baseOv != nullptr ? &frReset : nullptr }))
+    {
+        changed = true;
+    }
+    if (baseOv != nullptr && ResetIfClicked(ov.forceRasterize, baseOv->forceRasterize, &frReset))
+    {
+        changed = true;
+    }
 }
 
 void DrawEmitterSpotAndFlags(EditorEmitterLightOverride &ov, const EditorEmitterLightOverride *baseOv,
@@ -5715,12 +5802,7 @@ void DrawEmitterSpotAndFlags(EditorEmitterLightOverride &ov, const EditorEmitter
         }
     }
 
-    if (EditorGuiCheckbox("force_rasterize", &ov.forceRasterize,
-                          { baseOv && ov.forceRasterize != baseOv->forceRasterize, true,
-                            "Draw the emitter in the rasterized path.", nullptr }))
-    {
-        changed = true;
-    }
+    DrawEmitterForceRasterizeRow(ov, baseOv, changed);
 }
 
 void DrawEmitterEnabledField(EditorEmitterLightOverride &ov,
@@ -5861,9 +5943,9 @@ bool EditorApp::DrawMultiEmitterBasicFields(const std::vector<int32_t> &emitterI
     }
 
     float clrVal[3] = { agg.color[0], agg.color[1], agg.color[2] };
-    if (EditorGuiColorHex("light_color", clrVal,
-                          { false, true, "Explicit color for the selected emitter lights.", nullptr,
-                            nullptr, {}, nullptr, false, agg.mixedColor }))
+    if (EditorGuiLightColor("light_color", clrVal, nullptr,
+                            { false, true, "Explicit color for the selected emitter lights.", nullptr,
+                              nullptr, {}, nullptr, false, agg.mixedColor }))
     {
         ApplyMultiEmitterOverrideBatch(emitterIndices, ovs,
                                        [&clrVal](EditorEmitterLightOverride &ov) {
@@ -6222,9 +6304,9 @@ bool EditorApp::DrawMultiLightColorAndStyleFields(const MultiLightAggregate &agg
     }
 
     float clrVal[3] = { agg.tint[0], agg.tint[1], agg.tint[2] };
-    if (EditorGuiColorHex("color", clrVal,
-                          { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
-                            agg.mixedColor }))
+    if (EditorGuiLightColor("color", clrVal, nullptr,
+                            { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
+                              agg.mixedColor }))
     {
         ApplyBatchLightTint(targets.directLightPtrs, clrVal);
         ApplyEmitterFieldBatch(
@@ -6428,7 +6510,7 @@ void EditorApp::DrawMultiSelectedLightsInspector()
     const int32_t multiAction = EditorGuiButtonRow(kMultiBtns, nullptr, 2);
     if (multiAction == 0)
     {
-        ClearSelection();
+        ClearLightSelection();
         return;
     }
     if (multiAction == 1)
@@ -6489,6 +6571,72 @@ void EditorApp::DrawMultiSelectedLightsInspector()
     }
 }
 
+void EditorApp::HandleEntityLightActionButton(EditorLight &light, int32_t action, bool isProtected)
+{
+    if (action == 0)
+    {
+        m_cameraPosition[0] = light.position[0] - 64.0f;
+        m_cameraPosition[1] = light.position[1] - 64.0f;
+        m_cameraPosition[2] = light.position[2] + 32.0f;
+        return;
+    }
+    if (action == 1)
+    {
+        m_customCloning = m_selectedLight;
+        m_customPlacing = false;
+        m_placingSun = false;
+        SetCursorMode(false);
+        return;
+    }
+    if (action == 2)
+    {
+        AddCustomLight(&light, LightSpawn::Duplicate);
+        m_lightTab = 1;
+        return;
+    }
+    if (action != 3)
+    {
+        return;
+    }
+    if (isProtected && !light.enabled)
+    {
+        if (light.emitterUniqueID == 0u)
+        {
+            light.enabled = true;
+            return;
+        }
+        EditorEmitterLightOverride ov = EffectiveEmitterOverride(m_selectedLight);
+        ov.enabled = true;
+        ov.groupEdit = false;
+        ApplyEntityEmitterEdit(m_selectedLight, ov);
+        return;
+    }
+    RemoveSelectedLights();
+}
+
+void EditorApp::DrawSelectedMapEntityLightSection(EditorLight &light, const EditorLight *base)
+{
+    if (!light.className.empty())
+    {
+        EditorGuiCheckbox("group_edit", &m_mapLightGroupEdit,
+                          { false, true,
+                            "Edit all map lights sharing this class name at once; uncheck for "
+                            "instance-only edits." });
+        if (m_mapLightGroupEdit)
+        {
+            const size_t peerCount = CountMapLightsInClass(m_scene.lights, light.className);
+            ImGui::TextDisabled("editing all %zu '%s' lights (origin stays per-light)", peerCount,
+                                light.className.c_str());
+        }
+    }
+    const EditorLight before = light;
+    DrawEntityLightFields(light, base, m_cameraYaw, m_cameraPitch, m_scene);
+    if (m_mapLightGroupEdit && !light.className.empty() && !(light == before))
+    {
+        PropagateMapLightClassEdit(m_scene, m_scene.lights, size_t(m_selectedLight), before);
+    }
+}
+
 void EditorApp::DrawLightEditorEntityTab()
 {
     const bool hasEntityLights = !m_scene.lights.empty();
@@ -6508,7 +6656,18 @@ void EditorApp::DrawLightEditorEntityTab()
     const bool ownOverride = hasEntityLights && HasOwnEmitterInstanceOverride(m_selectedLight);
     DrawEntityLightSummary(m_scene.lights, m_selectedLight, hasEntityLights, ownOverride);
 
-    if (hasEntityLights && DrawEntityLightCombo(m_scene.lights, m_selectedLight))
+    if (!hasEntityLights)
+    {
+        DrawGenerateLightsFromMapButton(m_regenPrompt, m_loggedRegenLayout);
+        if (m_selectedCustomLight >= 0)
+        {
+            ImGui::Spacing();
+            ImGui::TextDisabled("a custom light is selected (edit it in the Custom tab)");
+        }
+        return;
+    }
+
+    if (DrawEntityLightCombo(m_scene.lights, m_selectedLight))
     {
         SelectLight(m_selectedLight, false);
     }
@@ -6525,42 +6684,33 @@ void EditorApp::DrawLightEditorEntityTab()
     const EditorLight *base =
         BaselineMapLightAt(m_selectedLight, m_scene.lights, m_baselineMapLights);
 
-    static constexpr const char *kEntityBtns[] = {
-        "Teleport", "Clone in world", "Clone here", "Remove",
+    const bool isProtected = IsProtectedModelLight(m_scene, light, ActiveLightModels());
+    const char *actionLabel =
+        isProtected ? (light.enabled ? "Disable" : "Enable") : "Remove";
+    const char *kEntityBtns[4] = {
+        "Teleport", "Clone in world", "Clone here", actionLabel,
     };
     const int32_t entityAction = EditorGuiButtonRow(kEntityBtns, nullptr, 4);
-    if (entityAction == 0)
+    if (entityAction >= 0)
     {
-        m_cameraPosition[0] = light.position[0] - 64.0f;
-        m_cameraPosition[1] = light.position[1] - 64.0f;
-        m_cameraPosition[2] = light.position[2] + 32.0f;
-    }
-    else if (entityAction == 1)
-    {
-        m_customCloning = m_selectedLight;
-        m_customPlacing = false;
-        m_placingSun = false;
-        SetCursorMode(false);
-    }
-    else if (entityAction == 2)
-    {
-        AddCustomLight(&light, LightSpawn::Duplicate);
-        m_lightTab = 1;
-    }
-    else if (entityAction == 3)
-    {
-        RemoveSelectedLights();
-        return;
+        HandleEntityLightActionButton(light, entityAction, isProtected);
+        if (entityAction == 3)
+        {
+            return;
+        }
     }
     ImGui::Spacing();
 
+    ImGui::PushID(m_selectedLight);
     if (light.emitterUniqueID == 0)
     {
-        DrawEntityLightFields(light, base, m_cameraYaw, m_cameraPitch, m_scene);
-        return;
+        DrawSelectedMapEntityLightSection(light, base);
     }
-
-    DrawEmitterControlsForSelected();
+    else
+    {
+        DrawEmitterControlsForSelected();
+    }
+    ImGui::PopID();
 }
 
 void EditorApp::DrawLightEditorCustomTab()
@@ -6633,12 +6783,14 @@ void EditorApp::DrawLightEditorCustomTab()
     const EditorLight *base =
         BaselineCustomLightAt(m_selectedCustomLight, m_customLights, m_baselineCustomLights);
 
+    ImGui::PushID(m_selectedCustomLight);
     if (DrawLightCommonFields(light, base, true))
     {
         light.cluster = ResolveEditorLightCluster(m_scene, light.position);
     }
     DrawSpotLightFields(light, base, true, m_cameraYaw, m_cameraPitch);
     DrawLightHeatHazeControls(light, base);
+    ImGui::PopID();
 }
 
 void EditorApp::DrawLightEditorGlobalTab()
@@ -6670,18 +6822,8 @@ void EditorApp::DrawLightEditorGlobalTab()
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
-    if (ImGui::Button("Regenerate from map",
-                      ImVec2(EditorGuiFitButtonWidth("Regenerate from map"), 0.0f)))
-    {
-        m_regenPrompt = 1;
-        m_loggedRegenLayout = 0;
-    }
+    DrawGenerateLightsFromMapButton(m_regenPrompt, m_loggedRegenLayout);
     ImGui::Spacing();
-    if (ImGui::IsItemHovered())
-    {
-        ImGui::SetTooltip("Restore the level's standard predefined lights from the map and "
-                          "save them to qray.lights.yaml.");
-    }
 }
 
 void EditorApp::DrawLightEditorPanel()
