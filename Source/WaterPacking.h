@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 
 #include "qray/qray.h"
 
@@ -95,8 +97,10 @@ inline uint32_t PackWaterQuantized( float normalizedValue, uint32_t maxCode )
 
 inline uint32_t PackWaterOpticsWord( const QrWaterMaterialParams &params )
 {
+    std::underlying_type_t< QrWaterMode > rawMode = 0;
+    std::memcpy( &rawMode, &params.mode, sizeof( rawMode ) );
     const uint32_t modeCode = static_cast< uint32_t >(
-        std::clamp( static_cast< int32_t >( params.mode ), 0, 2 ) );
+        std::clamp< int32_t >( static_cast< int32_t >( rawMode ), 0, 2 ) );
 
     uint32_t iorCode = 0u;
     if( std::isfinite( params.ior ) && params.ior > 0.0f )
