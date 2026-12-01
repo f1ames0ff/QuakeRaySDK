@@ -474,6 +474,15 @@ void ConvertDrawFrame(const SpatialFrame &frame, const QrDrawFrameInfo &source,
         storage.info.pReflectRefractParams = &storage.reflectRefract;
     }
 
+    if (source.pCausticsParams != nullptr)
+    {
+        storage.caustics = *source.pCausticsParams;
+        storage.caustics.extent = frame.Length(storage.caustics.extent);
+        storage.caustics.radius = frame.Length(storage.caustics.radius);
+        storage.caustics.scale *= frame.InvScale();
+        storage.info.pCausticsParams = &storage.caustics;
+    }
+
     if (source.pSkyParams != nullptr)
     {
         storage.sky = *source.pSkyParams;

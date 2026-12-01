@@ -279,6 +279,21 @@ public:
                 uint32_t width,
                 uint32_t height);
 
+    struct CausticsInputs
+    {
+        nvrhi::IBuffer *cellBuffer = nullptr;
+        nvrhi::IBuffer *reflCellBuffer = nullptr;
+        nvrhi::IBuffer *indexBuffer = nullptr;
+        nvrhi::IBuffer *reflIndexBuffer = nullptr;
+        nvrhi::IBuffer *paramsBuffer = nullptr;
+        nvrhi::IBuffer *mapFilteredBuffer = nullptr;
+        nvrhi::IBuffer *mapDepthBuffer = nullptr;
+        nvrhi::IBuffer *mapParamsBuffer = nullptr;
+        bool traceValid = false;
+    };
+
+    void SetCausticsInputs(const CausticsInputs &inputs);
+
     // Drops every slot's image wraps and the sets over them, the per-slot TLAS/uniform/vertex sets
     // and the set-6 wraps and set, and retires them through the frame context's queue. The caller
     // has to call it before the engine destroys its framebuffer images (the
@@ -330,6 +345,12 @@ private:
         nvrhi::BindingSetHandle lightSet;
         VkBuffer lightStagingHandles[7] = {};
         nvrhi::BufferHandle lightStagingWraps[7];
+
+        // Set 13: the caustics inputs the skeleton passed for this slot (the pointers are the key)
+        // and the set over them. The set is rebuilt on a handle change and falls back to the
+        // module-owned zeroed set when the inputs are missing or have no trace result.
+        CausticsInputs causticsInputs;
+        nvrhi::BindingSetHandle causticsSet;
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
@@ -368,6 +389,11 @@ private:
                               VkBuffer statsBuffer, uint32_t frameIndex, uint32_t frameId,
                               uint32_t lightStatsMode);
 
+    bool CreateBindingLayouts();
+    bool CreateCausticsResources();
+    bool PrepareCausticsSet(Target &target, const CausticsInputs &inputs);
+    nvrhi::BindingSetHandle ResolveCausticsSet(nvrhi::ICommandList *pCommandList, Target &target);
+
     nvrhi::IDevice *device = nullptr;
     PrintFunction print;
     std::string shaderFolderPath;
@@ -393,6 +419,18 @@ private:
     // items). Every other layout is the primary's.
     nvrhi::BindingLayoutHandle framebufferLayout;
     nvrhi::BindingLayoutHandle lightLayout;
+    nvrhi::BindingLayoutHandle causticsLayout;
+
+    CausticsInputs causticsInputs;
+
+    nvrhi::BufferHandle causticsFallbackCell;
+    nvrhi::BufferHandle causticsFallbackIndices;
+    nvrhi::BufferHandle causticsFallbackParams;
+    nvrhi::BufferHandle causticsFallbackMapFiltered;
+    nvrhi::BufferHandle causticsFallbackMapDepth;
+    nvrhi::BufferHandle causticsFallbackMapParams;
+    nvrhi::BindingSetHandle causticsFallbackSet;
+    bool causticsFallbackCleared = false;
 
     // The frame id each slot's set 6 was prepared for: one preparation per frame, whether
     // EnsureLightSet (the reflect/refract sibling asking early) or Render made it.
@@ -428,6 +466,7 @@ private:
     bool warnedBadVertexData = false;
     bool warnedMissingLights = false;
     bool warnedMissingLightStaging = false;
+    bool warnedBadCaustics = false;
 
     bool created = false;
 };

@@ -118,6 +118,7 @@ set(renderer_SOURCES
     Source/RHI/RhiMotionBlurPass.cpp
     Source/RHI/RhiPipeline.cpp
     Source/RHI/RhiPostEffectPass.cpp
+    Source/RHI/RhiCausticsPass.cpp
     Source/RHI/RhiProceduralSkyPass.cpp
     Source/RHI/RhiRasterSkyPass.cpp
     Source/RHI/RhiRasterOverlayPass.cpp

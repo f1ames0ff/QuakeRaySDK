@@ -656,7 +656,7 @@ GLOBAL_UNIFORM_MEMBERS = [
     # the following float4 constants off their 16-byte boundary, and the compiler then
     # realigned them, shifting every later member in the shader's view of the block.
     (FLOAT32, 1, "sceneUnitsPerHostUnit",         1),
-    (UINT32, 1, "__pad7",                         1),
+    (UINT32, 1, "waterLightPath",                 1),
     (UINT32, 1, "__pad8",                         1),
     (UINT32, 1, "__pad9",                         1),
 ]
@@ -852,7 +852,7 @@ FRAMEBUFFERS = {
     "IsSky"                             : (UINT8,     CHANNELS_R,    0),
     "Normal"                            : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
     "NormalGeometry"                    : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
-    "MetallicRoughness"                 : (UNORM8,    CHANNELS_RG,   FRAMEBUF_FLAGS_STORE_PREV),
+    "MetallicRoughness"                 : (UNORM8,    CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
     "DepthWorld"                        : (FLOAT32,   CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
     "DepthGrad"                         : (FLOAT16,   CHANNELS_R,    0),
     "DepthNdc"                          : (FLOAT32,   CHANNELS_R,    0),

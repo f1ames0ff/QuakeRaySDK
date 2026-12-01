@@ -47,6 +47,7 @@ class Framebuffers;
 class GlobalUniform;
 class RenderResolutionHelper;
 class RhiBloomPass;
+class RhiCausticsPass;
 class RhiDecalPass;
 class RhiDistortionPass;
 class RhiFsrPass;
@@ -277,6 +278,21 @@ public:
             const VertexCollector *dynamicCollector = nullptr;
         } godRays;
 
+        struct Caustics
+        {
+            bool enabled = false;
+            float intensity = 0.0f;
+            uint32_t resolution = 0;
+            float extent = 0.0f;
+            uint32_t debugMode = 0;
+            float sunDirection[3] = {};
+            float sunColor[3] = {};
+            uint32_t mode = 1;
+            uint32_t mapResolution = 0;
+            float scale = 0.03f;
+            float radius = 256.0f;
+        } caustics;
+
         // -- the portals (A5.3) --
         // The engine PortalList buffers for this slot: the staging the game's teleport uploads go to
         // and the device-local 4032-byte array the reflrefr's set 9 binds. The skeleton wraps them
@@ -482,6 +498,7 @@ public:
 
     void SetLightShaftVolumePass(RhiLightShaftVolumePass *pPass) { lightShaftVolumePass = pPass; }
     void SetVolumetricSmokePass(RhiVolumetricSmokePass *pPass) { volumetricSmokePass = pPass; }
+    void SetCausticsPass(RhiCausticsPass *pPass) { causticsPass = pPass; }
     void SetGpuParticlePass(RhiGpuParticlePass *pPass) { gpuParticlePass = pPass; }
     void SetDistortionPass(RhiDistortionPass *pPass) { distortionPass = pPass; }
     void SetLensFlarePass(RhiLensFlarePass *pPass) { lensFlarePass = pPass; }
@@ -772,9 +789,35 @@ private:
     // is drawn without shafts.
     RhiShadowMapPass *shadowMapPass = nullptr;
     RhiRtGodRaysPass *godRaysPass = nullptr;
+    RhiCausticsPass *causticsPass = nullptr;
     RhiLightShaftVolumePass *lightShaftVolumePass = nullptr;
     RhiVolumetricSmokePass *volumetricSmokePass = nullptr;
     RhiGpuParticlePass *gpuParticlePass = nullptr;
+
+    bool causticsAnchorValid = false;
+    float causticsAnchorCenter[2] = {};
+    float causticsLastExtent = 0.0f;
+    uint32_t causticsLastResolution = 0;
+    bool warnedCausticsParams = false;
+
+    bool RecordCausticsTrace(nvrhi::ICommandList *commandList,
+                             uint32_t frameIndex,
+                             const SkyFrameInputs &sky,
+                             const ShGlobalUniform *uniform,
+                             const RhiRtPrimaryPass::VertexData &passVertexData);
+    void PrepareDirectPassCaustics(nvrhi::ICommandList *commandList,
+                                   uint32_t frameIndex,
+                                   const SkyFrameInputs &sky,
+                                   const ShGlobalUniform *uniform,
+                                   const RhiRtPrimaryPass::VertexData &passVertexData);
+    bool HasCausticsDiagnostics(const SkyFrameInputs &sky, const ShGlobalUniform *uniform) const;
+    std::function<void(nvrhi::ICommandList *)> BuildComposeOverlayCallback(
+        uint32_t frameIndex,
+        const SkyFrameInputs &sky,
+        bool hasGpuParticles,
+        bool hasLegacySmoke,
+        bool overlayRuns,
+        bool causticsDiagnostics);
 
     bool UseVolumetricSmoke(const SkyFrameInputs &sky) const;
     void AssignSmokeToAccelStructs(const SkyFrameInputs &sky);

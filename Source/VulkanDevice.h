@@ -77,6 +77,7 @@ class RhiCloudsPass;
 class RhiRasterOverlayPass;
 class RhiRasterSkyPass;
 class RhiRtComposePass;
+class RhiCausticsPass;
 class RhiRtDirectPass;
 class RhiGpuParticlePass;
 class RhiLightShaftVolumePass;
@@ -243,6 +244,7 @@ private:
     void CreateDevice(const QrayGpuRequirements &gpuRequirements);
     void CreateNvrhiDevice(const QrayGpuRequirements &gpuRequirements);
     void InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo *info);
+    void InitCausticsPass(const QrInstanceCreateInfo *info);
     void InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *info);
     void InitVolumetricSmokePass(const QrInstanceCreateInfo *info, nvrhi::ITexture *blueNoiseTexture);
     void ConnectVolumetricSmokeEnvironment();
@@ -377,6 +379,7 @@ private:
     std::shared_ptr<RhiMotionBlurPass>      rhiMotionBlurPass;
     std::shared_ptr<RhiShadowMapPass>       rhiShadowMapPass;
     std::shared_ptr<RhiRtGodRaysPass>       rhiRtGodRaysPass;
+    std::shared_ptr<RhiCausticsPass>        rhiCausticsPass;
     std::shared_ptr<RhiLightShaftVolumePass> rhiLightShaftVolumePass;
     std::shared_ptr<RhiVolumetricSmokePass> rhiVolumetricSmokePass;
     std::shared_ptr<RhiGpuParticlePass>     rhiGpuParticlePass;

@@ -19,12 +19,14 @@
 
 #include "RhiFrameContext.h"
 #include "RhiPipeline.h"
+#include "RhiResources.h"
 #include "RhiTextureSource.h"
 #include "RhiTextureTable.h"
 
 #include "../Framebuffers.h"
 #include "../Generated/ShaderCommonC.h"
 #include "../LightManager.h"
+#include "../Shaders/CausticsConstants.h"
 
 #include <algorithm>
 #include <cstring>
@@ -84,13 +86,14 @@ constexpr uint32_t SET_RENDER_CUBEMAP = 8;
 constexpr uint32_t SET_PORTALS = 9;
 constexpr uint32_t SET_VOLUMETRIC = 10;
 constexpr uint32_t SET_RAY_STATS = 11;
-constexpr uint32_t PIPELINE_SET_COUNT = 13;
+constexpr uint32_t SET_CAUSTICS = 13;
+constexpr uint32_t PIPELINE_SET_COUNT = 14;
 
 static_assert(SET_TLAS == 0 && SET_FRAMEBUFFERS == 1 && SET_GLOBAL_UNIFORM == 2 &&
               SET_VERTEX_DATA == 3 && SET_TEXTURES == 4 && SET_RANDOM == 5 &&
               SET_LIGHT_SOURCES == 6 && SET_CUBEMAPS == 7 && SET_RENDER_CUBEMAP == 8 &&
               SET_PORTALS == 9 && SET_VOLUMETRIC == 10 && SET_RAY_STATS == 11 &&
-    PIPELINE_SET_COUNT == 13,
+              SET_CAUSTICS == 13 && PIPELINE_SET_COUNT == 14,
               "the RT set order is frozen by the engine's RT shaders");
 
 // The 12 images `RtRaygenDirect.rgen` references, measured 2026-09-25 with `spirv-dis` over the
@@ -142,6 +145,17 @@ uint32_t GetFramebufferRawBinding(const FramebufferBinding &binding)
     return binding.isUAV ? ShFramebuffers_Bindings[binding.image]
                          : ShFramebuffers_Sampled_Bindings[binding.image];
 }
+
+constexpr uint32_t CAUSTICS_PARAMS_BINDING = 0;
+constexpr uint32_t CAUSTICS_CELL_BINDING = 1;
+constexpr uint32_t CAUSTICS_REFL_CELL_BINDING = 2;
+constexpr uint32_t CAUSTICS_INDEX_BINDING = 3;
+constexpr uint32_t CAUSTICS_REFL_INDEX_BINDING = 4;
+constexpr uint32_t CAUSTICS_MAP_FILTERED_BINDING = 5;
+constexpr uint32_t CAUSTICS_MAP_DEPTH_BINDING = 6;
+constexpr uint32_t CAUSTICS_MAP_PARAMS_BINDING = 7;
+constexpr uint32_t CAUSTICS_PARAMS_STRIDE = 96;
+constexpr uint32_t CAUSTICS_CELL_STRIDE = 80;
 
 // Set 3's bindings: vertex data, indices and the geometry-instance buffer the alpha-tested any-hit
 // (`RtAlphaTest.rahit`) fetches triangles through when a shadow ray enters its group. Binding 5
@@ -389,6 +403,8 @@ RhiRtDirectPass::~RhiRtDirectPass()
         {
             wrap = nullptr;
         }
+        target.causticsSet = nullptr;
+        target.causticsInputs = {};
         std::memset(target.imageHandles, 0, sizeof(target.imageHandles));
         std::memset(target.lightHandles, 0, sizeof(target.lightHandles));
         std::memset(target.lightStagingHandles, 0, sizeof(target.lightStagingHandles));
@@ -398,6 +414,14 @@ RhiRtDirectPass::~RhiRtDirectPass()
 
     lightLayout = nullptr;
     framebufferLayout = nullptr;
+    causticsLayout = nullptr;
+    causticsFallbackSet = nullptr;
+    causticsFallbackCell = nullptr;
+    causticsFallbackIndices = nullptr;
+    causticsFallbackParams = nullptr;
+    causticsFallbackMapFiltered = nullptr;
+    causticsFallbackMapDepth = nullptr;
+    causticsFallbackMapParams = nullptr;
     shadowAnyHitShader = nullptr;
     anyHitShader = nullptr;
     closestHitShader = nullptr;
@@ -495,74 +519,20 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The two layouts this module owns. Both carry the ray-tracing visibility, for the reason
-    // RhiDebugTracePass documents: the acceleration-structure-read barrier names the compute stage
-    // too (vulkan-constants.cpp:282-285) and this device has no rayQuery feature to make that
-    // legal (the A3.1 fix). The set-6 light layout additionally spans the vertex and compute
-    // stages, which the raster overlay's smoke vertex shader needs (see its block below).
+    // The layouts this module owns: set 1, set 6, and set 13 (caustics).
+    if (!CreateBindingLayouts())
     {
-        // Set 1: one item per image of `RtgDirect`, at the engine's raw binding of that image. A
-        // partial layout in the same sense the primary's set 1 is - only the 12 bindings the
-        // raygen declares have an item. Both kinds keep NVRHI's default shader-resource offset (0)
-        // and the UAV offset is set to 0 explicitly (its default is 384, nvrhi.h:2063-2066), so an
-        // item's slot is exactly the raw binding the generated arrays carry.
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(0)
-                                   .setUnorderedAccessViewOffset(0));
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-        {
-            const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
-
-            desc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
-                             ? nvrhi::BindingLayoutItem::Texture_UAV(rawBinding)
-                             : nvrhi::BindingLayoutItem::Texture_SRV(rawBinding));
-        }
-
-        framebufferLayout = device->createBindingLayout(desc);
-    }
-    {
-        // Set 6: the five light buffers at their raw bindings, the same offsets as set 1. The
-        // statistics buffer is the only UAV item; the other four are structured SRVs. The partial
-        // shape is right here too: the engine's layout has nine items, the raygen declares five.
-        // The vertex and compute stages are added to the ray-tracing visibility because the raster
-        // overlay's smoke shaders read the light list from their vertex stage, exactly as the
-        // engine's own set-6 layout spans VK_SHADER_STAGE_RAYGEN|COMPUTE|VERTEX
-        // (LightManager.cpp:1054); without them their pipeline creation fails with
-        // VUID-VkGraphicsPipelineCreateInfo-layout-07988.
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Vertex |
-                          nvrhi::ShaderType::Pixel | nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(0)
-                                   .setUnorderedAccessViewOffset(0));
-
-        for (uint32_t i = 0; i < LIGHT_BUFFER_COUNT; i++)
-        {
-            desc.addItem(LIGHT_BUFFER_BINDINGS[i].isUAV
-                             ? nvrhi::BindingLayoutItem::StructuredBuffer_UAV(LIGHT_BUFFER_BINDINGS[i].binding)
-                             : nvrhi::BindingLayoutItem::StructuredBuffer_SRV(LIGHT_BUFFER_BINDINGS[i].binding));
-        }
-
-        lightLayout = device->createBindingLayout(desc);
-    }
-
-    if (framebufferLayout == nullptr || lightLayout == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create a direct RT pass binding layout");
         return false;
     }
 
     // The pipeline: one raygen (RGenDirect, no specialization), the engine's two miss shaders as
     // two GENERAL groups, and the engine's two hit groups in the order the instance records address
-    // (fully opaque first, alpha tested second). The twelve layouts are added in set order; the
-    // shared positions (0, 2, 3, 5, 7, 8, 9, 10, 11) are the primary pass's own handles, and set 4
-    // is the table's layout, so a set of the host's or the primary's makes it through
-    // validation-commandlist.cpp:509-520. Per-shader and per-hit-group binding layouts stay null -
-    // the Vulkan backend rejects them with NotSupported (vulkan-raytracing.cpp:1531-1535,
-    // :1543-1547).
+    // (fully opaque first, alpha tested second). The fourteen layouts are added in set order; the
+    // shared positions (0, 2, 3, 5, 7, 8, 9, 10, 11) are the primary pass's own handles, set 4 is
+    // the table's layout, set 12 is cloud shadows, and set 13 is this module's caustics layout, so
+    // a set of the host's or the primary's makes it through validation-commandlist.cpp:509-520.
+    // Per-shader and per-hit-group binding layouts stay null - the Vulkan backend rejects them with
+    // NotSupported (vulkan-raytracing.cpp:1531-1535, :1543-1547).
     {
         if (!cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
         {
@@ -604,7 +574,8 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
         desc.addBindingLayout(primaryPass->GetHoleLayout());           // 9
         desc.addBindingLayout(primaryPass->GetHoleLayout());           // 10
         desc.addBindingLayout(primaryPass->GetRayStatsLayout());       // 11
-        desc.addBindingLayout(cloudShadowBinding.GetLayout());
+        desc.addBindingLayout(cloudShadowBinding.GetLayout());         // 12
+        desc.addBindingLayout(causticsLayout);                         // 13
 
         desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
         desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);
@@ -650,6 +621,165 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
 
     created = true;
     return true;
+}
+
+bool RhiRtDirectPass::CreateBindingLayouts()
+{
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(0)
+                                   .setUnorderedAccessViewOffset(0));
+
+        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+        {
+            const uint32_t rawBinding = GetFramebufferRawBinding(FRAMEBUFFER_BINDINGS[i]);
+
+            desc.addItem(FRAMEBUFFER_BINDINGS[i].isUAV
+                             ? nvrhi::BindingLayoutItem::Texture_UAV(rawBinding)
+                             : nvrhi::BindingLayoutItem::Texture_SRV(rawBinding));
+        }
+
+        framebufferLayout = device->createBindingLayout(desc);
+    }
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Vertex |
+                          nvrhi::ShaderType::Pixel | nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(0)
+                                   .setUnorderedAccessViewOffset(0));
+
+        for (uint32_t i = 0; i < LIGHT_BUFFER_COUNT; i++)
+        {
+            desc.addItem(LIGHT_BUFFER_BINDINGS[i].isUAV
+                             ? nvrhi::BindingLayoutItem::StructuredBuffer_UAV(LIGHT_BUFFER_BINDINGS[i].binding)
+                             : nvrhi::BindingLayoutItem::StructuredBuffer_SRV(LIGHT_BUFFER_BINDINGS[i].binding));
+        }
+
+        lightLayout = device->createBindingLayout(desc);
+    }
+
+    if (framebufferLayout == nullptr || lightLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create a direct RT pass binding layout");
+        return false;
+    }
+
+    return CreateCausticsResources();
+}
+
+bool RhiRtDirectPass::CreateCausticsResources()
+{
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(0)
+                                   .setUnorderedAccessViewOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(CAUSTICS_PARAMS_BINDING));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(CAUSTICS_CELL_BINDING));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(CAUSTICS_REFL_CELL_BINDING));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(CAUSTICS_INDEX_BINDING));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(CAUSTICS_REFL_INDEX_BINDING));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(CAUSTICS_MAP_FILTERED_BINDING));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(CAUSTICS_MAP_DEPTH_BINDING));
+        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(CAUSTICS_MAP_PARAMS_BINDING));
+
+        causticsLayout = device->createBindingLayout(desc);
+    }
+
+    if (causticsLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the direct RT pass caustics binding layout");
+        return false;
+    }
+
+    nvrhi::BufferDesc cellDesc;
+    cellDesc.byteSize = CAUSTICS_CELL_STRIDE;
+    cellDesc.structStride = CAUSTICS_CELL_STRIDE;
+    cellDesc.canHaveUAVs = true;
+    cellDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+    cellDesc.keepInitialState = true;
+    cellDesc.debugName = "RhiRtDirectPass caustics cell fallback";
+
+    causticsFallbackCell = rhi::createBuffer(device, cellDesc, cellDesc.debugName);
+
+    nvrhi::BufferDesc indexDesc = cellDesc;
+    indexDesc.byteSize = (CAUSTICS_INDEX_HEADER_WORDS + 2u) * sizeof(uint32_t);
+    indexDesc.structStride = sizeof(uint32_t);
+    indexDesc.debugName = "RhiRtDirectPass caustics indices fallback";
+    causticsFallbackIndices = rhi::createBuffer(device, indexDesc, indexDesc.debugName);
+
+    nvrhi::BufferDesc paramsDesc;
+    paramsDesc.byteSize = CAUSTICS_PARAMS_STRIDE;
+    paramsDesc.structStride = CAUSTICS_PARAMS_STRIDE;
+    paramsDesc.canHaveUAVs = true;
+    paramsDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+    paramsDesc.keepInitialState = true;
+    paramsDesc.debugName = "RhiRtDirectPass caustics params fallback";
+    causticsFallbackParams = rhi::createBuffer(device, paramsDesc, paramsDesc.debugName);
+
+    nvrhi::BufferDesc mapDesc;
+    mapDesc.byteSize = sizeof(uint32_t);
+    mapDesc.structStride = sizeof(uint32_t);
+    mapDesc.canHaveUAVs = true;
+    mapDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+    mapDesc.keepInitialState = true;
+    mapDesc.debugName = "RhiRtDirectPass caustics map fallback";
+    causticsFallbackMapFiltered = rhi::createBuffer(device, mapDesc, mapDesc.debugName);
+    causticsFallbackMapDepth = rhi::createBuffer(device, mapDesc, mapDesc.debugName);
+
+    nvrhi::BufferDesc mapParamsDesc;
+    mapParamsDesc.byteSize = CAUSTICS_MAP_PARAMS_STRIDE;
+    mapParamsDesc.structStride = CAUSTICS_MAP_PARAMS_STRIDE;
+    mapParamsDesc.canHaveUAVs = true;
+    mapParamsDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+    mapParamsDesc.keepInitialState = true;
+    mapParamsDesc.debugName = "RhiRtDirectPass caustics map params fallback";
+    causticsFallbackMapParams = rhi::createBuffer(device, mapParamsDesc, mapParamsDesc.debugName);
+
+    if (causticsFallbackCell == nullptr || causticsFallbackParams == nullptr ||
+        causticsFallbackIndices == nullptr || causticsFallbackMapFiltered == nullptr ||
+        causticsFallbackMapDepth == nullptr || causticsFallbackMapParams == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the direct RT pass caustics fallback buffers");
+        return false;
+    }
+
+    nvrhi::BindingSetDesc setDesc;
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(CAUSTICS_PARAMS_BINDING,
+                                                                causticsFallbackParams));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(CAUSTICS_CELL_BINDING,
+                                                                causticsFallbackCell));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(CAUSTICS_REFL_CELL_BINDING,
+                                                                causticsFallbackCell));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(CAUSTICS_INDEX_BINDING,
+                                                                causticsFallbackIndices));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(CAUSTICS_REFL_INDEX_BINDING,
+                                                                causticsFallbackIndices));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(CAUSTICS_MAP_FILTERED_BINDING,
+                                                                causticsFallbackMapFiltered));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(CAUSTICS_MAP_DEPTH_BINDING,
+                                                                causticsFallbackMapDepth));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(CAUSTICS_MAP_PARAMS_BINDING,
+                                                                causticsFallbackMapParams));
+
+    causticsFallbackSet = device->createBindingSet(setDesc, causticsLayout);
+
+    if (causticsFallbackSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the direct RT pass caustics fallback set");
+        return false;
+    }
+
+    return true;
+}
+
+void RhiRtDirectPass::SetCausticsInputs(const CausticsInputs &inputs)
+{
+    causticsInputs = inputs;
 }
 
 void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
@@ -831,6 +961,8 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
+    const nvrhi::BindingSetHandle causticsSet = ResolveCausticsSet(pCommandList, target);
+
     // The image state contract, spelled out on Render in the header: the engine leaves every
     // framebuffer image in VK_IMAGE_LAYOUT_GENERAL - NVRHI's UnorderedAccess - and this native
     // wrap keeps no state between command lists (RhiTextureSource.h), so every list announces that
@@ -849,11 +981,11 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
     // repeated call is a no-op.
     textureTable->TrackPendingTextures(pCommandList);
 
-    // The twelve sets, in the layout order the pipeline was built with; the pinned backend's legacy
-    // binding mode binds the list positionally (vulkan-resource-bindings.cpp:940-958). Sets 5, 7, 8,
-    // 9 and 10 are the primary's empty set: neither the raygen nor any hit/miss stage of this
-    // pipeline declares those sets, but the automatic-barrier pass dereferences every entry, so a
-    // real set has to fill each position.
+    // The fourteen sets, in the layout order the pipeline was built with; the pinned backend's
+    // legacy binding mode binds the list positionally (vulkan-resource-bindings.cpp:940-958). Sets
+    // 5, 7, 8, 9 and 10 are the primary's empty set: neither the raygen nor any hit/miss stage of
+    // this pipeline declares those sets, but the automatic-barrier pass dereferences every entry, so
+    // a real set has to fill each position.
     nvrhi::rt::State state;
     state.setShaderTable(shaderTable);
     state.addBindingSet(target.tlasSet);                  // 0
@@ -868,7 +1000,8 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(primaryPass->GetHoleSet());       // 9
     state.addBindingSet(primaryPass->GetHoleSet());       // 10
     state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex)); // 11
-    state.addBindingSet(cloudShadowBinding.GetSet());
+    state.addBindingSet(cloudShadowBinding.GetSet());             // 12
+    state.addBindingSet(causticsSet);                             // 13
 
     pCommandList->setRayTracingState(state);
 
@@ -957,6 +1090,10 @@ void RhiRtDirectPass::ReleaseTarget(Target &target)
         {
             frameContext->Retire(target.vertexDataSet);
         }
+        if (target.causticsSet != nullptr)
+        {
+            frameContext->Retire(target.causticsSet);
+        }
     }
 
     target.tlasSet = nullptr;
@@ -964,6 +1101,8 @@ void RhiRtDirectPass::ReleaseTarget(Target &target)
     target.uniformSet = nullptr;
     target.uniformBuffer = nullptr;
     target.vertexDataSet = nullptr;
+    target.causticsSet = nullptr;
+    target.causticsInputs = {};
 
     for (nvrhi::IBuffer *&buffer : target.vertexBuffers)
     {
@@ -1156,6 +1295,158 @@ bool RhiRtDirectPass::PrepareVertexDataSet(Target &target, const RhiRtPrimaryPas
     }
 
     return true;
+}
+
+namespace
+{
+
+constexpr uint32_t CAUSTICS_BUFFER_COUNT = 8;
+
+struct CausticsBufferSlot
+{
+    nvrhi::IBuffer *buffer;
+    uint32_t expectedStride;
+    uint32_t binding;
+};
+
+void CollectCausticsSlots(const RhiRtDirectPass::CausticsInputs &inputs,
+                          CausticsBufferSlot outSlots[CAUSTICS_BUFFER_COUNT])
+{
+    outSlots[0] = { inputs.paramsBuffer, CAUSTICS_PARAMS_STRIDE, CAUSTICS_PARAMS_BINDING };
+    outSlots[1] = { inputs.cellBuffer, CAUSTICS_CELL_STRIDE, CAUSTICS_CELL_BINDING };
+    outSlots[2] = { inputs.reflCellBuffer, CAUSTICS_CELL_STRIDE, CAUSTICS_REFL_CELL_BINDING };
+    outSlots[3] = { inputs.indexBuffer, sizeof(uint32_t), CAUSTICS_INDEX_BINDING };
+    outSlots[4] = { inputs.reflIndexBuffer, sizeof(uint32_t), CAUSTICS_REFL_INDEX_BINDING };
+    outSlots[5] = { inputs.mapFilteredBuffer, sizeof(uint32_t), CAUSTICS_MAP_FILTERED_BINDING };
+    outSlots[6] = { inputs.mapDepthBuffer, sizeof(uint32_t), CAUSTICS_MAP_DEPTH_BINDING };
+    outSlots[7] = { inputs.mapParamsBuffer, CAUSTICS_MAP_PARAMS_STRIDE, CAUSTICS_MAP_PARAMS_BINDING };
+}
+
+bool HasAllCausticsBuffers(const RhiRtDirectPass::CausticsInputs &inputs)
+{
+    CausticsBufferSlot slots[CAUSTICS_BUFFER_COUNT] = {};
+    CollectCausticsSlots(inputs, slots);
+    for (uint32_t i = 0; i < CAUSTICS_BUFFER_COUNT; i++)
+    {
+        if (slots[i].buffer == nullptr)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HasSameCausticsBuffers(const RhiRtDirectPass::CausticsInputs &a,
+                            const RhiRtDirectPass::CausticsInputs &b)
+{
+    CausticsBufferSlot slotsA[CAUSTICS_BUFFER_COUNT] = {};
+    CausticsBufferSlot slotsB[CAUSTICS_BUFFER_COUNT] = {};
+    CollectCausticsSlots(a, slotsA);
+    CollectCausticsSlots(b, slotsB);
+    for (uint32_t i = 0; i < CAUSTICS_BUFFER_COUNT; i++)
+    {
+        if (slotsA[i].buffer != slotsB[i].buffer)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HasValidCausticsStrides(const RhiRtDirectPass::CausticsInputs &inputs)
+{
+    CausticsBufferSlot slots[CAUSTICS_BUFFER_COUNT] = {};
+    CollectCausticsSlots(inputs, slots);
+    for (uint32_t i = 0; i < CAUSTICS_BUFFER_COUNT; i++)
+    {
+        if (slots[i].buffer->getDesc().structStride != slots[i].expectedStride)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool RhiRtDirectPass::PrepareCausticsSet(Target &target, const CausticsInputs &inputs)
+{
+    if (target.causticsSet != nullptr && HasSameCausticsBuffers(target.causticsInputs, inputs))
+    {
+        return true;
+    }
+
+    // The backend asserts a non-zero structStride when a structured-buffer binding is written
+    // (vulkan-resource-bindings.cpp:535-536) and the validation device refuses it too
+    // (validation-device.cpp:1693-1699); a wrong stride is a host-side setup error, and the safe
+    // answer is the fallback set, not a failed dispatch.
+    if (!HasValidCausticsStrides(inputs))
+    {
+        if (!warnedBadCaustics)
+        {
+            warnedBadCaustics = true;
+            LogMessage(print, "Warning: RHI: the direct RT pass needs the caustics buffers with "
+                              "80-byte photons, 4-byte indices, 96-byte params and 80-byte map params strides");
+        }
+        return false;
+    }
+
+    if (target.causticsSet != nullptr)
+    {
+        frameContext->Retire(target.causticsSet);
+    }
+    target.causticsSet = nullptr;
+
+    CausticsBufferSlot slots[CAUSTICS_BUFFER_COUNT] = {};
+    CollectCausticsSlots(inputs, slots);
+
+    nvrhi::BindingSetDesc setDesc;
+    for (uint32_t i = 0; i < CAUSTICS_BUFFER_COUNT; i++)
+    {
+        setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(slots[i].binding, slots[i].buffer));
+    }
+
+    target.causticsSet = device->createBindingSet(setDesc, causticsLayout);
+
+    if (target.causticsSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the direct RT pass caustics binding set");
+        return false;
+    }
+
+    target.causticsInputs = inputs;
+    return true;
+}
+
+nvrhi::BindingSetHandle RhiRtDirectPass::ResolveCausticsSet(nvrhi::ICommandList *pCommandList, Target &target)
+{
+    nvrhi::BindingSetHandle causticsSet = causticsFallbackSet;
+
+    if (causticsInputs.traceValid &&
+        HasAllCausticsBuffers(causticsInputs) &&
+        PrepareCausticsSet(target, causticsInputs))
+    {
+        causticsSet = target.causticsSet;
+    }
+
+    if (!causticsFallbackCleared)
+    {
+        pCommandList->clearBufferUInt(causticsFallbackCell, 0);
+        pCommandList->clearBufferUInt(causticsFallbackParams, 0);
+        pCommandList->clearBufferUInt(causticsFallbackIndices, UINT32_MAX);
+        pCommandList->clearBufferUInt(causticsFallbackMapFiltered, 0);
+        pCommandList->clearBufferUInt(causticsFallbackMapDepth, UINT32_MAX);
+        pCommandList->clearBufferUInt(causticsFallbackMapParams, 0);
+        pCommandList->setBufferState(causticsFallbackCell, nvrhi::ResourceStates::ShaderResource);
+        pCommandList->setBufferState(causticsFallbackIndices, nvrhi::ResourceStates::ShaderResource);
+        pCommandList->setBufferState(causticsFallbackParams, nvrhi::ResourceStates::ShaderResource);
+        pCommandList->setBufferState(causticsFallbackMapFiltered, nvrhi::ResourceStates::ShaderResource);
+        pCommandList->setBufferState(causticsFallbackMapDepth, nvrhi::ResourceStates::ShaderResource);
+        pCommandList->setBufferState(causticsFallbackMapParams, nvrhi::ResourceStates::ShaderResource);
+        causticsFallbackCleared = true;
+    }
+
+    return causticsSet;
 }
 
 bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,

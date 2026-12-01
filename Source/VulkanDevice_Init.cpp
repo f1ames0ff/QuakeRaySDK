@@ -71,6 +71,7 @@
 #include "RHI/RhiRasterOverlayPass.h"
 #include "RHI/RhiRasterSkyPass.h"
 #include "RHI/RhiRtComposePass.h"
+#include "RHI/RhiCausticsPass.h"
 #include "RHI/RhiPipeline.h"
 #include "RHI/RhiRtDirectPass.h"
 #include "RHI/RhiGpuParticlePass.h"
@@ -179,6 +180,18 @@ void VulkanDevice::InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo 
         rhiGpuParticlePass->SetBorrowedLayouts(
             rhiRtDirectPass->GetLightLayout(),
             rhiRtPrimaryPass->GetRayStatsLayout());
+    }
+}
+
+void VulkanDevice::InitCausticsPass(const QrInstanceCreateInfo *info)
+{
+    rhiCausticsPass = std::make_shared<RhiCausticsPass>();
+    if (!rhiCausticsPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
+                                 rhiTextureTable.get(), info->pShaderFolderPath,
+                                 [this](const char *pMessage) { Print(pMessage); }))
+    {
+        rhiCausticsPass.reset();
+        Print("Warning: RHI: the caustics pass is unavailable, the frame is drawn without caustics");
     }
 }
 
@@ -550,6 +563,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
 
                 if (rhiRtPrimaryPass != nullptr)
                 {
+                    InitCausticsPass(info);
                     rhiRtDirectPass = std::make_shared<RhiRtDirectPass>();
                     if (!rhiRtDirectPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
                                                  rhiTextureTable.get(), scene->GetLightManager().get(),
@@ -700,6 +714,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
 
             nvrhiFrameSkeleton->SetLightShaftVolumePass(rhiLightShaftVolumePass.get());
             nvrhiFrameSkeleton->SetVolumetricSmokePass(rhiVolumetricSmokePass.get());
+            nvrhiFrameSkeleton->SetCausticsPass(rhiCausticsPass.get());
             WireOpticalPassesToSkeleton();
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
             swapchain->Subscribe(nvrhiFrameSkeleton);
@@ -777,6 +792,7 @@ void VulkanDevice::Destroy() noexcept
     rhiDistortionPass.reset();
     rhiBloomPass.reset();
     rhiRtGodRaysPass.reset();
+    rhiCausticsPass.reset();
     rhiLightShaftVolumePass.reset();
     rhiVolumetricSmokePass.reset();
     rhiGpuParticlePass.reset();

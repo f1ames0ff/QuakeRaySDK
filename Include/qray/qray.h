@@ -2042,10 +2042,25 @@ typedef struct QrDrawFrameReflectRefractParams
 
     QrBool32    portalNormalTwirl;
 
+    QrBool32    waterLightPath;
     QrBool32    glassShadows;
     QrBool32    glassDenoise;
     QrBool32    glassParticles;
 } QrDrawFrameReflectRefractParams;
+
+/* Spatial bounds/scale values use meters / inverse meters in host-world coordinates. */
+typedef struct QrDrawFrameCausticsParams
+{
+    QrBool32    enabled;
+    float       intensity;
+    uint32_t    resolution;
+    float       extent; /* meters */
+    uint32_t    debugMode;
+    uint32_t    mode;
+    uint32_t    mapResolution;
+    float       scale; /* inverse meters */
+    float       radius; /* meters */
+} QrDrawFrameCausticsParams;
 
 typedef enum QrRenderUpscaleTechnique
 {
@@ -2121,6 +2136,7 @@ typedef struct QrDrawFrameInfo
     const QrDrawFrameTonemappingParams          *pTonemappingParams;
     const QrDrawFrameBloomParams                *pBloomParams;
     const QrDrawFrameReflectRefractParams       *pReflectRefractParams;
+    const QrDrawFrameCausticsParams             *pCausticsParams;
     const QrDrawFrameSkyParams                  *pSkyParams;
     const QrDrawFrameTexturesParams             *pTexturesParams;
     const QrDrawFrameLevelFogParams             *pLevelFogParams;

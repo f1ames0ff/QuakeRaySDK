@@ -84,6 +84,7 @@ struct SpatialFrameDrawStorage
     QrDrawFrameVolumetricParams volumetric;
     QrDrawFrameLevelFogParams levelFog;
     QrDrawFrameReflectRefractParams reflectRefract;
+    QrDrawFrameCausticsParams caustics;
     QrDrawFrameSkyParams sky;
     QrDrawFramePostEffectsParams postEffects;
     QrPostEffectsNearDofParams nearDof;

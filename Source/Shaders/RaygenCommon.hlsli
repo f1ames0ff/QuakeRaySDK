@@ -499,6 +499,103 @@ float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool i
     return transmittance;
 }
 
+float3 traceSunWaterFactor(const Surface surf, const float3 lightPosition, const uint receiverMedia)
+{
+    if (receiverMedia != MEDIA_TYPE_WATER && receiverMedia != MEDIA_TYPE_ACID)
+    {
+        return (float3)1.0;
+    }
+
+    const float3 toLight = lightPosition - surf.position;
+    const float distance = length(toLight);
+
+    if (distance <= 0.0)
+    {
+        return (float3)1.0;
+    }
+
+    const float3 I = toLight / distance;
+
+    // The closest water/acid interface between the receiver and the light. The query keeps the
+    // closest-hit semantics: traversal order is not distance order, and the flat-interface
+    // correction needs the nearest boundary, not an arbitrary committed one.
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+
+    RayDesc rayDesc;
+    rayDesc.Origin    = surf.position + surf.toViewerDir * RAY_ORIGIN_LEAK_BIAS;
+    rayDesc.Direction = I;
+    rayDesc.TMin      = SHADOW_RAY_EPS;
+    rayDesc.TMax      = distance;
+
+    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, INSTANCE_MASK_REFRACT, rayDesc);
+
+    while (query.Proceed())
+    {
+    }
+
+    // A glass surface or no boundary at all leaves the analytic path unresolved; the conservative
+    // fallback is full transmission rather than an invented absorption or Fresnel term.
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    {
+        return (float3)1.0;
+    }
+
+    const ShTriangle hitTriangle = getTriangle((int)query.CommittedInstanceIndex(),
+                                               (int)query.CommittedInstanceID(),
+                                               (int)query.CommittedGeometryIndex(),
+                                               (int)query.CommittedPrimitiveIndex());
+
+    const uint hitMedia = getMediaTypeFromFlags(hitTriangle.geometryInstanceFlags);
+
+    if (hitMedia != MEDIA_TYPE_WATER && hitMedia != MEDIA_TYPE_ACID)
+    {
+        return (float3)1.0;
+    }
+
+    const float2 bary = query.CommittedTriangleBarycentrics();
+    const float3 baryWeights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
+
+    const float3 hitPosition = mul(hitTriangle.positions, baryWeights);
+
+    float3 normal = normalize(mul(hitTriangle.normals, baryWeights));
+    if (dot(normal, I) > 0.0)
+    {
+        normal = -normal;
+    }
+
+    // Air-to-water Snell refraction of the receiver-to-light direction. The refracted vector is
+    // the reverse of the measured in-water travel direction: it points from the interface back
+    // toward the receiver, so the receiver-to-interface segment runs along +Iw.
+    const float hitIor = getIndexOfRefraction(hitMedia);
+    const float3 Iw = refract(I, normal, 1.0 / hitIor);
+
+    if (dot(Iw, Iw) <= 0.0)
+    {
+        return (float3)1.0;
+    }
+
+    const float denominator = dot(Iw, normal);
+    if (denominator == 0.0)
+    {
+        return (float3)1.0;
+    }
+
+    const float dWater = dot(hitPosition - surf.position, normal) / denominator;
+
+    if (!(dWater > 0.0) || isinf(dWater) || isnan(dWater))
+    {
+        return (float3)1.0;
+    }
+
+    // The air->water Fresnel pair plus the receiver medium's extinction over the in-water
+    // segment. dot(Iw, Iw) > 0 already proved the refraction is not a total internal reflection,
+    // so the transmitted fraction is a physical one.
+    const float fresnel = getFresnelSchlick(1.0, hitIor, I, normal);
+    const float3 transmittance = getMediaTransmittance(receiverMedia, dWater);
+
+    return transmittance * (1.0 - fresnel);
+}
+
 float3 traceVisibility(const Surface surf, const float3 lightPosition, uint lightIndex)
 {
     const float3 start = surf.position + surf.toViewerDir * RAY_ORIGIN_LEAK_BIAS;

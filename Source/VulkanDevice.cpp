@@ -450,6 +450,35 @@ void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
     PopulateGodRaysWorldBounds(scene, frameIndex, out);
 }
 
+void PopulateCausticsInputs(const QrDrawFrameInfo &drawInfo,
+                            Scene &scene,
+                            NvrhiFrameSkeleton::SkyFrameInputs::Caustics &out)
+{
+    const QrDrawFrameCausticsParams *caustics = drawInfo.pCausticsParams;
+    float sunColor[3] = {}, sunDir[3] = {}, sunAngularRadius = 0.0047f;
+    const bool sunExists = scene.GetLightManager()->GetLastDirectionalLight(sunColor, sunDir, &sunAngularRadius);
+
+    out.enabled = (caustics != nullptr) && (caustics->enabled != 0) &&
+                  (caustics->resolution > 0) && sunExists;
+    out.intensity = (caustics != nullptr) ? std::max(caustics->intensity, 0.0f) : 0.0f;
+    out.resolution = (caustics != nullptr) ? caustics->resolution : 0u;
+    out.extent = (caustics != nullptr) ? caustics->extent : 0.0f;
+    out.debugMode = (caustics != nullptr) ? caustics->debugMode : 0u;
+    out.mode = (caustics != nullptr) ? caustics->mode : 1u;
+    out.mapResolution = (caustics != nullptr) ? caustics->mapResolution : 0u;
+    out.scale = (caustics != nullptr) ? caustics->scale : 0.03f;
+    out.radius = (caustics != nullptr) ? caustics->radius : 256.0f;
+
+    if (out.enabled)
+    {
+        for (int k = 0; k < 3; k++)
+        {
+            out.sunDirection[k] = -sunDir[k];
+            out.sunColor[k] = sunColor[k];
+        }
+    }
+}
+
 void NormalizeDirectionOrFallback(const float inVec[3], const float fallback[3], float outVec[3])
 {
     const float x = std::isfinite(inVec[0]) ? inVec[0] : 0.0f;
@@ -1344,6 +1373,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->glassParticles                 = !!rr.glassParticles;
 
         gu->twirlPortalNormal = !!rr.portalNormalTwirl;
+        gu->waterLightPath    = !!rr.waterLightPath;
     }
     else
     {
@@ -1387,6 +1417,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->glassParticles                 = false;
 
         gu->twirlPortalNormal = false;
+        gu->waterLightPath    = false;
     }
 
     gu->rayCullBackFaces  = rayCullBackFacingTriangles ? 1 : 0;
@@ -1837,6 +1868,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     if (!drawInfo.renderUiOnly)
     {
         PopulateGodRaysInputs(drawInfo, frameIndex, globalUniform, *scene, sky.godRays);
+        PopulateCausticsInputs(drawInfo, *scene, sky.caustics);
     }
 
     sky.portalStaging = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(portalList->GetStagingBuffer(frameIndex)));

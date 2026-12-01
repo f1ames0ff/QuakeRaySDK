@@ -17,6 +17,8 @@
 
 #define MATERIAL_MAX_ALBEDO_LAYERS 0
 
+#include "ProjectedCaustics.hlsli"
+
 #define DESC_SET_TLAS 0
 #define DESC_SET_FRAMEBUFFERS 1
 #define DESC_SET_GLOBAL_UNIFORM 2
@@ -26,8 +28,10 @@
 #define DESC_SET_LIGHT_SOURCES 6
 #define DESC_SET_RAY_STATS 11
 #define DESC_SET_CLOUD_SHADOW 12
+#define DESC_SET_CAUSTICS 13
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_DIRECT)
 #include "RaygenCommon.hlsli"
+#include "Caustics.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Q2LightLists.hlsli"
 #include "GlobalLightSampling.hlsli"
@@ -37,6 +41,22 @@
 #define Q2_RNG_LIGHT_POINT 208
 #define Q2_RNG_LIGHT_MEMBER 216
 #define Q2_RNG_SUN_DISK 212
+
+[[vk::binding(0, DESC_SET_CAUSTICS)]] StructuredBuffer<CausticsParams_BT> causticsParams;
+[[vk::binding(1, DESC_SET_CAUSTICS)]] StructuredBuffer<CausticsPhoton> causticsPhotons;
+[[vk::binding(2, DESC_SET_CAUSTICS)]] StructuredBuffer<CausticsPhoton> causticsReflPhotons;
+[[vk::binding(3, DESC_SET_CAUSTICS)]] StructuredBuffer<uint> causticsIndices;
+[[vk::binding(4, DESC_SET_CAUSTICS)]] StructuredBuffer<uint> causticsReflIndices;
+[[vk::binding(5, DESC_SET_CAUSTICS)]] StructuredBuffer<uint> causticsMap;
+[[vk::binding(6, DESC_SET_CAUSTICS)]] StructuredBuffer<uint> causticsMapDepth;
+[[vk::binding(7, DESC_SET_CAUSTICS)]] StructuredBuffer<CausticsMapParams_BT> causticsMapParams;
+
+// The receiver medium of the packed pixel, decoded from the normalized byte the primary G-buffer
+// stores in MetallicRoughness.z (media / 3.0, contract of the RGBA8 metadata route).
+uint loadReceiverMedia(const int2 pix)
+{
+    return (uint)round(framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).z * 3.0);
+}
 
 #define Q2_DIRECT_MAX_SPHERE_SOLID_ANGLE (2.0 * M_PI)
 
@@ -200,9 +220,111 @@ void main()
 
         float3 d, s;
         shade(surf, sunLight, 1.0, d, s);
-        const float3 sunSpec = s * sunVis;
-        directDiffuse += d * sunVis;
-        directSpecular += sunSpec;
+
+        const uint receiverMedia = loadReceiverMedia(pix);
+        const bool underwaterReceiver =
+            receiverMedia == MEDIA_TYPE_WATER || receiverMedia == MEDIA_TYPE_ACID;
+
+        const CausticsParams_BT caustics = causticsParams[0];
+        const bool traceValid = (caustics.gridSize.z & CAUSTICS_FLAG_TRACE_VALID) != 0u &&
+                                caustics.gridSize.y == CAUSTICS_DEBUG_OFF;
+
+        const bool projectedCaustics = (caustics.gridSize.z & CAUSTICS_FLAG_PROJECTED) != 0u;
+        const float causticsScale = caustics.gatherParams.w > 0.0 ? caustics.gatherParams.w : 0.03;
+        const float causticsFlowTime = globalUniform.time * globalUniform.waterWaveSpeed;
+        const float causticsRadius = max(caustics.sourceMinAndStep.w, 1.0);
+        const bool nearCaustics =
+            distance(surf.position, globalUniform.cameraPosition.xyz) <= causticsRadius;
+
+        float3 sunSpec = (float3)0.0;
+        if (underwaterReceiver && globalUniform.waterLightPath != 0u)
+        {
+            const float3 waterFactor = traceSunWaterFactor(surf, sunLight.position, receiverMedia);
+            sunSpec = s * sunVis * waterFactor;
+            directSpecular += sunSpec;
+
+            if (projectedCaustics)
+            {
+                const float strength = saturate(caustics.sunDirection.w * 0.25);
+                if (surf.normalGeom.z > 0.25)
+                {
+                    const float pattern = causticsProjectedFloor(surf.position, causticsScale, causticsFlowTime);
+                    directDiffuse += d * waterFactor * (1.0 + strength * pattern);
+                }
+                else if (nearCaustics)
+                {
+                    const float pattern = causticsProjectedWall(surf.position, surf.normalGeom,
+                                                                causticsScale, causticsFlowTime);
+                    directDiffuse += d * waterFactor * (1.0 + strength * pattern * 0.35);
+                }
+                else
+                {
+                    directDiffuse += d * waterFactor;
+                }
+            }
+            else
+            {
+                float3 causticIrradiance = (float3)0.0;
+                float photonCount = 0.0;
+                bool causticsValid = false;
+                if (traceValid && receiverMedia == MEDIA_TYPE_WATER)
+                {
+                    if ((caustics.gridSize.z & CAUSTICS_FLAG_MAP) != 0u)
+                    {
+                        float mapIrradiance;
+                        if (causticsSampleMap(surf.position, surf.normalGeom, causticsMapParams[0],
+                                              causticsMap, causticsMapDepth, mapIrradiance))
+                        {
+                            causticIrradiance = caustics.sunColor.rgb * min(mapIrradiance, 4.0);
+                            causticsValid = true;
+                        }
+                    }
+                    else
+                    {
+                        causticsValid = gatherCausticsPhotons(surf.position, surf.normalGeom, caustics,
+                                                              causticsPhotons, causticsIndices,
+                                                              causticIrradiance, photonCount);
+                    }
+                }
+
+                if (causticsValid)
+                {
+                    directDiffuse += boostChroma(causticIrradiance) * (1.0 / M_PI) * caustics.sunDirection.w;
+                }
+                else
+                {
+                    directDiffuse += d * sunVis * waterFactor;
+                }
+            }
+        }
+        else
+        {
+            directDiffuse += d * sunVis;
+            sunSpec = s * sunVis;
+            directSpecular += sunSpec;
+
+            if (!underwaterReceiver && projectedCaustics && nearCaustics &&
+                (caustics.gridSize.z & CAUSTICS_FLAG_REFL_VALID) != 0u)
+            {
+                const float wallPattern = causticsProjectedWall(surf.position, surf.normalGeom,
+                                                                causticsScale, causticsFlowTime);
+                directDiffuse += caustics.sunColor.rgb * wallPattern * 0.02 *
+                                 saturate(caustics.sunDirection.w);
+            }
+            else if (!underwaterReceiver && traceValid &&
+                     (caustics.gridSize.z & CAUSTICS_FLAG_REFL_VALID) != 0u)
+            {
+                float3 reflectedIrradiance = (float3)0.0;
+                float photonCount = 0.0;
+                if (gatherCausticsPhotons(surf.position, surf.normalGeom, caustics,
+                                          causticsReflPhotons, causticsReflIndices, reflectedIrradiance, photonCount))
+                {
+                    directDiffuse += boostChroma(reflectedIrradiance) * (1.0 / M_PI) *
+                                     caustics.sunDirection.w;
+                }
+            }
+        }
+
         const float sunSpecLum = getLuminance(sunSpec);
         directSpecHitDistSum += Q2_MAX_VIEW_DIR_HIT_DIST * sunSpecLum;
         directSpecHitLumSum += sunSpecLum;

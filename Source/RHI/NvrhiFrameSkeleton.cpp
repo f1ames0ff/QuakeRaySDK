@@ -19,6 +19,7 @@
 
 #include "RhiAccelStructs.h"
 #include "RhiBloomPass.h"
+#include "RhiCausticsPass.h"
 #include "RhiDecalPass.h"
 #include "RhiDistortionPass.h"
 #include "RhiFsrPass.h"
@@ -48,6 +49,7 @@
 
 #include <fstream>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "../Const.h"
@@ -1289,6 +1291,313 @@ void NvrhiFrameSkeleton::InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverla
     }
 }
 
+namespace
+{
+
+void BuildCausticsMapParams(const NvrhiFrameSkeleton::SkyFrameInputs &sky,
+                            const float camera[3],
+                            const RhiCausticsPass::Params &causticsParams,
+                            float anchorX,
+                            float anchorY,
+                            bool resetHistory,
+                            RhiCausticsPass::MapParams &outMapParams)
+{
+    const float sunLength = std::sqrt(
+        causticsParams.sunDirection[0] * causticsParams.sunDirection[0] +
+        causticsParams.sunDirection[1] * causticsParams.sunDirection[1] +
+        causticsParams.sunDirection[2] * causticsParams.sunDirection[2]);
+    const float inverseSunLength = 1.0f / std::max(sunLength, 1e-6f);
+    const float lx = -causticsParams.sunDirection[0] * inverseSunLength;
+    const float ly = -causticsParams.sunDirection[1] * inverseSunLength;
+    const float lz = -causticsParams.sunDirection[2] * inverseSunLength;
+
+    float rx = -ly;
+    float ry = lx;
+    float rz = 0.0f;
+    const float rightLength = std::sqrt(rx * rx + ry * ry + rz * rz);
+    if (rightLength < 1e-6f)
+    {
+        rx = 1.0f;
+        ry = 0.0f;
+        rz = 0.0f;
+    }
+    else
+    {
+        rx /= rightLength;
+        ry /= rightLength;
+        rz /= rightLength;
+    }
+
+    const float ux = ly * rz - lz * ry;
+    const float uy = lz * rx - lx * rz;
+    const float uz = lx * ry - ly * rx;
+
+    const float mapExtent = sky.caustics.extent;
+    uint32_t mapResolution = sky.caustics.mapResolution;
+    if (mapResolution < 64u)
+    {
+        mapResolution = 512u;
+    }
+    mapResolution = std::min(mapResolution, CAUSTICS_MAP_MAX_RESOLUTION);
+    const float mapTexel = mapExtent / float(mapResolution);
+
+    outMapParams.mapMin[0] =
+        anchorX * rx + anchorY * ry + camera[2] * rz - mapExtent * 0.5f;
+    outMapParams.mapMin[1] =
+        anchorX * ux + anchorY * uy + camera[2] * uz - mapExtent * 0.5f;
+    outMapParams.texelSize = mapTexel;
+    outMapParams.invTexelSize = 1.0f / mapTexel;
+    outMapParams.lightRight[0] = rx;
+    outMapParams.lightRight[1] = ry;
+    outMapParams.lightRight[2] = rz;
+    outMapParams.energyScale = CAUSTICS_MAP_ENERGY_SCALE;
+    outMapParams.lightUp[0] = ux;
+    outMapParams.lightUp[1] = uy;
+    outMapParams.lightUp[2] = uz;
+    outMapParams.historyWeight = resetHistory ? 0.0f : 0.85f;
+    outMapParams.lightDir[0] = lx;
+    outMapParams.lightDir[1] = ly;
+    outMapParams.lightDir[2] = lz;
+    outMapParams.depthTolerance = std::max(8.0f * mapTexel, 8.0f);
+    outMapParams.resolution = mapResolution;
+}
+
+void BuildCausticsParams(const NvrhiFrameSkeleton::SkyFrameInputs &sky,
+                         const ShGlobalUniform &uniform,
+                         const float anchorCenter[2],
+                         RhiCausticsPass::Params &outParams)
+{
+    for (int k = 0; k < 3; k++)
+    {
+        outParams.sunDirection[k] = sky.caustics.sunDirection[k];
+        outParams.sunColor[k] = sky.caustics.sunColor[k];
+    }
+    outParams.sunDirection[3] = sky.caustics.intensity;
+
+    const float texelSize = sky.caustics.extent / float(sky.caustics.resolution);
+    const float *camera = uniform.cameraPosition;
+    const float rayStartZ = sky.godRays.hasAabb
+        ? (sky.godRays.aabbMax[2] + 64.0f)
+        : (camera[2] + 1024.0f);
+    const float sunZ = std::max(outParams.sunDirection[2], 0.05f);
+    const bool causticsReflections = uniform.reflectRefractMaxDepth > 0;
+
+    outParams.gridMinAndTexel[0] =
+        std::floor(anchorCenter[0] / texelSize) * texelSize - sky.caustics.extent * 0.5f;
+    outParams.gridMinAndTexel[1] =
+        std::floor(anchorCenter[1] / texelSize) * texelSize - sky.caustics.extent * 0.5f;
+    outParams.gridMinAndTexel[2] = texelSize;
+    outParams.gridMinAndTexel[3] = rayStartZ;
+    outParams.gridSize[0] = sky.caustics.resolution;
+    outParams.gridSize[1] = sky.caustics.debugMode;
+
+    constexpr uint32_t CAUSTICS_FLAG_TRACE_VALID = 1u;
+    constexpr uint32_t CAUSTICS_FLAG_REFL_VALID = 2u;
+    const bool causticsMapMode = sky.caustics.mode == 2;
+    const bool causticsProjectedMode = sky.caustics.mode >= 3;
+    outParams.gridSize[2] = CAUSTICS_FLAG_TRACE_VALID;
+    if (causticsMapMode)
+    {
+        outParams.gridSize[2] |= CAUSTICS_FLAG_MAP;
+    }
+    else
+    {
+        if (causticsProjectedMode)
+        {
+            outParams.gridSize[2] |= CAUSTICS_FLAG_PROJECTED;
+        }
+        if (causticsReflections)
+        {
+            outParams.gridSize[2] |= CAUSTICS_FLAG_REFL_VALID;
+        }
+    }
+    outParams.gridSize[3] = uniform.frameId;
+
+    float projectedMin[2] = {};
+    float projectedMax[2] = {};
+    const float minZ = sky.godRays.hasAabb ? sky.godRays.aabbMin[2] : (camera[2] - 1024.0f);
+    const float maxZ = sky.godRays.hasAabb ? sky.godRays.aabbMax[2] : (camera[2] + 1024.0f);
+    for (int k = 0; k < 2; k++)
+    {
+        const float minCoordinate = sky.godRays.hasAabb
+            ? sky.godRays.aabbMin[k] : outParams.gridMinAndTexel[k];
+        const float maxCoordinate = sky.godRays.hasAabb
+            ? sky.godRays.aabbMax[k] : outParams.gridMinAndTexel[k] + sky.caustics.extent;
+        const float shiftMin = outParams.sunDirection[k] * (rayStartZ - minZ) / sunZ;
+        const float shiftMax = outParams.sunDirection[k] * (rayStartZ - maxZ) / sunZ;
+        projectedMin[k] = minCoordinate + std::min(shiftMin, shiftMax);
+        projectedMax[k] = maxCoordinate + std::max(shiftMin, shiftMax);
+    }
+
+    const float sourceExtent = std::max(projectedMax[0] - projectedMin[0],
+                                        projectedMax[1] - projectedMin[1]) + 4.0f * texelSize;
+    const float sourceStep = sourceExtent / float(sky.caustics.resolution);
+    outParams.sourceMinAndStep[0] = (projectedMin[0] + projectedMax[0] - sourceExtent) * 0.5f;
+    outParams.sourceMinAndStep[1] = (projectedMin[1] + projectedMax[1] - sourceExtent) * 0.5f;
+    outParams.sourceMinAndStep[2] = sourceStep;
+    outParams.sourceMinAndStep[3] = causticsProjectedMode ? sky.caustics.radius : 100000.0f;
+    outParams.gatherParams[0] = 2.0f * std::max(texelSize, sourceStep);
+    outParams.gatherParams[1] = std::max(0.05f, 0.05f * outParams.gatherParams[0]);
+    outParams.gatherParams[2] = 0.25f;
+    outParams.gatherParams[3] = sky.caustics.scale;
+}
+
+bool UpdateCausticsAnchorState(const NvrhiFrameSkeleton::SkyFrameInputs::Caustics &settings,
+                               const float camera[3],
+                               bool &anchorValid,
+                               float &lastExtent,
+                               uint32_t &lastResolution,
+                               float anchorCenter[2])
+{
+    const float anchorX = camera[0];
+    const float anchorY = camera[1];
+    const float anchorMargin = settings.extent * 0.25f;
+    const bool settingsChanged =
+        !anchorValid || lastExtent != settings.extent || lastResolution != settings.resolution;
+    const bool anchorMoved =
+        std::abs(anchorX - anchorCenter[0]) > anchorMargin ||
+        std::abs(anchorY - anchorCenter[1]) > anchorMargin;
+
+    if (settingsChanged || anchorMoved)
+    {
+        anchorCenter[0] = anchorX;
+        anchorCenter[1] = anchorY;
+        anchorValid = true;
+        lastExtent = settings.extent;
+        lastResolution = settings.resolution;
+        return true;
+    }
+
+    return false;
+}
+
+} // namespace
+
+bool NvrhiFrameSkeleton::RecordCausticsTrace(nvrhi::ICommandList *commandList,
+                                             uint32_t frameIndex,
+                                             const SkyFrameInputs &sky,
+                                             const ShGlobalUniform *uniform,
+                                             const RhiRtPrimaryPass::VertexData &passVertexData)
+{
+    if (causticsPass == nullptr || !causticsPass->IsCreated() ||
+        !sky.caustics.enabled || sky.caustics.resolution == 0 ||
+        uniform == nullptr || accelStructs == nullptr)
+    {
+        return false;
+    }
+
+    const float *camera = uniform->cameraPosition;
+    const bool resetHistory = UpdateCausticsAnchorState(
+        sky.caustics, camera, causticsAnchorValid, causticsLastExtent,
+        causticsLastResolution, causticsAnchorCenter);
+
+    RhiCausticsPass::Params causticsParams = {};
+    BuildCausticsParams(sky, *uniform, causticsAnchorCenter, causticsParams);
+
+    if (!warnedCausticsParams && print != nullptr)
+    {
+        warnedCausticsParams = true;
+        print(std::string("RHI: caustics: res " +
+              std::to_string(sky.caustics.resolution) +
+              ", extent " + std::to_string(sky.caustics.extent) +
+              ", texel " + std::to_string(causticsParams.gridMinAndTexel[2]) +
+              ", sourceStep " + std::to_string(causticsParams.sourceMinAndStep[2]) +
+              ", gatherRadius " + std::to_string(causticsParams.gatherParams[0]) +
+              ", gridMin " + std::to_string(causticsParams.gridMinAndTexel[0]) + " " +
+              std::to_string(causticsParams.gridMinAndTexel[1]) +
+              ", rayStartZ " + std::to_string(causticsParams.gridMinAndTexel[3]) +
+              ", anchor " + std::to_string(camera[0]) + " " +
+              std::to_string(camera[1]) +
+              ", sun " + std::to_string(causticsParams.sunDirection[0]) + " " +
+              std::to_string(causticsParams.sunDirection[1]) + " " +
+              std::to_string(causticsParams.sunDirection[2]) +
+              ", intensity " + std::to_string(causticsParams.sunDirection[3]) +
+              ", estimator beam80-opt1, sourceSampling fixed").c_str());
+    }
+
+    RhiCausticsPass::MapParams causticsMapParams = {};
+    if (sky.caustics.mode == 2)
+    {
+        BuildCausticsMapParams(sky, camera, causticsParams, camera[0], camera[1],
+                               resetHistory, causticsMapParams);
+    }
+
+    RhiCausticsPass::TraceInputs traceInputs;
+    traceInputs.commandList = commandList;
+    traceInputs.frameIndex = frameIndex;
+    traceInputs.width = sky.width;
+    traceInputs.height = sky.height;
+    traceInputs.uniformBuffer = worldUniformBuffer.Get();
+    traceInputs.topLevel = accelStructs->GetTopLevel(frameIndex);
+    traceInputs.vertexData = &passVertexData;
+    traceInputs.params = &causticsParams;
+    traceInputs.mapParams = &causticsMapParams;
+    causticsPass->RenderTrace(traceInputs);
+    return true;
+}
+
+void NvrhiFrameSkeleton::PrepareDirectPassCaustics(nvrhi::ICommandList *commandList,
+                                                   uint32_t frameIndex,
+                                                   const SkyFrameInputs &sky,
+                                                   const ShGlobalUniform *uniform,
+                                                   const RhiRtPrimaryPass::VertexData &passVertexData)
+{
+    if (rtDirectPass == nullptr)
+    {
+        return;
+    }
+
+    RhiRtDirectPass::CausticsInputs inputs;
+    if (RecordCausticsTrace(commandList, frameIndex, sky, uniform, passVertexData))
+    {
+        inputs.cellBuffer = causticsPass->GetCellBuffer(frameIndex);
+        inputs.reflCellBuffer = causticsPass->GetReflCellBuffer(frameIndex);
+        inputs.indexBuffer = causticsPass->GetIndexBuffer(frameIndex);
+        inputs.reflIndexBuffer = causticsPass->GetReflIndexBuffer(frameIndex);
+        inputs.paramsBuffer = causticsPass->GetParamsBuffer(frameIndex);
+        inputs.mapFilteredBuffer = causticsPass->GetMapFilteredBuffer(frameIndex);
+        inputs.mapDepthBuffer = causticsPass->GetMapDepthBuffer(frameIndex);
+        inputs.mapParamsBuffer = causticsPass->GetMapParamsBuffer(frameIndex);
+        inputs.traceValid = causticsPass->HasTraceResult(frameIndex);
+    }
+    rtDirectPass->SetCausticsInputs(inputs);
+}
+
+bool NvrhiFrameSkeleton::HasCausticsDiagnostics(const SkyFrameInputs &sky, const ShGlobalUniform *uniform) const
+{
+    return causticsPass != nullptr && causticsPass->IsCreated() &&
+           sky.caustics.enabled && sky.caustics.resolution > 0 &&
+           uniform != nullptr && accelStructs != nullptr;
+}
+
+std::function<void(nvrhi::ICommandList *)> NvrhiFrameSkeleton::BuildComposeOverlayCallback(
+    uint32_t frameIndex,
+    const SkyFrameInputs &sky,
+    bool hasGpuParticles,
+    bool hasLegacySmoke,
+    bool overlayRuns,
+    bool causticsDiagnostics)
+{
+    if (!overlayRuns && !causticsDiagnostics)
+    {
+        return {};
+    }
+
+    ConfigureGpuParticleOverlay(frameIndex, sky, overlayRuns && hasGpuParticles);
+    return [this, frameIndex, &sky, hasLegacySmoke, overlayRuns, causticsDiagnostics](nvrhi::ICommandList *pOverlayList)
+    {
+        if (causticsDiagnostics)
+        {
+            causticsPass->RenderDiagnostics(pOverlayList, frameIndex, sky.framebuffers,
+                                            sky.width, sky.height, worldUniformBuffer.Get());
+        }
+        if (overlayRuns)
+        {
+            InvokeComposeRasterOverlay(pOverlayList, frameIndex, sky, hasLegacySmoke);
+        }
+    };
+}
+
 bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex, const SkyFrameInputs &sky,
                                 FrameSubmissionSynchronization &submission)
 {
@@ -1969,9 +2278,13 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         // its state announcements and the present's direct read assume. The light-statistics
         // bookkeeping follows the uniform bytes the raygen reads, not the frame slot: the statistics
         // buffer has three rotating slots and the raygen addresses frameId % 3 (RhiRtDirectPass.h
-        // documents the contract).
+        // documents the contract). The caustics inputs are installed first: the same frame's
+        // transmitted and reflected buffers and parameters while the trace succeeded, the pass's
+        // zeroed fallback otherwise.
         if (rtDirectPass != nullptr && uniform != nullptr)
         {
+            PrepareDirectPassCaustics(commandList, frameIndex, sky, uniform, passVertexData);
+
             BeginGpuPass(commandList, frameIndex, GPU_PASS_DIRECT);
             rtDirectPass->Render(
                 commandList, frameIndex,
@@ -2598,18 +2911,12 @@ void NvrhiFrameSkeleton::RecordComposePass(nvrhi::ICommandList *commandList,
     const bool hasLegacySmoke = HasLegacySmokeDraws(frameIndex, sky);
     const bool overlayRuns = (HasAnyRasterOverlayDraws(sky, hasLegacySmoke) || hasGpuParticles) &&
                              rasterOverlayPass != nullptr && rasterOverlayPass->IsCreated() && uniform != nullptr;
+    const bool causticsDiagnostics = HasCausticsDiagnostics(sky, uniform);
 
     BeginGpuPass(commandList, frameIndex, GPU_PASS_COMPOSE);
 
-    std::function<void(nvrhi::ICommandList *)> overlayCallback;
-    if (overlayRuns)
-    {
-        ConfigureGpuParticleOverlay(frameIndex, sky, hasGpuParticles);
-        overlayCallback = [this, frameIndex, &sky, hasLegacySmoke](nvrhi::ICommandList *pOverlayList)
-        {
-            InvokeComposeRasterOverlay(pOverlayList, frameIndex, sky, hasLegacySmoke);
-        };
-    }
+    std::function<void(nvrhi::ICommandList *)> overlayCallback = BuildComposeOverlayCallback(
+        frameIndex, sky, hasGpuParticles, hasLegacySmoke, overlayRuns, causticsDiagnostics);
 
     RhiRtComposePass::RenderInputs composeInputs;
     composeInputs.pCommandList = commandList;
@@ -3235,6 +3542,11 @@ void NvrhiFrameSkeleton::ReleaseFramebufferTargets()
     if (godRaysPass != nullptr)
     {
         godRaysPass->ReleaseTargets();
+    }
+
+    if (causticsPass != nullptr)
+    {
+        causticsPass->ReleaseTargets();
     }
 
     // The UI pass keeps per-slot framebuffers over the compose's upscaled wraps, so it drops them

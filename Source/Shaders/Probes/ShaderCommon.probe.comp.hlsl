@@ -99,7 +99,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          globalUniform.cloudShadowPlacement.x + globalUniform.cloudLayerMotion.x +
          float(globalUniform.glassBlur) + float(globalUniform.glassDenoise) +
          float(globalUniform.glassParticles) + globalUniform.sceneUnitsPerHostUnit +
-         float(globalUniform.__pad7) + float(globalUniform.__pad8) + float(globalUniform.__pad9);
+         float(globalUniform.waterLightPath) + float(globalUniform.__pad8) + float(globalUniform.__pad9);
 
     // ShVertPreprocessing
     v += float(pushConstant.push.tlasInstanceCount) + float(pushConstant.push.tlasInstanceIsDynamicBits[0]);
@@ -201,13 +201,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufNormalGeometry_Prev_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufNormalGeometry_Prev_Sampler, uv, 0.0).x;
 
-    // framebufMetallicRoughness  rg8
+    // framebufMetallicRoughness  rgba8
     framebufMetallicRoughness[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufMetallicRoughness[pix].x);
     v += float(framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufMetallicRoughness_Sampler, uv, 0.0).x;
 
-    // framebufMetallicRoughness_Prev  rg8
+    // framebufMetallicRoughness_Prev  rgba8
     framebufMetallicRoughness_Prev[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufMetallicRoughness_Prev[pix].x);
     v += float(framebufMetallicRoughness_Prev_Sampled.Load(int3(pix, 0)).x);
