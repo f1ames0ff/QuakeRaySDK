@@ -182,6 +182,8 @@ struct EditorSurfaceFace
     float normal[3] = { 0.0f, 0.0f, 0.0f };
     uint32_t cluster = QR_CLUSTER_LIGHT_NO_CLUSTER;
     uint32_t aliasInstanceId = 0;
+    uint32_t firstIndex = 0;
+    uint32_t indexCount = 0;
     std::vector<QrFloat3D> positions;
     std::vector<QrFloat2D> texCoords;
 };
@@ -255,6 +257,10 @@ struct EditorLight
     float lightShaftsPower = 1.0f;
     float lightShaftsDistance = 0.0f;
     float lightShaftsFalloff = 1.0f;
+    bool heatHaze = false;
+    float heatHazeStrength = 1.0f;
+    float heatHazeRadius = 0.75f;
+    float heatHazeHeight = 1.5f;
     bool hasColor = false;
     bool forceRasterize = false;
     // The light style index the game animates the light with, the same index the map's `style`
@@ -278,6 +284,7 @@ struct EditorLight
 // dlights can be generated and edited just like vkquake-rt's RT_LIGHT_Emit.
 struct EditorAliasInstance
 {
+    std::string className;
     std::string modelName;
     std::string textureName;
     float origin[3] = {};
@@ -352,6 +359,8 @@ struct EditorScene
     std::vector<EditorOverlaySurface> overlaySurfaces;
     std::vector<EditorLight> lights;
     std::vector<EditorLight> bspLights;
+    bool bspLightsExtracted = false;
+    bool bspLightsMultiplayer = false;
     std::vector<EditorAliasInstance> aliasInstances;
     std::vector<EditorBspNode> nodes;
     EditorWorldClusters worldClusters;
@@ -392,6 +401,7 @@ struct EditorSceneLoadOptions
     const EditorAssetSource *assets = nullptr;
     bool multiplayer = false;
     bool includeInlineSubmodels = true;
+    bool parseBspLights = false;
 };
 
 // palette768 is the 768-byte Quake palette (gfx/palette.lmp); when it is null
@@ -404,6 +414,13 @@ bool LoadEditorSceneBsp(const std::string &path, const uint8_t *palette768, Edit
                         std::string &error, const EditorSceneLoadOptions &options = {});
 bool LoadEditorScene(const std::string &path, const uint8_t *palette768, EditorScene &scene,
                      std::string &error, const EditorSceneLoadOptions &options = {});
+bool ExtractEditorSceneBspLightsMemory(const std::vector<uint8_t> &bytes,
+                                       const std::string &sourceName, const EditorScene &scene,
+                                       std::vector<EditorLight> &outLights, std::string &error,
+                                       const EditorSceneLoadOptions &options = {});
+bool ExtractEditorSceneBspLights(const std::string &path, const EditorScene &scene,
+                                 std::vector<EditorLight> &outLights, std::string &error,
+                                 const EditorSceneLoadOptions &options = {});
 
 // Re-resolves the cluster a light stands in, the way the loader does when it reads the map, so
 // moving a light in the panel keeps its world cluster light list correct.
@@ -496,6 +513,7 @@ struct EditorFormatAdapter
     std::vector<std::string> extraBaseGameDirs;
     std::vector<std::string> extraModConfigFiles;
     std::vector<std::string> extraModSubdirs;
+    std::vector<std::string> defaultLightModels;
     std::string modDirectoryDescription;
 
     bool (*canLoadBspMemory)(const std::vector<uint8_t> &bytes) = nullptr;
@@ -523,10 +541,16 @@ struct EditorFormatAdapter
     bool (*buildPlayLevelCommand)(const EditorPlayLevelRequest &request,
                                   EditorLaunchCommand &outCommand,
                                   std::string &outError) = nullptr;
+
+    bool (*extractBspLightsMemory)(const std::vector<uint8_t> &bytes,
+                                   const std::string &sourceName, const EditorScene &scene,
+                                   std::vector<EditorLight> &outLights, std::string &error,
+                                   const EditorSceneLoadOptions &options) = nullptr;
 };
 
 void RegisterEditorFormatAdapter(const EditorFormatAdapter &adapter);
 const EditorFormatAdapter *GetEditorFormatAdapter();
+void UnregisterEditorFormatAdapter();
 
 float EvaluateEditorWaveSigned(EditorWaveType type, float base, float amplitude, float phase,
                                float frequency, float timeSeconds);

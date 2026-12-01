@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "EditorSession.h"
@@ -246,6 +247,9 @@ bool ResetSingleEmitterOverride(const std::string &className, uint64_t emitterUn
                                 std::vector<EditorEmitterLightOverride> &current,
                                 const std::vector<EditorEmitterLightOverride> &baseline);
 size_t CountLeadingBspLights(const std::vector<EditorLight> &lights);
+size_t CountMapLightsInClass(const std::vector<EditorLight> &lights, const std::string &className);
+size_t PropagateMapLightClassEdit(const EditorScene &scene, std::vector<EditorLight> &lights,
+                                  size_t editedIndex, const EditorLight &before);
 const EditorLight *BaselineMapLightAt(int32_t lightIndex,
                                       const std::vector<EditorLight> &sceneLights,
                                       const std::vector<EditorLight> &baselineMapLights);
@@ -277,4 +281,30 @@ std::vector<EditorLight> BuildPastedLights(EditorLightClipboard &clipboard,
                                            const float cameraForward[3],
                                            float stepUnits = 16.0f,
                                            float spawnDistanceUnits = 96.0f);
+
+bool EditorMapLightMatchesAliasInstance(const EditorLight &light, const EditorAliasInstance &inst);
+std::string EditorLightModelBaseName(std::string_view name);
+std::vector<std::string> DefaultEditorLightModels();
+std::vector<std::string> ParseEditorLightModelList(std::string_view text);
+std::string FormatEditorLightModelList(const std::vector<std::string> &models);
+bool EditorAliasMatchesLightModelList(const EditorAliasInstance &inst,
+                                      const std::vector<std::string> &models);
+const EditorAliasInstance *FindAttachedAliasInstanceForLight(const EditorScene &scene,
+                                                             const EditorLight &light);
+bool IsProtectedModelLight(const EditorScene &scene, const EditorLight &light,
+                           const std::vector<std::string> &models);
+int32_t FindEditorLightForAliasInstance(const EditorScene &scene, const EditorAliasInstance &inst);
+EditorLight BuildFallbackLightForAliasInstance(const EditorScene &scene,
+                                               const EditorAliasInstance &inst);
+
+struct ModelLightRestoreResult
+{
+    size_t added = 0;
+    size_t reenabledMap = 0;
+    std::vector<uint64_t> emitterUniqueIDsToEnable;
+};
+
+ModelLightRestoreResult RestoreLightsForAliasInstances(
+    EditorScene &scene, const std::vector<EditorLight> &bspLights,
+    const std::vector<const EditorAliasInstance *> &targets);
 

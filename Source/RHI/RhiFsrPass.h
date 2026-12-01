@@ -241,6 +241,23 @@ public:
     // Returns true only when image 30 (UPSCALED_PONG) of this slot holds the result and
     // `GetOutputTexture(frameIndex)` may be used as the present's source; false when nothing was
     // recorded and the host has to fall back to the TAAU path (the class comment).
+    struct RenderParams
+    {
+        nvrhi::ICommandList *pCommandList = nullptr;
+        uint32_t frameIndex = 0;
+        const Framebuffers *pFramebuffers = nullptr;
+        const RenderResolutionHelper *pRenderResolution = nullptr;
+        QrFloat2D jitterOffset = {};
+        float timeDelta = 0.0f;
+        float nearPlane = 0.0f;
+        float farPlane = 0.0f;
+        float fovVerticalRad = 0.0f;
+        bool resetAccumulation = false;
+        nvrhi::ITexture *pReactiveMask = nullptr;
+    };
+
+    bool Render(const RenderParams &params);
+
     bool Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 const Framebuffers *pFramebuffers,
@@ -318,10 +335,17 @@ private:
     void ReleaseTarget(Target &target);
 
     // The pre-dispatch state announcement and flush (the class comment's interop discipline): the
-    // four wraps get the engine's resting UnorderedAccess declared, a same-state UnorderedAccess
-    // requirement each (the same-state UAV barrier) and one `commitBarriers()` that records every
-    // barrier NVRHI still holds pending on this list before the native FFX dispatch's own barriers.
-    void AnnounceAndFlushStates(nvrhi::ICommandList *pCommandList, const Target &target) const;
+    // four wraps (plus optional reactive mask) get the engine's resting UnorderedAccess declared,
+    // a same-state UnorderedAccess requirement each (the same-state UAV barrier) and one
+    // `commitBarriers()` that records every barrier NVRHI still holds pending on this list before
+    // the native FFX dispatch's own barriers.
+    bool ValidateRenderInputs(const RenderParams &params, ResolutionState &outResolution);
+    void AnnounceAndFlushStates(nvrhi::ICommandList *pCommandList,
+                                const Target &target,
+                                nvrhi::ITexture *pReactiveMask) const;
+    void RecoverFailedDispatch(nvrhi::ICommandList *pCommandList,
+                               const Target &target,
+                               nvrhi::ITexture *pReactiveMask);
 
     nvrhi::IDevice *device = nullptr;
     PrintFunction print;
@@ -341,6 +365,7 @@ private:
     bool warnedUnexpectedSize = false;
     bool warnedNoNativeCommandBuffer = false;
     bool warnedFailedDispatch = false;
+    bool warnedInvalidReactiveMask = false;
 
     bool created = false;
 };

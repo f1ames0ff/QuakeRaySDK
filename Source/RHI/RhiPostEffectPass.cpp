@@ -19,6 +19,7 @@
 
 #include "RhiFrameContext.h"
 #include "RhiPipeline.h"
+#include "RhiResources.h"
 #include "RhiTextureSource.h"
 
 #include "../Framebuffers.h"
@@ -27,10 +28,15 @@
 #include "../Utils.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
+#include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 
 using namespace qray;
 
@@ -41,55 +47,38 @@ const char *const COLOR_TINT_SHADER_FILE_NAME = "EfColorTint.comp.spv";
 const char *const INVERSE_BW_SHADER_FILE_NAME = "EfInverseBW.comp.spv";
 const char *const HUE_SHIFT_SHADER_FILE_NAME = "EfHueShift.comp.spv";
 const char *const DISTORTED_SIDES_SHADER_FILE_NAME = "EfDistortedSides.comp.spv";
-const char *const WAVES_SHADER_FILE_NAME = "EfWaves.comp.spv";
 const char *const RADIAL_BLUR_SHADER_FILE_NAME = "EfRadialBlur.comp.spv";
+const char *const POST_FINISH_SHADER_FILE_NAME = "CmPostFinish.comp.spv";
+const char *const WATER_DROPS_SHADER_FILE_NAME = "EfWaterDrops.comp.spv";
 const char *const WIPE_SHADER_FILE_NAME = "EfWipe.comp.spv";
-const char *const CRT_DEMODULATE_ENCODE_SHADER_FILE_NAME = "EfCrtDemodulateEncode.comp.spv";
-const char *const CRT_DECODE_SHADER_FILE_NAME = "EfCrtDecode.comp.spv";
-const char *const SHARPEN_SHADER_FILE_NAME = "EfSharpen.comp.spv";
-const char *const GAMEPLAY_FEEDBACK_SHADER_FILE_NAME = "EfGameplayFeedback.comp.spv";
 
-// `[numthreads(COMPUTE_EFFECT_GROUP_SIZE_X, COMPUTE_EFFECT_GROUP_SIZE_Y, 1)]` in every blob (the
-// header of EfSimple.inl:25); the legacy host dispatches with `Utils::GetWorkGroupCount(size, 16)`
-// (EffectBase.h:130-131), the `1 + ceil(size / 16)` formula (Utils.cpp:319-328).
 static_assert(COMPUTE_EFFECT_GROUP_SIZE_X == 16 && COMPUTE_EFFECT_GROUP_SIZE_Y == 16,
               "the module's dispatch formula is written for the engine's 16 x 16 effect workgroup");
 constexpr uint32_t EFFECT_GROUP_SIZE = COMPUTE_EFFECT_GROUP_SIZE_X;
-
-// The one specialization constant of the effect blobs: `isSourcePing`, the constant the shaders
-// select their source image with (`EfSimple.inl:27`, `EfSimple.hlsli:34`). The legacy host creates
-// `pipelines[isSourcePing]` (EffectBase::Dispatch, EffectBase.h:139) and flips the source role
-// after every dispatch, which is what the module's `sourceIsPing` mirrors.
 constexpr uint32_t SPEC_CONSTANT_IS_SOURCE_PING = 0;
 
-// The engine's raw bindings of the framebuffers set (measured with `spirv-dis` over the shipped
-// `renderer\Build\Ef*.comp.spv`; the shader sources spell the same numbers through the generated
-// header): the storage images sit at raw binding = image index, the sampled image at
-// 124 + image index. The layout offsets turn a raw binding into an NVRHI slot (RhiPipeline.h), so
-// the storage items need offset 0 and the sampled ALBEDO item the offset 124.
 constexpr uint32_t FRAMEBUFFER_UAV_OFFSET = 0;
 constexpr uint32_t FRAMEBUFFER_SRV_OFFSET = ShFramebuffers_Count;
+constexpr uint32_t FRAMEBUFFER_SAMPLER_OFFSET = ShFramebuffers_Count * 2;
+constexpr uint32_t EFFECT_LINEAR_SAMPLER_BINDING = 504;
+constexpr uint32_t EFFECT_LINEAR_SAMPLER_SLOT = EFFECT_LINEAR_SAMPLER_BINDING - FRAMEBUFFER_SAMPLER_OFFSET;
+static_assert(EFFECT_LINEAR_SAMPLER_BINDING >= FRAMEBUFFER_SAMPLER_OFFSET,
+              "effectLinearSampler raw binding must sit above the generated sampler range");
 static_assert(FB_IMAGE_INDEX_UPSCALED_PING == 29 && FB_IMAGE_INDEX_UPSCALED_PONG == 30 &&
               FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE == 72 && FB_IMAGE_INDEX_ALBEDO == 0,
               "the module's raw-binding table is written for the engine's image indices");
 
-// The engine's global uniform set (raw binding 0, the `BINDING_GLOBAL_UNIFORM` of
-// Generated/ShaderCommonC.h:27); the constant-buffer offset 0 keeps the NVRHI slot equal to the
-// raw binding, the mechanism RhiRtComposePass uses for the same set.
 constexpr uint32_t FRAMEBUFFER_UNIFORM_OFFSET = 0;
 
-// The module blobs' block sizes and member offsets, byte for byte the legacy host's structs
-// (EffectSimple.h:115-122 / EffectSimple_Instances.h / EffectWipe.h:31-37):
-//   struct { uint32_t transitionType; float transitionBeginTime; float transitionDuration;
-//            PUSH_CONST custom; } push;
-// The shader declares the first three members at 0/4/8 and the custom ones from offset 12
-// (`EffectSimplePush_BT` in every blob, measured with `spirv-dis`); the effects without custom
-// members get the legacy host's 16-byte struct - the empty member occupies one byte and the struct
-// pads to 16 - so the pass pushes the same block the legacy device pushes through
-// `vkCmdPushConstants`.
+constexpr uint32_t POST_FINISH_FLAG_CAS = 1u << 0;
+constexpr uint32_t POST_FINISH_FLAG_GRADING = 1u << 1;
+constexpr uint32_t POST_FINISH_FLAG_VIGNETTE = 1u << 2;
+constexpr uint32_t POST_FINISH_FLAG_FEEDBACK = 1u << 3;
+constexpr uint32_t POST_FINISH_FLAG_GRAIN = 1u << 4;
+
 struct EffectTransitionPush
 {
-    uint32_t transitionType; // 0 - in, 1 - out (EfSimple.inl's getProgress)
+    uint32_t transitionType;
     float transitionBeginTime;
     float transitionDuration;
 };
@@ -101,7 +90,7 @@ static_assert(offsetof(EffectTransitionPush, transitionDuration) == 8);
 struct EffectBasePush
 {
     EffectTransitionPush transition;
-    uint32_t padding; // the legacy host's empty custom member and the struct's tail padding, zero
+    uint32_t padding;
 };
 static_assert(sizeof(EffectBasePush) == 16);
 
@@ -109,84 +98,25 @@ struct EffectColorTintPush
 {
     EffectTransitionPush transition;
     float intensity;
-    float r, g, b;
+    float r;
+    float g;
+    float b;
 };
 static_assert(sizeof(EffectColorTintPush) == 28);
 static_assert(offsetof(EffectColorTintPush, intensity) == 12);
 
-struct EffectWavesPush
+struct EffectWaterDropsPush
 {
-    EffectTransitionPush transition;
-    float amplitude;
-    float speed;
-    float multX;
-};
-static_assert(sizeof(EffectWavesPush) == 24);
-static_assert(offsetof(EffectWavesPush, amplitude) == 12);
-static_assert(offsetof(EffectWavesPush, speed) == 16);
-static_assert(offsetof(EffectWavesPush, multX) == 20);
-
-struct EffectChromaticAberrationPush
-{
-    EffectTransitionPush transition;
+    float wetness;
+    float elapsed;
     float intensity;
+    float density;
+    float flowSpeed;
+    float tintR;
+    float tintG;
+    float tintB;
 };
-static_assert(sizeof(EffectChromaticAberrationPush) == 16);
-static_assert(offsetof(EffectChromaticAberrationPush, intensity) == 12);
-
-struct EffectSharpenPush
-{
-    EffectTransitionPush transition;
-    float strength;
-};
-static_assert(sizeof(EffectSharpenPush) == 16);
-static_assert(offsetof(EffectSharpenPush, strength) == 12);
-
-struct EffectVignettePush
-{
-    EffectTransitionPush transition;
-    float intensity;
-    float start;
-    float end;
-    float roundness;
-};
-static_assert(sizeof(EffectVignettePush) == 28);
-static_assert(offsetof(EffectVignettePush, intensity) == 12);
-
-struct EffectFilmGrainPush
-{
-    EffectTransitionPush transition;
-    float intensity;
-    float size;
-};
-static_assert(sizeof(EffectFilmGrainPush) == 20);
-static_assert(offsetof(EffectFilmGrainPush, intensity) == 12);
-static_assert(offsetof(EffectFilmGrainPush, size) == 16);
-
-struct EffectGameplayFeedbackPush
-{
-    EffectTransitionPush transition;
-    float damage;
-    float liquid;
-    float pickup;
-    float pickupHeight;
-    float aberration;
-    float pickupColorR;
-    float pickupColorG;
-    float pickupColorB;
-};
-static_assert(sizeof(EffectGameplayFeedbackPush) == 44);
-static_assert(offsetof(EffectGameplayFeedbackPush, damage) == 12);
-static_assert(offsetof(EffectGameplayFeedbackPush, liquid) == 16);
-static_assert(offsetof(EffectGameplayFeedbackPush, pickup) == 20);
-static_assert(offsetof(EffectGameplayFeedbackPush, pickupHeight) == 24);
-static_assert(offsetof(EffectGameplayFeedbackPush, aberration) == 28);
-static_assert(offsetof(EffectGameplayFeedbackPush, pickupColorR) == 32);
-static_assert(offsetof(EffectGameplayFeedbackPush, pickupColorG) == 36);
-static_assert(offsetof(EffectGameplayFeedbackPush, pickupColorB) == 40);
-
-// The wipe's own push block is the header's `RhiPostEffectPass::WipePush` (the legacy
-// `EffectWipe::PushConst`, EffectWipe.h:31-37, with no transition member), asserted there.
+static_assert(sizeof(EffectWaterDropsPush) == 32);
 
 void LogMessage(const RhiPostEffectPass::PrintFunction &print, const std::string &message)
 {
@@ -196,13 +126,11 @@ void LogMessage(const RhiPostEffectPass::PrintFunction &print, const std::string
     }
 }
 
-// One specialized pipeline of one effect, exactly the legacy `EffectBase::Dispatch` selection:
-// `createShaderSpecialization` for the blob's `isSourcePing` and a compute pipeline over the
-// effect's layouts in descriptor-set order. The layouts are the pipeline's whole shape - the
-// pinned backend places them into descriptor sets in the order they are added
-// (vulkan-resource-bindings.cpp:1090-1099) and skips a PushConstants item when it builds the
-// Vulkan set layout (vulkan-resource-bindings.cpp:90-94, the shape RhiRtGodRaysPass documents), so
-// the list order is the shader's set numbering and no set is bound for the push constants.
+float ClampFiniteOrDefault(float value, float minVal, float maxVal, float fallback)
+{
+    return std::isfinite(value) ? std::clamp(value, minVal, maxVal) : fallback;
+}
+
 nvrhi::ComputePipelineHandle CreateEffectPipeline(nvrhi::IDevice *device,
                                                   nvrhi::IShader *shader,
                                                   bool sourceIsPing,
@@ -242,7 +170,120 @@ nvrhi::ComputePipelineHandle CreateEffectPipeline(nvrhi::IDevice *device,
     return rhi::createComputePipeline(device, desc, debugName);
 }
 
+uint32_t PopulatePostFinishSharpen(const QrDrawFramePostEffectsParams &params,
+                                   QrRenderSharpenTechnique sharpenTechnique,
+                                   float *casAndVignette)
+{
+    if (sharpenTechnique == QR_RENDER_SHARPEN_TECHNIQUE_NONE)
+    {
+        return 0u;
+    }
+
+    if (params.pSharpen != nullptr)
+    {
+        if (params.pSharpen->isActive && std::isfinite(params.pSharpen->strength) && params.pSharpen->strength > 0.0f)
+        {
+            casAndVignette[0] = std::clamp(params.pSharpen->strength, 0.0f, 1.0f);
+            return POST_FINISH_FLAG_CAS;
+        }
+        return 0u;
+    }
+
+    if (sharpenTechnique == QR_RENDER_SHARPEN_TECHNIQUE_AMD_CAS)
+    {
+        casAndVignette[0] = 0.5f;
+        return POST_FINISH_FLAG_CAS;
+    }
+
+    return 0u;
 }
+
+uint32_t PopulatePostFinishGrading(const QrPostEffectsColorGradingParams *pGrading,
+                                   float *gradeBasic,
+                                   float *gradeSat,
+                                   float *gradeLift,
+                                   float *gradeGamma,
+                                   float *gradeGain)
+{
+    if (pGrading == nullptr || pGrading->isActive == 0)
+    {
+        return 0u;
+    }
+
+    gradeBasic[0] = ClampFiniteOrDefault(pGrading->temperature, -1.0f, 1.0f, 0.0f);
+    gradeBasic[1] = ClampFiniteOrDefault(pGrading->tint, -1.0f, 1.0f, 0.0f);
+    gradeBasic[2] = ClampFiniteOrDefault(pGrading->contrast, 0.0f, 3.0f, 1.0f);
+    gradeBasic[3] = ClampFiniteOrDefault(pGrading->contrastPivot, 0.01f, 1.0f, 0.18f);
+    gradeSat[0] = ClampFiniteOrDefault(pGrading->saturation, 0.0f, 3.0f, 1.0f);
+    gradeSat[1] = ClampFiniteOrDefault(pGrading->vibrance, -1.0f, 2.0f, 0.0f);
+
+    for (uint32_t c = 0; c < 3; c++)
+    {
+        gradeLift[c] = ClampFiniteOrDefault(pGrading->lift.data[c], -1.0f, 1.0f, 0.0f);
+        gradeGamma[c] = ClampFiniteOrDefault(pGrading->gamma.data[c], 0.1f, 4.0f, 1.0f);
+        gradeGain[c] = ClampFiniteOrDefault(pGrading->gain.data[c], 0.0f, 4.0f, 1.0f);
+    }
+
+    return POST_FINISH_FLAG_GRADING;
+}
+
+uint32_t PopulatePostFinishVignetteAndGrain(const QrDrawFramePostEffectsParams &params,
+                                            float *casAndVignette,
+                                            float *vignetteAndGrain)
+{
+    uint32_t flags = 0u;
+
+    if (params.pVignette != nullptr && std::isfinite(params.pVignette->intensity) &&
+        params.pVignette->intensity > 0.0f)
+    {
+        const float start = ClampFiniteOrDefault(params.pVignette->start, 0.0f, 0.99f, 0.45f);
+        casAndVignette[1] = std::clamp(params.pVignette->intensity, 0.0f, 1.0f);
+        casAndVignette[2] = start;
+        casAndVignette[3] = ClampFiniteOrDefault(params.pVignette->end, start + 0.01f, 2.0f, 1.0f);
+        vignetteAndGrain[0] = ClampFiniteOrDefault(params.pVignette->roundness, 0.0f, 1.0f, 0.35f);
+        flags |= POST_FINISH_FLAG_VIGNETTE;
+    }
+
+    if (params.pFilmGrain != nullptr && std::isfinite(params.pFilmGrain->intensity) &&
+        params.pFilmGrain->intensity > 0.0f)
+    {
+        vignetteAndGrain[1] = std::clamp(params.pFilmGrain->intensity, 0.0f, 1.0f);
+        vignetteAndGrain[2] = ClampFiniteOrDefault(params.pFilmGrain->size, 0.25f, 8.0f, 2.5f);
+        vignetteAndGrain[3] = 0.25f;
+        flags |= POST_FINISH_FLAG_GRAIN;
+    }
+
+    return flags;
+}
+
+uint32_t PopulatePostFinishFeedback(const QrPostEffectsGameplayFeedback *pFeedback,
+                                    float *feedback0,
+                                    float *pickupColor)
+{
+    if (pFeedback == nullptr)
+    {
+        return 0u;
+    }
+
+    const float damage = ClampFiniteOrDefault(pFeedback->damage, 0.0f, 1.0f, 0.0f);
+    const float pickup = ClampFiniteOrDefault(pFeedback->pickup, 0.0f, 1.0f, 0.0f);
+    if (damage <= 0.0f && pickup <= 0.0f)
+    {
+        return 0u;
+    }
+
+    feedback0[0] = damage;
+    feedback0[1] = pickup;
+    feedback0[2] = ClampFiniteOrDefault(pFeedback->pickupHeight, 0.0f, 1.0f, 0.0f);
+    for (uint32_t c = 0; c < 3; c++)
+    {
+        pickupColor[c] = ClampFiniteOrDefault(pFeedback->pickupColor.data[c], 0.0f, 1.0f, 0.0f);
+    }
+
+    return POST_FINISH_FLAG_FEEDBACK;
+}
+
+} // namespace
 
 RhiPostEffectPass::RhiPostEffectPass() = default;
 
@@ -250,9 +291,6 @@ RhiPostEffectPass::~RhiPostEffectPass()
 {
     if (device != nullptr)
     {
-        // The wraps reference engine images; the host destroys the pass while it can still idle the
-        // device (VulkanDevice does that before the skeleton as well), so the handles are dropped
-        // directly instead of through the frame context's retire queue - the shape RhiFsrPass uses.
         device->waitForIdle();
     }
 
@@ -273,17 +311,312 @@ RhiPostEffectPass::~RhiPostEffectPass()
         }
 
         target.simpleSet = nullptr;
+        target.bilinearPingSet = nullptr;
+        target.bilinearPongSet = nullptr;
         target.albedoSet = nullptr;
         target.wipeSet = nullptr;
         target.uniformSet = nullptr;
         target.uniformBuffer = nullptr;
     }
 
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        postFinishSets[i] = nullptr;
+        postFinishUniforms[i] = nullptr;
+    }
+
+    dummySrvTexture = nullptr;
+    dummyUavTexture = nullptr;
+    linearSampler = nullptr;
+
     simpleFramebufferLayout = nullptr;
+    bilinearFramebufferLayout = nullptr;
     albedoFramebufferLayout = nullptr;
     wipeFramebufferLayout = nullptr;
     uniformLayout = nullptr;
+    postFinishParamsLayout = nullptr;
     pushConstantLayout = nullptr;
+    waterDropsPushLayout = nullptr;
+}
+
+bool RhiPostEffectPass::CreateBindingLayouts()
+{
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(FRAMEBUFFER_SRV_OFFSET)
+                                   .setUnorderedAccessViewOffset(FRAMEBUFFER_UAV_OFFSET));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(FB_IMAGE_INDEX_UPSCALED_PING));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(FB_IMAGE_INDEX_UPSCALED_PONG));
+        simpleFramebufferLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(FRAMEBUFFER_SRV_OFFSET)
+                                   .setUnorderedAccessViewOffset(FRAMEBUFFER_UAV_OFFSET)
+                                   .setSamplerOffset(FRAMEBUFFER_SAMPLER_OFFSET));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(FB_IMAGE_INDEX_UPSCALED_PING));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(FB_IMAGE_INDEX_UPSCALED_PONG));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_UPSCALED_PING));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_UPSCALED_PONG));
+        desc.addItem(nvrhi::BindingLayoutItem::Sampler(EFFECT_LINEAR_SAMPLER_SLOT));
+        bilinearFramebufferLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(FRAMEBUFFER_SRV_OFFSET)
+                                   .setUnorderedAccessViewOffset(FRAMEBUFFER_UAV_OFFSET));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(FB_IMAGE_INDEX_UPSCALED_PING));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(FB_IMAGE_INDEX_UPSCALED_PONG));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_ALBEDO));
+        albedoFramebufferLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                   .setShaderResourceOffset(FRAMEBUFFER_SRV_OFFSET)
+                                   .setUnorderedAccessViewOffset(FRAMEBUFFER_UAV_OFFSET));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(FB_IMAGE_INDEX_UPSCALED_PING));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(FB_IMAGE_INDEX_UPSCALED_PONG));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE));
+        wipeFramebufferLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setConstantBufferOffset(FRAMEBUFFER_UNIFORM_OFFSET));
+        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM));
+        uniformLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setConstantBufferOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0));
+        postFinishParamsLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(EffectColorTintPush)));
+        pushConstantLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(EffectWaterDropsPush)));
+        waterDropsPushLayout = device->createBindingLayout(desc);
+    }
+
+    if (simpleFramebufferLayout == nullptr || bilinearFramebufferLayout == nullptr ||
+        albedoFramebufferLayout == nullptr || wipeFramebufferLayout == nullptr ||
+        uniformLayout == nullptr || postFinishParamsLayout == nullptr ||
+        pushConstantLayout == nullptr || waterDropsPushLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create a post-effect pass binding layout");
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiPostEffectPass::CreateBilinearResources()
+{
+    const nvrhi::SamplerDesc samplerDesc = nvrhi::SamplerDesc()
+        .setMinFilter(true)
+        .setMagFilter(true)
+        .setMipFilter(false)
+        .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp);
+
+    linearSampler = rhi::createSampler(device, samplerDesc, "RhiPostEffectPass linear sampler");
+
+    nvrhi::TextureDesc uavDesc;
+    uavDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    uavDesc.width = 1;
+    uavDesc.height = 1;
+    uavDesc.mipLevels = 1;
+    uavDesc.format = nvrhi::Format::R11G11B10_FLOAT;
+    uavDesc.isUAV = true;
+    uavDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    uavDesc.keepInitialState = true;
+    uavDesc.debugName = "RhiPostEffectPass dummy UAV (1x1)";
+    dummyUavTexture = rhi::createTexture(device, uavDesc, uavDesc.debugName);
+
+    nvrhi::TextureDesc srvDesc = uavDesc;
+    srvDesc.isShaderResource = true;
+    srvDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    srvDesc.debugName = "RhiPostEffectPass dummy SRV (1x1)";
+    dummySrvTexture = rhi::createTexture(device, srvDesc, srvDesc.debugName);
+
+    if (linearSampler == nullptr || dummyUavTexture == nullptr || dummySrvTexture == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create post-effect bilinear resources");
+        return false;
+    }
+
+    dummyTexturesCleared = false;
+    return true;
+}
+
+bool RhiPostEffectPass::CreatePostFinishResources()
+{
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        nvrhi::BufferDesc desc;
+        desc.byteSize = sizeof(PostFinishParams);
+        desc.isConstantBuffer = true;
+        desc.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        desc.keepInitialState = true;
+        desc.debugName = "RhiPostEffectPass postFinishUniforms " + std::to_string(i);
+
+        postFinishUniforms[i] = rhi::createBuffer(device, desc, desc.debugName);
+        if (postFinishUniforms[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create post-finish uniform buffer");
+            return false;
+        }
+
+        nvrhi::BindingSetDesc setDesc;
+        setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, postFinishUniforms[i]));
+        postFinishSets[i] = device->createBindingSet(setDesc, postFinishParamsLayout);
+        if (postFinishSets[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create post-finish uniform binding set");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool RhiPostEffectPass::CreateWipePipeline()
+{
+    if (!wipeIsUsed)
+    {
+        return true;
+    }
+
+    nvrhi::ShaderHandle wipeShader;
+    LoadShader(WIPE_SHADER_FILE_NAME, wipeShader);
+
+    if (wipeShader != nullptr)
+    {
+        Effect &wipe = effects[EFFECT_WIPE];
+        wipe.shader = std::move(wipeShader);
+
+        for (uint32_t sourceIsPing = 0; sourceIsPing < 2; sourceIsPing++)
+        {
+            const std::string pipelineName =
+                std::string("RhiPostEffectPass wipe ") + (sourceIsPing != 0 ? "(ping source)" : "(pong source)");
+
+            wipe.pipelines[sourceIsPing] = CreateEffectPipeline(
+                device, wipe.shader, sourceIsPing != 0, wipe.specializedShaders[sourceIsPing],
+                { wipeFramebufferLayout, uniformLayout, pushConstantLayout },
+                pipelineName);
+        }
+
+        wipeAvailable = wipe.pipelines[0] != nullptr && wipe.pipelines[1] != nullptr;
+    }
+
+    if (!wipeAvailable)
+    {
+        LogMessage(print, "Warning: RHI: the post-effect wipe is unavailable, the wipe path stays inert");
+    }
+
+    return true;
+}
+
+bool RhiPostEffectPass::CreateEffectPipelines()
+{
+    enum FramebufferKind : uint8_t
+    {
+        FB_SIMPLE = 0,
+        FB_BILINEAR = 1,
+        FB_ALBEDO = 2,
+    };
+
+    struct EffectDesc
+    {
+        EffectId id;
+        const char *debugName;
+        const char *fileName;
+        FramebufferKind framebufferKind;
+    };
+
+    const EffectDesc descs[] =
+    {
+        { EFFECT_COLOR_TINT, "color tint", COLOR_TINT_SHADER_FILE_NAME, FB_BILINEAR },
+        { EFFECT_INVERSE_BW, "inverse black and white", INVERSE_BW_SHADER_FILE_NAME, FB_ALBEDO },
+        { EFFECT_HUE_SHIFT, "hue shift", HUE_SHIFT_SHADER_FILE_NAME, FB_ALBEDO },
+        { EFFECT_DISTORTED_SIDES, "distorted sides", DISTORTED_SIDES_SHADER_FILE_NAME, FB_BILINEAR },
+        { EFFECT_RADIAL_BLUR, "radial blur", RADIAL_BLUR_SHADER_FILE_NAME, FB_BILINEAR },
+        { EFFECT_POST_FINISH, "post finish", POST_FINISH_SHADER_FILE_NAME, FB_SIMPLE },
+        { EFFECT_WATER_DROPS, "water drops", WATER_DROPS_SHADER_FILE_NAME, FB_BILINEAR },
+    };
+
+    static_assert(std::size(descs) == EFFECT_COUNT - 1,
+                  "the non-wipe effects of the chain have to cover every EffectId except wipe");
+
+    for (const EffectDesc &desc : descs)
+    {
+        Effect &effect = effects[desc.id];
+        if (!LoadShader(desc.fileName, effect.shader))
+        {
+            return false;
+        }
+
+        nvrhi::IBindingLayout *framebufferLayout = simpleFramebufferLayout.Get();
+        if (desc.framebufferKind == FB_BILINEAR)
+        {
+            framebufferLayout = bilinearFramebufferLayout.Get();
+        }
+        else if (desc.framebufferKind == FB_ALBEDO)
+        {
+            framebufferLayout = albedoFramebufferLayout.Get();
+        }
+
+        nvrhi::IBindingLayout *thirdLayout = pushConstantLayout.Get();
+        if (desc.id == EFFECT_POST_FINISH)
+        {
+            thirdLayout = postFinishParamsLayout.Get();
+        }
+        else if (desc.id == EFFECT_WATER_DROPS)
+        {
+            thirdLayout = waterDropsPushLayout.Get();
+        }
+
+        for (uint32_t sourceIsPing = 0; sourceIsPing < 2; sourceIsPing++)
+        {
+            const std::string pipelineName = std::string("RhiPostEffectPass ") + desc.debugName +
+                                             (sourceIsPing != 0 ? " (ping source)" : " (pong source)");
+
+            effect.pipelines[sourceIsPing] = CreateEffectPipeline(
+                device, effect.shader, sourceIsPing != 0, effect.specializedShaders[sourceIsPing],
+                { framebufferLayout, uniformLayout, thirdLayout }, pipelineName);
+
+            if (effect.pipelines[sourceIsPing] == nullptr)
+            {
+                LogMessage(print, std::string("Warning: RHI: failed to create the post-effect pipeline of \"") +
+                                      desc.debugName + "\"");
+                return false;
+            }
+        }
+    }
+
+    return true;
 }
 
 bool RhiPostEffectPass::Create(nvrhi::IDevice *pDevice,
@@ -315,209 +648,21 @@ bool RhiPostEffectPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // Set 0 of the effects that only touch the upscaled pair: `RWTexture2D` at raw binding 29 and
-    // 30 (measured; Generated/ShaderCommonHLSL.hlsli:605-606 spells the same two bindings).
+    if (!CreateBindingLayouts() || !CreateBilinearResources() || !CreatePostFinishResources())
     {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(FRAMEBUFFER_SRV_OFFSET)
-                                   .setUnorderedAccessViewOffset(FRAMEBUFFER_UAV_OFFSET));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(
-            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PING)));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(
-            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG)));
-
-        simpleFramebufferLayout = device->createBindingLayout(desc);
-    }
-
-    // Set 0 of EfInverseBW and EfHueShift: the same pair plus the sampled ALBEDO at raw binding
-    // 124 (`framebufAlbedo_Sampled`, a `Texture2D`; ShaderCommonHLSL.hlsli:708).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(FRAMEBUFFER_SRV_OFFSET)
-                                   .setUnorderedAccessViewOffset(FRAMEBUFFER_UAV_OFFSET));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(
-            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PING)));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(
-            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG)));
-        // The sampled ALBEDO at raw binding 124: with the SRV offset 124 the slot is the image
-        // index itself.
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(
-            static_cast<uint32_t>(FB_IMAGE_INDEX_ALBEDO)));
-
-        albedoFramebufferLayout = device->createBindingLayout(desc);
-    }
-
-    // Set 0 of the wipe: the pair plus `framebufWipeEffectSource` (image 72) as a `RWTexture2D`
-    // (ShaderCommonHLSL.hlsli:653); the wipe reads the previous screen from it.
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(FRAMEBUFFER_SRV_OFFSET)
-                                   .setUnorderedAccessViewOffset(FRAMEBUFFER_UAV_OFFSET));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(
-            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PING)));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(
-            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG)));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(
-            static_cast<uint32_t>(FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE)));
-
-        wipeFramebufferLayout = device->createBindingLayout(desc);
-    }
-
-    // Set 1: `ConstantBuffer<ShGlobalUniform>` at raw binding 0. The constant-buffer offset 0
-    // keeps the item's slot equal to the raw binding (RhiPipeline.h's rule).
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setConstantBufferOffset(FRAMEBUFFER_UNIFORM_OFFSET));
-        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM));
-
-        uniformLayout = device->createBindingLayout(desc);
-    }
-
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(EffectGameplayFeedbackPush)));
-        pushConstantLayout = device->createBindingLayout(desc);
-    }
-
-    if (simpleFramebufferLayout == nullptr || albedoFramebufferLayout == nullptr ||
-        wipeFramebufferLayout == nullptr || uniformLayout == nullptr ||
-        pushConstantLayout == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create a post-effect pass binding layout");
         return false;
     }
 
-    // The wipe's soft pieces: the game's `effectWipeIsUsed` is the library-config gate the legacy
-    // `EffectWipe` takes (EffectWipe.h:44-45), and this game leaves it false (gl_vidsdl.c:1443-1486
-    // sets no such field), so the wipe's shader and pipelines are not built at all. A caller that
-    // sets the flag gets the same soft-failure policy: the wipe logs and stays unavailable while
-    // the rest of the chain works.
-    if (wipeIsUsed)
+    CreateWipePipeline();
+
+    if (!CreateEffectPipelines())
     {
-        nvrhi::ShaderHandle wipeShader;
-        LoadShader(WIPE_SHADER_FILE_NAME, wipeShader);
-
-        if (wipeShader != nullptr)
-        {
-            Effect &wipe = effects[EFFECT_WIPE];
-            wipe.shader = std::move(wipeShader);
-
-            for (uint32_t sourceIsPing = 0; sourceIsPing < 2; sourceIsPing++)
-            {
-                const std::string pipelineName =
-                    std::string("RhiPostEffectPass wipe ") + (sourceIsPing != 0 ? "(ping source)" : "(pong source)");
-
-                wipe.pipelines[sourceIsPing] = CreateEffectPipeline(
-                    device, wipe.shader, sourceIsPing != 0, wipe.specializedShaders[sourceIsPing],
-                    { wipeFramebufferLayout, uniformLayout, pushConstantLayout },
-                    pipelineName);
-            }
-
-            wipeAvailable = wipe.pipelines[0] != nullptr && wipe.pipelines[1] != nullptr;
-        }
-
-        if (!wipeAvailable)
-        {
-            LogMessage(print, "Warning: RHI: the post-effect wipe is unavailable, the wipe path stays inert");
-        }
-    }
-
-    struct EffectDesc
-    {
-        EffectId id;
-        const char *debugName;
-        const char *fileName;
-        uint32_t framebufferKind; // FB_SIMPLE / FB_ALBEDO
-        bool usesUniform;
-    };
-
-    constexpr uint32_t FB_SIMPLE = 0;
-    constexpr uint32_t FB_ALBEDO = 1;
-
-    const EffectDesc descs[] =
-    {
-        { EFFECT_COLOR_TINT, "color tint", COLOR_TINT_SHADER_FILE_NAME, FB_SIMPLE, true },
-        { EFFECT_INVERSE_BW, "inverse black and white", INVERSE_BW_SHADER_FILE_NAME, FB_ALBEDO, true },
-        { EFFECT_HUE_SHIFT, "hue shift", HUE_SHIFT_SHADER_FILE_NAME, FB_ALBEDO, true },
-        { EFFECT_DISTORTED_SIDES, "distorted sides", DISTORTED_SIDES_SHADER_FILE_NAME, FB_SIMPLE, true },
-        { EFFECT_WAVES, "waves", WAVES_SHADER_FILE_NAME, FB_SIMPLE, true },
-        { EFFECT_RADIAL_BLUR, "radial blur", RADIAL_BLUR_SHADER_FILE_NAME, FB_SIMPLE, true },
-        { EFFECT_CRT_DEMODULATE_ENCODE, "CRT demodulate/encode", CRT_DEMODULATE_ENCODE_SHADER_FILE_NAME, FB_SIMPLE, true },
-        // EfCrtDecode's entry point declares neither the push block nor set 1 (measured), so its
-        // list stops after set 0 and the push-constant layout; the module mirrors the legacy host's
-        // unread push anyway (the layout is still added, the bytes are still pushed).
-        { EFFECT_CRT_DECODE, "CRT decode", CRT_DECODE_SHADER_FILE_NAME, FB_SIMPLE, false },
-        { EFFECT_SHARPEN, "sharpen", SHARPEN_SHADER_FILE_NAME, FB_SIMPLE, true },
-        { EFFECT_GAMEPLAY_FEEDBACK, "gameplay feedback", GAMEPLAY_FEEDBACK_SHADER_FILE_NAME, FB_SIMPLE, true },
-        { EFFECT_VIGNETTE, "vignette", "EfVignette.comp.spv", FB_SIMPLE, true },
-        { EFFECT_FILM_GRAIN, "film grain", "EfFilmGrain.comp.spv", FB_SIMPLE, true },
-    };
-
-    static_assert(std::size(descs) == EFFECT_COUNT - 1,
-                  "the non-wipe effects of the chain have to cover every EffectId but the wipe");
-
-    for (const EffectDesc &desc : descs)
-    {
-        Effect &effect = effects[desc.id];
-
-        if (!LoadShader(desc.fileName, effect.shader))
-        {
-            return false;
-        }
-
-        nvrhi::IBindingLayout *framebufferLayout =
-            desc.framebufferKind == FB_ALBEDO ? albedoFramebufferLayout.Get() : simpleFramebufferLayout.Get();
-
-        nvrhi::IBindingLayout *pushLayout = pushConstantLayout.Get();
-
-        for (uint32_t sourceIsPing = 0; sourceIsPing < 2; sourceIsPing++)
-        {
-            const std::string pipelineName = std::string("RhiPostEffectPass ") + desc.debugName +
-                                             (sourceIsPing != 0 ? " (ping source)" : " (pong source)");
-
-            // The shader's set order: set 0 the framebuffers, set 1 the uniform (the CRT decode
-            // blob has no set 1), then the descriptor-less push-constant layout.
-            if (desc.usesUniform)
-            {
-                effect.pipelines[sourceIsPing] = CreateEffectPipeline(
-                    device, effect.shader, sourceIsPing != 0, effect.specializedShaders[sourceIsPing],
-                    { framebufferLayout, uniformLayout, pushLayout }, pipelineName);
-            }
-            else
-            {
-                effect.pipelines[sourceIsPing] = CreateEffectPipeline(
-                    device, effect.shader, sourceIsPing != 0, effect.specializedShaders[sourceIsPing],
-                    { framebufferLayout, pushLayout }, pipelineName);
-            }
-
-            if (effect.pipelines[sourceIsPing] == nullptr)
-            {
-                LogMessage(print, std::string("Warning: RHI: failed to create the post-effect pipeline of \"") +
-                                      desc.debugName + "\"");
-                return false;
-            }
-        }
+        return false;
     }
 
     created = true;
     return true;
 }
-
-namespace
-{
-float ClampFiniteOrDefault(float value, float minVal, float maxVal, float fallback)
-{
-    return std::isfinite(value) ? std::clamp(value, minVal, maxVal) : fallback;
-}
-} // namespace
 
 bool RhiPostEffectPass::TryPrepareTransition(EffectId effect,
                                              float currentTime,
@@ -543,6 +688,253 @@ bool RhiPostEffectPass::TryPrepareTransition(EffectId effect,
     return true;
 }
 
+bool RhiPostEffectPass::BuildPostFinishParams(const QrDrawFramePostEffectsParams &params,
+                                              QrRenderSharpenTechnique sharpenTechnique,
+                                              PostFinishParams &outParams)
+{
+    outParams = {};
+    uint32_t flags = 0u;
+
+    flags |= PopulatePostFinishSharpen(params, sharpenTechnique, outParams.casAndVignette);
+    flags |= PopulatePostFinishGrading(params.pColorGrading,
+                                       outParams.gradeBasic,
+                                       outParams.gradeSat,
+                                       outParams.gradeLift,
+                                       outParams.gradeGamma,
+                                       outParams.gradeGain);
+    flags |= PopulatePostFinishVignetteAndGrain(params, outParams.casAndVignette, outParams.vignetteAndGrain);
+    flags |= PopulatePostFinishFeedback(params.pGameplayFeedback, outParams.feedback0, outParams.pickupColor);
+
+    outParams.feedback0[3] = static_cast<float>(flags);
+    return flags != 0u;
+}
+
+bool RhiPostEffectPass::EnsureTargetReady(RenderState &state)
+{
+    if (!state.prepareAttempted)
+    {
+        state.prepareAttempted = true;
+        state.pTarget = PrepareFrame(state.inputs.frameIndex,
+                                     state.inputs.pFramebuffers,
+                                     state.inputs.renderWidth,
+                                     state.inputs.renderHeight,
+                                     state.inputs.upscaledWidth,
+                                     state.inputs.upscaledHeight,
+                                     state.inputs.pUniformBuffer);
+        if (state.pTarget != nullptr)
+        {
+            AnnounceImage(state.inputs.pCommandList, *state.pTarget, IMAGE_PING);
+            AnnounceImage(state.inputs.pCommandList, *state.pTarget, IMAGE_PONG);
+            state.inputs.pCommandList->beginTrackingTextureState(
+                state.pTarget->textures[IMAGE_ALBEDO], nvrhi::AllSubresources,
+                nvrhi::ResourceStates::UnorderedAccess);
+
+            if (!dummyTexturesCleared)
+            {
+                state.inputs.pCommandList->clearTextureFloat(dummyUavTexture, nvrhi::AllSubresources,
+                                                             nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+                state.inputs.pCommandList->setTextureState(dummyUavTexture, nvrhi::AllSubresources,
+                                                           nvrhi::ResourceStates::UnorderedAccess);
+                state.inputs.pCommandList->clearTextureFloat(dummySrvTexture, nvrhi::AllSubresources,
+                                                             nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+                state.inputs.pCommandList->setTextureState(dummySrvTexture, nvrhi::AllSubresources,
+                                                           nvrhi::ResourceStates::NonPixelShaderResource);
+                dummyTexturesCleared = true;
+            }
+        }
+    }
+
+    return state.pTarget != nullptr;
+}
+
+bool RhiPostEffectPass::DispatchReadyEffect(RenderState &state, EffectId effect, const void *pPush, uint32_t pushSize)
+{
+    if (!EnsureTargetReady(state))
+    {
+        return false;
+    }
+
+    const DispatchArgs args = {
+        state.inputs.pCommandList,
+        state.pTarget,
+        state.inputs.frameIndex,
+        effect,
+        state.sourceIsPing,
+        pPush,
+        pushSize,
+        state.groupsX,
+        state.groupsY,
+    };
+    return DispatchEffect(args);
+}
+
+void RhiPostEffectPass::RecordColorTint(RenderState &state)
+{
+    TransitionOutput transition;
+    if (!TryPrepareTransition(EFFECT_COLOR_TINT, state.inputs.currentTime,
+                              MakeTransitionInput(state.inputs.params.pColorTint), transition))
+    {
+        return;
+    }
+
+    EffectColorTintPush push{};
+    push.transition = {
+        transition.transitionType,
+        transition.transitionBeginTime,
+        transition.transitionDuration,
+    };
+    push.intensity = state.inputs.params.pColorTint->intensity;
+    push.r = state.inputs.params.pColorTint->color.data[0];
+    push.g = state.inputs.params.pColorTint->color.data[1];
+    push.b = state.inputs.params.pColorTint->color.data[2];
+
+    if (DispatchReadyEffect(state, EFFECT_COLOR_TINT, &push, sizeof(push)))
+    {
+        state.sourceIsPing = !state.sourceIsPing;
+        state.bilinearSampled = true;
+    }
+}
+
+void RhiPostEffectPass::RecordBaseTransition(RenderState &state, EffectId effect, const TransitionInput &input,
+                                             bool marksAlbedo, bool marksBilinear)
+{
+    TransitionOutput transition;
+    if (!TryPrepareTransition(effect, state.inputs.currentTime, input, transition))
+    {
+        return;
+    }
+
+    EffectBasePush push{};
+    push.transition = {
+        transition.transitionType,
+        transition.transitionBeginTime,
+        transition.transitionDuration,
+    };
+
+    if (DispatchReadyEffect(state, effect, &push, sizeof(push)))
+    {
+        state.sourceIsPing = !state.sourceIsPing;
+        state.albedoSampled = state.albedoSampled || marksAlbedo;
+        state.bilinearSampled = state.bilinearSampled || marksBilinear;
+    }
+}
+
+void RhiPostEffectPass::RecordPostFinish(RenderState &state)
+{
+    PostFinishParams finishParams{};
+    if (!BuildPostFinishParams(state.inputs.params, state.inputs.sharpenTechnique, finishParams))
+    {
+        return;
+    }
+
+    if (!EnsureTargetReady(state))
+    {
+        return;
+    }
+
+    nvrhi::IBuffer *const paramsBuffer = postFinishUniforms[state.inputs.frameIndex].Get();
+    if (paramsBuffer == nullptr)
+    {
+        return;
+    }
+
+    rhi::writeBuffer(state.inputs.pCommandList, paramsBuffer, &finishParams, sizeof(finishParams));
+
+    if (DispatchReadyEffect(state, EFFECT_POST_FINISH, nullptr, 0))
+    {
+        state.sourceIsPing = !state.sourceIsPing;
+    }
+}
+
+void RhiPostEffectPass::RecordWaterDrops(RenderState &state)
+{
+    const QrPostEffectsWaterDropsParams *pDrops = state.inputs.params.pWaterDrops;
+    if (pDrops == nullptr || pDrops->isActive == 0)
+    {
+        return;
+    }
+
+    const float wetness = ClampFiniteOrDefault(pDrops->wetness, 0.0f, 1.0f, 0.0f);
+    const float intensity = ClampFiniteOrDefault(pDrops->intensity, 0.0f, 2.0f, 0.0f);
+    if (wetness <= 1e-4f || intensity <= 1e-4f)
+    {
+        return;
+    }
+
+    EffectWaterDropsPush push{};
+    push.wetness = wetness;
+    push.elapsed = ClampFiniteOrDefault(pDrops->elapsed, 0.0f, 10000.0f, 0.0f);
+    push.intensity = intensity;
+    push.density = ClampFiniteOrDefault(pDrops->density, 0.25f, 2.0f, 1.0f);
+    push.flowSpeed = ClampFiniteOrDefault(pDrops->flowSpeed, 0.1f, 3.0f, 1.0f);
+    push.tintR = ClampFiniteOrDefault(pDrops->tint.data[0], 0.0f, 2.0f, 1.0f);
+    push.tintG = ClampFiniteOrDefault(pDrops->tint.data[1], 0.0f, 2.0f, 1.0f);
+    push.tintB = ClampFiniteOrDefault(pDrops->tint.data[2], 0.0f, 2.0f, 1.0f);
+
+    if (DispatchReadyEffect(state, EFFECT_WATER_DROPS, &push, sizeof(push)))
+    {
+        state.sourceIsPing = !state.sourceIsPing;
+        state.bilinearSampled = true;
+    }
+}
+
+void RhiPostEffectPass::FinalizeRenderStates(const RenderState &state) const
+{
+    if (state.pTarget == nullptr)
+    {
+        return;
+    }
+
+    if (state.albedoSampled)
+    {
+        state.inputs.pCommandList->setTextureState(state.pTarget->textures[IMAGE_ALBEDO], nvrhi::AllSubresources,
+                                                   nvrhi::ResourceStates::UnorderedAccess);
+    }
+
+    if (!state.sourceIsPing)
+    {
+        CopyPongToPing(state.inputs.pCommandList, *state.pTarget);
+    }
+    else if (state.bilinearSampled)
+    {
+        state.inputs.pCommandList->setTextureState(state.pTarget->textures[IMAGE_PING], nvrhi::AllSubresources,
+                                                   nvrhi::ResourceStates::UnorderedAccess);
+        state.inputs.pCommandList->setTextureState(state.pTarget->textures[IMAGE_PONG], nvrhi::AllSubresources,
+                                                   nvrhi::ResourceStates::UnorderedAccess);
+    }
+
+    state.inputs.pCommandList->commitBarriers();
+}
+
+void RhiPostEffectPass::Render(const RenderInputs &inputs)
+{
+    if (!created || inputs.pCommandList == nullptr || inputs.frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+
+    RenderState state{
+        inputs,
+        nullptr,
+        false,
+        true,
+        false,
+        false,
+        Utils::GetWorkGroupCount(inputs.upscaledWidth, EFFECT_GROUP_SIZE),
+        Utils::GetWorkGroupCount(inputs.upscaledHeight, EFFECT_GROUP_SIZE),
+    };
+
+    RecordColorTint(state);
+    RecordBaseTransition(state, EFFECT_INVERSE_BW, MakeTransitionInput(inputs.params.pInverseBlackAndWhite), true, false);
+    RecordBaseTransition(state, EFFECT_HUE_SHIFT, MakeTransitionInput(inputs.params.pHueShift), true, false);
+    RecordPostFinish(state);
+    RecordBaseTransition(state, EFFECT_DISTORTED_SIDES, MakeTransitionInput(inputs.params.pDistortedSides), false, true);
+    RecordBaseTransition(state, EFFECT_RADIAL_BLUR, MakeTransitionInput(inputs.params.pRadialBlur), false, true);
+    RecordWaterDrops(state);
+
+    FinalizeRenderStates(state);
+}
+
 void RhiPostEffectPass::Render(nvrhi::ICommandList *pCommandList,
                                uint32_t frameIndex,
                                const Framebuffers *pFramebuffers,
@@ -554,227 +946,20 @@ void RhiPostEffectPass::Render(nvrhi::ICommandList *pCommandList,
                                nvrhi::IBuffer *pUniformBuffer,
                                const QrDrawFramePostEffectsParams &params)
 {
-    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
-    {
-        return;
-    }
-
-    bool sourceIsPing = true;
-    const uint32_t groupsX = Utils::GetWorkGroupCount(upscaledWidth, EFFECT_GROUP_SIZE);
-    const uint32_t groupsY = Utils::GetWorkGroupCount(upscaledHeight, EFFECT_GROUP_SIZE);
-    bool albedoSampled = false;
-
-    Target *pTarget = nullptr;
-    bool prepareAttempted = false;
-    auto dispatchIfReady = [&](EffectId effect, const void *pPush, uint32_t pushSize) -> bool
-    {
-        if (!prepareAttempted)
-        {
-            prepareAttempted = true;
-            pTarget = PrepareFrame(frameIndex, pFramebuffers, renderWidth, renderHeight,
-                                   upscaledWidth, upscaledHeight, pUniformBuffer);
-            if (pTarget != nullptr)
-            {
-                AnnounceImage(pCommandList, *pTarget, IMAGE_PING);
-                AnnounceImage(pCommandList, *pTarget, IMAGE_PONG);
-                pCommandList->beginTrackingTextureState(pTarget->textures[IMAGE_ALBEDO], nvrhi::AllSubresources,
-                                                        nvrhi::ResourceStates::UnorderedAccess);
-            }
-        }
-        return pTarget != nullptr &&
-               DispatchEffect(pCommandList, *pTarget, effect, sourceIsPing, pPush, pushSize, groupsX, groupsY);
+    const RenderInputs inputs = {
+        pCommandList,
+        frameIndex,
+        pFramebuffers,
+        renderWidth,
+        renderHeight,
+        upscaledWidth,
+        upscaledHeight,
+        currentTime,
+        pUniformBuffer,
+        params,
+        QR_RENDER_SHARPEN_TECHNIQUE_NONE,
     };
-
-    auto dispatchBaseTransition = [&](EffectId effect, const TransitionInput &input, bool marksAlbedo)
-    {
-        TransitionOutput transition;
-        if (!TryPrepareTransition(effect, currentTime, input, transition))
-        {
-            return;
-        }
-        EffectBasePush push{};
-        push.transition = {
-            transition.transitionType,
-            transition.transitionBeginTime,
-            transition.transitionDuration,
-        };
-        if (dispatchIfReady(effect, &push, sizeof(push)))
-        {
-            sourceIsPing = !sourceIsPing;
-            albedoSampled = albedoSampled || marksAlbedo;
-        }
-    };
-
-    // 1. The colour tint (`effectColorTint->Setup(args, pColorTint)`, VulkanDevice.cpp:1166-1169):
-    // the custom members are written whenever the params exist (EffectSimple_Instances.h:129-142),
-    // the setup decides whether the effect runs.
-    TransitionOutput colorTintTransition;
-    if (TryPrepareTransition(EFFECT_COLOR_TINT, currentTime, MakeTransitionInput(params.pColorTint), colorTintTransition))
-    {
-        EffectColorTintPush push{};
-        push.transition = {
-            colorTintTransition.transitionType,
-            colorTintTransition.transitionBeginTime,
-            colorTintTransition.transitionDuration,
-        };
-        push.intensity = params.pColorTint->intensity;
-        push.r = params.pColorTint->color.data[0];
-        push.g = params.pColorTint->color.data[1];
-        push.b = params.pColorTint->color.data[2];
-
-        if (dispatchIfReady(EFFECT_COLOR_TINT, &push, sizeof(push)))
-        {
-            sourceIsPing = !sourceIsPing;
-        }
-    }
-
-    // 2. Inverse B&W, 3. Hue shift, 5. Distorted sides.
-    dispatchBaseTransition(EFFECT_INVERSE_BW, MakeTransitionInput(params.pInverseBlackAndWhite), true);
-    dispatchBaseTransition(EFFECT_HUE_SHIFT, MakeTransitionInput(params.pHueShift), true);
-    dispatchBaseTransition(EFFECT_DISTORTED_SIDES, MakeTransitionInput(params.pDistortedSides), false);
-
-    // 6. The underwater waves (`effectWaves`, :1186-1189): a null pointer or a non-positive
-    // amplitude turns it off without a fade (EffectSimple_Instances.h:208-222).
-    TransitionOutput wavesTransition;
-    if (TryPrepareTransition(
-            EFFECT_WAVES, currentTime,
-            MakeTransitionInput(params.pWaves, params.pWaves != nullptr && params.pWaves->amplitude > 0.0f),
-            wavesTransition))
-    {
-        EffectWavesPush push{};
-        push.transition = {
-            wavesTransition.transitionType,
-            wavesTransition.transitionBeginTime,
-            wavesTransition.transitionDuration,
-        };
-        push.amplitude = params.pWaves->amplitude;
-        push.speed = params.pWaves->speed;
-        push.multX = params.pWaves->xMultiplier;
-
-        if (dispatchIfReady(EFFECT_WAVES, &push, sizeof(push)))
-        {
-            sourceIsPing = !sourceIsPing;
-        }
-    }
-
-    // 7. The radial blur (`effectRadialBlur`, :1190-1193).
-    dispatchBaseTransition(EFFECT_RADIAL_BLUR, MakeTransitionInput(params.pRadialBlur), false);
-
-    if (params.pSharpen != nullptr && params.pSharpen->isActive && params.pSharpen->strength > 0.0f)
-    {
-        EffectSharpenPush push{};
-        push.strength = std::clamp(params.pSharpen->strength, 0.0f, 1.0f);
-
-        if (dispatchIfReady(EFFECT_SHARPEN, &push, sizeof(push)))
-        {
-            sourceIsPing = !sourceIsPing;
-        }
-    }
-
-    if (params.pVignette != nullptr && std::isfinite(params.pVignette->intensity) &&
-        params.pVignette->intensity > 0.0f)
-    {
-        EffectVignettePush push{};
-        push.intensity = std::clamp(params.pVignette->intensity, 0.0f, 1.0f);
-        push.start = ClampFiniteOrDefault(params.pVignette->start, 0.0f, 0.99f, 0.45f);
-        push.end = ClampFiniteOrDefault(params.pVignette->end, push.start + 0.01f, 2.0f, 1.0f);
-        push.roundness = ClampFiniteOrDefault(params.pVignette->roundness, 0.0f, 1.0f, 0.35f);
-
-        if (dispatchIfReady(EFFECT_VIGNETTE, &push, sizeof(push)))
-        {
-            sourceIsPing = !sourceIsPing;
-        }
-    }
-
-    if (params.pGameplayFeedback != nullptr)
-    {
-        const float damage = std::clamp(params.pGameplayFeedback->damage, 0.0f, 1.0f);
-        const float liquid = std::clamp(params.pGameplayFeedback->liquid, 0.0f, 1.0f);
-        const float pickup = std::clamp(params.pGameplayFeedback->pickup, 0.0f, 1.0f);
-
-        if (damage > 0.0f || pickup > 0.0f)
-        {
-            EffectGameplayFeedbackPush push{};
-            push.damage = damage;
-            push.liquid = liquid;
-            push.pickup = pickup;
-            push.pickupHeight = std::clamp(params.pGameplayFeedback->pickupHeight, 0.0f, 1.0f);
-            push.aberration = std::clamp(params.pGameplayFeedback->aberration, 0.0f, 1.0f);
-            push.pickupColorR = std::clamp(params.pGameplayFeedback->pickupColor.data[0], 0.0f, 1.0f);
-            push.pickupColorG = std::clamp(params.pGameplayFeedback->pickupColor.data[1], 0.0f, 1.0f);
-            push.pickupColorB = std::clamp(params.pGameplayFeedback->pickupColor.data[2], 0.0f, 1.0f);
-
-            if (dispatchIfReady(EFFECT_GAMEPLAY_FEEDBACK, &push, sizeof(push)))
-            {
-                sourceIsPing = !sourceIsPing;
-            }
-        }
-    }
-
-    if (params.pFilmGrain != nullptr && std::isfinite(params.pFilmGrain->intensity) &&
-        params.pFilmGrain->intensity > 0.0f)
-    {
-        EffectFilmGrainPush push{};
-        push.intensity = std::clamp(params.pFilmGrain->intensity, 0.0f, 1.0f);
-        push.size = ClampFiniteOrDefault(params.pFilmGrain->size, 0.25f, 8.0f, 2.5f);
-
-        if (dispatchIfReady(EFFECT_FILM_GRAIN, &push, sizeof(push)))
-        {
-            sourceIsPing = !sourceIsPing;
-        }
-    }
-
-    if (pTarget == nullptr)
-    {
-        return;
-    }
-
-    // The two ALBEDO-sampling effects left the image in the read-only state their SRV requires.
-    // ALBEDO's resting state is the engine's GENERAL, and the compose announces exactly that for
-    // its own wrap every frame, so the module returns it here - the restore discipline the compose
-    // applies to its sampled reads (RhiRtComposePass.h's CHAIN_RESTORE list).
-    if (albedoSampled)
-    {
-        pCommandList->setTextureState(pTarget->textures[IMAGE_ALBEDO], nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::UnorderedAccess);
-    }
-
-    // The chain always leaves its result in image 29 for the UI and the present. An even number of
-    // dispatches ends in the ping image already; an odd one ends in the pong image and is copied
-    // back, the pair the skeleton records after the FSR upscale (NvrhiFrameSkeleton.cpp:1001-1007).
-    if (!sourceIsPing)
-    {
-        CopyPongToPing(pCommandList, *pTarget);
-    }
-}
-
-void RhiPostEffectPass::RecordCrtPasses(nvrhi::ICommandList *pCommandList,
-                                        Target &target,
-                                        uint32_t groupsX,
-                                        uint32_t groupsY,
-                                        float currentTime,
-                                        bool &sourceIsPing)
-{
-    const TransitionInput crtInput = { true, true, 0.0f, 0.0f };
-    for (EffectId crtPass : { EFFECT_CRT_DEMODULATE_ENCODE, EFFECT_CRT_DECODE })
-    {
-        TransitionOutput transition;
-        if (!TryPrepareTransition(crtPass, currentTime, crtInput, transition))
-        {
-            continue;
-        }
-        EffectBasePush push{};
-        push.transition = {
-            transition.transitionType,
-            transition.transitionBeginTime,
-            transition.transitionDuration,
-        };
-        if (DispatchEffect(pCommandList, target, crtPass, sourceIsPing,
-                           &push, sizeof(push), groupsX, groupsY))
-        {
-            sourceIsPing = !sourceIsPing;
-        }
-    }
+    Render(inputs);
 }
 
 void RhiPostEffectPass::RenderPostUi(nvrhi::ICommandList *pCommandList,
@@ -795,8 +980,7 @@ void RhiPostEffectPass::RenderPostUi(nvrhi::ICommandList *pCommandList,
     }
 
     const bool runWipe = params.pWipe != nullptr && wipeAvailable;
-    const bool runCrt = params.pCRT != nullptr && params.pCRT->isActive;
-    if (!runWipe && !runCrt)
+    if (!runWipe)
     {
         return;
     }
@@ -812,25 +996,28 @@ void RhiPostEffectPass::RenderPostUi(nvrhi::ICommandList *pCommandList,
     AnnounceImage(pCommandList, *pTarget, IMAGE_PONG);
 
     bool sourceIsPing = true;
-    const uint32_t groupsX = Utils::GetWorkGroupCount(upscaledWidth, EFFECT_GROUP_SIZE);
-    const uint32_t groupsY = Utils::GetWorkGroupCount(upscaledHeight, EFFECT_GROUP_SIZE);
-
-    if (runWipe &&
-        RecordWipe(pCommandList, *pTarget, *params.pWipe, upscaledWidth, upscaledHeight,
-                   currentTime, frameId, sourceIsPing))
+    const WipeArgs wipeArgs = {
+        pCommandList,
+        pTarget,
+        frameIndex,
+        params.pWipe,
+        upscaledWidth,
+        upscaledHeight,
+        currentTime,
+        frameId,
+        sourceIsPing,
+    };
+    if (RecordWipe(wipeArgs))
     {
         sourceIsPing = !sourceIsPing;
-    }
-
-    if (runCrt)
-    {
-        RecordCrtPasses(pCommandList, *pTarget, groupsX, groupsY, currentTime, sourceIsPing);
     }
 
     if (!sourceIsPing)
     {
         CopyPongToPing(pCommandList, *pTarget);
     }
+
+    pCommandList->commitBarriers();
 }
 
 void RhiPostEffectPass::ReleaseTargets()
@@ -839,6 +1026,136 @@ void RhiPostEffectPass::ReleaseTargets()
     {
         ReleaseTarget(target);
     }
+}
+
+bool RhiPostEffectPass::FetchAndValidateFramebuffers(uint32_t frameIndex,
+                                                     const Framebuffers *pFramebuffers,
+                                                     const TargetResolution &resolution,
+                                                     FrameImageInfo &outInfo)
+{
+    const ResolutionState resolutionState = {
+        resolution.renderWidth,
+        resolution.renderHeight,
+        resolution.upscaledWidth,
+        resolution.upscaledHeight,
+    };
+
+    const FramebufferImageIndex images[IMAGE_COUNT] =
+    {
+        FB_IMAGE_INDEX_UPSCALED_PING,
+        FB_IMAGE_INDEX_UPSCALED_PONG,
+        FB_IMAGE_INDEX_ALBEDO,
+        FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE,
+    };
+
+    const VkExtent2D expectedExtents[IMAGE_COUNT] =
+    {
+        { resolution.upscaledWidth, resolution.upscaledHeight },
+        { resolution.upscaledWidth, resolution.upscaledHeight },
+        { resolution.renderWidth, resolution.renderHeight },
+        { resolution.upscaledWidth, resolution.upscaledHeight },
+    };
+
+    for (uint32_t i = 0; i < IMAGE_COUNT; i++)
+    {
+        if (i == IMAGE_WIPE_SOURCE && !wipeAvailable)
+        {
+            continue;
+        }
+
+        const auto [image, view, format, extent] =
+            pFramebuffers->GetImageHandles(images[i], frameIndex, resolutionState);
+
+        outInfo.handles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
+        outInfo.views[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
+        outInfo.formats[i] = format;
+        outInfo.extents[i] = extent;
+
+        if (outInfo.handles[i] == 0)
+        {
+            if (!warnedMissingFramebuffers)
+            {
+                warnedMissingFramebuffers = true;
+                LogMessage(print, "Warning: RHI: the post-effect pass got no framebuffer image, the chain is skipped");
+            }
+            return false;
+        }
+
+        if (extent.width != expectedExtents[i].width || extent.height != expectedExtents[i].height)
+        {
+            if (!warnedUnexpectedSize)
+            {
+                warnedUnexpectedSize = true;
+                LogMessage(print, std::string("Warning: RHI: the post-effect pass got \"") +
+                                      ShFramebuffers_DebugNames[images[i]] +
+                                      "\", which is not sized as the module expects; the chain is skipped");
+            }
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool RhiPostEffectPass::UpdateTargetImages(Target &target,
+                                           uint32_t frameIndex,
+                                           const TargetResolution &resolution,
+                                           const FrameImageInfo &info)
+{
+    const FramebufferImageIndex images[IMAGE_COUNT] =
+    {
+        FB_IMAGE_INDEX_UPSCALED_PING,
+        FB_IMAGE_INDEX_UPSCALED_PONG,
+        FB_IMAGE_INDEX_ALBEDO,
+        FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE,
+    };
+
+    bool framebuffersChanged = target.renderWidth != resolution.renderWidth ||
+                               target.renderHeight != resolution.renderHeight ||
+                               target.upscaledWidth != resolution.upscaledWidth ||
+                               target.upscaledHeight != resolution.upscaledHeight;
+
+    for (uint32_t i = 0; i < IMAGE_COUNT; i++)
+    {
+        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != info.handles[i];
+    }
+
+    if (!framebuffersChanged)
+    {
+        return true;
+    }
+
+    ReleaseTarget(target);
+
+    for (uint32_t i = 0; i < IMAGE_COUNT; i++)
+    {
+        if (info.handles[i] == 0)
+        {
+            continue;
+        }
+
+        const std::string debugName = std::string("RhiPostEffectPass ") +
+                                      ShFramebuffers_DebugNames[images[i]] +
+                                      " frame " + std::to_string(frameIndex);
+
+        target.textures[i] = rhi::wrapEngineStorageImage(
+            device, info.handles[i], info.views[i], info.formats[i],
+            info.extents[i].width, info.extents[i].height, debugName);
+
+        if (target.textures[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to wrap a post-effect pass framebuffer image");
+            ReleaseTarget(target);
+            return false;
+        }
+    }
+
+    std::memcpy(target.imageHandles, info.handles, sizeof(target.imageHandles));
+    target.renderWidth = resolution.renderWidth;
+    target.renderHeight = resolution.renderHeight;
+    target.upscaledWidth = resolution.upscaledWidth;
+    target.upscaledHeight = resolution.upscaledHeight;
+    return true;
 }
 
 RhiPostEffectPass::Target *RhiPostEffectPass::PrepareFrame(uint32_t frameIndex,
@@ -876,139 +1193,17 @@ RhiPostEffectPass::Target *RhiPostEffectPass::PrepareFrame(uint32_t frameIndex,
         return nullptr;
     }
 
+    const TargetResolution resolution = { renderWidth, renderHeight, upscaledWidth, upscaledHeight };
+    FrameImageInfo info;
+    if (!FetchAndValidateFramebuffers(frameIndex, pFramebuffers, resolution, info))
+    {
+        return nullptr;
+    }
+
     Target &target = targets[frameIndex];
-
-    // The four images of this slot: the upscaled pair the chain ping-pongs between, the sampled
-    // ALBEDO and - only while the wipe is used - its capture source. `GetImageHandles` resolves
-    // the engine's per-slot swap; the 4-tuple overload supplies each image's extent, which has to
-    // match the module's expectation - 29/30 and 72 are upscaled-sized
-    // (`FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_UPSCALED_SIZE`), ALBEDO is render-sized
-    // (Framebuffers.cpp:628-692). A mismatch is a wrongly sized wrap and the frame is skipped.
-    const ResolutionState resolutionState = { renderWidth, renderHeight, upscaledWidth, upscaledHeight };
-
-    const FramebufferImageIndex images[IMAGE_COUNT] =
-    {
-        FB_IMAGE_INDEX_UPSCALED_PING,
-        FB_IMAGE_INDEX_UPSCALED_PONG,
-        FB_IMAGE_INDEX_ALBEDO,
-        FB_IMAGE_INDEX_WIPE_EFFECT_SOURCE,
-    };
-
-    uint64_t imageHandles[IMAGE_COUNT] = {};
-    uint64_t imageViews[IMAGE_COUNT] = {};
-    VkFormat imageFormats[IMAGE_COUNT] = {};
-    VkExtent2D imageExtents[IMAGE_COUNT] = {};
-
-    for (uint32_t i = 0; i < IMAGE_COUNT; i++)
-    {
-        if (i == IMAGE_WIPE_SOURCE && !wipeAvailable)
-        {
-            // The wipe never runs, so its 1x1 image (`effectWipeIsUsed` false,
-            // Framebuffers.cpp:631-637) is not wrapped and the wipe set is never built.
-            continue;
-        }
-
-        const auto [image, view, format, extent] =
-            pFramebuffers->GetImageHandles(images[i], frameIndex, resolutionState);
-
-        imageHandles[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
-        imageViews[i] = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
-        imageFormats[i] = format;
-        imageExtents[i] = extent;
-
-        if (imageHandles[i] == 0)
-        {
-            if (!warnedMissingFramebuffers)
-            {
-                warnedMissingFramebuffers = true;
-                LogMessage(print, "Warning: RHI: the post-effect pass got no framebuffer image, the chain is skipped");
-            }
-            return nullptr;
-        }
-    }
-
-    const VkExtent2D expectedExtents[IMAGE_COUNT] =
-    {
-        { upscaledWidth, upscaledHeight },
-        { upscaledWidth, upscaledHeight },
-        { renderWidth, renderHeight },
-        { upscaledWidth, upscaledHeight },
-    };
-
-    for (uint32_t i = 0; i < IMAGE_COUNT; i++)
-    {
-        if (i == IMAGE_WIPE_SOURCE && !wipeAvailable)
-        {
-            continue;
-        }
-
-        if (imageExtents[i].width != expectedExtents[i].width ||
-            imageExtents[i].height != expectedExtents[i].height)
-        {
-            if (!warnedUnexpectedSize)
-            {
-                warnedUnexpectedSize = true;
-                LogMessage(print, std::string("Warning: RHI: the post-effect pass got \"") +
-                                      ShFramebuffers_DebugNames[images[i]] +
-                                      "\", which is not sized as the module expects; the chain is skipped");
-            }
-            return nullptr;
-        }
-    }
-
-    bool framebuffersChanged = target.renderWidth != renderWidth || target.renderHeight != renderHeight ||
-                               target.upscaledWidth != upscaledWidth || target.upscaledHeight != upscaledHeight;
-
-    for (uint32_t i = 0; i < IMAGE_COUNT; i++)
-    {
-        framebuffersChanged = framebuffersChanged || target.imageHandles[i] != imageHandles[i];
-    }
-
-    if (framebuffersChanged)
-    {
-        // The engine re-created its framebuffers (a resize or a format change) or the resolution
-        // changed: the wraps and the sets over them are retired and rebuilt. Retiring first is
-        // safe even if the rebuild below fails - the next frame retries and the chain is skipped
-        // until it succeeds.
-        ReleaseTarget(target);
-
-        for (uint32_t i = 0; i < IMAGE_COUNT; i++)
-        {
-            if (imageHandles[i] == 0)
-            {
-                continue;
-            }
-
-            const std::string debugName = std::string("RhiPostEffectPass ") +
-                                          ShFramebuffers_DebugNames[images[i]] +
-                                          " frame " + std::to_string(frameIndex);
-
-            // Every one of the four is an engine framebuffer image the engine leaves in
-            // VK_IMAGE_LAYOUT_GENERAL and that the passes read and write through storage images,
-            // so each takes the storage-image wrap (isUAV, the flag the validation device requires
-            // for a Texture_UAV binding, and isShaderResource for the sampled ALBEDO use). The
-            // wrap keeps no state between command lists, hence the per-list announcements
-            // (RhiTextureSource.h).
-            target.textures[i] = rhi::wrapEngineStorageImage(
-                device, imageHandles[i], imageViews[i], imageFormats[i],
-                imageExtents[i].width, imageExtents[i].height, debugName);
-
-            if (target.textures[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap a post-effect pass framebuffer image");
-                ReleaseTarget(target);
-                return nullptr;
-            }
-        }
-
-        std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
-        target.renderWidth = renderWidth;
-        target.renderHeight = renderHeight;
-        target.upscaledWidth = upscaledWidth;
-        target.upscaledHeight = upscaledHeight;
-    }
-
-    if (!PrepareFramebufferSets(target) || !PrepareUniformSet(target, pUniformBuffer))
+    if (!UpdateTargetImages(target, frameIndex, resolution, info) ||
+        !PrepareFramebufferSets(target) ||
+        !PrepareUniformSet(target, pUniformBuffer))
     {
         return nullptr;
     }
@@ -1016,12 +1211,55 @@ RhiPostEffectPass::Target *RhiPostEffectPass::PrepareFrame(uint32_t frameIndex,
     return &target;
 }
 
+bool RhiPostEffectPass::PrepareBilinearFramebufferSets(Target &target)
+{
+    if (target.bilinearPingSet == nullptr)
+    {
+        nvrhi::BindingSetDesc setDesc;
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PING), dummyUavTexture));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG), target.textures[IMAGE_PONG]));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PING), target.textures[IMAGE_PING]));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG), dummySrvTexture));
+        setDesc.addItem(nvrhi::BindingSetItem::Sampler(EFFECT_LINEAR_SAMPLER_SLOT, linearSampler));
+
+        target.bilinearPingSet = device->createBindingSet(setDesc, bilinearFramebufferLayout);
+    }
+
+    if (target.bilinearPongSet == nullptr)
+    {
+        nvrhi::BindingSetDesc setDesc;
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PING), target.textures[IMAGE_PING]));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG), dummyUavTexture));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PING), dummySrvTexture));
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+            static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG), target.textures[IMAGE_PONG]));
+        setDesc.addItem(nvrhi::BindingSetItem::Sampler(EFFECT_LINEAR_SAMPLER_SLOT, linearSampler));
+
+        target.bilinearPongSet = device->createBindingSet(setDesc, bilinearFramebufferLayout);
+    }
+
+    if (target.bilinearPingSet == nullptr || target.bilinearPongSet == nullptr)
+    {
+        if (!warnedFailedSet)
+        {
+            warnedFailedSet = true;
+            LogMessage(print, "Warning: RHI: failed to create the post-effect bilinear set, the chain is skipped");
+        }
+        return false;
+    }
+
+    return true;
+}
+
 bool RhiPostEffectPass::PrepareFramebufferSets(Target &target)
 {
-    // Set 0 of the seven effects that only touch the upscaled pair (and of the CRT decode). One
-    // set object serves them all: the shader reads the role its pipeline's `isSourcePing` selects
-    // and writes the other, and the module orders every hand-off with its own same-state UAV
-    // requirement - the discipline RhiRtComposePass documents for repeated sets.
     if (target.simpleSet == nullptr)
     {
         nvrhi::BindingSetDesc setDesc;
@@ -1043,8 +1281,11 @@ bool RhiPostEffectPass::PrepareFramebufferSets(Target &target)
         }
     }
 
-    // Set 0 of the two ALBEDO-sampling effects. Its items are the same wraps, so the two effects
-    // and the simple-set effects share NVRHI's transitions of the upscaled images.
+    if (!PrepareBilinearFramebufferSets(target))
+    {
+        return false;
+    }
+
     if (target.albedoSet == nullptr)
     {
         nvrhi::BindingSetDesc setDesc;
@@ -1053,23 +1294,17 @@ bool RhiPostEffectPass::PrepareFramebufferSets(Target &target)
         setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
             static_cast<uint32_t>(FB_IMAGE_INDEX_UPSCALED_PONG), target.textures[IMAGE_PONG]));
         setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
-            static_cast<uint32_t>(FB_IMAGE_INDEX_ALBEDO),
-            target.textures[IMAGE_ALBEDO]));
+            static_cast<uint32_t>(FB_IMAGE_INDEX_ALBEDO), target.textures[IMAGE_ALBEDO]));
 
         target.albedoSet = device->createBindingSet(setDesc, albedoFramebufferLayout);
 
-        if (target.albedoSet == nullptr)
+        if (target.albedoSet == nullptr && !warnedMissingAlbedo)
         {
-            // Only the two ALBEDO-sampling effects miss out; the rest of the chain still runs.
-            if (!warnedMissingAlbedo)
-            {
-                warnedMissingAlbedo = true;
-                LogMessage(print, "Warning: RHI: failed to create the post-effect ALBEDO set, the inverse-BW and hue-shift effects are skipped");
-            }
+            warnedMissingAlbedo = true;
+            LogMessage(print, "Warning: RHI: failed to create the post-effect ALBEDO set, the inverse-BW and hue-shift effects are skipped");
         }
     }
 
-    // Set 0 of the wipe, only while its path exists.
     if (wipeAvailable && target.wipeSet == nullptr)
     {
         nvrhi::BindingSetDesc setDesc;
@@ -1082,13 +1317,10 @@ bool RhiPostEffectPass::PrepareFramebufferSets(Target &target)
 
         target.wipeSet = device->createBindingSet(setDesc, wipeFramebufferLayout);
 
-        if (target.wipeSet == nullptr)
+        if (target.wipeSet == nullptr && !warnedMissingWipe)
         {
-            if (!warnedMissingWipe)
-            {
-                warnedMissingWipe = true;
-                LogMessage(print, "Warning: RHI: failed to create the post-effect wipe set, the wipe is skipped");
-            }
+            warnedMissingWipe = true;
+            LogMessage(print, "Warning: RHI: failed to create the post-effect wipe set, the wipe is skipped");
         }
     }
 
@@ -1102,10 +1334,6 @@ bool RhiPostEffectPass::PrepareUniformSet(Target &target, nvrhi::IBuffer *pUnifo
         return true;
     }
 
-    // The shader declares set 1 as ConstantBuffer<ShGlobalUniform>; the validation device refuses
-    // such a binding on a buffer whose desc lacks isConstantBuffer (validation-device.cpp:1717-1723)
-    // and on a volatile one (:1725-1730, which would also become a dynamic-offset binding the
-    // static layout item cannot take). The check is the compose's and the god-rays'.
     if (!pUniformBuffer->getDesc().isConstantBuffer || pUniformBuffer->getDesc().isVolatile)
     {
         if (!warnedMissingUniform)
@@ -1140,146 +1368,171 @@ bool RhiPostEffectPass::PrepareUniformSet(Target &target, nvrhi::IBuffer *pUnifo
 bool RhiPostEffectPass::SetupSimple(EffectId effect, float currentTime, bool isActive,
                                     float transitionDurationIn, float transitionDurationOut)
 {
-    // `EffectSimple::Setup` (EffectSimple.h:58-81), byte for byte: a rising edge starts an "in"
-    // fade whose progress the shader computes from `globalUniform.time - transitionBeginTime`, a
-    // falling edge an "out" fade, and the effect is dispatched while it is active or while its out
-    // fade has not run out.
     Transition &transition = effects[effect].transition;
+    const float safeTime = std::isfinite(currentTime) ? currentTime : 0.0f;
+    const float safeIn = ClampFiniteOrDefault(transitionDurationIn, 0.0f, 1e6f, 0.0f);
+    const float safeOut = ClampFiniteOrDefault(transitionDurationOut, 0.0f, 1e6f, 0.0f);
 
     const bool wasActivePreviously = transition.isCurrentlyActive;
     transition.isCurrentlyActive = isActive;
 
-    if (!wasActivePreviously && transition.isCurrentlyActive)
+    if (wasActivePreviously != transition.isCurrentlyActive)
     {
-        transition.transitionType = 0;
-        transition.transitionBeginTime = currentTime;
-        transition.transitionDuration = transitionDurationIn;
-    }
-    else if (wasActivePreviously && !transition.isCurrentlyActive)
-    {
-        transition.transitionType = 1;
-        transition.transitionBeginTime = currentTime;
-        transition.transitionDuration = transitionDurationOut;
+        transition.transitionType = transition.isCurrentlyActive ? 0u : 1u;
+        transition.transitionBeginTime = safeTime;
+        transition.transitionDuration = transition.isCurrentlyActive ? safeIn : safeOut;
     }
 
-    return
-        transition.isCurrentlyActive ||
-        (transition.transitionType == 1 && currentTime - transition.transitionBeginTime <= transition.transitionDuration);
+    if (safeTime < transition.transitionBeginTime)
+    {
+        if (!transition.isCurrentlyActive)
+        {
+            transition = {};
+            return false;
+        }
+        transition.transitionBeginTime = safeTime;
+    }
+
+    if (transition.isCurrentlyActive)
+    {
+        return true;
+    }
+
+    if (transition.transitionType == 1 && transition.transitionDuration > 0.0f &&
+        (safeTime - transition.transitionBeginTime) < transition.transitionDuration)
+    {
+        return true;
+    }
+
+    transition = {};
+    return false;
 }
 
 void RhiPostEffectPass::SetupNull(EffectId effect)
 {
-    // `EffectSimple::SetupNull` (EffectSimple.h:52-56): the effect turns off immediately, with no
-    // fade-out.
-    effects[effect].transition.isCurrentlyActive = false;
+    effects[effect].transition = {};
 }
 
-bool RhiPostEffectPass::DispatchEffect(nvrhi::ICommandList *pCommandList,
-                                       Target &target,
-                                       EffectId effect,
-                                       bool sourceIsPing,
-                                       const void *pPushConstant,
-                                       uint32_t pushConstantSize,
-                                       uint32_t groupsX,
-                                       uint32_t groupsY)
+nvrhi::IBindingSet *RhiPostEffectPass::SelectFramebufferBindingSet(const Target &target,
+                                                                   EffectId effect,
+                                                                   bool sourceIsPing)
 {
-    Effect &state = effects[effect];
-
-    nvrhi::IComputePipeline *pipeline = state.pipelines[sourceIsPing ? 1 : 0];
-    if (pipeline == nullptr)
+    if (effect == EFFECT_COLOR_TINT || effect == EFFECT_DISTORTED_SIDES ||
+        effect == EFFECT_RADIAL_BLUR || effect == EFFECT_WATER_DROPS)
     {
-        return false;
+        return sourceIsPing ? target.bilinearPingSet.Get() : target.bilinearPongSet.Get();
     }
-
-    const bool usesUniform = effect != EFFECT_CRT_DECODE;
-
-    nvrhi::IBindingSet *framebufferSet = nullptr;
     if (effect == EFFECT_INVERSE_BW || effect == EFFECT_HUE_SHIFT)
     {
-        framebufferSet = target.albedoSet;
+        return target.albedoSet;
     }
-    else if (effect == EFFECT_WIPE)
+    if (effect == EFFECT_WIPE)
     {
-        framebufferSet = target.wipeSet;
+        return target.wipeSet;
     }
-    else
-    {
-        framebufferSet = target.simpleSet;
-    }
+    return target.simpleSet;
+}
 
-    if (framebufferSet == nullptr || (usesUniform && target.uniformSet == nullptr))
+bool RhiPostEffectPass::BindEffectResources(const DispatchArgs &args, nvrhi::ComputeState &computeState) const
+{
+    Target &target = *args.pTarget;
+    const Effect &state = effects[args.effect];
+
+    nvrhi::IComputePipeline *pipeline = state.pipelines[args.sourceIsPing ? 1 : 0];
+    nvrhi::IBindingSet *framebufferSet = SelectFramebufferBindingSet(target, args.effect, args.sourceIsPing);
+    if (pipeline == nullptr || target.uniformSet == nullptr || framebufferSet == nullptr)
     {
         return false;
     }
 
-    // The announce of the wipe source, the only image this dispatch binds that the entry point has
-    // not announced yet; the two upscaled images and ALBEDO were announced there.
-    if (effect == EFFECT_WIPE)
-    {
-        pCommandList->beginTrackingTextureState(target.textures[IMAGE_WIPE_SOURCE], nvrhi::AllSubresources,
-                                                nvrhi::ResourceStates::UnorderedAccess);
-    }
-
-    nvrhi::ComputeState computeState;
     computeState.setPipeline(pipeline);
     computeState.addBindingSet(framebufferSet);
-    if (usesUniform)
+    computeState.addBindingSet(target.uniformSet);
+
+    if (args.effect == EFFECT_POST_FINISH)
     {
-        computeState.addBindingSet(target.uniformSet);
+        nvrhi::IBindingSet *finishSet =
+            (args.frameIndex < MAX_FRAMES_IN_FLIGHT) ? postFinishSets[args.frameIndex].Get() : nullptr;
+        if (finishSet == nullptr)
+        {
+            return false;
+        }
+        computeState.addBindingSet(finishSet);
     }
-
-    pCommandList->setComputeState(computeState);
-
-    // The write needs the pipeline's layout, which `setComputeState` just installed, so the push
-    // follows the state - the order `setPushConstants` requires (nvrhi.h:3430-3440).
-    pCommandList->setPushConstants(pPushConstant, pushConstantSize);
-
-    pCommandList->dispatch(groupsX, groupsY, 1);
-
-    // The dispatch wrote the image of the role opposite to its source. Queue the same-state
-    // UnorderedAccess requirement on it: NVRHI turns it into the same-state UAV barrier that orders
-    // this write before the next dispatch's read (state-tracking.cpp:188-207; the compose's
-    // per-iteration discipline). The requirement is committed by the next `setComputeState`.
-    pCommandList->setTextureState(target.textures[sourceIsPing ? IMAGE_PONG : IMAGE_PING],
-                                  nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
 
     return true;
 }
 
-bool RhiPostEffectPass::RecordWipe(nvrhi::ICommandList *pCommandList,
-                                   Target &target,
-                                   const QrPostEffectWipe &params,
-                                   uint32_t upscaledWidth,
-                                   uint32_t upscaledHeight,
-                                   float currentTime,
-                                   uint32_t currentFrameId,
-                                   bool sourceIsPing)
+bool RhiPostEffectPass::DispatchEffect(const DispatchArgs &args) const
 {
-    // `EffectWipe::Setup` (EffectWipe.h:56-135): the persistent push state first, then the
-    // early-outs.
-    wipePush.stripWidthInPixels =
-        static_cast<uint32_t>(static_cast<float>(upscaledWidth) * std::clamp(params.stripWidth, 0.0f, 1.0f));
-
-    if (params.beginNow)
-    {
-        wipePush.startFrameId = currentFrameId;
-        wipePush.beginTime = currentTime;
-        wipePush.endTime = currentTime + params.duration;
-    }
-
-    if (wipePush.stripWidthInPixels == 0 ||
-        wipePush.beginTime >= wipePush.endTime ||
-        currentTime >= wipePush.endTime)
+    if (args.pCommandList == nullptr || args.pTarget == nullptr || args.effect >= EFFECT_COUNT)
     {
         return false;
     }
 
-    if (params.beginNow)
+    nvrhi::ComputeState computeState;
+    if (!BindEffectResources(args, computeState))
     {
-        // The legacy `beginNow` step captures the previous swapchain image into image 72
-        // (EffectWipe.h:86-132). The RHI module is never given the skeleton's swapchain wraps, so
-        // the capture is not ported and the wipe is skipped instead of sampling an image the
-        // module cannot fill. Unreachable with the game's params (`pWipe` is never filled).
+        return false;
+    }
+
+    if (args.effect == EFFECT_WIPE)
+    {
+        args.pCommandList->beginTrackingTextureState(args.pTarget->textures[IMAGE_WIPE_SOURCE],
+                                                     nvrhi::AllSubresources,
+                                                     nvrhi::ResourceStates::UnorderedAccess);
+    }
+
+    args.pCommandList->setComputeState(computeState);
+
+    if (args.pPushConstant != nullptr && args.pushConstantSize > 0)
+    {
+        args.pCommandList->setPushConstants(args.pPushConstant, args.pushConstantSize);
+    }
+
+    args.pCommandList->dispatch(args.groupsX, args.groupsY, 1);
+
+    const ImageSlot targetSlot = args.sourceIsPing ? IMAGE_PONG : IMAGE_PING;
+    args.pCommandList->setTextureState(args.pTarget->textures[targetSlot],
+                                       nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+
+    return true;
+}
+
+bool RhiPostEffectPass::RecordWipe(const WipeArgs &args)
+{
+    if (args.pTarget == nullptr || args.pParams == nullptr)
+    {
+        return false;
+    }
+
+    wipePush.stripWidthInPixels =
+        static_cast<uint32_t>(static_cast<float>(args.upscaledWidth) *
+                              std::clamp(args.pParams->stripWidth, 0.0f, 1.0f));
+
+    if (args.pParams->beginNow)
+    {
+        wipePush.startFrameId = args.currentFrameId;
+        wipePush.beginTime = args.currentTime;
+        wipePush.endTime = args.currentTime + args.pParams->duration;
+    }
+
+    if (args.currentTime < wipePush.beginTime)
+    {
+        wipePush.beginTime = 0.0f;
+        wipePush.endTime = 0.0f;
+        return false;
+    }
+
+    if (wipePush.stripWidthInPixels == 0 ||
+        wipePush.beginTime >= wipePush.endTime ||
+        args.currentTime >= wipePush.endTime)
+    {
+        return false;
+    }
+
+    if (args.pParams->beginNow)
+    {
         if (!warnedWipeCapture)
         {
             warnedWipeCapture = true;
@@ -1288,11 +1541,18 @@ bool RhiPostEffectPass::RecordWipe(nvrhi::ICommandList *pCommandList,
         return false;
     }
 
-    const uint32_t groupsX = Utils::GetWorkGroupCount(upscaledWidth, EFFECT_GROUP_SIZE);
-    const uint32_t groupsY = Utils::GetWorkGroupCount(upscaledHeight, EFFECT_GROUP_SIZE);
-
-    return DispatchEffect(pCommandList, target, EFFECT_WIPE, sourceIsPing,
-                          &wipePush, sizeof(wipePush), groupsX, groupsY);
+    const DispatchArgs dispatchArgs = {
+        args.pCommandList,
+        args.pTarget,
+        args.frameIndex,
+        EFFECT_WIPE,
+        args.sourceIsPing,
+        &wipePush,
+        sizeof(wipePush),
+        Utils::GetWorkGroupCount(args.upscaledWidth, EFFECT_GROUP_SIZE),
+        Utils::GetWorkGroupCount(args.upscaledHeight, EFFECT_GROUP_SIZE),
+    };
+    return DispatchEffect(dispatchArgs);
 }
 
 void RhiPostEffectPass::AnnounceImage(nvrhi::ICommandList *pCommandList, Target &target, ImageSlot image) const
@@ -1305,12 +1565,6 @@ void RhiPostEffectPass::AnnounceImage(nvrhi::ICommandList *pCommandList, Target 
 
 void RhiPostEffectPass::CopyPongToPing(nvrhi::ICommandList *pCommandList, Target &target) const
 {
-    // NVRHI's `copyTexture` queues the destination's CopyDest and the source's CopySource
-    // transition and commits them itself (vulkan-texture.cpp:415-479), so no barrier is recorded
-    // here. Both images are then moved back to the engine's resting UnorderedAccess - the same
-    // pair the skeleton records after the FSR upscale (NvrhiFrameSkeleton.cpp:1001-1007), and the
-    // pair RhiFsrPass.h documents: without the restore the present's announcement of 29 would name
-    // a state the image is not in.
     pCommandList->copyTexture(target.textures[IMAGE_PING], nvrhi::TextureSlice(),
                               target.textures[IMAGE_PONG], nvrhi::TextureSlice());
 
@@ -1322,26 +1576,28 @@ void RhiPostEffectPass::CopyPongToPing(nvrhi::ICommandList *pCommandList, Target
 
 void RhiPostEffectPass::ReleaseFramebufferSets(Target &target)
 {
-    // Anything a recorded list may still reference has to go through the frame context's retire
-    // queue: the sets reference the wraps of engine images the GPU may still be reading. The queue
-    // takes its reference now, so the handles below can be cleared immediately.
     if (frameContext != nullptr)
     {
-        if (target.simpleSet != nullptr)
+        nvrhi::BindingSetHandle *const sets[] =
         {
-            frameContext->Retire(target.simpleSet);
-        }
-        if (target.albedoSet != nullptr)
+            std::addressof(target.simpleSet),
+            std::addressof(target.bilinearPingSet),
+            std::addressof(target.bilinearPongSet),
+            std::addressof(target.albedoSet),
+            std::addressof(target.wipeSet),
+        };
+        for (nvrhi::BindingSetHandle *set : sets)
         {
-            frameContext->Retire(target.albedoSet);
-        }
-        if (target.wipeSet != nullptr)
-        {
-            frameContext->Retire(target.wipeSet);
+            if (*set != nullptr)
+            {
+                frameContext->Retire(*set);
+            }
         }
     }
 
     target.simpleSet = nullptr;
+    target.bilinearPingSet = nullptr;
+    target.bilinearPongSet = nullptr;
     target.albedoSet = nullptr;
     target.wipeSet = nullptr;
 }
@@ -1385,8 +1641,6 @@ bool RhiPostEffectPass::LoadShader(const char *pFileName, nvrhi::ShaderHandle &r
 {
     const std::string path = shaderFolderPath + pFileName;
 
-    // The helper stays silent about a missing or unreadable blob, so that this class keeps its own
-    // warning and its 'created == false' path (RhiPipeline.h).
     result = rhi::loadShader(device, path, nvrhi::ShaderType::Compute, pFileName);
     if (result == nullptr)
     {

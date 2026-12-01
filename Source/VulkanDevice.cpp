@@ -37,6 +37,7 @@
 #include "RHI/NvrhiFrameSkeleton.h"
 #include "RHI/RhiAccelStructs.h"
 #include "RHI/RhiFrameContext.h"
+#include "RHI/RhiGpuParticlePass.h"
 
 using namespace qray;
 
@@ -469,6 +470,82 @@ void NormalizeDirectionOrFallback(const float inVec[3], const float fallback[3],
     outVec[2] = fallback[2];
 }
 
+DistortionPrimitive ConvertQrDistortionPrimitive(const QrDistortionPrimitive &src)
+{
+    DistortionPrimitive dst;
+    dst.type = static_cast<DistortionPrimitiveType>(src.type);
+    for (int i = 0; i < 3; ++i)
+    {
+        dst.position[i] = src.position.data[i];
+        dst.axis[i] = src.axis.data[i];
+    }
+    dst.radius = src.radius;
+    dst.height = src.height;
+    dst.strength = src.strength;
+    dst.frequency = src.frequency;
+    dst.speed = src.speed;
+    dst.dispersion = src.dispersion;
+    dst.rimHighlight = src.rimHighlight;
+    dst.fade = src.fade;
+    dst.seed = src.seed;
+    return dst;
+}
+
+void CrossVec3(const float a[3], const float b[3], float out[3])
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+float ComputeCameraAzimuthAngle(const float invView[16], const float worldUp[3])
+{
+    static constexpr float kDefaultUp[3] = { 0.0f, 1.0f, 0.0f };
+    float up[3] = {};
+    NormalizeDirectionOrFallback(worldUp, kDefaultUp, up);
+
+    const float ref[3] = {
+        std::fabs(up[2]) < 0.9f ? 0.0f : 1.0f,
+        0.0f,
+        std::fabs(up[2]) < 0.9f ? 1.0f : 0.0f,
+    };
+
+    float rawE0[3] = {};
+    CrossVec3(up, ref, rawE0);
+    float e0[3] = { 1.0f, 0.0f, 0.0f };
+    NormalizeDirectionOrFallback(rawE0, e0, e0);
+
+    float e1[3] = {};
+    CrossVec3(up, e0, e1);
+
+    const float dot0 = invView[0] * e0[0] + invView[1] * e0[1] + invView[2] * e0[2];
+    const float dot1 = invView[0] * e1[0] + invView[1] * e1[1] + invView[2] * e1[2];
+    const float angle = std::atan2(dot1, dot0);
+    return std::isfinite(angle) ? angle : 0.0f;
+}
+
+void PopulateDistortionAndOpticalInputs(std::mutex &distortionUploadMutex,
+                                        const std::vector<QrDistortionPrimitive> &frameDistortions,
+                                        std::vector<DistortionPrimitive> &convertedDistortions,
+                                        const ShGlobalUniform &globalUniform,
+                                        NvrhiFrameSkeleton::SkyFrameInputs &sky)
+{
+    sky.currentTime = globalUniform.time;
+    sky.cameraAngle = ComputeCameraAzimuthAngle(globalUniform.invView, globalUniform.worldUpVector);
+
+    convertedDistortions.clear();
+    {
+        std::lock_guard<std::mutex> lock(distortionUploadMutex);
+        convertedDistortions.reserve(frameDistortions.size());
+        for (const QrDistortionPrimitive &prim : frameDistortions)
+        {
+            convertedDistortions.push_back(ConvertQrDistortionPrimitive(prim));
+        }
+    }
+    sky.distortionPrimitives = convertedDistortions.empty() ? nullptr : convertedDistortions.data();
+    sky.distortionPrimitiveCount = static_cast<uint32_t>(convertedDistortions.size());
+}
+
 float SanitizeClamped(float value, float lo, float hi, float fallback)
 {
     return std::isfinite(value) ? std::clamp(value, lo, hi) : fallback;
@@ -570,6 +647,43 @@ bool ConfigureProceduralSkySunAndTint(const QrDrawFrameSkyParams *pSkyParams,
     sunDiscSize = std::isfinite(sunDiscSize) ? std::clamp(sunDiscSize, 0.0f, 10.0f) : 1.0f;
     p.skyParams[3] = 0.025f * sunDiscSize;
     return !configured && hasSun;
+}
+
+void AssignCloudShadowPlacement(const RhiCloudsPass *pCloudsPass,
+                                const RhiCloudsPass::LayerParams &clouds,
+                                const RhiCloudsPass::ShadowParams &shadow,
+                                uint32_t cloudsQuality,
+                                bool volumeEnabled,
+                                ShGlobalUniform *pUniform)
+{
+    if (pUniform == nullptr)
+    {
+        return;
+    }
+    if (!volumeEnabled || pCloudsPass == nullptr)
+    {
+        std::memset(pUniform->cloudShadowPlacement, 0, sizeof(pUniform->cloudShadowPlacement));
+        return;
+    }
+    const auto placement = pCloudsPass->ResolveShadowPlacement(clouds, shadow, cloudsQuality);
+    std::memcpy(pUniform->cloudShadowPlacement, placement.data(), sizeof(pUniform->cloudShadowPlacement));
+}
+
+void SyncRenderedCloudShadowPlacement(const RhiCloudsPass *pCloudsPass,
+                                      ShGlobalUniform *pUniform,
+                                      bool renderUiOnly)
+{
+    if (renderUiOnly || pUniform == nullptr || pCloudsPass == nullptr || !pCloudsPass->IsCreated())
+    {
+        return;
+    }
+    if (pUniform->skyType != SKY_TYPE_PROCEDURAL || pUniform->cloudLayerMotion[1] <= 0.0f)
+    {
+        return;
+    }
+    std::memcpy(pUniform->cloudShadowPlacement,
+                pCloudsPass->GetShadowPlacement(),
+                sizeof(pUniform->cloudShadowPlacement));
 }
 
 }
@@ -1520,6 +1634,77 @@ QrResult VulkanDevice::GetFrameReadbackStatus(uint64_t requestId, QrBool32 *pDon
     return nvrhiFrameSkeleton->GetFrameReadbackStatus(requestId, *pDone);
 }
 
+namespace qray
+{
+
+struct GpuParticleFrameBuilder
+{
+    static void Build(VulkanDevice &dev,
+                      const ShGlobalUniform *globalUniform,
+                      bool renderUiOnly,
+                      bool enableCollision,
+                      std::vector<RhiGpuParticlePass::SpawnSubmission> &outSpawns,
+                      std::vector<RhiGpuParticlePass::VolumeSubmission> &outVolumes,
+                      NvrhiFrameSkeleton::SkyFrameInputs::GpuParticles &outInputs)
+    {
+        outSpawns.clear();
+        outVolumes.clear();
+        outInputs = {};
+        if (renderUiOnly)
+        {
+            return;
+        }
+
+        const float dt = globalUniform != nullptr ? std::clamp(globalUniform->timeDelta, 0.0f, 0.1f) : 0.0f;
+        std::lock_guard<std::mutex> lock(dev.gpuParticleMutex);
+        dev.gpuParticleSimTime += dt;
+
+        for (size_t i = 0; i < dev.pendingParticleBursts.size(); i++)
+        {
+            outSpawns.push_back({ dev.pendingParticleBursts[i], dev.pendingParticleBurstTextureIndices[i] });
+        }
+        dev.pendingParticleBursts.clear();
+        dev.pendingParticleBurstTextureIndices.clear();
+
+        if (dt > 0.0f)
+        {
+            const RhiGpuParticlePass::LightStyleTableView styleView{
+                globalUniform != nullptr ? globalUniform->lightStyleScales : nullptr,
+                QR_LIGHT_STYLE_COUNT,
+            };
+            for (size_t i = 0; i < dev.activeParticleEmitters.size(); i++)
+            {
+                RhiGpuParticlePass::StepEmitterSpawns(dev.activeParticleEmitters[i],
+                                                      dev.activeEmitterTextureIndices[i], dt,
+                                                      styleView, dev.activeEmitterStates[i],
+                                                      outSpawns);
+            }
+        }
+
+        const size_t volumeCount = std::min(dev.activeVectorFieldVolumes.size(),
+                                            dev.activeVectorFieldAtlasSlots.size());
+        outVolumes.reserve(volumeCount);
+        for (size_t i = 0; i < volumeCount; i++)
+        {
+            outVolumes.push_back({ dev.activeVectorFieldVolumes[i], dev.activeVectorFieldAtlasSlots[i] });
+        }
+
+        outInputs.pSpawns = outSpawns.empty() ? nullptr : outSpawns.data();
+        outInputs.spawnCount = static_cast<uint32_t>(outSpawns.size());
+        outInputs.pVolumes = outVolumes.empty() ? nullptr : outVolumes.data();
+        outInputs.volumeCount = static_cast<uint32_t>(outVolumes.size());
+        outInputs.dt = dt;
+        outInputs.time = dev.gpuParticleSimTime;
+        if (globalUniform != nullptr)
+        {
+            std::memcpy(outInputs.worldUp, globalUniform->worldUpVector, sizeof(outInputs.worldUp));
+        }
+        outInputs.enableCollision = enableCollision;
+    }
+};
+
+} // namespace qray
+
 bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 {
     if (nvrhiFrameSkeleton == nullptr || nvrhiFrameSkeleton->IsUnavailable())
@@ -1665,6 +1850,12 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.decalCopySize = static_cast<uint64_t>(decalManager->GetCopySize());
     sky.decalCount = decalManager->GetDecalCount();
 
+    std::vector<RhiGpuParticlePass::SpawnSubmission> gpuParticleSpawns;
+    std::vector<RhiGpuParticlePass::VolumeSubmission> gpuParticleVolumes;
+    GpuParticleFrameBuilder::Build(*this, globalUniform, drawInfo.renderUiOnly != 0,
+                                   !drawInfo.disableRayTracedGeometry,
+                                   gpuParticleSpawns, gpuParticleVolumes, sky.gpuParticles);
+
     sky.renderResolution = &renderResolution;
     sky.cameraNear = drawInfo.cameraNear;
     sky.cameraFar = drawInfo.cameraFar;
@@ -1672,6 +1863,8 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 
     sky.postEffectParams = drawInfo.postEffectParams;
     sky.postEffectFrameId = frameId;
+    PopulateDistortionAndOpticalInputs(distortionUploadMutex, frameDistortions,
+                                       convertedDistortions, *globalUniform, sky);
 
     if (!drawInfo.renderUiOnly)
     {
@@ -1784,12 +1977,8 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         cloudUniform->cloudLayerMotion[1] = volumeEnabled ? cloudAltitude : 0.0f;
         cloudUniform->cloudLayerMotion[2] = volumeEnabled ? cloudThickness : 0.0f;
         cloudUniform->cloudLayerMotion[3] = cloudsEnabled ? std::clamp(p.skyParams[1], 0.0f, 1.0f) : 0.0f;
-        const auto placement = RhiCloudsPass::MakeShadowPlacement(clouds);
-        memcpy(cloudUniform->cloudShadowPlacement, placement.data(), sizeof(cloudUniform->cloudShadowPlacement));
-        if (!volumeEnabled)
-        {
-            cloudUniform->cloudShadowPlacement[0] = 0.0f;
-        }
+        AssignCloudShadowPlacement(
+            rhiCloudsPass.get(), clouds, cloudsShadow, cloudsQuality, volumeEnabled, cloudUniform);
 
         sky.proceduralSkyParams = p;
     }
@@ -1872,6 +2061,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         }
         return false;
     }
+    SyncRenderedCloudShadowPlacement(rhiCloudsPass.get(), uniform->GetData(), drawInfo.renderUiOnly != 0);
 
     if (sky.preprocessStatic)
     {
@@ -1952,6 +2142,10 @@ void VulkanDevice::StartFrame(const QrStartFrameInfo *startInfo)
     }
 
     frameAcquireGate.Reset();
+    {
+        std::lock_guard<std::mutex> distortionLock(distortionUploadMutex);
+        frameDistortions.clear();
+    }
     VkCommandBuffer newFrameCmd = BeginFrame(*startInfo);
     currentFrameState.OnBeginFrame(newFrameCmd);
 }
@@ -2963,6 +3157,7 @@ void VulkanDevice::StartNewStaticScene()
     std::lock_guard<std::mutex> geometryLock(geometryUploadMutex);
     geometryWindingFlips.clear();
     scene->StartNewStatic();
+    ResetGpuParticles();
 }
 
 void VulkanDevice::UploadDirectionalLight(const QrDirectionalLightUploadInfo *pLightInfo)
@@ -3386,6 +3581,235 @@ void VulkanDevice::SetFogVolumes(uint32_t count, const QrFogVolume *pVolumes)
         fogVolumes[i] = spatialFrame.IsIdentity() ? pVolumes[i] : SpatialFogVolume(spatialFrame, pVolumes[i]);
     }
     fogVolumeCount = count;
+}
+
+uint32_t VulkanDevice::ResolveParticleMaterialTexture(QrMaterial material) const
+{
+    if (material == QR_NO_MATERIAL || textureManager == nullptr)
+    {
+        return 0u;
+    }
+    return textureManager->GetMaterialTextures(material).indices[MATERIAL_ALBEDO_ALPHA_INDEX];
+}
+
+QrResult VulkanDevice::SpawnParticleBurst(const QrParticleBurstInfo *pBurstInfo)
+{
+    if (pBurstInfo == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    if (pBurstInfo->count == 0u)
+    {
+        return QR_SUCCESS;
+    }
+
+    LockSpatialFrame();
+    const QrParticleBurstInfo converted = spatialFrame.ParticleBurst(*pBurstInfo);
+    const uint32_t texIdx = ResolveParticleMaterialTexture(pBurstInfo->material);
+
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    pendingParticleBursts.push_back(converted);
+    pendingParticleBurstTextureIndices.push_back(texIdx);
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::UploadParticleEmitters(uint32_t count, const QrParticleEmitterInfo *pEmitters)
+{
+    if (count > 0u && pEmitters == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    LockSpatialFrame();
+    std::vector<QrParticleEmitterInfo> converted;
+    std::vector<uint32_t> textureIndices;
+    converted.reserve(count);
+    textureIndices.reserve(count);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        converted.push_back(spatialFrame.ParticleEmitter(pEmitters[i]));
+        textureIndices.push_back(ResolveParticleMaterialTexture(pEmitters[i].burst.material));
+    }
+
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    std::unordered_map<uint64_t, RhiGpuParticlePass::EmitterRuntimeState> prevStates;
+    for (size_t i = 0; i < activeParticleEmitters.size(); i++)
+    {
+        if (activeParticleEmitters[i].uniqueID != 0u)
+        {
+            prevStates[activeParticleEmitters[i].uniqueID] = activeEmitterStates[i];
+        }
+    }
+
+    std::vector<RhiGpuParticlePass::EmitterRuntimeState> states(count);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        if (converted[i].uniqueID != 0u)
+        {
+            const auto it = prevStates.find(converted[i].uniqueID);
+            if (it != prevStates.end())
+            {
+                states[i] = it->second;
+            }
+        }
+    }
+
+    activeParticleEmitters = std::move(converted);
+    activeEmitterStates = std::move(states);
+    activeEmitterTextureIndices = std::move(textureIndices);
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::ResetGpuParticles()
+{
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    pendingParticleBursts.clear();
+    pendingParticleBurstTextureIndices.clear();
+    std::fill(activeEmitterStates.begin(), activeEmitterStates.end(),
+              RhiGpuParticlePass::EmitterRuntimeState{});
+    gpuParticleSimTime = 0.0f;
+    if (rhiGpuParticlePass != nullptr)
+    {
+        rhiGpuParticlePass->RequestReset();
+    }
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::CreateVectorField(const QrVectorFieldCreateInfo *pCreateInfo, QrVectorField *pResult)
+{
+    if (pResult == nullptr || pCreateInfo == nullptr)
+    {
+        if (pResult != nullptr)
+        {
+            *pResult = QR_EMPTY_VECTOR_FIELD;
+        }
+        return QR_WRONG_ARGUMENT;
+    }
+
+    *pResult = QR_EMPTY_VECTOR_FIELD;
+    if (pCreateInfo->width == 0u || pCreateInfo->height == 0u || pCreateInfo->depth == 0u ||
+        pCreateInfo->pVectorsXYZ == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    const uint64_t voxelCount =
+        uint64_t(pCreateInfo->width) * uint64_t(pCreateInfo->height) * uint64_t(pCreateInfo->depth);
+    if (voxelCount > 16777216ull)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    if (rhiGpuParticlePass == nullptr || !rhiGpuParticlePass->IsCreated())
+    {
+        return QR_FEATURE_UNAVAILABLE;
+    }
+
+    LockSpatialFrame();
+    std::vector<uint16_t> brick;
+    RhiGpuParticlePass::ResampleVectorFieldToBrick(*pCreateInfo, spatialFrame, brick);
+
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    const uint32_t slot = rhiGpuParticlePass->AllocateVectorFieldSlot(brick);
+    if (slot == UINT32_MAX)
+    {
+        return QR_FEATURE_UNAVAILABLE;
+    }
+
+    QrVectorField handle = nextVectorFieldHandle++;
+    while (handle == QR_EMPTY_VECTOR_FIELD || vectorFieldSlots.find(handle) != vectorFieldSlots.end())
+    {
+        handle = nextVectorFieldHandle++;
+    }
+
+    vectorFieldSlots[handle] = slot;
+    *pResult = handle;
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::DestroyVectorField(QrVectorField vectorField)
+{
+    if (vectorField == QR_EMPTY_VECTOR_FIELD)
+    {
+        return QR_SUCCESS;
+    }
+
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    const auto it = vectorFieldSlots.find(vectorField);
+    if (it == vectorFieldSlots.end())
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    if (rhiGpuParticlePass != nullptr)
+    {
+        rhiGpuParticlePass->FreeVectorFieldSlot(it->second);
+    }
+    vectorFieldSlots.erase(it);
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::SetVectorFieldVolumes(uint32_t count, const QrVectorFieldVolume *pVolumes)
+{
+    if (count > 0u && pVolumes == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    LockSpatialFrame();
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+
+    const uint32_t capped = std::min<uint32_t>(count, QR_MAX_VECTOR_FIELD_VOLUMES);
+    std::vector<QrVectorFieldVolume> nextVolumes;
+    std::vector<uint32_t> nextSlots;
+    nextVolumes.reserve(capped);
+    nextSlots.reserve(capped);
+
+    for (uint32_t i = 0; i < capped; i++)
+    {
+        uint32_t atlasSlot = 0u;
+        if (pVolumes[i].kind == QR_VECTOR_FIELD_KIND_LUT_3D)
+        {
+            const auto it = vectorFieldSlots.find(pVolumes[i].field);
+            if (it == vectorFieldSlots.end())
+            {
+                return QR_WRONG_ARGUMENT;
+            }
+            atlasSlot = it->second;
+        }
+        nextVolumes.push_back(spatialFrame.VectorFieldVolume(pVolumes[i]));
+        nextSlots.push_back(atlasSlot);
+    }
+
+    activeVectorFieldVolumes = std::move(nextVolumes);
+    activeVectorFieldAtlasSlots = std::move(nextSlots);
+    return QR_SUCCESS;
+}
+
+void VulkanDevice::UploadDistortions(uint32_t count, const QrDistortionPrimitive *pPrimitives)
+{
+    if (count == 0)
+    {
+        return;
+    }
+
+    if (pPrimitives == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    LockSpatialFrame();
+
+    std::lock_guard<std::mutex> distortionLock(distortionUploadMutex);
+    const size_t remaining = kMaxFrameDistortionPrimitives > frameDistortions.size()
+                                 ? (kMaxFrameDistortionPrimitives - frameDistortions.size())
+                                 : 0;
+    const size_t toAppend = std::min(static_cast<size_t>(count), remaining);
+
+    for (size_t i = 0; i < toAppend; i++)
+    {
+        frameDistortions.push_back(SpatialDistortionPrimitive(spatialFrame, pPrimitives[i]));
+    }
 }
 
 void VulkanDevice::CreateMaterial(const QrMaterialCreateInfo *createInfo, QrMaterial *result)

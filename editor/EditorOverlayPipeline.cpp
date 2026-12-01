@@ -1122,8 +1122,11 @@ bool ResolveOverlayMaterialScale(const EditorMaterialTable &materials, const Edi
     out.disabledStagesMask = matParams.disabledStagesMask;
     out.suppressEnvironmentStages =
         matParams.mirror && matParams.type == EditorMaterialType::None;
+    const bool keepWaterOverlays =
+        matParams.type == EditorMaterialType::Water && matParams.waterKeepOverlays;
     out.promotedOverlayToTraced = (tex != nullptr && tex->isNonTracedOverlay) &&
-                                  EditorMaterialPromotesOverlayToTraced(matParams);
+                                  EditorMaterialPromotesOverlayToTraced(matParams) &&
+                                  !keepWaterOverlays;
     out.isDtalLight = ComputeOverlayDtalEnabled(truelight, emissiveNee, tex, matParams);
     ApplyOverlayTextureMetadata(tex, matParams.disabledStagesMask, out);
     ResolveOverlayEmissive(matParams, tex, out);

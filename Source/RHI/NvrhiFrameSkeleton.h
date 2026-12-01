@@ -34,6 +34,7 @@
 #include "../RasterizedDataCollector.h"
 #include "../VolumetricSmoke.h"
 #include "RhiCloudsPass.h"
+#include "RhiGpuParticlePass.h"
 #include "RhiProceduralSkyPass.h"
 #include "RhiRtGodRaysPass.h"
 #include "RhiRtPrimaryPass.h"
@@ -47,7 +48,10 @@ class GlobalUniform;
 class RenderResolutionHelper;
 class RhiBloomPass;
 class RhiDecalPass;
+class RhiDistortionPass;
 class RhiFsrPass;
+class RhiLensFlarePass;
+class RhiMotionBlurPass;
 class RhiPostEffectPass;
 class RhiRasterOverlayPass;
 class RhiRasterSkyPass;
@@ -65,6 +69,7 @@ class RhiUiPass;
 class Swapchain;
 class Tonemapping;
 class VertexCollector;
+struct DistortionPrimitive;
 struct ShGlobalUniform;
 
 namespace rhi
@@ -185,6 +190,18 @@ public:
         const VolumetricSmokePuff *volumetricSmokePuffs = nullptr;
         uint32_t volumetricSmokePuffCount = 0;
         bool volumetricSmokeEnabled = true;
+
+        struct GpuParticles
+        {
+            const RhiGpuParticlePass::SpawnSubmission *pSpawns = nullptr;
+            uint32_t spawnCount = 0;
+            const RhiGpuParticlePass::VolumeSubmission *pVolumes = nullptr;
+            uint32_t volumeCount = 0;
+            float dt = 0.0f;
+            float time = 0.0f;
+            float worldUp[3] = { 0.0f, 0.0f, 1.0f };
+            bool enableCollision = true;
+        } gpuParticles;
 
         // -- rasterized geometry buffers (sky, world overlay, particle points, UI) --
         const RasterizedDataCollector::DrawInfo *swapchainDraws = nullptr;
@@ -314,6 +331,10 @@ public:
         // wipe reads it.
         QrDrawFramePostEffectsParams postEffectParams = {};
         uint32_t postEffectFrameId = 0;
+        float currentTime = 0.0f;
+        float cameraAngle = 0.0f;
+        const DistortionPrimitive *distortionPrimitives = nullptr;
+        uint32_t distortionPrimitiveCount = 0;
 
         // The engine's global uniform: the world shader's set 1, the source of the bytes the
         // skeleton writes into the uniform wrap every frame, and the CPU copy the host-only exposure
@@ -461,6 +482,10 @@ public:
 
     void SetLightShaftVolumePass(RhiLightShaftVolumePass *pPass) { lightShaftVolumePass = pPass; }
     void SetVolumetricSmokePass(RhiVolumetricSmokePass *pPass) { volumetricSmokePass = pPass; }
+    void SetGpuParticlePass(RhiGpuParticlePass *pPass) { gpuParticlePass = pPass; }
+    void SetDistortionPass(RhiDistortionPass *pPass) { distortionPass = pPass; }
+    void SetLensFlarePass(RhiLensFlarePass *pPass) { lensFlarePass = pPass; }
+    void SetMotionBlurPass(RhiMotionBlurPass *pPass) { motionBlurPass = pPass; }
 
     NvrhiFrameSkeleton(const NvrhiFrameSkeleton &other) = delete;
     NvrhiFrameSkeleton(NvrhiFrameSkeleton &&other) noexcept = delete;
@@ -583,6 +608,30 @@ private:
                                      const ShGlobalUniform *pUniform,
                                      const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
                                      RhiRtGodRaysPass::Params &godRaysParams);
+    bool HasActiveGpuParticles(const SkyFrameInputs &sky) const;
+    void InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverlayList, uint32_t frameIndex,
+                                    const SkyFrameInputs &sky, bool hasLegacySmoke);
+    void RecordComposeAndPost(nvrhi::ICommandList *commandList,
+                              uint32_t frameIndex,
+                              const SkyFrameInputs &sky,
+                              bool filterEnabled,
+                              bool resetHistory);
+    void RecordComposePass(nvrhi::ICommandList *commandList,
+                           uint32_t frameIndex,
+                           const SkyFrameInputs &sky,
+                           bool filterEnabled);
+    void RecordUpscale(nvrhi::ICommandList *commandList,
+                       uint32_t frameIndex,
+                       const SkyFrameInputs &sky,
+                       bool resetHistory);
+    void RecordMotionBlur(nvrhi::ICommandList *commandList,
+                          uint32_t frameIndex,
+                          const SkyFrameInputs &sky);
+    void RecordPostEffects(nvrhi::ICommandList *commandList,
+                           uint32_t frameIndex,
+                           const SkyFrameInputs &sky);
+    void ReleaseOptionalEffectTargets();
+    void ReleaseOverlayAndParticleTargets();
 
     nvrhi::vulkan::IDevice *device;
     PrintFunction print;
@@ -694,6 +743,9 @@ private:
     RhiPostEffectPass *postEffectPass = nullptr;
 
     RhiBloomPass *bloomPass = nullptr;
+    RhiDistortionPass *distortionPass = nullptr;
+    RhiLensFlarePass *lensFlarePass = nullptr;
+    RhiMotionBlurPass *motionBlurPass = nullptr;
 
     // The wraps of the engine DecalManager buffers (A5.6): the per-slot staging as a copy source and
     // the device-local instance array once as the pass's set 3 buffer (stride
@@ -722,26 +774,21 @@ private:
     RhiRtGodRaysPass *godRaysPass = nullptr;
     RhiLightShaftVolumePass *lightShaftVolumePass = nullptr;
     RhiVolumetricSmokePass *volumetricSmokePass = nullptr;
+    RhiGpuParticlePass *gpuParticlePass = nullptr;
 
     bool UseVolumetricSmoke(const SkyFrameInputs &sky) const;
     void AssignSmokeToAccelStructs(const SkyFrameInputs &sky);
     void SetDownstreamSmokeInputs(uint32_t frameIndex, bool active);
     void ReleaseSmokeTargets();
-    void InvokeRasterOverlayPass(nvrhi::ICommandList *pOverlayList,
-                                 uint32_t frameIndex,
-                                 const SkyFrameInputs &sky,
-                                 bool hasLegacySmoke);
+    bool HasLegacySmokeDraws(uint32_t frameIndex, const SkyFrameInputs &sky) const;
     bool HasAnyRasterOverlayDraws(const SkyFrameInputs &sky, bool hasLegacySmoke) const;
-    bool IsComposeGlassEnabled(const ShGlobalUniform *pUniform, bool filterEnabled) const;
-    void RecordComposeWithSmokeOverlay(nvrhi::ICommandList *commandList,
-                                       uint32_t frameIndex,
-                                       const SkyFrameInputs &sky,
-                                       const ShGlobalUniform *pUniform,
-                                       bool filterEnabled);
     void PrepareVolumetricSmokeForFrame(nvrhi::ICommandList *commandList,
                                         uint32_t frameIndex,
                                         const SkyFrameInputs &sky,
                                         const ShGlobalUniform *pUniform);
+    void RecordGpuParticleSimulation(nvrhi::ICommandList *commandList, uint32_t frameIndex,
+                                     const SkyFrameInputs &sky, bool tracedFrame);
+    void ConfigureGpuParticleOverlay(uint32_t frameIndex, const SkyFrameInputs &sky, bool enabled);
 
     // The 2D-UI pass (RhiUiPass, RHI/RhiUiPass.h), driven in the traced chain once the compose ran:
     // it draws the frame's SWAPCHAIN overlay into the compose's upscaled image. Not owned; null

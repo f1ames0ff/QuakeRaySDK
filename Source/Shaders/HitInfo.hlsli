@@ -40,7 +40,7 @@ float3 processAlbedo(uint geometryInstanceFlags, const float2 texCoords[3], cons
 
     for (int i = 0; i < MATERIAL_MAX_ALBEDO_LAYERS; i++)
     {
-        if (i > 0 && (geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u)
+        if (i > 0 && (geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u)
         {
             continue;
         }
@@ -467,6 +467,7 @@ ShHitInfo getHitInfoBounce(
     h.glassParams = (float2)0.0f;
     h.glassColor = (float3)1.0f;
     h.subsurface = (float4)0.0f;
+    h.vertexEmission = (float3)0.0f;
 
     int instanceId, instCustomIndex;
     int geomIndex, primIndex;
@@ -487,9 +488,9 @@ ShHitInfo getHitInfoBounce(
     };
 
     h.hitPosition = mul(tr.positions, baryCoords);
-    h.glassParams = tr.materialColors[2].xy;
     if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0)
     {
+        h.glassParams = tr.materialColors[2].xy;
         /* The pane's tint rides the second layer's colour words, which a glass
            surface's unused second texture layer leaves free. */
         h.glassColor = tr.materialColors[1].xyz;
@@ -759,6 +760,15 @@ ShHitInfo getHitInfoBounce(
     screenEmission = rmeEmissionToScreenEmission( h.emission );
 #endif
     h.emission *= globalUniform.emissionMapBoost;
+
+    if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_VERTEX_EMISSION) != 0u)
+    {
+        const float4 vc0 = unpackLittleEndianUintColor(tr.vertexColors[0]);
+        const float4 vc1 = unpackLittleEndianUintColor(tr.vertexColors[1]);
+        const float4 vc2 = unpackLittleEndianUintColor(tr.vertexColors[2]);
+        const float4 vc  = vc0 * baryCoords.x + vc1 * baryCoords.y + vc2 * baryCoords.z;
+        h.vertexEmission = (vc.rgb * vc.rgb) * vc.a;
+    }
 
 
 #if !defined(HITINFO_INL_INDIR)

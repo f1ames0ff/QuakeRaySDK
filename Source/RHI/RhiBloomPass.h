@@ -79,6 +79,7 @@ public:
                 const Settings &settings);
 
     nvrhi::ITexture *GetResultTexture(uint32_t frameIndex) const;
+    nvrhi::ITexture *GetDownsampleTexture(uint32_t frameIndex, uint32_t level) const;
 
     void ReleaseTargets();
 
@@ -101,10 +102,54 @@ private:
         Level up[MAX_LEVELS];
         Level scratch;
         Level result;
+        nvrhi::ITexture *lastOutputTexture = nullptr;
         nvrhi::ITexture *sourceTexture = nullptr;
         nvrhi::BindingSetHandle sourceSet;
     };
 
+    struct DownsampleDispatchParams
+    {
+        nvrhi::IBindingSet *pSourceSet = nullptr;
+        nvrhi::IBindingSet *pDestinationSet = nullptr;
+        uint32_t destinationWidth = 0;
+        uint32_t destinationHeight = 0;
+        bool extract = false;
+        float threshold = 0.0f;
+        float knee = 0.0f;
+    };
+
+    struct UpsampleDispatchParams
+    {
+        nvrhi::IBindingSet *pSourceSet = nullptr;
+        nvrhi::IBindingSet *pCoarseSet = nullptr;
+        nvrhi::IBindingSet *pDestinationSet = nullptr;
+        uint32_t destinationWidth = 0;
+        uint32_t destinationHeight = 0;
+        bool hasSource = false;
+        float scatter = 0.0f;
+        float normalization = 1.0f;
+        float filterRadius = 1.0f;
+    };
+
+    struct UpsamplePyramidParams
+    {
+        uint32_t levelCount = 0;
+        float decay = 0.0f;
+        float normalization = 1.0f;
+        float filterRadius = 1.0f;
+    };
+
+    bool CanRender(const nvrhi::ICommandList *pCommandList,
+                   uint32_t frameIndex,
+                   const nvrhi::ITexture *pHdrSource,
+                   uint32_t width,
+                   uint32_t height,
+                   float intensity) const;
+    static bool NeedsTargetResize(const Target &target,
+                                  uint32_t width,
+                                  uint32_t height,
+                                  bool quarterBase,
+                                  uint32_t maxLevels);
     bool PrepareTonemappingSet(uint32_t frameIndex);
     bool PrepareSourceSet(Target &target, nvrhi::ITexture *pSource);
 
@@ -121,30 +166,15 @@ private:
     void RecordUpsamplePyramid(nvrhi::ICommandList *pCommandList,
                                uint32_t frameIndex,
                                const Target &target,
-                               uint32_t levelCount,
-                               float decay,
-                               float normalization);
+                               const UpsamplePyramidParams &params);
 
     void DispatchDownsample(nvrhi::ICommandList *pCommandList,
                             uint32_t frameIndex,
-                            nvrhi::IBindingSet *pSourceSet,
-                            nvrhi::IBindingSet *pDestinationSet,
-                            uint32_t destinationWidth,
-                            uint32_t destinationHeight,
-                            bool extract,
-                            float threshold,
-                            float knee);
+                            const DownsampleDispatchParams &params);
 
     void DispatchUpsample(nvrhi::ICommandList *pCommandList,
                           uint32_t frameIndex,
-                          nvrhi::IBindingSet *pSourceSet,
-                          nvrhi::IBindingSet *pCoarseSet,
-                          nvrhi::IBindingSet *pDestinationSet,
-                          uint32_t destinationWidth,
-                          uint32_t destinationHeight,
-                          bool hasSource,
-                          float scatter,
-                          float normalization);
+                          const UpsampleDispatchParams &params);
 
     void RecordDispatch(nvrhi::ICommandList *pCommandList,
                         nvrhi::IComputePipeline *pPipeline,
