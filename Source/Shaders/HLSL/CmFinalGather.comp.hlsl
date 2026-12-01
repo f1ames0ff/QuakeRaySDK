@@ -14,9 +14,9 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
-// Wave 3 idTech 8-style 0-shading Final Gather compute pass at (1/2)x(1/2) or
-// (1/4)x(1/4) regular resolution:
-//   - Traces 1 cosine-weighted diffuse ray (+ legacy GGX ray retained until W3.2).
+// Wave 3 idTech 8-style 0-shading diffuse Final Gather compute pass at (1/2)x(1/2)
+// or (1/4)x(1/4) regular resolution:
+//   - Traces 1 cosine-weighted diffuse ray per sparse pixel.
 //   - Evaluates hit radiance using a strict 0-shadow-ray 3-tier hierarchy:
 //       Tier 1: Previous frame pre-tonemap screen radiance cache
 //       Tier 2: Persistent 16-byte World Radiance Cache (WRC) + bounded camera-warmup queue
@@ -45,30 +45,23 @@
 #include "RadianceCache.hlsli"
 #include "FinalGatherCommon.hlsli"
 
-[[vk::binding(0, DESC_SET_FINAL_GATHER)]] Texture2D<uint4>   g_fgNormal;
-[[vk::binding(1, DESC_SET_FINAL_GATHER)]] Texture2D<uint4>   g_fgNormalGeometry;
-[[vk::binding(2, DESC_SET_FINAL_GATHER)]] Texture2D<float4>  g_fgMetallicRoughness;
-[[vk::binding(3, DESC_SET_FINAL_GATHER)]] Texture2D<float4>  g_fgSurfacePosition;
-[[vk::binding(4, DESC_SET_FINAL_GATHER)]] Texture2D<float4>  g_fgViewDirection;
-[[vk::binding(5, DESC_SET_FINAL_GATHER)]] Texture2D<float4>  g_fgThroughput;
-[[vk::binding(6, DESC_SET_FINAL_GATHER)]] Texture2D<float4>  g_fgAlbedo;
-[[vk::binding(7, DESC_SET_FINAL_GATHER)]] Texture2D<uint4>   g_fgCluster;
-[[vk::binding(8, DESC_SET_FINAL_GATHER)]] Texture2D<float4>  g_fgMotion;
-[[vk::binding(9, DESC_SET_FINAL_GATHER)]] Texture2D<float4>  g_fgViewDepth;
-[[vk::binding(10, DESC_SET_FINAL_GATHER)]] Texture2D<float4> g_fgViewDepthPrev;
-[[vk::binding(11, DESC_SET_FINAL_GATHER)]] Texture2D<float4> g_fgSurfacePositionPrev;
-[[vk::binding(12, DESC_SET_FINAL_GATHER)]] Texture2D<uint4>  g_fgNormalGeometryPrev;
-[[vk::binding(13, DESC_SET_FINAL_GATHER)]] Texture2D<uint4>  g_fgIsSky;
-[[vk::binding(14, DESC_SET_FINAL_GATHER)]] Texture2D<float4> g_fgScreenEmisRT;
-[[vk::binding(15, DESC_SET_FINAL_GATHER)]] Texture2D<float4> g_fgScreenRadiancePrev;
+[[vk::binding(0, DESC_SET_FINAL_GATHER)]] Texture2D<uint4>  g_fgNormal;
+[[vk::binding(1, DESC_SET_FINAL_GATHER)]] Texture2D<uint4>  g_fgNormalGeometry;
+[[vk::binding(2, DESC_SET_FINAL_GATHER)]] Texture2D<float4> g_fgSurfacePosition;
+[[vk::binding(3, DESC_SET_FINAL_GATHER)]] Texture2D<uint4>  g_fgCluster;
+[[vk::binding(4, DESC_SET_FINAL_GATHER)]] Texture2D<float4> g_fgViewDepth;
+[[vk::binding(5, DESC_SET_FINAL_GATHER)]] Texture2D<float4> g_fgViewDepthPrev;
+[[vk::binding(6, DESC_SET_FINAL_GATHER)]] Texture2D<float4> g_fgSurfacePositionPrev;
+[[vk::binding(7, DESC_SET_FINAL_GATHER)]] Texture2D<uint4>  g_fgNormalGeometryPrev;
+[[vk::binding(8, DESC_SET_FINAL_GATHER)]] Texture2D<uint4>  g_fgIsSky;
+[[vk::binding(9, DESC_SET_FINAL_GATHER)]] Texture2D<float4> g_fgScreenRadiancePrev;
 
 [[vk::binding(16, DESC_SET_FINAL_GATHER), vk::image_format("rgba16f")]] RWTexture2D<float4> g_fgOutDiffuseShR;
 [[vk::binding(17, DESC_SET_FINAL_GATHER), vk::image_format("rgba16f")]] RWTexture2D<float4> g_fgOutDiffuseShG;
 [[vk::binding(18, DESC_SET_FINAL_GATHER), vk::image_format("rgba16f")]] RWTexture2D<float4> g_fgOutDiffuseShB;
 [[vk::binding(19, DESC_SET_FINAL_GATHER), vk::image_format("rg16f")]]   RWTexture2D<float4> g_fgOutDiffuseMeta;
-[[vk::binding(20, DESC_SET_FINAL_GATHER), vk::image_format("rgba16f")]] RWTexture2D<float4> g_fgOutSpecular;
-[[vk::binding(21, DESC_SET_FINAL_GATHER)]] RWStructuredBuffer<ShWrcWarmupCell> g_fgOutWrcWarmupCells;
-[[vk::binding(22, DESC_SET_FINAL_GATHER)]] RWStructuredBuffer<uint> g_fgOutWrcWarmupArgs;
+[[vk::binding(20, DESC_SET_FINAL_GATHER)]] RWStructuredBuffer<ShWrcWarmupCell> g_fgOutWrcWarmupCells;
+[[vk::binding(21, DESC_SET_FINAL_GATHER)]] RWStructuredBuffer<uint> g_fgOutWrcWarmupArgs;
 
 struct FinalGatherPush
 {
@@ -82,7 +75,6 @@ void fgClearOutputs(const int2 fgPix)
     g_fgOutDiffuseShG[fgPix] = (float4)0.0;
     g_fgOutDiffuseShB[fgPix] = (float4)0.0;
     g_fgOutDiffuseMeta[fgPix] = (float4)0.0;
-    g_fgOutSpecular[fgPix] = (float4)0.0;
 }
 
 float3 fgSoftClampRadiance(const float3 rad, const float shoulder)
@@ -160,8 +152,8 @@ bool fgTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
 }
 
 float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const float3 rayDir,
-                            const float originRoughness, const uint originCluster,
-                            const bool isSpecularRay, const bool allowWrcWarmup)
+                            const float hitDistance, const uint originCluster,
+                            const bool allowWrcWarmup)
 {
     if (!doesPayloadContainHitInfo(payload))
     {
@@ -169,8 +161,7 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
         {
             return (float3)0.0;
         }
-        const float skyLod = isSpecularRay ? (originRoughness * (SKY_MIP_COUNT - 1.0)) : SKY_DIFFUSE_BOUNCE_LOD;
-        return max(getSkyAmbientMultiplied(rayDir, skyLod), (float3)0.0);
+        return max(getSkyAmbientMultiplied(rayDir, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0);
     }
 
     float3 hitPos = (float3)0.0;
@@ -187,8 +178,7 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
         {
             return (float3)0.0;
         }
-        const float skyLod = isSpecularRay ? (originRoughness * (SKY_MIP_COUNT - 1.0)) : SKY_DIFFUSE_BOUNCE_LOD;
-        return max(getSkyAmbientMultiplied(rayDir, skyLod), (float3)0.0);
+        return max(getSkyAmbientMultiplied(rayDir, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0);
     }
 
     if (hitIsBackface)
@@ -196,8 +186,8 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
         return (float3)0.0;
     }
 
-    const float fireflyShoulder = isSpecularRay
-        ? ((globalUniform.antiFireflyEnabled != 0u) ? lerp(36.0, 8.0, smoothstep(0.05, 0.40, originRoughness)) : 50.0)
+    const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
+        ? lerp(3.5, 8.0, saturate(hitDistance / 1.5))
         : 16.0;
 
     // Tier 1: previous-frame screen-space radiance cache
@@ -244,7 +234,7 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
     }
 
     // Tier 3 (misses only): octahedral LightVolume atlas * hit.albedo + emissive surface fallback
-    const ShHitInfo hit = getHitInfoBounce(payload, origin, originRoughness, isSpecularRay ? 0.0 : 32.0);
+    const ShHitInfo hit = getHitInfoBounce(payload, origin, 1.0, 32.0);
     float3 irr = (float3)0.0;
     q2SampleLightVolumeOctahedral(hit.hitPosition, hit.normal, -rayDir, irr);
     float3 tier3 = max(irr * (1.0 / M_PI), (float3)0.0) * hit.albedo;
@@ -296,14 +286,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const uint instCustomIndex = asuint(surfPosEnc.a);
     const float3 surfNormal = decodeNormal(g_fgNormal.Load(int3(cbPix, 0)).r);
     const float3 surfNormalGeom = decodeNormal(g_fgNormalGeometry.Load(int3(cbPix, 0)).r);
-    const float2 metalRough = g_fgMetallicRoughness.Load(int3(cbPix, 0)).xy;
-    const float surfRoughness = metalRough.y;
-    const float4 viewDirAndDist = g_fgViewDirection.Load(int3(cbPix, 0));
-    const float3 toViewerDir = safeNormalize(-viewDirAndDist.xyz);
-    const float3 albedo = g_fgAlbedo.Load(int3(regPix, 0)).rgb;
-    const float3 specColor = getSpecularColor(albedo, metalRough.x);
     const uint cluster = g_fgCluster.Load(int3(cbPix, 0)).r;
-    const bool isSplitSurface = (g_fgThroughput.Load(int3(cbPix, 0)).a > 0.5);
 
     const float3 rayOrigin = surfPos + surfNormalGeom * (2.5e-4 * globalUniform.sceneUnitsPerHostUnit);
     const float rayTMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
@@ -312,15 +295,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     const int2 bnCoord = int2(uint2(fgPix) & (BLUE_NOISE_TEXTURE_SIZE - 1u));
     const uint bnLayer0 = (globalUniform.frameId * 2u) % BLUE_NOISE_TEXTURE_COUNT;
-    const uint bnLayer1 = (globalUniform.frameId * 2u + 1u) % BLUE_NOISE_TEXTURE_COUNT;
     const float2 uDiff = blueNoiseTextures.Load(int4(bnCoord, int(bnLayer0), 0)).xy;
-    const float2 uSpec = blueNoiseTextures.Load(int4(bnCoord, int(bnLayer1), 0)).xy;
 
     const bool allowWrcWarmup =
         ((g_fgPush.warmupFlags & 1u) != 0u) ||
         (((uint(fgPix.x) ^ uint(fgPix.y) ^ globalUniform.frameId) & 3u) == 0u);
 
-    // 1) Cosine-weighted diffuse Final Gather ray (0 indirect shadow rays)
+    // Cosine-weighted diffuse Final Gather ray (0 indirect shadow rays; specular lives in W3.2 pass)
     float oneOverPdfDiff = 1.0;
     const float3 diffDir = sampleLambertian(surfNormal, uDiff.x, uDiff.y, oneOverPdfDiff);
     float3 diffContrib = (float3)0.0;
@@ -334,7 +315,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
 
         const float3 hitRad = fgResolveHitRadiance(
-            diffPayload, rayOrigin, diffDir, surfRoughness, cluster, false, allowWrcWarmup);
+            diffPayload, rayOrigin, diffDir, hitT, cluster, allowWrcWarmup);
         diffContrib = boostChroma(hitRad);
         diffHitDist = doesPayloadContainHitInfo(diffPayload) ? hitT : min(globalUniform.rayLength, 64.0);
     }
@@ -348,35 +329,4 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     g_fgOutDiffuseShG[fgPix] = shG;
     g_fgOutDiffuseShB[fgPix] = shB;
     g_fgOutDiffuseMeta[fgPix] = diffMeta;
-
-    // 2) Roughness-thresholded GGX specular ray (retained during W3.1 until W3.2 replacement)
-    float3 demodSpec = (float3)0.0;
-    float specHitDist = 0.0;
-    if (!isSplitSurface && surfRoughness < Q2_FG_SPEC_ROUGHNESS_CUTOFF)
-    {
-        float oneOverPdfSpec = 1.0;
-        const float3 specDir = sampleSmithGGX(surfNormal, toViewerDir, surfRoughness, uSpec.x, uSpec.y, oneOverPdfSpec);
-        const float nl = dot(surfNormal, specDir);
-        const float ngl = dot(surfNormalGeom, specDir);
-        if (nl > 0.0 && ngl > 0.0)
-        {
-            float hitT = globalUniform.rayLength;
-            const ShPayload specPayload = traceInlineRay(
-                rayOrigin, specDir, rayFlags, cullMask, rayTMin, globalUniform.rayLength, hitT);
-            rayStatsAdd(RAY_STATS_CATEGORY_INDIRECT, 1);
-
-            const float3 hitRad = boostChroma(
-                fgResolveHitRadiance(specPayload, rayOrigin, specDir, surfRoughness, cluster, true, false));
-            const float3 specWeight = clamp(
-                nl * evalBRDFSmithGGX(surfNormal, toViewerDir, specDir, surfRoughness, specColor) * oneOverPdfSpec,
-                (float3)0.0, (float3)2.0);
-            const float3 rawDemod = demodulateSpecular(hitRad * specWeight, specColor);
-            demodSpec = (globalUniform.antiFireflyEnabled != 0u)
-                ? q2RegularizeDemodulatedSpecular(rawDemod, surfRoughness)
-                : min(max(rawDemod, (float3)0.0), (float3)32768.0);
-            specHitDist = doesPayloadContainHitInfo(specPayload) ? clamp(hitT, 0.0, 64.0) : 64.0;
-        }
-    }
-
-    g_fgOutSpecular[fgPix] = float4(all(isfinite(demodSpec)) ? max(demodSpec, (float3)0.0) : (float3)0.0, specHitDist);
 }

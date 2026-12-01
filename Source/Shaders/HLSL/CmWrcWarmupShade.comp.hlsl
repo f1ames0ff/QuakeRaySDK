@@ -65,12 +65,18 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
 
     const uint seed = getRandomSeed(
         int2(int(cell.cacheSlot & 0xFFFFu), int(cell.cacheSlot >> 16u)), globalUniform.frameId);
-    const float3 directRadiance = volumeHitDirectRadiance(hit, seed, 900u);
+    const float3 directRadiance = 0.5 * (
+        volumeHitDirectRadiance(hit, seed, 900u) +
+        volumeHitDirectRadiance(hit, seed, 917u));
     const float3 radiance = volumeHitMultiBounceRadiance(hit, directRadiance);
+    const float3 cleanRad = max(radiance, (float3)0.0);
+    const float3 clampedRad = (globalUniform.antiFireflyEnabled != 0u)
+        ? (cleanRad / (1.0 + getLuminance(cleanRad) / 12.0))
+        : cleanRad;
 
     uint dummyIdx = 0u;
     uint key = 0u;
     uint key2 = 0u;
     q2RadianceCacheLookup(hit.position, hit.normalGeom, hit.cluster, dummyIdx, key, key2);
-    q2RadianceCacheCommitClaimed(cell.cacheSlot, key, key2, radiance);
+    q2RadianceCacheCommitClaimed(cell.cacheSlot, key, key2, clampedRad);
 }

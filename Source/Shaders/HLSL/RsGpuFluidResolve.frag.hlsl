@@ -20,6 +20,7 @@
 
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Q2Asvgf.hlsli"
+#include "LightVolumeGpu.hlsli"
 
 [[vk::binding(0, 0)]] Texture2D<float4> fluidFieldTex;
 [[vk::binding(1, 0)]] Texture2D<float4> fluidGeomTex;
@@ -105,11 +106,24 @@ bool projectWorldToScreen(float3 worldPos, int2 renderMax, out float2 outUv, out
     return true;
 }
 
+float3 evalFluidBaseReflection(const float3 worldPos, const float3 R, const float3 V, const Q2SH lf)
+{
+    if (globalUniform.finalGatherParams.x != 0u)
+    {
+        float3 lvReflIrr = (float3)0.0;
+        if (q2SampleLightVolumeOctahedral(worldPos, R, V, lvReflIrr))
+        {
+            return max(lvReflIrr * (1.0 / M_PI), (float3)0.0) * 0.45;
+        }
+    }
+    return q2SHToIrradiance(lf, R) * 0.14;
+}
+
 float3 traceLiquidSsr(float3 worldPos, float3 N, float3 V, float3 camPos, float3 camForward,
                       int2 renderMax, const Q2SH lf)
 {
     const float3 R = reflect(-V, N);
-    float3 reflRgb = q2SHToIrradiance(lf, R) * 0.14;
+    float3 reflRgb = evalFluidBaseReflection(worldPos, R, V, lf);
 
     if (dot(R, camForward) < -0.55)
     {
@@ -247,7 +261,7 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     lf.CoCg = pingLfCocgTex.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
 
     const float3 directHf = q2UnpackRGBE(pongHfTex.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
-    const float3 indirect = q2SHToIrradiance(lf, N);
+    float3 indirect = q2SHToIrradiance(lf, N);
 
     uint dwW = 0u, dwH = 0u;
     depthWorldTex.GetDimensions(dwW, dwH);
@@ -255,6 +269,14 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
 
     const float rayT = refDepth / max(dot(rayCenter, camForward), 1e-4);
     const float3 worldPos = camPos + rayCenter * rayT;
+    if (globalUniform.finalGatherParams.x != 0u)
+    {
+        float3 lvIrr = (float3)0.0;
+        if (q2SampleLightVolumeOctahedral(worldPos, N, V, lvIrr))
+        {
+            indirect = max(lvIrr * (1.0 / M_PI), (float3)0.0);
+        }
+    }
     const float sceneDistHere = hasSceneBuffers ? abs(depthWorldTex.Load(int3(cbPix, 0)).r) : rayT;
     const bool isAirborne = hasSceneBuffers && ((sceneDistHere - rayT) > 0.18);
 
@@ -272,7 +294,7 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
 
     const float3 reflRgb = hasSceneBuffers
         ? traceLiquidSsr(worldPos, N, V, camPos, camForward, renderMax, lf)
-        : (q2SHToIrradiance(lf, reflect(-V, N)) * 0.14);
+        : evalFluidBaseReflection(worldPos, reflect(-V, N), V, lf);
 
     float3 specRgb = (float3)0.0;
     const float shDirLen = length(lf.shY.xyz);

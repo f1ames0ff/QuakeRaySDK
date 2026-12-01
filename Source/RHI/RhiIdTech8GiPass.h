@@ -47,6 +47,7 @@ public:
     static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = qray::MAX_FRAMES_IN_FLIGHT;
     static constexpr uint32_t VERTEX_DATA_BUFFER_COUNT = 7;
     static constexpr uint32_t FB_INPUT_COUNT = 15;
+    static constexpr uint32_t MAX_HIZ_MIPS = 7u;
     static constexpr uint32_t MAX_WRC_WARMUP_CELLS = 8192u;
     static constexpr uint32_t WRC_WARMUP_CELL_STRIDE = 32u;
 
@@ -131,20 +132,40 @@ private:
         nvrhi::BindingSetHandle finalGatherSet;
     };
 
+    struct SpecularDispatchParams
+    {
+        uint32_t fgStep = 2u;
+        uint32_t curSlot = 0u;
+        bool resetHistory = false;
+        nvrhi::ITexture *pScreenPrev = nullptr;
+        bool screenPrevValid = false;
+    };
+
+    nvrhi::TextureHandle CreateOwnedTexture(uint32_t width,
+                                            uint32_t height,
+                                            uint32_t mipLevels,
+                                            nvrhi::Format format,
+                                            const char *debugName) const;
+    nvrhi::BindingLayoutHandle CreateSrvUavLayout(uint32_t srvCount,
+                                                  uint32_t uavStart,
+                                                  uint32_t uavCount) const;
     bool ValidateCreateDependencies() const;
     bool ValidateRenderInputs(uint32_t frameIndex, const RenderInputs &inputs);
     void UpdateEnableTransitions(bool finalGatherEnabled, bool ssdoEnabled);
     bool CreateLayouts();
+    bool CreateSpecularLayouts();
     bool CreateFallbackTextures();
     bool LoadAndCreatePipelines();
     bool CreateGiPipeline();
     bool CreateWrcWarmupResources();
     bool CreateWrcWarmupPipelines();
     bool CreateDenoiseAndUpscalePipelines();
+    bool CreateSpecularPipelines();
     bool CreateSsdoPipelines();
     bool EnsureScreenHistoryTargets(uint32_t width, uint32_t height);
     bool EnsureRenderTargets(uint32_t width, uint32_t height, uint32_t fgStep, bool needFg, bool needSsdo);
     bool EnsureFgTargets(uint32_t width, uint32_t height, uint32_t fgW, uint32_t fgH);
+    bool EnsureSpecularTargets(uint32_t width, uint32_t height, uint32_t fgW, uint32_t fgH);
     bool EnsureFramebufferWraps(FrameTarget &target, uint32_t frameIndex, const RenderInputs &inputs);
     bool PrepareSharedSets(FrameTarget &target, const RenderInputs &inputs);
     bool EnsureFinalGatherSet(FrameTarget &target, nvrhi::ITexture *pScreenPrev);
@@ -156,24 +177,33 @@ private:
                                       const uint32_t fgDims[2],
                                       uint32_t stride);
     bool EnsureUpscaleSet(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot, bool ssdoEnabled);
+    bool EnsureHiZSets(uint32_t frameIndex, const FrameTarget &target);
+    bool EnsureIndSpecSet(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot, nvrhi::ITexture *pScreenPrev);
+    bool EnsureSpecUpscaleSet(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot);
     bool EnsureSsdoSets(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot);
     void BarrierWrcWarmupBuffers(nvrhi::ICommandList *pCommandList);
     void DispatchWrcWarmup(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, FrameTarget &target);
     void DispatchFinalGather(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                              FrameTarget &target, uint32_t width, uint32_t height, uint32_t fgStep);
     void DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
-                                     FrameTarget &target, uint32_t width, uint32_t height,
-                                     uint32_t fgStep, bool ssdoEnabled);
+                                     FrameTarget &target, uint32_t fgStep, uint32_t curSlot,
+                                     bool ssdoEnabled, bool resetHistory);
+    void DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                FrameTarget &target, const SpecularDispatchParams &params);
     void DispatchSsdoPasses(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                             FrameTarget &target, uint32_t width, uint32_t height);
     void InvalidateFgSets();
+    void InvalidateSpecularSets();
     void RefreshComposeSets(uint32_t frameIndex, bool finalGatherEnabled, bool ssdoEnabled);
     void RetireBindingSet(nvrhi::BindingSetHandle &set);
     void RetireTexture(nvrhi::TextureHandle &tex);
     void RetireBuffer(nvrhi::BufferHandle &buf);
     void RetireFgTextures();
+    void RetireSpecularTextures();
     void RetireAndClearOwnedTextures();
     void ClearPendingTextures(nvrhi::ICommandList *pCommandList);
+    void ClearPendingSpecularTargets(nvrhi::ICommandList *pCommandList);
+    void DestroySpecularResources();
 
     nvrhi::IDevice *device = nullptr;
     rhi::RhiFrameContext *frameContext = nullptr;
@@ -194,6 +224,9 @@ private:
     nvrhi::BindingLayoutHandle finalGatherLayout;
     nvrhi::BindingLayoutHandle denoiseLayout;
     nvrhi::BindingLayoutHandle upscaleLayout;
+    nvrhi::BindingLayoutHandle hiZBuildLayout;
+    nvrhi::BindingLayoutHandle indSpecLayout;
+    nvrhi::BindingLayoutHandle specUpscaleLayout;
     nvrhi::BindingLayoutHandle pushConstantLayout;
     nvrhi::BindingLayoutHandle wrcWarmupPrepLayout;
     nvrhi::BindingLayoutHandle wrcWarmupShadeLayout;
@@ -206,6 +239,9 @@ private:
     nvrhi::ShaderHandle wrcWarmupShadeShader;
     nvrhi::ShaderHandle giDenoiseShader;
     nvrhi::ShaderHandle giUpscaleShader;
+    nvrhi::ShaderHandle hiZBuildShader;
+    nvrhi::ShaderHandle indSpecShader;
+    nvrhi::ShaderHandle specUpscaleShader;
     nvrhi::ShaderHandle ssdoTraceShader;
     nvrhi::ShaderHandle ssdoDenoiseShader;
 
@@ -214,6 +250,9 @@ private:
     nvrhi::ComputePipelineHandle wrcWarmupShadePipeline;
     nvrhi::ComputePipelineHandle giDenoisePipeline;
     nvrhi::ComputePipelineHandle giUpscalePipeline;
+    nvrhi::ComputePipelineHandle hiZBuildPipeline;
+    nvrhi::ComputePipelineHandle indSpecPipeline;
+    nvrhi::ComputePipelineHandle specUpscalePipeline;
     nvrhi::ComputePipelineHandle ssdoTracePipeline;
     nvrhi::ComputePipelineHandle ssdoDenoisePipeline;
 
@@ -225,29 +264,30 @@ private:
 
     nvrhi::TextureHandle fallbackBlackTex;
     nvrhi::TextureHandle fallbackBlackUIntTex;
+    nvrhi::TextureHandle fallbackHiZTex;
     nvrhi::TextureHandle fallbackSsdoTex;
     nvrhi::TextureHandle fallbackZeroRgTex;
 
     nvrhi::TextureHandle screenRadianceHistory[2];
+    nvrhi::TextureHandle hiZDepth;
+    nvrhi::TextureHandle specRawTex;
     nvrhi::TextureHandle fgDiffuseShR;
     nvrhi::TextureHandle fgDiffuseShG;
     nvrhi::TextureHandle fgDiffuseShB;
     nvrhi::TextureHandle fgDiffuseMeta;
-    nvrhi::TextureHandle fgSpecularRaw;
     nvrhi::TextureHandle fgDiffuseShRH;
     nvrhi::TextureHandle fgDiffuseShGH;
     nvrhi::TextureHandle fgDiffuseShBH;
     nvrhi::TextureHandle fgDiffuseMetaH;
-    nvrhi::TextureHandle fgSpecularH;
     nvrhi::TextureHandle fgDiffuseShRDenoised;
     nvrhi::TextureHandle fgDiffuseShGDenoised;
     nvrhi::TextureHandle fgDiffuseShBDenoised;
     nvrhi::TextureHandle fgDiffuseMetaDenoised;
-    nvrhi::TextureHandle fgSpecularDenoised;
 
     nvrhi::TextureHandle giUpscaledDiffuse[2];
     nvrhi::TextureHandle giUpscaledSpecular[2];
     nvrhi::TextureHandle giPrevMoments[2];
+    nvrhi::TextureHandle specPrevMoments[2];
 
     nvrhi::TextureHandle ssdoRaw;
     nvrhi::TextureHandle ssdoHistory[2];
@@ -257,9 +297,12 @@ private:
     uint32_t targetRenderH = 0;
     uint32_t targetFgW = 0;
     uint32_t targetFgH = 0;
+    uint32_t hiZMipCount = 0;
     uint32_t screenHistW = 0;
     uint32_t screenHistH = 0;
     bool hasFgTargets = false;
+    bool hasSpecularTargets = false;
+    bool specularTexturesClearPending = false;
     bool hasSsdoTargets = false;
 
     uint64_t screenCaptureCount = 0;
@@ -275,6 +318,10 @@ private:
     nvrhi::BindingSetHandle denoiseSetV[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle upscaleSet[MAX_FRAMES_IN_FLIGHT][2];
     nvrhi::ITexture *upscaleSsdoKey[MAX_FRAMES_IN_FLIGHT][2] = {};
+    std::array<std::array<nvrhi::BindingSetHandle, MAX_HIZ_MIPS>, MAX_FRAMES_IN_FLIGHT> hiZBuildSets;
+    nvrhi::BindingSetHandle indSpecSets[MAX_FRAMES_IN_FLIGHT][2];
+    nvrhi::ITexture *indSpecScreenPrevKey[MAX_FRAMES_IN_FLIGHT][2] = {};
+    nvrhi::BindingSetHandle specUpscaleSets[MAX_FRAMES_IN_FLIGHT][2];
     nvrhi::BindingSetHandle ssdoTraceSet[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle ssdoDenoiseSet[MAX_FRAMES_IN_FLIGHT][2];
     ComposeSetCache composeCache[MAX_FRAMES_IN_FLIGHT];
