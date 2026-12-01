@@ -2497,6 +2497,133 @@ bool RhiAccelStructs::BuildParticleProxies(nvrhi::ICommandList *pCommandList,
     return true;
 }
 
+void RhiAccelStructs::SetVolumetricSmokePuffs(const VolumetricSmokePuff *pPuffs, uint32_t count)
+{
+    pendingSmokePuffs = pPuffs;
+    pendingSmokePuffCount = pPuffs != nullptr ? std::min(count, MAX_VOLUMETRIC_SMOKE_PUFFS) : 0u;
+}
+
+bool RhiAccelStructs::BuildVolumetricSmokeProxies(nvrhi::ICommandList *pCommandList,
+                                                 uint32_t frameIndex,
+                                                 const VolumetricSmokePuff *pPuffs,
+                                                 uint32_t puffCount)
+{
+    if (pPuffs == nullptr || puffCount == 0 || puffCount > MAX_VOLUMETRIC_SMOKE_PUFFS ||
+        frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return false;
+    }
+
+    const uint64_t needed = uint64_t(puffCount) * sizeof(ParticleAabb);
+    if (smokeAabbBuffer[frameIndex] == nullptr || smokeAabbCapacity[frameIndex] < needed)
+    {
+        const uint64_t maxCapacity = uint64_t(MAX_VOLUMETRIC_SMOKE_PUFFS) * sizeof(ParticleAabb);
+        const uint64_t newCapacity = std::min(std::max(needed, smokeAabbCapacity[frameIndex] * 2), maxCapacity);
+
+        nvrhi::BufferDesc desc;
+        desc.byteSize = newCapacity;
+        desc.structStride = sizeof(ParticleAabb);
+        desc.isAccelStructBuildInput = true;
+        desc.initialState = nvrhi::ResourceStates::CopyDest;
+        desc.keepInitialState = true;
+        desc.debugName = "RHI volumetric smoke AABB slot " + std::to_string(frameIndex);
+
+        nvrhi::BufferHandle created = device->createBuffer(desc);
+        if (created == nullptr)
+        {
+            print("Warning: RHI: failed to create volumetric smoke AABB buffer");
+            return false;
+        }
+        if (smokeAabbBuffer[frameIndex] != nullptr)
+        {
+            frameContext->Retire(std::move(smokeAabbBuffer[frameIndex]));
+        }
+        smokeAabbBuffer[frameIndex] = std::move(created);
+        smokeAabbCapacity[frameIndex] = newCapacity;
+    }
+
+    smokeAabbScratch.resize(puffCount);
+    for (uint32_t i = 0; i < puffCount; i++)
+    {
+        const VolumetricSmokePuff &puff = pPuffs[i];
+        const float r = std::max(puff.centerRadius[3], 0.0f);
+        for (int c = 0; c < 3; c++)
+        {
+            smokeAabbScratch[i].min[c] = puff.centerRadius[c] - r;
+            smokeAabbScratch[i].max[c] = puff.centerRadius[c] + r;
+        }
+    }
+
+    pCommandList->writeBuffer(smokeAabbBuffer[frameIndex].Get(), smokeAabbScratch.data(),
+                              smokeAabbScratch.size() * sizeof(ParticleAabb), 0);
+
+    if (smokeBlas[frameIndex] == nullptr)
+    {
+        nvrhi::rt::GeometryAABBs boxes;
+        boxes.setBuffer(smokeAabbBuffer[frameIndex].Get()).setOffset(0)
+             .setCount(MAX_VOLUMETRIC_SMOKE_PUFFS).setStride(sizeof(ParticleAabb));
+
+        nvrhi::rt::GeometryDesc geometry;
+        geometry.setAABBs(boxes);
+        geometry.setFlags(nvrhi::rt::GeometryFlags::None);
+
+        nvrhi::rt::AccelStructDesc desc;
+        desc.bottomLevelGeometries = { geometry };
+        desc.setBuildFlags(DYNAMIC_BLAS_BUILD_FLAGS);
+        desc.setDebugName("RHI volumetric smoke slot " + std::to_string(frameIndex));
+
+        smokeBlas[frameIndex] = device->createAccelStruct(desc);
+        if (smokeBlas[frameIndex] == nullptr)
+        {
+            print("Warning: RHI: failed to create volumetric smoke BLAS");
+            return false;
+        }
+    }
+
+    nvrhi::rt::GeometryAABBs boxes;
+    boxes.setBuffer(smokeAabbBuffer[frameIndex].Get()).setOffset(0)
+         .setCount(puffCount).setStride(sizeof(ParticleAabb));
+
+    nvrhi::rt::GeometryDesc geometry;
+    geometry.setAABBs(boxes);
+    geometry.setFlags(nvrhi::rt::GeometryFlags::None);
+
+    pCommandList->buildBottomLevelAccelStruct(smokeBlas[frameIndex].Get(), &geometry, 1,
+                                              DYNAMIC_BLAS_BUILD_FLAGS);
+    return true;
+}
+
+void RhiAccelStructs::TryAppendVolumetricSmokeInstance(
+    nvrhi::ICommandList *pCommandList,
+    uint32_t frameIndex,
+    bool disableRayTracedGeometry,
+    std::vector<nvrhi::rt::InstanceDesc> &instances)
+{
+    smokeProxyActive[frameIndex] = false;
+    const VolumetricSmokePuff *const pPuffs = pendingSmokePuffs;
+    const uint32_t puffCount = pendingSmokePuffCount;
+    pendingSmokePuffs = nullptr;
+    pendingSmokePuffCount = 0;
+
+    if (disableRayTracedGeometry || pPuffs == nullptr || puffCount == 0 ||
+        instances.size() >= MAX_TLAS_INSTANCES ||
+        !BuildVolumetricSmokeProxies(pCommandList, frameIndex, pPuffs, puffCount))
+    {
+        return;
+    }
+
+    nvrhi::rt::InstanceDesc instance;
+    instance.setBLAS(smokeBlas[frameIndex].Get());
+    instance.setInstanceMask(INSTANCE_MASK_PARTICLE);
+    instance.setInstanceID(SMOKE_TLAS_INSTANCE_ID);
+    instance.setInstanceContributionToHitGroupIndex(0);
+    instance.setFlags(nvrhi::rt::InstanceFlags::None);
+    instances.push_back(instance);
+
+    instanceGeomInfo[instances.size() - 1] = InstanceGeomInfo{};
+    smokeProxyActive[frameIndex] = true;
+}
+
 void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
                                     uint32_t frameIndex,
                                     uint32_t rayCullMaskWorld,
@@ -2564,6 +2691,8 @@ void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
         instanceGeomInfo[instances.size() - 1] = InstanceGeomInfo{};
         particleProxyActive[frameIndex] = true;
     }
+
+    TryAppendVolumetricSmokeInstance(pCommandList, frameIndex, disableRayTracedGeometry, instances);
 
     if (instances.size() > MAX_TLAS_INSTANCES)
     {

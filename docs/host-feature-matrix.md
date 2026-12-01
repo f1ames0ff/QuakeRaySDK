@@ -36,9 +36,14 @@ by the SDK.
 | Raster order | Upload order inside emitted categories | Transparent ordering is host-owned; see [api.md](api.md#rasterized-scene-overlays-particles-decals-and-portals). |
 | Screen effects | `QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN`, post-effect blocks | Host builds UI/HUD geometry; painter order is preserved. |
 | Particles/smoke | `qrUploadParticles`, raster geometry | `r_particles_points`; alpha, ordering and emitter lights are host choices. |
+| GPU physics particles & vector fields | `qrSpawnParticleBurst`, `qrUploadParticleEmitters`, `qrResetGpuParticles`, `qrCreateVectorField`, `qrDestroyVectorField`, `qrSetVectorFieldVolumes` | Persistent GPU simulation with `RayQuery` world collision (`SPARK`, `BILLBOARD`, `RETRO_SQUARE`, `DEBRIS_3D`, `LIQUID`) and up to 16 3D vector field volumes (`.fga` LUT or procedural). |
 | Decals | `qrUploadDecal` | Frame-scoped upload; material owns alpha. |
 | Resolution/upscaler | `QrDrawFrameRenderResolutionParams` | Query availability with `qrIsRenderUpscaleTechniqueAvailable`. |
-| Tone mapping/bloom/post | Corresponding `QrDrawFrame*Params` blocks | All are per-frame pointers or embedded values. |
+| Tone mapping/bloom/post | Corresponding `QrDrawFrame*Params` blocks | All are per-frame pointers or embedded values (`QrPostEffectCRT` / `pCRT` removed in `1.08.0000`). |
+| Lens flare | `QrPostEffectsLensFlareParams` (`pLensFlare`) | Spherical cinema-optics rim arc, coated ghosts, veiling glare (`rt_lens_flare*`). |
+| Distortion & reactive mask | `qrUploadDistortions`, `QrDistortionPrimitive`, `QrPostEffectsDistortionParams` (`pDistortion`) | Per-frame heat haze / shockwave / vortex emitters (`QR_MAX_DISTORTION_PRIMITIVES = 64`) and waves; reactive mask feeds FSR 3.1 and Q2 TAAU (`rt_distortion*`). |
+| Color grading | `QrPostEffectsColorGradingParams` (`pColorGrading`) | Temperature, tint, contrast/pivot, saturation, vibrance, lift/gamma/gain (`rt_color_grading`, `rt_grade_*`). |
+| Motion blur | `QrPostEffectsMotionBlurParams` (`pMotionBlur`) | Per-object and optional camera velocity blur, max radius, first-person weapon toggle (`rt_motionblur*`). |
 | Diagnostics | `qrGetFrameStats`, `qrGetClusterLightStats`, debug flags | Values are measurements; they are not quality/feature switches. |
 
 ## Lifecycle
@@ -48,14 +53,14 @@ qrCreateInstance
   -> qrSetSpatialConvention
   -> persistent materials/cubemaps/static scene
   -> per frame: qrStartFrame
-       dynamic geometry, raster data, lights, particles, decals
+       dynamic geometry, raster data, lights, particles, decals, distortions
        fill QrDrawFrameInfo and pointer blocks
        qrDrawFrame
 ```
 
 Static resources live until replacement or teardown. Dynamic geometry, raster
-data, particles, decals, ordinary lights and frame parameter blocks are
-frame-scoped. Materials, cubemaps and fog volumes are persistent handles.
+data, particles, decals, distortions, ordinary lights and frame parameter blocks
+are frame-scoped. Materials, cubemaps and fog volumes are persistent handles.
 
 ## Contract boundaries
 

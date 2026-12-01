@@ -29,7 +29,7 @@ struct BloomUpsamplePush_BT
     float scatter;
     uint hasSource;
     float normalization;
-    float padding1;
+    float filterRadius;
 };
 
 [[vk::push_constant]] ConstantBuffer<BloomUpsamplePush_BT> push;
@@ -53,8 +53,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     uint coarseHeight;
     bloomCoarse.GetDimensions(coarseWidth, coarseHeight);
     const float2 coarseTexelSize = 1.0 / float2(coarseWidth, coarseHeight);
+    const float filterRadius = push.filterRadius > 0.0 ? push.filterRadius : 1.0;
 
-    float3 result = postEffectsTent9(bloomCoarse, bloomCoarse_Sampler, uv, coarseTexelSize);
+    float3 result = postEffectsTent9(bloomCoarse, bloomCoarse_Sampler, uv, coarseTexelSize * filterRadius);
     if (push.hasSource != 0)
     {
         const float3 source = postEffectsSanitize(bloomSource.SampleLevel(bloomSource_Sampler, uv, 0).rgb);

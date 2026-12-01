@@ -30,10 +30,36 @@
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture3D<float4> lightShaftVolume;
 [[vk::binding(1, DESC_SET_LIGHT_SHAFT_VOLUME)]] SamplerState lightShaftVolumeSampler;
 [[vk::binding(2, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture3D<float4> lightShaftInjection;
+[[vk::binding(3, DESC_SET_LIGHT_SHAFT_VOLUME)]] Texture3D<float4> smokeNoise3D;
+[[vk::binding(4, DESC_SET_LIGHT_SHAFT_VOLUME)]] SamplerState smokeNoiseSampler;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_HISTORY)]] Texture2D<float4> lightShaftHistoryPrev;
 [[vk::binding(1, DESC_SET_LIGHT_SHAFT_HISTORY), vk::image_format("rgba16f")]] RWTexture2D<float4> lightShaftHistory;
 [[vk::binding(2, DESC_SET_LIGHT_SHAFT_HISTORY)]] SamplerState lightShaftHistorySampler;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_PARAMS)]] StructuredBuffer<LightShaftParams_BT> lightShaftParams;
+
+float3 accumVolumeRayDir(float2 uv)
+{
+    const float2 ndc = uv * 2.0 - 1.0;
+    float4 farPoint = mul(globalUniform.volumeViewProjInv, float4(ndc, 1.0, 1.0));
+    farPoint.xyz *= abs(farPoint.w) > 1e-6 ? (1.0 / farPoint.w) : 1.0;
+    return normalize(farPoint.xyz - globalUniform.cameraPosition.xyz);
+}
+
+float4 sampleIntegratedVolume(float2 uv, float zNorm, float sliceCount)
+{
+    const float sliceCoord = saturate(zNorm) * sliceCount;
+    if (sliceCoord < 1.0)
+    {
+        const float4 firstSlice = lightShaftVolume.SampleLevel(
+            lightShaftVolumeSampler,
+            float3(uv, 0.5 / sliceCount), 0.0);
+        return lerp(float4(0.0, 0.0, 0.0, 1.0), firstSlice, saturate(sliceCoord));
+    }
+
+    const float sampleW = saturate((sliceCoord - 0.5) / sliceCount);
+    return lightShaftVolume.SampleLevel(
+        lightShaftVolumeSampler, float3(uv, sampleW), 0.0);
+}
 
 [numthreads(16, 16, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
@@ -47,17 +73,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const uint shaftCount = min(lightShaftParams[0].lightShaftCount, (uint)MAX_LIGHT_SHAFTS);
-    const int2 cbPix = getCheckerboardPix(pixelPos);
-    const float rayDistance = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x;
-
-    if (shaftCount == 0)
+    if (shaftCount == 0u && lightShaftParams[0].volumeActive == 0u)
     {
         lightShaftHistory[pixelPos] = float4(0.0, 0.0, 0.0, 1.0);
         return;
     }
 
+    const int2 cbPix = getCheckerboardPix(pixelPos);
+    const float rayDistance = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x;
     const bool sky = rayDistance <= 0.0 || rayDistance > globalUniform.rayLength;
     float3 uvw = float3((float2(pixelPos) + 0.5) / float2(renderSize), 1.0);
+    float maxDepthDist = globalUniform.volumeCameraFar;
 
     if (!sky)
     {
@@ -75,6 +101,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
         const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
         const float radialDistance = length(surfacePos - globalUniform.cameraPosition.xyz);
+        maxDepthDist = radialDistance;
         const float normalizedDepth = (radialDistance - nearPlane) / (farPlane - nearPlane);
         uvw.z = saturate(sqrt(saturate(normalizedDepth)));
     }
@@ -85,20 +112,62 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                                  (int)lightShaftParams[0].accumVolumeSizeZ);
 
     const float sliceCount = (float)max(volumeSize.z, 1);
-    const float sliceCoord = clampedUvw.z * sliceCount;
-    float4 sample;
-    if (sliceCoord < 1.0)
+    float4 sample = sampleIntegratedVolume(clampedUvw.xy, clampedUvw.z, sliceCount);
+
+    if (lightShaftParams[0].smokePuffCount > 0u &&
+        lightShaftParams[0].accumDebugMode == 0u &&
+        lightShaftParams[0].smokeCurlStrength > 1e-4 &&
+        lightShaftParams[0].smokeDetailScale > 1e-4)
     {
-        const float4 firstSlice = lightShaftVolume.SampleLevel(
-            lightShaftVolumeSampler,
-            float3(clampedUvw.xy, 0.5 / sliceCount), 0.0);
-        sample = lerp(float4(0.0, 0.0, 0.0, 1.0), firstSlice, saturate(sliceCoord));
-    }
-    else
-    {
-        const float sampleW = saturate((sliceCoord - 0.5) / sliceCount);
-        sample = lightShaftVolume.SampleLevel(
-            lightShaftVolumeSampler, float3(clampedUvw.xy, sampleW), 0.0);
+        const float baseExt = saturate(1.0 - sample.a);
+        if (baseExt > 0.004)
+        {
+            const float targetT = lerp(1.0, sample.a, 0.50);
+            float wLo = 0.0;
+            float wHi = clampedUvw.z;
+            [unroll]
+            for (int step = 0; step < 4; step++)
+            {
+                const float wMid = 0.5 * (wLo + wHi);
+                const float midT = sampleIntegratedVolume(clampedUvw.xy, wMid, sliceCount).a;
+                if (midT > targetT)
+                {
+                    wLo = wMid;
+                }
+                else
+                {
+                    wHi = wMid;
+                }
+            }
+            const float wSmoke = 0.5 * (wLo + wHi);
+            const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
+            const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
+            const float smokeDist = nearPlane + (farPlane - nearPlane) * wSmoke * wSmoke;
+            const float wallMargin = sky ? 1.0 : saturate((maxDepthDist - smokeDist) * 2.0);
+            const float3 smokeWorldPos =
+                globalUniform.cameraPosition.xyz + accumVolumeRayDir(clampedUvw.xy) * smokeDist;
+            const float3 windDir = float3(
+                globalUniform.smokeWindX, globalUniform.smokeWindY, globalUniform.smokeWindZ);
+            const float windSpeed = clamp(lightShaftParams[0].smokeWindSpeed, -25.0, 25.0);
+            const float detFreq = clamp(lightShaftParams[0].smokeDetailScale, 0.0, 160.0);
+            const float3 q = smokeWorldPos - windDir * (globalUniform.time * windSpeed);
+            const float4 n0 = smokeNoise3D.SampleLevel(smokeNoiseSampler, q * (detFreq * 0.07), 0.0);
+            const float4 n1 = smokeNoise3D.SampleLevel(
+                smokeNoiseSampler, q * (detFreq * 0.17) + float3(0.31, 0.57, 0.19), 0.0);
+            const float3 curl =
+                float3((n0.b - 0.5) * 2.0, (n0.a - 0.5) * 2.0, (n1.g - 0.5) * 2.0) * 0.65 +
+                float3((n1.a - 0.5) * 2.0, (0.5 - n1.b) * 2.0, (n0.g - 0.5) * 2.0) * 0.35;
+
+            const float edgeMask =
+                saturate(baseExt * 3.0) * (1.0 - 0.50 * saturate((baseExt - 0.55) * 2.2)) *
+                lightShaftParams[0].smokeCurlStrength * wallMargin;
+            const float2 invVolXY = 1.0 / max(float2(volumeSize.xy), float2(1.0, 1.0));
+            const float2 pertUv = saturate(clampedUvw.xy + curl.xy * (0.22 * invVolXY * edgeMask));
+            const float pertZ = clamp(
+                clampedUvw.z + curl.z * (0.18 / sliceCount) * edgeMask,
+                0.0, clampedUvw.z);
+            sample = sampleIntegratedVolume(pertUv, pertZ, sliceCount);
+        }
     }
 
     float3 shaft = sample.rgb;
@@ -116,6 +185,5 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    lightShaftHistory[pixelPos] = float4(
-        shaft * lightShaftParams[0].lightShaftIntensity, transmittance);
+    lightShaftHistory[pixelPos] = float4(shaft, transmittance);
 }

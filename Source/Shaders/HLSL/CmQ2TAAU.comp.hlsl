@@ -68,6 +68,8 @@
 #define DESC_SET_GLOBAL_UNIFORM 1
 #include "ShaderCommonHLSLFunc.hlsli"
 
+[[vk::binding(503, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> taauReactiveMaskTexture;
+
 // The GLSL original declares the workgroup size here; in HLSL it is an attribute of the entry
 // point instead, so the shader itself carries [numthreads(16, 16, 1)].
 
@@ -238,7 +240,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float motion_weight = smoothstep(0.0, 1.0, sqrt(dot(motion, motion)));
             const float sample_weight = get_sample_weight(nearest_render_pos - (float2)int_render_pos, (float)outWidth * (1.0 / (float)renderWidth));
             float pixel_weight = max(motion_weight, sample_weight) * taa_motion_weight_mix;
-            pixel_weight = clamp(pixel_weight, 0, 1);
+            uint reactiveWidth = 1u;
+            uint reactiveHeight = 1u;
+            taauReactiveMaskTexture.GetDimensions(reactiveWidth, reactiveHeight);
+            const int2 reactiveSize = max(int2((int)reactiveWidth, (int)reactiveHeight), (int2)1);
+            const int2 reactiveCoord = clamp(int_render_pos, (int2)0, reactiveSize - 1);
+            const float reactive = saturate(taauReactiveMaskTexture.Load(int3(reactiveCoord, 0)).r);
+            pixel_weight = lerp(clamp(pixel_weight, 0.0, 1.0), 1.0, reactive);
 
             color_output = lerp(color_prev, color_center, pixel_weight);
         }

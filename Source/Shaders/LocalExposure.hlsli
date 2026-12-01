@@ -27,33 +27,76 @@ float localExposureLogLuminance(float3 color)
     return log2(max(dot(max(color, 0.0), float3(0.2126, 0.7152, 0.0722)), 1e-4));
 }
 
+static const float2 kLocalExposureInnerRingDirs[8] = {
+    float2( 1.0,        0.0       ),
+    float2( 0.70710678, 0.70710678),
+    float2( 0.0,        1.0       ),
+    float2(-0.70710678, 0.70710678),
+    float2(-1.0,        0.0       ),
+    float2(-0.70710678,-0.70710678),
+    float2( 0.0,       -1.0       ),
+    float2( 0.70710678,-0.70710678)
+};
+
+static const float2 kLocalExposureOuterRingDirs[8] = {
+    float2( 0.92387953, 0.38268343),
+    float2( 0.38268343, 0.92387953),
+    float2(-0.38268343, 0.92387953),
+    float2(-0.92387953, 0.38268343),
+    float2(-0.92387953,-0.38268343),
+    float2(-0.38268343,-0.92387953),
+    float2( 0.38268343,-0.92387953),
+    float2( 0.92387953,-0.38268343)
+};
+
+void localExposureAccumulateTap(Texture2D<float4> source, SamplerState sourceSampler,
+                                float2 uv, float2 inverseSize, float2 offsetPx,
+                                float normalizedRadius, float centerLogLuminance,
+                                inout float sum, inout float totalWeight)
+{
+    const float2 halfTexel = min(0.5 * inverseSize, (float2)0.5);
+    const float2 sampleUv = clamp(uv + offsetPx * inverseSize, halfTexel, (float2)1.0 - halfTexel);
+    const float value = localExposureLogLuminance(source.SampleLevel(sourceSampler, sampleUv, 0.0).rgb);
+    const float difference = value - centerLogLuminance;
+    const float spatialSigma = 0.5;
+    const float rangeSigma = 1.25;
+    const float spatial = exp(-0.5 * (normalizedRadius * normalizedRadius) / (spatialSigma * spatialSigma));
+    const float range = exp(-0.5 * (difference * difference) / (rangeSigma * rangeSigma));
+    const float weight = spatial * range;
+    sum += value * weight;
+    totalWeight += weight;
+}
+
 float localExposureCorrection(Texture2D<float4> source, SamplerState sourceSampler,
                               float2 uv, float2 inverseSize, float adaptedLuminance)
 {
-    const float center = localExposureLogLuminance(source.SampleLevel(sourceSampler, uv, 0.0).rgb);
-    const float radius = max(1.0, 0.012 / inverseSize.y);
-    float sum = 0.0;
-    float totalWeight = 0.0;
+    const float2 halfTexel = min(0.5 * inverseSize, (float2)0.5);
+    const float2 centerUv = clamp(uv, halfTexel, (float2)1.0 - halfTexel);
+    const float center = localExposureLogLuminance(source.SampleLevel(sourceSampler, centerUv, 0.0).rgb);
+    const float radiusPx = clamp(0.016 / max(inverseSize.y, 1e-6), 2.5, 128.0);
+    const float innerScale = 0.38;
+    float sum = center;
+    float totalWeight = 1.0;
 
     [unroll]
-    for (int y = -1; y <= 1; y++)
+    for (int i = 0; i < 8; i++)
     {
-        [unroll]
-        for (int x = -1; x <= 1; x++)
-        {
-            const float2 offset = float2(x, y) * inverseSize * radius;
-            const float value = localExposureLogLuminance(source.SampleLevel(sourceSampler, uv + offset, 0.0).rgb);
-            const float difference = value - center;
-            const float spatial = exp(-0.5 * float(x * x + y * y));
-            const float range = exp(-0.5 * difference * difference / (1.5 * 1.5));
-            const float weight = spatial * range;
-            sum += value * weight;
-            totalWeight += weight;
-        }
+        localExposureAccumulateTap(source, sourceSampler, uv, inverseSize,
+                                   kLocalExposureInnerRingDirs[i] * (radiusPx * innerScale),
+                                   innerScale, center, sum, totalWeight);
+    }
+
+    [unroll]
+    for (int j = 0; j < 8; j++)
+    {
+        localExposureAccumulateTap(source, sourceSampler, uv, inverseSize,
+                                   kLocalExposureOuterRingDirs[j] * radiusPx,
+                                   1.0, center, sum, totalWeight);
     }
 
     const float localLuminance = sum / max(totalWeight, 1e-4);
-    const float target = log2(max(adaptedLuminance, 1e-4));
+    const float safeAdapted = isfinite(adaptedLuminance) ? max(adaptedLuminance, 1e-4) : 1e-4;
+    const float target = log2(safeAdapted);
     return clamp(target - localLuminance, -1.0, 1.0);
 }
 

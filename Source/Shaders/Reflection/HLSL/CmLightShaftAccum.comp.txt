@@ -168,6 +168,14 @@
 [15] offset 9380 uint32
 [16] offset 9384 uint32
 [17] offset 9388 uint32
+[18] offset 9392 uint32
+[19] offset 9396 uint32
+[20] offset 9400 float32
+[21] offset 9404 float32
+[22] offset 9408 float32
+[23] offset 9412 uint32
+[24] offset 9416 uint32
+[25] offset 9420 uint32
 === builtin GlobalInvocationId
 v3(int32)
 === capability Shader
@@ -181,6 +189,14 @@ UniformConstant
 === descriptor set 0 binding 1
 sampler
 === descriptor set 0 binding 1: storage class
+UniformConstant
+=== descriptor set 0 binding 3
+image:3D:0:0:0:1:Unknown
+=== descriptor set 0 binding 3: storage class
+UniformConstant
+=== descriptor set 0 binding 4
+sampler
+=== descriptor set 0 binding 4: storage class
 UniformConstant
 === descriptor set 1 binding 1
 image:2D:0:0:0:2:Rgba16f

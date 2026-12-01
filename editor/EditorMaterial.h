@@ -38,6 +38,13 @@ enum class EditorMaterialType
     Water,
 };
 
+enum class EditorWaterMode : uint8_t
+{
+    Auto = 0,
+    Volume = 1,
+    Waterfall = 2,
+};
+
 // One colour-emissive block, the game's rt_emissive_t: a colour and the tone controls that work
 // for it alone. A block whose own keys are absent inherits the material-level ones, so what the
 // editor holds is always resolved.
@@ -159,10 +166,9 @@ inline constexpr size_t kEditorSssBlockMax = 10;
 // The subset of the game's rt_material_t the editor expresses. The keys whose only consumer is
 // a packed material texture -- the extra images, bump_scale, transparency, luma_blend -- are
 // baked into the albedo / normal / roughness-metallic-emission set by EditorMaterialBakes, the
-// way the game's texture manager synthesizes a material texture at load. force_rasterize has no
-// slot in the SDK upload at all: its consumers are alias models and sprites, not the surfaces
-// this editor uploads, so it is carried as data and changes nothing; the light_* group is
-// carried the same way, because that is what "Regenerate from map" writes.
+// way the game's texture manager synthesizes a material texture at load. force_rasterize routes
+// alias model geometry through the rasterized overlay path in EditorSceneRuntime instead of
+// ray-tracing it (matching the game's model/sprite behavior); the light_* group feeds DTAL.
 struct EditorMaterialParams
 {
     // The game's texture_base: the image the surface shows instead of its own. An embedder that
@@ -231,9 +237,9 @@ struct EditorMaterialParams
     // Model
     bool exactNormals = false;
 
-    // Model, force_rasterize: the game lets a model or sprite material skip its rasterized
-    // emitter. Those are paths this editor does not upload, and QrGeometryUploadInfo has no such
-    // flag, so the value is carried through the session and reaches nothing.
+    // Model, force_rasterize: routes alias/sprite model geometry through the rasterized overlay
+    // path in EditorSceneRuntime rather than the ray-traced static BLAS so attached lights do
+    // not cast self-shadows from it.
     bool forceRasterize = false;
 
     // Luma. defaultEmission is clamped to [0, 1] by the renderer. The game's material default is
@@ -286,6 +292,10 @@ struct EditorMaterialParams
     float lightShaftsPower = 1.0f;
     float lightShaftsDistance = 0.0f;
     float lightShaftsFalloff = 1.0f;
+    bool heatHaze = false;
+    float heatHazeStrength = 1.0f;
+    float heatHazeRadius = 0.0f;
+    float heatHazeHeight = 1.5f;
     bool enabled = true;
     // Bitmask of disabled overlay shader stages (bit i = 1 disables stage i).
     uint32_t disabledStagesMask = 0;
@@ -302,8 +312,32 @@ struct EditorMaterialParams
     float sssThreshold = 0.02f;
     float sssFeather = 0.0f;
 
+    // Per-material water optics, animated texture blending, and shore/edge foam.
+    EditorWaterMode waterMode = EditorWaterMode::Auto;
+    bool hasWaterColor = false;
+    float waterColor[3] = { 171.0f / 255.0f, 193.0f / 255.0f, 210.0f / 255.0f };
+    float waterTransparency = 1.0f;
+    float waterIor = 0.0f;
+    float waterThickness = 0.15f;
+    float waterReflection = 1.0f;
+    float waterWaveSpeed = 1.0f;
+    float waterWaveStrength = 1.0f;
+    float waterWaveScale = 1.0f;
+    float waterFlowStretch = 3.0f;
+    float waterTextureBlend = -1.0f;
+    bool hasWaterScroll = false;
+    float waterScrollU = 0.0f;
+    float waterScrollV = 0.0f;
+    float waterFoamIntensity = 0.0f;
+    float waterFoamWidth = 0.45f;
+    float waterFoamScale = 1.0f;
+    float waterFoamColor[3] = { 0.92f, 0.96f, 1.0f };
+    bool waterKeepOverlays = false;
+
     bool operator==(const EditorMaterialParams &) const = default;
 };
+
+struct EditorTexture;
 
 // Default roughness matching the game's rt_brush_rough ("1.0") when a material has no override.
 inline constexpr float kEditorDefaultRoughness = 0.8f;
@@ -328,6 +362,12 @@ std::vector<uint8_t> BuildEditorSssMask(const EditorMaterialParams &params,
 void ApplyEditorMaterial(const EditorMaterialParams &material,
                          QrGeometryPassThroughType derivedPassThrough,
                          QrGeometryUploadInfo &upload);
+
+void ResolveEditorWaterShaderScroll(const EditorTexture *texture, float &outScrollU,
+                                    float &outScrollV);
+
+void ApplyEditorWaterTextureDefaults(const EditorMaterialParams &material,
+                                     const EditorTexture *texture, QrGeometryUploadInfo &upload);
 
 // One material per texture name, the way the game keys rt_material_t: two surfaces that share
 // a texture share a material, so editing it changes every face that uses it.
@@ -464,8 +504,6 @@ private:
         bool mirror = false;
         bool neutralMirrorAlbedo = false;
         bool enabled = true;
-        bool uniformLightGlow = false;
-        float lightColor[3] = { 1.0f, 1.0f, 1.0f };
         bool sssEnabled = false;
         // The colour blocks, serialized: two materials that differ in any block's colour,
         // threshold, feather, factor, blend or polygon are different bakes.

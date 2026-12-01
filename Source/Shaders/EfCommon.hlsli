@@ -25,7 +25,14 @@
 int2 effect_getFramebufSize()
 {
     uint w, h;
-    framebufUpscaledPing.GetDimensions(w, h);
+    if (EFFECT_SOURCE_IS_PING)
+    {
+        framebufUpscaledPong.GetDimensions(w, h);
+    }
+    else
+    {
+        framebufUpscaledPing.GetDimensions(w, h);
+    }
     return int2(w, h);
 }
 
@@ -109,6 +116,32 @@ float3 effect_loadFromSource_Centered(float2 centered)
 }
 
 
+[[vk::binding(504, DESC_SET_FRAMEBUFFERS)]] SamplerState effectLinearSampler;
+
+float3 effect_sampleFromSourceBilinear(float2 uv)
+{
+    const float2 halfTexel = 0.5 * effect_getInverseFramebufSize();
+    const float2 clampedUv = all(isfinite(uv))
+        ? clamp(uv, halfTexel, 1.0 - halfTexel)
+        : float2(0.5, 0.5);
+
+    if (EFFECT_SOURCE_IS_PING)
+    {
+        return framebufUpscaledPing_Sampled.SampleLevel(effectLinearSampler, clampedUv, 0.0).rgb;
+    }
+    else
+    {
+        return framebufUpscaledPong_Sampled.SampleLevel(effectLinearSampler, clampedUv, 0.0).rgb;
+    }
+}
+
+
+float3 effect_sampleFromSourceBilinear_Centered(float2 centered)
+{
+    return effect_sampleFromSourceBilinear(centered * 0.5 + 0.5);
+}
+
+
 #ifdef DESC_SET_RANDOM
 #include "Random.hlsli"
 float effect_getRandomSample(int2 pix, uint frameIndex)
@@ -116,34 +149,3 @@ float effect_getRandomSample(int2 pix, uint frameIndex)
     return rnd16(getRandomSeed(pix, frameIndex), RANDOM_SALT_POSTEFFECT);
 }
 #endif
-
-#define I_LIMIT 0.6
-#define Q_LIMIT 0.55
-float3 encodeYiqForStorage(float3 yiq)
-{
-    float i = clamp(yiq.y, -I_LIMIT, I_LIMIT);
-    float q = clamp(yiq.z, -Q_LIMIT, Q_LIMIT);
-
-    i += I_LIMIT;
-    q += Q_LIMIT;
-
-    i /= I_LIMIT * 2;
-    q /= Q_LIMIT * 2;
-
-    return float3(yiq.x, i, q);
-}
-float3 decodeYiqFromStorage(float3 yiqFromStorage)
-{
-    float i = clamp(yiqFromStorage.y, 0.0, 1.0);
-    float q = clamp(yiqFromStorage.z, 0.0, 1.0);
-
-    i *= I_LIMIT * 2;
-    q *= Q_LIMIT * 2;
-
-    i -= I_LIMIT;
-    q -= Q_LIMIT;
-
-    return float3(yiqFromStorage.x, i, q);
-}
-#undef I_LIMIT
-#undef Q_LIMIT

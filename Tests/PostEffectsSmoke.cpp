@@ -16,6 +16,7 @@
 //
 
 #include "VulkanTestContext.h"
+#include "Matrix.h"
 #include "RHI/RhiPipeline.h"
 #include "RHI/RhiExposureHistory.h"
 #include "Generated/ShaderCommonC.h"
@@ -25,6 +26,7 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <numeric>
@@ -295,6 +297,12 @@ private:
     uint32_t serial = 0;
 };
 
+constexpr uint32_t kPostFinishFlagCas = 1u << 0;
+constexpr uint32_t kPostFinishFlagGrading = 1u << 1;
+constexpr uint32_t kPostFinishFlagVignette = 1u << 2;
+constexpr uint32_t kPostFinishFlagFeedback = 1u << 3;
+constexpr uint32_t kPostFinishFlagGrain = 1u << 4;
+
 std::vector<float> Image(uint32_t width, uint32_t height, float value)
 {
     auto pixels = std::vector<float>(size_t(width) * height * 4, value);
@@ -302,55 +310,247 @@ std::vector<float> Image(uint32_t width, uint32_t height, float value)
     return pixels;
 }
 
+void FillRect(std::vector<float> &pixels, uint32_t stride,
+              uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1, float value)
+{
+    for (uint32_t y = y0; y < y1; y++)
+        for (uint32_t x = x0; x < x1; x++)
+            for (size_t c = 0; c < 3; c++)
+                pixels[(size_t(y) * stride + x) * 4 + c] = value;
+}
+
+void FillColoredRect(std::vector<float> &image,
+                     uint32_t width,
+                     uint32_t x0,
+                     uint32_t x1,
+                     uint32_t y0,
+                     uint32_t y1,
+                     const std::array<float, 3> &rgb)
+{
+    for (uint32_t y = y0; y < y1; ++y)
+        for (uint32_t x = x0; x < x1; ++x)
+        {
+            const size_t idx = (size_t(y) * width + x) * 4u;
+            image[idx + 0u] = rgb[0];
+            image[idx + 1u] = rgb[1];
+            image[idx + 2u] = rgb[2];
+        }
+}
+
+nvrhi::TextureHandle CreateTexture2D(nvrhi::IDevice *device, uint32_t width, uint32_t height,
+                                     nvrhi::Format format, bool isUav)
+{
+    nvrhi::TextureDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.format = format;
+    desc.isUAV = isUav;
+    desc.initialState = isUav ? nvrhi::ResourceStates::UnorderedAccess
+                              : nvrhi::ResourceStates::ShaderResource;
+    desc.keepInitialState = true;
+    auto texture = device->createTexture(desc);
+    Require(texture != nullptr, "create 2D test texture");
+    return texture;
+}
+
+uint16_t FloatToHalf(float value)
+{
+    const uint32_t bits = std::bit_cast<uint32_t>(value);
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const uint32_t absBits = bits & 0x7fffffffu;
+    if (absBits >= 0x47800000u)
+    {
+        return static_cast<uint16_t>(sign | (absBits > 0x7f800000u ? 0x7e00u : 0x7c00u));
+    }
+    if (absBits < 0x38800000u)
+    {
+        return static_cast<uint16_t>(sign);
+    }
+    const uint32_t exp = ((absBits >> 23) - 112u) << 10;
+    const uint32_t mant = (absBits & 0x7fffffu) >> 13;
+    return static_cast<uint16_t>(sign | exp | mant);
+}
+
+std::vector<uint16_t> PackRGBA16F(const std::vector<float> &rgba)
+{
+    std::vector<uint16_t> packed(rgba.size());
+    for (size_t i = 0; i < rgba.size(); i++)
+    {
+        packed[i] = FloatToHalf(rgba[i]);
+    }
+    return packed;
+}
+
+struct PostFinishTestParams
+{
+    std::array<float, 4> casAndVignette{0.0f, 0.0f, 0.45f, 1.0f};
+    std::array<float, 4> vignetteAndGrain{0.35f, 0.0f, 1.0f, 0.0f};
+    std::array<float, 4> feedback0{0.0f, 0.0f, 0.14f, 0.0f};
+    std::array<float, 4> pickupColor{1.0f, 0.831373f, 0.482353f, 0.0f};
+    std::array<float, 4> gradeBasic{0.0f, 0.0f, 1.0f, 0.18f};
+    std::array<float, 4> gradeSat{1.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> gradeLift{0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 4> gradeGamma{1.0f, 1.0f, 1.0f, 0.0f};
+    std::array<float, 4> gradeGain{1.0f, 1.0f, 1.0f, 0.0f};
+};
+static_assert(sizeof(PostFinishTestParams) == 144);
+
+class PostFinishProbe
+{
+public:
+    PostFinishProbe(nvrhi::IDevice *dev, const std::string &shaders) : device(dev)
+    {
+        imagesLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING)),
+            nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG))});
+        uniformLayout = Layout(device, {nvrhi::BindingLayoutItem::ConstantBuffer(0)});
+        paramsLayout = Layout(device, {nvrhi::BindingLayoutItem::ConstantBuffer(0)});
+        pipeline = Pipeline(device, shaders + "/CmPostFinish.comp.spv", {imagesLayout, uniformLayout, paramsLayout});
+
+        nvrhi::BufferDesc uniformDesc;
+        uniformDesc.byteSize = sizeof(ShGlobalUniform);
+        uniformDesc.isConstantBuffer = true;
+        uniformDesc.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        uniformDesc.keepInitialState = true;
+        uniform = device->createBuffer(uniformDesc);
+        uniformSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
+            nvrhi::BindingSetItem::ConstantBuffer(0, uniform)), uniformLayout);
+
+        nvrhi::BufferDesc paramsDesc;
+        paramsDesc.byteSize = sizeof(PostFinishTestParams);
+        paramsDesc.isConstantBuffer = true;
+        paramsDesc.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        paramsDesc.keepInitialState = true;
+        paramsBuffer = device->createBuffer(paramsDesc);
+        paramsSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
+            nvrhi::BindingSetItem::ConstantBuffer(0, paramsBuffer)), paramsLayout);
+
+        Require(uniform != nullptr && uniformSet != nullptr && paramsBuffer != nullptr && paramsSet != nullptr,
+            "create post finish probe resources");
+    }
+
+    std::vector<float> Run(uint32_t width, uint32_t height, float fill,
+        const PostFinishTestParams &params, uint32_t frameId = 1u)
+    {
+        return RunImpl(width, height, fill, nullptr, params, frameId);
+    }
+
+    std::vector<float> RunPixels(uint32_t width, uint32_t height, const std::vector<float> &rgba,
+        const PostFinishTestParams &params, uint32_t frameId = 1u)
+    {
+        return RunImpl(width, height, 0.0f, &rgba, params, frameId);
+    }
+
+private:
+    std::vector<float> RunImpl(uint32_t width, uint32_t height, float fill, const std::vector<float> *rgba,
+        const PostFinishTestParams &params, uint32_t frameId)
+    {
+        auto ping = CreateTexture2D(device, width, height, nvrhi::Format::RGBA16_FLOAT, true);
+        auto pong = CreateTexture2D(device, width, height, nvrhi::Format::RGBA16_FLOAT, true);
+        auto imageSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING), ping))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG), pong)),
+            imagesLayout);
+        Require(imageSet != nullptr, "create post finish image set");
+
+        auto cmd = device->createCommandList();
+        cmd->open();
+        if (rgba != nullptr)
+        {
+            const auto packed = PackRGBA16F(*rgba);
+            cmd->writeTexture(pong, 0, 0, packed.data(), size_t(width) * 4u * sizeof(uint16_t));
+        }
+        else
+        {
+            cmd->clearTextureFloat(pong, nvrhi::AllSubresources, nvrhi::Color(fill));
+        }
+        ShGlobalUniform frame{};
+        frame.renderWidth = width;
+        frame.renderHeight = height;
+        frame.time = 0.25f;
+        frame.frameId = frameId;
+        cmd->writeBuffer(uniform, &frame, sizeof(frame));
+        cmd->writeBuffer(paramsBuffer, &params, sizeof(params));
+        nvrhi::ComputeState state;
+        state.pipeline = pipeline;
+        state.addBindingSet(imageSet).addBindingSet(uniformSet).addBindingSet(paramsSet);
+        cmd->setComputeState(state);
+        cmd->dispatch((width + 15) / 16, (height + 15) / 16);
+        cmd->close();
+        device->executeCommandList(cmd);
+
+        auto values = ReadTextureRGBA(device, ping);
+        for (float v : values) Require(std::isfinite(v) && v >= 0.0f, "finite post finish output");
+        return values;
+    }
+
+    nvrhi::IDevice *device;
+    nvrhi::BindingLayoutHandle imagesLayout, uniformLayout, paramsLayout;
+    nvrhi::ComputePipelineHandle pipeline;
+    nvrhi::BufferHandle uniform, paramsBuffer;
+    nvrhi::BindingSetHandle uniformSet, paramsSet;
+};
+
 void CheckVignette(nvrhi::IDevice *device, const std::string &shaders)
 {
-    auto images = Layout(device, {nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING)),
-        nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG))});
-    auto emptyLayout = Layout(device, {});
-    auto empty = device->createBindingSet(nvrhi::BindingSetDesc(), emptyLayout);
-    auto pushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 28)});
-    auto pipeline = Pipeline(device, shaders + "/EfVignette.comp.spv", {images, emptyLayout, pushLayout});
+    PostFinishProbe probe(device, shaders);
     for (const auto size : {std::array<uint32_t, 2>{65, 37}, {37, 65}, {1, 1}})
     {
-        nvrhi::TextureDesc desc;
-        desc.width = size[0];
-        desc.height = size[1];
-        desc.format = nvrhi::Format::RGBA16_FLOAT;
-        desc.isUAV = true;
-        desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-        desc.keepInitialState = true;
-        auto ping = device->createTexture(desc);
-        auto pong = device->createTexture(desc);
-        auto set = device->createBindingSet(nvrhi::BindingSetDesc()
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING), ping))
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG), pong)), images);
-        Require(set != nullptr, "create vignette set");
         for (float intensity : {0.0f, 0.5f})
         {
-            const std::array<uint32_t, 7> push = {0, 0, 0, std::bit_cast<uint32_t>(intensity),
-                std::bit_cast<uint32_t>(0.45f), std::bit_cast<uint32_t>(1.0f), std::bit_cast<uint32_t>(0.35f)};
-            auto cmd = device->createCommandList();
-            cmd->open();
-            cmd->clearTextureFloat(pong, nvrhi::AllSubresources, nvrhi::Color(0.5f));
-            nvrhi::ComputeState state;
-            state.pipeline = pipeline;
-            state.addBindingSet(set).addBindingSet(empty);
-            cmd->setComputeState(state);
-            cmd->setPushConstants(push.data(), sizeof(push));
-            cmd->dispatch((size[0] + 15) / 16, (size[1] + 15) / 16);
-            cmd->close();
-            device->executeCommandList(cmd);
-            auto values = ReadTexture(device, ping);
-            for (float v : values) Require(std::isfinite(v) && v > 0.0f && v <= 0.5f, "bounded vignette");
-            Require(std::abs(values[(size_t(size[1] / 2) * size[0]) + size[0] / 2] - 0.5f) < 0.01f,
-                "vignette preserves center");
+            PostFinishTestParams params{};
+            params.casAndVignette = {0.0f, intensity, 0.45f, 1.0f};
+            params.vignetteAndGrain = {0.35f, 0.0f, 1.0f, 0.0f};
+            params.feedback0 = {0.0f, 0.0f, 0.14f, float(kPostFinishFlagVignette)};
+            auto values = probe.Run(size[0], size[1], 0.5f, params);
+            for (size_t i = 0; i < values.size(); i += 4)
+                for (size_t c = 0; c < 3; c++)
+                    Require(values[i + c] > 0.0f && values[i + c] <= 0.5f, "bounded vignette");
+            const size_t center = (size_t(size[1] / 2) * size[0] + size[0] / 2) * 4;
+            Require(std::abs(values[center] - 0.5f) < 0.01f, "vignette preserves center");
             if (intensity == 0.0f)
-                for (float v : values) Require(std::abs(v - 0.5f) < 0.01f, "vignette zero is identity");
+                for (size_t i = 0; i < values.size(); i += 4)
+                    Require(std::abs(values[i] - 0.5f) < 0.01f, "vignette zero is identity");
             else if (size[0] > 1)
-                Require(values.front() < 0.35f && std::abs(values.front() - values.back()) < 0.01f,
+            {
+                const size_t last = (size_t(size[0]) * size[1] - 1) * 4;
+                Require(values[0] < 0.35f && std::abs(values[0] - values[last]) < 0.01f,
                     "vignette dims symmetric corners");
+            }
         }
     }
+}
+
+template <typename RunFn, typename MatchFn>
+void CheckNonAdditiveOpticalMode(const RunFn &run, const MatchFn &matches,
+                                 uint32_t mode, float strength, const std::string &label)
+{
+    const nvrhi::Color base(0.3f, 0.2f, 0.1f, 1.0f);
+    const nvrhi::Color halo(2.0f, 0.5f, 0.25f, 1.0f);
+    const nvrhi::Color extreme(20.0f, 5.0f, 2.5f, 1.0f);
+    const nvrhi::Color bright(0.9f, 0.85f, 0.8f, 1.0f);
+    const nvrhi::Color darkGray(0.1f, 0.1f, 0.1f, 1.0f);
+    const nvrhi::Color brightGray(0.8f, 0.8f, 0.8f, 1.0f);
+    const nvrhi::Color nanColor(std::numeric_limits<float>::quiet_NaN(), 1.0f, 0.0f, 1.0f);
+
+    matches(run(mode, base, halo, 0.0f), {0.3f, 0.2f, 0.1f}, label + " disabled leaves scene unchanged");
+    matches(run(mode, base, nvrhi::Color(0.0f), strength), {0.3f, 0.2f, 0.1f}, label + " zero layer is identity");
+    matches(run(mode, base, nanColor, strength), {0.3f, 0.2f, 0.1f}, label + " NaN layer leaves scene unchanged");
+
+    const auto extremeOut = run(mode, bright, extreme, strength);
+    Require(extremeOut[0] > bright.r && extremeOut[1] > bright.g && extremeOut[2] > bright.b &&
+        extremeOut[0] <= 1.0f && extremeOut[1] <= 1.0f && extremeOut[2] <= 1.0f,
+        label + " lifts highlights while staying bounded");
+
+    const auto darkOut = run(mode, darkGray, halo, strength);
+    const auto brightOut = run(mode, brightGray, halo, strength);
+    Require((brightOut[0] - brightGray.r) < (darkOut[0] - darkGray.r) * 0.35f,
+        label + " screen attenuates lift over bright base");
+
+    const auto blackHue = run(mode, nvrhi::Color(0.0f), nvrhi::Color(4.0f, 1.0f, 0.5f, 1.0f), strength);
+    Require(blackHue[0] > 0.0f && blackHue[1] > 0.0f && blackHue[2] > 0.0f &&
+        std::abs(blackHue[0] / blackHue[1] - 4.0f) < 0.02f &&
+        std::abs(blackHue[1] / blackHue[2] - 2.0f) < 0.02f,
+        label + " preserves optical source hue on black");
 }
 
 void CheckColorCompositing(nvrhi::IDevice *device, const std::string &probes)
@@ -427,12 +627,8 @@ void CheckColorCompositing(nvrhi::IDevice *device, const std::string &probes)
         {0.0f, 0.0f, 0.0f}, "invalid radiance input is black");
     const nvrhi::Color base(0.3f, 0.2f, 0.1f, 1.0f);
     const nvrhi::Color halo(2.0f, 0.5f, 0.25f, 1.0f);
-    matches(run(3, base, halo, 0.2f), {0.7f, 0.3f, 0.15f}, "bloom adds HDR energy without alpha");
-    matches(run(3, base, halo), {0.3f, 0.2f, 0.1f}, "disabled bloom leaves scene unchanged");
-    matches(run(3, base, base, 0.2f, false),
-        {0.3f, 0.2f, 0.1f}, "thresholdless bloom conserves uniform scene energy");
-    matches(run(3, base, nvrhi::Color(0.0f), 0.2f, false),
-        {0.24f, 0.16f, 0.08f}, "thresholdless bloom redistributes rather than adds scene energy");
+    CheckNonAdditiveOpticalMode(run, matches, 3u, 0.2f, "bloom");
+    CheckNonAdditiveOpticalMode(run, matches, 6u, 1.0f, "lens flare");
     matches(run(5, base, nvrhi::Color(1.0f, 0.15f, 0.1f, 1.0f), 0.5f),
         {0.3f, 0.115f, 0.055f}, "tint filters scene instead of adding a pale layer");
     matches(run(5, nvrhi::Color(0.0f), halo, 1.0f),
@@ -441,144 +637,177 @@ void CheckColorCompositing(nvrhi::IDevice *device, const std::string &probes)
         {0.3f, 0.2f, 0.1f}, "neutral filter is identity");
 }
 
-void CheckGameplayColor(nvrhi::IDevice *device, const std::string &shaders)
+class BilinearEffectProbe
 {
-    auto images = Layout(device, {nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING)),
-        nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG))});
-    auto uniforms = Layout(device, {nvrhi::BindingLayoutItem::ConstantBuffer(0)});
-    auto feedbackPush = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 44)});
-    auto tintPush = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 28)});
-    auto feedback = Pipeline(device, shaders + "/EfGameplayFeedback.comp.spv", {images, uniforms, feedbackPush});
-    auto tint = Pipeline(device, shaders + "/EfColorTint.comp.spv", {images, uniforms, tintPush});
-    const uint32_t width = 33;
-    const uint32_t height = 17;
-    nvrhi::TextureDesc desc;
-    desc.width = width;
-    desc.height = height;
-    desc.format = nvrhi::Format::RGBA16_FLOAT;
-    desc.isUAV = true;
-    desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-    desc.keepInitialState = true;
-    auto ping = device->createTexture(desc);
-    auto pong = device->createTexture(desc);
-    auto imageSet = device->createBindingSet(nvrhi::BindingSetDesc()
-        .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING), ping))
-        .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG), pong)), images);
-    nvrhi::BufferDesc buffer;
-    buffer.byteSize = sizeof(ShGlobalUniform);
-    buffer.isConstantBuffer = true;
-    buffer.initialState = nvrhi::ResourceStates::ConstantBuffer;
-    buffer.keepInitialState = true;
-    auto uniform = device->createBuffer(buffer);
-    auto uniformSet = device->createBindingSet(nvrhi::BindingSetDesc()
-        .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, uniform)), uniforms);
-    Require(ping != nullptr && pong != nullptr && imageSet != nullptr && uniform != nullptr && uniformSet != nullptr,
-        "create gameplay color targets");
-    const auto run = [&](bool legacyTint, float base, float damage, float pickup) {
+public:
+    static constexpr uint32_t kLinearSamplerSlot = 504u - ShFramebuffers_Count * 2u;
+
+    explicit BilinearEffectProbe(nvrhi::IDevice *dev) : device(dev)
+    {
+        nvrhi::BindingLayoutDesc bilinearDesc;
+        bilinearDesc.visibility = nvrhi::ShaderType::Compute;
+        bilinearDesc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+            .setShaderResourceOffset(0)
+            .setUnorderedAccessViewOffset(0)
+            .setConstantBufferOffset(0)
+            .setSamplerOffset(ShFramebuffers_Count * 2u));
+        bilinearDesc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING)));
+        bilinearDesc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG)));
+        bilinearDesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_UPSCALED_PING)));
+        bilinearDesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_UPSCALED_PONG)));
+        bilinearDesc.addItem(nvrhi::BindingLayoutItem::Sampler(kLinearSamplerSlot));
+        imagesLayout = device->createBindingLayout(bilinearDesc);
+        Require(imagesLayout != nullptr, "create bilinear effect layout");
+        uniformLayout = Layout(device, {nvrhi::BindingLayoutItem::ConstantBuffer(0)});
+        linearSampler = device->createSampler(nvrhi::SamplerDesc()
+            .setMinFilter(true).setMagFilter(true).setMipFilter(false)
+            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+        dummyUav = CreateTexture2D(device, 1, 1, nvrhi::Format::RGBA16_FLOAT, true);
+        dummySrv = CreateTexture2D(device, 1, 1, nvrhi::Format::RGBA16_FLOAT, false);
+
+        nvrhi::BufferDesc uniformDesc;
+        uniformDesc.byteSize = sizeof(ShGlobalUniform);
+        uniformDesc.isConstantBuffer = true;
+        uniformDesc.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        uniformDesc.keepInitialState = true;
+        uniform = device->createBuffer(uniformDesc);
+        uniformSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
+            nvrhi::BindingSetItem::ConstantBuffer(0, uniform)), uniformLayout);
+        Require(linearSampler != nullptr && uniform != nullptr && uniformSet != nullptr,
+            "create bilinear effect probe resources");
+
+        const uint64_t zeroPixel = 0u;
         auto cmd = device->createCommandList();
         cmd->open();
-        cmd->clearTextureFloat(pong, nvrhi::AllSubresources, nvrhi::Color(base));
-        ShGlobalUniform frame{};
-        frame.time = 0.25f;
-        cmd->writeBuffer(uniform, &frame, sizeof(frame));
-        nvrhi::ComputeState state;
-        state.pipeline = legacyTint ? tint : feedback;
-        state.addBindingSet(imageSet).addBindingSet(uniformSet);
-        cmd->setComputeState(state);
-        const uint32_t push[11] = {0, 0, 0, std::bit_cast<uint32_t>(damage), 0,
-            std::bit_cast<uint32_t>(pickup), std::bit_cast<uint32_t>(0.14f), 0,
-            std::bit_cast<uint32_t>(1.0f), std::bit_cast<uint32_t>(0.831373f), std::bit_cast<uint32_t>(0.482353f)};
-        const uint32_t legacyPush[7] = {0, 0, 0, std::bit_cast<uint32_t>(damage),
-            std::bit_cast<uint32_t>(1.0f), std::bit_cast<uint32_t>(0.15f), std::bit_cast<uint32_t>(0.1f)};
-        cmd->setPushConstants(legacyTint ? legacyPush : push, legacyTint ? sizeof(legacyPush) : sizeof(push));
-        cmd->dispatch((width + 15) / 16, (height + 15) / 16);
+        cmd->writeTexture(dummyUav, 0, 0, &zeroPixel, sizeof(zeroPixel));
+        cmd->writeTexture(dummySrv, 0, 0, &zeroPixel, sizeof(zeroPixel));
         cmd->close();
         device->executeCommandList(cmd);
-        auto values = ReadTextureRGBA(device, ping);
-        for (size_t i = 0; i < values.size(); i++)
-            Require(std::isfinite(values[i]) && values[i] >= 0.0f && values[i] <= 1.0f, "bounded gameplay color");
-        return values;
-    };
-    const auto at = [&](const std::vector<float> &values, uint32_t x, uint32_t y, uint32_t channel) {
-        return values[(size_t(y) * width + x) * 4 + channel];
-    };
-    auto values = run(false, 0.5f, 0.0f, 0.0f);
-    Require(at(values, 0, 0, 0) == 0.5f && at(values, 0, 0, 1) == 0.5f && at(values, 0, 0, 2) == 0.5f,
-        "disabled gameplay feedback is identity");
-    values = run(false, 0.5f, 1.0f, 0.0f);
-    Require(at(values, 0, 0, 0) == 0.5f && std::abs(at(values, 0, 0, 1) - 0.449f) < 0.01f &&
-        std::abs(at(values, 0, 0, 2) - 0.446f) < 0.01f, "damage is a blood-red transmission filter");
-    Require(at(values, width / 2, height / 2, 1) == 0.5f, "damage protects the centre");
-    values = run(false, 0.5f, 0.0f, 1.0f);
-    Require(at(values, width / 2, height - 1, 0) == 0.5f &&
-        at(values, width / 2, height - 1, 1) < 0.46f && at(values, width / 2, height - 1, 2) < 0.32f,
-        "pickup warms the bottom without a white veil");
-    Require(at(values, width / 2, 0, 1) == 0.5f, "pickup protects the top");
-    values = run(false, 0.0f, 1.0f, 1.0f);
-    Require(at(values, 0, height - 1, 0) == 0.0f && at(values, 0, height - 1, 1) == 0.0f &&
-        at(values, 0, height - 1, 2) == 0.0f, "gameplay colors leave black black");
-    values = run(true, 0.5f, 1.0f, 0.0f);
-    Require(at(values, 0, 0, 0) == 0.5f && at(values, 0, 0, 1) < 0.35f && at(values, 0, 0, 2) < 0.35f,
-        "legacy color tint filters instead of replacing scene color");
-    values = run(true, 0.0f, 1.0f, 0.0f);
-    Require(at(values, 0, 0, 0) == 0.0f, "legacy tint cannot lift black");
-}
+    }
 
-void CheckFilmGrain(nvrhi::IDevice *device, const std::string &shaders)
-{
-    auto images = Layout(device, {nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING)),
-        nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG))});
-    auto uniforms = Layout(device, {nvrhi::BindingLayoutItem::ConstantBuffer(0)});
-    auto pushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 20)});
-    auto pipeline = Pipeline(device, shaders + "/EfFilmGrain.comp.spv", {images, uniforms, pushLayout});
-    const uint32_t width = 64;
-    const uint32_t height = 48;
-    nvrhi::TextureDesc desc;
-    desc.width = width;
-    desc.height = height;
-    desc.format = nvrhi::Format::RGBA16_FLOAT;
-    desc.isUAV = true;
-    desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-    desc.keepInitialState = true;
-    auto ping = device->createTexture(desc);
-    auto pong = device->createTexture(desc);
-    auto imageSet = device->createBindingSet(nvrhi::BindingSetDesc()
-        .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING), ping))
-        .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG), pong)), images);
-    nvrhi::BufferDesc buffer;
-    buffer.byteSize = sizeof(ShGlobalUniform);
-    buffer.isConstantBuffer = true;
-    buffer.initialState = nvrhi::ResourceStates::ConstantBuffer;
-    buffer.keepInitialState = true;
-    auto uniform = device->createBuffer(buffer);
-    auto uniformSet = device->createBindingSet(nvrhi::BindingSetDesc()
-        .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, uniform)), uniforms);
-    Require(ping != nullptr && pong != nullptr && imageSet != nullptr && uniform != nullptr && uniformSet != nullptr,
-        "create film grain targets");
-    const auto run = [&](float base, float intensity, uint32_t frameId) {
+    nvrhi::ComputePipelineHandle Load(const std::string &path, nvrhi::IBindingLayout *pushLayout) const
+    {
+        return Pipeline(device, path, {imagesLayout, uniformLayout, pushLayout});
+    }
+
+    std::vector<float> Run(nvrhi::IComputePipeline *pipeline, uint32_t width, uint32_t height,
+        const std::vector<float> &rgba, const void *push, uint32_t pushSize)
+    {
+        auto ping = CreateTexture2D(device, width, height, nvrhi::Format::RGBA16_FLOAT, true);
+        auto pong = CreateTexture2D(device, width, height, nvrhi::Format::RGBA16_FLOAT, false);
+        auto imageSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING), ping))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG), dummyUav))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_UPSCALED_PING), dummySrv))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_UPSCALED_PONG), pong))
+            .addItem(nvrhi::BindingSetItem::Sampler(kLinearSamplerSlot, linearSampler)),
+            imagesLayout);
+        Require(imageSet != nullptr, "create bilinear effect image set");
+
+        const auto packed = PackRGBA16F(rgba);
         auto cmd = device->createCommandList();
         cmd->open();
-        cmd->clearTextureFloat(pong, nvrhi::AllSubresources, nvrhi::Color(base));
+        cmd->writeTexture(pong, 0, 0, packed.data(), size_t(width) * 4u * sizeof(uint16_t));
         ShGlobalUniform frame{};
-        frame.frameId = frameId;
+        frame.renderWidth = width;
+        frame.renderHeight = height;
+        frame.time = 0.25f;
+        frame.frameId = 1u;
         cmd->writeBuffer(uniform, &frame, sizeof(frame));
         nvrhi::ComputeState state;
         state.pipeline = pipeline;
         state.addBindingSet(imageSet).addBindingSet(uniformSet);
         cmd->setComputeState(state);
-        const uint32_t push[5] = {0, 0, 0, std::bit_cast<uint32_t>(intensity), std::bit_cast<uint32_t>(1.6f)};
-        cmd->setPushConstants(push, sizeof(push));
+        cmd->setPushConstants(push, pushSize);
         cmd->dispatch((width + 15) / 16, (height + 15) / 16);
         cmd->close();
         device->executeCommandList(cmd);
+
         auto values = ReadTextureRGBA(device, ping);
-        for (float v : values) Require(std::isfinite(v) && v >= 0.0f && v <= 1.0f, "bounded film grain");
+        for (float v : values) Require(std::isfinite(v) && v >= 0.0f, "finite bilinear effect output");
         return values;
+    }
+
+private:
+    nvrhi::IDevice *device;
+    nvrhi::BindingLayoutHandle imagesLayout, uniformLayout;
+    nvrhi::SamplerHandle linearSampler;
+    nvrhi::TextureHandle dummyUav, dummySrv;
+    nvrhi::BufferHandle uniform;
+    nvrhi::BindingSetHandle uniformSet;
+};
+
+void CheckGameplayColor(nvrhi::IDevice *device, const std::string &shaders)
+{
+    PostFinishProbe finishProbe(device, shaders);
+    BilinearEffectProbe bilinearProbe(device);
+    auto tintPush = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 28)});
+    auto tint = bilinearProbe.Load(shaders + "/EfColorTint.comp.spv", tintPush);
+
+    const uint32_t width = 33, height = 17;
+    const auto feedbackParams = [](float damage, float pickup) {
+        PostFinishTestParams params{};
+        params.feedback0 = {damage, pickup, 0.14f, float(kPostFinishFlagFeedback)};
+        return params;
     };
-    auto flat = run(0.5f, 0.0f, 1);
+    const auto at = [&](const std::vector<float> &values, uint32_t x, uint32_t y, uint32_t channel) {
+        return values[(size_t(y) * width + x) * 4 + channel];
+    };
+
+    auto values = finishProbe.Run(width, height, 0.5f, feedbackParams(0.0f, 0.0f));
+    Require(at(values, 0, 0, 0) == 0.5f && at(values, 0, 0, 1) == 0.5f && at(values, 0, 0, 2) == 0.5f,
+        "disabled gameplay feedback is identity");
+    values = finishProbe.Run(width, height, 0.5f, feedbackParams(1.0f, 0.0f));
+    Require(at(values, 0, 0, 0) == 0.5f && std::abs(at(values, 0, 0, 1) - 0.449f) < 0.01f &&
+        std::abs(at(values, 0, 0, 2) - 0.446f) < 0.01f, "damage is a blood-red transmission filter");
+    Require(at(values, width / 2, height / 2, 1) == 0.5f, "damage protects the centre");
+    values = finishProbe.Run(width, height, 0.5f, feedbackParams(0.0f, 1.0f));
+    Require(at(values, width / 2, height - 1, 0) > 0.55f &&
+        at(values, width / 2, height - 1, 0) < 0.72f &&
+        at(values, width / 2, height - 1, 0) > at(values, width / 2, height - 1, 1) &&
+        at(values, width / 2, height - 1, 1) > at(values, width / 2, height - 1, 2) &&
+        at(values, width / 2, height - 1, 2) > 0.50f,
+        "pickup illuminates and warms the bottom");
+    Require(at(values, width / 2, 0, 1) == 0.5f && at(values, width / 2, height / 2, 1) == 0.5f,
+        "pickup protects the top and center");
+    values = finishProbe.Run(width, height, 0.0f, feedbackParams(1.0f, 0.0f));
+    Require(at(values, 0, height - 1, 0) == 0.0f && at(values, 0, height - 1, 1) == 0.0f &&
+        at(values, 0, height - 1, 2) == 0.0f, "damage leaves black black");
+    values = finishProbe.Run(width, height, 0.0f, feedbackParams(0.0f, 1.0f));
+    Require(at(values, width / 2, height - 1, 0) > at(values, width / 2, height - 1, 1) &&
+        at(values, width / 2, height - 1, 1) > at(values, width / 2, height - 1, 2) &&
+        at(values, width / 2, height - 1, 2) > 0.0f,
+        "pickup glows warmly on dark surfaces");
+    Require(at(values, width / 2, 0, 0) == 0.0f && at(values, width / 2, height / 2, 0) == 0.0f,
+        "pickup glow stays out of top and center on black");
+
+    const std::array<uint32_t, 7> legacyPush = {0u, 0u, 0u, std::bit_cast<uint32_t>(1.0f),
+        std::bit_cast<uint32_t>(1.0f), std::bit_cast<uint32_t>(0.15f), std::bit_cast<uint32_t>(0.1f)};
+    values = bilinearProbe.Run(tint, width, height, Image(width, height, 0.5f),
+        legacyPush.data(), sizeof(legacyPush));
+    Require(std::abs(at(values, 0, 0, 0) - 0.5f) < 0.01f && at(values, 0, 0, 1) < 0.35f &&
+        at(values, 0, 0, 2) < 0.35f, "legacy color tint filters instead of replacing scene color");
+    values = bilinearProbe.Run(tint, width, height, Image(width, height, 0.0f),
+        legacyPush.data(), sizeof(legacyPush));
+    Require(at(values, 0, 0, 0) == 0.0f, "legacy tint cannot lift black");
+}
+
+void CheckFilmGrain(nvrhi::IDevice *device, const std::string &shaders)
+{
+    PostFinishProbe probe(device, shaders);
+    const uint32_t width = 64, height = 48;
+    const auto grainParams = [](float intensity, float size, float chroma) {
+        PostFinishTestParams params{};
+        params.vignetteAndGrain = {0.35f, intensity, size, chroma};
+        params.feedback0 = {0.0f, 0.0f, 0.14f, float(kPostFinishFlagGrain)};
+        return params;
+    };
+
+    auto flat = probe.Run(width, height, 0.5f, grainParams(0.0f, 1.0f, 0.0f), 1u);
     for (size_t i = 0; i < flat.size(); i += 4)
         Require(flat[i] == 0.5f && flat[i + 1] == 0.5f && flat[i + 2] == 0.5f, "zero film grain is identity");
-    auto grained = run(0.5f, 0.6f, 1);
+
+    auto grained = probe.Run(width, height, 0.5f, grainParams(0.6f, 1.0f, 0.0f), 1u);
     double sum = 0.0;
     float maxDelta = 0.0f;
     for (size_t i = 0; i < grained.size(); i += 4)
@@ -587,21 +816,265 @@ void CheckFilmGrain(nvrhi::IDevice *device, const std::string &shaders)
         sum += delta;
         maxDelta = std::max(maxDelta, std::abs(delta));
         Require(std::abs(delta - (grained[i + 1] - 0.5f)) < 0.01f &&
-            std::abs(delta - (grained[i + 2] - 0.5f)) < 0.01f, "film grain is monochrome");
+            std::abs(delta - (grained[i + 2] - 0.5f)) < 0.01f, "monochrome film grain at zero chroma");
     }
     Require(maxDelta > 0.005f, "film grain is visible");
     Require(std::abs(sum / double(grained.size() / 4)) < 0.01, "film grain preserves the mean colour");
-    auto other = run(0.5f, 0.6f, 2);
+
+    auto other = probe.Run(width, height, 0.5f, grainParams(0.6f, 1.0f, 0.0f), 2u);
     bool differs = false;
-    for (size_t i = 0; i < grained.size() && !differs; i++) differs = grained[i] != other[i];
+    for (size_t i = 0; i < grained.size() && !differs; i += 4) differs = grained[i] != other[i];
     Require(differs, "film grain is a new one every frame");
-    auto strong = run(0.5f, 1.0f, 1);
+
+    auto strong = probe.Run(width, height, 0.5f, grainParams(1.0f, 1.0f, 0.0f), 1u);
     float strongDelta = 0.0f;
     for (size_t i = 0; i < strong.size(); i += 4)
         strongDelta = std::max(strongDelta, std::abs(strong[i] - 0.5f));
     Require(strongDelta > maxDelta, "film grain scales with its strength");
-    auto black = run(0.0f, 1.0f, 1);
+
+    auto chroma = probe.Run(width, height, 0.5f, grainParams(0.8f, 2.5f, 0.4f), 1u);
+    float maxChromaDiff = 0.0f;
+    for (size_t i = 0; i < chroma.size(); i += 4)
+        maxChromaDiff = std::max(maxChromaDiff, std::abs(chroma[i] - chroma[i + 1]));
+    Require(maxChromaDiff > 0.001f, "chroma film emulsion varies across channels");
+
+    auto black = probe.Run(width, height, 0.0f, grainParams(1.0f, 1.0f, 0.4f), 1u);
     for (float v : black) Require(v == 0.0f, "film grain leaves black black");
+}
+
+void CheckCasSharpen(PostFinishProbe &probe)
+{
+    const uint32_t width = 16, height = 16;
+    PostFinishTestParams casOn{};
+    casOn.casAndVignette[0] = 0.8f;
+    casOn.feedback0[3] = float(kPostFinishFlagCas);
+
+    auto flat = probe.Run(width, height, 0.5f, casOn);
+    for (size_t i = 0; i < flat.size(); i += 4)
+        Require(std::abs(flat[i] - 0.5f) < 0.002f, "CAS preserves uniform color");
+
+    auto edge = Image(width, height, 0.125f);
+    FillRect(edge, width, width / 2, width, 0u, height, 0.75f);
+    PostFinishTestParams casOff = casOn;
+    casOff.casAndVignette[0] = 0.0f;
+    auto neutral = probe.RunPixels(width, height, edge, casOff);
+    const size_t leftEdge = (8u * width + 7u) * 4;
+    const size_t rightEdge = (8u * width + 8u) * 4;
+    const size_t interior = (8u * width + 2u) * 4;
+    Require(std::abs(neutral[leftEdge] - 0.125f) < 0.002f &&
+        std::abs(neutral[rightEdge] - 0.75f) < 0.002f, "zero CAS is identity");
+
+    auto sharp = probe.RunPixels(width, height, edge, casOn);
+    Require(sharp[leftEdge] < 0.12f && sharp[rightEdge] > 0.78f,
+        "perceptual CAS increases local edge contrast");
+    Require(std::abs(sharp[interior] - 0.125f) < 0.002f, "CAS leaves flat interior unchanged");
+
+    auto hdrEdge = Image(width, height, 0.25f);
+    FillRect(hdrEdge, width, width / 2, width, 0u, height, 4.0f);
+    auto hdrSharp = probe.RunPixels(width, height, hdrEdge, casOn);
+    Require(hdrSharp[rightEdge] > 3.5f, "perceptual CAS preserves HDR highlights above 1.0");
+}
+
+void CheckColorGrading(PostFinishProbe &probe)
+{
+    const uint32_t width = 16, height = 16;
+    auto colored = Image(width, height, 0.5f);
+    for (size_t i = 0; i < colored.size(); i += 4)
+    {
+        colored[i + 1] = 0.25f;
+        colored[i + 2] = 0.125f;
+    }
+
+    PostFinishTestParams neutral{};
+    neutral.feedback0[3] = float(kPostFinishFlagGrading);
+    auto idOut = probe.RunPixels(width, height, colored, neutral);
+    Require(std::abs(idOut[0] - 0.5f) < 0.002f && std::abs(idOut[1] - 0.25f) < 0.002f &&
+        std::abs(idOut[2] - 0.125f) < 0.002f, "neutral color grading is identity");
+
+    PostFinishTestParams warm = neutral;
+    warm.gradeBasic[0] = 0.5f;
+    auto warmOut = probe.Run(width, height, 0.5f, warm);
+    Require(warmOut[0] > 0.53f && warmOut[2] < 0.46f, "warm temperature shifts gray toward red");
+
+    PostFinishTestParams cool = neutral;
+    cool.gradeBasic[0] = -0.5f;
+    auto coolOut = probe.Run(width, height, 0.5f, cool);
+    Require(coolOut[2] > coolOut[0] + 0.08f, "cool temperature shifts gray toward blue");
+
+    PostFinishTestParams contrast = neutral;
+    contrast.gradeBasic[2] = 1.6f;
+    contrast.gradeBasic[3] = 0.18f;
+    auto highOut = probe.Run(width, height, 0.5f, contrast);
+    auto lowOut = probe.Run(width, height, 0.0625f, contrast);
+    auto blackOut = probe.Run(width, height, 0.0f, contrast);
+    Require(highOut[0] > 0.7f && lowOut[0] < 0.045f && blackOut[0] == 0.0f,
+        "log contrast expands around pivot while preserving black");
+
+    PostFinishTestParams desat = neutral;
+    desat.gradeSat[0] = 0.0f;
+    auto desatOut = probe.RunPixels(width, height, colored, desat);
+    Require(std::abs(desatOut[0] - desatOut[1]) < 0.005f &&
+        std::abs(desatOut[1] - desatOut[2]) < 0.005f &&
+        std::abs(desatOut[0] - 0.294f) < 0.01f, "zero saturation collapses to Rec.709 luminance");
+
+    PostFinishTestParams boost = neutral;
+    boost.gradeSat[0] = 2.0f;
+    auto boostOut = probe.RunPixels(width, height, colored, boost);
+    Require(boostOut[0] - boostOut[2] > 0.65f, "saturation boost widens channel spread");
+}
+
+void CheckCasAndColorGrading(nvrhi::IDevice *device, const std::string &shaders)
+{
+    PostFinishProbe probe(device, shaders);
+    CheckCasSharpen(probe);
+    CheckColorGrading(probe);
+}
+
+void CheckBilinearEffects(nvrhi::IDevice *device, const std::string &shaders)
+{
+    BilinearEffectProbe probe(device);
+    auto pushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 16)});
+    auto radialBlur = probe.Load(shaders + "/EfRadialBlur.comp.spv", pushLayout);
+    auto distortedSides = probe.Load(shaders + "/EfDistortedSides.comp.spv", pushLayout);
+
+    const uint32_t width = 32, height = 32;
+    auto edge = Image(width, height, 0.25f);
+    FillRect(edge, width, 26u, width, 0u, height, 0.75f);
+    const std::array<uint32_t, 4> activePush = {0u, 0u, std::bit_cast<uint32_t>(0.25f), 0u};
+    const std::array<uint32_t, 4> zeroPush = {1u, 0u, std::bit_cast<uint32_t>(0.25f), 0u};
+    const std::array<uint32_t, 4> staleFadeOutPush = {
+        1u, std::bit_cast<uint32_t>(50.0f), std::bit_cast<uint32_t>(2.0f), 0u};
+
+    for (auto *pipeline : {radialBlur.Get(), distortedSides.Get()})
+    {
+        auto flat = probe.Run(pipeline, width, height, Image(width, height, 0.5f),
+            activePush.data(), sizeof(activePush));
+        for (size_t i = 0; i < flat.size(); i += 4)
+            Require(std::abs(flat[i] - 0.5f) < 0.002f, "bilinear effect preserves uniform color");
+
+        auto idOut = probe.Run(pipeline, width, height, edge, zeroPush.data(), sizeof(zeroPush));
+        Require(std::abs(idOut[(16u * width + 25u) * 4] - 0.25f) < 0.002f &&
+            std::abs(idOut[(16u * width + 26u) * 4] - 0.75f) < 0.002f,
+            "bilinear effect at zero progress is identity");
+
+        auto staleOut = probe.Run(pipeline, width, height, edge,
+            staleFadeOutPush.data(), sizeof(staleFadeOutPush));
+        Require(std::abs(staleOut[(16u * width + 25u) * 4] - 0.25f) < 0.002f &&
+            std::abs(staleOut[(16u * width + 26u) * 4] - 0.75f) < 0.002f,
+            "bilinear effect stays identity after backward clock reset");
+    }
+
+    auto blurOut = probe.Run(radialBlur, width, height, edge, activePush.data(), sizeof(activePush));
+    const float blurSample = blurOut[(2u * width + 26u) * 4];
+    Require(blurSample > 0.30f && blurSample < 0.70f, "radial blur smoothly filters across edge");
+
+    auto warpOut = probe.Run(distortedSides, width, height, edge, activePush.data(), sizeof(activePush));
+    const float warpMidEdge = warpOut[(16u * width + 26u) * 4];
+    const float warpCorner = warpOut[(2u * width + 26u) * 4];
+    Require(warpMidEdge > 0.30f && warpMidEdge < 0.70f,
+        "distorted sides uses bilinear sub-texel filtering");
+    Require(warpCorner < 0.30f, "distorted sides radially pulls corner coordinates");
+}
+
+std::vector<float> BuildWaterDropsChecker(uint32_t width, uint32_t height)
+{
+    std::vector<float> pattern(width * height * 4u, 0.0f);
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        for (uint32_t x = 0; x < width; ++x)
+        {
+            const size_t idx = (size_t(y) * width + x) * 4u;
+            const bool checker = ((x / 8u + y / 8u) % 2u) == 0u;
+            pattern[idx + 0] = checker ? 0.75f : 0.25f;
+            pattern[idx + 1] = static_cast<float>(x >> 4u) * 0.25f;
+            pattern[idx + 2] = static_cast<float>(y >> 4u) * 0.25f;
+            pattern[idx + 3] = 1.0f;
+        }
+    }
+    return pattern;
+}
+
+std::vector<float> BuildWaterDropsStripes(uint32_t width, uint32_t height)
+{
+    std::vector<float> stripes(width * height * 4u, 0.0f);
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        for (uint32_t x = 0; x < width; ++x)
+        {
+            const size_t idx = (size_t(y) * width + x) * 4u;
+            const bool alt = ((x / 6u + y / 6u) % 2u) == 0u;
+            stripes[idx + 0] = alt ? 1.5f : 0.05f;
+            stripes[idx + 1] = alt ? 0.2f : 1.2f;
+            stripes[idx + 2] = (y % 8u < 4u) ? 1.4f : 0.1f;
+            stripes[idx + 3] = 1.0f;
+        }
+    }
+    return stripes;
+}
+
+float MaxRgbAbsDiff(const std::vector<float> &a, const std::vector<float> &b, uint32_t pixelCount)
+{
+    float maxDiff = 0.0f;
+    for (uint32_t i = 0; i < pixelCount; ++i)
+    {
+        for (uint32_t c = 0; c < 3u; ++c)
+            maxDiff = std::max(maxDiff, std::fabs(a[i * 4u + c] - b[i * 4u + c]));
+    }
+    return maxDiff;
+}
+
+void CheckWaterDrops(nvrhi::IDevice *device, const std::string &shaders)
+{
+    BilinearEffectProbe probe(device);
+    auto pushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 32)});
+    auto pipeline = probe.Load(shaders + "/EfWaterDrops.comp.spv", pushLayout);
+
+    struct WaterDropsPush
+    {
+        float wetness;
+        float elapsed;
+        float intensity;
+        float density;
+        float flowSpeed;
+        float tintR;
+        float tintG;
+        float tintB;
+    };
+    static_assert(sizeof(WaterDropsPush) == 32);
+
+    const uint32_t flatW = 64u, flatH = 64u;
+    const std::vector<float> pattern = BuildWaterDropsChecker(flatW, flatH);
+
+    const WaterDropsPush dryPush{0.0f, 0.25f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const auto dryOut = probe.Run(pipeline, flatW, flatH, pattern, &dryPush, sizeof(dryPush));
+    Require(MaxRgbAbsDiff(dryOut, pattern, flatW * flatH) < 2e-3f,
+            "water drops zero wetness preserves source image");
+
+    const std::vector<float> zeroImg = Image(flatW, flatH, 0.0f);
+    const WaterDropsPush blackPush{1.0f, 0.75f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const auto blackOut = probe.Run(pipeline, flatW, flatH, zeroImg, &blackPush, sizeof(blackPush));
+    Require(MaxRgbAbsDiff(blackOut, zeroImg, flatW * flatH) == 0.0f,
+            "water drops black input preserves black");
+
+    const uint32_t width = 128u, height = 72u;
+    const std::vector<float> stripes = BuildWaterDropsStripes(width, height);
+
+    const WaterDropsPush pushT0{1.0f, 0.5f, 1.2f, 1.2f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const WaterDropsPush pushT1{1.0f, 1.7f, 1.2f, 1.2f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const auto outT0 = probe.Run(pipeline, width, height, stripes, &pushT0, sizeof(pushT0));
+    const auto outT1 = probe.Run(pipeline, width, height, stripes, &pushT1, sizeof(pushT1));
+
+    Require(MaxRgbAbsDiff(outT0, stripes, width * height) > 0.02f,
+            "water drops produce visible optical refraction");
+    Require(MaxRgbAbsDiff(outT0, outT1, width * height) > 0.02f,
+            "water drops trickle downward over elapsed time");
+
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const float infVal = std::numeric_limits<float>::infinity();
+    const WaterDropsPush nanPush{nanVal, infVal, nanVal, nanVal, infVal, nanVal, infVal, -nanVal};
+    const auto nanOut = probe.Run(pipeline, flatW, flatH, pattern, &nanPush, sizeof(nanPush));
+    for (float v : nanOut)
+        Require(std::isfinite(v) && v >= 0.0f, "water drops sanitize non-finite push constants");
 }
 
 void CheckNearDof(nvrhi::IDevice *device, const std::string &probes)
@@ -723,13 +1196,13 @@ void CheckNearDof(nvrhi::IDevice *device, const std::string &probes)
         focusEdge[(16 * size + 16) * 4] == 100.0f, "DOF cannot smear focused weapon parts into the near part");
 }
 
-void CheckLocalExposure(nvrhi::IDevice *device, const std::string &probes)
+void CheckLocalExposureExtent(nvrhi::IDevice *device, nvrhi::IComputePipeline *pipeline,
+                              nvrhi::IBindingLayout *layout, nvrhi::ISampler *sampler,
+                              uint32_t width, uint32_t height)
 {
-    auto layout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
-        nvrhi::BindingLayoutItem::Sampler(1), nvrhi::BindingLayoutItem::Texture_UAV(2)});
-    auto pipeline = Pipeline(device, probes + "/LocalExposureProbe.comp.spv", {layout});
     nvrhi::TextureDesc desc;
-    desc.width = desc.height = 32;
+    desc.width = width;
+    desc.height = height;
     desc.format = nvrhi::Format::RGBA32_FLOAT;
     desc.initialState = nvrhi::ResourceStates::ShaderResource;
     desc.keepInitialState = true;
@@ -738,38 +1211,675 @@ void CheckLocalExposure(nvrhi::IDevice *device, const std::string &probes)
     desc.format = nvrhi::Format::RGBA16_FLOAT;
     desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
     auto output = device->createTexture(desc);
-    auto sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(true)
-        .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
     auto set = device->createBindingSet(nvrhi::BindingSetDesc()
         .addItem(nvrhi::BindingSetItem::Texture_SRV(0, input))
         .addItem(nvrhi::BindingSetItem::Sampler(1, sampler))
         .addItem(nvrhi::BindingSetItem::Texture_UAV(2, output)), layout);
+    Require(input != nullptr, "create local exposure input");
+    Require(output != nullptr, "create local exposure output");
+    Require(set != nullptr, "create local exposure set");
+
     for (bool split : {false, true})
     {
-        auto pixels = Image(32, 32, 0.5f);
+        auto pixels = Image(width, height, 0.5f);
         if (split)
-            for (size_t y = 0; y < 32; y++)
-                for (size_t x = 0; x < 32; x++)
-                    for (size_t channel = 0; channel < 3; channel++)
-                        pixels[(y * 32 + x) * 4 + channel] = x < 16 ? 0.03125f : 16.0f;
+        {
+            FillRect(pixels, width, 0u, width / 2u, 0u, height, 0.03125f);
+            FillRect(pixels, width, width / 2u, width, 0u, height, 16.0f);
+        }
         auto cmd = device->createCommandList();
         cmd->open();
-        cmd->writeTexture(input, 0, 0, pixels.data(), 32 * sizeof(float) * 4);
+        cmd->writeTexture(input, 0, 0, pixels.data(), size_t(width) * sizeof(float) * 4);
         nvrhi::ComputeState state;
         state.pipeline = pipeline;
         state.addBindingSet(set);
         cmd->setComputeState(state);
-        cmd->dispatch(2, 2);
+        cmd->dispatch((width + 15) / 16, (height + 15) / 16);
         cmd->close();
         device->executeCommandList(cmd);
         auto values = ReadTexture(device, output);
-        for (float v : values) Require(std::isfinite(v) && std::abs(v) <= 1.0f, "bounded local EV");
+        for (float v : values)
+        {
+            Require(std::isfinite(v), "finite local EV");
+            Require(std::abs(v) <= 1.0f, "bounded local EV");
+        }
         if (!split)
+        {
             for (float v : values) Require(std::abs(v) < 0.001f, "local exposure preserves constant scene");
+        }
         else
-            Require(values[16 * 32 + 15] > 0.99f && values[16 * 32 + 16] < -0.99f,
-                "local exposure preserves contrast boundary");
+        {
+            const size_t midRow = size_t(height / 2) * width;
+            Require(values[midRow + width / 2 - 1] > 0.99f, "local exposure dark side contrast");
+            Require(values[midRow + width / 2] < -0.99f, "local exposure bright side contrast");
+        }
     }
+}
+
+void CheckLocalExposure(nvrhi::IDevice *device, const std::string &probes)
+{
+    auto layout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
+        nvrhi::BindingLayoutItem::Sampler(1), nvrhi::BindingLayoutItem::Texture_UAV(2)});
+    auto pipeline = Pipeline(device, probes + "/LocalExposureProbe.comp.spv", {layout});
+    auto sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(true)
+        .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+    Require(sampler != nullptr, "create local exposure sampler");
+    CheckLocalExposureExtent(device, pipeline, layout, sampler, 32, 32);
+    CheckLocalExposureExtent(device, pipeline, layout, sampler, 64, 32);
+}
+
+nvrhi::BufferHandle CreateUnitTonemappingBuffer(nvrhi::IDevice *device, float avgLuminance)
+{
+    nvrhi::BufferDesc tbuf;
+    tbuf.byteSize = sizeof(ShTonemapping);
+    tbuf.structStride = sizeof(ShTonemapping);
+    tbuf.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    tbuf.keepInitialState = true;
+    auto buffer = device->createBuffer(tbuf);
+    Require(buffer != nullptr, "create unit tonemapping buffer");
+
+    ShTonemapping tm{};
+    tm.avgLuminance = avgLuminance;
+    tm.adaptedLuminance = avgLuminance;
+    auto cmd = device->createCommandList();
+    cmd->open();
+    cmd->writeBuffer(buffer, &tm, sizeof(tm));
+    cmd->close();
+    device->executeCommandList(cmd);
+    Require(device->waitForIdle(), "init unit tonemapping buffer");
+    return buffer;
+}
+
+void CheckBloom13TapKaris(nvrhi::IDevice *device, const std::string &shaders)
+{
+    auto srcLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
+        nvrhi::BindingLayoutItem::Sampler(1)});
+    auto emptyLayout = Layout(device, {});
+    auto tmLayout = Layout(device, {nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0)});
+    auto dstLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_UAV(0)});
+    auto pushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 16)});
+    auto pipeline = Pipeline(device, shaders + "/CmBloomDownsample.comp.spv",
+        {srcLayout, emptyLayout, tmLayout, dstLayout, pushLayout});
+
+    const uint32_t srcW = 32, srcH = 32, dstW = 16, dstH = 16;
+    auto srcTex = CreateTexture2D(device, srcW, srcH, nvrhi::Format::RGBA32_FLOAT, false);
+    auto dstTex = CreateTexture2D(device, dstW, dstH, nvrhi::Format::RGBA16_FLOAT, true);
+    auto sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(true)
+        .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+    auto tmBuf = CreateUnitTonemappingBuffer(device, 0.18f);
+
+    auto srcSet = device->createBindingSet(nvrhi::BindingSetDesc()
+        .addItem(nvrhi::BindingSetItem::Texture_SRV(0, srcTex))
+        .addItem(nvrhi::BindingSetItem::Sampler(1, sampler)), srcLayout);
+    auto emptySet = device->createBindingSet(nvrhi::BindingSetDesc(), emptyLayout);
+    auto tmSet = device->createBindingSet(nvrhi::BindingSetDesc()
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, tmBuf)), tmLayout);
+    auto dstSet = device->createBindingSet(nvrhi::BindingSetDesc()
+        .addItem(nvrhi::BindingSetItem::Texture_UAV(0, dstTex)), dstLayout);
+    Require(srcSet != nullptr, "create bloom source set");
+    Require(emptySet != nullptr, "create bloom empty set");
+    Require(tmSet != nullptr, "create bloom tonemapping set");
+    Require(dstSet != nullptr, "create bloom dest set");
+
+    auto dispatchWithTm = [&](const std::vector<float> &pixels,
+                                uint32_t extract,
+                                float threshold,
+                                float knee,
+                                const nvrhi::BindingSetHandle &tmBinding) {
+        auto cmd = device->createCommandList();
+        cmd->open();
+        cmd->writeTexture(srcTex, 0, 0, pixels.data(), size_t(srcW) * sizeof(float) * 4);
+        nvrhi::ComputeState state;
+        state.pipeline = pipeline;
+        state.addBindingSet(srcSet).addBindingSet(emptySet).addBindingSet(tmBinding).addBindingSet(dstSet);
+        cmd->setComputeState(state);
+        const uint32_t push[4] = {extract, std::bit_cast<uint32_t>(threshold), std::bit_cast<uint32_t>(knee), 0u};
+        cmd->setPushConstants(push, sizeof(push));
+        cmd->dispatch((dstW + 15) / 16, (dstH + 15) / 16);
+        cmd->close();
+        device->executeCommandList(cmd);
+        auto values = ReadTextureRGBA(device, dstTex);
+        for (float v : values)
+        {
+            Require(std::isfinite(v), "finite bloom downsample output");
+            Require(v >= 0.0f, "non-negative bloom downsample output");
+        }
+        return values;
+    };
+    const auto dispatch = [&](const std::vector<float> &pixels, uint32_t extract, float threshold, float knee) {
+        return dispatchWithTm(pixels, extract, threshold, knee, tmSet);
+    };
+
+    auto uniformDown = dispatch(Image(srcW, srcH, 4.0f), 0u, 1.0f, 0.0f);
+    for (size_t i = 0; i < uniformDown.size(); i += 4)
+        Require(std::abs(uniformDown[i] - 4.0f) < 0.02f, "13-tap downsample preserves uniform radiance");
+
+    auto uniformKaris = dispatch(Image(srcW, srcH, 4.0f), 1u, 1.0f, 0.0f);
+    for (size_t i = 0; i < uniformKaris.size(); i += 4)
+        Require(std::abs(uniformKaris[i] - 3.0f) < 0.02f, "Karis extract preserves uniform thresholded radiance");
+
+    auto brightTmBuf = CreateUnitTonemappingBuffer(device, 3.0f);
+    auto brightTmSet = device->createBindingSet(nvrhi::BindingSetDesc()
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, brightTmBuf)), tmLayout);
+    Require(brightTmSet != nullptr, "create high-luminance bloom tonemapping set");
+    auto pointBlankLamp = dispatchWithTm(Image(srcW, srcH, 8.0f), 1u, 1.15f, 0.70f, brightTmSet);
+    Require(pointBlankLamp[(7 * dstW + 6) * 4] > 3.0f,
+        "point-blank bright lamp preserves bloom extraction instead of collapsing with avgLuminance");
+
+    auto spike = Image(srcW, srcH, 2.0f);
+    FillRect(spike, srcW, 15u, 16u, 15u, 16u, 10000.0f);
+    auto karisSpike = dispatch(spike, 1u, 1.0f, 0.0f);
+    Require(karisSpike[(7 * dstW + 6) * 4] < 10.0f, "Karis weighting suppresses single-pixel firefly bleed");
+
+    auto singleTap = Image(srcW, srcH, 0.0f);
+    FillRect(singleTap, srcW, 15u, 16u, 15u, 16u, 16.0f);
+    auto tap13 = dispatch(singleTap, 0u, 0.0f, 0.0f);
+    Require(tap13[(7 * dstW + 6) * 4] > 0.1f, "13-tap filter covers outer overlapping quads");
+}
+
+void CheckBloomSubpixelStabilityAndBlue(nvrhi::IDevice *device, const std::string &shaders)
+{
+    auto srcLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
+        nvrhi::BindingLayoutItem::Sampler(1)});
+    auto emptyLayout = Layout(device, {});
+    auto tmLayout = Layout(device, {nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0)});
+    auto dstLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_UAV(0)});
+    auto pushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 16)});
+    auto pipeline = Pipeline(device, shaders + "/CmBloomDownsample.comp.spv",
+        {srcLayout, emptyLayout, tmLayout, dstLayout, pushLayout});
+
+    constexpr uint32_t srcW = 32, srcH = 32, dstW = 16, dstH = 16;
+    auto srcTex = CreateTexture2D(device, srcW, srcH, nvrhi::Format::RGBA32_FLOAT, false);
+    auto dstTex = CreateTexture2D(device, dstW, dstH, nvrhi::Format::RGBA16_FLOAT, true);
+    auto sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(true)
+        .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+    auto tmBuf = CreateUnitTonemappingBuffer(device, 0.18f);
+
+    auto srcSet = device->createBindingSet(nvrhi::BindingSetDesc()
+        .addItem(nvrhi::BindingSetItem::Texture_SRV(0, srcTex))
+        .addItem(nvrhi::BindingSetItem::Sampler(1, sampler)), srcLayout);
+    auto emptySet = device->createBindingSet(nvrhi::BindingSetDesc(), emptyLayout);
+    auto tmSet = device->createBindingSet(nvrhi::BindingSetDesc()
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, tmBuf)), tmLayout);
+    auto dstSet = device->createBindingSet(nvrhi::BindingSetDesc()
+        .addItem(nvrhi::BindingSetItem::Texture_UAV(0, dstTex)), dstLayout);
+    Require(srcSet != nullptr, "create bloom regression source set");
+    Require(emptySet != nullptr, "create bloom regression empty set");
+    Require(tmSet != nullptr, "create bloom regression tonemapping set");
+    Require(dstSet != nullptr, "create bloom regression dest set");
+
+    const auto runExtract = [&](const std::vector<float> &pixels) {
+        auto cmd = device->createCommandList();
+        cmd->open();
+        cmd->writeTexture(srcTex, 0, 0, pixels.data(), size_t(srcW) * sizeof(float) * 4);
+        nvrhi::ComputeState state;
+        state.pipeline = pipeline;
+        state.addBindingSet(srcSet).addBindingSet(emptySet).addBindingSet(tmSet).addBindingSet(dstSet);
+        cmd->setComputeState(state);
+        const uint32_t push[4] = {1u, std::bit_cast<uint32_t>(1.15f), std::bit_cast<uint32_t>(0.70f), 0u};
+        cmd->setPushConstants(push, sizeof(push));
+        cmd->dispatch((dstW + 15) / 16, (dstH + 15) / 16);
+        cmd->close();
+        device->executeCommandList(cmd);
+        auto values = ReadTextureRGBA(device, dstTex);
+        for (float v : values)
+        {
+            Require(std::isfinite(v), "finite bloom regression output");
+            Require(v >= 0.0f, "non-negative bloom regression output");
+        }
+        return values;
+    };
+
+    auto blueLamp = Image(srcW, srcH, 0.0f);
+    FillColoredRect(blueLamp, srcW, 12u, 20u, 12u, 20u, {0.05f, 0.15f, 6.0f});
+    const auto blueOut = runExtract(blueLamp);
+    const size_t blueCenter = (7u * dstW + 7u) * 4u;
+    Require(blueOut[blueCenter + 2u] > 0.5f, "saturated blue lamp extracts visible bloom");
+    Require(blueOut[blueCenter + 2u] > blueOut[blueCenter + 1u], "blue channel dominates green in blue bloom");
+    Require(blueOut[blueCenter + 1u] > blueOut[blueCenter], "green channel exceeds red in blue bloom");
+
+    float minSum = std::numeric_limits<float>::max();
+    float maxSum = 0.0f;
+    float minPeak = std::numeric_limits<float>::max();
+    float maxPeak = 0.0f;
+    const std::array<std::array<uint32_t, 2>, 4> positions = {{{14u, 14u}, {15u, 14u}, {14u, 15u}, {15u, 15u}}};
+    for (const auto &pos : positions)
+    {
+        auto subpixel = Image(srcW, srcH, 0.0f);
+        FillRect(subpixel, srcW, pos[0], pos[0] + 1u, pos[1], pos[1] + 1u, 16.0f);
+        const auto out = runExtract(subpixel);
+        float sum = 0.0f;
+        float peak = 0.0f;
+        for (size_t i = 0; i < out.size(); i += 4u)
+        {
+            sum += out[i];
+            peak = std::max(peak, out[i]);
+        }
+        minSum = std::min(minSum, sum);
+        maxSum = std::max(maxSum, sum);
+        minPeak = std::min(minPeak, peak);
+        maxPeak = std::max(maxPeak, peak);
+    }
+    Require(minSum > 0.2f, "bloom energy stays positive across subpixel shifts");
+    Require(maxSum < minSum * 3.0f, "bloom energy stays bounded across subpixel shifts");
+    Require(minPeak > 0.1f, "bloom peak stays visible across subpixel shifts");
+    Require(maxPeak < minPeak * 4.0f, "bloom peak variance stays bounded across subpixel shifts");
+    Require(maxPeak < 8.0f, "bloom peak stays Karis-bounded across adjacent subpixel positions");
+}
+
+struct LensFlareTestPush
+{
+    float threshold = 4.5f;
+    float knee = 0.30f;
+    float intensity = 0.22f;
+    float centerExclusion = 0.35f;
+    float edgeFade = 0.85f;
+    uint32_t ghostCount = 3u;
+    float ghostDispersal = 0.35f;
+    float arcIntensity = 0.65f;
+    float arcRadius = 0.78f;
+    float arcWidth = 0.052f;
+    float veilingIntensity = 0.30f;
+    float chromaticDispersion = 0.35f;
+    float anamorphicIntensity = 0.0f;
+    float cameraAngle = 0.0f;
+    float aspect = 2.0f;
+    float padding = 0.0f;
+};
+
+struct LensFlareExtractTestPush
+{
+    float threshold = 6.0f;
+    float knee = 0.5f;
+    float minAvgLum = 0.12f;
+    float maxAvgLum = 0.18f;
+};
+
+class LensFlareProbe
+{
+public:
+    static constexpr uint32_t SRC_W = 512;
+    static constexpr uint32_t SRC_H = 256;
+    static constexpr uint32_t DST_W = 128;
+    static constexpr uint32_t DST_H = 64;
+    static constexpr uint32_t SOFT_W = 64;
+    static constexpr uint32_t SOFT_H = 32;
+    static constexpr uint32_t HALO_W = 32;
+    static constexpr uint32_t HALO_H = 16;
+
+    LensFlareProbe(nvrhi::IDevice *dev, const std::string &shaders) : device(dev)
+    {
+        auto srcLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
+            nvrhi::BindingLayoutItem::Sampler(1)});
+        auto extractSrcLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
+            nvrhi::BindingLayoutItem::Sampler(1), nvrhi::BindingLayoutItem::Texture_SRV(2)});
+        auto extractDstLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_UAV(0),
+            nvrhi::BindingLayoutItem::Texture_UAV(1), nvrhi::BindingLayoutItem::Texture_UAV(2)});
+        auto compLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
+            nvrhi::BindingLayoutItem::Texture_SRV(1), nvrhi::BindingLayoutItem::Texture_SRV(2),
+            nvrhi::BindingLayoutItem::Texture_SRV(3), nvrhi::BindingLayoutItem::Texture_SRV(4),
+            nvrhi::BindingLayoutItem::Sampler(5)});
+        auto tmLayout = Layout(device, {nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0)});
+        auto dstLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_UAV(0)});
+        auto extractPushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 16)});
+        auto featurePushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 64)});
+        auto blurPushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 16)});
+
+        extractPipe = Pipeline(device, shaders + "/CmLensFlareExtract.comp.spv",
+            {extractSrcLayout, tmLayout, extractDstLayout, extractPushLayout});
+        featurePipe = Pipeline(device, shaders + "/CmLensFlareFeature.comp.spv",
+            {compLayout, dstLayout, featurePushLayout});
+        blurPipe = Pipeline(device, shaders + "/CmLensFlareBlur.comp.spv",
+            {srcLayout, dstLayout, blurPushLayout});
+
+        srcTex = CreateTexture2D(device, SRC_W, SRC_H, nvrhi::Format::RGBA32_FLOAT, false);
+        isSkyTex = CreateTexture2D(device, SRC_W, SRC_H, nvrhi::Format::R8_UINT, false);
+        sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(true)
+            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+        tmBuf = CreateUnitTonemappingBuffer(device, 0.18f);
+
+        bright = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
+        sunBright = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
+        blindingBright = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
+        streakA = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
+        streakB = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
+        softA = MakeLevel(SOFT_W, SOFT_H, srcLayout, dstLayout);
+        softB = MakeLevel(SOFT_W, SOFT_H, srcLayout, dstLayout);
+        haloA = MakeLevel(HALO_W, HALO_H, srcLayout, dstLayout);
+        haloB = MakeLevel(HALO_W, HALO_H, srcLayout, dstLayout);
+        sunCorona = MakeLevel(SOFT_W, SOFT_H, srcLayout, dstLayout);
+        result = MakeLevel(DST_W, DST_H, srcLayout, dstLayout);
+
+        srcSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, srcTex))
+            .addItem(nvrhi::BindingSetItem::Sampler(1, sampler))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(2, isSkyTex)), extractSrcLayout);
+        extractDstSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(0, bright.tex))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, sunBright.tex))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(2, blindingBright.tex)), extractDstLayout);
+        tmSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, tmBuf)), tmLayout);
+        compSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, bright.tex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(1, streakA.tex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(2, softA.tex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(3, haloA.tex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(4, sunCorona.tex))
+            .addItem(nvrhi::BindingSetItem::Sampler(5, sampler)), compLayout);
+        Require(srcSet != nullptr && extractDstSet != nullptr && tmSet != nullptr && compSet != nullptr,
+            "create spherical lens flare binding sets");
+    }
+
+    std::vector<float> Run(const std::vector<float> &pixels,
+                           const LensFlareTestPush &push,
+                           float avgLum = 0.18f,
+                           bool isSky = false)
+    {
+        const std::vector<uint8_t> skyMask(size_t(SRC_W) * SRC_H, isSky ? 1u : 0u);
+        return RunWithSkyMask(pixels, skyMask, push, avgLum);
+    }
+
+    std::vector<float> RunWithSkyMask(const std::vector<float> &pixels,
+                                      const std::vector<uint8_t> &skyMask,
+                                      const LensFlareTestPush &push,
+                                      float avgLum = 0.18f)
+    {
+        auto cmd = device->createCommandList();
+        cmd->open();
+        cmd->writeTexture(srcTex, 0, 0, pixels.data(), size_t(SRC_W) * sizeof(float) * 4);
+        cmd->writeTexture(isSkyTex, 0, 0, skyMask.data(), size_t(SRC_W));
+
+        ShTonemapping tm{};
+        tm.avgLuminance = avgLum;
+        tm.adaptedLuminance = avgLum;
+        cmd->writeBuffer(tmBuf, &tm, sizeof(tm));
+
+        const LensFlareExtractTestPush extPush{push.threshold, push.knee, 0.12f, 0.18f};
+        nvrhi::ComputeState eState;
+        eState.pipeline = extractPipe;
+        eState.addBindingSet(srcSet).addBindingSet(tmSet).addBindingSet(extractDstSet);
+        cmd->setComputeState(eState);
+        cmd->setPushConstants(&extPush, sizeof(extPush));
+        cmd->dispatch((DST_W + 15) / 16, (DST_H + 15) / 16);
+
+        RecordStreakAndHalo(cmd, push);
+        RecordSunCorona(cmd, push);
+
+        nvrhi::ComputeState fState;
+        fState.pipeline = featurePipe;
+        fState.addBindingSet(compSet).addBindingSet(result.uav);
+        cmd->setComputeState(fState);
+        cmd->setPushConstants(&push, sizeof(push));
+        cmd->dispatch((DST_W + 15) / 16, (DST_H + 15) / 16);
+        cmd->close();
+        device->executeCommandList(cmd);
+
+        auto values = ReadTextureRGBA(device, result.tex);
+        for (float v : values)
+        {
+            Require(std::isfinite(v), "finite spherical lens flare");
+            Require(v >= 0.0f, "non-negative spherical lens flare");
+        }
+        return values;
+    }
+
+private:
+    struct ProbeLevel
+    {
+        nvrhi::TextureHandle tex;
+        nvrhi::BindingSetHandle srv;
+        nvrhi::BindingSetHandle uav;
+        uint32_t w = 0;
+        uint32_t h = 0;
+    };
+
+    ProbeLevel MakeLevel(uint32_t w,
+                         uint32_t h,
+                         const nvrhi::BindingLayoutHandle &srvLayout,
+                         const nvrhi::BindingLayoutHandle &dstLayout)
+    {
+        ProbeLevel lvl;
+        lvl.w = w;
+        lvl.h = h;
+        lvl.tex = CreateTexture2D(device, w, h, nvrhi::Format::RGBA16_FLOAT, true);
+        lvl.srv = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, lvl.tex))
+            .addItem(nvrhi::BindingSetItem::Sampler(1, sampler)), srvLayout);
+        lvl.uav = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(0, lvl.tex)), dstLayout);
+        Require(lvl.srv != nullptr && lvl.uav != nullptr, "create lens flare probe level sets");
+        return lvl;
+    }
+
+    void DispatchBlur(nvrhi::ICommandList *cmd,
+                      const ProbeLevel &src,
+                      const ProbeLevel &dst,
+                      const uint32_t (&blurPush)[4])
+    {
+        nvrhi::ComputeState state;
+        state.pipeline = blurPipe;
+        state.addBindingSet(src.srv).addBindingSet(dst.uav);
+        cmd->setComputeState(state);
+        cmd->setPushConstants(blurPush, sizeof(blurPush));
+        cmd->dispatch((dst.w + 15) / 16, (dst.h + 15) / 16);
+    }
+
+    void RecordStreakAndHalo(nvrhi::ICommandList *cmd, const LensFlareTestPush &push)
+    {
+        cmd->clearTextureFloat(streakA.tex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+
+        if (push.arcIntensity > 1e-4f || push.ghostCount > 0u)
+        {
+            const float haloStep = std::clamp(static_cast<float>(HALO_H) / 45.0f, 0.75f, 1.8f);
+            DispatchBlur(cmd, blindingBright, softA, {2u, std::bit_cast<uint32_t>(1.0f),
+                std::bit_cast<uint32_t>(push.centerExclusion), std::bit_cast<uint32_t>(push.aspect)});
+            DispatchBlur(cmd, softA, softB, {0u, std::bit_cast<uint32_t>(1.0f), 0u, 0u});
+            DispatchBlur(cmd, softB, softA, {1u, std::bit_cast<uint32_t>(1.0f), 0u, 0u});
+            DispatchBlur(cmd, softA, haloA, {4u, std::bit_cast<uint32_t>(1.0f), 0u, 0u});
+            DispatchBlur(cmd, haloA, haloB, {0u, std::bit_cast<uint32_t>(haloStep), 0u, 0u});
+            DispatchBlur(cmd, haloB, haloA, {1u, std::bit_cast<uint32_t>(haloStep), 0u, 0u});
+        }
+        else
+        {
+            cmd->clearTextureFloat(softA.tex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearTextureFloat(haloA.tex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+        }
+    }
+
+    void RecordSunCorona(nvrhi::ICommandList *cmd, const LensFlareTestPush &push)
+    {
+        const float coronaStep = std::clamp(static_cast<float>(SOFT_H) / 90.0f, 1.0f, 2.2f);
+        const float starAngle = push.cameraAngle * 0.3f;
+        DispatchBlur(cmd, sunBright, softB, {4u, std::bit_cast<uint32_t>(1.0f), 0u, 0u});
+        DispatchBlur(cmd, softB, sunCorona, {0u, std::bit_cast<uint32_t>(coronaStep), 0u, 0u});
+        DispatchBlur(cmd, sunCorona, softB, {1u, std::bit_cast<uint32_t>(coronaStep), 0u, 0u});
+        DispatchBlur(cmd, softB, sunCorona,
+            {5u, std::bit_cast<uint32_t>(coronaStep), std::bit_cast<uint32_t>(starAngle), 0u});
+    }
+
+    nvrhi::IDevice *device;
+    nvrhi::SamplerHandle sampler;
+    nvrhi::ComputePipelineHandle extractPipe, featurePipe, blurPipe;
+    nvrhi::TextureHandle srcTex, isSkyTex;
+    nvrhi::BufferHandle tmBuf;
+    ProbeLevel bright, sunBright, blindingBright, streakA, streakB, softA, softB, haloA, haloB, sunCorona, result;
+    nvrhi::BindingSetHandle srcSet, extractDstSet, tmSet, compSet;
+};
+
+void RequireWarmHuePreserved(const std::vector<float> &values, uint32_t x, uint32_t y, const char *label)
+{
+    const size_t idx = (size_t(y) * LensFlareProbe::DST_W + x) * 4u;
+    const float r = values[idx + 0u];
+    const float g = values[idx + 1u];
+    const float b = values[idx + 2u];
+    Require(r > 0.005f && r > g && g > b, label);
+}
+
+void CheckTrueColorFlareHues(LensFlareProbe &probe,
+                             const LensFlareTestPush &defaultPush)
+{
+    const std::array<float, 3> yellowRgb = {200.0f, 170.0f, 20.0f};
+    const std::array<float, 3> warmWhiteRgb = {200.0f, 184.0f, 150.0f};
+    for (const auto &lampColor : {yellowRgb, warmWhiteRgb})
+    {
+        auto coloredSun = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+        FillColoredRect(coloredSun, LensFlareProbe::SRC_W, 328u, 352u, 56u, 80u, lampColor);
+
+        auto sunFlare = probe.Run(coloredSun, defaultPush, 0.18f, true);
+        RequireWarmHuePreserved(sunFlare, 88u, 17u, "sun corona preserves warm solar hue");
+        RequireWarmHuePreserved(sunFlare, 44u, 46u, "sun rim arc preserves warm solar hue without blue shift");
+    }
+}
+
+void ExpectZeroFlareRgb(const std::vector<float> &values, const char *label)
+{
+    for (size_t i = 0; i < values.size(); i += 4)
+        for (size_t c = 0; c < 3; c++)
+            Require(values[i + c] < 1e-5f, label);
+}
+
+void CheckSunOnlyNonSkyRejection(LensFlareProbe &probe, const LensFlareTestPush &defaultPush)
+{
+    ExpectZeroFlareRgb(probe.Run(Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 2.0f), defaultPush, 0.005f, true),
+        "sub-threshold sky never triggers sun flare");
+
+    auto centerLamp = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+    FillRect(centerLamp, LensFlareProbe::SRC_W, 248u, 264u, 120u, 136u, 20.0f);
+    ExpectZeroFlareRgb(probe.Run(centerLamp, defaultPush, 1.5f, false),
+        "centered indoor lamp produces zero lens flare");
+
+    auto offAxisLamp = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+    FillRect(offAxisLamp, LensFlareProbe::SRC_W, 328u, 352u, 56u, 80u, 200.0f);
+    ExpectZeroFlareRgb(probe.Run(offAxisLamp, defaultPush, 0.18f, false),
+        "off-axis indoor lamp produces zero lens flare");
+
+    LensFlareTestPush anamorphicPush = defaultPush;
+    anamorphicPush.anamorphicIntensity = 0.35f;
+    auto blazingLamp = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+    FillRect(blazingLamp, LensFlareProbe::SRC_W, 248u, 264u, 120u, 136u, 300.0f);
+    ExpectZeroFlareRgb(probe.Run(blazingLamp, anamorphicPush, 0.18f, false),
+        "non-sky blazing lamp emits zero anamorphic or circular flare");
+
+    auto borderScene = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+    FillRect(borderScene, LensFlareProbe::SRC_W, 240u, 256u, 112u, 144u, 300.0f);
+    std::vector<uint8_t> borderMask(size_t(LensFlareProbe::SRC_W) * LensFlareProbe::SRC_H, 0u);
+    for (uint32_t y = 0; y < LensFlareProbe::SRC_H; y++)
+        for (uint32_t x = 256u; x < LensFlareProbe::SRC_W; x++)
+        {
+            const uint32_t cbX = ((x + (y & 1u)) & 1u) * (LensFlareProbe::SRC_W / 2u) + (x / 2u);
+            borderMask[size_t(y) * LensFlareProbe::SRC_W + cbX] = 1u;
+        }
+    ExpectZeroFlareRgb(probe.RunWithSkyMask(borderScene, borderMask, anamorphicPush, 0.18f),
+        "non-sky lamp touching sky border does not bleed flare into adjacent sky");
+}
+
+void CheckSphericalLensFlare(nvrhi::IDevice *device, const std::string &shaders)
+{
+    LensFlareProbe probe(device, shaders);
+    const LensFlareTestPush defaultPush;
+    const auto lumAt = [](const std::vector<float> &values, uint32_t x, uint32_t y) {
+        const size_t idx = (y * LensFlareProbe::DST_W + x) * 4u;
+        return std::max({values[idx], values[idx + 1], values[idx + 2]});
+    };
+
+    CheckSunOnlyNonSkyRejection(probe, defaultPush);
+
+    auto offAxisSun = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+    FillRect(offAxisSun, LensFlareProbe::SRC_W, 328u, 352u, 56u, 80u, 200.0f);
+    auto flare = probe.Run(offAxisSun, defaultPush, 0.18f, true);
+    const size_t centerIdx = (32u * LensFlareProbe::DST_W + 64u) * 4u;
+    const size_t rimIdx = (46u * LensFlareProbe::DST_W + 44u) * 4u;
+    LensFlareTestPush coronaOnlyPush = defaultPush;
+    coronaOnlyPush.ghostCount = 0u;
+    coronaOnlyPush.arcIntensity = 0.0f;
+    coronaOnlyPush.veilingIntensity = 0.0f;
+    auto coronaOnly = probe.Run(offAxisSun, coronaOnlyPush, 0.18f, true);
+    for (size_t c = 0; c < 3; c++)
+        Require(std::abs(flare[centerIdx + c] - coronaOnly[centerIdx + c]) < 1e-5f,
+            "off-axis sun ghosts and rim arc stay out of center crosshair");
+    Require(std::max(flare[rimIdx], flare[rimIdx + 2]) > 0.02f,
+        "off-axis intense sun produces circular rim arc");
+    Require(lumAt(flare, 42u, 44u) > 0.005f && lumAt(flare, 46u, 48u) > 0.005f,
+        "sun circular rim arc stays continuous across adjacent angles");
+
+    LensFlareTestPush rotatedPush = defaultPush;
+    rotatedPush.cameraAngle = 1.2f;
+    auto rotated = probe.Run(offAxisSun, rotatedPush, 0.18f, true);
+    Require(rotated[rimIdx] != flare[rimIdx], "cameraAngle modulates azimuthal solar shimmer");
+
+    LensFlareTestPush anamorphicPush = defaultPush;
+    anamorphicPush.anamorphicIntensity = 0.35f;
+    auto sunScene = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.8f);
+    FillRect(sunScene, LensFlareProbe::SRC_W, 248u, 264u, 120u, 136u, 300.0f);
+    auto sunFlare = probe.Run(sunScene, anamorphicPush, 0.18f, true);
+    const float sunRight = lumAt(sunFlare, 72u, 32u);
+    const float sunLeft = lumAt(sunFlare, 56u, 32u);
+    const float sunDown = lumAt(sunFlare, 64u, 40u);
+    const float sunUp = lumAt(sunFlare, 64u, 24u);
+    Require(sunRight > 0.02f && sunLeft > 0.02f && sunDown > 0.02f && sunUp > 0.02f,
+        "sun radiates 360-degree omni-directional corona glow");
+    Require(sunDown > sunRight * 0.65f && sunDown < sunRight * 1.45f,
+        "sun corona radiates isotropically rather than stretching into a horizontal strip");
+    Require(lumAt(sunFlare, 108u, 32u) < 1e-3f,
+        "sun produces zero distant horizontal bar");
+
+    CheckTrueColorFlareHues(probe, defaultPush);
+}
+
+void CheckLensFlareWidescreenFlank(nvrhi::IDevice *device, const std::string &shaders)
+{
+    LensFlareProbe probe(device, shaders);
+    auto flankScene = Image(LensFlareProbe::SRC_W, LensFlareProbe::SRC_H, 0.2f);
+    FillRect(flankScene, LensFlareProbe::SRC_W, 440u, 464u, 116u, 140u, 200.0f);
+
+    const auto channelPeakAt = [](const std::vector<float> &values, uint32_t x, uint32_t y) {
+        const size_t idx = (size_t(y) * LensFlareProbe::DST_W + x) * 4u;
+        return std::max({values[idx], values[idx + 1u], values[idx + 2u]});
+    };
+
+    const LensFlareTestPush defaultPush;
+    const auto fullFlare = probe.Run(flankScene, defaultPush, 0.18f, true);
+    Require(channelPeakAt(fullFlare, 64u, 32u) < 1e-5f,
+        "widescreen flank sun leaves screen center clean");
+    Require(channelPeakAt(fullFlare, 39u, 32u) > 0.005f,
+        "widescreen flank sun produces visible opposite rim arc at aspect=2.0");
+
+    LensFlareTestPush rimOnlyPush = defaultPush;
+    rimOnlyPush.ghostCount = 0u;
+    rimOnlyPush.veilingIntensity = 0.0f;
+    const auto rimOnly = probe.Run(flankScene, rimOnlyPush, 0.18f, true);
+    Require(channelPeakAt(rimOnly, 39u, 32u) > 0.005f,
+        "isolated widescreen rim arc stays visible for outer flank sun");
+
+    ExpectZeroFlareRgb(probe.Run(flankScene, defaultPush, 0.18f, false),
+        "non-sky widescreen flank lamp produces zero flare");
+}
+
+std::vector<float> ReadTextureR8(nvrhi::IDevice *device, nvrhi::ITexture *texture)
+{
+    auto desc = texture->getDesc();
+    Require(desc.format == nvrhi::Format::R8_UNORM, "supported R8 readback format");
+    desc.isUAV = false;
+    desc.keepInitialState = false;
+    auto staging = device->createStagingTexture(desc, nvrhi::CpuAccessMode::Read);
+    Require(staging != nullptr, "create R8 readback texture");
+    auto cmd = device->createCommandList();
+    cmd->open();
+    cmd->copyTexture(staging, nvrhi::TextureSlice(), texture, nvrhi::TextureSlice());
+    cmd->close();
+    device->executeCommandList(cmd);
+    Require(device->waitForIdle(), "wait for R8 texture");
+    size_t pitch = 0;
+    auto data = static_cast<const uint8_t *>(device->mapStagingTexture(staging,
+        nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    Require(data != nullptr, "map R8 texture");
+    std::vector<float> values(size_t(desc.width) * desc.height);
+    for (uint32_t y = 0; y < desc.height; y++)
+        for (uint32_t x = 0; x < desc.width; x++)
+            values[size_t(y) * desc.width + x] = float(data[y * pitch + x]) / 255.0f;
+    device->unmapStagingTexture(staging);
+    return values;
 }
 
 void CheckTaauHistoryReset(nvrhi::IDevice *device, const std::string &shaderFolder)
@@ -780,27 +1890,18 @@ void CheckTaauHistoryReset(nvrhi::IDevice *device, const std::string &shaderFold
         nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_FINAL)),
         nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_MOTION_DLSS)),
         nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_Q2_TAA_HISTORY_PREV)),
+        nvrhi::BindingLayoutItem::Texture_SRV(503),
         nvrhi::BindingLayoutItem::Sampler(SamplerBinding(FB_IMAGE_INDEX_Q2_TAA_HISTORY_PREV)),
     });
     auto uniformLayout = Layout(device, {nvrhi::BindingLayoutItem::ConstantBuffer(0)});
     auto pipeline = Pipeline(device, shaderFolder + "/CmQ2TAAU.comp.spv", {imageLayout, uniformLayout});
 
-    nvrhi::TextureDesc desc;
-    desc.width = desc.height = 32;
-    desc.format = nvrhi::Format::RGBA32_FLOAT;
-    desc.initialState = nvrhi::ResourceStates::ShaderResource;
-    desc.keepInitialState = true;
-    auto current = device->createTexture(desc);
-    desc.format = nvrhi::Format::RG16_FLOAT;
-    auto motion = device->createTexture(desc);
-    desc.format = nvrhi::Format::RGBA16_FLOAT;
-    auto previous = device->createTexture(desc);
-    desc.isUAV = true;
-    desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-    auto history = device->createTexture(desc);
-    desc.format = nvrhi::Format::RGBA16_FLOAT;
-    auto output = device->createTexture(desc);
-    Require(current && motion && previous && history && output, "create TAAU reset textures");
+    auto current = CreateTexture2D(device, 32, 32, nvrhi::Format::RGBA32_FLOAT, false);
+    auto motion = CreateTexture2D(device, 32, 32, nvrhi::Format::RG16_FLOAT, false);
+    auto previous = CreateTexture2D(device, 32, 32, nvrhi::Format::RGBA16_FLOAT, false);
+    auto reactiveTex = CreateTexture2D(device, 32, 32, nvrhi::Format::R8_UNORM, false);
+    auto history = CreateTexture2D(device, 32, 32, nvrhi::Format::RGBA16_FLOAT, true);
+    auto output = CreateTexture2D(device, 32, 32, nvrhi::Format::RGBA16_FLOAT, true);
 
     nvrhi::SamplerDesc samplerDesc;
     samplerDesc.setAllFilters(false).setAllAddressModes(nvrhi::SamplerAddressMode::Clamp);
@@ -811,6 +1912,7 @@ void CheckTaauHistoryReset(nvrhi::IDevice *device, const std::string &shaderFold
     images.addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_FINAL), current));
     images.addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_MOTION_DLSS), motion));
     images.addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_Q2_TAA_HISTORY_PREV), previous));
+    images.addItem(nvrhi::BindingSetItem::Texture_SRV(503, reactiveTex));
     images.addItem(nvrhi::BindingSetItem::Sampler(SamplerBinding(FB_IMAGE_INDEX_Q2_TAA_HISTORY_PREV), sampler));
     auto imageSet = device->createBindingSet(images, imageLayout);
 
@@ -820,10 +1922,9 @@ void CheckTaauHistoryReset(nvrhi::IDevice *device, const std::string &shaderFold
     bufferDesc.initialState = nvrhi::ResourceStates::ConstantBuffer;
     bufferDesc.keepInitialState = true;
     auto uniform = device->createBuffer(bufferDesc);
-    nvrhi::BindingSetDesc uniforms;
-    uniforms.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, uniform));
-    auto uniformSet = device->createBindingSet(uniforms, uniformLayout);
-    Require(imageSet && uniformSet, "create TAAU reset binding sets");
+    auto uniformSet = device->createBindingSet(nvrhi::BindingSetDesc()
+        .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, uniform)), uniformLayout);
+    Require(imageSet != nullptr && uniformSet != nullptr, "create TAAU reset binding sets");
 
     auto pixels = Image(32, 32, 0.1f);
     for (uint32_t y = 0; y < 32; y++)
@@ -831,16 +1932,16 @@ void CheckTaauHistoryReset(nvrhi::IDevice *device, const std::string &shaderFold
             for (uint32_t channel = 0; channel < 3; channel++)
                 pixels[(y * 32 + x) * 4 + channel] = (x + y) % 2 ? 0.9f : 0.1f;
 
-    float values[2] = {};
-    for (uint32_t reset = 0; reset < 2; reset++)
-    {
+    const auto runTaau = [&](uint32_t reset, uint8_t reactiveByte) {
         ShGlobalUniform frame = {};
         frame.renderWidth = frame.renderHeight = 32.0f;
         frame.upscaledRenderWidth = frame.upscaledRenderHeight = 32.0f;
         frame.restirParams[2] = reset;
+        std::vector<uint8_t> reactiveData(32u * 32u, reactiveByte);
         auto cmd = device->createCommandList();
         cmd->open();
         cmd->writeTexture(current, 0, 0, pixels.data(), 32 * sizeof(float) * 4);
+        cmd->writeTexture(reactiveTex, 0, 0, reactiveData.data(), 32);
         cmd->clearTextureFloat(motion, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
         cmd->clearTextureFloat(previous, nvrhi::AllSubresources, nvrhi::Color(0.5f, 0.5f, 0.5f, 1.f));
         cmd->writeBuffer(uniform, &frame, sizeof(frame));
@@ -852,12 +1953,648 @@ void CheckTaauHistoryReset(nvrhi::IDevice *device, const std::string &shaderFold
         cmd->dispatch(2, 2);
         cmd->close();
         device->executeCommandList(cmd);
-        const auto result = ReadTexture(device, output);
-        values[reset] = result[16 * 32 + 16];
+        return ReadTexture(device, output)[16 * 32 + 16];
+    };
+
+    Require(runTaau(0u, 0u) > 0.4f, "TAAU normally reuses valid history");
+    Require(std::abs(runTaau(0u, 255u) - 0.1f) < 0.005f, "TAAU reactive mask rejects stale history");
+    Require(std::abs(runTaau(1u, 0u) - 0.1f) < 0.005f, "UI-to-scene reset rejects previous TAAU history");
+}
+
+uint32_t CheckerboardIndex(uint32_t x, uint32_t y, uint32_t width)
+{
+    const uint32_t isOdd = (x + (y % 2u)) % 2u;
+    return y * width + isOdd * (width / 2u) + (x / 2u);
+}
+
+struct TestCameraTransforms
+{
+    std::array<float, 16> view{};
+    std::array<float, 16> invView{};
+    std::array<float, 16> projection{};
+    std::array<float, 16> invProjection{};
+};
+
+TestCameraTransforms BuildTestCamera(float yawRad)
+{
+    TestCameraTransforms cam{};
+    const float origin[3] = {0.0f, 0.0f, 0.0f};
+    Matrix::GetViewMatrix(cam.view.data(), origin, 0.0f, yawRad, 0.0f);
+    Matrix::Inverse(cam.invView.data(), cam.view.data());
+    Matrix::MakeProjectionMatrix(cam.projection.data(), 1.0f, 1.5707963f, 0.1f, 1000.0f);
+    Matrix::Inverse(cam.invProjection.data(), cam.projection.data());
+    return cam;
+}
+
+std::array<float, 4> MulMat4Vec4(const float *m, const float *v)
+{
+    std::array<float, 4> out{};
+    for (int r = 0; r < 4; r++)
+        out[r] = m[0 * 4 + r] * v[0] + m[1 * 4 + r] * v[1] + m[2 * 4 + r] * v[2] + m[3 * 4 + r] * v[3];
+    return out;
+}
+
+struct GpuDistortionPrimitiveTest
+{
+    float posRadius[4];
+    float axisHeight[4];
+    float params0[4];
+    float params1[4];
+};
+
+struct DistortionParamsTest
+{
+    float screenInfo[4];
+    float control0[4];
+    float waves0[4];
+    uint32_t counts[4];
+};
+
+class DistortionProbe
+{
+public:
+    static constexpr uint32_t W = 64;
+    static constexpr uint32_t H = 64;
+    static constexpr uint32_t FW = 32;
+    static constexpr uint32_t FH = 32;
+
+    DistortionProbe(nvrhi::IDevice *dev, const std::string &shaders) : device(dev)
+    {
+        auto accumFbLayout = Layout(device, {
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD)),
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION)),
+        });
+        auto applyFbLayout = Layout(device, {
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD)),
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION)),
+        });
+        auto guLayout = Layout(device, {nvrhi::BindingLayoutItem::ConstantBuffer(0)});
+        auto accumPassLayout = Layout(device, {
+            nvrhi::BindingLayoutItem::ConstantBuffer(0),
+            nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1),
+            nvrhi::BindingLayoutItem::Texture_UAV(2),
+        });
+        auto applyPassLayout = Layout(device, {
+            nvrhi::BindingLayoutItem::ConstantBuffer(0),
+            nvrhi::BindingLayoutItem::Texture_SRV(1),
+            nvrhi::BindingLayoutItem::Texture_SRV(2),
+            nvrhi::BindingLayoutItem::Sampler(3),
+            nvrhi::BindingLayoutItem::Texture_UAV(4),
+            nvrhi::BindingLayoutItem::Texture_UAV(5),
+        });
+        accumPipe = Pipeline(device, shaders + "/CmDistortionAccum.comp.spv",
+            {accumFbLayout, guLayout, accumPassLayout});
+        applyPipe = Pipeline(device, shaders + "/CmDistortionApply.comp.spv",
+            {applyFbLayout, guLayout, applyPassLayout});
+
+        depthTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
+        surfTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
+        hdrSrcTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
+        fieldTex = CreateTexture2D(device, FW, FH, nvrhi::Format::RGBA16_FLOAT, true);
+        outHdrTex = CreateTexture2D(device, W, H, nvrhi::Format::R11G11B10_FLOAT, true);
+        reactiveTex = CreateTexture2D(device, W, H, nvrhi::Format::R8_UNORM, true);
+        auto sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(true)
+            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+
+        nvrhi::BufferDesc cbuf;
+        cbuf.isConstantBuffer = true;
+        cbuf.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        cbuf.keepInitialState = true;
+        cbuf.byteSize = sizeof(ShGlobalUniform);
+        guBuf = device->createBuffer(cbuf);
+        cbuf.byteSize = sizeof(DistortionParamsTest);
+        paramsBuf = device->createBuffer(cbuf);
+
+        nvrhi::BufferDesc sbuf;
+        sbuf.byteSize = sizeof(GpuDistortionPrimitiveTest) * 64u;
+        sbuf.structStride = sizeof(GpuDistortionPrimitiveTest);
+        sbuf.initialState = nvrhi::ResourceStates::ShaderResource;
+        sbuf.keepInitialState = true;
+        primBuf = device->createBuffer(sbuf);
+
+        accumFbSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD), depthTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION), surfTex)), accumFbLayout);
+        applyFbSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD), depthTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION), surfTex)), applyFbLayout);
+        guSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, guBuf)), guLayout);
+        accumPassSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, paramsBuf))
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, primBuf))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(2, fieldTex)), accumPassLayout);
+        applyPassSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, paramsBuf))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(1, hdrSrcTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(2, fieldTex))
+            .addItem(nvrhi::BindingSetItem::Sampler(3, sampler))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(4, outHdrTex))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(5, reactiveTex)), applyPassLayout);
+        Require(accumFbSet && applyFbSet && guSet && accumPassSet && applyPassSet,
+            "create distortion probe binding sets");
     }
 
-    Require(values[0] > 0.4f, "TAAU normally reuses valid history");
-    Require(std::abs(values[1] - 0.1f) < 0.005f, "UI-to-scene reset rejects previous TAAU history");
+    void Run(const ShGlobalUniform &gu, const DistortionParamsTest &params,
+             const std::vector<GpuDistortionPrimitiveTest> &prims,
+             const std::vector<float> &depths, const std::vector<float> &surfaces,
+             const std::vector<float> &hdrPixels)
+    {
+        auto cmd = device->createCommandList();
+        cmd->open();
+        cmd->writeBuffer(guBuf, &gu, sizeof(gu));
+        cmd->writeBuffer(paramsBuf, &params, sizeof(params));
+        cmd->writeBuffer(primBuf, prims.data(), prims.size() * sizeof(GpuDistortionPrimitiveTest));
+        cmd->writeTexture(depthTex, 0, 0, depths.data(), size_t(W) * sizeof(float) * 4);
+        cmd->writeTexture(surfTex, 0, 0, surfaces.data(), size_t(W) * sizeof(float) * 4);
+        cmd->writeTexture(hdrSrcTex, 0, 0, hdrPixels.data(), size_t(W) * sizeof(float) * 4);
+
+        nvrhi::ComputeState s0;
+        s0.pipeline = accumPipe;
+        s0.addBindingSet(accumFbSet).addBindingSet(guSet).addBindingSet(accumPassSet);
+        cmd->setComputeState(s0);
+        cmd->dispatch((FW + 15) / 16, (FH + 15) / 16);
+
+        nvrhi::ComputeState s1;
+        s1.pipeline = applyPipe;
+        s1.addBindingSet(applyFbSet).addBindingSet(guSet).addBindingSet(applyPassSet);
+        cmd->setComputeState(s1);
+        cmd->dispatch((W + 15) / 16, (H + 15) / 16);
+        cmd->close();
+        device->executeCommandList(cmd);
+        Require(device->waitForIdle(), "run distortion probe");
+    }
+
+    nvrhi::IDevice *device;
+    nvrhi::ComputePipelineHandle accumPipe, applyPipe;
+    nvrhi::TextureHandle depthTex, surfTex, hdrSrcTex, fieldTex, outHdrTex, reactiveTex;
+    nvrhi::BufferHandle guBuf, paramsBuf, primBuf;
+    nvrhi::BindingSetHandle accumFbSet, applyFbSet, guSet, accumPassSet, applyPassSet;
+};
+
+bool InRect(uint32_t x, uint32_t y, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1)
+{
+    return x >= x0 && x < x1 && y >= y0 && y < y1;
+}
+
+void BuildDistortionSceneInputs(uint32_t width, uint32_t height,
+                                std::vector<float> &depths,
+                                std::vector<float> &surfaces,
+                                std::vector<float> &hdr)
+{
+    depths = Image(width, height, 20.0f);
+    surfaces = Image(width, height, 0.0f);
+    for (size_t i = 3; i < surfaces.size(); i += 4) surfaces[i] = 0.0f;
+    hdr = Image(width, height, 0.25f);
+
+    for (uint32_t y = 0; y < height; y++)
+    {
+        for (uint32_t x = 0; x < width; x++)
+        {
+            const size_t p = (size_t(y) * width + x) * 4u;
+            hdr[p] = 0.1f + 0.8f * (float(x) / float(width));
+            hdr[p + 1] = 0.1f + 0.8f * (float(y) / float(height));
+            hdr[p + 2] = 0.2f;
+            const uint32_t cb = CheckerboardIndex(x, y, width);
+            const bool isWall = InRect(x, y, 26u, 34u, 24u, 38u);
+            const bool isWeapon = InRect(x, y, 4u, 16u, 48u, 60u);
+            if (isWall || isWeapon) depths[cb * 4u] = 1.0f;
+            if (isWeapon)
+            {
+                surfaces[cb * 4u + 3u] = std::bit_cast<float>(uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON));
+                hdr[p] = 0.0f;
+                hdr[p + 1] = 1.0f;
+                hdr[p + 2] = 0.0f;
+            }
+        }
+    }
+}
+
+void VerifyDistortionOutputs(const std::vector<float> &outHdr,
+                             const std::vector<float> &reactive,
+                             const std::vector<float> &hdr)
+{
+    float maxClearReactive = 0.0f;
+    float maxClearDelta = 0.0f;
+    for (uint32_t y = 0; y < DistortionProbe::H; y++)
+    {
+        for (uint32_t x = 0; x < DistortionProbe::W; x++)
+        {
+            const size_t idx = size_t(y) * DistortionProbe::W + x;
+            const size_t p = idx * 4u;
+            Require(std::isfinite(outHdr[p]) && outHdr[p] >= 0.0f, "finite distorted HDR");
+            if (InRect(x, y, 4u, 16u, 48u, 60u))
+            {
+                Require(reactive[idx] == 0.0f, "first-person weapon has zero reactive mask");
+                Require(std::abs(outHdr[p + 1] - 1.0f) < 0.02f && outHdr[p] < 0.02f, "first-person weapon stays undistorted");
+            }
+            else if (InRect(x, y, 28u, 32u, 26u, 36u))
+            {
+                Require(reactive[idx] == 0.0f, "foreground wall occludes distant distortion");
+            }
+            else
+            {
+                maxClearReactive = std::max(maxClearReactive, reactive[idx]);
+                maxClearDelta = std::max(maxClearDelta, std::abs(outHdr[p] - hdr[p]));
+            }
+        }
+    }
+    Require(maxClearReactive > 0.1f, "active distortion writes reactive mask");
+    Require(maxClearDelta > 0.02f, "active distortion refracts HDR scene");
+}
+
+void CheckHdrDistortionAndReactiveMask(nvrhi::IDevice *device, const std::string &shaders)
+{
+    DistortionProbe probe(device, shaders);
+    const TestCameraTransforms cam = BuildTestCamera(0.0f);
+    ShGlobalUniform gu{};
+    std::memcpy(gu.view, cam.view.data(), sizeof(gu.view));
+    std::memcpy(gu.invView, cam.invView.data(), sizeof(gu.invView));
+    std::memcpy(gu.projection, cam.projection.data(), sizeof(gu.projection));
+    std::memcpy(gu.invProjection, cam.invProjection.data(), sizeof(gu.invProjection));
+    gu.renderWidth = static_cast<float>(DistortionProbe::W);
+    gu.renderHeight = static_cast<float>(DistortionProbe::H);
+    gu.rayLength = 1000.0f;
+    gu.time = 0.5f;
+    gu.worldUpVector[1] = 1.0f;
+
+    std::vector<float> depths;
+    std::vector<float> surfaces;
+    std::vector<float> hdr;
+    BuildDistortionSceneInputs(DistortionProbe::W, DistortionProbe::H, depths, surfaces, hdr);
+
+    const std::vector<GpuDistortionPrimitiveTest> prims = {
+        { {0.0f, -0.5f, -5.0f, 1.5f}, {0.0f, 1.0f, 0.0f, 2.0f}, {2.5f, 1.5f, 1.0f, 0.5f}, {0.0f, 0.2f, 1.0f, 0.3f} },
+        { {-2.0f, 0.0f, -6.0f, 2.0f}, {0.0f, 0.0f, 0.0f, 0.8f}, {3.0f, 1.0f, 1.0f, 0.8f}, {1.0f, 0.6f, 1.0f, 0.0f} },
+    };
+    const DistortionParamsTest params{
+        {64.0f, 64.0f, 32.0f, 32.0f},
+        {18.0f, 1.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {2u, 1u, 0u, 0u},
+    };
+
+    probe.Run(gu, params, prims, depths, surfaces, hdr);
+    const auto outHdr = ReadTextureRGBA(device, probe.outHdrTex);
+    const auto reactive = ReadTextureR8(device, probe.reactiveTex);
+    VerifyDistortionOutputs(outHdr, reactive, hdr);
+
+    const std::vector<float> blackHdr = Image(DistortionProbe::W, DistortionProbe::H, 0.0f);
+    probe.Run(gu, params, prims, depths, surfaces, blackHdr);
+    const auto blackOutHdr = ReadTextureRGBA(device, probe.outHdrTex);
+    for (size_t i = 0; i < blackOutHdr.size(); i += 4)
+    {
+        for (size_t c = 0; c < 3; c++)
+        {
+            Require(blackOutHdr[i + c] <= 1e-5f,
+                "shockwave rim highlight modulates scene light without grey washout on black background");
+        }
+    }
+
+    const std::vector<GpuDistortionPrimitiveTest> boxPrims = {
+        { {0.0f, -0.35f, -5.0f, 0.0f}, {2.5f, 1.5f, 1.5f, 3.0f}, {18.0f, 0.7f, 1.0f, 0.4f}, {3.0f, 0.0f, 1.0f, 0.5f} },
+    };
+    const DistortionParamsTest boxParams{
+        {64.0f, 64.0f, 32.0f, 32.0f},
+        {18.0f, 1.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {1u, 1u, 0u, 0u},
+    };
+    probe.Run(gu, boxParams, boxPrims, depths, surfaces, hdr);
+    VerifyDistortionOutputs(ReadTextureRGBA(device, probe.outHdrTex),
+                            ReadTextureR8(device, probe.reactiveTex), hdr);
+    probe.Run(gu, boxParams, boxPrims, depths, surfaces, blackHdr);
+    const auto blackBoxHdr = ReadTextureRGBA(device, probe.outHdrTex);
+    for (size_t i = 0; i < blackBoxHdr.size(); i += 4)
+    {
+        Require(blackBoxHdr[i] <= 1e-5f && blackBoxHdr[i + 1] <= 1e-5f && blackBoxHdr[i + 2] <= 1e-5f,
+            "HeatBox preserves pure black background");
+    }
+}
+
+struct MotionBlurExtraInputs
+{
+    const std::vector<uint16_t> *throughputHalf = nullptr;
+    const std::vector<uint8_t> *isSky = nullptr;
+    bool blurWeapon = false;
+};
+
+class MotionBlurProbe
+{
+public:
+    static constexpr uint32_t W = 64;
+    static constexpr uint32_t H = 64;
+    static constexpr uint32_t TW = 4;
+    static constexpr uint32_t TH = 4;
+
+    MotionBlurProbe(nvrhi::IDevice *dev, const std::string &shaders) : device(dev)
+    {
+        auto velFbLayout = Layout(device, {
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_MOTION_DLSS)),
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION)),
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD)),
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_THROUGHPUT)),
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_IS_SKY)),
+        });
+        auto guLayout = Layout(device, {nvrhi::BindingLayoutItem::ConstantBuffer(0)});
+        auto velOutLayout = Layout(device, {
+            nvrhi::BindingLayoutItem::Texture_UAV(0),
+            nvrhi::BindingLayoutItem::Texture_UAV(1),
+        });
+        auto pushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 16)});
+        velPipe = Pipeline(device, shaders + "/CmMotionBlurVelocity.comp.spv",
+            {velFbLayout, guLayout, velOutLayout, pushLayout});
+
+        auto nbLayout = Layout(device, {
+            nvrhi::BindingLayoutItem::Texture_SRV(0),
+            nvrhi::BindingLayoutItem::Texture_UAV(1),
+        });
+        nbPipe = Pipeline(device, shaders + "/CmMotionBlurNeighborMax.comp.spv", {nbLayout, pushLayout});
+
+        auto applyFbLayout = Layout(device, {
+            nvrhi::BindingLayoutItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG)),
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_UPSCALED_PING)),
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD)),
+            nvrhi::BindingLayoutItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION)),
+        });
+        auto applyInLayout = Layout(device, {
+            nvrhi::BindingLayoutItem::Texture_SRV(0),
+            nvrhi::BindingLayoutItem::Texture_SRV(1),
+            nvrhi::BindingLayoutItem::Sampler(2),
+        });
+        applyPipe = Pipeline(device, shaders + "/CmMotionBlurApply.comp.spv",
+            {applyFbLayout, guLayout, applyInLayout, pushLayout});
+
+        motionTex = CreateTexture2D(device, W, H, nvrhi::Format::RG32_FLOAT, false);
+        surfTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
+        depthTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
+        throughputTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, false);
+        isSkyTex = CreateTexture2D(device, W, H, nvrhi::Format::R8_UINT, false);
+        pingTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, false);
+        pongTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, true);
+        objVelTex = CreateTexture2D(device, W, H, nvrhi::Format::RG16_FLOAT, true);
+        tileMaxTex = CreateTexture2D(device, TW, TH, nvrhi::Format::RG16_FLOAT, true);
+        nbMaxTex = CreateTexture2D(device, TW, TH, nvrhi::Format::RG16_FLOAT, true);
+        auto sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(true)
+            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+
+        nvrhi::BufferDesc cbuf;
+        cbuf.byteSize = sizeof(ShGlobalUniform);
+        cbuf.isConstantBuffer = true;
+        cbuf.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        cbuf.keepInitialState = true;
+        guBuf = device->createBuffer(cbuf);
+
+        velFbSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_MOTION_DLSS), motionTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION), surfTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD), depthTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_THROUGHPUT), throughputTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_IS_SKY), isSkyTex)), velFbLayout);
+        guSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, guBuf)), guLayout);
+        velOutSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(0, objVelTex))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, tileMaxTex)), velOutLayout);
+        nbSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, tileMaxTex))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, nbMaxTex)), nbLayout);
+        applyFbSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG), pongTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_UPSCALED_PING), pingTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_DEPTH_WORLD), depthTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(SrvBinding(FB_IMAGE_INDEX_SURFACE_POSITION), surfTex)), applyFbLayout);
+        applyInSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, objVelTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(1, nbMaxTex))
+            .addItem(nvrhi::BindingSetItem::Sampler(2, sampler)), applyInLayout);
+        Require(velFbSet && guSet && velOutSet && nbSet && applyFbSet && applyInSet,
+            "create motion blur probe binding sets");
+    }
+
+    std::vector<float> Run(const ShGlobalUniform &gu, const std::vector<float> &motions,
+                           const std::vector<float> &surfaces, const std::vector<float> &depths,
+                           const std::vector<float> &pingPixels,
+                           const MotionBlurExtraInputs &extra = {})
+    {
+        const std::vector<uint16_t> zeroThroughput(size_t(W) * H * 4u, 0u);
+        const std::vector<uint8_t> zeroSky(size_t(W) * H, 0u);
+        const auto &throughputData = extra.throughputHalf != nullptr ? *extra.throughputHalf : zeroThroughput;
+        const auto &skyData = extra.isSky != nullptr ? *extra.isSky : zeroSky;
+
+        auto cmd = device->createCommandList();
+        cmd->open();
+        cmd->writeBuffer(guBuf, &gu, sizeof(gu));
+        cmd->writeTexture(motionTex, 0, 0, motions.data(), size_t(W) * sizeof(float) * 2);
+        cmd->writeTexture(surfTex, 0, 0, surfaces.data(), size_t(W) * sizeof(float) * 4);
+        cmd->writeTexture(depthTex, 0, 0, depths.data(), size_t(W) * sizeof(float) * 4);
+        cmd->writeTexture(throughputTex, 0, 0, throughputData.data(), size_t(W) * sizeof(uint16_t) * 4u);
+        cmd->writeTexture(isSkyTex, 0, 0, skyData.data(), size_t(W));
+        const auto packedPing = PackRGBA16F(pingPixels);
+        cmd->writeTexture(pingTex, 0, 0, packedPing.data(), size_t(W) * 4u * sizeof(uint16_t));
+
+        const uint32_t weaponFlag = extra.blurWeapon ? 1u : 0u;
+        const uint32_t velPush[4] = {std::bit_cast<uint32_t>(1.0f), std::bit_cast<uint32_t>(0.0f),
+            std::bit_cast<uint32_t>(24.0f), weaponFlag};
+        nvrhi::ComputeState s0;
+        s0.pipeline = velPipe;
+        s0.addBindingSet(velFbSet).addBindingSet(guSet).addBindingSet(velOutSet);
+        cmd->setComputeState(s0);
+        cmd->setPushConstants(velPush, sizeof(velPush));
+        cmd->dispatch(TW, TH);
+
+        const float nbPush[4] = {float(W), float(H), 0.0f, 0.0f};
+        nvrhi::ComputeState s1;
+        s1.pipeline = nbPipe;
+        s1.addBindingSet(nbSet);
+        cmd->setComputeState(s1);
+        cmd->setPushConstants(nbPush, sizeof(nbPush));
+        cmd->dispatch(1, 1);
+
+        const uint32_t applyPush[4] = {8u, weaponFlag, 0u, 0u};
+        nvrhi::ComputeState s2;
+        s2.pipeline = applyPipe;
+        s2.addBindingSet(applyFbSet).addBindingSet(guSet).addBindingSet(applyInSet);
+        cmd->setComputeState(s2);
+        cmd->setPushConstants(applyPush, sizeof(applyPush));
+        cmd->dispatch(TW, TH);
+        cmd->close();
+        device->executeCommandList(cmd);
+        return ReadTextureRGBA(device, pongTex);
+    }
+
+    nvrhi::IDevice *device;
+    nvrhi::ComputePipelineHandle velPipe, nbPipe, applyPipe;
+    nvrhi::TextureHandle motionTex, surfTex, depthTex, throughputTex, isSkyTex;
+    nvrhi::TextureHandle pingTex, pongTex, objVelTex, tileMaxTex, nbMaxTex;
+    nvrhi::BufferHandle guBuf;
+    nvrhi::BindingSetHandle velFbSet, guSet, velOutSet, nbSet, applyFbSet, applyInSet;
+};
+
+void CheckPerObjectMotionBlur(nvrhi::IDevice *device, const std::string &shaders)
+{
+    MotionBlurProbe probe(device, shaders);
+    const TestCameraTransforms curCam = BuildTestCamera(0.15f);
+    const TestCameraTransforms prevCam = BuildTestCamera(0.0f);
+
+    ShGlobalUniform gu{};
+    std::memcpy(gu.view, curCam.view.data(), sizeof(gu.view));
+    std::memcpy(gu.invView, curCam.invView.data(), sizeof(gu.invView));
+    std::memcpy(gu.viewPrev, prevCam.view.data(), sizeof(gu.viewPrev));
+    std::memcpy(gu.projection, curCam.projection.data(), sizeof(gu.projection));
+    std::memcpy(gu.invProjection, curCam.invProjection.data(), sizeof(gu.invProjection));
+    std::memcpy(gu.projectionPrev, prevCam.projection.data(), sizeof(gu.projectionPrev));
+    gu.renderWidth = gu.upscaledRenderWidth = static_cast<float>(MotionBlurProbe::W);
+    gu.renderHeight = gu.upscaledRenderHeight = static_cast<float>(MotionBlurProbe::H);
+    gu.rayLength = 1000.0f;
+
+    std::vector<float> motions(size_t(MotionBlurProbe::W) * MotionBlurProbe::H * 2u, 0.0f);
+    auto depths = Image(MotionBlurProbe::W, MotionBlurProbe::H, 10.0f);
+    auto surfaces = Image(MotionBlurProbe::W, MotionBlurProbe::H, 0.0f);
+    auto ping = Image(MotionBlurProbe::W, MotionBlurProbe::H, 0.0f);
+    FillRect(ping, MotionBlurProbe::W, 8u, 10u, 24u, 40u, 1.0f);
+    FillRect(ping, MotionBlurProbe::W, 48u, 50u, 24u, 40u, 1.0f);
+
+    for (uint32_t y = 0; y < MotionBlurProbe::H; y++)
+    {
+        for (uint32_t x = 0; x < MotionBlurProbe::W; x++)
+        {
+            const float ndc[4] = {(float(x) + 0.5f) / float(MotionBlurProbe::W) * 2.0f - 1.0f,
+                                  (float(y) + 0.5f) / float(MotionBlurProbe::H) * 2.0f - 1.0f, 1.0f, 1.0f};
+            const auto target = MulMat4Vec4(curCam.invProjection.data(), ndc);
+            const float invW = std::abs(target[3]) > 1e-4f ? (1.0f / target[3]) : 1.0f;
+            float dirLocal[4] = {target[0] * invW, target[1] * invW, target[2] * invW, 0.0f};
+            const float len = std::sqrt(dirLocal[0] * dirLocal[0] + dirLocal[1] * dirLocal[1] + dirLocal[2] * dirLocal[2]);
+            for (int c = 0; c < 3; c++) dirLocal[c] /= len;
+            const auto rayDir = MulMat4Vec4(curCam.invView.data(), dirLocal);
+            const float worldPt[4] = {rayDir[0] * 10.0f, rayDir[1] * 10.0f, rayDir[2] * 10.0f, 1.0f};
+
+            const uint32_t cb = CheckerboardIndex(x, y, MotionBlurProbe::W);
+            surfaces[cb * 4u + 0u] = worldPt[0];
+            surfaces[cb * 4u + 1u] = worldPt[1];
+            surfaces[cb * 4u + 2u] = worldPt[2];
+            surfaces[cb * 4u + 3u] = 0.0f;
+
+            const auto vCur = MulMat4Vec4(curCam.view.data(), worldPt);
+            const auto cCur = MulMat4Vec4(curCam.projection.data(), vCur.data());
+            const auto vPrev = MulMat4Vec4(prevCam.view.data(), worldPt);
+            const auto cPrev = MulMat4Vec4(prevCam.projection.data(), vPrev.data());
+            const float camMx = (cPrev[0] / cPrev[3] - cCur[0] / cCur[3]) * 0.5f;
+            const float camMy = (cPrev[1] / cPrev[3] - cCur[1] / cCur[3]) * 0.5f;
+
+            const bool movingObj = InRect(x, y, 40u, 58u, 20u, 44u);
+            const size_t mIdx = (size_t(y) * MotionBlurProbe::W + x) * 2u;
+            motions[mIdx] = camMx + (movingObj ? 0.25f : 0.0f);
+            motions[mIdx + 1u] = camMy;
+        }
+    }
+
+    const auto pong = probe.Run(gu, motions, surfaces, depths, ping);
+    for (float v : pong) Require(std::isfinite(v) && v >= 0.0f, "finite motion blur output");
+
+    const size_t staticWhite = (32u * MotionBlurProbe::W + 8u) * 4u;
+    const size_t staticDark = (32u * MotionBlurProbe::W + 6u) * 4u;
+    Require(std::abs(pong[staticWhite] - 1.0f) < 1e-3f && pong[staticDark] < 1e-3f,
+        "camera rotation does not blur static world pixels");
+
+    const size_t movingStreak = (32u * MotionBlurProbe::W + 45u) * 4u;
+    Require(pong[movingStreak] > 0.05f, "moving object blurs smoothly along object velocity");
+}
+
+void CheckMotionBlurMirrorAndWeaponGuard(nvrhi::IDevice *device, const std::string &shaders)
+{
+    MotionBlurProbe probe(device, shaders);
+    const TestCameraTransforms curCam = BuildTestCamera(0.15f);
+    const TestCameraTransforms prevCam = BuildTestCamera(0.0f);
+
+    ShGlobalUniform gu{};
+    std::memcpy(gu.view, curCam.view.data(), sizeof(gu.view));
+    std::memcpy(gu.invView, curCam.invView.data(), sizeof(gu.invView));
+    std::memcpy(gu.viewPrev, prevCam.view.data(), sizeof(gu.viewPrev));
+    std::memcpy(gu.projection, curCam.projection.data(), sizeof(gu.projection));
+    std::memcpy(gu.invProjection, curCam.invProjection.data(), sizeof(gu.invProjection));
+    std::memcpy(gu.projectionPrev, prevCam.projection.data(), sizeof(gu.projectionPrev));
+    gu.renderWidth = gu.upscaledRenderWidth = static_cast<float>(MotionBlurProbe::W);
+    gu.renderHeight = gu.upscaledRenderHeight = static_cast<float>(MotionBlurProbe::H);
+    gu.rayLength = 1000.0f;
+
+    std::vector<float> motions(size_t(MotionBlurProbe::W) * MotionBlurProbe::H * 2u, 0.0f);
+    std::vector<uint16_t> throughputHalf(size_t(MotionBlurProbe::W) * MotionBlurProbe::H * 4u, 0u);
+    auto depths = Image(MotionBlurProbe::W, MotionBlurProbe::H, 10.0f);
+    auto surfaces = Image(MotionBlurProbe::W, MotionBlurProbe::H, 0.0f);
+    auto ping = Image(MotionBlurProbe::W, MotionBlurProbe::H, 0.0f);
+    FillRect(ping, MotionBlurProbe::W, 8u, 12u, 20u, 30u, 1.0f);
+    FillRect(ping, MotionBlurProbe::W, 32u, 37u, 22u, 42u, 1.0f);
+    FillRect(ping, MotionBlurProbe::W, 42u, 56u, 22u, 42u, 1.0f);
+
+    for (uint32_t y = 0; y < MotionBlurProbe::H; y++)
+    {
+        for (uint32_t x = 0; x < MotionBlurProbe::W; x++)
+        {
+            const float ndc[4] = {(float(x) + 0.5f) / float(MotionBlurProbe::W) * 2.0f - 1.0f,
+                                  (float(y) + 0.5f) / float(MotionBlurProbe::H) * 2.0f - 1.0f, 1.0f, 1.0f};
+            const auto target = MulMat4Vec4(curCam.invProjection.data(), ndc);
+            const float invW = std::abs(target[3]) > 1e-4f ? (1.0f / target[3]) : 1.0f;
+            float dirLocal[4] = {target[0] * invW, target[1] * invW, target[2] * invW, 0.0f};
+            const float len = std::sqrt(dirLocal[0] * dirLocal[0] + dirLocal[1] * dirLocal[1] + dirLocal[2] * dirLocal[2]);
+            for (int c = 0; c < 3; c++) dirLocal[c] /= len;
+            const auto rayDir = MulMat4Vec4(curCam.invView.data(), dirLocal);
+            const float worldPt[4] = {rayDir[0] * 10.0f, rayDir[1] * 10.0f, rayDir[2] * 10.0f, 1.0f};
+
+            const uint32_t cb = CheckerboardIndex(x, y, MotionBlurProbe::W);
+            const bool isMirror = InRect(x, y, 0u, 16u, 16u, 32u);
+            const bool isWeapon = InRect(x, y, 32u, 42u, 22u, 42u);
+            const bool isMovingWorld = InRect(x, y, 42u, 56u, 22u, 42u);
+            surfaces[cb * 4u + 0u] = worldPt[0];
+            surfaces[cb * 4u + 1u] = worldPt[1];
+            surfaces[cb * 4u + 2u] = worldPt[2];
+            surfaces[cb * 4u + 3u] = isWeapon
+                ? std::bit_cast<float>(uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON))
+                : 0.0f;
+            if (isWeapon) depths[cb * 4u] = 1.0f;
+            if (isMirror) throughputHalf[size_t(cb) * 4u + 3u] = 0x3C00u;
+
+            const auto vCur = MulMat4Vec4(curCam.view.data(), worldPt);
+            const auto cCur = MulMat4Vec4(curCam.projection.data(), vCur.data());
+            const auto vPrev = MulMat4Vec4(prevCam.view.data(), worldPt);
+            const auto cPrev = MulMat4Vec4(prevCam.projection.data(), vPrev.data());
+            const float camMx = (cPrev[0] / cPrev[3] - cCur[0] / cCur[3]) * 0.5f;
+            const float camMy = (cPrev[1] / cPrev[3] - cCur[1] / cCur[3]) * 0.5f;
+
+            const size_t mIdx = (size_t(y) * MotionBlurProbe::W + x) * 2u;
+            const float offset = (isMirror || isWeapon || isMovingWorld) ? 0.25f : 0.0f;
+            motions[mIdx] = camMx + offset;
+            motions[mIdx + 1u] = camMy;
+        }
+    }
+
+    const MotionBlurExtraInputs extra{&throughputHalf, nullptr, false};
+    const auto pong = probe.Run(gu, motions, surfaces, depths, ping, extra);
+    for (float v : pong)
+    {
+        Require(std::isfinite(v), "finite mirror/weapon motion blur output");
+        Require(v >= 0.0f, "non-negative mirror/weapon motion blur output");
+    }
+
+    const size_t mirrorWhite = (24u * MotionBlurProbe::W + 8u) * 4u;
+    const size_t mirrorDark = (24u * MotionBlurProbe::W + 7u) * 4u;
+    Require(std::abs(pong[mirrorWhite] - 1.0f) < 1e-3f,
+        "mirror white pixel keeps exact value with throughput.a=1 under camera rotation");
+    Require(pong[mirrorDark] < 1e-3f,
+        "mirror dark neighbor gets zero blur with throughput.a=1 under camera rotation");
+
+    const size_t weaponWhite = (32u * MotionBlurProbe::W + 36u) * 4u;
+    const size_t weaponDarkNearWeapon = (32u * MotionBlurProbe::W + 37u) * 4u;
+    const size_t weaponEdgeAdjacentToMoving = (32u * MotionBlurProbe::W + 41u) * 4u;
+    Require(std::abs(pong[weaponWhite] - 1.0f) < 1e-3f,
+        "FIRST_PERSON weapon pixel keeps exact value when blurFirstPersonWeapon is off");
+    Require(pong[weaponDarkNearWeapon] < 1e-3f,
+        "FIRST_PERSON weapon interior edge gets zero self-blur");
+    Require(pong[weaponEdgeAdjacentToMoving] < 1e-3f,
+        "FIRST_PERSON weapon boundary gets zero bleed from moving world neighbor");
+
+    const size_t movingWorldStreak = (32u * MotionBlurProbe::W + 57u) * 4u;
+    Require(pong[movingWorldStreak] > 0.05f, "moving world neighbor still blurs outside weapon guard");
 }
 
 }
@@ -917,15 +2654,25 @@ int main(int argc, char **argv)
             Require(std::abs(tm.avgLuminance - 0.25f) < 0.015f, "percentiles reject bright outliers");
             CheckVignette(device, argv[1]);
             CheckFilmGrain(device, argv[1]);
+            CheckCasAndColorGrading(device, argv[1]);
             CheckColorCompositing(device, argv[2]);
             CheckGameplayColor(device, argv[1]);
+            CheckBilinearEffects(device, argv[1]);
+            CheckWaterDrops(device, argv[1]);
             CheckNearDof(device, argv[2]);
             CheckLocalExposure(device, argv[2]);
+            CheckBloom13TapKaris(device, argv[1]);
+            CheckBloomSubpixelStabilityAndBlue(device, argv[1]);
+            CheckSphericalLensFlare(device, argv[1]);
+            CheckLensFlareWidescreenFlank(device, argv[1]);
             CheckTaauHistoryReset(device, argv[1]);
+            CheckHdrDistortionAndReactiveMask(device, argv[1]);
+            CheckPerObjectMotionBlur(device, argv[1]);
+            CheckMotionBlurMirrorAndWeaponGuard(device, argv[1]);
         }
         Require(device->waitForIdle(), "finish GPU tests");
         Require(gpu.errors.load() == 0, "Vulkan validation errors");
-        std::cout << "PASS: histogram, adaptation, local exposure, vignette, film grain, color compositing, gameplay tint, near weapon DOF and TAAU history reset\n";
+        std::cout << "PASS: histogram, adaptation, local exposure, post-finish (vignette, grain, CAS, grading, feedback), bilinear effects, bloom, lens flare, near DOF, TAAU reactive mask, HDR distortion and motion blur\n";
         return 0;
     }
     catch (const std::exception &e)

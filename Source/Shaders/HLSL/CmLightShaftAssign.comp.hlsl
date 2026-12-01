@@ -18,22 +18,43 @@
 #define DESC_SET_LIGHT_SHAFT_LISTS 1
 #define DESC_SET_GLOBAL_UNIFORM 2
 #define DESC_SET_TLAS 3
+#define DESC_SET_LIGHT_SHAFT_SMOKE 4
 
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "LightShafts.hlsli"
+#include "VolumetricSmokeCommon.hlsli"
 
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_PARAMS)]] ConstantBuffer<LightShaftVolumeParams_BT> params;
 [[vk::binding(3, DESC_SET_LIGHT_SHAFT_PARAMS)]] RWStructuredBuffer<uint> rayCounter;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_LISTS)]] RWStructuredBuffer<uint> lightLists;
 [[vk::binding(1, DESC_SET_LIGHT_SHAFT_LISTS)]] RWStructuredBuffer<float> sunVisibility;
 [[vk::binding(0, DESC_SET_TLAS)]] RaytracingAccelerationStructure topLevelAS;
+[[vk::binding(0, DESC_SET_LIGHT_SHAFT_SMOKE)]] StructuredBuffer<ShVolumetricSmokePuff> smokePuffs;
+[[vk::binding(1, DESC_SET_LIGHT_SHAFT_SMOKE)]] RWStructuredBuffer<uint> smokeLists;
 
-float3 lightShaftVolumePoint(float2 cellUv, float zNorm)
+float3 lightShaftVolumeRayDir(float2 cellUv)
 {
     const float2 ndc = cellUv * 2.0 - 1.0;
     float4 farPoint = mul(globalUniform.volumeViewProjInv, float4(ndc, 1.0, 1.0));
     farPoint.xyz *= abs(farPoint.w) > 1e-6 ? (1.0 / farPoint.w) : 1.0;
-    const float3 direction = normalize(farPoint.xyz - globalUniform.cameraPosition.xyz);
+    return normalize(farPoint.xyz - globalUniform.cameraPosition.xyz);
+}
+
+float3 lightShaftFrustumNormal(float3 a, float3 b, float3 centerDir)
+{
+    const float3 c = cross(a, b);
+    const float len2 = dot(c, c);
+    if (len2 <= 1e-12)
+    {
+        return centerDir;
+    }
+    const float3 n = c * rsqrt(len2);
+    return dot(n, centerDir) < 0.0 ? -n : n;
+}
+
+float3 lightShaftVolumePoint(float2 cellUv, float zNorm)
+{
+    const float3 direction = lightShaftVolumeRayDir(cellUv);
     const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
     const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
     const float distance = nearPlane + (farPlane - nearPlane) * zNorm * zNorm;
@@ -202,4 +223,57 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     sunVisibility[clusterIndex] = sun;
+
+    const float3 camPos = globalUniform.cameraPosition.xyz;
+    const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
+    const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
+    const float radialMin = nearPlane + (farPlane - nearPlane) * t0 * t0;
+    const float radialMax = nearPlane + (farPlane - nearPlane) * t1 * t1;
+    const float3 dir00 = lightShaftVolumeRayDir(uv0);
+    const float3 dir10 = lightShaftVolumeRayDir(float2(uv1.x, uv0.y));
+    const float3 dir11 = lightShaftVolumeRayDir(uv1);
+    const float3 dir01 = lightShaftVolumeRayDir(float2(uv0.x, uv1.y));
+    const float3 dirCenter = normalize(dir00 + dir10 + dir11 + dir01);
+    const float minCos = min(min(dot(dir00, dirCenter), dot(dir10, dirCenter)),
+                             min(dot(dir11, dirCenter), dot(dir01, dirCenter)));
+    const float3 norm0 = lightShaftFrustumNormal(dir10, dir00, dirCenter);
+    const float3 norm1 = lightShaftFrustumNormal(dir11, dir10, dirCenter);
+    const float3 norm2 = lightShaftFrustumNormal(dir01, dir11, dirCenter);
+    const float3 norm3 = lightShaftFrustumNormal(dir00, dir01, dirCenter);
+
+    const uint smokeCap = max(params.smokeClusterCapacity, 1u);
+    const uint smokeBase = clusterIndex * (1u + smokeCap);
+    uint smokeCount = 0u;
+    const uint totalPuffs = min(params.smokePuffCount, MAX_VOLUMETRIC_SMOKE_PUFFS);
+
+    for (uint si = 0u; si < totalPuffs; si++)
+    {
+        const uint pIdx = totalPuffs - 1u - si;
+        const float4 cr = smokePuffs[pIdx].centerRadius;
+        const float r = cr.w;
+        if (r > 1e-5)
+        {
+            const float3 rel = cr.xyz - camPos;
+            const float vLen = length(rel);
+            const bool radialHit = (vLen + r >= radialMin) && (vLen - r <= radialMax);
+            const bool frustumHit =
+                dot(rel, dirCenter) + r >= radialMin * minCos &&
+                dot(norm0, rel) >= -r &&
+                dot(norm1, rel) >= -r &&
+                dot(norm2, rel) >= -r &&
+                dot(norm3, rel) >= -r;
+            const float3 closest = clamp(cr.xyz, clusterMin, clusterMax);
+            const float3 diff = cr.xyz - closest;
+            if (radialHit && frustumHit && dot(diff, diff) <= r * r)
+            {
+                if (smokeCount < smokeCap)
+                {
+                    smokeLists[smokeBase + 1u + smokeCount] = pIdx;
+                    smokeCount++;
+                }
+            }
+        }
+    }
+
+    smokeLists[smokeBase] = smokeCount;
 }

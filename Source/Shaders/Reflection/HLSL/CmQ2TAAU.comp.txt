@@ -171,6 +171,10 @@ UniformConstant
 sampler
 === descriptor set 0 binding 390: storage class
 UniformConstant
+=== descriptor set 0 binding 503
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 503: storage class
+UniformConstant
 === descriptor set 1 binding 0
 struct
 === descriptor set 1 binding 0: storage class

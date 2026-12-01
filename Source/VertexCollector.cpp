@@ -24,6 +24,8 @@
 #include "Generated/ShaderCommonC.h"
 #include "Matrix.h"
 #include "SubsurfacePacking.h"
+#include "WaterPacking.h"
+#include "WaterSmoothing.h"
 
 using namespace qray;
 
@@ -61,6 +63,25 @@ namespace
         }
     }
 
+    void ApplyWaterInstanceParams( const QrGeometryUploadInfo &info,
+                                   ShGeometryInstance         &geomInfo )
+    {
+        const bool enabled =
+            ( info.flags & QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT ) != 0 &&
+            IsWaterMaterialPassThrough( info.passThroughType );
+
+        if( !enabled )
+        {
+            return;
+        }
+
+        const PackedWaterGeometryWords packed = PackWaterParams( info.waterParams );
+        geomInfo.materialColors[ 0 ][ 3 ]     = packed.color0Alpha;
+        memcpy( geomInfo.materialColors[ 1 ], packed.layerColor1, sizeof( packed.layerColor1 ) );
+        memcpy( geomInfo.materialColors[ 2 ], packed.layerColor2, sizeof( packed.layerColor2 ) );
+        geomInfo.subsurfacePacked             = packed.packedWord;
+    }
+
     uint32_t GetMaterialsBlendFlags( const QrGeometryMaterialBlendType blendingTypes[],
                                      uint32_t                          count )
     {
@@ -83,71 +104,9 @@ namespace
         return r;
     }
 
-    uint32_t GetGeometryInstanceUploadFlags(
-        const QrGeometryUploadInfo &info, VertexCollectorFilterTypeFlags geomFlags )
+    uint32_t GetGeometryPassThroughFlags( const QrGeometryUploadInfo &info )
     {
         uint32_t flags = 0;
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT )
-        {
-            flags |= GEOM_INST_FLAG_GENERATE_NORMALS;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT )
-        {
-            flags |= GEOM_INST_FLAG_GENERATE_NORMALS;
-            flags |= GEOM_INST_FLAG_INVERTED_NORMALS;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT )
-        {
-            flags |= GEOM_INST_FLAG_EXACT_NORMALS;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_NO_MEDIA_CHANGE_ON_REFRACT_BIT )
-        {
-            flags |= GEOM_INST_FLAG_NO_MEDIA_CHANGE;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT )
-        {
-            flags |= GEOM_INST_FLAG_REFL_REFR_ALBEDO_MULT;
-        }
-        else if( info.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_ADD_BIT )
-        {
-            flags |= GEOM_INST_FLAG_REFL_REFR_ALBEDO_ADD;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_TURB_WARP_BIT )
-        {
-            flags |= GEOM_INST_FLAG_TURB_WARP;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_IGNORE_REFRACT_AFTER_REFRACT_BIT )
-        {
-            flags |= GEOM_INST_FLAG_IGNORE_REFRACT_AFTER;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_ALPHA_TRANSMISSION_BIT )
-        {
-            flags |= GEOM_INST_FLAG_ALPHA_TRANSMISSION;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_GLASS_CUTOUT_BIT )
-        {
-            flags |= GEOM_INST_FLAG_GLASS_CUTOUT;
-        }
-
-        if( info.flags & QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT )
-        {
-            flags |= GEOM_INST_FLAG_EMISSION_RAY_ONLY;
-        }
-
-        if( geomFlags & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE )
-        {
-            flags |= GEOM_INST_FLAG_IS_MOVABLE;
-        }
-
         switch( info.passThroughType )
         {
             case QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR:
@@ -186,6 +145,62 @@ namespace
 
             default: break;
         }
+
+        return flags;
+    }
+
+    uint32_t GetGeometryInstanceUploadFlags(
+        const QrGeometryUploadInfo &info, VertexCollectorFilterTypeFlags geomFlags )
+    {
+        struct UploadFlagMapping
+        {
+            uint32_t uploadBit;
+            uint32_t instFlags;
+        };
+        static constexpr UploadFlagMapping kFlagMap[] = {
+            { QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT, GEOM_INST_FLAG_GENERATE_NORMALS },
+            { QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT,
+              GEOM_INST_FLAG_GENERATE_NORMALS | GEOM_INST_FLAG_INVERTED_NORMALS },
+            { QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT, GEOM_INST_FLAG_EXACT_NORMALS },
+            { QR_GEOMETRY_UPLOAD_NO_MEDIA_CHANGE_ON_REFRACT_BIT, GEOM_INST_FLAG_NO_MEDIA_CHANGE },
+            { QR_GEOMETRY_UPLOAD_TURB_WARP_BIT, GEOM_INST_FLAG_TURB_WARP },
+            { QR_GEOMETRY_UPLOAD_IGNORE_REFRACT_AFTER_REFRACT_BIT, GEOM_INST_FLAG_IGNORE_REFRACT_AFTER },
+            { QR_GEOMETRY_UPLOAD_ALPHA_TRANSMISSION_BIT, GEOM_INST_FLAG_ALPHA_TRANSMISSION },
+            { QR_GEOMETRY_UPLOAD_GLASS_CUTOUT_BIT, GEOM_INST_FLAG_GLASS_CUTOUT },
+            { QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT, GEOM_INST_FLAG_EMISSION_RAY_ONLY },
+            { QR_GEOMETRY_UPLOAD_VERTEX_EMISSION_BIT, GEOM_INST_FLAG_VERTEX_EMISSION },
+        };
+
+        uint32_t flags = 0;
+
+        for( const UploadFlagMapping &entry : kFlagMap )
+        {
+            if( info.flags & entry.uploadBit )
+            {
+                flags |= entry.instFlags;
+            }
+        }
+
+        if( ShouldSmoothWaterGeometry( info ) )
+        {
+            flags &= ~( GEOM_INST_FLAG_GENERATE_NORMALS | GEOM_INST_FLAG_INVERTED_NORMALS );
+        }
+
+        if( info.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT )
+        {
+            flags |= GEOM_INST_FLAG_REFL_REFR_ALBEDO_MULT;
+        }
+        else if( info.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_ADD_BIT )
+        {
+            flags |= GEOM_INST_FLAG_REFL_REFR_ALBEDO_ADD;
+        }
+
+        if( geomFlags & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE )
+        {
+            flags |= GEOM_INST_FLAG_IS_MOVABLE;
+        }
+
+        flags |= GetGeometryPassThroughFlags( info );
 
         return flags;
     }
@@ -458,6 +473,8 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
                 sizeof( info.layerColors[ layer ].data ) );
     }
 
+    ApplyWaterInstanceParams( info, geomInfo );
+
     geomInfo.portalIndex = info.pPortalIndex ? *info.pPortalIndex : PORTAL_INDEX_NONE;
     geomInfo.clusterOverride = info.clusterOverride;
 
@@ -516,6 +533,11 @@ void VertexCollector::CopyDataToStaging(const QrGeometryUploadInfo &info, uint32
             pDst[ i ].texCoord[0] = pDst[ i ].texCoord[0] * info.texCoordScale[0] + info.texCoordOffset[0];
             pDst[ i ].texCoord[1] = pDst[ i ].texCoord[1] * info.texCoordScale[1] + info.texCoordOffset[1];
         }
+    }
+
+    if( ShouldSmoothWaterGeometry( info ) )
+    {
+        ApplyWaterSmoothNormalsToStaging( info, pDst );
     }
 }
 

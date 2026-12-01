@@ -263,6 +263,16 @@ QrResult qrGetSmokeWindDirection(QrInstance qrInstance, QrFloat3D *pDirection)
     return CallAlways(qrInstance, &VulkanDevice::GetSmokeWindDirection, pDirection);
 }
 
+QrResult qrSetSmokeRenderMode(QrInstance qrInstance, QrSmokeRenderMode mode)
+{
+    return CallAlways(qrInstance, &VulkanDevice::SetSmokeRenderMode, mode);
+}
+
+QrResult qrGetSmokeRenderMode(QrInstance qrInstance, QrSmokeRenderMode *pMode)
+{
+    return CallAlways(qrInstance, &VulkanDevice::GetSmokeRenderMode, pMode);
+}
+
 QrResult qrUploadGeometry(QrInstance qrInstance, const QrGeometryUploadInfo *pUploadInfo)
 {
     return Call(qrInstance, &VulkanDevice::UploadGeometry, pUploadInfo );
@@ -582,6 +592,57 @@ QrResult qrDrawFrame(QrInstance qrInstance, const QrDrawFrameInfo *pDrawInfo)
 QrResult qrSetFogVolumes(QrInstance qrInstance, uint32_t count, const QrFogVolume *pVolumes)
 {
     return Call(qrInstance, &VulkanDevice::SetFogVolumes, count, pVolumes);
+}
+
+template<typename Func, typename... Args>
+static QrResult CallParticleApi(QrInstance qrInstance, Func f, Args&&... args)
+{
+    try
+    {
+        VulkanDevice &dev = GetDevice(qrInstance);
+        G_EntryPointCalls.fetch_add(1, std::memory_order_relaxed);
+        return (dev.*f)(std::forward<Args>(args)...);
+    }
+    catch (QrException &e)
+    {
+        TryPrintError(qrInstance, e.what());
+        return e.GetErrorCode();
+    }
+}
+
+QrResult qrSpawnParticleBurst(QrInstance qrInstance, const QrParticleBurstInfo *pBurstInfo)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::SpawnParticleBurst, pBurstInfo);
+}
+
+QrResult qrUploadParticleEmitters(QrInstance qrInstance, uint32_t count, const QrParticleEmitterInfo *pEmitters)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::UploadParticleEmitters, count, pEmitters);
+}
+
+QrResult qrResetGpuParticles(QrInstance qrInstance)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::ResetGpuParticles);
+}
+
+QrResult qrCreateVectorField(QrInstance qrInstance, const QrVectorFieldCreateInfo *pCreateInfo, QrVectorField *pResult)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::CreateVectorField, pCreateInfo, pResult);
+}
+
+QrResult qrDestroyVectorField(QrInstance qrInstance, QrVectorField vectorField)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::DestroyVectorField, vectorField);
+}
+
+QrResult qrSetVectorFieldVolumes(QrInstance qrInstance, uint32_t count, const QrVectorFieldVolume *pVolumes)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::SetVectorFieldVolumes, count, pVolumes);
+}
+
+QrResult qrUploadDistortions(QrInstance qrInstance, uint32_t count, const QrDistortionPrimitive *pPrimitives)
+{
+    return Call(qrInstance, &VulkanDevice::UploadDistortions, count, pPrimitives);
 }
 
 QrBool32 qrIsRenderUpscaleTechniqueAvailable(QrInstance qrInstance, QrRenderUpscaleTechnique technique)

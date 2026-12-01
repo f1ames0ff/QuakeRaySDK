@@ -34,7 +34,10 @@ namespace qray
 class Framebuffers;
 class RhiBloomPass;
 class RhiIdTech8GiPass;
+class RhiDistortionPass;
+class RhiLensFlarePass;
 class Tonemapping;
+struct DistortionPrimitive;
 
 namespace rhi
 {
@@ -242,6 +245,8 @@ public:
     void SetBloomPass(RhiBloomPass *pBloom);
     void SetIdTech8GiPass(RhiIdTech8GiPass *pIdTech8Gi);
     void SetFinalGatherActive(bool active) { finalGatherActive = active; }
+    void SetDistortionPass(RhiDistortionPass *pDistortion);
+    void SetLensFlarePass(RhiLensFlarePass *pLensFlare);
 
     // The pre-direct step of a denoised frame: the host calls it between
     // RhiRtPrimaryPass::Render and RhiRtDirectPass::Render, only when
@@ -306,6 +311,46 @@ public:
     // module's intermediate wrap and set state to sequence around, while one `Render` per frame
     // stays atomic (a5c_overlay_recon.md §2.3). Like the chain, the call is skipped when an input
     // is missing and the callback is not invoked.
+    struct RenderInputs
+    {
+        nvrhi::ICommandList *pCommandList = nullptr;
+        uint32_t frameIndex = 0;
+        const Framebuffers *pFramebuffers = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t upscaledWidth = 0;
+        uint32_t upscaledHeight = 0;
+        bool filterEnabled = false;
+        bool glassBlurEnabled = false;
+        nvrhi::IBuffer *pUniformBuffer = nullptr;
+        QrDrawFramePostEffectsParams postEffectParams = {};
+        float currentTime = 0.0f;
+        float cameraAngle = 0.0f;
+        const DistortionPrimitive *pDistortionPrimitives = nullptr;
+        uint32_t distortionPrimitiveCount = 0;
+        const float *pInvView = nullptr;
+        const float *pProjection = nullptr;
+        const float *pWorldUp = nullptr;
+        float cameraNear = 0.0f;
+        float cameraFar = 0.0f;
+        std::function<void(nvrhi::ICommandList *)> pfnRasterOverlay = {};
+    };
+
+    struct TaauRenderInputs
+    {
+        nvrhi::ICommandList *pCommandList = nullptr;
+        uint32_t frameIndex = 0;
+        const Framebuffers *pFramebuffers = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t upscaledWidth = 0;
+        uint32_t upscaledHeight = 0;
+        nvrhi::IBuffer *pUniformBuffer = nullptr;
+        nvrhi::ITexture *pReactiveMask = nullptr;
+    };
+
+    void Render(const RenderInputs &inputs);
+
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 const Framebuffers *pFramebuffers,
@@ -321,12 +366,13 @@ public:
                 const std::function<void(nvrhi::ICommandList *)> &pfnRasterOverlay = {});
 
     // The upscaler step: the host calls it after `Render` of the same frame slot and before the
-    // present. It records `CmQ2TAAU` over its 6-item set - 2 storage images (29 UPSCALED_PING,
+    // present. It records `CmQ2TAAU` over its set - 2 storage images (29 UPSCALED_PING,
     // 119 Q2_TAA_HISTORY), 3 sampled images (28 FINAL, 31 MOTION_DLSS, 120
-    // Q2_TAA_HISTORY_PREV) and the module's nearest sampler at raw 368 - dispatched over
-    // `GWC(upscaledWidth, 16) x GWC(upscaledHeight, 16)`, and restores the three sampled images to
-    // UnorderedAccess so the next frame's passes find the engine's GENERAL layout. The arguments
-    // have to be `Render`'s; 'upscaledWidth'/'upscaledHeight' are the dispatch size.
+    // Q2_TAA_HISTORY_PREV), optional reactive mask at raw 503, and the module's nearest sampler at
+    // raw 368 - dispatched over `GWC(upscaledWidth, 16) x GWC(upscaledHeight, 16)`, and restores the
+    // sampled images to UnorderedAccess so the next frame's passes find the engine's GENERAL layout.
+    void RenderTaaU(const TaauRenderInputs &inputs);
+
     void RenderTaaU(nvrhi::ICommandList *pCommandList,
                     uint32_t frameIndex,
                     const Framebuffers *pFramebuffers,
@@ -404,6 +450,8 @@ private:
         nvrhi::BindingSetHandle taauSet;
 
         nvrhi::ITexture *prepareFinalBloomTexture = nullptr;
+        nvrhi::ITexture *prepareFinalLensFlareTexture = nullptr;
+        nvrhi::ITexture *taauReactiveTexture = nullptr;
 
         // Set 1: the engine's global uniform never changes, but it is an argument here, so the
         // set follows the pointer the way the other passes' uniform sets do.
@@ -449,9 +497,36 @@ private:
     // be filled - a table/image mismatch, which the module's static assertions make unreachable.
     bool PrepareFramebufferSets(Target &target);
 
-    bool PreparePrepareFinalSet(Target &target,
-                                nvrhi::ITexture *pBloomTexture);
+    struct OpticalCaTransition
+    {
+        bool isCurrentlyActive = false;
+        uint32_t transitionType = 0;
+        float transitionBeginTime = 0.0f;
+        float transitionDuration = 0.0f;
+        float lastIntensity = 0.0f;
+    };
 
+    bool PreparePrepareFinalSet(Target &target,
+                                nvrhi::ITexture *pBloomTexture,
+                                nvrhi::ITexture *pLensFlareTexture);
+    bool PrepareTaauSet(Target &target, nvrhi::ITexture *pReactiveTexture);
+    void EnsureDummyTexturesCleared(nvrhi::ICommandList *pCommandList);
+    void EnsureReactiveDummyCleared(nvrhi::ICommandList *pCommandList);
+    void RunDistortionPass(const RenderInputs &inputs, Target &target);
+    nvrhi::ITexture *DispatchBloomPass(const RenderInputs &inputs,
+                                       nvrhi::ITexture *pHdrSource,
+                                       float &outBloomStrength);
+    nvrhi::ITexture *DispatchLensFlarePass(const RenderInputs &inputs,
+                                           Target &target,
+                                           nvrhi::ITexture *pHdrSource);
+    void RunOpticalAndPrepareFinal(const RenderInputs &inputs,
+                                   Target &target,
+                                   uint32_t groupsX,
+                                   uint32_t groupsY);
+    float EvaluateOpticalCa(const QrPostEffectChromaticAberration *pChromaticAberration,
+                            float currentTime);
+
+    bool CreateDummyResources();
     bool CreateSssBlurResources();
     bool PrepareBlurSets(Target &target);
     bool PrepareSssBlurSet(Target &target);
@@ -525,6 +600,8 @@ private:
     RhiBloomPass *bloomPass = nullptr;
     RhiIdTech8GiPass *idTech8GiPass = nullptr;
     bool finalGatherActive = false;
+    RhiDistortionPass *distortionPass = nullptr;
+    RhiLensFlarePass *lensFlarePass = nullptr;
 
     // The thirteen engine blobs. Only `CmQ2Atrous` declares a specialization constant
     // (`SpecId 0`); its four iterations are the derived `atrousIterationShaders` below.
@@ -620,6 +697,9 @@ private:
     bool opticalDummyCleared = false;
     nvrhi::BindingLayoutHandle fallbackGiComposeLayout;
     nvrhi::BindingSetHandle fallbackGiComposeSet;
+    nvrhi::TextureHandle reactiveDummyTexture;
+    bool reactiveDummyCleared = false;
+    OpticalCaTransition opticalCaTransition;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];
