@@ -69,25 +69,6 @@ void LogMessage(const RhiIdTech8GiPass::PrintFunction &print, const char *pMessa
     }
 }
 
-nvrhi::TextureHandle CreateOwnedTexture(nvrhi::IDevice *pDevice,
-                                        uint32_t width,
-                                        uint32_t height,
-                                        nvrhi::Format format,
-                                        const char *debugName)
-{
-    nvrhi::TextureDesc desc;
-    desc.dimension = nvrhi::TextureDimension::Texture2D;
-    desc.width = std::max(width, 1u);
-    desc.height = std::max(height, 1u);
-    desc.format = format;
-    desc.isShaderResource = true;
-    desc.isUAV = true;
-    desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
-    desc.keepInitialState = true;
-    desc.debugName = debugName;
-    return rhi::createTexture(pDevice, desc, desc.debugName);
-}
-
 bool ValidateUniformWrap(nvrhi::IBuffer *pUniformBuffer)
 {
     return pUniformBuffer != nullptr && pUniformBuffer->getDesc().isConstantBuffer &&
@@ -215,29 +196,29 @@ bool RhiIdTech8GiPass::Create(const CreateDesc &desc)
     return true;
 }
 
-static nvrhi::BindingLayoutHandle CreateFinalGatherLayout(nvrhi::IDevice *device)
+nvrhi::TextureHandle RhiIdTech8GiPass::CreateOwnedTexture(uint32_t width,
+                                                          uint32_t height,
+                                                          uint32_t mipLevels,
+                                                          nvrhi::Format format,
+                                                          const char *debugName) const
 {
-    nvrhi::BindingLayoutDesc desc;
-    desc.visibility = nvrhi::ShaderType::Compute;
-    desc.setBindingOffsets(DirectRawOffsets());
-    for (uint32_t b = 0; b < 16u; b++)
-    {
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
-    }
-    for (uint32_t b = 16u; b < 21u; b++)
-    {
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(b));
-    }
-    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(21u));
-    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(22u));
-    return device->createBindingLayout(desc);
+    nvrhi::TextureDesc desc;
+    desc.dimension = nvrhi::TextureDimension::Texture2D;
+    desc.width = std::max(width, 1u);
+    desc.height = std::max(height, 1u);
+    desc.mipLevels = std::max(mipLevels, 1u);
+    desc.format = format;
+    desc.isShaderResource = true;
+    desc.isUAV = true;
+    desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    desc.keepInitialState = true;
+    desc.debugName = debugName;
+    return rhi::createTexture(device, desc, desc.debugName);
 }
 
-static nvrhi::BindingLayoutHandle CreateSrvUavComputeLayout(
-    nvrhi::IDevice *device,
-    uint32_t srvCount,
-    uint32_t uavStart,
-    uint32_t uavCount)
+nvrhi::BindingLayoutHandle RhiIdTech8GiPass::CreateSrvUavLayout(uint32_t srvCount,
+                                                                uint32_t uavStart,
+                                                                uint32_t uavCount) const
 {
     nvrhi::BindingLayoutDesc desc;
     desc.visibility = nvrhi::ShaderType::Compute;
@@ -253,14 +234,32 @@ static nvrhi::BindingLayoutHandle CreateSrvUavComputeLayout(
     return device->createBindingLayout(desc);
 }
 
+static nvrhi::BindingLayoutHandle CreateFinalGatherLayout(nvrhi::IDevice *device)
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(DirectRawOffsets());
+    for (uint32_t b = 0; b < 10u; b++)
+    {
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
+    }
+    for (uint32_t b = 16u; b < 20u; b++)
+    {
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(b));
+    }
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(20u));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(21u));
+    return device->createBindingLayout(desc);
+}
+
 bool RhiIdTech8GiPass::CreateLayouts()
 {
     finalGatherLayout = CreateFinalGatherLayout(device);
-    denoiseLayout = CreateSrvUavComputeLayout(device, 10u, 16u, 5u);
-    upscaleLayout = CreateSrvUavComputeLayout(device, 20u, 20u, 3u);
-    ssdoTraceLayout = CreateSrvUavComputeLayout(device, 8u, 16u, 1u);
-    ssdoDenoiseLayout = CreateSrvUavComputeLayout(device, 12u, 16u, 2u);
-    composeBindingLayout = CreateSrvUavComputeLayout(device, 3u, 0u, 0u);
+    denoiseLayout = CreateSrvUavLayout(7u, 16u, 4u);
+    upscaleLayout = CreateSrvUavLayout(17u, 20u, 2u);
+    ssdoTraceLayout = CreateSrvUavLayout(8u, 16u, 1u);
+    ssdoDenoiseLayout = CreateSrvUavLayout(12u, 16u, 2u);
+    composeBindingLayout = CreateSrvUavLayout(3u, 0u, 0u);
 
     {
         nvrhi::BindingLayoutDesc desc;
@@ -290,7 +289,7 @@ bool RhiIdTech8GiPass::CreateLayouts()
         upscaleLayout == nullptr || pushConstantLayout == nullptr ||
         wrcWarmupPrepLayout == nullptr || wrcWarmupShadeLayout == nullptr ||
         ssdoTraceLayout == nullptr || ssdoDenoiseLayout == nullptr ||
-        composeBindingLayout == nullptr)
+        composeBindingLayout == nullptr || !CreateSpecularLayouts())
     {
         LogMessage(print, "Warning: RHI: failed to create idTech8 GI binding layouts");
         return false;
@@ -300,12 +299,13 @@ bool RhiIdTech8GiPass::CreateLayouts()
 
 bool RhiIdTech8GiPass::CreateFallbackTextures()
 {
-    fallbackBlackTex = CreateOwnedTexture(device, 1, 1, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fallback black");
-    fallbackBlackUIntTex = CreateOwnedTexture(device, 1, 1, nvrhi::Format::R32_UINT, "IdTech8 fallback black uint");
-    fallbackSsdoTex = CreateOwnedTexture(device, 1, 1, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fallback SSDO");
-    fallbackZeroRgTex = CreateOwnedTexture(device, 1, 1, nvrhi::Format::RG16_FLOAT, "IdTech8 fallback RG");
+    fallbackBlackTex = CreateOwnedTexture(1, 1, 1, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fallback black");
+    fallbackBlackUIntTex = CreateOwnedTexture(1, 1, 1, nvrhi::Format::R32_UINT, "IdTech8 fallback black uint");
+    fallbackHiZTex = CreateOwnedTexture(1, 1, 1, nvrhi::Format::RG32_FLOAT, "IdTech8 fallback HiZ");
+    fallbackSsdoTex = CreateOwnedTexture(1, 1, 1, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fallback SSDO");
+    fallbackZeroRgTex = CreateOwnedTexture(1, 1, 1, nvrhi::Format::RG16_FLOAT, "IdTech8 fallback RG");
     if (fallbackBlackTex == nullptr || fallbackBlackUIntTex == nullptr ||
-        fallbackSsdoTex == nullptr || fallbackZeroRgTex == nullptr)
+        fallbackHiZTex == nullptr || fallbackSsdoTex == nullptr || fallbackZeroRgTex == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create idTech8 GI fallback textures");
         return false;
@@ -504,7 +504,8 @@ bool RhiIdTech8GiPass::CreateSsdoPipelines()
 bool RhiIdTech8GiPass::LoadAndCreatePipelines()
 {
     return CreateGiPipeline() && CreateWrcWarmupPipelines() &&
-           CreateDenoiseAndUpscalePipelines() && CreateSsdoPipelines();
+           CreateDenoiseAndUpscalePipelines() && CreateSpecularPipelines() &&
+           CreateSsdoPipelines();
 }
 
 void RhiIdTech8GiPass::RetireBindingSet(nvrhi::BindingSetHandle &set)
@@ -540,17 +541,14 @@ void RhiIdTech8GiPass::RetireFgTextures()
     RetireTexture(fgDiffuseShG);
     RetireTexture(fgDiffuseShB);
     RetireTexture(fgDiffuseMeta);
-    RetireTexture(fgSpecularRaw);
     RetireTexture(fgDiffuseShRH);
     RetireTexture(fgDiffuseShGH);
     RetireTexture(fgDiffuseShBH);
     RetireTexture(fgDiffuseMetaH);
-    RetireTexture(fgSpecularH);
     RetireTexture(fgDiffuseShRDenoised);
     RetireTexture(fgDiffuseShGDenoised);
     RetireTexture(fgDiffuseShBDenoised);
     RetireTexture(fgDiffuseMetaDenoised);
-    RetireTexture(fgSpecularDenoised);
 }
 
 void RhiIdTech8GiPass::InvalidateFgSets()
@@ -572,6 +570,7 @@ void RhiIdTech8GiPass::InvalidateFgSets()
         composeCache[f].specular = nullptr;
         composeCache[f].ssdo = nullptr;
     }
+    InvalidateSpecularSets();
 }
 
 void RhiIdTech8GiPass::RetireAndClearOwnedTextures()
@@ -591,10 +590,10 @@ void RhiIdTech8GiPass::RetireAndClearOwnedTextures()
         RetireTexture(t);
     }
     RetireFgTextures();
+    RetireSpecularTextures();
     for (uint32_t p = 0; p < 2; p++)
     {
         RetireTexture(giUpscaledDiffuse[p]);
-        RetireTexture(giUpscaledSpecular[p]);
         RetireTexture(giPrevMoments[p]);
         RetireTexture(ssdoHistory[p]);
         RetireTexture(ssdoMeta[p]);
@@ -655,12 +654,14 @@ void RhiIdTech8GiPass::InvalidateHistory()
     fgHistoryResetPending = true;
     ssdoHistoryResetPending = true;
     fgTexturesClearPending = hasFgTargets;
+    specularTexturesClearPending = hasSpecularTargets;
     ssdoTexturesClearPending = hasSsdoTargets;
 }
 
 void RhiIdTech8GiPass::Destroy()
 {
     ReleaseTargets();
+    DestroySpecularResources();
     RetireBindingSet(wrcWarmupPrepSet);
     RetireBindingSet(wrcWarmupShadeSet);
     RetireBuffer(wrcWarmupCells);
@@ -668,6 +669,7 @@ void RhiIdTech8GiPass::Destroy()
     RetireBuffer(wrcWarmupDispatchArgsBuf);
     RetireTexture(fallbackBlackTex);
     RetireTexture(fallbackBlackUIntTex);
+    RetireTexture(fallbackHiZTex);
     RetireTexture(fallbackSsdoTex);
     RetireTexture(fallbackZeroRgTex);
 
@@ -729,6 +731,7 @@ void RhiIdTech8GiPass::EnsureComposeReady(nvrhi::ICommandList *pCommandList,
     {
         pCommandList->clearTextureFloat(fallbackBlackTex, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
         pCommandList->clearTextureUInt(fallbackBlackUIntTex, nvrhi::AllSubresources, 0u);
+        pCommandList->clearTextureFloat(fallbackHiZTex, nvrhi::AllSubresources, nvrhi::Color(1e30f, 0.f, 0.f, 0.f));
         pCommandList->clearTextureFloat(fallbackSsdoTex, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 1.f, 1.f));
         pCommandList->clearTextureFloat(fallbackZeroRgTex, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
         fallbackClearPending = false;
@@ -750,9 +753,9 @@ bool RhiIdTech8GiPass::EnsureScreenHistoryTargets(uint32_t width, uint32_t heigh
         RetireTexture(t);
     }
     screenRadianceHistory[0] = CreateOwnedTexture(
-        device, width, height, nvrhi::Format::RGBA16_FLOAT, "IdTech8 screen radiance hist 0");
+        width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 screen radiance hist 0");
     screenRadianceHistory[1] = CreateOwnedTexture(
-        device, width, height, nvrhi::Format::RGBA16_FLOAT, "IdTech8 screen radiance hist 1");
+        width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 screen radiance hist 1");
     if (screenRadianceHistory[0] == nullptr || screenRadianceHistory[1] == nullptr)
     {
         return false;
@@ -773,44 +776,39 @@ bool RhiIdTech8GiPass::EnsureFgTargets(uint32_t width, uint32_t height, uint32_t
     InvalidateFgSets();
     RetireFgTextures();
 
-    fgDiffuseShR = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg diffuse SHR");
-    fgDiffuseShG = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg diffuse SHG");
-    fgDiffuseShB = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg diffuse SHB");
-    fgDiffuseMeta = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RG16_FLOAT, "IdTech8 fg diffuse meta");
-    fgSpecularRaw = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg specular raw");
-    fgDiffuseShRH = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHR H");
-    fgDiffuseShGH = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHG H");
-    fgDiffuseShBH = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHB H");
-    fgDiffuseMetaH = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RG16_FLOAT, "IdTech8 fg meta H");
-    fgSpecularH = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg Spec H");
-    fgDiffuseShRDenoised = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHR den");
-    fgDiffuseShGDenoised = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHG den");
-    fgDiffuseShBDenoised = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHB den");
-    fgDiffuseMetaDenoised = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RG16_FLOAT, "IdTech8 fg meta den");
-    fgSpecularDenoised = CreateOwnedTexture(device, fgW, fgH, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg Spec den");
+    fgDiffuseShR = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg diffuse SHR");
+    fgDiffuseShG = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg diffuse SHG");
+    fgDiffuseShB = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg diffuse SHB");
+    fgDiffuseMeta = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RG16_FLOAT, "IdTech8 fg diffuse meta");
+    fgDiffuseShRH = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHR H");
+    fgDiffuseShGH = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHG H");
+    fgDiffuseShBH = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHB H");
+    fgDiffuseMetaH = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RG16_FLOAT, "IdTech8 fg meta H");
+    fgDiffuseShRDenoised = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHR den");
+    fgDiffuseShGDenoised = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHG den");
+    fgDiffuseShBDenoised = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 fg SHB den");
+    fgDiffuseMetaDenoised = CreateOwnedTexture(fgW, fgH, 1u, nvrhi::Format::RG16_FLOAT, "IdTech8 fg meta den");
 
     for (uint32_t p = 0; p < 2; p++)
     {
         if (giUpscaledDiffuse[p] == nullptr)
         {
             giUpscaledDiffuse[p] = CreateOwnedTexture(
-                device, width, height, nvrhi::Format::R32_UINT, "IdTech8 gi upscaled diff");
-            giUpscaledSpecular[p] = CreateOwnedTexture(
-                device, width, height, nvrhi::Format::RGBA16_FLOAT, "IdTech8 gi upscaled spec");
+                width, height, 1u, nvrhi::Format::R32_UINT, "IdTech8 gi upscaled diff");
             giPrevMoments[p] = CreateOwnedTexture(
-                device, width, height, nvrhi::Format::RGBA16_FLOAT, "IdTech8 gi moments");
+                width, height, 1u, nvrhi::Format::RG16_FLOAT, "IdTech8 gi moments");
         }
     }
 
     targetFgW = fgW;
     targetFgH = fgH;
     hasFgTargets = fgDiffuseShR != nullptr && fgDiffuseShG != nullptr && fgDiffuseShB != nullptr &&
-                   fgDiffuseMeta != nullptr && fgSpecularRaw != nullptr &&
+                   fgDiffuseMeta != nullptr &&
                    fgDiffuseShRDenoised != nullptr && fgDiffuseShGDenoised != nullptr &&
                    fgDiffuseShBDenoised != nullptr && fgDiffuseMetaDenoised != nullptr &&
                    giUpscaledDiffuse[0] != nullptr;
     fgTexturesClearPending = hasFgTargets;
-    return hasFgTargets;
+    return hasFgTargets && EnsureSpecularTargets(width, height, fgW, fgH);
 }
 
 bool RhiIdTech8GiPass::EnsureRenderTargets(uint32_t width, uint32_t height, uint32_t fgStep,
@@ -825,7 +823,7 @@ bool RhiIdTech8GiPass::EnsureRenderTargets(uint32_t width, uint32_t height, uint
 
     const uint32_t fgW = (width + fgStep - 1u) / fgStep;
     const uint32_t fgH = (height + fgStep - 1u) / fgStep;
-    if (needFg && (!hasFgTargets || targetFgW != fgW || targetFgH != fgH) &&
+    if (needFg && (!hasFgTargets || !hasSpecularTargets || targetFgW != fgW || targetFgH != fgH) &&
         !EnsureFgTargets(width, height, fgW, fgH))
     {
         return false;
@@ -833,13 +831,13 @@ bool RhiIdTech8GiPass::EnsureRenderTargets(uint32_t width, uint32_t height, uint
 
     if (needSsdo && !hasSsdoTargets)
     {
-        ssdoRaw = CreateOwnedTexture(device, width, height, nvrhi::Format::RGBA16_FLOAT, "IdTech8 ssdo raw");
+        ssdoRaw = CreateOwnedTexture(width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 ssdo raw");
         for (uint32_t p = 0; p < 2; p++)
         {
             ssdoHistory[p] = CreateOwnedTexture(
-                device, width, height, nvrhi::Format::RGBA16_FLOAT, "IdTech8 ssdo history");
+                width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 ssdo history");
             ssdoMeta[p] = CreateOwnedTexture(
-                device, width, height, nvrhi::Format::RG16_FLOAT, "IdTech8 ssdo meta");
+                width, height, 1u, nvrhi::Format::RG16_FLOAT, "IdTech8 ssdo meta");
         }
         hasSsdoTargets = ssdoRaw != nullptr && ssdoHistory[0] != nullptr && ssdoMeta[0] != nullptr;
         ssdoTexturesClearPending = hasSsdoTargets;
@@ -858,6 +856,7 @@ void RhiIdTech8GiPass::ClearPendingTextures(nvrhi::ICommandList *pCommandList)
     {
         pCommandList->clearTextureFloat(fallbackBlackTex, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
         pCommandList->clearTextureUInt(fallbackBlackUIntTex, nvrhi::AllSubresources, 0u);
+        pCommandList->clearTextureFloat(fallbackHiZTex, nvrhi::AllSubresources, nvrhi::Color(1e30f, 0.f, 0.f, 0.f));
         pCommandList->clearTextureFloat(fallbackSsdoTex, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 1.f, 1.f));
         pCommandList->clearTextureFloat(fallbackZeroRgTex, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
         fallbackClearPending = false;
@@ -873,11 +872,11 @@ void RhiIdTech8GiPass::ClearPendingTextures(nvrhi::ICommandList *pCommandList)
                 pCommandList->clearTextureFloat(screenRadianceHistory[p], nvrhi::AllSubresources, zero);
             }
             pCommandList->clearTextureUInt(giUpscaledDiffuse[p], nvrhi::AllSubresources, 0u);
-            pCommandList->clearTextureFloat(giUpscaledSpecular[p], nvrhi::AllSubresources, zero);
             pCommandList->clearTextureFloat(giPrevMoments[p], nvrhi::AllSubresources, zero);
         }
         fgTexturesClearPending = false;
     }
+    ClearPendingSpecularTargets(pCommandList);
 
     if (ssdoTexturesClearPending && hasSsdoTargets)
     {
@@ -949,6 +948,7 @@ bool RhiIdTech8GiPass::EnsureFramebufferWraps(FrameTarget &target, uint32_t fram
             upscaleSsdoKey[frameIndex][p] = nullptr;
             RetireBindingSet(ssdoDenoiseSet[frameIndex][p]);
         }
+        InvalidateSpecularSets();
         target.width = inputs.width;
         target.height = inputs.height;
     }
@@ -1003,18 +1003,22 @@ bool RhiIdTech8GiPass::EnsureFinalGatherSet(FrameTarget &target, nvrhi::ITexture
 
     RetireBindingSet(target.finalGatherSet);
     nvrhi::BindingSetDesc desc;
-    for (uint32_t i = 0; i < FB_INPUT_COUNT; i++)
-    {
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(i, target.fbTextures[i]));
-    }
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(15, pScreenPrev));
-    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(16, fgDiffuseShR));
-    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(17, fgDiffuseShG));
-    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(18, fgDiffuseShB));
-    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(19, fgDiffuseMeta));
-    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(20, fgSpecularRaw));
-    desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(21, wrcWarmupCells));
-    desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(22, wrcWarmupIndirectArgs));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0u, target.fbTextures[0]));   // Normal
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, target.fbTextures[1]));   // NormalGeometry
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, target.fbTextures[3]));   // SurfacePosition
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, target.fbTextures[7]));   // Cluster
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, target.fbTextures[9]));   // ViewDepth
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, target.fbTextures[10]));  // ViewDepthPrev
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, target.fbTextures[11]));  // SurfacePositionPrev
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(7u, target.fbTextures[12]));  // NormalGeometryPrev
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(8u, target.fbTextures[13]));  // IsSky
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(9u, pScreenPrev));
+    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(16u, fgDiffuseShR));
+    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(17u, fgDiffuseShG));
+    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(18u, fgDiffuseShB));
+    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(19u, fgDiffuseMeta));
+    desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(20u, wrcWarmupCells));
+    desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(21u, wrcWarmupIndirectArgs));
 
     target.finalGatherSet = device->createBindingSet(desc, finalGatherLayout);
     target.boundScreenPrev = pScreenPrev;
@@ -1145,8 +1149,8 @@ void RhiIdTech8GiPass::DispatchFinalGather(nvrhi::ICommandList *pCommandList, ui
 
 struct DenoiseIoTextures
 {
-    nvrhi::ITexture *in[5];
-    nvrhi::ITexture *out[5];
+    nvrhi::ITexture *in[4];
+    nvrhi::ITexture *out[4];
 };
 
 static nvrhi::BindingSetHandle BuildDenoiseBindingSet(
@@ -1156,16 +1160,14 @@ static nvrhi::BindingSetHandle BuildDenoiseBindingSet(
     const DenoiseIoTextures &io)
 {
     nvrhi::BindingSetDesc desc;
-    for (uint32_t i = 0; i < 5u; i++)
+    for (uint32_t i = 0; i < 4u; i++)
     {
         desc.addItem(nvrhi::BindingSetItem::Texture_SRV(i, io.in[i]));
     }
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5, fbTextures[0])); // Normal
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, fbTextures[1])); // NormalGeometry
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(7, fbTextures[2])); // MetallicRoughness
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(8, fbTextures[9])); // ViewDepth
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(9, fbTextures[4])); // ViewDirection
-    for (uint32_t i = 0; i < 5u; i++)
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, fbTextures[1])); // NormalGeometry
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, fbTextures[9])); // ViewDepth
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, fbTextures[4])); // ViewDirection
+    for (uint32_t i = 0; i < 4u; i++)
     {
         desc.addItem(nvrhi::BindingSetItem::Texture_UAV(16u + i, io.out[i]));
     }
@@ -1177,8 +1179,8 @@ bool RhiIdTech8GiPass::EnsureDenoiseSets(uint32_t frameIndex, const FrameTarget 
     if (denoiseSetH[frameIndex] == nullptr)
     {
         const DenoiseIoTextures io = {
-            { fgDiffuseShR.Get(), fgDiffuseShG.Get(), fgDiffuseShB.Get(), fgDiffuseMeta.Get(), fgSpecularRaw.Get() },
-            { fgDiffuseShRH.Get(), fgDiffuseShGH.Get(), fgDiffuseShBH.Get(), fgDiffuseMetaH.Get(), fgSpecularH.Get() },
+            { fgDiffuseShR.Get(), fgDiffuseShG.Get(), fgDiffuseShB.Get(), fgDiffuseMeta.Get() },
+            { fgDiffuseShRH.Get(), fgDiffuseShGH.Get(), fgDiffuseShBH.Get(), fgDiffuseMetaH.Get() },
         };
         denoiseSetH[frameIndex] = BuildDenoiseBindingSet(device, denoiseLayout, target.fbTextures, io);
     }
@@ -1186,8 +1188,8 @@ bool RhiIdTech8GiPass::EnsureDenoiseSets(uint32_t frameIndex, const FrameTarget 
     if (denoiseSetV[frameIndex] == nullptr)
     {
         const DenoiseIoTextures io = {
-            { fgDiffuseShRH.Get(), fgDiffuseShGH.Get(), fgDiffuseShBH.Get(), fgDiffuseMetaH.Get(), fgSpecularH.Get() },
-            { fgDiffuseShRDenoised.Get(), fgDiffuseShGDenoised.Get(), fgDiffuseShBDenoised.Get(), fgDiffuseMetaDenoised.Get(), fgSpecularDenoised.Get() },
+            { fgDiffuseShRH.Get(), fgDiffuseShGH.Get(), fgDiffuseShBH.Get(), fgDiffuseMetaH.Get() },
+            { fgDiffuseShRDenoised.Get(), fgDiffuseShGDenoised.Get(), fgDiffuseShBDenoised.Get(), fgDiffuseMetaDenoised.Get() },
         };
         denoiseSetV[frameIndex] = BuildDenoiseBindingSet(device, denoiseLayout, target.fbTextures, io);
     }
@@ -1195,8 +1197,8 @@ bool RhiIdTech8GiPass::EnsureDenoiseSets(uint32_t frameIndex, const FrameTarget 
     if (denoiseSetH2[frameIndex] == nullptr)
     {
         const DenoiseIoTextures io = {
-            { fgDiffuseShRDenoised.Get(), fgDiffuseShGDenoised.Get(), fgDiffuseShBDenoised.Get(), fgDiffuseMetaDenoised.Get(), fgSpecularDenoised.Get() },
-            { fgDiffuseShRH.Get(), fgDiffuseShGH.Get(), fgDiffuseShBH.Get(), fgDiffuseMetaH.Get(), fgSpecularH.Get() },
+            { fgDiffuseShRDenoised.Get(), fgDiffuseShGDenoised.Get(), fgDiffuseShBDenoised.Get(), fgDiffuseMetaDenoised.Get() },
+            { fgDiffuseShRH.Get(), fgDiffuseShGH.Get(), fgDiffuseShBH.Get(), fgDiffuseMetaH.Get() },
         };
         denoiseSetH2[frameIndex] = BuildDenoiseBindingSet(device, denoiseLayout, target.fbTextures, io);
     }
@@ -1221,29 +1223,25 @@ bool RhiIdTech8GiPass::EnsureUpscaleSet(uint32_t frameIndex, const FrameTarget &
     const uint32_t prevSlot = curSlot ^ 1u;
     RetireBindingSet(upscaleSet[frameIndex][curSlot]);
     nvrhi::BindingSetDesc desc;
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, fgDiffuseShRDenoised));
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, fgDiffuseShGDenoised));
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, fgDiffuseShBDenoised));
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, fgDiffuseMetaDenoised));
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4, fgSpecularDenoised));
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5, target.fbTextures[0]));  // Normal
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, target.fbTextures[1]));  // NormalGeometry
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(7, target.fbTextures[2]));  // MetallicRoughness
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(8, target.fbTextures[3]));  // SurfacePosition
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(9, target.fbTextures[4]));  // ViewDirection
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(10, target.fbTextures[8]));  // Motion
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(11, target.fbTextures[9]));  // ViewDepth
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(12, target.fbTextures[10])); // ViewDepthPrev
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(13, target.fbTextures[12])); // NormalGeometryPrev
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(14, target.fbTextures[11])); // SurfacePositionPrev
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(15, pSsdo));
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(16, giUpscaledDiffuse[prevSlot]));
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(17, giUpscaledSpecular[prevSlot]));
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(18, giPrevMoments[prevSlot]));
-    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(19, target.fbTextures[13])); // IsSky
-    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(20, giUpscaledDiffuse[curSlot]));
-    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(21, giUpscaledSpecular[curSlot]));
-    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(22, giPrevMoments[curSlot]));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0u, fgDiffuseShRDenoised));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, fgDiffuseShGDenoised));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, fgDiffuseShBDenoised));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(3u, fgDiffuseMetaDenoised));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, target.fbTextures[0]));   // Normal
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, target.fbTextures[1]));   // NormalGeometry
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, target.fbTextures[3]));   // SurfacePosition
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(7u, target.fbTextures[4]));   // ViewDirection
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(8u, target.fbTextures[8]));   // Motion
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(9u, target.fbTextures[9]));   // ViewDepth
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(10u, target.fbTextures[10])); // ViewDepthPrev
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(11u, target.fbTextures[12])); // NormalGeometryPrev
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(12u, target.fbTextures[11])); // SurfacePositionPrev
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(13u, pSsdo));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(14u, giUpscaledDiffuse[prevSlot]));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(15u, giPrevMoments[prevSlot]));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(16u, target.fbTextures[13])); // IsSky
+    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(20u, giUpscaledDiffuse[curSlot]));
+    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(21u, giPrevMoments[curSlot]));
     upscaleSet[frameIndex][curSlot] = device->createBindingSet(desc, upscaleLayout);
     upscaleSsdoKey[frameIndex][curSlot] = pSsdo;
     return upscaleSet[frameIndex][curSlot] != nullptr;
@@ -1285,15 +1283,15 @@ void RhiIdTech8GiPass::DispatchSeparableDenoisePair(nvrhi::ICommandList *pComman
 }
 
 void RhiIdTech8GiPass::DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
-                                                   FrameTarget &target, uint32_t width, uint32_t height,
-                                                   uint32_t fgStep, bool ssdoEnabled)
+                                                   FrameTarget &target, uint32_t fgStep, uint32_t curSlot,
+                                                   bool ssdoEnabled, bool resetHistory)
 {
     if (!EnsureDenoiseSets(frameIndex, target))
     {
         return;
     }
 
-    const uint32_t fgDims[2] = { (width + fgStep - 1u) / fgStep, (height + fgStep - 1u) / fgStep };
+    const uint32_t fgDims[2] = { (target.width + fgStep - 1u) / fgStep, (target.height + fgStep - 1u) / fgStep };
 
     DispatchSeparableDenoisePair(pCommandList, frameIndex, target, denoiseSetH[frameIndex].Get(), fgDims, 1u);
     DispatchSeparableDenoisePair(pCommandList, frameIndex, target, denoiseSetH2[frameIndex].Get(), fgDims, 3u);
@@ -1304,14 +1302,13 @@ void RhiIdTech8GiPass::DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommand
         return;
     }
 
-    const uint32_t curSlot = giTemporalSeq & 1u;
     if (!EnsureUpscaleSet(frameIndex, target, curSlot, ssdoEnabled))
     {
         return;
     }
 
     {
-        const uint32_t resetFlag = fgHistoryResetPending ? 1u : 0u;
+        const uint32_t resetFlag = resetHistory ? 1u : 0u;
         nvrhi::ComputeState state;
         state.pipeline = giUpscalePipeline;
         state.addBindingSet(upscaleSet[frameIndex][curSlot]);
@@ -1319,11 +1316,8 @@ void RhiIdTech8GiPass::DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommand
         state.addBindingSet(lightSet);
         pCommandList->setComputeState(state);
         pCommandList->setPushConstants(&resetFlag, sizeof(resetFlag));
-        pCommandList->dispatch((width + 7u) / 8u, (height + 7u) / 8u, 1u);
+        pCommandList->dispatch((target.width + 7u) / 8u, (target.height + 7u) / 8u, 1u);
     }
-
-    fgHistoryResetPending = false;
-    giTemporalSeq++;
 }
 
 bool RhiIdTech8GiPass::EnsureSsdoSets(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot)
@@ -1515,9 +1509,25 @@ void RhiIdTech8GiPass::Render(nvrhi::ICommandList *pCommandList, uint32_t frameI
 
     if (inputs.finalGatherEnabled)
     {
+        const uint32_t curSlot = giTemporalSeq & 1u;
+        const bool resetHistory = fgHistoryResetPending;
+        nvrhi::ITexture *const pScreenPrev = (screenCaptureCount > 0)
+            ? screenRadianceHistory[(screenCaptureCount - 1u) & 1u].Get()
+            : fallbackBlackTex.Get();
+
         DispatchFinalGather(pCommandList, frameIndex, target, inputs.width, inputs.height, fgStep);
-        DispatchGiDenoiseAndUpscale(pCommandList, frameIndex, target, inputs.width, inputs.height,
-                                    fgStep, inputs.ssdoEnabled);
+        DispatchGiDenoiseAndUpscale(pCommandList, frameIndex, target, fgStep, curSlot, inputs.ssdoEnabled, resetHistory);
+
+        SpecularDispatchParams specParams;
+        specParams.fgStep = fgStep;
+        specParams.curSlot = curSlot;
+        specParams.resetHistory = resetHistory;
+        specParams.pScreenPrev = pScreenPrev;
+        specParams.screenPrevValid = screenCaptureCount > 0;
+        DispatchHiZAndSpecular(pCommandList, frameIndex, target, specParams);
+
+        fgHistoryResetPending = false;
+        giTemporalSeq++;
     }
 
     prevFinalGatherEnabled = inputs.finalGatherEnabled;

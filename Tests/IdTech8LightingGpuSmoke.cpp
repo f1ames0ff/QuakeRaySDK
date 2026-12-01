@@ -699,6 +699,8 @@ struct SmokeHarness
         return CheckQr(qrGetFrameStatsEx(m_instance, &outStats), "get frame ray stats");
     }
 
+    QrMaterial WhiteMat() const { return m_whiteMat; }
+
 private:
     bool CreateRendererInstance()
     {
@@ -1754,6 +1756,97 @@ bool RunScenario11W31RgbShAndWrcWarmup(SmokeHarness &h)
                    "Scenario 11 zero Vulkan/NVRHI validation errors");
 }
 
+bool UploadDynamicMetalPanel(QrInstance instance, QrMaterial mat, uint64_t uniqueID,
+                             float xMin, float xMax, float roughness)
+{
+    QrVertex verts[4] = {};
+    const float coords[4][3] = {
+        { xMin, 1.8f, 0.02f },
+        { xMax, 1.8f, 0.02f },
+        { xMax, 5.2f, 0.02f },
+        { xMin, 5.2f, 0.02f },
+    };
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(coords[i], 3, verts[i].position);
+        verts[i].normal[2] = 1.0f;
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = uniqueID;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { 0.95f, 0.95f, 0.95f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = mat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.defaultRoughness = roughness;
+    geom.defaultMetallicity = 1.0f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload dynamic metal panel");
+}
+
+bool RunScenario12W32IndirectSpecular(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    auto uploadMetalScene = [&](uint32_t) -> bool {
+        const float spotPos[3] = { 0.0f, 5.5f, 2.2f };
+        const float spotDir[3] = { 0.0f, 1.0f, 0.1f };
+        const float wallCol[3] = { 60.0f, 55.0f, 45.0f };
+        return UploadDynamicMetalPanel(h.Instance(), h.WhiteMat(), 0x4000000000009701ull, -2.6f, -0.4f, 0.04f) &&
+               UploadDynamicMetalPanel(h.Instance(), h.WhiteMat(), 0x4000000000009702ull, 0.4f, 2.6f, 0.65f) &&
+               UploadDirectionalSpot(h.Instance(), 9703ull, spotPos, spotDir, wallCol);
+    };
+
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.finalGatherEnabled = 1u;
+    illum.finalGatherQuality = 0u;
+    illum.ssdoEnabled = 1u;
+    illum.ssdoStrength = 1.0f;
+    illum.ssdoRadius = 0.45f;
+
+    Rgba16fImage imgReset;
+    QrDrawFrameIlluminationParams illumReset = illum;
+    illumReset.finalGatherEnabled = 0u;
+    if (!h.RunFramesAndCapture(4u, eye, &illumReset, kWidth, kHeight, false, uploadMetalScene, imgReset))
+    {
+        return false;
+    }
+
+    Rgba16fImage img;
+    if (!h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadMetalScene, img))
+    {
+        return false;
+    }
+
+    const RoiStats mirrorRoi = AnalyzeRoi(img, 140u, 255u, 270u, 320u);
+    const RoiStats roughMetalRoi = AnalyzeRoi(img, 370u, 255u, 500u, 320u);
+    std::printf("Scenario 12 (W3.2 Indirect Specular): mirror=%.4f roughMetal=%.4f vuidErrs=%u\n",
+                mirrorRoi.meanLum, roughMetalRoi.meanLum, h.ValidationErrors());
+
+    return Require(mirrorRoi.meanLum > 0.02,
+                   "Scenario 12 smooth metallic panel reflects wall via Hi-Z SSR / RT") &&
+           Require(roughMetalRoi.meanLum > 0.005,
+                   "Scenario 12 rough metal resolves via LightVolume octahedral refit") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 12 zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1782,6 +1875,7 @@ int main(int argc, char **argv)
                     RunScenario9SsdoMicroOcclusion(harness) &&
                     RunScenario10Wave2FullAsyncCompute(harness) &&
                     RunScenario11W31RgbShAndWrcWarmup(harness) &&
+                    RunScenario12W32IndirectSpecular(harness) &&
                     Require(harness.ValidationErrors() == 0u, "zero Vulkan/NVRHI validation errors overall");
 
     harness.Shutdown();
@@ -1790,6 +1884,6 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "qray_idtech8_lighting_gpu FAILED\n");
         return 1;
     }
-    std::printf("qray_idtech8_lighting_gpu PASSED (all 11 scenarios clean)\n");
+    std::printf("qray_idtech8_lighting_gpu PASSED (all 12 scenarios clean)\n");
     return 0;
 }

@@ -3,7 +3,7 @@
 === block pushconstant
 
 [0] offset 0 uint32
-=== block set 1 binding 21
+=== block set 1 binding 20
 
 [0] offset 0 uint32
 [1] offset 4 uint32
@@ -11,7 +11,7 @@
 [3] offset 12 uint32
 [4] offset 16 v3(float32)
 [5] offset 28 uint32
-=== block set 1 binding 22
+=== block set 1 binding 21
 
 [0] offset 0 array[](uint32) stride 4
 === block set 11 binding 0
@@ -258,26 +258,6 @@ image:2D:0:0:0:1:Unknown
 UniformConstant
 === descriptor set 1 binding 1
 image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 10
-image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 10: storage class
-UniformConstant
-=== descriptor set 1 binding 11
-image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 11: storage class
-UniformConstant
-=== descriptor set 1 binding 12
-image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 12: storage class
-UniformConstant
-=== descriptor set 1 binding 13
-image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 13: storage class
-UniformConstant
-=== descriptor set 1 binding 15
-image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 15: storage class
-UniformConstant
 === descriptor set 1 binding 16
 image:2D:0:0:0:2:Rgba16f
 === descriptor set 1 binding 16: storage class
@@ -299,16 +279,12 @@ UniformConstant
 === descriptor set 1 binding 2
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 20
-image:2D:0:0:0:2:Rgba16f
+struct
 === descriptor set 1 binding 20: storage class
-UniformConstant
+StorageBuffer
 === descriptor set 1 binding 21
 struct
 === descriptor set 1 binding 21: storage class
-StorageBuffer
-=== descriptor set 1 binding 22
-struct
-=== descriptor set 1 binding 22: storage class
 StorageBuffer
 === descriptor set 1 binding 2: storage class
 UniformConstant
@@ -331,6 +307,10 @@ UniformConstant
 === descriptor set 1 binding 7
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 7: storage class
+UniformConstant
+=== descriptor set 1 binding 8
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 8: storage class
 UniformConstant
 === descriptor set 1 binding 9
 image:2D:0:0:0:1:Unknown

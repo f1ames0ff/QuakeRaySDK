@@ -176,10 +176,6 @@ UniformConstant
 UniformConstant
 === descriptor set 0 binding 2
 image:2D:0:0:0:1:Unknown
-=== descriptor set 0 binding 20
-image:2D:0:0:0:2:Rgba16f
-=== descriptor set 0 binding 20: storage class
-UniformConstant
 === descriptor set 0 binding 2: storage class
 UniformConstant
 === descriptor set 0 binding 3
@@ -197,18 +193,6 @@ UniformConstant
 === descriptor set 0 binding 6
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 6: storage class
-UniformConstant
-=== descriptor set 0 binding 7
-image:2D:0:0:0:1:Unknown
-=== descriptor set 0 binding 7: storage class
-UniformConstant
-=== descriptor set 0 binding 8
-image:2D:0:0:0:1:Unknown
-=== descriptor set 0 binding 8: storage class
-UniformConstant
-=== descriptor set 0 binding 9
-image:2D:0:0:0:1:Unknown
-=== descriptor set 0 binding 9: storage class
 UniformConstant
 === descriptor set 1 binding 0
 struct

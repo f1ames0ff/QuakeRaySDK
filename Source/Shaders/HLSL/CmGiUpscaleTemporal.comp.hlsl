@@ -14,9 +14,9 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
-// Full-resolution Wave 2 bilateral 4-tap Poisson upscale, bent-normal SH evaluation
-// (with LightVolume octahedral fallback), and Mattausch/virtual-parallax temporal
-// accumulation for Final Gather diffuse and specular GI.
+// Full-resolution Wave 3 bilateral 4-tap Poisson upscale, bent-normal SH evaluation
+// (with LightVolume octahedral fallback), and Mattausch temporal accumulation for
+// Final Gather diffuse GI.
 
 #define DESC_SET_GI_UPSCALE 0
 #define DESC_SET_GLOBAL_UNIFORM 1
@@ -35,44 +35,22 @@ struct GiUpscalePush
 [[vk::binding(1,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseShG;
 [[vk::binding(2,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseShB;
 [[vk::binding(3,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseMeta;
-[[vk::binding(4,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSpecular;
-[[vk::binding(5,  DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormal;
-[[vk::binding(6,  DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormalGeometry;
-[[vk::binding(7,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upMetallicRoughness;
-[[vk::binding(8,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSurfacePosition;
-[[vk::binding(9,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDirection;
-[[vk::binding(10, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upMotion;
-[[vk::binding(11, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDepth;
-[[vk::binding(12, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDepthPrev;
-[[vk::binding(13, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormalGeometryPrev;
-[[vk::binding(14, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSurfacePositionPrev;
-[[vk::binding(15, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSsdoHistory;
-[[vk::binding(16, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upPrevDiffuse;
-[[vk::binding(17, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upPrevSpecular;
-[[vk::binding(18, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upPrevMoments;
-[[vk::binding(19, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upIsSky;
+[[vk::binding(4,  DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormal;
+[[vk::binding(5,  DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormalGeometry;
+[[vk::binding(6,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSurfacePosition;
+[[vk::binding(7,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDirection;
+[[vk::binding(8,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upMotion;
+[[vk::binding(9,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDepth;
+[[vk::binding(10, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDepthPrev;
+[[vk::binding(11, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormalGeometryPrev;
+[[vk::binding(12, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSurfacePositionPrev;
+[[vk::binding(13, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSsdoHistory;
+[[vk::binding(14, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upPrevDiffuse;
+[[vk::binding(15, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upPrevMoments;
+[[vk::binding(16, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upIsSky;
 
-[[vk::binding(20, DESC_SET_GI_UPSCALE), vk::image_format("r32ui")]]   RWTexture2D<uint4>  g_upOutDiffuse;
-[[vk::binding(21, DESC_SET_GI_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_upOutSpecular;
-[[vk::binding(22, DESC_SET_GI_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_upOutMoments;
-
-bool upProjectStaticMotion(const float3 worldPos, out float2 outMotion)
-{
-    const float4 viewCur = mul(globalUniform.view, float4(worldPos, 1.0));
-    const float4 viewPrev = mul(globalUniform.viewPrev, float4(worldPos, 1.0));
-    const float4 clipCur = mul(globalUniform.projection, viewCur);
-    const float4 clipPrev = mul(globalUniform.projectionPrev, viewPrev);
-    if (clipCur.w <= 1e-4 || clipPrev.w <= 1e-4)
-    {
-        outMotion = (float2)0.0;
-        return false;
-    }
-
-    const float2 screenCur = (clipCur.xy / clipCur.w) * 0.5 + 0.5;
-    const float2 screenPrev = (clipPrev.xy / clipPrev.w) * 0.5 + 0.5;
-    outMotion = screenPrev - screenCur;
-    return true;
-}
+[[vk::binding(20, DESC_SET_GI_UPSCALE), vk::image_format("r32ui")]] RWTexture2D<uint4>  g_upOutDiffuse;
+[[vk::binding(21, DESC_SET_GI_UPSCALE), vk::image_format("rg16f")]] RWTexture2D<float4> g_upOutMoments;
 
 float upInterleavedAngle(const int2 pix)
 {
@@ -98,7 +76,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (isSky)
     {
         g_upOutDiffuse[regPix] = uint4(0u, 0u, 0u, 0u);
-        g_upOutSpecular[regPix] = (float4)0.0;
         g_upOutMoments[regPix] = (float4)0.0;
         return;
     }
@@ -108,8 +85,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float4 surfPosEnc = g_upSurfacePosition.Load(int3(cbPix, 0));
     const float3 surfPos = surfPosEnc.xyz;
     const bool isDynamic = (asuint(surfPosEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
-    const float2 metalRough = g_upMetallicRoughness.Load(int3(cbPix, 0)).xy;
-    const float roughness = metalRough.y;
     const float4 viewDirAndDist = g_upViewDirection.Load(int3(cbPix, 0));
     const float3 viewDir = safeNormalize(viewDirAndDist.xyz);
 
@@ -137,10 +112,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float4 sumShB = (float4)0.0;
     float sumDiffW = 0.0;
 
-    float3 sumSpec = (float3)0.0;
-    float sumSpecHit = 0.0;
-    float sumSpecW = 0.0;
-
     float3 evalN = surfNorm;
     if (globalUniform.ssdoParams.x > 0.5)
     {
@@ -154,8 +125,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 diffMin = (float3)1e9;
     float3 diffMax = (float3)0.0;
-    float3 specMin = (float3)1e9;
-    float3 specMax = (float3)0.0;
     bool hasTapBounds = false;
 
     [unroll]
@@ -215,25 +184,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         diffMin = min(diffMin, tapRgb);
         diffMax = max(diffMax, tapRgb);
         hasTapBounds = true;
-
-        const float tapRough = g_upMetallicRoughness.Load(int3(tapCb, 0)).y;
-        if (roughness < Q2_FG_SPEC_ROUGHNESS_CUTOFF && tapRough < Q2_FG_SPEC_ROUGHNESS_CUTOFF)
-        {
-            const float3 tapNorm = decodeNormal(g_upNormal.Load(int3(tapCb, 0)).r);
-            const float nDot = saturate(dot(surfNorm, tapNorm));
-            if (nDot > 0.20)
-            {
-                const float4 tapSpec = g_upSpecular.Load(int3(tapFg, 0));
-                const float wSpecNorm = pow(nDot, lerp(24.0, 4.0, saturate(roughness * 1.5)));
-                const float wRough = exp(-square((tapRough - roughness) / max(0.08, 0.25 * roughness)));
-                const float wSpec = wPlane * wSpecNorm * wSpatial * wRough;
-                sumSpec += tapSpec.rgb * wSpec;
-                sumSpecHit += tapSpec.w * wSpec;
-                sumSpecW += wSpec;
-                specMin = min(specMin, tapSpec.rgb);
-                specMax = max(specMax, tapSpec.rgb);
-            }
-        }
     }
 
     float3 currDiff = (float3)0.0;
@@ -249,21 +199,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         currDiff = max(fallbackIrr * (1.0 / M_PI), (float3)0.0);
     }
 
-    float3 currSpec = (sumSpecW > 1e-4) ? (sumSpec / sumSpecW) : (float3)0.0;
-    float currSpecHitDist = (sumSpecW > 1e-4) ? (sumSpecHit / sumSpecW) : max(viewDirAndDist.w, 0.0);
-    const float roughToDiff = q2FgRoughSpecToDiffBlend(roughness);
-    currSpec = lerp(currSpec, currDiff, roughToDiff);
-
     if (!all(isfinite(currDiff)))
     {
         currDiff = (float3)0.0;
     }
-    if (!all(isfinite(currSpec)))
-    {
-        currSpec = (float3)0.0;
-    }
 
-    // Temporal accumulation (Mattausch diffuse + virtual-parallax specular)
+    // Temporal accumulation (Mattausch diffuse GI with dark-room spike clamping)
     const float4 motion = g_upMotion.Load(int3(cbPix, 0));
     const bool allowTemporal = (g_giUpscalePush.historyReset == 0u) && (globalUniform.restirParams.z == 0u);
     const bool validPrimary = (depthCurr > 1e-4) && (dot(surfGeoNorm, surfGeoNorm) > 0.5);
@@ -327,102 +268,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         {
             histDiff /= wAcc;
             histLenAcc /= wAcc;
+            if (wAcc > 0.5 && histLenAcc >= 4.0 && hasTapBounds && globalUniform.antiFireflyEnabled != 0u)
+            {
+                currDiff = min(currDiff, max(histDiff * 3.5 + 0.08, diffMax));
+            }
             outDiffHistLen = min(histLenAcc + 1.0, 24.0);
             const float alphaDiff = max(1.0 / outDiffHistLen, 1.0 / 24.0);
             outDiff = lerp(histDiff, currDiff, alphaDiff);
         }
     }
 
-    // Specular virtual-parallax reprojection
-    float3 outSpec = currSpec;
-    float outSpecHistLen = 1.0;
-
-    if (allowTemporal)
-    {
-        float2 staticMotion = motion.xy;
-        float dynBlend = 1.0;
-        if (validPrimary && upProjectStaticMotion(surfPos, staticMotion))
-        {
-            const float objPx = length((motion.xy - staticMotion) * float2(float(width), float(height)));
-            dynBlend = saturate((objPx - 0.5) / 2.0);
-        }
-
-        const float roughBlend = smoothstep(0.06, 0.38, roughness);
-        float2 motionSpec = motion.xy;
-        float specVirtWeight = 0.0;
-        float2 virtMotion = motion.xy;
-        if (validPrimary && currSpecHitDist > 0.0 &&
-            upProjectStaticMotion(surfPos + viewDir * currSpecHitDist, virtMotion))
-        {
-            const float surfBlend = max(roughBlend, dynBlend);
-            specVirtWeight = 1.0 - surfBlend;
-            motionSpec = lerp(virtMotion, motion.xy, surfBlend);
-        }
-
-        const float2 posPrevSpec = (float2(regPix) + 0.5 + jitterDelta) + motionSpec * float2(float(width), float(height));
-        const float2 posLdS = floor(posPrevSpec - 0.5);
-        const float2 subpixS = frac(posPrevSpec - 0.5 - posLdS);
-        const int2 offS[4] = { int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1) };
-        const float bWeightsS[4] = {
-            (1.0 - subpixS.x) * (1.0 - subpixS.y),
-            subpixS.x * (1.0 - subpixS.y),
-            (1.0 - subpixS.x) * subpixS.y,
-            subpixS.x * subpixS.y
-        };
-
-        float3 histSpec = (float3)0.0;
-        float histLenS = 0.0;
-        float wAccS = 0.0;
-        const float motionZ = (depthCurr < 0.0) ? -motion.z : motion.z;
-
-        [unroll]
-        for (int i = 0; i < 4; i++)
-        {
-            const int2 p = int2(posLdS) + offS[i];
-            if (p.x < 0 || p.y < 0 || p.x >= width || p.y >= height)
-            {
-                continue;
-            }
-            const int2 pCb = getCheckerboardPix(p);
-            const float dPrev = g_upViewDepthPrev.Load(int3(pCb, 0)).r;
-            if (!(abs(dPrev) <= globalUniform.rayLength) || (depthCurr * dPrev) <= 0.0)
-            {
-                continue;
-            }
-            const float3 gNormPrev = decodeNormal(g_upNormalGeometryPrev.Load(int3(pCb, 0)).r);
-            const float distD = abs(depthCurr - dPrev + motionZ) / max(abs(depthCurr), 1e-4) * ((depthCurr < 0.0) ? 0.25 : 1.0);
-            if (distD < lerp(0.10, 0.30, grazing) && dot(surfGeoNorm, gNormPrev) > 0.70)
-            {
-                const float w = bWeightsS[i];
-                histSpec += g_upPrevSpecular.Load(int3(p, 0)).rgb * w;
-                histLenS += g_upPrevMoments.Load(int3(p, 0)).y * w;
-                wAccS += w;
-            }
-        }
-
-        if (wAccS > 1e-4)
-        {
-            histSpec /= wAccS;
-            histLenS /= wAccS;
-            if (sumSpecW > 1e-4)
-            {
-                const float3 specMargin = max((specMax - specMin) * 0.85, (float3)0.05);
-                const float3 clampedSpec = clamp(histSpec, max(specMin - specMargin, (float3)0.0), specMax + specMargin);
-                histSpec = lerp(clampedSpec, histSpec, smoothstep(0.15, 0.45, roughness));
-            }
-            const float resScale = 1080.0 / max(float(height), 1.0);
-            const float motionPx = length(motion.xy * float2(float(width), float(height))) * resScale * (1.0 - 0.90 * specVirtWeight);
-            const float antilag = saturate(motionPx * 0.04);
-            outSpecHistLen = min(histLenS * (1.0 - antilag * 0.7) + 1.0, 16.0);
-            const float alphaSpec = lerp(max(1.0 / outSpecHistLen, 0.0625), 1.0, antilag * 0.5);
-            outSpec = lerp(histSpec, currSpec, alphaSpec);
-        }
-    }
-
     const float3 cleanDiff = all(isfinite(outDiff)) ? max(outDiff, (float3)0.0) : (float3)0.0;
     const float diffLum = getLuminance(cleanDiff);
-    const float specLum = getLuminance(outSpec);
     g_upOutDiffuse[regPix] = uint4(encodeE5B9G9R9(cleanDiff), 0u, 0u, 0u);
-    g_upOutSpecular[regPix] = float4(all(isfinite(outSpec)) ? max(outSpec, (float3)0.0) : (float3)0.0, currSpecHitDist);
-    g_upOutMoments[regPix] = float4(outDiffHistLen, outSpecHistLen, isfinite(diffLum) ? diffLum : 0.0, isfinite(specLum) ? specLum : 0.0);
+    g_upOutMoments[regPix] = float4(outDiffHistLen, isfinite(diffLum) ? diffLum : 0.0, 0.0, 0.0);
 }

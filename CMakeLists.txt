@@ -129,6 +129,7 @@ set(renderer_SOURCES
     Source/RHI/RhiGpuParticlePass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
     Source/RHI/RhiIdTech8GiPass.cpp
+    Source/RHI/RhiIdTech8Specular.cpp
     Source/RHI/RhiRtPrimaryPass.cpp
     Source/RHI/RhiRtReflRefrPass.cpp
     Source/RHI/RhiShadowMapPass.cpp
