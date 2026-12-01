@@ -1759,6 +1759,11 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
     upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     upload.geomMaterial.layerMaterials[0] = material;
     ApplyEditorMaterial(effectiveParams, PassThroughTypeForSurface(surface.kind), upload);
+    const EditorTexture *surfaceTex =
+        (surface.texture >= 0 && size_t(surface.texture) < scene.textures.size())
+            ? &scene.textures[size_t(surface.texture)]
+            : nullptr;
+    ApplyEditorWaterTextureDefaults(effectiveParams, surfaceTex, upload);
     if (emissionMode.emitRayOnly)
     {
         upload.flags |= QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;

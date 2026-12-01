@@ -125,8 +125,13 @@ panel-managed material keys (`OwnedValues` / `IsEmittedMaterialKey` in
 - **Surface, relief, glass, water & mirror:** `bump_scale`, `parallax_scale`,
   `roughness_override`, `metalness_factor`, `metalness_from_normal_alpha`,
   `base_factor`, `mirror`, `material_glass`, `material_water`, `glass_ior`,
-  `glass_thickness`, `transparency`, `glass_color`, `exact_normals`,
-  `force_rasterize`, `disabled_stages`
+  `glass_thickness`, `transparency`, `glass_color`, `water_mode`,
+  `water_color`, `water_transparency`, `water_ior`, `water_thickness`,
+  `water_reflection`, `water_wave_speed`, `water_wave_strength`,
+  `water_wave_scale`, `water_flow_stretch`, `water_texture_blend`,
+  `water_scroll_u`, `water_scroll_v`, `water_foam_intensity`,
+  `water_foam_width`, `water_foam_scale`, `water_foam_color`,
+  `water_keep_overlays`, `exact_normals`, `force_rasterize`, `disabled_stages`
 - **Emission, gloss & subsurface blocks and non-destructive toggles:**
   `enabled`, `emissive_enabled`, `gloss_enabled`, `sss_enabled`,
   `emissive_factor`, `luma_blend`, `is_light`, `luma`, `luma_threshold`,
