@@ -113,7 +113,7 @@ struct EditorRenderSettings
 
     // Tonemap
     float tonemapWhite = 20.0f;
-    float tonemapChroma = 0.8f;
+    float tonemapChroma = 0.15f;
     float tonemapDesat = 0.0f;
     float tonemapMaxLog = 0.0f;
     float tonemapMinLog = -8.0f;
@@ -150,19 +150,18 @@ struct EditorRenderSettings
     // strength of zero because the game does the same -- its halos come from the post effect --
     // and a host that leaves QrDrawFrameInfo::pBloomParams null instead gets the SDK's default
     // strength of one with an emission multiplier of 64, which blooms the whole frame.
+    bool bloomEnabled = true;              // rt_bloom
     float bloomEmissionMultiplier = 50.0f; // rt_bloom_emis_mult
-    float bloomIntensity = 0.022f;         // rt_bloom_intensity, post effect
-    float bloomThreshold = 6.0f;           // rt_bloom_threshold
-    float bloomKnee = 0.5f;                // rt_bloom_knee
-    float bloomScatter = 0.7f;             // rt_bloom_scatter
-    float bloomRadius = 0.04f;             // rt_bloom_radius
+    float bloomIntensity = 0.16f;          // rt_bloom_intensity, post effect
+    float bloomThreshold = 1.15f;          // rt_bloom_threshold
+    float bloomKnee = 0.70f;               // rt_bloom_knee
+    float bloomScatter = 0.84f;            // rt_bloom_scatter
+    float bloomRadius = 0.085f;            // rt_bloom_radius
     int32_t bloomQuality = 2;              // rt_bloom_quality
 
     // Screen post effects. gl_vidsdl.c builds these from rt_vignette, rt_filmgrain,
-    // rt_sharpen_strength, rt_local_exposure and rt_ef_crt on every frame, and the panel
-    // authors none of them, so the defaults are the game config values: a preview that
-    // left them out would be the renderer's ungraded output, brighter at the corners and
-    // without the grade the game puts over the same frame.
+    // rt_sharpen_strength, rt_local_exposure, lens flare, distortion, motion blur, color
+    // grading and chromatic aberration on every frame.
     float vignetteIntensity = 0.5f;    // rt_vignette
     float vignetteStart = 0.45f;       // rt_vignette_start
     float vignetteEnd = 1.0f;          // rt_vignette_end
@@ -171,7 +170,59 @@ struct EditorRenderSettings
     float filmGrainSize = 1.0f;        // rt_filmgrain_size
     float sharpenStrength = 0.5f;      // rt_sharpen_strength
     float localExposure = 0.1f;        // rt_local_exposure
-    bool crtEnabled = false;           // rt_ef_crt
+    float chromaticAberration = 0.0f;  // rt_chromatic_aberration
+
+    // Spherical Lens Flare
+    bool lensFlareEnabled = true;           // rt_lens_flare
+    float lensFlareIntensity = 0.22f;       // rt_lens_flare_intensity
+    float lensFlareThreshold = 4.5f;        // rt_lens_flare_threshold
+    float lensFlareKnee = 0.30f;            // rt_lens_flare_knee
+    float lensFlareCenterExclusion = 0.35f; // rt_lens_flare_center_exclusion
+    float lensFlareEdgeFade = 0.85f;        // rt_lens_flare_edge_fade
+    int32_t lensFlareGhostCount = 3;        // rt_lens_flare_ghost_count
+    float lensFlareGhostDispersal = 0.35f;  // rt_lens_flare_ghost_dispersal
+    float lensFlareArcIntensity = 0.65f;    // rt_lens_flare_arc_intensity
+    float lensFlareArcRadius = 0.78f;       // rt_lens_flare_arc_radius
+    float lensFlareArcWidth = 0.052f;       // rt_lens_flare_arc_width
+    float lensFlareVeiling = 0.30f;         // rt_lens_flare_veiling
+    float lensFlareChromatic = 0.35f;       // rt_lens_flare_chromatic
+    float lensFlareAnamorphic = 0.0f;       // rt_lens_flare_anamorphic
+    int32_t lensFlareQuality = 0;           // rt_lens_flare_quality
+
+    // Screen Distortion (heat haze / shockwaves / vortex)
+    bool distortionEnabled = true;          // rt_distortion
+    float heatHazeScale = 1.0f;             // rt_distortion_heathaze
+    float shockwaveScale = 1.0f;            // rt_distortion_shockwave
+    float vortexScale = 1.0f;               // rt_distortion_vortex
+    float distortionChromatic = 1.0f;       // rt_distortion_chromatic
+    float distortionMaxOffset = 48.0f;      // rt_distortion_max_offset
+    int32_t distortionQuality = 1;          // rt_distortion_quality
+
+    // Per-Object Motion Blur
+    bool motionBlurEnabled = false;         // rt_motionblur
+    float motionBlurIntensity = 0.5f;       // rt_motionblur_intensity
+    float motionBlurCameraScale = 0.0f;     // rt_motionblur_camera_scale
+    float motionBlurMaxRadius = 24.0f;      // rt_motionblur_max_radius
+    int32_t motionBlurSamples = 8;          // rt_motionblur_samples
+    bool motionBlurWeapon = false;          // rt_motionblur_weapon
+
+    // Screen Water Droplets (post-submersion emergence)
+    bool waterDropsEnabled = true;          // rt_waterdrops
+    float waterDropsIntensity = 1.0f;       // rt_waterdrops_intensity
+    float waterDropsDuration = 4.5f;        // rt_waterdrops_duration
+    float waterDropsDensity = 1.0f;         // rt_waterdrops_density
+
+    // Filmic Color Grading
+    bool colorGradingEnabled = false;           // rt_color_grading
+    float gradeTemperature = 0.0f;              // rt_grade_temperature
+    float gradeTint = 0.0f;                     // rt_grade_tint
+    float gradeContrast = 1.0f;                 // rt_grade_contrast
+    float gradeContrastPivot = 0.18f;           // rt_grade_contrast_pivot
+    float gradeSaturation = 1.0f;               // rt_grade_saturation
+    float gradeVibrance = 0.0f;                 // rt_grade_vibrance
+    float gradeLift[3] = { 0.0f, 0.0f, 0.0f };  // rt_grade_lift
+    float gradeGamma[3] = { 1.0f, 1.0f, 1.0f }; // rt_grade_gamma
+    float gradeGain[3] = { 1.0f, 1.0f, 1.0f };  // rt_grade_gain
 
     // The field of view. The game adapts its 4:3 `fov` to the window and derives the
     // vertical field from that, so fov 90 with fov_adapt 1 is a 73.7 degree vertical
@@ -313,10 +364,15 @@ struct EditorFrameParams
     QrBool32 antifirefly = 0;
     QrDrawFrameBloomParams bloom = {};
     QrPostEffectsBloomParams bloomEffect = {};
+    QrPostEffectChromaticAberration chromaticAberration = {};
     QrPostEffectsVignetteParams vignette = {};
     QrPostEffectsFilmGrainParams filmGrain = {};
     QrPostEffectsSharpenParams sharpen = {};
-    QrPostEffectCRT crt = {};
+    QrPostEffectsLensFlareParams lensFlare = {};
+    QrPostEffectsColorGradingParams colorGrading = {};
+    QrPostEffectsDistortionParams distortion = {};
+    QrPostEffectsMotionBlurParams motionBlur = {};
+    QrPostEffectsWaterDropsParams waterDrops = {};
     // Points at the blocks above, so they stay inside this record: the pointers are
     // re-established by the caller right before the draw, because a copy of this struct
     // would otherwise leave them pointing at the copy's source.

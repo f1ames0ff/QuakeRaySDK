@@ -61,6 +61,8 @@ public:
     {
         Material,
         Light,
+        Effects,
+        Particles,
     };
 
     enum class EditorTextureSlot
@@ -82,6 +84,43 @@ public:
         Center,
         Axis,
         SpotArc,
+    };
+
+    enum class ParticleGizmoTarget : uint8_t
+    {
+        None = 0,
+        Emitter,
+        VectorField,
+        BurstAim,
+    };
+    enum class ParticleGizmoHandle : uint8_t
+    {
+        None = 0,
+        MoveAxis,
+        RotateRing,
+    };
+    enum class ParticleGizmoTool : uint8_t
+    {
+        TranslateAndRotate = 0,
+        RotateOnly = 1,
+        TranslateOnly = 2,
+    };
+    struct ParticleGizmoState
+    {
+        ParticleGizmoTarget activeTarget = ParticleGizmoTarget::None;
+        ParticleGizmoTool tool = ParticleGizmoTool::TranslateAndRotate;
+        ParticleGizmoHandle hoverHandle = ParticleGizmoHandle::None;
+        int32_t hoverAxis = -1;
+        bool dragging = false;
+        ParticleGizmoHandle dragHandle = ParticleGizmoHandle::None;
+        int32_t dragAxis = -1;
+        float startCursor[2] = {};
+        float screenTangent[2] = {};
+        float pixelsPerUnit = 1.0f;
+        float worldAxis[3] = {};
+        float backupPos[3] = {};
+        float backupDir[3] = {};
+        float backupAnglesDeg[3] = {};
     };
 
     enum class PendingSessionAction
@@ -221,6 +260,7 @@ private:
     EditorLevelLight LevelLight(const EditorLight &light, bool isCustom) const;
     std::vector<EditorLevelLight> LevelLights() const;
     bool ShouldWriteEmptyLightsBlock() const;
+    bool ShouldWriteEmptyEffectsBlock() const;
     // Renders the section the live state stands for, which is both what a save writes and how an
     // edit is noticed: a frame whose section differs from the loaded one is unsaved level work.
     std::string LevelFingerprint() const;
@@ -243,10 +283,20 @@ private:
     void DrawSessionBar();
     void DrawSessionPrompt();
     void DrawResetPrompt();
-    // The game's regen_prompt: a question whose "Yes" marks every model in the list as a light
-    // material and writes their entries, the way QRE_RegenerateLights does.
+    // Confirmation prompt that extracts predefined map lights on demand and writes them to
+    // qray.lights.yaml.
     void DrawRegenPrompt();
     void RegenerateLightModels();
+    std::vector<std::string> ActiveLightModels() const;
+    void ResetLightModelsToDefault();
+    bool EnsureBspLightsExtracted();
+    const EditorAliasInstance *FindSelectedAliasInstance() const;
+    void EnableEmitterLightsByUniqueIds(const std::vector<uint64_t> &uids);
+    void GenerateOrRestoreLightForAliasInstance(uint32_t aliasInstanceId);
+    void RegenerateConfiguredModelLights();
+    void DrawSelectedModelLightAction(const std::string *expectedMaterialName = nullptr);
+    void HandleEntityLightActionButton(EditorLight &light, int32_t action, bool isProtected);
+    void DrawSelectedMapEntityLightSection(EditorLight &light, const EditorLight *base);
     void DrawNotification();
     void Notify(const std::string &text);
     // The Entity tab of the game editor: every light the frame uploads, map lights first, and
@@ -255,8 +305,11 @@ private:
 
     // Casts a ray through the cursor the way QRE_DoPick resolves a click against the world:
     // the nearest surface polygon along the ray wins, and a light in front of that surface wins.
+    bool TryHandleModeSpecificPick(const EditorFacePick &facePick, const float direction[3]);
     void Pick();
+    void ResolveMaterialModePick(const EditorFacePick &facePick);
     void UpdateHoverPick();
+    void AdvancePreviewEffects(float deltaSeconds);
     void SetCursorMode(bool panelOpen);
     void HandleFlyMouseButton(const EditorEvent &event);
     void HandleFocusEvent(bool focused);
@@ -275,6 +328,7 @@ private:
     void DrawViewportOverlay();
     void DrawViewportMarquee(ImDrawList *draw, float width, float height) const;
     void ClearSelection();
+    void ClearLightSelection();
 
     // Projects a world point the way ViewBasis casts a ray, so an overlay marker or a gizmo grab
     // lands on the geometry the click resolved. False when the point is behind the camera.
@@ -300,6 +354,12 @@ private:
     bool ResolveGrabTargetLight(int32_t &outIndex, bool &outCustom) const;
     void UpdateLightGrab();
     void FinishLightGrab(bool kept);
+    bool TryBeginModeViewportManipulator(bool additive);
+    void UpdateParticleGizmoHover(float cursorX, float cursorY, bool uiWantsMouse);
+    bool BeginParticleGizmoDrag(float cursorX, float cursorY);
+    void UpdateParticleGizmoDrag(float cursorX, float cursorY);
+    void FinishParticleGizmoDrag(bool kept);
+    bool TryPickParticleViewportItem(float cursorX, float cursorY);
 
     // One luma block copied from the panel, the way the game keeps a block clipboard; valid only
     // while the flag is set, because a default block is a legitimate clipboard entry.
@@ -392,6 +452,7 @@ private:
     EditorRenderSettings &m_settings;
     EditorSunState &m_sun;
     std::vector<EditorLight> &m_customLights;
+    std::vector<EditorLevelEffect> &m_levelEffects;
     std::vector<EditorEmissiveLight> &m_emissiveLights;
     std::vector<EditorGeneratedLightBase> &m_generatedLightBases;
     std::vector<EditorEmitterLightOverride> &m_emitterLightOverrides;
@@ -458,6 +519,10 @@ private:
     void DrawMaterialEditorEntitiesTab();
     void DrawMaterialEditorSystemTab();
     void DrawSystemTab();
+    void DrawPostProcessingSection();
+    void TriggerTestShockwave();
+    void TriggerTestWaterDrops();
+    void UploadDistortions();
     void ResetSystemTab();
     bool HasUnsavedSystemSettings() const;
     std::string ResolveSystemConfigPath() const;
@@ -499,6 +564,32 @@ private:
     void DrawMultiSelectedEmitterFields(const std::vector<int32_t> &emitterIndices);
     void DrawLightEditorCustomTab();
     void DrawLightEditorGlobalTab();
+    void DrawEffectsEditorPanel();
+    void DrawEffectsVolumesTab();
+    void DrawEffectsVolumeToolbar(bool hasSelection);
+    void DrawEffectsVolumeList();
+    void DrawSelectedEffectInspector();
+    void DrawEffectsEditorViewportExtras();
+    void DrawSelectedEffectGizmo(ImDrawList *draw);
+    void AddLevelEffect(EditorEffectShape shape, bool fromPickPoint);
+    void CloneSelectedEffect();
+    void CopySelectedEffect();
+    void PasteCopiedEffect();
+    void RemoveSelectedEffect();
+    void FocusSelectedEffect();
+    void GenerateLavaEffectsInEditor();
+    void HandleEffectsModePick(const float direction[3], float surfaceDistance, bool hitSurface,
+                               const EditorFacePick &facePick);
+    void UpdateEffectsHover();
+    int32_t HitTestEffectGizmoAxis(float cursorX, float cursorY, float outDir[2],
+                                   float &outPixelsPerUnit) const;
+    bool BeginEffectGizmoDrag(float cursorX, float cursorY);
+    void UpdateEffectGizmoDrag(float cursorX, float cursorY);
+    void FinishEffectGizmoDrag(bool kept);
+    void DrawParticleEditorPanel();
+    void DrawParticleEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam,
+                                          bool showWorldExtras);
+    void HandleParticleModePick(const EditorFacePick &facePick);
     void DrawPanelActionBar(bool isLightEditor);
     void DrawLightEditorViewportExtras();
     void UploadTorchLight(QrResult &lastResult);
@@ -578,10 +669,33 @@ private:
     EditorMode m_editorMode = EditorMode::Material;
     int32_t m_materialTab = 0;
     int32_t m_lightTab = 0;
+    int32_t m_effectsTab = 0;
+    int32_t m_particleTab = 0;
+    int32_t m_selectedParticleEmitter = -1;
+    int32_t m_selectedVectorField = -1;
+    bool m_burstTestClickArmed = true;
+    EditorParticlePreset m_burstTestPreset = EditorParticlePreset::ExplosionSparks;
+    float m_burstTestScale = 1.0f;
+    float m_burstTestEmissionScale = 1.0f;
+    bool m_previewLightStyles = true;
+    float m_pickNormal[3] = { 0.0f, 0.0f, 1.0f };
     bool m_torchMode = false;
     bool m_customPlacing = false;
     int32_t m_customCloning = -1;
     bool m_placingSun = false;
+    bool m_effectPlacing = false;
+    EditorEffectShape m_effectPlaceShape = EditorEffectShape::HeatBox;
+    int32_t m_selectedEffect = -1;
+    int32_t m_hoverEffect = -1;
+    EditorLevelEffect m_effectClipboard;
+    bool m_hasEffectClipboard = false;
+    int32_t m_hoverEffectGizmoAxis = -1;
+    bool m_effectGizmoDragging = false;
+    int32_t m_effectGizmoAxis = 0;
+    float m_effectGizmoOrigin[3] = {};
+    float m_effectGizmoStart[2] = {};
+    float m_effectGizmoDirection[2] = {};
+    float m_effectGizmoPixelsPerUnit = 0.0f;
     EditorTextureSlot m_textureBrowserSlot = EditorTextureSlot::Base;
     EditorMaterialParams m_materialClipboard;
     bool m_hasMaterialClipboard = false;
@@ -590,7 +704,10 @@ private:
     EditorSunState m_baselineSun;
     std::vector<EditorLight> m_baselineCustomLights;
     std::vector<EditorLight> m_baselineMapLights;
+    std::vector<EditorLevelEffect> m_baselineEffects;
     std::vector<EditorEmitterLightOverride> m_baselineEmitterOverrides;
+    std::vector<EditorParticleEmitterDef> m_baselineParticleEmitters;
+    std::vector<EditorVectorFieldDef> m_baselineVectorFields;
     EditorRenderSettings m_lastLightBuildSettings;
     bool m_hasLightBuildSettings = false;
     std::string m_scenePath;
@@ -729,9 +846,11 @@ private:
     // The reset question the game's tab bar opens when the open tab is clicked again: 1 shows the
     // prompt, 0 means no prompt, and Escape returns to editing like the game's own dialog.
     int32_t m_resetPrompt = 0;
-    // The regenerate question: 1 shows it, 0 means none. Restores standard predefined lights from
+    // Generate-from-map prompt: 1 shows it, 0 means none. Extracts predefined lights from
     // the map into `m_scene.lights` and writes them to qray.lights.yaml.
     int32_t m_regenPrompt = 0;
+    std::string m_lightModelsText;
+    bool m_lightModelsInitialized = false;
     // The panel tab that was open last frame: a click that lands on it again is the reset
     // gesture rather than a switch to another tab.
     std::string m_activePanelTab;
@@ -742,16 +861,24 @@ private:
     bool m_notifyActive = false;
 
     float m_frameTimeMs = 0.0f;
+    double m_frameTimeSeconds = 0.0;
     uint32_t m_clientWidth = 0;
     uint32_t m_clientHeight = 0;
     uint32_t m_framesSinceSceneLoad = 0;
     bool m_lightStatsLogged = false;
+    bool m_previewHeatHaze = false;
+    bool m_testShockwaveActive = false;
+    float m_testShockwaveElapsed = 0.0f;
+    float m_testShockwaveOriginMeters[3] = {};
+    bool m_testWaterDropsActive = false;
+    float m_testWaterDropsElapsed = 0.0f;
 
     // Selection and live hover state, mirroring the game editor's whole-face and light picks.
     int32_t m_selectedSurface = -1;
     int32_t m_selectedFace = -1;
     int32_t m_selectedLight = -1;
     std::vector<int32_t> m_selectedLights;
+    bool m_mapLightGroupEdit = false;
     int32_t m_hoverSurface = -1;
     int32_t m_hoverFace = -1;
     int32_t m_hoverLight = -1;
@@ -813,4 +940,5 @@ private:
     float m_grabOrigin[3] = {};
     float m_grabStart[2] = {};
     float m_grabLoggedPosition[3] = {};
+    ParticleGizmoState m_particleGizmo;
 };

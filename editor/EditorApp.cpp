@@ -713,6 +713,7 @@ EditorApp::EditorApp(void *nativeInstance)
     , m_settings(m_runtime.settings)
     , m_sun(m_runtime.sun)
     , m_customLights(m_runtime.customLights)
+    , m_levelEffects(m_runtime.levelEffects)
     , m_emissiveLights(m_runtime.emissiveLights)
     , m_generatedLightBases(m_runtime.generatedLightBases)
     , m_emitterLightOverrides(m_runtime.emitterLightOverrides)
@@ -1978,7 +1979,9 @@ void UploadPreviewSectionOverlaySlice(const PreviewSectionUploadContext &ctx,
     input.metallicEnvBase = sec.metallicEnvBase;
     input.suppressEnvironmentStages =
         state.params.mirror && state.params.type == EditorMaterialType::None;
-    input.promotedOverlayToTraced = state.promoteOverlayToTraced;
+    input.promotedOverlayToTraced =
+        state.promoteOverlayToTraced &&
+        !(state.params.type == EditorMaterialType::Water && state.params.waterKeepOverlays);
     input.surfaceLight = sec.surfaceLight;
     input.colorScale = state.params.baseFactor;
     input.alphaScale =
@@ -2140,7 +2143,8 @@ void EditorApp::DestroyOverlayMaterials()
 
 void EditorApp::UploadOverlayGeometry(float timeSeconds)
 {
-    if (m_instance == nullptr || m_scene.overlaySurfaces.empty())
+    if (m_instance == nullptr ||
+        (m_scene.overlaySurfaces.empty() && !m_runtime.HasForceRasterizedSurfaces()))
     {
         return;
     }
@@ -2360,6 +2364,7 @@ void EditorApp::UnloadSceneResources()
 {
     FinishGizmoDrag(false);
     FinishLightGrab(false);
+    FinishEffectGizmoDrag(false);
     CancelMarqueeSelection();
     ClearSelection();
     m_hoverSurface = -1;
@@ -2368,10 +2373,20 @@ void EditorApp::UnloadSceneResources()
     m_hoverCustomLight = -1;
     m_hoverGizmoPart = GizmoPart::None;
     m_hoverGizmoAxis = -1;
+    m_selectedEffect = -1;
+    m_hoverEffect = -1;
+    m_hoverEffectGizmoAxis = -1;
+    m_effectPlacing = false;
+    m_levelEffects.clear();
+    m_runtime.hasSavedEffects = false;
     m_customPlacing = false;
     m_customCloning = -1;
     m_placingSun = false;
     m_torchMode = false;
+    m_testShockwaveActive = false;
+    m_testShockwaveElapsed = 0.0f;
+    m_testWaterDropsActive = false;
+    m_testWaterDropsElapsed = 0.0f;
     m_textureBrowserMaterial.clear();
     m_textureBrowserSelection = -1;
     m_textureBrowserRequested = false;
@@ -2801,11 +2816,74 @@ void EditorApp::AdvanceCelestialClock(float deltaSeconds)
     m_runtime.AdvanceCelestialClock(deltaSeconds);
 }
 
+namespace
+{
+
+bool ShouldAnimateEditorLightStyles(EditorApp::EditorMode mode, bool previewLightStyles,
+                                    const std::vector<EditorParticleEmitterDef> &emitters)
+{
+    if (!previewLightStyles)
+    {
+        return false;
+    }
+    if (mode == EditorApp::EditorMode::Particles)
+    {
+        return true;
+    }
+    for (const EditorParticleEmitterDef &em : emitters)
+    {
+        if (em.enabled && em.lightStyleMode != QR_PARTICLE_LIGHT_STYLE_NONE)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void SyncPreviewLightStyleScales(EditorApp::EditorMode mode, bool previewLightStyles,
+                                 const std::vector<EditorParticleEmitterDef> &emitters,
+                                 EditorFrameParams &outFrameParams)
+{
+    if (ShouldAnimateEditorLightStyles(mode, previewLightStyles, emitters))
+    {
+        return;
+    }
+    for (float &scale : outFrameParams.textures.lightStyleScales)
+    {
+        scale = 1.0f;
+    }
+}
+
+} // namespace
+
+void EditorApp::AdvancePreviewEffects(float deltaSeconds)
+{
+    if (m_testShockwaveActive)
+    {
+        m_testShockwaveElapsed += deltaSeconds;
+        if (m_testShockwaveElapsed >= 0.85f)
+        {
+            m_testShockwaveActive = false;
+            m_testShockwaveElapsed = 0.0f;
+        }
+    }
+    if (m_testWaterDropsActive)
+    {
+        m_testWaterDropsElapsed += deltaSeconds;
+        const float duration = std::clamp(m_settings.waterDropsDuration, 1.0f, 12.0f);
+        if (!m_settings.waterDropsEnabled || m_testWaterDropsElapsed >= duration)
+        {
+            m_testWaterDropsActive = false;
+            m_testWaterDropsElapsed = 0.0f;
+        }
+    }
+}
 void EditorApp::RenderSceneFrameContents(float deltaSeconds)
 {
     if (m_sceneLoaded)
     {
         AdvanceCelestialClock(deltaSeconds);
+        AdvancePreviewEffects(deltaSeconds);
         if (IsModelPreviewActive() && m_previewAutoRotate && !m_previewModelDragging)
         {
             m_previewYaw += deltaSeconds * 0.65f;
@@ -2815,6 +2893,9 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         UploadLights();
         UploadEmissiveLights();
         UploadClusterLightSources();
+        m_runtime.UploadParticleSystems(
+            m_instance, m_assets, false,
+            [this](const char *msg) { PrintMessage(msg, this); });
     }
 
     m_ui.BeginFrame(deltaSeconds, m_clientWidth, m_clientHeight);
@@ -2855,7 +2936,12 @@ void EditorApp::FlushPendingSceneUpdates()
         return;
     }
 
-    if (m_materialsChanged)
+    if (!m_materialsChanged)
+    {
+        RefreshGeneratedLightsIfSettingsChanged();
+    }
+
+    if (m_materialsChanged || m_runtime.HasForceRasterizedSetChanged())
     {
         m_materialsChanged = false;
         if (UploadStaticGeometry())
@@ -2863,8 +2949,6 @@ void EditorApp::FlushPendingSceneUpdates()
             PrintMessage("materials applied: static scene re-uploaded", this);
         }
     }
-
-    RefreshGeneratedLightsIfSettingsChanged();
 }
 
 void EditorApp::MaintainFlyLookCapture()
@@ -2900,6 +2984,7 @@ void EditorApp::Frame()
     const auto now = std::chrono::steady_clock::now();
     float deltaSeconds = std::chrono::duration<float>(now - m_lastFrameTime).count();
     m_lastFrameTime = now;
+    m_frameTimeSeconds = std::chrono::duration<double>(now - m_startTime).count();
 
     if (!(deltaSeconds > 0.0f) || deltaSeconds > 0.25f)
     {
@@ -2973,18 +3058,32 @@ void EditorApp::SubmitSceneFrame()
     draw.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT |
                             QR_DRAW_FRAME_RAY_CULL_WORLD_1_BIT |
                             QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
-    draw.currentTime = std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - m_startTime).count();
+    draw.currentTime = m_frameTimeSeconds;
     draw.renderUiOnly = m_sceneLoaded ? 0 : 1;
     draw.enableCpuProfiling = 0;
 
     m_runtime.PopulateDrawFrame(m_instance, eye, m_clientWidth, m_clientHeight, m_frameParams, draw);
+    SyncPreviewLightStyleScales(m_editorMode, m_previewLightStyles, m_runtime.particleEmitters,
+                                m_frameParams);
+    if (m_testWaterDropsActive && m_settings.waterDropsEnabled)
+    {
+        const float duration = std::clamp(m_settings.waterDropsDuration, 1.0f, 12.0f);
+        const float t = std::clamp(m_testWaterDropsElapsed / duration, 0.0f, 1.0f);
+        const float u = std::clamp((t - 0.15f) / 0.85f, 0.0f, 1.0f);
+        const float wetness = 1.0f - (u * u * (3.0f - 2.0f * u));
+        m_frameParams.waterDrops.isActive = wetness > 0.001f ? 1 : 0;
+        m_frameParams.waterDrops.wetness = wetness;
+        m_frameParams.waterDrops.elapsed = m_testWaterDropsElapsed;
+        m_frameParams.waterDrops.tint = { 1.0f, 1.0f, 1.0f };
+        draw.postEffectParams.pWaterDrops = &m_frameParams.waterDrops;
+    }
 
     if (m_sceneLoaded)
     {
         UploadScrollingSky(draw.currentTime, draw.cameraFar);
         UploadOverlayGeometry(float(draw.currentTime));
         UploadPreviewModel(float(draw.currentTime));
+        UploadDistortions();
     }
 
     TryRequestScreenshot();
@@ -3069,12 +3168,15 @@ void EditorApp::SetCursorMode(bool panelOpen)
     {
         FinishGizmoDrag(false);
         FinishLightGrab(false);
+        FinishEffectGizmoDrag(false);
         m_hoverSurface = -1;
         m_hoverFace = -1;
         m_hoverLight = -1;
         m_hoverCustomLight = -1;
         m_hoverGizmoPart = GizmoPart::None;
         m_hoverGizmoAxis = -1;
+        m_hoverEffect = -1;
+        m_hoverEffectGizmoAxis = -1;
         m_window.SetMouseCapture(false);
         m_ui.SetCursorVisible(true);
         return;
@@ -3150,6 +3252,8 @@ void EditorApp::HandleMouseMoveEvent(const EditorEvent &event)
     }
 
     UpdateGizmoDrag(event.x, event.y);
+    UpdateParticleGizmoDrag(event.x, event.y);
+    UpdateEffectGizmoDrag(event.x, event.y);
 }
 
 void EditorApp::UpdatePreviewOrbitDrag(int32_t x, int32_t y)
@@ -3214,17 +3318,40 @@ void EditorApp::HandleMouseWheelEvent(const EditorEvent &event)
     }
 }
 
+bool EditorApp::TryBeginModeViewportManipulator(bool additive)
+{
+    if (additive)
+    {
+        return false;
+    }
+    if (m_editorMode == EditorMode::Effects)
+    {
+        return BeginEffectGizmoDrag(m_ui.MouseX(), m_ui.MouseY());
+    }
+    if (m_editorMode == EditorMode::Light)
+    {
+        if (!HasMultiLightSelection() && BeginGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
+        {
+            return true;
+        }
+        return BeginLightGrab();
+    }
+    if (m_editorMode == EditorMode::Particles)
+    {
+        if (BeginParticleGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
+        {
+            return true;
+        }
+        return TryPickParticleViewportItem(m_ui.MouseX(), m_ui.MouseY());
+    }
+    return false;
+}
+
 void EditorApp::HandleViewportLeftPress(const EditorEvent &event)
 {
     const bool additive = event.modifiers.ctrl || event.modifiers.shift ||
                           m_keys[size_t(EditorKey::Ctrl)] || m_keys[size_t(EditorKey::Shift)];
-    bool handled = (m_editorMode == EditorMode::Light) && !additive &&
-                   !HasMultiLightSelection() && BeginGizmoDrag(m_ui.MouseX(), m_ui.MouseY());
-    if (!handled && m_editorMode == EditorMode::Light && !additive)
-    {
-        handled = BeginLightGrab();
-    }
-    if (handled)
+    if (TryBeginModeViewportManipulator(additive))
     {
         return;
     }
@@ -3272,6 +3399,7 @@ void EditorApp::HandleViewportLeftRelease(const EditorEvent &event)
     }
     FinishGizmoDrag(true);
     FinishLightGrab(true);
+    FinishEffectGizmoDrag(true);
 }
 
 void EditorApp::HandleMouseButtonEvent(const EditorEvent &event)
@@ -3327,6 +3455,14 @@ void EditorApp::HandleModeCtrlShortcut(EditorKey key)
     {
         PasteCopiedLights();
     }
+    else if (key == EditorKey::C && m_editorMode == EditorMode::Effects)
+    {
+        CopySelectedEffect();
+    }
+    else if (key == EditorKey::V && m_editorMode == EditorMode::Effects)
+    {
+        PasteCopiedEffect();
+    }
 }
 
 void EditorApp::HandleCtrlShortcut(EditorKey key)
@@ -3368,6 +3504,10 @@ void EditorApp::HandleUnmodifiedEditorKey(EditorKey key)
     if (key == EditorKey::Delete && m_editorMode == EditorMode::Light)
     {
         RemoveSelectedLights();
+    }
+    else if (key == EditorKey::Delete && m_editorMode == EditorMode::Effects)
+    {
+        RemoveSelectedEffect();
     }
 }
 
@@ -3666,6 +3806,116 @@ void EditorApp::UploadSun()
     m_runtime.UploadSun(m_instance, [this](const char *msg) { PrintMessage(msg, this); });
 }
 
+void EditorApp::TriggerTestShockwave()
+{
+    const float cosPitch = std::cos(m_cameraPitch);
+    const float forward[3] = {
+        cosPitch * std::cos(m_cameraYaw),
+        cosPitch * std::sin(m_cameraYaw),
+        std::sin(m_cameraPitch),
+    };
+    QrFloat3D origin = { m_cameraPosition[0], m_cameraPosition[1], m_cameraPosition[2] };
+    EditorMetersPoint(origin);
+    for (int axis = 0; axis < 3; axis++)
+    {
+        m_testShockwaveOriginMeters[axis] = origin.data[axis] + forward[axis] * 4.0f;
+    }
+    m_testShockwaveActive = true;
+    m_testShockwaveElapsed = 0.0f;
+}
+
+void EditorApp::TriggerTestWaterDrops()
+{
+    m_settings.waterDropsEnabled = true;
+    m_testWaterDropsActive = true;
+    m_testWaterDropsElapsed = 0.0f;
+}
+
+namespace
+{
+
+QrDistortionPrimitive MakePreviewHeatHazePrimitive(const float camPos[3], float yaw, float pitch)
+{
+    const float cosPitch = std::cos(pitch);
+    const float forward[3] = {
+        cosPitch * std::cos(yaw),
+        cosPitch * std::sin(yaw),
+        std::sin(pitch),
+    };
+    QrFloat3D origin = { camPos[0], camPos[1], camPos[2] };
+    EditorMetersPoint(origin);
+
+    QrDistortionPrimitive prim = {};
+    prim.type = QR_DISTORTION_TYPE_HEAT_HAZE;
+    prim.position = {
+        origin.data[0] + forward[0] * 3.0f,
+        origin.data[1] + forward[1] * 3.0f,
+        origin.data[2] + forward[2] * 3.0f,
+    };
+    prim.radius = 0.75f;
+    prim.height = 1.5f;
+    prim.strength = 1.0f;
+    prim.frequency = 1.0f;
+    prim.speed = 1.0f;
+    prim.dispersion = 0.25f;
+    prim.fade = 1.0f;
+    return prim;
+}
+
+QrDistortionPrimitive MakeTestShockwavePrimitive(const float originMeters[3], float elapsed)
+{
+    constexpr float kShockwaveDuration = 0.85f;
+    const float t = std::clamp(elapsed / kShockwaveDuration, 0.0f, 1.0f);
+    const float inv = 1.0f - t;
+    const float ease = 1.0f - inv * inv * inv;
+    QrDistortionPrimitive prim = {};
+    prim.type = QR_DISTORTION_TYPE_SHOCKWAVE;
+    prim.position = { originMeters[0], originMeters[1], originMeters[2] };
+    prim.radius = 0.2f + (4.2f - 0.2f) * ease;
+    prim.height = 0.60f;
+    prim.strength = 1.85f;
+    prim.frequency = 1.0f;
+    prim.speed = 1.0f;
+    prim.dispersion = 0.85f;
+    prim.rimHighlight = 0.35f;
+    prim.fade = std::pow(std::clamp(1.0f - ease, 0.0f, 1.0f), 1.25f);
+    return prim;
+}
+
+} // namespace
+
+void EditorApp::UploadDistortions()
+{
+    if (m_instance == nullptr)
+    {
+        return;
+    }
+
+    std::vector<QrDistortionPrimitive> extras;
+    if (m_previewHeatHaze)
+    {
+        extras.push_back(MakePreviewHeatHazePrimitive(m_cameraPosition, m_cameraYaw, m_cameraPitch));
+    }
+    if (m_testShockwaveActive)
+    {
+        extras.push_back(MakeTestShockwavePrimitive(m_testShockwaveOriginMeters,
+                                                    m_testShockwaveElapsed));
+    }
+
+    const QrResult result =
+        m_runtime.UploadDistortions(m_instance, extras.empty() ? nullptr : &extras);
+    if (result != QR_SUCCESS)
+    {
+        static bool loggedDistortionError = false;
+        if (!loggedDistortionError)
+        {
+            loggedDistortionError = true;
+            PrintMessage(("distortions: " + std::string(qrGetResultDescription(result))).c_str(),
+                         this);
+        }
+    }
+}
+
 void EditorApp::UploadLight(const EditorLight &light, uint64_t uniqueID, QrResult &lastResult)
 {
     lastResult = EditorSceneRuntime::UploadSingleLight(m_instance, light, uniqueID);
@@ -3674,7 +3924,9 @@ void EditorApp::UploadLight(const EditorLight &light, uint64_t uniqueID, QrResul
 void EditorApp::UploadLights()
 {
     const auto logFn = [this](const char *msg) { PrintMessage(msg, this); };
-    QrResult lastResult = m_runtime.UploadLights(m_instance, 0.0, false, logFn);
+    const bool animateStyles = ShouldAnimateEditorLightStyles(
+        m_editorMode, m_previewLightStyles, m_runtime.particleEmitters);
+    QrResult lastResult = m_runtime.UploadLights(m_instance, m_frameTimeSeconds, animateStyles, logFn);
 
     if (m_torchMode && lastResult == QR_SUCCESS)
     {
@@ -4079,8 +4331,24 @@ void EditorApp::ResetEntityEmitterLight(int32_t lightIndex)
     const EditorLight &light = m_scene.lights[size_t(lightIndex)];
     if (light.emitterUniqueID == 0)
     {
-        if (const EditorLight *base =
-                BaselineMapLightAt(lightIndex, m_scene.lights, m_baselineMapLights))
+        if (m_mapLightGroupEdit && !light.className.empty())
+        {
+            const std::string targetLower = LowercaseName(light.className);
+            for (size_t i = 0; i < m_scene.lights.size(); ++i)
+            {
+                if (m_scene.lights[i].emitterUniqueID == 0 &&
+                    LowercaseName(m_scene.lights[i].className) == targetLower)
+                {
+                    if (const EditorLight *base =
+                            BaselineMapLightAt(int32_t(i), m_scene.lights, m_baselineMapLights))
+                    {
+                        m_scene.lights[i] = *base;
+                    }
+                }
+            }
+        }
+        else if (const EditorLight *base =
+                     BaselineMapLightAt(lightIndex, m_scene.lights, m_baselineMapLights))
         {
             m_scene.lights[size_t(lightIndex)] = *base;
         }
@@ -4192,10 +4460,8 @@ void EditorApp::RefreshGeneratedLightsIfSettingsChanged()
 
 void EditorApp::UploadEmissiveLights()
 {
-    const float timeSeconds = float(
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - m_startTime).count());
     m_runtime.UploadEmissiveLights(
-        m_instance, timeSeconds, nullptr,
+        m_instance, float(m_frameTimeSeconds), nullptr,
         [this](const char *msg) { PrintMessage(msg, this); });
 }
 
@@ -4341,6 +4607,19 @@ void EditorApp::ClearSelection()
     m_selectedCustomLights.clear();
     m_hasPickPoint = false;
     m_pickCluster = 0;
+}
+
+void EditorApp::ClearLightSelection()
+{
+    m_selectedLight = -1;
+    m_selectedCustomLight = -1;
+    m_selectedLights.clear();
+    m_selectedCustomLights.clear();
+    if (m_editorMode == EditorMode::Light)
+    {
+        m_hasPickPoint = false;
+        m_pickCluster = 0;
+    }
 }
 
 EditorLight *EditorApp::SelectedLight()
@@ -4570,8 +4849,6 @@ void EditorApp::PasteCopiedLights()
     m_selectedLights.clear();
     m_selectedCustomLights = std::move(newIndices);
     m_selectedCustomLight = m_selectedCustomLights.back();
-    m_selectedSurface = -1;
-    m_selectedFace = -1;
     m_lightTab = 1;
 
     const EditorLight &last = m_customLights[size_t(m_selectedCustomLight)];
@@ -4606,23 +4883,28 @@ std::vector<int32_t> CollectUniqueIndicesDesc(const std::vector<int32_t> &multi,
 
 std::string FormatLightRemoveMessage(size_t removedEntity, int32_t lastEntityIdx,
                                      size_t removedCustom, int32_t lastCustomIdx,
-                                     size_t disabledEmitters)
+                                     size_t disabledProtected)
 {
     const size_t totalRemoved = removedEntity + removedCustom;
-    if (totalRemoved == 1 && disabledEmitters == 0)
+    if (totalRemoved == 1 && disabledProtected == 0)
     {
         return (removedEntity == 1) ? ("light " + std::to_string(lastEntityIdx) + ": removed")
                                     : ("custom " + std::to_string(lastCustomIdx) + ": removed");
+    }
+    if (totalRemoved > 0 && disabledProtected > 0)
+    {
+        return "removed " + std::to_string(totalRemoved) + " lights, disabled " +
+               std::to_string(disabledProtected) + " model lights";
     }
     if (totalRemoved > 0)
     {
         return "removed " + std::to_string(totalRemoved) + " lights";
     }
-    if (disabledEmitters == 1)
+    if (disabledProtected == 1)
     {
-        return "emitter " + std::to_string(lastEntityIdx) + ": disabled";
+        return "light " + std::to_string(lastEntityIdx) + ": disabled";
     }
-    return "disabled " + std::to_string(disabledEmitters) + " emitter lights";
+    return "disabled " + std::to_string(disabledProtected) + " model lights";
 }
 } // namespace
 
@@ -4638,24 +4920,32 @@ void EditorApp::RemoveSelectedLights()
         return;
     }
 
+    const std::vector<std::string> lightModels = ActiveLightModels();
     size_t removedEntity = 0;
     size_t disabledEmitters = 0;
+    size_t disabledMapModels = 0;
     int32_t lastEntityIdx = -1;
     for (int32_t idx : entityIndices)
     {
         lastEntityIdx = idx;
-        if (m_scene.lights[size_t(idx)].emitterUniqueID == 0)
+        EditorLight &light = m_scene.lights[size_t(idx)];
+        if (light.emitterUniqueID != 0)
         {
-            m_scene.lights.erase(m_scene.lights.begin() + std::ptrdiff_t(idx));
-            removedEntity++;
+            EditorEmitterLightOverride ov = EffectiveEmitterOverride(idx);
+            ov.enabled = false;
+            ov.groupEdit = false;
+            ApplyEntityEmitterEdit(idx, ov, false);
+            disabledEmitters++;
             continue;
         }
-
-        EditorEmitterLightOverride ov = EffectiveEmitterOverride(idx);
-        ov.enabled = false;
-        ov.groupEdit = false;
-        ApplyEntityEmitterEdit(idx, ov, false);
-        disabledEmitters++;
+        if (IsProtectedModelLight(m_scene, light, lightModels))
+        {
+            light.enabled = false;
+            disabledMapModels++;
+            continue;
+        }
+        m_scene.lights.erase(m_scene.lights.begin() + std::ptrdiff_t(idx));
+        removedEntity++;
     }
 
     if (disabledEmitters > 0)
@@ -4672,7 +4962,7 @@ void EditorApp::RemoveSelectedLights()
         removedCustom++;
     }
 
-    ClearSelection();
+    ClearLightSelection();
     FinishGizmoDrag(false);
     FinishLightGrab(false);
     m_customPlacing = false;
@@ -4680,8 +4970,9 @@ void EditorApp::RemoveSelectedLights()
     m_hoverLight = -1;
     m_hoverCustomLight = -1;
 
-    const std::string msg = FormatLightRemoveMessage(removedEntity, lastEntityIdx, removedCustom,
-                                                     lastCustomIdx, disabledEmitters);
+    const std::string msg =
+        FormatLightRemoveMessage(removedEntity, lastEntityIdx, removedCustom, lastCustomIdx,
+                                 disabledEmitters + disabledMapModels);
     PrintMessage(msg.c_str(), this);
 }
 
@@ -4710,7 +5001,7 @@ void EditorApp::RemoveSelectedCustomLight()
         m_hoverCustomLight = -1;
         if (m_selectedLights.empty())
         {
-            ClearSelection();
+            ClearLightSelection();
         }
         else
         {
@@ -4741,7 +5032,7 @@ void EditorApp::RemoveSelectedCustomLight()
     {
         // The lights past the removed one shift down, so an index that named one of them would now
         // silently name its neighbour: drop the selection rather than point at a different light.
-        ClearSelection();
+        ClearLightSelection();
     }
     else
     {
@@ -4772,8 +5063,6 @@ void EditorApp::SelectLight(int32_t index, bool custom)
     {
         m_selectedLights.push_back(index);
     }
-    m_selectedSurface = -1;
-    m_selectedFace = -1;
 
     const EditorLight &light = lights[size_t(index)];
 
@@ -4870,8 +5159,6 @@ void EditorApp::CommitMarqueeSelection()
     const MarqueeLightSelectionResult res =
         SelectVisibleLightsInMarquee(cam, m_scene.lights, m_customLights, query);
 
-    m_selectedSurface = -1;
-    m_selectedFace = -1;
     m_selectedLights = res.mapIndices;
     m_selectedCustomLights = res.customIndices;
     SyncPrimaryLightSelection();
@@ -4879,7 +5166,7 @@ void EditorApp::CommitMarqueeSelection()
     const size_t total = TotalSelectedLights();
     if (total == 0)
     {
-        ClearSelection();
+        ClearLightSelection();
         PrintMessage("marquee: no visible lights in selection box", this);
         return;
     }
@@ -5026,9 +5313,17 @@ void EditorApp::UpdateHoverPick()
     m_hoverCustomLight = -1;
     m_hoverGizmoPart = GizmoPart::None;
     m_hoverGizmoAxis = -1;
+    m_hoverEffect = -1;
+    m_hoverEffectGizmoAxis = -1;
 
     if (ShouldSkipSceneHoverPick(m_choosingMode, HasModalOpen(), IsModelPreviewActive()))
     {
+        return;
+    }
+
+    if (m_editorMode == EditorMode::Effects)
+    {
+        UpdateEffectsHover();
         return;
     }
 
@@ -5050,6 +5345,7 @@ void EditorApp::UpdateHoverPick()
             ImVec2(m_ui.MouseX(), m_ui.MouseY()),
         };
         ResolvePanelGizmoHover(CameraBasis(), m_customLights, q, m_hoverGizmoPart, m_hoverGizmoAxis);
+        UpdateParticleGizmoHover(m_ui.MouseX(), m_ui.MouseY(), m_ui.WantsMouse());
         return;
     }
 
@@ -5087,30 +5383,31 @@ void EditorApp::UpdateHoverPick()
     }
 }
 
-void EditorApp::Pick()
+bool EditorApp::TryHandleModeSpecificPick(const EditorFacePick &facePick, const float direction[3])
 {
-    if (m_choosingMode ||
-        (m_scene.surfaces.empty() && m_scene.lights.empty() && m_customLights.empty()))
+    if (m_editorMode == EditorMode::Effects)
     {
-        return;
+        HandleEffectsModePick(direction, facePick.distance, facePick.surface >= 0, facePick);
+        return true;
     }
 
-    float direction[3] = {};
-
-    if (!CursorDirection(direction))
+    if (m_editorMode == EditorMode::Particles)
     {
-        return;
+        HandleParticleModePick(facePick);
+        return true;
     }
-
-    const EditorFacePick facePick =
-        PickSceneFace(m_scene, m_cameraPosition, direction, &m_materials);
 
     if (m_editorMode == EditorMode::Light)
     {
         HandleLightModePick(direction, facePick.distance, facePick.surface >= 0);
-        return;
+        return true;
     }
 
+    return false;
+}
+
+void EditorApp::ResolveMaterialModePick(const EditorFacePick &facePick)
+{
     m_selectedLight = -1;
     m_selectedCustomLight = -1;
     m_selectedLights.clear();
@@ -5123,12 +5420,10 @@ void EditorApp::Pick()
     {
         const EditorSurface &picked = m_scene.surfaces[size_t(m_selectedSurface)];
         const int32_t pickedMaterial = m_materials.IndexOf(picked.textureName);
-
         if (pickedMaterial >= 0)
         {
             m_selectedMaterial = pickedMaterial;
         }
-
         m_hasPickPoint = true;
         m_pickCluster = facePick.cluster;
         std::copy_n(facePick.point, 3, m_pickPoint);
@@ -5158,13 +5453,39 @@ void EditorApp::Pick()
     else
     {
         const EditorSurface &picked = m_scene.surfaces[size_t(m_selectedSurface)];
-
         PrintMessage(("pick: surface " + std::to_string(m_selectedSurface) + " face " +
                       std::to_string(m_selectedFace) + " texture " + picked.textureName +
                       " cluster " + std::to_string(m_pickCluster))
                          .c_str(),
                      this);
     }
+}
+
+void EditorApp::Pick()
+{
+    if (m_choosingMode ||
+        (m_scene.surfaces.empty() && m_scene.lights.empty() && m_customLights.empty() &&
+         m_levelEffects.empty() && m_runtime.particleEmitters.empty()))
+    {
+        return;
+    }
+
+    float direction[3] = {};
+
+    if (!CursorDirection(direction))
+    {
+        return;
+    }
+
+    const EditorFacePick facePick =
+        PickSceneFace(m_scene, m_cameraPosition, direction, &m_materials);
+
+    if (TryHandleModeSpecificPick(facePick, direction))
+    {
+        return;
+    }
+
+    ResolveMaterialModePick(facePick);
 }
 
 namespace
@@ -5479,6 +5800,8 @@ void EditorApp::DrawSelectionOverlay()
     }
 
     DrawLightEditorViewportExtras();
+    DrawParticleEditorViewportExtras(drawList, cam, showWorldExtras);
+    DrawEffectsEditorViewportExtras();
 
     if (m_choosingMode || m_editorMode != EditorMode::Light || HasMultiLightSelection() ||
         m_selectedCustomLight < 0 || size_t(m_selectedCustomLight) >= m_customLights.size())
@@ -5528,8 +5851,9 @@ void EditorApp::DrawViewportOverlay()
         DrawViewportKeyHints(draw, height, m_notifyActive);
     }
 
-    const char *dragLine =
-        ActiveViewportDragHint(m_grabDragging, m_gizmoDragging, IsModelOrbitMode());
+    const char *dragLine = ActiveViewportDragHint(
+        m_grabDragging, m_gizmoDragging || m_effectGizmoDragging || m_particleGizmo.dragging,
+        IsModelOrbitMode());
     if (dragLine != nullptr)
     {
         const float padding = 14.0f * EditorGuiScale();
@@ -5689,6 +6013,7 @@ void EditorApp::UpdateGizmoDrag(float cursorX, float cursorY)
 
 void EditorApp::FinishGizmoDrag(bool kept)
 {
+    FinishParticleGizmoDrag(kept);
     if (!m_gizmoDragging)
     {
         return;
@@ -6635,7 +6960,7 @@ void EditorApp::DrawPanel(float deltaSeconds)
 
                 if (ImGui::Button("Clear selection"))
                 {
-                    ClearSelection();
+                    ClearLightSelection();
                 }
 
                 ImGui::Separator();
@@ -6870,17 +7195,17 @@ void EditorApp::DrawGlobalSettings()
         // level-wide action of the tab the fog belongs to rather than a material edit.
         ImGui::Separator();
 
-        if (ImGui::Button("Regenerate from map"))
+        if (ImGui::Button("Generate lights from map"))
         {
             m_regenPrompt = 1;
         }
 
-        LogRect("regenerate from map");
+        LogRect("generate lights from map");
 
         if (ImGui::IsItemHovered())
         {
-            ImGui::SetTooltip("Restore the level's standard predefined lights from the map and "
-                              "save them to qray.lights.yaml.");
+            ImGui::SetTooltip("Parse the map's light sources into dlights and save them to "
+                              "qray.lights.yaml.");
         }
     }
 
@@ -7129,15 +7454,15 @@ void EditorApp::DrawMaterials()
         {
             changed |= ImGui::Checkbox("Exact normals##model", &material.exactNormals);
 
-            // The game's force_rasterize only reaches alias models and sprites, which this editor
-            // does not upload, and the SDK's upload info has no such flag. The checkbox exists so
-            // the key survives a trip through the editor, and the tooltip says it changes nothing.
+            // Draws alias/sprite models using this material in the rasterized path instead of
+            // ray-tracing so attached lights do not cast self-shadows from them.
             changed |= ImGui::Checkbox("Force rasterize##model", &material.forceRasterize);
 
             if (ImGui::IsItemHovered())
             {
-                ImGui::SetTooltip("The game reads this for alias models and sprites only; "
-                                  "BSP surfaces and the traced path ignore it.");
+                ImGui::SetTooltip("Draw alias/sprite models using this material in the rasterized "
+                                  "path instead of ray-tracing (prevents self-shadowing from "
+                                  "attached lights).");
             }
         }
 
@@ -8487,6 +8812,10 @@ EditorLevelLight EditorApp::LevelLight(const EditorLight &light, bool isCustom) 
     level.lightShaftsPower = light.lightShaftsPower;
     level.lightShaftsDistance = light.lightShaftsDistance;
     level.lightShaftsFalloff = light.lightShaftsFalloff;
+    level.heatHaze = light.heatHaze;
+    level.heatHazeStrength = light.heatHazeStrength;
+    level.heatHazeRadius = light.heatHazeRadius;
+    level.heatHazeHeight = light.heatHazeHeight;
     level.style = light.style;
     level.forceRasterize = light.forceRasterize;
     level.enabled = light.enabled;
@@ -8516,7 +8845,7 @@ std::vector<EditorLevelLight> EditorApp::LevelLights() const
 
 bool EditorApp::ShouldWriteEmptyLightsBlock() const
 {
-    return !m_scene.bspLights.empty() || m_levelDocument.ReadLevel(m_sessionPaths.level).hasLights;
+    return m_levelDocument.ReadLevel(m_sessionPaths.level).hasLights;
 }
 
 EditorLevelSky EditorApp::LevelSky() const
@@ -8605,8 +8934,10 @@ void EditorApp::SetSkyScope(bool global)
 std::string EditorApp::LevelFingerprint() const
 {
     return RenderEditorLevelSection(m_sessionPaths.level, LevelSky(), LevelFog(), LevelLights(),
-                                    ShouldWriteEmptyLightsBlock()) +
-           RenderEmitterLightsBlock(m_emitterLightOverrides);
+                                    ShouldWriteEmptyLightsBlock(), m_levelEffects,
+                                    ShouldWriteEmptyEffectsBlock()) +
+           RenderEmitterLightsBlock(m_emitterLightOverrides) +
+           RenderEditorLevelParticlesYaml(m_runtime.particleEmitters, m_runtime.vectorFields);
 }
 
 void EditorApp::LoadLightsSession()
@@ -8644,13 +8975,20 @@ void EditorApp::LoadLightsSession()
         m_selectedCustomLights.clear();
     }
 
+    m_selectedEffect = -1;
+    m_hoverEffect = -1;
+    m_hoverEffectGizmoAxis = -1;
+    m_effectPlacing = false;
+    FinishEffectGizmoDrag(false);
+
     m_levelTouched = false;
     m_levelFingerprint = LevelFingerprint();
 
     const std::string message = "session: " + m_sessionPaths.lights +
                                 (m_levelDocument.Exists() ? " read, " : " absent, new file on apply, ") +
                                 std::to_string(m_scene.lights.size()) + " entity and " +
-                                std::to_string(m_customLights.size()) + " custom lights for " +
+                                std::to_string(m_customLights.size()) + " custom lights, " +
+                                std::to_string(m_levelEffects.size()) + " effects for " +
                                 m_sessionPaths.level + ", sky scope " +
                                 (m_skyGlobal ? "global" : "level");
     PrintMessage(message.c_str(), this);
@@ -8802,12 +9140,84 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
     out.emplace_back("rt_volume_type", std::to_string(s.volumeType));
 }
 
+void CollectPostEffectConfigEntries(const EditorRenderSettings &s, ConfigEntryList &out)
+{
+    struct FPair
+    {
+        const char *name;
+        float value;
+    };
+    const FPair floats[] = {
+        { "rt_bloom_emis_mult", s.bloomEmissionMultiplier },
+        { "rt_bloom_intensity", s.bloomIntensity },
+        { "rt_bloom_threshold", s.bloomThreshold },
+        { "rt_bloom_knee", s.bloomKnee },
+        { "rt_bloom_scatter", s.bloomScatter },
+        { "rt_bloom_radius", s.bloomRadius },
+        { "rt_vignette", s.vignetteIntensity },
+        { "rt_vignette_start", s.vignetteStart },
+        { "rt_vignette_end", s.vignetteEnd },
+        { "rt_vignette_roundness", s.vignetteRoundness },
+        { "rt_filmgrain_size", s.filmGrainSize },
+        { "rt_sharpen_strength", s.sharpenStrength },
+        { "rt_local_exposure", s.localExposure },
+        { "rt_chromatic_aberration", s.chromaticAberration },
+        { "rt_lens_flare_intensity", s.lensFlareIntensity },
+        { "rt_lens_flare_threshold", s.lensFlareThreshold },
+        { "rt_lens_flare_knee", s.lensFlareKnee },
+        { "rt_lens_flare_center_exclusion", s.lensFlareCenterExclusion },
+        { "rt_lens_flare_edge_fade", s.lensFlareEdgeFade },
+        { "rt_lens_flare_ghost_dispersal", s.lensFlareGhostDispersal },
+        { "rt_lens_flare_arc_intensity", s.lensFlareArcIntensity },
+        { "rt_lens_flare_arc_radius", s.lensFlareArcRadius },
+        { "rt_lens_flare_arc_width", s.lensFlareArcWidth },
+        { "rt_lens_flare_veiling", s.lensFlareVeiling },
+        { "rt_lens_flare_chromatic", s.lensFlareChromatic },
+        { "rt_lens_flare_anamorphic", s.lensFlareAnamorphic },
+        { "rt_distortion_heathaze", s.heatHazeScale },
+        { "rt_distortion_shockwave", s.shockwaveScale },
+        { "rt_distortion_vortex", s.vortexScale },
+        { "rt_distortion_chromatic", s.distortionChromatic },
+        { "rt_distortion_max_offset", s.distortionMaxOffset },
+        { "rt_motionblur_intensity", s.motionBlurIntensity },
+        { "rt_motionblur_camera_scale", s.motionBlurCameraScale },
+        { "rt_motionblur_max_radius", s.motionBlurMaxRadius },
+        { "rt_grade_temperature", s.gradeTemperature },
+        { "rt_grade_tint", s.gradeTint },
+        { "rt_grade_contrast", s.gradeContrast },
+        { "rt_grade_contrast_pivot", s.gradeContrastPivot },
+        { "rt_grade_saturation", s.gradeSaturation },
+        { "rt_grade_vibrance", s.gradeVibrance },
+    };
+    for (const FPair &item : floats)
+    {
+        out.emplace_back(item.name, FormatConfigFloat(item.value));
+    }
+    const auto formatVec3 = [](const float v[3]) {
+        return FormatConfigFloat(v[0]) + " " + FormatConfigFloat(v[1]) + " " +
+               FormatConfigFloat(v[2]);
+    };
+    out.emplace_back("rt_bloom_quality", std::to_string(s.bloomQuality));
+    out.emplace_back("rt_lens_flare", s.lensFlareEnabled ? "1" : "0");
+    out.emplace_back("rt_lens_flare_ghost_count", std::to_string(s.lensFlareGhostCount));
+    out.emplace_back("rt_lens_flare_quality", std::to_string(s.lensFlareQuality));
+    out.emplace_back("rt_distortion", s.distortionEnabled ? "1" : "0");
+    out.emplace_back("rt_motionblur", s.motionBlurEnabled ? "1" : "0");
+    out.emplace_back("rt_motionblur_samples", std::to_string(s.motionBlurSamples));
+    out.emplace_back("rt_motionblur_weapon", s.motionBlurWeapon ? "1" : "0");
+    out.emplace_back("rt_color_grading", s.colorGradingEnabled ? "1" : "0");
+    out.emplace_back("rt_grade_lift", formatVec3(s.gradeLift));
+    out.emplace_back("rt_grade_gamma", formatVec3(s.gradeGamma));
+    out.emplace_back("rt_grade_gain", formatVec3(s.gradeGain));
+}
+
 ConfigEntryList CollectSystemConfigEntries(const EditorRenderSettings &s,
                                            const EditorSunState &sun, bool includeSky)
 {
     ConfigEntryList out;
     CollectDtalConfigEntries(s, out);
     CollectRenderAndGlobalConfigEntries(s, out);
+    CollectPostEffectConfigEntries(s, out);
     if (includeSky)
     {
         const EditorLevelSky sky = RenderedSky(s, sun);
@@ -8943,7 +9353,7 @@ void EditorApp::LoadGameConfigGlobals()
 
     // The lighting model decides whether a light entity is a light source at all, so say which one
     // the file asked for: a viewport that ignores it looks lit when the game's frame is not.
-    if (m_settings.truelight > 0.0f && !m_scene.usesExternalLightingModel)
+    if (!m_scene.lights.empty() && m_settings.truelight > 0.0f && !m_scene.usesExternalLightingModel)
     {
         std::snprintf(message, sizeof(message),
                       "lights: materials lighting (rt_truelight %.1f), %d map lights not uploaded",
@@ -9199,8 +9609,11 @@ bool EditorApp::SaveMaterialsSession()
 bool EditorApp::SaveLevelLightsSession()
 {
     std::string merged = m_levelDocument.WriteMerged(
-        m_sessionPaths.level, LevelSky(), LevelFog(), LevelLights(), ShouldWriteEmptyLightsBlock());
+        m_sessionPaths.level, LevelSky(), LevelFog(), LevelLights(), ShouldWriteEmptyLightsBlock(),
+        m_levelEffects, ShouldWriteEmptyEffectsBlock());
     MaybeAppendEmitterLightsYaml(merged, m_emitterLightOverrides, m_baselineEmitterOverrides);
+    MergeEditorLevelParticlesYaml(merged, m_sessionPaths.level,
+                                  m_runtime.particleEmitters, m_runtime.vectorFields);
 
     std::string error;
     if (m_levelDocument.Exists() &&
@@ -9229,12 +9642,17 @@ bool EditorApp::SaveLevelLightsSession()
     // The scope the write leaves behind is the one the file now shows, which is the state the
     // game's editor finds when it reopens: RT_SkySettings_CommitSession drops the level's own
     // set on a global save, so switching back to the level has nothing left to resurrect.
-    AdoptSkyScope(m_levelDocument.ReadLevel(m_sessionPaths.level));
+    const EditorLevelDocument::ReadResult savedLevel =
+        m_levelDocument.ReadLevel(m_sessionPaths.level);
+    AdoptSkyScope(savedLevel);
+    m_runtime.hasSavedEffects = savedLevel.hasEffects;
 
     m_levelTouched = false;
     // The session now matches the file: the text it was written from is the baseline the next
     // edit is told apart from.
     CaptureSky();
+    m_baselineParticleEmitters = m_runtime.particleEmitters;
+    m_baselineVectorFields = m_runtime.vectorFields;
     m_levelFingerprint = LevelFingerprint();
     RefreshMapCatalogSavedFlags();
 
@@ -9345,15 +9763,24 @@ bool EditorApp::ApplySession()
 void EditorApp::DiscardSession()
 {
     m_customLights.clear();
+    m_levelEffects.clear();
+    m_runtime.hasSavedEffects = false;
     m_selectedCustomLight = -1;
     m_selectedCustomLights.clear();
     m_selectedLight = -1;
     m_selectedLights.clear();
+    m_selectedParticleEmitter = -1;
+    m_selectedVectorField = -1;
     m_hoverLight = -1;
     m_hoverCustomLight = -1;
+    m_selectedEffect = -1;
+    m_hoverEffect = -1;
+    m_hoverEffectGizmoAxis = -1;
+    m_effectPlacing = false;
+    FinishEffectGizmoDrag(false);
     if (m_sceneLoaded)
     {
-        m_scene.lights = m_scene.bspLights;
+        m_scene.lights.clear();
     }
     m_settings = m_baselineSettings;
     m_sun = m_baselineSun;
@@ -9432,13 +9859,20 @@ void EditorApp::ResetSession()
     m_runtime.celestialClockSeconds = 0.0;
     m_emitterLightOverrides.clear();
     m_customLights.clear();
+    m_levelEffects.clear();
+    m_runtime.hasSavedEffects = false;
     m_selectedCustomLight = -1;
     m_selectedLight = -1;
     m_selectedLights.clear();
     m_selectedCustomLights.clear();
     m_hoverLight = -1;
     m_hoverCustomLight = -1;
-    m_scene.lights = m_scene.bspLights;
+    m_selectedEffect = -1;
+    m_hoverEffect = -1;
+    m_hoverEffectGizmoAxis = -1;
+    m_effectPlacing = false;
+    FinishEffectGizmoDrag(false);
+    m_scene.lights.clear();
 
     LoadMaterialsSession();
     LoadLightsSession();
@@ -10145,11 +10579,224 @@ void EditorApp::DrawResetPrompt()
     }
 }
 
+std::vector<std::string> EditorApp::ActiveLightModels() const
+{
+    if (!m_lightModelsInitialized)
+    {
+        return DefaultEditorLightModels();
+    }
+    return ParseEditorLightModelList(m_lightModelsText);
+}
+
+void EditorApp::ResetLightModelsToDefault()
+{
+    m_lightModelsText = FormatEditorLightModelList(DefaultEditorLightModels());
+    m_lightModelsInitialized = true;
+}
+
+bool EditorApp::EnsureBspLightsExtracted()
+{
+    if (!m_sceneLoaded)
+    {
+        return false;
+    }
+    if (m_scene.bspLightsExtracted && m_scene.bspLightsMultiplayer == m_multiplayerMode)
+    {
+        return true;
+    }
+
+    EditorSceneLoadOptions options;
+    options.assets = &m_assets;
+    options.multiplayer = m_multiplayerMode;
+    options.includeInlineSubmodels = true;
+    options.parseBspLights = true;
+
+    std::vector<EditorLight> extracted;
+    std::string error;
+    if (!ExtractEditorSceneBspLights(m_scenePath, m_scene, extracted, error, options))
+    {
+        PrintMessage(("session: failed to generate map lights: " + error).c_str(), this);
+        Notify("failed to generate map lights: " + error);
+        return false;
+    }
+    m_scene.bspLights = std::move(extracted);
+    m_scene.bspLightsExtracted = true;
+    m_scene.bspLightsMultiplayer = m_multiplayerMode;
+    return true;
+}
+
+const EditorAliasInstance *EditorApp::FindSelectedAliasInstance() const
+{
+    if (m_selectedSurface < 0 || size_t(m_selectedSurface) >= m_scene.surfaces.size())
+    {
+        return nullptr;
+    }
+    const EditorSurface &surf = m_scene.surfaces[size_t(m_selectedSurface)];
+    if (m_selectedFace < 0 || size_t(m_selectedFace) >= surf.faces.size())
+    {
+        return nullptr;
+    }
+    const uint32_t aliasId = surf.faces[size_t(m_selectedFace)].aliasInstanceId;
+    if (aliasId == 0u)
+    {
+        return nullptr;
+    }
+    for (const EditorAliasInstance &inst : m_scene.aliasInstances)
+    {
+        if (inst.aliasInstanceId == aliasId)
+        {
+            return &inst;
+        }
+    }
+    return nullptr;
+}
+
+void EditorApp::EnableEmitterLightsByUniqueIds(const std::vector<uint64_t> &uids)
+{
+    if (uids.empty())
+    {
+        return;
+    }
+    bool anyChanged = false;
+    for (uint64_t uid : uids)
+    {
+        for (size_t i = 0; i < m_scene.lights.size(); i++)
+        {
+            if (m_scene.lights[i].emitterUniqueID == uid)
+            {
+                EditorEmitterLightOverride ov = EffectiveEmitterOverride(int32_t(i));
+                ov.enabled = true;
+                ov.groupEdit = false;
+                ApplyEntityEmitterEdit(int32_t(i), ov, false);
+                anyChanged = true;
+                break;
+            }
+        }
+    }
+    if (anyChanged)
+    {
+        ReapplyGeneratedLights();
+    }
+}
+
+void EditorApp::GenerateOrRestoreLightForAliasInstance(uint32_t aliasInstanceId)
+{
+    if (!m_sceneLoaded || aliasInstanceId == 0u)
+    {
+        return;
+    }
+    const EditorAliasInstance *inst = nullptr;
+    for (const EditorAliasInstance &cand : m_scene.aliasInstances)
+    {
+        if (cand.aliasInstanceId == aliasInstanceId)
+        {
+            inst = &cand;
+            break;
+        }
+    }
+    if (inst == nullptr)
+    {
+        return;
+    }
+
+    const int32_t existingBefore = FindEditorLightForAliasInstance(m_scene, *inst);
+    EnsureBspLightsExtracted();
+    const ModelLightRestoreResult res =
+        RestoreLightsForAliasInstances(m_scene, m_scene.bspLights, { inst });
+    EnableEmitterLightsByUniqueIds(res.emitterUniqueIDsToEnable);
+
+    if (res.added > 0u || res.reenabledMap > 0u)
+    {
+        m_levelTouched = true;
+    }
+
+    const int32_t lightIdx = FindEditorLightForAliasInstance(m_scene, *inst);
+    if (lightIdx >= 0)
+    {
+        SelectLight(lightIdx, false);
+        m_editorMode = EditorMode::Light;
+        m_lightTab = 0;
+    }
+
+    if (res.added > 0u)
+    {
+        PrintMessage("light: generated model light", this);
+        Notify("generated model light");
+    }
+    else if (res.reenabledMap > 0u || !res.emitterUniqueIDsToEnable.empty())
+    {
+        PrintMessage("light: enabled model light", this);
+        Notify("enabled model light");
+    }
+    else if (existingBefore >= 0)
+    {
+        PrintMessage("light: selected attached light", this);
+    }
+}
+
+namespace
+{
+
+void DrawRegenLightModelsRow(std::string &text, bool &initialized, float scale,
+                             const std::function<void()> &resetDefaults)
+{
+    ImGui::TextUnformatted("Light models:");
+    const float resetW = EditorGuiFitButtonWidth("Reset");
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    const float inputW = std::max(160.0f * scale, ImGui::GetContentRegionAvail().x - resetW - spacing);
+    char modelBuf[512] = {};
+    std::snprintf(modelBuf, sizeof(modelBuf), "%s", text.c_str());
+    ImGui::SetNextItemWidth(inputW);
+    if (ImGui::InputTextWithHint("##light_models", "flame.mdl flame2.mdl ...", modelBuf,
+                                 sizeof(modelBuf)))
+    {
+        text = modelBuf;
+        initialized = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Reset##light_models_reset", ImVec2(resetW, 0.0f)))
+    {
+        resetDefaults();
+    }
+}
+
+void DrawRegenActionRow(int32_t &answer, float scale,
+                        const std::function<void(const char *)> &noteRect)
+{
+    const float btnH = std::max(30.0f * scale, ImGui::GetFrameHeight() + 4.0f * scale);
+    const float buttonWidth =
+        (ImGui::GetContentRegionAvail().x - 2.0f * ImGui::GetStyle().ItemSpacing.x) / 3.0f;
+
+    if (ImGui::Button("Model lights", ImVec2(buttonWidth, btnH)))
+    {
+        answer = 1;
+    }
+    noteRect("Model lights");
+    ImGui::SameLine();
+    if (ImGui::Button("All map lights", ImVec2(buttonWidth, btnH)))
+    {
+        answer = 2;
+    }
+    noteRect("All map lights");
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(buttonWidth, btnH)))
+    {
+        answer = 3;
+    }
+    noteRect("Cancel");
+}
+
+} // namespace
+
 void EditorApp::DrawRegenPrompt()
 {
     if (m_regenPrompt == 0)
     {
         return;
+    }
+    if (!m_lightModelsInitialized)
+    {
+        ResetLightModelsToDefault();
     }
 
     const ImGuiViewport *viewport = ImGui::GetMainViewport();
@@ -10159,13 +10806,12 @@ void EditorApp::DrawRegenPrompt()
                                    viewport->Pos.y + viewport->Size.y * 0.5f),
                             ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(
-        ImVec2(std::min(viewport->Size.x - 32.0f * scale, 560.0f * scale), 0.0f),
+        ImVec2(std::min(viewport->Size.x - 32.0f * scale, 600.0f * scale), 0.0f),
         ImGuiCond_Always);
 
     bool open = true;
     int32_t answer = 0;
     std::string layout;
-
     const auto noteRect = [&layout](const char *label) {
         const ImVec2 min = ImGui::GetItemRectMin();
         const ImVec2 max = ImGui::GetItemRectMax();
@@ -10174,38 +10820,21 @@ void EditorApp::DrawRegenPrompt()
                   std::to_string(int(max.y));
     };
 
-    if (ImGui::Begin("Regenerate from map?", &open,
+    if (ImGui::Begin("Generate lights from map?", &open,
                      ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
                          ImGuiWindowFlags_NoResize))
     {
-        ImGui::TextWrapped("This restores all predefined lights from the map into the standard "
-                           "Entity lights list, resets emitter light overrides, and saves the "
-                           "level's lights to qray.lights.yaml (created if missing).");
+        ImGui::TextWrapped("Restore or generate dlights for matching light models without adding "
+                           "other room lights, or regenerate all predefined lights from the map.");
+        ImGui::Spacing();
+        DrawRegenLightModelsRow(m_lightModelsText, m_lightModelsInitialized, scale,
+                                [this]() { ResetLightModelsToDefault(); });
         ImGui::Spacing();
         ImGui::TextWrapped("%s", m_sessionPaths.lights.c_str());
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
-
-        const float btnH = std::max(30.0f * scale, ImGui::GetFrameHeight() + 4.0f * scale);
-        const float buttonWidth =
-            (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-
-        if (ImGui::Button("Yes", ImVec2(buttonWidth, btnH)))
-        {
-            answer = 1;
-        }
-
-        noteRect("Yes");
-
-        ImGui::SameLine();
-
-        if (ImGui::Button("No", ImVec2(buttonWidth, btnH)))
-        {
-            answer = 2;
-        }
-
-        noteRect("No");
+        DrawRegenActionRow(answer, scale, noteRect);
 
         const ImVec2 pos = ImGui::GetWindowPos();
         const ImVec2 size = ImGui::GetWindowSize();
@@ -10217,46 +10846,68 @@ void EditorApp::DrawRegenPrompt()
     ImGui::End();
 
     const uint64_t layoutKey = std::hash<std::string>{}(layout) | 1u;
-
     if (layoutKey != m_loggedRegenLayout)
     {
         m_loggedRegenLayout = layoutKey;
         PrintMessage(("panel regen prompt:" + layout).c_str(), this);
     }
 
-    if (answer == 0 && ImGui::IsKeyPressed(ImGuiKey_Escape, false))
+    if (answer == 0 && (ImGui::IsKeyPressed(ImGuiKey_Escape, false) || !open))
     {
-        answer = 2;
-    }
-
-    if (answer == 0 && !open)
-    {
-        answer = 2;
+        answer = 3;
     }
 
     if (answer == 1)
     {
         m_regenPrompt = 0;
-        RegenerateLightModels();
+        RegenerateConfiguredModelLights();
     }
     else if (answer == 2)
+    {
+        m_regenPrompt = 0;
+        RegenerateLightModels();
+    }
+    else if (answer == 3)
     {
         m_regenPrompt = 0;
         PrintMessage("session: regenerate dismissed", this);
     }
 }
 
-void EditorApp::RegenerateLightModels()
+void EditorApp::RegenerateConfiguredModelLights()
 {
     if (!m_sceneLoaded)
     {
         return;
     }
 
-    m_scene.lights = m_scene.bspLights;
-    m_emitterLightOverrides.clear();
-    ReapplyGeneratedLights();
-    ClearSelection();
+    const std::vector<std::string> lightModels = ActiveLightModels();
+    std::vector<const EditorAliasInstance *> targets;
+    for (const EditorAliasInstance &inst : m_scene.aliasInstances)
+    {
+        if (EditorAliasMatchesLightModelList(inst, lightModels))
+        {
+            targets.push_back(&inst);
+        }
+    }
+
+    if (targets.empty())
+    {
+        PrintMessage("session: no matching light models found", this);
+        Notify("no matching light models found");
+        return;
+    }
+
+    if (!EnsureBspLightsExtracted())
+    {
+        return;
+    }
+
+    const ModelLightRestoreResult res =
+        RestoreLightsForAliasInstances(m_scene, m_scene.bspLights, targets);
+    EnableEmitterLightsByUniqueIds(res.emitterUniqueIDsToEnable);
+
+    ClearLightSelection();
     FinishGizmoDrag(false);
     FinishLightGrab(false);
     m_customPlacing = false;
@@ -10266,7 +10917,9 @@ void EditorApp::RegenerateLightModels()
 
     const bool hasPersistedLights =
         m_levelDocument.Exists() && m_levelDocument.ReadLevel(m_sessionPaths.level).hasLights;
-    if (LevelFingerprint() != m_levelFingerprint || !hasPersistedLights)
+    if (LevelFingerprint() != m_levelFingerprint ||
+        m_emitterLightOverrides != m_baselineEmitterOverrides ||
+        (!LevelLights().empty() && !hasPersistedLights))
     {
         if (!SaveLevelLightsSession())
         {
@@ -10283,9 +10936,62 @@ void EditorApp::RegenerateLightModels()
     m_baselineEmitterOverrides = m_emitterLightOverrides;
     ClearDirtyFlagIfClean();
 
+    const size_t restored = res.added + res.reenabledMap + res.emitterUniqueIDsToEnable.size();
+    const std::string countText = std::to_string(restored);
+    const std::string msg = restored > 0u ? ("restored " + countText + " model lights")
+                                          : std::string("all model lights already active");
+    PrintMessage(("session: " + msg).c_str(), this);
+    Notify(msg);
+}
+
+void EditorApp::RegenerateLightModels()
+{
+    if (!m_sceneLoaded || !EnsureBspLightsExtracted())
+    {
+        return;
+    }
+
+    m_scene.lights = m_scene.bspLights;
+    m_emitterLightOverrides.clear();
+    ReapplyGeneratedLights();
+    ClearLightSelection();
+    FinishGizmoDrag(false);
+    FinishLightGrab(false);
+    m_customPlacing = false;
+    m_customCloning = -1;
+    m_hoverLight = -1;
+    m_hoverCustomLight = -1;
+
+    const bool hasPersistedLights =
+        m_levelDocument.Exists() && m_levelDocument.ReadLevel(m_sessionPaths.level).hasLights;
+    if (LevelFingerprint() != m_levelFingerprint ||
+        (!LevelLights().empty() && !hasPersistedLights))
+    {
+        if (!SaveLevelLightsSession())
+        {
+            return;
+        }
+        if (m_touchedMaterials.empty())
+        {
+            m_sessionDirty = false;
+        }
+    }
+
+    m_baselineCustomLights = m_customLights;
+    m_baselineMapLights = m_scene.lights;
+    m_baselineEmitterOverrides = m_emitterLightOverrides;
+    ClearDirtyFlagIfClean();
+
+    if (m_scene.lights.empty())
+    {
+        PrintMessage("session: no map lights found", this);
+        Notify("no map lights found");
+        return;
+    }
+
     const std::string countText = std::to_string(m_scene.lights.size());
-    PrintMessage(("session: regenerated " + countText + " map lights").c_str(), this);
-    Notify("regenerated " + countText + " map lights");
+    PrintMessage(("session: generated " + countText + " map lights").c_str(), this);
+    Notify("generated " + countText + " map lights");
 }
 
 void EditorApp::DrawNotification()
@@ -10684,6 +11390,10 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
     CreateUi();
     m_window.GetClientSize(m_clientWidth, m_clientHeight);
     InitEditorSessionMode();
+    if (!m_lightModelsInitialized)
+    {
+        ResetLightModelsToDefault();
+    }
     if (m_noPanel)
     {
         SetCursorMode(false);

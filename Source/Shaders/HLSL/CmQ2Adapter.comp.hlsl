@@ -427,10 +427,11 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
         const float3 normal = texelFetchNormal(pix);
 
         const float metallic = mrFb.x;
+        const float roughness = mrFb.y;
 
         const float3 indirect = SHToIrradiance(indir, normal);
 
-        const float3 ro_s = getSpecularColor(albedo, metallic);
+        const float3 ro_s = q2GetCompositeSpecularColor(albedo, metallic, roughness);
         float3 ro_d = albedo * (1.0 - metallic);
 
         // Q2RTX flt_fixed_albedo: replace the diffuse albedo after filtering,

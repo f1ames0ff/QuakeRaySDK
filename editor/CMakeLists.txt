@@ -37,7 +37,10 @@ set(QR_EDITOR_COMMON_SOURCES
     EditorDtalPipeline.cpp
     EditorGui.cpp
     EditorOverlayPipeline.cpp
+    EditorEffectsPanel.cpp
     EditorPanels.cpp
+    EditorParticlePanel.cpp
+    EditorParticles.cpp
     EditorMaterial.cpp
     EditorSceneRuntime.cpp
     EditorSettings.cpp
@@ -161,10 +164,16 @@ if(QR_BUILD_TESTS)
         EditorAiTexture.cpp
         EditorAiWorkerClient.cpp
         EditorAiWorkerProtocol.cpp
-        EditorLightSelection.cpp
+        EditorDtalPipeline.cpp
         EditorGui.cpp
-        EditorSession.cpp
+        EditorLightSelection.cpp
         EditorMaterial.cpp
+        EditorOverlayPipeline.cpp
+        EditorParticles.cpp
+        EditorSceneRuntime.cpp
+        EditorSession.cpp
+        EditorSettings.cpp
+        EditorSpatial.cpp
         EditorUi.cpp
         EditorViewport.cpp
         Scene.cpp

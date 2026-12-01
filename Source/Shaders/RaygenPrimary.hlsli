@@ -65,6 +65,8 @@
 float traceClearance(float3 origin, float3 direction, float maxDistance, uint cullMask);
 bool hasClearanceBlocker(float3 origin, float3 direction, float tMin, float maxDistance, uint cullMask);
 
+#include "WaterMaterial.hlsli"
+
 #define GLASS_ROUGHNESS_MAX_ANGLE 0.35
 
 /* One GGX micro-normal of a pane for the view direction v, in world space: */
@@ -455,7 +457,11 @@ void main()
 
     framebufIsSky[pix]                      = (uint4)0;
     framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
-    framebufScreenEmisRT[getRegularPixFromCheckerboardPix(pix)] = float4((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_LUMA) != 0 ? (float3)screenEmission : h.albedo * screenEmission * throughput , 0.0);
+    framebufScreenEmisRT[getRegularPixFromCheckerboardPix(pix)] = float4(
+        (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_LUMA) != 0
+            ? ((float3)screenEmission + h.vertexEmission)
+            : (h.albedo * screenEmission + h.vertexEmission) * throughput,
+        0.0);
     framebufAcidFogRT[getRegularPixFromCheckerboardPix(pix)] = float4(getGlowingMediaFog(currentRayMedia, firstHitDepthLinear), 0);
     imageStoreNormal(                       pix, h.normal);
     imageStoreNormalGeometry(               pix, h.normalGeom);
@@ -719,7 +725,7 @@ void main()
         fullPathLength += rayLen;
         q2LastSegmentLen = rayLen;
         prevHitPosition = h.hitPosition;
-        screenEmission += h.albedo * emis * throughput;
+        screenEmission += (h.albedo * emis + h.vertexEmission) * throughput;
         acidFog += getGlowingMediaFog(currentRayMedia, rayLen) * (doSplit ? 2.0 : 1.0);
     }
 
@@ -853,6 +859,9 @@ void main()
     h.instCustomIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
     h.emission = 0.0;
     const float4 panePaint = shadeGlassPaint(h, rayCone, rayDir, pix) * float4(throughput, 1.0);
+    float4 surfaceOverlay = panePaint;
+    float3 activeWaterColor = globalUniform.waterColorAndDensity.rgb;
+    float activeWaterDensity = 1.0;
 
     for (int i = 0; i < globalUniform.reflectRefractMaxDepth; i++)
     {
@@ -879,14 +888,80 @@ void main()
         const float prevSegmentLen = (i == 0) ? firstHitDepthLinear : q2LastSegmentLen;
         const float3 orientedGeomN = isBackface(h.normalGeom, inDir) ? -h.normalGeom : h.normalGeom;
 
-        const float3 normal = getNormal(h.hitPosition, h.normal, h.normalGeom, rayCone, inDir,
-                                        !isPortal && (newRayMedia == MEDIA_TYPE_WATER || currentRayMedia == MEDIA_TYPE_WATER ||
-                                                      newRayMedia == MEDIA_TYPE_ACID || currentRayMedia == MEDIA_TYPE_ACID),
-                                        wasPortal);
+        ShWaterParams wp;
+        wp.valid = false;
+        bool wpWaterfall = false;
+        float3 trueTriN = orientedGeomN;
+        float3 orientedSmoothN = orientedGeomN;
+        float3 waterSurfaceN = orientedGeomN;
+        if ((primaryIsWater || primaryIsSlime) && !isPortal)
+        {
+            int wInstId, wCustomIdx, wGeomIdx, wPrimIdx;
+            float2 wBary;
+            if (i == 0)
+            {
+                unpackVisibilityBuffer(framebufVisibilityBuffer.Load(pix), wInstId, wCustomIdx,
+                                       wGeomIdx, wPrimIdx, wBary);
+            }
+            else
+            {
+                unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex, wInstId, wCustomIdx);
+                unpackGeometryAndPrimitiveIndex(currentPayload.geomAndPrimIndex, wGeomIdx, wPrimIdx);
+                wBary = currentPayload.baryCoords;
+            }
+            const ShTriangle trWater = getTriangle(wInstId, wCustomIdx, wGeomIdx, wPrimIdx);
+            const float3 rawTriN = cross(
+                getColumn(trWater.positions, 1) - getColumn(trWater.positions, 0),
+                getColumn(trWater.positions, 2) - getColumn(trWater.positions, 0));
+            if (dot(rawTriN, rawTriN) > 0.0)
+            {
+                trueTriN = safeNormalize(rawTriN);
+                if (dot(trueTriN, inDir) > 0.0)
+                {
+                    trueTriN = -trueTriN;
+                }
+            }
+            orientedSmoothN = dot(h.normalGeom, trueTriN) >= 0.0 ? h.normalGeom : -h.normalGeom;
+            const float smoothIn = dot(inDir, orientedSmoothN);
+            if (smoothIn > -0.02)
+            {
+                orientedSmoothN = safeNormalize(orientedSmoothN - inDir * (smoothIn + 0.02));
+            }
+            if (primaryIsWater)
+            {
+                wp = unpackWaterParams(trWater);
+                if (wp.valid)
+                {
+                    const float3 worldUp = safeNormalize(globalUniform.worldUpVector.xyz);
+                    const float verticality = 1.0 - abs(dot(orientedSmoothN, worldUp));
+                    wpWaterfall = isWaterThinSheet(wp, verticality);
+                    waterSurfaceN = getWaterNormalEnhanced(
+                        rayCone, inDir, orientedSmoothN, h.hitPosition, wasPortal, wp, wpWaterfall);
+                    if (i == 0 && (wp.textureBlend > 1e-4 || wp.foamIntensity > 1e-4))
+                    {
+                        surfaceOverlay = shadeWaterSurfaceLayer(
+                            h, trWater, wBary, wp, rayCone, inDir, orientedSmoothN, trueTriN,
+                            waterSurfaceN, wpWaterfall, pix) * float4(throughput, 1.0);
+                    }
+                }
+            }
+        }
+
+        const bool useLegacyWaterNormal =
+            !isPortal &&
+            ((primaryIsWater && !wp.valid) ||
+             (!primaryIsWater && (newRayMedia == MEDIA_TYPE_WATER || currentRayMedia == MEDIA_TYPE_WATER ||
+                                  newRayMedia == MEDIA_TYPE_ACID || currentRayMedia == MEDIA_TYPE_ACID)));
+        const float3 normal = (primaryIsWater && wp.valid)
+            ? waterSurfaceN
+            : getNormal(h.hitPosition, h.normal,
+                        (primaryIsWater || primaryIsSlime) ? orientedSmoothN : h.normalGeom,
+                        rayCone, inDir, useLegacyWaterNormal, wasPortal);
 
         float3 rayOrigin = h.hitPosition;
         bool doSplit = !wasSplit && !shaderGlassReflection;
         bool doRefraction = false;
+        bool skipSeamSafeLaunch = false;
         int correctMotionVector = 0;
 
         if (isPortal)
@@ -912,30 +987,178 @@ void main()
             wasPortal = true;
             doSplit = false;
         }
+        else if (primaryIsWater && wp.valid)
+        {
+            const float ior = clamp(wp.ior, 1.0, 2.5);
+            float3 waterN = waterSurfaceN;
+            if (dot(inDir, waterN) >= -0.001)
+            {
+                waterN = orientedSmoothN;
+            }
+            float3 reflected = reflect(inDir, waterN);
+            const float reflDotTri = dot(reflected, trueTriN);
+            if (reflDotTri < 0.015)
+            {
+                reflected = safeNormalize(reflected + trueTriN * (0.015 - reflDotTri));
+            }
+            const float nDotV = abs(dot(inDir, waterN));
+            const float f0 = square((ior - 1.0) / (ior + 1.0));
+            const float F = clamp((f0 + (1.0 - f0) * pow(1.0 - saturate(nDotV), 5.0)) * wp.reflection, 0.0, 1.0);
+            const bool canRefract = isRefractFromFlags(h.geometryInstanceFlags);
+
+            if (wpWaterfall)
+            {
+                doSplit = canRefract && !wasSplit;
+                doRefraction = canRefract && (doSplit ? isPixOdd : true);
+                if (doRefraction)
+                {
+                    const float3 refr1 = refract(inDir, waterN, 1.0 / ior);
+                    float3 exitDir = inDir;
+                    if (dot(refr1, refr1) > 0.0)
+                    {
+                        const float3 exitN = safeNormalize(lerp(orientedSmoothN, waterN, 0.35));
+                        const float3 refr2 = refract(refr1, exitN, ior);
+                        exitDir = dot(refr2, refr2) > 0.0 ? refr2 : refr1;
+                    }
+                    const float exitDotTri = dot(exitDir, trueTriN);
+                    if (exitDotTri > -0.015)
+                    {
+                        exitDir = safeNormalize(exitDir - trueTriN * (exitDotTri + 0.015));
+                    }
+                    rayDir = safeNormalize(exitDir);
+
+                    if (wp.thickness > 0.0 && dot(refr1, refr1) > 0.0 && dot(refr1, trueTriN) < -0.05)
+                    {
+                        const float unitScale = max(globalUniform.sceneUnitsPerHostUnit, 1e-3);
+                        const float baseTMin = 2.5e-5 * unitScale;
+                        const float pullback = min(2.5e-4 * unitScale, prevSegmentLen * 0.25);
+                        const float3 safeOrigin = h.hitPosition - inDir * pullback;
+                        const uint solidMask = getReflectionRefractionCullMask(instIndex, h.geometryInstanceFlags, true) &
+                                               (~INSTANCE_MASK_REFRACT);
+                        const float hAbove = max(dot(safeOrigin - h.hitPosition, trueTriN), 0.0);
+                        const float cosIn = max(-dot(refr1, trueTriN), 0.05);
+                        const float minCross = (hAbove + baseTMin) / cosIn;
+                        const float maxShift = max(wp.thickness / max(cosIn, 0.15), minCross);
+
+                        if (!hasClearanceBlocker(safeOrigin, refr1, 0.0,
+                                                 minCross + 2.5e-4 * unitScale + 2.0 * baseTMin, solidMask))
+                        {
+                            const float shift = traceClearance(safeOrigin, refr1, maxShift, solidMask);
+                            rayOrigin = safeOrigin + refr1 * max(shift, minCross);
+                            skipSeamSafeLaunch = true;
+                        }
+                    }
+
+                    const float3 slabExt = -log(max(wp.color, (float3)MEDIA_EXTINCTION_MIN_COLOR));
+                    const float slabPath = max(wp.thickness, 0.02) / max(nDotV, 0.25);
+                    const float3 slabTrans = exp(-slabPath * slabExt * (1.0 + 3.0 * (1.0 - wp.transparency)));
+                    const float3 clarityTint = lerp(wp.color * 0.85, (float3)1.0, wp.transparency);
+                    throughput *= (1.0 - F) * slabTrans * clarityTint;
+                    correctMotionVector = 2;
+                }
+                else
+                {
+                    rayDir = reflected;
+                    throughput *= F;
+                    correctMotionVector = 1;
+                }
+                if (doSplit)
+                {
+                    throughput *= 2.0;
+                }
+            }
+            else if (currentRayMedia == MEDIA_TYPE_WATER || currentRayMedia == MEDIA_TYPE_ACID)
+            {
+                float3 refracted = refract(inDir, waterN, ior);
+                if (dot(refracted, refracted) > 0.0 && dot(refracted, trueTriN) > -0.05)
+                {
+                    refracted = refract(inDir, trueTriN, ior);
+                }
+                if (!canRefract || dot(refracted, refracted) == 0.0 || dot(refracted, trueTriN) > -0.05)
+                {
+                    rayDir = reflected;
+                    correctMotionVector = 1;
+                }
+                else
+                {
+                    const float nDotT = saturate(abs(dot(refracted, waterN)));
+                    const float f = clamp((f0 + (1.0 - f0) * pow(1.0 - nDotT, 5.0)) * wp.reflection, 0.0, 1.0);
+                    doSplit = !wasSplit;
+                    doRefraction = doSplit ? isPixOdd : true;
+                    if (doRefraction)
+                    {
+                        rayDir = refracted;
+                        throughput *= (1.0 - f);
+                        currentRayMedia = MEDIA_TYPE_VACUUM;
+                        correctMotionVector = 2;
+                    }
+                    else
+                    {
+                        rayDir = reflected;
+                        throughput *= f;
+                        correctMotionVector = 1;
+                    }
+                    if (doSplit)
+                    {
+                        throughput *= 2.0;
+                    }
+                }
+            }
+            else
+            {
+                float3 refracted = refract(inDir, waterN, 1.0 / ior);
+                if (dot(refracted, refracted) == 0.0 || dot(refracted, trueTriN) > -0.05)
+                {
+                    refracted = refract(inDir, trueTriN, 1.0 / ior);
+                }
+                doSplit = canRefract && !wasSplit;
+                doRefraction = canRefract && (doSplit ? isPixOdd : true);
+                if (doRefraction)
+                {
+                    rayDir = refracted;
+                    throughput *= (1.0 - F);
+                    currentRayMedia = newRayMedia;
+                    activeWaterColor = wp.color;
+                    activeWaterDensity = 1.0 + 3.0 * (1.0 - wp.transparency);
+                    correctMotionVector = 2;
+                }
+                else
+                {
+                    rayDir = reflected;
+                    throughput *= F;
+                    correctMotionVector = 1;
+                }
+                if (doSplit)
+                {
+                    throughput *= 2.0;
+                }
+            }
+        }
         else if (primaryIsWater || primaryIsSlime)
         {
             const float ior = getIndexOfRefraction(primaryIsWater ? MEDIA_TYPE_WATER : MEDIA_TYPE_ACID);
             float3 waterN = normal;
             if (dot(inDir, waterN) >= -0.001)
             {
-                waterN = orientedGeomN;
+                waterN = orientedSmoothN;
             }
             float3 reflected = reflect(inDir, waterN);
-            if (dot(reflected, orientedGeomN) < 0.01)
+            const float reflDotTri = dot(reflected, trueTriN);
+            if (reflDotTri < 0.015)
             {
-                reflected = reflect(inDir, orientedGeomN);
+                reflected = safeNormalize(reflected + trueTriN * (0.015 - reflDotTri));
             }
             const float nDotV = abs(dot(inDir, waterN));
 
             if (currentRayMedia == MEDIA_TYPE_WATER || currentRayMedia == MEDIA_TYPE_ACID)
             {
                 float3 refracted = refract(inDir, waterN, ior);
-                if (dot(refracted, refracted) > 0.0 && dot(refracted, orientedGeomN) > -0.05)
+                if (dot(refracted, refracted) > 0.0 && dot(refracted, trueTriN) > -0.05)
                 {
-                    refracted = refract(inDir, orientedGeomN, ior);
+                    refracted = refract(inDir, trueTriN, ior);
                 }
                 float ndv = 1.0 - (1.0 - nDotV) * 3.0;
-                if (ndv <= 0.0 || dot(refracted, refracted) == 0.0 || dot(refracted, orientedGeomN) > -0.05)
+                if (ndv <= 0.0 || dot(refracted, refracted) == 0.0 || dot(refracted, trueTriN) > -0.05)
                 {
                     rayDir = reflected;
                     correctMotionVector = 1;
@@ -966,9 +1189,9 @@ void main()
             else
             {
                 float3 refracted = refract(inDir, waterN, 1.0 / ior);
-                if (dot(refracted, refracted) == 0.0 || dot(refracted, orientedGeomN) > -0.05)
+                if (dot(refracted, refracted) == 0.0 || dot(refracted, trueTriN) > -0.05)
                 {
-                    refracted = refract(inDir, orientedGeomN, 1.0 / ior);
+                    refracted = refract(inDir, trueTriN, 1.0 / ior);
                 }
                 const float F = 0.1 + 0.9 * pow(1.0 - nDotV, 5.0);
                 doSplit = (i == 0);
@@ -1112,11 +1335,12 @@ void main()
         uint launchMask = getReflectionRefractionCullMask(instIndex, h.geometryInstanceFlags, doRefraction);
         float launchTMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
 
-        if (!isPortal && (primaryIsWater || primaryIsSlime || (!doRefraction && (primaryIsGlass || primaryIsChrome))))
+        if (!isPortal && !skipSeamSafeLaunch &&
+            (primaryIsWater || primaryIsSlime || (!doRefraction && (primaryIsGlass || primaryIsChrome))))
         {
             prepareSeamSafeReflRefrLaunch(
                 h.hitPosition,
-                orientedGeomN,
+                (primaryIsWater || primaryIsSlime) ? trueTriN : orientedGeomN,
                 inDir,
                 rayDir,
                 prevSegmentLen,
@@ -1166,7 +1390,7 @@ void main()
                god-rays reflection pass, whose sky continuation would otherwise
                march from the camera and count the primary segment twice. */
             framebufQ2GodRaysThroughputDist[pix] = float4(rayOrigin, globalUniform.rayLength * 2.0);
-            compositeGlassPaint(pix, panePaint);
+            compositeGlassPaint(pix, surfaceOverlay);
             return;
         }
 
@@ -1208,17 +1432,25 @@ void main()
             pathReachedRefraction = true;
             refrHitPosition = h.hitPosition;
         }
-        throughput *= getMediaTransmittance(currentRayMedia, rayLen);
+        if (currentRayMedia == MEDIA_TYPE_WATER)
+        {
+            const float3 ext = -log(max(activeWaterColor, (float3)MEDIA_EXTINCTION_MIN_COLOR));
+            throughput *= exp(-rayLen * ext * activeWaterDensity);
+        }
+        else
+        {
+            throughput *= getMediaTransmittance(currentRayMedia, rayLen);
+        }
         propagateRayCone(rayCone, rayLen);
         fullPathLength += rayLen;
         q2LastSegmentLen = rayLen;
         prevHitPosition = h.hitPosition;
-        screenEmission += h.albedo * emis * throughput;
+        screenEmission += (h.albedo * emis + h.vertexEmission) * throughput;
         acidFog += getGlowingMediaFog(currentRayMedia, rayLen) * (doSplit ? 2.0 : 1.0);
     }
 
 
-    compositeGlassPaint(pix, panePaint);
+    compositeGlassPaint(pix, surfaceOverlay);
     if (!hitInfoWasOverwritten)
     {
         return;

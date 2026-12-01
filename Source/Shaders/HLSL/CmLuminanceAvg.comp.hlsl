@@ -120,7 +120,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint localInvocationInde
     {
         log_target_lum = log2(max(tonemapping[0].tmMinLuminance, 1e-4));
     }
-    log_target_lum = clamp(log_target_lum, log2(tonemapping[0].tmMinLuminance), log2(tonemapping[0].tmMaxLuminance));
+    const float safeMinLum = max(tonemapping[0].tmMinLuminance, 1e-4);
+    const float safeMaxLum = max(tonemapping[0].tmMaxLuminance, safeMinLum * 1.001);
+    log_target_lum = clamp(log_target_lum, log2(safeMinLum), log2(safeMaxLum));
 
     if (tonemapping[0].resetCurve == 0)
     {
@@ -128,7 +130,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint localInvocationInde
         const float log_old_lum = isfinite(old_lum) && old_lum > 0.0 ? log2(old_lum) : log_target_lum;
 
         const float speed = (log_old_lum < log_target_lum) ? tonemapping[0].tmExposureSpeedUp : tonemapping[0].tmExposureSpeedDown;
-        log_target_lum = lerp(log_target_lum, log_old_lum, exp(-tonemapping[0].frameTime * speed));
+        log_target_lum = lerp(log_target_lum, log_old_lum, exp(-max(tonemapping[0].frameTime, 0.0) * max(speed, 0.0)));
     }
 
     if (linear_idx == 0)
@@ -182,7 +184,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint localInvocationInde
         {
             gaussian_sum += s_Weights[i] * (i == 0 ? 1.0 : 2.0);
         }
-        const float invSum = 1.0 / gaussian_sum;
+        const float invSum = 1.0 / max(gaussian_sum, 1e-6);
         for (int i = 0; i < 14; i++)
         {
             s_Weights[i] *= invSum;
@@ -207,7 +209,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint localInvocationInde
     {
         const float my_tonecurve_at_ns = s_Shared[max((int)noise_stop_bin - 1, 0)] * delta - r;
         const float bin_log_luminance_at_ns = ((float)(noise_stop_bin - 1) / (float)HISTOGRAM_BINS) * (max_log_luminance - min_log_luminance) + min_log_luminance;
-        const float safe_log_lum = abs(log_target_lum) < 1e-4 ? -1e-4 : log_target_lum;
+        const float safe_log_lum = abs(log_target_lum) < 1e-4 ? (log_target_lum >= 0.0 ? 1e-4 : -1e-4) : log_target_lum;
         const float fudge = -(my_tonecurve_at_ns - bin_log_luminance_at_ns) / safe_log_lum;
 
         const float tone_curve_ae = bin_log_luminance - log_target_lum * fudge;

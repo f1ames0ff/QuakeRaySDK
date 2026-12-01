@@ -921,8 +921,10 @@ PassBundle SynthHarness::BuildPrepareFinalPass(const std::string &spvPath)
                               : nvrhi::BindingSetItem::Texture_SRV(slot, fb[e.image]));
     }
     ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(500));
+    ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(501));
     ldesc.addItem(nvrhi::BindingLayoutItem::Sampler(502));
     sdesc.addItem(nvrhi::BindingSetItem::Texture_SRV(500, bloomDummyTex));
+    sdesc.addItem(nvrhi::BindingSetItem::Texture_SRV(501, bloomDummyTex));
     sdesc.addItem(nvrhi::BindingSetItem::Sampler(502, clampSampler));
 
     PassBundle out;
@@ -964,7 +966,7 @@ void SynthHarness::InitPipelines(const std::filesystem::path &probeDir)
     testShadeSet = device->createBindingSet(tsDesc, testShadeLayout);
 
     pushLayout = MakeZeroOffsetLayout(device, { nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)) });
-    pfPushLayout = MakeZeroOffsetLayout(device, { nvrhi::BindingLayoutItem::PushConstants(0, 48u) });
+    pfPushLayout = MakeZeroOffsetLayout(device, { nvrhi::BindingLayoutItem::PushConstants(0, 64u) });
 
     tmLayout = MakeZeroOffsetLayout(device, { nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0) });
     nvrhi::BindingSetDesc tmDesc;
@@ -1030,7 +1032,7 @@ void SynthHarness::DispatchBundle(nvrhi::ICommandList *cmd, const PassBundle &pa
 
 void SynthHarness::DispatchPrepareFinal(nvrhi::ICommandList *cmd, uint32_t gx, uint32_t gy) const
 {
-    const float opticalControl[12] = {};
+    const float opticalControl[16] = {};
     nvrhi::ComputeState state;
     state.setPipeline(prepareFinal.pipeline);
     state.addBindingSet(prepareFinal.fbSet);

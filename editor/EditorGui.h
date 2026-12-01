@@ -145,8 +145,32 @@ bool EditorGuiComboFiltered(const char *label, int32_t *selected, const EditorGu
 bool EditorGuiTexturePath(const char *label, std::string &path, bool *browseClicked,
                           const EditorGuiRowOpts &opts = {}, bool *generateAiClicked = nullptr);
 
+// Display mode for light color controls (color temperature in Kelvin vs raw RGB hex).
+enum class EditorLightColorMode : uint8_t
+{
+    Kelvin = 0,
+    Rgb = 1,
+};
+
+inline constexpr float kEditorLightKelvinMin = 1000.0f;
+inline constexpr float kEditorLightKelvinMax = 12000.0f;
+inline constexpr float kEditorLightKelvinDefault = 6500.0f;
+
+// Converts a correlated color temperature in Kelvin to normalized linear-style sRGB tint in [0, 1].
+void EditorKelvinToRgb(float kelvin, float outRgb[3]);
+
+// Estimates the closest correlated color temperature in Kelvin [1000, 12000] for an RGB tint.
+float EditorRgbToKelvin(const float rgb[3]);
+
+// Returns true when `rgb` lies close to the Kelvin blackbody tint curve (so Kelvin mode opens cleanly).
+bool EditorIsNearKelvinColor(const float rgb[3]);
+
 // Draws a two-column RGB swatch + `#RRGGBB` hex picker row with optional reset icon.
 bool EditorGuiColorHex(const char *label, float rgb[3], const EditorGuiRowOpts &opts = {});
+
+// Draws a two-column light color control defaulting to Kelvin temperature with a K/RGB toggle.
+bool EditorGuiLightColor(const char *label, float rgb[3], EditorLightColorMode *mode = nullptr,
+                         const EditorGuiRowOpts &opts = {});
 
 // Draws an inline compact RGB swatch + `#RRGGBB` hex editor (used by luma block rows).
 bool EditorGuiColorRow(const char *id, float rgb[3], const EditorGuiRowOpts &opts = {});

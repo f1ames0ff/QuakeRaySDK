@@ -105,6 +105,10 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     {
         return;
     }
-    const float3 color = sampleGlassBackground( pix );
-    framebufBloomInput[pix] = float4( color, 0.0 );
+    float3 color = sampleGlassBackground( pix );
+    if( any( isnan( color ) ) || any( isinf( color ) ) )
+    {
+        color = (float3)0.0;
+    }
+    framebufBloomInput[pix] = float4( max( color, (float3)0.0 ), 0.0 );
 }

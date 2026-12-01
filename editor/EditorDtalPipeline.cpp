@@ -458,6 +458,7 @@ struct SurfaceEmissiveSpec
     float lightShaftsDistance = 0.0f;
     float lightShaftsFalloff = 1.0f;
     bool masked = false;
+    bool explicitDtal = false;
     int aliasMaxPolys = 0;
     bool allowModelDtal = false;
     bool isOverlayOnly = false;
@@ -1080,7 +1081,8 @@ void AppendSurfaceEmissiveFaces(const SurfaceEmissiveSpec &spec, size_t surfaceI
             }
             continue;
         }
-        if (!spec.allowModelDtal || !spec.masked || !(spec.emission.meanBase > 0.0f))
+        if (!spec.allowModelDtal ||
+            (!spec.explicitDtal && (!spec.masked || !(spec.emission.meanBase > 0.0f))))
         {
             continue;
         }
@@ -1150,6 +1152,11 @@ void CollectAliasBases(const EditorScene &scene, const EditorMaterialTable &mate
         {
             continue;
         }
+        if (settings.truelight > 0.0f && settings.levelLights &&
+            IsLevelLightModelTexture(inst.textureName))
+        {
+            continue;
+        }
         int32_t matIdx = materials.IndexOf(inst.textureName);
         if (matIdx < 0)
         {
@@ -1160,8 +1167,7 @@ void CollectAliasBases(const EditorScene &scene, const EditorMaterialTable &mate
             continue;
         }
         const EditorMaterialParams &params = materials.At(size_t(matIdx));
-        if (!params.enabled || !params.luma || !params.hasLightColor ||
-            !(params.lightBrightness > 0.0f))
+        if (!params.enabled || !params.luma || !(params.lightBrightness > 0.0f))
         {
             continue;
         }
@@ -1644,6 +1650,7 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
         params.lightShaftsDistance,
         params.lightShaftsFalloff,
         mode.masked,
+        explicitDtal,
         AliasModelMaxPolys(ctx.settings, surface.textureName),
         IsLevelLightModelTexture(surface.textureName) ? ctx.settings.levelLights
                                                       : ctx.settings.modelLights,

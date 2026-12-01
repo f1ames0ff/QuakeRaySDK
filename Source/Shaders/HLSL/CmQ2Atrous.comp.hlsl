@@ -586,17 +586,20 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float3 indirect = q2SHToIrradiance(filtered_lf, normal);
 
             // Blend ultra-rough specular into total irradiance (direct + indirect) near 1.0
-            // so direct highlights stay crisp through 0..0.82 and rough metals retain direct light.
+            // for metals so rough metals retain direct light, while rough dielectrics fall
+            // back to indirect only and attenuate their achromatic F0 coat via ro_s so dark
+            // matte walls never pick up a flat +0.04 white veil.
+            const float3 roughSpecFallback = lerp(indirect, diffuse + indirect, saturate(metallic));
             const float3 specular = lerp(
                 filtered_spec,
-                diffuse + indirect,
+                roughSpecFallback,
                 smoothstep(
                         FAKE_ROUGH_SPECULAR_THRESHOLD,
                         FAKE_ROUGH_SPECULAR_THRESHOLD + FAKE_ROUGH_SPECULAR_LENGTH,
                         roughness
                 ));
 
-            const float3 ro_s = getSpecularColor(albedo, metallic);
+            const float3 ro_s = q2GetCompositeSpecularColor(albedo, metallic, roughness);
             float3 ro_d = albedo * (1.0 - metallic);
 
             // Q2RTX flt_fixed_albedo: replace the diffuse albedo after filtering,
@@ -628,7 +631,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             }
             else if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_SPECULAR) != 0)
             {
-                illuminated = specular * getSpecularColor(albedo, metallic);
+                illuminated = specular * ro_s;
             }
             else if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE) != 0)
             {

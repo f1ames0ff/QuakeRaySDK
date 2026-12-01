@@ -111,8 +111,11 @@ set(renderer_SOURCES
     Source/RHI/RhiCloudShadowBinding.cpp
     Source/RHI/RhiDecalPass.cpp
     Source/RHI/RhiDescriptors.cpp
+    Source/RHI/RhiDistortionPass.cpp
     Source/RHI/RhiFrameContext.cpp
     Source/RHI/RhiFsrPass.cpp
+    Source/RHI/RhiLensFlarePass.cpp
+    Source/RHI/RhiMotionBlurPass.cpp
     Source/RHI/RhiPipeline.cpp
     Source/RHI/RhiPostEffectPass.cpp
     Source/RHI/RhiProceduralSkyPass.cpp
@@ -123,6 +126,7 @@ set(renderer_SOURCES
     Source/RHI/RhiRtGodRaysPass.cpp
     Source/RHI/RhiLightShaftVolumePass.cpp
     Source/RHI/RhiVolumetricSmokePass.cpp
+    Source/RHI/RhiGpuParticlePass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
     Source/RHI/RhiRtPrimaryPass.cpp
     Source/RHI/RhiRtReflRefrPass.cpp
@@ -302,6 +306,13 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_spatial_contract_tests COMMAND qray_spatial_contract_tests)
     set_tests_properties(qray_spatial_contract_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_distortion_tests Tests/DistortionTests.cpp)
+    target_compile_features(qray_distortion_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_distortion_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_distortion_tests PRIVATE Include Source)
+    add_test(NAME qray_distortion_tests COMMAND qray_distortion_tests)
+    set_tests_properties(qray_distortion_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_subsurface_tests Tests/SubsurfaceTests.cpp editor/EditorMaterial.cpp
         editor/Assets.cpp editor/Scene.cpp Source/Stb/stb_image.cpp)
     target_compile_features(qray_subsurface_tests PRIVATE cxx_std_20)
@@ -314,6 +325,20 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_subsurface_tests PRIVATE Include Source Source/Stb editor)
     add_test(NAME qray_subsurface_tests COMMAND qray_subsurface_tests)
     set_tests_properties(qray_subsurface_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_water_material_tests Tests/WaterMaterialTests.cpp Source/SpatialFrame.cpp
+        editor/EditorMaterial.cpp editor/EditorSession.cpp editor/Assets.cpp editor/Scene.cpp
+        Source/Stb/stb_image.cpp)
+    target_compile_features(qray_water_material_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_water_material_tests PRIVATE QR_STATIC)
+    if(WIN32)
+        target_compile_definitions(qray_water_material_tests PRIVATE QR_USE_SURFACE_WIN32 NOMINMAX)
+    else()
+        target_compile_definitions(qray_water_material_tests PRIVATE QR_USE_SURFACE_XLIB)
+    endif()
+    target_include_directories(qray_water_material_tests PRIVATE Include Source Source/Stb editor)
+    add_test(NAME qray_water_material_tests COMMAND qray_water_material_tests)
+    set_tests_properties(qray_water_material_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_worldlights_tests Tests/WorldLightsTests.cpp Source/WorldLights.cpp
         Source/QrException.cpp Source/UserFunction.cpp)
@@ -638,6 +663,63 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_volumetric_smoke_gpu COMMAND qray_volumetric_smoke_gpu
         "${CMAKE_CURRENT_SOURCE_DIR}/Build")
     set_tests_properties(qray_volumetric_smoke_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_gpu_particles_tests
+        Tests/GpuParticlesTests.cpp
+        editor/EditorParticles.cpp
+        editor/EditorSpatial.cpp
+        editor/Assets.cpp
+        editor/Scene.cpp
+        Source/Stb/stb_image.cpp
+    )
+    target_compile_features(qray_gpu_particles_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_gpu_particles_tests PRIVATE Include Source Source/Stb editor)
+    if(WIN32)
+        target_compile_definitions(qray_gpu_particles_tests PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_gpu_particles_tests PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_gpu_particles_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_gpu_particles_tests>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_gpu_particles_tests PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_gpu_particles_tests PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_gpu_particles_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_gpu_particles_tests>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_gpu_particles_tests COMMAND qray_gpu_particles_tests)
+    set_tests_properties(qray_gpu_particles_tests PROPERTIES TIMEOUT 60)
+
+    add_executable(qray_gpu_particles_smoke Tests/GpuParticlesSmoke.cpp)
+    target_compile_features(qray_gpu_particles_smoke PRIVATE cxx_std_20)
+    target_include_directories(qray_gpu_particles_smoke PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_gpu_particles_smoke PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_gpu_particles_smoke PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_gpu_particles_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_gpu_particles_smoke>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_gpu_particles_smoke PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_gpu_particles_smoke PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_gpu_particles_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_gpu_particles_smoke>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_gpu_particles_smoke COMMAND qray_gpu_particles_smoke
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_gpu_particles_smoke PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 endif()
 

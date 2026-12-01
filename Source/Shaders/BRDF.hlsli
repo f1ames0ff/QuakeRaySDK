@@ -44,6 +44,17 @@ float3 getSpecularColor(const float3 albedo, float metallic)
     return lerp(minSpec, albedo, metallic);
 }
 
+// Effective specular reflectance for compositing: glossy dielectrics (roughness <= 0.5)
+// keep full F0 = 0.04 and metals keep full albedo F0 at all roughnesses, while matte
+// dielectrics (roughness 0.5..0.85+) smoothly fade their achromatic 0.04 plastic coat
+// so dark rough stone/brick walls do not bleach white.
+float3 q2GetCompositeSpecularColor(const float3 albedo, float metallic, float roughness)
+{
+    const float dielectricFade = 1.0 - smoothstep(0.50, 0.85, roughness);
+    const float3 dielectricF0 = (float3)(BRDF_MIN_SPECULAR_COLOR * dielectricFade);
+    return lerp(dielectricF0, albedo, saturate(metallic));
+}
+
 #define AO_ALBEDO_THRESHOLD 0.02
 
 float getMaterialAmbient(const float3 albedo)
@@ -130,10 +141,10 @@ float3 evalBRDFSmithGGX(const float3 n, const float3 v, const float3 l, float ro
     }
 
     const float3  h = normalize( v + l );
-    const float3 F = getFresnelSchlick(
-        clamp(dot(v, h), 0.0, 1.0),
-        specularColor
-        );
+    // Damp unphysical grazing Schlick Fresnel -> 1.0 on rough surfaces;
+    // glossy surfaces (roughness <= 0.5) keep full Fresnel.
+    const float3 fresnelMax = max((float3)(1.0 - smoothstep(0.50, 1.0, roughness)), specularColor);
+    const float3 F = specularColor + (fresnelMax - specularColor) * pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0);
     const float D = D_GGX( dot( n, h ), alpha );
 
     float G2Modif;

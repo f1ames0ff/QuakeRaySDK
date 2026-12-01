@@ -30,6 +30,7 @@
 #include "EditorDtalPipeline.h"
 #include "EditorMaterial.h"
 #include "EditorOverlayPipeline.h"
+#include "EditorParticles.h"
 #include "EditorSession.h"
 #include "EditorSettings.h"
 #include "Scene.h"
@@ -52,6 +53,7 @@ struct EditorLevelApplyResult
     bool hasSky = false;
     bool hasFog = false;
     bool hasLights = false;
+    bool hasEffects = false;
     bool replacedStandardLights = false;
     EditorLevelDocument::ReadResult read;
 };
@@ -77,9 +79,15 @@ public:
     EditorSunState sun;
     double celestialClockSeconds = 0.0;
     std::vector<EditorLight> customLights;
+    std::vector<EditorLevelEffect> levelEffects;
+    bool hasSavedEffects = false;
     std::vector<EditorEmissiveLight> emissiveLights;
     std::vector<EditorGeneratedLightBase> generatedLightBases;
     std::vector<EditorEmitterLightOverride> emitterLightOverrides;
+    std::vector<EditorParticleEmitterDef> particleEmitters;
+    std::vector<EditorVectorFieldDef> vectorFields;
+    std::unordered_map<std::string, QrVectorField> vectorFieldCache;
+    bool particlesDirty = true;
     std::vector<QrMaterial> textureMaterials;
     std::vector<EditorMaterialEmission> textureEmissions;
     std::unordered_map<std::string, int32_t> textureIndexByName;
@@ -99,6 +107,8 @@ public:
     bool LoadBspSceneMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
                             const uint8_t *palette768, const EditorSceneLoadOptions &options,
                             std::string &error);
+    bool ExtractBspLightsMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
+                                const EditorSceneLoadOptions &options, std::string &error);
 
     void ApplySceneRenderDefaults();
     EditorMaterialParams DefaultMaterialParamsFor(const std::string &name) const;
@@ -134,6 +144,9 @@ public:
 
     bool UploadStaticGeometry(QrInstance instance, const EditorAssetSource &assets,
                               QrMaterial fallbackMaterial, const EditorRuntimeLogFn &log = {});
+    bool HasForceRasterizedSurfaces() const;
+    bool HasForceRasterizedSetChanged() const;
+    void UploadForceRasterizedSurfaces(QrInstance instance) const;
     void BuildEmissiveLights(QrInstance instance, const EditorAssetSource &assets,
                              QrMaterial fallbackMaterial, const EditorRuntimeLogFn &log = {});
     bool UploadWorldClusters(QrInstance instance, const EditorRuntimeLogFn &log = {});
@@ -162,6 +175,15 @@ public:
     QrResult UploadClusterLightSources(QrInstance instance,
                                        const EditorClusterLightUploadExtras *extras = nullptr,
                                        const EditorRuntimeLogFn &log = {}) const;
+    QrResult UploadDistortions(QrInstance instance,
+                               const std::vector<QrDistortionPrimitive> *extraPrimitives = nullptr) const;
+
+    void UploadParticleSystems(QrInstance instance, const EditorAssetSource &assets,
+                               bool force = false, const EditorRuntimeLogFn &log = {});
+    void SpawnPresetBurst(QrInstance instance, EditorParticlePreset preset,
+                          const float originUnits[3], const float normal[3],
+                          float scale = 1.0f, float emissionScale = 1.0f) const;
+    void DestroyVectorFields(QrInstance instance);
 
     void PopulateDrawFrame(QrInstance instance, const float viewerPos[3], uint32_t clientWidth,
                            uint32_t clientHeight, EditorFrameParams &outFrameParams,
@@ -174,6 +196,37 @@ public:
     void ResetGpuHandlesOnly();
 
 private:
+    struct ForceRasterizedBatch
+    {
+        std::vector<QrVertex> meterVertices;
+        std::vector<uint32_t> indices;
+        QrMaterial material = QR_NO_MATERIAL;
+        QrFloat4D color = { 1.0f, 1.0f, 1.0f, 1.0f };
+        QrFloat2D texCoordScale = { 1.0f, 1.0f };
+        QrFloat2D texCoordOffset = { 0.0f, 0.0f };
+        uint32_t pipelineState = 0;
+    };
+
+    struct TracedUploadSlice
+    {
+        const QrVertex *verts = nullptr;
+        uint32_t vertCount = 0;
+        const uint32_t *indices = nullptr;
+        uint32_t indexCount = 0;
+        bool hasTraced = false;
+    };
+
+    std::vector<uint32_t> CollectForceRasterizedAliasInstances() const;
+    TracedUploadSlice PartitionSurfaceForUpload(const EditorSurface &surface,
+                                                const EditorMaterialParams &params,
+                                                QrMaterial material,
+                                                std::vector<QrVertex> &tracedVertsScratch,
+                                                std::vector<uint32_t> &tracedIndicesScratch);
+    static ForceRasterizedBatch MakeForceRasterizedBatch(const EditorSurface &surface,
+                                                         const EditorMaterialParams &params,
+                                                         QrMaterial material,
+                                                         std::vector<QrVertex> &&verts,
+                                                         std::vector<uint32_t> &&indices);
     bool UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
                                size_t surfaceIndex, QrMaterial fallbackMaterial,
                                std::vector<QrVertex> &meterVertices,
@@ -188,4 +241,6 @@ private:
     DocumentNameIndex m_activeDocIndex;
     DocumentNameIndex m_baseDocIndex;
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
+    std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
+    std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
 };

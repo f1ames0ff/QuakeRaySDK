@@ -29,6 +29,7 @@
 #endif
 
 #include "Assets.h"
+#include "Scene.h"
 
 namespace {
 
@@ -500,6 +501,121 @@ void AppendSssOwnedValues(const EditorMaterialParams &params,
     }
 }
 
+void AppendOwnedHeatHazeTailValues(const EditorMaterialParams &params,
+                                   std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (params.heatHaze)
+    {
+        values.emplace_back("heat_haze", "true");
+    }
+    if (params.heatHazeStrength != 1.0f)
+    {
+        values.emplace_back("heat_haze_strength", FormatFloat(params.heatHazeStrength));
+    }
+    if (params.heatHazeRadius > 0.0f)
+    {
+        values.emplace_back("heat_haze_radius", FormatFloat(params.heatHazeRadius));
+    }
+    if (params.heatHazeHeight != 1.5f)
+    {
+        values.emplace_back("heat_haze_height", FormatFloat(params.heatHazeHeight));
+    }
+}
+
+void AppendWaterOpticsOwnedValues(const EditorMaterialParams &params,
+                                  std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (params.waterMode == EditorWaterMode::Volume)
+    {
+        values.emplace_back("water_mode", "volume");
+    }
+    else if (params.waterMode == EditorWaterMode::Waterfall)
+    {
+        values.emplace_back("water_mode", "waterfall");
+    }
+    if (params.hasWaterColor)
+    {
+        values.emplace_back("water_color", FormatColor(params.waterColor));
+    }
+    if (params.waterTransparency != 1.0f)
+    {
+        values.emplace_back("water_transparency", FormatFloat(params.waterTransparency));
+    }
+    if (params.waterIor > 0.0f)
+    {
+        values.emplace_back("water_ior", FormatFloat(params.waterIor));
+    }
+    if (params.waterThickness != 0.15f)
+    {
+        values.emplace_back("water_thickness", FormatFloat(params.waterThickness));
+    }
+    if (params.waterReflection != 1.0f)
+    {
+        values.emplace_back("water_reflection", FormatFloat(params.waterReflection));
+    }
+}
+
+void AppendWaterFlowAndFoamOwnedValues(
+    const EditorMaterialParams &params,
+    std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (params.waterWaveSpeed != 1.0f)
+    {
+        values.emplace_back("water_wave_speed", FormatFloat(params.waterWaveSpeed));
+    }
+    if (params.waterWaveStrength != 1.0f)
+    {
+        values.emplace_back("water_wave_strength", FormatFloat(params.waterWaveStrength));
+    }
+    if (params.waterWaveScale != 1.0f)
+    {
+        values.emplace_back("water_wave_scale", FormatFloat(params.waterWaveScale));
+    }
+    if (params.waterFlowStretch != 3.0f)
+    {
+        values.emplace_back("water_flow_stretch", FormatFloat(params.waterFlowStretch));
+    }
+    if (params.waterTextureBlend >= 0.0f)
+    {
+        values.emplace_back("water_texture_blend", FormatFloat(params.waterTextureBlend));
+    }
+    if (params.hasWaterScroll)
+    {
+        values.emplace_back("water_scroll_u", FormatFloat(params.waterScrollU));
+        values.emplace_back("water_scroll_v", FormatFloat(params.waterScrollV));
+    }
+    if (params.waterFoamIntensity != 0.0f)
+    {
+        values.emplace_back("water_foam_intensity", FormatFloat(params.waterFoamIntensity));
+    }
+    if (params.waterFoamWidth != 0.45f)
+    {
+        values.emplace_back("water_foam_width", FormatFloat(params.waterFoamWidth));
+    }
+    if (params.waterFoamScale != 1.0f)
+    {
+        values.emplace_back("water_foam_scale", FormatFloat(params.waterFoamScale));
+    }
+    const bool defaultFoamColor = params.waterFoamColor[0] == 0.92f &&
+                                  params.waterFoamColor[1] == 0.96f &&
+                                  params.waterFoamColor[2] == 1.0f;
+    if (!defaultFoamColor)
+    {
+        values.emplace_back("water_foam_color", FormatColor(params.waterFoamColor));
+    }
+    if (params.waterKeepOverlays)
+    {
+        values.emplace_back("water_keep_overlays", "true");
+    }
+}
+
+void AppendWaterOwnedValues(const EditorMaterialParams &params,
+                            std::vector<std::pair<const char *, std::string>> &values)
+{
+    AppendWaterOpticsOwnedValues(params, values);
+    AppendWaterFlowAndFoamOwnedValues(params, values);
+}
+
 void AppendOwnedLightAndShaftTailValues(const EditorMaterialParams &params,
                                         std::vector<std::pair<const char *, std::string>> &values)
 {
@@ -527,6 +643,7 @@ void AppendOwnedLightAndShaftTailValues(const EditorMaterialParams &params,
     {
         values.emplace_back("light_shafts_falloff", FormatFloat(params.lightShaftsFalloff));
     }
+    AppendOwnedHeatHazeTailValues(params, values);
 }
 
 void AppendOwnedSectionToggleValues(
@@ -582,6 +699,7 @@ void AppendOwnedTailValues(const EditorMaterialParams &params,
         values.emplace_back("gloss_feather", FormatFloat(params.glossFeather));
     }
     AppendSssOwnedValues(params, values);
+    AppendWaterOwnedValues(params, values);
 }
 
 void AppendOwnedTextureAndBumpValues(
@@ -1631,6 +1749,111 @@ void ApplySssScalarKey(std::string_view key, std::string_view value, EditorMater
     }
 }
 
+void ApplyWaterOpticsScalarKey(std::string_view key, std::string_view value,
+                               EditorMaterialParams &params)
+{
+    if (key == "water_mode")
+    {
+        std::string mode = TextOf(value);
+        for (char &ch : mode)
+        {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (mode == "volume")
+        {
+            params.waterMode = EditorWaterMode::Volume;
+        }
+        else if (mode == "waterfall")
+        {
+            params.waterMode = EditorWaterMode::Waterfall;
+        }
+        else
+        {
+            params.waterMode = EditorWaterMode::Auto;
+        }
+    }
+    else if (key == "water_color")
+    {
+        params.hasWaterColor = true;
+        ParseColor(value, params.waterColor);
+    }
+    else if (key == "water_transparency")
+    {
+        params.waterTransparency = std::clamp(FloatOf(value, params.waterTransparency), 0.0f, 1.0f);
+    }
+    else if (key == "water_ior")
+    {
+        const float raw = FloatOf(value, params.waterIor);
+        params.waterIor = raw > 0.0f ? std::clamp(raw, 1.0f, 2.5f) : 0.0f;
+    }
+    else if (key == "water_thickness")
+    {
+        params.waterThickness = std::clamp(FloatOf(value, params.waterThickness), 0.0f, 4.0f);
+    }
+    else if (key == "water_reflection")
+    {
+        params.waterReflection = std::clamp(FloatOf(value, params.waterReflection), 0.0f, 2.0f);
+    }
+}
+
+void ApplyWaterFlowFoamScalarKey(std::string_view key, std::string_view value,
+                                 EditorMaterialParams &params)
+{
+    if (key == "water_wave_speed")
+    {
+        params.waterWaveSpeed = std::clamp(FloatOf(value, params.waterWaveSpeed), 0.0f, 4.0f);
+    }
+    else if (key == "water_wave_strength")
+    {
+        params.waterWaveStrength =
+            std::clamp(FloatOf(value, params.waterWaveStrength), 0.0f, 4.0f);
+    }
+    else if (key == "water_wave_scale")
+    {
+        params.waterWaveScale = std::clamp(FloatOf(value, params.waterWaveScale), 0.1f, 4.0f);
+    }
+    else if (key == "water_flow_stretch")
+    {
+        params.waterFlowStretch = std::clamp(FloatOf(value, params.waterFlowStretch), 1.0f, 8.0f);
+    }
+    else if (key == "water_texture_blend")
+    {
+        const float raw = FloatOf(value, -1.0f);
+        params.waterTextureBlend = raw < 0.0f ? -1.0f : std::clamp(raw, 0.0f, 1.0f);
+    }
+    else if (key == "water_scroll_u")
+    {
+        params.hasWaterScroll = true;
+        params.waterScrollU = std::clamp(FloatOf(value, params.waterScrollU), -8.0f, 8.0f);
+    }
+    else if (key == "water_scroll_v")
+    {
+        params.hasWaterScroll = true;
+        params.waterScrollV = std::clamp(FloatOf(value, params.waterScrollV), -8.0f, 8.0f);
+    }
+    else if (key == "water_foam_intensity")
+    {
+        params.waterFoamIntensity =
+            std::clamp(FloatOf(value, params.waterFoamIntensity), 0.0f, 2.0f);
+    }
+    else if (key == "water_foam_width")
+    {
+        params.waterFoamWidth = std::clamp(FloatOf(value, params.waterFoamWidth), 0.05f, 2.0f);
+    }
+    else if (key == "water_foam_scale")
+    {
+        params.waterFoamScale = std::clamp(FloatOf(value, params.waterFoamScale), 0.25f, 4.0f);
+    }
+    else if (key == "water_foam_color")
+    {
+        ParseColor(value, params.waterFoamColor);
+    }
+    else if (key == "water_keep_overlays")
+    {
+        params.waterKeepOverlays = BoolOf(value, params.waterKeepOverlays);
+    }
+}
+
 void ResetMaterialBlockState(EditorMaterialParams &params)
 {
     params.emissiveBlocks.clear();
@@ -1638,6 +1861,27 @@ void ResetMaterialBlockState(EditorMaterialParams &params)
     params.glossBlocks.clear();
     params.hasColorGloss = false;
     params.sssBlocks.clear();
+}
+
+void ApplyHeatHazeScalarKey(std::string_view key, std::string_view value,
+                            EditorMaterialParams &params)
+{
+    if (key == "heat_haze")
+    {
+        params.heatHaze = BoolOf(value, params.heatHaze);
+    }
+    else if (key == "heat_haze_strength")
+    {
+        params.heatHazeStrength = std::clamp(FloatOf(value, params.heatHazeStrength), 0.0f, 16.0f);
+    }
+    else if (key == "heat_haze_radius")
+    {
+        params.heatHazeRadius = std::clamp(FloatOf(value, params.heatHazeRadius), 0.0f, 25.0f);
+    }
+    else if (key == "heat_haze_height")
+    {
+        params.heatHazeHeight = std::clamp(FloatOf(value, params.heatHazeHeight), 0.0f, 25.0f);
+    }
 }
 
 struct MaterialReadToggleFlags
@@ -1708,6 +1952,9 @@ void ApplyExtraMaterialScalarKey(std::string_view key, std::string_view value,
     {
         ApplyGlossScalarKey(key, value, params);
         ApplySssScalarKey(key, value, params, flags.hasSssStrength);
+        ApplyHeatHazeScalarKey(key, value, params);
+        ApplyWaterOpticsScalarKey(key, value, params);
+        ApplyWaterFlowFoamScalarKey(key, value, params);
     }
 }
 
@@ -1804,6 +2051,10 @@ bool IsLightKey(std::string_view key)
                                         "light_shafts_power",
                                         "light_shafts_distance",
                                         "light_shafts_falloff",
+                                        "heat_haze",
+                                        "heat_haze_strength",
+                                        "heat_haze_radius",
+                                        "heat_haze_height",
                                         "force_rasterize",
                                         "enabled",
                                         "style" };
@@ -1892,6 +2143,125 @@ struct LightEntryBlock
     size_t first = 0;
     size_t last = 0;
 };
+
+struct EffectEntryBlock
+{
+    EditorLevelEffect effect;
+    std::vector<std::string> extra;
+};
+
+bool ApplyEffectFloatField(std::string_view key, std::string_view value, EditorLevelEffect &effect)
+{
+    struct FloatFieldRule
+    {
+        const char *key;
+        float EditorLevelEffect::*member;
+        float minVal;
+        float maxVal;
+    };
+    static constexpr FloatFieldRule kRules[] = {
+        { "edge_feather", &EditorLevelEffect::radius, 0.0f, 25.0f },
+        { "radius", &EditorLevelEffect::radius, 0.0f, 25.0f },
+        { "height", &EditorLevelEffect::height, 0.05f, 25.0f },
+        { "strength", &EditorLevelEffect::strength, 0.0f, 8.0f },
+        { "frequency", &EditorLevelEffect::frequency, 0.05f, 20.0f },
+        { "speed", &EditorLevelEffect::speed, 0.0f, 20.0f },
+        { "dispersion", &EditorLevelEffect::dispersion, 0.0f, 4.0f },
+    };
+
+    for (const FloatFieldRule &rule : kRules)
+    {
+        if (key == rule.key)
+        {
+            float &field = effect.*(rule.member);
+            field = std::clamp(FloatOf(value, field), rule.minVal, rule.maxVal);
+            return true;
+        }
+    }
+    return false;
+}
+
+void ApplyEffectEntryField(std::string_view key, std::string_view value, std::string_view line,
+                           EditorLevelEffect &effect, std::vector<std::string> &extra)
+{
+    if (key == "shape")
+    {
+        const std::string lowered = Lowercase(TextOf(value));
+        effect.shape = (lowered == "heat_cylinder" || lowered == "cylinder")
+                           ? EditorEffectShape::HeatCylinder
+                           : EditorEffectShape::HeatBox;
+    }
+    else if (key == "name")
+    {
+        effect.name = TextOf(value);
+    }
+    else if (key == "origin")
+    {
+        ParseVector(value, effect.origin);
+    }
+    else if (key == "size")
+    {
+        ParseVector(value, effect.size);
+        for (float &extent : effect.size)
+        {
+            extent = std::clamp(extent, 0.05f, 100.0f);
+        }
+    }
+    else if (key == "enabled")
+    {
+        effect.enabled = BoolOf(value, effect.enabled);
+    }
+    else if (!ApplyEffectFloatField(key, value, effect))
+    {
+        extra.push_back(TrimmedLine(line));
+    }
+}
+
+std::vector<EffectEntryBlock> ParseEffectEntries(const std::vector<TextLine> &lines,
+                                                 const std::string &text, const SubBlock &block)
+{
+    std::vector<EffectEntryBlock> entries;
+    size_t i = block.first;
+
+    while (i < block.last)
+    {
+        const std::string_view headLine = lines[i].View(text);
+        const std::string firstKey = Lowercase(ItemKeyOf(headLine));
+        if (firstKey.empty())
+        {
+            i++;
+            continue;
+        }
+
+        EffectEntryBlock entry;
+        ApplyEffectEntryField(firstKey, ValueOf(headLine), headLine, entry.effect, entry.extra);
+        const size_t indent = LeadingWhitespace(headLine);
+        i++;
+
+        while (i < block.last)
+        {
+            const std::string_view line = lines[i].View(text);
+            if (!ItemKeyOf(line).empty() || !IsBodyLine(line))
+            {
+                break;
+            }
+            if (LeadingWhitespace(line) <= indent && !KeyOf(line).empty())
+            {
+                break;
+            }
+            const std::string key = Lowercase(KeyOf(line));
+            if (!key.empty())
+            {
+                ApplyEffectEntryField(key, ValueOf(line), line, entry.effect, entry.extra);
+            }
+            i++;
+        }
+
+        entries.push_back(std::move(entry));
+    }
+
+    return entries;
+}
 
 // One past the last line of the section whose head is `head`.
 size_t SectionEnd(const std::vector<TextLine> &lines, const std::string &text, size_t head)
@@ -1983,9 +2353,38 @@ std::vector<SubBlock> SectionBlocks(const std::vector<TextLine> &lines, const st
     return blocks;
 }
 
+bool ApplyHeatHazeLightKey(std::string_view key, std::string_view value, EditorLevelLight &light)
+{
+    if (key == "heat_haze")
+    {
+        light.heatHaze = BoolOf(value, light.heatHaze);
+        return true;
+    }
+    if (key == "heat_haze_strength")
+    {
+        light.heatHazeStrength = std::clamp(FloatOf(value, light.heatHazeStrength), 0.0f, 16.0f);
+        return true;
+    }
+    if (key == "heat_haze_radius")
+    {
+        light.heatHazeRadius = std::clamp(FloatOf(value, light.heatHazeRadius), 0.0f, 25.0f);
+        return true;
+    }
+    if (key == "heat_haze_height")
+    {
+        light.heatHazeHeight = std::clamp(FloatOf(value, light.heatHazeHeight), 0.0f, 25.0f);
+        return true;
+    }
+    return false;
+}
+
 void ApplyExtraLightEntryKey(std::string_view key, std::string_view value, std::string_view line,
                              EditorLevelLight &light, std::vector<std::string> &extra)
 {
+    if (ApplyHeatHazeLightKey(key, value, light))
+    {
+        return;
+    }
     if (key == "class" || key == "classname")
     {
         light.className = TextOf(value);
@@ -2369,6 +2768,27 @@ void AppendLightEntryShafts(std::string &text, const std::string &field, const E
     }
 }
 
+void AppendLightEntryHeatHaze(std::string &text, const std::string &field,
+                              const EditorLevelLight &light)
+{
+    if (light.heatHaze)
+    {
+        text += field + "heat_haze: true\n";
+    }
+    if (light.heatHazeStrength != 1.0f)
+    {
+        text += field + "heat_haze_strength: " + FormatFloat(light.heatHazeStrength) + "\n";
+    }
+    if (light.heatHazeRadius != 0.75f)
+    {
+        text += field + "heat_haze_radius: " + FormatFloat(light.heatHazeRadius) + "\n";
+    }
+    if (light.heatHazeHeight != 1.5f)
+    {
+        text += field + "heat_haze_height: " + FormatFloat(light.heatHazeHeight) + "\n";
+    }
+}
+
 // The entry as RT_CustomLights_WriteEntry lays it out. `extra` carries the keys the editor cannot
 // express, which is how an entry's `offset:` survives a session.
 std::string RenderLightEntry(const EditorLevelLight &light, const std::vector<std::string> &extra,
@@ -2408,6 +2828,8 @@ std::string RenderLightEntry(const EditorLevelLight &light, const std::vector<st
         AppendLightEntryShafts(text, field, light);
     }
 
+    AppendLightEntryHeatHaze(text, field, light);
+
     if (light.forceRasterize)
     {
         text += field + "force_rasterize: true\n";
@@ -2425,6 +2847,49 @@ std::string RenderLightEntry(const EditorLevelLight &light, const std::vector<st
         text += field + "style: " + std::string(kEditorStyleNames[style]) + "\n";
     }
 
+    return text;
+}
+
+std::string RenderEffectEntry(const EditorLevelEffect &effect,
+                              const std::vector<std::string> &extra, size_t childIndent)
+{
+    const std::string head(childIndent + 2, ' ');
+    const std::string field(childIndent + 4, ' ');
+    const char *shapeName =
+        (effect.shape == EditorEffectShape::HeatCylinder) ? "heat_cylinder" : "heat_box";
+    std::string text;
+
+    text += head + "- shape: " + shapeName + "\n";
+    if (!effect.name.empty())
+    {
+        text += field + "name: " + effect.name + "\n";
+    }
+    text += field + "origin: " + FormatVector(effect.origin) + "\n";
+    if (effect.shape == EditorEffectShape::HeatBox)
+    {
+        text += field + "size: " + FormatVector(effect.size) + "\n";
+        if (effect.radius > 0.0f)
+        {
+            text += field + "edge_feather: " + FormatFloat(effect.radius) + "\n";
+        }
+    }
+    else
+    {
+        text += field + "radius: " + FormatFloat(effect.radius) + "\n";
+        text += field + "height: " + FormatFloat(effect.height) + "\n";
+    }
+    text += field + "strength: " + FormatFloat(effect.strength) + "\n";
+    text += field + "frequency: " + FormatFloat(effect.frequency) + "\n";
+    text += field + "speed: " + FormatFloat(effect.speed) + "\n";
+    text += field + "dispersion: " + FormatFloat(effect.dispersion) + "\n";
+    if (!effect.enabled)
+    {
+        text += field + "enabled: false\n";
+    }
+    for (const std::string &line : extra)
+    {
+        text += line + "\n";
+    }
     return text;
 }
 
@@ -2706,12 +3171,34 @@ bool IsEmittedMaterialKey(std::string_view key,
         "light_shafts_power",
         "light_shafts_distance",
         "light_shafts_falloff",
+        "heat_haze",
+        "heat_haze_strength",
+        "heat_haze_radius",
+        "heat_haze_height",
         "mirror",
         "material_glass",
         "material_water",
         "glass_ior",
         "glass_thickness",
         "glass_color",
+        "water_mode",
+        "water_color",
+        "water_transparency",
+        "water_ior",
+        "water_thickness",
+        "water_reflection",
+        "water_wave_speed",
+        "water_wave_strength",
+        "water_wave_scale",
+        "water_flow_stretch",
+        "water_texture_blend",
+        "water_scroll_u",
+        "water_scroll_v",
+        "water_foam_intensity",
+        "water_foam_width",
+        "water_foam_scale",
+        "water_foam_color",
+        "water_keep_overlays",
         "luma",
         "color_emissive",
         "luma_threshold",
@@ -3364,7 +3851,9 @@ const char *const kEditorStyleNames[kEditorStyleCount] = {
 std::string RenderEditorLevelSection(const std::string &level, const EditorLevelSky &sky,
                                      const EditorLevelFog &fog,
                                      const std::vector<EditorLevelLight> &lights,
-                                     bool includeEmptyLights)
+                                     bool includeEmptyLights,
+                                     const std::vector<EditorLevelEffect> &effects,
+                                     bool includeEmptyEffects)
 {
     std::string text = level + ":\n";
 
@@ -3383,6 +3872,20 @@ std::string RenderEditorLevelSection(const std::string &level, const EditorLevel
     else if (includeEmptyLights)
     {
         text += "  lights: []\n";
+    }
+
+    if (!effects.empty())
+    {
+        text += "  effects:\n";
+
+        for (const EditorLevelEffect &effect : effects)
+        {
+            text += RenderEffectEntry(effect, {}, 2);
+        }
+    }
+    else if (includeEmptyEffects)
+    {
+        text += "  effects: []\n";
     }
 
     return text;
@@ -3495,6 +3998,15 @@ EditorLevelDocument::ReadResult EditorLevelDocument::ReadLevel(const std::string
                 for (const LightEntryBlock &entry : ParseLightEntries(lines, m_text, block))
                 {
                     result.lights.push_back(entry.light);
+                }
+            }
+            else if (block.key == "effects")
+            {
+                result.hasEffects = true;
+
+                for (const EffectEntryBlock &entry : ParseEffectEntries(lines, m_text, block))
+                {
+                    result.effects.push_back(entry.effect);
                 }
             }
         }
@@ -3622,146 +4134,249 @@ bool WriteMergedLightsBlock(const std::vector<EditorLevelLight> &lights,
     return false;
 }
 
+std::vector<std::string> ClaimMatchingOldEffectExtra(const EditorLevelEffect &effect,
+                                                      const std::vector<EffectEntryBlock> &oldEntries,
+                                                      std::vector<bool> &used)
+{
+    int fallbackIndex = -1;
+    for (size_t e = 0; e < oldEntries.size(); e++)
+    {
+        const EditorLevelEffect &old = oldEntries[e].effect;
+        if (used[e] || old.shape != effect.shape)
+        {
+            continue;
+        }
+        if (!effect.name.empty() && old.name == effect.name)
+        {
+            used[e] = true;
+            return oldEntries[e].extra;
+        }
+        if (fallbackIndex < 0 && old.origin[0] == effect.origin[0] &&
+            old.origin[1] == effect.origin[1] && old.origin[2] == effect.origin[2])
+        {
+            fallbackIndex = int(e);
+        }
+    }
+    if (fallbackIndex >= 0)
+    {
+        used[size_t(fallbackIndex)] = true;
+        return oldEntries[size_t(fallbackIndex)].extra;
+    }
+    return {};
+}
+
+bool WriteMergedEffectsBlock(const std::vector<EditorLevelEffect> &effects,
+                             const std::vector<EffectEntryBlock> &oldEntries, size_t childIndent,
+                             bool includeEmptyEffects, std::string &merged)
+{
+    if (!effects.empty())
+    {
+        merged += std::string(childIndent, ' ') + "effects:\n";
+        std::vector<bool> used(oldEntries.size(), false);
+        for (const EditorLevelEffect &effect : effects)
+        {
+            const std::vector<std::string> extra =
+                ClaimMatchingOldEffectExtra(effect, oldEntries, used);
+            merged += RenderEffectEntry(effect, extra, childIndent);
+        }
+        return true;
+    }
+    if (includeEmptyEffects)
+    {
+        merged += std::string(childIndent, ' ') + "effects: []\n";
+        return true;
+    }
+    return false;
+}
+
+struct LevelSectionWritePayload
+{
+    const EditorLevelSky *sky = nullptr;
+    const EditorLevelFog *fog = nullptr;
+    const std::vector<EditorLevelLight> *lights = nullptr;
+    bool includeEmptyLights = false;
+    const std::vector<EditorLevelEffect> *effects = nullptr;
+    bool includeEmptyEffects = false;
+};
+
+struct LevelSectionRewriteContext
+{
+    size_t childIndent = 0;
+    const LevelSectionWritePayload *payload = nullptr;
+    const EditorLevelSky *mergedSky = nullptr;
+    const std::vector<LightEntryBlock> *oldLightEntries = nullptr;
+    const std::vector<EffectEntryBlock> *oldEffectEntries = nullptr;
+    bool fogWritten = false;
+    bool skyWritten = false;
+    bool lightsWritten = false;
+    bool effectsWritten = false;
+};
+
+void LocateLevelSubBlocks(const std::vector<SubBlock> &blocks, const SubBlock *&oldLights,
+                          const SubBlock *&oldSky, const SubBlock *&oldEffects)
+{
+    for (const SubBlock &block : blocks)
+    {
+        if (block.key == "lights")
+        {
+            oldLights = &block;
+        }
+        else if (block.key == "sky")
+        {
+            oldSky = &block;
+        }
+        else if (block.key == "effects")
+        {
+            oldEffects = &block;
+        }
+    }
+}
+
+const SubBlock *FindSubBlockAt(const std::vector<SubBlock> &blocks, size_t cursor)
+{
+    for (const SubBlock &candidate : blocks)
+    {
+        if (candidate.head == cursor)
+        {
+            return &candidate;
+        }
+    }
+    return nullptr;
+}
+
+void WriteMatchedLevelSubBlock(const std::vector<TextLine> &lines, const std::string &text,
+                               const SubBlock &block, LevelSectionRewriteContext &ctx,
+                               std::string &merged)
+{
+    if (block.key == "fog")
+    {
+        merged += RenderFogBlock(*ctx.payload->fog, ctx.childIndent);
+        ctx.fogWritten = true;
+    }
+    else if (block.key == "sky" && !ctx.mergedSky->Empty())
+    {
+        merged += RenderSkyBlock(*ctx.mergedSky, ctx.childIndent);
+        ctx.skyWritten = true;
+    }
+    else if (block.key == "lights")
+    {
+        ctx.lightsWritten =
+            WriteMergedLightsBlock(*ctx.payload->lights, *ctx.oldLightEntries, ctx.childIndent,
+                                   ctx.payload->includeEmptyLights, merged);
+    }
+    else if (block.key == "effects")
+    {
+        ctx.effectsWritten =
+            WriteMergedEffectsBlock(*ctx.payload->effects, *ctx.oldEffectEntries, ctx.childIndent,
+                                    ctx.payload->includeEmptyEffects, merged);
+    }
+    else if (block.key != "sky")
+    {
+        for (size_t i = block.head; i < block.last; i++)
+        {
+            merged += lines[i].View(text);
+        }
+    }
+}
+
+size_t RewriteMatchedLevelSection(const std::vector<TextLine> &lines, const std::string &text,
+                                  size_t head, const LevelSectionWritePayload &payload,
+                                  std::string &merged)
+{
+    merged += lines[head].View(text);
+    const size_t bodyStart = merged.size();
+    const size_t end = SectionEnd(lines, text, head);
+    const size_t childIndent = SectionChildIndent(lines, text, head + 1, end);
+    const std::vector<SubBlock> blocks = SectionBlocks(lines, text, head + 1, end);
+
+    const SubBlock *oldLights = nullptr;
+    const SubBlock *oldSky = nullptr;
+    const SubBlock *oldEffects = nullptr;
+    LocateLevelSubBlocks(blocks, oldLights, oldSky, oldEffects);
+
+    const std::vector<LightEntryBlock> oldLightEntries =
+        oldLights != nullptr ? ParseLightEntries(lines, text, *oldLights)
+                             : std::vector<LightEntryBlock>{};
+    const std::vector<EffectEntryBlock> oldEffectEntries =
+        oldEffects != nullptr ? ParseEffectEntries(lines, text, *oldEffects)
+                              : std::vector<EffectEntryBlock>{};
+
+    EditorLevelSky mergedSky = *payload.sky;
+    if (oldSky != nullptr)
+    {
+        EditorLevelSky previous;
+        ParseSkyFields(lines, text, *oldSky, previous);
+        mergedSky.extra = previous.extra;
+    }
+
+    LevelSectionRewriteContext ctx;
+    ctx.childIndent = childIndent;
+    ctx.payload = &payload;
+    ctx.mergedSky = &mergedSky;
+    ctx.oldLightEntries = &oldLightEntries;
+    ctx.oldEffectEntries = &oldEffectEntries;
+
+    size_t cursor = head + 1;
+    while (cursor < end)
+    {
+        const SubBlock *block = FindSubBlockAt(blocks, cursor);
+        if (block == nullptr)
+        {
+            merged += lines[cursor].View(text);
+            cursor++;
+            continue;
+        }
+        WriteMatchedLevelSubBlock(lines, text, *block, ctx, merged);
+        cursor = block->last;
+    }
+
+    if (!ctx.fogWritten)
+    {
+        merged.insert(bodyStart, RenderFogBlock(*payload.fog, childIndent));
+    }
+    if (!ctx.skyWritten && !mergedSky.Empty())
+    {
+        merged.insert(bodyStart, RenderSkyBlock(mergedSky, childIndent));
+    }
+    if (!ctx.lightsWritten)
+    {
+        WriteMergedLightsBlock(*payload.lights, {}, childIndent, payload.includeEmptyLights, merged);
+    }
+    if (!ctx.effectsWritten)
+    {
+        WriteMergedEffectsBlock(*payload.effects, {}, childIndent, payload.includeEmptyEffects,
+                                merged);
+    }
+    return end;
+}
+
 } // namespace
 
 std::string EditorLevelDocument::WriteMerged(const std::string &level, const EditorLevelSky &sky,
                                              const EditorLevelFog &fog,
                                              const std::vector<EditorLevelLight> &lights,
-                                             bool includeEmptyLights) const
+                                             bool includeEmptyLights,
+                                             const std::vector<EditorLevelEffect> &effects,
+                                             bool includeEmptyEffects) const
 {
     const std::vector<TextLine> lines = SplitLines(m_text);
     const std::string key = Lowercase(level);
+    const LevelSectionWritePayload payload{ &sky,   &fog,     &lights,
+                                            includeEmptyLights, &effects, includeEmptyEffects };
     std::string merged;
     bool found = false;
 
     for (size_t head = 0; head < lines.size();)
     {
         const std::string_view line = lines[head].View(m_text);
-
         if (LeadingWhitespace(line) != 0 || Lowercase(KeyOf(line)) != key)
         {
             merged += line;
             head++;
             continue;
         }
-
         found = true;
-        merged += line;
-        const size_t bodyStart = merged.size();
-
-        const size_t end = SectionEnd(lines, m_text, head);
-        const size_t childIndent = SectionChildIndent(lines, m_text, head + 1, end);
-        const std::vector<SubBlock> blocks = SectionBlocks(lines, m_text, head + 1, end);
-        const SubBlock *oldLights = nullptr;
-        const SubBlock *oldSky = nullptr;
-        bool fogWritten = false;
-        bool skyWritten = false;
-        bool lightsWritten = false;
-        size_t cursor = head + 1;
-
-        for (const SubBlock &block : blocks)
-        {
-            if (block.key == "lights")
-            {
-                oldLights = &block;
-            }
-            else if (block.key == "sky")
-            {
-                oldSky = &block;
-            }
-        }
-
-        std::vector<LightEntryBlock> oldEntries;
-
-        if (oldLights != nullptr)
-        {
-            oldEntries = ParseLightEntries(lines, m_text, *oldLights);
-        }
-
-        // The overrides take the panel's numbers, but the block also keeps the lines the panel has
-        // no slot for, the way a light entry keeps the keys the editor cannot express.
-        EditorLevelSky mergedSky = sky;
-
-        if (oldSky != nullptr)
-        {
-            EditorLevelSky previous;
-            ParseSkyFields(lines, m_text, *oldSky, previous);
-            mergedSky.extra = previous.extra;
-        }
-
-        while (cursor < end)
-        {
-            const SubBlock *block = nullptr;
-
-            for (const SubBlock &candidate : blocks)
-            {
-                if (candidate.head == cursor)
-                {
-                    block = &candidate;
-                    break;
-                }
-            }
-
-            if (block == nullptr)
-            {
-                merged += lines[cursor].View(m_text);
-                cursor++;
-                continue;
-            }
-
-            if (block->key == "fog")
-            {
-                merged += RenderFogBlock(fog, childIndent);
-                fogWritten = true;
-            }
-            else if (block->key == "sky")
-            {
-                // Same rule as the game's: only the keys the level overrides are written, and a
-                // level with none of them keeps no block at all, so it goes on following the
-                // config instead of pinning a copy of it.
-                if (!mergedSky.Empty())
-                {
-                    merged += RenderSkyBlock(mergedSky, childIndent);
-                    skyWritten = true;
-                }
-            }
-            else if (block->key == "lights")
-            {
-                lightsWritten = WriteMergedLightsBlock(lights, oldEntries, childIndent,
-                                                       includeEmptyLights, merged);
-            }
-            else
-            {
-                for (size_t i = block->head; i < block->last; i++)
-                {
-                    merged += lines[i].View(m_text);
-                }
-            }
-
-            cursor = block->last;
-        }
-
-        if (!fogWritten)
-        {
-            // A section the game wrote always carries its fog, so a missing block means a
-            // hand-written one: put the fog first, where the game's writer keeps it.
-            const std::string block = RenderFogBlock(fog, childIndent);
-            merged.insert(bodyStart, block);
-        }
-
-        if (!skyWritten && !mergedSky.Empty())
-        {
-            // The sky goes in front of the fog, the order QRE_CustomWriteLevel writes them in, so
-            // inserting it at the body's start runs after the fog insert above and lands first.
-            merged.insert(bodyStart, RenderSkyBlock(mergedSky, childIndent));
-        }
-
-        if (!lightsWritten)
-        {
-            WriteMergedLightsBlock(lights, {}, childIndent, includeEmptyLights, merged);
-        }
-
-        head = end;
+        head = RewriteMatchedLevelSection(lines, m_text, head, payload, merged);
     }
 
     if (!found)
@@ -3770,13 +4385,12 @@ std::string EditorLevelDocument::WriteMerged(const std::string &level, const Edi
         {
             merged += '\n';
         }
-
         if (!merged.empty())
         {
             merged += '\n';
         }
-
-        merged += RenderEditorLevelSection(level, sky, fog, lights, includeEmptyLights);
+        merged += RenderEditorLevelSection(level, sky, fog, lights, includeEmptyLights, effects,
+                                           includeEmptyEffects);
     }
 
     return merged;
@@ -3824,4 +4438,285 @@ bool CopyEditorFile(const std::string &from, const std::string &to, std::string 
     }
 
     return WriteEditorFile(to, text, error);
+}
+
+namespace
+{
+
+struct LavaClusterBounds
+{
+    float minPos[3] = {};
+    float maxPos[3] = {};
+};
+
+void ExpandLavaPoint(const float p[3], float minPos[3], float maxPos[3], bool &hasBounds)
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        minPos[axis] = hasBounds ? std::min(minPos[axis], p[axis]) : p[axis];
+        maxPos[axis] = hasBounds ? std::max(maxPos[axis], p[axis]) : p[axis];
+    }
+    hasBounds = true;
+}
+
+bool LavaClustersCanMerge(const LavaClusterBounds &a, const LavaClusterBounds &b)
+{
+    constexpr float kHorizontalGapUnits = 36.0f;
+    constexpr float kVerticalBandUnits = 24.0f;
+    if (std::fabs(a.minPos[2] - b.minPos[2]) > kVerticalBandUnits ||
+        std::fabs(a.maxPos[2] - b.maxPos[2]) > kVerticalBandUnits)
+    {
+        return false;
+    }
+    return a.maxPos[0] + kHorizontalGapUnits >= b.minPos[0] &&
+           a.minPos[0] - kHorizontalGapUnits <= b.maxPos[0] &&
+           a.maxPos[1] + kHorizontalGapUnits >= b.minPos[1] &&
+           a.minPos[1] - kHorizontalGapUnits <= b.maxPos[1];
+}
+
+void AppendLavaSurfaceClusters(const EditorSurface &surface, std::vector<LavaClusterBounds> &clusters)
+{
+    if (surface.faces.empty())
+    {
+        LavaClusterBounds box;
+        bool hasBounds = false;
+        for (const QrVertex &v : surface.vertices)
+        {
+            ExpandLavaPoint(v.position, box.minPos, box.maxPos, hasBounds);
+        }
+        if (hasBounds)
+        {
+            clusters.push_back(box);
+        }
+        return;
+    }
+
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        LavaClusterBounds box;
+        bool hasBounds = false;
+        for (const QrFloat3D &p : face.positions)
+        {
+            ExpandLavaPoint(p.data, box.minPos, box.maxPos, hasBounds);
+        }
+        if (hasBounds)
+        {
+            clusters.push_back(box);
+        }
+    }
+}
+
+void MergeLavaClustersTransitively(std::vector<LavaClusterBounds> &clusters)
+{
+    bool mergedAny = true;
+    while (mergedAny)
+    {
+        mergedAny = false;
+        for (size_t i = 0; i < clusters.size(); i++)
+        {
+            for (size_t j = i + 1; j < clusters.size();)
+            {
+                if (LavaClustersCanMerge(clusters[i], clusters[j]))
+                {
+                    for (int axis = 0; axis < 3; axis++)
+                    {
+                        clusters[i].minPos[axis] =
+                            std::min(clusters[i].minPos[axis], clusters[j].minPos[axis]);
+                        clusters[i].maxPos[axis] =
+                            std::max(clusters[i].maxPos[axis], clusters[j].maxPos[axis]);
+                    }
+                    clusters.erase(clusters.begin() + ptrdiff_t(j));
+                    mergedAny = true;
+                }
+                else
+                {
+                    j++;
+                }
+            }
+        }
+    }
+}
+
+bool IntersectRayAabbUnits(const float rayOrigin[3], const float rayDir[3], const float bMin[3],
+                           const float bMax[3], float &outTMin, float &outTMax)
+{
+    float tNear = -1e30f;
+    float tFar = 1e30f;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        if (std::fabs(rayDir[axis]) <= 1e-6f)
+        {
+            if (rayOrigin[axis] < bMin[axis] || rayOrigin[axis] > bMax[axis])
+            {
+                return false;
+            }
+            continue;
+        }
+        const float inv = 1.0f / rayDir[axis];
+        float t0 = (bMin[axis] - rayOrigin[axis]) * inv;
+        float t1 = (bMax[axis] - rayOrigin[axis]) * inv;
+        if (t0 > t1)
+        {
+            std::swap(t0, t1);
+        }
+        tNear = std::max(tNear, t0);
+        tFar = std::min(tFar, t1);
+        if (tNear > tFar)
+        {
+            return false;
+        }
+    }
+    if (tFar <= 0.0f)
+    {
+        return false;
+    }
+    outTMin = tNear;
+    outTMax = tFar;
+    return true;
+}
+
+} // namespace
+
+std::vector<EditorLevelEffect> GenerateLavaHeatEffectsFromScene(const EditorScene &scene)
+{
+    std::vector<LavaClusterBounds> clusters;
+    for (const EditorSurface &surface : scene.surfaces)
+    {
+        if (surface.kind == EditorSurfaceKind::Lava)
+        {
+            AppendLavaSurfaceClusters(surface, clusters);
+        }
+    }
+    MergeLavaClustersTransitively(clusters);
+
+    std::vector<EditorLevelEffect> effects;
+    effects.reserve(clusters.size());
+    for (size_t i = 0; i < clusters.size(); i++)
+    {
+        const LavaClusterBounds &c = clusters[i];
+        EditorLevelEffect fx;
+        fx.shape = EditorEffectShape::HeatBox;
+        fx.name = "lava_" + std::to_string(i + 1);
+        fx.origin[0] = 0.5f * (c.minPos[0] + c.maxPos[0]);
+        fx.origin[1] = 0.5f * (c.minPos[1] + c.maxPos[1]);
+        fx.origin[2] = c.maxPos[2];
+        fx.size[0] = std::max(0.5f, (c.maxPos[0] - c.minPos[0]) / kEditorUnitsPerMeter);
+        fx.size[1] = std::max(0.5f, (c.maxPos[1] - c.minPos[1]) / kEditorUnitsPerMeter);
+        fx.size[2] = 2.2f;
+        fx.radius = 0.0f;
+        fx.strength = 0.65f;
+        fx.frequency = 1.15f;
+        fx.speed = 0.75f;
+        fx.dispersion = 0.14f;
+        fx.enabled = true;
+        effects.push_back(std::move(fx));
+    }
+    return effects;
+}
+
+void ComputeEffectBoundsUnits(const EditorLevelEffect &effect, float outMin[3], float outMax[3])
+{
+    if (effect.shape == EditorEffectShape::HeatBox)
+    {
+        const float hxUnits = std::max(0.05f, 0.5f * effect.size[0]) * kEditorUnitsPerMeter;
+        const float hyUnits = std::max(0.05f, 0.5f * effect.size[1]) * kEditorUnitsPerMeter;
+        const float hzUnits = std::max(0.05f, effect.size[2]) * kEditorUnitsPerMeter;
+        outMin[0] = effect.origin[0] - hxUnits;
+        outMin[1] = effect.origin[1] - hyUnits;
+        outMin[2] = effect.origin[2];
+        outMax[0] = effect.origin[0] + hxUnits;
+        outMax[1] = effect.origin[1] + hyUnits;
+        outMax[2] = effect.origin[2] + hzUnits;
+        return;
+    }
+
+    const float rUnits = std::max(0.15f, effect.radius) * kEditorUnitsPerMeter;
+    const float hUnits = std::max(0.15f, effect.height) * kEditorUnitsPerMeter;
+    outMin[0] = effect.origin[0] - rUnits;
+    outMin[1] = effect.origin[1] - rUnits;
+    outMin[2] = effect.origin[2];
+    outMax[0] = effect.origin[0] + rUnits;
+    outMax[1] = effect.origin[1] + rUnits;
+    outMax[2] = effect.origin[2] + hUnits;
+}
+
+int32_t PickEffectVolume(const std::vector<EditorLevelEffect> &effects, const float rayOrigin[3],
+                         const float rayDir[3], float &outDistance)
+{
+    int32_t bestOutside = -1;
+    float bestOutsideDist = 1e30f;
+    int32_t bestInside = -1;
+    float bestInsideExit = 1e30f;
+
+    for (size_t i = 0; i < effects.size(); i++)
+    {
+        float bMin[3] = {};
+        float bMax[3] = {};
+        ComputeEffectBoundsUnits(effects[i], bMin, bMax);
+        float tMin = 0.0f;
+        float tMax = 0.0f;
+        if (!IntersectRayAabbUnits(rayOrigin, rayDir, bMin, bMax, tMin, tMax))
+        {
+            continue;
+        }
+        if (tMin > 0.0f)
+        {
+            if (tMin < bestOutsideDist)
+            {
+                bestOutsideDist = tMin;
+                bestOutside = int32_t(i);
+            }
+        }
+        else if (tMax < bestInsideExit)
+        {
+            bestInsideExit = tMax;
+            bestInside = int32_t(i);
+        }
+    }
+
+    if (bestOutside >= 0)
+    {
+        outDistance = bestOutsideDist;
+        return bestOutside;
+    }
+    outDistance = bestInside >= 0 ? bestInsideExit : 0.0f;
+    return bestInside;
+}
+
+QrDistortionPrimitive MakeDistortionPrimitiveFromEffect(const EditorLevelEffect &effect,
+                                                      uint32_t seedIndex)
+{
+    QrDistortionPrimitive prim = {};
+    prim.strength = std::max(0.0f, effect.strength);
+    prim.frequency = std::max(0.05f, effect.frequency);
+    prim.speed = std::max(0.0f, effect.speed);
+    prim.dispersion = std::max(0.0f, effect.dispersion);
+    prim.rimHighlight = 0.0f;
+    prim.fade = 1.0f;
+    prim.seed = float(seedIndex) * 0.67f;
+
+    const float ox = effect.origin[0] / kEditorUnitsPerMeter;
+    const float oy = effect.origin[1] / kEditorUnitsPerMeter;
+    const float oz = effect.origin[2] / kEditorUnitsPerMeter;
+
+    if (effect.shape == EditorEffectShape::HeatBox)
+    {
+        const float hx = std::max(0.05f, 0.5f * effect.size[0]);
+        const float hy = std::max(0.05f, 0.5f * effect.size[1]);
+        const float hz = std::max(0.05f, 0.5f * effect.size[2]);
+        const float surfaceDip = std::min(0.12f, hz * 0.25f);
+        prim.type = QR_DISTORTION_TYPE_HEAT_BOX;
+        prim.position = { { ox, oy, oz + hz - surfaceDip } };
+        prim.axis = { { hx, hy, hz } };
+        prim.radius = std::max(0.0f, effect.radius);
+        prim.height = 2.0f * hz;
+        return prim;
+    }
+
+    prim.type = QR_DISTORTION_TYPE_HEAT_HAZE;
+    prim.position = { { ox, oy, oz } };
+    prim.axis = { { 0.0f, 0.0f, 0.0f } };
+    prim.radius = std::max(0.05f, effect.radius);
+    prim.height = std::max(0.05f, effect.height);
+    return prim;
 }

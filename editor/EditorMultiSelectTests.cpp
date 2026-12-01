@@ -20,9 +20,11 @@
 #include "EditorAiTexture.h"
 #include "EditorAiWorkerClient.h"
 #include "EditorAiWorkerProtocol.h"
+#include "EditorDtalPipeline.h"
 #include "EditorGui.h"
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
+#include "EditorSceneRuntime.h"
 #include "EditorSession.h"
 #include "EditorUi.h"
 #include "EditorViewport.h"
@@ -31,6 +33,7 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -46,11 +49,41 @@
 namespace
 {
 QrMaterial g_nextTestMaterial = 1;
+std::vector<uint8_t> g_lastBakedAlbedo;
 std::vector<uint8_t> g_lastBakedRme;
 std::vector<uint8_t> g_lastBakedNormal;
 uint32_t g_lastBakedWidth = 0;
 uint32_t g_lastBakedHeight = 0;
 uint32_t g_testBakeCreateCount = 0;
+
+struct RecordedTracedUpload
+{
+    uint64_t uniqueID = 0;
+    std::vector<QrVertex> vertices;
+    std::vector<uint32_t> indices;
+};
+
+struct RecordedRasterUpload
+{
+    QrRasterizedGeometryRenderType renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+    uint32_t pipelineState = 0;
+    QrMaterial material = QR_NO_MATERIAL;
+    std::vector<QrVertex> vertices;
+    std::vector<uint32_t> indices;
+};
+
+bool g_recordRuntimeUploads = false;
+std::vector<RecordedTracedUpload> g_recordedTracedUploads;
+std::vector<RecordedRasterUpload> g_recordedRasterUploads;
+std::vector<QrMaterial> g_destroyedTestMaterials;
+
+void ResetRuntimeUploadLog(bool enableRecording)
+{
+    g_recordRuntimeUploads = enableRecording;
+    g_recordedTracedUploads.clear();
+    g_recordedRasterUploads.clear();
+    g_destroyedTestMaterials.clear();
+}
 } // namespace
 
 extern "C" {
@@ -64,6 +97,12 @@ QrResult QRCONV qrCreateMaterial(QrInstance qrInstance, const QrMaterialCreateIn
         g_lastBakedHeight = pCreateInfo->size.height;
         const size_t bytes =
             size_t(pCreateInfo->size.width) * size_t(pCreateInfo->size.height) * 4;
+        if (pCreateInfo->textures.pDataAlbedoAlpha != nullptr)
+        {
+            const auto *srcA =
+                static_cast<const uint8_t *>(pCreateInfo->textures.pDataAlbedoAlpha);
+            g_lastBakedAlbedo.assign(srcA, srcA + bytes);
+        }
         if (pCreateInfo->textures.pDataRoughnessMetallicEmission != nullptr)
         {
             const auto *src = static_cast<const uint8_t *>(
@@ -87,8 +126,129 @@ QrResult QRCONV qrCreateMaterial(QrInstance qrInstance, const QrMaterialCreateIn
 QrResult QRCONV qrDestroyMaterial(QrInstance qrInstance, QrMaterial material)
 {
     (void)qrInstance;
-    (void)material;
+    if (g_recordRuntimeUploads && material != QR_NO_MATERIAL)
+    {
+        g_destroyedTestMaterials.push_back(material);
+    }
     return QR_SUCCESS;
+}
+
+QrResult QRCONV qrBeginStaticGeometries(QrInstance qrInstance)
+{
+    (void)qrInstance;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrSubmitStaticGeometries(QrInstance qrInstance)
+{
+    (void)qrInstance;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUploadWorldLights(QrInstance qrInstance, const QrWorldLightsUploadInfo *pUploadInfo)
+{
+    (void)qrInstance;
+    (void)pUploadInfo;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUploadDirectionalLight(QrInstance qrInstance,
+                                         const QrDirectionalLightUploadInfo *pUploadInfo)
+{
+    (void)qrInstance;
+    (void)pUploadInfo;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUploadSphericalLight(QrInstance qrInstance,
+                                       const QrSphericalLightUploadInfo *pUploadInfo)
+{
+    (void)qrInstance;
+    (void)pUploadInfo;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUploadSpotLight(QrInstance qrInstance, const QrSpotLightUploadInfo *pUploadInfo)
+{
+    (void)qrInstance;
+    (void)pUploadInfo;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUploadClusterLightSources(QrInstance qrInstance,
+                                            const QrClusterLightSourcesUploadInfo *pUploadInfo)
+{
+    (void)qrInstance;
+    (void)pUploadInfo;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUploadDistortions(QrInstance qrInstance, uint32_t count,
+                                    const QrDistortionPrimitive *pPrimitives)
+{
+    (void)qrInstance;
+    (void)count;
+    (void)pPrimitives;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrSpawnParticleBurst(QrInstance qrInstance, const QrParticleBurstInfo *pBurstInfo)
+{
+    (void)qrInstance;
+    (void)pBurstInfo;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUploadParticleEmitters(QrInstance qrInstance, uint32_t count,
+                                         const QrParticleEmitterInfo *pEmitters)
+{
+    (void)qrInstance;
+    (void)count;
+    (void)pEmitters;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrResetGpuParticles(QrInstance qrInstance)
+{
+    (void)qrInstance;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrCreateVectorField(QrInstance qrInstance,
+                                    const QrVectorFieldCreateInfo *pCreateInfo,
+                                    QrVectorField *pResult)
+{
+    (void)qrInstance;
+    (void)pCreateInfo;
+    if (pResult != nullptr)
+    {
+        *pResult = QR_EMPTY_VECTOR_FIELD;
+    }
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrDestroyVectorField(QrInstance qrInstance, QrVectorField vectorField)
+{
+    (void)qrInstance;
+    (void)vectorField;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrSetVectorFieldVolumes(QrInstance qrInstance, uint32_t count,
+                                        const QrVectorFieldVolume *pVolumes)
+{
+    (void)qrInstance;
+    (void)count;
+    (void)pVolumes;
+    return QR_SUCCESS;
+}
+
+QrBool32 QRCONV qrIsRenderUpscaleTechniqueAvailable(QrInstance qrInstance,
+                                                    QrRenderUpscaleTechnique technique)
+{
+    (void)qrInstance;
+    (void)technique;
+    return 0;
 }
 
 QrResult QRCONV qrUploadRasterizedGeometry(QrInstance qrInstance,
@@ -97,9 +257,65 @@ QrResult QRCONV qrUploadRasterizedGeometry(QrInstance qrInstance,
                                            const QrViewport *pViewport)
 {
     (void)qrInstance;
-    (void)pUploadInfo;
     (void)pViewProjection;
     (void)pViewport;
+    if (g_recordRuntimeUploads && pUploadInfo != nullptr)
+    {
+        RecordedRasterUpload rec;
+        rec.renderType = pUploadInfo->renderType;
+        rec.pipelineState = pUploadInfo->pipelineState;
+        rec.material = pUploadInfo->material;
+        if (pUploadInfo->pVertices != nullptr && pUploadInfo->vertexCount > 0u)
+        {
+            rec.vertices.assign(pUploadInfo->pVertices,
+                                pUploadInfo->pVertices + pUploadInfo->vertexCount);
+        }
+        if (pUploadInfo->pIndices != nullptr && pUploadInfo->indexCount > 0u)
+        {
+            const auto *idxPtr = static_cast<const uint32_t *>(pUploadInfo->pIndices);
+            rec.indices.assign(idxPtr, idxPtr + pUploadInfo->indexCount);
+        }
+        g_recordedRasterUploads.push_back(std::move(rec));
+    }
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUploadGeometry(QrInstance qrInstance, const QrGeometryUploadInfo *pUploadInfo)
+{
+    (void)qrInstance;
+    if (g_recordRuntimeUploads && pUploadInfo != nullptr)
+    {
+        RecordedTracedUpload rec;
+        rec.uniqueID = pUploadInfo->uniqueID;
+        if (pUploadInfo->pVertices != nullptr && pUploadInfo->vertexCount > 0u)
+        {
+            rec.vertices.assign(pUploadInfo->pVertices,
+                                pUploadInfo->pVertices + pUploadInfo->vertexCount);
+        }
+        if (pUploadInfo->pIndices != nullptr && pUploadInfo->indexCount > 0u)
+        {
+            const auto *idxPtr = static_cast<const uint32_t *>(pUploadInfo->pIndices);
+            rec.indices.assign(idxPtr, idxPtr + pUploadInfo->indexCount);
+        }
+        g_recordedTracedUploads.push_back(std::move(rec));
+    }
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrUploadTexturedAreaLights(QrInstance qrInstance,
+                                           const QrTexturedAreaLightUploadInfo *pUploadInfos,
+                                           uint32_t count)
+{
+    (void)qrInstance;
+    (void)pUploadInfos;
+    (void)count;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrDrawFrame(QrInstance qrInstance, const QrDrawFrameInfo *pDrawInfo)
+{
+    (void)qrInstance;
+    (void)pDrawInfo;
     return QR_SUCCESS;
 }
 
@@ -3184,6 +3400,109 @@ bool TestMaterialYamlClearAndDefaultResetRoundTrip()
     return checksOk;
 }
 
+bool VerifyHeatHazeLightsRoundTrip()
+{
+    EditorLevelLight pointLight = MakeSampleLevelLight("light", 40.0f, true, false, false);
+    pointLight.heatHaze = true;
+    pointLight.heatHazeStrength = 2.25f;
+    pointLight.heatHazeRadius = 1.4f;
+    pointLight.heatHazeHeight = 2.8f;
+
+    EditorLevelLight spotLight = MakeSampleLevelLight("custom", 120.0f, true, false, true);
+    spotLight.heatHaze = true;
+    spotLight.heatHazeStrength = 0.65f;
+    spotLight.heatHazeRadius = 0.5f;
+    spotLight.heatHazeHeight = 3.2f;
+
+    EditorLevelDocument doc;
+    const std::string saved =
+        doc.WriteMerged("test_level", EditorLevelSky{}, EditorLevelFog{}, { pointLight, spotLight });
+    if (!Check(saved.find("heat_haze: true") != std::string::npos &&
+                   saved.find("heat_haze_strength:") != std::string::npos &&
+                   saved.find("heat_haze_radius:") != std::string::npos &&
+                   saved.find("heat_haze_height:") != std::string::npos,
+               "heat_haze keys missing from serialized lights YAML"))
+    {
+        return false;
+    }
+
+    EditorLevelDocument reloaded;
+    reloaded.LoadFromText(saved);
+    const EditorLevelDocument::ReadResult read = reloaded.ReadLevel("test_level");
+    if (!Check(read.hasLights && read.lights.size() == 2u, "heat_haze light count mismatch"))
+    {
+        return false;
+    }
+    const bool roundTripOk =
+        read.lights[0].heatHaze && Near(read.lights[0].heatHazeStrength, 2.25f) &&
+        Near(read.lights[0].heatHazeRadius, 1.4f) && Near(read.lights[0].heatHazeHeight, 2.8f) &&
+        read.lights[1].heatHaze && Near(read.lights[1].heatHazeStrength, 0.65f) &&
+        Near(read.lights[1].heatHazeRadius, 0.5f) && Near(read.lights[1].heatHazeHeight, 3.2f);
+    if (!Check(roundTripOk, "heat_haze light values failed YAML round-trip"))
+    {
+        return false;
+    }
+
+    EditorLevelLight resetLight = pointLight;
+    resetLight.heatHaze = false;
+    resetLight.heatHazeStrength = 1.0f;
+    resetLight.heatHazeRadius = 0.75f;
+    resetLight.heatHazeHeight = 1.5f;
+    const std::string resetSaved =
+        reloaded.WriteMerged("test_level", EditorLevelSky{}, EditorLevelFog{}, { resetLight });
+    return Check(resetSaved.find("heat_haze") == std::string::npos,
+                 "resetting light heat_haze to defaults must drop heat_haze keys");
+}
+
+bool VerifyHeatHazeMaterialsRoundTrip()
+{
+    EditorMaterialEntry entry;
+    entry.name = "textures/test_brazier";
+    entry.params.heatHaze = true;
+    entry.params.heatHazeStrength = 1.85f;
+    entry.params.heatHazeRadius = 0.9f;
+    entry.params.heatHazeHeight = 2.4f;
+
+    EditorMaterialsDocument doc;
+    const std::string saved = doc.WriteMerged({ entry });
+    if (!Check(saved.find("heat_haze: true") != std::string::npos &&
+                   saved.find("heat_haze_strength:") != std::string::npos &&
+                   saved.find("heat_haze_radius:") != std::string::npos &&
+                   saved.find("heat_haze_height:") != std::string::npos,
+               "heat_haze keys missing from serialized materials YAML"))
+    {
+        return false;
+    }
+
+    EditorMaterialsDocument reloaded;
+    reloaded.LoadFromText(saved);
+    EditorMaterialParams parsed;
+    if (!Check(reloaded.ReadMaterial("textures/test_brazier", parsed),
+               "failed to read heat_haze material back"))
+    {
+        return false;
+    }
+    const bool parsedOk = parsed.heatHaze && Near(parsed.heatHazeStrength, 1.85f) &&
+                          Near(parsed.heatHazeRadius, 0.9f) && Near(parsed.heatHazeHeight, 2.4f);
+    if (!Check(parsedOk, "heat_haze material values failed YAML round-trip"))
+    {
+        return false;
+    }
+
+    entry.params.heatHaze = false;
+    entry.params.heatHazeStrength = 1.0f;
+    entry.params.heatHazeRadius = 0.0f;
+    entry.params.heatHazeHeight = 1.5f;
+    const std::string resetSaved = reloaded.WriteMerged({ entry });
+    return Check(resetSaved.find("heat_haze") == std::string::npos,
+                 "resetting material heat_haze to defaults must drop heat_haze keys");
+}
+
+bool TestHeatHazeYamlRoundTrip()
+{
+    return VerifyHeatHazeLightsRoundTrip() && VerifyHeatHazeMaterialsRoundTrip();
+}
+
 EditorLightClipboard BuildSampleLightClipboard()
 {
     EditorLight sceneLight;
@@ -3949,6 +4268,144 @@ bool TestAiModelDownloadSpecsAndSha256()
     }
 
     return VerifyOnlineDownloadBehavior();
+}
+
+bool VerifyLevelEffectsYamlReadAndMerge(EditorLevelDocument &reloaded, EditorLevelFog &outFog)
+{
+    EditorLevelDocument doc;
+    doc.LoadFromText(
+        "start:\n"
+        "  fog:\n"
+        "    color: ffffff\n"
+        "    density: 0\n"
+        "    enabled: false\n"
+        "  effects:\n"
+        "    - shape: heat_box\n"
+        "      name: custom_zone\n"
+        "      origin: 10 20 30\n"
+        "      size: 4 6 2.5\n"
+        "      custom_tag: keep_me\n"
+        "      strength: 0.72\n");
+
+    const EditorLevelDocument::ReadResult initial = doc.ReadLevel("start");
+    if (!Check(initial.hasEffects && initial.effects.size() == 1 &&
+                   initial.effects[0].name == "custom_zone" &&
+                   initial.effects[0].shape == EditorEffectShape::HeatBox &&
+                   std::fabs(initial.effects[0].size[1] - 6.0f) < 1e-4f,
+               "ReadLevel must parse existing effects block"))
+    {
+        return false;
+    }
+
+    EditorLevelEffect box = initial.effects[0];
+    box.radius = 0.45f;
+    box.enabled = false;
+    EditorLevelEffect cyl;
+    cyl.shape = EditorEffectShape::HeatCylinder;
+    cyl.name = "torch_1";
+    cyl.origin[0] = 80.0f;
+    cyl.origin[1] = -40.0f;
+    cyl.origin[2] = 16.0f;
+    cyl.radius = 0.55f;
+    cyl.height = 1.6f;
+    cyl.strength = 0.85f;
+    cyl.frequency = 2.4f;
+    cyl.speed = 1.3f;
+    cyl.dispersion = 0.16f;
+
+    const std::string merged = doc.WriteMerged(
+        "start", EditorLevelSky{}, initial.fog, {}, false, { box, cyl }, true);
+    if (!Check(merged.find("custom_tag: keep_me") != std::string::npos &&
+                   merged.find("edge_feather: 0.45") != std::string::npos &&
+                   merged.find("enabled: false") != std::string::npos &&
+                   merged.find("- shape: heat_cylinder") != std::string::npos,
+               "WriteMerged must serialize both shapes and preserve unknown keys"))
+    {
+        return false;
+    }
+
+    outFog = initial.fog;
+    reloaded.LoadFromText(merged);
+    return true;
+}
+
+bool VerifyLevelEffectsYamlRoundTripAndEmpty(const EditorLevelDocument &reloaded,
+                                             const EditorLevelFog &fog)
+{
+    const EditorLevelDocument::ReadResult roundTrip = reloaded.ReadLevel("start");
+    if (!Check(roundTrip.hasEffects && roundTrip.effects.size() == 2 &&
+                   roundTrip.effects[0].shape == EditorEffectShape::HeatBox &&
+                   !roundTrip.effects[0].enabled &&
+                   std::fabs(roundTrip.effects[0].radius - 0.45f) < 1e-4f &&
+                   roundTrip.effects[1].shape == EditorEffectShape::HeatCylinder &&
+                   roundTrip.effects[1].name == "torch_1" &&
+                   std::fabs(roundTrip.effects[1].radius - 0.55f) < 1e-4f,
+               "Reloaded effects YAML round-trip mismatch"))
+    {
+        return false;
+    }
+
+    const std::string emptyMerged =
+        reloaded.WriteMerged("start", EditorLevelSky{}, fog, {}, false, {}, true);
+    EditorLevelDocument cleared;
+    cleared.LoadFromText(emptyMerged);
+    const EditorLevelDocument::ReadResult emptyRead = cleared.ReadLevel("start");
+    return Check(emptyRead.hasEffects && emptyRead.effects.empty() &&
+                     emptyMerged.find("effects: []") != std::string::npos,
+                 "Empty effects deletion must persist as effects: []");
+}
+
+bool VerifyLavaHeatEffectClusteringAndPick()
+{
+    EditorScene scene;
+    EditorSurface lava;
+    lava.kind = EditorSurfaceKind::Lava;
+    auto addQuad = [&lava](float x0, float y0, float x1, float y1, float z) {
+        EditorSurfaceFace f;
+        f.positions = {
+            { { x0, y0, z } }, { { x1, y0, z } }, { { x1, y1, z } }, { { x0, y1, z } },
+        };
+        lava.faces.push_back(std::move(f));
+    };
+    addQuad(0.0f, 0.0f, 80.0f, 80.0f, -64.0f);
+    addQuad(80.0f, 0.0f, 160.0f, 80.0f, -64.0f);
+    addQuad(400.0f, 0.0f, 520.0f, 120.0f, -64.0f);
+    scene.surfaces.push_back(std::move(lava));
+
+    const std::vector<EditorLevelEffect> lavaEffects = GenerateLavaHeatEffectsFromScene(scene);
+    if (!Check(lavaEffects.size() == 2 &&
+                   std::fabs(lavaEffects[0].size[0] - 4.0f) < 1e-3f &&
+                   std::fabs(lavaEffects[0].size[1] - 2.0f) < 1e-3f &&
+                   std::fabs(lavaEffects[1].size[0] - 3.0f) < 1e-3f &&
+                   std::fabs(lavaEffects[1].size[1] - 3.0f) < 1e-3f,
+               "GenerateLavaHeatEffectsFromScene must merge touching faces and separate pits"))
+    {
+        return false;
+    }
+
+    const QrDistortionPrimitive prim = MakeDistortionPrimitiveFromEffect(lavaEffects[0], 1u);
+    if (!Check(prim.type == QR_DISTORTION_TYPE_HEAT_BOX &&
+                   std::fabs(prim.axis.data[0] - 2.0f) < 1e-4f &&
+                   std::fabs(prim.axis.data[2] - 1.1f) < 1e-4f,
+               "MakeDistortionPrimitiveFromEffect HeatBox conversion mismatch"))
+    {
+        return false;
+    }
+
+    const float rayOrg[3] = { 80.0f, -200.0f, -30.0f };
+    const float rayDir[3] = { 0.0f, 1.0f, 0.0f };
+    float pickDist = 0.0f;
+    return Check(PickEffectVolume(lavaEffects, rayOrg, rayDir, pickDist) == 0 && pickDist > 100.0f,
+                 "PickEffectVolume must hit the front lava box");
+}
+
+bool TestLevelEffectsYamlAndLavaClustering()
+{
+    EditorLevelDocument reloaded;
+    EditorLevelFog fog;
+    return VerifyLevelEffectsYamlReadAndMerge(reloaded, fog) &&
+           VerifyLevelEffectsYamlRoundTripAndEmpty(reloaded, fog) &&
+           VerifyLavaHeatEffectClusteringAndPick();
 }
 
 bool VerifyDisplayFitButtonsAndCombos()
@@ -4748,6 +5205,1185 @@ bool TestLotusDepthPrepAndDetrend()
            VerifySyntheticLotusDetrendMode(true) && VerifyLiveDarkPanelLotusDepth();
 }
 
+struct ScopedFormatAdapterGuard
+{
+    explicit ScopedFormatAdapterGuard(const EditorFormatAdapter &adapter)
+    {
+        RegisterEditorFormatAdapter(adapter);
+    }
+    ~ScopedFormatAdapterGuard() { UnregisterEditorFormatAdapter(); }
+};
+
+struct MockAdapterState
+{
+    int loadCalls = 0;
+    int extractCalls = 0;
+    bool lastParseBspLights = true;
+    bool legacyAlwaysPopulate = false;
+};
+
+MockAdapterState &GetMockAdapterState()
+{
+    static MockAdapterState state;
+    return state;
+}
+
+bool MockCanLoadBsp(const std::vector<uint8_t> &bytes)
+{
+    return bytes.size() >= 4 && bytes[0] == 'M' && bytes[1] == 'O' && bytes[2] == 'C' &&
+           bytes[3] == 'K';
+}
+
+bool MockLoadBspScene(const std::vector<uint8_t> &bytes, const std::string &, EditorScene &scene,
+                      std::string &error, const EditorSceneLoadOptions &options)
+{
+    if (!MockCanLoadBsp(bytes))
+    {
+        error = "bad mock bsp";
+        return false;
+    }
+    MockAdapterState &st = GetMockAdapterState();
+    st.loadCalls++;
+    st.lastParseBspLights = options.parseBspLights;
+    scene.usesExternalLightingModel = true;
+    if (st.legacyAlwaysPopulate || options.parseBspLights)
+    {
+        EditorLight light = MakeTestLight({ 12.0f, 34.0f, 56.0f, 250.0f });
+        light.className = "textures/q3/lamp1";
+        scene.lights.push_back(light);
+        scene.bspLights.push_back(light);
+    }
+    return true;
+}
+
+bool MockExtractBspLights(const std::vector<uint8_t> &bytes, const std::string &,
+                          const EditorScene &, std::vector<EditorLight> &outLights,
+                          std::string &error, const EditorSceneLoadOptions &options)
+{
+    if (!MockCanLoadBsp(bytes))
+    {
+        error = "bad mock bsp";
+        return false;
+    }
+    MockAdapterState &st = GetMockAdapterState();
+    st.extractCalls++;
+    st.lastParseBspLights = options.parseBspLights;
+    outLights.push_back(MakeTestLight({ 1.0f, 2.0f, 3.0f, 300.0f }));
+    outLights.push_back(MakeTestLight({ 4.0f, 5.0f, 6.0f, 500.0f }));
+    return true;
+}
+
+bool CheckOp(bool ok, const std::string &error, const char *fallback)
+{
+    return Check(ok, error.empty() ? fallback : error.c_str());
+}
+
+bool PrepareMinimalLazyBspAssets(const std::filesystem::path &dir, EditorAssetSource &assets)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(dir / "progs", ec);
+    const std::filesystem::path mdlPath = dir / "progs" / "test_box.mdl";
+    return Check(!ec && WriteBinaryFile(mdlPath, BuildMinimalTestIdpoMdl()),
+                 "failed to write lazy test_box.mdl") &&
+           Check(assets.AddDirectory(dir.string()), "AddDirectory failed for lazy BSP test");
+}
+
+bool VerifyBuiltInBsp29FileAndOptIn(const std::vector<uint8_t> &bspBytes,
+                                     const std::filesystem::path &dir,
+                                     const EditorAssetSource &assets)
+{
+    const std::filesystem::path bspPath = dir / "lazy_test.bsp";
+    if (!Check(WriteBinaryFile(bspPath, bspBytes), "failed to write lazy_test.bsp"))
+    {
+        return false;
+    }
+
+    EditorSceneLoadOptions defaultOpts;
+    defaultOpts.assets = &assets;
+    EditorScene loadedScene;
+    std::string error;
+    const bool loadOk = LoadEditorSceneBsp(bspPath.string(), nullptr, loadedScene, error, defaultOpts);
+    if (!CheckOp(loadOk, error, "LoadEditorSceneBsp failed") ||
+        !Check(loadedScene.lights.empty() && loadedScene.bspLights.empty(),
+               "LoadEditorSceneBsp must default to 0 map lights"))
+    {
+        return false;
+    }
+
+    std::vector<EditorLight> fileLights;
+    const bool extOk =
+        ExtractEditorSceneBspLights(bspPath.string(), loadedScene, fileLights, error, defaultOpts);
+    if (!CheckOp(extOk, error, "ExtractEditorSceneBspLights failed") ||
+        !Check(fileLights.size() == 3, "ExtractEditorSceneBspLights expected 3 SP lights"))
+    {
+        return false;
+    }
+
+    EditorScene parsedScene;
+    EditorSceneLoadOptions parseOpts = defaultOpts;
+    parseOpts.parseBspLights = true;
+    const bool optInOk =
+        LoadEditorSceneBspMemory(bspBytes, "lazy.bsp", nullptr, parsedScene, error, parseOpts);
+    return CheckOp(optInOk, error, "opt-in LoadEditorSceneBspMemory failed") &&
+           Check(parsedScene.lights.size() == 3 && parsedScene.bspLights.size() == 3 &&
+                     parsedScene.bspLightsExtracted,
+                 "opt-in parseBspLights load should populate both lights and bspLights");
+}
+
+bool VerifyBuiltInSpAndMpExtraction(const std::vector<uint8_t> &bspBytes, const EditorScene &scene)
+{
+    std::string error;
+    std::vector<EditorLight> spLights;
+    const bool spOk =
+        ExtractEditorSceneBspLightsMemory(bspBytes, "lazy.bsp", scene, spLights, error);
+    if (!CheckOp(spOk, error, "ExtractEditorSceneBspLightsMemory SP failed") ||
+        !Check(spLights.size() == 3, "expected 3 SP lights from BSP29"))
+    {
+        return false;
+    }
+
+    const bool fieldsOk =
+        spLights[0].className == "light" && Near(spLights[0].intensity, 400.0f) &&
+        spLights[1].className == "light_torch_small_walltorch" &&
+        Near(spLights[1].position[2], 10.0f + 0.75f * kEditorUnitsPerMeter);
+    if (!Check(fieldsOk, "extracted BSP29 light fields mismatch"))
+    {
+        return false;
+    }
+
+    EditorSceneLoadOptions mpOpts;
+    mpOpts.multiplayer = true;
+    std::vector<EditorLight> mpLights;
+    const bool mpOk =
+        ExtractEditorSceneBspLightsMemory(bspBytes, "lazy.bsp", scene, mpLights, error, mpOpts);
+    return CheckOp(mpOk, error, "ExtractEditorSceneBspLightsMemory MP failed") &&
+           Check(mpLights.size() == 2, "MP extraction must inhibit spawnflags 2048 light");
+}
+
+bool VerifyBuiltInLazyBspLights()
+{
+    ScopedTempTestDir tmp("qray_test_lazy_bsp");
+    EditorAssetSource assets;
+    if (!PrepareMinimalLazyBspAssets(tmp.dir, assets))
+    {
+        return false;
+    }
+
+    const std::string entities =
+        "{\n\"classname\" \"worldspawn\"\n}\n"
+        "{\n\"classname\" \"misc_model\"\n\"model\" \"progs/test_box.mdl\"\n"
+        "\"origin\" \"0 0 0\"\n}\n"
+        "{\n\"classname\" \"info_player_start\"\n\"origin\" \"10 20 30\"\n\"angle\" \"90\"\n}\n"
+        "{\n\"classname\" \"light\"\n\"origin\" \"100 0 50\"\n\"light\" \"400\"\n}\n"
+        "{\n\"classname\" \"light_torch_small_walltorch\"\n\"origin\" \"0 100 10\"\n}\n"
+        "{\n\"classname\" \"light\"\n\"origin\" \"-40 0 20\"\n\"spawnflags\" \"2048\"\n}\n";
+    const std::vector<uint8_t> bspBytes = BuildMinimalTestBsp29WithEntity(entities);
+
+    EditorSceneLoadOptions opts;
+    opts.assets = &assets;
+    EditorScene scene;
+    std::string error;
+    const bool loadOk =
+        LoadEditorSceneBspMemory(bspBytes, "lazy.bsp", nullptr, scene, error, opts);
+    if (!CheckOp(loadOk, error, "LoadEditorSceneBspMemory failed") ||
+        !Check(scene.hasCamera && scene.lights.empty() && scene.bspLights.empty() &&
+                   !scene.bspLightsExtracted,
+               "default BSP29 load must skip default light generation while preserving spawn"))
+    {
+        return false;
+    }
+
+    return VerifyBuiltInSpAndMpExtraction(bspBytes, scene) &&
+           VerifyBuiltInBsp29FileAndOptIn(bspBytes, tmp.dir, assets);
+}
+
+bool VerifyLegacyAdapterLazyStripping()
+{
+    MockAdapterState &st = GetMockAdapterState();
+    st = MockAdapterState{};
+    st.legacyAlwaysPopulate = true;
+
+    EditorFormatAdapter adapter;
+    adapter.canLoadBspMemory = MockCanLoadBsp;
+    adapter.loadBspSceneMemory = MockLoadBspScene;
+    ScopedFormatAdapterGuard guard(adapter);
+
+    const std::vector<uint8_t> mockBytes = { 'M', 'O', 'C', 'K', 0, 1, 2, 3 };
+    EditorScene scene;
+    std::string error;
+    const bool loadOk = LoadEditorSceneBspMemory(mockBytes, "mock.bsp", nullptr, scene, error);
+    return CheckOp(loadOk, error, "legacy adapter load failed") &&
+           Check(scene.lights.empty() && scene.bspLights.size() == 1 && scene.bspLightsExtracted,
+                 "legacy adapter default load must strip scene.lights while keeping bspLights");
+}
+
+bool VerifyGatedAdapterFallbackExtract()
+{
+    const std::vector<uint8_t> mockBytes = { 'M', 'O', 'C', 'K', 0, 1, 2, 3 };
+    MockAdapterState &st = GetMockAdapterState();
+    st = MockAdapterState{};
+
+    EditorFormatAdapter gatedAdapter;
+    gatedAdapter.canLoadBspMemory = MockCanLoadBsp;
+    gatedAdapter.loadBspSceneMemory = MockLoadBspScene;
+    ScopedFormatAdapterGuard guard(gatedAdapter);
+
+    EditorScene scene;
+    std::string error;
+    const bool loadOk = LoadEditorSceneBspMemory(mockBytes, "mock.bsp", nullptr, scene, error);
+    if (!CheckOp(loadOk, error, "gated adapter load failed") ||
+        !Check(!st.lastParseBspLights && scene.lights.empty() && scene.bspLights.empty() &&
+                   !scene.bspLightsExtracted,
+               "gated adapter default load must leave lights empty"))
+    {
+        return false;
+    }
+
+    std::vector<EditorLight> extracted;
+    const bool extOk =
+        ExtractEditorSceneBspLightsMemory(mockBytes, "mock.bsp", scene, extracted, error);
+    return CheckOp(extOk, error, "fallback adapter extract failed") &&
+           Check(st.lastParseBspLights && extracted.size() == 1,
+                 "fallback adapter extraction must pass parseBspLights=true");
+}
+
+bool VerifyDedicatedAdapterExtract()
+{
+    const std::vector<uint8_t> mockBytes = { 'M', 'O', 'C', 'K', 0, 1, 2, 3 };
+    MockAdapterState &st = GetMockAdapterState();
+    st = MockAdapterState{};
+
+    EditorFormatAdapter adapter;
+    adapter.canLoadBspMemory = MockCanLoadBsp;
+    adapter.loadBspSceneMemory = MockLoadBspScene;
+    adapter.extractBspLightsMemory = MockExtractBspLights;
+    ScopedFormatAdapterGuard guard(adapter);
+
+    EditorScene scene;
+    std::string error;
+    const bool loadOk = LoadEditorSceneBspMemory(mockBytes, "mock.bsp", nullptr, scene, error);
+    if (!CheckOp(loadOk, error, "dedicated adapter load failed") ||
+        !Check(st.loadCalls == 1 && st.extractCalls == 0 && scene.lights.empty() &&
+                   !scene.bspLightsExtracted,
+               "default load must not invoke extractBspLightsMemory"))
+    {
+        return false;
+    }
+
+    std::vector<EditorLight> extracted;
+    const bool extOk =
+        ExtractEditorSceneBspLightsMemory(mockBytes, "mock.bsp", scene, extracted, error);
+    return CheckOp(extOk, error, "dedicated adapter extract failed") &&
+           Check(st.loadCalls == 1 && st.extractCalls == 1 && st.lastParseBspLights &&
+                     extracted.size() == 2,
+                 "dedicated extractBspLightsMemory must bypass full scene reload");
+}
+
+bool TestLazyBspLightExtraction()
+{
+    return VerifyBuiltInLazyBspLights() && VerifyLegacyAdapterLazyStripping() &&
+           VerifyGatedAdapterFallbackExtract() && VerifyDedicatedAdapterExtract();
+}
+
+EditorScene BuildTorchDtalTestScene()
+{
+    EditorScene scene;
+    EditorAliasInstance torch;
+    torch.modelName = "progs/flame2.mdl";
+    torch.textureName = "progs/flame2.mdl:frame0";
+    torch.origin[0] = 64.0f;
+    torch.origin[1] = 32.0f;
+    torch.origin[2] = 16.0f;
+    torch.modelSizeMeters = 0.5f;
+    torch.uniqueID = 100u;
+    torch.aliasInstanceId = 1u;
+    scene.aliasInstances.push_back(torch);
+
+    EditorSurface surf;
+    surf.textureName = "progs/flame2.mdl:frame0";
+    EditorSurfaceFace face;
+    face.normal[0] = 0.0f;
+    face.normal[1] = 0.0f;
+    face.normal[2] = 1.0f;
+    face.aliasInstanceId = 1u;
+    face.positions = { { 60.0f, 30.0f, 16.0f }, { 70.0f, 30.0f, 16.0f }, { 60.0f, 40.0f, 16.0f } };
+    face.texCoords = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 0.0f, 1.0f } };
+    surf.faces.push_back(std::move(face));
+    scene.surfaces.push_back(std::move(surf));
+    return scene;
+}
+
+bool TestAliasTorchDlightAndLevelLightsSwitch()
+{
+    const EditorScene scene = BuildTorchDtalTestScene();
+    EditorMaterialTable materials;
+    const int32_t matIdx = materials.Ensure("progs/flame2.mdl:frame0");
+    EditorMaterialParams &params = materials.At(size_t(matIdx));
+    EditorDtalMaterialLookup lookup;
+    EditorRenderSettings settings;
+    EditorDtalBuildResult out;
+
+    params.luma = false;
+    for (float tl : { 0.0f, 1.0f, 2.0f })
+    {
+        settings.truelight = tl;
+        BuildEditorSceneEmissiveLights(scene, materials, settings, lookup, out);
+        if (!Check(out.generatedLightBases.empty() && out.emissiveLights.empty(),
+                   "torch with is_light=false must emit neither DLIGHT nor DTAL"))
+        {
+            return false;
+        }
+    }
+
+    params.luma = true;
+    params.hasLightColor = false;
+    params.lightBrightness = 1.0f;
+
+    settings.truelight = 1.0f;
+    settings.levelLights = false;
+    BuildEditorSceneEmissiveLights(scene, materials, settings, lookup, out);
+    const bool okDlightDefault =
+        out.generatedLightBases.size() == 1 &&
+        Near(out.generatedLightBases[0].position[0], 64.0f, 1e-4f) && out.emissiveLights.empty();
+
+    settings.levelLights = true;
+    BuildEditorSceneEmissiveLights(scene, materials, settings, lookup, out);
+    const bool okLevelDtal = out.generatedLightBases.empty() && !out.emissiveLights.empty();
+
+    settings.truelight = 2.0f;
+    settings.levelLights = false;
+    BuildEditorSceneEmissiveLights(scene, materials, settings, lookup, out);
+    const bool okTruelight2NoDlight = out.generatedLightBases.empty() && out.emissiveLights.empty();
+
+    settings.levelLights = true;
+    BuildEditorSceneEmissiveLights(scene, materials, settings, lookup, out);
+    const bool okTruelight2Dtal = out.generatedLightBases.empty() && !out.emissiveLights.empty();
+
+    settings.truelight = 0.0f;
+    BuildEditorSceneEmissiveLights(scene, materials, settings, lookup, out);
+    const bool okLegacyDlight = out.generatedLightBases.size() == 1 && out.emissiveLights.empty();
+
+    return Check(okDlightDefault && okLevelDtal && okTruelight2NoDlight && okTruelight2Dtal &&
+                     okLegacyDlight,
+                 "torch DLIGHT vs rt_level_lights DTAL switching mismatch");
+}
+
+bool TestMapLightClassGroupEdit()
+{
+    EditorScene scene;
+    std::vector<EditorLight> lights(4);
+
+    lights[0].className = "light_flame_large_yellow";
+    lights[0].position[0] = 10.0f;
+    lights[0].style = 1;
+
+    lights[1].className = "Light_Flame_Large_Yellow";
+    lights[1].position[0] = 200.0f;
+    lights[1].style = 6;
+
+    lights[2].className = "light";
+    lights[2].position[0] = 400.0f;
+    lights[2].style = 2;
+
+    lights[3].className = "light_flame_large_yellow";
+    lights[3].emitterUniqueID = 42u;
+    lights[3].position[0] = 600.0f;
+
+    if (!Check(CountMapLightsInClass(lights, "light_flame_large_yellow") == 2u,
+               "CountMapLightsInClass should count only matching BSP map lights"))
+    {
+        return false;
+    }
+
+    const EditorLight before = lights[0];
+    lights[0].position[0] = 999.0f;
+    lights[0].enabled = false;
+    lights[0].hasOffset = true;
+    lights[0].offset[2] = 12.0f;
+    const float warmTint[3] = { 1.0f, 0.5f, 0.1f };
+    SetEditorLightTint(lights[0], warmTint);
+    lights[0].hasColor = true;
+    SetEditorLightIntensity(lights[0], 500.0f);
+
+    const size_t updated = PropagateMapLightClassEdit(scene, lights, 0u, before);
+    const bool okPeer = !lights[1].enabled && lights[1].hasOffset &&
+                        Near(lights[1].offset[2], 12.0f, 1e-4f) && lights[1].hasColor &&
+                        Near(lights[1].tint[1], 0.5f, 1e-3f) &&
+                        Near(lights[1].intensity, 500.0f, 1e-3f) &&
+                        Near(lights[1].position[0], 200.0f, 1e-4f) && lights[1].style == 6;
+    const bool okUnrelated = lights[2].enabled && Near(lights[2].intensity, 300.0f, 1e-3f) &&
+                             lights[3].enabled && Near(lights[3].intensity, 300.0f, 1e-3f);
+    return Check(updated == 1u && okPeer && okUnrelated,
+                 "PropagateMapLightClassEdit failed to update class peers while keeping per-light "
+                 "origins and untouched fields");
+}
+
+bool TestIsLightPreservesTextureAlbedo()
+{
+    EditorScene scene;
+    EditorTexture torch;
+    torch.name = "torch";
+    torch.width = 4;
+    torch.height = 4;
+    torch.rgba.resize(16u * 4u);
+    for (size_t i = 0; i < 16u; ++i)
+    {
+        torch.rgba[i * 4u + 0u] = 255u;
+        torch.rgba[i * 4u + 1u] = 140u;
+        torch.rgba[i * 4u + 2u] = 20u;
+        torch.rgba[i * 4u + 3u] = 255u;
+    }
+    scene.textures.push_back(std::move(torch));
+
+    EditorTexture norm;
+    norm.name = "torch_norm";
+    norm.width = 4;
+    norm.height = 4;
+    norm.rgba.resize(16u * 4u);
+    for (size_t i = 0; i < 16u; ++i)
+    {
+        norm.rgba[i * 4u + 0u] = 128u;
+        norm.rgba[i * 4u + 1u] = 128u;
+        norm.rgba[i * 4u + 2u] = 255u;
+        norm.rgba[i * 4u + 3u] = 255u;
+    }
+    scene.textures.push_back(std::move(norm));
+
+    const auto resolve = [](const std::string &n) -> int32_t {
+        if (n == "torch")
+        {
+            return 0;
+        }
+        return (n == "torch_norm") ? 1 : -1;
+    };
+
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    const std::vector<QrMaterial> pool = { 10, 11 };
+
+    EditorMaterialParams params;
+    params.luma = true;
+    params.emissiveEnabled = false;
+    params.hasLightColor = true;
+    params.lightColor[0] = 1.0f;
+    params.lightColor[1] = 1.0f;
+    params.lightColor[2] = 1.0f;
+
+    EditorMaterialBakes bakes;
+    bakes.BeginPass();
+    const QrMaterial bareMat = bakes.Get(dummyInstance, "torch", params, scene, pool, resolve);
+    if (!Check(bareMat == QR_NO_MATERIAL,
+               "is_light without emissive mask should not trigger white-overwrite bake"))
+    {
+        bakes.Destroy(dummyInstance);
+        return false;
+    }
+
+    params.normalTexture = "torch_norm";
+    g_lastBakedAlbedo.clear();
+    g_lastBakedRme.clear();
+    const QrMaterial normMat = bakes.Get(dummyInstance, "torch", params, scene, pool, resolve);
+    const bool okAlbedo = g_lastBakedAlbedo.size() >= 4u && g_lastBakedAlbedo[0] == 255u &&
+                          g_lastBakedAlbedo[1] == 140u && g_lastBakedAlbedo[2] == 20u;
+    const bool okRme = g_lastBakedRme.size() >= 4u && g_lastBakedRme[2] == 0u;
+    bakes.Destroy(dummyInstance);
+    return Check(normMat != QR_NO_MATERIAL && okAlbedo && okRme,
+                 "is_light with baked normal map must preserve original albedo and zero unmasked "
+                 "emission");
+}
+
+bool VerifyKelvinCurveEndpoints()
+{
+    float rgb[3] = {};
+    EditorKelvinToRgb(6500.0f, rgb);
+    const bool ok6500 =
+        Near(rgb[0], 1.0f, 1e-4f) && Near(rgb[1], 1.0f, 1e-4f) && Near(rgb[2], 1.0f, 1e-4f);
+
+    EditorKelvinToRgb(1000.0f, rgb);
+    const bool ok1000 = Near(rgb[0], 1.0f, 1e-4f) && rgb[1] < 0.35f && Near(rgb[2], 0.0f, 1e-4f);
+
+    EditorKelvinToRgb(2000.0f, rgb);
+    const bool ok2000 = Near(rgb[0], 1.0f, 1e-4f) && rgb[1] > 0.45f && rgb[2] < 0.15f;
+
+    EditorKelvinToRgb(12000.0f, rgb);
+    const bool ok12000 = Near(rgb[2], 1.0f, 1e-4f) && rgb[0] < 0.80f && rgb[1] < 0.88f;
+
+    return Check(ok6500 && ok1000 && ok2000 && ok12000,
+                 "Kelvin curve endpoints (1000/2000/6500/12000 K) mismatch");
+}
+
+bool VerifyKelvinColorMath()
+{
+    if (!VerifyKelvinCurveEndpoints())
+    {
+        return false;
+    }
+
+    float rgb[3] = {};
+    for (int k = 1000; k <= 12000; k += 500)
+    {
+        EditorKelvinToRgb(float(k), rgb);
+        if (!Check(Near(EditorRgbToKelvin(rgb), float(k), 1.0f),
+                   "Kelvin <-> RGB round-trip exceeded 1 K tolerance"))
+        {
+            return false;
+        }
+    }
+
+    const float white[3] = { 1.0f, 1.0f, 1.0f };
+    const float warm[3] = { 1.0f, 0.55f, 0.10f };
+    const float green[3] = { 0.0f, 1.0f, 0.0f };
+    const float red[3] = { 1.0f, 0.0f, 0.0f };
+    const float magenta[3] = { 1.0f, 0.0f, 1.0f };
+    const float gray[3] = { 0.5f, 0.5f, 0.5f };
+    return Check(EditorIsNearKelvinColor(white) && EditorIsNearKelvinColor(warm) &&
+                     !EditorIsNearKelvinColor(green) && !EditorIsNearKelvinColor(red) &&
+                     !EditorIsNearKelvinColor(magenta) && !EditorIsNearKelvinColor(gray),
+                 "EditorIsNearKelvinColor classification mismatch");
+}
+
+struct LightColorWidgetFrameOut
+{
+    bool edited = false;
+    ImVec2 slResetMin{};
+    ImVec2 slResetMax{};
+    ImVec2 lcResetMin{};
+    ImVec2 lcResetMax{};
+    ImVec2 toggleCenter{};
+    float contentMaxX = 0.0f;
+};
+
+LightColorWidgetFrameOut RenderLightColorWidgetFrame(float displayW, float displayH, float rgb[3],
+                                                     EditorLightColorMode *mode, bool mixed)
+{
+    LightColorWidgetFrameOut out{};
+    ImGui::NewFrame();
+    EditorGuiBeginPanel("MATERIAL EDITOR", displayW, displayH);
+    EditorGuiBeginScroll("##LightColorTestScroll");
+    out.contentMaxX = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+
+    bool slReset = false;
+    float slVal = 1.0f;
+    EditorGuiSliderFloat("light_brightness", &slVal, 0.0f, 32.0f,
+                         { true, true, nullptr, "%.2f", &slReset });
+    out.slResetMin = ImGui::GetItemRectMin();
+    out.slResetMax = ImGui::GetItemRectMax();
+
+    bool lcReset = false;
+    out.edited = EditorGuiLightColor("light_color", rgb, mode,
+                                     { true, true, "Tint", nullptr, &lcReset, nullptr, nullptr,
+                                       false, mixed });
+    out.lcResetMin = ImGui::GetItemRectMin();
+    out.lcResetMax = ImGui::GetItemRectMax();
+
+    const float toggleW = EditorGuiFitButtonWidth("RGB", 40.0f);
+    const float spacingX = ImGui::GetStyle().ItemSpacing.x;
+    out.toggleCenter = ImVec2(out.lcResetMin.x - spacingX - 0.5f * toggleW,
+                              0.5f * (out.lcResetMin.y + out.lcResetMax.y));
+
+    EditorGuiEndScroll();
+    EditorGuiEndPanel();
+    ImGui::Render();
+    return out;
+}
+
+bool VerifyLightColorWidgetAtDisplay(ImGuiIO &io, float displayW, float displayH)
+{
+    io.DisplaySize = ImVec2(displayW, displayH);
+    EditorGuiApplyStyle(displayW, displayH);
+
+    float rgb[3] = { 1.0f, 1.0f, 1.0f };
+    EditorLightColorMode mode = EditorLightColorMode::Kelvin;
+    const LightColorWidgetFrameOut kFrame =
+        RenderLightColorWidgetFrame(displayW, displayH, rgb, &mode, false);
+    if (!Check(Near(kFrame.lcResetMin.x, kFrame.slResetMin.x, 1.0f) &&
+                   kFrame.lcResetMax.x <= kFrame.contentMaxX + 1.0f,
+               "Kelvin light_color row reset alignment or width overflow failed"))
+    {
+        return false;
+    }
+
+    io.AddMousePosEvent(kFrame.toggleCenter.x, kFrame.toggleCenter.y);
+    RenderLightColorWidgetFrame(displayW, displayH, rgb, &mode, false);
+    io.AddMouseButtonEvent(0, true);
+    RenderLightColorWidgetFrame(displayW, displayH, rgb, &mode, false);
+    io.AddMouseButtonEvent(0, false);
+    const LightColorWidgetFrameOut switchedToRgb =
+        RenderLightColorWidgetFrame(displayW, displayH, rgb, &mode, false);
+    if (!Check(!switchedToRgb.edited && mode == EditorLightColorMode::Rgb &&
+                   Near(switchedToRgb.lcResetMin.x, switchedToRgb.slResetMin.x, 1.0f) &&
+                   switchedToRgb.lcResetMax.x <= switchedToRgb.contentMaxX + 1.0f,
+               "Mode toggle did not switch cleanly to RGB"))
+    {
+        return false;
+    }
+
+    io.AddMousePosEvent(switchedToRgb.toggleCenter.x, switchedToRgb.toggleCenter.y);
+    RenderLightColorWidgetFrame(displayW, displayH, rgb, &mode, false);
+    io.AddMouseButtonEvent(0, true);
+    RenderLightColorWidgetFrame(displayW, displayH, rgb, &mode, false);
+    io.AddMouseButtonEvent(0, false);
+    const LightColorWidgetFrameOut switchedBack =
+        RenderLightColorWidgetFrame(displayW, displayH, rgb, &mode, false);
+    if (!Check(!switchedBack.edited && mode == EditorLightColorMode::Kelvin,
+               "Mode toggle did not switch cleanly back to Kelvin"))
+    {
+        return false;
+    }
+
+    const LightColorWidgetFrameOut mixedFrame =
+        RenderLightColorWidgetFrame(displayW, displayH, rgb, &mode, true);
+    return Check(!mixedFrame.edited && Near(mixedFrame.lcResetMin.x, mixedFrame.slResetMin.x, 1.0f),
+                 "Mixed Kelvin light_color row alignment check failed");
+}
+
+bool TestKelvinColorConversionAndWidget()
+{
+    if (!VerifyKelvinColorMath())
+    {
+        return false;
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGuiTestContextGuard ctxGuard(ImGui::CreateContext());
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DeltaTime = 1.0f / 60.0f;
+
+    unsigned char *pixels = nullptr;
+    int texW = 0;
+    int texH = 0;
+    io.Fonts->AddFontDefault();
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+    io.Fonts->SetTexID(ImTextureID(uintptr_t(1)));
+
+    return VerifyLightColorWidgetAtDisplay(io, 1920.0f, 1080.0f) &&
+           VerifyLightColorWidgetAtDisplay(io, 3840.0f, 2160.0f);
+}
+
+constexpr uint64_t kTorch1Uid = 0x2000000000000001ull;
+constexpr uint64_t kTorch2Uid = 0x2000000000000002ull;
+
+void AppendForceRasterTriangle(EditorSurface &surf, uint32_t aliasId, float baseX)
+{
+    const float coords[3][3] = {
+        { baseX, 0.0f, 0.0f },
+        { baseX + 8.0f, 0.0f, 0.0f },
+        { baseX, 0.0f, 20.0f },
+    };
+    EditorSurfaceFace face;
+    face.normal[1] = 1.0f;
+    face.cluster = 1u;
+    face.aliasInstanceId = aliasId;
+    face.firstIndex = uint32_t(surf.indices.size());
+    face.indexCount = 3u;
+    for (int i = 0; i < 3; i++)
+    {
+        face.positions.push_back({ coords[i][0], coords[i][1], coords[i][2] });
+        face.texCoords.push_back({ i == 1 ? 1.0f : 0.0f, i == 2 ? 1.0f : 0.0f });
+        QrVertex v = {};
+        std::copy_n(coords[i], 3, v.position);
+        v.normal[1] = 1.0f;
+        v.texCoord[0] = i == 1 ? 1.0f : 0.0f;
+        v.texCoord[1] = i == 2 ? 1.0f : 0.0f;
+        v.packedColor = 0xFFFFFFFFu;
+        v.cluster = 1u;
+        surf.indices.push_back(uint32_t(surf.vertices.size()));
+        surf.vertices.push_back(v);
+    }
+    surf.faces.push_back(std::move(face));
+}
+
+void BuildForceRasterTestRuntime(EditorSceneRuntime &runtime, bool torchIsLight)
+{
+    runtime.settings = EditorRenderSettings{};
+    runtime.settings.truelight = 1.0f;
+
+    EditorTexture wallTex;
+    wallTex.name = "textures/wall";
+    wallTex.width = 2;
+    wallTex.height = 2;
+    wallTex.rgba.assign(16u, 180u);
+    runtime.scene.textures.push_back(std::move(wallTex));
+
+    EditorTexture flameTex;
+    flameTex.name = "progs/flame2.mdl:frame0";
+    flameTex.width = 2;
+    flameTex.height = 2;
+    flameTex.rgba.assign(16u, 255u);
+    flameTex.fullbright.assign(4u, 255u);
+    runtime.scene.textures.push_back(std::move(flameTex));
+
+    EditorSurface wallSurf;
+    wallSurf.textureName = "textures/wall";
+    wallSurf.texture = 0;
+    wallSurf.hasAuthoredNormals = true;
+    AppendForceRasterTriangle(wallSurf, 0u, 0.0f);
+    runtime.scene.surfaces.push_back(std::move(wallSurf));
+
+    EditorAliasInstance inst1;
+    inst1.modelName = "progs/flame2.mdl";
+    inst1.textureName = "progs/flame2.mdl:frame0";
+    inst1.origin[0] = 100.0f;
+    inst1.uniqueID = kTorch1Uid;
+    inst1.aliasInstanceId = 1u;
+    inst1.hasBounds = true;
+    std::copy_n(std::array<float, 3>{ 92.0f, -8.0f, -4.0f }.data(), 3, inst1.boundsMin);
+    std::copy_n(std::array<float, 3>{ 108.0f, 8.0f, 36.0f }.data(), 3, inst1.boundsMax);
+    runtime.scene.aliasInstances.push_back(std::move(inst1));
+
+    EditorAliasInstance inst2;
+    inst2.modelName = "progs/flame2.mdl";
+    inst2.textureName = "progs/flame2.mdl:frame0";
+    inst2.origin[0] = 200.0f;
+    inst2.uniqueID = kTorch2Uid;
+    inst2.aliasInstanceId = 2u;
+    inst2.hasBounds = true;
+    std::copy_n(std::array<float, 3>{ 192.0f, -8.0f, -4.0f }.data(), 3, inst2.boundsMin);
+    std::copy_n(std::array<float, 3>{ 208.0f, 8.0f, 36.0f }.data(), 3, inst2.boundsMax);
+    runtime.scene.aliasInstances.push_back(std::move(inst2));
+
+    EditorSurface torchSurf;
+    torchSurf.textureName = "progs/flame2.mdl:frame0";
+    torchSurf.texture = 1;
+    torchSurf.hasAuthoredNormals = true;
+    AppendForceRasterTriangle(torchSurf, 1u, 100.0f);
+    AppendForceRasterTriangle(torchSurf, 2u, 200.0f);
+    runtime.scene.surfaces.push_back(std::move(torchSurf));
+
+    const int32_t wallMat = runtime.materials.Ensure("textures/wall");
+    const int32_t torchMat = runtime.materials.Ensure("progs/flame2.mdl:frame0");
+    (void)wallMat;
+    if (torchMat >= 0)
+    {
+        runtime.materials.At(size_t(torchMat)).luma = torchIsLight;
+        runtime.materials.At(size_t(torchMat)).lightBrightness = 1.0f;
+    }
+}
+
+bool VerifyForceRasterDefault(const EditorAssetSource &assets, const EditorCameraBasis &cam,
+                              QrInstance dummyInstance, QrMaterial fallbackMat)
+{
+    EditorSceneRuntime rt;
+    BuildForceRasterTestRuntime(rt, true);
+    rt.CreateTextureMaterials(dummyInstance, assets);
+    ResetRuntimeUploadLog(true);
+    if (!Check(rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat),
+               "default static upload failed"))
+    {
+        return false;
+    }
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+
+    if (!Check(g_recordedTracedUploads.size() == 2u, "default should trace 2 surfaces") ||
+        !Check(g_recordedRasterUploads.empty(), "default should emit 0 raster uploads") ||
+        !Check(!rt.HasForceRasterizedSurfaces(), "default should have no raster batches") ||
+        !Check(!rt.HasForceRasterizedSetChanged(), "default set should be clean"))
+    {
+        rt.DestroyGpuResources(dummyInstance);
+        return false;
+    }
+    const bool lightsOk = rt.scene.lights.size() == 2u && rt.scene.lights[0].enabled &&
+                          rt.scene.lights[1].enabled;
+    rt.DestroyGpuResources(dummyInstance);
+    return Check(lightsOk, "default torch dlights should remain active");
+}
+
+bool CheckGroupRasterDrawIntegrity(const RecordedRasterUpload &draw)
+{
+    const uint32_t expectedState =
+        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
+    const bool matAlive =
+        draw.material != QR_NO_MATERIAL &&
+        std::find(g_destroyedTestMaterials.begin(), g_destroyedTestMaterials.end(),
+                  draw.material) == g_destroyedTestMaterials.end();
+    if (!Check(draw.renderType == QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT, "renderType") ||
+        !Check(draw.vertices.size() == 6u, "raster vertex count") ||
+        !Check(draw.indices.size() == 6u, "raster index count") ||
+        !Check(draw.pipelineState == expectedState, "pipeline state") ||
+        !Check(std::abs(draw.vertices[0].position[0] - (100.0f / kEditorUnitsPerMeter)) < 1e-4f,
+               "meter scaling"))
+    {
+        return false;
+    }
+    return Check(matAlive, "material lifetime");
+}
+
+bool VerifyForceRasterEmitterGroup(const EditorAssetSource &assets, const EditorCameraBasis &cam,
+                                   QrInstance dummyInstance, QrMaterial fallbackMat)
+{
+    EditorSceneRuntime rt;
+    BuildForceRasterTestRuntime(rt, true);
+    rt.CreateTextureMaterials(dummyInstance, assets);
+    EditorEmitterLightOverride groupOv;
+    groupOv.name = "progs/flame2.mdl:frame0";
+    groupOv.forceRasterize = true;
+    rt.emitterLightOverrides.push_back(groupOv);
+
+    ResetRuntimeUploadLog(true);
+    if (!Check(rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat),
+               "group force_rasterize static upload failed"))
+    {
+        return false;
+    }
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+
+    bool ok = Check(g_recordedTracedUploads.size() == 1u, "group should trace only wall") &&
+              Check(g_recordedTracedUploads[0].uniqueID == 1u, "group traced uniqueID") &&
+              Check(g_recordedRasterUploads.size() == 1u, "group should emit 1 raster draw") &&
+              CheckGroupRasterDrawIntegrity(g_recordedRasterUploads[0]) &&
+              Check(rt.HasForceRasterizedSurfaces(), "group should hold raster batches") &&
+              Check(!rt.HasForceRasterizedSetChanged(), "group set should be clean") &&
+              Check(rt.scene.lights.size() == 2u, "group light count") &&
+              Check(rt.scene.lights[0].forceRasterize, "light 0 force_rasterize") &&
+              Check(rt.scene.lights[1].forceRasterize, "light 1 force_rasterize");
+    rt.DestroyGpuResources(dummyInstance);
+    return ok;
+}
+
+bool VerifyForceRasterSingleInstance(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                                     const EditorCameraBasis &cam, QrInstance dummyInstance,
+                                     QrMaterial fallbackMat)
+{
+    BuildForceRasterTestRuntime(rt, true);
+    rt.CreateTextureMaterials(dummyInstance, assets);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+
+    EditorEmitterLightOverride instOv;
+    instOv.name = "progs/flame2.mdl:frame0#" + std::to_string(kTorch1Uid);
+    instOv.forceRasterize = true;
+    instOv.groupEdit = false;
+    rt.emitterLightOverrides.push_back(instOv);
+    rt.ReapplyGeneratedLights();
+    if (!Check(rt.HasForceRasterizedSetChanged(),
+               "single-instance emitter force_rasterize should mark set dirty"))
+    {
+        return false;
+    }
+
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+
+    if (!Check(g_recordedTracedUploads.size() == 2u, "single-instance traced upload count") ||
+        !Check(g_recordedTracedUploads[0].indices.size() == 3u, "wall index count") ||
+        !Check(g_recordedTracedUploads[1].indices.size() == 3u, "torch #2 index count"))
+    {
+        return false;
+    }
+    const float torch2X = g_recordedTracedUploads[1].vertices[0].position[0];
+    const float torch1X = g_recordedRasterUploads.empty()
+                              ? 0.0f
+                              : g_recordedRasterUploads[0].vertices[0].position[0];
+    return Check(std::abs(torch2X - (200.0f / kEditorUnitsPerMeter)) < 1e-4f, "torch #2 traced X") &&
+           Check(g_recordedRasterUploads.size() == 1u, "single raster upload count") &&
+           Check(g_recordedRasterUploads[0].vertices.size() == 3u, "single raster vert count") &&
+           Check(std::abs(torch1X - (100.0f / kEditorUnitsPerMeter)) < 1e-4f, "torch #1 raster X") &&
+           Check(!rt.HasForceRasterizedSetChanged(), "single-instance set clean after upload");
+}
+
+bool VerifyForceRasterMapLight(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                               const EditorCameraBasis &cam, QrInstance dummyInstance,
+                               QrMaterial fallbackMat)
+{
+    rt.emitterLightOverrides.clear();
+    const int32_t torchMat = rt.materials.IndexOf("progs/flame2.mdl:frame0");
+    rt.materials.At(size_t(torchMat)).luma = false;
+    EditorLight mapTorch;
+    mapTorch.className = "light_torch_small_walltorch";
+    mapTorch.position[0] = 100.0f;
+    mapTorch.position[2] = 30.0f;
+    mapTorch.radius = 120.0f;
+    mapTorch.cluster = 1u;
+    mapTorch.forceRasterize = false;
+    rt.scene.lights = { mapTorch };
+    rt.scene.bspLights = { mapTorch };
+
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+    if (!Check(g_recordedTracedUploads.size() == 2u, "map off traced count") ||
+        !Check(g_recordedRasterUploads.empty(), "map off raster empty") ||
+        !Check(!rt.HasForceRasterizedSurfaces(), "map off no raster batches"))
+    {
+        return false;
+    }
+
+    rt.scene.lights[0].forceRasterize = true;
+    rt.scene.bspLights[0].forceRasterize = true;
+    if (!Check(rt.HasForceRasterizedSetChanged(),
+               "map light force_rasterize toggle should mark set dirty"))
+    {
+        return false;
+    }
+
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+    if (!Check(g_recordedTracedUploads.size() == 2u, "map on traced count") ||
+        !Check(g_recordedRasterUploads.size() == 1u, "map on raster count"))
+    {
+        return false;
+    }
+    const float tracedX = g_recordedTracedUploads[1].vertices[0].position[0];
+    const float rasterX = g_recordedRasterUploads[0].vertices[0].position[0];
+    return Check(g_recordedTracedUploads[1].indices.size() == 3u, "map on torch #2 traced") &&
+           Check(std::abs(tracedX - (200.0f / kEditorUnitsPerMeter)) < 1e-4f, "map traced X") &&
+           Check(g_recordedRasterUploads[0].indices.size() == 3u, "map on torch #1 raster") &&
+           Check(std::abs(rasterX - (100.0f / kEditorUnitsPerMeter)) < 1e-4f, "map raster X");
+}
+
+bool VerifyForceRasterMaterialAndDestroy(EditorSceneRuntime &rt, const EditorAssetSource &assets,
+                                         const EditorCameraBasis &cam, QrInstance dummyInstance,
+                                         QrMaterial fallbackMat)
+{
+    rt.scene.lights.clear();
+    rt.scene.bspLights.clear();
+    const int32_t wallMat = rt.materials.IndexOf("textures/wall");
+    const int32_t torchMat = rt.materials.IndexOf("progs/flame2.mdl:frame0");
+    rt.materials.At(size_t(wallMat)).forceRasterize = true;
+    rt.materials.At(size_t(torchMat)).forceRasterize = true;
+    if (!Check(rt.HasForceRasterizedSetChanged(),
+               "material force_rasterize should mark alias instances dirty"))
+    {
+        return false;
+    }
+
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    rt.UploadWorldOverlays(dummyInstance, assets, cam, 0.0f);
+    if (!Check(g_recordedTracedUploads.size() == 1u, "wall still traced") ||
+        !Check(g_recordedTracedUploads[0].uniqueID == 1u, "wall uniqueID") ||
+        !Check(g_recordedTracedUploads[0].indices.size() == 3u, "wall index count") ||
+        !Check(g_recordedRasterUploads.size() == 1u, "all torches rasterized") ||
+        !Check(g_recordedRasterUploads[0].indices.size() == 6u, "all torch indices"))
+    {
+        return false;
+    }
+
+    rt.DestroyGpuResources(dummyInstance);
+    return Check(!rt.HasForceRasterizedSurfaces(), "clear raster surfaces on destroy") &&
+           Check(!rt.HasForceRasterizedSetChanged(), "clear raster set on destroy");
+}
+
+bool TestForceRasterizeAliasModels()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    EditorAssetSource assets;
+    EditorCameraBasis cam;
+    QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    QrMaterial fallbackMat = 999u;
+
+    if (!VerifyForceRasterDefault(assets, cam, dummyInstance, fallbackMat) ||
+        !VerifyForceRasterEmitterGroup(assets, cam, dummyInstance, fallbackMat))
+    {
+        return false;
+    }
+
+    EditorSceneRuntime rt;
+    const bool ok = VerifyForceRasterSingleInstance(rt, assets, cam, dummyInstance, fallbackMat) &&
+                    VerifyForceRasterMapLight(rt, assets, cam, dummyInstance, fallbackMat) &&
+                    VerifyForceRasterMaterialAndDestroy(rt, assets, cam, dummyInstance,
+                                                        fallbackMat);
+    rt.DestroyGpuResources(dummyInstance);
+    return ok;
+}
+
+bool VerifyLightModelListAndDefaults()
+{
+    const std::vector<std::string> quakeDefaults = DefaultEditorLightModels();
+    if (!Check(std::find(quakeDefaults.begin(), quakeDefaults.end(), "flame.mdl") !=
+                   quakeDefaults.end(),
+               "Quake 1 default light models should include flame.mdl") ||
+        !Check(std::find(quakeDefaults.begin(), quakeDefaults.end(), "flame2.mdl") !=
+                   quakeDefaults.end(),
+               "Quake 1 default light models should include flame2.mdl"))
+    {
+        return false;
+    }
+
+    const std::vector<std::string> parsed = ParseEditorLightModelList(
+        "progs/flame.mdl:frame0, Flame2.MDL; models/flame2.mdl\nlantern.mdl");
+    if (!Check(parsed.size() == 3u, "parsed size") ||
+        !Check(parsed[0] == "flame.mdl", "parsed[0]") ||
+        !Check(parsed[1] == "flame2.mdl", "parsed[1]") ||
+        !Check(parsed[2] == "lantern.mdl", "parsed[2]") ||
+        !Check(FormatEditorLightModelList(parsed) == "flame.mdl flame2.mdl lantern.mdl",
+               "FormatEditorLightModelList mismatch"))
+    {
+        return false;
+    }
+
+    EditorFormatAdapter customAdapter;
+    customAdapter.defaultLightModels = { "models/torch_custom.md3", "braziers.iqm" };
+    ScopedFormatAdapterGuard adapterGuard(customAdapter);
+    const std::vector<std::string> adapterModels = DefaultEditorLightModels();
+    return Check(adapterModels.size() == 2u, "adapter size") &&
+           Check(adapterModels[0] == "models/torch_custom.md3", "adapter[0]") &&
+           Check(adapterModels[1] == "braziers.iqm", "adapter[1]");
+}
+
+EditorAliasInstance MakeTestAlias(const char *className, const char *modelName,
+                                  const char *textureName, float x, uint64_t uid, uint32_t aliasId)
+{
+    EditorAliasInstance inst;
+    inst.className = className;
+    inst.modelName = modelName;
+    inst.textureName = textureName;
+    inst.origin[0] = x;
+    inst.origin[1] = 200.0f;
+    inst.origin[2] = 64.0f;
+    inst.uniqueID = uid;
+    inst.aliasInstanceId = aliasId;
+    return inst;
+}
+
+EditorLight MakeTestTorchBspLight(const char *className, float x, float intensity)
+{
+    EditorLight light;
+    light.className = className;
+    light.position[0] = x;
+    light.position[1] = 200.0f;
+    light.position[2] = 64.0f + 0.75f * kEditorUnitsPerMeter;
+    light.intensity = intensity;
+    return light;
+}
+
+void SetupProtectedSceneFixture(EditorScene &scene, std::vector<EditorLight> &bspLights)
+{
+    const EditorAliasInstance torch1 =
+        MakeTestAlias("light_torch_small_walltorch", "progs/flame.mdl", "progs/flame.mdl:frame0",
+                      100.0f, 0x2000000000000001ull, 1u);
+    const EditorAliasInstance torch2 =
+        MakeTestAlias("light_flame_large_yellow", "progs/flame2.mdl", "progs/flame2.mdl:frame0",
+                      400.0f, 0x2000000000000002ull, 2u);
+    const EditorAliasInstance monster =
+        MakeTestAlias("monster_army", "progs/soldier.mdl", "progs/soldier.mdl:frame0", 700.0f,
+                      0x2000000000000003ull, 3u);
+    const EditorAliasInstance torch3 =
+        MakeTestAlias("light_torch_small_walltorch", "progs/flame.mdl", "progs/flame.mdl:frame0",
+                      550.0f, 0x2000000000000004ull, 4u);
+    scene.aliasInstances = { torch1, torch2, monster, torch3 };
+
+    const EditorLight t1Light = MakeTestTorchBspLight("light_torch_small_walltorch", 100.0f, 225.0f);
+    const EditorLight t2Light = MakeTestTorchBspLight("light_flame_large_yellow", 400.0f, 350.0f);
+    const EditorLight t3Light = MakeTestTorchBspLight("light_torch_small_walltorch", 550.0f, 410.0f);
+    EditorLight roomLight;
+    roomLight.className = "light";
+    roomLight.position[0] = -200.0f;
+    roomLight.position[1] = -200.0f;
+    roomLight.position[2] = 128.0f;
+    roomLight.intensity = 300.0f;
+    bspLights = { t1Light, t2Light, roomLight, t3Light };
+
+    EditorLight emitterTorch2;
+    emitterTorch2.emitterUniqueID = torch2.uniqueID;
+    emitterTorch2.className = torch2.textureName;
+    std::copy_n(torch2.origin, 3, emitterTorch2.position);
+    emitterTorch2.enabled = false;
+    scene.lights = { t1Light, roomLight, emitterTorch2 };
+}
+
+bool VerifyProtectedDeleteMixed(EditorScene &scene, const std::vector<std::string> &models)
+{
+    if (!Check(EditorAliasMatchesLightModelList(scene.aliasInstances[0], models), "torch1 match") ||
+        !Check(EditorAliasMatchesLightModelList(scene.aliasInstances[1], models), "torch2 match") ||
+        !Check(!EditorAliasMatchesLightModelList(scene.aliasInstances[2], models), "monster match"))
+    {
+        return false;
+    }
+    if (!Check(IsProtectedModelLight(scene, scene.lights[0], models), "protect torch1") ||
+        !Check(!IsProtectedModelLight(scene, scene.lights[1], models), "do not protect room light") ||
+        !Check(IsProtectedModelLight(scene, scene.lights[2], models), "protect emitter"))
+    {
+        return false;
+    }
+
+    for (int idx = 1; idx >= 0; idx--)
+    {
+        if (IsProtectedModelLight(scene, scene.lights[size_t(idx)], models))
+        {
+            scene.lights[size_t(idx)].enabled = false;
+        }
+        else
+        {
+            scene.lights.erase(scene.lights.begin() + idx);
+        }
+    }
+    return Check(scene.lights.size() == 2u, "room light should be erased") &&
+           Check(!scene.lights[0].enabled, "torch1 should be disabled") &&
+           Check(scene.lights[0].className == "light_torch_small_walltorch", "torch1 preserved");
+}
+
+bool VerifyRestoreModelLightsNoDuplicates(EditorScene &scene,
+                                         const std::vector<EditorLight> &bspLights)
+{
+    const std::vector<const EditorAliasInstance *> targets = {
+        &scene.aliasInstances[0],
+        &scene.aliasInstances[1],
+        &scene.aliasInstances[3],
+    };
+    const ModelLightRestoreResult res1 = RestoreLightsForAliasInstances(scene, bspLights, targets);
+    if (!Check(res1.added == 1u, "added torch3") ||
+        !Check(res1.reenabledMap == 1u, "reenabled torch1") ||
+        !Check(res1.emitterUniqueIDsToEnable.size() == 1u, "emitter enable list size") ||
+        !Check(res1.emitterUniqueIDsToEnable[0] == scene.aliasInstances[1].uniqueID, "emitter uid") ||
+        !Check(scene.lights.size() == 3u, "total lights after restore") ||
+        !Check(scene.lights[0].enabled, "torch1 enabled") ||
+        !Check(scene.lights[1].emitterUniqueID == 0u, "torch3 before emitters") ||
+        !Check(std::fabs(scene.lights[1].intensity - 410.0f) < 1e-3f, "torch3 intensity") ||
+        !Check(scene.lights[2].emitterUniqueID == scene.aliasInstances[1].uniqueID, "emitter last"))
+    {
+        return false;
+    }
+
+    scene.lights[2].enabled = true;
+    const ModelLightRestoreResult res2 = RestoreLightsForAliasInstances(scene, bspLights, targets);
+    return Check(res2.added == 0u, "no repeat add") &&
+           Check(res2.reenabledMap == 0u, "no repeat reenable") &&
+           Check(res2.emitterUniqueIDsToEnable.empty(), "no repeat emitter enable") &&
+           Check(scene.lights.size() == 3u, "no duplicates added");
+}
+
+bool VerifySingleModelFallbackRestore(EditorScene &scene, const std::vector<EditorLight> &bspLights)
+{
+    EditorAliasInstance orphanTorch = MakeTestAlias(
+        "light_torch_small_walltorch", "progs/flame.mdl", "progs/flame.mdl:frame0", 900.0f,
+        0x2000000000000005ull, 5u);
+    orphanTorch.origin[1] = -50.0f;
+    orphanTorch.origin[2] = 40.0f;
+    scene.aliasInstances.push_back(orphanTorch);
+
+    const ModelLightRestoreResult res =
+        RestoreLightsForAliasInstances(scene, bspLights, { &scene.aliasInstances.back() });
+    const float expectedZ = 40.0f + 0.75f * kEditorUnitsPerMeter;
+    return Check(res.added == 1u, "fallback added 1") &&
+           Check(scene.lights.size() == 4u, "fallback size 4") &&
+           Check(scene.lights[2].emitterUniqueID == 0u, "fallback map light slot") &&
+           Check(scene.lights[2].className == "light_torch_small_walltorch", "fallback className") &&
+           Check(std::fabs(scene.lights[2].position[0] - 900.0f) < 1e-3f, "fallback X") &&
+           Check(std::fabs(scene.lights[2].position[2] - expectedZ) < 1e-3f, "fallback Z");
+}
+
+bool VerifyProtectedDeleteAndRestore()
+{
+    EditorScene scene;
+    std::vector<EditorLight> bspLights;
+    SetupProtectedSceneFixture(scene, bspLights);
+    const std::vector<std::string> models = DefaultEditorLightModels();
+    return VerifyProtectedDeleteMixed(scene, models) &&
+           VerifyRestoreModelLightsNoDuplicates(scene, bspLights) &&
+           VerifySingleModelFallbackRestore(scene, bspLights);
+}
+
+bool TestProtectedModelLightsAndRegeneration()
+{
+    return VerifyLightModelListAndDefaults() && VerifyProtectedDeleteAndRestore();
+}
+
 } // namespace
 
 int main()
@@ -4782,6 +6418,7 @@ int main()
         TestParallaxHeightBakeUploadAndYamlRoundTrip,
         TestBakeInvalidateTexturePreservesUnrelatedMapBakes,
         TestMaterialYamlClearAndDefaultResetRoundTrip,
+        TestHeatHazeYamlRoundTrip,
         TestLightClipboardCopy,
         TestLightClipboardPaste,
         TestAiLocalConfigAndUpscaleFit,
@@ -4790,9 +6427,17 @@ int main()
         TestAiCppLotusPrepPoissonAndWorker,
         TestAiWorkerProtocolAndVramBudget,
         TestAiModelDownloadSpecsAndSha256,
+        TestLevelEffectsYamlAndLavaClustering,
         TestRealPlksrUpscaleAdjustmentsAndLiveWorker,
         TestLotusDepthPrepAndDetrend,
         TestEditorGuiSpacingAndButtonFitConsistency,
+        TestLazyBspLightExtraction,
+        TestAliasTorchDlightAndLevelLightsSwitch,
+        TestMapLightClassGroupEdit,
+        TestIsLightPreservesTextureAlbedo,
+        TestKelvinColorConversionAndWidget,
+        TestForceRasterizeAliasModels,
+        TestProtectedModelLightsAndRegeneration,
     };
 
     for (TestFn test : kTests)

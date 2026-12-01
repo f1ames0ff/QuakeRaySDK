@@ -77,6 +77,7 @@ struct ShHitInfo
     float2 glassParams;
     float3 glassColor;
     float4 subsurface;
+    float3 vertexEmission;
 };
 
 #endif

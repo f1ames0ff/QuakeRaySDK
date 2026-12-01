@@ -446,6 +446,133 @@ void CheckAaaSunsetAsymmetryAndNightMoon(nvrhi::IDevice *device,
               << ", moon asymmetry=" << (moonSideLuma / std::max(moonOppLuma, 1e-6)) << "x\n";
 }
 
+void CheckZeroSunDirectionFinite(nvrhi::IDevice *device,
+                                 qray::rhi::RhiFrameContext &frames,
+                                 qray::RhiCloudsPass &clouds)
+{
+    struct ZeroSunCase
+    {
+        float aaaFlag;
+        float sunWeight;
+    };
+    const ZeroSunCase cases[] = {{1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}};
+    for (uint32_t i = 0; i < 3u; ++i)
+    {
+        const uint32_t slot = i % 2u;
+        qray::RhiProceduralSkyPass::Params base = MakeAaaBaseParams();
+        base.skyTint[3] = cases[i].aaaFlag;
+        base.sunDirection[0] = 0.0f;
+        base.sunDirection[1] = 0.0f;
+        base.sunDirection[2] = 0.0f;
+        base.sunDirection[3] = cases[i].sunWeight;
+        base.cloudColor[0] = base.cloudColor[1] = base.cloudColor[2] = 1.0f;
+        base.cloudParams[0] = 0.25f + 0.05f * float(i);
+        base.cloudParams[1] = 2.0f;
+        base.cloudParams[3] = 1.0f;
+
+        qray::RhiCloudsPass::LayerParams layer{};
+        std::memcpy(&layer, &base, sizeof(base));
+        layer.cloudMarch[0] = 48.0f;
+        layer.cloudMarch[2] = 0.35f;
+        layer.cloudMarch[3] = 0.75f;
+
+        qray::RhiCloudsPass::ShadowParams shadow{};
+        std::memcpy(shadow.sunDirection, base.sunDirection, sizeof(shadow.sunDirection));
+        shadow.sunDirection[3] = base.cloudLayer[0];
+        shadow.cloudLayer[0] = base.cloudLayer[1];
+        shadow.cloudLayer[1] = base.cloudParams[0];
+        shadow.cloudLayer[2] = base.cloudParams[1];
+        shadow.cloudLayer[3] = layer.cloudMarch[2];
+
+        frames.BeginSlot(slot);
+        Require(clouds.Render(frames.GetCommandList(slot), slot, layer, shadow, 2),
+                "zero-sun cloud layer must render");
+        frames.EndSlot(slot);
+
+        const auto cube = ReadCube(device, clouds.GetLayerTexture());
+        for (float v : cube)
+        {
+            Require(std::isfinite(v), "zero sunDirection produced non-finite cloud texel");
+        }
+    }
+}
+
+void CheckStaggeredFaceConsistency(nvrhi::IDevice *device,
+                                   qray::rhi::RhiFrameContext &frames,
+                                   qray::RhiCloudsPass &clouds,
+                                   qray::RhiProceduralSkyPass &sky,
+                                   qray::RhiCloudsPass::LayerParams layer,
+                                   qray::RhiCloudsPass::ShadowParams shadow,
+                                   qray::RhiProceduralSkyPass::Params skyParams)
+{
+    const float wind = qray::RhiCloudsPass::GetWindSpeed(1.0f, layer.cloudLayer[0]);
+    skyParams.cloudParams[2] = layer.cloudParams[2] = shadow.cloudMarch[1] = wind;
+    const float initialTime = 1.0f;
+    skyParams.cloudColor[3] = layer.cloudColor[3] = shadow.cloudMarch[0] = initialTime;
+
+    auto dispatch = [&](uint32_t slot) {
+        frames.BeginSlot(slot);
+        const bool updated = clouds.Render(frames.GetCommandList(slot), slot, layer, shadow, 2);
+        sky.Render(frames.GetCommandList(slot), slot, skyParams, updated);
+        frames.EndSlot(slot);
+        return updated;
+    };
+
+    Require(dispatch(0), "initial staggered-face baseline must render");
+    const auto initialCube = ReadCube(device, clouds.GetLayerTexture());
+
+    for (uint32_t step = 1; step <= 12; ++step)
+    {
+        skyParams.cloudColor[3] = layer.cloudColor[3] = shadow.cloudMarch[0] = initialTime + 0.02f * float(step);
+        Require(dispatch(step % 2u), "staggered wind frame must render");
+    }
+
+    Require(dispatch(1), "first stationary catch-up phase must flush remaining cloud faces");
+    Require(dispatch(0), "second stationary catch-up phase must finish remaining cloud faces");
+    Require(!dispatch(1), "converged stationary clouds must reuse cached cubemap");
+    const auto convergedCube = ReadCube(device, clouds.GetLayerTexture());
+
+    const uint32_t side = clouds.GetLayerTexture()->getDesc().width;
+    const size_t faceStride = size_t(side) * side * 4u;
+    float maxFace3Delta = 0.0f;
+    for (size_t i = 3u * faceStride; i < 4u * faceStride; i += 4u)
+    {
+        maxFace3Delta = std::max(maxFace3Delta, std::abs(convergedCube[i + 3] - initialCube[i + 3]));
+    }
+    Require(maxFace3Delta > 0.05f, "face 3 (-Y) must advance with staggered cloud motion instead of staying frozen");
+
+    // Verify face 3 (-Y) top row (y = 0) and face 4 (+Z) bottom row (y = side - 1) stay seam-consistent,
+    // and match a cold full rebuild at the exact same timestamp.
+    double seamSqError = 0.0;
+    for (uint32_t x = 0; x < side; ++x)
+    {
+        const size_t idxFace3 = 3u * faceStride + size_t(x) * 4u;
+        const size_t idxFace4 = 4u * faceStride + (size_t(side - 1u) * side + x) * 4u;
+        const double d = double(convergedCube[idxFace3 + 3]) - double(convergedCube[idxFace4 + 3]);
+        seamSqError += d * d;
+    }
+    const double seamRms = std::sqrt(seamSqError / double(side));
+    Require(seamRms < 0.03, "face 3 (-Y) / face 4 (+Z) cubemap seam diverged");
+
+    layer.cloudLayer[2] = 1.01f;
+    Require(dispatch(0), "reset cloud pass before reference rebuild");
+    layer.cloudLayer[2] = 1.0f;
+    Require(dispatch(1), "reference full rebuild at final timestamp must render");
+    const auto referenceCube = ReadCube(device, clouds.GetLayerTexture());
+
+    float maxRefDiff = 0.0f;
+    for (size_t f = 0; f < 5; ++f)
+    {
+        for (size_t i = f * faceStride; i < (f + 1u) * faceStride; ++i)
+        {
+            maxRefDiff = std::max(maxRefDiff, std::abs(convergedCube[i] - referenceCube[i]));
+        }
+    }
+    Require(maxRefDiff < 1e-3f, "converged staggered faces diverge from full-rebuild reference");
+    std::cout << "Staggered face consistency passed: face3Delta=" << maxFace3Delta
+              << ", seamRms=" << seamRms << ", maxRefDiff=" << maxRefDiff << '\n';
+}
+
 int main(int argc, char **argv)
 {
     try
@@ -546,6 +673,8 @@ int main(int argc, char **argv)
             layer.cloudAnchor[0] += 25;
             Require(render(2, 1), "camera translation must update a stationary layer");
             std::cout << "Stationary cache, clock freeze and camera translation passed\n";
+
+            CheckStaggeredFaceConsistency(device, frames, clouds, sky, layer, shadow, p);
 
             const uint32_t qualities[] = {0, 1, 3, 4, 99, 0, 2};
             const uint32_t sizes[] = {384, 512, 2048, 2048, 2048, 384, 1024};
@@ -806,6 +935,7 @@ int main(int argc, char **argv)
             const double starsOnPeak = CheckAaaZenithAndStars(device, frames, sky);
             CheckAaaCloudEclipse(device, frames, clouds, sky, starsOnPeak);
             CheckAaaSunsetAsymmetryAndNightMoon(device, frames, sky);
+            CheckZeroSunDirectionFinite(device, frames, clouds);
 
             frames.WaitForIdle();
         }
