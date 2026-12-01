@@ -40,7 +40,7 @@ float3 processAlbedo(uint geometryInstanceFlags, const float2 texCoords[3], cons
 
     for (int i = 0; i < MATERIAL_MAX_ALBEDO_LAYERS; i++)
     {
-        if (i > 0 && (geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0u)
+        if (i > 0 && (geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u)
         {
             continue;
         }
@@ -488,9 +488,9 @@ ShHitInfo getHitInfoBounce(
     };
 
     h.hitPosition = mul(tr.positions, baryCoords);
-    h.glassParams = tr.materialColors[2].xy;
     if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_MEDIA_TYPE_GLASS) != 0)
     {
+        h.glassParams = tr.materialColors[2].xy;
         /* The pane's tint rides the second layer's colour words, which a glass
            surface's unused second texture layer leaves free. */
         h.glassColor = tr.materialColors[1].xyz;

@@ -324,6 +324,20 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_subsurface_tests COMMAND qray_subsurface_tests)
     set_tests_properties(qray_subsurface_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_water_material_tests Tests/WaterMaterialTests.cpp Source/SpatialFrame.cpp
+        editor/EditorMaterial.cpp editor/EditorSession.cpp editor/Assets.cpp editor/Scene.cpp
+        Source/Stb/stb_image.cpp)
+    target_compile_features(qray_water_material_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_water_material_tests PRIVATE QR_STATIC)
+    if(WIN32)
+        target_compile_definitions(qray_water_material_tests PRIVATE QR_USE_SURFACE_WIN32 NOMINMAX)
+    else()
+        target_compile_definitions(qray_water_material_tests PRIVATE QR_USE_SURFACE_XLIB)
+    endif()
+    target_include_directories(qray_water_material_tests PRIVATE Include Source Source/Stb editor)
+    add_test(NAME qray_water_material_tests COMMAND qray_water_material_tests)
+    set_tests_properties(qray_water_material_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_worldlights_tests Tests/WorldLightsTests.cpp Source/WorldLights.cpp
         Source/QrException.cpp Source/UserFunction.cpp)
     target_compile_features(qray_worldlights_tests PRIVATE cxx_std_20)

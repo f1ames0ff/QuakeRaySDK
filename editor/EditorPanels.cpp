@@ -412,7 +412,256 @@ bool DrawMaterialTexturesSection(
     return edited;
 }
 
-bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMaterialParams &base)
+bool IsMaterialDerivedWater(const EditorScene &scene, const EditorMaterialTable &materials,
+                            const std::string &matName)
+{
+    for (const EditorSurface &surf : scene.surfaces)
+    {
+        if (surf.kind == EditorSurfaceKind::Water &&
+            (EqualsIgnoreCase(surf.textureName, matName.c_str()) ||
+             EqualsIgnoreCase(materials.EffectiveNameFor(surf), matName.c_str())))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DrawMaterialWaterOpticsControls(EditorMaterialParams &params, const EditorMaterialParams &base)
+{
+    bool edited = false;
+
+    static constexpr const char *kWaterModes[] = { "auto", "volume", "waterfall" };
+    int32_t modeIdx = std::clamp(int32_t(params.waterMode), 0, 2);
+    bool modeReset = false;
+    if (EditorGuiCombo(
+            "water_mode", &modeIdx, kWaterModes, 3,
+            { params.waterMode != base.waterMode, true,
+              "Auto: vertical surfaces render as thin waterfalls; horizontal surfaces stay volumetric.",
+              nullptr, &modeReset }))
+    {
+        params.waterMode = static_cast<EditorWaterMode>(modeIdx);
+        edited = true;
+    }
+    edited |= ResetIfClicked(params.waterMode, base.waterMode, &modeReset);
+
+    bool wcReset = false;
+    const bool wcChanged =
+        params.hasWaterColor != base.hasWaterColor || !ColorEq(params.waterColor, base.waterColor);
+    if (EditorGuiColorHex(
+            "water_color", params.waterColor,
+            { wcChanged, true, "Override per-material water transmittance / tint.", nullptr, &wcReset }))
+    {
+        params.hasWaterColor = true;
+        edited = true;
+    }
+    if (wcReset)
+    {
+        params.hasWaterColor = base.hasWaterColor;
+        std::copy_n(base.waterColor, 3, params.waterColor);
+        edited = true;
+    }
+
+    bool wtrReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_transparency", &params.waterTransparency, 0.0f, 1.0f,
+        { !AlmostEq(params.waterTransparency, base.waterTransparency), true,
+          "Clarity / light transmission through the water.", "%.2f", &wtrReset });
+    edited |= ResetIfClicked(params.waterTransparency, base.waterTransparency, &wtrReset);
+
+    bool wiorReset = false;
+    const char *wiorFmt = params.waterIor <= 0.0f ? "default (1.33)" : "%.2f";
+    edited |= EditorGuiSliderFloat(
+        "water_ior", &params.waterIor, 0.0f, 2.5f,
+        { !AlmostEq(params.waterIor, base.waterIor), true,
+          "Per-material index of refraction (0 inherits frame water IOR).", wiorFmt, &wiorReset });
+    edited |= ResetIfClicked(params.waterIor, base.waterIor, &wiorReset);
+
+    bool wthReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_thickness", &params.waterThickness, 0.0f, 4.0f,
+        { !AlmostEq(params.waterThickness, base.waterThickness), true,
+          "Thin-sheet waterfall refraction slab thickness in meters.", "%.2f m", &wthReset });
+    edited |= ResetIfClicked(params.waterThickness, base.waterThickness, &wthReset);
+
+    bool wrefReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_reflection", &params.waterReflection, 0.0f, 2.0f,
+        { !AlmostEq(params.waterReflection, base.waterReflection), true,
+          "Fresnel reflection multiplier.", "%.2f", &wrefReset });
+    edited |= ResetIfClicked(params.waterReflection, base.waterReflection, &wrefReset);
+
+    return edited;
+}
+
+bool DrawMaterialWaterScrollRows(EditorMaterialParams &params, const EditorMaterialParams &base,
+                                 const EditorTexture *tex)
+{
+    bool edited = false;
+    float autoU = 0.0f;
+    float autoV = 0.0f;
+    ResolveEditorWaterShaderScroll(tex, autoU, autoV);
+    float scrollU = params.hasWaterScroll ? params.waterScrollU : autoU;
+    float scrollV = params.hasWaterScroll ? params.waterScrollV : autoV;
+
+    char scrollUFmt[32] = "%.2f";
+    char scrollVFmt[32] = "%.2f";
+    if (!params.hasWaterScroll)
+    {
+        std::snprintf(scrollUFmt, sizeof(scrollUFmt), "auto (%.2f)", double(scrollU));
+        std::snprintf(scrollVFmt, sizeof(scrollVFmt), "auto (%.2f)", double(scrollV));
+    }
+
+    const bool scrollUDiff =
+        params.hasWaterScroll != base.hasWaterScroll ||
+        (params.hasWaterScroll && !AlmostEq(params.waterScrollU, base.waterScrollU));
+    const bool scrollVDiff =
+        params.hasWaterScroll != base.hasWaterScroll ||
+        (params.hasWaterScroll && !AlmostEq(params.waterScrollV, base.waterScrollV));
+
+    bool suReset = false;
+    if (EditorGuiSliderFloat("water_scroll_u", &scrollU, -8.0f, 8.0f,
+                             { scrollUDiff, true, nullptr, scrollUFmt, &suReset }))
+    {
+        if (!params.hasWaterScroll)
+        {
+            params.waterScrollV = autoV;
+        }
+        params.hasWaterScroll = true;
+        params.waterScrollU = scrollU;
+        edited = true;
+    }
+
+    bool svReset = false;
+    if (EditorGuiSliderFloat("water_scroll_v", &scrollV, -8.0f, 8.0f,
+                             { scrollVDiff, true, nullptr, scrollVFmt, &svReset }))
+    {
+        if (!params.hasWaterScroll)
+        {
+            params.waterScrollU = autoU;
+        }
+        params.hasWaterScroll = true;
+        params.waterScrollV = scrollV;
+        edited = true;
+    }
+
+    if (suReset || svReset)
+    {
+        params.hasWaterScroll = base.hasWaterScroll;
+        params.waterScrollU = base.waterScrollU;
+        params.waterScrollV = base.waterScrollV;
+        edited = true;
+    }
+    return edited;
+}
+
+bool DrawMaterialWaterFlowControls(EditorMaterialParams &params, const EditorMaterialParams &base,
+                                   const EditorTexture *tex)
+{
+    bool edited = false;
+
+    bool wsReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_wave_speed", &params.waterWaveSpeed, 0.0f, 4.0f,
+        { !AlmostEq(params.waterWaveSpeed, base.waterWaveSpeed), true, nullptr, "%.2f", &wsReset });
+    edited |= ResetIfClicked(params.waterWaveSpeed, base.waterWaveSpeed, &wsReset);
+
+    bool wstReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_wave_strength", &params.waterWaveStrength, 0.0f, 4.0f,
+        { !AlmostEq(params.waterWaveStrength, base.waterWaveStrength), true, nullptr, "%.2f", &wstReset });
+    edited |= ResetIfClicked(params.waterWaveStrength, base.waterWaveStrength, &wstReset);
+
+    bool wscReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_wave_scale", &params.waterWaveScale, 0.1f, 4.0f,
+        { !AlmostEq(params.waterWaveScale, base.waterWaveScale), true, nullptr, "%.2f", &wscReset });
+    edited |= ResetIfClicked(params.waterWaveScale, base.waterWaveScale, &wscReset);
+
+    bool wfsReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_flow_stretch", &params.waterFlowStretch, 1.0f, 8.0f,
+        { !AlmostEq(params.waterFlowStretch, base.waterFlowStretch), true,
+          "Stretches ripples along falling flow direction.", "%.2f", &wfsReset });
+    edited |= ResetIfClicked(params.waterFlowStretch, base.waterFlowStretch, &wfsReset);
+
+    const float autoBlend = (tex != nullptr && tex->isNonTracedOverlay) ? 0.55f : 0.0f;
+    float texBlendVal = params.waterTextureBlend >= 0.0f ? params.waterTextureBlend : autoBlend;
+    char blendFmt[32] = "%.2f";
+    if (params.waterTextureBlend < 0.0f)
+    {
+        std::snprintf(blendFmt, sizeof(blendFmt), "auto (%.2f)", double(texBlendVal));
+    }
+    bool tbReset = false;
+    if (EditorGuiSliderFloat(
+            "water_texture_blend", &texBlendVal, 0.0f, 1.0f,
+            { !AlmostEq(params.waterTextureBlend, base.waterTextureBlend), true,
+              "Scene-lit blend of the surface's animated base texture.", blendFmt, &tbReset }))
+    {
+        params.waterTextureBlend = texBlendVal;
+        edited = true;
+    }
+    edited |= ResetIfClicked(params.waterTextureBlend, base.waterTextureBlend, &tbReset);
+
+    edited |= DrawMaterialWaterScrollRows(params, base, tex);
+
+    bool koReset = false;
+    edited |= EditorGuiCheckbox(
+        "water_keep_overlays", &params.waterKeepOverlays,
+        { params.waterKeepOverlays != base.waterKeepOverlays, true,
+          "Keep original multi-stage overlay passes drawn above traced water.", nullptr, &koReset });
+    edited |= ResetIfClicked(params.waterKeepOverlays, base.waterKeepOverlays, &koReset);
+
+    return edited;
+}
+
+bool DrawMaterialWaterFoamControls(EditorMaterialParams &params, const EditorMaterialParams &base)
+{
+    bool edited = false;
+
+    bool fiReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_foam_intensity", &params.waterFoamIntensity, 0.0f, 2.0f,
+        { !AlmostEq(params.waterFoamIntensity, base.waterFoamIntensity), true,
+          "Shoreline, edge, and waterfall-impact foam intensity.", "%.2f", &fiReset });
+    edited |= ResetIfClicked(params.waterFoamIntensity, base.waterFoamIntensity, &fiReset);
+
+    bool fwReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_foam_width", &params.waterFoamWidth, 0.05f, 2.0f,
+        { !AlmostEq(params.waterFoamWidth, base.waterFoamWidth), true,
+          "Distance from solid walls/edges where foam forms (meters).", "%.2f m", &fwReset });
+    edited |= ResetIfClicked(params.waterFoamWidth, base.waterFoamWidth, &fwReset);
+
+    bool fscReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_foam_scale", &params.waterFoamScale, 0.25f, 4.0f,
+        { !AlmostEq(params.waterFoamScale, base.waterFoamScale), true,
+          "Procedural foam cellular pattern scale.", "%.2f", &fscReset });
+    edited |= ResetIfClicked(params.waterFoamScale, base.waterFoamScale, &fscReset);
+
+    bool fcReset = false;
+    edited |= EditorGuiColorHex(
+        "water_foam_color", params.waterFoamColor,
+        { !ColorEq(params.waterFoamColor, base.waterFoamColor), true, nullptr, nullptr, &fcReset });
+    edited |= ResetVec3IfClicked(params.waterFoamColor, base.waterFoamColor, &fcReset);
+
+    return edited;
+}
+
+bool DrawMaterialWaterSection(EditorMaterialParams &params, const EditorMaterialParams &base,
+                              const EditorTexture *tex)
+{
+    EditorGuiSectionHeader("Water", "Per-material flow, optics, texture blend, and edge foam.");
+    bool edited = false;
+    edited |= DrawMaterialWaterOpticsControls(params, base);
+    edited |= DrawMaterialWaterFlowControls(params, base, tex);
+    edited |= DrawMaterialWaterFoamControls(params, base);
+    return edited;
+}
+
+bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMaterialParams &base,
+                                bool isDerivedWater, const EditorTexture *tex)
 {
     EditorGuiSectionHeader("Surface", "Base tint, reflections and transmissive material type.");
     bool edited = false;
@@ -466,6 +715,11 @@ bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMateri
             "glass_color", params.glassColor,
             { !ColorEq(params.glassColor, base.glassColor), true, nullptr, nullptr, &gcReset });
         edited |= ResetVec3IfClicked(params.glassColor, base.glassColor, &gcReset);
+    }
+    else if (params.type == EditorMaterialType::Water ||
+             (params.type == EditorMaterialType::None && isDerivedWater))
+    {
+        edited |= DrawMaterialWaterSection(params, base, tex);
     }
 
     EditorGuiSectionHeader("Model");
@@ -5068,12 +5322,13 @@ void EditorApp::DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeade
         },
         params, base, hasBaseModEntry ? &baseModParams : nullptr, inheritedFromBaseMod);
     edited |= DrawMaterialEditorShaderStages(matName, params);
-    edited |= DrawMaterialSurfaceSection(params, base);
+    const EditorTexture *matTex = GetSceneTexturePtr(m_scene, TextureIndexByName(matName));
+    const bool isDerivedWater = IsMaterialDerivedWater(m_scene, m_materials, matName);
+    edited |= DrawMaterialSurfaceSection(params, base, isDerivedWater, matTex);
     const bool wasLight = params.luma;
     edited |= DrawMaterialLightSection(matName, params, base, m_settings.dtalMinArea);
-    edited |= MaybeBindSelectedStageOnLightEnable(
-        wasLight, GetSceneTexturePtr(m_scene, TextureIndexByName(matName)), m_selectedShaderStage,
-        m_selectedStageAnimFrame, params);
+    edited |= MaybeBindSelectedStageOnLightEnable(wasLight, matTex, m_selectedShaderStage,
+                                                  m_selectedStageAnimFrame, params);
     if (showFaceHeader)
     {
         DrawSelectedModelLightAction(&matName);
