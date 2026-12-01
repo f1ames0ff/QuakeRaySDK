@@ -196,6 +196,8 @@ creation sequence.
 | `qrGetSpatialConvention` | Read the active convention; initialize its `size` and `version` before the call. |
 | `qrSetSmokeWindDirection` | Set persistent smoke advection direction in host scene space. |
 | `qrGetSmokeWindDirection` | Read the current smoke wind direction. |
+| `qrSetSmokeRenderMode` | Select volumetric (`QR_SMOKE_RENDER_MODE_VOLUMETRIC`, default) or legacy billboard (`QR_SMOKE_RENDER_MODE_LEGACY`) smoke rendering. |
+| `qrGetSmokeRenderMode` | Read the active smoke rendering mode. |
 
 Instance creation also selects texture limits, shader and blue-noise paths,
 texture override conventions, color spaces and optional feature budgets. See

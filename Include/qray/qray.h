@@ -326,6 +326,20 @@ QRAPI QrResult QRCONV qrGetSmokeWindDirection(
     QrInstance                          qrInstance,
     QrFloat3D                           *pDirection);
 
+typedef enum QrSmokeRenderMode
+{
+    QR_SMOKE_RENDER_MODE_VOLUMETRIC   = 0,
+    QR_SMOKE_RENDER_MODE_LEGACY       = 1,
+} QrSmokeRenderMode;
+
+QRAPI QrResult QRCONV qrSetSmokeRenderMode(
+    QrInstance                          qrInstance,
+    QrSmokeRenderMode                   mode);
+
+QRAPI QrResult QRCONV qrGetSmokeRenderMode(
+    QrInstance                          qrInstance,
+    QrSmokeRenderMode                   *pMode);
+
 typedef struct QrVertex
 {
     float       position[3];        uint32_t _padding0; /* local-space meters */

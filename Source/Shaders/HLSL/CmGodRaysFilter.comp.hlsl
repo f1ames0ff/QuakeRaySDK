@@ -124,7 +124,7 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     float3 lightShafts = (float3)0.0;
     float shaftTransmittance = 1.0;
 
-    if (lightShaftParams[0].lightShaftCount > 0u)
+    if (lightShaftParams[0].lightShaftCount > 0u || lightShaftParams[0].volumeActive != 0u)
     {
         float4 filteredShaft;
         if (lightShaftParams[0].accumDebugMode != 0u)
@@ -134,8 +134,13 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
         else
         {
             const int2 renderSize = int2(globalUniform.renderWidth, globalUniform.renderHeight);
-            const float froxelPxY = clamp(
+            float froxelPxY = clamp(
                 (float)renderSize.y / max((float)lightShaftParams[0].accumVolumeSizeY, 1.0), 1.0, 12.0);
+            if (lightShaftParams[0].smokePuffCount > 0u)
+            {
+                const float centerT = saturate(lightShaftScatter.Load(int3(iPosition, 0)).a);
+                froxelPxY *= lerp(1.0, 0.35, saturate((1.0 - centerT) * 2.5));
+            }
             filteredShaft = filterLightShaft1D(
                 lightShaftScatter, framebufQ2ViewDepth_Sampled, iPosition, renderSize,
                 int2(0, 1), froxelPxY);

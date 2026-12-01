@@ -29,6 +29,14 @@
 [15] offset 9380 uint32
 [16] offset 9384 uint32
 [17] offset 9388 uint32
+[18] offset 9392 uint32
+[19] offset 9396 uint32
+[20] offset 9400 float32
+[21] offset 9404 float32
+[22] offset 9408 float32
+[23] offset 9412 uint32
+[24] offset 9416 uint32
+[25] offset 9420 uint32
 === block set 3 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
@@ -108,8 +116,8 @@
 [74] offset 968 float32
 [75] offset 972 float32
 [76] offset 976 uint32
-[77] offset 980 uint32
-[78] offset 984 uint32
+[77] offset 980 float32
+[78] offset 984 float32
 [79] offset 988 uint32
 [80] offset 992 uint32
 [81] offset 996 float32
