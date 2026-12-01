@@ -14,9 +14,9 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
-// Separable 1D bilateral denoiser (H then V, R = 3) for Final Gather SH & specular
-// using FP16-packed LDS (< 3 KiB per threadgroup) with hit-distance-adaptive kernels
-// and normal/depth/roughness weights.
+// Separable 1D bilateral denoiser (H then V, R = 3) for Final Gather RGB 2-band SH
+// & specular using FP16-packed LDS (< 4 KiB per threadgroup) with hit-distance-adaptive
+// spatial kernels, explicit hit-distance delta weights, and normal/depth/roughness weights.
 
 #define DESC_SET_GI_DENOISE 0
 #define DESC_SET_GLOBAL_UNIFORM 1
@@ -29,30 +29,47 @@ struct GiDenoisePush
 };
 [[vk::push_constant]] ConstantBuffer<GiDenoisePush> g_giDenoisePush;
 
-[[vk::binding(0, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inDiffuseShY;
-[[vk::binding(1, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inDiffuseCoCg;
-[[vk::binding(2, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inSpecular;
-[[vk::binding(3, DESC_SET_GI_DENOISE)]] Texture2D<uint4>  g_inNormal;
-[[vk::binding(4, DESC_SET_GI_DENOISE)]] Texture2D<uint4>  g_inNormalGeometry;
-[[vk::binding(5, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inMetallicRoughness;
-[[vk::binding(6, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inViewDepth;
-[[vk::binding(7, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inViewDirection;
+[[vk::binding(0, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inDiffuseShR;
+[[vk::binding(1, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inDiffuseShG;
+[[vk::binding(2, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inDiffuseShB;
+[[vk::binding(3, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inDiffuseMeta;
+[[vk::binding(4, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inSpecular;
+[[vk::binding(5, DESC_SET_GI_DENOISE)]] Texture2D<uint4>  g_inNormal;
+[[vk::binding(6, DESC_SET_GI_DENOISE)]] Texture2D<uint4>  g_inNormalGeometry;
+[[vk::binding(7, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inMetallicRoughness;
+[[vk::binding(8, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inViewDepth;
+[[vk::binding(9, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inViewDirection;
 
-[[vk::binding(16, DESC_SET_GI_DENOISE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outDiffuseShY;
-[[vk::binding(17, DESC_SET_GI_DENOISE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outDiffuseCoCg;
-[[vk::binding(18, DESC_SET_GI_DENOISE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outSpecular;
+[[vk::binding(16, DESC_SET_GI_DENOISE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outDiffuseShR;
+[[vk::binding(17, DESC_SET_GI_DENOISE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outDiffuseShG;
+[[vk::binding(18, DESC_SET_GI_DENOISE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outDiffuseShB;
+[[vk::binding(19, DESC_SET_GI_DENOISE), vk::image_format("rg16f")]]   RWTexture2D<float4> g_outDiffuseMeta;
+[[vk::binding(20, DESC_SET_GI_DENOISE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outSpecular;
 
 #define GI_DENOISE_GROUP_THREADS 64
 #define GI_DENOISE_RADIUS 3
 #define GI_DENOISE_TILE (GI_DENOISE_GROUP_THREADS + 2 * GI_DENOISE_RADIUS)
 
-// Total LDS per group: 70 * (5 * 8B + 4B) = 3080 bytes (< 4 KiB).
-groupshared uint2 s_shY[GI_DENOISE_TILE];
-groupshared uint2 s_coCgHit[GI_DENOISE_TILE];
+// Total LDS per group: 70 * (6 * 8B + 2 * 4B) = 3920 bytes (< 4 KiB).
+groupshared uint2 s_shR[GI_DENOISE_TILE];
+groupshared uint2 s_shG[GI_DENOISE_TILE];
+groupshared uint2 s_shB[GI_DENOISE_TILE];
+groupshared uint  s_meta[GI_DENOISE_TILE];
 groupshared uint2 s_spec[GI_DENOISE_TILE];
 groupshared uint2 s_normRough[GI_DENOISE_TILE];
 groupshared uint2 s_geoNorm[GI_DENOISE_TILE];
 groupshared float s_depth[GI_DENOISE_TILE];
+
+uint packHalf2(const float2 v)
+{
+    const float2 clamped = clamp(v, (float2)-65500.0, (float2)65500.0);
+    return f32tof16(clamped.x) | (f32tof16(clamped.y) << 16u);
+}
+
+float2 unpackHalf2(const uint p)
+{
+    return float2(f16tof32(p & 0xFFFFu), f16tof32(p >> 16u));
+}
 
 uint2 packHalf4(const float4 v)
 {
@@ -103,8 +120,10 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         const int2 regPix = q2FgSampleCoord(fg, step, globalUniform.frameId, width, height);
         const int2 cbPix = getCheckerboardPix(regPix);
 
-        const float4 shY = g_inDiffuseShY.Load(int3(fg, 0));
-        float4 coCg = g_inDiffuseCoCg.Load(int3(fg, 0));
+        const float4 shR = g_inDiffuseShR.Load(int3(fg, 0));
+        const float4 shG = g_inDiffuseShG.Load(int3(fg, 0));
+        const float4 shB = g_inDiffuseShB.Load(int3(fg, 0));
+        float2 meta = g_inDiffuseMeta.Load(int3(fg, 0)).xy;
         const float4 spec = g_inSpecular.Load(int3(fg, 0));
         const float3 normal = decodeNormal(g_inNormal.Load(int3(cbPix, 0)).r);
         const float3 geoNorm = decodeNormal(g_inNormalGeometry.Load(int3(cbPix, 0)).r);
@@ -113,11 +132,13 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
 
         if (!inGrid || !(abs(depth) <= globalUniform.rayLength))
         {
-            coCg.w = 0.0;
+            meta.y = 0.0;
         }
 
-        s_shY[slot] = packHalf4(shY);
-        s_coCgHit[slot] = packHalf4(coCg);
+        s_shR[slot] = packHalf4(shR);
+        s_shG[slot] = packHalf4(shG);
+        s_shB[slot] = packHalf4(shB);
+        s_meta[slot] = packHalf2(meta);
         s_spec[slot] = packHalf4(spec);
         s_normRough[slot] = packHalf4(float4(normal, rough));
         s_geoNorm[slot] = packHalf4(float4(geoNorm, 0.0));
@@ -136,8 +157,10 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     }
 
     const int cSlot = tid + GI_DENOISE_RADIUS;
-    const float4 cShY = unpackHalf4(s_shY[cSlot]);
-    const float4 cCoCg = unpackHalf4(s_coCgHit[cSlot]);
+    const float4 cShR = unpackHalf4(s_shR[cSlot]);
+    const float4 cShG = unpackHalf4(s_shG[cSlot]);
+    const float4 cShB = unpackHalf4(s_shB[cSlot]);
+    const float2 cMeta = unpackHalf2(s_meta[cSlot]);
     const float4 cSpec = unpackHalf4(s_spec[cSlot]);
     const float4 cNormRough = unpackHalf4(s_normRough[cSlot]);
     const float3 cNorm = safeNormalize(cNormRough.xyz);
@@ -145,10 +168,12 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const float cRough = cNormRough.w;
     const float cDepth = s_depth[cSlot];
 
-    if (cCoCg.w < 0.5 || !(abs(cDepth) <= globalUniform.rayLength))
+    if (cMeta.y < 0.5 || !(abs(cDepth) <= globalUniform.rayLength))
     {
-        g_outDiffuseShY[fgCoord] = (float4)0.0;
-        g_outDiffuseCoCg[fgCoord] = (float4)0.0;
+        g_outDiffuseShR[fgCoord] = (float4)0.0;
+        g_outDiffuseShG[fgCoord] = (float4)0.0;
+        g_outDiffuseShB[fgCoord] = (float4)0.0;
+        g_outDiffuseMeta[fgCoord] = (float4)0.0;
         g_outSpecular[fgCoord] = (float4)0.0;
         return;
     }
@@ -161,14 +186,16 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         abs(cDepth) * lerp((stride > 1) ? 0.08 : 0.06, (stride > 1) ? 0.32 : 0.28, grazing),
         (stride > 1) ? 0.08 : 0.05);
 
-    const float diffHitC = cCoCg.z;
+    const float diffHitC = cMeta.x;
     const float specHitC = cSpec.w;
     const float sigmaDiff = lerp(1.5, 3.0, saturate(diffHitC / 2.5));
     const float sigmaSpec = lerp(0.6, 2.8, saturate(cRough * 1.5)) *
                             lerp(0.65, 1.4, saturate(specHitC * 0.25));
 
-    float4 sumShY = cShY;
-    float4 sumCoCg = cCoCg;
+    float4 sumShR = cShR;
+    float4 sumShG = cShG;
+    float4 sumShB = cShB;
+    float sumDiffHit = diffHitC;
     float sumDiffW = 1.0;
 
     const bool filterSpec = cRough < Q2_FG_SPEC_ROUGHNESS_CUTOFF;
@@ -183,8 +210,8 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
             continue;
         }
         const int jSlot = cSlot + r;
-        const float4 jCoCg = unpackHalf4(s_coCgHit[jSlot]);
-        if (jCoCg.w < 0.5)
+        const float2 jMeta = unpackHalf2(s_meta[jSlot]);
+        if (jMeta.y < 0.5)
         {
             continue;
         }
@@ -210,12 +237,18 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
             continue;
         }
 
+        const float diffHitJ = jMeta.x;
+        const float hitDenom = max(min(diffHitC, diffHitJ) * 0.75 + 0.5, 0.5);
+        const float wHitDiff = lerp(0.25, 1.0, exp(-square((diffHitJ - diffHitC) / hitDenom)));
+
         const float fr = float(r);
         const float wSpatDiff = exp(-0.5 * (fr * fr) / (sigmaDiff * sigmaDiff));
-        const float wDiff = wBaseDiffuse * wSpatDiff;
+        const float wDiff = wBaseDiffuse * wSpatDiff * wHitDiff;
 
-        sumShY += unpackHalf4(s_shY[jSlot]) * wDiff;
-        sumCoCg += jCoCg * wDiff;
+        sumShR += unpackHalf4(s_shR[jSlot]) * wDiff;
+        sumShG += unpackHalf4(s_shG[jSlot]) * wDiff;
+        sumShB += unpackHalf4(s_shB[jSlot]) * wDiff;
+        sumDiffHit += diffHitJ * wDiff;
         sumDiffW += wDiff;
 
         const float4 jNormRough = unpackHalf4(s_normRough[jSlot]);
@@ -238,7 +271,10 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         }
     }
 
-    g_outDiffuseShY[fgCoord] = sumShY / max(sumDiffW, 1e-5);
-    g_outDiffuseCoCg[fgCoord] = float4((sumCoCg / max(sumDiffW, 1e-5)).xyz, 1.0);
+    const float invDiffW = 1.0 / max(sumDiffW, 1e-5);
+    g_outDiffuseShR[fgCoord] = sumShR * invDiffW;
+    g_outDiffuseShG[fgCoord] = sumShG * invDiffW;
+    g_outDiffuseShB[fgCoord] = sumShB * invDiffW;
+    g_outDiffuseMeta[fgCoord] = float4(sumDiffHit * invDiffW, 1.0, 0.0, 0.0);
     g_outSpecular[fgCoord] = filterSpec ? (sumSpec / max(sumSpecW, 1e-5)) : (float4)0.0;
 }

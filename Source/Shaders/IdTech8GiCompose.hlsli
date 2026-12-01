@@ -21,9 +21,14 @@
 #define IDTECH8_GI_COMPOSE_HLSLI_
 
 #ifdef DESC_SET_IDTECH8_GI
-[[vk::binding(0, DESC_SET_IDTECH8_GI)]] Texture2D<float4> g_giUpscaledDiffuse;
+[[vk::binding(0, DESC_SET_IDTECH8_GI)]] Texture2D<uint4>  g_giUpscaledDiffuse;
 [[vk::binding(1, DESC_SET_IDTECH8_GI)]] Texture2D<float4> g_giUpscaledSpecular;
 [[vk::binding(2, DESC_SET_IDTECH8_GI)]] Texture2D<float4> g_ssdoBentNormalVis;
+
+float3 q2LoadGiUpscaledDiffuse(const int2 regPix)
+{
+    return decodeE5B9G9R9(g_giUpscaledDiffuse.Load(int3(regPix, 0)).r);
+}
 #endif
 
 #endif // IDTECH8_GI_COMPOSE_HLSLI_

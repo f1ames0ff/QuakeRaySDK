@@ -586,6 +586,104 @@ void TestFireflyClampAndFastBrightening()
           "dark converged cell brightening suddenly must adapt rapidly instead of locking at 1/16");
 }
 
+void EncodeRgbShSample(const float rad[3], const float dir[3],
+                       float outR[4], float outG[4], float outB[4])
+{
+    constexpr float kNorm = 12.0f / 7.0f;
+    constexpr float kC0 = 0.28209479f;
+    constexpr float kC1 = 0.48860251f;
+    const float basis[4] = {
+        kC0 * kNorm,
+        kC1 * dir[1] * kNorm,
+        kC1 * dir[2] * kNorm,
+        kC1 * dir[0] * kNorm,
+    };
+    for (int i = 0; i < 4; i++)
+    {
+        outR[i] = rad[0] * basis[i];
+        outG[i] = rad[1] * basis[i];
+        outB[i] = rad[2] * basis[i];
+    }
+}
+
+void EvalRgbShSample(const float shR[4], const float shG[4], const float shB[4],
+                     const float evalN[3], float outRgb[3])
+{
+    const float evalVec[4] = {
+        0.88622693f,
+        1.0233267f * evalN[1],
+        1.0233267f * evalN[2],
+        1.0233267f * evalN[0],
+    };
+    const float *channels[3] = { shR, shG, shB };
+    for (int c = 0; c < 3; c++)
+    {
+        float dotVal = 0.0f;
+        for (int k = 0; k < 4; k++)
+        {
+            dotVal += channels[c][k] * evalVec[k];
+        }
+        outRgb[c] = std::max(dotVal, 0.0f);
+    }
+}
+
+void TestRgb2BandShConservationAndColorSeparation()
+{
+    // Verify analytical / quadrature 1:1 energy conservation under cosine-weighted integration.
+    float avgR[4] = {}, avgG[4] = {}, avgB[4] = {};
+    constexpr uint32_t kSamples = 1024u;
+    const float white[3] = { 2.0f, 1.5f, 0.75f };
+    for (uint32_t i = 0; i < kSamples; i++)
+    {
+        const float u1 = (float(i) + 0.5f) / float(kSamples);
+        const float u2 = std::fmod(float(i) * 0.61803398875f, 1.0f);
+        const float cosTheta = std::sqrt(std::max(1.0f - u1, 0.0f));
+        const float sinTheta = std::sqrt(std::max(u1, 0.0f));
+        const float phi = 2.0f * 3.1415926535f * u2;
+        const float dir[3] = { sinTheta * std::cos(phi), sinTheta * std::sin(phi), cosTheta };
+        float r[4], g[4], b[4];
+        EncodeRgbShSample(white, dir, r, g, b);
+        for (int k = 0; k < 4; k++)
+        {
+            avgR[k] += r[k] / float(kSamples);
+            avgG[k] += g[k] / float(kSamples);
+            avgB[k] += b[k] / float(kSamples);
+        }
+    }
+
+    const float normalUp[3] = { 0.0f, 0.0f, 1.0f };
+    float evalWhite[3] = {};
+    EvalRgbShSample(avgR, avgG, avgB, normalUp, evalWhite);
+    CHECK(std::fabs(evalWhite[0] - white[0]) < 0.02f &&
+          std::fabs(evalWhite[1] - white[1]) < 0.02f &&
+          std::fabs(evalWhite[2] - white[2]) < 0.02f,
+          "2-band RGB SH must conserve uniform energy 1:1 with 12/7 factor");
+
+    // Verify independent R vs B directional lobes under opposing colored walls.
+    const float redRad[3] = { 4.0f, 0.2f, 0.2f };
+    const float blueRad[3] = { 0.2f, 0.2f, 4.0f };
+    const float dirPosX[3] = { 0.8660254f, 0.0f, 0.5f };
+    const float dirNegX[3] = { -0.8660254f, 0.0f, 0.5f };
+    float r1[4], g1[4], b1[4], r2[4], g2[4], b2[4];
+    EncodeRgbShSample(redRad, dirPosX, r1, g1, b1);
+    EncodeRgbShSample(blueRad, dirNegX, r2, g2, b2);
+    float mixR[4], mixG[4], mixB[4];
+    for (int k = 0; k < 4; k++)
+    {
+        mixR[k] = 0.5f * (r1[k] + r2[k]);
+        mixG[k] = 0.5f * (g1[k] + g2[k]);
+        mixB[k] = 0.5f * (b1[k] + b2[k]);
+    }
+
+    const float tiltPosX[3] = { 0.8f, 0.0f, 0.6f };
+    const float tiltNegX[3] = { -0.8f, 0.0f, 0.6f };
+    float outPosX[3] = {}, outNegX[3] = {};
+    EvalRgbShSample(mixR, mixG, mixB, tiltPosX, outPosX);
+    EvalRgbShSample(mixR, mixG, mixB, tiltNegX, outNegX);
+    CHECK(outPosX[0] > outPosX[2] * 2.5f && outNegX[2] > outNegX[0] * 2.5f,
+          "2-band RGB SH must preserve independent red/blue directional lobes");
+}
+
 } // namespace
 
 int main()
@@ -607,6 +705,7 @@ int main()
     TestSameFrameSemanticsAndCollisionRetry();
     TestClampAndNonFiniteRejection();
     TestFireflyClampAndFastBrightening();
+    TestRgb2BandShConservationAndColorSeparation();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

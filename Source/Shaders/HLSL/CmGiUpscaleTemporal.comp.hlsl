@@ -31,28 +31,30 @@ struct GiUpscalePush
 };
 [[vk::push_constant]] ConstantBuffer<GiUpscalePush> g_giUpscalePush;
 
-[[vk::binding(0,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseShY;
-[[vk::binding(1,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseCoCg;
-[[vk::binding(2,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSpecular;
-[[vk::binding(3,  DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormal;
-[[vk::binding(4,  DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormalGeometry;
-[[vk::binding(5,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upMetallicRoughness;
-[[vk::binding(6,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSurfacePosition;
-[[vk::binding(7,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDirection;
-[[vk::binding(8,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upMotion;
-[[vk::binding(9,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDepth;
-[[vk::binding(10, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDepthPrev;
-[[vk::binding(11, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormalGeometryPrev;
-[[vk::binding(12, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSurfacePositionPrev;
-[[vk::binding(13, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSsdoHistory;
-[[vk::binding(14, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upPrevDiffuse;
-[[vk::binding(15, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upPrevSpecular;
-[[vk::binding(16, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upPrevMoments;
-[[vk::binding(17, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upIsSky;
+[[vk::binding(0,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseShR;
+[[vk::binding(1,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseShG;
+[[vk::binding(2,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseShB;
+[[vk::binding(3,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseMeta;
+[[vk::binding(4,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSpecular;
+[[vk::binding(5,  DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormal;
+[[vk::binding(6,  DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormalGeometry;
+[[vk::binding(7,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upMetallicRoughness;
+[[vk::binding(8,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSurfacePosition;
+[[vk::binding(9,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDirection;
+[[vk::binding(10, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upMotion;
+[[vk::binding(11, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDepth;
+[[vk::binding(12, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDepthPrev;
+[[vk::binding(13, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormalGeometryPrev;
+[[vk::binding(14, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSurfacePositionPrev;
+[[vk::binding(15, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSsdoHistory;
+[[vk::binding(16, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upPrevDiffuse;
+[[vk::binding(17, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upPrevSpecular;
+[[vk::binding(18, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upPrevMoments;
+[[vk::binding(19, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upIsSky;
 
-[[vk::binding(18, DESC_SET_GI_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_upOutDiffuse;
-[[vk::binding(19, DESC_SET_GI_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_upOutSpecular;
-[[vk::binding(20, DESC_SET_GI_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_upOutMoments;
+[[vk::binding(20, DESC_SET_GI_UPSCALE), vk::image_format("r32ui")]]   RWTexture2D<uint4>  g_upOutDiffuse;
+[[vk::binding(21, DESC_SET_GI_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_upOutSpecular;
+[[vk::binding(22, DESC_SET_GI_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_upOutMoments;
 
 bool upProjectStaticMotion(const float3 worldPos, out float2 outMotion)
 {
@@ -95,7 +97,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                        !(abs(depthCurr) <= globalUniform.rayLength);
     if (isSky)
     {
-        g_upOutDiffuse[regPix] = (float4)0.0;
+        g_upOutDiffuse[regPix] = uint4(0u, 0u, 0u, 0u);
         g_upOutSpecular[regPix] = (float4)0.0;
         g_upOutMoments[regPix] = (float4)0.0;
         return;
@@ -130,8 +132,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float sAng = sin(ang);
     const float cAng = cos(ang);
 
-    float4 sumShY = (float4)0.0;
-    float4 sumCoCg = (float4)0.0;
+    float4 sumShR = (float4)0.0;
+    float4 sumShG = (float4)0.0;
+    float4 sumShB = (float4)0.0;
     float sumDiffW = 0.0;
 
     float3 sumSpec = (float3)0.0;
@@ -165,8 +168,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const int2 tapReg = q2FgSampleCoord(tapFg, step, globalUniform.frameId, width, height);
         const int2 tapCb = getCheckerboardPix(tapReg);
 
-        const float4 tapCoCg = g_upDiffuseCoCg.Load(int3(tapFg, 0));
-        if (tapCoCg.w < 0.5)
+        const float2 tapMeta = g_upDiffuseMeta.Load(int3(tapFg, 0)).xy;
+        if (tapMeta.y < 0.5)
         {
             continue;
         }
@@ -200,12 +203,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             continue;
         }
 
-        const float4 tapShY = g_upDiffuseShY.Load(int3(tapFg, 0));
-        sumShY += tapShY * wDiff;
-        sumCoCg += tapCoCg * wDiff;
+        const float4 tapShR = g_upDiffuseShR.Load(int3(tapFg, 0));
+        const float4 tapShG = g_upDiffuseShG.Load(int3(tapFg, 0));
+        const float4 tapShB = g_upDiffuseShB.Load(int3(tapFg, 0));
+        sumShR += tapShR * wDiff;
+        sumShG += tapShG * wDiff;
+        sumShB += tapShB * wDiff;
         sumDiffW += wDiff;
 
-        const float3 tapRgb = q2FgEvalYCoCgSH(tapShY, tapCoCg, evalN);
+        const float3 tapRgb = q2FgEvalRgbSH(tapShR, tapShG, tapShB, evalN);
         diffMin = min(diffMin, tapRgb);
         diffMax = max(diffMax, tapRgb);
         hasTapBounds = true;
@@ -233,7 +239,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 currDiff = (float3)0.0;
     if (sumDiffW > 1e-4)
     {
-        currDiff = q2FgEvalYCoCgSH(sumShY / sumDiffW, sumCoCg / sumDiffW, evalN);
+        const float invDiffW = 1.0 / sumDiffW;
+        currDiff = q2FgEvalRgbSH(sumShR * invDiffW, sumShG * invDiffW, sumShB * invDiffW, evalN);
     }
     else
     {
@@ -310,7 +317,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 dot(surfGeoNorm, gNormPrev) > (isDynamic ? 0.55 : 0.80))
             {
                 const float w = bWeights[i];
-                histDiff += g_upPrevDiffuse.Load(int3(p, 0)).rgb * w;
+                histDiff += decodeE5B9G9R9(g_upPrevDiffuse.Load(int3(p, 0)).r) * w;
                 histLenAcc += g_upPrevMoments.Load(int3(p, 0)).x * w;
                 wAcc += w;
             }
@@ -412,9 +419,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
     }
 
-    const float diffLum = getLuminance(outDiff);
+    const float3 cleanDiff = all(isfinite(outDiff)) ? max(outDiff, (float3)0.0) : (float3)0.0;
+    const float diffLum = getLuminance(cleanDiff);
     const float specLum = getLuminance(outSpec);
-    g_upOutDiffuse[regPix] = float4(all(isfinite(outDiff)) ? max(outDiff, (float3)0.0) : (float3)0.0, 1.0);
+    g_upOutDiffuse[regPix] = uint4(encodeE5B9G9R9(cleanDiff), 0u, 0u, 0u);
     g_upOutSpecular[regPix] = float4(all(isfinite(outSpec)) ? max(outSpec, (float3)0.0) : (float3)0.0, currSpecHitDist);
     g_upOutMoments[regPix] = float4(outDiffHistLen, outSpecHistLen, isfinite(diffLum) ? diffLum : 0.0, isfinite(specLum) ? specLum : 0.0);
 }

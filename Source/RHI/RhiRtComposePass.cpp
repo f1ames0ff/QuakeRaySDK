@@ -1600,6 +1600,9 @@ RhiRtComposePass::~RhiRtComposePass()
 
     opticalDummySampler = nullptr;
     opticalDummyTexture = nullptr;
+    giDiffuseDummyTexture = nullptr;
+    opticalDummyCleared = false;
+    giDiffuseDummyCleared = false;
     fallbackGiComposeSet = nullptr;
     fallbackGiComposeLayout = nullptr;
     reactiveDummyTexture = nullptr;
@@ -2072,6 +2075,17 @@ bool RhiRtComposePass::CreateDummyResources()
             return false;
         }
 
+        nvrhi::TextureDesc giDiffDesc = desc;
+        giDiffDesc.format = nvrhi::Format::R32_UINT;
+        giDiffDesc.debugName = "RhiRtComposePass GI diffuse dummy (1x1)";
+        giDiffuseDummyTexture = rhi::createTexture(device, giDiffDesc, giDiffDesc.debugName);
+        if (giDiffuseDummyTexture == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the compose pass GI diffuse dummy");
+            return false;
+        }
+        giDiffuseDummyCleared = false;
+
         if (!CreateFallbackGiComposeSet())
         {
             return false;
@@ -2126,7 +2140,7 @@ bool RhiRtComposePass::CreateFallbackGiComposeLayout()
 bool RhiRtComposePass::CreateFallbackGiComposeSet()
 {
     nvrhi::BindingSetDesc giFallbackDesc;
-    giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, opticalDummyTexture));
+    giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, giDiffuseDummyTexture));
     giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, opticalDummyTexture));
     giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, opticalDummyTexture));
     fallbackGiComposeSet = device->createBindingSet(giFallbackDesc, fallbackGiComposeLayout);
@@ -2471,6 +2485,14 @@ void RhiRtComposePass::EnsureDummyTexturesCleared(nvrhi::ICommandList *pCommandL
         pCommandList->setTextureState(opticalDummyTexture, nvrhi::AllSubresources,
                                       nvrhi::ResourceStates::NonPixelShaderResource);
         opticalDummyCleared = true;
+    }
+
+    if (!giDiffuseDummyCleared && giDiffuseDummyTexture != nullptr)
+    {
+        pCommandList->clearTextureUInt(giDiffuseDummyTexture, nvrhi::AllSubresources, 0u);
+        pCommandList->setTextureState(giDiffuseDummyTexture, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::NonPixelShaderResource);
+        giDiffuseDummyCleared = true;
     }
 
     EnsureReactiveDummyCleared(pCommandList);

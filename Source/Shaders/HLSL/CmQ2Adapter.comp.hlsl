@@ -486,7 +486,7 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
     const int2 regPix = getRegularPixFromCheckerboardPix(pix);
     const bool useFg = (globalUniform.finalGatherParams.x != 0u);
     const float3 diffuse = texelFetchUnfilteredDirect(pix);
-    const float3 fgIndir = useFg ? g_giUpscaledDiffuse.Load(int3(regPix, 0)).rgb : (float3)0.0;
+    const float3 fgIndir = useFg ? q2LoadGiUpscaledDiffuse(regPix) : (float3)0.0;
     float3 directSpec = texelFetchUnfilteredSpecular(pix);
     float3 indirectSpec = useFg
         ? g_giUpscaledSpecular.Load(int3(regPix, 0)).rgb

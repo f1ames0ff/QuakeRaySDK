@@ -213,6 +213,10 @@ public:
         cloudShadowBinding.SetTexture(texture, sampler);
     }
 
+    nvrhi::IBindingLayout *GetCloudShadowLayout() const { return cloudShadowBinding.GetLayout(); }
+    nvrhi::IBindingSet *GetCloudShadowSet() const { return cloudShadowBinding.GetSet(); }
+    void BarrierRadianceCache(nvrhi::ICommandList *pCommandList) const;
+
     // The module's set-6 layout and one slot's light set, handed over read-only to the
     // indirect-lighting sibling (RhiRtIndirectPass, A4.3): that pass declares the same layout handle
     // at its own position 6 and binds the set below instead of wrapping the engine's light buffers a

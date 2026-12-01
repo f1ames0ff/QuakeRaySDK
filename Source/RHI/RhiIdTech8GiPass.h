@@ -47,6 +47,8 @@ public:
     static constexpr uint32_t MAX_FRAMES_IN_FLIGHT = qray::MAX_FRAMES_IN_FLIGHT;
     static constexpr uint32_t VERTEX_DATA_BUFFER_COUNT = 7;
     static constexpr uint32_t FB_INPUT_COUNT = 15;
+    static constexpr uint32_t MAX_WRC_WARMUP_CELLS = 8192u;
+    static constexpr uint32_t WRC_WARMUP_CELL_STRIDE = 32u;
 
     struct CreateDesc
     {
@@ -136,6 +138,8 @@ private:
     bool CreateFallbackTextures();
     bool LoadAndCreatePipelines();
     bool CreateGiPipeline();
+    bool CreateWrcWarmupResources();
+    bool CreateWrcWarmupPipelines();
     bool CreateDenoiseAndUpscalePipelines();
     bool CreateSsdoPipelines();
     bool EnsureScreenHistoryTargets(uint32_t width, uint32_t height);
@@ -153,6 +157,8 @@ private:
                                       uint32_t stride);
     bool EnsureUpscaleSet(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot, bool ssdoEnabled);
     bool EnsureSsdoSets(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot);
+    void BarrierWrcWarmupBuffers(nvrhi::ICommandList *pCommandList);
+    void DispatchWrcWarmup(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, FrameTarget &target);
     void DispatchFinalGather(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                              FrameTarget &target, uint32_t width, uint32_t height, uint32_t fgStep);
     void DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
@@ -164,6 +170,8 @@ private:
     void RefreshComposeSets(uint32_t frameIndex, bool finalGatherEnabled, bool ssdoEnabled);
     void RetireBindingSet(nvrhi::BindingSetHandle &set);
     void RetireTexture(nvrhi::TextureHandle &tex);
+    void RetireBuffer(nvrhi::BufferHandle &buf);
+    void RetireFgTextures();
     void RetireAndClearOwnedTextures();
     void ClearPendingTextures(nvrhi::ICommandList *pCommandList);
 
@@ -187,35 +195,54 @@ private:
     nvrhi::BindingLayoutHandle denoiseLayout;
     nvrhi::BindingLayoutHandle upscaleLayout;
     nvrhi::BindingLayoutHandle pushConstantLayout;
+    nvrhi::BindingLayoutHandle wrcWarmupPrepLayout;
+    nvrhi::BindingLayoutHandle wrcWarmupShadeLayout;
     nvrhi::BindingLayoutHandle ssdoTraceLayout;
     nvrhi::BindingLayoutHandle ssdoDenoiseLayout;
     nvrhi::BindingLayoutHandle composeBindingLayout;
 
     nvrhi::ShaderHandle finalGatherShader;
+    nvrhi::ShaderHandle wrcWarmupPrepShader;
+    nvrhi::ShaderHandle wrcWarmupShadeShader;
     nvrhi::ShaderHandle giDenoiseShader;
     nvrhi::ShaderHandle giUpscaleShader;
     nvrhi::ShaderHandle ssdoTraceShader;
     nvrhi::ShaderHandle ssdoDenoiseShader;
 
     nvrhi::ComputePipelineHandle finalGatherPipeline;
+    nvrhi::ComputePipelineHandle wrcWarmupPrepPipeline;
+    nvrhi::ComputePipelineHandle wrcWarmupShadePipeline;
     nvrhi::ComputePipelineHandle giDenoisePipeline;
     nvrhi::ComputePipelineHandle giUpscalePipeline;
     nvrhi::ComputePipelineHandle ssdoTracePipeline;
     nvrhi::ComputePipelineHandle ssdoDenoisePipeline;
 
+    nvrhi::BufferHandle wrcWarmupCells;
+    nvrhi::BufferHandle wrcWarmupIndirectArgs;
+    nvrhi::BufferHandle wrcWarmupDispatchArgsBuf;
+    nvrhi::BindingSetHandle wrcWarmupPrepSet;
+    nvrhi::BindingSetHandle wrcWarmupShadeSet;
+
     nvrhi::TextureHandle fallbackBlackTex;
+    nvrhi::TextureHandle fallbackBlackUIntTex;
     nvrhi::TextureHandle fallbackSsdoTex;
     nvrhi::TextureHandle fallbackZeroRgTex;
 
     nvrhi::TextureHandle screenRadianceHistory[2];
-    nvrhi::TextureHandle fgDiffuseShY;
-    nvrhi::TextureHandle fgDiffuseCoCg;
+    nvrhi::TextureHandle fgDiffuseShR;
+    nvrhi::TextureHandle fgDiffuseShG;
+    nvrhi::TextureHandle fgDiffuseShB;
+    nvrhi::TextureHandle fgDiffuseMeta;
     nvrhi::TextureHandle fgSpecularRaw;
-    nvrhi::TextureHandle fgDiffuseShYH;
-    nvrhi::TextureHandle fgDiffuseCoCgH;
+    nvrhi::TextureHandle fgDiffuseShRH;
+    nvrhi::TextureHandle fgDiffuseShGH;
+    nvrhi::TextureHandle fgDiffuseShBH;
+    nvrhi::TextureHandle fgDiffuseMetaH;
     nvrhi::TextureHandle fgSpecularH;
-    nvrhi::TextureHandle fgDiffuseShYDenoised;
-    nvrhi::TextureHandle fgDiffuseCoCgDenoised;
+    nvrhi::TextureHandle fgDiffuseShRDenoised;
+    nvrhi::TextureHandle fgDiffuseShGDenoised;
+    nvrhi::TextureHandle fgDiffuseShBDenoised;
+    nvrhi::TextureHandle fgDiffuseMetaDenoised;
     nvrhi::TextureHandle fgSpecularDenoised;
 
     nvrhi::TextureHandle giUpscaledDiffuse[2];

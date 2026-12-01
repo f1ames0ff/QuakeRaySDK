@@ -1666,6 +1666,94 @@ bool RunScenario10Wave2FullAsyncCompute(SmokeHarness &h)
                    "Scenario 10 zero validation errors under Async Compute");
 }
 
+bool UploadDirectionalSpot(QrInstance instance, uint64_t uniqueID, const float pos[3],
+                           const float rawDir[3], const float color[3])
+{
+    const float len = std::sqrt(rawDir[0] * rawDir[0] + rawDir[1] * rawDir[1] + rawDir[2] * rawDir[2]);
+    const float invLen = len > 1e-6f ? (1.0f / len) : 1.0f;
+    QrSpotLightUploadInfo spot = {};
+    spot.uniqueID = uniqueID;
+    spot.color = { { color[0], color[1], color[2] } };
+    spot.position = { { pos[0], pos[1], pos[2] } };
+    spot.direction = { { rawDir[0] * invLen, rawDir[1] * invLen, rawDir[2] * invLen } };
+    spot.radius = 0.20f;
+    spot.angleInner = 0.25f;
+    spot.angleOuter = 0.55f;
+    return CheckQr(qrUploadSpotLight(instance, &spot), "upload directional spot light");
+}
+
+bool RunScenario11W31RgbShAndWrcWarmup(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    auto uploadSideWallSpots = [&](uint32_t) -> bool {
+        const float leftPos[3] = { -1.8f, 3.8f, 2.2f };
+        const float leftDir[3] = { -1.0f, 0.0f, 0.25f };
+        const float rightPos[3] = { 1.8f, 3.8f, 2.2f };
+        const float rightDir[3] = { 1.0f, 0.0f, 0.25f };
+        const float whiteCol[3] = { 48.0f, 48.0f, 48.0f };
+        return UploadDirectionalSpot(h.Instance(), 9601ull, leftPos, leftDir, whiteCol) &&
+               UploadDirectionalSpot(h.Instance(), 9602ull, rightPos, rightDir, whiteCol);
+    };
+
+    // Keep LightVolume disabled so only Final Gather's W3.1 WRC camera-warmup
+    // queue can populate and serve cache entries across frames.
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.lightVolumeEnabled = 0u;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.finalGatherEnabled = 1u;
+    illum.finalGatherQuality = 0u;
+    illum.ssdoEnabled = 1u;
+    illum.ssdoStrength = 1.0f;
+    illum.ssdoRadius = 0.45f;
+
+    Rgba16fImage imgDirect;
+    QrDrawFrameIlluminationParams illumDirect = illum;
+    illumDirect.finalGatherEnabled = 0u;
+    illumDirect.radianceCacheEnabled = 0u;
+    if (!h.RunFramesAndCapture(4u, eye, &illumDirect, kWidth, kHeight, false, uploadSideWallSpots, imgDirect))
+    {
+        return false;
+    }
+
+    Rgba16fImage img;
+    QrFrameStats stats = {};
+    if (!h.RunFramesAndCapture(10u, eye, &illum, kWidth, kHeight, false, uploadSideWallSpots, img) ||
+        !h.CollectRayStats(eye, &illum, false, uploadSideWallSpots, stats))
+    {
+        return false;
+    }
+
+    const RoiStats directL = AnalyzeRoi(imgDirect, 60u, 225u, 190u, 320u);
+    const RoiStats directR = AnalyzeRoi(imgDirect, 450u, 225u, 580u, 320u);
+    const RoiStats leftFloor = AnalyzeRoi(img, 60u, 225u, 190u, 320u);
+    const RoiStats rightFloor = AnalyzeRoi(img, 450u, 225u, 580u, 320u);
+    const uint32_t cacheHits = stats.raysPerCategory[6];
+    const uint32_t cacheMisses = stats.raysPerCategory[7];
+    const uint32_t totalCacheLookups = cacheHits + cacheMisses;
+    const double missRate = totalCacheLookups > 0u ? (double(cacheMisses) / double(totalCacheLookups)) : 1.0;
+
+    std::printf("Scenario 11 (W3.1 RGB-SH + WRC Warmup): directL=%.3f->(%.3f,%.3f,%.3f) "
+                "directR=%.3f->(%.3f,%.3f,%.3f) wrcHit=%u wrcMiss=%u missRate=%.2f%%\n",
+                directL.meanLum, leftFloor.meanR, leftFloor.meanG, leftFloor.meanB,
+                directR.meanLum, rightFloor.meanR, rightFloor.meanG, rightFloor.meanB,
+                cacheHits, cacheMisses, missRate * 100.0);
+
+    return Require(leftFloor.meanLum > directL.meanLum * 1.4 &&
+                   rightFloor.meanLum > directR.meanLum * 1.4,
+                   "Scenario 11 RGB-SH Final Gather illuminates indirect floor bounce") &&
+           Require(leftFloor.meanR > leftFloor.meanB * 1.15,
+                   "Scenario 11 left floor receives red directional RGB-SH bounce") &&
+           Require(rightFloor.meanB > rightFloor.meanR * 1.15,
+                   "Scenario 11 right floor receives blue directional RGB-SH bounce") &&
+           Require(cacheHits > 0u && missRate < 0.05,
+                   "Scenario 11 WRC camera warmup achieves <5% miss rate without LightVolume") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 11 zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1693,6 +1781,7 @@ int main(int argc, char **argv)
                     RunScenario8FinalGatherQuarterResSwitch(harness) &&
                     RunScenario9SsdoMicroOcclusion(harness) &&
                     RunScenario10Wave2FullAsyncCompute(harness) &&
+                    RunScenario11W31RgbShAndWrcWarmup(harness) &&
                     Require(harness.ValidationErrors() == 0u, "zero Vulkan/NVRHI validation errors overall");
 
     harness.Shutdown();
@@ -1701,6 +1790,6 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "qray_idtech8_lighting_gpu FAILED\n");
         return 1;
     }
-    std::printf("qray_idtech8_lighting_gpu PASSED (all 10 scenarios clean)\n");
+    std::printf("qray_idtech8_lighting_gpu PASSED (all 11 scenarios clean)\n");
     return 0;
 }

@@ -632,7 +632,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
             const float3 diffuse = filtered_hf;
             float3 indirect = useFg
-                ? g_giUpscaledDiffuse.Load(int3(regPix, 0)).rgb
+                ? q2LoadGiUpscaledDiffuse(regPix)
                 : q2SHToIrradiance(filtered_lf, normal);
 
             // Blend ultra-rough specular into total irradiance (direct + indirect) near 1.0
