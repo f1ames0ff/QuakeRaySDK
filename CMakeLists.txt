@@ -101,6 +101,7 @@ set(renderer_SOURCES
     Source/PortalList.cpp
     Source/TextureObserver.cpp
     Source/RayStats.cpp
+    Source/VolumetricSmoke.cpp
     Source/RHI/NvrhiContext.cpp
     Source/RHI/NvrhiFrameSkeleton.cpp
     Source/RHI/NvrhiRequirements.cpp
@@ -124,6 +125,7 @@ set(renderer_SOURCES
     Source/RHI/RhiRtDirectPass.cpp
     Source/RHI/RhiRtGodRaysPass.cpp
     Source/RHI/RhiLightShaftVolumePass.cpp
+    Source/RHI/RhiVolumetricSmokePass.cpp
     Source/RHI/RhiGpuParticlePass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
     Source/RHI/RhiRtPrimaryPass.cpp
@@ -630,6 +632,38 @@ if(QR_BUILD_TESTS)
     )
     add_test(NAME qray_light_shaft_tests COMMAND qray_light_shaft_tests)
     set_tests_properties(qray_light_shaft_tests PROPERTIES TIMEOUT 300 ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~")
+
+    add_executable(qray_volumetric_smoke_tests
+        Tests/VolumetricSmokeTests.cpp
+    )
+    target_compile_features(qray_volumetric_smoke_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_volumetric_smoke_tests PRIVATE
+        Include
+        Source
+    )
+    target_link_libraries(qray_volumetric_smoke_tests PRIVATE renderer)
+    if(WIN32)
+        target_link_libraries(qray_volumetric_smoke_tests PRIVATE user32)
+    endif()
+    add_test(NAME qray_volumetric_smoke_tests COMMAND qray_volumetric_smoke_tests)
+    set_tests_properties(qray_volumetric_smoke_tests PROPERTIES TIMEOUT 120 ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~")
+
+    add_executable(qray_volumetric_smoke_gpu
+        Tests/VolumetricSmokeGpu.cpp
+    )
+    target_compile_features(qray_volumetric_smoke_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_volumetric_smoke_gpu PRIVATE
+        Include
+        Source
+    )
+    target_link_libraries(qray_volumetric_smoke_gpu PRIVATE renderer nvrhi_vk nvrhi)
+    if(WIN32)
+        target_link_libraries(qray_volumetric_smoke_gpu PRIVATE user32)
+    endif()
+    add_test(NAME qray_volumetric_smoke_gpu COMMAND qray_volumetric_smoke_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_volumetric_smoke_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
     add_executable(qray_gpu_particles_tests
         Tests/GpuParticlesTests.cpp

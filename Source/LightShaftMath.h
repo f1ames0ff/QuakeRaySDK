@@ -29,6 +29,7 @@ inline constexpr float kLightShaftMinExplicitReachMeters = 0.5f;
 inline constexpr float kLightShaftMaxReachMeters = 25.0f;
 inline constexpr float kLightShaftMinVolumeFarMeters = 16.0f;
 inline constexpr float kLightShaftDefaultVolumeFarMeters = 25.0f;
+inline constexpr float kVolumetricSmokeMinVolumeFarMeters = 50.0f;
 inline constexpr float kLightShaftDefaultFalloff = 1.0f;
 inline constexpr float kLightShaftMinFalloff = 0.01f;
 inline constexpr float kLightShaftMaxFalloff = 4.0f;
@@ -38,7 +39,8 @@ inline float ResolveVolumetricCameraFar(bool legacyVolumeOn,
                                         float volumetricFar,
                                         float cameraNear,
                                         float cameraFar,
-                                        bool lightShaftsRequested)
+                                        bool lightShaftsRequested,
+                                        bool volumetricSmokeRequested = false)
 {
     const float safeNear = std::max(cameraNear, 2.5e-5f);
     const bool hasExplicitFar = std::isfinite(volumetricFar) && volumetricFar > safeNear;
@@ -64,6 +66,11 @@ inline float ResolveVolumetricCameraFar(bool legacyVolumeOn,
     else if (hasExplicitFar)
     {
         farTarget = volumetricFar;
+    }
+
+    if (volumetricSmokeRequested)
+    {
+        farTarget = std::max(farTarget, kVolumetricSmokeMinVolumeFarMeters);
     }
 
     const float clampedFar = std::isfinite(cameraFar) ? std::min(cameraFar, farTarget) : farTarget;

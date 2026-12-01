@@ -43,8 +43,10 @@
 #include "VulkanDevice.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 #include "QrException.h"
 #include "Const.h"
@@ -73,6 +75,7 @@
 #include "RHI/RhiRtDirectPass.h"
 #include "RHI/RhiGpuParticlePass.h"
 #include "RHI/RhiLightShaftVolumePass.h"
+#include "RHI/RhiVolumetricSmokePass.h"
 #include "RHI/RhiRtGodRaysPass.h"
 #include "RHI/RhiRtIndirectPass.h"
 #include "RHI/RhiRtPrimaryPass.h"
@@ -95,6 +98,55 @@ uint32_t QueryMaxSupportedAnisotropy(const PhysicalDevice &physDevice)
     return raw >= 1.0f ? static_cast<uint32_t>(raw) : 1u;
 }
 
+QrSmokeRenderMode ResolveDefaultSmokeRenderMode()
+{
+    if (const char *envSmokeMode = std::getenv("QRAY_SMOKE_MODE"))
+    {
+        const std::string_view modeView(envSmokeMode);
+        if (modeView == "legacy" || modeView == "0")
+        {
+            return QR_SMOKE_RENDER_MODE_LEGACY;
+        }
+        if (modeView == "volumetric" || modeView == "1")
+        {
+            return QR_SMOKE_RENDER_MODE_VOLUMETRIC;
+        }
+    }
+    return QR_SMOKE_RENDER_MODE_VOLUMETRIC;
+}
+
+}
+
+void VulkanDevice::InitVolumetricSmokePass(
+    const QrInstanceCreateInfo *info, nvrhi::ITexture *blueNoiseTexture)
+{
+    rhiVolumetricSmokePass = std::make_shared<RhiVolumetricSmokePass>();
+    RhiVolumetricSmokePass::CreateInfo smokeInfo;
+    smokeInfo.device = nvrhi->GetDevice();
+    smokeInfo.frameContext = rhiFrameContext.get();
+    smokeInfo.textureTable = rhiTextureTable.get();
+    smokeInfo.lightLayout = rhiRtDirectPass->GetLightLayout();
+    smokeInfo.shaderFolderPath = info->pShaderFolderPath;
+    smokeInfo.print = [this](const char *pMessage) { Print(pMessage); };
+    if (!rhiVolumetricSmokePass->Create(smokeInfo))
+    {
+        rhiVolumetricSmokePass.reset();
+        Print("Warning: RHI: volumetric smoke pass unavailable, using legacy fallback");
+        return;
+    }
+    (void)blueNoiseTexture;
+}
+
+void VulkanDevice::ConnectVolumetricSmokeEnvironment()
+{
+    if (rhiVolumetricSmokePass != nullptr &&
+        rhiProceduralSkyPass != nullptr &&
+        rhiProceduralSkyPass->IsCreated())
+    {
+        rhiVolumetricSmokePass->SetEnvironmentCubemap(
+            rhiProceduralSkyPass->GetEnvironmentTexture(),
+            rhiProceduralSkyPass->GetCubemapSampler());
+    }
 }
 
 void VulkanDevice::InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo *info)
@@ -228,6 +280,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
     , rayCullBackFacingTriangles( info->rayCullBackFacingTriangles )
     , allowGeometryWithSkyFlag( info->allowGeometryWithSkyFlag )
     , rasterizedVertexColorGamma( info->rasterizedVertexColorGamma != 0 )
+    , smokeRenderMode( ResolveDefaultSmokeRenderMode() )
     , previousFrameTime( -1.0 / 60.0 )
     , currentFrameTime( 0 )
 {
@@ -552,6 +605,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                             {
                                 rhiRtGodRaysPass->SetBlueNoiseTexture(blueNoiseTexture);
                             }
+                            InitVolumetricSmokePass(info, blueNoiseTexture);
                         }
                     }
                 }
@@ -589,6 +643,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                                                              rhiProceduralSkyPass->GetEnvironmentTexture(),
                                                              rhiProceduralSkyPass->GetCubemapSampler());
                     }
+                    ConnectVolumetricSmokeEnvironment();
                 }
 
                 {
@@ -643,6 +698,8 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                 frameMode,
                 [this](const char *pMessage) { Print(pMessage); });
 
+            nvrhiFrameSkeleton->SetLightShaftVolumePass(rhiLightShaftVolumePass.get());
+            nvrhiFrameSkeleton->SetVolumetricSmokePass(rhiVolumetricSmokePass.get());
             WireOpticalPassesToSkeleton();
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
             swapchain->Subscribe(nvrhiFrameSkeleton);
@@ -721,6 +778,7 @@ void VulkanDevice::Destroy() noexcept
     rhiBloomPass.reset();
     rhiRtGodRaysPass.reset();
     rhiLightShaftVolumePass.reset();
+    rhiVolumetricSmokePass.reset();
     rhiGpuParticlePass.reset();
     rhiShadowMapPass.reset();
     rhiUiPass.reset();

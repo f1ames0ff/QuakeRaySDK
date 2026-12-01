@@ -2638,8 +2638,26 @@ nvrhi::GraphicsPipelineHandle RhiRasterOverlayPass::CreateWorldPipeline(uint32_t
     desc.renderState.depthStencilState.setDepthTestEnable(depthTest || depthWrite);
     desc.renderState.depthStencilState.setDepthWriteEnable(depthWrite);
     desc.renderState.depthStencilState.setStencilEnable(false);
+    nvrhi::BlendState::RenderTarget emisBlendTarget;
+    if (blendEnable)
+    {
+        emisBlendTarget.setBlendEnable(true)
+                       .setSrcBlend(nvrhi::BlendFactor::One)
+                       .setDestBlend(nvrhi::BlendFactor::One)
+                       .setBlendOp(nvrhi::BlendOp::Add)
+                       .setSrcBlendAlpha(nvrhi::BlendFactor::One)
+                       .setDestBlendAlpha(nvrhi::BlendFactor::One)
+                       .setBlendOpAlpha(nvrhi::BlendOp::Add)
+                       .setColorWriteMask(nvrhi::ColorMask::All);
+    }
+    else
+    {
+        emisBlendTarget.setBlendEnable(false)
+                       .setColorWriteMask(nvrhi::ColorMask::All);
+    }
+
     desc.renderState.blendState.setRenderTarget(0, blendTarget);
-    desc.renderState.blendState.setRenderTarget(1, blendTarget);
+    desc.renderState.blendState.setRenderTarget(1, emisBlendTarget);
 
     // The table first, so it lands at descriptor set 0, then the rest of the sets in shader order;
     // NVRHI's legacy binding mode keeps the order the pass adds the layouts in. The world shader
@@ -2758,8 +2776,10 @@ nvrhi::GraphicsPipelineHandle RhiRasterOverlayPass::CreateSmokePipeline(uint32_t
     desc.renderState.depthStencilState.setDepthTestEnable(depthTest || depthWrite);
     desc.renderState.depthStencilState.setDepthWriteEnable(depthWrite);
     desc.renderState.depthStencilState.setStencilEnable(false);
+    const nvrhi::BlendState::RenderTarget noEmissionWrite =
+        nvrhi::BlendState::RenderTarget().setBlendEnable(false).setColorWriteMask(nvrhi::ColorMask{});
     desc.renderState.blendState.setRenderTarget(0, blendTarget);
-    desc.renderState.blendState.setRenderTarget(1, blendTarget);
+    desc.renderState.blendState.setRenderTarget(1, noEmissionWrite);
 
     // The seven sets the two stages declare, in the engine's order: the table, the world uniform,
     // the world tonemapping, the smoke set-3 hole (the only push-constant item of this pipeline),
@@ -2869,8 +2889,10 @@ nvrhi::GraphicsPipelineHandle RhiRasterOverlayPass::CreateParticlePipeline(uint3
     desc.renderState.depthStencilState.setDepthTestEnable(depthTest || depthWrite);
     desc.renderState.depthStencilState.setDepthWriteEnable(depthWrite);
     desc.renderState.depthStencilState.setStencilEnable(false);
+    const nvrhi::BlendState::RenderTarget noEmissionWrite =
+        nvrhi::BlendState::RenderTarget().setBlendEnable(false).setColorWriteMask(nvrhi::ColorMask{});
     desc.renderState.blendState.setRenderTarget(0, blendTarget);
-    desc.renderState.blendState.setRenderTarget(1, blendTarget);
+    desc.renderState.blendState.setRenderTarget(1, noEmissionWrite);
 
     desc.addBindingLayout(textureTable->GetLayout());
     desc.addBindingLayout(worldUniformLayout);
@@ -2976,8 +2998,10 @@ nvrhi::GraphicsPipelineHandle RhiRasterOverlayPass::CreateParticlePointPipeline(
     desc.renderState.depthStencilState.setDepthTestEnable(depthTest || depthWrite);
     desc.renderState.depthStencilState.setDepthWriteEnable(depthWrite);
     desc.renderState.depthStencilState.setStencilEnable(false);
+    const nvrhi::BlendState::RenderTarget noEmissionWrite =
+        nvrhi::BlendState::RenderTarget().setBlendEnable(false).setColorWriteMask(nvrhi::ColorMask{});
     desc.renderState.blendState.setRenderTarget(0, blendTarget);
-    desc.renderState.blendState.setRenderTarget(1, blendTarget);
+    desc.renderState.blendState.setRenderTarget(1, noEmissionWrite);
 
     desc.addBindingLayout(textureTable->GetLayout());
     desc.addBindingLayout(worldUniformLayout);

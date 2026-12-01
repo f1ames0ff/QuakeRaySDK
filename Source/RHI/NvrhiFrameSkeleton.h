@@ -32,6 +32,7 @@
 #include "../CpuFrameProfiler.h"
 #include "../ISwapchainDependency.h"
 #include "../RasterizedDataCollector.h"
+#include "../VolumetricSmoke.h"
 #include "RhiCloudsPass.h"
 #include "RhiGpuParticlePass.h"
 #include "RhiProceduralSkyPass.h"
@@ -57,6 +58,7 @@ class RhiRasterSkyPass;
 class RhiRtComposePass;
 class RhiRtDirectPass;
 class RhiLightShaftVolumePass;
+class RhiVolumetricSmokePass;
 class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
 class RhiRtPrimaryPass;
@@ -184,6 +186,10 @@ public:
         // particle discard reads from the uniform.
         const ParticleProxy *particleProxies = nullptr;
         uint32_t particleProxyCount = 0;
+
+        const VolumetricSmokePuff *volumetricSmokePuffs = nullptr;
+        uint32_t volumetricSmokePuffCount = 0;
+        bool volumetricSmokeEnabled = true;
 
         struct GpuParticles
         {
@@ -475,6 +481,7 @@ public:
     ~NvrhiFrameSkeleton() override;
 
     void SetLightShaftVolumePass(RhiLightShaftVolumePass *pPass) { lightShaftVolumePass = pPass; }
+    void SetVolumetricSmokePass(RhiVolumetricSmokePass *pPass) { volumetricSmokePass = pPass; }
     void SetGpuParticlePass(RhiGpuParticlePass *pPass) { gpuParticlePass = pPass; }
     void SetDistortionPass(RhiDistortionPass *pPass) { distortionPass = pPass; }
     void SetLensFlarePass(RhiLensFlarePass *pPass) { lensFlarePass = pPass; }
@@ -593,6 +600,7 @@ private:
                                            const SkyFrameInputs &sky,
                                            const ShGlobalUniform *pUniform,
                                            bool froxelSunActive,
+                                           bool lightShaftsActive,
                                            RhiRtGodRaysPass::Params &godRaysParams);
     bool RecordGodRaysAndLightShafts(nvrhi::ICommandList *pCommandList,
                                      uint32_t frameIndex,
@@ -602,7 +610,7 @@ private:
                                      RhiRtGodRaysPass::Params &godRaysParams);
     bool HasActiveGpuParticles(const SkyFrameInputs &sky) const;
     void InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverlayList, uint32_t frameIndex,
-                                    const SkyFrameInputs &sky);
+                                    const SkyFrameInputs &sky, bool hasLegacySmoke);
     void RecordComposeAndPost(nvrhi::ICommandList *commandList,
                               uint32_t frameIndex,
                               const SkyFrameInputs &sky,
@@ -765,8 +773,19 @@ private:
     RhiShadowMapPass *shadowMapPass = nullptr;
     RhiRtGodRaysPass *godRaysPass = nullptr;
     RhiLightShaftVolumePass *lightShaftVolumePass = nullptr;
+    RhiVolumetricSmokePass *volumetricSmokePass = nullptr;
     RhiGpuParticlePass *gpuParticlePass = nullptr;
 
+    bool UseVolumetricSmoke(const SkyFrameInputs &sky) const;
+    void AssignSmokeToAccelStructs(const SkyFrameInputs &sky);
+    void SetDownstreamSmokeInputs(uint32_t frameIndex, bool active);
+    void ReleaseSmokeTargets();
+    bool HasLegacySmokeDraws(uint32_t frameIndex, const SkyFrameInputs &sky) const;
+    bool HasAnyRasterOverlayDraws(const SkyFrameInputs &sky, bool hasLegacySmoke) const;
+    void PrepareVolumetricSmokeForFrame(nvrhi::ICommandList *commandList,
+                                        uint32_t frameIndex,
+                                        const SkyFrameInputs &sky,
+                                        const ShGlobalUniform *pUniform);
     void RecordGpuParticleSimulation(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                      const SkyFrameInputs &sky, bool tracedFrame);
     void ConfigureGpuParticleOverlay(uint32_t frameIndex, const SkyFrameInputs &sky, bool enabled);
