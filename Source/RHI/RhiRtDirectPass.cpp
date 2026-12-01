@@ -2541,6 +2541,30 @@ void RhiRtDirectPass::BarrierLightVolumeOutputs(nvrhi::ICommandList *pCommandLis
     pCommandList->commitBarriers();
 }
 
+void RhiRtDirectPass::BarrierRadianceCache(nvrhi::ICommandList *pCommandList) const
+{
+    if (pCommandList == nullptr)
+    {
+        return;
+    }
+
+    bool anyBarrier = false;
+    if (radianceCache != nullptr)
+    {
+        pCommandList->setBufferState(radianceCache, nvrhi::ResourceStates::UnorderedAccess);
+        anyBarrier = true;
+    }
+    if (radianceCacheActiveTags != nullptr)
+    {
+        pCommandList->setBufferState(radianceCacheActiveTags, nvrhi::ResourceStates::UnorderedAccess);
+        anyBarrier = true;
+    }
+    if (anyBarrier)
+    {
+        pCommandList->commitBarriers();
+    }
+}
+
 void RhiRtDirectPass::DispatchLightVolume(nvrhi::ICommandList *pCommandList,
                                           uint32_t frameIndex,
                                           nvrhi::rt::IAccelStruct *pTopLevel,

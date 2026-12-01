@@ -692,6 +692,7 @@ struct SynthHarness
     std::array<nvrhi::TextureHandle, ShFramebuffers_Count> fb{};
     nvrhi::TextureHandle refSpecTex;
     nvrhi::TextureHandle bloomDummyTex;
+    nvrhi::TextureHandle giDiffDummyTex;
     nvrhi::TextureHandle ssdoDummyTex;
     nvrhi::TextureHandle volDummyTex;
     nvrhi::SamplerHandle clampSampler;
@@ -752,6 +753,8 @@ void SynthHarness::ClearAndPoisonResources()
     }
     cmd->clearTextureFloat(bloomDummyTex, nvrhi::AllSubresources, nvrhi::Color(0.f));
     cmd->setTextureState(bloomDummyTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    cmd->clearTextureUInt(giDiffDummyTex, nvrhi::AllSubresources, 0u);
+    cmd->setTextureState(giDiffDummyTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
     cmd->clearTextureFloat(ssdoDummyTex, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 1.f, 1.f));
     cmd->setTextureState(ssdoDummyTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
     cmd->clearTextureFloat(volDummyTex, nvrhi::AllSubresources, nvrhi::Color(0.f));
@@ -821,6 +824,10 @@ void SynthHarness::InitResources(nvrhi::IDevice *dev)
     bloomDummyTex = device->createTexture(d2);
     ssdoDummyTex = device->createTexture(d2);
 
+    nvrhi::TextureDesc d2Ui = d2;
+    d2Ui.format = nvrhi::Format::R32_UINT;
+    giDiffDummyTex = device->createTexture(d2Ui);
+
     d2.dimension = nvrhi::TextureDimension::Texture3D;
     d2.depth = 1;
     volDummyTex = device->createTexture(d2);
@@ -844,7 +851,8 @@ void SynthHarness::InitResources(nvrhi::IDevice *dev)
     tbuf.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
     tbuf.keepInitialState = true;
     tonemappingBuf = device->createBuffer(tbuf);
-    Require(refSpecTex != nullptr && bloomDummyTex != nullptr && ssdoDummyTex != nullptr && volDummyTex != nullptr &&
+    Require(refSpecTex != nullptr && bloomDummyTex != nullptr && giDiffDummyTex != nullptr &&
+            ssdoDummyTex != nullptr && volDummyTex != nullptr &&
             clampSampler != nullptr && globalUniformBuf != nullptr && testParamsBuf != nullptr &&
             tonemappingBuf != nullptr, "create aux resources");
 
@@ -1002,7 +1010,7 @@ void SynthHarness::InitPipelines(const std::filesystem::path &probeDir)
           nvrhi::BindingLayoutItem::Texture_SRV(1),
           nvrhi::BindingLayoutItem::Texture_SRV(2) });
     nvrhi::BindingSetDesc giDesc;
-    giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, bloomDummyTex));
+    giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, giDiffDummyTex));
     giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, bloomDummyTex));
     giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, ssdoDummyTex));
     giDummySet = device->createBindingSet(giDesc, giDummyLayout);

@@ -28,6 +28,7 @@
 #define Q2_RADIANCE_CACHE_MAX_SAMPLES 16u
 #define Q2_RADIANCE_CACHE_PROBE_STEPS 4u
 #define Q2_WRC_MAX_ACTIVE_CELLS 65536u
+#define Q2_WRC_MAX_WARMUP_CELLS 8192u
 
 struct RadianceCacheEntry
 {
@@ -42,6 +43,27 @@ struct ShWrcActiveCell
     uint cacheSlot;
     uint hitIndex;
 };
+
+struct ShWrcWarmupCell
+{
+    uint cacheSlot;
+    uint word0;
+    uint word1;
+    uint packedBary;
+    float3 rayOrigin;
+    uint packedDir;
+};
+
+uint q2PackWrcWarmupBary(const float2 bary)
+{
+    const float2 clean = clamp(bary, (float2)0.0, (float2)1.0);
+    return f32tof16(clean.x) | (f32tof16(clean.y) << 16u);
+}
+
+float2 q2UnpackWrcWarmupBary(const uint packed)
+{
+    return float2(f16tof32(packed & 0xFFFFu), f16tof32(packed >> 16u));
+}
 
 #if defined(DESC_SET_LIGHT_SOURCES)
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE, DESC_SET_LIGHT_SOURCES)]]

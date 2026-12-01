@@ -14,8 +14,8 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
-// Shared grid mapping, YCoCg L1 spherical harmonics, and roughness cutoff helpers
-// for the Wave 2 idTech 8-style Final Gather + separable denoiser + upscale pipeline.
+// Shared grid mapping, RGB 2-band spherical harmonics, and roughness cutoff helpers
+// for the Wave 3 idTech 8 Final Gather + separable denoiser + upscale pipeline.
 
 #ifndef FINAL_GATHER_COMMON_HLSLI_
 #define FINAL_GATHER_COMMON_HLSLI_
@@ -69,25 +69,23 @@ int2 q2FgSampleCoord(int2 fgPix, int step, uint frameId, int width, int height)
     return clamp(fgPix * step + offset, int2(0, 0), int2(max(width - 1, 0), max(height - 1, 0)));
 }
 
-void q2FgEncodeYCoCgSH(const float3 radiance, const float3 dir, const float hitDistance,
-                       out float4 outShY, out float4 outCoCgHit)
+void q2FgEncodeRgbSH(const float3 radiance, const float3 dir, const float hitDistance,
+                     out float4 outShR, out float4 outShG, out float4 outShB, out float4 outMeta)
 {
     const float3 clean = all(isfinite(radiance)) ? max(radiance, (float3)0.0) : (float3)0.0;
-    const float y = 0.25 * clean.r + 0.5 * clean.g + 0.25 * clean.b;
-    const float co = clean.r - clean.b;
-    const float cg = clean.g - 0.5 * (clean.r + clean.b);
-
     const float4 basis = float4(
         Q2_FG_SH_C0,
         Q2_FG_SH_C1 * dir.y,
         Q2_FG_SH_C1 * dir.z,
         Q2_FG_SH_C1 * dir.x) * Q2_FG_SH_NORM_FACTOR;
 
-    outShY = y * basis;
-    outCoCgHit = float4(co, cg, clamp(hitDistance, 0.0, 64.0), 1.0);
+    outShR = clean.r * basis;
+    outShG = clean.g * basis;
+    outShB = clean.b * basis;
+    outMeta = float4(clamp(hitDistance, 0.0, 64.0), 1.0, 0.0, 0.0);
 }
 
-float3 q2FgEvalYCoCgSH(const float4 shY, const float4 coCgHit, const float3 evalN)
+float3 q2FgEvalRgbSH(const float4 shR, const float4 shG, const float4 shB, const float3 evalN)
 {
     const float4 evalVec = float4(
         0.88622693,
@@ -95,17 +93,11 @@ float3 q2FgEvalYCoCgSH(const float4 shY, const float4 coCgHit, const float3 eval
         1.0233267 * evalN.z,
         1.0233267 * evalN.x);
 
-    const float evalY = max(0.0, dot(shY, evalVec));
-    const float yDc = max(shY.x / (Q2_FG_SH_C0 * Q2_FG_SH_NORM_FACTOR), 1e-4);
-    const float ratio = clamp(evalY / yDc, 0.0, 4.0);
-    const float co = coCgHit.x * ratio;
-    const float cg = coCgHit.y * ratio;
-
     const float3 rgb = float3(
-        evalY + 0.5 * co - 0.5 * cg,
-        evalY + 0.5 * cg,
-        evalY - 0.5 * co - 0.5 * cg);
-    return max(rgb, (float3)0.0);
+        dot(shR, evalVec),
+        dot(shG, evalVec),
+        dot(shB, evalVec));
+    return all(isfinite(rgb)) ? max(rgb, (float3)0.0) : (float3)0.0;
 }
 
 float q2FgRoughSpecToDiffBlend(const float roughness)

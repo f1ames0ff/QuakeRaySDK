@@ -693,8 +693,10 @@ private:
     nvrhi::SamplerHandle taauHistorySampler;
 
     nvrhi::TextureHandle opticalDummyTexture;
+    nvrhi::TextureHandle giDiffuseDummyTexture;
     nvrhi::SamplerHandle opticalDummySampler;
     bool opticalDummyCleared = false;
+    bool giDiffuseDummyCleared = false;
     nvrhi::BindingLayoutHandle fallbackGiComposeLayout;
     nvrhi::BindingSetHandle fallbackGiComposeSet;
     nvrhi::TextureHandle reactiveDummyTexture;
