@@ -24,11 +24,13 @@
 #define DESC_SET_TEXTURES 4
 #define DESC_SET_LIGHT_SOURCES 5
 #define DESC_SET_CLOUD_SHADOW 6
+#define DESC_SET_LIGHT_SHAFT_SMOKE 7
 
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "LightShafts.hlsli"
 #include "Light.hlsli"
 #include "CloudShadowWorld.hlsli"
+#include "VolumetricSmokeCommon.hlsli"
 
 [[vk::binding(0, DESC_SET_TLAS)]] RaytracingAccelerationStructure topLevelAS;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_PARAMS)]] ConstantBuffer<LightShaftVolumeParams_BT> params;
@@ -40,6 +42,11 @@
 [[vk::binding(6, DESC_SET_LIGHT_SHAFT_PARAMS)]] Texture2D<float> depthBounds;
 [[vk::binding(7, DESC_SET_LIGHT_SHAFT_PARAMS)]] Texture2D<float> prevDepthBounds;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_VOLUME), vk::image_format("rgba16f")]] RWTexture3D<float4> lightShaftVolume;
+[[vk::binding(0, DESC_SET_LIGHT_SHAFT_SMOKE)]] StructuredBuffer<ShVolumetricSmokePuff> smokePuffs;
+[[vk::binding(1, DESC_SET_LIGHT_SHAFT_SMOKE)]] StructuredBuffer<ShVolumetricSmokeLit> smokeLit;
+[[vk::binding(2, DESC_SET_LIGHT_SHAFT_SMOKE)]] StructuredBuffer<uint> smokeList;
+[[vk::binding(3, DESC_SET_LIGHT_SHAFT_SMOKE)]] Texture3D<float4> smokeNoise3D;
+[[vk::binding(4, DESC_SET_LIGHT_SHAFT_SMOKE)]] SamplerState smokeNoiseSampler;
 
 static const float PI = 3.1415926535;
 static const float QUAKES_PER_METER = 40.0;
@@ -132,7 +139,8 @@ float3 volumeRayDirection(float2 cellUv)
 
 float3 volumeFroxelJitter(int3 cell)
 {
-    if (params.temporalEnabled == 0u || params.historyValid == 0u)
+    if ((params.lightShaftCount == 0u && params.sunEnabled == 0u) ||
+        params.temporalEnabled == 0u || params.historyValid == 0u)
     {
         return float3(0.5, 0.5, 0.5);
     }
@@ -174,9 +182,10 @@ uint volumeClusterIndex(int3 cell)
     const uint zBins = max(params.zBins, 1u);
     const uint tileSizeX = max(1u, (params.volumeSizeX + tilesX - 1) / tilesX);
     const uint tileSizeY = max(1u, (params.volumeSizeY + tilesY - 1) / tilesY);
+    const uint sliceSize = max(1u, (params.volumeSizeZ + zBins - 1) / zBins);
     const uint tileX = min((uint)cell.x / tileSizeX, tilesX - 1u);
     const uint tileY = min((uint)cell.y / tileSizeY, tilesY - 1u);
-    const uint zBin = min((uint)cell.z * zBins / params.volumeSizeZ, zBins - 1u);
+    const uint zBin = min((uint)cell.z / sliceSize, zBins - 1u);
     return (zBin * tilesY + tileY) * tilesX + tileX;
 }
 
@@ -730,11 +739,204 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 center;
     volumeCellSegment(cell, jitter, segStart, segEnd, center);
     const float3 toViewer = normalize(globalUniform.cameraPosition.xyz - center);
-    float scatteringSigma = 0.0;
-    float extinctionSigma = 0.0;
-    shaftMediumSigma(center, scatteringSigma, extinctionSigma);
-    const float3 albedo = (float3)max(params.mediumAlbedo, 0.0);
-    const float3 sigmaS = albedo * scatteringSigma;
+    float fogScatteringSigma = 0.0;
+    float fogExtinctionSigma = 0.0;
+    shaftMediumSigma(center, fogScatteringSigma, fogExtinctionSigma);
+
+    const uint clusterCount = params.lightListClusterCount;
+    const uint clusterIndex = volumeClusterIndex(cell);
+
+    float macroSmokeDensity = 0.0;
+    float3 smokeTintResolved = (float3)1.0;
+    float3 smokeColoredScatter = (float3)0.0;
+    float smokeShaftVis = 1.0;
+    float avgSmokeAge = 0.5;
+    float avgSmokeWindSpeed = 0.0;
+    const float3 windDir = float3(globalUniform.smokeWindX, globalUniform.smokeWindY, globalUniform.smokeWindZ);
+
+    if (params.smokePuffCount > 0u)
+    {
+        const float segMidDist = length(0.5 * (segStart + segEnd) - globalUniform.cameraPosition.xyz);
+        const float camFade = smoothstep(0.18, 0.65, segMidDist);
+        const uint smokeCap = max(params.smokeClusterCapacity, 1u);
+        const uint smokeBase = clusterIndex * (1u + smokeCap);
+        const uint sCount = clusterCount > 0u
+            ? min(smokeList[smokeBase], smokeCap)
+            : min(params.smokePuffCount, MAX_VOLUMETRIC_SMOKE_PUFFS);
+        const float smokeG = clamp(params.smokeAnisotropyG, -0.85, 0.85);
+
+        float maxEnvW = 0.0;
+        float maxIntact = 0.0;
+        float envMassSum = 0.0;
+        float sumPeakMass = 0.0;
+        float sumAge = 0.0;
+        float sumRadius = 0.0;
+        float3 sumPuffCenter = (float3)0.0;
+        float4 sumNoise = (float4)0.0;
+        float4 sumLook = (float4)0.0;
+        float3 sumSamplePos = (float3)0.0;
+        float3 sumTint = (float3)0.0;
+        float3 sumSunLight = (float3)0.0;
+        float3 sumSunDir = (float3)0.0;
+        float sumSunWeight = 0.0;
+        float3 sumLocalDir = (float3)0.0;
+        float sumLocalWeight = 0.0;
+        float3 sumAmbient = (float3)0.0;
+        float3 sumLocalDirect = (float3)0.0;
+
+        for (uint si = 0u; si < sCount; si++)
+        {
+            const uint pIdx = clusterCount > 0u ? smokeList[smokeBase + 1u + si] : si;
+            if (pIdx >= params.smokePuffCount)
+            {
+                continue;
+            }
+
+            const ShVolumetricSmokePuff puff = smokePuffs[pIdx];
+            const float age01 = saturate(puff.ageSeedAlphaDens.x);
+            const float rem = 1.0 - age01;
+            const float lifeFade = rem * rem;
+            if (lifeFade <= 1e-4)
+            {
+                continue;
+            }
+
+            const float edgeExp = clamp(puff.lookParams.z * 0.65, 0.20, 6.0);
+            float3 samplePt = center;
+            const float kernel = smokeEvalSegmentSphereChord(
+                segStart, segEnd, puff.centerRadius.xyz, puff.centerRadius.w, edgeExp, samplePt);
+            if (kernel <= 1e-5)
+            {
+                continue;
+            }
+
+            const float alpha = max(puff.ageSeedAlphaDens.z, 0.0);
+            const float density = max(puff.ageSeedAlphaDens.w, 0.0);
+            const float puffPeakMass = lifeFade * alpha * density * clamp(puff.lookParams.w, 0.0, 8.0) * camFade;
+            const float envW = kernel * lifeFade * saturate(alpha) * camFade;
+            const float massW = kernel * puffPeakMass;
+            if (envW <= 1e-5 || massW <= 1e-5)
+            {
+                continue;
+            }
+
+            maxEnvW = max(maxEnvW, envW);
+            maxIntact = max(maxIntact, rem * saturate(envW * 2.5));
+            envMassSum += massW;
+            sumPeakMass += puffPeakMass * massW;
+            sumAge += age01 * massW;
+            sumRadius += puff.centerRadius.w * massW;
+            sumPuffCenter += puff.centerRadius.xyz * massW;
+            sumNoise += puff.noiseParams * massW;
+            sumLook += puff.lookParams * massW;
+            sumSamplePos += samplePt * massW;
+            sumTint += smokeUnpackColor(puff.packedColor) * massW;
+
+            const ShVolumetricSmokeLit lit = smokeLit[pIdx];
+            sumAmbient += lit.ambientIrradiance.rgb * massW;
+            sumSunLight += lit.sunAndSky.rgb * massW;
+            const float3 rawSunDir = float3(
+                lit.localColorAndParam[0].w,
+                lit.localColorAndParam[1].w,
+                lit.localColorAndParam[2].w);
+            const float sunLum = max(lit.sunAndSky.r, max(lit.sunAndSky.g, lit.sunAndSky.b));
+            if (dot(rawSunDir, rawSunDir) > 1e-6)
+            {
+                const float sw = max(sunLum, 0.05) * massW;
+                sumSunDir += normalize(rawSunDir) * sw;
+                sumSunWeight += sw;
+            }
+
+            [unroll]
+            for (int li = 0; li < 3; li++)
+            {
+                const float3 lc = lit.localColorAndParam[li].rgb;
+                const float lLum = max(lc.r, max(lc.g, lc.b));
+                if (lLum > 1e-6)
+                {
+                    const float lCos = -dot(lit.localDirAndDist[li].xyz, toViewer);
+                    sumLocalDirect += lc * (smokeDualLobePhase(lCos, smokeG) * massW);
+                    if (li == 0 && dot(lit.localDirAndDist[0].xyz, lit.localDirAndDist[0].xyz) > 1e-6)
+                    {
+                        sumLocalDir += normalize(lit.localDirAndDist[0].xyz) * (lLum * massW);
+                        sumLocalWeight += lLum * massW;
+                    }
+                }
+            }
+        }
+
+        if (envMassSum > 1e-5 && maxEnvW > 1e-5)
+        {
+            const float invMass = 1.0 / envMassSum;
+            avgSmokeAge = saturate(sumAge * invMass);
+            const float effectiveAge = min(avgSmokeAge, 1.0 - maxIntact);
+            const float3 avgCenter = sumPuffCenter * invMass;
+            const float avgRadius = max(sumRadius * invMass, 0.05);
+            const float4 avgNoise = sumNoise * invMass;
+            const float4 avgLook = sumLook * invMass;
+            avgSmokeWindSpeed = clamp(avgNoise.w, -25.0, 25.0);
+            const float3 avgSamplePos = sumSamplePos * invMass;
+            smokeTintResolved = sumTint * invMass;
+
+            const ShSmokeTurbulence turb = smokeEvalWorldTurbulence(
+                center, avgNoise, avgLook, windDir,
+                globalUniform.time, smokeNoise3D, smokeNoiseSampler);
+            macroSmokeDensity = smokeSculptDensity(
+                maxEnvW, envMassSum, turb.billow, turb.wisp, effectiveAge, avgLook.x, avgLook.y);
+
+            if (macroSmokeDensity > 1e-5)
+            {
+                const float3 domSunDir = dot(sumSunDir, sumSunDir) > 1e-6
+                    ? normalize(sumSunDir)
+                    : float3(0.0, 0.0, 1.0);
+                const float3 domLocDir = dot(sumLocalDir, sumLocalDir) > 1e-6
+                    ? normalize(sumLocalDir)
+                    : domSunDir;
+                const float3 shadowDir = (sumLocalWeight > sumSunWeight) ? domLocDir : domSunDir;
+                const float avgPeakMass = sumPeakMass * invMass;
+                const float overlapFactor = clamp(envMassSum / max(maxEnvW * avgPeakMass, 1e-4), 1.0, 2.5);
+                const float plumeShadowMass = avgPeakMass * overlapFactor;
+                const float selfTau = smokeEvalSelfShadowTau(
+                    avgCenter, avgRadius, avgSamplePos, shadowDir, max(avgRadius * 1.35, 0.75), plumeShadowMass,
+                    avgNoise, avgLook, windDir, globalUniform.time,
+                    params.smokeMacroExtinctionScale, smokeNoise3D, smokeNoiseSampler);
+                const float localCoreTau =
+                    macroSmokeDensity * max(params.smokeMacroExtinctionScale, 0.0) * min(avgRadius * 0.25, 0.35);
+                const float tintPeak = clamp(
+                    max(smokeTintResolved.r, max(smokeTintResolved.g, smokeTintResolved.b)), 0.05, 1.0);
+                const float effAlbedo = saturate(tintPeak * max(params.smokeScatterAlbedo, 0.05));
+                const float effAlbedo2 = effAlbedo * effAlbedo;
+                const float shadowPenetration = 1.0 - 0.62 * effAlbedo2;
+                const float totalSelfTau = (selfTau + localCoreTau * 0.50) * shadowPenetration;
+
+                const float msA = clamp(params.smokeMultiScatterAtten, 0.2, 0.85);
+                const float singleSunVis = exp(-totalSelfTau);
+                const float singleLocVis = exp(-totalSelfTau * 0.75);
+                const float msOrderGain = lerp(0.18, 1.15, effAlbedo2);
+                const float msFillVis = msA * msOrderGain * exp(-totalSelfTau * 0.35) * (1.0 - exp(-totalSelfTau));
+                const float isoPhase = 1.0 / (4.0 * SMOKE_VOL_PI);
+                smokeShaftVis = singleSunVis;
+
+                const float sunCos = -dot(domSunDir, toViewer);
+                const float sunPhase = smokeDualLobePhase(sunCos, smokeG);
+                const float3 avgSun = sumSunLight * invMass;
+                const float3 singleDirect = avgSun * (sunPhase * singleSunVis) + (sumLocalDirect * invMass) * singleLocVis;
+
+                const float3 msRaw = avgSun * (isoPhase * msFillVis);
+                const float msLum = dot(msRaw, float3(0.2126, 0.7152, 0.0722));
+                const float3 multiScatterFill = lerp((float3)msLum, msRaw, 0.65) * smokeTintResolved;
+
+                const float3 ambientIrr = (sumAmbient * invMass) * lerp(0.65, 1.12, turb.wisp);
+
+                smokeColoredScatter = (singleDirect + ambientIrr + multiScatterFill) * smokeTintResolved;
+            }
+        }
+    }
+
+    const float macroSmokeScatter = macroSmokeDensity * max(params.smokeMacroScatteringScale, 0.0);
+    const float macroSmokeExtinct = macroSmokeDensity * max(params.smokeMacroExtinctionScale, 0.0);
+    const float scatteringSigma = fogScatteringSigma + macroSmokeScatter;
+    const float extinctionSigma = fogExtinctionSigma + macroSmokeExtinct;
 
     if (params.debugMode == 1u)
     {
@@ -748,86 +950,88 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    float3 radiance = params.mediumEmissive.rgb;
+    float3 shaftOnlyRadiance = (float3)0;
+    float3 sunRadiance = (float3)0;
 
     const uint shaftCount = min(params.lightShaftCount, (uint)MAX_LIGHT_SHAFTS);
-    const uint clusterCount = params.lightListClusterCount;
-    const uint clusterIndex = volumeClusterIndex(cell);
     const uint listBase = clusterIndex * (1u + params.lightListCapacity);
     const uint loopCount = clusterCount > 0u
         ? min(lightList[listBase], params.lightListCapacity)
         : shaftCount;
 
-    if (params.temporalEnabled != 0u)
+    if (shaftCount > 0u)
     {
-        uint rng = shaftPcgHash((uint)cell.x + 1973u * (uint)cell.y + 9277u * (uint)cell.z +
-                                26699u * globalUniform.frameId);
-        float3 selRad = (float3)0;
-        float3 selEvalPos = center;
-        float3 selVisTarget = center;
-        float selWeight = 0.0;
-        float weightSum = 0.0;
-
-        for (uint i = 0; i < loopCount; i++)
+        if (params.temporalEnabled != 0u)
         {
-            const uint shaftIndex = clusterCount > 0u ? lightList[listBase + 1u + i] : i;
-            if (shaftIndex >= shaftCount)
+            uint rng = shaftPcgHash((uint)cell.x + 1973u * (uint)cell.y + 9277u * (uint)cell.z +
+                                    26699u * globalUniform.frameId);
+            float3 selRad = (float3)0;
+            float3 selEvalPos = center;
+            float3 selVisTarget = center;
+            float selWeight = 0.0;
+            float weightSum = 0.0;
+
+            for (uint i = 0; i < loopCount; i++)
             {
-                continue;
+                const uint shaftIndex = clusterCount > 0u ? lightList[listBase + 1u + i] : i;
+                if (shaftIndex >= shaftCount)
+                {
+                    continue;
+                }
+
+                const float2 areaRnd = float2(shaftRand01(rng), shaftRand01(rng));
+                float3 candRad;
+                float3 candEvalPos;
+                float3 candVisTarget;
+                if (!evaluateShaftCandidate(params.lightShafts[shaftIndex], segStart, segEnd,
+                                            jitter.z, toViewer, areaRnd, true,
+                                            candRad, candEvalPos, candVisTarget))
+                {
+                    continue;
+                }
+
+                const float w = max(candRad.r, max(candRad.g, candRad.b));
+                weightSum += w;
+                if (shaftRand01(rng) * weightSum < w)
+                {
+                    selRad = candRad;
+                    selEvalPos = candEvalPos;
+                    selVisTarget = candVisTarget;
+                    selWeight = w;
+                }
             }
 
-            const float2 areaRnd = float2(shaftRand01(rng), shaftRand01(rng));
-            float3 candRad;
-            float3 candEvalPos;
-            float3 candVisTarget;
-            if (!evaluateShaftCandidate(params.lightShafts[shaftIndex], segStart, segEnd,
-                                        jitter.z, toViewer, areaRnd, true,
-                                        candRad, candEvalPos, candVisTarget))
+            if (selWeight > 0.0)
             {
-                continue;
-            }
-
-            const float w = max(candRad.r, max(candRad.g, candRad.b));
-            weightSum += w;
-            if (shaftRand01(rng) * weightSum < w)
-            {
-                selRad = candRad;
-                selEvalPos = candEvalPos;
-                selVisTarget = candVisTarget;
-                selWeight = w;
-            }
-        }
-
-        if (selWeight > 0.0)
-        {
-            const float vis = lightShaftVisibility(selEvalPos, selVisTarget);
-            if (vis > 0.0)
-            {
-                radiance += selRad * (vis * (weightSum / selWeight));
-            }
-        }
-    }
-    else
-    {
-        for (uint i = 0; i < loopCount; i++)
-        {
-            const uint shaftIndex = clusterCount > 0u ? lightList[listBase + 1u + i] : i;
-            if (shaftIndex >= shaftCount)
-            {
-                continue;
-            }
-
-            float3 candRad;
-            float3 candEvalPos;
-            float3 candVisTarget;
-            if (evaluateShaftCandidate(params.lightShafts[shaftIndex], segStart, segEnd,
-                                       jitter.z, toViewer, float2(0.5, 0.5), false,
-                                       candRad, candEvalPos, candVisTarget))
-            {
-                const float vis = lightShaftVisibility(candEvalPos, candVisTarget);
+                const float vis = lightShaftVisibility(selEvalPos, selVisTarget);
                 if (vis > 0.0)
                 {
-                    radiance += candRad * vis;
+                    shaftOnlyRadiance += selRad * (vis * (weightSum / selWeight));
+                }
+            }
+        }
+        else
+        {
+            for (uint i = 0; i < loopCount; i++)
+            {
+                const uint shaftIndex = clusterCount > 0u ? lightList[listBase + 1u + i] : i;
+                if (shaftIndex >= shaftCount)
+                {
+                    continue;
+                }
+
+                float3 candRad;
+                float3 candEvalPos;
+                float3 candVisTarget;
+                if (evaluateShaftCandidate(params.lightShafts[shaftIndex], segStart, segEnd,
+                                           jitter.z, toViewer, float2(0.5, 0.5), false,
+                                           candRad, candEvalPos, candVisTarget))
+                {
+                    const float vis = lightShaftVisibility(candEvalPos, candVisTarget);
+                    if (vis > 0.0)
+                    {
+                        shaftOnlyRadiance += candRad * vis;
+                    }
                 }
             }
         }
@@ -847,10 +1051,26 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
 
         visibility *= getCloudSunTransmittance(center, sunDirection, true);
-        radiance += params.sunColor.rgb * visibility * shaftPhase(dot(sunDirection, toViewer), 0.5);
+        sunRadiance += params.sunColor.rgb * visibility * shaftPhase(dot(sunDirection, toViewer), 0.5);
     }
 
-    float4 current = float4(radiance * sigmaS, extinctionSigma);
+    const float shaftIntensity = max(params.lightShaftIntensity, 0.0);
+    const float3 albedo = (float3)max(params.mediumAlbedo, 0.0);
+    const float3 fogInScatter = (params.mediumEmissive.rgb + shaftOnlyRadiance + sunRadiance) *
+                                (shaftIntensity * albedo * fogScatteringSigma);
+    const float smokeAlbedo = max(params.smokeScatterAlbedo, 0.05);
+    float3 smokeInScatter = (float3)0.0;
+    if (macroSmokeExtinct > 1e-6)
+    {
+        const float3 shaftCoupled =
+            min(shaftOnlyRadiance * (shaftIntensity * 0.10), (float3)0.50) * smokeShaftVis * smokeTintResolved;
+        const float scatterRatio = macroSmokeScatter / macroSmokeExtinct;
+        const float3 rawSourceRad = (smokeColoredScatter + shaftCoupled) * (smokeAlbedo * scatterRatio);
+        const float3 compressedSourceRad = smokeCompressSourceRadiance(rawSourceRad, smokeTintResolved);
+        smokeInScatter = compressedSourceRad * macroSmokeExtinct;
+    }
+
+    float4 current = float4(fogInScatter + smokeInScatter, extinctionSigma);
 
     if (params.debugMode == 2u)
     {
@@ -869,11 +1089,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (params.temporalEnabled != 0u && params.historyValid != 0u && params.mediumHistoryWeight > 0.0)
     {
+        const float smokeFraction = saturate(macroSmokeExtinct / max(extinctionSigma, 1e-5));
+        const float3 historyPos = center - windDir * clamp(avgSmokeWindSpeed * 0.014 * smokeFraction, -0.25, 0.25);
         float4 history = (float4)0;
         float edgeFade = 0.0;
-        if (sampleVolumeHistory(cell, center, history, edgeFade))
+        if (sampleVolumeHistory(cell, historyPos, history, edgeFade))
         {
-            const float weight = saturate(params.mediumHistoryWeight) * edgeFade;
+            const float fogWeight = saturate(params.mediumHistoryWeight);
+            const float smokeWeight = min(fogWeight, 0.15);
+            const float weight = lerp(fogWeight, smokeWeight, smokeFraction) * edgeFade;
             current.rgb = lerp(current.rgb, max(history.rgb, (float3)0.0), weight);
             current.a = lerp(current.a, max(history.a, 0.0), weight);
         }

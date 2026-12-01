@@ -111,8 +111,8 @@
 [74] offset 968 float32
 [75] offset 972 float32
 [76] offset 976 uint32
-[77] offset 980 uint32
-[78] offset 984 uint32
+[77] offset 980 float32
+[78] offset 984 float32
 [79] offset 988 uint32
 [80] offset 992 uint32
 [81] offset 996 float32
@@ -240,6 +240,44 @@
 [18] offset 112 v2(float32)
 [19] offset 120 uint32
 [20] offset 124 float32
+=== block set 5 binding 1
+
+[0] offset 0 uint32
+[1] offset 4 uint32
+[2] offset 8 uint32
+[3] offset 12 uint32
+[4] offset 16 uint32
+[5] offset 20 uint32
+[6] offset 24 uint32
+[7] offset 28 uint32
+[8] offset 32 float32
+[9] offset 36 float32
+[10] offset 40 float32
+[11] offset 44 float32
+[12] offset 48 float32
+[13] offset 52 float32
+[14] offset 56 float32
+[15] offset 60 float32
+[16] offset 64 float32
+[17] offset 68 float32
+[18] offset 72 float32
+[19] offset 76 float32
+=== block set 5 binding 2
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
+[4] offset 64 uint32
+[5] offset 68 uint32
+[6] offset 72 uint32
+[7] offset 76 uint32
+=== block set 5 binding 3
+
+[0] offset 0 v4(float32)
+[1] offset 16 array[3](v4(float32)) stride 16
+[2] offset 64 array[3](v4(float32)) stride 16
+[3] offset 112 v4(float32)
 === block set 6 binding 0
 
 [0] offset 0 v3(float32)
@@ -466,6 +504,26 @@ UniformConstant
 struct nonwritable
 === descriptor set 5 binding 0: storage class
 StorageBuffer
+=== descriptor set 5 binding 1
+struct
+=== descriptor set 5 binding 1: storage class
+Uniform
+=== descriptor set 5 binding 2
+struct nonwritable
+=== descriptor set 5 binding 2: storage class
+StorageBuffer
+=== descriptor set 5 binding 3
+struct nonwritable
+=== descriptor set 5 binding 3: storage class
+StorageBuffer
+=== descriptor set 5 binding 4
+image:3D:0:0:0:1:Unknown
+=== descriptor set 5 binding 4: storage class
+UniformConstant
+=== descriptor set 5 binding 5
+sampler
+=== descriptor set 5 binding 5: storage class
+UniformConstant
 === descriptor set 6 binding 0
 struct nonwritable
 === descriptor set 6 binding 0: storage class

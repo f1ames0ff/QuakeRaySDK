@@ -32,6 +32,7 @@
 #include "../CpuFrameProfiler.h"
 #include "../ISwapchainDependency.h"
 #include "../RasterizedDataCollector.h"
+#include "../VolumetricSmoke.h"
 #include "RhiCloudsPass.h"
 #include "RhiProceduralSkyPass.h"
 #include "RhiRtGodRaysPass.h"
@@ -53,6 +54,7 @@ class RhiRasterSkyPass;
 class RhiRtComposePass;
 class RhiRtDirectPass;
 class RhiLightShaftVolumePass;
+class RhiVolumetricSmokePass;
 class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
 class RhiRtPrimaryPass;
@@ -179,6 +181,10 @@ public:
         // particle discard reads from the uniform.
         const ParticleProxy *particleProxies = nullptr;
         uint32_t particleProxyCount = 0;
+
+        const VolumetricSmokePuff *volumetricSmokePuffs = nullptr;
+        uint32_t volumetricSmokePuffCount = 0;
+        bool volumetricSmokeEnabled = true;
 
         // -- rasterized geometry buffers (sky, world overlay, particle points, UI) --
         const RasterizedDataCollector::DrawInfo *swapchainDraws = nullptr;
@@ -454,6 +460,7 @@ public:
     ~NvrhiFrameSkeleton() override;
 
     void SetLightShaftVolumePass(RhiLightShaftVolumePass *pPass) { lightShaftVolumePass = pPass; }
+    void SetVolumetricSmokePass(RhiVolumetricSmokePass *pPass) { volumetricSmokePass = pPass; }
 
     NvrhiFrameSkeleton(const NvrhiFrameSkeleton &other) = delete;
     NvrhiFrameSkeleton(NvrhiFrameSkeleton &&other) noexcept = delete;
@@ -568,6 +575,7 @@ private:
                                            const SkyFrameInputs &sky,
                                            const ShGlobalUniform *pUniform,
                                            bool froxelSunActive,
+                                           bool lightShaftsActive,
                                            RhiRtGodRaysPass::Params &godRaysParams);
     bool RecordGodRaysAndLightShafts(nvrhi::ICommandList *pCommandList,
                                      uint32_t frameIndex,
@@ -713,6 +721,27 @@ private:
     RhiShadowMapPass *shadowMapPass = nullptr;
     RhiRtGodRaysPass *godRaysPass = nullptr;
     RhiLightShaftVolumePass *lightShaftVolumePass = nullptr;
+    RhiVolumetricSmokePass *volumetricSmokePass = nullptr;
+
+    bool UseVolumetricSmoke(const SkyFrameInputs &sky) const;
+    void AssignSmokeToAccelStructs(const SkyFrameInputs &sky);
+    void SetDownstreamSmokeInputs(uint32_t frameIndex, bool active);
+    void ReleaseSmokeTargets();
+    void InvokeRasterOverlayPass(nvrhi::ICommandList *pOverlayList,
+                                 uint32_t frameIndex,
+                                 const SkyFrameInputs &sky,
+                                 bool hasLegacySmoke);
+    bool HasAnyRasterOverlayDraws(const SkyFrameInputs &sky, bool hasLegacySmoke) const;
+    bool IsComposeGlassEnabled(const ShGlobalUniform *pUniform, bool filterEnabled) const;
+    void RecordComposeWithSmokeOverlay(nvrhi::ICommandList *commandList,
+                                       uint32_t frameIndex,
+                                       const SkyFrameInputs &sky,
+                                       const ShGlobalUniform *pUniform,
+                                       bool filterEnabled);
+    void PrepareVolumetricSmokeForFrame(nvrhi::ICommandList *commandList,
+                                        uint32_t frameIndex,
+                                        const SkyFrameInputs &sky,
+                                        const ShGlobalUniform *pUniform);
 
     // The 2D-UI pass (RhiUiPass, RHI/RhiUiPass.h), driven in the traced chain once the compose ran:
     // it draws the frame's SWAPCHAIN overlay into the compose's upscaled image. Not owned; null

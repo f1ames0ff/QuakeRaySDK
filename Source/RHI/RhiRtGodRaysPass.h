@@ -296,12 +296,20 @@ public:
         uint32_t accumVolumeSizeY;
         uint32_t accumVolumeSizeZ;
         uint32_t accumDebugMode;
+        uint32_t volumeActive;
+        uint32_t smokePuffCount;
+        float smokeCurlStrength;
+        float smokeDetailScale;
+        float smokeWindSpeed;
+        uint32_t accumPad0;
+        uint32_t accumPad1;
+        uint32_t accumPad2;
     };
 
     // The shader's structured-buffer element stride, and the size of the one-element buffer that
     // carries Params.
     static constexpr uint32_t GOD_RAYS_PARAMS_STRIDE =
-        160 + MAX_LIGHT_SHAFTS * uint32_t(sizeof(LightShaft)) + 16;
+        160 + MAX_LIGHT_SHAFTS * uint32_t(sizeof(LightShaft)) + 48;
 
     // The `GodRaysPush_BT` push constant: one uint passIndex at offset 0 (measured; GodRays.cpp:170-174).
     static constexpr uint32_t GOD_RAYS_PUSH_SIZE = 4;
@@ -369,6 +377,7 @@ public:
 
     void SetLightShaftVolume(nvrhi::ITexture *pVolume, nvrhi::ITexture *pInjection,
                              nvrhi::ISampler *pVolumeSampler);
+    void SetSmokeNoise(nvrhi::ITexture *pNoise3D, nvrhi::ISampler *pNoiseSampler);
 
     // The input half of the frame's god-rays block (the legacy :964-1006, with the trace(0) at
     // :1003): the params write, the primary march (passIndex 0) and, on the two self-contained
@@ -459,6 +468,8 @@ private:
         nvrhi::ITexture *lightShaftVolumeTexture = nullptr;
         nvrhi::ITexture *lightShaftInjectionTexture = nullptr;
         nvrhi::ISampler *lightShaftVolumeSampler = nullptr;
+        nvrhi::ITexture *smokeNoiseTexture = nullptr;
+        nvrhi::ISampler *smokeNoiseSampler = nullptr;
 
         // The frame-scoped hand-off of the split entry points: set by RenderInput on the path that
         // defers the reflected half (the same path that returns true) and checked and consumed by
@@ -520,7 +531,7 @@ private:
                               const Target &target,
                               uint32_t groupsX,
                               uint32_t groupsY,
-                              uint32_t lightShaftCount);
+                              bool volumeActive);
 
     // Set 0: builds (or rebuilds, when either pointer changed) the shadow map set. Returns false
     // when no valid shadow map was set.
@@ -616,6 +627,11 @@ private:
     nvrhi::ITexture *lightShaftVolumeTexture = nullptr;
     nvrhi::ITexture *lightShaftInjectionTexture = nullptr;
     nvrhi::ISampler *lightShaftVolumeSampler = nullptr;
+    nvrhi::TextureHandle smokeNoiseFallback;
+    nvrhi::SamplerHandle smokeNoiseFallbackSampler;
+    bool smokeNoiseFallbackCleared = false;
+    nvrhi::ITexture *smokeNoiseTexture = nullptr;
+    nvrhi::ISampler *smokeNoiseSampler = nullptr;
 
     nvrhi::SamplerHandle lightShaftHistorySampler;
     nvrhi::TextureHandle lightShaftHistoryTextures[MAX_FRAMES_IN_FLIGHT];
@@ -651,7 +667,7 @@ private:
 // The CPU mirror has to match the measured member layout member by member; the shader's element
 // stride is GOD_RAYS_PARAMS_STRIDE, not this size, which is why the buffer is created with the
 // stride, not with sizeof().
-static_assert(sizeof(RhiRtGodRaysPass::Params) == 9392,
+static_assert(sizeof(RhiRtGodRaysPass::Params) == 9424,
               "GodRaysParams_BT must match the structured-buffer element stride");
 static_assert(offsetof(RhiRtGodRaysPass::Params, sunDirection) == 0, "measured member offset");
 static_assert(offsetof(RhiRtGodRaysPass::Params, sunColor) == 16, "measured member offset");

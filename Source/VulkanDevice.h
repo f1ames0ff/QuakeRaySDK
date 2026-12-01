@@ -73,6 +73,7 @@ class RhiRasterSkyPass;
 class RhiRtComposePass;
 class RhiRtDirectPass;
 class RhiLightShaftVolumePass;
+class RhiVolumetricSmokePass;
 class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
 class RhiRtPrimaryPass;
@@ -104,6 +105,8 @@ public:
     void GetSpatialConvention(QrSpatialConvention *pConvention) const;
     void SetSmokeWindDirection(const QrFloat3D *pDirection);
     void GetSmokeWindDirection(QrFloat3D *pDirection) const;
+    void SetSmokeRenderMode(QrSmokeRenderMode mode);
+    void GetSmokeRenderMode(QrSmokeRenderMode *pMode) const;
 
     void UploadGeometry(const QrGeometryUploadInfo *pUploadInfo);
     void UpdateGeometryTransform(const QrUpdateTransformInfo *pUpdateInfo);
@@ -225,6 +228,8 @@ private:
     void CreateDevice(const QrayGpuRequirements &gpuRequirements);
     void CreateNvrhiDevice(const QrayGpuRequirements &gpuRequirements);
     void InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *info);
+    void InitVolumetricSmokePass(const QrInstanceCreateInfo *info, nvrhi::ITexture *blueNoiseTexture);
+    void ConnectVolumetricSmokeEnvironment();
     void CreateSyncPrimitives();
     static VkSurfaceKHR GetSurfaceFromUser(VkInstance instance, const QrInstanceCreateInfo &info);
     void ValidateCreateInfo(const QrInstanceCreateInfo *pInfo);
@@ -266,6 +271,7 @@ private:
     std::atomic<bool>   spatialFrameLocked{ false };
     bool                smokeWindDirectionSet = false;
     QrFloat3D           smokeWindDirection = { { 0.45f, 0.20f, 0.87f } };
+    QrSmokeRenderMode   smokeRenderMode = QR_SMOKE_RENDER_MODE_VOLUMETRIC;
     std::unordered_map<uint64_t, bool> geometryWindingFlips;
 
     uint32_t            frameId;
@@ -351,6 +357,7 @@ private:
     std::shared_ptr<RhiShadowMapPass>       rhiShadowMapPass;
     std::shared_ptr<RhiRtGodRaysPass>       rhiRtGodRaysPass;
     std::shared_ptr<RhiLightShaftVolumePass> rhiLightShaftVolumePass;
+    std::shared_ptr<RhiVolumetricSmokePass> rhiVolumetricSmokePass;
 
     std::shared_ptr<RhiRtReflRefrPass>      rhiRtReflRefrPass;
 

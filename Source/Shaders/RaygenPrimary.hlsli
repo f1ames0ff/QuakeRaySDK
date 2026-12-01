@@ -1135,6 +1135,11 @@ void main()
         {
             const float skyLod = primaryIsGlass && globalUniform.glassBlur == 0u ? 0.0 : h.roughness * (SKY_MIP_COUNT - 1.0);
             const float3 env = getSkyVisibleFiltered(rayDir, skyLod);
+            const bool smokeUseParticleLayer =
+                globalUniform.glassParticles != 0u && globalUniform.glassBlur == 0u &&
+                (primaryIsGlass || primaryIsWater);
+            q2BlendVolumetricSmoke(rayOrigin, rayDir, globalUniform.rayLength * 2.0, throughput,
+                                   smokeUseParticleLayer, q2Transparent, pix);
             q2Transparent = q2AlphaBlendPremultiplied(float4(env * throughput, 1.0), q2Transparent);
 
             /* The segment leaves the pane and reaches the sky: the frame's particle stand-ins
@@ -1191,6 +1196,11 @@ void main()
            the sprites at each interface, at the cost of one more traversal on the pixels that
            recurse at all. */
         q2BlendParticleProxies(rayOrigin, rayDir, rayLen, throughput, pix);
+        const bool smokeUseParticleLayer =
+            globalUniform.glassParticles != 0u && globalUniform.glassBlur == 0u &&
+            (primaryIsGlass || primaryIsWater);
+        q2BlendVolumetricSmoke(rayOrigin, rayDir, rayLen, throughput,
+                               smokeUseParticleLayer, q2Transparent, pix);
 
         hitInfoWasOverwritten = true;
         if (correctMotionVector == 2 && isPixOdd)

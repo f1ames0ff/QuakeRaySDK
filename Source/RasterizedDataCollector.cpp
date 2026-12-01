@@ -289,6 +289,12 @@ bool RasterizedDataCollector::AddGeometry(uint32_t frameIndex,
 
     drawInfo.particleProxy = CaptureParticleProxies(info);
 
+    if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0 &&
+        IsWorld(info.renderType))
+    {
+        ExtractVolumetricSmokePuffs(info, drawInfo.textureIndex, volumetricSmokePuffs);
+    }
+
     return true;
 }
 
@@ -661,6 +667,7 @@ void RasterizedDataCollector::Clear(uint32_t frameIndex)
     skyDrawInfos.clear();
     particlePointDrawInfos.clear();
     particleProxies.clear();
+    volumetricSmokePuffs.clear();
     fteTriangleCount = 0;
     particleProxyOverflow = false;
     particleCaptureStats = ParticleCaptureStats{};
@@ -736,6 +743,11 @@ const std::vector< RasterizedDataCollector::DrawInfo >& RasterizedDataCollector:
 const std::vector< ParticleProxy >& RasterizedDataCollector::GetParticleProxies() const
 {
     return particleProxies;
+}
+
+const std::vector< VolumetricSmokePuff >& RasterizedDataCollector::GetVolumetricSmokePuffs() const
+{
+    return volumetricSmokePuffs;
 }
 
 bool RasterizedDataCollector::HasParticleProxyOverflow() const
