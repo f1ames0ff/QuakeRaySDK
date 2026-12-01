@@ -125,8 +125,13 @@ panel-managed material keys (`OwnedValues` / `IsEmittedMaterialKey` in
 - **Surface, relief, glass, water & mirror:** `bump_scale`, `parallax_scale`,
   `roughness_override`, `metalness_factor`, `metalness_from_normal_alpha`,
   `base_factor`, `mirror`, `material_glass`, `material_water`, `glass_ior`,
-  `glass_thickness`, `transparency`, `glass_color`, `exact_normals`,
-  `force_rasterize`, `disabled_stages`
+  `glass_thickness`, `transparency`, `glass_color`, `water_mode`,
+  `water_color`, `water_transparency`, `water_ior`, `water_thickness`,
+  `water_reflection`, `water_wave_speed`, `water_wave_strength`,
+  `water_wave_scale`, `water_flow_stretch`, `water_texture_blend`,
+  `water_scroll_u`, `water_scroll_v`, `water_foam_intensity`,
+  `water_foam_width`, `water_foam_scale`, `water_foam_color`,
+  `water_keep_overlays`, `exact_normals`, `force_rasterize`, `disabled_stages`
 - **Emission, gloss & subsurface blocks and non-destructive toggles:**
   `enabled`, `emissive_enabled`, `gloss_enabled`, `sss_enabled`,
   `emissive_factor`, `luma_blend`, `is_light`, `luma`, `luma_threshold`,
@@ -172,14 +177,15 @@ colour starts white, which is what the engine shows for a level whose section
 has no `color:` key. `enabled:` follows the density, because the panel has one
 slider and no second switch.
 
-When a level carries predefined map lights (or already had a `lights:` block)
-and every light is removed, the writer emits an explicit `lights: []` entry
-alongside its `fog:` and `sky:` blocks (`ShouldWriteEmptyLightsBlock` in
-`EditorApp.cpp` / `EditorLevelDocument::WriteMerged` in `EditorSession.cpp`)
-so reloading the map preserves the empty light set instead of resurrecting
-deleted predefined map lights (`Regenerate from map` restores
-`m_scene.bspLights`). A level section with no `lights:` block at all leaves the
-map's predefined lights intact on load.
+Maps start with zero predefined map dlights by default (`options.parseBspLights == false`)
+so lighting can be authored from scratch in the editor. Clicking
+`Generate lights from map` parses the map's predefined light entities/surfaces on
+demand into `m_scene.lights` and saves them to `qray.lights.yaml`. When a level
+already had a `lights:` block and every light is removed, the writer emits an
+explicit `lights: []` entry alongside its `fog:` and `sky:` blocks
+(`ShouldWriteEmptyLightsBlock` in `EditorApp.cpp` / `EditorLevelDocument::WriteMerged`
+in `EditorSession.cpp`) so reloading the map preserves the empty light set. A level
+section with no `lights:` block leaves standard map dlights empty on load.
 
 `Entities` holds the two light tables the game builds. The `Map` table lists the
 lights the BSP spawned, the `Custom` table the ones added in the session; both

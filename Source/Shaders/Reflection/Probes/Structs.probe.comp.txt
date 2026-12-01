@@ -35,6 +35,7 @@
 [12] offset 80 v2(float32)
 [13] offset 96 v3(float32)
 [14] offset 112 v4(float32)
+[15] offset 128 v3(float32)
 === block set 0 binding 2
 
 [0] offset 0 v2(float32)

@@ -590,12 +590,15 @@ Follow this decomposition pipeline:
 When your adapter loads a map whose lighting model comes from the host engine rather than Quake 1 palette fullbrights:
 
 1. **Set `scene.usesExternalLightingModel = true`.**
-2. **Populate BOTH `scene.lights` and `scene.bspLights` with ALL predefined map light sources:**
-   - **Map point/spot entities:** All `"light"` and `"lightJunior"` entities (parsing `origin`, `_color` / `color`, `light` / `_light`, `style`, `_cone` spotlight half-angle, and `target` -> `targetname` / `info_null` direction), plus `_sun 1` sky directional hints.
-   - **Map surface & fixture lights (`q3map_surfacelight` / `lights.rad` / luminous overlays):** Map compilers bake `q3map_surfacelight` brushes into lightmaps and strip point `"light"` entities. Extract non-sky surfaces with `surfaceLight > 0.0f` (and `autoSprite`/`autoSprite2` light sprites):
-     - Subdivide long luminous surfaces (`> 96u`) into `128u` grid buckets so strip lights illuminate evenly instead of collapsing to one midpoint.
-     - Merge adjacent polygons of the same fixture within `24u` (`dedup`), and attenuate close neighboring fixtures within `48u` (`0.65x`) so clusters do not blow out.
-     - Compute area-weighted centroid + outward normal push (`+4u` along face normal for planar brushes, **`push = 0`** for `MST_TRIANGLE_SOUP` mesh fixtures so curved bulbs are not pushed into adjacent walls), resolve PVS cluster, derive color/intensity from `q3map_lightRGB` or texture emission, and push an `EditorLight` into both `scene.lights` and `scene.bspLights` with `className = shaderName`.
+2. **Gate predefined map light extraction behind `options.parseBspLights` (and optionally `extractBspLightsMemory`):**
+   - By default (`options.parseBspLights == false`), both `quakerayeditor` and runtime renderers load maps with **zero** default map dlights (`scene.lights` empty) so lighting is authored cleanly from scratch without spawning thousands of unsolicited dlights or doing unnecessary BSP light parsing on load.
+   - When `options.parseBspLights == true` (or inside your optional `EditorFormatAdapter::extractBspLightsMemory` callback invoked by **Generate lights from map**), populate `outLights` (or both `scene.lights` and `scene.bspLights` when inside `loadBspSceneMemory`) with ALL predefined map light sources:
+     - **Map point/spot entities:** All `"light"` and `"lightJunior"` entities (parsing `origin`, `_color` / `color`, `light` / `_light`, `style`, `_cone` spotlight half-angle, and `target` -> `targetname` / `info_null` direction), plus `_sun 1` sky directional hints (note: `scene.hasSun` and sky/sun defaults still populate during normal map load even when `parseBspLights == false`).
+     - **Map surface & fixture lights (`q3map_surfacelight` / `lights.rad` / luminous overlays):** Map compilers bake `q3map_surfacelight` brushes into lightmaps and strip point `"light"` entities. Extract non-sky surfaces with `surfaceLight > 0.0f` (and `autoSprite`/`autoSprite2` light sprites):
+       - Subdivide long luminous surfaces (`> 96u`) into `128u` grid buckets so strip lights illuminate evenly instead of collapsing to one midpoint.
+       - Merge adjacent polygons of the same fixture within `24u` (`dedup`), and attenuate close neighboring fixtures within `48u` (`0.65x`) so clusters do not blow out.
+       - Compute area-weighted centroid + outward normal push (`+4u` along face normal for planar brushes, **`push = 0`** for `MST_TRIANGLE_SOUP` mesh fixtures so curved bulbs are not pushed into adjacent walls), resolve PVS cluster, derive color/intensity from `q3map_lightRGB` or texture emission, and push an `EditorLight` with `className = shaderName`.
+   - *Backwards-compatibility guard:* If an older adapter still populates `scene.lights`/`scene.bspLights` when `options.parseBspLights == false`, `LoadEditorSceneBspMemory` automatically strips `scene.lights` on default load while retaining `scene.bspLights`.
 3. **3-Tier `rt_truelight`, `is_light` Hard-Switch, `defaultEmissiveTexture`, & `EMISSION_RAY_ONLY`:**
    - **`rt_truelight` modes:** `0` = legacy map lights only; `1` = map lights + explicitly enabled/authored DTAL + dynamic lights (default); `2` = pure DTAL emissive lighting without legacy map point lights.
    - **`is_light` hard-switch:** When a user enables `is_light` in Material Editor, switch that material exclusively from ray-only emissive GI to NEE/DTAL even when `light_brightness == 0`, emitting uniform `light_color` when `texture_emissive == NONE`. *(Current SDK caveat: the `light_focus` UI slider spans `0..180°`, while `EditorDtalPipeline.cpp` treats it as a **half-angle** and disables focus or resets projectors to `45°` whenever `> 90°` — author focus values in `0..90°`.)*
@@ -605,10 +608,11 @@ When your adapter loads a map whose lighting model comes from the host engine ra
 4. **Cloud-Only Skyboxes & Procedural Sky Parity:**
    - For cloud-only sky shaders (`skyparms - <height> -` with no 6-sided box), synthesize a clean skybox backdrop and maintain sun-disc atlas parity when `rt_physical_sun 0`.
    - Call `sceneRuntime.AdvanceCelestialClock(deltaSeconds)` every frame so time-of-day sky animation advances smoothly, honor `sky.proceduralAtmosphereConfigured`, and note that procedural cloud parameters (`color`, `coverage/scale/wind`, `altitude`, `thickness`) are packed inside `QrDrawFrameSkyParams::skyCubemapRotationTransform` (`Source/VulkanDevice.cpp`).
-5. **Full Persistence Lifecycle (`qray.lights.yaml` & `Regenerate from map`):**
-   - `scene.bspLights` holds the immutable baseline extracted from the BSP; `scene.lights` holds the active mutable list shown in `Light Editor -> Entity`.
-   - When the user disables (`enabled: false`), edits, adds, or deletes standard map lights and clicks **Apply**, `EditorSession` writes the complete active state (including `class:` metadata and an explicit empty `lights: []` if all lights were deleted) to `qray.lights.yaml`.
-   - On next map load, an existing `lights:` block (including `lights: []`) overrides `scene.lights` cleanly so deleted lights stay deleted. Clicking **Global -> Regenerate from map** restores `scene.lights = scene.bspLights`.
+5. **Full Persistence Lifecycle (`qray.lights.yaml` & `Generate lights from map`):**
+   - Maps without a `lights:` block in `qray.lights.yaml` start with `scene.lights` empty (`0` standard map dlights) in both `quakerayeditor` and runtime renderers.
+   - Clicking **Generate lights from map** (in `Light Editor -> Entity`, `Light Editor -> Global`, `Material Editor -> Entities`, or `Edit -> Generate Lights from Map...`) runs `ExtractEditorSceneBspLights` on demand, populates `scene.bspLights` and `scene.lights`, and saves the level's lights to `qray.lights.yaml`.
+   - When the user disables (`enabled: false`), edits, adds, or deletes standard map lights and clicks **Apply**, `EditorSession` writes the complete active state (including `class:` metadata and an explicit empty `lights: []` if a previously-saved `lights:` block is emptied) to `qray.lights.yaml`.
+   - On next map load, an existing `lights:` block loads the authored/generated lights cleanly into `scene.lights`, and `lights: []` keeps `scene.lights` empty.
 
 ### 2.6 Multi-Part Model Preview, MD3 Safety, & Catalog Assembly
 
@@ -727,12 +731,12 @@ Every item below happened in real integration and debugging sessions. Treat each
 ### Pitfall 3: Predefined Surface Lights Without Selection Circles in `Light Editor`
 - **Symptom:** Lamps, ceiling panels, torches, and jump pads cast real-time ray-traced light in `QuakeRay`, yet have **no cyan selection circle**, do not appear under `Light Editor -> Entity`, and cannot be turned off or deleted.
 - **Root Cause:** Adapter ignored `q3map_surfacelight` / `lights.rad` brushes or excluded traced surfaces from `scene.lights`, leaving them to DTAL / `QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT` (`BuildEmissiveLights`). DTAL area lights generated purely from textures do not create `EditorLight` gizmos/entities.
-- **Fix:** Extract **all** predefined map emitters (map entities **and** all `q3map_surfacelight > 0` / `lights.rad` surfaces/fixtures, bucketed and deduplicated per fixture) into `scene.lights` and `scene.bspLights` with valid `className` and cluster, and avoid auto-emitting hidden DTAL/ray-only surface light duplicates when `usesExternalLightingModel` is true.
+- **Fix:** Gate predefined map emitter extraction (`light`/`lightJunior` entities **and** `q3map_surfacelight` / `lights.rad` fixtures) behind `options.parseBspLights` (and optionally implement `extractBspLightsMemory`) so maps load with 0 unsolicited dlights until **Generate lights from map** is triggered, and avoid auto-emitting hidden DTAL/ray-only surface light duplicates when `usesExternalLightingModel` is true.
 
 ### Pitfall 4: Hardcoded Model Filters & Deleted Standard Lights Returning on Reload
 - **Symptom:** Standard map lights were filtered via hardcoded strings like `"flame.mdl flame2.mdl"` into `qray.materials.yaml`, OR deleting all standard lights in `Light Editor` caused every light to reappear on the next map load.
-- **Root Cause:** Filtering by engine-specific model names breaks general engines, and omitting the `lights:` YAML block when `m_scene.lights` is empty makes the loader fall back to BSP defaults instead of honoring user deletions.
-- **Fix:** Never hardcode game model names in `QuakeRaySDK/editor/`. Store all predefined map lights in `scene.lights` / `scene.bspLights`, serialize empty standard lights explicitly as `lights: []` in `qray.lights.yaml`, and reserve BSP reset strictly for explicit `Regenerate from map`.
+- **Root Cause:** Filtering by engine-specific model names breaks general engines, and omitting the `lights:` YAML block when `m_scene.lights` is empty makes the loader lose explicit empty state vs fresh map defaults.
+- **Fix:** Never hardcode game model names in `QuakeRaySDK/editor/`. Default map loads keep `scene.lights` empty (`options.parseBspLights == false`), serialize cleared saved `lights:` blocks explicitly as `lights: []` in `qray.lights.yaml`, and reserve BSP light parsing strictly for explicit **Generate lights from map**.
 
 ### Pitfall 5: Multi-Stage Shaders Rendering Black, Double-Dark, or Leaking Sky
 - **Symptom:** Launch pads, teleporters, animated monitors, grates, banners, or flames appear black, show opaque black rectangles instead of glow, or show sky through cutout holes.
@@ -913,6 +917,12 @@ Every item below happened in real integration and debugging sessions. Treat each
 
 ---
 
+### GPU Physics Particles & 3D Vector Fields (Shared Editor/Runtime)
+- Static level `particle_emitters:` and `vector_fields:` blocks inside `qray.lights.yaml`, `.fga` grid loading (`ParseEditorFgaMemory` / `LoadEditorFgaFile`), Quake-to-meter scaling (`EditorSpatial`), and all 8 burst presets (`ExplosionSparks`, `MetalStrikeSparks`, `LightningConcreteHit`, `FireEmbers`, `WindDust`, `QuakeRetroShotgun`, `QuakeRetroBlood`, `ElectricShortCircuit`) live in `QuakeRaySDK/editor/EditorParticles.{h,cpp}` and `EditorSceneRuntime::{UploadParticleSystems, SpawnPresetBurst}`.
+- Runtime hosts feed dynamic gameplay impacts (weapons, gibs, blood, sparks, concrete debris) by calling `qrSpawnParticleBurst` with world-meter coordinates (e.g., `QR_GPU_PARTICLE_RENDER_RETRO_SQUARE` + `QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT` for physical Quake 1 pixel blood and wall chips) while `EditorSceneRuntime::UploadParticleSystems` keeps level emitters and active 3D vector fields synchronized 1-to-1 with `quakerayeditor`.
+
+---
+
 ## Part 4 — Verification, Shader Builds, Validation, & Quality Gate Checklist
 
 Always run these checks before opening or updating any `QuakeRaySDK` PR or host-engine integration PR:
@@ -986,6 +996,6 @@ ctest --test-dir /path/to/host-build --output-on-failure
 Before declaring an adapter or pipeline integration finished:
 1. Launch **both** `quakerayeditor --scene <map> --shaders <shaders>` and the runtime engine on the same real map under `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` (`0` VUID errors) and compare startup logs to verify **1-to-1 match** in static BLAS triangles/vertices, surfaces, DTAL area lights, material bakes, cluster count, and skybox faces (with the runtime only adding dynamic BLAS instances for moving submodels/entities).
 2. Verify multi-stage animated surfaces (jump pads, teleporters, banners, grates, flames, chrome), closed curved `MST_PATCH` cylinders, double-sided (`cull none`) traced geometry, `mirror` promotion, Relief POM (`texture_height` / `parallax_scale` + cavity AO), non-destructive PBR master toggles (`emissive_enabled`, `gloss_enabled`, `sss_enabled`), and per-stage visibility toggles render cleanly with zero black/void cutouts.
-3. Verify FSR 3.1 presets scale crisply without "heat shimmer" walls or 6×3 banding, volumetric light shafts hold target 4K frame times without light-cluster strobing or ~3% per-shot brightness dips, specular firefly limiting keeps close-up normal detail crisp, HiDPI panels (`1080p`/`4K`) fit without clipping, and predefined lights (`q3map_surfacelight` / `lights.rad` fixtures and entity lights) survive **Apply** -> map reload -> **Regenerate from map**.
+3. Verify FSR 3.1 presets scale crisply without "heat shimmer" walls or 6×3 banding, volumetric light shafts hold target 4K frame times without light-cluster strobing or ~3% per-shot brightness dips, specular firefly limiting keeps close-up normal detail crisp, HiDPI panels (`1080p`/`4K`) fit without clipping, and maps load with 0 default map dlights while **Generate lights from map** -> **Apply** -> map reload persists generated `q3map_surfacelight` / `lights.rad` fixtures and entity lights cleanly.
 4. Verify combat & runtime FX in-game: bullet/scorch/plasma decals blend cleanly without black rings or fake blob shadows, live rocket explosions and lit/volumetric smoke trails render cleanly in front of wall scorches, 32-bit additive sprites/projectiles show no black boxes and keep camera-left UVs un-mirrored, pickup spheres/deformed shells glow cleanly without sRGB crushing, dynamic character/weapon models shade smoothly (`flags = 0`) across frame 2+, and async readback screenshots succeed without deadlocking or UAF on exit.
 5. Verify the **Models** tab shows assembled characters with `.skin` switching without corrupting live world bakes, **Play Level** launches cleanly (including under Wayland via `SDL_VIDEODRIVER=x11`) and restores `Tab` fly-mode after exiting back to the editor, `vid_restart` recovers cleanly, and the 4-tab `Generate with AI` flow (`Upscale`, `De-lighting`, `Normals`, `Depth`) never auto-starts, shows `quakeray_ai_worker` progress cleanly without exhausting VRAM/RAM, and preserves editor stability on `Cancel` or error.

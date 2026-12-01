@@ -20,11 +20,15 @@
 #include "RhiAccelStructs.h"
 #include "RhiBloomPass.h"
 #include "RhiDecalPass.h"
+#include "RhiDistortionPass.h"
 #include "RhiFsrPass.h"
+#include "RhiLensFlarePass.h"
+#include "RhiMotionBlurPass.h"
 #include "RhiPostEffectPass.h"
 #include "RhiRtComposePass.h"
 #include "RhiRtDirectPass.h"
 #include "RhiLightShaftVolumePass.h"
+#include "RhiVolumetricSmokePass.h"
 #include "RhiRtGodRaysPass.h"
 #include "RhiRtIndirectPass.h"
 #include "RhiIdTech8GiPass.h"
@@ -49,6 +53,7 @@
 #include <fstream>
 
 #include "../Const.h"
+#include "../DistortionMath.h"
 #include "../Framebuffers.h"
 #include "../Generated/ShaderCommonC.h"
 #include "../GlobalUniform.h"
@@ -217,23 +222,80 @@ struct GodRaysFrameModes
     bool froxelSunActive = false;
     bool sunShadowMapNeeded = false;
     bool lightShaftsActive = false;
+    bool froxelSmokeActive = false;
+    uint32_t smokePuffCount = 0;
     bool traceReflections = false;
 };
 
 GodRaysFrameModes EvaluateGodRaysFrameModes(const NvrhiFrameSkeleton::SkyFrameInputs::GodRays &godRays,
-                                            const ShGlobalUniform *pUniform)
+                                            const ShGlobalUniform *pUniform,
+                                            uint32_t activeSmokeCount)
 {
     const bool debugGodRays =
         pUniform != nullptr && (pUniform->debugShowFlags & DEBUG_SHOW_FLAG_GOD_RAYS) != 0u;
     const bool hasSunColor = (godRays.sunColor[0] + godRays.sunColor[1] + godRays.sunColor[2]) > 0.0f;
 
     GodRaysFrameModes modes;
+    modes.froxelSmokeActive = activeSmokeCount > 0u;
+    modes.smokePuffCount = activeSmokeCount;
+    if (!godRays.enabled)
+    {
+        return modes;
+    }
+
     modes.froxelSunActive = godRays.lightShaftSun && hasSunColor;
     modes.sunShadowMapNeeded = hasSunColor && (!godRays.lightShaftSun || debugGodRays);
     modes.lightShaftsActive = godRays.lightShaftCount > 0u || modes.froxelSunActive;
     modes.traceReflections =
         pUniform != nullptr && pUniform->reflectRefractMaxDepth > 0u && modes.sunShadowMapNeeded;
     return modes;
+}
+
+bool ComputeGlassBlurEnabled(const ShGlobalUniform *pUniform,
+                             bool filterEnabled,
+                             const rhi::RhiAccelStructs *pAccelStructs)
+{
+    if (pUniform == nullptr || pAccelStructs == nullptr || !pAccelStructs->HasGlassInstances())
+    {
+        return false;
+    }
+
+    const bool denoisedGlass =
+        filterEnabled && pUniform->glassDenoise != 0u && pUniform->reflectRefractMaxDepth > 0u;
+    return pUniform->glassBlur != 0u || denoisedGlass;
+}
+
+bool ShouldResetFsrHistory(const ShGlobalUniform *pUniform, bool resetHistory)
+{
+    if (resetHistory)
+    {
+        return true;
+    }
+
+    const float *cur = pUniform->cameraPosition;
+    const float *prev = pUniform->cameraPositionPrev;
+    const float dx = cur[0] - prev[0];
+    const float dy = cur[1] - prev[1];
+    const float dz = cur[2] - prev[2];
+    constexpr float kTeleportDistSq = 2.5f * 2.5f;
+    return (dx * dx + dy * dy + dz * dz) > kTeleportDistSq;
+}
+
+RhiMotionBlurPass::Settings BuildMotionBlurSettings(const QrPostEffectsMotionBlurParams *pMotionBlur)
+{
+    RhiMotionBlurPass::Settings settings;
+    if (pMotionBlur == nullptr)
+    {
+        return settings;
+    }
+
+    settings.isActive = pMotionBlur->isActive != 0;
+    settings.intensity = pMotionBlur->intensity;
+    settings.cameraMotionScale = pMotionBlur->cameraMotionScale;
+    settings.maxBlurRadiusPx = pMotionBlur->maxBlurRadiusPx;
+    settings.sampleCount = pMotionBlur->sampleCount;
+    settings.blurFirstPersonWeapon = pMotionBlur->blurFirstPersonWeapon != 0;
+    return settings;
 }
 
 template <typename DstShaft>
@@ -262,6 +324,40 @@ void CopyVec3ToVec4(float (&dst)[4], const float (&src)[3])
     dst[3] = 0.0f;
 }
 
+void PopulateSmokeAccumParams(const NvrhiFrameSkeleton::SkyFrameInputs &sky,
+                              uint32_t activeSmokeCount,
+                              RhiRtGodRaysPass::Params &dst)
+{
+    dst.smokeCurlStrength = 0.0f;
+    dst.smokeDetailScale = 0.0f;
+    dst.smokeWindSpeed = 0.0f;
+    dst.accumPad0 = 0u;
+    dst.accumPad1 = 0u;
+    dst.accumPad2 = 0u;
+    if (activeSmokeCount == 0u || sky.volumetricSmokePuffs == nullptr ||
+        sky.volumetricSmokePuffCount == 0u)
+    {
+        return;
+    }
+
+    const uint32_t sampleCount = std::min(sky.volumetricSmokePuffCount, 16u);
+    float sumDisplace = 0.0f;
+    float sumDetail = 0.0f;
+    float sumWind = 0.0f;
+    for (uint32_t i = 0u; i < sampleCount; i++)
+    {
+        const VolumetricSmokePuff &p = sky.volumetricSmokePuffs[i];
+        sumDisplace += p.lookParams[0];
+        sumDetail += (p.noiseParams[2] > 1e-4f) ? p.noiseParams[2] : p.noiseParams[1];
+        sumWind += p.noiseParams[3];
+    }
+
+    const float invCount = 1.0f / static_cast<float>(sampleCount);
+    dst.smokeCurlStrength = std::clamp(sumDisplace * invCount, 0.0f, 3.0f);
+    dst.smokeDetailScale = std::clamp(sumDetail * invCount, 0.0f, 160.0f);
+    dst.smokeWindSpeed = std::clamp(sumWind * invCount, -25.0f, 25.0f);
+}
+
 void PopulateGodRaysParams(const NvrhiFrameSkeleton::SkyFrameInputs::GodRays &src,
                            const float shadowMapVP[16],
                            float shadowMapDepthScale,
@@ -274,21 +370,122 @@ void PopulateGodRaysParams(const NvrhiFrameSkeleton::SkyFrameInputs::GodRays &sr
     CopyVec3ToVec4(dst.worldHalfSizeInv, src.worldHalfSizeInv);
     memcpy(dst.shadowMapVP, shadowMapVP, sizeof(dst.shadowMapVP));
     dst.shadowMapDepthScale = shadowMapDepthScale;
-    dst.godRaysIntensity = modes.sunShadowMapNeeded ? src.intensity : 0.0f;
+    dst.godRaysIntensity = (src.enabled && modes.sunShadowMapNeeded) ? src.intensity : 0.0f;
     dst.godRaysEccentricity = src.eccentricity;
     dst.sunStepScale = src.sunStepScale;
-    dst.godRaysEnabled = 1;
+    dst.godRaysEnabled = src.enabled ? 1u : 0u;
     dst.lightShaftCount = modes.lightShaftsActive ? std::max(1u, src.lightShaftCount) : 0u;
     dst.lightShaftIntensity = src.lightShaftIntensity;
     dst.lightShaftSteps = src.lightShaftSteps;
 
-    const uint32_t quality = std::max(1u, std::min(src.lightShaftSamples, 3u)) - 1u;
+    const uint32_t baseQuality = std::max(1u, std::min(src.lightShaftSamples, 3u)) - 1u;
+    const uint32_t quality = modes.froxelSmokeActive ? std::max(baseQuality, 1u) : baseQuality;
     dst.accumVolumeSizeX = kLightShaftVolumeSizes[quality][0];
     dst.accumVolumeSizeY = kLightShaftVolumeSizes[quality][1];
     dst.accumVolumeSizeZ = kLightShaftVolumeSizes[quality][2];
     dst.accumDebugMode = src.lightShaftDebug;
+    dst.volumeActive = (modes.lightShaftsActive || modes.froxelSmokeActive) ? 1u : 0u;
+    dst.smokePuffCount = modes.smokePuffCount;
+    dst.smokeCurlStrength = 0.0f;
+    dst.smokeDetailScale = 0.0f;
+    dst.smokeWindSpeed = 0.0f;
+    dst.accumPad0 = 0u;
+    dst.accumPad1 = 0u;
+    dst.accumPad2 = 0u;
 
     CopySkyLightShafts(src, dst.lightShafts);
+}
+
+RhiLightShaftVolumePass::Params BuildLightShaftVolumeParams(
+    const NvrhiFrameSkeleton::SkyFrameInputs::GodRays &godRays,
+    const float prevCamera[4],
+    bool froxelSunActive,
+    bool lightShaftsActive,
+    bool smokeActive,
+    bool temporalOn,
+    bool historyValid)
+{
+    const uint32_t baseQuality = std::max(1u, std::min(godRays.lightShaftSamples, 3u)) - 1u;
+    const uint32_t quality = smokeActive ? std::max(baseQuality, 1u) : baseQuality;
+
+    RhiLightShaftVolumePass::Params volumeParams = {};
+    volumeParams.lightShaftSamples = godRays.lightShaftSamples;
+    volumeParams.volumeSizeX = kLightShaftVolumeSizes[quality][0];
+    volumeParams.volumeSizeY = kLightShaftVolumeSizes[quality][1];
+    volumeParams.volumeSizeZ = kLightShaftVolumeSizes[quality][2];
+    volumeParams.debugMode = godRays.lightShaftDebug;
+    volumeParams.rayBudget = godRays.lightShaftRayBudget;
+    volumeParams.lightListCapacity = RhiLightShaftVolumePass::LIGHT_LIST_CAPACITY;
+    volumeParams.tilesX =
+        (volumeParams.volumeSizeX + RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+        RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+    volumeParams.tilesY =
+        (volumeParams.volumeSizeY + RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+        RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+    volumeParams.zBins = RhiLightShaftVolumePass::LIGHT_LIST_Z_BINS;
+    volumeParams.lightListClusterCount = volumeParams.tilesX * volumeParams.tilesY * volumeParams.zBins;
+    volumeParams.mediumAlbedo = godRays.lightShaftAlbedo;
+    volumeParams.mediumHistoryWeight = godRays.lightShaftHistoryWeight;
+    volumeParams.temporalEnabled = temporalOn ? 1u : 0u;
+    volumeParams.historyValid = historyValid ? 1u : 0u;
+
+    if (lightShaftsActive)
+    {
+        volumeParams.lightShaftCount = godRays.lightShaftCount;
+        volumeParams.mediumSigma = godRays.lightShaftDensity;
+        volumeParams.mediumLocalScale = godRays.lightShaftLocalFogScale;
+        volumeParams.lightShaftIntensity = godRays.lightShaftIntensity;
+        volumeParams.sunEnabled = froxelSunActive ? 1u : 0u;
+    }
+    else if (smokeActive)
+    {
+        volumeParams.mediumHistoryWeight = 0.0f;
+    }
+
+    CopyVec3ToVec4(volumeParams.worldCenter, godRays.worldCenter);
+    CopyVec3ToVec4(volumeParams.worldHalfSizeInv, godRays.worldHalfSizeInv);
+    memcpy(volumeParams.sunDirection, godRays.sunDirection, sizeof(volumeParams.sunDirection));
+    memcpy(volumeParams.sunColor, godRays.sunColor, sizeof(volumeParams.sunColor));
+    CopyVec3ToVec4(volumeParams.mediumEmissive, godRays.lightShaftEmissive);
+    memcpy(volumeParams.prevCameraPosition, prevCamera, sizeof(volumeParams.prevCameraPosition));
+    CopySkyLightShafts(godRays, volumeParams.lightShafts);
+    return volumeParams;
+}
+
+void ResetGodRaysClearParams(RhiRtGodRaysPass::Params &godRaysParams,
+                             float eccentricity)
+{
+    godRaysParams.godRaysIntensity = 0.0f;
+    godRaysParams.godRaysEccentricity = eccentricity;
+    godRaysParams.godRaysEnabled = 0;
+    godRaysParams.lightShaftCount = 0u;
+    godRaysParams.volumeActive = 0u;
+    godRaysParams.smokePuffCount = 0u;
+    godRaysParams.smokeCurlStrength = 0.0f;
+    godRaysParams.smokeDetailScale = 0.0f;
+    godRaysParams.smokeWindSpeed = 0.0f;
+    godRaysParams.accumPad0 = 0u;
+    godRaysParams.accumPad1 = 0u;
+    godRaysParams.accumPad2 = 0u;
+}
+
+bool ShouldRenderGodRaysShadow(const NvrhiFrameSkeleton::SkyFrameInputs::GodRays &godRays,
+                               bool sunShadowMapNeeded)
+{
+    return godRays.enabled && godRays.hasAabb && sunShadowMapNeeded;
+}
+
+void EnsureDirectLightSetForVolume(RhiRtDirectPass *rtDirectPass,
+                                   nvrhi::ICommandList *pCommandList,
+                                   uint32_t frameIndex,
+                                   const ShGlobalUniform *pUniform,
+                                   bool needed)
+{
+    if (needed && rtDirectPass != nullptr && pUniform != nullptr)
+    {
+        rtDirectPass->EnsureLightSet(pCommandList, frameIndex, pUniform->frameId,
+                                     pUniform->q2LightStatsMode);
+    }
 }
 
 struct CloudShadowTargets
@@ -1477,6 +1674,118 @@ void NvrhiFrameSkeleton::UpdateHistoryTracking(bool renderUiOnly, bool filterEna
     }
 }
 
+void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *commandList,
+                                                     uint32_t frameIndex,
+                                                     const SkyFrameInputs &sky,
+                                                     bool tracedFrame)
+{
+    if (!tracedFrame || gpuParticlePass == nullptr || !gpuParticlePass->IsCreated() ||
+        accelStructs == nullptr || worldUniformBuffer == nullptr)
+    {
+        return;
+    }
+
+    RhiGpuParticlePass::SimInputs sim = {};
+    sim.frameIndex = frameIndex;
+    sim.pUniformBuffer = worldUniformBuffer.Get();
+    sim.pTopLevel = accelStructs->GetTopLevel(frameIndex);
+    sim.vertexData = accelStructs->GetVertexDataBuffers(frameIndex);
+    sim.pSpawns = sky.gpuParticles.pSpawns;
+    sim.spawnCount = sky.gpuParticles.spawnCount;
+    sim.pVolumes = sky.gpuParticles.pVolumes;
+    sim.volumeCount = sky.gpuParticles.volumeCount;
+    sim.dt = sky.gpuParticles.dt;
+    sim.time = sky.gpuParticles.time;
+    sim.worldUp[0] = sky.gpuParticles.worldUp[0];
+    sim.worldUp[1] = sky.gpuParticles.worldUp[1];
+    sim.worldUp[2] = sky.gpuParticles.worldUp[2];
+    sim.enableCollision = sky.gpuParticles.enableCollision;
+    gpuParticlePass->Simulate(commandList, sim);
+}
+
+void NvrhiFrameSkeleton::ConfigureGpuParticleOverlay(uint32_t frameIndex,
+                                                     const SkyFrameInputs &sky,
+                                                     bool enabled)
+{
+    if (rasterOverlayPass == nullptr)
+    {
+        return;
+    }
+
+    if (!enabled || sky.disableRasterization || gpuParticlePass == nullptr ||
+        !gpuParticlePass->IsCreated() || accelStructs == nullptr ||
+        worldUniformBuffer == nullptr || rtDirectPass == nullptr || rtPrimaryPass == nullptr)
+    {
+        rasterOverlayPass->SetCustomOverlayCallback({});
+        return;
+    }
+
+    nvrhi::IBuffer *pUniform = worldUniformBuffer.Get();
+    nvrhi::rt::IAccelStruct *pTopLevel = accelStructs->GetTopLevel(frameIndex);
+    nvrhi::IBindingSet *pLightSet = rtDirectPass->GetLightSet(frameIndex).Get();
+    nvrhi::IBindingSet *pRayStatsSet = rtPrimaryPass->GetRayStatsSet(frameIndex).Get();
+    RhiGpuParticlePass *pPass = gpuParticlePass;
+
+    rasterOverlayPass->SetCustomOverlayCallback(
+        [pPass, frameIndex, pUniform, pTopLevel, pLightSet, pRayStatsSet](
+            const RhiRasterOverlayPass::CustomOverlayDrawContext &ctx) {
+            RhiGpuParticlePass::RenderInputs ri = {};
+            ri.frameIndex = frameIndex;
+            ri.pFramebuffer = ctx.pFramebuffer;
+            ri.pDepthTexture = ctx.pDepthTexture;
+            ri.pDepthWorldTexture = ctx.pDepthWorldTexture;
+            ri.pPreFinalTexture = ctx.pPreFinalTexture;
+            ri.pPingLfShTexture = ctx.pPingLfShTexture;
+            ri.pPingLfCocgTexture = ctx.pPingLfCocgTexture;
+            ri.pPongHfTexture = ctx.pPongHfTexture;
+            ri.pUniformBuffer = pUniform;
+            ri.pTonemappingBuffer = ctx.pTonemappingBuffer;
+            ri.pTopLevel = pTopLevel;
+            ri.pLightSet = pLightSet;
+            ri.pRayStatsSet = pRayStatsSet;
+            ri.pViewProj = ctx.pDefaultViewProj;
+            ri.width = ctx.width;
+            ri.height = ctx.height;
+            ri.color0Format = ctx.color0Format;
+            ri.color1Format = ctx.color1Format;
+            pPass->Render(ctx.pCommandList, ri);
+        });
+}
+
+bool NvrhiFrameSkeleton::HasActiveGpuParticles(const SkyFrameInputs &sky) const
+{
+    return !sky.disableRasterization &&
+           gpuParticlePass != nullptr &&
+           gpuParticlePass->IsCreated() &&
+           (gpuParticlePass->GetActiveSlotLimit() > 0u || sky.gpuParticles.spawnCount > 0u);
+}
+
+void NvrhiFrameSkeleton::InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverlayList, uint32_t frameIndex,
+                                                    const SkyFrameInputs &sky, bool hasLegacySmoke)
+{
+    rasterOverlayPass->SetParticleTimer(
+        gpuTimersReady ? gpuPassQueries[frameIndex][GPU_PASS_PARTICLES].Get() : nullptr);
+
+    rasterOverlayPass->Render(
+        pOverlayList, frameIndex, sky.framebuffers,
+        sky.width, sky.height, sky.jitter,
+        worldUniformBuffer.Get(),
+        sky.worldDraws, sky.worldDrawCount,
+        sky.view, sky.projection, sky.applyVertexColorGamma,
+        hasLegacySmoke ? sky.smokeDraws : nullptr,
+        hasLegacySmoke ? sky.smokeDrawCount : 0u,
+        sky.particleDraws, sky.particleDrawCount,
+        sky.particlePointDraws, sky.particlePointDrawCount,
+        accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
+        rtDirectPass != nullptr ? rtDirectPass->GetLightSet(frameIndex).Get() : nullptr,
+        rtPrimaryPass != nullptr ? rtPrimaryPass->GetRayStatsSet(frameIndex).Get() : nullptr);
+
+    if (gpuTimersReady)
+    {
+        gpuPassMasks[frameIndex] |= 1u << GPU_PASS_PARTICLES;
+    }
+}
+
 bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex, const SkyFrameInputs &sky,
                                 FrameSubmissionSynchronization &submission)
 {
@@ -1656,6 +1965,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         if (tracedFrame)
         {
             BeginGpuPass(commandList, frameIndex, GPU_PASS_SETUP_TLAS);
+            AssignSmokeToAccelStructs(sky);
             accelStructs->BuildTopLevel(commandList, frameIndex, sky.rayCullMaskWorld,
                                         sky.allowGeometryWithSkyFlag, sky.disableRayTracedGeometry,
                                         sky.particleProxies, sky.particleProxyCount);
@@ -1696,6 +2006,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
                                                     worldUniformBuffer.Get(),
                                                     sky.preprocessStatic);
             EndGpuPass(commandList, frameIndex, GPU_PASS_SETUP_PREPROC);
+            RecordGpuParticleSimulation(commandList, frameIndex, sky, tracedFrame);
         }
     }
 
@@ -1901,6 +2212,8 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
             sky.framebuffers,
             sky.width, sky.height);
         EndGpuPass(commandList, frameIndex, GPU_PASS_PRIMARY);
+
+        PrepareVolumetricSmokeForFrame(commandList, frameIndex, sky, uniform);
 
         // The decals (A5.6): the ported DecalManager::Draw into ALBEDO right after the primary and
         // before the god-rays block - the legacy order (VulkanDevice.cpp:901 -> :904 -> :909) - so
@@ -2233,156 +2546,8 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         // samples (RhiRtComposePass.h documents both entry points and the sizes they take).
         if (rtComposePass != nullptr)
         {
-            const bool hasOverlayDraws =
-                (sky.worldDraws != nullptr && sky.worldDrawCount > 0) ||
-                (sky.smokeDraws != nullptr && sky.smokeDrawCount > 0) ||
-                (sky.particleDraws != nullptr && sky.particleDrawCount > 0) ||
-                (sky.particlePointDraws != nullptr && sky.particlePointDrawCount > 0);
-            const bool overlayRuns =
-                hasOverlayDraws && rasterOverlayPass != nullptr && rasterOverlayPass->IsCreated() && uniform != nullptr;
-
             sceneRecording.Finish();
-            BeginGpuPass(commandList, frameIndex, GPU_PASS_COMPOSE);
-
-            std::function<void(nvrhi::ICommandList *)> overlayCallback;
-            if (overlayRuns)
-            {
-                overlayCallback = [&](nvrhi::ICommandList *pOverlayList)
-                {
-                    rasterOverlayPass->SetParticleTimer(
-                        gpuTimersReady ? gpuPassQueries[frameIndex][GPU_PASS_PARTICLES].Get() : nullptr);
-
-                    rasterOverlayPass->Render(
-                        pOverlayList, frameIndex, sky.framebuffers,
-                        sky.width, sky.height, sky.jitter,
-                        worldUniformBuffer.Get(),
-                        sky.worldDraws, sky.worldDrawCount,
-                        sky.view, sky.projection, sky.applyVertexColorGamma,
-                        sky.smokeDraws, sky.smokeDrawCount,
-                        sky.particleDraws, sky.particleDrawCount,
-                        sky.particlePointDraws, sky.particlePointDrawCount,
-                        accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
-                        rtDirectPass != nullptr ? rtDirectPass->GetLightSet(frameIndex).Get() : nullptr,
-                        rtPrimaryPass != nullptr ? rtPrimaryPass->GetRayStatsSet(frameIndex).Get() : nullptr);
-
-                    if (gpuTimersReady)
-                    {
-                        gpuPassMasks[frameIndex] |= 1u << GPU_PASS_PARTICLES;
-                    }
-                };
-            }
-
-            // The raster overlay's window: the compose calls the callback between its checkerboard
-            // and prepare-final dispatches - the legacy order (VulkanDevice.cpp:1066 -> :1071 ->
-            // :1085); the overlay writes FINAL and SCREEN_EMISSION and leaves them in UnorderedAccess
-            // (RhiRasterOverlayPass.h documents the contract).
-            PrepareComposeIdTech8Gi(commandList, frameIndex, uniform);
-
-            rtComposePass->Render(commandList, frameIndex, sky.framebuffers, sky.width, sky.height,
-                                  sky.upscaledWidth, sky.upscaledHeight, filterEnabled,
-                                  uniform != nullptr && (uniform->glassBlur != 0u ||
-                                      (filterEnabled && uniform->glassDenoise != 0u && uniform->reflectRefractMaxDepth > 0u)) &&
-                                      accelStructs != nullptr && accelStructs->HasGlassInstances(),
-                                  worldUniformBuffer.Get(),
-                                  sky.postEffectParams,
-                                  overlayCallback);
-            EndGpuPass(commandList, frameIndex, GPU_PASS_COMPOSE);
-            // The frame's upscaler (A5.7): the engine's own FSR 3.1 (the default configuration)
-            // writes image 30 through the module's interop contract; on success the skeleton copies
-            // it into the TAAU target 29, which the 2D UI below and the present sample, and restores
-            // both images' engine state (RhiFsrPass.h documents why the copy needs them). Any other
-            // technique - or a failed dispatch - keeps the A4.5 TAAU, the legacy's own if/else
-            // (VulkanDevice.cpp:1100-1136).
-            bool upscaledByFsr = false;
-
-            // The DLSS honesty note, at the technique selection point: the RHI path has no NGX
-            // integration, so a frame that asks for QR_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS (the
-            // helper's IsNvDlssEnabled predicate) falls through to the `RenderTaaU` below - the
-            // legacy's own substitution when DLSS cannot run, but here it is silent. The warning
-            // names the deferral once per run, so `rt_upscale_dlss` does not look like a technique
-            // the frame used. The deferral and its later path are recorded in RhiFsrPass.h:199-201
-            // (A6/A7-ML).
-            if (sky.renderResolution != nullptr && sky.renderResolution->IsNvDlssEnabled() &&
-                !warnedDlssFallback)
-            {
-                warnedDlssFallback = true;
-                print("Warning: RHI: DLSS is not implemented on the RHI path yet; a DLSS-selected "
-                      "frame is upscaled by the TAAU instead (deferred, RhiFsrPass.h)");
-            }
-
-            BeginGpuPass(commandList, frameIndex, GPU_PASS_UPSCALE);
-            if (fsrPass != nullptr && fsrPass->IsCreated() && sky.renderResolution != nullptr &&
-                uniform != nullptr &&
-                sky.renderResolution->IsAmdFsr3Enabled())
-            {
-                // The legacy's camera-cut reset (teleport / respawn / level change): the uniform
-                // carries both positions, the same heuristic CL_LerpEntity uses
-                // (VulkanDevice.cpp:1111-1120).
-                const float *cur = uniform->cameraPosition;
-                const float *prev = uniform->cameraPositionPrev;
-                const float dx = cur[0] - prev[0];
-                const float dy = cur[1] - prev[1];
-                const float dz = cur[2] - prev[2];
-                constexpr float kTeleportDist = 2.5f;
-                const bool reset = resetHistory || (dx * dx + dy * dy + dz * dz) > (kTeleportDist * kTeleportDist);
-
-                upscaledByFsr = fsrPass->Render(
-                    commandList, frameIndex, sky.framebuffers, *sky.renderResolution,
-                    QrFloat2D{ sky.jitter[0], sky.jitter[1] },
-                    uniform->timeDelta, sky.cameraNear, sky.cameraFar, sky.fovYRadians, reset);
-
-                if (upscaledByFsr)
-                {
-                    if (nvrhi::ITexture *upscaledTarget = rtComposePass->GetUpscaledTexture(frameIndex))
-                    {
-                        commandList->beginTrackingTextureState(upscaledTarget, nvrhi::AllSubresources,
-                                                               nvrhi::ResourceStates::UnorderedAccess);
-                    }
-                }
-            }
-
-            if (!upscaledByFsr)
-            {
-                rtComposePass->RenderTaaU(commandList, frameIndex, sky.framebuffers, sky.width, sky.height,
-                                          sky.upscaledWidth, sky.upscaledHeight, worldUniformBuffer.Get());
-            }
-
-            EndGpuPass(commandList, frameIndex, GPU_PASS_UPSCALE);
-
-            // The post-upscale effect chain, the pre-UI half (RhiPostEffectPass): the legacy
-            // consumers 1-7 of `drawInfo.postEffectParams` (VulkanDevice.cpp:1166-1193) recorded
-            // over the upscaled image pair, after the upscaler wrote image 29 and before the UI
-            // draws over it. The module leaves its result in 29 for the UI and the present, its
-            // own ping-pong and its parity copy included. The time it book-keeps its transitions
-            // with is the uniform's `time` - the same float the legacy host passes and the shaders
-            // compare against (`FillUniform` writes it from `drawInfo.currentTime`,
-            // VulkanDevice.cpp:174), and the same wrap carries it to the device.
-            if (postEffectPass != nullptr && postEffectPass->IsCreated() && uniform != nullptr)
-            {
-                BeginGpuPass(commandList, frameIndex, GPU_PASS_POST);
-                postEffectPass->Render(commandList, frameIndex, sky.framebuffers,
-                                       sky.width, sky.height,
-                                       sky.upscaledWidth, sky.upscaledHeight,
-                                       uniform->time,
-                                       worldUniformBuffer.Get(),
-                                       sky.postEffectParams);
-                EndGpuPass(commandList, frameIndex, GPU_PASS_POST);
-            }
-
-            // The 2D UI (A5.1): the frame's SWAPCHAIN overlay into the same upscaled image the
-            // present samples, right after the TAAU. The pass binds the collector's per-slot staging
-            // geometry - wrapped here once, because the UI is rewritten every frame while the
-            // engine's device copy is recorded on the legacy command buffer, submitted after this
-            // list - and it restores the image to UnorderedAccess for the present.
-            RenderUi(commandList, frameIndex, sky, rtComposePass->GetUpscaledTexture(frameIndex));
-
-            // The post-upscale effect chain, the post-UI half (RhiPostEffectPass): the legacy
-            // records the wipe and the CRT after `Rasterizer::DrawToSwapchain` because they "work
-            // on swapchain geometry too" (VulkanDevice.cpp:1199-1223), so the UI that just drew
-            // into image 29 is part of their input. The call leaves the image the present samples
-            // in 29 and is a no-op while no wipe and no CRT is requested (the default
-            // configuration: `pWipe` is never filled, `rt_ef_crt` defaults to 0).
-            RenderPostUi(commandList, frameIndex, sky);
+            RecordComposeAndPost(commandList, frameIndex, sky, filterEnabled, resetHistory);
         }
     }
 
@@ -2881,6 +3046,232 @@ void NvrhiFrameSkeleton::RenderPostUi(nvrhi::ICommandList *commandList, uint32_t
     EndGpuPass(commandList, frameIndex, GPU_PASS_POSTUI);
 }
 
+void NvrhiFrameSkeleton::RecordComposeAndPost(nvrhi::ICommandList *commandList,
+                                              uint32_t frameIndex,
+                                              const SkyFrameInputs &sky,
+                                              bool filterEnabled,
+                                              bool resetHistory)
+{
+    RecordComposePass(commandList, frameIndex, sky, filterEnabled);
+    RecordUpscale(commandList, frameIndex, sky, resetHistory);
+    RecordPostEffects(commandList, frameIndex, sky);
+    RenderUi(commandList, frameIndex, sky, rtComposePass->GetUpscaledTexture(frameIndex));
+    RenderPostUi(commandList, frameIndex, sky);
+}
+
+void NvrhiFrameSkeleton::RecordComposePass(nvrhi::ICommandList *commandList,
+                                           uint32_t frameIndex,
+                                           const SkyFrameInputs &sky,
+                                           bool filterEnabled)
+{
+    const ShGlobalUniform *uniform = sky.uniform != nullptr ? sky.uniform->GetData() : nullptr;
+    const bool hasGpuParticles = HasActiveGpuParticles(sky);
+    const bool hasLegacySmoke = HasLegacySmokeDraws(frameIndex, sky);
+    const bool overlayRuns = (HasAnyRasterOverlayDraws(sky, hasLegacySmoke) || hasGpuParticles) &&
+                             rasterOverlayPass != nullptr && rasterOverlayPass->IsCreated() && uniform != nullptr;
+
+    BeginGpuPass(commandList, frameIndex, GPU_PASS_COMPOSE);
+
+    std::function<void(nvrhi::ICommandList *)> overlayCallback;
+    if (overlayRuns)
+    {
+        ConfigureGpuParticleOverlay(frameIndex, sky, hasGpuParticles);
+        overlayCallback = [this, frameIndex, &sky, hasLegacySmoke](nvrhi::ICommandList *pOverlayList)
+        {
+            InvokeComposeRasterOverlay(pOverlayList, frameIndex, sky, hasLegacySmoke);
+        };
+    }
+
+    RhiRtComposePass::RenderInputs composeInputs;
+    composeInputs.pCommandList = commandList;
+    composeInputs.frameIndex = frameIndex;
+    composeInputs.pFramebuffers = sky.framebuffers;
+    composeInputs.width = sky.width;
+    composeInputs.height = sky.height;
+    composeInputs.upscaledWidth = sky.upscaledWidth;
+    composeInputs.upscaledHeight = sky.upscaledHeight;
+    composeInputs.filterEnabled = filterEnabled;
+    composeInputs.glassBlurEnabled = ComputeGlassBlurEnabled(uniform, filterEnabled, accelStructs);
+    composeInputs.pUniformBuffer = worldUniformBuffer.Get();
+    composeInputs.postEffectParams = sky.postEffectParams;
+    composeInputs.currentTime = uniform != nullptr ? uniform->time : sky.currentTime;
+    composeInputs.cameraAngle = sky.cameraAngle;
+    composeInputs.pDistortionPrimitives = sky.distortionPrimitives;
+    composeInputs.distortionPrimitiveCount = sky.distortionPrimitiveCount;
+    composeInputs.pInvView = uniform != nullptr ? uniform->invView : nullptr;
+    composeInputs.pProjection = uniform != nullptr ? uniform->projection : sky.projection;
+    composeInputs.pWorldUp = uniform != nullptr ? uniform->worldUpVector : nullptr;
+    composeInputs.cameraNear = sky.cameraNear;
+    composeInputs.cameraFar = sky.cameraFar;
+    composeInputs.pfnRasterOverlay = overlayCallback;
+
+    PrepareComposeIdTech8Gi(commandList, frameIndex, uniform);
+
+    rtComposePass->Render(composeInputs);
+    if (rasterOverlayPass != nullptr)
+    {
+        rasterOverlayPass->SetCustomOverlayCallback({});
+    }
+    EndGpuPass(commandList, frameIndex, GPU_PASS_COMPOSE);
+}
+
+void NvrhiFrameSkeleton::RecordUpscale(nvrhi::ICommandList *commandList,
+                                       uint32_t frameIndex,
+                                       const SkyFrameInputs &sky,
+                                       bool resetHistory)
+{
+    const ShGlobalUniform *uniform = sky.uniform != nullptr ? sky.uniform->GetData() : nullptr;
+
+    if (sky.renderResolution != nullptr && sky.renderResolution->IsNvDlssEnabled() && !warnedDlssFallback)
+    {
+        warnedDlssFallback = true;
+        print("Warning: RHI: DLSS is not implemented on the RHI path yet; a DLSS-selected "
+              "frame is upscaled by the TAAU instead (deferred, RhiFsrPass.h)");
+    }
+
+    BeginGpuPass(commandList, frameIndex, GPU_PASS_UPSCALE);
+
+    nvrhi::ITexture *const pReactiveMask =
+        distortionPass != nullptr ? distortionPass->GetReactiveMaskTexture(frameIndex) : nullptr;
+    bool upscaledByFsr = false;
+
+    if (fsrPass != nullptr && fsrPass->IsCreated() && sky.renderResolution != nullptr &&
+        uniform != nullptr && sky.renderResolution->IsAmdFsr3Enabled())
+    {
+        RhiFsrPass::RenderParams fsrParams;
+        fsrParams.pCommandList = commandList;
+        fsrParams.frameIndex = frameIndex;
+        fsrParams.pFramebuffers = sky.framebuffers;
+        fsrParams.pRenderResolution = sky.renderResolution;
+        fsrParams.jitterOffset = QrFloat2D{ sky.jitter[0], sky.jitter[1] };
+        fsrParams.timeDelta = uniform->timeDelta;
+        fsrParams.nearPlane = sky.cameraNear;
+        fsrParams.farPlane = sky.cameraFar;
+        fsrParams.fovVerticalRad = sky.fovYRadians;
+        fsrParams.resetAccumulation = ShouldResetFsrHistory(uniform, resetHistory);
+        fsrParams.pReactiveMask = pReactiveMask;
+
+        upscaledByFsr = fsrPass->Render(fsrParams);
+
+        if (upscaledByFsr)
+        {
+            if (nvrhi::ITexture *upscaledTarget = rtComposePass->GetUpscaledTexture(frameIndex))
+            {
+                commandList->beginTrackingTextureState(upscaledTarget, nvrhi::AllSubresources,
+                                                       nvrhi::ResourceStates::UnorderedAccess);
+            }
+        }
+    }
+
+    if (!upscaledByFsr)
+    {
+        RhiRtComposePass::TaauRenderInputs taauInputs;
+        taauInputs.pCommandList = commandList;
+        taauInputs.frameIndex = frameIndex;
+        taauInputs.pFramebuffers = sky.framebuffers;
+        taauInputs.width = sky.width;
+        taauInputs.height = sky.height;
+        taauInputs.upscaledWidth = sky.upscaledWidth;
+        taauInputs.upscaledHeight = sky.upscaledHeight;
+        taauInputs.pUniformBuffer = worldUniformBuffer.Get();
+        taauInputs.pReactiveMask = pReactiveMask;
+        rtComposePass->RenderTaaU(taauInputs);
+    }
+
+    EndGpuPass(commandList, frameIndex, GPU_PASS_UPSCALE);
+}
+
+void NvrhiFrameSkeleton::RecordMotionBlur(nvrhi::ICommandList *commandList,
+                                          uint32_t frameIndex,
+                                          const SkyFrameInputs &sky)
+{
+    if (motionBlurPass == nullptr || !motionBlurPass->IsCreated())
+    {
+        return;
+    }
+
+    RhiMotionBlurPass::RenderInputs mbInputs;
+    mbInputs.frameIndex = frameIndex;
+    mbInputs.pFramebuffers = sky.framebuffers;
+    mbInputs.renderWidth = sky.width;
+    mbInputs.renderHeight = sky.height;
+    mbInputs.upscaledWidth = sky.upscaledWidth;
+    mbInputs.upscaledHeight = sky.upscaledHeight;
+    mbInputs.pUniformBuffer = worldUniformBuffer.Get();
+    mbInputs.settings = BuildMotionBlurSettings(sky.postEffectParams.pMotionBlur);
+    motionBlurPass->Render(commandList, mbInputs);
+}
+
+void NvrhiFrameSkeleton::RecordPostEffects(nvrhi::ICommandList *commandList,
+                                             uint32_t frameIndex,
+                                             const SkyFrameInputs &sky)
+{
+    const ShGlobalUniform *uniform = sky.uniform != nullptr ? sky.uniform->GetData() : nullptr;
+    if (uniform == nullptr)
+    {
+        return;
+    }
+
+    const bool motionBlurReady = motionBlurPass != nullptr && motionBlurPass->IsCreated();
+    const bool postEffectReady = postEffectPass != nullptr && postEffectPass->IsCreated();
+    if (!motionBlurReady && !postEffectReady)
+    {
+        return;
+    }
+
+    BeginGpuPass(commandList, frameIndex, GPU_PASS_POST);
+    RecordMotionBlur(commandList, frameIndex, sky);
+
+    if (postEffectReady)
+    {
+        RhiPostEffectPass::RenderInputs peInputs;
+        peInputs.pCommandList = commandList;
+        peInputs.frameIndex = frameIndex;
+        peInputs.pFramebuffers = sky.framebuffers;
+        peInputs.renderWidth = sky.width;
+        peInputs.renderHeight = sky.height;
+        peInputs.upscaledWidth = sky.upscaledWidth;
+        peInputs.upscaledHeight = sky.upscaledHeight;
+        peInputs.currentTime = uniform->time;
+        peInputs.pUniformBuffer = worldUniformBuffer.Get();
+        peInputs.params = sky.postEffectParams;
+        peInputs.sharpenTechnique = sky.renderResolution != nullptr
+            ? sky.renderResolution->GetSharpeningTechnique()
+            : QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+        postEffectPass->Render(peInputs);
+    }
+
+    EndGpuPass(commandList, frameIndex, GPU_PASS_POST);
+}
+
+void NvrhiFrameSkeleton::ReleaseOptionalEffectTargets()
+{
+    if (bloomPass != nullptr)
+    {
+        bloomPass->ReleaseTargets();
+    }
+
+    if (distortionPass != nullptr)
+    {
+        distortionPass->ReleaseTargets();
+    }
+
+    if (lensFlarePass != nullptr)
+    {
+        lensFlarePass->ReleaseTargets();
+    }
+
+    if (motionBlurPass != nullptr)
+    {
+        motionBlurPass->ReleaseTargets();
+    }
+
+    if (idTech8GiPass != nullptr)
+    {
+        idTech8GiPass->ReleaseTargets();
+    }
+}
+
 bool NvrhiFrameSkeleton::PrepareWorld(uint32_t frameIndex, const SkyFrameInputs &sky)
 {
     // A frame without the engine objects, or a frame whose framebuffers are not there yet, is not
@@ -3272,15 +3663,6 @@ bool NvrhiFrameSkeleton::CreateSwapchainResources(const Swapchain *pSwapchain)
     return true;
 }
 
-template <typename PassPtr>
-static void ReleasePassTargetsIfPresent(PassPtr &pass)
-{
-    if (pass != nullptr)
-    {
-        pass->ReleaseTargets();
-    }
-}
-
 void NvrhiFrameSkeleton::ReleaseFramebufferTargets()
 {
     if (device != nullptr)
@@ -3291,20 +3673,95 @@ void NvrhiFrameSkeleton::ReleaseFramebufferTargets()
     }
     pendingHistoryReset = true;
 
-    ReleasePassTargetsIfPresent(skyPass);
-    ReleasePassTargetsIfPresent(rtPrimaryPass);
-    ReleasePassTargetsIfPresent(rtDirectPass);
-    ReleasePassTargetsIfPresent(rtComposePass);
-    ReleasePassTargetsIfPresent(bloomPass);
-    ReleasePassTargetsIfPresent(godRaysPass);
-    ReleasePassTargetsIfPresent(uiPass);
-    ReleasePassTargetsIfPresent(rtIndirectPass);
-    ReleasePassTargetsIfPresent(idTech8GiPass);
-    ReleasePassTargetsIfPresent(reflRefrPass);
-    ReleasePassTargetsIfPresent(rasterOverlayPass);
-    ReleasePassTargetsIfPresent(decalPass);
-    ReleasePassTargetsIfPresent(fsrPass);
-    ReleasePassTargetsIfPresent(postEffectPass);
+    // The sky pass wraps the engine's ALBEDO images and keeps one wrapped target per frame slot.
+    // Dropping them here is what lets the engine destroy and re-create its framebuffers, and the
+    // next Render re-wraps the new images. The releases go through the frame context's retire queue.
+    if (skyPass != nullptr)
+    {
+        skyPass->ReleaseTargets();
+    }
+
+    // The primary ray-tracing pass wraps the engine's 26 checkerboard G-buffer images and keeps its
+    // own per-slot wraps and sets over them, so it drops them here for the same reason as the two
+    // passes above.
+    if (rtPrimaryPass != nullptr)
+    {
+        rtPrimaryPass->ReleaseTargets();
+    }
+
+    // The direct-lighting pass wraps its twelve set-1 images kept alongside their light-buffer
+    // wraps, so it drops them here for the same reason. The light buffers themselves outlive a
+    // resize; the next Render re-wraps them.
+    if (rtDirectPass != nullptr)
+    {
+        rtDirectPass->ReleaseTargets();
+    }
+
+    // The compose pass wraps the framebuffer images it reads and writes (and its composition
+    // stand-ins) and keeps the FINAL wrap the present borrows when it ran, so it drops them here as
+    // well.
+    if (rtComposePass != nullptr)
+    {
+        rtComposePass->ReleaseTargets();
+    }
+
+    ReleaseOptionalEffectTargets();
+
+    // The god-rays pass wraps the eight engine images it reads and writes (63/64 among them) and
+    // keeps its per-slot wraps and sets over them, so it drops them here as well; the shadow map and
+    // the blue-noise wrap are not framebuffer images and stay.
+    if (godRaysPass != nullptr)
+    {
+        godRaysPass->ReleaseTargets();
+    }
+
+    // The UI pass keeps per-slot framebuffers over the compose's upscaled wraps, so it drops them
+    // at the same edge.
+    if (uiPass != nullptr)
+    {
+        uiPass->ReleaseTargets();
+    }
+
+    // The indirect pass wraps its fourteen set-1 images - the indirect SH images among them - so it
+    // drops them here as well; the blue-noise wrap is the host's and outlives the pass.
+    if (rtIndirectPass != nullptr)
+    {
+        rtIndirectPass->ReleaseTargets();
+    }
+
+    // The reflect/refract pass wraps its 24 set-1 images, so it drops them here as well; the portal
+    // buffer wrap is the host's and outlives the pass.
+    if (reflRefrPass != nullptr)
+    {
+        reflRefrPass->ReleaseTargets();
+    }
+
+    // The raster overlay wraps FINAL, SCREEN_EMISSION, DEPTH_NDC and the emissive-blend image and
+    // owns its per-slot D32 depth, so it drops them here as well.
+    ReleaseOverlayAndParticleTargets();
+
+    ReleaseSmokeTargets();
+
+    // The decal pass wraps ALBEDO and the surface-position image, so it drops them here as well; the
+    // instance-buffer wraps are the host's and outlive the pass.
+    if (decalPass != nullptr)
+    {
+        decalPass->ReleaseTargets();
+    }
+
+    // The FSR pass wraps the upscaler images (28/12/31/30) it hands to the engine's context, so it
+    // drops them here as well.
+    if (fsrPass != nullptr)
+    {
+        fsrPass->ReleaseTargets();
+    }
+
+    // The post-effect chain wraps the two upscaled images, the sampled ALBEDO and - when it exists
+    // - the wipe source, so it drops them here as well.
+    if (postEffectPass != nullptr)
+    {
+        postEffectPass->ReleaseTargets();
+    }
 
     // A present binding set references the ALBEDO wrap and the direct-term image of one slot, so it
     // goes with them; the next frame builds a set for the new wraps. Every caller runs after a
@@ -3318,6 +3775,18 @@ void NvrhiFrameSkeleton::ReleaseFramebufferTargets()
         presentDirectImageHandles[i] = 0;
         uiFrameTextures[i] = nullptr;
         uiFrameImageHandles[i] = 0;
+    }
+}
+
+void NvrhiFrameSkeleton::ReleaseOverlayAndParticleTargets()
+{
+    if (rasterOverlayPass != nullptr)
+    {
+        rasterOverlayPass->ReleaseTargets();
+    }
+    if (gpuParticlePass != nullptr)
+    {
+        gpuParticlePass->ReleaseScreenTargets();
     }
 }
 
@@ -3381,52 +3850,29 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
                                                             const SkyFrameInputs &sky,
                                                             const ShGlobalUniform *pUniform,
                                                             bool froxelSunActive,
+                                                            bool lightShaftsActive,
                                                             RhiRtGodRaysPass::Params &godRaysParams)
 {
     const SkyFrameInputs::GodRays &godRays = sky.godRays;
-    const bool lightShaftsActive = godRaysParams.lightShaftCount > 0u;
-    if (!lightShaftsActive || lightShaftVolumePass == nullptr || !lightShaftVolumePass->IsCreated())
+    const bool smokeActive = godRaysParams.smokePuffCount > 0u;
+    if ((!lightShaftsActive && !smokeActive) ||
+        lightShaftVolumePass == nullptr || !lightShaftVolumePass->IsCreated())
     {
+        lightShaftPrevCameraValid = false;
         ReleaseLightShaftTargetsIfIdle(false, false);
         godRaysPass->SetLightShaftVolume(nullptr, nullptr, nullptr);
         godRaysParams.lightShaftCount = 0u;
+        godRaysParams.volumeActive = 0u;
         return false;
     }
 
     ReleaseLightShaftTargetsIfIdle(true, false);
 
-    const uint32_t quality = std::max(1u, std::min(godRays.lightShaftSamples, 3u)) - 1u;
-    RhiLightShaftVolumePass::Params volumeParams = {};
-    volumeParams.lightShaftCount = godRays.lightShaftCount;
-    volumeParams.lightShaftSamples = godRays.lightShaftSamples;
-    volumeParams.volumeSizeX = kLightShaftVolumeSizes[quality][0];
-    volumeParams.volumeSizeY = kLightShaftVolumeSizes[quality][1];
-    volumeParams.volumeSizeZ = kLightShaftVolumeSizes[quality][2];
-    volumeParams.debugMode = godRays.lightShaftDebug;
-    volumeParams.rayBudget = godRays.lightShaftRayBudget;
-    volumeParams.lightListCapacity = RhiLightShaftVolumePass::LIGHT_LIST_CAPACITY;
-    volumeParams.tilesX =
-        (volumeParams.volumeSizeX + RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
-        RhiLightShaftVolumePass::LIGHT_LIST_TILE;
-    volumeParams.tilesY =
-        (volumeParams.volumeSizeY + RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
-        RhiLightShaftVolumePass::LIGHT_LIST_TILE;
-    volumeParams.zBins = RhiLightShaftVolumePass::LIGHT_LIST_Z_BINS;
-    volumeParams.lightListClusterCount = volumeParams.tilesX * volumeParams.tilesY * volumeParams.zBins;
-    volumeParams.mediumSigma = godRays.lightShaftDensity;
-    volumeParams.mediumAlbedo = godRays.lightShaftAlbedo;
-    volumeParams.mediumLocalScale = godRays.lightShaftLocalFogScale;
-    volumeParams.mediumHistoryWeight = godRays.lightShaftHistoryWeight;
-    volumeParams.sunEnabled = froxelSunActive ? 1u : 0u;
-    volumeParams.temporalEnabled = godRays.lightShaftTemporal ? 1u : 0u;
-    CopyVec3ToVec4(volumeParams.worldCenter, godRays.worldCenter);
-    CopyVec3ToVec4(volumeParams.worldHalfSizeInv, godRays.worldHalfSizeInv);
-    memcpy(volumeParams.sunDirection, godRays.sunDirection, sizeof(volumeParams.sunDirection));
-    memcpy(volumeParams.sunColor, godRays.sunColor, sizeof(volumeParams.sunColor));
-    CopyVec3ToVec4(volumeParams.mediumEmissive, godRays.lightShaftEmissive);
-    volumeParams.historyValid = UpdateLightShaftHistoryValid(
-        pUniform, godRays.lightShaftTemporal, volumeParams.prevCameraPosition) ? 1u : 0u;
-    CopySkyLightShafts(godRays, volumeParams.lightShafts);
+    const bool temporalOn = lightShaftsActive && godRays.lightShaftTemporal;
+    float prevCamera[4] = {};
+    const bool historyValid = UpdateLightShaftHistoryValid(pUniform, temporalOn, prevCamera);
+    const RhiLightShaftVolumePass::Params volumeParams = BuildLightShaftVolumeParams(
+        godRays, prevCamera, froxelSunActive, lightShaftsActive, smokeActive, temporalOn, historyValid);
 
     nvrhi::BindingSetHandle volumeLightSet =
         rtDirectPass != nullptr ? rtDirectPass->GetLightSet(frameIndex) : nullptr;
@@ -3446,6 +3892,7 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
 
     godRaysPass->SetLightShaftVolume(nullptr, nullptr, nullptr);
     godRaysParams.lightShaftCount = 0u;
+    godRaysParams.volumeActive = 0u;
     return false;
 }
 
@@ -3456,45 +3903,38 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
                                                       const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
                                                       RhiRtGodRaysPass::Params &godRaysParams)
 {
-    if (godRaysPass == nullptr || !godRaysPass->IsCreated() || !sky.godRays.hasAabb)
+    uint32_t activeSmokeCount = 0u;
+    if (UseVolumetricSmoke(sky))
     {
+        activeSmokeCount = volumetricSmokePass->GetActivePuffCount(frameIndex);
+    }
+    const bool froxelSmokeActive = activeSmokeCount > 0u;
+    if (godRaysPass == nullptr || !godRaysPass->IsCreated() || (!sky.godRays.hasAabb && !froxelSmokeActive))
+    {
+        lightShaftPrevCameraValid = false;
         ReleaseLightShaftTargetsIfIdle(false, !sky.godRays.enabled);
         return false;
     }
 
-    if (!sky.godRays.enabled)
-    {
-        ReleaseLightShaftTargetsIfIdle(false, true);
-        godRaysPass->SetLightShaftVolume(nullptr, nullptr, nullptr);
-        godRaysParams.godRaysIntensity = sky.godRays.intensity;
-        godRaysParams.godRaysEccentricity = sky.godRays.eccentricity;
-        godRaysParams.godRaysEnabled = 0;
-
-        BeginGpuPass(pCommandList, frameIndex, GPU_PASS_GODRAYS);
-        godRaysPass->RenderInput(pCommandList, frameIndex, sky.framebuffers, sky.width, sky.height,
-                                 worldUniformBuffer.Get(), godRaysParams, false);
-        EndGpuPass(pCommandList, frameIndex, GPU_PASS_GODRAYS);
-        return false;
-    }
-
-    const GodRaysFrameModes modes = EvaluateGodRaysFrameModes(sky.godRays, pUniform);
+    const GodRaysFrameModes modes = EvaluateGodRaysFrameModes(sky.godRays, pUniform, activeSmokeCount);
+    const bool froxelVolumeNeeded = modes.lightShaftsActive || modes.froxelSmokeActive;
+    EnsureDirectLightSetForVolume(rtDirectPass, pCommandList, frameIndex, pUniform, froxelVolumeNeeded);
 
     BeginGpuPass(pCommandList, frameIndex, GPU_PASS_GODRAYS);
 
     float shadowMapVP[16] = {};
     float shadowMapDepthScale = 0.0f;
-    const bool shadowRendered = modes.sunShadowMapNeeded &&
+    const bool shadowRendered = ShouldRenderGodRaysShadow(sky.godRays, modes.sunShadowMapNeeded) &&
                                 TryRenderGodRaysShadowMap(pCommandList, sky.godRays, shadowGeometry,
                                                           shadowMapVP, shadowMapDepthScale);
 
     bool reflectionsPending = false;
-    if (!shadowRendered && !modes.lightShaftsActive)
+    if (!shadowRendered && !froxelVolumeNeeded)
     {
+        lightShaftPrevCameraValid = false;
         ReleaseLightShaftTargetsIfIdle(false, false);
         godRaysPass->SetLightShaftVolume(nullptr, nullptr, nullptr);
-        godRaysParams.godRaysIntensity = 0.0f;
-        godRaysParams.godRaysEccentricity = sky.godRays.eccentricity;
-        godRaysParams.godRaysEnabled = 0;
+        ResetGodRaysClearParams(godRaysParams, sky.godRays.eccentricity);
         godRaysPass->RenderInput(pCommandList, frameIndex, sky.framebuffers, sky.width, sky.height,
                                  worldUniformBuffer.Get(), godRaysParams, false);
     }
@@ -3504,8 +3944,10 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
         effectiveModes.sunShadowMapNeeded = shadowRendered;
         effectiveModes.traceReflections = modes.traceReflections && shadowRendered;
         PopulateGodRaysParams(sky.godRays, shadowMapVP, shadowMapDepthScale, effectiveModes, godRaysParams);
+        PopulateSmokeAccumParams(sky, effectiveModes.smokePuffCount, godRaysParams);
         PrepareLightShaftVolumeForGodRays(pCommandList, frameIndex, sky, pUniform,
-                                          effectiveModes.froxelSunActive, godRaysParams);
+                                          effectiveModes.froxelSunActive,
+                                          effectiveModes.lightShaftsActive, godRaysParams);
         reflectionsPending = godRaysPass->RenderInput(
             pCommandList, frameIndex, sky.framebuffers, sky.width, sky.height,
             worldUniformBuffer.Get(), godRaysParams, effectiveModes.traceReflections);
@@ -3513,4 +3955,160 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
 
     EndGpuPass(pCommandList, frameIndex, GPU_PASS_GODRAYS);
     return reflectionsPending;
+}
+
+bool NvrhiFrameSkeleton::UseVolumetricSmoke(const SkyFrameInputs &sky) const
+{
+    return sky.volumetricSmokeEnabled &&
+           volumetricSmokePass != nullptr &&
+           volumetricSmokePass->IsCreated();
+}
+
+void NvrhiFrameSkeleton::AssignSmokeToAccelStructs(const SkyFrameInputs &sky)
+{
+    const bool active = UseVolumetricSmoke(sky) &&
+                        sky.volumetricSmokePuffs != nullptr &&
+                        sky.volumetricSmokePuffCount > 0u;
+    accelStructs->SetVolumetricSmokePuffs(
+        active ? sky.volumetricSmokePuffs : nullptr,
+        active ? sky.volumetricSmokePuffCount : 0u);
+}
+
+void NvrhiFrameSkeleton::ReleaseSmokeTargets()
+{
+    if (volumetricSmokePass != nullptr)
+    {
+        volumetricSmokePass->ReleaseTargets();
+    }
+}
+
+bool NvrhiFrameSkeleton::HasLegacySmokeDraws(uint32_t frameIndex, const SkyFrameInputs &sky) const
+{
+    const bool useVolSmoke =
+        UseVolumetricSmoke(sky) && sky.volumetricSmokePuffCount > 0u &&
+        volumetricSmokePass->GetActivePuffCount(frameIndex) > 0u;
+    return !useVolSmoke && sky.smokeDraws != nullptr && sky.smokeDrawCount > 0;
+}
+
+bool NvrhiFrameSkeleton::HasAnyRasterOverlayDraws(const SkyFrameInputs &sky, bool hasLegacySmoke) const
+{
+    if (hasLegacySmoke)
+    {
+        return true;
+    }
+    if (sky.worldDraws != nullptr && sky.worldDrawCount > 0)
+    {
+        return true;
+    }
+    if (sky.particleDraws != nullptr && sky.particleDrawCount > 0)
+    {
+        return true;
+    }
+    return sky.particlePointDraws != nullptr && sky.particlePointDrawCount > 0;
+}
+
+void NvrhiFrameSkeleton::SetDownstreamSmokeInputs(uint32_t frameIndex, bool active)
+{
+    if (!active)
+    {
+        if (lightShaftVolumePass != nullptr)
+        {
+            lightShaftVolumePass->SetSmokeInput({});
+        }
+        if (godRaysPass != nullptr)
+        {
+            godRaysPass->SetSmokeNoise(nullptr, nullptr);
+        }
+        if (reflRefrPass != nullptr)
+        {
+            reflRefrPass->SetVolumetricSmoke({});
+        }
+        return;
+    }
+
+    if (lightShaftVolumePass != nullptr)
+    {
+        RhiLightShaftVolumePass::SmokeInput froxelInput;
+        froxelInput.puffBuffer = volumetricSmokePass->GetPuffBuffer(frameIndex);
+        froxelInput.litBuffer = volumetricSmokePass->GetLitBuffer(frameIndex);
+        froxelInput.noise3D = volumetricSmokePass->GetNoise3DTexture();
+        froxelInput.noiseSampler = volumetricSmokePass->GetNoiseSampler();
+        froxelInput.puffCount = volumetricSmokePass->GetActivePuffCount(frameIndex);
+        lightShaftVolumePass->SetSmokeInput(froxelInput);
+    }
+
+    if (godRaysPass != nullptr)
+    {
+        godRaysPass->SetSmokeNoise(
+            volumetricSmokePass->GetNoise3DTexture(),
+            volumetricSmokePass->GetNoiseSampler());
+    }
+
+    if (reflRefrPass != nullptr)
+    {
+        RhiRtReflRefrPass::VolumetricSmokeInput reflInput;
+        reflInput.paramsBuffer = volumetricSmokePass->GetParamsBuffer(frameIndex);
+        reflInput.puffBuffer = volumetricSmokePass->GetPuffBuffer(frameIndex);
+        reflInput.litBuffer = volumetricSmokePass->GetLitBuffer(frameIndex);
+        reflInput.noise3D = volumetricSmokePass->GetNoise3DTexture();
+        reflInput.noiseSampler = volumetricSmokePass->GetNoiseSampler();
+        reflInput.puffCount = volumetricSmokePass->GetActivePuffCount(frameIndex);
+        reflRefrPass->SetVolumetricSmoke(reflInput);
+    }
+}
+
+void NvrhiFrameSkeleton::PrepareVolumetricSmokeForFrame(nvrhi::ICommandList *commandList,
+                                                        uint32_t frameIndex,
+                                                        const SkyFrameInputs &sky,
+                                                        const ShGlobalUniform *pUniform)
+{
+    const bool active = UseVolumetricSmoke(sky) &&
+                        sky.volumetricSmokePuffs != nullptr &&
+                        sky.volumetricSmokePuffCount > 0u &&
+                        pUniform != nullptr &&
+                        rtDirectPass != nullptr;
+
+    if (!active)
+    {
+        SetDownstreamSmokeInputs(frameIndex, false);
+        if (volumetricSmokePass != nullptr && volumetricSmokePass->IsCreated())
+        {
+            RhiVolumetricSmokePass::PrepareInput emptyInput;
+            emptyInput.uniformBuffer = worldUniformBuffer.Get();
+            volumetricSmokePass->PrepareAndLight(commandList, frameIndex, emptyInput);
+        }
+        return;
+    }
+
+    rtDirectPass->EnsureLightSet(commandList, frameIndex, pUniform->frameId, pUniform->q2LightStatsMode);
+    nvrhi::BindingSetHandle lightSet = rtDirectPass->GetLightSet(frameIndex);
+
+    RhiVolumetricSmokePass::PrepareInput input;
+    input.uniformBuffer = worldUniformBuffer.Get();
+    input.topLevel = accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr;
+    input.lightSet = lightSet.Get();
+    input.puffs = sky.volumetricSmokePuffs;
+    input.puffCount = sky.volumetricSmokePuffCount;
+    input.params.puffCount = std::min(sky.volumetricSmokePuffCount, MAX_VOLUMETRIC_SMOKE_PUFFS);
+    input.params.halfWidth = sky.width;
+    input.params.halfHeight = sky.height;
+    input.params.fullWidth = sky.width;
+    input.params.fullHeight = sky.height;
+    input.params.tileCountX = 0u;
+    input.params.tileCountY = 0u;
+    input.params.frameIndex = pUniform->frameId;
+    input.params.time = pUniform->time;
+    input.params.windDirX = pUniform->smokeWindX;
+    input.params.windDirY = pUniform->smokeWindY;
+    input.params.windDirZ = pUniform->smokeWindZ;
+    input.params.scatterAlbedo = 0.88f;
+    input.params.extinctionScale = 1.35f;
+    input.params.anisotropyG = 0.38f;
+    input.params.multiScatterAtten = 0.55f;
+    input.params.cameraPosX = pUniform->cameraPosition[0];
+    input.params.cameraPosY = pUniform->cameraPosition[1];
+    input.params.cameraPosZ = pUniform->cameraPosition[2];
+
+    const bool ready = volumetricSmokePass->PrepareAndLight(commandList, frameIndex, input);
+    SetDownstreamSmokeInputs(frameIndex, ready);
 }

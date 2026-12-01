@@ -5,6 +5,7 @@
 [0] offset 0 v4(float32)
 [1] offset 16 v4(float32)
 [2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
 === block set 1 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
@@ -264,6 +265,10 @@ UniformConstant
 === descriptor set 0 binding 500
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 500: storage class
+UniformConstant
+=== descriptor set 0 binding 501
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 501: storage class
 UniformConstant
 === descriptor set 0 binding 502
 sampler

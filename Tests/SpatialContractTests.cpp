@@ -24,6 +24,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace
 {
@@ -176,11 +177,210 @@ bool TestGeometrySpatialContracts(const qray::SpatialFrame &upY, const QrTransfo
     return TestIlluminationSpatialContracts(upY);
 }
 
+bool Vec3Equal(const QrFloat3D &v, float x, float y, float z)
+{
+    return NearlyEqual(v.data[0], x) &&
+           NearlyEqual(v.data[1], y) &&
+           NearlyEqual(v.data[2], z);
+}
+
+bool IsPositiveZero(float v)
+{
+    return v == 0.0f && !std::signbit(v);
+}
+
+bool IsPositiveZeroVec3(const QrFloat3D &v)
+{
+    return IsPositiveZero(v.data[0]) &&
+           IsPositiveZero(v.data[1]) &&
+           IsPositiveZero(v.data[2]);
+}
+
+QrDistortionPrimitive MakeTestDistortion(QrDistortionType type, QrFloat3D pos, QrFloat3D axis,
+                                           float radius, float height)
+{
+    QrDistortionPrimitive p = {};
+    p.type = type;
+    p.position = pos;
+    p.axis = axis;
+    p.radius = radius;
+    p.height = height;
+    p.strength = 0.85f;
+    p.frequency = 2.5f;
+    p.speed = 1.25f;
+    p.dispersion = 0.4f;
+    p.rimHighlight = 0.3f;
+    p.fade = 0.9f;
+    p.seed = 42.0f;
+    return p;
+}
+
+bool CheckDistortionScalarsPreserved(const QrDistortionPrimitive &converted,
+                                     const QrDistortionPrimitive &src)
+{
+    return Check(converted.type == src.type &&
+                 NearlyEqual(converted.strength, src.strength) &&
+                 NearlyEqual(converted.frequency, src.frequency) &&
+                 NearlyEqual(converted.speed, src.speed) &&
+                 NearlyEqual(converted.dispersion, src.dispersion) &&
+                 NearlyEqual(converted.rimHighlight, src.rimHighlight) &&
+                 NearlyEqual(converted.fade, src.fade) &&
+                 NearlyEqual(converted.seed, src.seed),
+                 "distortion non-spatial fields were altered");
+}
+
+bool CheckDistortionPose(const qray::SpatialFrame &frame,
+                         const QrDistortionPrimitive &src,
+                         const QrFloat3D &expectedPos,
+                         const QrFloat3D &expectedAxis,
+                         const char *label)
+{
+    const QrDistortionPrimitive out = qray::SpatialDistortionPrimitive(frame, src);
+    const bool ok = Vec3Equal(out.position, expectedPos.data[0], expectedPos.data[1], expectedPos.data[2]) &&
+                    Vec3Equal(out.axis, expectedAxis.data[0], expectedAxis.data[1], expectedAxis.data[2]) &&
+                    NearlyEqual(out.radius, 1.5f) && NearlyEqual(out.height, 2.5f);
+    return Check(ok, label);
+}
+
+bool TestDistortionAxisPermutations()
+{
+    qray::SpatialFrame identity;
+    qray::SpatialFrame upY;
+    qray::SpatialFrame cyclic;
+    qray::SpatialFrame rotatedZ;
+
+    if (!Check(upY.Configure(MakeConvention(QR_AXIS_POSITIVE_X, QR_AXIS_NEGATIVE_Z, QR_AXIS_POSITIVE_Y)) &&
+               cyclic.Configure(MakeConvention(QR_AXIS_POSITIVE_Y, QR_AXIS_POSITIVE_Z, QR_AXIS_POSITIVE_X)) &&
+               rotatedZ.Configure(MakeConvention(QR_AXIS_NEGATIVE_Y, QR_AXIS_POSITIVE_X, QR_AXIS_POSITIVE_Z)),
+               "failed to configure distortion permutation frames"))
+    {
+        return false;
+    }
+
+    const QrDistortionPrimitive src = MakeTestDistortion(
+        QR_DISTORTION_TYPE_HEAT_HAZE, { { 1.0f, 2.0f, 3.0f } }, { { 2.0f, 4.0f, 6.0f } }, 1.5f, 2.5f);
+
+    if (!CheckDistortionPose(identity, src, { { 1.0f, 2.0f, 3.0f } }, { { 2.0f, 4.0f, 6.0f } },
+                             "distortion identity transform failed") ||
+        !CheckDistortionPose(upY, src, { { 1.0f, -3.0f, 2.0f } }, { { 2.0f, -6.0f, 4.0f } },
+                             "distortion Y-up permutation failed") ||
+        !CheckDistortionPose(cyclic, src, { { 2.0f, 3.0f, 1.0f } }, { { 4.0f, 6.0f, 2.0f } },
+                             "distortion cyclic permutation failed") ||
+        !CheckDistortionPose(rotatedZ, src, { { -2.0f, 1.0f, 3.0f } }, { { -4.0f, 2.0f, 6.0f } },
+                             "distortion negative-Y permutation failed"))
+    {
+        return false;
+    }
+
+    if (!CheckDistortionPose(upY, MakeTestDistortion(QR_DISTORTION_TYPE_HEAT_BOX,
+                                                     { { 1.0f, 2.0f, 3.0f } },
+                                                     { { 2.0f, 4.0f, 6.0f } }, 1.5f, 2.5f),
+                             { { 1.0f, -3.0f, 2.0f } }, { { 2.0f, 6.0f, 4.0f } },
+                             "HeatBox Y-up extent permutation failed"))
+    {
+        return false;
+    }
+
+    return CheckDistortionScalarsPreserved(qray::SpatialDistortionPrimitive(upY, src), src);
+}
+
+bool TestDistortionHandednessAndZeroAxis()
+{
+    qray::SpatialFrame identity;
+    qray::SpatialFrame upY;
+    qray::SpatialFrame mirrorY;
+    qray::SpatialFrame mirrorZ;
+    QrSpatialConvention mirrorYConv = MakeConvention(QR_AXIS_POSITIVE_X, QR_AXIS_NEGATIVE_Y, QR_AXIS_POSITIVE_Z);
+    mirrorYConv.hostIsRightHanded = QR_FALSE;
+    QrSpatialConvention mirrorZConv = MakeConvention(QR_AXIS_POSITIVE_X, QR_AXIS_POSITIVE_Y, QR_AXIS_NEGATIVE_Z);
+    mirrorZConv.hostIsRightHanded = QR_FALSE;
+
+    if (!Check(upY.Configure(MakeConvention(QR_AXIS_POSITIVE_X, QR_AXIS_NEGATIVE_Z, QR_AXIS_POSITIVE_Y)) &&
+               mirrorY.Configure(mirrorYConv) &&
+               mirrorZ.Configure(mirrorZConv),
+               "failed to configure mirrored distortion frames"))
+    {
+        return false;
+    }
+
+    const QrDistortionPrimitive src = MakeTestDistortion(
+        QR_DISTORTION_TYPE_VORTEX, { { 1.0f, 2.0f, 3.0f } }, { { 1.0f, 2.0f, 3.0f } }, 3.0f, 4.0f);
+    const QrDistortionPrimitive outMirrorY = qray::SpatialDistortionPrimitive(mirrorY, src);
+    const QrDistortionPrimitive outMirrorZ = qray::SpatialDistortionPrimitive(mirrorZ, src);
+
+    if (!Check(Vec3Equal(outMirrorY.position, 1.0f, -2.0f, 3.0f) &&
+               Vec3Equal(outMirrorY.axis, 1.0f, -2.0f, 3.0f) &&
+               NearlyEqual(outMirrorY.radius, 3.0f) && NearlyEqual(outMirrorY.height, 4.0f) &&
+               Vec3Equal(outMirrorZ.position, 1.0f, 2.0f, -3.0f) &&
+               Vec3Equal(outMirrorZ.axis, 1.0f, 2.0f, -3.0f),
+               "distortion handedness flip failed"))
+    {
+        return false;
+    }
+
+    const QrDistortionPrimitive zeroAxis = MakeTestDistortion(
+        QR_DISTORTION_TYPE_SHOCKWAVE, { { 4.0f, 5.0f, 6.0f } }, { { -0.0f, -0.0f, -0.0f } }, 2.0f, 0.5f);
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const float infVal = std::numeric_limits<float>::infinity();
+    const QrDistortionPrimitive nanAxis = MakeTestDistortion(
+        QR_DISTORTION_TYPE_HEAT_HAZE, { { 0.0f, 0.0f, 0.0f } }, { { nanVal, 1.0f, infVal } }, 1.0f, 1.0f);
+
+    return Check(IsPositiveZeroVec3(qray::SpatialDistortionPrimitive(identity, zeroAxis).axis) &&
+                 IsPositiveZeroVec3(qray::SpatialDistortionPrimitive(upY, zeroAxis).axis) &&
+                 IsPositiveZeroVec3(qray::SpatialDistortionPrimitive(mirrorY, zeroAxis).axis) &&
+                 IsPositiveZeroVec3(qray::SpatialDistortionPrimitive(mirrorZ, zeroAxis).axis),
+                 "zero distortion axis was not preserved as {0,0,0}") &&
+           Check(IsPositiveZeroVec3(qray::SpatialDistortionPrimitive(upY, nanAxis).axis),
+                 "non-finite distortion axis was not sanitized to {0,0,0}");
+}
+
+bool TestDistortionLengthSanitization()
+{
+    qray::SpatialFrame upY;
+    if (!Check(upY.Configure(MakeConvention(QR_AXIS_POSITIVE_X, QR_AXIS_NEGATIVE_Z, QR_AXIS_POSITIVE_Y)),
+               "failed to configure Y-up frame for distortion sanitization"))
+    {
+        return false;
+    }
+
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+    const float posInf = std::numeric_limits<float>::infinity();
+    const float negInf = -std::numeric_limits<float>::infinity();
+    const float badValues[] = { nanVal, posInf, negInf, -5.0f, -0.0001f, -0.0f, 0.0f };
+
+    for (float bad : badValues)
+    {
+        const QrDistortionPrimitive src = MakeTestDistortion(
+            QR_DISTORTION_TYPE_SHOCKWAVE, { { 0.0f, 0.0f, 0.0f } }, { { 0.0f, 1.0f, 0.0f } }, bad, bad);
+        const QrDistortionPrimitive out = qray::SpatialDistortionPrimitive(upY, src);
+        if (!Check(IsPositiveZero(out.radius) && IsPositiveZero(out.height),
+                   "invalid distortion radius/height was not clamped to 0"))
+        {
+            return false;
+        }
+    }
+
+    return Check(QR_MAX_DISTORTION_PRIMITIVES == 64 &&
+                 QR_DISTORTION_TYPE_HEAT_HAZE == 0 &&
+                 QR_DISTORTION_TYPE_SHOCKWAVE == 1 &&
+                 QR_DISTORTION_TYPE_VORTEX == 2 &&
+                 QR_DISTORTION_TYPE_HEAT_BOX == 3,
+                 "unexpected distortion ABI constants");
+}
+
+bool TestExtendedSpatialContracts(const qray::SpatialFrame &upY, const QrTransform &transform)
+{
+    return TestGeometrySpatialContracts(upY, transform) &&
+           TestDistortionAxisPermutations() &&
+           TestDistortionHandednessAndZeroAxis() &&
+           TestDistortionLengthSanitization();
+}
+
 }
 
 int main()
 {
-    if (!Check(std::strcmp(QR_API_VERSION, "1.07.0000") == 0, "unexpected QR_API_VERSION") ||
+    if (!Check(std::strcmp(QR_API_VERSION, "1.08.0000") == 0, "unexpected QR_API_VERSION") ||
         !Check(sizeof(QrSpatialConvention) == 44, "unexpected QrSpatialConvention size") ||
         !Check(offsetof(QrSpatialConvention, reserved0) == 24, "unexpected QrSpatialConvention layout"))
     {
@@ -268,7 +468,7 @@ int main()
         return 1;
     }
 
-    if (!TestGeometrySpatialContracts(upY, transform))
+    if (!TestExtendedSpatialContracts(upY, transform))
     {
         return 1;
     }

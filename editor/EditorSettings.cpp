@@ -176,6 +176,80 @@ void PopulateSkyParams(const EditorRenderSettings &settings, const float sunDire
     sky.skyColorSaturation = settings.cloudsAlpha;
 }
 
+void PopulateLensFlareParams(const EditorRenderSettings &settings, QrPostEffectsLensFlareParams &out)
+{
+    out = {};
+    out.isActive = (settings.lensFlareEnabled && settings.lensFlareIntensity > 0.0f) ? 1 : 0;
+    out.intensity = Clamp(settings.lensFlareIntensity, 0.0f, 4.0f);
+    out.threshold = Clamp(settings.lensFlareThreshold, 0.0f, 50.0f);
+    out.knee = Clamp(settings.lensFlareKnee, 0.0f, 1.0f);
+    out.centerExclusion = Clamp(settings.lensFlareCenterExclusion, 0.0f, 1.0f);
+    out.edgeFade = Clamp(settings.lensFlareEdgeFade, 0.1f, 1.5f);
+    out.ghostCount = uint32_t(std::clamp(settings.lensFlareGhostCount, 0, 8));
+    out.ghostDispersal = Clamp(settings.lensFlareGhostDispersal, 0.05f, 1.0f);
+    out.arcIntensity = Clamp(settings.lensFlareArcIntensity, 0.0f, 4.0f);
+    out.arcRadius = Clamp(settings.lensFlareArcRadius, 0.2f, 1.2f);
+    out.arcWidth = Clamp(settings.lensFlareArcWidth, 0.01f, 0.5f);
+    out.veilingIntensity = Clamp(settings.lensFlareVeiling, 0.0f, 2.0f);
+    out.chromaticDispersion = Clamp(settings.lensFlareChromatic, 0.0f, 5.0f);
+    out.anamorphicIntensity = Clamp(settings.lensFlareAnamorphic, 0.0f, 2.0f);
+    out.quality = uint32_t(std::clamp(settings.lensFlareQuality, 0, 1));
+}
+
+void PopulateColorGradingParams(const EditorRenderSettings &settings,
+                                QrPostEffectsColorGradingParams &out)
+{
+    out = {};
+    out.isActive = settings.colorGradingEnabled ? 1 : 0;
+    out.temperature = Clamp(settings.gradeTemperature, -1.0f, 1.0f);
+    out.tint = Clamp(settings.gradeTint, -1.0f, 1.0f);
+    out.contrast = Clamp(settings.gradeContrast, 0.0f, 3.0f);
+    out.contrastPivot = Clamp(settings.gradeContrastPivot, 0.01f, 1.0f);
+    out.saturation = Clamp(settings.gradeSaturation, 0.0f, 3.0f);
+    out.vibrance = Clamp(settings.gradeVibrance, -1.0f, 2.0f);
+    out.lift = { { Clamp(settings.gradeLift[0], -1.0f, 1.0f),
+                   Clamp(settings.gradeLift[1], -1.0f, 1.0f),
+                   Clamp(settings.gradeLift[2], -1.0f, 1.0f) } };
+    out.gamma = { { Clamp(settings.gradeGamma[0], 0.1f, 4.0f),
+                    Clamp(settings.gradeGamma[1], 0.1f, 4.0f),
+                    Clamp(settings.gradeGamma[2], 0.1f, 4.0f) } };
+    out.gain = { { Clamp(settings.gradeGain[0], 0.0f, 4.0f),
+                   Clamp(settings.gradeGain[1], 0.0f, 4.0f),
+                   Clamp(settings.gradeGain[2], 0.0f, 4.0f) } };
+}
+
+void PopulateDistortionAndMotionBlurParams(const EditorRenderSettings &settings,
+                                           EditorFrameParams &out)
+{
+    out.distortion = {};
+    out.distortion.isActive = settings.distortionEnabled ? 1 : 0;
+    out.distortion.heatHazeScale = Clamp(settings.heatHazeScale, 0.0f, 4.0f);
+    out.distortion.shockwaveScale = Clamp(settings.shockwaveScale, 0.0f, 4.0f);
+    out.distortion.vortexScale = Clamp(settings.vortexScale, 0.0f, 4.0f);
+    out.distortion.chromaticScale = Clamp(settings.distortionChromatic, 0.0f, 4.0f);
+    out.distortion.maxPixelOffset = Clamp(settings.distortionMaxOffset, 0.0f, 64.0f);
+    out.distortion.quality = uint32_t(std::clamp(settings.distortionQuality, 0, 2));
+
+    out.motionBlur = {};
+    out.motionBlur.isActive =
+        (settings.motionBlurEnabled && settings.motionBlurIntensity > 0.0f) ? 1 : 0;
+    out.motionBlur.intensity = Clamp(settings.motionBlurIntensity, 0.0f, 2.0f);
+    out.motionBlur.cameraMotionScale = Clamp(settings.motionBlurCameraScale, 0.0f, 1.0f);
+    out.motionBlur.maxBlurRadiusPx = Clamp(settings.motionBlurMaxRadius, 1.0f, 64.0f);
+    out.motionBlur.sampleCount = uint32_t(std::clamp(settings.motionBlurSamples, 4, 16));
+    out.motionBlur.blurFirstPersonWeapon = settings.motionBlurWeapon ? 1 : 0;
+
+    out.waterDrops = {};
+    out.waterDrops.isActive = 0;
+    out.waterDrops.wetness = 0.0f;
+    out.waterDrops.elapsed = 0.0f;
+    out.waterDrops.intensity = Clamp(settings.waterDropsIntensity, 0.0f, 2.0f);
+    out.waterDrops.density = Clamp(settings.waterDropsDensity, 0.25f, 2.0f);
+    out.waterDrops.flowSpeed =
+        Clamp(4.5f / std::max(Clamp(settings.waterDropsDuration, 1.0f, 12.0f), 1.0f), 0.35f, 2.5f);
+    out.waterDrops.tint = { 1.0f, 1.0f, 1.0f };
+}
+
 void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameParams &out)
 {
     // The game hands the SDK bloom pass a strength of zero and lets the post-effect bloom paint
@@ -188,21 +262,14 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
     out.bloom.bloomEmissionMultiplier = settings.bloomEmissionMultiplier;
 
     out.bloomEffect = {};
-    out.bloomEffect.isActive = settings.bloomIntensity > 0.0f ? 1 : 0;
-    out.bloomEffect.intensity = Clamp(settings.bloomIntensity, 0.0f, 0.2f);
+    out.bloomEffect.isActive = (settings.bloomEnabled && settings.bloomIntensity > 0.0f) ? 1 : 0;
+    out.bloomEffect.intensity = Clamp(settings.bloomIntensity, 0.0f, 0.4f);
     out.bloomEffect.threshold = Clamp(settings.bloomThreshold, 0.0f, 20.0f);
     out.bloomEffect.knee = Clamp(settings.bloomKnee, 0.0f, 1.0f);
     out.bloomEffect.scatter = Clamp(settings.bloomScatter, 0.0f, 1.0f);
     out.bloomEffect.radius = Clamp(settings.bloomRadius, 0.005f, 0.15f);
-    out.bloomEffect.quality = uint32_t(settings.bloomQuality < 0 ? 0
-                                       : (settings.bloomQuality > 2 ? 2 : settings.bloomQuality));
+    out.bloomEffect.quality = uint32_t(std::clamp(settings.bloomQuality, 0, 2));
 
-    out.postEffects = {};
-    out.postEffects.pBloom = &out.bloomEffect;
-
-    // The grade the game puts over its frame. Vignette, grain, sharpen and local exposure are
-    // read from cvars by gl_vidsdl.c on every frame and the CRT flag from rt_ef_crt, so a
-    // preview that omits them is not the same image even when every other block matches.
     out.vignette = {};
     out.vignette.intensity = Clamp(settings.vignetteIntensity, 0.0f, 1.0f);
     out.vignette.start = Clamp(settings.vignetteStart, 0.0f, 0.99f);
@@ -217,13 +284,25 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
     out.sharpen.strength = Clamp(settings.sharpenStrength, 0.0f, 1.0f);
     out.sharpen.isActive = out.sharpen.strength > 0.0f ? 1 : 0;
 
-    out.crt = {};
-    out.crt.isActive = settings.crtEnabled ? 1 : 0;
+    out.chromaticAberration = {};
+    out.chromaticAberration.intensity = Clamp(settings.chromaticAberration, 0.0f, 4.0f);
+    out.chromaticAberration.isActive = out.chromaticAberration.intensity > 0.0f ? 1 : 0;
 
+    PopulateLensFlareParams(settings, out.lensFlare);
+    PopulateColorGradingParams(settings, out.colorGrading);
+    PopulateDistortionAndMotionBlurParams(settings, out);
+
+    out.postEffects = {};
+    out.postEffects.pBloom = &out.bloomEffect;
+    out.postEffects.pChromaticAberration = &out.chromaticAberration;
     out.postEffects.pVignette = &out.vignette;
     out.postEffects.pFilmGrain = &out.filmGrain;
     out.postEffects.pSharpen = &out.sharpen;
-    out.postEffects.pCRT = &out.crt;
+    out.postEffects.pLensFlare = &out.lensFlare;
+    out.postEffects.pColorGrading = &out.colorGrading;
+    out.postEffects.pDistortion = &out.distortion;
+    out.postEffects.pMotionBlur = &out.motionBlur;
+    out.postEffects.pWaterDrops = &out.waterDrops;
     out.postEffects.localExposure = Clamp(settings.localExposure, 0.0f, 1.0f);
 }
 
@@ -715,6 +794,44 @@ void ApplySkyScalarSetting(const std::string &name, float value, int32_t integer
     }
 }
 
+bool ApplyColorGradingVec3Text(const std::string &name, const std::string &text,
+                                 EditorRenderSettings &settings)
+{
+    if (name != "rt_grade_lift" && name != "rt_grade_gamma" && name != "rt_grade_gain")
+    {
+        return false;
+    }
+
+    float v[3] = { 0.0f, 0.0f, 0.0f };
+    if (std::sscanf(text.c_str(), "%f %f %f", &v[0], &v[1], &v[2]) != 3)
+    {
+        return true;
+    }
+
+    if (name == "rt_grade_lift")
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            settings.gradeLift[axis] = Clamp(v[axis], -1.0f, 1.0f);
+        }
+    }
+    else if (name == "rt_grade_gamma")
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            settings.gradeGamma[axis] = Clamp(v[axis], 0.1f, 4.0f);
+        }
+    }
+    else
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            settings.gradeGain[axis] = Clamp(v[axis], 0.0f, 4.0f);
+        }
+    }
+    return true;
+}
+
 bool ApplyWaterColorText(const std::string &name, const std::string &text,
                          EditorRenderSettings &settings)
 {
@@ -839,6 +956,38 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "rt_filmgrain_size", &EditorRenderSettings::filmGrainSize },
         { "rt_sharpen_strength", &EditorRenderSettings::sharpenStrength },
         { "rt_local_exposure", &EditorRenderSettings::localExposure },
+        { "rt_chromatic_aberration", &EditorRenderSettings::chromaticAberration },
+        { "rt_lens_flare_intensity", &EditorRenderSettings::lensFlareIntensity },
+        { "rt_lens_flare_threshold", &EditorRenderSettings::lensFlareThreshold },
+        { "rt_lens_flare_knee", &EditorRenderSettings::lensFlareKnee },
+        { "rt_lens_flare_center_exclusion", &EditorRenderSettings::lensFlareCenterExclusion },
+        { "rt_lens_flare_edge_fade", &EditorRenderSettings::lensFlareEdgeFade },
+        { "rt_lens_flare_ghost_dispersal", &EditorRenderSettings::lensFlareGhostDispersal },
+        { "rt_lens_flare_arc_intensity", &EditorRenderSettings::lensFlareArcIntensity },
+        { "rt_lens_flare_arc_radius", &EditorRenderSettings::lensFlareArcRadius },
+        { "rt_lens_flare_arc_width", &EditorRenderSettings::lensFlareArcWidth },
+        { "rt_lens_flare_veiling", &EditorRenderSettings::lensFlareVeiling },
+        { "rt_lens_flare_chromatic", &EditorRenderSettings::lensFlareChromatic },
+        { "rt_lens_flare_anamorphic", &EditorRenderSettings::lensFlareAnamorphic },
+        { "rt_distortion_heathaze", &EditorRenderSettings::heatHazeScale },
+        { "rt_distortion_shockwave", &EditorRenderSettings::shockwaveScale },
+        { "rt_distortion_vortex", &EditorRenderSettings::vortexScale },
+        { "rt_distortion_chromatic", &EditorRenderSettings::distortionChromatic },
+        { "rt_distortion_max_offset", &EditorRenderSettings::distortionMaxOffset },
+        { "rt_motionblur_intensity", &EditorRenderSettings::motionBlurIntensity },
+        { "rt_motionblur_camera", &EditorRenderSettings::motionBlurCameraScale },
+        { "rt_motionblur_camera_scale", &EditorRenderSettings::motionBlurCameraScale },
+        { "rt_motionblur_max_radius", &EditorRenderSettings::motionBlurMaxRadius },
+        { "rt_waterdrops_intensity", &EditorRenderSettings::waterDropsIntensity },
+        { "rt_waterdrops_duration", &EditorRenderSettings::waterDropsDuration },
+        { "rt_waterdrops_density", &EditorRenderSettings::waterDropsDensity },
+        { "rt_grade_temperature", &EditorRenderSettings::gradeTemperature },
+        { "rt_grade_tint", &EditorRenderSettings::gradeTint },
+        { "rt_grade_contrast", &EditorRenderSettings::gradeContrast },
+        { "rt_grade_pivot", &EditorRenderSettings::gradeContrastPivot },
+        { "rt_grade_contrast_pivot", &EditorRenderSettings::gradeContrastPivot },
+        { "rt_grade_saturation", &EditorRenderSettings::gradeSaturation },
+        { "rt_grade_vibrance", &EditorRenderSettings::gradeVibrance },
         { "fov", &EditorRenderSettings::fovDegrees },
         { "rt_water_speed", &EditorRenderSettings::waterSpeed },
         { "rt_water_normstren", &EditorRenderSettings::waterNormalStrength },
@@ -861,6 +1010,42 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
     return false;
 }
 
+bool ApplyClampedIntSetting(const std::string &name, int32_t integer,
+                            EditorRenderSettings &settings)
+{
+    struct IntBinding
+    {
+        const char *name;
+        int32_t EditorRenderSettings::*field;
+        int32_t lo;
+        int32_t hi;
+    };
+    static constexpr IntBinding kIntBindings[] = {
+        { "rt_bloom_quality", &EditorRenderSettings::bloomQuality, 0, 2 },
+        { "rt_lens_flare_ghost_count", &EditorRenderSettings::lensFlareGhostCount, 0, 8 },
+        { "rt_lens_flare_quality", &EditorRenderSettings::lensFlareQuality, 0, 1 },
+        { "rt_distortion_quality", &EditorRenderSettings::distortionQuality, 0, 2 },
+        { "rt_motionblur_samples", &EditorRenderSettings::motionBlurSamples, 4, 16 },
+        { "rt_tonemap", &EditorRenderSettings::tonemapType, 0, 4 },
+        { "rt_volume_type", &EditorRenderSettings::volumeType, 0, 2 },
+        { "rt_q2_depthgrad", &EditorRenderSettings::q2DepthGrad, -1000, 1000 },
+        { "rt_q2_lightstats", &EditorRenderSettings::q2LightStats, -1000, 1000 },
+        { "rt_light_shafts_resolution", &EditorRenderSettings::lightShaftsResolution, 0, 2 },
+        { "rt_upscale_fsr31", &EditorRenderSettings::upscaleFsr31, 0, 6 },
+        { "rt_upscale_dlss", &EditorRenderSettings::upscaleDlss, 0, 5 },
+        { "rt_sharpen", &EditorRenderSettings::sharpenMode, 0, 2 },
+    };
+    for (const IntBinding &b : kIntBindings)
+    {
+        if (name == b.name)
+        {
+            settings.*(b.field) = std::clamp(integer, b.lo, b.hi);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t integer,
                                  EditorRenderSettings &settings)
 {
@@ -868,7 +1053,13 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_pause_world", &EditorRenderSettings::pauseWorld },
         { "rt_level_lights", &EditorRenderSettings::levelLights },
         { "rt_model_lights", &EditorRenderSettings::modelLights },
-        { "rt_ef_crt", &EditorRenderSettings::crtEnabled },
+        { "rt_bloom", &EditorRenderSettings::bloomEnabled },
+        { "rt_lens_flare", &EditorRenderSettings::lensFlareEnabled },
+        { "rt_distortion", &EditorRenderSettings::distortionEnabled },
+        { "rt_motionblur", &EditorRenderSettings::motionBlurEnabled },
+        { "rt_motionblur_weapon", &EditorRenderSettings::motionBlurWeapon },
+        { "rt_waterdrops", &EditorRenderSettings::waterDropsEnabled },
+        { "rt_color_grading", &EditorRenderSettings::colorGradingEnabled },
         { "fov_adapt", &EditorRenderSettings::fovAdapt },
         { "rt_emissive_nee", &EditorRenderSettings::emissiveNee },
         { "rt_light_shafts", &EditorRenderSettings::lightShafts },
@@ -890,59 +1081,18 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
             return true;
         }
     }
+    if (ApplyClampedIntSetting(name, integer, settings))
+    {
+        return true;
+    }
     if (name == "rt_reflrefr_earlyout")
     {
         settings.reflRefrEarlyOut = value > 0.0f;
         return true;
     }
-    if (name == "rt_tonemap")
-    {
-        settings.tonemapType = std::clamp(integer, 0, 4);
-        return true;
-    }
-    if (name == "rt_volume_type")
-    {
-        settings.volumeType = std::clamp(integer, 0, 2);
-        return true;
-    }
-    if (name == "rt_q2_depthgrad")
-    {
-        settings.q2DepthGrad = integer;
-        return true;
-    }
-    if (name == "rt_q2_lightstats")
-    {
-        settings.q2LightStats = integer;
-        return true;
-    }
-    if (name == "rt_bloom_quality")
-    {
-        settings.bloomQuality = integer;
-        return true;
-    }
-    if (name == "rt_light_shafts_resolution")
-    {
-        settings.lightShaftsResolution = std::clamp(integer, 0, 2);
-        return true;
-    }
     if (name == "rt_shadowrays")
     {
         settings.shadowRays = uint32_t(std::clamp(integer, 0, 8));
-        return true;
-    }
-    if (name == "rt_upscale_fsr31")
-    {
-        settings.upscaleFsr31 = std::clamp(integer, 0, 6);
-        return true;
-    }
-    if (name == "rt_upscale_dlss")
-    {
-        settings.upscaleDlss = std::clamp(integer, 0, 5);
-        return true;
-    }
-    if (name == "rt_sharpen")
-    {
-        settings.sharpenMode = std::clamp(integer, 0, 2);
         return true;
     }
     return false;
@@ -1059,7 +1209,8 @@ bool ApplyEditorGlobalSettingText(const std::string &name, const std::string &te
         ApplyEditorSkyText(name, text, settings, sun);
         return true;
     }
-    if (ApplyWaterColorText(name, text, settings))
+    if (ApplyWaterColorText(name, text, settings) ||
+        ApplyColorGradingVec3Text(name, text, settings))
     {
         return true;
     }

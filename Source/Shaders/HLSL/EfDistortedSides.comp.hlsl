@@ -27,10 +27,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    float2 c = effect_getCenteredFromPix(pix);
+    const int2 size = effect_getFramebufSize();
+    const float aspect = float(size.x) / max(float(size.y), 1.0);
+    const float2 c = effect_getCenteredFromPix(pix);
+    const float2 radial = float2(c.x * aspect, c.y) / max(aspect, 1.0);
+    const float r2 = dot(radial, radial);
+    const float2 warped = c * (1.0 - 0.14 * getProgress() * r2);
 
-    float t = c.x * c.x * getProgress();
-    c.x = lerp(c.x, c.x * c.x * sign(c.x), t);
-
-    effect_storeToTarget(effect_loadFromSource_Centered(c), pix);
+    float3 rgb = effect_sampleFromSourceBilinear_Centered(warped);
+    if (any(isnan(rgb)) || any(isinf(rgb)))
+    {
+        rgb = (float3)0.0;
+    }
+    effect_storeToTarget(max(rgb, (float3)0.0), pix);
 }

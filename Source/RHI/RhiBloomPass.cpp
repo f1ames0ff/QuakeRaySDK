@@ -59,7 +59,7 @@ struct BloomUpsamplePush
     float scatter;
     uint32_t hasSource;
     float normalization;
-    float padding;
+    float filterRadius;
 };
 
 void LogMessage(const RhiBloomPass::PrintFunction &print, const std::string &message)
@@ -105,6 +105,45 @@ nvrhi::BindingLayoutHandle CreateSourceLayout(nvrhi::IDevice *device)
     desc.addItem(nvrhi::BindingLayoutItem::Sampler(BLOOM_SAMPLER_SLOT));
 
     return device->createBindingLayout(desc);
+}
+
+bool IsValidBloomSource(const nvrhi::TextureDesc &sourceDesc, uint32_t width, uint32_t height)
+{
+    return sourceDesc.dimension == nvrhi::TextureDimension::Texture2D &&
+           IsSupportedBloomSourceFormat(sourceDesc.format) &&
+           sourceDesc.width == width && sourceDesc.height == height;
+}
+
+float SanitizeFinite(float value, float fallback)
+{
+    return std::isfinite(value) ? value : fallback;
+}
+
+float ComputeBloomNormalization(uint32_t effectiveLevels, float decay)
+{
+    if (decay >= 1.0f)
+    {
+        return 1.0f / static_cast<float>(effectiveLevels);
+    }
+
+    return (1.0f - decay) / (1.0f - std::pow(decay, static_cast<float>(effectiveLevels)));
+}
+
+void RestoreSourceTextureState(nvrhi::ICommandList *pCommandList,
+                               nvrhi::ITexture *pHdrSource,
+                               const nvrhi::TextureDesc &sourceDesc)
+{
+    if (!sourceDesc.keepInitialState)
+    {
+        pCommandList->setTextureState(pHdrSource, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::UnorderedAccess);
+        pCommandList->commitBarriers();
+    }
+    else if (sourceDesc.initialState != nvrhi::ResourceStates::ShaderResource)
+    {
+        pCommandList->setTextureState(pHdrSource, nvrhi::AllSubresources, sourceDesc.initialState);
+        pCommandList->commitBarriers();
+    }
 }
 
 }
@@ -403,6 +442,27 @@ bool RhiBloomPass::PrepareSourceSet(Target &target, nvrhi::ITexture *pSource)
     return true;
 }
 
+bool RhiBloomPass::NeedsTargetResize(const Target &target,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     bool quarterBase,
+                                     uint32_t maxLevels)
+{
+    return target.width != width || target.height != height ||
+           target.quarterBase != quarterBase || target.maxLevels != maxLevels;
+}
+
+bool RhiBloomPass::CanRender(const nvrhi::ICommandList *pCommandList,
+                             uint32_t frameIndex,
+                             const nvrhi::ITexture *pHdrSource,
+                             uint32_t width,
+                             uint32_t height,
+                             float intensity) const
+{
+    return created && pCommandList != nullptr && frameIndex < MAX_FRAMES_IN_FLIGHT &&
+           (intensity > 0.0f) && pHdrSource != nullptr && width > 0 && height > 0;
+}
+
 void RhiBloomPass::Render(nvrhi::ICommandList *pCommandList,
                           uint32_t frameIndex,
                           nvrhi::ITexture *pHdrSource,
@@ -410,26 +470,18 @@ void RhiBloomPass::Render(nvrhi::ICommandList *pCommandList,
                           uint32_t height,
                           const Settings &settings)
 {
-    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
     {
-        return;
+        targets[frameIndex].lastOutputTexture = nullptr;
     }
 
-    if (!(settings.intensity > 0.0f))
-    {
-        return;
-    }
-
-    if (pHdrSource == nullptr || width == 0 || height == 0)
+    if (!CanRender(pCommandList, frameIndex, pHdrSource, width, height, settings.intensity))
     {
         return;
     }
 
     const nvrhi::TextureDesc &sourceDesc = pHdrSource->getDesc();
-
-    if (sourceDesc.dimension != nvrhi::TextureDimension::Texture2D ||
-        !IsSupportedBloomSourceFormat(sourceDesc.format) ||
-        sourceDesc.width != width || sourceDesc.height != height)
+    if (!IsValidBloomSource(sourceDesc, width, height))
     {
         if (!warnedBadSource)
         {
@@ -443,8 +495,7 @@ void RhiBloomPass::Render(nvrhi::ICommandList *pCommandList,
     const bool quarterBase = settings.quality == 0;
     const uint32_t maxLevels = QualityToMaxLevels(settings.quality);
 
-    if (target.width != width || target.height != height ||
-        target.quarterBase != quarterBase || target.maxLevels != maxLevels)
+    if (NeedsTargetResize(target, width, height, quarterBase, maxLevels))
     {
         ReleaseTarget(target);
 
@@ -460,25 +511,28 @@ void RhiBloomPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    const float safeRadius = std::isfinite(settings.radius) ? settings.radius : 1.0f;
-    const float safeScatter = std::isfinite(settings.scatter) ? settings.scatter : 0.7f;
-    const float safeThreshold = std::isfinite(settings.threshold) ? std::max(settings.threshold, 0.0f) : 1.0f;
-    const float safeKnee = std::isfinite(settings.knee) ? std::max(settings.knee, 0.0f) : 0.5f;
+    const float safeRadius = SanitizeFinite(settings.radius, 0.085f);
+    const float safeThreshold = std::max(SanitizeFinite(settings.threshold, 1.0f), 0.0f);
+    const float safeKnee = std::max(SanitizeFinite(settings.knee, 0.5f), 0.0f);
     const uint32_t requestedLevels = ComputeLevelCount(safeRadius, width, height, maxLevels);
     const uint32_t levelCount = std::min(std::max(requestedLevels, 1u), target.downCount);
-    const float decay = std::clamp(safeScatter, 0.0f, 1.0f);
-    const float normalization = decay >= 1.0f
-        ? 1.0f / static_cast<float>(levelCount)
-        : (1.0f - decay) / (1.0f - std::pow(decay, static_cast<float>(levelCount)));
+    const float decay = std::clamp(SanitizeFinite(settings.scatter, 0.7f), 0.0f, 1.0f);
+    const uint32_t effectiveLevels = quarterBase ? (levelCount + 1u) : levelCount;
+    const float normalization = ComputeBloomNormalization(effectiveLevels, decay);
+    const float filterRadius = std::clamp(safeRadius / 0.085f, 0.5f, 2.5f);
 
-    pCommandList->beginTrackingTextureState(pHdrSource, nvrhi::AllSubresources,
-                                            nvrhi::ResourceStates::UnorderedAccess);
+    if (!sourceDesc.keepInitialState)
+    {
+        pCommandList->beginTrackingTextureState(pHdrSource, nvrhi::AllSubresources,
+                                                nvrhi::ResourceStates::UnorderedAccess);
+    }
 
     RecordDownsamplePyramid(pCommandList, frameIndex, target, levelCount, safeThreshold, safeKnee);
-    RecordUpsamplePyramid(pCommandList, frameIndex, target, levelCount, decay, normalization);
+    RecordUpsamplePyramid(pCommandList, frameIndex, target,
+                          { levelCount, decay, normalization, filterRadius });
 
-    pCommandList->setTextureState(pHdrSource, nvrhi::AllSubresources,
-                                  nvrhi::ResourceStates::UnorderedAccess);
+    RestoreSourceTextureState(pCommandList, pHdrSource, sourceDesc);
+    target.lastOutputTexture = target.result.texture.Get();
 }
 
 void RhiBloomPass::RecordDownsamplePyramid(nvrhi::ICommandList *pCommandList,
@@ -490,63 +544,76 @@ void RhiBloomPass::RecordDownsamplePyramid(nvrhi::ICommandList *pCommandList,
 {
     if (target.quarterBase)
     {
-        DispatchDownsample(pCommandList, frameIndex, target.sourceSet, target.scratch.uavSet,
-                           target.scratch.texture->getDesc().width, target.scratch.texture->getDesc().height,
-                           true, threshold, knee);
-        DispatchDownsample(pCommandList, frameIndex, target.scratch.srvSet, target.down[0].uavSet,
-                           target.down[0].texture->getDesc().width, target.down[0].texture->getDesc().height,
-                           false, threshold, knee);
+        DispatchDownsample(pCommandList, frameIndex,
+                           { target.sourceSet, target.scratch.uavSet,
+                             target.scratch.texture->getDesc().width,
+                             target.scratch.texture->getDesc().height,
+                             true, threshold, knee });
+        DispatchDownsample(pCommandList, frameIndex,
+                           { target.scratch.srvSet, target.down[0].uavSet,
+                             target.down[0].texture->getDesc().width,
+                             target.down[0].texture->getDesc().height,
+                             false, threshold, knee });
     }
     else
     {
-        DispatchDownsample(pCommandList, frameIndex, target.sourceSet, target.down[0].uavSet,
-                           target.down[0].texture->getDesc().width, target.down[0].texture->getDesc().height,
-                           true, threshold, knee);
+        DispatchDownsample(pCommandList, frameIndex,
+                           { target.sourceSet, target.down[0].uavSet,
+                             target.down[0].texture->getDesc().width,
+                             target.down[0].texture->getDesc().height,
+                             true, threshold, knee });
     }
 
     for (uint32_t i = 1; i < levelCount; i++)
     {
-        DispatchDownsample(pCommandList, frameIndex, target.down[i - 1].srvSet, target.down[i].uavSet,
-                           target.down[i].texture->getDesc().width, target.down[i].texture->getDesc().height,
-                           false, threshold, knee);
+        DispatchDownsample(pCommandList, frameIndex,
+                           { target.down[i - 1].srvSet, target.down[i].uavSet,
+                             target.down[i].texture->getDesc().width,
+                             target.down[i].texture->getDesc().height,
+                             false, threshold, knee });
     }
 }
 
 void RhiBloomPass::RecordUpsamplePyramid(nvrhi::ICommandList *pCommandList,
                                          uint32_t frameIndex,
                                          const Target &target,
-                                         uint32_t levelCount,
-                                         float decay,
-                                         float normalization)
+                                         const UpsamplePyramidParams &params)
 {
-    if (levelCount == 1)
+    if (params.levelCount == 1)
     {
-        DispatchUpsample(pCommandList, frameIndex, target.down[0].srvSet, target.down[0].srvSet,
-                         target.result.uavSet, target.result.texture->getDesc().width,
-                         target.result.texture->getDesc().height, !target.quarterBase, 0.0f, normalization);
+        const Level &fine = target.quarterBase ? target.scratch : target.down[0];
+        const float scatter = target.quarterBase ? params.decay : 0.0f;
+        DispatchUpsample(pCommandList, frameIndex,
+                         { fine.srvSet, target.down[0].srvSet, target.result.uavSet,
+                           target.result.texture->getDesc().width,
+                           target.result.texture->getDesc().height,
+                           true, scatter, params.normalization, params.filterRadius });
         return;
     }
 
-    for (int32_t i = static_cast<int32_t>(levelCount) - 2; i >= 0; i--)
+    for (int32_t i = static_cast<int32_t>(params.levelCount) - 2; i >= 0; i--)
     {
-        nvrhi::IBindingSet *pCoarseSet = i == static_cast<int32_t>(levelCount) - 2
-            ? target.down[levelCount - 1].srvSet
+        nvrhi::IBindingSet *pCoarseSet = i == static_cast<int32_t>(params.levelCount) - 2
+            ? target.down[params.levelCount - 1].srvSet
             : target.up[i + 1].srvSet;
 
         const bool writeFinal = (i == 0 && !target.quarterBase);
         const Level &dstLevel = writeFinal ? target.result : target.up[i];
-        const float stepNormalization = writeFinal ? normalization : 1.0f;
+        const float stepNormalization = writeFinal ? params.normalization : 1.0f;
 
-        DispatchUpsample(pCommandList, frameIndex, target.down[i].srvSet, pCoarseSet, dstLevel.uavSet,
-                         dstLevel.texture->getDesc().width, dstLevel.texture->getDesc().height,
-                         true, decay, stepNormalization);
+        DispatchUpsample(pCommandList, frameIndex,
+                         { target.down[i].srvSet, pCoarseSet, dstLevel.uavSet,
+                           dstLevel.texture->getDesc().width, dstLevel.texture->getDesc().height,
+                           true, params.decay, stepNormalization, params.filterRadius });
     }
 
     if (target.quarterBase)
     {
-        DispatchUpsample(pCommandList, frameIndex, target.down[0].srvSet, target.up[0].srvSet,
-                         target.result.uavSet, target.result.texture->getDesc().width,
-                         target.result.texture->getDesc().height, false, 0.0f, normalization);
+        DispatchUpsample(pCommandList, frameIndex,
+                         { target.scratch.srvSet, target.up[0].srvSet, target.result.uavSet,
+                           target.result.texture->getDesc().width,
+                           target.result.texture->getDesc().height,
+                           true, params.decay, params.normalization, params.filterRadius });
     }
 }
 
@@ -667,37 +734,28 @@ bool RhiBloomPass::CreateLevel(Level &level, uint32_t width, uint32_t height, co
 
 void RhiBloomPass::DispatchDownsample(nvrhi::ICommandList *pCommandList,
                                       uint32_t frameIndex,
-                                      nvrhi::IBindingSet *pSourceSet,
-                                      nvrhi::IBindingSet *pDestinationSet,
-                                      uint32_t destinationWidth,
-                                      uint32_t destinationHeight,
-                                      bool extract,
-                                      float threshold,
-                                      float knee)
+                                      const DownsampleDispatchParams &params)
 {
-    const BloomDownsamplePush push = { extract ? 1u : 0u, threshold, knee, 0.0f };
+    const BloomDownsamplePush push = {
+        params.extract ? 1u : 0u, params.threshold, params.knee, 0.0f
+    };
 
     RecordDispatch(pCommandList, downsamplePipeline,
-                   { pSourceSet, emptySet, tonemappingSets[frameIndex], pDestinationSet },
-                   destinationWidth, destinationHeight, &push, sizeof(push));
+                   { params.pSourceSet, emptySet, tonemappingSets[frameIndex], params.pDestinationSet },
+                   params.destinationWidth, params.destinationHeight, &push, sizeof(push));
 }
 
 void RhiBloomPass::DispatchUpsample(nvrhi::ICommandList *pCommandList,
                                     uint32_t frameIndex,
-                                    nvrhi::IBindingSet *pSourceSet,
-                                    nvrhi::IBindingSet *pCoarseSet,
-                                    nvrhi::IBindingSet *pDestinationSet,
-                                    uint32_t destinationWidth,
-                                    uint32_t destinationHeight,
-                                    bool hasSource,
-                                    float scatter,
-                                    float normalization)
+                                    const UpsampleDispatchParams &params)
 {
-    const BloomUpsamplePush push = { scatter, hasSource ? 1u : 0u, normalization, 0.0f };
+    const BloomUpsamplePush push = {
+        params.scatter, params.hasSource ? 1u : 0u, params.normalization, params.filterRadius
+    };
 
     RecordDispatch(pCommandList, upsamplePipeline,
-                   { pSourceSet, pCoarseSet, tonemappingSets[frameIndex], pDestinationSet },
-                   destinationWidth, destinationHeight, &push, sizeof(push));
+                   { params.pSourceSet, params.pCoarseSet, tonemappingSets[frameIndex], params.pDestinationSet },
+                   params.destinationWidth, params.destinationHeight, &push, sizeof(push));
 }
 
 void RhiBloomPass::RecordDispatch(nvrhi::ICommandList *pCommandList,
@@ -734,7 +792,23 @@ nvrhi::ITexture *RhiBloomPass::GetResultTexture(uint32_t frameIndex) const
         return nullptr;
     }
 
-    return targets[frameIndex].result.texture.Get();
+    return targets[frameIndex].lastOutputTexture;
+}
+
+nvrhi::ITexture *RhiBloomPass::GetDownsampleTexture(uint32_t frameIndex, uint32_t level) const
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return nullptr;
+    }
+
+    const Target &target = targets[frameIndex];
+    if (level >= target.downCount || level >= MAX_LEVELS)
+    {
+        return nullptr;
+    }
+
+    return target.down[level].texture.Get();
 }
 
 void RhiBloomPass::ReleaseTargets()
@@ -777,6 +851,7 @@ void RhiBloomPass::ReleaseTarget(Target &target)
 
     target.sourceSet = nullptr;
     target.sourceTexture = nullptr;
+    target.lastOutputTexture = nullptr;
 
     for (Level &level : target.down)
     {
@@ -809,6 +884,8 @@ void RhiBloomPass::ClearTarget(Target &target)
 {
     target.sourceSet = nullptr;
     target.sourceTexture = nullptr;
+    target.lastOutputTexture = nullptr;
+    target.lastOutputTexture = nullptr;
 
     for (Level &level : target.down)
     {

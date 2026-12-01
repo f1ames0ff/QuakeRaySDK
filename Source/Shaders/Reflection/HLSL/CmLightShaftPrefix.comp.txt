@@ -167,7 +167,15 @@
 [23] offset 164 uint32
 [24] offset 168 uint32
 [25] offset 172 uint32
-[26] offset 176 array[64](struct) stride 144
+[26] offset 176 uint32
+[27] offset 180 uint32
+[28] offset 184 float32
+[29] offset 188 float32
+[30] offset 192 float32
+[31] offset 196 float32
+[32] offset 200 float32
+[33] offset 204 float32
+[34] offset 208 array[64](struct) stride 144
   [0] offset 0 v4(float32)
   [1] offset 16 v4(float32)
   [2] offset 32 v4(float32)

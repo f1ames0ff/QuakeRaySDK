@@ -345,6 +345,7 @@ bool RhiCloudsPass::SetQuality(uint32_t requestedQuality)
     quality = requestedQuality;
     layerValid = false;
     shadowValid = false;
+    pendingLayerPhases = 0;
     return true;
 }
 
@@ -372,9 +373,18 @@ namespace
 {
 struct CloudLayerUpdate
 {
-    bool structureChanged = false;
+    bool dirty = false;
+    bool skyJump = false;
     bool motionChanged = false;
 };
+
+constexpr uint32_t SKY_CUBEMAP_FACE_COUNT = 5u;
+
+uint32_t ShadowWidthForQuality(uint32_t requestedQuality)
+{
+    constexpr uint32_t shadowSizes[QR_SKY_CLOUDS_MAX_QUALITY + 1] = { 512, 1024, 1024, 2048 };
+    return shadowSizes[std::min(requestedQuality, uint32_t(QR_SKY_CLOUDS_MAX_QUALITY))];
+}
 
 template <size_t N>
 bool FloatArrayEqual(const float (&a)[N], const float (&b)[N])
@@ -460,52 +470,162 @@ CloudLayerUpdate AnalyzeCloudLayerUpdate(const RhiCloudsPass::LayerParams &layer
     structuralLayer.cloudColor[3] = structuralLast.cloudColor[3] = 0.0f;
     structuralLayer.atmosphereParams[3] = structuralLast.atmosphereParams[3] = 0.0f;
     structuralLayer.cloudMarch[1] = structuralLast.cloudMarch[1] = 0.0f;
-    std::fill(std::begin(structuralLayer.cloudAnchor), std::end(structuralLayer.cloudAnchor), 0.0f);
-    std::fill(std::begin(structuralLast.cloudAnchor), std::end(structuralLast.cloudAnchor), 0.0f);
+    structuralLayer.cloudAnchor[0] = structuralLast.cloudAnchor[0] = 0.0f;
+    structuralLayer.cloudAnchor[1] = structuralLast.cloudAnchor[1] = 0.0f;
+    structuralLayer.cloudAnchor[2] = structuralLast.cloudAnchor[2] = 0.0f;
     std::fill(std::begin(structuralLayer.cloudShadowPlacement), std::end(structuralLayer.cloudShadowPlacement), 0.0f);
     std::fill(std::begin(structuralLast.cloudShadowPlacement), std::end(structuralLast.cloudShadowPlacement), 0.0f);
 
     const float layerHalfTexel = std::max(
         layer.cloudLayer[0] * 0.5f * (3.14159265358979323846f * 0.5f) / float(layerWidth),
         0.025f);
-    const bool layerJump = !layerValid ||
+    const float windJump =
+        std::abs(layer.cloudColor[3] - lastLayerParams.cloudColor[3]) *
+        std::abs(layer.cloudParams[2]) * 0.8078f;
+    const bool layerJump =
+        windJump > layerHalfTexel ||
         std::abs(layer.cloudAnchor[0] - lastLayerParams.cloudAnchor[0]) > layerHalfTexel ||
         std::abs(layer.cloudAnchor[1] - lastLayerParams.cloudAnchor[1]) > layerHalfTexel ||
         std::abs(layer.cloudAnchor[2] - lastLayerParams.cloudAnchor[2]) > layerHalfTexel;
 
     CloudLayerUpdate update;
-    update.structureChanged = layerJump ||
-        !LayerParamsEqual(structuralLayer, structuralLast);
+    update.dirty = !layerValid || !LayerParamsEqual(structuralLayer, structuralLast);
+    update.skyJump = !update.dirty && layerJump;
     update.motionChanged =
         layer.cloudColor[3] != lastLayerParams.cloudColor[3] ||
-        !FloatArrayEqual(layer.cloudAnchor, lastLayerParams.cloudAnchor);
+        layer.cloudAnchor[0] != lastLayerParams.cloudAnchor[0] ||
+        layer.cloudAnchor[1] != lastLayerParams.cloudAnchor[1] ||
+        layer.cloudAnchor[2] != lastLayerParams.cloudAnchor[2];
     return update;
 }
 
-void SelectCloudLayerFaces(bool layerStructureChanged,
-                           uint32_t totalFaces,
+void SelectCloudLayerFaces(bool rebuildDirty,
+                           bool rebuildSkyFaces,
                            uint32_t &nextLayerFacePhase,
                            uint32_t &faceOffset,
                            uint32_t &faceCount)
 {
-    if (layerStructureChanged)
+    if (rebuildDirty)
     {
         nextLayerFacePhase = 0u;
         faceOffset = 0u;
-        faceCount = totalFaces;
+        faceCount = RhiCloudsPass::LAYER_CUBEMAP_FACE_COUNT;
         return;
     }
 
-    // Face 3 looks straight down (-Z) where dir.z < 0 for every texel, so once written on a
-    // structural build its transparent pixels never change. Balance the five upper faces
-    // across three phases: {+X,-X}, {+Z zenith}, {+Y,-Y}.
+    if (rebuildSkyFaces)
+    {
+        nextLayerFacePhase = 0u;
+        faceOffset = 0u;
+        faceCount = SKY_CUBEMAP_FACE_COUNT;
+        return;
+    }
+
+    // Face 5 looks straight down (-Z nadir) where dir.z < 0 for every texel, so once written on a
+    // dirty build its transparent pixels never change. Balance the five upper/side faces across
+    // three phases: {+X,-X}, {+Y,-Y}, {+Z zenith}.
     static constexpr uint32_t phaseOffsets[3] = { 0u, 2u, 4u };
-    static constexpr uint32_t phaseCounts[3] = { 2u, 1u, 2u };
+    static constexpr uint32_t phaseCounts[3] = { 2u, 2u, 1u };
     faceOffset = phaseOffsets[nextLayerFacePhase];
     faceCount = phaseCounts[nextLayerFacePhase];
     nextLayerFacePhase = (nextLayerFacePhase + 1u) % 3u;
 }
+
+void AdvanceLayerFaceSchedule(bool rebuildDirty,
+                              bool rebuildSkyFaces,
+                              bool motionChanged,
+                              uint32_t &nextLayerFacePhase,
+                              uint32_t &pendingLayerPhases,
+                              uint32_t &faceOffset,
+                              uint32_t &faceCount)
+{
+    SelectCloudLayerFaces(rebuildDirty, rebuildSkyFaces,
+                          nextLayerFacePhase, faceOffset, faceCount);
+    if (rebuildDirty || rebuildSkyFaces)
+    {
+        pendingLayerPhases = 0u;
+    }
+    else if (motionChanged)
+    {
+        pendingLayerPhases = 2u;
+    }
+    else if (pendingLayerPhases > 0u)
+    {
+        --pendingLayerPhases;
+    }
+}
+
+void PrepareCloudInputs(const RhiCloudsPass::LayerParams &params,
+                        const RhiCloudsPass::ShadowParams &shadowParams,
+                        uint32_t shadowWidth,
+                        RhiCloudsPass::LayerParams &outLayer,
+                        RhiCloudsPass::ShadowParams &outShadow,
+                        std::array<float, 4> &outPlacement)
+{
+    outPlacement = RhiCloudsPass::MakeShadowPlacement(params);
+    outShadow = shadowParams;
+    outShadow.mapProjection[0] = outPlacement[1];
+    outShadow.mapProjection[1] = outPlacement[2];
+    outShadow.mapProjection[2] = outPlacement[3];
+    outShadow.mapProjection[3] = float(shadowWidth);
+    outShadow.cloudMarch[3] = params.cloudAnchor[2] + params.cloudLayer[0];
+
+    outLayer = params;
+    if (outLayer.cloudParams[2] == 0.0f)
+    {
+        outLayer.cloudColor[3] = 0.0f;
+        outShadow.cloudMarch[0] = 0.0f;
+    }
+}
+
+std::array<float, 4> ComputeActiveShadowPlacement(const std::array<float, 4> &placement,
+                                                  bool shadowNeedsUpdate,
+                                                  bool shadowValid,
+                                                  const float (&renderedShadowPlacement)[4])
+{
+    if (placement[0] > 0.5f && shadowValid && !shadowNeedsUpdate)
+    {
+        return {
+            renderedShadowPlacement[0],
+            renderedShadowPlacement[1],
+            renderedShadowPlacement[2],
+            renderedShadowPlacement[3],
+        };
+    }
+    return placement;
+}
+
+bool ShouldSkipCloudLayerRender(bool layerValid,
+                                const CloudLayerUpdate &layerUpdate,
+                                bool shadowNeedsUpdate,
+                                uint32_t pendingLayerPhases)
+{
+    return layerValid && !layerUpdate.dirty && !layerUpdate.skyJump &&
+           !layerUpdate.motionChanged && !shadowNeedsUpdate && pendingLayerPhases == 0u;
+}
 } // namespace
+
+std::array<float, 4> RhiCloudsPass::ResolveShadowPlacement(const LayerParams &params,
+                                                           const ShadowParams &shadowParams,
+                                                           uint32_t requestedQuality) const
+{
+    if (!created || params.cloudParams[3] <= 0.5f || params.skyParams[1] <= 0.0f)
+    {
+        return {};
+    }
+
+    const uint32_t clampedQuality = std::min(requestedQuality, uint32_t(QR_SKY_CLOUDS_MAX_QUALITY));
+    const uint32_t shadowWidth = ShadowWidthForQuality(clampedQuality);
+    std::array<float, 4> placement{};
+    ShadowParams shadow{};
+    LayerParams layer{};
+    PrepareCloudInputs(params, shadowParams, shadowWidth, layer, shadow, placement);
+
+    const bool effectiveShadowValid = shadowValid && quality == clampedQuality;
+    const bool shadowNeedsUpdate =
+        ComputeShadowUpdateNeeded(shadow, lastShadowParams, placement, shadowWidth, effectiveShadowValid);
+    return ComputeActiveShadowPlacement(placement, shadowNeedsUpdate, effectiveShadowValid, renderedShadowPlacement);
+}
 
 bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
                            uint32_t frameIndex,
@@ -528,42 +648,26 @@ bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
         return false;
     }
 
-    const auto placement = MakeShadowPlacement(params);
-    std::memcpy(shadowPlacement, placement.data(), sizeof(shadowPlacement));
-
     const uint32_t shadowWidth = std::max(shadowTexture->getDesc().width, 1u);
-    ShadowParams shadow = shadowParams;
-    shadow.mapProjection[0] = placement[1];
-    shadow.mapProjection[1] = placement[2];
-    shadow.mapProjection[2] = placement[3];
-    shadow.mapProjection[3] = float(shadowWidth);
-    shadow.cloudMarch[3] = params.cloudAnchor[2] + params.cloudLayer[0];
-
-    LayerParams layer = params;
-    if (layer.cloudParams[2] == 0.0f)
-    {
-        layer.cloudColor[3] = 0.0f;
-        shadow.cloudMarch[0] = 0.0f;
-    }
+    std::array<float, 4> placement{};
+    ShadowParams shadow{};
+    LayerParams layer{};
+    PrepareCloudInputs(params, shadowParams, shadowWidth, layer, shadow, placement);
 
     const bool shadowNeedsUpdate =
         ComputeShadowUpdateNeeded(shadow, lastShadowParams, placement, shadowWidth, shadowValid);
-
-    if (placement[0] > 0.5f)
-    {
-        const float *activePlacement = (shadowValid && !shadowNeedsUpdate) ? renderedShadowPlacement : placement.data();
-        std::memcpy(shadowPlacement, activePlacement, sizeof(shadowPlacement));
-    }
-    std::memcpy(layer.cloudShadowPlacement, shadowPlacement, sizeof(shadowPlacement));
+    const auto activePlacement =
+        ComputeActiveShadowPlacement(placement, shadowNeedsUpdate, shadowValid, renderedShadowPlacement);
+    std::memcpy(shadowPlacement, activePlacement.data(), sizeof(shadowPlacement));
     if (shadowPlacement[0] <= 0.5f)
     {
         shadowValid = false;
     }
+    std::memcpy(layer.cloudShadowPlacement, shadowPlacement, sizeof(shadowPlacement));
 
     const CloudLayerUpdate layerUpdate =
         AnalyzeCloudLayerUpdate(layer, lastLayerParams, layerTexture->getDesc().width, layerValid);
-
-    if (layerValid && !layerUpdate.structureChanged && !layerUpdate.motionChanged && !shadowNeedsUpdate)
+    if (ShouldSkipCloudLayerRender(layerValid, layerUpdate, shadowNeedsUpdate, pendingLayerPhases))
     {
         return false;
     }
@@ -595,8 +699,10 @@ bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
         const uint32_t groups = Utils::GetWorkGroupCount(layerTexture->getDesc().width, THREAD_GROUP_SIZE);
         uint32_t faceOffset = 0u;
         uint32_t faceCount = LAYER_CUBEMAP_FACE_COUNT;
-        SelectCloudLayerFaces(layerUpdate.structureChanged, LAYER_CUBEMAP_FACE_COUNT,
-                              nextLayerFacePhase, faceOffset, faceCount);
+        const bool rebuildDirty = layerUpdate.dirty;
+        const bool rebuildSkyFaces = layerUpdate.skyJump || shadowNeedsUpdate;
+        AdvanceLayerFaceSchedule(rebuildDirty, rebuildSkyFaces, layerUpdate.motionChanged,
+                                 nextLayerFacePhase, pendingLayerPhases, faceOffset, faceCount);
         layer.cloudMarch[1] = float(faceOffset);
         rhi::writeBuffer(pCommandList, layerParamsBuffers[frameIndex], &layer, sizeof(layer));
         pCommandList->dispatch(groups, groups, faceCount);

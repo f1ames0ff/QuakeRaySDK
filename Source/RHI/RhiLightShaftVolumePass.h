@@ -64,7 +64,7 @@ public:
     static constexpr uint32_t GROUP_SIZE_Z = 4;
     static constexpr uint32_t LIGHT_LIST_CAPACITY = 32;
     static constexpr uint32_t LIGHT_LIST_TILE = 8;
-    static constexpr uint32_t LIGHT_LIST_Z_BINS = 8;
+    static constexpr uint32_t LIGHT_LIST_Z_BINS = 16;
     static constexpr uint32_t LIGHT_LIST_MAX_TILES_X =
         (MAX_VOLUME_SIZE_X + LIGHT_LIST_TILE - 1) / LIGHT_LIST_TILE;
     static constexpr uint32_t LIGHT_LIST_MAX_TILES_Y =
@@ -113,7 +113,24 @@ public:
         uint32_t sunEnabled;
         uint32_t temporalEnabled;
         uint32_t depthBoundsEnabled;
+        uint32_t smokePuffCount;
+        uint32_t smokeClusterCapacity;
+        float smokeMacroScatteringScale;
+        float smokeMacroExtinctionScale;
+        float lightShaftIntensity;
+        float smokeAnisotropyG;
+        float smokeMultiScatterAtten;
+        float smokeScatterAlbedo;
         LightShaft lightShafts[MAX_LIGHT_SHAFTS];
+    };
+
+    struct SmokeInput
+    {
+        nvrhi::IBuffer *puffBuffer = nullptr;
+        nvrhi::IBuffer *litBuffer = nullptr;
+        nvrhi::ITexture *noise3D = nullptr;
+        nvrhi::ISampler *noiseSampler = nullptr;
+        uint32_t puffCount = 0;
     };
 
     RhiLightShaftVolumePass();
@@ -153,6 +170,10 @@ public:
     {
         cloudShadowBinding.SetTexture(pTexture, pSampler);
     }
+    void SetSmokeInput(const SmokeInput &input)
+    {
+        smokeInput = input;
+    }
 
 private:
     struct Target
@@ -169,12 +190,19 @@ private:
         nvrhi::BindingSetHandle depthBoundsSet;
         nvrhi::BindingSetHandle uniformSet;
         nvrhi::BindingSetHandle tlasSet;
+        nvrhi::BindingSetHandle smokeAssignSet;
+        nvrhi::BindingSetHandle smokeVolumeSet;
         nvrhi::BufferHandle paramsBuffer;
         nvrhi::BufferHandle lightListBuffer;
+        nvrhi::BufferHandle smokeListBuffer;
         nvrhi::BufferHandle sunVisibilityBuffer;
         nvrhi::BufferHandle rayCounterBuffer;
         nvrhi::IBuffer *uniformBuffer = nullptr;
         nvrhi::rt::IAccelStruct *topLevel = nullptr;
+        nvrhi::IBuffer *boundSmokePuffBuffer = nullptr;
+        nvrhi::IBuffer *boundSmokeLitBuffer = nullptr;
+        nvrhi::ITexture *boundSmokeNoise3D = nullptr;
+        nvrhi::ISampler *boundSmokeSampler = nullptr;
         uint64_t depthWorldHandle = 0;
         uint32_t depthWorldWidth = 0;
         uint32_t depthWorldHeight = 0;
@@ -196,6 +224,20 @@ private:
                                uint32_t frameIndex,
                                const DepthBoundsInput &depthBounds);
     void ClearDepthBoundsIfNeeded(nvrhi::ICommandList *pCommandList);
+    bool CreateSmokeLayouts();
+    Params FillEffectiveParams(const Params &params, bool hasDepthBounds) const;
+    struct ResolvedSmokeBindings
+    {
+        nvrhi::IBuffer *puffs = nullptr;
+        nvrhi::IBuffer *lit = nullptr;
+        nvrhi::ITexture *noise3D = nullptr;
+        nvrhi::ISampler *noiseSampler = nullptr;
+    };
+
+    void EnsureDummySmokeResources(nvrhi::ICommandList *pCommandList);
+    ResolvedSmokeBindings ResolveSmokeBindings() const;
+    bool AreSmokeSetsValid(const Target &target, const ResolvedSmokeBindings &resolved) const;
+    bool PrepareSmokeSets(Target &target, nvrhi::ICommandList *pCommandList);
     void DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target);
 
     nvrhi::IDevice *device = nullptr;
@@ -217,11 +259,19 @@ private:
     nvrhi::BindingLayoutHandle prefixLayout;
     nvrhi::BindingLayoutHandle assignLayout;
     nvrhi::BindingLayoutHandle depthBoundsLayout;
+    nvrhi::BindingLayoutHandle smokeAssignLayout;
+    nvrhi::BindingLayoutHandle smokeVolumeLayout;
     nvrhi::ComputePipelineHandle volumePipeline;
     nvrhi::ComputePipelineHandle prefixPipeline;
     nvrhi::ComputePipelineHandle assignPipeline;
     nvrhi::ComputePipelineHandle depthBoundsPipeline;
     nvrhi::SamplerHandle sampler;
+    nvrhi::SamplerHandle dummySmokeSampler;
+    nvrhi::TextureHandle dummySmokeNoise3D;
+    nvrhi::BufferHandle dummySmokePuffBuffer;
+    nvrhi::BufferHandle dummySmokeLitBuffer;
+    bool dummySmokeCleared = false;
+    SmokeInput smokeInput;
 
     uint32_t volumeSizeX = 0;
     uint32_t volumeSizeY = 0;
@@ -234,7 +284,7 @@ private:
     Target targets[MAX_FRAMES_IN_FLIGHT];
 };
 
-static_assert(sizeof(RhiLightShaftVolumePass::Params) == 9392,
+static_assert(sizeof(RhiLightShaftVolumePass::Params) == 9424,
               "LightShaftVolumeParams_BT layout does not match the C++ mirror");
 
 }

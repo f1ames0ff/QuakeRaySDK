@@ -234,6 +234,10 @@ EditorLight EditorLightFromLevelEntry(const EditorScene &scene, const EditorLeve
     light.lightShaftsPower = entry.lightShaftsPower;
     light.lightShaftsDistance = entry.lightShaftsDistance;
     light.lightShaftsFalloff = entry.lightShaftsFalloff;
+    light.heatHaze = entry.heatHaze;
+    light.heatHazeStrength = entry.heatHazeStrength;
+    light.heatHazeRadius = entry.heatHazeRadius;
+    light.heatHazeHeight = entry.heatHazeHeight;
     light.style = entry.style;
     light.forceRasterize = entry.forceRasterize;
     light.enabled = entry.enabled;
@@ -749,6 +753,199 @@ bool BuildCelestialDirectionalLight(const EditorRenderSettings &settings, const 
     return false;
 }
 
+enum class ForceRasterSplitKind
+{
+    AllTraced,
+    AllRasterized,
+    Mixed,
+};
+
+struct ForceRasterSplitResult
+{
+    ForceRasterSplitKind kind = ForceRasterSplitKind::AllTraced;
+    std::vector<QrVertex> tracedVerts;
+    std::vector<uint32_t> tracedIndices;
+    std::vector<QrVertex> rasterVerts;
+    std::vector<uint32_t> rasterIndices;
+};
+
+bool FaceIsForceRasterized(const EditorSurfaceFace &face, bool materialForceRasterize,
+                           const std::vector<uint32_t> &rasterizedAliasIds)
+{
+    return face.aliasInstanceId != 0u &&
+           (materialForceRasterize || std::binary_search(rasterizedAliasIds.begin(),
+                                                         rasterizedAliasIds.end(),
+                                                         face.aliasInstanceId));
+}
+
+bool HasExplicitFaceIndexRanges(const EditorSurface &surface)
+{
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        if (face.positions.size() >= 3u &&
+            (face.indexCount == 0u ||
+             uint64_t(face.firstIndex) + uint64_t(face.indexCount) > surface.indices.size()))
+        {
+            return false;
+        }
+    }
+    return !surface.faces.empty();
+}
+
+bool HasSequentialFaceIndexCounts(const EditorSurface &surface)
+{
+    uint64_t total = 0u;
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        if (face.positions.size() >= 3u)
+        {
+            total += uint64_t(face.positions.size() - 2u) * 3u;
+        }
+    }
+    return total > 0u && total == uint64_t(surface.indices.size());
+}
+
+void CompactSurfaceSubset(const EditorSurface &surface, const std::vector<uint32_t> &srcIndices,
+                          std::vector<QrVertex> &outVerts, std::vector<uint32_t> &outIndices)
+{
+    outVerts.clear();
+    outIndices.clear();
+    if (srcIndices.empty() || surface.vertices.empty())
+    {
+        return;
+    }
+
+    std::vector<uint32_t> remap(surface.vertices.size(), UINT32_MAX);
+    outIndices.reserve(srcIndices.size());
+    for (const uint32_t idx : srcIndices)
+    {
+        if (idx >= surface.vertices.size())
+        {
+            continue;
+        }
+        if (remap[idx] == UINT32_MAX)
+        {
+            remap[idx] = uint32_t(outVerts.size());
+            outVerts.push_back(surface.vertices[idx]);
+        }
+        outIndices.push_back(remap[idx]);
+    }
+}
+
+void AppendFaceTriangleFan(const EditorSurfaceFace &face, std::vector<QrVertex> &outVerts,
+                           std::vector<uint32_t> &outIndices)
+{
+    if (face.positions.size() < 3u)
+    {
+        return;
+    }
+    const uint32_t base = uint32_t(outVerts.size());
+    const size_t count = face.positions.size();
+    for (size_t i = 0; i < count; i++)
+    {
+        QrVertex v = {};
+        std::copy_n(face.positions[i].data, 3, v.position);
+        std::copy_n(face.normal, 3, v.normal);
+        if (i < face.texCoords.size())
+        {
+            v.texCoord[0] = face.texCoords[i].data[0];
+            v.texCoord[1] = face.texCoords[i].data[1];
+        }
+        v.packedColor = 0xFFFFFFFFu;
+        v.cluster = face.cluster;
+        outVerts.push_back(v);
+    }
+    for (size_t c = 1; c + 1 < count; c++)
+    {
+        outIndices.push_back(base);
+        outIndices.push_back(base + uint32_t(c));
+        outIndices.push_back(base + uint32_t(c + 1));
+    }
+}
+
+void CollectMixedIndexedSubsets(const EditorSurface &surface, bool explicitRanges,
+                                bool materialForceRasterize,
+                                const std::vector<uint32_t> &rasterizedAliasIds,
+                                ForceRasterSplitResult &out)
+{
+    std::vector<uint32_t> rawTraced;
+    std::vector<uint32_t> rawRaster;
+    uint32_t cursor = 0u;
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        const uint32_t count =
+            explicitRanges
+                ? face.indexCount
+                : (face.positions.size() >= 3u ? uint32_t(face.positions.size() - 2u) * 3u : 0u);
+        const uint32_t first = explicitRanges ? face.firstIndex : cursor;
+        cursor += count;
+        std::vector<uint32_t> &dst =
+            FaceIsForceRasterized(face, materialForceRasterize, rasterizedAliasIds) ? rawRaster
+                                                                                     : rawTraced;
+        dst.insert(dst.end(), surface.indices.begin() + first,
+                   surface.indices.begin() + first + count);
+    }
+    CompactSurfaceSubset(surface, rawTraced, out.tracedVerts, out.tracedIndices);
+    CompactSurfaceSubset(surface, rawRaster, out.rasterVerts, out.rasterIndices);
+}
+
+ForceRasterSplitResult SplitSurfaceForceRasterized(
+    const EditorSurface &surface, bool materialForceRasterize,
+    const std::vector<uint32_t> &rasterizedAliasIds)
+{
+    ForceRasterSplitResult out;
+    if (surface.faces.empty() || (!materialForceRasterize && rasterizedAliasIds.empty()))
+    {
+        return out;
+    }
+
+    bool anyTraced = false;
+    bool anyRasterized = false;
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        if (FaceIsForceRasterized(face, materialForceRasterize, rasterizedAliasIds))
+        {
+            anyRasterized = true;
+        }
+        else
+        {
+            anyTraced = true;
+        }
+    }
+
+    if (!anyRasterized)
+    {
+        return out;
+    }
+    if (!anyTraced)
+    {
+        out.kind = ForceRasterSplitKind::AllRasterized;
+        return out;
+    }
+
+    out.kind = ForceRasterSplitKind::Mixed;
+    const bool explicitRanges = HasExplicitFaceIndexRanges(surface);
+    if (explicitRanges || HasSequentialFaceIndexCounts(surface))
+    {
+        CollectMixedIndexedSubsets(surface, explicitRanges, materialForceRasterize,
+                                   rasterizedAliasIds, out);
+        return out;
+    }
+
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        if (FaceIsForceRasterized(face, materialForceRasterize, rasterizedAliasIds))
+        {
+            AppendFaceTriangleFan(face, out.rasterVerts, out.rasterIndices);
+        }
+        else
+        {
+            AppendFaceTriangleFan(face, out.tracedVerts, out.tracedIndices);
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings &settings,
@@ -806,7 +1003,30 @@ bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
                                             std::string &error)
 {
     m_dynamicMaterialCache.clear();
-    return LoadEditorSceneBspMemory(bytes, sourceName, palette768, scene, error, options);
+    if (!LoadEditorSceneBspMemory(bytes, sourceName, palette768, scene, error, options))
+    {
+        return false;
+    }
+    levelEffects = GenerateLavaHeatEffectsFromScene(scene);
+    hasSavedEffects = false;
+    return true;
+}
+
+bool EditorSceneRuntime::ExtractBspLightsMemory(const std::vector<uint8_t> &bytes,
+                                                const std::string &sourceName,
+                                                const EditorSceneLoadOptions &options,
+                                                std::string &error)
+{
+    std::vector<EditorLight> extracted;
+    if (!ExtractEditorSceneBspLightsMemory(bytes, sourceName, scene, extracted, error, options))
+    {
+        return false;
+    }
+
+    scene.bspLights = std::move(extracted);
+    scene.bspLightsExtracted = true;
+    scene.bspLightsMultiplayer = options.multiplayer;
+    return true;
 }
 
 void EditorSceneRuntime::ApplySceneRenderDefaults()
@@ -956,6 +1176,29 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
                 customLights.push_back(EditorLightFromLevelEntry(scene, entry, "custom"));
             }
         }
+    }
+
+    ReadEditorLevelParticlesYaml(levelDoc.Text(), levelKey, particleEmitters, vectorFields);
+    for (EditorParticleEmitterDef &em : particleEmitters)
+    {
+        em.cluster = ResolveEditorLightCluster(scene, em.origin);
+        if (em.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+        {
+            em.cluster = 0u;
+        }
+    }
+    particlesDirty = true;
+
+    if (result.read.hasEffects)
+    {
+        levelEffects = result.read.effects;
+        hasSavedEffects = true;
+        result.hasEffects = true;
+    }
+    else
+    {
+        levelEffects = GenerateLavaHeatEffectsFromScene(scene);
+        hasSavedEffects = false;
     }
 
     return result;
@@ -1292,6 +1535,181 @@ EditorDynamicMaterialResult EditorSceneRuntime::ResolveDynamicMaterial(
     return result;
 }
 
+EditorSceneRuntime::ForceRasterizedBatch EditorSceneRuntime::MakeForceRasterizedBatch(
+    const EditorSurface &surface, const EditorMaterialParams &params, QrMaterial material,
+    std::vector<QrVertex> &&verts, std::vector<uint32_t> &&indices)
+{
+    ForceRasterizedBatch batch;
+    batch.meterVertices = std::move(verts);
+    for (QrVertex &v : batch.meterVertices)
+    {
+        v.position[0] = EditorMetersLength(v.position[0]);
+        v.position[1] = EditorMetersLength(v.position[1]);
+        v.position[2] = EditorMetersLength(v.position[2]);
+    }
+    batch.indices = std::move(indices);
+    batch.material = material;
+    const float base = std::max(0.0f, params.baseFactor);
+    batch.color = { base, base, base, 1.0f };
+    batch.texCoordScale = { params.textureScaleU, params.textureScaleV };
+    batch.texCoordOffset = { params.textureOffsetU, params.textureOffsetV };
+    batch.pipelineState =
+        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
+    if (surface.kind == EditorSurfaceKind::Fence)
+    {
+        batch.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_ALPHA_TEST;
+    }
+    if (params.textureScaleU != 1.0f || params.textureScaleV != 1.0f ||
+        params.textureOffsetU != 0.0f || params.textureOffsetV != 0.0f)
+    {
+        batch.pipelineState |= QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM;
+    }
+    return batch;
+}
+
+std::vector<uint32_t> EditorSceneRuntime::CollectForceRasterizedAliasInstances() const
+{
+    std::vector<uint32_t> ids;
+    if (scene.aliasInstances.empty())
+    {
+        return ids;
+    }
+
+    for (const EditorAliasInstance &inst : scene.aliasInstances)
+    {
+        if (inst.aliasInstanceId == 0u)
+        {
+            continue;
+        }
+        int32_t matIdx = materials.IndexOf(inst.textureName);
+        if (matIdx < 0 && !inst.modelName.empty())
+        {
+            matIdx = materials.IndexOf(inst.modelName);
+        }
+        if (matIdx >= 0 && materials.At(size_t(matIdx)).forceRasterize)
+        {
+            ids.push_back(inst.aliasInstanceId);
+        }
+    }
+
+    for (const EditorLight &light : scene.lights)
+    {
+        if (!light.forceRasterize)
+        {
+            continue;
+        }
+        for (const EditorAliasInstance &inst : scene.aliasInstances)
+        {
+            if (inst.aliasInstanceId == 0u)
+            {
+                continue;
+            }
+            const bool matched = light.emitterUniqueID != 0u
+                                     ? (inst.uniqueID == light.emitterUniqueID)
+                                     : EditorMapLightMatchesAliasInstance(light, inst);
+            if (matched)
+            {
+                ids.push_back(inst.aliasInstanceId);
+            }
+        }
+    }
+
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+bool EditorSceneRuntime::HasForceRasterizedSurfaces() const
+{
+    return !m_forceRasterizedBatches.empty();
+}
+
+bool EditorSceneRuntime::HasForceRasterizedSetChanged() const
+{
+    return CollectForceRasterizedAliasInstances() != m_uploadedForceRasterizedAliasIds;
+}
+
+void EditorSceneRuntime::UploadForceRasterizedSurfaces(QrInstance instance) const
+{
+    if (instance == nullptr)
+    {
+        return;
+    }
+    for (const ForceRasterizedBatch &batch : m_forceRasterizedBatches)
+    {
+        if (batch.meterVertices.empty() || batch.indices.empty() ||
+            batch.material == QR_NO_MATERIAL)
+        {
+            continue;
+        }
+        QrRasterizedGeometryUploadInfo upload = {};
+        upload.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+        upload.vertexCount = uint32_t(batch.meterVertices.size());
+        upload.pVertices = batch.meterVertices.data();
+        upload.indexCount = uint32_t(batch.indices.size());
+        upload.pIndices = batch.indices.data();
+        upload.transform.matrix[0][0] = 1.0f;
+        upload.transform.matrix[1][1] = 1.0f;
+        upload.transform.matrix[2][2] = 1.0f;
+        upload.color = batch.color;
+        upload.texCoordScale[0] = batch.texCoordScale.data[0];
+        upload.texCoordScale[1] = batch.texCoordScale.data[1];
+        upload.texCoordOffset[0] = batch.texCoordOffset.data[0];
+        upload.texCoordOffset[1] = batch.texCoordOffset.data[1];
+        upload.material = batch.material;
+        upload.pipelineState = batch.pipelineState;
+        qrUploadRasterizedGeometry(instance, &upload, nullptr, nullptr);
+    }
+}
+
+EditorSceneRuntime::TracedUploadSlice EditorSceneRuntime::PartitionSurfaceForUpload(
+    const EditorSurface &surface, const EditorMaterialParams &params, QrMaterial material,
+    std::vector<QrVertex> &tracedVertsScratch, std::vector<uint32_t> &tracedIndicesScratch)
+{
+    TracedUploadSlice slice;
+    ForceRasterSplitResult split = SplitSurfaceForceRasterized(
+        surface, params.forceRasterize, m_uploadedForceRasterizedAliasIds);
+    if (split.kind == ForceRasterSplitKind::AllRasterized)
+    {
+        if (!surface.vertices.empty() && !surface.indices.empty())
+        {
+            m_forceRasterizedBatches.push_back(MakeForceRasterizedBatch(
+                surface, params, material, std::vector<QrVertex>(surface.vertices),
+                std::vector<uint32_t>(surface.indices)));
+        }
+        return slice;
+    }
+
+    if (split.kind == ForceRasterSplitKind::Mixed)
+    {
+        if (!split.rasterVerts.empty() && !split.rasterIndices.empty())
+        {
+            m_forceRasterizedBatches.push_back(MakeForceRasterizedBatch(
+                surface, params, material, std::move(split.rasterVerts),
+                std::move(split.rasterIndices)));
+        }
+        if (split.tracedVerts.empty() || split.tracedIndices.empty())
+        {
+            return slice;
+        }
+        tracedVertsScratch = std::move(split.tracedVerts);
+        tracedIndicesScratch = std::move(split.tracedIndices);
+        slice.verts = tracedVertsScratch.data();
+        slice.vertCount = uint32_t(tracedVertsScratch.size());
+        slice.indices = tracedIndicesScratch.data();
+        slice.indexCount = uint32_t(tracedIndicesScratch.size());
+        slice.hasTraced = true;
+        return slice;
+    }
+
+    slice.verts = surface.vertices.data();
+    slice.vertCount = uint32_t(surface.vertices.size());
+    slice.indices = surface.indices.data();
+    slice.indexCount = uint32_t(surface.indices.size());
+    slice.hasTraced = true;
+    return slice;
+}
+
 bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const EditorAssetSource &assets,
                                                size_t surfaceIndex, QrMaterial fallbackMaterial,
                                                std::vector<QrVertex> &meterVertices,
@@ -1315,6 +1733,15 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
     const QrMaterial material = SurfaceMaterialWithOverride(instance, assets, surface,
                                                             effectiveParams, fallbackMaterial);
 
+    std::vector<QrVertex> tracedVertsScratch;
+    std::vector<uint32_t> tracedIndicesScratch;
+    const TracedUploadSlice slice = PartitionSurfaceForUpload(
+        surface, params, material, tracedVertsScratch, tracedIndicesScratch);
+    if (!slice.hasTraced)
+    {
+        return true;
+    }
+
     const bool isSkySurface = surface.kind == EditorSurfaceKind::Sky;
     QrGeometryUploadInfo upload = {};
     upload.uniqueID = uint32_t(surfaceIndex) + 1u;
@@ -1324,14 +1751,19 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
     upload.geomType = QR_GEOMETRY_TYPE_STATIC;
     upload.visibilityType =
         isSkySurface ? QR_GEOMETRY_VISIBILITY_TYPE_SKY : QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-    upload.vertexCount = uint32_t(surface.vertices.size());
-    upload.pVertices = surface.vertices.data();
-    upload.indexCount = uint32_t(surface.indices.size());
-    upload.pIndices = surface.indices.data();
+    upload.vertexCount = slice.vertCount;
+    upload.pVertices = slice.verts;
+    upload.indexCount = slice.indexCount;
+    upload.pIndices = slice.indices;
     upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
     upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     upload.geomMaterial.layerMaterials[0] = material;
     ApplyEditorMaterial(effectiveParams, PassThroughTypeForSurface(surface.kind), upload);
+    const EditorTexture *surfaceTex =
+        (surface.texture >= 0 && size_t(surface.texture) < scene.textures.size())
+            ? &scene.textures[size_t(surface.texture)]
+            : nullptr;
+    ApplyEditorWaterTextureDefaults(effectiveParams, surfaceTex, upload);
     if (emissionMode.emitRayOnly)
     {
         upload.flags |= QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
@@ -1405,6 +1837,9 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
     }
 
     materialBakes.BeginPass();
+    m_forceRasterizedBatches.clear();
+    BuildEmissiveLights(instance, assets, fallbackMaterial, log);
+    m_uploadedForceRasterizedAliasIds = CollectForceRasterizedAliasInstances();
     uint32_t uploadedSurfaces = 0;
     std::vector<QrVertex> meterVertices;
     for (size_t i = 0; i < scene.surfaces.size(); i++)
@@ -1448,7 +1883,6 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
     }
 
     EmitLog(log, "geometry upload: " + std::to_string(uploadedSurfaces) + " surfaces");
-    BuildEmissiveLights(instance, assets, fallbackMaterial, log);
 
     const QrResult submitResult = qrSubmitStaticGeometries(instance);
     if (submitResult == QR_SUCCESS)
@@ -1674,11 +2108,18 @@ void EditorSceneRuntime::UploadWorldOverlays(
     QrInstance instance, const EditorAssetSource &assets, const EditorCameraBasis &cam,
     float timeSeconds, const std::vector<const std::vector<EditorTexture> *> *extraTextureLists)
 {
-    const EditorOverlaySceneUploadOptions options{
-        &scene, &materials, &assets, &cam, settings.truelight > 0.0f, settings.emissiveNee,
-        timeSeconds, extraTextureLists,
-    };
-    UploadEditorOverlaySurfaces(instance, options, overlayCache);
+    if (!scene.overlaySurfaces.empty())
+    {
+        const EditorOverlaySceneUploadOptions options{
+            &scene, &materials, &assets, &cam, settings.truelight > 0.0f, settings.emissiveNee,
+            timeSeconds, extraTextureLists,
+        };
+        UploadEditorOverlaySurfaces(instance, options, overlayCache);
+    }
+    if (!m_forceRasterizedBatches.empty())
+    {
+        UploadForceRasterizedSurfaces(instance);
+    }
 }
 
 void EditorSceneRuntime::AdvanceCelestialClock(float deltaSeconds)
@@ -1884,6 +2325,225 @@ QrResult EditorSceneRuntime::UploadClusterLightSources(
     return result;
 }
 
+namespace
+{
+
+struct HeatHazeBoundsCluster
+{
+    float minPos[3] = {};
+    float maxPos[3] = {};
+    uint32_t aliasInstanceId = 0;
+};
+
+void ExpandBoundsPoint(const float p[3], float minPos[3], float maxPos[3], bool &hasBounds)
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        if (!hasBounds)
+        {
+            minPos[axis] = p[axis];
+            maxPos[axis] = p[axis];
+        }
+        else
+        {
+            minPos[axis] = std::min(minPos[axis], p[axis]);
+            maxPos[axis] = std::max(maxPos[axis], p[axis]);
+        }
+    }
+    hasBounds = true;
+}
+
+bool BoundsOverlapWithGap(const HeatHazeBoundsCluster &a, const float minB[3],
+                          const float maxB[3], float gap)
+{
+    return a.maxPos[0] + gap >= minB[0] && a.minPos[0] - gap <= maxB[0] &&
+           a.maxPos[1] + gap >= minB[1] && a.minPos[1] - gap <= maxB[1] &&
+           a.maxPos[2] + gap >= minB[2] && a.minPos[2] - gap <= maxB[2];
+}
+
+void MergeBoundsCluster(HeatHazeBoundsCluster &dst, const float minB[3], const float maxB[3])
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        dst.minPos[axis] = std::min(dst.minPos[axis], minB[axis]);
+        dst.maxPos[axis] = std::max(dst.maxPos[axis], maxB[axis]);
+    }
+}
+
+void CollectSurfaceHeatHazeClusters(const EditorSurface &surface,
+                                    std::vector<HeatHazeBoundsCluster> &clusters)
+{
+    constexpr float kClusterGapUnits = 48.0f;
+    if (surface.faces.empty())
+    {
+        HeatHazeBoundsCluster box;
+        bool hasBounds = false;
+        for (const QrVertex &v : surface.vertices)
+        {
+            ExpandBoundsPoint(v.position, box.minPos, box.maxPos, hasBounds);
+        }
+        if (hasBounds)
+        {
+            clusters.push_back(box);
+        }
+        return;
+    }
+
+    for (const EditorSurfaceFace &face : surface.faces)
+    {
+        float fMin[3] = {};
+        float fMax[3] = {};
+        bool hasBounds = false;
+        for (const QrFloat3D &p : face.positions)
+        {
+            ExpandBoundsPoint(p.data, fMin, fMax, hasBounds);
+        }
+        if (!hasBounds)
+        {
+            continue;
+        }
+        bool merged = false;
+        for (HeatHazeBoundsCluster &cluster : clusters)
+        {
+            const bool sameAlias = face.aliasInstanceId != 0 &&
+                                   cluster.aliasInstanceId == face.aliasInstanceId;
+            const bool nearbyWorld = face.aliasInstanceId == 0 && cluster.aliasInstanceId == 0 &&
+                                     BoundsOverlapWithGap(cluster, fMin, fMax, kClusterGapUnits);
+            if (sameAlias || nearbyWorld)
+            {
+                MergeBoundsCluster(cluster, fMin, fMax);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged)
+        {
+            HeatHazeBoundsCluster next;
+            std::copy_n(fMin, 3, next.minPos);
+            std::copy_n(fMax, 3, next.maxPos);
+            next.aliasInstanceId = face.aliasInstanceId;
+            clusters.push_back(next);
+        }
+    }
+}
+
+QrDistortionPrimitive MakeHeatHazePrimitiveFromLight(const EditorLight &light, uint32_t seedIndex)
+{
+    QrDistortionPrimitive prim = {};
+    prim.type = QR_DISTORTION_TYPE_HEAT_HAZE;
+    prim.position = {
+        light.position[0] + (light.hasOffset ? light.offset[0] : 0.0f),
+        light.position[1] + (light.hasOffset ? light.offset[1] : 0.0f),
+        light.position[2] + (light.hasOffset ? light.offset[2] : 0.0f),
+    };
+    EditorMetersPoint(prim.position);
+    prim.axis = { 0.0f, 0.0f, 0.0f };
+    prim.radius = std::max(0.05f, light.heatHazeRadius);
+    prim.height = std::max(0.05f, light.heatHazeHeight);
+    prim.strength = std::max(0.0f, light.heatHazeStrength);
+    prim.frequency = 1.0f;
+    prim.speed = 1.0f;
+    prim.dispersion = 0.25f;
+    prim.rimHighlight = 0.0f;
+    prim.fade = 1.0f;
+    prim.seed = float(seedIndex) * 0.73f;
+    return prim;
+}
+
+QrDistortionPrimitive MakeHeatHazePrimitiveFromBounds(const HeatHazeBoundsCluster &box,
+                                                      const EditorMaterialParams &params,
+                                                      uint32_t seedIndex)
+{
+    QrDistortionPrimitive prim = {};
+    prim.type = QR_DISTORTION_TYPE_HEAT_HAZE;
+    prim.position = {
+        0.5f * (box.minPos[0] + box.maxPos[0]),
+        0.5f * (box.minPos[1] + box.maxPos[1]),
+        0.5f * (box.minPos[2] + box.maxPos[2]),
+    };
+    EditorMetersPoint(prim.position);
+    prim.axis = { 0.0f, 0.0f, 0.0f };
+    const float dx = box.maxPos[0] - box.minPos[0];
+    const float dy = box.maxPos[1] - box.minPos[1];
+    const float autoRadius = std::clamp(EditorMetersLength(0.5f * std::hypot(dx, dy)), 0.30f, 8.0f);
+    prim.radius = params.heatHazeRadius > 0.0f ? std::max(0.05f, params.heatHazeRadius) : autoRadius;
+    prim.height = std::max(0.05f, params.heatHazeHeight);
+    prim.strength = std::max(0.0f, params.heatHazeStrength);
+    prim.frequency = 1.0f;
+    prim.speed = 1.0f;
+    prim.dispersion = 0.25f;
+    prim.rimHighlight = 0.0f;
+    prim.fade = 1.0f;
+    prim.seed = float(seedIndex) * 0.61f;
+    return prim;
+}
+
+void AppendLightHeatHazePrimitives(const std::vector<EditorLight> &lights, uint32_t &seedCounter,
+                                   std::vector<QrDistortionPrimitive> &out)
+{
+    for (const EditorLight &light : lights)
+    {
+        if (light.enabled && light.heatHaze && light.heatHazeStrength > 0.0f)
+        {
+            out.push_back(MakeHeatHazePrimitiveFromLight(light, seedCounter++));
+        }
+    }
+}
+
+} // namespace
+
+QrResult EditorSceneRuntime::UploadDistortions(
+    QrInstance instance, const std::vector<QrDistortionPrimitive> *extraPrimitives) const
+{
+    if (instance == nullptr)
+    {
+        return QR_SUCCESS;
+    }
+
+    std::vector<QrDistortionPrimitive> primitives;
+    uint32_t seedCounter = 1u;
+    AppendLightHeatHazePrimitives(scene.lights, seedCounter, primitives);
+    AppendLightHeatHazePrimitives(customLights, seedCounter, primitives);
+
+    for (const EditorLevelEffect &effect : levelEffects)
+    {
+        if (effect.enabled && effect.strength > 0.0f)
+        {
+            primitives.push_back(MakeDistortionPrimitiveFromEffect(effect, seedCounter++));
+        }
+    }
+
+    std::vector<HeatHazeBoundsCluster> clusters;
+    for (const EditorSurface &surface : scene.surfaces)
+    {
+        if (surface.kind == EditorSurfaceKind::Sky)
+        {
+            continue;
+        }
+        const EditorMaterialParams &params = materials.For(surface);
+        if (!params.enabled || !params.heatHaze || !(params.heatHazeStrength > 0.0f))
+        {
+            continue;
+        }
+        clusters.clear();
+        CollectSurfaceHeatHazeClusters(surface, clusters);
+        for (const HeatHazeBoundsCluster &box : clusters)
+        {
+            primitives.push_back(MakeHeatHazePrimitiveFromBounds(box, params, seedCounter++));
+        }
+    }
+
+    if (extraPrimitives != nullptr && !extraPrimitives->empty())
+    {
+        primitives.insert(primitives.end(), extraPrimitives->begin(), extraPrimitives->end());
+    }
+    if (primitives.empty())
+    {
+        return QR_SUCCESS;
+    }
+    return qrUploadDistortions(instance, uint32_t(primitives.size()), primitives.data());
+}
+
 void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float viewerPos[3],
                                            uint32_t clientWidth, uint32_t clientHeight,
                                            EditorFrameParams &outFrameParams,
@@ -1897,14 +2557,23 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
     const float activeSunIntensity = ResolveEditorSunIntensity(settings, sun);
     BuildEditorFrameParams(settings, toSun, toMoon, celestialRotRad, activeSunIntensity, viewerPos,
                            scene.hasSkyFlatColor ? scene.skyFlatColor : nullptr, outFrameParams);
+    for (int32_t i = 1; i < kEditorStyleCount; i++)
+    {
+        outFrameParams.textures.lightStyleScales[i] = EvaluateEditorLightStyle(i, ioDraw.currentTime);
+    }
     ApplyEditorResolutionParams(instance, settings, clientWidth, clientHeight,
                                 outFrameParams.resolution);
 
     outFrameParams.postEffects.pBloom = &outFrameParams.bloomEffect;
+    outFrameParams.postEffects.pChromaticAberration = &outFrameParams.chromaticAberration;
     outFrameParams.postEffects.pVignette = &outFrameParams.vignette;
     outFrameParams.postEffects.pFilmGrain = &outFrameParams.filmGrain;
     outFrameParams.postEffects.pSharpen = &outFrameParams.sharpen;
-    outFrameParams.postEffects.pCRT = &outFrameParams.crt;
+    outFrameParams.postEffects.pLensFlare = &outFrameParams.lensFlare;
+    outFrameParams.postEffects.pColorGrading = &outFrameParams.colorGrading;
+    outFrameParams.postEffects.pDistortion = &outFrameParams.distortion;
+    outFrameParams.postEffects.pMotionBlur = &outFrameParams.motionBlur;
+    outFrameParams.postEffects.pWaterDrops = &outFrameParams.waterDrops;
 
     ioDraw.pSkyParams = &outFrameParams.sky;
     ioDraw.pTonemappingParams = &outFrameParams.tonemap;
@@ -1976,8 +2645,192 @@ void EditorSceneRuntime::DestroyOverlayMaterials(QrInstance instance)
     overlayCache.Destroy(instance);
 }
 
+namespace
+{
+
+QrVectorField ResolveSceneVectorFieldHandle(
+    QrInstance instance,
+    const EditorAssetSource &assets,
+    const EditorVectorFieldDef &vf,
+    std::unordered_map<std::string, QrVectorField> &cache,
+    const EditorRuntimeLogFn &log)
+{
+    if (vf.fgaPath.empty())
+    {
+        return QR_EMPTY_VECTOR_FIELD;
+    }
+
+    const auto cachedIt = cache.find(vf.fgaPath);
+    if (cachedIt != cache.end())
+    {
+        return cachedIt->second;
+    }
+
+    EditorFgaGrid grid;
+    std::string error;
+    if (!LoadEditorFgaFile(vf.fgaPath, &assets, grid, error))
+    {
+        EmitLog(log, "particles: " + error);
+        return QR_EMPTY_VECTOR_FIELD;
+    }
+
+    EditorMetersFgaVectors(grid.vectorsXYZ);
+    const QrVectorFieldCreateInfo ci = {
+        grid.width,
+        grid.height,
+        grid.depth,
+        grid.vectorsXYZ.data(),
+    };
+    QrVectorField handle = QR_EMPTY_VECTOR_FIELD;
+    if (qrCreateVectorField(instance, &ci, &handle) != QR_SUCCESS ||
+        handle == QR_EMPTY_VECTOR_FIELD)
+    {
+        EmitLog(log, "particles: failed to upload FGA vector field: " + vf.fgaPath);
+        return QR_EMPTY_VECTOR_FIELD;
+    }
+
+    cache[vf.fgaPath] = handle;
+    return handle;
+}
+
+void UploadSceneVectorFieldVolumes(QrInstance instance,
+                                   const EditorAssetSource &assets,
+                                   const std::vector<EditorVectorFieldDef> &vectorFields,
+                                   std::unordered_map<std::string, QrVectorField> &cache,
+                                   const EditorRuntimeLogFn &log)
+{
+    std::vector<QrVectorFieldVolume> gpuVolumes;
+    gpuVolumes.reserve(std::min<size_t>(vectorFields.size(), QR_MAX_VECTOR_FIELD_VOLUMES));
+    for (const EditorVectorFieldDef &vf : vectorFields)
+    {
+        if (!vf.enabled || gpuVolumes.size() >= QR_MAX_VECTOR_FIELD_VOLUMES)
+        {
+            continue;
+        }
+
+        QrVectorField handle = QR_EMPTY_VECTOR_FIELD;
+        if (vf.kind == QR_VECTOR_FIELD_KIND_LUT_3D)
+        {
+            handle = ResolveSceneVectorFieldHandle(instance, assets, vf, cache, log);
+            if (handle == QR_EMPTY_VECTOR_FIELD)
+            {
+                continue;
+            }
+        }
+
+        QrVectorFieldVolume vol = BuildEditorVectorFieldVolumeQuakeUnits(vf, handle);
+        EditorMetersVectorFieldVolume(vol);
+        gpuVolumes.push_back(vol);
+    }
+    qrSetVectorFieldVolumes(instance, static_cast<uint32_t>(gpuVolumes.size()),
+                            gpuVolumes.empty() ? nullptr : gpuVolumes.data());
+}
+
+} // namespace
+
+void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const EditorAssetSource &assets,
+                                               bool force, const EditorRuntimeLogFn &log)
+{
+    if (instance == nullptr || (!force && !particlesDirty))
+    {
+        return;
+    }
+
+    std::vector<QrParticleEmitterInfo> gpuEmitters;
+    gpuEmitters.reserve(particleEmitters.size());
+    for (size_t i = 0; i < particleEmitters.size(); i++)
+    {
+        const EditorParticleEmitterDef &def = particleEmitters[i];
+        const bool flickerBurstActive =
+            def.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST && def.burstCount > 0u;
+        if (!def.enabled || (def.spawnRate <= 0.0f && !flickerBurstActive))
+        {
+            continue;
+        }
+
+        QrMaterial mat = QR_NO_MATERIAL;
+        if (!def.textureName.empty())
+        {
+            const int32_t texIdx = ResolveOrLoadTexture(instance, assets, def.textureName);
+            if (texIdx >= 0 && size_t(texIdx) < textureMaterials.size())
+            {
+                mat = textureMaterials[size_t(texIdx)];
+            }
+        }
+
+        uint32_t cluster = def.cluster != 0u ? def.cluster : ResolveEditorLightCluster(scene, def.origin);
+        cluster = cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? 0u : cluster;
+
+        QrParticleEmitterInfo info = {};
+        info.uniqueID = uint64_t(i + 1u);
+        info.spawnRate = def.spawnRate;
+        info.burst = BuildEditorBurstQuakeUnits(def, mat);
+        info.burst.cluster = cluster;
+        info.lightStyleIndex = ResolveEditorEmitterLightStyle(def, scene, customLights);
+        info.lightStyleMode = def.lightStyleMode;
+        info.lightStyleThreshold = std::max(0.0f, def.lightStyleThreshold);
+        info.lightStyleCooldown = std::max(0.0f, def.lightStyleCooldown);
+        EditorMetersParticleEmitter(info);
+        gpuEmitters.push_back(info);
+    }
+    qrUploadParticleEmitters(instance, static_cast<uint32_t>(gpuEmitters.size()),
+                             gpuEmitters.empty() ? nullptr : gpuEmitters.data());
+
+    UploadSceneVectorFieldVolumes(instance, assets, vectorFields, vectorFieldCache, log);
+    particlesDirty = false;
+}
+
+void EditorSceneRuntime::SpawnPresetBurst(QrInstance instance, EditorParticlePreset preset,
+                                            const float originUnits[3], const float normal[3],
+                                            float scale, float emissionScale) const
+{
+    if (instance == nullptr || originUnits == nullptr || normal == nullptr)
+    {
+        return;
+    }
+
+    const float nudged[3] = {
+        originUnits[0] + normal[0] * 1.5f,
+        originUnits[1] + normal[1] * 1.5f,
+        originUnits[2] + normal[2] * 1.5f,
+    };
+    uint32_t cluster = ResolveEditorLightCluster(scene, nudged);
+    if (cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+    {
+        cluster = 0u;
+    }
+
+    std::vector<QrParticleBurstInfo> bursts;
+    BuildEditorPresetBurstsQuakeUnits(preset, originUnits, normal, cluster, scale, bursts,
+                                      emissionScale);
+    for (QrParticleBurstInfo &b : bursts)
+    {
+        EditorMetersParticleBurst(b);
+        qrSpawnParticleBurst(instance, &b);
+    }
+}
+
+void EditorSceneRuntime::DestroyVectorFields(QrInstance instance)
+{
+    if (instance != nullptr)
+    {
+        qrUploadParticleEmitters(instance, 0u, nullptr);
+        qrSetVectorFieldVolumes(instance, 0u, nullptr);
+        qrResetGpuParticles(instance);
+        for (const auto &kv : vectorFieldCache)
+        {
+            if (kv.second != QR_EMPTY_VECTOR_FIELD)
+            {
+                qrDestroyVectorField(instance, kv.second);
+            }
+        }
+    }
+    vectorFieldCache.clear();
+}
+
 void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
 {
+    DestroyVectorFields(instance);
     if (instance != nullptr)
     {
         if (qrBeginStaticGeometries(instance) == QR_SUCCESS)
@@ -2002,7 +2855,12 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
     generatedLightBases.clear();
     emitterLightOverrides.clear();
     customLights.clear();
+    particleEmitters.clear();
+    vectorFields.clear();
+    particlesDirty = true;
     m_dynamicMaterialCache.clear();
+    m_uploadedForceRasterizedAliasIds.clear();
+    m_forceRasterizedBatches.clear();
     m_activeDocIndex = {};
     m_baseDocIndex = {};
     scene = EditorScene{};
@@ -2011,6 +2869,7 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
 
 void EditorSceneRuntime::ResetGpuHandlesOnly()
 {
+    vectorFieldCache.clear();
     materialBakes = EditorMaterialBakes{};
     dynamicMaterialBakes = EditorMaterialBakes{};
     textureMaterials.clear();
@@ -2018,6 +2877,8 @@ void EditorSceneRuntime::ResetGpuHandlesOnly()
     textureIndexByName.clear();
     missingExternalTextures.clear();
     m_dynamicMaterialCache.clear();
+    m_uploadedForceRasterizedAliasIds.clear();
+    m_forceRasterizedBatches.clear();
     overlayCache.ResetHandlesOnly();
     skySolidMaterial = QR_NO_MATERIAL;
     skyAlphaMaterial = QR_NO_MATERIAL;

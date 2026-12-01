@@ -171,65 +171,117 @@ bool ResetVec3IfClicked(float dst[3], const float base[3], bool *resetClicked)
     return false;
 }
 
-// Draws the perspective wireframe cone of a spotlight matching QRE_DrawSpotCone.
-void DrawSpotCone(ImDrawList *drawList, const std::function<bool(const float[3], float &, float &)> &project,
-                  const float origin[3], const float dirIn[3], float angleDeg, ImU32 color)
+struct SpotConeGeom
 {
-    float dir[3] = { dirIn[0], dirIn[1], dirIn[2] };
+    const float *origin = nullptr;
+    const float *direction = nullptr;
+    float baseRadius = 0.0f;
+    float angleDeg = 0.0f;
+};
+
+constexpr int kSpotConeSegments = 24;
+
+struct SpotConeRing
+{
+    std::array<ImVec2, kSpotConeSegments> pts = {};
+    std::array<bool, kSpotConeSegments> ok = {};
+};
+
+void ProjectSpotConeRing(const std::function<bool(const float[3], float &, float &)> &project,
+                         const float center[3], const float right[3], const float up[3],
+                         float ringRadius, SpotConeRing &outRing)
+{
+    for (int i = 0; i < kSpotConeSegments; ++i)
+    {
+        const float theta = 2.0f * kPi * float(i) / float(kSpotConeSegments);
+        const float cs = std::cos(theta) * ringRadius;
+        const float sn = std::sin(theta) * ringRadius;
+        const float worldPos[3] = {
+            center[0] + right[0] * cs + up[0] * sn,
+            center[1] + right[1] * cs + up[1] * sn,
+            center[2] + right[2] * cs + up[2] * sn,
+        };
+        float sx = 0.0f;
+        float sy = 0.0f;
+        outRing.ok[size_t(i)] = project(worldPos, sx, sy);
+        outRing.pts[size_t(i)] = ImVec2(sx, sy);
+    }
+}
+
+void DrawSpotConeRingLines(ImDrawList *drawList, const SpotConeRing &ring, ImU32 color)
+{
+    for (int i = 0; i < kSpotConeSegments; ++i)
+    {
+        const int next = (i + 1) % kSpotConeSegments;
+        if (ring.ok[size_t(i)] && ring.ok[size_t(next)])
+        {
+            drawList->AddLine(ring.pts[size_t(i)], ring.pts[size_t(next)], color, 2.0f);
+        }
+    }
+}
+
+// Draws the perspective wireframe frustum of a spotlight from its disc radius to the far cone ring.
+void DrawSpotCone(ImDrawList *drawList, const std::function<bool(const float[3], float &, float &)> &project,
+                  const SpotConeGeom &geom, ImU32 color)
+{
+    if (geom.origin == nullptr || geom.direction == nullptr)
+    {
+        return;
+    }
+
+    float dir[3] = { geom.direction[0], geom.direction[1], geom.direction[2] };
     if (!NormalizeVec3(dir))
     {
         return;
     }
 
     constexpr float kConeLen = 96.0f;
-    constexpr int kSegments = 24;
     constexpr int kRays = 6;
 
-    const float angle = std::clamp(angleDeg * kDegToRad, 0.0f, 89.5f * kDegToRad);
-    const float radius = kConeLen * std::tan(angle);
+    const float baseRadius = std::max(0.0f, geom.baseRadius);
+    const float angle = std::clamp(geom.angleDeg * kDegToRad, 0.0f, 89.5f * kDegToRad);
+    const float farRadius = baseRadius + kConeLen * std::tan(angle);
 
     float right[3] = {};
     float up[3] = {};
     BuildOrthoBasis(dir, right, up);
 
-    std::array<ImVec2, kSegments> rimPts = {};
-    std::array<bool, kSegments> rimOk = {};
-    for (int i = 0; i < kSegments; ++i)
+    const float farCenter[3] = {
+        geom.origin[0] + dir[0] * kConeLen,
+        geom.origin[1] + dir[1] * kConeLen,
+        geom.origin[2] + dir[2] * kConeLen,
+    };
+    SpotConeRing farRing;
+    ProjectSpotConeRing(project, farCenter, right, up, farRadius, farRing);
+    DrawSpotConeRingLines(drawList, farRing, color);
+
+    if (baseRadius > 0.5f)
     {
-        const float theta = 2.0f * kPi * float(i) / float(kSegments);
-        const float cs = std::cos(theta) * radius;
-        const float sn = std::sin(theta) * radius;
-        const float worldPos[3] = {
-            origin[0] + dir[0] * kConeLen + right[0] * cs + up[0] * sn,
-            origin[1] + dir[1] * kConeLen + right[1] * cs + up[1] * sn,
-            origin[2] + dir[2] * kConeLen + right[2] * cs + up[2] * sn,
-        };
-        float sx = 0.0f;
-        float sy = 0.0f;
-        rimOk[size_t(i)] = project(worldPos, sx, sy);
-        rimPts[size_t(i)] = ImVec2(sx, sy);
+        SpotConeRing nearRing;
+        ProjectSpotConeRing(project, geom.origin, right, up, baseRadius, nearRing);
+        DrawSpotConeRingLines(drawList, nearRing, color);
+        for (int r = 0; r < kRays; ++r)
+        {
+            const int idx = r * kSpotConeSegments / kRays;
+            if (nearRing.ok[size_t(idx)] && farRing.ok[size_t(idx)])
+            {
+                drawList->AddLine(nearRing.pts[size_t(idx)], farRing.pts[size_t(idx)], color, 2.0f);
+            }
+        }
+        return;
     }
 
     float ox = 0.0f;
     float oy = 0.0f;
-    if (project(origin, ox, oy))
+    if (project(geom.origin, ox, oy))
     {
         for (int r = 0; r < kRays; ++r)
         {
-            const int idx = r * kSegments / kRays;
-            if (rimOk[size_t(idx)])
+            const int idx = r * kSpotConeSegments / kRays;
+            if (farRing.ok[size_t(idx)])
             {
-                drawList->AddLine(ImVec2(ox, oy), rimPts[size_t(idx)], color, 2.0f);
+                drawList->AddLine(ImVec2(ox, oy), farRing.pts[size_t(idx)], color, 2.0f);
             }
-        }
-    }
-
-    for (int i = 0; i < kSegments; ++i)
-    {
-        const int next = (i + 1) % kSegments;
-        if (rimOk[size_t(i)] && rimOk[size_t(next)])
-        {
-            drawList->AddLine(rimPts[size_t(i)], rimPts[size_t(next)], color, 2.0f);
         }
     }
 }
@@ -360,7 +412,256 @@ bool DrawMaterialTexturesSection(
     return edited;
 }
 
-bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMaterialParams &base)
+bool IsMaterialDerivedWater(const EditorScene &scene, const EditorMaterialTable &materials,
+                            const std::string &matName)
+{
+    for (const EditorSurface &surf : scene.surfaces)
+    {
+        if (surf.kind == EditorSurfaceKind::Water &&
+            (EqualsIgnoreCase(surf.textureName, matName.c_str()) ||
+             EqualsIgnoreCase(materials.EffectiveNameFor(surf), matName.c_str())))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool DrawMaterialWaterOpticsControls(EditorMaterialParams &params, const EditorMaterialParams &base)
+{
+    bool edited = false;
+
+    static constexpr const char *kWaterModes[] = { "auto", "volume", "waterfall" };
+    int32_t modeIdx = std::clamp(int32_t(params.waterMode), 0, 2);
+    bool modeReset = false;
+    if (EditorGuiCombo(
+            "water_mode", &modeIdx, kWaterModes, 3,
+            { params.waterMode != base.waterMode, true,
+              "Auto: vertical surfaces render as thin waterfalls; horizontal surfaces stay volumetric.",
+              nullptr, &modeReset }))
+    {
+        params.waterMode = static_cast<EditorWaterMode>(modeIdx);
+        edited = true;
+    }
+    edited |= ResetIfClicked(params.waterMode, base.waterMode, &modeReset);
+
+    bool wcReset = false;
+    const bool wcChanged =
+        params.hasWaterColor != base.hasWaterColor || !ColorEq(params.waterColor, base.waterColor);
+    if (EditorGuiColorHex(
+            "water_color", params.waterColor,
+            { wcChanged, true, "Override per-material water transmittance / tint.", nullptr, &wcReset }))
+    {
+        params.hasWaterColor = true;
+        edited = true;
+    }
+    if (wcReset)
+    {
+        params.hasWaterColor = base.hasWaterColor;
+        std::copy_n(base.waterColor, 3, params.waterColor);
+        edited = true;
+    }
+
+    bool wtrReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_transparency", &params.waterTransparency, 0.0f, 1.0f,
+        { !AlmostEq(params.waterTransparency, base.waterTransparency), true,
+          "Clarity / light transmission through the water.", "%.2f", &wtrReset });
+    edited |= ResetIfClicked(params.waterTransparency, base.waterTransparency, &wtrReset);
+
+    bool wiorReset = false;
+    const char *wiorFmt = params.waterIor <= 0.0f ? "default (1.33)" : "%.2f";
+    edited |= EditorGuiSliderFloat(
+        "water_ior", &params.waterIor, 0.0f, 2.5f,
+        { !AlmostEq(params.waterIor, base.waterIor), true,
+          "Per-material index of refraction (0 inherits frame water IOR).", wiorFmt, &wiorReset });
+    edited |= ResetIfClicked(params.waterIor, base.waterIor, &wiorReset);
+
+    bool wthReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_thickness", &params.waterThickness, 0.0f, 4.0f,
+        { !AlmostEq(params.waterThickness, base.waterThickness), true,
+          "Thin-sheet waterfall refraction slab thickness in meters.", "%.2f m", &wthReset });
+    edited |= ResetIfClicked(params.waterThickness, base.waterThickness, &wthReset);
+
+    bool wrefReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_reflection", &params.waterReflection, 0.0f, 2.0f,
+        { !AlmostEq(params.waterReflection, base.waterReflection), true,
+          "Fresnel reflection multiplier.", "%.2f", &wrefReset });
+    edited |= ResetIfClicked(params.waterReflection, base.waterReflection, &wrefReset);
+
+    return edited;
+}
+
+bool DrawMaterialWaterScrollRows(EditorMaterialParams &params, const EditorMaterialParams &base,
+                                 const EditorTexture *tex)
+{
+    bool edited = false;
+    float autoU = 0.0f;
+    float autoV = 0.0f;
+    ResolveEditorWaterShaderScroll(tex, autoU, autoV);
+    float scrollU = params.hasWaterScroll ? params.waterScrollU : autoU;
+    float scrollV = params.hasWaterScroll ? params.waterScrollV : autoV;
+
+    char scrollUFmt[32] = "%.2f";
+    char scrollVFmt[32] = "%.2f";
+    if (!params.hasWaterScroll)
+    {
+        std::snprintf(scrollUFmt, sizeof(scrollUFmt), "auto (%.2f)", double(scrollU));
+        std::snprintf(scrollVFmt, sizeof(scrollVFmt), "auto (%.2f)", double(scrollV));
+    }
+
+    const bool scrollUDiff =
+        params.hasWaterScroll != base.hasWaterScroll ||
+        (params.hasWaterScroll && !AlmostEq(params.waterScrollU, base.waterScrollU));
+    const bool scrollVDiff =
+        params.hasWaterScroll != base.hasWaterScroll ||
+        (params.hasWaterScroll && !AlmostEq(params.waterScrollV, base.waterScrollV));
+
+    bool suReset = false;
+    if (EditorGuiSliderFloat("water_scroll_u", &scrollU, -8.0f, 8.0f,
+                             { scrollUDiff, true, nullptr, scrollUFmt, &suReset }))
+    {
+        if (!params.hasWaterScroll)
+        {
+            params.waterScrollV = autoV;
+        }
+        params.hasWaterScroll = true;
+        params.waterScrollU = scrollU;
+        edited = true;
+    }
+
+    bool svReset = false;
+    if (EditorGuiSliderFloat("water_scroll_v", &scrollV, -8.0f, 8.0f,
+                             { scrollVDiff, true, nullptr, scrollVFmt, &svReset }))
+    {
+        if (!params.hasWaterScroll)
+        {
+            params.waterScrollU = autoU;
+        }
+        params.hasWaterScroll = true;
+        params.waterScrollV = scrollV;
+        edited = true;
+    }
+
+    if (suReset || svReset)
+    {
+        params.hasWaterScroll = base.hasWaterScroll;
+        params.waterScrollU = base.waterScrollU;
+        params.waterScrollV = base.waterScrollV;
+        edited = true;
+    }
+    return edited;
+}
+
+bool DrawMaterialWaterFlowControls(EditorMaterialParams &params, const EditorMaterialParams &base,
+                                   const EditorTexture *tex)
+{
+    bool edited = false;
+
+    bool wsReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_wave_speed", &params.waterWaveSpeed, 0.0f, 4.0f,
+        { !AlmostEq(params.waterWaveSpeed, base.waterWaveSpeed), true, nullptr, "%.2f", &wsReset });
+    edited |= ResetIfClicked(params.waterWaveSpeed, base.waterWaveSpeed, &wsReset);
+
+    bool wstReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_wave_strength", &params.waterWaveStrength, 0.0f, 4.0f,
+        { !AlmostEq(params.waterWaveStrength, base.waterWaveStrength), true, nullptr, "%.2f", &wstReset });
+    edited |= ResetIfClicked(params.waterWaveStrength, base.waterWaveStrength, &wstReset);
+
+    bool wscReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_wave_scale", &params.waterWaveScale, 0.1f, 4.0f,
+        { !AlmostEq(params.waterWaveScale, base.waterWaveScale), true, nullptr, "%.2f", &wscReset });
+    edited |= ResetIfClicked(params.waterWaveScale, base.waterWaveScale, &wscReset);
+
+    bool wfsReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_flow_stretch", &params.waterFlowStretch, 1.0f, 8.0f,
+        { !AlmostEq(params.waterFlowStretch, base.waterFlowStretch), true,
+          "Stretches ripples along falling flow direction.", "%.2f", &wfsReset });
+    edited |= ResetIfClicked(params.waterFlowStretch, base.waterFlowStretch, &wfsReset);
+
+    const float autoBlend = (tex != nullptr && tex->isNonTracedOverlay) ? 0.55f : 0.0f;
+    float texBlendVal = params.waterTextureBlend >= 0.0f ? params.waterTextureBlend : autoBlend;
+    char blendFmt[32] = "%.2f";
+    if (params.waterTextureBlend < 0.0f)
+    {
+        std::snprintf(blendFmt, sizeof(blendFmt), "auto (%.2f)", double(texBlendVal));
+    }
+    bool tbReset = false;
+    if (EditorGuiSliderFloat(
+            "water_texture_blend", &texBlendVal, 0.0f, 1.0f,
+            { !AlmostEq(params.waterTextureBlend, base.waterTextureBlend), true,
+              "Scene-lit blend of the surface's animated base texture.", blendFmt, &tbReset }))
+    {
+        params.waterTextureBlend = texBlendVal;
+        edited = true;
+    }
+    edited |= ResetIfClicked(params.waterTextureBlend, base.waterTextureBlend, &tbReset);
+
+    edited |= DrawMaterialWaterScrollRows(params, base, tex);
+
+    bool koReset = false;
+    edited |= EditorGuiCheckbox(
+        "water_keep_overlays", &params.waterKeepOverlays,
+        { params.waterKeepOverlays != base.waterKeepOverlays, true,
+          "Keep original multi-stage overlay passes drawn above traced water.", nullptr, &koReset });
+    edited |= ResetIfClicked(params.waterKeepOverlays, base.waterKeepOverlays, &koReset);
+
+    return edited;
+}
+
+bool DrawMaterialWaterFoamControls(EditorMaterialParams &params, const EditorMaterialParams &base)
+{
+    bool edited = false;
+
+    bool fiReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_foam_intensity", &params.waterFoamIntensity, 0.0f, 2.0f,
+        { !AlmostEq(params.waterFoamIntensity, base.waterFoamIntensity), true,
+          "Shoreline, edge, and waterfall-impact foam intensity.", "%.2f", &fiReset });
+    edited |= ResetIfClicked(params.waterFoamIntensity, base.waterFoamIntensity, &fiReset);
+
+    bool fwReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_foam_width", &params.waterFoamWidth, 0.05f, 2.0f,
+        { !AlmostEq(params.waterFoamWidth, base.waterFoamWidth), true,
+          "Distance from solid walls/edges where foam forms (meters).", "%.2f m", &fwReset });
+    edited |= ResetIfClicked(params.waterFoamWidth, base.waterFoamWidth, &fwReset);
+
+    bool fscReset = false;
+    edited |= EditorGuiSliderFloat(
+        "water_foam_scale", &params.waterFoamScale, 0.25f, 4.0f,
+        { !AlmostEq(params.waterFoamScale, base.waterFoamScale), true,
+          "Procedural foam cellular pattern scale.", "%.2f", &fscReset });
+    edited |= ResetIfClicked(params.waterFoamScale, base.waterFoamScale, &fscReset);
+
+    bool fcReset = false;
+    edited |= EditorGuiColorHex(
+        "water_foam_color", params.waterFoamColor,
+        { !ColorEq(params.waterFoamColor, base.waterFoamColor), true, nullptr, nullptr, &fcReset });
+    edited |= ResetVec3IfClicked(params.waterFoamColor, base.waterFoamColor, &fcReset);
+
+    return edited;
+}
+
+bool DrawMaterialWaterSection(EditorMaterialParams &params, const EditorMaterialParams &base,
+                              const EditorTexture *tex)
+{
+    EditorGuiSectionHeader("Water", "Per-material flow, optics, texture blend, and edge foam.");
+    bool edited = false;
+    edited |= DrawMaterialWaterOpticsControls(params, base);
+    edited |= DrawMaterialWaterFlowControls(params, base, tex);
+    edited |= DrawMaterialWaterFoamControls(params, base);
+    return edited;
+}
+
+bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMaterialParams &base,
+                                bool isDerivedWater, const EditorTexture *tex)
 {
     EditorGuiSectionHeader("Surface", "Base tint, reflections and transmissive material type.");
     bool edited = false;
@@ -415,6 +716,11 @@ bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMateri
             { !ColorEq(params.glassColor, base.glassColor), true, nullptr, nullptr, &gcReset });
         edited |= ResetVec3IfClicked(params.glassColor, base.glassColor, &gcReset);
     }
+    else if (params.type == EditorMaterialType::Water ||
+             (params.type == EditorMaterialType::None && isDerivedWater))
+    {
+        edited |= DrawMaterialWaterSection(params, base, tex);
+    }
 
     EditorGuiSectionHeader("Model");
     bool exReset = false;
@@ -427,7 +733,9 @@ bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMateri
     edited |= EditorGuiCheckbox(
         "force_rasterize", &params.forceRasterize,
         { params.forceRasterize != base.forceRasterize, true,
-          "Skip rasterized emitter on alias/sprite models.", nullptr, &frReset });
+          "Draw alias/sprite models using this material in the rasterized path instead of "
+          "ray-tracing (prevents self-shadowing from attached lights).",
+          nullptr, &frReset });
     edited |= ResetIfClicked(params.forceRasterize, base.forceRasterize, &frReset);
     return edited;
 }
@@ -516,6 +824,12 @@ bool DrawMaterialLightFocusAndConeRows(EditorMaterialParams &params, const Edito
     }
     edited |= ResetIfClicked(params.lightFocusSoft, base.lightFocusSoft, &lfsReset);
 
+    bool stReset = false;
+    edited |= EditorGuiCheckbox(
+        "light_styles", &params.lightStyles,
+        { params.lightStyles != base.lightStyles, true, nullptr, nullptr, &stReset });
+    edited |= ResetIfClicked(params.lightStyles, base.lightStyles, &stReset);
+
     bool gpReset = false;
     edited |= EditorGuiCheckbox(
         "light_projector", &params.lightProjector,
@@ -526,8 +840,48 @@ bool DrawMaterialLightFocusAndConeRows(EditorMaterialParams &params, const Edito
     return edited;
 }
 
-bool DrawMaterialLightSection(EditorMaterialParams &params, const EditorMaterialParams &base,
-                              float globalMinArea)
+bool DrawMaterialHeatHazeControls(EditorMaterialParams &params, const EditorMaterialParams &base)
+{
+    bool edited = false;
+
+    bool hhReset = false;
+    edited |= EditorGuiCheckbox(
+        "heat_haze", &params.heatHaze,
+        { params.heatHaze != base.heatHaze, true,
+          "Emit refractive rising heat haze distortion above surfaces with this material.", nullptr,
+          &hhReset });
+    edited |= ResetIfClicked(params.heatHaze, base.heatHaze, &hhReset);
+    if (!params.heatHaze)
+    {
+        return edited;
+    }
+
+    bool hhsReset = false;
+    edited |= EditorGuiSliderFloat(
+        "heat_haze_strength", &params.heatHazeStrength, 0.0f, 8.0f,
+        { !AlmostEq(params.heatHazeStrength, base.heatHazeStrength), true,
+          "Strength multiplier of the heat haze distortion.", "%.2f", &hhsReset });
+    edited |= ResetIfClicked(params.heatHazeStrength, base.heatHazeStrength, &hhsReset);
+
+    bool hhrReset = false;
+    const char *radFmt = params.heatHazeRadius <= 0.0f ? "auto" : "%.2f m";
+    edited |= EditorGuiSliderFloat(
+        "heat_haze_radius", &params.heatHazeRadius, 0.0f, 10.0f,
+        { !AlmostEq(params.heatHazeRadius, base.heatHazeRadius), true,
+          "Plume radius in meters (0 = auto from surface bounds).", radFmt, &hhrReset });
+    edited |= ResetIfClicked(params.heatHazeRadius, base.heatHazeRadius, &hhrReset);
+
+    bool hhhReset = false;
+    edited |= EditorGuiSliderFloat(
+        "heat_haze_height", &params.heatHazeHeight, 0.1f, 10.0f,
+        { !AlmostEq(params.heatHazeHeight, base.heatHazeHeight), true,
+          "Height of the rising heat plume in meters.", "%.2f m", &hhhReset });
+    edited |= ResetIfClicked(params.heatHazeHeight, base.heatHazeHeight, &hhhReset);
+    return edited;
+}
+
+bool DrawMaterialLightSection(const std::string &matName, EditorMaterialParams &params,
+                              const EditorMaterialParams &base, float globalMinArea)
 {
     EditorGuiSectionHeader("Light", "Area light emission parameters when surface casts light.");
     bool edited = false;
@@ -539,54 +893,52 @@ bool DrawMaterialLightSection(EditorMaterialParams &params, const EditorMaterial
           "Treat surfaces using this material as RT area light sources.", nullptr, &isLightReset });
     edited |= ResetIfClicked(params.luma, base.luma, &isLightReset);
 
-    if (!params.luma)
+    if (params.luma)
     {
-        return edited;
+        bool lcReset = false;
+        const bool lcChanged =
+            params.hasLightColor != base.hasLightColor || !ColorEq(params.lightColor, base.lightColor);
+        ImGui::PushID(matName.c_str());
+        const bool lcEdited = EditorGuiLightColor(
+            "light_color", params.lightColor, nullptr,
+            { lcChanged, true, "Override emitted area-light tint.", nullptr, &lcReset });
+        ImGui::PopID();
+        if (lcEdited)
+        {
+            params.hasLightColor = true;
+            edited = true;
+        }
+        if (lcReset)
+        {
+            params.hasLightColor = base.hasLightColor;
+            std::copy_n(base.lightColor, 3, params.lightColor);
+            edited = true;
+        }
+
+        bool lbReset = false;
+        edited |= EditorGuiSliderFloat(
+            "light_brightness", &params.lightBrightness, 0.0f, 32.0f,
+            { !AlmostEq(params.lightBrightness, base.lightBrightness), true, nullptr, "%.2f",
+              &lbReset });
+        edited |= ResetIfClicked(params.lightBrightness, base.lightBrightness, &lbReset);
+
+        edited |= DrawMaterialLightMinAreaRow(params, base, globalMinArea);
+        edited |= DrawMaterialLightFocusAndConeRows(params, base);
+
+        bool lsReset = false;
+        edited |= EditorGuiCheckbox(
+            "light_shafts", &params.lightShafts,
+            { params.lightShafts != base.lightShafts, true,
+              "Enable volumetric light shafts from this material.", nullptr, &lsReset });
+        edited |= ResetIfClicked(params.lightShafts, base.lightShafts, &lsReset);
+
+        if (params.lightShafts)
+        {
+            edited |= DrawMaterialLightShaftSliders(params, base);
+        }
     }
 
-    bool stReset = false;
-    edited |= EditorGuiCheckbox(
-        "light_styles", &params.lightStyles,
-        { params.lightStyles != base.lightStyles, true, nullptr, nullptr, &stReset });
-    edited |= ResetIfClicked(params.lightStyles, base.lightStyles, &stReset);
-
-    bool lcReset = false;
-    const bool lcChanged =
-        params.hasLightColor != base.hasLightColor || !ColorEq(params.lightColor, base.lightColor);
-    if (EditorGuiColorHex("light_color", params.lightColor,
-                          { lcChanged, true, "Override emitted area-light tint.", nullptr, &lcReset }))
-    {
-        params.hasLightColor = true;
-        edited = true;
-    }
-    if (lcReset)
-    {
-        params.hasLightColor = base.hasLightColor;
-        std::copy_n(base.lightColor, 3, params.lightColor);
-        edited = true;
-    }
-
-    bool lbReset = false;
-    edited |= EditorGuiSliderFloat(
-        "light_brightness", &params.lightBrightness, 0.0f, 32.0f,
-        { !AlmostEq(params.lightBrightness, base.lightBrightness), true, nullptr, "%.2f", &lbReset });
-    edited |= ResetIfClicked(params.lightBrightness, base.lightBrightness, &lbReset);
-
-    edited |= DrawMaterialLightMinAreaRow(params, base, globalMinArea);
-    edited |= DrawMaterialLightFocusAndConeRows(params, base);
-
-    bool lsReset = false;
-    edited |= EditorGuiCheckbox(
-        "light_shafts", &params.lightShafts,
-        { params.lightShafts != base.lightShafts, true,
-          "Enable volumetric light shafts from this material.", nullptr, &lsReset });
-    edited |= ResetIfClicked(params.lightShafts, base.lightShafts, &lsReset);
-
-    if (params.lightShafts)
-    {
-        edited |= DrawMaterialLightShaftSliders(params, base);
-    }
-
+    edited |= DrawMaterialHeatHazeControls(params, base);
     return edited;
 }
 
@@ -1210,8 +1562,8 @@ bool DrawLightCommonFields(EditorLight &light, const EditorLight *baseLight, boo
     float tint[3] = { light.tint[0], light.tint[1], light.tint[2] };
     const bool clrDiff = baseLight != nullptr && !ColorEq(light.tint, baseLight->tint);
     bool clrReset = false;
-    if (EditorGuiColorHex("color", tint,
-                          { clrDiff, true, nullptr, nullptr, baseLight ? &clrReset : nullptr }))
+    if (EditorGuiLightColor("color", tint, nullptr,
+                            { clrDiff, true, nullptr, nullptr, baseLight ? &clrReset : nullptr }))
     {
         SetEditorLightTint(light, tint);
         light.hasColor = true;
@@ -1358,6 +1710,58 @@ void DrawSpotLightFields(EditorLight &light, const EditorLight *baseLight, bool 
     ImGui::Spacing();
 
     DrawSpotConeAnglesAndShafts(light, baseLight, isCustom);
+}
+
+struct LightFloatRowSpec
+{
+    const char *label = nullptr;
+    float *value = nullptr;
+    float baseValue = 0.0f;
+    bool hasBase = false;
+    float minValue = 0.0f;
+    float maxValue = 1.0f;
+    const char *fmt = "%.2f";
+    const char *tooltip = nullptr;
+};
+
+void DrawLightHeatHazeFloatRow(const LightFloatRowSpec &row)
+{
+    const bool diff = row.hasBase && !AlmostEq(*row.value, row.baseValue);
+    bool reset = false;
+    EditorGuiSliderFloat(row.label, row.value, row.minValue, row.maxValue,
+                         { diff, true, row.tooltip, row.fmt, row.hasBase ? &reset : nullptr });
+    if (row.hasBase)
+    {
+        ResetIfClicked(*row.value, row.baseValue, &reset);
+    }
+}
+
+void DrawLightHeatHazeControls(EditorLight &light, const EditorLight *baseLight)
+{
+    const bool hasBase = baseLight != nullptr;
+    const bool hhDiff = hasBase && light.heatHaze != baseLight->heatHaze;
+    bool hhReset = false;
+    EditorGuiCheckbox("heat_haze", &light.heatHaze,
+                      { hhDiff, true, "Emit refractive rising heat haze plume from this light.",
+                        nullptr, hasBase ? &hhReset : nullptr });
+    if (hasBase)
+    {
+        ResetIfClicked(light.heatHaze, baseLight->heatHaze, &hhReset);
+    }
+    if (!light.heatHaze)
+    {
+        return;
+    }
+
+    DrawLightHeatHazeFloatRow({ "heat_haze_strength", &light.heatHazeStrength,
+                                hasBase ? baseLight->heatHazeStrength : 1.0f, hasBase, 0.0f, 8.0f,
+                                "%.2f", "Strength multiplier of the heat haze distortion." });
+    DrawLightHeatHazeFloatRow({ "heat_haze_radius", &light.heatHazeRadius,
+                                hasBase ? baseLight->heatHazeRadius : 0.75f, hasBase, 0.05f, 10.0f,
+                                "%.2f m", "Radius of the heat haze plume in meters." });
+    DrawLightHeatHazeFloatRow({ "heat_haze_height", &light.heatHazeHeight,
+                                hasBase ? baseLight->heatHazeHeight : 1.5f, hasBase, 0.1f, 10.0f,
+                                "%.2f m", "Height of the rising heat haze plume in meters." });
 }
 
 void DrawSystemDtalSection(EditorRenderSettings &s, const EditorRenderSettings &b)
@@ -1532,13 +1936,6 @@ void DrawSystemSurfaceAndPostControls(EditorRenderSettings &s, const EditorRende
                          { !AlmostEq(s.normalMapStrength, b.normalMapStrength), true,
                            "Global normal-map / bump strength multiplier.", "%.2f", &nmReset });
     ResetIfClicked(s.normalMapStrength, b.normalMapStrength, &nmReset);
-
-    bool fgReset = false;
-    EditorGuiSliderFloat("rt_filmgrain", &s.filmGrainIntensity, 0.0f, 1.0f,
-                         { !AlmostEq(s.filmGrainIntensity, b.filmGrainIntensity), true,
-                           "Post-process film grain intensity (set to 0 to remove grain in dark areas).",
-                           "%.2f", &fgReset });
-    ResetIfClicked(s.filmGrainIntensity, b.filmGrainIntensity, &fgReset);
 }
 
 void DrawSystemRenderSection(EditorRenderSettings &s, const EditorRenderSettings &b)
@@ -1569,7 +1966,7 @@ void DrawSystemRenderSection(EditorRenderSettings &s, const EditorRenderSettings
                    { s.upscaleFsr31 != b.upscaleFsr31, true, nullptr, nullptr, &fsrReset });
     ResetIfClicked(s.upscaleFsr31, b.upscaleFsr31, &fsrReset);
 
-    static constexpr const char *kSharpenItems[] = { "off", "CAS", "FSR RCAS" };
+    static constexpr const char *kSharpenItems[] = { "off", "naive", "AMD CAS" };
     bool shReset = false;
     EditorGuiCombo("rt_sharpen", &s.sharpenMode, kSharpenItems, 3,
                    { s.sharpenMode != b.sharpenMode, true, nullptr, nullptr, &shReset });
@@ -1718,6 +2115,164 @@ void DrawGlobalIdTech8Section(EditorRenderSettings &s, const EditorRenderSetting
           "SSDO screen-space micro-occlusion radius in Quake units (40 u = 1 m)." },
     };
     DrawFloatSettingRows(idTech8Rows, std::size(idTech8Rows));
+}
+
+void DrawClampedVec3SettingRow(const char *label, float vec[3], const float baseVec[3],
+                               float lo, float hi, const char *tip)
+{
+    bool reset = false;
+    if (EditorGuiVec3Input(label, vec, 0.01f,
+                           { !Vec3Eq(vec, baseVec), true, tip, nullptr, &reset }))
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            vec[axis] = std::clamp(vec[axis], lo, hi);
+        }
+    }
+    ResetVec3IfClicked(vec, baseVec, &reset);
+}
+
+void DrawPostBloomControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::TextDisabled("Bloom");
+    DrawBoolSettingRow("rt_bloom", &s.bloomEnabled, b.bloomEnabled,
+                       "Enable screen-space HDR bloom.");
+    if (!s.bloomEnabled)
+    {
+        return;
+    }
+    const FloatSettingRow rows[] = {
+        { "rt_bloom_intensity", &s.bloomIntensity, b.bloomIntensity, 0.0f, 0.4f, "%.3f",
+          "Screen-space HDR bloom intensity (0 disables bloom)." },
+        { "rt_bloom_threshold", &s.bloomThreshold, b.bloomThreshold, 0.0f, 20.0f, "%.2f", nullptr },
+        { "rt_bloom_knee", &s.bloomKnee, b.bloomKnee, 0.0f, 1.0f, "%.2f", nullptr },
+        { "rt_bloom_scatter", &s.bloomScatter, b.bloomScatter, 0.0f, 1.0f, "%.2f", nullptr },
+        { "rt_bloom_radius", &s.bloomRadius, b.bloomRadius, 0.005f, 0.15f, "%.3f", nullptr },
+        { "rt_bloom_emis_mult", &s.bloomEmissionMultiplier, b.bloomEmissionMultiplier, 0.0f, 200.0f,
+          "%.1f", nullptr },
+    };
+    DrawFloatSettingRows(rows, std::size(rows));
+    static constexpr const char *kBloomQuality[] = { "low", "medium", "high" };
+    DrawComboSettingRow("rt_bloom_quality", &s.bloomQuality, b.bloomQuality, kBloomQuality, 3,
+                        nullptr);
+}
+
+void DrawPostLensFlareControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::Separator();
+    DrawBoolSettingRow("Sun Lens Flare", &s.lensFlareEnabled, b.lensFlareEnabled,
+                       "Sun-only optical corona, peripheral lens-rim arcs, and anti-reflective glass ghosts.");
+    if (!s.lensFlareEnabled)
+    {
+        return;
+    }
+    const FloatSettingRow rowsA[] = {
+        { "flare intensity", &s.lensFlareIntensity, b.lensFlareIntensity, 0.0f, 2.0f, "%.3f", nullptr },
+        { "flare threshold", &s.lensFlareThreshold, b.lensFlareThreshold, 0.5f, 32.0f, "%.2f", nullptr },
+        { "flare knee", &s.lensFlareKnee, b.lensFlareKnee, 0.0f, 1.0f, "%.2f", nullptr },
+        { "center exclusion", &s.lensFlareCenterExclusion, b.lensFlareCenterExclusion, 0.0f, 0.9f, "%.2f",
+          "Screen-center deadzone keeping the crosshair completely clean." },
+        { "edge fade", &s.lensFlareEdgeFade, b.lensFlareEdgeFade, 0.1f, 1.5f, "%.2f", nullptr },
+    };
+    DrawFloatSettingRows(rowsA, std::size(rowsA));
+    DrawIntSettingRow("ghost count", &s.lensFlareGhostCount, b.lensFlareGhostCount, 0, 8, nullptr);
+    const FloatSettingRow rowsB[] = {
+        { "ghost dispersal", &s.lensFlareGhostDispersal, b.lensFlareGhostDispersal, 0.05f, 1.0f, "%.2f", nullptr },
+        { "Rim Arc Intensity", &s.lensFlareArcIntensity, b.lensFlareArcIntensity, 0.0f, 4.0f, "%.2f", nullptr },
+        { "Rim Arc Radius", &s.lensFlareArcRadius, b.lensFlareArcRadius, 0.2f, 1.2f, "%.2f", nullptr },
+        { "Rim Arc Width", &s.lensFlareArcWidth, b.lensFlareArcWidth, 0.01f, 0.5f, "%.2f", nullptr },
+        { "veiling glare", &s.lensFlareVeiling, b.lensFlareVeiling, 0.0f, 2.0f, "%.2f", nullptr },
+        { "flare chromatic", &s.lensFlareChromatic, b.lensFlareChromatic, 0.0f, 5.0f, "%.2f", nullptr },
+        { "Anamorphic Streak", &s.lensFlareAnamorphic, b.lensFlareAnamorphic, 0.0f, 2.0f, "%.2f", nullptr },
+    };
+    DrawFloatSettingRows(rowsB, std::size(rowsB));
+    static constexpr const char *kFlareQuality[] = { "quarter", "half" };
+    DrawComboSettingRow("flare quality", &s.lensFlareQuality, b.lensFlareQuality, kFlareQuality, 2,
+                        nullptr);
+}
+
+void DrawPostMotionBlurControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::Separator();
+    DrawBoolSettingRow("Per-Object Motion Blur", &s.motionBlurEnabled, b.motionBlurEnabled,
+                       "Depth-aware velocity blur isolated to moving objects.");
+    if (!s.motionBlurEnabled)
+    {
+        return;
+    }
+    const FloatSettingRow rows[] = {
+        { "blur intensity", &s.motionBlurIntensity, b.motionBlurIntensity, 0.0f, 2.0f, "%.2f", nullptr },
+        { "camera motion scale", &s.motionBlurCameraScale, b.motionBlurCameraScale, 0.0f, 1.0f, "%.2f",
+          "Blend of camera turn blur on top of per-object motion (0 = per-object only)." },
+        { "max blur radius", &s.motionBlurMaxRadius, b.motionBlurMaxRadius, 1.0f, 64.0f, "%.1f px",
+          nullptr },
+    };
+    DrawFloatSettingRows(rows, std::size(rows));
+    DrawIntSettingRow("blur samples", &s.motionBlurSamples, b.motionBlurSamples, 4, 16, nullptr);
+    DrawBoolSettingRow("blur first-person weapon", &s.motionBlurWeapon, b.motionBlurWeapon, nullptr);
+}
+
+void DrawPostWaterDropsControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::Separator();
+    DrawBoolSettingRow("Water Droplets", &s.waterDropsEnabled, b.waterDropsEnabled,
+                       "Procedural trickling screen water droplets when surfacing from liquid.");
+    if (!s.waterDropsEnabled)
+    {
+        return;
+    }
+    const FloatSettingRow rows[] = {
+        { "droplet intensity", &s.waterDropsIntensity, b.waterDropsIntensity, 0.0f, 2.0f, "%.2f", nullptr },
+        { "drying duration", &s.waterDropsDuration, b.waterDropsDuration, 1.0f, 12.0f, "%.1f s", nullptr },
+        { "droplet density", &s.waterDropsDensity, b.waterDropsDensity, 0.25f, 2.0f, "%.2f", nullptr },
+    };
+    DrawFloatSettingRows(rows, std::size(rows));
+}
+
+void DrawPostColorGradingControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::Separator();
+    DrawBoolSettingRow("Color Grading", &s.colorGradingEnabled, b.colorGradingEnabled,
+                       "Filmic white balance, log contrast, vibrance and lift/gamma/gain.");
+    if (!s.colorGradingEnabled)
+    {
+        return;
+    }
+    const FloatSettingRow rows[] = {
+        { "temperature", &s.gradeTemperature, b.gradeTemperature, -1.0f, 1.0f, "%.2f", nullptr },
+        { "tint", &s.gradeTint, b.gradeTint, -1.0f, 1.0f, "%.2f", nullptr },
+        { "contrast", &s.gradeContrast, b.gradeContrast, 0.0f, 3.0f, "%.2f", nullptr },
+        { "contrast pivot", &s.gradeContrastPivot, b.gradeContrastPivot, 0.01f, 1.0f, "%.2f", nullptr },
+        { "saturation", &s.gradeSaturation, b.gradeSaturation, 0.0f, 3.0f, "%.2f", nullptr },
+        { "vibrance", &s.gradeVibrance, b.gradeVibrance, -1.0f, 2.0f, "%.2f", nullptr },
+    };
+    DrawFloatSettingRows(rows, std::size(rows));
+    DrawClampedVec3SettingRow("lift", s.gradeLift, b.gradeLift, -1.0f, 1.0f, nullptr);
+    DrawClampedVec3SettingRow("gamma", s.gradeGamma, b.gradeGamma, 0.1f, 4.0f, nullptr);
+    DrawClampedVec3SettingRow("gain", s.gradeGain, b.gradeGain, 0.0f, 4.0f, nullptr);
+}
+
+void DrawPostFinishingControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    ImGui::Separator();
+    ImGui::TextDisabled("Finishing & Optics");
+    const FloatSettingRow rows[] = {
+        { "chromatic aberration", &s.chromaticAberration, b.chromaticAberration, 0.0f, 4.0f, "%.2f",
+          "Optical lateral chromatic aberration at screen edges." },
+        { "rt_local_exposure", &s.localExposure, b.localExposure, 0.0f, 1.0f, "%.2f",
+          "Edge-preserving bilateral local exposure boost." },
+        { "rt_vignette", &s.vignetteIntensity, b.vignetteIntensity, 0.0f, 1.0f, "%.2f", nullptr },
+        { "rt_vignette_start", &s.vignetteStart, b.vignetteStart, 0.0f, 0.99f, "%.2f", nullptr },
+        { "rt_vignette_end", &s.vignetteEnd, b.vignetteEnd, 0.01f, 2.0f, "%.2f", nullptr },
+        { "rt_vignette_roundness", &s.vignetteRoundness, b.vignetteRoundness, 0.0f, 1.0f, "%.2f",
+          nullptr },
+        { "rt_filmgrain", &s.filmGrainIntensity, b.filmGrainIntensity, 0.0f, 1.0f, "%.2f",
+          "Photographic perceptual film grain intensity." },
+        { "rt_filmgrain_size", &s.filmGrainSize, b.filmGrainSize, 0.25f, 8.0f, "%.2f", nullptr },
+        { "rt_sharpen_strength", &s.sharpenStrength, b.sharpenStrength, 0.0f, 1.0f, "%.2f",
+          "Perceptual CAS sharpening strength." },
+    };
+    DrawFloatSettingRows(rows, std::size(rows));
 }
 
 void DrawGlobalLightingSection(EditorRenderSettings &s, const EditorRenderSettings &b)
@@ -2010,6 +2565,21 @@ void DrawGlobalAtmosphereSection(EditorRenderSettings &s, const EditorRenderSett
     DrawGlobalTonemapSection(s, b);
 }
 
+void DrawGenerateLightsFromMapButton(int32_t &regenPrompt, uint64_t &loggedRegenLayout)
+{
+    if (ImGui::Button("Generate lights from map",
+                      ImVec2(EditorGuiFitButtonWidth("Generate lights from map"), 0.0f)))
+    {
+        regenPrompt = 1;
+        loggedRegenLayout = 0;
+    }
+    if (ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Restore dlights for configured light models or parse all predefined "
+                          "map lights into qray.lights.yaml.");
+    }
+}
+
 } // namespace
 
 void EditorApp::ApplyBaselineCapture()
@@ -2019,7 +2589,10 @@ void EditorApp::ApplyBaselineCapture()
     m_baselineSun = m_sun;
     m_baselineCustomLights = m_customLights;
     m_baselineMapLights = m_scene.lights;
+    m_baselineEffects = m_levelEffects;
     m_baselineEmitterOverrides = m_emitterLightOverrides;
+    m_baselineParticleEmitters = m_runtime.particleEmitters;
+    m_baselineVectorFields = m_runtime.vectorFields;
 }
 
 bool EditorApp::HasUnsavedEditorChanges() const
@@ -2033,49 +2606,63 @@ bool EditorApp::HasUnsavedEditorChanges() const
 void EditorApp::InitEditorSessionMode()
 {
     ApplyBaselineCapture();
-    if (!m_initialTab.empty() || m_maxFrames > 0)
+    if (m_initialTab.empty() && m_maxFrames <= 0)
     {
-        m_choosingMode = false;
-        if (EqualsIgnoreCase(m_initialTab, "Entity"))
-        {
-            m_editorMode = EditorMode::Light;
-            m_lightTab = 0;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "Custom"))
-        {
-            m_editorMode = EditorMode::Light;
-            m_lightTab = 1;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "Global"))
-        {
-            m_editorMode = EditorMode::Light;
-            m_lightTab = 2;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "Models") || EqualsIgnoreCase(m_initialTab, "MDL"))
-        {
-            m_editorMode = EditorMode::Material;
-            m_materialTab = 1;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "Entities"))
-        {
-            m_editorMode = EditorMode::Material;
-            m_materialTab = 2;
-        }
-        else if (EqualsIgnoreCase(m_initialTab, "System") || EqualsIgnoreCase(m_initialTab, "Render"))
-        {
-            m_editorMode = EditorMode::Material;
-            m_materialTab = 3;
-        }
-        else
-        {
-            m_editorMode = EditorMode::Material;
-            m_materialTab = 0;
-        }
+        m_choosingMode = true;
         SetCursorMode(true);
         return;
     }
 
-    m_choosingMode = true;
+    struct InitialTabSpec
+    {
+        const char *name;
+        EditorMode mode;
+        int32_t tabIndex;
+    };
+    static constexpr InitialTabSpec kSpecs[] = {
+        { "Entity", EditorMode::Light, 0 },
+        { "Custom", EditorMode::Light, 1 },
+        { "Global", EditorMode::Light, 2 },
+        { "Models", EditorMode::Material, 1 },
+        { "MDL", EditorMode::Material, 1 },
+        { "Entities", EditorMode::Material, 2 },
+        { "Effects", EditorMode::Effects, 0 },
+        { "Volumes", EditorMode::Effects, 0 },
+        { "EffectsGlobal", EditorMode::Effects, 1 },
+        { "System", EditorMode::Material, 3 },
+        { "Render", EditorMode::Material, 3 },
+        { "Particles", EditorMode::Particles, 0 },
+        { "VFX", EditorMode::Particles, 0 },
+    };
+
+    m_choosingMode = false;
+    m_editorMode = EditorMode::Material;
+    m_materialTab = 0;
+    for (const InitialTabSpec &spec : kSpecs)
+    {
+        if (!EqualsIgnoreCase(m_initialTab, spec.name))
+        {
+            continue;
+        }
+        m_editorMode = spec.mode;
+        if (spec.mode == EditorMode::Light)
+        {
+            m_lightTab = spec.tabIndex;
+        }
+        else if (spec.mode == EditorMode::Effects)
+        {
+            m_effectsTab = spec.tabIndex;
+        }
+        else if (spec.mode == EditorMode::Particles)
+        {
+            m_particleTab = spec.tabIndex;
+        }
+        else
+        {
+            m_materialTab = spec.tabIndex;
+        }
+        break;
+    }
     SetCursorMode(true);
 }
 
@@ -2086,6 +2673,8 @@ void EditorApp::StartEditorMode(EditorMode mode)
     m_customPlacing = false;
     m_customCloning = -1;
     m_placingSun = false;
+    m_effectPlacing = false;
+    FinishEffectGizmoDrag(false);
     if (m_sceneLoaded && m_materialsChanged)
     {
         m_materialsChanged = false;
@@ -2106,6 +2695,8 @@ void EditorApp::BackToChooser()
     m_customPlacing = false;
     m_customCloning = -1;
     m_placingSun = false;
+    m_effectPlacing = false;
+    FinishEffectGizmoDrag(false);
     m_choosingMode = true;
     SetCursorMode(true);
 }
@@ -2131,7 +2722,7 @@ bool EditorApp::CancelActivePlacementOrDialog()
         RequestEditorExit();
         return true;
     }
-    if (m_placingSun || m_customPlacing || m_customCloning >= 0)
+    if (m_placingSun || m_customPlacing || m_customCloning >= 0 || m_effectPlacing)
     {
         if (m_placingSun)
         {
@@ -2140,6 +2731,7 @@ bool EditorApp::CancelActivePlacementOrDialog()
         m_placingSun = false;
         m_customPlacing = false;
         m_customCloning = -1;
+        m_effectPlacing = false;
         SetCursorMode(true);
         return true;
     }
@@ -2158,10 +2750,12 @@ bool EditorApp::HandleEditorModeKeyDown(int key)
     {
         return true;
     }
-    if (m_gizmoDragging || m_grabDragging)
+    if (m_gizmoDragging || m_grabDragging || m_effectGizmoDragging || m_particleGizmo.dragging)
     {
         FinishGizmoDrag(false);
         FinishLightGrab(false);
+        FinishEffectGizmoDrag(false);
+        FinishParticleGizmoDrag(false);
     }
     else if (!m_textureBrowserMaterial.empty())
     {
@@ -2291,8 +2885,6 @@ void EditorApp::HandleLightModePick(const float direction[3], float surfaceDista
     const int32_t light = PickLight(m_cameraPosition, direction, lightDistance, lightCustom);
     const bool additive = m_pendingAdditivePick || m_keys[size_t(EditorKey::Ctrl)] ||
                           m_keys[size_t(EditorKey::Shift)];
-    m_selectedSurface = -1;
-    m_selectedFace = -1;
     m_hasPickPoint = hitSurface;
     if (additive)
     {
@@ -2474,8 +3066,11 @@ void DrawViewportLightList(ImDrawList *draw, const std::vector<EditorLight> &lig
                                lights[i].direction[2] * lights[i].direction[2];
         if (lights[i].spot && dirLenSq > 0.0f)
         {
-            DrawSpotCone(draw, state.project, pos, lights[i].direction, lights[i].angleOuter, color);
-            DrawSpotCone(draw, state.project, pos, lights[i].direction, lights[i].angleInner,
+            DrawSpotCone(draw, state.project,
+                         { pos, lights[i].direction, lights[i].radius, lights[i].angleOuter },
+                         color);
+            DrawSpotCone(draw, state.project,
+                         { pos, lights[i].direction, lights[i].radius, lights[i].angleInner },
                          IM_COL32(200, 235, 255, 255));
         }
     }
@@ -2810,18 +3405,24 @@ void EditorApp::DrawModeMenu()
         return;
     }
 
-    if (ImGui::MenuItem("Material Editor", nullptr,
-                        m_sceneLoaded && !m_choosingMode && m_editorMode == EditorMode::Material,
-                        m_sceneLoaded))
+    struct ModeMenuEntry
     {
-        StartEditorMode(EditorMode::Material);
-    }
-
-    if (ImGui::MenuItem("Light Editor", nullptr,
-                        m_sceneLoaded && !m_choosingMode && m_editorMode == EditorMode::Light,
-                        m_sceneLoaded))
+        const char *label;
+        EditorMode mode;
+    };
+    static constexpr ModeMenuEntry kEntries[] = {
+        { "Material Editor", EditorMode::Material },
+        { "Light Editor", EditorMode::Light },
+        { "Effects Editor", EditorMode::Effects },
+        { "Particles & VFX", EditorMode::Particles },
+    };
+    for (const ModeMenuEntry &entry : kEntries)
     {
-        StartEditorMode(EditorMode::Light);
+        const bool selected = m_sceneLoaded && !m_choosingMode && m_editorMode == entry.mode;
+        if (ImGui::MenuItem(entry.label, nullptr, selected, m_sceneLoaded))
+        {
+            StartEditorMode(entry.mode);
+        }
     }
 
     if (ImGui::MenuItem("Mode Chooser...", nullptr, m_sceneLoaded && m_choosingMode, m_sceneLoaded))
@@ -2831,7 +3432,7 @@ void EditorApp::DrawModeMenu()
 
     ImGui::Separator();
 
-    if (ImGui::MenuItem("Regenerate Lights from Map...", nullptr, false, m_sceneLoaded))
+    if (ImGui::MenuItem("Generate Lights from Map...", nullptr, false, m_sceneLoaded))
     {
         m_regenPrompt = 1;
         m_loggedRegenLayout = 0;
@@ -3330,9 +3931,17 @@ void EditorApp::DrawEditorOverlay(float deltaSeconds)
         {
             DrawMaterialEditorPanel();
         }
-        else
+        else if (m_editorMode == EditorMode::Light)
         {
             DrawLightEditorPanel();
+        }
+        else if (m_editorMode == EditorMode::Effects)
+        {
+            DrawEffectsEditorPanel();
+        }
+        else
+        {
+            DrawParticleEditorPanel();
         }
     }
     else
@@ -3347,15 +3956,19 @@ void EditorApp::DrawEditorOverlay(float deltaSeconds)
 void EditorApp::DrawModeChooser()
 {
     EditorGuiBackdrop(float(m_clientWidth), float(m_clientHeight), 0.52f);
-    static constexpr const char *kButtons[] = { "Material Editor", "Light Editor", "Exit" };
+    static constexpr const char *kButtons[] = {
+        "Material Editor", "Light Editor", "Effects Editor", "Particles & VFX", "Exit",
+    };
     static constexpr const char *kDescs[] = {
         "Edit texture overrides, PBR parameters, is_light emission and DTAL system cvars.",
         "Inspect entity lights, place custom spotlights/lights and adjust sky & sun.",
+        "Author 3D heat haze boxes (lava pools), plumes, and screen post-processing effects.",
+        "Author GPU physics particles, surface burst presets, and 3D vector fields.",
         "Quit QuakeRay Editor (prompts if there are unsaved session changes).",
     };
     const int32_t choice = EditorGuiDialogVertical(
         "##ModeChooser", "QuakeRay Editor", "Choose the editor to run on this level (Esc closes).",
-        kButtons, kDescs, 3);
+        kButtons, kDescs, 5);
     if (choice == 0)
     {
         StartEditorMode(EditorMode::Material);
@@ -3365,6 +3978,14 @@ void EditorApp::DrawModeChooser()
         StartEditorMode(EditorMode::Light);
     }
     else if (choice == 2)
+    {
+        StartEditorMode(EditorMode::Effects);
+    }
+    else if (choice == 3)
+    {
+        StartEditorMode(EditorMode::Particles);
+    }
+    else if (choice == 4)
     {
         RequestEditorExit();
     }
@@ -4765,12 +5386,17 @@ void EditorApp::DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeade
         },
         params, base, hasBaseModEntry ? &baseModParams : nullptr, inheritedFromBaseMod);
     edited |= DrawMaterialEditorShaderStages(matName, params);
-    edited |= DrawMaterialSurfaceSection(params, base);
+    const EditorTexture *matTex = GetSceneTexturePtr(m_scene, TextureIndexByName(matName));
+    const bool isDerivedWater = IsMaterialDerivedWater(m_scene, m_materials, matName);
+    edited |= DrawMaterialSurfaceSection(params, base, isDerivedWater, matTex);
     const bool wasLight = params.luma;
-    edited |= DrawMaterialLightSection(params, base, m_settings.dtalMinArea);
-    edited |= MaybeBindSelectedStageOnLightEnable(
-        wasLight, GetSceneTexturePtr(m_scene, TextureIndexByName(matName)), m_selectedShaderStage,
-        m_selectedStageAnimFrame, params);
+    edited |= DrawMaterialLightSection(matName, params, base, m_settings.dtalMinArea);
+    edited |= MaybeBindSelectedStageOnLightEnable(wasLight, matTex, m_selectedShaderStage,
+                                                  m_selectedStageAnimFrame, params);
+    if (showFaceHeader)
+    {
+        DrawSelectedModelLightAction(&matName);
+    }
     edited |= DrawMaterialLumaToggleSection(params, base, m_selectedLumaBlock);
 
     if (edited)
@@ -5037,6 +5663,48 @@ void EditorApp::DrawMaterialEditorModelsTab()
     }
 }
 
+void EditorApp::DrawSelectedModelLightAction(const std::string *expectedMaterialName)
+{
+    const EditorAliasInstance *inst = FindSelectedAliasInstance();
+    if (inst == nullptr)
+    {
+        return;
+    }
+    if (expectedMaterialName != nullptr &&
+        !EqualsIgnoreCase(inst->textureName, expectedMaterialName->c_str()) &&
+        !EqualsIgnoreCase(inst->modelName, expectedMaterialName->c_str()))
+    {
+        return;
+    }
+
+    const int32_t lightIdx = FindEditorLightForAliasInstance(m_scene, *inst);
+    const bool inModelList = EditorAliasMatchesLightModelList(*inst, ActiveLightModels());
+    if (lightIdx < 0 && !inModelList)
+    {
+        return;
+    }
+
+    const char *label = "Generate Light";
+    if (lightIdx >= 0)
+    {
+        label = m_scene.lights[size_t(lightIdx)].enabled ? "Select Attached Light" : "Enable Light";
+    }
+    if (ImGui::Button(label, ImVec2(EditorGuiFitButtonWidth(label), 0.0f)))
+    {
+        if (lightIdx >= 0 && m_scene.lights[size_t(lightIdx)].enabled)
+        {
+            SelectLight(lightIdx, false);
+            m_editorMode = EditorMode::Light;
+            m_lightTab = 0;
+        }
+        else
+        {
+            GenerateOrRestoreLightForAliasInstance(inst->aliasInstanceId);
+        }
+    }
+    ImGui::Spacing();
+}
+
 void EditorApp::DrawMaterialEditorEntitiesTab()
 {
     if (m_selectedMaterial >= 0 && size_t(m_selectedMaterial) < m_materials.Count())
@@ -5069,6 +5737,7 @@ void EditorApp::DrawMaterialEditorEntitiesTab()
                 m_materialTab = 0;
             }
         }
+        DrawSelectedModelLightAction(nullptr);
     }
     else
     {
@@ -5076,18 +5745,56 @@ void EditorApp::DrawMaterialEditorEntitiesTab()
     }
 
     EditorGuiSectionHeader("Emissive Tools");
-    if (ImGui::Button("Regenerate from map",
-                      ImVec2(EditorGuiFitButtonWidth("Regenerate from map"), 0.0f)))
-    {
-        m_regenPrompt = 1;
-    }
+    DrawGenerateLightsFromMapButton(m_regenPrompt, m_loggedRegenLayout);
     ImGui::Spacing();
+}
+
+void EditorApp::DrawPostProcessingSection()
+{
+    EditorGuiSectionHeader(
+        "Post-Processing",
+        "HDR bloom, spherical lens flare, screen distortion, motion blur, color grading and finishing.");
+    DrawPostBloomControls(m_settings, m_baselineSettings);
+    DrawPostLensFlareControls(m_settings, m_baselineSettings);
+
+    ImGui::Separator();
+    DrawBoolSettingRow("Distortion", &m_settings.distortionEnabled, m_baselineSettings.distortionEnabled,
+                       "3D heat haze plumes, shockwaves, vortices and underwater waves.");
+    if (m_settings.distortionEnabled)
+    {
+        const FloatSettingRow distRows[] = {
+            { "heat haze scale", &m_settings.heatHazeScale, m_baselineSettings.heatHazeScale, 0.0f, 4.0f, "%.2f", nullptr },
+            { "shockwave scale", &m_settings.shockwaveScale, m_baselineSettings.shockwaveScale, 0.0f, 4.0f, "%.2f", nullptr },
+            { "vortex scale", &m_settings.vortexScale, m_baselineSettings.vortexScale, 0.0f, 4.0f, "%.2f", nullptr },
+            { "distortion chromatic", &m_settings.distortionChromatic, m_baselineSettings.distortionChromatic, 0.0f, 4.0f, "%.2f", nullptr },
+            { "distortion max offset", &m_settings.distortionMaxOffset, m_baselineSettings.distortionMaxOffset, 0.0f, 64.0f, "%.1f px", nullptr },
+        };
+        DrawFloatSettingRows(distRows, std::size(distRows));
+    }
+    if (ImGui::Button("Trigger Test Shockwave"))
+    {
+        TriggerTestShockwave();
+    }
+    EditorGuiCheckbox("Preview Heat Haze", &m_previewHeatHaze,
+                      { m_previewHeatHaze, true,
+                        "Place a preview heat haze emitter 3m in front of the camera.", nullptr,
+                        nullptr });
+
+    DrawPostMotionBlurControls(m_settings, m_baselineSettings);
+    DrawPostWaterDropsControls(m_settings, m_baselineSettings);
+    if (m_settings.waterDropsEnabled && ImGui::Button("Test Water Droplets"))
+    {
+        TriggerTestWaterDrops();
+    }
+    DrawPostColorGradingControls(m_settings, m_baselineSettings);
+    DrawPostFinishingControls(m_settings, m_baselineSettings);
 }
 
 void EditorApp::DrawSystemTab()
 {
     DrawSystemDtalSection(m_settings, m_baselineSettings);
     DrawSystemRenderSection(m_settings, m_baselineSettings);
+    DrawPostProcessingSection();
 }
 
 void EditorApp::ResetSystemTab()
@@ -5193,9 +5900,14 @@ void DrawEntityLightSummary(const std::vector<EditorLight> &lights, int32_t sele
         }
         ImGui::TextDisabled("%s", kindLabel);
     }
-    else
+    else if (hasEntityLights)
     {
         ImGui::TextDisabled("aim at a light wireframe and press the fire button");
+    }
+    else
+    {
+        ImGui::TextWrapped("No map lights generated. Click 'Generate lights from map' to parse "
+                           "BSP light sources, or add lights in the Custom tab.");
     }
     ImGui::Spacing();
     const int32_t liveCount = hasEntityLights ? int32_t(lights.size()) : 0;
@@ -5231,11 +5943,14 @@ void DrawEntityLightFields(EditorLight &light, const EditorLight *base, float ca
         ResolveLightClusterFromEffectivePos(scene, light);
     }
     DrawSpotLightFields(light, base, false, camYaw, camPitch);
+    DrawLightHeatHazeControls(light, base);
 
     bool frReset = false;
     EditorGuiCheckbox("force_rasterize", &light.forceRasterize,
-                      { base && light.forceRasterize != base->forceRasterize, true, nullptr, nullptr,
-                        base ? &frReset : nullptr });
+                      { base && light.forceRasterize != base->forceRasterize, true,
+                        "Draw the attached alias model in the rasterized path so this light does "
+                        "not cast shadows from it.",
+                        nullptr, base ? &frReset : nullptr });
     if (base != nullptr)
     {
         ResetIfClicked(light.forceRasterize, base->forceRasterize, &frReset);
@@ -5320,9 +6035,9 @@ void DrawEmitterColorField(EditorEmitterLightOverride &ov,
     const bool modified =
         baseOv != nullptr && (ov.hasColor != baseOv->hasColor || !ColorEq(ov.color, baseOv->color));
     bool clrReset = false;
-    if (EditorGuiColorHex("light_color", ov.color,
-                          { modified, true, "Explicit color for the emitter light.", nullptr,
-                            baseOv != nullptr ? &clrReset : nullptr }))
+    if (EditorGuiLightColor("light_color", ov.color, nullptr,
+                            { modified, true, "Explicit color for the emitter light.", nullptr,
+                              baseOv != nullptr ? &clrReset : nullptr }))
     {
         ov.hasColor = true;
         changed = true;
@@ -5376,6 +6091,25 @@ const EditorEmitterLightOverride *FindBaselineOverrideForKey(
         }
     }
     return nullptr;
+}
+
+void DrawEmitterForceRasterizeRow(EditorEmitterLightOverride &ov,
+                                  const EditorEmitterLightOverride *baseOv, bool &changed)
+{
+    bool frReset = false;
+    const bool diff = baseOv != nullptr && ov.forceRasterize != baseOv->forceRasterize;
+    if (EditorGuiCheckbox("force_rasterize", &ov.forceRasterize,
+                          { diff, true,
+                            "Draw the emitter model in the rasterized path so this light does not "
+                            "cast shadows from it.",
+                            nullptr, baseOv != nullptr ? &frReset : nullptr }))
+    {
+        changed = true;
+    }
+    if (baseOv != nullptr && ResetIfClicked(ov.forceRasterize, baseOv->forceRasterize, &frReset))
+    {
+        changed = true;
+    }
 }
 
 void DrawEmitterSpotAndFlags(EditorEmitterLightOverride &ov, const EditorEmitterLightOverride *baseOv,
@@ -5442,12 +6176,7 @@ void DrawEmitterSpotAndFlags(EditorEmitterLightOverride &ov, const EditorEmitter
         }
     }
 
-    if (EditorGuiCheckbox("force_rasterize", &ov.forceRasterize,
-                          { baseOv && ov.forceRasterize != baseOv->forceRasterize, true,
-                            "Draw the emitter in the rasterized path.", nullptr }))
-    {
-        changed = true;
-    }
+    DrawEmitterForceRasterizeRow(ov, baseOv, changed);
 }
 
 void DrawEmitterEnabledField(EditorEmitterLightOverride &ov,
@@ -5588,9 +6317,9 @@ bool EditorApp::DrawMultiEmitterBasicFields(const std::vector<int32_t> &emitterI
     }
 
     float clrVal[3] = { agg.color[0], agg.color[1], agg.color[2] };
-    if (EditorGuiColorHex("light_color", clrVal,
-                          { false, true, "Explicit color for the selected emitter lights.", nullptr,
-                            nullptr, {}, nullptr, false, agg.mixedColor }))
+    if (EditorGuiLightColor("light_color", clrVal, nullptr,
+                            { false, true, "Explicit color for the selected emitter lights.", nullptr,
+                              nullptr, {}, nullptr, false, agg.mixedColor }))
     {
         ApplyMultiEmitterOverrideBatch(emitterIndices, ovs,
                                        [&clrVal](EditorEmitterLightOverride &ov) {
@@ -5949,9 +6678,9 @@ bool EditorApp::DrawMultiLightColorAndStyleFields(const MultiLightAggregate &agg
     }
 
     float clrVal[3] = { agg.tint[0], agg.tint[1], agg.tint[2] };
-    if (EditorGuiColorHex("color", clrVal,
-                          { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
-                            agg.mixedColor }))
+    if (EditorGuiLightColor("color", clrVal, nullptr,
+                            { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
+                              agg.mixedColor }))
     {
         ApplyBatchLightTint(targets.directLightPtrs, clrVal);
         ApplyEmitterFieldBatch(
@@ -6155,7 +6884,7 @@ void EditorApp::DrawMultiSelectedLightsInspector()
     const int32_t multiAction = EditorGuiButtonRow(kMultiBtns, nullptr, 2);
     if (multiAction == 0)
     {
-        ClearSelection();
+        ClearLightSelection();
         return;
     }
     if (multiAction == 1)
@@ -6216,6 +6945,72 @@ void EditorApp::DrawMultiSelectedLightsInspector()
     }
 }
 
+void EditorApp::HandleEntityLightActionButton(EditorLight &light, int32_t action, bool isProtected)
+{
+    if (action == 0)
+    {
+        m_cameraPosition[0] = light.position[0] - 64.0f;
+        m_cameraPosition[1] = light.position[1] - 64.0f;
+        m_cameraPosition[2] = light.position[2] + 32.0f;
+        return;
+    }
+    if (action == 1)
+    {
+        m_customCloning = m_selectedLight;
+        m_customPlacing = false;
+        m_placingSun = false;
+        SetCursorMode(false);
+        return;
+    }
+    if (action == 2)
+    {
+        AddCustomLight(&light, LightSpawn::Duplicate);
+        m_lightTab = 1;
+        return;
+    }
+    if (action != 3)
+    {
+        return;
+    }
+    if (isProtected && !light.enabled)
+    {
+        if (light.emitterUniqueID == 0u)
+        {
+            light.enabled = true;
+            return;
+        }
+        EditorEmitterLightOverride ov = EffectiveEmitterOverride(m_selectedLight);
+        ov.enabled = true;
+        ov.groupEdit = false;
+        ApplyEntityEmitterEdit(m_selectedLight, ov);
+        return;
+    }
+    RemoveSelectedLights();
+}
+
+void EditorApp::DrawSelectedMapEntityLightSection(EditorLight &light, const EditorLight *base)
+{
+    if (!light.className.empty())
+    {
+        EditorGuiCheckbox("group_edit", &m_mapLightGroupEdit,
+                          { false, true,
+                            "Edit all map lights sharing this class name at once; uncheck for "
+                            "instance-only edits." });
+        if (m_mapLightGroupEdit)
+        {
+            const size_t peerCount = CountMapLightsInClass(m_scene.lights, light.className);
+            ImGui::TextDisabled("editing all %zu '%s' lights (origin stays per-light)", peerCount,
+                                light.className.c_str());
+        }
+    }
+    const EditorLight before = light;
+    DrawEntityLightFields(light, base, m_cameraYaw, m_cameraPitch, m_scene);
+    if (m_mapLightGroupEdit && !light.className.empty() && !(light == before))
+    {
+        PropagateMapLightClassEdit(m_scene, m_scene.lights, size_t(m_selectedLight), before);
+    }
+}
+
 void EditorApp::DrawLightEditorEntityTab()
 {
     const bool hasEntityLights = !m_scene.lights.empty();
@@ -6235,7 +7030,18 @@ void EditorApp::DrawLightEditorEntityTab()
     const bool ownOverride = hasEntityLights && HasOwnEmitterInstanceOverride(m_selectedLight);
     DrawEntityLightSummary(m_scene.lights, m_selectedLight, hasEntityLights, ownOverride);
 
-    if (hasEntityLights && DrawEntityLightCombo(m_scene.lights, m_selectedLight))
+    if (!hasEntityLights)
+    {
+        DrawGenerateLightsFromMapButton(m_regenPrompt, m_loggedRegenLayout);
+        if (m_selectedCustomLight >= 0)
+        {
+            ImGui::Spacing();
+            ImGui::TextDisabled("a custom light is selected (edit it in the Custom tab)");
+        }
+        return;
+    }
+
+    if (DrawEntityLightCombo(m_scene.lights, m_selectedLight))
     {
         SelectLight(m_selectedLight, false);
     }
@@ -6252,42 +7058,33 @@ void EditorApp::DrawLightEditorEntityTab()
     const EditorLight *base =
         BaselineMapLightAt(m_selectedLight, m_scene.lights, m_baselineMapLights);
 
-    static constexpr const char *kEntityBtns[] = {
-        "Teleport", "Clone in world", "Clone here", "Remove",
+    const bool isProtected = IsProtectedModelLight(m_scene, light, ActiveLightModels());
+    const char *actionLabel =
+        isProtected ? (light.enabled ? "Disable" : "Enable") : "Remove";
+    const char *kEntityBtns[4] = {
+        "Teleport", "Clone in world", "Clone here", actionLabel,
     };
     const int32_t entityAction = EditorGuiButtonRow(kEntityBtns, nullptr, 4);
-    if (entityAction == 0)
+    if (entityAction >= 0)
     {
-        m_cameraPosition[0] = light.position[0] - 64.0f;
-        m_cameraPosition[1] = light.position[1] - 64.0f;
-        m_cameraPosition[2] = light.position[2] + 32.0f;
-    }
-    else if (entityAction == 1)
-    {
-        m_customCloning = m_selectedLight;
-        m_customPlacing = false;
-        m_placingSun = false;
-        SetCursorMode(false);
-    }
-    else if (entityAction == 2)
-    {
-        AddCustomLight(&light, LightSpawn::Duplicate);
-        m_lightTab = 1;
-    }
-    else if (entityAction == 3)
-    {
-        RemoveSelectedLights();
-        return;
+        HandleEntityLightActionButton(light, entityAction, isProtected);
+        if (entityAction == 3)
+        {
+            return;
+        }
     }
     ImGui::Spacing();
 
+    ImGui::PushID(m_selectedLight);
     if (light.emitterUniqueID == 0)
     {
-        DrawEntityLightFields(light, base, m_cameraYaw, m_cameraPitch, m_scene);
-        return;
+        DrawSelectedMapEntityLightSection(light, base);
     }
-
-    DrawEmitterControlsForSelected();
+    else
+    {
+        DrawEmitterControlsForSelected();
+    }
+    ImGui::PopID();
 }
 
 void EditorApp::DrawLightEditorCustomTab()
@@ -6360,11 +7157,14 @@ void EditorApp::DrawLightEditorCustomTab()
     const EditorLight *base =
         BaselineCustomLightAt(m_selectedCustomLight, m_customLights, m_baselineCustomLights);
 
+    ImGui::PushID(m_selectedCustomLight);
     if (DrawLightCommonFields(light, base, true))
     {
         light.cluster = ResolveEditorLightCluster(m_scene, light.position);
     }
     DrawSpotLightFields(light, base, true, m_cameraYaw, m_cameraPitch);
+    DrawLightHeatHazeControls(light, base);
+    ImGui::PopID();
 }
 
 void EditorApp::DrawLightEditorGlobalTab()
@@ -6396,18 +7196,8 @@ void EditorApp::DrawLightEditorGlobalTab()
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Spacing();
-    if (ImGui::Button("Regenerate from map",
-                      ImVec2(EditorGuiFitButtonWidth("Regenerate from map"), 0.0f)))
-    {
-        m_regenPrompt = 1;
-        m_loggedRegenLayout = 0;
-    }
+    DrawGenerateLightsFromMapButton(m_regenPrompt, m_loggedRegenLayout);
     ImGui::Spacing();
-    if (ImGui::IsItemHovered())
-    {
-        ImGui::SetTooltip("Restore the level's standard predefined lights from the map and "
-                          "save them to qray.lights.yaml.");
-    }
 }
 
 void EditorApp::DrawLightEditorPanel()
