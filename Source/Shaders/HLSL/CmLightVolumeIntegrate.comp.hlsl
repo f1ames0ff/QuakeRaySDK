@@ -127,9 +127,10 @@ void main(
             isfinite(prevValidity) && (prevValidity > 0.0) &&
             isfinite(prevSum);
 
-        const bool isDirty = q2LightVolumeIsPointDirty(inv.probePosition, inv.cellSize * 1.5);
+        const bool screenStale = q2LightVolumeIsScreenHistoryStale(inv.probePosition, inv.cellSize * 1.5);
+        const bool isDirty = screenStale || q2LightVolumeIsPointDirty(inv.probePosition, inv.cellSize * 1.5);
         s_probeHasValidHistory = hasHistory;
-        s_probeBlendAlpha = hasHistory ? (isDirty ? 0.65 : 0.30) : 1.0;
+        s_probeBlendAlpha = hasHistory ? (screenStale ? 1.0 : (isDirty ? 0.80 : 0.30)) : 1.0;
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -216,7 +217,13 @@ void main(
             const float2 prevVis = q2LightVolumeOctaVis[tileOrigin + innerCoord].xy;
             if (all(isfinite(prevIrr)))
             {
-                curIrr = lerp(prevIrr, curIrr, blendAlpha);
+                const float prevIrLum = getLuminance(prevIrr);
+                const float curIrLum = getLuminance(curIrr);
+                const float texelAlpha =
+                    (blendAlpha > 0.5 && prevIrLum > 0.03 && curIrLum < prevIrLum * 0.25)
+                    ? 1.0
+                    : blendAlpha;
+                curIrr = lerp(prevIrr, curIrr, texelAlpha);
             }
             if (all(isfinite(prevVis)) && prevVis.x > 0.0)
             {

@@ -1255,6 +1255,13 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
 
     ClearPendingOwnedLightBuffers(pCommandList);
 
+    if (dirtyDynamicAabbCount > 0u && dirtyAabbsBuf != nullptr)
+    {
+        pCommandList->writeBuffer(
+            dirtyAabbsBuf, dirtyDynamicAabbs,
+            size_t(dirtyDynamicAabbCount) * sizeof(rhi::RhiAccelStructs::DirtyDynamicAabb), 0u);
+    }
+
     // The statistics fill, on the same wrap the set binds and with the range the legacy
     // ResetLightStats fills. It is the second thing this pass adds to the list before the
     // dispatch that both reads the counters of slot frameId - 1 and accumulates into slot
@@ -2343,15 +2350,32 @@ void RhiRtDirectPass::SetLocalLightVolumes(uint32_t count, const float *pParams4
     hasStagedLocalLightVolumes = true;
 }
 
-void RhiRtDirectPass::SetDirtyDynamicAabbs(const rhi::RhiAccelStructs::DirtyDynamicAabb *pAabbs, uint32_t count)
+uint32_t RhiRtDirectPass::SetDirtyDynamicAabbs(const rhi::RhiAccelStructs::DirtyDynamicAabb *pAabbs, uint32_t count)
 {
-    dirtyDynamicAabbCount = (pAabbs != nullptr)
-        ? std::min(count, rhi::RhiAccelStructs::kMaxDirtyDynamicAabbs)
-        : 0u;
-    if (dirtyDynamicAabbCount > 0u)
+    uint32_t total = 0u;
+    if (lightManager != nullptr)
     {
-        std::copy_n(pAabbs, dirtyDynamicAabbCount, dirtyDynamicAabbs);
+        LightManager::DirtyLightAabb lightAabbs[rhi::RhiAccelStructs::kMaxDirtyDynamicAabbs] = {};
+        const uint32_t lightCount = lightManager->GetDirtyLightAabbs(
+            lightAabbs, rhi::RhiAccelStructs::kMaxDirtyDynamicAabbs);
+        for (uint32_t i = 0u; i < lightCount && total < rhi::RhiAccelStructs::kMaxDirtyDynamicAabbs; i++)
+        {
+            std::copy_n(lightAabbs[i].min, 4, dirtyDynamicAabbs[total].min);
+            std::copy_n(lightAabbs[i].max, 4, dirtyDynamicAabbs[total].max);
+            total++;
+        }
     }
+
+    if (pAabbs != nullptr)
+    {
+        for (uint32_t i = 0u; i < count && total < rhi::RhiAccelStructs::kMaxDirtyDynamicAabbs; i++)
+        {
+            dirtyDynamicAabbs[total++] = pAabbs[i];
+        }
+    }
+
+    dirtyDynamicAabbCount = total;
+    return dirtyDynamicAabbCount;
 }
 
 void RhiRtDirectPass::GetLightVolumeAtlasParams(uint32_t outParams[4]) const
@@ -2486,6 +2510,10 @@ void RhiRtDirectPass::InvalidateWorldCaches()
     radianceCacheActiveTagsClearPending = true;
     transparencyFroxelsClearPending = true;
     lightVolumeOriginInitialized = false;
+    if (lightManager != nullptr)
+    {
+        lightManager->ClearDirtyLightAabbs();
+    }
 }
 
 uint32_t RhiRtDirectPass::GetActiveLightVolumeProbeCount() const
@@ -2592,12 +2620,6 @@ void RhiRtDirectPass::DispatchLightVolume(nvrhi::ICommandList *pCommandList,
             lightVolumeLocalBuf, &lightVolumeLocalPrev[0][0],
             sizeof(lightVolumeLocalPrev), 0u);
         lightVolumeLocalUploadPending = false;
-    }
-    if (dirtyDynamicAabbCount > 0u && dirtyAabbsBuf != nullptr)
-    {
-        pCommandList->writeBuffer(
-            dirtyAabbsBuf, dirtyDynamicAabbs,
-            size_t(dirtyDynamicAabbCount) * sizeof(rhi::RhiAccelStructs::DirtyDynamicAabb), 0u);
     }
 
     pCommandList->clearBufferUInt(wrcIndirectArgs, 0u);

@@ -189,16 +189,19 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
         ? lerp(3.5, 8.0, saturate(hitDistance / 1.5))
         : 16.0;
+    const bool screenStale = q2LightVolumeIsScreenHistoryStale(hitPos, 0.25);
+    uint dirtyMinFrame = 0u;
+    const bool hitDirty = q2LightVolumeGetDirtyMinFrame(hitPos, 0.25, dirtyMinFrame);
 
-    // Tier 1: previous-frame screen-space radiance cache
+    // Tier 1: previous-frame screen-space radiance cache (disabled when light state changed nearby)
     float3 rad = (float3)0.0;
-    if (fgTryTier1ScreenCache(hitPos, hitNormalGeom, fireflyShoulder, rad))
+    if (!screenStale && fgTryTier1ScreenCache(hitPos, hitNormalGeom, fireflyShoulder, rad))
     {
         return rad;
     }
 
-    // Tier 2: persistent 16-byte World Radiance Cache (+ bounded camera-warmup queueing on miss)
-    if (allowWrcWarmup &&
+    // Tier 2: persistent 16-byte World Radiance Cache (+ bounded camera-warmup queueing on miss/dirty)
+    if ((allowWrcWarmup || hitDirty) &&
         globalUniform.radianceCacheParams.x > 0.0 &&
         g_fgOutWrcWarmupArgs[3] < Q2_WRC_MAX_WARMUP_CELLS)
     {
@@ -206,7 +209,7 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
         uint claimKey = 0u;
         uint claimKey2 = 0u;
         const uint lookupStatus = q2RadianceCacheGetOrClaimSlot(
-            hitPos, hitNormalGeom, hitCluster, true, claimSlot, claimKey, claimKey2, rad);
+            hitPos, hitNormalGeom, hitCluster, true, dirtyMinFrame, claimSlot, claimKey, claimKey2, rad);
         if (lookupStatus == Q2_WRC_LOOKUP_HIT)
         {
             return fgSoftClampRadiance(rad, fireflyShoulder);
@@ -228,7 +231,7 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
             }
         }
     }
-    else if (q2RadianceCacheGet(hitPos, hitNormalGeom, hitCluster, rad))
+    else if (q2RadianceCacheGetMinFrame(hitPos, hitNormalGeom, hitCluster, dirtyMinFrame, rad))
     {
         return fgSoftClampRadiance(rad, fireflyShoulder);
     }

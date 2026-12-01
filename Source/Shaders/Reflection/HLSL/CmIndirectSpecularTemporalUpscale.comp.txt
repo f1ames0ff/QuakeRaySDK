@@ -146,8 +146,6 @@
 v3(int32)
 === capability Shader
 declared
-=== capability StorageImageExtendedFormats
-declared
 === descriptor set 0 binding 0
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 0: storage class
@@ -183,7 +181,7 @@ image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 20: storage class
 UniformConstant
 === descriptor set 0 binding 21
-image:2D:0:0:0:2:Rg16f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 21: storage class
 UniformConstant
 === descriptor set 0 binding 2: storage class

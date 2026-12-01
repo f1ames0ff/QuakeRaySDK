@@ -796,7 +796,7 @@ bool RhiIdTech8GiPass::EnsureFgTargets(uint32_t width, uint32_t height, uint32_t
             giUpscaledDiffuse[p] = CreateOwnedTexture(
                 width, height, 1u, nvrhi::Format::R32_UINT, "IdTech8 gi upscaled diff");
             giPrevMoments[p] = CreateOwnedTexture(
-                width, height, 1u, nvrhi::Format::RG16_FLOAT, "IdTech8 gi moments");
+                width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 gi moments");
         }
     }
 

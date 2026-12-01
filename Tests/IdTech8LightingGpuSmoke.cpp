@@ -1796,6 +1796,106 @@ bool UploadDynamicMetalPanel(QrInstance instance, QrMaterial mat, uint64_t uniqu
     return CheckQr(qrUploadGeometry(instance, &geom), "upload dynamic metal panel");
 }
 
+bool UploadDynamicOccluder(QrInstance instance, QrMaterial mat, uint64_t uniqueID,
+                           float xMin, float xMax, float yPos)
+{
+    QrVertex verts[4] = {};
+    const float coords[4][3] = {
+        { xMin, yPos, 0.2f },
+        { xMax, yPos, 0.2f },
+        { xMax, yPos, 2.8f },
+        { xMin, yPos, 2.8f },
+    };
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(coords[i], 3, verts[i].position);
+        verts[i].normal[1] = -1.0f;
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = uniqueID;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { 0.30f, 0.30f, 0.30f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = mat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.defaultRoughness = 0.85f;
+    geom.defaultMetallicity = 0.0f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload dynamic occluder");
+}
+
+bool CheckFlashAndSilhouetteReset(SmokeHarness &h, const QrDrawFrameIlluminationParams &illum)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.5f };
+    const float fillPos[3] = { 0.0f, 3.0f, 3.0f };
+    const float fillCol[3] = { 0.6f, 0.6f, 0.6f };
+    const float flashPos[3] = { 0.0f, 5.2f, 1.5f };
+    const float flashCol[3] = { 45.0f, 28.0f, 10.0f };
+
+    auto uploadWithFlash = [&](uint32_t) -> bool {
+        return UploadDynamicOccluder(h.Instance(), h.WhiteMat(), 0x4000000000009710ull, -0.45f, 0.45f, 6.0f) &&
+               UploadSpherical(h.Instance(), 9711ull, fillPos, fillCol, 0.20f) &&
+               UploadSpherical(h.Instance(), 9712ull, flashPos, flashCol, 0.30f);
+    };
+
+    auto uploadAfterFlash = [&](uint32_t) -> bool {
+        return UploadDynamicOccluder(h.Instance(), h.WhiteMat(), 0x4000000000009710ull, -0.55f, 0.55f, -2.0f) &&
+               UploadSpherical(h.Instance(), 9711ull, fillPos, fillCol, 0.20f);
+    };
+
+    Rgba16fImage baseImg;
+    if (!h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, false, uploadAfterFlash, baseImg))
+    {
+        return false;
+    }
+
+    Rgba16fImage flashImg;
+    if (!h.RunFramesAndCapture(10u, eye, &illum, kWidth, kHeight, false, uploadWithFlash, flashImg))
+    {
+        return false;
+    }
+
+    Rgba16fImage postImg;
+    if (!h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadAfterFlash, postImg))
+    {
+        return false;
+    }
+
+    const RoiStats baseCenter = AnalyzeRoi(baseImg, 295u, 155u, 345u, 205u);
+    const RoiStats baseSurround = AnalyzeRoi(baseImg, 215u, 155u, 255u, 205u);
+    const RoiStats flashSurround = AnalyzeRoi(flashImg, 215u, 155u, 255u, 205u);
+    const RoiStats postCenter = AnalyzeRoi(postImg, 295u, 155u, 345u, 205u);
+    const RoiStats postSurround = AnalyzeRoi(postImg, 215u, 155u, 255u, 205u);
+    std::printf("Scenario 12b (Flash & Occluder Recovery): baseC=%.4f baseS=%.4f flashWall=%.4f postC=%.4f postS=%.4f vuidErrs=%u\n",
+                baseCenter.meanLum, baseSurround.meanLum, flashSurround.meanLum,
+                postCenter.meanLum, postSurround.meanLum, h.ValidationErrors());
+
+    const double flashDelta = flashSurround.meanLum - baseSurround.meanLum;
+    const double postRatio = postCenter.meanLum / std::max(postSurround.meanLum, 1e-4);
+
+    return Require(flashDelta > 0.25,
+                   "Scenario 12b flash visibly illuminated the wall above baseline") &&
+           Require(std::fabs(postSurround.meanLum - baseSurround.meanLum) < 0.18 * flashDelta,
+                   "Scenario 12b explosion flash cleared promptly back to baseline") &&
+           Require(postRatio >= 0.85 && postRatio <= 1.30 &&
+                   std::fabs(postCenter.meanLum - postSurround.meanLum) < 0.025,
+                   "Scenario 12b moved occluder leaves no silhouette scar") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 12b zero Vulkan/NVRHI validation errors");
+}
+
 bool RunScenario12W32IndirectSpecular(SmokeHarness &h)
 {
     const float eye[3] = { 0.0f, 0.2f, 1.3f };
@@ -1844,7 +1944,8 @@ bool RunScenario12W32IndirectSpecular(SmokeHarness &h)
            Require(roughMetalRoi.meanLum > 0.005,
                    "Scenario 12 rough metal resolves via LightVolume octahedral refit") &&
            Require(h.ValidationErrors() == 0u,
-                   "Scenario 12 zero Vulkan/NVRHI validation errors");
+                   "Scenario 12 zero Vulkan/NVRHI validation errors") &&
+           CheckFlashAndSilhouetteReset(h, illum);
 }
 
 } // namespace

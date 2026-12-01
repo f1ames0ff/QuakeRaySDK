@@ -205,7 +205,7 @@ public:
     void SetCubemapSource(RhiRtIndirectPass *pIndirectPass);
     void SetLocalLightVolumes(uint32_t count, const float *pParams400);
     bool HasStagedLocalLightVolumes() const { return hasStagedLocalLightVolumes; }
-    void SetDirtyDynamicAabbs(const rhi::RhiAccelStructs::DirtyDynamicAabb *pAabbs, uint32_t count);
+    uint32_t SetDirtyDynamicAabbs(const rhi::RhiAccelStructs::DirtyDynamicAabb *pAabbs, uint32_t count);
     void GetLightVolumeAtlasParams(uint32_t outParams[4]) const;
 
     void SetCloudShadow(nvrhi::ITexture *texture, nvrhi::ISampler *sampler)

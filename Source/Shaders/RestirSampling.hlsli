@@ -282,7 +282,10 @@ void q2RestirMergeHistory(inout ShRestirReservoir reservoir, const uint historyB
                                      curParams.phongWeight);
     }
 
-    q2RestirClampSamples(history, maxSourceSamples);
+    const uint effMaxSamples = q2RestirIsValidZero(history)
+        ? min(maxSourceSamples, 2u)
+        : maxSourceSamples;
+    q2RestirClampSamples(history, effMaxSamples);
 
     float canonicalTargetAtPrev = 0.0;
     if (q2RestirIsUsable(reservoir) &&
@@ -334,12 +337,7 @@ uint q2ReplayGradientRestir(const int2 pix, const int gridCell, const Surface su
 
     if (q2RestirIsValidZero(history))
     {
-        outReservoir.lightIndex = uint(LIGHT_INDEX_NONE);
-        outReservoir.sampleCount = min(history.sampleCount, 16u);
-        outReservoir.weightSum = 0.0;
-        outReservoir.selectedTarget = 0.0;
-        outWeight = 0.0;
-        return Q2_RESTIR_REPLAY_OCCLUDED;
+        return Q2_RESTIR_REPLAY_FALLBACK;
     }
 
     if (!q2RestirIsUsable(history) || history.lightIndex >= 4096u)

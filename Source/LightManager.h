@@ -116,10 +116,18 @@ public:
     void RunClusterListPublishSlice(uint32_t slice, uint32_t sliceCount);
     void CommitClusterListPublication();
 
+    struct DirtyLightAabb
+    {
+        float min[4];
+        float max[4];
+    };
+
     void SetGridReachOverrides(const uint64_t *pUids, const float *pReaches, uint32_t count);
     void FinalizeLightGrid(uint32_t frameIndex, bool enabled, const float viewOrigin[3], uint32_t frameId);
     bool IsFinalizedGridEnabled() const { return finalizedGridEnabled; }
     uint64_t GetFinalizedGridRevision() const { return finalizedGridRevision; }
+    uint32_t GetDirtyLightAabbs(DirtyLightAabb *outAabbs, uint32_t maxCount) const;
+    void ClearDirtyLightAabbs();
 
     void GetLightGridStats(QrLightGridStats *pStats) const;
     void GetLightGridList(uint32_t cell, uint64_t *pUniqueIds, uint32_t maxCount, uint32_t *pCount) const;
@@ -267,6 +275,20 @@ private:
     std::unordered_map<uint64_t, float> gridReachOverrides;
     bool                        gridReachOverridesActive = false;
     std::vector<LightGridSource> finalizedGridSources;
+    std::vector<LightGridSource> prevFinalizedGridSources;
+    bool                        prevFinalizedGridSourcesValid = false;
+    struct ActiveDirtyLightAabb
+    {
+        float    min[4];
+        float    max[4];
+        uint32_t ttlFrames;
+    };
+    static constexpr uint32_t   kDirtyLightTtlFrames = 4u;
+    static constexpr uint32_t   kMaxActiveDirtyLightAabbs = 8u;
+    std::vector<ActiveDirtyLightAabb> activeDirtyLightAabbs;
+    void AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],
+                                  uint32_t frameId, float transitionMode);
+    void UpdateDirtyLightAabbs(uint32_t frameId);
     float                       finalizedGridViewOrigin[3] = {};
     bool                        finalizedGridEnabled = false;
     uint64_t                    finalizedGridHash = 0;
