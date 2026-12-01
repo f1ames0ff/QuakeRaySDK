@@ -50,7 +50,7 @@ struct GiUpscalePush
 [[vk::binding(16, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upIsSky;
 
 [[vk::binding(20, DESC_SET_GI_UPSCALE), vk::image_format("r32ui")]] RWTexture2D<uint4>  g_upOutDiffuse;
-[[vk::binding(21, DESC_SET_GI_UPSCALE), vk::image_format("rg16f")]] RWTexture2D<float4> g_upOutMoments;
+[[vk::binding(21, DESC_SET_GI_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_upOutMoments;
 
 float upInterleavedAngle(const int2 pix)
 {
@@ -213,8 +213,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         globalUniform.jitterX - globalUniform.jitterPrevX,
         globalUniform.jitterY - globalUniform.jitterPrevY);
 
+    const float currLum = getLuminance(currDiff);
     float3 outDiff = currDiff;
     float outDiffHistLen = 1.0;
+    float outFastLum = currLum;
 
     if (allowTemporal)
     {
@@ -230,7 +232,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         };
 
         float3 histDiff = (float3)0.0;
-        float histLenAcc = 0.0;
+        float3 momAcc = (float3)0.0;
         float wAcc = 0.0;
         const float motionZ = (depthCurr < 0.0) ? -motion.z : motion.z;
         const float relTol = lerp(0.10, 0.35, grazing);
@@ -259,7 +261,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             {
                 const float w = bWeights[i];
                 histDiff += decodeE5B9G9R9(g_upPrevDiffuse.Load(int3(p, 0)).r) * w;
-                histLenAcc += g_upPrevMoments.Load(int3(p, 0)).x * w;
+                momAcc += g_upPrevMoments.Load(int3(p, 0)).xyz * w;
                 wAcc += w;
             }
         }
@@ -267,19 +269,51 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         if (wAcc > 1e-4)
         {
             histDiff /= wAcc;
-            histLenAcc /= wAcc;
-            if (wAcc > 0.5 && histLenAcc >= 4.0 && hasTapBounds && globalUniform.antiFireflyEnabled != 0u)
+            momAcc /= wAcc;
+            const float histLenAcc = momAcc.x;
+            const float histLum = getLuminance(histDiff);
+            const float prevFast = (histLenAcc >= 0.5) ? momAcc.y : histLum;
+            const float prevSlow = (histLenAcc >= 0.5) ? momAcc.z : histLum;
+            outFastLum = lerp(prevFast, currLum, 0.55);
+
+            const float refCurrHi = hasTapBounds ? max(currLum, getLuminance(diffMax)) : currLum;
+            const float dropRatio = (histLum > refCurrHi)
+                ? saturate((histLum - refCurrHi) / max(histLum, 0.03))
+                : 0.0;
+            const bool surfDirty = q2LightVolumeIsPointDirty(surfPos, 0.35);
+            const float fastForGrad = (!surfDirty && outFastLum > prevSlow) ? prevFast : outFastLum;
+            const float fastGrad = abs(fastForGrad - prevSlow) / max(max(fastForGrad, prevSlow), 0.04);
+            const float riseConf = surfDirty
+                ? currLum
+                : max(hasTapBounds ? getLuminance(diffMin) : 0.0, min(prevFast, currLum));
+            const float riseRatio = (riseConf > histLum)
+                ? saturate((riseConf - histLum) / max(riseConf, 0.05))
+                : 0.0;
+
+            float antilag = max(
+                smoothstep(0.16, 0.50, dropRatio),
+                max(smoothstep(0.22, 0.62, fastGrad), smoothstep(0.24, 0.68, riseRatio)));
+            if (surfDirty)
+            {
+                antilag = max(antilag, smoothstep(0.08, 0.30, max(dropRatio, riseRatio)));
+            }
+
+            if (antilag < 0.35 && wAcc > 0.5 && histLenAcc >= 4.0 &&
+                hasTapBounds && globalUniform.antiFireflyEnabled != 0u)
             {
                 currDiff = min(currDiff, max(histDiff * 3.5 + 0.08, diffMax));
             }
-            outDiffHistLen = min(histLenAcc + 1.0, 24.0);
-            const float alphaDiff = max(1.0 / outDiffHistLen, 1.0 / 24.0);
+
+            outDiffHistLen = min(histLenAcc * pow(1.0 - antilag, 4.0) + 1.0, 16.0);
+            const float alphaDiff = lerp(max(1.0 / outDiffHistLen, 1.0 / 16.0), 1.0, antilag);
             outDiff = lerp(histDiff, currDiff, alphaDiff);
         }
     }
 
     const float3 cleanDiff = all(isfinite(outDiff)) ? max(outDiff, (float3)0.0) : (float3)0.0;
     const float diffLum = getLuminance(cleanDiff);
+    const float cleanFast = isfinite(outFastLum) ? max(outFastLum, 0.0) : (isfinite(diffLum) ? diffLum : 0.0);
+    const float cleanSlow = isfinite(diffLum) ? diffLum : 0.0;
     g_upOutDiffuse[regPix] = uint4(encodeE5B9G9R9(cleanDiff), 0u, 0u, 0u);
-    g_upOutMoments[regPix] = float4(outDiffHistLen, isfinite(diffLum) ? diffLum : 0.0, 0.0, 0.0);
+    g_upOutMoments[regPix] = float4(outDiffHistLen, cleanFast, cleanSlow, 0.0);
 }

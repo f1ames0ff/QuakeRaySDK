@@ -46,7 +46,7 @@ struct SpecUpscalePush
 [[vk::binding(15, DESC_SET_SPEC_UPSCALE)]] Texture2D<float4> g_spPrevMoments;
 
 [[vk::binding(20, DESC_SET_SPEC_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_spOutSpecular;
-[[vk::binding(21, DESC_SET_SPEC_UPSCALE), vk::image_format("rg16f")]]   RWTexture2D<float4> g_spOutMoments;
+[[vk::binding(21, DESC_SET_SPEC_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_spOutMoments;
 
 bool spProjectStaticMotion(const float3 worldPos, out float2 outMotion)
 {
@@ -205,13 +205,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const float3 giDiffuse = decodeE5B9G9R9(g_spGiDiffuse.Load(int3(regPix, 0)).r);
+    const float roughSpecBlend = q2FgRoughSpecToDiffBlend(roughness);
     float3 currSpec = (sumSpecW > 1e-4) ? (sumSpec / sumSpecW) : giDiffuse;
     const float currSpecHitDist = (sumSpecW > 1e-4) ? (sumSpecHit / sumSpecW) : max(viewDirAndDist.w, 0.0);
-    currSpec = lerp(currSpec, giDiffuse, q2FgRoughSpecToDiffBlend(roughness));
+    currSpec = lerp(currSpec, giDiffuse, roughSpecBlend);
     if (!all(isfinite(currSpec)))
     {
         currSpec = (float3)0.0;
     }
+
+    const float3 effMin = (sumSpecW > 1e-4) ? lerp(specMin, giDiffuse, roughSpecBlend) : giDiffuse;
+    const float3 effMax = (sumSpecW > 1e-4) ? lerp(specMax, giDiffuse, roughSpecBlend) : giDiffuse;
 
     const float4 motion = g_spMotion.Load(int3(cbPix, 0));
     const bool allowTemporal = (g_spPush.historyReset == 0u) && (globalUniform.restirParams.z == 0u);
@@ -221,8 +225,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         globalUniform.jitterX - globalUniform.jitterPrevX,
         globalUniform.jitterY - globalUniform.jitterPrevY);
 
+    const float currSpecLum = getLuminance(currSpec);
     float3 outSpec = currSpec;
     float outSpecHistLen = 1.0;
+    float outFastSpecLum = currSpecLum;
 
     if (allowTemporal)
     {
@@ -258,7 +264,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         };
 
         float3 histSpec = (float3)0.0;
-        float histLenS = 0.0;
+        float3 momAccS = (float3)0.0;
         float wAccS = 0.0;
         const float motionZ = (depthCurr < 0.0) ? -motion.z : motion.z;
 
@@ -282,7 +288,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             {
                 const float w = bWeightsS[i];
                 histSpec += g_spPrevSpecular.Load(int3(p, 0)).rgb * w;
-                histLenS += g_spPrevMoments.Load(int3(p, 0)).x * w;
+                momAccS += g_spPrevMoments.Load(int3(p, 0)).xyz * w;
                 wAccS += w;
             }
         }
@@ -290,24 +296,46 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         if (wAccS > 1e-4)
         {
             histSpec /= wAccS;
-            histLenS /= wAccS;
-            if (sumSpecW > 1e-4)
-            {
-                const float3 specMargin = max((specMax - specMin) * 0.85, (float3)0.05);
-                const float3 clampedSpec = clamp(histSpec, max(specMin - specMargin, (float3)0.0), specMax + specMargin);
-                histSpec = lerp(clampedSpec, histSpec, smoothstep(0.15, 0.45, roughness));
-            }
+            momAccS /= wAccS;
+            const float histLenS = momAccS.x;
+            const float histSpecLum = getLuminance(histSpec);
+            const float prevFastS = (histLenS >= 0.5) ? momAccS.y : histSpecLum;
+            const float prevSlowS = (histLenS >= 0.5) ? momAccS.z : histSpecLum;
+            outFastSpecLum = lerp(prevFastS, currSpecLum, 0.55);
+
+            const float3 specMargin = max((effMax - effMin) * lerp(0.85, 1.0, roughBlend), (float3)0.04);
+            const float3 clampedSpec = clamp(histSpec, max(effMin - specMargin, (float3)0.0), effMax + specMargin);
+            histSpec = lerp(clampedSpec, histSpec, lerp(0.0, 0.15, roughBlend));
+
             const float resScale = 1080.0 / max(float(height), 1.0);
             const float motionPx = length(motion.xy * float2(float(width), float(height))) * resScale * (1.0 - 0.90 * specVirtWeight);
-            const float antilag = saturate(motionPx * 0.04);
-            outSpecHistLen = min(histLenS * (1.0 - antilag * 0.7) + 1.0, 16.0);
-            const float alphaSpec = lerp(max(1.0 / outSpecHistLen, 0.0625), 1.0, antilag * 0.5);
+            const float motionAntilag = saturate(motionPx * 0.04);
+
+            const float refSpecHi = max(currSpecLum, getLuminance(effMax));
+            const float dropSpec = (histSpecLum > refSpecHi)
+                ? saturate((histSpecLum - refSpecHi) / max(histSpecLum, 0.03))
+                : 0.0;
+            const float fastForGradS = (outFastSpecLum > prevSlowS) ? prevFastS : outFastSpecLum;
+            const float fastGradS = abs(fastForGradS - prevSlowS) / max(max(fastForGradS, prevSlowS), 0.04);
+            const float riseConfS = max(getLuminance(effMin), min(prevFastS, currSpecLum));
+            const float riseSpec = (riseConfS > histSpecLum)
+                ? saturate((riseConfS - histSpecLum) / max(riseConfS, 0.05))
+                : 0.0;
+            const float lumAntilag = max(
+                smoothstep(0.16, 0.50, dropSpec),
+                max(smoothstep(0.24, 0.65, fastGradS), smoothstep(0.24, 0.68, riseSpec)));
+            const float totalAntilag = max(motionAntilag * 0.5, lumAntilag);
+
+            outSpecHistLen = min(histLenS * pow(1.0 - totalAntilag, 4.0) + 1.0, 14.0);
+            const float alphaSpec = lerp(max(1.0 / outSpecHistLen, 1.0 / 14.0), 1.0, totalAntilag);
             outSpec = lerp(histSpec, currSpec, alphaSpec);
         }
     }
 
     const float3 cleanSpec = all(isfinite(outSpec)) ? max(outSpec, (float3)0.0) : (float3)0.0;
     const float specLum = getLuminance(cleanSpec);
+    const float cleanFastS = isfinite(outFastSpecLum) ? max(outFastSpecLum, 0.0) : (isfinite(specLum) ? specLum : 0.0);
+    const float cleanSlowS = isfinite(specLum) ? specLum : 0.0;
     g_spOutSpecular[regPix] = float4(cleanSpec, currSpecHitDist);
-    g_spOutMoments[regPix] = float4(outSpecHistLen, isfinite(specLum) ? specLum : 0.0, 0.0, 0.0);
+    g_spOutMoments[regPix] = float4(outSpecHistLen, cleanFastS, cleanSlowS, 0.0);
 }

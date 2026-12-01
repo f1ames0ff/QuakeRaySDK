@@ -163,11 +163,9 @@ void PatchUniformBeforeUpload(ShGlobalUniform *data, const rhi::RhiAccelStructs 
     rhi::RhiAccelStructs::DirtyDynamicAabb dirtyAabbs[rhi::RhiAccelStructs::kMaxDirtyDynamicAabbs] = {};
     const uint32_t dirtyCount = accelStructs->GetDirtyDynamicAabbs(
         dirtyAabbs, rhi::RhiAccelStructs::kMaxDirtyDynamicAabbs);
-    data->finalGatherParams[2] = dirtyCount;
-    if (rtDirectPass != nullptr)
-    {
-        rtDirectPass->SetDirtyDynamicAabbs(dirtyAabbs, dirtyCount);
-    }
+    data->finalGatherParams[2] = (rtDirectPass != nullptr)
+        ? rtDirectPass->SetDirtyDynamicAabbs(dirtyAabbs, dirtyCount)
+        : dirtyCount;
 
     int32_t instanceGeomInfoOffset[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};
     int32_t instanceGeomInfoCount[MAX_TOP_LEVEL_INSTANCE_COUNT] = {};

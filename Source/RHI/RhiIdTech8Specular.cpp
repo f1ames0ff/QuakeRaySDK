@@ -158,7 +158,7 @@ bool RhiIdTech8GiPass::EnsureSpecularTargets(uint32_t width, uint32_t height, ui
         if (specPrevMoments[p] == nullptr)
         {
             specPrevMoments[p] = CreateOwnedTexture(
-                width, height, 1u, nvrhi::Format::RG16_FLOAT, "IdTech8 spec moments");
+                width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 spec moments");
         }
     }
 

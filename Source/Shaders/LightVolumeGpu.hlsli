@@ -302,7 +302,9 @@ bool q2LightVolumeResolveInvocation(const uint invocation, out ShLightVolumeInvo
 
     if (invocation < Q2_LIGHT_VOLUME_PROBES_PER_CASCADE)
     {
-        const uint cascade = globalUniform.frameId % Q2_LIGHT_VOLUME_CASCADES;
+        const bool forceCascade0 = (globalUniform.finalGatherParams.z > 0u) &&
+                                   (q2LightVolumeDirtyAabbs[0].w > 1.5);
+        const uint cascade = forceCascade0 ? 0u : (globalUniform.frameId % Q2_LIGHT_VOLUME_CASCADES);
         const uint slotX = invocation % Q2_LIGHT_VOLUME_DIM;
         const uint slotY = (invocation / Q2_LIGHT_VOLUME_DIM) % Q2_LIGHT_VOLUME_DIM;
         const uint slotZ = invocation / (Q2_LIGHT_VOLUME_DIM * Q2_LIGHT_VOLUME_DIM);
@@ -705,6 +707,47 @@ bool q2LightVolumeIsPointDirty(const float3 position, const float expandMargin)
         }
     }
     return false;
+}
+
+bool q2LightVolumeIsScreenHistoryStale(const float3 position, const float expandMargin)
+{
+    const uint dirtyCount = min(globalUniform.finalGatherParams.z, Q2_LIGHT_VOLUME_MAX_DIRTY_AABBS);
+    for (uint i = 0u; i < dirtyCount; i++)
+    {
+        const float4 bminW = q2LightVolumeDirtyAabbs[i * 2u];
+        if (!(bminW.w > 0.5))
+        {
+            continue;
+        }
+        const float3 bmin = bminW.xyz - expandMargin;
+        const float3 bmax = q2LightVolumeDirtyAabbs[i * 2u + 1u].xyz + expandMargin;
+        if (all(position >= bmin) && all(position <= bmax))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool q2LightVolumeGetDirtyMinFrame(const float3 position, const float expandMargin, out uint outMinFrame)
+{
+    outMinFrame = 0u;
+    bool dirty = false;
+    const uint dirtyCount = min(globalUniform.finalGatherParams.z, Q2_LIGHT_VOLUME_MAX_DIRTY_AABBS);
+    for (uint i = 0u; i < dirtyCount; i++)
+    {
+        const float3 bmin = q2LightVolumeDirtyAabbs[i * 2u].xyz - expandMargin;
+        const float4 bmaxW = q2LightVolumeDirtyAabbs[i * 2u + 1u];
+        const float3 bmax = bmaxW.xyz + expandMargin;
+        if (all(position >= bmin) && all(position <= bmax))
+        {
+            dirty = true;
+            const uint tag = asuint(bmaxW.w);
+            const uint reqFrame = (tag > 0u) ? (tag - 1u) : globalUniform.frameId;
+            outMinFrame = max(outMinFrame, reqFrame);
+        }
+    }
+    return dirty;
 }
 
 float2 q2OctaEncode(const float3 direction)

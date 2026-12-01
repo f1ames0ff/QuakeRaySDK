@@ -167,7 +167,9 @@ void q2RadianceCacheLookup(
     index = key & (Q2_RADIANCE_CACHE_SIZE - 1u);
 }
 
-bool q2RadianceCacheGet(const float3 position, const float3 normal, const uint cluster, out float3 radiance)
+bool q2RadianceCacheGetMinFrame(
+    const float3 position, const float3 normal, const uint cluster,
+    const uint minValidFrame, out float3 radiance)
 {
     radiance = (float3)0.0;
 
@@ -194,7 +196,8 @@ bool q2RadianceCacheGet(const float3 position, const float3 normal, const uint c
         }
 
         const uint storedFrame = frameBefore - 1u;
-        if (globalUniform.frameId < storedFrame ||
+        if (storedFrame < minValidFrame ||
+            globalUniform.frameId < storedFrame ||
             globalUniform.frameId - storedFrame > maxAge)
         {
             continue;
@@ -223,13 +226,19 @@ bool q2RadianceCacheGet(const float3 position, const float3 normal, const uint c
     return false;
 }
 
+bool q2RadianceCacheGet(const float3 position, const float3 normal, const uint cluster, out float3 radiance)
+{
+    return q2RadianceCacheGetMinFrame(position, normal, cluster, 0u, radiance);
+}
+
 #define Q2_WRC_LOOKUP_DUP_CLAIMED 0u
 #define Q2_WRC_LOOKUP_HIT 1u
 #define Q2_WRC_LOOKUP_CLAIMED_NEW 2u
 
 uint q2RadianceCacheGetOrClaimSlot(
     const float3 position, const float3 normal, const uint cluster,
-    const bool allowRead, out uint outSlot, out uint outKey, out uint outKey2, out float3 outRadiance)
+    const bool allowRead, const uint minValidFrame,
+    out uint outSlot, out uint outKey, out uint outKey2, out float3 outRadiance)
 {
     outSlot = 0xFFFFFFFFu;
     outKey = 0u;
@@ -263,7 +272,7 @@ uint q2RadianceCacheGetOrClaimSlot(
 
         if (live && candidate.key == outKey && q2RadianceUnpackKey2(candidate.key2AndSamples) == expectedKey2)
         {
-            if (allowRead)
+            if ((allowRead || storedFrame == globalUniform.frameId) && storedFrame >= minValidFrame)
             {
                 const float3 rad = decodeE5B9G9R9(candidate.packedRadiance);
                 if (all(isfinite(rad)))
@@ -396,10 +405,20 @@ void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const u
                     {
                         clampedSample *= maxAllowed / sampleLum;
                     }
-                    if (prevLum > 0.05 && sampleLum < prevLum * 0.5)
+                    if (prevLum > 0.03 && sampleLum < prevLum * 0.25)
+                    {
+                        samples = 1u;
+                        blend = 1.0;
+                    }
+                    else if (prevLum > 0.05 && sampleLum < prevLum * 0.5)
                     {
                         samples = max(prevSamples / 2u, 2u);
                         blend = max(1.0 / float(samples), 0.25);
+                    }
+                    else if (sampleLum > max(prevLum * 3.0, prevLum + 0.25))
+                    {
+                        samples = 2u;
+                        blend = 0.75;
                     }
                     else if (sampleLum > max(prevLum * 2.5, prevLum + 0.25))
                     {

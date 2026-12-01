@@ -163,7 +163,8 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
         return;
     }
 
-    const bool hitDirty = q2LightVolumeIsPointDirty(hitPos, inv.cellSize);
+    uint dirtyMinFrame = 0u;
+    const bool hitDirty = q2LightVolumeGetDirtyMinFrame(hitPos, inv.cellSize, dirtyMinFrame);
     const bool probeDirty = q2LightVolumeIsPointDirty(inv.probePosition, inv.cellSize);
     const bool allowRead = !hitDirty && !probeDirty && (((seed ^ (ray * 0x9e3779b9u)) & 3u) != 0u);
 
@@ -172,7 +173,7 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
     uint wrcKey2 = 0u;
     float3 cachedRad = (float3)0.0;
     const uint status = q2RadianceCacheGetOrClaimSlot(
-        hitPos, hitNormalGeom, hitCluster, allowRead, wrcSlot, wrcKey, wrcKey2, cachedRad);
+        hitPos, hitNormalGeom, hitCluster, allowRead, dirtyMinFrame, wrcSlot, wrcKey, wrcKey2, cachedRad);
 
     if (status == Q2_WRC_LOOKUP_HIT)
     {

@@ -250,6 +250,9 @@
 === block set 6 binding 26
 
 [0] offset 0 array[](v4(float32)) stride 16
+=== block set 6 binding 29
+
+[0] offset 0 array[](v4(float32)) stride 16
 === block set 6 binding 4
 
 [0] offset 0 array[](uint32) stride 4
@@ -398,6 +401,10 @@ UniformConstant
 image:2D:0:0:0:2:Rg16f
 === descriptor set 6 binding 28: storage class
 UniformConstant
+=== descriptor set 6 binding 29
+struct nonwritable
+=== descriptor set 6 binding 29: storage class
+StorageBuffer
 === descriptor set 6 binding 4
 struct nonwritable
 === descriptor set 6 binding 4: storage class

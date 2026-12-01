@@ -192,13 +192,16 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
         ? lerp(36.0, 8.0, smoothstep(0.05, 0.40, originRoughness))
         : 50.0;
+    const bool screenStale = q2LightVolumeIsScreenHistoryStale(hitPos, 0.25);
+    uint dirtyMinFrame = 0u;
+    q2LightVolumeGetDirtyMinFrame(hitPos, 0.25, dirtyMinFrame);
 
     float3 rad = (float3)0.0;
-    if (specTryTier1ScreenCache(hitPos, hitNormalGeom, fireflyShoulder, rad))
+    if (!screenStale && specTryTier1ScreenCache(hitPos, hitNormalGeom, fireflyShoulder, rad))
     {
         return rad;
     }
-    if (q2RadianceCacheGet(hitPos, hitNormalGeom, hitCluster, rad))
+    if (q2RadianceCacheGetMinFrame(hitPos, hitNormalGeom, hitCluster, dirtyMinFrame, rad))
     {
         return specSoftClampRadiance(rad, fireflyShoulder);
     }
@@ -329,6 +332,10 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
     const float3 hitSurfPos = g_specSurfacePosition.Load(int3(hitCb, 0)).xyz;
     const float3 hitRayPos = origin + rayDir * hitT;
     if (length(hitSurfPos - hitRayPos) > max(0.35, 0.12 * length(hitRayPos - camPos)))
+    {
+        return;
+    }
+    if (q2LightVolumeIsScreenHistoryStale(hitSurfPos, 0.25))
     {
         return;
     }

@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -2007,6 +2008,9 @@ void qray::LightManager::ResetLightGridState()
     gridReachOverrides.clear();
     gridReachOverridesActive = false;
     finalizedGridSources.clear();
+    prevFinalizedGridSources.clear();
+    prevFinalizedGridSourcesValid = false;
+    activeDirtyLightAabbs.clear();
     finalizedGridEnabled = false;
     finalizedGridHash = 0;
     finalizedGridHashValid = false;
@@ -2463,6 +2467,176 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
     pendingSlotGridHashValid[frameIndex] = true;
     pendingSlotGridSeed[frameIndex] = gridSeed;
     pendingSlotGridSeedValid[frameIndex] = true;
+
+    UpdateDirtyLightAabbs(frameId);
+}
+
+void qray::LightManager::ClearDirtyLightAabbs()
+{
+    activeDirtyLightAabbs.clear();
+    prevFinalizedGridSources.clear();
+    prevFinalizedGridSourcesValid = false;
+}
+
+uint32_t qray::LightManager::GetDirtyLightAabbs(DirtyLightAabb *outAabbs, uint32_t maxCount) const
+{
+    if (outAabbs == nullptr || maxCount == 0u)
+    {
+        return 0u;
+    }
+
+    const uint32_t count = std::min<uint32_t>(
+        uint32_t(activeDirtyLightAabbs.size()), maxCount);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        std::copy_n(activeDirtyLightAabbs[i].min, 4, outAabbs[i].min);
+        std::copy_n(activeDirtyLightAabbs[i].max, 4, outAabbs[i].max);
+    }
+    return count;
+}
+
+void qray::LightManager::AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],
+                                                  uint32_t frameId, float transitionMode)
+{
+    constexpr float kMergePad = 0.5f;
+    const uint32_t frameTag = frameId + 1u;
+    for (ActiveDirtyLightAabb &entry : activeDirtyLightAabbs)
+    {
+        const bool overlaps =
+            entry.max[0] + kMergePad >= bmin[0] && entry.min[0] - kMergePad <= bmax[0] &&
+            entry.max[1] + kMergePad >= bmin[1] && entry.min[1] - kMergePad <= bmax[1] &&
+            entry.max[2] + kMergePad >= bmin[2] && entry.min[2] - kMergePad <= bmax[2];
+        if (!overlaps)
+        {
+            continue;
+        }
+        for (int k = 0; k < 3; k++)
+        {
+            entry.min[k] = std::min(entry.min[k], bmin[k]);
+            entry.max[k] = std::max(entry.max[k], bmax[k]);
+        }
+        entry.min[3] = std::max(entry.min[3], transitionMode);
+        entry.max[3] = std::bit_cast<float>(frameTag);
+        entry.ttlFrames = kDirtyLightTtlFrames;
+        return;
+    }
+
+    ActiveDirtyLightAabb created = {};
+    for (int k = 0; k < 3; k++)
+    {
+        created.min[k] = bmin[k];
+        created.max[k] = bmax[k];
+    }
+    created.min[3] = transitionMode;
+    created.max[3] = std::bit_cast<float>(frameTag);
+    created.ttlFrames = kDirtyLightTtlFrames;
+
+    if (activeDirtyLightAabbs.size() < kMaxActiveDirtyLightAabbs)
+    {
+        activeDirtyLightAabbs.push_back(created);
+        return;
+    }
+
+    uint32_t bestIdx = 0u;
+    for (uint32_t i = 1u; i < uint32_t(activeDirtyLightAabbs.size()); i++)
+    {
+        if (activeDirtyLightAabbs[i].ttlFrames < activeDirtyLightAabbs[bestIdx].ttlFrames)
+        {
+            bestIdx = i;
+        }
+    }
+    activeDirtyLightAabbs[bestIdx] = created;
+}
+
+void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
+{
+    for (size_t i = activeDirtyLightAabbs.size(); i > 0; i--)
+    {
+        ActiveDirtyLightAabb &entry = activeDirtyLightAabbs[i - 1];
+        if (entry.ttlFrames <= 1u)
+        {
+            activeDirtyLightAabbs.erase(activeDirtyLightAabbs.begin() + ptrdiff_t(i - 1));
+        }
+        else
+        {
+            entry.ttlFrames--;
+            entry.min[3] = 0.0f;
+        }
+    }
+
+    if (!prevFinalizedGridSourcesValid)
+    {
+        prevFinalizedGridSources = finalizedGridSources;
+        prevFinalizedGridSourcesValid = finalizedGridEnabled;
+        return;
+    }
+
+    struct PrevEntry
+    {
+        LightGridSource src;
+        bool            matched;
+    };
+    std::unordered_map<uint64_t, PrevEntry> prevMap;
+    prevMap.reserve(prevFinalizedGridSources.size() + 8u);
+    for (const LightGridSource &src : prevFinalizedGridSources)
+    {
+        prevMap.emplace(src.uid, PrevEntry{ src, false });
+    }
+
+    auto makeHalfExtent = [](float reach) -> float {
+        return std::clamp(std::isfinite(reach) ? reach : 4.0f, 2.0f, 12.0f);
+    };
+
+    for (const LightGridSource &cur : finalizedGridSources)
+    {
+        const float rCur = makeHalfExtent(cur.reach);
+        auto it = prevMap.find(cur.uid);
+        if (it == prevMap.end())
+        {
+            const float bmin[3] = { cur.origin[0] - rCur, cur.origin[1] - rCur, cur.origin[2] - rCur };
+            const float bmax[3] = { cur.origin[0] + rCur, cur.origin[1] + rCur, cur.origin[2] + rCur };
+            AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2.0f);
+            continue;
+        }
+
+        it->second.matched = true;
+        const LightGridSource &prev = it->second.src;
+        const float dx = cur.origin[0] - prev.origin[0];
+        const float dy = cur.origin[1] - prev.origin[1];
+        const float dz = cur.origin[2] - prev.origin[2];
+        const float distSq = dx * dx + dy * dy + dz * dz;
+        const float loP = std::min(cur.power, prev.power);
+        const float hiP = std::max(cur.power, prev.power);
+        const bool powerJumped = hiP > loP * 3.0f + 0.05f;
+        if (distSq > 0.15f * 0.15f || powerJumped)
+        {
+            const float rPrev = makeHalfExtent(prev.reach);
+            float bmin[3] = {};
+            float bmax[3] = {};
+            for (int k = 0; k < 3; k++)
+            {
+                bmin[k] = std::min(prev.origin[k] - rPrev, cur.origin[k] - rCur);
+                bmax[k] = std::max(prev.origin[k] + rPrev, cur.origin[k] + rCur);
+            }
+            AddOrMergeDirtyLightAabb(bmin, bmax, frameId, powerJumped ? 2.0f : 1.0f);
+        }
+    }
+
+    for (const auto &kv : prevMap)
+    {
+        if (kv.second.matched)
+        {
+            continue;
+        }
+        const LightGridSource &prev = kv.second.src;
+        const float rPrev = makeHalfExtent(prev.reach);
+        const float bmin[3] = { prev.origin[0] - rPrev, prev.origin[1] - rPrev, prev.origin[2] - rPrev };
+        const float bmax[3] = { prev.origin[0] + rPrev, prev.origin[1] + rPrev, prev.origin[2] + rPrev };
+        AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2.0f);
+    }
+
+    prevFinalizedGridSources = finalizedGridSources;
+    prevFinalizedGridSourcesValid = finalizedGridEnabled;
 }
 
 void qray::LightManager::EnsureLightGridOracle() const
