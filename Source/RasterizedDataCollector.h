@@ -25,6 +25,7 @@
 #include "ParticleProxies.h"
 #include "TextureManager.h"
 #include "Utils.h"
+#include "VolumetricSmoke.h"
 
 namespace qray
 {
@@ -142,6 +143,8 @@ namespace qray
         const std::vector< ParticleProxy >& GetParticleProxies() const;
         bool                                HasParticleProxyOverflow() const;
 
+        const std::vector< VolumetricSmokePuff >& GetVolumetricSmokePuffs() const;
+
         // Diagnostics of the traced stand-in capture: what arrived as a particle draw and what the
         // capture did with it.
         struct ParticleCaptureStats
@@ -193,6 +196,7 @@ namespace qray
         std::vector< ParticlePointDrawInfo > particlePointDrawInfos;
 
         std::vector< ParticleProxy > particleProxies;
+        std::vector< VolumetricSmokePuff > volumetricSmokePuffs;
         uint32_t                     fteTriangleCount = 0;
         bool                         particleProxyOverflow = false;
         ParticleCaptureStats         particleCaptureStats;

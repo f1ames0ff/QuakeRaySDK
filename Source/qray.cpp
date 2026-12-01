@@ -263,6 +263,16 @@ QrResult qrGetSmokeWindDirection(QrInstance qrInstance, QrFloat3D *pDirection)
     return CallAlways(qrInstance, &VulkanDevice::GetSmokeWindDirection, pDirection);
 }
 
+QrResult qrSetSmokeRenderMode(QrInstance qrInstance, QrSmokeRenderMode mode)
+{
+    return CallAlways(qrInstance, &VulkanDevice::SetSmokeRenderMode, mode);
+}
+
+QrResult qrGetSmokeRenderMode(QrInstance qrInstance, QrSmokeRenderMode *pMode)
+{
+    return CallAlways(qrInstance, &VulkanDevice::GetSmokeRenderMode, pMode);
+}
+
 QrResult qrUploadGeometry(QrInstance qrInstance, const QrGeometryUploadInfo *pUploadInfo)
 {
     return Call(qrInstance, &VulkanDevice::UploadGeometry, pUploadInfo );

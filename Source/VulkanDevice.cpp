@@ -211,7 +211,10 @@ QrPortalUploadInfo SpatialPortal(const SpatialFrame &frame, const QrPortalUpload
     ( dst )[ 1 ] = std::max( ( dst )[ 1 ], ( m ) );  \
     ( dst )[ 2 ] = std::max( ( dst )[ 2 ], ( m ) )
 
-void FillVolumetricCameraUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo, float aspect)
+void FillVolumetricCameraUniform(ShGlobalUniform *gu,
+                                 const QrDrawFrameInfo &drawInfo,
+                                 float aspect,
+                                 bool volumetricSmokeRequested)
 {
     const bool lightShaftsRequested = drawInfo.pSkyParams != nullptr &&
                                       (drawInfo.pSkyParams->lightShaftsEnabled != 0 ||
@@ -258,9 +261,10 @@ void FillVolumetricCameraUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &dra
     const bool legacyVolumeOn =
         gu->coreQ2RTX == 0 && drawInfo.pVolumetricParams != nullptr && drawInfo.pVolumetricParams->enable != 0;
     gu->volumeCameraFar = ResolveVolumetricCameraFar(legacyVolumeOn, volumetricFar, gu->volumeCameraNear,
-                                                     drawInfo.cameraFar, lightShaftsRequested);
+                                                     drawInfo.cameraFar, lightShaftsRequested,
+                                                     volumetricSmokeRequested);
 
-    if (gu->volumeEnableType != VOLUME_ENABLE_NONE || lightShaftsRequested)
+    if (gu->volumeEnableType != VOLUME_ENABLE_NONE || lightShaftsRequested || volumetricSmokeRequested)
     {
         memcpy(gu->volumeViewProj_Prev, gu->volumeViewProj, 16 * sizeof(float));
         memcpy(gu->volumeViewProjInv_Prev, gu->volumeViewProjInv, 16 * sizeof(float));
@@ -738,6 +742,46 @@ void VulkanDevice::GetSmokeWindDirection(QrFloat3D *pDirection) const
     }
 
     *pDirection = smokeWindDirection;
+}
+
+void VulkanDevice::SetSmokeRenderMode(QrSmokeRenderMode mode)
+{
+    if (mode != QR_SMOKE_RENDER_MODE_VOLUMETRIC &&
+        mode != QR_SMOKE_RENDER_MODE_LEGACY)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Invalid QrSmokeRenderMode");
+    }
+
+    smokeRenderMode = mode;
+}
+
+namespace
+{
+
+void FillVolumetricSmokeInputs(const RasterizedDataCollector *collector,
+                               QrSmokeRenderMode smokeRenderMode,
+                               NvrhiFrameSkeleton::SkyFrameInputs &sky)
+{
+    if (collector == nullptr)
+    {
+        return;
+    }
+    const std::vector<VolumetricSmokePuff> &puffs = collector->GetVolumetricSmokePuffs();
+    sky.volumetricSmokePuffs = puffs.empty() ? nullptr : puffs.data();
+    sky.volumetricSmokePuffCount = static_cast<uint32_t>(puffs.size());
+    sky.volumetricSmokeEnabled = (smokeRenderMode == QR_SMOKE_RENDER_MODE_VOLUMETRIC);
+}
+
+}
+
+void VulkanDevice::GetSmokeRenderMode(QrSmokeRenderMode *pMode) const
+{
+    if (pMode == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    *pMode = smokeRenderMode;
 }
 
 void VulkanDevice::LockSpatialFrame()
@@ -1452,7 +1496,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->worldUpVector[ 2 ] = drawInfo.worldUpVector.data[ 2 ];
     }
 
-    FillVolumetricCameraUniform(gu, drawInfo, aspect);
+    FillVolumetricCameraUniform(gu, drawInfo, aspect, smokeRenderMode == QR_SMOKE_RENDER_MODE_VOLUMETRIC);
 
     gu->antiFireflyEnabled = !!drawInfo.forceAntiFirefly;
 
@@ -1755,6 +1799,8 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         rasterizedDataCollector->GetParticleProxies();
     sky.particleProxies = particleProxies.empty() ? nullptr : particleProxies.data();
     sky.particleProxyCount = static_cast<uint32_t>(particleProxies.size());
+
+    FillVolumetricSmokeInputs(rasterizedDataCollector.get(), smokeRenderMode, sky);
 
     sky.swapchainDraws = swapchainDraws.data();
     sky.swapchainDrawCount = static_cast<uint32_t>(swapchainDraws.size());

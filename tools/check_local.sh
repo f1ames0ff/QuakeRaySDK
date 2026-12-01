@@ -180,7 +180,8 @@ if [[ "$no_build" -eq 0 ]]; then
         qray_spatial_contract_tests \
         qray_subsurface_tests \
         qray_worldlights_tests \
-        qray_light_shaft_tests
+        qray_light_shaft_tests \
+        qray_volumetric_smoke_tests
 
     if [[ "$use_asan" -eq 1 ]]; then
         ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \

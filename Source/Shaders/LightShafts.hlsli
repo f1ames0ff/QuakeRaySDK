@@ -52,6 +52,14 @@ struct LightShaftParams_BT
     uint accumVolumeSizeY;
     uint accumVolumeSizeZ;
     uint accumDebugMode;
+    uint volumeActive;
+    uint smokePuffCount;
+    float smokeCurlStrength;
+    float smokeDetailScale;
+    float smokeWindSpeed;
+    uint accumPad0;
+    uint accumPad1;
+    uint accumPad2;
 };
 
 struct LightShaftVolumeParams_BT
@@ -82,6 +90,14 @@ struct LightShaftVolumeParams_BT
     uint sunEnabled;
     uint temporalEnabled;
     uint depthBoundsEnabled;
+    uint smokePuffCount;
+    uint smokeClusterCapacity;
+    float smokeMacroScatteringScale;
+    float smokeMacroExtinctionScale;
+    float lightShaftIntensity;
+    float smokeAnisotropyG;
+    float smokeMultiScatterAtten;
+    float smokeScatterAlbedo;
     LightShaft_BT lightShafts[MAX_LIGHT_SHAFTS];
 };
 

@@ -245,6 +245,55 @@ void LogMessage(const RhiRtGodRaysPass::PrintFunction &print, const std::string 
     }
 }
 
+struct LightShaftVolumeBindings
+{
+    nvrhi::ITexture *texture = nullptr;
+    nvrhi::ITexture *injection = nullptr;
+    nvrhi::ISampler *sampler = nullptr;
+    nvrhi::ITexture *noise3D = nullptr;
+    nvrhi::ISampler *noiseSamp = nullptr;
+
+    bool operator==(const LightShaftVolumeBindings &other) const = default;
+
+    bool Complete() const
+    {
+        return texture != nullptr && injection != nullptr && sampler != nullptr &&
+               noise3D != nullptr && noiseSamp != nullptr;
+    }
+};
+
+template <typename T>
+T *PickOrFallback(T *primary, T *fallback)
+{
+    return primary != nullptr ? primary : fallback;
+}
+
+void EnsureVolumeFallbacksCleared(nvrhi::ICommandList *pCommandList,
+                                  const LightShaftVolumeBindings &b,
+                                  nvrhi::ITexture *volumeFallback,
+                                  bool &volumeFallbackCleared,
+                                  nvrhi::ITexture *noiseFallback,
+                                  bool &noiseFallbackCleared)
+{
+    if ((b.texture == volumeFallback || b.injection == volumeFallback) && !volumeFallbackCleared)
+    {
+        pCommandList->clearTextureFloat(volumeFallback, nvrhi::AllSubresources,
+                                        nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+        pCommandList->setTextureState(volumeFallback, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::NonPixelShaderResource);
+        volumeFallbackCleared = true;
+    }
+
+    if (b.noise3D == noiseFallback && !noiseFallbackCleared)
+    {
+        const uint8_t midNoise[4] = { 128, 128, 128, 128 };
+        pCommandList->writeTexture(noiseFallback, 0, 0, midNoise, 4, 4);
+        pCommandList->setTextureState(noiseFallback, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::NonPixelShaderResource);
+        noiseFallbackCleared = true;
+    }
+}
+
 }
 
 RhiRtGodRaysPass::RhiRtGodRaysPass() = default;
@@ -314,6 +363,10 @@ RhiRtGodRaysPass::~RhiRtGodRaysPass()
     lightShaftVolumeTexture = nullptr;
     lightShaftInjectionTexture = nullptr;
     lightShaftVolumeSampler = nullptr;
+    smokeNoiseFallback = nullptr;
+    smokeNoiseFallbackSampler = nullptr;
+    smokeNoiseTexture = nullptr;
+    smokeNoiseSampler = nullptr;
     uniformLayout = nullptr;
     filterFramebufferLayout = nullptr;
     accumFramebufferLayout = nullptr;
@@ -556,6 +609,8 @@ bool RhiRtGodRaysPass::CreateLightShaftLayoutsAndFallback()
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0));
         desc.addItem(nvrhi::BindingLayoutItem::Sampler(1));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(3));
+        desc.addItem(nvrhi::BindingLayoutItem::Sampler(4));
         lightShaftVolumeLayout = device->createBindingLayout(desc);
     }
 
@@ -606,8 +661,29 @@ bool RhiRtGodRaysPass::CreateLightShaftLayoutsAndFallback()
                                                    .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp);
     lightShaftVolumeFallbackSampler = rhi::createSampler(device, clampLinearDesc, "RhiRtGodRaysPass light-shaft volume sampler");
     lightShaftHistorySampler = rhi::createSampler(device, clampLinearDesc, "RhiRtGodRaysPass light-shaft history sampler");
+
+    nvrhi::TextureDesc smokeNoiseDesc;
+    smokeNoiseDesc.dimension = nvrhi::TextureDimension::Texture3D;
+    smokeNoiseDesc.format = nvrhi::Format::RGBA8_UNORM;
+    smokeNoiseDesc.width = 1;
+    smokeNoiseDesc.height = 1;
+    smokeNoiseDesc.depth = 1;
+    smokeNoiseDesc.mipLevels = 1;
+    smokeNoiseDesc.isShaderResource = true;
+    smokeNoiseDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    smokeNoiseDesc.keepInitialState = true;
+    smokeNoiseFallback = rhi::createTexture(device, smokeNoiseDesc, "RhiRtGodRaysPass smoke noise fallback");
+
+    const nvrhi::SamplerDesc repeatLinearDesc = nvrhi::SamplerDesc()
+                                                    .setMinFilter(true)
+                                                    .setMagFilter(true)
+                                                    .setMipFilter(false)
+                                                    .setAllAddressModes(nvrhi::SamplerAddressMode::Repeat);
+    smokeNoiseFallbackSampler = rhi::createSampler(device, repeatLinearDesc, "RhiRtGodRaysPass smoke noise sampler");
+
     if (lightShaftVolumeFallback == nullptr || lightShaftVolumeFallbackSampler == nullptr ||
-        lightShaftHistorySampler == nullptr)
+        lightShaftHistorySampler == nullptr || smokeNoiseFallback == nullptr ||
+        smokeNoiseFallbackSampler == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create the god-rays light-shaft volume fallback");
         return false;
@@ -796,36 +872,42 @@ void RhiRtGodRaysPass::SetLightShaftVolume(nvrhi::ITexture *pVolume, nvrhi::ITex
     lightShaftVolumeSampler = pVolumeSampler;
 }
 
+void RhiRtGodRaysPass::SetSmokeNoise(nvrhi::ITexture *pNoise3D, nvrhi::ISampler *pNoiseSampler)
+{
+    smokeNoiseTexture = pNoise3D;
+    smokeNoiseSampler = pNoiseSampler;
+}
+
 bool RhiRtGodRaysPass::PrepareLightShaftVolumeSet(Target &target, nvrhi::ICommandList *pCommandList)
 {
-    nvrhi::ITexture *texture = lightShaftVolumeTexture != nullptr
-        ? lightShaftVolumeTexture : lightShaftVolumeFallback.Get();
-    nvrhi::ITexture *injection = lightShaftInjectionTexture != nullptr
-        ? lightShaftInjectionTexture : lightShaftVolumeFallback.Get();
-    nvrhi::ISampler *sampler = lightShaftVolumeSampler != nullptr
-        ? lightShaftVolumeSampler : lightShaftVolumeFallbackSampler.Get();
+    const LightShaftVolumeBindings b{
+        PickOrFallback(lightShaftVolumeTexture, lightShaftVolumeFallback.Get()),
+        PickOrFallback(lightShaftInjectionTexture, lightShaftVolumeFallback.Get()),
+        PickOrFallback(lightShaftVolumeSampler, lightShaftVolumeFallbackSampler.Get()),
+        PickOrFallback(smokeNoiseTexture, smokeNoiseFallback.Get()),
+        PickOrFallback(smokeNoiseSampler, smokeNoiseFallbackSampler.Get()),
+    };
 
-    if (texture == nullptr || injection == nullptr || sampler == nullptr)
+    if (!b.Complete())
     {
         return false;
     }
 
-    if (target.lightShaftVolumeSet != nullptr &&
-        target.lightShaftVolumeTexture == texture &&
-        target.lightShaftInjectionTexture == injection &&
-        target.lightShaftVolumeSampler == sampler)
+    const LightShaftVolumeBindings cached{
+        target.lightShaftVolumeTexture,
+        target.lightShaftInjectionTexture,
+        target.lightShaftVolumeSampler,
+        target.smokeNoiseTexture,
+        target.smokeNoiseSampler,
+    };
+    if (target.lightShaftVolumeSet != nullptr && cached == b)
     {
         return true;
     }
 
-    if (texture == lightShaftVolumeFallback.Get() && !lightShaftVolumeFallbackCleared)
-    {
-        pCommandList->clearTextureFloat(lightShaftVolumeFallback, nvrhi::AllSubresources,
-                                        nvrhi::Color(0.f, 0.f, 0.f, 0.f));
-        pCommandList->setTextureState(lightShaftVolumeFallback, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::NonPixelShaderResource);
-        lightShaftVolumeFallbackCleared = true;
-    }
+    EnsureVolumeFallbacksCleared(pCommandList, b,
+                                 lightShaftVolumeFallback.Get(), lightShaftVolumeFallbackCleared,
+                                 smokeNoiseFallback.Get(), smokeNoiseFallbackCleared);
 
     if (target.lightShaftVolumeSet != nullptr)
     {
@@ -834,9 +916,11 @@ bool RhiRtGodRaysPass::PrepareLightShaftVolumeSet(Target &target, nvrhi::IComman
     target.lightShaftVolumeSet = nullptr;
 
     nvrhi::BindingSetDesc setDesc;
-    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, texture));
-    setDesc.addItem(nvrhi::BindingSetItem::Sampler(1, sampler));
-    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, injection));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, b.texture));
+    setDesc.addItem(nvrhi::BindingSetItem::Sampler(1, b.sampler));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, b.injection));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, b.noise3D));
+    setDesc.addItem(nvrhi::BindingSetItem::Sampler(4, b.noiseSamp));
     target.lightShaftVolumeSet = device->createBindingSet(setDesc, lightShaftVolumeLayout);
     if (target.lightShaftVolumeSet == nullptr)
     {
@@ -844,9 +928,11 @@ bool RhiRtGodRaysPass::PrepareLightShaftVolumeSet(Target &target, nvrhi::IComman
         return false;
     }
 
-    target.lightShaftVolumeTexture = texture;
-    target.lightShaftInjectionTexture = injection;
-    target.lightShaftVolumeSampler = sampler;
+    target.lightShaftVolumeTexture = b.texture;
+    target.lightShaftInjectionTexture = b.injection;
+    target.lightShaftVolumeSampler = b.sampler;
+    target.smokeNoiseTexture = b.noise3D;
+    target.smokeNoiseSampler = b.noiseSamp;
     return true;
 }
 
@@ -1410,9 +1496,9 @@ void RhiRtGodRaysPass::RecordLightShaftBlur(nvrhi::ICommandList *pCommandList,
                                             const Target &target,
                                             uint32_t groupsX,
                                             uint32_t groupsY,
-                                            uint32_t lightShaftCount)
+                                            bool volumeActive)
 {
-    if (lightShaftCount == 0u)
+    if (!volumeActive)
     {
         return;
     }
@@ -1509,7 +1595,7 @@ bool RhiRtGodRaysPass::RenderInput(nvrhi::ICommandList *pCommandList,
                      paramsSets[frameIndex] },
                    accumGroupsX, accumGroupsY, 1, nullptr);
     RecordLightShaftBlur(pCommandList, frameIndex, target, accumGroupsX, accumGroupsY,
-                         params.lightShaftCount);
+                         params.lightShaftCount > 0u || params.volumeActive != 0u);
 
     // The primary march (passIndex 0). On the clear path the shader writes zeros to every
     // half-resolution pixel and the filter then zeroes image 64 (the legacy shape,
@@ -1741,6 +1827,8 @@ void RhiRtGodRaysPass::ReleaseTarget(Target &target)
     target.lightShaftVolumeTexture = nullptr;
     target.lightShaftInjectionTexture = nullptr;
     target.lightShaftVolumeSampler = nullptr;
+    target.smokeNoiseTexture = nullptr;
+    target.smokeNoiseSampler = nullptr;
 
     // A released frame has no recorded input to continue from; a resize between the two entry
     // points therefore disarms the reflected half.
