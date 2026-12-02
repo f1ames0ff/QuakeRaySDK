@@ -29,6 +29,9 @@
 #include "TransparencyFroxels.hlsli"
 #include "GpuParticles.hlsli"
 
+[[vk::binding(0, 8)]] Texture2D<uint4>  giDiffuseTex;
+[[vk::binding(1, 8)]] Texture2D<float4> ssdoTex;
+
 struct GpuParticleDrawPush_BT
 {
     float4x4 viewProj;
@@ -173,6 +176,43 @@ RsGpuParticleFragOutput main(
                     const float froxelGain = (mode == GPU_PARTICLE_MODE_DEBRIS_3D) ? 0.45 : 0.35;
                     const float3 froxelLit = (froxelIrr / M_PI) * froxelGain;
                     lightFactor = max(lerp(baseLight, froxelLit, froxelBlend), (float3)0.015);
+                }
+            }
+        }
+
+        if (globalUniform.transparencyFroxelParams.x != 2u)
+        {
+            uint dwW = 0u, dwH = 0u;
+            framebufDepthWorld_Sampled.GetDimensions(dwW, dwH);
+            if (dwW > 1u && dwH > 1u)
+            {
+                const int2 pix = int2(fragCoord.xy);
+                const int2 cbPix = getCheckerboardPix(pix);
+                const float sceneDistHere = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r);
+                const float partDist = length(inWorldPos - globalUniform.cameraPosition.xyz);
+                const float surfDistErr = abs(sceneDistHere - partDist);
+                if (sceneDistHere <= globalUniform.rayLength && surfDistErr < 0.16)
+                {
+                    const float surfW = 1.0 - smoothstep(0.06, 0.16, surfDistErr);
+                    const float3 surfDirect =
+                        q2UnpackRGBE(framebufQ2AtrousPongHF_Sampled.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
+                    float3 surfIndirect = fallbackAmbient;
+                    uint giW = 0u, giH = 0u;
+                    giDiffuseTex.GetDimensions(giW, giH);
+                    if (giW > 1u && giH > 1u && globalUniform.finalGatherParams.x != 0u)
+                    {
+                        surfIndirect = max(decodeE5B9G9R9(giDiffuseTex.Load(int3(pix, 0)).r), (float3)0.0);
+                    }
+                    uint ssdoW = 0u, ssdoH = 0u;
+                    ssdoTex.GetDimensions(ssdoW, ssdoH);
+                    if (ssdoW > 1u && ssdoH > 1u && globalUniform.ssdoParams.x > 0.5)
+                    {
+                        const float effVis = lerp(1.0, saturate(ssdoTex.Load(int3(pix, 0)).w), saturate(globalUniform.ssdoParams.y));
+                        surfIndirect *= effVis;
+                    }
+                    const float surfGain = (mode == GPU_PARTICLE_MODE_DEBRIS_3D) ? 0.55 : 0.45;
+                    const float3 surfLight = max((surfDirect + surfIndirect) * surfGain, (float3)0.015);
+                    lightFactor = lerp(lightFactor, surfLight, surfW);
                 }
             }
         }

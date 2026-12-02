@@ -717,6 +717,24 @@ nvrhi::BindingSetHandle RhiIdTech8GiPass::GetComposeBindingSet(uint32_t frameInd
     return composeCache[frameIndex].set;
 }
 
+nvrhi::ITexture *RhiIdTech8GiPass::GetCurrentDiffuseTexture(uint32_t frameIndex) const
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return nullptr;
+    }
+    return composeCache[frameIndex].diffuse;
+}
+
+nvrhi::ITexture *RhiIdTech8GiPass::GetCurrentSsdoTexture(uint32_t frameIndex) const
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return nullptr;
+    }
+    return composeCache[frameIndex].ssdo;
+}
+
 void RhiIdTech8GiPass::EnsureComposeReady(nvrhi::ICommandList *pCommandList,
                                             uint32_t frameIndex,
                                             bool finalGatherEnabled,

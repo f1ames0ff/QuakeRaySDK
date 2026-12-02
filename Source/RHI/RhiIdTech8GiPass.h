@@ -91,6 +91,8 @@ public:
 
     nvrhi::BindingLayoutHandle GetComposeBindingLayout() const { return composeBindingLayout; }
     nvrhi::BindingSetHandle GetComposeBindingSet(uint32_t frameIndex) const;
+    nvrhi::ITexture *GetCurrentDiffuseTexture(uint32_t frameIndex) const;
+    nvrhi::ITexture *GetCurrentSsdoTexture(uint32_t frameIndex) const;
     void EnsureComposeReady(nvrhi::ICommandList *pCommandList,
                             uint32_t frameIndex,
                             bool finalGatherEnabled,
