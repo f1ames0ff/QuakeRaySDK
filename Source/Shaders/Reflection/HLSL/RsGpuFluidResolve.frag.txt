@@ -174,11 +174,76 @@
 === block set 2 binding 26
 
 [0] offset 0 array[](v4(float32)) stride 16
+=== block set 4 binding 0
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v2(float32)
+[3] offset 40 v2(float32)
+[4] offset 48 v2(float32)
+[5] offset 56 uint32
+[6] offset 60 uint32
+[7] offset 64 uint32
+[8] offset 68 uint32
+[9] offset 72 uint32
+[10] offset 76 uint32
+=== block set 4 binding 1
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v2(float32)
+[3] offset 40 v2(float32)
+[4] offset 48 v2(float32)
+[5] offset 56 uint32
+[6] offset 60 uint32
+[7] offset 64 uint32
+[8] offset 68 uint32
+[9] offset 72 uint32
+[10] offset 76 uint32
+=== block set 4 binding 2
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 4 binding 3
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 4 binding 4
+
+[0] offset 0 m4(v4(float32)) matrixstride 16
+[1] offset 64 m4(v4(float32)) matrixstride 16
+[2] offset 128 array[3](v4(float32)) stride 16
+[3] offset 176 uint32
+[4] offset 180 uint32
+[5] offset 184 uint32
+[6] offset 188 uint32
+[7] offset 192 uint32
+[8] offset 196 uint32
+[9] offset 200 uint32
+[10] offset 204 uint32
+[11] offset 208 uint32
+[12] offset 212 uint32
+[13] offset 216 uint32
+[14] offset 220 uint32
+[15] offset 224 uint32
+[16] offset 228 uint32
+[17] offset 232 uint32
+[18] offset 236 uint32
+[19] offset 240 float32
+[20] offset 244 float32
+[21] offset 248 float32
+[22] offset 252 uint32
 === builtin FragCoord
 v4(float32)
 === capability ImageQuery
 declared
+=== capability RayQueryKHR
+declared
+=== capability RuntimeDescriptorArray
+declared
+=== capability SampledImageArrayNonUniformIndexing
+declared
 === capability Shader
+declared
+=== capability ShaderNonUniform
 declared
 === capability StorageImageExtendedFormats
 declared
@@ -188,6 +253,10 @@ image:2D:0:0:0:1:Unknown
 UniformConstant
 === descriptor set 0 binding 1
 image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 10
+sampler
+=== descriptor set 0 binding 10: storage class
+UniformConstant
 === descriptor set 0 binding 1: storage class
 UniformConstant
 === descriptor set 0 binding 2
@@ -217,6 +286,10 @@ UniformConstant
 === descriptor set 0 binding 8
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 8: storage class
+UniformConstant
+=== descriptor set 0 binding 9
+image:Cube:0:0:0:1:Unknown
+=== descriptor set 0 binding 9: storage class
 UniformConstant
 === descriptor set 1 binding 0
 struct
@@ -258,8 +331,42 @@ UniformConstant
 image:2D:0:0:0:2:Rg16f
 === descriptor set 2 binding 28: storage class
 UniformConstant
+=== descriptor set 3 binding 0
+accelerationstructure
+=== descriptor set 3 binding 0: storage class
+UniformConstant
+=== descriptor set 4 binding 0
+struct nonwritable
+=== descriptor set 4 binding 0: storage class
+StorageBuffer
+=== descriptor set 4 binding 1
+struct nonwritable
+=== descriptor set 4 binding 1: storage class
+StorageBuffer
+=== descriptor set 4 binding 2
+struct nonwritable
+=== descriptor set 4 binding 2: storage class
+StorageBuffer
+=== descriptor set 4 binding 3
+struct nonwritable
+=== descriptor set 4 binding 3: storage class
+StorageBuffer
+=== descriptor set 4 binding 4
+struct nonwritable
+=== descriptor set 4 binding 4: storage class
+StorageBuffer
+=== descriptor set 5 binding 0
+image:2D:0:0:0:1:Unknown
+=== descriptor set 5 binding 0: storage class
+UniformConstant
+=== descriptor set 5 binding 1
+sampler
+=== descriptor set 5 binding 1: storage class
+UniformConstant
 === entry point
 Fragment main
+=== extension SPV_KHR_ray_query
+declared
 === output location 0
 v4(float32)
 === output location 1

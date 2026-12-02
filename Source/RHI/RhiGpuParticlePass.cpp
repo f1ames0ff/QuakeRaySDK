@@ -524,15 +524,28 @@ bool RhiGpuParticlePass::CreateFluidLayout()
         .setSamplerOffset(0)
         .setUnorderedAccessViewOffset(0);
 
-    nvrhi::BindingLayoutDesc d;
-    d.visibility = nvrhi::ShaderType::Pixel;
-    d.setBindingOffsets(zeroOffsets);
-    for (uint32_t b = 0u; b < 9u; b++)
     {
-        d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
+        nvrhi::BindingLayoutDesc d;
+        d.visibility = nvrhi::ShaderType::Pixel;
+        d.setBindingOffsets(zeroOffsets);
+        for (uint32_t b = 0u; b < 10u; b++)
+        {
+            d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
+        }
+        d.addItem(nvrhi::BindingLayoutItem::Sampler(10u));
+        fluidResolveLayout = device->createBindingLayout(d);
     }
-    fluidResolveLayout = device->createBindingLayout(d);
-    return fluidResolveLayout != nullptr;
+    {
+        nvrhi::BindingLayoutDesc d;
+        d.visibility = nvrhi::ShaderType::Pixel;
+        d.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+        for (uint32_t binding : kVertexDataBindings)
+        {
+            d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(binding));
+        }
+        fluidVertexDataLayout = device->createBindingLayout(d);
+    }
+    return fluidResolveLayout != nullptr && fluidVertexDataLayout != nullptr;
 }
 
 bool RhiGpuParticlePass::CreateDrawLayouts()
@@ -577,7 +590,7 @@ bool RhiGpuParticlePass::CreateDrawLayouts()
     }
     {
         nvrhi::BindingLayoutDesc d;
-        d.visibility = nvrhi::ShaderType::Vertex;
+        d.visibility = nvrhi::ShaderType::AllGraphics;
         d.addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(0));
         drawTlasLayout = device->createBindingLayout(d);
     }
@@ -722,6 +735,18 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
     dummyUintDesc.initialState = nvrhi::ResourceStates::ShaderResource;
     dummyZeroUintTexture = rhi::createTexture(device, dummyUintDesc, "RhiGpuParticle dummyZeroUint2D");
 
+    nvrhi::TextureDesc dummyCubeDesc;
+    dummyCubeDesc.width = 1u;
+    dummyCubeDesc.height = 1u;
+    dummyCubeDesc.arraySize = 6u;
+    dummyCubeDesc.mipLevels = 1u;
+    dummyCubeDesc.dimension = nvrhi::TextureDimension::TextureCube;
+    dummyCubeDesc.format = nvrhi::Format::RGBA16_FLOAT;
+    dummyCubeDesc.isShaderResource = true;
+    dummyCubeDesc.keepInitialState = true;
+    dummyCubeDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+    dummyZeroCubeTexture = rhi::createTexture(device, dummyCubeDesc, "RhiGpuParticle dummyZeroCube");
+
     dummySampler = rhi::createSampler(device, nvrhi::SamplerDesc(), "RhiGpuParticle dummySampler");
     dummyTonemappingBuffer = CreateStructuredBuffer(
         device, sizeof(ShTonemapping), sizeof(uint32_t), false, false,
@@ -734,8 +759,8 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
 
     return particlePoolBuffer != nullptr && vectorFieldAtlas != nullptr &&
            vectorFieldSampler != nullptr && dummyZeroTexture != nullptr &&
-           dummyZeroUintTexture != nullptr && dummySampler != nullptr &&
-           dummyTonemappingBuffer != nullptr;
+           dummyZeroUintTexture != nullptr && dummyZeroCubeTexture != nullptr &&
+           dummySampler != nullptr && dummyTonemappingBuffer != nullptr;
 }
 
 uint32_t RhiGpuParticlePass::AllocateVectorFieldSlot(const std::vector<uint16_t> &brickHalfRgba)
@@ -1225,7 +1250,8 @@ bool RhiGpuParticlePass::CreateFluidPipelines(nvrhi::Format color0Format, nvrhi:
 
     if (fluidFieldVertShader == nullptr || fluidFieldFragShader == nullptr ||
         fullscreenQuadVertShader == nullptr || fluidResolveFragShader == nullptr ||
-        fluidResolveLayout == nullptr)
+        fluidResolveLayout == nullptr || fluidVertexDataLayout == nullptr ||
+        drawTlasLayout == nullptr || textureTable == nullptr || textureTable->GetLayout() == nullptr)
     {
         return true;
     }
@@ -1289,6 +1315,9 @@ bool RhiGpuParticlePass::CreateFluidPipelines(nvrhi::Format color0Format, nvrhi:
     resolveDesc.addBindingLayout(fluidResolveLayout);
     resolveDesc.addBindingLayout(drawUniformLayout);
     resolveDesc.addBindingLayout(borrowedLightLayout);
+    resolveDesc.addBindingLayout(drawTlasLayout);
+    resolveDesc.addBindingLayout(fluidVertexDataLayout);
+    resolveDesc.addBindingLayout(textureTable->GetLayout());
 
     nvrhi::FramebufferInfo resolveFbInfo;
     resolveFbInfo.addColorFormat(color0Format);
@@ -1418,11 +1447,16 @@ void RhiGpuParticlePass::EnsureFluidResolveSet(FrameResources &slot, const Rende
         inputs.pGiDiffuseTexture != nullptr ? inputs.pGiDiffuseTexture : dummyZeroUintTexture.Get();
     nvrhi::ITexture *ssdoTex =
         inputs.pSsdoTexture != nullptr ? inputs.pSsdoTexture : dummyZeroTexture.Get();
+    nvrhi::ITexture *skyCubeTex =
+        inputs.pSkyCubemapTexture != nullptr ? inputs.pSkyCubemapTexture : dummyZeroCubeTexture.Get();
+    nvrhi::ISampler *skyCubeSampler =
+        inputs.pSkyCubemapSampler != nullptr ? inputs.pSkyCubemapSampler : dummySampler.Get();
 
     if (slot.fluidResolveSet != nullptr && slot.fluidPingLfShRef == shTex &&
         slot.fluidPingLfCocgRef == cocgTex && slot.fluidPongHfRef == pongHfTex &&
         slot.fluidDepthWorldRef == depthWorldTex && slot.fluidPreFinalRef == preFinalTex &&
-        slot.fluidGiDiffuseRef == giDiffTex && slot.fluidSsdoRef == ssdoTex)
+        slot.fluidGiDiffuseRef == giDiffTex && slot.fluidSsdoRef == ssdoTex &&
+        slot.fluidSkyCubemapRef == skyCubeTex && slot.fluidSkySamplerRef == skyCubeSampler)
     {
         return;
     }
@@ -1438,6 +1472,8 @@ void RhiGpuParticlePass::EnsureFluidResolveSet(FrameResources &slot, const Rende
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, preFinalTex));
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(7u, giDiffTex));
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(8u, ssdoTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(9u, skyCubeTex));
+    d.addItem(nvrhi::BindingSetItem::Sampler(10u, skyCubeSampler));
     slot.fluidResolveSet = device->createBindingSet(d, fluidResolveLayout);
     slot.fluidPingLfShRef = shTex;
     slot.fluidPingLfCocgRef = cocgTex;
@@ -1446,6 +1482,35 @@ void RhiGpuParticlePass::EnsureFluidResolveSet(FrameResources &slot, const Rende
     slot.fluidPreFinalRef = preFinalTex;
     slot.fluidGiDiffuseRef = giDiffTex;
     slot.fluidSsdoRef = ssdoTex;
+    slot.fluidSkyCubemapRef = skyCubeTex;
+    slot.fluidSkySamplerRef = skyCubeSampler;
+}
+
+void RhiGpuParticlePass::EnsureFluidVertexDataSet(FrameResources &slot)
+{
+    for (nvrhi::IBuffer *buf : slot.vertexDataRefs)
+    {
+        if (buf == nullptr)
+        {
+            return;
+        }
+    }
+
+    if (slot.fluidVertexDataSet != nullptr &&
+        std::equal(std::begin(slot.vertexDataRefs), std::end(slot.vertexDataRefs),
+                   std::begin(slot.fluidVertexDataRefs)))
+    {
+        return;
+    }
+
+    RetireSlotHandle(frameContext, slot.fluidVertexDataSet);
+    nvrhi::BindingSetDesc d;
+    for (size_t i = 0u; i < std::size(kVertexDataBindings); i++)
+    {
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(kVertexDataBindings[i], slot.vertexDataRefs[i]));
+        slot.fluidVertexDataRefs[i] = slot.vertexDataRefs[i];
+    }
+    slot.fluidVertexDataSet = device->createBindingSet(d, fluidVertexDataLayout);
 }
 
 bool RhiGpuParticlePass::EnsureFluidTargets(FrameResources &slot, const RenderInputs &inputs)
@@ -1457,7 +1522,9 @@ bool RhiGpuParticlePass::EnsureFluidTargets(FrameResources &slot, const RenderIn
 
     EnsureFluidFramebuffer(slot, inputs);
     EnsureFluidResolveSet(slot, inputs);
-    return slot.fluidFramebuffer != nullptr && slot.fluidResolveSet != nullptr;
+    EnsureFluidVertexDataSet(slot);
+    return slot.fluidFramebuffer != nullptr && slot.fluidResolveSet != nullptr &&
+           slot.fluidVertexDataSet != nullptr;
 }
 
 void RhiGpuParticlePass::RenderFluidPass(nvrhi::ICommandList *pCommandList, FrameResources &slot,
@@ -1466,6 +1533,7 @@ void RhiGpuParticlePass::RenderFluidPass(nvrhi::ICommandList *pCommandList, Fram
 {
     if (remainingLiquidLifetime <= 0.0f || inputs.pDepthTexture == nullptr ||
         fluidFieldPipeline == nullptr || fluidResolvePipeline == nullptr ||
+        slot.drawTlasSet == nullptr || textureTable == nullptr || textureTable->GetTable() == nullptr ||
         !EnsureFluidTargets(slot, inputs))
     {
         return;
@@ -1499,6 +1567,9 @@ void RhiGpuParticlePass::RenderFluidPass(nvrhi::ICommandList *pCommandList, Fram
     resolveState.addBindingSet(slot.fluidResolveSet);
     resolveState.addBindingSet(slot.drawUniformSet);
     resolveState.addBindingSet(inputs.pLightSet);
+    resolveState.addBindingSet(slot.drawTlasSet);
+    resolveState.addBindingSet(slot.fluidVertexDataSet);
+    resolveState.addBindingSet(textureTable->GetTable());
     pCommandList->setGraphicsState(resolveState);
     pCommandList->draw(nvrhi::DrawArguments().setVertexCount(3));
 }
@@ -1583,6 +1654,8 @@ void RhiGpuParticlePass::ReleaseScreenTargets()
         slot.fluidPongHfRef = nullptr;
         slot.fluidGiDiffuseRef = nullptr;
         slot.fluidSsdoRef = nullptr;
+        slot.fluidSkyCubemapRef = nullptr;
+        slot.fluidSkySamplerRef = nullptr;
         slot.pingLfShRef = nullptr;
         slot.pingLfCocgRef = nullptr;
         slot.pongHfRef = nullptr;
@@ -1607,6 +1680,7 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.drawGiSet = nullptr;
     slot.fluidFramebuffer = nullptr;
     slot.fluidResolveSet = nullptr;
+    slot.fluidVertexDataSet = nullptr;
     slot.fluidFieldTex = nullptr;
     slot.fluidGeomTex = nullptr;
     slot.spawnParamsBuffer = nullptr;
@@ -1617,6 +1691,7 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.simUniformRef = nullptr;
     slot.simTlasRef = nullptr;
     std::fill(std::begin(slot.vertexDataRefs), std::end(slot.vertexDataRefs), nullptr);
+    std::fill(std::begin(slot.fluidVertexDataRefs), std::end(slot.fluidVertexDataRefs), nullptr);
     slot.drawUniformRef = nullptr;
     slot.drawTlasRef = nullptr;
     slot.drawTonemappingRef = nullptr;
@@ -1634,6 +1709,8 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.fluidPongHfRef = nullptr;
     slot.fluidGiDiffuseRef = nullptr;
     slot.fluidSsdoRef = nullptr;
+    slot.fluidSkyCubemapRef = nullptr;
+    slot.fluidSkySamplerRef = nullptr;
     slot.fluidWidth = 0u;
     slot.fluidHeight = 0u;
 }
@@ -1663,6 +1740,7 @@ void RhiGpuParticlePass::ReleaseTargets()
     vectorFieldSampler = nullptr;
     dummyZeroTexture = nullptr;
     dummyZeroUintTexture = nullptr;
+    dummyZeroCubeTexture = nullptr;
     dummySampler = nullptr;
     dummyTonemappingBuffer = nullptr;
     spawnShader = nullptr;
@@ -1685,6 +1763,7 @@ void RhiGpuParticlePass::ReleaseTargets()
     drawTonemappingLayout = nullptr;
     drawGiLayout = nullptr;
     fluidResolveLayout = nullptr;
+    fluidVertexDataLayout = nullptr;
     created = false;
 }
 
