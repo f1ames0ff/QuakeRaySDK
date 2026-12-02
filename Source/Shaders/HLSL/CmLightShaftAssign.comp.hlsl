@@ -55,9 +55,9 @@ float3 lightShaftFrustumNormal(float3 a, float3 b, float3 centerDir)
 float3 lightShaftVolumePoint(float2 cellUv, float zNorm)
 {
     const float3 direction = lightShaftVolumeRayDir(cellUv);
-    const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
-    const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
-    const float distance = nearPlane + (farPlane - nearPlane) * zNorm * zNorm;
+    const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
+    const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
+    const float distance = shaftFroxelSliceToDistance(zNorm, nearPlane, farPlane);
     return globalUniform.cameraPosition.xyz + direction * distance;
 }
 
@@ -225,10 +225,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     sunVisibility[clusterIndex] = sun;
 
     const float3 camPos = globalUniform.cameraPosition.xyz;
-    const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
-    const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
-    const float radialMin = nearPlane + (farPlane - nearPlane) * t0 * t0;
-    const float radialMax = nearPlane + (farPlane - nearPlane) * t1 * t1;
+    const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
+    const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
+    const float radialMin = shaftFroxelSliceToDistance(t0, nearPlane, farPlane);
+    const float radialMax = shaftFroxelSliceToDistance(t1, nearPlane, farPlane);
     const float3 dir00 = lightShaftVolumeRayDir(uv0);
     const float3 dir10 = lightShaftVolumeRayDir(float2(uv1.x, uv0.y));
     const float3 dir11 = lightShaftVolumeRayDir(uv1);

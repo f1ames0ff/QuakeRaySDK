@@ -216,6 +216,7 @@ public:
     nvrhi::IBindingLayout *GetCloudShadowLayout() const { return cloudShadowBinding.GetLayout(); }
     nvrhi::IBindingSet *GetCloudShadowSet() const { return cloudShadowBinding.GetSet(); }
     void BarrierRadianceCache(nvrhi::ICommandList *pCommandList) const;
+    void BarrierTransparencyFroxels(nvrhi::ICommandList *pCommandList) const;
 
     // The module's set-6 layout and one slot's light set, handed over read-only to the
     // indirect-lighting sibling (RhiRtIndirectPass, A4.3): that pass declares the same layout handle
@@ -264,11 +265,6 @@ public:
                              nvrhi::rt::IAccelStruct *pTopLevel,
                              nvrhi::IBuffer *pUniformBuffer,
                              const RhiRtPrimaryPass::VertexData &vertexData);
-
-    void DispatchTransparencyFroxels(nvrhi::ICommandList *pCommandList,
-                                     uint32_t frameIndex,
-                                     nvrhi::rt::IAccelStruct *pTopLevel,
-                                     nvrhi::IBuffer *pUniformBuffer);
 
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtPrimaryPass::Render of the same slot. 'frameId' is the engine counter
@@ -428,7 +424,6 @@ private:
     void CreateVolumeTracePipeline();
     void ClearLocalLightVolumeProbes(nvrhi::ICommandList *pCommandList);
     void ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pCommandList);
-    void CreateFroxelFillPipeline();
     void UpdateLocalLightVolumes(uint32_t localCount, const float *localVolumeParams);
     void UpdateLightVolumeOrigin(const float cameraPosition[3]);
     uint32_t GetActiveLightVolumeProbeCount() const;
@@ -537,8 +532,6 @@ private:
     float    radianceCacheLodDistancePrev = 0.0f;
 
     nvrhi::BufferHandle transparencyFroxels;
-    nvrhi::ShaderHandle froxelFillShader;
-    nvrhi::ComputePipelineHandle froxelFillPipeline;
     uint32_t transparencyFroxelProbeCount = 96u * 54u * 48u;
     uint32_t allocatedFroxelProbes = 0;
     bool     transparencyFroxelsEnabled = false;

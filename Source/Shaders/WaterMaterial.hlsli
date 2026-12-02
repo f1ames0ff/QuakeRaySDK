@@ -24,6 +24,10 @@
 
 #define WATER_PACKED_VALID_BIT 0x80000000u
 
+#if defined(Q2_REFL_REFR_SHADER)
+#include "LightVolumeGpu.hlsli"
+#endif
+
 struct ShWaterParams
 {
     bool   valid;
@@ -483,7 +487,17 @@ float3 shadeWaterSurfaceLighting(
         }
     }
 
-    const float3 ambient = getSkyAmbientMultiplied(orientedGeomN, SKY_DIFFUSE_BOUNCE_LOD);
+    float3 ambient = (surf.cluster == 0u || q2ClusterSeesSky(surf.cluster))
+        ? getSkyAmbientMultiplied(orientedGeomN, SKY_DIFFUSE_BOUNCE_LOD)
+        : (float3)0.0;
+    if (globalUniform.lightVolumeParams.x > 0.5)
+    {
+        float lvSh[4][3];
+        if (q2SampleLightVolumeShChebyshev(surf.position, lvSh))
+        {
+            ambient = max(q2EvalLightVolumeShIrradiance(lvSh, orientedGeomN) * (1.0 / M_PI), (float3)0.0);
+        }
+    }
     return max(surfAlbedo * (direct + ambient), (float3)0.0);
 }
 

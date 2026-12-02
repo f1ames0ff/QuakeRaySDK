@@ -275,7 +275,11 @@ struct LightSetup
     nvrhi::BufferHandle lightGridOffsets;
     nvrhi::BufferHandle lightGridIds;
     nvrhi::BufferHandle lightGridCounts;
+    nvrhi::BufferHandle lightVolumeProbes;
     nvrhi::BufferHandle transparencyFroxels;
+    nvrhi::BufferHandle lightVolumeLocal;
+    nvrhi::TextureHandle lightVolumeOctaColor;
+    nvrhi::TextureHandle lightVolumeOctaVis;
 };
 
 nvrhi::BufferHandle CreateGpuBuf(nvrhi::IDevice *dev, uint64_t bytes, uint32_t stride, bool uav, const char *name)
@@ -311,7 +315,11 @@ LightSetup CreateLightSetup(nvrhi::IDevice *dev, const float sunDir[3], const fl
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL));
+    ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR));
+    ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS));
     ls.layout = dev->createBindingLayout(ld);
 
     ls.lightSources = CreateGpuBuf(dev, sizeof(qray::ShLightEncoded) * 4u, sizeof(qray::ShLightEncoded), false, "lights");
@@ -325,7 +333,25 @@ LightSetup CreateLightSetup(nvrhi::IDevice *dev, const float sunDir[3], const fl
     ls.lightGridOffsets = CreateGpuBuf(dev, sizeof(uint32_t) * 64u, sizeof(uint32_t), false, "lgOff");
     ls.lightGridIds = CreateGpuBuf(dev, sizeof(uint32_t) * 64u, sizeof(uint32_t), false, "lgIds");
     ls.lightGridCounts = CreateGpuBuf(dev, sizeof(uint32_t) * 64u, sizeof(uint32_t), false, "lgCnt");
-    ls.transparencyFroxels = CreateGpuBuf(dev, sizeof(float) * 12u * 16u, sizeof(float) * 12u, true, "tFrox");
+    ls.lightVolumeProbes = CreateGpuBuf(dev, uint64_t(24576u) * 64u, 64u, true, "lvProbes");
+    ls.transparencyFroxels = CreateGpuBuf(dev, uint64_t(16u * 12u * 8u) * 48u, 48u, true, "tFrox");
+    ls.lightVolumeLocal = CreateGpuBuf(dev, 16u, 16u, false, "lvLocal");
+
+    nvrhi::TextureDesc octaColDesc;
+    octaColDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    octaColDesc.width = 10u;
+    octaColDesc.height = 10u;
+    octaColDesc.format = nvrhi::Format::R32_UINT;
+    octaColDesc.isUAV = true;
+    octaColDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    octaColDesc.keepInitialState = true;
+    ls.lightVolumeOctaColor = dev->createTexture(octaColDesc);
+    Require(ls.lightVolumeOctaColor != nullptr, "create octa color tex");
+
+    nvrhi::TextureDesc octaVisDesc = octaColDesc;
+    octaVisDesc.format = nvrhi::Format::RG16_FLOAT;
+    ls.lightVolumeOctaVis = dev->createTexture(octaVisDesc);
+    Require(ls.lightVolumeOctaVis != nullptr, "create octa vis tex");
 
     nvrhi::BindingSetDesc sd;
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES, ls.lightSources));
@@ -339,11 +365,21 @@ LightSetup CreateLightSetup(nvrhi::IDevice *dev, const float sunDir[3], const fl
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS, ls.lightGridOffsets));
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS, ls.lightGridIds));
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS, ls.lightGridCounts));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES, ls.lightVolumeProbes));
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS, ls.transparencyFroxels));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL, ls.lightVolumeLocal));
+    sd.addItem(nvrhi::BindingSetItem::Texture_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, ls.lightVolumeOctaColor));
+    sd.addItem(nvrhi::BindingSetItem::Texture_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS, ls.lightVolumeOctaVis));
     ls.set = dev->createBindingSet(sd, ls.layout);
 
     auto cmd = dev->createCommandList();
     cmd->open();
+    cmd->clearBufferUInt(ls.lightVolumeProbes, 0u);
+    cmd->clearBufferUInt(ls.transparencyFroxels, 0u);
+    cmd->clearBufferUInt(ls.lightGridOffsets, 0u);
+    cmd->clearBufferUInt(ls.lightGridCounts, 0u);
+    cmd->clearTextureUInt(ls.lightVolumeOctaColor, nvrhi::AllSubresources, 0u);
+    cmd->clearTextureFloat(ls.lightVolumeOctaVis, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
     qray::ShLightEncoded sun{};
     sun.lightType = LIGHT_TYPE_DIRECTIONAL;
     sun.color[0] = sunColor[0];
@@ -1291,6 +1327,120 @@ void TestBrightSunPreservesTranslucencyAndGradient(const SmokeTestEnv &baseEnv)
                 ", shadow=" + std::to_string(shadowSourceMean) + ")");
 }
 
+uint32_t HashMix32(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+uint32_t PackLvCellTag(uint32_t volumeId, int32_t cx, int32_t cy, int32_t cz)
+{
+    uint32_t h = HashMix32(volumeId + 1u);
+    h = HashMix32(h ^ static_cast<uint32_t>(cx));
+    h = HashMix32(h ^ static_cast<uint32_t>(cy));
+    h = HashMix32(h ^ static_cast<uint32_t>(cz));
+    return (h & 0x1FFFFFFFu) | 0x40000000u;
+}
+
+void TestDryUnifiedFroxels(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    qray::RhiLightShaftVolumePass dryPass;
+    Require(dryPass.Create(baseEnv.dev, baseEnv.fc, baseEnv.tt, baseEnv.ls->layout.Get(), pShaderDir, nullptr),
+            "create dry froxel pass");
+    Require(!dryPass.HasAllocatedTargets(), "fresh pass must not preallocate 3D medium targets");
+
+    struct alignas(16) CpuLvProbe
+    {
+        float sh[4][3];
+        float meta[4];
+    };
+    std::vector<CpuLvProbe> probes(4096u);
+    for (int32_t z = -8; z < 8; z++)
+    {
+        for (int32_t y = -8; y < 8; y++)
+        {
+            for (int32_t x = -8; x < 8; x++)
+            {
+                const uint32_t sx = static_cast<uint32_t>(x) & 15u;
+                const uint32_t sy = static_cast<uint32_t>(y) & 15u;
+                const uint32_t sz = static_cast<uint32_t>(z) & 15u;
+                const uint32_t idx = (sz * 16u + sy) * 16u + sx;
+                probes[idx].sh[0][0] = 2.4f;
+                probes[idx].sh[0][1] = 1.6f;
+                probes[idx].sh[0][2] = 1.0f;
+                probes[idx].meta[0] = 1.0f;
+                probes[idx].meta[1] = 8.0f;
+                probes[idx].meta[2] = 64.0f;
+                probes[idx].meta[3] = std::bit_cast<float>(PackLvCellTag(0u, x, y, z));
+            }
+        }
+    }
+
+    const float worldUp[3] = { 0.0f, 1.0f, 0.0f };
+    qray::ShGlobalUniform uDry = BuildTestUniform(baseEnv.width, baseEnv.height, worldUp, 1.0f);
+    uDry.volumeCameraNear = 0.05f;
+    uDry.volumeCameraFar = 64.0f;
+    float volProj[16] = {};
+    qray::Matrix::MakeProjectionMatrix(volProj, float(baseEnv.width) / float(baseEnv.height), 1.0f, 0.05f, 64.0f);
+    qray::Matrix::Multiply(uDry.volumeViewProj, uDry.view, volProj);
+    qray::Matrix::Inverse(uDry.volumeViewProjInv, uDry.volumeViewProj);
+    uDry.lightVolumeParams[0] = 1.0f;
+    uDry.transparencyFroxelParams[0] = 1u;
+    uDry.transparencyFroxelParams[1] = 16u;
+    uDry.transparencyFroxelParams[2] = 12u;
+    uDry.transparencyFroxelParams[3] = 8u;
+    uDry.transparencyFroxelBlendParams[0] = 1.0f;
+
+    const auto uDryBuf = UploadTestUniformCopy(baseEnv.dev, uDry);
+    baseEnv.fc->BeginSlot(0u);
+    auto *cmd = baseEnv.fc->GetCommandList(0u);
+    cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(), probes.size() * sizeof(CpuLvProbe), 0);
+    cmd->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
+    baseEnv.tt->TrackPendingTextures(cmd);
+
+    const qray::RhiLightShaftVolumePass::Params dryParams{};
+    const uint32_t froxelDims[3] = { 16u, 12u, 8u };
+    Require(dryPass.Render(cmd, 0u, uDryBuf.Get(), baseEnv.tlas, baseEnv.ls->set.Get(),
+                           dryParams, {}, false, froxelDims),
+            "dry unified froxel dispatch");
+    baseEnv.fc->EndSlot(0u);
+    baseEnv.fc->WaitForIdle();
+
+    Require(!dryPass.HasAllocatedTargets(), "dry unified froxels must leave 3D medium targets unallocated");
+
+    constexpr uint32_t kProbeCount = 16u * 12u * 8u;
+    nvrhi::BufferDesc stageDesc;
+    stageDesc.byteSize = uint64_t(kProbeCount) * 48u;
+    stageDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
+    auto stageBuf = baseEnv.dev->createBuffer(stageDesc);
+    auto copyCmd = baseEnv.dev->createCommandList();
+    copyCmd->open();
+    copyCmd->copyBuffer(stageBuf, 0, baseEnv.ls->transparencyFroxels, 0, stageDesc.byteSize);
+    copyCmd->close();
+    baseEnv.dev->executeCommandList(copyCmd);
+    baseEnv.dev->waitForIdle();
+
+    const auto *froxData = static_cast<const float *>(
+        baseEnv.dev->mapBuffer(stageBuf, nvrhi::CpuAccessMode::Read));
+    Require(froxData != nullptr, "map dry froxel readback");
+    uint32_t litProbes = 0u;
+    for (uint32_t i = 0u; i < kProbeCount; i++)
+    {
+        const float l0R = froxData[size_t(i) * 12u + 0u];
+        Require(std::isfinite(l0R), "dry froxel SH must remain finite");
+        if (l0R > 1.5f)
+        {
+            litProbes++;
+        }
+    }
+    baseEnv.dev->unmapBuffer(stageBuf);
+    Require(litProbes >= kProbeCount / 2u, "dry unified froxels must populate valid Chebyshev SH irradiance");
+}
+
 int RunAllSmokeGpuTests(const char *pShaderPath)
 {
     Require(pShaderPath != nullptr && pShaderPath[0] != '\0',
@@ -1364,6 +1514,7 @@ int RunAllSmokeGpuTests(const char *pShaderPath)
     TestObliqueCrossingTrailsNoTileCutout(env);
     TestBrightSunPreservesTranslucencyAndGradient(env);
     TestFroxelInjectionAndBenchmark(env);
+    TestDryUnifiedFroxels(env, shaderDir.c_str());
 
     dev->waitForIdle();
     Require(vk.errors == 0u, "Vulkan validation errors observed");

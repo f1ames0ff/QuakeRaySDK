@@ -491,9 +491,11 @@ bool RhiLightShaftVolumePass::CreateVolumeTargets()
     return true;
 }
 
-bool RhiLightShaftVolumePass::PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer)
+bool RhiLightShaftVolumePass::PrepareUniformBinding(nvrhi::BindingSetHandle &setHandle,
+                                                    nvrhi::IBuffer *&cachedBuffer,
+                                                    nvrhi::IBuffer *pUniformBuffer)
 {
-    if (target.uniformSet != nullptr && target.uniformBuffer == pUniformBuffer)
+    if (setHandle != nullptr && cachedBuffer == pUniformBuffer)
     {
         return true;
     }
@@ -503,52 +505,64 @@ bool RhiLightShaftVolumePass::PrepareUniformSet(Target &target, nvrhi::IBuffer *
         return false;
     }
 
-    if (target.uniformSet != nullptr)
+    if (setHandle != nullptr)
     {
-        frameContext->Retire(target.uniformSet);
+        frameContext->Retire(setHandle);
     }
-    target.uniformSet = nullptr;
+    setHandle = nullptr;
 
     nvrhi::BindingSetDesc setDesc;
     setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, pUniformBuffer));
-    target.uniformSet = device->createBindingSet(setDesc, uniformLayout);
-    if (target.uniformSet == nullptr)
+    setHandle = device->createBindingSet(setDesc, uniformLayout);
+    if (setHandle == nullptr)
     {
         return false;
     }
 
-    target.uniformBuffer = pUniformBuffer;
+    cachedBuffer = pUniformBuffer;
     return true;
 }
 
-bool RhiLightShaftVolumePass::PrepareTlasSet(Target &target, nvrhi::rt::IAccelStruct *pTopLevel)
+bool RhiLightShaftVolumePass::PrepareTlasBinding(nvrhi::BindingSetHandle &setHandle,
+                                                 nvrhi::rt::IAccelStruct *&cachedTopLevel,
+                                                 nvrhi::rt::IAccelStruct *pTopLevel)
 {
     if (pTopLevel == nullptr)
     {
         return false;
     }
 
-    if (target.tlasSet != nullptr && target.topLevel == pTopLevel)
+    if (setHandle != nullptr && cachedTopLevel == pTopLevel)
     {
         return true;
     }
 
-    if (target.tlasSet != nullptr)
+    if (setHandle != nullptr)
     {
-        frameContext->Retire(target.tlasSet);
+        frameContext->Retire(setHandle);
     }
-    target.tlasSet = nullptr;
+    setHandle = nullptr;
 
     nvrhi::BindingSetDesc setDesc;
     setDesc.addItem(nvrhi::BindingSetItem::RayTracingAccelStruct(0, pTopLevel));
-    target.tlasSet = device->createBindingSet(setDesc, tlasLayout);
-    if (target.tlasSet == nullptr)
+    setHandle = device->createBindingSet(setDesc, tlasLayout);
+    if (setHandle == nullptr)
     {
         return false;
     }
 
-    target.topLevel = pTopLevel;
+    cachedTopLevel = pTopLevel;
     return true;
+}
+
+bool RhiLightShaftVolumePass::PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer)
+{
+    return PrepareUniformBinding(target.uniformSet, target.uniformBuffer, pUniformBuffer);
+}
+
+bool RhiLightShaftVolumePass::PrepareTlasSet(Target &target, nvrhi::rt::IAccelStruct *pTopLevel)
+{
+    return PrepareTlasBinding(target.tlasSet, target.topLevel, pTopLevel);
 }
 
 bool RhiLightShaftVolumePass::EnsureVolumeSize(const Params &params)
@@ -882,17 +896,210 @@ void RhiLightShaftVolumePass::DispatchDepthBounds(nvrhi::ICommandList *pCommandL
     pCommandList->commitBarriers();
 }
 
+bool RhiLightShaftVolumePass::EnsureDryResources(nvrhi::ICommandList *pCommandList)
+{
+    EnsureDummySmokeResources(pCommandList);
+
+    if (!dryResources.initialized)
+    {
+        nvrhi::TextureDesc volDesc;
+        volDesc.dimension = nvrhi::TextureDimension::Texture3D;
+        volDesc.format = nvrhi::Format::RGBA16_FLOAT;
+        volDesc.width = 1;
+        volDesc.height = 1;
+        volDesc.depth = 1;
+        volDesc.mipLevels = 1;
+        volDesc.isUAV = true;
+        volDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        volDesc.keepInitialState = true;
+        dryResources.dummyVolumeTex3D = rhi::createTexture(
+            device, volDesc, "RhiLightShaftVolumePass dry dummy volume UAV");
+
+        nvrhi::TextureDesc histDesc = volDesc;
+        histDesc.isUAV = false;
+        histDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+        dryResources.dummyHistoryTex3D = rhi::createTexture(
+            device, histDesc, "RhiLightShaftVolumePass dry dummy history");
+
+        nvrhi::TextureDesc dbDesc;
+        dbDesc.dimension = nvrhi::TextureDimension::Texture2D;
+        dbDesc.format = nvrhi::Format::R32_FLOAT;
+        dbDesc.width = 1;
+        dbDesc.height = 1;
+        dbDesc.mipLevels = 1;
+        dbDesc.isUAV = false;
+        dbDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+        dbDesc.keepInitialState = true;
+        dryResources.dummyDepthBoundsTex2D = rhi::createTexture(
+            device, dbDesc, "RhiLightShaftVolumePass dry dummy depthBounds");
+
+        auto createDummySrvBuf = [&](const char *pName)
+        {
+            nvrhi::BufferDesc desc;
+            desc.byteSize = 16u;
+            desc.structStride = 4u;
+            desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+            desc.keepInitialState = true;
+            desc.debugName = pName;
+            return rhi::createBuffer(device, desc, desc.debugName);
+        };
+
+        dryResources.dummyLightListBuffer = createDummySrvBuf("RhiLightShaftVolumePass dry dummy light list");
+        dryResources.dummySunVisibilityBuffer = createDummySrvBuf("RhiLightShaftVolumePass dry dummy sun vis");
+        dryResources.dummySmokeListBuffer = createDummySrvBuf("RhiLightShaftVolumePass dry dummy smoke list");
+        dryResources.dummyRayCounterBuffer = CreateUavStructuredBuffer(
+            device, 16u, sizeof(uint32_t), "RhiLightShaftVolumePass dry dummy ray counter");
+
+        if (dryResources.dummyVolumeTex3D == nullptr ||
+            dryResources.dummyHistoryTex3D == nullptr ||
+            dryResources.dummyDepthBoundsTex2D == nullptr ||
+            dryResources.dummyLightListBuffer == nullptr ||
+            dryResources.dummySunVisibilityBuffer == nullptr ||
+            dryResources.dummySmokeListBuffer == nullptr ||
+            dryResources.dummyRayCounterBuffer == nullptr ||
+            dummySmokePuffBuffer == nullptr ||
+            dummySmokeLitBuffer == nullptr ||
+            dummySmokeNoise3D == nullptr ||
+            dummySmokeSampler == nullptr)
+        {
+            return false;
+        }
+
+        dryResources.dummyVolumeUavSet = CreateSingleTextureUavSet(
+            device, volumeLayout, dryResources.dummyVolumeTex3D);
+
+        nvrhi::BindingSetDesc smokeVolDesc;
+        smokeVolDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, dummySmokePuffBuffer));
+        smokeVolDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, dummySmokeLitBuffer));
+        smokeVolDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, dryResources.dummySmokeListBuffer));
+        smokeVolDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, dummySmokeNoise3D));
+        smokeVolDesc.addItem(nvrhi::BindingSetItem::Sampler(4, dummySmokeSampler));
+        dryResources.dummySmokeVolumeSet = device->createBindingSet(smokeVolDesc, smokeVolumeLayout);
+
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+        {
+            nvrhi::BufferDesc cbDesc;
+            cbDesc.isConstantBuffer = true;
+            cbDesc.byteSize = sizeof(Params);
+            cbDesc.initialState = nvrhi::ResourceStates::ConstantBuffer;
+            cbDesc.keepInitialState = true;
+            cbDesc.debugName = "RhiLightShaftVolumePass dry params " + std::to_string(i);
+            dryResources.paramsBuffer[i] = rhi::createBuffer(device, cbDesc, cbDesc.debugName);
+            if (dryResources.paramsBuffer[i] == nullptr)
+            {
+                return false;
+            }
+
+            nvrhi::BindingSetDesc paramsDesc;
+            paramsDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, dryResources.paramsBuffer[i]));
+            paramsDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, dryResources.dummyHistoryTex3D));
+            paramsDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, dryResources.dummyLightListBuffer));
+            paramsDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, dryResources.dummyRayCounterBuffer));
+            paramsDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(4, dryResources.dummySunVisibilityBuffer));
+            paramsDesc.addItem(nvrhi::BindingSetItem::Sampler(5, sampler));
+            paramsDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, dryResources.dummyDepthBoundsTex2D));
+            paramsDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(7, dryResources.dummyDepthBoundsTex2D));
+            dryResources.paramsSet[i] = device->createBindingSet(paramsDesc, paramsLayout);
+            if (dryResources.paramsSet[i] == nullptr)
+            {
+                return false;
+            }
+        }
+
+        if (dryResources.dummyVolumeUavSet == nullptr || dryResources.dummySmokeVolumeSet == nullptr)
+        {
+            return false;
+        }
+
+        dryResources.initialized = true;
+    }
+
+    if (!dryResources.cleared && pCommandList != nullptr)
+    {
+        const uint32_t zeroWords[4] = {};
+        const uint16_t zeroHalf[4] = {};
+        const float zeroFloat = 0.0f;
+        rhi::writeBuffer(pCommandList, dryResources.dummyLightListBuffer, zeroWords, sizeof(zeroWords));
+        rhi::writeBuffer(pCommandList, dryResources.dummySunVisibilityBuffer, zeroWords, sizeof(zeroWords));
+        rhi::writeBuffer(pCommandList, dryResources.dummySmokeListBuffer, zeroWords, sizeof(zeroWords));
+        pCommandList->clearBufferUInt(dryResources.dummyRayCounterBuffer, 0u);
+        pCommandList->clearTextureFloat(dryResources.dummyVolumeTex3D, nvrhi::AllSubresources,
+                                        nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+        pCommandList->writeTexture(dryResources.dummyHistoryTex3D, 0, 0, zeroHalf, sizeof(zeroHalf), sizeof(zeroHalf));
+        pCommandList->writeTexture(dryResources.dummyDepthBoundsTex2D, 0, 0, &zeroFloat, sizeof(zeroFloat), sizeof(zeroFloat));
+        dryResources.cleared = true;
+    }
+
+    return true;
+}
+
+bool RhiLightShaftVolumePass::RenderDryFroxelsOnly(nvrhi::ICommandList *pCommandList,
+                                                   uint32_t frameIndex,
+                                                   nvrhi::IBuffer *pUniformBuffer,
+                                                   nvrhi::rt::IAccelStruct *pTopLevel,
+                                                   nvrhi::IBindingSet *pLightSet,
+                                                   const uint32_t froxelDims[3])
+{
+    if (froxelDims == nullptr || froxelDims[0] == 0u || froxelDims[1] == 0u || froxelDims[2] == 0u ||
+        !EnsureDryResources(pCommandList) ||
+        !PrepareUniformBinding(dryResources.uniformSet[frameIndex],
+                               dryResources.uniformBuffer[frameIndex], pUniformBuffer) ||
+        !PrepareTlasBinding(dryResources.tlasSet[frameIndex],
+                            dryResources.topLevel[frameIndex], pTopLevel))
+    {
+        return false;
+    }
+
+    const Params dryParams{};
+    rhi::writeBuffer(pCommandList, dryResources.paramsBuffer[frameIndex], &dryParams, sizeof(dryParams));
+
+    pCommandList->setTextureState(dryResources.dummyVolumeTex3D, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    textureTable->TrackPendingTextures(pCommandList);
+
+    nvrhi::ComputeState state;
+    state.setPipeline(volumePipeline);
+    state.addBindingSet(dryResources.tlasSet[frameIndex]);
+    state.addBindingSet(dryResources.paramsSet[frameIndex]);
+    state.addBindingSet(dryResources.uniformSet[frameIndex]);
+    state.addBindingSet(dryResources.dummyVolumeUavSet);
+    state.addBindingSet(textureTable->GetTable());
+    state.addBindingSet(pLightSet);
+    state.addBindingSet(cloudShadowBinding.GetSet());
+    state.addBindingSet(dryResources.dummySmokeVolumeSet);
+    pCommandList->setComputeState(state);
+
+    const uint32_t groupsX = (froxelDims[0] + GROUP_SIZE_X - 1) / GROUP_SIZE_X;
+    const uint32_t groupsY = (froxelDims[1] + GROUP_SIZE_Y - 1) / GROUP_SIZE_Y;
+    const uint32_t groupsZ = (froxelDims[2] + GROUP_SIZE_Z - 1) / GROUP_SIZE_Z;
+    pCommandList->dispatch(groupsX, groupsY, groupsZ);
+    pCommandList->commitBarriers();
+    return true;
+}
+
 bool RhiLightShaftVolumePass::Render(nvrhi::ICommandList *pCommandList,
                                      uint32_t frameIndex,
                                      nvrhi::IBuffer *pUniformBuffer,
                                      nvrhi::rt::IAccelStruct *pTopLevel,
                                      nvrhi::IBindingSet *pLightSet,
                                      const Params &params,
-                                     const DepthBoundsInput &depthBounds)
+                                     const DepthBoundsInput &depthBounds,
+                                     bool mediumActive,
+                                     const uint32_t froxelDims[3])
 {
     if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
-        !EnsureVolumeSize(params) || pLightSet == nullptr ||
-        textureTable == nullptr || textureTable->GetTable() == nullptr)
+        pLightSet == nullptr || textureTable == nullptr || textureTable->GetTable() == nullptr)
+    {
+        return false;
+    }
+
+    if (!mediumActive)
+    {
+        return RenderDryFroxelsOnly(
+            pCommandList, frameIndex, pUniformBuffer, pTopLevel, pLightSet, froxelDims);
+    }
+
+    if (!EnsureVolumeSize(params))
     {
         return false;
     }
@@ -920,7 +1127,10 @@ bool RhiLightShaftVolumePass::Render(nvrhi::ICommandList *pCommandList,
         DispatchDepthBounds(pCommandList, target);
     }
 
-    if (effectiveParams.lightListClusterCount > 0)
+    if (effectiveParams.lightListClusterCount > 0 &&
+        (effectiveParams.lightShaftCount > 0 ||
+         effectiveParams.sunEnabled != 0 ||
+         effectiveParams.smokePuffCount > 0))
     {
         nvrhi::ComputeState assignState;
         assignState.setPipeline(assignPipeline);
@@ -936,6 +1146,7 @@ bool RhiLightShaftVolumePass::Render(nvrhi::ICommandList *pCommandList,
 
     pCommandList->setTextureState(target.texture, nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::UnorderedAccess);
+    textureTable->TrackPendingTextures(pCommandList);
 
     nvrhi::ComputeState state;
     state.setPipeline(volumePipeline);
@@ -949,9 +1160,12 @@ bool RhiLightShaftVolumePass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(target.smokeVolumeSet);
     pCommandList->setComputeState(state);
 
-    const uint32_t groupsX = (volumeSizeX + GROUP_SIZE_X - 1) / GROUP_SIZE_X;
-    const uint32_t groupsY = (volumeSizeY + GROUP_SIZE_Y - 1) / GROUP_SIZE_Y;
-    const uint32_t groupsZ = (volumeSizeZ + GROUP_SIZE_Z - 1) / GROUP_SIZE_Z;
+    const uint32_t dispatchX = std::max(volumeSizeX, (froxelDims != nullptr) ? froxelDims[0] : 0u);
+    const uint32_t dispatchY = std::max(volumeSizeY, (froxelDims != nullptr) ? froxelDims[1] : 0u);
+    const uint32_t dispatchZ = std::max(volumeSizeZ, (froxelDims != nullptr) ? froxelDims[2] : 0u);
+    const uint32_t groupsX = (dispatchX + GROUP_SIZE_X - 1) / GROUP_SIZE_X;
+    const uint32_t groupsY = (dispatchY + GROUP_SIZE_Y - 1) / GROUP_SIZE_Y;
+    const uint32_t groupsZ = (dispatchZ + GROUP_SIZE_Z - 1) / GROUP_SIZE_Z;
     pCommandList->dispatch(groupsX, groupsY, groupsZ);
 
     pCommandList->commitBarriers();

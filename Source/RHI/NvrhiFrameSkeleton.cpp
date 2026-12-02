@@ -477,12 +477,13 @@ void EnsureDirectLightSetForVolume(RhiRtDirectPass *rtDirectPass,
                                    nvrhi::ICommandList *pCommandList,
                                    uint32_t frameIndex,
                                    const ShGlobalUniform *pUniform,
+                                   nvrhi::IBuffer *pUniformBuffer,
                                    bool needed)
 {
     if (needed && rtDirectPass != nullptr && pUniform != nullptr)
     {
         rtDirectPass->EnsureLightSet(pCommandList, frameIndex, pUniform->frameId,
-                                     pUniform->q2LightStatsMode);
+                                     pUniform->q2LightStatsMode, pUniformBuffer);
     }
 }
 
@@ -1449,17 +1450,6 @@ void NvrhiFrameSkeleton::RecordIdTech8VolumeAndFroxels(nvrhi::ICommandList *pCom
     {
         EndInternalGpuPass(pCommandList, frameIndex, INTERNAL_GPU_PASS_LIGHT_VOLUME);
     }
-
-    if (recordTimers)
-    {
-        BeginInternalGpuPass(pCommandList, frameIndex, INTERNAL_GPU_PASS_FROXELS);
-    }
-    rtDirectPass->DispatchTransparencyFroxels(
-        pCommandList, frameIndex, pTopLevel, worldUniformBuffer.Get());
-    if (recordTimers)
-    {
-        EndInternalGpuPass(pCommandList, frameIndex, INTERNAL_GPU_PASS_FROXELS);
-    }
 }
 
 void NvrhiFrameSkeleton::RecordIdTech8LightingPrepass(nvrhi::ICommandList *pCommandList,
@@ -1484,7 +1474,7 @@ uint64_t NvrhiFrameSkeleton::StartAsyncIdTech8PrepassIfEnabled(nvrhi::ICommandLi
         pUniform != nullptr && pUniform->finalGatherParams[3] != 0u &&
         frameContext != nullptr && frameContext->HasAsyncCompute() &&
         rtDirectPass != nullptr &&
-        (pUniform->lightVolumeParams[0] != 0.0f || pUniform->transparencyFroxelParams[0] != 0u);
+        pUniform->lightVolumeParams[0] != 0.0f;
     if (!useAsyncCompute || !PrepareIdTech8LightSet(pCommandList, frameIndex, pUniform))
     {
         return 0;
@@ -2309,6 +2299,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         // follow after the reflect/refract block (the `godRaysActive` half of the legacy frame);
         // with the raygen gate off it already filtered, so the second call is not due then.
         bool godRaysReflectionsPending = false;
+        bool froxelsDispatched = false;
         RhiRtGodRaysPass::Params godRaysParams = {};
         RhiShadowMapPass::GeometryBuffers shadowGeometry;
         shadowGeometry.staticVertices = vertexData.staticVertices;
@@ -2316,7 +2307,11 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         shadowGeometry.dynamicVertices = vertexData.dynamicVertices;
         shadowGeometry.dynamicIndices = vertexData.dynamicIndices;
         godRaysReflectionsPending = RecordGodRaysAndLightShafts(
-            commandList, frameIndex, sky, uniform, shadowGeometry, godRaysParams);
+            commandList, frameIndex, sky, uniform, shadowGeometry, godRaysParams, froxelsDispatched);
+        if (!froxelsDispatched && uniform != nullptr && uniform->transparencyFroxelParams[0] != 0u)
+        {
+            RecordDryTransparencyFroxels(commandList, frameIndex, uniform);
+        }
 
         // The Q2 reflect/refract pass (A5.3), on the same list after the primary and the god-rays
         // input trace and before the reproject - the legacy order (VulkanDevice.cpp:901 -> :909-1028
@@ -3850,8 +3845,10 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
                                                             const ShGlobalUniform *pUniform,
                                                             bool froxelSunActive,
                                                             bool lightShaftsActive,
-                                                            RhiRtGodRaysPass::Params &godRaysParams)
+                                                            RhiRtGodRaysPass::Params &godRaysParams,
+                                                            bool &outFroxelsDispatched)
 {
+    outFroxelsDispatched = false;
     const SkyFrameInputs::GodRays &godRays = sky.godRays;
     const bool smokeActive = godRaysParams.smokePuffCount > 0u;
     if ((!lightShaftsActive && !smokeActive) ||
@@ -3878,10 +3875,28 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
     const RhiLightShaftVolumePass::DepthBoundsInput depthBounds{
         sky.framebuffers, sky.width, sky.height,
     };
-    if (lightShaftVolumePass->Render(
-            pCommandList, frameIndex, worldUniformBuffer.Get(),
-            accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
-            volumeLightSet.Get(), volumeParams, depthBounds))
+    const uint32_t *froxelDims =
+        (pUniform != nullptr && pUniform->transparencyFroxelParams[0] != 0u)
+            ? (pUniform->transparencyFroxelParams + 1)
+            : nullptr;
+    if (froxelDims != nullptr)
+    {
+        BeginInternalGpuPass(pCommandList, frameIndex, INTERNAL_GPU_PASS_FROXELS);
+    }
+    const bool rendered = lightShaftVolumePass->Render(
+        pCommandList, frameIndex, worldUniformBuffer.Get(),
+        accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
+        volumeLightSet.Get(), volumeParams, depthBounds, true, froxelDims);
+    if (froxelDims != nullptr)
+    {
+        EndInternalGpuPass(pCommandList, frameIndex, INTERNAL_GPU_PASS_FROXELS);
+        if (rendered && rtDirectPass != nullptr)
+        {
+            rtDirectPass->BarrierTransparencyFroxels(pCommandList);
+            outFroxelsDispatched = true;
+        }
+    }
+    if (rendered)
     {
         godRaysPass->SetLightShaftVolume(lightShaftVolumePass->GetTexture(frameIndex),
                                          lightShaftVolumePass->GetInjectionTexture(frameIndex),
@@ -3900,8 +3915,10 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
                                                       const SkyFrameInputs &sky,
                                                       const ShGlobalUniform *pUniform,
                                                       const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
-                                                      RhiRtGodRaysPass::Params &godRaysParams)
+                                                      RhiRtGodRaysPass::Params &godRaysParams,
+                                                      bool &outFroxelsDispatched)
 {
+    outFroxelsDispatched = false;
     uint32_t activeSmokeCount = 0u;
     if (UseVolumetricSmoke(sky))
     {
@@ -3917,7 +3934,9 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
 
     const GodRaysFrameModes modes = EvaluateGodRaysFrameModes(sky.godRays, pUniform, activeSmokeCount);
     const bool froxelVolumeNeeded = modes.lightShaftsActive || modes.froxelSmokeActive;
-    EnsureDirectLightSetForVolume(rtDirectPass, pCommandList, frameIndex, pUniform, froxelVolumeNeeded);
+    const bool froxelsRequested = pUniform != nullptr && pUniform->transparencyFroxelParams[0] != 0u;
+    EnsureDirectLightSetForVolume(rtDirectPass, pCommandList, frameIndex, pUniform,
+                                  worldUniformBuffer.Get(), froxelVolumeNeeded || froxelsRequested);
 
     BeginGpuPass(pCommandList, frameIndex, GPU_PASS_GODRAYS);
 
@@ -3946,7 +3965,8 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
         PopulateSmokeAccumParams(sky, effectiveModes.smokePuffCount, godRaysParams);
         PrepareLightShaftVolumeForGodRays(pCommandList, frameIndex, sky, pUniform,
                                           effectiveModes.froxelSunActive,
-                                          effectiveModes.lightShaftsActive, godRaysParams);
+                                          effectiveModes.lightShaftsActive, godRaysParams,
+                                          outFroxelsDispatched);
         reflectionsPending = godRaysPass->RenderInput(
             pCommandList, frameIndex, sky.framebuffers, sky.width, sky.height,
             worldUniformBuffer.Get(), godRaysParams, effectiveModes.traceReflections);
@@ -3954,6 +3974,40 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
 
     EndGpuPass(pCommandList, frameIndex, GPU_PASS_GODRAYS);
     return reflectionsPending;
+}
+
+void NvrhiFrameSkeleton::RecordDryTransparencyFroxels(nvrhi::ICommandList *pCommandList,
+                                                      uint32_t frameIndex,
+                                                      const ShGlobalUniform *pUniform)
+{
+    if (pCommandList == nullptr || pUniform == nullptr ||
+        pUniform->transparencyFroxelParams[0] == 0u ||
+        rtDirectPass == nullptr || lightShaftVolumePass == nullptr ||
+        !lightShaftVolumePass->IsCreated())
+    {
+        return;
+    }
+
+    EnsureDirectLightSetForVolume(rtDirectPass, pCommandList, frameIndex, pUniform,
+                                  worldUniformBuffer.Get(), true);
+    nvrhi::BindingSetHandle volumeLightSet = rtDirectPass->GetLightSet(frameIndex);
+    if (volumeLightSet == nullptr)
+    {
+        return;
+    }
+
+    const RhiLightShaftVolumePass::Params dryParams{};
+    BeginInternalGpuPass(pCommandList, frameIndex, INTERNAL_GPU_PASS_FROXELS);
+    const bool rendered = lightShaftVolumePass->Render(
+        pCommandList, frameIndex, worldUniformBuffer.Get(),
+        accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
+        volumeLightSet.Get(), dryParams, {},
+        false, pUniform->transparencyFroxelParams + 1);
+    EndInternalGpuPass(pCommandList, frameIndex, INTERNAL_GPU_PASS_FROXELS);
+    if (rendered)
+    {
+        rtDirectPass->BarrierTransparencyFroxels(pCommandList);
+    }
 }
 
 bool NvrhiFrameSkeleton::UseVolumetricSmoke(const SkyFrameInputs &sky) const

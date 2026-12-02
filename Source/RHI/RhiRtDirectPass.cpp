@@ -517,8 +517,6 @@ RhiRtDirectPass::~RhiRtDirectPass()
     radianceCacheParamsInitialized = false;
     transparencyFroxels = nullptr;
     allocatedFroxelProbes = 0;
-    froxelFillPipeline = nullptr;
-    froxelFillShader = nullptr;
     gridBuildPipeline = nullptr;
     gridBuildLayout = nullptr;
     shadowAnyHitShader = nullptr;
@@ -1343,7 +1341,6 @@ bool RhiRtDirectPass::CreatePassLayouts()
         return false;
     }
 
-    CreateFroxelFillPipeline();
     return CreateGridBuildPipeline() && CreateIdTech8PassBuffers();
 }
 
@@ -1753,29 +1750,6 @@ void RhiRtDirectPass::CreateVolumeComputePipelines()
     }
 }
 
-void RhiRtDirectPass::CreateFroxelFillPipeline()
-{
-    if (LoadShader("CmBuildTransparencyFroxels.comp.spv", nvrhi::ShaderType::Compute, froxelFillShader))
-    {
-        nvrhi::ComputePipelineDesc desc;
-        desc.CS = froxelFillShader;
-        desc.bindingLayouts.push_back(primaryPass->GetTlasLayout());    // 0
-        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 1
-        desc.bindingLayouts.push_back(primaryPass->GetUniformLayout()); // 2
-        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 3
-        desc.bindingLayouts.push_back(textureTable->GetLayout());       // 4
-        desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());    // 5
-        desc.bindingLayouts.push_back(lightLayout);                     // 6
-        froxelFillPipeline = rhi::createComputePipeline(
-            device, desc, "RhiRtDirectPass transparency froxels");
-    }
-
-    if (froxelFillPipeline == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: the transparency froxel fill pipeline is unavailable");
-    }
-}
-
 bool RhiRtDirectPass::EnsureTransparencyFroxelsCapacity(uint32_t desiredProbes)
 {
     if (!created || device == nullptr || desiredProbes == 0u || desiredProbes == allocatedFroxelProbes)
@@ -1808,52 +1782,6 @@ void RhiRtDirectPass::ConfigureTransparencyFroxels(bool enabled, uint32_t probeC
     transparencyFroxelsEnabled = enabled;
     transparencyFroxelProbeCount = std::clamp(probeCount, 1u, TransparencyFroxelVolume::kHighProbeCount);
     EnsureTransparencyFroxelsCapacity(enabled ? transparencyFroxelProbeCount : 1u);
-}
-
-void RhiRtDirectPass::DispatchTransparencyFroxels(nvrhi::ICommandList *pCommandList,
-                                                  uint32_t frameIndex,
-                                                  nvrhi::rt::IAccelStruct *pTopLevel,
-                                                  nvrhi::IBuffer *pUniformBuffer)
-{
-    if (!created || !transparencyFroxelsEnabled || froxelFillPipeline == nullptr ||
-        pCommandList == nullptr || pTopLevel == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
-    {
-        return;
-    }
-
-    Target &target = targets[frameIndex];
-    if (!PrepareTlasSet(target, pTopLevel) ||
-        (pUniformBuffer != nullptr && !PrepareUniformSet(target, pUniformBuffer)))
-    {
-        return;
-    }
-
-    if (target.lightSet == nullptr || target.uniformSet == nullptr || target.tlasSet == nullptr)
-    {
-        return;
-    }
-
-    textureTable->TrackPendingTextures(pCommandList);
-
-    nvrhi::ComputeState state;
-    state.pipeline = froxelFillPipeline;
-    state.addBindingSet(target.tlasSet);            // 0
-    state.addBindingSet(primaryPass->GetHoleSet());  // 1
-    state.addBindingSet(target.uniformSet);          // 2
-    state.addBindingSet(primaryPass->GetHoleSet());  // 3
-    state.addBindingSet(textureTable->GetTable());   // 4
-    state.addBindingSet(primaryPass->GetHoleSet());  // 5
-    state.addBindingSet(target.lightSet);            // 6
-    pCommandList->setComputeState(state);
-
-    const uint32_t groups = (transparencyFroxelProbeCount + 63u) / 64u;
-    pCommandList->dispatch(groups, 1, 1);
-
-    if (transparencyFroxels != nullptr)
-    {
-        pCommandList->setBufferState(transparencyFroxels, nvrhi::ResourceStates::UnorderedAccess);
-        pCommandList->commitBarriers();
-    }
 }
 
 bool RhiRtDirectPass::ConfigureRestir(uint32_t width, uint32_t height, bool enabled)
@@ -2594,6 +2522,17 @@ void RhiRtDirectPass::BarrierRadianceCache(nvrhi::ICommandList *pCommandList) co
     {
         pCommandList->commitBarriers();
     }
+}
+
+void RhiRtDirectPass::BarrierTransparencyFroxels(nvrhi::ICommandList *pCommandList) const
+{
+    if (pCommandList == nullptr || transparencyFroxels == nullptr)
+    {
+        return;
+    }
+
+    pCommandList->setBufferState(transparencyFroxels, nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->commitBarriers();
 }
 
 void RhiRtDirectPass::DispatchLightVolume(nvrhi::ICommandList *pCommandList,

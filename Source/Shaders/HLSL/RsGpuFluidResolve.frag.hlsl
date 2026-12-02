@@ -20,7 +20,9 @@
 
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Q2Asvgf.hlsli"
+#include "Q2LightGrid.hlsli"
 #include "LightVolumeGpu.hlsli"
+#include "TransparencyFroxels.hlsli"
 
 [[vk::binding(0, 0)]] Texture2D<float4> fluidFieldTex;
 [[vk::binding(1, 0)]] Texture2D<float4> fluidGeomTex;
@@ -106,15 +108,110 @@ bool projectWorldToScreen(float3 worldPos, int2 renderMax, out float2 outUv, out
     return true;
 }
 
+float3 fluidLightCenter(const ShLightEncoded e, out float outRadius)
+{
+    outRadius = 0.025;
+    if (e.lightType == LIGHT_TYPE_SPHERE || e.lightType == LIGHT_TYPE_SPOT)
+    {
+        outRadius = max(abs(e.data_0.w), 0.025);
+        return e.data_0.xyz;
+    }
+    if (e.lightType == LIGHT_TYPE_TRIANGLE)
+    {
+        const float3 center = (e.data_0.xyz + e.data_1.xyz + e.data_2.xyz) / 3.0;
+        outRadius = max(max(length(e.data_0.xyz - center), length(e.data_1.xyz - center)),
+                        max(length(e.data_2.xyz - center), 0.025));
+        return center;
+    }
+    if (e.lightType == LIGHT_TYPE_TEXTURED_AREA)
+    {
+        const int numVerts = clamp(int(e.data_2.w), 0, 8);
+        float2 uvs[8];
+        uvs[0] = e.data_3.xy; uvs[1] = e.data_3.zw;
+        uvs[2] = e.data_4.xy; uvs[3] = e.data_4.zw;
+        uvs[4] = e.data_5.xy; uvs[5] = e.data_5.zw;
+        uvs[6] = e.data_6.xy; uvs[7] = e.data_6.zw;
+        float2 uvCenter = (float2)0.0;
+        for (int i = 0; i < numVerts; i++)
+        {
+            uvCenter += uvs[i];
+        }
+        uvCenter /= max(float(numVerts), 1.0);
+        outRadius = max(0.025, 0.5 * (length(e.data_0.xyz) + length(e.data_1.xyz)));
+        return e.data_2.xyz + e.data_0.xyz * uvCenter.x + e.data_1.xyz * uvCenter.y;
+    }
+    if (e.lightType == LIGHT_TYPE_DTAL_GROUP)
+    {
+        outRadius = max(e.data_1.w, 0.025);
+        return e.data_2.xyz;
+    }
+    return e.data_0.xyz;
+}
+
+bool findStrongestGridLight(const float3 worldPos, const float3 N,
+                            out float3 outDir, out float3 outColor, out float outScore)
+{
+    outDir = float3(0.0, 0.0, 1.0);
+    outColor = (float3)0.0;
+    outScore = 0.0;
+
+    const int gridCell = q2GetLightGridCell(worldPos);
+    const uint gridCount = q2GetLightGridCount(gridCell);
+    if (gridCount == 0u)
+    {
+        return false;
+    }
+
+    const uint count = min(gridCount, 16u);
+    for (uint i = 0u; i < count; i++)
+    {
+        const uint li = q2GetLightGridLight(gridCell, i);
+        if (li == uint(LIGHT_INDEX_NONE) ||
+            li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
+            li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
+        {
+            continue;
+        }
+
+        const ShLightEncoded e = lightSources[li];
+        if (e.lightType == LIGHT_TYPE_DIRECTIONAL || e.lightType == LIGHT_TYPE_NONE)
+        {
+            continue;
+        }
+
+        float r;
+        const float3 center = fluidLightCenter(e, r);
+        const float3 diff = center - worldPos;
+        const float dist2 = dot(diff, diff);
+        const float lum = dot(max(e.color, (float3)0.0), float3(0.2126, 0.7152, 0.0722));
+        const float score = lum * (r * r) / (dist2 + r * r + 0.01);
+        if (score > outScore && dist2 > 1e-8)
+        {
+            outScore = score;
+            outDir = diff * rsqrt(dist2);
+            const float nDotL = saturate(dot(N, outDir)) * 0.8 + 0.2;
+            outColor = max(e.color, (float3)0.0) * (r * r / (dist2 + r * r + 0.04)) * nDotL;
+        }
+    }
+
+    return outScore > 1e-6;
+}
+
 float3 evalFluidBaseReflection(const float3 worldPos, const float3 R, const float3 V, const Q2SH lf)
 {
-    if (globalUniform.finalGatherParams.x != 0u)
+    if (globalUniform.finalGatherParams.x != 0u || globalUniform.lightVolumeParams.x > 0.5)
     {
         float3 lvReflIrr = (float3)0.0;
         if (q2SampleLightVolumeOctahedral(worldPos, R, V, lvReflIrr))
         {
             return max(lvReflIrr * (1.0 / M_PI), (float3)0.0) * 0.45;
         }
+        float lvSh[4][3];
+        if (q2SampleLightVolumeShChebyshev(worldPos, lvSh))
+        {
+            return max(q2EvalLightVolumeShIrradiance(lvSh, R) * (1.0 / M_PI), (float3)0.0) * 0.45;
+        }
+        return (float3)0.0;
     }
     return q2SHToIrradiance(lf, R) * 0.14;
 }
@@ -256,12 +353,12 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const int2 lfMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - 1, (int2)0);
     const int2 lfPix = clamp(cbPix / Q2_GRAD_DWN, (int2)0, lfMax);
 
-    Q2SH lf;
-    lf.shY  = pingLfShTex.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
-    lf.CoCg = pingLfCocgTex.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
-
-    const float3 directHf = q2UnpackRGBE(pongHfTex.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
-    float3 indirect = q2SHToIrradiance(lf, N);
+    Q2SH lf = (Q2SH)0;
+    if (globalUniform.finalGatherParams.x == 0u)
+    {
+        lf.shY  = pingLfShTex.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
+        lf.CoCg = pingLfCocgTex.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
+    }
 
     uint dwW = 0u, dwH = 0u;
     depthWorldTex.GetDimensions(dwW, dwH);
@@ -269,16 +366,96 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
 
     const float rayT = refDepth / max(dot(rayCenter, camForward), 1e-4);
     const float3 worldPos = camPos + rayCenter * rayT;
-    if (globalUniform.finalGatherParams.x != 0u)
+    const float sceneDistHere = hasSceneBuffers ? abs(depthWorldTex.Load(int3(cbPix, 0)).r) : rayT;
+    const bool isAirborne = !hasSceneBuffers || ((sceneDistHere - rayT) > 0.18);
+
+    float lvSh[4][3];
+    const bool hasLvSh = (globalUniform.lightVolumeParams.x > 0.5) &&
+                         q2SampleLightVolumeShChebyshev(worldPos, lvSh);
+
+    float3 gridDir = float3(0.0, 0.0, 1.0);
+    float3 gridCol = (float3)0.0;
+    float gridScore = 0.0;
+    const bool hasGridLight = findStrongestGridLight(worldPos, N, gridDir, gridCol, gridScore);
+
+    float3 directLit = (float3)0.0;
+    float3 indirect = (float3)0.0;
+    float dominantSh[4][3];
+    bool hasDominantSh = false;
+
+    if (isAirborne)
     {
-        float3 lvIrr = (float3)0.0;
-        if (q2SampleLightVolumeOctahedral(worldPos, N, V, lvIrr))
+        float3 airFallback = (float3)0.0;
+        if (hasLvSh)
         {
-            indirect = max(lvIrr * (1.0 / M_PI), (float3)0.0);
+            airFallback = max(q2EvalLightVolumeShIrradiance(lvSh, N) * (1.0 / M_PI), (float3)0.0);
+            for (uint b = 0u; b < 4u; b++)
+            {
+                for (uint c = 0u; c < 3u; c++)
+                {
+                    dominantSh[b][c] = lvSh[b][c];
+                }
+            }
+            hasDominantSh = true;
+        }
+        else if (globalUniform.finalGatherParams.x == 0u)
+        {
+            airFallback = q2SHToIrradiance(lf, N);
+        }
+
+        const float3 fallbackTotal = airFallback + gridCol * 0.45;
+        indirect = airFallback;
+        directLit = gridCol * 0.45;
+
+        if (globalUniform.transparencyFroxelParams.x != 0u)
+        {
+            float froxSh[4][3];
+            float froxFade = 0.0;
+            if (q2SampleTransparencyFroxelSh(worldPos, froxSh, froxFade))
+            {
+                if (globalUniform.transparencyFroxelParams.x == 2u)
+                {
+                    indirect += float3(0.0, 10.0, 0.0);
+                }
+                else
+                {
+                    const float froxBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxFade;
+                    const float3 froxIrr = q2EvalLightVolumeShIrradiance(froxSh, N) * (1.0 / M_PI);
+                    const float3 blended = lerp(fallbackTotal, froxIrr, froxBlend);
+                    indirect = blended;
+                    directLit = (float3)0.0;
+                    for (uint b = 0u; b < 4u; b++)
+                    {
+                        for (uint c = 0u; c < 3u; c++)
+                        {
+                            dominantSh[b][c] = froxSh[b][c];
+                        }
+                    }
+                    hasDominantSh = true;
+                }
+            }
         }
     }
-    const float sceneDistHere = hasSceneBuffers ? abs(depthWorldTex.Load(int3(cbPix, 0)).r) : rayT;
-    const bool isAirborne = hasSceneBuffers && ((sceneDistHere - rayT) > 0.18);
+    else
+    {
+        directLit = q2UnpackRGBE(pongHfTex.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
+        if (hasLvSh)
+        {
+            indirect = max(q2EvalLightVolumeShIrradiance(lvSh, N) * (1.0 / M_PI), (float3)0.0);
+            for (uint b = 0u; b < 4u; b++)
+            {
+                for (uint c = 0u; c < 3u; c++)
+                {
+                    dominantSh[b][c] = lvSh[b][c];
+                }
+            }
+            hasDominantSh = true;
+        }
+        else if (globalUniform.finalGatherParams.x == 0u)
+        {
+            indirect = q2SHToIrradiance(lf, N);
+        }
+    }
 
     const float thickness = saturate((D - kFluidThreshold) / 1.15);
     const float opticalDepth = (isAirborne ? 1.15 : 0.40) + thickness * 2.60;
@@ -286,7 +463,7 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
 
     const float3 bgColor = hasSceneBuffers ? max(preFinalTex.Load(int3(pix, 0)).rgb, (float3)0.0) : (float3)0.0;
     const float3 albedo = rawColor * lerp(1.00, 0.35, thickness);
-    const float3 scatterRgb = albedo * max(directHf + indirect, (float3)0.008) * (1.0 - transmittance.r);
+    const float3 scatterRgb = albedo * max(directLit + indirect, (float3)0.008) * (1.0 - transmittance.r);
     const float3 bodyRgb = bgColor * transmittance + scatterRgb;
 
     const float NdotV = saturate(dot(N, V));
@@ -297,23 +474,53 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
         : evalFluidBaseReflection(worldPos, reflect(-V, N), V, lf);
 
     float3 specRgb = (float3)0.0;
-    const float shDirLen = length(lf.shY.xyz);
-    if (shDirLen > 1e-4)
+    if (hasDominantSh)
     {
-        const float3 L_sh = lf.shY.xyz / shDirLen;
-        const float shDirectness = saturate(shDirLen / max(lf.shY.w * 1.15, 1e-4));
-        specRgb += (directHf * 1.10 + indirect * 0.25) * evalWetGgx(N, V, L_sh, 0.042) *
-                   (0.35 + 0.65 * shDirectness) * max(F, 0.04);
+        const float3 lumaW = float3(0.2126, 0.7152, 0.0722);
+        const float3 shVec = float3(
+            dot(float3(dominantSh[1][0], dominantSh[1][1], dominantSh[1][2]), lumaW),
+            dot(float3(dominantSh[2][0], dominantSh[2][1], dominantSh[2][2]), lumaW),
+            dot(float3(dominantSh[3][0], dominantSh[3][1], dominantSh[3][2]), lumaW));
+        const float shDirLen = length(shVec);
+        const float shL0Lum = max(dot(float3(dominantSh[0][0], dominantSh[0][1], dominantSh[0][2]), lumaW), 1e-4);
+        if (shDirLen > 1e-4)
+        {
+            const float3 L_sh = shVec / shDirLen;
+            const float shDirectness = saturate(shDirLen / (shL0Lum * 1.15));
+            specRgb += (directLit * 1.10 + indirect * 0.45) * evalWetGgx(N, V, L_sh, 0.042) *
+                       (0.35 + 0.65 * shDirectness) * max(F, 0.04);
+        }
+    }
+    else if (globalUniform.finalGatherParams.x == 0u)
+    {
+        const float shDirLen = length(lf.shY.xyz);
+        if (shDirLen > 1e-4)
+        {
+            const float3 L_sh = lf.shY.xyz / shDirLen;
+            const float shDirectness = saturate(shDirLen / max(lf.shY.w * 1.15, 1e-4));
+            specRgb += (directLit * 1.10 + indirect * 0.25) * evalWetGgx(N, V, L_sh, 0.042) *
+                       (0.35 + 0.65 * shDirectness) * max(F, 0.04);
+        }
     }
 
-    const float3 L_top = safeNormalize(baseN + V * 0.15);
-    specRgb += directHf * evalWetGgx(N, V, L_top, 0.038) * 0.65 * max(F, 0.04);
+    if (hasGridLight)
+    {
+        specRgb += gridCol * evalWetGgx(N, V, gridDir, 0.036) * max(F, 0.04) * 0.85;
+    }
+
+    if (!isAirborne)
+    {
+        const float3 L_top = safeNormalize(baseN + V * 0.15);
+        specRgb += directLit * evalWetGgx(N, V, L_top, 0.038) * 0.65 * max(F, 0.04);
+    }
 
     if (globalUniform.directionalLightExists != 0u)
     {
         const ShLightEncoded sunEnc = lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET];
         const float3 toSun = safeNormalize(-sunEnc.data_0.xyz);
-        const float sunVis = saturate(dot(directHf, float3(0.2126, 0.7152, 0.0722)) * 2.5);
+        const float sunVis = isAirborne
+            ? saturate(dot(indirect, float3(0.2126, 0.7152, 0.0722)) * 2.5)
+            : saturate(dot(directLit, float3(0.2126, 0.7152, 0.0722)) * 2.5);
         specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.028) * sunVis * max(F, 0.04) * 1.10;
     }
 
