@@ -424,7 +424,8 @@ void main()
     float firstHitDepthLinear;
     float screenEmission;
     uint emissionBlendCode;
-    const ShHitInfo h = getHitInfoPrimaryRay(primaryPayload, cameraOrigin, cameraRayDirAX, cameraRayDirAY, motionCurToPrev, motionDepthLinearCurToPrev, gradDepth, firstHitDepthNDC, firstHitDepthLinear, screenEmission, emissionBlendCode);
+    float pomRayDist = 0.0;
+    const ShHitInfo h = getHitInfoPrimaryRay(primaryPayload, cameraOrigin, cameraRayDirAX, cameraRayDirAY, motionCurToPrev, motionDepthLinearCurToPrev, gradDepth, firstHitDepthNDC, firstHitDepthLinear, screenEmission, emissionBlendCode, pomRayDist);
     if (globalUniform.glassBlur == 0u && 
         globalUniform.reflectRefractMaxDepth > 0u &&
         (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u &&
@@ -473,7 +474,7 @@ void main()
         depthGrad = 1.0 / max(Q2_DEPTH_GRAD_MIN_STEP, gradDepth.z);
     }
     framebufDepthGrad[pix]                  = (float4)depthGrad;
-    framebufMotion[pix]                     = float4(motionCurToPrev, motionDepthLinearCurToPrev, 0.0);
+    framebufMotion[pix]                     = float4(motionCurToPrev, motionDepthLinearCurToPrev, pomRayDist);
     framebufSurfacePosition[pix]            = float4(h.hitPosition, asfloat(h.instCustomIndex));
     framebufVisibilityBuffer[pix]           = packVisibilityBuffer(primaryPayload);
     framebufViewDirection[pix]              = float4(cameraRayDir, 0.0);

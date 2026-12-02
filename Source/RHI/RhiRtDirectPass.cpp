@@ -124,7 +124,7 @@ struct FramebufferBinding
     bool isUAV;
 };
 
-constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 19;
+constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 21;
 constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_UNFILTERED_DIRECT,      true  }, //  14  framebufUnfilteredDirect
@@ -146,6 +146,8 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY_PREV,   false }, // 138  framebufNormalGeometry_Prev_Sampled
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS_PREV, false }, // 140 framebufMetallicRoughness_Prev_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION_PREV,  false }, // 152  framebufSurfacePosition_Prev_Sampled
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH,          false }, // 154  framebufQ2ViewDepth_Sampled
+    { FB_IMAGE_INDEX_MOTION,                 false }, // 146  framebufMotion_Sampled
 };
 
 // The engine raw binding of one entry: the UAV array for the storage images, the sampled array for
@@ -670,6 +672,8 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
     // resolution state - a future set-1 image with that flag would be a wrong wrap and be caught by
     // the null-wrap check below.
     const ResolutionState resolutionState = { width, height, width, height };
+    static_assert(sizeof(Target::imageHandles) / sizeof(Target::imageHandles[0]) == FRAMEBUFFER_BINDING_COUNT);
+    static_assert(sizeof(Target::framebufferTextures) / sizeof(Target::framebufferTextures[0]) == FRAMEBUFFER_BINDING_COUNT);
 
     uint64_t imageHandles[FRAMEBUFFER_BINDING_COUNT] = {};
     uint64_t imageViews[FRAMEBUFFER_BINDING_COUNT] = {};

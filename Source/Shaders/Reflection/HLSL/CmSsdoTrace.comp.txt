@@ -147,13 +147,21 @@ declared
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 0: storage class
 UniformConstant
+=== descriptor set 0 binding 1
+image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 16
 image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 16: storage class
 UniformConstant
+=== descriptor set 0 binding 1: storage class
+UniformConstant
 === descriptor set 0 binding 2
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 2: storage class
+UniformConstant
+=== descriptor set 0 binding 3
+image:2D:0:0:0:1:Unknown
+=== descriptor set 0 binding 3: storage class
 UniformConstant
 === descriptor set 0 binding 4
 image:2D:0:0:0:1:Unknown
@@ -166,10 +174,6 @@ UniformConstant
 === descriptor set 0 binding 6
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 6: storage class
-UniformConstant
-=== descriptor set 0 binding 7
-image:2D:0:0:0:1:Unknown
-=== descriptor set 0 binding 7: storage class
 UniformConstant
 === descriptor set 1 binding 0
 struct

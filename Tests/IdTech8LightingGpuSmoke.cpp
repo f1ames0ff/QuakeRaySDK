@@ -569,6 +569,11 @@ struct SmokeHarness
                 qrDestroyMaterial(m_instance, m_paintMat);
                 m_paintMat = QR_NO_MATERIAL;
             }
+            if (m_pomMat != QR_NO_MATERIAL)
+            {
+                qrDestroyMaterial(m_instance, m_pomMat);
+                m_pomMat = QR_NO_MATERIAL;
+            }
             qrDestroyInstance(m_instance);
             m_instance = nullptr;
         }
@@ -700,6 +705,7 @@ struct SmokeHarness
     }
 
     QrMaterial WhiteMat() const { return m_whiteMat; }
+    QrMaterial PomMat() const { return m_pomMat; }
 
 private:
     bool CreateRendererInstance()
@@ -774,8 +780,29 @@ private:
         QrMaterialCreateInfo paintInfo = whiteInfo;
         paintInfo.textures.pDataAlbedoAlpha = paintWhite;
 
+        std::vector<uint8_t> pomAlbedo(size_t(32u) * 32u * 4u, 225u);
+        std::vector<uint8_t> pomNormal(size_t(32u) * 32u * 4u, 0u);
+        for (uint32_t y = 0; y < 32u; y++)
+        {
+            const uint8_t hByte = ((y / 4u) % 2u == 0u) ? 255u : 15u;
+            for (uint32_t x = 0; x < 32u; x++)
+            {
+                const size_t idx = (size_t(y) * 32u + x) * 4u;
+                pomAlbedo[idx + 3u] = 255u;
+                pomNormal[idx + 0u] = 128u;
+                pomNormal[idx + 1u] = 128u;
+                pomNormal[idx + 2u] = 255u;
+                pomNormal[idx + 3u] = hByte;
+            }
+        }
+        QrMaterialCreateInfo pomInfo = whiteInfo;
+        pomInfo.size = { 32, 32 };
+        pomInfo.textures.pDataAlbedoAlpha = pomAlbedo.data();
+        pomInfo.textures.pDataNormal = pomNormal.data();
+
         return CheckQr(qrCreateMaterial(m_instance, &whiteInfo, &m_whiteMat), "create white material") &&
-               CheckQr(qrCreateMaterial(m_instance, &paintInfo, &m_paintMat), "create paint material");
+               CheckQr(qrCreateMaterial(m_instance, &paintInfo, &m_paintMat), "create paint material") &&
+               CheckQr(qrCreateMaterial(m_instance, &pomInfo, &m_pomMat), "create POM material");
     }
 
     bool UploadScene()
@@ -974,6 +1001,7 @@ private:
     QrInstance m_instance = nullptr;
     QrMaterial m_whiteMat = QR_NO_MATERIAL;
     QrMaterial m_paintMat = QR_NO_MATERIAL;
+    QrMaterial m_pomMat = QR_NO_MATERIAL;
     uint32_t m_validationErrors = 0u;
     uint32_t m_frameCounter = 0u;
     uint32_t m_readbackRowPitch = 0u;
@@ -1948,6 +1976,115 @@ bool RunScenario12W32IndirectSpecular(SmokeHarness &h)
            CheckFlashAndSilhouetteReset(h, illum);
 }
 
+bool UploadDynamicPomPanel(QrInstance instance, QrMaterial pomMat, uint64_t uniqueID)
+{
+    QrVertex verts[4] = {};
+    const float coords[4][3] = {
+        { -2.2f, 2.6f, 0.6f },
+        { -0.3f, 2.6f, 0.6f },
+        { -0.3f, 2.6f, 2.1f },
+        { -2.2f, 2.6f, 2.1f },
+    };
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 4.0f, 0.0f }, { 4.0f, 4.0f }, { 0.0f, 4.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(coords[i], 3, verts[i].position);
+        verts[i].normal[1] = -1.0f;
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = uniqueID;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { 0.85f, 0.85f, 0.85f, 1.0f };
+    geom.layerColors[2] = { 1.0f, 1.0f, 0.14f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = pomMat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.geomMaterial.layerMaterials[2] = QR_NO_MATERIAL;
+    geom.defaultRoughness = 0.75f;
+    geom.defaultMetallicity = 0.0f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload dynamic POM panel");
+}
+
+bool RunScenario13W33PomSsdoAndContactShadows(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    auto uploadPomScene = [&](uint32_t) -> bool {
+        const float spotPos[3] = { -1.25f, 2.32f, 2.25f };
+        const float spotDir[3] = { 0.0f, 0.30f, -0.95f };
+        const float spotCol[3] = { 3.6f, 3.4f, 3.1f };
+        const float glassFillPos[3] = { 1.3f, 2.0f, 1.9f };
+        const float glassFillCol[3] = { 3.0f, 3.0f, 3.0f };
+        return UploadDynamicPomPanel(h.Instance(), h.PomMat(), 0x4000000000009801ull) &&
+               UploadDirectionalSpot(h.Instance(), 9802ull, spotPos, spotDir, spotCol) &&
+               UploadSpherical(h.Instance(), 9803ull, glassFillPos, glassFillCol, 0.2f);
+    };
+
+    for (uint32_t fgMode = 0u; fgMode <= 1u; fgMode++)
+    {
+        QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+        illum.lightGridEnabled = 1u;
+        illum.restirEnabled = QR_TRUE;
+        illum.lightVolumeEnabled = 1u;
+        illum.radianceCacheEnabled = 1u;
+        illum.radianceCacheSplitEnabled = 1u;
+        illum.finalGatherEnabled = fgMode;
+        illum.finalGatherQuality = 0u;
+        illum.ssdoEnabled = 0u;
+
+        Rgba16fImage warmup;
+        if (!h.RunFramesAndCapture(16u, eye, &illum, kWidth, kHeight, false, uploadPomScene, warmup))
+        {
+            return false;
+        }
+
+        Rgba16fImage imgOff;
+        if (!h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadPomScene, imgOff))
+        {
+            return false;
+        }
+
+        illum.ssdoEnabled = 1u;
+        illum.ssdoStrength = 1.6f;
+        illum.ssdoRadius = 0.45f;
+        Rgba16fImage imgOn;
+        if (!h.RunFramesAndCapture(10u, eye, &illum, kWidth, kHeight, false, uploadPomScene, imgOn))
+        {
+            return false;
+        }
+
+        const RoiStats pomOff = AnalyzeRoi(imgOff, 130u, 125u, 255u, 225u);
+        const RoiStats pomOn = AnalyzeRoi(imgOn, 130u, 125u, 255u, 225u);
+        const RoiStats glassOff = AnalyzeRoi(imgOff, 415u, 95u, 530u, 150u);
+        const RoiStats glassOn = AnalyzeRoi(imgOn, 415u, 95u, 530u, 150u);
+        std::printf("Scenario 13 (W3.3 POM SSDO+Contact fg=%u): pom=%.4f->%.4f glass=%.4f->%.4f vuidErrs=%u\n",
+                    fgMode, pomOff.meanLum, pomOn.meanLum, glassOff.meanLum, glassOn.meanLum,
+                    h.ValidationErrors());
+
+        if (!Require(pomOn.meanLum > pomOff.meanLum * 0.35 && pomOn.meanLum < pomOff.meanLum * 0.96,
+                     "Scenario 13 Relief POM crevices receive SSDO and per-light contact shadows") ||
+            !Require(glassOff.meanLum > 0.01 && glassOn.meanLum >= glassOff.meanLum * 0.90,
+                     "Scenario 13 glass split surfaces stay immune to SSDO/contact occlusion") ||
+            !Require(h.ValidationErrors() == 0u,
+                     "Scenario 13 zero Vulkan/NVRHI validation errors"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1977,6 +2114,7 @@ int main(int argc, char **argv)
                     RunScenario10Wave2FullAsyncCompute(harness) &&
                     RunScenario11W31RgbShAndWrcWarmup(harness) &&
                     RunScenario12W32IndirectSpecular(harness) &&
+                    RunScenario13W33PomSsdoAndContactShadows(harness) &&
                     Require(harness.ValidationErrors() == 0u, "zero Vulkan/NVRHI validation errors overall");
 
     harness.Shutdown();
@@ -1985,6 +2123,6 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "qray_idtech8_lighting_gpu FAILED\n");
         return 1;
     }
-    std::printf("qray_idtech8_lighting_gpu PASSED (all 12 scenarios clean)\n");
+    std::printf("qray_idtech8_lighting_gpu PASSED (all 13 scenarios clean)\n");
     return 0;
 }

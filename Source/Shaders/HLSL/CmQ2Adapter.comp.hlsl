@@ -521,7 +521,7 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
             const float specOcc = q2SpecularOcclusion(
                 NdotV, ssdoVal.w, roughness, R, ssdoVal.xyz, globalUniform.ssdoParams.y);
             indirectSpec *= specOcc;
-            directSpec *= lerp(1.0, specOcc, 0.70);
+            directSpec *= lerp(1.0, specOcc, 0.35);
         }
         const float3 specular = directSpec + indirectSpec;
 

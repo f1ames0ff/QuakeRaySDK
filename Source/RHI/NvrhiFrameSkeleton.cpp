@@ -1571,7 +1571,8 @@ void NvrhiFrameSkeleton::RecordIndirectOrIdTech8GiPass(nvrhi::ICommandList *pCom
         giInputs.finalGatherEnabled = finalGatherActive;
         giInputs.finalGatherQuality = pUniform->finalGatherParams[1];
         giInputs.ssdoEnabled = ssdoActive;
-        idTech8GiPass->Render(pCommandList, frameIndex, giInputs);
+        idTech8GiPass->DispatchSsdo(pCommandList, frameIndex, giInputs);
+        idTech8GiPass->DispatchFinalGatherAndUpscale(pCommandList, frameIndex, giInputs);
     }
     EndGpuPass(pCommandList, frameIndex, GPU_PASS_INDIRECT);
 }

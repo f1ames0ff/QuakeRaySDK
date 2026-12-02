@@ -662,12 +662,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                     NdotV, ssdoVal.w, roughness, R, ssdoVal.xyz, globalUniform.ssdoParams.y);
                 if (useFg)
                 {
-                    directSpecOut *= lerp(1.0, specOcc, 0.70);
+                    directSpecOut *= lerp(1.0, specOcc, 0.35);
                     indirectSpec *= specOcc;
                 }
                 else
                 {
-                    combinedWave1Spec *= lerp(1.0, specOcc, 0.80);
+                    combinedWave1Spec *= lerp(1.0, specOcc, 0.50);
                 }
             }
             const float3 specular = useFg ? (directSpecOut + indirectSpec) : combinedWave1Spec;

@@ -96,6 +96,8 @@ public:
                             bool finalGatherEnabled,
                             bool ssdoEnabled);
 
+    void DispatchSsdo(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
+    void DispatchFinalGatherAndUpscale(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
     void Render(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
 
     void CaptureScreenRadiance(nvrhi::ICommandList *pCommandList,
@@ -150,8 +152,10 @@ private:
                                                   uint32_t uavStart,
                                                   uint32_t uavCount) const;
     bool ValidateCreateDependencies() const;
-    bool ValidateRenderInputs(uint32_t frameIndex, const RenderInputs &inputs);
-    void UpdateEnableTransitions(bool finalGatherEnabled, bool ssdoEnabled);
+    bool ValidateSsdoInputs(uint32_t frameIndex, const RenderInputs &inputs);
+    bool ValidateFinalGatherInputs(uint32_t frameIndex, const RenderInputs &inputs);
+    void UpdateFgEnableTransition(bool finalGatherEnabled);
+    void UpdateSsdoEnableTransition(bool ssdoEnabled);
     bool CreateLayouts();
     bool CreateSpecularLayouts();
     bool CreateFallbackTextures();
@@ -167,6 +171,7 @@ private:
     bool EnsureFgTargets(uint32_t width, uint32_t height, uint32_t fgW, uint32_t fgH);
     bool EnsureSpecularTargets(uint32_t width, uint32_t height, uint32_t fgW, uint32_t fgH);
     bool EnsureFramebufferWraps(FrameTarget &target, uint32_t frameIndex, const RenderInputs &inputs);
+    bool PrepareUniformSet(FrameTarget &target, nvrhi::IBuffer *pUniformBuffer);
     bool PrepareSharedSets(FrameTarget &target, const RenderInputs &inputs);
     bool EnsureFinalGatherSet(FrameTarget &target, nvrhi::ITexture *pScreenPrev);
     bool EnsureDenoiseSets(uint32_t frameIndex, const FrameTarget &target);
