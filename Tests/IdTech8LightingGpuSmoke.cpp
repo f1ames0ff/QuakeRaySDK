@@ -58,6 +58,8 @@ struct RoiStats
     double meanG = 0.0;
     double meanB = 0.0;
     double meanLum = 0.0;
+    double maxLum = 0.0;
+    double maxImpulseRatio = 1.0;
     uint32_t nonFiniteCount = 0u;
     uint64_t pixelCount = 0u;
 };
@@ -428,6 +430,8 @@ RoiStats AnalyzeRoi(const Rgba16fImage &img, uint32_t x0, uint32_t y0, uint32_t 
             sumR += r;
             sumG += g;
             sumB += b;
+            const double pxLum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            out.maxLum = std::max(out.maxLum, pxLum);
             out.pixelCount++;
         }
     }
@@ -437,6 +441,33 @@ RoiStats AnalyzeRoi(const Rgba16fImage &img, uint32_t x0, uint32_t y0, uint32_t 
         out.meanG = sumG / double(out.pixelCount);
         out.meanB = sumB / double(out.pixelCount);
         out.meanLum = 0.2126 * out.meanR + 0.7152 * out.meanG + 0.0722 * out.meanB;
+    }
+    if (ex1 - ex0 >= 3u && ey1 - ey0 >= 3u)
+    {
+        auto pixelLum = [&](uint32_t px, uint32_t py) -> double {
+            const size_t idx = (size_t(py) * img.width + px) * 4u;
+            return 0.2126 * img.rgba[idx + 0u] + 0.7152 * img.rgba[idx + 1u] + 0.0722 * img.rgba[idx + 2u];
+        };
+        for (uint32_t y = ey0 + 1u; y + 1u < ey1; y++)
+        {
+            for (uint32_t x = ex0 + 1u; x + 1u < ex1; x++)
+            {
+                const double c = pixelLum(x, y);
+                double nbSum = 0.0;
+                for (int dy = -1; dy <= 1; dy++)
+                {
+                    for (int dx = -1; dx <= 1; dx++)
+                    {
+                        if (dx != 0 || dy != 0)
+                        {
+                            nbSum += pixelLum(uint32_t(int(x) + dx), uint32_t(int(y) + dy));
+                        }
+                    }
+                }
+                const double nbMean = nbSum / 8.0;
+                out.maxImpulseRatio = std::max(out.maxImpulseRatio, c / std::max(nbMean, 0.05));
+            }
+        }
     }
     return out;
 }
@@ -1964,13 +1995,32 @@ bool RunScenario12W32IndirectSpecular(SmokeHarness &h)
 
     const RoiStats mirrorRoi = AnalyzeRoi(img, 140u, 255u, 270u, 320u);
     const RoiStats roughMetalRoi = AnalyzeRoi(img, 370u, 255u, 500u, 320u);
-    std::printf("Scenario 12 (W3.2 Indirect Specular): mirror=%.4f roughMetal=%.4f vuidErrs=%u\n",
-                mirrorRoi.meanLum, roughMetalRoi.meanLum, h.ValidationErrors());
+
+    auto uploadGlossyScene = [&](uint32_t) -> bool {
+        const float spotPos[3] = { -0.4f, 4.5f, 2.3f };
+        const float spotDir[3] = { 0.0f, 1.0f, 0.1f };
+        const float wallCol[3] = { 120.0f, 110.0f, 40.0f };
+        return UploadDynamicMetalPanel(h.Instance(), h.WhiteMat(), 0x4000000000009701ull, -2.6f, -0.4f, 0.15f) &&
+               UploadDynamicMetalPanel(h.Instance(), h.WhiteMat(), 0x4000000000009702ull, 0.4f, 2.6f, 0.65f) &&
+               UploadDirectionalSpot(h.Instance(), 9703ull, spotPos, spotDir, wallCol);
+    };
+    Rgba16fImage imgGlossy;
+    if (!h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, uploadGlossyScene, imgGlossy))
+    {
+        return false;
+    }
+    const RoiStats glossyRoi = AnalyzeRoi(imgGlossy, 140u, 255u, 270u, 320u);
+
+    std::printf("Scenario 12 (W3.2 Indirect Specular): mirror=%.4f roughMetal=%.4f glossy=(mean=%.4f max=%.4f salt=%.2f) vuidErrs=%u\n",
+                mirrorRoi.meanLum, roughMetalRoi.meanLum,
+                glossyRoi.meanLum, glossyRoi.maxLum, glossyRoi.maxImpulseRatio, h.ValidationErrors());
 
     return Require(mirrorRoi.meanLum > 0.02,
                    "Scenario 12 smooth metallic panel reflects wall via Hi-Z SSR / RT") &&
            Require(roughMetalRoi.meanLum > 0.005,
                    "Scenario 12 rough metal resolves via LightVolume octahedral refit") &&
+           Require(glossyRoi.meanLum > 0.01 && glossyRoi.maxImpulseRatio < 1.6,
+                   "Scenario 12 glossy metallic panel has smooth reflections without firefly salt") &&
            Require(h.ValidationErrors() == 0u,
                    "Scenario 12 zero Vulkan/NVRHI validation errors") &&
            CheckFlashAndSilhouetteReset(h, illum);

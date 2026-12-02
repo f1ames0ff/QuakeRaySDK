@@ -41,12 +41,12 @@
 
 float traceScreenContactShadow(
     const int2 cbPix,
+    const uint instCustomIndex,
     const float3 lightDir,
-    const float lightDist,
-    const uint seed,
-    const uint salt)
+    const float lightDist)
 {
-    if (globalUniform.ssdoParams.x <= 0.5)
+    if (globalUniform.ssdoParams.x <= 0.5 ||
+        (instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u)
     {
         return 1.0;
     }
@@ -64,31 +64,29 @@ float traceScreenContactShadow(
         return 1.0;
     }
 
-    const float3 rawPos = framebufSurfacePosition_Sampled.Load(int3(cbPix, 0)).xyz;
+    const int2 originRegPix = getRegularPixFromCheckerboardPix(cbPix);
     const float3 camPos = globalUniform.cameraPosition.xyz;
-    const float3 toCam = safeNormalize(camPos - rawPos);
-    const float pomDist = max(framebufMotion_Sampled.Load(int3(cbPix, 0)).w, 0.0);
-    const float3 pomOrigin = rawPos - toCam * pomDist;
+    const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(originRegPix)));
+    const float3 toCam = -primaryRayDir;
+    const float3 pomOrigin = camPos + primaryRayDir * depthCurr;
 
-    const float maxContactLen = clamp(globalUniform.ssdoParams.z * 0.35, 0.04, 0.20);
+    const float maxContactLen = clamp(globalUniform.ssdoParams.z * 0.30, 0.03, 0.16);
     const float marchLen = min(maxContactLen, lightDist * 0.85);
     if (marchLen <= 0.004)
     {
         return 1.0;
     }
 
-    const int2 originRegPix = getRegularPixFromCheckerboardPix(cbPix);
     const float pixelAngle = max(globalUniform.cameraRayConeSpreadAngle, 5e-4);
     const float cosView = max(abs(dot(currGeoNorm, toCam)), 0.12);
     const float maxThickness = max(marchLen * 0.85, 0.035);
-    const float jitter = rnd24(seed, salt);
-    const float occStrength = saturate(globalUniform.ssdoParams.y * 0.85);
+    const float occStrength = saturate(globalUniform.ssdoParams.y * 0.75);
 
     float contactVis = 1.0;
     [unroll]
     for (int step = 0; step < 5; step++)
     {
-        const float tNorm = (float(step) + 0.25 + 0.65 * jitter) / 5.0;
+        const float tNorm = (float(step) + 0.5) / 5.0;
         const float3 samplePos = pomOrigin + lightDir * (marchLen * tNorm);
         const float4 sampleView = mul(globalUniform.view, float4(samplePos, 1.0));
         if (sampleView.z >= -1e-4)
@@ -299,7 +297,11 @@ void main()
 
                 if (useRestir && (!lightTraced || !(getLuminance(vis) > 0.0)))
                 {
-                    chosenReservoir.lightIndex = uint(LIGHT_INDEX_NONE);
+                    const uint occludedLight = (lightIndex < 4096u) ? lightIndex : 0xFFFFu;
+                    const uint packedReplayW = (occludedLight < 4096u && lightPdf > 1e-6)
+                        ? (f32tof16(clamp(1.0 / lightPdf, 0.0, 65000.0)) & 0xFFFFu)
+                        : 0u;
+                    chosenReservoir.lightIndex = occludedLight | (packedReplayW << 16u);
                     chosenReservoir.weightSum = 0.0;
                     chosenReservoir.selectedTarget = 0.0;
                 }
@@ -315,14 +317,13 @@ void main()
                 const float3 toLightVec = light.position - surf.position;
                 const float lightDist = length(toLightVec);
                 const float contactVis = (getLuminance(vis) > 0.0 && lightDist > 1e-4)
-                    ? traceScreenContactShadow(pix, toLightVec / lightDist, lightDist, seed, 224u + uint(s))
+                    ? traceScreenContactShadow(pix, surf.instCustomIndex, toLightVec / lightDist, lightDist)
                     : 1.0;
                 float3 d, s;
                 const float oneOverPdf = 1.0 / max(lightPdf * memberPdf, 1e-9);
                 shade(surf, light, oneOverPdf, d, s);
-                const float3 shadedVis = vis * contactVis;
-                const float3 specContrib = s * shadedVis;
-                directDiffuse += d * shadedVis;
+                const float3 specContrib = s * vis;
+                directDiffuse += d * (vis * contactVis);
                 directSpecular += specContrib;
                 const float specLum = getLuminance(specContrib);
                 directSpecHitDistSum += min(length(light.position - surf.position), Q2_MAX_VIEW_DIR_HIT_DIST) * specLum;
@@ -381,11 +382,10 @@ void main()
             shade(surf, sunLight, 1.0, d, s);
             const float3 toSunDir = safeNormalize(sunLight.position - surf.position);
             const float sunContactVis = (getLuminance(sunVis) > 0.0)
-                ? traceScreenContactShadow(pix, toSunDir, globalUniform.rayLength, seed, 230u)
+                ? traceScreenContactShadow(pix, surf.instCustomIndex, toSunDir, globalUniform.rayLength)
                 : 1.0;
-            const float3 shadedSunVis = sunVis * sunContactVis;
-            const float3 sunSpec = s * shadedSunVis;
-            directDiffuse += d * shadedSunVis;
+            const float3 sunSpec = s * sunVis;
+            directDiffuse += d * (sunVis * sunContactVis);
             directSpecular += sunSpec;
             const float sunSpecLum = getLuminance(sunSpec);
             directSpecHitDistSum += Q2_MAX_VIEW_DIR_HIT_DIST * sunSpecLum;

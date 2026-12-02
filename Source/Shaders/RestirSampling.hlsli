@@ -283,7 +283,7 @@ void q2RestirMergeHistory(inout ShRestirReservoir reservoir, const uint historyB
     }
 
     const uint effMaxSamples = q2RestirIsValidZero(history)
-        ? min(maxSourceSamples, 2u)
+        ? min(maxSourceSamples, 4u)
         : maxSourceSamples;
     q2RestirClampSamples(history, effMaxSamples);
 
@@ -337,7 +337,43 @@ uint q2ReplayGradientRestir(const int2 pix, const int gridCell, const Surface su
 
     if (q2RestirIsValidZero(history))
     {
-        return Q2_RESTIR_REPLAY_FALLBACK;
+        const uint occludedLight = history.lightIndex & 0xFFFFu;
+        const float packedReplayW = f16tof32((history.lightIndex >> 16u) & 0xFFFFu);
+        if (occludedLight < 4096u && isfinite(packedReplayW) && packedReplayW > 0.0)
+        {
+            const uint remappedOcc = lightSources_Index_PrevToCur[occludedLight];
+            if (remappedOcc != uint(LIGHT_INDEX_NONE) &&
+                remappedOcc >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) &&
+                remappedOcc < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
+            {
+                const float maxWeightOcc = q2RestirMaxWeight(gridCell, globalUniform.lightCount);
+                const float curTargetOcc = q2RestirTarget(
+                    lightSources[remappedOcc], surf.position,
+                    surf.normal, surf.toViewerDir,
+                    phongExp, phongScale, phongWeight);
+                if (curTargetOcc > 0.0)
+                {
+                    outReservoir.lightIndex = remappedOcc;
+                    outReservoir.sampleCount = min(history.sampleCount, 16u);
+                    outReservoir.selectedTarget = curTargetOcc;
+                    outWeight = min(packedReplayW, maxWeightOcc);
+                    outReservoir.weightSum = curTargetOcc * float(outReservoir.sampleCount) * outWeight;
+                    return Q2_RESTIR_REPLAY_OK;
+                }
+            }
+        }
+
+        if (globalUniform.finalGatherParams.z > 0u)
+        {
+            return Q2_RESTIR_REPLAY_FALLBACK;
+        }
+
+        outReservoir.lightIndex = uint(LIGHT_INDEX_NONE);
+        outReservoir.sampleCount = min(history.sampleCount, 16u);
+        outReservoir.weightSum = 0.0;
+        outReservoir.selectedTarget = 0.0;
+        outWeight = 0.0;
+        return Q2_RESTIR_REPLAY_OCCLUDED;
     }
 
     if (!q2RestirIsUsable(history) || history.lightIndex >= 4096u)

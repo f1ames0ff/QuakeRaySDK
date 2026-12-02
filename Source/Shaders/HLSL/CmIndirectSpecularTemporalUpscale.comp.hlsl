@@ -64,17 +64,11 @@ bool spProjectStaticMotion(const float3 worldPos, out float2 outMotion)
     return true;
 }
 
-float spInterleavedAngle(const int2 pix)
-{
-    const float ign = frac(52.9829189 * frac(dot(float2(pix), float2(0.06711056, 0.00583715))));
-    return ign * (2.0 * M_PI);
-}
-
-void spAccumulateTap(const int2 tapFg, const float spatialW, const int step, const int width, const int height,
+void spAccumulateTap(const int2 regPix, const int2 tapFg, const int step, const int width, const int height,
                      const float3 surfPos, const float3 surfNorm, const float3 surfGeoNorm,
                      const float depthCurr, const float roughness, const float planeTol,
                      inout float3 sumSpec, inout float sumSpecHit, inout float sumSpecW,
-                     inout float3 specMin, inout float3 specMax)
+                     inout float3 specMin, inout float3 specMax, inout int validTapCount)
 {
     const int2 tapReg = q2FgSampleCoord(tapFg, step, globalUniform.frameId, width, height);
     const int2 tapCb = getCheckerboardPix(tapReg);
@@ -111,8 +105,11 @@ void spAccumulateTap(const int2 tapFg, const float spatialW, const int step, con
         return;
     }
 
+    const float2 deltaPx = float2(regPix - tapReg);
+    const float kernelSigma = lerp(0.95, 2.10, smoothstep(0.02, 0.35, roughness)) * max(float(step) * 0.5, 1.0);
+    const float spatialW = exp(-0.5 * dot(deltaPx, deltaPx) / max(kernelSigma * kernelSigma, 0.25));
     const float wPlane = exp(-square(tapPlaneErr / max(planeTol * 0.5, 1e-3)));
-    const float wSpecNorm = pow(nDot, lerp(28.0, 4.0, saturate(roughness * 1.5)));
+    const float wSpecNorm = pow(nDot, lerp(16.0, 3.5, saturate(roughness * 1.5)));
     const float wRough = exp(-square((tapRough - roughness) / max(0.08, 0.25 * roughness)));
     const float w = wPlane * wSpecNorm * spatialW * wRough;
     if (w <= 1e-5)
@@ -121,6 +118,7 @@ void spAccumulateTap(const int2 tapFg, const float spatialW, const int step, con
     }
 
     const float4 tapSpec = g_spRaw.Load(int3(tapFg, 0));
+    validTapCount++;
     sumSpec += tapSpec.rgb * w;
     sumSpecHit += tapSpec.w * w;
     sumSpecW += w;
@@ -174,34 +172,24 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float sumSpecW = 0.0;
     float3 specMin = (float3)1e9;
     float3 specMax = (float3)0.0;
+    int validTapCount = 0;
 
-    // Anchor center coarse cell with extra mirror sharpness boost when roughness is very low.
-    const int2 centerFg = clamp(regPix / step, int2(0, 0), maxFg);
-    const float centerBoost = lerp(3.0, 1.0, saturate((roughness - 0.02) / 0.10));
-    spAccumulateTap(centerFg, centerBoost, step, width, height, surfPos, surfNorm, surfGeoNorm,
-                    depthCurr, roughness, planeTol, sumSpec, sumSpecHit, sumSpecW, specMin, specMax);
-
-    static const float2 kPoisson4[4] =
-    {
-        float2(-0.55, -0.35),
-        float2( 0.65, -0.25),
-        float2(-0.25,  0.65),
-        float2( 0.50,  0.55)
-    };
-    const float ang = spInterleavedAngle(regPix);
-    const float sAng = sin(ang);
-    const float cAng = cos(ang);
-
+    const int2 baseFg = clamp(int2(floor(fgCont + 0.5)), int2(0, 0), maxFg);
     [unroll]
-    for (int i = 0; i < 4; i++)
+    for (int dy = -1; dy <= 1; dy++)
     {
-        const float2 rotOff = float2(
-            kPoisson4[i].x * cAng - kPoisson4[i].y * sAng,
-            kPoisson4[i].x * sAng + kPoisson4[i].y * cAng);
-        const int2 tapFg = clamp(int2(round(fgCont + rotOff)), int2(0, 0), maxFg);
-        const float wSpatial = exp(-0.5 * dot(rotOff, rotOff));
-        spAccumulateTap(tapFg, wSpatial, step, width, height, surfPos, surfNorm, surfGeoNorm,
-                        depthCurr, roughness, planeTol, sumSpec, sumSpecHit, sumSpecW, specMin, specMax);
+        [unroll]
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            const int2 tapFg = baseFg + int2(dx, dy);
+            if (tapFg.x < 0 || tapFg.y < 0 || tapFg.x > maxFg.x || tapFg.y > maxFg.y)
+            {
+                continue;
+            }
+            spAccumulateTap(regPix, tapFg, step, width, height, surfPos, surfNorm, surfGeoNorm,
+                            depthCurr, roughness, planeTol, sumSpec, sumSpecHit, sumSpecW,
+                            specMin, specMax, validTapCount);
+        }
     }
 
     const float3 giDiffuse = decodeE5B9G9R9(g_spGiDiffuse.Load(int3(regPix, 0)).r);
@@ -303,9 +291,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float prevSlowS = (histLenS >= 0.5) ? momAccS.z : histSpecLum;
             outFastSpecLum = lerp(prevFastS, currSpecLum, 0.55);
 
-            const float3 specMargin = max((effMax - effMin) * lerp(0.85, 1.0, roughBlend), (float3)0.04);
+            const float3 nbSpan = max(effMax - effMin, (float3)0.0);
+            const float tapTrust = saturate(float(validTapCount - 2) / 4.0);
+            const float3 wideMargin = max(max(histSpec, currSpec) * 1.25, (float3)0.25);
+            const float3 tightMargin = max(nbSpan * lerp(1.10, 0.90, roughBlend), (float3)0.06);
+            const float3 specMargin = lerp(wideMargin, tightMargin, tapTrust);
             const float3 clampedSpec = clamp(histSpec, max(effMin - specMargin, (float3)0.0), effMax + specMargin);
-            histSpec = lerp(clampedSpec, histSpec, lerp(0.0, 0.15, roughBlend));
+            histSpec = lerp(histSpec, clampedSpec, lerp(0.25, 0.90, tapTrust));
 
             const float resScale = 1080.0 / max(float(height), 1.0);
             const float motionPx = length(motion.xy * float2(float(width), float(height))) * resScale * (1.0 - 0.90 * specVirtWeight);
@@ -321,9 +313,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float riseSpec = (riseConfS > histSpecLum)
                 ? saturate((riseConfS - histSpecLum) / max(riseConfS, 0.05))
                 : 0.0;
+            const float coherentNb = smoothstep(2.5, 0.6, getLuminance(nbSpan) / max(currSpecLum, 0.05));
             const float lumAntilag = max(
                 smoothstep(0.16, 0.50, dropSpec),
-                max(smoothstep(0.24, 0.65, fastGradS), smoothstep(0.24, 0.68, riseSpec)));
+                max(smoothstep(0.24, 0.65, fastGradS), smoothstep(0.24, 0.68, riseSpec))) * tapTrust * coherentNb;
             const float totalAntilag = max(motionAntilag * 0.5, lumAntilag);
 
             outSpecHistLen = min(histLenS * pow(1.0 - totalAntilag, 4.0) + 1.0, 14.0);
