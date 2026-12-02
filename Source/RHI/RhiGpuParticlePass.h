@@ -53,8 +53,8 @@ public:
     static constexpr uint32_t VECTOR_FIELD_BRICK_RES = 32u;
     static constexpr uint32_t VECTOR_FIELD_INTERIOR_RES = 30u;
     static constexpr uint32_t VECTOR_FIELD_ATLAS_DEPTH = MAX_VECTOR_FIELD_SLOTS * VECTOR_FIELD_BRICK_RES;
-    static constexpr uint32_t DRAW_BUCKET_COUNT = 6u;
-    static constexpr uint32_t STANDARD_BUCKET_COUNT = 5u;
+    static constexpr uint32_t DRAW_BUCKET_COUNT = 7u;
+    static constexpr uint32_t STANDARD_BUCKET_COUNT = 6u;
 
     struct alignas(16) ShGpuParticle
     {

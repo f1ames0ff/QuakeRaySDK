@@ -15,7 +15,13 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
 
-#include "Utils.hlsli"
+#define DESC_SET_GLOBAL_UNIFORM 1
+#define DESC_SET_TLAS           2
+#define DESC_SET_VERTEX_DATA    3
+#define DESC_SET_TEXTURES       4
+
+#include "ShaderCommonHLSLFunc.hlsli"
+#include "TurbWarp.hlsli"
 #include "GpuParticles.hlsli"
 
 struct ParticleSpawnParams_BT
@@ -26,6 +32,89 @@ struct ParticleSpawnParams_BT
 [[vk::binding(0, 0)]] ConstantBuffer<ParticleSpawnParams_BT> spawnParams;
 [[vk::binding(1, 0)]] StructuredBuffer<ShParticleBurstCmd> spawnCmds;
 [[vk::binding(2, 0)]] RWStructuredBuffer<ShGpuParticle> particlePool;
+[[vk::binding(0, DESC_SET_TLAS)]] RaytracingAccelerationStructure topLevelAS;
+
+bool trySampleImpactSurfaceColor(const float3 probeOrigin, const float3 probeDir, float tMax, out float3 outAlbedo)
+{
+    outAlbedo = (float3)0.0;
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+    RayDesc rayDesc;
+    rayDesc.Origin    = probeOrigin;
+    rayDesc.Direction = probeDir;
+    rayDesc.TMin      = 0.0;
+    rayDesc.TMax      = tMax;
+
+    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, globalUniform.rayCullMaskWorld, rayDesc);
+    while (query.Proceed())
+    {
+    }
+
+    if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    {
+        return false;
+    }
+
+    if ((query.CommittedInstanceID() & uint(INSTANCE_CUSTOM_INDEX_FLAG_SKY)) != 0u)
+    {
+        return false;
+    }
+
+    const ShTriangle tr = getTriangle(
+        (int)query.CommittedInstanceIndex(),
+        (int)query.CommittedInstanceID(),
+        (int)query.CommittedGeometryIndex(),
+        (int)query.CommittedPrimitiveIndex());
+
+    float3 albedo = tr.materialColors[0].rgb;
+    const uint texIdx = tr.materials[0][MATERIAL_ALBEDO_ALPHA_INDEX];
+    if (texIdx != MATERIAL_NO_TEXTURE)
+    {
+        const float2 bary = query.CommittedTriangleBarycentrics();
+        const float3 weights = float3(1.0 - bary.x - bary.y, bary.x, bary.y);
+        const float2 uv = getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], weights));
+        albedo *= getTextureSampleLod(texIdx, uv, 0.75).rgb;
+    }
+
+    outAlbedo = albedo;
+    return true;
+}
+
+float3 sampleImpactSurfaceColor(const float3 centerOrigin, const float3 surfNormal, float jitterRadius, inout uint rng)
+{
+    const float3 surfN = safeNormalize(surfNormal);
+    float3 tU, tV;
+    gpuBuildOrthoBasis(surfN, tU, tV);
+
+    const float maxSpread = min(max(jitterRadius, 0.0) * 0.8, 0.06);
+    const float rad = maxSpread * sqrt(gpuRand01(rng));
+    const float ang = 2.0 * M_PI * gpuRand01(rng);
+    const float3 tangentOff = (tU * cos(ang) + tV * sin(ang)) * rad;
+
+    float3 sampledAlbedo = (float3)0.0;
+    if (trySampleImpactSurfaceColor(centerOrigin + tangentOff, -surfN, 0.45, sampledAlbedo))
+    {
+        return sampledAlbedo;
+    }
+
+    if (rad > 1e-5 && trySampleImpactSurfaceColor(centerOrigin, -surfN, 0.45, sampledAlbedo))
+    {
+        return sampledAlbedo;
+    }
+
+    const float3 toPoint = centerOrigin - globalUniform.cameraPosition.xyz;
+    const float toLen = length(toPoint);
+    if (toLen > 0.05)
+    {
+        const float3 viewDir = toPoint / toLen;
+        if (trySampleImpactSurfaceColor(centerOrigin - viewDir * 0.15, viewDir, 0.50, sampledAlbedo))
+        {
+            return sampledAlbedo;
+        }
+    }
+
+    return float3(-1.0, -1.0, -1.0);
+}
 
 uint findSpawnCommandIndex(uint tid, uint cmdCount)
 {
@@ -66,6 +155,10 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint rng = tid * 747796405u ^ asuint(cmd.emissionSpinClusterSeed.w) ^ (cmdIdx * 2654435761u) ^ 17u;
     (void)gpuRand01(rng);
 
+    const uint mode     = cmd.spawnRange.z & 0xFFu;
+    const uint rawFlags = cmd.spawnRange.z >> 8u;
+    const uint simFlags = rawFlags & ~((7u << 5u) | GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR);
+
     const float3 dir = gpuSampleConeDirection(cmd.dirAndCone.xyz, cmd.dirAndCone.w, rng);
     const float speed = lerp(cmd.speedAndSize.x, cmd.speedAndSize.y, gpuRand01(rng));
     const float sizeStart = lerp(cmd.speedAndSize.z, cmd.speedAndSize.w, gpuRand01(rng));
@@ -80,14 +173,31 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         jitterOffset = randDir * rad;
     }
 
+    float4 colStart = cmd.colorStart;
+    float4 colEnd   = cmd.colorEnd;
+    if ((rawFlags & GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR) != 0u)
+    {
+        const float3 sampledAlbedo = sampleImpactSurfaceColor(
+            cmd.originAndJitter.xyz, cmd.dirAndCone.xyz, cmd.originAndJitter.w, rng);
+        if (sampledAlbedo.x >= 0.0)
+        {
+            const float3 lifted = clamp(max(sampledAlbedo, (float3)0.015) * 1.9, (float3)0.035, (float3)1.25);
+            const float tone = lerp(0.86, 1.16, gpuRand01(rng));
+            const float startLum = max(getLuminance(cmd.colorStart.rgb), 1e-3);
+            const float endRatio = clamp(getLuminance(cmd.colorEnd.rgb) / startLum, 0.15, 1.2);
+            colStart = float4(lifted * tone, cmd.colorStart.a);
+            colEnd   = float4(lifted * (tone * endRatio), cmd.colorEnd.a);
+        }
+    }
+
     ShGpuParticle p;
     p.posAndAge      = float4(cmd.originAndJitter.xyz + jitterOffset, 0.0);
     p.velAndLife     = float4(dir * speed, life);
-    p.colorStart     = cmd.colorStart;
-    p.colorEnd       = cmd.colorEnd;
+    p.colorStart     = colStart;
+    p.colorEnd       = colEnd;
     p.sizeAndStretch = float4(sizeStart, sizeEnd, cmd.lifeAndScale.w, cmd.emissionSpinClusterSeed.x);
     p.physics        = cmd.physics;
-    p.meta           = uint4(cmd.spawnRange.z, cmd.spawnRange.w, asuint(cmd.emissionSpinClusterSeed.z), gpuPcgHash(rng));
+    p.meta           = uint4(mode | (simFlags << 8u), cmd.spawnRange.w, asuint(cmd.emissionSpinClusterSeed.z), gpuPcgHash(rng));
     p.spinData       = float4(2.0 * M_PI * gpuRand01(rng),
                               cmd.emissionSpinClusterSeed.y * (gpuRand01(rng) * 2.0 - 1.0),
                               0.0, 0.0);

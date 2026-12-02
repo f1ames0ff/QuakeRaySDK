@@ -114,12 +114,14 @@ RsGpuParticleFragOutput main(
         const float shade = lerp(0.78, 1.12, grain);
         texSample = float4(shade, shade, shade, 1.0);
     }
+    else if (mode == GPU_PARTICLE_MODE_NAIL_3D)
+    {
+        const float grain = smokeHash(float3(floor(inUv * 6.0), inMeta.w));
+        const float shade = lerp(0.88, 1.12, grain);
+        texSample = float4(shade, shade, shade, 1.0);
+    }
 
     const float alpha = saturate(inColor.a * texSample.a);
-    if (mode == GPU_PARTICLE_MODE_RETRO_SQUARE && alpha < 0.5)
-    {
-        discard;
-    }
     if (alpha <= 1e-4)
     {
         discard;
@@ -136,8 +138,15 @@ RsGpuParticleFragOutput main(
         lf.shY  = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
         lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
 
-        const float3 shNormal = mode == GPU_PARTICLE_MODE_DEBRIS_3D ? safeNormalize(inNormal) : (float3)0.0;
-        const float3 ambient = q2SHToIrradiance(lf, shNormal) * 0.25;
+        const float3 shNormal =
+            (mode == GPU_PARTICLE_MODE_DEBRIS_3D || mode == GPU_PARTICLE_MODE_NAIL_3D)
+                ? safeNormalize(inNormal)
+                : (float3)0.0;
+        const float ambientScale =
+            (mode == GPU_PARTICLE_MODE_NAIL_3D && textureIndex != MATERIAL_NO_TEXTURE)
+                ? 0.85
+                : 0.25;
+        const float3 ambient = q2SHToIrradiance(lf, shNormal) * ambientScale;
         lightFactor = max(inLit + ambient, (float3)0.015);
     }
 
