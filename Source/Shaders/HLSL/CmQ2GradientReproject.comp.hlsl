@@ -188,6 +188,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
         if (cluster_curr == cluster_prev && dist_depth < 0.1 && dot_geo_normals > 0.9)
         {
+            const float3 pos_curr = framebufSurfacePosition.Load(p).xyz;
+            const float3 pos_prev = framebufSurfacePosition_Prev_Sampled.Load(int3(pp, 0)).xyz;
+            const float pos_tol = max(0.015, 0.015 * abs(depth_curr));
+            if (length(pos_curr - pos_prev) > pos_tol)
+            {
+                continue;
+            }
+
             const float3 albedo_curr = framebufAlbedo_Sampled.Load(int3(getRegularPixFromCheckerboardPix(p), 0)).rgb;
             const float3 albedo_prev = framebufAlbedo_Prev_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pp), 0)).rgb;
             const float albedo_tol = has_jitter ? 0.12 : 0.01;

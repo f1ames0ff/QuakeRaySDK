@@ -672,9 +672,9 @@ struct SmokeHarness
             }
 
             const float movingEye[3] = {
-                eye[0] + 0.01f * float(i % 4u),
+                eye[0] + (m_eyeStepZ == 0.0f ? 0.01f * float(i % 4u) : 0.0f),
                 eye[1] + m_eyeStepY * float(i % 2u),
-                eye[2],
+                eye[2] + m_eyeStepZ * float(i),
             };
             if (!SubmitFrame(movingEye, pIllum, renderWidth, renderHeight))
             {
@@ -705,7 +705,9 @@ struct SmokeHarness
 
     uint32_t ValidationErrors() const { return m_validationErrors; }
     QrInstance Instance() const { return m_instance; }
+    uint32_t FrameCounter() const { return m_frameCounter; }
     void SetEyeStepY(float stepY) { m_eyeStepY = stepY; }
+    void SetEyeStepZ(float stepZ) { m_eyeStepZ = stepZ; }
 
     template <typename UploadLightsFn>
     bool CollectRayStats(const float eye[3], const QrDrawFrameIlluminationParams *pIllum,
@@ -1040,6 +1042,7 @@ private:
     bool m_readbackActive = false;
     uint32_t m_debugDrawFlags = 0u;
     float m_eyeStepY = 0.0f;
+    float m_eyeStepZ = 0.0f;
     std::vector<uint8_t> m_readbackRaw;
 };
 
@@ -2026,17 +2029,18 @@ bool RunScenario12W32IndirectSpecular(SmokeHarness &h)
            CheckFlashAndSilhouetteReset(h, illum);
 }
 
-bool UploadFirstPersonBevelStrip(QrInstance instance, QrMaterial mat, uint64_t uniqueID)
+bool UploadFirstPersonBevelStrip(QrInstance instance, QrMaterial mat, uint64_t uniqueID,
+                                 float zOffset, float roughness)
 {
     // Two slightly angled dark brushed semi-metal facets mimicking a curved weapon barrel bevel.
     QrVertex verts[6] = {};
     const float coords[6][3] = {
-        { -0.22f, 0.72f, 1.11f },
-        {  0.00f, 0.72f, 1.14f },
-        {  0.22f, 0.72f, 1.11f },
-        { -0.22f, 1.35f, 1.07f },
-        {  0.00f, 1.35f, 1.10f },
-        {  0.22f, 1.35f, 1.07f },
+        { -0.22f, 0.72f, 0.51f + zOffset },
+        {  0.00f, 0.72f, 0.54f + zOffset },
+        {  0.22f, 0.72f, 0.51f + zOffset },
+        { -0.22f, 1.35f, 0.47f + zOffset },
+        {  0.00f, 1.35f, 0.50f + zOffset },
+        {  0.22f, 1.35f, 0.47f + zOffset },
     };
     const float normals[6][3] = {
         { -0.22f, 0.06f, 0.973f },
@@ -2073,7 +2077,7 @@ bool UploadFirstPersonBevelStrip(QrInstance instance, QrMaterial mat, uint64_t u
     geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     geom.geomMaterial.layerMaterials[0] = mat;
     geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
-    geom.defaultRoughness = 0.16f;
+    geom.defaultRoughness = roughness;
     geom.defaultMetallicity = 0.50f;
     MakeIdentityTransform(geom.transform);
     return CheckQr(qrUploadGeometry(instance, &geom), "upload first-person bevel strip");
@@ -2120,16 +2124,7 @@ bool UploadLampTargetStrip(QrInstance instance, QrMaterial mat, uint64_t uniqueI
 
 bool RunScenario12cViewmodelGrazingSpecularNoSalt(SmokeHarness &h)
 {
-    const float eye[3] = { 0.0f, 0.2f, 1.3f };
-    auto uploadBevelScene = [&](uint32_t) -> bool {
-        const float spotPos[3] = { 0.0f, 3.8f, 2.4f };
-        const float spotDir[3] = { 0.0f, 1.0f, 0.0f };
-        const float lampCol[3] = { 140.0f, 110.0f, 35.0f };
-        return UploadFirstPersonBevelStrip(h.Instance(), h.WhiteMat(), 0x4000000000009750ull) &&
-               UploadLampTargetStrip(h.Instance(), h.WhiteMat(), 0x4000000000009751ull) &&
-               UploadDirectionalSpot(h.Instance(), 9752ull, spotPos, spotDir, lampCol);
-    };
-
+    const float eye[3] = { 0.0f, 0.2f, 0.70f };
     QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
     illum.lightGridEnabled = 1u;
     illum.restirEnabled = QR_TRUE;
@@ -2142,22 +2137,49 @@ bool RunScenario12cViewmodelGrazingSpecularNoSalt(SmokeHarness &h)
     illum.ssdoStrength = 1.0f;
     illum.ssdoRadius = 0.45f;
 
-    Rgba16fImage img;
-    if (!h.RunFramesAndCapture(24u, eye, &illum, kWidth, kHeight, false, uploadBevelScene, img))
+    const float roughnessCases[2] = { 0.01f, 0.16f };
+    const float zStep = 0.06f;
+    h.SetEyeStepZ(zStep);
+
+    bool ok = true;
+    for (float rough : roughnessCases)
     {
-        return false;
+        const uint32_t baseFrame = h.FrameCounter();
+        auto uploadBevelScene = [&](uint32_t frameIdx) -> bool {
+            const float zOff = zStep * float(frameIdx - baseFrame);
+            const float spotPos[3] = { 0.0f, 3.8f, 2.4f };
+            const float spotDir[3] = { 0.0f, 1.0f, 0.0f };
+            const float lampCol[3] = { 140.0f, 110.0f, 35.0f };
+            return UploadFirstPersonBevelStrip(h.Instance(), h.WhiteMat(), 0x4000000000009750ull, zOff, rough) &&
+                   UploadLampTargetStrip(h.Instance(), h.WhiteMat(), 0x4000000000009751ull) &&
+                   UploadDirectionalSpot(h.Instance(), 9752ull, spotPos, spotDir, lampCol);
+        };
+
+        Rgba16fImage img;
+        if (!h.RunFramesAndCapture(16u, eye, &illum, kWidth, kHeight, false, uploadBevelScene, img))
+        {
+            ok = false;
+            break;
+        }
+
+        const RoiStats bevelRoi = AnalyzeRoi(img, 285u, 240u, 355u, 265u);
+        std::printf("Scenario 12c (FirstPerson Jump Specular r=%.2f): mean=%.4f max=%.4f salt=%.2f vuidErrs=%u\n",
+                    rough, bevelRoi.meanLum, bevelRoi.maxLum, bevelRoi.maxImpulseRatio, h.ValidationErrors());
+
+        if (!Require(bevelRoi.nonFiniteCount == 0u && bevelRoi.pixelCount > 0u,
+                     "Scenario 12c bevel strip ROI rendered cleanly with finite pixels") ||
+            !Require(bevelRoi.maxImpulseRatio < 1.30,
+                     "Scenario 12c jumping first-person bevel has zero 3x3 pepper holes or specular salt") ||
+            !Require(h.ValidationErrors() == 0u,
+                     "Scenario 12c zero Vulkan/NVRHI validation errors"))
+        {
+            ok = false;
+            break;
+        }
     }
 
-    const RoiStats bevelRoi = AnalyzeRoi(img, 285u, 240u, 355u, 265u);
-    std::printf("Scenario 12c (FirstPerson Grazing Specular No-Salt): mean=%.4f max=%.4f salt=%.2f vuidErrs=%u\n",
-                bevelRoi.meanLum, bevelRoi.maxLum, bevelRoi.maxImpulseRatio, h.ValidationErrors());
-
-    return Require(bevelRoi.nonFiniteCount == 0u && bevelRoi.pixelCount > 0u,
-                   "Scenario 12c bevel strip ROI rendered cleanly with finite pixels") &&
-           Require(bevelRoi.maxImpulseRatio < 1.35,
-                   "Scenario 12c grazing first-person semi-metal bevel has zero specular salt spikes") &&
-           Require(h.ValidationErrors() == 0u,
-                   "Scenario 12c zero Vulkan/NVRHI validation errors");
+    h.SetEyeStepZ(0.0f);
+    return ok;
 }
 
 bool UploadDynamicPomPanel(QrInstance instance, QrMaterial pomMat, uint64_t uniqueID)

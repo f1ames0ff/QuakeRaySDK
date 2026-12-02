@@ -341,7 +341,13 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
         return;
     }
 
-    const float3 hitSurfPos = g_specSurfacePosition.Load(int3(hitCb, 0)).xyz;
+    const float hitSceneDepth = g_specViewDepth.Load(int3(hitCb, 0)).r;
+    if (!(hitSceneDepth > 0.0 && hitSceneDepth <= globalUniform.rayLength))
+    {
+        return;
+    }
+    const float3 hitPrimaryDir = safeNormalize(getRayDir(getPixelUVWithJitter(hitReg)));
+    const float3 hitSurfPos = camPos + hitPrimaryDir * hitSceneDepth;
     const float3 hitRayPos = origin + rayDir * hitT;
     if (length(hitSurfPos - hitRayPos) > max(0.35, 0.12 * length(hitRayPos - camPos)))
     {
@@ -468,13 +474,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const float4 surfPosEnc = g_specSurfacePosition.Load(int3(cbPix, 0));
-    const float3 surfPos = surfPosEnc.xyz;
     const uint instCustomIndex = asuint(surfPosEnc.a);
+    const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
+    const float3 surfPos = (viewDepth > 0.0)
+        ? (globalUniform.cameraPosition.xyz + primaryRayDir * viewDepth)
+        : surfPosEnc.xyz;
     const float3 surfNormal = decodeNormal(g_specNormal.Load(int3(cbPix, 0)).r);
     const float3 surfNormalGeom = decodeNormal(g_specNormalGeometry.Load(int3(cbPix, 0)).r);
     const float2 metalRough = g_specMetallicRoughness.Load(int3(cbPix, 0)).xy;
     const float surfRoughness = metalRough.y;
-    const float3 toViewerDir = safeNormalize(-g_specViewDirection.Load(int3(cbPix, 0)).xyz);
+    const float3 toViewerDir = (viewDepth > 0.0)
+        ? (-primaryRayDir)
+        : safeNormalize(-g_specViewDirection.Load(int3(cbPix, 0)).xyz);
     const float3 albedo = g_specAlbedo.Load(int3(regPix, 0)).rgb;
     const uint cluster = g_specCluster.Load(int3(cbPix, 0)).r;
     const float3 giDiffuse = decodeE5B9G9R9(g_specGiDiffuse.Load(int3(regPix, 0)).r);
@@ -499,9 +510,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float oneOverPdfSpec = 1.0;
     const float effRough = max(surfRoughness, 0.02);
+    const float mirrorTighten = smoothstep(0.005, 0.03, surfRoughness);
     const float uLobeX = (globalUniform.antiFireflyEnabled != 0u)
-        ? (uSpec.x * lerp(0.96, 0.45, smoothstep(0.025, 0.32, surfRoughness)))
-        : uSpec.x;
+        ? (uSpec.x * mirrorTighten * lerp(0.96, 0.45, smoothstep(0.025, 0.32, surfRoughness)))
+        : (uSpec.x * mirrorTighten);
     const float3 specDir = sampleSmithGGX(surfNormal, toViewerDir, effRough, uLobeX, uSpec.y, oneOverPdfSpec);
     const float nl = dot(surfNormal, specDir);
     const float ngl = dot(surfNormalGeom, specDir);
@@ -590,17 +602,21 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         nl * evalBRDFSmithGGX(surfNormal, toViewerDir, specDir, effRough, specColor) * oneOverPdfSpec,
         (float3)0.0, (float3)2.0);
     float3 contrib = hitRad * specWeight;
-    if (globalUniform.antiFireflyEnabled != 0u && surfRoughness > 0.025)
+    if (globalUniform.antiFireflyEnabled != 0u)
     {
         const float metalBoost = lerp(1.0, 2.2, metalRough.x * saturate(getLuminance(albedo) * 2.5));
         const float screenSpecShoulder =
-            lerp(3.2, 0.35, smoothstep(0.025, 0.22, surfRoughness)) * metalBoost;
+            lerp(4.0, 0.35, smoothstep(0.0, 0.22, surfRoughness)) * metalBoost;
         contrib = specSoftClampRadiance(contrib, screenSpecShoulder);
     }
     const float3 rawDemod = demodulateSpecular(contrib, specColor);
-    const float3 demodSpec = (globalUniform.antiFireflyEnabled != 0u)
+    float3 demodSpec = (globalUniform.antiFireflyEnabled != 0u)
         ? q2RegularizeDemodulatedSpecular(rawDemod, surfRoughness)
         : min(max(rawDemod, (float3)0.0), (float3)32768.0);
+    if (globalUniform.antiFireflyEnabled != 0u)
+    {
+        demodSpec = specSoftClampRadiance(demodSpec, 28.0);
+    }
 
     g_specOutRaw[specPix] = float4(all(isfinite(demodSpec)) ? max(demodSpec, (float3)0.0) : (float3)0.0, specHitDist);
 }
