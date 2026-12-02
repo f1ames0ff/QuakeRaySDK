@@ -1715,9 +1715,10 @@ void NvrhiFrameSkeleton::ConfigureGpuParticleOverlay(uint32_t frameIndex,
     nvrhi::IBindingSet *pRayStatsSet = rtPrimaryPass->GetRayStatsSet(frameIndex).Get();
     RhiGpuParticlePass *pPass = gpuParticlePass;
     RhiIdTech8GiPass *pGiPass = idTech8GiPass;
+    RhiProceduralSkyPass *pSkyPass = proceduralSkyPass;
 
     rasterOverlayPass->SetCustomOverlayCallback(
-        [pPass, pGiPass, frameIndex, pUniform, pTopLevel, pLightSet, pRayStatsSet](
+        [pPass, pGiPass, pSkyPass, frameIndex, pUniform, pTopLevel, pLightSet, pRayStatsSet](
             const RhiRasterOverlayPass::CustomOverlayDrawContext &ctx) {
             RhiGpuParticlePass::RenderInputs ri = {};
             ri.frameIndex = frameIndex;
@@ -1730,6 +1731,8 @@ void NvrhiFrameSkeleton::ConfigureGpuParticleOverlay(uint32_t frameIndex,
             ri.pPongHfTexture = ctx.pPongHfTexture;
             ri.pGiDiffuseTexture = pGiPass != nullptr ? pGiPass->GetCurrentDiffuseTexture(frameIndex) : nullptr;
             ri.pSsdoTexture = pGiPass != nullptr ? pGiPass->GetCurrentSsdoTexture(frameIndex) : nullptr;
+            ri.pSkyCubemapTexture = (pSkyPass != nullptr && pSkyPass->IsCreated()) ? pSkyPass->GetCubemapTexture() : nullptr;
+            ri.pSkyCubemapSampler = (pSkyPass != nullptr && pSkyPass->IsCreated()) ? pSkyPass->GetCubemapSampler() : nullptr;
             ri.pUniformBuffer = pUniform;
             ri.pTonemappingBuffer = ctx.pTonemappingBuffer;
             ri.pTopLevel = pTopLevel;
