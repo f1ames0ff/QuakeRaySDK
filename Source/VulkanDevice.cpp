@@ -1064,13 +1064,14 @@ static void FillUniformTonemappingAndSky(ShGlobalUniform *gu,
 }
 
 static uint32_t CompactLocalLightVolumes(const QrDrawFrameIlluminationParams &illum,
-                                         float (&outAllLocalParams)[QR_LIGHT_VOLUME_MAX_LOCAL * 4u],
+                                         QrLightVolumeLocal (&outVolumes)[QR_LIGHT_VOLUME_MAX_LOCAL],
                                          float (&outUniformLocalParams)[32])
 {
     const uint32_t requested = std::min<uint32_t>(illum.lightVolumeLocalCount, QR_LIGHT_VOLUME_MAX_LOCAL);
     uint32_t activeCount = 0u;
 
-    std::fill_n(outAllLocalParams, QR_LIGHT_VOLUME_MAX_LOCAL * 4u, 0.0f);
+    std::fill_n(outVolumes, QR_LIGHT_VOLUME_MAX_LOCAL, QrLightVolumeLocal{});
+    std::fill_n(outUniformLocalParams, 32u, 0.0f);
 
     for (uint32_t i = 0; i < requested; i++)
     {
@@ -1078,28 +1079,44 @@ static uint32_t CompactLocalLightVolumes(const QrDrawFrameIlluminationParams &il
         const bool validOrigin = std::isfinite(src.origin.data[0]) &&
                                  std::isfinite(src.origin.data[1]) &&
                                  std::isfinite(src.origin.data[2]);
-        if (!validOrigin || !std::isfinite(src.bounds) || !(src.bounds > 0.0f))
+        if (!validOrigin)
         {
             continue;
         }
 
-        float *dst = &outAllLocalParams[activeCount * 4u];
-        dst[0] = src.origin.data[0];
-        dst[1] = src.origin.data[1];
-        dst[2] = src.origin.data[2];
-        dst[3] = src.bounds;
-        activeCount++;
-    }
+        const bool hasHalf = std::isfinite(src.halfExtents.data[0]) && src.halfExtents.data[0] > 0.0f &&
+                             std::isfinite(src.halfExtents.data[1]) && src.halfExtents.data[1] > 0.0f &&
+                             std::isfinite(src.halfExtents.data[2]) && src.halfExtents.data[2] > 0.0f;
+        const bool hasBounds = std::isfinite(src.bounds) && src.bounds > 0.0f;
+        if (!hasHalf && !hasBounds)
+        {
+            continue;
+        }
 
-    const uint32_t uniformCount = std::min(activeCount, 8u);
-    if (uniformCount > 0u)
-    {
-        std::copy_n(outAllLocalParams, uniformCount * 4u, outUniformLocalParams);
-    }
-    for (uint32_t i = uniformCount; i < 8u; i++)
-    {
-        float *dst = &outUniformLocalParams[i * 4u];
-        dst[0] = dst[1] = dst[2] = dst[3] = 0.0f;
+        QrLightVolumeLocal &dst = outVolumes[activeCount];
+        dst.origin = src.origin;
+        if (hasHalf)
+        {
+            dst.halfExtents = src.halfExtents;
+            dst.bounds = 2.0f * std::max({ dst.halfExtents.data[0], dst.halfExtents.data[1],
+                                           dst.halfExtents.data[2] });
+        }
+        else
+        {
+            dst.bounds = src.bounds;
+            const float half = src.bounds * 0.5f;
+            dst.halfExtents = { { half, half, half } };
+        }
+
+        if (activeCount < 8u)
+        {
+            float *uni = &outUniformLocalParams[activeCount * 4u];
+            uni[0] = dst.origin.data[0];
+            uni[1] = dst.origin.data[1];
+            uni[2] = dst.origin.data[2];
+            uni[3] = dst.bounds;
+        }
+        activeCount++;
     }
 
     return activeCount;
@@ -1137,11 +1154,11 @@ void FillConfiguredIdTech8Uniforms(ShGlobalUniform *gu,
                                    RhiRtDirectPass *rtDirectPass)
 {
     const bool volumeSplitReady = rtDirectPass != nullptr && rtDirectPass->IsVolumeSplitReady();
-    float allLocalParams[QR_LIGHT_VOLUME_MAX_LOCAL * 4u] = {};
-    const uint32_t localVolumeCount = CompactLocalLightVolumes(illum, allLocalParams, gu->lightVolumeLocalParams);
+    QrLightVolumeLocal allLocalVolumes[QR_LIGHT_VOLUME_MAX_LOCAL] = {};
+    const uint32_t localVolumeCount = CompactLocalLightVolumes(illum, allLocalVolumes, gu->lightVolumeLocalParams);
     if (rtDirectPass != nullptr)
     {
-        rtDirectPass->SetLocalLightVolumes(localVolumeCount, allLocalParams);
+        rtDirectPass->SetLocalLightVolumes(localVolumeCount, allLocalVolumes);
     }
 
     gu->lightVolumeParams[0] = illum.lightVolumeEnabled != 0 ? 1.0f : 0.0f;
@@ -3692,6 +3709,28 @@ void VulkanDevice::GetLightGridTail(uint32_t cell, QrLightGridTailEntry *pEntrie
                                     uint32_t maxCount, uint32_t *pCount)
 {
     scene->GetLightManager()->GetLightGridTail(cell, pEntries, pBeta, maxCount, pCount);
+}
+
+void VulkanDevice::SetLightGridReachOverrides(const uint64_t *pLightUniqueIds, const float *pReaches,
+                                              uint32_t count)
+{
+    if (scene == nullptr || scene->GetLightManager() == nullptr)
+    {
+        return;
+    }
+    if (count == 0u || pLightUniqueIds == nullptr || pReaches == nullptr)
+    {
+        scene->GetLightManager()->SetGridReachOverrides(nullptr, nullptr, 0u);
+        return;
+    }
+
+    const uint32_t clampedCount = std::min<uint32_t>(count, Q2_LIGHT_GRID_SOURCE_CAPACITY);
+    std::vector<float> scaledReaches(clampedCount);
+    for (uint32_t i = 0u; i < clampedCount; i++)
+    {
+        scaledReaches[i] = spatialFrame.Length(pReaches[i]);
+    }
+    scene->GetLightManager()->SetGridReachOverrides(pLightUniqueIds, scaledReaches.data(), clampedCount);
 }
 
 void VulkanDevice::UploadWorldLights(const QrWorldLightsUploadInfo *pInfo)

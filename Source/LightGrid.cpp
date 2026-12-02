@@ -98,9 +98,21 @@ SourceBox ComputeSourceBox(const LightGridSource &source, const float origin[3],
 
     for (int axis = 0; axis < 3; axis++)
     {
+        float loWorld = 0.0f;
+        float hiWorld = 0.0f;
         const float value = std::isfinite(source.origin[axis]) ? source.origin[axis] : 0.0f;
-        const int low = int(std::floor((double(value - influence - origin[axis])) / double(cellSize)));
-        const int high = int(std::floor((double(value + influence - origin[axis])) / double(cellSize)));
+        loWorld = value - influence;
+        hiWorld = value + influence;
+        if (source.obb.active)
+        {
+            const float worldHalf = std::fabs(source.obb.axisX[axis]) * source.obb.halfExtents[0] +
+                                    std::fabs(source.obb.axisY[axis]) * source.obb.halfExtents[1] +
+                                    std::fabs(source.obb.axisZ[axis]) * source.obb.halfExtents[2];
+            loWorld = std::max(loWorld, source.obb.center[axis] - worldHalf);
+            hiWorld = std::min(hiWorld, source.obb.center[axis] + worldHalf);
+        }
+        const int low = int(std::floor(double(loWorld - origin[axis]) / double(cellSize)));
+        const int high = int(std::floor(double(hiWorld - origin[axis]) / double(cellSize)));
         box.lo[axis] = std::max(0, low);
         box.hi[axis] = std::min(int(LightGrid::kDim) - 1, high);
         if (box.lo[axis] > box.hi[axis])
@@ -135,6 +147,8 @@ void VisitSourceCells(const LightGridSource &source, const float origin[3], floa
         return;
     }
 
+    const float halfCell = cellSize * 0.5f;
+    const float cellHalfVec[3] = { halfCell, halfCell, halfCell };
     for (int z = box.lo[2]; z <= box.hi[2]; z++)
     {
         for (int y = box.lo[1]; y <= box.hi[1]; y++)
@@ -145,6 +159,18 @@ void VisitSourceCells(const LightGridSource &source, const float origin[3], floa
                 const double dist2 = CellDistSquared(source, origin, cellSize, coord);
                 if (dist2 <= double(box.influence2))
                 {
+                    if (source.obb.active)
+                    {
+                        const float cellCenter[3] = {
+                            origin[0] + (float(x) + 0.5f) * cellSize,
+                            origin[1] + (float(y) + 0.5f) * cellSize,
+                            origin[2] + (float(z) + 0.5f) * cellSize,
+                        };
+                        if (!LightGrid::IntersectsObbAabb(source.obb, cellCenter, cellHalfVec))
+                        {
+                            continue;
+                        }
+                    }
                     const uint32_t local = uint32_t((z * int(LightGrid::kDim) + y) * int(LightGrid::kDim) + x);
                     const float mass = float(box.power / (dist2 + box.scale));
                     visitor(cellBase + local, mass);
@@ -200,6 +226,71 @@ void BuildCellFastAndTail(uint32_t cellIndex, LightGrid::Candidate *cellCandidat
 }
 
 } // namespace
+
+bool LightGrid::IntersectsObbAabb(const LightGridObb &obb, const float boxCenter[3], const float boxHalf[3])
+{
+    if (!obb.active)
+    {
+        return true;
+    }
+
+    constexpr float kSatEps = 1.0e-4f;
+    const float d[3] = {
+        boxCenter[0] - obb.center[0],
+        boxCenter[1] - obb.center[1],
+        boxCenter[2] - obb.center[2],
+    };
+    const float *const axes[3] = { obb.axisX, obb.axisY, obb.axisZ };
+    float absU[3][3] = {};
+    for (int j = 0; j < 3; j++)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            absU[j][i] = std::fabs(axes[j][i]) + kSatEps;
+        }
+    }
+
+    for (int i = 0; i < 3; i++)
+    {
+        const float rB = absU[0][i] * obb.halfExtents[0] +
+                         absU[1][i] * obb.halfExtents[1] +
+                         absU[2][i] * obb.halfExtents[2];
+        if (std::fabs(d[i]) > boxHalf[i] + rB)
+        {
+            return false;
+        }
+    }
+
+    for (int j = 0; j < 3; j++)
+    {
+        const float projD = d[0] * axes[j][0] + d[1] * axes[j][1] + d[2] * axes[j][2];
+        const float rA = boxHalf[0] * absU[j][0] + boxHalf[1] * absU[j][1] + boxHalf[2] * absU[j][2];
+        if (std::fabs(projD) > rA + obb.halfExtents[j])
+        {
+            return false;
+        }
+    }
+
+    for (int i = 0; i < 3; i++)
+    {
+        const int i1 = (i + 1) % 3;
+        const int i2 = (i + 2) % 3;
+        for (int j = 0; j < 3; j++)
+        {
+            const int j1 = (j + 1) % 3;
+            const int j2 = (j + 2) % 3;
+            const float lhs = std::fabs(d[i2] * axes[j][i1] - d[i1] * axes[j][i2]);
+            const float rA = boxHalf[i1] * absU[j][i2] + boxHalf[i2] * absU[j][i1];
+            const float rB = obb.halfExtents[j1] * absU[j2][i] + obb.halfExtents[j2] * absU[j1][i];
+            if (lhs > rA + rB)
+            {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
 
 void LightGrid::Reset()
 {

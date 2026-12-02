@@ -211,6 +211,7 @@
 #define Q2_LIGHT_GRID_HEADER_WORDS (64)
 #define Q2_LIGHT_GRID_SOURCE_CAPACITY (4096)
 #define Q2_LIGHT_GRID_SOURCE_STRIDE (32)
+#define Q2_LIGHT_GRID_OBB_STRIDE (64)
 #define Q2_LIGHT_GRID_TAIL_STRIDE (8)
 #define COMPUTE_Q2_LIGHT_LIST_GROUP_SIZE_X (64)
 #define PORTAL_INDEX_NONE (63)
@@ -490,6 +491,14 @@ struct ShLightGridSource
     float power;
     uint lightIndex;
     uint pad;
+};
+
+struct ShLightGridObb
+{
+    float4 centerFlags;
+    float4 axisXExtent;
+    float4 axisYExtent;
+    float4 axisZExtent;
 };
 
 struct ShLightGridTail

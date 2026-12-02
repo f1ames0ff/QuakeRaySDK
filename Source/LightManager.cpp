@@ -41,6 +41,7 @@ constexpr uint32_t kLightArrayMaxSize = LightManager::LIGHT_ARRAY_ENTRY_COUNT;
 
 static_assert(sizeof(QrDtalMemberUpload) == sizeof(ShDtalMember), "the DTAL member upload record has to match the shader layout");
 static_assert(sizeof(ShLightGridSource) == Q2_LIGHT_GRID_SOURCE_STRIDE, "the grid source record has to match the shader stride");
+static_assert(sizeof(ShLightGridObb) == Q2_LIGHT_GRID_OBB_STRIDE, "the grid OBB record has to match the shader stride");
 static_assert(sizeof(ShLightGridTail) == Q2_LIGHT_GRID_TAIL_STRIDE, "the grid tail reservoir record has to be 8 bytes");
 static_assert(sizeof(ShQ2LightTail) == 16, "the overflow tail entry is one 16-byte record");
 static_assert(LightManager::DTAL_MEMBER_CAPACITY <= QR_DTAL_MAX_UPLOAD_MEMBERS, "renderer member capacity is part of the public budget");
@@ -1481,6 +1482,7 @@ qray::LightManager::Buffers qray::LightManager::GetBuffers() const
         lightGridIds.GetBuffer(),
         lightGridHeader->GetDeviceLocal(),
         lightGridSources->GetDeviceLocal(),
+        lightGridObbs->GetDeviceLocal(),
         lightGridCounts.GetBuffer(),
         lightGridTail.GetBuffer(),
     };
@@ -1961,6 +1963,12 @@ void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllo
                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                              "Q2 light grid sources");
 
+    lightGridObbs = std::make_shared<AutoBuffer>(device, allocator);
+    lightGridObbs->Create(sizeof(ShLightGridObb) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                          "Q2 light grid OBBs");
+
     lightGridCounts.Init(allocator, sizeof(uint32_t) * Q2_LIGHT_GRID_CELLS,
                          kGpuGridUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light grid counts");
 
@@ -2056,6 +2064,11 @@ void qray::LightManager::FillGridFrameCopies(uint32_t frame, FrameCopies &copies
             lightGridSources->GetStaging(frame),
             sizeof(ShLightGridSource) * publishedGridSources[frame],
         };
+        copies.gridObbs =
+        {
+            lightGridObbs->GetStaging(frame),
+            sizeof(ShLightGridObb) * publishedGridSources[frame],
+        };
     }
 }
 
@@ -2142,9 +2155,16 @@ uint32_t ComputeLightGridCascadeMask(const LightGridSource &source, const float 
     const float influenceSq = influence * influence;
 
     float pos[3] = {};
+    float obbWorldHalf[3] = {};
     for (int axis = 0; axis < 3; axis++)
     {
         pos[axis] = std::isfinite(source.origin[axis]) ? source.origin[axis] : 0.0f;
+        if (source.obb.active)
+        {
+            obbWorldHalf[axis] = std::fabs(source.obb.axisX[axis]) * source.obb.halfExtents[0] +
+                                 std::fabs(source.obb.axisY[axis]) * source.obb.halfExtents[1] +
+                                 std::fabs(source.obb.axisZ[axis]) * source.obb.halfExtents[2];
+        }
     }
 
     uint32_t mask = 0u;
@@ -2152,14 +2172,24 @@ uint32_t ComputeLightGridCascadeMask(const LightGridSource &source, const float 
     {
         const float halfBounds = LightGrid::kBaseCell * float(1u << cascade) * float(LightGrid::kDim) * 0.5f;
         float distSq = 0.0f;
+        bool obbSeparated = false;
         for (int axis = 0; axis < 3; axis++)
         {
             const float delta = std::max(0.0f, std::fabs(pos[axis] - snapOrigin[axis]) - halfBounds);
             distSq += delta * delta;
+            if (source.obb.active &&
+                std::fabs(source.obb.center[axis] - snapOrigin[axis]) > halfBounds + obbWorldHalf[axis])
+            {
+                obbSeparated = true;
+            }
         }
-        if (distSq <= influenceSq)
+        if (distSq <= influenceSq && !obbSeparated)
         {
-            mask |= (1u << cascade);
+            const float cascadeHalfVec[3] = { halfBounds, halfBounds, halfBounds };
+            if (!source.obb.active || LightGrid::IntersectsObbAabb(source.obb, snapOrigin, cascadeHalfVec))
+            {
+                mask |= (1u << cascade);
+            }
         }
     }
     return mask;
@@ -2306,6 +2336,266 @@ uint32_t ComputeLightGridDirectionalBits(const ShLightEncoded &encoded, const fl
     }
 }
 
+void FinalizePlanarObbFromSpan(const float origin[3], const float axisX[3], const float axisY[3],
+                               const float axisZ[3], const float minLocal[3], const float maxLocal[3],
+                               LightGridObb &outObb)
+{
+    outObb.active = true;
+    std::memcpy(outObb.axisX, axisX, sizeof(outObb.axisX));
+    std::memcpy(outObb.axisY, axisY, sizeof(outObb.axisY));
+    std::memcpy(outObb.axisZ, axisZ, sizeof(outObb.axisZ));
+
+    const float mid[3] = {
+        0.5f * (minLocal[0] + maxLocal[0]),
+        0.5f * (minLocal[1] + maxLocal[1]),
+        0.5f * (minLocal[2] + maxLocal[2]),
+    };
+    for (int axis = 0; axis < 3; axis++)
+    {
+        outObb.center[axis] = origin[axis] +
+            axisX[axis] * mid[0] + axisY[axis] * mid[1] + axisZ[axis] * mid[2];
+        outObb.halfExtents[axis] = std::max(1.0e-3f, 0.5f * (maxLocal[axis] - minLocal[axis]));
+    }
+}
+
+float ComputeConeSinOuter(float rawCosOuter)
+{
+    const float cosOuter = std::max(0.0f, SafePositiveFloat(rawCosOuter) - 0.025f);
+    return std::sqrt(std::max(0.0f, 1.0f - cosOuter * cosOuter));
+}
+
+void ExpandBoundsWithPoint(const float rel[3], const float axisX[3], const float axisY[3],
+                           const float axisZ[3], float ioMin[3], float ioMax[3])
+{
+    const float coords[3] = {
+        Utils::Dot(rel, axisX),
+        Utils::Dot(rel, axisY),
+        Utils::Dot(rel, axisZ),
+    };
+    for (int axis = 0; axis < 3; axis++)
+    {
+        ioMin[axis] = std::min(ioMin[axis], coords[axis]);
+        ioMax[axis] = std::max(ioMax[axis], coords[axis]);
+    }
+}
+
+bool TryBuildSpotSourceObb(const ShLightEncoded &encoded, const LightGridSource &source, LightGridObb &outObb)
+{
+    float axisZ[3] = {};
+    if (!TryNormalizeFloat3(encoded.data_1, axisZ) ||
+        !std::isfinite(encoded.data_2[1]) || !(encoded.data_2[1] >= 0.0f))
+    {
+        return false;
+    }
+
+    const float fallbackHint[3] = { 1.0f, 0.0f, 0.0f };
+    float axisX[3] = {};
+    float axisY[3] = {};
+    BuildPlaneOrthonormalBasis(fallbackHint, axisZ, axisX, axisY);
+
+    const float reach = SafePositiveFloat(source.reach);
+    const float radius = SafePositiveFloat(source.radius);
+    const float margin = LightGrid::kInfluenceMargin;
+    const float sinOuter = ComputeConeSinOuter(encoded.data_2[1]);
+    const float lateral = (reach + radius) * sinOuter + radius + margin;
+    const float minLocal[3] = { -lateral, -lateral, -(radius + margin * 0.25f) };
+    const float maxLocal[3] = { lateral, lateral, reach + radius + margin };
+    FinalizePlanarObbFromSpan(source.origin, axisX, axisY, axisZ, minLocal, maxLocal, outObb);
+    return true;
+}
+
+bool TryBuildTexturedAreaSourceObb(const ShLightEncoded &encoded, const LightGridSource &source,
+                                   LightGridObb &outObb)
+{
+    float axisZ[3] = {};
+    const int vertCount = std::clamp(static_cast<int>(std::lround(encoded.data_2[3])), 0,
+                                     MAX_TEXTURED_AREA_LIGHT_VERTS);
+    if (vertCount <= 0 || !TryNormalizeFloat3(encoded.data_7, axisZ))
+    {
+        return false;
+    }
+
+    float axisX[3] = {};
+    float axisY[3] = {};
+    BuildPlaneOrthonormalBasis(encoded.data_0, axisZ, axisX, axisY);
+
+    float minLocal[3] = { 1e30f, 1e30f, 1e30f };
+    float maxLocal[3] = { -1e30f, -1e30f, -1e30f };
+    const float *const uvSlots[4] = { encoded.data_3, encoded.data_4, encoded.data_5, encoded.data_6 };
+    for (int v = 0; v < vertCount; v++)
+    {
+        const float *uv = uvSlots[v >> 1] + (v & 1) * 2;
+        const float rel[3] = {
+            encoded.data_2[0] + encoded.data_0[0] * uv[0] + encoded.data_1[0] * uv[1] - source.origin[0],
+            encoded.data_2[1] + encoded.data_0[1] * uv[0] + encoded.data_1[1] * uv[1] - source.origin[1],
+            encoded.data_2[2] + encoded.data_0[2] * uv[0] + encoded.data_1[2] * uv[1] - source.origin[2],
+        };
+        ExpandBoundsWithPoint(rel, axisX, axisY, axisZ, minLocal, maxLocal);
+    }
+
+    const float reach = SafePositiveFloat(source.reach);
+    const float margin = LightGrid::kInfluenceMargin;
+    const float lateralGrow = reach * ComputeConeSinOuter(encoded.coneCosOuter) + margin;
+    const float planeSlack = 0.08f + 0.02f * (reach + SafePositiveFloat(source.radius));
+    minLocal[0] -= lateralGrow;
+    maxLocal[0] += lateralGrow;
+    minLocal[1] -= lateralGrow;
+    maxLocal[1] += lateralGrow;
+    minLocal[2] -= planeSlack;
+    maxLocal[2] += reach + margin;
+    FinalizePlanarObbFromSpan(source.origin, axisX, axisY, axisZ, minLocal, maxLocal, outObb);
+    return true;
+}
+
+bool TryBuildTriangleSourceObb(const ShLightEncoded &encoded, const LightGridSource &source,
+                               LightGridObb &outObb)
+{
+    const float triNormal[3] = { encoded.data_0[3], encoded.data_1[3], encoded.data_2[3] };
+    float axisZ[3] = {};
+    if (!TryNormalizeFloat3(triNormal, axisZ))
+    {
+        return false;
+    }
+
+    const float edgeHint[3] = {
+        encoded.data_1[0] - encoded.data_0[0],
+        encoded.data_1[1] - encoded.data_0[1],
+        encoded.data_1[2] - encoded.data_0[2],
+    };
+    float axisX[3] = {};
+    float axisY[3] = {};
+    BuildPlaneOrthonormalBasis(edgeHint, axisZ, axisX, axisY);
+
+    float minLocal[3] = { 1e30f, 1e30f, 1e30f };
+    float maxLocal[3] = { -1e30f, -1e30f, -1e30f };
+    const float *const verts[3] = { encoded.data_0, encoded.data_1, encoded.data_2 };
+    for (int v = 0; v < 3; v++)
+    {
+        const float rel[3] = {
+            verts[v][0] - source.origin[0],
+            verts[v][1] - source.origin[1],
+            verts[v][2] - source.origin[2],
+        };
+        ExpandBoundsWithPoint(rel, axisX, axisY, axisZ, minLocal, maxLocal);
+    }
+
+    const float reach = SafePositiveFloat(source.reach);
+    const float margin = LightGrid::kInfluenceMargin;
+    const float planeSlack = 0.08f + 0.02f * (reach + SafePositiveFloat(source.radius));
+    minLocal[0] -= reach + margin;
+    maxLocal[0] += reach + margin;
+    minLocal[1] -= reach + margin;
+    maxLocal[1] += reach + margin;
+    minLocal[2] -= planeSlack;
+    maxLocal[2] += reach + margin;
+    FinalizePlanarObbFromSpan(source.origin, axisX, axisY, axisZ, minLocal, maxLocal, outObb);
+    return true;
+}
+
+bool TryBuildDtalGroupSourceObb(const ShLightEncoded &encoded, const LightGridSource &source,
+                                const ShDtalMember *pMembers, uint32_t memberCapacity,
+                                LightGridObb &outObb)
+{
+    float axisZ[3] = {};
+    if (!TryNormalizeFloat3(encoded.data_7, axisZ) ||
+        !IsDtalGroupCoplanar(encoded, source.origin, axisZ, pMembers, memberCapacity))
+    {
+        return false;
+    }
+
+    uint32_t memberBase = 0u;
+    uint32_t memberCount = 0u;
+    memcpy(&memberBase, &encoded.data_0[0], sizeof(uint32_t));
+    memcpy(&memberCount, &encoded.data_0[1], sizeof(uint32_t));
+
+    float axisX[3] = {};
+    float axisY[3] = {};
+    BuildPlaneOrthonormalBasis(pMembers[memberBase].A, axisZ, axisX, axisY);
+
+    float minLocal[3] = { 1e30f, 1e30f, 1e30f };
+    float maxLocal[3] = { -1e30f, -1e30f, -1e30f };
+    for (uint32_t m = 0u; m < memberCount; m++)
+    {
+        const ShDtalMember &member = pMembers[memberBase + m];
+        const int vc = std::clamp(static_cast<int>(std::lround(member.numVerts)), 0,
+                                  MAX_TEXTURED_AREA_LIGHT_VERTS);
+        for (int v = 0; v < vc; v++)
+        {
+            const float u = member.uv[v][0];
+            const float w = member.uv[v][1];
+            const float rel[3] = {
+                member.C[0] + member.A[0] * u + member.B[0] * w - source.origin[0],
+                member.C[1] + member.A[1] * u + member.B[1] * w - source.origin[1],
+                member.C[2] + member.A[2] * u + member.B[2] * w - source.origin[2],
+            };
+            ExpandBoundsWithPoint(rel, axisX, axisY, axisZ, minLocal, maxLocal);
+        }
+    }
+
+    const float reach = SafePositiveFloat(source.reach);
+    const float margin = LightGrid::kInfluenceMargin;
+    const float lateralGrow = reach * ComputeConeSinOuter(encoded.coneCosOuter) + margin;
+    const float planeSlack = 0.08f + 0.02f * (reach + SafePositiveFloat(source.radius));
+    minLocal[0] -= lateralGrow;
+    maxLocal[0] += lateralGrow;
+    minLocal[1] -= lateralGrow;
+    maxLocal[1] += lateralGrow;
+    minLocal[2] -= planeSlack;
+    maxLocal[2] += reach + margin;
+    FinalizePlanarObbFromSpan(source.origin, axisX, axisY, axisZ, minLocal, maxLocal, outObb);
+    return true;
+}
+
+LightGridObb BuildLightGridSourceObb(const ShLightEncoded &encoded, const LightGridSource &source,
+                                     const ShDtalMember *pMembers, uint32_t memberCapacity)
+{
+    LightGridObb obb = {};
+    switch (encoded.lightType)
+    {
+    case LIGHT_TYPE_SPOT:
+        TryBuildSpotSourceObb(encoded, source, obb);
+        break;
+    case LIGHT_TYPE_TEXTURED_AREA:
+        TryBuildTexturedAreaSourceObb(encoded, source, obb);
+        break;
+    case LIGHT_TYPE_TRIANGLE:
+        TryBuildTriangleSourceObb(encoded, source, obb);
+        break;
+    case LIGHT_TYPE_DTAL_GROUP:
+        TryBuildDtalGroupSourceObb(encoded, source, pMembers, memberCapacity, obb);
+        break;
+    default:
+        break;
+    }
+    return obb;
+}
+
+void EncodeShLightGridObb(const LightGridObb &obb, ShLightGridObb &outGpuObb)
+{
+    outGpuObb = {};
+    if (!obb.active)
+    {
+        return;
+    }
+
+    outGpuObb.centerFlags[0] = obb.center[0];
+    outGpuObb.centerFlags[1] = obb.center[1];
+    outGpuObb.centerFlags[2] = obb.center[2];
+    outGpuObb.centerFlags[3] = 1.0f;
+    outGpuObb.axisXExtent[0] = obb.axisX[0];
+    outGpuObb.axisXExtent[1] = obb.axisX[1];
+    outGpuObb.axisXExtent[2] = obb.axisX[2];
+    outGpuObb.axisXExtent[3] = obb.halfExtents[0];
+    outGpuObb.axisYExtent[0] = obb.axisY[0];
+    outGpuObb.axisYExtent[1] = obb.axisY[1];
+    outGpuObb.axisYExtent[2] = obb.axisY[2];
+    outGpuObb.axisYExtent[3] = obb.halfExtents[1];
+    outGpuObb.axisZExtent[0] = obb.axisZ[0];
+    outGpuObb.axisZExtent[1] = obb.axisZ[1];
+    outGpuObb.axisZExtent[2] = obb.axisZ[2];
+    outGpuObb.axisZExtent[3] = obb.halfExtents[2];
+}
+
 void ApplyGridReachOverride(LightGridSource &source, bool active, const std::unordered_map<uint64_t, float> &overrides)
 {
     if (!active)
@@ -2331,7 +2621,8 @@ float ResolveGridSourcePower(float rawPower, uint32_t lightIndex, const ShLightE
 }
 
 uint64_t ComputeLightGridContentHash(bool enabled, const float snapOrigin[3],
-                                     const ShLightGridSource *pSources, uint32_t count)
+                                     const ShLightGridSource *pSources,
+                                     const ShLightGridObb *pObbs, uint32_t count)
 {
     uint64_t hash = 14695981039346656037ull;
     const uint32_t enabledFlag = enabled ? 1u : 0u;
@@ -2350,6 +2641,10 @@ uint64_t ComputeLightGridContentHash(bool enabled, const float snapOrigin[3],
         hash = Fnv1aMixPod(hash, pSources[i].power);
         hash = Fnv1aMixPod(hash, pSources[i].lightIndex);
         hash = Fnv1aMixPod(hash, pSources[i].pad);
+        if (pObbs != nullptr)
+        {
+            hash = Fnv1aMixPod(hash, pObbs[i]);
+        }
     }
     return hash;
 }
@@ -2379,6 +2674,26 @@ void FillLightGridHeaderWords(uint32_t *pHeader, const float snapOrigin[3], uint
     pHeader[35] = gridSeed;
 }
 
+void EncodeFinalizedGridEntry(const qray::LightGridSource &source, uint32_t lightIndex,
+                              const float snapOrigin[3], const qray::ShLightEncoded *pEncodedLights,
+                              const qray::ShDtalMember *pDtalMembers, uint32_t dtalCount,
+                              qray::ShLightGridSource &outSrc)
+{
+    const uint32_t cascadeMask = ComputeLightGridCascadeMask(source, snapOrigin);
+    const uint32_t dirBits = (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr)
+        ? ComputeLightGridDirectionalBits(pEncodedLights[lightIndex], source.origin, pDtalMembers, dtalCount)
+        : 0u;
+
+    outSrc.originReach[0] = source.origin[0];
+    outSrc.originReach[1] = source.origin[1];
+    outSrc.originReach[2] = source.origin[2];
+    outSrc.originReach[3] = source.reach;
+    outSrc.radius = source.radius;
+    outSrc.power = source.power;
+    outSrc.lightIndex = lightIndex;
+    outSrc.pad = (cascadeMask & 0xFFu) | dirBits;
+}
+
 } // namespace
 
 void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
@@ -2405,6 +2720,7 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
     ComputeGridSnapOrigin(viewOrigin, finalizedGridViewOrigin, snapOrigin);
 
     ShLightGridSource *pDst = static_cast<ShLightGridSource *>(lightGridSources->GetMapped(frameIndex));
+    ShLightGridObb *pDstObbs = static_cast<ShLightGridObb *>(lightGridObbs->GetMapped(frameIndex));
     if (count > 0u)
     {
         const uint32_t gen = BeginResolveCache(resolveCache, resolveCacheGeneration);
@@ -2421,26 +2737,20 @@ void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
 
             const uint32_t lightIndex = ResolveLightUid(frameIndex, source.uid, resolveCache.data(), gen);
             source.power = ResolveGridSourcePower(source.power, lightIndex, pEncodedLights);
+            if (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr)
+            {
+                source.obb = BuildLightGridSourceObb(pEncodedLights[lightIndex], source,
+                                                     pDtalMembers, dtalMemberCount);
+            }
             finalizedGridSources.push_back(source);
-
-            const uint32_t cascadeMask = ComputeLightGridCascadeMask(source, snapOrigin);
-            const uint32_t dirBits = (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr)
-                ? ComputeLightGridDirectionalBits(pEncodedLights[lightIndex], source.origin, pDtalMembers,
-                                                  dtalMemberCount)
-                : 0u;
-
-            pDst[i].originReach[0] = source.origin[0];
-            pDst[i].originReach[1] = source.origin[1];
-            pDst[i].originReach[2] = source.origin[2];
-            pDst[i].originReach[3] = source.reach;
-            pDst[i].radius = source.radius;
-            pDst[i].power = source.power;
-            pDst[i].lightIndex = lightIndex;
-            pDst[i].pad = (cascadeMask & 0xFFu) | dirBits;
+            EncodeFinalizedGridEntry(source, lightIndex, snapOrigin, pEncodedLights, pDtalMembers,
+                                     dtalMemberCount, pDst[i]);
+            EncodeShLightGridObb(source.obb, pDstObbs[i]);
         }
     }
 
-    const uint64_t contentHash = ComputeLightGridContentHash(finalizedGridEnabled, snapOrigin, pDst, count);
+    const uint64_t contentHash =
+        ComputeLightGridContentHash(finalizedGridEnabled, snapOrigin, pDst, pDstObbs, count);
     const uint32_t gridSeed = finalizedGridEnabled ? ComputeLightGridFrameSeed(contentHash, frameId) : 0u;
     FillLightGridHeaderWords(pHeader, snapOrigin, gridSeed, lightGridStats);
 

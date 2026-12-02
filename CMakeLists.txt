@@ -333,6 +333,7 @@ if(QR_BUILD_TESTS)
     set_tests_properties(qray_subsurface_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_water_material_tests Tests/WaterMaterialTests.cpp Source/SpatialFrame.cpp
+        Source/LightVolume.cpp Source/RadianceCache.cpp
         editor/EditorMaterial.cpp editor/EditorSession.cpp editor/Assets.cpp editor/Scene.cpp
         Source/Stb/stb_image.cpp)
     target_compile_features(qray_water_material_tests PRIVATE cxx_std_20)
@@ -369,6 +370,7 @@ if(QR_BUILD_TESTS)
 
     add_executable(qray_light_volume_tests Tests/LightVolumeTests.cpp Source/LightVolume.cpp Source/RadianceCache.cpp)
     target_compile_features(qray_light_volume_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_light_volume_tests PRIVATE QR_STATIC)
     target_include_directories(qray_light_volume_tests PRIVATE Include Source)
     add_test(NAME qray_light_volume_tests COMMAND qray_light_volume_tests)
     set_tests_properties(qray_light_volume_tests PROPERTIES TIMEOUT 30)

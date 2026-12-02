@@ -714,6 +714,7 @@ EditorApp::EditorApp(void *nativeInstance)
     , m_sun(m_runtime.sun)
     , m_customLights(m_runtime.customLights)
     , m_levelEffects(m_runtime.levelEffects)
+    , m_localLightVolumes(m_runtime.localLightVolumes)
     , m_emissiveLights(m_runtime.emissiveLights)
     , m_generatedLightBases(m_runtime.generatedLightBases)
     , m_emitterLightOverrides(m_runtime.emitterLightOverrides)
@@ -2365,6 +2366,7 @@ void EditorApp::UnloadSceneResources()
     FinishGizmoDrag(false);
     FinishLightGrab(false);
     FinishEffectGizmoDrag(false);
+    FinishLocalVolumeGizmoDrag(false);
     CancelMarqueeSelection();
     ClearSelection();
     m_hoverSurface = -1;
@@ -2379,6 +2381,11 @@ void EditorApp::UnloadSceneResources()
     m_effectPlacing = false;
     m_levelEffects.clear();
     m_runtime.hasSavedEffects = false;
+    m_selectedLocalVolume = -1;
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
+    m_localLightVolumes.clear();
+    m_runtime.hasSavedLocalVolumes = false;
     m_customPlacing = false;
     m_customCloning = -1;
     m_placingSun = false;
@@ -3169,6 +3176,7 @@ void EditorApp::SetCursorMode(bool panelOpen)
         FinishGizmoDrag(false);
         FinishLightGrab(false);
         FinishEffectGizmoDrag(false);
+        FinishLocalVolumeGizmoDrag(false);
         m_hoverSurface = -1;
         m_hoverFace = -1;
         m_hoverLight = -1;
@@ -3177,6 +3185,8 @@ void EditorApp::SetCursorMode(bool panelOpen)
         m_hoverGizmoAxis = -1;
         m_hoverEffect = -1;
         m_hoverEffectGizmoAxis = -1;
+        m_hoverLocalVolume = -1;
+        m_hoverLocalVolumeGizmoHandle = -1;
         m_window.SetMouseCapture(false);
         m_ui.SetCursorVisible(true);
         return;
@@ -3254,6 +3264,7 @@ void EditorApp::HandleMouseMoveEvent(const EditorEvent &event)
     UpdateGizmoDrag(event.x, event.y);
     UpdateParticleGizmoDrag(event.x, event.y);
     UpdateEffectGizmoDrag(event.x, event.y);
+    UpdateLocalVolumeGizmoDrag(float(event.x), float(event.y));
 }
 
 void EditorApp::UpdatePreviewOrbitDrag(int32_t x, int32_t y)
@@ -3330,6 +3341,14 @@ bool EditorApp::TryBeginModeViewportManipulator(bool additive)
     }
     if (m_editorMode == EditorMode::Light)
     {
+        if (m_lightTab == 4)
+        {
+            if (BeginLocalVolumeGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
+            {
+                return true;
+            }
+            return TryPickLocalVolumeViewport(m_ui.MouseX(), m_ui.MouseY());
+        }
         if (!HasMultiLightSelection() && BeginGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
         {
             return true;
@@ -3400,6 +3419,7 @@ void EditorApp::HandleViewportLeftRelease(const EditorEvent &event)
     FinishGizmoDrag(true);
     FinishLightGrab(true);
     FinishEffectGizmoDrag(true);
+    FinishLocalVolumeGizmoDrag(true);
 }
 
 void EditorApp::HandleMouseButtonEvent(const EditorEvent &event)
@@ -5305,6 +5325,30 @@ const char *ActiveViewportDragHint(bool grabDragging, bool gizmoDragging, bool m
 }
 } // namespace
 
+bool EditorApp::DispatchModeSpecificHover()
+{
+    if (m_editorMode == EditorMode::Effects)
+    {
+        UpdateEffectsHover();
+        return true;
+    }
+    if (m_editorMode == EditorMode::Light && m_lightTab == 4)
+    {
+        UpdateLocalVolumesHover();
+        return true;
+    }
+    if (m_placingSun)
+    {
+        float sunRay[3] = {};
+        if (CursorDirection(sunRay))
+        {
+            ApplySunDirectionFromRay(sunRay, m_sun);
+        }
+        return true;
+    }
+    return false;
+}
+
 void EditorApp::UpdateHoverPick()
 {
     m_hoverSurface = -1;
@@ -5315,25 +5359,12 @@ void EditorApp::UpdateHoverPick()
     m_hoverGizmoAxis = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
 
-    if (ShouldSkipSceneHoverPick(m_choosingMode, HasModalOpen(), IsModelPreviewActive()))
+    if (ShouldSkipSceneHoverPick(m_choosingMode, HasModalOpen(), IsModelPreviewActive()) ||
+        DispatchModeSpecificHover())
     {
-        return;
-    }
-
-    if (m_editorMode == EditorMode::Effects)
-    {
-        UpdateEffectsHover();
-        return;
-    }
-
-    if (m_placingSun)
-    {
-        float sunRay[3] = {};
-        if (CursorDirection(sunRay))
-        {
-            ApplySunDirectionFromRay(sunRay, m_sun);
-        }
         return;
     }
 
@@ -5802,6 +5833,7 @@ void EditorApp::DrawSelectionOverlay()
     DrawLightEditorViewportExtras();
     DrawParticleEditorViewportExtras(drawList, cam, showWorldExtras);
     DrawEffectsEditorViewportExtras();
+    DrawLocalVolumesViewportExtras();
 
     if (m_choosingMode || m_editorMode != EditorMode::Light || HasMultiLightSelection() ||
         m_selectedCustomLight < 0 || size_t(m_selectedCustomLight) >= m_customLights.size())
@@ -8937,7 +8969,8 @@ std::string EditorApp::LevelFingerprint() const
                                     ShouldWriteEmptyLightsBlock(), m_levelEffects,
                                     ShouldWriteEmptyEffectsBlock()) +
            RenderEmitterLightsBlock(m_emitterLightOverrides) +
-           RenderEditorLevelParticlesYaml(m_runtime.particleEmitters, m_runtime.vectorFields);
+           RenderEditorLevelParticlesYaml(m_runtime.particleEmitters, m_runtime.vectorFields) +
+           RenderEditorLocalLightVolumesYaml(m_localLightVolumes, ShouldWriteLocalVolumesBlock());
 }
 
 void EditorApp::LoadLightsSession()
@@ -8980,6 +9013,10 @@ void EditorApp::LoadLightsSession()
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    m_selectedLocalVolume = -1;
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
+    FinishLocalVolumeGizmoDrag(false);
 
     m_levelTouched = false;
     m_levelFingerprint = LevelFingerprint();
@@ -9614,6 +9651,8 @@ bool EditorApp::SaveLevelLightsSession()
     MaybeAppendEmitterLightsYaml(merged, m_emitterLightOverrides, m_baselineEmitterOverrides);
     MergeEditorLevelParticlesYaml(merged, m_sessionPaths.level,
                                   m_runtime.particleEmitters, m_runtime.vectorFields);
+    MergeEditorLocalLightVolumesYaml(merged, m_sessionPaths.level,
+                                     m_localLightVolumes, ShouldWriteLocalVolumesBlock());
 
     std::string error;
     if (m_levelDocument.Exists() &&
@@ -9646,6 +9685,11 @@ bool EditorApp::SaveLevelLightsSession()
         m_levelDocument.ReadLevel(m_sessionPaths.level);
     AdoptSkyScope(savedLevel);
     m_runtime.hasSavedEffects = savedLevel.hasEffects;
+    std::vector<EditorLocalLightVolume> savedLocalVols;
+    bool hasSavedLocalBlock = false;
+    ReadEditorLocalLightVolumesYaml(m_levelDocument.Text(), m_sessionPaths.level,
+                                    savedLocalVols, hasSavedLocalBlock);
+    m_runtime.hasSavedLocalVolumes = hasSavedLocalBlock;
 
     m_levelTouched = false;
     // The session now matches the file: the text it was written from is the baseline the next
@@ -9765,6 +9809,8 @@ void EditorApp::DiscardSession()
     m_customLights.clear();
     m_levelEffects.clear();
     m_runtime.hasSavedEffects = false;
+    m_localLightVolumes.clear();
+    m_runtime.hasSavedLocalVolumes = false;
     m_selectedCustomLight = -1;
     m_selectedCustomLights.clear();
     m_selectedLight = -1;
@@ -9778,6 +9824,10 @@ void EditorApp::DiscardSession()
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    m_selectedLocalVolume = -1;
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
+    FinishLocalVolumeGizmoDrag(false);
     if (m_sceneLoaded)
     {
         m_scene.lights.clear();
@@ -9861,6 +9911,8 @@ void EditorApp::ResetSession()
     m_customLights.clear();
     m_levelEffects.clear();
     m_runtime.hasSavedEffects = false;
+    m_localLightVolumes.clear();
+    m_runtime.hasSavedLocalVolumes = false;
     m_selectedCustomLight = -1;
     m_selectedLight = -1;
     m_selectedLights.clear();
@@ -9872,6 +9924,10 @@ void EditorApp::ResetSession()
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    m_selectedLocalVolume = -1;
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
+    FinishLocalVolumeGizmoDrag(false);
     m_scene.lights.clear();
 
     LoadMaterialsSession();

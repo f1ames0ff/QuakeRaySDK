@@ -453,6 +453,7 @@ private:
     EditorSunState &m_sun;
     std::vector<EditorLight> &m_customLights;
     std::vector<EditorLevelEffect> &m_levelEffects;
+    std::vector<EditorLocalLightVolume> &m_localLightVolumes;
     std::vector<EditorEmissiveLight> &m_emissiveLights;
     std::vector<EditorGeneratedLightBase> &m_generatedLightBases;
     std::vector<EditorEmitterLightOverride> &m_emitterLightOverrides;
@@ -524,6 +525,16 @@ private:
     void TriggerTestWaterDrops();
     void UploadDistortions();
     void ResetSystemTab();
+    void ResetActiveLightEditorTab();
+    void DrawSelectedLocalVolumeGizmo(ImDrawList *draw, const EditorLocalLightVolume &sel);
+    bool TryHitLocalVolumeAxisArrow(const EditorLocalLightVolume &sel, int32_t axis,
+                                    const float originScreen[2], const float cursor[2],
+                                    float &ioBestDist, float outDir[2],
+                                    float &outPixelsPerUnit) const;
+    bool TryHitLocalVolumeFaceHandle(const EditorLocalLightVolume &sel, int32_t axis, int32_t sgn,
+                                     const float cursor[2], float &ioBestDist, float outDir[2],
+                                     float &outPixelsPerUnit) const;
+    bool DispatchModeSpecificHover();
     bool HasUnsavedSystemSettings() const;
     std::string ResolveSystemConfigPath() const;
     bool SaveSystemConfigSession();
@@ -540,6 +551,16 @@ private:
 
     void DrawLightEditorPanel();
     void DrawLightEditorEntityTab();
+    void DrawLightEditorLocalVolumesTab();
+    void DrawLocalVolumesViewportExtras();
+    void UpdateLocalVolumesHover();
+    int32_t HitTestLocalVolumeGizmoHandle(float cursorX, float cursorY, float outDir[2],
+                                          float &outPixelsPerUnit) const;
+    bool BeginLocalVolumeGizmoDrag(float cursorX, float cursorY);
+    void UpdateLocalVolumeGizmoDrag(float cursorX, float cursorY);
+    void FinishLocalVolumeGizmoDrag(bool kept);
+    bool TryPickLocalVolumeViewport(float cursorX, float cursorY);
+    bool ShouldWriteLocalVolumesBlock() const;
     void DrawEmitterControlsForSelected();
     void CollectMultiLightEditTargets(MultiLightEditTargets &outTargets);
     void ApplyEmitterFieldBatch(const std::vector<int32_t> &emitterIndices,
@@ -696,6 +717,16 @@ private:
     float m_effectGizmoStart[2] = {};
     float m_effectGizmoDirection[2] = {};
     float m_effectGizmoPixelsPerUnit = 0.0f;
+    int32_t m_selectedLocalVolume = -1;
+    int32_t m_hoverLocalVolume = -1;
+    int32_t m_hoverLocalVolumeGizmoHandle = -1;
+    bool m_localVolumeGizmoDragging = false;
+    int32_t m_localVolumeGizmoHandle = -1;
+    float m_localVolumeGizmoBackupOrigin[3] = {};
+    float m_localVolumeGizmoBackupHalf[3] = {};
+    float m_localVolumeGizmoStart[2] = {};
+    float m_localVolumeGizmoDirection[2] = {};
+    float m_localVolumeGizmoPixelsPerUnit = 0.0f;
     EditorTextureSlot m_textureBrowserSlot = EditorTextureSlot::Base;
     EditorMaterialParams m_materialClipboard;
     bool m_hasMaterialClipboard = false;
@@ -705,6 +736,7 @@ private:
     std::vector<EditorLight> m_baselineCustomLights;
     std::vector<EditorLight> m_baselineMapLights;
     std::vector<EditorLevelEffect> m_baselineEffects;
+    std::vector<EditorLocalLightVolume> m_baselineLocalVolumes;
     std::vector<EditorEmitterLightOverride> m_baselineEmitterOverrides;
     std::vector<EditorParticleEmitterDef> m_baselineParticleEmitters;
     std::vector<EditorVectorFieldDef> m_baselineVectorFields;

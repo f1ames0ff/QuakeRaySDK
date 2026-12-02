@@ -30,13 +30,24 @@
 namespace qray
 {
 
+struct LightGridObb
+{
+    bool  active = false;
+    float center[3] = {};
+    float axisX[3] = { 1.0f, 0.0f, 0.0f };
+    float axisY[3] = { 0.0f, 1.0f, 0.0f };
+    float axisZ[3] = { 0.0f, 0.0f, 1.0f };
+    float halfExtents[3] = {};
+};
+
 struct LightGridSource
 {
-    uint64_t uid;
-    float    origin[3];
-    float    reach;
-    float    radius;
-    float    power;
+    uint64_t     uid;
+    float        origin[3];
+    float        reach;
+    float        radius;
+    float        power;
+    LightGridObb obb = {};
 };
 
 struct LightGridCellTail
@@ -67,6 +78,8 @@ public:
     void Reset();
 
     void Build(const LightGridSource *sources, uint32_t sourceCount, const float viewOrigin[3]);
+
+    static bool IntersectsObbAabb(const LightGridObb &obb, const float boxCenter[3], const float boxHalf[3]);
 
     bool IsValid() const { return valid; }
     const QrLightGridStats &GetStats() const { return stats; }

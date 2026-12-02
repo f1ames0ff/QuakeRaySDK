@@ -79,13 +79,26 @@ bool ContainsBox(const float position[3], const float center[3], float bounds)
     return true;
 }
 
-void ComputeTrilinearBaseAndWeights(const float position[3], const float center[3], float cellSize,
-                                    uint32_t dim, uint32_t outBase[3], float outWeights[2][2][2])
+bool ContainsAabb(const float position[3], const float center[3], const float halfExtents[3])
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        if (std::fabs(position[axis] - center[axis]) > halfExtents[axis] + kEpsilon)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ComputeTrilinearBaseAndWeights3D(const float position[3], const float center[3],
+                                      const float cellSize3[3], uint32_t dim,
+                                      uint32_t outBase[3], float outWeights[2][2][2])
 {
     float frac[3] = {};
     for (int axis = 0; axis < 3; axis++)
     {
-        const float index = (position[axis] - center[axis]) / cellSize + float(dim) * 0.5f;
+        const float index = (position[axis] - center[axis]) / cellSize3[axis] + float(dim) * 0.5f;
         const int32_t clamped = std::clamp(int32_t(std::floor(index - 0.5f)), 0, int32_t(dim) - 2);
         outBase[axis] = uint32_t(clamped);
         frac[axis] = Clamp01(index - 0.5f - float(clamped));
@@ -104,6 +117,13 @@ void ComputeTrilinearBaseAndWeights(const float position[3], const float center[
             }
         }
     }
+}
+
+void ComputeTrilinearBaseAndWeights(const float position[3], const float center[3], float cellSize,
+                                    uint32_t dim, uint32_t outBase[3], float outWeights[2][2][2])
+{
+    const float cellSize3[3] = { cellSize, cellSize, cellSize };
+    ComputeTrilinearBaseAndWeights3D(position, center, cellSize3, dim, outBase, outWeights);
 }
 
 struct ProbeQuery
@@ -180,9 +200,12 @@ float ComputeCornerWeight(const ProbeQuery &query, const LightVolumeProbe &probe
 
 } // namespace
 
-LightVolume::LightVolume()
+LightVolume::LightVolume(bool allocateProbes)
 {
-    probes.assign(kProbeCount, LightVolumeProbe{});
+    if (allocateProbes)
+    {
+        probes.assign(kProbeCount, LightVolumeProbe{});
+    }
     Reset();
 }
 
@@ -250,33 +273,60 @@ int32_t LightVolume::FindCascade(const float position[3]) const
 
 void LightVolume::SetLocalVolume(uint32_t index, const float origin[3], float bounds, bool enabled)
 {
+    const float half = std::max(bounds, 0.0f) * 0.5f;
+    const float halfExtents[3] = { half, half, half };
+    SetLocalVolumeBox(index, origin, halfExtents, enabled);
+}
+
+void LightVolume::SetLocalVolumeBox(uint32_t index, const float origin[3], const float halfExtents[3],
+                                    bool enabled)
+{
     assert(index < kMaxLocalVolumes);
 
     LocalVolume &volume = localVolumes[index];
     std::memcpy(volume.origin, origin, sizeof(volume.origin));
-    volume.bounds = std::max(bounds, 0.0f);
-    volume.enabled = enabled && volume.bounds > 0.0f;
+    float maxHalf = 0.0f;
+    bool validAxes = true;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float h = (halfExtents != nullptr && std::isfinite(halfExtents[axis]))
+            ? std::max(halfExtents[axis], 0.0f)
+            : 0.0f;
+        volume.halfExtents[axis] = h;
+        maxHalf = std::max(maxHalf, h);
+        validAxes = validAxes && (h > 0.0f);
+    }
+    volume.bounds = maxHalf * 2.0f;
+    volume.enabled = enabled && validAxes;
 
     RebuildStats();
+}
+
+const LightVolume::LocalVolume &LightVolume::GetLocalVolume(uint32_t index) const
+{
+    assert(index < kMaxLocalVolumes);
+    return localVolumes[index];
 }
 
 int32_t LightVolume::FindLocalVolume(const float position[3]) const
 {
     int32_t best = -1;
-    float bestBounds = 0.0f;
+    float bestHalfVolume = 0.0f;
 
     for (uint32_t index = 0; index < kMaxLocalVolumes; index++)
     {
         const LocalVolume &volume = localVolumes[index];
-        if (!volume.enabled || !ContainsBox(position, volume.origin, volume.bounds))
+        if (!volume.enabled || !ContainsAabb(position, volume.origin, volume.halfExtents))
         {
             continue;
         }
 
-        if (best < 0 || volume.bounds < bestBounds)
+        const float halfVolume =
+            volume.halfExtents[0] * volume.halfExtents[1] * volume.halfExtents[2];
+        if (best < 0 || halfVolume < bestHalfVolume)
         {
             best = int32_t(index);
-            bestBounds = volume.bounds;
+            bestHalfVolume = halfVolume;
         }
     }
 
@@ -336,7 +386,12 @@ bool LightVolume::GetProbePosition(uint32_t probeIndex, float outPosition[3], fl
     }
 
     const LocalVolume &volume = localVolumes[localIndex];
-    outCellSize = volume.bounds / float(kLocalDim);
+    const float cellSize3[3] = {
+        (volume.halfExtents[0] * 2.0f) / float(kLocalDim),
+        (volume.halfExtents[1] * 2.0f) / float(kLocalDim),
+        (volume.halfExtents[2] * 2.0f) / float(kLocalDim),
+    };
+    outCellSize = std::min({ cellSize3[0], cellSize3[1], cellSize3[2] });
     const uint32_t coordinates[3] = {
         local % kLocalDim,
         (local / kLocalDim) % kLocalDim,
@@ -344,8 +399,8 @@ bool LightVolume::GetProbePosition(uint32_t probeIndex, float outPosition[3], fl
     };
     for (int axis = 0; axis < 3; axis++)
     {
-        outPosition[axis] = volume.origin[axis] - volume.bounds * 0.5f +
-            (float(coordinates[axis]) + 0.5f) * outCellSize;
+        outPosition[axis] = volume.origin[axis] - volume.halfExtents[axis] +
+            (float(coordinates[axis]) + 0.5f) * cellSize3[axis];
     }
 
     return true;
@@ -414,10 +469,14 @@ bool LightVolume::GetLocalLookup(const float position[3], uint32_t &outLocalVolu
     }
 
     const LocalVolume &volume = localVolumes[localIndex];
-    const float cellSize = volume.bounds / float(kLocalDim);
+    const float cellSize3[3] = {
+        (volume.halfExtents[0] * 2.0f) / float(kLocalDim),
+        (volume.halfExtents[1] * 2.0f) / float(kLocalDim),
+        (volume.halfExtents[2] * 2.0f) / float(kLocalDim),
+    };
 
     uint32_t base[3] = {};
-    ComputeTrilinearBaseAndWeights(position, volume.origin, cellSize, kLocalDim, base, outWeights);
+    ComputeTrilinearBaseAndWeights3D(position, volume.origin, cellSize3, kLocalDim, base, outWeights);
     outLocalVolume = uint32_t(localIndex);
     outBaseIndex = GetLocalProbeIndex(uint32_t(localIndex), base[0], base[1], base[2]);
     return true;
@@ -840,4 +899,448 @@ void LightVolume::RebuildStats()
     }
 }
 
+namespace
+{
+
+struct SlotCandidate
+{
+    uint32_t authoredIndex = 0;
+    float distSq = 0.0f;
+    float halfVol = 0.0f;
+};
+
+float PointToAabbDistSq(const float point[3], const float center[3], const float halfExtents[3])
+{
+    float distSq = 0.0f;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float p = (point != nullptr && std::isfinite(point[axis])) ? point[axis] : 0.0f;
+        const float delta = std::max(0.0f, std::fabs(p - center[axis]) - halfExtents[axis]);
+        distSq += delta * delta;
+    }
+    return distSq;
+}
+
+struct ClusterRoomBox
+{
+    float mins[3] = {};
+    float maxs[3] = {};
+    float contentVolume = 0.0f;
+    bool seesSky = false;
+    bool merged = false;
+};
+
+float ComputeBoxVolume(const float mins[3], const float maxs[3])
+{
+    const float sx = std::max(0.0f, maxs[0] - mins[0]);
+    const float sy = std::max(0.0f, maxs[1] - mins[1]);
+    const float sz = std::max(0.0f, maxs[2] - mins[2]);
+    return sx * sy * sz;
+}
+
+float ComputeIntersectionVolume(const ClusterRoomBox &a, const ClusterRoomBox &b)
+{
+    float lo[3] = {};
+    float hi[3] = {};
+    for (int axis = 0; axis < 3; axis++)
+    {
+        lo[axis] = std::max(a.mins[axis], b.mins[axis]);
+        hi[axis] = std::min(a.maxs[axis], b.maxs[axis]);
+        if (lo[axis] >= hi[axis])
+        {
+            return 0.0f;
+        }
+    }
+    return ComputeBoxVolume(lo, hi);
+}
+
+bool TryMergeClusterRoomBox(ClusterRoomBox &dst, const ClusterRoomBox &cand)
+{
+    if (dst.seesSky != cand.seesSky)
+    {
+        return false;
+    }
+
+    int sharedFaceAxes = 0;
+    float unionMins[3] = {};
+    float unionMaxs[3] = {};
+    float maxSpan = 0.0f;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float gap = std::max(dst.mins[axis], cand.mins[axis]) -
+                          std::min(dst.maxs[axis], cand.maxs[axis]);
+        if (gap > 0.40f)
+        {
+            return false;
+        }
+        if (gap <= -0.50f)
+        {
+            sharedFaceAxes++;
+        }
+        unionMins[axis] = std::min(dst.mins[axis], cand.mins[axis]);
+        unionMaxs[axis] = std::max(dst.maxs[axis], cand.maxs[axis]);
+        maxSpan = std::max(maxSpan, unionMaxs[axis] - unionMins[axis]);
+    }
+
+    if (sharedFaceAxes < 2 || maxSpan > 24.0f)
+    {
+        return false;
+    }
+
+    const float unionVol = ComputeBoxVolume(unionMins, unionMaxs);
+    const float combinedContent = dst.contentVolume + cand.contentVolume;
+    if (!(unionVol > 0.0f) || combinedContent < unionVol * 0.45f)
+    {
+        return false;
+    }
+
+    std::memcpy(dst.mins, unionMins, sizeof(unionMins));
+    std::memcpy(dst.maxs, unionMaxs, sizeof(unionMaxs));
+    dst.contentVolume = std::min(combinedContent, unionVol);
+    return true;
+}
+
+bool TryBuildSingleClusterRoomBox(const QrLocalLightVolumeGenInfo &info, uint32_t c,
+                                  float invUnitsPerMeter, ClusterRoomBox &outBox)
+{
+    if (info.pClusterFlags != nullptr &&
+        (info.pClusterFlags[c] & (QR_WORLD_CLUSTER_SOLID_BIT | QR_WORLD_CLUSTER_LIQUID_BIT)) != 0u)
+    {
+        return false;
+    }
+
+    outBox = {};
+    float minSpan = 1e30f;
+    float maxSpan = 0.0f;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float lo = info.pClusterMins[c].data[axis] * invUnitsPerMeter;
+        const float hi = info.pClusterMaxs[c].data[axis] * invUnitsPerMeter;
+        if (!std::isfinite(lo) || !std::isfinite(hi) || !(hi > lo))
+        {
+            return false;
+        }
+        outBox.mins[axis] = lo;
+        outBox.maxs[axis] = hi;
+        const float span = hi - lo;
+        minSpan = std::min(minSpan, span);
+        maxSpan = std::max(maxSpan, span);
+    }
+    if (minSpan < 1.0f || maxSpan > 96.0f)
+    {
+        return false;
+    }
+
+    outBox.seesSky = info.pClusterSkyVisibility != nullptr &&
+                     (info.pClusterSkyVisibility[c >> 3u] & uint8_t(1u << (c & 7u))) != 0u;
+    if (outBox.seesSky && maxSpan > 48.0f)
+    {
+        return false;
+    }
+
+    outBox.contentVolume = ComputeBoxVolume(outBox.mins, outBox.maxs);
+    return outBox.contentVolume >= 6.0f;
+}
+
+void CollectClusterRoomBoxes(const QrLocalLightVolumeGenInfo &info, float invUnitsPerMeter,
+                             std::vector<ClusterRoomBox> &outBoxes)
+{
+    if (info.pClusterMins == nullptr || info.pClusterMaxs == nullptr || info.numClusters <= 1u)
+    {
+        return;
+    }
+
+    outBoxes.reserve(info.numClusters);
+    for (uint32_t c = 1u; c < info.numClusters; c++)
+    {
+        ClusterRoomBox box = {};
+        if (TryBuildSingleClusterRoomBox(info, c, invUnitsPerMeter, box))
+        {
+            outBoxes.push_back(box);
+        }
+    }
+}
+
+void MergeRoomClusterBoxes(std::vector<ClusterRoomBox> &boxes)
+{
+    std::sort(boxes.begin(), boxes.end(), [](const ClusterRoomBox &a, const ClusterRoomBox &b)
+    {
+        return a.contentVolume > b.contentVolume;
+    });
+
+    std::vector<ClusterRoomBox> mergedRooms;
+    mergedRooms.reserve(boxes.size());
+    for (size_t i = 0; i < boxes.size(); i++)
+    {
+        if (boxes[i].merged)
+        {
+            continue;
+        }
+        ClusterRoomBox room = boxes[i];
+        bool grew = true;
+        while (grew)
+        {
+            grew = false;
+            for (size_t j = i + 1u; j < boxes.size(); j++)
+            {
+                if (!boxes[j].merged && TryMergeClusterRoomBox(room, boxes[j]))
+                {
+                    boxes[j].merged = true;
+                    grew = true;
+                }
+            }
+        }
+        mergedRooms.push_back(room);
+    }
+
+    std::sort(mergedRooms.begin(), mergedRooms.end(), [](const ClusterRoomBox &a, const ClusterRoomBox &b)
+    {
+        const float scoreA = ComputeBoxVolume(a.mins, a.maxs) * (a.seesSky ? 0.60f : 1.50f);
+        const float scoreB = ComputeBoxVolume(b.mins, b.maxs) * (b.seesSky ? 0.60f : 1.50f);
+        return scoreA > scoreB;
+    });
+    boxes.swap(mergedRooms);
+}
+
+void WriteVolumeFromMetersBox(const float minsM[3], const float maxsM[3], float unitsPerMeter,
+                              QrLightVolumeLocal &outVol)
+{
+    outVol = {};
+    float maxHalf = 0.0f;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float centerM = 0.5f * (minsM[axis] + maxsM[axis]);
+        const float halfM = std::clamp(0.5f * (maxsM[axis] - minsM[axis]), 1.25f, 16.0f);
+        outVol.origin.data[axis] = centerM * unitsPerMeter;
+        outVol.halfExtents.data[axis] = halfM * unitsPerMeter;
+        maxHalf = std::max(maxHalf, outVol.halfExtents.data[axis]);
+    }
+    outVol.bounds = maxHalf * 2.0f;
+}
+
+void GenerateFallbackBoundsVolumes(const QrLocalLightVolumeGenInfo &info, float unitsPerMeter,
+                                   float invUnitsPerMeter, uint32_t maxOut,
+                                   QrLightVolumeLocal *outVolumes, uint32_t &outCount)
+{
+    if (info.hasSceneBounds == QR_FALSE)
+    {
+        return;
+    }
+
+    float minsM[3] = {};
+    float maxsM[3] = {};
+    uint32_t tiles[3] = { 1u, 1u, 1u };
+    for (int axis = 0; axis < 3; axis++)
+    {
+        minsM[axis] = info.sceneBoundsMin.data[axis] * invUnitsPerMeter;
+        maxsM[axis] = info.sceneBoundsMax.data[axis] * invUnitsPerMeter;
+        const float span = maxsM[axis] - minsM[axis];
+        if (!std::isfinite(span) || !(span > 0.5f))
+        {
+            return;
+        }
+        tiles[axis] = std::clamp(uint32_t(std::ceil(span / 24.0f)), 1u, (axis == 2) ? 2u : 4u);
+    }
+
+    for (uint32_t tz = 0u; tz < tiles[2] && outCount < maxOut; tz++)
+    {
+        for (uint32_t ty = 0u; ty < tiles[1] && outCount < maxOut; ty++)
+        {
+            for (uint32_t tx = 0u; tx < tiles[0] && outCount < maxOut; tx++)
+            {
+                const uint32_t idx[3] = { tx, ty, tz };
+                float subMin[3] = {};
+                float subMax[3] = {};
+                for (int axis = 0; axis < 3; axis++)
+                {
+                    const float step = (maxsM[axis] - minsM[axis]) / float(tiles[axis]);
+                    subMin[axis] = minsM[axis] + float(idx[axis]) * step;
+                    subMax[axis] = subMin[axis] + step;
+                }
+                if (outVolumes != nullptr)
+                {
+                    WriteVolumeFromMetersBox(subMin, subMax, unitsPerMeter, outVolumes[outCount]);
+                }
+                outCount++;
+            }
+        }
+    }
+}
+
+void AssignStickySlotCandidates(const std::vector<SlotCandidate> &candidates, uint32_t slotCap,
+                                const int32_t *prevAuthoredBySlot, int32_t *outAuthoredBySlot)
+{
+    std::vector<uint8_t> placed(candidates.size(), 0u);
+    if (prevAuthoredBySlot != nullptr)
+    {
+        for (uint32_t slot = 0u; slot < slotCap; slot++)
+        {
+            const int32_t prevAuthored = prevAuthoredBySlot[slot];
+            if (prevAuthored < 0)
+            {
+                continue;
+            }
+            for (size_t c = 0; c < candidates.size(); c++)
+            {
+                if (placed[c] == 0u && int32_t(candidates[c].authoredIndex) == prevAuthored)
+                {
+                    outAuthoredBySlot[slot] = prevAuthored;
+                    placed[c] = 1u;
+                    break;
+                }
+            }
+        }
+    }
+
+    uint32_t nextFreeSlot = 0u;
+    for (size_t c = 0; c < candidates.size(); c++)
+    {
+        if (placed[c] != 0u)
+        {
+            continue;
+        }
+        while (nextFreeSlot < slotCap && outAuthoredBySlot[nextFreeSlot] >= 0)
+        {
+            nextFreeSlot++;
+        }
+        if (nextFreeSlot < slotCap)
+        {
+            outAuthoredBySlot[nextFreeSlot++] = int32_t(candidates[c].authoredIndex);
+        }
+    }
+}
+
+} // namespace
+
+uint32_t LightVolume::SelectActiveLocalSlots(const float viewPosition[3], uint32_t maxSlots,
+                                             const int32_t *prevAuthoredBySlot,
+                                             int32_t *outAuthoredBySlot) const
+{
+    const uint32_t slotCap = std::min(maxSlots, kMaxActiveLocalSlots);
+    if (slotCap == 0u || outAuthoredBySlot == nullptr)
+    {
+        return 0u;
+    }
+    std::fill_n(outAuthoredBySlot, slotCap, -1);
+
+    std::vector<SlotCandidate> candidates;
+    candidates.reserve(stats.activeLocalVolumes);
+    for (uint32_t i = 0u; i < kMaxLocalVolumes; i++)
+    {
+        const LocalVolume &vol = localVolumes[i];
+        if (!vol.enabled)
+        {
+            continue;
+        }
+        SlotCandidate cand;
+        cand.authoredIndex = i;
+        cand.distSq = PointToAabbDistSq(viewPosition, vol.origin, vol.halfExtents);
+        cand.halfVol = vol.halfExtents[0] * vol.halfExtents[1] * vol.halfExtents[2];
+        candidates.push_back(cand);
+    }
+    if (candidates.empty())
+    {
+        return 0u;
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const SlotCandidate &a, const SlotCandidate &b)
+    {
+        if (a.distSq != b.distSq)
+        {
+            return a.distSq < b.distSq;
+        }
+        return (a.halfVol != b.halfVol) ? (a.halfVol < b.halfVol) : (a.authoredIndex < b.authoredIndex);
+    });
+    if (candidates.size() > slotCap)
+    {
+        candidates.resize(slotCap);
+    }
+
+    AssignStickySlotCandidates(candidates, slotCap, prevAuthoredBySlot, outAuthoredBySlot);
+
+    uint32_t activeSpan = 0u;
+    for (uint32_t slot = 0u; slot < slotCap; slot++)
+    {
+        if (outAuthoredBySlot[slot] >= 0)
+        {
+            activeSpan = slot + 1u;
+        }
+    }
+    return activeSpan;
+}
+
+QrResult LightVolume::GenerateLocalVolumes(const QrLocalLightVolumeGenInfo &info,
+                                           QrLightVolumeLocal *outVolumes, uint32_t &outCount)
+{
+    outCount = 0u;
+    const float unitsPerMeter =
+        (std::isfinite(info.unitsPerMeter) && info.unitsPerMeter > 0.0f) ? info.unitsPerMeter : 1.0f;
+    const float invUnitsPerMeter = 1.0f / unitsPerMeter;
+    const uint32_t maxOut = (info.maxVolumes == 0u || info.maxVolumes > kMaxLocalVolumes)
+        ? kMaxLocalVolumes
+        : info.maxVolumes;
+
+    std::vector<ClusterRoomBox> rooms;
+    CollectClusterRoomBoxes(info, invUnitsPerMeter, rooms);
+    if (rooms.empty())
+    {
+        GenerateFallbackBoundsVolumes(info, unitsPerMeter, invUnitsPerMeter, maxOut, outVolumes, outCount);
+        return QR_SUCCESS;
+    }
+
+    MergeRoomClusterBoxes(rooms);
+
+    std::vector<ClusterRoomBox> accepted;
+    accepted.reserve(maxOut);
+    for (const ClusterRoomBox &cand : rooms)
+    {
+        if (outCount >= maxOut)
+        {
+            break;
+        }
+        const float candVol = ComputeBoxVolume(cand.mins, cand.maxs);
+        if (candVol < 8.0f)
+        {
+            continue;
+        }
+
+        bool redundant = false;
+        for (const ClusterRoomBox &prev : accepted)
+        {
+            const float inter = ComputeIntersectionVolume(cand, prev);
+            const float prevVol = ComputeBoxVolume(prev.mins, prev.maxs);
+            if (inter >= candVol * 0.75f && candVol >= prevVol * 0.50f)
+            {
+                redundant = true;
+                break;
+            }
+        }
+        if (redundant)
+        {
+            continue;
+        }
+
+        accepted.push_back(cand);
+        if (outVolumes != nullptr)
+        {
+            WriteVolumeFromMetersBox(cand.mins, cand.maxs, unitsPerMeter, outVolumes[outCount]);
+        }
+        outCount++;
+    }
+
+    return QR_SUCCESS;
+}
+
+} // namespace qray
+
+extern "C" QrResult QRCONV qrGenerateLocalLightVolumes(const QrLocalLightVolumeGenInfo *pGenInfo,
+                                                       QrLightVolumeLocal *pOutVolumes,
+                                                       uint32_t *pOutCount)
+{
+    if (pGenInfo == nullptr || pOutCount == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    return qray::LightVolume::GenerateLocalVolumes(*pGenInfo, pOutVolumes, *pOutCount);
 }

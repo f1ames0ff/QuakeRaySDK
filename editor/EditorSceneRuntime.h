@@ -54,6 +54,7 @@ struct EditorLevelApplyResult
     bool hasFog = false;
     bool hasLights = false;
     bool hasEffects = false;
+    bool hasLocalVolumes = false;
     bool replacedStandardLights = false;
     EditorLevelDocument::ReadResult read;
 };
@@ -81,6 +82,8 @@ public:
     std::vector<EditorLight> customLights;
     std::vector<EditorLevelEffect> levelEffects;
     bool hasSavedEffects = false;
+    std::vector<EditorLocalLightVolume> localLightVolumes;
+    bool hasSavedLocalVolumes = false;
     std::vector<EditorEmissiveLight> emissiveLights;
     std::vector<EditorGeneratedLightBase> generatedLightBases;
     std::vector<EditorEmitterLightOverride> emitterLightOverrides;

@@ -447,6 +447,7 @@ CONST = {
     "Q2_LIGHT_GRID_HEADER_WORDS"            : 64,
     "Q2_LIGHT_GRID_SOURCE_CAPACITY"         : 4096,
     "Q2_LIGHT_GRID_SOURCE_STRIDE"           : 32,
+    "Q2_LIGHT_GRID_OBB_STRIDE"              : 64,
     "Q2_LIGHT_GRID_TAIL_STRIDE"             : 8,
     "COMPUTE_Q2_LIGHT_LIST_GROUP_SIZE_X"    : 64,
 
@@ -762,6 +763,13 @@ LIGHT_GRID_SOURCE_MEMBERS = [
     (UINT32,  1, "pad",         1),
 ]
 
+LIGHT_GRID_OBB_MEMBERS = [
+    (FLOAT32, 4, "centerFlags",  1),
+    (FLOAT32, 4, "axisXExtent",  1),
+    (FLOAT32, 4, "axisYExtent",  1),
+    (FLOAT32, 4, "axisZExtent",  1),
+]
+
 LIGHT_GRID_TAIL_MEMBERS = [
     (UINT32,  1, "packedIndexAndBeta", 1),
     (FLOAT32, 1, "tailInvProb",        1),
@@ -858,6 +866,7 @@ STRUCTS = {
     "ShDtalMember":             (DTAL_MEMBER_MEMBERS,         ALIGN_STD430, BREAK_NONE),
     "ShQ2LightTail":            (Q2_LIGHT_TAIL_MEMBERS,       ALIGN_STD430, BREAK_NONE),
     "ShLightGridSource":        (LIGHT_GRID_SOURCE_MEMBERS,   ALIGN_STD430, BREAK_NONE),
+    "ShLightGridObb":           (LIGHT_GRID_OBB_MEMBERS,      ALIGN_STD430, BREAK_NONE),
     "ShLightGridTail":          (LIGHT_GRID_TAIL_MEMBERS,     ALIGN_NONE,   BREAK_NONE),
     "ShVertPreprocessing":      (VERT_PREPROC_PUSH_MEMBERS,   ALIGN_NONE,   BREAK_NONE),
     "ShIndirectDrawCommand":    (INDIRECT_DRAW_CMD_MEMBERS,   ALIGN_STD430, BREAK_NONE),

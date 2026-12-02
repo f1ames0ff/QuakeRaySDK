@@ -4720,3 +4720,424 @@ QrDistortionPrimitive MakeDistortionPrimitiveFromEffect(const EditorLevelEffect 
     prim.height = std::max(0.05f, effect.height);
     return prim;
 }
+
+namespace
+{
+
+std::string_view StripLvLineEnd(std::string_view s)
+{
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r'))
+    {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+std::string_view Trim(std::string_view s)
+{
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+    {
+        s.remove_prefix(1);
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+    {
+        s.remove_suffix(1);
+    }
+    return s;
+}
+
+size_t LeadingLvSpaces(std::string_view s)
+{
+    size_t count = 0;
+    while (count < s.size() && s[count] == ' ')
+    {
+        count++;
+    }
+    return count;
+}
+
+bool IsMeaningfulLvLine(std::string_view raw)
+{
+    const std::string_view t = Trim(raw);
+    return !t.empty() && t.front() != '#';
+}
+
+std::vector<std::string_view> SplitLvLinesKeepEnd(std::string_view text)
+{
+    std::vector<std::string_view> lines;
+    size_t start = 0;
+    while (start < text.size())
+    {
+        size_t end = text.find('\n', start);
+        end = (end == std::string_view::npos) ? text.size() : (end + 1u);
+        lines.push_back(text.substr(start, end - start));
+        start = end;
+    }
+    return lines;
+}
+
+bool FindLvLevelRange(const std::vector<std::string_view> &lines, const std::string &levelKey,
+                      size_t &outHead, size_t &outEnd)
+{
+    const std::string want = Lowercase(levelKey);
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        const std::string_view raw = StripLvLineEnd(lines[i]);
+        if (!IsMeaningfulLvLine(raw) || LeadingLvSpaces(raw) != 0)
+        {
+            continue;
+        }
+        const std::string_view t = Trim(raw);
+        const size_t colon = t.find(':');
+        if (colon == std::string_view::npos)
+        {
+            continue;
+        }
+        if (Lowercase(std::string(Trim(t.substr(0, colon)))) != want)
+        {
+            continue;
+        }
+        outHead = i + 1u;
+        outEnd = lines.size();
+        for (size_t j = outHead; j < lines.size(); j++)
+        {
+            const std::string_view nextRaw = StripLvLineEnd(lines[j]);
+            if (IsMeaningfulLvLine(nextRaw) && LeadingLvSpaces(nextRaw) == 0)
+            {
+                outEnd = j;
+                break;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+void ApplyLocalVolumeField(std::string_view key, std::string_view val, EditorLocalLightVolume &vol)
+{
+    if (key == "name")
+    {
+        vol.name = TextOf(val);
+    }
+    else if (key == "origin")
+    {
+        ParseVector(val, vol.origin);
+    }
+    else if (key == "half_extents")
+    {
+        ParseVector(val, vol.halfExtents);
+        for (float &h : vol.halfExtents)
+        {
+            h = std::clamp(h, 4.0f, 4096.0f);
+        }
+    }
+    else if (key == "bounds")
+    {
+        const float half = std::clamp(FloatOf(val, 320.0f) * 0.5f, 4.0f, 4096.0f);
+        vol.halfExtents[0] = half;
+        vol.halfExtents[1] = half;
+        vol.halfExtents[2] = half;
+    }
+    else if (key == "enabled")
+    {
+        vol.enabled = BoolOf(val, vol.enabled);
+    }
+}
+
+void ApplyLocalVolumeLine(std::string_view trimmed, std::vector<EditorLocalLightVolume> &outVolumes)
+{
+    std::string_view body = trimmed;
+    if (body.size() >= 2u && body[0] == '-' && (body[1] == ' ' || body[1] == '\t'))
+    {
+        outVolumes.emplace_back();
+        body = Trim(body.substr(2));
+    }
+    if (outVolumes.empty() || body.empty())
+    {
+        return;
+    }
+    const size_t colon = body.find(':');
+    if (colon == std::string_view::npos)
+    {
+        return;
+    }
+    const std::string key = Lowercase(std::string(Trim(body.substr(0, colon))));
+    const std::string_view val = Trim(body.substr(colon + 1u));
+    ApplyLocalVolumeField(key, val, outVolumes.back());
+}
+
+} // namespace
+
+std::vector<EditorLocalLightVolume> GenerateEditorLocalLightVolumes(const EditorScene &scene)
+{
+    QrLocalLightVolumeGenInfo info = {};
+    info.numClusters = uint32_t(scene.worldClusters.mins.size());
+    info.pClusterMins = scene.worldClusters.mins.empty() ? nullptr : scene.worldClusters.mins.data();
+    info.pClusterMaxs = scene.worldClusters.maxs.empty() ? nullptr : scene.worldClusters.maxs.data();
+    info.pClusterFlags =
+        scene.worldClusters.flags.empty() ? nullptr : scene.worldClusters.flags.data();
+    info.pClusterSkyVisibility =
+        scene.worldClusters.skyVis.empty() ? nullptr : scene.worldClusters.skyVis.data();
+    info.hasSceneBounds = scene.hasBounds ? QR_TRUE : QR_FALSE;
+    if (scene.hasBounds)
+    {
+        std::copy_n(scene.boundsMin, 3, info.sceneBoundsMin.data);
+        std::copy_n(scene.boundsMax, 3, info.sceneBoundsMax.data);
+    }
+    info.unitsPerMeter = kEditorUnitsPerMeter;
+    info.maxVolumes = QR_LIGHT_VOLUME_MAX_LOCAL;
+
+    QrLightVolumeLocal generated[QR_LIGHT_VOLUME_MAX_LOCAL] = {};
+    uint32_t count = 0u;
+    if (qrGenerateLocalLightVolumes(&info, generated, &count) != QR_SUCCESS || count == 0u)
+    {
+        return {};
+    }
+
+    std::vector<EditorLocalLightVolume> result;
+    result.reserve(count);
+    for (uint32_t i = 0u; i < count; i++)
+    {
+        EditorLocalLightVolume vol;
+        char buf[32] = {};
+        std::snprintf(buf, sizeof(buf), "room_%02u", unsigned(i));
+        vol.name = buf;
+        std::copy_n(generated[i].origin.data, 3, vol.origin);
+        std::copy_n(generated[i].halfExtents.data, 3, vol.halfExtents);
+        vol.enabled = true;
+        result.push_back(std::move(vol));
+    }
+    return result;
+}
+
+int32_t PickLocalLightVolume(const std::vector<EditorLocalLightVolume> &volumes,
+                             const float rayOrigin[3], const float rayDir[3], float &outDistance)
+{
+    int32_t bestOutside = -1;
+    float bestOutsideDist = 1e30f;
+    int32_t bestInside = -1;
+    float bestInsideExit = 1e30f;
+
+    for (size_t i = 0; i < volumes.size(); i++)
+    {
+        const EditorLocalLightVolume &vol = volumes[i];
+        const float bMin[3] = {
+            vol.origin[0] - vol.halfExtents[0],
+            vol.origin[1] - vol.halfExtents[1],
+            vol.origin[2] - vol.halfExtents[2],
+        };
+        const float bMax[3] = {
+            vol.origin[0] + vol.halfExtents[0],
+            vol.origin[1] + vol.halfExtents[1],
+            vol.origin[2] + vol.halfExtents[2],
+        };
+        float tMin = 0.0f;
+        float tMax = 0.0f;
+        if (!IntersectRayAabbUnits(rayOrigin, rayDir, bMin, bMax, tMin, tMax))
+        {
+            continue;
+        }
+        if (tMin > 0.0f)
+        {
+            if (tMin < bestOutsideDist)
+            {
+                bestOutsideDist = tMin;
+                bestOutside = int32_t(i);
+            }
+        }
+        else if (tMax < bestInsideExit)
+        {
+            bestInsideExit = tMax;
+            bestInside = int32_t(i);
+        }
+    }
+
+    if (bestOutside >= 0)
+    {
+        outDistance = bestOutsideDist;
+        return bestOutside;
+    }
+    outDistance = bestInside >= 0 ? bestInsideExit : 0.0f;
+    return bestInside;
+}
+
+void ReadEditorLocalLightVolumesYaml(std::string_view yamlText, const std::string &levelKey,
+                                     std::vector<EditorLocalLightVolume> &outVolumes,
+                                     bool &outHasBlock)
+{
+    outVolumes.clear();
+    outHasBlock = false;
+    const std::vector<std::string_view> lines = SplitLvLinesKeepEnd(yamlText);
+    size_t head = 0;
+    size_t end = 0;
+    if (!FindLvLevelRange(lines, levelKey, head, end))
+    {
+        return;
+    }
+
+    bool active = false;
+    for (size_t i = head; i < end; i++)
+    {
+        const std::string_view raw = StripLvLineEnd(lines[i]);
+        if (!IsMeaningfulLvLine(raw))
+        {
+            continue;
+        }
+        const std::string_view trimmed = Trim(raw);
+        if (LeadingLvSpaces(raw) <= 2)
+        {
+            const size_t colon = trimmed.find(':');
+            const std::string key = (colon == std::string_view::npos)
+                ? std::string()
+                : Lowercase(std::string(Trim(trimmed.substr(0, colon))));
+            active = (key == "local_volumes");
+            if (active)
+            {
+                outHasBlock = true;
+                const std::string_view inlineVal = Trim(trimmed.substr(colon + 1u));
+                if (inlineVal == "[]")
+                {
+                    active = false;
+                }
+            }
+            continue;
+        }
+        if (active && outVolumes.size() < QR_LIGHT_VOLUME_MAX_LOCAL)
+        {
+            ApplyLocalVolumeLine(trimmed, outVolumes);
+        }
+    }
+}
+
+std::string RenderEditorLocalLightVolumesYaml(const std::vector<EditorLocalLightVolume> &volumes,
+                                              bool includeEmpty)
+{
+    if (volumes.empty())
+    {
+        return includeEmpty ? "  local_volumes: []\n" : std::string();
+    }
+
+    std::string out = "  local_volumes:\n";
+    const size_t cap = std::min<size_t>(volumes.size(), QR_LIGHT_VOLUME_MAX_LOCAL);
+    for (size_t i = 0; i < cap; i++)
+    {
+        const EditorLocalLightVolume &vol = volumes[i];
+        if (!vol.name.empty())
+        {
+            out += "    - name: " + vol.name + "\n";
+            out += "      origin: " + FormatVector(vol.origin) + "\n";
+        }
+        else
+        {
+            out += "    - origin: " + FormatVector(vol.origin) + "\n";
+        }
+        out += "      half_extents: " + FormatVector(vol.halfExtents) + "\n";
+        if (!vol.enabled)
+        {
+            out += "      enabled: false\n";
+        }
+    }
+    return out;
+}
+
+namespace
+{
+
+void AppendWithTrailingNewline(std::string &dst, std::string_view suffix)
+{
+    if (suffix.empty())
+    {
+        return;
+    }
+    if (!dst.empty() && dst.back() != '\n')
+    {
+        dst += '\n';
+    }
+    dst.append(suffix);
+}
+
+bool TryExtractSubSectionKey(std::string_view lineKeepEnd, std::string &outKey)
+{
+    const std::string_view raw = StripLvLineEnd(lineKeepEnd);
+    if (!IsMeaningfulLvLine(raw) || LeadingLvSpaces(raw) > 2)
+    {
+        return false;
+    }
+    const std::string_view t = Trim(raw);
+    const size_t colon = t.find(':');
+    outKey = (colon == std::string_view::npos)
+        ? std::string()
+        : Lowercase(std::string(Trim(t.substr(0, colon))));
+    return true;
+}
+
+bool MergeLvLinesInRange(const std::vector<std::string_view> &lines, size_t head, size_t end,
+                         std::string_view rendered, std::string &outMerged)
+{
+    bool skipping = false;
+    bool hadBlock = false;
+    bool inserted = false;
+    std::string subKey;
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        if (i == end && !inserted)
+        {
+            AppendWithTrailingNewline(outMerged, rendered);
+            inserted = !rendered.empty();
+        }
+        const bool inRange = (i >= head && i < end);
+        if (inRange && TryExtractSubSectionKey(lines[i], subKey))
+        {
+            skipping = (subKey == "local_volumes");
+            hadBlock = hadBlock || skipping;
+            if (skipping && !inserted && !rendered.empty())
+            {
+                outMerged.append(rendered);
+                inserted = true;
+            }
+            if (skipping)
+            {
+                continue;
+            }
+        }
+        if (!(inRange && skipping))
+        {
+            outMerged.append(lines[i]);
+        }
+    }
+    if (!inserted)
+    {
+        AppendWithTrailingNewline(outMerged, rendered);
+    }
+    return hadBlock;
+}
+
+} // namespace
+
+void MergeEditorLocalLightVolumesYaml(std::string &ioYamlText, const std::string &levelKey,
+                                      const std::vector<EditorLocalLightVolume> &volumes,
+                                      bool writeBlock)
+{
+    const std::string rendered = writeBlock
+        ? RenderEditorLocalLightVolumesYaml(volumes, true)
+        : std::string();
+    const std::vector<std::string_view> lines = SplitLvLinesKeepEnd(ioYamlText);
+    size_t head = 0;
+    size_t end = 0;
+    if (!FindLvLevelRange(lines, levelKey, head, end))
+    {
+        if (!rendered.empty())
+        {
+            AppendWithTrailingNewline(ioYamlText, levelKey + ":\n" + rendered);
+        }
+        return;
+    }
+
+    std::string merged;
+    merged.reserve(ioYamlText.size() + rendered.size() + 32u);
+    const bool hadBlock = MergeLvLinesInRange(lines, head, end, rendered, merged);
+    if (hadBlock || !rendered.empty())
+    {
+        ioYamlText = std::move(merged);
+    }
+}

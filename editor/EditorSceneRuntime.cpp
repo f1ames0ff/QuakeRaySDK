@@ -1009,6 +1009,8 @@ bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
     }
     levelEffects = GenerateLavaHeatEffectsFromScene(scene);
     hasSavedEffects = false;
+    localLightVolumes = GenerateEditorLocalLightVolumes(scene);
+    hasSavedLocalVolumes = false;
     return true;
 }
 
@@ -1199,6 +1201,21 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
     {
         levelEffects = GenerateLavaHeatEffectsFromScene(scene);
         hasSavedEffects = false;
+    }
+
+    std::vector<EditorLocalLightVolume> parsedLocalVolumes;
+    bool hasLocalBlock = false;
+    ReadEditorLocalLightVolumesYaml(levelDoc.Text(), levelKey, parsedLocalVolumes, hasLocalBlock);
+    if (hasLocalBlock)
+    {
+        localLightVolumes = std::move(parsedLocalVolumes);
+        hasSavedLocalVolumes = true;
+        result.hasLocalVolumes = true;
+    }
+    else
+    {
+        localLightVolumes = GenerateEditorLocalLightVolumes(scene);
+        hasSavedLocalVolumes = false;
     }
 
     return result;
@@ -2557,6 +2574,19 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
     const float activeSunIntensity = ResolveEditorSunIntensity(settings, sun);
     BuildEditorFrameParams(settings, toSun, toMoon, celestialRotRad, activeSunIntensity, viewerPos,
                            scene.hasSkyFlatColor ? scene.skyFlatColor : nullptr, outFrameParams);
+    uint32_t lvCount = 0u;
+    for (const EditorLocalLightVolume &lv : localLightVolumes)
+    {
+        if (!lv.enabled || lvCount >= QR_LIGHT_VOLUME_MAX_LOCAL)
+        {
+            continue;
+        }
+        QrLightVolumeLocal &dst = outFrameParams.illumination.lightVolumeLocal[lvCount++];
+        std::copy_n(lv.origin, 3, dst.origin.data);
+        std::copy_n(lv.halfExtents, 3, dst.halfExtents.data);
+        dst.bounds = 2.0f * std::max({ lv.halfExtents[0], lv.halfExtents[1], lv.halfExtents[2] });
+    }
+    outFrameParams.illumination.lightVolumeLocalCount = lvCount;
     for (int32_t i = 1; i < kEditorStyleCount; i++)
     {
         outFrameParams.textures.lightStyleScales[i] = EvaluateEditorLightStyle(i, ioDraw.currentTime);

@@ -358,6 +358,57 @@ void TestMultiFrameAbaSyncAndSeedRotation()
     CHECK(srcCopy && hdrCopy, "re-enabling grid after disabled state must re-copy both sources and header");
 }
 
+uint32_t Cascade0Cell(uint32_t cx, uint32_t cy, uint32_t cz)
+{
+    return (cz * 16u + cy) * 16u + cx;
+}
+
+void TestObbOrientedSatCulling()
+{
+    // 45-degree diagonal strip centered at (6, 6, 1) with reach 14 m, length 16 m (halfZ = 8 m)
+    // and narrow 0.8 m cross-section. Cell (13, 8, 8) -> center (11, 1, 1) lies inside BOTH the
+    // 14 m bounding sphere around (6, 6, 1) AND the world-space AABB of the strip, so only true
+    // oriented 15-axis SAT OBB culling rejects it while keeping on-axis cell (11, 11, 8) -> (7, 7, 1).
+    const float invSqrt2 = 0.70710678f;
+    qray::LightGridSource strip = MakeSource(42u, 6.0f, 6.0f, 1.0f, 14.0f);
+    strip.power = 12.0f;
+    strip.obb.active = true;
+    strip.obb.center[0] = 6.0f;
+    strip.obb.center[1] = 6.0f;
+    strip.obb.center[2] = 1.0f;
+    strip.obb.axisX[0] = invSqrt2;
+    strip.obb.axisX[1] = -invSqrt2;
+    strip.obb.axisX[2] = 0.0f;
+    strip.obb.axisY[0] = 0.0f;
+    strip.obb.axisY[1] = 0.0f;
+    strip.obb.axisY[2] = 1.0f;
+    strip.obb.axisZ[0] = invSqrt2;
+    strip.obb.axisZ[1] = invSqrt2;
+    strip.obb.axisZ[2] = 0.0f;
+    strip.obb.halfExtents[0] = 0.8f;
+    strip.obb.halfExtents[1] = 0.8f;
+    strip.obb.halfExtents[2] = 8.0f;
+
+    const float onAxisCenter[3] = { 7.0f, 7.0f, 1.0f };
+    const float offAxisCenter[3] = { 11.0f, 1.0f, 1.0f };
+    const float cellHalf[3] = { 1.8f, 1.8f, 1.8f };
+    CHECK(qray::LightGrid::IntersectsObbAabb(strip.obb, onAxisCenter, cellHalf),
+          "SAT OBB must accept cell along oriented strip axis");
+    CHECK(!qray::LightGrid::IntersectsObbAabb(strip.obb, offAxisCenter, cellHalf),
+          "SAT OBB must reject off-axis cell that lies inside strip world AABB and reach sphere");
+
+    qray::LightGrid grid;
+    const float camera[3] = { 0.0f, 0.0f, 0.0f };
+    grid.Build(&strip, 1u, camera);
+
+    const std::vector<uint64_t> onAxisList = ReadList(grid, Cascade0Cell(11u, 11u, 8u));
+    const std::vector<uint64_t> offAxisList = ReadList(grid, Cascade0Cell(13u, 8u, 8u));
+    CHECK(std::find(onAxisList.begin(), onAxisList.end(), uint64_t(42u)) != onAxisList.end(),
+          "LightGrid::Build must populate on-axis cell covered by oriented OBB");
+    CHECK(std::find(offAxisList.begin(), offAxisList.end(), uint64_t(42u)) == offAxisList.end(),
+          "LightGrid::Build must cull off-axis cell via 15-axis SAT OBB");
+}
+
 } // namespace
 
 int main()
@@ -371,6 +422,7 @@ int main()
     TestDeterminism();
     TestInCellWeakLightDoesNotDominateBrightRoomLight();
     TestMultiFrameAbaSyncAndSeedRotation();
+    TestObbOrientedSatCulling();
 
     std::printf("%i checks, %i failures\n", g_checks, g_failures);
 

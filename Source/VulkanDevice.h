@@ -160,6 +160,7 @@ public:
     void GetLightGridList(uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount, uint32_t *pCount);
     void GetLightGridTail(uint32_t cell, QrLightGridTailEntry *pEntries, float *pBeta,
                           uint32_t maxCount, uint32_t *pCount);
+    void SetLightGridReachOverrides(const uint64_t *pLightUniqueIds, const float *pReaches, uint32_t count);
 
     void UploadWorldLights(const QrWorldLightsUploadInfo *pInfo);
 
