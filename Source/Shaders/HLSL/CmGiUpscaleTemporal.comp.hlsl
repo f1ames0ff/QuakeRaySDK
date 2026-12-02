@@ -149,10 +149,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 continue;
             }
 
+            const float4 tapPosEnc = g_upSurfacePosition.Load(int3(tapCb, 0));
+            const bool tapIsDynamic = (asuint(tapPosEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+            if (tapIsDynamic != isDynamic)
+            {
+                continue;
+            }
+
             const float3 tapRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(tapReg)));
             const float3 tapPos = (tapDepth > 0.0)
                 ? (globalUniform.cameraPosition.xyz + tapRayDir * tapDepth)
-                : g_upSurfacePosition.Load(int3(tapCb, 0)).xyz;
+                : tapPosEnc.xyz;
             const float tapPlaneErr = abs(dot(tapPos - surfPos, surfGeoNorm));
             if (tapPlaneErr > planeTol)
             {
@@ -195,6 +202,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const bool hasValidTaps = (sumDiffW > 1e-4);
     const bool hasConsensusBounds = (validTapCount >= 3);
     const float effTaps = (sumDiffWSq > 1e-10) ? ((sumDiffW * sumDiffW) / sumDiffWSq) : 0.0;
+    const bool surfDirty = q2LightVolumeIsPointDirty(surfPos, 0.35);
 
     float3 currDiff = (float3)0.0;
     if (hasValidTaps)
@@ -207,6 +215,23 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         float3 fallbackIrr = (float3)0.0;
         q2SampleLightVolumeOctahedral(surfPos, evalN, -viewDir, fallbackIrr);
         currDiff = max(fallbackIrr * (1.0 / M_PI), (float3)0.0);
+    }
+
+    if (isDynamic && depthCurr > 0.0 && hasValidTaps)
+    {
+        float3 lvIrr = (float3)0.0;
+        q2SampleLightVolumeOctahedral(surfPos, evalN, -viewDir, lvIrr);
+        const float3 lvDiff = max(lvIrr * (1.0 / M_PI), (float3)0.0);
+        if (!surfDirty && globalUniform.antiFireflyEnabled != 0u)
+        {
+            const float3 lvCap = lvDiff * 1.35 + (float3)0.03;
+            const float3 lvExcess = max(currDiff - lvCap, (float3)0.0);
+            currDiff = min(currDiff, lvCap) + lvExcess / (1.0 + lvExcess / max(lvCap, (float3)0.03));
+        }
+
+        const float dynDistT = smoothstep(3.0, 10.0, depthCurr);
+        const float lowSupportT = saturate((4.5 - effTaps) / 3.0);
+        currDiff = lerp(currDiff, lvDiff, dynDistT * lerp(0.25, 0.72, lowSupportT));
     }
 
     if (!all(isfinite(currDiff)))
@@ -255,7 +280,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         float wAcc = 0.0;
         const float motionZ = isSplitSurface ? -motion.z : motion.z;
         const float relTol = lerp(0.10, 0.35, grazing);
-        const float minGeoDot = isDynamic ? 0.55 : (isSplitSurface ? 0.70 : 0.80);
+        const float minGeoDot = isDynamic ? 0.30 : (isSplitSurface ? 0.70 : 0.80);
 
         [unroll]
         for (int i = 0; i < 4; i++)
@@ -272,18 +297,62 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             {
                 continue;
             }
-            const float3 posPrev = g_upSurfacePositionPrev.Load(int3(pCb, 0)).xyz;
+            const float4 posPrevEnc = g_upSurfacePositionPrev.Load(int3(pCb, 0));
+            const bool prevIsDynamic = (asuint(posPrevEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+            if (isDynamic && !prevIsDynamic)
+            {
+                continue;
+            }
+            const float3 posPrev = posPrevEnc.xyz;
             const float3 gNormPrev = decodeNormal(g_upNormalGeometryPrev.Load(int3(pCb, 0)).r);
             const float distD = abs(depthCurr - dPrev + motionZ) / max(abs(depthCurr), 1e-4) * (isSplitSurface ? 0.25 : 1.0);
             const float pDist = abs(dot(surfPos - posPrev, surfGeoNorm)) / max(abs(depthCurr), 0.25);
-            if ((!validPrimary || pDist < (isDynamic ? 0.06 : 0.035)) &&
-                distD < (validPrimary ? relTol : 0.10) &&
+            const float maxPDist = isDynamic ? 0.12 : 0.035;
+            const float maxDistD = isDynamic ? max(relTol, 0.22) : (validPrimary ? relTol : 0.10);
+            if ((!validPrimary || pDist < maxPDist) &&
+                distD < maxDistD &&
                 dot(surfGeoNorm, gNormPrev) > minGeoDot)
             {
                 const float w = bWeights[i];
                 histDiff += decodeE5B9G9R9(g_upPrevDiffuse.Load(int3(pReg, 0)).r) * w;
                 momAcc += g_upPrevMoments.Load(int3(pReg, 0)).xyz * w;
                 wAcc += w;
+            }
+        }
+
+        if (isDynamic && wAcc <= 1e-4)
+        {
+            const int2 rescueBase = int2(round(posPrevDiff - 0.5));
+            const int2 rescueOff[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+            [unroll]
+            for (int r = 0; r < 4; r++)
+            {
+                const int2 p = rescueBase + rescueOff[r];
+                if (p.x < histFieldMin.x || p.y < histFieldMin.y || p.x >= histFieldMax.x || p.y >= histFieldMax.y)
+                {
+                    continue;
+                }
+                const int2 pCb = isSplitSurface ? p : getCheckerboardPix(p);
+                const int2 pReg = isSplitSurface ? getRegularPixFromCheckerboardPix(p) : p;
+                const float dPrev = g_upViewDepthPrev.Load(int3(pCb, 0)).r;
+                if (!(abs(dPrev) <= globalUniform.rayLength) || (depthCurr * dPrev) <= 0.0)
+                {
+                    continue;
+                }
+                const float4 posPrevEnc = g_upSurfacePositionPrev.Load(int3(pCb, 0));
+                const bool prevIsDynamic = (asuint(posPrevEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+                if (!prevIsDynamic)
+                {
+                    continue;
+                }
+                const float3 gNormPrev = decodeNormal(g_upNormalGeometryPrev.Load(int3(pCb, 0)).r);
+                const float distD = abs(depthCurr - dPrev + motionZ) / max(abs(depthCurr), 1e-4) * (isSplitSurface ? 0.25 : 1.0);
+                if (distD < 0.22 && dot(surfGeoNorm, gNormPrev) > 0.25)
+                {
+                    histDiff += decodeE5B9G9R9(g_upPrevDiffuse.Load(int3(pReg, 0)).r);
+                    momAcc += g_upPrevMoments.Load(int3(pReg, 0)).xyz;
+                    wAcc += 1.0;
+                }
             }
         }
 
@@ -300,7 +369,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float dropRatio = (histLum > refCurrHi)
                 ? saturate((histLum - refCurrHi) / max(histLum, 0.03))
                 : 0.0;
-            const bool surfDirty = q2LightVolumeIsPointDirty(surfPos, 0.35);
             const float candFast = lerp(prevFast, currLum, 0.55);
             const float fastForGrad = (!surfDirty && candFast > prevSlow) ? prevFast : candFast;
             const float fastGrad = abs(fastForGrad - prevSlow) / max(max(fastForGrad, prevSlow), 0.04);
