@@ -672,7 +672,7 @@ struct SmokeHarness
             }
 
             const float movingEye[3] = {
-                eye[0] + (m_eyeStepZ == 0.0f ? 0.01f * float(i % 4u) : 0.0f),
+                eye[0] + ((!m_suppressAutoEyeJitter && m_eyeStepZ == 0.0f) ? 0.01f * float(i % 4u) : 0.0f),
                 eye[1] + m_eyeStepY * float(i % 2u),
                 eye[2] + m_eyeStepZ * float(i),
             };
@@ -708,6 +708,20 @@ struct SmokeHarness
     uint32_t FrameCounter() const { return m_frameCounter; }
     void SetEyeStepY(float stepY) { m_eyeStepY = stepY; }
     void SetEyeStepZ(float stepZ) { m_eyeStepZ = stepZ; }
+    void SetSuppressAutoEyeJitter(bool suppress) { m_suppressAutoEyeJitter = suppress; }
+    void SetDebugDrawFlags(uint32_t flags) { m_debugDrawFlags = flags; }
+    void SetSkyAppearance(const float color[3], float colorMult, float lightMult)
+    {
+        std::copy_n(color, 3, m_skyColorDefault);
+        m_skyColorMultiplier = colorMult;
+        m_skyLightMultiplier = lightMult;
+    }
+    void ResetSkyAppearance()
+    {
+        std::fill_n(m_skyColorDefault, 3, 0.0f);
+        m_skyColorMultiplier = 0.0f;
+        m_skyLightMultiplier = 0.0f;
+    }
 
     template <typename UploadLightsFn>
     bool CollectRayStats(const float eye[3], const QrDrawFrameIlluminationParams *pIllum,
@@ -985,6 +999,9 @@ private:
 
         QrDrawFrameSkyParams sky = {};
         sky.skyType = QR_SKY_TYPE_COLOR;
+        sky.skyColorDefault = { { m_skyColorDefault[0], m_skyColorDefault[1], m_skyColorDefault[2] } };
+        sky.skyColorMultiplier = m_skyColorMultiplier;
+        sky.skyLightMultiplier = m_skyLightMultiplier;
 
         QrDrawFrameTexturesParams tex = {};
         tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
@@ -1043,6 +1060,10 @@ private:
     uint32_t m_debugDrawFlags = 0u;
     float m_eyeStepY = 0.0f;
     float m_eyeStepZ = 0.0f;
+    bool m_suppressAutoEyeJitter = false;
+    float m_skyColorDefault[3] = { 0.0f, 0.0f, 0.0f };
+    float m_skyColorMultiplier = 0.0f;
+    float m_skyLightMultiplier = 0.0f;
     std::vector<uint8_t> m_readbackRaw;
 };
 
@@ -2182,6 +2203,242 @@ bool RunScenario12cViewmodelGrazingSpecularNoSalt(SmokeHarness &h)
     return ok;
 }
 
+bool UploadDynamicQuad(QrInstance instance, QrMaterial mat, uint64_t uniqueID,
+                       QrGeometryPassThroughType passThrough, QrGeometryPrimaryVisibilityType visType,
+                       const float pts[4][3], const float normal[3], const float color[3],
+                       float roughness)
+{
+    QrVertex verts[4] = {};
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(pts[i], 3, verts[i].position);
+        std::copy_n(normal, 3, verts[i].normal);
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = uniqueID;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = passThrough;
+    geom.visibilityType = visType;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { color[0], color[1], color[2], 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = mat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.defaultRoughness = roughness;
+    geom.defaultMetallicity = 0.0f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload dynamic scenario 12d quad");
+}
+
+struct TemporalDiffStats
+{
+    double meanAbsLumDiff = 0.0;
+    double maxAbsLumDiff = 0.0;
+    uint32_t nonFiniteCount = 0u;
+    uint64_t pixelCount = 0u;
+};
+
+TemporalDiffStats AnalyzeTemporalDiffRoi(const Rgba16fImage &a, const Rgba16fImage &b,
+                                         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
+{
+    TemporalDiffStats out;
+    const uint32_t ex0 = std::min({ x0, a.width, b.width });
+    const uint32_t ey0 = std::min({ y0, a.height, b.height });
+    const uint32_t ex1 = std::min({ x1, a.width, b.width });
+    const uint32_t ey1 = std::min({ y1, a.height, b.height });
+    double sumDiff = 0.0;
+    for (uint32_t y = ey0; y < ey1; y++)
+    {
+        for (uint32_t x = ex0; x < ex1; x++)
+        {
+            const size_t ia = (size_t(y) * a.width + x) * 4u;
+            const size_t ib = (size_t(y) * b.width + x) * 4u;
+            const float la = 0.2126f * a.rgba[ia + 0u] + 0.7152f * a.rgba[ia + 1u] + 0.0722f * a.rgba[ia + 2u];
+            const float lb = 0.2126f * b.rgba[ib + 0u] + 0.7152f * b.rgba[ib + 1u] + 0.0722f * b.rgba[ib + 2u];
+            if (!std::isfinite(la) || !std::isfinite(lb))
+            {
+                out.nonFiniteCount++;
+                continue;
+            }
+            const double d = std::fabs(double(la) - double(lb));
+            sumDiff += d;
+            out.maxAbsLumDiff = std::max(out.maxAbsLumDiff, d);
+            out.pixelCount++;
+        }
+    }
+    if (out.pixelCount > 0u)
+    {
+        out.meanAbsLumDiff = sumDiff / double(out.pixelCount);
+    }
+    return out;
+}
+
+bool RunScenario12dDistantCreviceAndWaterGiStability(SmokeHarness &h)
+{
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.finalGatherEnabled = 1u;
+    illum.finalGatherQuality = 0u;
+    illum.ssdoEnabled = 1u;
+    illum.ssdoStrength = 1.0f;
+    illum.ssdoRadius = 0.45f;
+
+    const float brightSky[3] = { 0.45f, 0.70f, 1.0f };
+    h.SetSkyAppearance(brightSky, 18.0f, 1.0f);
+    h.SetSuppressAutoEyeJitter(true);
+
+    const float skyQuad[4][3] = {
+        { -2.6f, 1.0f, 3.25f }, { -2.6f, 7.2f, 3.25f },
+        {  2.6f, 7.2f, 3.25f }, {  2.6f, 1.0f, 3.25f },
+    };
+    const float skyNorm[3] = { 0.0f, 0.0f, -1.0f };
+    const float skyColor[3] = { 1.0f, 1.0f, 1.0f };
+
+    // Part 1: Distant narrow dynamic crevice under bright open sky
+    const float creviceEye[3] = { 0.0f, -0.30f, 1.35f };
+    const uint32_t baseFrame = h.FrameCounter();
+    auto uploadCreviceScene = [&](uint32_t frameIdx) -> bool {
+        const float dx = 0.004f * float(frameIdx - baseFrame);
+        const float leftCol[4][3] = {
+            { -0.22f + dx, 6.70f, 0.45f }, { -0.05f + dx, 6.70f, 0.45f },
+            { -0.05f + dx, 6.70f, 2.15f }, { -0.22f + dx, 6.70f, 2.15f },
+        };
+        const float rightCol[4][3] = {
+            { 0.05f + dx, 6.70f, 0.45f }, { 0.22f + dx, 6.70f, 0.45f },
+            { 0.22f + dx, 6.70f, 2.15f }, { 0.05f + dx, 6.70f, 2.15f },
+        };
+        const float backCol[4][3] = {
+            { -0.30f + dx, 6.95f, 0.40f }, { 0.30f + dx, 6.95f, 0.40f },
+            {  0.30f + dx, 6.95f, 2.20f }, { -0.30f + dx, 6.95f, 2.20f },
+        };
+        const float frontNorm[3] = { 0.0f, -1.0f, 0.0f };
+        const float bodyColor[3] = { 0.26f, 0.21f, 0.18f };
+        const float fillPos[3] = { 0.0f, 5.4f, 2.4f };
+        const float fillCol[3] = { 1.8f, 1.4f, 1.0f };
+        return UploadDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000009780ull,
+                                 QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_SKY,
+                                 skyQuad, skyNorm, skyColor, 0.9f) &&
+               UploadDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000009781ull,
+                                 QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                                 leftCol, frontNorm, bodyColor, 0.85f) &&
+               UploadDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000009782ull,
+                                 QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                                 rightCol, frontNorm, bodyColor, 0.85f) &&
+               UploadDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000009783ull,
+                                 QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                                 backCol, frontNorm, bodyColor, 0.85f) &&
+               UploadSpherical(h.Instance(), 9784ull, fillPos, fillCol, 0.20f);
+    };
+
+    Rgba16fImage crevA, crevB;
+    if (!h.RunFramesAndCapture(12u, creviceEye, &illum, kWidth, kHeight, false, uploadCreviceScene, crevA) ||
+        !h.RunFramesAndCapture(1u, creviceEye, &illum, kWidth, kHeight, false, uploadCreviceScene, crevB))
+    {
+        h.SetSuppressAutoEyeJitter(false);
+        h.ResetSkyAppearance();
+        return false;
+    }
+
+    const RoiStats crevStats = AnalyzeRoi(crevB, 300u, 140u, 345u, 225u);
+    const TemporalDiffStats crevDiff = AnalyzeTemporalDiffRoi(crevA, crevB, 300u, 140u, 345u, 225u);
+
+    // Part 2: Distant water overlapping shadowed floor under bright sky
+    const float waterEye[3] = { 0.0f, -0.30f, 0.90f };
+    auto uploadWaterScene = [&](uint32_t) -> bool {
+        const float blocker[4][3] = {
+            { -1.8f, 3.0f, 2.40f }, { -1.8f, 6.2f, 2.40f },
+            {  1.8f, 6.2f, 2.40f }, {  1.8f, 3.0f, 2.40f },
+        };
+        const float water[4][3] = {
+            { -2.4f, 2.2f, 0.45f }, {  2.4f, 2.2f, 0.45f },
+            {  2.4f, 6.4f, 0.45f }, { -2.4f, 6.4f, 0.45f },
+        };
+        const float upNorm[3] = { 0.0f, 0.0f, 1.0f };
+        const float blockerColor[3] = { 0.15f, 0.15f, 0.15f };
+        const float waterColor[3] = { 0.22f, 0.36f, 0.26f };
+        const float sunLightPos[3] = { 0.0f, 4.6f, 2.95f };
+        const float sunLightCol[3] = { 12.0f, 11.0f, 9.5f };
+        return UploadDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000009790ull,
+                                 QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_SKY,
+                                 skyQuad, skyNorm, skyColor, 0.9f) &&
+               UploadDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000009791ull,
+                                 QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                                 blocker, skyNorm, blockerColor, 0.9f) &&
+               UploadDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000009792ull,
+                                 QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                                 water, upNorm, waterColor, 0.05f) &&
+               UploadSpherical(h.Instance(), 9793ull, sunLightPos, sunLightCol, 0.25f);
+    };
+
+    Rgba16fImage waterA, waterB, waterIndA, waterIndB;
+    if (!h.RunFramesAndCapture(14u, waterEye, &illum, kWidth, kHeight, false, uploadWaterScene, waterA) ||
+        !h.RunFramesAndCapture(1u, waterEye, &illum, kWidth, kHeight, false, uploadWaterScene, waterB))
+    {
+        h.SetSuppressAutoEyeJitter(false);
+        h.ResetSkyAppearance();
+        return false;
+    }
+
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT);
+    if (!h.RunFramesAndCapture(6u, waterEye, &illum, kWidth, kHeight, false, uploadWaterScene, waterIndA) ||
+        !h.RunFramesAndCapture(1u, waterEye, &illum, kWidth, kHeight, false, uploadWaterScene, waterIndB))
+    {
+        h.SetDebugDrawFlags(0u);
+        h.SetSuppressAutoEyeJitter(false);
+        h.ResetSkyAppearance();
+        return false;
+    }
+    h.SetDebugDrawFlags(0u);
+
+    const RoiStats waterStats = AnalyzeRoi(waterB, 210u, 200u, 430u, 225u);
+    const TemporalDiffStats waterDiff = AnalyzeTemporalDiffRoi(waterA, waterB, 210u, 200u, 430u, 225u);
+    const RoiStats waterIndStats = AnalyzeRoi(waterIndB, 210u, 200u, 430u, 225u);
+    const TemporalDiffStats waterIndDiff = AnalyzeTemporalDiffRoi(waterIndA, waterIndB, 210u, 200u, 430u, 225u);
+
+    h.SetSuppressAutoEyeJitter(false);
+    h.ResetSkyAppearance();
+
+    std::printf("Scenario 12d (Distant Crevice & Water GI Stability): crevice=(lum=%.4f salt=%.2f dtMean=%.4f dtMax=%.4f) "
+                "water=(lum=%.4f salt=%.2f dtMean=%.4f dtMax=%.4f) waterInd=(lum=%.4f salt=%.2f dtMean=%.4f dtMax=%.4f) vuidErrs=%u\n",
+                crevStats.meanLum, crevStats.maxImpulseRatio, crevDiff.meanAbsLumDiff, crevDiff.maxAbsLumDiff,
+                waterStats.meanLum, waterStats.maxImpulseRatio, waterDiff.meanAbsLumDiff, waterDiff.maxAbsLumDiff,
+                waterIndStats.meanLum, waterIndStats.maxImpulseRatio, waterIndDiff.meanAbsLumDiff, waterIndDiff.maxAbsLumDiff,
+                h.ValidationErrors());
+
+    return Require(crevStats.nonFiniteCount == 0u && crevDiff.nonFiniteCount == 0u &&
+                   crevStats.meanLum > 0.005,
+                   "Scenario 12d distant dynamic crevice ROI rendered finite lit geometry") &&
+           Require(crevStats.maxImpulseRatio < 2.20 &&
+                   crevDiff.meanAbsLumDiff < 0.035 &&
+                   crevDiff.maxAbsLumDiff < 0.15,
+                   "Scenario 12d distant dynamic crevice has stable GI without salt or flicker") &&
+           Require(waterStats.nonFiniteCount == 0u && waterDiff.nonFiniteCount == 0u &&
+                   waterIndStats.nonFiniteCount == 0u && waterIndDiff.nonFiniteCount == 0u &&
+                   waterStats.meanLum > 0.005 && waterIndStats.meanLum > 0.005,
+                   "Scenario 12d distant shadowed water ROI rendered finite lit geometry") &&
+           Require(waterStats.maxImpulseRatio < 1.50 &&
+                   waterDiff.meanAbsLumDiff < 0.035 &&
+                   waterIndStats.maxImpulseRatio < 1.30 &&
+                   waterIndDiff.meanAbsLumDiff < 0.015 &&
+                   waterIndDiff.maxAbsLumDiff < 0.06,
+                   "Scenario 12d water over shadow has stable GI without checkerboard sky flicker") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 12d zero Vulkan/NVRHI validation errors");
+}
+
 bool UploadDynamicPomPanel(QrInstance instance, QrMaterial pomMat, uint64_t uniqueID)
 {
     QrVertex verts[4] = {};
@@ -2321,6 +2578,7 @@ int main(int argc, char **argv)
                     RunScenario11W31RgbShAndWrcWarmup(harness) &&
                     RunScenario12W32IndirectSpecular(harness) &&
                     RunScenario12cViewmodelGrazingSpecularNoSalt(harness) &&
+                    RunScenario12dDistantCreviceAndWaterGiStability(harness) &&
                     RunScenario13W33PomSsdoAndContactShadows(harness) &&
                     Require(harness.ValidationErrors() == 0u, "zero Vulkan/NVRHI validation errors overall");
 

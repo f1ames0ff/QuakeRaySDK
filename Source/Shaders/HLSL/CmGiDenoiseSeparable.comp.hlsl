@@ -127,9 +127,17 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         const float3 geoNorm = decodeNormal(g_inNormalGeometry.Load(int3(cbPix, 0)).r);
         const float depth = g_inViewDepth.Load(int3(cbPix, 0)).r;
 
-        if (!inGrid || !(abs(depth) <= globalUniform.rayLength))
+        if (!inGrid || !(abs(depth) <= globalUniform.rayLength) || meta.y < 0.5)
         {
             meta.y = 0.0;
+        }
+        else if (depth < 0.0)
+        {
+            meta.y = (isRegularPixOdd(regPix) != 0) ? 2.0 : 1.0;
+        }
+        else
+        {
+            meta.y = 1.0;
         }
 
         s_shR[slot] = packHalf4(shR);
@@ -205,6 +213,10 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         {
             continue;
         }
+        if (cDepth < 0.0 && abs(jMeta.y - cMeta.y) > 0.25)
+        {
+            continue;
+        }
 
         const float3 jGeoNorm = safeNormalize(unpackHalf4(s_geoNorm[jSlot]).xyz);
         const float geoDot = saturate(dot(cGeoNorm, jGeoNorm));
@@ -247,11 +259,11 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     float4 clampedCShR = cShR;
     float4 clampedCShG = cShG;
     float4 clampedCShB = cShB;
-    if (globalUniform.antiFireflyEnabled != 0u && neighW >= 1.5)
+    if (globalUniform.antiFireflyEnabled != 0u && neighW >= 0.65)
     {
         const float invNeighW = 1.0 / neighW;
         const float neighMeanLuma = giDcLuma(neighShR * invNeighW, neighShG * invNeighW, neighShB * invNeighW);
-        const float maxAllowed = neighMeanLuma * 3.5 + 0.06;
+        const float maxAllowed = neighMeanLuma * lerp(4.5, 3.5, saturate((neighW - 0.65) / 1.0)) + 0.06;
         if (lumaC > maxAllowed)
         {
             const float scale = maxAllowed / max(lumaC, 1e-4);

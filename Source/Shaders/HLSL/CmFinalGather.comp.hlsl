@@ -155,13 +155,16 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
                             const float hitDistance, const uint originCluster,
                             const bool allowWrcWarmup)
 {
+    const float skyShoulder = (globalUniform.antiFireflyEnabled != 0u) ? 8.0 : 16.0;
     if (!doesPayloadContainHitInfo(payload))
     {
         if (originCluster > 0u && !q2ClusterSeesSky(originCluster))
         {
             return (float3)0.0;
         }
-        return max(getSkyAmbientMultiplied(rayDir, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0);
+        return fgSoftClampRadiance(
+            max(getSkyAmbientMultiplied(rayDir, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0),
+            skyShoulder);
     }
 
     float3 hitPos = (float3)0.0;
@@ -178,7 +181,9 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
         {
             return (float3)0.0;
         }
-        return max(getSkyAmbientMultiplied(rayDir, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0);
+        return fgSoftClampRadiance(
+            max(getSkyAmbientMultiplied(rayDir, SKY_DIFFUSE_BOUNCE_LOD), (float3)0.0),
+            skyShoulder);
     }
 
     if (hitIsBackface)
@@ -285,7 +290,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const float4 surfPosEnc = g_fgSurfacePosition.Load(int3(cbPix, 0));
-    const float3 surfPos = surfPosEnc.xyz;
+    const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
+    const float3 surfPos = (viewDepth > 0.0)
+        ? (globalUniform.cameraPosition.xyz + primaryRayDir * viewDepth)
+        : surfPosEnc.xyz;
     const uint instCustomIndex = asuint(surfPosEnc.a);
     const float3 surfNormal = decodeNormal(g_fgNormal.Load(int3(cbPix, 0)).r);
     const float3 surfNormalGeom = decodeNormal(g_fgNormalGeometry.Load(int3(cbPix, 0)).r);
