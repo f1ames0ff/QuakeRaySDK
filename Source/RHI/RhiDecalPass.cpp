@@ -87,6 +87,13 @@ void LogMessage(const RhiDecalPass::PrintFunction &print, const std::string &mes
     }
 }
 
+bool HasValidImageHandles(const std::tuple<VkImage, VkImageView, VkFormat> &handles)
+{
+    return std::get<0>(handles) != VK_NULL_HANDLE &&
+           std::get<1>(handles) != VK_NULL_HANDLE &&
+           std::get<2>(handles) != VK_FORMAT_UNDEFINED;
+}
+
 }
 
 RhiDecalPass::RhiDecalPass() = default;
@@ -112,8 +119,10 @@ RhiDecalPass::~RhiDecalPass()
         target.instanceSet = nullptr;
         target.framebuffer = nullptr;
         target.albedoTexture = nullptr;
+        target.screenEmisTexture = nullptr;
         target.surfacePositionTexture = nullptr;
         target.albedoImage = VK_NULL_HANDLE;
+        target.screenEmisImage = VK_NULL_HANDLE;
         target.surfacePositionImage = VK_NULL_HANDLE;
         target.width = 0;
         target.height = 0;
@@ -331,13 +340,14 @@ void RhiDecalPass::Render(nvrhi::ICommandList *pCommandList,
     args.instanceCount = decalCount;
     pCommandList->draw(args);
 
-    // The framebuffer use left ALBEDO in the render-target layout and the set-1 binding left the
-    // surface position sampled, while the engine's own descriptors declare VK_IMAGE_LAYOUT_GENERAL
-    // for every framebuffer image - NVRHI's UnorderedAccess. The direct and the indirect pass
-    // announce exactly that for their own wraps right after this call and their samples then name
-    // GENERAL as the old layout, which is only true because both images are moved back here, at
-    // the end of the list that used them.
+    // The framebuffer use left ALBEDO and ScreenEmisRT in render-target layout and the set-1
+    // binding left the surface position sampled, while the engine's own descriptors declare
+    // VK_IMAGE_LAYOUT_GENERAL for every framebuffer image - NVRHI's UnorderedAccess. Downstream
+    // traced and compose passes announce UnorderedAccess on their own wraps next, so all three
+    // images must be restored here at the end of the list that used them.
     pCommandList->setTextureState(target.albedoTexture, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(target.screenEmisTexture, nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::UnorderedAccess);
     pCommandList->setTextureState(target.surfacePositionTexture, nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::UnorderedAccess);
@@ -347,20 +357,15 @@ bool RhiDecalPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint32_t fra
                                  Target &target, const Framebuffers &framebuffers,
                                  uint32_t width, uint32_t height)
 {
-    // The two engine images of this slot, exactly the ones the legacy pass touches: ALBEDO as
-    // its only colour attachment (DecalManager.cpp:307, :255) and the surface position as the
-    // one framebuffer image the fragment blob samples. `GetImageHandles` resolves the slot's own
-    // image inside (Framebuffers.cpp:33-53), so the pass follows whatever the accessors answer -
-    // an engine framebuffer re-create is picked up without a second Create.
     const std::tuple<VkImage, VkImageView, VkFormat> albedo =
         framebuffers.GetImageHandles(FB_IMAGE_INDEX_ALBEDO, frameIndex);
+    const std::tuple<VkImage, VkImageView, VkFormat> screenEmis =
+        framebuffers.GetImageHandles(FB_IMAGE_INDEX_SCREEN_EMIS_R_T, frameIndex);
     const std::tuple<VkImage, VkImageView, VkFormat> surfacePosition =
         framebuffers.GetImageHandles(FB_IMAGE_INDEX_SURFACE_POSITION, frameIndex);
 
-    if (std::get<0>(albedo) == VK_NULL_HANDLE || std::get<1>(albedo) == VK_NULL_HANDLE ||
-        std::get<2>(albedo) == VK_FORMAT_UNDEFINED ||
-        std::get<0>(surfacePosition) == VK_NULL_HANDLE || std::get<1>(surfacePosition) == VK_NULL_HANDLE ||
-        std::get<2>(surfacePosition) == VK_FORMAT_UNDEFINED)
+    if (!HasValidImageHandles(albedo) || !HasValidImageHandles(screenEmis) ||
+        !HasValidImageHandles(surfacePosition))
     {
         if (!warnedMissingFramebuffers)
         {
@@ -378,6 +383,7 @@ bool RhiDecalPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint32_t fra
     const bool targetChanged =
         !target.valid ||
         target.albedoImage != std::get<0>(albedo) ||
+        target.screenEmisImage != std::get<0>(screenEmis) ||
         target.surfacePositionImage != std::get<0>(surfacePosition) ||
         target.width != width || target.height != height;
 
@@ -385,20 +391,19 @@ bool RhiDecalPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint32_t fra
     {
         ReleaseTarget(target);
 
-        if (!CreateTargetObjects(target, albedo, surfacePosition, frameIndex, width, height))
+        if (!CreateTargetObjects(target, albedo, screenEmis, surfacePosition, frameIndex, width, height))
         {
             ReleaseTarget(target);
             return false;
         }
     }
 
-    // The engine leaves every framebuffer image in VK_IMAGE_LAYOUT_GENERAL - Framebuffers
-    // creates each image and immediately barriers it there (Framebuffers.cpp:764-768) and
-    // declares that layout on its own descriptors (:796, :804) - which NVRHI names
-    // UnorderedAccess. The primary pass wrote both images through its own wraps and left them in
-    // exactly that state, so announcing it lets the first framebuffer use and the set-1 binding
-    // emit the correct transitions from a truthful old layout.
+    // The engine leaves every framebuffer image in VK_IMAGE_LAYOUT_GENERAL (UnorderedAccess).
+    // The primary pass wrote all three images through its own wraps and left them in that state,
+    // so announcing it lets the framebuffer and set-1 bindings emit valid transitions.
     pCommandList->beginTrackingTextureState(target.albedoTexture, nvrhi::AllSubresources,
+                                            nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->beginTrackingTextureState(target.screenEmisTexture, nvrhi::AllSubresources,
                                             nvrhi::ResourceStates::UnorderedAccess);
     pCommandList->beginTrackingTextureState(target.surfacePositionTexture, nvrhi::AllSubresources,
                                             nvrhi::ResourceStates::UnorderedAccess);
@@ -408,6 +413,7 @@ bool RhiDecalPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint32_t fra
 
 bool RhiDecalPass::CreateTargetObjects(Target &target,
                                        const std::tuple<VkImage, VkImageView, VkFormat> &albedo,
+                                       const std::tuple<VkImage, VkImageView, VkFormat> &screenEmis,
                                        const std::tuple<VkImage, VkImageView, VkFormat> &surfacePosition,
                                        uint32_t frameIndex, uint32_t width, uint32_t height)
 {
@@ -422,28 +428,30 @@ bool RhiDecalPass::CreateTargetObjects(Target &target,
         return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(std::get<1>(handles)));
     };
 
-    // ALBEDO is a colour attachment here, so it takes wrapEngineRenderTarget; the surface
-    // position is bound as a sampled view of an image that rests in GENERAL, which is
-    // wrapEngineStorageImage's case (the helper RhiRtDirectPass wraps the same G-buffer image
-    // with). Both helpers document their state contracts in RhiTextureSource.h.
+    // ALBEDO and ScreenEmisRT are colour attachments here, so both take wrapEngineRenderTarget;
+    // the surface position is bound as a sampled view of an image resting in GENERAL.
     target.albedoTexture = rhi::wrapEngineRenderTarget(
         device, imageHandle(albedo), viewHandle(albedo), std::get<2>(albedo), width, height,
         "RhiDecal ALBEDO frame " + frameTag);
+    target.screenEmisTexture = rhi::wrapEngineRenderTarget(
+        device, imageHandle(screenEmis), viewHandle(screenEmis), std::get<2>(screenEmis), width, height,
+        "RhiDecal ScreenEmisRT frame " + frameTag);
     target.surfacePositionTexture = rhi::wrapEngineStorageImage(
         device, imageHandle(surfacePosition), viewHandle(surfacePosition), std::get<2>(surfacePosition),
         width, height, "RhiDecal surface position frame " + frameTag);
 
-    if (target.albedoTexture == nullptr || target.surfacePositionTexture == nullptr)
+    if (target.albedoTexture == nullptr || target.screenEmisTexture == nullptr ||
+        target.surfacePositionTexture == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to wrap an engine image of the decal pass");
         return false;
     }
 
-    // The one-attachment framebuffer of the legacy render pass (DecalManager.cpp:252-299,
-    // :264-284): the colour target only, no depth. NVRHI's loadOp is always LOAD
-    // (vulkan-graphics.cpp:80), which is the legacy loadOp too, and its storeOp is STORE.
+    // Two colour attachments (ALBEDO + ScreenEmisRT), no depth. NVRHI's loadOp is always LOAD
+    // and its storeOp is STORE.
     nvrhi::FramebufferDesc framebufferDesc;
     framebufferDesc.addColorAttachment(target.albedoTexture);
+    framebufferDesc.addColorAttachment(target.screenEmisTexture);
 
     target.framebuffer = device->createFramebuffer(framebufferDesc);
     if (target.framebuffer == nullptr)
@@ -467,16 +475,13 @@ bool RhiDecalPass::CreateTargetObjects(Target &target,
         }
     }
 
-    // The pipeline is built against the framebuffer's colour format, so a change means the
-    // cached one belongs to the wrong framebuffer and has to be replaced. ALBEDO is
-    // VK_FORMAT_B10G11R11_UFLOAT_PACK32 (ShaderCommonCFramebuf.cpp:9), which the wrapped texture
-    // reports as nvrhi::Format::R11G11B10_FLOAT; the wrap's own format is authoritative because
-    // it is the one NVRHI mapped the engine format to.
     const nvrhi::Format colorFormat = target.albedoTexture->getDesc().format;
-    if (pipelineColorFormat != colorFormat)
+    const nvrhi::Format emisFormat  = target.screenEmisTexture->getDesc().format;
+    if (pipelineColorFormat != colorFormat || pipelineEmisFormat != emisFormat)
     {
         ReleasePipeline();
         pipelineColorFormat = colorFormat;
+        pipelineEmisFormat  = emisFormat;
     }
 
     if (pipeline == nullptr)
@@ -494,6 +499,7 @@ bool RhiDecalPass::CreateTargetObjects(Target &target,
     }
 
     target.albedoImage = std::get<0>(albedo);
+    target.screenEmisImage = std::get<0>(screenEmis);
     target.surfacePositionImage = std::get<0>(surfacePosition);
     target.width = width;
     target.height = height;
@@ -595,8 +601,10 @@ void RhiDecalPass::ReleaseTarget(Target &target)
     target.instanceSet = nullptr;
     target.framebuffer = nullptr;
     target.albedoTexture = nullptr;
+    target.screenEmisTexture = nullptr;
     target.surfacePositionTexture = nullptr;
     target.albedoImage = VK_NULL_HANDLE;
+    target.screenEmisImage = VK_NULL_HANDLE;
     target.surfacePositionImage = VK_NULL_HANDLE;
     target.width = 0;
     target.height = 0;
@@ -617,7 +625,8 @@ void RhiDecalPass::ReleasePipeline()
 
 nvrhi::GraphicsPipelineHandle RhiDecalPass::CreatePipeline()
 {
-    assert(pipelineColorFormat != nvrhi::Format::UNKNOWN);
+    assert(pipelineColorFormat != nvrhi::Format::UNKNOWN &&
+           pipelineEmisFormat != nvrhi::Format::UNKNOWN);
 
     // No input layout is set: the legacy pipeline has zero vertex bindings and zero attributes
     // (DecalManager.cpp:360-363), and the backend tolerates a null one (vulkan-graphics.cpp:
@@ -639,9 +648,9 @@ nvrhi::GraphicsPipelineHandle RhiDecalPass::CreatePipeline()
     desc.renderState.depthStencilState.setDepthWriteEnable(false);
     desc.renderState.depthStencilState.setStencilEnable(false);
 
-    // The legacy blend attachment, with the alpha factors mirroring the colour ones and an add
-    // op; the colour write mask keeps R, G and B and drops A (DecalManager.cpp:403-410). The
-    // legacy pass has exactly one colour attachment, so only target 0 is declared.
+    // RT0 (ALBEDO): alpha blend SRC_ALPHA / ONE_MINUS_SRC_ALPHA, ADD, R|G|B.
+    // RT1 (ScreenEmisRT): MAX blend ONE / ONE, R|G|B so front+back cube faces and overlapping
+    // molten decals never double-add while zero-emission decals leave existing glow untouched.
     nvrhi::BlendState::RenderTarget blendTarget;
     blendTarget.setBlendEnable(true)
                .setSrcBlend(nvrhi::BlendFactor::SrcAlpha)
@@ -652,7 +661,18 @@ nvrhi::GraphicsPipelineHandle RhiDecalPass::CreatePipeline()
                .setBlendOpAlpha(nvrhi::BlendOp::Add)
                .setColorWriteMask(nvrhi::ColorMask::Red | nvrhi::ColorMask::Green | nvrhi::ColorMask::Blue);
 
+    nvrhi::BlendState::RenderTarget emisBlendTarget;
+    emisBlendTarget.setBlendEnable(true)
+                   .setSrcBlend(nvrhi::BlendFactor::One)
+                   .setDestBlend(nvrhi::BlendFactor::One)
+                   .setBlendOp(nvrhi::BlendOp::Max)
+                   .setSrcBlendAlpha(nvrhi::BlendFactor::One)
+                   .setDestBlendAlpha(nvrhi::BlendFactor::One)
+                   .setBlendOpAlpha(nvrhi::BlendOp::Max)
+                   .setColorWriteMask(nvrhi::ColorMask::Red | nvrhi::ColorMask::Green | nvrhi::ColorMask::Blue);
+
     desc.renderState.blendState.setRenderTarget(0, blendTarget);
+    desc.renderState.blendState.setRenderTarget(1, emisBlendTarget);
 
     // The four layouts in the shader's own set order: the uniform (0), the partial framebuffers
     // layout (1), the shared texture table (2) and the instances (3). NVRHI's legacy binding
@@ -665,6 +685,7 @@ nvrhi::GraphicsPipelineHandle RhiDecalPass::CreatePipeline()
 
     nvrhi::FramebufferInfo framebufferInfo;
     framebufferInfo.addColorFormat(pipelineColorFormat);
+    framebufferInfo.addColorFormat(pipelineEmisFormat);
     framebufferInfo.setSampleCount(1);
 
     nvrhi::GraphicsPipelineHandle result =

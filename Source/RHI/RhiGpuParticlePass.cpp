@@ -44,7 +44,7 @@ constexpr const char *FLUID_FIELD_VERT_SHADER_NAME = "RsGpuFluidField.vert.spv";
 constexpr const char *FLUID_FIELD_FRAG_SHADER_NAME = "RsGpuFluidField.frag.spv";
 constexpr const char *FULLSCREEN_QUAD_VERT_SHADER_NAME = "RsFullscreenQuad.vert.spv";
 constexpr const char *FLUID_RESOLVE_FRAG_SHADER_NAME = "RsGpuFluidResolve.frag.spv";
-constexpr uint32_t FLUID_BUCKET_INDEX = 5u;
+constexpr uint32_t FLUID_BUCKET_INDEX = 6u;
 
 constexpr uint32_t kInitialIndirectArgs[RhiGpuParticlePass::DRAW_BUCKET_COUNT * 4u] = {
     6u,  0u, 0u, 0u,
@@ -52,6 +52,7 @@ constexpr uint32_t kInitialIndirectArgs[RhiGpuParticlePass::DRAW_BUCKET_COUNT * 
     6u,  0u, 0u, 0u,
     6u,  0u, 0u, 0u,
     24u, 0u, 0u, 0u,
+    12u, 0u, 0u, 0u,
     6u,  0u, 0u, 0u,
 };
 
@@ -264,35 +265,24 @@ void ConfigureModeBlendAndDepth(uint32_t bucket, nvrhi::GraphicsPipelineDesc &de
             .setDestBlendAlpha(nvrhi::BlendFactor::One);
         desc.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(false);
     }
-    else if (bucket == 1u)
+    else
     {
+        const bool writeDepth = (bucket >= 4u);
         rt0.setBlendEnable(true)
             .setSrcBlend(nvrhi::BlendFactor::SrcAlpha)
             .setDestBlend(nvrhi::BlendFactor::OneMinusSrcAlpha)
             .setSrcBlendAlpha(nvrhi::BlendFactor::One)
             .setDestBlendAlpha(nvrhi::BlendFactor::OneMinusSrcAlpha);
-        desc.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(false);
-    }
-    else
-    {
-        rt0.setBlendEnable(false);
-        desc.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(true);
+        desc.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(writeDepth);
     }
 
     nvrhi::BlendState::RenderTarget rt1;
     rt1.setColorWriteMask(nvrhi::ColorMask::All);
-    if (bucket <= 2u)
-    {
-        rt1.setBlendEnable(true)
-            .setSrcBlend(nvrhi::BlendFactor::Zero)
-            .setDestBlend(nvrhi::BlendFactor::One)
-            .setSrcBlendAlpha(nvrhi::BlendFactor::Zero)
-            .setDestBlendAlpha(nvrhi::BlendFactor::One);
-    }
-    else
-    {
-        rt1.setBlendEnable(false);
-    }
+    rt1.setBlendEnable(true)
+        .setSrcBlend(nvrhi::BlendFactor::Zero)
+        .setDestBlend(nvrhi::BlendFactor::One)
+        .setSrcBlendAlpha(nvrhi::BlendFactor::Zero)
+        .setDestBlendAlpha(nvrhi::BlendFactor::One);
 
     desc.renderState.depthStencilState.setDepthFunc(nvrhi::ComparisonFunc::LessOrEqual).setStencilEnable(false);
     desc.renderState.blendState.setRenderTarget(0, rt0);
@@ -653,6 +643,10 @@ bool RhiGpuParticlePass::CreateLayouts()
         nvrhi::ComputePipelineDesc p;
         p.CS = spawnShader;
         p.addBindingLayout(spawnLayout);
+        p.addBindingLayout(simUniformLayout);
+        p.addBindingLayout(simTlasLayout);
+        p.addBindingLayout(simVertexDataLayout);
+        p.addBindingLayout(textureTable->GetLayout());
         spawnPipeline = rhi::createComputePipeline(device, p, "RhiGpuParticle spawn pipeline");
     }
     {
@@ -1148,6 +1142,10 @@ bool RhiGpuParticlePass::Simulate(nvrhi::ICommandList *pCommandList, const SimIn
         nvrhi::ComputeState cs;
         cs.pipeline = spawnPipeline;
         cs.addBindingSet(slot.spawnSet);
+        cs.addBindingSet(slot.simUniformSet);
+        cs.addBindingSet(slot.simTlasSet);
+        cs.addBindingSet(slot.simVertexDataSet);
+        cs.addBindingSet(textureTable->GetTable());
         pCommandList->setComputeState(cs);
         pCommandList->dispatch((totalSpawn + 63u) / 64u, 1u, 1u);
 

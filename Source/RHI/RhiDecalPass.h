@@ -61,16 +61,15 @@ class RhiTextureTable;
 //                         its runtime array stride 80.
 //    Neither blob declares a push constant or a specialization constant, so this pipeline has
 //    neither - unlike every raster pass of RhiSkyPass/RhiUiPass/RhiRasterOverlayPass.
-//  - One colour attachment (ALBEDO), no depth: the single attachment of the legacy render pass
-//    with loadOp LOAD and storeOp STORE in GENERAL/GENERAL (DecalManager.cpp:252-299) and its
-//    one-attachment framebuffer with no depth (DecalManager.cpp:301-321). NVRHI's attachment
-//    loadOp is always LOAD (vulkan-graphics.cpp:80), the legacy's own value.
-//  - Pipeline state: alpha blend with SRC_ALPHA / ONE_MINUS_SRC_ALPHA for colour and for alpha,
-//    an add op and a colour write mask of R|G|B only (DecalManager.cpp:403-410); TRIANGLE_STRIP
-//    (DecalManager.cpp:365-368), no culling, counter-clockwise front faces, fill, depth clipping
-//    on (DecalManager.cpp:377-388); depth test and write off with LESS_OR_EQUAL, stencil off
-//    (DecalManager.cpp:395-401); one sample; no vertex bindings and no attributes at all
-//    (DecalManager.cpp:360-363).
+//  - Two colour attachments (ALBEDO and ScreenEmisRT), no depth: loadOp LOAD and storeOp STORE
+//    in GENERAL/GENERAL. NVRHI's attachment loadOp is always LOAD (vulkan-graphics.cpp:80).
+//  - Pipeline state: RT0 (ALBEDO) alpha blend SRC_ALPHA / ONE_MINUS_SRC_ALPHA, ADD, R|G|B;
+//    RT1 (ScreenEmisRT) blend ONE / ONE, MAX, R|G|B so front+back cube faces and overlapping
+//    molten trails never double-add while non-emissive decals (writing 0) leave existing glow
+//    untouched; TRIANGLE_STRIP (DecalManager.cpp:365-368), no culling, counter-clockwise front
+//    faces, fill, depth clipping on (DecalManager.cpp:377-388); depth test and write off with
+//    LESS_OR_EQUAL, stencil off (DecalManager.cpp:395-401); one sample; no vertex bindings and
+//    no attributes at all (DecalManager.cpp:360-363).
 //  - The draw: one instanced draw of a 14-vertex TRIANGLE_STRIP cube per decal
 //    (DecalManager.cpp:205, :30) with no vertex or index buffer - the cube is generated from
 //    `SV_VertexID % 14` in the vertex blob - with the viewport and the scissor both at the full
@@ -115,17 +114,17 @@ class RhiTextureTable;
 //    uploads and this Render and not before the count and the handles have been captured: it
 //    zeroes the count the draw and the host's copy both read (DecalManager.h:85-105).
 //
-// The ALBEDO state discipline, and why it is not optional:
+// The ALBEDO / ScreenEmisRT state discipline, and why it is not optional:
 //  - The engine leaves every framebuffer image in VK_IMAGE_LAYOUT_GENERAL - NVRHI's
 //    UnorderedAccess - and a native wrap keeps no state between command lists
-//    (RhiTextureSource.h). The primary pass wrote ALBEDO and image 19 through its own wraps, so
-//    the physical layouts are GENERAL when this pass starts. Render announces UnorderedAccess
-//    for its own wraps of both (beginTrackingTextureState), lets the framebuffer use move ALBEDO
-//    to the render-target layout and the set-1 binding move image 19 to the sampled layout, and
-//    restores both to UnorderedAccess at the end. The direct and the indirect pass announce the
-//    same state on their own wraps next (RhiRtDirectPass.cpp:758-769, :809-820); their
-//    transitions name GENERAL as the old layout, which is only true because the restore happens
-//    here.
+//    (RhiTextureSource.h). The primary pass wrote ALBEDO, ScreenEmisRT and image 19 through its
+//    own wraps, so the physical layouts are GENERAL when this pass starts. Render announces
+//    UnorderedAccess for its own wraps of all three (beginTrackingTextureState), lets the
+//    framebuffer use move ALBEDO and ScreenEmisRT to the render-target layout and the set-1
+//    binding move image 19 to the sampled layout, and restores all three to UnorderedAccess at
+//    the end. The direct, refl/refr, indirect and compose passes announce the same state on
+//    their own wraps next; their transitions name GENERAL as the old layout, which is only true
+//    because the restore happens here.
 //
 // What the host has to do around it:
 //  - call Create() with the device, the frame context, the shared texture table and the shader
@@ -198,9 +197,9 @@ public:
     //    (`RhiFrameContext::GetCommandList(frameIndex)`);
     //  - 'pFramebuffers': the engine's framebuffer registry (`VulkanDevice`'s Framebuffers
     //    object, the pointer `SkyFrameInputs::framebuffers` carries). The pass resolves
-    //    FB_IMAGE_INDEX_ALBEDO (0) as the colour attachment and FB_IMAGE_INDEX_SURFACE_POSITION
-    //    (19) as the shader's set-1 sampled view for the slot, so an engine framebuffer
-    //    re-create is picked up without a second Create;
+    //    FB_IMAGE_INDEX_ALBEDO (0) and FB_IMAGE_INDEX_SCREEN_EMIS_R_T (61) as colour attachments
+    //    and FB_IMAGE_INDEX_SURFACE_POSITION (19) as the shader's set-1 sampled view for the slot,
+    //    so an engine framebuffer re-create is picked up without a second Create;
     //  - 'width'/'height': the render resolution (`RenderResolutionHelper::Width/Height`,
     //    `SkyFrameInputs::width/height`) - the extent the two images are created at and the
     //    values the uniform carries as renderWidth/renderHeight, which are what the legacy
@@ -238,18 +237,20 @@ private:
         // framebuffers (or the swap permutation flipped) and the wraps, the framebuffer and the
         // sets over them have to follow.
         VkImage albedoImage = VK_NULL_HANDLE;
+        VkImage screenEmisImage = VK_NULL_HANDLE;
         VkImage surfacePositionImage = VK_NULL_HANDLE;
         uint32_t width = 0;
         uint32_t height = 0;
 
-        // ALBEDO as the one colour attachment and the surface position as the shader's sampled
-        // view. Both are swapped engine images (Bindings[0]/Swapped[0] = 0/1,
-        // Bindings[19]/Swapped[19] = 19/20, Generated/ShaderCommonCFramebuf.cpp), so the two
-        // slots' wraps are not shared.
+        // ALBEDO and ScreenEmisRT as the two colour attachments and surface position as the
+        // shader's sampled view. ALBEDO and surface position are swapped engine images; all
+        // per-slot wraps are kept per frame index.
         nvrhi::TextureHandle albedoTexture;
+        nvrhi::TextureHandle screenEmisTexture;
         nvrhi::TextureHandle surfacePositionTexture;
 
-        // The one-attachment framebuffer of the legacy render pass: no depth, no stencil.
+        // The two-attachment framebuffer of the decal pass (ALBEDO + ScreenEmisRT): no depth,
+        // no stencil.
         nvrhi::FramebufferHandle framebuffer;
 
         // Set 1 over the surface-position wrap; rebuilt with the wraps.
@@ -278,6 +279,7 @@ private:
                        const Framebuffers &framebuffers, uint32_t width, uint32_t height);
     bool CreateTargetObjects(Target &target,
                              const std::tuple<VkImage, VkImageView, VkFormat> &albedo,
+                             const std::tuple<VkImage, VkImageView, VkFormat> &screenEmis,
                              const std::tuple<VkImage, VkImageView, VkFormat> &surfacePosition,
                              uint32_t frameIndex, uint32_t width, uint32_t height);
     bool UpdateBufferSets(Target &target, nvrhi::IBuffer *pUniformBuffer);
@@ -318,6 +320,7 @@ private:
     // tied to its framebuffer's format; the format is only known from the ALBEDO wrap.
     nvrhi::GraphicsPipelineHandle pipeline;
     nvrhi::Format pipelineColorFormat = nvrhi::Format::UNKNOWN;
+    nvrhi::Format pipelineEmisFormat = nvrhi::Format::UNKNOWN;
 
     // One entry per engine frame slot: ALBEDO and the surface position are both swapped engine
     // images, so each slot has its own wraps, framebuffer and sets.
