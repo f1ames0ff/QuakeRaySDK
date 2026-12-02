@@ -107,11 +107,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 evalN = surfNorm;
     if (globalUniform.ssdoParams.x > 0.5 && depthCurr > 0.0)
     {
-        const float4 ssdoVal = g_upSsdoHistory.Load(int3(regPix, 0));
-        const float3 bentN = safeNormalize(ssdoVal.xyz);
-        if (all(isfinite(bentN)) && dot(bentN, bentN) > 0.5)
+        const float bentWeight = saturate(globalUniform.ssdoParams.y) *
+                                 (isDynamic ? (1.0 - smoothstep(1.5, 5.0, depthCurr)) : 1.0);
+        if (bentWeight > 1e-3)
         {
-            evalN = safeNormalize(lerp(surfNorm, bentN, saturate(globalUniform.ssdoParams.y)));
+            const float4 ssdoVal = g_upSsdoHistory.Load(int3(regPix, 0));
+            const float3 bentN = safeNormalize(ssdoVal.xyz);
+            if (all(isfinite(bentN)) && dot(bentN, bentN) > 0.5)
+            {
+                evalN = safeNormalize(lerp(surfNorm, bentN, bentWeight));
+            }
         }
     }
 
@@ -202,7 +207,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const bool hasValidTaps = (sumDiffW > 1e-4);
     const bool hasConsensusBounds = (validTapCount >= 3);
     const float effTaps = (sumDiffWSq > 1e-10) ? ((sumDiffW * sumDiffW) / sumDiffWSq) : 0.0;
-    const bool surfDirty = q2LightVolumeIsPointDirty(surfPos, 0.35);
+    const bool surfDirty = isDynamic
+        ? q2LightVolumeIsLightDirty(surfPos, 0.35)
+        : q2LightVolumeIsPointDirty(surfPos, 0.35);
 
     float3 currDiff = (float3)0.0;
     if (hasValidTaps)
@@ -213,25 +220,32 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     else
     {
         float3 fallbackIrr = (float3)0.0;
-        q2SampleLightVolumeOctahedral(surfPos, evalN, -viewDir, fallbackIrr);
+        if (isDynamic)
+        {
+            q2EvaluateLightVolumeIrradiance(surfPos, evalN, fallbackIrr);
+        }
+        else
+        {
+            q2SampleLightVolumeOctahedral(surfPos, evalN, -viewDir, fallbackIrr);
+        }
         currDiff = max(fallbackIrr * (1.0 / M_PI), (float3)0.0);
     }
 
     if (isDynamic && depthCurr > 0.0 && hasValidTaps)
     {
         float3 lvIrr = (float3)0.0;
-        q2SampleLightVolumeOctahedral(surfPos, evalN, -viewDir, lvIrr);
-        const float3 lvDiff = max(lvIrr * (1.0 / M_PI), (float3)0.0);
-        if (!surfDirty && globalUniform.antiFireflyEnabled != 0u)
+        if (q2EvaluateLightVolumeIrradiance(surfPos, evalN, lvIrr))
         {
-            const float3 lvCap = lvDiff * 1.35 + (float3)0.03;
-            const float3 lvExcess = max(currDiff - lvCap, (float3)0.0);
-            currDiff = min(currDiff, lvCap) + lvExcess / (1.0 + lvExcess / max(lvCap, (float3)0.03));
+            const float3 lvDiff = max(lvIrr * (1.0 / M_PI), (float3)0.0);
+            if (!surfDirty && globalUniform.antiFireflyEnabled != 0u)
+            {
+                const float3 lvCap = lvDiff * 1.65 + (float3)0.015;
+                const float3 lvExcess = max(currDiff - lvCap, (float3)0.0);
+                currDiff = min(currDiff, lvCap) + lvExcess / (1.0 + lvExcess / max(lvCap, (float3)0.015));
+            }
+            const float dynDistT = smoothstep(3.0, 8.0, depthCurr) * (surfDirty ? 0.35 : 0.85);
+            currDiff = lerp(currDiff, lvDiff, dynDistT);
         }
-
-        const float dynDistT = smoothstep(3.0, 10.0, depthCurr);
-        const float lowSupportT = saturate((4.5 - effTaps) / 3.0);
-        currDiff = lerp(currDiff, lvDiff, dynDistT * lerp(0.25, 0.72, lowSupportT));
     }
 
     if (!all(isfinite(currDiff)))
@@ -381,7 +395,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
             const float tapTrust = hasValidTaps ? saturate((effTaps - 1.25) / 2.75) : 0.0;
             const float nbSpanLum = hasConsensusBounds ? getLuminance(max(diffMax - diffMin, (float3)0.0)) : 1e6;
-            const float coherentNb = hasConsensusBounds ? smoothstep(2.0, 0.45, nbSpanLum / max(currLum, 0.06)) : 0.0;
+            const float coherentNb = hasConsensusBounds ? smoothstep(2.0, 0.45, nbSpanLum / max(currLum, 0.005)) : 0.0;
             const float rawAntilag = max(
                 smoothstep(0.18, 0.52, dropRatio),
                 max(smoothstep(0.24, 0.65, fastGrad), smoothstep(0.26, 0.68, riseRatio)));
@@ -392,10 +406,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 antilag = max(antilag, smoothstep(0.08, 0.30, max(dropRatio, riseRatio)) * (hasValidTaps ? 1.0 : 0.5));
             }
 
-            if (!surfDirty && antilag < 0.35 && wAcc > 0.5 && histLenAcc >= 3.0 &&
+            if (!surfDirty && antilag < 0.35 && wAcc > 0.2 && histLenAcc >= 3.0 &&
                 globalUniform.antiFireflyEnabled != 0u)
             {
-                const float spikeCap = max(histLum * lerp(1.75, 3.25, tapTrust) + 0.06, 0.14);
+                const float spikeMult = isSplitSurface ? lerp(1.45, 2.0, tapTrust) : lerp(1.75, 2.75, tapTrust);
+                const float spikeCap = histLum * spikeMult + 0.008;
                 if (currLum > spikeCap && currLum > 1e-6)
                 {
                     const float excess = currLum - spikeCap;

@@ -132,7 +132,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (g_ssdoPush.historyReset == 0u && globalUniform.restirParams.z == 0u)
     {
         const float4 surfPosEnc = g_ssdoSurfacePosition.Load(int3(cbPix, 0));
-        const float3 surfPos = surfPosEnc.xyz;
+        const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
+        const float3 surfPos = globalUniform.cameraPosition.xyz + primaryRayDir * depthCurr;
         const bool isDynamic = (asuint(surfPosEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
         const float3 surfGeoNorm = decodeNormal(g_ssdoNormalGeometry.Load(int3(cbPix, 0)).r);
         const float4 motion = centerMotion;
@@ -170,13 +171,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             {
                 continue;
             }
-            const float3 posP = g_ssdoSurfacePositionPrev.Load(int3(pCb, 0)).xyz;
+            const float4 posPrevEnc = g_ssdoSurfacePositionPrev.Load(int3(pCb, 0));
+            const bool prevIsDynamic = (asuint(posPrevEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+            if (isDynamic && !prevIsDynamic)
+            {
+                continue;
+            }
+            const float3 posP = posPrevEnc.xyz;
             const float3 gNormP = decodeNormal(g_ssdoNormalGeometryPrev.Load(int3(pCb, 0)).r);
             const float pDist = abs(dot(surfPos - posP, surfGeoNorm)) / max(depthCurr, 0.25);
             const float distD = abs(depthCurr - dPrev + motionZ) / max(depthCurr, 1e-4);
 
-            if (pDist < (isDynamic ? 0.06 : 0.035) && distD < 0.06 &&
-                dot(surfGeoNorm, gNormP) > (isDynamic ? 0.55 : 0.80))
+            if (pDist < (isDynamic ? 0.12 : 0.035) && distD < (isDynamic ? 0.22 : 0.06) &&
+                dot(surfGeoNorm, gNormP) > (isDynamic ? 0.30 : 0.80))
             {
                 const float w = bWeights[i];
                 histAccum += g_ssdoPrevHistory.Load(int3(p, 0)) * w;

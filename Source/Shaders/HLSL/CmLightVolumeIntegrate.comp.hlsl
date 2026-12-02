@@ -128,9 +128,12 @@ void main(
             isfinite(prevSum);
 
         const bool screenStale = q2LightVolumeIsScreenHistoryStale(inv.probePosition, inv.cellSize * 1.5);
-        const bool isDirty = screenStale || q2LightVolumeIsPointDirty(inv.probePosition, inv.cellSize * 1.5);
+        const bool isLightDirty = q2LightVolumeIsLightDirty(inv.probePosition, inv.cellSize * 1.5);
+        const bool isGeomDirty = q2LightVolumeIsPointDirty(inv.probePosition, inv.cellSize * 1.5);
         s_probeHasValidHistory = hasHistory;
-        s_probeBlendAlpha = hasHistory ? (screenStale ? 1.0 : (isDirty ? 0.80 : 0.30)) : 1.0;
+        s_probeBlendAlpha = hasHistory
+            ? (screenStale ? 1.0 : (isLightDirty ? 0.35 : (isGeomDirty ? 0.16 : 0.08)))
+            : 1.0;
     }
 
     GroupMemoryBarrierWithGroupSync();

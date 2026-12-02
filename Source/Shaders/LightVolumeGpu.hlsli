@@ -729,6 +729,26 @@ bool q2LightVolumeIsScreenHistoryStale(const float3 position, const float expand
     return false;
 }
 
+bool q2LightVolumeIsLightDirty(const float3 position, const float expandMargin)
+{
+    const uint dirtyCount = min(globalUniform.finalGatherParams.z, Q2_LIGHT_VOLUME_MAX_DIRTY_AABBS);
+    for (uint i = 0u; i < dirtyCount; i++)
+    {
+        const float4 bmaxW = q2LightVolumeDirtyAabbs[i * 2u + 1u];
+        if (asuint(bmaxW.w) == 0u)
+        {
+            continue;
+        }
+        const float3 bmin = q2LightVolumeDirtyAabbs[i * 2u].xyz - expandMargin;
+        const float3 bmax = bmaxW.xyz + expandMargin;
+        if (all(position >= bmin) && all(position <= bmax))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool q2LightVolumeGetDirtyMinFrame(const float3 position, const float expandMargin, out uint outMinFrame)
 {
     outMinFrame = 0u;
