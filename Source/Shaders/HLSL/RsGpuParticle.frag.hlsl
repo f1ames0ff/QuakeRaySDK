@@ -18,12 +18,15 @@
 #define DESC_SET_TEXTURES       0
 #define DESC_SET_GLOBAL_UNIFORM 1
 #define DESC_SET_FRAMEBUFFERS   3
+#define DESC_SET_LIGHT_SOURCES  5
 #define DESC_SET_TONEMAPPING    7
 
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Exposure.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Smoke.hlsli"
+#include "LightVolumeGpu.hlsli"
+#include "TransparencyFroxels.hlsli"
 #include "GpuParticles.hlsli"
 
 struct GpuParticleDrawPush_BT
@@ -53,11 +56,12 @@ void evalParticleHdrGains(const float emission, const float coreHotness, const f
 }
 
 RsGpuParticleFragOutput main(
-    [[vk::location(0)]] float4 inColor  : COLOR0,
-    [[vk::location(1)]] float2 inUv     : TEXCOORD0,
-    [[vk::location(2)]] float3 inLit    : TEXCOORD1,
-    [[vk::location(3)]] float3 inNormal : TEXCOORD2,
-    [[vk::location(4)]] float4 inMeta   : TEXCOORD3,
+    [[vk::location(0)]] float4 inColor    : COLOR0,
+    [[vk::location(1)]] float2 inUv       : TEXCOORD0,
+    [[vk::location(2)]] float3 inLit      : TEXCOORD1,
+    [[vk::location(3)]] float3 inNormal   : TEXCOORD2,
+    [[vk::location(4)]] float4 inMeta     : TEXCOORD3,
+    [[vk::location(5)]] float3 inWorldPos : TEXCOORD4,
     float4 fragCoord : SV_Position)
 {
     const uint bucket       = drawPush.mode;
@@ -128,17 +132,50 @@ RsGpuParticleFragOutput main(
     float3 lightFactor = (float3)1.0;
     if (!selfLit)
     {
-        const int2 cbPix = getCheckerboardPix(int2(fragCoord.xy));
-        const int2 lfMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - 1, (int2)0);
-        const int2 lfPix = clamp(cbPix / Q2_GRAD_DWN, (int2)0, lfMax);
-
-        Q2SH lf;
-        lf.shY  = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
-        lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
-
         const float3 shNormal = mode == GPU_PARTICLE_MODE_DEBRIS_3D ? safeNormalize(inNormal) : (float3)0.0;
-        const float3 ambient = q2SHToIrradiance(lf, shNormal) * 0.25;
-        lightFactor = max(inLit + ambient, (float3)0.015);
+        float3 fallbackAmbient = (float3)0.0;
+        if (globalUniform.lightVolumeParams.x > 0.5)
+        {
+            float lvSh[4][3];
+            if (q2SampleLightVolumeShChebyshev(inWorldPos, lvSh))
+            {
+                fallbackAmbient = (q2EvalLightVolumeShIrradiance(lvSh, shNormal) / M_PI) * 0.25;
+            }
+        }
+        else if (globalUniform.finalGatherParams.x == 0u)
+        {
+            const int2 cbPix = getCheckerboardPix(int2(fragCoord.xy));
+            const int2 lfMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - 1, (int2)0);
+            const int2 lfPix = clamp(cbPix / Q2_GRAD_DWN, (int2)0, lfMax);
+
+            Q2SH lf;
+            lf.shY  = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
+            lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
+            fallbackAmbient = q2SHToIrradiance(lf, shNormal) * 0.25;
+        }
+
+        const float3 baseLight = inLit + fallbackAmbient;
+        lightFactor = max(baseLight, (float3)0.015);
+
+        if (globalUniform.transparencyFroxelParams.x != 0u)
+        {
+            float3 froxelIrr;
+            float  froxelFade;
+            if (q2SampleTransparencyFroxel(inWorldPos, shNormal, froxelIrr, froxelFade))
+            {
+                if (globalUniform.transparencyFroxelParams.x == 2u)
+                {
+                    lightFactor = max(baseLight + float3(0.0, 10.0, 0.0), (float3)0.015);
+                }
+                else
+                {
+                    const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
+                    const float froxelGain = (mode == GPU_PARTICLE_MODE_DEBRIS_3D) ? 0.45 : 0.35;
+                    const float3 froxelLit = (froxelIrr / M_PI) * froxelGain;
+                    lightFactor = max(lerp(baseLight, froxelLit, froxelBlend), (float3)0.015);
+                }
+            }
+        }
     }
 
     const float3 baseRgb = inColor.rgb * texSample.rgb;

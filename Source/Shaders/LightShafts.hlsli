@@ -130,6 +130,38 @@ bool shaftConeAllows(const LightShaft_BT shaft, float3 center, float boundsRadiu
     return shaftDirectionConeAllows(shaft.positionRadius.xyz, shaft.direction.xyz, shaft.cone.y, center, boundsRadius);
 }
 
+float shaftFroxelNear(float volumeNear)
+{
+    return max(volumeNear, 0.05);
+}
+
+float shaftFroxelFar(float volumeNear, float volumeFar)
+{
+    return max(volumeFar, shaftFroxelNear(volumeNear) + 0.1);
+}
+
+float shaftFroxelSliceToDistance(float t, float nearPlane, float farPlane)
+{
+    const float n = shaftFroxelNear(nearPlane);
+    const float f = shaftFroxelFar(nearPlane, farPlane);
+    return n * pow(f / n, saturate(t));
+}
+
+float shaftFroxelDistanceToSlice(float dist, float nearPlane, float farPlane)
+{
+    const float n = shaftFroxelNear(nearPlane);
+    const float f = shaftFroxelFar(nearPlane, farPlane);
+    if (!(dist > n))
+    {
+        return 0.0;
+    }
+    if (dist >= f)
+    {
+        return 1.0;
+    }
+    return saturate(log(dist / n) / log(f / n));
+}
+
 int computeColumnMaxActiveSlice(Texture2D<float> boundsTex,
                                 int2 column,
                                 uint3 volumeSize,
@@ -150,8 +182,7 @@ int computeColumnMaxActiveSlice(Texture2D<float> boundsTex,
         }
     }
 
-    const float denom = max(farPlane - nearPlane, 0.001);
-    const float tMax = sqrt(saturate((colMaxDepth - nearPlane) / denom));
+    const float tMax = shaftFroxelDistanceToSlice(colMaxDepth, nearPlane, farPlane);
     return min((int)ceil(tMax * (float)volumeSize.z) + 2, (int)volumeSize.z - 1);
 }
 

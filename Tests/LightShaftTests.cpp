@@ -168,6 +168,21 @@ void TestVolumetricCameraFar()
           "legacy on without explicit far or shafts keeps 2.5m");
     CHECK(qray::ResolveVolumetricCameraFar(false, 2.5f, 0.05f, 0.01f, true) > 0.05f,
           "degenerate cameraFar remains strictly greater than cameraNear");
+    CHECK(NearlyEqual(qray::ResolveVolumetricCameraFar(false, 2.5f, 0.05f, 500.0f, true, false, true),
+                      qray::kTransparencyFroxelMinVolumeFarMeters),
+          "transparency froxels enforce 64m volume far floor");
+    CHECK(NearlyEqual(qray::ResolveVolumetricCameraFar(false, 2.5f, 0.05f, 40.0f, false, false, true),
+                      40.0f),
+          "cameraFar caps transparency froxel volume far floor");
+    const float wronskiNear = 0.05f;
+    const float wronskiFar = 64.0f;
+    CHECK(NearlyEqual(qray::FroxelSliceToDistance(0.0f, wronskiNear, wronskiFar), wronskiNear, 1e-5f) &&
+              NearlyEqual(qray::FroxelSliceToDistance(1.0f, wronskiNear, wronskiFar), wronskiFar, 1e-4f),
+          "Wronski exponential slice endpoints match near and far");
+    const float dMid = qray::FroxelSliceToDistance(0.5f, wronskiNear, wronskiFar);
+    CHECK(NearlyEqual(dMid, std::sqrt(wronskiNear * wronskiFar), 1e-4f) &&
+              NearlyEqual(qray::FroxelDistanceToSlice(dMid, wronskiNear, wronskiFar), 0.5f, 1e-4f),
+          "Wronski midpoint equals geometric mean and round-trips cleanly");
 }
 
 void TestShaftPhase()
@@ -182,7 +197,7 @@ void TestShaftPhase()
           "zero asymmetry produces isotropic 1/(4*pi) phase");
 }
 
-void VerifyQuadraticSliceIntegration(uint32_t slices, float sigma, float emission)
+void VerifyWronskiSliceIntegration(uint32_t slices, float sigma, float emission)
 {
     const float nearPlane = 0.05f;
     const float farPlane = 64.0f;
@@ -195,7 +210,9 @@ void VerifyQuadraticSliceIntegration(uint32_t slices, float sigma, float emissio
     {
         const float t0 = static_cast<float>(z) / static_cast<float>(slices);
         const float t1 = static_cast<float>(z + 1u) / static_cast<float>(slices);
-        const float stepLen = (farPlane - nearPlane) * (t1 * t1 - t0 * t0);
+        const float stepLen =
+            qray::FroxelSliceToDistance(t1, nearPlane, farPlane) -
+            qray::FroxelSliceToDistance(t0, nearPlane, farPlane);
         accum += qray::MediumAccumulate(emission, sigma, stepLen, trans);
         prefixRadiance[z] = accum;
         prefixTransmittance[z] = trans;
@@ -208,9 +225,9 @@ void VerifyQuadraticSliceIntegration(uint32_t slices, float sigma, float emissio
         const uint32_t cellIndex = std::min(static_cast<uint32_t>(cellIndexF), slices - 1u);
         const float tStart = static_cast<float>(cellIndex) / static_cast<float>(slices);
         const float tEnd = static_cast<float>(cellIndex + 1u) / static_cast<float>(slices);
-        const float cellStart = nearPlane + (farPlane - nearPlane) * tStart * tStart;
-        const float cellEnd = nearPlane + (farPlane - nearPlane) * tEnd * tEnd;
-        const float radialDistance = nearPlane + (farPlane - nearPlane) * u * u;
+        const float cellStart = qray::FroxelSliceToDistance(tStart, nearPlane, farPlane);
+        const float cellEnd = qray::FroxelSliceToDistance(tEnd, nearPlane, farPlane);
+        const float radialDistance = qray::FroxelSliceToDistance(u, nearPlane, farPlane);
         const float visibleLen = std::clamp(radialDistance - cellStart, 0.0f, cellEnd - cellStart);
 
         const float baseL = cellIndex > 0u ? prefixRadiance[cellIndex - 1u] : 0.0f;
@@ -227,9 +244,9 @@ void VerifyQuadraticSliceIntegration(uint32_t slices, float sigma, float emissio
 
 void TestBeerLambertPrefixAndTerminal()
 {
-    VerifyQuadraticSliceIntegration(64u, 0.03f, 2.5f);
-    VerifyQuadraticSliceIntegration(96u, 0.08f, 1.25f);
-    VerifyQuadraticSliceIntegration(64u, 0.0f, 3.0f);
+    VerifyWronskiSliceIntegration(64u, 0.03f, 2.5f);
+    VerifyWronskiSliceIntegration(96u, 0.08f, 1.25f);
+    VerifyWronskiSliceIntegration(64u, 0.0f, 3.0f);
 }
 
 void TestExtinctionAlphaEncoding()

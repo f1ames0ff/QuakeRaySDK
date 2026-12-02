@@ -331,6 +331,11 @@ struct SmokeSceneResources
     nvrhi::BindingLayoutHandle rayStatsLayout;
     nvrhi::BufferHandle lightDummy;
     nvrhi::BufferHandle lightStatsDummy;
+    nvrhi::BufferHandle lightVolumeProbesDummy;
+    nvrhi::BufferHandle transparencyFroxelsBuf;
+    nvrhi::BufferHandle lightVolumeLocalDummy;
+    nvrhi::TextureHandle lightVolumeOctaColorDummy;
+    nvrhi::TextureHandle lightVolumeOctaVisDummy;
     nvrhi::BufferHandle rayStatsDummy;
     nvrhi::BindingSetHandle lightSet;
     nvrhi::BindingSetHandle rayStatsSet;
@@ -423,6 +428,19 @@ void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r)
     gu.worldUpVector[1] = 1.0f;
     gu.instanceGeomInfoOffset[0] = 0;
     gu.instanceGeomCount[0] = 1;
+    gu.volumeCameraNear = 0.05f;
+    gu.volumeCameraFar = 64.0f;
+    float volProj[16] = {};
+    qray::Matrix::MakeProjectionMatrix(volProj, 1.0f, 1.0f, 0.05f, 64.0f);
+    qray::Matrix::Multiply(gu.volumeViewProj, gu.view, volProj);
+    qray::Matrix::Inverse(gu.volumeViewProjInv, gu.volumeViewProj);
+    gu.finalGatherParams[0] = 1u;
+    gu.lightVolumeParams[0] = 1.0f;
+    gu.transparencyFroxelParams[0] = 1u;
+    gu.transparencyFroxelParams[1] = 16u;
+    gu.transparencyFroxelParams[2] = 12u;
+    gu.transparencyFroxelParams[3] = 8u;
+    gu.transparencyFroxelBlendParams[0] = 1.0f;
 
     nvrhi::rt::GeometryDesc geomDesc;
     geomDesc.geometryType = nvrhi::rt::GeometryType::Triangles;
@@ -487,7 +505,11 @@ void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL));
+    ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR));
+    ld.addItem(nvrhi::BindingLayoutItem::Texture_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS));
     r.lightLayout = dev->createBindingLayout(ld);
 
     nvrhi::BindingLayoutDesc rsd;
@@ -500,6 +522,26 @@ void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
                                  nvrhi::ResourceStates::ShaderResource, "smokeLightDummy");
     r.lightStatsDummy = MakeStructBuf(dev, sizeof(float) * 12u * 16u, sizeof(uint32_t),
                                       nvrhi::ResourceStates::UnorderedAccess, "smokeLightStats", true);
+    r.lightVolumeProbesDummy = MakeStructBuf(dev, uint64_t(24576u) * 64u, 64u,
+                                             nvrhi::ResourceStates::UnorderedAccess, "smokeLvProbes", true);
+    r.transparencyFroxelsBuf = MakeStructBuf(dev, uint64_t(16u * 12u * 8u) * 48u, 48u,
+                                             nvrhi::ResourceStates::UnorderedAccess, "smokeFroxels", true);
+    r.lightVolumeLocalDummy = MakeStructBuf(dev, 16u, 16u,
+                                            nvrhi::ResourceStates::ShaderResource, "smokeLvLocal");
+
+    nvrhi::TextureDesc octaColDesc;
+    octaColDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    octaColDesc.width = 10u;
+    octaColDesc.height = 10u;
+    octaColDesc.format = nvrhi::Format::R32_UINT;
+    octaColDesc.isUAV = true;
+    octaColDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    octaColDesc.keepInitialState = true;
+    r.lightVolumeOctaColorDummy = dev->createTexture(octaColDesc);
+    nvrhi::TextureDesc octaVisDesc = octaColDesc;
+    octaVisDesc.format = nvrhi::Format::RG16_FLOAT;
+    r.lightVolumeOctaVisDummy = dev->createTexture(octaVisDesc);
+
     r.rayStatsDummy = MakeStructBuf(dev, 1024u, 1024u,
                                     nvrhi::ResourceStates::UnorderedAccess, "smokeRayStats", true);
 
@@ -515,7 +557,11 @@ void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS, r.lightDummy));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS, r.lightDummy));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS, r.lightDummy));
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS, r.lightStatsDummy));
+    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES, r.lightVolumeProbesDummy));
+    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS, r.transparencyFroxelsBuf));
+    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL, r.lightVolumeLocalDummy));
+    lsd.addItem(nvrhi::BindingSetItem::Texture_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, r.lightVolumeOctaColorDummy));
+    lsd.addItem(nvrhi::BindingSetItem::Texture_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS, r.lightVolumeOctaVisDummy));
     r.lightSet = dev->createBindingSet(lsd, r.lightLayout);
 
     nvrhi::BindingSetDesc rssd;
@@ -548,6 +594,29 @@ void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
     fbd.setDepthAttachment(r.depthTex);
     r.framebuffer = dev->createFramebuffer(fbd);
     Require(r.framebuffer != nullptr, "create particle smoke framebuffer");
+
+    std::vector<float> froxInit(size_t(16u * 12u * 8u) * 12u, 0.0f);
+    for (size_t i = 0; i < size_t(16u * 12u * 8u); i++)
+    {
+        froxInit[i * 12u + 0u] = 2.8f;
+        froxInit[i * 12u + 1u] = 1.9f;
+        froxInit[i * 12u + 2u] = 1.1f;
+    }
+    auto initCmd = dev->createCommandList();
+    initCmd->open();
+    initCmd->clearBufferUInt(r.lightDummy, 0u);
+    initCmd->clearBufferUInt(r.lightStatsDummy, 0u);
+    initCmd->clearBufferUInt(r.lightVolumeProbesDummy, 0u);
+    initCmd->clearBufferUInt(r.lightVolumeLocalDummy, 0u);
+    initCmd->clearBufferUInt(r.rayStatsDummy, 0u);
+    initCmd->writeBuffer(r.transparencyFroxelsBuf, froxInit.data(), froxInit.size() * sizeof(float), 0);
+    initCmd->clearTextureUInt(r.lightVolumeOctaColorDummy, nvrhi::AllSubresources, 0u);
+    initCmd->clearTextureFloat(r.lightVolumeOctaVisDummy, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+    initCmd->clearTextureFloat(r.pingSh, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+    initCmd->clearTextureFloat(r.pingCocg, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+    initCmd->close();
+    dev->executeCommandList(initCmd);
+    dev->waitForIdle();
 }
 
 uint32_t VerifySmokePoolAndColorReadback(nvrhi::IDevice *dev,
@@ -800,6 +869,109 @@ int main(int argc, char **argv)
         RunSmokeSimulationLoop(dev, frameCtx, texTable, pass, r, vol, spawns);
 
         const uint32_t litPixels = VerifySmokePoolAndColorReadback(dev, pass, r);
+
+        // Verify non-self-lit 3D debris reads TransparencyFroxels under Final Gather (pingSh = 0).
+        {
+            qray::RhiGpuParticlePass froxelPass;
+            Require(froxelPass.Create(ci), "RhiGpuParticlePass::Create non-self-lit");
+            froxelPass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
+
+            auto debris = MakeModeBurst(QR_GPU_PARTICLE_RENDER_DEBRIS_3D, 0.0f, 1.0f, 0.0f, 0u);
+            debris.burst.emission = 0.0f;
+            debris.burst.sizeStartMin = 0.8f;
+            debris.burst.sizeStartMax = 0.8f;
+            debris.burst.colorStart = { { 1.0f, 0.9f, 0.8f, 1.0f } };
+            debris.burst.colorEnd = { { 1.0f, 0.9f, 0.8f, 1.0f } };
+
+            float view[16] = {}, proj[16] = {}, viewProj[16] = {};
+            const float camPos[3] = { 0.0f, 1.0f, 4.5f };
+            qray::Matrix::GetViewMatrix(view, camPos, 0.0f, 0.0f, 0.0f);
+            qray::Matrix::MakeProjectionMatrix(proj, 1.0f, 1.0f, 0.1f, 50.0f);
+            qray::Matrix::Multiply(viewProj, view, proj);
+
+            qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
+            vb.staticVertices = r.staticVerts;
+            vb.dynamicVertices = r.dynamicDummy;
+            vb.staticIndices = r.staticIndices;
+            vb.dynamicIndices = r.indexDummy;
+            vb.geometryInstances = r.geomInstances;
+            vb.geometryInstancesMatchPrev = r.matchPrev;
+            vb.previousDynamicVertices = r.dynamicDummy;
+            vb.previousDynamicIndices = r.indexDummy;
+
+            frameCtx.BeginSlot(0u);
+            nvrhi::ICommandList *cmd = frameCtx.GetCommandList(0u);
+            texTable.TrackPendingTextures(cmd);
+            cmd->clearTextureFloat(r.color0, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearTextureFloat(r.color1, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearDepthStencilTexture(r.depthTex, nvrhi::AllSubresources, true, 1.0f, false, 0u);
+
+            qray::RhiGpuParticlePass::SimInputs si = {};
+            si.frameIndex = 0u;
+            si.pUniformBuffer = r.uniformBuf;
+            si.pTopLevel = r.tlas;
+            si.vertexData = vb;
+            si.pSpawns = &debris;
+            si.spawnCount = 1u;
+            si.dt = 0.01f;
+            si.worldUp[1] = 1.0f;
+            Require(froxelPass.Simulate(cmd, si), "froxel debris Simulate");
+
+            qray::RhiGpuParticlePass::RenderInputs ri = {};
+            ri.frameIndex = 0u;
+            ri.pFramebuffer = r.framebuffer;
+            ri.pPingLfShTexture = r.pingSh;
+            ri.pPingLfCocgTexture = r.pingCocg;
+            ri.pUniformBuffer = r.uniformBuf;
+            ri.pTopLevel = r.tlas;
+            ri.pLightSet = r.lightSet;
+            ri.pRayStatsSet = r.rayStatsSet;
+            ri.pViewProj = viewProj;
+            ri.width = 64u;
+            ri.height = 64u;
+            ri.color0Format = nvrhi::Format::RGBA16_FLOAT;
+            ri.color1Format = nvrhi::Format::RGBA16_FLOAT;
+            Require(froxelPass.Render(cmd, ri), "froxel debris Render");
+            frameCtx.EndSlot(0u);
+            dev->waitForIdle();
+
+            nvrhi::TextureDesc colStageDesc = r.color0->getDesc();
+            colStageDesc.isRenderTarget = false;
+            colStageDesc.keepInitialState = false;
+            auto colStage = dev->createStagingTexture(colStageDesc, nvrhi::CpuAccessMode::Read);
+            auto copyCmd = dev->createCommandList();
+            copyCmd->open();
+            copyCmd->copyTexture(colStage, nvrhi::TextureSlice(), r.color0, nvrhi::TextureSlice());
+            copyCmd->close();
+            dev->executeCommandList(copyCmd);
+            dev->waitForIdle();
+
+            size_t pitch = 0;
+            const auto *px = static_cast<const uint8_t *>(
+                dev->mapStagingTexture(colStage, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+            Require(px != nullptr, "map froxel debris color0");
+            uint32_t debrisLitPixels = 0u;
+            for (uint32_t y = 0; y < 64u; y++)
+            {
+                const auto *row = reinterpret_cast<const uint16_t *>(px + y * pitch);
+                for (uint32_t x = 0; x < 64u; x++)
+                {
+                    const float sum = HalfToFloat(row[x * 4u + 0u]) +
+                                      HalfToFloat(row[x * 4u + 1u]) +
+                                      HalfToFloat(row[x * 4u + 2u]);
+                    Require(std::isfinite(sum), "froxel debris pixel must be finite");
+                    if (sum > 0.05f)
+                    {
+                        debrisLitPixels++;
+                    }
+                }
+            }
+            dev->unmapStagingTexture(colStage);
+            Require(debrisLitPixels > 0u,
+                    "non-self-lit 3D debris must be lit by TransparencyFroxels with zero pingSh");
+            froxelPass.ReleaseTargets();
+        }
+
         pass.ReleaseTargets();
         frameCtx.WaitForIdle();
         Require(ctx.errors == 0u, "Vulkan validation errors during GPU particle smoke");

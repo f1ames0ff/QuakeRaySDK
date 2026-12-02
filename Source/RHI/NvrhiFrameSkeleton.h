@@ -604,13 +604,18 @@ private:
                                            const ShGlobalUniform *pUniform,
                                            bool froxelSunActive,
                                            bool lightShaftsActive,
-                                           RhiRtGodRaysPass::Params &godRaysParams);
+                                           RhiRtGodRaysPass::Params &godRaysParams,
+                                           bool &outFroxelsDispatched);
     bool RecordGodRaysAndLightShafts(nvrhi::ICommandList *pCommandList,
                                      uint32_t frameIndex,
                                      const SkyFrameInputs &sky,
                                      const ShGlobalUniform *pUniform,
                                      const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
-                                     RhiRtGodRaysPass::Params &godRaysParams);
+                                     RhiRtGodRaysPass::Params &godRaysParams,
+                                     bool &outFroxelsDispatched);
+    void RecordDryTransparencyFroxels(nvrhi::ICommandList *pCommandList,
+                                      uint32_t frameIndex,
+                                      const ShGlobalUniform *pUniform);
     bool HasActiveGpuParticles(const SkyFrameInputs &sky) const;
     void InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverlayList, uint32_t frameIndex,
                                     const SkyFrameInputs &sky, bool hasLegacySmoke);

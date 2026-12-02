@@ -30,17 +30,42 @@ inline constexpr float kLightShaftMaxReachMeters = 25.0f;
 inline constexpr float kLightShaftMinVolumeFarMeters = 16.0f;
 inline constexpr float kLightShaftDefaultVolumeFarMeters = 25.0f;
 inline constexpr float kVolumetricSmokeMinVolumeFarMeters = 50.0f;
+inline constexpr float kTransparencyFroxelMinNearMeters = 0.05f;
+inline constexpr float kTransparencyFroxelMinVolumeFarMeters = 64.0f;
 inline constexpr float kLightShaftDefaultFalloff = 1.0f;
 inline constexpr float kLightShaftMinFalloff = 0.01f;
 inline constexpr float kLightShaftMaxFalloff = 4.0f;
 inline constexpr float kLightShaftFalloffCoreMeters = 0.75f;
+
+inline float FroxelSliceToDistance(float t, float nearPlane, float farPlane)
+{
+    const float n = std::max(nearPlane, kTransparencyFroxelMinNearMeters);
+    const float f = std::max(farPlane, n + 0.1f);
+    return n * std::pow(f / n, std::clamp(t, 0.0f, 1.0f));
+}
+
+inline float FroxelDistanceToSlice(float dist, float nearPlane, float farPlane)
+{
+    const float n = std::max(nearPlane, kTransparencyFroxelMinNearMeters);
+    const float f = std::max(farPlane, n + 0.1f);
+    if (!(dist > n))
+    {
+        return 0.0f;
+    }
+    if (dist >= f)
+    {
+        return 1.0f;
+    }
+    return std::clamp(std::log(dist / n) / std::log(f / n), 0.0f, 1.0f);
+}
 
 inline float ResolveVolumetricCameraFar(bool legacyVolumeOn,
                                         float volumetricFar,
                                         float cameraNear,
                                         float cameraFar,
                                         bool lightShaftsRequested,
-                                        bool volumetricSmokeRequested = false)
+                                        bool volumetricSmokeRequested = false,
+                                        bool transparencyFroxelsRequested = false)
 {
     const float safeNear = std::max(cameraNear, 2.5e-5f);
     const bool hasExplicitFar = std::isfinite(volumetricFar) && volumetricFar > safeNear;
@@ -71,6 +96,11 @@ inline float ResolveVolumetricCameraFar(bool legacyVolumeOn,
     if (volumetricSmokeRequested)
     {
         farTarget = std::max(farTarget, kVolumetricSmokeMinVolumeFarMeters);
+    }
+
+    if (transparencyFroxelsRequested)
+    {
+        farTarget = std::max(farTarget, kTransparencyFroxelMinVolumeFarMeters);
     }
 
     const float clampedFar = std::isfinite(cameraFar) ? std::min(cameraFar, farTarget) : farTarget;

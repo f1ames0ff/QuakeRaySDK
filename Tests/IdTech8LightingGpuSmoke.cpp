@@ -1469,6 +1469,57 @@ bool RunScenario6MovingFroxelFreshness(SmokeHarness &h)
                    "Scenario 6 moving-camera froxels stay lit across cell crossings");
 }
 
+bool RunScenario6WallAndGlassFroxels(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.giBounceRays = 1.0f;
+    illum.restirGiEnabled = 0u;
+    illum.finalGatherEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.transparencyFroxelEnabled = 1u;
+    illum.transparencyFroxelQuality = 1u;
+    illum.transparencyFroxelBlend = 1.0f;
+
+    auto uploadDark = [&](uint32_t) -> bool { return true; };
+    auto uploadOutsideWallLight = [&](uint32_t) -> bool {
+        // Strictly outside left opaque wall at x = -3.2; must not bleed onto left particle.
+        const float pOut[3] = { -4.4f, 2.8f, 1.85f };
+        const float colOut[3] = { 0.0f, 120.0f, 120.0f };
+        return UploadSpherical(h.Instance(), 9051ull, pOut, colOut, 0.25f);
+    };
+    auto uploadBehindGlassLight = [&](uint32_t) -> bool {
+        // Behind painted glass quad (y = 2.8, x in [0.5, 2.1], z in [1.3, 2.3]); must pass glass.
+        const float pGlass[3] = { 1.3f, 4.0f, 1.80f };
+        const float colGlass[3] = { 36.0f, 24.0f, 8.0f };
+        return UploadSpherical(h.Instance(), 9052ull, pGlass, colGlass, 0.25f);
+    };
+
+    Rgba16fImage imgDark, imgWall, imgBehindGlass;
+    if (!h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, true, uploadDark, imgDark) ||
+        !h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, true, uploadOutsideWallLight, imgWall) ||
+        !h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, true, uploadBehindGlassLight, imgBehindGlass))
+    {
+        return false;
+    }
+
+    const RoiStats darkPart = AnalyzeRoi(imgDark, 160u, 88u, 216u, 140u);
+    const RoiStats wallPart = AnalyzeRoi(imgWall, 160u, 88u, 216u, 140u);
+    const RoiStats darkGlass = AnalyzeRoi(imgDark, 415u, 90u, 535u, 155u);
+    const RoiStats litGlass = AnalyzeRoi(imgBehindGlass, 415u, 90u, 535u, 155u);
+    std::printf("Scenario 6 (Wall/Glass froxels): partWall=%.4f (dark=%.4f) glassBehind=%.4f (dark=%.4f)\n",
+                wallPart.meanLum, darkPart.meanLum, litGlass.meanLum, darkGlass.meanLum);
+
+    return Require(std::fabs(wallPart.meanLum - darkPart.meanLum) < 0.02,
+                   "Scenario 6 Chebyshev+shadow rejects bright lamp behind opaque wall") &&
+           Require(litGlass.meanLum > darkGlass.meanLum + 0.01,
+                   "Scenario 6 lamp behind glass illuminates painted glass via froxels");
+}
+
 bool RunScenario6Froxels(SmokeHarness &h)
 {
     const float eye[3] = { 0.0f, 0.2f, 1.3f };
@@ -1539,7 +1590,8 @@ bool RunScenario6Froxels(SmokeHarness &h)
     }
 
     return RunScenario6FroxelFallbackPreservation(h) &&
-           RunScenario6MovingFroxelFreshness(h);
+           RunScenario6MovingFroxelFreshness(h) &&
+           RunScenario6WallAndGlassFroxels(h);
 }
 
 bool RunScenario7FinalGatherHalfRes(SmokeHarness &h)

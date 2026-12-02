@@ -25,11 +25,14 @@
 #define DESC_SET_LIGHT_SOURCES 5
 #define DESC_SET_CLOUD_SHADOW 6
 #define DESC_SET_LIGHT_SHAFT_SMOKE 7
+#define TRANSPARENCY_FROXELS_WRITEABLE 1
 
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "LightShafts.hlsli"
 #include "Light.hlsli"
 #include "CloudShadowWorld.hlsli"
+#include "Q2LightGrid.hlsli"
+#include "LightVolumeGpu.hlsli"
 #include "TransparencyFroxels.hlsli"
 #include "VolumetricSmokeCommon.hlsli"
 
@@ -197,16 +200,16 @@ void volumeCellSegment(int3 cell, float3 jitter,
     const float2 jitterUv = ((float2)cell.xy + jitter.xy) / volSize;
     const float3 centerDir = volumeRayDirection(centerUv);
     const float3 rayDir = volumeRayDirection(jitterUv);
-    const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
-    const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
+    const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
+    const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
     const float invZ = 1.0 / (float)params.volumeSizeZ;
     const float t0 = saturate((float)cell.z * invZ);
     const float t1 = saturate((float)(cell.z + 1) * invZ);
     const float tm = saturate(((float)cell.z + 0.5) * invZ);
     const float3 camPos = globalUniform.cameraPosition.xyz;
-    segStart = camPos + rayDir * (nearPlane + (farPlane - nearPlane) * t0 * t0);
-    segEnd = camPos + rayDir * (nearPlane + (farPlane - nearPlane) * t1 * t1);
-    center = camPos + centerDir * (nearPlane + (farPlane - nearPlane) * tm * tm);
+    segStart = camPos + rayDir * shaftFroxelSliceToDistance(t0, nearPlane, farPlane);
+    segEnd = camPos + rayDir * shaftFroxelSliceToDistance(t1, nearPlane, farPlane);
+    center = camPos + centerDir * shaftFroxelSliceToDistance(tm, nearPlane, farPlane);
 }
 
 uint volumeClusterIndex(int3 cell)
@@ -272,14 +275,14 @@ bool sampleVolumeHistory(int3 cell, float3 center, out float4 history, out float
         return false;
     }
 
-    const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
-    const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
+    const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
+    const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
     const float radialDistance = length(center - params.prevCameraPosition.xyz);
-    const float normalizedDepth = (radialDistance - nearPlane) / (farPlane - nearPlane);
-    if (normalizedDepth < 0.0 || normalizedDepth > 1.0)
+    if (radialDistance < nearPlane || radialDistance > farPlane)
     {
         return false;
     }
+    const float prevZNorm = shaftFroxelDistanceToSlice(radialDistance, nearPlane, farPlane);
 
     if (params.depthBoundsEnabled != 0u)
     {
@@ -300,14 +303,14 @@ bool sampleVolumeHistory(int3 cell, float3 center, out float4 history, out float
                     computeColumnMaxActiveSlice(prevDepthBounds, c, volumeSize, nearPlane, farPlane));
             }
         }
-        const float prevSlicePos = sqrt(normalizedDepth) * (float)params.volumeSizeZ;
+        const float prevSlicePos = prevZNorm * (float)params.volumeSizeZ;
         if (prevMinMaxSlice < (int)params.volumeSizeZ - 1 && prevSlicePos > (float)prevMinMaxSlice - 0.5)
         {
             return false;
         }
     }
 
-    const float3 prevUvw = float3(uv, sqrt(normalizedDepth));
+    const float3 prevUvw = float3(uv, prevZNorm);
     history = historyVolume.SampleLevel(historySampler, prevUvw, 0.0);
     if (any(!isfinite(history)))
     {
@@ -786,11 +789,197 @@ bool evaluateShaftCandidate(const LightShaft_BT shaft, float3 segStart, float3 s
     return hasCandidate && max(outRadiance.r, max(outRadiance.g, outRadiance.b)) > 1e-7;
 }
 
+#define Q2_FROXEL_SHADOW_EPS 0.0025
+#define Q2_FROXEL_GRID_SCAN 16u
+
+bool froxelShadowVisible(const float3 origin, const float3 dir, const float maxDistance)
+{
+    if (!(maxDistance > Q2_FROXEL_SHADOW_EPS * 2.0))
+    {
+        return true;
+    }
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH |
+             RAY_FLAG_SKIP_CLOSEST_HIT_SHADER> query;
+
+    RayDesc rayDesc;
+    rayDesc.Origin = origin;
+    rayDesc.Direction = dir;
+    rayDesc.TMin = Q2_FROXEL_SHADOW_EPS;
+    rayDesc.TMax = max(Q2_FROXEL_SHADOW_EPS, maxDistance - Q2_FROXEL_SHADOW_EPS);
+
+    const uint shadowBaseMask = (globalUniform.rayCullMaskWorld_Shadow != 0u)
+        ? globalUniform.rayCullMaskWorld_Shadow
+        : globalUniform.rayCullMaskWorld;
+    const uint cullMask = shadowBaseMask & ~uint(INSTANCE_MASK_GLASS | INSTANCE_MASK_REFRACT);
+
+    query.TraceRayInline(topLevelAS,
+                         RAY_FLAG_NONE,
+                         cullMask,
+                         rayDesc);
+
+    while (query.Proceed())
+    {
+    }
+
+    return query.CommittedStatus() == COMMITTED_NOTHING;
+}
+
+void writeInvalidFroxelProbe(const uint probeIndex)
+{
+    for (uint band = 0u; band < 4u; band++)
+    {
+        for (uint channel = 0u; channel < 3u; channel++)
+        {
+            transparencyFroxels[probeIndex].sh[band][channel] = 0.0;
+        }
+    }
+    transparencyFroxels[probeIndex].sh[0][0] = -1.0;
+}
+
+bool fillTransparencyFroxelSh(const uint3 cell, const uint3 froxelDim, out float3 outInlineIrr)
+{
+    outInlineIrr = (float3)0.0;
+    const uint probeIndex = (cell.z * froxelDim.y + cell.y) * froxelDim.x + cell.x;
+
+    if (!(globalUniform.lightVolumeParams.x > 0.5))
+    {
+        writeInvalidFroxelProbe(probeIndex);
+        return false;
+    }
+
+    const float3 position = q2TransparencyFroxelCellWorldPos(cell, froxelDim);
+
+    float sh[4][3];
+    const bool hasVolume = q2SampleLightVolumeShChebyshev(position, sh) && isfinite(sh[0][0]);
+    if (!hasVolume)
+    {
+        writeInvalidFroxelProbe(probeIndex);
+        return false;
+    }
+
+    if (globalUniform.directionalLightExists != 0)
+    {
+        const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
+        const LightSample sunSample = sampleDirectionalLight(sun, position, float2(0.5, 0.5));
+        const float3 diff = sunSample.position - position;
+        const float dist = length(diff);
+        if (dist > 1e-5 && sunSample.dw > 0.0)
+        {
+            const float3 toSun = diff / dist;
+            if (froxelShadowVisible(position, toSun, dist))
+            {
+                const float cloudTrans = getCloudSunTransmittance(position, toSun, true);
+                q2TransparencyFroxelAccumulate(toSun, sunSample.color * (sunSample.dw * cloudTrans), sh);
+            }
+        }
+    }
+
+    const int gridCell = q2GetLightGridCell(position);
+    const uint gridCount = q2GetLightGridCount(gridCell);
+    if (gridCount > 0u)
+    {
+        const uint count = min(gridCount, Q2_FROXEL_GRID_SCAN);
+        float bestLum[2] = { 0.0, 0.0 };
+        float3 bestPos[2] = { (float3)0.0, (float3)0.0 };
+        float3 bestRad[2] = { (float3)0.0, (float3)0.0 };
+
+        for (uint i = 0u; i < count; i++)
+        {
+            const uint li = q2GetLightGridLight(gridCell, i);
+            if (li == uint(LIGHT_INDEX_NONE) ||
+                li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
+                li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
+            {
+                continue;
+            }
+
+            float memberPdf = 1.0;
+            const LightSample s = sampleLightNee(lightSources[li], position,
+                                                 float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
+            const float dw = memberPdf > 1e-6 ? (s.dw / memberPdf) : 0.0;
+            const float lum = getLuminance(s.color) * dw;
+            if (!(lum > 1e-6))
+            {
+                continue;
+            }
+
+            if (lum > bestLum[0])
+            {
+                bestLum[1] = bestLum[0];
+                bestPos[1] = bestPos[0];
+                bestRad[1] = bestRad[0];
+                bestLum[0] = lum;
+                bestPos[0] = s.position;
+                bestRad[0] = s.color * dw;
+            }
+            else if (lum > bestLum[1])
+            {
+                bestLum[1] = lum;
+                bestPos[1] = s.position;
+                bestRad[1] = s.color * dw;
+            }
+        }
+
+        for (uint k = 0u; k < 2u; k++)
+        {
+            if (bestLum[k] > 1e-6)
+            {
+                const float3 diff = bestPos[k] - position;
+                const float dist = length(diff);
+                if (dist > 1e-5)
+                {
+                    const float3 toLight = diff / dist;
+                    if (froxelShadowVisible(position, toLight, dist))
+                    {
+                        q2TransparencyFroxelAccumulate(toLight, bestRad[k], sh);
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint band = 0u; band < 4u; band++)
+    {
+        for (uint channel = 0u; channel < 3u; channel++)
+        {
+            const float value = isfinite(sh[band][channel]) ? sh[band][channel] : 0.0;
+            transparencyFroxels[probeIndex].sh[band][channel] =
+                (band == 0u) ? max(value, 0.0) : value;
+        }
+    }
+
+    const float3 band0 = float3(
+        max(isfinite(sh[0][0]) ? sh[0][0] : 0.0, 0.0),
+        max(isfinite(sh[0][1]) ? sh[0][1] : 0.0, 0.0),
+        max(isfinite(sh[0][2]) ? sh[0][2] : 0.0, 0.0));
+    outInlineIrr = band0 * 0.886227;
+    return true;
+}
+
 [numthreads(4, 4, 4)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
     const int3 cell = int3(dispatchThreadID);
-    if (cell.x >= (int)params.volumeSizeX || cell.y >= (int)params.volumeSizeY ||
+    const uint3 cellU = dispatchThreadID;
+
+    const uint3 froxelDim = q2TransparencyFroxelDim();
+    float3 inlineFroxelIrr = (float3)0.0;
+    bool hasInlineFroxelIrr = false;
+    if (globalUniform.transparencyFroxelParams.x != 0u &&
+        froxelDim.x > 0u && froxelDim.y > 0u && froxelDim.z > 0u &&
+        all(cellU < froxelDim))
+    {
+        hasInlineFroxelIrr = fillTransparencyFroxelSh(cellU, froxelDim, inlineFroxelIrr);
+    }
+
+    uint volTexW = 0u, volTexH = 0u, volTexD = 0u;
+    lightShaftVolume.GetDimensions(volTexW, volTexH, volTexD);
+    const bool hasMediumTarget =
+        (params.volumeSizeX > 0u && params.volumeSizeY > 0u && params.volumeSizeZ > 0u) &&
+        (volTexW >= params.volumeSizeX && volTexH >= params.volumeSizeY && volTexD >= params.volumeSizeZ);
+    if (!hasMediumTarget ||
+        cell.x >= (int)params.volumeSizeX || cell.y >= (int)params.volumeSizeY ||
         cell.z >= (int)params.volumeSizeZ)
     {
         return;
@@ -803,8 +992,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (params.debugMode == 0u && params.depthBoundsEnabled != 0u)
     {
-        const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
-        const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
+        const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
+        const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
         const uint3 volumeSize = uint3(params.volumeSizeX, params.volumeSizeY, params.volumeSizeZ);
         const int maxActiveSlice = computeColumnMaxActiveSlice(
             depthBounds, cell.xy, volumeSize, nearPlane, farPlane);
@@ -1137,14 +1326,29 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     float3 froxelIndirect = (float3)0.0;
-    if (globalUniform.transparencyFroxelParams.x == 1u)
+    if (globalUniform.transparencyFroxelParams.x == 1u && fogScatteringSigma > 1e-6)
     {
-        float3 froxelIrr;
-        float  froxelFade;
-        if (q2SampleTransparencyFroxel(center, (float3)0.0, froxelIrr, froxelFade))
+        const float froxelBlendBase = saturate(globalUniform.transparencyFroxelBlendParams.x);
+        if (hasInlineFroxelIrr &&
+            froxelDim.x == params.volumeSizeX &&
+            froxelDim.y == params.volumeSizeY &&
+            froxelDim.z == params.volumeSizeZ)
         {
-            const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
-            froxelIndirect = froxelIrr * (1.0 / (4.0 * PI)) * 0.35 * froxelBlend;
+            const float3 uvw = (float3(cellU) + 0.5) / float3(froxelDim);
+            const float froxelFade = q2TransparencyFroxelEdgeFade(uvw);
+            froxelIndirect = inlineFroxelIrr * (1.0 / (4.0 * PI)) * 0.35 * (froxelBlendBase * froxelFade);
+        }
+        else if (globalUniform.lightVolumeParams.x > 0.5)
+        {
+            float3 uvw;
+            float lvSh[4][3];
+            if (q2TransparencyFroxelWorldToUvw(center, uvw) &&
+                q2SampleLightVolumeShChebyshev(center, lvSh))
+            {
+                const float3 lvIrr = q2EvalLightVolumeShIrradiance(lvSh, (float3)0.0);
+                const float froxelFade = q2TransparencyFroxelEdgeFade(uvw);
+                froxelIndirect = lvIrr * (1.0 / (4.0 * PI)) * 0.35 * (froxelBlendBase * froxelFade);
+            }
         }
     }
 

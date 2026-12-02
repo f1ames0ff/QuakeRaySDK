@@ -259,18 +259,18 @@ void FillVolumetricCameraUniform(ShGlobalUniform *gu,
         QR_SET_VEC3(gu->volumeDirToSource, 0, 1, 0);
     }
 
+    const bool froxelsRequested =
+        drawInfo.pIlluminationParams == nullptr ||
+        drawInfo.pIlluminationParams->idTech8Configured == QR_FALSE ||
+        drawInfo.pIlluminationParams->transparencyFroxelEnabled != 0u;
+
     const float volumetricFar =
         drawInfo.pVolumetricParams != nullptr ? drawInfo.pVolumetricParams->volumetricFar : 0.0f;
     const bool legacyVolumeOn =
         gu->coreQ2RTX == 0 && drawInfo.pVolumetricParams != nullptr && drawInfo.pVolumetricParams->enable != 0;
     gu->volumeCameraFar = ResolveVolumetricCameraFar(legacyVolumeOn, volumetricFar, gu->volumeCameraNear,
                                                      drawInfo.cameraFar, lightShaftsRequested,
-                                                     volumetricSmokeRequested);
-
-    const bool froxelsRequested =
-        drawInfo.pIlluminationParams == nullptr ||
-        drawInfo.pIlluminationParams->idTech8Configured == QR_FALSE ||
-        drawInfo.pIlluminationParams->transparencyFroxelEnabled != 0u;
+                                                     volumetricSmokeRequested, froxelsRequested);
 
     if (gu->volumeEnableType != VOLUME_ENABLE_NONE || lightShaftsRequested ||
         volumetricSmokeRequested || froxelsRequested)

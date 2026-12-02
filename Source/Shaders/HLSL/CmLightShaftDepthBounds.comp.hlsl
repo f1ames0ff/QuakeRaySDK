@@ -18,6 +18,7 @@
 #define DESC_SET_GLOBAL_UNIFORM 1
 
 #include "ShaderCommonHLSLFunc.hlsli"
+#include "LightShafts.hlsli"
 
 [[vk::binding(0, DESC_SET_DEPTH_BOUNDS)]] Texture2D<float4> depthWorldTex;
 [[vk::binding(1, DESC_SET_DEPTH_BOUNDS), vk::image_format("r32f")]] RWTexture2D<float> depthBoundsOut;
@@ -36,8 +37,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const int2 renderSize = int2(globalUniform.renderWidth, globalUniform.renderHeight);
-    const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
-    const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
+    const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
+    const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
     if (renderSize.x <= 0 || renderSize.y <= 0 || volW == 0u || volH == 0u)
     {
         depthBoundsOut[cell] = farPlane;
