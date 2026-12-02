@@ -402,6 +402,10 @@ typedef enum QrGeometryUploadFlagBits
        shore/edge foam from QrGeometryUploadInfo::waterParams on water pass-through
        geometries. */
     QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT = 16384,
+
+    /* Allow dynamic world-brush surfaces (e.g. doors, platforms, dynamic bmodels)
+       to receive projected decals when framebufSurfacePosition marks them dynamic. */
+    QR_GEOMETRY_UPLOAD_RECEIVE_DECALS_BIT = 32768,
 } QrGeometryUploadFlagBits;
 typedef QrFlags QrGeometryUploadFlags;
 
