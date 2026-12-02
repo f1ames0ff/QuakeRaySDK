@@ -39,6 +39,15 @@ namespace
         return ( ( x + 2 ) / 3 ) * 3;
     }
 
+    uint32_t PackPortalIndexField( const QrGeometryUploadInfo &info )
+    {
+        const uint32_t rawPortal =
+            info.pPortalIndex != nullptr ? uint32_t( *info.pPortalIndex ) : uint32_t( PORTAL_INDEX_NONE );
+        const uint32_t decalBit =
+            ( info.flags & QR_GEOMETRY_UPLOAD_RECEIVE_DECALS_BIT ) != 0u ? uint32_t( PORTAL_FLAG_RECEIVE_DECALS ) : 0u;
+        return rawPortal | decalBit;
+    }
+
     void ApplySubsurfaceInstanceParams( const QrGeometryUploadInfo &info,
                                         ShGeometryInstance         &geomInfo )
     {
@@ -475,7 +484,7 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
 
     ApplyWaterInstanceParams( info, geomInfo );
 
-    geomInfo.portalIndex = info.pPortalIndex ? *info.pPortalIndex : PORTAL_INDEX_NONE;
+    geomInfo.portalIndex = PackPortalIndexField( info );
     geomInfo.clusterOverride = info.clusterOverride;
 
     const uint32_t simpleIndex = geomInfoMgr->WriteGeomInfo( frameIndex, info.uniqueID, localIndex, geomFlags, geomInfo );
