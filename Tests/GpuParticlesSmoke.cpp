@@ -384,7 +384,10 @@ void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r)
     gi.baseIndexIndex = 0u;
     gi.prevBaseVertexIndex = UINT32_MAX;
     gi.clusterOverride = 2u;
-    gi.materialColors[0][0] = gi.materialColors[0][1] = gi.materialColors[0][2] = gi.materialColors[0][3] = 1.0f;
+    gi.materialColors[0][0] = 0.08f;
+    gi.materialColors[0][1] = 0.42f;
+    gi.materialColors[0][2] = 0.10f;
+    gi.materialColors[0][3] = 1.0f;
 
     r.staticVerts = MakeStructBuf(dev, sizeof(verts), sizeof(ShVertex),
                                   nvrhi::ResourceStates::ShaderResource, "smokeStaticVerts", false, true);
@@ -575,6 +578,25 @@ uint32_t VerifySmokePoolAndColorReadback(nvrhi::IDevice *dev,
         Require(poolData[i].meta[2] == 2u, "Retro square cluster was not updated from floor hit triangle");
     }
 
+    for (uint32_t i = 40u; i < 48u; i++)
+    {
+        Require(poolData[i].posAndAge[1] >= -0.05f, "Nail 3D particle fell through floor plane!");
+        Require((poolData[i].meta[0] & 0xFFu) == 5u, "Nail 3D mode tag lost");
+        Require(poolData[i].meta[2] == 2u, "Nail 3D cluster was not updated from floor hit triangle");
+    }
+
+    for (uint32_t i = 48u; i < 56u; i++)
+    {
+        const float rCol = poolData[i].colorStart[0];
+        const float gCol = poolData[i].colorStart[1];
+        const float bCol = poolData[i].colorStart[2];
+        Require(gCol > rCol * 2.5f && gCol > bCol * 2.5f,
+                "Surface color sampling did not capture green floor albedo!");
+        Require(((poolData[i].meta[0] >> 8u) & (1u << 8u)) == 0u,
+                "Spawn-only surface sample bit leaked into simulated flags!");
+        Require(poolData[i].posAndAge[1] >= -0.05f, "Surface-sampled chip fell through floor plane!");
+    }
+
     bool movedPositiveX = false;
     for (uint32_t i = 32u; i < 40u; i++)
     {
@@ -646,7 +668,7 @@ void RunSmokeSimulationLoop(
     qray::RhiGpuParticlePass &pass,
     const SmokeSceneResources &r,
     const qray::RhiGpuParticlePass::VolumeSubmission &vol,
-    const std::array<qray::RhiGpuParticlePass::SpawnSubmission, 5> &spawns)
+    const std::vector<qray::RhiGpuParticlePass::SpawnSubmission> &spawns)
 {
     float viewProj[16] = {};
     const float camPos[3] = { 0.0f, 1.0f, 4.5f };
@@ -775,18 +797,27 @@ int main(int argc, char **argv)
         vol.volume.edgeFalloff = 0.0f;
         vol.atlasSlot = lutSlot;
 
-        // Spawn 4 modes: floor-colliding retro square + sparks + billboard + debris,
-        // plus one set starting inside the LUT vector field at x = 2.0 to verify lateral deflection.
+        // Spawn floor-colliding retro square + sparks + billboard + debris + nail_3d,
+        // one set inside the LUT vector field at x = 2.0, and one floor-color-sampled burst.
         const uint32_t colFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
                                   QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT |
                                   QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT;
-        std::array<qray::RhiGpuParticlePass::SpawnSubmission, 5> spawns = {
+        qray::RhiGpuParticlePass::SpawnSubmission colorSampleBurst = MakeModeBurst(
+            QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, 1.2f, 0.12f, 2.5f,
+            colFlags | QR_GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR_BIT);
+        colorSampleBurst.burst.direction = { { 0.0f, 1.0f, 0.0f } };
+        colorSampleBurst.burst.colorStart = { { 0.64f, 0.59f, 0.50f, 1.0f } };
+        colorSampleBurst.burst.colorEnd = { { 0.42f, 0.39f, 0.34f, 0.55f } };
+
+        const std::vector<qray::RhiGpuParticlePass::SpawnSubmission> spawns = {
             MakeModeBurst(QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, -1.0f, 0.45f, -3.5f, colFlags),
             MakeModeBurst(QR_GPU_PARTICLE_RENDER_SPARK,         0.0f, 0.6f,  -1.0f, colFlags),
             MakeModeBurst(QR_GPU_PARTICLE_RENDER_BILLBOARD,    -0.5f, 0.8f,   0.0f, colFlags),
             MakeModeBurst(QR_GPU_PARTICLE_RENDER_DEBRIS_3D,     0.5f, 0.8f,  -2.0f, colFlags),
             MakeModeBurst(QR_GPU_PARTICLE_RENDER_BILLBOARD,     2.0f, 1.0f,   0.0f,
                           QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT | QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT),
+            MakeModeBurst(QR_GPU_PARTICLE_RENDER_NAIL_3D,      -1.5f, 0.45f, -2.5f, colFlags),
+            colorSampleBurst,
         };
 
         RunSmokeSimulationLoop(dev, frameCtx, texTable, pass, r, vol, spawns);

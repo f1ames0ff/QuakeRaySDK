@@ -144,6 +144,9 @@ void TestBrickResampleAndSpatialFrame()
     QrParticleBurstInfo burst = {};
     burst.origin = { { 1.0f, 2.0f, 3.0f } };
     burst.direction = { { 1.0f, 0.0f, 0.0f } };
+    burst.renderMode = QR_GPU_PARTICLE_RENDER_NAIL_3D;
+    burst.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR_BIT |
+                  QR_GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE_BIT;
     const QrParticleBurstInfo convBurst = frame.ParticleBurst(burst);
     Check(Near(convBurst.origin.data[0], 2.0f) &&
               Near(convBurst.origin.data[1], -1.0f) &&
@@ -153,6 +156,11 @@ void TestBrickResampleAndSpatialFrame()
               Near(convBurst.direction.data[1], -1.0f) &&
               Near(convBurst.direction.data[2], 0.0f),
           "SpatialFrame::ParticleBurst direction mapping mismatch");
+    Check(convBurst.renderMode == QR_GPU_PARTICLE_RENDER_NAIL_3D &&
+              convBurst.flags ==
+                  (QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR_BIT |
+                   QR_GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE_BIT),
+          "SpatialFrame::ParticleBurst mode/flags preservation mismatch");
 }
 
 void TestEditorSpatialScaling()
@@ -284,6 +292,22 @@ void TestPresetsAndYamlRoundTrip()
     ReadEditorLevelParticlesYaml(liquidYaml, "q1dm4", liquidOut, liquidVf);
     Check(liquidOut.size() == 1u && liquidOut[0].renderMode == QR_GPU_PARTICLE_RENDER_LIQUID,
           "YAML liquid render_mode round-trip mismatch");
+
+    EditorParticleEmitterDef nailEm;
+    ApplyEditorParticlePreset(EditorParticlePreset::QuakeRetroShotgun, nailEm);
+    nailEm.name = "ricochet_nails";
+    nailEm.renderMode = QR_GPU_PARTICLE_RENDER_NAIL_3D;
+    Check(std::string(EditorParticleRenderModeLabel(QR_GPU_PARTICLE_RENDER_NAIL_3D)) == "nail_3d",
+          "Nail 3D render mode label mismatch");
+    std::string nailYaml = baseYaml;
+    MergeEditorLevelParticlesYaml(nailYaml, "q1dm4", { nailEm }, {});
+    Check(nailYaml.find("render_mode: nail_3d") != std::string::npos,
+          "YAML missing render_mode: nail_3d");
+    std::vector<EditorParticleEmitterDef> nailOut;
+    std::vector<EditorVectorFieldDef> nailVf;
+    ReadEditorLevelParticlesYaml(nailYaml, "q1dm4", nailOut, nailVf);
+    Check(nailOut.size() == 1u && nailOut[0].renderMode == QR_GPU_PARTICLE_RENDER_NAIL_3D,
+          "YAML nail_3d render_mode round-trip mismatch");
 }
 
 void TestPublicApiValidation()

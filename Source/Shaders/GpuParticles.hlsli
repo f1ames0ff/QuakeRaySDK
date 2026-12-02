@@ -23,15 +23,17 @@
 #define GPU_PARTICLE_MODE_RETRO_SQUARE  2u
 #define GPU_PARTICLE_MODE_DEBRIS_3D     3u
 #define GPU_PARTICLE_MODE_LIQUID        4u
-#define GPU_PARTICLE_MODE_COUNT         5u
+#define GPU_PARTICLE_MODE_NAIL_3D       5u
+#define GPU_PARTICLE_MODE_COUNT         6u
 
 #define GPU_PARTICLE_BUCKET_SPARK           0u
 #define GPU_PARTICLE_BUCKET_BILLBOARD_ALPHA 1u
 #define GPU_PARTICLE_BUCKET_BILLBOARD_ADD   2u
 #define GPU_PARTICLE_BUCKET_RETRO_SQUARE    3u
 #define GPU_PARTICLE_BUCKET_DEBRIS_3D       4u
-#define GPU_PARTICLE_BUCKET_LIQUID          5u
-#define GPU_PARTICLE_BUCKET_COUNT           6u
+#define GPU_PARTICLE_BUCKET_NAIL_3D         5u
+#define GPU_PARTICLE_BUCKET_LIQUID          6u
+#define GPU_PARTICLE_BUCKET_COUNT           7u
 
 uint gpuParticleBucketToMode(uint bucket)
 {
@@ -47,6 +49,10 @@ uint gpuParticleBucketToMode(uint bucket)
     {
         return GPU_PARTICLE_MODE_RETRO_SQUARE;
     }
+    if (bucket == GPU_PARTICLE_BUCKET_NAIL_3D)
+    {
+        return GPU_PARTICLE_MODE_NAIL_3D;
+    }
     if (bucket == GPU_PARTICLE_BUCKET_LIQUID)
     {
         return GPU_PARTICLE_MODE_LIQUID;
@@ -59,14 +65,16 @@ bool gpuParticleBucketIsAdditive(uint bucket)
     return bucket == GPU_PARTICLE_BUCKET_SPARK || bucket == GPU_PARTICLE_BUCKET_BILLBOARD_ADD;
 }
 
-#define GPU_PARTICLE_FLAG_COLLIDE_WORLD (1u << 0)
-#define GPU_PARTICLE_FLAG_REST_ON_FLOOR (1u << 1)
-#define GPU_PARTICLE_FLAG_VECTOR_FIELDS (1u << 2)
-#define GPU_PARTICLE_FLAG_SELF_LIT      (1u << 3)
-#define GPU_PARTICLE_FLAG_ADDITIVE      (1u << 4)
-#define GPU_PARTICLE_FLAG_RESTING         (1u << 5)
-#define GPU_PARTICLE_FLAG_RESTING_MOVABLE (1u << 6)
-#define GPU_PARTICLE_FLAG_RESTING_DYNAMIC (1u << 7)
+#define GPU_PARTICLE_FLAG_COLLIDE_WORLD        (1u << 0)
+#define GPU_PARTICLE_FLAG_REST_ON_FLOOR        (1u << 1)
+#define GPU_PARTICLE_FLAG_VECTOR_FIELDS        (1u << 2)
+#define GPU_PARTICLE_FLAG_SELF_LIT             (1u << 3)
+#define GPU_PARTICLE_FLAG_ADDITIVE             (1u << 4)
+#define GPU_PARTICLE_FLAG_RESTING              (1u << 5)
+#define GPU_PARTICLE_FLAG_RESTING_MOVABLE      (1u << 6)
+#define GPU_PARTICLE_FLAG_RESTING_DYNAMIC      (1u << 7)
+#define GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR (1u << 8)
+#define GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE (1u << 9)
 
 #define GPU_VECTOR_FIELD_LUT_3D         0u
 #define GPU_VECTOR_FIELD_CURL_NOISE     1u

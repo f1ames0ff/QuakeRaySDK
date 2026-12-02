@@ -229,6 +229,7 @@ QrGpuParticleRenderMode ParseRenderModeName(std::string_view val)
         { "retro_square", QR_GPU_PARTICLE_RENDER_RETRO_SQUARE },
         { "debris_3d", QR_GPU_PARTICLE_RENDER_DEBRIS_3D },
         { "liquid", QR_GPU_PARTICLE_RENDER_LIQUID },
+        { "nail_3d", QR_GPU_PARTICLE_RENDER_NAIL_3D },
     };
     val = UnquoteSv(val);
     for (const auto &entry : kModes)
@@ -909,7 +910,9 @@ const char *EditorParticlePresetLabel(EditorParticlePreset preset)
 
 const char *EditorParticleRenderModeLabel(QrGpuParticleRenderMode mode)
 {
-    static constexpr const char *kLabels[] = { "spark", "billboard", "retro_square", "debris_3d", "liquid" };
+    static constexpr const char *kLabels[] = {
+        "spark", "billboard", "retro_square", "debris_3d", "liquid", "nail_3d"
+    };
     const uint32_t idx = uint32_t(mode);
     return idx < std::size(kLabels) ? kLabels[idx] : "spark";
 }
