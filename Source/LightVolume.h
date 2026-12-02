@@ -25,6 +25,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "qray/qray.h"
+
 namespace qray
 {
 
@@ -47,9 +49,12 @@ public:
     static constexpr uint32_t kProbesPerCascade = kDim * kDim * kDim;
     static constexpr uint32_t kLocalDim = 10;
     static constexpr uint32_t kProbesPerLocalVolume = kLocalDim * kLocalDim * kLocalDim;
-    static constexpr uint32_t kMaxLocalVolumes = 100;
+    static constexpr uint32_t kMaxLocalVolumes = QR_LIGHT_VOLUME_MAX_LOCAL;
+    static constexpr uint32_t kMaxActiveLocalSlots = QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL;
     static constexpr uint32_t kCascadeProbeCount = kCascades * kProbesPerCascade;
     static constexpr uint32_t kProbeCount = kCascadeProbeCount + kMaxLocalVolumes * kProbesPerLocalVolume;
+    static constexpr uint32_t kMaxActiveAtlasProbes =
+        kCascadeProbeCount + kMaxActiveLocalSlots * kProbesPerLocalVolume;
     static constexpr uint32_t kOctaTileInner = 8;
     static constexpr uint32_t kOctaTileBorder = 1;
     static constexpr uint32_t kOctaTileStride = kOctaTileInner + 2u * kOctaTileBorder;
@@ -68,6 +73,7 @@ public:
     {
         float origin[3];
         float bounds;
+        float halfExtents[3];
         bool enabled;
     };
 
@@ -80,7 +86,7 @@ public:
         float baseBounds;
     };
 
-    LightVolume();
+    explicit LightVolume(bool allocateProbes = true);
 
     void Reset();
 
@@ -92,7 +98,14 @@ public:
     int32_t FindCascade(const float position[3]) const;
 
     void SetLocalVolume(uint32_t index, const float origin[3], float bounds, bool enabled);
+    void SetLocalVolumeBox(uint32_t index, const float origin[3], const float halfExtents[3], bool enabled);
+    const LocalVolume &GetLocalVolume(uint32_t index) const;
     int32_t FindLocalVolume(const float position[3]) const;
+    uint32_t SelectActiveLocalSlots(const float viewPosition[3], uint32_t maxSlots,
+                                    const int32_t *prevAuthoredBySlot, int32_t *outAuthoredBySlot) const;
+
+    static QrResult GenerateLocalVolumes(const QrLocalLightVolumeGenInfo &info,
+                                         QrLightVolumeLocal *outVolumes, uint32_t &outCount);
 
     uint32_t GetCascadeProbeIndex(uint32_t cascade, uint32_t x, uint32_t y, uint32_t z) const;
     uint32_t GetCascadeToroidalProbeIndex(uint32_t cascade, const int32_t worldCell[3]) const;

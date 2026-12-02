@@ -57,8 +57,13 @@ void MetersIlluminationParams(QrDrawFrameIlluminationParams &illumination)
 
     for (uint32_t i = 0; i < localCount; i++)
     {
-        EditorMetersPoint(illumination.lightVolumeLocal[i].origin);
-        illumination.lightVolumeLocal[i].bounds = EditorMetersLength(illumination.lightVolumeLocal[i].bounds);
+        QrLightVolumeLocal &lv = illumination.lightVolumeLocal[i];
+        EditorMetersPoint(lv.origin);
+        lv.bounds = EditorMetersLength(lv.bounds);
+        for (int axis = 0; axis < 3; axis++)
+        {
+            lv.halfExtents.data[axis] = EditorMetersLength(lv.halfExtents.data[axis]);
+        }
     }
 }
 

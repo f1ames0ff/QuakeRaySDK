@@ -457,32 +457,36 @@ float3 shadeWaterSurfaceLighting(
         }
     }
 
-    if (surf.cluster < Q2_MAX_CLUSTERS)
+    const int  gridCell = q2GetLightGridCell(surf.position);
+    const uint gridCount = q2GetLightGridCount(gridCell);
+    const bool useGrid = gridCount > 0u;
+    const uint candidateCount = useGrid
+        ? min(gridCount, uint(SMOKE_CLUSTER_SCAN))
+        : (surf.cluster < Q2_MAX_CLUSTERS ? min(q2GetClusterLightCount(surf.cluster), uint(SMOKE_CLUSTER_SCAN)) : 0u);
+
+    for (uint i = 0u; i < candidateCount; i++)
     {
-        const uint count = min(q2GetClusterLightCount(surf.cluster), uint(SMOKE_CLUSTER_SCAN));
-        for (uint i = 0u; i < count; i++)
+        const uint index = useGrid ? q2GetLightGridLight(gridCell, i) : q2GetClusterLight(surf.cluster, i);
+        if (index == uint(LIGHT_INDEX_NONE) ||
+            index < LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET ||
+            index >= LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET + globalUniform.lightCount)
         {
-            const uint index = q2GetClusterLight(surf.cluster, i);
-            if (index < LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET ||
-                index >= LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET + globalUniform.lightCount)
+            continue;
+        }
+        float memberPdf = 1.0;
+        const LightSample light = sampleLightNee(lightSources[index], surf.position,
+                                               float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
+        const float3 direction = safeNormalize(light.position - surf.position);
+        const float nDotL = dot(orientedGeomN, direction);
+        const float wrap = nDotL >= 0.0 ? (0.75 * nDotL) : (0.25 * (-nDotL));
+        if (light.dw > 0.0 && wrap > 0.0)
+        {
+            const float3 startPos = dot(trueTriN, direction) >= 0.0 ? frontPos : backPos;
+            const float dist = length(light.position - startPos);
+            if (waterSurfaceLightVisible(startPos, direction, dist, solidMask))
             {
-                continue;
-            }
-            float memberPdf = 1.0;
-            const LightSample light = sampleLightNee(lightSources[index], surf.position,
-                                                   float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
-            const float3 direction = safeNormalize(light.position - surf.position);
-            const float nDotL = dot(orientedGeomN, direction);
-            const float wrap = nDotL >= 0.0 ? (0.75 * nDotL) : (0.25 * (-nDotL));
-            if (light.dw > 0.0 && wrap > 0.0)
-            {
-                const float3 startPos = dot(trueTriN, direction) >= 0.0 ? frontPos : backPos;
-                const float dist = length(light.position - startPos);
-                if (waterSurfaceLightVisible(startPos, direction, dist, solidMask))
-                {
-                    const float3 color = boostChroma(light.color);
-                    direct += light.dw * wrap * color * evalBRDFLambertian(1.0) / max(memberPdf, 1e-9);
-                }
+                const float3 color = boostChroma(light.color);
+                direct += light.dw * wrap * color * evalBRDFLambertian(1.0) / max(memberPdf, 1e-9);
             }
         }
     }

@@ -23,6 +23,12 @@
 
 [0] offset 0 uint32
 [1] offset 4 float32
+=== block set 0 binding 6
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
 === builtin LocalInvocationId
 v3(int32)
 === builtin LocalInvocationIndex
@@ -54,6 +60,10 @@ StorageBuffer
 === descriptor set 0 binding 5
 struct
 === descriptor set 0 binding 5: storage class
+StorageBuffer
+=== descriptor set 0 binding 6
+struct nonwritable
+=== descriptor set 0 binding 6: storage class
 StorageBuffer
 === entry point
 GLCompute main

@@ -22,6 +22,7 @@
 [[vk::binding(3, 0)]] RWStructuredBuffer<uint> gridIds;
 [[vk::binding(4, 0)]] RWStructuredBuffer<uint> gridCounts;
 [[vk::binding(5, 0)]] RWStructuredBuffer<ShLightGridTail> gridTail;
+[[vk::binding(6, 0)]] StructuredBuffer<ShLightGridObb> gridObbs;
 
 #define LIGHT_GRID_BIT_WORDS (Q2_LIGHT_GRID_SOURCE_CAPACITY / 32)
 #define LIGHT_GRID_ACTIVE_MASK_WORDS ((LIGHT_GRID_BIT_WORDS + 31) / 32)
@@ -72,6 +73,72 @@ bool q2GridDirectionalCull(const ShLightGridSource source, const float3 boxCente
         const float radial = sqrt(max(0.0, distSq - axial * axial));
         const float boundRadius = length(boxHalf) + source.radius + 0.06;
         if (radial * cosCone - axial * sinCone > boundRadius)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool q2GridObbCull(const ShLightGridObb obb, const float3 boxCenter, const float3 boxHalf)
+{
+    if (!(obb.centerFlags.w > 0.5))
+    {
+        return false;
+    }
+
+    const float3 d = boxCenter - obb.centerFlags.xyz;
+    const float3 u0 = obb.axisXExtent.xyz;
+    const float3 u1 = obb.axisYExtent.xyz;
+    const float3 u2 = obb.axisZExtent.xyz;
+    const float3 e = float3(obb.axisXExtent.w, obb.axisYExtent.w, obb.axisZExtent.w);
+
+    const float3 au0 = abs(u0) + 1.0e-4;
+    const float3 au1 = abs(u1) + 1.0e-4;
+    const float3 au2 = abs(u2) + 1.0e-4;
+
+    const float3 worldProj = au0 * e.x + au1 * e.y + au2 * e.z;
+    if (any(abs(d) > boxHalf + worldProj))
+    {
+        return true;
+    }
+
+    if (abs(dot(d, u0)) > dot(boxHalf, au0) + e.x ||
+        abs(dot(d, u1)) > dot(boxHalf, au1) + e.y ||
+        abs(dot(d, u2)) > dot(boxHalf, au2) + e.z)
+    {
+        return true;
+    }
+
+    const float3 u[3] = { u0, u1, u2 };
+    const float3 au[3] = { au0, au1, au2 };
+    [unroll]
+    for (uint j = 0u; j < 3u; j++)
+    {
+        const uint j1 = (j + 1u) % 3u;
+        const uint j2 = (j + 2u) % 3u;
+
+        const float lhsX = abs(d.z * u[j].y - d.y * u[j].z);
+        const float rAX = boxHalf.y * au[j].z + boxHalf.z * au[j].y;
+        const float rBX = e[j1] * au[j2].x + e[j2] * au[j1].x;
+        if (lhsX > rAX + rBX)
+        {
+            return true;
+        }
+
+        const float lhsY = abs(d.x * u[j].z - d.z * u[j].x);
+        const float rAY = boxHalf.z * au[j].x + boxHalf.x * au[j].z;
+        const float rBY = e[j1] * au[j2].y + e[j2] * au[j1].y;
+        if (lhsY > rAY + rBY)
+        {
+            return true;
+        }
+
+        const float lhsZ = abs(d.y * u[j].x - d.x * u[j].y);
+        const float rAZ = boxHalf.x * au[j].y + boxHalf.y * au[j].x;
+        const float rBZ = e[j1] * au[j2].z + e[j2] * au[j1].z;
+        if (lhsZ > rAZ + rBZ)
         {
             return true;
         }
@@ -224,7 +291,8 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
             continue;
         }
 
-        if (q2GridDirectionalCull(source, brickCenter, brickHalf, influence))
+        if (q2GridDirectionalCull(source, brickCenter, brickHalf, influence) ||
+            q2GridObbCull(gridObbs[srcIdx], brickCenter, brickHalf))
         {
             continue;
         }
@@ -271,7 +339,8 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
                     continue;
                 }
 
-                if (q2GridDirectionalCull(source, center, cellHalfVec, influence))
+                if (q2GridDirectionalCull(source, center, cellHalfVec, influence) ||
+                    q2GridObbCull(gridObbs[srcIdx], center, cellHalfVec))
                 {
                     continue;
                 }

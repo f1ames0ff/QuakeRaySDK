@@ -25,6 +25,7 @@
 #include "Random.hlsli"
 #include "Light.hlsli"
 #include "Q2ClusterLights.hlsli"
+#include "Q2LightGrid.hlsli"
 #include "VolumetricSmokeCommon.hlsli"
 
 [[vk::binding(0, DESC_SET_SMOKE_LIGHT)]] ConstantBuffer<VolumetricSmokeParams_BT> smokeParams;
@@ -309,18 +310,26 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         float topWeights[3] = { 0.0, 0.0, 0.0 };
         float3 roomBounce = (float3)0.0;
 
+        const int gridCell = q2GetLightGridCell(center);
+        const uint gridCount = q2GetLightGridCount(gridCell);
+        const bool useGrid = gridCount > 0u;
         const bool hasCluster = puff.cluster < uint(Q2_MAX_CLUSTERS);
-        const uint count = hasCluster
-            ? min(q2GetClusterLightCount(puff.cluster), VOL_SMOKE_CLUSTER_SCAN)
-            : min(globalUniform.lightCount, VOL_SMOKE_CLUSTER_SCAN);
+        const uint count = useGrid
+            ? min(gridCount, VOL_SMOKE_CLUSTER_SCAN)
+            : (hasCluster
+                ? min(q2GetClusterLightCount(puff.cluster), VOL_SMOKE_CLUSTER_SCAN)
+                : min(globalUniform.lightCount, VOL_SMOKE_CLUSTER_SCAN));
 
         for (uint i = 0u; i < count; i++)
         {
-            const uint li = hasCluster
-                ? q2GetClusterLight(puff.cluster, i)
-                : (uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + i);
+            const uint li = useGrid
+                ? q2GetLightGridLight(gridCell, i)
+                : (hasCluster
+                    ? q2GetClusterLight(puff.cluster, i)
+                    : (uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + i));
 
-            if (li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
+            if (li == uint(LIGHT_INDEX_NONE) ||
+                li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
                 li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
             {
                 continue;

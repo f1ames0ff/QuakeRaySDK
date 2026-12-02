@@ -17,6 +17,7 @@
 
 #include "VulkanDevice.h"
 #include "QrException.h"
+#include "LightVolume.h"
 #include <qray/gpu_context.h>
 
 #include <atomic>
@@ -486,6 +487,12 @@ QrResult qrGetLightGridTail(QrInstance qrInstance, uint32_t cell, QrLightGridTai
                             float *pBeta, uint32_t maxCount, uint32_t *pCount)
 {
     return Call(qrInstance, &VulkanDevice::GetLightGridTail, cell, pEntries, pBeta, maxCount, pCount);
+}
+
+QrResult qrSetLightGridReachOverrides(QrInstance qrInstance, const uint64_t *pLightUniqueIds,
+                                      const float *pReaches, uint32_t count)
+{
+    return Call(qrInstance, &VulkanDevice::SetLightGridReachOverrides, pLightUniqueIds, pReaches, count);
 }
 
 QrResult qrUploadWorldLights(QrInstance qrInstance, const QrWorldLightsUploadInfo *pUploadInfo)

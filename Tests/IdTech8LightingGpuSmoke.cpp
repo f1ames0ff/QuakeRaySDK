@@ -2600,6 +2600,80 @@ bool RunScenario13W33PomSsdoAndContactShadows(SmokeHarness &h)
     return true;
 }
 
+void PopulateStreamingLocalVolumes(QrDrawFrameIlluminationParams &illum)
+{
+    illum.lightVolumeLocalCount = 48u;
+    illum.lightVolumeLocal[0].origin = { { 0.0f, 3.8f, 1.4f } };
+    illum.lightVolumeLocal[0].bounds = 4.2f;
+    illum.lightVolumeLocal[0].halfExtents = { { 3.2f, 4.2f, 1.9f } };
+    for (uint32_t i = 1u; i < 48u; i++)
+    {
+        illum.lightVolumeLocal[i].origin = { { float(i) * 8.0f, 3.8f, 1.4f } };
+        illum.lightVolumeLocal[i].bounds = 3.5f;
+        illum.lightVolumeLocal[i].halfExtents = { { 3.5f, 2.5f, 1.8f } };
+    }
+}
+
+bool RunScenario14W35LocalVolumeStreamingTeleportAndObb(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    const float farEye[3] = { 360.0f, 0.2f, 1.3f };
+    const float brightSky[3] = { 1.0f, 1.0f, 1.0f };
+    h.SetSkyAppearance(brightSky, 8.0f, 8.0f);
+
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.giBounceRays = 1.0f;
+    illum.lightVolumeEnabled = 1u;
+    illum.lightVolumeWeight = 1.0f;
+    illum.lightVolumeRays = 32u;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.finalGatherEnabled = 1u;
+    illum.finalGatherQuality = 0u;
+    PopulateStreamingLocalVolumes(illum);
+
+    auto uploadLightsAndReachOverride = [&](uint32_t) -> bool {
+        const float spotPos[3] = { 0.0f, 3.8f, 2.35f };
+        const float spotCol[3] = { 42.0f, 36.0f, 28.0f };
+        const uint64_t overrideId = 9901ull;
+        const float overrideReach = 12.0f;
+        return UploadUpSpot(h.Instance(), overrideId, spotPos, spotCol) &&
+               CheckQr(qrSetLightGridReachOverrides(h.Instance(), &overrideId, &overrideReach, 1u),
+                       "set light-grid reach override");
+    };
+
+    Rgba16fImage imgEvicted;
+    Rgba16fImage imgTeleport1;
+    Rgba16fImage imgConverged;
+    const bool ran =
+        h.RunFramesAndCapture(4u, farEye, &illum, kWidth, kHeight, false, uploadLightsAndReachOverride, imgEvicted) &&
+        h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadLightsAndReachOverride, imgTeleport1) &&
+        h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, uploadLightsAndReachOverride, imgConverged);
+
+    uint64_t dummyId = 0ull;
+    float dummyReach = 0.0f;
+    (void)qrSetLightGridReachOverrides(h.Instance(), &dummyId, &dummyReach, 0u);
+    h.ResetSkyAppearance();
+    if (!ran)
+    {
+        return false;
+    }
+
+    const RoiStats sTel1 = AnalyzeRoi(imgTeleport1, 160u, 240u, 480u, 330u);
+    const RoiStats sConv = AnalyzeRoi(imgConverged, 160u, 240u, 480u, 330u);
+    std::printf("Scenario 14 (W3.5 48->32 Local GI + Teleport + OBB): tel1Lum=%.4f (max=%.4f) convLum=%.4f vuidErrs=%u\n",
+                sTel1.meanLum, sTel1.maxLum, sConv.meanLum, h.ValidationErrors());
+
+    return Require(sTel1.meanLum < 0.55 && sTel1.maxLum < 0.95,
+                   "Scenario 14 cold local volume teleport into bright-sky map does not flash white") &&
+           Require(sConv.meanLum > 1e-3,
+                   "Scenario 14 streamed non-uniform local volume + OBB spotlight converges cleanly") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 14 zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -2617,22 +2691,36 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    const bool ok = RunScenario1DefaultOn(harness) &&
-                    RunScenario2DenseLightGrid(harness) &&
-                    RunScenario3RestirChurn(harness) &&
-                    RunScenario4VolumesAndCache(harness) &&
-                    RunScenario5RestirGiAndResize(harness) &&
-                    RunScenario6Froxels(harness) &&
-                    RunScenario7FinalGatherHalfRes(harness) &&
-                    RunScenario8FinalGatherQuarterResSwitch(harness) &&
-                    RunScenario9SsdoMicroOcclusion(harness) &&
-                    RunScenario10Wave2FullAsyncCompute(harness) &&
-                    RunScenario11W31RgbShAndWrcWarmup(harness) &&
-                    RunScenario12W32IndirectSpecular(harness) &&
-                    RunScenario12cViewmodelGrazingSpecularNoSalt(harness) &&
-                    RunScenario12dDistantCreviceAndWaterGiStability(harness) &&
-                    RunScenario13W33PomSsdoAndContactShadows(harness) &&
-                    Require(harness.ValidationErrors() == 0u, "zero Vulkan/NVRHI validation errors overall");
+    using ScenarioFn = bool (*)(SmokeHarness &);
+    static constexpr ScenarioFn kScenarios[] = {
+        RunScenario1DefaultOn,
+        RunScenario2DenseLightGrid,
+        RunScenario3RestirChurn,
+        RunScenario4VolumesAndCache,
+        RunScenario5RestirGiAndResize,
+        RunScenario6Froxels,
+        RunScenario7FinalGatherHalfRes,
+        RunScenario8FinalGatherQuarterResSwitch,
+        RunScenario9SsdoMicroOcclusion,
+        RunScenario10Wave2FullAsyncCompute,
+        RunScenario11W31RgbShAndWrcWarmup,
+        RunScenario12W32IndirectSpecular,
+        RunScenario12cViewmodelGrazingSpecularNoSalt,
+        RunScenario12dDistantCreviceAndWaterGiStability,
+        RunScenario13W33PomSsdoAndContactShadows,
+        RunScenario14W35LocalVolumeStreamingTeleportAndObb,
+    };
+
+    bool ok = true;
+    for (ScenarioFn fn : kScenarios)
+    {
+        if (!fn(harness))
+        {
+            ok = false;
+            break;
+        }
+    }
+    ok = ok && Require(harness.ValidationErrors() == 0u, "zero Vulkan/NVRHI validation errors overall");
 
     harness.Shutdown();
     if (!ok)
@@ -2640,6 +2728,6 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "qray_idtech8_lighting_gpu FAILED\n");
         return 1;
     }
-    std::printf("qray_idtech8_lighting_gpu PASSED (all 13 scenarios clean)\n");
+    std::printf("qray_idtech8_lighting_gpu PASSED (all 14 scenarios clean)\n");
     return 0;
 }

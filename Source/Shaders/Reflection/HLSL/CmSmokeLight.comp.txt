@@ -193,6 +193,15 @@
 [11] offset 148 float32
 [12] offset 152 float32
 [13] offset 156 uint32
+=== block set 3 binding 12
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 3 binding 13
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 3 binding 16
+
+[0] offset 0 array[](uint32) stride 4
 === block set 3 binding 4
 
 [0] offset 0 array[](uint32) stride 4
@@ -258,6 +267,18 @@ UniformConstant
 === descriptor set 3 binding 0
 struct nonwritable
 === descriptor set 3 binding 0: storage class
+StorageBuffer
+=== descriptor set 3 binding 12
+struct nonwritable
+=== descriptor set 3 binding 12: storage class
+StorageBuffer
+=== descriptor set 3 binding 13
+struct nonwritable
+=== descriptor set 3 binding 13: storage class
+StorageBuffer
+=== descriptor set 3 binding 16
+struct nonwritable
+=== descriptor set 3 binding 16: storage class
 StorageBuffer
 === descriptor set 3 binding 4
 struct nonwritable

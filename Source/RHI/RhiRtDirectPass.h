@@ -203,7 +203,7 @@ public:
     }
 
     void SetCubemapSource(RhiRtIndirectPass *pIndirectPass);
-    void SetLocalLightVolumes(uint32_t count, const float *pParams400);
+    void SetLocalLightVolumes(uint32_t count, const QrLightVolumeLocal *pVolumes);
     bool HasStagedLocalLightVolumes() const { return hasStagedLocalLightVolumes; }
     uint32_t SetDirtyDynamicAabbs(const rhi::RhiAccelStructs::DirtyDynamicAabb *pAabbs, uint32_t count);
     void GetLightVolumeAtlasParams(uint32_t outParams[4]) const;
@@ -368,7 +368,10 @@ private:
         VkBuffer lightStagingHandles[10] = {};
         nvrhi::BufferHandle lightStagingWraps[10];
 
-        VkBuffer gridBuildHandles[6] = {};
+        VkBuffer gridBuildHandles[7] = {};
+        nvrhi::BufferHandle gridObbWrap;
+        VkBuffer gridObbStagingHandle = VK_NULL_HANDLE;
+        nvrhi::BufferHandle gridObbStagingWrap;
         nvrhi::BindingSetHandle gridBuildSet;
     };
 
@@ -403,6 +406,8 @@ private:
     bool CreatePassLayouts();
     bool CreateTargetLightSet(Target &target);
     bool RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex);
+    void RecordFrameGridObbCopy(nvrhi::ICommandList *pCommandList, Target &target,
+                                VkBuffer obbStaging, uint64_t obbCopySize, uint32_t frameIndex);
     bool CreateGridBuildPipeline();
     bool PrepareGridBuildSet(Target &target);
     void BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
@@ -425,6 +430,7 @@ private:
     void ClearLocalLightVolumeProbes(nvrhi::ICommandList *pCommandList);
     void ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pCommandList);
     void UpdateLocalLightVolumes(uint32_t localCount, const float *localVolumeParams);
+    void StreamAndScheduleLightVolumes(const float cameraPosition[3]);
     void UpdateLightVolumeOrigin(const float cameraPosition[3]);
     uint32_t GetActiveLightVolumeProbeCount() const;
     bool CanDispatchLightVolume(nvrhi::ICommandList *pCommandList,
@@ -507,11 +513,29 @@ private:
     nvrhi::ComputePipelineHandle volumePrepareIndirectPipeline;
     nvrhi::ComputePipelineHandle volumeShadePipeline;
     nvrhi::ComputePipelineHandle volumeIntegratePipeline;
+    struct LocalSlotBox
+    {
+        float    origin[3] = {};
+        float    halfExtents[3] = {};
+        uint32_t tagSalt = 0u;
+        bool     occupied = false;
+    };
+
     float    lightVolumeOrigin[3] = {};
+    float    lightVolumePrevCamera[3] = {};
+    bool     lightVolumePrevCameraValid = false;
+    uint32_t lightVolumeCameraCutAge = 1000u;
+    uint32_t lightVolumeCascadeTick = 0u;
+    uint32_t lightVolumeLocalRoundRobin = 0u;
     uint32_t lightVolumeLocalCount = 0;
+    uint32_t lightVolumeActiveSlotSpan = 0;
     uint32_t lightVolumeRaysPerProbe = 16u;
-    float    lightVolumeLocalStaging[100][4] = {};
-    float    lightVolumeLocalPrev[100][4] = {};
+    QrLightVolumeLocal lightVolumeAuthoredStaging[QR_LIGHT_VOLUME_MAX_LOCAL] = {};
+    int32_t  lightVolumeSlotAuthored[QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL] = {};
+    uint32_t lightVolumeSlotAge[QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL] = {};
+    LocalSlotBox lightVolumeActiveSlots[QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL] = {};
+    float    lightVolumeGpuLocalUpload[QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL * 2 + 1][4] = {};
+    uint32_t lightVolumeDirtySlotMask = 0u;
     bool     hasStagedLocalLightVolumes = false;
     bool     lightVolumeLocalUploadPending = false;
     rhi::RhiAccelStructs::DirtyDynamicAabb dirtyDynamicAabbs[rhi::RhiAccelStructs::kMaxDirtyDynamicAabbs] = {};

@@ -722,6 +722,152 @@ void TestOctahedralRgb9E5Sampling()
           "uniform RGB9E5 octahedral tile must reconstruct irradiance accurately");
 }
 
+void FillLocalUniformSh0(qray::LightVolume &volume, uint32_t localIdx, float sh0)
+{
+    for (uint32_t z = 0u; z < qray::LightVolume::kLocalDim; z++)
+    {
+        for (uint32_t y = 0u; y < qray::LightVolume::kLocalDim; y++)
+        {
+            for (uint32_t x = 0u; x < qray::LightVolume::kLocalDim; x++)
+            {
+                const int32_t coord[3] = { int32_t(x), int32_t(y), int32_t(z) };
+                const uint32_t tag = qray::LightVolume::PackCellTag(
+                    qray::LightVolume::kCascades + localIdx, coord);
+                qray::LightVolumeProbe &p = volume.Probe(volume.GetLocalProbeIndex(localIdx, x, y, z));
+                p = {};
+                p.sh[0][0] = sh0;
+                p.sh[0][1] = sh0 * 0.5f;
+                p.sh[0][2] = sh0 * 0.25f;
+                qray::LightVolume::SetProbeMeta(p, 1.0f, 40.0f, 1600.0f, tag);
+            }
+        }
+    }
+}
+
+void TestNonUniformLocalVolumeBox()
+{
+    qray::LightVolume volume;
+    const float origin[3] = { 10.0f, -5.0f, 2.0f };
+    const float halfExtents[3] = { 24.0f, 6.0f, 4.0f };
+    volume.SetLocalVolumeBox(0u, origin, halfExtents, true);
+    FillLocalUniformSh0(volume, 0u, 2.0f);
+
+    const float insideCorridor[3] = { 30.0f, -1.0f, 3.7f };
+    const float outsideNarrowY[3] = { 30.0f, 3.0f, 3.7f };
+    CHECK(volume.FindLocalVolume(insideCorridor) == 0,
+          "elongated X corridor point inside halfExtents must match local volume 0");
+    CHECK(volume.FindLocalVolume(outsideNarrowY) == -1,
+          "point outside narrow Y halfExtent must be rejected even when within X halfExtent");
+
+    float cornerMin[3] = {};
+    float cornerMax[3] = {};
+    float cellSize = 0.0f;
+    CHECK(volume.GetProbePosition(volume.GetLocalProbeIndex(0u, 0u, 0u, 0u), cornerMin, cellSize),
+          "local volume min corner probe must resolve");
+    CHECK(volume.GetProbePosition(volume.GetLocalProbeIndex(0u, 9u, 9u, 9u), cornerMax, cellSize),
+          "local volume max corner probe must resolve");
+    CHECK(NearlyEqual(cornerMin[0], origin[0] - 0.9f * halfExtents[0]) &&
+              NearlyEqual(cornerMax[0], origin[0] + 0.9f * halfExtents[0]) &&
+              NearlyEqual(cornerMax[1], origin[1] + 0.9f * halfExtents[1]) &&
+              NearlyEqual(cornerMax[2], origin[2] + 0.9f * halfExtents[2]),
+          "non-uniform local volume cell-centered corners must span origin +- 0.9*halfExtents");
+
+    const float normal[3] = { 0.0f, 0.0f, 1.0f };
+    float rgb[3] = {};
+    CHECK(volume.SampleIrradiance(insideCorridor, normal, rgb) && rgb[0] > rgb[1] && rgb[1] > rgb[2],
+          "non-uniform local volume trilinear SH lookup must sample inside elongated axis");
+}
+
+void TestAutoGenerateRoomClustersAndBoundsFallback()
+{
+    QrFloat3D clusterMins[6] = {};
+    QrFloat3D clusterMaxs[6] = {};
+    uint8_t flags[6] = {};
+    // 0: reserved solid cluster; 1 & 2: touching room halves; 3: liquid; 4: solid; 5: separate room.
+    clusterMins[1] = { { 0.0f, 0.0f, 0.0f } };
+    clusterMaxs[1] = { { 320.0f, 320.0f, 240.0f } };
+    clusterMins[2] = { { 320.0f, 0.0f, 0.0f } };
+    clusterMaxs[2] = { { 640.0f, 320.0f, 240.0f } };
+    clusterMins[3] = { { 0.0f, 0.0f, -240.0f } };
+    clusterMaxs[3] = { { 640.0f, 320.0f, 0.0f } };
+    flags[3] = QR_WORLD_CLUSTER_LIQUID_BIT;
+    clusterMins[4] = { { -500.0f, -500.0f, -500.0f } };
+    clusterMaxs[4] = { { -100.0f, -100.0f, -100.0f } };
+    flags[4] = QR_WORLD_CLUSTER_SOLID_BIT;
+    clusterMins[5] = { { 1200.0f, 0.0f, 0.0f } };
+    clusterMaxs[5] = { { 1680.0f, 400.0f, 280.0f } };
+
+    QrLocalLightVolumeGenInfo info = {};
+    info.numClusters = 6u;
+    info.pClusterMins = clusterMins;
+    info.pClusterMaxs = clusterMaxs;
+    info.pClusterFlags = flags;
+    info.unitsPerMeter = 40.0f;
+    info.maxVolumes = 2u;
+
+    QrLightVolumeLocal generated[4] = {};
+    uint32_t count = 0u;
+    CHECK(qrGenerateLocalLightVolumes(&info, generated, &count) == QR_SUCCESS,
+          "qrGenerateLocalLightVolumes must succeed on valid cluster table");
+    CHECK(count == 2u, "touching room clusters must merge while solid/liquid clusters are excluded");
+    CHECK(generated[0].origin.data[2] > 0.0f && generated[1].origin.data[2] > 0.0f,
+          "generated volumes must exclude Z<0 liquid and solid clusters");
+
+    QrLocalLightVolumeGenInfo unvised = {};
+    unvised.numClusters = 0u;
+    unvised.hasSceneBounds = QR_TRUE;
+    unvised.sceneBoundsMin = { { -800.0f, -400.0f, 0.0f } };
+    unvised.sceneBoundsMax = { { 800.0f, 400.0f, 320.0f } };
+    unvised.unitsPerMeter = 40.0f;
+    unvised.maxVolumes = 8u;
+    QrLightVolumeLocal fallbackVols[8] = {};
+    uint32_t fallbackCount = 0u;
+    CHECK(qrGenerateLocalLightVolumes(&unvised, fallbackVols, &fallbackCount) == QR_SUCCESS &&
+              fallbackCount > 0u && fallbackCount <= 8u,
+          "un-vised/OBJ sceneBounds fallback must generate non-empty AABB local volumes");
+}
+
+void TestActiveLocalSlotStreaming32()
+{
+    qray::LightVolume volume;
+    for (uint32_t i = 0u; i < 60u; i++)
+    {
+        const float origin[3] = { float(i) * 10.0f, 0.0f, 0.0f };
+        const float halfExt[3] = { 4.5f, 4.5f, 3.0f };
+        volume.SetLocalVolumeBox(i, origin, halfExt, true);
+    }
+
+    int32_t prevSlots[qray::LightVolume::kMaxActiveLocalSlots];
+    int32_t nextSlots[qray::LightVolume::kMaxActiveLocalSlots];
+    for (uint32_t s = 0u; s < qray::LightVolume::kMaxActiveLocalSlots; s++)
+    {
+        prevSlots[s] = -1;
+    }
+
+    const float viewA[3] = { 200.0f, 0.0f, 0.0f };
+    const uint32_t countA = volume.SelectActiveLocalSlots(
+        viewA, qray::LightVolume::kMaxActiveLocalSlots, prevSlots, prevSlots);
+    CHECK(countA == qray::LightVolume::kMaxActiveLocalSlots,
+          "60 authored local volumes must cap active GPU slots at 32");
+
+    const float viewB[3] = { 212.0f, 0.0f, 0.0f };
+    const uint32_t countB = volume.SelectActiveLocalSlots(
+        viewB, qray::LightVolume::kMaxActiveLocalSlots, prevSlots, nextSlots);
+    CHECK(countB == qray::LightVolume::kMaxActiveLocalSlots,
+          "camera advance along corridor must keep 32 active slots");
+
+    uint32_t retainedInPlace = 0u;
+    for (uint32_t s = 0u; s < qray::LightVolume::kMaxActiveLocalSlots; s++)
+    {
+        if (prevSlots[s] >= 0 && prevSlots[s] == nextSlots[s])
+        {
+            retainedInPlace++;
+        }
+    }
+    CHECK(retainedInPlace >= 28u,
+          "sticky slot assignment must keep overlapping active volumes in their existing GPU slots");
+}
+
 } // namespace
 
 int main()
@@ -749,6 +895,9 @@ int main()
     TestLocalBoundaryEpsilonAndNonNegativeSample();
     TestOctahedralEncodingAndBorders();
     TestOctahedralRgb9E5Sampling();
+    TestNonUniformLocalVolumeBox();
+    TestAutoGenerateRoomClustersAndBoundsFallback();
+    TestActiveLocalSlotStreaming32();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

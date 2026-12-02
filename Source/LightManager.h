@@ -166,6 +166,7 @@ public:
         VkBuffer gridIds;
         VkBuffer gridHeader;
         VkBuffer gridSources;
+        VkBuffer gridObbs;
         VkBuffer gridCounts;
         VkBuffer gridTail;
     };
@@ -188,6 +189,7 @@ public:
         Copy tailEntries;
         Copy gridHeader;
         Copy gridSources;
+        Copy gridObbs;
     };
 
     Buffers GetBuffers() const;
@@ -258,6 +260,7 @@ private:
     Buffer                      lightGridIds;
     std::shared_ptr<AutoBuffer> lightGridHeader;
     std::shared_ptr<AutoBuffer> lightGridSources;
+    std::shared_ptr<AutoBuffer> lightGridObbs;
     Buffer                      lightGridCounts;
     Buffer                      lightGridTail;
     bool                        gridHeaderCopyPending[MAX_FRAMES_IN_FLIGHT] = {};

@@ -1330,6 +1330,12 @@ QRAPI QrResult QRCONV qrGetLightGridTail(
     uint32_t               maxCount,
     uint32_t              *pCount);
 
+QRAPI QrResult QRCONV qrSetLightGridReachOverrides(
+    QrInstance      qrInstance,
+    const uint64_t *pLightUniqueIds,
+    const float    *pReaches,
+    uint32_t        count);
+
 typedef enum QrWorldLightFaceFlags
 {
     QR_WORLD_LIGHT_FACE_MASKED_BIT       = 1 << 0,
@@ -1747,13 +1753,39 @@ typedef struct QrDrawFrameDebugParams
     QrDebugDrawFlags drawFlags;
 } QrDrawFrameDebugParams;
 
-#define QR_LIGHT_VOLUME_MAX_LOCAL 100
+#define QR_LIGHT_VOLUME_MAX_LOCAL        100
+#define QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL 32
 
 typedef struct QrLightVolumeLocal
 {
     QrFloat3D   origin;
     float       bounds;
+    // Optional non-uniform AABB half-extents in host/game units. When all three axes are > 0,
+    // the volume spans [origin - halfExtents, origin + halfExtents]; when zero-initialized,
+    // legacy callers setting `bounds > 0` produce a cube of half-extent (0.5 * bounds).
+    QrFloat3D   halfExtents;
 } QrLightVolumeLocal;
+
+typedef struct QrLocalLightVolumeGenInfo
+{
+    uint32_t         numClusters;
+    const QrFloat3D *pClusterMins;
+    const QrFloat3D *pClusterMaxs;
+    const uint8_t   *pClusterFlags;
+    const uint8_t   *pClusterSkyVisibility;
+
+    QrBool32         hasSceneBounds;
+    QrFloat3D        sceneBoundsMin;
+    QrFloat3D        sceneBoundsMax;
+
+    float            unitsPerMeter;
+    uint32_t         maxVolumes;
+} QrLocalLightVolumeGenInfo;
+
+QRAPI QrResult QRCONV qrGenerateLocalLightVolumes(
+    const QrLocalLightVolumeGenInfo *pGenInfo,
+    QrLightVolumeLocal              *pOutVolumes,
+    uint32_t                        *pOutCount);
 
 typedef struct QrDrawFrameIlluminationParams
 {

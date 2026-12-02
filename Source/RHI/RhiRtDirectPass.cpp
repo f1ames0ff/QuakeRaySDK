@@ -430,7 +430,10 @@ void LogMessage(const RhiRtDirectPass::PrintFunction &print, const std::string &
 
 }
 
-RhiRtDirectPass::RhiRtDirectPass() = default;
+RhiRtDirectPass::RhiRtDirectPass()
+{
+    std::fill_n(lightVolumeSlotAuthored, std::size(lightVolumeSlotAuthored), -1);
+}
 
 RhiRtDirectPass::~RhiRtDirectPass()
 {
@@ -940,6 +943,14 @@ void RhiRtDirectPass::ReleaseLightTarget(Target &target)
         {
             frameContext->Retire(target.gridBuildSet);
         }
+        if (target.gridObbWrap != nullptr)
+        {
+            frameContext->Retire(target.gridObbWrap);
+        }
+        if (target.gridObbStagingWrap != nullptr)
+        {
+            frameContext->Retire(target.gridObbStagingWrap);
+        }
 
         for (nvrhi::BufferHandle &wrap : target.lightWraps)
         {
@@ -973,6 +984,9 @@ void RhiRtDirectPass::ReleaseLightTarget(Target &target)
     std::fill_n(target.lightHandles, std::size(target.lightHandles), VkBuffer(VK_NULL_HANDLE));
     std::fill_n(target.lightStagingHandles, std::size(target.lightStagingHandles), VkBuffer(VK_NULL_HANDLE));
     target.gridBuildSet = nullptr;
+    target.gridObbWrap = nullptr;
+    target.gridObbStagingWrap = nullptr;
+    target.gridObbStagingHandle = VK_NULL_HANDLE;
     std::fill_n(target.gridBuildHandles, std::size(target.gridBuildHandles), VkBuffer(VK_NULL_HANDLE));
 }
 
@@ -1526,8 +1540,55 @@ bool RhiRtDirectPass::RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, 
         pCommandList->copyBuffer(target.lightWraps[bufferIndex], 0, target.lightStagingWraps[i], 0, copy.size);
     }
 
+    RecordFrameGridObbCopy(pCommandList, target, copies.gridObbs.staging, copies.gridObbs.size, frameIndex);
     lightManager->ConsumeFrameCopies(frameIndex);
     return true;
+}
+
+void RhiRtDirectPass::RecordFrameGridObbCopy(nvrhi::ICommandList *pCommandList, Target &target,
+                                             VkBuffer obbStaging, uint64_t obbCopySize,
+                                             uint32_t frameIndex)
+{
+    const VkBuffer gridObbsDevice = lightManager->GetBuffers().gridObbs;
+    if (gridObbsDevice != VK_NULL_HANDLE && target.gridBuildHandles[6] != gridObbsDevice)
+    {
+        if (target.gridObbWrap != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(target.gridObbWrap);
+        }
+        const LightBufferBinding obbBinding = {
+            0u, false,
+            uint64_t(sizeof(ShLightGridObb)) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
+            static_cast<uint32_t>(sizeof(ShLightGridObb)),
+        };
+        target.gridObbWrap = device->createHandleForNativeBuffer(
+            nvrhi::ObjectTypes::VK_Buffer,
+            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(gridObbsDevice))),
+            MakeLightBufferDesc(obbBinding, "RhiRtDirectPass q2 light grid obbs frame " + std::to_string(frameIndex)));
+    }
+
+    if (obbCopySize == 0 || target.gridObbWrap == nullptr || obbStaging == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    if (target.gridObbStagingHandle != obbStaging)
+    {
+        if (target.gridObbStagingWrap != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(target.gridObbStagingWrap);
+        }
+        target.gridObbStagingWrap = device->createHandleForNativeBuffer(
+            nvrhi::ObjectTypes::VK_Buffer,
+            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(obbStaging))),
+            MakeCopySourceBufferDesc(uint64_t(sizeof(ShLightGridObb)) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
+                                     "RhiRtDirectPass q2 light grid obbs staging frame " + std::to_string(frameIndex)));
+        target.gridObbStagingHandle = target.gridObbStagingWrap != nullptr ? obbStaging : VK_NULL_HANDLE;
+    }
+    if (target.gridObbStagingWrap != nullptr)
+    {
+        pCommandList->copyBuffer(target.gridObbWrap, 0, target.gridObbStagingWrap, 0, obbCopySize);
+    }
 }
 
 bool RhiRtDirectPass::CreateGridBuildPipeline()
@@ -1543,6 +1604,7 @@ bool RhiRtDirectPass::CreateGridBuildPipeline()
     desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(3));
     desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(4));
     desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(5));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6));
 
     gridBuildLayout = device->createBindingLayout(desc);
 
@@ -1573,7 +1635,7 @@ bool RhiRtDirectPass::CreateGridBuildPipeline()
 bool RhiRtDirectPass::PrepareGridBuildSet(Target &target)
 {
     const LightManager::Buffers buffers = lightManager->GetBuffers();
-    const VkBuffer rawHandles[6] =
+    const VkBuffer rawHandles[7] =
     {
         buffers.gridHeader,
         buffers.gridSources,
@@ -1581,19 +1643,24 @@ bool RhiRtDirectPass::PrepareGridBuildSet(Target &target)
         buffers.gridIds,
         buffers.gridCounts,
         buffers.gridTail,
+        buffers.gridObbs,
     };
 
-    for (uint32_t i = 0; i < 6; i++)
+    for (uint32_t i = 0; i < 7; i++)
     {
         if (rawHandles[i] == VK_NULL_HANDLE)
         {
             return false;
         }
     }
+    if (target.gridObbWrap == nullptr)
+    {
+        return false;
+    }
 
     bool changed = false;
 
-    for (uint32_t i = 0; i < 6; i++)
+    for (uint32_t i = 0; i < 7; i++)
     {
         changed = changed || target.gridBuildHandles[i] != rawHandles[i];
     }
@@ -1618,6 +1685,7 @@ bool RhiRtDirectPass::PrepareGridBuildSet(Target &target)
         desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, target.lightWraps[9]));
         desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(4, target.lightWraps[12]));
         desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, target.lightWraps[13]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, target.gridObbWrap));
 
         target.gridBuildSet = device->createBindingSet(desc, gridBuildLayout);
 
@@ -1943,9 +2011,9 @@ bool RhiRtDirectPass::EnsureOctahedralAtlasCapacity(uint32_t localCount)
         return false;
     }
 
-    const uint32_t clampedLocal = std::min(localCount, LightVolume::kMaxLocalVolumes);
+    const uint32_t clampedLocal = std::min(localCount, LightVolume::kMaxActiveLocalSlots);
     const uint32_t requestedSlots = std::min<uint32_t>(
-        LightVolume::kMaxLocalVolumes,
+        LightVolume::kMaxActiveLocalSlots,
         std::max<uint32_t>(OCTA_LOCAL_CHUNK, ((clampedLocal + OCTA_LOCAL_CHUNK - 1u) / OCTA_LOCAL_CHUNK) * OCTA_LOCAL_CHUNK));
     if (requestedSlots <= lightVolumeOctaLocalSlots &&
         lightVolumeOctaColor != nullptr && lightVolumeOctaVis != nullptr)
@@ -2059,7 +2127,7 @@ bool RhiRtDirectPass::CreateIdTech8PassBuffers()
     wrcDispatchArgsBuf = rhi::createBuffer(device, indirectDesc, indirectDesc.debugName);
 
     nvrhi::BufferDesc localSrvDesc;
-    localSrvDesc.byteSize = uint64_t(LightVolume::kMaxLocalVolumes) * 16ull;
+    localSrvDesc.byteSize = uint64_t(QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL * 2 + 1) * 16ull;
     localSrvDesc.structStride = 16u;
     localSrvDesc.initialState = nvrhi::ResourceStates::ShaderResource;
     localSrvDesc.keepInitialState = true;
@@ -2194,7 +2262,7 @@ bool RhiRtDirectPass::CreateRayTracingPipelines()
 
 void RhiRtDirectPass::ClearLocalLightVolumeProbes(nvrhi::ICommandList *pCommandList)
 {
-    if (!lightVolumeLocalClearPending || lightVolumeProbes == nullptr)
+    if ((!lightVolumeLocalClearPending && lightVolumeDirtySlotMask == 0u) || lightVolumeProbes == nullptr)
     {
         return;
     }
@@ -2206,19 +2274,35 @@ void RhiRtDirectPass::ClearLocalLightVolumeProbes(nvrhi::ICommandList *pCommandL
 
     if (nativeCmdBuffer != VK_NULL_HANDLE && nativeProbes != VK_NULL_HANDLE)
     {
-        constexpr VkDeviceSize localOffset =
+        constexpr VkDeviceSize slotBytes =
+            VkDeviceSize(LightVolume::kProbesPerLocalVolume) * sizeof(LightVolumeProbe);
+        constexpr VkDeviceSize baseOffset =
             VkDeviceSize(LightVolume::kCascadeProbeCount) * sizeof(LightVolumeProbe);
-        constexpr VkDeviceSize localBytes =
-            VkDeviceSize(LightVolume::kMaxLocalVolumes) * LightVolume::kProbesPerLocalVolume *
-            sizeof(LightVolumeProbe);
 
         pCommandList->setBufferState(lightVolumeProbes, nvrhi::ResourceStates::CopyDest);
         pCommandList->commitBarriers();
-        vkCmdFillBuffer(nativeCmdBuffer, nativeProbes, localOffset, localBytes, 0u);
+
+        if (lightVolumeLocalClearPending)
+        {
+            vkCmdFillBuffer(nativeCmdBuffer, nativeProbes, baseOffset,
+                            VkDeviceSize(LightVolume::kMaxActiveLocalSlots) * slotBytes, 0u);
+        }
+        else
+        {
+            for (uint32_t slot = 0u; slot < LightVolume::kMaxActiveLocalSlots; slot++)
+            {
+                if ((lightVolumeDirtySlotMask & (1u << slot)) != 0u)
+                {
+                    vkCmdFillBuffer(nativeCmdBuffer, nativeProbes,
+                                    baseOffset + VkDeviceSize(slot) * slotBytes, slotBytes, 0u);
+                }
+            }
+        }
         pCommandList->setBufferState(lightVolumeProbes, nvrhi::ResourceStates::UnorderedAccess);
     }
 
     lightVolumeLocalClearPending = false;
+    lightVolumeDirtySlotMask = 0u;
 }
 
 void RhiRtDirectPass::ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pCommandList)
@@ -2226,6 +2310,7 @@ void RhiRtDirectPass::ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pComman
     if (lightVolumeClearPending)
     {
         lightVolumeLocalClearPending = false;
+        lightVolumeDirtySlotMask = 0u;
         lightVolumeOctaClearPending = true;
     }
 
@@ -2268,16 +2353,24 @@ void RhiRtDirectPass::ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pComman
     }
 
     ClearLocalLightVolumeProbes(pCommandList);
+
+    if (lightVolumeLocalUploadPending && lightVolumeLocalBuf != nullptr)
+    {
+        pCommandList->writeBuffer(lightVolumeLocalBuf, &lightVolumeGpuLocalUpload[0][0],
+                                 sizeof(lightVolumeGpuLocalUpload), 0u);
+        lightVolumeLocalUploadPending = false;
+    }
 }
 
-void RhiRtDirectPass::SetLocalLightVolumes(uint32_t count, const float *pParams400)
+void RhiRtDirectPass::SetLocalLightVolumes(uint32_t count, const QrLightVolumeLocal *pVolumes)
 {
     const uint32_t clamped = std::min(count, LightVolume::kMaxLocalVolumes);
-    std::fill_n(&lightVolumeLocalStaging[0][0], LightVolume::kMaxLocalVolumes * 4u, 0.0f);
-    if (clamped > 0u && pParams400 != nullptr)
+    std::fill_n(lightVolumeAuthoredStaging, LightVolume::kMaxLocalVolumes, QrLightVolumeLocal{});
+    if (clamped > 0u && pVolumes != nullptr)
     {
-        std::copy_n(pParams400, clamped * 4u, &lightVolumeLocalStaging[0][0]);
+        std::copy_n(pVolumes, clamped, lightVolumeAuthoredStaging);
     }
+    lightVolumeLocalCount = clamped;
     hasStagedLocalLightVolumes = true;
 }
 
@@ -2321,38 +2414,272 @@ void RhiRtDirectPass::GetLightVolumeAtlasParams(uint32_t outParams[4]) const
     outParams[3] = lightVolumeMaxAllocatedProbes;
 }
 
+namespace
+{
+
+uint32_t HashLocalBoxTagSalt(uint32_t slot, const float origin[3], const float halfExtents[3])
+{
+    auto mixWord = [](uint32_t h, uint32_t v) {
+        h ^= v + 0x9e3779b9u + (h << 6u) + (h >> 2u);
+        return h;
+    };
+    uint32_t h = 0x811c9dc5u ^ (slot + 1u);
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const auto qo = static_cast<uint32_t>(int32_t(std::lround(origin[axis] * 64.0f)));
+        const auto qh = static_cast<uint32_t>(int32_t(std::lround(halfExtents[axis] * 64.0f)));
+        h = mixWord(h, qo);
+        h = mixWord(h, qh);
+    }
+    return (h & 0xFFFFu) + 1u;
+}
+
+float ComputeSlotCameraDistSq(const float cameraPos[3], const float origin[3], const float halfExtents[3])
+{
+    float distSq = 0.0f;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float d = std::max(0.0f, std::fabs(cameraPos[axis] - origin[axis]) - halfExtents[axis]);
+        distSq += d * d;
+    }
+    return distSq;
+}
+
+bool SameBoxGeometry(const float aOrig[3], const float aHalf[3],
+                     const float bOrig[3], const float bHalf[3])
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        if (std::fabs(aOrig[axis] - bOrig[axis]) > 1.0e-4f ||
+            std::fabs(aHalf[axis] - bHalf[axis]) > 1.0e-4f)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+int32_t PickPriorityLocalSlot(const float cameraPos[3], uint32_t activeSpan,
+                              const int32_t *slotAuthored, const uint32_t *slotAge,
+                              const LightVolume &selector, uint32_t &ioRoundRobin)
+{
+    int32_t bestCold = -1;
+    float bestColdDistSq = 1e30f;
+    int32_t bestWarmup = -1;
+    float bestWarmupDistSq = 1e30f;
+    std::vector<uint32_t> nearSlots;
+    std::vector<uint32_t> occupiedSlots;
+    occupiedSlots.reserve(activeSpan);
+
+    for (uint32_t s = 0u; s < activeSpan; s++)
+    {
+        if (slotAuthored[s] < 0)
+        {
+            continue;
+        }
+        occupiedSlots.push_back(s);
+        const LightVolume::LocalVolume &lv = selector.GetLocalVolume(uint32_t(slotAuthored[s]));
+        const float distSq = ComputeSlotCameraDistSq(cameraPos, lv.origin, lv.halfExtents);
+        if (slotAge[s] == 0u && distSq < bestColdDistSq)
+        {
+            bestCold = int32_t(s);
+            bestColdDistSq = distSq;
+        }
+        if (slotAge[s] < 3u && distSq <= 144.0f && distSq < bestWarmupDistSq)
+        {
+            bestWarmup = int32_t(s);
+            bestWarmupDistSq = distSq;
+        }
+        if (distSq <= 16.0f)
+        {
+            nearSlots.push_back(s);
+        }
+    }
+
+    if (occupiedSlots.empty())
+    {
+        return -1;
+    }
+    if (bestCold >= 0)
+    {
+        return bestCold;
+    }
+    if (bestWarmup >= 0)
+    {
+        return bestWarmup;
+    }
+
+    const uint32_t tick = ioRoundRobin++;
+    if (!nearSlots.empty() && (tick & 1u) == 0u)
+    {
+        return int32_t(nearSlots[(tick >> 1u) % nearSlots.size()]);
+    }
+    return int32_t(occupiedSlots[tick % occupiedSlots.size()]);
+}
+
+} // namespace
+
 void RhiRtDirectPass::UpdateLocalLightVolumes(uint32_t localCount, const float *localVolumeParams)
 {
     const uint32_t clampedCount = std::min(localCount, LightVolume::kMaxLocalVolumes);
     if (!hasStagedLocalLightVolumes)
     {
-        std::fill_n(&lightVolumeLocalStaging[0][0], LightVolume::kMaxLocalVolumes * 4u, 0.0f);
+        std::fill_n(lightVolumeAuthoredStaging, LightVolume::kMaxLocalVolumes, QrLightVolumeLocal{});
         if (localVolumeParams != nullptr && clampedCount > 0u)
         {
             const uint32_t copyCount = std::min(clampedCount, 8u);
-            std::copy_n(localVolumeParams, copyCount * 4u, &lightVolumeLocalStaging[0][0]);
+            for (uint32_t i = 0u; i < copyCount; i++)
+            {
+                QrLightVolumeLocal &dst = lightVolumeAuthoredStaging[i];
+                dst.origin.data[0] = localVolumeParams[i * 4u + 0u];
+                dst.origin.data[1] = localVolumeParams[i * 4u + 1u];
+                dst.origin.data[2] = localVolumeParams[i * 4u + 2u];
+                dst.bounds = localVolumeParams[i * 4u + 3u];
+                const float half = std::max(dst.bounds, 0.0f) * 0.5f;
+                dst.halfExtents = { { half, half, half } };
+            }
+            lightVolumeLocalCount = copyCount;
+        }
+        else
+        {
+            lightVolumeLocalCount = 0u;
+        }
+    }
+}
+
+namespace
+{
+
+void PopulateSelectorFromStaging(const QrLightVolumeLocal *authored, uint32_t count,
+                                 LightVolume &outSelector)
+{
+    for (uint32_t i = 0u; i < count; i++)
+    {
+        const QrLightVolumeLocal &src = authored[i];
+        float half[3] = {
+            src.halfExtents.data[0],
+            src.halfExtents.data[1],
+            src.halfExtents.data[2],
+        };
+        if (!(half[0] > 0.0f && half[1] > 0.0f && half[2] > 0.0f))
+        {
+            const float cubeHalf = std::max(src.bounds, 0.0f) * 0.5f;
+            half[0] = half[1] = half[2] = cubeHalf;
+        }
+        outSelector.SetLocalVolumeBox(i, src.origin.data, half, true);
+    }
+}
+
+} // namespace
+
+void RhiRtDirectPass::StreamAndScheduleLightVolumes(const float cameraPosition[3])
+{
+    LightVolume selector(false);
+    PopulateSelectorFromStaging(lightVolumeAuthoredStaging, lightVolumeLocalCount, selector);
+
+    int32_t nextSlotAuthored[QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL] = {};
+    const uint32_t activeSpan = selector.SelectActiveLocalSlots(
+        cameraPosition, QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL, lightVolumeSlotAuthored, nextSlotAuthored);
+
+    for (uint32_t slot = 0u; slot < QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL; slot++)
+    {
+        const int32_t authored = nextSlotAuthored[slot];
+        LocalSlotBox &state = lightVolumeActiveSlots[slot];
+        if (authored < 0)
+        {
+            if (state.occupied)
+            {
+                lightVolumeDirtySlotMask |= (1u << slot);
+                state = {};
+            }
+            lightVolumeSlotAuthored[slot] = -1;
+            lightVolumeSlotAge[slot] = 0u;
+            continue;
+        }
+
+        const LightVolume::LocalVolume &lv = selector.GetLocalVolume(uint32_t(authored));
+        const bool sameSlot = state.occupied &&
+                              lightVolumeSlotAuthored[slot] == authored &&
+                              SameBoxGeometry(state.origin, state.halfExtents, lv.origin, lv.halfExtents);
+        if (!sameSlot)
+        {
+            std::copy_n(lv.origin, 3, state.origin);
+            std::copy_n(lv.halfExtents, 3, state.halfExtents);
+            state.tagSalt = HashLocalBoxTagSalt(slot, lv.origin, lv.halfExtents);
+            state.occupied = true;
+            lightVolumeSlotAge[slot] = 0u;
+            lightVolumeDirtySlotMask |= (1u << slot);
+        }
+        lightVolumeSlotAuthored[slot] = authored;
+    }
+
+    lightVolumeActiveSlotSpan = activeSpan;
+
+    int32_t scheduledSlot = -1;
+    if (lightVolumeEnabled && activeSpan > 0u)
+    {
+        scheduledSlot = PickPriorityLocalSlot(cameraPosition, activeSpan, lightVolumeSlotAuthored,
+                                              lightVolumeSlotAge, selector, lightVolumeLocalRoundRobin);
+        if (scheduledSlot >= 0)
+        {
+            uint32_t &age = lightVolumeSlotAge[uint32_t(scheduledSlot)];
+            age = std::min<uint32_t>(age + 1u, 255u);
         }
     }
 
-    const size_t totalFloats = LightVolume::kMaxLocalVolumes * 4u;
-    const bool localChanged = clampedCount != lightVolumeLocalCount ||
-        !std::equal(&lightVolumeLocalStaging[0][0],
-                    &lightVolumeLocalStaging[0][0] + totalFloats,
-                    &lightVolumeLocalPrev[0][0]);
+    static constexpr uint32_t kCutCascades[6] = { 0u, 1u, 2u, 0u, 1u, 3u };
+    const uint32_t scheduledCascade = (lightVolumeCameraCutAge < 6u)
+        ? kCutCascades[lightVolumeCameraCutAge]
+        : ((lightVolumeCascadeTick++) % LightVolume::kCascades);
 
-    if (!localChanged)
+    std::fill_n(&lightVolumeGpuLocalUpload[0][0], (QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL * 2 + 1) * 4, 0.0f);
+    lightVolumeGpuLocalUpload[0][0] = float(activeSpan);
+    lightVolumeGpuLocalUpload[0][1] = float(scheduledSlot + 1);
+    lightVolumeGpuLocalUpload[0][2] = float(scheduledCascade);
+    lightVolumeGpuLocalUpload[0][3] = float(lightVolumeCameraCutAge);
+
+    for (uint32_t slot = 0u; slot < activeSpan; slot++)
     {
-        return;
+        const LocalSlotBox &state = lightVolumeActiveSlots[slot];
+        if (!state.occupied)
+        {
+            continue;
+        }
+        float *row0 = lightVolumeGpuLocalUpload[1u + slot * 2u];
+        float *row1 = lightVolumeGpuLocalUpload[1u + slot * 2u + 1u];
+        row0[0] = state.origin[0];
+        row0[1] = state.origin[1];
+        row0[2] = state.origin[2];
+        row0[3] = float(lightVolumeSlotAge[slot]);
+        row1[0] = state.halfExtents[0];
+        row1[1] = state.halfExtents[1];
+        row1[2] = state.halfExtents[2];
+        row1[3] = float(state.tagSalt);
     }
 
-    lightVolumeLocalCount = clampedCount;
-    lightVolumeLocalClearPending = true;
     lightVolumeLocalUploadPending = true;
-    std::copy_n(&lightVolumeLocalStaging[0][0], totalFloats, &lightVolumeLocalPrev[0][0]);
 }
 
 void RhiRtDirectPass::UpdateLightVolumeOrigin(const float cameraPosition[3])
 {
+    if (cameraPosition != nullptr)
+    {
+        const float cdx = cameraPosition[0] - lightVolumePrevCamera[0];
+        const float cdy = cameraPosition[1] - lightVolumePrevCamera[1];
+        const float cdz = cameraPosition[2] - lightVolumePrevCamera[2];
+        const float jumpDistSq = cdx * cdx + cdy * cdy + cdz * cdz;
+        if (!lightVolumePrevCameraValid || jumpDistSq > 36.0f)
+        {
+            lightVolumeCameraCutAge = 0u;
+        }
+        else if (lightVolumeCameraCutAge < 1000u)
+        {
+            lightVolumeCameraCutAge++;
+        }
+        std::copy_n(cameraPosition, 3, lightVolumePrevCamera);
+        lightVolumePrevCameraValid = true;
+    }
+
     float snapped[3] = {};
     for (int axis = 0; axis < 3; axis++)
     {
@@ -2367,6 +2694,7 @@ void RhiRtDirectPass::UpdateLightVolumeOrigin(const float cameraPosition[3])
         if (!lightVolumeOriginInitialized || (dx * dx + dy * dy + dz * dz > 128.0f * 128.0f))
         {
             lightVolumeClearPending = true;
+            std::fill_n(lightVolumeSlotAge, std::size(lightVolumeSlotAge), 0u);
         }
         std::copy_n(snapped, 3, lightVolumeOrigin);
         lightVolumeOriginInitialized = true;
@@ -2386,24 +2714,24 @@ bool RhiRtDirectPass::ConfigureLightVolume(bool enabled, const float cameraPosit
     const uint32_t clampedRays = std::clamp(raysPerProbe, 16u, 64u);
     const bool effectiveSplit = split && IsVolumeSplitReady();
 
-    UpdateLocalLightVolumes(localCount, localVolumeParams);
-    EnsureOctahedralAtlasCapacity(localCount);
-
+    lightVolumeEnabled = enabled;
     lightVolumeSplitEnabled = effectiveSplit;
     lightVolumeRaysPerProbe = clampedRays;
+
+    if (enabled && cameraPosition != nullptr)
+    {
+        UpdateLightVolumeOrigin(cameraPosition);
+    }
+
+    UpdateLocalLightVolumes(localCount, localVolumeParams);
+    const float fallbackCam[3] = {};
+    StreamAndScheduleLightVolumes(cameraPosition != nullptr ? cameraPosition : fallbackCam);
+    EnsureOctahedralAtlasCapacity(lightVolumeActiveSlotSpan);
+
     const uint64_t desiredHits = enabled
         ? uint64_t(GetActiveLightVolumeProbeCount()) * clampedRays
         : 1ull;
     EnsureLightVolumeHitsCapacity(desiredHits);
-
-    if (!enabled)
-    {
-        lightVolumeEnabled = false;
-        return true;
-    }
-
-    UpdateLightVolumeOrigin(cameraPosition);
-    lightVolumeEnabled = true;
     return true;
 }
 
@@ -2436,11 +2764,17 @@ void RhiRtDirectPass::InvalidateWorldCaches()
     restirReservoirClearPending = true;
     lightVolumeClearPending = true;
     lightVolumeLocalClearPending = false;
+    lightVolumeDirtySlotMask = 0u;
     lightVolumeHitsClearPending = true;
     radianceCacheClearPending = true;
     radianceCacheActiveTagsClearPending = true;
     transparencyFroxelsClearPending = true;
     lightVolumeOriginInitialized = false;
+    lightVolumePrevCameraValid = false;
+    lightVolumeCameraCutAge = 0u;
+    std::fill_n(lightVolumeSlotAuthored, std::size(lightVolumeSlotAuthored), -1);
+    std::fill_n(lightVolumeSlotAge, std::size(lightVolumeSlotAge), 0u);
+    std::fill_n(lightVolumeActiveSlots, std::size(lightVolumeActiveSlots), LocalSlotBox{});
     if (lightManager != nullptr)
     {
         lightManager->ClearDirtyLightAabbs();
@@ -2450,7 +2784,7 @@ void RhiRtDirectPass::InvalidateWorldCaches()
 uint32_t RhiRtDirectPass::GetActiveLightVolumeProbeCount() const
 {
     return LightVolume::kProbesPerCascade +
-           (lightVolumeLocalCount > 0u ? LightVolume::kProbesPerLocalVolume : 0u);
+           (lightVolumeActiveSlotSpan > 0u ? LightVolume::kProbesPerLocalVolume : 0u);
 }
 
 bool RhiRtDirectPass::CanDispatchLightVolume(nvrhi::ICommandList *pCommandList,
@@ -2559,8 +2893,8 @@ void RhiRtDirectPass::DispatchLightVolume(nvrhi::ICommandList *pCommandList,
     if (lightVolumeLocalUploadPending && lightVolumeLocalBuf != nullptr)
     {
         pCommandList->writeBuffer(
-            lightVolumeLocalBuf, &lightVolumeLocalPrev[0][0],
-            sizeof(lightVolumeLocalPrev), 0u);
+            lightVolumeLocalBuf, &lightVolumeGpuLocalUpload[0][0],
+            sizeof(lightVolumeGpuLocalUpload), 0u);
         lightVolumeLocalUploadPending = false;
     }
 

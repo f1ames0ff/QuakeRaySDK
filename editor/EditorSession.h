@@ -200,6 +200,30 @@ int32_t PickEffectVolume(const std::vector<EditorLevelEffect> &effects, const fl
 QrDistortionPrimitive MakeDistortionPrimitiveFromEffect(const EditorLevelEffect &effect,
                                                       uint32_t seedIndex);
 
+// Authorable 10x10x10 non-uniform AABB local irradiance volumes saved per level under
+// `<level>: local_volumes:` in `qray.lights.yaml` (map-space Quake units).
+struct EditorLocalLightVolume
+{
+    std::string name;
+    float origin[3] = {};
+    float halfExtents[3] = { 160.0f, 160.0f, 120.0f };
+    bool enabled = true;
+
+    bool operator==(const EditorLocalLightVolume &) const = default;
+};
+
+std::vector<EditorLocalLightVolume> GenerateEditorLocalLightVolumes(const EditorScene &scene);
+int32_t PickLocalLightVolume(const std::vector<EditorLocalLightVolume> &volumes,
+                             const float rayOrigin[3], const float rayDir[3], float &outDistance);
+void ReadEditorLocalLightVolumesYaml(std::string_view yamlText, const std::string &levelKey,
+                                     std::vector<EditorLocalLightVolume> &outVolumes,
+                                     bool &outHasBlock);
+std::string RenderEditorLocalLightVolumesYaml(const std::vector<EditorLocalLightVolume> &volumes,
+                                              bool includeEmpty = false);
+void MergeEditorLocalLightVolumesYaml(std::string &ioYamlText, const std::string &levelKey,
+                                      const std::vector<EditorLocalLightVolume> &volumes,
+                                      bool writeBlock);
+
 bool IsSavedStandardLightEntry(const EditorLevelLight &entry);
 bool HasSavedStandardLightsBlock(const std::vector<EditorLevelLight> &entries);
 
