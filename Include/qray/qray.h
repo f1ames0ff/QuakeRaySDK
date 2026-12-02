@@ -792,6 +792,7 @@ typedef enum QrGpuParticleRenderMode QR_ENUM_UINT32
     QR_GPU_PARTICLE_RENDER_RETRO_SQUARE = 2,
     QR_GPU_PARTICLE_RENDER_DEBRIS_3D = 3,
     QR_GPU_PARTICLE_RENDER_LIQUID = 4,
+    QR_GPU_PARTICLE_RENDER_NAIL_3D = 5,
 } QrGpuParticleRenderMode;
 
 typedef enum QrGpuParticleFlagBits
@@ -801,6 +802,9 @@ typedef enum QrGpuParticleFlagBits
     QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT = 1u << 2,
     QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT = 1u << 3,
     QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT = 1u << 4,
+    /* Bits 5..7 are reserved for internal GPU simulation resting state. */
+    QR_GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR_BIT = 1u << 8,
+    QR_GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE_BIT = 1u << 9,
 } QrGpuParticleFlagBits;
 typedef QrFlags QrGpuParticleFlags;
 
@@ -921,6 +925,12 @@ typedef struct QrDecalUploadInfo
 {
     QrTransform     transform;
     QrMaterial      material;
+    /* 0.0f means default full opacity (1.0f) for zero-initialized structs;
+       positive values scale decal alpha in (0, 1]. */
+    float           opacity;
+    /* Optional molten/incandescent emission heat in [0, 1]; 0.0f disables
+       emission writes. */
+    float           emissiveHeat;
 } QrDecalUploadInfo;
 
 QRAPI QrResult QRCONV qrUploadDecal(
