@@ -57,10 +57,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const int2 cbPix = getCheckerboardPix(regPix);
     const float depthCurr = g_ssdoViewDepth.Load(int3(cbPix, 0)).r;
     const float3 surfNorm = decodeNormal(g_ssdoNormal.Load(int3(cbPix, 0)).r);
-    const bool isSky = (g_ssdoIsSky.Load(int3(cbPix, 0)).r != 0u) ||
-                       !(abs(depthCurr) <= globalUniform.rayLength);
+    const bool skipSsdo = (g_ssdoIsSky.Load(int3(cbPix, 0)).r != 0u) ||
+                          !(depthCurr > 0.0 && depthCurr <= globalUniform.rayLength);
 
-    if (globalUniform.ssdoParams.x <= 0.5 || isSky)
+    if (globalUniform.ssdoParams.x <= 0.5 || skipSsdo)
     {
         g_outSsdoHistory[regPix] = float4(surfNorm, 1.0);
         g_outSsdoMeta[regPix] = float2(1.0, 0.0);
@@ -68,13 +68,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const float4 centerRaw = g_ssdoRaw.Load(int3(regPix, 0));
+    const float4 centerMotion = g_ssdoMotion.Load(int3(cbPix, 0));
+    const float centerPomDist = max(centerMotion.w, 0.0);
     float3 sumBent = centerRaw.xyz;
     float sumVis = centerRaw.w;
     float sumW = 1.0;
     float visMin = centerRaw.w;
     float visMax = centerRaw.w;
 
-    const float depthTol = max(abs(depthCurr) * 0.08, 0.03);
+    const float depthTol = max(depthCurr * 0.012, 0.006);
 
     [unroll]
     for (int dy = -1; dy <= 1; dy++)
@@ -93,7 +95,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             }
             const int2 nCb = getCheckerboardPix(nReg);
             const float nDepth = g_ssdoViewDepth.Load(int3(nCb, 0)).r;
-            if (!(abs(nDepth) <= globalUniform.rayLength) || (depthCurr * nDepth) <= 0.0)
+            if (!(nDepth > 0.0 && nDepth <= globalUniform.rayLength))
             {
                 continue;
             }
@@ -103,7 +105,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             {
                 continue;
             }
-            const float w = pow(nDot, 16.0) * exp(-square((nDepth - depthCurr) / depthTol));
+            const float nPomDist = max(g_ssdoMotion.Load(int3(nCb, 0)).w, 0.0);
+            const float w = pow(nDot, 16.0) *
+                            exp(-square((nDepth - depthCurr) / depthTol)) *
+                            exp(-square((nPomDist - centerPomDist) / 0.008));
             if (w <= 1e-4)
             {
                 continue;
@@ -130,8 +135,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const float3 surfPos = surfPosEnc.xyz;
         const bool isDynamic = (asuint(surfPosEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
         const float3 surfGeoNorm = decodeNormal(g_ssdoNormalGeometry.Load(int3(cbPix, 0)).r);
-        const float4 motion = g_ssdoMotion.Load(int3(cbPix, 0));
-        const float motionZ = (depthCurr < 0.0) ? -motion.z : motion.z;
+        const float4 motion = centerMotion;
+        const float motionZ = motion.z;
 
         const float2 jitterDelta = float2(
             globalUniform.jitterX - globalUniform.jitterPrevX,
@@ -161,16 +166,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             }
             const int2 pCb = getCheckerboardPix(p);
             const float dPrev = g_ssdoViewDepthPrev.Load(int3(pCb, 0)).r;
-            if (!(abs(dPrev) <= globalUniform.rayLength) || (depthCurr * dPrev) <= 0.0)
+            if (!(dPrev > 0.0 && dPrev <= globalUniform.rayLength))
             {
                 continue;
             }
             const float3 posP = g_ssdoSurfacePositionPrev.Load(int3(pCb, 0)).xyz;
             const float3 gNormP = decodeNormal(g_ssdoNormalGeometryPrev.Load(int3(pCb, 0)).r);
-            const float pDist = abs(dot(surfPos - posP, surfGeoNorm)) / max(abs(depthCurr), 0.25);
-            const float distD = abs(depthCurr - dPrev + motionZ) / max(abs(depthCurr), 1e-4);
+            const float pDist = abs(dot(surfPos - posP, surfGeoNorm)) / max(depthCurr, 0.25);
+            const float distD = abs(depthCurr - dPrev + motionZ) / max(depthCurr, 1e-4);
 
-            if (pDist < (isDynamic ? 0.06 : 0.035) && distD < 0.12 &&
+            if (pDist < (isDynamic ? 0.06 : 0.035) && distD < 0.06 &&
                 dot(surfGeoNorm, gNormP) > (isDynamic ? 0.55 : 0.80))
             {
                 const float w = bWeights[i];

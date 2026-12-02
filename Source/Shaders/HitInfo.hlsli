@@ -502,7 +502,8 @@ ShHitInfo getHitInfoPrimaryRay(
     out float2 motion, out float motionDepthLinear,
     out float3 gradDepth, out float depthNDC, out float depthLinear,
     out float screenEmission,
-    out uint emissionBlendCode)
+    out uint emissionBlendCode,
+    out float outPomRayDist)
 
 #elif defined(HITINFO_INL_RFL)
 
@@ -608,6 +609,7 @@ ShHitInfo getHitInfoBounce(
         pomToCam, pomRayDist, pomEffScale, pomHitHeight);
 
     const float3 pomDepthShift = pomToCam * pomRayDist;
+    outPomRayDist = pomRayDist;
     const float3 pomPosCur = h.hitPosition - pomDepthShift;
     const float3 pomPosPrev = mul(tr.prevPositions, baryCoords) - pomDepthShift;
 

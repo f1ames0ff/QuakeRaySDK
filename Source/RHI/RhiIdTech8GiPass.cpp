@@ -257,7 +257,7 @@ bool RhiIdTech8GiPass::CreateLayouts()
     finalGatherLayout = CreateFinalGatherLayout(device);
     denoiseLayout = CreateSrvUavLayout(7u, 16u, 4u);
     upscaleLayout = CreateSrvUavLayout(17u, 20u, 2u);
-    ssdoTraceLayout = CreateSrvUavLayout(8u, 16u, 1u);
+    ssdoTraceLayout = CreateSrvUavLayout(7u, 16u, 1u);
     ssdoDenoiseLayout = CreateSrvUavLayout(12u, 16u, 2u);
     composeBindingLayout = CreateSrvUavLayout(3u, 0u, 0u);
 
@@ -727,6 +727,15 @@ void RhiIdTech8GiPass::EnsureComposeReady(nvrhi::ICommandList *pCommandList,
         return;
     }
 
+    if (!finalGatherEnabled)
+    {
+        prevFinalGatherEnabled = false;
+    }
+    if (!ssdoEnabled)
+    {
+        prevSsdoEnabled = false;
+    }
+
     if (pCommandList != nullptr && fallbackClearPending)
     {
         pCommandList->clearTextureFloat(fallbackBlackTex, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
@@ -955,6 +964,19 @@ bool RhiIdTech8GiPass::EnsureFramebufferWraps(FrameTarget &target, uint32_t fram
     return true;
 }
 
+bool RhiIdTech8GiPass::PrepareUniformSet(FrameTarget &target, nvrhi::IBuffer *pUniformBuffer)
+{
+    if (target.uniformSet == nullptr || target.uniformBuffer != pUniformBuffer)
+    {
+        RetireBindingSet(target.uniformSet);
+        nvrhi::BindingSetDesc desc;
+        desc.addItem(nvrhi::BindingSetItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM, pUniformBuffer));
+        target.uniformSet = device->createBindingSet(desc, primaryPass->GetUniformLayout());
+        target.uniformBuffer = pUniformBuffer;
+    }
+    return target.uniformSet != nullptr;
+}
+
 bool RhiIdTech8GiPass::PrepareSharedSets(FrameTarget &target, const RenderInputs &inputs)
 {
     if (target.tlasSet == nullptr || target.topLevel != inputs.topLevel)
@@ -966,13 +988,9 @@ bool RhiIdTech8GiPass::PrepareSharedSets(FrameTarget &target, const RenderInputs
         target.topLevel = inputs.topLevel;
     }
 
-    if (target.uniformSet == nullptr || target.uniformBuffer != inputs.uniformBuffer)
+    if (!PrepareUniformSet(target, inputs.uniformBuffer))
     {
-        RetireBindingSet(target.uniformSet);
-        nvrhi::BindingSetDesc desc;
-        desc.addItem(nvrhi::BindingSetItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM, inputs.uniformBuffer));
-        target.uniformSet = device->createBindingSet(desc, primaryPass->GetUniformLayout());
-        target.uniformBuffer = inputs.uniformBuffer;
+        return false;
     }
 
     nvrhi::IBuffer *buffers[VERTEX_DATA_BUFFER_COUNT] = {};
@@ -1326,13 +1344,12 @@ bool RhiIdTech8GiPass::EnsureSsdoSets(uint32_t frameIndex, const FrameTarget &ta
     {
         nvrhi::BindingSetDesc desc;
         desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, target.fbTextures[0]));  // Normal
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, target.fbTextures[1]));  // NormalGeometry
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, target.fbTextures[3]));  // SurfacePosition
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, target.fbTextures[4]));  // ViewDirection
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4, target.fbTextures[5]));  // Throughput
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5, target.fbTextures[9]));  // ViewDepth
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, target.fbTextures[13])); // IsSky
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(7, target.fbTextures[14])); // ScreenEmisRT
+        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, target.fbTextures[3]));  // SurfacePosition
+        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, target.fbTextures[5]));  // Throughput
+        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, target.fbTextures[9]));  // ViewDepth
+        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4, target.fbTextures[8]));  // Motion
+        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5, target.fbTextures[13])); // IsSky
+        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6, target.fbTextures[14])); // ScreenEmisRT
         desc.addItem(nvrhi::BindingSetItem::Texture_UAV(16, ssdoRaw));
         ssdoTraceSet[frameIndex] = device->createBindingSet(desc, ssdoTraceLayout);
     }
@@ -1437,13 +1454,30 @@ void RhiIdTech8GiPass::RefreshComposeSets(uint32_t frameIndex, bool finalGatherE
     cache.ssdo = pSsdo;
 }
 
-bool RhiIdTech8GiPass::ValidateRenderInputs(uint32_t frameIndex, const RenderInputs &inputs)
+bool RhiIdTech8GiPass::ValidateSsdoInputs(uint32_t frameIndex, const RenderInputs &inputs)
 {
-    if (!inputs.finalGatherEnabled && !inputs.ssdoEnabled)
+    if (!inputs.ssdoEnabled)
+    {
+        prevSsdoEnabled = false;
+        RefreshComposeSets(frameIndex, prevFinalGatherEnabled, false);
+        return false;
+    }
+
+    if (inputs.width == 0 || inputs.height == 0 ||
+        inputs.framebuffers == nullptr || !ValidateUniformWrap(inputs.uniformBuffer))
+    {
+        RefreshComposeSets(frameIndex, prevFinalGatherEnabled, false);
+        return false;
+    }
+    return true;
+}
+
+bool RhiIdTech8GiPass::ValidateFinalGatherInputs(uint32_t frameIndex, const RenderInputs &inputs)
+{
+    if (!inputs.finalGatherEnabled)
     {
         prevFinalGatherEnabled = false;
-        prevSsdoEnabled = false;
-        RefreshComposeSets(frameIndex, false, false);
+        RefreshComposeSets(frameIndex, false, prevSsdoEnabled);
         return false;
     }
 
@@ -1451,19 +1485,23 @@ bool RhiIdTech8GiPass::ValidateRenderInputs(uint32_t frameIndex, const RenderInp
         inputs.framebuffers == nullptr || !ValidateUniformWrap(inputs.uniformBuffer) ||
         !ValidateVertexBuffers(inputs.vertexData))
     {
-        RefreshComposeSets(frameIndex, false, false);
+        RefreshComposeSets(frameIndex, false, prevSsdoEnabled);
         return false;
     }
     return true;
 }
 
-void RhiIdTech8GiPass::UpdateEnableTransitions(bool finalGatherEnabled, bool ssdoEnabled)
+void RhiIdTech8GiPass::UpdateFgEnableTransition(bool finalGatherEnabled)
 {
     if (finalGatherEnabled && !prevFinalGatherEnabled)
     {
         fgHistoryResetPending = true;
         fgTexturesClearPending = fgTexturesClearPending || hasFgTargets;
     }
+}
+
+void RhiIdTech8GiPass::UpdateSsdoEnableTransition(bool ssdoEnabled)
+{
     if (ssdoEnabled && !prevSsdoEnabled)
     {
         ssdoHistoryResetPending = true;
@@ -1471,18 +1509,63 @@ void RhiIdTech8GiPass::UpdateEnableTransitions(bool finalGatherEnabled, bool ssd
     }
 }
 
-void RhiIdTech8GiPass::Render(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs)
+void RhiIdTech8GiPass::DispatchSsdo(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs)
 {
     if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
-        !ValidateRenderInputs(frameIndex, inputs))
+        !ValidateSsdoInputs(frameIndex, inputs))
     {
         return;
     }
 
-    UpdateEnableTransitions(inputs.finalGatherEnabled, inputs.ssdoEnabled);
+    UpdateSsdoEnableTransition(inputs.ssdoEnabled);
 
     const uint32_t fgStep = (inputs.finalGatherQuality != 0u) ? 4u : 2u;
-    if (!EnsureRenderTargets(inputs.width, inputs.height, fgStep, inputs.finalGatherEnabled, inputs.ssdoEnabled))
+    if (!EnsureRenderTargets(inputs.width, inputs.height, fgStep, false, true))
+    {
+        return;
+    }
+
+    ClearPendingTextures(pCommandList);
+
+    FrameTarget &target = targets[frameIndex];
+    if (!EnsureFramebufferWraps(target, frameIndex, inputs) ||
+        !PrepareUniformSet(target, inputs.uniformBuffer))
+    {
+        return;
+    }
+
+    for (uint32_t i = 0; i < FB_INPUT_COUNT; i++)
+    {
+        pCommandList->beginTrackingTextureState(
+            target.fbTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
+
+    DispatchSsdoPasses(pCommandList, frameIndex, target, inputs.width, inputs.height);
+
+    prevSsdoEnabled = true;
+    RefreshComposeSets(frameIndex, prevFinalGatherEnabled, true);
+
+    for (uint32_t i = 0; i < FB_INPUT_COUNT; i++)
+    {
+        pCommandList->setTextureState(
+            target.fbTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    }
+}
+
+void RhiIdTech8GiPass::DispatchFinalGatherAndUpscale(nvrhi::ICommandList *pCommandList,
+                                                     uint32_t frameIndex,
+                                                     const RenderInputs &inputs)
+{
+    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
+        !ValidateFinalGatherInputs(frameIndex, inputs))
+    {
+        return;
+    }
+
+    UpdateFgEnableTransition(inputs.finalGatherEnabled);
+
+    const uint32_t fgStep = (inputs.finalGatherQuality != 0u) ? 4u : 2u;
+    if (!EnsureRenderTargets(inputs.width, inputs.height, fgStep, true, false))
     {
         return;
     }
@@ -1502,43 +1585,40 @@ void RhiIdTech8GiPass::Render(nvrhi::ICommandList *pCommandList, uint32_t frameI
     }
     textureTable->TrackPendingTextures(pCommandList);
 
-    if (inputs.ssdoEnabled)
-    {
-        DispatchSsdoPasses(pCommandList, frameIndex, target, inputs.width, inputs.height);
-    }
+    const uint32_t curSlot = giTemporalSeq & 1u;
+    const bool resetHistory = fgHistoryResetPending;
+    nvrhi::ITexture *const pScreenPrev = (screenCaptureCount > 0)
+        ? screenRadianceHistory[(screenCaptureCount - 1u) & 1u].Get()
+        : fallbackBlackTex.Get();
 
-    if (inputs.finalGatherEnabled)
-    {
-        const uint32_t curSlot = giTemporalSeq & 1u;
-        const bool resetHistory = fgHistoryResetPending;
-        nvrhi::ITexture *const pScreenPrev = (screenCaptureCount > 0)
-            ? screenRadianceHistory[(screenCaptureCount - 1u) & 1u].Get()
-            : fallbackBlackTex.Get();
+    DispatchFinalGather(pCommandList, frameIndex, target, inputs.width, inputs.height, fgStep);
+    DispatchGiDenoiseAndUpscale(pCommandList, frameIndex, target, fgStep, curSlot, inputs.ssdoEnabled, resetHistory);
 
-        DispatchFinalGather(pCommandList, frameIndex, target, inputs.width, inputs.height, fgStep);
-        DispatchGiDenoiseAndUpscale(pCommandList, frameIndex, target, fgStep, curSlot, inputs.ssdoEnabled, resetHistory);
+    SpecularDispatchParams specParams;
+    specParams.fgStep = fgStep;
+    specParams.curSlot = curSlot;
+    specParams.resetHistory = resetHistory;
+    specParams.pScreenPrev = pScreenPrev;
+    specParams.screenPrevValid = screenCaptureCount > 0;
+    DispatchHiZAndSpecular(pCommandList, frameIndex, target, specParams);
 
-        SpecularDispatchParams specParams;
-        specParams.fgStep = fgStep;
-        specParams.curSlot = curSlot;
-        specParams.resetHistory = resetHistory;
-        specParams.pScreenPrev = pScreenPrev;
-        specParams.screenPrevValid = screenCaptureCount > 0;
-        DispatchHiZAndSpecular(pCommandList, frameIndex, target, specParams);
+    fgHistoryResetPending = false;
+    giTemporalSeq++;
 
-        fgHistoryResetPending = false;
-        giTemporalSeq++;
-    }
-
-    prevFinalGatherEnabled = inputs.finalGatherEnabled;
-    prevSsdoEnabled = inputs.ssdoEnabled;
-    RefreshComposeSets(frameIndex, inputs.finalGatherEnabled, inputs.ssdoEnabled);
+    prevFinalGatherEnabled = true;
+    RefreshComposeSets(frameIndex, true, prevSsdoEnabled);
 
     for (uint32_t i = 0; i < FB_INPUT_COUNT; i++)
     {
         pCommandList->setTextureState(
             target.fbTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
     }
+}
+
+void RhiIdTech8GiPass::Render(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs)
+{
+    DispatchSsdo(pCommandList, frameIndex, inputs);
+    DispatchFinalGatherAndUpscale(pCommandList, frameIndex, inputs);
 }
 
 void RhiIdTech8GiPass::CaptureScreenRadiance(nvrhi::ICommandList *pCommandList,
