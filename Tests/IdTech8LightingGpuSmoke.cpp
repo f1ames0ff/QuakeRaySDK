@@ -2026,6 +2026,140 @@ bool RunScenario12W32IndirectSpecular(SmokeHarness &h)
            CheckFlashAndSilhouetteReset(h, illum);
 }
 
+bool UploadFirstPersonBevelStrip(QrInstance instance, QrMaterial mat, uint64_t uniqueID)
+{
+    // Two slightly angled dark brushed semi-metal facets mimicking a curved weapon barrel bevel.
+    QrVertex verts[6] = {};
+    const float coords[6][3] = {
+        { -0.22f, 0.72f, 1.11f },
+        {  0.00f, 0.72f, 1.14f },
+        {  0.22f, 0.72f, 1.11f },
+        { -0.22f, 1.35f, 1.07f },
+        {  0.00f, 1.35f, 1.10f },
+        {  0.22f, 1.35f, 1.07f },
+    };
+    const float normals[6][3] = {
+        { -0.22f, 0.06f, 0.973f },
+        {  0.00f, 0.06f, 0.998f },
+        {  0.22f, 0.06f, 0.973f },
+        { -0.22f, 0.06f, 0.973f },
+        {  0.00f, 0.06f, 0.998f },
+        {  0.22f, 0.06f, 0.973f },
+    };
+    const float uvs[6][2] = {
+        { 0.0f, 0.0f }, { 0.5f, 0.0f }, { 1.0f, 0.0f },
+        { 0.0f, 1.0f }, { 0.5f, 1.0f }, { 1.0f, 1.0f },
+    };
+    for (int i = 0; i < 6; i++)
+    {
+        std::copy_n(coords[i], 3, verts[i].position);
+        std::copy_n(normals[i], 3, verts[i].normal);
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[12] = { 0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = uniqueID;
+    geom.flags = 0u;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_FIRST_PERSON;
+    geom.vertexCount = 6;
+    geom.pVertices = verts;
+    geom.indexCount = 12;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { 0.06f, 0.06f, 0.06f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = mat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.defaultRoughness = 0.16f;
+    geom.defaultMetallicity = 0.50f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload first-person bevel strip");
+}
+
+bool UploadLampTargetStrip(QrInstance instance, QrMaterial mat, uint64_t uniqueID)
+{
+    QrVertex verts[4] = {};
+    const float coords[4][3] = {
+        { -0.22f, 5.4f, 1.9f },
+        {  0.22f, 5.4f, 1.9f },
+        {  0.22f, 5.4f, 2.9f },
+        { -0.22f, 5.4f, 2.9f },
+    };
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(coords[i], 3, verts[i].position);
+        verts[i].normal[1] = -1.0f;
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = uniqueID;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { 1.0f, 0.85f, 0.35f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = mat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.defaultRoughness = 0.80f;
+    geom.defaultMetallicity = 0.0f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload lamp target strip");
+}
+
+bool RunScenario12cViewmodelGrazingSpecularNoSalt(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    auto uploadBevelScene = [&](uint32_t) -> bool {
+        const float spotPos[3] = { 0.0f, 3.8f, 2.4f };
+        const float spotDir[3] = { 0.0f, 1.0f, 0.0f };
+        const float lampCol[3] = { 140.0f, 110.0f, 35.0f };
+        return UploadFirstPersonBevelStrip(h.Instance(), h.WhiteMat(), 0x4000000000009750ull) &&
+               UploadLampTargetStrip(h.Instance(), h.WhiteMat(), 0x4000000000009751ull) &&
+               UploadDirectionalSpot(h.Instance(), 9752ull, spotPos, spotDir, lampCol);
+    };
+
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.finalGatherEnabled = 1u;
+    illum.finalGatherQuality = 0u;
+    illum.ssdoEnabled = 1u;
+    illum.ssdoStrength = 1.0f;
+    illum.ssdoRadius = 0.45f;
+
+    Rgba16fImage img;
+    if (!h.RunFramesAndCapture(24u, eye, &illum, kWidth, kHeight, false, uploadBevelScene, img))
+    {
+        return false;
+    }
+
+    const RoiStats bevelRoi = AnalyzeRoi(img, 285u, 240u, 355u, 265u);
+    std::printf("Scenario 12c (FirstPerson Grazing Specular No-Salt): mean=%.4f max=%.4f salt=%.2f vuidErrs=%u\n",
+                bevelRoi.meanLum, bevelRoi.maxLum, bevelRoi.maxImpulseRatio, h.ValidationErrors());
+
+    return Require(bevelRoi.nonFiniteCount == 0u && bevelRoi.pixelCount > 0u,
+                   "Scenario 12c bevel strip ROI rendered cleanly with finite pixels") &&
+           Require(bevelRoi.maxImpulseRatio < 1.35,
+                   "Scenario 12c grazing first-person semi-metal bevel has zero specular salt spikes") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 12c zero Vulkan/NVRHI validation errors");
+}
+
 bool UploadDynamicPomPanel(QrInstance instance, QrMaterial pomMat, uint64_t uniqueID)
 {
     QrVertex verts[4] = {};
@@ -2164,6 +2298,7 @@ int main(int argc, char **argv)
                     RunScenario10Wave2FullAsyncCompute(harness) &&
                     RunScenario11W31RgbShAndWrcWarmup(harness) &&
                     RunScenario12W32IndirectSpecular(harness) &&
+                    RunScenario12cViewmodelGrazingSpecularNoSalt(harness) &&
                     RunScenario13W33PomSsdoAndContactShadows(harness) &&
                     Require(harness.ValidationErrors() == 0u, "zero Vulkan/NVRHI validation errors overall");
 
