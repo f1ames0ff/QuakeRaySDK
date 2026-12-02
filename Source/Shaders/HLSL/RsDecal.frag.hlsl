@@ -39,9 +39,10 @@ void main(
 
     const float4 surfSample = framebufSurfacePosition_Sampled.Load(int3(pix, 0));
     const uint instCustomIdx = asuint(surfSample.w);
-    if ((instCustomIdx &
-         (INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC | INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON |
-          INSTANCE_CUSTOM_INDEX_FLAG_SKY)) != 0u)
+    const bool blockedDynamic = (instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) != 0u &&
+                                (instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_DECALS) == 0u;
+    if (blockedDynamic ||
+        (instCustomIdx & (INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON | INSTANCE_CUSTOM_INDEX_FLAG_SKY)) != 0u)
     {
         discard;
     }
