@@ -874,9 +874,11 @@ ShHitInfo getHitInfoBounce(
         h.normal = h.normalGeom;
     }
 
-    h.instCustomIndex = instCustomIndex;
+    const uint decalCustomFlag =
+        ((tr.portalIndex & uint(PORTAL_FLAG_RECEIVE_DECALS)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DECALS) : 0u;
+    h.instCustomIndex = uint(instCustomIndex) | decalCustomFlag;
     h.geometryInstanceFlags = tr.geometryInstanceFlags;
-    h.portalIndex = tr.portalIndex;
+    h.portalIndex = tr.portalIndex & uint(PORTAL_INDEX_MASK);
 
     h.cluster = tr.cluster;
 
