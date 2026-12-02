@@ -31,6 +31,8 @@
 [[vk::binding(4, 0)]] Texture2D<uint>   pongHfTex;
 [[vk::binding(5, 0)]] Texture2D<float4> depthWorldTex;
 [[vk::binding(6, 0)]] Texture2D<float4> preFinalTex;
+[[vk::binding(7, 0)]] Texture2D<uint4>  giDiffuseTex;
+[[vk::binding(8, 0)]] Texture2D<float4> ssdoTex;
 
 static const float kFluidThreshold = 0.26;
 static const float kFluidEdgeSoft  = 0.08;
@@ -62,7 +64,7 @@ float sampleNeighborHeight(int2 pix, int2 maxPix, float refDepth)
     return evalLiquidHeight(d);
 }
 
-float evalWetGgx(float3 N, float3 V, float3 L, float roughness)
+float evalWetGgx(float3 N, float3 V, float3 L, float roughness, float lightAngRadius)
 {
     const float NdotL = saturate(dot(N, L));
     const float NdotV = max(dot(N, V), 1e-3);
@@ -73,18 +75,22 @@ float evalWetGgx(float3 N, float3 V, float3 L, float roughness)
 
     const float3 H = safeNormalize(V + L);
     const float NdotH = saturate(dot(N, H));
-    const float a = max(roughness * roughness, 0.0005);
+    const float3 NxH = cross(N, H);
+    const float sin2H = dot(NxH, NxH);
+    const float aSurf = max(roughness * roughness, 0.0001);
+    const float a = clamp(aSurf + max(lightAngRadius, 0.0), 0.0001, 0.25);
     const float a2 = a * a;
 
-    const float denom = NdotH * NdotH * (a2 - 1.0) + 1.0;
-    const float ndf = a2 / (M_PI * max(denom * denom, 1e-6));
+    const float denom = max(NdotH * NdotH * a2 + sin2H, 1e-10);
+    const float ndfSqrt = a / denom;
+    const float ndf = (ndfSqrt * ndfSqrt) * (1.0 / M_PI);
 
     const float k = (roughness + 1.0) * (roughness + 1.0) * 0.125;
     const float gV = NdotV / (NdotV * (1.0 - k) + k);
     const float gL = NdotL / (NdotL * (1.0 - k) + k);
 
     const float brdf = (ndf * gV * gL) / max(4.0 * NdotV * NdotL, 1e-3);
-    return min(brdf * NdotL, 120.0);
+    return min(brdf * NdotL, 350.0);
 }
 
 bool projectWorldToScreen(float3 worldPos, int2 renderMax, out float2 outUv, out int2 outPix)
@@ -149,11 +155,13 @@ float3 fluidLightCenter(const ShLightEncoded e, out float outRadius)
 }
 
 bool findStrongestGridLight(const float3 worldPos, const float3 N,
-                            out float3 outDir, out float3 outColor, out float outScore)
+                            out float3 outDir, out float3 outColor, out float outScore,
+                            out float outAngRadius)
 {
     outDir = float3(0.0, 0.0, 1.0);
     outColor = (float3)0.0;
     outScore = 0.0;
+    outAngRadius = 0.0;
 
     const int gridCell = q2GetLightGridCell(worldPos);
     const uint gridCount = q2GetLightGridCount(gridCell);
@@ -189,6 +197,7 @@ bool findStrongestGridLight(const float3 worldPos, const float3 N,
         {
             outScore = score;
             outDir = diff * rsqrt(dist2);
+            outAngRadius = clamp(r / max(4.0 * sqrt(dist2), 0.20), 0.002, 0.014);
             const float nDotL = saturate(dot(N, outDir)) * 0.8 + 0.2;
             outColor = max(e.color, (float3)0.0) * (r * r / (dist2 + r * r + 0.04)) * nDotL;
         }
@@ -217,10 +226,10 @@ float3 evalFluidBaseReflection(const float3 worldPos, const float3 R, const floa
 }
 
 float3 traceLiquidSsr(float3 worldPos, float3 N, float3 V, float3 camPos, float3 camForward,
-                      int2 renderMax, const Q2SH lf)
+                      int2 renderMax, const Q2SH lf, float fallbackScale)
 {
     const float3 R = reflect(-V, N);
-    float3 reflRgb = evalFluidBaseReflection(worldPos, R, V, lf);
+    float3 reflRgb = evalFluidBaseReflection(worldPos, R, V, lf) * fallbackScale;
 
     if (dot(R, camForward) < -0.55)
     {
@@ -346,19 +355,9 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float3 dirRight = length(tRight) > 0.05 ? normalize(tRight) : screenRight;
     const float3 dirDown  = length(tDown)  > 0.05 ? normalize(tDown)  : screenDown;
 
-    float3 N = safeNormalize(baseN + (-dHx * dirRight - dHy * dirDown) * 0.85);
-    N = safeNormalize(N + V * max(0.0, 0.06 - dot(N, V)));
-
     const int2 cbPix = getCheckerboardPix(pix);
     const int2 lfMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - 1, (int2)0);
     const int2 lfPix = clamp(cbPix / Q2_GRAD_DWN, (int2)0, lfMax);
-
-    Q2SH lf = (Q2SH)0;
-    if (globalUniform.finalGatherParams.x == 0u)
-    {
-        lf.shY  = pingLfShTex.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
-        lf.CoCg = pingLfCocgTex.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
-    }
 
     uint dwW = 0u, dwH = 0u;
     depthWorldTex.GetDimensions(dwW, dwH);
@@ -369,6 +368,18 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float sceneDistHere = hasSceneBuffers ? abs(depthWorldTex.Load(int3(cbPix, 0)).r) : rayT;
     const bool isAirborne = !hasSceneBuffers || ((sceneDistHere - rayT) > 0.18);
 
+    const float hCenter = evalLiquidHeight(D);
+    const float normalBump = isAirborne ? 0.85 : lerp(0.95, 0.30, smoothstep(0.50, 0.92, hCenter));
+    float3 N = safeNormalize(baseN + (-dHx * dirRight - dHy * dirDown) * normalBump);
+    N = safeNormalize(N + V * max(0.0, 0.06 - dot(N, V)));
+
+    Q2SH lf = (Q2SH)0;
+    if (globalUniform.finalGatherParams.x == 0u)
+    {
+        lf.shY  = pingLfShTex.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
+        lf.CoCg = pingLfCocgTex.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
+    }
+
     float lvSh[4][3];
     const bool hasLvSh = (globalUniform.lightVolumeParams.x > 0.5) &&
                          q2SampleLightVolumeShChebyshev(worldPos, lvSh);
@@ -376,7 +387,8 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     float3 gridDir = float3(0.0, 0.0, 1.0);
     float3 gridCol = (float3)0.0;
     float gridScore = 0.0;
-    const bool hasGridLight = findStrongestGridLight(worldPos, N, gridDir, gridCol, gridScore);
+    float gridAngRadius = 0.0;
+    const bool hasGridLight = findStrongestGridLight(worldPos, N, gridDir, gridCol, gridScore, gridAngRadius);
 
     float3 directLit = (float3)0.0;
     float3 indirect = (float3)0.0;
@@ -439,9 +451,23 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     else
     {
         directLit = q2UnpackRGBE(pongHfTex.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
-        if (hasLvSh)
+        uint giW = 0u, giH = 0u;
+        giDiffuseTex.GetDimensions(giW, giH);
+        if (giW > 1u && giH > 1u && globalUniform.finalGatherParams.x != 0u)
+        {
+            indirect = max(decodeE5B9G9R9(giDiffuseTex.Load(int3(pix, 0)).r), (float3)0.0);
+        }
+        else if (hasLvSh)
         {
             indirect = max(q2EvalLightVolumeShIrradiance(lvSh, N) * (1.0 / M_PI), (float3)0.0);
+        }
+        else if (globalUniform.finalGatherParams.x == 0u)
+        {
+            indirect = q2SHToIrradiance(lf, N);
+        }
+
+        if (hasLvSh)
+        {
             for (uint b = 0u; b < 4u; b++)
             {
                 for (uint c = 0u; c < 3u; c++)
@@ -451,10 +477,18 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
             }
             hasDominantSh = true;
         }
-        else if (globalUniform.finalGatherParams.x == 0u)
+    }
+
+    float surfaceAo = 1.0;
+    if (!isAirborne)
+    {
+        uint ssdoW = 0u, ssdoH = 0u;
+        ssdoTex.GetDimensions(ssdoW, ssdoH);
+        if (ssdoW > 1u && ssdoH > 1u && globalUniform.ssdoParams.x > 0.5)
         {
-            indirect = q2SHToIrradiance(lf, N);
+            surfaceAo = lerp(1.0, saturate(ssdoTex.Load(int3(pix, 0)).w), saturate(globalUniform.ssdoParams.y));
         }
+        indirect *= surfaceAo;
     }
 
     const float thickness = saturate((D - kFluidThreshold) / 1.15);
@@ -467,11 +501,31 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float3 bodyRgb = bgColor * transmittance + scatterRgb;
 
     const float NdotV = saturate(dot(N, V));
-    const float F = 0.030 + 0.970 * pow(1.0 - NdotV, 5.0);
+    const float F = 0.025 + 0.975 * pow(1.0 - NdotV, 5.0);
 
-    const float3 reflRgb = hasSceneBuffers
-        ? traceLiquidSsr(worldPos, N, V, camPos, camForward, renderMax, lf)
-        : evalFluidBaseReflection(worldPos, reflect(-V, N), V, lf);
+    float fallbackReflScale = 1.0;
+    if (!isAirborne && hasLvSh)
+    {
+        const float lvFloorLum = max(getLuminance(q2EvalLightVolumeShIrradiance(lvSh, baseN) * (1.0 / M_PI)), 1e-4);
+        const float floorGiLum = getLuminance(indirect);
+        fallbackReflScale = clamp(floorGiLum / lvFloorLum, 0.06, 1.25);
+    }
+
+    float3 reflRgb = hasSceneBuffers
+        ? traceLiquidSsr(worldPos, N, V, camPos, camForward, renderMax, lf, fallbackReflScale)
+        : evalFluidBaseReflection(worldPos, reflect(-V, N), V, lf) * fallbackReflScale;
+    if (!isAirborne)
+    {
+        reflRgb *= lerp(0.45, 1.0, surfaceAo);
+    }
+
+    const float directLum = getLuminance(directLit);
+    float gridSpecVis = 1.0;
+    if (!isAirborne && hasSceneBuffers)
+    {
+        const float expectedGridLum = max(getLuminance(gridCol), 1e-4);
+        gridSpecVis = saturate(directLum / max(expectedGridLum * 0.35, 0.015));
+    }
 
     float3 specRgb = (float3)0.0;
     if (hasDominantSh)
@@ -487,7 +541,7 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
         {
             const float3 L_sh = shVec / shDirLen;
             const float shDirectness = saturate(shDirLen / (shL0Lum * 1.15));
-            specRgb += (directLit * 1.10 + indirect * 0.45) * evalWetGgx(N, V, L_sh, 0.042) *
+            specRgb += (directLit * 1.10 + indirect * 0.45) * evalWetGgx(N, V, L_sh, 0.018, 0.006) *
                        (0.35 + 0.65 * shDirectness) * max(F, 0.04);
         }
     }
@@ -498,20 +552,20 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
         {
             const float3 L_sh = lf.shY.xyz / shDirLen;
             const float shDirectness = saturate(shDirLen / max(lf.shY.w * 1.15, 1e-4));
-            specRgb += (directLit * 1.10 + indirect * 0.25) * evalWetGgx(N, V, L_sh, 0.042) *
+            specRgb += (directLit * 1.10 + indirect * 0.25) * evalWetGgx(N, V, L_sh, 0.018, 0.006) *
                        (0.35 + 0.65 * shDirectness) * max(F, 0.04);
         }
     }
 
     if (hasGridLight)
     {
-        specRgb += gridCol * evalWetGgx(N, V, gridDir, 0.036) * max(F, 0.04) * 0.85;
+        specRgb += gridCol * evalWetGgx(N, V, gridDir, 0.015, gridAngRadius) * gridSpecVis * max(F, 0.04) * 0.85;
     }
 
     if (!isAirborne)
     {
         const float3 L_top = safeNormalize(baseN + V * 0.15);
-        specRgb += directLit * evalWetGgx(N, V, L_top, 0.038) * 0.65 * max(F, 0.04);
+        specRgb += directLit * evalWetGgx(N, V, L_top, 0.016, 0.004) * 0.65 * max(F, 0.04);
     }
 
     if (globalUniform.directionalLightExists != 0u)
@@ -521,7 +575,7 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
         const float sunVis = isAirborne
             ? saturate(dot(indirect, float3(0.2126, 0.7152, 0.0722)) * 2.5)
             : saturate(dot(directLit, float3(0.2126, 0.7152, 0.0722)) * 2.5);
-        specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.028) * sunVis * max(F, 0.04) * 1.10;
+        specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.012, 0.0045) * sunVis * max(F, 0.04) * 1.10;
     }
 
     const float3 finalRgb = bodyRgb * (1.0 - F) + reflRgb * F + specRgb;

@@ -1714,9 +1714,10 @@ void NvrhiFrameSkeleton::ConfigureGpuParticleOverlay(uint32_t frameIndex,
     nvrhi::IBindingSet *pLightSet = rtDirectPass->GetLightSet(frameIndex).Get();
     nvrhi::IBindingSet *pRayStatsSet = rtPrimaryPass->GetRayStatsSet(frameIndex).Get();
     RhiGpuParticlePass *pPass = gpuParticlePass;
+    RhiIdTech8GiPass *pGiPass = idTech8GiPass;
 
     rasterOverlayPass->SetCustomOverlayCallback(
-        [pPass, frameIndex, pUniform, pTopLevel, pLightSet, pRayStatsSet](
+        [pPass, pGiPass, frameIndex, pUniform, pTopLevel, pLightSet, pRayStatsSet](
             const RhiRasterOverlayPass::CustomOverlayDrawContext &ctx) {
             RhiGpuParticlePass::RenderInputs ri = {};
             ri.frameIndex = frameIndex;
@@ -1727,6 +1728,8 @@ void NvrhiFrameSkeleton::ConfigureGpuParticleOverlay(uint32_t frameIndex,
             ri.pPingLfShTexture = ctx.pPingLfShTexture;
             ri.pPingLfCocgTexture = ctx.pPingLfCocgTexture;
             ri.pPongHfTexture = ctx.pPongHfTexture;
+            ri.pGiDiffuseTexture = pGiPass != nullptr ? pGiPass->GetCurrentDiffuseTexture(frameIndex) : nullptr;
+            ri.pSsdoTexture = pGiPass != nullptr ? pGiPass->GetCurrentSsdoTexture(frameIndex) : nullptr;
             ri.pUniformBuffer = pUniform;
             ri.pTonemappingBuffer = ctx.pTonemappingBuffer;
             ri.pTopLevel = pTopLevel;

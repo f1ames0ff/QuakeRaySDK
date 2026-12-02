@@ -161,6 +161,8 @@ public:
         nvrhi::ITexture *pPingLfShTexture = nullptr;
         nvrhi::ITexture *pPingLfCocgTexture = nullptr;
         nvrhi::ITexture *pPongHfTexture = nullptr;
+        nvrhi::ITexture *pGiDiffuseTexture = nullptr;
+        nvrhi::ITexture *pSsdoTexture = nullptr;
         nvrhi::IBuffer *pUniformBuffer = nullptr;
         nvrhi::IBuffer *pTonemappingBuffer = nullptr;
         nvrhi::rt::IAccelStruct *pTopLevel = nullptr;
@@ -236,6 +238,7 @@ private:
         nvrhi::BindingSetHandle drawFramebuffersSet;
         nvrhi::BindingSetHandle drawTlasSet;
         nvrhi::BindingSetHandle drawTonemappingSet;
+        nvrhi::BindingSetHandle drawGiSet;
         nvrhi::IBuffer *simUniformRef = nullptr;
         nvrhi::rt::IAccelStruct *simTlasRef = nullptr;
         nvrhi::IBuffer *vertexDataRefs[8] = {};
@@ -244,6 +247,10 @@ private:
         nvrhi::IBuffer *drawTonemappingRef = nullptr;
         nvrhi::ITexture *pingLfShRef = nullptr;
         nvrhi::ITexture *pingLfCocgRef = nullptr;
+        nvrhi::ITexture *pongHfRef = nullptr;
+        nvrhi::ITexture *depthWorldRef = nullptr;
+        nvrhi::ITexture *drawGiDiffuseRef = nullptr;
+        nvrhi::ITexture *drawSsdoRef = nullptr;
         nvrhi::TextureHandle fluidFieldTex;
         nvrhi::TextureHandle fluidGeomTex;
         nvrhi::FramebufferHandle fluidFramebuffer;
@@ -256,6 +263,8 @@ private:
         nvrhi::ITexture *fluidPingLfShRef = nullptr;
         nvrhi::ITexture *fluidPingLfCocgRef = nullptr;
         nvrhi::ITexture *fluidPongHfRef = nullptr;
+        nvrhi::ITexture *fluidGiDiffuseRef = nullptr;
+        nvrhi::ITexture *fluidSsdoRef = nullptr;
     };
 
     bool LoadShaders();
@@ -313,6 +322,7 @@ private:
     nvrhi::BindingLayoutHandle drawFramebuffersLayout;
     nvrhi::BindingLayoutHandle drawTlasLayout;
     nvrhi::BindingLayoutHandle drawTonemappingLayout;
+    nvrhi::BindingLayoutHandle drawGiLayout;
     nvrhi::BindingLayoutHandle fluidResolveLayout;
 
     nvrhi::ComputePipelineHandle spawnPipeline;

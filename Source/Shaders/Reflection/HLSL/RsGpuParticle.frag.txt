@@ -186,6 +186,8 @@
 [26] offset 1628 float32
 === builtin FragCoord
 v4(float32)
+=== capability ImageQuery
+declared
 === capability RuntimeDescriptorArray
 declared
 === capability SampledImageArrayNonUniformIndexing
@@ -208,6 +210,10 @@ UniformConstant
 struct
 === descriptor set 1 binding 0: storage class
 Uniform
+=== descriptor set 3 binding 144
+image:2D:0:0:0:1:Unknown
+=== descriptor set 3 binding 144: storage class
+UniformConstant
 === descriptor set 3 binding 236
 image:2D:0:0:0:1:Unknown
 === descriptor set 3 binding 236: storage class
@@ -215,6 +221,10 @@ UniformConstant
 === descriptor set 3 binding 238
 image:2D:0:0:0:1:Unknown
 === descriptor set 3 binding 238: storage class
+UniformConstant
+=== descriptor set 3 binding 241
+image:2D:0:0:0:1:Unknown
+=== descriptor set 3 binding 241: storage class
 UniformConstant
 === descriptor set 5 binding 18
 struct
@@ -236,6 +246,14 @@ UniformConstant
 struct nonwritable
 === descriptor set 7 binding 0: storage class
 StorageBuffer
+=== descriptor set 8 binding 0
+image:2D:0:0:0:1:Unknown
+=== descriptor set 8 binding 0: storage class
+UniformConstant
+=== descriptor set 8 binding 1
+image:2D:0:0:0:1:Unknown
+=== descriptor set 8 binding 1: storage class
+UniformConstant
 === entry point
 Fragment main
 === input location 0

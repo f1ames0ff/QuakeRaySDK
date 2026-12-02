@@ -527,7 +527,7 @@ bool RhiGpuParticlePass::CreateFluidLayout()
     nvrhi::BindingLayoutDesc d;
     d.visibility = nvrhi::ShaderType::Pixel;
     d.setBindingOffsets(zeroOffsets);
-    for (uint32_t b = 0u; b < 7u; b++)
+    for (uint32_t b = 0u; b < 9u; b++)
     {
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
     }
@@ -565,10 +565,14 @@ bool RhiGpuParticlePass::CreateDrawLayouts()
         d.setBindingOffsets(nvrhi::VulkanBindingOffsets()
                                 .setShaderResourceOffset(ShFramebuffers_Count)
                                 .setSamplerOffset(ShFramebuffers_Count * 2u));
+        d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_DEPTH_WORLD));
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H));
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G));
+        d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F));
+        d.addItem(nvrhi::BindingLayoutItem::Sampler(FB_IMAGE_INDEX_DEPTH_WORLD));
         d.addItem(nvrhi::BindingLayoutItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H));
         d.addItem(nvrhi::BindingLayoutItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G));
+        d.addItem(nvrhi::BindingLayoutItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F));
         drawFramebuffersLayout = device->createBindingLayout(d);
     }
     {
@@ -584,10 +588,19 @@ bool RhiGpuParticlePass::CreateDrawLayouts()
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
         drawTonemappingLayout = device->createBindingLayout(d);
     }
+    {
+        nvrhi::BindingLayoutDesc d;
+        d.visibility = nvrhi::ShaderType::Pixel;
+        d.setBindingOffsets(zeroOffsets);
+        d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0u));
+        d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(1u));
+        drawGiLayout = device->createBindingLayout(d);
+    }
 
     return drawSetLayout != nullptr && drawUniformLayout != nullptr &&
            drawFramebuffersLayout != nullptr && drawTlasLayout != nullptr &&
-           drawTonemappingLayout != nullptr && CreateFluidLayout();
+           drawTonemappingLayout != nullptr && drawGiLayout != nullptr &&
+           CreateFluidLayout();
 }
 
 bool RhiGpuParticlePass::CreateLayouts()
@@ -932,25 +945,47 @@ bool RhiGpuParticlePass::EnsureDrawBindingSets(FrameResources &slot, const Rende
         return false;
     }
 
+    nvrhi::ITexture *depthWorldTex = inputs.pDepthWorldTexture != nullptr ? inputs.pDepthWorldTexture : dummyZeroTexture.Get();
     nvrhi::ITexture *shTex = inputs.pPingLfShTexture != nullptr ? inputs.pPingLfShTexture : dummyZeroTexture.Get();
     nvrhi::ITexture *cocgTex = inputs.pPingLfCocgTexture != nullptr ? inputs.pPingLfCocgTexture : dummyZeroTexture.Get();
-    if (slot.drawFramebuffersSet == nullptr || slot.pingLfShRef != shTex || slot.pingLfCocgRef != cocgTex)
+    nvrhi::ITexture *pongHfTex = inputs.pPongHfTexture != nullptr ? inputs.pPongHfTexture : dummyZeroUintTexture.Get();
+    if (slot.drawFramebuffersSet == nullptr || slot.depthWorldRef != depthWorldTex ||
+        slot.pingLfShRef != shTex || slot.pingLfCocgRef != cocgTex || slot.pongHfRef != pongHfTex)
     {
         if (slot.drawFramebuffersSet != nullptr && frameContext != nullptr)
         {
             frameContext->Retire(slot.drawFramebuffersSet);
         }
         nvrhi::BindingSetDesc d;
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_DEPTH_WORLD, depthWorldTex));
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, shTex));
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, cocgTex));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, pongHfTex));
+        d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_DEPTH_WORLD, dummySampler));
         d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, dummySampler));
         d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, dummySampler));
+        d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, dummySampler));
         slot.drawFramebuffersSet = device->createBindingSet(d, drawFramebuffersLayout);
+        slot.depthWorldRef = depthWorldTex;
         slot.pingLfShRef = shTex;
         slot.pingLfCocgRef = cocgTex;
+        slot.pongHfRef = pongHfTex;
     }
 
-    return slot.drawFramebuffersSet != nullptr;
+    nvrhi::ITexture *giDiffTex = inputs.pGiDiffuseTexture != nullptr ? inputs.pGiDiffuseTexture : dummyZeroUintTexture.Get();
+    nvrhi::ITexture *ssdoTex = inputs.pSsdoTexture != nullptr ? inputs.pSsdoTexture : dummyZeroTexture.Get();
+    if (slot.drawGiSet == nullptr || slot.drawGiDiffuseRef != giDiffTex || slot.drawSsdoRef != ssdoTex)
+    {
+        RetireSlotHandle(frameContext, slot.drawGiSet);
+        nvrhi::BindingSetDesc d;
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(0u, giDiffTex));
+        d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, ssdoTex));
+        slot.drawGiSet = device->createBindingSet(d, drawGiLayout);
+        slot.drawGiDiffuseRef = giDiffTex;
+        slot.drawSsdoRef = ssdoTex;
+    }
+
+    return slot.drawFramebuffersSet != nullptr && slot.drawGiSet != nullptr;
 }
 
 void RhiGpuParticlePass::BuildSpawnCommands(const SpawnSubmission *pSpawns, uint32_t spawnCount,
@@ -1297,6 +1332,7 @@ bool RhiGpuParticlePass::CreatePipelines(nvrhi::Format color0Format, nvrhi::Form
         desc.addBindingLayout(borrowedLightLayout);
         desc.addBindingLayout(borrowedRayStatsLayout);
         desc.addBindingLayout(drawTonemappingLayout);
+        desc.addBindingLayout(drawGiLayout);
 
         nvrhi::FramebufferInfo fbInfo;
         fbInfo.addColorFormat(color0Format);
@@ -1378,10 +1414,15 @@ void RhiGpuParticlePass::EnsureFluidResolveSet(FrameResources &slot, const Rende
         inputs.pDepthWorldTexture != nullptr ? inputs.pDepthWorldTexture : dummyZeroTexture.Get();
     nvrhi::ITexture *preFinalTex =
         inputs.pPreFinalTexture != nullptr ? inputs.pPreFinalTexture : dummyZeroTexture.Get();
+    nvrhi::ITexture *giDiffTex =
+        inputs.pGiDiffuseTexture != nullptr ? inputs.pGiDiffuseTexture : dummyZeroUintTexture.Get();
+    nvrhi::ITexture *ssdoTex =
+        inputs.pSsdoTexture != nullptr ? inputs.pSsdoTexture : dummyZeroTexture.Get();
 
     if (slot.fluidResolveSet != nullptr && slot.fluidPingLfShRef == shTex &&
         slot.fluidPingLfCocgRef == cocgTex && slot.fluidPongHfRef == pongHfTex &&
-        slot.fluidDepthWorldRef == depthWorldTex && slot.fluidPreFinalRef == preFinalTex)
+        slot.fluidDepthWorldRef == depthWorldTex && slot.fluidPreFinalRef == preFinalTex &&
+        slot.fluidGiDiffuseRef == giDiffTex && slot.fluidSsdoRef == ssdoTex)
     {
         return;
     }
@@ -1395,12 +1436,16 @@ void RhiGpuParticlePass::EnsureFluidResolveSet(FrameResources &slot, const Rende
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, pongHfTex));
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, depthWorldTex));
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, preFinalTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(7u, giDiffTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(8u, ssdoTex));
     slot.fluidResolveSet = device->createBindingSet(d, fluidResolveLayout);
     slot.fluidPingLfShRef = shTex;
     slot.fluidPingLfCocgRef = cocgTex;
     slot.fluidPongHfRef = pongHfTex;
     slot.fluidDepthWorldRef = depthWorldTex;
     slot.fluidPreFinalRef = preFinalTex;
+    slot.fluidGiDiffuseRef = giDiffTex;
+    slot.fluidSsdoRef = ssdoTex;
 }
 
 bool RhiGpuParticlePass::EnsureFluidTargets(FrameResources &slot, const RenderInputs &inputs)
@@ -1502,6 +1547,7 @@ bool RhiGpuParticlePass::Render(nvrhi::ICommandList *pCommandList, const RenderI
         gs.addBindingSet(inputs.pLightSet);
         gs.addBindingSet(inputs.pRayStatsSet);
         gs.addBindingSet(slot.drawTonemappingSet);
+        gs.addBindingSet(slot.drawGiSet);
         pCommandList->setGraphicsState(gs);
 
         DrawPush push = {};
@@ -1526,6 +1572,7 @@ void RhiGpuParticlePass::ReleaseScreenTargets()
         RetireSlotHandle(frameContext, slot.fluidFieldTex);
         RetireSlotHandle(frameContext, slot.fluidGeomTex);
         RetireSlotHandle(frameContext, slot.drawFramebuffersSet);
+        RetireSlotHandle(frameContext, slot.drawGiSet);
         slot.fluidWidth = 0u;
         slot.fluidHeight = 0u;
         slot.fluidDepthRef = nullptr;
@@ -1534,8 +1581,14 @@ void RhiGpuParticlePass::ReleaseScreenTargets()
         slot.fluidPingLfShRef = nullptr;
         slot.fluidPingLfCocgRef = nullptr;
         slot.fluidPongHfRef = nullptr;
+        slot.fluidGiDiffuseRef = nullptr;
+        slot.fluidSsdoRef = nullptr;
         slot.pingLfShRef = nullptr;
         slot.pingLfCocgRef = nullptr;
+        slot.pongHfRef = nullptr;
+        slot.depthWorldRef = nullptr;
+        slot.drawGiDiffuseRef = nullptr;
+        slot.drawSsdoRef = nullptr;
     }
 }
 
@@ -1551,6 +1604,7 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.drawFramebuffersSet = nullptr;
     slot.drawTlasSet = nullptr;
     slot.drawTonemappingSet = nullptr;
+    slot.drawGiSet = nullptr;
     slot.fluidFramebuffer = nullptr;
     slot.fluidResolveSet = nullptr;
     slot.fluidFieldTex = nullptr;
@@ -1568,12 +1622,18 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.drawTonemappingRef = nullptr;
     slot.pingLfShRef = nullptr;
     slot.pingLfCocgRef = nullptr;
+    slot.pongHfRef = nullptr;
+    slot.depthWorldRef = nullptr;
+    slot.drawGiDiffuseRef = nullptr;
+    slot.drawSsdoRef = nullptr;
     slot.fluidDepthRef = nullptr;
     slot.fluidDepthWorldRef = nullptr;
     slot.fluidPreFinalRef = nullptr;
     slot.fluidPingLfShRef = nullptr;
     slot.fluidPingLfCocgRef = nullptr;
     slot.fluidPongHfRef = nullptr;
+    slot.fluidGiDiffuseRef = nullptr;
+    slot.fluidSsdoRef = nullptr;
     slot.fluidWidth = 0u;
     slot.fluidHeight = 0u;
 }
@@ -1623,6 +1683,7 @@ void RhiGpuParticlePass::ReleaseTargets()
     drawFramebuffersLayout = nullptr;
     drawTlasLayout = nullptr;
     drawTonemappingLayout = nullptr;
+    drawGiLayout = nullptr;
     fluidResolveLayout = nullptr;
     created = false;
 }
