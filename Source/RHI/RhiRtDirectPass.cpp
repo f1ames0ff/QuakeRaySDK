@@ -124,7 +124,7 @@ struct FramebufferBinding
     bool isUAV;
 };
 
-constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 21;
+constexpr uint32_t FRAMEBUFFER_BINDING_COUNT = 20;
 constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_UNFILTERED_DIRECT,      true  }, //  14  framebufUnfilteredDirect
@@ -146,8 +146,7 @@ constexpr FramebufferBinding FRAMEBUFFER_BINDINGS[FRAMEBUFFER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY_PREV,   false }, // 138  framebufNormalGeometry_Prev_Sampled
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS_PREV, false }, // 140 framebufMetallicRoughness_Prev_Sampled
     { FB_IMAGE_INDEX_SURFACE_POSITION_PREV,  false }, // 152  framebufSurfacePosition_Prev_Sampled
-    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH,          false }, // 154  framebufQ2ViewDepth_Sampled
-    { FB_IMAGE_INDEX_MOTION,                 false }, // 146  framebufMotion_Sampled
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH,          false }, // 216  framebufQ2ViewDepth_Sampled
 };
 
 // The engine raw binding of one entry: the UAV array for the storage images, the sampled array for

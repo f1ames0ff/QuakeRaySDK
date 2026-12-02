@@ -190,7 +190,7 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     }
 
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
-        ? lerp(36.0, 8.0, smoothstep(0.05, 0.40, originRoughness))
+        ? lerp(14.0, 2.2, smoothstep(0.025, 0.18, originRoughness))
         : 50.0;
     const bool screenStale = q2LightVolumeIsScreenHistoryStale(hitPos, 0.25);
     uint dirtyMinFrame = 0u;
@@ -212,7 +212,8 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     float3 tier3 = max(irr * (1.0 / M_PI), (float3)0.0) * hit.albedo;
     if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0u)
     {
-        tier3 += min(hit.emission * hit.albedo, (float3)18.0);
+        const float emisCap = lerp(10.0, 1.8, smoothstep(0.025, 0.18, originRoughness));
+        tier3 += min(hit.emission * hit.albedo, (float3)emisCap);
     }
     return specSoftClampRadiance(tier3, fireflyShoulder);
 }
@@ -450,7 +451,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float oneOverPdfSpec = 1.0;
     const float effRough = max(surfRoughness, 0.02);
-    const float3 specDir = sampleSmithGGX(surfNormal, toViewerDir, effRough, uSpec.x, uSpec.y, oneOverPdfSpec);
+    const float uLobeX = (globalUniform.antiFireflyEnabled != 0u)
+        ? (uSpec.x * lerp(0.98, 0.82, smoothstep(0.03, 0.30, surfRoughness)))
+        : uSpec.x;
+    const float3 specDir = sampleSmithGGX(surfNormal, toViewerDir, effRough, uLobeX, uSpec.y, oneOverPdfSpec);
     const float nl = dot(surfNormal, specDir);
     const float ngl = dot(surfNormalGeom, specDir);
 
@@ -471,7 +475,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const uint hiZMipCount = max(g_specPush.specFlags & 0xFFu, 1u);
     const bool screenPrevValid = (g_specPush.specFlags & 0x100u) != 0u;
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
-        ? lerp(36.0, 8.0, smoothstep(0.05, 0.40, surfRoughness))
+        ? lerp(14.0, 2.2, smoothstep(0.025, 0.18, surfRoughness))
         : 50.0;
 
     float3 ssrRad = (float3)0.0;

@@ -50,14 +50,14 @@ float q2SpecularOcclusion(const float NdotV, const float ao, const float roughne
 
     const float3 bn = bentNormal * rsqrt(bentLenSq);
     const float thetaO = acos(sqrt(saturate(1.0 - clampedAo)));
-    const float thetaR = clamp(max(roughness * roughness, 0.025) * 1.57079632679, 0.035, 1.50796447);
+    const float thetaR = clamp(lerp(0.16, 0.95, saturate(roughness)), 0.16, 1.25);
     const float thetaD = acos(clamp(dot(R, bn), -1.0, 1.0));
     const float maxCapRatio = (1.0 - cos(min(thetaO, thetaR))) / max(1.0 - cos(thetaR), 1e-5);
     const float span = max((thetaO + thetaR) - abs(thetaO - thetaR), 1e-4);
     const float overlapT = saturate((thetaO + thetaR - thetaD) / span);
     const float coneIntersection = maxCapRatio * (overlapT * overlapT * (3.0 - 2.0 * overlapT));
 
-    const float rawSo = saturate(lagardeSo * lerp(0.20, 1.0, coneIntersection));
+    const float rawSo = saturate(lagardeSo * lerp(0.45, 1.0, coneIntersection));
     return saturate(lerp(1.0, rawSo, s));
 }
 
