@@ -670,6 +670,13 @@ GLOBAL_UNIFORM_MEMBERS = [
     (FLOAT32, 4, "proceduralSkyMoonColorPhase",   1),
     (FLOAT32, 4, "proceduralSkyStarParams",       1),
     (FLOAT32, 4, "proceduralSkyAtmoExtinction",   1),
+    (FLOAT32, 4, "proceduralSkyCosmicMeta",       1),
+    (FLOAT32, 4, "proceduralPlanetDirRadius",     4),
+    (FLOAT32, 4, "proceduralPlanetAlbedoSeed",    4),
+    (FLOAT32, 4, "proceduralPlanetAtmo",          4),
+    (FLOAT32, 4, "proceduralPlanetRingNormalInner", 4),
+    (FLOAT32, 4, "proceduralPlanetRingColorOuter",  4),
+    (FLOAT32, 4, "proceduralPlanetMeta",          4),
 ]
 
 GEOM_INSTANCE_MEMBERS = [

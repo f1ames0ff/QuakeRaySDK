@@ -19,6 +19,8 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include "CosmicSkyCommon.hlsli"
+
 struct Params_BT
 {
     float4 faceBasis[18];       // 6 faces * (right, up, forward)
@@ -51,6 +53,11 @@ struct ProceduralSkyPush_BT
 [[vk::binding(4, 0)]] SamplerState cloudCubemap_Sampler;
 [[vk::binding(5, 0)]] TextureCube<float4> atmoSkyCubemap;
 [[vk::binding(6, 0)]] TextureCube<float4> atmoTransCubemap;
+[[vk::binding(7, 0)]] ConstantBuffer<CosmicSkyParams_BT> cosmicParams;
+[[vk::binding(8, 0)]] TextureCube<float4> cosmicCubemap;
+[[vk::binding(9, 0)]] Texture3D<float4> cloudShapeNoiseTex;
+[[vk::binding(10, 0)]] Texture3D<float4> cloudDetailNoiseTex;
+[[vk::binding(11, 0)]] SamplerState cloudNoiseSampler;
 
 #include "CloudLayer.hlsli"
 #include "AtmosphereCommon.hlsli"
@@ -146,7 +153,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 layer.time      = params.cloudColor.w;
                 cloudPrepareLayer(layer);
 
-                float exactT = cloudLineOfSightTransmittance(layer, params.cloudAnchor.xyz, dir);
+                float exactT = cloudLineOfSightTransmittance3D(
+                    layer, params.cloudAnchor.xyz, dir,
+                    cloudShapeNoiseTex, cloudDetailNoiseTex, cloudNoiseSampler);
                 discTransmittance = lerp(1.0, exactT, cloudOpacity);
             }
             else
@@ -191,17 +200,49 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     AtmosphereConfig atmo = makeAtmosphereConfig(skyColor, params.atmosphereParams.xyz);
+    float atmoScale = saturate(1.0 - cosmicParams.cosmicPrimary.w);
     float4 atmoSkySample = atmoSkyCubemap.SampleLevel(cloudCubemap_Sampler, dir, 0.0);
-    float3 skyAtmo = atmoSkySample.rgb;
-    float skyLuma = atmoSkySample.a;
-    float3 viewTrans = saturate(atmoTransCubemap.SampleLevel(cloudCubemap_Sampler, dir, 0.0).rgb);
+    float3 skyAtmo = atmoSkySample.rgb * atmoScale;
+    float skyLuma = atmoSkySample.a * atmoScale;
+    float3 rawViewTrans = saturate(atmoTransCubemap.SampleLevel(cloudCubemap_Sampler, dir, 0.0).rgb);
+    float3 viewTrans = lerp((float3)1.0, rawViewTrans, atmoScale);
+
+    float3 cosmicRgb = (cosmicParams.cosmicConfig.x > 0.5 && cosmicParams.cosmicConfig.y > 0.0)
+        ? max(cosmicCubemap.SampleLevel(cloudCubemap_Sampler, dir, 0.0).rgb, (float3)0.0)
+        : (float3)0.0;
+
+    float4 cirrus = float4(0.0, 0.0, 0.0, 1.0);
+    bool cirrusOn = cosmicParams.cirrusParams.x > 0.5 && cosmicParams.cirrusParams.z > 0.0;
+    if (cirrusOn)
+    {
+        float3 sunTransCirrus = lerp(
+            (float3)1.0,
+            evalSunTransmittanceAtAltitude(cosmicParams.cirrusParams.w, sunDir, atmo),
+            atmoScale);
+        float3 cirrusSunLight = (sunAmount > 0.0)
+            ? max(params.sunTint.xyz, (float3)0.0) * max(params.sunTint.w, 0.0) *
+              sunTransCirrus * smoothstep(-0.04, 0.10, sunDir.z)
+            : (float3)0.0;
+        float3 cirrusMoonLight = moonActive ? moonAtmoColor * 0.08 : (float3)0.0;
+        float3 cirrusAmbient = max(skyAtmo + cosmicRgb * viewTrans, (float3)0.02) * 0.45;
+        cirrus = evalCirrusCloudLayer(
+            dir, params.cloudAnchor.xy,
+            cosmicParams.cirrusMotion.y, cosmicParams.cirrusMotion.x,
+            cosmicParams.cirrusParams.w, cosmicParams.cirrusParams.y, cosmicParams.cirrusParams.z,
+            sunDir, cirrusSunLight, moonDir, cirrusMoonLight, cirrusAmbient,
+            cloudShapeNoiseTex, cloudNoiseSampler);
+    }
+
+    float3 totalCloudRadiance = cloudRadiance + cirrus.rgb * cloudTransmittance;
+    float totalCloudTrans = cloudTransmittance * cirrus.a;
+    float totalDiscTrans = discTransmittance * cirrus.a;
 
     float3 sunDisc = (float3)0.0;
     if (disc > 0.0)
     {
-        float sunHorizon = smoothstep(-0.022, 0.006, dir.z);
-        float3 sunTrans = evalSunTransmittanceAtAltitude(10.0, sunDir, atmo);
-        sunDisc = sunTint * sunIntensity * disc * sunHorizon * sunTrans * discTransmittance;
+        float sunHorizon = lerp(1.0, smoothstep(-0.022, 0.006, dir.z), atmoScale);
+        float3 sunTrans = lerp((float3)1.0, evalSunTransmittanceAtAltitude(10.0, sunDir, atmo), atmoScale);
+        sunDisc = sunTint * sunIntensity * disc * sunHorizon * sunTrans * totalDiscTrans;
     }
 
     float3 moonRadiance = (float3)0.0;
@@ -209,12 +250,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float cosMoonBound = cos(min(moonAngRad + 0.05, 1.2));
     if (moonActive && moonDir.z > -0.10 && dot(dir, moonDir) >= cosMoonBound)
     {
-        float3 moonLitScale = max(params.moonParams.xyz, (float3)0.0) *
-                              evalSunTransmittanceAtAltitude(10.0, moonDir, atmo);
+        float3 moonTrans = lerp((float3)1.0, evalSunTransmittanceAtAltitude(10.0, moonDir, atmo), atmoScale);
+        float3 moonLitScale = max(params.moonParams.xyz, (float3)0.0) * moonTrans;
         evalProceduralMoon(dir, moonDir, moonAngRad, cosMoonBound, moonLitScale,
                            params.moonParams.w, sunDir, texelFootprint, moonRadiance, moonMask);
     }
-    moonRadiance *= lerp(cloudTransmittance, discTransmittance, moonMask);
+    moonRadiance *= lerp(totalCloudTrans, totalDiscTrans, moonMask);
 
     if (moonActive && moonDir.z > -0.10 && moonAngRad > 0.0)
     {
@@ -222,6 +263,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         float motionCosMoon = cos(moonAngRad + 8.0 * texelFootprint);
         float moonShare = 1.0 - smoothstep(motionCosMoon, cosMoonAng, dot(dir, moonDir));
         cloudShare = min(cloudShare, moonShare);
+    }
+
+    float3 planetRadiance = (float3)0.0;
+    float planetAlpha = 0.0;
+    if (cosmicParams.cirrusMotion.w > 0.5)
+    {
+        evalProceduralPlanetSystem(
+            dir, sunDir, int(cosmicParams.cirrusMotion.w + 0.5),
+            cosmicParams.planetDirRadius, cosmicParams.planetAlbedoSeed,
+            cosmicParams.planetAtmo, cosmicParams.planetRingNormalInner,
+            cosmicParams.planetRingColorOuter, cosmicParams.planetMeta,
+            1.5707963 * texelFootprint, planetRadiance, planetAlpha);
+        cloudShare = min(cloudShare, 1.0 - planetAlpha * 0.5);
     }
 
     float twilightCutoff = saturate((0.28 - skyLuma) * 25.0);
@@ -232,14 +286,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 stars = evalProceduralStarfield(dir, starVis, params.starParams.y,
                                            params.atmosphereParams.w, params.starParams.w,
                                            1.5707963 * texelFootprint);
-    stars *= viewTrans * (1.0 - moonMask) * cloudTransmittance;
+    stars *= viewTrans * (1.0 - moonMask) * (1.0 - planetAlpha) * totalCloudTrans;
 
-    float3 visible = skyAtmo * cloudTransmittance + stars + sunDisc + moonRadiance + cloudRadiance;
+    float dayFloor = saturate(skyLuma * 2.5);
+    float3 cosmicOccluded = cosmicRgb * (1.0 - planetAlpha * (1.0 - dayFloor));
+    float3 visibleSky = skyAtmo + (cosmicOccluded + planetRadiance) * viewTrans;
+    float3 visible = visibleSky * totalCloudTrans + stars + sunDisc + moonRadiance + totalCloudRadiance;
     cubemapOut[outPos] = float4(max(visible, (float3)0.0) * multiplier, cloudShare);
 
-    // Keep sharp stars, sun disc and moon disc out of the blurred IBL cubemap to avoid GI fireflies,
-    // and pack cloud/disc transmittance in alpha so primary rays composite 4K celestial bodies cleanly.
-    float envAlpha = cloudsOn ? ((nearSun || nearMoon) ? discTransmittance : cloudTransmittance) : 1.0;
-    float3 env = skyAtmo * cloudTransmittance + cloudRadiance;
+    // Keep sharp stars, sun disc, moon disc and planets out of the blurred IBL cubemap to avoid
+    // GI fireflies while preserving cosmic backdrop & cirrus glow for colored bounce lighting.
+    float envAlpha = (cloudsOn || cirrusOn) ? ((nearSun || nearMoon) ? totalDiscTrans : totalCloudTrans) : 1.0;
+    float3 env = (skyAtmo + cosmicRgb * viewTrans) * totalCloudTrans + totalCloudRadiance;
     envCubemapOut[outPos] = float4(max(env, (float3)0.0) * multiplier, envAlpha);
 }

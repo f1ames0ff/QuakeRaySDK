@@ -300,6 +300,8 @@ inline Vec3 EvalZenithAtmo(const ZenithAtmoInputs &in, const AtmoConfig &cfg)
 inline void PopulateAaaCelestialUniform(const RhiProceduralSkyPass::Params &p,
                                       Vec3 sunDir,
                                       Vec3 sunTint,
+                                      float atmoScale,
+                                      float &outZenithLuma,
                                       ShGlobalUniform *u)
 {
     const float sunAmount = p.sunDirection[3];
@@ -310,7 +312,7 @@ inline void PopulateAaaCelestialUniform(const RhiProceduralSkyPass::Params &p,
     const Vec3 skyTint{ p.skyTint[0], p.skyTint[1], p.skyTint[2] };
     const AtmoConfig cfg = MakeAtmosphereConfig(skyTint, p.atmosphereParams);
 
-    const Vec3 sunTrans = EvalLightTransmittance(10.0f, sunDir.z, cfg);
+    const Vec3 sunTrans = LerpVec({ 1.0f, 1.0f, 1.0f }, EvalLightTransmittance(10.0f, sunDir.z, cfg), atmoScale);
     const Vec3 sunCol = MaxVec(sunTint * sunTrans * (sunIntensity * sunAmount * multiplier), 0.0f);
     u->proceduralSkySunDirRadius[3] = sunAngRad;
     u->proceduralSkySunColorMode[0] = sunCol.x;
@@ -331,7 +333,7 @@ inline void PopulateAaaCelestialUniform(const RhiProceduralSkyPass::Params &p,
 
     if (moonActive && moonDir.z > -0.10f)
     {
-        const Vec3 moonTrans = EvalLightTransmittance(10.0f, moonDir.z, cfg);
+        const Vec3 moonTrans = LerpVec({ 1.0f, 1.0f, 1.0f }, EvalLightTransmittance(10.0f, moonDir.z, cfg), atmoScale);
         const Vec3 moonLit = moonRaw * moonTrans * multiplier;
         u->proceduralSkyMoonDirRadius[0] = moonDir.x;
         u->proceduralSkyMoonDirRadius[1] = moonDir.y;
@@ -347,15 +349,18 @@ inline void PopulateAaaCelestialUniform(const RhiProceduralSkyPass::Params &p,
     const ZenithAtmoInputs zenithIn{
         sunDir, sunAmount, directSunTint, moonDir, moonActive ? 1.0f : 0.0f, moonAtmo
     };
-    const Vec3 zenithSky = MaxVec(EvalZenithAtmo(zenithIn, cfg), 0.0f);
+    const Vec3 zenithSky = MaxVec(EvalZenithAtmo(zenithIn, cfg), 0.0f) * atmoScale;
     const float zenithLuma = 0.2126f * zenithSky.x + 0.7152f * zenithSky.y + 0.0722f * zenithSky.z;
+    outZenithLuma = zenithLuma;
 
     float starIntensity = 0.0f;
     if (p.starParams[0] > 0.5f && p.starParams[1] > 0.0f && p.starParams[2] > 0.0f && zenithLuma <= 0.45f)
     {
         starIntensity = p.starParams[2];
     }
-    const float twinkleClock = (starIntensity > 0.002f && sunDir.z < 0.08f) ? p.starParams[3] : 0.0f;
+    const float twinkleClock = (starIntensity > 0.002f && (sunDir.z < 0.08f || atmoScale < 0.2f))
+        ? p.starParams[3]
+        : 0.0f;
 
     u->proceduralSkyStarParams[0] = starIntensity;
     u->proceduralSkyStarParams[1] = p.starParams[1];
@@ -363,7 +368,8 @@ inline void PopulateAaaCelestialUniform(const RhiProceduralSkyPass::Params &p,
     u->proceduralSkyStarParams[3] = twinkleClock;
 
     const float mieTau = cfg.mieExt * 1200.0f;
-    const Vec3 tauZenith = cfg.rayleighExt * 8000.0f + Vec3{ mieTau, mieTau, mieTau } + cfg.ozoneExt * 15000.0f;
+    const Vec3 tauZenith = (cfg.rayleighExt * 8000.0f + Vec3{ mieTau, mieTau, mieTau } + cfg.ozoneExt * 15000.0f) *
+                           atmoScale;
     u->proceduralSkyAtmoExtinction[0] = tauZenith.x;
     u->proceduralSkyAtmoExtinction[1] = tauZenith.y;
     u->proceduralSkyAtmoExtinction[2] = tauZenith.z;
@@ -372,10 +378,11 @@ inline void PopulateAaaCelestialUniform(const RhiProceduralSkyPass::Params &p,
 
 } // namespace skymath
 
-inline void PopulateProceduralSkyCelestialUniform(const RhiProceduralSkyPass::Params &p,
-                                                uint32_t skyType,
-                                                bool renderUiOnly,
-                                                ShGlobalUniform *u)
+inline void PopulateProceduralSkyCosmicUniform(const RhiProceduralSkyPass::Params &p,
+                                               const RhiProceduralSkyPass::CosmicParams &cp,
+                                               uint32_t skyType,
+                                               bool renderUiOnly,
+                                               ShGlobalUniform *u)
 {
     if (u == nullptr)
     {
@@ -388,6 +395,13 @@ inline void PopulateProceduralSkyCelestialUniform(const RhiProceduralSkyPass::Pa
     std::memset(u->proceduralSkyMoonColorPhase, 0, sizeof(u->proceduralSkyMoonColorPhase));
     std::memset(u->proceduralSkyStarParams, 0, sizeof(u->proceduralSkyStarParams));
     std::memset(u->proceduralSkyAtmoExtinction, 0, sizeof(u->proceduralSkyAtmoExtinction));
+    std::memset(u->proceduralSkyCosmicMeta, 0, sizeof(u->proceduralSkyCosmicMeta));
+    std::memset(u->proceduralPlanetDirRadius, 0, sizeof(u->proceduralPlanetDirRadius));
+    std::memset(u->proceduralPlanetAlbedoSeed, 0, sizeof(u->proceduralPlanetAlbedoSeed));
+    std::memset(u->proceduralPlanetAtmo, 0, sizeof(u->proceduralPlanetAtmo));
+    std::memset(u->proceduralPlanetRingNormalInner, 0, sizeof(u->proceduralPlanetRingNormalInner));
+    std::memset(u->proceduralPlanetRingColorOuter, 0, sizeof(u->proceduralPlanetRingColorOuter));
+    std::memset(u->proceduralPlanetMeta, 0, sizeof(u->proceduralPlanetMeta));
 
     if (renderUiOnly || skyType != SKY_TYPE_PROCEDURAL)
     {
@@ -411,6 +425,10 @@ inline void PopulateProceduralSkyCelestialUniform(const RhiProceduralSkyPass::Pa
     u->proceduralSkySunDirRadius[2] = sunDir.z;
     u->proceduralSkySunDirRadius[3] = sunAngRad;
 
+    const float spaceFactor = skymath::Saturate(cp.cosmicPrimary[3]);
+    const float atmoScale = skymath::Saturate(1.0f - spaceFactor);
+    float zenithLuma = 0.0f;
+
     if (!aaaMode)
     {
         const skymath::Vec3 sunCol = skymath::MaxVec(sunTint * (sunIntensity * sunAmount * multiplier), 0.0f);
@@ -418,10 +436,39 @@ inline void PopulateProceduralSkyCelestialUniform(const RhiProceduralSkyPass::Pa
         u->proceduralSkySunColorMode[1] = sunCol.y;
         u->proceduralSkySunColorMode[2] = sunCol.z;
         u->proceduralSkySunColorMode[3] = 0.0f;
-        return;
+    }
+    else
+    {
+        skymath::PopulateAaaCelestialUniform(p, sunDir, sunTint, atmoScale, zenithLuma, u);
     }
 
-    skymath::PopulateAaaCelestialUniform(p, sunDir, sunTint, u);
+    const bool hasCosmicBackdrop = cp.cosmicConfig[0] > 0.5f && cp.cosmicConfig[1] > 0.0f;
+    const float atmoStarSuppress = (!hasCosmicBackdrop && spaceFactor <= 1.0e-4f)
+        ? 1.0f
+        : skymath::Saturate(atmoScale * skymath::Saturate(zenithLuma * 8.0f));
+    const float atmoDayFloor = aaaMode ? skymath::Saturate(zenithLuma * 2.5f) : 1.0f;
+
+    u->proceduralSkyCosmicMeta[0] = hasCosmicBackdrop ? cp.cosmicConfig[0] : 0.0f;
+    u->proceduralSkyCosmicMeta[1] = atmoStarSuppress;
+    u->proceduralSkyCosmicMeta[2] = atmoDayFloor;
+    u->proceduralSkyCosmicMeta[3] = cp.cirrusMotion[3];
+
+    static_assert(sizeof(u->proceduralPlanetDirRadius) == sizeof(cp.planetDirRadius), "planet array size");
+    std::memcpy(u->proceduralPlanetDirRadius, cp.planetDirRadius, sizeof(u->proceduralPlanetDirRadius));
+    std::memcpy(u->proceduralPlanetAlbedoSeed, cp.planetAlbedoSeed, sizeof(u->proceduralPlanetAlbedoSeed));
+    std::memcpy(u->proceduralPlanetAtmo, cp.planetAtmo, sizeof(u->proceduralPlanetAtmo));
+    std::memcpy(u->proceduralPlanetRingNormalInner, cp.planetRingNormalInner, sizeof(u->proceduralPlanetRingNormalInner));
+    std::memcpy(u->proceduralPlanetRingColorOuter, cp.planetRingColorOuter, sizeof(u->proceduralPlanetRingColorOuter));
+    std::memcpy(u->proceduralPlanetMeta, cp.planetMeta, sizeof(u->proceduralPlanetMeta));
+}
+
+inline void PopulateProceduralSkyCelestialUniform(const RhiProceduralSkyPass::Params &p,
+                                                uint32_t skyType,
+                                                bool renderUiOnly,
+                                                ShGlobalUniform *u)
+{
+    const RhiProceduralSkyPass::CosmicParams emptyCosmic = {};
+    PopulateProceduralSkyCosmicUniform(p, emptyCosmic, skyType, renderUiOnly, u);
 }
 
 } // namespace qray

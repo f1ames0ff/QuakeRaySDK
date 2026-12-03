@@ -112,4 +112,65 @@ void main()
         evalProbeStarPeak(sunsetDir, float3(0.0, 1.0, 0.0), float3(-0.05, 0.0, 1.0), sunsetEnv.rgb, sunsetEnv.a),
         evalProbeStarPeak(sunsetDir, float3(0.0, 1.0, 0.0), float3(-0.05, 0.0, 1.0), sunsetEnv.rgb * 0.30, 0.30),
         sunsetEnv.r + sunsetEnv.g + sunsetEnv.b);
+
+    PlanetBodyDesc gasBody;
+    gasBody.direction = float3(0.0, 0.0, 1.0);
+    gasBody.angularRadius = 0.2;
+    gasBody.albedoTint = float3(0.9, 0.75, 0.5);
+    gasBody.seed = 2.0;
+    gasBody.atmosphereColor = float3(0.45, 0.72, 1.0);
+    gasBody.atmosphereDensity = 1.0;
+    gasBody.ringNormal = normalize(float3(0.0, 0.85, 0.52));
+    gasBody.ringInnerMul = 1.35;
+    gasBody.ringColor = float3(0.9, 0.85, 0.75);
+    gasBody.ringOuterMul = 2.35;
+    gasBody.surfaceType = 1;
+    gasBody.ringsEnabled = true;
+
+    float3 litPlanetRgb;
+    float litPlanetAlpha;
+    // Observer sits at origin looking +Z toward planet center (0,0,1), so the front surface
+    // normal points -Z; a full-phase sun illuminating the front hemisphere lies at (0,0,-1).
+    evalProceduralSinglePlanet(float3(0.0, 0.0, 1.0), float3(0.0, 0.0, -1.0),
+                               gasBody, 0.00075, litPlanetRgb, litPlanetAlpha);
+
+    PlanetBodyDesc volcBody = gasBody;
+    volcBody.surfaceType = 2;
+    volcBody.ringsEnabled = false;
+    volcBody.atmosphereDensity = 0.0;
+    float volcNightPeakRed = 0.0;
+    for (int py = -4; py <= 4; ++py)
+    {
+        for (int px = -4; px <= 4; ++px)
+        {
+            float3 vDir = normalize(float3(float(px) * 0.025, float(py) * 0.025, 1.0));
+            float3 vRgb;
+            float vAlpha;
+            evalProceduralSinglePlanet(vDir, float3(0.0, 0.0, 1.0),
+                                       volcBody, 0.00075, vRgb, vAlpha);
+            volcNightPeakRed = max(volcNightPeakRed, vRgb.r);
+        }
+    }
+    probeOutput[6] = float4(
+        dot(litPlanetRgb, float3(0.2126, 0.7152, 0.0722)),
+        litPlanetAlpha,
+        volcNightPeakRed,
+        evalProceduralLocalStarVisibility(float3(0.5, 0.5, 0.5), 1.0, 1.0, 1.0, 0.0));
+
+    PlanetBodyDesc ringBody = gasBody;
+    ringBody.ringNormal = float3(0.0, 0.0, 1.0);
+    float3 ringDir = normalize(float3(1.62 * sin(0.2), 0.0, 1.0));
+    float3 ringLitRgb;
+    float ringLitAlpha;
+    evalProceduralSinglePlanet(ringDir, normalize(float3(0.6, 0.0, 0.8)),
+                               ringBody, 0.00075, ringLitRgb, ringLitAlpha);
+    float3 ringShadRgb;
+    float ringShadAlpha;
+    evalProceduralSinglePlanet(ringDir, normalize(float3(-1.0, 0.0, 0.0)),
+                               ringBody, 0.00075, ringShadRgb, ringShadAlpha);
+    probeOutput[7] = float4(
+        ringLitRgb.r,
+        ringShadRgb.r,
+        evalPlanetRingPattern(1.60, 1.35, 2.35, 0.005),
+        evalPlanetRingPattern(1.93, 1.35, 2.35, 0.005));
 }
