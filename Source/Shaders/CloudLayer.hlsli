@@ -27,7 +27,7 @@ static const float CLOUD_BASE_RAKE = 0.15;
 static const float CLOUD_EXTINCTION = 8.0;
 static const float CLOUD_LIGHT_CONE = 0.15;
 static const int   CLOUD_SUN_STEPS_MAX = 64;
-static const int   CLOUD_SHADOW_STEPS = 32;
+static const int   CLOUD_SHADOW_STEPS = 16;
 static const float CLOUD_SEQUENCE_STEP = 0.6180339887;
 static const float2 CLOUD_SUN_SAMPLE_PHASES[CLOUD_SUN_STEPS_MAX] =
 {
@@ -352,4 +352,260 @@ float cloudLineOfSightTransmittance(CloudLayer layer, float3 origin, float3 dir)
     }
 
     return exp(-tau);
+}
+
+float cloudShapeSample3D(float3 p, CloudLayer layer,
+                         Texture3D<float4> shapeTex, SamplerState noiseSampler)
+{
+    float3 q = float3(p.xy + layer.wind, p.z / CLOUD_VERTICAL_STRETCH) * layer.frequency;
+    // Rotate horizontally by (0.8, 0.6) so periodic LUT seams never align with cardinal axes.
+    float2 qRot = float2(q.x * 0.8 + q.y * 0.6, q.y * 0.8 - q.x * 0.6);
+    float3 uvw = float3(qRot * 0.105, q.z * 0.125);
+
+    float4 baseSample = shapeTex.SampleLevel(noiseSampler, uvw, 0.0);
+    float fbmHigh = dot(baseSample.gba, float3(0.625, 0.25, 0.125));
+    float rawShape = saturate(lerp(baseSample.r, baseSample.r * 0.55 + fbmHigh * 0.45, 0.55));
+    float z = (rawShape - CLOUD_NOISE_MEAN) / CLOUD_NOISE_SIGMA;
+    return clamp(0.5 + 0.5 * z / sqrt(1.0 + z * z), 0.0, 1.0);
+}
+
+void cloudDensityCoarseParts3D(CloudLayer layer, float3 p,
+                               Texture3D<float4> shapeTex, SamplerState noiseSampler,
+                               out float outBaseD, out float outProfile)
+{
+    outBaseD = 0.0;
+    outProfile = 0.0;
+    float h = (p.z - layer.altitude) / layer.thickness;
+    if (h <= 0.0 || h >= 1.0)
+    {
+        return;
+    }
+
+    float shape = cloudShapeSample3D(p, layer, shapeTex, noiseSampler);
+    float profile = cloudHeightProfile(h + shape * CLOUD_BASE_RAKE);
+    if (profile <= 0.0)
+    {
+        return;
+    }
+
+    float d = (shape - layer.coverage) / max(1.0 - layer.coverage, 1.0e-3);
+    d = pow(clamp(d, 0.0, 1.0), CLOUD_SHAPE_POWER);
+    outBaseD = d;
+    outProfile = profile;
+}
+
+float cloudApplyDetail3D(CloudLayer layer, float3 p, float baseD, float profile,
+                         Texture3D<float4> detailTex, SamplerState noiseSampler)
+{
+    if (baseD <= 0.0 || profile <= 0.0)
+    {
+        return 0.0;
+    }
+
+    float3 qDet = float3(p.xy + layer.wind, p.z * 0.75 / CLOUD_VERTICAL_STRETCH) *
+                  layer.frequency * CLOUD_DETAIL_FREQUENCY;
+    float3 detUvw = float3(qDet.xy * 0.25, qDet.z * 0.25);
+    float4 detailSample = detailTex.SampleLevel(noiseSampler, detUvw, 0.0);
+    float zDet = (detailSample.a - CLOUD_NOISE_MEAN) / 0.14;
+    float detailShape = clamp(0.5 + 0.5 * zDet / sqrt(1.0 + zDet * zDet), 0.0, 1.0);
+    float edgeWeight = lerp(detailShape, 1.0 - detailShape, clamp(baseD * 1.5, 0.0, 1.0));
+    float erosion = layer.detail * edgeWeight;
+    float d = clamp((baseD - erosion) / max(1.0 - erosion, 1.0e-3), 0.0, 1.0);
+    return d * profile;
+}
+
+float cloudDensity3D(CloudLayer layer, float3 p, bool detail,
+                     Texture3D<float4> shapeTex, Texture3D<float4> detailTex,
+                     SamplerState noiseSampler)
+{
+    float baseD;
+    float profile;
+    cloudDensityCoarseParts3D(layer, p, shapeTex, noiseSampler, baseD, profile);
+    if (baseD <= 0.0 || profile <= 0.0)
+    {
+        return 0.0;
+    }
+
+    if (detail)
+    {
+        return cloudApplyDetail3D(layer, p, baseD, profile, detailTex, noiseSampler);
+    }
+
+    return baseD * profile;
+}
+
+float cloudSunDepth3D(CloudLayer layer, float3 p, float3 sunDir, int steps, int slices,
+                      Texture3D<float4> shapeTex, Texture3D<float4> detailTex,
+                      SamplerState noiseSampler)
+{
+    steps = clamp(steps, 1, CLOUD_SUN_STEPS_MAX);
+    slices = max(slices, 2);
+
+    if (sunDir.z < -0.055)
+    {
+        return 0.0;
+    }
+
+    if (sunDir.z < 0.12)
+    {
+        int grazingSteps = min(steps, 16);
+        float maxLen = sunDir.z > 0.02
+            ? min((layer.altitude + layer.thickness - p.z) / sunDir.z, layer.thickness * 4.5)
+            : layer.thickness * 4.5;
+        maxLen = max(maxLen, 0.0);
+        float dt = maxLen / (float)grazingSteps;
+        float3 tangent;
+        float3 bitangent;
+        float sampleStep;
+        cloudSunSampleBasis(sunDir, dt, tangent, bitangent, sampleStep);
+
+        float column = 0.0;
+        for (int i = 0; i < grazingSteps; i++)
+        {
+            float3 samplePos = cloudSunSample(p, sunDir, ((float)i + 0.5) * dt,
+                                              tangent, bitangent, sampleStep, i);
+            if (samplePos.z <= layer.altitude || samplePos.z >= layer.altitude + layer.thickness)
+            {
+                continue;
+            }
+            column += cloudDensity3D(layer, samplePos, false, shapeTex, detailTex, noiseSampler) * dt;
+        }
+        return cloudOpticalDepth(layer, column);
+    }
+
+    float height = clamp((p.z - layer.altitude) / layer.thickness, 0.0, 1.0);
+
+    float dt = layer.thickness / max(sunDir.z, 1.0e-3) / (float)steps;
+    float3 base = p + sunDir * ((layer.altitude - p.z) / max(sunDir.z, 1.0e-3));
+    float3 tangent;
+    float3 bitangent;
+    float sampleStep;
+    cloudSunSampleBasis(sunDir, dt, tangent, bitangent, sampleStep);
+
+    float slice = height * (float)(slices - 1);
+    float low = floor(slice) / (float)(slices - 1);
+    float high = min(low + 1.0 / (float)(slices - 1), 1.0);
+    float through = slice - floor(slice);
+
+    float columnLow = 0.0;
+    float columnHigh = 0.0;
+
+    for (int i = 0; i < steps; i++)
+    {
+        float column = cloudDensity3D(
+            layer, cloudSunSample(base, sunDir, ((float)i + 0.5) * dt,
+                                  tangent, bitangent, sampleStep, i),
+            false, shapeTex, detailTex, noiseSampler) * dt;
+        float step = (float)(i + 1);
+        columnLow  += column * clamp(step - low * (float)steps, 0.0, 1.0);
+        columnHigh += column * clamp(step - high * (float)steps, 0.0, 1.0);
+    }
+
+    return cloudOpticalDepth(layer, lerp(columnLow, columnHigh, through));
+}
+
+float cloudLineOfSightTransmittance3D(CloudLayer layer, float3 origin, float3 dir,
+                                      Texture3D<float4> shapeTex, Texture3D<float4> detailTex,
+                                      SamplerState noiseSampler)
+{
+    if (dir.z <= 0.0 || layer.coverage >= 1.0 || layer.density <= 0.0)
+    {
+        return 1.0;
+    }
+
+    float tIn = layer.altitude / dir.z;
+    float tOut = min((layer.altitude + layer.thickness) / dir.z, tIn + layer.thickness * 12.0);
+    const int DISC_STEPS = 28;
+    const float GROWTH = 1.045;
+    float span = (pow(GROWTH, (float)DISC_STEPS) - 1.0) / (GROWTH - 1.0);
+    float step = (tOut - tIn) / span;
+    float t = tIn;
+    float tau = 0.0;
+
+    for (int i = 0; i < DISC_STEPS; i++)
+    {
+        float ts = t + step * 0.5;
+        float3 p = float3(dir.x * ts + origin.x, dir.y * ts + origin.y, dir.z * ts);
+        float d = cloudDensity3D(layer, p, true, shapeTex, detailTex, noiseSampler);
+        if (d > 1.0e-3)
+        {
+            tau += cloudOpticalDepth(layer, d) * step;
+            if (tau > 10.0)
+            {
+                return 0.0;
+            }
+        }
+        t += step;
+        step *= GROWTH;
+    }
+
+    return exp(-tau);
+}
+
+// High-altitude planar ice-crystal cirrus layer evaluated with 3D LUT domain-warped wisps.
+float4 evalCirrusCloudLayer(float3 dir,
+                            float2 anchorXY,
+                            float timeSeconds,
+                            float windSpeed,
+                            float altitudeMeters,
+                            float coverage,
+                            float density,
+                            float3 sunDir,
+                            float3 sunLightColor,
+                            float3 moonDir,
+                            float3 moonLightColor,
+                            float3 ambientSkyColor,
+                            Texture3D<float4> shapeTex,
+                            SamplerState noiseSampler)
+{
+    if (dir.z <= 0.025 || density <= 0.0 || coverage >= 0.999)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    float horizonFade = smoothstep(0.025, 0.14, dir.z);
+    float alt = max(altitudeMeters, 50.0);
+    float dist = min(alt / dir.z, alt * 14.0);
+    float2 worldXY = anchorXY + dir.xy * dist;
+    float2 wind = float2(0.75, 0.30) * (timeSeconds * windSpeed);
+    float invScale = 1.0 / max(alt * 1.4, 1.0);
+
+    float2 p = (worldXY + wind) * invScale;
+    float2 windDir = float2(0.89442719, 0.44721360);
+    float2 crossDir = float2(-windDir.y, windDir.x);
+    float along = dot(p, windDir);
+    float across = dot(p, crossDir);
+
+    float macroPatch = shapeTex.SampleLevel(noiseSampler, float3(along * 0.16, across * 0.22, 0.13), 0.0).r;
+    float shearWarp = shapeTex.SampleLevel(noiseSampler, float3(along * 0.28 + 0.31, across * 0.34 + 0.17, 0.47), 0.0).r - 0.5;
+    float hookedAcross = across + shearWarp * 0.55 + (macroPatch - 0.5) * 0.35;
+
+    float streak1 = shapeTex.SampleLevel(noiseSampler, float3(along * 0.24, hookedAcross * 1.35, 0.29), 0.0).r;
+    float streak2 = shapeTex.SampleLevel(noiseSampler, float3(along * 0.52 + 0.19, hookedAcross * 2.85 + streak1 * 0.22, 0.63), 0.0).r;
+    float streak3 = shapeTex.SampleLevel(noiseSampler, float3(along * 1.05 + 0.41, hookedAcross * 5.20 - streak2 * 0.18, 0.83), 0.0).r;
+
+    float wisp = streak1 * 0.50 + streak2 * 0.32 + streak3 * 0.18;
+    float patchMask = smoothstep(0.28, 0.68, macroPatch);
+    float wispField = saturate(wisp * (0.48 + 0.62 * patchMask));
+
+    float thresh = lerp(0.22, 0.74, clamp(coverage, 0.0, 0.99));
+    float alphaBase = smoothstep(thresh, min(thresh + 0.24, 0.995), wispField);
+    alphaBase = alphaBase * alphaBase * (3.0 - 2.0 * alphaBase);
+    float cirrusAlpha = saturate(alphaBase * clamp(density, 0.0, 2.5) * horizonFade * 0.65);
+    if (cirrusAlpha <= 1.0e-4)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    float muSun = dot(dir, sunDir);
+    float forwardScatter = pow(saturate(muSun * 0.5 + 0.5), 4.0) * 0.85 + 0.28;
+    float muMoon = dot(dir, moonDir);
+    float moonScatter = pow(saturate(muMoon * 0.5 + 0.5), 3.0) * 0.45 + 0.25;
+
+    float3 scatterColor =
+        sunLightColor * forwardScatter +
+        moonLightColor * moonScatter +
+        ambientSkyColor * 0.55;
+
+    return float4(scatterColor * cirrusAlpha, 1.0 - cirrusAlpha);
 }

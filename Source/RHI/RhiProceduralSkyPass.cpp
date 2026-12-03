@@ -35,8 +35,9 @@ namespace
 // The engine blobs, by the file names the shader build writes.
 const char *const SKY_SHADER_FILE_NAME = "CmProceduralSky.comp.spv";
 const char *const ATMO_SHADER_FILE_NAME = "CmAtmosphereLut.comp.spv";
+const char *const COSMIC_SHADER_FILE_NAME = "CmCosmicBackdrop.comp.spv";
 
-// The workgroup size of both compute shaders: [numthreads(16, 16, 1)].
+// The workgroup size of all sky compute shaders: [numthreads(16, 16, 1)].
 constexpr uint32_t SKY_GROUP_SIZE = 16;
 
 // Set 0 raw bindings of CmProceduralSky.comp.hlsl.
@@ -47,11 +48,20 @@ constexpr uint32_t SKY_CLOUD_LAYER_SRV_SLOT = 3;
 constexpr uint32_t SKY_CLOUD_LAYER_SAMPLER_SLOT = 4;
 constexpr uint32_t SKY_ATMO_SKY_SRV_SLOT = 5;
 constexpr uint32_t SKY_ATMO_TRANS_SRV_SLOT = 6;
+constexpr uint32_t SKY_COSMIC_PARAMS_CB_SLOT = 7;
+constexpr uint32_t SKY_COSMIC_SRV_SLOT = 8;
+constexpr uint32_t SKY_SHAPE_NOISE_SRV_SLOT = 9;
+constexpr uint32_t SKY_DETAIL_NOISE_SRV_SLOT = 10;
+constexpr uint32_t SKY_NOISE_SAMPLER_SLOT = 11;
 
 // Set 0 raw bindings of CmAtmosphereLut.comp.hlsl.
 constexpr uint32_t ATMO_SKY_UAV_SLOT = 0;
 constexpr uint32_t ATMO_PARAMS_CB_SLOT = 1;
 constexpr uint32_t ATMO_TRANS_UAV_SLOT = 2;
+
+// Set 0 raw bindings of CmCosmicBackdrop.comp.hlsl.
+constexpr uint32_t COSMIC_UAV_SLOT = 0;
+constexpr uint32_t COSMIC_PARAMS_CB_SLOT = 1;
 
 struct SkySetInputs
 {
@@ -62,6 +72,11 @@ struct SkySetInputs
     nvrhi::ISampler *cloudLayerSampler = nullptr;
     nvrhi::ITexture *atmoSky = nullptr;
     nvrhi::ITexture *atmoTrans = nullptr;
+    nvrhi::IBuffer *cosmicParamsBuffer = nullptr;
+    nvrhi::ITexture *cosmicCubemap = nullptr;
+    nvrhi::ITexture *shapeNoise = nullptr;
+    nvrhi::ITexture *detailNoise = nullptr;
+    nvrhi::ISampler *noiseSampler = nullptr;
 };
 
 nvrhi::VulkanBindingOffsets ZeroBindingOffsets()
@@ -117,9 +132,46 @@ nvrhi::TextureHandle CreatePlaceholderCloudLayer(nvrhi::IDevice *device)
     return rhi::createTexture(device, desc, "RhiProceduralSkyPass placeholder cloud layer (RGBA16F 1)");
 }
 
+nvrhi::TextureHandle CreatePlaceholderNoise3D(nvrhi::IDevice *device)
+{
+    nvrhi::TextureDesc desc;
+    desc.dimension = nvrhi::TextureDimension::Texture3D;
+    desc.format = nvrhi::Format::RGBA8_UNORM;
+    desc.width = 1;
+    desc.height = 1;
+    desc.depth = 1;
+    desc.mipLevels = 1;
+    desc.sampleCount = 1;
+    desc.isShaderResource = true;
+    desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    desc.keepInitialState = true;
+
+    nvrhi::TextureHandle tex = rhi::createTexture(
+        device, desc, "RhiProceduralSkyPass placeholder 3D noise (RGBA8 1^3)");
+    if (tex == nullptr)
+    {
+        return nullptr;
+    }
+
+    nvrhi::CommandListHandle cmd = device->createCommandList();
+    if (cmd == nullptr)
+    {
+        return nullptr;
+    }
+
+    const uint8_t midNoise[4] = { 128u, 128u, 128u, 128u };
+    cmd->open();
+    cmd->writeTexture(tex, 0, 0, midNoise, 4, 4);
+    cmd->setTextureState(tex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    cmd->close();
+    device->executeCommandList(cmd, nvrhi::CommandQueue::Graphics);
+    device->waitForIdle();
+    return tex;
+}
+
 nvrhi::BindingSetHandle CreateSkySet(nvrhi::IDevice *device,
-                                    nvrhi::IBindingLayout *pLayout,
-                                    const SkySetInputs &inputs)
+                                     nvrhi::IBindingLayout *pLayout,
+                                     const SkySetInputs &inputs)
 {
     const nvrhi::TextureSubresourceSet subresources(
         nvrhi::MipLevel(0), nvrhi::MipLevel(1),
@@ -137,6 +189,11 @@ nvrhi::BindingSetHandle CreateSkySet(nvrhi::IDevice *device,
     setDesc.addItem(nvrhi::BindingSetItem::Sampler(SKY_CLOUD_LAYER_SAMPLER_SLOT, inputs.cloudLayerSampler));
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_ATMO_SKY_SRV_SLOT, inputs.atmoSky));
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_ATMO_TRANS_SRV_SLOT, inputs.atmoTrans));
+    setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(SKY_COSMIC_PARAMS_CB_SLOT, inputs.cosmicParamsBuffer));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_COSMIC_SRV_SLOT, inputs.cosmicCubemap));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_SHAPE_NOISE_SRV_SLOT, inputs.shapeNoise));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_DETAIL_NOISE_SRV_SLOT, inputs.detailNoise));
+    setDesc.addItem(nvrhi::BindingSetItem::Sampler(SKY_NOISE_SAMPLER_SLOT, inputs.noiseSampler));
 
     return device->createBindingSet(setDesc, pLayout);
 }
@@ -159,6 +216,24 @@ nvrhi::BindingSetHandle CreateAtmoSet(nvrhi::IDevice *device,
     setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
         ATMO_TRANS_UAV_SLOT, pAtmoTrans, nvrhi::Format::RGBA16_FLOAT, subresources,
         nvrhi::TextureDimension::Texture2DArray));
+
+    return device->createBindingSet(setDesc, pLayout);
+}
+
+nvrhi::BindingSetHandle CreateCosmicSet(nvrhi::IDevice *device,
+                                       nvrhi::IBindingLayout *pLayout,
+                                       nvrhi::ITexture *pCosmicOut,
+                                       nvrhi::IBuffer *pCosmicParamsBuffer)
+{
+    const nvrhi::TextureSubresourceSet subresources(
+        nvrhi::MipLevel(0), nvrhi::MipLevel(1),
+        nvrhi::ArraySlice(0), nvrhi::TextureSubresourceSet::AllArraySlices);
+
+    nvrhi::BindingSetDesc setDesc;
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+        COSMIC_UAV_SLOT, pCosmicOut, nvrhi::Format::RGBA16_FLOAT, subresources,
+        nvrhi::TextureDimension::Texture2DArray));
+    setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(COSMIC_PARAMS_CB_SLOT, pCosmicParamsBuffer));
 
     return device->createBindingSet(setDesc, pLayout);
 }
@@ -189,20 +264,31 @@ RhiProceduralSkyPass::~RhiProceduralSkyPass()
     {
         skySets[frameIndex] = nullptr;
         atmoSets[frameIndex] = nullptr;
+        cosmicSets[frameIndex] = nullptr;
         paramsBuffers[frameIndex] = nullptr;
+        cosmicParamsBuffers[frameIndex] = nullptr;
     }
 
     skySampler = nullptr;
+    cosmicCubemapTexture = nullptr;
     atmoTransTexture = nullptr;
     atmoSkyTexture = nullptr;
     environmentTexture = nullptr;
     cubemapTexture = nullptr;
+    cosmicPipeline = nullptr;
     atmoPipeline = nullptr;
     skyPipeline = nullptr;
+    cosmicLayout = nullptr;
     atmoLayout = nullptr;
     skyLayout = nullptr;
+    cosmicShader = nullptr;
     atmoShader = nullptr;
     skyShader = nullptr;
+    placeholderNoise3D = nullptr;
+    cloudShapeNoiseTexture = nullptr;
+    cloudDetailNoiseTexture = nullptr;
+    cloudNoiseSampler = nullptr;
+    cloudNoiseReal = false;
     placeholderCloudLayer = nullptr;
     cloudLayerSampler = nullptr;
     cloudLayerTexture = nullptr;
@@ -229,6 +315,15 @@ bool RhiProceduralSkyPass::CreateShadersAndLayouts()
         return false;
     }
 
+    cosmicShader = rhi::loadShader(device, shaderFolderPath + COSMIC_SHADER_FILE_NAME,
+                                   nvrhi::ShaderType::Compute, COSMIC_SHADER_FILE_NAME);
+    if (cosmicShader == nullptr)
+    {
+        LogMessage(print, std::string("Warning: RHI: cannot load the cosmic backdrop shader \"") +
+                              shaderFolderPath + COSMIC_SHADER_FILE_NAME + "\"");
+        return false;
+    }
+
     const nvrhi::VulkanBindingOffsets zeroOffsets = ZeroBindingOffsets();
     {
         nvrhi::BindingLayoutDesc desc;
@@ -241,6 +336,11 @@ bool RhiProceduralSkyPass::CreateShadersAndLayouts()
         desc.addItem(nvrhi::BindingLayoutItem::Sampler(SKY_CLOUD_LAYER_SAMPLER_SLOT));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_ATMO_SKY_SRV_SLOT));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_ATMO_TRANS_SRV_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(SKY_COSMIC_PARAMS_CB_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_COSMIC_SRV_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_SHAPE_NOISE_SRV_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_DETAIL_NOISE_SRV_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::Sampler(SKY_NOISE_SAMPLER_SLOT));
         desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)));
         skyLayout = device->createBindingLayout(desc);
     }
@@ -255,7 +355,16 @@ bool RhiProceduralSkyPass::CreateShadersAndLayouts()
         atmoLayout = device->createBindingLayout(desc);
     }
 
-    if (skyLayout == nullptr || atmoLayout == nullptr)
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(zeroOffsets);
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(COSMIC_UAV_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(COSMIC_PARAMS_CB_SLOT));
+        cosmicLayout = device->createBindingLayout(desc);
+    }
+
+    if (skyLayout == nullptr || atmoLayout == nullptr || cosmicLayout == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass binding layouts");
         return false;
@@ -273,9 +382,11 @@ bool RhiProceduralSkyPass::CreateTexturesAndSampler(nvrhi::ITexture *pCloudLayer
         device, ATMO_CUBEMAP_SIZE, 1, false, "RhiProceduralSkyPass atmo sky LUT (RGBA16F 256, 6x1)");
     atmoTransTexture = CreateCubemapTexture(
         device, ATMO_CUBEMAP_SIZE, 1, false, "RhiProceduralSkyPass atmo trans LUT (RGBA16F 256, 6x1)");
+    cosmicCubemapTexture = CreateCubemapTexture(
+        device, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS, false, "RhiProceduralSkyPass cosmic cubemap (RGBA16F 1024, 6x11)");
 
     if (cubemapTexture == nullptr || environmentTexture == nullptr ||
-        atmoSkyTexture == nullptr || atmoTransTexture == nullptr)
+        atmoSkyTexture == nullptr || atmoTransTexture == nullptr || cosmicCubemapTexture == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass cube images");
         return false;
@@ -292,6 +403,17 @@ bool RhiProceduralSkyPass::CreateTexturesAndSampler(nvrhi::ITexture *pCloudLayer
         LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass sampler");
         return false;
     }
+
+    placeholderNoise3D = CreatePlaceholderNoise3D(device);
+    if (placeholderNoise3D == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass 3D noise placeholder");
+        return false;
+    }
+    cloudShapeNoiseTexture = nullptr;
+    cloudDetailNoiseTexture = nullptr;
+    cloudNoiseSampler = skySampler.Get();
+    cloudNoiseReal = false;
 
     cloudLayerTexture = pCloudLayer;
     cloudLayerSampler = pCloudLayerSampler != nullptr ? pCloudLayerSampler : skySampler.Get();
@@ -322,48 +444,59 @@ bool RhiProceduralSkyPass::CreatePipelinesAndPerFrameResources()
         desc.addBindingLayout(atmoLayout);
         atmoPipeline = rhi::createComputePipeline(device, desc, "RhiProceduralSkyPass atmosphere LUT compute");
     }
-    if (skyPipeline == nullptr || atmoPipeline == nullptr)
+    {
+        nvrhi::ComputePipelineDesc desc;
+        desc.setComputeShader(cosmicShader);
+        desc.addBindingLayout(cosmicLayout);
+        cosmicPipeline = rhi::createComputePipeline(device, desc, "RhiProceduralSkyPass cosmic backdrop compute");
+    }
+    if (skyPipeline == nullptr || atmoPipeline == nullptr || cosmicPipeline == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass compute pipelines");
         return false;
     }
 
-    nvrhi::ITexture *const effectiveCloudLayer = cloudLayerReal ? cloudLayerTexture : placeholderCloudLayer.Get();
     for (uint32_t frameIndex = 0; frameIndex < MAX_FRAMES_IN_FLIGHT; frameIndex++)
     {
-        nvrhi::BufferDesc desc;
-        desc.byteSize = sizeof(Params);
-        desc.isConstantBuffer = true;
-        desc.initialState = nvrhi::ResourceStates::CopyDest;
-        desc.keepInitialState = true;
+        {
+            nvrhi::BufferDesc desc;
+            desc.byteSize = sizeof(Params);
+            desc.isConstantBuffer = true;
+            desc.initialState = nvrhi::ResourceStates::CopyDest;
+            desc.keepInitialState = true;
 
-        paramsBuffers[frameIndex] = rhi::createBuffer(
-            device, desc, "RhiProceduralSkyPass params " + std::to_string(frameIndex));
-        if (paramsBuffers[frameIndex] == nullptr)
+            paramsBuffers[frameIndex] = rhi::createBuffer(
+                device, desc, "RhiProceduralSkyPass params " + std::to_string(frameIndex));
+        }
+
+        {
+            nvrhi::BufferDesc desc;
+            desc.byteSize = sizeof(CosmicParams);
+            desc.isConstantBuffer = true;
+            desc.initialState = nvrhi::ResourceStates::CopyDest;
+            desc.keepInitialState = true;
+
+            cosmicParamsBuffers[frameIndex] = rhi::createBuffer(
+                device, desc, "RhiProceduralSkyPass cosmic params " + std::to_string(frameIndex));
+        }
+
+        if (paramsBuffers[frameIndex] == nullptr || cosmicParamsBuffers[frameIndex] == nullptr)
         {
             LogMessage(print, "Warning: RHI: failed to create a procedural-sky pass params buffer");
             return false;
         }
 
-        const SkySetInputs setInputs{
-            cubemapTexture,
-            environmentTexture,
-            paramsBuffers[frameIndex],
-            effectiveCloudLayer,
-            cloudLayerSampler,
-            atmoSkyTexture,
-            atmoTransTexture,
-        };
-        skySets[frameIndex] = CreateSkySet(device, skyLayout, setInputs);
         atmoSets[frameIndex] = CreateAtmoSet(
             device, atmoLayout, atmoSkyTexture, atmoTransTexture, paramsBuffers[frameIndex]);
-        if (skySets[frameIndex] == nullptr || atmoSets[frameIndex] == nullptr)
+        cosmicSets[frameIndex] = CreateCosmicSet(
+            device, cosmicLayout, cosmicCubemapTexture, cosmicParamsBuffers[frameIndex]);
+        if (atmoSets[frameIndex] == nullptr || cosmicSets[frameIndex] == nullptr)
         {
             LogMessage(print, "Warning: RHI: failed to create a procedural-sky pass binding set");
             return false;
         }
     }
-    return true;
+    return RebuildSkySets();
 }
 
 bool RhiProceduralSkyPass::Create(nvrhi::IDevice *pDevice,
@@ -400,6 +533,53 @@ bool RhiProceduralSkyPass::Create(nvrhi::IDevice *pDevice,
     return true;
 }
 
+bool RhiProceduralSkyPass::RebuildSkySets()
+{
+    nvrhi::ITexture *const effectiveLayer =
+        (cloudLayerReal && cloudLayerTexture != nullptr) ? cloudLayerTexture : placeholderCloudLayer.Get();
+    nvrhi::ISampler *const effectiveLayerSampler =
+        cloudLayerSampler != nullptr ? cloudLayerSampler : skySampler.Get();
+    nvrhi::ITexture *const effectiveShape =
+        (cloudNoiseReal && cloudShapeNoiseTexture != nullptr) ? cloudShapeNoiseTexture : placeholderNoise3D.Get();
+    nvrhi::ITexture *const effectiveDetail =
+        (cloudNoiseReal && cloudDetailNoiseTexture != nullptr) ? cloudDetailNoiseTexture : placeholderNoise3D.Get();
+    nvrhi::ISampler *const effectiveNoiseSampler =
+        cloudNoiseSampler != nullptr ? cloudNoiseSampler : skySampler.Get();
+
+    nvrhi::BindingSetHandle nextSets[MAX_FRAMES_IN_FLIGHT];
+    for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
+    {
+        const SkySetInputs setInputs{
+            cubemapTexture,
+            environmentTexture,
+            paramsBuffers[frame],
+            effectiveLayer,
+            effectiveLayerSampler,
+            atmoSkyTexture,
+            atmoTransTexture,
+            cosmicParamsBuffers[frame],
+            cosmicCubemapTexture,
+            effectiveShape,
+            effectiveDetail,
+            effectiveNoiseSampler,
+        };
+        nextSets[frame] = CreateSkySet(device, skyLayout, setInputs);
+        if (nextSets[frame] == nullptr)
+        {
+            return false;
+        }
+    }
+    for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
+    {
+        if (skySets[frame] != nullptr)
+        {
+            frameContext->Retire(skySets[frame]);
+        }
+        skySets[frame] = std::move(nextSets[frame]);
+    }
+    return true;
+}
+
 bool RhiProceduralSkyPass::SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISampler *pSampler)
 {
     if (!created || pTexture == nullptr || pSampler == nullptr)
@@ -410,33 +590,14 @@ bool RhiProceduralSkyPass::SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISamp
     {
         return true;
     }
-    nvrhi::BindingSetHandle nextSets[MAX_FRAMES_IN_FLIGHT];
-    for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
-    {
-        const SkySetInputs setInputs{
-            cubemapTexture,
-            environmentTexture,
-            paramsBuffers[frame],
-            pTexture,
-            pSampler,
-            atmoSkyTexture,
-            atmoTransTexture,
-        };
-        nextSets[frame] = CreateSkySet(device, skyLayout, setInputs);
-        if (nextSets[frame] == nullptr)
-        {
-            return false;
-        }
-    }
-    for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
-    {
-        frameContext->Retire(skySets[frame]);
-        skySets[frame] = std::move(nextSets[frame]);
-    }
     const bool textureChanged = cloudLayerTexture != pTexture;
     cloudLayerTexture = pTexture;
     cloudLayerSampler = pSampler;
     cloudLayerReal = true;
+    if (!RebuildSkySets())
+    {
+        return false;
+    }
     if (textureChanged)
     {
         Invalidate();
@@ -444,19 +605,71 @@ bool RhiProceduralSkyPass::SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISamp
     return true;
 }
 
+bool RhiProceduralSkyPass::SetCloudNoise(nvrhi::ITexture *pShapeTexture,
+                                         nvrhi::ITexture *pDetailTexture,
+                                         nvrhi::ISampler *pNoiseSampler)
+{
+    if (!created || pShapeTexture == nullptr || pDetailTexture == nullptr || pNoiseSampler == nullptr)
+    {
+        return false;
+    }
+    if (cloudNoiseReal && cloudShapeNoiseTexture == pShapeTexture &&
+        cloudDetailNoiseTexture == pDetailTexture && cloudNoiseSampler == pNoiseSampler)
+    {
+        return true;
+    }
+    const bool textureChanged = cloudShapeNoiseTexture != pShapeTexture ||
+                                cloudDetailNoiseTexture != pDetailTexture;
+    cloudShapeNoiseTexture = pShapeTexture;
+    cloudDetailNoiseTexture = pDetailTexture;
+    cloudNoiseSampler = pNoiseSampler;
+    cloudNoiseReal = true;
+    if (!RebuildSkySets())
+    {
+        return false;
+    }
+    if (textureChanged)
+    {
+        Invalidate();
+    }
+    return true;
+}
+
+void RhiProceduralSkyPass::SetCosmicParams(const CosmicParams &params)
+{
+    pendingCosmicParams = params;
+}
+
 void RhiProceduralSkyPass::Invalidate()
 {
     lastParams = {};
     lastStructuralParams = {};
+    lastCosmicParams = {};
+    lastStructuralCosmicParams = {};
     lastAtmoKey = {};
+    lastCosmicKey = {};
     atmoCacheValid = false;
+    cosmicCacheValid = false;
     skyCubeValid = false;
+    nextCirrusFacePhase = 0;
 }
 
 template <size_t N>
 bool FloatsEqual(const float (&a)[N], const float (&b)[N])
 {
     return std::equal(a, a + N, b);
+}
+
+static bool Float4RowsEqual(const float (*a)[4], const float (*b)[4], size_t rowCount)
+{
+    for (size_t i = 0; i < rowCount; ++i)
+    {
+        if (!FloatsEqual(a[i], b[i]))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool RhiProceduralSkyPass::IsAtmoDirty(const Params &params, AtmoCacheKey &outKey) const
@@ -476,12 +689,9 @@ bool RhiProceduralSkyPass::IsAtmoDirty(const Params &params, AtmoCacheKey &outKe
     {
         return true;
     }
-    for (size_t i = 0; i < 18; ++i)
+    if (!Float4RowsEqual(lastAtmoKey.faceBasis, outKey.faceBasis, 18))
     {
-        if (!FloatsEqual(lastAtmoKey.faceBasis[i], outKey.faceBasis[i]))
-        {
-            return true;
-        }
+        return true;
     }
     return !FloatsEqual(lastAtmoKey.sunDirection, outKey.sunDirection) ||
            !FloatsEqual(lastAtmoKey.skyTint, outKey.skyTint) ||
@@ -491,17 +701,39 @@ bool RhiProceduralSkyPass::IsAtmoDirty(const Params &params, AtmoCacheKey &outKe
            !FloatsEqual(lastAtmoKey.atmosphereParams, outKey.atmosphereParams);
 }
 
+bool RhiProceduralSkyPass::IsCosmicDirty(const CosmicParams &params, CosmicBakeKey &outKey) const
+{
+    if (params.cosmicConfig[0] <= 0.5f || params.cosmicConfig[1] <= 0.0f)
+    {
+        return false;
+    }
+    std::memcpy(outKey.faceBasis, params.faceBasis, sizeof(outKey.faceBasis));
+    std::memcpy(outKey.cosmicConfig, params.cosmicConfig, sizeof(outKey.cosmicConfig));
+    std::memcpy(outKey.cosmicPrimary, params.cosmicPrimary, sizeof(outKey.cosmicPrimary));
+    std::memcpy(outKey.cosmicSecondary, params.cosmicSecondary, sizeof(outKey.cosmicSecondary));
+    outKey.celestialRotationRadians = params.cirrusMotion[2];
+    if (!cosmicCacheValid)
+    {
+        return true;
+    }
+    if (!Float4RowsEqual(lastCosmicKey.faceBasis, outKey.faceBasis, 18))
+    {
+        return true;
+    }
+    return !FloatsEqual(lastCosmicKey.cosmicConfig, outKey.cosmicConfig) ||
+           !FloatsEqual(lastCosmicKey.cosmicPrimary, outKey.cosmicPrimary) ||
+           !FloatsEqual(lastCosmicKey.cosmicSecondary, outKey.cosmicSecondary) ||
+           lastCosmicKey.celestialRotationRadians != outKey.celestialRotationRadians;
+}
+
 namespace
 {
 
 bool SkyParamsEqual(const RhiProceduralSkyPass::Params &a, const RhiProceduralSkyPass::Params &b)
 {
-    for (size_t i = 0; i < 18; ++i)
+    if (!Float4RowsEqual(a.faceBasis, b.faceBasis, 18))
     {
-        if (!FloatsEqual(a.faceBasis[i], b.faceBasis[i]))
-        {
-            return false;
-        }
+        return false;
     }
     const float *const lhs[13] = {
         a.sunDirection, a.skyTint, a.skyParams, a.cloudColor, a.cloudParams,
@@ -523,12 +755,42 @@ bool SkyParamsEqual(const RhiProceduralSkyPass::Params &a, const RhiProceduralSk
     return true;
 }
 
+bool CosmicParamsEqual(const RhiProceduralSkyPass::CosmicParams &a,
+                       const RhiProceduralSkyPass::CosmicParams &b)
+{
+    if (!Float4RowsEqual(a.faceBasis, b.faceBasis, 18))
+    {
+        return false;
+    }
+    const float *const lhs[5] = {
+        a.cosmicConfig, a.cosmicPrimary, a.cosmicSecondary, a.cirrusParams, a.cirrusMotion,
+    };
+    const float *const rhs[5] = {
+        b.cosmicConfig, b.cosmicPrimary, b.cosmicSecondary, b.cirrusParams, b.cirrusMotion,
+    };
+    for (size_t i = 0; i < 5; ++i)
+    {
+        if (!std::equal(lhs[i], lhs[i] + 4, rhs[i]))
+        {
+            return false;
+        }
+    }
+    return Float4RowsEqual(a.planetDirRadius, b.planetDirRadius, 4) &&
+           Float4RowsEqual(a.planetAlbedoSeed, b.planetAlbedoSeed, 4) &&
+           Float4RowsEqual(a.planetAtmo, b.planetAtmo, 4) &&
+           Float4RowsEqual(a.planetRingNormalInner, b.planetRingNormalInner, 4) &&
+           Float4RowsEqual(a.planetRingColorOuter, b.planetRingColorOuter, 4) &&
+           Float4RowsEqual(a.planetMeta, b.planetMeta, 4);
+}
+
 struct SkyFaceRangeInputs
 {
     bool skyCubeValid = false;
     bool atmoDirty = false;
+    bool cosmicDirty = false;
     bool cloudsUpdated = false;
     bool cloudsEnabled = false;
+    bool cirrusMoving = false;
     bool structuralMatch = false;
     uint32_t cloudFaceOffset = 0;
     uint32_t cloudFaceCount = RhiProceduralSkyPass::CUBEMAP_FACE_COUNT;
@@ -560,6 +822,35 @@ bool NormalizeSkyParams(RhiProceduralSkyPass::Params &params, bool cloudLayerRea
     return cloudsEnabled;
 }
 
+bool NormalizeCosmicParams(RhiProceduralSkyPass::CosmicParams &cp,
+                           const RhiProceduralSkyPass::Params &p)
+{
+    std::memcpy(cp.faceBasis, p.faceBasis, sizeof(cp.faceBasis));
+    if (cp.cosmicConfig[0] <= 0.5f || cp.cosmicConfig[1] <= 0.0f)
+    {
+        cp.cosmicConfig[0] = 0.0f;
+        cp.cosmicConfig[1] = 0.0f;
+    }
+    const bool cirrusEnabled = cp.cirrusParams[0] > 0.5f &&
+                               cp.cirrusParams[2] > 0.0f &&
+                               cp.cirrusParams[1] < 0.999f;
+    if (!cirrusEnabled)
+    {
+        cp.cirrusParams[0] = 0.0f;
+        cp.cirrusParams[1] = 0.0f;
+        cp.cirrusParams[2] = 0.0f;
+        cp.cirrusParams[3] = 0.0f;
+        cp.cirrusMotion[0] = 0.0f;
+        cp.cirrusMotion[1] = 0.0f;
+        return false;
+    }
+    if (cp.cirrusMotion[0] == 0.0f)
+    {
+        cp.cirrusMotion[1] = 0.0f;
+    }
+    return cp.cirrusMotion[0] != 0.0f;
+}
+
 RhiProceduralSkyPass::Params MakeStructuralSkyParams(const RhiProceduralSkyPass::Params &params)
 {
     RhiProceduralSkyPass::Params structural = params;
@@ -570,16 +861,33 @@ RhiProceduralSkyPass::Params MakeStructuralSkyParams(const RhiProceduralSkyPass:
     return structural;
 }
 
-void ResolveSkyFaceRange(const SkyFaceRangeInputs &in, uint32_t &outOffset, uint32_t &outCount)
+RhiProceduralSkyPass::CosmicParams MakeStructuralCosmicParams(const RhiProceduralSkyPass::CosmicParams &cp)
 {
-    const bool canUsePartialFaces =
-        in.skyCubeValid && !in.atmoDirty && in.cloudsUpdated && in.cloudsEnabled &&
-        in.structuralMatch && in.cloudFaceCount > 0 &&
-        in.cloudFaceOffset < RhiProceduralSkyPass::CUBEMAP_FACE_COUNT;
-    if (canUsePartialFaces)
+    RhiProceduralSkyPass::CosmicParams structural = cp;
+    structural.cirrusMotion[1] = 0.0f;
+    return structural;
+}
+
+void ResolveSkyFaceRange(const SkyFaceRangeInputs &in,
+                         uint32_t &nextCirrusFacePhase,
+                         uint32_t &outOffset,
+                         uint32_t &outCount)
+{
+    const bool canPartial = in.skyCubeValid && !in.atmoDirty && !in.cosmicDirty && in.structuralMatch;
+    if (canPartial && in.cloudsUpdated && in.cloudsEnabled &&
+        in.cloudFaceCount > 0 && in.cloudFaceOffset < RhiProceduralSkyPass::CUBEMAP_FACE_COUNT)
     {
         outOffset = in.cloudFaceOffset;
         outCount = std::min(in.cloudFaceCount, RhiProceduralSkyPass::CUBEMAP_FACE_COUNT - in.cloudFaceOffset);
+        return;
+    }
+    if (canPartial && !in.cloudsEnabled && in.cirrusMoving)
+    {
+        static constexpr uint32_t phaseOffsets[3] = { 0u, 2u, 4u };
+        static constexpr uint32_t phaseCounts[3] = { 2u, 2u, 1u };
+        outOffset = phaseOffsets[nextCirrusFacePhase];
+        outCount = phaseCounts[nextCirrusFacePhase];
+        nextCirrusFacePhase = (nextCirrusFacePhase + 1u) % 3u;
         return;
     }
     outOffset = 0;
@@ -605,18 +913,26 @@ void RhiProceduralSkyPass::Render(nvrhi::ICommandList *pCommandList,
 
     Params params = inParams;
     const bool cloudsEnabled = NormalizeSkyParams(params, cloudLayerReal);
+    CosmicParams cosmicParams = pendingCosmicParams;
+    const bool cirrusMoving = NormalizeCosmicParams(cosmicParams, params);
 
     // No changes since the last dispatch: keep the cached cubemap.
-    if (!cloudsUpdated && skyCubeValid && SkyParamsEqual(lastParams, params))
+    if (!cloudsUpdated && skyCubeValid &&
+        SkyParamsEqual(lastParams, params) && CosmicParamsEqual(lastCosmicParams, cosmicParams))
     {
         return;
     }
 
     const Params structuralParams = MakeStructuralSkyParams(params);
-    const bool structuralMatch = skyCubeValid && SkyParamsEqual(structuralParams, lastStructuralParams);
+    const CosmicParams structuralCosmic = MakeStructuralCosmicParams(cosmicParams);
+    const bool structuralMatch = skyCubeValid &&
+                                 SkyParamsEqual(structuralParams, lastStructuralParams) &&
+                                 CosmicParamsEqual(structuralCosmic, lastStructuralCosmicParams);
 
     lastParams = params;
+    lastCosmicParams = cosmicParams;
     rhi::writeBuffer(pCommandList, paramsBuffers[frameIndex], &params, sizeof(params));
+    rhi::writeBuffer(pCommandList, cosmicParamsBuffers[frameIndex], &cosmicParams, sizeof(cosmicParams));
 
     AtmoCacheKey atmoKey = {};
     const bool atmoDirty = IsAtmoDirty(params, atmoKey);
@@ -635,15 +951,33 @@ void RhiProceduralSkyPass::Render(nvrhi::ICommandList *pCommandList,
         pCommandList->dispatch(atmoGroups, atmoGroups, CUBEMAP_FACE_COUNT);
     }
 
+    CosmicBakeKey cosmicKey = {};
+    const bool cosmicDirty = IsCosmicDirty(cosmicParams, cosmicKey);
+    if (cosmicDirty)
+    {
+        lastCosmicKey = cosmicKey;
+        cosmicCacheValid = true;
+        ++cosmicDispatchCount;
+
+        nvrhi::ComputeState cosmicState;
+        cosmicState.setPipeline(cosmicPipeline);
+        cosmicState.addBindingSet(cosmicSets[frameIndex]);
+        pCommandList->setComputeState(cosmicState);
+
+        const uint32_t cosmicGroups = Utils::GetWorkGroupCount(CUBEMAP_SIZE, SKY_GROUP_SIZE);
+        pCommandList->dispatch(cosmicGroups, cosmicGroups, CUBEMAP_FACE_COUNT);
+        rhi::generateCubemapMips(pCommandList, cosmicCubemapTexture, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS,
+                                 0, CUBEMAP_FACE_COUNT, nvrhi::ResourceStates::NonPixelShaderResource);
+    }
+
     uint32_t faceOffset = 0;
     uint32_t faceCount = CUBEMAP_FACE_COUNT;
     const SkyFaceRangeInputs rangeInputs{
-        skyCubeValid, atmoDirty, cloudsUpdated, cloudsEnabled,
-        structuralMatch, cloudFaceOffset, cloudFaceCount,
+        skyCubeValid, atmoDirty, cosmicDirty, cloudsUpdated, cloudsEnabled,
+        cirrusMoving, structuralMatch, cloudFaceOffset, cloudFaceCount,
     };
-    ResolveSkyFaceRange(rangeInputs, faceOffset, faceCount);
+    ResolveSkyFaceRange(rangeInputs, nextCirrusFacePhase, faceOffset, faceCount);
 
-    // Composite clouds + cached atmosphere LUT at 1024x1024 on active faces, then blit mips 1..10.
     {
         nvrhi::ComputeState state;
         state.setPipeline(skyPipeline);
@@ -662,6 +996,7 @@ void RhiProceduralSkyPass::Render(nvrhi::ICommandList *pCommandList,
                              faceOffset, faceCount, nvrhi::ResourceStates::NonPixelShaderResource);
 
     lastStructuralParams = structuralParams;
+    lastStructuralCosmicParams = structuralCosmic;
     skyCubeValid = true;
     lastSkyFaceOffset = faceOffset;
     lastSkyFaceCount = faceCount;

@@ -38,6 +38,9 @@ struct CmSkyCloudsParams_BT
 [[vk::binding(3, 0), vk::image_format("rgba16f")]] RWTexture2DArray<float4> cloudCubemapOut;
 [[vk::binding(5, 0)]] Texture3D<float> cloudShadowMap;
 [[vk::binding(6, 0)]] SamplerState cloudShadowMap_Sampler;
+[[vk::binding(7, 0)]] Texture3D<float4> cloudShapeNoiseTex;
+[[vk::binding(8, 0)]] Texture3D<float4> cloudDetailNoiseTex;
+[[vk::binding(9, 0)]] SamplerState cloudNoiseSampler;
 [[vk::binding(1, 0)]] ConstantBuffer<CmSkyCloudsParams_BT> params;
 
 #include "CloudLayer.hlsli"
@@ -112,7 +115,7 @@ float cloudCoarseTau(CloudLayer layer, float3 p, float3 lightDir)
         {
             continue;
         }
-        col += cloudDensity(layer, q, false) * dt;
+        col += cloudDensity3D(layer, q, false, cloudShapeNoiseTex, cloudDetailNoiseTex, cloudNoiseSampler) * dt;
     }
 
     return cloudOpticalDepth(layer, col);
@@ -283,18 +286,51 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_Gro
             }
         }
 
-        for (int i = 0; i < viewSteps; i++)
+        int emptyStreak = 0;
+        for (int i = 0; i < viewSteps;)
         {
+            float nextStep = step * CLOUD_STEP_GROWTH;
+            if (emptyStreak >= 3 && (i + 1) < viewSteps)
+            {
+                float tsCoarse = t + (step + nextStep) * 0.5;
+                float3 pCoarse = float3(dir.x * tsCoarse + params.cloudAnchor.x,
+                                        dir.y * tsCoarse + params.cloudAnchor.y,
+                                        dir.z * tsCoarse);
+                float coarseD = 0.0;
+                float coarseProf = 0.0;
+                cloudDensityCoarseParts3D(layer, pCoarse, cloudShapeNoiseTex, cloudNoiseSampler,
+                                          coarseD, coarseProf);
+                if (coarseD * coarseProf <= 1.0e-3)
+                {
+                    t += step + nextStep;
+                    step = nextStep * CLOUD_STEP_GROWTH;
+                    i += 2;
+                    continue;
+                }
+                emptyStreak = 0;
+            }
+
             float offset = frac(jitter + (float)i * CLOUD_SEQUENCE_STEP);
             float ts = t + step * offset;
 
             float3 p = float3(dir.x * ts + params.cloudAnchor.x,
                               dir.y * ts + params.cloudAnchor.y,
                               dir.z * ts);
-            float density = cloudDensity(layer, p, true);
+            float baseD = 0.0;
+            float baseProf = 0.0;
+            cloudDensityCoarseParts3D(layer, p, cloudShapeNoiseTex, cloudNoiseSampler,
+                                      baseD, baseProf);
+            float density = (baseD * baseProf > 1.0e-3)
+                ? cloudApplyDetail3D(layer, p, baseD, baseProf, cloudDetailNoiseTex, cloudNoiseSampler)
+                : 0.0;
 
-            if (density > 1.0e-3)
+            if (density <= 1.0e-3)
             {
+                ++emptyStreak;
+            }
+            else
+            {
+                emptyStreak = 0;
                 float sigma = cloudOpticalDepth(layer, density);
                 float h = (p.z - layer.altitude) / layer.thickness;
                 float solid = density / max(cloudHeightProfile(h), 1.0e-3);
@@ -312,7 +348,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_Gro
                     float marchTau = -1.0;
                     if (blend < 1.0)
                     {
-                        marchTau = cloudSunDepth(layer, p, sunDir, min(CLOUD_SHADOW_STEPS, 8), sunSlices);
+                        marchTau = cloudSunDepth3D(layer, p, sunDir, min(CLOUD_SHADOW_STEPS, 4), sunSlices,
+                                                   cloudShapeNoiseTex, cloudDetailNoiseTex, cloudNoiseSampler);
                     }
                     float sunTau = (marchTau >= 0.0 && blend > 0.0 && mapTau >= 0.0)
                         ? lerp(marchTau, mapTau, blend)
@@ -332,7 +369,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_Gro
                                              cloudMultiScatter(sunTau, multiScatterPhase));
                 }
 
-                if (aaaMode && moonActive)
+                if (aaaMode && moonActive && (!sunActive || sunDir.z < 0.08))
                 {
                     float moonTau = cloudCoarseTau(layer, p, moonDir);
                     float moonVis = exp(-moonTau);
@@ -366,7 +403,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_Gro
             }
 
             t += step;
-            step *= CLOUD_STEP_GROWTH;
+            step = nextStep;
+            ++i;
         }
     }
 

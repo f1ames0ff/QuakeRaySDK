@@ -295,6 +295,32 @@ float3 evalProceduralSkyVisibleRay(float3 direction, float texelFootprint, float
     float moonPhase = globalUniform.proceduralSkyMoonColorPhase.w;
     float cosMoonBound = globalUniform.proceduralSkyAtmoExtinction.w;
 
+    float effZ = 0.5 * (direction.z + sqrt(direction.z * direction.z + 0.0049));
+    float airmass = sqrt(632025.0 * effZ * effZ + 1591.0) - 795.0 * effZ;
+    float3 viewTrans = exp(-globalUniform.proceduralSkyAtmoExtinction.xyz * airmass);
+
+    float planetAlpha = 0.0;
+    if (aaaMode && globalUniform.proceduralSkyCosmicMeta.w > 0.5)
+    {
+        float3 planetRadiance;
+        evalProceduralPlanetSystem(
+            direction, sunDir, int(globalUniform.proceduralSkyCosmicMeta.w + 0.5),
+            globalUniform.proceduralPlanetDirRadius,
+            globalUniform.proceduralPlanetAlbedoSeed,
+            globalUniform.proceduralPlanetAtmo,
+            globalUniform.proceduralPlanetRingNormalInner,
+            globalUniform.proceduralPlanetRingColorOuter,
+            globalUniform.proceduralPlanetMeta,
+            texelFootprint,
+            planetRadiance, planetAlpha);
+        if (planetAlpha > 1.0e-4)
+        {
+            float cosmicOcclude = 1.0 - planetAlpha * (1.0 - saturate(globalUniform.proceduralSkyCosmicMeta.z));
+            result *= lerp(1.0, cosmicOcclude, envAlpha);
+            result += planetRadiance * (viewTrans * envAlpha * globalUniform.skyColorMultiplier);
+        }
+    }
+
     float moonMask = 0.0;
     if (aaaMode && moonRadius > 0.0)
     {
@@ -309,7 +335,13 @@ float3 evalProceduralSkyVisibleRay(float3 direction, float texelFootprint, float
         float disc = evalProceduralSunDiscMask(direction, sunDir, sunAngRad, 1.0, texelFootprint);
         if (disc > 0.0)
         {
-            float sunHorizon = aaaMode ? smoothstep(-0.022, 0.006, direction.z) : 1.0;
+            bool hasAtmoExtinction =
+                (globalUniform.proceduralSkyAtmoExtinction.x +
+                 globalUniform.proceduralSkyAtmoExtinction.y +
+                 globalUniform.proceduralSkyAtmoExtinction.z) > 1.0e-5;
+            float sunHorizon = (aaaMode && hasAtmoExtinction)
+                ? smoothstep(-0.022, 0.006, direction.z)
+                : 1.0;
             result += sunColor * (disc * sunHorizon * envAlpha);
         }
     }
@@ -318,7 +350,8 @@ float3 evalProceduralSkyVisibleRay(float3 direction, float texelFootprint, float
     if (aaaMode && starIntensity > 0.002 && direction.z > -0.02)
     {
         float localStarVis = evalProceduralLocalStarVisibility(
-            envSample.rgb, envAlpha, globalUniform.skyColorMultiplier, starIntensity);
+            envSample.rgb, envAlpha, globalUniform.skyColorMultiplier, starIntensity,
+            globalUniform.proceduralSkyCosmicMeta.y);
         if (localStarVis > 0.002)
         {
             float3 starBase = evalProceduralStarfield(
@@ -330,10 +363,8 @@ float3 evalProceduralSkyVisibleRay(float3 direction, float texelFootprint, float
                 texelFootprint);
             if (max(starBase.r, max(starBase.g, starBase.b)) > 0.0)
             {
-                float effZ = 0.5 * (direction.z + sqrt(direction.z * direction.z + 0.0049));
-                float airmass = sqrt(632025.0 * effZ * effZ + 1591.0) - 795.0 * effZ;
-                float3 viewTrans = exp(-globalUniform.proceduralSkyAtmoExtinction.xyz * airmass);
-                result += starBase * (viewTrans * (1.0 - moonMask) * envAlpha * globalUniform.skyColorMultiplier);
+                result += starBase * (viewTrans * (1.0 - moonMask) * (1.0 - planetAlpha) *
+                                      envAlpha * globalUniform.skyColorMultiplier);
             }
         }
     }
