@@ -67,7 +67,7 @@ bool spProjectStaticMotion(const float3 worldPos, out float2 outMotion)
 bool spEvalTap(const int2 regPix, const int2 tapFg, const int step, const int width, const int height,
                const float3 surfPos, const float3 surfNorm, const float3 surfGeoNorm,
                const float depthCurr, const float roughness, const float planeTol,
-               const bool isFirstPerson,
+               const bool isFirstPerson, const bool isDynamic,
                out float4 outTapSpec, out float outW)
 {
     outTapSpec = (float4)0.0;
@@ -87,8 +87,15 @@ bool spEvalTap(const int2 regPix, const int2 tapFg, const int step, const int wi
     }
 
     const float4 tapPosEnc = g_spSurfacePosition.Load(int3(tapCb, 0));
-    const bool tapFirstPerson = ((asuint(tapPosEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
+    const uint tapFlags = asuint(tapPosEnc.a);
+    const bool tapFirstPerson = ((tapFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
     if (tapFirstPerson != isFirstPerson)
+    {
+        return false;
+    }
+    const bool tapDynamic = ((tapFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u);
+    if (depthCurr > 0.0 && tapDepth > 0.0 && tapDynamic != isDynamic &&
+        abs(depthCurr - tapDepth) > max(0.04 * depthCurr, 0.015))
     {
         return false;
     }
@@ -210,7 +217,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 float4 tapSpec;
                 float w;
                 if (!spEvalTap(regPix, tapFg, step, width, height, surfPos, surfNorm, surfGeoNorm,
-                               depthCurr, roughness, planeTol, isFirstPerson, tapSpec, w))
+                               depthCurr, roughness, planeTol, isFirstPerson, isDynamic, tapSpec, w))
                 {
                     continue;
                 }
@@ -237,7 +244,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 float4 tapSpec;
                 float w;
                 if (!spEvalTap(regPix, tapFg, step, width, height, surfPos, surfNorm, surfGeoNorm,
-                               depthCurr, roughness, planeTol, isFirstPerson, tapSpec, w))
+                               depthCurr, roughness, planeTol, isFirstPerson, isDynamic, tapSpec, w))
                 {
                     continue;
                 }
@@ -333,9 +340,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             {
                 continue;
             }
-            const float prevTag = g_spSurfacePositionPrev.Load(int3(pCb, 0)).a;
-            const bool prevFirstPerson = ((asuint(prevTag) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
-            if (prevFirstPerson != isFirstPerson)
+            const uint prevTagFlags = asuint(g_spSurfacePositionPrev.Load(int3(pCb, 0)).a);
+            const bool prevFirstPerson = ((prevTagFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
+            const bool prevDynamic = ((prevTagFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u);
+            if (prevFirstPerson != isFirstPerson || (depthCurr > 0.0 && prevDynamic != isDynamic))
             {
                 continue;
             }

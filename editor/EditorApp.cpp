@@ -3375,6 +3375,11 @@ void EditorApp::HandleViewportLeftPress(const EditorEvent &event)
         return;
     }
 
+    if (m_editorMode == EditorMode::Light && m_lightTab == 4)
+    {
+        return;
+    }
+
     if (m_editorMode == EditorMode::Light && !m_placingSun && !m_customPlacing &&
         m_customCloning < 0)
     {

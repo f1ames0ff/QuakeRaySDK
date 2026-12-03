@@ -508,8 +508,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 float3  normal_prev = texelFetchNormal_Prev(p);
                 float3  geo_normal_prev = texelFetchNormalGeometry_Prev(p);
                 const float4 surf_pos_prev_enc = framebufSurfacePosition_Prev_Sampled.Load(int3(p, 0));
-                const bool is_first_person_prev = ((asuint(surf_pos_prev_enc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
-                if (validPrimarySurface && (is_first_person_prev != isFirstPersonPrimary))
+                const uint prev_flags = asuint(surf_pos_prev_enc.w);
+                const bool is_first_person_prev = (prev_flags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                const bool is_dynamic_prev = (prev_flags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+                if (validPrimarySurface && (is_first_person_prev != isFirstPersonPrimary || is_dynamic_prev != isDynamicPrimary))
                     continue;
                 float3  surf_pos_prev = surf_pos_prev_enc.xyz;
 
@@ -576,8 +578,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     continue;
 
                 const float4 surfPosPrevEnc = framebufSurfacePosition_Prev_Sampled.Load(int3(p_s, 0));
-                const bool isFirstPersonPrevS = ((asuint(surfPosPrevEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
-                if (validPrimarySurface && (isFirstPersonPrevS != isFirstPersonPrimary))
+                const uint prevFlagsS = asuint(surfPosPrevEnc.w);
+                const bool isFirstPersonPrevS = (prevFlagsS & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                const bool isDynamicPrevS = (prevFlagsS & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+                if (validPrimarySurface && (isFirstPersonPrevS != isFirstPersonPrimary || isDynamicPrevS != isDynamicPrimary))
                     continue;
                 const float3 surfPosPrev = surfPosPrevEnc.xyz;
                 const float3 geo_normal_prev_s = texelFetchNormalGeometry_Prev(p_s);
@@ -653,6 +657,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
                     const int2 mp = ipos + int2(xx, yy);
                     if (mp.x < cb_left || mp.x >= cb_right || mp.y < 0 || mp.y >= height)
+                        continue;
+
+                    float lum_p_sp = 0.0;
+                    float rough_p_sp = 0.0;
+                    bool is_grad_p = false;
+                    bool is_fp_p = false;
+                    get_shared_spec_data(groupThreadID, int2(xx, yy), lum_p_sp, rough_p_sp, is_grad_p, is_fp_p);
+                    if (is_fp_p != is_fp_curr_shared)
                         continue;
 
                     float depth;
@@ -1115,6 +1127,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     const float d5 = framebufQ2ViewDepth_Sampled.Load(int3(mp5, 0)).r;
                     if (abs(d5) > globalUniform.rayLength || (depth_curr * d5) <= 0.0)
                         continue;
+                    const bool isFp5 = (asuint(framebufSurfacePosition_Sampled.Load(int3(mp5, 0)).w) &
+                                        uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                    if (isFp5 != isFirstPersonPrimary)
+                        continue;
                     const float3 n5 = texelFetchNormal(mp5);
                     const float dz5 = abs(depth_curr - d5) * gradDepth;
                     const float nd5 = max(0.0, dot(normal_curr, n5));
@@ -1202,6 +1218,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
     // Average the anchor pixel color with the relevant neighborhood
     if (abs(center_depth) <= globalUniform.rayLength)
     {
+        const bool center_is_fp = (s_spec_lum_rough[center_shared_pos.y + PRELOAD_RADIUS][center_shared_pos.x + PRELOAD_RADIUS].y >= 3.5);
         const float3 center_pos = framebufSurfacePosition_Sampled.Load(int3(center_ipos, 0)).xyz;
         for(int yy = -1; yy <= 1; yy++)
         {
@@ -1212,6 +1229,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
                 const int2 p_ipos = center_ipos + int2(xx, yy);
                 if (p_ipos.x < lf_field_left || p_ipos.x >= lf_field_right || p_ipos.y < 0 || p_ipos.y >= height)
+                    continue;
+
+                const bool p_is_fp = (s_spec_lum_rough[center_shared_pos.y + PRELOAD_RADIUS + yy][center_shared_pos.x + PRELOAD_RADIUS + xx].y >= 3.5);
+                if (p_is_fp != center_is_fp)
                     continue;
 
                 float p_depth = s_depth[center_shared_pos.y + PRELOAD_RADIUS + yy][center_shared_pos.x + PRELOAD_RADIUS + xx];

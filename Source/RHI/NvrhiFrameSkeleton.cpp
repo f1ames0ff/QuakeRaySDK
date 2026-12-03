@@ -1647,12 +1647,17 @@ void NvrhiFrameSkeleton::StartAsyncIdTech8Phase1b(nvrhi::ICommandList *pCommandL
 
     const uint64_t skyDoneInstance = frameContext->SubmitAndReopenGraphics(frameIndex);
     nvrhi::ICommandList *computeCmd = frameContext->BeginAsyncCompute(frameIndex, skyDoneInstance);
+    nvrhi::rt::IAccelStruct *pTopLevel = accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr;
     if (computeCmd == nullptr)
     {
+        frameContext->WaitGraphicsOnAsyncCompute(frameIndex, ioState.asyncInstance);
+        ioState.asyncInstance = 0;
+        rtDirectPass->SetSubpassTimerSink(MakeSubpassTimerSink(frameIndex, false));
+        rtDirectPass->DispatchLightVolumeShadeAndIntegrate(
+            pCommandList, frameIndex, pTopLevel, worldUniformBuffer.Get(), passVertexData);
         return;
     }
 
-    nvrhi::rt::IAccelStruct *pTopLevel = accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr;
     rtDirectPass->SetSubpassTimerSink(MakeSubpassTimerSink(frameIndex, true));
     rtDirectPass->DispatchLightVolumeShadeAndIntegrate(
         computeCmd, frameIndex, pTopLevel, worldUniformBuffer.Get(), passVertexData);
@@ -1661,6 +1666,14 @@ void NvrhiFrameSkeleton::StartAsyncIdTech8Phase1b(nvrhi::ICommandList *pCommandL
     {
         ioState.asyncInstance = phase1bInstance;
         slotUsedAsyncCompute[frameIndex] = true;
+    }
+    else
+    {
+        frameContext->WaitGraphicsOnAsyncCompute(frameIndex, ioState.asyncInstance);
+        ioState.asyncInstance = 0;
+        rtDirectPass->SetSubpassTimerSink(MakeSubpassTimerSink(frameIndex, false));
+        rtDirectPass->DispatchLightVolumeShadeAndIntegrate(
+            pCommandList, frameIndex, pTopLevel, worldUniformBuffer.Get(), passVertexData);
     }
 }
 
@@ -1726,7 +1739,8 @@ uint64_t NvrhiFrameSkeleton::TryLaunchAsyncSsdoOverlap(
     giInputs.ssdoEnabled = true;
 
     uint64_t asyncSsdoInstance = 0;
-    if (idTech8GiPass->PrepareForAsyncSsdo(pCommandList, frameIndex, giInputs))
+    const bool preparedGiAsync = idTech8GiPass->PrepareForAsyncSsdo(pCommandList, frameIndex, giInputs);
+    if (preparedGiAsync)
     {
         pCommandList->commitBarriers();
         const uint64_t preDirectInstance = frameContext->SubmitAndReopenGraphics(frameIndex);
@@ -1746,6 +1760,10 @@ uint64_t NvrhiFrameSkeleton::TryLaunchAsyncSsdoOverlap(
     }
 
     rtDirectPass->RestoreGbuffersAfterAsyncOverlap(pCommandList, frameIndex);
+    if (preparedGiAsync)
+    {
+        idTech8GiPass->RestoreAfterAsyncSsdo(pCommandList, frameIndex);
+    }
     pCommandList->commitBarriers();
     return 0;
 }

@@ -228,7 +228,6 @@ private:
     bool PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer);
     bool PrepareTlasSet(Target &target, nvrhi::rt::IAccelStruct *pTopLevel);
     bool EnsureDryResources(nvrhi::ICommandList *pCommandList);
-    bool PrepareDrySmokeSet();
     bool RenderDryFroxelsOnly(nvrhi::ICommandList *pCommandList,
                               uint32_t frameIndex,
                               nvrhi::IBuffer *pUniformBuffer,

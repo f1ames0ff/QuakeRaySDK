@@ -163,7 +163,7 @@ float3 volumeHitMultiBounceRadiance(const Surface hit, const float3 directRadian
 {
     float3 radiance = directRadiance;
     float3 prevVolIrr;
-    if (!q2LightVolumeIsScreenHistoryStale(hit.position, 0.25) &&
+    if (!q2LightVolumeIsProbeHistoryStale(hit.position, 0.25) &&
         q2SampleLightVolumeOctahedral(hit.position, hit.normal, hit.toViewerDir, prevVolIrr))
     {
         radiance += min(prevVolIrr * (1.0 / M_PI) * 0.35, (float3)12.0) * hit.albedo;

@@ -836,8 +836,14 @@ bool RhiIdTech8GiPass::EnsureFgTargets(uint32_t width, uint32_t height, uint32_t
                    fgDiffuseMeta != nullptr &&
                    fgDiffuseShRDenoised != nullptr && fgDiffuseShGDenoised != nullptr &&
                    fgDiffuseShBDenoised != nullptr && fgDiffuseMetaDenoised != nullptr &&
-                   giUpscaledDiffuse[0] != nullptr;
+                   giUpscaledDiffuse[0] != nullptr && giUpscaledDiffuse[1] != nullptr &&
+                   giPrevMoments[0] != nullptr && giPrevMoments[1] != nullptr;
     fgTexturesClearPending = hasFgTargets;
+    if (hasFgTargets)
+    {
+        fgHistoryResetPending = true;
+        screenCaptureCount = 0;
+    }
     return hasFgTargets && EnsureSpecularTargets(width, height, fgW, fgH);
 }
 
@@ -869,7 +875,9 @@ bool RhiIdTech8GiPass::EnsureRenderTargets(uint32_t width, uint32_t height, uint
             ssdoMeta[p] = CreateOwnedTexture(
                 width, height, 1u, nvrhi::Format::RG16_FLOAT, "IdTech8 ssdo meta");
         }
-        hasSsdoTargets = ssdoRaw != nullptr && ssdoHistory[0] != nullptr && ssdoMeta[0] != nullptr;
+        hasSsdoTargets = ssdoRaw != nullptr &&
+                         ssdoHistory[0] != nullptr && ssdoHistory[1] != nullptr &&
+                         ssdoMeta[0] != nullptr && ssdoMeta[1] != nullptr;
         ssdoTexturesClearPending = hasSsdoTargets;
         if (!hasSsdoTargets)
         {
@@ -905,6 +913,8 @@ void RhiIdTech8GiPass::ClearPendingTextures(nvrhi::ICommandList *pCommandList)
             pCommandList->clearTextureFloat(giPrevMoments[p], nvrhi::AllSubresources, zero);
         }
         fgTexturesClearPending = false;
+        screenCaptureCount = 0;
+        InvalidateFgSets();
     }
     ClearPendingSpecularTargets(pCommandList);
 
@@ -1532,6 +1542,11 @@ void RhiIdTech8GiPass::UpdateFgEnableTransition(bool finalGatherEnabled)
     {
         fgHistoryResetPending = true;
         fgTexturesClearPending = fgTexturesClearPending || hasFgTargets;
+        if (hasFgTargets)
+        {
+            screenCaptureCount = 0;
+            InvalidateFgSets();
+        }
     }
 }
 

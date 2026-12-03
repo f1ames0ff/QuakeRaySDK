@@ -2075,6 +2075,14 @@ bool RunScenario12W32IndirectSpecular(SmokeHarness &h)
         return false;
     }
 
+    Rgba16fImage imgFirstOn;
+    if (!h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadMetalScene, imgFirstOn))
+    {
+        return false;
+    }
+    const RoiStats firstOnMirror = AnalyzeRoi(imgFirstOn, 140u, 255u, 270u, 320u);
+    const RoiStats firstOnRough = AnalyzeRoi(imgFirstOn, 370u, 255u, 500u, 320u);
+
     Rgba16fImage img;
     if (!h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadMetalScene, img))
     {
@@ -2099,11 +2107,15 @@ bool RunScenario12W32IndirectSpecular(SmokeHarness &h)
     }
     const RoiStats glossyRoi = AnalyzeRoi(imgGlossy, 140u, 255u, 270u, 320u);
 
-    std::printf("Scenario 12 (W3.2 Indirect Specular): mirror=%.4f roughMetal=%.4f glossy=(mean=%.4f max=%.4f salt=%.2f) vuidErrs=%u\n",
+    std::printf("Scenario 12 (W3.2 Indirect Specular): firstOn=(%.4f/%.4f) mirror=%.4f roughMetal=%.4f glossy=(mean=%.4f max=%.4f salt=%.2f) vuidErrs=%u\n",
+                firstOnMirror.meanLum, firstOnRough.meanLum,
                 mirrorRoi.meanLum, roughMetalRoi.meanLum,
                 glossyRoi.meanLum, glossyRoi.maxLum, glossyRoi.maxImpulseRatio, h.ValidationErrors());
 
-    return Require(mirrorRoi.meanLum > 0.02,
+    return Require(firstOnMirror.nonFiniteCount == 0u && firstOnRough.nonFiniteCount == 0u &&
+                       firstOnMirror.meanLum >= 0.0 && firstOnRough.meanLum >= 0.0,
+                   "Scenario 12 immediate transition frame after fg 0->1 stays finite and valid") &&
+           Require(mirrorRoi.meanLum > 0.02,
                    "Scenario 12 smooth metallic panel reflects wall via Hi-Z SSR / RT") &&
            Require(roughMetalRoi.meanLum > 0.005,
                    "Scenario 12 rough metal resolves via LightVolume octahedral refit") &&
@@ -2700,10 +2712,11 @@ bool RunScenario14W35LocalVolumeStreamingTeleportAndObb(SmokeHarness &h)
 
     auto uploadLightsAndReachOverride = [&](uint32_t) -> bool {
         const float spotPos[3] = { 0.0f, 3.8f, 2.35f };
+        const float tiltedDir[3] = { 0.35f, 0.25f, 0.903f };
         const float spotCol[3] = { 42.0f, 36.0f, 28.0f };
         const uint64_t overrideId = 9901ull;
         const float overrideReach = 12.0f;
-        return UploadUpSpot(h.Instance(), overrideId, spotPos, spotCol) &&
+        return UploadDirectionalSpot(h.Instance(), overrideId, spotPos, tiltedDir, spotCol) &&
                CheckQr(qrSetLightGridReachOverrides(h.Instance(), &overrideId, &overrideReach, 1u),
                        "set light-grid reach override");
     };
@@ -2810,8 +2823,27 @@ bool CheckSlide32GpuTimingsAndLazyVram(QrInstance instance, uint64_t initialLazy
                 t.directRestirMs, t.streamlinedComposeMs,
                 gradientPassMs, lazyMb, grownMb);
 
+    const float allTimings[17] = {
+        t.frameTotalMs,     t.lightGridMs,          t.lightVolumeTraceMs, t.lightVolumeShadeMs,
+        t.lightVolumeIntegrateMs, t.wrcWarmupMs,    t.finalGatherMs,      t.giDenoiseMs,
+        t.giUpscaleMs,      t.indSpecHiZMs,         t.indSpecTraceMs,     t.indSpecUpscaleMs,
+        t.ssdoTraceMs,      t.ssdoDenoiseMs,        t.froxelsMs,          t.directRestirMs,
+        t.streamlinedComposeMs,
+    };
+    bool allTimingsFiniteNonNeg = true;
+    for (float v : allTimings)
+    {
+        if (!std::isfinite(v) || v < 0.0f)
+        {
+            allTimingsFiniteNonNeg = false;
+            break;
+        }
+    }
+
     return Require(t.valid == QR_TRUE && t.asyncComputeActive == QR_TRUE,
                    "Scenario 15 Slide 32 timings valid with multi-window Async Compute active") &&
+           Require(allTimingsFiniteNonNeg,
+                   "Scenario 15 all 17 Slide 32 GPU timing counters are finite and non-negative") &&
            Require(AreSlide32CoreTimersPositive(t) && AreSlide32AsyncTimersPositive(t),
                    "Scenario 15 Slide 32 sub-pass GPU timers report positive durations") &&
            Require(gradientPassMs == 0.0f,
@@ -3065,12 +3097,23 @@ bool RunScenario15W36AsyncSkySplitTimingsAndLazyVram(SmokeHarness &h)
                 sSync.meanLum, sAsync.meanLum, relDiff * 100.0,
                 convDiff.meanAbsLumDiff, convDiff.maxAbsLumDiff, sConv.maxImpulseRatio, h.ValidationErrors());
 
+    QrFrameStats asyncStats = {};
+    uint32_t publicRays = 0u;
+    uint32_t publicFps = 0u;
+    const bool gotAsyncStats =
+        h.CollectRayStats(eye, &illumAsync, true, uploadW36Scene, asyncStats) &&
+        CheckQr(qrGetFrameStats(h.Instance(), &publicRays, &publicFps), "get public ray stats");
+    std::printf("Scenario 15 (W3.6 Async RayStats): totalRays=%u publicRays=%u\n",
+                asyncStats.raysTotal, publicRays);
+
     return Require(sSync.meanLum > 0.05 && sAsync.meanLum > 0.05 && relDiff < 0.05,
                    "Scenario 15 sky-split multi-window Async Compute matches synchronous luminance (<5%)") &&
            Require(convDiff.nonFiniteCount == 0u && convDiff.meanAbsLumDiff < 0.005 &&
                        convDiff.maxAbsLumDiff < 0.035 && sConv.maxImpulseRatio < 1.15,
                    "Scenario 15 converged 4-pass streamlined compose stays temporally & spatially noise-free") &&
            CheckSlide32GpuTimingsAndLazyVram(h.Instance(), h.InitialLazyFbBytes()) &&
+           Require(gotAsyncStats && asyncStats.raysTotal > 0u && publicRays == asyncStats.raysTotal,
+                   "Scenario 15 async compute frames populate dedicated RayStats cleanly") &&
            VerifyW36RasterAndProceduralSkyAsync(h, eye, illumAsync) &&
            Require(h.ValidationErrors() == 0u,
                    "Scenario 15 zero Vulkan/NVRHI validation errors");
@@ -3132,6 +3175,6 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "qray_idtech8_lighting_gpu FAILED\n");
         return 1;
     }
-    std::printf("qray_idtech8_lighting_gpu PASSED (all 16 scenarios clean)\n");
+    std::printf("qray_idtech8_lighting_gpu PASSED (all %zu scenarios clean)\n", std::size(kScenarios));
     return 0;
 }

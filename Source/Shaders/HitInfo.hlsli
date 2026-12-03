@@ -688,13 +688,17 @@ ShHitInfo getHitInfoBounce(
             dTdx, dTdy);
     if (pomEffScale > 1e-4)
     {
-        h.albedo *= computeParallaxCavityAO(
+        const float cavityAo = computeParallaxCavityAO(
             tr.materials[0][MATERIAL_NORMAL_INDEX],
             texCoords[0],
             dTdx[0],
             dTdy[0],
             pomEffScale,
             pomHitHeight);
+        const float ssdoCavityAtten = (globalUniform.ssdoParams.x > 0.05)
+            ? min(saturate(globalUniform.ssdoParams.x) * 0.40, 0.45)
+            : 0.0;
+        h.albedo *= lerp(cavityAo, 1.0, ssdoCavityAtten);
     }
 #endif
 

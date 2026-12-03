@@ -58,10 +58,11 @@ public:
     uint32_t GetRays(uint32_t frameIndex) const;
     void GetRaysPerCategory(uint32_t frameIndex, uint32_t *pOutCounts) const;
 
-    // The slot's raw buffer. The RHI layer wraps each slot's buffer as the ray-stats structured UAV
-    // of the RT passes, so the counters the raygens accumulate are the very ones
-    // GetRays/GetRaysPerCategory read back and Reset clears.
+    // The slot's raw buffers. The RHI layer wraps `GetBuffer` for graphics raygen/compute passes
+    // and `GetAsyncBuffer` for overlapping Async Compute volume passes so neither queue races on
+    // the same VkBuffer. Both are reset in Reset() and summed in GetRays()/GetRaysPerCategory().
     VkBuffer GetBuffer(uint32_t frameIndex) const;
+    VkBuffer GetAsyncBuffer(uint32_t frameIndex) const;
 
 private:
     void CreateBuffers(std::shared_ptr<MemoryAllocator> &allocator);
@@ -72,6 +73,8 @@ private:
 
     std::array<Buffer, MAX_FRAMES_IN_FLIGHT> buffers;
     std::array<void *, MAX_FRAMES_IN_FLIGHT> mapped;
+    std::array<Buffer, MAX_FRAMES_IN_FLIGHT> asyncBuffers;
+    std::array<void *, MAX_FRAMES_IN_FLIGHT> asyncMapped;
 };
 
 }

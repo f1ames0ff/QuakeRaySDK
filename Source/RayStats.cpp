@@ -41,6 +41,13 @@ RayStats::~RayStats()
             mapped[i] = nullptr;
         }
         buffers[i].Destroy();
+
+        if (asyncMapped[i])
+        {
+            asyncBuffers[i].TryUnmap();
+            asyncMapped[i] = nullptr;
+        }
+        asyncBuffers[i].Destroy();
     }
 }
 
@@ -52,17 +59,23 @@ void RayStats::CreateBuffers(std::shared_ptr<MemoryAllocator> &allocator)
     // (RHI/RhiRtPrimaryPass.cpp): NVRHI's native-buffer wrap queries the device address of every
     // buffer when the device has BDA (vulkan-buffer.cpp:215-220), which
     // VUID-VkBufferDeviceAddressInfo-buffer-02601 forbids without the bit.
+    auto initSlot = [&allocator, size](Buffer &buf, void *&mapPtr, const char *name)
+    {
+        buf.Init(allocator, size,
+                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                 name);
+        mapPtr = buf.Map();
+        if (mapPtr != nullptr)
+        {
+            std::memset(mapPtr, 0, size);
+        }
+    };
+
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
-        buffers[i].Init(allocator, size,
-                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                        "RayStats buffer");
-        mapped[i] = buffers[i].Map();
-        if (mapped[i] != nullptr)
-        {
-            std::memset(mapped[i], 0, size);
-        }
+        initSlot(buffers[i], mapped[i], "RayStats buffer");
+        initSlot(asyncBuffers[i], asyncMapped[i], "RayStats async buffer");
     }
 }
 
@@ -73,6 +86,10 @@ void RayStats::Reset(uint32_t frameIndex)
     {
         memset(mapped[frameIndex], 0, RAY_STATS_CATEGORY_COUNT * sizeof(uint32_t));
     }
+    if (asyncMapped[frameIndex] != nullptr)
+    {
+        memset(asyncMapped[frameIndex], 0, RAY_STATS_CATEGORY_COUNT * sizeof(uint32_t));
+    }
 }
 
 uint32_t RayStats::GetRays(uint32_t frameIndex) const
@@ -80,10 +97,11 @@ uint32_t RayStats::GetRays(uint32_t frameIndex) const
     assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
 
     const uint32_t *p = static_cast<const uint32_t *>(mapped[frameIndex]);
+    const uint32_t *pAsync = static_cast<const uint32_t *>(asyncMapped[frameIndex]);
     uint32_t total = 0;
     for (uint32_t i = 0; i < RAY_STATS_CATEGORY_COUNT; i++)
     {
-        total += p[i];
+        total += (p != nullptr ? p[i] : 0u) + (pAsync != nullptr ? pAsync[i] : 0u);
     }
     return total;
 }
@@ -98,9 +116,10 @@ void RayStats::GetRaysPerCategory(uint32_t frameIndex, uint32_t *pOutCounts) con
     }
 
     const uint32_t *p = static_cast<const uint32_t *>(mapped[frameIndex]);
+    const uint32_t *pAsync = static_cast<const uint32_t *>(asyncMapped[frameIndex]);
     for (uint32_t i = 0; i < RAY_STATS_CATEGORY_COUNT; i++)
     {
-        pOutCounts[i] = p[i];
+        pOutCounts[i] = (p != nullptr ? p[i] : 0u) + (pAsync != nullptr ? pAsync[i] : 0u);
     }
 }
 
@@ -108,6 +127,12 @@ VkBuffer RayStats::GetBuffer(uint32_t frameIndex) const
 {
     assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
     return buffers[frameIndex].GetBuffer();
+}
+
+VkBuffer RayStats::GetAsyncBuffer(uint32_t frameIndex) const
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    return asyncBuffers[frameIndex].GetBuffer();
 }
 
 }

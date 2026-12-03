@@ -24,15 +24,15 @@ There are no separate "enable GI" or "run denoiser" calls.
 | `sunBounceScale` | Multiplier on indirect sunlight | Non-negative |
 | `fixedAlbedo` | Diagnostic fixed albedo override; `0` is normal | Non-negative |
 | `lightUniqueIdIgnoreFirstPersonViewerShadows` | Optional pointer to one light ID | May be null |
-| `idTech8Configured` | Enables explicit control of all id Tech 8 fields; `QR_FALSE` selects Wave 2 SDK defaults ON | Default `QR_FALSE` |
-| `lightGridEnabled` | Enables GPU cascaded light grid construction & sampling | Default ON (`1`) |
-| `lightVolumeEnabled`, `lightVolumeWeight`, `lightVolumeRays`, `lightVolumeLocalCount`, `lightVolumeLocal` | Compute `RayQuery` 6 cascades + octahedral atlas + up to `100` metric local `10^3` cubes (`weight` `0..1`, `rays` `16..64`) | Default ON (`1`, `0.25`, `16`) |
+| `idTech8Configured` | Enables explicit control of all id Tech 8 fields; `QR_FALSE` selects Wave 3 SDK defaults ON | Default `QR_FALSE` |
+| `lightGridEnabled` | Enables GPU cascaded light grid construction & sampling (`ShLightGridObb` 15-axis SAT) | Default ON (`1`) |
+| `lightVolumeEnabled`, `lightVolumeWeight`, `lightVolumeRays`, `lightVolumeLocalCount`, `lightVolumeLocal` | Compute `RayQuery` 6 cascades + 32 active streaming `10^3` local slots (from up to `100` `halfExtents` volumes) + octahedral atlas (`weight` `0..1`, `rays` `16..64`) | Default ON (`1`, `0.25`, `16`) |
 | `radianceCacheEnabled`, `radianceCacheCellSize`, `radianceCacheLodDistance`, `radianceCacheAge`, `radianceCacheSplitEnabled` | 16 B world radiance hash cache (`cellSize`/`lodDistance` in host units, converted to meters) and compacted `DispatchIndirect` split shade | Default ON (`1`, `0.25 m`, `25.6 m`, `30`, `1`) |
-| `finalGatherEnabled`, `finalGatherQuality` | 0-shading 3-tier Final Gather (Tier 1 Screen-Space Cache -> Tier 2 WRC -> Tier 3 LightVolume) + 2-stride FP16 `groupshared` SH denoiser (`0` = `1/2`, `1` = `1/4`) | Default ON (`1`, `0`) |
-| `ssdoEnabled`, `ssdoStrength`, `ssdoRadius` | Screen-space horizon SSDO + bent normal + Specular Occlusion (`radius` in host units, converted to meters) | Default ON (`1`, `1.0`, `0.45 m`) |
-| `asyncComputeEnabled` | Overlaps id Tech 8 volume & froxel prepasses on Async Compute Queue when available | Default ON (`1`) |
+| `finalGatherEnabled`, `finalGatherQuality` | 0-shading 3-tier Final Gather (Tier 1 Screen-Space Cache -> Tier 2 WRC + same-frame warmup -> Tier 3 LightVolume) with RGB 2-band SH, `hitDistance` FP16 denoiser (`< 4 KiB`), and standalone 3-tier Indirect Specular (`0` = `1/2`, `1` = `1/4`) | Default ON (`1`, `0`) |
+| `ssdoEnabled`, `ssdoStrength`, `ssdoRadius` | Screen-space horizon Relief POM SSDO (`Q2ViewDepth` + `Motion.w`), bent normal, cone specular occlusion, and post-ReSTIR contact shadows (`radius` in host units, converted to meters) | Default ON (`1`, `1.0`, `0.45 m`) |
+| `asyncComputeEnabled` | Overlaps id Tech 8 Windows `#1a` (LightGrid + sky-flag LightVolumeTrace + PrepareWrc), `#1b` (LightVolume Shade+Integrate), and `#2` (SSDO) on Async Compute Queue when available | Default ON (`1`) |
 | `restirGiEnabled` | Fallback temporal + spatial ReSTIR GI reuse (Sets 9/10) feeding ASVGF when `finalGatherEnabled == 0` | Default `0` |
-| `transparencyFroxelEnabled`, `transparencyFroxelQuality`, `transparencyFroxelBlend` | Unified frustum-aligned SH4 froxel volume (`0`=`64x36x32`, `1`=`96x54x48`, `2`=`128x72x64`, `0..1` blend) | Default ON (`1`, `1`, `1.0`) |
+| `transparencyFroxelEnabled`, `transparencyFroxelQuality`, `transparencyFroxelBlend` | Merged single-pass Wronski exponential SH4 froxel volume (`0`=`64x36x32`, `1`=`96x54x48`, `2`=`128x72x64`, `>= 64 m` far floor, `0..1` blend) | Default ON (`1`, `1`, `1.0`) |
 
 When `idTech8Configured == QR_FALSE` (or `pIlluminationParams == nullptr`), the
 SDK enables `lightGridEnabled`, `lightVolumeEnabled`, `radianceCacheEnabled`,

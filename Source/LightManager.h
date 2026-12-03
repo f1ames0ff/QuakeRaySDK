@@ -295,7 +295,7 @@ private:
         uint32_t screenStaleFrames;
         bool     probeStale;
     };
-    static constexpr uint32_t   kDirtyLightTtlFrames = 6u;
+    static constexpr uint32_t   kDirtyLightTtlFrames = 8u;
     static constexpr uint32_t   kMaxActiveDirtyLightAabbs = 8u;
     std::vector<ActiveDirtyLightAabb> activeDirtyLightAabbs;
     void AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],

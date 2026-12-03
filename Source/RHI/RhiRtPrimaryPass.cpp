@@ -268,17 +268,26 @@ RhiRtPrimaryPass::~RhiRtPrimaryPass()
 
     // The engine RayStats buffers are destroyed after this pass (VulkanDevice_Init.cpp:855 before
     // :917) and the waitForIdle above has drained every list that could reference the wraps.
+    auto clearRayStatsArray = [](VkBuffer (&handles)[MAX_FRAMES_IN_FLIGHT],
+                                 nvrhi::BufferHandle (&wraps)[MAX_FRAMES_IN_FLIGHT],
+                                 nvrhi::BindingSetHandle (&sets)[MAX_FRAMES_IN_FLIGHT])
+    {
+        for (nvrhi::BindingSetHandle &set : sets)
+        {
+            set = nullptr;
+        }
+        for (nvrhi::BufferHandle &wrap : wraps)
+        {
+            wrap = nullptr;
+        }
+        std::memset(handles, 0, sizeof(handles));
+    };
+    asyncRayStatsFallbackSet = nullptr;
+    asyncRayStatsFallbackBuffer = nullptr;
     rayStatsFallbackSet = nullptr;
     rayStatsFallbackBuffer = nullptr;
-    for (nvrhi::BindingSetHandle &set : rayStatsSets)
-    {
-        set = nullptr;
-    }
-    for (nvrhi::BufferHandle &wrap : rayStatsWraps)
-    {
-        wrap = nullptr;
-    }
-    std::memset(rayStatsHandles, 0, sizeof(rayStatsHandles));
+    clearRayStatsArray(rayStatsHandles, rayStatsWraps, rayStatsSets);
+    clearRayStatsArray(asyncRayStatsHandles, asyncRayStatsWraps, asyncRayStatsSets);
     rayStats = nullptr;
     renderCubemapSet = nullptr;
     renderCubemapSetSampler = nullptr;
@@ -577,6 +586,7 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
     // Its contents are never read back; only its descriptor has to be valid. The desc carries the
     // stride and the UAV flag a structured UAV binding requires, and the initial state keeps the
     // automatic-barrier pass from reporting an unknown prior state.
+    auto createFallbackRayStats = [&](nvrhi::BufferHandle &outBuf, nvrhi::BindingSetHandle &outSet, const char *debugName)
     {
         nvrhi::BufferDesc desc;
         desc.byteSize = RAY_STATS_BUFFER_SIZE;
@@ -584,37 +594,35 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
         desc.canHaveUAVs = true;
         desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
         desc.keepInitialState = true;
-        desc.debugName = "RhiRtPrimaryPass ray stats (stand-in)";
+        desc.debugName = debugName;
 
-        rayStatsFallbackBuffer = rhi::createBuffer(device, desc, desc.debugName);
-
-        if (rayStatsFallbackBuffer != nullptr)
+        outBuf = rhi::createBuffer(device, desc, desc.debugName);
+        if (outBuf != nullptr)
         {
             nvrhi::BindingSetDesc setDesc;
-            setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, rayStatsFallbackBuffer));
-            rayStatsFallbackSet = device->createBindingSet(setDesc, rayStatsLayout);
+            setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, outBuf));
+            outSet = device->createBindingSet(setDesc, rayStatsLayout);
         }
+        return outBuf != nullptr && outSet != nullptr;
+    };
 
-        if (rayStatsFallbackBuffer == nullptr || rayStatsFallbackSet == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the primary RT pass ray-stats fallback buffer");
-            return false;
-        }
+    if (!createFallbackRayStats(rayStatsFallbackBuffer, rayStatsFallbackSet, "RhiRtPrimaryPass ray stats (stand-in)") ||
+        !createFallbackRayStats(asyncRayStatsFallbackBuffer, asyncRayStatsFallbackSet, "RhiRtPrimaryPass async ray stats (stand-in)"))
+    {
+        LogMessage(print, "Warning: RHI: failed to create the primary RT pass ray-stats fallback buffer");
+        return false;
     }
 
     // The per-slot wraps of the engine's RayStats buffers, made eagerly for every slot: the direct,
     // indirect and reflect/refract passes share the set of the slot they dispatch in even on frames
-    // the primary itself skips, and RayStats has one buffer per engine frame slot, so a single set
-    // cannot serve them all. The host resets the slot's buffer by a CPU memset before this frame is
-    // recorded and reads the previous use of the slot back the same way
-    // (VulkanDevice.cpp:1666-1671); the raygen's InterlockedAdd is the only GPU writer of it. A
-    // failure keeps the stand-in fallback and is already warned about inside PrepareRayStatsSet, so
-    // Create stays successful.
+    // the primary itself skips, while async compute volume passes use the dedicated async slot so
+    // neither queue races on the same VkBuffer.
     if (rayStats != nullptr)
     {
         for (uint32_t slot = 0; slot < MAX_FRAMES_IN_FLIGHT; slot++)
         {
             PrepareRayStatsSet(slot);
+            PrepareAsyncRayStatsSet(slot);
         }
     }
 
@@ -1235,18 +1243,23 @@ nvrhi::BindingSetHandle RhiRtPrimaryPass::GetRayStatsSet(uint32_t frameIndex) co
     return rayStatsFallbackSet;
 }
 
-bool RhiRtPrimaryPass::PrepareRayStatsSet(uint32_t frameIndex)
+nvrhi::BindingSetHandle RhiRtPrimaryPass::GetAsyncRayStatsSet(uint32_t frameIndex) const
 {
-    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
-
-    if (rayStats == nullptr)
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT && asyncRayStatsSets[frameIndex] != nullptr)
     {
-        // No engine object: the stand-in fallback covers every slot.
-        return false;
+        return asyncRayStatsSets[frameIndex];
     }
 
-    const VkBuffer rawBuffer = rayStats->GetBuffer(frameIndex);
+    return asyncRayStatsFallbackSet;
+}
 
+bool RhiRtPrimaryPass::PrepareRayStatsSlot(uint32_t frameIndex,
+                                           VkBuffer rawBuffer,
+                                           const char *debugPrefix,
+                                           VkBuffer (&handles)[MAX_FRAMES_IN_FLIGHT],
+                                           nvrhi::BufferHandle (&wraps)[MAX_FRAMES_IN_FLIGHT],
+                                           nvrhi::BindingSetHandle (&sets)[MAX_FRAMES_IN_FLIGHT]) const
+{
     if (rawBuffer == VK_NULL_HANDLE)
     {
         if (!warnedBadRayStats)
@@ -1257,50 +1270,41 @@ bool RhiRtPrimaryPass::PrepareRayStatsSet(uint32_t frameIndex)
         return false;
     }
 
-    if (rayStatsSets[frameIndex] != nullptr && rayStatsHandles[frameIndex] == rawBuffer)
+    if (sets[frameIndex] != nullptr && handles[frameIndex] == rawBuffer)
     {
         return true;
     }
 
-    // A changed raw handle (the engine re-created its RayStats buffers; nothing does that today)
-    // retires the slot's old wrap and set through the frame context, like the module's other wraps.
     if (frameContext != nullptr)
     {
-        if (rayStatsSets[frameIndex] != nullptr)
+        if (sets[frameIndex] != nullptr)
         {
-            frameContext->Retire(rayStatsSets[frameIndex]);
+            frameContext->Retire(sets[frameIndex]);
         }
-        if (rayStatsWraps[frameIndex] != nullptr)
+        if (wraps[frameIndex] != nullptr)
         {
-            frameContext->Retire(rayStatsWraps[frameIndex]);
+            frameContext->Retire(wraps[frameIndex]);
         }
     }
 
-    rayStatsSets[frameIndex] = nullptr;
-    rayStatsWraps[frameIndex] = nullptr;
-    rayStatsHandles[frameIndex] = VK_NULL_HANDLE;
+    sets[frameIndex] = nullptr;
+    wraps[frameIndex] = nullptr;
+    handles[frameIndex] = VK_NULL_HANDLE;
 
-    // The engine's RayStats buffer is a host-visible, host-coherent VK_BUFFER_USAGE_STORAGE_BUFFER
-    // buffer of exactly RtRayStats = 5 uints (RayStats.cpp:57-69, RaygenCommon.hlsli:602-605), which
-    // is what the shader's RWStructuredBuffer<RtRayStats> read-write access needs: the wrap claims
-    // canHaveUAVs and the element stride, so the StructuredBuffer_UAV binding is legal, and it
-    // claims UnorderedAccess as the state the raygen's InterlockedAdd leaves the buffer in. The
-    // engine also writes the buffer from the CPU (the per-frame Reset), which NVRHI cannot see; the
-    // claim is that invisible writer's stand-in, exactly as for the fallback.
     nvrhi::BufferDesc desc;
     desc.byteSize = RAY_STATS_BUFFER_SIZE;
     desc.structStride = RAY_STATS_BUFFER_SIZE;
     desc.canHaveUAVs = true;
     desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
     desc.keepInitialState = true;
-    desc.debugName = "RhiRtPrimaryPass ray stats frame " + std::to_string(frameIndex);
+    desc.debugName = std::string(debugPrefix) + " " + std::to_string(frameIndex);
 
-    rayStatsWraps[frameIndex] = device->createHandleForNativeBuffer(
+    wraps[frameIndex] = device->createHandleForNativeBuffer(
         nvrhi::ObjectTypes::VK_Buffer,
         nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rawBuffer))),
         desc);
 
-    if (rayStatsWraps[frameIndex] == nullptr)
+    if (wraps[frameIndex] == nullptr)
     {
         if (!warnedBadRayStats)
         {
@@ -1311,11 +1315,11 @@ bool RhiRtPrimaryPass::PrepareRayStatsSet(uint32_t frameIndex)
     }
 
     nvrhi::BindingSetDesc setDesc;
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, rayStatsWraps[frameIndex]));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(0, wraps[frameIndex]));
 
-    rayStatsSets[frameIndex] = device->createBindingSet(setDesc, rayStatsLayout);
+    sets[frameIndex] = device->createBindingSet(setDesc, rayStatsLayout);
 
-    if (rayStatsSets[frameIndex] == nullptr)
+    if (sets[frameIndex] == nullptr)
     {
         if (!warnedBadRayStats)
         {
@@ -1325,14 +1329,42 @@ bool RhiRtPrimaryPass::PrepareRayStatsSet(uint32_t frameIndex)
 
         if (frameContext != nullptr)
         {
-            frameContext->Retire(rayStatsWraps[frameIndex]);
+            frameContext->Retire(wraps[frameIndex]);
         }
-        rayStatsWraps[frameIndex] = nullptr;
+        wraps[frameIndex] = nullptr;
         return false;
     }
 
-    rayStatsHandles[frameIndex] = rawBuffer;
+    handles[frameIndex] = rawBuffer;
     return true;
+}
+
+bool RhiRtPrimaryPass::PrepareRayStatsSet(uint32_t frameIndex)
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+
+    if (rayStats == nullptr)
+    {
+        return false;
+    }
+
+    return PrepareRayStatsSlot(frameIndex, rayStats->GetBuffer(frameIndex),
+                               "RhiRtPrimaryPass ray stats frame",
+                               rayStatsHandles, rayStatsWraps, rayStatsSets);
+}
+
+bool RhiRtPrimaryPass::PrepareAsyncRayStatsSet(uint32_t frameIndex) const
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+
+    if (rayStats == nullptr)
+    {
+        return false;
+    }
+
+    return PrepareRayStatsSlot(frameIndex, rayStats->GetAsyncBuffer(frameIndex),
+                               "RhiRtPrimaryPass async ray stats frame",
+                               asyncRayStatsHandles, asyncRayStatsWraps, asyncRayStatsSets);
 }
 
 bool RhiRtPrimaryPass::LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result)
