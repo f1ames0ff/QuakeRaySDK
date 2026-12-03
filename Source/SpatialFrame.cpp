@@ -303,6 +303,18 @@ QrParticleBurstInfo SpatialFrame::ParticleBurst(const QrParticleBurstInfo &value
     result.speedMax = Length(value.speedMax);
     result.sizeStartMin = Length(value.sizeStartMin);
     result.sizeStartMax = Length(value.sizeStartMax);
+    const QrFloat3D negExt = { { -std::abs(value.spawnBoxHalfExtents.data[0]),
+                                 -std::abs(value.spawnBoxHalfExtents.data[1]),
+                                 -std::abs(value.spawnBoxHalfExtents.data[2]) } };
+    const QrFloat3D posExt = { { std::abs(value.spawnBoxHalfExtents.data[0]),
+                                 std::abs(value.spawnBoxHalfExtents.data[1]),
+                                 std::abs(value.spawnBoxHalfExtents.data[2]) } };
+    QrFloat3D boxMin = {};
+    QrFloat3D boxMax = {};
+    Aabb(negExt, posExt, boxMin, boxMax);
+    result.spawnBoxHalfExtents = { { 0.5f * (boxMax.data[0] - boxMin.data[0]),
+                                     0.5f * (boxMax.data[1] - boxMin.data[1]),
+                                     0.5f * (boxMax.data[2] - boxMin.data[2]) } };
     return result;
 }
 
@@ -322,6 +334,22 @@ QrVectorFieldVolume SpatialFrame::VectorFieldVolume(const QrVectorFieldVolume &v
     result.maxSpeed = Length(value.maxSpeed);
     result.curlFrequency *= invScale;
     result.curlScrollSpeed = Length(value.curlScrollSpeed);
+    return result;
+}
+
+QrMediumVolume SpatialFrame::MediumVolume(const QrMediumVolume &value) const
+{
+    QrMediumVolume result = value;
+    result.worldFromLocal = Transform(value.worldFromLocal);
+    result.flowVelocity = Point(value.flowVelocity);
+    if (value.turbulenceStrength > 0.0f)
+    {
+        result.turbulenceStrength = Length(value.turbulenceStrength);
+    }
+    if (value.turbulenceFrequency > 0.0f)
+    {
+        result.turbulenceFrequency = value.turbulenceFrequency * invScale;
+    }
     return result;
 }
 

@@ -279,4 +279,9 @@ QrResult qrGetHdrDisplayStatus(QrInstance, QrHdrDisplayStatus *pStatus)
     return QR_SUCCESS;
 }
 
+QrResult qrSetMediumVolumes(QrInstance, uint32_t, const QrMediumVolume *)
+{
+    return QR_SUCCESS;
+}
+
 } // extern "C"

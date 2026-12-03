@@ -158,6 +158,9 @@ void EditorMetersParticleBurst(QrParticleBurstInfo &burst)
 {
     EditorMetersPoint(burst.origin);
     burst.originJitterRadius = EditorMetersLength(burst.originJitterRadius);
+    burst.spawnBoxHalfExtents.data[0] = EditorMetersLength(burst.spawnBoxHalfExtents.data[0]);
+    burst.spawnBoxHalfExtents.data[1] = EditorMetersLength(burst.spawnBoxHalfExtents.data[1]);
+    burst.spawnBoxHalfExtents.data[2] = EditorMetersLength(burst.spawnBoxHalfExtents.data[2]);
     burst.speedMin = EditorMetersLength(burst.speedMin);
     burst.speedMax = EditorMetersLength(burst.speedMax);
     burst.sizeStartMin = EditorMetersLength(burst.sizeStartMin);
@@ -186,6 +189,27 @@ void EditorMetersVectorFieldVolume(QrVectorFieldVolume &volume)
     volume.maxSpeed = EditorMetersLength(volume.maxSpeed);
     volume.curlFrequency = EditorMetersPerUnitRate(volume.curlFrequency);
     volume.curlScrollSpeed = EditorMetersLength(volume.curlScrollSpeed);
+}
+
+void EditorMetersMediumVolume(QrMediumVolume &volume)
+{
+    for (int row = 0; row < 3; row++)
+    {
+        for (int col = 0; col < 4; col++)
+        {
+            volume.worldFromLocal.matrix[row][col] =
+                EditorMetersLength(volume.worldFromLocal.matrix[row][col]);
+        }
+    }
+    EditorMetersPoint(volume.flowVelocity);
+    if (volume.turbulenceStrength > 0.0f)
+    {
+        volume.turbulenceStrength = EditorMetersLength(volume.turbulenceStrength);
+    }
+    if (volume.turbulenceFrequency > 0.0f)
+    {
+        volume.turbulenceFrequency = EditorMetersPerUnitRate(volume.turbulenceFrequency);
+    }
 }
 
 void EditorMetersFgaVectors(std::vector<float> &vectorsXYZ)

@@ -157,7 +157,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     const uint mode     = cmd.spawnRange.z & 0xFFu;
     const uint rawFlags = cmd.spawnRange.z >> 8u;
-    const uint simFlags = rawFlags & ~((7u << 5u) | GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR);
+    const uint simFlags = (rawFlags & 0x7FFFFu) & ~((7u << 5u) | GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR);
+    const uint spawnFlags = gpuParticleSetMedium(simFlags, GPU_PARTICLE_MEDIUM_UNINITIALIZED);
 
     const float3 dir = gpuSampleConeDirection(cmd.dirAndCone.xyz, cmd.dirAndCone.w, rng);
     const float speed = lerp(cmd.speedAndSize.x, cmd.speedAndSize.y, gpuRand01(rng));
@@ -166,11 +167,18 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     const float life = max(lerp(cmd.lifeAndScale.x, cmd.lifeAndScale.y, gpuRand01(rng)), 0.01);
 
     float3 jitterOffset = (float3)0.0;
+    if (any(cmd.spawnBoxAndPad.xyz > 0.0))
+    {
+        jitterOffset += float3(
+            gpuRand01(rng) * 2.0 - 1.0,
+            gpuRand01(rng) * 2.0 - 1.0,
+            gpuRand01(rng) * 2.0 - 1.0) * max(cmd.spawnBoxAndPad.xyz, (float3)0.0);
+    }
     if (cmd.originAndJitter.w > 0.0)
     {
         const float3 randDir = gpuSampleConeDirection(float3(0.0, 0.0, 1.0), M_PI, rng);
         const float rad = cmd.originAndJitter.w * pow(gpuRand01(rng), 1.0 / 3.0);
-        jitterOffset = randDir * rad;
+        jitterOffset += randDir * rad;
     }
 
     float4 colStart = cmd.colorStart;
@@ -197,10 +205,11 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     p.colorEnd       = colEnd;
     p.sizeAndStretch = float4(sizeStart, sizeEnd, cmd.lifeAndScale.w, cmd.emissionSpinClusterSeed.x);
     p.physics        = cmd.physics;
-    p.meta           = uint4(mode | (simFlags << 8u), cmd.spawnRange.w, asuint(cmd.emissionSpinClusterSeed.z), gpuPcgHash(rng));
+    p.meta           = uint4(mode | (spawnFlags << 8u), cmd.spawnRange.w, asuint(cmd.emissionSpinClusterSeed.z), gpuPcgHash(rng));
     p.spinData       = float4(2.0 * M_PI * gpuRand01(rng),
                               cmd.emissionSpinClusterSeed.y * (gpuRand01(rng) * 2.0 - 1.0),
                               0.0, 0.0);
+    p.mediumResponse = cmd.mediumResponse;
 
     const uint slot = (ringBase + tid) % maxSlots;
     particlePool[slot] = p;

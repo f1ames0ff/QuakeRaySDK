@@ -45,6 +45,15 @@ enum class EditorWaterMode : uint8_t
     Waterfall = 2,
 };
 
+enum class EditorParticleMediumType : uint8_t
+{
+    None = 0,
+    Water = 1,
+    Slime = 2,
+    Lava = 3,
+    Custom = 4,
+};
+
 // One colour-emissive block, the game's rt_emissive_t: a colour and the tone controls that work
 // for it alone. A block whose own keys are absent inherits the material-level ones, so what the
 // editor holds is always resolved.
@@ -334,6 +343,19 @@ struct EditorMaterialParams
     float waterFoamScale = 1.0f;
     float waterFoamColor[3] = { 0.92f, 0.96f, 1.0f };
     bool waterKeepOverlays = false;
+
+    // Particle physics medium bound to pools/surfaces using this material.
+    EditorParticleMediumType particleMedium = EditorParticleMediumType::None;
+    float particleMediumDensity = 0.0f;             // 0 = kind default
+    float particleMediumViscosity = 0.0f;           // 0 = kind default, <0 = off
+    float particleMediumGravityScale = 0.0f;        // 0 = kind default (1.0)
+    float particleMediumFlow[3] = { 0.0f, 0.0f, 0.0f }; // m/s in scene axes
+    float particleMediumTurbulenceStrength = 0.0f;  // m/s^2 (0 = kind default, <0 = off)
+    float particleMediumTurbulenceFrequency = 0.0f; // 1/m (0 = kind default)
+    float particleMediumQuench = 0.0f;              // 0 = kind default, <0 = off
+    float particleMediumHazard = 0.0f;              // 0 = kind default, <0 = off
+    float particleMediumDepth = 0.0f;               // m below surface (0 = auto BSP/floor raycast)
+    int32_t particleMediumPassThrough = -1;         // -1 = auto, 0 = solid, 1 = pass-through
 
     bool operator==(const EditorMaterialParams &) const = default;
 };
