@@ -280,17 +280,28 @@ private:
     std::vector<LightGridSource> finalizedGridSources;
     std::vector<LightGridSource> prevFinalizedGridSources;
     bool                        prevFinalizedGridSourcesValid = false;
+    bool                        lastGridEnabled = false;
+    struct PeakLightState
+    {
+        float peakPower;
+        float peakReach;
+    };
+    std::unordered_map<uint64_t, PeakLightState> peakGridSources;
     struct ActiveDirtyLightAabb
     {
         float    min[4];
         float    max[4];
         uint32_t ttlFrames;
+        uint32_t screenStaleFrames;
+        bool     probeStale;
     };
-    static constexpr uint32_t   kDirtyLightTtlFrames = 4u;
+    static constexpr uint32_t   kDirtyLightTtlFrames = 6u;
     static constexpr uint32_t   kMaxActiveDirtyLightAabbs = 8u;
     std::vector<ActiveDirtyLightAabb> activeDirtyLightAabbs;
     void AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],
-                                  uint32_t frameId, float transitionMode);
+                                  uint32_t frameId, uint32_t screenStaleFrames,
+                                  bool probeStale, uint32_t ttlFrames);
+    void AgeDirtyLightAabbs();
     void UpdateDirtyLightAabbs(uint32_t frameId);
     float                       finalizedGridViewOrigin[3] = {};
     bool                        finalizedGridEnabled = false;

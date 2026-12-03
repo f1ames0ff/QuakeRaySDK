@@ -37,6 +37,7 @@ struct GiDenoisePush
 [[vk::binding(4, DESC_SET_GI_DENOISE)]] Texture2D<uint4>  g_inNormalGeometry;
 [[vk::binding(5, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inViewDepth;
 [[vk::binding(6, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inViewDirection;
+[[vk::binding(7, DESC_SET_GI_DENOISE)]] Texture2D<float4> g_inSurfacePosition;
 
 [[vk::binding(16, DESC_SET_GI_DENOISE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outDiffuseShR;
 [[vk::binding(17, DESC_SET_GI_DENOISE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_outDiffuseShG;
@@ -126,6 +127,10 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         float2 meta = g_inDiffuseMeta.Load(int3(fg, 0)).xy;
         const float3 geoNorm = decodeNormal(g_inNormalGeometry.Load(int3(cbPix, 0)).r);
         const float depth = g_inViewDepth.Load(int3(cbPix, 0)).r;
+        const uint surfFlags = asuint(g_inSurfacePosition.Load(int3(cbPix, 0)).w);
+        const float surfTag = ((surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u)
+            ? 2.0
+            : (((surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u) ? 1.0 : 0.0);
 
         if (!inGrid || !(abs(depth) <= globalUniform.rayLength) || meta.y < 0.5)
         {
@@ -144,7 +149,7 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         s_shG[slot] = packHalf4(shG);
         s_shB[slot] = packHalf4(shB);
         s_meta[slot] = packHalf2(meta);
-        s_geoNorm[slot] = packHalf4(float4(geoNorm, 0.0));
+        s_geoNorm[slot] = packHalf4(float4(geoNorm, surfTag));
         s_depth[slot] = depth;
     }
 
@@ -164,7 +169,9 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     const float4 cShG = unpackHalf4(s_shG[cSlot]);
     const float4 cShB = unpackHalf4(s_shB[cSlot]);
     const float2 cMeta = unpackHalf2(s_meta[cSlot]);
-    const float3 cGeoNorm = safeNormalize(unpackHalf4(s_geoNorm[cSlot]).xyz);
+    const float4 cGeoTag = unpackHalf4(s_geoNorm[cSlot]);
+    const float3 cGeoNorm = safeNormalize(cGeoTag.xyz);
+    const float cSurfTag = cGeoTag.w;
     const float cDepth = s_depth[cSlot];
 
     if (cMeta.y < 0.5 || !(abs(cDepth) <= globalUniform.rayLength))
@@ -218,7 +225,19 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
             continue;
         }
 
-        const float3 jGeoNorm = safeNormalize(unpackHalf4(s_geoNorm[jSlot]).xyz);
+        const float4 jGeoTag = unpackHalf4(s_geoNorm[jSlot]);
+        const float jSurfTag = jGeoTag.w;
+        if ((cSurfTag > 1.5) != (jSurfTag > 1.5))
+        {
+            continue;
+        }
+        if (cDepth > 0.0 && jDepth > 0.0 &&
+            abs(cSurfTag - jSurfTag) > 0.5 &&
+            abs(jDepth - cDepth) > 0.04 * max(abs(cDepth), 0.25))
+        {
+            continue;
+        }
+        const float3 jGeoNorm = safeNormalize(jGeoTag.xyz);
         const float geoDot = saturate(dot(cGeoNorm, jGeoNorm));
         if (geoDot <= 0.45)
         {

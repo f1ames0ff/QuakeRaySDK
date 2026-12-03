@@ -170,10 +170,10 @@ void main(
             isfinite(prevValidity) && (prevValidity > 0.0) &&
             isfinite(prevSum);
 
-        const bool screenStale = q2LightVolumeIsScreenHistoryStale(inv.probePosition, inv.cellSize * 1.5);
+        const bool probeStale = q2LightVolumeIsProbeHistoryStale(inv.probePosition, inv.cellSize * 1.5);
         const bool isLightDirty = q2LightVolumeIsLightDirty(inv.probePosition, inv.cellSize * 1.5);
         const bool isGeomDirty = q2LightVolumeIsPointDirty(inv.probePosition, inv.cellSize * 1.5);
-        const float baseAlpha = screenStale ? 1.0 : (isLightDirty ? 0.35 : (isGeomDirty ? 0.16 : 0.08));
+        const float baseAlpha = probeStale ? 1.0 : (isLightDirty ? 0.35 : (isGeomDirty ? 0.16 : 0.08));
         s_probeHasValidHistory = hasHistory;
         s_probeBlendAlpha = hasHistory
             ? saturate(max(baseAlpha, inv.convergeAlpha))

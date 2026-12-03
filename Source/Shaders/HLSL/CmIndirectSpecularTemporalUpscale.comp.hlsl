@@ -86,10 +86,17 @@ bool spEvalTap(const int2 regPix, const int2 tapFg, const int step, const int wi
         return false;
     }
 
+    const float4 tapPosEnc = g_spSurfacePosition.Load(int3(tapCb, 0));
+    const bool tapFirstPerson = ((asuint(tapPosEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
+    if (tapFirstPerson != isFirstPerson)
+    {
+        return false;
+    }
+
     const float3 tapRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(tapReg)));
     const float3 tapPos = (tapDepth > 0.0)
         ? (globalUniform.cameraPosition.xyz + tapRayDir * tapDepth)
-        : g_spSurfacePosition.Load(int3(tapCb, 0)).xyz;
+        : tapPosEnc.xyz;
     const float tapPlaneErr = abs(dot(tapPos - surfPos, surfGeoNorm));
     if (tapPlaneErr > planeTol)
     {
@@ -326,6 +333,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             {
                 continue;
             }
+            const float prevTag = g_spSurfacePositionPrev.Load(int3(pCb, 0)).a;
+            const bool prevFirstPerson = ((asuint(prevTag) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
+            if (prevFirstPerson != isFirstPerson)
+            {
+                continue;
+            }
             const float3 gNormPrev = decodeNormal(g_spNormalGeometryPrev.Load(int3(pCb, 0)).r);
             const float distD = abs(depthCurr - dPrev + motionZ) / max(abs(depthCurr), 1e-4) * ((depthCurr < 0.0) ? 0.25 : 1.0);
             if (distD < lerp(0.10, 0.30, grazing) && dot(surfGeoNorm, gNormPrev) > 0.70)
@@ -378,10 +391,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float riseSpec = (riseConfS > histSpecLum)
                 ? saturate((riseConfS - histSpecLum) / max(riseConfS, 0.05))
                 : 0.0;
-            const float coherentNb = smoothstep(2.5, 0.6, getLuminance(nbSpan) / max(currSpecLum, 0.05));
+            const float coherentNb = smoothstep(2.5, 0.6, getLuminance(nbSpan) / max(max(currSpecLum, histSpecLum), 0.05));
+            const float effectiveTapTrust = max(tapTrust, (sumSpecW <= 1e-4 ? smoothstep(0.25, 0.60, dropSpec) * 0.75 : smoothstep(0.40, 0.70, dropSpec) * 0.65));
             const float lumAntilag = max(
                 smoothstep(0.16, 0.50, dropSpec),
-                max(smoothstep(0.24, 0.65, fastGradS), smoothstep(0.24, 0.68, riseSpec))) * tapTrust * coherentNb;
+                max(smoothstep(0.24, 0.65, fastGradS), smoothstep(0.24, 0.68, riseSpec))) * effectiveTapTrust * coherentNb;
             const float totalAntilag = max(motionAntilag * 0.5, lumAntilag);
 
             if (globalUniform.antiFireflyEnabled != 0u &&
