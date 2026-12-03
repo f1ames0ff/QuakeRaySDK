@@ -628,8 +628,9 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                 {
                     if (rhiRtPrimaryPass != nullptr)
                     {
-                        rhiRtPrimaryPass->SetRenderCubemap(rhiProceduralSkyPass->GetCubemapTexture(),
-                                                           rhiProceduralSkyPass->GetCubemapSampler());
+                        rhiRtPrimaryPass->SetRenderCubemaps(rhiProceduralSkyPass->GetCubemapTexture(),
+                                                            rhiProceduralSkyPass->GetEnvironmentTexture(),
+                                                            rhiProceduralSkyPass->GetCubemapSampler());
                     }
                     if (rhiRtIndirectPass != nullptr)
                     {

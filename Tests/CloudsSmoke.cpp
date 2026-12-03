@@ -573,6 +573,55 @@ void CheckStaggeredFaceConsistency(nvrhi::IDevice *device,
               << ", seamRms=" << seamRms << ", maxRefDiff=" << maxRefDiff << '\n';
 }
 
+void CheckProceduralSkyPerformance(nvrhi::IDevice *device,
+                                 qray::rhi::RhiFrameContext &frames,
+                                 qray::RhiProceduralSkyPass &sky)
+{
+    const auto visDesc = sky.GetCubemapTexture()->getDesc();
+    const auto envDesc = sky.GetEnvironmentTexture()->getDesc();
+    Require(visDesc.width == 1024 && visDesc.height == 1024 && visDesc.mipLevels == 11,
+            "procedural sky visible cubemap shape must be 1024x1024x11");
+    Require(envDesc.width == 1024 && envDesc.height == 1024 && envDesc.mipLevels == 11,
+            "procedural sky environment cubemap shape must be 1024x1024x11");
+
+    qray::RhiProceduralSkyPass::Params aaa = MakeAaaBaseParams();
+    aaa.sunDirection[0] = 0.6f;
+    aaa.sunDirection[2] = 0.8f;
+    aaa.sunDirection[3] = 1.0f;
+    aaa.cloudColor[0] = aaa.cloudColor[1] = aaa.cloudColor[2] = 1.0f;
+    aaa.cloudParams[0] = 0.4f;
+    aaa.cloudParams[1] = 0.8f;
+    aaa.cloudParams[2] = 1.0f;
+    aaa.cloudParams[3] = 1.0f;
+
+    std::array<float, 12> timings{};
+    for (uint32_t sample = 0; sample < timings.size() + 4u; ++sample)
+    {
+        aaa.cloudColor[3] = 10.0f + 0.05f * float(sample);
+        auto timer = device->createTimerQuery();
+        const uint32_t slot = sample % 2u;
+        frames.BeginSlot(slot);
+        auto cmd = frames.GetCommandList(slot);
+        cmd->beginTimerQuery(timer);
+        sky.Render(cmd, slot, aaa, true);
+        cmd->endTimerQuery(timer);
+        frames.EndSlot(slot);
+        device->waitForIdle();
+        const float milliseconds = device->getTimerQueryTime(timer) * 1000.0f;
+        if (sample >= 4u)
+        {
+            timings[sample - 4u] = milliseconds;
+        }
+    }
+
+    std::sort(timings.begin(), timings.end());
+    const float medianMs = timings[timings.size() / 2u];
+    std::cout << "Procedural sky GPU median (animated AAA): " << medianMs
+              << " ms (" << timings.front() << '-' << timings.back() << ")\n";
+    Require(medianMs < 0.60f,
+            "animated AAA procedural sky exceeded 0.60 ms GPU budget: " + std::to_string(medianMs));
+}
+
 int main(int argc, char **argv)
 {
     try
@@ -837,19 +886,19 @@ int main(int argc, char **argv)
                 frames.BeginSlot(slot);
                 sky.Render(frames.GetCommandList(slot), slot, discParams);
                 frames.EndSlot(slot);
-                const auto discPixels = ReadCube(device, sky.GetCubemapTexture(), 0, 256);
+                const auto discPixels = ReadCube(device, sky.GetCubemapTexture(), 0, 128);
                 if (sizeIndex == 2)
                 {
                     auto discAt = [&](uint32_t x, uint32_t y)
                     {
-                        return discPixels[(size_t(4) * 256 * 256 + size_t(y) * 256 + x) * 4];
+                        return discPixels[(size_t(4) * 128 * 128 + size_t(y) * 128 + x) * 4];
                     };
-                    Require(discAt(150, 128) > 0.95f, "sun disc fades across its body instead of at the rim");
-                    Require(discAt(153, 128) > 0.05f && discAt(153, 128) < 0.95f,
+                    Require(discAt(74, 64) > 0.95f, "sun disc fades across its body instead of at the rim");
+                    Require(discAt(76, 64) > 0.05f && discAt(76, 64) < 0.95f,
                             "sun-disc rim lost its antialiasing transition");
-                    Require(discAt(158, 128) == 0.0f, "sun disc leaks beyond its angular outline");
-                    std::cout << "Sun-disc contrast: interior=" << discAt(150, 128)
-                              << ", rim=" << discAt(153, 128) << ", outside=" << discAt(158, 128) << '\n';
+                    Require(discAt(80, 64) == 0.0f, "sun disc leaks beyond its angular outline");
+                    std::cout << "Sun-disc contrast: interior=" << discAt(74, 64)
+                              << ", rim=" << discAt(76, 64) << ", outside=" << discAt(80, 64) << '\n';
                 }
                 for (size_t i = 0; i < discPixels.size(); i += 4)
                 {
@@ -936,6 +985,7 @@ int main(int argc, char **argv)
             CheckAaaCloudEclipse(device, frames, clouds, sky, starsOnPeak);
             CheckAaaSunsetAsymmetryAndNightMoon(device, frames, sky);
             CheckZeroSunDirectionFinite(device, frames, clouds);
+            CheckProceduralSkyPerformance(device, frames, sky);
 
             frames.WaitForIdle();
         }

@@ -32,51 +32,64 @@ using namespace qray;
 namespace
 {
 
-// The engine blob, by the file name the shader build writes and ShaderManager.cpp:56 maps
-// "CProceduralSky" to. The legacy loads exactly this blob (RenderCubemap.cpp:873).
+// The engine blobs, by the file names the shader build writes.
 const char *const SKY_SHADER_FILE_NAME = "CmProceduralSky.comp.spv";
+const char *const ATMO_SHADER_FILE_NAME = "CmAtmosphereLut.comp.spv";
 
-// The workgroup size of the blob's [numthreads(16, 16, 1)] (measured: OpExecutionMode LocalSize
-// 16 16 1). The legacy's dispatch divides by it through Utils::GetWorkGroupCount.
+// The workgroup size of both compute shaders: [numthreads(16, 16, 1)].
 constexpr uint32_t SKY_GROUP_SIZE = 16;
 
-// The raw bindings of the blob's only set (CmProceduralSky.comp.hlsl:80-83, measured with
-// spirv-dis): the visible cube's UAV at 0, the params constant buffer at 1, the env cube's UAV
-// at 2. The layout below sets both the unordered-access and constant-buffer register offsets to 0,
-// so an item's slot equals its raw binding number.
+// Set 0 raw bindings of CmProceduralSky.comp.hlsl.
 constexpr uint32_t SKY_CUBEMAP_UAV_SLOT = 0;
 constexpr uint32_t SKY_PARAMS_CB_SLOT = 1;
 constexpr uint32_t SKY_ENV_CUBEMAP_UAV_SLOT = 2;
 constexpr uint32_t SKY_CLOUD_LAYER_SRV_SLOT = 3;
 constexpr uint32_t SKY_CLOUD_LAYER_SAMPLER_SLOT = 4;
+constexpr uint32_t SKY_ATMO_SKY_SRV_SLOT = 5;
+constexpr uint32_t SKY_ATMO_TRANS_SRV_SLOT = 6;
 
-// One of the two cube images, created once for the whole run (the legacy creates both in its
-// constructor and never re-creates them, RenderCubemap.cpp:90-91). The desc is the sampling shape
-// the set-8 consumers need (`TextureCube`, 6 layers, 11 mips, RGBA16F) plus the usage bits of the
-// engine image (SAMPLED | COLOR_ATTACHMENT | STORAGE | TRANSFER_SRC/DST, RenderCubemap.cpp:501-502)
-// and the 2D-array write path's storage usage. isRenderTarget is kept for the future raster sky:
-// the engine's image carries COLOR_ATTACHMENT and a later `DrawSkyToCubemap` port writes through
-// this same texture instead of re-creating one (see the class comment's seam note).
-//
-// NonPixelShaderResource is the state every consumer's set-8 Texture_SRV binding requires (the
-// layouts' visibility is the RT one, not the pixel one: RhiRtIndirectPass.cpp:446-451 documents the
-// same choice for its dummies) and it lowers to SHADER_READ_ONLY_OPTIMAL - exactly the layout the
-// legacy leaves the images in between frames. keepInitialState makes every command list start and
-// end there (state-tracking.cpp:350-361), so the UAV writes in between are the only transitions the
-// module causes.
-nvrhi::TextureHandle CreateCubemapTexture(nvrhi::IDevice *device, const char *pDebugName)
+// Set 0 raw bindings of CmAtmosphereLut.comp.hlsl.
+constexpr uint32_t ATMO_SKY_UAV_SLOT = 0;
+constexpr uint32_t ATMO_PARAMS_CB_SLOT = 1;
+constexpr uint32_t ATMO_TRANS_UAV_SLOT = 2;
+
+struct SkySetInputs
+{
+    nvrhi::ITexture *cubemap = nullptr;
+    nvrhi::ITexture *environment = nullptr;
+    nvrhi::IBuffer *paramsBuffer = nullptr;
+    nvrhi::ITexture *cloudLayer = nullptr;
+    nvrhi::ISampler *cloudLayerSampler = nullptr;
+    nvrhi::ITexture *atmoSky = nullptr;
+    nvrhi::ITexture *atmoTrans = nullptr;
+};
+
+nvrhi::VulkanBindingOffsets ZeroBindingOffsets()
+{
+    return nvrhi::VulkanBindingOffsets()
+        .setShaderResourceOffset(0)
+        .setUnorderedAccessViewOffset(0)
+        .setConstantBufferOffset(0)
+        .setSamplerOffset(0);
+}
+
+nvrhi::TextureHandle CreateCubemapTexture(nvrhi::IDevice *device,
+                                          uint32_t size,
+                                          uint32_t mipLevels,
+                                          bool isRenderTarget,
+                                          const char *pDebugName)
 {
     nvrhi::TextureDesc desc;
     desc.dimension = nvrhi::TextureDimension::TextureCube;
     desc.format = nvrhi::Format::RGBA16_FLOAT;
-    desc.width = RhiProceduralSkyPass::CUBEMAP_SIZE;
-    desc.height = RhiProceduralSkyPass::CUBEMAP_SIZE;
+    desc.width = size;
+    desc.height = size;
     desc.arraySize = RhiProceduralSkyPass::CUBEMAP_FACE_COUNT;
-    desc.mipLevels = RhiProceduralSkyPass::CUBEMAP_MIP_LEVELS;
+    desc.mipLevels = mipLevels;
     desc.sampleCount = 1;
 
     desc.isShaderResource = true;
-    desc.isRenderTarget = true;
+    desc.isRenderTarget = isRenderTarget;
     desc.isUAV = true;
 
     desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
@@ -104,40 +117,48 @@ nvrhi::TextureHandle CreatePlaceholderCloudLayer(nvrhi::IDevice *device)
     return rhi::createTexture(device, desc, "RhiProceduralSkyPass placeholder cloud layer (RGBA16F 1)");
 }
 
-// One binding set of the blob's set 0, bound for exactly one dispatch: the two images' UAVs at
-// mipLevel and the params constant buffer. The UAV items carry the mip as a single-level
-// subresource range and an explicit Texture2DArray dimension: that is how the engine's
-// `viewArray` shim is expressed in NVRHI - the backend builds an e2DArray VkImageView over the
-// same VkImage for this binding, beside the eCube view the sampling consumers bind from the
-// texture's own desc (vulkan-texture.cpp:287-349). The explicit dimension is legal for a cube
-// texture (validation-device.cpp:1520-1521) and required for the write view: a cube view as a
-// storage image would violate the Vulkan view-type rule the engine's TODO(refactor) comment names
-// (RenderCubemap.cpp:548-552). The image format is named on the items so the view's format matches
-// the shader's `Rgba16f` decorations (measured); leaving it UNKNOWN would use the desc's format,
-// which is the same value.
 nvrhi::BindingSetHandle CreateSkySet(nvrhi::IDevice *device,
                                     nvrhi::IBindingLayout *pLayout,
-                                    nvrhi::ITexture *pCubemap,
-                                    nvrhi::ITexture *pEnvironment,
-                                    nvrhi::IBuffer *pParamsBuffer,
-                                    nvrhi::ITexture *pCloudLayer,
-                                    nvrhi::ISampler *pCloudLayerSampler,
-                                    uint32_t mipLevel)
+                                    const SkySetInputs &inputs)
 {
     const nvrhi::TextureSubresourceSet subresources(
-        nvrhi::MipLevel(mipLevel), nvrhi::MipLevel(1),
+        nvrhi::MipLevel(0), nvrhi::MipLevel(1),
         nvrhi::ArraySlice(0), nvrhi::TextureSubresourceSet::AllArraySlices);
 
     nvrhi::BindingSetDesc setDesc;
     setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
-        SKY_CUBEMAP_UAV_SLOT, pCubemap, nvrhi::Format::RGBA16_FLOAT, subresources,
+        SKY_CUBEMAP_UAV_SLOT, inputs.cubemap, nvrhi::Format::RGBA16_FLOAT, subresources,
         nvrhi::TextureDimension::Texture2DArray));
-    setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(SKY_PARAMS_CB_SLOT, pParamsBuffer));
+    setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(SKY_PARAMS_CB_SLOT, inputs.paramsBuffer));
     setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
-        SKY_ENV_CUBEMAP_UAV_SLOT, pEnvironment, nvrhi::Format::RGBA16_FLOAT, subresources,
+        SKY_ENV_CUBEMAP_UAV_SLOT, inputs.environment, nvrhi::Format::RGBA16_FLOAT, subresources,
         nvrhi::TextureDimension::Texture2DArray));
-    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_CLOUD_LAYER_SRV_SLOT, pCloudLayer));
-    setDesc.addItem(nvrhi::BindingSetItem::Sampler(SKY_CLOUD_LAYER_SAMPLER_SLOT, pCloudLayerSampler));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_CLOUD_LAYER_SRV_SLOT, inputs.cloudLayer));
+    setDesc.addItem(nvrhi::BindingSetItem::Sampler(SKY_CLOUD_LAYER_SAMPLER_SLOT, inputs.cloudLayerSampler));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_ATMO_SKY_SRV_SLOT, inputs.atmoSky));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_ATMO_TRANS_SRV_SLOT, inputs.atmoTrans));
+
+    return device->createBindingSet(setDesc, pLayout);
+}
+
+nvrhi::BindingSetHandle CreateAtmoSet(nvrhi::IDevice *device,
+                                     nvrhi::IBindingLayout *pLayout,
+                                     nvrhi::ITexture *pAtmoSky,
+                                     nvrhi::ITexture *pAtmoTrans,
+                                     nvrhi::IBuffer *pParamsBuffer)
+{
+    const nvrhi::TextureSubresourceSet subresources(
+        nvrhi::MipLevel(0), nvrhi::MipLevel(1),
+        nvrhi::ArraySlice(0), nvrhi::TextureSubresourceSet::AllArraySlices);
+
+    nvrhi::BindingSetDesc setDesc;
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+        ATMO_SKY_UAV_SLOT, pAtmoSky, nvrhi::Format::RGBA16_FLOAT, subresources,
+        nvrhi::TextureDimension::Texture2DArray));
+    setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(ATMO_PARAMS_CB_SLOT, pParamsBuffer));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+        ATMO_TRANS_UAV_SLOT, pAtmoTrans, nvrhi::Format::RGBA16_FLOAT, subresources,
+        nvrhi::TextureDimension::Texture2DArray));
 
     return device->createBindingSet(setDesc, pLayout);
 }
@@ -167,19 +188,181 @@ RhiProceduralSkyPass::~RhiProceduralSkyPass()
     for (uint32_t frameIndex = 0; frameIndex < MAX_FRAMES_IN_FLIGHT; frameIndex++)
     {
         skySets[frameIndex] = nullptr;
+        atmoSets[frameIndex] = nullptr;
         paramsBuffers[frameIndex] = nullptr;
     }
 
     skySampler = nullptr;
+    atmoTransTexture = nullptr;
+    atmoSkyTexture = nullptr;
     environmentTexture = nullptr;
     cubemapTexture = nullptr;
+    atmoPipeline = nullptr;
     skyPipeline = nullptr;
+    atmoLayout = nullptr;
     skyLayout = nullptr;
+    atmoShader = nullptr;
     skyShader = nullptr;
     placeholderCloudLayer = nullptr;
     cloudLayerSampler = nullptr;
     cloudLayerTexture = nullptr;
     cloudLayerReal = false;
+}
+
+bool RhiProceduralSkyPass::CreateShadersAndLayouts()
+{
+    skyShader = rhi::loadShader(device, shaderFolderPath + SKY_SHADER_FILE_NAME,
+                                nvrhi::ShaderType::Compute, SKY_SHADER_FILE_NAME);
+    if (skyShader == nullptr)
+    {
+        LogMessage(print, std::string("Warning: RHI: cannot load the procedural-sky pass shader \"") +
+                              shaderFolderPath + SKY_SHADER_FILE_NAME + "\"");
+        return false;
+    }
+
+    atmoShader = rhi::loadShader(device, shaderFolderPath + ATMO_SHADER_FILE_NAME,
+                                 nvrhi::ShaderType::Compute, ATMO_SHADER_FILE_NAME);
+    if (atmoShader == nullptr)
+    {
+        LogMessage(print, std::string("Warning: RHI: cannot load the atmosphere LUT shader \"") +
+                              shaderFolderPath + ATMO_SHADER_FILE_NAME + "\"");
+        return false;
+    }
+
+    const nvrhi::VulkanBindingOffsets zeroOffsets = ZeroBindingOffsets();
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(zeroOffsets);
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(SKY_CUBEMAP_UAV_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(SKY_PARAMS_CB_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(SKY_ENV_CUBEMAP_UAV_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_CLOUD_LAYER_SRV_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::Sampler(SKY_CLOUD_LAYER_SAMPLER_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_ATMO_SKY_SRV_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_ATMO_TRANS_SRV_SLOT));
+        skyLayout = device->createBindingLayout(desc);
+    }
+
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Compute;
+        desc.setBindingOffsets(zeroOffsets);
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(ATMO_SKY_UAV_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(ATMO_PARAMS_CB_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(ATMO_TRANS_UAV_SLOT));
+        atmoLayout = device->createBindingLayout(desc);
+    }
+
+    if (skyLayout == nullptr || atmoLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass binding layouts");
+        return false;
+    }
+    return true;
+}
+
+bool RhiProceduralSkyPass::CreateTexturesAndSampler(nvrhi::ITexture *pCloudLayer, nvrhi::ISampler *pCloudLayerSampler)
+{
+    cubemapTexture = CreateCubemapTexture(
+        device, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS, true, "RhiProceduralSkyPass cubemap (RGBA16F 1024, 6x11)");
+    environmentTexture = CreateCubemapTexture(
+        device, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS, true, "RhiProceduralSkyPass env cubemap (RGBA16F 1024, 6x11)");
+    atmoSkyTexture = CreateCubemapTexture(
+        device, ATMO_CUBEMAP_SIZE, 1, false, "RhiProceduralSkyPass atmo sky LUT (RGBA16F 256, 6x1)");
+    atmoTransTexture = CreateCubemapTexture(
+        device, ATMO_CUBEMAP_SIZE, 1, false, "RhiProceduralSkyPass atmo trans LUT (RGBA16F 256, 6x1)");
+
+    if (cubemapTexture == nullptr || environmentTexture == nullptr ||
+        atmoSkyTexture == nullptr || atmoTransTexture == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass cube images");
+        return false;
+    }
+
+    const nvrhi::SamplerDesc samplerDesc = nvrhi::SamplerDesc()
+        .setMinFilter(true)
+        .setMagFilter(true)
+        .setMipFilter(true)
+        .setAllAddressModes(nvrhi::SamplerAddressMode::Repeat);
+    skySampler = rhi::createSampler(device, samplerDesc, "RhiProceduralSkyPass sampler (linear, repeat)");
+    if (skySampler == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass sampler");
+        return false;
+    }
+
+    cloudLayerTexture = pCloudLayer;
+    cloudLayerSampler = pCloudLayerSampler != nullptr ? pCloudLayerSampler : skySampler.Get();
+    cloudLayerReal = pCloudLayer != nullptr;
+    if (!cloudLayerReal)
+    {
+        placeholderCloudLayer = CreatePlaceholderCloudLayer(device);
+        if (placeholderCloudLayer == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass cloud placeholder");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RhiProceduralSkyPass::CreatePipelinesAndPerFrameResources()
+{
+    {
+        nvrhi::ComputePipelineDesc desc;
+        desc.setComputeShader(skyShader);
+        desc.addBindingLayout(skyLayout);
+        skyPipeline = rhi::createComputePipeline(device, desc, "RhiProceduralSkyPass compute");
+    }
+    {
+        nvrhi::ComputePipelineDesc desc;
+        desc.setComputeShader(atmoShader);
+        desc.addBindingLayout(atmoLayout);
+        atmoPipeline = rhi::createComputePipeline(device, desc, "RhiProceduralSkyPass atmosphere LUT compute");
+    }
+    if (skyPipeline == nullptr || atmoPipeline == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass compute pipelines");
+        return false;
+    }
+
+    nvrhi::ITexture *const effectiveCloudLayer = cloudLayerReal ? cloudLayerTexture : placeholderCloudLayer.Get();
+    for (uint32_t frameIndex = 0; frameIndex < MAX_FRAMES_IN_FLIGHT; frameIndex++)
+    {
+        nvrhi::BufferDesc desc;
+        desc.byteSize = sizeof(Params);
+        desc.isConstantBuffer = true;
+        desc.initialState = nvrhi::ResourceStates::CopyDest;
+        desc.keepInitialState = true;
+
+        paramsBuffers[frameIndex] = rhi::createBuffer(
+            device, desc, "RhiProceduralSkyPass params " + std::to_string(frameIndex));
+        if (paramsBuffers[frameIndex] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create a procedural-sky pass params buffer");
+            return false;
+        }
+
+        const SkySetInputs setInputs{
+            cubemapTexture,
+            environmentTexture,
+            paramsBuffers[frameIndex],
+            effectiveCloudLayer,
+            cloudLayerSampler,
+            atmoSkyTexture,
+            atmoTransTexture,
+        };
+        skySets[frameIndex] = CreateSkySet(device, skyLayout, setInputs);
+        atmoSets[frameIndex] = CreateAtmoSet(
+            device, atmoLayout, atmoSkyTexture, atmoTransTexture, paramsBuffers[frameIndex]);
+        if (skySets[frameIndex] == nullptr || atmoSets[frameIndex] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create a procedural-sky pass binding set");
+            return false;
+        }
+    }
+    return true;
 }
 
 bool RhiProceduralSkyPass::Create(nvrhi::IDevice *pDevice,
@@ -199,150 +382,17 @@ bool RhiProceduralSkyPass::Create(nvrhi::IDevice *pDevice,
     shaderFolderPath = pShaderFolderPath != nullptr ? pShaderFolderPath : "";
     frameContext = pFrameContext;
 
-    if (device == nullptr)
+    if (device == nullptr || frameContext == nullptr || !frameContext->IsCreated())
     {
-        LogMessage(print, "Warning: RHI: the procedural-sky pass needs an RHI device");
+        LogMessage(print, "Warning: RHI: the procedural-sky pass needs a created device and frame context");
         return false;
     }
 
-    if (frameContext == nullptr || !frameContext->IsCreated())
+    if (!CreateShadersAndLayouts() ||
+        !CreateTexturesAndSampler(pCloudLayer, pCloudLayerSampler) ||
+        !CreatePipelinesAndPerFrameResources())
     {
-        LogMessage(print, "Warning: RHI: the procedural-sky pass needs the frame context of the RHI layer");
         return false;
-    }
-
-    skyShader = rhi::loadShader(device, shaderFolderPath + SKY_SHADER_FILE_NAME,
-                                nvrhi::ShaderType::Compute, SKY_SHADER_FILE_NAME);
-    if (skyShader == nullptr)
-    {
-        LogMessage(print, std::string("Warning: RHI: cannot load the procedural-sky pass shader \"") +
-                              shaderFolderPath + SKY_SHADER_FILE_NAME + "\"");
-        return false;
-    }
-
-    // Set 0 of the blob, in its raw binding order: the visible cube's UAV at 0, the params constant
-    // buffer at 1, the env cube's UAV at 2. Both offsets are 0 so an item's slot is its raw binding
-    // (RhiPipeline.h documents the offset rule); the shader-resource and sampler offsets have to be
-    // zeroed too, or the layer's binding 3 would land at 3 and its sampler at 4 + 128. The
-    // visibility is Compute, the stage the blob runs in.
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(0)
-                                   .setUnorderedAccessViewOffset(0)
-                                   .setConstantBufferOffset(0)
-                                   .setSamplerOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(SKY_CUBEMAP_UAV_SLOT));
-        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(SKY_PARAMS_CB_SLOT));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(SKY_ENV_CUBEMAP_UAV_SLOT));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_CLOUD_LAYER_SRV_SLOT));
-        desc.addItem(nvrhi::BindingLayoutItem::Sampler(SKY_CLOUD_LAYER_SAMPLER_SLOT));
-
-        skyLayout = device->createBindingLayout(desc);
-    }
-
-    if (skyLayout == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass binding layout");
-        return false;
-    }
-
-    cubemapTexture = CreateCubemapTexture(device, "RhiProceduralSkyPass cubemap (RGBA16F 2048, 6x12)");
-    environmentTexture = CreateCubemapTexture(device, "RhiProceduralSkyPass env cubemap (RGBA16F 2048, 6x12)");
-
-    if (cubemapTexture == nullptr || environmentTexture == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass cube images");
-        return false;
-    }
-
-    // Set 8's samplers (bindings 2 and 3), one object for both, with the legacy's shape
-    // (RenderCubemap.cpp:696-697): LINEAR minification, magnification and mip mode
-    // (SamplerManager.cpp:34, :89) and REPEAT on all three axes (SamplerManager.cpp:46). The
-    // engine's own sampler cannot be wrapped (RhiTextureSource.h:201-215), so the module creates
-    // its own; the same shape as `createEngineTextureSampler` except for the non-clamp addressing.
-    {
-        const nvrhi::SamplerDesc samplerDesc = nvrhi::SamplerDesc()
-            .setMinFilter(true)
-            .setMagFilter(true)
-            .setMipFilter(true)
-            .setAllAddressModes(nvrhi::SamplerAddressMode::Repeat);
-
-        skySampler = rhi::createSampler(device, samplerDesc, "RhiProceduralSkyPass sampler (linear, repeat)");
-    }
-
-    if (skySampler == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass sampler");
-        return false;
-    }
-
-    cloudLayerTexture = pCloudLayer;
-    cloudLayerSampler = pCloudLayerSampler != nullptr ? pCloudLayerSampler : skySampler.Get();
-    cloudLayerReal = pCloudLayer != nullptr;
-
-    if (!cloudLayerReal)
-    {
-        placeholderCloudLayer = CreatePlaceholderCloudLayer(device);
-
-        if (placeholderCloudLayer == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass cloud placeholder");
-            return false;
-        }
-    }
-
-    // The compute pipeline: the blob declares exactly one descriptor set, so the layout list is one
-    // entry and the backend places it at set 0 (vulkan-resource-bindings.cpp:1090-1099). No push
-    // constants.
-    {
-        nvrhi::ComputePipelineDesc desc;
-        desc.setComputeShader(skyShader);
-        desc.addBindingLayout(skyLayout);
-
-        skyPipeline = rhi::createComputePipeline(device, desc, "RhiProceduralSkyPass compute");
-    }
-
-    if (skyPipeline == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass compute pipeline");
-        return false;
-    }
-
-    // The per-slot params buffers and the per-(slot, mip) sets over them. The buffer is the
-    // shader's `ConstantBuffer<Params_BT>`: `isConstantBuffer` is what the validation device
-    // requires of a ConstantBuffer binding, and the write helper's state contract is
-    // keepInitialState = true with initialState = CopyDest (RhiResources.h:31-33), the same pair
-    // the god-rays params buffers use. One buffer per engine frame slot, because a shared one could
-    // be overwritten while the slot's previous submission still reads it.
-    for (uint32_t frameIndex = 0; frameIndex < MAX_FRAMES_IN_FLIGHT; frameIndex++)
-    {
-        nvrhi::BufferDesc desc;
-        desc.byteSize = sizeof(Params);
-        desc.isConstantBuffer = true;
-        desc.initialState = nvrhi::ResourceStates::CopyDest;
-        desc.keepInitialState = true;
-
-        paramsBuffers[frameIndex] = rhi::createBuffer(
-            device, desc, "RhiProceduralSkyPass params " + std::to_string(frameIndex));
-
-        if (paramsBuffers[frameIndex] == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create a procedural-sky pass params buffer");
-            return false;
-        }
-
-        skySets[frameIndex] = CreateSkySet(
-            device, skyLayout, cubemapTexture, environmentTexture, paramsBuffers[frameIndex],
-            cloudLayerReal ? cloudLayerTexture : placeholderCloudLayer.Get(), cloudLayerSampler,
-            0);
-
-        if (skySets[frameIndex] == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create a procedural-sky pass binding set");
-            return false;
-        }
     }
 
     created = true;
@@ -362,8 +412,16 @@ bool RhiProceduralSkyPass::SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISamp
     nvrhi::BindingSetHandle nextSets[MAX_FRAMES_IN_FLIGHT];
     for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
     {
-        nextSets[frame] = CreateSkySet(device, skyLayout, cubemapTexture, environmentTexture,
-                                       paramsBuffers[frame], pTexture, pSampler, 0);
+        const SkySetInputs setInputs{
+            cubemapTexture,
+            environmentTexture,
+            paramsBuffers[frame],
+            pTexture,
+            pSampler,
+            atmoSkyTexture,
+            atmoTransTexture,
+        };
+        nextSets[frame] = CreateSkySet(device, skyLayout, setInputs);
         if (nextSets[frame] == nullptr)
         {
             return false;
@@ -388,6 +446,46 @@ bool RhiProceduralSkyPass::SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISamp
 void RhiProceduralSkyPass::Invalidate()
 {
     lastParams = {};
+    lastAtmoKey = {};
+    atmoCacheValid = false;
+}
+
+template <size_t N>
+bool FloatsEqual(const float (&a)[N], const float (&b)[N])
+{
+    return std::equal(a, a + N, b);
+}
+
+bool RhiProceduralSkyPass::IsAtmoDirty(const Params &params, AtmoCacheKey &outKey) const
+{
+    if (params.skyTint[3] <= 0.5f)
+    {
+        return false;
+    }
+    std::memcpy(outKey.faceBasis, params.faceBasis, sizeof(outKey.faceBasis));
+    std::memcpy(outKey.sunDirection, params.sunDirection, sizeof(outKey.sunDirection));
+    std::memcpy(outKey.skyTint, params.skyTint, sizeof(outKey.skyTint));
+    std::memcpy(outKey.sunTint, params.sunTint, sizeof(outKey.sunTint));
+    std::memcpy(outKey.moonDirection, params.moonDirection, sizeof(outKey.moonDirection));
+    std::memcpy(outKey.moonParams, params.moonParams, sizeof(outKey.moonParams));
+    std::memcpy(outKey.atmosphereParams, params.atmosphereParams, sizeof(outKey.atmosphereParams));
+    if (!atmoCacheValid)
+    {
+        return true;
+    }
+    for (size_t i = 0; i < 18; ++i)
+    {
+        if (!FloatsEqual(lastAtmoKey.faceBasis[i], outKey.faceBasis[i]))
+        {
+            return true;
+        }
+    }
+    return !FloatsEqual(lastAtmoKey.sunDirection, outKey.sunDirection) ||
+           !FloatsEqual(lastAtmoKey.skyTint, outKey.skyTint) ||
+           !FloatsEqual(lastAtmoKey.sunTint, outKey.sunTint) ||
+           !FloatsEqual(lastAtmoKey.moonDirection, outKey.moonDirection) ||
+           !FloatsEqual(lastAtmoKey.moonParams, outKey.moonParams) ||
+           !FloatsEqual(lastAtmoKey.atmosphereParams, outKey.atmosphereParams);
 }
 
 void RhiProceduralSkyPass::Render(nvrhi::ICommandList *pCommandList,
@@ -428,20 +526,31 @@ void RhiProceduralSkyPass::Render(nvrhi::ICommandList *pCommandList,
         params.starParams[3] = 0.0f;
     }
 
-    // No changes since the last dispatch: keep the cached cubemap, exactly like the legacy's memcmp
-    // against the mapped params buffer (RenderCubemap.cpp:904-913). lastParams starts zeroed, the
-    // state the legacy's buffer is initialized in (RenderCubemap.cpp:746-750).
+    // No changes since the last dispatch: keep the cached cubemap.
     if (!cloudsUpdated && std::memcmp(&lastParams, &params, sizeof(Params)) == 0)
     {
         return;
     }
 
     lastParams = params;
-
     rhi::writeBuffer(pCommandList, paramsBuffers[frameIndex], &params, sizeof(params));
 
-    // Compute mip 0 across all 6 faces, then generate mips 1..10 via native vkCmdBlitImage
-    // (VK_FILTER_LINEAR) instead of running CmProceduralSky 10 extra times per frame.
+    AtmoCacheKey atmoKey = {};
+    if (IsAtmoDirty(params, atmoKey))
+    {
+        lastAtmoKey = atmoKey;
+        atmoCacheValid = true;
+
+        nvrhi::ComputeState atmoState;
+        atmoState.setPipeline(atmoPipeline);
+        atmoState.addBindingSet(atmoSets[frameIndex]);
+        pCommandList->setComputeState(atmoState);
+
+        const uint32_t atmoGroups = Utils::GetWorkGroupCount(ATMO_CUBEMAP_SIZE, SKY_GROUP_SIZE);
+        pCommandList->dispatch(atmoGroups, atmoGroups, CUBEMAP_FACE_COUNT);
+    }
+
+    // Composite clouds + cached atmosphere LUT at 1024x1024x6, then generate mips 1..10 via blit.
     {
         nvrhi::ComputeState state;
         state.setPipeline(skyPipeline);
