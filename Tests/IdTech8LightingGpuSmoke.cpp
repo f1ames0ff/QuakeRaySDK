@@ -710,6 +710,7 @@ struct SmokeHarness
     void SetEyeStepZ(float stepZ) { m_eyeStepZ = stepZ; }
     void SetSuppressAutoEyeJitter(bool suppress) { m_suppressAutoEyeJitter = suppress; }
     void SetDebugDrawFlags(uint32_t flags) { m_debugDrawFlags = flags; }
+    void SetSkyType(QrSkyType type) { m_skyType = type; }
     void SetSkyAppearance(const float color[3], float colorMult, float lightMult)
     {
         std::copy_n(color, 3, m_skyColorDefault);
@@ -718,6 +719,7 @@ struct SmokeHarness
     }
     void ResetSkyAppearance()
     {
+        m_skyType = QR_SKY_TYPE_COLOR;
         std::fill_n(m_skyColorDefault, 3, 0.0f);
         m_skyColorMultiplier = 0.0f;
         m_skyLightMultiplier = 0.0f;
@@ -1000,7 +1002,7 @@ private:
         res.customRenderSize = { renderWidth, renderHeight };
 
         QrDrawFrameSkyParams sky = {};
-        sky.skyType = QR_SKY_TYPE_COLOR;
+        sky.skyType = m_skyType;
         sky.skyColorDefault = { { m_skyColorDefault[0], m_skyColorDefault[1], m_skyColorDefault[2] } };
         sky.skyColorMultiplier = m_skyColorMultiplier;
         sky.skyLightMultiplier = m_skyLightMultiplier;
@@ -1063,6 +1065,7 @@ private:
     float m_eyeStepY = 0.0f;
     float m_eyeStepZ = 0.0f;
     bool m_suppressAutoEyeJitter = false;
+    QrSkyType m_skyType = QR_SKY_TYPE_COLOR;
     float m_skyColorDefault[3] = { 0.0f, 0.0f, 0.0f };
     float m_skyColorMultiplier = 0.0f;
     float m_skyLightMultiplier = 0.0f;
@@ -2766,6 +2769,69 @@ bool CheckSlide32GpuTimingsAndLazyVram(QrInstance instance, uint64_t initialLazy
                    "Scenario 15 lazy 1x1 legacy GI stubs save VRAM until legacy GI is requested");
 }
 
+bool UploadRasterSkyQuad(QrInstance instance, QrMaterial mat)
+{
+    QrVertex verts[4] = {};
+    const float coords[4][3] = {
+        { -16.0f, 16.0f, 8.0f },
+        {  16.0f, 16.0f, 8.0f },
+        {  16.0f, 16.0f, -8.0f },
+        { -16.0f, 16.0f, -8.0f },
+    };
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(coords[i], 3, verts[i].position);
+        verts[i].normal[1] = -1.0f;
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+
+    QrRasterizedGeometryUploadInfo skyQuad = {};
+    skyQuad.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SKY;
+    skyQuad.vertexCount = 4u;
+    skyQuad.pVertices = verts;
+    skyQuad.indexCount = 6u;
+    skyQuad.pIndices = indices;
+    MakeIdentityTransform(skyQuad.transform);
+    skyQuad.color = { 0.4f, 0.6f, 0.9f, 1.0f };
+    skyQuad.texCoordScale[0] = 1.0f;
+    skyQuad.texCoordScale[1] = 1.0f;
+    skyQuad.material = mat;
+    skyQuad.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
+    return CheckQr(qrUploadRasterizedGeometry(instance, &skyQuad, nullptr, nullptr),
+                   "upload raster sky quad");
+}
+
+bool VerifyW36RasterAndProceduralSkyAsync(SmokeHarness &h,
+                                          const float eye[3],
+                                          const QrDrawFrameIlluminationParams &illumAsync)
+{
+    auto uploadNoExtraLights = [](uint32_t) -> bool { return true; };
+    auto uploadWithRasterSky = [&](uint32_t) -> bool {
+        return UploadRasterSkyQuad(h.Instance(), h.WhiteMat());
+    };
+
+    Rgba16fImage imgRasterDraws;
+    Rgba16fImage imgRasterEmpty;
+    Rgba16fImage imgProcedural;
+
+    h.SetSkyType(QR_SKY_TYPE_RASTERIZED_GEOMETRY);
+    const bool ranRaster =
+        h.RunFramesAndCapture(4u, eye, &illumAsync, kWidth, kHeight, false, uploadWithRasterSky, imgRasterDraws) &&
+        h.RunFramesAndCapture(4u, eye, &illumAsync, kWidth, kHeight, false, uploadNoExtraLights, imgRasterEmpty);
+
+    h.SetSkyType(QR_SKY_TYPE_PROCEDURAL);
+    const bool ranProcedural =
+        h.RunFramesAndCapture(4u, eye, &illumAsync, kWidth, kHeight, false, uploadNoExtraLights, imgProcedural);
+
+    h.ResetSkyAppearance();
+    return ranRaster && ranProcedural &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 15 rasterized & procedural sky stay state-tracked across Async #1a/#1b");
+}
+
 bool RunScenario15W36AsyncSkySplitTimingsAndLazyVram(SmokeHarness &h)
 {
     const float eye[3] = { 0.0f, 0.2f, 1.3f };
@@ -2827,6 +2893,7 @@ bool RunScenario15W36AsyncSkySplitTimingsAndLazyVram(SmokeHarness &h)
                        convDiff.maxAbsLumDiff < 0.035 && sConv.maxImpulseRatio < 1.15,
                    "Scenario 15 converged 4-pass streamlined compose stays temporally & spatially noise-free") &&
            CheckSlide32GpuTimingsAndLazyVram(h.Instance(), h.InitialLazyFbBytes()) &&
+           VerifyW36RasterAndProceduralSkyAsync(h, eye, illumAsync) &&
            Require(h.ValidationErrors() == 0u,
                    "Scenario 15 zero Vulkan/NVRHI validation errors");
 }

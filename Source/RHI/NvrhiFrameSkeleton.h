@@ -974,6 +974,8 @@ private:
     AsyncPrepassState StartAsyncIdTech8Phase1a(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                                const ShGlobalUniform *pUniform,
                                                const RhiRtPrimaryPass::VertexData &passVertexData);
+    void RecordTracedRasterSky(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                               const SkyFrameInputs &sky, const ShGlobalUniform *pUniform);
     void StartAsyncIdTech8Phase1b(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                   const RhiRtPrimaryPass::VertexData &passVertexData,
                                   AsyncPrepassState &ioState);
