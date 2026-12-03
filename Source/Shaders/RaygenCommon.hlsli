@@ -314,22 +314,27 @@ float3 evalProceduralSkyVisibleRay(float3 direction, float texelFootprint, float
         }
     }
 
-    float starVis = globalUniform.proceduralSkyStarParams.x;
-    if (aaaMode && starVis > 0.002 && direction.z > -0.02)
+    float starIntensity = globalUniform.proceduralSkyStarParams.x;
+    if (aaaMode && starIntensity > 0.002 && direction.z > -0.02)
     {
-        float3 starBase = evalProceduralStarfield(
-            direction,
-            starVis,
-            globalUniform.proceduralSkyStarParams.y,
-            globalUniform.proceduralSkyStarParams.z,
-            globalUniform.proceduralSkyStarParams.w,
-            texelFootprint);
-        if (max(starBase.r, max(starBase.g, starBase.b)) > 0.0)
+        float localStarVis = evalProceduralLocalStarVisibility(
+            envSample.rgb, envAlpha, globalUniform.skyColorMultiplier, starIntensity);
+        if (localStarVis > 0.002)
         {
-            float effZ = 0.5 * (direction.z + sqrt(direction.z * direction.z + 0.0049));
-            float airmass = sqrt(632025.0 * effZ * effZ + 1591.0) - 795.0 * effZ;
-            float3 viewTrans = exp(-globalUniform.proceduralSkyAtmoExtinction.xyz * airmass);
-            result += starBase * (viewTrans * (1.0 - moonMask) * envAlpha * globalUniform.skyColorMultiplier);
+            float3 starBase = evalProceduralStarfield(
+                direction,
+                localStarVis,
+                globalUniform.proceduralSkyStarParams.y,
+                globalUniform.proceduralSkyStarParams.z,
+                globalUniform.proceduralSkyStarParams.w,
+                texelFootprint);
+            if (max(starBase.r, max(starBase.g, starBase.b)) > 0.0)
+            {
+                float effZ = 0.5 * (direction.z + sqrt(direction.z * direction.z + 0.0049));
+                float airmass = sqrt(632025.0 * effZ * effZ + 1591.0) - 795.0 * effZ;
+                float3 viewTrans = exp(-globalUniform.proceduralSkyAtmoExtinction.xyz * airmass);
+                result += starBase * (viewTrans * (1.0 - moonMask) * envAlpha * globalUniform.skyColorMultiplier);
+            }
         }
     }
 

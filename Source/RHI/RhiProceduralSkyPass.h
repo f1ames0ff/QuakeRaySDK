@@ -282,6 +282,10 @@ public:
     nvrhi::ITexture *GetCubemapTexture() const { return cubemapTexture.Get(); }
     nvrhi::ITexture *GetEnvironmentTexture() const { return environmentTexture.Get(); }
     nvrhi::ISampler *GetCubemapSampler() const { return skySampler.Get(); }
+    uint64_t GetAtmoDispatchCount() const { return atmoDispatchCount; }
+    uint64_t GetSkyDispatchCount() const { return skyDispatchCount; }
+    uint32_t GetLastSkyFaceOffset() const { return lastSkyFaceOffset; }
+    uint32_t GetLastSkyFaceCount() const { return lastSkyFaceCount; }
 
     // One call per traced frame, on the frame context's open command list of 'frameIndex'
     // (RhiFrameContext::GetCommandList), when the uniform's `skyType` is SKY_TYPE_PROCEDURAL and
@@ -294,7 +298,9 @@ public:
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 const Params &params,
-                bool cloudsUpdated = false);
+                bool cloudsUpdated = false,
+                uint32_t cloudFaceOffset = 0,
+                uint32_t cloudFaceCount = CUBEMAP_FACE_COUNT);
 
 private:
     struct AtmoCacheKey
@@ -356,8 +362,14 @@ private:
     // The params of the last recorded dispatch, compared with memcmp exactly like the legacy's
     // mapped buffer (RenderCubemap.cpp:899-913). Zero-initialized, like the legacy buffer.
     Params lastParams = {};
+    Params lastStructuralParams = {};
     AtmoCacheKey lastAtmoKey = {};
     bool atmoCacheValid = false;
+    bool skyCubeValid = false;
+    uint64_t atmoDispatchCount = 0;
+    uint64_t skyDispatchCount = 0;
+    uint32_t lastSkyFaceOffset = 0;
+    uint32_t lastSkyFaceCount = 0;
 
     bool created = false;
 };

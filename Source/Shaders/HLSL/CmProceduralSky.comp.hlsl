@@ -37,6 +37,12 @@ struct Params_BT
     float4 cloudAnchor;         // xyz = viewer position (m), w = cloud detail factor
 };
 
+struct ProceduralSkyPush_BT
+{
+    uint faceOffset;
+};
+
+[[vk::push_constant]] ConstantBuffer<ProceduralSkyPush_BT> push;
 [[vk::binding(1, 0)]] ConstantBuffer<Params_BT> params;
 
 [[vk::binding(0, 0), vk::image_format("rgba16f")]] RWTexture2DArray<float4> cubemapOut;
@@ -62,12 +68,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     cubemapOut.GetDimensions(sizeX, sizeY, sizeZ);
     int2 size = int2(sizeX, sizeY);
 
-    if (ipos.x >= size.x || ipos.y >= size.y || ipos.z >= 6)
+    int face = ipos.z + int(push.faceOffset);
+    if (ipos.x >= size.x || ipos.y >= size.y || face >= 6)
     {
         return;
     }
 
-    int face = ipos.z;
+    int3 outPos = int3(ipos.xy, face);
     float3 right   = params.faceBasis[face * 3 + 0].xyz;
     float3 up      = params.faceBasis[face * 3 + 1].xyz;
     float3 forward = params.faceBasis[face * 3 + 2].xyz;
@@ -118,7 +125,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float nearSunCos = cos(min(max(sunAngRad * 3.0, 0.06), 0.35));
     float nearMoonCos = cos(min(moonAngRad + 0.05, 1.2));
     bool nearSun = sunAmount > 0.0 && sunAngRad > 0.0 && dot(dir, sunDir) > nearSunCos;
-    bool nearMoon = moonActive && dot(dir, moonDir) > nearMoonCos;
+    bool nearMoon = moonActive && moonDir.z > -0.10 && dot(dir, moonDir) > nearMoonCos;
 
     float cloudTransmittance = cloud.a;
     float discTransmittance = 1.0;
@@ -174,12 +181,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         cloudRadiance = cloudRadiance / (1.0 + cloudRadiance);
         float3 visible = skyColor * cloud.a + sunTint * sunIntensity * disc * discTransmittance + cloudRadiance;
-        cubemapOut[ipos] = float4(visible * multiplier, cloudShare);
+        cubemapOut[outPos] = float4(visible * multiplier, cloudShare);
 
         bool inLegacySunCone = sunAmount > 0.0 && sunIntensity > 0.0 && sunAngRad > 0.0 && dot(dir, sunDir) > cosAng;
         float legacyEnvAlpha = cloudsOn ? (inLegacySunCone ? discTransmittance : cloud.a) : 1.0;
         float3 env = skyColor * cloud.a + cloud.rgb;
-        envCubemapOut[ipos] = float4(env * multiplier, legacyEnvAlpha);
+        envCubemapOut[outPos] = float4(env * multiplier, legacyEnvAlpha);
         return;
     }
 
@@ -209,7 +216,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
     moonRadiance *= lerp(cloudTransmittance, discTransmittance, moonMask);
 
-    if (moonActive && moonAngRad > 0.0)
+    if (moonActive && moonDir.z > -0.10 && moonAngRad > 0.0)
     {
         float cosMoonAng = cos(moonAngRad + 4.0 * texelFootprint);
         float motionCosMoon = cos(moonAngRad + 8.0 * texelFootprint);
@@ -217,9 +224,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         cloudShare = min(cloudShare, moonShare);
     }
 
+    float twilightCutoff = saturate((0.28 - skyLuma) * 25.0);
     float starVis = (params.starParams.x > 0.5 && params.starParams.y > 0.0 &&
-                     params.starParams.z > 0.0 && skyLuma <= 0.28)
-        ? exp(-skyLuma * 24.0) * params.starParams.z
+                     params.starParams.z > 0.0 && skyLuma < 0.28)
+        ? exp(-skyLuma * 24.0) * twilightCutoff * params.starParams.z
         : 0.0;
     float3 stars = evalProceduralStarfield(dir, starVis, params.starParams.y,
                                            params.atmosphereParams.w, params.starParams.w,
@@ -227,11 +235,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     stars *= viewTrans * (1.0 - moonMask) * cloudTransmittance;
 
     float3 visible = skyAtmo * cloudTransmittance + stars + sunDisc + moonRadiance + cloudRadiance;
-    cubemapOut[ipos] = float4(max(visible, (float3)0.0) * multiplier, cloudShare);
+    cubemapOut[outPos] = float4(max(visible, (float3)0.0) * multiplier, cloudShare);
 
     // Keep sharp stars, sun disc and moon disc out of the blurred IBL cubemap to avoid GI fireflies,
     // and pack cloud/disc transmittance in alpha so primary rays composite 4K celestial bodies cleanly.
     float envAlpha = cloudsOn ? ((nearSun || nearMoon) ? discTransmittance : cloudTransmittance) : 1.0;
     float3 env = skyAtmo * cloudTransmittance + cloudRadiance;
-    envCubemapOut[ipos] = float4(max(env, (float3)0.0) * multiplier, envAlpha);
+    envCubemapOut[outPos] = float4(max(env, (float3)0.0) * multiplier, envAlpha);
 }
