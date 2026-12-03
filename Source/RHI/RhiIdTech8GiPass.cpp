@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 
 namespace qray
 {
@@ -796,6 +797,23 @@ bool RhiIdTech8GiPass::EnsureScreenHistoryTargets(uint32_t width, uint32_t heigh
     return true;
 }
 
+namespace
+{
+
+bool AllTexturesValid(std::initializer_list<const nvrhi::ITexture *> textures)
+{
+    for (const nvrhi::ITexture *tex : textures)
+    {
+        if (tex == nullptr)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 bool RhiIdTech8GiPass::EnsureFgTargets(uint32_t width, uint32_t height, uint32_t fgW, uint32_t fgH)
 {
     if (!EnsureScreenHistoryTargets(width, height))
@@ -832,12 +850,14 @@ bool RhiIdTech8GiPass::EnsureFgTargets(uint32_t width, uint32_t height, uint32_t
 
     targetFgW = fgW;
     targetFgH = fgH;
-    hasFgTargets = fgDiffuseShR != nullptr && fgDiffuseShG != nullptr && fgDiffuseShB != nullptr &&
-                   fgDiffuseMeta != nullptr &&
-                   fgDiffuseShRDenoised != nullptr && fgDiffuseShGDenoised != nullptr &&
-                   fgDiffuseShBDenoised != nullptr && fgDiffuseMetaDenoised != nullptr &&
-                   giUpscaledDiffuse[0] != nullptr && giUpscaledDiffuse[1] != nullptr &&
-                   giPrevMoments[0] != nullptr && giPrevMoments[1] != nullptr;
+    hasFgTargets = AllTexturesValid({
+        fgDiffuseShR.Get(), fgDiffuseShG.Get(), fgDiffuseShB.Get(), fgDiffuseMeta.Get(),
+        fgDiffuseShRH.Get(), fgDiffuseShGH.Get(), fgDiffuseShBH.Get(), fgDiffuseMetaH.Get(),
+        fgDiffuseShRDenoised.Get(), fgDiffuseShGDenoised.Get(),
+        fgDiffuseShBDenoised.Get(), fgDiffuseMetaDenoised.Get(),
+        giUpscaledDiffuse[0].Get(), giUpscaledDiffuse[1].Get(),
+        giPrevMoments[0].Get(), giPrevMoments[1].Get(),
+    });
     fgTexturesClearPending = hasFgTargets;
     if (hasFgTargets)
     {
@@ -845,6 +865,28 @@ bool RhiIdTech8GiPass::EnsureFgTargets(uint32_t width, uint32_t height, uint32_t
         screenCaptureCount = 0;
     }
     return hasFgTargets && EnsureSpecularTargets(width, height, fgW, fgH);
+}
+
+bool RhiIdTech8GiPass::EnsureSsdoTargets(uint32_t width, uint32_t height)
+{
+    if (hasSsdoTargets)
+    {
+        return true;
+    }
+
+    ssdoRaw = CreateOwnedTexture(width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 ssdo raw");
+    for (uint32_t p = 0; p < 2; p++)
+    {
+        ssdoHistory[p] = CreateOwnedTexture(
+            width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 ssdo history");
+        ssdoMeta[p] = CreateOwnedTexture(
+            width, height, 1u, nvrhi::Format::RG16_FLOAT, "IdTech8 ssdo meta");
+    }
+    hasSsdoTargets = AllTexturesValid({
+        ssdoRaw.Get(), ssdoHistory[0].Get(), ssdoHistory[1].Get(), ssdoMeta[0].Get(), ssdoMeta[1].Get(),
+    });
+    ssdoTexturesClearPending = hasSsdoTargets;
+    return hasSsdoTargets;
 }
 
 bool RhiIdTech8GiPass::EnsureRenderTargets(uint32_t width, uint32_t height, uint32_t fgStep,
@@ -859,30 +901,15 @@ bool RhiIdTech8GiPass::EnsureRenderTargets(uint32_t width, uint32_t height, uint
 
     const uint32_t fgW = (width + fgStep - 1u) / fgStep;
     const uint32_t fgH = (height + fgStep - 1u) / fgStep;
-    if (needFg && (!hasFgTargets || !hasSpecularTargets || targetFgW != fgW || targetFgH != fgH) &&
-        !EnsureFgTargets(width, height, fgW, fgH))
+    const bool fgSizeMismatch = !hasFgTargets || !hasSpecularTargets || targetFgW != fgW || targetFgH != fgH;
+    if (needFg && fgSizeMismatch && !EnsureFgTargets(width, height, fgW, fgH))
     {
         return false;
     }
 
-    if (needSsdo && !hasSsdoTargets)
+    if (needSsdo && !EnsureSsdoTargets(width, height))
     {
-        ssdoRaw = CreateOwnedTexture(width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 ssdo raw");
-        for (uint32_t p = 0; p < 2; p++)
-        {
-            ssdoHistory[p] = CreateOwnedTexture(
-                width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 ssdo history");
-            ssdoMeta[p] = CreateOwnedTexture(
-                width, height, 1u, nvrhi::Format::RG16_FLOAT, "IdTech8 ssdo meta");
-        }
-        hasSsdoTargets = ssdoRaw != nullptr &&
-                         ssdoHistory[0] != nullptr && ssdoHistory[1] != nullptr &&
-                         ssdoMeta[0] != nullptr && ssdoMeta[1] != nullptr;
-        ssdoTexturesClearPending = hasSsdoTargets;
-        if (!hasSsdoTargets)
-        {
-            return false;
-        }
+        return false;
     }
 
     return true;

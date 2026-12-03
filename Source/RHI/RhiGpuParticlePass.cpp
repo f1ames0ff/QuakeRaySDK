@@ -18,6 +18,7 @@
 #include "RhiGpuParticlePass.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -963,54 +964,75 @@ bool RhiGpuParticlePass::EnsureDrawTonemappingSet(FrameResources &slot, const Re
     return slot.drawTonemappingSet != nullptr;
 }
 
+namespace
+{
+
+template <typename T>
+T *SelectOrFallback(T *ptr, T *fallback)
+{
+    return ptr != nullptr ? ptr : fallback;
+}
+
+} // namespace
+
+bool RhiGpuParticlePass::EnsureDrawFramebuffersSet(FrameResources &slot, const RenderInputs &inputs)
+{
+    nvrhi::ITexture *depthWorldTex = SelectOrFallback(inputs.pDepthWorldTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *shTex = SelectOrFallback(inputs.pPingLfShTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *cocgTex = SelectOrFallback(inputs.pPingLfCocgTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *pongHfTex = SelectOrFallback(inputs.pPongHfTexture, dummyZeroUintTexture.Get());
+    const std::array<const void *, 4> nextRefs = { depthWorldTex, shTex, cocgTex, pongHfTex };
+    const std::array<const void *, 4> cachedRefs = {
+        slot.depthWorldRef, slot.pingLfShRef, slot.pingLfCocgRef, slot.pongHfRef,
+    };
+    if (slot.drawFramebuffersSet != nullptr && nextRefs == cachedRefs)
+    {
+        return true;
+    }
+
+    RetireSlotHandle(frameContext, slot.drawFramebuffersSet);
+    nvrhi::BindingSetDesc d;
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_DEPTH_WORLD, depthWorldTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, shTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, cocgTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, pongHfTex));
+    d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_DEPTH_WORLD, dummySampler));
+    d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, dummySampler));
+    d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, dummySampler));
+    d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, dummySampler));
+    slot.drawFramebuffersSet = device->createBindingSet(d, drawFramebuffersLayout);
+    slot.depthWorldRef = depthWorldTex;
+    slot.pingLfShRef = shTex;
+    slot.pingLfCocgRef = cocgTex;
+    slot.pongHfRef = pongHfTex;
+    return slot.drawFramebuffersSet != nullptr;
+}
+
+bool RhiGpuParticlePass::EnsureDrawGiSet(FrameResources &slot, const RenderInputs &inputs)
+{
+    nvrhi::ITexture *giDiffTex = SelectOrFallback(inputs.pGiDiffuseTexture, dummyZeroUintTexture.Get());
+    nvrhi::ITexture *ssdoTex = SelectOrFallback(inputs.pSsdoTexture, dummyZeroTexture.Get());
+    if (slot.drawGiSet != nullptr && slot.drawGiDiffuseRef == giDiffTex && slot.drawSsdoRef == ssdoTex)
+    {
+        return true;
+    }
+
+    RetireSlotHandle(frameContext, slot.drawGiSet);
+    nvrhi::BindingSetDesc d;
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(0u, giDiffTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, ssdoTex));
+    slot.drawGiSet = device->createBindingSet(d, drawGiLayout);
+    slot.drawGiDiffuseRef = giDiffTex;
+    slot.drawSsdoRef = ssdoTex;
+    return slot.drawGiSet != nullptr;
+}
+
 bool RhiGpuParticlePass::EnsureDrawBindingSets(FrameResources &slot, const RenderInputs &inputs)
 {
-    if (!EnsureDrawUniformAndTlasSets(slot, inputs) || !EnsureDrawTonemappingSet(slot, inputs))
-    {
-        return false;
-    }
-
-    nvrhi::ITexture *depthWorldTex = inputs.pDepthWorldTexture != nullptr ? inputs.pDepthWorldTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *shTex = inputs.pPingLfShTexture != nullptr ? inputs.pPingLfShTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *cocgTex = inputs.pPingLfCocgTexture != nullptr ? inputs.pPingLfCocgTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *pongHfTex = inputs.pPongHfTexture != nullptr ? inputs.pPongHfTexture : dummyZeroUintTexture.Get();
-    if (slot.drawFramebuffersSet == nullptr || slot.depthWorldRef != depthWorldTex ||
-        slot.pingLfShRef != shTex || slot.pingLfCocgRef != cocgTex || slot.pongHfRef != pongHfTex)
-    {
-        if (slot.drawFramebuffersSet != nullptr && frameContext != nullptr)
-        {
-            frameContext->Retire(slot.drawFramebuffersSet);
-        }
-        nvrhi::BindingSetDesc d;
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_DEPTH_WORLD, depthWorldTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, shTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, cocgTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, pongHfTex));
-        d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_DEPTH_WORLD, dummySampler));
-        d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, dummySampler));
-        d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, dummySampler));
-        d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, dummySampler));
-        slot.drawFramebuffersSet = device->createBindingSet(d, drawFramebuffersLayout);
-        slot.depthWorldRef = depthWorldTex;
-        slot.pingLfShRef = shTex;
-        slot.pingLfCocgRef = cocgTex;
-        slot.pongHfRef = pongHfTex;
-    }
-
-    nvrhi::ITexture *giDiffTex = inputs.pGiDiffuseTexture != nullptr ? inputs.pGiDiffuseTexture : dummyZeroUintTexture.Get();
-    nvrhi::ITexture *ssdoTex = inputs.pSsdoTexture != nullptr ? inputs.pSsdoTexture : dummyZeroTexture.Get();
-    if (slot.drawGiSet == nullptr || slot.drawGiDiffuseRef != giDiffTex || slot.drawSsdoRef != ssdoTex)
-    {
-        RetireSlotHandle(frameContext, slot.drawGiSet);
-        nvrhi::BindingSetDesc d;
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(0u, giDiffTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, ssdoTex));
-        slot.drawGiSet = device->createBindingSet(d, drawGiLayout);
-        slot.drawGiDiffuseRef = giDiffTex;
-        slot.drawSsdoRef = ssdoTex;
-    }
-
-    return slot.drawFramebuffersSet != nullptr && slot.drawGiSet != nullptr;
+    return EnsureDrawUniformAndTlasSets(slot, inputs) &&
+           EnsureDrawTonemappingSet(slot, inputs) &&
+           EnsureDrawFramebuffersSet(slot, inputs) &&
+           EnsureDrawGiSet(slot, inputs);
 }
 
 void RhiGpuParticlePass::BuildSpawnCommands(const SpawnSubmission *pSpawns, uint32_t spawnCount,
@@ -1436,27 +1458,26 @@ void RhiGpuParticlePass::EnsureFluidFramebuffer(FrameResources &slot, const Rend
 
 void RhiGpuParticlePass::EnsureFluidResolveSet(FrameResources &slot, const RenderInputs &inputs)
 {
-    nvrhi::ITexture *shTex = inputs.pPingLfShTexture != nullptr ? inputs.pPingLfShTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *cocgTex = inputs.pPingLfCocgTexture != nullptr ? inputs.pPingLfCocgTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *pongHfTex = inputs.pPongHfTexture != nullptr ? inputs.pPongHfTexture : dummyZeroUintTexture.Get();
-    nvrhi::ITexture *depthWorldTex =
-        inputs.pDepthWorldTexture != nullptr ? inputs.pDepthWorldTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *preFinalTex =
-        inputs.pPreFinalTexture != nullptr ? inputs.pPreFinalTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *giDiffTex =
-        inputs.pGiDiffuseTexture != nullptr ? inputs.pGiDiffuseTexture : dummyZeroUintTexture.Get();
-    nvrhi::ITexture *ssdoTex =
-        inputs.pSsdoTexture != nullptr ? inputs.pSsdoTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *skyCubeTex =
-        inputs.pSkyCubemapTexture != nullptr ? inputs.pSkyCubemapTexture : dummyZeroCubeTexture.Get();
-    nvrhi::ISampler *skyCubeSampler =
-        inputs.pSkyCubemapSampler != nullptr ? inputs.pSkyCubemapSampler : dummySampler.Get();
+    nvrhi::ITexture *shTex = SelectOrFallback(inputs.pPingLfShTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *cocgTex = SelectOrFallback(inputs.pPingLfCocgTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *pongHfTex = SelectOrFallback(inputs.pPongHfTexture, dummyZeroUintTexture.Get());
+    nvrhi::ITexture *depthWorldTex = SelectOrFallback(inputs.pDepthWorldTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *preFinalTex = SelectOrFallback(inputs.pPreFinalTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *giDiffTex = SelectOrFallback(inputs.pGiDiffuseTexture, dummyZeroUintTexture.Get());
+    nvrhi::ITexture *ssdoTex = SelectOrFallback(inputs.pSsdoTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *skyCubeTex = SelectOrFallback(inputs.pSkyCubemapTexture, dummyZeroCubeTexture.Get());
+    nvrhi::ISampler *skyCubeSampler = SelectOrFallback(inputs.pSkyCubemapSampler, dummySampler.Get());
 
-    if (slot.fluidResolveSet != nullptr && slot.fluidPingLfShRef == shTex &&
-        slot.fluidPingLfCocgRef == cocgTex && slot.fluidPongHfRef == pongHfTex &&
-        slot.fluidDepthWorldRef == depthWorldTex && slot.fluidPreFinalRef == preFinalTex &&
-        slot.fluidGiDiffuseRef == giDiffTex && slot.fluidSsdoRef == ssdoTex &&
-        slot.fluidSkyCubemapRef == skyCubeTex && slot.fluidSkySamplerRef == skyCubeSampler)
+    const std::array<const void *, 9> nextRefs = {
+        shTex, cocgTex, pongHfTex, depthWorldTex, preFinalTex,
+        giDiffTex, ssdoTex, skyCubeTex, skyCubeSampler,
+    };
+    const std::array<const void *, 9> cachedRefs = {
+        slot.fluidPingLfShRef, slot.fluidPingLfCocgRef, slot.fluidPongHfRef,
+        slot.fluidDepthWorldRef, slot.fluidPreFinalRef, slot.fluidGiDiffuseRef,
+        slot.fluidSsdoRef, slot.fluidSkyCubemapRef, slot.fluidSkySamplerRef,
+    };
+    if (slot.fluidResolveSet != nullptr && nextRefs == cachedRefs)
     {
         return;
     }

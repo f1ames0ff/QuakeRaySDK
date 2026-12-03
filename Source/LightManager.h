@@ -302,6 +302,7 @@ private:
                                   uint32_t frameId, uint32_t screenStaleFrames,
                                   bool probeStale, uint32_t ttlFrames);
     void AgeDirtyLightAabbs();
+    void RecordDynamicLightDeltaAabb(const LightGridSource &cur, const LightGridSource &prev, uint32_t frameId);
     void UpdateDirtyLightAabbs(uint32_t frameId);
     float                       finalizedGridViewOrigin[3] = {};
     bool                        finalizedGridEnabled = false;

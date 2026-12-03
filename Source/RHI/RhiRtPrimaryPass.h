@@ -325,6 +325,7 @@ private:
     // RayStats is unavailable or the wrap/set cannot be made; GetRayStatsSet then serves the
     // stand-in fallback and the caller still records its dispatch - the ray statistics are
     // diagnostics and must never stop the trace.
+    bool InitRayStatsResources();
     bool PrepareRayStatsSet(uint32_t frameIndex);
     bool PrepareRayStatsSlot(uint32_t frameIndex,
                              VkBuffer rawBuffer,

@@ -176,6 +176,7 @@ private:
     bool CreateSsdoPipelines();
     bool EnsureScreenHistoryTargets(uint32_t width, uint32_t height);
     bool EnsureRenderTargets(uint32_t width, uint32_t height, uint32_t fgStep, bool needFg, bool needSsdo);
+    bool EnsureSsdoTargets(uint32_t width, uint32_t height);
     bool EnsureFgTargets(uint32_t width, uint32_t height, uint32_t fgW, uint32_t fgH);
     bool EnsureSpecularTargets(uint32_t width, uint32_t height, uint32_t fgW, uint32_t fgH);
     bool EnsureFramebufferWraps(FrameTarget &target, uint32_t frameIndex, const RenderInputs &inputs);
@@ -201,6 +202,7 @@ private:
     void DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                      FrameTarget &target, uint32_t fgStep, uint32_t curSlot,
                                      bool ssdoEnabled, bool resetHistory);
+    void DispatchHiZMips(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const FrameTarget &target);
     void DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                 FrameTarget &target, const SpecularDispatchParams &params);
     void DispatchSsdoPasses(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,

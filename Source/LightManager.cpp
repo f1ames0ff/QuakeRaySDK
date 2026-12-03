@@ -2809,27 +2809,48 @@ uint32_t qray::LightManager::GetDirtyLightAabbs(DirtyLightAabb *outAabbs, uint32
     return count;
 }
 
+namespace
+{
+
+float EncodeDirtyAabbMode(uint32_t staleFrames, bool flushProbes)
+{
+    if (staleFrames > 0u)
+    {
+        return 2.0f;
+    }
+    return flushProbes ? 1.0f : 0.0f;
+}
+
+bool DirtyAabbOverlaps(const float entryMin[4], const float entryMax[4],
+                       const float bmin[3], const float bmax[3], float pad)
+{
+    for (int k = 0; k < 3; k++)
+    {
+        if (entryMax[k] + pad < bmin[k] || entryMin[k] - pad > bmax[k])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+float ComputeDirtyLightHalfExtent(float reach)
+{
+    return std::clamp(std::isfinite(reach) ? reach : 4.0f, 2.0f, 12.0f);
+}
+
+} // namespace
+
 void qray::LightManager::AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],
                                                   uint32_t frameId, uint32_t screenStaleFrames,
                                                   bool probeStale, uint32_t ttlFrames)
 {
     constexpr float kMergePad = 0.5f;
     const uint32_t frameTag = frameId + 1u;
-    auto encodeMode = [](uint32_t staleFrames, bool flushProbes) -> float {
-        if (staleFrames > 0u)
-        {
-            return 2.0f;
-        }
-        return flushProbes ? 1.0f : 0.0f;
-    };
 
     for (ActiveDirtyLightAabb &entry : activeDirtyLightAabbs)
     {
-        const bool overlaps =
-            entry.max[0] + kMergePad >= bmin[0] && entry.min[0] - kMergePad <= bmax[0] &&
-            entry.max[1] + kMergePad >= bmin[1] && entry.min[1] - kMergePad <= bmax[1] &&
-            entry.max[2] + kMergePad >= bmin[2] && entry.min[2] - kMergePad <= bmax[2];
-        if (!overlaps)
+        if (!DirtyAabbOverlaps(entry.min, entry.max, bmin, bmax, kMergePad))
         {
             continue;
         }
@@ -2841,7 +2862,7 @@ void qray::LightManager::AddOrMergeDirtyLightAabb(const float bmin[3], const flo
         entry.screenStaleFrames = std::max(entry.screenStaleFrames, screenStaleFrames);
         entry.probeStale = entry.probeStale || probeStale;
         entry.ttlFrames = std::max(entry.ttlFrames, ttlFrames);
-        entry.min[3] = encodeMode(entry.screenStaleFrames, entry.probeStale);
+        entry.min[3] = EncodeDirtyAabbMode(entry.screenStaleFrames, entry.probeStale);
         entry.max[3] = std::bit_cast<float>(frameTag);
         return;
     }
@@ -2855,7 +2876,7 @@ void qray::LightManager::AddOrMergeDirtyLightAabb(const float bmin[3], const flo
     created.screenStaleFrames = screenStaleFrames;
     created.probeStale = probeStale;
     created.ttlFrames = ttlFrames;
-    created.min[3] = encodeMode(screenStaleFrames, probeStale);
+    created.min[3] = EncodeDirtyAabbMode(screenStaleFrames, probeStale);
     created.max[3] = std::bit_cast<float>(frameTag);
 
     if (activeDirtyLightAabbs.size() < kMaxActiveDirtyLightAabbs)
@@ -2890,9 +2911,50 @@ void qray::LightManager::AgeDirtyLightAabbs()
         {
             entry.screenStaleFrames--;
         }
-        entry.min[3] = (entry.screenStaleFrames > 0u)
-            ? 2.0f
-            : (entry.probeStale ? 1.0f : 0.0f);
+        entry.min[3] = EncodeDirtyAabbMode(entry.screenStaleFrames, entry.probeStale);
+    }
+}
+
+void qray::LightManager::RecordDynamicLightDeltaAabb(const LightGridSource &cur, const LightGridSource &prev,
+                                                     uint32_t frameId)
+{
+    PeakLightState &peak = peakGridSources[cur.uid];
+    if (cur.power >= peak.peakPower)
+    {
+        peak.peakPower = cur.power;
+        peak.peakReach = std::max(peak.peakReach, cur.reach);
+    }
+    const float dx = cur.origin[0] - prev.origin[0];
+    const float dy = cur.origin[1] - prev.origin[1];
+    const float dz = cur.origin[2] - prev.origin[2];
+    const float distSq = dx * dx + dy * dy + dz * dz;
+    const float loP = std::min(cur.power, prev.power);
+    const float hiP = std::max(cur.power, prev.power);
+    const bool gradualDrop = (cur.power < peak.peakPower * 0.30f) && (peak.peakPower > 0.05f);
+    const bool powerJumped = (hiP > loP * 3.0f + 0.05f) || gradualDrop;
+    if (distSq <= 0.15f * 0.15f && !powerJumped)
+    {
+        return;
+    }
+
+    const float rCur = ComputeDirtyLightHalfExtent(cur.reach);
+    const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach),
+                                 ComputeDirtyLightHalfExtent(peak.peakReach));
+    float bmin[3] = {};
+    float bmax[3] = {};
+    for (int k = 0; k < 3; k++)
+    {
+        bmin[k] = std::min(prev.origin[k] - rPrev, cur.origin[k] - rCur);
+        bmax[k] = std::max(prev.origin[k] + rPrev, cur.origin[k] + rCur);
+    }
+    if (powerJumped)
+    {
+        AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);
+        peak = { cur.power, cur.reach };
+    }
+    else
+    {
+        AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 1u, false, 4u);
     }
 }
 
@@ -2932,16 +2994,12 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
         prevMap.emplace(src.uid, PrevEntry{ src, false });
     }
 
-    auto makeHalfExtent = [](float reach) -> float {
-        return std::clamp(std::isfinite(reach) ? reach : 4.0f, 2.0f, 12.0f);
-    };
-
     for (const LightGridSource &cur : finalizedGridSources)
     {
-        const float rCur = makeHalfExtent(cur.reach);
         auto it = prevMap.find(cur.uid);
         if (it == prevMap.end())
         {
+            const float rCur = ComputeDirtyLightHalfExtent(cur.reach);
             const float bmin[3] = { cur.origin[0] - rCur, cur.origin[1] - rCur, cur.origin[2] - rCur };
             const float bmax[3] = { cur.origin[0] + rCur, cur.origin[1] + rCur, cur.origin[2] + rCur };
             AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);
@@ -2950,42 +3008,7 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
         }
 
         it->second.matched = true;
-        const LightGridSource &prev = it->second.src;
-        PeakLightState &peak = peakGridSources[cur.uid];
-        if (cur.power >= peak.peakPower)
-        {
-            peak.peakPower = cur.power;
-            peak.peakReach = std::max(peak.peakReach, cur.reach);
-        }
-
-        const float dx = cur.origin[0] - prev.origin[0];
-        const float dy = cur.origin[1] - prev.origin[1];
-        const float dz = cur.origin[2] - prev.origin[2];
-        const float distSq = dx * dx + dy * dy + dz * dz;
-        const float loP = std::min(cur.power, prev.power);
-        const float hiP = std::max(cur.power, prev.power);
-        const bool gradualDrop = (cur.power < peak.peakPower * 0.30f) && (peak.peakPower > 0.05f);
-        const bool powerJumped = (hiP > loP * 3.0f + 0.05f) || gradualDrop;
-        if (distSq > 0.15f * 0.15f || powerJumped)
-        {
-            const float rPrev = std::max(makeHalfExtent(prev.reach), makeHalfExtent(peak.peakReach));
-            float bmin[3] = {};
-            float bmax[3] = {};
-            for (int k = 0; k < 3; k++)
-            {
-                bmin[k] = std::min(prev.origin[k] - rPrev, cur.origin[k] - rCur);
-                bmax[k] = std::max(prev.origin[k] + rPrev, cur.origin[k] + rCur);
-            }
-            if (powerJumped)
-            {
-                AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);
-                peak = { cur.power, cur.reach };
-            }
-            else
-            {
-                AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 1u, false, 4u);
-            }
-        }
+        RecordDynamicLightDeltaAabb(cur, it->second.src, frameId);
     }
 
     for (const auto &kv : prevMap)
@@ -2997,7 +3020,8 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
         const LightGridSource &prev = kv.second.src;
         auto peakIt = peakGridSources.find(kv.first);
         const float peakReach = (peakIt != peakGridSources.end()) ? peakIt->second.peakReach : prev.reach;
-        const float rPrev = std::max(makeHalfExtent(prev.reach), makeHalfExtent(peakReach));
+        const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach),
+                                     ComputeDirtyLightHalfExtent(peakReach));
         const float bmin[3] = { prev.origin[0] - rPrev, prev.origin[1] - rPrev, prev.origin[2] - rPrev };
         const float bmax[3] = { prev.origin[0] + rPrev, prev.origin[1] + rPrev, prev.origin[2] + rPrev };
         AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);
