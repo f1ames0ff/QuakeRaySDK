@@ -2796,9 +2796,15 @@ bool RunScenario15W36AsyncSkySplitTimingsAndLazyVram(SmokeHarness &h)
 
     Rgba16fImage imgSync;
     Rgba16fImage imgAsync;
+    Rgba16fImage imgAsyncConvPrev;
+    Rgba16fImage imgAsyncConvCur;
+    h.SetSuppressAutoEyeJitter(true);
     const bool ran =
         h.RunFramesAndCapture(10u, eye, &illumSync, kWidth, kHeight, true, uploadW36Scene, imgSync) &&
-        h.RunFramesAndCapture(10u, eye, &illumAsync, kWidth, kHeight, true, uploadW36Scene, imgAsync);
+        h.RunFramesAndCapture(10u, eye, &illumAsync, kWidth, kHeight, true, uploadW36Scene, imgAsync) &&
+        h.RunFramesAndCapture(12u, eye, &illumAsync, kWidth, kHeight, true, uploadW36Scene, imgAsyncConvPrev) &&
+        h.RunFramesAndCapture(1u, eye, &illumAsync, kWidth, kHeight, true, uploadW36Scene, imgAsyncConvCur);
+    h.SetSuppressAutoEyeJitter(false);
     h.ResetSkyAppearance();
     if (!ran)
     {
@@ -2807,12 +2813,19 @@ bool RunScenario15W36AsyncSkySplitTimingsAndLazyVram(SmokeHarness &h)
 
     const RoiStats sSync = AnalyzeRoi(imgSync, 80u, 160u, 560u, 320u);
     const RoiStats sAsync = AnalyzeRoi(imgAsync, 80u, 160u, 560u, 320u);
+    const RoiStats sConv = AnalyzeRoi(imgAsyncConvCur, 80u, 160u, 560u, 320u);
+    const TemporalDiffStats convDiff = AnalyzeTemporalDiffRoi(imgAsyncConvPrev, imgAsyncConvCur, 80u, 160u, 560u, 320u);
     const double relDiff = std::fabs(sAsync.meanLum - sSync.meanLum) / std::max(sSync.meanLum, 1e-4);
-    std::printf("Scenario 15 (W3.6 Sky-Split Async #1a/#1b/#2 Parity): syncLum=%.4f asyncLum=%.4f relDiff=%.2f%% vuidErrs=%u\n",
-                sSync.meanLum, sAsync.meanLum, relDiff * 100.0, h.ValidationErrors());
+    std::printf("Scenario 15 (W3.6 Sky-Split Async #1a/#1b/#2 Parity & Noise): syncLum=%.4f asyncLum=%.4f relDiff=%.2f%% "
+                "convDtMean=%.4f convDtMax=%.4f convSalt=%.2f vuidErrs=%u\n",
+                sSync.meanLum, sAsync.meanLum, relDiff * 100.0,
+                convDiff.meanAbsLumDiff, convDiff.maxAbsLumDiff, sConv.maxImpulseRatio, h.ValidationErrors());
 
     return Require(sSync.meanLum > 0.05 && sAsync.meanLum > 0.05 && relDiff < 0.05,
                    "Scenario 15 sky-split multi-window Async Compute matches synchronous luminance (<5%)") &&
+           Require(convDiff.nonFiniteCount == 0u && convDiff.meanAbsLumDiff < 0.005 &&
+                       convDiff.maxAbsLumDiff < 0.035 && sConv.maxImpulseRatio < 1.15,
+                   "Scenario 15 converged 4-pass streamlined compose stays temporally & spatially noise-free") &&
            CheckSlide32GpuTimingsAndLazyVram(h.Instance(), h.InitialLazyFbBytes()) &&
            Require(h.ValidationErrors() == 0u,
                    "Scenario 15 zero Vulkan/NVRHI validation errors");

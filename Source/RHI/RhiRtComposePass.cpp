@@ -1616,7 +1616,6 @@ RhiRtComposePass::~RhiRtComposePass()
     {
         pipeline = nullptr;
     }
-    atrousStreamlinedFinalPipeline = nullptr;
 
     taauPipeline = nullptr;
     prepareHdrPipeline = nullptr;
@@ -1661,7 +1660,6 @@ RhiRtComposePass::~RhiRtComposePass()
     {
         shader = nullptr;
     }
-    atrousStreamlinedFinalShader = nullptr;
 
     taauShader = nullptr;
     prepareHdrShader = nullptr;
@@ -1934,9 +1932,6 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
                                                    { atrousFramebufferLayout, uniformLayout,
                                                      activeGiComposeLayout });
     }
-    atrousStreamlinedFinalPipeline = CreateComposePipeline(device, atrousStreamlinedFinalShader,
-                                                           { atrousFramebufferLayout, uniformLayout,
-                                                             activeGiComposeLayout });
 
     interleavePipeline = CreateComposePipeline(device, interleaveShader,
                                                { interleaveFramebufferLayout, uniformLayout });
@@ -1977,11 +1972,6 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
             LogMessage(print, "Warning: RHI: failed to create a compose pass HF atrous pipeline");
             return false;
         }
-    }
-    if (atrousStreamlinedFinalPipeline == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the streamlined HF atrous compose pipeline");
-        return false;
     }
 
     if (!WrapTonemappingBuffers(pTonemapping))
@@ -2852,29 +2842,15 @@ bool RhiRtComposePass::CreateAtrousSpecializations()
 {
     for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
     {
-        const nvrhi::ShaderSpecialization spec[2] = {
-            nvrhi::ShaderSpecialization::UInt32(0, i),
-            nvrhi::ShaderSpecialization::UInt32(1, COMPUTE_SVGF_ATROUS_ITERATION_COUNT - 1u),
-        };
+        const nvrhi::ShaderSpecialization specialization =
+            nvrhi::ShaderSpecialization::UInt32(0, i);
         atrousIterationShaders[i] =
-            device->createShaderSpecialization(atrousShader.Get(), spec, 2);
+            device->createShaderSpecialization(atrousShader.Get(), &specialization, 1);
         if (atrousIterationShaders[i] == nullptr)
         {
             LogMessage(print, "Warning: RHI: failed to specialize the compose pass HF atrous shader");
             return false;
         }
-    }
-
-    const nvrhi::ShaderSpecialization streamlinedSpec[2] = {
-        nvrhi::ShaderSpecialization::UInt32(0, 1u),
-        nvrhi::ShaderSpecialization::UInt32(1, 1u),
-    };
-    atrousStreamlinedFinalShader =
-        device->createShaderSpecialization(atrousShader.Get(), streamlinedSpec, 2);
-    if (atrousStreamlinedFinalShader == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to specialize the streamlined HF atrous compose shader");
-        return false;
     }
     return true;
 }
@@ -2915,21 +2891,6 @@ void RhiRtComposePass::RecordAtrousHfPasses(nvrhi::ICommandList *pCommandList,
                                             const ComposeDispatchDims &dims,
                                             nvrhi::IBindingSet *pGiComposeSet)
 {
-    if (finalGatherActive && varianceAntilagActive && atrousStreamlinedFinalPipeline != nullptr)
-    {
-        RecordDispatch(pCommandList, atrousPipelines[0],
-                       { target.atrousSet, target.uniformSet, pGiComposeSet },
-                       dims.groupsX, dims.groupsY, 1);
-        for (uint32_t j = 0; j < ATROUS_WRITE_COUNT; j++)
-        {
-            RequireImageUnorderedAccess(pCommandList, target, ATROUS_WRITES[0][j]);
-        }
-        RecordDispatch(pCommandList, atrousStreamlinedFinalPipeline,
-                       { target.atrousSet, target.uniformSet, pGiComposeSet },
-                       dims.groupsX, dims.groupsY, 1);
-        return;
-    }
-
     for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
     {
         RecordDispatch(pCommandList, atrousPipelines[i],
