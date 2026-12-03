@@ -61,6 +61,9 @@ constexpr FramebufferImageIndex kGiInputImages[RhiIdTech8GiPass::FB_INPUT_COUNT]
     FB_IMAGE_INDEX_SCREEN_EMIS_R_T,       // 14
 };
 
+constexpr uint32_t kSsdoSrvSlots[] = { 0u, 1u, 3u, 5u, 8u, 9u, 10u, 11u, 12u, 13u, 14u };
+constexpr uint32_t kSsdoExclusiveSrvSlots[] = { 8u, 10u, 14u };
+
 void LogMessage(const RhiIdTech8GiPass::PrintFunction &print, const char *pMessage)
 {
     if (print)
@@ -1088,6 +1091,7 @@ void RhiIdTech8GiPass::DispatchWrcWarmup(nvrhi::ICommandList *pCommandList, uint
         return;
     }
 
+    subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_WRC_WARMUP);
     BarrierWrcWarmupBuffers(pCommandList);
     directPass->BarrierRadianceCache(pCommandList);
 
@@ -1126,6 +1130,7 @@ void RhiIdTech8GiPass::DispatchWrcWarmup(nvrhi::ICommandList *pCommandList, uint
 
     directPass->BarrierRadianceCache(pCommandList);
     BarrierWrcWarmupBuffers(pCommandList);
+    subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_WRC_WARMUP);
 }
 
 void RhiIdTech8GiPass::DispatchFinalGather(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
@@ -1155,6 +1160,7 @@ void RhiIdTech8GiPass::DispatchFinalGather(nvrhi::ICommandList *pCommandList, ui
         return;
     }
 
+    subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_FINAL_GATHER);
     pCommandList->clearBufferUInt(wrcWarmupIndirectArgs, 0u);
     BarrierWrcWarmupBuffers(pCommandList);
 
@@ -1179,6 +1185,7 @@ void RhiIdTech8GiPass::DispatchFinalGather(nvrhi::ICommandList *pCommandList, ui
     const uint32_t fgW = (width + fgStep - 1u) / fgStep;
     const uint32_t fgH = (height + fgStep - 1u) / fgStep;
     pCommandList->dispatch((fgW + 7u) / 8u, (fgH + 7u) / 8u, 1u);
+    subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_FINAL_GATHER);
 
     DispatchWrcWarmup(pCommandList, frameIndex, target);
 }
@@ -1329,8 +1336,10 @@ void RhiIdTech8GiPass::DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommand
 
     const uint32_t fgDims[2] = { (target.width + fgStep - 1u) / fgStep, (target.height + fgStep - 1u) / fgStep };
 
+    subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_GI_DENOISE);
     DispatchSeparableDenoisePair(pCommandList, frameIndex, target, denoiseSetH[frameIndex].Get(), fgDims, 1u);
     DispatchSeparableDenoisePair(pCommandList, frameIndex, target, denoiseSetH2[frameIndex].Get(), fgDims, 3u);
+    subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_GI_DENOISE);
 
     nvrhi::BindingSetHandle lightSet = directPass->GetLightSet(frameIndex);
     if (lightSet == nullptr)
@@ -1343,6 +1352,7 @@ void RhiIdTech8GiPass::DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommand
         return;
     }
 
+    subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_GI_UPSCALE);
     {
         const uint32_t resetFlag = resetHistory ? 1u : 0u;
         nvrhi::ComputeState state;
@@ -1354,6 +1364,7 @@ void RhiIdTech8GiPass::DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommand
         pCommandList->setPushConstants(&resetFlag, sizeof(resetFlag));
         pCommandList->dispatch((target.width + 7u) / 8u, (target.height + 7u) / 8u, 1u);
     }
+    subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_GI_UPSCALE);
 }
 
 bool RhiIdTech8GiPass::EnsureSsdoSets(uint32_t frameIndex, const FrameTarget &target, uint32_t curSlot)
@@ -1397,7 +1408,8 @@ bool RhiIdTech8GiPass::EnsureSsdoSets(uint32_t frameIndex, const FrameTarget &ta
 }
 
 void RhiIdTech8GiPass::DispatchSsdoPasses(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
-                                          FrameTarget &target, uint32_t width, uint32_t height)
+                                          FrameTarget &target, uint32_t width, uint32_t height,
+                                          const rhi::SubpassTimerSink &timers)
 {
     const uint32_t curSlot = ssdoTemporalSeq & 1u;
     if (!EnsureSsdoSets(frameIndex, target, curSlot))
@@ -1408,6 +1420,7 @@ void RhiIdTech8GiPass::DispatchSsdoPasses(nvrhi::ICommandList *pCommandList, uin
     const uint32_t gx = (width + 7u) / 8u;
     const uint32_t gy = (height + 7u) / 8u;
 
+    timers.Begin(pCommandList, rhi::IDTECH8_TIMER_SSDO_TRACE);
     {
         nvrhi::ComputeState state;
         state.pipeline = ssdoTracePipeline;
@@ -1416,7 +1429,9 @@ void RhiIdTech8GiPass::DispatchSsdoPasses(nvrhi::ICommandList *pCommandList, uin
         pCommandList->setComputeState(state);
         pCommandList->dispatch(gx, gy, 1u);
     }
+    timers.End(pCommandList, rhi::IDTECH8_TIMER_SSDO_TRACE);
 
+    timers.Begin(pCommandList, rhi::IDTECH8_TIMER_SSDO_DENOISE);
     {
         const uint32_t resetFlag = ssdoHistoryResetPending ? 1u : 0u;
         nvrhi::ComputeState state;
@@ -1427,6 +1442,7 @@ void RhiIdTech8GiPass::DispatchSsdoPasses(nvrhi::ICommandList *pCommandList, uin
         pCommandList->setPushConstants(&resetFlag, sizeof(resetFlag));
         pCommandList->dispatch(gx, gy, 1u);
     }
+    timers.End(pCommandList, rhi::IDTECH8_TIMER_SSDO_DENOISE);
 
     ssdoHistoryResetPending = false;
     ssdoTemporalSeq++;
@@ -1527,6 +1543,90 @@ void RhiIdTech8GiPass::UpdateSsdoEnableTransition(bool ssdoEnabled)
     }
 }
 
+bool RhiIdTech8GiPass::PrepareForAsyncSsdo(nvrhi::ICommandList *pGraphicsCmd,
+                                           uint32_t frameIndex,
+                                           const RenderInputs &inputs)
+{
+    if (!created || pGraphicsCmd == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
+        !ValidateSsdoInputs(frameIndex, inputs))
+    {
+        return false;
+    }
+
+    UpdateSsdoEnableTransition(inputs.ssdoEnabled);
+    if (inputs.finalGatherEnabled)
+    {
+        UpdateFgEnableTransition(true);
+    }
+
+    const uint32_t fgStep = (inputs.finalGatherQuality != 0u) ? 4u : 2u;
+    if (!EnsureRenderTargets(inputs.width, inputs.height, fgStep, inputs.finalGatherEnabled, true))
+    {
+        return false;
+    }
+
+    ClearPendingTextures(pGraphicsCmd);
+
+    FrameTarget &target = targets[frameIndex];
+    if (!EnsureFramebufferWraps(target, frameIndex, inputs) ||
+        !PrepareUniformSet(target, inputs.uniformBuffer) ||
+        !EnsureSsdoSets(frameIndex, target, ssdoTemporalSeq & 1u))
+    {
+        return false;
+    }
+
+    for (uint32_t slot : kSsdoExclusiveSrvSlots)
+    {
+        pGraphicsCmd->beginTrackingTextureState(
+            target.fbTextures[slot], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        pGraphicsCmd->setTextureState(
+            target.fbTextures[slot], nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    }
+    return true;
+}
+
+void RhiIdTech8GiPass::DispatchSsdoAsync(nvrhi::ICommandList *pComputeCmd,
+                                         uint32_t frameIndex,
+                                         const RenderInputs &inputs,
+                                         const rhi::SubpassTimerSink &asyncTimers)
+{
+    if (!created || pComputeCmd == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+
+    FrameTarget &target = targets[frameIndex];
+    for (uint32_t slot : kSsdoSrvSlots)
+    {
+        pComputeCmd->beginTrackingTextureState(
+            target.fbTextures[slot], nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    }
+
+    DispatchSsdoPasses(pComputeCmd, frameIndex, target, inputs.width, inputs.height, asyncTimers);
+    prevSsdoEnabled = true;
+    RefreshComposeSets(frameIndex, prevFinalGatherEnabled, true);
+}
+
+void RhiIdTech8GiPass::RestoreAfterAsyncSsdo(nvrhi::ICommandList *pGraphicsCmd, uint32_t frameIndex)
+{
+    if (!created || pGraphicsCmd == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+
+    FrameTarget &target = targets[frameIndex];
+    for (uint32_t slot : kSsdoExclusiveSrvSlots)
+    {
+        if (target.fbTextures[slot] != nullptr)
+        {
+            pGraphicsCmd->beginTrackingTextureState(
+                target.fbTextures[slot], nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+            pGraphicsCmd->setTextureState(
+                target.fbTextures[slot], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+        }
+    }
+}
+
 void RhiIdTech8GiPass::DispatchSsdo(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs)
 {
     if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT ||
@@ -1558,7 +1658,7 @@ void RhiIdTech8GiPass::DispatchSsdo(nvrhi::ICommandList *pCommandList, uint32_t 
             target.fbTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
     }
 
-    DispatchSsdoPasses(pCommandList, frameIndex, target, inputs.width, inputs.height);
+    DispatchSsdoPasses(pCommandList, frameIndex, target, inputs.width, inputs.height, subpassTimers);
 
     prevSsdoEnabled = true;
     RefreshComposeSets(frameIndex, prevFinalGatherEnabled, true);

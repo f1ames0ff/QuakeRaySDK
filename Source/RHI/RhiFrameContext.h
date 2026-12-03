@@ -105,6 +105,8 @@ public:
                    nvrhi::CommandQueue queue = nvrhi::CommandQueue::Graphics);
 
     bool HasAsyncCompute() const { return hasAsyncCompute; }
+    void SetComputeTimestampsSupported(bool supported) { computeTimestampsSupported = supported; }
+    bool AreComputeTimestampsSupported() const { return computeTimestampsSupported; }
 
     // Closes and submits the graphics command list recorded so far for 'slot', immediately
     // re-opening it so later passes can continue recording. Returns the NVRHI submission instance.
@@ -148,6 +150,7 @@ private:
         bool hasComputeSubmission = false;
         bool computeIsOpen = false;
         uint64_t computeWaitGraphicsInstance = 0;
+        uint64_t lastComputeInstance = 0;
 
         std::vector<std::function<void()>> retireQueue;
     };
@@ -156,6 +159,7 @@ private:
     std::vector<Slot> slots;
     uint32_t currentSlot = 0;
     bool hasAsyncCompute = false;
+    bool computeTimestampsSupported = false;
 };
 
 }

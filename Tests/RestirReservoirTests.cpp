@@ -343,6 +343,27 @@ void TestHistoryPrevToCurRemap()
           "remapping an occluded history must preserve sampleCount M");
 }
 
+void TestDespawnedDlightPartitionDropClamp()
+{
+    // Frame t-1 had a despawning explosion (target=40) + dim fill light (target=0.24),
+    // giving history(fill) W = 168 (weightSum = 8 * 40.32 = 322.56). On frame t the explosion
+    // despawned so canonical(fill) has W = 1.0 (weightSum = 8 * 0.24 = 1.92).
+    qray::RestirReservoir history = MakeReservoir(0u, 8u, 322.56f, 0.24f);
+    qray::RestirReservoir canonical = MakeReservoir(0u, 8u, 1.92f, 0.24f);
+
+    qray::RestirClampHistoryPartitionDrop(history, canonical, 0.24f);
+    qray::RestirMerge(canonical, history, 0.24f, 0.24f, 0.0f);
+    CHECK(qray::RestirWeight(canonical) <= 2.0f,
+          "despawned dlight partition drop must clamp surviving dim-light W without 100x flash");
+
+    // Steady-state narrow spotlight missed by canonical (canonical.weightSum == 0) keeps W <= 6.0.
+    qray::RestirReservoir spotHistory = MakeReservoir(3u, 8u, 8.0f * 25.0f * 4.0f, 25.0f);
+    const qray::RestirReservoir missedCanonical = MakeReservoir(qray::kRestirLightIndexNone, 8u, 0.0f, 0.0f);
+    qray::RestirClampHistoryPartitionDrop(spotHistory, missedCanonical, 25.0f);
+    CHECK(NearlyEqual(qray::RestirWeight(spotHistory), 4.0f),
+          "narrow spotlight missed by canonical must preserve W == 4.0");
+}
+
 } // namespace
 
 int main()
@@ -363,6 +384,7 @@ int main()
     TestPairwiseMisUnbiasedAcrossMismatchedDomains();
     TestDenseCellHighWeightAnd64Candidates();
     TestHistoryPrevToCurRemap();
+    TestDespawnedDlightPartitionDropClamp();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

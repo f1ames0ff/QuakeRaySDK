@@ -372,6 +372,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
         }
         else
         {
+            rhiFrameContext->SetComputeTimestampsSupported(queues->GetComputeTimestampValidBits() > 0u);
             rhiTextureTable = std::make_shared<rhi::RhiTextureTable>();
 
             if (!rhiTextureTable->Create(nvrhi->GetDevice(), maxTextureCount, rhiFrameContext.get()))
@@ -383,6 +384,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
     }
 
     memAllocator        = std::make_shared<MemoryAllocator>(instance, device, physDevice);
+    memAllocator->SetSharedQueueFamilies(queues->GetIndexGraphics(), queues->GetIndexCompute());
 
     cmdManager          = std::make_shared<CommandBufferManager>(device, queues);
 

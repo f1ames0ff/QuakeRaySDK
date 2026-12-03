@@ -127,7 +127,7 @@ bool q2GetIsGradient(const int2 pix)
 {
     // The gradient sample positions are only produced by the denoiser; without
     // it (or outside full 3x3 strata) no pixel may be treated as a gradient sample.
-    if (globalUniform.fltEnable.x < 0.5
+    if (globalUniform.fltEnable.x < 0.5 || globalUniform.fltEnable.y >= 0.5
         || !q2InGradBounds(pix, (int)globalUniform.renderWidth, (int)globalUniform.renderHeight))
     {
         return false;

@@ -15,8 +15,9 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
 // Stage 1 of the compute LightVolume update: traces probe rays inline with RayQuery,
-// evaluates sky hits via Set 7/8 cubemaps, reads/claims 16-byte WRC cells, and compacts unique
-// misses/refreshes into q2WrcActiveCells for DispatchIndirect shading.
+// flags sky misses/hits without sampling sky cubemaps (allowing Async Compute #1a overlap
+// with Clouds + Sky), reads/claims 16-byte WRC cells, and compacts unique misses/refreshes
+// into q2WrcActiveCells for DispatchIndirect shading.
 
 #define COMPUTE_SHADER_INLINE_RT 1
 #define MATERIAL_MAX_ALBEDO_LAYERS 1
@@ -27,10 +28,7 @@
 #define DESC_SET_TEXTURES 4
 #define DESC_SET_RANDOM 5
 #define DESC_SET_LIGHT_SOURCES 6
-#define DESC_SET_CUBEMAPS 7
-#define DESC_SET_RENDER_CUBEMAP 8
 #define DESC_SET_RAY_STATS 11
-#define DESC_SET_CLOUD_SHADOW 12
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_INDIR)
 #include "RaygenCommon.hlsli"
 #include "AlphaTestInline.hlsli"
@@ -38,11 +36,16 @@
 #include "Q2LightLists.hlsli"
 #include "LightVolumeGpu.hlsli"
 #include "RadianceCache.hlsli"
-#include "LightVolumeShade.hlsli"
 
 #define Q2_LIGHT_VOLUME_MIN_RAYS 16u
 #define Q2_RNG_VOLUME_BASE 800u
 #define Q2_RNG_VOLUME_STRIDE 12u
+
+bool q2SceneUsesSkyGeometry()
+{
+    return ((globalUniform.rayCullMaskWorld & INSTANCE_MASK_WORLD_2) != 0u) &&
+           ((globalUniform.rayCullMaskWorld_Shadow & INSTANCE_MASK_WORLD_2) == 0u);
+}
 
 void queueWrcActiveCell(const uint cacheSlot, const uint hitIndex, const uint instIdAndIndex,
                         const uint geomAndPrimIndex, const float2 baryCoords, const float clampedDist,
@@ -120,9 +123,9 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
     {
         if (!q2SceneUsesSkyGeometry())
         {
-            record.word0 = encodeE5B9G9R9(volumeSkyRadiance(direction));
+            record.word0 = 0u;
             record.packedBaryAndFlags = q2PackLightVolumeHitBaryAndFlags(
-                (float2)0.0, Q2_LIGHT_VOLUME_HIT_FLAG_SKY | Q2_LIGHT_VOLUME_HIT_FLAG_SHADED);
+                (float2)0.0, Q2_LIGHT_VOLUME_HIT_FLAG_SKY);
             record.hitDistanceBits = asuint(inv.cellSize * 1.5);
         }
         lightVolumeHits[hitIndex] = record;
@@ -147,9 +150,9 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
     const float clampedDist = min(max(hitT, 1e-3), inv.cellSize * 1.5);
     if (isSky)
     {
-        record.word0 = encodeE5B9G9R9(volumeSkyRadiance(direction));
+        record.word0 = 0u;
         record.packedBaryAndFlags = q2PackLightVolumeHitBaryAndFlags(
-            (float2)0.0, Q2_LIGHT_VOLUME_HIT_FLAG_SKY | Q2_LIGHT_VOLUME_HIT_FLAG_SHADED);
+            (float2)0.0, Q2_LIGHT_VOLUME_HIT_FLAG_SKY);
         record.hitDistanceBits = asuint(clampedDist);
         lightVolumeHits[hitIndex] = record;
         return;

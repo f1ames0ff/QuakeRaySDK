@@ -28,6 +28,7 @@
 #include "RhiRtPrimaryPass.h"
 #include "RhiAccelStructs.h"
 #include "RhiCloudShadowBinding.h"
+#include "RhiSubpassTimers.h"
 
 namespace qray
 {
@@ -246,6 +247,12 @@ public:
     // source are missing - the caller treats it as "no light data for this frame".
     bool EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t frameId,
                         uint32_t lightStatsMode, nvrhi::IBuffer *pUniformBuffer = nullptr);
+    bool PrepareLightBuffersForFrame(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                     uint32_t frameId, uint32_t lightStatsMode,
+                                     nvrhi::IBuffer *pUniformBuffer);
+    void DispatchLightGridIfDirty(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                  uint32_t frameId);
+    void SetSubpassTimerSink(const rhi::SubpassTimerSink &sink) { subpassTimers = sink; }
 
     bool ConfigureRestir(uint32_t width, uint32_t height, bool enabled);
 
@@ -265,6 +272,22 @@ public:
                              nvrhi::rt::IAccelStruct *pTopLevel,
                              nvrhi::IBuffer *pUniformBuffer,
                              const RhiRtPrimaryPass::VertexData &vertexData);
+    bool DispatchLightVolumeTrace(nvrhi::ICommandList *pCommandList,
+                                  uint32_t frameIndex,
+                                  nvrhi::rt::IAccelStruct *pTopLevel,
+                                  nvrhi::IBuffer *pUniformBuffer,
+                                  const RhiRtPrimaryPass::VertexData &vertexData);
+    void DispatchLightVolumeShadeAndIntegrate(nvrhi::ICommandList *pCommandList,
+                                              uint32_t frameIndex,
+                                              nvrhi::rt::IAccelStruct *pTopLevel,
+                                              nvrhi::IBuffer *pUniformBuffer,
+                                              const RhiRtPrimaryPass::VertexData &vertexData);
+    bool PreTransitionGbuffersForAsyncOverlap(nvrhi::ICommandList *pCommandList,
+                                              uint32_t frameIndex,
+                                              const Framebuffers *pFramebuffers,
+                                              uint32_t width,
+                                              uint32_t height);
+    void RestoreGbuffersAfterAsyncOverlap(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
 
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtPrimaryPass::Render of the same slot. 'frameId' is the engine counter
@@ -427,6 +450,10 @@ private:
                                  nvrhi::rt::ShaderTableHandle &outTable);
     void CreateVolumeComputePipelines();
     void CreateVolumeTracePipeline();
+    void CreateVolumeIntegratePipeline();
+    bool EnsureFramebufferTarget(Target &target, uint32_t frameIndex,
+                                 const Framebuffers *pFramebuffers,
+                                 uint32_t width, uint32_t height);
     void ClearLocalLightVolumeProbes(nvrhi::ICommandList *pCommandList);
     void ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pCommandList);
     void UpdateLocalLightVolumes(uint32_t localCount, const float *localVolumeParams);
@@ -598,6 +625,8 @@ private:
     bool warnedRestirUnavailable = false;
 
     bool created = false;
+    bool gbuffersPreTransitioned = false;
+    rhi::SubpassTimerSink subpassTimers;
 };
 
 }

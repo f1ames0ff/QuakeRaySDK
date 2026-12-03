@@ -116,6 +116,15 @@ VkBuffer MemoryAllocator::CreateStagingSrcTextureBuffer(const VkBufferCreateInfo
 
 VkImage MemoryAllocator::CreateDstTextureImage(const VkImageCreateInfo *info, const char *pDebugName, VkDeviceMemory *outMemory)
 {
+    VkImageCreateInfo adjustedInfo = *info;
+    if (hasSharedQueueFamilies && adjustedInfo.sharingMode == VK_SHARING_MODE_EXCLUSIVE &&
+        (adjustedInfo.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0)
+    {
+        adjustedInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        adjustedInfo.queueFamilyIndexCount = 2u;
+        adjustedInfo.pQueueFamilyIndices = sharedQueueFamilies;
+    }
+
     VmaAllocationCreateInfo allocInfo{};
     allocInfo.flags = VMA_ALLOCATION_CREATE_USER_DATA_COPY_STRING_BIT;
     allocInfo.pUserData = const_cast<char *>(pDebugName);
@@ -133,7 +142,7 @@ VkImage MemoryAllocator::CreateDstTextureImage(const VkImageCreateInfo *info, co
     VmaAllocation allocation = VK_NULL_HANDLE;
     VmaAllocationInfo allocationInfo{};
 
-    const VkResult r = vmaCreateImage(allocator, info, &allocInfo, &image, &allocation, &allocationInfo);
+    const VkResult r = vmaCreateImage(allocator, &adjustedInfo, &allocInfo, &image, &allocation, &allocationInfo);
     VK_CHECKERROR(r);
 
     if (r != VK_SUCCESS || image == VK_NULL_HANDLE)
@@ -266,6 +275,31 @@ void MemoryAllocator::CreateTexturesFinalPool()
 VkDevice MemoryAllocator::GetDevice()
 {
     return device;
+}
+
+void MemoryAllocator::SetSharedQueueFamilies(uint32_t graphicsFamily, uint32_t computeFamily)
+{
+    if (graphicsFamily != computeFamily)
+    {
+        sharedQueueFamilies[0] = graphicsFamily;
+        sharedQueueFamilies[1] = computeFamily;
+        hasSharedQueueFamilies = true;
+    }
+    else
+    {
+        hasSharedQueueFamilies = false;
+    }
+}
+
+bool MemoryAllocator::GetSharedQueueFamilies(uint32_t (&outFamilies)[2]) const
+{
+    if (!hasSharedQueueFamilies)
+    {
+        return false;
+    }
+    outFamilies[0] = sharedQueueFamilies[0];
+    outFamilies[1] = sharedQueueFamilies[1];
+    return true;
 }
 
 VkDeviceMemory MemoryAllocator::AllocDedicated(const VkMemoryRequirements &memReqs, VkMemoryPropertyFlags properties,

@@ -79,6 +79,7 @@
 #include "SsdoMicroOcclusion.hlsli"
 
 [[vk::constant_id(0)]] const uint q2AtrousIteration = 0;
+[[vk::constant_id(1)]] const uint q2AtrousFinalIteration = 3;
 
 Q2SH q2LoadSH(Texture2D<float4> img_shY, Texture2D<float4> img_CoCg, int2 p)
 {
@@ -580,27 +581,34 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     case 3: filter_image(ipos, framebufQ2AtrousPongHF, framebufQ2AtrousPongSpec, framebufQ2AtrousPongMoments, filtered_hf, filtered_spec, filtered_moments); break;
     }
 
-    switch(q2AtrousIteration)
+    if (q2AtrousIteration != q2AtrousFinalIteration)
     {
-    case 0:
-        framebufQ2HistColorHF[ipos] = (uint4)q2PackRGBE(filtered_hf);
-        framebufQ2AtrousPongSpec[ipos] = (uint4)q2PackRGBE(filtered_spec);
-        framebufQ2AtrousPongMoments[ipos] = filtered_moments;
-        break;
-    case 1:
-        framebufQ2AtrousPingHF[ipos] = (uint4)q2PackRGBE(filtered_hf);
-        framebufQ2AtrousPingSpec[ipos] = (uint4)q2PackRGBE(filtered_spec);
-        framebufQ2AtrousPingMoments[ipos] = filtered_moments;
-        break;
-    case 2:
+        switch(q2AtrousIteration)
+        {
+        case 0:
+            framebufQ2HistColorHF[ipos] = (uint4)q2PackRGBE(filtered_hf);
+            framebufQ2AtrousPongSpec[ipos] = (uint4)q2PackRGBE(filtered_spec);
+            framebufQ2AtrousPongMoments[ipos] = filtered_moments;
+            break;
+        case 1:
+            framebufQ2AtrousPingHF[ipos] = (uint4)q2PackRGBE(filtered_hf);
+            framebufQ2AtrousPingSpec[ipos] = (uint4)q2PackRGBE(filtered_spec);
+            framebufQ2AtrousPingMoments[ipos] = filtered_moments;
+            break;
+        case 2:
+            framebufQ2AtrousPongHF[ipos] = (uint4)q2PackRGBE(filtered_hf);
+            framebufQ2AtrousPongSpec[ipos] = (uint4)q2PackRGBE(filtered_spec);
+            framebufQ2AtrousPongMoments[ipos] = filtered_moments;
+            break;
+        }
+    }
+    else if (q2AtrousFinalIteration < 3u)
+    {
         framebufQ2AtrousPongHF[ipos] = (uint4)q2PackRGBE(filtered_hf);
-        framebufQ2AtrousPongSpec[ipos] = (uint4)q2PackRGBE(filtered_spec);
-        framebufQ2AtrousPongMoments[ipos] = filtered_moments;
-        break;
     }
 
     // Perform compositing on the last iteration
-    if(q2AtrousIteration == 3)
+    if(q2AtrousIteration == q2AtrousFinalIteration)
     {
         const bool useFg = (globalUniform.finalGatherParams.x != 0u);
         const int2 regPix = getRegularPixFromCheckerboardPix(ipos);
@@ -650,7 +658,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
             if (globalUniform.ssdoParams.x > 0.5 &&
                 !wasSplit(throughputSample.a) &&
-                getLuminance(framebufScreenEmisRT_Sampled.Load(int3(regPix, 0)).rgb) <= 0.05)
+                getLuminance(texelFetchScreenEmisRT(regPix)) <= 0.05)
             {
                 const float4 ssdoVal = g_ssdoBentNormalVis.Load(int3(regPix, 0));
                 const float effVis = lerp(1.0, saturate(ssdoVal.w), saturate(globalUniform.ssdoParams.y));

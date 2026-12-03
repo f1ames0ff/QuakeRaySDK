@@ -19,6 +19,7 @@
 #include "../Common.h"
 #include "../Framebuffers.h"
 #include "RhiRtPrimaryPass.h"
+#include "RhiSubpassTimers.h"
 
 #include <nvrhi/nvrhi.h>
 
@@ -98,6 +99,11 @@ public:
                             bool finalGatherEnabled,
                             bool ssdoEnabled);
 
+    void SetSubpassTimerSink(const rhi::SubpassTimerSink &sink) { subpassTimers = sink; }
+    bool PrepareForAsyncSsdo(nvrhi::ICommandList *pGraphicsCmd, uint32_t frameIndex, const RenderInputs &inputs);
+    void DispatchSsdoAsync(nvrhi::ICommandList *pComputeCmd, uint32_t frameIndex, const RenderInputs &inputs,
+                           const rhi::SubpassTimerSink &asyncTimers);
+    void RestoreAfterAsyncSsdo(nvrhi::ICommandList *pGraphicsCmd, uint32_t frameIndex);
     void DispatchSsdo(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
     void DispatchFinalGatherAndUpscale(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
     void Render(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
@@ -198,7 +204,8 @@ private:
     void DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                 FrameTarget &target, const SpecularDispatchParams &params);
     void DispatchSsdoPasses(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
-                            FrameTarget &target, uint32_t width, uint32_t height);
+                            FrameTarget &target, uint32_t width, uint32_t height,
+                            const rhi::SubpassTimerSink &timers);
     void InvalidateFgSets();
     void InvalidateSpecularSets();
     void RefreshComposeSets(uint32_t frameIndex, bool finalGatherEnabled, bool ssdoEnabled);
@@ -218,6 +225,7 @@ private:
     const RhiRtPrimaryPass *primaryPass = nullptr;
     const RhiRtDirectPass *directPass = nullptr;
     RhiRtIndirectPass *indirectPass = nullptr;
+    rhi::SubpassTimerSink subpassTimers;
     PrintFunction print;
     std::string shaderFolderPath;
     bool created = false;

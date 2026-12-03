@@ -257,11 +257,11 @@ declared
 === capability StorageImageExtendedFormats
 declared
 === descriptor set 0 binding 0
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 0: storage class
 UniformConstant
 === descriptor set 0 binding 1
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 10
 image:2D:0:0:0:2:R32f
 === descriptor set 0 binding 100
@@ -1695,7 +1695,7 @@ image:2D:0:0:0:2:R16f
 === descriptor set 0 binding 58: storage class
 UniformConstant
 === descriptor set 0 binding 59
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:R32ui
 === descriptor set 0 binding 59: storage class
 UniformConstant
 === descriptor set 0 binding 5: storage class
@@ -1703,15 +1703,15 @@ UniformConstant
 === descriptor set 0 binding 6
 image:2D:0:0:0:2:R32ui
 === descriptor set 0 binding 60
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:R32ui
 === descriptor set 0 binding 60: storage class
 UniformConstant
 === descriptor set 0 binding 61
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:R32ui
 === descriptor set 0 binding 61: storage class
 UniformConstant
 === descriptor set 0 binding 62
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 62: storage class
 UniformConstant
 === descriptor set 0 binding 63
@@ -1727,19 +1727,19 @@ image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 65: storage class
 UniformConstant
 === descriptor set 0 binding 66
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 66: storage class
 UniformConstant
 === descriptor set 0 binding 67
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 67: storage class
 UniformConstant
 === descriptor set 0 binding 68
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 68: storage class
 UniformConstant
 === descriptor set 0 binding 69
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 69: storage class
 UniformConstant
 === descriptor set 0 binding 6: storage class
@@ -1747,15 +1747,15 @@ UniformConstant
 === descriptor set 0 binding 7
 image:2D:0:0:0:2:Rg8
 === descriptor set 0 binding 70
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 70: storage class
 UniformConstant
 === descriptor set 0 binding 71
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 71: storage class
 UniformConstant
 === descriptor set 0 binding 72
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 0 binding 72: storage class
 UniformConstant
 === descriptor set 0 binding 73

@@ -47,6 +47,8 @@ public:
     MemoryAllocator &operator=(MemoryAllocator &&other) noexcept = delete;
 
     VkDevice GetDevice();
+    void SetSharedQueueFamilies(uint32_t graphicsFamily, uint32_t computeFamily);
+    bool GetSharedQueueFamilies(uint32_t (&outFamilies)[2]) const;
 
     VkDeviceMemory AllocDedicated(const VkMemoryRequirements &memReqs, VkMemoryPropertyFlags properties, AllocType allocType, const char *pDebugName = nullptr) const;
     VkDeviceMemory AllocDedicated(const VkMemoryRequirements2 &memReqs2, VkMemoryPropertyFlags properties, AllocType allocType, const char *pDebugName = nullptr) const;
@@ -79,6 +81,8 @@ private:
     VmaPool texturesFinalPool;
 
     bool isAmd;
+    bool hasSharedQueueFamilies = false;
+    uint32_t sharedQueueFamilies[2] = {};
 
     rgl::unordered_map<VkBuffer, VmaAllocation> bufAllocs;
     rgl::unordered_map<VkImage, VmaAllocation> imgAllocs;

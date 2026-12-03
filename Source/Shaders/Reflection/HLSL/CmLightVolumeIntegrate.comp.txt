@@ -167,7 +167,13 @@ v3(int32)
 int32
 === builtin WorkgroupId
 v3(int32)
+=== capability RuntimeDescriptorArray
+declared
+=== capability SampledImageArrayNonUniformIndexing
+declared
 === capability Shader
+declared
+=== capability ShaderNonUniform
 declared
 === capability StorageImageExtendedFormats
 declared
@@ -203,6 +209,30 @@ UniformConstant
 struct nonwritable
 === descriptor set 6 binding 29: storage class
 StorageBuffer
+=== descriptor set 7 binding 0
+image:Cube:0:0:0:1:Unknown
+=== descriptor set 7 binding 0: storage class
+UniformConstant
+=== descriptor set 7 binding 1
+sampler
+=== descriptor set 7 binding 1: storage class
+UniformConstant
+=== descriptor set 8 binding 0
+image:Cube:0:0:0:1:Unknown
+=== descriptor set 8 binding 0: storage class
+UniformConstant
+=== descriptor set 8 binding 1
+image:Cube:0:0:0:1:Unknown
+=== descriptor set 8 binding 1: storage class
+UniformConstant
+=== descriptor set 8 binding 2
+sampler
+=== descriptor set 8 binding 2: storage class
+UniformConstant
+=== descriptor set 8 binding 3
+sampler
+=== descriptor set 8 binding 3: storage class
+UniformConstant
 === entry point
 GLCompute main
 === workgroup size

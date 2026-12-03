@@ -477,6 +477,11 @@ QrResult qrGetLightGridStats(QrInstance qrInstance, QrLightGridStats *pStats)
     return Call(qrInstance, &VulkanDevice::GetLightGridStats, pStats);
 }
 
+QrResult qrGetIdTech8GpuTimings(QrInstance qrInstance, QrIdTech8GpuTimings *pTimings)
+{
+    return Call(qrInstance, &VulkanDevice::GetIdTech8GpuTimings, pTimings);
+}
+
 QrResult qrGetLightGridList(QrInstance qrInstance, uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount,
                             uint32_t *pCount)
 {

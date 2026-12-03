@@ -2479,6 +2479,34 @@ QRAPI QrResult QRCONV qrGetFrameStats(
     uint32_t                           *pRays,
     uint32_t                           *pFpsX10);
 
+typedef struct QrIdTech8GpuTimings
+{
+    QrBool32                valid;
+    QrBool32                asyncComputeActive;
+    float                   frameTotalMs;
+    float                   lightGridMs;
+    float                   lightVolumeTraceMs;
+    float                   lightVolumeShadeMs;
+    float                   lightVolumeIntegrateMs;
+    float                   wrcWarmupMs;
+    float                   finalGatherMs;
+    float                   giDenoiseMs;
+    float                   giUpscaleMs;
+    float                   indSpecHiZMs;
+    float                   indSpecTraceMs;
+    float                   indSpecUpscaleMs;
+    float                   ssdoTraceMs;
+    float                   ssdoDenoiseMs;
+    float                   froxelsMs;
+    float                   directRestirMs;
+    float                   streamlinedComposeMs;
+    uint64_t                framebufferAllocatedBytes;
+} QrIdTech8GpuTimings;
+
+QRAPI QrResult QRCONV qrGetIdTech8GpuTimings(
+    QrInstance                          qrInstance,
+    QrIdTech8GpuTimings                *pTimings);
+
 QRAPI const char* QRCONV qrGetGpuPassName(
     uint32_t                            passIndex);
 

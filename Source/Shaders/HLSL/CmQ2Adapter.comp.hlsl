@@ -139,7 +139,7 @@ float3 q2AntiFirefly(const int2 pix, const float3 center, const Texture2D<uint4>
 
 bool q2IsCurrGradientSample(const int2 p, const int width, const int height)
 {
-    if (globalUniform.fltEnable.x < 0.5 || !q2InGradBounds(p, width, height))
+    if (globalUniform.fltEnable.x < 0.5 || globalUniform.fltEnable.y >= 0.5 || !q2InGradBounds(p, width, height))
     {
         return false;
     }
@@ -510,7 +510,7 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
         float3 indirect = useFg ? fgIndir : SHToIrradiance(q2FetchReconstructedIndirectSH(pix, width, height), normal);
         if (globalUniform.ssdoParams.x > 0.5 &&
             !wasSplit(throughputSample.a) &&
-            getLuminance(framebufScreenEmisRT_Sampled.Load(int3(regPix, 0)).rgb) <= 0.05)
+            getLuminance(texelFetchScreenEmisRT(regPix)) <= 0.05)
         {
             const float4 ssdoVal = g_ssdoBentNormalVis.Load(int3(regPix, 0));
             const float effVis = lerp(1.0, saturate(ssdoVal.w), saturate(globalUniform.ssdoParams.y));
@@ -615,12 +615,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     framebufQ2ColorSpec[pix] = (uint4)q2PackRGBE(spec);
 
     // LF: indirect diffuse SH converted to the YCoCg luma-SH + chroma format
-    if (useFg)
-    {
-        framebufQ2ColorLF_SH[pix] = (float4)0.0;
-        framebufQ2ColorLF_COCG[pix] = (float4)0.0;
-    }
-    else
+    if (!useFg)
     {
         const SH rawIndir = q2FetchReconstructedIndirectSH(pix, width, height);
         const SH indir = q2AntiFireflySH(pix, rawIndir, width, height);

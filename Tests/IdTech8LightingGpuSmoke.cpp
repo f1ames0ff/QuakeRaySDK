@@ -753,6 +753,8 @@ struct SmokeHarness
 
     QrMaterial WhiteMat() const { return m_whiteMat; }
     QrMaterial PomMat() const { return m_pomMat; }
+    void SetInitialLazyFbBytes(uint64_t bytes) { m_initialLazyFbBytes = bytes; }
+    uint64_t InitialLazyFbBytes() const { return m_initialLazyFbBytes; }
 
 private:
     bool CreateRendererInstance()
@@ -1064,6 +1066,7 @@ private:
     float m_skyColorDefault[3] = { 0.0f, 0.0f, 0.0f };
     float m_skyColorMultiplier = 0.0f;
     float m_skyLightMultiplier = 0.0f;
+    uint64_t m_initialLazyFbBytes = 0ull;
     std::vector<uint8_t> m_readbackRaw;
 };
 
@@ -1115,6 +1118,12 @@ bool RunScenario1DefaultOn(SmokeHarness &h)
     {
         return false;
     }
+    QrIdTech8GpuTimings initialTimings = {};
+    if (!CheckQr(qrGetIdTech8GpuTimings(h.Instance(), &initialTimings), "get initial W3.6 GPU timings"))
+    {
+        return false;
+    }
+    h.SetInitialLazyFbBytes(initialTimings.framebufferAllocatedBytes);
     const RoiStats sNull = AnalyzeRoi(imgNull, 60u, 40u, 580u, 320u);
 
     QrDrawFrameIlluminationParams zeroIllum = {};
@@ -2674,6 +2683,141 @@ bool RunScenario14W35LocalVolumeStreamingTeleportAndObb(SmokeHarness &h)
                    "Scenario 14 zero Vulkan/NVRHI validation errors");
 }
 
+QrDrawFrameIlluminationParams MakeW36FullStackIllum(const SmokeHarness &h, uint32_t asyncEnabled)
+{
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.lightVolumeEnabled = 1u;
+    illum.lightVolumeWeight = 0.5f;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.transparencyFroxelEnabled = 1u;
+    illum.transparencyFroxelQuality = 1u;
+    illum.transparencyFroxelBlend = 1.0f;
+    illum.finalGatherEnabled = 1u;
+    illum.finalGatherQuality = 0u;
+    illum.ssdoEnabled = 1u;
+    illum.ssdoStrength = 1.0f;
+    illum.ssdoRadius = 0.45f;
+    illum.asyncComputeEnabled = asyncEnabled;
+    return illum;
+}
+
+float FindGpuPassMs(const QrFrameStats &frameStats, const char *targetName)
+{
+    for (uint32_t p = 0u; p < QR_GPU_PASS_COUNT; p++)
+    {
+        const char *name = qrGetGpuPassName(p);
+        if (name != nullptr && std::strcmp(name, targetName) == 0)
+        {
+            return frameStats.gpuPassMs[p];
+        }
+    }
+    return -1.0f;
+}
+
+bool AreSlide32CoreTimersPositive(const QrIdTech8GpuTimings &t)
+{
+    return t.frameTotalMs > 0.0f && t.directRestirMs > 0.0f && t.streamlinedComposeMs > 0.0f &&
+           t.finalGatherMs > 0.0f && t.giDenoiseMs > 0.0f && t.giUpscaleMs > 0.0f;
+}
+
+bool AreSlide32AsyncTimersPositive(const QrIdTech8GpuTimings &t)
+{
+    return t.ssdoTraceMs > 0.0f && t.ssdoDenoiseMs > 0.0f && t.froxelsMs > 0.0f &&
+           (t.lightVolumeTraceMs + t.lightVolumeIntegrateMs) > 0.0f;
+}
+
+bool CheckSlide32GpuTimingsAndLazyVram(QrInstance instance, uint64_t initialLazyBytes)
+{
+    QrIdTech8GpuTimings t = {};
+    QrFrameStats frameStats = {};
+    if (!Require(qrGetIdTech8GpuTimings(nullptr, &t) != QR_SUCCESS &&
+                     qrGetIdTech8GpuTimings(instance, nullptr) == QR_WRONG_ARGUMENT,
+                 "Scenario 15 qrGetIdTech8GpuTimings rejects null arguments") ||
+        !CheckQr(qrGetIdTech8GpuTimings(instance, &t), "get W3.6 Slide 32 GPU timings") ||
+        !CheckQr(qrGetFrameStatsEx(instance, &frameStats), "get W3.6 frame pass stats"))
+    {
+        return false;
+    }
+
+    const float gradientPassMs = FindGpuPassMs(frameStats, "gradient");
+    const double lazyMb = double(initialLazyBytes) / (1024.0 * 1024.0);
+    const double grownMb = double(t.framebufferAllocatedBytes) / (1024.0 * 1024.0);
+    std::printf("Scenario 15 (W3.6 Slide 32 Timings & Lazy VRAM): valid=%u async=%u frame=%.2fms "
+                "lv=(%.2f+%.2f+%.2f)ms fg=(%.2f+%.2f+%.2f)ms ssdo=(%.2f+%.2f)ms frox=%.2fms "
+                "direct=%.2fms compose=%.2fms grad=%.3fms fbMem=%.1f->%.1f MiB\n",
+                t.valid, t.asyncComputeActive, t.frameTotalMs,
+                t.lightVolumeTraceMs, t.lightVolumeShadeMs, t.lightVolumeIntegrateMs,
+                t.finalGatherMs, t.giDenoiseMs, t.giUpscaleMs,
+                t.ssdoTraceMs, t.ssdoDenoiseMs, t.froxelsMs,
+                t.directRestirMs, t.streamlinedComposeMs,
+                gradientPassMs, lazyMb, grownMb);
+
+    return Require(t.valid == QR_TRUE && t.asyncComputeActive == QR_TRUE,
+                   "Scenario 15 Slide 32 timings valid with multi-window Async Compute active") &&
+           Require(AreSlide32CoreTimersPositive(t) && AreSlide32AsyncTimersPositive(t),
+                   "Scenario 15 Slide 32 sub-pass GPU timers report positive durations") &&
+           Require(gradientPassMs == 0.0f,
+                   "Scenario 15 legacy gradient reproject pass is bypassed in streamlined compose") &&
+           Require(initialLazyBytes > 0ull &&
+                       t.framebufferAllocatedBytes > initialLazyBytes + (10ull * 1024ull * 1024ull),
+                   "Scenario 15 lazy 1x1 legacy GI stubs save VRAM until legacy GI is requested");
+}
+
+bool RunScenario15W36AsyncSkySplitTimingsAndLazyVram(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    const float brightSky[3] = { 0.45f, 0.70f, 1.0f };
+    h.SetSkyAppearance(brightSky, 10.0f, 4.0f);
+
+    const float skyQuad[4][3] = {
+        { -2.6f, 1.0f, 3.25f }, { -2.6f, 7.2f, 3.25f },
+        {  2.6f, 7.2f, 3.25f }, {  2.6f, 1.0f, 3.25f },
+    };
+    const float skyNorm[3] = { 0.0f, 0.0f, -1.0f };
+    const float skyColor[3] = { 1.0f, 1.0f, 1.0f };
+
+    auto uploadW36Scene = [&](uint32_t) -> bool {
+        const float pPart[3] = { -1.1f, 2.8f, 2.4f };
+        const float pGlass[3] = { 1.3f, 2.8f, 2.4f };
+        const float colPart[3] = { 8.0f, 5.0f, 3.0f };
+        const float colGlass[3] = { 3.0f, 5.0f, 10.0f };
+        return UploadDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000009950ull,
+                                 QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_SKY,
+                                 skyQuad, skyNorm, skyColor, 0.9f) &&
+               UploadSpherical(h.Instance(), 9951ull, pPart, colPart, 0.2f) &&
+               UploadSpherical(h.Instance(), 9952ull, pGlass, colGlass, 0.2f);
+    };
+
+    const QrDrawFrameIlluminationParams illumSync = MakeW36FullStackIllum(h, 0u);
+    const QrDrawFrameIlluminationParams illumAsync = MakeW36FullStackIllum(h, 1u);
+
+    Rgba16fImage imgSync;
+    Rgba16fImage imgAsync;
+    const bool ran =
+        h.RunFramesAndCapture(10u, eye, &illumSync, kWidth, kHeight, true, uploadW36Scene, imgSync) &&
+        h.RunFramesAndCapture(10u, eye, &illumAsync, kWidth, kHeight, true, uploadW36Scene, imgAsync);
+    h.ResetSkyAppearance();
+    if (!ran)
+    {
+        return false;
+    }
+
+    const RoiStats sSync = AnalyzeRoi(imgSync, 80u, 160u, 560u, 320u);
+    const RoiStats sAsync = AnalyzeRoi(imgAsync, 80u, 160u, 560u, 320u);
+    const double relDiff = std::fabs(sAsync.meanLum - sSync.meanLum) / std::max(sSync.meanLum, 1e-4);
+    std::printf("Scenario 15 (W3.6 Sky-Split Async #1a/#1b/#2 Parity): syncLum=%.4f asyncLum=%.4f relDiff=%.2f%% vuidErrs=%u\n",
+                sSync.meanLum, sAsync.meanLum, relDiff * 100.0, h.ValidationErrors());
+
+    return Require(sSync.meanLum > 0.05 && sAsync.meanLum > 0.05 && relDiff < 0.05,
+                   "Scenario 15 sky-split multi-window Async Compute matches synchronous luminance (<5%)") &&
+           CheckSlide32GpuTimingsAndLazyVram(h.Instance(), h.InitialLazyFbBytes()) &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 15 zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -2709,6 +2853,7 @@ int main(int argc, char **argv)
         RunScenario12dDistantCreviceAndWaterGiStability,
         RunScenario13W33PomSsdoAndContactShadows,
         RunScenario14W35LocalVolumeStreamingTeleportAndObb,
+        RunScenario15W36AsyncSkySplitTimingsAndLazyVram,
     };
 
     bool ok = true;
@@ -2728,6 +2873,6 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "qray_idtech8_lighting_gpu FAILED\n");
         return 1;
     }
-    std::printf("qray_idtech8_lighting_gpu PASSED (all 14 scenarios clean)\n");
+    std::printf("qray_idtech8_lighting_gpu PASSED (all 15 scenarios clean)\n");
     return 0;
 }

@@ -196,6 +196,8 @@ public:
 
     void GetFrameStatsEx(QrFrameStats *pStats) const;
 
+    void GetIdTech8GpuTimings(QrIdTech8GpuTimings *pTimings) const;
+
     void UploadLanePush(uint32_t lane);
     void UploadLanePop();
     void SetUploadLockTracing(bool enable);

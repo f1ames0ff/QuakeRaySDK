@@ -39,6 +39,7 @@
 #include "RHI/NvrhiFrameSkeleton.h"
 #include "RHI/RhiAccelStructs.h"
 #include "RHI/RhiFrameContext.h"
+#include "RHI/RhiIdTech8GiPass.h"
 #include "RHI/RhiRtDirectPass.h"
 #include "RHI/RhiGpuParticlePass.h"
 
@@ -994,6 +995,39 @@ static void PrepareFramebuffersForResolution(const RenderResolutionHelper &rende
     framebuffers->PrepareForSize(resolutionState, needWait);
 }
 
+static void EnsureLegacyFramebuffersForFrame(const RenderResolutionHelper &renderResolution,
+                                             Framebuffers *framebuffers,
+                                             qray::NvrhiFrameSkeleton *nvrhiFrameSkeleton,
+                                             const ShGlobalUniform *globalUniform,
+                                             const qray::RhiIdTech8GiPass *idTech8GiPass,
+                                             bool renderUiOnly)
+{
+    PrepareFramebuffersForResolution(renderResolution, framebuffers, nvrhiFrameSkeleton);
+    if (renderUiOnly || globalUniform == nullptr)
+    {
+        return;
+    }
+
+    const bool finalGatherActive =
+        globalUniform->finalGatherParams[0] != 0u &&
+        idTech8GiPass != nullptr && idTech8GiPass->IsCreated();
+    const bool needLegacyGi =
+        !finalGatherActive || (globalUniform->debugShowFlags & (1u << 19)) != 0u;
+    const bool needGradient =
+        globalUniform->fltEnable[0] >= 0.5f && globalUniform->fltEnable[1] < 0.5f;
+
+    if (!framebuffers->NeedsLegacyAllocation(needLegacyGi, needGradient))
+    {
+        return;
+    }
+
+    if (nvrhiFrameSkeleton != nullptr)
+    {
+        nvrhiFrameSkeleton->ReleaseFramebufferTargets();
+    }
+    framebuffers->EnsureLegacyAllocated(needLegacyGi, needGradient, true);
+}
+
 static void FillUniformTonemappingAndSky(ShGlobalUniform *gu,
                                          const QrDrawFrameInfo &drawInfo,
                                          CubemapManager *cubemapManager,
@@ -1247,6 +1281,60 @@ void FillIdTech8Uniforms(ShGlobalUniform *gu,
     gu->lightVolumeAtlasParams[3] = 0u;
 }
 
+static void FillUniformBaseIllumination(ShGlobalUniform *gu,
+                                        const QrDrawFrameIlluminationParams *pIllum,
+                                        uint32_t lightIndexIgnoreFpv,
+                                        bool externalUpscaler)
+{
+    gu->restirParams[2] = 0u;
+    gu->restirParams[3] = externalUpscaler ? 0u : 1u;
+    gu->fltEnable[1] = 1.0f;
+    gu->fltEnable[2] = 0.0f;
+    gu->fltEnable[3] = 0.0f;
+
+    if (pIllum != nullptr)
+    {
+        gu->polyLightSpotlightFactor   = std::max(0.0f, pIllum->polygonalLightSpotlightFactor);
+        gu->indirSecondBounce          = !!pIllum->enableSecondBounceForIndirect;
+        gu->lightIndexIgnoreFPVShadows = lightIndexIgnoreFpv;
+        gu->cellWorldSize              = std::max(pIllum->cellWorldSize, 2.5e-5f);
+        gu->gradientMultDiffuse        = std::clamp(pIllum->directDiffuseSensitivityToChange, 0.0f, 1.0f);
+        gu->gradientMultIndirect       = std::clamp(pIllum->indirectDiffuseSensitivityToChange, 0.0f, 1.0f);
+        gu->gradientMultSpecular       = std::clamp(pIllum->specularSensitivityToChange, 0.0f, 1.0f);
+        gu->q2DepthGradMode            = pIllum->q2DepthGradMode;
+        gu->q2LightStatsMode           = pIllum->q2LightStatsMode;
+        gu->reflRefrEarlyOut           = pIllum->reflRefrEarlyOut != 0;
+        gu->neeLightSamples            = std::clamp(pIllum->neeLightSamples, 1u, 2u);
+        gu->restirParams[0]            = pIllum->restirEnabled != 0 ? 1u : 0u;
+        gu->restirParams[1]            = std::clamp(pIllum->restirCandidates, 1u, 64u);
+        gu->giBounceRays[0]            = std::clamp(pIllum->giBounceRays, 0.0f, 2.0f);
+        gu->fltEnable[0]               = pIllum->denoiserEnabled != 0 ? 1.0f : 0.0f;
+        gu->fixedAlbedo[0]             = std::max(pIllum->fixedAlbedo, 0.0f);
+        gu->sunBounce[0]               = std::max(pIllum->sunBounceRange, 0.0f);
+        gu->sunBounce[1]               = std::max(pIllum->sunBounceScale, 0.0f);
+        return;
+    }
+
+    gu->polyLightSpotlightFactor   = 2.0f;
+    gu->indirSecondBounce          = false;
+    gu->lightIndexIgnoreFPVShadows = LIGHT_INDEX_NONE;
+    gu->cellWorldSize              = 2.0f;
+    gu->gradientMultDiffuse        = 0.5f;
+    gu->gradientMultIndirect       = 0.2f;
+    gu->gradientMultSpecular       = 0.5f;
+    gu->q2DepthGradMode            = 1u;
+    gu->q2LightStatsMode           = 1u;
+    gu->reflRefrEarlyOut           = 1u;
+    gu->neeLightSamples            = 1u;
+    gu->restirParams[0]            = 1u;
+    gu->restirParams[1]            = 8u;
+    gu->giBounceRays[0]            = 1.0f;
+    gu->fltEnable[0]               = 1.0f;
+    gu->fixedAlbedo[0]             = 0.0f;
+    gu->sunBounce[0]               = 50.0f;
+    gu->sunBounce[1]               = 1.0f;
+}
+
 void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const
 {
     const float IdentityMat4x4[16] =
@@ -1411,58 +1499,15 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         }
     }
 
-    if( drawInfo.pIlluminationParams != nullptr )
-    {
-        gu->polyLightSpotlightFactor   = std::max( 0.0f, drawInfo.pIlluminationParams->polygonalLightSpotlightFactor );
-        gu->indirSecondBounce          = !!drawInfo.pIlluminationParams->enableSecondBounceForIndirect;
-        gu->lightIndexIgnoreFPVShadows = scene->GetLightManager()->GetLightIndexIgnoreFPVShadows( currentFrameState.GetFrameIndex(), drawInfo.pIlluminationParams->lightUniqueIdIgnoreFirstPersonViewerShadows );
-        gu->cellWorldSize              = std::max( drawInfo.pIlluminationParams->cellWorldSize, 2.5e-5f );
-        gu->gradientMultDiffuse        = std::clamp( drawInfo.pIlluminationParams->directDiffuseSensitivityToChange, 0.0f, 1.0f );
-        gu->gradientMultIndirect       = std::clamp( drawInfo.pIlluminationParams->indirectDiffuseSensitivityToChange, 0.0f, 1.0f );
-        gu->gradientMultSpecular       = std::clamp( drawInfo.pIlluminationParams->specularSensitivityToChange, 0.0f, 1.0f );
-        gu->q2DepthGradMode            = drawInfo.pIlluminationParams->q2DepthGradMode;
-        gu->q2LightStatsMode           = drawInfo.pIlluminationParams->q2LightStatsMode;
-        gu->reflRefrEarlyOut           = drawInfo.pIlluminationParams->reflRefrEarlyOut != 0;
-        gu->neeLightSamples            = std::clamp( drawInfo.pIlluminationParams->neeLightSamples, 1u, 2u );
-        gu->restirParams[0]            = drawInfo.pIlluminationParams->restirEnabled != 0 ? 1u : 0u;
-        gu->restirParams[1]            = std::clamp( drawInfo.pIlluminationParams->restirCandidates, 1u, 64u );
-        gu->restirParams[2]            = 0u;
-        const bool externalUpscaler    = (nvrhiFrameSkeleton != nullptr)
-            ? renderResolution.IsAmdFsr3Enabled()
-            : renderResolution.IsActiveUpscaleEnabled();
-        gu->restirParams[3]            = externalUpscaler ? 0u : 1u;
-        gu->giBounceRays[0]            = std::clamp( drawInfo.pIlluminationParams->giBounceRays, 0.0f, 2.0f );
-        gu->fltEnable[0]               = drawInfo.pIlluminationParams->denoiserEnabled != 0 ? 1.0f : 0.0f;
-        gu->fixedAlbedo[0]             = std::max( drawInfo.pIlluminationParams->fixedAlbedo, 0.0f );
-        gu->sunBounce[0]               = std::max( drawInfo.pIlluminationParams->sunBounceRange, 0.0f );
-        gu->sunBounce[1]               = std::max( drawInfo.pIlluminationParams->sunBounceScale, 0.0f );
-    }
-    else
-    {
-        gu->polyLightSpotlightFactor   = 2.0f;
-        gu->indirSecondBounce          = false;
-        gu->lightIndexIgnoreFPVShadows = LIGHT_INDEX_NONE;
-        gu->cellWorldSize              = 2.0f;
-        gu->gradientMultDiffuse        = 0.5f;
-        gu->gradientMultIndirect       = 0.2f;
-        gu->gradientMultSpecular       = 0.5f;
-        gu->q2DepthGradMode            = 1u;
-        gu->q2LightStatsMode           = 1u;
-        gu->reflRefrEarlyOut           = 1u;
-        gu->neeLightSamples            = 1u;
-        gu->restirParams[0]            = 1u;
-        gu->restirParams[1]            = 8u;
-        gu->restirParams[2]            = 0u;
-        const bool externalUpscaler    = (nvrhiFrameSkeleton != nullptr)
-            ? renderResolution.IsAmdFsr3Enabled()
-            : renderResolution.IsActiveUpscaleEnabled();
-        gu->restirParams[3]            = externalUpscaler ? 0u : 1u;
-        gu->giBounceRays[0]            = 1.0f;
-        gu->fltEnable[0]               = 1.0f;
-        gu->fixedAlbedo[0]             = 0.0f;
-        gu->sunBounce[0]               = 50.0f;
-        gu->sunBounce[1]               = 1.0f;
-    }
+    const bool externalUpscaler = (nvrhiFrameSkeleton != nullptr)
+        ? renderResolution.IsAmdFsr3Enabled()
+        : renderResolution.IsActiveUpscaleEnabled();
+    const uint32_t lightIndexIgnoreFpv = (drawInfo.pIlluminationParams != nullptr)
+        ? scene->GetLightManager()->GetLightIndexIgnoreFPVShadows(
+              currentFrameState.GetFrameIndex(),
+              drawInfo.pIlluminationParams->lightUniqueIdIgnoreFirstPersonViewerShadows)
+        : LIGHT_INDEX_NONE;
+    FillUniformBaseIllumination(gu, drawInfo.pIlluminationParams, lightIndexIgnoreFpv, externalUpscaler);
 
     FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams, rhiRtDirectPass.get());
 
@@ -1912,18 +1957,9 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 
     CpuFrameProfiler *cpuProfiler = cpuFrameProfiler.IsEnabled() ? &cpuFrameProfiler : nullptr;
     CpuProfileScope prepareInputs(cpuProfiler, QR_CPU_PASS_PREPARE);
-    const ResolutionState resolutionState = renderResolution.GetResolutionState();
-    if (framebuffers->NeedsPrepareForSize(resolutionState))
-    {
-        const bool needWait = (nvrhiFrameSkeleton == nullptr);
-        if (nvrhiFrameSkeleton != nullptr)
-        {
-            nvrhiFrameSkeleton->ReleaseFramebufferTargets();
-        }
-        framebuffers->PrepareForSize(resolutionState, needWait);
-    }
-
     const ShGlobalUniform *globalUniform = uniform->GetData();
+    EnsureLegacyFramebuffersForFrame(renderResolution, framebuffers.get(), nvrhiFrameSkeleton.get(),
+                                     globalUniform, rhiIdTech8GiPass.get(), drawInfo.renderUiOnly != 0);
     const QrFloat3D skyViewerPosition =
         drawInfo.pSkyParams ? drawInfo.pSkyParams->skyViewerPosition : QrFloat3D{ 0, 0, 0 };
 
@@ -3698,6 +3734,24 @@ void VulkanDevice::GetLightGridStats(QrLightGridStats *pStats)
     }
 
     scene->GetLightManager()->GetLightGridStats(pStats);
+}
+
+void VulkanDevice::GetIdTech8GpuTimings(QrIdTech8GpuTimings *pTimings) const
+{
+    if (pTimings == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    *pTimings = {};
+    if (framebuffers != nullptr)
+    {
+        pTimings->framebufferAllocatedBytes = framebuffers->GetAllocatedBytes();
+    }
+    if (nvrhiFrameSkeleton != nullptr)
+    {
+        nvrhiFrameSkeleton->FillIdTech8GpuTimings(*pTimings);
+    }
 }
 
 void VulkanDevice::GetLightGridList(uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount, uint32_t *pCount)

@@ -142,7 +142,7 @@ Q2SH q2LoadSH(Texture2D<float4> img_shY, Texture2D<float4> img_CoCg, int2 p)
 
 bool q2IsCurrGradientSample(const int2 p, const int width, const int height)
 {
-    if (!q2InGradBounds(p, width, height))
+    if (globalUniform.fltEnable.x < 0.5 || globalUniform.fltEnable.y >= 0.5 || !q2InGradBounds(p, width, height))
     {
         return false;
     }
@@ -661,7 +661,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         }
 
         // Load the target pixel colors for all channels
-        Q2SH color_curr_lf = q2LoadSH(framebufQ2ColorLF_SH_Sampled, framebufQ2ColorLF_COCG_Sampled, ipos);
+        Q2SH color_curr_lf = q2InitSH();
+        if (globalUniform.finalGatherParams.x == 0u)
+        {
+            color_curr_lf = q2LoadSH(framebufQ2ColorLF_SH_Sampled, framebufQ2ColorLF_COCG_Sampled, ipos);
+        }
         float3 color_curr_hf = q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(ipos, 0)).r);
         float3 color_curr_spec = q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r);
 
@@ -834,15 +838,57 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         }
 
 
-        // Load the gradients (produced by the Q2RTX-style gradient pipeline at
-        // 1/3 res: CmQ2GradientReproject + Img + Atrous). After the 7 atrous
-        // iterations the LF result is in Q2GradLFPong and the HF/SPEC result
-        // (after 3 iterations) in Q2GradHFSpecPong. Clamped like Q2RTX.
-        const int2 grad_ipos = q2ClampGradPos(ipos, width, height);
-        float grad_lf = framebufQ2GradLFPong_Sampled.Load(int3(grad_ipos, 0)).x;
-        float2 grad_hf_spec = framebufQ2GradHFSpecPong_Sampled.Load(int3(grad_ipos, 0)).xy;
-        grad_lf = clamp(grad_lf, 0.0, 1.0);
-        grad_hf_spec = clamp(grad_hf_spec, (float2)0.0, (float2)1.0);
+        const bool useVarianceAntilag = (globalUniform.fltEnable.y >= 0.5);
+        float grad_lf = 0.0;
+        float2 grad_hf_spec = (float2)0.0;
+        if (!useVarianceAntilag)
+        {
+            const int2 grad_ipos = q2ClampGradPos(ipos, width, height);
+            grad_lf = clamp(framebufQ2GradLFPong_Sampled.Load(int3(grad_ipos, 0)).x, 0.0, 1.0);
+            grad_hf_spec = clamp(framebufQ2GradHFSpecPong_Sampled.Load(int3(grad_ipos, 0)).xy, (float2)0.0, (float2)1.0);
+        }
+        else
+        {
+            const float mu_hf = spatial_moments_hf.x;
+            const float sigma_hf = sqrt(max(0.0, spatial_moments_hf.y - mu_hf * mu_hf));
+            const float lum_hist_hf = getLuminance(temporal_color_hf.rgb);
+            const float box_k_hf = lerp(2.25, 1.25, saturate(globalUniform.gradientMultDiffuse));
+            const float tol_hf = box_k_hf * sigma_hf + 0.04 * mu_hf + 0.0005 * Q2_STORAGE_SCALE_HF;
+            const float excess_hf = max(0.0, abs(lum_hist_hf - mu_hf) - tol_hf);
+            grad_hf_spec.x = saturate(excess_hf / max(0.65 * max(lum_hist_hf, mu_hf), 1e-4));
+
+            if (temporal_sample_valid_diff && grad_hf_spec.x > 0.15 && lum_hist_hf > 1e-5)
+            {
+                const float sigma_clamp = max(sigma_hf, 0.05 * mu_hf + 0.0005 * Q2_STORAGE_SCALE_HF);
+                const float clamped_lum = clamp(lum_hist_hf, max(0.0, mu_hf - 1.5 * sigma_clamp), mu_hf + 1.5 * sigma_clamp);
+                const float clamp_t = smoothstep(0.15, 0.60, grad_hf_spec.x);
+                temporal_color_hf.rgb *= lerp(1.0, clamped_lum / lum_hist_hf, clamp_t);
+            }
+
+            {
+                const float spStd = sqrt(spVar);
+                const float lum_hist_spec = getLuminance(temporal_color_histlen_spec.rgb);
+                const float box_k_spec = lerp(2.50, 1.50, saturate(globalUniform.gradientMultSpecular));
+                const float rel_tol_spec = (surfCount >= 2) ? 0.06 : 0.18;
+                const float tol_spec = box_k_spec * spStd + rel_tol_spec * spMean + 0.0005 * Q2_STORAGE_SCALE_SPEC;
+                const float excess_spec = max(0.0, abs(lum_hist_spec - spMean) - tol_spec);
+                grad_hf_spec.y = saturate(excess_spec / max(0.65 * max(lum_hist_spec, spMean), 1e-4));
+                if (temporal_sample_valid_spec && grad_hf_spec.y > 0.20 && lum_hist_spec > 1e-5)
+                {
+                    const float sp_clamp_std = max(spStd, ((surfCount >= 2) ? 0.08 : 0.18) * spMean + 0.0005 * Q2_STORAGE_SCALE_SPEC);
+                    const float clamped_sp = clamp(lum_hist_spec, max(0.0, spMean - 1.75 * sp_clamp_std), spMean + 1.75 * sp_clamp_std);
+                    temporal_color_histlen_spec.rgb *= lerp(1.0, clamped_sp / lum_hist_spec, smoothstep(0.20, 0.65, grad_hf_spec.y));
+                }
+            }
+
+            if (globalUniform.finalGatherParams.x == 0u)
+            {
+                const float lum_curr_lf = max(0.0, color_curr_lf.shY.w);
+                const float lum_hist_lf = max(0.0, temporal_color_lf.shY.w);
+                const float max_lf = max(max(lum_hist_lf, lum_curr_lf), 1e-4);
+                grad_lf = saturate(max(0.0, abs(lum_hist_lf - lum_curr_lf) - 0.20 * max_lf) / max_lf);
+            }
+        }
 
         if(temporal_sample_valid_diff)
         {
