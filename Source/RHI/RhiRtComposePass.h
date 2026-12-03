@@ -623,7 +623,6 @@ private:
     nvrhi::ShaderHandle atrousLfShader;
     nvrhi::ShaderHandle atrousShader;
     nvrhi::ShaderHandle atrousIterationShaders[4];
-    nvrhi::ShaderHandle atrousStreamlinedFinalShader;
     nvrhi::ShaderHandle interleaveShader;
     nvrhi::ShaderHandle histogramShader;
     nvrhi::ShaderHandle averageShader;
@@ -673,7 +672,6 @@ private:
     nvrhi::ComputePipelineHandle temporalPipeline;
     nvrhi::ComputePipelineHandle atrousLfPipeline;
     nvrhi::ComputePipelineHandle atrousPipelines[4];
-    nvrhi::ComputePipelineHandle atrousStreamlinedFinalPipeline;
     nvrhi::ComputePipelineHandle interleavePipeline;
     nvrhi::ComputePipelineHandle histogramPipeline;
     nvrhi::ComputePipelineHandle averagePipeline;

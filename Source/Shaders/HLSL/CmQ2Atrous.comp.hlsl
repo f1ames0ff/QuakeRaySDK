@@ -79,7 +79,6 @@
 #include "SsdoMicroOcclusion.hlsli"
 
 [[vk::constant_id(0)]] const uint q2AtrousIteration = 0;
-[[vk::constant_id(1)]] const uint q2AtrousFinalIteration = 3;
 
 Q2SH q2LoadSH(Texture2D<float4> img_shY, Texture2D<float4> img_CoCg, int2 p)
 {
@@ -581,7 +580,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     case 3: filter_image(ipos, framebufQ2AtrousPongHF, framebufQ2AtrousPongSpec, framebufQ2AtrousPongMoments, filtered_hf, filtered_spec, filtered_moments); break;
     }
 
-    if (q2AtrousIteration != q2AtrousFinalIteration)
+    if (q2AtrousIteration != 3)
     {
         switch(q2AtrousIteration)
         {
@@ -602,13 +601,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             break;
         }
     }
-    else if (q2AtrousFinalIteration < 3u)
-    {
-        framebufQ2AtrousPongHF[ipos] = (uint4)q2PackRGBE(filtered_hf);
-    }
 
     // Perform compositing on the last iteration
-    if(q2AtrousIteration == q2AtrousFinalIteration)
+    if(q2AtrousIteration == 3)
     {
         const bool useFg = (globalUniform.finalGatherParams.x != 0u);
         const int2 regPix = getRegularPixFromCheckerboardPix(ipos);

@@ -105,9 +105,10 @@
 #define GROUP_SIZE_Y 12
 // spatially compute variance in a 3x3 (radius = 1) or a 5x5 (radius = 2) window
 #define FILTER_RADIUS 1
+#define PRELOAD_RADIUS 2
 // size of the shared memory copies of color, depth, and normals
-#define SHARED_SIZE_X (GROUP_SIZE_X + FILTER_RADIUS * 2)
-#define SHARED_SIZE_Y (GROUP_SIZE_Y + FILTER_RADIUS * 2)
+#define SHARED_SIZE_X (GROUP_SIZE_X + PRELOAD_RADIUS * 2)
+#define SHARED_SIZE_Y (GROUP_SIZE_Y + PRELOAD_RADIUS * 2)
 #define LOWRES_SIZE_X (GROUP_SIZE_X / Q2_GRAD_DWN)
 #define LOWRES_SIZE_Y (GROUP_SIZE_Y / Q2_GRAD_DWN)
 
@@ -164,7 +165,7 @@ bool q2IsCurrGradientSample(const int2 p, const int width, const int height)
 void
 preload(const uint3 groupID, const uint linearIdx)
 {
-    const int2 groupBase = int2(groupID.xy) * int2(GROUP_SIZE_X, GROUP_SIZE_Y) - FILTER_RADIUS;
+    const int2 groupBase = int2(groupID.xy) * int2(GROUP_SIZE_X, GROUP_SIZE_Y) - PRELOAD_RADIUS;
     const int width = (int)globalUniform.renderWidth;
     const int height = (int)globalUniform.renderHeight;
 
@@ -195,7 +196,7 @@ preload(const uint3 groupID, const uint linearIdx)
 void
 get_shared_data(const uint3 groupThreadID, int2 offset, out float depth, out float3 normal, out float lum_hf)
 {
-    int2 addr = int2(groupThreadID.xy) + (int2)FILTER_RADIUS + offset;
+    int2 addr = int2(groupThreadID.xy) + (int2)PRELOAD_RADIUS + offset;
 
     uint2 normal_lum = s_normal_lum[addr.y][addr.x];
     depth = s_depth[addr.y][addr.x];
@@ -207,7 +208,7 @@ get_shared_data(const uint3 groupThreadID, int2 offset, out float depth, out flo
 void
 get_shared_spec_data(const uint3 groupThreadID, int2 offset, out float lum_spec, out float rough, out bool is_grad)
 {
-    int2 addr = int2(groupThreadID.xy) + (int2)FILTER_RADIUS + offset;
+    int2 addr = int2(groupThreadID.xy) + (int2)PRELOAD_RADIUS + offset;
     float2 spec_rough = s_spec_lum_rough[addr.y][addr.x];
     lum_spec = spec_rough.x;
     is_grad = (spec_rough.y >= 1.5);
@@ -849,36 +850,96 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         }
         else
         {
-            const float mu_hf = spatial_moments_hf.x;
-            const float sigma_hf = sqrt(max(0.0, spatial_moments_hf.y - mu_hf * mu_hf));
-            const float lum_hist_hf = getLuminance(temporal_color_hf.rgb);
-            const float box_k_hf = lerp(2.25, 1.25, saturate(globalUniform.gradientMultDiffuse));
-            const float tol_hf = box_k_hf * sigma_hf + 0.04 * mu_hf + 0.0005 * Q2_STORAGE_SCALE_HF;
-            const float excess_hf = max(0.0, abs(lum_hist_hf - mu_hf) - tol_hf);
-            grad_hf_spec.x = saturate(excess_hf / max(0.65 * max(lum_hist_hf, mu_hf), 1e-4));
+            const float patch_depth_tol = lerp(2.5, 4.0, grazing_factor);
+            float hf5_m1 = lum_curr_hf;
+            float hf5_m2 = lum_curr_hf * lum_curr_hf;
+            float hf5_w  = 1.0;
+            float hf5_n  = 1.0;
 
-            if (temporal_sample_valid_diff && grad_hf_spec.x > 0.15 && lum_hist_hf > 1e-5)
+            float sp5_m1 = is_grad_curr ? 0.0 : lum_curr_spec;
+            float sp5_m2 = is_grad_curr ? 0.0 : (lum_curr_spec * lum_curr_spec);
+            float sp5_w  = is_grad_curr ? 0.0 : 1.0;
+            float sp5_n  = is_grad_curr ? 0.0 : 1.0;
+
+            if (abs(depth_curr) <= globalUniform.rayLength &&
+                (temporal_sample_valid_diff || temporal_sample_valid_spec))
             {
-                const float sigma_clamp = max(sigma_hf, 0.05 * mu_hf + 0.0005 * Q2_STORAGE_SCALE_HF);
-                const float clamped_lum = clamp(lum_hist_hf, max(0.0, mu_hf - 1.5 * sigma_clamp), mu_hf + 1.5 * sigma_clamp);
-                const float clamp_t = smoothstep(0.15, 0.60, grad_hf_spec.x);
-                temporal_color_hf.rgb *= lerp(1.0, clamped_lum / lum_hist_hf, clamp_t);
+                for (int yyA = -PRELOAD_RADIUS; yyA <= PRELOAD_RADIUS; yyA++)
+                {
+                    for (int xxA = -PRELOAD_RADIUS; xxA <= PRELOAD_RADIUS; xxA++)
+                    {
+                        if (xxA == 0 && yyA == 0)
+                            continue;
+                        const int2 ap = ipos + int2(xxA, yyA);
+                        if (ap.x < cb_left || ap.x >= cb_right || ap.y < 0 || ap.y >= height)
+                            continue;
+
+                        float d_a;
+                        float3 n_a;
+                        float lum_hf_a;
+                        get_shared_data(groupThreadID, int2(xxA, yyA), d_a, n_a, lum_hf_a);
+                        if (abs(d_a) > globalUniform.rayLength || (depth_curr * d_a) <= 0.0)
+                            continue;
+                        if (abs(depth_curr - d_a) * gradDepth >= patch_depth_tol)
+                            continue;
+
+                        const float nd_a = dot(n_a, normal_curr);
+                        if (nd_a > 0.35)
+                        {
+                            const float w_a = saturate((nd_a - 0.35) / 0.65);
+                            hf5_m1 += lum_hf_a * w_a;
+                            hf5_m2 += lum_hf_a * lum_hf_a * w_a;
+                            hf5_w  += w_a;
+                            hf5_n  += (w_a > 0.25) ? 1.0 : 0.0;
+                        }
+
+                        if (nd_a > 0.55)
+                        {
+                            float lum_sp_a;
+                            float rough_a;
+                            bool is_grad_a = false;
+                            get_shared_spec_data(groupThreadID, int2(xxA, yyA), lum_sp_a, rough_a, is_grad_a);
+                            if (!is_grad_a && abs(rough_a - metal_rough.y) <= 0.20)
+                            {
+                                const float w_sa = saturate((nd_a - 0.55) / 0.45);
+                                sp5_m1 += lum_sp_a * w_sa;
+                                sp5_m2 += lum_sp_a * lum_sp_a * w_sa;
+                                sp5_w  += w_sa;
+                                sp5_n  += (w_sa > 0.25) ? 1.0 : 0.0;
+                            }
+                        }
+                    }
+                }
             }
 
+            if (temporal_sample_valid_diff && temporal_moments_histlen_hf.b > 2.0 && hf5_n >= 4.0)
             {
-                const float spStd = sqrt(spVar);
+                const float mu_hf5 = hf5_m1 / max(hf5_w, 1e-6);
+                const float var_hf5 = max(0.0, hf5_m2 / max(hf5_w, 1e-6) - mu_hf5 * mu_hf5);
+                const float var_temp_hf = max(0.0, temporal_moments_histlen_hf.y -
+                                              temporal_moments_histlen_hf.x * temporal_moments_histlen_hf.x);
+                const float se_hf5 = sqrt(max(var_temp_hf, var_hf5)) / sqrt(hf5_n);
+                const float lum_hist_hf = getLuminance(temporal_color_hf.rgb);
+                const float max_lum_hf = max(lum_hist_hf, mu_hf5);
+                const float k_hf = lerp(3.25, 2.50, saturate(globalUniform.gradientMultDiffuse));
+                const float tol_hf = max(k_hf * se_hf5, 0.12 * max_lum_hf) + 0.003 * Q2_STORAGE_SCALE_HF;
+                const float excess_hf = max(0.0, abs(lum_hist_hf - mu_hf5) - tol_hf);
+                grad_hf_spec.x = saturate(excess_hf / max(0.65 * max_lum_hf, 1e-4));
+            }
+
+            if (temporal_sample_valid_spec && temporal_color_histlen_spec.a > 2.0 && sp5_n >= 6.0)
+            {
+                const float mu_sp5 = sp5_m1 / max(sp5_w, 1e-6);
+                const float var_sp5 = max(0.0, sp5_m2 / max(sp5_w, 1e-6) - mu_sp5 * mu_sp5);
+                const float var_temp_sp = max(0.0, temporal_moments_spec.y -
+                                              temporal_moments_spec.x * temporal_moments_spec.x);
+                const float se_sp5 = sqrt(max(var_temp_sp, var_sp5)) / sqrt(sp5_n);
                 const float lum_hist_spec = getLuminance(temporal_color_histlen_spec.rgb);
-                const float box_k_spec = lerp(2.50, 1.50, saturate(globalUniform.gradientMultSpecular));
-                const float rel_tol_spec = (surfCount >= 2) ? 0.06 : 0.18;
-                const float tol_spec = box_k_spec * spStd + rel_tol_spec * spMean + 0.0005 * Q2_STORAGE_SCALE_SPEC;
-                const float excess_spec = max(0.0, abs(lum_hist_spec - spMean) - tol_spec);
-                grad_hf_spec.y = saturate(excess_spec / max(0.65 * max(lum_hist_spec, spMean), 1e-4));
-                if (temporal_sample_valid_spec && grad_hf_spec.y > 0.20 && lum_hist_spec > 1e-5)
-                {
-                    const float sp_clamp_std = max(spStd, ((surfCount >= 2) ? 0.08 : 0.18) * spMean + 0.0005 * Q2_STORAGE_SCALE_SPEC);
-                    const float clamped_sp = clamp(lum_hist_spec, max(0.0, spMean - 1.75 * sp_clamp_std), spMean + 1.75 * sp_clamp_std);
-                    temporal_color_histlen_spec.rgb *= lerp(1.0, clamped_sp / lum_hist_spec, smoothstep(0.20, 0.65, grad_hf_spec.y));
-                }
+                const float max_lum_sp = max(lum_hist_spec, mu_sp5);
+                const float k_sp = lerp(4.25, 3.25, saturate(globalUniform.gradientMultSpecular));
+                const float tol_spec = max(k_sp * se_sp5, 0.25 * max_lum_sp) + 0.01 * Q2_STORAGE_SCALE_SPEC;
+                const float excess_spec = max(0.0, abs(lum_hist_spec - mu_sp5) - tol_spec);
+                grad_hf_spec.y = saturate(excess_spec / max(0.75 * max_lum_sp, 1e-4));
             }
 
             if (globalUniform.finalGatherParams.x == 0u)
@@ -1052,7 +1113,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
     const int lf_field_right = (center_ipos.x < lf_half_width) ? lf_half_width : width;
 
     const float3 center_normal = texelFetchNormalGeometry(center_ipos);
-    float center_depth = s_depth[center_shared_pos.y + FILTER_RADIUS][center_shared_pos.x + FILTER_RADIUS];
+    float center_depth = s_depth[center_shared_pos.y + PRELOAD_RADIUS][center_shared_pos.x + PRELOAD_RADIUS];
     float depth_width = s_depth_width[lowres_local_id.y][lowres_local_id.x];
 
     Q2SH center_lf;
@@ -1083,7 +1144,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 if (p_ipos.x < lf_field_left || p_ipos.x >= lf_field_right || p_ipos.y < 0 || p_ipos.y >= height)
                     continue;
 
-                float p_depth = s_depth[center_shared_pos.y + FILTER_RADIUS + yy][center_shared_pos.x + FILTER_RADIUS + xx];
+                float p_depth = s_depth[center_shared_pos.y + PRELOAD_RADIUS + yy][center_shared_pos.x + PRELOAD_RADIUS + xx];
                 if (abs(p_depth) > globalUniform.rayLength || (p_depth * center_depth) <= 0.0)
                     continue;
 
