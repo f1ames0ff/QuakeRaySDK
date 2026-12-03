@@ -133,7 +133,12 @@ bool fgTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
         return false;
     }
 
-    const float3 posPrev = g_fgSurfacePositionPrev.Load(int3(cbPrev, 0)).xyz;
+    const float4 posPrevEnc = g_fgSurfacePositionPrev.Load(int3(cbPrev, 0));
+    if ((asuint(posPrevEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u)
+    {
+        return false;
+    }
+    const float3 posPrev = posPrevEnc.xyz;
     const float3 nGeomPrev = decodeNormal(g_fgNormalGeometryPrev.Load(int3(cbPrev, 0)).r);
     const float camDistPrev = max(length(hitPos - globalUniform.cameraPositionPrev.xyz), 0.25);
     if (length(posPrev - hitPos) > 0.08 * camDistPrev || dot(nGeomPrev, hitNormalGeom) < 0.70)

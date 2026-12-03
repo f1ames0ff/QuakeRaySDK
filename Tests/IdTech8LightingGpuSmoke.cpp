@@ -2544,6 +2544,58 @@ bool UploadDynamicPomPanel(QrInstance instance, QrMaterial pomMat, uint64_t uniq
     return CheckQr(qrUploadGeometry(instance, &geom), "upload dynamic POM panel");
 }
 
+bool UploadFacetedDynamicSoldier(QrInstance instance, QrMaterial mat, uint64_t uniqueID, float xCenter)
+{
+    QrVertex verts[6] = {};
+    const float coords[6][3] = {
+        { xCenter - 0.16f, 3.92f, 0.05f },
+        { xCenter,         3.74f, 0.05f },
+        { xCenter + 0.16f, 3.92f, 0.05f },
+        { xCenter - 0.16f, 3.92f, 1.85f },
+        { xCenter,         3.74f, 1.85f },
+        { xCenter + 0.16f, 3.92f, 1.85f },
+    };
+    const float normals[6][3] = {
+        { -0.75f, -0.66f, 0.0f },
+        { -0.75f, -0.66f, 0.0f },
+        {  0.75f, -0.66f, 0.0f },
+        { -0.75f, -0.66f, 0.0f },
+        {  0.75f, -0.66f, 0.0f },
+        {  0.75f, -0.66f, 0.0f },
+    };
+    const float uvs[6][2] = {
+        { 0.0f, 0.0f }, { 0.5f, 0.0f }, { 1.0f, 0.0f },
+        { 0.0f, 1.0f }, { 0.5f, 1.0f }, { 1.0f, 1.0f },
+    };
+    for (int i = 0; i < 6; i++)
+    {
+        std::copy_n(coords[i], 3, verts[i].position);
+        std::copy_n(normals[i], 3, verts[i].normal);
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[12] = { 0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = uniqueID;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 6;
+    geom.pVertices = verts;
+    geom.indexCount = 12;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { 0.72f, 0.68f, 0.65f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = mat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.defaultRoughness = 0.35f;
+    geom.defaultMetallicity = 0.0f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload faceted dynamic soldier");
+}
+
 bool RunScenario13W33PomSsdoAndContactShadows(SmokeHarness &h)
 {
     const float eye[3] = { 0.0f, 0.2f, 1.3f };
@@ -2832,6 +2884,132 @@ bool VerifyW36RasterAndProceduralSkyAsync(SmokeHarness &h,
                    "Scenario 15 rasterized & procedural sky stay state-tracked across Async #1a/#1b");
 }
 
+bool CheckMuzzleFlashRecoveryCase(SmokeHarness &h, float fixedAlbedo, bool rampDecay)
+{
+    const float eye[3] = { 0.0f, 0.2f, 0.78f };
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.fixedAlbedo = fixedAlbedo;
+
+    float curSoldierX = -0.82f;
+    float curWeaponZ = 0.0f;
+    float curFlashScale = 0.0f;
+    auto uploadDynamicScene = [&](uint32_t) -> bool {
+        const float dimFillPos[3] = { 2.4f, 6.5f, 2.8f };
+        const float dimFillCol[3] = { 0.14f, 0.14f, 0.16f };
+        const float flashPos[3] = { -0.10f, 1.35f, 0.72f };
+        const float flashCol[3] = {
+            42.0f * curFlashScale,
+            26.0f * curFlashScale,
+            10.0f * curFlashScale,
+        };
+        if (!UploadFacetedDynamicSoldier(h.Instance(), h.WhiteMat(), 0x4000000000009790ull, curSoldierX) ||
+            !UploadFirstPersonBevelStrip(h.Instance(), h.WhiteMat(), 0x4000000000009791ull, curWeaponZ, 0.25f) ||
+            !UploadSpherical(h.Instance(), 9792ull, dimFillPos, dimFillCol, 0.20f))
+        {
+            return false;
+        }
+        return (curFlashScale <= 0.0f) || UploadSpherical(h.Instance(), 9793ull, flashPos, flashCol, 0.18f);
+    };
+
+    Rgba16fImage baseImg, flashImg, post3Img, post6Img;
+    h.SetSuppressAutoEyeJitter(true);
+    bool ok = h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, uploadDynamicScene, baseImg);
+    curFlashScale = 1.0f;
+    curWeaponZ = 0.015f;
+    ok = ok && h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadDynamicScene, flashImg);
+
+    if (ok && rampDecay)
+    {
+        static constexpr float kRampScales[4] = { 0.72f, 0.45f, 0.20f, 0.06f };
+        for (uint32_t i = 0; i < 4u && ok; i++)
+        {
+            Rgba16fImage rampImg;
+            curFlashScale = kRampScales[i];
+            curWeaponZ = 0.012f - 0.003f * float(i);
+            ok = h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadDynamicScene, rampImg);
+        }
+    }
+
+    auto stepExtinction = [&](uint32_t startFrame, Rgba16fImage &outImg) -> bool {
+        for (uint32_t s = 0u; s < 3u; s++)
+        {
+            curFlashScale = 0.0f;
+            curSoldierX = -0.82f + 0.04f * float(startFrame + s);
+            curWeaponZ = 0.004f * float((startFrame + s) % 3u);
+            if (!h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadDynamicScene, outImg))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    ok = ok && stepExtinction(1u, post3Img) && stepExtinction(4u, post6Img);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats sBase = AnalyzeRoi(baseImg, 240u, 130u, 260u, 195u);
+    const RoiStats sFlash = AnalyzeRoi(flashImg, 240u, 130u, 260u, 195u);
+    const RoiStats sPost3 = AnalyzeRoi(post3Img, 250u, 130u, 270u, 195u);
+    const RoiStats sPost6 = AnalyzeRoi(post6Img, 260u, 130u, 280u, 195u);
+
+    const RoiStats wBase = AnalyzeRoi(baseImg, 290u, 275u, 350u, 310u);
+    const RoiStats wFlash = AnalyzeRoi(flashImg, 290u, 275u, 350u, 310u);
+    const RoiStats wPost3 = AnalyzeRoi(post3Img, 290u, 275u, 350u, 310u);
+    const RoiStats wPost6 = AnalyzeRoi(post6Img, 290u, 275u, 350u, 310u);
+
+    const RoiStats fBase = AnalyzeRoi(baseImg, 416u, 278u, 434u, 302u);
+    const RoiStats fFlash = AnalyzeRoi(flashImg, 416u, 278u, 434u, 302u);
+    const RoiStats fPost3 = AnalyzeRoi(post3Img, 416u, 278u, 434u, 302u);
+    const RoiStats fPost6 = AnalyzeRoi(post6Img, 416u, 278u, 434u, 302u);
+
+    const double sDelta = sFlash.meanLum - sBase.meanLum;
+    const double wDelta = wFlash.meanLum - wBase.meanLum;
+    const double fDelta = fFlash.meanLum - fBase.meanLum;
+    std::printf("Scenario 12e (MuzzleFlashRecovery alb=%.1f ramp=%u): "
+                "soldier %.4f->%.4f->p3=%.4f->p6=%.4f | "
+                "weapon %.4f->%.4f->p3=%.4f->p6=%.4f | "
+                "floor %.4f->%.4f->p3=%.4f->p6=%.4f vuidErrs=%u\n",
+                fixedAlbedo, rampDecay ? 1u : 0u,
+                sBase.meanLum, sFlash.meanLum, sPost3.meanLum, sPost6.meanLum,
+                wBase.meanLum, wFlash.meanLum, wPost3.meanLum, wPost6.meanLum,
+                fBase.meanLum, fFlash.meanLum, fPost3.meanLum, fPost6.meanLum,
+                h.ValidationErrors());
+
+    return Require(sDelta > 0.08 && wDelta > 0.08 && fDelta > 0.08,
+                   "Scenario 12e muzzle flash clearly illuminates soldier, weapon, and adjacent floor") &&
+           Require(std::fabs(sPost3.meanLum - sBase.meanLum) < 0.12 * sDelta + 0.008 &&
+                   std::fabs(sPost6.meanLum - sBase.meanLum) < 0.05 * sDelta + 0.005,
+                   "Scenario 12e moving faceted dynamic soldier clears muzzle-flash glow within 3-6 frames") &&
+           Require(std::fabs(wPost3.meanLum - wBase.meanLum) < 0.12 * wDelta + 0.008 &&
+                   std::fabs(wPost6.meanLum - wBase.meanLum) < 0.05 * wDelta + 0.005,
+                   "Scenario 12e recoiling first-person weapon clears muzzle-flash glow within 3-6 frames") &&
+           Require(std::fabs(fPost3.meanLum - fBase.meanLum) < 0.12 * fDelta + 0.008 &&
+                   std::fabs(fPost6.meanLum - fBase.meanLum) < 0.05 * fDelta + 0.005,
+                   "Scenario 12e floor adjacent to weapon silhouette clears glow without trail") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 12e zero Vulkan/NVRHI validation errors");
+}
+
+bool RunScenario12eDynamicMuzzleFlashRecovery(SmokeHarness &h)
+{
+    // Flush LightVolume cascades from Scenario 12d's bright sky cleanly before dark-room baselines.
+    const float farResetEye[3] = { 360.0f, 0.2f, 0.78f };
+    const QrDrawFrameIlluminationParams illumReset = MakeW36FullStackIllum(h, 1u);
+    auto uploadEmpty = [](uint32_t) -> bool { return true; };
+    Rgba16fImage resetImg;
+    if (!h.RunFramesAndCapture(2u, farResetEye, &illumReset, kWidth, kHeight, false, uploadEmpty, resetImg))
+    {
+        return false;
+    }
+
+    return CheckMuzzleFlashRecoveryCase(h, 0.0f, false) &&
+           CheckMuzzleFlashRecoveryCase(h, 0.0f, true) &&
+           CheckMuzzleFlashRecoveryCase(h, 0.5f, true);
+}
+
 bool RunScenario15W36AsyncSkySplitTimingsAndLazyVram(SmokeHarness &h)
 {
     const float eye[3] = { 0.0f, 0.2f, 1.3f };
@@ -2931,6 +3109,7 @@ int main(int argc, char **argv)
         RunScenario12W32IndirectSpecular,
         RunScenario12cViewmodelGrazingSpecularNoSalt,
         RunScenario12dDistantCreviceAndWaterGiStability,
+        RunScenario12eDynamicMuzzleFlashRecovery,
         RunScenario13W33PomSsdoAndContactShadows,
         RunScenario14W35LocalVolumeStreamingTeleportAndObb,
         RunScenario15W36AsyncSkySplitTimingsAndLazyVram,
@@ -2953,6 +3132,6 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "qray_idtech8_lighting_gpu FAILED\n");
         return 1;
     }
-    std::printf("qray_idtech8_lighting_gpu PASSED (all 15 scenarios clean)\n");
+    std::printf("qray_idtech8_lighting_gpu PASSED (all 16 scenarios clean)\n");
     return 0;
 }

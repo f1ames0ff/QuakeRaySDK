@@ -136,7 +136,12 @@ bool specTryTier1ScreenCache(const float3 hitPos, const float3 hitNormalGeom,
         return false;
     }
 
-    const float3 posPrev = g_specSurfacePositionPrev.Load(int3(cbPrev, 0)).xyz;
+    const float4 posPrevEnc = g_specSurfacePositionPrev.Load(int3(cbPrev, 0));
+    if ((asuint(posPrevEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u)
+    {
+        return false;
+    }
+    const float3 posPrev = posPrevEnc.xyz;
     const float3 nGeomPrev = decodeNormal(g_specNormalGeometryPrev.Load(int3(cbPrev, 0)).r);
     const float camDistPrev = max(length(hitPos - globalUniform.cameraPositionPrev.xyz), 0.25);
     if (length(posPrev - hitPos) > 0.08 * camDistPrev || dot(nGeomPrev, hitNormalGeom) < 0.70)
@@ -378,7 +383,12 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
         return;
     }
 
-    const float3 posPrev = g_specSurfacePositionPrev.Load(int3(cbPrev, 0)).xyz;
+    const float4 posPrevEnc = g_specSurfacePositionPrev.Load(int3(cbPrev, 0));
+    if (!isOriginFirstPerson && ((asuint(posPrevEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u))
+    {
+        return;
+    }
+    const float3 posPrev = posPrevEnc.xyz;
     const float3 nGeomPrev = decodeNormal(g_specNormalGeometryPrev.Load(int3(cbPrev, 0)).r);
     const float camDistPrev = max(length(hitSurfPos - globalUniform.cameraPositionPrev.xyz), 0.25);
     if (length(posPrev - hitSurfPos) > 0.10 * camDistPrev || dot(nGeomPrev, hitGeoNormCur) < 0.65)
@@ -410,6 +420,11 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
                 continue;
             }
             const int2 cbTap = getCheckerboardPix(tapReg);
+            const uint tapFlagsPrev = asuint(g_specSurfacePositionPrev.Load(int3(cbTap, 0)).w);
+            if (!isOriginFirstPerson && ((tapFlagsPrev & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u))
+            {
+                continue;
+            }
             const float tapDepthPrev = g_specViewDepthPrev.Load(int3(cbTap, 0)).r;
             if (!(tapDepthPrev > 0.0 && abs(tapDepthPrev - depthPrev) <= 0.10 * max(depthPrev, 0.25)))
             {

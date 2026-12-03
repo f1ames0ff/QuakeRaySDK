@@ -258,7 +258,7 @@ static nvrhi::BindingLayoutHandle CreateFinalGatherLayout(nvrhi::IDevice *device
 bool RhiIdTech8GiPass::CreateLayouts()
 {
     finalGatherLayout = CreateFinalGatherLayout(device);
-    denoiseLayout = CreateSrvUavLayout(7u, 16u, 4u);
+    denoiseLayout = CreateSrvUavLayout(8u, 16u, 4u);
     upscaleLayout = CreateSrvUavLayout(17u, 20u, 2u);
     ssdoTraceLayout = CreateSrvUavLayout(7u, 16u, 1u);
     ssdoDenoiseLayout = CreateSrvUavLayout(12u, 16u, 2u);
@@ -1210,6 +1210,7 @@ static nvrhi::BindingSetHandle BuildDenoiseBindingSet(
     desc.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, fbTextures[1])); // NormalGeometry
     desc.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, fbTextures[9])); // ViewDepth
     desc.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, fbTextures[4])); // ViewDirection
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(7u, fbTextures[3])); // SurfacePosition
     for (uint32_t i = 0; i < 4u; i++)
     {
         desc.addItem(nvrhi::BindingSetItem::Texture_UAV(16u + i, io.out[i]));

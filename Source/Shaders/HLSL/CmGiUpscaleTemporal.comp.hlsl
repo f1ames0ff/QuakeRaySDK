@@ -81,7 +81,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float3 surfPos = (depthCurr > 0.0)
         ? (globalUniform.cameraPosition.xyz + primaryRayDir * depthCurr)
         : surfPosEnc.xyz;
-    const bool isDynamic = (asuint(surfPosEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+    const uint surfFlags = asuint(surfPosEnc.a);
+    const bool isDynamic = (surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+    const bool isFirstPerson = (surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
     const float4 viewDirAndDist = g_upViewDirection.Load(int3(cbPix, 0));
     const float3 viewDir = (depthCurr > 0.0) ? primaryRayDir : safeNormalize(viewDirAndDist.xyz);
 
@@ -155,8 +157,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             }
 
             const float4 tapPosEnc = g_upSurfacePosition.Load(int3(tapCb, 0));
-            const bool tapIsDynamic = (asuint(tapPosEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
-            if (tapIsDynamic != isDynamic)
+            const uint tapFlags = asuint(tapPosEnc.a);
+            const bool tapIsDynamic = (tapFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+            const bool tapIsFirstPerson = (tapFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+            if (tapIsDynamic != isDynamic || tapIsFirstPerson != isFirstPerson)
             {
                 continue;
             }
@@ -243,7 +247,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 const float3 lvExcess = max(currDiff - lvCap, (float3)0.0);
                 currDiff = min(currDiff, lvCap) + lvExcess / (1.0 + lvExcess / max(lvCap, (float3)0.015));
             }
-            const float dynDistT = smoothstep(3.0, 8.0, depthCurr) * (surfDirty ? 0.35 : 0.85);
+            float dynDistT = smoothstep(3.0, 8.0, depthCurr) * (surfDirty ? 0.35 : 0.85);
+            const float currFgLum = getLuminance(currDiff);
+            const float lvLum = getLuminance(lvDiff);
+            if (lvLum > currFgLum * 2.0 + 0.02)
+            {
+                dynDistT *= saturate((currFgLum * 2.0 + 0.02) / max(lvLum, 1e-4));
+            }
             currDiff = lerp(currDiff, lvDiff, dynDistT);
         }
     }
@@ -312,8 +322,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 continue;
             }
             const float4 posPrevEnc = g_upSurfacePositionPrev.Load(int3(pCb, 0));
-            const bool prevIsDynamic = (asuint(posPrevEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
-            if (isDynamic && !prevIsDynamic)
+            const uint prevFlags = asuint(posPrevEnc.a);
+            const bool prevIsDynamic = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+            const bool prevIsFirstPerson = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+            if ((prevIsFirstPerson != isFirstPerson) ||
+                (isDynamic && !prevIsDynamic) ||
+                (!isSplitSurface && !isDynamic && prevIsDynamic))
             {
                 continue;
             }
@@ -354,8 +368,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                     continue;
                 }
                 const float4 posPrevEnc = g_upSurfacePositionPrev.Load(int3(pCb, 0));
-                const bool prevIsDynamic = (asuint(posPrevEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
-                if (!prevIsDynamic)
+                const uint prevFlags = asuint(posPrevEnc.a);
+                const bool prevIsDynamic = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+                const bool prevIsFirstPerson = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                if (!prevIsDynamic || prevIsFirstPerson != isFirstPerson)
                 {
                     continue;
                 }
@@ -394,13 +410,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 : 0.0;
 
             const float tapTrust = hasValidTaps ? saturate((effTaps - 1.25) / 2.75) : 0.0;
-            const float nbSpanLum = hasConsensusBounds ? getLuminance(max(diffMax - diffMin, (float3)0.0)) : 1e6;
-            const float coherentNb = hasConsensusBounds ? smoothstep(2.0, 0.45, nbSpanLum / max(currLum, 0.005)) : 0.0;
+            const float nbSpanLum = hasConsensusBounds ? getLuminance(max(diffMax - diffMin, (float3)0.0)) : 0.0;
+            const float coherentNb = hasConsensusBounds
+                ? smoothstep(2.0, 0.45, nbSpanLum / max((isSplitSurface ? currLum : max(currLum, histLum)), 0.005))
+                : ((!isSplitSurface && hasValidTaps && dropRatio > 0.35) ? 1.0 : 0.0);
+            const float effectiveTapTrust = (!isSplitSurface && hasValidTaps && dropRatio > 0.45)
+                ? max(tapTrust, smoothstep(0.40, 0.70, dropRatio) * 0.75)
+                : tapTrust;
             const float rawAntilag = max(
                 smoothstep(0.18, 0.52, dropRatio),
                 max(smoothstep(0.24, 0.65, fastGrad), smoothstep(0.26, 0.68, riseRatio)));
-            const float nonDirtyCap = isSplitSurface ? 0.12 : (isDynamic ? 0.22 : 0.90);
-            float antilag = min(rawAntilag * tapTrust * coherentNb, nonDirtyCap);
+            const float dynDropCap = lerp(0.22, 0.85, smoothstep(0.25, 0.65, dropRatio));
+            const float nonDirtyCap = isSplitSurface ? 0.12 : (isDynamic ? dynDropCap : 0.90);
+            float antilag = min(rawAntilag * effectiveTapTrust * coherentNb, nonDirtyCap);
             if (surfDirty)
             {
                 antilag = max(antilag, smoothstep(0.08, 0.30, max(dropRatio, riseRatio)) * (hasValidTaps ? 1.0 : 0.5));
@@ -424,8 +446,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float maxHistLen = isSplitSurface ? 24.0 : 16.0;
             if (!hasValidTaps && !surfDirty)
             {
-                outDiffHistLen = min(histLenAcc + 0.25, maxHistLen);
-                const float alphaDiff = min(max(1.0 / outDiffHistLen, 1.0 / maxHistLen), 0.10);
+                const float clearDrop = (!isSplitSurface && histLum > currLum * 2.5 + 0.015)
+                    ? smoothstep(0.35, 0.70, dropRatio)
+                    : 0.0;
+                outDiffHistLen = min(histLenAcc * (1.0 - clearDrop * 0.65) + 0.25, maxHistLen);
+                const float alphaDiff = max(
+                    min(max(1.0 / outDiffHistLen, 1.0 / maxHistLen), 0.10),
+                    clearDrop * 0.65);
                 outDiff = lerp(histDiff, currDiff, alphaDiff);
             }
             else

@@ -764,6 +764,26 @@ bool q2LightVolumeIsScreenHistoryStale(const float3 position, const float expand
     for (uint i = 0u; i < dirtyCount; i++)
     {
         const float4 bminW = q2LightVolumeDirtyAabbs[i * 2u];
+        if (!(bminW.w > 1.5))
+        {
+            continue;
+        }
+        const float3 bmin = bminW.xyz - expandMargin;
+        const float3 bmax = q2LightVolumeDirtyAabbs[i * 2u + 1u].xyz + expandMargin;
+        if (all(position >= bmin) && all(position <= bmax))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool q2LightVolumeIsProbeHistoryStale(const float3 position, const float expandMargin)
+{
+    const uint dirtyCount = min(globalUniform.finalGatherParams.z, Q2_LIGHT_VOLUME_MAX_DIRTY_AABBS);
+    for (uint i = 0u; i < dirtyCount; i++)
+    {
+        const float4 bminW = q2LightVolumeDirtyAabbs[i * 2u];
         if (!(bminW.w > 0.5))
         {
             continue;
