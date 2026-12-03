@@ -185,6 +185,8 @@ public:
     // frameIndex of their own dispatch; it is never null while this pass is created, so a bind of
     // set 11 can never be null.
     nvrhi::BindingSetHandle GetRayStatsSet(uint32_t frameIndex) const;
+    nvrhi::BindingSetHandle GetAsyncRayStatsSet(uint32_t frameIndex) const;
+    bool PrepareAsyncRayStatsSet(uint32_t frameIndex) const;
 
     // Set 8's real content: the coordinator's render cubemap and its sampler - stream S1's
     // RhiProceduralSkyPass objects, handed over as bare pointers (its `GetCubemapTexture()` and
@@ -324,6 +326,12 @@ private:
     // stand-in fallback and the caller still records its dispatch - the ray statistics are
     // diagnostics and must never stop the trace.
     bool PrepareRayStatsSet(uint32_t frameIndex);
+    bool PrepareRayStatsSlot(uint32_t frameIndex,
+                             VkBuffer rawBuffer,
+                             const char *debugPrefix,
+                             VkBuffer (&handles)[MAX_FRAMES_IN_FLIGHT],
+                             nvrhi::BufferHandle (&wraps)[MAX_FRAMES_IN_FLIGHT],
+                             nvrhi::BindingSetHandle (&sets)[MAX_FRAMES_IN_FLIGHT]) const;
 
     nvrhi::IDevice *device = nullptr;
     PrintFunction print;
@@ -380,16 +388,21 @@ private:
     VkBuffer rayStatsHandles[MAX_FRAMES_IN_FLIGHT] = {};
     nvrhi::BufferHandle rayStatsWraps[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle rayStatsSets[MAX_FRAMES_IN_FLIGHT];
+    mutable VkBuffer asyncRayStatsHandles[MAX_FRAMES_IN_FLIGHT] = {};
+    mutable nvrhi::BufferHandle asyncRayStatsWraps[MAX_FRAMES_IN_FLIGHT];
+    mutable nvrhi::BindingSetHandle asyncRayStatsSets[MAX_FRAMES_IN_FLIGHT];
 
     // The fallback that GetRayStatsSet serves while a slot's wrap is missing or RayStats is
     // unavailable: the module-owned stand-in the raygen's `rayStatsAdd` writes instead. It is
     // created in Create and never null afterwards, so a bind of set 11 can never be null.
     nvrhi::BufferHandle rayStatsFallbackBuffer;
     nvrhi::BindingSetHandle rayStatsFallbackSet;
+    nvrhi::BufferHandle asyncRayStatsFallbackBuffer;
+    nvrhi::BindingSetHandle asyncRayStatsFallbackSet;
 
     // One-shot for any per-slot ray-stats setup problem (a missing engine buffer, a failed wrap or
     // set); the fallback keeps set 11 valid and the warning is not repeated.
-    bool warnedBadRayStats = false;
+    mutable bool warnedBadRayStats = false;
 
     // The pipeline and its table: one raygen (RGenPrimary), the two engine misses, the two engine
     // hit groups. Both are created once; the table is uncached, so the backend bakes it per list.

@@ -66,7 +66,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const float3 camPos = globalUniform.cameraPosition.xyz;
-    const float3 rawSurfPos = g_ssdoSurfacePosition.Load(int3(cbPix, 0)).xyz;
+    const float4 surfPosEnc = g_ssdoSurfacePosition.Load(int3(cbPix, 0));
+    const float3 rawSurfPos = surfPosEnc.xyz;
+    const bool centerIsFp = (asuint(surfPosEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
     const float centerPomDist = max(g_ssdoMotion.Load(int3(cbPix, 0)).w, 0.0);
     const float3 surfPos = rawSurfPos - safeNormalize(camPos - rawSurfPos) * centerPomDist;
     const float worldRadius = max(globalUniform.ssdoParams.z, 0.05);
@@ -121,7 +123,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 continue;
             }
 
-            const float3 rawTapPos = g_ssdoSurfacePosition.Load(int3(tapCb, 0)).xyz;
+            const float4 tapPosEnc = g_ssdoSurfacePosition.Load(int3(tapCb, 0));
+            const bool tapIsFp = (asuint(tapPosEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+            if (tapIsFp != centerIsFp)
+            {
+                continue;
+            }
+            const float3 rawTapPos = tapPosEnc.xyz;
             const float tapPomDist = max(g_ssdoMotion.Load(int3(tapCb, 0)).w, 0.0);
             const float3 tapPos = rawTapPos - safeNormalize(camPos - rawTapPos) * tapPomDist;
             const float3 delta = tapPos - surfPos;

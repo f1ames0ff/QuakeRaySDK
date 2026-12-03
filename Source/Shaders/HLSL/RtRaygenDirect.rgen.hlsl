@@ -110,6 +110,11 @@ float traceScreenContactShadow(
         const int2 tapReg = int2(floor(
             uv * float2(float(globalUniform.renderWidth), float(globalUniform.renderHeight)) -
             float2(globalUniform.jitterX, globalUniform.jitterY)));
+        if (tapReg.x < 0 || tapReg.y < 0 ||
+            tapReg.x >= int(globalUniform.renderWidth) || tapReg.y >= int(globalUniform.renderHeight))
+        {
+            break;
+        }
         if (all(tapReg == originRegPix))
         {
             continue;

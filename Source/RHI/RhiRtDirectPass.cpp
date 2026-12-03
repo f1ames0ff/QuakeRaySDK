@@ -1174,6 +1174,11 @@ bool RhiRtDirectPass::PrepareLightBuffersForFrame(nvrhi::ICommandList *pCommandL
         PrepareUniformSet(targets[frameIndex], pUniformBuffer);
     }
 
+    if (primaryPass != nullptr)
+    {
+        primaryPass->PrepareAsyncRayStatsSet(frameIndex);
+    }
+
     textureTable->TrackPendingTextures(pCommandList);
     return true;
 }
@@ -2988,7 +2993,7 @@ bool RhiRtDirectPass::DispatchLightVolumeTrace(nvrhi::ICommandList *pCommandList
         state.addBindingSet(primaryPass->GetHoleSet());
         state.addBindingSet(primaryPass->GetHoleSet());
         state.addBindingSet(primaryPass->GetHoleSet());
-        state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex));
+        state.addBindingSet(primaryPass->GetAsyncRayStatsSet(frameIndex));
         pCommandList->setComputeState(state);
         pCommandList->dispatch((totalRays + 63u) / 64u, 1u, 1u);
     }
@@ -3053,7 +3058,7 @@ void RhiRtDirectPass::DispatchLightVolumeShadeAndIntegrate(nvrhi::ICommandList *
         state.addBindingSet(primaryPass->GetHoleSet());
         state.addBindingSet(primaryPass->GetHoleSet());
         state.addBindingSet(primaryPass->GetHoleSet());
-        state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex));
+        state.addBindingSet(primaryPass->GetAsyncRayStatsSet(frameIndex));
         state.addBindingSet(cloudShadowBinding.GetSet());
         pCommandList->setComputeState(state);
         pCommandList->dispatchIndirect(0u);

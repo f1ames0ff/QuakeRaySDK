@@ -1835,10 +1835,13 @@ typedef struct QrDrawFrameIlluminationParams
     uint64_t    *lightUniqueIdIgnoreFirstPersonViewerShadows;
 
     // Set to QR_TRUE by hosts/editor code configuring the id Tech 8 lighting fields below.
-    // When QR_FALSE (legacy zero-initialized host structs), the SDK enables Wave 2
-    // id Tech 8 defaults (lightGridEnabled, lightVolumeEnabled, radianceCacheEnabled,
-    // radianceCacheSplitEnabled, transparencyFroxelEnabled, finalGatherEnabled,
-    // ssdoEnabled, asyncComputeEnabled; restirGiEnabled = 0) and metric defaults.
+    // When QR_FALSE (legacy zero-initialized host structs), the SDK enables Wave 3
+    // id Tech 8 defaults (lightGridEnabled + 15-axis SAT OBB culling, lightVolumeEnabled +
+    // 32-slot active streaming, radianceCacheEnabled + same-frame warmup,
+    // radianceCacheSplitEnabled, merged Wronski transparencyFroxelEnabled,
+    // RGB 2-band SH finalGatherEnabled + standalone W3.2 Indirect Specular,
+    // Relief POM ssdoEnabled + contact shadows, multi-window asyncComputeEnabled;
+    // restirGiEnabled = 0) and metric defaults.
     QrBool32    idTech8Configured;
 
     // 1: enables the cascaded world-space light grid (host cvar rt_light_grid).

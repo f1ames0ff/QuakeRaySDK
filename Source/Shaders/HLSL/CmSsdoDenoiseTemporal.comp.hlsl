@@ -67,6 +67,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
+    const float4 surfPosEnc = g_ssdoSurfacePosition.Load(int3(cbPix, 0));
+    const uint surfFlags = asuint(surfPosEnc.w);
+    const bool isDynamic = (surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+    const bool isFirstPerson = (surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
     const float4 centerRaw = g_ssdoRaw.Load(int3(regPix, 0));
     const float4 centerMotion = g_ssdoMotion.Load(int3(cbPix, 0));
     const float centerPomDist = max(centerMotion.w, 0.0);
@@ -94,6 +98,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 continue;
             }
             const int2 nCb = getCheckerboardPix(nReg);
+            const bool nIsFirstPerson =
+                (asuint(g_ssdoSurfacePosition.Load(int3(nCb, 0)).w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+            if (nIsFirstPerson != isFirstPerson)
+            {
+                continue;
+            }
             const float nDepth = g_ssdoViewDepth.Load(int3(nCb, 0)).r;
             if (!(nDepth > 0.0 && nDepth <= globalUniform.rayLength))
             {
@@ -131,10 +141,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (g_ssdoPush.historyReset == 0u && globalUniform.restirParams.z == 0u)
     {
-        const float4 surfPosEnc = g_ssdoSurfacePosition.Load(int3(cbPix, 0));
-        const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
-        const float3 surfPos = globalUniform.cameraPosition.xyz + primaryRayDir * depthCurr;
-        const bool isDynamic = (asuint(surfPosEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+        const float3 surfPos = surfPosEnc.xyz;
         const float3 surfGeoNorm = decodeNormal(g_ssdoNormalGeometry.Load(int3(cbPix, 0)).r);
         const float4 motion = centerMotion;
         const float motionZ = motion.z;
@@ -172,8 +179,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 continue;
             }
             const float4 posPrevEnc = g_ssdoSurfacePositionPrev.Load(int3(pCb, 0));
-            const bool prevIsDynamic = (asuint(posPrevEnc.a) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
-            if (isDynamic && !prevIsDynamic)
+            const uint prevFlags = asuint(posPrevEnc.w);
+            const bool prevIsDynamic = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+            const bool prevIsFirstPerson = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+            if (prevIsDynamic != isDynamic || prevIsFirstPerson != isFirstPerson)
             {
                 continue;
             }

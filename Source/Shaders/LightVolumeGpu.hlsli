@@ -310,6 +310,20 @@ int q2LightVolumeFindLocal(const float3 position)
     return q2LightVolumeFindLocalEx(position, dummyWarmup);
 }
 
+bool q2LightVolumeHasScreenStaleDirtyAabb()
+{
+    const uint dirtyCount = min(globalUniform.finalGatherParams.z, Q2_LIGHT_VOLUME_MAX_DIRTY_AABBS);
+    [unroll]
+    for (uint i = 0u; i < Q2_LIGHT_VOLUME_MAX_DIRTY_AABBS; i++)
+    {
+        if (i < dirtyCount && q2LightVolumeDirtyAabbs[i * 2u].w > 1.5)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool q2LightVolumeResolveInvocation(const uint invocation, out ShLightVolumeInvocation outInv)
 {
     outInv = (ShLightVolumeInvocation)0;
@@ -317,8 +331,7 @@ bool q2LightVolumeResolveInvocation(const uint invocation, out ShLightVolumeInvo
     if (invocation < Q2_LIGHT_VOLUME_PROBES_PER_CASCADE)
     {
         const float4 schedHeader = q2LightVolumeLocal[0];
-        const bool forceCascade0 = (globalUniform.finalGatherParams.z > 0u) &&
-                                   (q2LightVolumeDirtyAabbs[0].w > 1.5);
+        const bool forceCascade0 = q2LightVolumeHasScreenStaleDirtyAabb();
         const uint schedCascade = min(uint(max(schedHeader.z, 0.0) + 0.5), Q2_LIGHT_VOLUME_CASCADES - 1u);
         const uint cutAge = uint(max(schedHeader.w, 0.0) + 0.5);
         const uint cascade = forceCascade0 ? 0u : schedCascade;
