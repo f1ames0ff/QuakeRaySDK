@@ -110,4 +110,52 @@ float3 colorApplyTint(float3 color, float3 tint, float amount)
     return color * lerp((float3)1.0, colorLimitPreserveHue(tint, 1.0), saturate(amount));
 }
 
+// Compresses saturated above-limit colors toward white at constant luminance instead
+// of scaling all channels equally down (which turns bright lights flat/muddy).
+float3 colorCompressGamutToWhite(float3 color, float limit)
+{
+    if (any(isnan(color)) || any(isinf(color)))
+    {
+        return (float3)0.0;
+    }
+
+    const float safeLimit = isfinite(limit) ? max(limit, 0.0) : 1.0;
+    if (safeLimit <= 0.0)
+    {
+        return (float3)0.0;
+    }
+
+    const float3 clean = max(color, (float3)0.0);
+    const float peak = colorPeak(clean);
+    if (peak <= safeLimit)
+    {
+        return clean;
+    }
+
+    const float luma = dot(clean, float3(0.2126, 0.7152, 0.0722));
+    if (luma >= safeLimit)
+    {
+        return (float3)safeLimit;
+    }
+
+    const float satScale = saturate((safeLimit - luma) / max(peak - luma, 1e-6));
+    return clamp(lerp((float3)luma, clean, satScale), (float3)0.0, (float3)safeLimit);
+}
+
+float3 colorComposeLensFlareHdr(float3 baseColor, float3 exposedFlare, float flareScale, float displayLimit)
+{
+    const float safeLimit = isfinite(displayLimit) ? max(displayLimit, 1.0) : 1.0;
+    const float safeScale = isfinite(flareScale) ? max(flareScale, 0.0) : 0.0;
+    const float3 base = colorCompressGamutToWhite(baseColor, safeLimit);
+    if (safeScale <= 0.0)
+    {
+        return base;
+    }
+
+    const float3 flareLayer = colorMapOpticalRadiance(exposedFlare * safeScale, 1.15, 0.08) * safeLimit;
+    const float3 normBase = saturate(base / safeLimit);
+    const float3 normLayer = colorLimitPreserveHue(flareLayer / safeLimit, 1.0);
+    return (normBase + normLayer * ((float3)1.0 - normBase)) * safeLimit;
+}
+
 #endif

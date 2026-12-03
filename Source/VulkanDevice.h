@@ -226,6 +226,8 @@ public:
                                           uint64_t *pBufferSize) const;
     QrResult RequestFrameReadback(const QrFrameReadbackInfo *pInfo, uint64_t *pRequestId);
     QrResult GetFrameReadbackStatus(uint64_t requestId, QrBool32 *pDone) const;
+    QrResult SetHdrDisplay(const QrHdrDisplayInfo *pInfo);
+    QrResult GetHdrDisplayStatus(QrHdrDisplayStatus *pStatus) const;
 
     void Print(const char *pMessage) const;
 
@@ -311,6 +313,7 @@ private:
     void                                   *win32Hwnd = nullptr;
     PFN_vkAcquireFullScreenExclusiveModeEXT acquireFullScreenExclusiveMode = nullptr;
     PFN_vkReleaseFullScreenExclusiveModeEXT releaseFullScreenExclusiveMode = nullptr;
+    PFN_vkSetHdrMetadataEXT                 setHdrMetadata = nullptr;
     std::string                             printedPresentModeName;
     bool                                    printedRasterUploadWithoutFrame = false;
     bool                                    printedRasterOverflow = false;

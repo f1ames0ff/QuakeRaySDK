@@ -74,6 +74,41 @@ struct RhiPresentParams_BT
 [[vk::binding(128, 0)]] SamplerState albedoTexture_Sampler;
 [[vk::binding(384, 0), vk::image_format("r32ui")]] RWTexture2D<uint4> directTexture;
 
+float3 linearToPq( const float3 nits )
+{
+    const float3 L = clamp( nits, (float3)0.0, (float3)10000.0 ) / 10000.0;
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    const float3 Lm = pow( L, m1 );
+    return pow( ( c1 + c2 * Lm ) / ( 1.0 + c3 * Lm ), m2 );
+}
+
+float3 encodeDisplayOutput( const float3 linearDisplay, const float modeFlag, const float paperWhite )
+{
+    const float safeWhite = ( isfinite( paperWhite ) && paperWhite > 0.0 ) ? paperWhite : 200.0;
+    const float3 clean = any( isnan( linearDisplay ) ) || any( isinf( linearDisplay ) )
+        ? (float3)0.0
+        : max( linearDisplay, (float3)0.0 );
+    const float absMode = abs( modeFlag );
+    if( absMode > 2.5 )
+    {
+        return clean * ( safeWhite / 80.0 );
+    }
+    if( absMode > 1.5 )
+    {
+        const float3x3 rec2020FromSrgb = float3x3(
+            0.6274039, 0.3292830, 0.0433131,
+            0.0690973, 0.9195404, 0.0113623,
+            0.0163914, 0.0880133, 0.8955953 );
+        const float3 nits2020 = mul( rec2020FromSrgb, clean * safeWhite );
+        return linearToPq( max( nits2020, (float3)0.0 ) );
+    }
+    return clean;
+}
+
 float4 main( [[vk::location(0)]] float2 vUV : TEXCOORD0 ) : SV_Target0
 {
     // The sample coordinate: params.exposure.y mirrors it vertically. The traced modes' ALBEDO is
@@ -114,10 +149,14 @@ float4 main( [[vk::location(0)]] float2 vUV : TEXCOORD0 ) : SV_Target0
     const float3 exposed = illuminated * params.exposure.x;
     const float3 curved = exposed / (1.0 + exposed);
 
-    // params.exposure.w is the display-referred switch: after CmPrepareFinal the sample is already
-    // the display-referred linear image, so it must reach the attachment raw; the diagnostic path
-    // keeps the compose above.
-    const float3 display = params.exposure.w != 0.0 ? albedo : curved;
+    // params.exposure.w is the display-referred and HDR output selector:
+    //   |w| in (0.5, 1.5]: SDR display-referred pass-through
+    //   |w| in (1.5, 2.5]: HDR10 ST.2084 PQ (Rec.2020), paperWhite = exposure.x
+    //   |w| > 2.5:         scRGB FP16 linear (sRGB * paperWhite / 80), paperWhite = exposure.x
+    //   w <= 0:            diagnostic compose (`curved`) before HDR/SDR output.
+    const bool isDisplayReferred = params.exposure.w >= 0.5;
+    const float3 linearDisplay = isDisplayReferred ? albedo : curved;
+    const float3 display = encodeDisplayOutput( linearDisplay, params.exposure.w, params.exposure.x );
 
     return float4( display, 1.0 );
 }

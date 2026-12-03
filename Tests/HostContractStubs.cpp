@@ -264,4 +264,19 @@ QrResult qrSetVectorFieldVolumes(QrInstance, uint32_t, const QrVectorFieldVolume
     return QR_SUCCESS;
 }
 
+QrResult qrSetHdrDisplay(QrInstance, const QrHdrDisplayInfo *pInfo)
+{
+    return pInfo == nullptr ? QR_WRONG_ARGUMENT : QR_SUCCESS;
+}
+
+QrResult qrGetHdrDisplayStatus(QrInstance, QrHdrDisplayStatus *pStatus)
+{
+    if (pStatus == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    *pStatus = {};
+    return QR_SUCCESS;
+}
+
 } // extern "C"

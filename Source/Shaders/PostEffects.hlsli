@@ -27,9 +27,14 @@
 
 float postEffectsExtractExposure()
 {
-    const float rawLum = tonemapping[0].avgLuminance;
-    const float safeLum = (isnan(rawLum) || isinf(rawLum)) ? 0.18 : clamp(rawLum, 0.08, 0.30);
-    return 0.18 / safeLum;
+    const float rawLum = (isfinite(tonemapping[0].adaptedLuminance) && tonemapping[0].adaptedLuminance > 0.0)
+        ? tonemapping[0].adaptedLuminance
+        : tonemapping[0].avgLuminance;
+    const float safeLum = (isnan(rawLum) || isinf(rawLum)) ? 0.18 : clamp(rawLum, 0.15, 0.30);
+    const float safeBias = isfinite(tonemapping[0].tmExposureBias)
+        ? clamp(tonemapping[0].tmExposureBias, -16.0, 16.0)
+        : 0.0;
+    return (0.18 / safeLum) * exp2(safeBias);
 }
 
 float3 postEffectsSanitize(float3 color)
@@ -57,9 +62,8 @@ float3 postEffectsExtract(float3 color, float threshold, float knee)
     return color * weight;
 }
 
-float3 bloomPrefilterExtract(float3 color, float threshold, float knee)
+float3 bloomPrefilterExtractExposed(float3 color, float threshold, float knee, float exposure)
 {
-    const float exposure = postEffectsExtractExposure();
     const float3 c = postEffectsSanitize(color) * exposure;
     const float lum = knee > 0.0
         ? lerp(getLuminance(c), colorPeak(c), 0.25)
@@ -68,7 +72,13 @@ float3 bloomPrefilterExtract(float3 color, float threshold, float knee)
     float3 extracted = c * weight;
     const float excess = max(lum - 64.0, 0.0);
     extracted /= (1.0 + excess / 256.0);
-    return postEffectsSanitize(extracted / exposure);
+    return postEffectsSanitize(extracted);
+}
+
+float3 bloomPrefilterExtract(float3 color, float threshold, float knee)
+{
+    const float exposure = max(postEffectsExtractExposure(), POST_EFFECTS_EPSILON);
+    return postEffectsSanitize(bloomPrefilterExtractExposed(color, threshold, knee, exposure) / exposure);
 }
 
 float3 postEffectsExtractWithExposure(float3 color, float threshold, float knee)
@@ -142,7 +152,7 @@ PostEffectsDownsampleQuads postEffectsSampleDownsampleQuads(Texture2D<float4> so
 
 float postEffectsKarisWeight(float3 quadAvg)
 {
-    return 1.0 / (1.0 + max(getLuminance(quadAvg), 0.0));
+    return 1.0 / (1.0 + max(getLuminance(quadAvg), 0.0) * 0.08);
 }
 
 float3 postEffectsCombineKarisQuads(PostEffectsDownsampleQuads quads)
