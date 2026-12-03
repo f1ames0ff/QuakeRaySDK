@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 #include "Generated/ShaderCommonC.h"
@@ -46,6 +47,11 @@ namespace
         const uint32_t decalBit =
             ( info.flags & QR_GEOMETRY_UPLOAD_RECEIVE_DECALS_BIT ) != 0u ? uint32_t( PORTAL_FLAG_RECEIVE_DECALS ) : 0u;
         return rawPortal | decalBit;
+    }
+
+    float SanitizeDefaultEmission( float emission )
+    {
+        return std::isfinite( emission ) ? std::clamp( emission, 0.0f, 1000.0f ) : 0.0f;
     }
 
     void ApplySubsurfaceInstanceParams( const QrGeometryUploadInfo &info,
@@ -453,7 +459,7 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
     geomInfo.indexCount         = useIndices ? info.indexCount : UINT32_MAX;
     geomInfo.defaultRoughness   = std::clamp( info.defaultRoughness, 0.0f, 1.0f );
     geomInfo.defaultMetallicity = std::clamp( info.defaultMetallicity, 0.0f, 1.0f );
-    geomInfo.defaultEmission    = std::clamp( info.defaultEmission, 0.0f, 1.0f );
+    geomInfo.defaultEmission    = SanitizeDefaultEmission( info.defaultEmission );
 
     Matrix::ToMat4Transposed( geomInfo.model, info.transform );
 

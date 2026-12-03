@@ -2324,6 +2324,38 @@ QRAPI const char* QRCONV qrGetGpuPassName(
 
 QRAPI const char* QRCONV qrGetResultDescription(QrResult result);
 
+typedef enum QrHdrDisplayMode QR_ENUM_UINT32
+{
+    QR_HDR_DISPLAY_MODE_OFF      = 0,
+    QR_HDR_DISPLAY_MODE_HDR10_PQ = 1,
+    QR_HDR_DISPLAY_MODE_SCRGB    = 2,
+    QR_HDR_DISPLAY_MODE_AUTO     = 3,
+} QrHdrDisplayMode;
+
+typedef struct QrHdrDisplayInfo
+{
+    QrHdrDisplayMode mode;
+    float            peakBrightnessNits;
+    float            paperWhiteNits;
+} QrHdrDisplayInfo;
+
+typedef struct QrHdrDisplayStatus
+{
+    QrBool32         hdrSupported;
+    QrBool32         hdrActive;
+    QrHdrDisplayMode activeMode;
+    float            peakBrightnessNits;
+    float            paperWhiteNits;
+} QrHdrDisplayStatus;
+
+QRAPI QrResult QRCONV qrSetHdrDisplay(
+    QrInstance                          qrInstance,
+    const QrHdrDisplayInfo             *pInfo);
+
+QRAPI QrResult QRCONV qrGetHdrDisplayStatus(
+    QrInstance                          qrInstance,
+    QrHdrDisplayStatus                 *pStatus);
+
 #ifdef __cplusplus
 }
 #endif
