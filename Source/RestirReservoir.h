@@ -224,4 +224,21 @@ inline void RestirClampSamples(RestirReservoir &reservoir, uint32_t maxSamples)
     reservoir.sampleCount = maxSamples;
 }
 
+// Bounds a remapped history reservoir's partition integral when a bright dynamic light despawned
+// between frame t-1 and frame t (mirroring RestirSampling.hlsli::q2RestirMergeHistory).
+inline void RestirClampHistoryPartitionDrop(RestirReservoir &history,
+                                            const RestirReservoir &canonical,
+                                            float targetAtCur)
+{
+    if (!RestirIsUsable(history) || canonical.sampleCount == 0u || !(targetAtCur > 0.0f))
+    {
+        return;
+    }
+
+    const float curMeanW = canonical.weightSum / float(canonical.sampleCount);
+    const bool sameLight = RestirIsUsable(canonical) && (canonical.lightIndex == history.lightIndex);
+    const float maxMeanW = std::max(curMeanW, targetAtCur) * (sameLight ? 2.5f : 6.0f);
+    history.weightSum = std::min(history.weightSum, maxMeanW * float(history.sampleCount));
+}
+
 }

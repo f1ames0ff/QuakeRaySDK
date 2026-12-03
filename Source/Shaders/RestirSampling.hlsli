@@ -228,6 +228,11 @@ Q2RestirShadeParams q2MakeRestirPrevShadeParams(const Surface prevSurf, const in
 
 float q2RestirMaxWeight(const int gridCell, const uint totalLightCount)
 {
+    if (totalLightCount <= 1u)
+    {
+        return 1.0;
+    }
+
     if (gridCell >= 0)
     {
         const uint fastCount = q2GetLightGridCount(gridCell);
@@ -237,6 +242,10 @@ float q2RestirMaxWeight(const int gridCell, const uint totalLightCount)
         if (q2TryReadLightGridTail(uint(gridCell), tailIdx, tailBeta, tailInvProb))
         {
             return 1024.0;
+        }
+        if (fastCount == 1u)
+        {
+            return 1.0;
         }
         return clamp(max(float(fastCount) * 2.0, 256.0), 256.0, 1024.0);
     }
@@ -280,6 +289,13 @@ void q2RestirMergeHistory(inout ShRestirReservoir reservoir, const uint historyB
                                      curParams.normal, curParams.toViewerDir,
                                      curParams.phongExp, curParams.phongScale,
                                      curParams.phongWeight);
+        if (reservoir.sampleCount > 0u && targetAtCur > 0.0)
+        {
+            const float curMeanW = reservoir.weightSum / float(reservoir.sampleCount);
+            const bool sameLight = q2RestirIsUsable(reservoir) && (reservoir.lightIndex == remapped);
+            const float maxMeanW = max(curMeanW, targetAtCur) * (sameLight ? 2.5 : 6.0);
+            history.weightSum = min(history.weightSum, maxMeanW * float(history.sampleCount));
+        }
     }
 
     const uint effMaxSamples = q2RestirIsValidZero(history)
@@ -315,6 +331,7 @@ uint q2ReplayGradientRestir(const int2 pix, const int gridCell, const Surface su
     if (resolution.x == 0u || resolution.y == 0u ||
         globalUniform.frameId == 0u || globalUniform.restirParams.z != 0u ||
         globalUniform.lightCount == 0u || globalUniform.fltEnable.x < 0.5 ||
+        globalUniform.fltEnable.y >= 0.5 ||
         !q2InGradBounds(pix, int(resolution.x), int(resolution.y)))
     {
         return Q2_RESTIR_REPLAY_FALLBACK;

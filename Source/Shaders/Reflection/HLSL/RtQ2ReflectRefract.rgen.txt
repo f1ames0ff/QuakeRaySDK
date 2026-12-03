@@ -375,7 +375,7 @@ accelerationstructure
 === descriptor set 0 binding 0: storage class
 UniformConstant
 === descriptor set 1 binding 0
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 1 binding 0: storage class
 UniformConstant
 === descriptor set 1 binding 12
@@ -445,13 +445,13 @@ UniformConstant
 === descriptor set 1 binding 5
 image:2D:0:0:0:2:R32ui
 === descriptor set 1 binding 59
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:R32ui
 === descriptor set 1 binding 59: storage class
 UniformConstant
 === descriptor set 1 binding 5: storage class
 UniformConstant
 === descriptor set 1 binding 61
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:R32ui
 === descriptor set 1 binding 61: storage class
 UniformConstant
 === descriptor set 1 binding 7

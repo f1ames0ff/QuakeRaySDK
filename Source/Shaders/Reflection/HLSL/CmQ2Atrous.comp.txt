@@ -147,6 +147,8 @@ declared
 declared
 === constant_id 0
 uint32 = 0
+=== constant_id 1
+uint32 = 3
 === descriptor set 0 binding 105
 image:2D:0:0:0:2:R32ui
 === descriptor set 0 binding 105: storage class

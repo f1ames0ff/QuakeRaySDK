@@ -2051,7 +2051,7 @@ public:
         surfTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
         hdrSrcTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
         fieldTex = CreateTexture2D(device, FW, FH, nvrhi::Format::RGBA16_FLOAT, true);
-        outHdrTex = CreateTexture2D(device, W, H, nvrhi::Format::R11G11B10_FLOAT, true);
+        outHdrTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, true);
         reactiveTex = CreateTexture2D(device, W, H, nvrhi::Format::R8_UNORM, true);
         auto sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(true)
             .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));

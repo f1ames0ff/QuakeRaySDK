@@ -99,7 +99,7 @@ float4 sampleGlassLayer(int2 pix, bool reflection)
     }
     if (reflection)
     {
-        color += framebufScreenEmisRT_Sampled.Load(int3(pix, 0)).rgb *
+        color += texelFetchScreenEmisRT(pix) *
             globalUniform.emissionMaxScreenColor * saturate(globalUniform.emissionBlendStrength);
         color += framebufGodRaysFiltered_Sampled.Load(int3(pix, 0)).rgb;
     }

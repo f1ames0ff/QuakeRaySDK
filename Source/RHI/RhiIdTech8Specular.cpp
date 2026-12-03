@@ -330,6 +330,7 @@ void RhiIdTech8GiPass::DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList,
         return;
     }
 
+    subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_HIZ);
     for (uint32_t mip = 0; mip < hiZMipCount; mip++)
     {
         const uint32_t mipW = std::max(target.width >> mip, 1u);
@@ -342,6 +343,7 @@ void RhiIdTech8GiPass::DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList,
         pCommandList->setPushConstants(&mip, sizeof(mip));
         pCommandList->dispatch((mipW + 7u) / 8u, (mipH + 7u) / 8u, 1u);
     }
+    subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_HIZ);
 
     nvrhi::BindingSetHandle lightSet = directPass->GetLightSet(frameIndex);
     nvrhi::BindingSetHandle blueNoiseSet = indirectPass->GetBlueNoiseSet();
@@ -352,6 +354,7 @@ void RhiIdTech8GiPass::DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList,
         return;
     }
 
+    subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_TRACE);
     {
         const uint32_t specFlags = (hiZMipCount & 0xFFu) | (params.screenPrevValid ? 0x100u : 0u);
         const uint32_t fgW = (target.width + params.fgStep - 1u) / params.fgStep;
@@ -374,7 +377,9 @@ void RhiIdTech8GiPass::DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList,
         pCommandList->setPushConstants(&specFlags, sizeof(specFlags));
         pCommandList->dispatch((fgW + 7u) / 8u, (fgH + 7u) / 8u, 1u);
     }
+    subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_TRACE);
 
+    subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_UPSCALE);
     {
         const uint32_t resetFlag = params.resetHistory ? 1u : 0u;
         nvrhi::ComputeState state;
@@ -385,6 +390,7 @@ void RhiIdTech8GiPass::DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList,
         pCommandList->setPushConstants(&resetFlag, sizeof(resetFlag));
         pCommandList->dispatch((target.width + 7u) / 8u, (target.height + 7u) / 8u, 1u);
     }
+    subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_UPSCALE);
 }
 
 } // namespace qray

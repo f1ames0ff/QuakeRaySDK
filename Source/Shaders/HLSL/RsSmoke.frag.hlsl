@@ -101,19 +101,20 @@ RsSmokeFragOutput main( [[vk::location(0)]] float4 inColor    : TEXCOORD0,
     alpha *= smokeDepthFade(inWorldPos, fragCoord);
     alpha  = saturate(alpha);
 
-    const int2 cbPix = getCheckerboardPix(int2(fragCoord.xy));
-    const int2 lfPix = int2(clamp(cbPix / Q2_GRAD_DWN, (int2)0, int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - (int2)1));
+    float3 ambient = (float3)0.0;
+    if (globalUniform.finalGatherParams.x == 0u)
+    {
+        const int2 cbPix = getCheckerboardPix(int2(fragCoord.xy));
+        const int2 lfPix = int2(clamp(cbPix / Q2_GRAD_DWN, (int2)0, int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - (int2)1));
 
-    Q2SH lf;
-    // The framebuffers are declared as a sampled image and a sampler in this port too, so the
-    // fetches read the image with Load; the samplers the golden's combined texelFetch needed
-    // stay unused here, as in every other port of the base.
-    lf.shY = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0));
-    lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy;
-    lf.shY /= Q2_STORAGE_SCALE_LF;
-    lf.CoCg /= Q2_STORAGE_SCALE_LF;
+        Q2SH lf;
+        lf.shY = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0));
+        lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy;
+        lf.shY /= Q2_STORAGE_SCALE_LF;
+        lf.CoCg /= Q2_STORAGE_SCALE_LF;
 
-    float3 ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+        ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+    }
     ambient = q2BlendTransparencyFroxelAmbient(inWorldPos, ambient, SMOKE_AMBIENT_GAIN);
 
     RsSmokeFragOutput o;

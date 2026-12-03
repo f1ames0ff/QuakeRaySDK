@@ -20,15 +20,54 @@
 
 #define DESC_SET_GLOBAL_UNIFORM 2
 #define DESC_SET_LIGHT_SOURCES 6
+#define DESC_SET_CUBEMAPS 7
+#define DESC_SET_RENDER_CUBEMAP 8
 #include "ShaderCommonHLSL.hlsli"
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Random.hlsli"
 #include "LightVolumeGpu.hlsli"
 #include "RadianceCache.hlsli"
 
+[[vk::binding(BINDING_CUBEMAPS, DESC_SET_CUBEMAPS)]] TextureCube globalCubemaps[];
+[[vk::binding(BINDING_CUBEMAPS_SAMPLER, DESC_SET_CUBEMAPS)]] SamplerState globalCubemaps_Sampler[];
+[[vk::binding(BINDING_RENDER_CUBEMAP, DESC_SET_RENDER_CUBEMAP)]] TextureCube renderCubemap;
+[[vk::binding(BINDING_RENDER_CUBEMAP_SAMPLER, DESC_SET_RENDER_CUBEMAP)]] SamplerState renderCubemap_Sampler;
+[[vk::binding(BINDING_RENDER_CUBEMAP_ENV, DESC_SET_RENDER_CUBEMAP)]] TextureCube renderCubemapEnv;
+[[vk::binding(BINDING_RENDER_CUBEMAP_ENV_SAMPLER, DESC_SET_RENDER_CUBEMAP)]] SamplerState renderCubemapEnv_Sampler;
+
 #define Q2_LIGHT_VOLUME_MIN_RAYS 16u
 #define Q2_RNG_VOLUME_BASE 800u
 #define Q2_RNG_VOLUME_STRIDE 12u
+#define Q2_LV_SKY_DIFFUSE_BOUNCE_LOD 6.0
+
+float3 evalVolumeIntegrateSkyRadiance(float3 direction)
+{
+    const float lod = min(Q2_LV_SKY_DIFFUSE_BOUNCE_LOD, max(globalUniform.skyAmbientLod, 0.0));
+    const uint skyType = globalUniform.skyType;
+    float3 col = globalUniform.skyColorDefault.xyz;
+
+    if (skyType == SKY_TYPE_RASTERIZED_GEOMETRY)
+    {
+        col = renderCubemap.SampleLevel(renderCubemap_Sampler, direction, lod).rgb * globalUniform.skyColorMultiplier;
+    }
+    else if (skyType == SKY_TYPE_PROCEDURAL)
+    {
+        col = renderCubemapEnv.SampleLevel(renderCubemapEnv_Sampler, direction, lod).rgb;
+    }
+    else if (skyType == SKY_TYPE_CUBEMAP)
+    {
+        direction = mul((float3x3)globalUniform.skyCubemapRotationTransform, direction);
+        col = globalCubemaps[NonUniformResourceIndex(globalUniform.skyCubemapIndex)]
+                  .SampleLevel(globalCubemaps_Sampler[NonUniformResourceIndex(globalUniform.skyCubemapIndex)], direction, lod)
+                  .rgb * globalUniform.skyColorMultiplier;
+    }
+    else
+    {
+        col *= globalUniform.skyColorMultiplier;
+    }
+
+    return max(col * max(globalUniform.skyLightMultiplier, 0.0), (float3)0.0);
+}
 
 groupshared float4 s_rayDirDist[Q2_LIGHT_VOLUME_MAX_RAYS];
 groupshared float3 s_rayRad[Q2_LIGHT_VOLUME_MAX_RAYS];
@@ -98,6 +137,10 @@ void main(
             if ((flags & Q2_LIGHT_VOLUME_HIT_FLAG_SHADED) != 0u)
             {
                 rad = decodeE5B9G9R9(hitRecord.word0);
+            }
+            else if ((flags & Q2_LIGHT_VOLUME_HIT_FLAG_SKY) != 0u)
+            {
+                rad = evalVolumeIntegrateSkyRadiance(dir);
             }
             else if ((flags & Q2_LIGHT_VOLUME_HIT_FLAG_READ_WRC_SLOT) != 0u &&
                      hitRecord.word0 < Q2_RADIANCE_CACHE_SIZE)

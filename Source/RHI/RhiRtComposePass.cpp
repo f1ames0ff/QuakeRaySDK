@@ -649,10 +649,15 @@ constexpr uint32_t FindComposeImage(FramebufferImageIndex image)
 // The extent the engine gives one union image at the passed resolution
 // (`Framebuffers::GetFramebufSize`, Framebuffers.cpp:628-692); every wrap has to match it, because
 // the shaders access the images at these sizes.
-VkExtent2D GetComposeImageExtent(const ComposeImage &entry,
+VkExtent2D GetComposeImageExtent(const Framebuffers &framebuffers,
+                                 const ComposeImage &entry,
                                  uint32_t width, uint32_t height,
                                  uint32_t upscaledWidth, uint32_t upscaledHeight)
 {
+    if (framebuffers.IsLazyStubImage(entry.image))
+    {
+        return { 1u, 1u };
+    }
     switch (entry.size)
     {
         case ComposeImageSize::Half:
@@ -1611,6 +1616,7 @@ RhiRtComposePass::~RhiRtComposePass()
     {
         pipeline = nullptr;
     }
+    atrousStreamlinedFinalPipeline = nullptr;
 
     taauPipeline = nullptr;
     prepareHdrPipeline = nullptr;
@@ -1655,6 +1661,7 @@ RhiRtComposePass::~RhiRtComposePass()
     {
         shader = nullptr;
     }
+    atrousStreamlinedFinalShader = nullptr;
 
     taauShader = nullptr;
     prepareHdrShader = nullptr;
@@ -1899,19 +1906,9 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     // rewrites the same VkSpecializationInfo per pipeline, Q2Denoiser.cpp:214-239); the derived
     // handles keep a reference to the base, which owns the module (vulkan-shader.cpp:63-79), so the
     // module keeps all five alive.
-    for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
+    if (!CreateAtrousSpecializations())
     {
-        const nvrhi::ShaderSpecialization specialization =
-            nvrhi::ShaderSpecialization::UInt32(0, i);
-
-        atrousIterationShaders[i] =
-            device->createShaderSpecialization(atrousShader.Get(), &specialization, 1);
-
-        if (atrousIterationShaders[i] == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to specialize the compose pass HF atrous shader");
-            return false;
-        }
+        return false;
     }
 
     nvrhi::IBindingLayout *const activeGiComposeLayout = GetActiveGiComposeLayout();
@@ -1937,6 +1934,9 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
                                                    { atrousFramebufferLayout, uniformLayout,
                                                      activeGiComposeLayout });
     }
+    atrousStreamlinedFinalPipeline = CreateComposePipeline(device, atrousStreamlinedFinalShader,
+                                                           { atrousFramebufferLayout, uniformLayout,
+                                                             activeGiComposeLayout });
 
     interleavePipeline = CreateComposePipeline(device, interleaveShader,
                                                { interleaveFramebufferLayout, uniformLayout });
@@ -1977,6 +1977,11 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
             LogMessage(print, "Warning: RHI: failed to create a compose pass HF atrous pipeline");
             return false;
         }
+    }
+    if (atrousStreamlinedFinalPipeline == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the streamlined HF atrous compose pipeline");
+        return false;
     }
 
     if (!WrapTonemappingBuffers(pTonemapping))
@@ -2360,7 +2365,7 @@ RhiRtComposePass::Target *RhiRtComposePass::PrepareFrame(nvrhi::ICommandList *pC
         }
 
         const VkExtent2D expectedExtent =
-            GetComposeImageExtent(COMPOSE_IMAGES[i], width, height, upscaledWidth, upscaledHeight);
+            GetComposeImageExtent(*pFramebuffers, COMPOSE_IMAGES[i], width, height, upscaledWidth, upscaledHeight);
 
         if (imageExtents[i].width != expectedExtent.width || imageExtents[i].height != expectedExtent.height)
         {
@@ -2843,22 +2848,50 @@ void RhiRtComposePass::Render(nvrhi::ICommandList *pCommandList,
     Render(inputs);
 }
 
-void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
-                                           Target &target,
-                                           const ComposeDispatchDims &dims,
-                                           nvrhi::IBindingSet *pGiComposeSet)
+bool RhiRtComposePass::CreateAtrousSpecializations()
 {
-    // The ASVGF chain of the legacy `Denoise` (Q2Denoiser.cpp:438-597), between the adapter and
-    // the interleave. Its first consumer of the temporal result is the LF a-trous, and the HF
-    // a-trous composite writes Q2_COLOR, which the interleave then resolves.
+    for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
+    {
+        const nvrhi::ShaderSpecialization spec[2] = {
+            nvrhi::ShaderSpecialization::UInt32(0, i),
+            nvrhi::ShaderSpecialization::UInt32(1, COMPUTE_SVGF_ATROUS_ITERATION_COUNT - 1u),
+        };
+        atrousIterationShaders[i] =
+            device->createShaderSpecialization(atrousShader.Get(), spec, 2);
+        if (atrousIterationShaders[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to specialize the compose pass HF atrous shader");
+            return false;
+        }
+    }
+
+    const nvrhi::ShaderSpecialization streamlinedSpec[2] = {
+        nvrhi::ShaderSpecialization::UInt32(0, 1u),
+        nvrhi::ShaderSpecialization::UInt32(1, 1u),
+    };
+    atrousStreamlinedFinalShader =
+        device->createShaderSpecialization(atrousShader.Get(), streamlinedSpec, 2);
+    if (atrousStreamlinedFinalShader == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to specialize the streamlined HF atrous compose shader");
+        return false;
+    }
+    return true;
+}
+
+void RhiRtComposePass::RecordGradientDenoisePasses(nvrhi::ICommandList *pCommandList,
+                                                   Target &target,
+                                                   const ComposeDispatchDims &dims)
+{
+    if (varianceAntilagActive)
+    {
+        return;
+    }
+
     RecordDispatch(pCommandList, gradientImgPipeline,
                    { target.gradientImgSet, target.uniformSet },
                    dims.gradientGroupsX, dims.gradientGroupsY, 1);
 
-    // Seven gradient a-trous iterations at 1/3 resolution, the iteration in the 4-byte push
-    // constant. The writes of each dispatch are required in UnorderedAccess, which is the
-    // same-state UAV barrier of the next iteration's read (see the class comment); the last
-    // iteration's write is ordered by the temporal set's own transition.
     const uint32_t gradIters = finalGatherActive ? 3u : GRADIENT_ATROUS_ITERATION_COUNT;
     for (uint32_t i = 0; i < gradIters; i++)
     {
@@ -2869,19 +2902,61 @@ void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
         if (i + 1 < gradIters)
         {
             const FramebufferImageIndex *const writes = GRADIENT_ATROUS_WRITES[i % 2];
-
             for (uint32_t j = 0; j < GRADIENT_ATROUS_WRITE_COUNT; j++)
             {
                 RequireImageUnorderedAccess(pCommandList, target, writes[j]);
             }
         }
     }
+}
 
-    // The temporal accumulation over the frame's render size, `[numthreads(24, 12, 1)]`.
+void RhiRtComposePass::RecordAtrousHfPasses(nvrhi::ICommandList *pCommandList,
+                                            Target &target,
+                                            const ComposeDispatchDims &dims,
+                                            nvrhi::IBindingSet *pGiComposeSet)
+{
+    if (finalGatherActive && varianceAntilagActive && atrousStreamlinedFinalPipeline != nullptr)
+    {
+        RecordDispatch(pCommandList, atrousPipelines[0],
+                       { target.atrousSet, target.uniformSet, pGiComposeSet },
+                       dims.groupsX, dims.groupsY, 1);
+        for (uint32_t j = 0; j < ATROUS_WRITE_COUNT; j++)
+        {
+            RequireImageUnorderedAccess(pCommandList, target, ATROUS_WRITES[0][j]);
+        }
+        RecordDispatch(pCommandList, atrousStreamlinedFinalPipeline,
+                       { target.atrousSet, target.uniformSet, pGiComposeSet },
+                       dims.groupsX, dims.groupsY, 1);
+        return;
+    }
+
+    for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
+    {
+        RecordDispatch(pCommandList, atrousPipelines[i],
+                       { target.atrousSet, target.uniformSet, pGiComposeSet },
+                       dims.groupsX, dims.groupsY, 1);
+
+        if (i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT - 1)
+        {
+            const FramebufferImageIndex *const writes = ATROUS_WRITES[i];
+            for (uint32_t j = 0; j < ATROUS_WRITE_COUNT; j++)
+            {
+                RequireImageUnorderedAccess(pCommandList, target, writes[j]);
+            }
+        }
+    }
+}
+
+void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
+                                           Target &target,
+                                           const ComposeDispatchDims &dims,
+                                           nvrhi::IBindingSet *pGiComposeSet)
+{
+    RecordGradientDenoisePasses(pCommandList, target, dims);
+
     RecordDispatch(pCommandList, temporalPipeline, { target.temporalSet, target.uniformSet },
                    dims.temporalGroupsX, dims.temporalGroupsY, 1);
 
-    // Four LF a-trous iterations at 1/3 resolution (bypassed when Wave 2 Final Gather supplies GI).
     if (!finalGatherActive)
     {
         for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
@@ -2893,7 +2968,6 @@ void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
             if (i + 1 < COMPUTE_SVGF_ATROUS_ITERATION_COUNT)
             {
                 const FramebufferImageIndex *const writes = ATROUS_LF_WRITES[i % 2];
-
                 for (uint32_t j = 0; j < ATROUS_LF_WRITE_COUNT; j++)
                 {
                     RequireImageUnorderedAccess(pCommandList, target, writes[j]);
@@ -2902,24 +2976,7 @@ void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
         }
     }
 
-    // Four HF/SPEC a-trous iterations over the render size, the iteration baked into each
-    // pipeline's specialization; the fourth composites Q2_COLOR.
-    for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
-    {
-        RecordDispatch(pCommandList, atrousPipelines[i],
-                       { target.atrousSet, target.uniformSet, pGiComposeSet },
-                       dims.groupsX, dims.groupsY, 1);
-
-        if (i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT - 1)
-        {
-            const FramebufferImageIndex *const writes = ATROUS_WRITES[i];
-
-            for (uint32_t j = 0; j < ATROUS_WRITE_COUNT; j++)
-            {
-                RequireImageUnorderedAccess(pCommandList, target, writes[j]);
-            }
-        }
-    }
+    RecordAtrousHfPasses(pCommandList, target, dims, pGiComposeSet);
 }
 
 void RhiRtComposePass::RenderGradientReproject(nvrhi::ICommandList *pCommandList,

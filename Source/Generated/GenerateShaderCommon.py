@@ -913,7 +913,7 @@ FRAMEBUF_FLAGS_ENUM = {
 }
 
 FRAMEBUFFERS = {
-    "Albedo"                            : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_STORE_PREV),
+    "Albedo"                            : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_STORE_PREV),
     "IsSky"                             : (UINT8,     CHANNELS_R,    0),
     "Normal"                            : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
     "NormalGeometry"                    : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
@@ -965,22 +965,22 @@ FRAMEBUFFERS = {
 
     "AtrousFilteredVariance"            : (FLOAT16,   CHANNELS_R,    0),
 
-    "AcidFogRT"                         : (PACKED_11, CHANNELS_RGB,  0),
-    "AcidFog"                           : (PACKED_11, CHANNELS_RGB,  0),
+    "AcidFogRT"                         : (PACKED_E5, CHANNELS_RGB,  0),
+    "AcidFog"                           : (PACKED_E5, CHANNELS_RGB,  0),
 
-    "ScreenEmisRT"                      : (PACKED_11, CHANNELS_RGB,  0),
-    "ScreenEmission"                    : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT),
+    "ScreenEmisRT"                      : (PACKED_E5, CHANNELS_RGB,  0),
+    "ScreenEmission"                    : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT),
     "GodRays"                           : (PACKED_E5, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_2),
     "GodRaysFiltered"                   : (FLOAT16,   CHANNELS_RGBA, 0),
     "BloomInput"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_USAGE_TRANSFER),
-    "Bloom_Mip1"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_2  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
-    "Bloom_Mip2"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_4  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
-    "Bloom_Mip3"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_8  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
-    "Bloom_Mip4"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_16 | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
-    "Bloom_Mip5"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_32 | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
-    "Bloom_Result"                      : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "Bloom_Mip1"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_2  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "Bloom_Mip2"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_4  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "Bloom_Mip3"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_8  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "Bloom_Mip4"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_16 | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "Bloom_Mip5"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_32 | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "Bloom_Result"                      : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
 
-    "WipeEffectSource"                  : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
+    "WipeEffectSource"                  : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
 }
 
 if GRADIENT_ESTIMATION_ENABLED:

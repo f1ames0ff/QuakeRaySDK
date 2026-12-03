@@ -245,6 +245,7 @@ public:
     void SetBloomPass(RhiBloomPass *pBloom);
     void SetIdTech8GiPass(RhiIdTech8GiPass *pIdTech8Gi);
     void SetFinalGatherActive(bool active) { finalGatherActive = active; }
+    void SetVarianceAntilagActive(bool active) { varianceAntilagActive = active; }
     void SetDistortionPass(RhiDistortionPass *pDistortion);
     void SetLensFlarePass(RhiLensFlarePass *pLensFlare);
 
@@ -560,6 +561,14 @@ private:
                              Target &target,
                              const ComposeDispatchDims &dims,
                              nvrhi::IBindingSet *pGiComposeSet);
+    void RecordGradientDenoisePasses(nvrhi::ICommandList *pCommandList,
+                                     Target &target,
+                                     const ComposeDispatchDims &dims);
+    void RecordAtrousHfPasses(nvrhi::ICommandList *pCommandList,
+                              Target &target,
+                              const ComposeDispatchDims &dims,
+                              nvrhi::IBindingSet *pGiComposeSet);
+    bool CreateAtrousSpecializations();
     bool CreateFallbackGiComposeLayout();
     bool CreateFallbackGiComposeSet();
     bool WrapTonemappingBuffers(const Tonemapping *pTonemapping);
@@ -600,6 +609,7 @@ private:
     RhiBloomPass *bloomPass = nullptr;
     RhiIdTech8GiPass *idTech8GiPass = nullptr;
     bool finalGatherActive = false;
+    bool varianceAntilagActive = false;
     RhiDistortionPass *distortionPass = nullptr;
     RhiLensFlarePass *lensFlarePass = nullptr;
 
@@ -613,6 +623,7 @@ private:
     nvrhi::ShaderHandle atrousLfShader;
     nvrhi::ShaderHandle atrousShader;
     nvrhi::ShaderHandle atrousIterationShaders[4];
+    nvrhi::ShaderHandle atrousStreamlinedFinalShader;
     nvrhi::ShaderHandle interleaveShader;
     nvrhi::ShaderHandle histogramShader;
     nvrhi::ShaderHandle averageShader;
@@ -662,6 +673,7 @@ private:
     nvrhi::ComputePipelineHandle temporalPipeline;
     nvrhi::ComputePipelineHandle atrousLfPipeline;
     nvrhi::ComputePipelineHandle atrousPipelines[4];
+    nvrhi::ComputePipelineHandle atrousStreamlinedFinalPipeline;
     nvrhi::ComputePipelineHandle interleavePipeline;
     nvrhi::ComputePipelineHandle histogramPipeline;
     nvrhi::ComputePipelineHandle averagePipeline;

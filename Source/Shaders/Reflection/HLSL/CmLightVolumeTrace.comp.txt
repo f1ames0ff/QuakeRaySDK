@@ -309,30 +309,6 @@ StorageBuffer
 struct nonwritable
 === descriptor set 6 binding 29: storage class
 StorageBuffer
-=== descriptor set 7 binding 0
-image:Cube:0:0:0:1:Unknown
-=== descriptor set 7 binding 0: storage class
-UniformConstant
-=== descriptor set 7 binding 1
-sampler
-=== descriptor set 7 binding 1: storage class
-UniformConstant
-=== descriptor set 8 binding 0
-image:Cube:0:0:0:1:Unknown
-=== descriptor set 8 binding 0: storage class
-UniformConstant
-=== descriptor set 8 binding 1
-image:Cube:0:0:0:1:Unknown
-=== descriptor set 8 binding 1: storage class
-UniformConstant
-=== descriptor set 8 binding 2
-sampler
-=== descriptor set 8 binding 2: storage class
-UniformConstant
-=== descriptor set 8 binding 3
-sampler
-=== descriptor set 8 binding 3: storage class
-UniformConstant
 === entry point
 GLCompute main
 === extension SPV_KHR_ray_query

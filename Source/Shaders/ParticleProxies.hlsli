@@ -185,17 +185,21 @@ bool intersectParticleTriangle(const ShParticleProxy proxy, const float3 origin,
 
 float3 particleProxyAmbient(const int2 cbPix, const float3 worldPos)
 {
-    const int2 lfPix = int2(clamp(cbPix / Q2_GRAD_DWN, (int2)0,
-                                  int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN -
-                                      (int2)1));
+    float3 ambient = (float3)0.0;
+    if (globalUniform.finalGatherParams.x == 0u)
+    {
+        const int2 lfPix = int2(clamp(cbPix / Q2_GRAD_DWN, (int2)0,
+                                      int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN -
+                                          (int2)1));
 
-    Q2SH lf;
-    lf.shY = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0));
-    lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy;
-    lf.shY /= Q2_STORAGE_SCALE_LF;
-    lf.CoCg /= Q2_STORAGE_SCALE_LF;
+        Q2SH lf;
+        lf.shY = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0));
+        lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy;
+        lf.shY /= Q2_STORAGE_SCALE_LF;
+        lf.CoCg /= Q2_STORAGE_SCALE_LF;
 
-    const float3 ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+        ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+    }
     return q2BlendTransparencyFroxelAmbient(worldPos, ambient, SMOKE_AMBIENT_GAIN);
 }
 

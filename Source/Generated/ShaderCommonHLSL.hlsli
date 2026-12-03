@@ -683,9 +683,9 @@ struct ShPortalInstance
 
 // framebuffers
 #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
-[[vk::binding(0, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufAlbedo;
+[[vk::binding(0, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufAlbedo;
 #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
-[[vk::binding(1, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufAlbedo_Prev;
+[[vk::binding(1, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufAlbedo_Prev;
 #endif
 #endif
 [[vk::binding(2, DESC_SET_FRAMEBUFFERS), vk::image_format("r8ui")]] RWTexture2D<uint4> framebufIsSky;
@@ -751,22 +751,22 @@ struct ShPortalInstance
 [[vk::binding(56, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufIndirPongSH_G;
 [[vk::binding(57, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufIndirPongSH_B;
 [[vk::binding(58, DESC_SET_FRAMEBUFFERS), vk::image_format("r16f")]] RWTexture2D<float4> framebufAtrousFilteredVariance;
-[[vk::binding(59, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufAcidFogRT;
-[[vk::binding(60, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufAcidFog;
-[[vk::binding(61, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufScreenEmisRT;
+[[vk::binding(59, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufAcidFogRT;
+[[vk::binding(60, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufAcidFog;
+[[vk::binding(61, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufScreenEmisRT;
 #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
-[[vk::binding(62, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufScreenEmission;
+[[vk::binding(62, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufScreenEmission;
 #endif
 [[vk::binding(63, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufGodRays;
 [[vk::binding(64, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufGodRaysFiltered;
 [[vk::binding(65, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufBloomInput;
-[[vk::binding(66, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufBloom_Mip1;
-[[vk::binding(67, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufBloom_Mip2;
-[[vk::binding(68, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufBloom_Mip3;
-[[vk::binding(69, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufBloom_Mip4;
-[[vk::binding(70, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufBloom_Mip5;
-[[vk::binding(71, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufBloom_Result;
-[[vk::binding(72, DESC_SET_FRAMEBUFFERS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> framebufWipeEffectSource;
+[[vk::binding(66, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufBloom_Mip1;
+[[vk::binding(67, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufBloom_Mip2;
+[[vk::binding(68, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufBloom_Mip3;
+[[vk::binding(69, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufBloom_Mip4;
+[[vk::binding(70, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufBloom_Mip5;
+[[vk::binding(71, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufBloom_Result;
+[[vk::binding(72, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufWipeEffectSource;
 [[vk::binding(73, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2ColorLF_SH;
 [[vk::binding(74, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2ColorLF_SH_Prev;
 [[vk::binding(75, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2ColorLF_COCG;
@@ -900,9 +900,9 @@ struct ShPortalInstance
 [[vk::binding(191, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufIndirPongSH_G_Sampled;
 [[vk::binding(192, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufIndirPongSH_B_Sampled;
 [[vk::binding(193, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufAtrousFilteredVariance_Sampled;
-[[vk::binding(194, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufAcidFogRT_Sampled;
-[[vk::binding(195, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufAcidFog_Sampled;
-[[vk::binding(196, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufScreenEmisRT_Sampled;
+[[vk::binding(194, DESC_SET_FRAMEBUFFERS)]] Texture2D<uint4> framebufAcidFogRT_Sampled;
+[[vk::binding(195, DESC_SET_FRAMEBUFFERS)]] Texture2D<uint4> framebufAcidFog_Sampled;
+[[vk::binding(196, DESC_SET_FRAMEBUFFERS)]] Texture2D<uint4> framebufScreenEmisRT_Sampled;
 #ifndef FRAMEBUF_IGNORE_ATTACHMENTS
 [[vk::binding(197, DESC_SET_FRAMEBUFFERS)]] Texture2D<float4> framebufScreenEmission_Sampled;
 #endif
@@ -1151,6 +1151,15 @@ float3 texelFetchSpecPingColor(const int2 pix){ return decodeE5B9G9R9(framebufSp
 
 void imageStoreSpecPongColor(const int2 pix, const float3 unpacked) { framebufSpecPongColor[pix] = (uint4)encodeE5B9G9R9(unpacked); }
 float3 texelFetchSpecPongColor(const int2 pix){ return decodeE5B9G9R9(framebufSpecPongColor_Sampled.Load(int3(pix, 0)).r); }
+
+void imageStoreAcidFogRT(const int2 pix, const float3 unpacked) { framebufAcidFogRT[pix] = (uint4)encodeE5B9G9R9(unpacked); }
+float3 texelFetchAcidFogRT(const int2 pix){ return decodeE5B9G9R9(framebufAcidFogRT_Sampled.Load(int3(pix, 0)).r); }
+
+void imageStoreAcidFog(const int2 pix, const float3 unpacked) { framebufAcidFog[pix] = (uint4)encodeE5B9G9R9(unpacked); }
+float3 texelFetchAcidFog(const int2 pix){ return decodeE5B9G9R9(framebufAcidFog_Sampled.Load(int3(pix, 0)).r); }
+
+void imageStoreScreenEmisRT(const int2 pix, const float3 unpacked) { framebufScreenEmisRT[pix] = (uint4)encodeE5B9G9R9(unpacked); }
+float3 texelFetchScreenEmisRT(const int2 pix){ return decodeE5B9G9R9(framebufScreenEmisRT_Sampled.Load(int3(pix, 0)).r); }
 
 void imageStoreGodRays(const int2 pix, const float3 unpacked) { framebufGodRays[pix] = (uint4)encodeE5B9G9R9(unpacked); }
 float3 texelFetchGodRays(const int2 pix){ return decodeE5B9G9R9(framebufGodRays_Sampled.Load(int3(pix, 0)).r); }

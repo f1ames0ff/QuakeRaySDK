@@ -216,8 +216,8 @@ void storeSky(
     framebufSurfacePosition[pix]            = (float4)SURFACE_POSITION_INCORRECT;
     framebufVisibilityBuffer[pix]           = (float4)UINT32_MAX;
     framebufViewDirection[pix]              = float4(rayDir, 0.0);
-    framebufScreenEmisRT[getRegularPixFromCheckerboardPix( pix )] = (float4)0.0;
-    framebufAcidFogRT[getRegularPixFromCheckerboardPix( pix )]    = (float4)0.0;
+    imageStoreScreenEmisRT(getRegularPixFromCheckerboardPix(pix), (float3)0.0);
+    imageStoreAcidFogRT(getRegularPixFromCheckerboardPix(pix), (float3)0.0);
 #if defined(RAYGEN_PRIMARY_SHADER)
     framebufPrimaryToReflRefr[pix]          = uint4(0, 0, PORTAL_INDEX_NONE, 0);
     framebufDepthGrad[pix]                  = (float4)0.0;
@@ -458,12 +458,15 @@ void main()
 
     framebufIsSky[pix]                      = (uint4)0;
     framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
-    framebufScreenEmisRT[getRegularPixFromCheckerboardPix(pix)] = float4(
-        (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_LUMA) != 0
-            ? ((float3)screenEmission + h.vertexEmission)
-            : (h.albedo * screenEmission + h.vertexEmission) * throughput,
-        0.0);
-    framebufAcidFogRT[getRegularPixFromCheckerboardPix(pix)] = float4(getGlowingMediaFog(currentRayMedia, firstHitDepthLinear), 0);
+    imageStoreScreenEmisRT(
+        getRegularPixFromCheckerboardPix(pix),
+        max((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_LUMA) != 0
+                ? ((float3)screenEmission + h.vertexEmission)
+                : (h.albedo * screenEmission + h.vertexEmission) * throughput,
+            (float3)0.0));
+    imageStoreAcidFogRT(
+        getRegularPixFromCheckerboardPix(pix),
+        max(getGlowingMediaFog(currentRayMedia, firstHitDepthLinear), (float3)0.0));
     imageStoreNormal(                       pix, h.normal);
     imageStoreNormalGeometry(               pix, h.normalGeom);
     framebufMetallicRoughness[pix]          = float4(h.metallic, h.roughness, 0, 0);
@@ -531,8 +534,8 @@ void main()
     float2        motionCurToPrev           = motionBuf.rg;
     float         motionDepthLinearCurToPrev = motionBuf.b;
     float         firstHitDepthLinear        = framebufDepthWorld_Sampled.Load(int3(pix, 0)).r;
-    float3        screenEmission            = framebufScreenEmisRT_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pix), 0)).rgb;
-    float3        acidFog                   = framebufAcidFogRT_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pix), 0)).rgb;
+    float3        screenEmission            = texelFetchScreenEmisRT(getRegularPixFromCheckerboardPix(pix));
+    float3        acidFog                   = texelFetchAcidFogRT(getRegularPixFromCheckerboardPix(pix));
     float3        throughput                = framebufThroughput_Sampled.Load(int3(pix, 0)).rgb;
     ShPayload currentPayload;
     currentPayload.instIdAndIndex           = primaryToReflRefrBuf.g;
@@ -739,8 +742,10 @@ void main()
 
     framebufIsSky[pix]                      = (uint4)0;
     framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
-    framebufScreenEmisRT[getRegularPixFromCheckerboardPix(pix)] = float4(screenEmission + ( globalUniform.cameraMediaType != MEDIA_TYPE_ACID ? acidFog * 0.05 : (float3)0.0 ), 0.0);
-    framebufAcidFogRT[getRegularPixFromCheckerboardPix(pix)] = float4(acidFog, 0);
+    imageStoreScreenEmisRT(
+        getRegularPixFromCheckerboardPix(pix),
+        max(screenEmission + (globalUniform.cameraMediaType != MEDIA_TYPE_ACID ? acidFog * 0.05 : (float3)0.0), (float3)0.0));
+    imageStoreAcidFogRT(getRegularPixFromCheckerboardPix(pix), max(acidFog, (float3)0.0));
     imageStoreNormal(                       pix, h.normal);
     imageStoreNormalGeometry(               pix, h.normalGeom);
     framebufMetallicRoughness[pix]          = float4(h.metallic, h.roughness, 0, 0);
@@ -817,8 +822,8 @@ void main()
     float2        motionCurToPrev         = motionBuf.rg;
     float         motionDepthLinearCurToPrev = motionBuf.b;
     const float   firstHitDepthLinear     = framebufDepthWorld.Load(pix).r;
-    float3        screenEmission          = framebufScreenEmisRT.Load(getRegularPixFromCheckerboardPix(pix)).rgb;
-    float3        acidFog                 = framebufAcidFogRT.Load(getRegularPixFromCheckerboardPix(pix)).rgb;
+    float3        screenEmission          = decodeE5B9G9R9(framebufScreenEmisRT.Load(getRegularPixFromCheckerboardPix(pix)).r);
+    float3        acidFog                 = decodeE5B9G9R9(framebufAcidFogRT.Load(getRegularPixFromCheckerboardPix(pix)).r);
     float3        throughput              = framebufThroughput.Load(pix).rgb;
     ShPayload currentPayload;
     currentPayload.instIdAndIndex       = primaryToReflRefrBuf.g;
@@ -1459,8 +1464,10 @@ void main()
 
     framebufIsSky[pix]                      = (uint4)0;
     framebufAlbedo[getRegularPixFromCheckerboardPix(pix)] = float4(h.albedo, 0.0);
-    framebufScreenEmisRT[getRegularPixFromCheckerboardPix(pix)] = float4(screenEmission + ( globalUniform.cameraMediaType != MEDIA_TYPE_ACID ? acidFog * 0.05 : (float3)0.0 ), 0.0);
-    framebufAcidFogRT[getRegularPixFromCheckerboardPix(pix)] = float4(acidFog, 0);
+    imageStoreScreenEmisRT(
+        getRegularPixFromCheckerboardPix(pix),
+        max(screenEmission + (globalUniform.cameraMediaType != MEDIA_TYPE_ACID ? acidFog * 0.05 : (float3)0.0), (float3)0.0));
+    imageStoreAcidFogRT(getRegularPixFromCheckerboardPix(pix), max(acidFog, (float3)0.0));
     imageStoreNormal(                       pix, h.normal);
     imageStoreNormalGeometry(               pix, h.normalGeom);
     framebufMetallicRoughness[pix]          = float4(h.metallic, h.roughness, 0, 0);

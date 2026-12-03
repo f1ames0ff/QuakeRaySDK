@@ -79,9 +79,11 @@ bool RhiFrameContext::Create(nvrhi::IDevice *pDevice, uint32_t frameCount)
     // MAX_FRAMES_IN_FLIGHT.
     slots.resize(frameCount);
 
+    const nvrhi::CommandListParameters graphicsParams =
+        nvrhi::CommandListParameters().setEnableImmediateExecution(false);
     for (uint32_t i = 0; i < frameCount; i++)
     {
-        slots[i].commandList = device->createCommandList();
+        slots[i].commandList = device->createCommandList(graphicsParams);
         slots[i].frameDoneQuery = device->createEventQuery();
         if (slots[i].commandList == nullptr || slots[i].frameDoneQuery == nullptr)
         {
@@ -93,7 +95,9 @@ bool RhiFrameContext::Create(nvrhi::IDevice *pDevice, uint32_t frameCount)
     if (device->queryFeatureSupport(nvrhi::Feature::ComputeQueue))
     {
         const nvrhi::CommandListParameters computeParams =
-            nvrhi::CommandListParameters().setQueueType(nvrhi::CommandQueue::Compute);
+            nvrhi::CommandListParameters()
+                .setQueueType(nvrhi::CommandQueue::Compute)
+                .setEnableImmediateExecution(false);
         bool computeOk = true;
         for (uint32_t i = 0; i < frameCount; i++)
         {
@@ -146,6 +150,7 @@ void RhiFrameContext::WaitForSlot(uint32_t slot, CpuFrameProfiler *cpuProfiler)
             device->resetEventQuery(s.computeDoneQuery);
         }
         s.hasComputeSubmission = false;
+        s.lastComputeInstance = 0;
         drainedAny = true;
     }
 
@@ -309,11 +314,13 @@ nvrhi::ICommandList *RhiFrameContext::BeginAsyncCompute(uint32_t slot, uint64_t 
         return nullptr;
     }
 
-    if (!s.computeIsOpen)
+    if (s.computeIsOpen)
     {
-        s.computeCommandList->open();
-        s.computeIsOpen = true;
+        EndAsyncCompute(slot);
     }
+
+    s.computeCommandList->open();
+    s.computeIsOpen = true;
     s.computeWaitGraphicsInstance = waitGraphicsInstance;
     return s.computeCommandList.Get();
 }
@@ -334,6 +341,12 @@ uint64_t RhiFrameContext::EndAsyncCompute(uint32_t slot)
     s.computeCommandList->close();
     s.computeIsOpen = false;
 
+    if (s.lastComputeInstance != 0)
+    {
+        device->queueWaitForCommandList(
+            nvrhi::CommandQueue::Compute, nvrhi::CommandQueue::Compute, s.lastComputeInstance);
+    }
+
     if (s.computeWaitGraphicsInstance != 0)
     {
         device->queueWaitForCommandList(
@@ -342,6 +355,7 @@ uint64_t RhiFrameContext::EndAsyncCompute(uint32_t slot)
     }
 
     const uint64_t instance = device->executeCommandList(s.computeCommandList, nvrhi::CommandQueue::Compute);
+    s.lastComputeInstance = instance;
     if (s.computeDoneQuery != nullptr)
     {
         device->resetEventQuery(s.computeDoneQuery);
@@ -405,6 +419,7 @@ void RhiFrameContext::WaitForIdle()
         s.hasComputeSubmission = false;
         s.computeIsOpen = false;
         s.computeWaitGraphicsInstance = 0;
+        s.lastComputeInstance = 0;
         if (device != nullptr && s.computeDoneQuery != nullptr)
         {
             device->resetEventQuery(s.computeDoneQuery);
