@@ -1549,6 +1549,86 @@ NvrhiFrameSkeleton::AsyncPrepassState NvrhiFrameSkeleton::StartAsyncIdTech8Phase
     return state;
 }
 
+void NvrhiFrameSkeleton::RecordTracedRasterSky(nvrhi::ICommandList *pCommandList,
+                                               uint32_t frameIndex,
+                                               const SkyFrameInputs &sky,
+                                               const ShGlobalUniform *pUniform)
+{
+    if (skyPass == nullptr || sky.framebuffers == nullptr || sky.disableRasterization ||
+        pUniform == nullptr || pUniform->skyType != SKY_TYPE_RASTERIZED_GEOMETRY)
+    {
+        return;
+    }
+
+    if (rasterVertexDeviceWrap != nullptr && rasterIndexDeviceWrap != nullptr)
+    {
+        skyPass->SetGeometryBuffers(rasterVertexDeviceWrap.Get(),
+                                    rasterIndexDeviceWrap.Get());
+
+        if (rasterSkyPass != nullptr)
+        {
+            rasterSkyPass->SetGeometryBuffers(rasterVertexDeviceWrap.Get(),
+                                              rasterIndexDeviceWrap.Get());
+        }
+    }
+
+    // The frame's camera, which the traced branch never set because the sky never ran
+    // there; the ALBEDO half below does nothing without it. The raster frame's own branch
+    // passes the same values to the same call.
+    skyPass->SetSkyCamera(sky.view, sky.projection, sky.jitter, sky.skyViewerPos);
+
+    // StartAsyncIdTech8Phase1a may close and reopen the graphics command list after
+    // skyPass->Prepare, which drops per-list state tracking for non-keepInitialState wraps
+    // like RhiSky ALBEDO while the underlying image stays in VK_IMAGE_LAYOUT_GENERAL.
+    nvrhi::ITexture *albedo = skyPass->GetAlbedoTexture(frameIndex);
+    if (albedo != nullptr &&
+        pCommandList->getTextureSubresourceState(albedo, 0, 0) == nvrhi::ResourceStates::Unknown)
+    {
+        pCommandList->beginTrackingTextureState(albedo, nvrhi::AllSubresources,
+                                                nvrhi::ResourceStates::UnorderedAccess);
+    }
+
+    BeginGpuPass(pCommandList, frameIndex, GPU_PASS_SKY);
+
+    // The cube half first, like the legacy `DrawSkyToCubemap` (VulkanDevice.cpp:752): it
+    // writes the cube the RT passes below (and the primary's own ambient) sample through
+    // their set 8. The module is a no-op until its geometry buffers are installed and the
+    // borrowed cube exists.
+    if (rasterSkyPass != nullptr && rasterSkyPass->IsCreated())
+    {
+        rasterSkyPass->Render(pCommandList, sky.draws, sky.drawCount, sky.skyFaceViewProj,
+                              sky.applyVertexColorGamma);
+
+        if (proceduralSkyPass != nullptr && proceduralSkyPass->IsCreated())
+        {
+            proceduralSkyPass->Invalidate();
+        }
+    }
+
+    // The ALBEDO half, with the legacy viewport: the raygen reads this image back as the
+    // engine's raster ALBEDO (RaygenPrimary.hlsli:227-237), so the sky has to be rastered
+    // in the engine's own convention - the same positive-height VkViewport the legacy
+    // DrawSkyToAlbedo records - and not in the NVRHI DX convention the raster mode's
+    // consumers share. The traced present mirrors its sample coordinate for exactly this
+    // convention (`exposure.y` in the present params below).
+    skyPass->Render(pCommandList, sky.draws, sky.drawCount, sky.applyVertexColorGamma,
+                    /* legacyViewport = */ true);
+
+    EndGpuPass(pCommandList, frameIndex, GPU_PASS_SKY);
+
+    // The ALBEDO hand-off: the sky's framebuffer use left the engine image in
+    // COLOR_ATTACHMENT_OPTIMAL, while the primary (and the compose after it) announce
+    // UnorderedAccess - the engine's GENERAL (RhiTextureSource.h:125-139) - for their own
+    // wraps of the same image. The transition has to happen here, on the sky's wrap, before
+    // their first use; the present's own setTextureState at the end of the frame is too
+    // late for the primary's UAV writes.
+    if (albedo != nullptr)
+    {
+        pCommandList->setTextureState(albedo, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::UnorderedAccess);
+    }
+}
+
 void NvrhiFrameSkeleton::StartAsyncIdTech8Phase1b(nvrhi::ICommandList *pCommandList,
                                                   uint32_t frameIndex,
                                                   const RhiRtPrimaryPass::VertexData &passVertexData,
@@ -2349,76 +2429,8 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         }
 
         // The raster sky (RHI/RhiRasterSkyPass.h): the legacy frame's `DrawSkyToCubemap` ->
-        // `DrawSkyToAlbedo` pair (VulkanDevice.cpp:748-753), recorded on this list before the
-        // primary because under this sky type the primary takes its sky color from the raster
-        // ALBEDO it reads back (RaygenPrimary.hlsli:213-264, storeSky with
-        // calculateSkyAndStoreToAlbedo false), and the indirect and reflect/refract passes sample
-        // `renderCubemap` for the ambient and the reflections (RaygenCommon.hlsli:393-417) - the
-        // cube the A5.4 pass owns and this block's module writes. The gate is the legacy one
-        // (VulkanDevice.cpp:743, :748) with the frame's own switches: no rasterization means no
-        // raster sky, and any other sky type leaves the cube to the procedural block above (or to
-        // the passes' placeholders).
-        if (skyPass != nullptr && sky.framebuffers != nullptr && !sky.disableRasterization &&
-            uniform != nullptr && uniform->skyType == SKY_TYPE_RASTERIZED_GEOMETRY)
-        {
-            if (rasterVertexDeviceWrap != nullptr && rasterIndexDeviceWrap != nullptr)
-            {
-                skyPass->SetGeometryBuffers(rasterVertexDeviceWrap.Get(),
-                                            rasterIndexDeviceWrap.Get());
-
-                if (rasterSkyPass != nullptr)
-                {
-                    rasterSkyPass->SetGeometryBuffers(rasterVertexDeviceWrap.Get(),
-                                                      rasterIndexDeviceWrap.Get());
-                }
-            }
-
-            // The frame's camera, which the traced branch never set because the sky never ran
-            // there; the ALBEDO half below does nothing without it. The raster frame's own branch
-            // passes the same values to the same call.
-            skyPass->SetSkyCamera(sky.view, sky.projection, sky.jitter, sky.skyViewerPos);
-
-            BeginGpuPass(commandList, frameIndex, GPU_PASS_SKY);
-
-            // The cube half first, like the legacy `DrawSkyToCubemap` (VulkanDevice.cpp:752): it
-            // writes the cube the RT passes below (and the primary's own ambient) sample through
-            // their set 8. The module is a no-op until its geometry buffers are installed and the
-            // borrowed cube exists.
-            if (rasterSkyPass != nullptr && rasterSkyPass->IsCreated())
-            {
-                rasterSkyPass->Render(commandList, sky.draws, sky.drawCount, sky.skyFaceViewProj,
-                                      sky.applyVertexColorGamma);
-
-                if (proceduralSkyPass != nullptr && proceduralSkyPass->IsCreated())
-                {
-                    proceduralSkyPass->Invalidate ();
-                }
-            }
-
-            // The ALBEDO half, with the legacy viewport: the raygen reads this image back as the
-            // engine's raster ALBEDO (RaygenPrimary.hlsli:227-237), so the sky has to be rastered
-            // in the engine's own convention - the same positive-height VkViewport the legacy
-            // DrawSkyToAlbedo records - and not in the NVRHI DX convention the raster mode's
-            // consumers share. The traced present mirrors its sample coordinate for exactly this
-            // convention (`exposure.y` in the present params below).
-            skyPass->Render(commandList, sky.draws, sky.drawCount, sky.applyVertexColorGamma,
-                            /* legacyViewport = */ true);
-
-            EndGpuPass(commandList, frameIndex, GPU_PASS_SKY);
-
-            // The ALBEDO hand-off: the sky's framebuffer use left the engine image in
-            // COLOR_ATTACHMENT_OPTIMAL, while the primary (and the compose after it) announce
-            // UnorderedAccess - the engine's GENERAL (RhiTextureSource.h:125-139) - for their own
-            // wraps of the same image. The transition has to happen here, on the sky's wrap, before
-            // their first use; the present's own setTextureState at the end of the frame is too
-            // late for the primary's UAV writes.
-            nvrhi::ITexture *albedo = skyPass->GetAlbedoTexture(frameIndex);
-            if (albedo != nullptr)
-            {
-                commandList->setTextureState(albedo, nvrhi::AllSubresources,
-                                             nvrhi::ResourceStates::UnorderedAccess);
-            }
-        }
+        // `DrawSkyToAlbedo` pair (VulkanDevice.cpp:748-753), recorded before primary.
+        RecordTracedRasterSky(commandList, frameIndex, sky, uniform);
 
         StartAsyncIdTech8Phase1b(commandList, frameIndex, passVertexData, asyncPrepass);
 
@@ -2838,6 +2850,12 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         // (RhiPresent.frag.hlsl documents the flag).
         presentParams.exposure[3] = compose ? 1.0f : 0.0f;
         rhi::writeBuffer(commandList, presentParamsBuffer, &presentParams, sizeof(presentParams));
+
+        if (commandList->getTextureSubresourceState(albedo, 0, 0) == nvrhi::ResourceStates::Unknown)
+        {
+            commandList->beginTrackingTextureState(albedo, nvrhi::AllSubresources,
+                                                   nvrhi::ResourceStates::UnorderedAccess);
+        }
 
         if (needsDirectTexture)
         {
