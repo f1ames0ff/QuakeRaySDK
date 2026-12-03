@@ -62,4 +62,12 @@ void generateCubemapMips(nvrhi::ICommandList *commandList,
                          uint32_t mipLevels,
                          nvrhi::ResourceStates finalState = nvrhi::ResourceStates::NonPixelShaderResource);
 
+// Generates mip levels 1..desc.mipLevels-1 for `[baseArrayLayer, baseArrayLayer + layerCount)` only,
+// while returning the full texture to `finalState`.
+void generateCubemapLayerMips(nvrhi::ICommandList *commandList,
+                              nvrhi::ITexture *cubemap,
+                              uint32_t baseArrayLayer,
+                              uint32_t layerCount,
+                              nvrhi::ResourceStates finalState = nvrhi::ResourceStates::NonPixelShaderResource);
+
 }

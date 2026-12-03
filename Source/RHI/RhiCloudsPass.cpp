@@ -633,6 +633,8 @@ bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
                            const ShadowParams &shadowParams,
                            uint32_t requestedQuality)
 {
+    lastUpdatedFaceOffset = 0u;
+    lastUpdatedFaceCount = 0u;
     if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return false;
@@ -703,6 +705,8 @@ bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
         const bool rebuildSkyFaces = layerUpdate.skyJump || shadowNeedsUpdate;
         AdvanceLayerFaceSchedule(rebuildDirty, rebuildSkyFaces, layerUpdate.motionChanged,
                                  nextLayerFacePhase, pendingLayerPhases, faceOffset, faceCount);
+        lastUpdatedFaceOffset = faceOffset;
+        lastUpdatedFaceCount = faceCount;
         layer.cloudMarch[1] = float(faceOffset);
         rhi::writeBuffer(pCommandList, layerParamsBuffers[frameIndex], &layer, sizeof(layer));
         pCommandList->dispatch(groups, groups, faceCount);

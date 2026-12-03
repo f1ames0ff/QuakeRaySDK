@@ -117,6 +117,11 @@ public:
     nvrhi::ITexture *GetShadowTexture() const { return shadowTexture.Get(); }
     nvrhi::ISampler *GetShadowSampler() const { return shadowSampler.Get(); }
     const float *GetShadowPlacement() const { return shadowPlacement; }
+    void GetLastUpdatedFaceRange(uint32_t &outFaceOffset, uint32_t &outFaceCount) const
+    {
+        outFaceOffset = lastUpdatedFaceOffset;
+        outFaceCount = lastUpdatedFaceCount;
+    }
 
 private:
     bool SetQuality(uint32_t quality);
@@ -156,6 +161,8 @@ private:
     uint32_t quality = 2;
     uint32_t nextLayerFacePhase = 0;
     uint32_t pendingLayerPhases = 0;
+    uint32_t lastUpdatedFaceOffset = 0;
+    uint32_t lastUpdatedFaceCount = 0;
 };
 
 static_assert(sizeof(RhiCloudsPass::LayerParams) == 528,

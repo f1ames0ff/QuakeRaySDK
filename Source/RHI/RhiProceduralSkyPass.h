@@ -173,10 +173,27 @@ class RhiProceduralSkyPass final
 public:
     using PrintFunction = std::function<void(const char *)>;
 
-    // Procedural sky cubemap shape: 2048x2048, 6 faces, 12 mips (crisp stars & moon).
+    // Procedural sky cubemap shape: 2048x2048, 6 faces, 12 mips (crisp stars & moon),
+    // backed by a cached 256x256 smooth Rayleigh/Mie atmosphere cube.
     static constexpr uint32_t CUBEMAP_SIZE = 2048;
     static constexpr uint32_t CUBEMAP_FACE_COUNT = 6;
     static constexpr uint32_t CUBEMAP_MIP_LEVELS = 12;
+    static constexpr uint32_t ATMO_CUBEMAP_SIZE = 256;
+
+    struct CloudSlice
+    {
+        bool updated = false;
+        uint32_t faceOffset = 0;
+        uint32_t faceCount = 0;
+    };
+
+    struct UpdatePlan
+    {
+        bool bakeAtmosphere = false;
+        bool updateSky = false;
+        uint32_t faceOffset = 0;
+        uint32_t faceCount = 0;
+    };
 
     // The CPU mirror of the shader's `Params_BT` (CmProceduralSky.comp.hlsl:69-78), which is also
     // the legacy `RenderCubemap::ProceduralSkyParams` layout (RenderCubemap.h:38-50): a std140
@@ -289,12 +306,28 @@ public:
     // the module's per-mip equivalent above for mips 1..10 - then requires NonPixelShaderResource
     // for both textures (see the state discipline in the class comment). A no-op when the pass is
     // not created or the frame index is out of range.
+    static Params SanitizeParams(const Params &inParams, bool cloudLayerReal);
+    static UpdatePlan PlanUpdate(const Params &sanitized,
+                                 const Params &lastParams,
+                                 const Params &lastAtmoParams,
+                                 bool atmoValid,
+                                 bool skyValid,
+                                 const CloudSlice &cloudSlice);
+
+    void Render(nvrhi::ICommandList *pCommandList,
+                uint32_t frameIndex,
+                const Params &params,
+                const CloudSlice &cloudSlice);
+
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 const Params &params,
                 bool cloudsUpdated = false);
 
 private:
+    bool CreateTexturesAndSamplers();
+    bool CreateFrameResources();
+
     nvrhi::IDevice *device = nullptr;
     PrintFunction print;
     std::string shaderFolderPath;
@@ -305,40 +338,34 @@ private:
     // The one engine blob.
     nvrhi::ShaderHandle skyShader;
 
-    // Set 0 of the blob: `Texture_UAV(0)`, `ConstantBuffer(1)`, `Texture_UAV(2)` with the UAV and
-    // constant-buffer register offsets at 0.
     nvrhi::BindingLayoutHandle skyLayout;
     nvrhi::ComputePipelineHandle skyPipeline;
 
-    // The two cube images (see the class comment). Owned for the whole run; never wrapped, never
-    // re-created.
+    // The two cube images (see the class comment) plus the cached smooth atmosphere cube.
     nvrhi::TextureHandle cubemapTexture;
     nvrhi::TextureHandle environmentTexture;
+    nvrhi::TextureHandle atmoTexture;
 
-    // The LINEAR/REPEAT sampler of set-8 bindings 2/3. Owned for the whole run.
+    // The LINEAR/REPEAT sampler of set-8 bindings 2/3 and CLAMP sampler for atmosphere cache.
     nvrhi::SamplerHandle skySampler;
+    nvrhi::SamplerHandle atmoSampler;
 
-    // The cloud layer the composite samples (binding 3) and its sampler (binding 4): the host's
-    // clouds pass owns both, this module only binds them. When the host has no layer (the pass
-    // failed or was never created) the module binds its own 1x1 placeholder instead and Render
-    // turns the composite off, so the placeholder is never sampled.
     nvrhi::ITexture *cloudLayerTexture = nullptr;
     nvrhi::ISampler *cloudLayerSampler = nullptr;
     nvrhi::TextureHandle placeholderCloudLayer;
+    nvrhi::TextureHandle placeholderUavLayer;
     bool cloudLayerReal = false;
 
-    // The per-slot `Params_BT` constant buffer (one per engine frame slot, so a slot's write cannot
-    // race the submission still reading it) and the binding sets over it. One set per (slot, mip):
-    // each set carries the two UAV items at that mip's single-level subresource range, the slot's
-    // params buffer and the cloud layer with its sampler, because the blob declares all five items
-    // in one descriptor set.
     nvrhi::BufferHandle paramsBuffers[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BufferHandle atmoParamsBuffers[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle skySets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BindingSetHandle atmoSets[MAX_FRAMES_IN_FLIGHT];
 
-    // The params of the last recorded dispatch, compared with memcmp exactly like the legacy's
-    // mapped buffer (RenderCubemap.cpp:899-913). Zero-initialized, like the legacy buffer.
     Params lastParams = {};
+    Params lastAtmoParams = {};
 
+    bool atmoValid = false;
+    bool skyValid = false;
     bool created = false;
 };
 
