@@ -162,6 +162,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_Gro
         : lerp(0.18, 1.0, clamp(0.5 + 0.5 * dot(-sunDir, moonDir), 0.0, 1.0));
     float3 moonBase = max(params.moonParams.xyz, (float3)0.0) * moonPhaseScale;
     bool moonActive = aaaMode && params.moonDirection.w > 0.0 &&
+                      atmoHorizonMask(layer.altitude + layer.thickness, moonDir) > 0.0 &&
                       max(moonBase.r, max(moonBase.g, moonBase.b)) > 1.0e-5;
     bool sunActive = sunLight > 0.5 &&
                      (!aaaMode || atmoHorizonMask(layer.altitude + layer.thickness, sunDir) > 0.0);
@@ -260,20 +261,26 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_Gro
         float muMoon = dot(dir, moonDir);
         float moonPhaseFn = cloudPhase(muMoon, phaseG * 0.8);
 
-        float3 multiScatterPhase;
-        for (int order = 1; order <= 3; order++)
+        float3 multiScatterPhase = (float3)0.0;
+        if (sunActive)
         {
-            float gOrder = phaseG * (1.0 - 0.3 * (float)order);
-            multiScatterPhase[order - 1] =
-                lerp(henyeyGreenstein(muSun, gOrder), henyeyGreenstein(muSun, -gOrder), 0.5);
+            for (int order = 1; order <= 3; order++)
+            {
+                float gOrder = phaseG * (1.0 - 0.3 * (float)order);
+                multiScatterPhase[order - 1] =
+                    lerp(henyeyGreenstein(muSun, gOrder), henyeyGreenstein(muSun, -gOrder), 0.5);
+            }
         }
 
-        float3 moonMultiPhase;
-        for (int order = 1; order <= 3; order++)
+        float3 moonMultiPhase = (float3)0.0;
+        if (aaaMode && moonActive)
         {
-            float gOrder = phaseG * (1.0 - 0.3 * (float)order);
-            moonMultiPhase[order - 1] =
-                lerp(henyeyGreenstein(muMoon, gOrder), henyeyGreenstein(muMoon, -gOrder), 0.5);
+            for (int order = 1; order <= 3; order++)
+            {
+                float gOrder = phaseG * (1.0 - 0.3 * (float)order);
+                moonMultiPhase[order - 1] =
+                    lerp(henyeyGreenstein(muMoon, gOrder), henyeyGreenstein(muMoon, -gOrder), 0.5);
+            }
         }
 
         for (int i = 0; i < viewSteps; i++)

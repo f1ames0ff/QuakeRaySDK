@@ -241,6 +241,7 @@ bool RhiProceduralSkyPass::CreateShadersAndLayouts()
         desc.addItem(nvrhi::BindingLayoutItem::Sampler(SKY_CLOUD_LAYER_SAMPLER_SLOT));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_ATMO_SKY_SRV_SLOT));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_ATMO_TRANS_SRV_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)));
         skyLayout = device->createBindingLayout(desc);
     }
 
@@ -446,8 +447,10 @@ bool RhiProceduralSkyPass::SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISamp
 void RhiProceduralSkyPass::Invalidate()
 {
     lastParams = {};
+    lastStructuralParams = {};
     lastAtmoKey = {};
     atmoCacheValid = false;
+    skyCubeValid = false;
 }
 
 template <size_t N>
@@ -488,26 +491,58 @@ bool RhiProceduralSkyPass::IsAtmoDirty(const Params &params, AtmoCacheKey &outKe
            !FloatsEqual(lastAtmoKey.atmosphereParams, outKey.atmosphereParams);
 }
 
-void RhiProceduralSkyPass::Render(nvrhi::ICommandList *pCommandList,
-                                   uint32_t frameIndex,
-                                   const Params &inParams,
-                                   bool cloudsUpdated)
+namespace
 {
-    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+
+bool SkyParamsEqual(const RhiProceduralSkyPass::Params &a, const RhiProceduralSkyPass::Params &b)
+{
+    for (size_t i = 0; i < 18; ++i)
     {
-        return;
+        if (!FloatsEqual(a.faceBasis[i], b.faceBasis[i]))
+        {
+            return false;
+        }
     }
+    const float *const lhs[13] = {
+        a.sunDirection, a.skyTint, a.skyParams, a.cloudColor, a.cloudParams,
+        a.sunDiscColor, a.sunTint, a.moonDirection, a.moonParams,
+        a.atmosphereParams, a.starParams, a.cloudLayer, a.cloudAnchor,
+    };
+    const float *const rhs[13] = {
+        b.sunDirection, b.skyTint, b.skyParams, b.cloudColor, b.cloudParams,
+        b.sunDiscColor, b.sunTint, b.moonDirection, b.moonParams,
+        b.atmosphereParams, b.starParams, b.cloudLayer, b.cloudAnchor,
+    };
+    for (size_t i = 0; i < 13; ++i)
+    {
+        if (!std::equal(lhs[i], lhs[i] + 4, rhs[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
 
-    Params params = inParams;
+struct SkyFaceRangeInputs
+{
+    bool skyCubeValid = false;
+    bool atmoDirty = false;
+    bool cloudsUpdated = false;
+    bool cloudsEnabled = false;
+    bool structuralMatch = false;
+    uint32_t cloudFaceOffset = 0;
+    uint32_t cloudFaceCount = RhiProceduralSkyPass::CUBEMAP_FACE_COUNT;
+};
 
+bool NormalizeSkyParams(RhiProceduralSkyPass::Params &params, bool cloudLayerReal)
+{
     if (!cloudLayerReal)
     {
         params.cloudParams[3] = 0.0f;
     }
 
-    // Freeze dynamic clock/anchor fields when clouds or stars are not animating so static skies
-    // hit the cached cubemap across frames and camera movement.
-    if (params.cloudParams[3] <= 0.5f || params.skyParams[1] <= 0.0f)
+    const bool cloudsEnabled = params.cloudParams[3] > 0.5f && params.skyParams[1] > 0.0f;
+    if (!cloudsEnabled)
     {
         params.cloudColor[3] = 0.0f;
         params.cloudAnchor[0] = 0.0f;
@@ -520,26 +555,76 @@ void RhiProceduralSkyPass::Render(nvrhi::ICommandList *pCommandList,
         params.cloudColor[3] = 0.0f;
     }
 
-    if (params.starParams[0] <= 0.5f || params.starParams[1] <= 0.0f ||
-        params.starParams[2] <= 0.0f || params.sunDirection[2] >= 0.08f)
-    {
-        params.starParams[3] = 0.0f;
-    }
+    // Rough cubemap reflections do not need 60 Hz star scintillation; 4K raygen reads globalUniform.
+    params.starParams[3] = 0.0f;
+    return cloudsEnabled;
+}
 
-    // No changes since the last dispatch: keep the cached cubemap.
-    if (!cloudsUpdated && std::memcmp(&lastParams, &params, sizeof(Params)) == 0)
+RhiProceduralSkyPass::Params MakeStructuralSkyParams(const RhiProceduralSkyPass::Params &params)
+{
+    RhiProceduralSkyPass::Params structural = params;
+    structural.cloudColor[3] = 0.0f;
+    structural.cloudAnchor[0] = 0.0f;
+    structural.cloudAnchor[1] = 0.0f;
+    structural.cloudAnchor[2] = 0.0f;
+    return structural;
+}
+
+void ResolveSkyFaceRange(const SkyFaceRangeInputs &in, uint32_t &outOffset, uint32_t &outCount)
+{
+    const bool canUsePartialFaces =
+        in.skyCubeValid && !in.atmoDirty && in.cloudsUpdated && in.cloudsEnabled &&
+        in.structuralMatch && in.cloudFaceCount > 0 &&
+        in.cloudFaceOffset < RhiProceduralSkyPass::CUBEMAP_FACE_COUNT;
+    if (canUsePartialFaces)
+    {
+        outOffset = in.cloudFaceOffset;
+        outCount = std::min(in.cloudFaceCount, RhiProceduralSkyPass::CUBEMAP_FACE_COUNT - in.cloudFaceOffset);
+        return;
+    }
+    outOffset = 0;
+    outCount = RhiProceduralSkyPass::CUBEMAP_FACE_COUNT;
+}
+
+} // namespace
+
+void RhiProceduralSkyPass::Render(nvrhi::ICommandList *pCommandList,
+                                   uint32_t frameIndex,
+                                   const Params &inParams,
+                                   bool cloudsUpdated,
+                                   uint32_t cloudFaceOffset,
+                                   uint32_t cloudFaceCount)
+{
+    lastSkyFaceOffset = 0;
+    lastSkyFaceCount = 0;
+
+    if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return;
     }
+
+    Params params = inParams;
+    const bool cloudsEnabled = NormalizeSkyParams(params, cloudLayerReal);
+
+    // No changes since the last dispatch: keep the cached cubemap.
+    if (!cloudsUpdated && skyCubeValid && SkyParamsEqual(lastParams, params))
+    {
+        return;
+    }
+
+    const Params structuralParams = MakeStructuralSkyParams(params);
+    const bool structuralMatch = skyCubeValid && SkyParamsEqual(structuralParams, lastStructuralParams);
 
     lastParams = params;
     rhi::writeBuffer(pCommandList, paramsBuffers[frameIndex], &params, sizeof(params));
 
     AtmoCacheKey atmoKey = {};
-    if (IsAtmoDirty(params, atmoKey))
+    const bool atmoDirty = IsAtmoDirty(params, atmoKey);
+    if (atmoDirty)
     {
         lastAtmoKey = atmoKey;
         atmoCacheValid = true;
+        ++atmoDispatchCount;
 
         nvrhi::ComputeState atmoState;
         atmoState.setPipeline(atmoPipeline);
@@ -550,21 +635,35 @@ void RhiProceduralSkyPass::Render(nvrhi::ICommandList *pCommandList,
         pCommandList->dispatch(atmoGroups, atmoGroups, CUBEMAP_FACE_COUNT);
     }
 
-    // Composite clouds + cached atmosphere LUT at 1024x1024x6, then generate mips 1..10 via blit.
+    uint32_t faceOffset = 0;
+    uint32_t faceCount = CUBEMAP_FACE_COUNT;
+    const SkyFaceRangeInputs rangeInputs{
+        skyCubeValid, atmoDirty, cloudsUpdated, cloudsEnabled,
+        structuralMatch, cloudFaceOffset, cloudFaceCount,
+    };
+    ResolveSkyFaceRange(rangeInputs, faceOffset, faceCount);
+
+    // Composite clouds + cached atmosphere LUT at 1024x1024 on active faces, then blit mips 1..10.
     {
         nvrhi::ComputeState state;
         state.setPipeline(skyPipeline);
         state.addBindingSet(skySets[frameIndex]);
 
         pCommandList->setComputeState(state);
+        pCommandList->setPushConstants(&faceOffset, sizeof(faceOffset));
 
         const uint32_t groups = Utils::GetWorkGroupCount(CUBEMAP_SIZE, SKY_GROUP_SIZE);
-
-        pCommandList->dispatch(groups, groups, CUBEMAP_FACE_COUNT);
+        pCommandList->dispatch(groups, groups, faceCount);
     }
 
     rhi::generateCubemapMips(pCommandList, cubemapTexture, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS,
-                             nvrhi::ResourceStates::NonPixelShaderResource);
+                             faceOffset, faceCount, nvrhi::ResourceStates::NonPixelShaderResource);
     rhi::generateCubemapMips(pCommandList, environmentTexture, CUBEMAP_SIZE, CUBEMAP_MIP_LEVELS,
-                             nvrhi::ResourceStates::NonPixelShaderResource);
+                             faceOffset, faceCount, nvrhi::ResourceStates::NonPixelShaderResource);
+
+    lastStructuralParams = structuralParams;
+    skyCubeValid = true;
+    lastSkyFaceOffset = faceOffset;
+    lastSkyFaceCount = faceCount;
+    ++skyDispatchCount;
 }

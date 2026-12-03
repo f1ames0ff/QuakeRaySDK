@@ -24,10 +24,39 @@
 #include "CloudShadowWorld.hlsli"
 #include "CloudLayer.hlsli"
 #include "SkyMotion.hlsli"
+#include "ProceduralCelestial.hlsli"
 
 [[vk::binding(0, 0)]] RWStructuredBuffer<float4> probeOutput;
 [[vk::binding(0, 8)]] TextureCube<float4> skyCube;
+[[vk::binding(1, 8)]] TextureCube<float4> skyEnvCube;
 [[vk::binding(2, 8)]] SamplerState skySampler;
+
+float evalProbeStarPeak(float3 baseDir, float3 axisU, float3 axisV, float3 envRgb, float envAlpha)
+{
+    float localStarVis = evalProceduralLocalStarVisibility(
+        envRgb, envAlpha, globalUniform.skyColorMultiplier, globalUniform.proceduralSkyStarParams.x);
+    if (localStarVis <= 0.002)
+    {
+        return 0.0;
+    }
+    float effZ = 0.5 * (baseDir.z + sqrt(baseDir.z * baseDir.z + 0.0049));
+    float airmass = sqrt(632025.0 * effZ * effZ + 1591.0) - 795.0 * effZ;
+    float3 viewTrans = exp(-globalUniform.proceduralSkyAtmoExtinction.xyz * airmass);
+    float peak = 0.0;
+    for (int y = -18; y <= 18; ++y)
+    {
+        for (int x = -18; x <= 18; ++x)
+        {
+            float3 d = normalize(baseDir + axisU * (float(x) * 0.00085) + axisV * (float(y) * 0.00085));
+            float3 s = evalProceduralStarfield(d, localStarVis, globalUniform.proceduralSkyStarParams.y,
+                                               globalUniform.proceduralSkyStarParams.z,
+                                               globalUniform.proceduralSkyStarParams.w, 0.00075);
+            s *= viewTrans * envAlpha * globalUniform.skyColorMultiplier;
+            peak = max(peak, max(s.r, max(s.g, s.b)));
+        }
+    }
+    return peak;
+}
 
 #ifdef WITH_PUSH_CONSTANTS
 struct ProbePush
@@ -73,4 +102,14 @@ void main()
         }
     }
     probeOutput[4] = float4(seedDiffX / seedPairs, seedDiffY / seedPairs, float(seedPairs), 0.0);
+
+    const float3 zenithDir = float3(0.0, 0.0, 1.0);
+    const float4 zenithEnv = skyEnvCube.SampleLevel(skySampler, zenithDir, 0.0);
+    const float3 sunsetDir = normalize(float3(1.0, 0.0, 0.05));
+    const float4 sunsetEnv = skyEnvCube.SampleLevel(skySampler, sunsetDir, 0.0);
+    probeOutput[5] = float4(
+        evalProbeStarPeak(zenithDir, float3(1.0, 0.0, 0.0), float3(0.0, 1.0, 0.0), zenithEnv.rgb, zenithEnv.a),
+        evalProbeStarPeak(sunsetDir, float3(0.0, 1.0, 0.0), float3(-0.05, 0.0, 1.0), sunsetEnv.rgb, sunsetEnv.a),
+        evalProbeStarPeak(sunsetDir, float3(0.0, 1.0, 0.0), float3(-0.05, 0.0, 1.0), sunsetEnv.rgb * 0.30, 0.30),
+        sunsetEnv.r + sunsetEnv.g + sunsetEnv.b);
 }

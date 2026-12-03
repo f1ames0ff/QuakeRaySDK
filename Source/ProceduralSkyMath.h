@@ -350,14 +350,14 @@ inline void PopulateAaaCelestialUniform(const RhiProceduralSkyPass::Params &p,
     const Vec3 zenithSky = MaxVec(EvalZenithAtmo(zenithIn, cfg), 0.0f);
     const float zenithLuma = 0.2126f * zenithSky.x + 0.7152f * zenithSky.y + 0.0722f * zenithSky.z;
 
-    float starVis = 0.0f;
-    if (p.starParams[0] > 0.5f && p.starParams[1] > 0.0f && p.starParams[2] > 0.0f && zenithLuma <= 0.28f)
+    float starIntensity = 0.0f;
+    if (p.starParams[0] > 0.5f && p.starParams[1] > 0.0f && p.starParams[2] > 0.0f && zenithLuma <= 0.45f)
     {
-        starVis = std::exp(-zenithLuma * 24.0f) * p.starParams[2];
+        starIntensity = p.starParams[2];
     }
-    const float twinkleClock = (starVis > 0.002f && sunDir.z < 0.08f) ? p.starParams[3] : 0.0f;
+    const float twinkleClock = (starIntensity > 0.002f && sunDir.z < 0.08f) ? p.starParams[3] : 0.0f;
 
-    u->proceduralSkyStarParams[0] = starVis;
+    u->proceduralSkyStarParams[0] = starIntensity;
     u->proceduralSkyStarParams[1] = p.starParams[1];
     u->proceduralSkyStarParams[2] = p.atmosphereParams[3];
     u->proceduralSkyStarParams[3] = twinkleClock;

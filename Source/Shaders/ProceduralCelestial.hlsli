@@ -274,6 +274,24 @@ float3 evalCubeSphereStarTier(float3 rotDir, float gridN, float baseOccupancy, f
     return celestialStarTempColor(h0.z) * (baseGain * (0.12 + mag) * (core + halo) * max(scint, 0.4));
 }
 
+float evalProceduralLocalStarVisibility(float3 envRgb, float envAlpha,
+                                        float skyColorMultiplier, float starIntensity)
+{
+    if (starIntensity <= 0.002 || envAlpha <= 0.002 || skyColorMultiplier <= 1.0e-5)
+    {
+        return 0.0;
+    }
+    float denom = max(skyColorMultiplier * max(envAlpha, 0.15), 1.0e-4);
+    float3 unoccludedSky = max(envRgb, (float3)0.0) / denom;
+    float localSkyLuma = dot(unoccludedSky, float3(0.2126, 0.7152, 0.0722));
+    if (localSkyLuma >= 0.28)
+    {
+        return 0.0;
+    }
+    float twilightCutoff = saturate((0.28 - localSkyLuma) * 25.0);
+    return starIntensity * exp(-localSkyLuma * 24.0) * twilightCutoff;
+}
+
 float3 evalProceduralStarfield(float3 dir, float starVis, float starDensity,
                                float celestialRot, float twinkleClock, float texelFootprint)
 {
