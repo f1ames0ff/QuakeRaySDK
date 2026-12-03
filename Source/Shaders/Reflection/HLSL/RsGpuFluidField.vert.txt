@@ -16,6 +16,7 @@
 [5] offset 80 v4(float32)
 [6] offset 96 v4(uint32)
 [7] offset 112 v4(float32)
+[8] offset 128 v4(float32)
 === block set 0 binding 1
 
 [0] offset 0 array[](uint32) stride 4
@@ -178,5 +179,5 @@ v3(float32)
 === output location 3
 float32
 === output location 4
-float32
+v3(float32)
 === workgroup size

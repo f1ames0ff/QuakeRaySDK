@@ -77,6 +77,8 @@ bool g_recordRuntimeUploads = false;
 std::vector<RecordedTracedUpload> g_recordedTracedUploads;
 std::vector<RecordedRasterUpload> g_recordedRasterUploads;
 std::vector<QrMaterial> g_destroyedTestMaterials;
+std::vector<QrMediumVolume> g_uploadedMediumVolumes;
+uint32_t g_mediumVolumeUploadCalls = 0u;
 
 void ResetRuntimeUploadLog(bool enableRecording)
 {
@@ -84,6 +86,8 @@ void ResetRuntimeUploadLog(bool enableRecording)
     g_recordedTracedUploads.clear();
     g_recordedRasterUploads.clear();
     g_destroyedTestMaterials.clear();
+    g_uploadedMediumVolumes.clear();
+    g_mediumVolumeUploadCalls = 0u;
 }
 } // namespace
 
@@ -241,6 +245,22 @@ QrResult QRCONV qrSetVectorFieldVolumes(QrInstance qrInstance, uint32_t count,
     (void)qrInstance;
     (void)count;
     (void)pVolumes;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrSetMediumVolumes(QrInstance qrInstance, uint32_t count,
+                                   const QrMediumVolume *pVolumes)
+{
+    (void)qrInstance;
+    g_mediumVolumeUploadCalls++;
+    if (pVolumes != nullptr && count > 0u)
+    {
+        g_uploadedMediumVolumes.assign(pVolumes, pVolumes + count);
+    }
+    else
+    {
+        g_uploadedMediumVolumes.clear();
+    }
     return QR_SUCCESS;
 }
 
@@ -6513,6 +6533,284 @@ bool TestMaterialEmissionScaleByLightBrightness()
            VerifyRuntimeEmissionUploadByLightBrightness();
 }
 
+struct MediumTestQuadRect
+{
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+    float z = 0.0f;
+};
+
+void AppendMediumTestQuad(EditorScene &scene, const char *texName, EditorSurfaceKind kind,
+                          const MediumTestQuadRect &r)
+{
+    EditorSurface surf;
+    surf.textureName = texName;
+    surf.kind = kind;
+    EditorSurfaceFace face;
+    face.normal[2] = 1.0f;
+    const float corners[4][3] = {
+        { r.x0, r.y0, r.z },
+        { r.x1, r.y0, r.z },
+        { r.x1, r.y1, r.z },
+        { r.x0, r.y1, r.z },
+    };
+    for (int i = 0; i < 4; i++)
+    {
+        QrVertex v = {};
+        std::copy_n(corners[i], 3, v.position);
+        v.normal[2] = 1.0f;
+        surf.vertices.push_back(v);
+        face.positions.push_back({ { corners[i][0], corners[i][1], corners[i][2] } });
+    }
+    surf.indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+    face.indexCount = 6u;
+    surf.faces.push_back(std::move(face));
+    scene.surfaces.push_back(std::move(surf));
+}
+
+bool PointInsideMediumBoxUnits(const EditorResolvedMediumVolume &vol, float x, float y, float z)
+{
+    return x >= vol.boundsMinUnits[0] && x <= vol.boundsMaxUnits[0] &&
+           y >= vol.boundsMinUnits[1] && y <= vol.boundsMaxUnits[1] &&
+           z >= vol.boundsMinUnits[2] && z <= vol.boundsMaxUnits[2];
+}
+
+void BuildLShapedPoolBspScene(EditorScene &scene)
+{
+    scene.nodes.resize(6);
+    scene.nodes[0] = { { 1.0f, 0.0f, 0.0f }, 288.0f, { 1, 2 } };
+    scene.nodes[1] = { { 1.0f, 0.0f, 0.0f }, 480.0f, { -8, -7 } };
+    scene.nodes[2] = { { 0.0f, 0.0f, 1.0f }, 128.0f, { -6, 3 } };
+    scene.nodes[3] = { { 1.0f, 0.0f, 0.0f }, 128.0f, { 4, 5 } };
+    scene.nodes[4] = { { 0.0f, 1.0f, 0.0f }, 64.0f, { -5, -3 } };
+    scene.nodes[5] = { { 0.0f, 0.0f, 1.0f }, 64.0f, { -2, -4 } };
+
+    EditorWorldClusters &wc = scene.worldClusters;
+    wc.numLeafs = 8u;
+    wc.mins.resize(9u);
+    wc.maxs.resize(9u);
+    wc.flags.assign(9u, QR_WORLD_CLUSTER_SOLID_BIT);
+    wc.leafCluster.resize(8u, 0u);
+    wc.contents = { -2, -3, -3, -3, -2, 0, -5, -3 };
+
+    const float mn1[3] = { 0, 0, 64 }, mx1[3] = { 128, 128, 128 };
+    const float mn2[3] = { 128, 0, 64 }, mx2[3] = { 256, 64, 128 };
+    const float mn3[3] = { 0, 0, 0 }, mx3[3] = { 128, 128, 64 };
+    const float mn4[3] = { 128, 64, 0 }, mx4[3] = { 256, 128, 128 };
+    const float mn5[3] = { 0, 0, 128 }, mx5[3] = { 256, 128, 256 };
+    const float mn6[3] = { 320, 0, 32 }, mx6[3] = { 448, 128, 96 };
+    const float mn7[3] = { 500, 0, 64 }, mx7[3] = { 564, 64, 128 };
+    const float *minsList[7] = { mn1, mn2, mn3, mn4, mn5, mn6, mn7 };
+    const float *maxsList[7] = { mx1, mx2, mx3, mx4, mx5, mx6, mx7 };
+    const uint8_t flagsList[7] = {
+        QR_WORLD_CLUSTER_LIQUID_BIT, QR_WORLD_CLUSTER_LIQUID_BIT, QR_WORLD_CLUSTER_LIQUID_BIT,
+        QR_WORLD_CLUSTER_SOLID_BIT,  0u,                          QR_WORLD_CLUSTER_LIQUID_BIT,
+        QR_WORLD_CLUSTER_LIQUID_BIT,
+    };
+    for (size_t k = 0; k < 7u; k++)
+    {
+        const size_t leaf = k + 1u;
+        wc.mins[leaf] = { { minsList[k][0], minsList[k][1], minsList[k][2] } };
+        wc.maxs[leaf] = { { maxsList[k][0], maxsList[k][1], maxsList[k][2] } };
+        wc.flags[leaf] = flagsList[k];
+        wc.leafCluster[leaf] = uint32_t(leaf);
+    }
+
+    AppendMediumTestQuad(scene, "*water1", EditorSurfaceKind::Water,
+                         { 0.0f, 0.0f, 128.0f, 128.0f, 128.0f });
+    AppendMediumTestQuad(scene, "*lava1", EditorSurfaceKind::Lava,
+                         { 320.0f, 0.0f, 448.0f, 128.0f, 96.0f });
+    AppendMediumTestQuad(scene, "*water_untagged", EditorSurfaceKind::Water,
+                         { 500.0f, 0.0f, 564.0f, 64.0f, 128.0f });
+}
+
+bool VerifyParsedParticleMediumParams(const EditorMaterialParams &parsed)
+{
+    const bool scalarOk = parsed.particleMedium == EditorParticleMediumType::Lava &&
+                          Near(parsed.particleMediumDensity, 2.4f) &&
+                          Near(parsed.particleMediumViscosity, -1.0f) &&
+                          Near(parsed.particleMediumGravityScale, 0.45f);
+    const bool flowOk = Near(parsed.particleMediumFlow[0], -1.5f) &&
+                        Near(parsed.particleMediumFlow[1], 2.25f) &&
+                        Near(parsed.particleMediumFlow[2], 0.5f);
+    const bool hazardOk = Near(parsed.particleMediumTurbulenceStrength, -0.5f) &&
+                          Near(parsed.particleMediumTurbulenceFrequency, 1.6f) &&
+                          Near(parsed.particleMediumQuench, -1.0f) &&
+                          Near(parsed.particleMediumHazard, 4.25f) &&
+                          Near(parsed.particleMediumDepth, 3.2f) &&
+                          parsed.particleMediumPassThrough == 1;
+    return Check(scalarOk, "parsed medium scalar values mismatch") &&
+           Check(flowOk, "parsed medium flow mismatch") &&
+           Check(hazardOk, "parsed medium turbulence/hazard/depth/passThrough mismatch");
+}
+
+bool TestMaterialParticleMediumYamlRoundTrip()
+{
+    EditorMaterialEntry entry;
+    entry.name = "*lava1";
+    entry.params.particleMedium = EditorParticleMediumType::Lava;
+    entry.params.particleMediumDensity = 2.4f;
+    entry.params.particleMediumViscosity = -1.0f;
+    entry.params.particleMediumGravityScale = 0.45f;
+    entry.params.particleMediumFlow[0] = -1.5f;
+    entry.params.particleMediumFlow[1] = 2.25f;
+    entry.params.particleMediumFlow[2] = 0.5f;
+    entry.params.particleMediumTurbulenceStrength = -0.5f;
+    entry.params.particleMediumTurbulenceFrequency = 1.6f;
+    entry.params.particleMediumQuench = -1.0f;
+    entry.params.particleMediumHazard = 4.25f;
+    entry.params.particleMediumDepth = 3.2f;
+    entry.params.particleMediumPassThrough = 1;
+
+    EditorMaterialsDocument doc;
+    const std::string saved = doc.WriteMerged({ entry });
+    if (!Check(saved.find("particle_medium: lava") != std::string::npos, "missing particle_medium") ||
+        !Check(saved.find("particle_medium_flow: -1.5 2.25 0.5") != std::string::npos,
+               "missing signed flow vector") ||
+        !Check(saved.find("particle_medium_pass_through: true") != std::string::npos,
+               "missing pass_through flag"))
+    {
+        return false;
+    }
+
+    EditorMaterialsDocument reloaded;
+    reloaded.LoadFromText(saved);
+    EditorMaterialParams parsed;
+    if (!Check(reloaded.ReadMaterial("*lava1", parsed), "failed to reload particle_medium material") ||
+        !VerifyParsedParticleMediumParams(parsed))
+    {
+        return false;
+    }
+
+    entry.params = EditorMaterialParams{};
+    const std::string cleared = reloaded.WriteMerged({ entry });
+    return Check(cleared.find("particle_medium") == std::string::npos,
+                 "resetting particleMedium to None must strip all particle_medium YAML keys");
+}
+
+bool VerifyWaterBspBoxes(const std::vector<EditorResolvedMediumVolume> &volumes)
+{
+    int waterCount = 0;
+    bool hasDeepWest = false;
+    for (const EditorResolvedMediumVolume &v : volumes)
+    {
+        if (v.kind != EditorParticleMediumType::Water)
+        {
+            continue;
+        }
+        waterCount++;
+        if (PointInsideMediumBoxUnits(v, 192.0f, 96.0f, 96.0f))
+        {
+            return Check(false, "water L-pool must never leak into solid stone corner");
+        }
+        if (Near(v.boundsMinUnits[0], 0.0f) && Near(v.boundsMaxUnits[0], 128.0f) &&
+            Near(v.boundsMinUnits[2], 0.0f) && Near(v.boundsMaxUnits[2], 128.0f) &&
+            Near(v.gpuVolume.worldFromLocal.matrix[0][0], 1.6f) &&
+            Near(v.gpuVolume.worldFromLocal.matrix[0][3], 1.6f))
+        {
+            hasDeepWest = true;
+        }
+    }
+    return Check(waterCount == 2, "expected 2 lossless water boxes after coplanar Z merge") &&
+           Check(hasDeepWest, "expected deep underwater leaf flood-fill and coplanar Z merge");
+}
+
+bool TestSceneMaterialMediumVolumesBspLeaves()
+{
+    EditorScene scene;
+    BuildLShapedPoolBspScene(scene);
+    EditorMaterialTable table;
+    table.Rebuild(scene);
+
+    const int32_t wIdx = table.IndexOf("*water1");
+    const int32_t lIdx = table.IndexOf("*lava1");
+    if (!Check(wIdx >= 0 && lIdx >= 0, "expected water and lava materials in table"))
+    {
+        return false;
+    }
+    table.At(size_t(wIdx)).particleMedium = EditorParticleMediumType::Water;
+    table.At(size_t(wIdx)).particleMediumFlow[0] = 2.0f;
+    table.At(size_t(lIdx)).particleMedium = EditorParticleMediumType::Lava;
+
+    std::vector<EditorResolvedMediumVolume> volumes;
+    BuildSceneMaterialMediumVolumes(scene, table, volumes);
+
+    if (!Check(volumes.size() == 3u, "expected 2 water + 1 lava volumes (untagged water ignored)") ||
+        !VerifyWaterBspBoxes(volumes))
+    {
+        return false;
+    }
+
+    const EditorResolvedMediumVolume *lavaVol = nullptr;
+    for (const EditorResolvedMediumVolume &v : volumes)
+    {
+        if (v.kind == EditorParticleMediumType::Lava)
+        {
+            lavaVol = &v;
+        }
+    }
+    return Check(lavaVol != nullptr, "expected lava medium volume") &&
+           Check((lavaVol->gpuVolume.flags & QR_MEDIUM_VOLUME_PASS_THROUGH_SURFACE_BIT) != 0u,
+                 "opaque lava surface must auto-enable pass-through") &&
+           Check(lavaVol->gpuVolume.priority == 20, "lava priority mismatch");
+}
+
+bool TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync()
+{
+    EditorSceneRuntime rt;
+    AppendMediumTestQuad(rt.scene, "custom_pool", EditorSurfaceKind::Opaque,
+                         { 0.0f, 0.0f, 80.0f, 80.0f, 120.0f });
+    AppendMediumTestQuad(rt.scene, "stone", EditorSurfaceKind::Opaque,
+                         { -40.0f, -40.0f, 120.0f, 120.0f, 40.0f });
+    rt.materials.Rebuild(rt.scene);
+    const int32_t poolIdx = rt.materials.IndexOf("custom_pool");
+    if (!Check(poolIdx >= 0, "expected custom_pool material"))
+    {
+        return false;
+    }
+    rt.materials.At(size_t(poolIdx)).particleMedium = EditorParticleMediumType::Custom;
+
+    std::vector<EditorResolvedMediumVolume> autoVols;
+    BuildSceneMaterialMediumVolumes(rt.scene, rt.materials, autoVols);
+    if (!Check(autoVols.size() == 1u, "fallback raycast expected 1 medium volume") ||
+        !Check(Near(autoVols[0].boundsMaxUnits[2], 120.0f) &&
+                   Near(autoVols[0].boundsMinUnits[2], 40.0f),
+               "fallback auto floor trace must reach z=40 stone bottom") ||
+        !Check(Near(autoVols[0].gpuVolume.worldFromLocal.matrix[2][2], 1.0f) &&
+                   Near(autoVols[0].gpuVolume.worldFromLocal.matrix[2][3], 2.0f),
+               "fallback auto depth meter transform mismatch"))
+    {
+        return false;
+    }
+
+    rt.materials.At(size_t(poolIdx)).particleMediumDepth = 3.5f;
+    EditorAssetSource assets;
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1));
+    ResetRuntimeUploadLog(false);
+    if (!Check(rt.UploadStaticGeometry(dummyInstance, assets, QR_NO_MATERIAL),
+               "UploadStaticGeometry failed in medium sync test"))
+    {
+        return false;
+    }
+    if (!Check(g_uploadedMediumVolumes.size() == 1u, "UploadStaticGeometry must upload medium volumes") ||
+        !Check(Near(rt.resolvedMediumVolumes[0].boundsMinUnits[2], -20.0f),
+               "explicit particleMediumDepth override mismatch"))
+    {
+        rt.DestroyGpuResources(dummyInstance);
+        return false;
+    }
+
+    rt.materials.At(size_t(poolIdx)).particleMedium = EditorParticleMediumType::None;
+    rt.mediumVolumesDirty = true;
+    rt.UploadParticleSystems(dummyInstance, assets, false);
+    const bool clearedOk =
+        Check(g_uploadedMediumVolumes.empty(), "clearing material medium must clear GPU volumes");
+    rt.DestroyGpuResources(dummyInstance);
+    return clearedOk;
+}
+
 } // namespace
 
 int main()
@@ -6568,6 +6866,9 @@ int main()
         TestForceRasterizeAliasModels,
         TestProtectedModelLightsAndRegeneration,
         TestMaterialEmissionScaleByLightBrightness,
+        TestMaterialParticleMediumYamlRoundTrip,
+        TestSceneMaterialMediumVolumesBspLeaves,
+        TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync,
     };
 
     for (TestFn test : kTests)

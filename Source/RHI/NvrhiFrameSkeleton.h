@@ -197,6 +197,8 @@ public:
             uint32_t spawnCount = 0;
             const RhiGpuParticlePass::VolumeSubmission *pVolumes = nullptr;
             uint32_t volumeCount = 0;
+            const QrMediumVolume *pMediumVolumes = nullptr;
+            uint32_t mediumVolumeCount = 0;
             float dt = 0.0f;
             float time = 0.0f;
             float worldUp[3] = { 0.0f, 0.0f, 1.0f };

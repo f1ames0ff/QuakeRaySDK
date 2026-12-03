@@ -147,6 +147,7 @@ void TestBrickResampleAndSpatialFrame()
     burst.renderMode = QR_GPU_PARTICLE_RENDER_NAIL_3D;
     burst.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR_BIT |
                   QR_GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE_BIT;
+    burst.spawnBoxHalfExtents = { { 0.5f, 1.5f, 2.5f } };
     const QrParticleBurstInfo convBurst = frame.ParticleBurst(burst);
     Check(Near(convBurst.origin.data[0], 2.0f) &&
               Near(convBurst.origin.data[1], -1.0f) &&
@@ -161,6 +162,10 @@ void TestBrickResampleAndSpatialFrame()
                   (QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR_BIT |
                    QR_GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE_BIT),
           "SpatialFrame::ParticleBurst mode/flags preservation mismatch");
+    Check(Near(convBurst.spawnBoxHalfExtents.data[0], 1.5f) &&
+              Near(convBurst.spawnBoxHalfExtents.data[1], 0.5f) &&
+              Near(convBurst.spawnBoxHalfExtents.data[2], 2.5f),
+          "SpatialFrame::ParticleBurst spawnBoxHalfExtents axis mapping mismatch");
 }
 
 void TestEditorSpatialScaling()
@@ -173,6 +178,7 @@ void TestEditorSpatialScaling()
     em.burst.speedMax = 200.0f;
     em.burst.sizeStartMin = 4.0f;
     em.burst.sizeStartMax = 8.0f;
+    em.burst.spawnBoxHalfExtents = { { 40.0f, 80.0f, 120.0f } };
     EditorMetersParticleEmitter(em);
 
     Check(Near(em.burst.origin.data[0], 2.0f) &&
@@ -180,11 +186,14 @@ void TestEditorSpatialScaling()
               Near(em.burst.origin.data[2], 3.0f),
           "EditorMetersParticleEmitter origin scale mismatch");
     Check(Near(em.burst.originJitterRadius, 0.5f) &&
+              Near(em.burst.spawnBoxHalfExtents.data[0], 1.0f) &&
+              Near(em.burst.spawnBoxHalfExtents.data[1], 2.0f) &&
+              Near(em.burst.spawnBoxHalfExtents.data[2], 3.0f) &&
               Near(em.burst.speedMin, 1.0f) &&
               Near(em.burst.speedMax, 5.0f) &&
               Near(em.burst.sizeStartMin, 0.1f) &&
               Near(em.burst.sizeStartMax, 0.2f),
-          "EditorMetersParticleEmitter speed/size scale mismatch");
+          "EditorMetersParticleEmitter speed/size/box scale mismatch");
 
     EditorVectorFieldDef vfDef;
     vfDef.kind = QR_VECTOR_FIELD_KIND_CURL_NOISE;
@@ -322,6 +331,150 @@ void TestPublicApiValidation()
     Check(qrCreateVectorField(nullptr, &vf, &outField) == QR_WRONG_INSTANCE, "Expected QR_WRONG_INSTANCE");
     Check(qrDestroyVectorField(nullptr, 1u) == QR_WRONG_INSTANCE, "Expected QR_WRONG_INSTANCE");
     Check(qrSetVectorFieldVolumes(nullptr, 0u, nullptr) == QR_WRONG_INSTANCE, "Expected QR_WRONG_INSTANCE");
+    Check(qrSetMediumVolumes(nullptr, 0u, nullptr) == QR_WRONG_INSTANCE, "Expected QR_WRONG_INSTANCE");
+}
+
+void TestMediumVolumeSpatialMapping()
+{
+    qray::SpatialFrame frame;
+    const QrSpatialConvention conv = {
+        sizeof(QrSpatialConvention),
+        QR_SPATIAL_CONVENTION_VERSION,
+        QR_AXIS_POSITIVE_Y,
+        QR_AXIS_NEGATIVE_X,
+        QR_AXIS_POSITIVE_Z,
+        QR_TRUE,
+        0,
+        {},
+    };
+    Check(frame.Configure(conv), "SpatialFrame::Configure failed for medium test");
+
+    QrMediumVolume vol = {};
+    vol.worldFromLocal.matrix[0][0] = 2.0f;
+    vol.worldFromLocal.matrix[1][1] = 3.0f;
+    vol.worldFromLocal.matrix[2][2] = 4.0f;
+    vol.worldFromLocal.matrix[0][3] = 1.0f;
+    vol.worldFromLocal.matrix[1][3] = 2.0f;
+    vol.worldFromLocal.matrix[2][3] = 3.0f;
+    vol.kind = QR_PARTICLE_MEDIUM_WATER;
+    vol.flowVelocity = { { 4.0f, 0.0f, 0.0f } };
+    vol.turbulenceStrength = 2.5f;
+    vol.turbulenceFrequency = 0.5f;
+
+    const QrMediumVolume mapped = frame.MediumVolume(vol);
+    Check(Near(mapped.worldFromLocal.matrix[0][3], 2.0f), "Medium origin X mismatch");
+    Check(Near(mapped.worldFromLocal.matrix[1][3], -1.0f), "Medium origin Y mismatch");
+    Check(Near(mapped.worldFromLocal.matrix[2][3], 3.0f), "Medium origin Z mismatch");
+    Check(Near(mapped.flowVelocity.data[0], 0.0f), "Medium flow X mismatch");
+    Check(Near(mapped.flowVelocity.data[1], -4.0f), "Medium flow Y mismatch");
+    Check(Near(mapped.flowVelocity.data[2], 0.0f), "Medium flow Z mismatch");
+    Check(Near(mapped.turbulenceStrength, 2.5f), "Medium turbulence strength mismatch");
+    Check(Near(mapped.turbulenceFrequency, 0.5f), "Medium turbulence frequency mismatch");
+
+    QrMediumVolume sentinel = {};
+    sentinel.turbulenceStrength = -1.0f;
+    sentinel.turbulenceFrequency = 0.0f;
+    const QrMediumVolume mappedSentinel = frame.MediumVolume(sentinel);
+    Check(Near(mappedSentinel.turbulenceStrength, -1.0f), "SpatialFrame must preserve negative sentinel");
+    Check(Near(mappedSentinel.turbulenceFrequency, 0.0f), "SpatialFrame must preserve zero sentinel");
+}
+
+void TestMediumVolumeEditorMeters()
+{
+    QrMediumVolume qVol = {};
+    qVol.worldFromLocal.matrix[0][0] = 80.0f;
+    qVol.worldFromLocal.matrix[0][3] = 40.0f;
+    qVol.worldFromLocal.matrix[1][3] = -80.0f;
+    qVol.worldFromLocal.matrix[2][3] = 120.0f;
+    qVol.flowVelocity = { { 40.0f, -80.0f, 120.0f } };
+    qVol.turbulenceStrength = 20.0f;
+    qVol.turbulenceFrequency = 0.025f;
+    EditorMetersMediumVolume(qVol);
+    Check(Near(qVol.worldFromLocal.matrix[0][0], 2.0f), "EditorMetersMediumVolume scale X mismatch");
+    Check(Near(qVol.worldFromLocal.matrix[0][3], 1.0f), "EditorMetersMediumVolume pos X mismatch");
+    Check(Near(qVol.worldFromLocal.matrix[1][3], -2.0f), "EditorMetersMediumVolume pos Y mismatch");
+    Check(Near(qVol.worldFromLocal.matrix[2][3], 3.0f), "EditorMetersMediumVolume pos Z mismatch");
+    Check(Near(qVol.flowVelocity.data[0], 1.0f), "EditorMetersMediumVolume flow X mismatch");
+    Check(Near(qVol.flowVelocity.data[1], -2.0f), "EditorMetersMediumVolume flow Y mismatch");
+    Check(Near(qVol.flowVelocity.data[2], 3.0f), "EditorMetersMediumVolume flow Z mismatch");
+    Check(Near(qVol.turbulenceStrength, 0.5f), "EditorMetersMediumVolume turbStrength mismatch");
+    Check(Near(qVol.turbulenceFrequency, 1.0f), "EditorMetersMediumVolume turbFreq mismatch");
+
+    QrMediumVolume qSentinel = {};
+    qSentinel.turbulenceStrength = -1.0f;
+    qSentinel.turbulenceFrequency = 0.0f;
+    EditorMetersMediumVolume(qSentinel);
+    Check(Near(qSentinel.turbulenceStrength, -1.0f), "EditorMeters must preserve negative sentinel");
+    Check(Near(qSentinel.turbulenceFrequency, 0.0f), "EditorMeters must preserve zero sentinel");
+}
+
+void TestMediumVolumeSpatialAndEditorScaling()
+{
+    TestMediumVolumeSpatialMapping();
+    TestMediumVolumeEditorMeters();
+}
+
+void TestMediumPresetBursts()
+{
+    const float origin[3] = { 0.0f, 0.0f, 16.0f };
+    const float normal[3] = { 0.0f, 0.0f, 1.0f };
+    std::vector<QrParticleBurstInfo> blood;
+    BuildEditorPresetBurstsQuakeUnits(EditorParticlePreset::QuakeRetroBlood, origin, normal, 1u, 1.0f, blood);
+    Check(blood.size() == 1u, "QuakeRetroBlood expected 1 burst");
+    Check((blood[0].flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT) != 0u,
+          "QuakeRetroBlood must enable AFFECTED_BY_MEDIA");
+    Check((blood[0].flags & QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT) != 0u,
+          "QuakeRetroBlood must enable NO_FLOOR_REST_IN_LIQUID");
+    Check(blood[0].mediumResponse.buoyancy > 1.0f, "QuakeRetroBlood buoyancy mismatch");
+    Check(blood[0].mediumResponse.hazardDecayRate > 1.0f, "QuakeRetroBlood hazardDecayRate mismatch");
+
+    std::vector<QrParticleBurstInfo> fire;
+    BuildEditorPresetBurstsQuakeUnits(EditorParticlePreset::FireEmbers, origin, normal, 1u, 1.0f, fire);
+    Check(fire.size() == 1u, "FireEmbers expected 1 burst");
+    Check((fire[0].flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT) != 0u,
+          "FireEmbers must enable AFFECTED_BY_MEDIA");
+    Check((fire[0].flags & QR_GPU_PARTICLE_FLAG_EXTINGUISH_IN_LIQUID_BIT) != 0u,
+          "FireEmbers must enable EXTINGUISH_IN_LIQUID");
+    Check(fire[0].mediumResponse.quenchRate >= 10.0f, "FireEmbers quenchRate mismatch");
+    Check(Near(fire[0].mediumResponse.hazardDecayRate, 0.0f), "FireEmbers hazardDecayRate mismatch");
+}
+
+void TestMediumEmitterYamlRoundTrip()
+{
+    EditorParticleEmitterDef em;
+    ApplyEditorParticlePreset(EditorParticlePreset::QuakeRetroBlood, em);
+    em.name = "custom_bubble";
+    em.popOnLiquidExit = true;
+    em.floatOnSurface = true;
+    em.buoyancy = 1.45f;
+    em.mediumDragScale = 2.25f;
+    em.quenchRate = 7.5f;
+    em.hazardDecayRate = 3.25f;
+    em.entrySpeedRetention = 0.65f;
+    em.mediumTurbulenceScale = 1.75f;
+
+    std::string yaml = "e1m2:\n  fog:\n    density: 0\n";
+    MergeEditorLevelParticlesYaml(yaml, "e1m2", { em }, {});
+    std::vector<EditorParticleEmitterDef> parsedEm;
+    std::vector<EditorVectorFieldDef> parsedVf;
+    ReadEditorLevelParticlesYaml(yaml, "e1m2", parsedEm, parsedVf);
+    Check(parsedEm.size() == 1u, "YAML medium round-trip expected 1 emitter");
+    Check(parsedEm[0].affectedByMedia, "YAML affectedByMedia mismatch");
+    Check(parsedEm[0].popOnLiquidExit, "YAML popOnLiquidExit mismatch");
+    Check(parsedEm[0].floatOnSurface, "YAML floatOnSurface mismatch");
+    Check(parsedEm[0].noFloorRestInLiquid, "YAML noFloorRestInLiquid mismatch");
+    Check(Near(parsedEm[0].buoyancy, 1.45f, 1e-3f), "YAML buoyancy mismatch");
+    Check(Near(parsedEm[0].mediumDragScale, 2.25f, 1e-3f), "YAML mediumDragScale mismatch");
+    Check(Near(parsedEm[0].quenchRate, 7.5f, 1e-3f), "YAML quenchRate mismatch");
+    Check(Near(parsedEm[0].hazardDecayRate, 3.25f, 1e-3f), "YAML hazardDecayRate mismatch");
+    Check(Near(parsedEm[0].entrySpeedRetention, 0.65f, 1e-3f), "YAML entrySpeedRetention mismatch");
+    Check(Near(parsedEm[0].mediumTurbulenceScale, 1.75f, 1e-3f), "YAML mediumTurbulenceScale mismatch");
+}
+
+void TestMediumPresetsAndYamlRoundTrip()
+{
+    TestMediumPresetBursts();
+    TestMediumEmitterYamlRoundTrip();
 }
 
 void TestRotationMathAndVectorFieldAxis()
@@ -563,6 +716,124 @@ void TestAutoNearestLightStyleAndYamlRoundTrip()
           "NONE mode must not emit light_style keys into YAML");
 }
 
+void CheckSplashMonotonicity(EditorParticleMediumType liquid, bool expectZeroEmission)
+{
+    EditorLiquidSplashParams smallP;
+    smallP.liquid = liquid;
+    smallP.sizeScale = 0.25f;
+    smallP.impactEnergy = 0.85f;
+    EditorLiquidSplashParams medP = smallP;
+    medP.sizeScale = 1.0f;
+    medP.impactEnergy = 1.0f;
+    EditorLiquidSplashParams largeP = smallP;
+    largeP.sizeScale = 2.8f;
+    largeP.impactEnergy = 1.6f;
+
+    std::vector<QrParticleBurstInfo> bSmall, bMed, bLarge;
+    BuildEditorLiquidSplashBurstsQuakeUnits(smallP, bSmall);
+    BuildEditorLiquidSplashBurstsQuakeUnits(medP, bMed);
+    BuildEditorLiquidSplashBurstsQuakeUnits(largeP, bLarge);
+    Check(bSmall.size() == 3u && bMed.size() == 3u && bLarge.size() == 3u,
+          "Liquid splash must emit 3 coordinated layers");
+
+    const QrParticleBurstInfo &s0 = bSmall[0];
+    const QrParticleBurstInfo &m0 = bMed[0];
+    const QrParticleBurstInfo &l0 = bLarge[0];
+    Check(s0.count < m0.count && m0.count < l0.count, "Splash droplet count must scale monotonically");
+    Check(s0.speedMax < m0.speedMax && m0.speedMax < l0.speedMax, "Splash speed must scale monotonically");
+    Check(s0.sizeStartMax < m0.sizeStartMax && m0.sizeStartMax < l0.sizeStartMax,
+          "Splash droplet size must scale monotonically");
+    Check(s0.originJitterRadius < m0.originJitterRadius && m0.originJitterRadius < l0.originJitterRadius,
+          "Splash ring radius must scale monotonically");
+
+    if (expectZeroEmission)
+    {
+        for (const QrParticleBurstInfo &layer : bLarge)
+        {
+            Check(Near(layer.emission, 0.0f) &&
+                      (layer.flags & QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT) == 0u &&
+                      (layer.flags & QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT) == 0u,
+                  "Water/Acid splash layers must stay strictly non-emissive");
+        }
+    }
+    else
+    {
+        Check(l0.emission > 10.0f && bLarge[1].renderMode == QR_GPU_PARTICLE_RENDER_SPARK,
+              "Lava splash must carry incandescent emission + spark layer");
+    }
+}
+
+void VerifyRainDripAndSmokePresets()
+{
+    EditorParticleEmitterDef rain;
+    ApplyEditorParticlePreset(EditorParticlePreset::WeatherRain, rain);
+    Check(Near(rain.sizeStartMinUnits, rain.sizeStartMaxUnits) && Near(rain.sizeEndScale, 1.0f) &&
+              rain.shatterOnCollision && rain.spawnBoxHalfExtents[0] > 0.0f && rain.direction[2] < -0.5f,
+          "WeatherRain preset must have uniform drop size, box spawn, and shatterOnCollision");
+
+    EditorParticleEmitterDef drip;
+    ApplyEditorParticlePreset(EditorParticlePreset::WaterDrip, drip);
+    Check(Near(drip.sizeStartMinUnits, drip.sizeStartMaxUnits) && drip.shatterOnCollision &&
+              drip.direction[2] < -0.5f,
+          "WaterDrip preset must have uniform drop size and shatterOnCollision");
+
+    EditorParticleEmitterDef smoke;
+    ApplyEditorParticlePreset(EditorParticlePreset::VolumetricSmoke, smoke);
+    Check(smoke.softDepthFade && smoke.spawnBoxHalfExtents[2] > 0.0f && Near(smoke.emission, 0.0f),
+          "VolumetricSmoke preset must enable softDepthFade and box spawn");
+}
+
+void VerifyModParticleYamlRoundTrip()
+{
+    EditorParticleEmitterDef rain;
+    ApplyEditorParticlePreset(EditorParticlePreset::WeatherRain, rain);
+    rain.name = "ad_courtyard_rain";
+    rain.killOnCollision = true;
+    rain.killOnLiquidEntry = true;
+
+    EditorParticleEmitterDef smoke;
+    ApplyEditorParticlePreset(EditorParticlePreset::VolumetricSmoke, smoke);
+
+    std::string yaml = "ad_map:\n  fog:\n    density: 0\n";
+    MergeEditorLevelParticlesYaml(yaml, "ad_map", { rain, smoke }, {});
+    Check(yaml.find("spawn_box_half_extents") != std::string::npos &&
+              yaml.find("shatter_on_collision: 1") != std::string::npos &&
+              yaml.find("soft_depth_fade: 1") != std::string::npos,
+          "YAML missing new box/shatter/soft_depth_fade keys");
+
+    std::vector<EditorParticleEmitterDef> loaded;
+    std::vector<EditorVectorFieldDef> loadedVf;
+    ReadEditorLevelParticlesYaml(yaml, "ad_map", loaded, loadedVf);
+    Check(loaded.size() == 2u &&
+              Near(loaded[0].spawnBoxHalfExtents[0], 128.0f) &&
+              loaded[0].shatterOnCollision && loaded[0].killOnCollision &&
+              loaded[0].killOnLiquidEntry && loaded[1].softDepthFade,
+          "YAML round-trip mismatch for box/shatter/soft_depth_fade fields");
+}
+
+void TestLiquidSplashesRainShatterAndModPresets()
+{
+    CheckSplashMonotonicity(EditorParticleMediumType::Water, true);
+    CheckSplashMonotonicity(EditorParticleMediumType::Slime, true);
+    CheckSplashMonotonicity(EditorParticleMediumType::Lava, false);
+
+    // Acid splash uses main acidColor aesthetic (yellow-green olive, stronger G than B, 0 emission).
+    const float customAcid[3] = { 122.0f / 255.0f, 143.0f / 255.0f, 21.0f / 255.0f };
+    EditorLiquidSplashParams acidP;
+    acidP.liquid = EditorParticleMediumType::Slime;
+    acidP.acidColor = customAcid;
+    acidP.emissionScale = 4.0f;
+    std::vector<QrParticleBurstInfo> acidBursts;
+    BuildEditorLiquidSplashBurstsQuakeUnits(acidP, acidBursts);
+    Check(acidBursts[0].colorStart.data[1] > acidBursts[0].colorStart.data[0] &&
+              acidBursts[0].colorStart.data[0] > acidBursts[0].colorStart.data[2] &&
+              Near(acidBursts[0].emission, 0.0f),
+          "Acid splash color must match main acid olive ratio with 0 emission even if emissionScale > 1");
+
+    VerifyRainDripAndSmokePresets();
+    VerifyModParticleYamlRoundTrip();
+}
+
 } // namespace
 
 int main()
@@ -578,6 +849,9 @@ int main()
         TestExplosionHdrPresetAndEmissionScale();
         TestStepEmitterFlickerAndModulateModes();
         TestAutoNearestLightStyleAndYamlRoundTrip();
+        TestMediumVolumeSpatialAndEditorScaling();
+        TestMediumPresetsAndYamlRoundTrip();
+        TestLiquidSplashesRainShatterAndModPresets();
         std::cout << "qray_gpu_particles_tests: all checks passed\n";
         return 0;
     }

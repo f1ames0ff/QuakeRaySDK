@@ -5,7 +5,8 @@
 [0] offset 0 v4(float32)
 [1] offset 16 v4(uint32)
 [2] offset 32 v4(float32)
-[3] offset 48 array[16](struct) stride 144
+[3] offset 48 v4(uint32)
+[4] offset 64 array[16](struct) stride 144
   [0] offset 0 v4(float32)
   [1] offset 16 v4(float32)
   [2] offset 32 v4(float32)
@@ -25,10 +26,29 @@
 [5] offset 80 v4(float32)
 [6] offset 96 v4(uint32)
 [7] offset 112 v4(float32)
+[8] offset 128 v4(float32)
 === block set 0 binding 2
 
 [0] offset 0 array[](uint32) stride 4
 === block set 0 binding 3
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 0 binding 6
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
+[4] offset 64 v4(float32)
+[5] offset 80 v4(float32)
+=== block set 0 binding 7
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
+[4] offset 64 v4(uint32)
+=== block set 0 binding 8
 
 [0] offset 0 array[](uint32) stride 4
 === block set 1 binding 0
@@ -262,6 +282,18 @@ UniformConstant
 sampler
 === descriptor set 0 binding 5: storage class
 UniformConstant
+=== descriptor set 0 binding 6
+struct nonwritable
+=== descriptor set 0 binding 6: storage class
+StorageBuffer
+=== descriptor set 0 binding 7
+struct
+=== descriptor set 0 binding 7: storage class
+StorageBuffer
+=== descriptor set 0 binding 8
+struct
+=== descriptor set 0 binding 8: storage class
+StorageBuffer
 === descriptor set 1 binding 0
 struct
 === descriptor set 1 binding 0: storage class
