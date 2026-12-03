@@ -26,6 +26,7 @@
 #include "HaltonSequence.h"
 #include "LightShaftMath.h"
 #include "Matrix.h"
+#include "ProceduralSkyMath.h"
 #include "RenderResolutionHelper.h"
 #include "SamplerFilterPolicy.h"
 #include "QrException.h"
@@ -1981,6 +1982,11 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
             rhiCloudsPass.get(), clouds, cloudsShadow, cloudsQuality, volumeEnabled, cloudUniform);
 
         sky.proceduralSkyParams = p;
+        PopulateProceduralSkyCelestialUniform(p, globalUniform->skyType, false, cloudUniform);
+    }
+    else
+    {
+        PopulateProceduralSkyCelestialUniform({}, SKY_TYPE_COLOR, true, uniform->GetData());
     }
 
     if (!pendingScreenshotPath.empty())

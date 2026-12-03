@@ -662,6 +662,14 @@ GLOBAL_UNIFORM_MEMBERS = [
     (UINT32, 1, "__pad7",                         1),
     (UINT32, 1, "__pad8",                         1),
     (UINT32, 1, "__pad9",                         1),
+    (UINT32, 1, "__pad10",                        1),
+
+    (FLOAT32, 4, "proceduralSkySunDirRadius",     1),
+    (FLOAT32, 4, "proceduralSkySunColorMode",     1),
+    (FLOAT32, 4, "proceduralSkyMoonDirRadius",    1),
+    (FLOAT32, 4, "proceduralSkyMoonColorPhase",   1),
+    (FLOAT32, 4, "proceduralSkyStarParams",       1),
+    (FLOAT32, 4, "proceduralSkyAtmoExtinction",   1),
 ]
 
 GEOM_INSTANCE_MEMBERS = [

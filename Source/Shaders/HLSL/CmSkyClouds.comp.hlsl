@@ -118,27 +118,22 @@ float cloudCoarseTau(CloudLayer layer, float3 p, float3 lightDir)
     return cloudOpticalDepth(layer, col);
 }
 
+groupshared float3 gs_zenithAmbient;
+groupshared float3 gs_horizSunward;
+groupshared float3 gs_horizAway;
+groupshared float3 gs_sunTransBot;
+groupshared float3 gs_sunTransMid;
+groupshared float3 gs_sunTransTop;
+groupshared float3 gs_moonTransMid;
+
 [numthreads(16, 16, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID)
+void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
 {
     const int3 ipos = (int3)dispatchThreadID;
 
     uint sizeX, sizeY, elements;
     cloudCubemapOut.GetDimensions(sizeX, sizeY, elements);
     const int2 size = int2(sizeX, sizeY);
-
-    const int face = ipos.z + (int)(params.cloudMarch.y + 0.5);
-    if (ipos.x >= size.x || ipos.y >= size.y || face >= 6)
-    {
-        return;
-    }
-
-    float3 right   = params.faceBasis[face * 3 + 0].xyz;
-    float3 up      = params.faceBasis[face * 3 + 1].xyz;
-    float3 forward = params.faceBasis[face * 3 + 2].xyz;
-
-    float2 ndc = ((float2)ipos.xy + 0.5) / (float2)size * 2.0 - 1.0;
-    float3 dir = normalize(ndc.x * right + (-ndc.y) * up + forward);
 
     float opacity  = clamp(params.skyParams.y, 0.0, 1.0);
     bool  aaaMode  = params.skyColor.w > 0.5;
@@ -154,14 +149,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     layer.time      = params.cloudColor.w;
     cloudPrepareLayer(layer);
 
-    int viewSteps = clamp((int)(params.cloudMarch.x + 0.5), 8, 256);
-    float phaseG  = clamp(params.cloudMarch.w, 0.0, 0.95);
-
-    uint volumeX, volumeY, volumeZ;
-    cloudShadowMap.GetDimensions(volumeX, volumeY, volumeZ);
-    int sunSlices = (int)volumeZ;
-
-    float3 albedo = max(params.cloudColor.xyz, float3(0.0, 0.0, 0.0));
     float3 sunDir = dot(params.sunDirection.xyz, params.sunDirection.xyz) > 1.0e-8
         ? normalize(params.sunDirection.xyz)
         : float3(0.0, 0.0, 1.0);
@@ -179,20 +166,64 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     bool sunActive = sunLight > 0.5 &&
                      (!aaaMode || atmoHorizonMask(layer.altitude + layer.thickness, sunDir) > 0.0);
 
-    float3 zenithAmbient = (float3)0.0;
-    float3 horizSunward = (float3)0.0;
-    float3 horizAway = (float3)0.0;
-    if (aaaMode)
+    // Compute per-workgroup ambient & 3-altitude light transmittance before the bounds early-out
+    // so every lane in partial edge groups reaches GroupMemoryBarrierWithGroupSync cleanly.
+    if (groupIndex == 0u)
     {
-        float3 sunTintRaw = max(params.sunTint.xyz, (float3)0.0) * max(params.sunTint.w, 0.0);
-        evalCloudSkyAmbient(sunDir, sunActive ? 1.0 : 0.0, sunTintRaw,
-                            moonDir, moonActive ? 1.0 : 0.0, moonBase,
-                            atmo, zenithAmbient, horizSunward, horizAway);
-        float skyScale = max(params.cloudLayer.w, 0.0);
-        zenithAmbient *= skyScale;
-        horizSunward *= skyScale;
-        horizAway *= skyScale;
+        if (aaaMode)
+        {
+            float3 sunTintRaw = max(params.sunTint.xyz, (float3)0.0) * max(params.sunTint.w, 0.0);
+            evalCloudSkyAmbient(sunDir, sunActive ? 1.0 : 0.0, sunTintRaw,
+                                moonDir, moonActive ? 1.0 : 0.0, moonBase,
+                                atmo, gs_zenithAmbient, gs_horizSunward, gs_horizAway);
+            float skyScale = max(params.cloudLayer.w, 0.0);
+            gs_zenithAmbient *= skyScale;
+            gs_horizSunward *= skyScale;
+            gs_horizAway *= skyScale;
+
+            gs_sunTransBot = sunActive ? evalSunTransmittanceAtAltitude(layer.altitude, sunDir, atmo) : (float3)0.0;
+            gs_sunTransMid = sunActive ? evalSunTransmittanceAtAltitude(layer.altitude + 0.5 * layer.thickness, sunDir, atmo) : (float3)0.0;
+            gs_sunTransTop = sunActive ? evalSunTransmittanceAtAltitude(layer.altitude + layer.thickness, sunDir, atmo) : (float3)0.0;
+            gs_moonTransMid = moonActive ? evalSunTransmittanceAtAltitude(layer.altitude + 0.5 * layer.thickness, moonDir, atmo) : (float3)0.0;
+        }
+        else
+        {
+            gs_zenithAmbient = (float3)0.0;
+            gs_horizSunward = (float3)0.0;
+            gs_horizAway = (float3)0.0;
+            gs_sunTransBot = (float3)1.0;
+            gs_sunTransMid = (float3)1.0;
+            gs_sunTransTop = (float3)1.0;
+            gs_moonTransMid = (float3)1.0;
+        }
     }
+    GroupMemoryBarrierWithGroupSync();
+
+    const int face = ipos.z + (int)(params.cloudMarch.y + 0.5);
+    if (ipos.x >= size.x || ipos.y >= size.y || face >= 6)
+    {
+        return;
+    }
+
+    float3 right   = params.faceBasis[face * 3 + 0].xyz;
+    float3 up      = params.faceBasis[face * 3 + 1].xyz;
+    float3 forward = params.faceBasis[face * 3 + 2].xyz;
+
+    float2 ndc = ((float2)ipos.xy + 0.5) / (float2)size * 2.0 - 1.0;
+    float3 dir = normalize(ndc.x * right + (-ndc.y) * up + forward);
+
+    int viewSteps = clamp((int)(params.cloudMarch.x + 0.5), 8, 256);
+    float phaseG  = clamp(params.cloudMarch.w, 0.0, 0.95);
+
+    uint volumeX, volumeY, volumeZ;
+    cloudShadowMap.GetDimensions(volumeX, volumeY, volumeZ);
+    int sunSlices = (int)volumeZ;
+
+    float3 albedo = max(params.cloudColor.xyz, float3(0.0, 0.0, 0.0));
+
+    float3 zenithAmbient = gs_zenithAmbient;
+    float3 horizSunward = gs_horizSunward;
+    float3 horizAway = gs_horizAway;
 
     float3 legacySunColor = params.sunDiscColor.xyz * max(params.cloudLayer.z, 0.0) * (sunLight > 0.5 ? sunLight : 0.0);
     float3 legacySkyLight = max(params.skyColor.xyz, float3(0.0, 0.0, 0.0)) * max(params.cloudLayer.w, 0.0);
@@ -281,9 +312,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                         : (blend >= 1.0 && mapTau >= 0.0 ? mapTau : marchTau);
                     float sunVisibility = exp(-sunTau);
 
+                    float hClamped = clamp(h, 0.0, 1.0);
+                    float3 sunTransAtH = hClamped < 0.5
+                        ? lerp(gs_sunTransBot, gs_sunTransMid, hClamped * 2.0)
+                        : lerp(gs_sunTransMid, gs_sunTransTop, (hClamped - 0.5) * 2.0);
                     float rim = lerp(1.0, powder, clamp(-muSun, 0.0, 1.0));
                     float3 sunColorHere = aaaMode
-                        ? aaaSunBase * evalSunTransmittanceAtAltitude(p.z, sunDir, atmo)
+                        ? aaaSunBase * sunTransAtH
                         : legacySunColor;
 
                     light += sunColorHere * (sunVisibility * sunPhase * rim +
@@ -295,7 +330,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                     float moonTau = cloudCoarseTau(layer, p, moonDir);
                     float moonVis = exp(-moonTau);
                     float moonRim = lerp(1.0, powder, clamp(-muMoon, 0.0, 1.0));
-                    float3 moonColorHere = moonBase * evalSunTransmittanceAtAltitude(p.z, moonDir, atmo) * 0.055;
+                    float3 moonColorHere = moonBase * gs_moonTransMid * 0.055;
                     light += moonColorHere * (moonVis * moonPhaseFn * moonRim +
                                               cloudMultiScatter(moonTau, moonMultiPhase));
                 }

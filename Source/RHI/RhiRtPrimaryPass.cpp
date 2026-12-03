@@ -283,6 +283,8 @@ RhiRtPrimaryPass::~RhiRtPrimaryPass()
     renderCubemapSet = nullptr;
     renderCubemapSetSampler = nullptr;
     renderCubemapSampler = nullptr;
+    renderEnvCubemapSetTexture = nullptr;
+    renderEnvCubemapTexture = nullptr;
     renderCubemapSetTexture = nullptr;
     renderCubemapTexture = nullptr;
     dummyCubemapSampler = nullptr;
@@ -466,15 +468,14 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
         cubemapLayout = device->createBindlessLayout(desc);
     }
     {
-        // Set 8: `renderCubemap` is a single cube at raw binding 0 and its sampler at raw binding 2
-        // (BINDING_RENDER_CUBEMAP / BINDING_RENDER_CUBEMAP_SAMPLER; the env cube at 1/3 is not in
-        // the raygen's interface, so the layout stays partial). A sampler offset of 0 keeps the
-        // slot as the raw binding.
+        // Set 8: visible + env cubemaps at raw 0/1 and their samplers at raw 2/3.
         nvrhi::BindingLayoutDesc desc;
         desc.visibility = nvrhi::ShaderType::AllRayTracing;
         desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setSamplerOffset(0));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_RENDER_CUBEMAP));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_RENDER_CUBEMAP_ENV));
         desc.addItem(nvrhi::BindingLayoutItem::Sampler(BINDING_RENDER_CUBEMAP_SAMPLER));
+        desc.addItem(nvrhi::BindingLayoutItem::Sampler(BINDING_RENDER_CUBEMAP_ENV_SAMPLER));
 
         renderCubemapLayout = device->createBindingLayout(desc);
     }
@@ -555,14 +556,8 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
             }
         }
 
-        nvrhi::BindingSetDesc setDesc;
-        setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_RENDER_CUBEMAP, dummyCubemapTexture));
-        setDesc.addItem(nvrhi::BindingSetItem::Sampler(BINDING_RENDER_CUBEMAP_SAMPLER, dummyCubemapSampler));
-
-        renderCubemapSet = device->createBindingSet(setDesc, renderCubemapLayout);
-        if (renderCubemapSet == nullptr)
+        if (!PrepareRenderCubemapSet())
         {
-            LogMessage(print, "Warning: RHI: failed to create the primary RT pass render-cubemap set");
             return false;
         }
     }
@@ -699,21 +694,23 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
     return true;
 }
 
-void RhiRtPrimaryPass::SetRenderCubemap(nvrhi::ITexture *pCubemap, nvrhi::ISampler *pSampler)
+void RhiRtPrimaryPass::SetRenderCubemaps(nvrhi::ITexture *pCubemap,
+                                           nvrhi::ITexture *pEnvCubemap,
+                                           nvrhi::ISampler *pSampler)
 {
-    if (pCubemap == nullptr || pSampler == nullptr)
+    if (pCubemap == nullptr || pEnvCubemap == nullptr || pSampler == nullptr)
     {
-        // The placeholder fallback: the module keeps its 1x1 dummy in set 8 until a valid pair
-        // arrives (or again after a null call).
+        // The placeholder fallback: the module keeps its 1x1 dummy in set 8 until valid pairs
+        // arrive (or again after a null call).
         renderCubemapTexture = nullptr;
+        renderEnvCubemapTexture = nullptr;
         renderCubemapSampler = nullptr;
         return;
     }
 
-    // The shape of the procedural-sky module's cube, which is the engine render cubemap's: see
-    // IsRenderCubemapDesc. A desc outside it is a host-side mistake, not a per-frame condition:
-    // it is refused with a one-shot warning and the placeholder stays in place.
-    if (!IsRenderCubemapDesc(pCubemap->getDesc()))
+    // The shape of the procedural-sky module's cubes: see IsRenderCubemapDesc. A desc outside it is
+    // refused with a one-shot warning and the placeholder stays in place.
+    if (!IsRenderCubemapDesc(pCubemap->getDesc()) || !IsRenderCubemapDesc(pEnvCubemap->getDesc()))
     {
         if (!warnedBadRenderCubemap)
         {
@@ -722,6 +719,7 @@ void RhiRtPrimaryPass::SetRenderCubemap(nvrhi::ITexture *pCubemap, nvrhi::ISampl
                               "six-layer RGBA16F TextureCube with square faces and at least eleven mips");
         }
         renderCubemapTexture = nullptr;
+        renderEnvCubemapTexture = nullptr;
         renderCubemapSampler = nullptr;
         return;
     }
@@ -734,6 +732,7 @@ void RhiRtPrimaryPass::SetRenderCubemap(nvrhi::ITexture *pCubemap, nvrhi::ISampl
     }
 
     renderCubemapTexture = pCubemap;
+    renderEnvCubemapTexture = pEnvCubemap;
     renderCubemapSampler = pSampler;
 }
 
@@ -1185,14 +1184,18 @@ bool RhiRtPrimaryPass::PrepareRenderCubemapSet()
     // exactly the placeholder state of the set Create built, so the first Render is a no-op until
     // the setter changes something. The replaced set goes through the retire queue, so a list that
     // is still executing keeps its descriptors alive.
-    const bool usePlaceholder = renderCubemapTexture == nullptr;
+    const bool usePlaceholder =
+        renderCubemapTexture == nullptr || renderEnvCubemapTexture == nullptr || renderCubemapSampler == nullptr;
     nvrhi::ITexture *const texture =
         usePlaceholder ? dummyCubemapTexture.Get() : renderCubemapTexture.Get();
+    nvrhi::ITexture *const envTexture =
+        usePlaceholder ? dummyCubemapTexture.Get() : renderEnvCubemapTexture.Get();
     nvrhi::ISampler *const sampler =
         usePlaceholder ? dummyCubemapSampler.Get() : renderCubemapSampler.Get();
 
     if (renderCubemapSet != nullptr &&
         renderCubemapSetTexture == renderCubemapTexture.Get() &&
+        renderEnvCubemapSetTexture == renderEnvCubemapTexture.Get() &&
         renderCubemapSetSampler == renderCubemapSampler.Get())
     {
         return true;
@@ -1206,7 +1209,9 @@ bool RhiRtPrimaryPass::PrepareRenderCubemapSet()
 
     nvrhi::BindingSetDesc setDesc;
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_RENDER_CUBEMAP, texture));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_RENDER_CUBEMAP_ENV, envTexture));
     setDesc.addItem(nvrhi::BindingSetItem::Sampler(BINDING_RENDER_CUBEMAP_SAMPLER, sampler));
+    setDesc.addItem(nvrhi::BindingSetItem::Sampler(BINDING_RENDER_CUBEMAP_ENV_SAMPLER, sampler));
 
     renderCubemapSet = device->createBindingSet(setDesc, renderCubemapLayout);
 
@@ -1217,6 +1222,7 @@ bool RhiRtPrimaryPass::PrepareRenderCubemapSet()
     }
 
     renderCubemapSetTexture = renderCubemapTexture.Get();
+    renderEnvCubemapSetTexture = renderEnvCubemapTexture.Get();
     renderCubemapSetSampler = renderCubemapSampler.Get();
     return true;
 }
