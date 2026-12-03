@@ -623,6 +623,11 @@ QrResult qrSetVectorFieldVolumes(QrInstance qrInstance, uint32_t count, const Qr
     return CallParticleApi(qrInstance, &VulkanDevice::SetVectorFieldVolumes, count, pVolumes);
 }
 
+QrResult qrSetMediumVolumes(QrInstance qrInstance, uint32_t count, const QrMediumVolume *pVolumes)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::SetMediumVolumes, count, pVolumes);
+}
+
 QrResult qrUploadDistortions(QrInstance qrInstance, uint32_t count, const QrDistortionPrimitive *pPrimitives)
 {
     return Call(qrInstance, &VulkanDevice::UploadDistortions, count, pPrimitives);

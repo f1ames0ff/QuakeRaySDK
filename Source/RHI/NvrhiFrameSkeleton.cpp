@@ -1304,6 +1304,8 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
     sim.spawnCount = sky.gpuParticles.spawnCount;
     sim.pVolumes = sky.gpuParticles.pVolumes;
     sim.volumeCount = sky.gpuParticles.volumeCount;
+    sim.pMediumVolumes = sky.gpuParticles.pMediumVolumes;
+    sim.mediumVolumeCount = sky.gpuParticles.mediumVolumeCount;
     sim.dt = sky.gpuParticles.dt;
     sim.time = sky.gpuParticles.time;
     sim.worldUp[0] = sky.gpuParticles.worldUp[0];

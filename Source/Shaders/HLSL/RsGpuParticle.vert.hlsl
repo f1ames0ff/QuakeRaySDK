@@ -133,6 +133,7 @@ void main(
     [[vk::location(2)]] out float3 outLit         : TEXCOORD1,
     [[vk::location(3)]] out float3 outNormal      : TEXCOORD2,
     [[vk::location(4)]] out float4 outMeta        : TEXCOORD3,
+    [[vk::location(5)]] out float2 outSoftDepth   : TEXCOORD4,
     out float4 outPosition : SV_Position)
 {
     const uint bucket     = drawPush.mode;
@@ -297,10 +298,14 @@ void main(
         }
     }
 
-    outColor    = col;
-    outUv       = uv;
-    outLit      = lit;
-    outNormal   = worldNormal;
-    outMeta     = float4(float(bucket), float(p.meta.y), p.sizeAndStretch.w, float(p.meta.w & 0xFFFFu));
-    outPosition = mul(drawPush.viewProj, float4(worldPos, 1.0));
+    const float camDist = length(worldPos - globalUniform.cameraPosition.xyz);
+    const float softRange = (flags & GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE) != 0u ? max(curSize * 0.85, 0.08) : 0.0;
+
+    outColor     = col;
+    outUv        = uv;
+    outLit       = lit;
+    outNormal    = worldNormal;
+    outMeta      = float4(float(bucket), float(p.meta.y), p.sizeAndStretch.w, float(p.meta.w & 0xFFFFu));
+    outSoftDepth = float2(camDist, softRange);
+    outPosition  = mul(drawPush.viewProj, float4(worldPos, 1.0));
 }

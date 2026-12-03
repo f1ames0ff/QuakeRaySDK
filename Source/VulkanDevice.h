@@ -166,6 +166,7 @@ public:
     QrResult CreateVectorField(const QrVectorFieldCreateInfo *pCreateInfo, QrVectorField *pResult);
     QrResult DestroyVectorField(QrVectorField vectorField);
     QrResult SetVectorFieldVolumes(uint32_t count, const QrVectorFieldVolume *pVolumes);
+    QrResult SetMediumVolumes(uint32_t count, const QrMediumVolume *pVolumes);
 
     void CreateMaterial(const QrMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
     void CreateAnimatedMaterial(const QrAnimatedMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
@@ -393,6 +394,7 @@ private:
     std::unordered_map<QrVectorField, uint32_t> vectorFieldSlots;
     std::vector<QrVectorFieldVolume>                      activeVectorFieldVolumes;
     std::vector<uint32_t>                                 activeVectorFieldAtlasSlots;
+    std::vector<QrMediumVolume>                           activeMediumVolumes;
     std::vector<QrParticleEmitterInfo>                    activeParticleEmitters;
     std::vector<RhiGpuParticlePass::EmitterRuntimeState>  activeEmitterStates;
     std::vector<uint32_t>                                 activeEmitterTextureIndices;

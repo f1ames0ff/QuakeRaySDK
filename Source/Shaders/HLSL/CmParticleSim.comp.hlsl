@@ -26,6 +26,7 @@ struct ParticleSimParams_BT
     float4              worldUpAndDt;
     uint4               counts;
     float4              timeAndGravity;
+    uint4               shatterInfo;
     ShVectorFieldVolume volumes[MAX_GPU_VECTOR_FIELD_VOLUMES];
 };
 
@@ -35,8 +36,133 @@ struct ParticleSimParams_BT
 [[vk::binding(3, 0)]] RWStructuredBuffer<uint> renderIndices;
 [[vk::binding(4, 0)]] Texture3D<float4> vectorFieldAtlas;
 [[vk::binding(5, 0)]] SamplerState vectorFieldSampler;
+[[vk::binding(6, 0)]] StructuredBuffer<ShMediumVolume> mediumVolumes;
+[[vk::binding(7, 0)]] RWStructuredBuffer<ShParticleShatterEvent> shatterEvents;
+[[vk::binding(8, 0)]] RWStructuredBuffer<uint> shatterCounters;
 
 [[vk::binding(0, DESC_SET_TLAS)]] RaytracingAccelerationStructure topLevelAS;
+
+struct MediumSample
+{
+    uint   kind;
+    float  density;
+    float  viscosity;
+    float  gravityMul;
+    float  quench;
+    float  hazard;
+    float3 flow;
+    float  turbStr;
+    float  turbFreq;
+    bool   passThrough;
+};
+
+MediumSample makeAirMedium()
+{
+    MediumSample m;
+    m.kind = GPU_PARTICLE_MEDIUM_AIR;
+    m.density = 0.0;
+    m.viscosity = 0.0;
+    m.gravityMul = 1.0;
+    m.quench = 0.0;
+    m.hazard = 0.0;
+    m.flow = (float3)0.0;
+    m.turbStr = 0.0;
+    m.turbFreq = 0.0;
+    m.passThrough = false;
+    return m;
+}
+
+MediumSample sampleMediumAt(const float3 worldPos, uint mediumCount)
+{
+    MediumSample best = makeAirMedium();
+    if (mediumCount == 0u)
+    {
+        return best;
+    }
+
+    const float4 wp = float4(worldPos, 1.0);
+    bool found = false;
+    int bestPriority = -2147483647;
+
+    for (uint i = 0u; i < mediumCount; i++)
+    {
+        const ShMediumVolume vol = mediumVolumes[i];
+        const float3 localPos = float3(
+            dot(vol.worldToLocalRow0, wp),
+            dot(vol.worldToLocalRow1, wp),
+            dot(vol.worldToLocalRow2, wp));
+        if (any(abs(localPos) > 1.0))
+        {
+            continue;
+        }
+
+        const int prio = asint(vol.decayAndMeta.z);
+        if (!found || prio > bestPriority)
+        {
+            found = true;
+            bestPriority = prio;
+            const uint packed = asuint(vol.decayAndMeta.w);
+            best.kind = packed & 0xFu;
+            best.density = vol.physParams.x;
+            best.viscosity = vol.physParams.y;
+            best.gravityMul = vol.physParams.z;
+            best.turbFreq = vol.physParams.w;
+            best.flow = vol.flowAndTurb.xyz;
+            best.turbStr = vol.flowAndTurb.w;
+            best.quench = vol.decayAndMeta.x;
+            best.hazard = vol.decayAndMeta.y;
+            best.passThrough = (packed & GPU_MEDIUM_VOL_FLAG_PASS_THROUGH_SURFACE) != 0u;
+        }
+    }
+    return best;
+}
+
+void applyLiquidEntry(
+    inout float3 vel,
+    inout float age,
+    const float life,
+    inout float emission,
+    const uint flags,
+    const float entryRetention,
+    const float quenchStrength)
+{
+    vel *= entryRetention;
+    if ((flags & GPU_PARTICLE_FLAG_EXTINGUISH_IN_LIQUID) != 0u && quenchStrength > 0.0)
+    {
+        emission *= 0.15;
+        age = max(age, life - 0.08);
+    }
+}
+
+void clampFloatToSurface(
+    const float3 prevPos,
+    inout float3 pos,
+    inout float3 vel,
+    const float3 worldUp,
+    const uint mediumCount)
+{
+    float3 lo = prevPos;
+    float3 hi = pos;
+    [unroll]
+    for (uint i = 0u; i < 4u; i++)
+    {
+        const float3 mid = 0.5 * (lo + hi);
+        if (sampleMediumAt(mid, mediumCount).kind != GPU_PARTICLE_MEDIUM_AIR)
+        {
+            lo = mid;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    pos = lo;
+    const float vUp = dot(vel, worldUp);
+    if (vUp > 0.0)
+    {
+        vel -= worldUp * vUp;
+    }
+}
 
 float3 evalVolumeFieldVector(const ShVectorFieldVolume vol, const float3 worldPos, const float3 localPos, float simTime)
 {
@@ -88,7 +214,7 @@ float3 evalVolumeFieldVector(const ShVectorFieldVolume vol, const float3 worldPo
 
 void applyVectorFields(const float3 worldPos, inout float3 vel, inout uint flags, float dt)
 {
-    const uint volumeCount = min(simParams.counts.z, MAX_GPU_VECTOR_FIELD_VOLUMES);
+    const uint volumeCount = min(simParams.counts.z & 0xFFFFu, MAX_GPU_VECTOR_FIELD_VOLUMES);
     const float simTime = simParams.timeAndGravity.x;
     float3 workVel = (flags & GPU_PARTICLE_FLAG_RESTING) != 0u ? (float3)0.0 : vel;
 
@@ -388,6 +514,68 @@ void updateRestingOnDynamic(
     }
 }
 
+void appendParticleToBucket(uint slot, uint mode, uint flags, uint maxParticles)
+{
+    const uint bucket = gpuParticleSelectBucket(mode, flags);
+    uint dstIdx = 0u;
+    InterlockedAdd(indirectArgsRaw[bucket * 4u + 1u], 1u, dstIdx);
+    if (dstIdx < maxParticles)
+    {
+        renderIndices[bucket * maxParticles + dstIdx] = slot;
+    }
+}
+
+void emitShatterAndReplaceWithChild0(
+    uint slot,
+    const float3 hitPos,
+    const float3 hitNormal,
+    const float3 worldUp,
+    const float  parentSize,
+    const ShGpuParticle parentP,
+    const uint   mode,
+    const uint   parentFlags)
+{
+    const uint childFlags =
+        (parentFlags & ~(GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION |
+                         GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY |
+                         GPU_PARTICLE_FLAG_REST_ON_FLOOR |
+                         GPU_PARTICLE_FLAG_RESTING |
+                         GPU_PARTICLE_FLAG_RESTING_MOVABLE |
+                         GPU_PARTICLE_FLAG_RESTING_DYNAMIC)) |
+        GPU_PARTICLE_FLAG_COLLIDE_WORLD |
+        GPU_PARTICLE_FLAG_KILL_ON_COLLISION |
+        GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY;
+    const uint cleanChildFlags = gpuParticleSetMedium(childFlags, GPU_PARTICLE_MEDIUM_AIR);
+    const uint childModeAndFlags = mode | (cleanChildFlags << 8u);
+
+    uint rng = parentP.meta.w ^ (slot * 2654435761u) ^ asuint(simParams.timeAndGravity.x);
+    const float basePhi = 2.0 * M_PI * gpuRand01(rng);
+    const uint evtSeed = gpuPcgHash(rng);
+
+    const uint maxEvents = simParams.shatterInfo.z;
+    if (maxEvents > 0u)
+    {
+        uint evtIdx = 0u;
+        InterlockedAdd(shatterCounters[0], 1u, evtIdx);
+        if (evtIdx < maxEvents)
+        {
+            ShParticleShatterEvent evt;
+            evt.posAndSize   = float4(hitPos, parentSize);
+            evt.normalAndPhi = float4(hitNormal, basePhi);
+            evt.colorStart   = parentP.colorStart;
+            evt.colorEnd     = parentP.colorEnd;
+            evt.meta         = uint4(childModeAndFlags, parentP.meta.y, parentP.meta.z, evtSeed);
+            shatterEvents[evtIdx] = evt;
+        }
+    }
+
+    particlePool[slot] = gpuMakeShatterDroplet(
+        hitPos, hitNormal, worldUp, parentSize, basePhi, 0u,
+        parentP.colorStart, parentP.colorEnd, childModeAndFlags,
+        parentP.meta.y, parentP.meta.z, evtSeed);
+    appendParticleToBucket(slot, mode, cleanChildFlags, simParams.counts.x);
+}
+
 void advanceWithWorldCollision(
     inout float3 pos,
     inout float3 vel,
@@ -398,8 +586,21 @@ void advanceWithWorldCollision(
     const float4 physics,
     const float curSize,
     const uint mode,
-    const float dt)
+    const float dt,
+    const bool curPassThrough,
+    const uint mediumCount,
+    const float effectiveRestitution,
+    const bool allowFloorRest,
+    out bool outKilled,
+    out bool outShattered,
+    out float3 outHitPos,
+    out float3 outHitNormal)
 {
+    outKilled = false;
+    outShattered = false;
+    outHitPos = pos;
+    outHitNormal = safeNormalize(simParams.worldUpAndDt.xyz);
+
     if (simParams.counts.w == 0u || (flags & GPU_PARTICLE_FLAG_COLLIDE_WORLD) == 0u)
     {
         pos += vel * dt;
@@ -408,10 +609,11 @@ void advanceWithWorldCollision(
 
     const float3 worldUp = safeNormalize(simParams.worldUpAndDt.xyz);
     const float rClear = computeParticleClearance(curSize, mode);
+    bool inPassThrough = curPassThrough;
 
     float remDt = dt;
     [loop]
-    for (uint sub = 0u; sub < 2u; sub++)
+    for (uint sub = 0u; sub < 3u; sub++)
     {
         const float3 stepVec = vel * remDt;
         const float stepLen = length(stepVec);
@@ -457,12 +659,43 @@ void advanceWithWorldCollision(
             N = -N;
         }
 
+        const float hitDist = query.CommittedRayT();
+        const float3 hitPos = pos + stepDir * hitDist;
+        if ((flags & GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA) != 0u && mediumCount > 0u && !inPassThrough)
+        {
+            const MediumSample behindMed = sampleMediumAt(hitPos - N * 0.08, mediumCount);
+            if (behindMed.passThrough)
+            {
+                pos = hitPos + stepDir * 0.002 - N * 0.004;
+                inPassThrough = true;
+                remDt *= saturate(1.0 - hitDist / max(stepLen, 1e-5));
+                if (remDt <= 1e-5)
+                {
+                    break;
+                }
+                continue;
+            }
+        }
+
         if (tr.cluster != 0u)
         {
             cluster = tr.cluster;
         }
 
-        const float hitDist = query.CommittedRayT();
+        if ((flags & GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION) != 0u)
+        {
+            outShattered = true;
+            outHitPos = hitPos;
+            outHitNormal = N;
+            break;
+        }
+        if ((flags & GPU_PARTICLE_FLAG_KILL_ON_COLLISION) != 0u)
+        {
+            outKilled = true;
+            pos = hitPos;
+            break;
+        }
+
         const float safeTravel = max(hitDist - rClear, 0.0);
         pos += stepDir * safeTravel;
         if (hitDist < rClear)
@@ -479,12 +712,12 @@ void advanceWithWorldCollision(
         {
             const float3 vN = vDotN * N;
             const float3 vT = vel - vN;
-            vel = -vN * clamp(physics.z, 0.0, 1.0) + vT * saturate(1.0 - physics.w);
+            vel = -vN * clamp(effectiveRestitution, 0.0, 1.0) + vT * saturate(1.0 - physics.w);
         }
 
         spinSpeed *= saturate(1.0 - 0.5 * physics.w);
 
-        if ((flags & GPU_PARTICLE_FLAG_REST_ON_FLOOR) != 0u &&
+        if (allowFloorRest &&
             dot(N, worldUp) > 0.55 &&
             length(vel) < simParams.timeAndGravity.z)
         {
@@ -523,11 +756,20 @@ void advanceWithWorldCollision(
 [numthreads(64, 1, 1)]
 void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 {
-    const uint slot = dispatchThreadId.x;
+    const uint tid          = dispatchThreadId.x;
     const uint maxParticles = simParams.counts.x;
-    const uint activeLimit  = min(simParams.counts.y, maxParticles);
+    const uint primaryLimit = min(simParams.counts.y, simParams.shatterInfo.x);
+    const uint totalThreads = simParams.shatterInfo.w;
 
-    if (slot >= activeLimit)
+    if (tid >= totalThreads)
+    {
+        return;
+    }
+
+    const uint slot = tid < primaryLimit
+        ? tid
+        : (simParams.shatterInfo.x + (tid - primaryLimit));
+    if (slot >= maxParticles)
     {
         return;
     }
@@ -559,9 +801,76 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     if (dt > 0.0)
     {
-        if ((flags & GPU_PARTICLE_FLAG_VECTOR_FIELDS) != 0u && simParams.counts.z > 0u)
+        const uint vectorFieldCount = simParams.counts.z & 0xFFFFu;
+        const uint mediumCount = min(simParams.counts.z >> 16u, MAX_GPU_MEDIUM_VOLUMES);
+        const bool mediaEnabled = (flags & GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA) != 0u && mediumCount > 0u;
+
+        if ((flags & GPU_PARTICLE_FLAG_VECTOR_FIELDS) != 0u && vectorFieldCount > 0u)
         {
             applyVectorFields(pos, vel, flags, dt);
+        }
+
+        MediumSample curMed = makeAirMedium();
+        float buoyancy = 0.0;
+        float dragScale = 1.0;
+        float quenchRate = 0.0;
+        float hazardRate = 0.0;
+        float entryRetention = 0.35;
+        float turbScale = 0.0;
+
+        if (mediaEnabled)
+        {
+            gpuUnpackMediumResponse(p.mediumResponse, buoyancy, dragScale, quenchRate,
+                                    hazardRate, entryRetention, turbScale);
+            curMed = sampleMediumAt(pos, mediumCount);
+            const uint prevKind = gpuParticleGetMedium(flags);
+
+            if (prevKind == GPU_PARTICLE_MEDIUM_AIR && curMed.kind != GPU_PARTICLE_MEDIUM_AIR)
+            {
+                if ((flags & GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION) != 0u)
+                {
+                    const float3 worldUpInit = safeNormalize(simParams.worldUpAndDt.xyz);
+                    emitShatterAndReplaceWithChild0(slot, pos, worldUpInit, worldUpInit, curSize, p, mode, flags);
+                    return;
+                }
+                if ((flags & GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY) != 0u)
+                {
+                    p.posAndAge.w = p.velAndLife.w;
+                    particlePool[slot] = p;
+                    return;
+                }
+                applyLiquidEntry(vel, p.posAndAge.w, p.velAndLife.w, p.sizeAndStretch.w,
+                                 flags, entryRetention, curMed.quench);
+            }
+            else if (prevKind != GPU_PARTICLE_MEDIUM_UNINITIALIZED &&
+                     prevKind != GPU_PARTICLE_MEDIUM_AIR &&
+                     curMed.kind == GPU_PARTICLE_MEDIUM_AIR &&
+                     (flags & GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT) != 0u)
+            {
+                p.posAndAge.w = p.velAndLife.w;
+                particlePool[slot] = p;
+                return;
+            }
+
+            if ((flags & GPU_PARTICLE_FLAG_RESTING) != 0u &&
+                curMed.kind != GPU_PARTICLE_MEDIUM_AIR &&
+                (flags & GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID) != 0u)
+            {
+                wakeRestingParticle(vel, flags);
+            }
+
+            const float quenchStep = quenchRate * curMed.quench * dt;
+            const float hazardStep = hazardRate * curMed.hazard * dt;
+            p.posAndAge.w += quenchStep + hazardStep;
+            if (quenchStep > 0.0)
+            {
+                p.sizeAndStretch.w *= exp(-quenchStep * 1.5);
+            }
+            if (p.posAndAge.w >= p.velAndLife.w)
+            {
+                particlePool[slot] = p;
+                return;
+            }
         }
 
         if ((flags & GPU_PARTICLE_FLAG_RESTING_MOVABLE) != 0u)
@@ -576,12 +885,127 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         if ((flags & GPU_PARTICLE_FLAG_RESTING) == 0u)
         {
             const float3 worldUp = safeNormalize(simParams.worldUpAndDt.xyz);
-            vel -= worldUp * (simParams.timeAndGravity.y * p.physics.x * dt);
-            vel *= exp(-max(p.physics.y, 0.0) * dt);
+            const float3 prevPos = pos;
 
+            if (mediaEnabled)
+            {
+                const float effGravity = p.physics.x * curMed.gravityMul - buoyancy * curMed.density;
+                vel -= worldUp * (simParams.timeAndGravity.y * effGravity * dt);
+                const float effDrag = max(p.physics.y, 0.0) + curMed.viscosity * dragScale;
+                vel = curMed.flow + (vel - curMed.flow) * exp(-effDrag * dt);
+                if (curMed.turbStr > 0.0 && turbScale > 0.0)
+                {
+                    vel += gpuParticleCurlNoise(pos * max(curMed.turbFreq, 0.05),
+                                                simParams.timeAndGravity.x * 0.6) *
+                           (curMed.turbStr * turbScale * dt);
+                }
+                if (curMed.viscosity > 0.0)
+                {
+                    spinSpeed *= exp(-0.5 * curMed.viscosity * dt);
+                }
+            }
+            else
+            {
+                vel -= worldUp * (simParams.timeAndGravity.y * p.physics.x * dt);
+                vel *= exp(-max(p.physics.y, 0.0) * dt);
+            }
+
+            const float effRestitution = mediaEnabled
+                ? clamp(p.physics.z, 0.0, 1.0) / (1.0 + 0.5 * max(curMed.viscosity, 0.0))
+                : p.physics.z;
+            const bool allowFloorRest = (flags & GPU_PARTICLE_FLAG_REST_ON_FLOOR) != 0u &&
+                !(mediaEnabled && curMed.kind != GPU_PARTICLE_MEDIUM_AIR &&
+                  (flags & GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID) != 0u);
+
+            bool hitKilled = false;
+            bool hitShattered = false;
+            float3 shatterHitPos = pos;
+            float3 shatterHitNormal = worldUp;
             advanceWithWorldCollision(pos, vel, spinSpeed, cluster, flags, attachMeta,
-                                      p.physics, curSize, mode, dt);
+                                      p.physics, curSize, mode, dt,
+                                      curMed.passThrough, mediumCount, effRestitution, allowFloorRest,
+                                      hitKilled, hitShattered, shatterHitPos, shatterHitNormal);
+            if (hitShattered)
+            {
+                emitShatterAndReplaceWithChild0(slot, shatterHitPos, shatterHitNormal, worldUp,
+                                                curSize, p, mode, flags);
+                return;
+            }
+            if (hitKilled)
+            {
+                p.posAndAge.xyz = pos;
+                p.velAndLife.xyz = vel;
+                p.posAndAge.w = p.velAndLife.w;
+                particlePool[slot] = p;
+                return;
+            }
             p.spinData.x += spinSpeed * dt;
+
+            if (mediaEnabled)
+            {
+                MediumSample postMed = sampleMediumAt(pos, mediumCount);
+                if (curMed.kind == GPU_PARTICLE_MEDIUM_AIR && postMed.kind != GPU_PARTICLE_MEDIUM_AIR)
+                {
+                    if ((flags & GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION) != 0u)
+                    {
+                        float3 lo = prevPos;
+                        float3 hi = pos;
+                        [unroll]
+                        for (uint b = 0u; b < 4u; b++)
+                        {
+                            const float3 mid = 0.5 * (lo + hi);
+                            if (sampleMediumAt(mid, mediumCount).kind == GPU_PARTICLE_MEDIUM_AIR)
+                            {
+                                lo = mid;
+                            }
+                            else
+                            {
+                                hi = mid;
+                            }
+                        }
+                        emitShatterAndReplaceWithChild0(slot, lo, worldUp, worldUp, curSize, p, mode, flags);
+                        return;
+                    }
+                    if ((flags & GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY) != 0u)
+                    {
+                        p.posAndAge.xyz = pos;
+                        p.velAndLife.xyz = vel;
+                        p.posAndAge.w = p.velAndLife.w;
+                        p.meta.x = mode | (gpuParticleSetMedium(flags, postMed.kind) << 8u);
+                        particlePool[slot] = p;
+                        return;
+                    }
+                    applyLiquidEntry(vel, p.posAndAge.w, p.velAndLife.w, p.sizeAndStretch.w,
+                                     flags, entryRetention, postMed.quench);
+                    if (p.posAndAge.w >= p.velAndLife.w)
+                    {
+                        p.posAndAge.xyz = pos;
+                        p.velAndLife.xyz = vel;
+                        p.meta.x = mode | (gpuParticleSetMedium(flags, postMed.kind) << 8u);
+                        particlePool[slot] = p;
+                        return;
+                    }
+                }
+                else if (curMed.kind != GPU_PARTICLE_MEDIUM_AIR && postMed.kind == GPU_PARTICLE_MEDIUM_AIR)
+                {
+                    if ((flags & GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT) != 0u)
+                    {
+                        p.posAndAge.w = p.velAndLife.w;
+                        particlePool[slot] = p;
+                        return;
+                    }
+                    if ((flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u)
+                    {
+                        clampFloatToSurface(prevPos, pos, vel, worldUp, mediumCount);
+                        postMed = sampleMediumAt(pos, mediumCount);
+                    }
+                }
+                flags = gpuParticleSetMedium(flags, postMed.kind);
+            }
+        }
+        else if (mediaEnabled)
+        {
+            flags = gpuParticleSetMedium(flags, curMed.kind);
         }
     }
 
@@ -594,34 +1018,5 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     p.spinData.w = asfloat(attachMeta.y);
     particlePool[slot] = p;
 
-    uint bucket = GPU_PARTICLE_BUCKET_DEBRIS_3D;
-    if (mode == GPU_PARTICLE_MODE_SPARK)
-    {
-        bucket = GPU_PARTICLE_BUCKET_SPARK;
-    }
-    else if (mode == GPU_PARTICLE_MODE_BILLBOARD)
-    {
-        bucket = (flags & GPU_PARTICLE_FLAG_ADDITIVE) != 0u
-                     ? GPU_PARTICLE_BUCKET_BILLBOARD_ADD
-                     : GPU_PARTICLE_BUCKET_BILLBOARD_ALPHA;
-    }
-    else if (mode == GPU_PARTICLE_MODE_RETRO_SQUARE)
-    {
-        bucket = GPU_PARTICLE_BUCKET_RETRO_SQUARE;
-    }
-    else if (mode == GPU_PARTICLE_MODE_NAIL_3D)
-    {
-        bucket = GPU_PARTICLE_BUCKET_NAIL_3D;
-    }
-    else if (mode == GPU_PARTICLE_MODE_LIQUID)
-    {
-        bucket = GPU_PARTICLE_BUCKET_LIQUID;
-    }
-
-    uint dstIdx = 0u;
-    InterlockedAdd(indirectArgsRaw[bucket * 4u + 1u], 1u, dstIdx);
-    if (dstIdx < maxParticles)
-    {
-        renderIndices[bucket * maxParticles + dstIdx] = slot;
-    }
+    appendParticleToBucket(slot, mode, flags, maxParticles);
 }

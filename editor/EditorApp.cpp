@@ -5704,6 +5704,61 @@ void DrawMaterialPickOutlines(ImDrawList *drawList, const EditorCameraBasis &cam
     }
 }
 
+uint32_t MediumWireColor(EditorParticleMediumType kind, uint8_t alpha)
+{
+    switch (kind)
+    {
+    case EditorParticleMediumType::Water:
+        return IM_COL32(64, 200, 255, alpha);
+    case EditorParticleMediumType::Slime:
+        return IM_COL32(110, 235, 85, alpha);
+    case EditorParticleMediumType::Lava:
+        return IM_COL32(255, 110, 45, alpha);
+    case EditorParticleMediumType::Custom:
+    case EditorParticleMediumType::None:
+    default:
+        return IM_COL32(195, 130, 255, alpha);
+    }
+}
+
+bool SameMaterialNameIgnoreCase(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+    {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++)
+    {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i])))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void DrawMaterialMediumVolumeOutlines(ImDrawList *drawList, const EditorCameraBasis &cam,
+                                      const std::vector<EditorResolvedMediumVolume> &volumes,
+                                      const EditorMaterialTable &materials,
+                                      int32_t selectedMaterial)
+{
+    if (drawList == nullptr || selectedMaterial < 0 || size_t(selectedMaterial) >= materials.Count())
+    {
+        return;
+    }
+    const std::string &selectedName = materials.NameAt(size_t(selectedMaterial));
+    const float thickness = 2.0f * EditorGuiScale();
+    for (const EditorResolvedMediumVolume &vol : volumes)
+    {
+        if (SameMaterialNameIgnoreCase(vol.materialName, selectedName))
+        {
+            EmitClippedAabbOutline(drawList, cam, vol.boundsMinUnits, vol.boundsMaxUnits,
+                                   MediumWireColor(vol.kind, 220u), thickness);
+        }
+    }
+}
+
 void DrawViewportCrosshair(ImDrawList *draw, float width, float height)
 {
     const ImVec2 centre(width * 0.5f, height * 0.5f);
@@ -5840,6 +5895,8 @@ void EditorApp::DrawSelectionOverlay()
             m_hoverFace,
         };
         DrawMaterialPickOutlines(drawList, cam, m_scene, m_materials, state);
+        DrawMaterialMediumVolumeOutlines(drawList, cam, m_runtime.resolvedMediumVolumes,
+                                         m_materials, m_selectedMaterial);
     }
 
     if (showWorldExtras && m_settings.dtalDebug > 0)
