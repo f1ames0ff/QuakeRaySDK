@@ -316,20 +316,10 @@ bool RhiIdTech8GiPass::EnsureSpecUpscaleSet(uint32_t frameIndex, const FrameTarg
     return specUpscaleSets[frameIndex][curSlot] != nullptr;
 }
 
-void RhiIdTech8GiPass::DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList,
-                                              uint32_t frameIndex,
-                                              FrameTarget &target,
-                                              const SpecularDispatchParams &params)
+void RhiIdTech8GiPass::DispatchHiZMips(nvrhi::ICommandList *pCommandList,
+                                       uint32_t frameIndex,
+                                       const FrameTarget &target)
 {
-    if (!hasSpecularTargets || hiZMipCount == 0u || hiZBuildPipeline == nullptr ||
-        indSpecPipeline == nullptr || specUpscalePipeline == nullptr ||
-        !EnsureHiZSets(frameIndex, target) ||
-        !EnsureIndSpecSet(frameIndex, target, params.curSlot, params.pScreenPrev) ||
-        !EnsureSpecUpscaleSet(frameIndex, target, params.curSlot))
-    {
-        return;
-    }
-
     subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_HIZ);
     for (uint32_t mip = 0; mip < hiZMipCount; mip++)
     {
@@ -344,6 +334,21 @@ void RhiIdTech8GiPass::DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList,
         pCommandList->dispatch((mipW + 7u) / 8u, (mipH + 7u) / 8u, 1u);
     }
     subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_HIZ);
+}
+
+void RhiIdTech8GiPass::DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList,
+                                              uint32_t frameIndex,
+                                              FrameTarget &target,
+                                              const SpecularDispatchParams &params)
+{
+    if (!hasSpecularTargets || hiZMipCount == 0u || hiZBuildPipeline == nullptr ||
+        indSpecPipeline == nullptr || specUpscalePipeline == nullptr ||
+        !EnsureHiZSets(frameIndex, target) ||
+        !EnsureIndSpecSet(frameIndex, target, params.curSlot, params.pScreenPrev) ||
+        !EnsureSpecUpscaleSet(frameIndex, target, params.curSlot))
+    {
+        return;
+    }
 
     nvrhi::BindingSetHandle lightSet = directPass->GetLightSet(frameIndex);
     nvrhi::BindingSetHandle blueNoiseSet = indirectPass->GetBlueNoiseSet();
@@ -353,6 +358,8 @@ void RhiIdTech8GiPass::DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList,
     {
         return;
     }
+
+    DispatchHiZMips(pCommandList, frameIndex, target);
 
     subpassTimers.Begin(pCommandList, rhi::IDTECH8_TIMER_INDSPEC_TRACE);
     {

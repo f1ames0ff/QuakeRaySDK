@@ -294,6 +294,8 @@ private:
                          const RenderInputs &inputs, const nvrhi::Viewport &viewport,
                          const nvrhi::Rect &scissor);
     bool HasValidRenderInputs(const RenderInputs &inputs) const;
+    bool EnsureDrawFramebuffersSet(FrameResources &slot, const RenderInputs &inputs);
+    bool EnsureDrawGiSet(FrameResources &slot, const RenderInputs &inputs);
     bool EnsureDrawBindingSets(FrameResources &slot, const RenderInputs &inputs);
     void BuildSpawnCommands(const SpawnSubmission *pSpawns, uint32_t spawnCount,
                             std::vector<ShParticleBurstCmd> &outCmds, uint32_t &outTotalSpawn);

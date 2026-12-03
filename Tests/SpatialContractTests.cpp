@@ -90,6 +90,25 @@ QrSpatialConvention MakeConvention(QrAxis x, QrAxis y, QrAxis z)
     };
 }
 
+bool CheckLocalVolumeSpatialConversion(const QrDrawFrameIlluminationParams &out)
+{
+    return Check(NearlyEqual(out.lightVolumeLocal[0].bounds, 8.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[0].halfExtents.data[0], 4.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[0].halfExtents.data[1], 4.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[0].halfExtents.data[2], 4.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[0].origin.data[0], 10.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[0].origin.data[1], -30.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[0].origin.data[2], 20.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[1].origin.data[0], 10.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[1].origin.data[1], -30.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[1].origin.data[2], 20.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[1].halfExtents.data[0], 4.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[1].halfExtents.data[1], 12.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[1].halfExtents.data[2], 8.0f) &&
+                 NearlyEqual(out.lightVolumeLocal[1].bounds, 24.0f),
+                 "local volume bounds/halfExtents did not convert spatially");
+}
+
 bool TestIlluminationSpatialContracts(const qray::SpatialFrame &upY)
 {
     QrDrawFrameInfo frameInfo = {};
@@ -114,24 +133,11 @@ bool TestIlluminationSpatialContracts(const qray::SpatialFrame &upY)
     qray::ConvertDrawFrame(upY, frameInfo, convertedFrame);
     return Check(NearlyEqual(convertedFrame.illumination.radianceCacheCellSize, 2.0f) &&
                  NearlyEqual(convertedFrame.illumination.radianceCacheLodDistance, 20.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].bounds, 8.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].halfExtents.data[0], 4.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].halfExtents.data[1], 4.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].halfExtents.data[2], 4.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].origin.data[0], 10.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].origin.data[1], -30.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[0].origin.data[2], 20.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[1].origin.data[0], 10.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[1].origin.data[1], -30.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[1].origin.data[2], 20.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[1].halfExtents.data[0], 4.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[1].halfExtents.data[1], 12.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[1].halfExtents.data[2], 8.0f) &&
-                 NearlyEqual(convertedFrame.illumination.lightVolumeLocal[1].bounds, 24.0f) &&
                  NearlyEqual(convertedFrame.sky.lightShaftsDensity, 0.08f) &&
                  convertedFrame.illumination.idTech8Configured == QR_TRUE &&
                  convertedFrame.illumination.lightGridEnabled == 1u,
-                 "illumination radiance cache and local volume bounds/halfExtents did not convert spatially");
+                 "illumination radiance cache params did not convert spatially") &&
+           CheckLocalVolumeSpatialConversion(convertedFrame.illumination);
 }
 
 bool TestGeometrySpatialContracts(const qray::SpatialFrame &upY, const QrTransform &transform)

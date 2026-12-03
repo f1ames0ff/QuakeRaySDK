@@ -1404,8 +1404,16 @@ void TestDryUnifiedFroxels(const SmokeTestEnv &baseEnv, const char *pShaderDir)
 
     const qray::RhiLightShaftVolumePass::Params dryParams{};
     const uint32_t froxelDims[3] = { 16u, 12u, 8u };
-    Require(dryPass.Render(cmd, 0u, uDryBuf.Get(), baseEnv.tlas, baseEnv.ls->set.Get(),
-                           dryParams, {}, false, froxelDims),
+    qray::RhiLightShaftVolumePass::VolumeRenderInputs dryInputs = {};
+    dryInputs.pCommandList = cmd;
+    dryInputs.frameIndex = 0u;
+    dryInputs.pUniformBuffer = uDryBuf.Get();
+    dryInputs.pTopLevel = baseEnv.tlas;
+    dryInputs.pLightSet = baseEnv.ls->set.Get();
+    dryInputs.pParams = &dryParams;
+    dryInputs.mediumActive = false;
+    dryInputs.froxelDims = froxelDims;
+    Require(dryPass.RenderVolume(dryInputs),
             "dry unified froxel dispatch");
     baseEnv.fc->EndSlot(0u);
     baseEnv.fc->WaitForIdle();

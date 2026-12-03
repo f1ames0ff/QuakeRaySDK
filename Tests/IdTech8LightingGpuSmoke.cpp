@@ -404,6 +404,41 @@ struct TestWindow
     }
 };
 
+double ComputeMaxImpulseRatio(const Rgba16fImage &img, uint32_t ex0, uint32_t ey0,
+                              uint32_t ex1, uint32_t ey1)
+{
+    if (ex1 - ex0 < 3u || ey1 - ey0 < 3u)
+    {
+        return 0.0;
+    }
+    auto pixelLum = [&](uint32_t px, uint32_t py) -> double {
+        const size_t idx = (size_t(py) * img.width + px) * 4u;
+        return 0.2126 * img.rgba[idx + 0u] + 0.7152 * img.rgba[idx + 1u] + 0.0722 * img.rgba[idx + 2u];
+    };
+    double maxRatio = 0.0;
+    for (uint32_t y = ey0 + 1u; y + 1u < ey1; y++)
+    {
+        for (uint32_t x = ex0 + 1u; x + 1u < ex1; x++)
+        {
+            const double c = pixelLum(x, y);
+            double nbSum = 0.0;
+            for (int dy = -1; dy <= 1; dy++)
+            {
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    if (dx != 0 || dy != 0)
+                    {
+                        nbSum += pixelLum(uint32_t(int(x) + dx), uint32_t(int(y) + dy));
+                    }
+                }
+            }
+            const double nbMean = nbSum / 8.0;
+            maxRatio = std::max(maxRatio, c / std::max(nbMean, 0.05));
+        }
+    }
+    return maxRatio;
+}
+
 RoiStats AnalyzeRoi(const Rgba16fImage &img, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1)
 {
     RoiStats out;
@@ -442,33 +477,7 @@ RoiStats AnalyzeRoi(const Rgba16fImage &img, uint32_t x0, uint32_t y0, uint32_t 
         out.meanB = sumB / double(out.pixelCount);
         out.meanLum = 0.2126 * out.meanR + 0.7152 * out.meanG + 0.0722 * out.meanB;
     }
-    if (ex1 - ex0 >= 3u && ey1 - ey0 >= 3u)
-    {
-        auto pixelLum = [&](uint32_t px, uint32_t py) -> double {
-            const size_t idx = (size_t(py) * img.width + px) * 4u;
-            return 0.2126 * img.rgba[idx + 0u] + 0.7152 * img.rgba[idx + 1u] + 0.0722 * img.rgba[idx + 2u];
-        };
-        for (uint32_t y = ey0 + 1u; y + 1u < ey1; y++)
-        {
-            for (uint32_t x = ex0 + 1u; x + 1u < ex1; x++)
-            {
-                const double c = pixelLum(x, y);
-                double nbSum = 0.0;
-                for (int dy = -1; dy <= 1; dy++)
-                {
-                    for (int dx = -1; dx <= 1; dx++)
-                    {
-                        if (dx != 0 || dy != 0)
-                        {
-                            nbSum += pixelLum(uint32_t(int(x) + dx), uint32_t(int(y) + dy));
-                        }
-                    }
-                }
-                const double nbMean = nbSum / 8.0;
-                out.maxImpulseRatio = std::max(out.maxImpulseRatio, c / std::max(nbMean, 0.05));
-            }
-        }
-    }
+    out.maxImpulseRatio = ComputeMaxImpulseRatio(img, ex0, ey0, ex1, ey1);
     return out;
 }
 
@@ -2043,6 +2052,48 @@ bool CheckFlashAndSilhouetteReset(SmokeHarness &h, const QrDrawFrameIllumination
                    "Scenario 12b zero Vulkan/NVRHI validation errors");
 }
 
+bool VerifyScenario12GlossyPanel(SmokeHarness &h,
+                                   const float eye[3],
+                                   const QrDrawFrameIlluminationParams &illum,
+                                   RoiStats &outGlossyRoi)
+{
+    auto uploadGlossyScene = [&](uint32_t) -> bool {
+        const float spotPos[3] = { -0.4f, 4.5f, 2.3f };
+        const float spotDir[3] = { 0.0f, 1.0f, 0.1f };
+        const float wallCol[3] = { 120.0f, 110.0f, 40.0f };
+        return UploadDynamicMetalPanel(h.Instance(), h.WhiteMat(), 0x4000000000009701ull, -2.6f, -0.4f, 0.15f) &&
+               UploadDynamicMetalPanel(h.Instance(), h.WhiteMat(), 0x4000000000009702ull, 0.4f, 2.6f, 0.65f) &&
+               UploadDirectionalSpot(h.Instance(), 9703ull, spotPos, spotDir, wallCol);
+    };
+    Rgba16fImage imgGlossy;
+    if (!h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, uploadGlossyScene, imgGlossy))
+    {
+        return false;
+    }
+    outGlossyRoi = AnalyzeRoi(imgGlossy, 140u, 255u, 270u, 320u);
+    return true;
+}
+
+bool CheckScenario12PanelResults(const RoiStats &firstOnMirror,
+                                 const RoiStats &firstOnRough,
+                                 const RoiStats &mirrorRoi,
+                                 const RoiStats &roughMetalRoi,
+                                 const RoiStats &glossyRoi)
+{
+    const bool firstOnValid = firstOnMirror.nonFiniteCount == 0u &&
+                              firstOnRough.nonFiniteCount == 0u &&
+                              firstOnMirror.meanLum >= 0.0 &&
+                              firstOnRough.meanLum >= 0.0;
+    return Require(firstOnValid,
+                   "Scenario 12 immediate transition frame after fg 0->1 stays finite and valid") &&
+           Require(mirrorRoi.meanLum > 0.02,
+                   "Scenario 12 smooth metallic panel reflects wall via Hi-Z SSR / RT") &&
+           Require(roughMetalRoi.meanLum > 0.005,
+                   "Scenario 12 rough metal resolves via LightVolume octahedral refit") &&
+           Require(glossyRoi.meanLum > 0.01 && glossyRoi.maxImpulseRatio < 1.6,
+                   "Scenario 12 glossy metallic panel has smooth reflections without firefly salt");
+}
+
 bool RunScenario12W32IndirectSpecular(SmokeHarness &h)
 {
     const float eye[3] = { 0.0f, 0.2f, 1.3f };
@@ -2076,51 +2127,29 @@ bool RunScenario12W32IndirectSpecular(SmokeHarness &h)
     }
 
     Rgba16fImage imgFirstOn;
-    if (!h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadMetalScene, imgFirstOn))
+    Rgba16fImage img;
+    if (!h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadMetalScene, imgFirstOn) ||
+        !h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadMetalScene, img))
     {
         return false;
     }
     const RoiStats firstOnMirror = AnalyzeRoi(imgFirstOn, 140u, 255u, 270u, 320u);
     const RoiStats firstOnRough = AnalyzeRoi(imgFirstOn, 370u, 255u, 500u, 320u);
-
-    Rgba16fImage img;
-    if (!h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadMetalScene, img))
-    {
-        return false;
-    }
-
     const RoiStats mirrorRoi = AnalyzeRoi(img, 140u, 255u, 270u, 320u);
     const RoiStats roughMetalRoi = AnalyzeRoi(img, 370u, 255u, 500u, 320u);
 
-    auto uploadGlossyScene = [&](uint32_t) -> bool {
-        const float spotPos[3] = { -0.4f, 4.5f, 2.3f };
-        const float spotDir[3] = { 0.0f, 1.0f, 0.1f };
-        const float wallCol[3] = { 120.0f, 110.0f, 40.0f };
-        return UploadDynamicMetalPanel(h.Instance(), h.WhiteMat(), 0x4000000000009701ull, -2.6f, -0.4f, 0.15f) &&
-               UploadDynamicMetalPanel(h.Instance(), h.WhiteMat(), 0x4000000000009702ull, 0.4f, 2.6f, 0.65f) &&
-               UploadDirectionalSpot(h.Instance(), 9703ull, spotPos, spotDir, wallCol);
-    };
-    Rgba16fImage imgGlossy;
-    if (!h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, uploadGlossyScene, imgGlossy))
+    RoiStats glossyRoi;
+    if (!VerifyScenario12GlossyPanel(h, eye, illum, glossyRoi))
     {
         return false;
     }
-    const RoiStats glossyRoi = AnalyzeRoi(imgGlossy, 140u, 255u, 270u, 320u);
 
     std::printf("Scenario 12 (W3.2 Indirect Specular): firstOn=(%.4f/%.4f) mirror=%.4f roughMetal=%.4f glossy=(mean=%.4f max=%.4f salt=%.2f) vuidErrs=%u\n",
                 firstOnMirror.meanLum, firstOnRough.meanLum,
                 mirrorRoi.meanLum, roughMetalRoi.meanLum,
                 glossyRoi.meanLum, glossyRoi.maxLum, glossyRoi.maxImpulseRatio, h.ValidationErrors());
 
-    return Require(firstOnMirror.nonFiniteCount == 0u && firstOnRough.nonFiniteCount == 0u &&
-                       firstOnMirror.meanLum >= 0.0 && firstOnRough.meanLum >= 0.0,
-                   "Scenario 12 immediate transition frame after fg 0->1 stays finite and valid") &&
-           Require(mirrorRoi.meanLum > 0.02,
-                   "Scenario 12 smooth metallic panel reflects wall via Hi-Z SSR / RT") &&
-           Require(roughMetalRoi.meanLum > 0.005,
-                   "Scenario 12 rough metal resolves via LightVolume octahedral refit") &&
-           Require(glossyRoi.meanLum > 0.01 && glossyRoi.maxImpulseRatio < 1.6,
-                   "Scenario 12 glossy metallic panel has smooth reflections without firefly salt") &&
+    return CheckScenario12PanelResults(firstOnMirror, firstOnRough, mirrorRoi, roughMetalRoi, glossyRoi) &&
            Require(h.ValidationErrors() == 0u,
                    "Scenario 12 zero Vulkan/NVRHI validation errors") &&
            CheckFlashAndSilhouetteReset(h, illum);
@@ -2358,32 +2387,27 @@ TemporalDiffStats AnalyzeTemporalDiffRoi(const Rgba16fImage &a, const Rgba16fIma
     return out;
 }
 
-bool RunScenario12dDistantCreviceAndWaterGiStability(SmokeHarness &h)
+bool VerifyDistantCreviceStats(SmokeHarness &h,
+                               const RoiStats &crevStats,
+                               const TemporalDiffStats &crevDiff)
 {
-    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
-    illum.lightGridEnabled = 1u;
-    illum.restirEnabled = QR_TRUE;
-    illum.lightVolumeEnabled = 1u;
-    illum.radianceCacheEnabled = 1u;
-    illum.radianceCacheSplitEnabled = 1u;
-    illum.finalGatherEnabled = 1u;
-    illum.finalGatherQuality = 0u;
-    illum.ssdoEnabled = 1u;
-    illum.ssdoStrength = 1.0f;
-    illum.ssdoRadius = 0.45f;
+    return Require(crevStats.nonFiniteCount == 0u && crevDiff.nonFiniteCount == 0u &&
+                       crevStats.meanLum > 0.005,
+                   "Scenario 12d distant dynamic crevice ROI rendered finite lit geometry") &&
+           Require(crevStats.maxImpulseRatio < 2.20 &&
+                       crevDiff.meanAbsLumDiff < 0.035 &&
+                       crevDiff.maxAbsLumDiff < 0.15,
+                   "Scenario 12d distant dynamic crevice has stable GI without salt or flicker");
+}
 
-    const float brightSky[3] = { 0.45f, 0.70f, 1.0f };
-    h.SetSkyAppearance(brightSky, 18.0f, 1.0f);
-    h.SetSuppressAutoEyeJitter(true);
-
-    const float skyQuad[4][3] = {
-        { -2.6f, 1.0f, 3.25f }, { -2.6f, 7.2f, 3.25f },
-        {  2.6f, 7.2f, 3.25f }, {  2.6f, 1.0f, 3.25f },
-    };
-    const float skyNorm[3] = { 0.0f, 0.0f, -1.0f };
-    const float skyColor[3] = { 1.0f, 1.0f, 1.0f };
-
-    // Part 1: Distant narrow dynamic crevice under bright open sky
+bool CheckDistantCreviceStability(SmokeHarness &h,
+                                  const QrDrawFrameIlluminationParams &illum,
+                                  const float skyQuad[4][3],
+                                  const float skyNorm[3],
+                                  const float skyColor[3],
+                                  RoiStats &outCrevStats,
+                                  TemporalDiffStats &outCrevDiff)
+{
     const float creviceEye[3] = { 0.0f, -0.30f, 1.35f };
     const uint32_t baseFrame = h.FrameCounter();
     auto uploadCreviceScene = [&](uint32_t frameIdx) -> bool {
@@ -2423,15 +2447,39 @@ bool RunScenario12dDistantCreviceAndWaterGiStability(SmokeHarness &h)
     if (!h.RunFramesAndCapture(12u, creviceEye, &illum, kWidth, kHeight, false, uploadCreviceScene, crevA) ||
         !h.RunFramesAndCapture(1u, creviceEye, &illum, kWidth, kHeight, false, uploadCreviceScene, crevB))
     {
-        h.SetSuppressAutoEyeJitter(false);
-        h.ResetSkyAppearance();
         return false;
     }
 
-    const RoiStats crevStats = AnalyzeRoi(crevB, 300u, 140u, 345u, 225u);
-    const TemporalDiffStats crevDiff = AnalyzeTemporalDiffRoi(crevA, crevB, 300u, 140u, 345u, 225u);
+    outCrevStats = AnalyzeRoi(crevB, 300u, 140u, 345u, 225u);
+    outCrevDiff = AnalyzeTemporalDiffRoi(crevA, crevB, 300u, 140u, 345u, 225u);
+    return true;
+}
 
-    // Part 2: Distant water overlapping shadowed floor under bright sky
+bool VerifyDistantWaterStats(const RoiStats &waterStats,
+                             const TemporalDiffStats &waterDiff,
+                             const RoiStats &waterIndStats,
+                             const TemporalDiffStats &waterIndDiff)
+{
+    const bool finiteLit =
+        waterStats.nonFiniteCount == 0u && waterDiff.nonFiniteCount == 0u &&
+        waterIndStats.nonFiniteCount == 0u && waterIndDiff.nonFiniteCount == 0u &&
+        waterStats.meanLum > 0.005 && waterIndStats.meanLum > 0.005;
+    const bool stableWater =
+        waterStats.maxImpulseRatio < 1.50 && waterDiff.meanAbsLumDiff < 0.035 &&
+        waterIndStats.maxImpulseRatio < 1.30 && waterIndDiff.meanAbsLumDiff < 0.015 &&
+        waterIndDiff.maxAbsLumDiff < 0.06;
+    return Require(finiteLit, "Scenario 12d distant shadowed water ROI rendered finite lit geometry") &&
+           Require(stableWater, "Scenario 12d water over shadow has stable GI without checkerboard sky flicker");
+}
+
+bool CaptureDistantWaterRoi(SmokeHarness &h,
+                            const QrDrawFrameIlluminationParams &illum,
+                            const float skyQuad[4][3],
+                            const float skyNorm[3],
+                            const float skyColor[3],
+                            RoiStats &outWaterStats,
+                            TemporalDiffStats &outWaterDiff)
+{
     const float waterEye[3] = { 0.0f, -0.30f, 0.90f };
     auto uploadWaterScene = [&](uint32_t) -> bool {
         const float blocker[4][3] = {
@@ -2459,33 +2507,61 @@ bool RunScenario12dDistantCreviceAndWaterGiStability(SmokeHarness &h)
                UploadSpherical(h.Instance(), 9793ull, sunLightPos, sunLightCol, 0.25f);
     };
 
-    Rgba16fImage waterA, waterB, waterIndA, waterIndB;
+    Rgba16fImage waterA, waterB;
     if (!h.RunFramesAndCapture(14u, waterEye, &illum, kWidth, kHeight, false, uploadWaterScene, waterA) ||
         !h.RunFramesAndCapture(1u, waterEye, &illum, kWidth, kHeight, false, uploadWaterScene, waterB))
     {
-        h.SetSuppressAutoEyeJitter(false);
-        h.ResetSkyAppearance();
         return false;
     }
+    outWaterStats = AnalyzeRoi(waterB, 210u, 200u, 430u, 225u);
+    outWaterDiff = AnalyzeTemporalDiffRoi(waterA, waterB, 210u, 200u, 430u, 225u);
+    return true;
+}
 
+bool RunScenario12dDistantCreviceAndWaterGiStability(SmokeHarness &h)
+{
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.finalGatherEnabled = 1u;
+    illum.finalGatherQuality = 0u;
+    illum.ssdoEnabled = 1u;
+    illum.ssdoStrength = 1.0f;
+    illum.ssdoRadius = 0.45f;
+
+    const float brightSky[3] = { 0.45f, 0.70f, 1.0f };
+    h.SetSkyAppearance(brightSky, 18.0f, 1.0f);
+    h.SetSuppressAutoEyeJitter(true);
+
+    const float skyQuad[4][3] = {
+        { -2.6f, 1.0f, 3.25f }, { -2.6f, 7.2f, 3.25f },
+        {  2.6f, 7.2f, 3.25f }, {  2.6f, 1.0f, 3.25f },
+    };
+    const float skyNorm[3] = { 0.0f, 0.0f, -1.0f };
+    const float skyColor[3] = { 1.0f, 1.0f, 1.0f };
+
+    RoiStats crevStats;
+    TemporalDiffStats crevDiff;
+    bool ok = CheckDistantCreviceStability(h, illum, skyQuad, skyNorm, skyColor, crevStats, crevDiff);
+
+    RoiStats waterStats;
+    TemporalDiffStats waterDiff;
+    ok = ok && CaptureDistantWaterRoi(h, illum, skyQuad, skyNorm, skyColor, waterStats, waterDiff);
+
+    RoiStats waterIndStats;
+    TemporalDiffStats waterIndDiff;
     h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT);
-    if (!h.RunFramesAndCapture(6u, waterEye, &illum, kWidth, kHeight, false, uploadWaterScene, waterIndA) ||
-        !h.RunFramesAndCapture(1u, waterEye, &illum, kWidth, kHeight, false, uploadWaterScene, waterIndB))
-    {
-        h.SetDebugDrawFlags(0u);
-        h.SetSuppressAutoEyeJitter(false);
-        h.ResetSkyAppearance();
-        return false;
-    }
+    ok = ok && CaptureDistantWaterRoi(h, illum, skyQuad, skyNorm, skyColor, waterIndStats, waterIndDiff);
     h.SetDebugDrawFlags(0u);
-
-    const RoiStats waterStats = AnalyzeRoi(waterB, 210u, 200u, 430u, 225u);
-    const TemporalDiffStats waterDiff = AnalyzeTemporalDiffRoi(waterA, waterB, 210u, 200u, 430u, 225u);
-    const RoiStats waterIndStats = AnalyzeRoi(waterIndB, 210u, 200u, 430u, 225u);
-    const TemporalDiffStats waterIndDiff = AnalyzeTemporalDiffRoi(waterIndA, waterIndB, 210u, 200u, 430u, 225u);
-
     h.SetSuppressAutoEyeJitter(false);
     h.ResetSkyAppearance();
+    if (!ok)
+    {
+        return false;
+    }
 
     std::printf("Scenario 12d (Distant Crevice & Water GI Stability): crevice=(lum=%.4f salt=%.2f dtMean=%.4f dtMax=%.4f) "
                 "water=(lum=%.4f salt=%.2f dtMean=%.4f dtMax=%.4f) waterInd=(lum=%.4f salt=%.2f dtMean=%.4f dtMax=%.4f) vuidErrs=%u\n",
@@ -2494,23 +2570,8 @@ bool RunScenario12dDistantCreviceAndWaterGiStability(SmokeHarness &h)
                 waterIndStats.meanLum, waterIndStats.maxImpulseRatio, waterIndDiff.meanAbsLumDiff, waterIndDiff.maxAbsLumDiff,
                 h.ValidationErrors());
 
-    return Require(crevStats.nonFiniteCount == 0u && crevDiff.nonFiniteCount == 0u &&
-                   crevStats.meanLum > 0.005,
-                   "Scenario 12d distant dynamic crevice ROI rendered finite lit geometry") &&
-           Require(crevStats.maxImpulseRatio < 2.20 &&
-                   crevDiff.meanAbsLumDiff < 0.035 &&
-                   crevDiff.maxAbsLumDiff < 0.15,
-                   "Scenario 12d distant dynamic crevice has stable GI without salt or flicker") &&
-           Require(waterStats.nonFiniteCount == 0u && waterDiff.nonFiniteCount == 0u &&
-                   waterIndStats.nonFiniteCount == 0u && waterIndDiff.nonFiniteCount == 0u &&
-                   waterStats.meanLum > 0.005 && waterIndStats.meanLum > 0.005,
-                   "Scenario 12d distant shadowed water ROI rendered finite lit geometry") &&
-           Require(waterStats.maxImpulseRatio < 1.50 &&
-                   waterDiff.meanAbsLumDiff < 0.035 &&
-                   waterIndStats.maxImpulseRatio < 1.30 &&
-                   waterIndDiff.meanAbsLumDiff < 0.015 &&
-                   waterIndDiff.maxAbsLumDiff < 0.06,
-                   "Scenario 12d water over shadow has stable GI without checkerboard sky flicker") &&
+    return VerifyDistantCreviceStats(h, crevStats, crevDiff) &&
+           VerifyDistantWaterStats(waterStats, waterDiff, waterIndStats, waterIndDiff) &&
            Require(h.ValidationErrors() == 0u,
                    "Scenario 12d zero Vulkan/NVRHI validation errors");
 }
@@ -2916,6 +2977,42 @@ bool VerifyW36RasterAndProceduralSkyAsync(SmokeHarness &h,
                    "Scenario 15 rasterized & procedural sky stay state-tracked across Async #1a/#1b");
 }
 
+bool RequireRoiFlashCleared(const char *msg,
+                            const RoiStats &base,
+                            const RoiStats &flash,
+                            const RoiStats &post3,
+                            const RoiStats &post6)
+{
+    const double delta = flash.meanLum - base.meanLum;
+    const bool cleared = delta > 0.08 &&
+                         std::fabs(post3.meanLum - base.meanLum) < 0.12 * delta + 0.008 &&
+                         std::fabs(post6.meanLum - base.meanLum) < 0.05 * delta + 0.005;
+    return Require(cleared, msg);
+}
+
+bool UploadMuzzleFlashScene(QrInstance instance,
+                            QrMaterial whiteMat,
+                            float soldierX,
+                            float weaponZ,
+                            float flashScale)
+{
+    const float dimFillPos[3] = { 2.4f, 6.5f, 2.8f };
+    const float dimFillCol[3] = { 0.14f, 0.14f, 0.16f };
+    const float flashPos[3] = { -0.10f, 1.35f, 0.72f };
+    const float flashCol[3] = {
+        42.0f * flashScale, 26.0f * flashScale, 10.0f * flashScale,
+    };
+    const bool baseOk =
+        UploadFacetedDynamicSoldier(instance, whiteMat, 0x4000000000009790ull, soldierX) &&
+        UploadFirstPersonBevelStrip(instance, whiteMat, 0x4000000000009791ull, weaponZ, 0.25f) &&
+        UploadSpherical(instance, 9792ull, dimFillPos, dimFillCol, 0.20f);
+    if (!baseOk)
+    {
+        return false;
+    }
+    return (flashScale <= 0.0f) || UploadSpherical(instance, 9793ull, flashPos, flashCol, 0.18f);
+}
+
 bool CheckMuzzleFlashRecoveryCase(SmokeHarness &h, float fixedAlbedo, bool rampDecay)
 {
     const float eye[3] = { 0.0f, 0.2f, 0.78f };
@@ -2926,21 +3023,7 @@ bool CheckMuzzleFlashRecoveryCase(SmokeHarness &h, float fixedAlbedo, bool rampD
     float curWeaponZ = 0.0f;
     float curFlashScale = 0.0f;
     auto uploadDynamicScene = [&](uint32_t) -> bool {
-        const float dimFillPos[3] = { 2.4f, 6.5f, 2.8f };
-        const float dimFillCol[3] = { 0.14f, 0.14f, 0.16f };
-        const float flashPos[3] = { -0.10f, 1.35f, 0.72f };
-        const float flashCol[3] = {
-            42.0f * curFlashScale,
-            26.0f * curFlashScale,
-            10.0f * curFlashScale,
-        };
-        if (!UploadFacetedDynamicSoldier(h.Instance(), h.WhiteMat(), 0x4000000000009790ull, curSoldierX) ||
-            !UploadFirstPersonBevelStrip(h.Instance(), h.WhiteMat(), 0x4000000000009791ull, curWeaponZ, 0.25f) ||
-            !UploadSpherical(h.Instance(), 9792ull, dimFillPos, dimFillCol, 0.20f))
-        {
-            return false;
-        }
-        return (curFlashScale <= 0.0f) || UploadSpherical(h.Instance(), 9793ull, flashPos, flashCol, 0.18f);
+        return UploadMuzzleFlashScene(h.Instance(), h.WhiteMat(), curSoldierX, curWeaponZ, curFlashScale);
     };
 
     Rgba16fImage baseImg, flashImg, post3Img, post6Img;
@@ -2950,16 +3033,13 @@ bool CheckMuzzleFlashRecoveryCase(SmokeHarness &h, float fixedAlbedo, bool rampD
     curWeaponZ = 0.015f;
     ok = ok && h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadDynamicScene, flashImg);
 
-    if (ok && rampDecay)
+    for (uint32_t i = 0; rampDecay && ok && i < 4u; i++)
     {
         static constexpr float kRampScales[4] = { 0.72f, 0.45f, 0.20f, 0.06f };
-        for (uint32_t i = 0; i < 4u && ok; i++)
-        {
-            Rgba16fImage rampImg;
-            curFlashScale = kRampScales[i];
-            curWeaponZ = 0.012f - 0.003f * float(i);
-            ok = h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadDynamicScene, rampImg);
-        }
+        Rgba16fImage rampImg;
+        curFlashScale = kRampScales[i];
+        curWeaponZ = 0.012f - 0.003f * float(i);
+        ok = h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadDynamicScene, rampImg);
     }
 
     auto stepExtinction = [&](uint32_t startFrame, Rgba16fImage &outImg) -> bool {
@@ -2997,9 +3077,6 @@ bool CheckMuzzleFlashRecoveryCase(SmokeHarness &h, float fixedAlbedo, bool rampD
     const RoiStats fPost3 = AnalyzeRoi(post3Img, 416u, 278u, 434u, 302u);
     const RoiStats fPost6 = AnalyzeRoi(post6Img, 416u, 278u, 434u, 302u);
 
-    const double sDelta = sFlash.meanLum - sBase.meanLum;
-    const double wDelta = wFlash.meanLum - wBase.meanLum;
-    const double fDelta = fFlash.meanLum - fBase.meanLum;
     std::printf("Scenario 12e (MuzzleFlashRecovery alb=%.1f ramp=%u): "
                 "soldier %.4f->%.4f->p3=%.4f->p6=%.4f | "
                 "weapon %.4f->%.4f->p3=%.4f->p6=%.4f | "
@@ -3010,17 +3087,12 @@ bool CheckMuzzleFlashRecoveryCase(SmokeHarness &h, float fixedAlbedo, bool rampD
                 fBase.meanLum, fFlash.meanLum, fPost3.meanLum, fPost6.meanLum,
                 h.ValidationErrors());
 
-    return Require(sDelta > 0.08 && wDelta > 0.08 && fDelta > 0.08,
-                   "Scenario 12e muzzle flash clearly illuminates soldier, weapon, and adjacent floor") &&
-           Require(std::fabs(sPost3.meanLum - sBase.meanLum) < 0.12 * sDelta + 0.008 &&
-                   std::fabs(sPost6.meanLum - sBase.meanLum) < 0.05 * sDelta + 0.005,
-                   "Scenario 12e moving faceted dynamic soldier clears muzzle-flash glow within 3-6 frames") &&
-           Require(std::fabs(wPost3.meanLum - wBase.meanLum) < 0.12 * wDelta + 0.008 &&
-                   std::fabs(wPost6.meanLum - wBase.meanLum) < 0.05 * wDelta + 0.005,
-                   "Scenario 12e recoiling first-person weapon clears muzzle-flash glow within 3-6 frames") &&
-           Require(std::fabs(fPost3.meanLum - fBase.meanLum) < 0.12 * fDelta + 0.008 &&
-                   std::fabs(fPost6.meanLum - fBase.meanLum) < 0.05 * fDelta + 0.005,
-                   "Scenario 12e floor adjacent to weapon silhouette clears glow without trail") &&
+    return RequireRoiFlashCleared("Scenario 12e moving faceted dynamic soldier clears muzzle-flash glow within 3-6 frames",
+                                  sBase, sFlash, sPost3, sPost6) &&
+           RequireRoiFlashCleared("Scenario 12e recoiling first-person weapon clears muzzle-flash glow within 3-6 frames",
+                                  wBase, wFlash, wPost3, wPost6) &&
+           RequireRoiFlashCleared("Scenario 12e floor adjacent to weapon silhouette clears glow without trail",
+                                  fBase, fFlash, fPost3, fPost6) &&
            Require(h.ValidationErrors() == 0u,
                    "Scenario 12e zero Vulkan/NVRHI validation errors");
 }
@@ -3040,6 +3112,40 @@ bool RunScenario12eDynamicMuzzleFlashRecovery(SmokeHarness &h)
     return CheckMuzzleFlashRecoveryCase(h, 0.0f, false) &&
            CheckMuzzleFlashRecoveryCase(h, 0.0f, true) &&
            CheckMuzzleFlashRecoveryCase(h, 0.5f, true);
+}
+
+template <typename UploadFn>
+bool VerifyScenario15AsyncStatsAndParity(SmokeHarness &h,
+                                        const float eye[3],
+                                        const QrDrawFrameIlluminationParams &illumAsync,
+                                        UploadFn &&uploadW36Scene,
+                                        const RoiStats &sSync,
+                                        const RoiStats &sAsync,
+                                        const RoiStats &sConv,
+                                        const TemporalDiffStats &convDiff)
+{
+    const double relDiff = std::fabs(sAsync.meanLum - sSync.meanLum) / std::max(sSync.meanLum, 1e-4);
+    std::printf("Scenario 15 (W3.6 Sky-Split Async #1a/#1b/#2 Parity & Noise): syncLum=%.4f asyncLum=%.4f relDiff=%.2f%% "
+                "convDtMean=%.4f convDtMax=%.4f convSalt=%.2f vuidErrs=%u\n",
+                sSync.meanLum, sAsync.meanLum, relDiff * 100.0,
+                convDiff.meanAbsLumDiff, convDiff.maxAbsLumDiff, sConv.maxImpulseRatio, h.ValidationErrors());
+
+    QrFrameStats asyncStats = {};
+    uint32_t publicRays = 0u;
+    uint32_t publicFps = 0u;
+    const bool gotAsyncStats =
+        h.CollectRayStats(eye, &illumAsync, true, uploadW36Scene, asyncStats) &&
+        CheckQr(qrGetFrameStats(h.Instance(), &publicRays, &publicFps), "get public ray stats");
+    std::printf("Scenario 15 (W3.6 Async RayStats): totalRays=%u publicRays=%u\n",
+                asyncStats.raysTotal, publicRays);
+
+    const bool lumMatches = sSync.meanLum > 0.05 && sAsync.meanLum > 0.05 && relDiff < 0.05;
+    const bool composeClean = convDiff.nonFiniteCount == 0u && convDiff.meanAbsLumDiff < 0.005 &&
+                              convDiff.maxAbsLumDiff < 0.035 && sConv.maxImpulseRatio < 1.15;
+    return Require(lumMatches, "Scenario 15 sky-split multi-window Async Compute matches synchronous luminance (<5%)") &&
+           Require(composeClean, "Scenario 15 converged 4-pass streamlined compose stays temporally & spatially noise-free") &&
+           Require(gotAsyncStats && asyncStats.raysTotal > 0u && publicRays == asyncStats.raysTotal,
+                   "Scenario 15 async compute frames populate dedicated RayStats cleanly");
 }
 
 bool RunScenario15W36AsyncSkySplitTimingsAndLazyVram(SmokeHarness &h)
@@ -3070,10 +3176,7 @@ bool RunScenario15W36AsyncSkySplitTimingsAndLazyVram(SmokeHarness &h)
     const QrDrawFrameIlluminationParams illumSync = MakeW36FullStackIllum(h, 0u);
     const QrDrawFrameIlluminationParams illumAsync = MakeW36FullStackIllum(h, 1u);
 
-    Rgba16fImage imgSync;
-    Rgba16fImage imgAsync;
-    Rgba16fImage imgAsyncConvPrev;
-    Rgba16fImage imgAsyncConvCur;
+    Rgba16fImage imgSync, imgAsync, imgAsyncConvPrev, imgAsyncConvCur;
     h.SetSuppressAutoEyeJitter(true);
     const bool ran =
         h.RunFramesAndCapture(10u, eye, &illumSync, kWidth, kHeight, true, uploadW36Scene, imgSync) &&
@@ -3091,29 +3194,9 @@ bool RunScenario15W36AsyncSkySplitTimingsAndLazyVram(SmokeHarness &h)
     const RoiStats sAsync = AnalyzeRoi(imgAsync, 80u, 160u, 560u, 320u);
     const RoiStats sConv = AnalyzeRoi(imgAsyncConvCur, 80u, 160u, 560u, 320u);
     const TemporalDiffStats convDiff = AnalyzeTemporalDiffRoi(imgAsyncConvPrev, imgAsyncConvCur, 80u, 160u, 560u, 320u);
-    const double relDiff = std::fabs(sAsync.meanLum - sSync.meanLum) / std::max(sSync.meanLum, 1e-4);
-    std::printf("Scenario 15 (W3.6 Sky-Split Async #1a/#1b/#2 Parity & Noise): syncLum=%.4f asyncLum=%.4f relDiff=%.2f%% "
-                "convDtMean=%.4f convDtMax=%.4f convSalt=%.2f vuidErrs=%u\n",
-                sSync.meanLum, sAsync.meanLum, relDiff * 100.0,
-                convDiff.meanAbsLumDiff, convDiff.maxAbsLumDiff, sConv.maxImpulseRatio, h.ValidationErrors());
 
-    QrFrameStats asyncStats = {};
-    uint32_t publicRays = 0u;
-    uint32_t publicFps = 0u;
-    const bool gotAsyncStats =
-        h.CollectRayStats(eye, &illumAsync, true, uploadW36Scene, asyncStats) &&
-        CheckQr(qrGetFrameStats(h.Instance(), &publicRays, &publicFps), "get public ray stats");
-    std::printf("Scenario 15 (W3.6 Async RayStats): totalRays=%u publicRays=%u\n",
-                asyncStats.raysTotal, publicRays);
-
-    return Require(sSync.meanLum > 0.05 && sAsync.meanLum > 0.05 && relDiff < 0.05,
-                   "Scenario 15 sky-split multi-window Async Compute matches synchronous luminance (<5%)") &&
-           Require(convDiff.nonFiniteCount == 0u && convDiff.meanAbsLumDiff < 0.005 &&
-                       convDiff.maxAbsLumDiff < 0.035 && sConv.maxImpulseRatio < 1.15,
-                   "Scenario 15 converged 4-pass streamlined compose stays temporally & spatially noise-free") &&
+    return VerifyScenario15AsyncStatsAndParity(h, eye, illumAsync, uploadW36Scene, sSync, sAsync, sConv, convDiff) &&
            CheckSlide32GpuTimingsAndLazyVram(h.Instance(), h.InitialLazyFbBytes()) &&
-           Require(gotAsyncStats && asyncStats.raysTotal > 0u && publicRays == asyncStats.raysTotal,
-                   "Scenario 15 async compute frames populate dedicated RayStats cleanly") &&
            VerifyW36RasterAndProceduralSkyAsync(h, eye, illumAsync) &&
            Require(h.ValidationErrors() == 0u,
                    "Scenario 15 zero Vulkan/NVRHI validation errors");

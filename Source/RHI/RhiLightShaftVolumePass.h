@@ -154,15 +154,27 @@ public:
 
     using DepthBoundsInput = qray::DepthBoundsInput;
 
+    struct VolumeRenderInputs
+    {
+        nvrhi::ICommandList *pCommandList = nullptr;
+        uint32_t frameIndex = 0u;
+        nvrhi::IBuffer *pUniformBuffer = nullptr;
+        nvrhi::rt::IAccelStruct *pTopLevel = nullptr;
+        nvrhi::IBindingSet *pLightSet = nullptr;
+        const Params *pParams = nullptr;
+        DepthBoundsInput depthBounds = {};
+        bool mediumActive = true;
+        const uint32_t *froxelDims = nullptr;
+    };
+
+    bool RenderVolume(const VolumeRenderInputs &inputs);
     bool Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 nvrhi::IBuffer *pUniformBuffer,
                 nvrhi::rt::IAccelStruct *pTopLevel,
                 nvrhi::IBindingSet *pLightSet,
                 const Params &params,
-                const DepthBoundsInput &depthBounds = {},
-                bool mediumActive = true,
-                const uint32_t froxelDims[3] = nullptr);
+                const DepthBoundsInput &depthBounds = {});
 
     nvrhi::ITexture *GetTexture(uint32_t frameIndex) const;
     nvrhi::ITexture *GetInjectionTexture(uint32_t frameIndex) const;
@@ -227,7 +239,16 @@ private:
                             nvrhi::rt::IAccelStruct *pTopLevel);
     bool PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer);
     bool PrepareTlasSet(Target &target, nvrhi::rt::IAccelStruct *pTopLevel);
+    bool AllocateDryResources();
+    void ClearDryResourcesOnce(nvrhi::ICommandList *pCommandList);
     bool EnsureDryResources(nvrhi::ICommandList *pCommandList);
+    void DispatchLightShaftAssign(nvrhi::ICommandList *pCommandList,
+                                  Target &target,
+                                  const Params &effectiveParams);
+    void DispatchVolumeAndPrefix(nvrhi::ICommandList *pCommandList,
+                                 Target &target,
+                                 nvrhi::IBindingSet *pLightSet,
+                                 const uint32_t froxelDims[3]);
     bool RenderDryFroxelsOnly(nvrhi::ICommandList *pCommandList,
                               uint32_t frameIndex,
                               nvrhi::IBuffer *pUniformBuffer,

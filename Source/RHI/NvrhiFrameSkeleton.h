@@ -600,12 +600,17 @@ private:
                                    const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
                                    float shadowMapVP[16],
                                    float &shadowMapDepthScale) const;
+    struct LightShaftPrepFlags
+    {
+        bool froxelSunActive = false;
+        bool lightShaftsActive = false;
+    };
+
     bool PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *pCommandList,
                                            uint32_t frameIndex,
                                            const SkyFrameInputs &sky,
                                            const ShGlobalUniform *pUniform,
-                                           bool froxelSunActive,
-                                           bool lightShaftsActive,
+                                           const LightShaftPrepFlags &flags,
                                            RhiRtGodRaysPass::Params &godRaysParams,
                                            bool &outFroxelsDispatched);
     bool RecordGodRaysAndLightShafts(nvrhi::ICommandList *pCommandList,
@@ -974,6 +979,8 @@ private:
     AsyncPrepassState StartAsyncIdTech8Phase1a(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                                const ShGlobalUniform *pUniform,
                                                const RhiRtPrimaryPass::VertexData &passVertexData);
+    void PrepareTracedRasterSkyPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                    const SkyFrameInputs &sky);
     void RecordTracedRasterSky(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                const SkyFrameInputs &sky, const ShGlobalUniform *pUniform);
     void StartAsyncIdTech8Phase1b(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
