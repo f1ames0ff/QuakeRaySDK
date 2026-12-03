@@ -1634,6 +1634,44 @@ QrResult VulkanDevice::GetFrameReadbackStatus(uint64_t requestId, QrBool32 *pDon
     return nvrhiFrameSkeleton->GetFrameReadbackStatus(requestId, *pDone);
 }
 
+QrResult VulkanDevice::SetHdrDisplay(const QrHdrDisplayInfo *pInfo)
+{
+    if (pInfo == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    if (swapchain == nullptr)
+    {
+        return QR_FEATURE_UNAVAILABLE;
+    }
+
+    swapchain->SetHdrDisplay(*pInfo);
+    if (amdFsr != nullptr)
+    {
+        const QrHdrDisplayStatus effective = swapchain->GetEffectiveHdrStatus();
+        amdFsr->SetHdrDisplayActive(effective.hdrActive != 0);
+    }
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::GetHdrDisplayStatus(QrHdrDisplayStatus *pStatus) const
+{
+    if (pStatus == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    *pStatus = {};
+    if (swapchain == nullptr)
+    {
+        return QR_FEATURE_UNAVAILABLE;
+    }
+
+    *pStatus = swapchain->GetHdrDisplayStatus();
+    return QR_SUCCESS;
+}
+
 namespace qray
 {
 
@@ -1702,6 +1740,28 @@ struct GpuParticleFrameBuilder
         outInputs.enableCollision = enableCollision;
     }
 };
+
+namespace
+{
+void SyncFrameHdrDisplayState(const Swapchain *pSwapchain,
+                              FidelityFX::FSR *pFsr,
+                              NvrhiFrameSkeleton::SkyFrameInputs &sky)
+{
+    if (pSwapchain == nullptr)
+    {
+        return;
+    }
+
+    const QrHdrDisplayStatus hdrStatus = pSwapchain->GetEffectiveHdrStatus();
+    sky.hdrDisplayMode = hdrStatus.hdrActive != 0 ? hdrStatus.activeMode : QR_HDR_DISPLAY_MODE_OFF;
+    sky.hdrPeakBrightnessNits = hdrStatus.peakBrightnessNits;
+    sky.hdrPaperWhiteNits = hdrStatus.paperWhiteNits;
+    if (pFsr != nullptr)
+    {
+        pFsr->SetHdrDisplayActive(hdrStatus.hdrActive != 0);
+    }
+}
+} // namespace
 
 } // namespace qray
 
@@ -1827,6 +1887,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         sky.tonemapType = std::min(drawInfo.pTonemappingParams->tonemapType, 4u);
         sky.exposureParams = *drawInfo.pTonemappingParams;
     }
+    SyncFrameHdrDisplayState(swapchain.get(), amdFsr.get(), sky);
     sky.rayCullMaskWorld = uniform->GetData()->rayCullMaskWorld;
     sky.allowGeometryWithSkyFlag = allowGeometryWithSkyFlag;
     sky.disableRayTracedGeometry = drawInfo.disableRayTracedGeometry;

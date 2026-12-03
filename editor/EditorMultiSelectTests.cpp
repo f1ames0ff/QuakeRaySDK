@@ -59,6 +59,7 @@ uint32_t g_testBakeCreateCount = 0;
 struct RecordedTracedUpload
 {
     uint64_t uniqueID = 0;
+    float defaultEmission = 0.0f;
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
 };
@@ -287,6 +288,7 @@ QrResult QRCONV qrUploadGeometry(QrInstance qrInstance, const QrGeometryUploadIn
     {
         RecordedTracedUpload rec;
         rec.uniqueID = pUploadInfo->uniqueID;
+        rec.defaultEmission = pUploadInfo->defaultEmission;
         if (pUploadInfo->pVertices != nullptr && pUploadInfo->vertexCount > 0u)
         {
             rec.vertices.assign(pUploadInfo->pVertices,
@@ -316,6 +318,23 @@ QrResult QRCONV qrDrawFrame(QrInstance qrInstance, const QrDrawFrameInfo *pDrawI
 {
     (void)qrInstance;
     (void)pDrawInfo;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrSetHdrDisplay(QrInstance qrInstance, const QrHdrDisplayInfo *pInfo)
+{
+    (void)qrInstance;
+    return pInfo == nullptr ? QR_WRONG_ARGUMENT : QR_SUCCESS;
+}
+
+QrResult QRCONV qrGetHdrDisplayStatus(QrInstance qrInstance, QrHdrDisplayStatus *pStatus)
+{
+    (void)qrInstance;
+    if (pStatus == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    *pStatus = {};
     return QR_SUCCESS;
 }
 
@@ -6384,6 +6403,116 @@ bool TestProtectedModelLightsAndRegeneration()
     return VerifyLightModelListAndDefaults() && VerifyProtectedDeleteAndRestore();
 }
 
+bool VerifyApplyEditorMaterialEmissionScalars()
+{
+    auto evalEmission = [](const EditorMaterialParams &mat) {
+        QrGeometryUploadInfo upload = {};
+        ApplyEditorMaterial(mat, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, upload);
+        return upload.defaultEmission;
+    };
+
+    EditorMaterialParams lightParams;
+    lightParams.enabled = true;
+    lightParams.emissiveEnabled = true;
+    lightParams.luma = true;
+    lightParams.emissiveFactor = 1.0f;
+
+    lightParams.lightBrightness = 0.0f;
+    const float offScale = evalEmission(lightParams);
+    lightParams.lightBrightness = 0.61f;
+    const float dimScale = evalEmission(lightParams);
+    lightParams.lightBrightness = 1.0f;
+    const float unitScale = evalEmission(lightParams);
+    lightParams.lightBrightness = 50.0f;
+    const float brightScale = evalEmission(lightParams);
+    lightParams.emissiveEnabled = false;
+    const float disabledScale = evalEmission(lightParams);
+
+    EditorMaterialParams nonLightParams;
+    nonLightParams.enabled = true;
+    nonLightParams.emissiveEnabled = true;
+    nonLightParams.luma = false;
+    nonLightParams.emissiveFactor = 1.0f;
+    const float nonLightUnit = evalEmission(nonLightParams);
+    nonLightParams.emissiveFactor = 3.0f;
+    const float nonLightHdr = evalEmission(nonLightParams);
+
+    EditorMaterialParams blockParams = nonLightParams;
+    blockParams.emissiveFactor = 1.0f;
+    blockParams.hasColorEmissive = true;
+    EditorEmissiveBlock block;
+    block.factor = 2.5f;
+    blockParams.emissiveBlocks.push_back(block);
+    const float blockHdr = evalEmission(blockParams);
+
+    return Check(offScale > 0.0f && offScale < 1e-4f, "brightness 0 avoids legacy 1.0 fallback") &&
+           Check(std::fabs(dimScale - 0.2135f) < 1e-4f, "dim lamp defaultEmission") &&
+           Check(std::fabs(unitScale - 0.35f) < 1e-4f, "unit lamp defaultEmission") &&
+           Check(std::fabs(brightScale - 17.5f) < 1e-3f, "bright 50 lamp HDR defaultEmission") &&
+           Check(dimScale > offScale && unitScale > dimScale && brightScale > unitScale * 25.0f,
+                 "lamp defaultEmission scales monotonically") &&
+           Check(disabledScale == 0.0f, "emissiveEnabled=false zeros defaultEmission") &&
+           Check(nonLightUnit == 0.0f, "non-light emissiveFactor=1 preserves 0.0 default") &&
+           Check(std::fabs(nonLightHdr - 3.0f) < 1e-4f, "non-light emissiveFactor>1 unlocks HDR") &&
+           Check(std::fabs(blockHdr - 2.5f) < 1e-4f, "color block factor>1 unlocks HDR");
+}
+
+bool VerifyRuntimeEmissionUploadByLightBrightness()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    const auto runUpload = [](float lampBrightness, float &outWall, float &outLamp) {
+        EditorSceneRuntime rt;
+        BuildForceRasterTestRuntime(rt, true);
+        const int32_t wallIdx = rt.materials.IndexOf("textures/wall");
+        const int32_t flameIdx = rt.materials.IndexOf("progs/flame2.mdl:frame0");
+        if (wallIdx >= 0)
+        {
+            rt.materials.At(size_t(wallIdx)).luma = true;
+            rt.materials.At(size_t(wallIdx)).emissiveEnabled = true;
+            rt.materials.At(size_t(wallIdx)).lightBrightness = 50.0f;
+        }
+        if (flameIdx >= 0)
+        {
+            rt.materials.At(size_t(flameIdx)).luma = true;
+            rt.materials.At(size_t(flameIdx)).emissiveEnabled = true;
+            rt.materials.At(size_t(flameIdx)).lightBrightness = lampBrightness;
+        }
+
+        EditorAssetSource assets;
+        QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+        rt.CreateTextureMaterials(dummyInstance, assets);
+        ResetRuntimeUploadLog(true);
+        const bool ok = rt.UploadStaticGeometry(dummyInstance, assets, QrMaterial(999u));
+        outWall = g_recordedTracedUploads.size() >= 1u ? g_recordedTracedUploads[0].defaultEmission
+                                                       : -1.0f;
+        outLamp = g_recordedTracedUploads.size() >= 2u ? g_recordedTracedUploads[1].defaultEmission
+                                                       : -1.0f;
+        rt.DestroyGpuResources(dummyInstance);
+        return ok && g_recordedTracedUploads.size() == 2u;
+    };
+
+    float wallDim = -1.0f;
+    float lampDim = -1.0f;
+    float wallBright = -1.0f;
+    float lampBright = -1.0f;
+    return Check(runUpload(0.61f, wallDim, lampDim), "dim static upload succeeded") &&
+           Check(runUpload(50.0f, wallBright, lampBright), "bright static upload succeeded") &&
+           Check(wallDim == 0.0f && wallBright == 0.0f,
+                 "non-emissive wall without mask must keep defaultEmission == 0.0") &&
+           Check(std::fabs(lampDim - 0.2135f) < 1e-4f, "dim lamp upload scale") &&
+           Check(std::fabs(lampBright - 17.5f) < 1e-3f, "bright lamp upload scale");
+}
+
+bool TestMaterialEmissionScaleByLightBrightness()
+{
+    return VerifyApplyEditorMaterialEmissionScalars() &&
+           VerifyRuntimeEmissionUploadByLightBrightness();
+}
+
 } // namespace
 
 int main()
@@ -6438,6 +6567,7 @@ int main()
         TestKelvinColorConversionAndWidget,
         TestForceRasterizeAliasModels,
         TestProtectedModelLightsAndRegeneration,
+        TestMaterialEmissionScaleByLightBrightness,
     };
 
     for (TestFn test : kTests)

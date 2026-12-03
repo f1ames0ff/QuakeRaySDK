@@ -130,6 +130,66 @@ static void TestPresentModes()
     Check(!UsesPresentWait2(QR_PRESENT_MODE_IMMEDIATE), "Immediate must not use present wait");
 }
 
+static void TestHdrSurfaceSelection()
+{
+    const VkSurfaceFormatKHR sdrOnly[] = {
+        { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT },
+        { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+    };
+    Check(!HasHdrSurfaceSupport(sdrOnly, std::size(sdrOnly)), "SDR-only list reports no HDR support");
+
+    const auto offSdr = SelectSwapchainSurfaceFormat(sdrOnly, std::size(sdrOnly), QR_HDR_DISPLAY_MODE_OFF);
+    Check(offSdr.activeMode == QR_HDR_DISPLAY_MODE_OFF && !offSdr.hdrSupported, "OFF reports SDR inactive");
+    Check(offSdr.surfaceFormat.format == VK_FORMAT_B8G8R8A8_SRGB &&
+          offSdr.surfaceFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+          "SDR must prefer sRGB nonlinear over non-sRGB color spaces");
+
+    const auto pqFallback = SelectSwapchainSurfaceFormat(sdrOnly, std::size(sdrOnly), QR_HDR_DISPLAY_MODE_HDR10_PQ);
+    Check(pqFallback.activeMode == QR_HDR_DISPLAY_MODE_OFF, "Unsupported HDR10 falls back to SDR");
+
+    const VkSurfaceFormatKHR wrongTenBit[] = {
+        { VK_FORMAT_A2R10G10B10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT },
+        { VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+    };
+    Check(!HasHdrSurfaceSupport(wrongTenBit, std::size(wrongTenBit)),
+          "A2R10G10B10 must be rejected for NVRHI R10G10B10A2 parity");
+
+    const VkSurfaceFormatKHR hdrFormats[] = {
+        { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT },
+        { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT },
+    };
+    Check(HasHdrSurfaceSupport(hdrFormats, std::size(hdrFormats)), "PQ and scRGB report HDR support");
+
+    const auto offWithHdr = SelectSwapchainSurfaceFormat(hdrFormats, std::size(hdrFormats), QR_HDR_DISPLAY_MODE_OFF);
+    Check(offWithHdr.activeMode == QR_HDR_DISPLAY_MODE_OFF && offWithHdr.hdrSupported &&
+          offWithHdr.surfaceFormat.format == VK_FORMAT_B8G8R8A8_SRGB,
+          "OFF keeps SDR swapchain while reporting HDR support");
+
+    const auto pqSel = SelectSwapchainSurfaceFormat(hdrFormats, std::size(hdrFormats), QR_HDR_DISPLAY_MODE_HDR10_PQ);
+    Check(pqSel.activeMode == QR_HDR_DISPLAY_MODE_HDR10_PQ &&
+          pqSel.surfaceFormat.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+          pqSel.surfaceFormat.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT,
+          "HDR10_PQ selects A2B10G10R10 + ST2084_EXT");
+
+    const auto scrgbSel = SelectSwapchainSurfaceFormat(hdrFormats, std::size(hdrFormats), QR_HDR_DISPLAY_MODE_SCRGB);
+    Check(scrgbSel.activeMode == QR_HDR_DISPLAY_MODE_SCRGB &&
+          scrgbSel.surfaceFormat.format == VK_FORMAT_R16G16B16A16_SFLOAT &&
+          scrgbSel.surfaceFormat.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT,
+          "SCRGB selects RGBA16F + EXTENDED_SRGB_LINEAR_EXT");
+
+    const auto autoSel = SelectSwapchainSurfaceFormat(hdrFormats, std::size(hdrFormats), QR_HDR_DISPLAY_MODE_AUTO);
+    Check(autoSel.activeMode == QR_HDR_DISPLAY_MODE_HDR10_PQ, "AUTO prefers HDR10_PQ when both exist");
+
+    const VkSurfaceFormatKHR scrgbOnly[] = {
+        { VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT },
+    };
+    const auto autoScrgb = SelectSwapchainSurfaceFormat(scrgbOnly, std::size(scrgbOnly), QR_HDR_DISPLAY_MODE_AUTO);
+    Check(autoScrgb.activeMode == QR_HDR_DISPLAY_MODE_SCRGB, "AUTO falls back to scRGB before SDR");
+}
+
 int main()
 {
     try
@@ -144,6 +204,7 @@ int main()
         }
         TestExtensions();
         TestPresentModes();
+        TestHdrSurfaceSelection();
         std::cout << "PASS: suboptimal episodes, 64 extension/order profiles and explicit present modes\n";
         return 0;
     }

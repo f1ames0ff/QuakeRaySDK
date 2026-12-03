@@ -348,10 +348,19 @@ public:
         // the contrast is clamped in the engine. They feed the traced mode's host-only
         // exposure-parameter write; the raster mode's neutral stand-in does not use them.
         float exposureBias = 0.0f;
-        float tonemapPower = 0.6f;
+        float tonemapPower = 1.0f;
         uint32_t tonemapType = 1;
-        QrDrawFrameTonemappingParams exposureParams = {};
+        QrDrawFrameTonemappingParams exposureParams = {
+            -12.0f, 8.0f, 20.0f,
+            0.0f, 1.0f, 0.35f, 0.35f,
+            1.0f, 0.5f, 25.0f, 85.0f,
+            0.05f, 16.0f,
+            1
+        };
         bool disableEyeAdaptation = false;
+        QrHdrDisplayMode hdrDisplayMode = QR_HDR_DISPLAY_MODE_OFF;
+        float hdrPeakBrightnessNits = 1000.0f;
+        float hdrPaperWhiteNits = 200.0f;
 
         // -- the acceleration-structure stream --
 
@@ -639,6 +648,7 @@ private:
     std::string screenshotPath;
     nvrhi::StagingTextureHandle screenshotStaging;
     bool screenshotPending = false;
+    float lastHdrPaperWhiteNits = 200.0f;
 
     struct ReadbackSlot
     {

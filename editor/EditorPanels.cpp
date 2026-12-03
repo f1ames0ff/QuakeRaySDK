@@ -2093,7 +2093,7 @@ void DrawPostBloomControls(EditorRenderSettings &s, const EditorRenderSettings &
         return;
     }
     const FloatSettingRow rows[] = {
-        { "rt_bloom_intensity", &s.bloomIntensity, b.bloomIntensity, 0.0f, 0.4f, "%.3f",
+        { "rt_bloom_intensity", &s.bloomIntensity, b.bloomIntensity, 0.0f, 1.5f, "%.3f",
           "Screen-space HDR bloom intensity (0 disables bloom)." },
         { "rt_bloom_threshold", &s.bloomThreshold, b.bloomThreshold, 0.0f, 20.0f, "%.2f", nullptr },
         { "rt_bloom_knee", &s.bloomKnee, b.bloomKnee, 0.0f, 1.0f, "%.2f", nullptr },
@@ -2451,8 +2451,15 @@ void DrawGlobalCloudsControls(EditorRenderSettings &s, const EditorRenderSetting
 
 void DrawGlobalTonemapSection(EditorRenderSettings &s, const EditorRenderSettings &b)
 {
-    EditorGuiSectionHeader("Tonemap");
+    EditorGuiSectionHeader("Tonemap & Exposure");
+    static constexpr const char *kTonemapModes[] = {
+        "Linear (Off)", "Filmic Reinhard", "Reinhard RGB", "ACES Filmic", "AgX"
+    };
+    DrawComboSettingRow("rt_tonemap", &s.tonemapType, b.tonemapType, kTonemapModes, 5, nullptr);
+    DrawBoolSettingRow("rt_auto_exposure", &s.autoExposure, b.autoExposure,
+                       "Enable soft automatic eye adaptation.");
     const FloatSettingRow rows[] = {
+        { "rt_exposure_bias", &s.exposureBias, b.exposureBias, -4.0f, 4.0f, "%.2f", nullptr },
         { "rt_tonemap_white", &s.tonemapWhite, b.tonemapWhite, 1.0f, 40.0f, "%.1f", nullptr },
         { "rt_tonemap_chroma", &s.tonemapChroma, b.tonemapChroma, 0.0f, 1.0f, "%.2f", nullptr },
         { "rt_tonemap_desat", &s.tonemapDesat, b.tonemapDesat, 0.0f, 1.0f, "%.2f", nullptr },
@@ -2460,6 +2467,24 @@ void DrawGlobalTonemapSection(EditorRenderSettings &s, const EditorRenderSetting
         { "rt_tonemap_min_log", &s.tonemapMinLog, b.tonemapMinLog, -12.0f, 0.0f, "%.2f", nullptr },
     };
     DrawFloatSettingRows(rows, std::size(rows));
+
+    EditorGuiSectionHeader("HDR Display");
+    static constexpr const char *kHdrModes[] = {
+        "Off (SDR)", "HDR10 PQ", "scRGB FP16", "Auto"
+    };
+    DrawComboSettingRow("rt_hdr_mode", &s.hdrDisplayMode, b.hdrDisplayMode, kHdrModes, 4,
+                        "Native HDR monitor output format.");
+    const FloatSettingRow hdrRows[] = {
+        { "rt_hdr_peak_nits", &s.hdrPeakNits, b.hdrPeakNits, 200.0f, 4000.0f, "%.0f", nullptr },
+        { "rt_hdr_paper_white", &s.hdrPaperWhiteNits, b.hdrPaperWhiteNits, 80.0f, 500.0f, "%.0f", nullptr },
+    };
+    DrawFloatSettingRows(hdrRows, std::size(hdrRows));
+    const char *activeLabel = (s.hdrDisplayActiveMode == QR_HDR_DISPLAY_MODE_HDR10_PQ)
+        ? "HDR10 PQ"
+        : ((s.hdrDisplayActiveMode == QR_HDR_DISPLAY_MODE_SCRGB) ? "scRGB FP16" : "SDR");
+    ImGui::TextDisabled("Status: %s (surface HDR %s)",
+                        activeLabel,
+                        s.hdrDisplaySupported ? "supported" : "unsupported");
 }
 
 void DrawGlobalAtmosphereSection(EditorRenderSettings &s, const EditorRenderSettings &b)
