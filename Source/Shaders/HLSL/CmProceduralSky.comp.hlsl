@@ -43,6 +43,8 @@ struct Params_BT
 [[vk::binding(2, 0), vk::image_format("rgba16f")]] RWTexture2DArray<float4> envCubemapOut;
 [[vk::binding(3, 0)]] TextureCube<float4> cloudCubemap;
 [[vk::binding(4, 0)]] SamplerState cloudCubemap_Sampler;
+[[vk::binding(5, 0)]] TextureCube<float4> atmoCubemap;
+[[vk::binding(6, 0)]] SamplerState atmoCubemap_Sampler;
 
 #include "CloudLayer.hlsli"
 #include "AtmosphereCommon.hlsli"
@@ -271,21 +273,79 @@ void evalMoon(float3 dir, float3 moonDir, float moonRadius, float3 moonColor,
     moonRadiance += moonColor * horizonTrans * litSurface * moonDiscMask;
 }
 
+float3 evalStarOpticalTransmittance(float3 dir, AtmosphereConfig cfg)
+{
+    if (cfg.density <= 1.0e-5)
+    {
+        return (float3)1.0;
+    }
+    float3 trueDir = dir.z < 0.0 ? normalize(float3(dir.xy, 0.001)) : dir;
+    float effZ = 0.5 * (trueDir.z + sqrt(trueDir.z * trueDir.z + 0.0049));
+    float3 rd = normalize(float3(trueDir.xy, effZ));
+    float3 ro = float3(0.0, 0.0, ATMO_PLANET_RADIUS + 10.0);
+    float2 topHit = atmoRaySphere(ro, rd, ATMO_TOP_RADIUS);
+    float3 od = atmoOpticalDepth(ro, rd, max(topHit.y, 0.0), 12);
+    return exp(-(cfg.rayleighExt * od.x + cfg.mieExt * od.y + cfg.ozoneExt * od.z));
+}
+
 [numthreads(16, 16, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
+    const bool bakeAtmoOnly = params.faceBasis[1].w > 0.5;
+    if (bakeAtmoOnly)
+    {
+        int3 atmoPos = int3(dispatchThreadID);
+        uint atmoW, atmoH, atmoZ;
+        cubemapOut.GetDimensions(atmoW, atmoH, atmoZ);
+        if (atmoPos.x >= int(atmoW) || atmoPos.y >= int(atmoH) || atmoPos.z >= 6)
+        {
+            return;
+        }
+
+        int atmoFace = atmoPos.z;
+        float3 r = params.faceBasis[atmoFace * 3 + 0].xyz;
+        float3 u = params.faceBasis[atmoFace * 3 + 1].xyz;
+        float3 f = params.faceBasis[atmoFace * 3 + 2].xyz;
+        float2 atmoNdc = (float2(atmoPos.xy) + (float2)0.5) / float2(atmoW, atmoH) * 2.0 - 1.0;
+        float3 atmoDir = normalize(atmoNdc.x * r + (-atmoNdc.y) * u + f);
+
+        float3 sunD = dot(params.sunDirection.xyz, params.sunDirection.xyz) > 1.0e-8
+            ? normalize(params.sunDirection.xyz)
+            : float3(0.0, 0.0, 1.0);
+        float3 moonD = dot(params.moonDirection.xyz, params.moonDirection.xyz) > 1.0e-8
+            ? normalize(params.moonDirection.xyz)
+            : -sunD;
+        float moonRad = max(params.moonDirection.w, 0.0);
+        AtmosphereConfig atmoCfg = makeAtmosphereConfig(max(params.skyColor.xyz, (float3)0.0),
+                                                        params.atmosphereParams.xyz);
+        float3 sunDirect = max(params.sunTint.xyz, (float3)0.0) * max(params.sunTint.w, 0.0);
+        float mPhase = params.moonParams.w >= 0.0
+            ? lerp(0.18, 1.0, clamp(params.moonParams.w, 0.0, 1.0))
+            : lerp(0.18, 1.0, clamp(0.5 + 0.5 * dot(-sunD, moonD), 0.0, 1.0));
+        float3 mColor = max(params.moonParams.xyz, (float3)0.0) * mPhase;
+        float mEnabled = (moonRad > 0.0 && max(mColor.r, max(mColor.g, mColor.b)) > 1.0e-5) ? 1.0 : 0.0;
+
+        float3 dummyTrans;
+        float3 atmoRay = evalAtmosphereRay(atmoDir, sunD, params.sunDirection.w, sunDirect,
+                                           moonD, mEnabled, mColor, atmoCfg, dummyTrans);
+        cubemapOut[atmoPos] = float4(max(atmoRay, (float3)0.0), 1.0);
+        return;
+    }
+
     int3 ipos = int3(dispatchThreadID);
+    int faceOffset = int(params.faceBasis[0].w + 0.5);
+    int face = faceOffset + ipos.z;
 
     uint sizeX, sizeY, sizeZ;
     cubemapOut.GetDimensions(sizeX, sizeY, sizeZ);
     int2 size = int2(sizeX, sizeY);
 
-    if (ipos.x >= size.x || ipos.y >= size.y || ipos.z >= 6)
+    if (ipos.x >= size.x || ipos.y >= size.y || face < 0 || face >= 6)
     {
         return;
     }
 
-    int face = ipos.z;
+    int3 outPos = int3(ipos.xy, face);
     float3 right   = params.faceBasis[face * 3 + 0].xyz;
     float3 up      = params.faceBasis[face * 3 + 1].xyz;
     float3 forward = params.faceBasis[face * 3 + 2].xyz;
@@ -399,10 +459,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         cloudRadiance = cloudRadiance / (1.0 + cloudRadiance);
         float3 visible = skyColor * cloud.a + sunTint * sunIntensity * disc * discTransmittance + cloudRadiance;
-        cubemapOut[ipos] = float4(visible * multiplier, cloudShare);
+        cubemapOut[outPos] = float4(visible * multiplier, cloudShare);
 
         float3 env = skyColor * cloud.a + cloud.rgb;
-        envCubemapOut[ipos] = float4(env * multiplier, 1.0);
+        envCubemapOut[outPos] = float4(env * multiplier, 1.0);
         return;
     }
 
@@ -417,13 +477,21 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         ? 1.0
         : 0.0;
 
-    float3 viewTrans;
-    float3 skyAtmo = evalAtmosphereSky(dir, sunDir, sunAmount, directSunTint,
-                                       moonDir, moonEnabled, moonAtmoColor,
-                                       atmo, viewTrans);
+    float3 atmoRay = atmoCubemap.SampleLevel(atmoCubemap_Sampler, dir, 0.0).rgb;
+    float3 sunTrans = (sunAmount > 0.0 && (disc > 0.0 || dir.z < 0.0))
+        ? evalSunTransmittanceAtAltitude(10.0, sunDir, atmo)
+        : (float3)0.0;
+
+    float3 skyAtmo = atmoRay;
+    if (dir.z < 0.0)
+    {
+        float3 sunGround = sunAmount > 0.5 ? directSunTint * sunTrans : (float3)0.0;
+        float3 groundBounce = (atmoRay * 0.28 + sunGround * atmo.tint * 0.05) *
+                              saturate(atmo.density > 0.0 ? 1.0 : 0.0);
+        skyAtmo = lerp(atmoRay * 0.85, groundBounce, smoothstep(0.0, -0.25, dir.z));
+    }
 
     float sunHorizon = smoothstep(-0.022, 0.006, dir.z);
-    float3 sunTrans = evalSunTransmittanceAtAltitude(10.0, sunDir, atmo);
     float3 sunDisc = sunTint * sunIntensity * disc * sunHorizon * sunTrans * discTransmittance;
 
     float3 moonRadiance;
@@ -442,12 +510,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float skyLuma = dot(skyAtmo, float3(0.2126, 0.7152, 0.0722));
     float3 stars = evalStarfield(dir, skyLuma, params.starParams.xyz, params.atmosphereParams.w, params.starParams.w);
-    stars *= viewTrans * (1.0 - moonMask) * cloudTransmittance;
+    if (any(stars > 0.0))
+    {
+        float3 viewTrans = evalStarOpticalTransmittance(dir, atmo);
+        stars *= viewTrans * (1.0 - moonMask) * cloudTransmittance;
+    }
 
     float3 visible = skyAtmo * cloudTransmittance + stars + sunDisc + moonRadiance + cloudRadiance;
-    cubemapOut[ipos] = float4(max(visible, (float3)0.0) * multiplier, cloudShare);
+    cubemapOut[outPos] = float4(max(visible, (float3)0.0) * multiplier, cloudShare);
 
     // Keep sharp stars, sun disc and moon disc out of the blurred IBL cubemap to avoid GI fireflies.
     float3 env = skyAtmo * cloudTransmittance + cloudRadiance;
-    envCubemapOut[ipos] = float4(max(env, (float3)0.0) * multiplier, 1.0);
+    envCubemapOut[outPos] = float4(max(env, (float3)0.0) * multiplier, 1.0);
 }

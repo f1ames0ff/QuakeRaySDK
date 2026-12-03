@@ -42,6 +42,14 @@ UniformConstant
 sampler
 === descriptor set 0 binding 4: storage class
 UniformConstant
+=== descriptor set 0 binding 5
+image:Cube:0:0:0:1:Unknown
+=== descriptor set 0 binding 5: storage class
+UniformConstant
+=== descriptor set 0 binding 6
+sampler
+=== descriptor set 0 binding 6: storage class
+UniformConstant
 === entry point
 GLCompute main
 === workgroup size

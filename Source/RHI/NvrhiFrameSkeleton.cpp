@@ -2099,13 +2099,14 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         if (proceduralSkyPass != nullptr && proceduralSkyPass->IsCreated() && uniform != nullptr &&
             uniform->skyType == SKY_TYPE_PROCEDURAL)
         {
-            bool cloudsUpdated = false;
+            RhiProceduralSkyPass::CloudSlice cloudSlice = {};
             if (cloudsPass != nullptr && cloudsPass->IsCreated() && sky.cloudsLayer)
             {
                 BeginGpuPass(commandList, frameIndex, GPU_PASS_CLOUDS);
-                cloudsUpdated = cloudsPass->Render(commandList, frameIndex, sky.cloudsParams,
-                                                    sky.cloudsShadowParams, sky.cloudsQuality);
+                cloudSlice.updated = cloudsPass->Render(commandList, frameIndex, sky.cloudsParams,
+                                                        sky.cloudsShadowParams, sky.cloudsQuality);
                 EndGpuPass(commandList, frameIndex, GPU_PASS_CLOUDS);
+                cloudsPass->GetLastUpdatedFaceRange(cloudSlice.faceOffset, cloudSlice.faceCount);
                 proceduralSkyPass->SetCloudLayer(cloudsPass->GetLayerTexture(), cloudsPass->GetLayerSampler());
                 BindCloudShadowTargets(
                     { rtDirectPass, rtIndirectPass, godRaysPass, lightShaftVolumePass },
@@ -2118,7 +2119,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
             }
 
             BeginGpuPass(commandList, frameIndex, GPU_PASS_SKY);
-            proceduralSkyPass->Render(commandList, frameIndex, sky.proceduralSkyParams, cloudsUpdated);
+            proceduralSkyPass->Render(commandList, frameIndex, sky.proceduralSkyParams, cloudSlice);
             EndGpuPass(commandList, frameIndex, GPU_PASS_SKY);
         }
 

@@ -720,6 +720,21 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_volumetric_smoke_tests COMMAND qray_volumetric_smoke_tests)
     set_tests_properties(qray_volumetric_smoke_tests PROPERTIES TIMEOUT 120 ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~")
 
+    add_executable(qray_procedural_sky_schedule_tests
+        Tests/ProceduralSkyScheduleTests.cpp
+    )
+    target_compile_features(qray_procedural_sky_schedule_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_procedural_sky_schedule_tests PRIVATE
+        Include
+        Source
+    )
+    target_link_libraries(qray_procedural_sky_schedule_tests PRIVATE renderer)
+    if(WIN32)
+        target_link_libraries(qray_procedural_sky_schedule_tests PRIVATE user32)
+    endif()
+    add_test(NAME qray_procedural_sky_schedule_tests COMMAND qray_procedural_sky_schedule_tests)
+    set_tests_properties(qray_procedural_sky_schedule_tests PROPERTIES TIMEOUT 120 ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~")
+
     add_executable(qray_volumetric_smoke_gpu
         Tests/VolumetricSmokeGpu.cpp
     )
