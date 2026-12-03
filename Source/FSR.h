@@ -63,6 +63,7 @@ namespace qray
             FSR& operator=(FSR&& other) noexcept = delete;
 
             void SetUpscaleVersion(QrRenderUpscaleTechnique technique);
+            void SetHdrDisplayActive(bool active);
             void OnFramebuffersSizeChange(const ResolutionState& resolutionState) override;
 
             FramebufferImageIndex Apply(const FsrApplyParams& params);
@@ -97,6 +98,7 @@ namespace qray
             uint32_t m_displayHeight;
             bool m_hasSize;
             bool m_loggedFirstDispatch;
+            bool m_hdrDisplayActive;
             static inline ffxContext s_contextForJitter = nullptr;
         };
     }

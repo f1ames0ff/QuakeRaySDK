@@ -693,6 +693,16 @@ QrResult qrGetFrameReadbackStatus(QrInstance qrInstance, uint64_t requestId, QrB
     return Call(qrInstance, &VulkanDevice::GetFrameReadbackStatus, requestId, pDone);
 }
 
+QrResult qrSetHdrDisplay(QrInstance qrInstance, const QrHdrDisplayInfo *pInfo)
+{
+    return Call(qrInstance, &VulkanDevice::SetHdrDisplay, pInfo);
+}
+
+QrResult qrGetHdrDisplayStatus(QrInstance qrInstance, QrHdrDisplayStatus *pStatus)
+{
+    return Call(qrInstance, &VulkanDevice::GetHdrDisplayStatus, pStatus);
+}
+
 const char *qrGetCpuPassName(uint32_t passIndex)
 {
     static const char *const names[QR_CPU_PASS_COUNT] =

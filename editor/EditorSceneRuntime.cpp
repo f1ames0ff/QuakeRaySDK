@@ -48,6 +48,16 @@ void EmitLog(const EditorRuntimeLogFn &log, const std::string &msg)
     }
 }
 
+void ClearSurfaceEmissionIfSuppressedOrUnmasked(bool suppressBaseSurfaceEmission,
+                                                bool hasValidMaterialEmission,
+                                                QrGeometryUploadInfo &upload)
+{
+    if (suppressBaseSurfaceEmission || !hasValidMaterialEmission)
+    {
+        upload.defaultEmission = 0.0f;
+    }
+}
+
 void BuildFullbrightRmeAndEmission(const EditorTexture &texture, std::vector<uint8_t> &outRme,
                                    EditorMaterialEmission &outEmission)
 {
@@ -1764,6 +1774,8 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
             ? &scene.textures[size_t(surface.texture)]
             : nullptr;
     ApplyEditorWaterTextureDefaults(effectiveParams, surfaceTex, upload);
+    ClearSurfaceEmissionIfSuppressedOrUnmasked(emissionMode.suppressBaseSurfaceEmission,
+                                               MaterialEmissionOf(material).valid, upload);
     if (emissionMode.emitRayOnly)
     {
         upload.flags |= QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
@@ -2549,6 +2561,16 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
                                            EditorFrameParams &outFrameParams,
                                            QrDrawFrameInfo &ioDraw) const
 {
+    if (instance != nullptr)
+    {
+        const QrHdrDisplayInfo hdrInfo = {
+            static_cast<QrHdrDisplayMode>(std::clamp(settings.hdrDisplayMode, 0, 3)),
+            settings.hdrPeakNits,
+            settings.hdrPaperWhiteNits
+        };
+        qrSetHdrDisplay(instance, &hdrInfo);
+    }
+
     float toSun[3] = {};
     float toMoon[3] = {};
     float celestialRotRad = 0.0f;
@@ -2584,6 +2606,10 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
     ioDraw.pBloomParams = &outFrameParams.bloom;
     ioDraw.pIlluminationParams = &outFrameParams.illumination;
     ioDraw.forceAntiFirefly = outFrameParams.antifirefly;
+    if (outFrameParams.disableEyeAdaptation != 0)
+    {
+        ioDraw.disableEyeAdaptation = 1;
+    }
     ioDraw.pRenderResolutionParams = &outFrameParams.resolution;
     ioDraw.postEffectParams = outFrameParams.postEffects;
 }

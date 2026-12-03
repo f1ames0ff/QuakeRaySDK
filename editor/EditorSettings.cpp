@@ -263,7 +263,7 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
 
     out.bloomEffect = {};
     out.bloomEffect.isActive = (settings.bloomEnabled && settings.bloomIntensity > 0.0f) ? 1 : 0;
-    out.bloomEffect.intensity = Clamp(settings.bloomIntensity, 0.0f, 0.4f);
+    out.bloomEffect.intensity = Clamp(settings.bloomIntensity, 0.0f, 1.5f);
     out.bloomEffect.threshold = Clamp(settings.bloomThreshold, 0.0f, 20.0f);
     out.bloomEffect.knee = Clamp(settings.bloomKnee, 0.0f, 1.0f);
     out.bloomEffect.scatter = Clamp(settings.bloomScatter, 0.0f, 1.0f);
@@ -335,6 +335,7 @@ void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFram
     out.illumination.lightUniqueIdIgnoreFirstPersonViewerShadows = nullptr;
 
     out.antifirefly = settings.antifirefly > 0.0f ? 1 : 0;
+    out.disableEyeAdaptation = settings.autoExposure ? 0 : 1;
 }
 
 } // namespace
@@ -351,16 +352,16 @@ void BuildEditorFrameParams(const EditorRenderSettings &settings, const float su
     out.tonemap.minLogLuminance = settings.tonemapMinLog;
     out.tonemap.maxLogLuminance = settings.tonemapMaxLog;
     out.tonemap.luminanceWhitePoint = settings.tonemapWhite;
-    out.tonemap.exposureBias = 0.0f;
-    out.tonemap.tonemapPower = 0.9f;
+    out.tonemap.exposureBias = Clamp(settings.exposureBias, -8.0f, 8.0f);
+    out.tonemap.tonemapPower = 1.0f;
     out.tonemap.highlightDesaturation = settings.tonemapDesat;
     out.tonemap.chromaPreservation = settings.tonemapChroma;
-    out.tonemap.exposureSpeedUp = 3.0f;
-    out.tonemap.exposureSpeedDown = 1.0f;
-    out.tonemap.exposureLowPercentile = 70.0f;
-    out.tonemap.exposureHighPercentile = 90.0f;
-    out.tonemap.minAdaptedLuminance = 0.02f;
-    out.tonemap.maxAdaptedLuminance = 1.0f;
+    out.tonemap.exposureSpeedUp = 1.0f;
+    out.tonemap.exposureSpeedDown = 0.5f;
+    out.tonemap.exposureLowPercentile = 25.0f;
+    out.tonemap.exposureHighPercentile = 85.0f;
+    out.tonemap.minAdaptedLuminance = 0.05f;
+    out.tonemap.maxAdaptedLuminance = 16.0f;
     out.tonemap.tonemapType = uint32_t(settings.tonemapType);
 
     PopulateVolumetricParams(settings, sunDirection, sunIntensity, skyFlatColor, out.volume);
@@ -883,6 +884,9 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "rt_tonemap_desat", &EditorRenderSettings::tonemapDesat },
         { "rt_tonemap_max_log", &EditorRenderSettings::tonemapMaxLog },
         { "rt_tonemap_min_log", &EditorRenderSettings::tonemapMinLog },
+        { "rt_exposure_bias", &EditorRenderSettings::exposureBias },
+        { "rt_hdr_peak_nits", &EditorRenderSettings::hdrPeakNits },
+        { "rt_hdr_paper_white", &EditorRenderSettings::hdrPaperWhiteNits },
         { "rt_volume_scatter", &EditorRenderSettings::volumeScatter },
         { "rt_volume_ambient", &EditorRenderSettings::volumeAmbient },
         { "rt_volume_far", &EditorRenderSettings::volumeFar },
@@ -993,6 +997,7 @@ bool ApplyClampedIntSetting(const std::string &name, int32_t integer,
         { "rt_distortion_quality", &EditorRenderSettings::distortionQuality, 0, 2 },
         { "rt_motionblur_samples", &EditorRenderSettings::motionBlurSamples, 4, 16 },
         { "rt_tonemap", &EditorRenderSettings::tonemapType, 0, 4 },
+        { "rt_hdr_mode", &EditorRenderSettings::hdrDisplayMode, 0, 3 },
         { "rt_volume_type", &EditorRenderSettings::volumeType, 0, 2 },
         { "rt_q2_depthgrad", &EditorRenderSettings::q2DepthGrad, -1000, 1000 },
         { "rt_q2_lightstats", &EditorRenderSettings::q2LightStats, -1000, 1000 },
@@ -1029,6 +1034,7 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "fov_adapt", &EditorRenderSettings::fovAdapt },
         { "rt_emissive_nee", &EditorRenderSettings::emissiveNee },
         { "rt_light_shafts", &EditorRenderSettings::lightShafts },
+        { "rt_auto_exposure", &EditorRenderSettings::autoExposure },
     };
     for (const auto &entry : kBoolBindings)
     {

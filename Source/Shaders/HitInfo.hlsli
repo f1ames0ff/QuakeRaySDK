@@ -659,6 +659,7 @@ ShHitInfo getHitInfoBounce(
 #endif
 
 
+    float screenEmissionScale = 1.0;
     if (tr.materials[0][MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX] != MATERIAL_NO_TEXTURE)
     {
         float4 rme =
@@ -695,6 +696,7 @@ ShHitInfo getHitInfoBounce(
         h.roughness = rme[ 0 ];
         h.metallic  = rme[ 1 ];
         h.emission  = rme[ 2 ];
+        screenEmissionScale = ( tr.geomEmission > 0.0 ) ? tr.geomEmission : 1.0;
 
     #if defined(HITINFO_INL_PRIM)
         const bool skipRoughReg =
@@ -757,8 +759,12 @@ ShHitInfo getHitInfoBounce(
     h.emission *= lightStyleEmissionScale;
 
 #if defined( HITINFO_INL_PRIM ) || defined( HITINFO_INL_RFL )
-    screenEmission = rmeEmissionToScreenEmission( h.emission );
+    screenEmission = rmeEmissionToScreenEmission( h.emission * screenEmissionScale );
 #endif
+    if ( ( tr.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY ) != 0u )
+    {
+        h.emission *= screenEmissionScale;
+    }
     h.emission *= globalUniform.emissionMapBoost;
 
     if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_VERTEX_EMISSION) != 0u)

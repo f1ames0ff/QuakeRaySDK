@@ -242,8 +242,9 @@ struct EditorMaterialParams
     // not cast self-shadows from it.
     bool forceRasterize = false;
 
-    // Luma. defaultEmission is clamped to [0, 1] by the renderer. The game's material default is
-    // 1 (rt_material.c's rt_mat_reset), which is what a light material's colour is scaled by.
+    // Luma. `defaultEmission` scales emissive RME textures into HDR (up to 1000.0f) when `is_light`
+    // (`luma`) or HDR `emissive_factor > 1` is active; 0.0f leaves legacy <= 1.0 RME textures at 1:1.
+    // The material default is 1 (rt_material.c's rt_mat_reset), scaling a light material's glow.
     float emissiveFactor = 1.0f;
     bool luma = false;
     bool emissiveEnabled = false;

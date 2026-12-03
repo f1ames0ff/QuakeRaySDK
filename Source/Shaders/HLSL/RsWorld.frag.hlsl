@@ -130,7 +130,13 @@ RsWorldFragOutput main( [[vk::location(0)]] float4 vertColor    : TEXCOORD0,
         const float sceneExposure = adaptedLum > 0.0
             ? adaptedLum * exp2( 2.0 - tonemapping[0].tmExposureBias )
             : 1.0;
-        o.outColor.rgb *= sceneExposure;
+        float coreBoost = 1.0;
+        if( ( rasterizerFragInfo.blendFlags & 4u ) != 0u )
+        {
+            const float rgbPeak = max( max( o.outColor.r, o.outColor.g ), o.outColor.b );
+            coreBoost = 1.0 + 3.5 * smoothstep( 0.25, 1.0, rgbPeak );
+        }
+        o.outColor.rgb *= sceneExposure * coreBoost;
     }
 #endif
 
