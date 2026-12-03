@@ -4155,6 +4155,15 @@ uint32_t ResolveEditorLightCluster(const EditorScene &scene, const float origin[
     return ResolveLightCluster(scene, origin);
 }
 
+int32_t FindEditorSceneLeafAtPoint(const EditorScene &scene, const float point[3])
+{
+    if (point == nullptr)
+    {
+        return -1;
+    }
+    return LeafAtPoint(scene, point);
+}
+
 namespace
 {
 
