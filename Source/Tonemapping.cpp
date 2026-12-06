@@ -59,6 +59,19 @@ Tonemapping::~Tonemapping()
     }
 }
 
+namespace
+{
+    float BoundedTonemapParam(float value, float minimum, float maximum, float fallback)
+    {
+        return std::clamp(std::isfinite(value) ? value : fallback, minimum, maximum);
+    }
+
+    float ResolvePositiveParam(float value, float minimum, float maximum, float fallback)
+    {
+        return value > 0.0f ? BoundedTonemapParam(value, minimum, maximum, fallback) : fallback;
+    }
+}
+
 void Tonemapping::PrepareExposureParams(uint32_t frameIndex, const std::shared_ptr<const GlobalUniform> &uniform,
                                         float exposureBias, float tonemapPower, uint32_t tonemapType,
                                         const QrDrawFrameTonemappingParams &params, bool disableEyeAdaptation)
@@ -72,40 +85,31 @@ void Tonemapping::PrepareExposureParams(uint32_t frameIndex, const std::shared_p
         return;
     }
 
-    const auto bounded = [](float value, float minimum, float maximum, float fallback)
-    {
-        return std::clamp(std::isfinite(value) ? value : fallback, minimum, maximum);
-    };
-
-    tm->tmExposureBias = bounded(exposureBias, -16.0f, 16.0f, 0.0f);
-    tm->tmExposureSpeedDown = params.exposureSpeedDown > 0.0f
-        ? bounded(params.exposureSpeedDown, 0.01f, 20.0f, 1.0f) : 1.0f;
-    tm->tmExposureSpeedUp = params.exposureSpeedUp > 0.0f
-        ? bounded(params.exposureSpeedUp, 0.01f, 20.0f, 3.0f) : 3.0f;
-    tm->tmLowPercentile = bounded(params.exposureLowPercentile, 0.0f, 99.0f, 70.0f);
-    tm->tmHighPercentile = bounded(params.exposureHighPercentile, tm->tmLowPercentile + 1.0f, 100.0f, 90.0f);
+    tm->tmExposureBias = BoundedTonemapParam(exposureBias, -16.0f, 16.0f, 0.0f);
+    tm->tmExposureSpeedDown = ResolvePositiveParam(params.exposureSpeedDown, 0.01f, 20.0f, 0.5f);
+    tm->tmExposureSpeedUp = ResolvePositiveParam(params.exposureSpeedUp, 0.01f, 20.0f, 1.0f);
+    tm->tmLowPercentile = BoundedTonemapParam(params.exposureLowPercentile, 0.0f, 99.0f, 25.0f);
+    tm->tmHighPercentile = BoundedTonemapParam(params.exposureHighPercentile, tm->tmLowPercentile + 1.0f, 100.0f, 85.0f);
     if (params.exposureHighPercentile <= 0.0f)
     {
-        tm->tmLowPercentile = 70.0f;
-        tm->tmHighPercentile = 90.0f;
+        tm->tmLowPercentile = 25.0f;
+        tm->tmHighPercentile = 85.0f;
     }
-    tm->tmMinLuminance = params.minAdaptedLuminance > 0.0f
-        ? bounded(params.minAdaptedLuminance, 1e-4f, 60000.0f, 0.02f) : 0.02f;
-    tm->tmMaxLuminance = params.maxAdaptedLuminance > 0.0f
-        ? bounded(params.maxAdaptedLuminance, tm->tmMinLuminance, 60000.0f, 1.0f)
-        : std::max(tm->tmMinLuminance, 1.0f);
+    tm->tmMinLuminance = ResolvePositiveParam(params.minAdaptedLuminance, 1e-4f, 60000.0f, 0.05f);
+    tm->tmMaxLuminance = ResolvePositiveParam(params.maxAdaptedLuminance, tm->tmMinLuminance, 60000.0f,
+                                              std::max(tm->tmMinLuminance, 16.0f));
     tm->tmNoiseBlend        = 0.5f;
     tm->tmNoiseStops        = -12.0f;
     tm->tmDynRangeStops     = 7.0f;
-    tm->tonemapPower        = bounded(tonemapPower, 0.0f, 1.0f, 0.9f);
+    tm->tonemapPower        = BoundedTonemapParam(tonemapPower, 0.0f, 1.0f, 1.0f);
     tm->tonemapType         = std::min(tonemapType, 4u);
     tm->tmKneeStart         = 0.6f;
-    tm->tmWhitePoint        = bounded(params.luminanceWhitePoint, 1.05f, 40.0f, 20.0f);
-    tm->highlightDesaturation = bounded(params.highlightDesaturation, 0.0f, 1.0f, 0.0f);
-    tm->chromaPreservation    = bounded(params.chromaPreservation, 0.0f, 1.0f, 0.15f);
+    tm->tmWhitePoint        = ResolvePositiveParam(params.luminanceWhitePoint, 1.05f, 40.0f, 20.0f);
+    tm->highlightDesaturation = BoundedTonemapParam(params.highlightDesaturation, 0.0f, 1.0f, 0.0f);
+    tm->chromaPreservation    = BoundedTonemapParam(params.chromaPreservation, 0.0f, 1.0f, 0.35f);
     tm->tmSlopeBlurSigma    = 12.0f;
     const auto *frame = uniform->GetData();
-    tm->frameTime = bounded(frame->timeDelta, 0.0f, 0.25f, 0.0f);
+    tm->frameTime = BoundedTonemapParam(frame->timeDelta, 0.0f, 0.25f, 0.0f);
     float cameraDeltaSquared = 0.0f;
     for (uint32_t axis = 0; axis < 3; axis++)
     {

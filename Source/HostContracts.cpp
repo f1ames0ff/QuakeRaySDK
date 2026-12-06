@@ -524,7 +524,9 @@ bool ValidateParticleAndFieldUpdates(const QrayFrameUpdates &updates) noexcept
         !ArrayValid(updates.particleBursts) ||
         !ArrayValid(updates.particleEmitters) ||
         !ArrayValid(updates.vectorFieldVolumes) ||
-        updates.vectorFieldVolumes.count > QR_MAX_VECTOR_FIELD_VOLUMES)
+        updates.vectorFieldVolumes.count > QR_MAX_VECTOR_FIELD_VOLUMES ||
+        !ArrayValid(updates.mediumVolumes) ||
+        updates.mediumVolumes.count > QR_MAX_MEDIUM_VOLUMES)
         return false;
     return true;
 }
@@ -546,6 +548,9 @@ QrResult ApplyParticlesAndEnvironment(QrInstance instance, const QrayFrameUpdate
     if (updates.vectorFieldVolumes.count != 0)
         record(qrSetVectorFieldVolumes(instance, updates.vectorFieldVolumes.count,
                                        updates.vectorFieldVolumes.pData));
+    if (updates.mediumVolumes.count != 0)
+        record(qrSetMediumVolumes(instance, updates.mediumVolumes.count,
+                                  updates.mediumVolumes.pData));
     return firstError;
 }
 
@@ -613,6 +618,48 @@ QrMaterial MaterialFor(const std::unordered_map<QrayStableKey, QrMaterial, KeyHa
         return QR_NO_MATERIAL;
     const auto it = materials.find(key);
     return it == materials.end() ? QR_NO_MATERIAL : it->second;
+}
+
+bool AssetArraysValid(const QraySceneAsset &asset) noexcept
+{
+    return ArrayValid(asset.materials) && ArrayValid(asset.geometry) &&
+           ArrayValid(asset.lights) && ArrayValid(asset.dtalBatches) &&
+           ArrayValid(asset.fogVolumes) && ArrayValid(asset.mediumVolumes) &&
+           asset.mediumVolumes.count <= QR_MAX_MEDIUM_VOLUMES;
+}
+
+QrResult ValidateAssetWorldLights(const QraySceneAsset &asset,
+                                  const std::unordered_set<QrayStableKey, KeyHash> &materialKeys,
+                                  QrayContractDiagnostic *pDiagnostic) noexcept
+{
+    if (!WorldLightsValid(asset.worldLights))
+        return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_GEOMETRY);
+    if (asset.worldLights.pUpload == nullptr)
+        return Success(pDiagnostic);
+    for (uint32_t i = 0; i < asset.worldLights.faceMaterialKeys.count; ++i)
+    {
+        const QrayStableKey &key = asset.worldLights.faceMaterialKeys.pData[i];
+        if (key.value != 0 && materialKeys.find(key) == materialKeys.end())
+            return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_MATERIAL, i);
+    }
+    return Success(pDiagnostic);
+}
+
+QrResult BindEnvironmentVolumes(QrInstance instance, const QraySceneAsset &asset) noexcept
+{
+    if (asset.fogVolumes.count != 0)
+    {
+        const QrResult result = qrSetFogVolumes(instance, asset.fogVolumes.count, asset.fogVolumes.pData);
+        if (result != QR_SUCCESS)
+            return result;
+    }
+    if (asset.mediumVolumes.count != 0)
+    {
+        const QrResult result = qrSetMediumVolumes(instance, asset.mediumVolumes.count, asset.mediumVolumes.pData);
+        if (result != QR_SUCCESS)
+            return result;
+    }
+    return QR_SUCCESS;
 }
 
 } // namespace
@@ -687,9 +734,7 @@ QrResult qrayValidateSceneAsset(const QraySceneAsset *pAsset,
         return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_KEY);
     if (pAsset->fingerprint.reserved != 0)
         return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_HEADER);
-    if (!ArrayValid(pAsset->materials) || !ArrayValid(pAsset->geometry) ||
-        !ArrayValid(pAsset->lights) || !ArrayValid(pAsset->dtalBatches) ||
-        !ArrayValid(pAsset->fogVolumes))
+    if (!AssetArraysValid(*pAsset))
         return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_ARRAY);
 
     std::unordered_set<QrayStableKey, KeyHash> materialKeys;
@@ -751,18 +796,7 @@ QrResult qrayValidateSceneAsset(const QraySceneAsset *pAsset,
                 return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_MATERIAL, i);
         }
     }
-    if (!WorldLightsValid(pAsset->worldLights))
-        return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_GEOMETRY);
-    if (pAsset->worldLights.pUpload != nullptr)
-    {
-        for (uint32_t i = 0; i < pAsset->worldLights.faceMaterialKeys.count; ++i)
-        {
-            const QrayStableKey &key = pAsset->worldLights.faceMaterialKeys.pData[i];
-            if (key.value != 0 && materialKeys.find(key) == materialKeys.end())
-                return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_MATERIAL, i);
-        }
-    }
-    return Success(pDiagnostic);
+    return ValidateAssetWorldLights(*pAsset, materialKeys, pDiagnostic);
 }
 
 QrResult qrayValidateFrameView(const QrayFrameView *pView,
@@ -1109,12 +1143,9 @@ QrResult QraySceneBinding::Bind(QrInstance instance, const QraySceneAsset &asset
         if (result != QR_SUCCESS)
             return poison(result);
     }
-    if (asset.fogVolumes.count != 0)
-    {
-        result = qrSetFogVolumes(instance, asset.fogVolumes.count, asset.fogVolumes.pData);
-        if (result != QR_SUCCESS)
-            return poison(result);
-    }
+    result = BindEnvironmentVolumes(instance, asset);
+    if (result != QR_SUCCESS)
+        return poison(result);
 
     std::unordered_map<QrayStableKey, SurfaceBinding, KeyHash> newSurfaces;
     std::unordered_set<uint64_t> newSurfaceRuntimeIds;

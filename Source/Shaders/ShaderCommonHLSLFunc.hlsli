@@ -461,7 +461,7 @@ bool needResolveCheckerboard( const int2 checkerboardPix )
 
 float rmeEmissionToScreenEmission( float rmeEmis )
 {
-    return clamp( rmeEmis, 0.0, 1.0 );
+    return isfinite( rmeEmis ) ? clamp( rmeEmis, 0.0, 1000.0 ) : 0.0;
 }
 
 
