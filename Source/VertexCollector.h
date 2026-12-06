@@ -58,7 +58,9 @@ public:
 
 
     void BeginCollecting(bool isStatic);
-    uint32_t AddGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info, std::span<MaterialTextures, 3> materials);
+    uint32_t AddGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                         std::span<MaterialTextures, 3> materials,
+                         bool waterNormalsPreSmoothed = false);
     void EndCollecting();
 
 
@@ -128,7 +130,7 @@ public:
 private:
     void InitStagingBuffers(const std::shared_ptr<MemoryAllocator> &allocator);
 
-    void CopyDataToStaging(const QrGeometryUploadInfo &info, uint32_t vertIndex);
+    void CopyDataToStaging(const QrGeometryUploadInfo &info, uint32_t vertIndex, bool waterNormalsPreSmoothed = false);
     void RecordLocalBounds(VertexCollectorFilterTypeFlags geomFlags, const QrGeometryUploadInfo &info, uint32_t vertIndex);
 
     bool CopyVertexDataFromStaging(VkCommandBuffer cmd);

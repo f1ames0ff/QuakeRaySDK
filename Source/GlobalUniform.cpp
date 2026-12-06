@@ -29,7 +29,10 @@ static_assert(offsetof(qray::ShGlobalUniform, finalGatherParams) == 3616 &&
               offsetof(qray::ShGlobalUniform, ssdoParams) == 3632 &&
               offsetof(qray::ShGlobalUniform, lightVolumeAtlasParams) == 3648,
               "ShGlobalUniform Wave 2 fields must match HLSL cbuffer offsets");
-static_assert(sizeof(qray::ShGlobalUniform) == 3664 && (sizeof(qray::ShGlobalUniform) % 16) == 0,
+static_assert(offsetof(qray::ShGlobalUniform, proceduralSkySunDirRadius) == 3664 &&
+              offsetof(qray::ShGlobalUniform, proceduralPlanetMeta) == 4096,
+              "ShGlobalUniform procedural sky fields must match HLSL cbuffer offsets");
+static_assert(sizeof(qray::ShGlobalUniform) == 4160 && (sizeof(qray::ShGlobalUniform) % 16) == 0,
               "ShGlobalUniform size must match HLSL cbuffer layout");
 
 using namespace qray;

@@ -159,6 +159,19 @@
 [134] offset 3616 v4(uint32)
 [135] offset 3632 v4(float32)
 [136] offset 3648 v4(uint32)
+[137] offset 3664 v4(float32)
+[138] offset 3680 v4(float32)
+[139] offset 3696 v4(float32)
+[140] offset 3712 v4(float32)
+[141] offset 3728 v4(float32)
+[142] offset 3744 v4(float32)
+[143] offset 3760 v4(float32)
+[144] offset 3776 array[4](v4(float32)) stride 16
+[145] offset 3840 array[4](v4(float32)) stride 16
+[146] offset 3904 array[4](v4(float32)) stride 16
+[147] offset 3968 array[4](v4(float32)) stride 16
+[148] offset 4032 array[4](v4(float32)) stride 16
+[149] offset 4096 array[4](v4(float32)) stride 16
 === builtin InstanceIndex
 int32
 === builtin Position

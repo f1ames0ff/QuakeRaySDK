@@ -90,77 +90,23 @@ nvrhi::TextureHandle createWhiteTexture(nvrhi::IDevice *device, nvrhi::ICommandL
     return texture;
 }
 
-namespace
+void generateCubemapMips(nvrhi::ICommandList *commandList,
+                         nvrhi::ITexture *cubemap,
+                         uint32_t baseSize,
+                         uint32_t mipLevels,
+                         nvrhi::ResourceStates finalState)
 {
-
-struct CubemapMipRange
-{
-    uint32_t baseSize = 1;
-    uint32_t mipLevels = 1;
-    uint32_t baseLayer = 0;
-    uint32_t layerCount = 0;
-};
-
-void BlitCubemapMipChain(VkCommandBuffer cmd, VkImage image, const CubemapMipRange &range)
-{
-    for (uint32_t mip = 1; mip < range.mipLevels; ++mip)
-    {
-        const uint32_t srcSize = std::max(1u, range.baseSize >> (mip - 1));
-        const uint32_t dstSize = std::max(1u, range.baseSize >> mip);
-
-        VkImageBlit blit = {};
-        blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        blit.srcSubresource.mipLevel = mip - 1;
-        blit.srcSubresource.baseArrayLayer = range.baseLayer;
-        blit.srcSubresource.layerCount = range.layerCount;
-        blit.srcOffsets[0] = { 0, 0, 0 };
-        blit.srcOffsets[1] = { int32_t(srcSize), int32_t(srcSize), 1 };
-
-        blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-        blit.dstSubresource.mipLevel = mip;
-        blit.dstSubresource.baseArrayLayer = range.baseLayer;
-        blit.dstSubresource.layerCount = range.layerCount;
-        blit.dstOffsets[0] = { 0, 0, 0 };
-        blit.dstOffsets[1] = { int32_t(dstSize), int32_t(dstSize), 1 };
-
-        vkCmdBlitImage(
-            cmd,
-            image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-            1, &blit, VK_FILTER_LINEAR);
-
-        if (mip + 1 < range.mipLevels)
-        {
-            VkImageMemoryBarrier barrier = {};
-            barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            barrier.image = image;
-            barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            barrier.subresourceRange.baseMipLevel = mip;
-            barrier.subresourceRange.levelCount = 1;
-            barrier.subresourceRange.baseArrayLayer = range.baseLayer;
-            barrier.subresourceRange.layerCount = range.layerCount;
-
-            vkCmdPipelineBarrier(
-                cmd,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                0,
-                0, nullptr,
-                0, nullptr,
-                1, &barrier);
-        }
-    }
+    const uint32_t arraySize = cubemap != nullptr ? cubemap->getDesc().arraySize : 0u;
+    generateCubemapMips(commandList, cubemap, baseSize, mipLevels, 0u, arraySize, finalState);
 }
 
-void GenerateCubemapRangeMips(nvrhi::ICommandList *commandList,
-                              nvrhi::ITexture *cubemap,
-                              const CubemapMipRange &requested,
-                              nvrhi::ResourceStates finalState)
+void generateCubemapMips(nvrhi::ICommandList *commandList,
+                         nvrhi::ITexture *cubemap,
+                         uint32_t baseSize,
+                         uint32_t mipLevels,
+                         uint32_t firstFace,
+                         uint32_t faceCount,
+                         nvrhi::ResourceStates finalState)
 {
     if (commandList == nullptr || cubemap == nullptr)
     {
@@ -168,24 +114,25 @@ void GenerateCubemapRangeMips(nvrhi::ICommandList *commandList,
     }
 
     const uint32_t arraySize = cubemap->getDesc().arraySize;
-    if (requested.mipLevels <= 1 || requested.baseLayer >= arraySize || requested.layerCount == 0)
+    if (mipLevels <= 1 || faceCount == 0 || firstFace >= arraySize)
     {
         commandList->setTextureState(cubemap, nvrhi::AllSubresources, finalState);
         return;
     }
 
-    CubemapMipRange range = requested;
-    range.layerCount = std::min(range.layerCount, arraySize - range.baseLayer);
-    const auto baseSlice = nvrhi::ArraySlice(range.baseLayer);
-    const auto sliceCount = nvrhi::ArraySlice(range.layerCount);
+    const uint32_t clampedFaceCount = std::min(faceCount, arraySize - firstFace);
+    const nvrhi::ArraySlice baseSlice = nvrhi::ArraySlice(firstFace);
+    const nvrhi::ArraySlice sliceCount = nvrhi::ArraySlice(clampedFaceCount);
 
+    // Move mip 0 to CopySource and mips 1..N-1 to CopyDest so vkCmdBlitImage can walk down
+    // the chain across the updated array slices, then flush NVRHI's queued barriers.
     commandList->setTextureState(
         cubemap,
         nvrhi::TextureSubresourceSet(0, 1, baseSlice, sliceCount),
         nvrhi::ResourceStates::CopySource);
     commandList->setTextureState(
         cubemap,
-        nvrhi::TextureSubresourceSet(1, nvrhi::MipLevel(range.mipLevels - 1), baseSlice, sliceCount),
+        nvrhi::TextureSubresourceSet(1, nvrhi::MipLevel(mipLevels - 1), baseSlice, sliceCount),
         nvrhi::ResourceStates::CopyDest);
     commandList->commitBarriers();
 
@@ -200,48 +147,69 @@ void GenerateCubemapRangeMips(nvrhi::ICommandList *commandList,
         return;
     }
 
-    BlitCubemapMipChain(cmd, image, range);
+    for (uint32_t mip = 1; mip < mipLevels; ++mip)
+    {
+        const uint32_t srcSize = std::max(1u, baseSize >> (mip - 1));
+        const uint32_t dstSize = std::max(1u, baseSize >> mip);
 
+        VkImageBlit blit = {};
+        blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.srcSubresource.mipLevel = mip - 1;
+        blit.srcSubresource.baseArrayLayer = firstFace;
+        blit.srcSubresource.layerCount = clampedFaceCount;
+        blit.srcOffsets[0] = { 0, 0, 0 };
+        blit.srcOffsets[1] = { int32_t(srcSize), int32_t(srcSize), 1 };
+
+        blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.dstSubresource.mipLevel = mip;
+        blit.dstSubresource.baseArrayLayer = firstFace;
+        blit.dstSubresource.layerCount = clampedFaceCount;
+        blit.dstOffsets[0] = { 0, 0, 0 };
+        blit.dstOffsets[1] = { int32_t(dstSize), int32_t(dstSize), 1 };
+
+        vkCmdBlitImage(
+            cmd,
+            image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            1, &blit, VK_FILTER_LINEAR);
+
+        if (mip + 1 < mipLevels)
+        {
+            VkImageMemoryBarrier barrier = {};
+            barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            barrier.image = image;
+            barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            barrier.subresourceRange.baseMipLevel = mip;
+            barrier.subresourceRange.levelCount = 1;
+            barrier.subresourceRange.baseArrayLayer = firstFace;
+            barrier.subresourceRange.layerCount = clampedFaceCount;
+
+            vkCmdPipelineBarrier(
+                cmd,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                0, nullptr,
+                0, nullptr,
+                1, &barrier);
+        }
+    }
+
+    // Re-sync NVRHI's state tracker with the updated slices before transitioning all mips to finalState.
     commandList->beginTrackingTextureState(
         cubemap,
-        nvrhi::TextureSubresourceSet(0, nvrhi::MipLevel(range.mipLevels - 1), baseSlice, sliceCount),
+        nvrhi::TextureSubresourceSet(0, nvrhi::MipLevel(mipLevels - 1), baseSlice, sliceCount),
         nvrhi::ResourceStates::CopySource);
     commandList->beginTrackingTextureState(
         cubemap,
-        nvrhi::TextureSubresourceSet(nvrhi::MipLevel(range.mipLevels - 1), 1, baseSlice, sliceCount),
+        nvrhi::TextureSubresourceSet(nvrhi::MipLevel(mipLevels - 1), 1, baseSlice, sliceCount),
         nvrhi::ResourceStates::CopyDest);
     commandList->setTextureState(cubemap, nvrhi::AllSubresources, finalState);
-}
-
-} // namespace
-
-void generateCubemapMips(nvrhi::ICommandList *commandList,
-                         nvrhi::ITexture *cubemap,
-                         uint32_t baseSize,
-                         uint32_t mipLevels,
-                         nvrhi::ResourceStates finalState)
-{
-    if (commandList == nullptr || cubemap == nullptr)
-    {
-        return;
-    }
-    const CubemapMipRange range = { baseSize, mipLevels, 0u, cubemap->getDesc().arraySize };
-    GenerateCubemapRangeMips(commandList, cubemap, range, finalState);
-}
-
-void generateCubemapLayerMips(nvrhi::ICommandList *commandList,
-                              nvrhi::ITexture *cubemap,
-                              uint32_t baseArrayLayer,
-                              uint32_t layerCount,
-                              nvrhi::ResourceStates finalState)
-{
-    if (commandList == nullptr || cubemap == nullptr)
-    {
-        return;
-    }
-    const nvrhi::TextureDesc &desc = cubemap->getDesc();
-    const CubemapMipRange range = { desc.width, desc.mipLevels, baseArrayLayer, layerCount };
-    GenerateCubemapRangeMips(commandList, cubemap, range, finalState);
 }
 
 }

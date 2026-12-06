@@ -394,6 +394,77 @@ bool TestExtendedSpatialContracts(const qray::SpatialFrame &upY, const QrTransfo
            TestDistortionLengthSanitization();
 }
 
+qray::SpatialFrameDrawStorage BuildConvertedTestFrame(const qray::SpatialFrame &upY,
+                                                      QrDrawFrameInfo &drawInfo,
+                                                      QrDrawFrameSkyParams &sky,
+                                                      QrDrawFrameReflectRefractParams &reflect)
+{
+    sky = {};
+    reflect = {};
+    sky.skyType = QR_SKY_TYPE_PROCEDURAL;
+    float *cloudSettings = &sky.skyCubemapRotationTransform.matrix[0][0];
+    cloudSettings[7] = 100.0f;
+    cloudSettings[8] = 50.0f;
+    sky.proceduralCirrusHeightMeters = 200.0f;
+    sky.proceduralPlanets[0].enabled = QR_TRUE;
+    sky.proceduralPlanets[0].direction = { { 0.0f, 1.0f, 0.0f } };
+    sky.proceduralPlanets[0].ringsEnabled = QR_TRUE;
+    sky.proceduralPlanets[0].ringNormal = { { 0.0f, 0.0f, 1.0f } };
+    reflect.waterColor = { { 0.25f, 0.5f, 0.75f } };
+    reflect.waterWaveSpeed = 2.0f;
+    reflect.waterTextureAreaScale = 3.0f;
+    reflect.acidDensity = 25.0f;
+
+    drawInfo = {};
+    drawInfo.pSkyParams = &sky;
+    drawInfo.pReflectRefractParams = &reflect;
+    drawInfo.cameraNear = 0.1f;
+    drawInfo.cameraFar = 100.0f;
+    drawInfo.rayLength = 200.0f;
+
+    qray::SpatialFrameDrawStorage storage = {};
+    ConvertDrawFrame(upY, drawInfo, storage);
+    return storage;
+}
+
+bool TestConvertDrawFrameCore(const qray::SpatialFrame &upY)
+{
+    QrDrawFrameInfo drawInfo = {};
+    QrDrawFrameSkyParams sky = {};
+    QrDrawFrameReflectRefractParams reflect = {};
+    const qray::SpatialFrameDrawStorage storage = BuildConvertedTestFrame(upY, drawInfo, sky, reflect);
+    const float *cloudSettings = &sky.skyCubemapRotationTransform.matrix[0][0];
+
+    return Check(NearlyEqual(cloudSettings[7], 100.0f), "source cloud settings changed") &&
+           Check(NearlyEqual(storage.info.cameraFar, 100.0f), "near/far conversion failed") &&
+           Check(NearlyEqual(storage.info.rayLength, 200.0f), "ray length conversion failed") &&
+           Check(storage.info.pSkyParams != nullptr, "sky params missing") &&
+           Check(storage.info.pReflectRefractParams != nullptr, "reflect params missing");
+}
+
+bool TestConvertDrawFrameSkyAndWater(const qray::SpatialFrame &upY)
+{
+    QrDrawFrameInfo drawInfo = {};
+    QrDrawFrameSkyParams sky = {};
+    QrDrawFrameReflectRefractParams reflect = {};
+    const qray::SpatialFrameDrawStorage storage = BuildConvertedTestFrame(upY, drawInfo, sky, reflect);
+    const float *convertedCloudSettings = &storage.sky.skyCubemapRotationTransform.matrix[0][0];
+
+    return Check(NearlyEqual(storage.reflectRefract.waterWaveSpeed, 2.0f), "water wave speed conversion failed") &&
+           Check(NearlyEqual(storage.reflectRefract.waterTextureAreaScale, 3.0f),
+                 "water texture area conversion failed") &&
+           Check(NearlyEqual(storage.reflectRefract.waterColor.data[0], 0.25f),
+                 "water transmittance conversion failed") &&
+           Check(NearlyEqual(storage.reflectRefract.acidDensity, 25.0f), "acid density changed") &&
+           Check(NearlyEqual(convertedCloudSettings[7], 100.0f) &&
+                 NearlyEqual(convertedCloudSettings[8], 50.0f),
+                 "cloud altitude conversion failed") &&
+           Check(NearlyEqual(storage.sky.proceduralCirrusHeightMeters, 200.0f) &&
+                 NearlyEqual(storage.sky.proceduralPlanets[0].direction.data[2], 1.0f) &&
+                 NearlyEqual(storage.sky.proceduralPlanets[0].ringNormal.data[1], -1.0f),
+                 "planet or cirrus spatial conversion failed");
+}
+
 }
 
 int main()
@@ -581,42 +652,7 @@ int main()
         return 1;
     }
 
-    QrDrawFrameInfo drawInfo = {};
-    QrDrawFrameSkyParams sky = {};
-    QrDrawFrameReflectRefractParams reflect = {};
-    sky.skyType = QR_SKY_TYPE_PROCEDURAL;
-    float *cloudSettings = &sky.skyCubemapRotationTransform.matrix[0][0];
-    cloudSettings[7] = 100.0f;
-    cloudSettings[8] = 50.0f;
-    reflect.waterColor = { { 0.25f, 0.5f, 0.75f } };
-    reflect.waterWaveSpeed = 2.0f;
-    reflect.waterTextureAreaScale = 3.0f;
-    reflect.acidDensity = 25.0f;
-    drawInfo.pSkyParams = &sky;
-    drawInfo.pReflectRefractParams = &reflect;
-    drawInfo.cameraNear = 0.1f;
-    drawInfo.cameraFar = 100.0f;
-    drawInfo.rayLength = 200.0f;
-
-    qray::SpatialFrameDrawStorage storage = {};
-    ConvertDrawFrame(upY, drawInfo, storage);
-
-    const float *convertedCloudSettings = &storage.sky.skyCubemapRotationTransform.matrix[0][0];
-
-    if (!Check(NearlyEqual(cloudSettings[7], 100.0f), "source cloud settings changed") ||
-        !Check(NearlyEqual(storage.info.cameraFar, 100.0f), "near/far conversion failed") ||
-        !Check(NearlyEqual(storage.info.rayLength, 200.0f), "ray length conversion failed") ||
-        !Check(storage.info.pSkyParams != nullptr, "sky params missing") ||
-        !Check(storage.info.pReflectRefractParams != nullptr, "reflect params missing") ||
-        !Check(NearlyEqual(storage.reflectRefract.waterWaveSpeed, 2.0f), "water wave speed conversion failed") ||
-        !Check(NearlyEqual(storage.reflectRefract.waterTextureAreaScale, 3.0f),
-               "water texture area conversion failed") ||
-        !Check(NearlyEqual(storage.reflectRefract.waterColor.data[0], 0.25f),
-               "water transmittance conversion failed") ||
-        !Check(NearlyEqual(storage.reflectRefract.acidDensity, 25.0f), "acid density changed") ||
-        !Check(NearlyEqual(convertedCloudSettings[7], 100.0f) &&
-               NearlyEqual(convertedCloudSettings[8], 50.0f),
-               "cloud altitude conversion failed"))
+    if (!TestConvertDrawFrameCore(upY) || !TestConvertDrawFrameSkyAndWater(upY))
     {
         return 1;
     }

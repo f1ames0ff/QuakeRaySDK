@@ -707,6 +707,21 @@ GLOBAL_UNIFORM_MEMBERS = [
     (UINT32,  4, "finalGatherParams",             1),
     (FLOAT32, 4, "ssdoParams",                    1),
     (UINT32,  4, "lightVolumeAtlasParams",        1),
+
+    # Analytic celestial & cosmic procedural sky uniforms (16-byte aligned vec4 members).
+    (FLOAT32, 4, "proceduralSkySunDirRadius",     1),
+    (FLOAT32, 4, "proceduralSkySunColorMode",     1),
+    (FLOAT32, 4, "proceduralSkyMoonDirRadius",    1),
+    (FLOAT32, 4, "proceduralSkyMoonColorPhase",   1),
+    (FLOAT32, 4, "proceduralSkyStarParams",       1),
+    (FLOAT32, 4, "proceduralSkyAtmoExtinction",   1),
+    (FLOAT32, 4, "proceduralSkyCosmicMeta",       1),
+    (FLOAT32, 4, "proceduralPlanetDirRadius",     4),
+    (FLOAT32, 4, "proceduralPlanetAlbedoSeed",    4),
+    (FLOAT32, 4, "proceduralPlanetAtmo",          4),
+    (FLOAT32, 4, "proceduralPlanetRingNormalInner", 4),
+    (FLOAT32, 4, "proceduralPlanetRingColorOuter",  4),
+    (FLOAT32, 4, "proceduralPlanetMeta",          4),
 ]
 
 GEOM_INSTANCE_MEMBERS = [

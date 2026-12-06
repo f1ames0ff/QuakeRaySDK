@@ -56,7 +56,8 @@ public:
 
     bool Upload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo);
     bool UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
-                          bool localAabbInitialized, const float localMin[3], const float localMax[3]);
+                          bool localAabbInitialized, const float localMin[3], const float localMax[3],
+                          bool waterNormalsPreSmoothed = false);
     void RecordBoundsScan(uint64_t durationNs, uint32_t vertexCount);
     bool UpdateTransform(const QrUpdateTransformInfo &updateInfo);
     bool UpdateTexCoords(const QrUpdateTexCoordsInfo &texCoordsInfo);

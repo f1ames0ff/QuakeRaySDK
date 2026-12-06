@@ -116,6 +116,55 @@ QrSmokeRenderMode ResolveDefaultSmokeRenderMode()
     return QR_SMOKE_RENDER_MODE_VOLUMETRIC;
 }
 
+struct RhiSkyInitContext
+{
+    nvrhi::IDevice *device = nullptr;
+    rhi::RhiFrameContext *frameContext = nullptr;
+    rhi::RhiTextureTable *textureTable = nullptr;
+    const char *shaderFolderPath = nullptr;
+};
+
+template <typename PrintFn>
+void InitRhiSkyPasses(const RhiSkyInitContext &initCtx,
+                      std::shared_ptr<RhiCloudsPass> &cloudsPass,
+                      std::shared_ptr<RhiProceduralSkyPass> &proceduralSkyPass,
+                      std::shared_ptr<RhiRasterSkyPass> &rasterSkyPass,
+                      const PrintFn &print)
+{
+    cloudsPass = std::make_shared<RhiCloudsPass>();
+    if (!cloudsPass->Create(initCtx.device, initCtx.frameContext, initCtx.shaderFolderPath, print))
+    {
+        cloudsPass.reset();
+        print("Warning: RHI: the cloud layer pass is unavailable");
+    }
+
+    nvrhi::ITexture *layerTex = cloudsPass != nullptr ? cloudsPass->GetLayerTexture() : nullptr;
+    nvrhi::ISampler *layerSampler = cloudsPass != nullptr ? cloudsPass->GetLayerSampler() : nullptr;
+    proceduralSkyPass = std::make_shared<RhiProceduralSkyPass>();
+    if (!proceduralSkyPass->Create(initCtx.device, initCtx.frameContext, initCtx.shaderFolderPath,
+                                     layerTex, layerSampler, print))
+    {
+        proceduralSkyPass.reset();
+        print("Warning: RHI: the procedural sky pass is unavailable, the RT passes keep the placeholder cubemaps");
+        return;
+    }
+
+    if (cloudsPass != nullptr && cloudsPass->IsCreated())
+    {
+        proceduralSkyPass->SetCloudNoise(cloudsPass->GetShapeNoiseTexture(),
+                                         cloudsPass->GetDetailNoiseTexture(),
+                                         cloudsPass->GetNoiseSampler());
+    }
+
+    rasterSkyPass = std::make_shared<RhiRasterSkyPass>();
+    if (!rasterSkyPass->Create(initCtx.device, initCtx.textureTable, initCtx.shaderFolderPath,
+                               proceduralSkyPass->GetCubemapTexture(), print))
+    {
+        rasterSkyPass.reset();
+        print("Warning: RHI: the raster sky pass is unavailable, the raster sky cube is not written");
+    }
+}
+
 }
 
 void VulkanDevice::InitVolumetricSmokePass(
@@ -516,38 +565,14 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
             }
 
             {
-                rhiCloudsPass = std::make_shared<RhiCloudsPass>();
-                if (!rhiCloudsPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
-                                           info->pShaderFolderPath,
-                                           [this](const char *pMessage) { Print(pMessage); }))
-                {
-                    rhiCloudsPass.reset();
-                    Print("Warning: RHI: the cloud layer pass is unavailable");
-                }
-
-                rhiProceduralSkyPass = std::make_shared<RhiProceduralSkyPass>();
-                if (!rhiProceduralSkyPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
-                                                  info->pShaderFolderPath,
-                                                  rhiCloudsPass != nullptr ? rhiCloudsPass->GetLayerTexture() : nullptr,
-                                                  rhiCloudsPass != nullptr ? rhiCloudsPass->GetLayerSampler() : nullptr,
-                                                  [this](const char *pMessage) { Print(pMessage); }))
-                {
-                    rhiProceduralSkyPass.reset();
-                    Print("Warning: RHI: the procedural sky pass is unavailable, the RT passes keep the placeholder cubemaps");
-                }
-
-                if (rhiProceduralSkyPass != nullptr && rhiProceduralSkyPass->IsCreated())
-                {
-                    rhiRasterSkyPass = std::make_shared<RhiRasterSkyPass>();
-                    if (!rhiRasterSkyPass->Create(nvrhi->GetDevice(), rhiTextureTable.get(),
-                                                  info->pShaderFolderPath,
-                                                  rhiProceduralSkyPass->GetCubemapTexture(),
-                                                  [this](const char *pMessage) { Print(pMessage); }))
-                    {
-                        rhiRasterSkyPass.reset();
-                        Print("Warning: RHI: the raster sky pass is unavailable, the raster sky cube is not written");
-                    }
-                }
+                const RhiSkyInitContext skyInitCtx{
+                    nvrhi->GetDevice(),
+                    rhiFrameContext.get(),
+                    rhiTextureTable.get(),
+                    info->pShaderFolderPath,
+                };
+                InitRhiSkyPasses(skyInitCtx, rhiCloudsPass, rhiProceduralSkyPass, rhiRasterSkyPass,
+                                 [this](const char *pMessage) { Print(pMessage); });
 
                 rhiFsrPass = std::make_shared<RhiFsrPass>();
                 if (!rhiFsrPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(), amdFsr.get(),
@@ -674,8 +699,9 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                 {
                     if (rhiRtPrimaryPass != nullptr)
                     {
-                        rhiRtPrimaryPass->SetRenderCubemap(rhiProceduralSkyPass->GetCubemapTexture(),
-                                                           rhiProceduralSkyPass->GetCubemapSampler());
+                        rhiRtPrimaryPass->SetRenderCubemaps(rhiProceduralSkyPass->GetCubemapTexture(),
+                                                            rhiProceduralSkyPass->GetEnvironmentTexture(),
+                                                            rhiProceduralSkyPass->GetCubemapSampler());
                     }
                     if (rhiRtIndirectPass != nullptr)
                     {
