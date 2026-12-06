@@ -20,10 +20,12 @@
 #define DESC_SET_TLAS           3
 #define DESC_SET_VERTEX_DATA    4
 #define DESC_SET_TEXTURES       5
+#define DESC_SET_TONEMAPPING    6
 
 [[vk::binding(0, DESC_SET_TLAS)]] RaytracingAccelerationStructure topLevelAS;
 
 #include "ShaderCommonHLSLFunc.hlsli"
+#include "Exposure.hlsli"
 #include "TurbWarp.hlsli"
 #include "VertexData.hlsli"
 #include "Q2Asvgf.hlsli"
@@ -31,17 +33,18 @@
 #include "LightVolumeGpu.hlsli"
 #include "TransparencyFroxels.hlsli"
 
-[[vk::binding(0, 0)]] Texture2D<float4> fluidFieldTex;
-[[vk::binding(1, 0)]] Texture2D<float4> fluidGeomTex;
-[[vk::binding(2, 0)]] Texture2D<float4> pingLfShTex;
-[[vk::binding(3, 0)]] Texture2D<float4> pingLfCocgTex;
-[[vk::binding(4, 0)]] Texture2D<uint>   pongHfTex;
-[[vk::binding(5, 0)]] Texture2D<float4> depthWorldTex;
-[[vk::binding(6, 0)]] Texture2D<float4> preFinalTex;
-[[vk::binding(7, 0)]] Texture2D<uint4>  giDiffuseTex;
-[[vk::binding(8, 0)]]  Texture2D<float4>   ssdoTex;
-[[vk::binding(9, 0)]]  TextureCube<float4> skyCubemapTex;
-[[vk::binding(10, 0)]] SamplerState        skyCubemapSampler;
+[[vk::binding(0, 0)]]  Texture2D<float4>   fluidFieldTex;
+[[vk::binding(1, 0)]]  Texture2D<float4>   fluidGeomTex;
+[[vk::binding(2, 0)]]  Texture2D<float4>   pingLfShTex;
+[[vk::binding(3, 0)]]  Texture2D<float4>   pingLfCocgTex;
+[[vk::binding(4, 0)]]  Texture2D<uint>     pongHfTex;
+[[vk::binding(5, 0)]]  Texture2D<float4>   depthWorldTex;
+[[vk::binding(6, 0)]]  Texture2D<float4>   preFinalTex;
+[[vk::binding(7, 0)]]  Texture2D<float2>   fluidAuxTex;
+[[vk::binding(8, 0)]]  Texture2D<uint4>    giDiffuseTex;
+[[vk::binding(9, 0)]]  Texture2D<float4>   ssdoTex;
+[[vk::binding(10, 0)]] TextureCube<float4> skyCubemapTex;
+[[vk::binding(11, 0)]] SamplerState        skyCubemapSampler;
 
 static const float kFluidThreshold = 0.26;
 static const float kFluidEdgeSoft  = 0.08;
@@ -460,10 +463,13 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     }
 
     const float4 geom = fluidGeomTex.Load(int3(pix, 0));
+    const float2 aux  = fluidAuxTex.Load(int3(pix, 0));
     const float invD = 1.0 / max(D, 1e-4);
     const float3 rawColor = field.rgb * invD;
     const float3 baseN = safeNormalize(geom.xyz * invD);
     const float refDepth = geom.w * invD;
+    const float opacity = clamp(aux.x * invD, 0.02, 1.0);
+    const float emission = max(aux.y * invD, 0.0);
 
     const int2 renderMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) - 1, (int2)0);
     const float hTL = sampleNeighborHeight(pix + int2(-1, -1), renderMax, refDepth);
@@ -600,14 +606,49 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     }
 
     const float thickness = saturate((D - kFluidThreshold) / 1.15);
-    const float opticalDepth = (isAirborne ? 1.15 : 0.40) + thickness * 2.60;
-    const float3 transmittance = exp(-float3(1.6, 26.0, 40.0) * opticalDepth);
+    const float airBase = lerp(0.28, 1.15, opacity);
+    const float puddleBase = lerp(0.18, 0.40, opacity);
+    const float depthSpan = lerp(0.85, 2.60, opacity);
+    const float opticalDepth = (isAirborne ? airBase : puddleBase) + thickness * depthSpan;
 
-    const float3 bgColor = hasSceneBuffers ? max(preFinalTex.Load(int3(pix, 0)).rgb, (float3)0.0) : (float3)0.0;
-    const float3 albedo = rawColor * lerp(1.00, 0.35, thickness);
-    const float scatterGain = isAirborne ? 1.0 : 0.72;
-    const float3 scatterRgb = albedo * max(directLit + indirect, (float3)0.008) * (1.0 - transmittance.r) * scatterGain;
-    const float3 bodyRgb = bgColor * transmittance + scatterRgb;
+    const float refractStrength = (1.0 - smoothstep(0.20, 0.92, opacity)) * (0.35 + 0.65 * thickness);
+    int2 samplePix = pix;
+    if (hasSceneBuffers && refractStrength > 1e-3)
+    {
+        const float2 nScreen = float2(-dot(N, screenRight), -dot(N, screenDown));
+        const float pxScale = clamp(14.0 / max(refDepth, 0.35), 1.5, 22.0);
+        const int2 candidatePix = clamp(pix + int2(round(nScreen * (refractStrength * pxScale))), (int2)0, renderMax);
+        const float candSceneDist = abs(depthWorldTex.Load(int3(getCheckerboardPix(candidatePix), 0)).r);
+        if (candSceneDist >= rayT - 0.05)
+        {
+            samplePix = candidatePix;
+        }
+    }
+
+    const float3 fluidColor = clamp(rawColor, (float3)0.002, (float3)0.995);
+    const float densityScale = lerp(0.10, 4.80, pow(opacity, 2.2));
+    const float3 transmittance = exp(log(fluidColor) * (densityScale * opticalDepth));
+
+    const float3 bgColor = hasSceneBuffers ? max(preFinalTex.Load(int3(samplePix, 0)).rgb, (float3)0.0) : (float3)0.0;
+    const float turbidity = smoothstep(0.32, 0.94, opacity);
+    const float3 albedo = rawColor * lerp(1.00, 0.35, thickness * turbidity);
+    const float3 scatterRgb = albedo * max(directLit + indirect, (float3)0.008) * (1.0 - transmittance) * turbidity;
+    float3 bodyRgb = bgColor * transmittance + scatterRgb;
+
+    const float adaptedLum = (isfinite(tonemapping[0].adaptedLuminance) && tonemapping[0].adaptedLuminance > 0.0)
+        ? tonemapping[0].adaptedLuminance
+        : tonemapping[0].avgLuminance;
+    const float sceneExposure = (isfinite(adaptedLum) && adaptedLum > 0.0)
+        ? adaptedLum * exp2(2.0 - tonemapping[0].tmExposureBias)
+        : 1.0;
+    const float lavaWeight = saturate((emission - 0.05) / 1.5);
+    const float crust = smoothstep(0.65, 0.06, thickness);
+    const float overbright = max(emission - 6.0, 0.0);
+    const float emisGain = (emission * 0.38 + overbright * overbright * 0.045) * sceneExposure;
+    const float3 hotCore = lerp(rawColor, float3(1.0, 0.82, 0.34), saturate(thickness * 0.65));
+    const float3 cooledCrust = float3(0.045, 0.035, 0.030) * max(directLit + indirect, (float3)0.02);
+    bodyRgb = lerp(bodyRgb, cooledCrust, lavaWeight * crust * 0.82);
+    bodyRgb += hotCore * (emisGain * (1.0 - crust * 0.90) * lerp(0.55, 1.25, thickness)) * lavaWeight;
 
     const float rawNdotV = saturate(dot(N, V));
     const float NdotV = isAirborne ? rawNdotV : max(rawNdotV, saturate(dot(baseN, V)) * 0.75);
@@ -666,7 +707,9 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
         specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.0025, 0.0045) * sunVis * max(F, 0.045) * 1.10;
     }
 
-    const float3 finalRgb = bodyRgb * (1.0 - F) + reflRgb * F + specRgb;
+    const float specScale = lerp(1.0, 1.0 - 0.82 * crust, lavaWeight);
+    const float fresnelMask = F * lerp(1.0, 0.25, lavaWeight);
+    const float3 finalRgb = bodyRgb * (1.0 - fresnelMask) + reflRgb * fresnelMask + specRgb * specScale;
     const float coverage = smoothstep(kFluidThreshold - kFluidEdgeSoft, kFluidThreshold + kFluidEdgeSoft, D);
 
     RsGpuFluidResolveOutput o;

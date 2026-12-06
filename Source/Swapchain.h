@@ -77,6 +77,10 @@ public:
     void SetMaxFrameLatency(uint64_t frames);
     void SetFullscreenExclusive(bool want, bool focus);
     void SetPrintFunction(PrintFunction pfnPrint);
+    void SetHdrMetadataFunction(PFN_vkSetHdrMetadataEXT pfnSetHdrMetadata);
+    bool SetHdrDisplay(const QrHdrDisplayInfo &info);
+    QrHdrDisplayStatus GetHdrDisplayStatus() const;
+    QrHdrDisplayStatus GetEffectiveHdrStatus() const;
     bool IsPresentWaitActive() const;
     bool GetPresentFpsX10(uint32_t *pFpsX10) const;
 
@@ -132,6 +136,9 @@ private:
     void CallDestroySubscribers();
     bool WaitForPresentWait2IfNeeded(bool allowRecreate, SwapchainAcquireTimings &timings);
     void UpdateFullscreenExclusiveState();
+    void RefreshSurfaceFormats();
+    void SelectActiveSurfaceFormat();
+    void ApplyHdrMetadata();
 
 private:
     VkDevice device;
@@ -140,7 +147,15 @@ private:
     std::shared_ptr<CommandBufferManager> cmdManager;
 
     VkSurfaceFormatKHR surfaceFormat;
+    std::vector<VkSurfaceFormatKHR> cachedSurfaceFormats;
     std::vector<VkPresentModeKHR> supportedPresentModes;
+
+    PFN_vkSetHdrMetadataEXT setHdrMetadata = nullptr;
+    QrHdrDisplayInfo requestedHdr = { QR_HDR_DISPLAY_MODE_OFF, 1000.0f, 200.0f };
+    QrHdrDisplayMode activeHdrMode = QR_HDR_DISPLAY_MODE_OFF;
+    bool surfaceHdrSupported = false;
+    bool hdrRecreatePending = false;
+    bool hdrMetadataDirty = false;
 
     bool fullScreenExclusiveSupported = false;
     void *exclusiveWin32Hwnd = nullptr;

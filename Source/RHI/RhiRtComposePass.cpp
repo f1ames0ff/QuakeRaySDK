@@ -1508,6 +1508,7 @@ OpticalControlPush BuildOpticalControlPush(const RhiRtComposePass::RenderInputs 
     }
 
     push.data[12] = opticalCaStrength;
+    push.data[13] = std::max(1.0f, SanitizeClamped(inputs.hdrDisplayPeakRatio, 1.0f, 128.0f));
     return push;
 }
 

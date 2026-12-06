@@ -20,6 +20,7 @@
 #include "EditorParticles.h"
 #include "EditorSession.h"
 #include "EditorSpatial.h"
+#include "EditorViewport.h"
 
 #include <imgui.h>
 
@@ -115,6 +116,23 @@ void DrawEmitterGizmo(ImDrawList *drawList, const EditorCameraBasis &cam,
             tip[2] + right[2] * c + up[2] * s,
         };
         EmitWorldSegment(drawList, cam, em.origin, rim, color, 1.3f);
+    }
+
+    if (em.spawnBoxHalfExtents[0] > 0.0f || em.spawnBoxHalfExtents[1] > 0.0f ||
+        em.spawnBoxHalfExtents[2] > 0.0f)
+    {
+        const float boxMin[3] = {
+            em.origin[0] - em.spawnBoxHalfExtents[0],
+            em.origin[1] - em.spawnBoxHalfExtents[1],
+            em.origin[2] - em.spawnBoxHalfExtents[2],
+        };
+        const float boxMax[3] = {
+            em.origin[0] + em.spawnBoxHalfExtents[0],
+            em.origin[1] + em.spawnBoxHalfExtents[1],
+            em.origin[2] + em.spawnBoxHalfExtents[2],
+        };
+        const ImU32 boxCol = selected ? IM_COL32(120, 220, 255, 210) : IM_COL32(90, 175, 225, 115);
+        EmitClippedAabbOutline(drawList, cam, boxMin, boxMax, boxCol, selected ? 1.6f : 1.1f);
     }
 }
 
@@ -862,8 +880,26 @@ void DrawParticleHdrBloomSection(EditorRenderSettings &settings,
     }
 }
 
+void SpawnInteractiveBurstAt(const EditorSceneRuntime &runtime, QrInstance instance,
+                             EditorParticlePreset preset, const float originUnits[3],
+                             const float normal[3], float scale, float emissionScale,
+                             float impactEnergy)
+{
+    float launchPos[3] = { originUnits[0], originUnits[1], originUnits[2] };
+    if (preset == EditorParticlePreset::WeatherRain && normal[2] > 0.25f)
+    {
+        launchPos[2] += 96.0f;
+    }
+    else if (preset == EditorParticlePreset::WaterDrip && normal[2] > 0.25f)
+    {
+        launchPos[2] += 48.0f;
+    }
+    runtime.SpawnPresetBurst(instance, preset, launchPos, normal, scale, emissionScale, impactEnergy);
+}
+
 void DrawBurstTesterTab(const ParticleUiContext &ctx, bool &clickArmed,
-                        EditorParticlePreset &preset, float &scale, float &emissionScale)
+                        EditorParticlePreset &preset, float &scale,
+                        float &impactEnergy, float &emissionScale)
 {
     EditorGuiSectionHeader("Interactive Surface Burst Tester",
                            "Click 3D geometry in the viewport or fire a preset burst immediately.");
@@ -871,22 +907,36 @@ void DrawBurstTesterTab(const ParticleUiContext &ctx, bool &clickArmed,
                       { clickArmed, true, "Trigger selected burst preset on LMB viewport pick." });
 
     static constexpr int32_t kPresetCount = int32_t(EditorParticlePreset::Count) - 1;
-    const char *kPresetNames[kPresetCount] = {
-        EditorParticlePresetLabel(EditorParticlePreset::ExplosionSparks),
-        EditorParticlePresetLabel(EditorParticlePreset::MetalStrikeSparks),
-        EditorParticlePresetLabel(EditorParticlePreset::LightningConcreteHit),
-        EditorParticlePresetLabel(EditorParticlePreset::FireEmbers),
-        EditorParticlePresetLabel(EditorParticlePreset::WindDust),
-        EditorParticlePresetLabel(EditorParticlePreset::QuakeRetroShotgun),
-        EditorParticlePresetLabel(EditorParticlePreset::QuakeRetroBlood),
-        EditorParticlePresetLabel(EditorParticlePreset::ElectricShortCircuit),
-    };
+    std::array<const char *, kPresetCount> kPresetNames = {};
+    for (int32_t i = 0; i < kPresetCount; i++)
+    {
+        kPresetNames[size_t(i)] = EditorParticlePresetLabel(static_cast<EditorParticlePreset>(i + 1));
+    }
     int32_t presetIdx = std::clamp(int32_t(preset) - 1, 0, kPresetCount - 1);
-    if (EditorGuiCombo("burst_preset", &presetIdx, kPresetNames, kPresetCount))
+    if (EditorGuiCombo("burst_preset", &presetIdx, kPresetNames.data(), kPresetCount))
     {
         preset = static_cast<EditorParticlePreset>(presetIdx + 1);
     }
     EditorGuiSliderFloat("burst_scale", &scale, 0.25f, 4.0f, { false, true, nullptr, "%.2f" });
+    EditorGuiSliderFloat("impact_energy", &impactEnergy, 0.25f, 3.0f,
+                         { false, true, "Multiplies splash speed and crown energy.", "%.2fx" });
+    if (ImGui::SmallButton("Bullet (0.3x)"))
+    {
+        scale = 0.30f;
+        impactEnergy = 0.85f;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Monster (1.0x)"))
+    {
+        scale = 1.0f;
+        impactEnergy = 1.0f;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Rocket / Shambler (2.8x)"))
+    {
+        scale = 2.80f;
+        impactEnergy = 1.60f;
+    }
     EditorGuiSliderFloat("hdr_brightness", &emissionScale, 0.0f, 5.0f,
                          { false, true,
                            "Scales burst HDR emission into optical Bloom and tonemapping.",
@@ -895,8 +945,8 @@ void DrawBurstTesterTab(const ParticleUiContext &ctx, bool &clickArmed,
     ImGui::BeginDisabled(!ctx.hasPick || ctx.instance == nullptr);
     if (ImGui::Button("Fire at Pick Point", ImVec2(-1.0f, 0.0f)))
     {
-        ctx.runtime.SpawnPresetBurst(ctx.instance, preset, ctx.pickPoint, ctx.pickNormal,
-                                     scale, emissionScale);
+        SpawnInteractiveBurstAt(ctx.runtime, ctx.instance, preset, ctx.pickPoint, ctx.pickNormal,
+                                scale, emissionScale, impactEnergy);
     }
     ImGui::EndDisabled();
 
@@ -909,7 +959,8 @@ void DrawBurstTesterTab(const ParticleUiContext &ctx, bool &clickArmed,
             ctx.cameraPos[2] + ctx.viewForward[2] * 96.0f,
         };
         const float up[3] = { 0.0f, 0.0f, 1.0f };
-        ctx.runtime.SpawnPresetBurst(ctx.instance, preset, origin, up, scale, emissionScale);
+        ctx.runtime.SpawnPresetBurst(ctx.instance, preset, origin, up, scale, emissionScale,
+                                     impactEnergy);
     }
     if (ImGui::Button("Clear Active GPU Particles", ImVec2(-1.0f, 0.0f)))
     {
@@ -938,6 +989,7 @@ void DrawEmitterTransformAndRates(EditorParticleEmitterDef &em, bool &dirty)
     }
     dirty |= EditorGuiSliderFloat("origin_jitter", &em.originJitterUnits, 0.0f, 64.0f,
                                   { false, true, nullptr, "%.1f u" });
+    dirty |= EditorGuiVec3Input("spawn_box_half_extents", em.spawnBoxHalfExtents, 4.0f);
     dirty |= EditorGuiSliderFloat("speed_min", &em.speedMinUnits, 0.0f, 1000.0f,
                                   { false, true, nullptr, "%.1f u/s" });
     dirty |= EditorGuiSliderFloat("speed_max", &em.speedMaxUnits, 0.0f, 1200.0f,
@@ -946,12 +998,12 @@ void DrawEmitterTransformAndRates(EditorParticleEmitterDef &em, bool &dirty)
 
 void DrawEmitterAppearanceAndPhysics(EditorParticleEmitterDef &em, bool &dirty)
 {
-    static constexpr const char *kModeNames[5] = {
-        "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid"
+    static constexpr const char *kModeNames[6] = {
+        "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid", "Nail 3D"
     };
     EditorGuiSectionHeader("Rendering & Physics");
     int32_t modeIdx = static_cast<int32_t>(em.renderMode);
-    if (EditorGuiCombo("render_mode", &modeIdx, kModeNames, 5))
+    if (EditorGuiCombo("render_mode", &modeIdx, kModeNames, 6))
     {
         em.renderMode = static_cast<QrGpuParticleRenderMode>(modeIdx);
         dirty = true;
@@ -979,9 +1031,34 @@ void DrawEmitterAppearanceAndPhysics(EditorParticleEmitterDef &em, bool &dirty)
     dirty |= EditorGuiSliderFloat("spin_speed", &em.spinSpeed, -20.0f, 20.0f);
     dirty |= EditorGuiCheckbox("collide_world", &em.collideWorld);
     dirty |= EditorGuiCheckbox("rest_on_floor", &em.restOnFloor);
+    dirty |= EditorGuiCheckbox("kill_on_collision", &em.killOnCollision);
+    dirty |= EditorGuiCheckbox("kill_on_liquid_entry", &em.killOnLiquidEntry);
+    dirty |= EditorGuiCheckbox("shatter_on_collision", &em.shatterOnCollision);
+    dirty |= EditorGuiCheckbox("soft_depth_fade", &em.softDepthFade);
     dirty |= EditorGuiCheckbox("affected_by_fields", &em.affectedByVectorFields);
     dirty |= EditorGuiCheckbox("self_lit", &em.selfLit);
     dirty |= EditorGuiCheckbox("additive_blend", &em.additiveBlend);
+}
+
+void DrawEmitterMediumSection(EditorParticleEmitterDef &em, bool &dirty)
+{
+    EditorGuiSectionHeader("Medium Interaction (Water / Slime / Lava)",
+                           "Controls how particles react when entering or moving inside host medium volumes.");
+    dirty |= EditorGuiCheckbox("affected_by_media", &em.affectedByMedia);
+    if (!em.affectedByMedia)
+    {
+        return;
+    }
+    dirty |= EditorGuiCheckbox("extinguish_in_liquid", &em.extinguishInLiquid);
+    dirty |= EditorGuiCheckbox("pop_on_liquid_exit", &em.popOnLiquidExit);
+    dirty |= EditorGuiCheckbox("float_on_surface", &em.floatOnSurface);
+    dirty |= EditorGuiCheckbox("no_floor_rest_in_liquid", &em.noFloorRestInLiquid);
+    dirty |= EditorGuiSliderFloat("buoyancy", &em.buoyancy, -1.0f, 3.0f);
+    dirty |= EditorGuiSliderFloat("medium_drag_scale", &em.mediumDragScale, 0.0f, 5.0f);
+    dirty |= EditorGuiSliderFloat("quench_rate", &em.quenchRate, 0.0f, 30.0f);
+    dirty |= EditorGuiSliderFloat("hazard_decay_rate", &em.hazardDecayRate, 0.0f, 20.0f);
+    dirty |= EditorGuiSliderFloat("entry_speed_retention", &em.entrySpeedRetention, 0.02f, 1.0f);
+    dirty |= EditorGuiSliderFloat("medium_turbulence_scale", &em.mediumTurbulenceScale, 0.0f, 3.0f);
 }
 
 void DrawEmitterLightStyleStatus(const ParticleUiContext &ctx, const EditorParticleEmitterDef &em)
@@ -1078,6 +1155,40 @@ void DrawEmitterQuickBurstButton(const ParticleUiContext &ctx, const EditorParti
     ImGui::EndDisabled();
 }
 
+void DrawSelectedEmitterInspector(const ParticleUiContext &ctx, int32_t selectedIdx, uint32_t pickCluster)
+{
+    EditorParticleEmitterDef &em = ctx.runtime.particleEmitters[size_t(selectedIdx)];
+    bool dirty = EditStringInput("Name##EmName", em.name);
+    int32_t presetIdx = static_cast<int32_t>(em.preset);
+    static constexpr int32_t kAllPresetCount = int32_t(EditorParticlePreset::Count);
+    std::array<const char *, kAllPresetCount> kPresets = {};
+    for (int32_t i = 0; i < kAllPresetCount; i++)
+    {
+        kPresets[size_t(i)] = EditorParticlePresetLabel(static_cast<EditorParticlePreset>(i));
+    }
+    if (EditorGuiCombo("apply_preset", &presetIdx, kPresets.data(), kAllPresetCount))
+    {
+        ApplyEditorParticlePreset(static_cast<EditorParticlePreset>(presetIdx), em);
+        dirty = true;
+    }
+    if (ctx.hasPick && ImGui::Button("Move Origin to Pick Point"))
+    {
+        std::copy_n(ctx.pickPoint, 3, em.origin);
+        std::copy_n(ctx.pickNormal, 3, em.direction);
+        em.cluster = pickCluster;
+        dirty = true;
+    }
+    DrawEmitterQuickBurstButton(ctx, em);
+    DrawEmitterTransformAndRates(em, dirty);
+    DrawEmitterAppearanceAndPhysics(em, dirty);
+    DrawEmitterMediumSection(em, dirty);
+    DrawEmitterLightStyleSection(ctx, em, dirty);
+    if (dirty)
+    {
+        ctx.runtime.particlesDirty = true;
+    }
+}
+
 void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_t pickCluster)
 {
     const float placePos[3] = {
@@ -1112,38 +1223,9 @@ void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_
         }
     }
 
-    if (selectedIdx < 0 || size_t(selectedIdx) >= ctx.runtime.particleEmitters.size())
+    if (selectedIdx >= 0 && size_t(selectedIdx) < ctx.runtime.particleEmitters.size())
     {
-        return;
-    }
-
-    EditorParticleEmitterDef &em = ctx.runtime.particleEmitters[size_t(selectedIdx)];
-    bool dirty = EditStringInput("Name##EmName", em.name);
-    int32_t presetIdx = static_cast<int32_t>(em.preset);
-    static constexpr const char *kPresets[int32_t(EditorParticlePreset::Count)] = {
-        "Custom", "ExplosionSparks", "MetalStrikeSparks", "LightningConcreteHit",
-        "FireEmbers", "WindDust", "QuakeRetroShotgun", "QuakeRetroBlood",
-        "ElectricShortCircuit"
-    };
-    if (EditorGuiCombo("apply_preset", &presetIdx, kPresets, int32_t(EditorParticlePreset::Count)))
-    {
-        ApplyEditorParticlePreset(static_cast<EditorParticlePreset>(presetIdx), em);
-        dirty = true;
-    }
-    if (ctx.hasPick && ImGui::Button("Move Origin to Pick Point"))
-    {
-        std::copy_n(ctx.pickPoint, 3, em.origin);
-        std::copy_n(ctx.pickNormal, 3, em.direction);
-        em.cluster = pickCluster;
-        dirty = true;
-    }
-    DrawEmitterQuickBurstButton(ctx, em);
-    DrawEmitterTransformAndRates(em, dirty);
-    DrawEmitterAppearanceAndPhysics(em, dirty);
-    DrawEmitterLightStyleSection(ctx, em, dirty);
-    if (dirty)
-    {
-        ctx.runtime.particlesDirty = true;
+        DrawSelectedEmitterInspector(ctx, selectedIdx, pickCluster);
     }
 }
 
@@ -1248,6 +1330,34 @@ void DrawVectorFieldsTab(const ParticleUiContext &ctx, int32_t &selectedIdx)
     DrawVectorFieldInspector(ctx, selectedIdx);
 }
 
+uint32_t SubtleMediumOutlineColor(EditorParticleMediumType kind)
+{
+    switch (kind)
+    {
+    case EditorParticleMediumType::Water:
+        return IM_COL32(64, 200, 255, 110);
+    case EditorParticleMediumType::Slime:
+        return IM_COL32(110, 235, 85, 110);
+    case EditorParticleMediumType::Lava:
+        return IM_COL32(255, 110, 45, 110);
+    case EditorParticleMediumType::Custom:
+    case EditorParticleMediumType::None:
+    default:
+        return IM_COL32(195, 130, 255, 110);
+    }
+}
+
+void DrawSubtleParticleMediumVolumes(ImDrawList *drawList, const EditorCameraBasis &cam,
+                                     const std::vector<EditorResolvedMediumVolume> &volumes)
+{
+    const float thickness = 1.2f * EditorGuiScale();
+    for (const EditorResolvedMediumVolume &vol : volumes)
+    {
+        EmitClippedAabbOutline(drawList, cam, vol.boundsMinUnits, vol.boundsMaxUnits,
+                               SubtleMediumOutlineColor(vol.kind), thickness);
+    }
+}
+
 } // namespace
 
 void EditorApp::HandleParticleModePick(const EditorFacePick &facePick)
@@ -1281,8 +1391,9 @@ void EditorApp::HandleParticleModePick(const EditorFacePick &facePick)
 
     if (m_burstTestClickArmed && m_particleTab == 0 && m_instance != nullptr)
     {
-        m_runtime.SpawnPresetBurst(m_instance, m_burstTestPreset, facePick.point, m_pickNormal,
-                                   m_burstTestScale, m_burstTestEmissionScale);
+        SpawnInteractiveBurstAt(m_runtime, m_instance, m_burstTestPreset, facePick.point,
+                                m_pickNormal, m_burstTestScale, m_burstTestEmissionScale,
+                                m_burstTestImpactEnergy);
     }
 }
 
@@ -1467,6 +1578,7 @@ void EditorApp::DrawParticleEditorViewportExtras(ImDrawList *drawList, const Edi
             int32_t(i) == m_selectedVectorField;
         DrawVectorFieldGizmo(drawList, cam, m_runtime.vectorFields[i], selected);
     }
+    DrawSubtleParticleMediumVolumes(drawList, cam, m_runtime.resolvedMediumVolumes);
 
     ParticleGizmoContext gCtx{
         m_runtime, m_selectedParticleEmitter, m_selectedVectorField, m_particleTab,
@@ -1517,7 +1629,7 @@ void EditorApp::DrawParticleEditorPanel()
     if (m_particleTab == 0)
     {
         DrawBurstTesterTab(ctx, m_burstTestClickArmed, m_burstTestPreset, m_burstTestScale,
-                           m_burstTestEmissionScale);
+                           m_burstTestImpactEnergy, m_burstTestEmissionScale);
     }
     else if (m_particleTab == 1)
     {

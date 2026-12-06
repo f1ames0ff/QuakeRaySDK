@@ -635,6 +635,18 @@ void CheckColorCompositing(nvrhi::IDevice *device, const std::string &probes)
         {0.0f, 0.0f, 0.0f}, "tint cannot lift black");
     matches(run(5, base, nvrhi::Color(1.0f), 1.0f),
         {0.3f, 0.2f, 0.1f}, "neutral filter is identity");
+
+    matches(run(7, nvrhi::Color(5.0f, 1.5f, 0.25f, 1.0f), nvrhi::Color(0.0f), 1.0f),
+        {1.0f, 1.0f, 1.0f}, "gamut compress sends intense orange highlight to white");
+    const auto warm = run(7, nvrhi::Color(2.0f, 0.4f, 0.05f, 1.0f), nvrhi::Color(0.0f), 1.0f);
+    const float warmLuma = 0.2126f * warm[0] + 0.7152f * warm[1] + 0.0722f * warm[2];
+    const float inputLuma = 0.2126f * 2.0f + 0.7152f * 0.4f + 0.0722f * 0.05f;
+    Require(std::abs(warmLuma - inputLuma) < 0.01f && warm[1] > 0.55f,
+        "gamut compress preserves luminance while shifting toward white");
+    const auto hdrOrange = run(7, nvrhi::Color(5.0f, 1.5f, 0.25f, 1.0f), nvrhi::Color(0.0f), 5.0f);
+    Require(hdrOrange[0] > 4.9f && hdrOrange[1] < 1.6f, "gamut compress keeps HDR headroom above 1.0");
+    const auto hdrFlare = run(8, nvrhi::Color(3.5f, 3.0f, 2.5f, 1.0f), nvrhi::Color(0.5f, 0.25f, 0.1f, 1.0f), 5.0f);
+    Require(hdrFlare[0] > 3.5f && hdrFlare[0] <= 5.0f, "HDR lens flare compositing stays above SDR 1.0");
 }
 
 class BilinearEffectProbe
@@ -2597,6 +2609,672 @@ void CheckMotionBlurMirrorAndWeaponGuard(nvrhi::IDevice *device, const std::stri
     Require(pong[movingWorldStreak] > 0.05f, "moving world neighbor still blurs outside weapon guard");
 }
 
+nvrhi::Format MapFbVkFormat(VkFormat fmt)
+{
+    switch (fmt)
+    {
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return nvrhi::Format::R11G11B10_FLOAT;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return nvrhi::Format::RGBA16_FLOAT;
+    case VK_FORMAT_R16G16_SFLOAT: return nvrhi::Format::RG16_FLOAT;
+    case VK_FORMAT_R16_SFLOAT: return nvrhi::Format::R16_FLOAT;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: return nvrhi::Format::RGBA32_FLOAT;
+    case VK_FORMAT_R32G32B32A32_UINT: return nvrhi::Format::RGBA32_UINT;
+    case VK_FORMAT_R32G32_SFLOAT: return nvrhi::Format::RG32_FLOAT;
+    case VK_FORMAT_R32_SFLOAT: return nvrhi::Format::R32_FLOAT;
+    case VK_FORMAT_R32_UINT: return nvrhi::Format::R32_UINT;
+    case VK_FORMAT_R8G8B8A8_UNORM: return nvrhi::Format::RGBA8_UNORM;
+    default: Require(false, "unsupported framebuffer VkFormat"); return nvrhi::Format::UNKNOWN;
+    }
+}
+
+struct PrepareFinalPush
+{
+    float opticalControl[4];
+    float gameplayFeedback[4];
+    float suitControl[4];
+    float opticalCaControl[4];
+};
+
+class PrepareFinalProbe
+{
+public:
+    static constexpr uint32_t W = 16;
+    static constexpr uint32_t H = 8;
+
+    PrepareFinalProbe(nvrhi::IDevice *dev, const std::string &shaders) : device(dev)
+    {
+        InitBuffersAndSamplers();
+        InitFramebuffers();
+        InitPipeline(shaders);
+    }
+
+    nvrhi::ITexture *GetFinalTexture() const
+    {
+        return finalTex.Get();
+    }
+
+    std::vector<float> Run(uint32_t tonemapType,
+                           const std::vector<float> &bloomInputRgba,
+                           const std::vector<float> &bloomResultRgba,
+                           const PrepareFinalPush &push,
+                           const ShTonemapping &tmOverride)
+    {
+        const uint32_t cbW = W / 2u;
+        std::vector<float> depths(size_t(cbW) * H, 10.0f);
+        std::vector<float> surfPos(size_t(cbW) * H * 4u, 1.0f);
+        const auto packedIn = PackRGBA16F(bloomInputRgba);
+
+        ShGlobalUniform gu{};
+        gu.renderWidth = W;
+        gu.renderHeight = H;
+        gu.upscaledRenderWidth = W;
+        gu.upscaledRenderHeight = H;
+        gu.rayLength = 100.0f;
+        gu.volumeEnableType = 0;
+
+        ShTonemapping tm = tmOverride;
+        tm.tonemapType = tonemapType;
+
+        auto cmd = device->createCommandList();
+        cmd->open();
+        cmd->writeTexture(bloomInputTex, 0, 0, packedIn.data(), size_t(W) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(bloomTex, 0, 0, bloomResultRgba.data(), size_t(W) * sizeof(float) * 4u);
+        cmd->writeTexture(depthWorldTex, 0, 0, depths.data(), size_t(cbW) * sizeof(float));
+        cmd->writeTexture(surfPosTex, 0, 0, surfPos.data(), size_t(cbW) * sizeof(float) * 4u);
+        cmd->writeBuffer(guBuf, &gu, sizeof(gu));
+        cmd->writeBuffer(tmBuf, &tm, sizeof(tm));
+
+        nvrhi::ComputeState state;
+        state.pipeline = pipeline;
+        state.addBindingSet(fbSet).addBindingSet(guSet).addBindingSet(tmSet)
+            .addBindingSet(emptySet).addBindingSet(volSet);
+        cmd->setComputeState(state);
+        cmd->setPushConstants(&push, sizeof(push));
+        cmd->dispatch(1, 1);
+        cmd->close();
+        device->executeCommandList(cmd);
+        Require(device->waitForIdle(), "wait CmPrepareFinal");
+        return ReadTextureRGBA(device, finalTex);
+    }
+
+private:
+    void InitBuffersAndSamplers()
+    {
+        nvrhi::BufferDesc gd;
+        gd.byteSize = sizeof(ShGlobalUniform);
+        gd.isConstantBuffer = true;
+        gd.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        gd.keepInitialState = true;
+        guBuf = device->createBuffer(gd);
+
+        nvrhi::BufferDesc td;
+        td.byteSize = sizeof(ShTonemapping);
+        td.structStride = sizeof(ShTonemapping);
+        td.initialState = nvrhi::ResourceStates::ShaderResource;
+        td.keepInitialState = true;
+        tmBuf = device->createBuffer(td);
+
+        nvrhi::TextureDesc d3;
+        d3.width = 1;
+        d3.height = 1;
+        d3.depth = 1;
+        d3.dimension = nvrhi::TextureDimension::Texture3D;
+        d3.format = nvrhi::Format::RGBA16_FLOAT;
+        d3.initialState = nvrhi::ResourceStates::ShaderResource;
+        d3.keepInitialState = true;
+        volDummyTex = device->createTexture(d3);
+
+        nvrhi::TextureDesc bDesc;
+        bDesc.width = W;
+        bDesc.height = H;
+        bDesc.format = nvrhi::Format::RGBA32_FLOAT;
+        bDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+        bDesc.keepInitialState = true;
+        bloomTex = device->createTexture(bDesc);
+        lensFlareDummyTex = device->createTexture(bDesc);
+
+        clampSampler = device->createSampler(nvrhi::SamplerDesc()
+            .setAllFilters(true).setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+    }
+
+    nvrhi::TextureHandle MakeFbTex(FramebufferImageIndex idx, uint32_t w, uint32_t h)
+    {
+        nvrhi::TextureDesc td;
+        td.width = w;
+        td.height = h;
+        td.format = MapFbVkFormat(ShFramebuffers_Formats[idx]);
+        td.isUAV = true;
+        td.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        td.keepInitialState = true;
+        auto tex = device->createTexture(td);
+        Require(tex != nullptr, "create PrepareFinal fb texture");
+        return tex;
+    }
+
+    void InitFramebuffers()
+    {
+        struct Entry { FramebufferImageIndex idx; bool uav; };
+        static constexpr Entry kEntries[] = {
+            { FB_IMAGE_INDEX_ALBEDO, false },
+            { FB_IMAGE_INDEX_NORMAL, false },
+            { FB_IMAGE_INDEX_DEPTH_WORLD, false },
+            { FB_IMAGE_INDEX_SURFACE_POSITION, false },
+            { FB_IMAGE_INDEX_MOTION, false },
+            { FB_IMAGE_INDEX_UNFILTERED_DIRECT, false },
+            { FB_IMAGE_INDEX_UNFILTERED_SPECULAR, false },
+            { FB_IMAGE_INDEX_PRIMARY_TO_REFL_REFR, false },
+            { FB_IMAGE_INDEX_THROUGHPUT, false },
+            { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_SPECULAR, false },
+            { FB_IMAGE_INDEX_ACID_FOG, false },
+            { FB_IMAGE_INDEX_SCREEN_EMISSION, false },
+            { FB_IMAGE_INDEX_GOD_RAYS_FILTERED, false },
+            { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_R, true },
+            { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_G, true },
+            { FB_IMAGE_INDEX_UNFILTERED_INDIRECT_S_H_B, true },
+            { FB_IMAGE_INDEX_FINAL, true },
+            { FB_IMAGE_INDEX_BLOOM_INPUT, false },
+            { FB_IMAGE_INDEX_Q2_FILTERED_SPEC, false },
+            { FB_IMAGE_INDEX_Q2_GRAD_H_F_SPEC_PONG, false },
+            { FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS, false },
+        };
+
+        nvrhi::BindingLayoutDesc ldesc;
+        ldesc.visibility = nvrhi::ShaderType::Compute;
+        ldesc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+            .setShaderResourceOffset(0).setUnorderedAccessViewOffset(0)
+            .setConstantBufferOffset(0).setSamplerOffset(0));
+        nvrhi::BindingSetDesc sdesc;
+
+        for (const Entry &e : kEntries)
+        {
+            const uint32_t w = (e.idx == FB_IMAGE_INDEX_DEPTH_WORLD || e.idx == FB_IMAGE_INDEX_SURFACE_POSITION) ? W / 2u : W;
+            auto tex = MakeFbTex(e.idx, w, H);
+            fbTextures.push_back(tex);
+            if (e.idx == FB_IMAGE_INDEX_FINAL) finalTex = tex;
+            if (e.idx == FB_IMAGE_INDEX_BLOOM_INPUT) bloomInputTex = tex;
+            if (e.idx == FB_IMAGE_INDEX_DEPTH_WORLD) depthWorldTex = tex;
+            if (e.idx == FB_IMAGE_INDEX_SURFACE_POSITION) surfPosTex = tex;
+            const uint32_t slot = e.uav ? UavBinding(e.idx) : SrvBinding(e.idx);
+            ldesc.addItem(e.uav ? nvrhi::BindingLayoutItem::Texture_UAV(slot) : nvrhi::BindingLayoutItem::Texture_SRV(slot));
+            sdesc.addItem(e.uav ? nvrhi::BindingSetItem::Texture_UAV(slot, tex) : nvrhi::BindingSetItem::Texture_SRV(slot, tex));
+        }
+
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(500));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(501));
+        ldesc.addItem(nvrhi::BindingLayoutItem::Sampler(502));
+        sdesc.addItem(nvrhi::BindingSetItem::Texture_SRV(500, bloomTex));
+        sdesc.addItem(nvrhi::BindingSetItem::Texture_SRV(501, lensFlareDummyTex));
+        sdesc.addItem(nvrhi::BindingSetItem::Sampler(502, clampSampler));
+        fbLayout = device->createBindingLayout(ldesc);
+        fbSet = device->createBindingSet(sdesc, fbLayout);
+        Require(fbLayout != nullptr && fbSet != nullptr, "create PrepareFinal fb set");
+    }
+
+    void InitPipeline(const std::string &shaders)
+    {
+        guLayout = Layout(device, { nvrhi::BindingLayoutItem::ConstantBuffer(0) });
+        guSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
+            nvrhi::BindingSetItem::ConstantBuffer(0, guBuf)), guLayout);
+
+        tmLayout = Layout(device, { nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0) });
+        tmSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
+            nvrhi::BindingSetItem::StructuredBuffer_SRV(0, tmBuf)), tmLayout);
+
+        emptyLayout = Layout(device, {});
+        emptySet = device->createBindingSet(nvrhi::BindingSetDesc(), emptyLayout);
+
+        volLayout = Layout(device, {
+            nvrhi::BindingLayoutItem::Texture_SRV(BINDING_VOLUMETRIC_SAMPLED),
+            nvrhi::BindingLayoutItem::Sampler(BINDING_VOLUMETRIC_SAMPLER),
+        });
+        volSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_VOLUMETRIC_SAMPLED, volDummyTex))
+            .addItem(nvrhi::BindingSetItem::Sampler(BINDING_VOLUMETRIC_SAMPLER, clampSampler)), volLayout);
+
+        pushLayout = Layout(device, { nvrhi::BindingLayoutItem::PushConstants(0, sizeof(PrepareFinalPush)) });
+        auto shader = rhi::loadShader(device, shaders + "/CmPrepareFinal.comp.spv",
+            nvrhi::ShaderType::Compute, "CmPrepareFinal.comp.spv");
+        Require(shader != nullptr, "load CmPrepareFinal for smoke");
+        nvrhi::ComputePipelineDesc pd;
+        pd.CS = shader;
+        pd.addBindingLayout(fbLayout).addBindingLayout(guLayout).addBindingLayout(tmLayout)
+          .addBindingLayout(emptyLayout).addBindingLayout(volLayout).addBindingLayout(pushLayout);
+        pipeline = device->createComputePipeline(pd);
+        Require(pipeline != nullptr, "create CmPrepareFinal pipeline");
+    }
+
+    nvrhi::IDevice *device;
+    nvrhi::BindingLayoutHandle fbLayout, guLayout, tmLayout, emptyLayout, volLayout, pushLayout;
+    nvrhi::BindingSetHandle fbSet, guSet, tmSet, emptySet, volSet;
+    nvrhi::ComputePipelineHandle pipeline;
+    nvrhi::BufferHandle guBuf, tmBuf;
+    nvrhi::TextureHandle volDummyTex, bloomTex, lensFlareDummyTex;
+    nvrhi::TextureHandle finalTex, bloomInputTex, depthWorldTex, surfPosTex;
+    std::vector<nvrhi::TextureHandle> fbTextures;
+    nvrhi::SamplerHandle clampSampler;
+};
+
+ShTonemapping MakeLinearNeutralTonemapping()
+{
+    ShTonemapping tm{};
+    tm.adaptedLuminance = 0.25f;
+    tm.avgLuminance = 0.25f;
+    tm.tonemapPower = 1.0f;
+    tm.tmWhitePoint = 20.0f;
+    tm.highlightDesaturation = 0.35f;
+    tm.chromaPreservation = 0.35f;
+    tm.tmKneeStart = 0.6f;
+    for (float &v : tm.curve) v = -2.0f;
+    return tm;
+}
+
+void CheckExplosionHistogramStability(ExposureProbe &probe)
+{
+    auto darkWithExplosion = Image(128, 64, 0.0f);
+    FillColoredRect(darkWithExplosion, 128, 0, 12, 0, 64, {8.0f, 2.4f, 0.4f});
+    const auto darkTm = probe.Run(128, 64, darkWithExplosion, true, 1.0f / 60, 25.0f, 85.0f);
+    Require(darkTm.avgLuminance < 0.05f,
+        "small explosion in dark room must not collapse exposure");
+
+    auto sunlit = Image(64, 32, 4.0f);
+    const auto brightTm = probe.Run(64, 32, sunlit, true, 1.0f / 60, 25.0f, 85.0f);
+    Require(brightTm.avgLuminance > 3.8f,
+        "sunlit scene must not clip adaptation at 1.0");
+}
+
+void CheckTonemapPathToWhiteAndLinearBloom(nvrhi::IDevice *device, const std::string &shaders)
+{
+    PrepareFinalProbe probe(device, shaders);
+    constexpr uint32_t W = PrepareFinalProbe::W;
+    constexpr uint32_t H = PrepareFinalProbe::H;
+
+    auto input = Image(W, H, 0.0f);
+    FillColoredRect(input, W, 0, 4, 0, H, {0.5f, 0.15f, 0.025f});
+    FillColoredRect(input, W, 4, 8, 0, H, {2.0f, 0.6f, 0.1f});
+    FillColoredRect(input, W, 8, 12, 0, H, {12.0f, 3.6f, 0.6f});
+
+    auto bloom = Image(W, H, 0.0f);
+    FillColoredRect(bloom, W, 12, 16, 0, H, {1.6f, 0.6f, 0.15f});
+
+    PrepareFinalPush push{};
+    push.opticalControl[0] = 0.5f;
+    push.opticalControl[2] = 1.0f;
+    push.opticalControl[3] = 1.0f;
+    push.opticalCaControl[1] = 1.0f;
+
+    const auto atCol = [&](const std::vector<float> &out, uint32_t x) {
+        const size_t i = size_t(x) * 4u;
+        return std::array<float, 3>{out[i], out[i + 1], out[i + 2]};
+    };
+
+    const ShTonemapping tmBase = MakeLinearNeutralTonemapping();
+    for (uint32_t type = 0u; type <= 4u; ++type)
+    {
+        const auto out = probe.Run(type, input, bloom, push, tmBase);
+        const auto mid = atCol(out, 1);
+        const auto core = atCol(out, 9);
+        const auto glow = atCol(out, 13);
+
+        const float midGR = mid[1] / std::max(mid[0], 1e-4f);
+        const float coreGR = core[1] / std::max(core[0], 1e-4f);
+        const float coreLuma = 0.2126f * core[0] + 0.7152f * core[1] + 0.0722f * core[2];
+        const float midLuma = 0.2126f * mid[0] + 0.7152f * mid[1] + 0.0722f * mid[2];
+
+        Require(coreLuma > midLuma && coreGR > midGR + 0.1f,
+            "bright orange highlight must warm/whiten toward core in every tonemapper");
+        Require(glow[0] > 0.15f && glow[0] < 0.95f && glow[1] > 0.05f,
+            "pre-tonemap linear bloom must create visible glowing halo on black");
+    }
+
+    const auto linOut = probe.Run(0u, input, bloom, push, tmBase);
+    const auto linCore = atCol(linOut, 9);
+    Require(linCore[0] > 0.99f && linCore[1] > 0.99f && linCore[2] > 0.99f,
+        "linear mode must compress super-bright core to white without flat muddy orange clamp");
+}
+
+class BloomChainProbe
+{
+public:
+    static constexpr uint32_t SRC_W = 32;
+    static constexpr uint32_t SRC_H = 16;
+    static constexpr uint32_t DST_W = 16;
+    static constexpr uint32_t DST_H = 8;
+
+    BloomChainProbe(nvrhi::IDevice *dev, const std::string &shaders) : device(dev)
+    {
+        auto srcLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_SRV(0),
+            nvrhi::BindingLayoutItem::Sampler(1)});
+        auto emptyLayout = Layout(device, {});
+        auto tmLayout = Layout(device, {nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0)});
+        auto dstLayout = Layout(device, {nvrhi::BindingLayoutItem::Texture_UAV(0)});
+        auto pushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 16)});
+
+        downPipe = Pipeline(device, shaders + "/CmBloomDownsample.comp.spv",
+            {srcLayout, emptyLayout, tmLayout, dstLayout, pushLayout});
+        upPipe = Pipeline(device, shaders + "/CmBloomUpsample.comp.spv",
+            {srcLayout, srcLayout, tmLayout, dstLayout, pushLayout});
+
+        srcTex = CreateTexture2D(device, SRC_W, SRC_H, nvrhi::Format::RGBA32_FLOAT, false);
+        downTex = CreateTexture2D(device, DST_W, DST_H, nvrhi::Format::RGBA16_FLOAT, true);
+        upTex = CreateTexture2D(device, DST_W, DST_H, nvrhi::Format::RGBA16_FLOAT, true);
+        sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(true)
+            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+        tmBuf = CreateUnitTonemappingBuffer(device, 0.18f);
+
+        srcSet = MakeSrvSet(srcLayout, srcTex);
+        downSrvSet = MakeSrvSet(srcLayout, downTex);
+        emptySet = device->createBindingSet(nvrhi::BindingSetDesc(), emptyLayout);
+        tmSet = device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, tmBuf)), tmLayout);
+        downUavSet = MakeUavSet(dstLayout, downTex);
+        upUavSet = MakeUavSet(dstLayout, upTex);
+        Require(srcSet != nullptr && downSrvSet != nullptr && emptySet != nullptr &&
+            tmSet != nullptr && downUavSet != nullptr && upUavSet != nullptr,
+            "create bloom chain probe sets");
+    }
+
+    std::vector<float> Run(const std::vector<float> &srcPixels,
+                           float avgLum,
+                           float exposureBias,
+                           bool returnExtracted = false)
+    {
+        ShTonemapping tm{};
+        tm.avgLuminance = avgLum;
+        tm.adaptedLuminance = avgLum;
+        tm.tmExposureBias = exposureBias;
+
+        auto cmd = device->createCommandList();
+        cmd->open();
+        cmd->writeTexture(srcTex, 0, 0, srcPixels.data(), size_t(SRC_W) * sizeof(float) * 4u);
+        cmd->writeBuffer(tmBuf, &tm, sizeof(tm));
+
+        nvrhi::ComputeState downState;
+        downState.pipeline = downPipe;
+        downState.addBindingSet(srcSet).addBindingSet(emptySet).addBindingSet(tmSet).addBindingSet(downUavSet);
+        cmd->setComputeState(downState);
+        const uint32_t downPush[4] = {1u, std::bit_cast<uint32_t>(1.15f), std::bit_cast<uint32_t>(0.70f), 0u};
+        cmd->setPushConstants(downPush, sizeof(downPush));
+        cmd->dispatch((DST_W + 15u) / 16u, (DST_H + 15u) / 16u);
+
+        nvrhi::ComputeState upState;
+        upState.pipeline = upPipe;
+        upState.addBindingSet(downSrvSet).addBindingSet(downSrvSet).addBindingSet(tmSet).addBindingSet(upUavSet);
+        cmd->setComputeState(upState);
+        const uint32_t upPush[4] = {
+            std::bit_cast<uint32_t>(0.84f), 0u, std::bit_cast<uint32_t>(1.0f), std::bit_cast<uint32_t>(1.5f),
+        };
+        cmd->setPushConstants(upPush, sizeof(upPush));
+        cmd->dispatch((DST_W + 15u) / 16u, (DST_H + 15u) / 16u);
+        cmd->close();
+        device->executeCommandList(cmd);
+
+        auto values = ReadTextureRGBA(device, returnExtracted ? downTex.Get() : upTex.Get());
+        for (float v : values)
+        {
+            Require(std::isfinite(v) && v >= 0.0f, "valid bloom chain output");
+        }
+        return values;
+    }
+
+private:
+    nvrhi::BindingSetHandle MakeSrvSet(const nvrhi::BindingLayoutHandle &layout, nvrhi::ITexture *tex)
+    {
+        return device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, tex))
+            .addItem(nvrhi::BindingSetItem::Sampler(1, sampler)), layout);
+    }
+
+    nvrhi::BindingSetHandle MakeUavSet(const nvrhi::BindingLayoutHandle &layout, nvrhi::ITexture *tex)
+    {
+        return device->createBindingSet(nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(0, tex)), layout);
+    }
+
+    nvrhi::IDevice *device;
+    nvrhi::SamplerHandle sampler;
+    nvrhi::ComputePipelineHandle downPipe, upPipe;
+    nvrhi::TextureHandle srcTex, downTex, upTex;
+    nvrhi::BufferHandle tmBuf;
+    nvrhi::BindingSetHandle srcSet, downSrvSet, emptySet, tmSet, downUavSet, upUavSet;
+};
+
+float BloomLumaAt(const std::vector<float> &img, uint32_t w, uint32_t x, uint32_t y)
+{
+    const size_t i = (size_t(y) * w + x) * 4u;
+    if (i >= img.size() || (img.size() - i) < 3u)
+    {
+        Require(false, "bloom luma sample in bounds");
+        return 0.0f;
+    }
+    return 0.2126f * img[i] + 0.7152f * img[i + 1] + 0.0722f * img[i + 2];
+}
+
+void BuildLampRoomImages(float wallScale, float lampScale, std::vector<float> &src32, std::vector<float> &in16)
+{
+    src32 = Image(BloomChainProbe::SRC_W, BloomChainProbe::SRC_H, wallScale);
+    FillColoredRect(src32, BloomChainProbe::SRC_W, 8u, 24u, 2u, 14u, {0.0f, 0.0f, 0.0f});
+    FillColoredRect(src32, BloomChainProbe::SRC_W, 8u, 14u, 2u, 14u,
+        {lampScale, lampScale * 0.96f, lampScale * 0.76f});
+
+    in16 = Image(PrepareFinalProbe::W, PrepareFinalProbe::H, wallScale);
+    FillColoredRect(in16, PrepareFinalProbe::W, 4u, 12u, 1u, 7u, {0.0f, 0.0f, 0.0f});
+    FillColoredRect(in16, PrepareFinalProbe::W, 4u, 7u, 1u, 7u,
+        {lampScale, lampScale * 0.96f, lampScale * 0.76f});
+}
+
+void CheckBloomScalesWithLampBrightness(nvrhi::IDevice *device, const std::string &shaders)
+{
+    BloomChainProbe bloomProbe(device, shaders);
+    const auto extractLampCenter = [&](float lampScale, float avgLum, float bias) {
+        auto src = Image(BloomChainProbe::SRC_W, BloomChainProbe::SRC_H, 0.0f);
+        FillColoredRect(src, BloomChainProbe::SRC_W, 10u, 22u, 4u, 12u,
+            {lampScale, lampScale * 0.96f, lampScale * 0.76f});
+        const auto extracted = bloomProbe.Run(src, avgLum, bias, true);
+        return BloomLumaAt(extracted, BloomChainProbe::DST_W, 7u, 4u);
+    };
+
+    const float bOff = extractLampCenter(0.0f, 0.18f, 0.0f);
+    const float bDim = extractLampCenter(0.85f, 0.18f, 0.0f);
+    const float bUnit = extractLampCenter(1.40f, 0.18f, 0.0f);
+    const float bMedium = extractLampCenter(14.0f, 0.18f, 0.0f);
+    const float bBright = extractLampCenter(70.0f, 0.18f, 0.0f);
+    Require(bOff == 0.0f, "unlit lamp must produce zero bloom");
+    Require(bDim < 0.25f && bUnit > bDim, "dim 0.61 lamp stays subtle while 1.0 lamp grows");
+    Require(bMedium > bUnit * 5.0f && bBright > bMedium * 3.0f && bBright > bDim * 40.0f,
+        "bloom intensity must scale monotonically across lamp brightnesses");
+
+    const float biasNeg = extractLampCenter(1.40f, 0.18f, -1.0f);
+    const float biasPos = extractLampCenter(1.40f, 0.18f, 1.0f);
+    Require(biasNeg < bUnit && biasPos > bUnit,
+        "exposure bias must scale bloom extraction consistently with display brightness");
+
+    std::vector<float> dimSrc32, dimIn16, brightSrc32, brightIn16;
+    BuildLampRoomImages(0.02f, 0.85f, dimSrc32, dimIn16);
+    BuildLampRoomImages(1.60f, 70.0f, brightSrc32, brightIn16);
+    const auto dimUpsampled = bloomProbe.Run(dimSrc32, 0.055f, 0.0f);
+    const auto brightUpsampled = bloomProbe.Run(brightSrc32, 0.80f, 0.0f);
+
+    const float dimExposedBloom = BloomLumaAt(dimUpsampled, BloomChainProbe::DST_W, 5u, 4u) * (0.25f / 0.055f);
+    const float brightExposedBloom = BloomLumaAt(brightUpsampled, BloomChainProbe::DST_W, 5u, 4u) * (0.25f / 0.80f);
+    Require(brightExposedBloom > dimExposedBloom * 3.0f,
+        "bright 50.0 lamp must deliver stronger exposed bloom than dim 0.61 lamp under eye adaptation");
+
+    PrepareFinalProbe finalProbe(device, shaders);
+    PrepareFinalPush push{};
+    push.opticalControl[0] = 0.5f;
+    push.opticalControl[2] = 1.0f;
+    push.opticalControl[3] = 1.0f;
+    push.opticalCaControl[1] = 1.0f;
+
+    ShTonemapping dimTm = MakeLinearNeutralTonemapping();
+    dimTm.adaptedLuminance = 0.055f;
+    dimTm.avgLuminance = 0.055f;
+    ShTonemapping brightTm = MakeLinearNeutralTonemapping();
+    brightTm.adaptedLuminance = 0.80f;
+    brightTm.avgLuminance = 0.80f;
+
+    const auto dimFinal = finalProbe.Run(4u, dimIn16, dimUpsampled, push, dimTm);
+    const auto brightFinal = finalProbe.Run(4u, brightIn16, brightUpsampled, push, brightTm);
+    const float dimHalo = BloomLumaAt(dimFinal, PrepareFinalProbe::W, 8u, 4u);
+    const float brightHalo = BloomLumaAt(brightFinal, PrepareFinalProbe::W, 8u, 4u);
+    Require(brightHalo > dimHalo + 0.05f,
+        "bright 50.0 lamp must cast visibly stronger AgX bloom halo than dim 0.61 lamp");
+}
+
+float DecodePqNits(float pq)
+{
+    constexpr float kM1 = 2610.0f / 16384.0f;
+    constexpr float kM2 = 2523.0f / 32.0f;
+    constexpr float kC1 = 3424.0f / 4096.0f;
+    constexpr float kC2 = 2413.0f / 128.0f;
+    constexpr float kC3 = 2392.0f / 128.0f;
+    const float p = std::pow(std::clamp(pq, 0.0f, 1.0f), 1.0f / kM2);
+    return 10000.0f * std::pow(std::max(p - kC1, 0.0f) / std::max(kC2 - kC3 * p, 1e-6f), 1.0f / kM1);
+}
+
+std::vector<uint32_t> ReadTextureU32(nvrhi::IDevice *device, nvrhi::ITexture *texture)
+{
+    auto desc = texture->getDesc();
+    desc.isRenderTarget = false;
+    desc.keepInitialState = false;
+    auto staging = device->createStagingTexture(desc, nvrhi::CpuAccessMode::Read);
+    Require(staging != nullptr, "create U32 readback texture");
+    auto cmd = device->createCommandList();
+    cmd->open();
+    cmd->copyTexture(staging, nvrhi::TextureSlice(), texture, nvrhi::TextureSlice());
+    cmd->close();
+    device->executeCommandList(cmd);
+    Require(device->waitForIdle(), "wait U32 readback");
+    size_t pitch = 0;
+    const auto *data = static_cast<const uint8_t *>(device->mapStagingTexture(
+        staging, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    std::vector<uint32_t> out(size_t(desc.width) * desc.height);
+    for (uint32_t y = 0; y < desc.height; ++y)
+        std::memcpy(&out[size_t(y) * desc.width], data + size_t(y) * pitch, size_t(desc.width) * 4u);
+    device->unmapStagingTexture(staging);
+    return out;
+}
+
+nvrhi::TextureHandle RenderPresentToFormat(nvrhi::IDevice *device, const std::string &shaders,
+                                           nvrhi::ITexture *source, nvrhi::Format format, float modeFlag)
+{
+    constexpr uint32_t W = PrepareFinalProbe::W;
+    constexpr uint32_t H = PrepareFinalProbe::H;
+    auto target = CreateTexture2D(device, W, H, format, false);
+    nvrhi::TextureDesc td = target->getDesc();
+    td.isRenderTarget = true;
+    td.isShaderResource = false;
+    td.initialState = nvrhi::ResourceStates::RenderTarget;
+    td.keepInitialState = true;
+    target = device->createTexture(td);
+    auto fb = device->createFramebuffer(nvrhi::FramebufferDesc().addColorAttachment(target));
+
+    auto dummy = CreateTexture2D(device, 1, 1, nvrhi::Format::R32_UINT, true);
+    auto sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(false)
+        .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+    nvrhi::BufferDesc cbd;
+    cbd.byteSize = sizeof(float) * 4u;
+    cbd.isConstantBuffer = true;
+    cbd.initialState = nvrhi::ResourceStates::ConstantBuffer;
+    cbd.keepInitialState = true;
+    auto cb = device->createBuffer(cbd);
+
+    nvrhi::BindingLayoutDesc bld;
+    bld.visibility = nvrhi::ShaderType::Pixel;
+    bld.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+        .setShaderResourceOffset(0).setUnorderedAccessViewOffset(384)
+        .setConstantBufferOffset(256).setSamplerOffset(128));
+    bld.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0))
+       .addItem(nvrhi::BindingLayoutItem::Texture_SRV(0))
+       .addItem(nvrhi::BindingLayoutItem::Sampler(0))
+       .addItem(nvrhi::BindingLayoutItem::Texture_UAV(0));
+    auto bl = device->createBindingLayout(bld);
+    auto bs = device->createBindingSet(nvrhi::BindingSetDesc()
+        .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, cb))
+        .addItem(nvrhi::BindingSetItem::Texture_SRV(0, source))
+        .addItem(nvrhi::BindingSetItem::Sampler(0, sampler))
+        .addItem(nvrhi::BindingSetItem::Texture_UAV(0, dummy)), bl);
+
+    auto vs = rhi::loadShader(device, shaders + "/RhiSkeleton.vert.spv", nvrhi::ShaderType::Vertex, "vs");
+    auto ps = rhi::loadShader(device, shaders + "/RhiPresent.frag.spv", nvrhi::ShaderType::Pixel, "ps");
+    nvrhi::GraphicsPipelineDesc gpd;
+    gpd.VS = vs;
+    gpd.PS = ps;
+    gpd.primType = nvrhi::PrimitiveType::TriangleList;
+    gpd.addBindingLayout(bl);
+    gpd.renderState.rasterState.cullMode = nvrhi::RasterCullMode::None;
+    gpd.renderState.depthStencilState.disableDepthTest().disableDepthWrite();
+    nvrhi::FramebufferInfo fbi;
+    fbi.addColorFormat(format);
+    auto pipe = device->createGraphicsPipeline(gpd, fbi);
+    Require(pipe != nullptr, "create RhiPresent HDR pipeline");
+
+    const float exposure[4] = { 200.0f, 0.0f, 0.0f, modeFlag };
+    auto cmd = device->createCommandList();
+    cmd->open();
+    cmd->clearTextureUInt(dummy, nvrhi::AllSubresources, 0u);
+    cmd->writeBuffer(cb, exposure, sizeof(exposure));
+    nvrhi::GraphicsState gs;
+    gs.pipeline = pipe;
+    gs.framebuffer = fb;
+    gs.viewport.addViewportAndScissorRect(nvrhi::Viewport(float(W), float(H)));
+    gs.addBindingSet(bs);
+    cmd->setGraphicsState(gs);
+    cmd->draw(nvrhi::DrawArguments().setVertexCount(3));
+    cmd->close();
+    device->executeCommandList(cmd);
+    Require(device->waitForIdle(), "wait RhiPresent HDR pass");
+    return target;
+}
+
+void CheckHdrPresentOutput(nvrhi::IDevice *device, const std::string &shaders)
+{
+    PrepareFinalProbe probe(device, shaders);
+    constexpr uint32_t W = PrepareFinalProbe::W;
+    constexpr uint32_t H = PrepareFinalProbe::H;
+
+    auto input = Image(W, H, 0.0f);
+    FillColoredRect(input, W, 0, 8, 0, H, {1.0f, 1.0f, 1.0f});
+    FillColoredRect(input, W, 8, 16, 0, H, {10.0f, 10.0f, 10.0f});
+    const auto zeroBloom = Image(W, H, 0.0f);
+
+    PrepareFinalPush push{};
+    push.opticalCaControl[1] = 5.0f;
+    const auto linHdr = probe.Run(0u, input, zeroBloom, push, MakeLinearNeutralTonemapping());
+    Require(linHdr[10u * 4u] > 4.9f, "HDR compose preserves peak headroom above 1.0");
+
+    auto pqLinTex = RenderPresentToFormat(device, shaders, probe.GetFinalTexture(),
+                                          nvrhi::Format::R10G10B10A2_UNORM, 2.0f);
+    const auto pqLinWords = ReadTextureU32(device, pqLinTex);
+    const float pqLinWhite = DecodePqNits(float(pqLinWords[2] & 0x3FFu) / 1023.0f);
+    const float pqLinPeak = DecodePqNits(float(pqLinWords[12] & 0x3FFu) / 1023.0f);
+    Require(std::abs(pqLinWhite - 200.0f) < 5.0f && std::abs(pqLinPeak - 1000.0f) < 25.0f,
+        "Linear HDR10 PQ encodes 200 nit paper white and 1000 nit peak (got white=" +
+        std::to_string(pqLinWhite) + ", peak=" + std::to_string(pqLinPeak) + ")");
+
+    auto agxPush = push;
+    const auto agxHdr = probe.Run(4u, input, zeroBloom, agxPush, MakeLinearNeutralTonemapping());
+    Require(agxHdr[10u * 4u] > 2.5f && agxHdr[10u * 4u] <= 5.01f,
+        "AgX HDR headroom extension lifts highlights into (1..peak]");
+
+    auto pqTex = RenderPresentToFormat(device, shaders, probe.GetFinalTexture(),
+                                       nvrhi::Format::R10G10B10A2_UNORM, 2.0f);
+    const auto pqWords = ReadTextureU32(device, pqTex);
+    const float expectedWhiteNits = agxHdr[2u * 4u] * 200.0f;
+    const float pqWhiteNits = DecodePqNits(float(pqWords[2] & 0x3FFu) / 1023.0f);
+    const float pqPeakNits = DecodePqNits(float(pqWords[12] & 0x3FFu) / 1023.0f);
+    Require(std::abs(pqWhiteNits - expectedWhiteNits) < 8.0f && pqPeakNits > 500.0f && pqPeakNits <= 1050.0f,
+        "AgX HDR10 PQ encodes expected white and HDR headroom (white=" +
+        std::to_string(pqWhiteNits) + " vs " + std::to_string(expectedWhiteNits) +
+        ", peak=" + std::to_string(pqPeakNits) + ")");
+
+    auto scrgbTex = RenderPresentToFormat(device, shaders, probe.GetFinalTexture(),
+                                          nvrhi::Format::RGBA16_FLOAT, 3.0f);
+    const auto scrgb = ReadTextureRGBA(device, scrgbTex);
+    Require(scrgb[2u * 4u] > 1.0f && scrgb[12u * 4u] > 6.0f && scrgb[12u * 4u] <= 12.6f,
+        "scRGB FP16 scales paper white by 200/80 and preserves HDR headroom");
+}
+
 }
 
 int main(int argc, char **argv)
@@ -2652,10 +3330,13 @@ int main(int argc, char **argv)
                 for (size_t channel = 0; channel < 3; channel++) pixels[i * 4 + channel] = 100.0f;
             auto tm = probe.Run(127, 7, pixels, true, 1.0f / 60, 10.0f, 80.0f);
             Require(std::abs(tm.avgLuminance - 0.25f) < 0.015f, "percentiles reject bright outliers");
+            CheckExplosionHistogramStability(probe);
             CheckVignette(device, argv[1]);
             CheckFilmGrain(device, argv[1]);
             CheckCasAndColorGrading(device, argv[1]);
             CheckColorCompositing(device, argv[2]);
+            CheckTonemapPathToWhiteAndLinearBloom(device, argv[1]);
+            CheckHdrPresentOutput(device, argv[1]);
             CheckGameplayColor(device, argv[1]);
             CheckBilinearEffects(device, argv[1]);
             CheckWaterDrops(device, argv[1]);
@@ -2663,6 +3344,7 @@ int main(int argc, char **argv)
             CheckLocalExposure(device, argv[2]);
             CheckBloom13TapKaris(device, argv[1]);
             CheckBloomSubpixelStabilityAndBlue(device, argv[1]);
+            CheckBloomScalesWithLampBrightness(device, argv[1]);
             CheckSphericalLensFlare(device, argv[1]);
             CheckLensFlareWidescreenFlank(device, argv[1]);
             CheckTaauHistoryReset(device, argv[1]);

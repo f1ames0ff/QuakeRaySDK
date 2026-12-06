@@ -39,13 +39,14 @@ namespace
 
 constexpr const char *SPAWN_SHADER_NAME = "CmParticleSpawn.comp.spv";
 constexpr const char *SIM_SHADER_NAME = "CmParticleSim.comp.spv";
+constexpr const char *SHATTER_SHADER_NAME = "CmParticleShatter.comp.spv";
 constexpr const char *DRAW_VERT_SHADER_NAME = "RsGpuParticle.vert.spv";
 constexpr const char *DRAW_FRAG_SHADER_NAME = "RsGpuParticle.frag.spv";
 constexpr const char *FLUID_FIELD_VERT_SHADER_NAME = "RsGpuFluidField.vert.spv";
 constexpr const char *FLUID_FIELD_FRAG_SHADER_NAME = "RsGpuFluidField.frag.spv";
 constexpr const char *FULLSCREEN_QUAD_VERT_SHADER_NAME = "RsFullscreenQuad.vert.spv";
 constexpr const char *FLUID_RESOLVE_FRAG_SHADER_NAME = "RsGpuFluidResolve.frag.spv";
-constexpr uint32_t FLUID_BUCKET_INDEX = 5u;
+constexpr uint32_t FLUID_BUCKET_INDEX = 6u;
 
 constexpr uint32_t kInitialIndirectArgs[RhiGpuParticlePass::DRAW_BUCKET_COUNT * 4u] = {
     6u,  0u, 0u, 0u,
@@ -53,6 +54,7 @@ constexpr uint32_t kInitialIndirectArgs[RhiGpuParticlePass::DRAW_BUCKET_COUNT * 
     6u,  0u, 0u, 0u,
     6u,  0u, 0u, 0u,
     24u, 0u, 0u, 0u,
+    12u, 0u, 0u, 0u,
     6u,  0u, 0u, 0u,
 };
 
@@ -114,6 +116,91 @@ uint16_t FloatToHalfBits(float value)
     }
 
     return static_cast<uint16_t>(sign | (uint32_t(exp) << 10u) | (mant >> 13u));
+}
+
+uint32_t FloatToUnorm8(float value)
+{
+    const float clamped = std::clamp(std::isfinite(value) ? value : 0.0f, 0.0f, 1.0f);
+    return static_cast<uint32_t>(std::lround(clamped * 255.0f)) & 0xFFu;
+}
+
+void PackMediumResponse(const QrParticleMediumResponse &r, float outResp[4])
+{
+    outResp[0] = std::isfinite(r.buoyancy) ? r.buoyancy : 0.0f;
+    if (!std::isfinite(r.dragScale) || r.dragScale == 0.0f)
+    {
+        outResp[1] = 1.0f;
+    }
+    else
+    {
+        outResp[1] = std::max(r.dragScale, 0.0f);
+    }
+    outResp[2] = std::isfinite(r.quenchRate) ? std::max(r.quenchRate, 0.0f) : 0.0f;
+
+    const float hazard = std::isfinite(r.hazardDecayRate)
+                             ? std::clamp(std::max(r.hazardDecayRate, 0.0f), 0.0f, 65000.0f)
+                             : 0.0f;
+    float retention = 0.35f;
+    if (std::isfinite(r.entrySpeedRetention))
+    {
+        if (r.entrySpeedRetention < 0.0f)
+        {
+            retention = 1.0f;
+        }
+        else if (r.entrySpeedRetention > 0.0f)
+        {
+            retention = std::min(r.entrySpeedRetention, 1.0f);
+        }
+    }
+    const float turbNorm = std::isfinite(r.turbulenceScale)
+                               ? (std::clamp(r.turbulenceScale, 0.0f, 4.0f) * 0.25f)
+                               : 0.0f;
+
+    const uint32_t packed = uint32_t(FloatToHalfBits(hazard)) |
+                            (FloatToUnorm8(retention) << 16u) |
+                            (FloatToUnorm8(turbNorm) << 24u);
+    outResp[3] = std::bit_cast<float>(packed);
+}
+
+struct MediumKindDefaults
+{
+    float density;
+    float viscosity;
+    float quench;
+    float hazard;
+    float turbStr;
+    float turbFreq;
+    bool passThrough;
+};
+
+constexpr MediumKindDefaults kMediumKindDefaults[5] = {
+    { 0.0f,  0.0f,  0.0f, 0.0f,  0.0f,  0.0f, false },
+    { 1.0f,  4.0f,  1.0f, 0.0f,  0.45f, 1.2f, false },
+    { 1.35f, 7.5f,  0.7f, 0.35f, 0.25f, 0.9f, false },
+    { 2.4f,  12.0f, 0.0f, 1.5f,  0.20f, 0.8f, true  },
+    { 0.0f,  0.0f,  0.0f, 0.0f,  0.0f,  0.0f, false },
+};
+
+float ResolveMediumScalar(float value, float kindDefault)
+{
+    if (!std::isfinite(value) || value == 0.0f)
+    {
+        return kindDefault;
+    }
+    return value < 0.0f ? 0.0f : value;
+}
+
+float ResolveMediumGravityMultiplier(const QrMediumVolume &v)
+{
+    if ((v.flags & QR_MEDIUM_VOLUME_OVERRIDE_GRAVITY_BIT) != 0u)
+    {
+        return std::isfinite(v.gravityMultiplier) ? v.gravityMultiplier : 1.0f;
+    }
+    if (!std::isfinite(v.gravityMultiplier) || v.gravityMultiplier == 0.0f)
+    {
+        return 1.0f;
+    }
+    return v.gravityMultiplier;
 }
 
 void InvertAffine3x4(const QrTransform &m, float outInv[3][4], float outRot[3][3], float outCenter[3])
@@ -265,35 +352,24 @@ void ConfigureModeBlendAndDepth(uint32_t bucket, nvrhi::GraphicsPipelineDesc &de
             .setDestBlendAlpha(nvrhi::BlendFactor::One);
         desc.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(false);
     }
-    else if (bucket == 1u)
+    else
     {
+        const bool writeDepth = (bucket >= 4u);
         rt0.setBlendEnable(true)
             .setSrcBlend(nvrhi::BlendFactor::SrcAlpha)
             .setDestBlend(nvrhi::BlendFactor::OneMinusSrcAlpha)
             .setSrcBlendAlpha(nvrhi::BlendFactor::One)
             .setDestBlendAlpha(nvrhi::BlendFactor::OneMinusSrcAlpha);
-        desc.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(false);
-    }
-    else
-    {
-        rt0.setBlendEnable(false);
-        desc.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(true);
+        desc.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(writeDepth);
     }
 
     nvrhi::BlendState::RenderTarget rt1;
     rt1.setColorWriteMask(nvrhi::ColorMask::All);
-    if (bucket <= 2u)
-    {
-        rt1.setBlendEnable(true)
-            .setSrcBlend(nvrhi::BlendFactor::Zero)
-            .setDestBlend(nvrhi::BlendFactor::One)
-            .setSrcBlendAlpha(nvrhi::BlendFactor::Zero)
-            .setDestBlendAlpha(nvrhi::BlendFactor::One);
-    }
-    else
-    {
-        rt1.setBlendEnable(false);
-    }
+    rt1.setBlendEnable(true)
+        .setSrcBlend(nvrhi::BlendFactor::Zero)
+        .setDestBlend(nvrhi::BlendFactor::One)
+        .setSrcBlendAlpha(nvrhi::BlendFactor::Zero)
+        .setDestBlendAlpha(nvrhi::BlendFactor::One);
 
     desc.renderState.depthStencilState.setDepthFunc(nvrhi::ComparisonFunc::LessOrEqual).setStencilEnable(false);
     desc.renderState.blendState.setRenderTarget(0, rt0);
@@ -460,6 +536,8 @@ bool RhiGpuParticlePass::Create(const CreateInfo &info)
 
     const uint32_t req = info.maxParticles != 0u ? info.maxParticles : DEFAULT_MAX_PARTICLES;
     maxParticles = std::clamp(req, 1024u, MAX_PARTICLES_LIMIT);
+    shatterPoolCapacity = std::min(MAX_SHATTER_POOL, maxParticles / 8u);
+    primaryPoolCapacity = maxParticles - shatterPoolCapacity;
 
     if (device == nullptr || frameContext == nullptr || textureTable == nullptr ||
         !textureTable->IsCreated() || shaderFolderPath.empty())
@@ -490,11 +568,13 @@ bool RhiGpuParticlePass::LoadShaders()
                                   nvrhi::ShaderType::Compute, "RhiGpuParticle spawn");
     simShader = rhi::loadShader(device, shaderFolderPath + SIM_SHADER_NAME,
                                 nvrhi::ShaderType::Compute, "RhiGpuParticle sim");
+    shatterShader = rhi::loadShader(device, shaderFolderPath + SHATTER_SHADER_NAME,
+                                    nvrhi::ShaderType::Compute, "RhiGpuParticle shatter");
     drawVertShader = rhi::loadShader(device, shaderFolderPath + DRAW_VERT_SHADER_NAME,
                                      nvrhi::ShaderType::Vertex, "RhiGpuParticle vert");
     drawFragShader = rhi::loadShader(device, shaderFolderPath + DRAW_FRAG_SHADER_NAME,
                                      nvrhi::ShaderType::Pixel, "RhiGpuParticle frag");
-    if (spawnShader == nullptr || simShader == nullptr ||
+    if (spawnShader == nullptr || simShader == nullptr || shatterShader == nullptr ||
         drawVertShader == nullptr || drawFragShader == nullptr)
     {
         LogMsg(print, "Warning: RHI: failed to load GPU particle shaders");
@@ -529,11 +609,11 @@ bool RhiGpuParticlePass::CreateFluidLayout()
         nvrhi::BindingLayoutDesc d;
         d.visibility = nvrhi::ShaderType::Pixel;
         d.setBindingOffsets(zeroOffsets);
-        for (uint32_t b = 0u; b < 10u; b++)
+        for (uint32_t b = 0u; b < 11u; b++)
         {
             d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
         }
-        d.addItem(nvrhi::BindingLayoutItem::Sampler(10u));
+        d.addItem(nvrhi::BindingLayoutItem::Sampler(11u));
         fluidResolveLayout = device->createBindingLayout(d);
     }
     {
@@ -644,7 +724,22 @@ bool RhiGpuParticlePass::CreateLayouts()
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(3));
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(4));
         d.addItem(nvrhi::BindingLayoutItem::Sampler(5));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(6));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(7));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(8));
         simLayout = device->createBindingLayout(d);
+    }
+    {
+        nvrhi::BindingLayoutDesc d;
+        d.visibility = nvrhi::ShaderType::Compute;
+        d.setBindingOffsets(zeroOffsets);
+        d.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(0));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(2));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(3));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(4));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(5));
+        shatterLayout = device->createBindingLayout(d);
     }
     {
         nvrhi::BindingLayoutDesc d;
@@ -670,8 +765,9 @@ bool RhiGpuParticlePass::CreateLayouts()
         simVertexDataLayout = device->createBindingLayout(d);
     }
 
-    if (spawnLayout == nullptr || simLayout == nullptr || simUniformLayout == nullptr ||
-        simTlasLayout == nullptr || simVertexDataLayout == nullptr || !CreateDrawLayouts())
+    if (spawnLayout == nullptr || simLayout == nullptr || shatterLayout == nullptr ||
+        simUniformLayout == nullptr || simTlasLayout == nullptr || simVertexDataLayout == nullptr ||
+        !CreateDrawLayouts())
     {
         return false;
     }
@@ -680,6 +776,10 @@ bool RhiGpuParticlePass::CreateLayouts()
         nvrhi::ComputePipelineDesc p;
         p.CS = spawnShader;
         p.addBindingLayout(spawnLayout);
+        p.addBindingLayout(simUniformLayout);
+        p.addBindingLayout(simTlasLayout);
+        p.addBindingLayout(simVertexDataLayout);
+        p.addBindingLayout(textureTable->GetLayout());
         spawnPipeline = rhi::createComputePipeline(device, p, "RhiGpuParticle spawn pipeline");
     }
     {
@@ -691,7 +791,13 @@ bool RhiGpuParticlePass::CreateLayouts()
         p.addBindingLayout(simVertexDataLayout);
         simPipeline = rhi::createComputePipeline(device, p, "RhiGpuParticle sim pipeline");
     }
-    return spawnPipeline != nullptr && simPipeline != nullptr;
+    {
+        nvrhi::ComputePipelineDesc p;
+        p.CS = shatterShader;
+        p.addBindingLayout(shatterLayout);
+        shatterPipeline = rhi::createComputePipeline(device, p, "RhiGpuParticle shatter pipeline");
+    }
+    return spawnPipeline != nullptr && simPipeline != nullptr && shatterPipeline != nullptr;
 }
 
 bool RhiGpuParticlePass::CreateSharedBuffers()
@@ -699,6 +805,9 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
     particlePoolBuffer = CreateStructuredBuffer(
         device, uint64_t(maxParticles) * sizeof(ShGpuParticle), sizeof(ShGpuParticle),
         true, false, nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle pool");
+    shatterCountersBuffer = CreateStructuredBuffer(
+        device, sizeof(uint32_t) * 2u, sizeof(uint32_t),
+        true, false, nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle shatterCounters");
 
     nvrhi::TextureDesc atlasDesc;
     atlasDesc.width = VECTOR_FIELD_BRICK_RES;
@@ -758,9 +867,10 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
     pendingPoolReset = true;
     slotInUse.fill(false);
 
-    return particlePoolBuffer != nullptr && vectorFieldAtlas != nullptr &&
-           vectorFieldSampler != nullptr && dummyZeroTexture != nullptr &&
-           dummyZeroUintTexture != nullptr && dummyZeroCubeTexture != nullptr &&
+    return particlePoolBuffer != nullptr && shatterCountersBuffer != nullptr &&
+           vectorFieldAtlas != nullptr && vectorFieldSampler != nullptr &&
+           dummyZeroTexture != nullptr && dummyZeroUintTexture != nullptr &&
+           dummyZeroCubeTexture != nullptr &&
            dummySampler != nullptr && dummyTonemappingBuffer != nullptr;
 }
 
@@ -800,17 +910,11 @@ void RhiGpuParticlePass::RequestReset()
     ringWriteCursor = 0u;
     remainingMaxLifetime = 0.0f;
     remainingLiquidLifetime = 0.0f;
+    remainingShatterLifetime = 0.0f;
 }
 
-bool RhiGpuParticlePass::EnsureFrameBuffers(FrameResources &slot, uint32_t frameIndex)
+bool RhiGpuParticlePass::AllocateSlotBuffers(FrameResources &slot, uint32_t frameIndex)
 {
-    if (slot.spawnParamsBuffer != nullptr && slot.spawnCmdBuffer != nullptr &&
-        slot.simParamsBuffer != nullptr && slot.indirectArgsBuffer != nullptr &&
-        slot.renderIndicesBuffer != nullptr)
-    {
-        return true;
-    }
-
     const std::string tag = " frame " + std::to_string(frameIndex);
     slot.spawnParamsBuffer = CreateConstantBuffer(device, 16u, "RhiGpuParticle spawnParams" + tag);
     slot.spawnCmdBuffer = CreateStructuredBuffer(
@@ -824,14 +928,23 @@ bool RhiGpuParticlePass::EnsureFrameBuffers(FrameResources &slot, uint32_t frame
     slot.renderIndicesBuffer = CreateStructuredBuffer(
         device, uint64_t(maxParticles) * DRAW_BUCKET_COUNT * sizeof(uint32_t), sizeof(uint32_t), true, false,
         nvrhi::ResourceStates::ShaderResource, "RhiGpuParticle renderIndices" + tag);
+    slot.mediumVolumesBuffer = CreateStructuredBuffer(
+        device, uint64_t(MAX_MEDIUM_VOLUMES) * sizeof(ShMediumVolume), sizeof(ShMediumVolume), false, false,
+        nvrhi::ResourceStates::ShaderResource, "RhiGpuParticle mediumVolumes" + tag);
+    slot.shatterParamsBuffer = CreateConstantBuffer(device, sizeof(ShatterParams), "RhiGpuParticle shatterParams" + tag);
+    slot.shatterEventsBuffer = CreateStructuredBuffer(
+        device, uint64_t(MAX_SHATTER_EVENTS) * sizeof(ShParticleShatterEvent),
+        sizeof(ShParticleShatterEvent), true, false, nvrhi::ResourceStates::UnorderedAccess,
+        "RhiGpuParticle shatterEvents" + tag);
 
-    if (slot.spawnParamsBuffer == nullptr || slot.spawnCmdBuffer == nullptr ||
-        slot.simParamsBuffer == nullptr || slot.indirectArgsBuffer == nullptr ||
-        slot.renderIndicesBuffer == nullptr)
-    {
-        return false;
-    }
+    return slot.spawnParamsBuffer != nullptr && slot.spawnCmdBuffer != nullptr &&
+           slot.simParamsBuffer != nullptr && slot.indirectArgsBuffer != nullptr &&
+           slot.renderIndicesBuffer != nullptr && slot.mediumVolumesBuffer != nullptr &&
+           slot.shatterParamsBuffer != nullptr && slot.shatterEventsBuffer != nullptr;
+}
 
+bool RhiGpuParticlePass::CreateSlotBindingSets(FrameResources &slot)
+{
     {
         nvrhi::BindingSetDesc d;
         d.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, slot.spawnParamsBuffer));
@@ -847,7 +960,20 @@ bool RhiGpuParticlePass::EnsureFrameBuffers(FrameResources &slot, uint32_t frame
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, slot.renderIndicesBuffer));
         d.addItem(nvrhi::BindingSetItem::Texture_SRV(4, vectorFieldAtlas));
         d.addItem(nvrhi::BindingSetItem::Sampler(5, vectorFieldSampler));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, slot.mediumVolumesBuffer));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(7, slot.shatterEventsBuffer));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(8, shatterCountersBuffer));
         slot.simSet = device->createBindingSet(d, simLayout);
+    }
+    {
+        nvrhi::BindingSetDesc d;
+        d.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, slot.shatterParamsBuffer));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, slot.shatterEventsBuffer));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, shatterCountersBuffer));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, particlePoolBuffer));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(4, slot.indirectArgsBuffer));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, slot.renderIndicesBuffer));
+        slot.shatterSet = device->createBindingSet(d, shatterLayout);
     }
     {
         nvrhi::BindingSetDesc d;
@@ -857,7 +983,19 @@ bool RhiGpuParticlePass::EnsureFrameBuffers(FrameResources &slot, uint32_t frame
         slot.drawSet = device->createBindingSet(d, drawSetLayout);
     }
 
-    return slot.spawnSet != nullptr && slot.simSet != nullptr && slot.drawSet != nullptr;
+    return slot.spawnSet != nullptr && slot.simSet != nullptr &&
+           slot.shatterSet != nullptr && slot.drawSet != nullptr;
+}
+
+bool RhiGpuParticlePass::EnsureFrameBuffers(FrameResources &slot, uint32_t frameIndex)
+{
+    if (slot.spawnSet != nullptr && slot.simSet != nullptr &&
+        slot.shatterSet != nullptr && slot.drawSet != nullptr)
+    {
+        return true;
+    }
+
+    return AllocateSlotBuffers(slot, frameIndex) && CreateSlotBindingSets(slot);
 }
 
 bool RhiGpuParticlePass::EnsureSimBindingSets(FrameResources &slot, const SimInputs &inputs)
@@ -1051,16 +1189,16 @@ void RhiGpuParticlePass::BuildSpawnCommands(const SpawnSubmission *pSpawns, uint
     for (uint32_t i = 0u; i < cappedCmds; i++)
     {
         const QrParticleBurstInfo &b = pSpawns[i].burst;
-        if (b.count == 0u || outTotalSpawn >= maxParticles)
+        if (b.count == 0u || outTotalSpawn >= primaryPoolCapacity)
         {
             continue;
         }
 
-        const uint32_t count = std::min(b.count, maxParticles - outTotalSpawn);
+        const uint32_t count = std::min(b.count, primaryPoolCapacity - outTotalSpawn);
         ShParticleBurstCmd cmd = {};
         cmd.spawnRange[0] = outTotalSpawn;
         cmd.spawnRange[1] = outTotalSpawn + count;
-        cmd.spawnRange[2] = (uint32_t(b.renderMode) & 0xFFu) | ((b.flags & 0xFFFFFFu) << 8u);
+        cmd.spawnRange[2] = (uint32_t(b.renderMode) & 0xFFu) | ((b.flags & 0x7FFFFu) << 8u);
         cmd.spawnRange[3] = pSpawns[i].textureIndex;
         cmd.originAndJitter[0] = b.origin.data[0];
         cmd.originAndJitter[1] = b.origin.data[1];
@@ -1088,11 +1226,26 @@ void RhiGpuParticlePass::BuildSpawnCommands(const SpawnSubmission *pSpawns, uint
         cmd.emissionSpinClusterSeed[1] = b.spinSpeed;
         cmd.emissionSpinClusterSeed[2] = std::bit_cast<float>(b.cluster);
         cmd.emissionSpinClusterSeed[3] = std::bit_cast<float>(frameSeedCounter++);
+        PackMediumResponse(b.mediumResponse, cmd.mediumResponse);
+        cmd.spawnBoxAndPad[0] = std::max(b.spawnBoxHalfExtents.data[0], 0.0f);
+        cmd.spawnBoxAndPad[1] = std::max(b.spawnBoxHalfExtents.data[1], 0.0f);
+        cmd.spawnBoxAndPad[2] = std::max(b.spawnBoxHalfExtents.data[2], 0.0f);
+        cmd.spawnBoxAndPad[3] = 0.0f;
         outTotalSpawn += count;
         remainingMaxLifetime = std::max(remainingMaxLifetime, cmd.lifeAndScale[1] + 0.1f);
         if (b.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID)
         {
             remainingLiquidLifetime = std::max(remainingLiquidLifetime, cmd.lifeAndScale[1] + 0.1f);
+        }
+        if ((b.flags & QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT) != 0u)
+        {
+            const float shatterEnd = cmd.lifeAndScale[1] + 0.35f;
+            remainingMaxLifetime = std::max(remainingMaxLifetime, shatterEnd);
+            remainingShatterLifetime = std::max(remainingShatterLifetime, shatterEnd);
+            if (b.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID)
+            {
+                remainingLiquidLifetime = std::max(remainingLiquidLifetime, shatterEnd);
+            }
         }
         outCmds.push_back(cmd);
     }
@@ -1109,15 +1262,24 @@ void RhiGpuParticlePass::BuildSimParams(const SimInputs &inputs, uint32_t active
     const uint32_t volumeCount = inputs.pVolumes != nullptr
         ? std::min(inputs.volumeCount, MAX_VECTOR_FIELD_SLOTS)
         : 0u;
+    const uint32_t mediumCount = inputs.pMediumVolumes != nullptr
+        ? std::min(inputs.mediumVolumeCount, MAX_MEDIUM_VOLUMES)
+        : 0u;
     outParams.counts[0] = maxParticles;
     outParams.counts[1] = activeLimit;
-    outParams.counts[2] = volumeCount;
+    outParams.counts[2] = (volumeCount & 0xFFFFu) | ((mediumCount & 0xFFFFu) << 16u);
     outParams.counts[3] = inputs.enableCollision ? 1u : 0u;
 
     outParams.timeAndGravity[0] = inputs.time;
     outParams.timeAndGravity[1] = 9.81f;
     outParams.timeAndGravity[2] = 0.22f;
     outParams.timeAndGravity[3] = 0.0f;
+
+    const bool shatterActive = remainingShatterLifetime > 0.0f && shatterPoolCapacity > 0u;
+    outParams.shatterInfo[0] = primaryPoolCapacity;
+    outParams.shatterInfo[1] = shatterPoolCapacity;
+    outParams.shatterInfo[2] = shatterActive ? MAX_SHATTER_EVENTS : 0u;
+    outParams.shatterInfo[3] = activeLimit + (shatterActive ? shatterPoolCapacity : 0u);
 
     for (uint32_t i = 0u; i < volumeCount; i++)
     {
@@ -1160,6 +1322,53 @@ void RhiGpuParticlePass::BuildSimParams(const SimInputs &inputs, uint32_t active
     }
 }
 
+void RhiGpuParticlePass::BuildMediumVolumes(const QrMediumVolume *pVolumes, uint32_t count,
+                                            std::vector<ShMediumVolume> &outGpu)
+{
+    outGpu.clear();
+    if (pVolumes == nullptr || count == 0u)
+    {
+        return;
+    }
+    const uint32_t capped = std::min(count, MAX_MEDIUM_VOLUMES);
+    outGpu.resize(capped);
+    for (uint32_t i = 0u; i < capped; i++)
+    {
+        const QrMediumVolume &v = pVolumes[i];
+        ShMediumVolume &dst = outGpu[i];
+
+        float inv[3][4] = {};
+        float rot[3][3] = {};
+        float center[3] = {};
+        InvertAffine3x4(v.worldFromLocal, inv, rot, center);
+        std::memcpy(dst.worldToLocalRow0, inv[0], sizeof(float) * 4);
+        std::memcpy(dst.worldToLocalRow1, inv[1], sizeof(float) * 4);
+        std::memcpy(dst.worldToLocalRow2, inv[2], sizeof(float) * 4);
+
+        const uint32_t kindIdx = uint32_t(v.kind) < 5u ? uint32_t(v.kind) : uint32_t(QR_PARTICLE_MEDIUM_CUSTOM);
+        const MediumKindDefaults &def = kMediumKindDefaults[kindIdx];
+
+        dst.flowAndTurb[0] = std::isfinite(v.flowVelocity.data[0]) ? v.flowVelocity.data[0] : 0.0f;
+        dst.flowAndTurb[1] = std::isfinite(v.flowVelocity.data[1]) ? v.flowVelocity.data[1] : 0.0f;
+        dst.flowAndTurb[2] = std::isfinite(v.flowVelocity.data[2]) ? v.flowVelocity.data[2] : 0.0f;
+        dst.flowAndTurb[3] = ResolveMediumScalar(v.turbulenceStrength, def.turbStr);
+
+        dst.physParams[0] = ResolveMediumScalar(v.density, def.density);
+        dst.physParams[1] = ResolveMediumScalar(v.viscosity, def.viscosity);
+        dst.physParams[2] = ResolveMediumGravityMultiplier(v);
+        dst.physParams[3] = ResolveMediumScalar(v.turbulenceFrequency, def.turbFreq);
+
+        dst.decayAndMeta[0] = ResolveMediumScalar(v.quenchStrength, def.quench);
+        dst.decayAndMeta[1] = ResolveMediumScalar(v.hazardStrength, def.hazard);
+        dst.decayAndMeta[2] = std::bit_cast<float>(v.priority);
+
+        const bool passThrough = ((v.flags & QR_MEDIUM_VOLUME_PASS_THROUGH_SURFACE_BIT) != 0u) ||
+                                 (def.passThrough && (v.flags & QR_MEDIUM_VOLUME_SOLID_SURFACE_BIT) == 0u);
+        const uint32_t packedKindAndFlags = (kindIdx & 0xFu) | (passThrough ? (1u << 8u) : 0u);
+        dst.decayAndMeta[3] = std::bit_cast<float>(packedKindAndFlags);
+    }
+}
+
 void RhiGpuParticlePass::UploadDirtyAtlas(nvrhi::ICommandList *pCommandList)
 {
     if (!atlasDirty || vectorFieldAtlas == nullptr || atlasCpu.empty())
@@ -1170,6 +1379,64 @@ void RhiGpuParticlePass::UploadDirtyAtlas(nvrhi::ICommandList *pCommandList)
     const size_t depthPitch = rowPitch * VECTOR_FIELD_BRICK_RES;
     pCommandList->writeTexture(vectorFieldAtlas, 0u, 0u, atlasCpu.data(), rowPitch, depthPitch);
     atlasDirty = false;
+}
+
+void RhiGpuParticlePass::DispatchSimulation(nvrhi::ICommandList *pCommandList, FrameResources &slot,
+                                              const SimInputs &inputs)
+{
+    if (activeSlotLimit == 0u)
+    {
+        return;
+    }
+    const uint32_t mediumCount = inputs.pMediumVolumes != nullptr
+        ? std::min(inputs.mediumVolumeCount, MAX_MEDIUM_VOLUMES)
+        : 0u;
+    if (mediumCount > 0u)
+    {
+        std::vector<ShMediumVolume> gpuMedia;
+        BuildMediumVolumes(inputs.pMediumVolumes, mediumCount, gpuMedia);
+        pCommandList->writeBuffer(slot.mediumVolumesBuffer, gpuMedia.data(),
+                                  gpuMedia.size() * sizeof(ShMediumVolume));
+    }
+
+    const bool shatterActive = remainingShatterLifetime > 0.0f && shatterPoolCapacity > 0u;
+    if (shatterActive)
+    {
+        const uint32_t zeroCount = 0u;
+        pCommandList->writeBuffer(shatterCountersBuffer, &zeroCount, sizeof(zeroCount), 0u);
+    }
+
+    SimParams simParams = {};
+    BuildSimParams(inputs, activeSlotLimit, simParams);
+    pCommandList->writeBuffer(slot.simParamsBuffer, &simParams, sizeof(simParams));
+
+    nvrhi::ComputeState cs;
+    cs.pipeline = simPipeline;
+    cs.addBindingSet(slot.simSet);
+    cs.addBindingSet(slot.simUniformSet);
+    cs.addBindingSet(slot.simTlasSet);
+    cs.addBindingSet(slot.simVertexDataSet);
+    pCommandList->setComputeState(cs);
+    pCommandList->dispatch((simParams.shatterInfo[3] + 63u) / 64u, 1u, 1u);
+
+    if (shatterActive && shatterPipeline != nullptr)
+    {
+        ShatterParams sp = {};
+        sp.worldUpAndPad[0] = inputs.worldUp[0];
+        sp.worldUpAndPad[1] = inputs.worldUp[1];
+        sp.worldUpAndPad[2] = inputs.worldUp[2];
+        sp.shatterRange[0] = primaryPoolCapacity;
+        sp.shatterRange[1] = shatterPoolCapacity;
+        sp.shatterRange[2] = MAX_SHATTER_EVENTS;
+        sp.shatterRange[3] = maxParticles;
+        pCommandList->writeBuffer(slot.shatterParamsBuffer, &sp, sizeof(sp));
+
+        nvrhi::ComputeState shCs;
+        shCs.pipeline = shatterPipeline;
+        shCs.addBindingSet(slot.shatterSet);
+        pCommandList->setComputeState(shCs);
+        pCommandList->dispatch((MAX_SHATTER_EVENTS * 2u + 63u) / 64u, 1u, 1u);
+    }
 }
 
 bool RhiGpuParticlePass::Simulate(nvrhi::ICommandList *pCommandList, const SimInputs &inputs)
@@ -1190,6 +1457,8 @@ bool RhiGpuParticlePass::Simulate(nvrhi::ICommandList *pCommandList, const SimIn
     if (pendingPoolReset)
     {
         pCommandList->clearBufferUInt(particlePoolBuffer, 0u);
+        const uint32_t kZeroCounters[2] = { 0u, 0u };
+        pCommandList->writeBuffer(shatterCountersBuffer, kZeroCounters, sizeof(kZeroCounters), 0u);
         const uint16_t kZeroHalf[4] = {};
         pCommandList->writeTexture(dummyZeroTexture, 0u, 0u, kZeroHalf, sizeof(kZeroHalf));
         const uint32_t kZeroUint = 0u;
@@ -1200,6 +1469,7 @@ bool RhiGpuParticlePass::Simulate(nvrhi::ICommandList *pCommandList, const SimIn
         activeSlotLimit = 0u;
         remainingMaxLifetime = 0.0f;
         remainingLiquidLifetime = 0.0f;
+        remainingShatterLifetime = 0.0f;
         pendingPoolReset = false;
     }
 
@@ -1222,7 +1492,7 @@ bool RhiGpuParticlePass::Simulate(nvrhi::ICommandList *pCommandList, const SimIn
             totalSpawn,
             static_cast<uint32_t>(cmds.size()),
             ringWriteCursor,
-            maxParticles,
+            primaryPoolCapacity,
         };
         pCommandList->writeBuffer(slot.spawnParamsBuffer, spawnHeader, sizeof(spawnHeader));
         pCommandList->writeBuffer(slot.spawnCmdBuffer, cmds.data(), cmds.size() * sizeof(ShParticleBurstCmd));
@@ -1230,37 +1500,29 @@ bool RhiGpuParticlePass::Simulate(nvrhi::ICommandList *pCommandList, const SimIn
         nvrhi::ComputeState cs;
         cs.pipeline = spawnPipeline;
         cs.addBindingSet(slot.spawnSet);
-        pCommandList->setComputeState(cs);
-        pCommandList->dispatch((totalSpawn + 63u) / 64u, 1u, 1u);
-
-        ringWriteCursor = (ringWriteCursor + totalSpawn) % maxParticles;
-        activeSlotLimit = std::min(maxParticles, activeSlotLimit + totalSpawn);
-    }
-
-    if (activeSlotLimit > 0u)
-    {
-        SimParams simParams = {};
-        BuildSimParams(inputs, activeSlotLimit, simParams);
-        pCommandList->writeBuffer(slot.simParamsBuffer, &simParams, sizeof(simParams));
-
-        nvrhi::ComputeState cs;
-        cs.pipeline = simPipeline;
-        cs.addBindingSet(slot.simSet);
         cs.addBindingSet(slot.simUniformSet);
         cs.addBindingSet(slot.simTlasSet);
         cs.addBindingSet(slot.simVertexDataSet);
+        cs.addBindingSet(textureTable->GetTable());
         pCommandList->setComputeState(cs);
-        pCommandList->dispatch((activeSlotLimit + 63u) / 64u, 1u, 1u);
+        pCommandList->dispatch((totalSpawn + 63u) / 64u, 1u, 1u);
+
+        ringWriteCursor = (ringWriteCursor + totalSpawn) % primaryPoolCapacity;
+        activeSlotLimit = std::min(primaryPoolCapacity, activeSlotLimit + totalSpawn);
     }
+
+    DispatchSimulation(pCommandList, slot, inputs);
 
     const float clampedDt = std::clamp(inputs.dt, 0.0f, 0.1f);
     remainingMaxLifetime = std::max(0.0f, remainingMaxLifetime - clampedDt);
     remainingLiquidLifetime = std::max(0.0f, remainingLiquidLifetime - clampedDt);
+    remainingShatterLifetime = std::max(0.0f, remainingShatterLifetime - clampedDt);
     if (remainingMaxLifetime <= 0.0f)
     {
         activeSlotLimit = 0u;
         ringWriteCursor = 0u;
         remainingLiquidLifetime = 0.0f;
+        remainingShatterLifetime = 0.0f;
     }
     return true;
 }
@@ -1296,13 +1558,15 @@ bool RhiGpuParticlePass::CreateFluidPipelines(nvrhi::Format color0Format, nvrhi:
         .setFrontCounterClockwise(true).setDepthClipEnable(true);
     fieldDesc.renderState.depthStencilState.setDepthTestEnable(true).setDepthWriteEnable(false)
         .setDepthFunc(nvrhi::ComparisonFunc::LessOrEqual).setStencilEnable(false);
-    fieldDesc.renderState.blendState.setRenderTarget(0, addTarget).setRenderTarget(1, addTarget);
+    fieldDesc.renderState.blendState.setRenderTarget(0, addTarget).setRenderTarget(1, addTarget)
+        .setRenderTarget(2, addTarget);
     fieldDesc.addBindingLayout(drawSetLayout);
     fieldDesc.addBindingLayout(drawUniformLayout);
 
     nvrhi::FramebufferInfo fieldFbInfo;
     fieldFbInfo.addColorFormat(nvrhi::Format::RGBA16_FLOAT);
     fieldFbInfo.addColorFormat(nvrhi::Format::RGBA16_FLOAT);
+    fieldFbInfo.addColorFormat(nvrhi::Format::RG16_FLOAT);
     fieldFbInfo.setDepthFormat(nvrhi::Format::D32);
     fieldFbInfo.setSampleCount(1);
     fluidFieldPipeline = rhi::createGraphicsPipeline(device, fieldDesc, fieldFbInfo, "RhiGpuFluidField");
@@ -1340,6 +1604,7 @@ bool RhiGpuParticlePass::CreateFluidPipelines(nvrhi::Format color0Format, nvrhi:
     resolveDesc.addBindingLayout(drawTlasLayout);
     resolveDesc.addBindingLayout(fluidVertexDataLayout);
     resolveDesc.addBindingLayout(textureTable->GetLayout());
+    resolveDesc.addBindingLayout(drawTonemappingLayout);
 
     nvrhi::FramebufferInfo resolveFbInfo;
     resolveFbInfo.addColorFormat(color0Format);
@@ -1412,7 +1677,7 @@ bool RhiGpuParticlePass::CreatePipelines(nvrhi::Format color0Format, nvrhi::Form
 bool RhiGpuParticlePass::EnsureFluidTextures(FrameResources &slot, const RenderInputs &inputs)
 {
     if (slot.fluidWidth == inputs.width && slot.fluidHeight == inputs.height &&
-        slot.fluidFieldTex != nullptr && slot.fluidGeomTex != nullptr)
+        slot.fluidFieldTex != nullptr && slot.fluidGeomTex != nullptr && slot.fluidAuxTex != nullptr)
     {
         return true;
     }
@@ -1421,6 +1686,7 @@ bool RhiGpuParticlePass::EnsureFluidTextures(FrameResources &slot, const RenderI
     RetireSlotHandle(frameContext, slot.fluidResolveSet);
     RetireSlotHandle(frameContext, slot.fluidFieldTex);
     RetireSlotHandle(frameContext, slot.fluidGeomTex);
+    RetireSlotHandle(frameContext, slot.fluidAuxTex);
 
     nvrhi::TextureDesc td;
     td.width = inputs.width;
@@ -1435,9 +1701,11 @@ bool RhiGpuParticlePass::EnsureFluidTextures(FrameResources &slot, const RenderI
     const std::string tag = " frame " + std::to_string(inputs.frameIndex);
     slot.fluidFieldTex = rhi::createTexture(device, td, "RhiGpuFluid field" + tag);
     slot.fluidGeomTex = rhi::createTexture(device, td, "RhiGpuFluid geom" + tag);
+    td.format = nvrhi::Format::RG16_FLOAT;
+    slot.fluidAuxTex = rhi::createTexture(device, td, "RhiGpuFluid aux" + tag);
     slot.fluidWidth = inputs.width;
     slot.fluidHeight = inputs.height;
-    return slot.fluidFieldTex != nullptr && slot.fluidGeomTex != nullptr;
+    return slot.fluidFieldTex != nullptr && slot.fluidGeomTex != nullptr && slot.fluidAuxTex != nullptr;
 }
 
 void RhiGpuParticlePass::EnsureFluidFramebuffer(FrameResources &slot, const RenderInputs &inputs)
@@ -1451,6 +1719,7 @@ void RhiGpuParticlePass::EnsureFluidFramebuffer(FrameResources &slot, const Rend
     nvrhi::FramebufferDesc fbDesc;
     fbDesc.addColorAttachment(slot.fluidFieldTex);
     fbDesc.addColorAttachment(slot.fluidGeomTex);
+    fbDesc.addColorAttachment(slot.fluidAuxTex);
     fbDesc.setDepthAttachment(inputs.pDepthTexture);
     slot.fluidFramebuffer = device->createFramebuffer(fbDesc);
     slot.fluidDepthRef = inputs.pDepthTexture;
@@ -1491,10 +1760,11 @@ void RhiGpuParticlePass::EnsureFluidResolveSet(FrameResources &slot, const Rende
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(4u, pongHfTex));
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(5u, depthWorldTex));
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, preFinalTex));
-    d.addItem(nvrhi::BindingSetItem::Texture_SRV(7u, giDiffTex));
-    d.addItem(nvrhi::BindingSetItem::Texture_SRV(8u, ssdoTex));
-    d.addItem(nvrhi::BindingSetItem::Texture_SRV(9u, skyCubeTex));
-    d.addItem(nvrhi::BindingSetItem::Sampler(10u, skyCubeSampler));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(7u, slot.fluidAuxTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(8u, giDiffTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(9u, ssdoTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(10u, skyCubeTex));
+    d.addItem(nvrhi::BindingSetItem::Sampler(11u, skyCubeSampler));
     slot.fluidResolveSet = device->createBindingSet(d, fluidResolveLayout);
     slot.fluidPingLfShRef = shTex;
     slot.fluidPingLfCocgRef = cocgTex;
@@ -1562,6 +1832,7 @@ void RhiGpuParticlePass::RenderFluidPass(nvrhi::ICommandList *pCommandList, Fram
 
     pCommandList->clearTextureFloat(slot.fluidFieldTex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
     pCommandList->clearTextureFloat(slot.fluidGeomTex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+    pCommandList->clearTextureFloat(slot.fluidAuxTex, nvrhi::AllSubresources, nvrhi::Color(0.0f));
 
     nvrhi::GraphicsState fieldState;
     fieldState.pipeline = fluidFieldPipeline;
@@ -1591,6 +1862,7 @@ void RhiGpuParticlePass::RenderFluidPass(nvrhi::ICommandList *pCommandList, Fram
     resolveState.addBindingSet(slot.drawTlasSet);
     resolveState.addBindingSet(slot.fluidVertexDataSet);
     resolveState.addBindingSet(textureTable->GetTable());
+    resolveState.addBindingSet(slot.drawTonemappingSet);
     pCommandList->setGraphicsState(resolveState);
     pCommandList->draw(nvrhi::DrawArguments().setVertexCount(3));
 }
@@ -1663,6 +1935,7 @@ void RhiGpuParticlePass::ReleaseScreenTargets()
         RetireSlotHandle(frameContext, slot.fluidResolveSet);
         RetireSlotHandle(frameContext, slot.fluidFieldTex);
         RetireSlotHandle(frameContext, slot.fluidGeomTex);
+        RetireSlotHandle(frameContext, slot.fluidAuxTex);
         RetireSlotHandle(frameContext, slot.drawFramebuffersSet);
         RetireSlotHandle(frameContext, slot.drawGiSet);
         slot.fluidWidth = 0u;
@@ -1690,6 +1963,7 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
 {
     slot.spawnSet = nullptr;
     slot.simSet = nullptr;
+    slot.shatterSet = nullptr;
     slot.simUniformSet = nullptr;
     slot.simTlasSet = nullptr;
     slot.simVertexDataSet = nullptr;
@@ -1704,11 +1978,15 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.fluidVertexDataSet = nullptr;
     slot.fluidFieldTex = nullptr;
     slot.fluidGeomTex = nullptr;
+    slot.fluidAuxTex = nullptr;
     slot.spawnParamsBuffer = nullptr;
     slot.spawnCmdBuffer = nullptr;
     slot.simParamsBuffer = nullptr;
     slot.indirectArgsBuffer = nullptr;
     slot.renderIndicesBuffer = nullptr;
+    slot.mediumVolumesBuffer = nullptr;
+    slot.shatterParamsBuffer = nullptr;
+    slot.shatterEventsBuffer = nullptr;
     slot.simUniformRef = nullptr;
     slot.simTlasRef = nullptr;
     std::fill(std::begin(slot.vertexDataRefs), std::end(slot.vertexDataRefs), nullptr);
@@ -1716,10 +1994,10 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.drawUniformRef = nullptr;
     slot.drawTlasRef = nullptr;
     slot.drawTonemappingRef = nullptr;
+    slot.depthWorldRef = nullptr;
     slot.pingLfShRef = nullptr;
     slot.pingLfCocgRef = nullptr;
     slot.pongHfRef = nullptr;
-    slot.depthWorldRef = nullptr;
     slot.drawGiDiffuseRef = nullptr;
     slot.drawSsdoRef = nullptr;
     slot.fluidDepthRef = nullptr;
@@ -1754,9 +2032,11 @@ void RhiGpuParticlePass::ReleaseTargets()
     fluidResolvePipeline = nullptr;
     spawnPipeline = nullptr;
     simPipeline = nullptr;
+    shatterPipeline = nullptr;
     pipelineColor0Format = nvrhi::Format::UNKNOWN;
     pipelineColor1Format = nvrhi::Format::UNKNOWN;
     particlePoolBuffer = nullptr;
+    shatterCountersBuffer = nullptr;
     vectorFieldAtlas = nullptr;
     vectorFieldSampler = nullptr;
     dummyZeroTexture = nullptr;
@@ -1766,6 +2046,7 @@ void RhiGpuParticlePass::ReleaseTargets()
     dummyTonemappingBuffer = nullptr;
     spawnShader = nullptr;
     simShader = nullptr;
+    shatterShader = nullptr;
     drawVertShader = nullptr;
     drawFragShader = nullptr;
     fluidFieldVertShader = nullptr;
@@ -1774,6 +2055,7 @@ void RhiGpuParticlePass::ReleaseTargets()
     fluidResolveFragShader = nullptr;
     spawnLayout = nullptr;
     simLayout = nullptr;
+    shatterLayout = nullptr;
     simUniformLayout = nullptr;
     simTlasLayout = nullptr;
     simVertexDataLayout = nullptr;

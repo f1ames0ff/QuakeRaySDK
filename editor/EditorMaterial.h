@@ -45,6 +45,15 @@ enum class EditorWaterMode : uint8_t
     Waterfall = 2,
 };
 
+enum class EditorParticleMediumType : uint8_t
+{
+    None = 0,
+    Water = 1,
+    Slime = 2,
+    Lava = 3,
+    Custom = 4,
+};
+
 // One colour-emissive block, the game's rt_emissive_t: a colour and the tone controls that work
 // for it alone. A block whose own keys are absent inherits the material-level ones, so what the
 // editor holds is always resolved.
@@ -242,8 +251,9 @@ struct EditorMaterialParams
     // not cast self-shadows from it.
     bool forceRasterize = false;
 
-    // Luma. defaultEmission is clamped to [0, 1] by the renderer. The game's material default is
-    // 1 (rt_material.c's rt_mat_reset), which is what a light material's colour is scaled by.
+    // Luma. `defaultEmission` scales emissive RME textures into HDR (up to 1000.0f) when `is_light`
+    // (`luma`) or HDR `emissive_factor > 1` is active; 0.0f leaves legacy <= 1.0 RME textures at 1:1.
+    // The material default is 1 (rt_material.c's rt_mat_reset), scaling a light material's glow.
     float emissiveFactor = 1.0f;
     bool luma = false;
     bool emissiveEnabled = false;
@@ -333,6 +343,19 @@ struct EditorMaterialParams
     float waterFoamScale = 1.0f;
     float waterFoamColor[3] = { 0.92f, 0.96f, 1.0f };
     bool waterKeepOverlays = false;
+
+    // Particle physics medium bound to pools/surfaces using this material.
+    EditorParticleMediumType particleMedium = EditorParticleMediumType::None;
+    float particleMediumDensity = 0.0f;             // 0 = kind default
+    float particleMediumViscosity = 0.0f;           // 0 = kind default, <0 = off
+    float particleMediumGravityScale = 0.0f;        // 0 = kind default (1.0)
+    float particleMediumFlow[3] = { 0.0f, 0.0f, 0.0f }; // m/s in scene axes
+    float particleMediumTurbulenceStrength = 0.0f;  // m/s^2 (0 = kind default, <0 = off)
+    float particleMediumTurbulenceFrequency = 0.0f; // 1/m (0 = kind default)
+    float particleMediumQuench = 0.0f;              // 0 = kind default, <0 = off
+    float particleMediumHazard = 0.0f;              // 0 = kind default, <0 = off
+    float particleMediumDepth = 0.0f;               // m below surface (0 = auto BSP/floor raycast)
+    int32_t particleMediumPassThrough = -1;         // -1 = auto, 0 = solid, 1 = pass-through
 
     bool operator==(const EditorMaterialParams &) const = default;
 };

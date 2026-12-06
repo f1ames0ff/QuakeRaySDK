@@ -402,6 +402,10 @@ typedef enum QrGeometryUploadFlagBits
        shore/edge foam from QrGeometryUploadInfo::waterParams on water pass-through
        geometries. */
     QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT = 16384,
+
+    /* Allow dynamic world-brush surfaces (e.g. doors, platforms, dynamic bmodels)
+       to receive projected decals when framebufSurfacePosition marks them dynamic. */
+    QR_GEOMETRY_UPLOAD_RECEIVE_DECALS_BIT = 32768,
 } QrGeometryUploadFlagBits;
 typedef QrFlags QrGeometryUploadFlags;
 
@@ -792,6 +796,7 @@ typedef enum QrGpuParticleRenderMode QR_ENUM_UINT32
     QR_GPU_PARTICLE_RENDER_RETRO_SQUARE = 2,
     QR_GPU_PARTICLE_RENDER_DEBRIS_3D = 3,
     QR_GPU_PARTICLE_RENDER_LIQUID = 4,
+    QR_GPU_PARTICLE_RENDER_NAIL_3D = 5,
 } QrGpuParticleRenderMode;
 
 typedef enum QrGpuParticleFlagBits
@@ -801,8 +806,30 @@ typedef enum QrGpuParticleFlagBits
     QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT = 1u << 2,
     QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT = 1u << 3,
     QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT = 1u << 4,
+    /* Bits 5..7 are reserved for internal GPU simulation resting state. */
+    QR_GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR_BIT = 1u << 8,
+    QR_GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE_BIT = 1u << 9,
+    QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT = 1u << 10,
+    QR_GPU_PARTICLE_FLAG_EXTINGUISH_IN_LIQUID_BIT = 1u << 11,
+    QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT = 1u << 12,
+    QR_GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE_BIT = 1u << 13,
+    QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT = 1u << 14,
+    QR_GPU_PARTICLE_FLAG_KILL_ON_COLLISION_BIT = 1u << 15,
+    QR_GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY_BIT = 1u << 16,
+    QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT = 1u << 17,
+    QR_GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE_BIT = 1u << 18,
 } QrGpuParticleFlagBits;
 typedef QrFlags QrGpuParticleFlags;
+
+typedef struct QrParticleMediumResponse
+{
+    float                       buoyancy;               /* upward buoyancy factor * medium.density * g */
+    float                       dragScale;              /* multiplies medium.viscosity (0 -> default 1.0) */
+    float                       quenchRate;             /* extra age/s & emission cooling per medium.quenchStrength */
+    float                       hazardDecayRate;        /* extra age/s per medium.hazardStrength */
+    float                       entrySpeedRetention;    /* (0..1] speed multiplier on air->liquid impact (0 -> default 0.35, <0 -> 1.0) */
+    float                       turbulenceScale;        /* multiplier for underwater curl-noise drift (0 = none) */
+} QrParticleMediumResponse;
 
 /* All spatial values use meters and seconds in host-world coordinates. */
 typedef struct QrParticleBurstInfo
@@ -832,6 +859,8 @@ typedef struct QrParticleBurstInfo
     uint32_t                    cluster;                /* shifted PVS cluster or 0 */
     QrGpuParticleRenderMode     renderMode;
     QrGpuParticleFlags          flags;
+    QrParticleMediumResponse    mediumResponse;
+    QrFloat3D                   spawnBoxHalfExtents;    /* meters, axis-aligned half-extents (0 = point/sphere spawn) */
 } QrParticleBurstInfo;
 
 typedef enum QrParticleLightStyleMode QR_ENUM_UINT32
@@ -917,10 +946,57 @@ QRAPI QrResult QRCONV qrSetVectorFieldVolumes(
     uint32_t                                count,
     const QrVectorFieldVolume               *pVolumes);
 
+#define QR_MAX_MEDIUM_VOLUMES 256
+
+typedef enum QrParticleMediumKind QR_ENUM_UINT32
+{
+    QR_PARTICLE_MEDIUM_AIR = 0,
+    QR_PARTICLE_MEDIUM_WATER = 1,
+    QR_PARTICLE_MEDIUM_SLIME = 2,
+    QR_PARTICLE_MEDIUM_LAVA = 3,
+    QR_PARTICLE_MEDIUM_CUSTOM = 4,
+} QrParticleMediumKind;
+
+typedef enum QrMediumVolumeFlagBits
+{
+    QR_MEDIUM_VOLUME_OVERRIDE_GRAVITY_BIT = 1u << 0,
+    QR_MEDIUM_VOLUME_PASS_THROUGH_SURFACE_BIT = 1u << 1,
+    QR_MEDIUM_VOLUME_SOLID_SURFACE_BIT = 1u << 2,
+} QrMediumVolumeFlagBits;
+typedef QrFlags QrMediumVolumeFlags;
+
+typedef struct QrMediumVolume
+{
+    /* Maps local [-1, +1]^3 box coordinates into host-world meters (same as QrVectorFieldVolume). */
+    QrTransform                 worldFromLocal;
+    QrParticleMediumKind        kind;
+    int32_t                     priority;               /* higher wins on overlap */
+    float                       density;                /* relative to water=1.0; 0 uses kind default, <0 forces 0 */
+    float                       viscosity;              /* baseline drag (1/s); 0 uses kind default, <0 forces 0 */
+    float                       gravityMultiplier;      /* 1.0 normal; 0 -> 1.0 unless OVERRIDE_GRAVITY_BIT */
+    float                       quenchStrength;         /* cools/quenches thermal particles; 0 uses kind default, <0 forces 0 */
+    float                       hazardStrength;         /* dissolves/vaporizes fragile particles; 0 uses kind default, <0 forces 0 */
+    QrFloat3D                   flowVelocity;           /* ambient current in host-world m/s */
+    float                       turbulenceStrength;     /* underwater eddy accel (m/s^2); 0 uses kind default, <0 forces 0 */
+    float                       turbulenceFrequency;    /* spatial frequency (1/m); 0 uses kind default, <0 forces 0 */
+    QrMediumVolumeFlags         flags;
+} QrMediumVolume;
+
+QRAPI QrResult QRCONV qrSetMediumVolumes(
+    QrInstance                              qrInstance,
+    uint32_t                                count,
+    const QrMediumVolume                    *pVolumes);
+
 typedef struct QrDecalUploadInfo
 {
     QrTransform     transform;
     QrMaterial      material;
+    /* 0.0f means default full opacity (1.0f) for zero-initialized structs;
+       positive values scale decal alpha in (0, 1]. */
+    float           opacity;
+    /* Optional molten/incandescent emission heat in [0, 1]; 0.0f disables
+       emission writes. */
+    float           emissiveHeat;
 } QrDecalUploadInfo;
 
 QRAPI QrResult QRCONV qrUploadDecal(
@@ -2515,6 +2591,38 @@ QRAPI const char* QRCONV qrGetGpuPassName(
     uint32_t                            passIndex);
 
 QRAPI const char* QRCONV qrGetResultDescription(QrResult result);
+
+typedef enum QrHdrDisplayMode QR_ENUM_UINT32
+{
+    QR_HDR_DISPLAY_MODE_OFF      = 0,
+    QR_HDR_DISPLAY_MODE_HDR10_PQ = 1,
+    QR_HDR_DISPLAY_MODE_SCRGB    = 2,
+    QR_HDR_DISPLAY_MODE_AUTO     = 3,
+} QrHdrDisplayMode;
+
+typedef struct QrHdrDisplayInfo
+{
+    QrHdrDisplayMode mode;
+    float            peakBrightnessNits;
+    float            paperWhiteNits;
+} QrHdrDisplayInfo;
+
+typedef struct QrHdrDisplayStatus
+{
+    QrBool32         hdrSupported;
+    QrBool32         hdrActive;
+    QrHdrDisplayMode activeMode;
+    float            peakBrightnessNits;
+    float            paperWhiteNits;
+} QrHdrDisplayStatus;
+
+QRAPI QrResult QRCONV qrSetHdrDisplay(
+    QrInstance                          qrInstance,
+    const QrHdrDisplayInfo             *pInfo);
+
+QRAPI QrResult QRCONV qrGetHdrDisplayStatus(
+    QrInstance                          qrInstance,
+    QrHdrDisplayStatus                 *pStatus);
 
 #ifdef __cplusplus
 }

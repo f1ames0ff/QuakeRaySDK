@@ -741,6 +741,139 @@ bool DrawMaterialSurfaceSection(EditorMaterialParams &params, const EditorMateri
     return edited;
 }
 
+size_t CountMaterialMediumVolumes(const std::vector<EditorResolvedMediumVolume> &volumes,
+                                  const std::string &matName)
+{
+    size_t count = 0u;
+    for (const EditorResolvedMediumVolume &vol : volumes)
+    {
+        if (EqualsIgnoreCase(vol.materialName, matName.c_str()))
+        {
+            count++;
+        }
+    }
+    return count;
+}
+
+const char *MediumFloatFmt(float value, bool hasNegOff, const char *zeroLabel)
+{
+    if (AlmostEq(value, 0.0f))
+    {
+        return zeroLabel;
+    }
+    if (hasNegOff && value < 0.0f)
+    {
+        return "off";
+    }
+    return "%.2f";
+}
+
+bool DrawMaterialParticleMediumSliders(EditorMaterialParams &params, const EditorMaterialParams &base)
+{
+    struct MediumRow
+    {
+        const char *label;
+        float *val;
+        float baseVal;
+        float lo;
+        float hi;
+        bool hasNegOff;
+        const char *zeroLabel;
+        const char *tip;
+    };
+    const MediumRow rows[] = {
+        { "medium_density", &params.particleMediumDensity, base.particleMediumDensity, 0.0f, 4.0f,
+          false, "default", "Fluid relative density for buoyancy (0 = kind default)." },
+        { "medium_viscosity", &params.particleMediumViscosity, base.particleMediumViscosity, -0.1f,
+          12.0f, true, "default", "Fluid velocity damping / drag (-0.1 = off, 0 = kind default)." },
+        { "medium_gravity", &params.particleMediumGravityScale, base.particleMediumGravityScale,
+          0.0f, 3.0f, false, "default (1.0)",
+          "Ambient gravity multiplier inside this volume (0 = kind default)." },
+        { "medium_turbulence", &params.particleMediumTurbulenceStrength,
+          base.particleMediumTurbulenceStrength, -0.1f, 6.0f, true, "default",
+          "Curl noise turbulence acceleration in m/s^2 (-0.1 = off, 0 = default)." },
+        { "medium_turb_freq", &params.particleMediumTurbulenceFrequency,
+          base.particleMediumTurbulenceFrequency, 0.0f, 6.0f, false, "default",
+          "Turbulence spatial frequency in 1/m (0 = kind default)." },
+        { "medium_quench", &params.particleMediumQuench, base.particleMediumQuench, -0.1f, 20.0f,
+          true, "default", "Cooling strength applied to heat/fire particles (-0.1 = off, 0 = default)." },
+        { "medium_hazard", &params.particleMediumHazard, base.particleMediumHazard, -0.1f, 10.0f,
+          true, "default", "Corrosive/thermal hazard decay strength (-0.1 = off, 0 = default)." },
+        { "medium_depth", &params.particleMediumDepth, base.particleMediumDepth, 0.0f, 16.0f, false,
+          "auto", "Volume depth below the surface in meters (0 = auto BSP leaf or floor trace)." },
+    };
+
+    bool edited = false;
+    for (const MediumRow &r : rows)
+    {
+        bool reset = false;
+        const char *fmt = MediumFloatFmt(*r.val, r.hasNegOff, r.zeroLabel);
+        EditorGuiRowOpts opts{ !AlmostEq(*r.val, r.baseVal), true, r.tip, fmt, &reset };
+        edited |= EditorGuiSliderFloat(r.label, r.val, r.lo, r.hi, opts);
+        if (reset)
+        {
+            *r.val = r.baseVal;
+            edited = true;
+        }
+    }
+
+    bool flowReset = false;
+    edited |= EditorGuiVec3Input(
+        "medium_flow", params.particleMediumFlow, 0.1f,
+        { !Vec3Eq(params.particleMediumFlow, base.particleMediumFlow), true,
+          "Current / convection drift velocity in m/s.", "%.2f", &flowReset });
+    for (float &c : params.particleMediumFlow)
+    {
+        c = std::clamp(c, -10.0f, 10.0f);
+    }
+    edited |= ResetVec3IfClicked(params.particleMediumFlow, base.particleMediumFlow, &flowReset);
+
+    static constexpr const char *kEntryLabels[] = { "auto", "solid", "pass-through" };
+    int32_t entryIdx = std::clamp(params.particleMediumPassThrough + 1, 0, 2);
+    bool entryReset = false;
+    if (EditorGuiCombo("surface_entry", &entryIdx, kEntryLabels, 3,
+                       { params.particleMediumPassThrough != base.particleMediumPassThrough, true,
+                         "Whether particles pierce opaque surface polygons into the pool "
+                         "(auto enables pass-through for opaque lava/custom pools).",
+                         nullptr, &entryReset }))
+    {
+        params.particleMediumPassThrough = entryIdx - 1;
+        edited = true;
+    }
+    edited |= ResetIfClicked(params.particleMediumPassThrough, base.particleMediumPassThrough, &entryReset);
+    return edited;
+}
+
+bool DrawMaterialParticleMediumSection(EditorMaterialParams &params,
+                                     const EditorMaterialParams &base, size_t activeVolumeCount)
+{
+    EditorGuiSectionHeader(
+        "Particle Medium",
+        "Assign fluid physics (water, slime, lava) directly to existing level pools using this material.");
+    static constexpr const char *kMediaTypes[] = { "none", "water", "slime", "lava", "custom" };
+    int32_t medIdx = int32_t(params.particleMedium);
+    bool medReset = false;
+    bool edited = false;
+    if (EditorGuiCombo("particle_medium", &medIdx, kMediaTypes, 5,
+                       { params.particleMedium != base.particleMedium, true,
+                         "Physical liquid/medium behavior for particles inside this pool material.",
+                         nullptr, &medReset }))
+    {
+        params.particleMedium = static_cast<EditorParticleMediumType>(medIdx);
+        edited = true;
+    }
+    edited |= ResetIfClicked(params.particleMedium, base.particleMedium, &medReset);
+
+    if (params.particleMedium == EditorParticleMediumType::None)
+    {
+        return edited;
+    }
+
+    ImGui::TextDisabled("Active level volumes: %zu", activeVolumeCount);
+    edited |= DrawMaterialParticleMediumSliders(params, base);
+    return edited;
+}
+
 bool DrawMaterialLightShaftSliders(EditorMaterialParams &params, const EditorMaterialParams &base)
 {
     bool edited = false;
@@ -2143,7 +2276,7 @@ void DrawPostBloomControls(EditorRenderSettings &s, const EditorRenderSettings &
         return;
     }
     const FloatSettingRow rows[] = {
-        { "rt_bloom_intensity", &s.bloomIntensity, b.bloomIntensity, 0.0f, 0.4f, "%.3f",
+        { "rt_bloom_intensity", &s.bloomIntensity, b.bloomIntensity, 0.0f, 1.5f, "%.3f",
           "Screen-space HDR bloom intensity (0 disables bloom)." },
         { "rt_bloom_threshold", &s.bloomThreshold, b.bloomThreshold, 0.0f, 20.0f, "%.2f", nullptr },
         { "rt_bloom_knee", &s.bloomKnee, b.bloomKnee, 0.0f, 1.0f, "%.2f", nullptr },
@@ -2516,8 +2649,15 @@ void DrawGlobalCloudsControls(EditorRenderSettings &s, const EditorRenderSetting
 
 void DrawGlobalTonemapSection(EditorRenderSettings &s, const EditorRenderSettings &b)
 {
-    EditorGuiSectionHeader("Tonemap");
+    EditorGuiSectionHeader("Tonemap & Exposure");
+    static constexpr const char *kTonemapModes[] = {
+        "Linear (Off)", "Filmic Reinhard", "Reinhard RGB", "ACES Filmic", "AgX"
+    };
+    DrawComboSettingRow("rt_tonemap", &s.tonemapType, b.tonemapType, kTonemapModes, 5, nullptr);
+    DrawBoolSettingRow("rt_auto_exposure", &s.autoExposure, b.autoExposure,
+                       "Enable soft automatic eye adaptation.");
     const FloatSettingRow rows[] = {
+        { "rt_exposure_bias", &s.exposureBias, b.exposureBias, -4.0f, 4.0f, "%.2f", nullptr },
         { "rt_tonemap_white", &s.tonemapWhite, b.tonemapWhite, 1.0f, 40.0f, "%.1f", nullptr },
         { "rt_tonemap_chroma", &s.tonemapChroma, b.tonemapChroma, 0.0f, 1.0f, "%.2f", nullptr },
         { "rt_tonemap_desat", &s.tonemapDesat, b.tonemapDesat, 0.0f, 1.0f, "%.2f", nullptr },
@@ -2525,6 +2665,24 @@ void DrawGlobalTonemapSection(EditorRenderSettings &s, const EditorRenderSetting
         { "rt_tonemap_min_log", &s.tonemapMinLog, b.tonemapMinLog, -12.0f, 0.0f, "%.2f", nullptr },
     };
     DrawFloatSettingRows(rows, std::size(rows));
+
+    EditorGuiSectionHeader("HDR Display");
+    static constexpr const char *kHdrModes[] = {
+        "Off (SDR)", "HDR10 PQ", "scRGB FP16", "Auto"
+    };
+    DrawComboSettingRow("rt_hdr_mode", &s.hdrDisplayMode, b.hdrDisplayMode, kHdrModes, 4,
+                        "Native HDR monitor output format.");
+    const FloatSettingRow hdrRows[] = {
+        { "rt_hdr_peak_nits", &s.hdrPeakNits, b.hdrPeakNits, 200.0f, 4000.0f, "%.0f", nullptr },
+        { "rt_hdr_paper_white", &s.hdrPaperWhiteNits, b.hdrPaperWhiteNits, 80.0f, 500.0f, "%.0f", nullptr },
+    };
+    DrawFloatSettingRows(hdrRows, std::size(hdrRows));
+    const char *activeLabel = (s.hdrDisplayActiveMode == QR_HDR_DISPLAY_MODE_HDR10_PQ)
+        ? "HDR10 PQ"
+        : ((s.hdrDisplayActiveMode == QR_HDR_DISPLAY_MODE_SCRGB) ? "scRGB FP16" : "SDR");
+    ImGui::TextDisabled("Status: %s (surface HDR %s)",
+                        activeLabel,
+                        s.hdrDisplaySupported ? "supported" : "unsupported");
 }
 
 void DrawGlobalAtmosphereSection(EditorRenderSettings &s, const EditorRenderSettings &b)
@@ -2923,6 +3081,7 @@ void EditorApp::MarkMaterialEdited(int32_t materialIndex)
     if (materialIndex < 0 || size_t(materialIndex) >= m_materials.Count())
     {
         m_materialsChanged = true;
+        m_runtime.mediumVolumesDirty = true;
         return;
     }
 
@@ -2935,6 +3094,7 @@ void EditorApp::MarkMaterialEdited(int32_t materialIndex)
             EqualsIgnoreCase(m_materials.EffectiveNameFor(surf), name.c_str()))
         {
             m_materialsChanged = true;
+            m_runtime.mediumVolumesDirty = true;
             return;
         }
     }
@@ -5397,6 +5557,8 @@ void EditorApp::DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeade
     const EditorTexture *matTex = GetSceneTexturePtr(m_scene, TextureIndexByName(matName));
     const bool isDerivedWater = IsMaterialDerivedWater(m_scene, m_materials, matName);
     edited |= DrawMaterialSurfaceSection(params, base, isDerivedWater, matTex);
+    edited |= DrawMaterialParticleMediumSection(
+        params, base, CountMaterialMediumVolumes(m_runtime.resolvedMediumVolumes, matName));
     const bool wasLight = params.luma;
     edited |= DrawMaterialLightSection(matName, params, base, m_settings.dtalMinArea);
     edited |= MaybeBindSelectedStageOnLightEnable(wasLight, matTex, m_selectedShaderStage,

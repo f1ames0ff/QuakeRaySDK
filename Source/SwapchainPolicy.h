@@ -28,6 +28,8 @@
 
 #include <qray/qray.h>
 
+#include <qray/qray.h>
+
 namespace qray
 {
 inline std::optional<VkPresentModeKHR> TryMapPresentMode(QrPresentMode mode) noexcept
@@ -140,5 +142,109 @@ inline const char *SelectSwapchainMaintenanceExtension(
     }
 
     return nullptr;
+}
+
+struct SwapchainFormatSelection
+{
+    VkSurfaceFormatKHR surfaceFormat = {};
+    QrHdrDisplayMode activeMode = QR_HDR_DISPLAY_MODE_OFF;
+    bool hdrSupported = false;
+};
+
+inline std::optional<VkSurfaceFormatKHR> FindSurfaceFormatExact(
+    const VkSurfaceFormatKHR *formats, size_t count,
+    VkFormat vkFormat, VkColorSpaceKHR colorSpace)
+{
+    for (size_t i = count; i > 0; --i)
+    {
+        const VkSurfaceFormatKHR &cand = formats[i - 1];
+        if (cand.format == vkFormat && cand.colorSpace == colorSpace)
+        {
+            return cand;
+        }
+    }
+    return std::nullopt;
+}
+
+inline std::optional<VkSurfaceFormatKHR> FindSurfaceFormatAnySpace(
+    const VkSurfaceFormatKHR *formats, size_t count, VkFormat vkFormat)
+{
+    for (size_t i = count; i > 0; --i)
+    {
+        if (formats[i - 1].format == vkFormat)
+        {
+            return formats[i - 1];
+        }
+    }
+    return std::nullopt;
+}
+
+inline bool HasHdrSurfaceSupport(const VkSurfaceFormatKHR *formats, size_t count)
+{
+    if (formats == nullptr || count == 0)
+    {
+        return false;
+    }
+
+    return FindSurfaceFormatExact(formats, count, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                  VK_COLOR_SPACE_HDR10_ST2084_EXT).has_value() ||
+           FindSurfaceFormatExact(formats, count, VK_FORMAT_R16G16B16A16_SFLOAT,
+                                  VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT).has_value();
+}
+
+inline VkSurfaceFormatKHR SelectSdrSurfaceFormat(const VkSurfaceFormatKHR *formats, size_t count)
+{
+    for (const VkFormat wanted : { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB })
+    {
+        if (const auto match = FindSurfaceFormatExact(formats, count, wanted, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR))
+        {
+            return *match;
+        }
+    }
+    for (const VkFormat wanted : { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB })
+    {
+        if (const auto match = FindSurfaceFormatAnySpace(formats, count, wanted))
+        {
+            return *match;
+        }
+    }
+    return formats[0];
+}
+
+inline SwapchainFormatSelection SelectSwapchainSurfaceFormat(
+    const VkSurfaceFormatKHR *formats, size_t count, QrHdrDisplayMode requestedMode)
+{
+    SwapchainFormatSelection result{};
+    if (formats == nullptr || count == 0)
+    {
+        return result;
+    }
+
+    result.hdrSupported = HasHdrSurfaceSupport(formats, count);
+
+    const auto tryPq = FindSurfaceFormatExact(
+        formats, count, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT);
+    const auto tryScrgb = FindSurfaceFormatExact(
+        formats, count, VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT);
+
+    if ((requestedMode == QR_HDR_DISPLAY_MODE_HDR10_PQ || requestedMode == QR_HDR_DISPLAY_MODE_AUTO) &&
+        tryPq.has_value())
+    {
+        result.surfaceFormat = *tryPq;
+        result.activeMode = QR_HDR_DISPLAY_MODE_HDR10_PQ;
+        return result;
+    }
+
+    if ((requestedMode == QR_HDR_DISPLAY_MODE_SCRGB || requestedMode == QR_HDR_DISPLAY_MODE_AUTO) &&
+        tryScrgb.has_value())
+    {
+        result.surfaceFormat = *tryScrgb;
+        result.activeMode = QR_HDR_DISPLAY_MODE_SCRGB;
+        return result;
+    }
+
+    result.surfaceFormat = SelectSdrSurfaceFormat(formats, count);
+    result.activeMode = QR_HDR_DISPLAY_MODE_OFF;
+    return result;
 }
 }

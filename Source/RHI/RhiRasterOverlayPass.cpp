@@ -258,6 +258,8 @@ nvrhi::BlendFactor DecodeBlendFactor(uint32_t stateFlags, uint32_t offset)
 // decals do not crush to solid black.
 // Bit 1: ZERO / ONE_MINUS_SRC_COLOR inverse darken decals, where sRGB-decoded masks must
 // preserve their perceptual sRGB attenuation curve in linear HDR blending.
+// Bit 2: additive blending (*, ONE) for explosions, muzzle flashes, beams, and energy FX
+// that need HDR intensity to drive bloom and hot-core white shift rather than SDR clamping.
 uint32_t ComputeOverlayBlendFlags(const RasterizedDataCollector::DrawInfo &info)
 {
     if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE) == 0)
@@ -275,7 +277,8 @@ uint32_t ComputeOverlayBlendFlags(const RasterizedDataCollector::DrawInfo &info)
                                  (srcIsDstColor && (dstIsZero || dstUsesSrcColor));
     const bool isInverseDarken = srcIsZero &&
                                  info.blendFuncDst == QR_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
-    return (isTransmittance ? 1u : 0u) | (isInverseDarken ? 2u : 0u);
+    const bool isAdditive = (info.blendFuncDst == QR_BLEND_FACTOR_ONE) && !isTransmittance;
+    return (isTransmittance ? 1u : 0u) | (isInverseDarken ? 2u : 0u) | (isAdditive ? 4u : 0u);
 }
 
 // The per-draw block, byte for byte the legacy RasterizedPushConst (Rasterizer.cpp:33-65): the
