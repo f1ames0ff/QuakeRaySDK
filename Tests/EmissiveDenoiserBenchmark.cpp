@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +42,8 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include "VulkanValidationConfig.h"
 
 namespace
 {
@@ -92,10 +95,15 @@ struct BenchmarkMetrics
     double gridRingingEnergy = 0.0;
 };
 
-void PrintMessage(const char *message, void *)
+void PrintMessage(const char *message, void *userData)
 {
     if (message != nullptr)
     {
+        if (userData != nullptr && qray::test::IsValidationErrorMessage(message))
+        {
+            auto *errorCount = static_cast<std::atomic<uint32_t> *>(userData);
+            errorCount->fetch_add(1u, std::memory_order_relaxed);
+        }
         std::fprintf(stderr, "%s\n", message);
     }
 }
@@ -819,7 +827,7 @@ public:
                     requested = true;
                 }
             }
-            if (!UploadFrameLights(false) || !SubmitDrawFrame(f, 0.0f))
+            if (!UploadFrameLights() || !SubmitDrawFrame(f, 0.0f))
             {
                 return false;
             }
@@ -842,6 +850,27 @@ public:
         }
         std::fprintf(stderr, "public readback did not complete\n");
         return false;
+    }
+
+    uint32_t ValidationErrors() const
+    {
+        return m_validationErrors.load(std::memory_order_relaxed);
+    }
+
+    void Shutdown()
+    {
+        m_capturedSlots.clear();
+        if (m_instance != nullptr)
+        {
+            qray::qrSetGpuFrameHooks(m_instance, nullptr);
+            if (m_whiteMat != QR_NO_MATERIAL)
+            {
+                qrDestroyMaterial(m_instance, m_whiteMat);
+                m_whiteMat = QR_NO_MATERIAL;
+            }
+            qrDestroyInstance(m_instance);
+            m_instance = nullptr;
+        }
     }
 
 private:
@@ -887,6 +916,12 @@ private:
 
     bool CreateInstanceAndHooks()
     {
+        if (!m_validationConfig.IsActive())
+        {
+            std::fprintf(stderr, "VK_LAYER_KHRONOS_validation must be available and enabled\n");
+            return false;
+        }
+
         const std::filesystem::path bnCandidate =
             std::filesystem::path(m_args.textureDir) / "BlueNoise_LDR_RGBA_128.png";
         m_blueNoisePath = bnCandidate.string();
@@ -905,12 +940,14 @@ private:
         QrInstanceCreateInfo info = {};
         info.pAppName = "QuakeRay Emissive Denoiser Benchmark";
         info.pAppGUID = "4b9c7161-5f2a-43e1-93ab-98ef41b8d302";
+        info.pConfigPath = m_validationConfig.ConfigPath();
 #ifdef _WIN32
         info.pWin32SurfaceInfo = &surface;
 #else
         info.pXlibSurfaceCreateInfo = &surface;
 #endif
         info.pfnPrint = PrintMessage;
+        info.pUserPrintData = &m_validationErrors;
         info.pfnOpenFile = OpenFile;
         info.pfnCloseFile = CloseFile;
         info.pShaderFolderPath = m_args.shaderDir.c_str();
@@ -1101,25 +1138,14 @@ private:
             return false;
         }
 
-        const QrFloat3D cMins[2] = {
-            { { -2.5f, -0.6f, -0.1f } },
-            { { -2.5f, -0.6f, -0.1f } },
-        };
-        const QrFloat3D cMaxs[2] = {
-            { { 2.5f, 7.6f, 3.3f } },
-            { { 2.5f, 7.6f, 3.3f } },
-        };
-        const uint8_t cFlags[2] = { 0u, 0u };
-        QrWorldLightsUploadInfo world = {};
-        world.numClusters = 2;
-        world.pClusterMins = cMins;
-        world.pClusterMaxs = cMaxs;
-        world.pClusterFlags = cFlags;
-        world.clusterGeneration = 1;
-        return CheckQr(qrUploadWorldLights(m_instance, &world), "upload world lights");
+        const uint8_t skyVisBits = 0xFFu;
+        QrClusterSkyVisibilityUploadInfo skyVis = {};
+        skyVis.numClusters = 2;
+        skyVis.pClusterSkyVisibility = &skyVisBits;
+        return CheckQr(qrUploadClusterSkyVisibility(m_instance, &skyVis), "upload cluster sky visibility");
     }
 
-    bool UploadFrameLights(bool submitClusterSources)
+    bool UploadFrameLights()
     {
         const float mainP0[3] = { -2.35f, 3.85f, 1.72f };
         const float mainP1[3] = { -2.35f, 4.30f, 1.72f };
@@ -1147,33 +1173,7 @@ private:
         batch.pGroups = groups.data();
         batch.memberCount = 2u;
         batch.pMembers = members.data();
-        if (!CheckQr(qrUploadDtalGroups(m_instance, &batch), "upload dtal groups"))
-        {
-            return false;
-        }
-
-        if (!submitClusterSources)
-        {
-            return true;
-        }
-
-        std::array<QrClusterLightSource, 2> sources = {};
-        for (size_t i = 0; i < 2; i++)
-        {
-            sources[i].uniqueID = groups[i].uniqueID;
-            sources[i].origin = groups[i].center;
-            sources[i].cluster = 1u;
-            sources[i].reach = groups[i].reach;
-            sources[i].radius = groups[i].boundsRadius;
-            sources[i].power = groups[i].estimatedPower;
-        }
-        QrClusterLightSourcesUploadInfo clInfo = {};
-        clInfo.numLights = 2u;
-        clInfo.pLights = sources.data();
-        clInfo.topUpReach = 12.0f;
-        clInfo.allowIncremental = 1;
-        clInfo.allowOverflow = 1;
-        return CheckQr(qrUploadClusterLightSources(m_instance, &clInfo), "upload cluster light sources");
+        return CheckQr(qrUploadDtalGroups(m_instance, &batch), "upload dtal groups");
     }
 
     bool SubmitDrawFrame(uint32_t frameIdx, float camX)
@@ -1222,6 +1222,7 @@ private:
         tm.tonemapType = 0;
 
         QrDrawFrameIlluminationParams illum = {};
+        illum.idTech8Configured = QR_TRUE;
         illum.cellWorldSize = 2.0f;
         illum.giBounceRays = 1.0f;
         illum.enableSecondBounceForIndirect = QR_FALSE;
@@ -1233,7 +1234,6 @@ private:
         illum.indirectDiffuseSensitivityToChange = 0.5f;
         illum.specularSensitivityToChange = 0.5f;
         illum.q2DepthGradMode = 1u;
-        illum.q2LightStatsMode = 1u;
         illum.reflRefrEarlyOut = QR_TRUE;
 
         QrDrawFrameInfo draw = {};
@@ -1268,7 +1268,7 @@ private:
             return false;
         }
         const float camX = (frameIdx < 8u) ? (-0.35f + 0.05f * float(frameIdx)) : 0.0f;
-        if (!UploadFrameLights(true))
+        if (!UploadFrameLights())
         {
             return false;
         }
@@ -1306,28 +1306,14 @@ private:
         return true;
     }
 
-    void Shutdown()
-    {
-        m_capturedSlots.clear();
-        if (m_instance != nullptr)
-        {
-            qray::qrSetGpuFrameHooks(m_instance, nullptr);
-            if (m_whiteMat != QR_NO_MATERIAL)
-            {
-                qrDestroyMaterial(m_instance, m_whiteMat);
-                m_whiteMat = QR_NO_MATERIAL;
-            }
-            qrDestroyInstance(m_instance);
-            m_instance = nullptr;
-        }
-    }
-
+    qray::test::ScopedVulkanValidationConfig m_validationConfig{ "emissive_denoiser" };
     BenchmarkArgs m_args;
     TestWindow m_window;
     std::string m_blueNoisePath;
     QrInstance m_instance = nullptr;
     qray::QrayGpuContext m_gpuContext = {};
     QrMaterial m_whiteMat = QR_NO_MATERIAL;
+    std::atomic<uint32_t> m_validationErrors{ 0u };
     uint32_t m_activeFrame = 0;
     std::vector<CapturedSlot> m_capturedSlots;
 };
@@ -1589,6 +1575,14 @@ int main(int argc, char **argv)
     RgbaImage readbackCheck;
     if (!runner.SavePublicReadbackCheck(readbackCheck))
     {
+        return 1;
+    }
+
+    runner.Shutdown();
+    if (runner.ValidationErrors() != 0u)
+    {
+        std::fprintf(stderr, "emissive denoiser benchmark validation errors: %u\n",
+                     runner.ValidationErrors());
         return 1;
     }
 

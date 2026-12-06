@@ -249,15 +249,15 @@ twin frame cannot make the light visible.
 `cellWorldSize`, `sunBounceRange`, `volumetricFar`, fog volume corners and
 `halfExtinctionDistance` are meter-valued lengths.
 
-Level fog density and volumetric scattering are per meter; the SDK keeps them
+Level fog density, volumetric scattering, and `lightShaftsDensity` are per meter; the SDK keeps them
 on that meter basis. Note that in the active Q2RTX composition path
 (`coreQ2RTX = 1u`), `CmPrepareFinal.comp.hlsl` early-returns from legacy
 volumetric fog, so `volumetricFar` (bounding the volumetric / froxel
 light-shaft frustum) is the only active `QrDrawFrameVolumetricParams` field;
-`Source/Shaders/HLSL/CmGodRays.comp.hlsl` also retains Q2RTX's internal
-`Q2_UNIT_IN_METERS = 0.0254` constant for its march-step heuristic (`getStep`),
-while public SDK inputs remain strictly metric (`0.025 m/unit` for 40 u/m
-Quake-scale hosts). Fog volume `pointA` and `pointB` keep their
+`Source/Shaders/HLSL/CmGodRays.comp.hlsl` converts Q2RTX's Quake-unit march
+steps and shadow-map bias (`getStep`) with the same reference scale
+(`Q2_UNIT_IN_METERS = 1 / 40 = 0.025 m/unit`), and public SDK inputs remain
+strictly metric (`0.025 m/unit` for 40 u/m Quake-scale hosts). Fog volume `pointA` and `pointB` keep their
 order; `softface` parity continues to name the `pointA`/`pointB` side while its
 axis is remapped to canonical space. The `acidDensity` coefficient is an
 artistic dimensionless density multiplier; it is not converted. Hosts that

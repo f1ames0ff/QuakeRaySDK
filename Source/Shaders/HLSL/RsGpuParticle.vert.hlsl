@@ -133,7 +133,8 @@ void main(
     [[vk::location(2)]] out float3 outLit         : TEXCOORD1,
     [[vk::location(3)]] out float3 outNormal      : TEXCOORD2,
     [[vk::location(4)]] out float4 outMeta        : TEXCOORD3,
-    [[vk::location(5)]] out float2 outSoftDepth   : TEXCOORD4,
+    [[vk::location(5)]] out float3 outWorldPos    : TEXCOORD4,
+    [[vk::location(6)]] out float2 outSoftDepth   : TEXCOORD5,
     out float4 outPosition : SV_Position)
 {
     const uint bucket     = drawPush.mode;
@@ -155,6 +156,7 @@ void main(
         outLit = (float3)0.0;
         outNormal = float3(0.0, 0.0, 1.0);
         outMeta = (float4)0.0;
+        outWorldPos = (float3)0.0;
         outSoftDepth = (float2)0.0;
         outPosition = float4(2.0, 2.0, 2.0, 1.0);
         return;
@@ -290,9 +292,8 @@ void main(
     if (!selfLit)
     {
         const uint cluster = p.meta.z;
-        const float3 direct = (cluster != 0u && cluster != 0xFFFFFFFFu)
-            ? smokeLightAt(worldPos, cluster, 0.0, SMOKE_LIGHT_STRENGTH, 0.0)
-            : (float3)0.04;
+        const uint safeCluster = (cluster != 0u && cluster != 0xFFFFFFFFu) ? cluster : 0xFFFFFFFFu;
+        const float3 direct = smokeLightAt(worldPos, safeCluster, 0.0, SMOKE_LIGHT_STRENGTH, 0.0);
         if (renderMode == GPU_PARTICLE_MODE_DEBRIS_3D)
         {
             const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
@@ -323,6 +324,7 @@ void main(
     outLit       = lit;
     outNormal    = worldNormal;
     outMeta      = float4(float(bucket), float(p.meta.y), p.sizeAndStretch.w, float(p.meta.w & 0xFFFFu));
+    outWorldPos  = worldPos;
     outSoftDepth = float2(camDist, softRange);
     outPosition  = mul(drawPush.viewProj, float4(worldPos, 1.0));
 }

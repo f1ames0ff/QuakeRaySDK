@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.61.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.70.0 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -83,7 +83,6 @@ set(renderer_SOURCES
     Source/Framebuffers.cpp
     Source/BlueNoise.cpp
     Source/Tonemapping.cpp
-    Source/ClusterLightLists.cpp
     Source/LightManager.cpp
     Source/AutoBuffer.cpp
     Source/ASComponent.cpp
@@ -130,6 +129,8 @@ set(renderer_SOURCES
     Source/RHI/RhiSurfaceStainBinding.cpp
     Source/RHI/RhiSurfaceStainPass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
+    Source/RHI/RhiIdTech8GiPass.cpp
+    Source/RHI/RhiIdTech8Specular.cpp
     Source/RHI/RhiRtPrimaryPass.cpp
     Source/RHI/RhiRtReflRefrPass.cpp
     Source/RHI/RhiShadowMapPass.cpp
@@ -138,7 +139,10 @@ set(renderer_SOURCES
     Source/RHI/RhiTextureSource.cpp
     Source/RHI/RhiTextureTable.cpp
     Source/RHI/RhiUiPass.cpp
-    Source/WorldLights.cpp
+    Source/LightGrid.cpp
+    Source/LightVolume.cpp
+    Source/RadianceCache.cpp
+    Source/TransparencyFroxelVolume.cpp
 )
 
 set(renderer_KTX_FOLDER Source/KTX/lib)
@@ -329,6 +333,7 @@ if(QR_BUILD_TESTS)
     set_tests_properties(qray_subsurface_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_water_material_tests Tests/WaterMaterialTests.cpp Source/SpatialFrame.cpp
+        Source/LightVolume.cpp Source/RadianceCache.cpp
         editor/EditorMaterial.cpp editor/EditorSession.cpp editor/Assets.cpp editor/Scene.cpp
         Source/Stb/stb_image.cpp)
     target_compile_features(qray_water_material_tests PRIVATE cxx_std_20)
@@ -342,13 +347,57 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_water_material_tests COMMAND qray_water_material_tests)
     set_tests_properties(qray_water_material_tests PROPERTIES TIMEOUT 30)
 
-    add_executable(qray_worldlights_tests Tests/WorldLightsTests.cpp Source/WorldLights.cpp
-        Source/QrException.cpp Source/UserFunction.cpp)
-    target_compile_features(qray_worldlights_tests PRIVATE cxx_std_20)
-    target_compile_definitions(qray_worldlights_tests PRIVATE QR_STATIC)
-    target_include_directories(qray_worldlights_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
-    add_test(NAME qray_worldlights_tests COMMAND qray_worldlights_tests)
-    set_tests_properties(qray_worldlights_tests PROPERTIES TIMEOUT 30)
+    add_executable(qray_light_grid_tests Tests/LightGridTests.cpp Source/LightGrid.cpp)
+    target_compile_features(qray_light_grid_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_light_grid_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_light_grid_tests PRIVATE Include Source)
+    add_test(NAME qray_light_grid_tests COMMAND qray_light_grid_tests)
+    set_tests_properties(qray_light_grid_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_restir_reservoir_tests Tests/RestirReservoirTests.cpp)
+    target_compile_features(qray_restir_reservoir_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_restir_reservoir_tests PRIVATE Include Source)
+    add_test(NAME qray_restir_reservoir_tests COMMAND qray_restir_reservoir_tests)
+    set_tests_properties(qray_restir_reservoir_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_light_volume_tests Tests/LightVolumeTests.cpp Source/LightVolume.cpp Source/RadianceCache.cpp)
+    target_compile_features(qray_light_volume_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_light_volume_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_light_volume_tests PRIVATE Include Source)
+    add_test(NAME qray_light_volume_tests COMMAND qray_light_volume_tests)
+    set_tests_properties(qray_light_volume_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_radiance_cache_tests Tests/RadianceCacheTests.cpp Source/RadianceCache.cpp)
+    target_compile_features(qray_radiance_cache_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_radiance_cache_tests PRIVATE Include Source)
+    add_test(NAME qray_radiance_cache_tests COMMAND qray_radiance_cache_tests)
+    set_tests_properties(qray_radiance_cache_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_dynamic_dirty_aabb_tests Tests/DynamicDirtyAabbTests.cpp)
+    target_compile_features(qray_dynamic_dirty_aabb_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_dynamic_dirty_aabb_tests PRIVATE Include Source)
+    add_test(NAME qray_dynamic_dirty_aabb_tests COMMAND qray_dynamic_dirty_aabb_tests)
+    set_tests_properties(qray_dynamic_dirty_aabb_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_restir_gi_reservoir_tests Tests/RestirGiReservoirTests.cpp)
+    target_compile_features(qray_restir_gi_reservoir_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_restir_gi_reservoir_tests PRIVATE Include Source)
+    add_test(NAME qray_restir_gi_reservoir_tests COMMAND qray_restir_gi_reservoir_tests)
+    set_tests_properties(qray_restir_gi_reservoir_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_transparency_froxel_tests Tests/TransparencyFroxelTests.cpp
+        Source/TransparencyFroxelVolume.cpp)
+    target_compile_features(qray_transparency_froxel_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_transparency_froxel_tests PRIVATE Include Source)
+    add_test(NAME qray_transparency_froxel_tests COMMAND qray_transparency_froxel_tests)
+    set_tests_properties(qray_transparency_froxel_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_light_set_access_tests Tests/LightSetAccessTests.cpp)
+    target_compile_features(qray_light_set_access_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_light_set_access_tests PRIVATE Include Source)
+    add_test(NAME qray_light_set_access_tests
+        COMMAND qray_light_set_access_tests "${CMAKE_CURRENT_SOURCE_DIR}/Source/Shaders/Reflection/HLSL")
+    set_tests_properties(qray_light_set_access_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_spatial_twin_gpu Tests/SpatialTwinGpu.cpp)
     target_compile_features(qray_spatial_twin_gpu PRIVATE cxx_std_20)
@@ -407,6 +456,32 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_emissive_denoiser_gpu COMMAND qray_emissive_denoiser_benchmark
         "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
     set_tests_properties(qray_emissive_denoiser_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_idtech8_lighting_gpu Tests/IdTech8LightingGpuSmoke.cpp)
+    target_compile_features(qray_idtech8_lighting_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_idtech8_lighting_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_idtech8_lighting_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_idtech8_lighting_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_idtech8_lighting_gpu POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_idtech8_lighting_gpu>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_idtech8_lighting_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_idtech8_lighting_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_idtech8_lighting_gpu POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_idtech8_lighting_gpu>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_idtech8_lighting_gpu COMMAND qray_idtech8_lighting_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_idtech8_lighting_gpu PROPERTIES TIMEOUT 240
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
     # Prefer the Vulkan SDK's dxc. The Windows SDK also ships a dxc.exe on
@@ -877,7 +952,7 @@ endif()
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.61.0")
+set(QRAY_RENDERER_VERSION "0.70.0")
 
 if(WIN32)
     install(TARGETS renderer
@@ -926,6 +1001,7 @@ install(FILES
     docs/sun-and-god-rays.md
     docs/lights-and-sampling.md
     docs/gi-and-denoiser.md
+    docs/idtech8-architecture.md
     docs/host-feature-matrix.md
     docs/spatial-contract.md
     docs/embedding.md

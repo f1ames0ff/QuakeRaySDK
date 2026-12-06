@@ -42,6 +42,31 @@ void MetersRelativePower(QrFloat3D &power)
     }
 }
 
+void MetersIlluminationParams(QrDrawFrameIlluminationParams &illumination)
+{
+    illumination.cellWorldSize = EditorMetersLength(illumination.cellWorldSize);
+    illumination.sunBounceRange = EditorMetersLength(illumination.sunBounceRange);
+    illumination.radianceCacheCellSize = EditorMetersLength(illumination.radianceCacheCellSize);
+    illumination.radianceCacheLodDistance = EditorMetersLength(illumination.radianceCacheLodDistance);
+    illumination.ssdoRadius = EditorMetersLength(illumination.ssdoRadius);
+
+    const uint32_t localCount =
+        illumination.lightVolumeLocalCount < QR_LIGHT_VOLUME_MAX_LOCAL
+            ? illumination.lightVolumeLocalCount
+            : QR_LIGHT_VOLUME_MAX_LOCAL;
+
+    for (uint32_t i = 0; i < localCount; i++)
+    {
+        QrLightVolumeLocal &lv = illumination.lightVolumeLocal[i];
+        EditorMetersPoint(lv.origin);
+        lv.bounds = EditorMetersLength(lv.bounds);
+        for (int axis = 0; axis < 3; axis++)
+        {
+            lv.halfExtents.data[axis] = EditorMetersLength(lv.halfExtents.data[axis]);
+        }
+    }
+}
+
 } // namespace
 
 float EditorMetersLength(float units)
@@ -101,28 +126,6 @@ void EditorMetersGeometry(QrGeometryUploadInfo &upload, std::vector<QrVertex> &s
     upload.pVertices = scratch.data();
 }
 
-void EditorMetersWorldLights(QrWorldLightsUploadInfo &upload, std::vector<QrFloat3D> &mins,
-                             std::vector<QrFloat3D> &maxs)
-{
-    if (upload.pClusterMins == nullptr || upload.pClusterMaxs == nullptr ||
-        upload.numClusters == 0)
-    {
-        return;
-    }
-
-    mins.assign(upload.pClusterMins, upload.pClusterMins + upload.numClusters);
-    maxs.assign(upload.pClusterMaxs, upload.pClusterMaxs + upload.numClusters);
-
-    for (size_t cluster = 0; cluster < mins.size(); cluster++)
-    {
-        EditorMetersPoint(mins[cluster]);
-        EditorMetersPoint(maxs[cluster]);
-    }
-
-    upload.pClusterMins = mins.data();
-    upload.pClusterMaxs = maxs.data();
-}
-
 void EditorMetersSphericalLight(QrSphericalLightUploadInfo &upload)
 {
     EditorMetersPoint(upload.position);
@@ -135,15 +138,6 @@ void EditorMetersSpotLight(QrSpotLightUploadInfo &upload)
     EditorMetersPoint(upload.position);
     upload.radius = EditorMetersLength(upload.radius);
     MetersRelativePower(upload.color);
-}
-
-void EditorMetersClusterLightSource(QrClusterLightSource &source)
-{
-    EditorMetersPoint(source.origin);
-    source.reach = EditorMetersLength(source.reach);
-    source.radius = EditorMetersLength(source.radius);
-    // power stays as it is: it ranks a light against the frame's other lights and is the same
-    // quantity the game hands over, which its adapter leaves alone too.
 }
 
 void EditorMetersAreaLight(QrTexturedAreaLightUploadInfo &upload)
@@ -246,8 +240,7 @@ QrResult EditorDrawFrame(QrInstance instance, const QrDrawFrameInfo *drawInfo)
     if (drawInfo->pIlluminationParams != nullptr)
     {
         illumination = *drawInfo->pIlluminationParams;
-        illumination.cellWorldSize = EditorMetersLength(illumination.cellWorldSize);
-        illumination.sunBounceRange = EditorMetersLength(illumination.sunBounceRange);
+        MetersIlluminationParams(illumination);
         converted.pIlluminationParams = &illumination;
     }
 
@@ -289,6 +282,7 @@ QrResult EditorDrawFrame(QrInstance instance, const QrDrawFrameInfo *drawInfo)
     {
         sky = *drawInfo->pSkyParams;
         EditorMetersPoint(sky.skyViewerPosition);
+        sky.lightShaftsDensity = EditorMetersPerUnitRate(sky.lightShaftsDensity);
 
         if (sky.skyType == QR_SKY_TYPE_PROCEDURAL)
         {

@@ -27,6 +27,7 @@ RsParticleFragOutput main( [[vk::location(0)]] float4 inColor     : COLOR0,
                            [[vk::location(1)]] float2 inTexCoord  : TEXCOORD0,
                            [[vk::location(2)]] float3 inLit       : TEXCOORD1,
                            [[vk::location(3)]] float  inViewDepth : TEXCOORD3,
+                           [[vk::location(4)]] float  inFroxelBlend : TEXCOORD4,
                            float4 fragCoord : SV_Position )
 {
     const float lightGain  = rasterizerFragInfo.particleLook[2];
@@ -51,15 +52,25 @@ RsParticleFragOutput main( [[vk::location(0)]] float4 inColor     : COLOR0,
         }
     }
 
-    const int2 lfPix = int2(clamp(cbPix / Q2_GRAD_DWN, (int2)0, int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - (int2)1));
+    float3 ambient = (float3)0.0;
+    if (globalUniform.finalGatherParams.x == 0u)
+    {
+        const int2 lfPix = int2(clamp(cbPix / Q2_GRAD_DWN, (int2)0, int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - (int2)1));
 
-    Q2SH lf;
-    lf.shY = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0));
-    lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy;
-    lf.shY /= Q2_STORAGE_SCALE_LF;
-    lf.CoCg /= Q2_STORAGE_SCALE_LF;
+        Q2SH lf;
+        lf.shY = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0));
+        lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy;
+        lf.shY /= Q2_STORAGE_SCALE_LF;
+        lf.CoCg /= Q2_STORAGE_SCALE_LF;
 
-    const float3 ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+        ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+    }
+
+    // inLit = lerp(direct, froxel, inFroxelBlend) from the vertex stage (SmokeLight.hlsli):
+    // the screen-space ambient is the indirect half of the fallback the froxel replaces, so it
+    // keeps only (1 - inFroxelBlend) and the froxel is counted exactly once.
+    ambient *= 1.0 - saturate(inFroxelBlend);
+
     const float3 factor  = selfLit ? (float3)lightGain : lightGain * max(inLit + ambient, (float3)lightFloor);
 
     const float4 albedo = getTextureSample(rasterizerFragInfo.textureIndex, inTexCoord);

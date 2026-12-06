@@ -166,22 +166,22 @@ uint getAdditionalRayFlags()
 
 
 
-bool doesPayloadContainHitInfo(const ShPayload p)
+uint q2ClassifyPayloadHit(const ShPayload p)
 {
     if (p.instIdAndIndex == UINT32_MAX || p.geomAndPrimIndex == UINT32_MAX)
     {
-        return false;
+        return 0u; // True TLAS miss
     }
 
     int instanceId, instanceCustomIndex;
     unpackInstanceIdAndCustomIndex(p.instIdAndIndex, instanceId, instanceCustomIndex);
 
-    if ((instanceCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0)
-    {
-        return false;
-    }
+    return ((instanceCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0) ? 2u : 1u;
+}
 
-    return true;
+bool doesPayloadContainHitInfo(const ShPayload p)
+{
+    return q2ClassifyPayloadHit(p) == 1u;
 }
 
 void resetPayload(inout ShPayload g_payload)
@@ -194,6 +194,7 @@ void resetPayload(inout ShPayload g_payload)
     g_payload.glassFilter = (float4)0.0;
 }
 
+#if !defined(COMPUTE_SHADER_INLINE_RT)
 ShPayload tracePrimaryRay(float3 origin, float3 direction)
 {
     ShPayload g_payload;
@@ -264,7 +265,7 @@ ShPayload traceIndirectRay(uint surfInstCustomIndex, float3 surfPosition, float3
 
     TraceRay(
         topLevelAS,
-        getAdditionalRayFlags(),
+        RAY_FLAG_NONE,
         cullMask,
         0, 0,
         SBT_INDEX_MISS_DEFAULT,
@@ -273,6 +274,7 @@ ShPayload traceIndirectRay(uint surfInstCustomIndex, float3 surfPosition, float3
 
     return g_payload;
 }
+#endif
 
 
 
@@ -503,6 +505,13 @@ float evalSkyNeePdf(const float3 n, const float3 direction)
 /* One segment per pane the light may cross, plus the segment that reaches it. */
 #define GLASS_SHADOW_MAX_SEGMENTS 3
 
+#if defined(COMPUTE_SHADER_INLINE_RT)
+float3 traceInlineShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool ignoreFirstPersonViewer);
+float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool ignoreFirstPersonViewer)
+{
+    return traceInlineShadowRay(surfInstCustomIndex, start, end, ignoreFirstPersonViewer);
+}
+#else
 float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool ignoreFirstPersonViewer  )
 {
     ShPayloadShadow g_payloadShadow;
@@ -613,6 +622,7 @@ float3 traceShadowRay(uint surfInstCustomIndex, float3 start, float3 end, bool i
        of the path is taken as clear, rather than turning the light off. */
     return transmittance;
 }
+#endif
 
 float3 traceVisibility(const Surface surf, const float3 lightPosition, uint lightIndex)
 {
@@ -736,6 +746,9 @@ void shadeDiffuse(const Surface surf, const LightSample light, float oneOverPdf,
 #define RAY_STATS_CATEGORY_SHADOW_DIRECT      3
 #define RAY_STATS_CATEGORY_SHADOW_INDIRECT    4
 #define RAY_STATS_CATEGORY_PARTICLE           5
+#define RAY_STATS_CATEGORY_CACHE_HIT          6
+#define RAY_STATS_CATEGORY_CACHE_MISS         7
+#define RAY_STATS_CATEGORY_CACHE_ACTIVE       8
 
 struct RtRayStats
 {

@@ -30,7 +30,7 @@ enum class Call
     BeginStatic,
     UploadGeometry,
     SubmitStatic,
-    UploadWorldLights,
+    UploadSkyVisibility,
     SetFogVolumes,
     StartFrame,
     UpdateTransform,
@@ -46,7 +46,6 @@ enum class Call
     UploadPolygonalLight,
     UploadTexturedAreaLight,
     UploadDtal,
-    UploadClusterSources,
     DrawFrame,
 };
 
@@ -54,8 +53,7 @@ struct State
 {
     std::vector<Call> calls;
     std::vector<QrGeometryUploadInfo> geometries;
-    std::vector<QrWorldLightsUploadInfo> worldLights;
-    std::vector<QrWorldLightFace> worldLightFaces;
+    std::vector<QrClusterSkyVisibilityUploadInfo> skyVisibility;
     std::vector<QrDtalGroupUploadBatch> dtals;
     QrMaterial nextMaterial = 100;
     bool failUploadGeometry = false;
@@ -117,13 +115,12 @@ QrResult qrSubmitStaticGeometries(QrInstance)
     return QR_SUCCESS;
 }
 
-QrResult qrUploadWorldLights(QrInstance, const QrWorldLightsUploadInfo *pInfo)
+QrResult qrUploadClusterSkyVisibility(QrInstance, const QrClusterSkyVisibilityUploadInfo *pInfo)
 {
     auto &state = test_host::GetState();
-    state.calls.push_back(test_host::Call::UploadWorldLights);
-    state.worldLights.push_back(*pInfo);
-    if (pInfo->numFaces != 0)
-        state.worldLightFaces.assign(pInfo->pFaces, pInfo->pFaces + pInfo->numFaces);
+    state.calls.push_back(test_host::Call::UploadSkyVisibility);
+    if (pInfo != nullptr)
+        state.skyVisibility.push_back(*pInfo);
     return QR_SUCCESS;
 }
 
@@ -217,12 +214,6 @@ QrResult qrUploadDtalGroups(QrInstance, const QrDtalGroupUploadBatch *pInfo)
     auto &state = test_host::GetState();
     state.calls.push_back(test_host::Call::UploadDtal);
     state.dtals.push_back(*pInfo);
-    return QR_SUCCESS;
-}
-
-QrResult qrUploadClusterLightSources(QrInstance, const QrClusterLightSourcesUploadInfo *)
-{
-    test_host::GetState().calls.push_back(test_host::Call::UploadClusterSources);
     return QR_SUCCESS;
 }
 

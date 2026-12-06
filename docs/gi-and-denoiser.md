@@ -12,18 +12,36 @@ There are no separate "enable GI" or "run denoiser" calls.
 | `enableSecondBounceForIndirect` | Enables the second indirect bounce | Boolean |
 | `maxBounceShadows` | Public legacy field; current passes do not read it | No effect |
 | `neeLightSamples` | Direct NEE samples | Clamped `1..2` |
-| `restirEnabled` | Use global-light RIS instead of per-cluster lists | `0` |
+| `restirEnabled` | Use global-light RIS instead of per-cluster lists | Default ON (`1`) |
 | `restirCandidates` | Candidates per RIS sample | Clamped `1..64`, default `8` |
 | `denoiserEnabled` | Enable ASVGF/denoiser path | Renderer fallback `1` |
 | `cellWorldSize` | ReSTIR/grid cell size in meters | Minimum `2.5e-5` |
 | `directDiffuseSensitivityToChange`, `indirectDiffuseSensitivityToChange`, `specularSensitivityToChange` | Temporal change sensitivity | Clamped `0..1` |
 | `q2DepthGradMode` | Depth-gradient mode | Renderer fallback `1` |
-| `q2LightStatsMode` | Light-statistics diagnostic mode | Renderer fallback `1` |
+| `q2LightStatsMode` | Light-statistics diagnostic mode | Default `0` |
 | `reflRefrEarlyOut` | Reflection/refraction early-out | Boolean, fallback `1` |
 | `sunBounceRange` | Sun reach into one indirect bounce, meters | `0` disables indirect sunlight |
 | `sunBounceScale` | Multiplier on indirect sunlight | Non-negative |
 | `fixedAlbedo` | Diagnostic fixed albedo override; `0` is normal | Non-negative |
 | `lightUniqueIdIgnoreFirstPersonViewerShadows` | Optional pointer to one light ID | May be null |
+| `idTech8Configured` | Enables explicit control of all id Tech 8 fields; `QR_FALSE` selects Wave 3 SDK defaults ON | Default `QR_FALSE` |
+| `lightGridEnabled` | Enables GPU cascaded light grid construction & sampling (`ShLightGridObb` 15-axis SAT) | Default ON (`1`) |
+| `lightVolumeEnabled`, `lightVolumeWeight`, `lightVolumeRays`, `lightVolumeLocalCount`, `lightVolumeLocal` | Compute `RayQuery` 6 cascades + 32 active streaming `10^3` local slots (from up to `100` `halfExtents` volumes) + octahedral atlas (`weight` `0..1`, `rays` `16..64`) | Default ON (`1`, `0.25`, `16`) |
+| `radianceCacheEnabled`, `radianceCacheCellSize`, `radianceCacheLodDistance`, `radianceCacheAge`, `radianceCacheSplitEnabled` | 16 B world radiance hash cache (`cellSize`/`lodDistance` in host units, converted to meters) and compacted `DispatchIndirect` split shade | Default ON (`1`, `0.25 m`, `25.6 m`, `30`, `1`) |
+| `finalGatherEnabled`, `finalGatherQuality` | 0-shading 3-tier Final Gather (Tier 1 Screen-Space Cache -> Tier 2 WRC + same-frame warmup -> Tier 3 LightVolume) with RGB 2-band SH, `hitDistance` FP16 denoiser (`< 4 KiB`), and standalone 3-tier Indirect Specular (`0` = `1/2`, `1` = `1/4`) | Default ON (`1`, `0`) |
+| `ssdoEnabled`, `ssdoStrength`, `ssdoRadius` | Screen-space horizon Relief POM SSDO (`Q2ViewDepth` + `Motion.w`), bent normal, cone specular occlusion, and post-ReSTIR contact shadows (`radius` in host units, converted to meters) | Default ON (`1`, `1.0`, `0.45 m`) |
+| `asyncComputeEnabled` | Overlaps id Tech 8 Windows `#1a` (LightGrid + sky-flag LightVolumeTrace + PrepareWrc), `#1b` (LightVolume Shade+Integrate), and `#2` (SSDO) on Async Compute Queue when available | Default ON (`1`) |
+| `restirGiEnabled` | Fallback temporal + spatial ReSTIR GI reuse (Sets 9/10) feeding ASVGF when `finalGatherEnabled == 0` | Default `0` |
+| `transparencyFroxelEnabled`, `transparencyFroxelQuality`, `transparencyFroxelBlend` | Merged single-pass Wronski exponential SH4 froxel volume (`0`=`64x36x32`, `1`=`96x54x48`, `2`=`128x72x64`, `>= 64 m` far floor, `0..1` blend) | Default ON (`1`, `1`, `1.0`) |
+
+When `idTech8Configured == QR_FALSE` (or `pIlluminationParams == nullptr`), the
+SDK enables `restirEnabled` (`8` candidates), `lightGridEnabled`,
+`lightVolumeEnabled`, `radianceCacheEnabled`, `radianceCacheSplitEnabled`,
+`finalGatherEnabled`, `ssdoEnabled`, `asyncComputeEnabled`, and
+`transparencyFroxelEnabled` (with `restirGiEnabled = 0`) using their documented
+metric defaults. Hosts requiring deterministic baseline output should set
+`idTech8Configured = QR_TRUE` and populate these fields explicitly; see
+[idtech8-architecture.md](idtech8-architecture.md).
 
 The current indirect shader treats `giBounceRays` in `[0.25, 0.75)` as half
 resolution and values `< 0.25` as disabled. Hosts should use the meaningful Quake levels:
@@ -75,7 +93,7 @@ from `rt_gi_level`. `rt_shadowrays` writes `maxBounceShadows`, but no current
 pass reads that field.
 
 Quake reference defaults are `rt_gi_level=1`, `rt_nee_samples=2`,
-`rt_restir=0`, `rt_restir_candidates=8`, `rt_denoiser=1` and
+`rt_restir=1`, `rt_restir_candidates=8`, `rt_q2_lightstats=0`, `rt_denoiser=1` and
 `rt_sky_sun_bounce_range=2000` Quake units (`50.0 m` at the SDK/editor
 convention of 40 units/m = `0.025 m/unit`, matching `VulkanDevice.cpp`'s
 fallback `sunBounceRange = 50.0f`). These are host defaults.
@@ -88,7 +106,7 @@ illumination.cellWorldSize = 2.0f; /* meters */
 illumination.giBounceRays = 1.0f;
 illumination.enableSecondBounceForIndirect = QR_FALSE;
 illumination.neeLightSamples = 2u;
-illumination.restirEnabled = QR_FALSE;
+illumination.restirEnabled = QR_TRUE;
 illumination.restirCandidates = 8u;
 illumination.denoiserEnabled = QR_TRUE;
 illumination.sunBounceRange = 50.0f; /* 2000 Quake units at 40 u/m (0.025 m/unit) */

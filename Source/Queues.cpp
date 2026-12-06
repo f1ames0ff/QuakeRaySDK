@@ -199,6 +199,13 @@ uint32_t Queues::GetIndexTransfer() const
     return indexTransfer;
 }
 
+uint32_t Queues::GetComputeTimestampValidBits() const
+{
+    return indexCompute < queueFamilyProperties.size()
+        ? queueFamilyProperties[indexCompute].timestampValidBits
+        : 0u;
+}
+
 uint32_t Queues::GetGraphicsQueueCount() const
 {
     return graphicsQueueCount;

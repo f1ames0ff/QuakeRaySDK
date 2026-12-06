@@ -245,14 +245,27 @@ CONST = {
     "BINDING_LIGHT_SOURCES_PREV"                : 1,
     "BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR"   : 2,
     "BINDING_LIGHT_SOURCES_INDEX_CUR_TO_PREV"   : 3,
-    "BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS" : 4,
-    "BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS"  : 5,
-    "BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS"        : 6,
     "BINDING_LIGHT_SOURCES_TAL_CDF"               : 7,
     "BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS"    : 8,
     "BINDING_LIGHT_SOURCES_DTAL_MEMBERS"          : 9,
-    "BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS" : 10,
-    "BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL"         : 11,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS"      : 12,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS"          : 13,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_HEADER"       : 14,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_SOURCES"      : 15,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS"       : 16,
+    "BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS"       : 17,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES"     : 18,
+    "BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE"          : 19,
+    "BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS"    : 20,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS"       : 21,
+    "BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE"   : 22,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_TAIL"         : 23,
+    "BINDING_LIGHT_SOURCES_Q2_WRC_ACTIVE_CELLS"        : 24,
+    "BINDING_LIGHT_SOURCES_Q2_WRC_INDIRECT_ARGS"       : 25,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL"      : 26,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR" : 27,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS"   : 28,
+    "BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS": 29,
     "BINDING_DECAL_INSTANCES"                   : 0,
     "BINDING_PORTAL_INSTANCES"                  : 0,
     "BINDING_LPM_PARAMS"                        : 0,
@@ -388,7 +401,7 @@ CONST = {
     "DEBUG_SHOW_FLAG_RAY_STATS"             : "1 << 10",
     "DEBUG_SHOW_FLAG_LUMA"                  : "1 << 11",
 
-    "RAY_STATS_CATEGORY_COUNT"              : 6,
+    "RAY_STATS_CATEGORY_COUNT"              : 10,
 
     "MAX_RAY_LENGTH"                        : "2.5e5",
 
@@ -413,17 +426,23 @@ CONST = {
 
     "LIGHT_INDEX_NONE"                      : ((1 << 15) - 1),
 
-    "Q2_LIGHT_LIST_TAIL_CAPACITY"           : (1 << 20),
-
     "TAL_CDF_LUT_ENTRIES"                   : 256,
     "TAL_CDF_EMPTY_ENTRY"                   : "0xFFFFFFFFu",
     "TAL_CDF_GRID_MAX_SIZE"                 : 256,
 
     "Q2_MAX_CLUSTERS"                       : 8192,
-    "Q2_LIGHT_LIST_MAX_PER_CELL"            : 128,
-    "Q2_LIGHT_LIST_STATS_SIDES"             : 6,
-    "Q2_LIGHT_LIST_STATS_BUFFERS"           : 3,
-    "COMPUTE_Q2_LIGHT_LIST_GROUP_SIZE_X"    : 64,
+    "Q2_LIGHT_GRID_CASCADES"                : 8,
+    "Q2_LIGHT_GRID_DIM"                     : 16,
+    "Q2_LIGHT_GRID_CELLS"                   : 32768,
+    "Q2_LIGHT_GRID_MAX_IDS_PER_CELL"        : 128,
+    "Q2_LIGHT_GRID_HEADER_WORDS"            : 64,
+    "Q2_LIGHT_GRID_SOURCE_CAPACITY"         : 4096,
+    "Q2_LIGHT_GRID_SOURCE_STRIDE"           : 32,
+    "Q2_LIGHT_GRID_OBB_STRIDE"              : 64,
+    "Q2_LIGHT_GRID_TAIL_STRIDE"             : 8,
+    "Q2_LIGHT_GRID_TAIL_POOL_BASE"          : 32768 * 128,
+    "Q2_LIGHT_GRID_TAIL_POOL_CAPACITY"      : 262144,
+    "Q2_LIGHT_GRID_TAIL_POOL_SENTINEL"      : 0xFFFE,
 
     "PORTAL_INDEX_NONE"                     : 63,
     "PORTAL_MAX_COUNT"                      : 63,
@@ -608,7 +627,7 @@ GLOBAL_UNIFORM_MEMBERS = [
     (UINT32, 1, "q2DepthGradMode",                1),
     (FLOAT32, 1, "skyNee",                        1),
 
-    (UINT32, 1, "q2LightStatsMode",               1),
+    (UINT32, 1, "__padLightStats",                1),
     (UINT32, 1, "reflRefrEarlyOut",               1),
     (UINT32, 1, "neeLightSamples",                1),
     (FLOAT32, 1, "turbWarpStrength",              1),
@@ -664,6 +683,21 @@ GLOBAL_UNIFORM_MEMBERS = [
     (UINT32, 1, "__pad9",                         1),
     (UINT32, 1, "__pad10",                        1),
 
+    # id Tech 8 lighting uniforms appended at tail (16-byte aligned vec4/uvec4 members).
+    (FLOAT32, 4, "lightVolumeParams",             1),
+    (FLOAT32, 4, "lightVolumeLocalParams",        8),
+    (FLOAT32, 4, "radianceCacheParams",           1),
+    (UINT32,  4, "giReservoirParams",             1),
+    (UINT32,  4, "radianceSplitParams",           1),
+    (UINT32,  4, "transparencyFroxelParams",      1),
+    (FLOAT32, 4, "transparencyFroxelBlendParams", 1),
+
+    # Wave 2 id Tech 8 parity uniforms (16-byte aligned vec4/uvec4 members).
+    (UINT32,  4, "finalGatherParams",             1),
+    (FLOAT32, 4, "ssdoParams",                    1),
+    (UINT32,  4, "lightVolumeAtlasParams",        1),
+
+    # Analytic celestial & cosmic procedural sky uniforms (16-byte aligned vec4 members).
     (FLOAT32, 4, "proceduralSkySunDirRadius",     1),
     (FLOAT32, 4, "proceduralSkySunColorMode",     1),
     (FLOAT32, 4, "proceduralSkyMoonDirRadius",    1),
@@ -724,11 +758,24 @@ DTAL_MEMBER_MEMBERS = [
     (UINT32,  1, "reserved",             3),
 ]
 
-Q2_LIGHT_TAIL_MEMBERS = [
-    (UINT32, 1, "lightIndex",    1),
-    (UINT32, 1, "aliasIndex",    1),
-    (FLOAT32, 1, "prob",         1),
-    (FLOAT32, 1, "marginalProb", 1),
+LIGHT_GRID_SOURCE_MEMBERS = [
+    (FLOAT32, 4, "originReach", 1),
+    (FLOAT32, 1, "radius",      1),
+    (FLOAT32, 1, "power",       1),
+    (UINT32,  1, "lightIndex",  1),
+    (UINT32,  1, "pad",         1),
+]
+
+LIGHT_GRID_OBB_MEMBERS = [
+    (FLOAT32, 4, "centerFlags",  1),
+    (FLOAT32, 4, "axisXExtent",  1),
+    (FLOAT32, 4, "axisYExtent",  1),
+    (FLOAT32, 4, "axisZExtent",  1),
+]
+
+LIGHT_GRID_TAIL_MEMBERS = [
+    (UINT32,  1, "packedIndexAndBeta", 1),
+    (FLOAT32, 1, "tailInvProb",        1),
 ]
 
 LIGHT_ENCODED_MEMBERS = [
@@ -820,7 +867,9 @@ STRUCTS = {
     "ShTonemapping":            (TONEMAPPING_MEMBERS,         ALIGN_NONE,   BREAK_NONE),
     "ShLightEncoded":           (LIGHT_ENCODED_MEMBERS,       ALIGN_STD430, BREAK_NONE),
     "ShDtalMember":             (DTAL_MEMBER_MEMBERS,         ALIGN_STD430, BREAK_NONE),
-    "ShQ2LightTail":            (Q2_LIGHT_TAIL_MEMBERS,       ALIGN_STD430, BREAK_NONE),
+    "ShLightGridSource":        (LIGHT_GRID_SOURCE_MEMBERS,   ALIGN_STD430, BREAK_NONE),
+    "ShLightGridObb":           (LIGHT_GRID_OBB_MEMBERS,      ALIGN_STD430, BREAK_NONE),
+    "ShLightGridTail":          (LIGHT_GRID_TAIL_MEMBERS,     ALIGN_NONE,   BREAK_NONE),
     "ShVertPreprocessing":      (VERT_PREPROC_PUSH_MEMBERS,   ALIGN_NONE,   BREAK_NONE),
     "ShIndirectDrawCommand":    (INDIRECT_DRAW_CMD_MEMBERS,   ALIGN_STD430, BREAK_NONE),
     "ShDecalInstance":          (DECAL_INSTANCE_MEMBERS,      ALIGN_STD430, BREAK_NONE),
@@ -866,7 +915,7 @@ FRAMEBUF_FLAGS_ENUM = {
 }
 
 FRAMEBUFFERS = {
-    "Albedo"                            : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_STORE_PREV),
+    "Albedo"                            : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_STORE_PREV),
     "IsSky"                             : (UINT8,     CHANNELS_R,    0),
     "Normal"                            : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
     "NormalGeometry"                    : (UINT32,    CHANNELS_R,    FRAMEBUF_FLAGS_STORE_PREV),
@@ -885,11 +934,11 @@ FRAMEBUFFERS = {
     "ViewDirection"                     : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_STORE_PREV),
     "PrimaryToReflRefr"                 : (UINT32,    CHANNELS_RGBA, 0),
     "Throughput"                        : (FLOAT16,   CHANNELS_RGBA, 0),
-    "PreFinal"                          : (PACKED_11, CHANNELS_RGB,  0),
-    "Final"                             : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT),
+    "PreFinal"                          : (FLOAT16,   CHANNELS_RGBA, 0),
+    "Final"                             : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT),
 
-    "UpscaledPing"                      : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
-    "UpscaledPong"                      : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
+    "UpscaledPing"                      : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
+    "UpscaledPong"                      : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT | FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
 
     "MotionDlss"                        : (FLOAT16,   CHANNELS_RG,   0),
 
@@ -918,22 +967,22 @@ FRAMEBUFFERS = {
 
     "AtrousFilteredVariance"            : (FLOAT16,   CHANNELS_R,    0),
 
-    "AcidFogRT"                         : (PACKED_11, CHANNELS_RGB,  0),
-    "AcidFog"                           : (PACKED_11, CHANNELS_RGB,  0),
+    "AcidFogRT"                         : (PACKED_E5, CHANNELS_RGB,  0),
+    "AcidFog"                           : (PACKED_E5, CHANNELS_RGB,  0),
 
-    "ScreenEmisRT"                      : (PACKED_11, CHANNELS_RGB,  0),
-    "ScreenEmission"                    : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_IS_ATTACHMENT),
-    "GodRays"                           : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_2),
+    "ScreenEmisRT"                      : (PACKED_E5, CHANNELS_RGB,  0),
+    "ScreenEmission"                    : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT),
+    "GodRays"                           : (PACKED_E5, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_2),
     "GodRaysFiltered"                   : (FLOAT16,   CHANNELS_RGBA, 0),
-    "BloomInput"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_USAGE_TRANSFER),
-    "Bloom_Mip1"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_2  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
-    "Bloom_Mip2"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_4  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
-    "Bloom_Mip3"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_8  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
-    "Bloom_Mip4"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_16 | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
-    "Bloom_Mip5"                        : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_32 | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
-    "Bloom_Result"                      : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "BloomInput"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_USAGE_TRANSFER),
+    "Bloom_Mip1"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_2  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "Bloom_Mip2"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_4  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "Bloom_Mip3"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_8  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "Bloom_Mip4"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_16 | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "Bloom_Mip5"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_32 | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
+    "Bloom_Result"                      : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
 
-    "WipeEffectSource"                  : (PACKED_11, CHANNELS_RGB,  FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
+    "WipeEffectSource"                  : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_UPSCALED_SIZE | FRAMEBUF_FLAGS_USAGE_TRANSFER),
 }
 
 if GRADIENT_ESTIMATION_ENABLED:
@@ -1003,8 +1052,8 @@ if Q2_CORE_ENABLED:
         # one-field signal at half weight and made a moving particle flicker.
         "Q2ParticleLayer"               : (FLOAT16,   CHANNELS_RGBA, 0),
         "Q2Subsurface"                  : (FLOAT16,   CHANNELS_RGBA, 0),
-        "Q2SssDiffuse"                  : (PACKED_11, CHANNELS_RGB,  0),
-        "Q2SssTemp"                     : (PACKED_11, CHANNELS_RGB,  0),
+        "Q2SssDiffuse"                  : (PACKED_E5, CHANNELS_RGB,  0),
+        "Q2SssTemp"                     : (PACKED_E5, CHANNELS_RGB,  0),
     })
 
 

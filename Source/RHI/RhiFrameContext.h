@@ -104,6 +104,32 @@ public:
     void AbortSlot(uint32_t slot,
                    nvrhi::CommandQueue queue = nvrhi::CommandQueue::Graphics);
 
+    bool HasAsyncCompute() const { return hasAsyncCompute; }
+    void SetComputeTimestampsSupported(bool supported) { computeTimestampsSupported = supported; }
+    bool AreComputeTimestampsSupported() const { return computeTimestampsSupported; }
+
+    // Closes and submits the graphics command list recorded so far for 'slot', immediately
+    // re-opening it so later passes can continue recording. Returns the NVRHI submission instance.
+    uint64_t SubmitAndReopenGraphics(uint32_t slot);
+
+    // Opens the slot's async-compute command list (waiting on 'waitGraphicsInstance' when submitted).
+    nvrhi::ICommandList *BeginAsyncCompute(uint32_t slot, uint64_t waitGraphicsInstance);
+
+    // Closes and submits the slot's async-compute command list on CommandQueue::Compute.
+    uint64_t EndAsyncCompute(uint32_t slot);
+
+    // Submits the current graphics segment, schedules a GPU timeline wait on 'computeInstance',
+    // and re-opens the graphics command list so subsequent passes read compute outputs safely.
+    void WaitGraphicsOnAsyncCompute(uint32_t slot, uint64_t computeInstance);
+
+    // Binds a compute state safely on both Graphics and Compute queues. On CommandQueue::Compute,
+    // NVRHI's automatic barrier pass maps any binding layout containing ShaderType::Pixel to
+    // ResourceStates::ShaderResource (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT), which is invalid
+    // on compute-only queues (VUID-vkCmdPipelineBarrier2-srcStageMask-09675 / -dstStageMask-09676).
+    // On compute queues, transitions every bound resource with compute-legal stages instead.
+    static void SetComputeStateForQueue(nvrhi::ICommandList *pCommandList,
+                                        const nvrhi::ComputeState &state);
+
     // Defers the release of a resource until the queue has finished the submission it was used in. The
     // queue takes a reference immediately, so the caller may drop its own handle right after. Before the
     // first BeginSlot everything lands in slot 0, which is safe because nothing is in flight yet.
@@ -126,12 +152,22 @@ private:
         nvrhi::EventQueryHandle frameDoneQuery;
         bool hasSubmission = false;
         bool isOpen = false;
+
+        nvrhi::CommandListHandle computeCommandList;
+        nvrhi::EventQueryHandle computeDoneQuery;
+        bool hasComputeSubmission = false;
+        bool computeIsOpen = false;
+        uint64_t computeWaitGraphicsInstance = 0;
+        uint64_t lastComputeInstance = 0;
+
         std::vector<std::function<void()>> retireQueue;
     };
 
     nvrhi::vulkan::IDevice *device = nullptr;
     std::vector<Slot> slots;
     uint32_t currentSlot = 0;
+    bool hasAsyncCompute = false;
+    bool computeTimestampsSupported = false;
 };
 
 }

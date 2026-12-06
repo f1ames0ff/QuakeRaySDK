@@ -51,6 +51,11 @@ public:
     bool PrepareForSize(ResolutionState resolutionState, bool waitIdle = true);
     bool NeedsPrepareForSize(const ResolutionState &resolutionState) const { return !(currentResolution == resolutionState); }
 
+    bool NeedsLegacyAllocation(bool needLegacyGi, bool needGradient) const;
+    bool EnsureLegacyAllocated(bool needLegacyGi, bool needGradient, bool waitIdle = true);
+    bool IsLazyStubImage(FramebufferImageIndex fbImageIndex) const;
+    uint64_t GetAllocatedBytes() const;
+
     enum class BarrierType { All, Storage, ColorAttachment, Transfer };
 
     template <uint32_t BARRIER_COUNT>
@@ -60,6 +65,7 @@ public:
                          BarrierType barrierTypeFrom = BarrierType::All);
 
     VkImage GetImage(FramebufferImageIndex fbImageIndex, uint32_t frameIndex) const;
+    VkExtent2D GetImageExtent(FramebufferImageIndex fbImageIndex, uint32_t frameIndex) const;
     std::tuple<VkImage, VkImageView, VkFormat> GetImageHandles(FramebufferImageIndex fbImageIndex, uint32_t frameIndex) const;
     std::tuple<VkImage, VkImageView, VkFormat, VkExtent2D> GetImageHandles(FramebufferImageIndex fbImageIndex, uint32_t frameIndex, const ResolutionState &resolutionState) const;
 
@@ -70,9 +76,14 @@ public:
     void Unsubscribe(const IFramebuffersDependency *subscriber);
 
 private:
-    static FramebufferImageIndex FrameIndexToFBIndex(FramebufferImageIndex framebufferImageIndex, uint32_t frameIndex);
+    FramebufferImageIndex FrameIndexToFBIndex(FramebufferImageIndex framebufferImageIndex, uint32_t frameIndex) const;
 
     void CreateImages(ResolutionState resolutionState);
+    void CreateSingleImage(uint32_t i,
+                           const ResolutionState &resolutionState,
+                           std::vector<VkImageMemoryBarrier> &barriers,
+                           std::vector<VkImage> &zeroClearImages);
+    void DestroySingleImage(uint32_t i);
 
     VkExtent2D GetFramebufSize( const ResolutionState& resolutionState,
                                 FramebufferImageIndex  index ) const;
@@ -84,6 +95,8 @@ private:
 private:
     VkDevice device;
     bool     effectWipeIsUsed;
+    bool     legacyGiAllocated = false;
+    bool     gradientAllocated = false;
 
     std::shared_ptr<MemoryAllocator> allocator;
     std::shared_ptr<CommandBufferManager> cmdManager;

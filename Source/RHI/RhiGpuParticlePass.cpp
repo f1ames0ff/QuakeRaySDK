@@ -18,6 +18,7 @@
 #include "RhiGpuParticlePass.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -720,15 +721,28 @@ bool RhiGpuParticlePass::CreateFluidLayout()
         .setSamplerOffset(0)
         .setUnorderedAccessViewOffset(0);
 
-    nvrhi::BindingLayoutDesc d;
-    d.visibility = nvrhi::ShaderType::Pixel;
-    d.setBindingOffsets(zeroOffsets);
-    for (uint32_t b = 0u; b < 9u; b++)
     {
-        d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
+        nvrhi::BindingLayoutDesc d;
+        d.visibility = nvrhi::ShaderType::Pixel;
+        d.setBindingOffsets(zeroOffsets);
+        for (uint32_t b = 0u; b < 12u; b++)
+        {
+            d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
+        }
+        d.addItem(nvrhi::BindingLayoutItem::Sampler(12u));
+        fluidResolveLayout = device->createBindingLayout(d);
     }
-    fluidResolveLayout = device->createBindingLayout(d);
-    return fluidResolveLayout != nullptr;
+    {
+        nvrhi::BindingLayoutDesc d;
+        d.visibility = nvrhi::ShaderType::Pixel;
+        d.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+        for (uint32_t binding : kVertexDataBindings)
+        {
+            d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(binding));
+        }
+        fluidVertexDataLayout = device->createBindingLayout(d);
+    }
+    return fluidResolveLayout != nullptr && fluidVertexDataLayout != nullptr;
 }
 
 bool RhiGpuParticlePass::CreateDrawLayouts()
@@ -764,14 +778,16 @@ bool RhiGpuParticlePass::CreateDrawLayouts()
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_DEPTH_WORLD));
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H));
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G));
+        d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F));
         d.addItem(nvrhi::BindingLayoutItem::Sampler(FB_IMAGE_INDEX_DEPTH_WORLD));
         d.addItem(nvrhi::BindingLayoutItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H));
         d.addItem(nvrhi::BindingLayoutItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G));
+        d.addItem(nvrhi::BindingLayoutItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F));
         drawFramebuffersLayout = device->createBindingLayout(d);
     }
     {
         nvrhi::BindingLayoutDesc d;
-        d.visibility = nvrhi::ShaderType::Vertex;
+        d.visibility = nvrhi::ShaderType::AllGraphics;
         d.addItem(nvrhi::BindingLayoutItem::RayTracingAccelStruct(0));
         drawTlasLayout = device->createBindingLayout(d);
     }
@@ -782,10 +798,19 @@ bool RhiGpuParticlePass::CreateDrawLayouts()
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
         drawTonemappingLayout = device->createBindingLayout(d);
     }
+    {
+        nvrhi::BindingLayoutDesc d;
+        d.visibility = nvrhi::ShaderType::Pixel;
+        d.setBindingOffsets(zeroOffsets);
+        d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0u));
+        d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(1u));
+        drawGiLayout = device->createBindingLayout(d);
+    }
 
     return drawSetLayout != nullptr && drawUniformLayout != nullptr &&
            drawFramebuffersLayout != nullptr && drawTlasLayout != nullptr &&
-           drawTonemappingLayout != nullptr && CreateFluidLayout();
+           drawTonemappingLayout != nullptr && drawGiLayout != nullptr &&
+           CreateFluidLayout();
 }
 
 bool RhiGpuParticlePass::CreateLayouts()
@@ -938,6 +963,18 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
     dummyUintDesc.initialState = nvrhi::ResourceStates::ShaderResource;
     dummyZeroUintTexture = rhi::createTexture(device, dummyUintDesc, "RhiGpuParticle dummyZeroUint2D");
 
+    nvrhi::TextureDesc dummyCubeDesc;
+    dummyCubeDesc.width = 1u;
+    dummyCubeDesc.height = 1u;
+    dummyCubeDesc.arraySize = 6u;
+    dummyCubeDesc.mipLevels = 1u;
+    dummyCubeDesc.dimension = nvrhi::TextureDimension::TextureCube;
+    dummyCubeDesc.format = nvrhi::Format::RGBA16_FLOAT;
+    dummyCubeDesc.isShaderResource = true;
+    dummyCubeDesc.keepInitialState = true;
+    dummyCubeDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+    dummyZeroCubeTexture = rhi::createTexture(device, dummyCubeDesc, "RhiGpuParticle dummyZeroCube");
+
     dummySampler = rhi::createSampler(device, nvrhi::SamplerDesc(), "RhiGpuParticle dummySampler");
     dummyTonemappingBuffer = CreateStructuredBuffer(
         device, sizeof(ShTonemapping), sizeof(uint32_t), false, false,
@@ -957,6 +994,7 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
     return particlePoolBuffer != nullptr && shatterCountersBuffer != nullptr &&
            vectorFieldAtlas != nullptr && vectorFieldSampler != nullptr &&
            dummyZeroTexture != nullptr && dummyZeroUintTexture != nullptr &&
+           dummyZeroCubeTexture != nullptr &&
            dummySampler != nullptr && dummyTonemappingBuffer != nullptr &&
            dummyStainCountersBuffer != nullptr && dummyStainEventBuffer != nullptr;
 }
@@ -1216,38 +1254,75 @@ bool RhiGpuParticlePass::EnsureDrawTonemappingSet(FrameResources &slot, const Re
     return slot.drawTonemappingSet != nullptr;
 }
 
+namespace
+{
+
+template <typename T>
+T *SelectOrFallback(T *ptr, T *fallback)
+{
+    return ptr != nullptr ? ptr : fallback;
+}
+
+} // namespace
+
+bool RhiGpuParticlePass::EnsureDrawFramebuffersSet(FrameResources &slot, const RenderInputs &inputs)
+{
+    nvrhi::ITexture *depthWorldTex = SelectOrFallback(inputs.pDepthWorldTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *shTex = SelectOrFallback(inputs.pPingLfShTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *cocgTex = SelectOrFallback(inputs.pPingLfCocgTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *pongHfTex = SelectOrFallback(inputs.pPongHfTexture, dummyZeroUintTexture.Get());
+    const std::array<const void *, 4> nextRefs = { depthWorldTex, shTex, cocgTex, pongHfTex };
+    const std::array<const void *, 4> cachedRefs = {
+        slot.depthWorldRef, slot.pingLfShRef, slot.pingLfCocgRef, slot.pongHfRef,
+    };
+    if (slot.drawFramebuffersSet != nullptr && nextRefs == cachedRefs)
+    {
+        return true;
+    }
+
+    RetireSlotHandle(frameContext, slot.drawFramebuffersSet);
+    nvrhi::BindingSetDesc d;
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_DEPTH_WORLD, depthWorldTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, shTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, cocgTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, pongHfTex));
+    d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_DEPTH_WORLD, dummySampler));
+    d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, dummySampler));
+    d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, dummySampler));
+    d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, dummySampler));
+    slot.drawFramebuffersSet = device->createBindingSet(d, drawFramebuffersLayout);
+    slot.depthWorldRef = depthWorldTex;
+    slot.pingLfShRef = shTex;
+    slot.pingLfCocgRef = cocgTex;
+    slot.pongHfRef = pongHfTex;
+    return slot.drawFramebuffersSet != nullptr;
+}
+
+bool RhiGpuParticlePass::EnsureDrawGiSet(FrameResources &slot, const RenderInputs &inputs)
+{
+    nvrhi::ITexture *giDiffTex = SelectOrFallback(inputs.pGiDiffuseTexture, dummyZeroUintTexture.Get());
+    nvrhi::ITexture *ssdoTex = SelectOrFallback(inputs.pSsdoTexture, dummyZeroTexture.Get());
+    if (slot.drawGiSet != nullptr && slot.drawGiDiffuseRef == giDiffTex && slot.drawSsdoRef == ssdoTex)
+    {
+        return true;
+    }
+
+    RetireSlotHandle(frameContext, slot.drawGiSet);
+    nvrhi::BindingSetDesc d;
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(0u, giDiffTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, ssdoTex));
+    slot.drawGiSet = device->createBindingSet(d, drawGiLayout);
+    slot.drawGiDiffuseRef = giDiffTex;
+    slot.drawSsdoRef = ssdoTex;
+    return slot.drawGiSet != nullptr;
+}
+
 bool RhiGpuParticlePass::EnsureDrawBindingSets(FrameResources &slot, const RenderInputs &inputs)
 {
-    if (!EnsureDrawUniformAndTlasSets(slot, inputs) || !EnsureDrawTonemappingSet(slot, inputs))
-    {
-        return false;
-    }
-
-    nvrhi::ITexture *depthWorldTex =
-        inputs.pDepthWorldTexture != nullptr ? inputs.pDepthWorldTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *shTex = inputs.pPingLfShTexture != nullptr ? inputs.pPingLfShTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *cocgTex = inputs.pPingLfCocgTexture != nullptr ? inputs.pPingLfCocgTexture : dummyZeroTexture.Get();
-    if (slot.drawFramebuffersSet == nullptr || slot.depthWorldRef != depthWorldTex ||
-        slot.pingLfShRef != shTex || slot.pingLfCocgRef != cocgTex)
-    {
-        if (slot.drawFramebuffersSet != nullptr && frameContext != nullptr)
-        {
-            frameContext->Retire(slot.drawFramebuffersSet);
-        }
-        nvrhi::BindingSetDesc d;
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_DEPTH_WORLD, depthWorldTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, shTex));
-        d.addItem(nvrhi::BindingSetItem::Texture_SRV(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, cocgTex));
-        d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_DEPTH_WORLD, dummySampler));
-        d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, dummySampler));
-        d.addItem(nvrhi::BindingSetItem::Sampler(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, dummySampler));
-        slot.drawFramebuffersSet = device->createBindingSet(d, drawFramebuffersLayout);
-        slot.depthWorldRef = depthWorldTex;
-        slot.pingLfShRef = shTex;
-        slot.pingLfCocgRef = cocgTex;
-    }
-
-    return slot.drawFramebuffersSet != nullptr;
+    return EnsureDrawUniformAndTlasSets(slot, inputs) &&
+           EnsureDrawTonemappingSet(slot, inputs) &&
+           EnsureDrawFramebuffersSet(slot, inputs) &&
+           EnsureDrawGiSet(slot, inputs);
 }
 
 void RhiGpuParticlePass::BuildSpawnCommands(const SpawnSubmission *pSpawns, uint32_t spawnCount,
@@ -1642,7 +1717,8 @@ bool RhiGpuParticlePass::CreateFluidPipelines(nvrhi::Format color0Format, nvrhi:
 
     if (fluidFieldVertShader == nullptr || fluidFieldFragShader == nullptr ||
         fullscreenQuadVertShader == nullptr || fluidResolveFragShader == nullptr ||
-        fluidResolveLayout == nullptr)
+        fluidResolveLayout == nullptr || fluidVertexDataLayout == nullptr ||
+        drawTlasLayout == nullptr || textureTable == nullptr || textureTable->GetLayout() == nullptr)
     {
         return true;
     }
@@ -1717,6 +1793,9 @@ bool RhiGpuParticlePass::CreateFluidPipelines(nvrhi::Format color0Format, nvrhi:
     resolveDesc.addBindingLayout(fluidResolveLayout);
     resolveDesc.addBindingLayout(drawUniformLayout);
     resolveDesc.addBindingLayout(borrowedLightLayout);
+    resolveDesc.addBindingLayout(drawTlasLayout);
+    resolveDesc.addBindingLayout(fluidVertexDataLayout);
+    resolveDesc.addBindingLayout(textureTable->GetLayout());
 
     nvrhi::FramebufferInfo resolveFbInfo;
     resolveFbInfo.addColorFormat(color0Format);
@@ -1760,6 +1839,7 @@ bool RhiGpuParticlePass::CreatePipelines(nvrhi::Format color0Format, nvrhi::Form
         desc.addBindingLayout(borrowedLightLayout);
         desc.addBindingLayout(borrowedRayStatsLayout);
         desc.addBindingLayout(drawTonemappingLayout);
+        desc.addBindingLayout(drawGiLayout);
 
         nvrhi::FramebufferInfo fbInfo;
         fbInfo.addColorFormat(color0Format);
@@ -1842,17 +1922,26 @@ void RhiGpuParticlePass::EnsureFluidFramebuffer(FrameResources &slot, const Rend
 
 void RhiGpuParticlePass::EnsureFluidResolveSet(FrameResources &slot, const RenderInputs &inputs)
 {
-    nvrhi::ITexture *shTex = inputs.pPingLfShTexture != nullptr ? inputs.pPingLfShTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *cocgTex = inputs.pPingLfCocgTexture != nullptr ? inputs.pPingLfCocgTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *pongHfTex = inputs.pPongHfTexture != nullptr ? inputs.pPongHfTexture : dummyZeroUintTexture.Get();
-    nvrhi::ITexture *depthWorldTex =
-        inputs.pDepthWorldTexture != nullptr ? inputs.pDepthWorldTexture : dummyZeroTexture.Get();
-    nvrhi::ITexture *preFinalTex =
-        inputs.pPreFinalTexture != nullptr ? inputs.pPreFinalTexture : dummyZeroTexture.Get();
+    nvrhi::ITexture *shTex = SelectOrFallback(inputs.pPingLfShTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *cocgTex = SelectOrFallback(inputs.pPingLfCocgTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *pongHfTex = SelectOrFallback(inputs.pPongHfTexture, dummyZeroUintTexture.Get());
+    nvrhi::ITexture *depthWorldTex = SelectOrFallback(inputs.pDepthWorldTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *preFinalTex = SelectOrFallback(inputs.pPreFinalTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *giDiffTex = SelectOrFallback(inputs.pGiDiffuseTexture, dummyZeroUintTexture.Get());
+    nvrhi::ITexture *ssdoTex = SelectOrFallback(inputs.pSsdoTexture, dummyZeroTexture.Get());
+    nvrhi::ITexture *skyCubeTex = SelectOrFallback(inputs.pSkyCubemapTexture, dummyZeroCubeTexture.Get());
+    nvrhi::ISampler *skyCubeSampler = SelectOrFallback(inputs.pSkyCubemapSampler, dummySampler.Get());
 
-    if (slot.fluidResolveSet != nullptr && slot.fluidPingLfShRef == shTex &&
-        slot.fluidPingLfCocgRef == cocgTex && slot.fluidPongHfRef == pongHfTex &&
-        slot.fluidDepthWorldRef == depthWorldTex && slot.fluidPreFinalRef == preFinalTex)
+    const std::array<const void *, 9> nextRefs = {
+        shTex, cocgTex, pongHfTex, depthWorldTex, preFinalTex,
+        giDiffTex, ssdoTex, skyCubeTex, skyCubeSampler,
+    };
+    const std::array<const void *, 9> cachedRefs = {
+        slot.fluidPingLfShRef, slot.fluidPingLfCocgRef, slot.fluidPongHfRef,
+        slot.fluidDepthWorldRef, slot.fluidPreFinalRef, slot.fluidGiDiffuseRef,
+        slot.fluidSsdoRef, slot.fluidSkyCubemapRef, slot.fluidSkySamplerRef,
+    };
+    if (slot.fluidResolveSet != nullptr && nextRefs == cachedRefs)
     {
         return;
     }
@@ -1868,12 +1957,47 @@ void RhiGpuParticlePass::EnsureFluidResolveSet(FrameResources &slot, const Rende
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(6u, preFinalTex));
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(7u, slot.fluidOpticsTex));
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(8u, slot.fluidLightTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(9u, giDiffTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(10u, ssdoTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(11u, skyCubeTex));
+    d.addItem(nvrhi::BindingSetItem::Sampler(12u, skyCubeSampler));
     slot.fluidResolveSet = device->createBindingSet(d, fluidResolveLayout);
     slot.fluidPingLfShRef = shTex;
     slot.fluidPingLfCocgRef = cocgTex;
     slot.fluidPongHfRef = pongHfTex;
     slot.fluidDepthWorldRef = depthWorldTex;
     slot.fluidPreFinalRef = preFinalTex;
+    slot.fluidGiDiffuseRef = giDiffTex;
+    slot.fluidSsdoRef = ssdoTex;
+    slot.fluidSkyCubemapRef = skyCubeTex;
+    slot.fluidSkySamplerRef = skyCubeSampler;
+}
+
+void RhiGpuParticlePass::EnsureFluidVertexDataSet(FrameResources &slot)
+{
+    for (nvrhi::IBuffer *buf : slot.vertexDataRefs)
+    {
+        if (buf == nullptr)
+        {
+            return;
+        }
+    }
+
+    if (slot.fluidVertexDataSet != nullptr &&
+        std::equal(std::begin(slot.vertexDataRefs), std::end(slot.vertexDataRefs),
+                   std::begin(slot.fluidVertexDataRefs)))
+    {
+        return;
+    }
+
+    RetireSlotHandle(frameContext, slot.fluidVertexDataSet);
+    nvrhi::BindingSetDesc d;
+    for (size_t i = 0u; i < std::size(kVertexDataBindings); i++)
+    {
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(kVertexDataBindings[i], slot.vertexDataRefs[i]));
+        slot.fluidVertexDataRefs[i] = slot.vertexDataRefs[i];
+    }
+    slot.fluidVertexDataSet = device->createBindingSet(d, fluidVertexDataLayout);
 }
 
 bool RhiGpuParticlePass::EnsureFluidTargets(FrameResources &slot, const RenderInputs &inputs)
@@ -1885,7 +2009,9 @@ bool RhiGpuParticlePass::EnsureFluidTargets(FrameResources &slot, const RenderIn
 
     EnsureFluidFramebuffer(slot, inputs);
     EnsureFluidResolveSet(slot, inputs);
-    return slot.fluidFramebuffer != nullptr && slot.fluidResolveSet != nullptr;
+    EnsureFluidVertexDataSet(slot);
+    return slot.fluidFramebuffer != nullptr && slot.fluidResolveSet != nullptr &&
+           slot.fluidVertexDataSet != nullptr;
 }
 
 void RhiGpuParticlePass::RenderFluidPass(nvrhi::ICommandList *pCommandList, FrameResources &slot,
@@ -1894,6 +2020,7 @@ void RhiGpuParticlePass::RenderFluidPass(nvrhi::ICommandList *pCommandList, Fram
 {
     if (remainingLiquidLifetime <= 0.0f || inputs.pDepthTexture == nullptr ||
         fluidFieldPipeline == nullptr || fluidResolvePipeline == nullptr ||
+        slot.drawTlasSet == nullptr || textureTable == nullptr || textureTable->GetTable() == nullptr ||
         !EnsureFluidTargets(slot, inputs))
     {
         return;
@@ -1933,6 +2060,9 @@ void RhiGpuParticlePass::RenderFluidPass(nvrhi::ICommandList *pCommandList, Fram
     resolveState.addBindingSet(slot.fluidResolveSet);
     resolveState.addBindingSet(slot.drawUniformSet);
     resolveState.addBindingSet(inputs.pLightSet);
+    resolveState.addBindingSet(slot.drawTlasSet);
+    resolveState.addBindingSet(slot.fluidVertexDataSet);
+    resolveState.addBindingSet(textureTable->GetTable());
     pCommandList->setGraphicsState(resolveState);
     pCommandList->draw(nvrhi::DrawArguments().setVertexCount(3));
 }
@@ -1981,6 +2111,7 @@ bool RhiGpuParticlePass::Render(nvrhi::ICommandList *pCommandList, const RenderI
         gs.addBindingSet(inputs.pLightSet);
         gs.addBindingSet(inputs.pRayStatsSet);
         gs.addBindingSet(slot.drawTonemappingSet);
+        gs.addBindingSet(slot.drawGiSet);
         pCommandList->setGraphicsState(gs);
 
         DrawPush push = {};
@@ -2007,6 +2138,7 @@ void RhiGpuParticlePass::ReleaseScreenTargets()
         RetireSlotHandle(frameContext, slot.fluidOpticsTex);
         RetireSlotHandle(frameContext, slot.fluidLightTex);
         RetireSlotHandle(frameContext, slot.drawFramebuffersSet);
+        RetireSlotHandle(frameContext, slot.drawGiSet);
         slot.fluidWidth = 0u;
         slot.fluidHeight = 0u;
         slot.fluidDepthRef = nullptr;
@@ -2015,9 +2147,16 @@ void RhiGpuParticlePass::ReleaseScreenTargets()
         slot.fluidPingLfShRef = nullptr;
         slot.fluidPingLfCocgRef = nullptr;
         slot.fluidPongHfRef = nullptr;
-        slot.depthWorldRef = nullptr;
+        slot.fluidGiDiffuseRef = nullptr;
+        slot.fluidSsdoRef = nullptr;
+        slot.fluidSkyCubemapRef = nullptr;
+        slot.fluidSkySamplerRef = nullptr;
         slot.pingLfShRef = nullptr;
         slot.pingLfCocgRef = nullptr;
+        slot.pongHfRef = nullptr;
+        slot.depthWorldRef = nullptr;
+        slot.drawGiDiffuseRef = nullptr;
+        slot.drawSsdoRef = nullptr;
     }
 }
 
@@ -2034,8 +2173,10 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.drawFramebuffersSet = nullptr;
     slot.drawTlasSet = nullptr;
     slot.drawTonemappingSet = nullptr;
+    slot.drawGiSet = nullptr;
     slot.fluidFramebuffer = nullptr;
     slot.fluidResolveSet = nullptr;
+    slot.fluidVertexDataSet = nullptr;
     slot.fluidFieldTex = nullptr;
     slot.fluidGeomTex = nullptr;
     slot.fluidOpticsTex = nullptr;
@@ -2051,6 +2192,7 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.simUniformRef = nullptr;
     slot.simTlasRef = nullptr;
     std::fill(std::begin(slot.vertexDataRefs), std::end(slot.vertexDataRefs), nullptr);
+    std::fill(std::begin(slot.fluidVertexDataRefs), std::end(slot.fluidVertexDataRefs), nullptr);
     slot.simStainCountersRef = nullptr;
     slot.simStainEventRef = nullptr;
     slot.drawUniformRef = nullptr;
@@ -2059,12 +2201,19 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.depthWorldRef = nullptr;
     slot.pingLfShRef = nullptr;
     slot.pingLfCocgRef = nullptr;
+    slot.pongHfRef = nullptr;
+    slot.drawGiDiffuseRef = nullptr;
+    slot.drawSsdoRef = nullptr;
     slot.fluidDepthRef = nullptr;
     slot.fluidDepthWorldRef = nullptr;
     slot.fluidPreFinalRef = nullptr;
     slot.fluidPingLfShRef = nullptr;
     slot.fluidPingLfCocgRef = nullptr;
     slot.fluidPongHfRef = nullptr;
+    slot.fluidGiDiffuseRef = nullptr;
+    slot.fluidSsdoRef = nullptr;
+    slot.fluidSkyCubemapRef = nullptr;
+    slot.fluidSkySamplerRef = nullptr;
     slot.fluidWidth = 0u;
     slot.fluidHeight = 0u;
 }
@@ -2096,6 +2245,7 @@ void RhiGpuParticlePass::ReleaseTargets()
     vectorFieldSampler = nullptr;
     dummyZeroTexture = nullptr;
     dummyZeroUintTexture = nullptr;
+    dummyZeroCubeTexture = nullptr;
     dummySampler = nullptr;
     dummyTonemappingBuffer = nullptr;
     dummyStainCountersBuffer = nullptr;
@@ -2120,7 +2270,9 @@ void RhiGpuParticlePass::ReleaseTargets()
     drawFramebuffersLayout = nullptr;
     drawTlasLayout = nullptr;
     drawTonemappingLayout = nullptr;
+    drawGiLayout = nullptr;
     fluidResolveLayout = nullptr;
+    fluidVertexDataLayout = nullptr;
     created = false;
 }
 

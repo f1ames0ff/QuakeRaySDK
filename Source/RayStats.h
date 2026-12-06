@@ -32,11 +32,16 @@
 namespace qray
 {
 
-constexpr uint32_t RAY_STATS_CATEGORY_COUNT = 6;
+constexpr uint32_t RAY_STATS_CATEGORY_COUNT = 10;
 
 constexpr uint32_t RAY_STATS_CATEGORY_REFLECTION_REFRACTION = 1;
 
 constexpr uint32_t RAY_STATS_CATEGORY_PARTICLE = 5;
+
+// The world-radiance-cache counters accumulated by volume passes.
+constexpr uint32_t RAY_STATS_CATEGORY_CACHE_HIT = 6;
+constexpr uint32_t RAY_STATS_CATEGORY_CACHE_MISS = 7;
+constexpr uint32_t RAY_STATS_CATEGORY_CACHE_ACTIVE = 8;
 
 class RayStats
 {
@@ -53,10 +58,11 @@ public:
     uint32_t GetRays(uint32_t frameIndex) const;
     void GetRaysPerCategory(uint32_t frameIndex, uint32_t *pOutCounts) const;
 
-    // The slot's raw buffer. The RHI layer wraps each slot's buffer as the ray-stats structured UAV
-    // of the RT passes, so the counters the raygens accumulate are the very ones
-    // GetRays/GetRaysPerCategory read back and Reset clears.
+    // The slot's raw buffers. The RHI layer wraps `GetBuffer` for graphics raygen/compute passes
+    // and `GetAsyncBuffer` for overlapping Async Compute volume passes so neither queue races on
+    // the same VkBuffer. Both are reset in Reset() and summed in GetRays()/GetRaysPerCategory().
     VkBuffer GetBuffer(uint32_t frameIndex) const;
+    VkBuffer GetAsyncBuffer(uint32_t frameIndex) const;
 
 private:
     void CreateBuffers(std::shared_ptr<MemoryAllocator> &allocator);
@@ -67,6 +73,8 @@ private:
 
     std::array<Buffer, MAX_FRAMES_IN_FLIGHT> buffers;
     std::array<void *, MAX_FRAMES_IN_FLIGHT> mapped;
+    std::array<Buffer, MAX_FRAMES_IN_FLIGHT> asyncBuffers;
+    std::array<void *, MAX_FRAMES_IN_FLIGHT> asyncMapped;
 };
 
 }

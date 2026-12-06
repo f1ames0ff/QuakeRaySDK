@@ -39,6 +39,7 @@
 #include "RhiRtGodRaysPass.h"
 #include "RhiRtPrimaryPass.h"
 #include "RhiShadowMapPass.h"
+#include "RhiSubpassTimers.h"
 
 namespace qray
 {
@@ -61,6 +62,7 @@ class RhiLightShaftVolumePass;
 class RhiVolumetricSmokePass;
 class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
+class RhiIdTech8GiPass;
 class RhiRtPrimaryPass;
 class RhiRtReflRefrPass;
 class RhiShadowMapPass;
@@ -263,7 +265,7 @@ public:
             float eccentricity = 0.75f;
             float sunStepScale = 1.0f;
             float lightShaftIntensity = 0.0f;
-            float lightShaftDensity = 0.002f;
+            float lightShaftDensity = 0.08f;
             float lightShaftAlbedo = 1.0f;
             float lightShaftLocalFogScale = 1.0f;
             float lightShaftEmissive[3] = {};
@@ -501,6 +503,7 @@ public:
     ~NvrhiFrameSkeleton() override;
 
     void SetLightShaftVolumePass(RhiLightShaftVolumePass *pPass) { lightShaftVolumePass = pPass; }
+    void SetIdTech8GiPass(RhiIdTech8GiPass *pPass) { idTech8GiPass = pPass; }
     void SetVolumetricSmokePass(RhiVolumetricSmokePass *pPass) { volumetricSmokePass = pPass; }
     void SetGpuParticlePass(RhiGpuParticlePass *pPass) { gpuParticlePass = pPass; }
     void SetSurfaceStainPass(RhiSurfaceStainPass *pPass) { surfaceStainPass = pPass; }
@@ -562,6 +565,8 @@ public:
     // QR_GPU_PASS_COUNT entries in the order of qrGetGpuPassName. Returns false until the first
     // frame's timestamps could be read back (and forever when the timer queries are unavailable).
     bool GetGpuTimings(float *pFrameMs, float *pPassMs) const;
+    bool GetInternalIdTech8GpuTimings(float *pLightGridMs, float *pLightVolumeMs, float *pFroxelsMs) const;
+    void FillIdTech8GpuTimings(QrIdTech8GpuTimings &outTimings) const;
 
 private:
     static nvrhi::Format ConvertSurfaceFormat(VkFormat format);
@@ -616,19 +621,29 @@ private:
                                    const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
                                    float shadowMapVP[16],
                                    float &shadowMapDepthScale) const;
+    struct LightShaftPrepFlags
+    {
+        bool froxelSunActive = false;
+        bool lightShaftsActive = false;
+    };
+
     bool PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *pCommandList,
                                            uint32_t frameIndex,
                                            const SkyFrameInputs &sky,
                                            const ShGlobalUniform *pUniform,
-                                           bool froxelSunActive,
-                                           bool lightShaftsActive,
-                                           RhiRtGodRaysPass::Params &godRaysParams);
+                                           const LightShaftPrepFlags &flags,
+                                           RhiRtGodRaysPass::Params &godRaysParams,
+                                           bool &outFroxelsDispatched);
     bool RecordGodRaysAndLightShafts(nvrhi::ICommandList *pCommandList,
                                      uint32_t frameIndex,
                                      const SkyFrameInputs &sky,
                                      const ShGlobalUniform *pUniform,
                                      const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
-                                     RhiRtGodRaysPass::Params &godRaysParams);
+                                     RhiRtGodRaysPass::Params &godRaysParams,
+                                     bool &outFroxelsDispatched);
+    void RecordDryTransparencyFroxels(nvrhi::ICommandList *pCommandList,
+                                      uint32_t frameIndex,
+                                      const ShGlobalUniform *pUniform);
     bool HasActiveGpuParticles(const SkyFrameInputs &sky) const;
     void InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverlayList, uint32_t frameIndex,
                                     const SkyFrameInputs &sky, bool hasLegacySmoke);
@@ -795,6 +810,7 @@ private:
     RhiShadowMapPass *shadowMapPass = nullptr;
     RhiRtGodRaysPass *godRaysPass = nullptr;
     RhiLightShaftVolumePass *lightShaftVolumePass = nullptr;
+    RhiIdTech8GiPass *idTech8GiPass = nullptr;
     RhiVolumetricSmokePass *volumetricSmokePass = nullptr;
     RhiGpuParticlePass *gpuParticlePass = nullptr;
     RhiSurfaceStainPass *surfaceStainPass = nullptr;
@@ -942,13 +958,84 @@ private:
         GPU_PASS_COUNT
     };
 
+    enum InternalGpuPassIndex
+    {
+        INTERNAL_GPU_PASS_LIGHT_GRID = rhi::IDTECH8_TIMER_LIGHT_GRID,
+        INTERNAL_GPU_PASS_LV_TRACE = rhi::IDTECH8_TIMER_LV_TRACE,
+        INTERNAL_GPU_PASS_LV_SHADE = rhi::IDTECH8_TIMER_LV_SHADE,
+        INTERNAL_GPU_PASS_LV_INTEGRATE = rhi::IDTECH8_TIMER_LV_INTEGRATE,
+        INTERNAL_GPU_PASS_WRC_WARMUP = rhi::IDTECH8_TIMER_WRC_WARMUP,
+        INTERNAL_GPU_PASS_FINAL_GATHER = rhi::IDTECH8_TIMER_FINAL_GATHER,
+        INTERNAL_GPU_PASS_GI_DENOISE = rhi::IDTECH8_TIMER_GI_DENOISE,
+        INTERNAL_GPU_PASS_GI_UPSCALE = rhi::IDTECH8_TIMER_GI_UPSCALE,
+        INTERNAL_GPU_PASS_INDSPEC_HIZ = rhi::IDTECH8_TIMER_INDSPEC_HIZ,
+        INTERNAL_GPU_PASS_INDSPEC_TRACE = rhi::IDTECH8_TIMER_INDSPEC_TRACE,
+        INTERNAL_GPU_PASS_INDSPEC_UPSCALE = rhi::IDTECH8_TIMER_INDSPEC_UPSCALE,
+        INTERNAL_GPU_PASS_SSDO_TRACE = rhi::IDTECH8_TIMER_SSDO_TRACE,
+        INTERNAL_GPU_PASS_SSDO_DENOISE = rhi::IDTECH8_TIMER_SSDO_DENOISE,
+        INTERNAL_GPU_PASS_FROXELS = rhi::IDTECH8_TIMER_FROXELS,
+        INTERNAL_GPU_PASS_COUNT = rhi::IDTECH8_TIMER_COUNT
+    };
+
+    struct AsyncPrepassState
+    {
+        bool lightBuffersPrepared = false;
+        bool lightGridDispatched = false;
+        bool volumeTraceDispatched = false;
+        uint64_t asyncInstance = 0;
+    };
+
+    rhi::SubpassTimerSink MakeSubpassTimerSink(uint32_t frameIndex, bool isComputeQueue);
     void CreateGpuTimers();
-    bool ShouldResetHistory(const SkyFrameInputs &sky, bool &outFilterEnabled) const;
+    void CreateInternalGpuTimers(bool &ready);
+    bool PollInternalGpuTimers(uint32_t frameIndex) const;
+    void ResetPublicGpuTimers(uint32_t frameIndex, nvrhi::ITimerQuery *frameQuery, uint32_t recordedPasses);
+    void ReadAndResetInternalGpuTimers(uint32_t frameIndex, bool complete);
+    bool ShouldResetHistory(const SkyFrameInputs &sky, bool &outFilterEnabled, bool &outResetWorldCaches) const;
     void UpdateHistoryTracking(bool renderUiOnly, bool filterEnabledNow);
     static QrCpuPassIndex CpuPassForGpuPass(uint32_t pass);
     void ReadGpuTimings(uint32_t frameIndex);
     void BeginGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
     void EndGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
+    void BeginInternalGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
+    void EndInternalGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
+    bool PrepareIdTech8LightSet(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                const ShGlobalUniform *pUniform);
+    void RecordIdTech8VolumeAndFroxels(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                       const ShGlobalUniform *pUniform);
+    void RecordIdTech8LightingPrepass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                      const ShGlobalUniform *pUniform);
+    AsyncPrepassState StartAsyncIdTech8Phase1a(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                               const ShGlobalUniform *pUniform,
+                                               const RhiRtPrimaryPass::VertexData &passVertexData);
+    void PrepareTracedRasterSkyPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                    const SkyFrameInputs &sky);
+    void RecordTracedRasterSky(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                               const SkyFrameInputs &sky, const ShGlobalUniform *pUniform);
+    void StartAsyncIdTech8Phase1b(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                  const RhiRtPrimaryPass::VertexData &passVertexData,
+                                  AsyncPrepassState &ioState);
+    void FinishIdTech8Prepass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                              const ShGlobalUniform *pUniform,
+                              const RhiRtPrimaryPass::VertexData &passVertexData,
+                              const AsyncPrepassState &state);
+    uint64_t TryLaunchAsyncSsdoOverlap(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                       const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
+                                       const RhiRtPrimaryPass::VertexData &passVertexData);
+    void RecordDirectAndIndirectPasses(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                       const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
+                                       const RhiRtPrimaryPass::VertexData &passVertexData,
+                                       bool filterEnabled);
+    void RecordIndirectOrIdTech8GiPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                       const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
+                                       const RhiRtPrimaryPass::VertexData &passVertexData,
+                                       bool ssdoAlreadyDispatched);
+    void PrepareComposeIdTech8Gi(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                 const ShGlobalUniform *pUniform);
+    void RecordGradientReprojectIfEnabled(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                          const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
+                                          bool filterEnabled);
+    void ReleaseLightShaftTargetsIfIdle(bool active, bool forceRelease);
     void RecordProceduralSkyPasses(nvrhi::ICommandList *pCommandList,
                                    uint32_t frameIndex,
                                    const ShGlobalUniform *pUniform,
@@ -963,14 +1050,20 @@ private:
     nvrhi::TimerQueryHandle gpuFrameQueries[MAX_FRAMES_IN_FLIGHT];
     nvrhi::TimerQueryHandle gpuPassQueries[MAX_FRAMES_IN_FLIGHT][GPU_PASS_COUNT];
     uint32_t gpuPassMasks[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::TimerQueryHandle internalGpuPassQueries[MAX_FRAMES_IN_FLIGHT][INTERNAL_GPU_PASS_COUNT];
+    uint32_t internalGpuPassMasks[MAX_FRAMES_IN_FLIGHT] = {};
 
     // The most recent timings read back, in milliseconds, with 0.0f for a section that has not run
     // yet since the renderer started.
     float gpuFrameMs = 0.0f;
     float gpuPassMs[GPU_PASS_COUNT] = {};
+    float internalGpuPassMs[INTERNAL_GPU_PASS_COUNT] = {};
     bool gpuTimingValid = false;
+    bool slotUsedAsyncCompute[MAX_FRAMES_IN_FLIGHT] = {};
+    bool lastFrameUsedAsyncCompute = false;
     float lightShaftPrevCamera[3] = {};
     bool lightShaftPrevCameraValid = false;
+    uint32_t lightShaftIdleFrames = 0;
 
     // Set after the one-time warning that there is no ALBEDO wrap to present.
     bool warnedMissingAlbedo = false;

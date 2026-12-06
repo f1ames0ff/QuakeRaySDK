@@ -33,6 +33,7 @@ namespace qray
 
 class Framebuffers;
 class RhiBloomPass;
+class RhiIdTech8GiPass;
 class RhiDistortionPass;
 class RhiLensFlarePass;
 class Tonemapping;
@@ -242,6 +243,9 @@ public:
     bool IsCreated() const { return created; }
 
     void SetBloomPass(RhiBloomPass *pBloom);
+    void SetIdTech8GiPass(RhiIdTech8GiPass *pIdTech8Gi);
+    void SetFinalGatherActive(bool active) { finalGatherActive = active; }
+    void SetVarianceAntilagActive(bool active) { varianceAntilagActive = active; }
     void SetDistortionPass(RhiDistortionPass *pDistortion);
     void SetLensFlarePass(RhiLensFlarePass *pLensFlare);
 
@@ -556,7 +560,30 @@ private:
 
     void RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
                              Target &target,
-                             const ComposeDispatchDims &dims);
+                             const ComposeDispatchDims &dims,
+                             nvrhi::IBindingSet *pGiComposeSet);
+    void RecordGradientDenoisePasses(nvrhi::ICommandList *pCommandList,
+                                     Target &target,
+                                     const ComposeDispatchDims &dims);
+    void RecordAtrousHfPasses(nvrhi::ICommandList *pCommandList,
+                              Target &target,
+                              const ComposeDispatchDims &dims,
+                              nvrhi::IBindingSet *pGiComposeSet);
+    bool CreateAtrousSpecializations();
+    bool CreateFallbackGiComposeLayout();
+    bool CreateFallbackGiComposeSet();
+    bool WrapTonemappingBuffers(const Tonemapping *pTonemapping);
+    nvrhi::IBindingLayout *GetActiveGiComposeLayout() const;
+    nvrhi::IBindingSet *GetGiComposeSetForFrame(uint32_t frameIndex) const;
+    void CaptureGiScreenRadianceIfActive(nvrhi::ICommandList *pCommandList,
+                                         const Target &target,
+                                         uint32_t width,
+                                         uint32_t height);
+    void RecordExposurePasses(nvrhi::ICommandList *pCommandList,
+                              uint32_t frameIndex,
+                              const Target &target,
+                              uint32_t groupsX,
+                              uint32_t groupsY);
 
     void RecordDispatch(nvrhi::ICommandList *pCommandList,
                         nvrhi::IComputePipeline *pPipeline,
@@ -581,6 +608,9 @@ private:
     rhi::RhiFrameContext *frameContext = nullptr;
 
     RhiBloomPass *bloomPass = nullptr;
+    RhiIdTech8GiPass *idTech8GiPass = nullptr;
+    bool finalGatherActive = false;
+    bool varianceAntilagActive = false;
     RhiDistortionPass *distortionPass = nullptr;
     RhiLensFlarePass *lensFlarePass = nullptr;
 
@@ -674,8 +704,12 @@ private:
     nvrhi::SamplerHandle taauHistorySampler;
 
     nvrhi::TextureHandle opticalDummyTexture;
+    nvrhi::TextureHandle giDiffuseDummyTexture;
     nvrhi::SamplerHandle opticalDummySampler;
     bool opticalDummyCleared = false;
+    bool giDiffuseDummyCleared = false;
+    nvrhi::BindingLayoutHandle fallbackGiComposeLayout;
+    nvrhi::BindingSetHandle fallbackGiComposeSet;
     nvrhi::TextureHandle reactiveDummyTexture;
     bool reactiveDummyCleared = false;
     OpticalCaTransition opticalCaTransition;

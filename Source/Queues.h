@@ -48,6 +48,7 @@ public:
     uint32_t GetGraphicsQueueCount() const;
     uint32_t GetComputeQueueCount() const;
     uint32_t GetTransferQueueCount() const;
+    uint32_t GetComputeTimestampValidBits() const;
 
     VkQueue GetGraphics() const;
     VkQueue GetCompute() const;

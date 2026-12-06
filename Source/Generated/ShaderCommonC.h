@@ -41,14 +41,27 @@ namespace qray
 #define BINDING_LIGHT_SOURCES_PREV (1)
 #define BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR (2)
 #define BINDING_LIGHT_SOURCES_INDEX_CUR_TO_PREV (3)
-#define BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS (4)
-#define BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS (5)
-#define BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS (6)
 #define BINDING_LIGHT_SOURCES_TAL_CDF (7)
 #define BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS (8)
 #define BINDING_LIGHT_SOURCES_DTAL_MEMBERS (9)
-#define BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS (10)
-#define BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL (11)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS (12)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS (13)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_HEADER (14)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_SOURCES (15)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS (16)
+#define BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS (17)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES (18)
+#define BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE (19)
+#define BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS (20)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS (21)
+#define BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE (22)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_TAIL (23)
+#define BINDING_LIGHT_SOURCES_Q2_WRC_ACTIVE_CELLS (24)
+#define BINDING_LIGHT_SOURCES_Q2_WRC_INDIRECT_ARGS (25)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL (26)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR (27)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS (28)
+#define BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS (29)
 #define BINDING_DECAL_INSTANCES (0)
 #define BINDING_PORTAL_INSTANCES (0)
 #define BINDING_LPM_PARAMS (0)
@@ -166,7 +179,7 @@ namespace qray
 #define DEBUG_SHOW_FLAG_GOD_RAYS (1 << 9)
 #define DEBUG_SHOW_FLAG_RAY_STATS (1 << 10)
 #define DEBUG_SHOW_FLAG_LUMA (1 << 11)
-#define RAY_STATS_CATEGORY_COUNT (6)
+#define RAY_STATS_CATEGORY_COUNT (10)
 #define MAX_RAY_LENGTH (2.5e5)
 #define MEDIA_TYPE_VACUUM (0)
 #define MEDIA_TYPE_WATER (1)
@@ -184,15 +197,22 @@ namespace qray
 #define LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET (0)
 #define LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET (1)
 #define LIGHT_INDEX_NONE (32767)
-#define Q2_LIGHT_LIST_TAIL_CAPACITY (1048576)
 #define TAL_CDF_LUT_ENTRIES (256)
 #define TAL_CDF_EMPTY_ENTRY (0xFFFFFFFFu)
 #define TAL_CDF_GRID_MAX_SIZE (256)
 #define Q2_MAX_CLUSTERS (8192)
-#define Q2_LIGHT_LIST_MAX_PER_CELL (128)
-#define Q2_LIGHT_LIST_STATS_SIDES (6)
-#define Q2_LIGHT_LIST_STATS_BUFFERS (3)
-#define COMPUTE_Q2_LIGHT_LIST_GROUP_SIZE_X (64)
+#define Q2_LIGHT_GRID_CASCADES (8)
+#define Q2_LIGHT_GRID_DIM (16)
+#define Q2_LIGHT_GRID_CELLS (32768)
+#define Q2_LIGHT_GRID_MAX_IDS_PER_CELL (128)
+#define Q2_LIGHT_GRID_HEADER_WORDS (64)
+#define Q2_LIGHT_GRID_SOURCE_CAPACITY (4096)
+#define Q2_LIGHT_GRID_SOURCE_STRIDE (32)
+#define Q2_LIGHT_GRID_OBB_STRIDE (64)
+#define Q2_LIGHT_GRID_TAIL_STRIDE (8)
+#define Q2_LIGHT_GRID_TAIL_POOL_BASE (4194304)
+#define Q2_LIGHT_GRID_TAIL_POOL_CAPACITY (262144)
+#define Q2_LIGHT_GRID_TAIL_POOL_SENTINEL (65534)
 #define PORTAL_INDEX_NONE (63)
 #define PORTAL_MAX_COUNT (63)
 #define PORTAL_INDEX_MASK (0xFF)
@@ -320,7 +340,7 @@ struct ShGlobalUniform
     uint32_t coreQ2RTX;
     uint32_t q2DepthGradMode;
     float skyNee;
-    uint32_t q2LightStatsMode;
+    uint32_t __padLightStats;
     uint32_t reflRefrEarlyOut;
     uint32_t neeLightSamples;
     float turbWarpStrength;
@@ -352,6 +372,16 @@ struct ShGlobalUniform
     uint32_t __pad8;
     uint32_t __pad9;
     uint32_t __pad10;
+    float lightVolumeParams[4];
+    float lightVolumeLocalParams[32];
+    float radianceCacheParams[4];
+    uint32_t giReservoirParams[4];
+    uint32_t radianceSplitParams[4];
+    uint32_t transparencyFroxelParams[4];
+    float transparencyFroxelBlendParams[4];
+    uint32_t finalGatherParams[4];
+    float ssdoParams[4];
+    uint32_t lightVolumeAtlasParams[4];
     float proceduralSkySunDirRadius[4];
     float proceduralSkySunColorMode[4];
     float proceduralSkyMoonDirRadius[4];
@@ -458,12 +488,27 @@ struct ShDtalMember
     uint32_t reserved[3];
 };
 
-struct ShQ2LightTail
+struct ShLightGridSource
 {
+    float originReach[4];
+    float radius;
+    float power;
     uint32_t lightIndex;
-    uint32_t aliasIndex;
-    float prob;
-    float marginalProb;
+    uint32_t pad;
+};
+
+struct ShLightGridObb
+{
+    float centerFlags[4];
+    float axisXExtent[4];
+    float axisYExtent[4];
+    float axisZExtent[4];
+};
+
+struct ShLightGridTail
+{
+    uint32_t packedIndexAndBeta;
+    float tailInvProb;
 };
 
 struct ShVertPreprocessing

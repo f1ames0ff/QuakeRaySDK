@@ -169,6 +169,47 @@ nvrhi::TextureHandle CreatePlaceholderNoise3D(nvrhi::IDevice *device)
     return tex;
 }
 
+struct SkyInitTextures
+{
+    nvrhi::ITexture *cubemap = nullptr;
+    nvrhi::ITexture *environment = nullptr;
+    nvrhi::ITexture *atmoSky = nullptr;
+    nvrhi::ITexture *atmoTrans = nullptr;
+    nvrhi::ITexture *cosmic = nullptr;
+    nvrhi::ITexture *placeholderCloud = nullptr;
+};
+
+// Initialize all procedural-sky textures into their declared initialState on the graphics queue
+// before any frame renders so async compute Phase 1b never races on UNDEFINED transitions.
+bool InitializeProceduralSkyTextures(nvrhi::IDevice *device, const SkyInitTextures &tex)
+{
+    nvrhi::CommandListHandle initList = device->createCommandList();
+    if (initList == nullptr)
+    {
+        return false;
+    }
+
+    const nvrhi::Color zeroColor(0.0f, 0.0f, 0.0f, 0.0f);
+    initList->open();
+    initList->clearTextureFloat(tex.cubemap, nvrhi::AllSubresources, zeroColor);
+    initList->clearTextureFloat(tex.environment, nvrhi::AllSubresources, zeroColor);
+    initList->clearTextureFloat(tex.atmoSky, nvrhi::AllSubresources, zeroColor);
+    initList->clearTextureFloat(tex.atmoTrans, nvrhi::AllSubresources, zeroColor);
+    initList->clearTextureFloat(tex.cosmic, nvrhi::AllSubresources, zeroColor);
+    if (tex.placeholderCloud != nullptr)
+    {
+        const uint16_t zeroTexel[4] = { 0u, 0u, 0u, 0u };
+        for (uint32_t face = 0u; face < RhiProceduralSkyPass::CUBEMAP_FACE_COUNT; face++)
+        {
+            initList->writeTexture(tex.placeholderCloud, face, 0u, zeroTexel, sizeof(zeroTexel));
+        }
+    }
+    initList->close();
+    device->executeCommandList(initList, nvrhi::CommandQueue::Graphics);
+    device->waitForIdle();
+    return true;
+}
+
 nvrhi::BindingSetHandle CreateSkySet(nvrhi::IDevice *device,
                                      nvrhi::IBindingLayout *pLayout,
                                      const SkySetInputs &inputs)
@@ -426,6 +467,20 @@ bool RhiProceduralSkyPass::CreateTexturesAndSampler(nvrhi::ITexture *pCloudLayer
             LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass cloud placeholder");
             return false;
         }
+    }
+
+    const SkyInitTextures initTextures{
+        cubemapTexture.Get(),
+        environmentTexture.Get(),
+        atmoSkyTexture.Get(),
+        atmoTransTexture.Get(),
+        cosmicCubemapTexture.Get(),
+        placeholderCloudLayer.Get(),
+    };
+    if (!InitializeProceduralSkyTextures(device, initTextures))
+    {
+        LogMessage(print, "Warning: RHI: failed to initialize procedural-sky pass textures");
+        return false;
     }
     return true;
 }

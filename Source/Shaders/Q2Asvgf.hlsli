@@ -146,14 +146,14 @@
 #define Q2_STORAGE_SCALE_HDR 128.0
 
 #define Q2_FLT_ANTILAG_HF 1.0
-#define Q2_FLT_ANTILAG_LF 0.2
+#define Q2_FLT_ANTILAG_LF 0.85
 #define Q2_FLT_ANTILAG_SPEC 2.0
 #define Q2_FLT_ANTILAG_SPEC_MOTION 0.004
 #define Q2_FLT_GRAD_WEAPON 0.25
 #define Q2_MAX_VIEW_DIR_HIT_DIST 32768.0
 
 #define Q2_FLT_MIN_ALPHA_COLOR_HF 0.02
-#define Q2_FLT_MIN_ALPHA_COLOR_LF 0.01
+#define Q2_FLT_MIN_ALPHA_COLOR_LF 0.04
 #define Q2_FLT_MIN_ALPHA_COLOR_SPEC 0.01
 #define Q2_FLT_MIN_ALPHA_MOMENTS_HF 0.01
 #define Q2_FLT_MIN_ALPHA_MOMENTS_SPEC 0.01
@@ -347,6 +347,17 @@ float q2GetGradient(float l_curr, float l_prev)
     ret *= ret; // make small changes less significant
 
     return ret;
+}
+
+float q2GetLFGradientNormalized(float l_curr, float l_prev)
+{
+    const float l_max = max(l_curr, l_prev);
+    if (l_max <= 1e-5)
+    {
+        return 0.0;
+    }
+
+    return saturate(abs(l_curr - l_prev) / l_max);
 }
 
 // Convert a checkerboarded pixel position (left/right fields) to flat-screen position

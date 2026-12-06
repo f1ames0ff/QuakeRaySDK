@@ -175,6 +175,7 @@ def getTargets(arguments):
         return list(arguments)
 
     targets = sorted(glob.glob(SHADERS_FOLDER_PATH + "*.hlsli"))
+    targets += sorted(glob.glob(SHADERS_FOLDER_PATH + "HLSL" + os.sep + "*.hlsl"))
     targets += sorted(glob.glob(PROBES_FOLDER_PATH + "*.probe.comp.hlsl"))
     return [t for t in targets
             if os.sep + "Build" + os.sep not in t and os.sep + "Generated" + os.sep not in t]

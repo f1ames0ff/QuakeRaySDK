@@ -56,6 +56,22 @@ bool RhiCloudShadowBinding::Create(nvrhi::IDevice *pDevice, RhiFrameContext *pFr
     {
         return false;
     }
+
+    // Initialize the 1x1x1 fallback optical-depth texture into NonPixelShaderResource (tau = 0)
+    // on the graphics queue before any async-compute pass binds it.
+    nvrhi::CommandListHandle initList = device->createCommandList();
+    if (initList == nullptr)
+    {
+        return false;
+    }
+    const uint16_t zeroOpticalDepth = 0u;
+    initList->open();
+    initList->writeTexture(fallbackTexture, 0u, 0u, &zeroOpticalDepth,
+                           sizeof(zeroOpticalDepth), sizeof(zeroOpticalDepth));
+    initList->close();
+    device->executeCommandList(initList, nvrhi::CommandQueue::Graphics);
+    device->waitForIdle();
+
     return SetTexture(nullptr, nullptr);
 }
 

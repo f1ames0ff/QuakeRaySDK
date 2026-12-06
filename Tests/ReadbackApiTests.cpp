@@ -28,6 +28,11 @@ static_assert(offsetof(QrFrameReadbackInfo, pDst) == 40 &&
                   offsetof(QrFrameReadbackInfo, frameId) == 48,
               "unexpected QrFrameReadbackInfo layout");
 static_assert(QR_READBACK_FAILED != QR_SUCCESS, "QR_READBACK_FAILED must not alias QR_SUCCESS");
+static_assert(offsetof(QrIdTech8GpuTimings, valid) == 0 &&
+                  offsetof(QrIdTech8GpuTimings, streamlinedComposeMs) == 72 &&
+                  offsetof(QrIdTech8GpuTimings, framebufferAllocatedBytes) == 80 &&
+                  sizeof(QrIdTech8GpuTimings) == 88,
+              "unexpected QrIdTech8GpuTimings C ABI layout");
 
 int main()
 {

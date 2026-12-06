@@ -41,6 +41,11 @@ constexpr uint32_t BLOOM_SRV_SLOT = 0;
 constexpr uint32_t BLOOM_SAMPLER_SLOT = 1;
 constexpr uint32_t BLOOM_DESTINATION_SLOT = 0;
 
+bool IsSupportedBloomSourceFormat(nvrhi::Format format)
+{
+    return format == nvrhi::Format::RGBA16_FLOAT || format == nvrhi::Format::R11G11B10_FLOAT;
+}
+
 struct BloomDownsamplePush
 {
     uint32_t extract;
@@ -105,7 +110,7 @@ nvrhi::BindingLayoutHandle CreateSourceLayout(nvrhi::IDevice *device)
 bool IsValidBloomSource(const nvrhi::TextureDesc &sourceDesc, uint32_t width, uint32_t height)
 {
     return sourceDesc.dimension == nvrhi::TextureDimension::Texture2D &&
-           sourceDesc.format == nvrhi::Format::R11G11B10_FLOAT &&
+           IsSupportedBloomSourceFormat(sourceDesc.format) &&
            sourceDesc.width == width && sourceDesc.height == height;
 }
 
@@ -481,7 +486,7 @@ void RhiBloomPass::Render(nvrhi::ICommandList *pCommandList,
         if (!warnedBadSource)
         {
             warnedBadSource = true;
-            LogMessage(print, "Warning: RHI: the bloom pass needs the render-sized r11g11b10f bloom input");
+            LogMessage(print, "Warning: RHI: the bloom pass needs a render-sized rgba16f or r11g11b10f bloom input");
         }
         return;
     }

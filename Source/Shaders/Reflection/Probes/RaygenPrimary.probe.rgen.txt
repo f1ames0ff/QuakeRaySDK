@@ -2,7 +2,7 @@
 # Toolchain: dxc libdxcompiler.so: 1.9(dev;5049-d72f75ee); spirv-dis SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee9
 === block set 11 binding 0
 
-[0] offset 0 array[6](uint32) stride 4
+[0] offset 0 array[10](uint32) stride 4
 === block set 12 binding 0
 
 [0] offset 0 array[](uint32) stride 4
@@ -145,18 +145,28 @@
 [125] offset 3384 uint32
 [126] offset 3388 uint32
 [127] offset 3392 v4(float32)
-[128] offset 3408 v4(float32)
-[129] offset 3424 v4(float32)
-[130] offset 3440 v4(float32)
-[131] offset 3456 v4(float32)
-[132] offset 3472 v4(float32)
-[133] offset 3488 v4(float32)
-[134] offset 3504 array[4](v4(float32)) stride 16
-[135] offset 3568 array[4](v4(float32)) stride 16
-[136] offset 3632 array[4](v4(float32)) stride 16
-[137] offset 3696 array[4](v4(float32)) stride 16
-[138] offset 3760 array[4](v4(float32)) stride 16
-[139] offset 3824 array[4](v4(float32)) stride 16
+[128] offset 3408 array[8](v4(float32)) stride 16
+[129] offset 3536 v4(float32)
+[130] offset 3552 v4(uint32)
+[131] offset 3568 v4(uint32)
+[132] offset 3584 v4(uint32)
+[133] offset 3600 v4(float32)
+[134] offset 3616 v4(uint32)
+[135] offset 3632 v4(float32)
+[136] offset 3648 v4(uint32)
+[137] offset 3664 v4(float32)
+[138] offset 3680 v4(float32)
+[139] offset 3696 v4(float32)
+[140] offset 3712 v4(float32)
+[141] offset 3728 v4(float32)
+[142] offset 3744 v4(float32)
+[143] offset 3760 v4(float32)
+[144] offset 3776 array[4](v4(float32)) stride 16
+[145] offset 3840 array[4](v4(float32)) stride 16
+[146] offset 3904 array[4](v4(float32)) stride 16
+[147] offset 3968 array[4](v4(float32)) stride 16
+[148] offset 4032 array[4](v4(float32)) stride 16
+[149] offset 4096 array[4](v4(float32)) stride 16
 === block set 3 binding 0
 
 [0] offset 0 v4(float32)
@@ -257,7 +267,7 @@ accelerationstructure
 === descriptor set 0 binding 0: storage class
 UniformConstant
 === descriptor set 1 binding 0
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:Rgba16f
 === descriptor set 1 binding 0: storage class
 UniformConstant
 === descriptor set 1 binding 11
@@ -327,13 +337,13 @@ UniformConstant
 === descriptor set 1 binding 5
 image:2D:0:0:0:2:R32ui
 === descriptor set 1 binding 59
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:R32ui
 === descriptor set 1 binding 59: storage class
 UniformConstant
 === descriptor set 1 binding 5: storage class
 UniformConstant
 === descriptor set 1 binding 61
-image:2D:0:0:0:2:R11fG11fB10f
+image:2D:0:0:0:2:R32ui
 === descriptor set 1 binding 61: storage class
 UniformConstant
 === descriptor set 1 binding 7

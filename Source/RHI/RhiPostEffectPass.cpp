@@ -448,7 +448,7 @@ bool RhiPostEffectPass::CreateBilinearResources()
     uavDesc.width = 1;
     uavDesc.height = 1;
     uavDesc.mipLevels = 1;
-    uavDesc.format = nvrhi::Format::R11G11B10_FLOAT;
+    uavDesc.format = nvrhi::Format::RGBA16_FLOAT;
     uavDesc.isUAV = true;
     uavDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
     uavDesc.keepInitialState = true;

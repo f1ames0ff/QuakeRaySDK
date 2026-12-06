@@ -16,7 +16,9 @@
 //
 
 #include "VulkanDevice.h"
+#include "LightBudget.h"
 #include "QrException.h"
+#include "LightVolume.h"
 #include <qray/gpu_context.h>
 
 #include <atomic>
@@ -415,65 +417,37 @@ QrResult qrUploadDtalGroups(QrInstance qrInstance, const QrDtalGroupUploadBatch 
     return Call(qrInstance, &VulkanDevice::UploadDtalGroups, pUploadInfo);
 }
 
-QrResult qrUploadClusterLightSources(QrInstance qrInstance, const QrClusterLightSourcesUploadInfo *pUploadInfo)
+QrResult qrGetLightGridStats(QrInstance qrInstance, QrLightGridStats *pStats)
 {
-    return Call(qrInstance, &VulkanDevice::UploadClusterLightSources, pUploadInfo);
+    return Call(qrInstance, &VulkanDevice::GetLightGridStats, pStats);
 }
 
-QrResult qrBeginClusterLightSources(QrInstance qrInstance, const QrClusterLightSourcesUploadInfo *pUploadInfo,
-                                    uint32_t sliceCount)
+QrResult qrGetIdTech8GpuTimings(QrInstance qrInstance, QrIdTech8GpuTimings *pTimings)
 {
-    return Call(qrInstance, &VulkanDevice::BeginClusterLightSources, pUploadInfo, sliceCount);
+    return Call(qrInstance, &VulkanDevice::GetIdTech8GpuTimings, pTimings);
 }
 
-QrResult qrRunClusterLightSourceSlice(QrInstance qrInstance, uint32_t slice, uint32_t sliceCount)
+QrResult qrGetLightGridList(QrInstance qrInstance, uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount,
+                            uint32_t *pCount)
 {
-    return Call(qrInstance, &VulkanDevice::RunClusterLightSourceSlice, slice, sliceCount);
+    return Call(qrInstance, &VulkanDevice::GetLightGridList, cell, pLightUniqueIds, maxCount, pCount);
 }
 
-QrResult qrFinishClusterLightSources(QrInstance qrInstance)
+QrResult qrGetLightGridTail(QrInstance qrInstance, uint32_t cell, QrLightGridTailEntry *pEntries,
+                            float *pBeta, uint32_t maxCount, uint32_t *pCount)
 {
-    return Call(qrInstance, &VulkanDevice::FinishClusterLightSources);
+    return Call(qrInstance, &VulkanDevice::GetLightGridTail, cell, pEntries, pBeta, maxCount, pCount);
 }
 
-QrResult qrRunClusterListPublishSlice(QrInstance qrInstance, uint32_t slice, uint32_t sliceCount)
+QrResult qrSetLightGridReachOverrides(QrInstance qrInstance, const uint64_t *pLightUniqueIds,
+                                      const float *pReaches, uint32_t count)
 {
-    return Call(qrInstance, &VulkanDevice::RunClusterListPublishSlice, slice, sliceCount);
+    return Call(qrInstance, &VulkanDevice::SetLightGridReachOverrides, pLightUniqueIds, pReaches, count);
 }
 
-QrResult qrCommitClusterListPublication(QrInstance qrInstance)
+QrResult qrUploadClusterSkyVisibility(QrInstance qrInstance, const QrClusterSkyVisibilityUploadInfo *pUploadInfo)
 {
-    return Call(qrInstance, &VulkanDevice::CommitClusterListPublication);
-}
-
-QrResult qrGetClusterLightStats(QrInstance qrInstance, QrClusterLightStats *pStats)
-{
-    return Call(qrInstance, &VulkanDevice::GetClusterLightStats, pStats);
-}
-
-QrResult qrGetClusterLightGrants(QrInstance qrInstance, uint32_t *pGranted, uint32_t *pDenied,
-                                 uint32_t maxCount, uint32_t *pCount)
-{
-    return Call(qrInstance, &VulkanDevice::GetClusterLightGrants, pGranted, pDenied, maxCount, pCount);
-}
-
-QrResult qrGetClusterLightList(QrInstance qrInstance, uint32_t cluster, uint64_t *pLightUniqueIds,
-                               uint32_t maxCount, uint32_t *pCount)
-{
-    return Call(qrInstance, &VulkanDevice::GetClusterLightList, cluster, pLightUniqueIds, maxCount, pCount);
-}
-
-QrResult qrGetClusterLightTail(QrInstance qrInstance, uint32_t cluster, uint64_t *pLightUniqueIds,
-                               float *pProb, float *pMarginal, uint32_t *pAlias, float *pBeta,
-                               uint32_t maxCount, uint32_t *pCount)
-{
-    return Call(qrInstance, &VulkanDevice::GetClusterLightTail, cluster, pLightUniqueIds, pProb, pMarginal,
-                pAlias, pBeta, maxCount, pCount);
-}
-
-QrResult qrUploadWorldLights(QrInstance qrInstance, const QrWorldLightsUploadInfo *pUploadInfo)
-{
-    return Call(qrInstance, &VulkanDevice::UploadWorldLights, pUploadInfo);
+    return Call(qrInstance, &VulkanDevice::UploadClusterSkyVisibility, pUploadInfo);
 }
 
 QrResult qrCreateMaterial(QrInstance qrInstance, const QrMaterialCreateInfo *pCreateInfo, QrMaterial *pResult)
@@ -793,4 +767,16 @@ const char *qrGetGpuPassName(uint32_t passIndex)
 const char *qrGetResultDescription(QrResult result)
 {
     return QrException::GetQrResultName(result);
+}
+
+bool qray::GetLightMemoryDiagnostics(QrInstance qrInstance, LightMemoryDiagnostics &outDiagnostics)
+{
+    const auto it = G_DEVICES.find(qrInstance);
+    if (it == G_DEVICES.end() || it->second == nullptr)
+    {
+        return false;
+    }
+
+    it->second->GetLightMemoryDiagnostics(outDiagnostics);
+    return true;
 }

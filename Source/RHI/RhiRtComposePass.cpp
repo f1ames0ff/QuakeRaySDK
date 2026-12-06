@@ -18,6 +18,7 @@
 #include "RhiRtComposePass.h"
 
 #include "RhiBloomPass.h"
+#include "RhiIdTech8GiPass.h"
 #include "RhiDistortionPass.h"
 #include "RhiFrameContext.h"
 #include "RhiExposureHistory.h"
@@ -315,7 +316,7 @@ constexpr ComposeBinding GRADIENT_REPROJECT_BINDINGS[GRADIENT_REPROJECT_BINDING_
 };
 
 // CmQ2Adapter: 6 storage images and 16 sampled images.
-constexpr uint32_t ADAPTER_BINDING_COUNT = 22;
+constexpr uint32_t ADAPTER_BINDING_COUNT = 24;
 constexpr ComposeBinding ADAPTER_BINDINGS[ADAPTER_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_S_H,     true, false }, //  73  framebufQ2ColorLF_SH
@@ -340,6 +341,8 @@ constexpr ComposeBinding ADAPTER_BINDINGS[ADAPTER_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_FOG_ACCUM,         false, false }, // 214  framebufQ2FogAccum_Sampled
     { FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS,     false, false }, // 239  framebufQ2GradSmplPos_Sampled
     { FB_IMAGE_INDEX_Q2_SUBSURFACE,        false, false }, // 267  framebufQ2Subsurface_Sampled
+    { FB_IMAGE_INDEX_SCREEN_EMIS_R_T,      false, false }, // 185  framebufScreenEmisRT_Sampled
+    { FB_IMAGE_INDEX_VIEW_DIRECTION,       false, false }, // 147  framebufViewDirection_Sampled
 };
 
 // CmQ2GradientImg: 4 storage images and 8 sampled images. The A4.5 pair fix reads
@@ -347,7 +350,7 @@ constexpr ComposeBinding ADAPTER_BINDINGS[ADAPTER_BINDING_COUNT] =
 // dead-stripped; restoring the gradient sample's current-frame normal & MR adds UAV writes for
 // `framebufNormal` and `framebufMetallicRoughness` plus SRV reads for `framebufQ2BaseColor` and
 // `framebufQ2Metallic` (12 items total).
-constexpr uint32_t GRADIENT_IMG_BINDING_COUNT = 16;
+constexpr uint32_t GRADIENT_IMG_BINDING_COUNT = 19;
 constexpr ComposeBinding GRADIENT_IMG_BINDINGS[GRADIENT_IMG_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_NORMAL,                true, false }, //   3  framebufNormal
@@ -357,11 +360,14 @@ constexpr ComposeBinding GRADIENT_IMG_BINDINGS[GRADIENT_IMG_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_GRAD_L_F_PING,      true, false }, // 111  framebufQ2GradLFPing
     { FB_IMAGE_INDEX_Q2_GRAD_H_F_SPEC_PING, true, false }, // 113  framebufQ2GradHFSpecPing
     { FB_IMAGE_INDEX_MOTION,                false, false }, // 137  framebufMotion_Sampled
+    { FB_IMAGE_INDEX_THROUGHPUT,            false, false }, // 150  framebufThroughput_Sampled
     { FB_IMAGE_INDEX_Q2_GRAD_SAVED_SURF_POS, false, false }, // 171  framebufQ2GradSavedSurfPos_Sampled
     { FB_IMAGE_INDEX_Q2_GRAD_SAVED_VIEW_DIR, false, false }, // 173  framebufQ2GradSavedViewDir_Sampled
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_S_H,      false, false }, // 197  framebufQ2ColorLF_SH_Sampled
     { FB_IMAGE_INDEX_Q2_COLOR_H_F,          false, false }, // 201  framebufQ2ColorHF_Sampled
     { FB_IMAGE_INDEX_Q2_COLOR_SPEC,         false, false }, // 203  framebufQ2ColorSpec_Sampled
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH,         false, false }, // 205  framebufQ2ViewDepth_Sampled
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH_PREV,    false, false }, // 206  framebufQ2ViewDepth_Prev_Sampled
     { FB_IMAGE_INDEX_Q2_BASE_COLOR,         false, false }, // 207  framebufQ2BaseColor_Sampled
     { FB_IMAGE_INDEX_Q2_METALLIC,           false, false }, // 209  framebufQ2Metallic_Sampled
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_L_F_S_H_PREV, false, false }, // 216 framebufQ2HistColorLF_SH_Prev_Sampled
@@ -424,10 +430,10 @@ constexpr ComposeBinding TEMPORAL_BINDINGS[TEMPORAL_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS,           false, false }, // 239  framebufQ2GradSmplPos_Sampled
 };
 
-// CmQ2AtrousLF: 4 storage images and 3 sampled images; the A4.5 pair fix reads the ping/pong LF
-// pair through its storage images, so the measured item count is 7 instead of the pre-fix 11. The
+// CmQ2AtrousLF: 4 storage images and 4 sampled images; the A4.5 pair fix reads the ping/pong LF
+// pair through its storage images, so the measured item count is 8 instead of the pre-fix 12. The
 // same 4-byte push constant carries the iteration, dispatched at 1/3 resolution.
-constexpr uint32_t ATROUS_LF_BINDING_COUNT = 7;
+constexpr uint32_t ATROUS_LF_BINDING_COUNT = 8;
 constexpr ComposeBinding ATROUS_LF_BINDINGS[ATROUS_LF_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H,     true, false }, // 101  framebufQ2AtrousPingLF_SH
@@ -436,6 +442,7 @@ constexpr ComposeBinding ATROUS_LF_BINDINGS[ATROUS_LF_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_ATROUS_PONG_L_F_C_O_C_G, true, false }, // 104  framebufQ2AtrousPongLF_COCG
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY,            false, false }, // 129  framebufNormalGeometry_Sampled
     { FB_IMAGE_INDEX_DEPTH_GRAD,                 false, false }, // 135  framebufDepthGrad_Sampled
+    { FB_IMAGE_INDEX_SURFACE_POSITION,           false, false }, // 143  framebufSurfacePosition_Sampled
     { FB_IMAGE_INDEX_Q2_VIEW_DEPTH,              false, false }, // 205  framebufQ2ViewDepth_Sampled
 };
 
@@ -443,7 +450,7 @@ constexpr ComposeBinding ATROUS_LF_BINDINGS[ATROUS_LF_BINDING_COUNT] =
 // fields through their storage images, so the measured item count is 23 instead of the pre-fix 30.
 // The iteration is the shader's specialization constant, so the module dispatches four
 // specialized pipelines.
-constexpr uint32_t ATROUS_BINDING_COUNT = 28;
+constexpr uint32_t ATROUS_BINDING_COUNT = 29;
 constexpr ComposeBinding ATROUS_BINDINGS[ATROUS_BINDING_COUNT] =
 {
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_H_F,          true, false }, //  95  framebufQ2HistColorHF
@@ -474,6 +481,7 @@ constexpr ComposeBinding ATROUS_BINDINGS[ATROUS_BINDING_COUNT] =
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H,     false, false }, // 225  framebufQ2AtrousPingLF_SH_Sampled
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, false, false }, // 227  framebufQ2AtrousPingLF_COCG_Sampled
     { FB_IMAGE_INDEX_Q2_SUBSURFACE,              false, false }, // 267  framebufQ2Subsurface_Sampled
+    { FB_IMAGE_INDEX_SCREEN_EMIS_R_T,            false, false }, // 185  framebufScreenEmisRT_Sampled
 };
 
 // CmQ2Interleave: 1 storage image and 2 sampled images.
@@ -641,10 +649,15 @@ constexpr uint32_t FindComposeImage(FramebufferImageIndex image)
 // The extent the engine gives one union image at the passed resolution
 // (`Framebuffers::GetFramebufSize`, Framebuffers.cpp:628-692); every wrap has to match it, because
 // the shaders access the images at these sizes.
-VkExtent2D GetComposeImageExtent(const ComposeImage &entry,
+VkExtent2D GetComposeImageExtent(const Framebuffers &framebuffers,
+                                 const ComposeImage &entry,
                                  uint32_t width, uint32_t height,
                                  uint32_t upscaledWidth, uint32_t upscaledHeight)
 {
+    if (framebuffers.IsLazyStubImage(entry.image))
+    {
+        return { 1u, 1u };
+    }
     switch (entry.size)
     {
         case ComposeImageSize::Half:
@@ -757,7 +770,7 @@ constexpr bool AreComposeImagesDistinct()
 // it is the image this module really moves to read-only and has to move back; 63/89 are bound by no
 // compose set, and their requirement is a same-state UnorderedAccess barrier that names the
 // god-rays module's hand-off (the class comment's contract), not a transition.
-constexpr uint32_t COMPOSE_RESTORE_COUNT = 37;
+constexpr uint32_t COMPOSE_RESTORE_COUNT = 38;
 constexpr FramebufferImageIndex COMPOSE_RESTORE_IMAGES[COMPOSE_RESTORE_COUNT] =
 {
     FB_IMAGE_INDEX_SURFACE_POSITION,
@@ -797,6 +810,7 @@ constexpr FramebufferImageIndex COMPOSE_RESTORE_IMAGES[COMPOSE_RESTORE_COUNT] =
     FB_IMAGE_INDEX_Q2_GRAD_H_F_SPEC_PONG,
     FB_IMAGE_INDEX_Q2_SUBSURFACE,
     FB_IMAGE_INDEX_Q2_SSS_DIFFUSE,
+    FB_IMAGE_INDEX_VIEW_DIRECTION,
 };
 
 constexpr uint32_t CHAIN_RESTORE_COUNT = 70;
@@ -1515,6 +1529,11 @@ void RhiRtComposePass::SetBloomPass(RhiBloomPass *pBloom)
     bloomPass = pBloom;
 }
 
+void RhiRtComposePass::SetIdTech8GiPass(RhiIdTech8GiPass *pIdTech8Gi)
+{
+    idTech8GiPass = pIdTech8Gi;
+}
+
 void RhiRtComposePass::SetDistortionPass(RhiDistortionPass *pDistortion)
 {
     distortionPass = pDistortion;
@@ -1587,6 +1606,11 @@ RhiRtComposePass::~RhiRtComposePass()
 
     opticalDummySampler = nullptr;
     opticalDummyTexture = nullptr;
+    giDiffuseDummyTexture = nullptr;
+    opticalDummyCleared = false;
+    giDiffuseDummyCleared = false;
+    fallbackGiComposeSet = nullptr;
+    fallbackGiComposeLayout = nullptr;
     reactiveDummyTexture = nullptr;
 
     for (nvrhi::ComputePipelineHandle &pipeline : atrousPipelines)
@@ -1773,6 +1797,11 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
         pushConstantLayout = device->createBindingLayout(desc);
     }
 
+    if (!CreateFallbackGiComposeLayout())
+    {
+        return false;
+    }
+
     {
         nvrhi::BindingLayoutDesc desc;
         desc.visibility = nvrhi::ShaderType::Compute;
@@ -1876,25 +1905,17 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     // rewrites the same VkSpecializationInfo per pipeline, Q2Denoiser.cpp:214-239); the derived
     // handles keep a reference to the base, which owns the module (vulkan-shader.cpp:63-79), so the
     // module keeps all five alive.
-    for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
+    if (!CreateAtrousSpecializations())
     {
-        const nvrhi::ShaderSpecialization specialization =
-            nvrhi::ShaderSpecialization::UInt32(0, i);
-
-        atrousIterationShaders[i] =
-            device->createShaderSpecialization(atrousShader.Get(), &specialization, 1);
-
-        if (atrousIterationShaders[i] == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to specialize the compose pass HF atrous shader");
-            return false;
-        }
+        return false;
     }
+
+    nvrhi::IBindingLayout *const activeGiComposeLayout = GetActiveGiComposeLayout();
 
     gradientReprojectPipeline = CreateComposePipeline(device, gradientReprojectShader,
                                                       { gradientReprojectFramebufferLayout, uniformLayout });
     adapterPipeline = CreateComposePipeline(device, adapterShader,
-                                            { adapterFramebufferLayout, uniformLayout });
+                                            { adapterFramebufferLayout, uniformLayout, activeGiComposeLayout });
     gradientImgPipeline = CreateComposePipeline(device, gradientImgShader,
                                                 { gradientImgFramebufferLayout, uniformLayout });
     gradientAtrousPipeline = CreateComposePipeline(device, gradientAtrousShader,
@@ -1909,7 +1930,8 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
     for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
     {
         atrousPipelines[i] = CreateComposePipeline(device, atrousIterationShaders[i],
-                                                   { atrousFramebufferLayout, uniformLayout });
+                                                   { atrousFramebufferLayout, uniformLayout,
+                                                     activeGiComposeLayout });
     }
 
     interleavePipeline = CreateComposePipeline(device, interleaveShader,
@@ -1953,72 +1975,9 @@ bool RhiRtComposePass::Create(nvrhi::IDevice *pDevice,
         }
     }
 
-    // The engine's per-slot `ShTonemapping` buffers as module-owned native wraps, and the two sets
-    // over each. What the wrap has to declare, measured in the pinned NVRHI:
-    //  - `structStride != 0` for either structured kind (validation-device.cpp:1693-1699), which the
-    //    backend also asserts when the set is created (vulkan-resource-bindings.cpp:535-536);
-    //  - `canHaveUAVs` for the StructuredBuffer_UAV of the exposure pair
-    //    (validation-device.cpp:1709-1713);
-    //  - `initialState = UnorderedAccess` with `keepInitialState = true`: the exposure pair writes
-    //    the buffer on every list and the final composition reads it later in the same list, so the
-    //    slot starts in the state the first UAV binding requires. A buffer has no image layout, so
-    //    the choice only decides the direction of the memory-dependency barriers; the raster mode's
-    //    separate SRV wrap (NvrhiFrameSkeleton::PrepareWorld) is never alive at the same time.
-    // The engine buffer is created once in the Tonemapping constructor and `OnShaderReload` only
-    // rebuilds its pipelines, so the wraps and the sets never have to follow a handle change.
+    if (!WrapTonemappingBuffers(pTonemapping))
     {
-        const uint32_t elementSize = pTonemapping->GetElementSize();
-
-        if (elementSize == 0)
-        {
-            LogMessage(print, "Warning: RHI: the engine tonemapping buffer has no element size");
-            return false;
-        }
-
-        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-        {
-            const uint64_t bufferHandle =
-                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pTonemapping->GetBuffer(i)));
-
-            if (bufferHandle == 0)
-            {
-                LogMessage(print, "Warning: RHI: the engine tonemapping buffer is null");
-                return false;
-            }
-
-            nvrhi::BufferDesc desc;
-            desc.byteSize = elementSize;
-            desc.structStride = elementSize;
-            desc.canHaveUAVs = true;
-            desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-            desc.keepInitialState = true;
-            desc.debugName = "RhiRtComposePass tonemapping wrap " + std::to_string(i);
-
-            tonemappingBuffers[i] = device->createHandleForNativeBuffer(
-                nvrhi::ObjectTypes::VK_Buffer, nvrhi::Object(bufferHandle), desc);
-
-            if (tonemappingBuffers[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to wrap the engine tonemapping buffer");
-                return false;
-            }
-
-            nvrhi::BindingSetDesc uavSetDesc;
-            uavSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-                BINDING_LUM_HISTOGRAM, tonemappingBuffers[i]));
-            tonemappingUavSets[i] = device->createBindingSet(uavSetDesc, tonemappingUavLayout);
-
-            nvrhi::BindingSetDesc srvSetDesc;
-            srvSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
-                BINDING_LUM_HISTOGRAM, tonemappingBuffers[i]));
-            tonemappingSrvSets[i] = device->createBindingSet(srvSetDesc, tonemappingSrvLayout);
-
-            if (tonemappingUavSets[i] == nullptr || tonemappingSrvSets[i] == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to create a compose pass tonemapping binding set");
-                return false;
-            }
-        }
+        return false;
     }
 
     // The one real empty set the average's position 0 and the final composition's position 3 bind.
@@ -2111,6 +2070,22 @@ bool RhiRtComposePass::CreateDummyResources()
             LogMessage(print, "Warning: RHI: failed to create the compose pass optical dummy");
             return false;
         }
+
+        nvrhi::TextureDesc giDiffDesc = desc;
+        giDiffDesc.format = nvrhi::Format::R32_UINT;
+        giDiffDesc.debugName = "RhiRtComposePass GI diffuse dummy (1x1)";
+        giDiffuseDummyTexture = rhi::createTexture(device, giDiffDesc, giDiffDesc.debugName);
+        if (giDiffuseDummyTexture == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the compose pass GI diffuse dummy");
+            return false;
+        }
+        giDiffuseDummyCleared = false;
+
+        if (!CreateFallbackGiComposeSet())
+        {
+            return false;
+        }
     }
 
     {
@@ -2138,6 +2113,171 @@ bool RhiRtComposePass::CreateDummyResources()
     }
 
     return true;
+}
+
+bool RhiRtComposePass::CreateFallbackGiComposeLayout()
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+    for (uint32_t b = 0; b < 3; b++)
+    {
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(b));
+    }
+    fallbackGiComposeLayout = device->createBindingLayout(desc);
+    if (fallbackGiComposeLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the compose fallback GI binding layout");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::CreateFallbackGiComposeSet()
+{
+    nvrhi::BindingSetDesc giFallbackDesc;
+    giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, giDiffuseDummyTexture));
+    giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, opticalDummyTexture));
+    giFallbackDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, opticalDummyTexture));
+    fallbackGiComposeSet = device->createBindingSet(giFallbackDesc, fallbackGiComposeLayout);
+    if (fallbackGiComposeSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the compose fallback GI binding set");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtComposePass::WrapTonemappingBuffers(const Tonemapping *pTonemapping)
+{
+    // The engine's per-slot `ShTonemapping` buffers as module-owned native wraps, and the two sets
+    // over each. What the wrap has to declare, measured in the pinned NVRHI:
+    //  - `structStride != 0` for either structured kind (validation-device.cpp:1693-1699), which the
+    //    backend also asserts when the set is created (vulkan-resource-bindings.cpp:535-536);
+    //  - `canHaveUAVs` for the StructuredBuffer_UAV of the exposure pair
+    //    (validation-device.cpp:1709-1713);
+    //  - `initialState = UnorderedAccess` with `keepInitialState = true`: the exposure pair writes
+    //    the buffer on every list and the final composition reads it later in the same list, so the
+    //    slot starts in the state the first UAV binding requires. A buffer has no image layout, so
+    //    the choice only decides the direction of the memory-dependency barriers; the raster mode's
+    //    separate SRV wrap (NvrhiFrameSkeleton::PrepareWorld) is never alive at the same time.
+    // The engine buffer is created once in the Tonemapping constructor and `OnShaderReload` only
+    // rebuilds its pipelines, so the wraps and the sets never have to follow a handle change.
+    const uint32_t elementSize = pTonemapping->GetElementSize();
+
+    if (elementSize == 0)
+    {
+        LogMessage(print, "Warning: RHI: the engine tonemapping buffer has no element size");
+        return false;
+    }
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        const uint64_t bufferHandle =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(pTonemapping->GetBuffer(i)));
+
+        if (bufferHandle == 0)
+        {
+            LogMessage(print, "Warning: RHI: the engine tonemapping buffer is null");
+            return false;
+        }
+
+        nvrhi::BufferDesc desc;
+        desc.byteSize = elementSize;
+        desc.structStride = elementSize;
+        desc.canHaveUAVs = true;
+        desc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        desc.keepInitialState = true;
+        desc.debugName = "RhiRtComposePass tonemapping wrap " + std::to_string(i);
+
+        tonemappingBuffers[i] = device->createHandleForNativeBuffer(
+            nvrhi::ObjectTypes::VK_Buffer, nvrhi::Object(bufferHandle), desc);
+
+        if (tonemappingBuffers[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to wrap the engine tonemapping buffer");
+            return false;
+        }
+
+        nvrhi::BindingSetDesc uavSetDesc;
+        uavSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
+            BINDING_LUM_HISTOGRAM, tonemappingBuffers[i]));
+        tonemappingUavSets[i] = device->createBindingSet(uavSetDesc, tonemappingUavLayout);
+
+        nvrhi::BindingSetDesc srvSetDesc;
+        srvSetDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
+            BINDING_LUM_HISTOGRAM, tonemappingBuffers[i]));
+        tonemappingSrvSets[i] = device->createBindingSet(srvSetDesc, tonemappingSrvLayout);
+
+        if (tonemappingUavSets[i] == nullptr || tonemappingSrvSets[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create a compose pass tonemapping binding set");
+            return false;
+        }
+    }
+
+    return true;
+}
+
+nvrhi::IBindingLayout *RhiRtComposePass::GetActiveGiComposeLayout() const
+{
+    if (idTech8GiPass != nullptr && idTech8GiPass->GetComposeBindingLayout() != nullptr)
+    {
+        return idTech8GiPass->GetComposeBindingLayout();
+    }
+    return fallbackGiComposeLayout.Get();
+}
+
+nvrhi::IBindingSet *RhiRtComposePass::GetGiComposeSetForFrame(uint32_t frameIndex) const
+{
+    if (idTech8GiPass != nullptr && idTech8GiPass->IsCreated())
+    {
+        nvrhi::BindingSetHandle set = idTech8GiPass->GetComposeBindingSet(frameIndex);
+        if (set != nullptr)
+        {
+            return set.Get();
+        }
+    }
+    return fallbackGiComposeSet.Get();
+}
+
+void RhiRtComposePass::CaptureGiScreenRadianceIfActive(nvrhi::ICommandList *pCommandList,
+                                                     const Target &target,
+                                                     uint32_t width,
+                                                     uint32_t height)
+{
+    if (finalGatherActive && idTech8GiPass != nullptr)
+    {
+        idTech8GiPass->CaptureScreenRadiance(
+            pCommandList, target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get(), width, height);
+    }
+}
+
+void RhiRtComposePass::RecordExposurePasses(nvrhi::ICommandList *pCommandList,
+                                            uint32_t frameIndex,
+                                            const Target &target,
+                                            uint32_t groupsX,
+                                            uint32_t groupsY)
+{
+    if (previousExposureSlot < MAX_FRAMES_IN_FLIGHT && previousExposureSlot != frameIndex)
+    {
+        rhi::transferExposureHistory(pCommandList, tonemappingBuffers[previousExposureSlot],
+                                     tonemappingBuffers[frameIndex]);
+    }
+    else if (previousExposureSlot >= MAX_FRAMES_IN_FLIGHT)
+    {
+        const uint32_t reset = 1;
+        pCommandList->writeBuffer(tonemappingBuffers[frameIndex], &reset, sizeof(reset), offsetof(ShTonemapping, resetCurve));
+    }
+
+    RecordDispatch(pCommandList, histogramPipeline,
+                   { target.histogramSet, target.uniformSet, tonemappingUavSets[frameIndex] },
+                   groupsX, groupsY, 1);
+    RecordDispatch(pCommandList, averagePipeline,
+                   { emptySet, target.uniformSet, tonemappingUavSets[frameIndex] },
+                   1, 1, 1);
+
+    previousExposureSlot = frameIndex;
 }
 
 RhiRtComposePass::Target *RhiRtComposePass::PrepareFrame(nvrhi::ICommandList *pCommandList,
@@ -2216,7 +2356,7 @@ RhiRtComposePass::Target *RhiRtComposePass::PrepareFrame(nvrhi::ICommandList *pC
         }
 
         const VkExtent2D expectedExtent =
-            GetComposeImageExtent(COMPOSE_IMAGES[i], width, height, upscaledWidth, upscaledHeight);
+            GetComposeImageExtent(*pFramebuffers, COMPOSE_IMAGES[i], width, height, upscaledWidth, upscaledHeight);
 
         if (imageExtents[i].width != expectedExtent.width || imageExtents[i].height != expectedExtent.height)
         {
@@ -2341,6 +2481,14 @@ void RhiRtComposePass::EnsureDummyTexturesCleared(nvrhi::ICommandList *pCommandL
         pCommandList->setTextureState(opticalDummyTexture, nvrhi::AllSubresources,
                                       nvrhi::ResourceStates::NonPixelShaderResource);
         opticalDummyCleared = true;
+    }
+
+    if (!giDiffuseDummyCleared && giDiffuseDummyTexture != nullptr)
+    {
+        pCommandList->clearTextureUInt(giDiffuseDummyTexture, nvrhi::AllSubresources, 0u);
+        pCommandList->setTextureState(giDiffuseDummyTexture, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::NonPixelShaderResource);
+        giDiffuseDummyCleared = true;
     }
 
     EnsureReactiveDummyCleared(pCommandList);
@@ -2587,12 +2735,17 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
         groupsX, groupsY, temporalGroupsX, temporalGroupsY, gradientGroupsX, gradientGroupsY
     };
 
-    RecordDispatch(pCommandList, adapterPipeline, { target.adapterSet, target.uniformSet },
+    // The adapter always runs; it dispatches by the switch itself (CmQ2Adapter.comp.hlsl:193-213),
+    // so it either composites the raw ReSTIR signal into Q2_COLOR or anti-fireflies it into the
+    // ASVGF channel images the chain below filters (Q2Denoiser.cpp:410-426).
+    nvrhi::IBindingSet *const giComposeSet = GetGiComposeSetForFrame(inputs.frameIndex);
+
+    RecordDispatch(pCommandList, adapterPipeline, { target.adapterSet, target.uniformSet, giComposeSet },
                    groupsX, groupsY, 1);
 
     if (inputs.filterEnabled)
     {
-        RecordAsvgfDenoiser(pCommandList, target, dims);
+        RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSet);
     }
 
     RecordDispatch(pCommandList, interleavePipeline, { target.interleaveSet, target.uniformSet },
@@ -2600,26 +2753,7 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
 
     RecordSssBlur(pCommandList, target, groupsX, groupsY);
 
-    if (previousExposureSlot < MAX_FRAMES_IN_FLIGHT && previousExposureSlot != inputs.frameIndex)
-    {
-        rhi::transferExposureHistory(pCommandList, tonemappingBuffers[previousExposureSlot],
-                                     tonemappingBuffers[inputs.frameIndex]);
-    }
-    else if (previousExposureSlot >= MAX_FRAMES_IN_FLIGHT)
-    {
-        const uint32_t reset = 1;
-        pCommandList->writeBuffer(tonemappingBuffers[inputs.frameIndex], &reset, sizeof(reset),
-                                  offsetof(ShTonemapping, resetCurve));
-    }
-
-    RecordDispatch(pCommandList, histogramPipeline,
-                   { target.histogramSet, target.uniformSet, tonemappingUavSets[inputs.frameIndex] },
-                   groupsX, groupsY, 1);
-    RecordDispatch(pCommandList, averagePipeline,
-                   { emptySet, target.uniformSet, tonemappingUavSets[inputs.frameIndex] },
-                   1, 1, 1);
-
-    previousExposureSlot = inputs.frameIndex;
+    RecordExposurePasses(pCommandList, inputs.frameIndex, target, groupsX, groupsY);
 
     RecordDispatch(pCommandList, checkerboardPipeline, { target.checkerboardSet, target.uniformSet },
                    groupsX, groupsY, 1);
@@ -2636,6 +2770,8 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
 
     RecordDispatch(pCommandList, prepareHdrPipeline, { target.prepareHdrSet, target.uniformSet },
                    groupsX, groupsY, 1);
+
+    CaptureGiScreenRadianceIfActive(pCommandList, target, inputs.width, inputs.height);
 
     if (inputs.glassBlurEnabled)
     {
@@ -2703,77 +2839,106 @@ void RhiRtComposePass::Render(nvrhi::ICommandList *pCommandList,
     Render(inputs);
 }
 
-void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
-                                           Target &target,
-                                           const ComposeDispatchDims &dims)
+bool RhiRtComposePass::CreateAtrousSpecializations()
 {
-    // The ASVGF chain of the legacy `Denoise` (Q2Denoiser.cpp:438-597), between the adapter and
-    // the interleave. Its first consumer of the temporal result is the LF a-trous, and the HF
-    // a-trous composite writes Q2_COLOR, which the interleave then resolves.
+    for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
+    {
+        const nvrhi::ShaderSpecialization specialization =
+            nvrhi::ShaderSpecialization::UInt32(0, i);
+        atrousIterationShaders[i] =
+            device->createShaderSpecialization(atrousShader.Get(), &specialization, 1);
+        if (atrousIterationShaders[i] == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to specialize the compose pass HF atrous shader");
+            return false;
+        }
+    }
+    return true;
+}
+
+void RhiRtComposePass::RecordGradientDenoisePasses(nvrhi::ICommandList *pCommandList,
+                                                   Target &target,
+                                                   const ComposeDispatchDims &dims)
+{
+    if (varianceAntilagActive)
+    {
+        return;
+    }
+
     RecordDispatch(pCommandList, gradientImgPipeline,
                    { target.gradientImgSet, target.uniformSet },
                    dims.gradientGroupsX, dims.gradientGroupsY, 1);
 
-    // Seven gradient a-trous iterations at 1/3 resolution, the iteration in the 4-byte push
-    // constant. The writes of each dispatch are required in UnorderedAccess, which is the
-    // same-state UAV barrier of the next iteration's read (see the class comment); the last
-    // iteration's write is ordered by the temporal set's own transition.
-    for (uint32_t i = 0; i < GRADIENT_ATROUS_ITERATION_COUNT; i++)
+    const uint32_t gradIters = finalGatherActive ? 3u : GRADIENT_ATROUS_ITERATION_COUNT;
+    for (uint32_t i = 0; i < gradIters; i++)
     {
         RecordDispatch(pCommandList, gradientAtrousPipeline,
                        { target.gradientAtrousSet, target.uniformSet },
                        dims.gradientGroupsX, dims.gradientGroupsY, 1, &i);
 
-        if (i + 1 < GRADIENT_ATROUS_ITERATION_COUNT)
+        if (i + 1 < gradIters)
         {
             const FramebufferImageIndex *const writes = GRADIENT_ATROUS_WRITES[i % 2];
-
             for (uint32_t j = 0; j < GRADIENT_ATROUS_WRITE_COUNT; j++)
             {
                 RequireImageUnorderedAccess(pCommandList, target, writes[j]);
             }
         }
     }
+}
 
-    // The temporal accumulation over the frame's render size, `[numthreads(24, 12, 1)]`.
-    RecordDispatch(pCommandList, temporalPipeline, { target.temporalSet, target.uniformSet },
-                   dims.temporalGroupsX, dims.temporalGroupsY, 1);
-
-    // Four LF a-trous iterations at 1/3 resolution (push-constant iteration).
-    for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
-    {
-        RecordDispatch(pCommandList, atrousLfPipeline,
-                       { target.atrousLfSet, target.uniformSet },
-                       dims.gradientGroupsX, dims.gradientGroupsY, 1, &i);
-
-        if (i + 1 < COMPUTE_SVGF_ATROUS_ITERATION_COUNT)
-        {
-            const FramebufferImageIndex *const writes = ATROUS_LF_WRITES[i % 2];
-
-            for (uint32_t j = 0; j < ATROUS_LF_WRITE_COUNT; j++)
-            {
-                RequireImageUnorderedAccess(pCommandList, target, writes[j]);
-            }
-        }
-    }
-
-    // Four HF/SPEC a-trous iterations over the render size, the iteration baked into each
-    // pipeline's specialization; the fourth composites Q2_COLOR.
+void RhiRtComposePass::RecordAtrousHfPasses(nvrhi::ICommandList *pCommandList,
+                                            Target &target,
+                                            const ComposeDispatchDims &dims,
+                                            nvrhi::IBindingSet *pGiComposeSet)
+{
     for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
     {
         RecordDispatch(pCommandList, atrousPipelines[i],
-                       { target.atrousSet, target.uniformSet }, dims.groupsX, dims.groupsY, 1);
+                       { target.atrousSet, target.uniformSet, pGiComposeSet },
+                       dims.groupsX, dims.groupsY, 1);
 
         if (i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT - 1)
         {
             const FramebufferImageIndex *const writes = ATROUS_WRITES[i];
-
             for (uint32_t j = 0; j < ATROUS_WRITE_COUNT; j++)
             {
                 RequireImageUnorderedAccess(pCommandList, target, writes[j]);
             }
         }
     }
+}
+
+void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
+                                           Target &target,
+                                           const ComposeDispatchDims &dims,
+                                           nvrhi::IBindingSet *pGiComposeSet)
+{
+    RecordGradientDenoisePasses(pCommandList, target, dims);
+
+    RecordDispatch(pCommandList, temporalPipeline, { target.temporalSet, target.uniformSet },
+                   dims.temporalGroupsX, dims.temporalGroupsY, 1);
+
+    if (!finalGatherActive)
+    {
+        for (uint32_t i = 0; i < COMPUTE_SVGF_ATROUS_ITERATION_COUNT; i++)
+        {
+            RecordDispatch(pCommandList, atrousLfPipeline,
+                           { target.atrousLfSet, target.uniformSet },
+                           dims.gradientGroupsX, dims.gradientGroupsY, 1, &i);
+
+            if (i + 1 < COMPUTE_SVGF_ATROUS_ITERATION_COUNT)
+            {
+                const FramebufferImageIndex *const writes = ATROUS_LF_WRITES[i % 2];
+                for (uint32_t j = 0; j < ATROUS_LF_WRITE_COUNT; j++)
+                {
+                    RequireImageUnorderedAccess(pCommandList, target, writes[j]);
+                }
+            }
+        }
+    }
+
+    RecordAtrousHfPasses(pCommandList, target, dims, pGiComposeSet);
 }
 
 void RhiRtComposePass::RenderGradientReproject(nvrhi::ICommandList *pCommandList,

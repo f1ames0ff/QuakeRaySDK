@@ -105,7 +105,14 @@ void filter_image(
     // Load the parameters of the anchor pixel
     float3 geo_normal_center = texelFetchNormalGeometry(ipos_hires);
     float depth_center = framebufQ2ViewDepth_Sampled.Load(int3(ipos_hires, 0)).r;
+    if (abs(depth_center) > globalUniform.rayLength)
+    {
+        filtered_lf = color_center_lf;
+        return;
+    }
+
     float fwidth_depth = framebufDepthGrad_Sampled.Load(int3(ipos_hires, 0)).r;
+    const float3 pos_center = framebufSurfacePosition_Sampled.Load(int3(ipos_hires, 0)).xyz;
 
     const int step_size = (int)(1u << (push.iteration - 1));
 
@@ -159,36 +166,39 @@ void filter_image(
                     || any(p_hires >= int2(field_right, height)))
                 continue;
 
-            float w = 1.0;
+            float depth = framebufQ2ViewDepth_Sampled.Load(int3(p_hires, 0)).r;
+            if (abs(depth) > globalUniform.rayLength || (depth * depth_center) <= 0.0)
+                continue;
 
             // Use geometric normals so that we can blur over larger areas.
             // The lighting detail will be partially preserved by spherical harmonics.
             float3 geo_normal = texelFetchNormalGeometry(p_hires);
+            const float dot_geo = dot(geo_normal_center, geo_normal);
+            if (dot_geo < 0.25)
+                continue;
 
-            float depth = framebufQ2ViewDepth_Sampled.Load(int3(p_hires, 0)).r;
+            const float3 pos_p = framebufSurfacePosition_Sampled.Load(int3(p_hires, 0)).xyz;
+            const float3 delta_pos = pos_p - pos_center;
+            const float plane_dist =
+                max(abs(dot(delta_pos, geo_normal_center)), abs(dot(delta_pos, geo_normal))) /
+                max(min(abs(depth_center), abs(depth)), 1e-3);
+
+            float w = 1.0;
 
             float dist_z = abs(depth_center - depth) * fwidth_depth * Q2_FLT_ATROUS_DEPTH;
             w *= exp(-dist_z / (lf_eff_step * (float)Q2_GRAD_DWN));
+            w *= exp(-plane_dist * 50.0);
             w *= Q2_WAVELET_KERNEL[abs(xx)][abs(yy)];
 
             float w_lf = w;
 
             if(Q2_FLT_ATROUS_NORMAL_LF > 0)
             {
-                float GNdotGN = max(0.0, dot(geo_normal_center, geo_normal));
+                float GNdotGN = max(0.0, dot_geo);
                 w_lf *= pow(GNdotGN, Q2_FLT_ATROUS_NORMAL_LF);
             }
 
             Q2SH c_lf = q2LoadSH(img_lf_shY, img_lf_CoCg, p_lowres);
-
-            const float center_lum_safe = max(color_center_lf.shY.w, 1e-4);
-            const float lum_ratio = max(c_lf.shY.w, 0.0) / center_lum_safe;
-            // Suppress bright-outlier samples to prevent light leaking and firefly smearing,
-            // while avoiding 0/0 NaNs when the center low-res pixel is dark.
-            if(push.iteration == 3)
-                w_lf *= clamp(1.5 - lum_ratio * 0.25, 0.0, 1.0);
-            else if(color_center_lf.shY.w > 1e-4)
-                w_lf *= clamp(2.0 - lum_ratio * 0.0625, 0.0, 1.0);
 
             q2AccumulateSH(sum_color_lf, c_lf, w_lf);
             sum_w_lf += w_lf;
@@ -225,6 +235,11 @@ void deflicker_image(
     Q2SH color_center_lf = q2LoadSH(img_lf_shY, img_lf_CoCg, ipos_lowres);
 
     const float lum_center = color_center_lf.shY.w;
+    if(!isfinite(lum_center))
+    {
+        filtered_lf = q2InitSH();
+        return;
+    }
     if(lum_center <= 0.0)
     {
         filtered_lf = color_center_lf;
@@ -234,6 +249,13 @@ void deflicker_image(
     // The anchor is the only pixel of the low-res entry that has depth and normal.
     float3 geo_normal_center = texelFetchNormalGeometry(ipos_hires);
     float depth_center = framebufQ2ViewDepth_Sampled.Load(int3(ipos_hires, 0)).r;
+    if (abs(depth_center) > globalUniform.rayLength)
+    {
+        filtered_lf = color_center_lf;
+        return;
+    }
+
+    const float3 pos_center = framebufSurfacePosition_Sampled.Load(int3(ipos_hires, 0)).xyz;
 
     // Boundaries for the checkerboard field, either left or right half of the screen
     const int width = (int)globalUniform.renderWidth;
@@ -269,17 +291,25 @@ void deflicker_image(
                 continue;
 
             float depth = framebufQ2ViewDepth_Sampled.Load(int3(p_hires, 0)).r;
+            if (abs(depth) > globalUniform.rayLength || (depth * depth_center) <= 0.0)
+                continue;
+
             float3 geo_normal = texelFetchNormalGeometry(p_hires);
 
             float dist_depth = abs(depth_center - depth) / max(abs(depth_center), 1e-6);
             float dot_geo_normals = dot(geo_normal_center, geo_normal);
 
-            if(dist_depth >= Q2_FLT_DEFLICKER_DEPTH || dot_geo_normals <= Q2_FLT_DEFLICKER_NORMAL)
+            const float3 pos_p = framebufSurfacePosition_Sampled.Load(int3(p_hires, 0)).xyz;
+            const float plane_dist = abs(dot(pos_p - pos_center, geo_normal_center)) / max(abs(depth_center), 1e-3);
+
+            if(dist_depth >= Q2_FLT_DEFLICKER_DEPTH || dot_geo_normals <= 0.85 || plane_dist > 0.05)
                 continue;
 
             const float n_lum = q2LoadSH(img_lf_shY, img_lf_CoCg, p_lowres).shY.w;
-            sum_lum += n_lum;
-            max_lum1 = max(max_lum1, n_lum);
+            if(!isfinite(n_lum))
+                continue;
+            sum_lum += max(n_lum, 0.0);
+            max_lum1 = max(max_lum1, max(n_lum, 0.0));
             num_neighbors++;
         }
     }
@@ -301,7 +331,8 @@ void deflicker_image(
         trimmed_count -= 1;
     }
 
-    float limit = (max(0.0, trimmed_sum) / (float)max(trimmed_count, 1)) * Q2_FLT_ATROUS_DEFLICKER_LF;
+    const float mean_limit = (max(0.0, trimmed_sum) / (float)max(trimmed_count, 1)) * Q2_FLT_ATROUS_DEFLICKER_LF;
+    const float limit = max(mean_limit, 0.5 * Q2_STORAGE_SCALE_LF);
     if(lum_center > limit)
     {
         float ratio = limit / lum_center;

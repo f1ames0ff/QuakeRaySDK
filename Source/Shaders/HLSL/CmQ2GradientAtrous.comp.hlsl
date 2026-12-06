@@ -144,7 +144,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         case 6:
             filtered_lf = q2FilterGradientImage(framebufQ2GradLFPing, ipos);
             // LF gradients are not normalized in the img shader - do it now
-            filtered_lf.x = q2GetGradient(filtered_lf.x, filtered_lf.y);
+            filtered_lf.x = q2GetLFGradientNormalized(filtered_lf.x, filtered_lf.y);
             filtered_lf.y = 0;
             break;
     }

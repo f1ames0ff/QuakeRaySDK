@@ -32,11 +32,14 @@ RhiFrameContext::~RhiFrameContext()
     for (Slot &s : slots)
     {
         s.retireQueue.clear();
+        s.computeDoneQuery = nullptr;
+        s.computeCommandList = nullptr;
         s.frameDoneQuery = nullptr;
         s.commandList = nullptr;
     }
 
     slots.clear();
+    hasAsyncCompute = false;
     device = nullptr;
 }
 
@@ -56,6 +59,7 @@ bool RhiFrameContext::Create(nvrhi::IDevice *pDevice, uint32_t frameCount)
 
         device = nullptr;
         currentSlot = 0;
+        hasAsyncCompute = false;
     };
 
     empty();
@@ -75,14 +79,47 @@ bool RhiFrameContext::Create(nvrhi::IDevice *pDevice, uint32_t frameCount)
     // MAX_FRAMES_IN_FLIGHT.
     slots.resize(frameCount);
 
+    const nvrhi::CommandListParameters graphicsParams =
+        nvrhi::CommandListParameters().setEnableImmediateExecution(false);
     for (uint32_t i = 0; i < frameCount; i++)
     {
-        slots[i].commandList = device->createCommandList();
+        slots[i].commandList = device->createCommandList(graphicsParams);
         slots[i].frameDoneQuery = device->createEventQuery();
         if (slots[i].commandList == nullptr || slots[i].frameDoneQuery == nullptr)
         {
             empty();
             return false;
+        }
+    }
+
+    if (device->queryFeatureSupport(nvrhi::Feature::ComputeQueue))
+    {
+        const nvrhi::CommandListParameters computeParams =
+            nvrhi::CommandListParameters()
+                .setQueueType(nvrhi::CommandQueue::Compute)
+                .setEnableImmediateExecution(false);
+        bool computeOk = true;
+        for (uint32_t i = 0; i < frameCount; i++)
+        {
+            slots[i].computeCommandList = device->createCommandList(computeParams);
+            slots[i].computeDoneQuery = device->createEventQuery();
+            if (slots[i].computeCommandList == nullptr || slots[i].computeDoneQuery == nullptr)
+            {
+                computeOk = false;
+                break;
+            }
+        }
+        if (computeOk)
+        {
+            hasAsyncCompute = true;
+        }
+        else
+        {
+            for (Slot &s : slots)
+            {
+                s.computeCommandList = nullptr;
+                s.computeDoneQuery = nullptr;
+            }
         }
     }
 
@@ -103,6 +140,20 @@ void RhiFrameContext::WaitForSlot(uint32_t slot, CpuFrameProfiler *cpuProfiler)
         return;
     }
 
+    bool drainedAny = false;
+    if (s.hasComputeSubmission)
+    {
+        if (s.computeDoneQuery != nullptr)
+        {
+            CpuProfileScope wait(cpuProfiler, QR_CPU_PASS_SLOT_WAIT);
+            device->waitEventQuery(s.computeDoneQuery);
+            device->resetEventQuery(s.computeDoneQuery);
+        }
+        s.hasComputeSubmission = false;
+        s.lastComputeInstance = 0;
+        drainedAny = true;
+    }
+
     if (s.hasSubmission)
     {
         if (s.frameDoneQuery != nullptr)
@@ -112,7 +163,11 @@ void RhiFrameContext::WaitForSlot(uint32_t slot, CpuFrameProfiler *cpuProfiler)
             device->resetEventQuery(s.frameDoneQuery);
         }
         s.hasSubmission = false;
+        drainedAny = true;
+    }
 
+    if (drainedAny)
+    {
         CpuProfileScope collect(cpuProfiler, QR_CPU_PASS_SLOT_GC);
         s.retireQueue.clear();
         device->runGarbageCollection();
@@ -207,12 +262,268 @@ void RhiFrameContext::EndSlot(uint32_t slot,
 
 void RhiFrameContext::AbortSlot(uint32_t slot, nvrhi::CommandQueue queue)
 {
-    if (!IsCreated() || slot >= slots.size() || !slots[slot].isOpen)
+    if (!IsCreated() || slot >= slots.size())
     {
         return;
     }
 
-    EndSlot(slot, VK_NULL_HANDLE, VK_NULL_HANDLE, queue);
+    if (slots[slot].computeIsOpen)
+    {
+        EndAsyncCompute(slot);
+    }
+
+    if (slots[slot].isOpen)
+    {
+        EndSlot(slot, VK_NULL_HANDLE, VK_NULL_HANDLE, queue);
+    }
+}
+
+uint64_t RhiFrameContext::SubmitAndReopenGraphics(uint32_t slot)
+{
+    if (!IsCreated() || slot >= slots.size())
+    {
+        return 0;
+    }
+
+    Slot &s = slots[slot];
+    if (s.commandList == nullptr || !s.isOpen)
+    {
+        return 0;
+    }
+
+    s.commandList->close();
+    s.isOpen = false;
+    const uint64_t instance = device->executeCommandList(s.commandList, nvrhi::CommandQueue::Graphics);
+    s.hasSubmission = true;
+
+    s.commandList->open();
+    s.isOpen = true;
+    return instance;
+}
+
+nvrhi::ICommandList *RhiFrameContext::BeginAsyncCompute(uint32_t slot, uint64_t waitGraphicsInstance)
+{
+    if (!IsCreated() || !hasAsyncCompute || slot >= slots.size())
+    {
+        return nullptr;
+    }
+
+    Slot &s = slots[slot];
+    if (s.computeCommandList == nullptr)
+    {
+        return nullptr;
+    }
+
+    if (s.computeIsOpen)
+    {
+        EndAsyncCompute(slot);
+    }
+
+    s.computeCommandList->open();
+    s.computeIsOpen = true;
+    s.computeWaitGraphicsInstance = waitGraphicsInstance;
+    return s.computeCommandList.Get();
+}
+
+uint64_t RhiFrameContext::EndAsyncCompute(uint32_t slot)
+{
+    if (!IsCreated() || !hasAsyncCompute || slot >= slots.size())
+    {
+        return 0;
+    }
+
+    Slot &s = slots[slot];
+    if (s.computeCommandList == nullptr || !s.computeIsOpen)
+    {
+        return 0;
+    }
+
+    s.computeCommandList->close();
+    s.computeIsOpen = false;
+
+    if (s.lastComputeInstance != 0)
+    {
+        device->queueWaitForCommandList(
+            nvrhi::CommandQueue::Compute, nvrhi::CommandQueue::Compute, s.lastComputeInstance);
+    }
+
+    if (s.computeWaitGraphicsInstance != 0)
+    {
+        device->queueWaitForCommandList(
+            nvrhi::CommandQueue::Compute, nvrhi::CommandQueue::Graphics, s.computeWaitGraphicsInstance);
+        s.computeWaitGraphicsInstance = 0;
+    }
+
+    const uint64_t instance = device->executeCommandList(s.computeCommandList, nvrhi::CommandQueue::Compute);
+    s.lastComputeInstance = instance;
+    if (s.computeDoneQuery != nullptr)
+    {
+        device->resetEventQuery(s.computeDoneQuery);
+        device->setEventQuery(s.computeDoneQuery, nvrhi::CommandQueue::Compute);
+    }
+    s.hasComputeSubmission = true;
+    return instance;
+}
+
+void RhiFrameContext::WaitGraphicsOnAsyncCompute(uint32_t slot, uint64_t computeInstance)
+{
+    if (!IsCreated() || !hasAsyncCompute || slot >= slots.size() || computeInstance == 0)
+    {
+        return;
+    }
+
+    Slot &s = slots[slot];
+    if (s.commandList == nullptr || !s.isOpen)
+    {
+        return;
+    }
+
+    s.commandList->close();
+    s.isOpen = false;
+    device->executeCommandList(s.commandList, nvrhi::CommandQueue::Graphics);
+    s.hasSubmission = true;
+
+    device->queueWaitForCommandList(
+        nvrhi::CommandQueue::Graphics, nvrhi::CommandQueue::Compute, computeInstance);
+
+    s.commandList->open();
+    s.isOpen = true;
+}
+
+namespace
+{
+
+bool HasPixelShaderInitialState(bool keepInitialState, nvrhi::ResourceStates initialState)
+{
+    return keepInitialState &&
+           (initialState & nvrhi::ResourceStates::PixelShaderResource) !=
+               nvrhi::ResourceStates::Unknown;
+}
+
+void TransitionComputeBuffer(nvrhi::ICommandList *pCommandList,
+                             nvrhi::IBuffer *pBuffer,
+                             nvrhi::ResourceStates targetState,
+                             bool skipPixelInitial)
+{
+    if (pBuffer == nullptr)
+    {
+        return;
+    }
+    const nvrhi::BufferDesc &bd = pBuffer->getDesc();
+    if (bd.isVolatile || bd.cpuAccess != nvrhi::CpuAccessMode::None)
+    {
+        return;
+    }
+    if (skipPixelInitial && HasPixelShaderInitialState(bd.keepInitialState, bd.initialState))
+    {
+        return;
+    }
+    pCommandList->setBufferState(pBuffer, targetState);
+}
+
+void TransitionComputeBindingItem(nvrhi::ICommandList *pCommandList,
+                                  const nvrhi::BindingSetItem &item)
+{
+    if (item.resourceHandle == nullptr)
+    {
+        return;
+    }
+
+    switch (item.type)
+    {
+    case nvrhi::ResourceType::Texture_SRV:
+    {
+        auto *pTex = static_cast<nvrhi::ITexture *>(item.resourceHandle);
+        const nvrhi::TextureDesc &td = pTex->getDesc();
+        if (!HasPixelShaderInitialState(td.keepInitialState, td.initialState))
+        {
+            pCommandList->setTextureState(
+                pTex, item.subresources, nvrhi::ResourceStates::NonPixelShaderResource);
+        }
+        break;
+    }
+    case nvrhi::ResourceType::Texture_UAV:
+        pCommandList->setTextureState(
+            static_cast<nvrhi::ITexture *>(item.resourceHandle),
+            item.subresources,
+            nvrhi::ResourceStates::UnorderedAccess);
+        break;
+    case nvrhi::ResourceType::TypedBuffer_SRV:
+    case nvrhi::ResourceType::StructuredBuffer_SRV:
+    case nvrhi::ResourceType::RawBuffer_SRV:
+        TransitionComputeBuffer(
+            pCommandList,
+            static_cast<nvrhi::IBuffer *>(item.resourceHandle),
+            nvrhi::ResourceStates::NonPixelShaderResource,
+            true);
+        break;
+    case nvrhi::ResourceType::TypedBuffer_UAV:
+    case nvrhi::ResourceType::StructuredBuffer_UAV:
+    case nvrhi::ResourceType::RawBuffer_UAV:
+        TransitionComputeBuffer(
+            pCommandList,
+            static_cast<nvrhi::IBuffer *>(item.resourceHandle),
+            nvrhi::ResourceStates::UnorderedAccess,
+            false);
+        break;
+    case nvrhi::ResourceType::ConstantBuffer:
+        TransitionComputeBuffer(
+            pCommandList,
+            static_cast<nvrhi::IBuffer *>(item.resourceHandle),
+            nvrhi::ResourceStates::ConstantBuffer,
+            false);
+        break;
+    case nvrhi::ResourceType::RayTracingAccelStruct:
+        pCommandList->setAccelStructState(
+            static_cast<nvrhi::rt::IAccelStruct *>(item.resourceHandle),
+            nvrhi::ResourceStates::AccelStructRead);
+        break;
+    default:
+        break;
+    }
+}
+
+} // namespace
+
+void RhiFrameContext::SetComputeStateForQueue(nvrhi::ICommandList *pCommandList,
+                                              const nvrhi::ComputeState &state)
+{
+    if (pCommandList == nullptr)
+    {
+        return;
+    }
+
+    if (pCommandList->getDesc().queueType != nvrhi::CommandQueue::Compute)
+    {
+        pCommandList->setComputeState(state);
+        return;
+    }
+
+    for (nvrhi::IBindingSet *pSet : state.bindings)
+    {
+        if (pSet == nullptr)
+        {
+            continue;
+        }
+        const nvrhi::BindingSetDesc *pDesc = pSet->getDesc();
+        if (pDesc == nullptr)
+        {
+            continue;
+        }
+        for (const nvrhi::BindingSetItem &item : pDesc->bindings)
+        {
+            TransitionComputeBindingItem(pCommandList, item);
+        }
+    }
+
+    if (state.indirectParams != nullptr)
+    {
+        pCommandList->setBufferState(state.indirectParams, nvrhi::ResourceStates::IndirectArgument);
+    }
+
+    pCommandList->setEnableAutomaticBarriers(false);
+    pCommandList->setComputeState(state);
+    pCommandList->setEnableAutomaticBarriers(true);
 }
 
 void RhiFrameContext::RetireRelease(std::function<void()> release)
@@ -241,6 +552,17 @@ void RhiFrameContext::WaitForIdle()
     for (Slot &s : slots)
     {
         s.retireQueue.clear();
+        s.hasComputeSubmission = false;
+        s.computeIsOpen = false;
+        s.computeWaitGraphicsInstance = 0;
+        s.lastComputeInstance = 0;
+        if (device != nullptr && s.computeDoneQuery != nullptr)
+        {
+            device->resetEventQuery(s.computeDoneQuery);
+        }
+        s.computeDoneQuery = nullptr;
+        s.computeCommandList = nullptr;
+
         s.hasSubmission = false;
         s.isOpen = false;
         if (device != nullptr && s.frameDoneQuery != nullptr)
@@ -250,6 +572,7 @@ void RhiFrameContext::WaitForIdle()
         s.frameDoneQuery = nullptr;
         s.commandList = nullptr;
     }
+    hasAsyncCompute = false;
 }
 
 }

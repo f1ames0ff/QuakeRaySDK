@@ -137,6 +137,7 @@ private:
         uint32_t height = 0;
         uint32_t halfWidth = 0;
         uint32_t halfHeight = 0;
+        nvrhi::Format hdrFormat = nvrhi::Format::UNKNOWN;
 
         uint64_t depthWorldHandle = 0;
         uint64_t surfacePositionHandle = 0;
@@ -169,7 +170,7 @@ private:
     uint32_t PackFramePrimitives(const RenderInputs &inputs, GpuDistortionPrimitive *outPacked) const;
 
     bool ValidateRenderSource(const RenderInputs &inputs);
-    bool EnsureTargetSizes(Target &target, uint32_t width, uint32_t height, uint32_t frameIndex);
+    bool EnsureTargetSizes(Target &target, uint32_t width, uint32_t height, nvrhi::Format hdrFormat, uint32_t frameIndex);
     bool EnsureTargetBuffers(Target &target, uint32_t frameIndex);
     bool PrepareFramebufferSets(Target &target, const RenderInputs &inputs);
     bool RebuildFramebufferWraps(Target &target, const RenderInputs &inputs);

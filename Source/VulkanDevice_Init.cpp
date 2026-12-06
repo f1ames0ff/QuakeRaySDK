@@ -78,6 +78,7 @@
 #include "RHI/RhiVolumetricSmokePass.h"
 #include "RHI/RhiRtGodRaysPass.h"
 #include "RHI/RhiRtIndirectPass.h"
+#include "RHI/RhiIdTech8GiPass.h"
 #include "RHI/RhiRtPrimaryPass.h"
 #include "RHI/RhiRtReflRefrPass.h"
 #include "RHI/RhiShadowMapPass.h"
@@ -174,7 +175,7 @@ void VulkanDevice::InitVolumetricSmokePass(
     smokeInfo.device = nvrhi->GetDevice();
     smokeInfo.frameContext = rhiFrameContext.get();
     smokeInfo.textureTable = rhiTextureTable.get();
-    smokeInfo.lightLayout = rhiRtDirectPass->GetLightLayout();
+    smokeInfo.lightLayout = rhiRtDirectPass->GetLightLayout(rhi::LightSetConsumer::VolumetricSmoke);
     smokeInfo.shaderFolderPath = info->pShaderFolderPath;
     smokeInfo.print = [this](const char *pMessage) { Print(pMessage); };
     if (!rhiVolumetricSmokePass->Create(smokeInfo))
@@ -233,7 +234,8 @@ void VulkanDevice::InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo 
 
     if (rhiRasterOverlayPass != nullptr && rhiRtDirectPass != nullptr)
     {
-        rhiRasterOverlayPass->SetSmokeLightLayout(rhiRtDirectPass->GetLightLayout());
+        rhiRasterOverlayPass->SetSmokeLightLayout(
+            rhiRtDirectPass->GetLightLayout(rhi::LightSetConsumer::RasterOverlay));
     }
 
     rhiGpuParticlePass = std::make_shared<RhiGpuParticlePass>();
@@ -252,7 +254,7 @@ void VulkanDevice::InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo 
     else if (rhiRtDirectPass != nullptr && rhiRtPrimaryPass != nullptr)
     {
         rhiGpuParticlePass->SetBorrowedLayouts(
-            rhiRtDirectPass->GetLightLayout(),
+            rhiRtDirectPass->GetLightLayout(rhi::LightSetConsumer::GpuParticles),
             rhiRtPrimaryPass->GetRayStatsLayout());
     }
 
@@ -290,12 +292,53 @@ void VulkanDevice::InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *in
     rhiLightShaftVolumePass = std::make_shared<RhiLightShaftVolumePass>();
     if (!rhiLightShaftVolumePass->Create(
             nvrhi->GetDevice(), rhiFrameContext.get(), rhiTextureTable.get(),
-            rhiRtDirectPass != nullptr ? rhiRtDirectPass->GetLightLayout() : nullptr,
+            rhiRtDirectPass != nullptr
+                ? rhiRtDirectPass->GetLightLayout(rhi::LightSetConsumer::LightShaftVolume)
+                : nullptr,
             info->pShaderFolderPath,
             [this](const char *pMessage) { Print(pMessage); }))
     {
         rhiLightShaftVolumePass.reset();
         Print("Warning: RHI: the light-shaft volume pass is unavailable, the frame is drawn without light shafts");
+    }
+}
+
+void VulkanDevice::InitIdTech8GiAndComposePasses(const QrInstanceCreateInfo *info)
+{
+    if (rhiRtDirectPass != nullptr && rhiRtIndirectPass != nullptr)
+    {
+        rhiRtDirectPass->SetCubemapSource(rhiRtIndirectPass.get());
+    }
+
+    if (rhiRtIndirectPass != nullptr && rhiRtDirectPass != nullptr &&
+        rhiRtPrimaryPass != nullptr && rhiTextureTable != nullptr)
+    {
+        rhiIdTech8GiPass = std::make_shared<RhiIdTech8GiPass>();
+        RhiIdTech8GiPass::CreateDesc giDesc;
+        giDesc.device = nvrhi->GetDevice();
+        giDesc.frameContext = rhiFrameContext.get();
+        giDesc.textureTable = rhiTextureTable.get();
+        giDesc.primaryPass = rhiRtPrimaryPass.get();
+        giDesc.directPass = rhiRtDirectPass.get();
+        giDesc.indirectPass = rhiRtIndirectPass.get();
+        giDesc.shaderFolderPath = info->pShaderFolderPath;
+        giDesc.print = [this](const char *pMessage) { Print(pMessage); };
+        if (!rhiIdTech8GiPass->Create(giDesc))
+        {
+            rhiIdTech8GiPass.reset();
+            Print("Warning: RHI: the idTech8 GI pass is unavailable");
+        }
+    }
+
+    rhiRtComposePass = std::make_shared<RhiRtComposePass>();
+    rhiRtComposePass->SetIdTech8GiPass(rhiIdTech8GiPass.get());
+    if (!rhiRtComposePass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
+                                  tonemapping.get(),
+                                  info->pShaderFolderPath,
+                                  [this](const char *pMessage) { Print(pMessage); }))
+    {
+        rhiRtComposePass.reset();
+        Print("Warning: RHI: the compose pass is unavailable, the diagnostic present is kept");
     }
 }
 
@@ -419,6 +462,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
         }
         else
         {
+            rhiFrameContext->SetComputeTimestampsSupported(queues->GetComputeTimestampValidBits() > 0u);
             rhiTextureTable = std::make_shared<rhi::RhiTextureTable>();
 
             if (!rhiTextureTable->Create(nvrhi->GetDevice(), maxTextureCount, rhiFrameContext.get()))
@@ -430,6 +474,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
     }
 
     memAllocator        = std::make_shared<MemoryAllocator>(instance, device, physDevice);
+    memAllocator->SetSharedQueueFamilies(queues->GetIndexGraphics(), queues->GetIndexCompute());
 
     cmdManager          = std::make_shared<CommandBufferManager>(device, queues);
 
@@ -480,9 +525,6 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
         userFileLoad,
         *info,
         libconfig);
-
-    worldLights         = std::make_shared<WorldLights>();
-    clusterLightLists   = std::make_shared<ClusterLightLists>();
 
     shaderManager       = std::make_shared<ShaderManager>(
         device,
@@ -712,18 +754,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                 }
 
                 WireSurfaceStainPassToRtPasses();
-
-                {
-                    rhiRtComposePass = std::make_shared<RhiRtComposePass>();
-                    if (!rhiRtComposePass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
-                                                  tonemapping.get(),
-                                                  info->pShaderFolderPath,
-                                                  [this](const char *pMessage) { Print(pMessage); }))
-                    {
-                        rhiRtComposePass.reset();
-                        Print("Warning: RHI: the compose pass is unavailable, the diagnostic present is kept");
-                    }
-                }
+                InitIdTech8GiAndComposePasses(info);
 
                 InitOpticalAndPostPasses(info);
 
@@ -766,6 +797,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                 [this](const char *pMessage) { Print(pMessage); });
 
             nvrhiFrameSkeleton->SetLightShaftVolumePass(rhiLightShaftVolumePass.get());
+            nvrhiFrameSkeleton->SetIdTech8GiPass(rhiIdTech8GiPass.get());
             nvrhiFrameSkeleton->SetVolumetricSmokePass(rhiVolumetricSmokePass.get());
             WireOpticalPassesToSkeleton();
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
@@ -840,6 +872,7 @@ void VulkanDevice::Destroy() noexcept
     nvrhiFrameSkeleton.reset();
 
     rhiRtComposePass.reset();
+    rhiIdTech8GiPass.reset();
     rhiMotionBlurPass.reset();
     rhiLensFlarePass.reset();
     rhiDistortionPass.reset();

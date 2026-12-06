@@ -18,6 +18,9 @@
 #ifndef GLASS_PAINT_HLSLI_
 #define GLASS_PAINT_HLSLI_
 
+#include "Q2LightGrid.hlsli"
+#include "TransparencyFroxels.hlsli"
+
 #ifdef Q2_REFL_REFR_SHADER
 float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 rayDir, const int2 pix)
 {
@@ -56,6 +59,30 @@ float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 ra
     surf.position += surf.normalGeom * 5e-4;
     surf.albedo = paint.rgb;
     surf.roughness = 1.0;
+
+    bool   hasFroxel = false;
+    float3 froxelIrr = (float3)0.0;
+    float  froxelFade = 0.0;
+    if (globalUniform.transparencyFroxelParams.x != 0u)
+    {
+        hasFroxel = q2SampleTransparencyFroxel(surf.position, surf.normal, froxelIrr, froxelFade);
+        if (hasFroxel)
+        {
+            if (globalUniform.transparencyFroxelParams.x == 2u)
+            {
+                const float3 litGreen = max(paint.rgb * float3(0.0, 10.0, 0.0), (float3)0.0);
+                return float4(litGreen * coverage, coverage);
+            }
+
+            const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
+            if (froxelBlend >= 0.999)
+            {
+                const float3 litFroxel = max(paint.rgb * (froxelIrr / 3.14159265), (float3)0.0);
+                return float4(litFroxel * coverage, coverage);
+            }
+        }
+    }
+
     float3 direct = (float3)0.0;
     if (globalUniform.directionalLightExists != 0 && q2ClusterSeesSky(surf.cluster))
     {
@@ -71,17 +98,24 @@ float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 ra
         }
     }
 
-    if (surf.cluster < Q2_MAX_CLUSTERS)
+    const int  gridCell  = q2GetLightGridCell(surf.position);
+    const uint gridCount = q2GetLightGridCount(gridCell);
+
+    if (gridCount > 0u)
     {
-        const uint count = min(q2GetClusterLightCount(surf.cluster), uint(SMOKE_CLUSTER_SCAN));
+        const uint count = min(gridCount, uint(SMOKE_CLUSTER_SCAN));
+
         for (uint i = 0u; i < count; i++)
         {
-            const uint index = q2GetClusterLight(surf.cluster, i);
-            if (index < LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET ||
+            const uint index = q2GetLightGridLight(gridCell, i);
+
+            if (index == uint(LIGHT_INDEX_NONE) ||
+                index < LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET ||
                 index >= LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET + globalUniform.lightCount)
             {
                 continue;
             }
+
             float memberPdf = 1.0;
             const LightSample light = sampleLightNee(lightSources[index], surf.position,
                                                 float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
@@ -96,8 +130,18 @@ float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 ra
         }
     }
 
-    const float3 ambient = getSkyAmbientMultiplied(surf.normal, SKY_DIFFUSE_BOUNCE_LOD);
-    const float3 lit = max(paint.rgb * (direct + ambient), (float3)0.0);
+    const float3 ambient = (surf.cluster == 0u || q2ClusterSeesSky(surf.cluster))
+        ? getSkyAmbientMultiplied(surf.normal, SKY_DIFFUSE_BOUNCE_LOD)
+        : (float3)0.0;
+
+    float3 totalLight = direct + ambient;
+    if (hasFroxel)
+    {
+        const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
+        totalLight = lerp(totalLight, froxelIrr / 3.14159265, froxelBlend);
+    }
+
+    const float3 lit = max(paint.rgb * totalLight, (float3)0.0);
     return float4(lit * coverage, coverage);
 }
 

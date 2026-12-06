@@ -18,13 +18,19 @@
 #define DESC_SET_TEXTURES       0
 #define DESC_SET_GLOBAL_UNIFORM 1
 #define DESC_SET_FRAMEBUFFERS   3
+#define DESC_SET_LIGHT_SOURCES  5
 #define DESC_SET_TONEMAPPING    7
 
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Exposure.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Smoke.hlsli"
+#include "LightVolumeGpu.hlsli"
+#include "TransparencyFroxels.hlsli"
 #include "GpuParticles.hlsli"
+
+[[vk::binding(0, 8)]] Texture2D<uint4>  giDiffuseTex;
+[[vk::binding(1, 8)]] Texture2D<float4> ssdoTex;
 
 struct GpuParticleDrawPush_BT
 {
@@ -58,7 +64,8 @@ RsGpuParticleFragOutput main(
     [[vk::location(2)]] float3 inLit       : TEXCOORD1,
     [[vk::location(3)]] float3 inNormal    : TEXCOORD2,
     [[vk::location(4)]] float4 inMeta      : TEXCOORD3,
-    [[vk::location(5)]] float2 inSoftDepth : TEXCOORD4,
+    [[vk::location(5)]] float3 inWorldPos  : TEXCOORD4,
+    [[vk::location(6)]] float2 inSoftDepth : TEXCOORD5,
     float4 fragCoord : SV_Position)
 {
     const uint bucket       = drawPush.mode;
@@ -144,14 +151,6 @@ RsGpuParticleFragOutput main(
     float3 lightFactor = (float3)1.0;
     if (!selfLit)
     {
-        const int2 cbPix = getCheckerboardPix(int2(fragCoord.xy));
-        const int2 lfMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - 1, (int2)0);
-        const int2 lfPix = clamp(cbPix / Q2_GRAD_DWN, (int2)0, lfMax);
-
-        Q2SH lf;
-        lf.shY  = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
-        lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
-
         const float3 shNormal =
             (mode == GPU_PARTICLE_MODE_DEBRIS_3D || mode == GPU_PARTICLE_MODE_NAIL_3D)
                 ? safeNormalize(inNormal)
@@ -160,8 +159,86 @@ RsGpuParticleFragOutput main(
             (mode == GPU_PARTICLE_MODE_NAIL_3D && textureIndex != MATERIAL_NO_TEXTURE)
                 ? 0.85
                 : 0.25;
-        const float3 ambient = q2SHToIrradiance(lf, shNormal) * ambientScale;
-        lightFactor = max(inLit + ambient, (float3)0.015);
+        float3 fallbackAmbient = (float3)0.0;
+        if (globalUniform.lightVolumeParams.x > 0.5)
+        {
+            float lvSh[4][3];
+            if (q2SampleLightVolumeShChebyshev(inWorldPos, lvSh))
+            {
+                fallbackAmbient = (q2EvalLightVolumeShIrradiance(lvSh, shNormal) / M_PI) * ambientScale;
+            }
+        }
+        else if (globalUniform.finalGatherParams.x == 0u)
+        {
+            const int2 cbPix = getCheckerboardPix(int2(fragCoord.xy));
+            const int2 lfMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - 1, (int2)0);
+            const int2 lfPix = clamp(cbPix / Q2_GRAD_DWN, (int2)0, lfMax);
+
+            Q2SH lf;
+            lf.shY  = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
+            lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
+            fallbackAmbient = q2SHToIrradiance(lf, shNormal) * ambientScale;
+        }
+
+        const float3 baseLight = inLit + fallbackAmbient;
+        lightFactor = max(baseLight, (float3)0.015);
+
+        if (globalUniform.transparencyFroxelParams.x != 0u)
+        {
+            float3 froxelIrr;
+            float  froxelFade;
+            if (q2SampleTransparencyFroxel(inWorldPos, shNormal, froxelIrr, froxelFade))
+            {
+                if (globalUniform.transparencyFroxelParams.x == 2u)
+                {
+                    lightFactor = max(baseLight + float3(0.0, 10.0, 0.0), (float3)0.015);
+                }
+                else
+                {
+                    const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
+                    const float froxelGain = (mode == GPU_PARTICLE_MODE_DEBRIS_3D) ? 0.45 : (mode == GPU_PARTICLE_MODE_NAIL_3D ? 0.65 : 0.35);
+                    const float3 froxelLit = (froxelIrr / M_PI) * froxelGain;
+                    lightFactor = max(lerp(baseLight, froxelLit, froxelBlend), (float3)0.015);
+                }
+            }
+        }
+
+        if (globalUniform.transparencyFroxelParams.x != 2u)
+        {
+            uint dwW = 0u, dwH = 0u;
+            framebufDepthWorld_Sampled.GetDimensions(dwW, dwH);
+            if (dwW > 1u && dwH > 1u)
+            {
+                const int2 pix = int2(fragCoord.xy);
+                const int2 cbPix = getCheckerboardPix(pix);
+                const float sceneDistHere = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r);
+                const float partDist = length(inWorldPos - globalUniform.cameraPosition.xyz);
+                const float surfDistErr = abs(sceneDistHere - partDist);
+                if (sceneDistHere <= globalUniform.rayLength && surfDistErr < 0.16)
+                {
+                    const float surfW = 1.0 - smoothstep(0.06, 0.16, surfDistErr);
+                    const float3 surfDirect =
+                        q2UnpackRGBE(framebufQ2AtrousPongHF_Sampled.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
+                    float3 surfIndirect = fallbackAmbient;
+                    uint giW = 0u, giH = 0u;
+                    giDiffuseTex.GetDimensions(giW, giH);
+                    if (giW > 1u && giH > 1u && globalUniform.finalGatherParams.x != 0u)
+                    {
+                        surfIndirect = max(decodeE5B9G9R9(giDiffuseTex.Load(int3(pix, 0)).r), (float3)0.0);
+                    }
+                    uint ssdoW = 0u, ssdoH = 0u;
+                    ssdoTex.GetDimensions(ssdoW, ssdoH);
+                    if (ssdoW > 1u && ssdoH > 1u && globalUniform.ssdoParams.x > 0.5)
+                    {
+                        const float effVis = lerp(1.0, saturate(ssdoTex.Load(int3(pix, 0)).w), saturate(globalUniform.ssdoParams.y));
+                        surfIndirect *= effVis;
+                    }
+                    const float surfGain = (mode == GPU_PARTICLE_MODE_DEBRIS_3D) ? 0.55 : 0.45;
+                    const float3 surfLight = max((surfDirect + surfIndirect) * surfGain, (float3)0.015);
+                    lightFactor = lerp(lightFactor, surfLight, surfW);
+                }
+            }
+        }
     }
 
     const float3 baseRgb = inColor.rgb * texSample.rgb;

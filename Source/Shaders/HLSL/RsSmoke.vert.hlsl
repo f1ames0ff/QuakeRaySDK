@@ -63,6 +63,7 @@ void main(
     [[vk::location(3)]] out float3 outParams   : TEXCOORD3,
     [[vk::location(4)]] out float2 outLook     : TEXCOORD4,
     [[vk::location(5)]] out float3 outLit      : TEXCOORD5,
+    [[vk::location(6)]] out float  outFroxelBlend : TEXCOORD6,
     out float4 outPosition : SV_Position)
 {
     const float3 right = getColumn(globalUniform.invView, 0).xyz;
@@ -75,7 +76,13 @@ void main(
     outWorldPos = worldPos;
     outParams   = puffParams;
     outLook     = puffLook;
-    outLit      = smokeLightAt(worldPos, puffCluster, puffParams.z);
+    // Single-count froxel contract (TransparencyFroxels.hlsli): outLit already holds
+    // lerp(direct, froxel, outFroxelBlend); the fragment scales its screen-space ambient by
+    // (1 - outFroxelBlend) so the froxel replaces direct + indirect exactly once.
+    outLit      = smokeLightBlendedAt(worldPos, puffCluster, puffParams.z,
+                                      SMOKE_LIGHT_STRENGTH,
+                                      smokeFroxelGain(SMOKE_LIGHT_STRENGTH, SMOKE_AMBIENT_GAIN),
+                                      SMOKE_MIN_LIGHT, outFroxelBlend);
 
     outPosition = mul(rasterizerVertInfo.viewProj, float4(worldPos, 1.0));
 }

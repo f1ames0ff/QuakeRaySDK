@@ -1249,224 +1249,89 @@ QRAPI QrResult QRCONV qrUploadDtalGroups(
     QrInstance                          qrInstance,
     const QrDtalGroupUploadBatch        *pUploadInfo);
 
-#define QR_CLUSTER_LIGHT_NO_CLUSTER    (~0u)
+#define QR_CLUSTER_NONE                (~0u)
 
-#define QR_CLUSTER_MAX_REGISTERED_LIGHTS 4095
+#define QR_MAX_REGISTERED_LIGHTS       4095
 
-#define QR_CLUSTER_LIGHT_MAX_SOURCES_CLUSTERS 128
+#define QR_LIGHT_GRID_ID_INDEX_MASK 0xFFFFu
+#define QR_LIGHT_GRID_ID_TYPE_SHIFT 30
+#define QR_LIGHT_GRID_ID_TYPE_MASK 3u
+#define QR_LIGHT_GRID_ID_TYPE_LIGHT 0u
+#define QR_LIGHT_GRID_ID_TYPE_REFLECTION_PROBE 1u
+#define QR_LIGHT_GRID_ID_TYPE_DECAL 2u
 
-typedef struct QrClusterLightSource
+typedef struct QrLightGridStats
 {
-    uint64_t  uniqueID;
-    QrFloat3D origin;
+    uint32_t   enabled;
+    uint32_t   cells;
+    uint32_t   cascades;
+    uint32_t   sources;
 
-    uint32_t  cluster;
+    uint32_t   occupiedCells;
+    uint32_t   fastEntries;
+    uint32_t   tailEntries;
+    uint32_t   tailDropped;
+    uint32_t   cellsWithTail;
 
-    float     reach;
+    uint32_t   candidateMax;
+    uint32_t   candidateMedian;
+    uint32_t   candidateP95;
 
-    float           radius;
-    uint32_t        clusterCount;
-    const uint32_t *pClusters;
+    float      buildMs;
+    float      cellSize[8];
+    QrFloat3D  origin[8];
+} QrLightGridStats;
 
-    float           power;
-} QrClusterLightSource;
+QRAPI QrResult QRCONV qrGetLightGridStats(
+    QrInstance       qrInstance,
+    QrLightGridStats *pStats);
 
-typedef struct QrClusterLightSourcesUploadInfo
-{
-    uint32_t                    numLights;
-    const QrClusterLightSource *pLights;
-
-    float                       topUpReach;
-
-    int32_t                     allowIncremental;
-
-    int32_t                     allowOverflow;
-
-    int32_t                     validate;
-} QrClusterLightSourcesUploadInfo;
-
-QRAPI QrResult QRCONV qrUploadClusterLightSources(
-    QrInstance                              qrInstance,
-    const QrClusterLightSourcesUploadInfo   *pUploadInfo);
-
-QRAPI QrResult QRCONV qrBeginClusterLightSources(
-    QrInstance                              qrInstance,
-    const QrClusterLightSourcesUploadInfo   *pUploadInfo,
-    uint32_t                                 sliceCount);
-
-QRAPI QrResult QRCONV qrRunClusterLightSourceSlice(
-    QrInstance                              qrInstance,
-    uint32_t                                 slice,
-    uint32_t                                 sliceCount);
-
-QRAPI QrResult QRCONV qrFinishClusterLightSources(
-    QrInstance                              qrInstance);
-
-QRAPI QrResult QRCONV qrRunClusterListPublishSlice(
-    QrInstance                              qrInstance,
-    uint32_t                                 slice,
-    uint32_t                                 sliceCount);
-
-QRAPI QrResult QRCONV qrCommitClusterListPublication(
-    QrInstance                              qrInstance);
-
-#define QR_CLUSTER_PUB_STALE_VALID       (1u << 0)
-#define QR_CLUSTER_PUB_STALE_GENERATION  (1u << 1)
-#define QR_CLUSTER_PUB_STALE_CLUSTERS    (1u << 2)
-#define QR_CLUSTER_PUB_STALE_WORDS       (1u << 3)
-#define QR_CLUSTER_PUB_STALE_TAILS       (1u << 4)
-#define QR_CLUSTER_PUB_STALE_PLACES      (1u << 5)
-#define QR_CLUSTER_PUB_STALE_ORDER       (1u << 6)
-#define QR_CLUSTER_PUB_SKIP_DEVICE       (1u << 7)
-#define QR_CLUSTER_PUB_SKIP_SLOT         (1u << 8)
-#define QR_CLUSTER_PUB_COPY              (1u << 9)
-
-typedef struct QrClusterLightStats
-{
-    uint32_t clusters;
-    uint32_t sources;
-
-    uint32_t unresolved;
-
-    uint32_t listEntries;
-    uint32_t grants;
-    uint32_t denied;
-
-    uint32_t topUpGrants;
-
-    uint32_t reachGated;
-
-    uint32_t walkedSources;
-    uint32_t cachedSources;
-
-    uint32_t addedSources;
-    uint32_t removedSources;
-    uint32_t movedSources;
-
-    uint32_t composedFrames;
-    uint32_t reusedFrames;
-
-    uint32_t fullClusters;
-
-    uint32_t incrementalDirty;
-    uint32_t moveFootprint;
-
-    uint32_t tailEntries;
-    uint32_t tailCandidatesDropped;
-    uint32_t clustersWithTail;
-    uint32_t tailBudgetExceeded;
-    uint32_t candidateMax;
-    uint32_t candidateMedian;
-    uint32_t candidateP95;
-
-    float    visMs;
-    float    topUpMs;
-    float    markMs;
-    float    gridMs;
-    float    fillMs;
-    float    tailMs;
-    float    publishMs;
-    float    totalMs;
-
-    uint32_t publicationMask;
-} QrClusterLightStats;
-
-QRAPI QrResult QRCONV qrGetClusterLightStats(
-    QrInstance              qrInstance,
-    QrClusterLightStats    *pStats);
-
-QRAPI QrResult QRCONV qrGetClusterLightGrants(
+QRAPI QrResult QRCONV qrGetLightGridList(
     QrInstance  qrInstance,
-    uint32_t   *pGranted,
-    uint32_t   *pDenied,
-    uint32_t    maxCount,
-    uint32_t   *pCount);
-
-QRAPI QrResult QRCONV qrGetClusterLightList(
-    QrInstance  qrInstance,
-    uint32_t    cluster,
+    uint32_t    cell,
     uint64_t   *pLightUniqueIds,
     uint32_t    maxCount,
     uint32_t   *pCount);
 
-QRAPI QrResult QRCONV qrGetClusterLightTail(
-    QrInstance  qrInstance,
-    uint32_t    cluster,
-    uint64_t   *pLightUniqueIds,
-    float      *pProb,
-    float      *pMarginal,
-    uint32_t   *pAlias,
-    float      *pBeta,
-    uint32_t    maxCount,
-    uint32_t   *pCount);
-
-typedef enum QrWorldLightFaceFlags
+typedef struct QrLightGridTailEntry
 {
-    QR_WORLD_LIGHT_FACE_MASKED_BIT       = 1 << 0,
+    uint64_t uniqueId;
+    float    prob;
+    float    marginal;
+    uint32_t alias;
+} QrLightGridTailEntry;
 
-    QR_WORLD_LIGHT_FACE_INLINE_MODEL_BIT = 1 << 1,
-} QrWorldLightFaceFlags;
+QRAPI QrResult QRCONV qrGetLightGridTail(
+    QrInstance             qrInstance,
+    uint32_t               cell,
+    QrLightGridTailEntry  *pEntries,
+    float                 *pBeta,
+    uint32_t               maxCount,
+    uint32_t              *pCount);
 
-typedef struct QrWorldLightFace
-{
-    uint64_t  uniqueID;
-    uint32_t  firstVertex;
-    uint32_t  numVertices;
-
-    uint32_t  cluster;
-
-    uint32_t  flags;
-
-    QrMaterial material;
-    QrFloat3D  color;
-    float      meanEmiss;
-
-    uint32_t   isStatic;
-} QrWorldLightFace;
-
-typedef enum QrWorldLightsUploadFlags
-{
-    QR_WORLD_LIGHTS_UPLOAD_PRINT_STATS_BIT = 1 << 0,
-} QrWorldLightsUploadFlags;
+QRAPI QrResult QRCONV qrSetLightGridReachOverrides(
+    QrInstance      qrInstance,
+    const uint64_t *pLightUniqueIds,
+    const float    *pReaches,
+    uint32_t        count);
 
 typedef enum QrWorldClusterFlags
 {
     QR_WORLD_CLUSTER_SOLID_BIT = 1 << 0,
 
-    /* The cluster is a liquid volume (water, slime or lava). The host uses the bit to hand a
-       light the liquid clusters on the other side of their surfaces; the renderer does not
-       read it, so the lists do not depend on it. */
+    /* The cluster is a liquid volume (water, slime or lava). */
     QR_WORLD_CLUSTER_LIQUID_BIT = 1 << 1,
 } QrWorldClusterFlags;
 
-typedef struct QrWorldLightsUploadInfo
+typedef struct QrClusterSkyVisibilityUploadInfo
 {
-    uint32_t flags;
-
-    uint32_t         numClusters;
-    const QrFloat3D *pClusterMins;
-    const QrFloat3D *pClusterMaxs;
-
-    const uint8_t   *pClusterFlags;
-
-    uint32_t                numFaces;
-    const QrWorldLightFace *pFaces;
-    uint32_t                numFaceVertices;
-    const QrVertex         *pFaceVertices;
-
-    const uint8_t *pVisData;
-    uint32_t       visDataSize;
-    uint32_t       pvsRowBytes;
-    const int32_t *pVisOffsets;
-
+    uint32_t       numClusters;
     const uint8_t *pClusterSkyVisibility;
+} QrClusterSkyVisibilityUploadInfo;
 
-    uint32_t clusterGeneration;
-} QrWorldLightsUploadInfo;
-
-QRAPI QrResult QRCONV qrUploadWorldLights(
-    QrInstance                    qrInstance,
-    const QrWorldLightsUploadInfo *pUploadInfo);
+QRAPI QrResult QRCONV qrUploadClusterSkyVisibility(
+    QrInstance                              qrInstance,
+    const QrClusterSkyVisibilityUploadInfo *pUploadInfo);
 
 typedef enum QrSamplerAddressMode
 {
@@ -1761,6 +1626,7 @@ typedef struct QrDrawFrameSkyParams
     QrBool32    lightShaftsEnabled;
     float       lightShaftsIntensity;
     uint32_t    lightShaftsResolution;
+    /* Uniform volumetric light-shaft medium density in 1/m (inverse meters). */
     float       lightShaftsDensity;
     float       lightShaftsAlbedo;
     float       lightShaftsLocalFogScale;
@@ -1873,6 +1739,40 @@ typedef struct QrDrawFrameDebugParams
     QrDebugDrawFlags drawFlags;
 } QrDrawFrameDebugParams;
 
+#define QR_LIGHT_VOLUME_MAX_LOCAL        100
+#define QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL 32
+
+typedef struct QrLightVolumeLocal
+{
+    QrFloat3D   origin;
+    float       bounds;
+    // Optional non-uniform AABB half-extents in host/game units. When all three axes are > 0,
+    // the volume spans [origin - halfExtents, origin + halfExtents]; when zero-initialized,
+    // legacy callers setting `bounds > 0` produce a cube of half-extent (0.5 * bounds).
+    QrFloat3D   halfExtents;
+} QrLightVolumeLocal;
+
+typedef struct QrLocalLightVolumeGenInfo
+{
+    uint32_t         numClusters;
+    const QrFloat3D *pClusterMins;
+    const QrFloat3D *pClusterMaxs;
+    const uint8_t   *pClusterFlags;
+    const uint8_t   *pClusterSkyVisibility;
+
+    QrBool32         hasSceneBounds;
+    QrFloat3D        sceneBoundsMin;
+    QrFloat3D        sceneBoundsMax;
+
+    float            unitsPerMeter;
+    uint32_t         maxVolumes;
+} QrLocalLightVolumeGenInfo;
+
+QRAPI QrResult QRCONV qrGenerateLocalLightVolumes(
+    const QrLocalLightVolumeGenInfo *pGenInfo,
+    QrLightVolumeLocal              *pOutVolumes,
+    uint32_t                        *pOutCount);
+
 typedef struct QrDrawFrameIlluminationParams
 {
     uint32_t    maxBounceShadows;
@@ -1891,18 +1791,19 @@ typedef struct QrDrawFrameIlluminationParams
 
     uint32_t    q2DepthGradMode;
 
-    uint32_t    q2LightStatsMode;
-
     uint32_t    reflRefrEarlyOut;
 
     uint32_t    neeLightSamples;
 
-    // 1: the direct pass samples the global light array with RIS instead of the
-    // per-cluster light lists (host cvar rt_restir; 0 keeps the cluster path).
-    // Default: 0
+    // 1: the direct pass uses the temporal/spatial ReSTIR reservoir instead of
+    // the per-frame grid/cluster selection (host cvar rt_restir; 0 keeps the
+    // grid/cluster path when idTech8Configured == QR_TRUE).
+    // Default: 1 (also treated as 1 when pIlluminationParams is null or
+    // idTech8Configured == QR_FALSE)
     uint32_t    restirEnabled;
-    // Candidates drawn per NEE light sample in the global light RIS (host cvar
-    // rt_restir_candidates), clamped to 1..64.
+    // Initial candidates drawn per pixel for the ReSTIR reservoir (host cvar
+    // rt_restir_candidates), clamped to 1..64. Temporal and spatial reuse add
+    // up to Q2_RESTIR_MAX_SAMPLES source samples on top.
     // Default: 8
     uint32_t    restirCandidates;
 
@@ -1917,6 +1818,80 @@ typedef struct QrDrawFrameIlluminationParams
     float       sunBounceScale;
 
     uint64_t    *lightUniqueIdIgnoreFirstPersonViewerShadows;
+
+    // Set to QR_TRUE by hosts/editor code configuring the id Tech 8 lighting fields below.
+    // When QR_FALSE (legacy zero-initialized host structs), the SDK enables Wave 3
+    // id Tech 8 defaults (restirEnabled = 1 with 8 candidates, lightGridEnabled +
+    // 15-axis SAT OBB culling, lightVolumeEnabled + 32-slot active streaming,
+    // radianceCacheEnabled + same-frame warmup, radianceCacheSplitEnabled, merged Wronski
+    // transparencyFroxelEnabled, RGB 2-band SH finalGatherEnabled + standalone W3.2 Indirect
+    // Specular, Relief POM ssdoEnabled + contact shadows, multi-window asyncComputeEnabled;
+    // restirGiEnabled = 0) and metric defaults.
+    QrBool32    idTech8Configured;
+
+    // 1: enables the cascaded world-space light grid (host cvar rt_light_grid).
+    // Default: 1 (also treated as 1 when idTech8Configured == QR_FALSE)
+    uint32_t    lightGridEnabled;
+
+    // 1: the indirect pass adds the cascaded irradiance-volume term to its SH
+    // (host cvar rt_light_volume; 0 keeps screen-space GI only).
+    uint32_t    lightVolumeEnabled;
+    // Additive weight of the volume SH added by the indirect pass (host cvar
+    // rt_light_volume_weight), clamped to 0..1.
+    // Default: 0.25
+    float       lightVolumeWeight;
+    // Visibility rays traced per probe (host cvar rt_light_volume_rays),
+    // clamped to 16..64.
+    // Default: 16
+    uint32_t    lightVolumeRays;
+
+    // Hand-placed local irradiance volumes (10^3 probes each). 'origin' is the
+    // cube centre and 'bounds' the full side length in host/game units.
+    // Default: 0 slots (up to QR_LIGHT_VOLUME_MAX_LOCAL = 100)
+    uint32_t    lightVolumeLocalCount;
+    QrLightVolumeLocal lightVolumeLocal[QR_LIGHT_VOLUME_MAX_LOCAL];
+
+    // World radiance cache for volume probe hits (host cvar rt_radiance_cache).
+    // cellSize and lodDistance are in host/game units; age is in frames.
+    // Default: 1, 0.25 m / 10 u cells, 25.6 m / 1024 u LOD distance, 30 frames
+    uint32_t    radianceCacheEnabled;
+    float       radianceCacheCellSize;
+    float       radianceCacheLodDistance;
+    float       radianceCacheAge;
+
+    // 1: split the volume probe update into visibility + cache-shading passes
+    // (host cvar rt_radiance_cache_split). Default: 1
+    uint32_t    radianceCacheSplitEnabled;
+
+    // ReSTIR GI: reuse the previous frame's indirect bounce sample
+    // (host cvar rt_restir_gi). Used when finalGatherEnabled == 0. Default: 0
+    uint32_t    restirGiEnabled;
+
+    // 1: glass and particle shading adds the transparency froxel irradiance
+    // (host cvar rt_transparency_froxel). Default: 1
+    uint32_t    transparencyFroxelEnabled;
+    // 0 = 64 x 36 x 32, 1 = 96 x 54 x 48, 2 = 128 x 72 x 64. Default: 1
+    uint32_t    transparencyFroxelQuality;
+    // Weight of the transparency froxel irradiance in glass/particle consumers:
+    // 0 = off, 1 = full. Host cvar rt_transparency_froxel_blend. Default: 1.0
+    float       transparencyFroxelBlend;
+
+    // 1: 0-shading 3-tier Final Gather at half/quarter resolution + FP16 SH
+    // denoiser + Mattausch temporal filter, bypassing traced indirect shadow rays.
+    // Default: 1
+    uint32_t    finalGatherEnabled;
+    // 0 = (1/2)x(1/2) half-res (default), 1 = (1/4)x(1/4) quarter-res.
+    uint32_t    finalGatherQuality;
+
+    // 1: screen-space horizon SSDO + bent normal + Specular Occlusion. Default: 1
+    uint32_t    ssdoEnabled;
+    // Strength multiplier in [0, 2] (default 1.0).
+    float       ssdoStrength;
+    // Screen-space horizon search radius in host/game units (metric default 0.45 m).
+    float       ssdoRadius;
+
+    // 1: overlap lighting prepass on Async Compute queue when safe. Default: 1
+    uint32_t    asyncComputeEnabled;
 } QrDrawFrameIlluminationParams;
 
 typedef struct QrDrawFrameVolumetricParams
@@ -2340,7 +2315,7 @@ QRAPI QrBool32 QRCONV qrIsSuspended(
 
 #define QR_GPU_PASS_COUNT 21
 
-#define QR_RAY_STATS_CATEGORY_COUNT 5
+#define QR_RAY_STATS_CATEGORY_COUNT 9
 
 typedef enum QrCpuPassIndex QR_ENUM_UINT32
 {
@@ -2491,6 +2466,34 @@ QRAPI QrResult QRCONV qrGetFrameStats(
     QrInstance                          qrInstance,
     uint32_t                           *pRays,
     uint32_t                           *pFpsX10);
+
+typedef struct QrIdTech8GpuTimings
+{
+    QrBool32                valid;
+    QrBool32                asyncComputeActive;
+    float                   frameTotalMs;
+    float                   lightGridMs;
+    float                   lightVolumeTraceMs;
+    float                   lightVolumeShadeMs;
+    float                   lightVolumeIntegrateMs;
+    float                   wrcWarmupMs;
+    float                   finalGatherMs;
+    float                   giDenoiseMs;
+    float                   giUpscaleMs;
+    float                   indSpecHiZMs;
+    float                   indSpecTraceMs;
+    float                   indSpecUpscaleMs;
+    float                   ssdoTraceMs;
+    float                   ssdoDenoiseMs;
+    float                   froxelsMs;
+    float                   directRestirMs;
+    float                   streamlinedComposeMs;
+    uint64_t                framebufferAllocatedBytes;
+} QrIdTech8GpuTimings;
+
+QRAPI QrResult QRCONV qrGetIdTech8GpuTimings(
+    QrInstance                          qrInstance,
+    QrIdTech8GpuTimings                *pTimings);
 
 QRAPI const char* QRCONV qrGetGpuPassName(
     uint32_t                            passIndex);

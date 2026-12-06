@@ -408,7 +408,7 @@ void ResolveLightClusterFromEffectivePos(const EditorScene &scene, EditorLight &
     float effective[3] = {};
     ComputeEffectiveLightOrigin(light, effective);
     light.cluster = ResolveEditorLightCluster(scene, effective);
-    if (light.cluster == 0 || light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+    if (light.cluster == 0 || light.cluster == QR_CLUSTER_NONE)
     {
         light.cluster = ResolveEditorLightCluster(scene, light.position);
     }
@@ -1547,7 +1547,7 @@ EditorLight BuildFallbackLightForAliasInstance(const EditorScene &scene,
     SetEditorLightTint(light, kWhite);
     SetEditorLightIntensity(light, 300.0f);
     light.cluster = ResolveEditorLightCluster(scene, light.position);
-    if (light.cluster == 0u || light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+    if (light.cluster == 0u || light.cluster == QR_CLUSTER_NONE)
     {
         light.cluster = ResolveEditorLightCluster(scene, inst.origin);
     }

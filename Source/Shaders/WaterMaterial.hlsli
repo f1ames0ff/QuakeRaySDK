@@ -24,6 +24,11 @@
 
 #define WATER_PACKED_VALID_BIT 0x80000000u
 
+#if defined(Q2_REFL_REFR_SHADER)
+#include "LightVolumeGpu.hlsli"
+#include "TransparencyFroxels.hlsli"
+#endif
+
 struct ShWaterParams
 {
     bool   valid;
@@ -428,6 +433,39 @@ float3 shadeWaterSurfaceLighting(
     surf.albedo = surfAlbedo;
     surf.roughness = 1.0;
 
+    // Froxel replacement of direct + ambient, counted once (TransparencyFroxels.hlsli), like the
+    // painted glass (GlassPaint.hlsli). The froxel field is weighted with the same two-sided wrap
+    // kernel the direct lights use below (0.75 max(n.l, 0) + 0.25 max(-n.l, 0), Lambert 1 / PI),
+    // which for an L1 field is 0.75 E(n) + 0.25 E(-n); an isotropic field keeps its E / PI exactly
+    // like glass. Full froxel coverage (>= 0.999) returns early without tracing the direct shadow
+    // rays, while invalid probes (sh[0][0] < 0), disabled froxels, or points outside the froxel
+    // frustum fall through to the traced lighting.
+    bool   hasFroxel = false;
+    float3 froxelLight = (float3)0.0;
+    float  froxelBlend = 0.0;
+    if (globalUniform.transparencyFroxelParams.x != 0u)
+    {
+        float froxSh[4][3];
+        float froxFade;
+        if (q2SampleTransparencyFroxelSh(surf.position, froxSh, froxFade))
+        {
+            if (globalUniform.transparencyFroxelParams.x == 2u)
+            {
+                return max(surfAlbedo * float3(0.0, 10.0, 0.0), (float3)0.0);
+            }
+
+            const float3 froxelWrap = 0.75 * q2TransparencyFroxelIrradiance(froxSh, orientedGeomN) +
+                                      0.25 * q2TransparencyFroxelIrradiance(froxSh, -orientedGeomN);
+            froxelLight = froxelWrap * (1.0 / M_PI);
+            froxelBlend = q2TransparencyFroxelBlendWeight(froxFade);
+            hasFroxel = true;
+            if (froxelBlend >= 0.999)
+            {
+                return max(surfAlbedo * froxelLight, (float3)0.0);
+            }
+        }
+    }
+
     const float unitScale = max(globalUniform.sceneUnitsPerHostUnit, 1e-3);
     const uint solidMask = globalUniform.rayCullMaskWorld & (~INSTANCE_MASK_REFRACT);
     const float3 frontPos = surfHit.hitPosition + trueTriN * (5e-4 * unitScale);
@@ -453,38 +491,55 @@ float3 shadeWaterSurfaceLighting(
         }
     }
 
-    if (surf.cluster < Q2_MAX_CLUSTERS)
+    const int  gridCell = q2GetLightGridCell(surf.position);
+    const uint gridCount = q2GetLightGridCount(gridCell);
+    const uint candidateCount = min(gridCount, uint(SMOKE_CLUSTER_SCAN));
+
+    for (uint i = 0u; i < candidateCount; i++)
     {
-        const uint count = min(q2GetClusterLightCount(surf.cluster), uint(SMOKE_CLUSTER_SCAN));
-        for (uint i = 0u; i < count; i++)
+        const uint index = q2GetLightGridLight(gridCell, i);
+        if (index == uint(LIGHT_INDEX_NONE) ||
+            index < LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET ||
+            index >= LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET + globalUniform.lightCount)
         {
-            const uint index = q2GetClusterLight(surf.cluster, i);
-            if (index < LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET ||
-                index >= LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET + globalUniform.lightCount)
+            continue;
+        }
+        float memberPdf = 1.0;
+        const LightSample light = sampleLightNee(lightSources[index], surf.position,
+                                               float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
+        const float3 direction = safeNormalize(light.position - surf.position);
+        const float nDotL = dot(orientedGeomN, direction);
+        const float wrap = nDotL >= 0.0 ? (0.75 * nDotL) : (0.25 * (-nDotL));
+        if (light.dw > 0.0 && wrap > 0.0)
+        {
+            const float3 startPos = dot(trueTriN, direction) >= 0.0 ? frontPos : backPos;
+            const float dist = length(light.position - startPos);
+            if (waterSurfaceLightVisible(startPos, direction, dist, solidMask))
             {
-                continue;
-            }
-            float memberPdf = 1.0;
-            const LightSample light = sampleLightNee(lightSources[index], surf.position,
-                                                   float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
-            const float3 direction = safeNormalize(light.position - surf.position);
-            const float nDotL = dot(orientedGeomN, direction);
-            const float wrap = nDotL >= 0.0 ? (0.75 * nDotL) : (0.25 * (-nDotL));
-            if (light.dw > 0.0 && wrap > 0.0)
-            {
-                const float3 startPos = dot(trueTriN, direction) >= 0.0 ? frontPos : backPos;
-                const float dist = length(light.position - startPos);
-                if (waterSurfaceLightVisible(startPos, direction, dist, solidMask))
-                {
-                    const float3 color = boostChroma(light.color);
-                    direct += light.dw * wrap * color * evalBRDFLambertian(1.0) / max(memberPdf, 1e-9);
-                }
+                const float3 color = boostChroma(light.color);
+                direct += light.dw * wrap * color * evalBRDFLambertian(1.0) / max(memberPdf, 1e-9);
             }
         }
     }
 
-    const float3 ambient = getSkyAmbientMultiplied(orientedGeomN, SKY_DIFFUSE_BOUNCE_LOD);
-    return max(surfAlbedo * (direct + ambient), (float3)0.0);
+    float3 ambient = (surf.cluster == 0u || q2ClusterSeesSky(surf.cluster))
+        ? getSkyAmbientMultiplied(orientedGeomN, SKY_DIFFUSE_BOUNCE_LOD)
+        : (float3)0.0;
+    if (globalUniform.lightVolumeParams.x > 0.5)
+    {
+        float lvSh[4][3];
+        if (q2SampleLightVolumeShChebyshev(surf.position, lvSh))
+        {
+            ambient = max(q2EvalLightVolumeShIrradiance(lvSh, orientedGeomN) * (1.0 / M_PI), (float3)0.0);
+        }
+    }
+
+    float3 totalLight = direct + ambient;
+    if (hasFroxel)
+    {
+        totalLight = lerp(totalLight, froxelLight, froxelBlend);
+    }
+    return max(surfAlbedo * totalLight, (float3)0.0);
 }
 
 float4 shadeWaterSurfaceLayer(

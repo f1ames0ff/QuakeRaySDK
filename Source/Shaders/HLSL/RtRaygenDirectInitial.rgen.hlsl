@@ -1,0 +1,143 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+// Direct ReSTIR, dispatch 1 of 2 (only when ReSTIR is on): initial candidates (grid / cluster /
+// global lights plus the sun), the canonical shadow test BEFORE reuse, and the temporal merge of
+// the previous frame's final reservoir. Writes the intermediate slot only; RtRaygenDirect.rgen
+// then does the current-frame spatial reuse, the final visibility and the shading.
+
+#define MATERIAL_MAX_ALBEDO_LAYERS 0
+
+#define DESC_SET_TLAS 0
+#define DESC_SET_FRAMEBUFFERS 1
+#define DESC_SET_GLOBAL_UNIFORM 2
+#define DESC_SET_VERTEX_DATA 3
+#define DESC_SET_TEXTURES 4
+#define DESC_SET_RANDOM 5
+#define DESC_SET_LIGHT_SOURCES 6
+#define DESC_SET_RAY_STATS 11
+#define DESC_SET_CLOUD_SHADOW 12
+#define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_DIRECT)
+
+#include "RaygenCommon.hlsli"
+#include "Q2Asvgf.hlsli"
+#include "Q2LightLists.hlsli"
+#include "GlobalLightSampling.hlsli"
+#include "RestirSampling.hlsli"
+#include "Subsurface.hlsli"
+#include "DirectRestirShading.hlsli"
+
+[shader("raygeneration")]
+void main()
+{
+    const int2 pix = (int2)DispatchRaysIndex().xy;
+
+    float metallic = 0.0;
+    Surface surf = q2DirectFetchMinimalSurface(pix, metallic);
+
+    if (surf.isSky || globalUniform.restirParams.x == 0u)
+    {
+        q2RestirStoreIntermediate(pix, q2RestirMakeEmpty(), 0u, uint(LIGHT_INDEX_NONE));
+        return;
+    }
+
+    const uint seed = framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
+    const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
+    const int gridCell = q2GetLightGridCell(surf.position);
+    const Q2RestirShadeParams params = q2MakeRestirShadeParams(surf, metallic, surf.toViewerDir, surf.cluster);
+
+    uint flags = 0u;
+
+    if (isGradient)
+    {
+        ShRestirReservoir replayed;
+        const uint replayStatus = q2ReplayGradientRestir(pix, gridCell, params, replayed);
+        if (replayStatus != Q2_RESTIR_REPLAY_FALLBACK)
+        {
+            // A replayed gradient sample is shaded as it was: no spatial reuse on top. A dynamic
+            // surface was restored to frame t by CmQ2GradientImg, so its frame t-1 reservoir must
+            // not land in frame t's final slot.
+            flags = Q2_RESTIR_FLAG_NO_SPATIAL;
+            if ((surf.instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u)
+            {
+                flags |= Q2_RESTIR_FLAG_STORE_EMPTY;
+            }
+            q2RestirStoreIntermediate(pix, replayed, flags, uint(LIGHT_INDEX_NONE));
+            return;
+        }
+
+        flags = Q2_RESTIR_FLAG_STORE_EMPTY;
+    }
+
+    const int2 regularPix = getRegularPixFromCheckerboardPix(pix);
+
+    // Fetch previous frame's reservoir once before canonical sampling: its sun/local status (from
+    // frame t-1, independent of frame t's RNG) guides the unbiased sun mixture probability and is
+    // reused directly in the temporal merge below.
+    ShRestirReservoir history;
+    Q2RestirShadeParams prevParams;
+    uint sunHint;
+    const bool hasHistory = q2RestirFetchTemporalHistory(
+        pix, regularPix, surf, params, history, prevParams, sunHint);
+
+    float unoccludedMeanW = 0.0;
+    ShRestirReservoir reservoir = q2RestirSampleCanonical(
+        seed, surf.cluster, gridCell, params, sunHint, unoccludedMeanW);
+
+    // Visibility before reuse: an occluded canonical sample keeps its confidence (sampleCount) but
+    // gives up its weight, so neither the temporal merge below nor the neighbours' spatial merge
+    // can pick it. The pixel would shade it with exactly this ray (same point, same surface), so
+    // dropping it changes no expectation; pass 2 reuses the result when the canonical light wins.
+    uint canonicalLight = uint(LIGHT_INDEX_NONE);
+    if (q2RestirIsUsable(reservoir))
+    {
+        canonicalLight = reservoir.lightIndex;
+        const bool isSun = q2RestirIsSun(canonicalLight);
+        float memberPdf;
+        const LightSample light = q2DirectLightSample(canonicalLight, surf, seed, memberPdf);
+
+        if (getLuminance(light.color) > 0.0 && q2DirectLightFacing(surf, light, isSun))
+        {
+            const float3 vis = q2DirectTraceLight(surf, light, canonicalLight);
+            if (!(getLuminance(vis) > 0.0))
+            {
+                flags |= Q2_RESTIR_FLAG_CANON_OCCLUDED;
+                reservoir.lightIndex = uint(LIGHT_INDEX_NONE);
+                reservoir.weightSum = 0.0;
+                reservoir.selectedTarget = 0.0;
+            }
+            else if (all(vis >= (float3)1.0))
+            {
+                flags |= Q2_RESTIR_FLAG_CANON_VISIBLE;
+            }
+        }
+        else if (!(getLuminance(light.color) > 0.0) || isSun ||
+                 getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0))) <= 0.0)
+        {
+            reservoir.lightIndex = uint(LIGHT_INDEX_NONE);
+            reservoir.weightSum = 0.0;
+            reservoir.selectedTarget = 0.0;
+        }
+    }
+
+    if (hasHistory)
+    {
+        q2RestirMergeSource(reservoir, history, params, prevParams, 16u, true, unoccludedMeanW,
+                            rnd16(seed, Q2_RNG_RESTIR_TEMPORAL));
+    }
+
+    q2RestirStoreIntermediate(pix, reservoir, flags, canonicalLight);
+}

@@ -478,18 +478,24 @@ private:
     // tonemapping sets. The four core images are required; the three the smoke set 4 binds are
     // optional and only decide whether the smoke half can run. 'pSmokeTopLevel' is the slot's TLAS
     // object, whose set 5 is (re)built here. Returns false when the call must be skipped.
+    struct TargetHandleBundle
+    {
+        std::tuple<VkImage, VkImageView, VkFormat> finalImage;
+        std::tuple<VkImage, VkImageView, VkFormat> screenEmission;
+        std::tuple<VkImage, VkImageView, VkFormat> depthNdc;
+        std::tuple<VkImage, VkImageView, VkFormat> storageImage;
+        std::tuple<VkImage, VkImageView, VkFormat> smokeDepthWorld;
+        std::tuple<VkImage, VkImageView, VkFormat> smokePingLfSh;
+        std::tuple<VkImage, VkImageView, VkFormat> smokePingLfCocg;
+        std::tuple<VkImage, VkImageView, VkFormat> glassMask;
+        VkExtent2D smokePingLfShExtent = {};
+        VkExtent2D smokePingLfCocgExtent = {};
+    };
+
     bool PrepareTarget(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, Target &target,
                        const Framebuffers &framebuffers, uint32_t width, uint32_t height,
                        nvrhi::IBuffer *pUniformBuffer, nvrhi::rt::IAccelStruct *pSmokeTopLevel);
-    bool CreateTargetObjects(Target &target,
-                             const std::tuple<VkImage, VkImageView, VkFormat> &finalImage,
-                             const std::tuple<VkImage, VkImageView, VkFormat> &screenEmission,
-                             const std::tuple<VkImage, VkImageView, VkFormat> &depthNdc,
-                             const std::tuple<VkImage, VkImageView, VkFormat> &storageImage,
-                             const std::tuple<VkImage, VkImageView, VkFormat> &smokeDepthWorld,
-                             const std::tuple<VkImage, VkImageView, VkFormat> &smokePingLfSh,
-                             const std::tuple<VkImage, VkImageView, VkFormat> &smokePingLfCocg,
-                             const std::tuple<VkImage, VkImageView, VkFormat> &glassMask,
+    bool CreateTargetObjects(Target &target, const TargetHandleBundle &handles,
                              uint32_t frameIndex, uint32_t width, uint32_t height);
     struct OptionalStorageSlot
     {

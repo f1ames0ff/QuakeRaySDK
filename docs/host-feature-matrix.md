@@ -18,9 +18,16 @@ by the SDK.
 | Polygonal/textured area lights | `qrUploadPolygonalLight`, `qrUploadTexturedAreaLight(s)` | Geometry and material are host-supplied. |
 | DTAL | `qrUploadDtalGroups` | Group/member arrays, per-frame; see [lights-and-sampling.md](lights-and-sampling.md). |
 | Cluster light lists | `qrUploadWorldLights`, `qrUploadClusterLightSources`, sliced API | Topology and PVS belong to host; IDs are not meters. |
+| Cascaded light grid | `lightGridEnabled`, `qrSetLightGridReachOverrides` (`rt_light_grid`) | Host-independent GPU 8-cascade grid (`CmBuildLightGrid`, `ShLightGridObb` 15-axis SAT culling); optional BSP reach & overrides. |
 | NEE | `neeLightSamples` | `rt_nee_samples`, clamped to `1..2`. |
-| ReSTIR | `restirEnabled`, `restirCandidates` | `rt_restir`, `rt_restir_candidates`; global-light RIS path. |
-| Indirect GI | `giBounceRays`, `enableSecondBounceForIndirect` | `rt_gi_level`; `rt_indir2bounces` is ignored. |
+| ReSTIR | `restirEnabled`, `restirCandidates` | `rt_restir`, `rt_restir_candidates`; grid/global RIS with `prevToCur` remap. |
+| 0-shading Final Gather & Specular | `finalGatherEnabled`, `finalGatherQuality`, `giBounceRays` | `rt_final_gather*`; 3-tier `(1/2)x(1/2)` or `(1/4)x(1/4)` RGB 2-band SH + same-frame WRC warmup + `hitDistance` FP16 denoiser + standalone 3-tier `RhiIdTech8Specular` (`Hi-Z SSR -> RayQuery -> LightVolume`). |
+| ReSTIR GI | `restirGiEnabled` | `rt_restir_gi`; temporal/spatial bounce reuse on sets 9/10 with ASVGF when `finalGatherEnabled == 0`. |
+| Irradiance volumes | `lightVolumeEnabled`, `lightVolumeWeight`, `lightVolumeRays`, `lightVolumeLocal*`, `qrGenerateLocalLightVolumes` | `rt_light_volume*`; compute `RayQuery` 6 cascades + 32 active streaming `10^3` local slots (from up to `100` `halfExtents` volumes) + octahedral atlas + `kDirtyLightTtlFrames = 8` invalidation. |
+| World radiance cache | `radianceCacheEnabled`, `radianceCacheCellSize`, `radianceCacheLodDistance`, `radianceCacheAge`, `radianceCacheSplitEnabled` | `rt_radiance_cache*`; 262k-entry 16 B GPU hash cache + compacted `DispatchIndirect` split & same-frame warmup shade. |
+| Transparency & light-shaft froxels | `transparencyFroxelEnabled`, `transparencyFroxelQuality`, `transparencyFroxelBlend` | `rt_transparency_froxel*`; merged single-pass Wronski exponential SH4 `CmLightShaftVolume` (`64x36x32` / `96x54x48` / `128x72x64`, `>= 64 m` far floor) for glass, volumetric fog, and GPU/raster particles. |
+| Micro-occlusion (SSDO) & Contact Shadows | `ssdoEnabled`, `ssdoStrength`, `ssdoRadius` | `rt_ssdo*`; Relief POM (`Q2ViewDepth` + `Motion.w`) horizon AO, attenuated baked cavity AO, cone specular occlusion, and post-ReSTIR contact shadows. |
+| Async Compute | `asyncComputeEnabled` | `rt_async_compute`; multi-window overlap `#1a` (LightGrid + sky-flag LightVolumeTrace + PrepareWrc), `#1b` (LightVolume Shade+Integrate), and `#2` (SSDO) with dedicated async `RayStats`. |
 | Denoiser | `denoiserEnabled` | `rt_denoiser`; no public history-reset function. |
 | Sun in GI | `sunBounceRange`, `sunBounceScale` | `rt_sky_sun_bounce_range/scale`; range is meters. |
 | Reflection/refraction | `QrDrawFrameReflectRefractParams` | `rt_reflrefr_depth`, IOR, water/acid, glass flags. |
@@ -37,7 +44,7 @@ by the SDK.
 | Distortion & reactive mask | `qrUploadDistortions`, `QrDistortionPrimitive`, `QrPostEffectsDistortionParams` (`pDistortion`) | Per-frame heat haze / shockwave / vortex emitters (`QR_MAX_DISTORTION_PRIMITIVES = 64`) and waves; reactive mask feeds FSR 3.1 and Q2 TAAU (`rt_distortion*`). |
 | Color grading | `QrPostEffectsColorGradingParams` (`pColorGrading`) | Temperature, tint, contrast/pivot, saturation, vibrance, lift/gamma/gain (`rt_color_grading`, `rt_grade_*`). |
 | Motion blur | `QrPostEffectsMotionBlurParams` (`pMotionBlur`) | Per-object and optional camera velocity blur, max radius, first-person weapon toggle (`rt_motionblur*`). |
-| Diagnostics | `qrGetFrameStats`, `qrGetClusterLightStats`, debug flags | Values are measurements; they are not quality/feature switches. |
+| Diagnostics | `qrGetFrameStats`, `qrGetFrameStatsEx`, `qrGetIdTech8GpuTimings`, `qrGetClusterLightStats`, debug flags | Values are measurements; they are not quality/feature switches. |
 
 ## Lifecycle
 

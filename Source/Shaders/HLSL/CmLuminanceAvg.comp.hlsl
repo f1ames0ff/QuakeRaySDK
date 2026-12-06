@@ -220,7 +220,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint localInvocationInde
     {
         const float my_old_tonecurve = tonemapping[0].curve[linear_idx];
 
-        const float blend_speed = (my_old_tonecurve < my_tonecurve) ? tonemapping[0].tmExposureSpeedUp : tonemapping[0].tmExposureSpeedDown;
+        const float blend_speed = (my_old_tonecurve > my_tonecurve) ? tonemapping[0].tmExposureSpeedUp : tonemapping[0].tmExposureSpeedDown;
 
         my_tonecurve = lerp(my_tonecurve, my_old_tonecurve, exp(-tonemapping[0].frameTime * blend_speed));
     }

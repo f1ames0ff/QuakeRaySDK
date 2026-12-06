@@ -71,10 +71,11 @@ direction/color. God rays also require scene AABB data; an empty scene cannot
 create a shadow-map depth source.
 
 Host inputs follow the SDK meter convention (40 Quake units per meter,
-`0.025 m/unit`, matching `VulkanDevice.cpp` and `EditorSpatial`). Note that
-`CmGodRays.comp.hlsl` still retains Q2RTX's internal `Q2_UNIT_IN_METERS = 0.0254`
-constant for its internal march-step heuristic (`getStep`); hosts should still
-convert all public API lengths at `0.025 m/unit` (40 u/m). Also note that for
+`0.025 m/unit`, matching `VulkanDevice.cpp` and `EditorSpatial`).
+`CmGodRays.comp.hlsl` uses the same metric reference scale
+(`Q2_UNIT_IN_METERS = 1 / 40 = 0.025 m/unit`) for its internal march-step
+heuristic (`getStep`) and shadow bias; hosts should convert all public API
+lengths at `0.025 m/unit` (40 u/m). Also note that for
 `QrDrawFrameVolumetricParams`, only `volumetricFar` (meters) is active under
 `coreQ2RTX = 1u` (bounding the froxel light-shaft frustum), while the remaining
 legacy volumetric fog fields are bypassed in `CmPrepareFinal.comp.hlsl`.

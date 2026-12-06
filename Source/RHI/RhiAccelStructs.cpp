@@ -18,6 +18,7 @@
 #include "RhiAccelStructs.h"
 
 #include "DynamicBlasShape.h"
+#include "DynamicDirtyAabb.h"
 #include "RhiFrameContext.h"
 #include "RhiPipeline.h"
 
@@ -70,6 +71,12 @@ static_assert(sizeof(ShGeometryInstance) == 256,
 
 namespace
 {
+
+bool IsFirstPersonFilter(VertexCollectorFilterTypeFlags filter)
+{
+    return (filter & (VertexCollectorFilterTypeFlagBits::PV_FIRST_PERSON |
+                      VertexCollectorFilterTypeFlagBits::PV_FIRST_PERSON_VIEWER)) != 0;
+}
 
 // The engine builds every static component with PREFER_FAST_TRACE and every dynamic one with
 // PREFER_FAST_BUILD: SetupBLAS/UpdateBLAS pass fastTrace = !IsFastBuild(filter) to ASBuilder, and
@@ -1435,6 +1442,7 @@ void RhiAccelStructs::AppendStaticInstances(uint32_t rayCullMaskWorld,
             instanceGeomInfo[instanceIndex].movable =
                 (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
             instanceGeomInfo[instanceIndex].isStatic = true;
+            instanceGeomInfo[instanceIndex].firstPerson = IsFirstPersonFilter(filter);
         }
 
         instances.push_back(MakeInstanceDesc(record, blas->handle.Get()));
@@ -1931,6 +1939,7 @@ void RhiAccelStructs::AppendDynamicSlot(nvrhi::ICommandList *pCommandList,
                 instanceGeomInfo[instanceIndex].filterId = VertexCollectorFilterTypeFlags_GetID(filter);
                 instanceGeomInfo[instanceIndex].movable = false;
                 instanceGeomInfo[instanceIndex].isStatic = false;
+                instanceGeomInfo[instanceIndex].firstPerson = IsFirstPersonFilter(filter);
 
                 // The vertex-preprocessing mask for this instance (see RecordVertexPreprocessing):
                 // the shader reads word tlasInstanceIndex / 32 and bit tlasInstanceIndex % 32, so the
@@ -2097,6 +2106,8 @@ void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommand
 
         vertexDataCopyBytes += size;
     }
+
+    UpdateDirtyDynamicAabbs(frameIndex, stagingRecords);
 }
 
 void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
@@ -2649,6 +2660,7 @@ void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
     dynamicCopyBytes = 0;
     vertexDataCopyBytes = 0;
     tlasInstanceCount = 0;
+    dirtyDynamicAabbs.clear();
     hasGlassInstances = false;
     particleProxyActive[frameIndex] = false;
 
@@ -2830,6 +2842,206 @@ uint32_t RhiAccelStructs::GetInstanceGeometryInfo(int32_t *pInstanceGeomInfoOffs
     }
 
     return tlasInstanceCount;
+}
+
+namespace
+{
+
+bool ModelMatricesDiffer(const float a[16], const float b[16])
+{
+    for (int i = 0; i < 16; i++)
+    {
+        if (std::fabs(a[i] - b[i]) > 1e-3f)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Cached system-RAM local-space bounds source for one record's current and previous pose (zero
+// reads from write-combined GPU staging buffers).
+struct DirtyBoundsSource
+{
+    const VertexCollector *cur = nullptr;
+    const VertexCollector *prev = nullptr;
+};
+
+// Samples one record into acc from its system-RAM cached local bounds + centroid. Brush movers
+// fall back to their model/prevModel origins if static local bounds are unavailable.
+void SampleDirtyRecord(const ShGeometryInstance &rec, const DirtyBoundsSource &src, bool brushMover,
+                       DynamicDirtyAccumulator &acc)
+{
+    const DynamicDirtyLocalBounds *curBounds =
+        (src.cur != nullptr) ? src.cur->FindLocalBounds(rec.baseVertexIndex, rec.vertexCount) : nullptr;
+    if (curBounds == nullptr)
+    {
+        if (brushMover)
+        {
+            const float curOrigin[3] = { rec.model[12], rec.model[13], rec.model[14] };
+            const float prevOrigin[3] = { rec.prevModel[12], rec.prevModel[13], rec.prevModel[14] };
+            acc.AddOriginFallback(curOrigin, prevOrigin);
+        }
+        return;
+    }
+
+    const DynamicDirtyLocalBounds *prevBounds = nullptr;
+    if (brushMover)
+    {
+        // GeomInfoManager keeps prevModel == model for a mover that did not move this frame.
+        prevBounds = curBounds;
+    }
+    else if (src.prev != nullptr && rec.prevBaseVertexIndex != UINT32_MAX)
+    {
+        prevBounds = src.prev->FindLocalBounds(rec.prevBaseVertexIndex, rec.vertexCount);
+    }
+
+    acc.AddLocalBounds(rec.model, *curBounds, prevBounds != nullptr ? rec.prevModel : nullptr, prevBounds);
+}
+
+bool MatchesPreviousDynamicAabb(const RhiAccelStructs::DirtyDynamicAabb &cur,
+                                const std::vector<RhiAccelStructs::DirtyDynamicAabb> &prevList)
+{
+    for (const RhiAccelStructs::DirtyDynamicAabb &prev : prevList)
+    {
+        bool same = true;
+        for (int k = 0; k < 3; k++)
+        {
+            if (std::fabs(cur.min[k] - prev.min[k]) > 0.05f ||
+                std::fabs(cur.max[k] - prev.max[k]) > 0.05f)
+            {
+                same = false;
+                break;
+            }
+        }
+        if (same)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+constexpr size_t kMaxTrackedFallbackAabbs = 128u;
+
+void EvaluateDirtyDynamicRecord(const ShGeometryInstance &rec, const DirtyBoundsSource &source,
+                                DynamicDirtyKind kind,
+                                const std::vector<RhiAccelStructs::DirtyDynamicAabb> &prevAabbs,
+                                std::vector<RhiAccelStructs::DirtyDynamicAabb> &currentAabbs,
+                                std::vector<RhiAccelStructs::DirtyDynamicAabb> &outDirty)
+{
+    const bool brushMover = (kind == DynamicDirtyKind::BrushMover);
+    if (brushMover && !ModelMatricesDiffer(rec.model, rec.prevModel))
+    {
+        return;
+    }
+
+    DynamicDirtyAccumulator acc;
+    SampleDirtyRecord(rec, source, brushMover, acc);
+    if (!acc.HasSamples())
+    {
+        return;
+    }
+
+    const DynamicDirtyMotion motion = acc.Motion(kind);
+    bool unmatchedFallback = false;
+    if (!brushMover)
+    {
+        RhiAccelStructs::DirtyDynamicAabb pose = {};
+        acc.PoseBounds(pose.min, pose.max);
+        if (currentAabbs.size() < kMaxTrackedFallbackAabbs)
+        {
+            currentAabbs.push_back(pose);
+        }
+        if (!motion.hasPrevPose)
+        {
+            unmatchedFallback = ModelMatricesDiffer(rec.model, rec.prevModel) ||
+                                !MatchesPreviousDynamicAabb(pose, prevAabbs);
+        }
+    }
+
+    const DynamicDirtyDecision decision = ClassifyDynamicDirtyAabb(motion, unmatchedFallback);
+    if (!decision.emit)
+    {
+        return;
+    }
+
+    RhiAccelStructs::DirtyDynamicAabb entry = {};
+    acc.Encode(decision.mode, entry.min, entry.max);
+    outDirty.push_back(entry);
+}
+
+} // namespace
+
+void RhiAccelStructs::UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeometryInstance *stagingRecords)
+{
+    dirtyDynamicAabbs.clear();
+    if (stagingRecords == nullptr)
+    {
+        prevDynamicFrameAabbs.clear();
+        return;
+    }
+
+    // Dynamic records: the current frame's collector, and the previous frame's one that their
+    // prevBaseVertexIndex points into (the same data RecordMatchPrevUpdates copies for the shaders;
+    // BeginDynamicGeometry only resets the current frame's collector).
+    const uint32_t prevFrameIndex = (frameIndex + MAX_FRAMES_IN_FLIGHT - 1u) % MAX_FRAMES_IN_FLIGHT;
+    DirtyBoundsSource dynSource = {};
+    DirtyBoundsSource staticSource = {};
+    if (asManager != nullptr)
+    {
+        const std::shared_ptr<VertexCollector> &dynCollector = asManager->GetDynamicCollector(frameIndex);
+        const std::shared_ptr<VertexCollector> &prevCollector = asManager->GetDynamicCollector(prevFrameIndex);
+        const std::shared_ptr<VertexCollector> &staticCollector = asManager->GetStaticCollector();
+        dynSource.cur = dynCollector.get();
+        if (prevCollector != nullptr && prevCollector != dynCollector)
+        {
+            dynSource.prev = prevCollector.get();
+        }
+        staticSource.cur = staticCollector.get();
+    }
+
+    std::vector<DirtyDynamicAabb> currentAabbs;
+    currentAabbs.reserve(32);
+
+    for (uint32_t i = 0; i < tlasInstanceCount; i++)
+    {
+        const InstanceGeomInfo &info = instanceGeomInfo[i];
+        if ((info.isStatic && !info.movable) || info.firstPerson)
+        {
+            continue;
+        }
+
+        const DynamicDirtyKind kind = info.movable ? DynamicDirtyKind::BrushMover : DynamicDirtyKind::Dynamic;
+        const DirtyBoundsSource &source = info.movable ? staticSource : dynSource;
+        for (uint32_t g = 0; g < uint32_t(info.count); g++)
+        {
+            EvaluateDirtyDynamicRecord(stagingRecords[info.offset + g], source, kind,
+                                       prevDynamicFrameAabbs, currentAabbs, dirtyDynamicAabbs);
+        }
+    }
+
+    // The shared 16-entry buffer (lights first, then these, RhiRtDirectPass::SetDirtyDynamicAabbs)
+    // keeps the strongest invalidations: probe-flush / screen-stale entries of real movers must not
+    // be crowded out by lower-priority geometry entries.
+    KeepStrongestDynamicDirtyAabbs(dirtyDynamicAabbs, kMaxDirtyDynamicAabbs);
+
+    prevDynamicFrameAabbs.swap(currentAabbs);
+}
+
+uint32_t RhiAccelStructs::GetDirtyDynamicAabbs(DirtyDynamicAabb *outAabbs, uint32_t maxCount) const
+{
+    if (outAabbs == nullptr || maxCount == 0u)
+    {
+        return 0u;
+    }
+
+    const uint32_t count = std::min<uint32_t>(static_cast<uint32_t>(dirtyDynamicAabbs.size()), maxCount);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        outAabbs[i] = dirtyDynamicAabbs[i];
+    }
+    return count;
 }
 
 bool RhiAccelStructs::IsSummaryDue()

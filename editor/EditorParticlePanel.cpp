@@ -1186,7 +1186,7 @@ void SpawnEmitterItem(const ParticleUiContext &ctx, int32_t &selectedIdx, const 
     std::copy_n(pos, 3, em.origin);
     std::copy_n(ctx.pickNormal, 3, em.direction);
     em.cluster = ResolveEditorLightCluster(ctx.runtime.scene, em.origin);
-    em.cluster = em.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? 0u : em.cluster;
+    em.cluster = em.cluster == QR_CLUSTER_NONE ? 0u : em.cluster;
     ctx.runtime.particleEmitters.push_back(em);
     selectedIdx = static_cast<int32_t>(ctx.runtime.particleEmitters.size() - 1);
     ctx.runtime.particlesDirty = true;

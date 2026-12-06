@@ -463,6 +463,60 @@ void SpatialFrame::ViewProjection(const float source[16], float destination[16])
     MultiplyColumnMajor(source, inverseFrame, destination);
 }
 
+namespace
+{
+
+void ConvertIlluminationParams(const SpatialFrame &frame, QrDrawFrameIlluminationParams &illumination)
+{
+    illumination.cellWorldSize = frame.Length(illumination.cellWorldSize);
+    illumination.sunBounceRange = frame.Length(illumination.sunBounceRange);
+    illumination.radianceCacheCellSize = frame.Length(illumination.radianceCacheCellSize);
+    illumination.radianceCacheLodDistance = frame.Length(illumination.radianceCacheLodDistance);
+    illumination.ssdoRadius = frame.Length(illumination.ssdoRadius);
+
+    const uint32_t localCount = std::min<uint32_t>(illumination.lightVolumeLocalCount, QR_LIGHT_VOLUME_MAX_LOCAL);
+    for (uint32_t i = 0; i < localCount; i++)
+    {
+        QrLightVolumeLocal &lv = illumination.lightVolumeLocal[i];
+        const bool hasHalf = lv.halfExtents.data[0] > 0.0f &&
+                             lv.halfExtents.data[1] > 0.0f &&
+                             lv.halfExtents.data[2] > 0.0f;
+        if (hasHalf)
+        {
+            const QrFloat3D hostMin = { {
+                lv.origin.data[0] - lv.halfExtents.data[0],
+                lv.origin.data[1] - lv.halfExtents.data[1],
+                lv.origin.data[2] - lv.halfExtents.data[2],
+            } };
+            const QrFloat3D hostMax = { {
+                lv.origin.data[0] + lv.halfExtents.data[0],
+                lv.origin.data[1] + lv.halfExtents.data[1],
+                lv.origin.data[2] + lv.halfExtents.data[2],
+            } };
+            QrFloat3D sceneMin = {};
+            QrFloat3D sceneMax = {};
+            frame.Aabb(hostMin, hostMax, sceneMin, sceneMax);
+            float maxHalf = 0.0f;
+            for (int axis = 0; axis < 3; axis++)
+            {
+                lv.origin.data[axis] = 0.5f * (sceneMin.data[axis] + sceneMax.data[axis]);
+                lv.halfExtents.data[axis] = 0.5f * std::max(0.0f, sceneMax.data[axis] - sceneMin.data[axis]);
+                maxHalf = std::max(maxHalf, lv.halfExtents.data[axis]);
+            }
+            lv.bounds = maxHalf * 2.0f;
+        }
+        else
+        {
+            lv.origin = frame.Point(lv.origin);
+            lv.bounds = frame.Length(lv.bounds);
+            const float half = std::max(lv.bounds, 0.0f) * 0.5f;
+            lv.halfExtents = { { half, half, half } };
+        }
+    }
+}
+
+} // namespace
+
 void ConvertDrawFrame(const SpatialFrame &frame, const QrDrawFrameInfo &source,
                       SpatialFrameDrawStorage &storage)
 {
@@ -478,8 +532,7 @@ void ConvertDrawFrame(const SpatialFrame &frame, const QrDrawFrameInfo &source,
     if (source.pIlluminationParams != nullptr)
     {
         storage.illumination = *source.pIlluminationParams;
-        storage.illumination.cellWorldSize = frame.Length(storage.illumination.cellWorldSize);
-        storage.illumination.sunBounceRange = frame.Length(storage.illumination.sunBounceRange);
+        ConvertIlluminationParams(frame, storage.illumination);
         storage.info.pIlluminationParams = &storage.illumination;
     }
 
@@ -518,6 +571,7 @@ void ConvertDrawFrame(const SpatialFrame &frame, const QrDrawFrameInfo &source,
         storage.sky = *source.pSkyParams;
         storage.sky.skyViewerPosition = frame.Point(storage.sky.skyViewerPosition);
         storage.sky.godRaysSkyDirection = frame.Direction(storage.sky.godRaysSkyDirection);
+        storage.sky.lightShaftsDensity *= frame.InvScale();
 
         if (storage.sky.skyType == QR_SKY_TYPE_CUBEMAP)
         {

@@ -178,12 +178,15 @@ if(QR_BUILD_TESTS)
         EditorViewport.cpp
         Scene.cpp
         Assets.cpp
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Source/LightVolume.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Source/RadianceCache.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Source/Stb/stb_image.cpp")
     target_compile_features(qray_editor_multiselect_tests PRIVATE cxx_std_20)
     target_compile_definitions(qray_editor_multiselect_tests PRIVATE QR_STATIC)
     target_include_directories(qray_editor_multiselect_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Source"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Source/Stb")
     if(WIN32)
         target_link_libraries(qray_editor_multiselect_tests PRIVATE quakerayeditor_imgui winhttp)

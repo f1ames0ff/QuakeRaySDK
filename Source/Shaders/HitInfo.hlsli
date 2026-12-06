@@ -101,6 +101,67 @@ float3 getHitInfoAlbedoOnly(ShPayload pl)
 
     return processAlbedo(tr.geometryInstanceFlags, texCoords, tr.materials, tr.materialColors, 0);
 }
+
+ShPayload makePayloadFromCompactHit(
+    const uint instIdAndIndex, const uint geomAndPrimIndex, const float2 baryCoords)
+{
+    ShPayload pl;
+    pl.baryCoords = baryCoords;
+    pl.instIdAndIndex = instIdAndIndex;
+    pl.geomAndPrimIndex = geomAndPrimIndex;
+    pl.glassTint = (float3)1.0;
+    pl.glassDistance = 0.0;
+    pl.glassFilter = (float4)0.0;
+    return pl;
+}
+
+void getCompactHitSurfaceBasic(
+    const uint instIdAndIndex,
+    const uint geomAndPrimIndex,
+    const float2 baryCoords,
+    const float3 rayOrigin,
+    out float3 hitPos,
+    out float3 normalGeom,
+    out uint cluster,
+    out bool isSky,
+    out bool isBackface)
+{
+    int instanceId, instCustomIndex;
+    int geomIndex, primIndex;
+    unpackInstanceIdAndCustomIndex(instIdAndIndex, instanceId, instCustomIndex);
+    unpackGeometryAndPrimitiveIndex(geomAndPrimIndex, geomIndex, primIndex);
+
+    isSky = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_SKY) != 0;
+
+    const ShTriangle tr = getTriangle(instanceId, instCustomIndex, geomIndex, primIndex);
+    const float3 bary = float3(1.0 - baryCoords.x - baryCoords.y, baryCoords.x, baryCoords.y);
+    hitPos = mul(tr.positions, bary);
+    cluster = tr.cluster;
+
+    float3 faceN = safeNormalize(cross(
+        getColumn(tr.positions, 1) - getColumn(tr.positions, 0),
+        getColumn(tr.positions, 2) - getColumn(tr.positions, 0)));
+    if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_INVERTED_NORMALS) != 0u)
+    {
+        faceN *= -1.0;
+    }
+
+    const float3 toHit = hitPos - rayOrigin;
+    isBackface = dot(faceN, toHit) > 0.0;
+
+    if ((tr.geometryInstanceFlags & GEOM_INST_FLAG_EXACT_NORMALS) == 0u)
+    {
+        normalGeom = safeNormalize(mul(tr.normals, bary));
+    }
+    else
+    {
+        normalGeom = faceN;
+    }
+    if (dot(normalGeom, toHit) > 0.0)
+    {
+        normalGeom *= -1.0;
+    }
+}
 #endif
 
 
@@ -443,7 +504,8 @@ ShHitInfo getHitInfoPrimaryRay(
     out float2 motion, out float motionDepthLinear,
     out float3 gradDepth, out float depthNDC, out float depthLinear,
     out float screenEmission,
-    out uint emissionBlendCode)
+    out uint emissionBlendCode,
+    out float outPomRayDist)
 
 #elif defined(HITINFO_INL_RFL)
 
@@ -500,7 +562,13 @@ ShHitInfo getHitInfoBounce(
 
     if( ( tr.geometryInstanceFlags & GEOM_INST_FLAG_EXACT_NORMALS ) == 0 )
     {
-        h.normalGeom = normalize( mul(tr.normals, baryCoords) );
+        h.normalGeom = safeNormalize( mul(tr.normals, baryCoords) );
+    #if defined(HITINFO_INL_INDIR)
+        if( dot( h.normalGeom, h.hitPosition - rayOrigin ) > 0 )
+        {
+            h.normalGeom *= -1;
+        }
+    #endif
     }
     else
     {
@@ -543,6 +611,7 @@ ShHitInfo getHitInfoBounce(
         pomToCam, pomRayDist, pomEffScale, pomHitHeight);
 
     const float3 pomDepthShift = pomToCam * pomRayDist;
+    outPomRayDist = pomRayDist;
     const float3 pomPosCur = h.hitPosition - pomDepthShift;
     const float3 pomPosPrev = mul(tr.prevPositions, baryCoords) - pomDepthShift;
 
@@ -621,13 +690,17 @@ ShHitInfo getHitInfoBounce(
             dTdx, dTdy);
     if (pomEffScale > 1e-4)
     {
-        h.albedo *= computeParallaxCavityAO(
+        const float cavityAo = computeParallaxCavityAO(
             tr.materials[0][MATERIAL_NORMAL_INDEX],
             texCoords[0],
             dTdx[0],
             dTdy[0],
             pomEffScale,
             pomHitHeight);
+        const float ssdoCavityAtten = (globalUniform.ssdoParams.x > 0.05)
+            ? min(saturate(globalUniform.ssdoParams.x) * 0.40, 0.45)
+            : 0.0;
+        h.albedo *= lerp(cavityAo, 1.0, ssdoCavityAtten);
     }
 #endif
 
@@ -899,6 +972,87 @@ ShHitInfo getHitInfoBounce(
 
     return h;
 }
+
+#if defined(HITINFO_INL_INDIR)
+void getPayloadWorldPosAndNormalWithFacingCluster(
+    const ShPayload pl, const float3 rayOrigin,
+    out float3 outPos, out float3 outNormalGeom, out bool outIsBackface, out uint outCluster)
+{
+    int instanceId, instCustomIndex;
+    int geomIndex, primIndex;
+
+    unpackInstanceIdAndCustomIndex(pl.instIdAndIndex, instanceId, instCustomIndex);
+    unpackGeometryAndPrimitiveIndex(pl.geomAndPrimIndex, geomIndex, primIndex);
+
+    const int globalGeometryIndex = getGeometryIndex(instanceId, geomIndex);
+    const ShGeometryInstance inst = geometryInstances[globalGeometryIndex];
+    const float3x3 positions = getOnlyCurPositions(globalGeometryIndex, instCustomIndex, primIndex);
+
+    const float2 inBaryCoords = pl.baryCoords;
+    const float3 baryCoords = float3(1.0f - inBaryCoords.x - inBaryCoords.y, inBaryCoords.x, inBaryCoords.y);
+    outPos = mul(positions, baryCoords);
+
+    const bool isDynamic = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
+    const uint3 vertIndices = isDynamic
+        ? getVertIndicesDynamic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex)
+        : getVertIndicesStatic(inst.baseVertexIndex, inst.baseIndexIndex, primIndex);
+
+    outCluster = inst.clusterOverride != 0u
+        ? inst.clusterOverride
+        : (isDynamic ? g_dynamicVertices[vertIndices[0]].cluster : g_staticVertices[vertIndices[0]].cluster);
+
+    float3 faceNormal = safeNormalize(
+        cross(getColumn(positions, 1) - getColumn(positions, 0),
+              getColumn(positions, 2) - getColumn(positions, 0)));
+    if ((inst.flags & GEOM_INST_FLAG_INVERTED_NORMALS) != 0u)
+    {
+        faceNormal *= -1.0;
+    }
+
+    const bool isDoubleSidedCutout =
+        (inst.flags & (GEOM_INST_FLAG_ALPHA_TRANSMISSION | GEOM_INST_FLAG_GLASS_CUTOUT)) != 0u;
+    const bool faceAwayFromRay = dot(faceNormal, outPos - rayOrigin) > 0.0;
+    outIsBackface = !isDoubleSidedCutout && faceAwayFromRay;
+
+    if ((inst.flags & GEOM_INST_FLAG_EXACT_NORMALS) == 0u)
+    {
+        const float3x3 model3 = (float3x3)inst.model;
+        float3 n0 = safeNormalize(transformNormalInverseTranspose(model3,
+            isDynamic ? getDynamicVerticesNormals(vertIndices[0]) : getStaticVerticesNormals(vertIndices[0])));
+        float3 n1 = safeNormalize(transformNormalInverseTranspose(model3,
+            isDynamic ? getDynamicVerticesNormals(vertIndices[1]) : getStaticVerticesNormals(vertIndices[1])));
+        float3 n2 = safeNormalize(transformNormalInverseTranspose(model3,
+            isDynamic ? getDynamicVerticesNormals(vertIndices[2]) : getStaticVerticesNormals(vertIndices[2])));
+        if ((inst.flags & GEOM_INST_FLAG_GENERATE_NORMALS) != 0u)
+        {
+            n0 = clampGeneratedVertexNormalToFace(n0, faceNormal);
+            n1 = clampGeneratedVertexNormalToFace(n1, faceNormal);
+            n2 = clampGeneratedVertexNormalToFace(n2, faceNormal);
+        }
+        const float3 unflippedN = safeNormalize(mul(transpose(float3x3(n0, n1, n2)), baryCoords));
+        outNormalGeom = (dot(unflippedN, outPos - rayOrigin) > 0.0) ? -unflippedN : unflippedN;
+    }
+    else
+    {
+        outNormalGeom = faceAwayFromRay ? -faceNormal : faceNormal;
+    }
+}
+
+void getPayloadWorldPosAndNormalWithFacing(
+    const ShPayload pl, const float3 rayOrigin,
+    out float3 outPos, out float3 outNormalGeom, out bool outIsBackface)
+{
+    uint unusedCluster = 0u;
+    getPayloadWorldPosAndNormalWithFacingCluster(
+        pl, rayOrigin, outPos, outNormalGeom, outIsBackface, unusedCluster);
+}
+
+void getPayloadWorldPosAndNormal(const ShPayload pl, const float3 rayOrigin, out float3 outPos, out float3 outNormalGeom)
+{
+    bool isBackface = false;
+    getPayloadWorldPosAndNormalWithFacing(pl, rayOrigin, outPos, outNormalGeom, isBackface);
+}
+#endif
 
 #endif
 #endif

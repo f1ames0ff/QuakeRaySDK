@@ -150,7 +150,8 @@ QrResult QRCONV qrSubmitStaticGeometries(QrInstance qrInstance)
     return QR_SUCCESS;
 }
 
-QrResult QRCONV qrUploadWorldLights(QrInstance qrInstance, const QrWorldLightsUploadInfo *pUploadInfo)
+QrResult QRCONV qrUploadClusterSkyVisibility(QrInstance qrInstance,
+                                             const QrClusterSkyVisibilityUploadInfo *pUploadInfo)
 {
     (void)qrInstance;
     (void)pUploadInfo;
@@ -174,14 +175,6 @@ QrResult QRCONV qrUploadSphericalLight(QrInstance qrInstance,
 }
 
 QrResult QRCONV qrUploadSpotLight(QrInstance qrInstance, const QrSpotLightUploadInfo *pUploadInfo)
-{
-    (void)qrInstance;
-    (void)pUploadInfo;
-    return QR_SUCCESS;
-}
-
-QrResult QRCONV qrUploadClusterLightSources(QrInstance qrInstance,
-                                            const QrClusterLightSourcesUploadInfo *pUploadInfo)
 {
     (void)qrInstance;
     (void)pUploadInfo;
@@ -6446,6 +6439,67 @@ bool TestProtectedModelLightsAndRegeneration()
     return VerifyLightModelListAndDefaults() && VerifyProtectedDeleteAndRestore();
 }
 
+bool TestLocalLightVolumesYamlAndAutoGen()
+{
+    std::string yaml = "e1m1:\n  lights: []\nother_map:\n  lights: []\n";
+    std::vector<EditorLocalLightVolume> authored(2);
+    authored[0].name = "Atrium";
+    authored[0].origin[0] = 128.0f;
+    authored[0].origin[1] = -64.0f;
+    authored[0].origin[2] = 96.0f;
+    authored[0].halfExtents[0] = 320.0f;
+    authored[0].halfExtents[1] = 200.0f;
+    authored[0].halfExtents[2] = 140.0f;
+    authored[0].enabled = true;
+    authored[1].name = "Hallway";
+    authored[1].origin[0] = 640.0f;
+    authored[1].origin[1] = 0.0f;
+    authored[1].origin[2] = 80.0f;
+    authored[1].halfExtents[0] = 480.0f;
+    authored[1].halfExtents[1] = 96.0f;
+    authored[1].halfExtents[2] = 112.0f;
+    authored[1].enabled = false;
+
+    MergeEditorLocalLightVolumesYaml(yaml, "e1m1", authored, true);
+
+    std::vector<EditorLocalLightVolume> parsed;
+    bool hasBlock = false;
+    ReadEditorLocalLightVolumesYaml(yaml, "e1m1", parsed, hasBlock);
+    if (!hasBlock || parsed.size() != 2u || !(parsed[0] == authored[0]) || !(parsed[1] == authored[1]))
+    {
+        std::fprintf(stderr, "Local volumes YAML roundtrip mismatch\n");
+        return false;
+    }
+
+    const float rayOrigin[3] = { -400.0f, -64.0f, 96.0f };
+    const float rayDir[3] = { 1.0f, 0.0f, 0.0f };
+    float pickDist = 0.0f;
+    if (PickLocalLightVolume(parsed, rayOrigin, rayDir, pickDist) != 0)
+    {
+        std::fprintf(stderr, "PickLocalLightVolume failed to hit Atrium AABB\n");
+        return false;
+    }
+
+    MergeEditorLocalLightVolumesYaml(yaml, "e1m1", {}, true);
+    ReadEditorLocalLightVolumesYaml(yaml, "e1m1", parsed, hasBlock);
+    if (!hasBlock || !parsed.empty() || yaml.find("other_map:") == std::string::npos)
+    {
+        std::fprintf(stderr, "Empty local_volumes: [] persistence or sibling preservation failed\n");
+        return false;
+    }
+
+    EditorScene scene;
+    scene.hasBounds = true;
+    scene.boundsMin[0] = -512.0f;
+    scene.boundsMin[1] = -256.0f;
+    scene.boundsMin[2] = 0.0f;
+    scene.boundsMax[0] = 512.0f;
+    scene.boundsMax[1] = 256.0f;
+    scene.boundsMax[2] = 256.0f;
+    const std::vector<EditorLocalLightVolume> autoVols = GenerateEditorLocalLightVolumes(scene);
+    return !autoVols.empty() && autoVols[0].halfExtents[0] > 0.0f;
+}
+
 bool VerifyApplyEditorMaterialEmissionScalars()
 {
     auto evalEmission = [](const EditorMaterialParams &mat) {
@@ -6888,6 +6942,7 @@ int main()
         TestKelvinColorConversionAndWidget,
         TestForceRasterizeAliasModels,
         TestProtectedModelLightsAndRegeneration,
+        TestLocalLightVolumesYamlAndAutoGen,
         TestMaterialEmissionScaleByLightBrightness,
         TestMaterialParticleMediumYamlRoundTrip,
         TestSceneMaterialMediumVolumesBspLeaves,
