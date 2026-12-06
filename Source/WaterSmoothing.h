@@ -20,7 +20,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <unordered_map>
 #include <vector>
 
 #include "Generated/ShaderCommonC.h"
@@ -55,7 +54,11 @@ struct WaterCellHash
         const uint64_t h1 = uint64_t( uint32_t( k.x ) ) * 73856093ull;
         const uint64_t h2 = uint64_t( uint32_t( k.y ) ) * 19349663ull;
         const uint64_t h3 = uint64_t( uint32_t( k.z ) ) * 83492791ull;
-        return size_t( h1 ^ h2 ^ h3 );
+        uint64_t       h  = h1 ^ h2 ^ h3;
+        h ^= h >> 33u;
+        h *= 0xff51afd7ed558ccdull;
+        h ^= h >> 33u;
+        return size_t( h );
     }
 };
 
@@ -178,23 +181,77 @@ inline WaterCellKey WaterCellOf( const WaterVec3 &pos, float cellSize )
     };
 }
 
-using WaterSampleGrid = std::unordered_map< WaterCellKey, std::vector< uint32_t >, WaterCellHash >;
-
-struct WaterSampleBuildContext
+struct WaterSmoothScratch
 {
     std::vector< WaterVec3 >         vertRef;
     std::vector< uint8_t >           hasAuthored;
+    std::vector< uint8_t >           vertTouched;
     std::vector< WaterCornerSample > samples;
-    WaterSampleGrid                  grid;
-    float                            cellSize        = 1.0f;
-    float                            normalSign      = 1.0f;
-    bool                             generateNormals = false;
+    std::vector< uint32_t >          sampleNext;
+    std::vector< uint32_t >          bucketHead;
+    std::vector< WaterCellKey >      bucketKey;
+    std::vector< uint32_t >          touchedBuckets;
+};
+
+inline void ResetWaterSpatialGrid( WaterSmoothScratch &scratch, uint32_t triCount )
+{
+    for( uint32_t slot : scratch.touchedBuckets )
+    {
+        scratch.bucketHead[ slot ] = UINT32_MAX;
+    }
+    scratch.touchedBuckets.clear();
+
+    const size_t needed = std::max< size_t >( 16u, size_t( triCount ) * 6u + 4u );
+    if( scratch.bucketHead.size() < needed )
+    {
+        size_t cap = std::max< size_t >( 16u, scratch.bucketHead.size() );
+        while( cap < needed )
+        {
+            cap <<= 1u;
+        }
+        scratch.bucketHead.assign( cap, UINT32_MAX );
+        scratch.bucketKey.resize( cap );
+    }
+
+    scratch.samples.clear();
+    scratch.samples.reserve( size_t( triCount ) * 3u );
+    scratch.sampleNext.clear();
+    scratch.sampleNext.reserve( size_t( triCount ) * 3u );
+}
+
+inline uint32_t FindWaterGridSlot( WaterSmoothScratch &scratch, const WaterCellKey &key, bool insert )
+{
+    const size_t mask = scratch.bucketHead.size() - 1u;
+    size_t       slot = WaterCellHash{}( key ) & mask;
+    while( scratch.bucketHead[ slot ] != UINT32_MAX && !( scratch.bucketKey[ slot ] == key ) )
+    {
+        slot = ( slot + 1u ) & mask;
+    }
+    if( scratch.bucketHead[ slot ] == UINT32_MAX )
+    {
+        if( !insert )
+        {
+            return UINT32_MAX;
+        }
+        scratch.bucketKey[ slot ] = key;
+        scratch.touchedBuckets.push_back( static_cast< uint32_t >( slot ) );
+    }
+    return static_cast< uint32_t >( slot );
+}
+
+struct WaterSampleBuildContext
+{
+    WaterSmoothScratch *scratch         = nullptr;
+    float               cellSize        = 1.0f;
+    float               normalSign      = 1.0f;
+    bool                generateNormals = false;
 };
 
 inline void InitWaterVertRef( const QrGeometryUploadInfo &info, WaterSampleBuildContext &ctx )
 {
-    ctx.vertRef.assign( info.vertexCount, WaterVec3{} );
-    ctx.hasAuthored.assign( info.vertexCount, 0u );
+    WaterSmoothScratch &scratch = *ctx.scratch;
+    scratch.vertRef.assign( info.vertexCount, WaterVec3{} );
+    scratch.hasAuthored.assign( info.vertexCount, 0u );
     if( ctx.generateNormals )
     {
         return;
@@ -204,10 +261,87 @@ inline void InitWaterVertRef( const QrGeometryUploadInfo &info, WaterSampleBuild
         WaterVec3 n = LoadWaterPos( info.pVertices[ i ].normal );
         if( SafeNormalizeWaterVec( n ) )
         {
-            ctx.vertRef[ i ]     = n;
-            ctx.hasAuthored[ i ] = 1u;
+            scratch.vertRef[ i ]     = n;
+            scratch.hasAuthored[ i ] = 1u;
         }
     }
+}
+
+inline bool TryFastCoplanarWaterNormals( const QrGeometryUploadInfo &info,
+                                         bool                        generateNormals,
+                                         float                       normalSign,
+                                         WaterSmoothScratch         &scratch,
+                                         std::vector< WaterVec3 >   &outNormals )
+{
+    if( !generateNormals || info.vertexCount == 0u )
+    {
+        return false;
+    }
+
+    const bool     useIndices = info.indexCount >= 3u && info.pIndices != nullptr;
+    const uint32_t triCount   = useIndices ? ( info.indexCount / 3u ) : ( info.vertexCount / 3u );
+    if( triCount == 0u )
+    {
+        return false;
+    }
+
+    scratch.vertTouched.assign( info.vertexCount, 0u );
+    bool      hasValid = false;
+    WaterVec3 firstN {};
+
+    for( uint32_t tri = 0; tri < triCount; tri++ )
+    {
+        const uint32_t idx[ 3 ] = {
+            useIndices ? info.pIndices[ tri * 3u + 0u ] : ( tri * 3u + 0u ),
+            useIndices ? info.pIndices[ tri * 3u + 1u ] : ( tri * 3u + 1u ),
+            useIndices ? info.pIndices[ tri * 3u + 2u ] : ( tri * 3u + 2u ),
+        };
+        if( idx[ 0 ] >= info.vertexCount || idx[ 1 ] >= info.vertexCount ||
+            idx[ 2 ] >= info.vertexCount )
+        {
+            return false;
+        }
+
+        const WaterVec3 p0 = LoadWaterPos( info.pVertices[ idx[ 0 ] ].position );
+        const WaterVec3 p1 = LoadWaterPos( info.pVertices[ idx[ 1 ] ].position );
+        const WaterVec3 p2 = LoadWaterPos( info.pVertices[ idx[ 2 ] ].position );
+        WaterVec3       n  = CrossWaterVec( SubWaterVec( p1, p0 ), SubWaterVec( p2, p0 ) );
+        if( !SafeNormalizeWaterVec( n ) )
+        {
+            return false;
+        }
+        n.x *= normalSign;
+        n.y *= normalSign;
+        n.z *= normalSign;
+        if( !hasValid )
+        {
+            firstN   = n;
+            hasValid = true;
+        }
+        else if( DotWaterVec( firstN, n ) < 0.9999f )
+        {
+            return false;
+        }
+
+        scratch.vertTouched[ idx[ 0 ] ] = 1u;
+        scratch.vertTouched[ idx[ 1 ] ] = 1u;
+        scratch.vertTouched[ idx[ 2 ] ] = 1u;
+    }
+
+    if( !hasValid )
+    {
+        return false;
+    }
+    for( uint32_t i = 0; i < info.vertexCount; i++ )
+    {
+        if( scratch.vertTouched[ i ] == 0u )
+        {
+            return false;
+        }
+    }
+
+    outNormals.assign( info.vertexCount, firstN );
+    return true;
 }
 
 inline void ComputeTriangleCornerAngles( const WaterVec3 &p0,
@@ -242,15 +376,16 @@ inline void FlipNormalFromAuthoredCorners( const WaterSampleBuildContext &ctx,
     {
         return;
     }
-    WaterVec3 sum {};
-    int       count = 0;
+    const WaterSmoothScratch &scratch = *ctx.scratch;
+    WaterVec3                 sum {};
+    int                       count = 0;
     for( int c = 0; c < 3; c++ )
     {
-        if( ctx.hasAuthored[ idx[ c ] ] != 0u )
+        if( scratch.hasAuthored[ idx[ c ] ] != 0u )
         {
-            sum.x += ctx.vertRef[ idx[ c ] ].x;
-            sum.y += ctx.vertRef[ idx[ c ] ].y;
-            sum.z += ctx.vertRef[ idx[ c ] ].z;
+            sum.x += scratch.vertRef[ idx[ c ] ].x;
+            sum.y += scratch.vertRef[ idx[ c ] ].y;
+            sum.z += scratch.vertRef[ idx[ c ] ].z;
             count++;
         }
     }
@@ -291,46 +426,52 @@ inline void AddWaterTriangleSample( const QrGeometryUploadInfo &info,
     float angles[ 3 ] = {};
     ComputeTriangleCornerAngles( p0, p1, p2, angles );
 
-    const WaterVec3 pos[ 3 ] = { p0, p1, p2 };
+    WaterSmoothScratch &scratch  = *ctx.scratch;
+    const WaterVec3     pos[ 3 ] = { p0, p1, p2 };
     for( int c = 0; c < 3; c++ )
     {
         const float w = std::max( angles[ c ], 1.0e-4f );
-        if( ctx.hasAuthored[ idx[ c ] ] == 0u )
+        if( scratch.hasAuthored[ idx[ c ] ] == 0u )
         {
-            ctx.vertRef[ idx[ c ] ].x += unitN.x * w;
-            ctx.vertRef[ idx[ c ] ].y += unitN.y * w;
-            ctx.vertRef[ idx[ c ] ].z += unitN.z * w;
+            scratch.vertRef[ idx[ c ] ].x += unitN.x * w;
+            scratch.vertRef[ idx[ c ] ].y += unitN.y * w;
+            scratch.vertRef[ idx[ c ] ].z += unitN.z * w;
         }
-        const uint32_t sampleIdx = static_cast< uint32_t >( ctx.samples.size() );
-        ctx.samples.push_back( WaterCornerSample{ pos[ c ], unitN, w } );
-        ctx.grid[ WaterCellOf( pos[ c ], ctx.cellSize ) ].push_back( sampleIdx );
+        const uint32_t sampleIdx = static_cast< uint32_t >( scratch.samples.size() );
+        scratch.samples.push_back( WaterCornerSample{ pos[ c ], unitN, w } );
+        const uint32_t slot     = FindWaterGridSlot( scratch, WaterCellOf( pos[ c ], ctx.cellSize ), true );
+        const uint32_t prevHead = scratch.bucketHead[ slot ];
+        scratch.sampleNext.push_back( prevHead );
+        scratch.bucketHead[ slot ] = sampleIdx;
     }
 }
 
-inline WaterVec3 AccumulateSmoothNormalForVertex( const WaterSampleBuildContext &ctx,
-                                                  const WaterVec3               &pos,
-                                                  const WaterVec3               &refN,
-                                                  float                          epsSq )
+inline WaterVec3 AccumulateSmoothNormalForVertex( WaterSampleBuildContext &ctx,
+                                                  const WaterVec3         &pos,
+                                                  const WaterVec3         &refN,
+                                                  float                    epsSq )
 {
     const int32_t bx = QuantizeWaterCoord( pos.x - 0.5f * ctx.cellSize, ctx.cellSize );
     const int32_t by = QuantizeWaterCoord( pos.y - 0.5f * ctx.cellSize, ctx.cellSize );
     const int32_t bz = QuantizeWaterCoord( pos.z - 0.5f * ctx.cellSize, ctx.cellSize );
 
-    WaterVec3 acc {};
+    WaterSmoothScratch &scratch = *ctx.scratch;
+    WaterVec3           acc {};
     for( int dz = 0; dz <= 1; dz++ )
     {
         for( int dy = 0; dy <= 1; dy++ )
         {
             for( int dx = 0; dx <= 1; dx++ )
             {
-                const auto it = ctx.grid.find( WaterCellKey{ bx + dx, by + dy, bz + dz } );
-                if( it == ctx.grid.end() )
+                const uint32_t slot = FindWaterGridSlot( scratch, WaterCellKey{ bx + dx, by + dy, bz + dz }, false );
+                if( slot == UINT32_MAX )
                 {
                     continue;
                 }
-                for( uint32_t sampleIdx : it->second )
+                for( uint32_t sampleIdx = scratch.bucketHead[ slot ]; sampleIdx != UINT32_MAX;
+                     sampleIdx = scratch.sampleNext[ sampleIdx ] )
                 {
-                    const WaterCornerSample &s    = ctx.samples[ sampleIdx ];
+                    const WaterCornerSample &s    = scratch.samples[ sampleIdx ];
                     const WaterVec3          diff = SubWaterVec( pos, s.pos );
                     const float              d2   = DotWaterVec( diff, diff );
                     if( d2 <= epsSq && DotWaterVec( refN, s.normal ) >= kWaterSmoothCosCrease )
@@ -349,6 +490,19 @@ inline WaterVec3 AccumulateSmoothNormalForVertex( const WaterSampleBuildContext 
 inline void ComputeWaterSmoothNormals( const QrGeometryUploadInfo &info,
                                        std::vector< WaterVec3 >   &outNormals )
 {
+    thread_local WaterSmoothScratch s_scratch;
+
+    const bool generateNormals =
+        ( info.flags & ( QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT |
+                         QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT ) ) != 0u;
+    const float normalSign =
+        ( info.flags & QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT ) != 0u ? -1.0f : 1.0f;
+
+    if( TryFastCoplanarWaterNormals( info, generateNormals, normalSign, s_scratch, outNormals ) )
+    {
+        return;
+    }
+
     const float    avgScale   = WaterTransformAverageScale( info.transform );
     const float    weldEps    = kWaterSmoothWeldMeters / avgScale;
     const float    epsSq      = weldEps * weldEps;
@@ -356,14 +510,11 @@ inline void ComputeWaterSmoothNormals( const QrGeometryUploadInfo &info,
     const uint32_t triCount   = useIndices ? ( info.indexCount / 3u ) : ( info.vertexCount / 3u );
 
     WaterSampleBuildContext ctx;
-    ctx.cellSize = 2.0f * weldEps;
-    ctx.generateNormals =
-        ( info.flags & ( QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT |
-                         QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT ) ) != 0u;
-    ctx.normalSign =
-        ( info.flags & QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT ) != 0u ? -1.0f : 1.0f;
-    ctx.samples.reserve( size_t( triCount ) * 3u );
-    ctx.grid.reserve( info.vertexCount );
+    ctx.scratch         = &s_scratch;
+    ctx.cellSize        = 2.0f * weldEps;
+    ctx.generateNormals = generateNormals;
+    ctx.normalSign      = normalSign;
+    ResetWaterSpatialGrid( s_scratch, triCount );
     InitWaterVertRef( info, ctx );
 
     for( uint32_t tri = 0; tri < triCount; tri++ )
@@ -376,9 +527,9 @@ inline void ComputeWaterSmoothNormals( const QrGeometryUploadInfo &info,
 
     for( uint32_t i = 0; i < info.vertexCount; i++ )
     {
-        if( !SafeNormalizeWaterVec( ctx.vertRef[ i ] ) )
+        if( !SafeNormalizeWaterVec( s_scratch.vertRef[ i ] ) )
         {
-            ctx.vertRef[ i ] = WaterVec3{ 0.0f, 0.0f, 1.0f };
+            s_scratch.vertRef[ i ] = WaterVec3{ 0.0f, 0.0f, 1.0f };
         }
     }
 
@@ -386,7 +537,19 @@ inline void ComputeWaterSmoothNormals( const QrGeometryUploadInfo &info,
     for( uint32_t i = 0; i < info.vertexCount; i++ )
     {
         const WaterVec3 pos = LoadWaterPos( info.pVertices[ i ].position );
-        outNormals[ i ]     = AccumulateSmoothNormalForVertex( ctx, pos, ctx.vertRef[ i ], epsSq );
+        outNormals[ i ]     = AccumulateSmoothNormalForVertex( ctx, pos, s_scratch.vertRef[ i ], epsSq );
+    }
+}
+
+inline void ApplyWaterSmoothNormalsToVertices( const QrGeometryUploadInfo &info, QrVertex *pDst )
+{
+    thread_local std::vector< WaterVec3 > s_normals;
+    ComputeWaterSmoothNormals( info, s_normals );
+    for( uint32_t i = 0; i < info.vertexCount; i++ )
+    {
+        pDst[ i ].normal[ 0 ] = s_normals[ i ].x;
+        pDst[ i ].normal[ 1 ] = s_normals[ i ].y;
+        pDst[ i ].normal[ 2 ] = s_normals[ i ].z;
     }
 }
 
