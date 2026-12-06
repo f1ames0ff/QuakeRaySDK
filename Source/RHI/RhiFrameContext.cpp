@@ -390,6 +390,142 @@ void RhiFrameContext::WaitGraphicsOnAsyncCompute(uint32_t slot, uint64_t compute
     s.isOpen = true;
 }
 
+namespace
+{
+
+bool HasPixelShaderInitialState(bool keepInitialState, nvrhi::ResourceStates initialState)
+{
+    return keepInitialState &&
+           (initialState & nvrhi::ResourceStates::PixelShaderResource) !=
+               nvrhi::ResourceStates::Unknown;
+}
+
+void TransitionComputeBuffer(nvrhi::ICommandList *pCommandList,
+                             nvrhi::IBuffer *pBuffer,
+                             nvrhi::ResourceStates targetState,
+                             bool skipPixelInitial)
+{
+    if (pBuffer == nullptr)
+    {
+        return;
+    }
+    const nvrhi::BufferDesc &bd = pBuffer->getDesc();
+    if (bd.isVolatile || bd.cpuAccess != nvrhi::CpuAccessMode::None)
+    {
+        return;
+    }
+    if (skipPixelInitial && HasPixelShaderInitialState(bd.keepInitialState, bd.initialState))
+    {
+        return;
+    }
+    pCommandList->setBufferState(pBuffer, targetState);
+}
+
+void TransitionComputeBindingItem(nvrhi::ICommandList *pCommandList,
+                                  const nvrhi::BindingSetItem &item)
+{
+    if (item.resourceHandle == nullptr)
+    {
+        return;
+    }
+
+    switch (item.type)
+    {
+    case nvrhi::ResourceType::Texture_SRV:
+    {
+        auto *pTex = static_cast<nvrhi::ITexture *>(item.resourceHandle);
+        const nvrhi::TextureDesc &td = pTex->getDesc();
+        if (!HasPixelShaderInitialState(td.keepInitialState, td.initialState))
+        {
+            pCommandList->setTextureState(
+                pTex, item.subresources, nvrhi::ResourceStates::NonPixelShaderResource);
+        }
+        break;
+    }
+    case nvrhi::ResourceType::Texture_UAV:
+        pCommandList->setTextureState(
+            static_cast<nvrhi::ITexture *>(item.resourceHandle),
+            item.subresources,
+            nvrhi::ResourceStates::UnorderedAccess);
+        break;
+    case nvrhi::ResourceType::TypedBuffer_SRV:
+    case nvrhi::ResourceType::StructuredBuffer_SRV:
+    case nvrhi::ResourceType::RawBuffer_SRV:
+        TransitionComputeBuffer(
+            pCommandList,
+            static_cast<nvrhi::IBuffer *>(item.resourceHandle),
+            nvrhi::ResourceStates::NonPixelShaderResource,
+            true);
+        break;
+    case nvrhi::ResourceType::TypedBuffer_UAV:
+    case nvrhi::ResourceType::StructuredBuffer_UAV:
+    case nvrhi::ResourceType::RawBuffer_UAV:
+        TransitionComputeBuffer(
+            pCommandList,
+            static_cast<nvrhi::IBuffer *>(item.resourceHandle),
+            nvrhi::ResourceStates::UnorderedAccess,
+            false);
+        break;
+    case nvrhi::ResourceType::ConstantBuffer:
+        TransitionComputeBuffer(
+            pCommandList,
+            static_cast<nvrhi::IBuffer *>(item.resourceHandle),
+            nvrhi::ResourceStates::ConstantBuffer,
+            false);
+        break;
+    case nvrhi::ResourceType::RayTracingAccelStruct:
+        pCommandList->setAccelStructState(
+            static_cast<nvrhi::rt::IAccelStruct *>(item.resourceHandle),
+            nvrhi::ResourceStates::AccelStructRead);
+        break;
+    default:
+        break;
+    }
+}
+
+} // namespace
+
+void RhiFrameContext::SetComputeStateForQueue(nvrhi::ICommandList *pCommandList,
+                                              const nvrhi::ComputeState &state)
+{
+    if (pCommandList == nullptr)
+    {
+        return;
+    }
+
+    if (pCommandList->getDesc().queueType != nvrhi::CommandQueue::Compute)
+    {
+        pCommandList->setComputeState(state);
+        return;
+    }
+
+    for (nvrhi::IBindingSet *pSet : state.bindings)
+    {
+        if (pSet == nullptr)
+        {
+            continue;
+        }
+        const nvrhi::BindingSetDesc *pDesc = pSet->getDesc();
+        if (pDesc == nullptr)
+        {
+            continue;
+        }
+        for (const nvrhi::BindingSetItem &item : pDesc->bindings)
+        {
+            TransitionComputeBindingItem(pCommandList, item);
+        }
+    }
+
+    if (state.indirectParams != nullptr)
+    {
+        pCommandList->setBufferState(state.indirectParams, nvrhi::ResourceStates::IndirectArgument);
+    }
+
+    pCommandList->setEnableAutomaticBarriers(false);
+    pCommandList->setComputeState(state);
+    pCommandList->setEnableAutomaticBarriers(true);
+}
+
 void RhiFrameContext::RetireRelease(std::function<void()> release)
 {
     // Without slots there is no submission of this context that could still reference the resource,

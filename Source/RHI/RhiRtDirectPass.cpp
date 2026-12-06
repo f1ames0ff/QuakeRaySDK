@@ -1161,6 +1161,13 @@ bool RhiRtDirectPass::PrepareLightBuffersForFrame(nvrhi::ICommandList *pCommandL
 
     if (lightSetPrepared[frameIndex] && lightSetPreparedFrame[frameIndex] == frameId)
     {
+        if (lightVolumeLocalUploadPending && lightVolumeLocalBuf != nullptr && pCommandList != nullptr)
+        {
+            pCommandList->writeBuffer(
+                lightVolumeLocalBuf, &lightVolumeGpuLocalUpload[0][0],
+                sizeof(lightVolumeGpuLocalUpload), 0u);
+            lightVolumeLocalUploadPending = false;
+        }
         return true;
     }
 
@@ -2994,7 +3001,7 @@ bool RhiRtDirectPass::DispatchLightVolumeTrace(nvrhi::ICommandList *pCommandList
         state.addBindingSet(primaryPass->GetHoleSet());
         state.addBindingSet(primaryPass->GetHoleSet());
         state.addBindingSet(primaryPass->GetAsyncRayStatsSet(frameIndex));
-        pCommandList->setComputeState(state);
+        rhi::RhiFrameContext::SetComputeStateForQueue(pCommandList, state);
         pCommandList->dispatch((totalRays + 63u) / 64u, 1u, 1u);
     }
 
@@ -3008,7 +3015,7 @@ bool RhiRtDirectPass::DispatchLightVolumeTrace(nvrhi::ICommandList *pCommandList
             state.addBindingSet(primaryPass->GetHoleSet());
         }
         state.addBindingSet(target.lightSet);
-        pCommandList->setComputeState(state);
+        rhi::RhiFrameContext::SetComputeStateForQueue(pCommandList, state);
         pCommandList->dispatch(1u, 1u, 1u);
     }
 
@@ -3060,7 +3067,7 @@ void RhiRtDirectPass::DispatchLightVolumeShadeAndIntegrate(nvrhi::ICommandList *
         state.addBindingSet(primaryPass->GetHoleSet());
         state.addBindingSet(primaryPass->GetAsyncRayStatsSet(frameIndex));
         state.addBindingSet(cloudShadowBinding.GetSet());
-        pCommandList->setComputeState(state);
+        rhi::RhiFrameContext::SetComputeStateForQueue(pCommandList, state);
         pCommandList->dispatchIndirect(0u);
     }
     BarrierLightVolumeOutputs(pCommandList);
@@ -3079,7 +3086,7 @@ void RhiRtDirectPass::DispatchLightVolumeShadeAndIntegrate(nvrhi::ICommandList *
         state.addBindingSet(target.lightSet);
         state.addBindingSet(cubemapSource->GetCubemapTable());
         state.addBindingSet(cubemapSource->GetRenderCubemapSet());
-        pCommandList->setComputeState(state);
+        rhi::RhiFrameContext::SetComputeStateForQueue(pCommandList, state);
         pCommandList->dispatch(activeProbes, 1u, 1u);
     }
     BarrierLightVolumeOutputs(pCommandList);

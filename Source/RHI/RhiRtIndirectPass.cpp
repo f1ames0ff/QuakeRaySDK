@@ -1525,7 +1525,7 @@ bool RhiRtIndirectPass::PrepareCubemapSets(nvrhi::ICommandList *pCommandList)
         return false;
     }
 
-    if (!dummyCubemapCleared && renderCubemapSetTexture == nullptr && dummyCubemapTexture != nullptr)
+    if (!dummyCubemapCleared && dummyCubemapTexture != nullptr)
     {
         pCommandList->clearTextureFloat(dummyCubemapTexture, nvrhi::AllSubresources,
                                         nvrhi::Color(0.f, 0.f, 0.f, 1.f));

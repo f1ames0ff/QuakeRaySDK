@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +39,8 @@
 #include <fstream>
 #include <string>
 #include <vector>
+
+#include "VulkanValidationConfig.h"
 
 namespace
 {
@@ -87,34 +90,16 @@ struct QuadSpec
     float glassThickness = 0.0f;
 };
 
-bool ContainsAnyTag(const char *msg)
-{
-    static constexpr const char *kErrorTags[] = {
-        "NVRHI::ERROR",
-        "Validation Error",
-        "VUID-",
-        "VK_ERROR",
-    };
-    for (const char *tag : kErrorTags)
-    {
-        if (std::strstr(msg, tag) != nullptr)
-        {
-            return true;
-        }
-    }
-    return false;
-}
-
 void PrintMessage(const char *message, void *userData)
 {
     if (message == nullptr)
     {
         return;
     }
-    if (userData != nullptr && ContainsAnyTag(message))
+    if (userData != nullptr && qray::test::IsValidationErrorMessage(message))
     {
-        auto *errorCount = static_cast<uint32_t *>(userData);
-        (*errorCount)++;
+        auto *errorCount = static_cast<std::atomic<uint32_t> *>(userData);
+        errorCount->fetch_add(1u, std::memory_order_relaxed);
     }
     std::fprintf(stderr, "%s\n", message);
 }
@@ -712,7 +697,7 @@ struct SmokeHarness
         return false;
     }
 
-    uint32_t ValidationErrors() const { return m_validationErrors; }
+    uint32_t ValidationErrors() const { return m_validationErrors.load(std::memory_order_relaxed); }
     QrInstance Instance() const { return m_instance; }
     uint32_t FrameCounter() const { return m_frameCounter; }
     void SetEyeStepY(float stepY) { m_eyeStepY = stepY; }
@@ -770,6 +755,13 @@ struct SmokeHarness
 private:
     bool CreateRendererInstance()
     {
+        if (!Require(m_validationConfig.IsActive(),
+                     "VK_LAYER_KHRONOS_validation must be available and enabled"))
+        {
+            return false;
+        }
+        std::printf("Vulkan validation: active (VK_LAYER_KHRONOS_validation)\n");
+
         m_blueNoisePath = "BlueNoise_LDR_RGBA_128.png";
 #ifdef _WIN32
         QrWin32SurfaceCreateInfo surface = { GetModuleHandleW(nullptr), m_window.handle };
@@ -779,6 +771,7 @@ private:
         QrInstanceCreateInfo info = {};
         info.pAppName = "QuakeRay idTech8 GPU Smoke";
         info.pAppGUID = "9e2c11ab-7b3c-4f22-910e-idtech8smoke";
+        info.pConfigPath = m_validationConfig.ConfigPath();
 #ifdef _WIN32
         info.pWin32SurfaceInfo = &surface;
 #else
@@ -1058,6 +1051,7 @@ private:
         return CheckQr(qrDrawFrame(m_instance, &draw), "draw idTech8 smoke frame");
     }
 
+    qray::test::ScopedVulkanValidationConfig m_validationConfig{ "idtech8_lighting" };
     std::string m_shaderDir;
     std::string m_blueNoisePath;
     TestWindow m_window;
@@ -1065,7 +1059,7 @@ private:
     QrMaterial m_whiteMat = QR_NO_MATERIAL;
     QrMaterial m_paintMat = QR_NO_MATERIAL;
     QrMaterial m_pomMat = QR_NO_MATERIAL;
-    uint32_t m_validationErrors = 0u;
+    std::atomic<uint32_t> m_validationErrors{ 0u };
     uint32_t m_frameCounter = 0u;
     uint32_t m_readbackRowPitch = 0u;
     uint64_t m_readbackId = 0ull;
@@ -3694,9 +3688,9 @@ int main(int argc, char **argv)
             break;
         }
     }
-    ok = ok && Require(harness.ValidationErrors() == 0u, "zero Vulkan/NVRHI validation errors overall");
-
     harness.Shutdown();
+    ok = ok && Require(harness.ValidationErrors() == 0u,
+                       "zero Vulkan/NVRHI validation errors overall (incl. shutdown)");
     if (!ok)
     {
         std::fprintf(stderr, "qray_idtech8_lighting_gpu FAILED\n");
