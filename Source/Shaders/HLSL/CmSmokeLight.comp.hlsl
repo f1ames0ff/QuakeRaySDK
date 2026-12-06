@@ -26,6 +26,8 @@
 #include "Light.hlsli"
 #include "Q2ClusterLights.hlsli"
 #include "Q2LightGrid.hlsli"
+#include "LightVolumeGpu.hlsli"
+#include "TransparencyFroxels.hlsli"
 #include "VolumetricSmokeCommon.hlsli"
 
 [[vk::binding(0, DESC_SET_SMOKE_LIGHT)]] ConstantBuffer<VolumetricSmokeParams_BT> smokeParams;
@@ -406,6 +408,39 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         result.ambientIrradiance.rgb += min(roomBounce, (float3)0.45);
     }
 
+    // Froxel-consistent indirect term. A froxel cell holds the Light Volume indirect SH plus the
+    // shadowed sun and top grid lights (CmLightShaftVolume fillTransparencyFroxelSh). The sun and
+    // the grid lights are already evaluated above, per puff, with soft shadows and the smoke
+    // phase, so the froxel's remaining share - the Light Volume indirect - replaces the legacy
+    // ambient (room bounce + 9-ray sky probes) with the froxel blend weight: every source is
+    // counted once, and full froxel coverage (>= 0.999) skips the 9 sky probe rays. The froxel
+    // buffer itself is not read because it is filled later in the frame (in the dispatch that
+    // consumes this buffer) and would be one frame stale or zeroed on tier switch. Sampling the
+    // Light Volume directly at the puff is current-frame, view-independent (works in mirrors),
+    // and uses the exact validity predicate (lightVolumeParams.x > 0.5 && lvSh[0][0] >= 0) under
+    // which fillTransparencyFroxelSh writes a valid froxel vs sh[0][0] = -1.
+    // Normalization: q2TransparencyFroxelInScatter(lvSh, 0, 0) = Y00 * sh0 = E(0) / PI, the exact
+    // isotropic in-scattered radiance (fluence / 4PI) on the same scale as singleDirect and glass.
+    float froxelWeight = 0.0;
+    bool  froxelDebug = false;
+    float3 froxelIndirect = (float3)0.0;
+    if (globalUniform.transparencyFroxelParams.x != 0u && globalUniform.lightVolumeParams.x > 0.5)
+    {
+        float lvSh[4][3];
+        if (q2SampleLightVolumeShChebyshev(center, lvSh) && isfinite(lvSh[0][0]) && lvSh[0][0] >= 0.0)
+        {
+            if (globalUniform.transparencyFroxelParams.x == 2u)
+            {
+                froxelDebug = true;
+            }
+            else
+            {
+                froxelIndirect = q2TransparencyFroxelInScatter(lvSh, (float3)0.0, 0.0);
+                froxelWeight = q2TransparencyFroxelBlendWeight(1.0);
+            }
+        }
+    }
+
     float upwardSkyVis = 0.0;
     float3 skyAmbient = (float3)0.0;
     const float skyColorMult = (globalUniform.skyType == SKY_TYPE_PROCEDURAL)
@@ -413,7 +448,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         : max(globalUniform.skyColorMultiplier, 0.0);
     const float skyScale = skyColorMult * max(globalUniform.skyLightMultiplier, 0.0);
 
-    if (clusterAllowsSky && skyScale > 0.0)
+    if (froxelWeight < 0.999 && clusterAllowsSky && skyScale > 0.0)
     {
         const float3 upVec = length(globalUniform.worldUpVector.xyz) > 1e-4
             ? normalize(globalUniform.worldUpVector.xyz)
@@ -457,10 +492,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     result.sunAndSky.w = upwardSkyVis;
-    result.ambientIrradiance.rgb = max(
-        result.ambientIrradiance.rgb + skyAmbient * VOL_SMOKE_AMBIENT_GAIN,
-        (float3)VOL_SMOKE_MIN_LIGHT);
-    result.ambientIrradiance.w = VOL_SMOKE_MIN_LIGHT;
+
+    const float3 legacyAmbient = result.ambientIrradiance.rgb + skyAmbient * VOL_SMOKE_AMBIENT_GAIN;
+    float3 finalAmbient = lerp(legacyAmbient, froxelIndirect, froxelWeight);
+    if (froxelDebug)
+    {
+        finalAmbient += float3(0.0, 10.0, 0.0);
+    }
+    result.ambientIrradiance.rgb = max(finalAmbient, (float3)VOL_SMOKE_MIN_LIGHT);
+    result.ambientIrradiance.w = froxelWeight;
 
     smokeLit[idx] = result;
 }

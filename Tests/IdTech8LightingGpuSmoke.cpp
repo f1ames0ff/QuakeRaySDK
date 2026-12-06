@@ -1615,6 +1615,449 @@ bool RunScenario6Froxels(SmokeHarness &h)
            RunScenario6WallAndGlassFroxels(h);
 }
 
+bool UploadLitParticleSprite(QrInstance instance, QrMaterial mat, const float pos[3],
+                             float size, float directStrength, float lightGain)
+{
+    QrParticlePoint pt = {};
+    pt.position[0] = pos[0];
+    pt.position[1] = pos[1];
+    pt.position[2] = pos[2];
+    pt.packedColor = 0xE8E8E8E8u;
+    pt.size = size;
+    pt.cluster = 1u;
+
+    QrParticleUploadInfo info = {};
+    info.pPoints = &pt;
+    info.count = 1u;
+    info.material = mat;
+    info.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                         QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
+                         QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
+                         QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+    info.smokeLook = { { 0.0f, directStrength, lightGain, 0.0f } };
+    info.viewRight = { { 1.0f, 0.0f, 0.0f } };
+    info.viewUp = { { 0.0f, 0.0f, 1.0f } };
+    return CheckQr(qrUploadParticles(instance, &info), "upload lit particle sprite");
+}
+
+bool UploadSmokePuff(QrInstance instance, QrMaterial mat, const float center[3],
+                     float radius, float alpha, float density)
+{
+    static constexpr float kCorners[4][2] = {
+        { -1.0f, -1.0f }, { 1.0f, -1.0f }, { 1.0f, 1.0f }, { -1.0f, 1.0f }
+    };
+    static constexpr uint32_t kIndices[6] = { 0u, 1u, 2u, 0u, 2u, 3u };
+    QrVertex verts[4] = {};
+    for (int i = 0; i < 4; i++)
+    {
+        verts[i].position[0] = center[0];
+        verts[i].position[1] = center[1];
+        verts[i].position[2] = center[2];
+        verts[i].normal[0] = 0.05f;
+        verts[i].normal[1] = radius;
+        verts[i].normal[2] = 1.0f;
+        verts[i].texCoord[0] = kCorners[i][0];
+        verts[i].texCoord[1] = kCorners[i][1];
+        verts[i].texCoordLayer1[0] = alpha;
+        verts[i].texCoordLayer1[1] = density;
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+
+    QrRasterizedGeometryUploadInfo info = {};
+    info.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+    info.vertexCount = 4u;
+    info.pVertices = verts;
+    info.indexCount = 6u;
+    info.pIndices = kIndices;
+    MakeIdentityTransform(info.transform);
+    info.color = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+    info.texCoordScale[0] = 1.0f;
+    info.texCoordScale[1] = 1.0f;
+    info.material = mat;
+    info.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                         QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
+                         QR_RASTERIZED_GEOMETRY_STATE_SMOKE;
+    info.blendFuncSrc = QR_BLEND_FACTOR_SRC_ALPHA;
+    info.blendFuncDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    info.smokeNoise = { { 1.2f, 2.4f, 4.8f, 0.0f } };
+    info.smokeLook = { { 0.05f, 0.0f, 1.1f, 1.8f } };
+    return CheckQr(qrUploadRasterizedGeometry(instance, &info, nullptr, nullptr), "upload smoke puff");
+}
+
+bool UploadWaterQuadWithParams(QrInstance instance, QrMaterial mat, uint64_t uniqueID)
+{
+    static constexpr float kPts[4][3] = {
+        { -1.8f, 1.8f, 0.65f }, {  1.8f, 1.8f, 0.65f },
+        {  1.8f, 5.2f, 0.65f }, { -1.8f, 5.2f, 0.65f },
+    };
+    static constexpr float kUvs[4][2] = {
+        { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f }
+    };
+    static constexpr uint32_t kIndices[6] = { 0u, 1u, 2u, 0u, 2u, 3u };
+    QrVertex verts[4] = {};
+    for (int i = 0; i < 4; i++)
+    {
+        verts[i].position[0] = kPts[i][0];
+        verts[i].position[1] = kPts[i][1];
+        verts[i].position[2] = kPts[i][2];
+        verts[i].normal[2] = 1.0f;
+        verts[i].texCoord[0] = kUvs[i][0];
+        verts[i].texCoord[1] = kUvs[i][1];
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = uniqueID;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT | QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4u;
+    geom.pVertices = verts;
+    geom.indexCount = 6u;
+    geom.pIndices = kIndices;
+    geom.layerColors[0] = { 0.85f, 0.90f, 0.92f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = mat;
+    geom.defaultRoughness = 0.08f;
+    geom.waterParams.mode = QR_WATER_MODE_VOLUME;
+    geom.waterParams.useCustomColor = QR_TRUE;
+    geom.waterParams.color = { { 0.72f, 0.85f, 0.92f } };
+    geom.waterParams.transparency = 0.85f;
+    geom.waterParams.ior = 1.333f;
+    geom.waterParams.reflection = 0.5f;
+    geom.waterParams.waveStrength = 0.1f;
+    geom.waterParams.textureBlend = 0.85f;
+    geom.waterParams.foamIntensity = 0.0f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload water quad with params");
+}
+
+bool UploadLitParticleQuad(QrInstance instance, QrMaterial mat, const float center[3],
+                           float halfSize, float directStrength, float lightGain)
+{
+    static constexpr float kUvs[4][2] = {
+        { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f }
+    };
+    static constexpr uint32_t kIndices[6] = { 0u, 1u, 2u, 0u, 2u, 3u };
+    const float offsets[4][2] = {
+        { -halfSize, -halfSize }, { halfSize, -halfSize },
+        {  halfSize,  halfSize }, { -halfSize,  halfSize },
+    };
+    QrVertex verts[4] = {};
+    for (int i = 0; i < 4; i++)
+    {
+        verts[i].position[0] = center[0] + offsets[i][0];
+        verts[i].position[1] = center[1];
+        verts[i].position[2] = center[2] + offsets[i][1];
+        verts[i].normal[1] = -1.0f;
+        verts[i].texCoord[0] = kUvs[i][0];
+        verts[i].texCoord[1] = kUvs[i][1];
+        verts[i].packedColor = 0xE8E8E8E8u;
+        verts[i].cluster = 1u;
+    }
+
+    QrRasterizedGeometryUploadInfo info = {};
+    info.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+    info.vertexCount = 4u;
+    info.pVertices = verts;
+    info.indexCount = 6u;
+    info.pIndices = kIndices;
+    MakeIdentityTransform(info.transform);
+    info.color = { { 1.0f, 1.0f, 1.0f, 1.0f } };
+    info.texCoordScale[0] = 1.0f;
+    info.texCoordScale[1] = 1.0f;
+    info.material = mat;
+    info.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                         QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
+                         QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
+                         QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+    info.blendFuncSrc = QR_BLEND_FACTOR_SRC_ALPHA;
+    info.blendFuncDst = QR_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    info.smokeLook = { { 0.0f, directStrength, lightGain, 0.0f } };
+    return CheckQr(qrUploadRasterizedGeometry(instance, &info, nullptr, nullptr),
+                   "upload lit particle quad");
+}
+
+bool CheckParticleFrontBackPhase(SmokeHarness &h, QrDrawFrameIlluminationParams illum,
+                                 const float eye[3], const float leftPtPos[3],
+                                 RoiStats &outFront, RoiStats &outBack)
+{
+    auto uploadFrontLight = [&](uint32_t) -> bool {
+        const float pFront[3] = { -1.25f, 1.6f, 1.85f };
+        const float col[3] = { 3.0f, 3.0f, 3.0f };
+        return UploadLitParticleSprite(h.Instance(), h.WhiteMat(), leftPtPos, 0.50f, 1.0f, 0.35f) &&
+               UploadSpherical(h.Instance(), 9063ull, pFront, col, 0.2f);
+    };
+    auto uploadBackLight = [&](uint32_t) -> bool {
+        const float pBack[3] = { -1.25f, 4.0f, 1.85f };
+        const float col[3] = { 3.0f, 3.0f, 3.0f };
+        return UploadLitParticleSprite(h.Instance(), h.WhiteMat(), leftPtPos, 0.50f, 1.0f, 0.35f) &&
+               UploadSpherical(h.Instance(), 9064ull, pBack, col, 0.2f);
+    };
+    illum.transparencyFroxelEnabled = 1u;
+    illum.transparencyFroxelBlend = 1.0f;
+    Rgba16fImage imgFront, imgBack;
+    if (!h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, false, uploadFrontLight, imgFront) ||
+        !h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, false, uploadBackLight, imgBack))
+    {
+        return false;
+    }
+    outFront = AnalyzeRoi(imgFront, 155u, 110u, 195u, 150u);
+    outBack = AnalyzeRoi(imgBack, 155u, 110u, 195u, 150u);
+    return true;
+}
+
+bool CheckParticleAndProxySingleCount(SmokeHarness &h, QrDrawFrameIlluminationParams illum)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    // Point-sprite corner at (-1.50, 2.8, 1.45) with size 0.50 spans x in [-1.50,-0.75], z in [1.45,2.20]
+    // (same vertical band as the glass pane z in [1.3, 2.3]); its interior covers ROI [155..195, 110..150].
+    const float leftPtPos[3] = { -1.50f, 2.8f, 1.45f };
+    // Classic RsParticle quad centered at (-0.45, 2.8, 1.85) covers ROI [245..295, 95..140].
+    const float midQuadPos[3] = { -0.45f, 2.8f, 1.85f };
+    // Point-sprite behind glass pane (y = 2.8, x in [0.5, 2.1], z in [1.3, 2.3]) covers ROI [420..490, 95..150].
+    const float behindGlassPos[3] = { 0.70f, 3.4f, 1.35f };
+    auto uploadSpritesAndLights = [&](uint32_t) -> bool {
+        const float pPart[3] = { -1.1f, 2.8f, 2.75f };
+        const float pGlass[3] = { 1.3f, 2.8f, 2.75f };
+        const float colSym[3] = { 2.5f, 2.5f, 2.5f };
+        return UploadLitParticleSprite(h.Instance(), h.WhiteMat(), leftPtPos, 0.50f, 1.0f, 0.35f) &&
+               UploadLitParticleQuad(h.Instance(), h.WhiteMat(), midQuadPos, 0.35f, 1.0f, 0.35f) &&
+               UploadLitParticleSprite(h.Instance(), h.WhiteMat(), behindGlassPos, 0.85f, 1.0f, 0.35f) &&
+               UploadSpherical(h.Instance(), 9061ull, pPart, colSym, 0.2f) &&
+               UploadSpherical(h.Instance(), 9062ull, pGlass, colSym, 0.2f);
+    };
+
+    h.SetSuppressAutoEyeJitter(true);
+    Rgba16fImage imgOff, imgHalf, imgEdge98, imgFull, imgGreen;
+    illum.transparencyFroxelEnabled = 0u;
+    illum.transparencyFroxelBlend = 1.0f;
+    bool ok = h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, imgOff);
+    illum.transparencyFroxelEnabled = 1u;
+    illum.transparencyFroxelBlend = 0.5f;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, imgHalf);
+    illum.transparencyFroxelBlend = 0.98f;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, imgEdge98);
+    illum.transparencyFroxelBlend = 1.0f;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, imgFull);
+    illum.transparencyFroxelEnabled = 2u;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, imgGreen);
+    h.SetSuppressAutoEyeJitter(false);
+    RoiStats pFront, pBack;
+    ok = ok && CheckParticleFrontBackPhase(h, illum, eye, leftPtPos, pFront, pBack);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats pOff = AnalyzeRoi(imgOff, 155u, 110u, 195u, 150u);
+    const RoiStats pHalf = AnalyzeRoi(imgHalf, 155u, 110u, 195u, 150u);
+    const RoiStats p98 = AnalyzeRoi(imgEdge98, 155u, 110u, 195u, 150u);
+    const RoiStats pFull = AnalyzeRoi(imgFull, 155u, 110u, 195u, 150u);
+    const RoiStats pGreen = AnalyzeRoi(imgGreen, 155u, 110u, 195u, 150u);
+    const RoiStats qOff = AnalyzeRoi(imgOff, 245u, 95u, 295u, 140u);
+    const RoiStats qHalf = AnalyzeRoi(imgHalf, 245u, 95u, 295u, 140u);
+    const RoiStats q98 = AnalyzeRoi(imgEdge98, 245u, 95u, 295u, 140u);
+    const RoiStats qFull = AnalyzeRoi(imgFull, 245u, 95u, 295u, 140u);
+    const RoiStats gOff = AnalyzeRoi(imgOff, 420u, 95u, 490u, 150u);
+    const RoiStats g98 = AnalyzeRoi(imgEdge98, 420u, 95u, 490u, 150u);
+    const RoiStats gFull = AnalyzeRoi(imgFull, 420u, 95u, 490u, 150u);
+
+    const double partGlassRatio = pFull.meanLum / std::max(gFull.meanLum, 1e-4);
+    std::printf("Scenario 6b (ParticlePoints): off=%.4f b0.5=%.4f b0.98=%.4f b1.0=%.4f greenG=%.4f front=%.4f back=%.4f\n",
+                pOff.meanLum, pHalf.meanLum, p98.meanLum, pFull.meanLum, pGreen.meanG,
+                pFront.meanLum, pBack.meanLum);
+    std::printf("Scenario 6b (ParticleQuad+Proxy): quad off=%.4f b0.5=%.4f b0.98=%.4f b1.0=%.4f | "
+                "proxy+glass off=%.4f b0.98=%.4f b1.0=%.4f ratio=%.3f\n",
+                qOff.meanLum, qHalf.meanLum, q98.meanLum, qFull.meanLum,
+                gOff.meanLum, g98.meanLum, gFull.meanLum, partGlassRatio);
+
+    const double pHi = std::max(pOff.meanLum, pFull.meanLum);
+    const double pLo = std::min(pOff.meanLum, pFull.meanLum);
+    const double qHi = std::max(qOff.meanLum, qFull.meanLum);
+    const double qLo = std::min(qOff.meanLum, qFull.meanLum);
+    const bool noCliff = std::fabs(pFull.meanLum - p98.meanLum) < 0.03 &&
+                         std::fabs(qFull.meanLum - q98.meanLum) < 0.03 &&
+                         std::fabs(gFull.meanLum - g98.meanLum) < 0.03;
+    const bool convex = pHalf.meanLum >= pLo - 0.03 && pHalf.meanLum <= pHi + 0.03 &&
+                        qHalf.meanLum >= qLo - 0.03 && qHalf.meanLum <= qHi + 0.03;
+    return Require(noCliff, "Scenario 6b particle/quad/proxy have no 0.999 cliff / double-count jump") &&
+           Require(convex, "Scenario 6b particle/quad blend=0.5 stays convex between off and full froxel") &&
+           Require(partGlassRatio >= 0.30 && partGlassRatio <= 1.40,
+                   "Scenario 6b particle/glass froxel ratio matches single-count expectation") &&
+           Require(pFront.meanLum > pBack.meanLum + 0.01 && pBack.meanLum > 0.01,
+                   "Scenario 6b front-lit particle brighter than back-lit (no -toViewer inversion) and back-lit positive") &&
+           Require(pGreen.meanG - pOff.meanG > 0.05,
+                   "Scenario 6b particle froxel green coverage signal");
+}
+
+bool CheckRasterAndVolumetricSmokeFroxels(SmokeHarness &h, QrDrawFrameIlluminationParams illum)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    const float smokeCenter[3] = { -1.1f, 2.8f, 1.85f };
+    auto uploadLegacySmokeAndLight = [&](uint32_t) -> bool {
+        const float pLamp[3] = { -1.1f, 2.8f, 2.4f };
+        const float pGlass[3] = { 1.3f, 2.8f, 2.4f };
+        const float col[3] = { 10.0f, 10.0f, 10.0f };
+        return UploadSmokePuff(h.Instance(), h.WhiteMat(), smokeCenter, 0.75f, 0.95f, 1.0f) &&
+               UploadSpherical(h.Instance(), 9071ull, pLamp, col, 0.2f) &&
+               UploadSpherical(h.Instance(), 9072ull, pGlass, col, 0.2f);
+    };
+
+    if (!CheckQr(qrSetSmokeRenderMode(h.Instance(), QR_SMOKE_RENDER_MODE_LEGACY), "set legacy smoke mode"))
+    {
+        return false;
+    }
+
+    h.SetSuppressAutoEyeJitter(true);
+    Rgba16fImage sOff, sHalf, s98, sFull, sGreen;
+    illum.transparencyFroxelEnabled = 0u;
+    illum.transparencyFroxelBlend = 1.0f;
+    bool ok = h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, false, uploadLegacySmokeAndLight, sOff);
+    illum.transparencyFroxelEnabled = 1u;
+    illum.transparencyFroxelBlend = 0.5f;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadLegacySmokeAndLight, sHalf);
+    illum.transparencyFroxelBlend = 0.98f;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadLegacySmokeAndLight, s98);
+    illum.transparencyFroxelBlend = 1.0f;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadLegacySmokeAndLight, sFull);
+    illum.transparencyFroxelEnabled = 2u;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadLegacySmokeAndLight, sGreen);
+
+    const RoiStats rOff = AnalyzeRoi(sOff, 160u, 88u, 216u, 140u);
+    const RoiStats rHalf = AnalyzeRoi(sHalf, 160u, 88u, 216u, 140u);
+    const RoiStats r98 = AnalyzeRoi(s98, 160u, 88u, 216u, 140u);
+    const RoiStats rFull = AnalyzeRoi(sFull, 160u, 88u, 216u, 140u);
+    const RoiStats rGreen = AnalyzeRoi(sGreen, 160u, 88u, 216u, 140u);
+    const RoiStats gFull = AnalyzeRoi(sFull, 415u, 90u, 535u, 155u);
+
+    // Primary volumetric smoke (CmSmokeLight + CmLightShaftVolume) with indirect upward spot bounce.
+    ok = ok && CheckQr(qrSetSmokeRenderMode(h.Instance(), QR_SMOKE_RENDER_MODE_VOLUMETRIC),
+                       "restore volumetric smoke mode");
+    auto uploadVolSmokeIndirect = [&](uint32_t) -> bool {
+        const float spotPos[3] = { 0.0f, 4.0f, 2.4f };
+        const float spotCol[3] = { 60.0f, 52.0f, 44.0f };
+        return UploadSmokePuff(h.Instance(), h.WhiteMat(), smokeCenter, 0.85f, 0.95f, 1.5f) &&
+               UploadUpSpot(h.Instance(), 9073ull, spotPos, spotCol);
+    };
+    Rgba16fImage vOff, vOn, vGreen;
+    illum.transparencyFroxelEnabled = 0u;
+    illum.transparencyFroxelBlend = 1.0f;
+    ok = ok && h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadVolSmokeIndirect, vOff);
+    illum.transparencyFroxelEnabled = 1u;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadVolSmokeIndirect, vOn);
+    illum.transparencyFroxelEnabled = 2u;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadVolSmokeIndirect, vGreen);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats rvOff = AnalyzeRoi(vOff, 160u, 88u, 216u, 140u);
+    const RoiStats rvOn = AnalyzeRoi(vOn, 160u, 88u, 216u, 140u);
+    const RoiStats rvGreen = AnalyzeRoi(vGreen, 160u, 88u, 216u, 140u);
+
+    std::printf("Scenario 6b (RsSmoke single-count): off=%.4f b0.5=%.4f b0.98=%.4f b1.0=%.4f glass=%.4f greenG=%.4f\n",
+                rOff.meanLum, rHalf.meanLum, r98.meanLum, rFull.meanLum, gFull.meanLum, rGreen.meanG);
+    std::printf("Scenario 6b (VolSmoke CmSmokeLight): off=%.4f on=%.4f greenG=%.4f\n",
+                rvOff.meanLum, rvOn.meanLum, rvGreen.meanG);
+
+    const double rHi = std::max(rOff.meanLum, rFull.meanLum);
+    const double rLo = std::min(rOff.meanLum, rFull.meanLum);
+    return Require(std::fabs(rFull.meanLum - r98.meanLum) < 0.03,
+                   "Scenario 6b RsSmoke has no 0.999 cliff / double-count jump") &&
+           Require(rHalf.meanLum >= rLo - 0.03 && rHalf.meanLum <= rHi + 0.03,
+                   "Scenario 6b RsSmoke blend=0.5 stays convex between off and full froxel") &&
+           Require(rFull.meanLum > 0.01 && rFull.meanLum <= gFull.meanLum * 1.15,
+                   "Scenario 6b RsSmoke brightness bounded by single-count glass expectation") &&
+           Require(rGreen.meanG - rOff.meanG > 0.05,
+                   "Scenario 6b RsSmoke green coverage signal") &&
+           Require(rvOn.meanLum > rvOff.meanLum + 0.005,
+                   "Scenario 6b primary volumetric smoke reacts to indirect froxel GI") &&
+           Require(rvGreen.meanG - rvOff.meanG > 0.02,
+                   "Scenario 6b primary volumetric smoke green coverage signal");
+}
+
+bool CheckWaterMaterialFroxelsAndGreyMotion(SmokeHarness &h, QrDrawFrameIlluminationParams illum)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    auto uploadWaterAndLight = [&](uint32_t) -> bool {
+        const float lampPos[3] = { 0.0f, 3.4f, 2.4f };
+        const float lampCol[3] = { 12.0f, 11.0f, 10.0f };
+        return UploadWaterQuadWithParams(h.Instance(), h.WhiteMat(), 0x4000000000009080ull) &&
+               UploadSpherical(h.Instance(), 9081ull, lampPos, lampCol, 0.25f);
+    };
+
+    h.SetSuppressAutoEyeJitter(true);
+    Rgba16fImage wOff, wOn, wGreen, wFallback, wGreyMove;
+    illum.transparencyFroxelEnabled = 0u;
+    illum.transparencyFroxelBlend = 1.0f;
+    bool ok = h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadWaterAndLight, wOff);
+    illum.transparencyFroxelEnabled = 1u;
+    ok = ok && h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, false, uploadWaterAndLight, wOn);
+    illum.transparencyFroxelEnabled = 2u;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadWaterAndLight, wGreen);
+    illum.transparencyFroxelEnabled = 1u;
+    illum.lightVolumeEnabled = 0u;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadWaterAndLight, wFallback);
+    illum.lightVolumeEnabled = 1u;
+
+    // Untextured grey-lighting check in camera motion (verifies no drift/artifacts).
+    h.SetEyeStepY(0.30f);
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT);
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, true, uploadWaterAndLight, wGreyMove);
+    h.SetDebugDrawFlags(0u);
+    h.SetEyeStepY(0.0f);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats rOff = AnalyzeRoi(wOff, 200u, 220u, 440u, 290u);
+    const RoiStats rOn = AnalyzeRoi(wOn, 200u, 220u, 440u, 290u);
+    const RoiStats rGreen = AnalyzeRoi(wGreen, 200u, 220u, 440u, 290u);
+    const RoiStats rFb = AnalyzeRoi(wFallback, 200u, 220u, 440u, 290u);
+    const RoiStats rGrey = AnalyzeRoi(wGreyMove, 120u, 80u, 520u, 280u);
+    std::printf("Scenario 6b (WaterMaterial froxels): off=%.4f on=%.4f greenG=%.4f (offG=%.4f) "
+                "fallback=%.4f greyMotion=%.4f\n",
+                rOff.meanLum, rOn.meanLum, rGreen.meanG, rOff.meanG, rFb.meanLum, rGrey.meanLum);
+
+    return Require(rGreen.meanG - rOff.meanG > 0.05,
+                   "Scenario 6b WaterMaterial consumes transparency froxels (green coverage)") &&
+           Require(rOn.meanLum > 0.01 && rOn.meanLum >= rOff.meanLum * 0.45 &&
+                       rOn.meanLum <= rOff.meanLum * 2.0,
+                   "Scenario 6b WaterMaterial froxel brightness stays consistent without drift") &&
+           Require(rFb.meanLum >= rOff.meanLum * 0.70,
+                   "Scenario 6b WaterMaterial preserves fallback when LightVolume/froxels invalid") &&
+           Require(rGrey.nonFiniteCount == 0u && rGrey.meanLum > 1e-3,
+                   "Scenario 6b untextured grey-lighting in motion stays finite and lit");
+}
+
+bool RunScenario6bFroxelSingleCountAndConsumerParity(SmokeHarness &h)
+{
+    QrDrawFrameIlluminationParams illum = h.MakeBaseIllum();
+    illum.lightGridEnabled = 1u;
+    illum.restirEnabled = QR_TRUE;
+    illum.giBounceRays = 1.0f;
+    illum.restirGiEnabled = 0u;
+    illum.finalGatherEnabled = 1u;
+    illum.lightVolumeEnabled = 1u;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.transparencyFroxelQuality = 1u;
+    illum.transparencyFroxelBlend = 1.0f;
+
+    const bool okPart = CheckParticleAndProxySingleCount(h, illum);
+    const bool okSmoke = CheckRasterAndVolumetricSmokeFroxels(h, illum);
+    const bool okWater = CheckWaterMaterialFroxelsAndGreyMotion(h, illum);
+    return okPart && okSmoke && okWater;
+}
+
 bool RunScenario7FinalGatherHalfRes(SmokeHarness &h)
 {
     const float eye[3] = { 0.0f, 0.2f, 1.3f };
@@ -3227,6 +3670,7 @@ int main(int argc, char **argv)
         RunScenario4VolumesAndCache,
         RunScenario5RestirGiAndResize,
         RunScenario6Froxels,
+        RunScenario6bFroxelSingleCountAndConsumerParity,
         RunScenario7FinalGatherHalfRes,
         RunScenario8FinalGatherQuarterResSwitch,
         RunScenario9SsdoMicroOcclusion,

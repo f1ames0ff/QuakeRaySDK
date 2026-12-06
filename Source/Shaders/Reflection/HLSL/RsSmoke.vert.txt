@@ -291,4 +291,6 @@ v3(float32)
 v2(float32)
 === output location 5
 v3(float32)
+=== output location 6
+float32
 === workgroup size

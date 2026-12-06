@@ -145,9 +145,6 @@
 [134] offset 3616 v4(uint32)
 [135] offset 3632 v4(float32)
 [136] offset 3648 v4(uint32)
-=== block set 6 binding 20
-
-[0] offset 0 array[4](array[3](float32)) stride 12
 === builtin FragCoord
 v4(float32)
 === capability RuntimeDescriptorArray
@@ -184,10 +181,6 @@ UniformConstant
 image:2D:0:0:0:1:Unknown
 === descriptor set 4 binding 260: storage class
 UniformConstant
-=== descriptor set 6 binding 20
-struct nonwritable
-=== descriptor set 6 binding 20: storage class
-StorageBuffer
 === entry point
 Fragment main
 === input location 0
@@ -197,6 +190,8 @@ v2(float32)
 === input location 2
 v3(float32)
 === input location 3
+float32
+=== input location 4
 float32
 === output location 0
 v4(float32)

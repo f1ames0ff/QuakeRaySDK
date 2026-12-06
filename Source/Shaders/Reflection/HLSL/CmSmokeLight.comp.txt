@@ -202,6 +202,13 @@
 === block set 3 binding 16
 
 [0] offset 0 array[](uint32) stride 4
+=== block set 3 binding 18
+
+[0] offset 0 array[4](array[3](float32)) stride 12
+[1] offset 48 v4(float32)
+=== block set 3 binding 26
+
+[0] offset 0 array[](v4(float32)) stride 16
 === block set 3 binding 4
 
 [0] offset 0 array[](uint32) stride 4
@@ -235,6 +242,8 @@ declared
 === capability Shader
 declared
 === capability ShaderNonUniform
+declared
+=== capability StorageImageExtendedFormats
 declared
 === descriptor set 0 binding 0
 struct
@@ -280,6 +289,18 @@ StorageBuffer
 struct nonwritable
 === descriptor set 3 binding 16: storage class
 StorageBuffer
+=== descriptor set 3 binding 18
+struct
+=== descriptor set 3 binding 18: storage class
+StorageBuffer
+=== descriptor set 3 binding 26
+struct nonwritable
+=== descriptor set 3 binding 26: storage class
+StorageBuffer
+=== descriptor set 3 binding 28
+image:2D:0:0:0:2:Rg16f
+=== descriptor set 3 binding 28: storage class
+UniformConstant
 === descriptor set 3 binding 4
 struct nonwritable
 === descriptor set 3 binding 4: storage class

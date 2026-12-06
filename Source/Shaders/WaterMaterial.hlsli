@@ -26,6 +26,7 @@
 
 #if defined(Q2_REFL_REFR_SHADER)
 #include "LightVolumeGpu.hlsli"
+#include "TransparencyFroxels.hlsli"
 #endif
 
 struct ShWaterParams
@@ -432,6 +433,39 @@ float3 shadeWaterSurfaceLighting(
     surf.albedo = surfAlbedo;
     surf.roughness = 1.0;
 
+    // Froxel replacement of direct + ambient, counted once (TransparencyFroxels.hlsli), like the
+    // painted glass (GlassPaint.hlsli). The froxel field is weighted with the same two-sided wrap
+    // kernel the direct lights use below (0.75 max(n.l, 0) + 0.25 max(-n.l, 0), Lambert 1 / PI),
+    // which for an L1 field is 0.75 E(n) + 0.25 E(-n); an isotropic field keeps its E / PI exactly
+    // like glass. Full froxel coverage (>= 0.999) returns early without tracing the direct shadow
+    // rays, while invalid probes (sh[0][0] < 0), disabled froxels, or points outside the froxel
+    // frustum fall through to the traced lighting.
+    bool   hasFroxel = false;
+    float3 froxelLight = (float3)0.0;
+    float  froxelBlend = 0.0;
+    if (globalUniform.transparencyFroxelParams.x != 0u)
+    {
+        float froxSh[4][3];
+        float froxFade;
+        if (q2SampleTransparencyFroxelSh(surf.position, froxSh, froxFade))
+        {
+            if (globalUniform.transparencyFroxelParams.x == 2u)
+            {
+                return max(surfAlbedo * float3(0.0, 10.0, 0.0), (float3)0.0);
+            }
+
+            const float3 froxelWrap = 0.75 * q2TransparencyFroxelIrradiance(froxSh, orientedGeomN) +
+                                      0.25 * q2TransparencyFroxelIrradiance(froxSh, -orientedGeomN);
+            froxelLight = froxelWrap * (1.0 / M_PI);
+            froxelBlend = q2TransparencyFroxelBlendWeight(froxFade);
+            hasFroxel = true;
+            if (froxelBlend >= 0.999)
+            {
+                return max(surfAlbedo * froxelLight, (float3)0.0);
+            }
+        }
+    }
+
     const float unitScale = max(globalUniform.sceneUnitsPerHostUnit, 1e-3);
     const uint solidMask = globalUniform.rayCullMaskWorld & (~INSTANCE_MASK_REFRACT);
     const float3 frontPos = surfHit.hitPosition + trueTriN * (5e-4 * unitScale);
@@ -502,7 +536,13 @@ float3 shadeWaterSurfaceLighting(
             ambient = max(q2EvalLightVolumeShIrradiance(lvSh, orientedGeomN) * (1.0 / M_PI), (float3)0.0);
         }
     }
-    return max(surfAlbedo * (direct + ambient), (float3)0.0);
+
+    float3 totalLight = direct + ambient;
+    if (hasFroxel)
+    {
+        totalLight = lerp(totalLight, froxelLight, froxelBlend);
+    }
+    return max(surfAlbedo * totalLight, (float3)0.0);
 }
 
 float4 shadeWaterSurfaceLayer(
