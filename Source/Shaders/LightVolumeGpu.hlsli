@@ -113,19 +113,35 @@ uint q2UnpackLightVolumeHitFlags(const uint packed)
 
 #if defined(DESC_SET_LIGHT_SOURCES)
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES, DESC_SET_LIGHT_SOURCES)]]
+#if defined(QR_LIGHT_VOLUME_PROBES_WRITEABLE)
 RWStructuredBuffer<ShLightVolumeProbe> lightVolumeProbes;
+#else
+StructuredBuffer<ShLightVolumeProbe> lightVolumeProbes;
+#endif
 
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS, DESC_SET_LIGHT_SOURCES)]]
+#if defined(QR_LIGHT_VOLUME_HITS_WRITEABLE)
 RWStructuredBuffer<ShLightVolumeHit> lightVolumeHits;
+#else
+StructuredBuffer<ShLightVolumeHit> lightVolumeHits;
+#endif
 
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL, DESC_SET_LIGHT_SOURCES)]]
 StructuredBuffer<float4> q2LightVolumeLocal;
 
+#if defined(QR_LIGHT_VOLUME_OCTA_WRITEABLE)
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, DESC_SET_LIGHT_SOURCES), vk::image_format("r32ui")]]
 RWTexture2D<uint4> q2LightVolumeOctaColor;
 
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS, DESC_SET_LIGHT_SOURCES), vk::image_format("rg16f")]]
 RWTexture2D<float4> q2LightVolumeOctaVis;
+#else
+[[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, DESC_SET_LIGHT_SOURCES)]]
+Texture2D<uint4> q2LightVolumeOctaColor;
+
+[[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS, DESC_SET_LIGHT_SOURCES)]]
+Texture2D<float4> q2LightVolumeOctaVis;
+#endif
 
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS, DESC_SET_LIGHT_SOURCES)]]
 StructuredBuffer<float4> q2LightVolumeDirtyAabbs;
@@ -674,6 +690,7 @@ float3 q2SampleVolumeRayDirection(const uint rayIndex, const uint rayCount, cons
     return float3(r * cos(phi), r * sin(phi), z);
 }
 
+#if defined(QR_LIGHT_VOLUME_PROBES_WRITEABLE)
 void q2StoreLightVolumeProbeEma(
     const uint readProbeIndex,
     const uint writeStageIndex,
@@ -756,6 +773,7 @@ void q2StoreLightVolumeProbeEma(
         lerp(prevDistSq, meanDistSq, alpha),
         asfloat(cellTag));
 }
+#endif
 
 bool q2LightVolumeIsPointDirty(const float3 position, const float expandMargin)
 {

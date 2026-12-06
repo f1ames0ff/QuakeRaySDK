@@ -28,6 +28,7 @@
 #include "RhiRtPrimaryPass.h"
 #include "RhiAccelStructs.h"
 #include "RhiCloudShadowBinding.h"
+#include "RhiLightSetAccess.h"
 #include "RhiSubpassTimers.h"
 
 namespace qray
@@ -229,14 +230,27 @@ public:
     // this object is created; GetLightSet returns null for a slot this pass has not rendered yet or
     // whose light wraps were just released (a light-buffer handle change, ReleaseTargets), which the
     // caller has to treat as "no light data for this frame" instead of binding it.
-    nvrhi::BindingLayoutHandle GetLightLayout() const { return lightLayout; }
-    nvrhi::BindingSetHandle GetLightSet(uint32_t frameIndex) const
+    //
+    // Each consumer names its access profile (RhiLightSetAccess.h): a binding is a UAV only in the
+    // profiles that write it and an SRV / sampled image everywhere else, so a reader pass carries
+    // no RW view of the light set and NVRHI records UAV -> ShaderResource transitions (the
+    // write-to-read barrier) before the first reader and back before the next writer. All
+    // profiles share the same wraps and buffers; the per-profile sets are rebuilt together with
+    // the writer set (LightVolumeWriter, the historical all-UAV set this module itself binds).
+    nvrhi::BindingLayoutHandle GetLightLayout(rhi::LightSetAccess access) const
     {
-        if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+        const uint32_t index = static_cast<uint32_t>(access);
+        return index < rhi::LIGHT_SET_ACCESS_COUNT ? lightLayouts[index] : nullptr;
+    }
+    nvrhi::BindingSetHandle GetLightSet(uint32_t frameIndex, rhi::LightSetAccess access) const
+    {
+        const uint32_t index = static_cast<uint32_t>(access);
+        if (frameIndex >= MAX_FRAMES_IN_FLIGHT || index >= rhi::LIGHT_SET_ACCESS_COUNT ||
+            targets[frameIndex].lightSet == nullptr)
         {
             return nullptr;
         }
-        return targets[frameIndex].lightSet;
+        return targets[frameIndex].lightSets[index];
     }
 
     // Prepares this frame's light set early, for the reflect/refract sibling, which records before
@@ -395,6 +409,9 @@ private:
         VkBuffer lightHandles[15] = {};
         nvrhi::BufferHandle lightWraps[15];
         nvrhi::BindingSetHandle lightSet;
+        // One set per rhi::LightSetAccess profile over the same resources; lightSet aliases the
+        // LightVolumeWriter entry and stays the validity key (null = rebuild every profile).
+        nvrhi::BindingSetHandle lightSets[rhi::LIGHT_SET_ACCESS_COUNT];
         VkBuffer lightStagingHandles[10] = {};
         nvrhi::BufferHandle lightStagingWraps[10];
 
@@ -435,6 +452,7 @@ private:
                          uint32_t frameId, uint32_t lightStatsMode);
     bool CreatePassLayouts();
     bool CreateTargetLightSet(Target &target);
+    void ReleaseLightSetVariants(Target &target, bool retire);
     bool RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex);
     void RecordFrameGridObbCopy(nvrhi::ICommandList *pCommandList, Target &target,
                                 VkBuffer obbStaging, uint64_t obbCopySize, uint32_t frameIndex);
@@ -512,6 +530,7 @@ private:
     // items). Every other layout is the primary's.
     nvrhi::BindingLayoutHandle framebufferLayout;
     nvrhi::BindingLayoutHandle lightLayout;
+    nvrhi::BindingLayoutHandle lightLayouts[rhi::LIGHT_SET_ACCESS_COUNT];
     nvrhi::BindingLayoutHandle gridBuildLayout;
     nvrhi::ComputePipelineHandle gridBuildPipeline;
     uint64_t builtGridRevision = 0;

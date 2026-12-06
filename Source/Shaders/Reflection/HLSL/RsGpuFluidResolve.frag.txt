@@ -245,8 +245,6 @@ declared
 declared
 === capability ShaderNonUniform
 declared
-=== capability StorageImageExtendedFormats
-declared
 === descriptor set 0 binding 0
 image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 0: storage class
@@ -312,7 +310,7 @@ struct nonwritable
 === descriptor set 2 binding 16: storage class
 StorageBuffer
 === descriptor set 2 binding 18
-struct
+struct nonwritable
 === descriptor set 2 binding 18: storage class
 StorageBuffer
 === descriptor set 2 binding 20
@@ -324,11 +322,11 @@ struct nonwritable
 === descriptor set 2 binding 26: storage class
 StorageBuffer
 === descriptor set 2 binding 27
-image:2D:0:0:0:2:R32ui
+image:2D:0:0:0:1:Unknown
 === descriptor set 2 binding 27: storage class
 UniformConstant
 === descriptor set 2 binding 28
-image:2D:0:0:0:2:Rg16f
+image:2D:0:0:0:1:Unknown
 === descriptor set 2 binding 28: storage class
 UniformConstant
 === descriptor set 3 binding 0

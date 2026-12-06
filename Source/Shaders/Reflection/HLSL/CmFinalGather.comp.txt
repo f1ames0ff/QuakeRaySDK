@@ -360,11 +360,11 @@ image:2D:0:1:0:1:Unknown
 === descriptor set 5 binding 0: storage class
 UniformConstant
 === descriptor set 6 binding 18
-struct
+struct nonwritable
 === descriptor set 6 binding 18: storage class
 StorageBuffer
 === descriptor set 6 binding 19
-struct
+struct nonwritable
 === descriptor set 6 binding 19: storage class
 StorageBuffer
 === descriptor set 6 binding 22
@@ -376,11 +376,11 @@ struct nonwritable
 === descriptor set 6 binding 26: storage class
 StorageBuffer
 === descriptor set 6 binding 27
-image:2D:0:0:0:2:R32ui
+image:2D:0:0:0:1:Unknown
 === descriptor set 6 binding 27: storage class
 UniformConstant
 === descriptor set 6 binding 28
-image:2D:0:0:0:2:Rg16f
+image:2D:0:0:0:1:Unknown
 === descriptor set 6 binding 28: storage class
 UniformConstant
 === descriptor set 6 binding 29

@@ -387,7 +387,7 @@ bool RhiIdTech8GiPass::CreateGiPipeline()
     desc.bindingLayouts.push_back(primaryPass->GetVertexDataLayout());     // 3
     desc.bindingLayouts.push_back(textureTable->GetLayout());              // 4
     desc.bindingLayouts.push_back(indirectPass->GetBlueNoiseLayout());     // 5
-    desc.bindingLayouts.push_back(directPass->GetLightLayout());           // 6
+    desc.bindingLayouts.push_back(directPass->GetLightLayout(rhi::LightSetConsumer::FinalGather)); // 6
     desc.bindingLayouts.push_back(indirectPass->GetCubemapLayout());       // 7
     desc.bindingLayouts.push_back(indirectPass->GetRenderCubemapLayout()); // 8
     desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());           // 9
@@ -426,7 +426,7 @@ bool RhiIdTech8GiPass::CreateWrcWarmupPipelines()
         desc.bindingLayouts.push_back(primaryPass->GetVertexDataLayout()); // 3
         desc.bindingLayouts.push_back(textureTable->GetLayout());          // 4
         desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 5
-        desc.bindingLayouts.push_back(directPass->GetLightLayout());       // 6
+        desc.bindingLayouts.push_back(directPass->GetLightLayout(rhi::LightSetConsumer::WrcWarmupShade)); // 6
         desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 7
         desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());       // 8
         desc.bindingLayouts.push_back(wrcWarmupShadeLayout);               // 9
@@ -465,7 +465,7 @@ bool RhiIdTech8GiPass::CreateDenoiseAndUpscalePipelines()
         desc.CS = giUpscaleShader;
         desc.bindingLayouts.push_back(upscaleLayout);
         desc.bindingLayouts.push_back(primaryPass->GetUniformLayout());
-        desc.bindingLayouts.push_back(directPass->GetLightLayout());
+        desc.bindingLayouts.push_back(directPass->GetLightLayout(rhi::LightSetConsumer::GiUpscale));
         desc.bindingLayouts.push_back(pushConstantLayout);
         giUpscalePipeline = rhi::createComputePipeline(device, desc, "RhiIdTech8GiPass gi upscale");
     }
@@ -1122,7 +1122,8 @@ void RhiIdTech8GiPass::DispatchWrcWarmup(nvrhi::ICommandList *pCommandList, uint
         return;
     }
 
-    nvrhi::BindingSetHandle lightSet = directPass->GetLightSet(frameIndex);
+    nvrhi::BindingSetHandle lightSet =
+        directPass->GetLightSet(frameIndex, rhi::LightSetConsumer::WrcWarmupShade);
     if (lightSet == nullptr)
     {
         return;
@@ -1183,7 +1184,8 @@ void RhiIdTech8GiPass::DispatchFinalGather(nvrhi::ICommandList *pCommandList, ui
         return;
     }
 
-    nvrhi::BindingSetHandle lightSet = directPass->GetLightSet(frameIndex);
+    nvrhi::BindingSetHandle lightSet =
+        directPass->GetLightSet(frameIndex, rhi::LightSetConsumer::FinalGather);
     nvrhi::BindingSetHandle blueNoiseSet = indirectPass->GetBlueNoiseSet();
     nvrhi::BindingSetHandle cubemapTable = indirectPass->GetCubemapTable();
     nvrhi::BindingSetHandle renderCubemapSet = indirectPass->GetRenderCubemapSet();
@@ -1379,7 +1381,8 @@ void RhiIdTech8GiPass::DispatchGiDenoiseAndUpscale(nvrhi::ICommandList *pCommand
     DispatchSeparableDenoisePair(pCommandList, frameIndex, target, denoiseSetH2[frameIndex].Get(), fgDims, 3u);
     subpassTimers.End(pCommandList, rhi::IDTECH8_TIMER_GI_DENOISE);
 
-    nvrhi::BindingSetHandle lightSet = directPass->GetLightSet(frameIndex);
+    nvrhi::BindingSetHandle lightSet =
+        directPass->GetLightSet(frameIndex, rhi::LightSetConsumer::GiUpscale);
     if (lightSet == nullptr)
     {
         return;

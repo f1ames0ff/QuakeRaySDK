@@ -481,7 +481,7 @@ struct nonwritable
 === descriptor set 6 binding 16: storage class
 StorageBuffer
 === descriptor set 6 binding 18
-struct
+struct nonwritable
 === descriptor set 6 binding 18: storage class
 StorageBuffer
 === descriptor set 6 binding 19

@@ -126,7 +126,7 @@ void VulkanDevice::InitVolumetricSmokePass(
     smokeInfo.device = nvrhi->GetDevice();
     smokeInfo.frameContext = rhiFrameContext.get();
     smokeInfo.textureTable = rhiTextureTable.get();
-    smokeInfo.lightLayout = rhiRtDirectPass->GetLightLayout();
+    smokeInfo.lightLayout = rhiRtDirectPass->GetLightLayout(rhi::LightSetConsumer::VolumetricSmoke);
     smokeInfo.shaderFolderPath = info->pShaderFolderPath;
     smokeInfo.print = [this](const char *pMessage) { Print(pMessage); };
     if (!rhiVolumetricSmokePass->Create(smokeInfo))
@@ -159,7 +159,8 @@ void VulkanDevice::InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo 
 
     if (rhiRasterOverlayPass != nullptr && rhiRtDirectPass != nullptr)
     {
-        rhiRasterOverlayPass->SetSmokeLightLayout(rhiRtDirectPass->GetLightLayout());
+        rhiRasterOverlayPass->SetSmokeLightLayout(
+            rhiRtDirectPass->GetLightLayout(rhi::LightSetConsumer::RasterOverlay));
     }
 
     rhiGpuParticlePass = std::make_shared<RhiGpuParticlePass>();
@@ -178,7 +179,7 @@ void VulkanDevice::InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo 
     else if (rhiRtDirectPass != nullptr && rhiRtPrimaryPass != nullptr)
     {
         rhiGpuParticlePass->SetBorrowedLayouts(
-            rhiRtDirectPass->GetLightLayout(),
+            rhiRtDirectPass->GetLightLayout(rhi::LightSetConsumer::GpuParticles),
             rhiRtPrimaryPass->GetRayStatsLayout());
     }
 }
@@ -204,7 +205,9 @@ void VulkanDevice::InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *in
     rhiLightShaftVolumePass = std::make_shared<RhiLightShaftVolumePass>();
     if (!rhiLightShaftVolumePass->Create(
             nvrhi->GetDevice(), rhiFrameContext.get(), rhiTextureTable.get(),
-            rhiRtDirectPass != nullptr ? rhiRtDirectPass->GetLightLayout() : nullptr,
+            rhiRtDirectPass != nullptr
+                ? rhiRtDirectPass->GetLightLayout(rhi::LightSetConsumer::LightShaftVolume)
+                : nullptr,
             info->pShaderFolderPath,
             [this](const char *pMessage) { Print(pMessage); }))
     {

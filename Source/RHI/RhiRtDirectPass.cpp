@@ -427,6 +427,56 @@ nvrhi::BufferDesc MakeCopySourceBufferDesc(uint64_t byteSize, std::string debugN
     return desc;
 }
 
+nvrhi::BindingLayoutItem MakeLightLayoutItem(rhi::LightSetAccess access, uint32_t binding)
+{
+    const bool isUav = rhi::LightSetBindingIsUav(access, binding);
+    if (rhi::LightSetBindingIsTexture(binding))
+    {
+        return isUav ? nvrhi::BindingLayoutItem::Texture_UAV(binding)
+                     : nvrhi::BindingLayoutItem::Texture_SRV(binding);
+    }
+    return isUav ? nvrhi::BindingLayoutItem::StructuredBuffer_UAV(binding)
+                 : nvrhi::BindingLayoutItem::StructuredBuffer_SRV(binding);
+}
+
+nvrhi::BindingLayoutDesc BuildLightLayoutDesc(rhi::LightSetAccess access)
+{
+    constexpr uint32_t kOwnedBindings[] =
+    {
+        BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS,
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES,
+        BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE,
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS,
+        BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE,
+        BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS,
+        BINDING_LIGHT_SOURCES_Q2_WRC_ACTIVE_CELLS,
+        BINDING_LIGHT_SOURCES_Q2_WRC_INDIRECT_ARGS,
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL,
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR,
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS,
+        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS,
+    };
+
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = rhi::LightSetIsAsyncComputeProfile(access)
+                          ? nvrhi::ShaderType::Compute
+                          : (nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Vertex |
+                             nvrhi::ShaderType::Pixel | nvrhi::ShaderType::Compute);
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                               .setShaderResourceOffset(0)
+                               .setUnorderedAccessViewOffset(0));
+
+    for (uint32_t i = 0u; i < LIGHT_BUFFER_COUNT; i++)
+    {
+        desc.addItem(MakeLightLayoutItem(access, LIGHT_BUFFER_BINDINGS[i].binding));
+    }
+    for (uint32_t binding : kOwnedBindings)
+    {
+        desc.addItem(MakeLightLayoutItem(access, binding));
+    }
+    return desc;
+}
+
 void LogMessage(const RhiRtDirectPass::PrintFunction &print, const std::string &message)
 {
     if (print != nullptr)
@@ -475,7 +525,7 @@ RhiRtDirectPass::~RhiRtDirectPass()
         {
             buffer = nullptr;
         }
-        target.lightSet = nullptr;
+        ReleaseLightSetVariants(target, false);
         for (nvrhi::BufferHandle &wrap : target.lightWraps)
         {
             wrap = nullptr;
@@ -491,6 +541,10 @@ RhiRtDirectPass::~RhiRtDirectPass()
         target.height = 0;
     }
 
+    for (nvrhi::BindingLayoutHandle &layout : lightLayouts)
+    {
+        layout = nullptr;
+    }
     lightLayout = nullptr;
     framebufferLayout = nullptr;
     cubemapSource = nullptr;
@@ -707,9 +761,9 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(target.uniformSet);                       // 2
     state.addBindingSet(target.vertexDataSet);                    // 3
     state.addBindingSet(textureTable->GetTable());                // 4
-    state.addBindingSet(primaryPass->GetHoleSet());               // 5
-    state.addBindingSet(target.lightSet);                         // 6
-    state.addBindingSet(primaryPass->GetHoleSet());               // 7
+    state.addBindingSet(primaryPass->GetHoleSet());                               // 5
+    state.addBindingSet(GetLightSet(frameIndex, rhi::LightSetConsumer::DirectTrace)); // 6
+    state.addBindingSet(primaryPass->GetHoleSet());                               // 7
     state.addBindingSet(primaryPass->GetHoleSet());               // 8
     state.addBindingSet(primaryPass->GetHoleSet());               // 9
     state.addBindingSet(primaryPass->GetHoleSet());               // 10
@@ -976,15 +1030,25 @@ void RhiRtDirectPass::ReleaseTarget(Target &target)
     ReleaseLightTarget(target);
 }
 
+void RhiRtDirectPass::ReleaseLightSetVariants(Target &target, bool retire)
+{
+    for (nvrhi::BindingSetHandle &set : target.lightSets)
+    {
+        if (retire && set != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(set);
+        }
+        set = nullptr;
+    }
+    target.lightSet = nullptr;
+}
+
 void RhiRtDirectPass::ReleaseLightTarget(Target &target)
 {
+    ReleaseLightSetVariants(target, true);
+
     if (frameContext != nullptr)
     {
-        if (target.lightSet != nullptr)
-        {
-            frameContext->Retire(target.lightSet);
-        }
-
         if (target.gridBuildSet != nullptr)
         {
             frameContext->Retire(target.gridBuildSet);
@@ -1014,8 +1078,6 @@ void RhiRtDirectPass::ReleaseLightTarget(Target &target)
             }
         }
     }
-
-    target.lightSet = nullptr;
 
     for (nvrhi::BufferHandle &wrap : target.lightWraps)
     {
@@ -1401,50 +1463,20 @@ bool RhiRtDirectPass::CreatePassLayouts()
 
         framebufferLayout = device->createBindingLayout(desc);
     }
+    for (uint32_t idx = 0u; idx < rhi::LIGHT_SET_ACCESS_COUNT; idx++)
     {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing | nvrhi::ShaderType::Vertex |
-                          nvrhi::ShaderType::Pixel | nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(0)
-                                   .setUnorderedAccessViewOffset(0));
+        const auto access = static_cast<rhi::LightSetAccess>(idx);
+        lightLayouts[idx] = device->createBindingLayout(BuildLightLayoutDesc(access));
+    }
+    lightLayout = lightLayouts[static_cast<uint32_t>(rhi::LightSetConsumer::LightVolume)];
 
-        for (uint32_t i = 0; i < LIGHT_BUFFER_COUNT; i++)
-        {
-            desc.addItem(LIGHT_BUFFER_BINDINGS[i].isUAV
-                             ? nvrhi::BindingLayoutItem::StructuredBuffer_UAV(LIGHT_BUFFER_BINDINGS[i].binding)
-                             : nvrhi::BindingLayoutItem::StructuredBuffer_SRV(LIGHT_BUFFER_BINDINGS[i].binding));
-        }
-
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
-            BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
-            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
-            BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
-            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
-            BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
-            BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
-            BINDING_LIGHT_SOURCES_Q2_WRC_ACTIVE_CELLS));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(
-            BINDING_LIGHT_SOURCES_Q2_WRC_INDIRECT_ARGS));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(
-            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(
-            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(
-            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS));
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(
-            BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS));
-
-        lightLayout = device->createBindingLayout(desc);
+    bool allLightLayoutsCreated = lightLayout != nullptr;
+    for (const nvrhi::BindingLayoutHandle &layout : lightLayouts)
+    {
+        allLightLayoutsCreated = allLightLayoutsCreated && (layout != nullptr);
     }
 
-    if (framebufferLayout == nullptr || lightLayout == nullptr)
+    if (framebufferLayout == nullptr || !allLightLayoutsCreated)
     {
         LogMessage(print, "Warning: RHI: failed to create a direct RT pass binding layout");
         return false;
@@ -1518,50 +1550,62 @@ bool RhiRtDirectPass::CreateTargetLightSet(Target &target)
         return true;
     }
 
-    nvrhi::BindingSetDesc setDesc;
-
-    for (uint32_t i = 0; i < LIGHT_BUFFER_COUNT; i++)
+    const std::pair<uint32_t, nvrhi::IBuffer *> ownedBuffers[] =
     {
-        setDesc.addItem(LIGHT_BUFFER_BINDINGS[i].isUAV
-                            ? nvrhi::BindingSetItem::StructuredBuffer_UAV(LIGHT_BUFFER_BINDINGS[i].binding,
-                                                                           target.lightWraps[i])
-                            : nvrhi::BindingSetItem::StructuredBuffer_SRV(LIGHT_BUFFER_BINDINGS[i].binding,
-                                                                           target.lightWraps[i]));
+        { BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS,       restirReservoir.Get() },
+        { BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES,     lightVolumeProbes.Get() },
+        { BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE,          radianceCache.Get() },
+        { BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE,   radianceCacheActiveTags.Get() },
+        { BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS,       lightVolumeHits.Get() },
+        { BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS,    transparencyFroxels.Get() },
+        { BINDING_LIGHT_SOURCES_Q2_WRC_ACTIVE_CELLS,        wrcActiveCells.Get() },
+        { BINDING_LIGHT_SOURCES_Q2_WRC_INDIRECT_ARGS,       wrcIndirectArgs.Get() },
+        { BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL,      lightVolumeLocalBuf.Get() },
+        { BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS, dirtyAabbsBuf.Get() },
+    };
+    const std::pair<uint32_t, nvrhi::ITexture *> ownedTextures[] =
+    {
+        { BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, lightVolumeOctaColor.Get() },
+        { BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS,   lightVolumeOctaVis.Get() },
+    };
+
+    for (uint32_t idx = 0u; idx < rhi::LIGHT_SET_ACCESS_COUNT; idx++)
+    {
+        const auto access = static_cast<rhi::LightSetAccess>(idx);
+        nvrhi::BindingSetDesc setDesc;
+
+        for (uint32_t i = 0u; i < LIGHT_BUFFER_COUNT; i++)
+        {
+            const uint32_t binding = LIGHT_BUFFER_BINDINGS[i].binding;
+            const bool isUav = rhi::LightSetBindingIsUav(access, binding);
+            setDesc.addItem(isUav ? nvrhi::BindingSetItem::StructuredBuffer_UAV(binding, target.lightWraps[i])
+                                  : nvrhi::BindingSetItem::StructuredBuffer_SRV(binding, target.lightWraps[i]));
+        }
+
+        for (const auto &[binding, buffer] : ownedBuffers)
+        {
+            const bool isUav = rhi::LightSetBindingIsUav(access, binding);
+            setDesc.addItem(isUav ? nvrhi::BindingSetItem::StructuredBuffer_UAV(binding, buffer)
+                                  : nvrhi::BindingSetItem::StructuredBuffer_SRV(binding, buffer));
+        }
+
+        for (const auto &[binding, texture] : ownedTextures)
+        {
+            const bool isUav = rhi::LightSetBindingIsUav(access, binding);
+            setDesc.addItem(isUav ? nvrhi::BindingSetItem::Texture_UAV(binding, texture)
+                                  : nvrhi::BindingSetItem::Texture_SRV(binding, texture));
+        }
+
+        target.lightSets[idx] = device->createBindingSet(setDesc, lightLayouts[idx]);
+        if (target.lightSets[idx] == nullptr)
+        {
+            ReleaseLightSetVariants(target, true);
+            LogMessage(print, "Warning: RHI: failed to create the direct RT pass light-source binding set");
+            return false;
+        }
     }
 
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-        BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS, restirReservoir));
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES, lightVolumeProbes));
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-        BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE, radianceCache));
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-        BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE, radianceCacheActiveTags));
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_HITS, lightVolumeHits));
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-        BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS, transparencyFroxels));
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-        BINDING_LIGHT_SOURCES_Q2_WRC_ACTIVE_CELLS, wrcActiveCells));
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(
-        BINDING_LIGHT_SOURCES_Q2_WRC_INDIRECT_ARGS, wrcIndirectArgs));
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
-        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL, lightVolumeLocalBuf));
-    setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
-        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, lightVolumeOctaColor));
-    setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
-        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS, lightVolumeOctaVis));
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(
-        BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_DIRTY_AABBS, dirtyAabbsBuf));
-
-    target.lightSet = device->createBindingSet(setDesc, lightLayout);
-
-    if (target.lightSet == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the direct RT pass light-source binding set");
-        return false;
-    }
-
+    target.lightSet = target.lightSets[static_cast<uint32_t>(rhi::LightSetConsumer::LightVolume)];
     return true;
 }
 
@@ -2057,15 +2101,7 @@ void RhiRtDirectPass::InvalidateLightSets()
 {
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
-        if (targets[i].lightSet != nullptr)
-        {
-            if (frameContext != nullptr)
-            {
-                frameContext->Retire(targets[i].lightSet);
-            }
-
-            targets[i].lightSet = nullptr;
-        }
+        ReleaseLightSetVariants(targets[i], true);
 
         lightSetPrepared[i] = false;
         lightSetPreparedFrame[i] = 0;
@@ -2317,7 +2353,7 @@ bool RhiRtDirectPass::BuildRayTracingPipeline(const nvrhi::ShaderHandle &shader,
     desc.addBindingLayout(primaryPass->GetVertexDataLayout());
     desc.addBindingLayout(textureTable->GetLayout());
     desc.addBindingLayout(primaryPass->GetHoleLayout());
-    desc.addBindingLayout(lightLayout);
+    desc.addBindingLayout(GetLightLayout(rhi::LightSetConsumer::DirectTrace));
     desc.addBindingLayout(primaryPass->GetHoleLayout());
     desc.addBindingLayout(primaryPass->GetHoleLayout());
     desc.addBindingLayout(primaryPass->GetHoleLayout());
