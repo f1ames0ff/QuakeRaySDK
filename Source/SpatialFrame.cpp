@@ -528,6 +528,20 @@ void ConvertDrawFrame(const SpatialFrame &frame, const QrDrawFrameInfo &source,
             float *cloudSettings = &storage.sky.skyCubemapRotationTransform.matrix[0][0];
             cloudSettings[7] = frame.Length(cloudSettings[7]);
             cloudSettings[8] = frame.Length(cloudSettings[8]);
+            storage.sky.proceduralCirrusHeightMeters = frame.Length(storage.sky.proceduralCirrusHeightMeters);
+            for (uint32_t i = 0; i < QR_MAX_SKY_PLANETS; ++i)
+            {
+                if (storage.sky.proceduralPlanets[i].enabled != QR_FALSE)
+                {
+                    storage.sky.proceduralPlanets[i].direction =
+                        frame.Direction(storage.sky.proceduralPlanets[i].direction);
+                    if (storage.sky.proceduralPlanets[i].ringsEnabled != QR_FALSE)
+                    {
+                        storage.sky.proceduralPlanets[i].ringNormal =
+                            frame.Direction(storage.sky.proceduralPlanets[i].ringNormal);
+                    }
+                }
+            }
         }
 
         storage.info.pSkyParams = &storage.sky;

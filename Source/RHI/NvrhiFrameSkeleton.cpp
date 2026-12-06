@@ -1752,31 +1752,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         // the primary, indirect and reflect/refract passes sample a written cube on the same list.
         // Only when the uniform selects SKY_TYPE_PROCEDURAL; the module early-outs by its params
         // when nothing changed (clouds off), like the legacy.
-        if (proceduralSkyPass != nullptr && proceduralSkyPass->IsCreated() && uniform != nullptr &&
-            uniform->skyType == SKY_TYPE_PROCEDURAL)
-        {
-            bool cloudsUpdated = false;
-            if (cloudsPass != nullptr && cloudsPass->IsCreated() && sky.cloudsLayer)
-            {
-                BeginGpuPass(commandList, frameIndex, GPU_PASS_CLOUDS);
-                cloudsUpdated = cloudsPass->Render(commandList, frameIndex, sky.cloudsParams,
-                                                    sky.cloudsShadowParams, sky.cloudsQuality);
-                EndGpuPass(commandList, frameIndex, GPU_PASS_CLOUDS);
-                proceduralSkyPass->SetCloudLayer(cloudsPass->GetLayerTexture(), cloudsPass->GetLayerSampler());
-                BindCloudShadowTargets(
-                    { rtDirectPass, rtIndirectPass, godRaysPass, lightShaftVolumePass },
-                    cloudsPass->GetShadowTexture(), cloudsPass->GetShadowSampler());
-            }
-            else
-            {
-                BindCloudShadowTargets({ nullptr, nullptr, nullptr, lightShaftVolumePass },
-                                       nullptr, nullptr);
-            }
-
-            BeginGpuPass(commandList, frameIndex, GPU_PASS_SKY);
-            proceduralSkyPass->Render(commandList, frameIndex, sky.proceduralSkyParams, cloudsUpdated);
-            EndGpuPass(commandList, frameIndex, GPU_PASS_SKY);
-        }
+        RecordProceduralSkyPasses(commandList, frameIndex, uniform, sky);
 
         // The raster sky (RHI/RhiRasterSkyPass.h): the legacy frame's `DrawSkyToCubemap` ->
         // `DrawSkyToAlbedo` pair (VulkanDevice.cpp:748-753), recorded on this list before the
@@ -2701,6 +2677,53 @@ void NvrhiFrameSkeleton::RenderPostUi(nvrhi::ICommandList *commandList, uint32_t
                                  sky.uniform->GetData()->time, worldUniformBuffer.Get(),
                                  sky.postEffectParams, sky.postEffectFrameId);
     EndGpuPass(commandList, frameIndex, GPU_PASS_POSTUI);
+}
+
+void NvrhiFrameSkeleton::RecordProceduralSkyPasses(nvrhi::ICommandList *pCommandList,
+                                                   uint32_t frameIndex,
+                                                   const ShGlobalUniform *pUniform,
+                                                   const SkyFrameInputs &sky)
+{
+    if (proceduralSkyPass == nullptr || !proceduralSkyPass->IsCreated() ||
+        pUniform == nullptr || pUniform->skyType != SKY_TYPE_PROCEDURAL)
+    {
+        return;
+    }
+
+    bool cloudsUpdated = false;
+    uint32_t cloudFaceOffset = 0;
+    uint32_t cloudFaceCount = RhiProceduralSkyPass::CUBEMAP_FACE_COUNT;
+    const bool cloudsReady = cloudsPass != nullptr && cloudsPass->IsCreated();
+    if (cloudsReady)
+    {
+        proceduralSkyPass->SetCloudNoise(cloudsPass->GetShapeNoiseTexture(),
+                                         cloudsPass->GetDetailNoiseTexture(),
+                                         cloudsPass->GetNoiseSampler());
+    }
+    if (cloudsReady && sky.cloudsLayer)
+    {
+        BeginGpuPass(pCommandList, frameIndex, GPU_PASS_CLOUDS);
+        cloudsUpdated = cloudsPass->Render(pCommandList, frameIndex, sky.cloudsParams,
+                                           sky.cloudsShadowParams, sky.cloudsQuality);
+        EndGpuPass(pCommandList, frameIndex, GPU_PASS_CLOUDS);
+        cloudFaceOffset = cloudsPass->GetLastUpdatedFaceOffset();
+        cloudFaceCount = cloudsPass->GetLastUpdatedFaceCount();
+        proceduralSkyPass->SetCloudLayer(cloudsPass->GetLayerTexture(), cloudsPass->GetLayerSampler());
+        BindCloudShadowTargets(
+            { rtDirectPass, rtIndirectPass, godRaysPass, lightShaftVolumePass },
+            cloudsPass->GetShadowTexture(), cloudsPass->GetShadowSampler());
+    }
+    else
+    {
+        BindCloudShadowTargets({ nullptr, nullptr, nullptr, lightShaftVolumePass },
+                               nullptr, nullptr);
+    }
+
+    BeginGpuPass(pCommandList, frameIndex, GPU_PASS_SKY);
+    proceduralSkyPass->SetCosmicParams(sky.proceduralCosmicParams);
+    proceduralSkyPass->Render(pCommandList, frameIndex, sky.proceduralSkyParams,
+                              cloudsUpdated, cloudFaceOffset, cloudFaceCount);
+    EndGpuPass(pCommandList, frameIndex, GPU_PASS_SKY);
 }
 
 void NvrhiFrameSkeleton::RecordComposeAndPost(nvrhi::ICommandList *commandList,

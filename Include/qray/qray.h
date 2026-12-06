@@ -1669,6 +1669,42 @@ typedef struct QrDrawFrameTonemappingParams
 } QrDrawFrameTonemappingParams;
 
 #define QR_SKY_CLOUDS_MAX_QUALITY 3
+#define QR_MAX_SKY_PLANETS 4
+
+typedef enum QrCosmicSkyStyle
+{
+    QR_COSMIC_SKY_STYLE_NONE          = 0,
+    QR_COSMIC_SKY_STYLE_MILKY_WAY     = 1,
+    QR_COSMIC_SKY_STYLE_NEBULA_RIFT   = 2,
+    QR_COSMIC_SKY_STYLE_ALIEN_VOID    = 3,
+    QR_COSMIC_SKY_STYLE_DEEP_GALAXIES = 4,
+    QR_COSMIC_SKY_STYLE_MAX_ENUM      = 0x7FFFFFFF
+} QrCosmicSkyStyle;
+
+typedef enum QrSkyPlanetSurfaceType
+{
+    QR_SKY_PLANET_SURFACE_ROCKY     = 0,
+    QR_SKY_PLANET_SURFACE_GAS_GIANT = 1,
+    QR_SKY_PLANET_SURFACE_VOLCANIC  = 2,
+    QR_SKY_PLANET_SURFACE_MAX_ENUM  = 0x7FFFFFFF
+} QrSkyPlanetSurfaceType;
+
+typedef struct QrSkyPlanet
+{
+    QrBool32               enabled;
+    QrFloat3D              direction;
+    float                  angularRadius;
+    QrFloat3D              albedoTint;
+    QrSkyPlanetSurfaceType surfaceType;
+    QrFloat3D              atmosphereColor;
+    float                  atmosphereDensity;
+    QrBool32               ringsEnabled;
+    QrFloat3D              ringNormal;
+    float                  ringInnerRadius;
+    float                  ringOuterRadius;
+    QrFloat3D              ringColor;
+    float                  seed;
+} QrSkyPlanet;
 
 typedef struct QrDrawFrameSkyParams
 {
@@ -1753,6 +1789,27 @@ typedef struct QrDrawFrameSkyParams
     float       atmosphereDensity;
     float       atmosphereMie;
     float       atmosphereOzone;
+
+    /* Phase 2: optional high-altitude ice-crystal cirrus layer (0 = off). */
+    QrBool32         proceduralCirrusEnabled;
+    float            proceduralCirrusCoverage;
+    float            proceduralCirrusDensity;
+    float            proceduralCirrusHeightMeters;
+    float            proceduralCirrusWindScale;
+
+    /* Phase 2: one-shot cosmic backdrop & space/alien atmosphere blend
+       (proceduralSpaceFactor in [0, 1]: 0 keeps Earth atmosphere, 1 = vacuum). */
+    QrCosmicSkyStyle proceduralCosmicStyle;
+    float            proceduralCosmicIntensity;
+    float            proceduralCosmicSeed;
+    float            proceduralCosmicScale;
+    QrFloat3D        proceduralCosmicPrimaryColor;
+    QrFloat3D        proceduralCosmicSecondaryColor;
+    float            proceduralSpaceFactor;
+
+    /* Phase 2: analytic 4K planets and tilted rings (ring radii are multiples
+       of each planet's radius). */
+    QrSkyPlanet      proceduralPlanets[QR_MAX_SKY_PLANETS];
 } QrDrawFrameSkyParams;
 
 #define QR_LIGHT_STYLE_COUNT 64

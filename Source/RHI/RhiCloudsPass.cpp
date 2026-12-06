@@ -34,8 +34,23 @@ namespace
 
 constexpr const char *LAYER_SHADER_FILE_NAME = "CmSkyClouds.comp.spv";
 constexpr const char *SHADOW_SHADER_FILE_NAME = "CmCloudShadow.comp.spv";
+constexpr const char *NOISE_SHADER_FILE_NAME = "CmCloudNoise.comp.spv";
 
 constexpr uint32_t THREAD_GROUP_SIZE = 16;
+constexpr uint32_t NOISE_GROUP_XY = 8;
+constexpr uint32_t NOISE_GROUP_Z = 4;
+
+struct CloudNoiseResources
+{
+    nvrhi::ITexture *shape = nullptr;
+    nvrhi::ITexture *detail = nullptr;
+    nvrhi::ISampler *sampler = nullptr;
+};
+
+struct NoiseBakeConfig
+{
+    uint32_t texConfig[4];
+};
 
 void LogMessage(const RhiCloudsPass::PrintFunction &print, const char *pMessage)
 {
@@ -90,12 +105,124 @@ nvrhi::SamplerHandle CreateCloudSampler(nvrhi::IDevice *device, const char *pDeb
     return rhi::createSampler(device, desc, pDebugName);
 }
 
+nvrhi::TextureHandle CreateNoiseTexture(nvrhi::IDevice *device, const char *pDebugName, uint32_t size)
+{
+    nvrhi::TextureDesc desc;
+    desc.dimension = nvrhi::TextureDimension::Texture3D;
+    desc.format = nvrhi::Format::RGBA8_UNORM;
+    desc.width = size;
+    desc.height = size;
+    desc.depth = size;
+    desc.mipLevels = 1;
+    desc.isUAV = true;
+    desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    desc.keepInitialState = true;
+
+    return rhi::createTexture(device, desc, pDebugName);
+}
+
+nvrhi::SamplerHandle CreateNoiseSampler(nvrhi::IDevice *device, const char *pDebugName)
+{
+    const nvrhi::SamplerDesc desc = nvrhi::SamplerDesc()
+        .setMinFilter(true)
+        .setMagFilter(true)
+        .setMipFilter(true)
+        .setAllAddressModes(nvrhi::SamplerAddressMode::Repeat);
+
+    return rhi::createSampler(device, desc, pDebugName);
+}
+
+nvrhi::BindingLayoutHandle CreateLayerBindingLayout(nvrhi::IDevice *device,
+                                                    const RhiCloudsPass::PrintFunction &print)
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                               .setShaderResourceOffset(0)
+                               .setUnorderedAccessViewOffset(0)
+                               .setConstantBufferOffset(0)
+                               .setSamplerOffset(0));
+    desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(RhiCloudsPass::LAYER_PARAMS_CB_SLOT));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(RhiCloudsPass::LAYER_UAV_SLOT));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(RhiCloudsPass::LAYER_SHADOW_SRV_SLOT));
+    desc.addItem(nvrhi::BindingLayoutItem::Sampler(RhiCloudsPass::LAYER_SHADOW_SAMPLER_SLOT));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(RhiCloudsPass::LAYER_SHAPE_NOISE_SRV_SLOT));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(RhiCloudsPass::LAYER_DETAIL_NOISE_SRV_SLOT));
+    desc.addItem(nvrhi::BindingLayoutItem::Sampler(RhiCloudsPass::LAYER_NOISE_SAMPLER_SLOT));
+
+    nvrhi::BindingLayoutHandle layout = device->createBindingLayout(desc);
+    if (layout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the cloud layer binding layout");
+    }
+    return layout;
+}
+
+nvrhi::BindingLayoutHandle CreateShadowBindingLayout(nvrhi::IDevice *device,
+                                                     const RhiCloudsPass::PrintFunction &print)
+{
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::Compute;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                               .setShaderResourceOffset(0)
+                               .setUnorderedAccessViewOffset(0)
+                               .setConstantBufferOffset(0)
+                               .setSamplerOffset(0));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(RhiCloudsPass::SHADOW_UAV_SLOT));
+    desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(RhiCloudsPass::SHADOW_PARAMS_CB_SLOT));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(RhiCloudsPass::SHADOW_SHAPE_NOISE_SRV_SLOT));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(RhiCloudsPass::SHADOW_DETAIL_NOISE_SRV_SLOT));
+    desc.addItem(nvrhi::BindingLayoutItem::Sampler(RhiCloudsPass::SHADOW_NOISE_SAMPLER_SLOT));
+
+    nvrhi::BindingLayoutHandle layout = device->createBindingLayout(desc);
+    if (layout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the cloud shadow binding layout");
+    }
+    return layout;
+}
+
+nvrhi::ComputePipelineHandle CreateCloudComputePipeline(nvrhi::IDevice *device,
+                                                        nvrhi::IShader *cs,
+                                                        nvrhi::IBindingLayout *layout,
+                                                        const char *pName,
+                                                        const char *pWarning,
+                                                        const RhiCloudsPass::PrintFunction &print)
+{
+    nvrhi::ComputePipelineDesc desc;
+    desc.CS = cs;
+    desc.bindingLayouts.push_back(layout);
+
+    nvrhi::ComputePipelineHandle pipeline = rhi::createComputePipeline(device, desc, pName);
+    if (pipeline == nullptr)
+    {
+        LogMessage(print, pWarning);
+    }
+    return pipeline;
+}
+
+nvrhi::BindingSetHandle CreateNoiseBakeSet(nvrhi::IDevice *device,
+                                            nvrhi::IBindingLayout *pLayout,
+                                            nvrhi::ITexture *pOutTex,
+                                            nvrhi::IBuffer *pParamsBuffer)
+{
+    nvrhi::BindingSetDesc setDesc;
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+        RhiCloudsPass::NOISE_UAV_SLOT, pOutTex, nvrhi::Format::RGBA8_UNORM,
+        nvrhi::TextureSubresourceSet(), nvrhi::TextureDimension::Texture3D));
+    setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(
+        RhiCloudsPass::NOISE_PARAMS_CB_SLOT, pParamsBuffer));
+
+    return device->createBindingSet(setDesc, pLayout);
+}
+
 nvrhi::BindingSetHandle CreateLayerSet(nvrhi::IDevice *device,
                                        nvrhi::IBindingLayout *pLayout,
                                        nvrhi::ITexture *pLayer,
                                        nvrhi::IBuffer *pParamsBuffer,
                                        nvrhi::ITexture *pShadow,
-                                       nvrhi::ISampler *pShadowSampler)
+                                       nvrhi::ISampler *pShadowSampler,
+                                       const CloudNoiseResources &noise)
 {
     nvrhi::BindingSetDesc setDesc;
     setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
@@ -108,6 +235,12 @@ nvrhi::BindingSetHandle CreateLayerSet(nvrhi::IDevice *device,
         RhiCloudsPass::LAYER_SHADOW_SRV_SLOT, pShadow));
     setDesc.addItem(nvrhi::BindingSetItem::Sampler(
         RhiCloudsPass::LAYER_SHADOW_SAMPLER_SLOT, pShadowSampler));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+        RhiCloudsPass::LAYER_SHAPE_NOISE_SRV_SLOT, noise.shape));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+        RhiCloudsPass::LAYER_DETAIL_NOISE_SRV_SLOT, noise.detail));
+    setDesc.addItem(nvrhi::BindingSetItem::Sampler(
+        RhiCloudsPass::LAYER_NOISE_SAMPLER_SLOT, noise.sampler));
 
     return device->createBindingSet(setDesc, pLayout);
 }
@@ -115,7 +248,8 @@ nvrhi::BindingSetHandle CreateLayerSet(nvrhi::IDevice *device,
 nvrhi::BindingSetHandle CreateShadowSet(nvrhi::IDevice *device,
                                         nvrhi::IBindingLayout *pLayout,
                                         nvrhi::ITexture *pShadow,
-                                        nvrhi::IBuffer *pParamsBuffer)
+                                        nvrhi::IBuffer *pParamsBuffer,
+                                        const CloudNoiseResources &noise)
 {
     nvrhi::BindingSetDesc setDesc;
     setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
@@ -123,6 +257,12 @@ nvrhi::BindingSetHandle CreateShadowSet(nvrhi::IDevice *device,
         nvrhi::TextureSubresourceSet(), nvrhi::TextureDimension::Texture3D));
     setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(
         RhiCloudsPass::SHADOW_PARAMS_CB_SLOT, pParamsBuffer));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+        RhiCloudsPass::SHADOW_SHAPE_NOISE_SRV_SLOT, noise.shape));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(
+        RhiCloudsPass::SHADOW_DETAIL_NOISE_SRV_SLOT, noise.detail));
+    setDesc.addItem(nvrhi::BindingSetItem::Sampler(
+        RhiCloudsPass::SHADOW_NOISE_SAMPLER_SLOT, noise.sampler));
 
     return device->createBindingSet(setDesc, pLayout);
 }
@@ -174,44 +314,11 @@ bool RhiCloudsPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
+    layerLayout = CreateLayerBindingLayout(device, print);
+    shadowLayout = CreateShadowBindingLayout(device, print);
+    if (layerLayout == nullptr || shadowLayout == nullptr)
     {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(0)
-                                   .setUnorderedAccessViewOffset(0)
-                                   .setConstantBufferOffset(0)
-                                   .setSamplerOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(LAYER_PARAMS_CB_SLOT));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(LAYER_UAV_SLOT));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(LAYER_SHADOW_SRV_SLOT));
-        desc.addItem(nvrhi::BindingLayoutItem::Sampler(LAYER_SHADOW_SAMPLER_SLOT));
-
-        layerLayout = device->createBindingLayout(desc);
-        if (layerLayout == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the cloud layer binding layout");
-            return false;
-        }
-    }
-
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                   .setShaderResourceOffset(0)
-                                   .setUnorderedAccessViewOffset(0)
-                                   .setConstantBufferOffset(0)
-                                   .setSamplerOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(SHADOW_UAV_SLOT));
-        desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(SHADOW_PARAMS_CB_SLOT));
-
-        shadowLayout = device->createBindingLayout(desc);
-        if (shadowLayout == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the cloud shadow binding layout");
-            return false;
-        }
+        return false;
     }
 
     layerTexture = CreateLayerTexture(device, "RhiCloudsPass layer cubemap (RGBA16F 1024, 6x1)");
@@ -230,53 +337,50 @@ bool RhiCloudsPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
+    if (!BakeNoiseTextures())
     {
-        nvrhi::ComputePipelineDesc desc;
-        desc.CS = layerShader;
-        desc.bindingLayouts.push_back(layerLayout);
-
-        layerPipeline = rhi::createComputePipeline(device, desc, "RhiCloudsPass layer compute");
-        if (layerPipeline == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the cloud layer pipeline");
-            return false;
-        }
+        return false;
     }
 
+    layerPipeline = CreateCloudComputePipeline(device, layerShader, layerLayout,
+                                               "RhiCloudsPass layer compute",
+                                               "Warning: RHI: failed to create the cloud layer pipeline",
+                                               print);
+    shadowPipeline = CreateCloudComputePipeline(device, shadowShader, shadowLayout,
+                                                "RhiCloudsPass shadow compute",
+                                                "Warning: RHI: failed to create the cloud shadow pipeline",
+                                                print);
+    if (layerPipeline == nullptr || shadowPipeline == nullptr || !CreateSlotResources())
     {
-        nvrhi::ComputePipelineDesc desc;
-        desc.CS = shadowShader;
-        desc.bindingLayouts.push_back(shadowLayout);
-
-        shadowPipeline = rhi::createComputePipeline(device, desc, "RhiCloudsPass shadow compute");
-        if (shadowPipeline == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the cloud shadow pipeline");
-            return false;
-        }
+        return false;
     }
+
+    created = true;
+
+    return true;
+}
+
+bool RhiCloudsPass::CreateSlotResources()
+{
+    const CloudNoiseResources noiseResources = {
+        shapeNoiseTexture.Get(), detailNoiseTexture.Get(), noiseSampler.Get()
+    };
 
     for (uint32_t frameIndex = 0; frameIndex < MAX_FRAMES_IN_FLIGHT; frameIndex++)
     {
-        {
-            nvrhi::BufferDesc desc;
-            desc.byteSize = sizeof(LayerParams);
-            desc.isConstantBuffer = true;
-            desc.initialState = nvrhi::ResourceStates::CopyDest;
-            desc.keepInitialState = true;
+        nvrhi::BufferDesc layerBufDesc;
+        layerBufDesc.byteSize = sizeof(LayerParams);
+        layerBufDesc.isConstantBuffer = true;
+        layerBufDesc.initialState = nvrhi::ResourceStates::CopyDest;
+        layerBufDesc.keepInitialState = true;
+        layerParamsBuffers[frameIndex] = rhi::createBuffer(device, layerBufDesc, "RhiCloudsPass layer params");
 
-            layerParamsBuffers[frameIndex] = rhi::createBuffer(device, desc, "RhiCloudsPass layer params");
-        }
-
-        {
-            nvrhi::BufferDesc desc;
-            desc.byteSize = sizeof(ShadowParams);
-            desc.isConstantBuffer = true;
-            desc.initialState = nvrhi::ResourceStates::CopyDest;
-            desc.keepInitialState = true;
-
-            shadowParamsBuffers[frameIndex] = rhi::createBuffer(device, desc, "RhiCloudsPass shadow params");
-        }
+        nvrhi::BufferDesc shadowBufDesc;
+        shadowBufDesc.byteSize = sizeof(ShadowParams);
+        shadowBufDesc.isConstantBuffer = true;
+        shadowBufDesc.initialState = nvrhi::ResourceStates::CopyDest;
+        shadowBufDesc.keepInitialState = true;
+        shadowParamsBuffers[frameIndex] = rhi::createBuffer(device, shadowBufDesc, "RhiCloudsPass shadow params");
 
         if (layerParamsBuffers[frameIndex] == nullptr || shadowParamsBuffers[frameIndex] == nullptr)
         {
@@ -285,18 +389,100 @@ bool RhiCloudsPass::Create(nvrhi::IDevice *pDevice,
         }
 
         layerSets[frameIndex] = CreateLayerSet(device, layerLayout, layerTexture,
-                                               layerParamsBuffers[frameIndex], shadowTexture, shadowSampler);
+                                               layerParamsBuffers[frameIndex], shadowTexture, shadowSampler,
+                                               noiseResources);
         shadowSets[frameIndex] = CreateShadowSet(device, shadowLayout, shadowTexture,
-                                                 shadowParamsBuffers[frameIndex]);
+                                                 shadowParamsBuffers[frameIndex], noiseResources);
         if (layerSets[frameIndex] == nullptr || shadowSets[frameIndex] == nullptr)
         {
             LogMessage(print, "Warning: RHI: failed to create the cloud binding sets");
             return false;
         }
     }
+    return true;
+}
 
-    created = true;
+bool RhiCloudsPass::BakeNoiseTextures()
+{
+    shapeNoiseTexture = CreateNoiseTexture(device, "RhiCloudsPass shape noise (RGBA8 128^3)", SHAPE_NOISE_SIZE);
+    detailNoiseTexture = CreateNoiseTexture(device, "RhiCloudsPass detail noise (RGBA8 32^3)", DETAIL_NOISE_SIZE);
+    noiseSampler = CreateNoiseSampler(device, "RhiCloudsPass noise sampler (linear, repeat)");
+    if (shapeNoiseTexture == nullptr || detailNoiseTexture == nullptr || noiseSampler == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the cloud 3D noise resources");
+        return false;
+    }
 
+    auto noiseShader = rhi::loadShader(device, shaderFolderPath + NOISE_SHADER_FILE_NAME,
+                                       nvrhi::ShaderType::Compute, NOISE_SHADER_FILE_NAME);
+    if (noiseShader == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to load the cloud noise bake shader");
+        return false;
+    }
+
+    nvrhi::BindingLayoutDesc layoutDesc;
+    layoutDesc.visibility = nvrhi::ShaderType::Compute;
+    layoutDesc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                     .setShaderResourceOffset(0)
+                                     .setUnorderedAccessViewOffset(0)
+                                     .setConstantBufferOffset(0)
+                                     .setSamplerOffset(0));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(NOISE_UAV_SLOT));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(NOISE_PARAMS_CB_SLOT));
+    auto noiseLayout = device->createBindingLayout(layoutDesc);
+    if (noiseLayout == nullptr)
+    {
+        return false;
+    }
+
+    nvrhi::ComputePipelineDesc pipeDesc;
+    pipeDesc.CS = noiseShader;
+    pipeDesc.bindingLayouts.push_back(noiseLayout);
+    auto noisePipeline = rhi::createComputePipeline(device, pipeDesc, "RhiCloudsPass noise bake compute");
+    if (noisePipeline == nullptr)
+    {
+        return false;
+    }
+
+    nvrhi::BufferDesc cbDesc;
+    cbDesc.byteSize = sizeof(NoiseBakeConfig);
+    cbDesc.isConstantBuffer = true;
+    cbDesc.initialState = nvrhi::ResourceStates::CopyDest;
+    cbDesc.keepInitialState = true;
+    auto shapeCb = rhi::createBuffer(device, cbDesc, "RhiCloudsPass shape noise params");
+    auto detailCb = rhi::createBuffer(device, cbDesc, "RhiCloudsPass detail noise params");
+    auto shapeSet = CreateNoiseBakeSet(device, noiseLayout, shapeNoiseTexture, shapeCb);
+    auto detailSet = CreateNoiseBakeSet(device, noiseLayout, detailNoiseTexture, detailCb);
+    auto cmd = device->createCommandList();
+    if (shapeCb == nullptr || detailCb == nullptr || shapeSet == nullptr || detailSet == nullptr || cmd == nullptr)
+    {
+        return false;
+    }
+
+    const NoiseBakeConfig shapeCfg = { { SHAPE_NOISE_SIZE, 0u, 1337u, 0u } };
+    const NoiseBakeConfig detailCfg = { { DETAIL_NOISE_SIZE, 1u, 2741u, 0u } };
+    cmd->open();
+    rhi::writeBuffer(cmd, shapeCb, &shapeCfg, sizeof(shapeCfg));
+    rhi::writeBuffer(cmd, detailCb, &detailCfg, sizeof(detailCfg));
+
+    const auto dispatchVol = [&](nvrhi::IBindingSet *pSet, nvrhi::ITexture *pTex, uint32_t size) {
+        nvrhi::ComputeState state;
+        state.pipeline = noisePipeline;
+        state.addBindingSet(pSet);
+        cmd->setComputeState(state);
+        const uint32_t gx = Utils::GetWorkGroupCount(size, NOISE_GROUP_XY);
+        const uint32_t gz = Utils::GetWorkGroupCount(size, NOISE_GROUP_Z);
+        cmd->dispatch(gx, gx, gz);
+        cmd->setTextureState(pTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    };
+    dispatchVol(shapeSet, shapeNoiseTexture, SHAPE_NOISE_SIZE);
+    dispatchVol(detailSet, detailNoiseTexture, DETAIL_NOISE_SIZE);
+    cmd->close();
+
+    device->executeCommandList(cmd, nvrhi::CommandQueue::Graphics);
+    device->waitForIdle();
+    noiseBakeCount = 1u;
     return true;
 }
 
@@ -319,12 +505,16 @@ bool RhiCloudsPass::SetQuality(uint32_t requestedQuality)
 
     nvrhi::BindingSetHandle nextLayerSets[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle nextShadowSets[MAX_FRAMES_IN_FLIGHT];
+    const CloudNoiseResources noiseResources = {
+        shapeNoiseTexture.Get(), detailNoiseTexture.Get(), noiseSampler.Get()
+    };
     for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
     {
         nextLayerSets[frame] = CreateLayerSet(device, layerLayout, nextLayer,
-                                              layerParamsBuffers[frame], nextShadow, shadowSampler);
+                                              layerParamsBuffers[frame], nextShadow, shadowSampler,
+                                              noiseResources);
         nextShadowSets[frame] = CreateShadowSet(device, shadowLayout, nextShadow,
-                                                shadowParamsBuffers[frame]);
+                                                shadowParamsBuffers[frame], noiseResources);
         if (nextLayerSets[frame] == nullptr || nextShadowSets[frame] == nullptr)
         {
             return false;
@@ -346,12 +536,14 @@ bool RhiCloudsPass::SetQuality(uint32_t requestedQuality)
     layerValid = false;
     shadowValid = false;
     pendingLayerPhases = 0;
+    lastUpdatedFaceOffset = 0;
+    lastUpdatedFaceCount = 0;
     return true;
 }
 
 uint32_t RhiCloudsPass::GetViewSteps(uint32_t quality)
 {
-    constexpr uint32_t steps[QR_SKY_CLOUDS_MAX_QUALITY + 1] = { 32, 40, 48, 56 };
+    constexpr uint32_t steps[QR_SKY_CLOUDS_MAX_QUALITY + 1] = { 28, 36, 40, 52 };
     return steps[std::min(quality, uint32_t(QR_SKY_CLOUDS_MAX_QUALITY))];
 }
 
@@ -633,6 +825,9 @@ bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
                            const ShadowParams &shadowParams,
                            uint32_t requestedQuality)
 {
+    lastUpdatedFaceOffset = 0;
+    lastUpdatedFaceCount = 0;
+
     if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return false;
@@ -703,6 +898,8 @@ bool RhiCloudsPass::Render(nvrhi::ICommandList *pCommandList,
         const bool rebuildSkyFaces = layerUpdate.skyJump || shadowNeedsUpdate;
         AdvanceLayerFaceSchedule(rebuildDirty, rebuildSkyFaces, layerUpdate.motionChanged,
                                  nextLayerFacePhase, pendingLayerPhases, faceOffset, faceCount);
+        lastUpdatedFaceOffset = faceOffset;
+        lastUpdatedFaceCount = faceCount;
         layer.cloudMarch[1] = float(faceOffset);
         rhi::writeBuffer(pCommandList, layerParamsBuffers[frameIndex], &layer, sizeof(layer));
         pCommandList->dispatch(groups, groups, faceCount);

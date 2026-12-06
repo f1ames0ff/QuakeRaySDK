@@ -348,6 +348,20 @@ struct ShGlobalUniform
     uint __pad7;
     uint __pad8;
     uint __pad9;
+    uint __pad10;
+    float4 proceduralSkySunDirRadius;
+    float4 proceduralSkySunColorMode;
+    float4 proceduralSkyMoonDirRadius;
+    float4 proceduralSkyMoonColorPhase;
+    float4 proceduralSkyStarParams;
+    float4 proceduralSkyAtmoExtinction;
+    float4 proceduralSkyCosmicMeta;
+    float4 proceduralPlanetDirRadius[4];
+    float4 proceduralPlanetAlbedoSeed[4];
+    float4 proceduralPlanetAtmo[4];
+    float4 proceduralPlanetRingNormalInner[4];
+    float4 proceduralPlanetRingColorOuter[4];
+    float4 proceduralPlanetMeta[4];
 };
 
 struct ShGeometryInstance
