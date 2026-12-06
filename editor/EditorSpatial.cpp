@@ -165,11 +165,19 @@ void EditorMetersParticleBurst(QrParticleBurstInfo &burst)
     burst.speedMax = EditorMetersLength(burst.speedMax);
     burst.sizeStartMin = EditorMetersLength(burst.sizeStartMin);
     burst.sizeStartMax = EditorMetersLength(burst.sizeStartMax);
+    burst.stain.radius = EditorMetersLength(burst.stain.radius);
 }
 
 void EditorMetersParticleEmitter(QrParticleEmitterInfo &emitter)
 {
     EditorMetersParticleBurst(emitter.burst);
+}
+
+void EditorMetersSurfaceStain(QrSurfaceStainInfo &stain)
+{
+    EditorMetersPoint(stain.position);
+    EditorMetersPoint(stain.velocity);
+    stain.radius = EditorMetersLength(stain.radius);
 }
 
 void EditorMetersVectorFieldVolume(QrVectorFieldVolume &volume)

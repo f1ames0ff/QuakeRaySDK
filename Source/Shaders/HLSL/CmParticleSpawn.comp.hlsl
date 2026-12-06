@@ -157,7 +157,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
     const uint mode     = cmd.spawnRange.z & 0xFFu;
     const uint rawFlags = cmd.spawnRange.z >> 8u;
-    const uint simFlags = (rawFlags & 0x7FFFFu) & ~((7u << 5u) | GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR);
+    const uint simFlags = (rawFlags & GPU_PARTICLE_PUBLIC_FLAGS_MASK) & ~((7u << 5u) | GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR);
     const uint spawnFlags = gpuParticleSetMedium(simFlags, GPU_PARTICLE_MEDIUM_UNINITIALIZED);
 
     const float3 dir = gpuSampleConeDirection(cmd.dirAndCone.xyz, cmd.dirAndCone.w, rng);
@@ -210,6 +210,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                               cmd.emissionSpinClusterSeed.y * (gpuRand01(rng) * 2.0 - 1.0),
                               0.0, 0.0);
     p.mediumResponse = cmd.mediumResponse;
+    p.stainConfig    = cmd.stainConfig;
 
     const uint slot = (ringBase + tid) % maxSlots;
     particlePool[slot] = p;

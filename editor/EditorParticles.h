@@ -106,6 +106,13 @@ struct EditorParticleEmitterDef
     QrParticleLightStyleMode lightStyleMode = QR_PARTICLE_LIGHT_STYLE_NONE;
     float lightStyleThreshold = 0.18f;
     float lightStyleCooldown = 0.08f;
+    bool leaveStain = false;
+    QrSurfaceStainKind stainKind = QR_SURFACE_STAIN_NONE;
+    float stainRadiusUnits = 0.0f;
+    float stainOpacity = 0.0f;
+    float stainWetness = 0.0f;
+    float stainHeat = 0.0f;
+    float stainColor[3] = { 0.0f, 0.0f, 0.0f };
 };
 
 struct EditorVectorFieldDef
@@ -139,6 +146,7 @@ struct EditorFgaGrid
 const char *EditorParticlePresetLabel(EditorParticlePreset preset);
 const char *EditorParticleRenderModeLabel(QrGpuParticleRenderMode mode);
 const char *EditorParticleLightStyleModeLabel(QrParticleLightStyleMode mode);
+const char *EditorSurfaceStainKindLabel(QrSurfaceStainKind kind);
 const char *EditorVectorFieldKindLabel(QrVectorFieldKind kind);
 
 uint32_t ResolveEditorEmitterLightStyle(const EditorParticleEmitterDef &def,

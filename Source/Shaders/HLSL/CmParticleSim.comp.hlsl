@@ -20,6 +20,7 @@
 #define DESC_SET_VERTEX_DATA    3
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "GpuParticles.hlsli"
+#include "SurfaceStains.hlsli"
 
 struct ParticleSimParams_BT
 {
@@ -39,6 +40,8 @@ struct ParticleSimParams_BT
 [[vk::binding(6, 0)]] StructuredBuffer<ShMediumVolume> mediumVolumes;
 [[vk::binding(7, 0)]] RWStructuredBuffer<ShParticleShatterEvent> shatterEvents;
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint> shatterCounters;
+[[vk::binding(9, 0)]] RWStructuredBuffer<uint> stainEventCounter;
+[[vk::binding(10, 0)]] RWStructuredBuffer<ShSurfaceStainEvent> stainEventBuffer;
 
 [[vk::binding(0, DESC_SET_TLAS)]] RaytracingAccelerationStructure topLevelAS;
 
@@ -514,6 +517,51 @@ void updateRestingOnDynamic(
     }
 }
 
+void emitSurfaceStainFromHit(
+    const float3 hitSurfacePos,
+    const float3 hitNormal,
+    const float3 impactVel,
+    const float curSize,
+    const uint seed,
+    const float4 stainConfig,
+    const float3 colorStartRgb)
+{
+    uint evtIdx = 0u;
+    InterlockedAdd(stainEventCounter[SURFACE_STAIN_CNT_GPU_EVENTS], 1u, evtIdx);
+    if (evtIdx >= SURFACE_STAIN_MAX_EVENTS)
+    {
+        return;
+    }
+
+    const uint c1 = asuint(stainConfig.y);
+    const uint c2 = asuint(stainConfig.z);
+    const uint c3 = asuint(stainConfig.w);
+
+    const float radius  = (stainConfig.x > 0.0) ? stainConfig.x : clamp(curSize * 2.2, 0.04, 0.30);
+    const float opacity = float(c1 & 0xFFFFu) / 65535.0;
+    const float wetness = float((c1 >> 16u) & 0xFFFFu) / 65535.0;
+    const float heat    = float(c2 & 0xFFFFu) / 65535.0;
+    const uint  kind    = (c2 >> 16u) & 0xFFu;
+
+    float3 stainColor = colorStartRgb;
+    if ((c3 >> 24u) != 0u)
+    {
+        const float3 sqrtCol = float3(
+            float(c3 & 0xFFu),
+            float((c3 >> 8u) & 0xFFu),
+            float((c3 >> 16u) & 0xFFu)) / 255.0;
+        stainColor = sqrtCol * sqrtCol;
+    }
+
+    ShSurfaceStainEvent ev;
+    ev.posAndRadius    = float4(hitSurfacePos, radius);
+    ev.normalAndSeed   = float4(hitNormal, asfloat(seed));
+    ev.velAndKind      = float4(impactVel, asfloat(kind));
+    ev.colorAndOpacity = float4(stainColor, opacity);
+    ev.surfaceProps    = float4(wetness, heat, 1.0, 0.0);
+    stainEventBuffer[evtIdx] = ev;
+}
+
 void appendParticleToBucket(uint slot, uint mode, uint flags, uint maxParticles)
 {
     const uint bucket = gpuParticleSelectBucket(mode, flags);
@@ -541,7 +589,8 @@ void emitShatterAndReplaceWithChild0(
                          GPU_PARTICLE_FLAG_REST_ON_FLOOR |
                          GPU_PARTICLE_FLAG_RESTING |
                          GPU_PARTICLE_FLAG_RESTING_MOVABLE |
-                         GPU_PARTICLE_FLAG_RESTING_DYNAMIC)) |
+                         GPU_PARTICLE_FLAG_RESTING_DYNAMIC |
+                         GPU_PARTICLE_FLAG_LEAVE_STAIN)) |
         GPU_PARTICLE_FLAG_COLLIDE_WORLD |
         GPU_PARTICLE_FLAG_KILL_ON_COLLISION |
         GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY;
@@ -583,10 +632,13 @@ void advanceWithWorldCollision(
     inout uint cluster,
     inout uint flags,
     inout uint2 attachMeta,
+    inout float4 stainConfig,
     const float4 physics,
     const float curSize,
     const uint mode,
     const float dt,
+    const uint particleSeed,
+    const float3 colorStartRgb,
     const bool curPassThrough,
     const uint mediumCount,
     const float effectiveRestitution,
@@ -682,6 +734,16 @@ void advanceWithWorldCollision(
             cluster = tr.cluster;
         }
 
+        const float3 impactVel = vel;
+        if (simParams.timeAndGravity.w > 0.5 &&
+            (flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u &&
+            (asuint(stainConfig.z) & GPU_PARTICLE_STAIN_EMITTED_BIT) == 0u &&
+            surfaceStainCanReceive(uint(instCustomIdx), tr.geometryInstanceFlags))
+        {
+            emitSurfaceStainFromHit(hitPos, N, impactVel, curSize, particleSeed, stainConfig, colorStartRgb);
+            stainConfig.z = asfloat(asuint(stainConfig.z) | GPU_PARTICLE_STAIN_EMITTED_BIT);
+        }
+
         if ((flags & GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION) != 0u)
         {
             outShattered = true;
@@ -728,19 +790,28 @@ void advanceWithWorldCollision(
                 vel = float3(bary.x, bary.y, normalSign);
                 attachMeta = uint2(hitMovIdx, uint(max(primIdx, 0)));
                 spinSpeed = 0.0;
-                flags = (flags & ~GPU_PARTICLE_FLAG_RESTING_DYNAMIC) | GPU_PARTICLE_FLAG_RESTING | GPU_PARTICLE_FLAG_RESTING_MOVABLE;
+                flags = (flags & ~GPU_PARTICLE_FLAG_RESTING_DYNAMIC) |
+                        GPU_PARTICLE_FLAG_RESTING |
+                        GPU_PARTICLE_FLAG_RESTING_MOVABLE;
             }
             else if (isDynamicInstance(instCustomIdx))
             {
                 vel = (mode == GPU_PARTICLE_MODE_NAIL_3D) ? N : (float3)0.0;
                 spinSpeed = 0.0;
-                flags = (flags & ~GPU_PARTICLE_FLAG_RESTING_MOVABLE) | GPU_PARTICLE_FLAG_RESTING | GPU_PARTICLE_FLAG_RESTING_DYNAMIC;
+                flags = (flags & ~GPU_PARTICLE_FLAG_RESTING_MOVABLE) |
+                        GPU_PARTICLE_FLAG_RESTING |
+                        GPU_PARTICLE_FLAG_RESTING_DYNAMIC;
             }
             else
             {
                 vel = (mode == GPU_PARTICLE_MODE_LIQUID || mode == GPU_PARTICLE_MODE_NAIL_3D) ? N : (float3)0.0;
                 spinSpeed = 0.0;
-                flags = (flags & ~(GPU_PARTICLE_FLAG_RESTING_MOVABLE | GPU_PARTICLE_FLAG_RESTING_DYNAMIC)) | GPU_PARTICLE_FLAG_RESTING;
+                flags = (flags & ~(GPU_PARTICLE_FLAG_RESTING_MOVABLE | GPU_PARTICLE_FLAG_RESTING_DYNAMIC)) |
+                        GPU_PARTICLE_FLAG_RESTING;
+            }
+            if ((flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u)
+            {
+                stainConfig.z = asfloat(asuint(stainConfig.z) | GPU_PARTICLE_STAIN_EMITTED_BIT);
             }
             break;
         }
@@ -798,6 +869,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float spinSpeed = p.spinData.y;
     uint2 attachMeta = uint2(asuint(p.spinData.z), asuint(p.spinData.w));
     uint cluster = p.meta.z;
+    float4 stainConfig = p.stainConfig;
 
     if (dt > 0.0)
     {
@@ -922,7 +994,8 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
             float3 shatterHitPos = pos;
             float3 shatterHitNormal = worldUp;
             advanceWithWorldCollision(pos, vel, spinSpeed, cluster, flags, attachMeta,
-                                      p.physics, curSize, mode, dt,
+                                      stainConfig, p.physics, curSize, mode, dt,
+                                      p.meta.w, p.colorStart.rgb,
                                       curMed.passThrough, mediumCount, effRestitution, allowFloorRest,
                                       hitKilled, hitShattered, shatterHitPos, shatterHitNormal);
             if (hitShattered)
@@ -936,6 +1009,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                 p.posAndAge.xyz = pos;
                 p.velAndLife.xyz = vel;
                 p.posAndAge.w = p.velAndLife.w;
+                p.stainConfig = stainConfig;
                 particlePool[slot] = p;
                 return;
             }
@@ -1016,6 +1090,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     p.spinData.y = spinSpeed;
     p.spinData.z = asfloat(attachMeta.x);
     p.spinData.w = asfloat(attachMeta.y);
+    p.stainConfig = stainConfig;
     particlePool[slot] = p;
 
     appendParticleToBucket(slot, mode, flags, maxParticles);

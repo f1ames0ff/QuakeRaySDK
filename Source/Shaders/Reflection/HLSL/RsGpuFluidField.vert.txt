@@ -6,7 +6,7 @@
 [1] offset 64 uint32
 [2] offset 68 uint32
 [3] offset 72 v2(uint32)
-=== block set 0 binding 0
+=== block set 1 binding 0
 
 [0] offset 0 v4(float32)
 [1] offset 16 v4(float32)
@@ -17,10 +17,11 @@
 [6] offset 96 v4(uint32)
 [7] offset 112 v4(float32)
 [8] offset 128 v4(float32)
-=== block set 0 binding 1
+[9] offset 144 v4(float32)
+=== block set 1 binding 1
 
 [0] offset 0 array[](uint32) stride 4
-=== block set 1 binding 0
+=== block set 2 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16
 [1] offset 64 m4(v4(float32)) matrixstride 16
@@ -162,28 +163,115 @@
 [137] offset 3696 array[4](v4(float32)) stride 16
 [138] offset 3760 array[4](v4(float32)) stride 16
 [139] offset 3824 array[4](v4(float32)) stride 16
+=== block set 4 binding 0
+
+[0] offset 0 v3(float32)
+[1] offset 12 uint32
+[2] offset 16 v4(float32)
+[3] offset 32 v4(float32)
+[4] offset 48 v4(float32)
+[5] offset 64 v4(float32)
+[6] offset 80 v4(float32)
+[7] offset 96 v4(float32)
+[8] offset 112 v4(float32)
+[9] offset 128 v4(float32)
+[10] offset 144 float32
+[11] offset 148 float32
+[12] offset 152 float32
+[13] offset 156 uint32
+=== block set 4 binding 4
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 4 binding 5
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 4 binding 8
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 4 binding 9
+
+[0] offset 0 v3(float32)
+[1] offset 12 float32
+[2] offset 16 v3(float32)
+[3] offset 28 float32
+[4] offset 32 v3(float32)
+[5] offset 44 float32
+[6] offset 48 v3(float32)
+[7] offset 60 float32
+[8] offset 64 array[8](v2(float32)) stride 8
+[9] offset 128 uint32
+[10] offset 132 array[3](uint32) stride 4
+=== block set 5 binding 0
+
+[0] offset 0 array[6](uint32) stride 4
 === builtin InstanceIndex
 int32
 === builtin Position
 v4(float32)
 === builtin VertexIndex
 int32
+=== capability RayQueryKHR
+declared
+=== capability RuntimeDescriptorArray
+declared
+=== capability SampledImageArrayNonUniformIndexing
+declared
 === capability Shader
 declared
+=== capability ShaderNonUniform
+declared
 === descriptor set 0 binding 0
-struct nonwritable
+image:2D:0:0:0:1:Unknown
 === descriptor set 0 binding 0: storage class
-StorageBuffer
+UniformConstant
 === descriptor set 0 binding 1
-struct nonwritable
+sampler
 === descriptor set 0 binding 1: storage class
-StorageBuffer
+UniformConstant
 === descriptor set 1 binding 0
-struct
+struct nonwritable
 === descriptor set 1 binding 0: storage class
+StorageBuffer
+=== descriptor set 1 binding 1
+struct nonwritable
+=== descriptor set 1 binding 1: storage class
+StorageBuffer
+=== descriptor set 2 binding 0
+struct
+=== descriptor set 2 binding 0: storage class
 Uniform
+=== descriptor set 3 binding 0
+accelerationstructure
+=== descriptor set 3 binding 0: storage class
+UniformConstant
+=== descriptor set 4 binding 0
+struct nonwritable
+=== descriptor set 4 binding 0: storage class
+StorageBuffer
+=== descriptor set 4 binding 4
+struct nonwritable
+=== descriptor set 4 binding 4: storage class
+StorageBuffer
+=== descriptor set 4 binding 5
+struct nonwritable
+=== descriptor set 4 binding 5: storage class
+StorageBuffer
+=== descriptor set 4 binding 8
+struct nonwritable
+=== descriptor set 4 binding 8: storage class
+StorageBuffer
+=== descriptor set 4 binding 9
+struct nonwritable
+=== descriptor set 4 binding 9: storage class
+StorageBuffer
+=== descriptor set 5 binding 0
+struct
+=== descriptor set 5 binding 0: storage class
+StorageBuffer
 === entry point
 Vertex main
+=== extension SPV_KHR_ray_query
+declared
 === output location 0
 v4(float32)
 === output location 1
@@ -193,5 +281,9 @@ v3(float32)
 === output location 3
 float32
 === output location 4
-v3(float32)
+v2(float32)
+=== output location 5
+v4(float32)
+=== output location 6
+v4(float32)
 === workgroup size

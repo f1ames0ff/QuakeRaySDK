@@ -79,13 +79,14 @@ constexpr uint32_t SET_RENDER_CUBEMAP = 8;
 constexpr uint32_t SET_PORTALS = 9;
 constexpr uint32_t SET_VOLUMETRIC = 10;
 constexpr uint32_t SET_RAY_STATS = 11;
-constexpr uint32_t PIPELINE_SET_COUNT = 12;
+constexpr uint32_t SET_SURFACE_STAINS = 12;
+constexpr uint32_t PIPELINE_SET_COUNT = 13;
 
 static_assert(SET_TLAS == 0 && SET_FRAMEBUFFERS == 1 && SET_GLOBAL_UNIFORM == 2 &&
               SET_VERTEX_DATA == 3 && SET_TEXTURES == 4 && SET_RANDOM == 5 &&
               SET_LIGHT_SOURCES == 6 && SET_CUBEMAPS == 7 && SET_RENDER_CUBEMAP == 8 &&
               SET_PORTALS == 9 && SET_VOLUMETRIC == 10 && SET_RAY_STATS == 11 &&
-              PIPELINE_SET_COUNT == 12,
+              SET_SURFACE_STAINS == 12 && PIPELINE_SET_COUNT == 13,
               "the RT set order is frozen by the engine's RT shaders");
 
 // The 26 storage images `RtRaygenPrimary.rgen` writes, by the engine's image indices (measured with
@@ -612,54 +613,8 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
         }
     }
 
-    // The pipeline: one raygen (the specialized RGenPrimary), the engine's two miss shaders as two
-    // GENERAL groups, and the engine's two hit groups in the order the instance records address
-    // (fully opaque first, alpha tested second). The twelve layouts are added in set order;
-    // per-shader and per-hit-group binding layouts stay null - the Vulkan backend rejects them with
-    // NotSupported (vulkan-raytracing.cpp:1531-1535, :1543-1547).
+    if (!CreateRtPipeline())
     {
-        nvrhi::rt::PipelineDesc desc;
-
-        desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                           .setExportName(RAYGEN_EXPORT_NAME)
-                           .setShader(specializedRaygenShader));
-        desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                           .setExportName(MISS_EXPORT_NAME)
-                           .setShader(missShader));
-        desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                           .setExportName(SHADOW_MISS_EXPORT_NAME)
-                           .setShader(shadowMissShader));
-        desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                             .setExportName(HIT_GROUP_OPAQUE_EXPORT_NAME)
-                             .setClosestHitShader(closestHitShader));
-        desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                             .setExportName(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME)
-                             .setClosestHitShader(closestHitShader)
-                             .setAnyHitShader(anyHitShader));
-
-        desc.addBindingLayout(tlasLayout);                                            // 0
-        desc.addBindingLayout(framebufferLayout);                                     // 1
-        desc.addBindingLayout(uniformLayout);                                         // 2
-        desc.addBindingLayout(vertexDataLayout);                                      // 3
-        desc.addBindingLayout(textureTable->GetLayout());                             // 4
-        desc.addBindingLayout(holeLayout);                                            // 5
-        desc.addBindingLayout(holeLayout);                                            // 6
-        desc.addBindingLayout(cubemapLayout);                                         // 7
-        desc.addBindingLayout(renderCubemapLayout);                                   // 8
-        desc.addBindingLayout(holeLayout);                                            // 9
-        desc.addBindingLayout(holeLayout);                                            // 10
-        desc.addBindingLayout(rayStatsLayout);                                        // 11
-
-        desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
-        desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);
-        desc.setMaxRecursionDepth(MAX_RECURSION_DEPTH);
-
-        pipeline = device->createRayTracingPipeline(desc);
-    }
-
-    if (pipeline == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the primary RT pass ray-tracing pipeline");
         return false;
     }
 
@@ -936,6 +891,8 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
     // binding mode binds the list positionally (vulkan-resource-bindings.cpp:940-958). Sets 5, 6, 9
     // and 10 are the same empty set: the shaders declare nothing there, but the automatic-barrier
     // pass dereferences every entry, so a real empty set has to fill each position.
+    surfaceStainBinding.EnsureFallbackInitialized(pCommandList);
+
     nvrhi::rt::State state;
     state.setShaderTable(shaderTable);
     state.addBindingSet(target.tlasSet);          // 0
@@ -950,6 +907,7 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(holeSet);                 // 9
     state.addBindingSet(holeSet);                 // 10
     state.addBindingSet(GetRayStatsSet(frameIndex)); // 11
+    state.addBindingSet(surfaceStainBinding.GetSet()); // 12
 
     pCommandList->setRayTracingState(state);
 
@@ -1337,6 +1295,59 @@ bool RhiRtPrimaryPass::PrepareRayStatsSet(uint32_t frameIndex)
     }
 
     rayStatsHandles[frameIndex] = rawBuffer;
+    return true;
+}
+
+bool RhiRtPrimaryPass::CreateRtPipeline()
+{
+    if (!surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
+    {
+        LogMessage(print, "Warning: RHI: failed to create the primary RT pass surface-stain binding");
+        return false;
+    }
+
+    nvrhi::rt::PipelineDesc desc;
+    desc.addShader(nvrhi::rt::PipelineShaderDesc()
+                       .setExportName(RAYGEN_EXPORT_NAME)
+                       .setShader(specializedRaygenShader));
+    desc.addShader(nvrhi::rt::PipelineShaderDesc()
+                       .setExportName(MISS_EXPORT_NAME)
+                       .setShader(missShader));
+    desc.addShader(nvrhi::rt::PipelineShaderDesc()
+                       .setExportName(SHADOW_MISS_EXPORT_NAME)
+                       .setShader(shadowMissShader));
+    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
+                         .setExportName(HIT_GROUP_OPAQUE_EXPORT_NAME)
+                         .setClosestHitShader(closestHitShader));
+    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
+                         .setExportName(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME)
+                         .setClosestHitShader(closestHitShader)
+                         .setAnyHitShader(anyHitShader));
+
+    desc.addBindingLayout(tlasLayout);                      // 0
+    desc.addBindingLayout(framebufferLayout);               // 1
+    desc.addBindingLayout(uniformLayout);                   // 2
+    desc.addBindingLayout(vertexDataLayout);                // 3
+    desc.addBindingLayout(textureTable->GetLayout());       // 4
+    desc.addBindingLayout(holeLayout);                      // 5
+    desc.addBindingLayout(holeLayout);                      // 6
+    desc.addBindingLayout(cubemapLayout);                   // 7
+    desc.addBindingLayout(renderCubemapLayout);             // 8
+    desc.addBindingLayout(holeLayout);                      // 9
+    desc.addBindingLayout(holeLayout);                      // 10
+    desc.addBindingLayout(rayStatsLayout);                  // 11
+    desc.addBindingLayout(surfaceStainBinding.GetLayout()); // 12
+
+    desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
+    desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);
+    desc.setMaxRecursionDepth(MAX_RECURSION_DEPTH);
+
+    pipeline = device->createRayTracingPipeline(desc);
+    if (pipeline == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the primary RT pass ray-tracing pipeline");
+        return false;
+    }
     return true;
 }
 
