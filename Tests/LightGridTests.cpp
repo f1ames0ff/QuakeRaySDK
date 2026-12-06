@@ -14,7 +14,9 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include "LightBudget.h"
 #include "LightGrid.h"
+#include "Generated/ShaderCommonC.h"
 
 #include <algorithm>
 #include <cmath>
@@ -291,7 +293,7 @@ void TestInCellWeakLightDoesNotDominateBrightRoomLight()
           "bright room light must rank ahead of weak tiny in-cell light");
 }
 
-void TestMultiFrameAbaSyncAndSeedRotation()
+void TestMultiFrameAbaSyncAndStaticNoRebuild()
 {
     const uint64_t kHashA = 0x1111222233334444ull;
     const uint64_t kHashB = 0x5555666677778888ull;
@@ -301,6 +303,9 @@ void TestMultiFrameAbaSyncAndSeedRotation()
     uint64_t deviceHash = 0;
     bool     deviceSeedValid = false;
     uint32_t deviceSeed = 0;
+    uint64_t finalizedRevision = 1;
+    uint64_t builtRevision = 0;
+    uint32_t gpuDispatches = 0;
 
     auto stepFrame = [&](bool enabled, uint64_t contentHash, uint32_t frameId,
                          bool &outSourcesCopy, bool &outHeaderCopy)
@@ -308,6 +313,10 @@ void TestMultiFrameAbaSyncAndSeedRotation()
         const uint32_t seed = enabled ? qray::ComputeLightGridFrameSeed(contentHash, frameId) : 0u;
         outSourcesCopy = qray::LightGridNeedsSourcesCopy(deviceHashValid, deviceHash, contentHash);
         outHeaderCopy = qray::LightGridNeedsHeaderCopy(outSourcesCopy, deviceSeedValid, deviceSeed, seed);
+        if (outSourcesCopy || outHeaderCopy)
+        {
+            finalizedRevision++;
+        }
         if (outSourcesCopy)
         {
             deviceHash = contentHash;
@@ -318,44 +327,174 @@ void TestMultiFrameAbaSyncAndSeedRotation()
             deviceSeed = seed;
             deviceSeedValid = true;
         }
+        if (enabled && builtRevision != finalizedRevision)
+        {
+            builtRevision = finalizedRevision;
+            gpuDispatches++;
+        }
     };
 
     bool srcCopy = false;
     bool hdrCopy = false;
 
-    // Frame 0 (slot 0): state A -> initial upload copies both sources and header.
+    // Frame 0 (slot 0): state A -> initial upload copies both sources and header and dispatches once.
     stepFrame(true, kHashA, 0u, srcCopy, hdrCopy);
-    CHECK(srcCopy && hdrCopy, "initial enabled frame must copy both grid sources and header");
+    CHECK(srcCopy && hdrCopy && gpuDispatches == 1u,
+          "initial enabled frame must copy both grid sources and header and dispatch once");
 
-    // Frame 1 (slot 1): state B -> replaces device buffer with B.
-    stepFrame(true, kHashB, 1u, srcCopy, hdrCopy);
-    CHECK(srcCopy && hdrCopy, "state change A->B must copy both grid sources and header");
-
-    // Frame 2 (slot 0): returns to state A (A->B->A desync regression).
-    // Even though staging slot 0 held A earlier, device memory holds B so sources MUST be copied.
-    stepFrame(true, kHashA, 2u, srcCopy, hdrCopy);
-    CHECK(srcCopy && hdrCopy, "A->B->A transition must re-copy sources and header over stale device state B");
-
-    // Frame 3 (slot 1): static enabled state A with advancing frameId -> header rotates seed only.
+    // Frame 1 (slot 1): identical static state A with advancing frameId -> zero copies, zero dispatches.
+    const uint32_t seed0 = qray::ComputeLightGridFrameSeed(kHashA, 0u);
+    const uint32_t seed1 = qray::ComputeLightGridFrameSeed(kHashA, 1u);
     const uint32_t seed2 = qray::ComputeLightGridFrameSeed(kHashA, 2u);
-    const uint32_t seed3 = qray::ComputeLightGridFrameSeed(kHashA, 3u);
-    const uint32_t seed4 = qray::ComputeLightGridFrameSeed(kHashA, 4u);
-    CHECK(seed2 != seed3 && seed3 != seed4 && seed2 != seed4,
-          "consecutive frameIds must produce distinct streaming-tail seeds");
+    const uint32_t seedB = qray::ComputeLightGridFrameSeed(kHashB, 1u);
+    CHECK(seed0 == seed1 && seed1 == seed2 && seed0 != seedB,
+          "header gridSeed must depend on contentHash only, not frameId");
 
+    stepFrame(true, kHashA, 1u, srcCopy, hdrCopy);
+    CHECK(!srcCopy && !hdrCopy && gpuDispatches == 1u,
+          "two static frames must dispatch CmBuildLightGrid exactly once with zero copies on frame 2");
+
+    // Frame 2 (slot 0): state B -> replaces device buffer with B and dispatches again.
+    stepFrame(true, kHashB, 2u, srcCopy, hdrCopy);
+    CHECK(srcCopy && hdrCopy && gpuDispatches == 2u,
+          "state change A->B must copy both grid sources and header and dispatch");
+
+    // Frame 3 (slot 1): returns to state A (A->B->A desync regression).
+    // Even though staging slot 0 held A earlier, device memory holds B so sources MUST be copied.
     stepFrame(true, kHashA, 3u, srcCopy, hdrCopy);
-    CHECK(!srcCopy && hdrCopy,
-          "unchanged enabled sources with new frameId must rotate 256B header without re-copying sources");
+    CHECK(srcCopy && hdrCopy && gpuDispatches == 3u,
+          "A->B->A transition must re-copy sources and header over stale device state B");
+
+    // Frame 4 (slot 0): static A again -> zero copies, zero dispatches.
+    stepFrame(true, kHashA, 4u, srcCopy, hdrCopy);
+    CHECK(!srcCopy && !hdrCopy && gpuDispatches == 3u,
+          "steady state after ABA must skip copies and GPU rebuild");
 
     // Enabled -> Disabled -> Enabled sequence must copy both on re-enable.
-    stepFrame(false, kHashDisabled, 4u, srcCopy, hdrCopy);
+    stepFrame(false, kHashDisabled, 5u, srcCopy, hdrCopy);
     CHECK(srcCopy && hdrCopy, "disabling grid must upload disabled header and update device hash");
 
-    stepFrame(false, kHashDisabled, 5u, srcCopy, hdrCopy);
+    stepFrame(false, kHashDisabled, 6u, srcCopy, hdrCopy);
     CHECK(!srcCopy && !hdrCopy, "steady disabled grid must perform zero copies");
 
-    stepFrame(true, kHashA, 6u, srcCopy, hdrCopy);
-    CHECK(srcCopy && hdrCopy, "re-enabling grid after disabled state must re-copy both sources and header");
+    stepFrame(true, kHashA, 7u, srcCopy, hdrCopy);
+    CHECK(srcCopy && hdrCopy && gpuDispatches == 4u,
+          "re-enabling grid after disabled state must re-copy both sources and header and dispatch");
+}
+
+void TestTailPoolPackingAndPerFrameDecorrelation()
+{
+    // Verify IEEE-754 safe packing across boundary values (normal finite positive float, lossless).
+    struct Case
+    {
+        uint32_t base;
+        uint32_t count;
+        bool     valid;
+    };
+    const Case cases[] = {
+        { 0u, 1u, true },
+        { 0u, 3968u, true },
+        { 1u, 1u, true },
+        { 131072u, 2048u, true },
+        { uint32_t(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY) - 1u, 1u, true },
+        { uint32_t(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY) - 3968u, 3968u, true },
+        { 0u, 0u, false },
+        { 0u, 3969u, false },
+        { uint32_t(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY), 1u, false },
+        { uint32_t(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY) - 10u, 11u, false },
+    };
+
+    for (const Case &c : cases)
+    {
+        float encoded = 0.0f;
+        const bool ok = qray::PackLightGridTailPoolDesc(
+            c.base, c.count, uint32_t(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY), encoded);
+        CHECK(ok == c.valid, "tail pool descriptor pack validity mismatch for base=%u count=%u", c.base, c.count);
+        if (ok)
+        {
+            uint32_t outBase = 0u;
+            uint32_t outCount = 0u;
+            CHECK(std::isnormal(encoded) && encoded > 0.0f,
+                  "packed tail pool float must always be normal positive finite");
+            CHECK(qray::UnpackLightGridTailPoolDesc(
+                      encoded, uint32_t(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY), outBase, outCount) &&
+                      outBase == c.base && outCount == c.count,
+                  "tail pool descriptor must round-trip losslessly");
+        }
+    }
+
+    // Verify per-frame shader-side tail draw decorrelates across frames and stays unbiased.
+    const float scores[8] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f };
+    float prefix[8] = {};
+    float total = 0.0f;
+    for (int i = 0; i < 8; i++)
+    {
+        total += scores[i];
+        prefix[i] = total;
+    }
+
+    uint32_t seenMask = 0u;
+    uint32_t distinctAdjacent = 0u;
+    int prevPick = -1;
+    for (uint32_t frameId = 0u; frameId < 64u; frameId++)
+    {
+        const uint32_t h = qray::LightGridTailFrameHash(1234u, frameId);
+        const float target = float(h >> 8u) * (1.0f / 16777216.0f) * total;
+        uint32_t lo = 0u;
+        uint32_t hi = 7u;
+        while (lo < hi)
+        {
+            const uint32_t mid = (lo + hi) >> 1u;
+            if (prefix[mid] > target)
+            {
+                hi = mid;
+            }
+            else
+            {
+                lo = mid + 1u;
+            }
+        }
+        seenMask |= (1u << lo);
+        if (prevPick >= 0 && int(lo) != prevPick)
+        {
+            distinctAdjacent++;
+        }
+        prevPick = int(lo);
+    }
+
+    CHECK(seenMask == 0xFFu, "per-frame tail hash must sample all 8 tail candidates across 64 frames");
+    CHECK(distinctAdjacent >= 32u, "consecutive frames must decorrelate tail picks without rebuilding grid");
+}
+
+void TestLightBudgetRules()
+{
+    // lightStats gating truth table.
+    CHECK(qray::ResolveEffectiveLightStatsMode(0u, false, false, false, true) == 0u,
+          "requested mode 0 stays disabled");
+    CHECK(qray::ResolveEffectiveLightStatsMode(1u, false, false, false, false) == 0u,
+          "no published cluster lists disables lightStats allocation/clear");
+    CHECK(qray::ResolveEffectiveLightStatsMode(1u, true, true, true, true) == 0u,
+          "default ReSTIR + LightGrid + FG disables lightStats");
+    CHECK(qray::ResolveEffectiveLightStatsMode(1u, false, true, true, true) == 0u,
+          "active LightGrid disables lightStats even when ReSTIR is off");
+    CHECK(qray::ResolveEffectiveLightStatsMode(1u, true, false, true, true) == 0u,
+          "ReSTIR + FG disables lightStats because neither pass accumulates counters");
+    CHECK(qray::ResolveEffectiveLightStatsMode(1u, false, false, true, true) == 1u,
+          "non-grid non-ReSTIR cluster fallback keeps lightStats active");
+    CHECK(qray::ResolveEffectiveLightStatsMode(2u, true, false, false, true) == 2u,
+          "non-grid legacy RtQ2Indirect fallback keeps requested lightStats mode");
+
+    // Lazy cluster-list capacity growth.
+    CHECK(qray::GrowClusterListCapacity(64u, 0u, 1024u, 1048576u) == 64u,
+          "zero demand keeps 256B stub");
+    CHECK(qray::GrowClusterListCapacity(64u, 50u, 1024u, 1048576u) == 64u,
+          "demand within stub keeps stub");
+    CHECK(qray::GrowClusterListCapacity(64u, 100u, 1024u, 1048576u) == 1024u,
+          "first growth jumps to minCapacity");
+    CHECK(qray::GrowClusterListCapacity(1024u, 5000u, 1024u, 1048576u) == 8192u,
+          "subsequent growth rounds up to power of two");
+    CHECK(qray::GrowClusterListCapacity(8192u, 2000000u, 1024u, 1048576u) == 1048576u,
+          "growth caps cleanly at maxCapacity");
 }
 
 uint32_t Cascade0Cell(uint32_t cx, uint32_t cy, uint32_t cz)
@@ -421,7 +560,9 @@ int main()
     TestNoOverlapWhenOutOfCascade();
     TestDeterminism();
     TestInCellWeakLightDoesNotDominateBrightRoomLight();
-    TestMultiFrameAbaSyncAndSeedRotation();
+    TestMultiFrameAbaSyncAndStaticNoRebuild();
+    TestTailPoolPackingAndPerFrameDecorrelation();
+    TestLightBudgetRules();
     TestObbOrientedSatCulling();
 
     std::printf("%i checks, %i failures\n", g_checks, g_failures);

@@ -526,10 +526,12 @@ void LightGrid::GetCellTail(uint32_t cell, QrLightGridTailEntry *pEntries, float
     pEntries[0].alias = 0u;
 }
 
-uint32_t ComputeLightGridFrameSeed(uint64_t contentHash, uint32_t frameId)
+uint32_t ComputeLightGridFrameSeed(uint64_t contentHash, uint32_t /*frameId*/)
 {
+    // Deterministic on grid content only: per-frame tail-reservoir decorrelation is evaluated at
+    // read time in Q2LightGrid.hlsli (q2ReadLightGridTailPool hashing cell + globalUniform.frameId),
+    // so a static scene keeps a constant header seed and skips GPU CmBuildLightGrid dispatches.
     uint32_t seed = static_cast<uint32_t>(contentHash ^ (contentHash >> 32u));
-    seed ^= frameId * 0x9e3779b9u;
     seed ^= seed >> 16u;
     seed *= 0x7feb352du;
     seed ^= seed >> 15u;

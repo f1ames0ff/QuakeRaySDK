@@ -449,6 +449,9 @@ CONST = {
     "Q2_LIGHT_GRID_SOURCE_STRIDE"           : 32,
     "Q2_LIGHT_GRID_OBB_STRIDE"              : 64,
     "Q2_LIGHT_GRID_TAIL_STRIDE"             : 8,
+    "Q2_LIGHT_GRID_TAIL_POOL_BASE"          : 32768 * 128,
+    "Q2_LIGHT_GRID_TAIL_POOL_CAPACITY"      : 262144,
+    "Q2_LIGHT_GRID_TAIL_POOL_SENTINEL"      : 0xFFFE,
     "COMPUTE_Q2_LIGHT_LIST_GROUP_SIZE_X"    : 64,
 
     "PORTAL_INDEX_NONE"                     : 63,

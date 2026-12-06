@@ -159,6 +159,106 @@ float q2UnpackGridScore(const uint packed)
     return asfloat((packed >> 16u) << 15u);
 }
 
+// The per-cell candidate test and score shared by the fast-list pass and the tail-pool pass, so
+// both see exactly the same candidate set and the same packed entries.
+bool q2EvalGridCandidate(const uint srcIdx, const float3 center, const float halfCell, const float cellScale,
+                         out uint outEntry, out float outScore, out uint outCandId)
+{
+    outEntry = 0u;
+    outScore = 0.0;
+    outCandId = 0u;
+
+    const ShLightGridSource source = gridSources[srcIdx];
+    const float influence = source.originReach.w + source.radius + 0.8;
+    const float3 delta = max(abs(source.originReach.xyz - center) - halfCell, 0.0);
+    const float dist2 = dot(delta, delta);
+    if (dist2 > influence * influence)
+    {
+        return false;
+    }
+
+    const float3 cellHalfVec = (float3)halfCell;
+    if (q2GridDirectionalCull(source, center, cellHalfVec, influence) ||
+        q2GridObbCull(gridObbs[srcIdx], center, cellHalfVec))
+    {
+        return false;
+    }
+
+    const float scale = max(cellScale, max(6.25e-4, source.radius * source.radius));
+    const float weight = source.power > 0.0 ? source.power : 1.0;
+    const float score = weight / (dist2 + scale);
+    if (!(score > 0.0) || !isfinite(score))
+    {
+        return false;
+    }
+
+    outCandId = source.lightIndex & 0xFFFFu;
+    outEntry = q2PackGridEntry(score, outCandId);
+    outScore = score;
+    return true;
+}
+
+// Tail pool (Q2_LIGHT_GRID_TAIL_POOL_*, appended to gridIds): instead of one reservoir pick drawn
+// with a per-frame seed (which forced a full grid rebuild every frame to stay decorrelated), every
+// tail candidate of the cell is stored with its running score prefix, and the readers draw the tail
+// light per frame (q2TryReadLightGridTail). A static scene then never rebuilds. Returns the number
+// of entries written, 0 when the pool is full (the cell keeps the single seeded reservoir pick).
+uint q2WriteGridTailPool(const uint cell, const uint tailCount, const uint heapMin, const float3 center,
+                         const float halfCell, const float cellScale, out uint outPoolBase, out float outTotal)
+{
+    outPoolBase = 0u;
+    outTotal = 0.0;
+    if (tailCount == 0u || tailCount > 3968u)
+    {
+        return 0u;
+    }
+
+    uint poolBase = 0u;
+    InterlockedAdd(gridIds[uint(Q2_LIGHT_GRID_TAIL_POOL_BASE)], tailCount, poolBase);
+    if (poolBase + tailCount > uint(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY))
+    {
+        return 0u;
+    }
+
+    const uint first = uint(Q2_LIGHT_GRID_TAIL_POOL_BASE) + 4u + 2u * poolBase;
+    uint written = 0u;
+    float prefix = 0.0;
+    for (uint maskIdx = 0u; maskIdx < uint(LIGHT_GRID_ACTIVE_MASK_WORDS); maskIdx++)
+    {
+        uint activeMask = s_activeWordMask[maskIdx];
+        while (activeMask != 0u)
+        {
+            const uint wordBit = firstbitlow(activeMask);
+            activeMask &= activeMask - 1u;
+            const uint wordIdx = (maskIdx << 5u) | wordBit;
+            uint bits = s_lightBits[wordIdx];
+            while (bits != 0u)
+            {
+                const uint bit = firstbitlow(bits);
+                bits &= bits - 1u;
+                uint entry;
+                float score;
+                uint candId;
+                // Kept fast entries are exactly the heapCount largest packed entries.
+                if (!q2EvalGridCandidate((wordIdx << 5u) | bit, center, halfCell, cellScale, entry, score, candId) ||
+                    entry >= heapMin || written >= tailCount)
+                {
+                    continue;
+                }
+
+                prefix += score;
+                gridIds[first + 2u * written] = candId;
+                gridIds[first + 2u * written + 1u] = asuint(prefix);
+                written++;
+            }
+        }
+    }
+
+    outPoolBase = poolBase;
+    outTotal = prefix;
+    return (prefix > 0.0 && isfinite(prefix)) ? written : 0u;
+}
+
 uint q2GridHash(uint v)
 {
     v ^= v >> 16u;
@@ -312,7 +412,6 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
     float tailSelectedScore = 0.0;
 
     const float cellScale = halfCell * halfCell * 0.5;
-    const float3 cellHalfVec = (float3)halfCell;
 
     for (uint maskIdx = 0u; maskIdx < uint(LIGHT_GRID_ACTIVE_MASK_WORDS); maskIdx++)
     {
@@ -329,32 +428,13 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
                 const uint bit = firstbitlow(bits);
                 bits &= bits - 1u;
                 const uint srcIdx = (wordIdx << 5u) | bit;
-                const ShLightGridSource source = gridSources[srcIdx];
-
-                const float influence = source.originReach.w + source.radius + 0.8;
-                const float3 delta = max(abs(source.originReach.xyz - center) - halfCell, 0.0);
-                const float dist2 = dot(delta, delta);
-                if (dist2 > influence * influence)
+                uint entry;
+                float score;
+                uint candId;
+                if (!q2EvalGridCandidate(srcIdx, center, halfCell, cellScale, entry, score, candId))
                 {
                     continue;
                 }
-
-                if (q2GridDirectionalCull(source, center, cellHalfVec, influence) ||
-                    q2GridObbCull(gridObbs[srcIdx], center, cellHalfVec))
-                {
-                    continue;
-                }
-
-                const float scale = max(cellScale, max(6.25e-4, source.radius * source.radius));
-                const float weight = source.power > 0.0 ? source.power : 1.0;
-                const float score = weight / (dist2 + scale);
-                if (!(score > 0.0) || !isfinite(score))
-                {
-                    continue;
-                }
-
-                const uint candId = source.lightIndex & 0xFFFFu;
-                const uint entry = q2PackGridEntry(score, candId);
 
                 if (heapCount < uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL))
                 {
@@ -497,6 +577,21 @@ void main(uint3 groupId : SV_GroupID, uint3 groupThreadId : SV_GroupThreadID, ui
         ShLightGridTail tail;
         tail.packedIndexAndBeta = (tailSelectedIndex & 0xFFFFu) | (qBeta << 16u);
         tail.tailInvProb = tailWeightSum / tailSelectedScore;
+
+        // bestPacked is sorted descending: its last kept entry is the smallest one.
+        uint poolBase;
+        float poolTotal;
+        const uint poolCount = q2WriteGridTailPool(cell, tailCount, bestPacked[heapCount - 1u], center,
+                                                   halfCell, cellScale, poolBase, poolTotal);
+        if (poolCount > 0u)
+        {
+            const float poolBeta = clamp(poolTotal / max(fastMassSum + poolTotal, 1e-12), 0.05, 0.50);
+            const uint qPoolBeta = uint(poolBeta * 65535.0 + 0.5) & 0xFFFFu;
+            tail.packedIndexAndBeta = uint(Q2_LIGHT_GRID_TAIL_POOL_SENTINEL) | (qPoolBeta << 16u);
+            // Bit 30 = 1, bit 31 = 0, top 7 bits of (poolCount - 1) <= 0xF7F -> exponent in [128, 251],
+            // always a finite normal positive IEEE-754 float (never subnormal/Inf/NaN).
+            tail.tailInvProb = asfloat(0x40000000u | (poolBase & 0x3FFFFu) | (((poolCount - 1u) & 0xFFFu) << 18u));
+        }
         gridTail[cell] = tail;
     }
     else

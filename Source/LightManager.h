@@ -145,11 +145,12 @@ public:
     VkDeviceSize GetLightStatsClusterSize() const;
     void EnsureLightStatsAllocated(bool needed);
     VkDeviceSize GetLightStatsByteSize() const;
+    bool HasPublishedClusterLists(uint32_t frameIndex) const;
+    VkDeviceSize GetClusterListDeviceBytes() const;
+    VkDeviceSize GetClusterListStagingBytes() const;
+    VkDeviceSize GetLightGridIdsDeviceBytes() const;
 
     const uint32_t *GetClusterStatsResets(uint32_t frameIndex, uint32_t &count, bool &clearHistory) const;
-
-    VkDescriptorSetLayout GetDescSetLayout();
-    VkDescriptorSet GetDescSet(uint32_t frameIndex);
 
     struct Buffers
     {
@@ -169,12 +170,20 @@ public:
         VkBuffer gridObbs;
         VkBuffer gridCounts;
         VkBuffer gridTail;
+        // Byte sizes of the two lazily grown cluster-list buffers (their capacity follows the
+        // published demand, see EnsureClusterListCapacity); every other buffer keeps its fixed size.
+        VkDeviceSize listLightsBytes;
+        VkDeviceSize tailEntriesBytes;
+        // The grid ids carry the per-cell fast lists plus the tail pool (Q2_LIGHT_GRID_TAIL_POOL_*).
+        VkDeviceSize gridIdsBytes;
     };
 
     struct Copy
     {
         VkBuffer staging;
         VkDeviceSize size;
+        // Capacity of 'staging' when it is not the fixed binding size (lazily grown lists), else 0.
+        VkDeviceSize bufferSize = 0;
     };
 
     struct FrameCopies
@@ -193,6 +202,7 @@ public:
     };
 
     Buffers GetBuffers() const;
+    uint64_t GetBufferByteSizeOverride(uint32_t binding, const Buffers &buffers) const;
     FrameCopies GetFrameCopies(uint32_t frame) const;
     void ConsumeFrameCopies(uint32_t frame);
 
@@ -231,8 +241,18 @@ private:
     bool DeviceHoldsPublishedList(uint32_t frameIndex) const;
     void RecordDeviceListPublication(uint32_t frameIndex);
 
-    void CreateDescriptors();
-    void UpdateDescriptors(uint32_t frameIndex);
+    // Cluster lists are only consumed when a host publishes them (qrUploadClusterLightSources);
+    // the light-grid path never does. Both big list buffers therefore start as 256 B stubs and
+    // grow (power of two, monotonic) to the published demand; replaced buffers are retired and
+    // destroyed only after every frame in flight that could still reference them has finished.
+    static constexpr uint32_t kStubClusterListWords = 64;
+    static constexpr uint32_t kStubClusterTailEntries = 16;
+    static constexpr uint32_t kMinClusterListWords = 1024;
+    static constexpr uint32_t kMinClusterTailEntries = 256;
+    void EnsureClusterListCapacity(uint32_t listWords, uint32_t tailEntries);
+    void ReleaseRetiredListBuffers();
+    std::shared_ptr<AutoBuffer> CreateClusterListBuffer(VkDeviceSize byteSize, const char *debugName,
+                                                        AutoBuffer *pPrevious);
 
 private:
     VkDevice device;
@@ -247,6 +267,16 @@ private:
     std::shared_ptr<AutoBuffer> lightListLights;
     std::shared_ptr<AutoBuffer> lightListTailOffsets;
     std::shared_ptr<AutoBuffer> lightListTailEntries;
+    std::shared_ptr<MemoryAllocator> listAllocator;
+    uint32_t listLightsCapacity = 0;
+    uint32_t tailEntriesCapacity = 0;
+    bool lightListZeroClearPending = false;
+    struct RetiredListBuffer
+    {
+        std::shared_ptr<AutoBuffer> buffer;
+        uint32_t                    framesLeft;
+    };
+    std::vector<RetiredListBuffer> retiredListBuffers;
 
     std::shared_ptr<AutoBuffer> clusterSkyVis;
     bool                        clusterSkyVisCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
@@ -399,7 +429,7 @@ private:
     Buffer lightStats;
     bool lightStatsFullAllocated = false;
 
-    uint32_t statsClusterTarget = LIGHT_STATS_CLUSTER_COUNT;
+    uint32_t statsClusterTarget = 0u;
     uint32_t statsClusterCleared[LIGHT_STATS_SLOT_COUNT] = {};
 
     std::vector<uint32_t> statsSlotResets[MAX_FRAMES_IN_FLIGHT];
@@ -407,7 +437,6 @@ private:
     bool                  warnedTailUnresolved = false;
 
     std::shared_ptr<AutoBuffer> prevToCurIndex;
-    std::shared_ptr<AutoBuffer> curToPrevIndex;
 
     RegistryEntry registry[MAX_FRAMES_IN_FLIGHT][LIGHT_REGISTRY_SIZE] = {};
     uint32_t registryGeneration[MAX_FRAMES_IN_FLIGHT] = {};
@@ -423,10 +452,6 @@ private:
     float lastDirLightColor[3];
     float lastDirLightDirection[3];
     float lastDirLightAngularRadius;
-
-    VkDescriptorSetLayout descSetLayout;
-    VkDescriptorPool descPool;
-    VkDescriptorSet descSets[MAX_FRAMES_IN_FLIGHT];
 };
 
 }

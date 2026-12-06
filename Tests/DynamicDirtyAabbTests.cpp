@@ -1,0 +1,405 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+
+// CPU tests for the dynamic-geometry dirty AABB encoding (Source/RHI/DynamicDirtyAabb.h) against
+// CPU replicas of the LightVolumeGpu.hlsli predicates and CmLightVolumeIntegrate /
+// CmGiUpscaleTemporal consumers that read q2LightVolumeDirtyAabbs.
+
+#include "RHI/DynamicDirtyAabb.h"
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <vector>
+
+namespace
+{
+
+int g_failures = 0;
+int g_checks = 0;
+
+#define CHECK(condition, ...)                          \
+    do                                                 \
+    {                                                  \
+        g_checks++;                                    \
+        if (!(condition))                              \
+        {                                              \
+            g_failures++;                              \
+            std::printf("FAIL: ");                     \
+            std::printf(__VA_ARGS__);                  \
+            std::printf("\n");                         \
+        }                                              \
+    } while (0)
+
+using qray::rhi::DynamicDirtyAccumulator;
+using qray::rhi::DynamicDirtyDecision;
+using qray::rhi::DynamicDirtyKind;
+using qray::rhi::DynamicDirtyMotion;
+
+struct Entry
+{
+    float min[4];
+    float max[4];
+};
+
+// --- CPU replicas of LightVolumeGpu.hlsli ---------------------------------------------------------
+
+bool InBox(const Entry &e, const float p[3], float margin)
+{
+    for (int k = 0; k < 3; k++)
+    {
+        if (!(p[k] >= e.min[k] - margin && p[k] <= e.max[k] + margin))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsPointDirty(const Entry &e, const float p[3], float margin) { return InBox(e, p, margin); }
+
+bool IsScreenHistoryStale(const Entry &e, const float p[3], float margin)
+{
+    return (e.min[3] > 1.5f) && InBox(e, p, margin);
+}
+
+bool IsProbeHistoryStale(const Entry &e, const float p[3], float margin)
+{
+    return (e.min[3] > 0.5f) && InBox(e, p, margin);
+}
+
+bool IsLightDirty(const Entry &e, const float p[3], float margin)
+{
+    return std::bit_cast<uint32_t>(e.max[3]) != 0u && InBox(e, p, margin);
+}
+
+bool HasScreenStale(const std::vector<Entry> &entries)
+{
+    for (const Entry &e : entries)
+    {
+        if (e.min[3] > 1.5f)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Probe blend alpha of CmLightVolumeIntegrate.comp.hlsl for one dirty AABB entry.
+float ProbeBaseAlpha(const Entry &e, const float p[3], float cellSize)
+{
+    const float margin = cellSize * 1.5f;
+    if (IsProbeHistoryStale(e, p, margin))
+    {
+        return 1.0f;
+    }
+    if (IsLightDirty(e, p, margin))
+    {
+        return 0.35f;
+    }
+    return IsPointDirty(e, p, margin) ? 0.16f : 0.08f;
+}
+
+// --- Synthetic models -----------------------------------------------------------------------------
+
+// A 0.8 x 0.8 x 1.8 m "monster" body sampled on its 8 torso corners plus 8 limb vertices.
+std::vector<std::array<float, 3>> MonsterPose(float ox, float oy, float limbPhase, float reachScale = 0.08f)
+{
+    std::vector<std::array<float, 3>> verts;
+    for (int i = 0; i < 8; i++)
+    {
+        verts.push_back({ ox + ((i & 1) ? 0.4f : -0.4f), oy + ((i & 2) ? 0.4f : -0.4f), (i & 4) ? 1.8f : 0.0f });
+    }
+    // Limbs swing in opposite pairs: per-vertex motion up to 2 * reachScale, zero mean.
+    for (int i = 0; i < 8; i++)
+    {
+        const float sign = (i & 1) ? 1.0f : -1.0f;
+        verts.push_back({ ox + 0.2f * float(i % 3) - 0.2f + sign * reachScale * limbPhase, oy, 1.0f });
+    }
+    return verts;
+}
+
+// A door slab 2 m wide, 0.2 m thick, 3 m tall with its hinge at x = 0, rotated by angle (radians).
+std::vector<std::array<float, 3>> DoorPose(float angle, float slideZ)
+{
+    std::vector<std::array<float, 3>> verts;
+    const float c = std::cos(angle);
+    const float s = std::sin(angle);
+    for (int i = 0; i < 8; i++)
+    {
+        const float lx = (i & 1) ? 2.0f : 0.0f;
+        const float ly = (i & 2) ? 0.1f : -0.1f;
+        const float lz = (i & 4) ? 3.0f : 0.0f;
+        verts.push_back({ c * lx - s * ly, s * lx + c * ly, lz + slideZ });
+    }
+    return verts;
+}
+
+DynamicDirtyAccumulator Accumulate(const std::vector<std::array<float, 3>> &cur,
+                                   const std::vector<std::array<float, 3>> *prev)
+{
+    DynamicDirtyAccumulator acc;
+    for (size_t i = 0; i < cur.size(); i++)
+    {
+        acc.AddSample(cur[i].data(), prev != nullptr ? (*prev)[i].data() : nullptr);
+    }
+    return acc;
+}
+
+DynamicDirtyDecision Decide(const std::vector<std::array<float, 3>> &cur,
+                            const std::vector<std::array<float, 3>> *prev,
+                            DynamicDirtyKind kind, bool unmatchedFallback = false)
+{
+    return qray::rhi::ClassifyDynamicDirtyAabb(Accumulate(cur, prev).Motion(kind), unmatchedFallback);
+}
+
+Entry EncodeEntry(const DynamicDirtyAccumulator &acc, DynamicDirtyKind kind)
+{
+    Entry e = {};
+    acc.Encode(qray::rhi::ClassifyDynamicDirtyAabbMode(acc.Motion(kind)), e.min, e.max);
+    return e;
+}
+
+// --- Test suites ----------------------------------------------------------------------------------
+
+void TestShaderModeContract()
+{
+    // The three modes sit cleanly on the shader thresholds, matching LightManager EncodeDirtyAabbMode.
+    const Entry geom = { { 0, 0, 0, qray::rhi::kDynamicDirtyModeGeometry }, { 1, 1, 1, 0.0f } };
+    const Entry flush = { { 0, 0, 0, qray::rhi::kDynamicDirtyModeProbeFlush }, { 1, 1, 1, 0.0f } };
+    const Entry stale = { { 0, 0, 0, qray::rhi::kDynamicDirtyModeScreenStale }, { 1, 1, 1, 0.0f } };
+    const float p[3] = { 0.5f, 0.5f, 0.5f };
+
+    CHECK(IsPointDirty(geom, p, 0) && !IsProbeHistoryStale(geom, p, 0) && !IsScreenHistoryStale(geom, p, 0),
+          "mode 0 = geometry dirty only");
+    CHECK(IsProbeHistoryStale(flush, p, 0) && !IsScreenHistoryStale(flush, p, 0), "mode 1 = probe flush only");
+    CHECK(IsProbeHistoryStale(stale, p, 0) && IsScreenHistoryStale(stale, p, 0), "mode 2 = screen stale + flush");
+    CHECK(qray::rhi::kDynamicDirtyModeGeometry == 0.0f && qray::rhi::kDynamicDirtyModeProbeFlush == 1.0f &&
+              qray::rhi::kDynamicDirtyModeScreenStale == 2.0f,
+          "mode values match LightManager EncodeDirtyAabbMode (0/1/2)");
+}
+
+void TestEncodingLayout()
+{
+    const auto prev = MonsterPose(0.0f, 0.0f, 0.0f);
+    const auto cur = MonsterPose(2.0f, 0.0f, 0.0f);
+    const DynamicDirtyAccumulator acc = Accumulate(cur, &prev);
+    const Entry e = EncodeEntry(acc, DynamicDirtyKind::Dynamic);
+    CHECK(std::bit_cast<uint32_t>(e.max[3]) == 0u, "max.w bit pattern 0 (geometry, not a light tag)");
+
+    const float inside[3] = { 1.0f, 0.0f, 1.0f };
+    CHECK(!IsLightDirty(e, inside, 1.0f), "dynamic entries never trigger q2LightVolumeIsLightDirty");
+
+    // Swept bounds: both vacated and newly occupied space are covered, plus the pad.
+    const float pad = qray::rhi::kDynamicDirtyAabbPad;
+    CHECK(std::fabs(e.min[0] - (-0.4f - pad)) < 1e-5f && std::fabs(e.max[0] - (2.4f + pad)) < 1e-5f,
+          "swept x bounds [%.3f, %.3f]", double(e.min[0]), double(e.max[0]));
+    CHECK(std::fabs(e.min[2] - (0.0f - pad)) < 1e-5f && std::fabs(e.max[2] - (1.8f + pad)) < 1e-5f,
+          "swept z bounds [%.3f, %.3f]", double(e.min[2]), double(e.max[2]));
+
+    float poseMin[3] = {};
+    float poseMax[3] = {};
+    acc.PoseBounds(poseMin, poseMax);
+    CHECK(std::fabs(poseMin[0] - (1.6f - pad)) < 1e-5f && std::fabs(poseMax[0] - (2.4f + pad)) < 1e-5f,
+          "pose bounds track only the current pose");
+}
+
+void TestFirstPersonIgnoredCompletely()
+{
+    // Viewmodel recoil, camera sprint, or teleport: never emits a dirty AABB.
+    const auto prev = MonsterPose(0.0f, 0.0f, 0.0f);
+    const auto cur = MonsterPose(3.0f, 0.0f, 1.0f);
+    const DynamicDirtyDecision d1 = Decide(cur, &prev, DynamicDirtyKind::FirstPerson, true);
+    const DynamicDirtyDecision d2 = Decide(cur, nullptr, DynamicDirtyKind::FirstPerson, true);
+    CHECK(!d1.emit && d1.mode == 0.0f, "first-person weapon with prev pose is ignored");
+    CHECK(!d2.emit && d2.mode == 0.0f, "first-person weapon without prev pose is ignored");
+}
+
+void TestIdleMonstersNeverOverInvalidate()
+{
+    // Idle animation: limbs swing +-0.16 m in opposite pairs, body stays put.
+    const auto idlePrev = MonsterPose(5.0f, 3.0f, -1.0f, 0.08f);
+    const auto idleCur = MonsterPose(5.0f, 3.0f, 1.0f, 0.08f);
+    const DynamicDirtyMotion idle = Accumulate(idleCur, &idlePrev).Motion(DynamicDirtyKind::Dynamic);
+    CHECK(idle.hasPrevPose && idle.maxDisplacement > 0.1f && idle.bulkTranslation < 0.01f,
+          "idle pose: max %.3f bulk %.3f", double(idle.maxDisplacement), double(idle.bulkTranslation));
+
+    const DynamicDirtyDecision dIdle = qray::rhi::ClassifyDynamicDirtyAabb(idle, true);
+    CHECK(!dIdle.emit, "idle-animating monster emits nothing (no probe flush, no WRC eviction, no floor surfDirty)");
+
+    // Large in-place deformation (e.g. boss lunge / unfolding arms expanding AABB by 0.40 m
+    // symmetrically around the torso so bulkTranslation stays ~0): mode 0 only.
+    auto lungeCur = idlePrev;
+    lungeCur[8][0] = 5.0f + 0.80f;
+    lungeCur[9][0] = 5.0f - 0.80f;
+    const DynamicDirtyDecision dLunge = Decide(lungeCur, &idlePrev, DynamicDirtyKind::Dynamic);
+    CHECK(dLunge.emit && dLunge.mode == 0.0f, "in-place large AABB deformation -> mode 0 only");
+
+    // Slow high-FPS walk (0.02..0.04 m/frame, e.g. Scenario 12e 0.04 m/frame): mode 0 only.
+    const auto slowPrev = MonsterPose(0.0f, 0.0f, -1.0f);
+    const auto slowCur = MonsterPose(0.04f, 0.0f, 1.0f);
+    const DynamicDirtyDecision dSlow = Decide(slowCur, &slowPrev, DynamicDirtyKind::Dynamic);
+    CHECK(dSlow.emit && dSlow.mode == 0.0f, "slow 0.04 m/frame step -> mode 0 (gentle alpha 0.16)");
+    const Entry eSlow = EncodeEntry(Accumulate(slowCur, &slowPrev), DynamicDirtyKind::Dynamic);
+    const float probe[3] = { 0.5f, 0.5f, 0.5f };
+    CHECK(ProbeBaseAlpha(eSlow, probe, 1.0f) == 0.16f && !IsLightDirty(eSlow, probe, 1.0f),
+          "slow walk: probe alpha 0.16, never light-dirty");
+    CHECK(!HasScreenStale({ eSlow }), "slow walk never locks cascade 0");
+}
+
+void TestMovingAndTeleportingDynamicModels()
+{
+    // Real monster locomotion (3-10 m/s at 60 fps = 0.05-0.17 m/frame; 8 m/s at 30 fps = 0.27 m/frame).
+    const float walkSteps[] = { 0.06f, 0.133f, 0.27f, 0.60f, 0.95f };
+    for (float step : walkSteps)
+    {
+        const auto prev = MonsterPose(0.0f, 0.0f, -1.0f);
+        const auto cur = MonsterPose(step, 0.0f, 1.0f);
+        const DynamicDirtyDecision d = Decide(cur, &prev, DynamicDirtyKind::Dynamic);
+        CHECK(d.emit && d.mode == 1.0f, "real move %.3f m/frame -> probe flush (mode 1)", double(step));
+    }
+
+    const auto prev = MonsterPose(0.0f, 0.0f, 0.0f);
+    const auto runCur = MonsterPose(0.15f, 0.0f, 1.0f);
+    const Entry eRun = EncodeEntry(Accumulate(runCur, &prev), DynamicDirtyKind::Dynamic);
+    const float nearProbe[3] = { 0.5f, 0.0f, 1.0f };
+    CHECK(ProbeBaseAlpha(eRun, nearProbe, 1.0f) == 1.0f, "running monster flushes overlapping probe");
+    CHECK(!HasScreenStale({ eRun }), "running monster does not lock cascade 0");
+
+    // Teleport / respawn (>= 1.0 m cascade-0 cell): mode 2 (screen-stale + probe flush).
+    const auto teleport = MonsterPose(0.0f, 4.0f, 0.0f);
+    const DynamicDirtyDecision dTp = Decide(teleport, &prev, DynamicDirtyKind::Dynamic);
+    CHECK(dTp.emit && dTp.mode == 2.0f, "full-cell jump -> screen stale (mode 2)");
+
+    const Entry eTp = EncodeEntry(Accumulate(teleport, &prev), DynamicDirtyKind::Dynamic);
+    const float vacated[3] = { 0.0f, 0.0f, 1.0f };
+    const float arrived[3] = { 0.0f, 4.0f, 1.0f };
+    CHECK(IsScreenHistoryStale(eTp, vacated, 0.25f) && IsScreenHistoryStale(eTp, arrived, 0.25f),
+          "teleport invalidates both vacated and arrived screen history");
+    CHECK(ProbeBaseAlpha(eTp, vacated, 1.0f) == 1.0f && ProbeBaseAlpha(eTp, arrived, 1.0f) == 1.0f,
+          "teleport flushes probes at both vacated and arrived locations");
+
+    // Newly spawned / vertex-count-changed dynamic (!hasPrevPose): never flushes probes or screen.
+    const DynamicDirtyDecision dNewUnmatched = Decide(teleport, nullptr, DynamicDirtyKind::Dynamic, true);
+    const DynamicDirtyDecision dNewMatched = Decide(teleport, nullptr, DynamicDirtyKind::Dynamic, false);
+    CHECK(dNewUnmatched.emit && dNewUnmatched.mode == 0.0f, "new unmatched dynamic -> mode 0 only");
+    CHECK(!dNewMatched.emit, "new matched dynamic -> not emitted");
+}
+
+void TestBrushMovers()
+{
+    // Sliding door at 2.5 m/s (60 fps = 0.042 m/frame): probe flush, no cascade-0 starvation.
+    const auto slidePrev = DoorPose(0.0f, 0.0f);
+    const auto slideCur = DoorPose(0.0f, 2.5f / 60.0f);
+    const DynamicDirtyDecision dSlide = Decide(slideCur, &slidePrev, DynamicDirtyKind::BrushMover);
+    CHECK(dSlide.emit && dSlide.mode == 1.0f, "sliding door -> probe flush (mode 1)");
+
+    // Hinged door rotating 0.03 rad (~1.7 deg): far edge moves 6 cm -> probe flush.
+    const auto hingePrev = DoorPose(0.0f, 0.0f);
+    const auto hingeCur = DoorPose(0.03f, 0.0f);
+    const DynamicDirtyMotion hinge = Accumulate(hingeCur, &hingePrev).Motion(DynamicDirtyKind::BrushMover);
+    CHECK(hinge.maxDisplacement > 0.05f, "hinge far edge moved %.3f", double(hinge.maxDisplacement));
+    const DynamicDirtyDecision dHinge = qray::rhi::ClassifyDynamicDirtyAabb(hinge, false);
+    CHECK(dHinge.emit && dHinge.mode == 1.0f, "rotating door -> probe flush (mode 1)");
+
+    // Stationary mover and sub-centimetre jitter are ignored.
+    CHECK(!Decide(slidePrev, &slidePrev, DynamicDirtyKind::BrushMover).emit, "stationary mover -> ignored");
+    const auto jitter = DoorPose(0.0f, 0.005f);
+    CHECK(!Decide(jitter, &slidePrev, DynamicDirtyKind::BrushMover).emit, "sub-centimetre jitter -> ignored");
+
+    // Platform snapping 1.5 m in one frame: mode 2 (screen-stale + probe flush).
+    const auto snap = DoorPose(0.0f, 1.5f);
+    const DynamicDirtyDecision dSnap = Decide(snap, &slidePrev, DynamicDirtyKind::BrushMover);
+    CHECK(dSnap.emit && dSnap.mode == 2.0f, "platform snap >= 1 m -> screen stale (mode 2)");
+
+    // Probe right behind the sliding door gets flushed; far probe keeps history; cascade 0 not locked.
+    const Entry eDoor = EncodeEntry(Accumulate(slideCur, &slidePrev), DynamicDirtyKind::BrushMover);
+    const float behind[3] = { 1.0f, 0.8f, 1.5f };
+    const float far[3] = { 10.0f, 10.0f, 1.5f };
+    CHECK(ProbeBaseAlpha(eDoor, behind, 1.0f) == 1.0f, "probe behind sliding door flushed");
+    CHECK(ProbeBaseAlpha(eDoor, far, 1.0f) == 0.08f, "far probe keeps history");
+    CHECK(!HasScreenStale({ eDoor }), "sliding door does not starve cascades 1..5");
+
+    // Defensive origin fallback when staging vertices are unavailable.
+    DynamicDirtyAccumulator fb;
+    const float p0[3] = { 0.0f, 0.0f, 0.0f };
+    const float p1[3] = { 0.0f, 0.0f, 0.25f };
+    fb.AddOriginFallback(p1, p0);
+    const DynamicDirtyDecision dFb = qray::rhi::ClassifyDynamicDirtyAabb(fb.Motion(DynamicDirtyKind::BrushMover), false);
+    CHECK(fb.HasSamples() && dFb.emit && dFb.mode == 1.0f, "brush mover origin fallback -> mode 1");
+}
+
+void TestRobustnessAndPriority()
+{
+    DynamicDirtyAccumulator acc;
+    const float nanP[3] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f };
+    const float ok[3] = { 1.0f, 2.0f, 3.0f };
+    acc.AddSample(nanP, nullptr);
+    CHECK(!acc.HasSamples(), "non-finite current sample ignored");
+    acc.AddSample(ok, nanP);
+    CHECK(!acc.HasSamples(), "non-finite previous sample ignored");
+    acc.AddSample(ok, ok);
+    CHECK(acc.HasSamples() && acc.Motion(DynamicDirtyKind::Dynamic).hasPrevPose, "finite sample accepted");
+
+    DynamicDirtyMotion bad = {};
+    bad.hasPrevPose = true;
+    bad.bulkTranslation = std::numeric_limits<float>::infinity();
+    const DynamicDirtyDecision dBad = qray::rhi::ClassifyDynamicDirtyAabb(bad, true);
+    CHECK(!dBad.emit && dBad.mode == 0.0f, "non-finite motion -> ignored");
+
+    // Mixed samples (some without previous position) do not claim a previous pose.
+    DynamicDirtyAccumulator mixed;
+    mixed.AddSample(ok, ok);
+    mixed.AddSample(ok, nullptr);
+    CHECK(!mixed.Motion(DynamicDirtyKind::Dynamic).hasPrevPose, "partial previous pose -> no motion");
+
+    CHECK(qray::rhi::DynamicDirtySampleStep(0u) == 1u && qray::rhi::DynamicDirtySampleStep(24u) == 1u &&
+              qray::rhi::DynamicDirtySampleStep(256u) == 1u && qray::rhi::DynamicDirtySampleStep(257u) == 2u &&
+              qray::rhi::DynamicDirtySampleStep(10000u) == 40u,
+          "sample stride keeps <= %u samples", qray::rhi::kDynamicDirtySampleBudget);
+
+    // Priority cap: strongest modes survive 16-entry cap in stable submission order.
+    std::vector<Entry> entries;
+    for (int i = 0; i < 20; i++)
+    {
+        entries.push_back({ { float(i), 0, 0, 0.0f }, { 0, 0, 0, 0.0f } });
+    }
+    entries.push_back({ { 100.0f, 0, 0, 1.0f }, { 0, 0, 0, 0.0f } });
+    entries.push_back({ { 200.0f, 0, 0, 2.0f }, { 0, 0, 0, 0.0f } });
+    qray::rhi::KeepStrongestDynamicDirtyAabbs(entries, 16u);
+    CHECK(entries.size() == 16u, "capped to 16");
+    CHECK(entries[0].min[0] == 200.0f && entries[1].min[0] == 100.0f, "screen-stale, then probe-flush first");
+    CHECK(entries[2].min[0] == 0.0f && entries[15].min[0] == 13.0f, "geometry entries keep submission order");
+}
+
+} // namespace
+
+int main()
+{
+    TestShaderModeContract();
+    TestEncodingLayout();
+    TestFirstPersonIgnoredCompletely();
+    TestIdleMonstersNeverOverInvalidate();
+    TestMovingAndTeleportingDynamicModels();
+    TestBrushMovers();
+    TestRobustnessAndPriority();
+
+    std::printf("qray_dynamic_dirty_aabb_tests: %d/%d checks passed\n", g_checks - g_failures, g_checks);
+    return g_failures == 0 ? 0 : 1;
+}

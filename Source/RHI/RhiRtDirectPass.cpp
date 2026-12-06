@@ -312,10 +312,14 @@ constexpr LightBufferBinding LIGHT_BUFFER_BINDINGS[LIGHT_BUFFER_COUNT] =
 static_assert(sizeof(RestirReservoir) == 16,
               "the shader's ShRestirReservoir is four 4-byte fields (Shaders/Restir.hlsli)");
 
-constexpr uint32_t LIGHT_VOLUME_BUFFER_PROBE_COUNT = LightVolume::kProbeCount;
-static_assert(LightVolume::kMaxLocalVolumes == 100u &&
-              LIGHT_VOLUME_BUFFER_PROBE_COUNT == 124576u,
-              "lightVolumeProbes must cover 6x16^3 cascades plus 100x10^3 local probes");
+// Every GPU access to a local probe is indexed by its streamed ACTIVE slot (< 32), never by the
+// authored volume id (< 100): q2LightVolumeResolveInvocation writes CASCADE + slot * 10^3 + i and
+// q2LightVolumeFindLocalEx hands q2AccumulateLightVolumeBox a slot. The buffer therefore only covers
+// the active ceiling (56,576 probes); the 100-volume CPU LightVolume storage is unaffected.
+constexpr uint32_t LIGHT_VOLUME_BUFFER_PROBE_COUNT = LightVolume::kGpuProbeCount;
+static_assert(LightVolume::kMaxActiveLocalSlots == 32u &&
+              LIGHT_VOLUME_BUFFER_PROBE_COUNT == 56576u,
+              "lightVolumeProbes must cover 6x16^3 cascades plus 32 active 10^3 local slots");
 constexpr uint32_t LIGHT_VOLUME_HIT_STRIDE = 16u;
 constexpr uint32_t WRC_MAX_ACTIVE_CELLS = 65536u;
 constexpr uint32_t OCTA_LOCAL_CHUNK = 16u;
@@ -515,7 +519,7 @@ RhiRtDirectPass::~RhiRtDirectPass()
     volumePrepareIndirectShader = nullptr;
     volumeShadeShader = nullptr;
     volumeIntegrateShader = nullptr;
-    lightVolumeOriginInitialized = false;
+    lightVolumeTeleportAnchorValid = false;
     lightVolumeLocalClearPending = false;
     lightVolumeLocalUploadPending = false;
     hasStagedLocalLightVolumes = false;
@@ -527,6 +531,8 @@ RhiRtDirectPass::~RhiRtDirectPass()
     allocatedFroxelProbes = 0;
     gridBuildPipeline = nullptr;
     gridBuildLayout = nullptr;
+    gridBuildDispatchCount = 0;
+    lightStatsFillCount = 0;
     shadowAnyHitShader = nullptr;
     anyHitShader = nullptr;
     closestHitShader = nullptr;
@@ -1272,7 +1278,8 @@ bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t
 bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target,
                                       uint32_t frameIndex, uint32_t frameId, uint32_t lightStatsMode)
 {
-    lightManager->EnsureLightStatsAllocated(lightStatsMode != 0);
+    lightManager->EnsureLightStatsAllocated(lightStatsMode != 0 &&
+                                            lightManager->GetLightStatsClusterTarget() > 0u);
     const LightManager::Buffers buffers = lightManager->GetBuffers();
     const VkBuffer rawBuffers[LIGHT_BUFFER_COUNT] =
     {
@@ -1334,7 +1341,7 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
                                           " frame " + std::to_string(frameIndex);
 
             const uint64_t byteSizeOverride =
-                (i == LIGHT_STATS_BUFFER_INDEX) ? uint64_t(lightManager->GetLightStatsByteSize()) : 0u;
+                lightManager->GetBufferByteSizeOverride(LIGHT_BUFFER_BINDINGS[i].binding, buffers);
             target.lightWraps[i] = device->createHandleForNativeBuffer(
                 nvrhi::ObjectTypes::VK_Buffer,
                 nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(rawBuffers[i]))),
@@ -1614,7 +1621,9 @@ bool RhiRtDirectPass::RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, 
             target.lightStagingWraps[i] = device->createHandleForNativeBuffer(
                 nvrhi::ObjectTypes::VK_Buffer,
                 nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(copy.staging))),
-                MakeCopySourceBufferDesc(LIGHT_BUFFER_BINDINGS[bufferIndex].byteSize, debugName));
+                MakeCopySourceBufferDesc(copy.bufferSize > 0 ? uint64_t(copy.bufferSize)
+                                                             : LIGHT_BUFFER_BINDINGS[bufferIndex].byteSize,
+                                         debugName));
 
             if (target.lightStagingWraps[i] == nullptr)
             {
@@ -1796,6 +1805,15 @@ void RhiRtDirectPass::BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t
         return;
     }
 
+    // The tail-pool allocator word (gridIds[Q2_LIGHT_GRID_TAIL_POOL_BASE]) starts every build at 0;
+    // the automatic barriers order this copy against the previous readers and the build's atomics.
+    static_assert(uint64_t(Q2_LIGHT_GRID_TAIL_POOL_BASE) ==
+                      uint64_t(Q2_LIGHT_GRID_CELLS) * Q2_LIGHT_GRID_MAX_IDS_PER_CELL,
+                  "the tail pool follows the per-cell fast lists in gridIds");
+    const uint32_t poolCounterReset[4] = {};
+    pCommandList->writeBuffer(target.lightWraps[9], poolCounterReset, sizeof(poolCounterReset),
+                              uint64_t(Q2_LIGHT_GRID_TAIL_POOL_BASE) * sizeof(uint32_t));
+
     nvrhi::ComputeState state;
     state.pipeline = gridBuildPipeline;
     state.addBindingSet(target.gridBuildSet);
@@ -1804,6 +1822,7 @@ void RhiRtDirectPass::BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t
     static_assert(Q2_LIGHT_GRID_CASCADES == 8u && Q2_LIGHT_GRID_CELLS == 8u * 16u * 16u * 16u,
                   "CmBuildLightGrid [numthreads(4,4,4)] expects 4x4x32 workgroups");
     pCommandList->dispatch(4u, 4u, 32u);
+    gridBuildDispatchCount++;
 }
 
 void RhiRtDirectPass::SetCubemapSource(RhiRtIndirectPass *pIndirectPass)
@@ -2789,24 +2808,19 @@ void RhiRtDirectPass::UpdateLightVolumeOrigin(const float cameraPosition[3])
         lightVolumePrevCameraValid = true;
     }
 
-    float snapped[3] = {};
-    for (int axis = 0; axis < 3; axis++)
+    // The cascades snap on their own per-cascade cell grid (q2LightVolumeCascadeBaseCell); the pass
+    // keeps only the teleport test: a camera jump beyond kTeleportClearDistance in one frame (or the
+    // first frame) wipes every probe instead of letting stale toroidal history bleed in.
+    if (LightVolume::IsTeleport(lightVolumeTeleportAnchorValid ? lightVolumeTeleportAnchor : nullptr,
+                                cameraPosition))
     {
-        snapped[axis] = std::floor(cameraPosition[axis] / LightVolume::kSnap + 0.5f) * LightVolume::kSnap;
+        lightVolumeClearPending = true;
+        std::fill_n(lightVolumeSlotAge, std::size(lightVolumeSlotAge), 0u);
     }
-
-    if (!lightVolumeOriginInitialized || !std::equal(snapped, snapped + 3, lightVolumeOrigin))
+    if (cameraPosition != nullptr)
     {
-        const float dx = snapped[0] - lightVolumeOrigin[0];
-        const float dy = snapped[1] - lightVolumeOrigin[1];
-        const float dz = snapped[2] - lightVolumeOrigin[2];
-        if (!lightVolumeOriginInitialized || (dx * dx + dy * dy + dz * dz > 128.0f * 128.0f))
-        {
-            lightVolumeClearPending = true;
-            std::fill_n(lightVolumeSlotAge, std::size(lightVolumeSlotAge), 0u);
-        }
-        std::copy_n(snapped, 3, lightVolumeOrigin);
-        lightVolumeOriginInitialized = true;
+        std::copy_n(cameraPosition, 3, lightVolumeTeleportAnchor);
+        lightVolumeTeleportAnchorValid = true;
     }
 }
 
@@ -2878,7 +2892,7 @@ void RhiRtDirectPass::InvalidateWorldCaches()
     radianceCacheClearPending = true;
     radianceCacheActiveTagsClearPending = true;
     transparencyFroxelsClearPending = true;
-    lightVolumeOriginInitialized = false;
+    lightVolumeTeleportAnchorValid = false;
     lightVolumePrevCameraValid = false;
     lightVolumeCameraCutAge = 0u;
     std::fill_n(lightVolumeSlotAuthored, std::size(lightVolumeSlotAuthored), -1);
@@ -3302,6 +3316,7 @@ void RhiRtDirectPass::RecordLightStatsFill(nvrhi::ICommandList *pCommandList, co
 
     if (anyFill)
     {
+        lightStatsFillCount++;
         /* Back to the state the set-6 UAV binding requires. The pending CopyDest ->
            UnorderedAccess barrier is committed by the setRayTracingState of this list, which also
            emits the same-state UAV barrier that orders the previous submissions' atomics before
