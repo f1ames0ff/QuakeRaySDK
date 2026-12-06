@@ -17,6 +17,12 @@ pluggable `EditorFormatAdapter` hooks, meter conversion via `EditorSpatial`
 authoring, local Vulkan AI PBR texture generation, and `EditorSceneRuntime`
 shared with runtime hosts.
 
+## Renderer highlights (`0.70.0`)
+
+- **id Tech 8-inspired real-time lighting pipeline (default ON)**: cascaded world-space GPU Light Grid (15-axis OBB culling + power-weighted tail reservoir), 2-pass temporal/spatial Direct ReSTIR, cascaded + streaming local Irradiance Volumes, World Radiance Cache with same-frame warmup, 3-tier Final Gather GI, hybrid Hi-Z SSR/RT specular, Relief POM SSDO + contact shadows, single-pass Wronski transparency froxels, and multi-window Async Compute overlap; legacy cluster light-list/stats paths ship disabled by default (see [docs/idtech8-architecture.md](docs/idtech8-architecture.md)).
+- **Analytic 4K procedural sky, 3D LUT clouds & cosmic backdrops**: cached 256px spherical atmosphere LUTs, native 4K primary/reflection-ray sun, phased moon, starfield, and tilted-ring planets, prebaked 3D cloud noise LUTs + high-altitude cirrus, and cached procedural cosmic backdrops (Milky Way, Nebula Rift, Alien Void, Deep Galaxies).
+- **Modern materials, HDR & GPU effects**: native HDR output with wide-gamut tone mapping and brightness-scaled bloom, 3D froxel volumetric smoke, GPU-physics particles (medium physics, liquid splashes, rain shatter), projected decals on movable brush surfaces, thin-sheet waterfalls & lock-free coplanar water normal smoothing, Relief POM, real-time SSS, and source-built AMD FSR 3.1.
+
 ## Package contents
 
 - Package version `0.70.0`; the independently versioned C ABI is
@@ -74,7 +80,7 @@ cmake --build build --config Debug
 ```
 
 NVRHI's stock `c_MaxBindingLayouts` limit is 8, while the direct and indirect
-RT pipelines need 13. `renderer/cmake/nvrhi-max-binding-layouts.patch` is the
+RT pipelines need 13. `cmake/nvrhi-max-binding-layouts.patch` is the
 pin-matched change (it raises the limit to 16). A compatible NVRHI fork may
 ship the same limit instead of using the patch. Installed packages place the
 patch beside the installed SDK documentation.
