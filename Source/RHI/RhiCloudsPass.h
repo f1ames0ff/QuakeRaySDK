@@ -47,13 +47,25 @@ public:
     static constexpr uint32_t SHADOW_VOLUME_SLICES = 8;
     static constexpr float SHADOW_VOLUME_EXTENT_PER_ALTITUDE = 12.0f;
 
+    static constexpr uint32_t SHAPE_NOISE_SIZE = 128;
+    static constexpr uint32_t DETAIL_NOISE_SIZE = 32;
+
     static constexpr uint32_t LAYER_UAV_SLOT = 3;
     static constexpr uint32_t LAYER_PARAMS_CB_SLOT = 1;
     static constexpr uint32_t LAYER_SHADOW_SRV_SLOT = 5;
     static constexpr uint32_t LAYER_SHADOW_SAMPLER_SLOT = 6;
+    static constexpr uint32_t LAYER_SHAPE_NOISE_SRV_SLOT = 7;
+    static constexpr uint32_t LAYER_DETAIL_NOISE_SRV_SLOT = 8;
+    static constexpr uint32_t LAYER_NOISE_SAMPLER_SLOT = 9;
 
     static constexpr uint32_t SHADOW_UAV_SLOT = 0;
     static constexpr uint32_t SHADOW_PARAMS_CB_SLOT = 1;
+    static constexpr uint32_t SHADOW_SHAPE_NOISE_SRV_SLOT = 2;
+    static constexpr uint32_t SHADOW_DETAIL_NOISE_SRV_SLOT = 3;
+    static constexpr uint32_t SHADOW_NOISE_SAMPLER_SLOT = 4;
+
+    static constexpr uint32_t NOISE_UAV_SLOT = 0;
+    static constexpr uint32_t NOISE_PARAMS_CB_SLOT = 1;
 
     struct LayerParams
     {
@@ -116,14 +128,17 @@ public:
     nvrhi::ISampler *GetLayerSampler() const { return layerSampler.Get(); }
     nvrhi::ITexture *GetShadowTexture() const { return shadowTexture.Get(); }
     nvrhi::ISampler *GetShadowSampler() const { return shadowSampler.Get(); }
+    nvrhi::ITexture *GetShapeNoiseTexture() const { return shapeNoiseTexture.Get(); }
+    nvrhi::ITexture *GetDetailNoiseTexture() const { return detailNoiseTexture.Get(); }
+    nvrhi::ISampler *GetNoiseSampler() const { return noiseSampler.Get(); }
+    uint32_t GetNoiseBakeCount() const { return noiseBakeCount; }
     const float *GetShadowPlacement() const { return shadowPlacement; }
-    void GetLastUpdatedFaceRange(uint32_t &outFaceOffset, uint32_t &outFaceCount) const
-    {
-        outFaceOffset = lastUpdatedFaceOffset;
-        outFaceCount = lastUpdatedFaceCount;
-    }
+    uint32_t GetLastUpdatedFaceOffset() const { return lastUpdatedFaceOffset; }
+    uint32_t GetLastUpdatedFaceCount() const { return lastUpdatedFaceCount; }
 
 private:
+    bool BakeNoiseTextures();
+    bool CreateSlotResources();
     bool SetQuality(uint32_t quality);
 
     nvrhi::IDevice *device = nullptr;
@@ -144,6 +159,10 @@ private:
     nvrhi::SamplerHandle layerSampler;
     nvrhi::TextureHandle shadowTexture;
     nvrhi::SamplerHandle shadowSampler;
+    nvrhi::TextureHandle shapeNoiseTexture;
+    nvrhi::TextureHandle detailNoiseTexture;
+    nvrhi::SamplerHandle noiseSampler;
+    uint32_t noiseBakeCount = 0;
 
     nvrhi::BufferHandle layerParamsBuffers[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BufferHandle shadowParamsBuffers[MAX_FRAMES_IN_FLIGHT];

@@ -298,6 +298,7 @@ public:
         // compute before the trace only when the uniform selects SKY_TYPE_PROCEDURAL; the module
         // early-outs by these bytes, so an unchanged frame (clouds off) costs one memcmp.
         RhiProceduralSkyPass::Params proceduralSkyParams = {};
+        RhiProceduralSkyPass::CosmicParams proceduralCosmicParams = {};
 
         bool cloudsLayer = false;
         uint32_t cloudsQuality = 2;
@@ -1019,6 +1020,10 @@ private:
                                           const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
                                           bool filterEnabled);
     void ReleaseLightShaftTargetsIfIdle(bool active, bool forceRelease);
+    void RecordProceduralSkyPasses(nvrhi::ICommandList *pCommandList,
+                                   uint32_t frameIndex,
+                                   const ShGlobalUniform *pUniform,
+                                   const SkyFrameInputs &sky);
 
     // One timer query pair per frame slot and measured section, plus one for the whole frame. The
     // queries are per slot because a query cannot be reset and re-used while the submission that

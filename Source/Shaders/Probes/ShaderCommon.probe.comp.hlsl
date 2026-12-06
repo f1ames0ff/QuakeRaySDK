@@ -105,7 +105,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          float(globalUniform.giReservoirParams.x) + float(globalUniform.radianceSplitParams.x) +
          float(globalUniform.transparencyFroxelParams.x) + globalUniform.transparencyFroxelBlendParams.x +
          float(globalUniform.finalGatherParams.x) + globalUniform.ssdoParams.x +
-         float(globalUniform.lightVolumeAtlasParams.x);
+         float(globalUniform.lightVolumeAtlasParams.x) + globalUniform.proceduralSkySunDirRadius.x +
+         globalUniform.proceduralSkySunColorMode.x + globalUniform.proceduralSkyMoonDirRadius.x +
+         globalUniform.proceduralSkyMoonColorPhase.x + globalUniform.proceduralSkyStarParams.x +
+         globalUniform.proceduralSkyAtmoExtinction.x + globalUniform.proceduralSkyCosmicMeta.x +
+         globalUniform.proceduralPlanetDirRadius[0].x + globalUniform.proceduralPlanetAlbedoSeed[0].x +
+         globalUniform.proceduralPlanetAtmo[0].x + globalUniform.proceduralPlanetRingNormalInner[0].x +
+         globalUniform.proceduralPlanetRingColorOuter[0].x + globalUniform.proceduralPlanetMeta[0].x;
 
     // ShVertPreprocessing
     v += float(pushConstant.push.tlasInstanceCount) + float(pushConstant.push.tlasInstanceIsDynamicBits[0]);

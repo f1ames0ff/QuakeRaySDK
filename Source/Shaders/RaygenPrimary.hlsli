@@ -204,8 +204,10 @@ void storeSky(
     float2 m = getMotionForInfinitePoint(rayDir);
     if (globalUniform.skyType == SKY_TYPE_PROCEDURAL && globalUniform.cloudLayerMotion.w > 0.0)
     {
-        float share = renderCubemap.SampleLevel(renderCubemap_Sampler, rayDir, 0.0).a;
-        m = lerp(m, getMotionForCloudLayer(rayDir, m), share);
+        float cloudTrans = renderCubemapEnv.SampleLevel(renderCubemapEnv_Sampler, rayDir, 0.0).a;
+        float cloudCover = smoothstep(0.02, 0.30, 1.0 - saturate(cloudTrans));
+        float discShare = renderCubemap.SampleLevel(renderCubemap_Sampler, rayDir, 0.0).a;
+        m = lerp(m, getMotionForCloudLayer(rayDir, m), discShare * cloudCover);
     }
 
     imageStoreNormal(                       pix, (float3)0.0);

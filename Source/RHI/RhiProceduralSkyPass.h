@@ -173,27 +173,12 @@ class RhiProceduralSkyPass final
 public:
     using PrintFunction = std::function<void(const char *)>;
 
-    // Procedural sky cubemap shape: 2048x2048, 6 faces, 12 mips (crisp stars & moon),
-    // backed by a cached 256x256 smooth Rayleigh/Mie atmosphere cube.
-    static constexpr uint32_t CUBEMAP_SIZE = 2048;
-    static constexpr uint32_t CUBEMAP_FACE_COUNT = 6;
-    static constexpr uint32_t CUBEMAP_MIP_LEVELS = 12;
+    // Procedural sky cubemap shape: 1024x1024, 6 faces, 11 mips (crisp 4K celestial bodies
+    // are evaluated analytically in primary/sharp reflection rays).
+    static constexpr uint32_t CUBEMAP_SIZE = 1024;
     static constexpr uint32_t ATMO_CUBEMAP_SIZE = 256;
-
-    struct CloudSlice
-    {
-        bool updated = false;
-        uint32_t faceOffset = 0;
-        uint32_t faceCount = 0;
-    };
-
-    struct UpdatePlan
-    {
-        bool bakeAtmosphere = false;
-        bool updateSky = false;
-        uint32_t faceOffset = 0;
-        uint32_t faceCount = 0;
-    };
+    static constexpr uint32_t CUBEMAP_FACE_COUNT = 6;
+    static constexpr uint32_t CUBEMAP_MIP_LEVELS = 11;
 
     // The CPU mirror of the shader's `Params_BT` (CmProceduralSky.comp.hlsl:69-78), which is also
     // the legacy `RenderCubemap::ProceduralSkyParams` layout (RenderCubemap.h:38-50): a std140
@@ -263,6 +248,24 @@ public:
         float cloudAnchor[4];
     };
 
+    // Secondary uniform block mirroring `CosmicSkyParams_BT` in CosmicSkyCommon.hlsli:
+    // 47 float4 vectors = 752 bytes. Kept separate from Params so sizeof(Params) == 496 stays fixed.
+    struct CosmicParams
+    {
+        float faceBasis[18][4];
+        float cosmicConfig[4];          // x = style (0..4), y = intensity, z = seed, w = scale
+        float cosmicPrimary[4];         // rgb = primary color, w = spaceFactor [0..1]
+        float cosmicSecondary[4];       // rgb = secondary color, w = dust strength
+        float cirrusParams[4];          // x = enabled (0/1), y = coverage, z = density, w = height (m)
+        float cirrusMotion[4];          // x = windSpeed, y = time (s), z = celestialRot (rad), w = planetCount
+        float planetDirRadius[4][4];
+        float planetAlbedoSeed[4][4];
+        float planetAtmo[4][4];
+        float planetRingNormalInner[4][4];
+        float planetRingColorOuter[4][4];
+        float planetMeta[4][4];
+    };
+
     RhiProceduralSkyPass();
     ~RhiProceduralSkyPass();
 
@@ -281,6 +284,8 @@ public:
     bool IsCreated() const { return created; }
 
     bool SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISampler *pSampler);
+    bool SetCloudNoise(nvrhi::ITexture *pShapeTexture, nvrhi::ITexture *pDetailTexture, nvrhi::ISampler *pNoiseSampler);
+    void SetCosmicParams(const CosmicParams &params);
     void Invalidate();
 
     // The three set-8 items the traced sky binds (Generated/ShaderCommonC.h:33-36):
@@ -297,6 +302,11 @@ public:
     nvrhi::ITexture *GetCubemapTexture() const { return cubemapTexture.Get(); }
     nvrhi::ITexture *GetEnvironmentTexture() const { return environmentTexture.Get(); }
     nvrhi::ISampler *GetCubemapSampler() const { return skySampler.Get(); }
+    uint64_t GetAtmoDispatchCount() const { return atmoDispatchCount; }
+    uint64_t GetCosmicDispatchCount() const { return cosmicDispatchCount; }
+    uint64_t GetSkyDispatchCount() const { return skyDispatchCount; }
+    uint32_t GetLastSkyFaceOffset() const { return lastSkyFaceOffset; }
+    uint32_t GetLastSkyFaceCount() const { return lastSkyFaceCount; }
 
     // One call per traced frame, on the frame context's open command list of 'frameIndex'
     // (RhiFrameContext::GetCommandList), when the uniform's `skyType` is SKY_TYPE_PROCEDURAL and
@@ -306,27 +316,40 @@ public:
     // the module's per-mip equivalent above for mips 1..10 - then requires NonPixelShaderResource
     // for both textures (see the state discipline in the class comment). A no-op when the pass is
     // not created or the frame index is out of range.
-    static Params SanitizeParams(const Params &inParams, bool cloudLayerReal);
-    static UpdatePlan PlanUpdate(const Params &sanitized,
-                                 const Params &lastParams,
-                                 const Params &lastAtmoParams,
-                                 bool atmoValid,
-                                 bool skyValid,
-                                 const CloudSlice &cloudSlice);
-
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 const Params &params,
-                const CloudSlice &cloudSlice);
-
-    void Render(nvrhi::ICommandList *pCommandList,
-                uint32_t frameIndex,
-                const Params &params,
-                bool cloudsUpdated = false);
+                bool cloudsUpdated = false,
+                uint32_t cloudFaceOffset = 0,
+                uint32_t cloudFaceCount = CUBEMAP_FACE_COUNT);
 
 private:
-    bool CreateTexturesAndSamplers();
-    bool CreateFrameResources();
+    struct AtmoCacheKey
+    {
+        float faceBasis[18][4];
+        float sunDirection[4];
+        float skyTint[4];
+        float sunTint[4];
+        float moonDirection[4];
+        float moonParams[4];
+        float atmosphereParams[3];
+    };
+
+    struct CosmicBakeKey
+    {
+        float faceBasis[18][4];
+        float cosmicConfig[4];
+        float cosmicPrimary[3];
+        float cosmicSecondary[4];
+        float celestialRotationRadians = 0.0f;
+    };
+
+    bool CreateShadersAndLayouts();
+    bool CreateTexturesAndSampler(nvrhi::ITexture *pCloudLayer, nvrhi::ISampler *pCloudLayerSampler);
+    bool CreatePipelinesAndPerFrameResources();
+    bool RebuildSkySets();
+    bool IsAtmoDirty(const Params &params, AtmoCacheKey &outKey) const;
+    bool IsCosmicDirty(const CosmicParams &params, CosmicBakeKey &outKey) const;
 
     nvrhi::IDevice *device = nullptr;
     PrintFunction print;
@@ -335,37 +358,69 @@ private:
     // Not owned: the host's frame model, which outlives this object.
     rhi::RhiFrameContext *frameContext = nullptr;
 
-    // The one engine blob.
+    // The procedural sky, cached atmosphere LUT, and one-shot cosmic backdrop compute blobs.
     nvrhi::ShaderHandle skyShader;
+    nvrhi::ShaderHandle atmoShader;
+    nvrhi::ShaderHandle cosmicShader;
 
     nvrhi::BindingLayoutHandle skyLayout;
+    nvrhi::BindingLayoutHandle atmoLayout;
+    nvrhi::BindingLayoutHandle cosmicLayout;
     nvrhi::ComputePipelineHandle skyPipeline;
+    nvrhi::ComputePipelineHandle atmoPipeline;
+    nvrhi::ComputePipelineHandle cosmicPipeline;
 
-    // The two cube images (see the class comment) plus the cached smooth atmosphere cube.
+    // The visible, env, cached atmosphere LUT, and cached cosmic backdrop cube images. Owned for the whole run.
     nvrhi::TextureHandle cubemapTexture;
     nvrhi::TextureHandle environmentTexture;
-    nvrhi::TextureHandle atmoTexture;
+    nvrhi::TextureHandle atmoSkyTexture;
+    nvrhi::TextureHandle atmoTransTexture;
+    nvrhi::TextureHandle cosmicCubemapTexture;
 
-    // The LINEAR/REPEAT sampler of set-8 bindings 2/3 and CLAMP sampler for atmosphere cache.
+    // The LINEAR/REPEAT sampler of set-8 bindings 2/3. Owned for the whole run.
     nvrhi::SamplerHandle skySampler;
-    nvrhi::SamplerHandle atmoSampler;
 
+    // The cloud layer the composite samples (binding 3) and its sampler (binding 4): the host's
+    // clouds pass owns both, this module only binds them. When the host has no layer (the pass
+    // failed or was never created) the module binds its own 1x1 placeholder instead and Render
+    // turns the composite off, so the placeholder is never sampled.
     nvrhi::ITexture *cloudLayerTexture = nullptr;
     nvrhi::ISampler *cloudLayerSampler = nullptr;
     nvrhi::TextureHandle placeholderCloudLayer;
-    nvrhi::TextureHandle placeholderUavLayer;
     bool cloudLayerReal = false;
 
+    nvrhi::ITexture *cloudShapeNoiseTexture = nullptr;
+    nvrhi::ITexture *cloudDetailNoiseTexture = nullptr;
+    nvrhi::ISampler *cloudNoiseSampler = nullptr;
+    nvrhi::TextureHandle placeholderNoise3D;
+    bool cloudNoiseReal = false;
+
+    // The per-slot `Params_BT` and `CosmicSkyParams_BT` constant buffers and binding sets.
     nvrhi::BufferHandle paramsBuffers[MAX_FRAMES_IN_FLIGHT];
-    nvrhi::BufferHandle atmoParamsBuffers[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BufferHandle cosmicParamsBuffers[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle skySets[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle atmoSets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BindingSetHandle cosmicSets[MAX_FRAMES_IN_FLIGHT];
 
+    // The params of the last recorded dispatch, compared with memcmp exactly like the legacy's
+    // mapped buffer (RenderCubemap.cpp:899-913). Zero-initialized, like the legacy buffer.
     Params lastParams = {};
-    Params lastAtmoParams = {};
+    Params lastStructuralParams = {};
+    CosmicParams pendingCosmicParams = {};
+    CosmicParams lastCosmicParams = {};
+    CosmicParams lastStructuralCosmicParams = {};
+    AtmoCacheKey lastAtmoKey = {};
+    CosmicBakeKey lastCosmicKey = {};
+    bool atmoCacheValid = false;
+    bool cosmicCacheValid = false;
+    bool skyCubeValid = false;
+    uint64_t atmoDispatchCount = 0;
+    uint64_t cosmicDispatchCount = 0;
+    uint64_t skyDispatchCount = 0;
+    uint32_t nextCirrusFacePhase = 0;
+    uint32_t lastSkyFaceOffset = 0;
+    uint32_t lastSkyFaceCount = 0;
 
-    bool atmoValid = false;
-    bool skyValid = false;
     bool created = false;
 };
 
@@ -387,5 +442,16 @@ static_assert(offsetof(RhiProceduralSkyPass::Params, atmosphereParams) == 432, "
 static_assert(offsetof(RhiProceduralSkyPass::Params, starParams) == 448, "measured member offset");
 static_assert(offsetof(RhiProceduralSkyPass::Params, cloudLayer) == 464, "measured member offset");
 static_assert(offsetof(RhiProceduralSkyPass::Params, cloudAnchor) == 480, "measured member offset");
+
+static_assert(sizeof(RhiProceduralSkyPass::CosmicParams) == 752,
+              "CosmicSkyParams_BT is 47 float4");
+static_assert(offsetof(RhiProceduralSkyPass::CosmicParams, faceBasis) == 0, "measured member offset");
+static_assert(offsetof(RhiProceduralSkyPass::CosmicParams, cosmicConfig) == 288, "measured member offset");
+static_assert(offsetof(RhiProceduralSkyPass::CosmicParams, cosmicPrimary) == 304, "measured member offset");
+static_assert(offsetof(RhiProceduralSkyPass::CosmicParams, cosmicSecondary) == 320, "measured member offset");
+static_assert(offsetof(RhiProceduralSkyPass::CosmicParams, cirrusParams) == 336, "measured member offset");
+static_assert(offsetof(RhiProceduralSkyPass::CosmicParams, cirrusMotion) == 352, "measured member offset");
+static_assert(offsetof(RhiProceduralSkyPass::CosmicParams, planetDirRadius) == 368, "measured member offset");
+static_assert(offsetof(RhiProceduralSkyPass::CosmicParams, planetMeta) == 688, "measured member offset");
 
 }
