@@ -112,7 +112,8 @@ bool RhiIdTech8GiPass::CreateSpecularPipelines()
         desc.bindingLayouts.push_back(primaryPass->GetVertexDataLayout());     // 3
         desc.bindingLayouts.push_back(textureTable->GetLayout());              // 4
         desc.bindingLayouts.push_back(indirectPass->GetBlueNoiseLayout());     // 5
-        desc.bindingLayouts.push_back(directPass->GetLightLayout());           // 6
+        desc.bindingLayouts.push_back(
+            directPass->GetLightLayout(rhi::LightSetConsumer::IndirectSpecular)); // 6
         desc.bindingLayouts.push_back(indirectPass->GetCubemapLayout());       // 7
         desc.bindingLayouts.push_back(indirectPass->GetRenderCubemapLayout()); // 8
         desc.bindingLayouts.push_back(primaryPass->GetHoleLayout());           // 9
@@ -350,7 +351,8 @@ void RhiIdTech8GiPass::DispatchHiZAndSpecular(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    nvrhi::BindingSetHandle lightSet = directPass->GetLightSet(frameIndex);
+    nvrhi::BindingSetHandle lightSet =
+        directPass->GetLightSet(frameIndex, rhi::LightSetConsumer::IndirectSpecular);
     nvrhi::BindingSetHandle blueNoiseSet = indirectPass->GetBlueNoiseSet();
     nvrhi::BindingSetHandle cubemapTable = indirectPass->GetCubemapTable();
     nvrhi::BindingSetHandle renderCubemapSet = indirectPass->GetRenderCubemapSet();

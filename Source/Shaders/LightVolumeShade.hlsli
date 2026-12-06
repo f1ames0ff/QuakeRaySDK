@@ -190,6 +190,7 @@ struct ShVolumeProbeAccum
     float distSqSum;
 };
 
+#if defined(QR_RADIANCE_CACHE_WRITEABLE) && defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE)
 void q2VolumeShadeAndAccumulateHit(
     const ShPayload payload,
     const ShLightVolumeInvocation inv,
@@ -273,7 +274,9 @@ void q2VolumeShadeAndAccumulateHit(
 
     q2LightVolumeAccumulate(direction, radiance, sh);
 }
+#endif
 
+#if defined(QR_LIGHT_VOLUME_PROBES_WRITEABLE)
 void q2FinalizeAndStoreVolumeProbe(
     const ShLightVolumeInvocation inv,
     const uint rayCount,
@@ -299,5 +302,6 @@ void q2FinalizeAndStoreVolumeProbe(
     q2StoreLightVolumeProbeEma(
         inv.probeIndex, inv.stageIndex, sh, validity, meanDist, meanDistSq, inv.cellTag, blendAlpha);
 }
+#endif
 
 #endif

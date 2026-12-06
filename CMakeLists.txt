@@ -400,6 +400,13 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_transparency_froxel_tests COMMAND qray_transparency_froxel_tests)
     set_tests_properties(qray_transparency_froxel_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_light_set_access_tests Tests/LightSetAccessTests.cpp)
+    target_compile_features(qray_light_set_access_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_light_set_access_tests PRIVATE Include Source)
+    add_test(NAME qray_light_set_access_tests
+        COMMAND qray_light_set_access_tests "${CMAKE_CURRENT_SOURCE_DIR}/Source/Shaders/Reflection/HLSL")
+    set_tests_properties(qray_light_set_access_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_spatial_twin_gpu Tests/SpatialTwinGpu.cpp)
     target_compile_features(qray_spatial_twin_gpu PRIVATE cxx_std_20)
     target_include_directories(qray_spatial_twin_gpu PRIVATE Include Source)

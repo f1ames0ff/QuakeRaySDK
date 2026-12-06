@@ -368,7 +368,8 @@ bool RhiRtIndirectPass::ValidateCreatePassDependencies()
         return false;
     }
 
-    if (directPass == nullptr || !directPass->IsCreated() || directPass->GetLightLayout() == nullptr)
+    if (directPass == nullptr || !directPass->IsCreated() ||
+        directPass->GetLightLayout(rhi::LightSetConsumer::IndirectTrace) == nullptr)
     {
         LogMessage(print, "Warning: RHI: the indirect RT pass needs the created direct RT pass for its shared light layout (set 6)");
         return false;
@@ -544,7 +545,7 @@ bool RhiRtIndirectPass::Create(nvrhi::IDevice *pDevice,
         desc.addBindingLayout(primaryPass->GetVertexDataLayout());     // 3
         desc.addBindingLayout(textureTable->GetLayout());              // 4
         desc.addBindingLayout(blueNoiseLayout);                        // 5
-        desc.addBindingLayout(directPass->GetLightLayout());           // 6
+        desc.addBindingLayout(directPass->GetLightLayout(rhi::LightSetConsumer::IndirectTrace)); // 6
         desc.addBindingLayout(cubemapLayout);                          // 7
         desc.addBindingLayout(renderCubemapLayout);                    // 8
         desc.addBindingLayout(giReservoirLayout);                      // 9
@@ -1070,7 +1071,8 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
     // binds it as it is (a43_recon.md §6.2). A null set means the direct pass did not render this
     // slot (it was not created, failed, or its light buffers are missing), and then this pass has no
     // light data either. The handle keeps the set alive for the duration of the recording.
-    const nvrhi::BindingSetHandle lightSet = directPass->GetLightSet(frameIndex);
+    const nvrhi::BindingSetHandle lightSet =
+        directPass->GetLightSet(frameIndex, rhi::LightSetConsumer::IndirectTrace);
 
     if (lightSet == nullptr)
     {

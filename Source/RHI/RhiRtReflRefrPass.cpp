@@ -389,13 +389,14 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
     // and the per-frame set (EnsureLightSet / GetLightSet) instead of wrapping the light buffers a
     // second time - the same shared-layout contract the indirect pass uses. The direct pass
     // therefore has to be created first and has to outlive this object.
-    if (pDirectPass == nullptr || !pDirectPass->IsCreated() || pDirectPass->GetLightLayout() == nullptr)
+    if (pDirectPass == nullptr || !pDirectPass->IsCreated() ||
+        pDirectPass->GetLightLayout(rhi::LightSetConsumer::ReflRefr) == nullptr)
     {
         LogMessage(print, "Warning: RHI: the reflect/refract RT pass needs the created direct RT pass for its set-6 light layout");
         return false;
     }
 
-    lightLayout = pDirectPass->GetLightLayout();
+    lightLayout = pDirectPass->GetLightLayout(rhi::LightSetConsumer::ReflRefr);
 
     // The pipeline declares twelve binding layouts, so the pinned NVRHI's cap has to be the raised
     // one: the module is written against `c_MaxBindingLayouts == 16` (the patch build_win.ps1

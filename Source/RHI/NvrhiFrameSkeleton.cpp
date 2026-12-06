@@ -2064,7 +2064,8 @@ void NvrhiFrameSkeleton::ConfigureGpuParticleOverlay(uint32_t frameIndex,
     bindings.pSkyPass = proceduralSkyPass;
     bindings.pUniform = worldUniformBuffer.Get();
     bindings.pTopLevel = accelStructs->GetTopLevel(frameIndex);
-    bindings.pLightSet = rtDirectPass->GetLightSet(frameIndex).Get();
+    bindings.pLightSet =
+        rtDirectPass->GetLightSet(frameIndex, rhi::LightSetConsumer::GpuParticles).Get();
     bindings.pRayStatsSet = rtPrimaryPass->GetRayStatsSet(frameIndex).Get();
     RhiGpuParticlePass *pPass = gpuParticlePass;
 
@@ -2100,7 +2101,9 @@ void NvrhiFrameSkeleton::InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverla
         sky.particleDraws, sky.particleDrawCount,
         sky.particlePointDraws, sky.particlePointDrawCount,
         accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
-        rtDirectPass != nullptr ? rtDirectPass->GetLightSet(frameIndex).Get() : nullptr,
+        rtDirectPass != nullptr
+            ? rtDirectPass->GetLightSet(frameIndex, rhi::LightSetConsumer::RasterOverlay).Get()
+            : nullptr,
         rtPrimaryPass != nullptr ? rtPrimaryPass->GetRayStatsSet(frameIndex).Get() : nullptr);
 
     if (gpuTimersReady)
@@ -2648,7 +2651,9 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
                 // Set 6 (including GPU Light Grid, Irradiance Volumes, and Transparency Froxels)
                 // was already prepared by RecordIdTech8LightingPrepass above.
                 const nvrhi::BindingSetHandle lightSet =
-                    rtDirectPass != nullptr ? rtDirectPass->GetLightSet(frameIndex) : nullptr;
+                    rtDirectPass != nullptr
+                        ? rtDirectPass->GetLightSet(frameIndex, rhi::LightSetConsumer::ReflRefr)
+                        : nullptr;
 
                 // The unlit traced particle stand-ins reproduce the world fragment's exposure
                 // factor, which reads the engine's tonemapping array - the wraps the overlay/UI
@@ -4111,7 +4116,9 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
         smokeActive, temporalOn, historyValid);
 
     nvrhi::BindingSetHandle volumeLightSet =
-        rtDirectPass != nullptr ? rtDirectPass->GetLightSet(frameIndex) : nullptr;
+        rtDirectPass != nullptr
+            ? rtDirectPass->GetLightSet(frameIndex, rhi::LightSetConsumer::LightShaftVolume)
+            : nullptr;
     const RhiLightShaftVolumePass::DepthBoundsInput depthBounds{
         sky.framebuffers, sky.width, sky.height,
     };
@@ -4239,7 +4246,8 @@ void NvrhiFrameSkeleton::RecordDryTransparencyFroxels(nvrhi::ICommandList *pComm
 
     EnsureDirectLightSetForVolume(rtDirectPass, pCommandList, frameIndex, pUniform,
                                   worldUniformBuffer.Get(), true);
-    nvrhi::BindingSetHandle volumeLightSet = rtDirectPass->GetLightSet(frameIndex);
+    nvrhi::BindingSetHandle volumeLightSet =
+        rtDirectPass->GetLightSet(frameIndex, rhi::LightSetConsumer::LightShaftVolume);
     if (volumeLightSet == nullptr)
     {
         return;
@@ -4388,7 +4396,8 @@ void NvrhiFrameSkeleton::PrepareVolumetricSmokeForFrame(nvrhi::ICommandList *com
     }
 
     rtDirectPass->EnsureLightSet(commandList, frameIndex, pUniform->frameId, pUniform->q2LightStatsMode);
-    nvrhi::BindingSetHandle lightSet = rtDirectPass->GetLightSet(frameIndex);
+    nvrhi::BindingSetHandle lightSet =
+        rtDirectPass->GetLightSet(frameIndex, rhi::LightSetConsumer::VolumetricSmoke);
 
     RhiVolumetricSmokePass::PrepareInput input;
     input.uniformBuffer = worldUniformBuffer.Get();

@@ -19,6 +19,7 @@
 
 #define DESC_SET_GLOBAL_UNIFORM 2
 #define DESC_SET_LIGHT_SOURCES 6
+#define QR_WRC_INDIRECT_ARGS_WRITEABLE 1
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "RadianceCache.hlsli"
 

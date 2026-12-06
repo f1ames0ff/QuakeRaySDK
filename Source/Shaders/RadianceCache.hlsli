@@ -67,18 +67,34 @@ float2 q2UnpackWrcWarmupBary(const uint packed)
 
 #if defined(DESC_SET_LIGHT_SOURCES)
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE, DESC_SET_LIGHT_SOURCES)]]
+#if defined(QR_RADIANCE_CACHE_WRITEABLE)
 globallycoherent RWStructuredBuffer<RadianceCacheEntry> radianceCache;
+#else
+StructuredBuffer<RadianceCacheEntry> radianceCache;
+#endif
 
 // One frame tag per hash slot. A slot is "active" in the frame when its first cache insert of the
 // frame exchanges the tag; this compacts unique dirty cells for DispatchIndirect shading.
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE, DESC_SET_LIGHT_SOURCES)]]
+#if defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE)
 globallycoherent RWStructuredBuffer<uint> radianceCacheActiveTags;
+#else
+StructuredBuffer<uint> radianceCacheActiveTags;
+#endif
 
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_WRC_ACTIVE_CELLS, DESC_SET_LIGHT_SOURCES)]]
+#if defined(QR_WRC_ACTIVE_CELLS_WRITEABLE)
 RWStructuredBuffer<ShWrcActiveCell> q2WrcActiveCells;
+#else
+StructuredBuffer<ShWrcActiveCell> q2WrcActiveCells;
+#endif
 
 [[vk::binding(BINDING_LIGHT_SOURCES_Q2_WRC_INDIRECT_ARGS, DESC_SET_LIGHT_SOURCES)]]
+#if defined(QR_WRC_INDIRECT_ARGS_WRITEABLE)
 RWStructuredBuffer<uint> q2WrcIndirectArgs;
+#else
+StructuredBuffer<uint> q2WrcIndirectArgs;
+#endif
 #endif
 
 void q2WrcRayStatsHit()
@@ -241,6 +257,7 @@ bool q2RadianceCacheGet(const float3 position, const float3 normal, const uint c
 #define Q2_WRC_LOOKUP_HIT 1u
 #define Q2_WRC_LOOKUP_CLAIMED_NEW 2u
 
+#if defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE)
 uint q2RadianceCacheGetOrClaimSlot(
     const float3 position, const float3 normal, const uint cluster,
     const bool allowRead, const uint minValidFrame,
@@ -366,7 +383,9 @@ bool q2RadianceCacheTryClaimSlot(const uint slot)
     InterlockedExchange(radianceCacheActiveTags[slot], frameTag, previousTag);
     return previousTag != frameTag;
 }
+#endif
 
+#if defined(QR_RADIANCE_CACHE_WRITEABLE)
 void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const uint key2, const float3 radiance)
 {
     if (!(globalUniform.radianceCacheParams.x > 0.0) || !all(isfinite(radiance)) ||
@@ -459,6 +478,7 @@ void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const u
     }
 }
 
+#if defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE)
 void q2RadianceCachePut(const float3 position, const float3 normal, const uint cluster, const float3 radiance)
 {
     if (!(globalUniform.radianceCacheParams.x > 0.0) || !all(isfinite(radiance)))
@@ -572,5 +592,7 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const uint c
 
     q2RadianceCacheCommitClaimed(chosenSlot, key, key2, radiance);
 }
+#endif
+#endif
 
 #endif
