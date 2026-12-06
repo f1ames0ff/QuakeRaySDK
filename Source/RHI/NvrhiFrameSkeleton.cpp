@@ -482,8 +482,7 @@ void EnsureDirectLightSetForVolume(RhiRtDirectPass *rtDirectPass,
 {
     if (needed && rtDirectPass != nullptr && pUniform != nullptr)
     {
-        rtDirectPass->EnsureLightSet(pCommandList, frameIndex, pUniform->frameId,
-                                     pUniform->q2LightStatsMode, pUniformBuffer);
+        rtDirectPass->EnsureLightSet(pCommandList, frameIndex, pUniform->frameId, pUniformBuffer);
     }
 }
 
@@ -1559,7 +1558,7 @@ bool NvrhiFrameSkeleton::PrepareIdTech8LightSet(nvrhi::ICommandList *pCommandLis
 
     rtDirectPass->SetSubpassTimerSink(MakeSubpassTimerSink(frameIndex, false));
     const bool lightReady = rtDirectPass->EnsureLightSet(
-        pCommandList, frameIndex, pUniform->frameId, pUniform->q2LightStatsMode, worldUniformBuffer.Get());
+        pCommandList, frameIndex, pUniform->frameId, worldUniformBuffer.Get());
 
     if (lightReady && rtIndirectPass != nullptr)
     {
@@ -1623,7 +1622,7 @@ NvrhiFrameSkeleton::AsyncPrepassState NvrhiFrameSkeleton::StartAsyncIdTech8Phase
         rtDirectPass != nullptr && pCommandList != nullptr;
     if (!useAsyncCompute ||
         !rtDirectPass->PrepareLightBuffersForFrame(
-            pCommandList, frameIndex, pUniform->frameId, pUniform->q2LightStatsMode, worldUniformBuffer.Get()))
+            pCommandList, frameIndex, pUniform->frameId, worldUniformBuffer.Get()))
     {
         return state;
     }
@@ -1877,7 +1876,7 @@ void NvrhiFrameSkeleton::RecordDirectAndIndirectPasses(nvrhi::ICommandList *pCom
         BeginGpuPass(pCommandList, frameIndex, GPU_PASS_DIRECT);
         rtDirectPass->Render(
             pCommandList, frameIndex,
-            pUniform->frameId, pUniform->q2LightStatsMode,
+            pUniform->frameId,
             accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
             worldUniformBuffer.Get(),
             passVertexData,
@@ -4531,7 +4530,7 @@ void NvrhiFrameSkeleton::PrepareVolumetricSmokeForFrame(nvrhi::ICommandList *com
         return;
     }
 
-    rtDirectPass->EnsureLightSet(commandList, frameIndex, pUniform->frameId, pUniform->q2LightStatsMode);
+    rtDirectPass->EnsureLightSet(commandList, frameIndex, pUniform->frameId);
     nvrhi::BindingSetHandle lightSet =
         rtDirectPass->GetLightSet(frameIndex, rhi::LightSetConsumer::VolumetricSmoke);
 

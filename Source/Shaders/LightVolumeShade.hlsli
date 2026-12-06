@@ -73,13 +73,6 @@ float3 volumeHitLocalLights(const Surface hit, const uint seed, const uint salt)
         }
     }
 
-    if (!gridCellPopulated)
-    {
-        q2SampleClusterLights(hit.cluster, hit.position, hit.normal, hit.toViewerDir,
-                              1.0, 1.0, 0.0, false, rng,
-                              lightIndex, lightSlot, lightPdf);
-    }
-
     if (lightIndex == LIGHT_INDEX_NONE || lightPdf <= 0.0)
     {
         return (float3)0.0;

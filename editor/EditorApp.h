@@ -209,7 +209,6 @@ private:
     // Uploads one light under the ID the light lists know it by: a spot when its cone is on,
     // a sphere otherwise, which is the branch RT_LIGHT_Emit takes.
     void UploadLight(const EditorLight &light, uint64_t uniqueID, QrResult &lastResult);
-    void UploadClusterLightSources();
     const EditorEmitterLightOverride *FindEmitterOverride(const std::string &name,
                                                           uint64_t uniqueID) const;
     EditorEmitterLightOverride EffectiveEmitterOverride(int32_t lightIndex) const;
@@ -222,8 +221,6 @@ private:
     void RestoreSceneLightsAfterSessionReload();
     void ClearDirtyFlagIfClean();
     void RefreshGeneratedLightsIfSettingsChanged();
-    // Reports whether one light is listed by the cluster it resolved into.
-    void LogLightCluster(const EditorLight &light, uint64_t uniqueID, const char *label);
     void DrawPanel(float deltaSeconds);
     void DrawGlobalSettings();
     void DrawMaterials();
@@ -897,8 +894,6 @@ private:
     double m_frameTimeSeconds = 0.0;
     uint32_t m_clientWidth = 0;
     uint32_t m_clientHeight = 0;
-    uint32_t m_framesSinceSceneLoad = 0;
-    bool m_lightStatsLogged = false;
     bool m_previewHeatHaze = false;
     bool m_testShockwaveActive = false;
     float m_testShockwaveElapsed = 0.0f;

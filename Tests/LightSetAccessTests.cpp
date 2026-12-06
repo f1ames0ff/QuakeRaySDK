@@ -58,8 +58,8 @@ void TestProfileMasksAndCounts()
 {
     Check(LightSetUavCount(LightSetAccess::ReadOnly) == 0u, "ReadOnly exposes 0 UAVs");
     Check(LightSetWriteMask(LightSetAccess::ReadOnly) == 0u, "ReadOnly mask is 0");
-    Check(LightSetUavCount(LightSetAccess::DirectRestir) == 2u, "DirectRestir exposes 2 UAVs");
-    Check(LightSetUavCount(LightSetAccess::IndirectWrc) == 3u, "IndirectWrc exposes 3 UAVs");
+    Check(LightSetUavCount(LightSetAccess::DirectRestir) == 1u, "DirectRestir exposes 1 UAV");
+    Check(LightSetUavCount(LightSetAccess::IndirectWrc) == 2u, "IndirectWrc exposes 2 UAVs");
     Check(LightSetUavCount(LightSetAccess::FinalGatherClaim) == 1u, "FinalGatherClaim exposes 1 UAV");
     Check(LightSetUavCount(LightSetAccess::WrcWarmup) == 1u, "WrcWarmup exposes 1 UAV");
     Check(LightSetUavCount(LightSetAccess::FroxelFill) == 1u, "FroxelFill exposes 1 UAV");
@@ -79,9 +79,7 @@ void TestProfileMasksAndCounts()
               "only LightVolumeWriter omits Pixel for async compute");
     }
 
-    // LightVolumeWriter never writes lightStats (6), ReSTIR reservoirs (17), or froxels (20).
-    Check(!LightSetBindingIsUav(LightSetAccess::LightVolumeWriter, BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS),
-          "LightVolumeWriter binds lightStats as SRV");
+    // LightVolumeWriter never writes ReSTIR reservoirs (17) or froxels (20).
     Check(!LightSetBindingIsUav(LightSetAccess::LightVolumeWriter, BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS),
           "LightVolumeWriter binds restirReservoirs as SRV");
     Check(!LightSetBindingIsUav(LightSetAccess::LightVolumeWriter, BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS),
@@ -205,19 +203,6 @@ void VerifyShaderReflection(const std::string &reflectionDir, const ShaderProfil
                 Check(IsSampledImageKind(it->second.kind),
                       "reader octa atlas must be sampled image (Texture2D)", tag);
             }
-            continue;
-        }
-
-        // Binding 6 (q2LightStats) is declared via Q2LightLists.hlsli in CmLightVolumeShade and
-        // CmWrcWarmupShade (which only read it via q2SampleClusterLights); read-only consumers and
-        // FinalGather/FroxelFill must not reference it at all.
-        if (binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS && !allowedUav)
-        {
-            const bool allowLegacyReadOnlyStats =
-                spec.profile == LightSetAccess::LightVolumeWriter ||
-                spec.profile == LightSetAccess::WrcWarmup;
-            Check(allowLegacyReadOnlyStats,
-                  "non-Q2LightLists consumer must not reference q2LightStats", tag);
             continue;
         }
 

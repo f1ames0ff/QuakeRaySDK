@@ -827,7 +827,7 @@ public:
                     requested = true;
                 }
             }
-            if (!UploadFrameLights(false) || !SubmitDrawFrame(f, 0.0f))
+            if (!UploadFrameLights() || !SubmitDrawFrame(f, 0.0f))
             {
                 return false;
             }
@@ -1138,25 +1138,14 @@ private:
             return false;
         }
 
-        const QrFloat3D cMins[2] = {
-            { { -2.5f, -0.6f, -0.1f } },
-            { { -2.5f, -0.6f, -0.1f } },
-        };
-        const QrFloat3D cMaxs[2] = {
-            { { 2.5f, 7.6f, 3.3f } },
-            { { 2.5f, 7.6f, 3.3f } },
-        };
-        const uint8_t cFlags[2] = { 0u, 0u };
-        QrWorldLightsUploadInfo world = {};
-        world.numClusters = 2;
-        world.pClusterMins = cMins;
-        world.pClusterMaxs = cMaxs;
-        world.pClusterFlags = cFlags;
-        world.clusterGeneration = 1;
-        return CheckQr(qrUploadWorldLights(m_instance, &world), "upload world lights");
+        const uint8_t skyVisBits = 0xFFu;
+        QrClusterSkyVisibilityUploadInfo skyVis = {};
+        skyVis.numClusters = 2;
+        skyVis.pClusterSkyVisibility = &skyVisBits;
+        return CheckQr(qrUploadClusterSkyVisibility(m_instance, &skyVis), "upload cluster sky visibility");
     }
 
-    bool UploadFrameLights(bool submitClusterSources)
+    bool UploadFrameLights()
     {
         const float mainP0[3] = { -2.35f, 3.85f, 1.72f };
         const float mainP1[3] = { -2.35f, 4.30f, 1.72f };
@@ -1184,33 +1173,7 @@ private:
         batch.pGroups = groups.data();
         batch.memberCount = 2u;
         batch.pMembers = members.data();
-        if (!CheckQr(qrUploadDtalGroups(m_instance, &batch), "upload dtal groups"))
-        {
-            return false;
-        }
-
-        if (!submitClusterSources)
-        {
-            return true;
-        }
-
-        std::array<QrClusterLightSource, 2> sources = {};
-        for (size_t i = 0; i < 2; i++)
-        {
-            sources[i].uniqueID = groups[i].uniqueID;
-            sources[i].origin = groups[i].center;
-            sources[i].cluster = 1u;
-            sources[i].reach = groups[i].reach;
-            sources[i].radius = groups[i].boundsRadius;
-            sources[i].power = groups[i].estimatedPower;
-        }
-        QrClusterLightSourcesUploadInfo clInfo = {};
-        clInfo.numLights = 2u;
-        clInfo.pLights = sources.data();
-        clInfo.topUpReach = 12.0f;
-        clInfo.allowIncremental = 1;
-        clInfo.allowOverflow = 1;
-        return CheckQr(qrUploadClusterLightSources(m_instance, &clInfo), "upload cluster light sources");
+        return CheckQr(qrUploadDtalGroups(m_instance, &batch), "upload dtal groups");
     }
 
     bool SubmitDrawFrame(uint32_t frameIdx, float camX)
@@ -1271,7 +1234,6 @@ private:
         illum.indirectDiffuseSensitivityToChange = 0.5f;
         illum.specularSensitivityToChange = 0.5f;
         illum.q2DepthGradMode = 1u;
-        illum.q2LightStatsMode = 1u;
         illum.reflRefrEarlyOut = QR_TRUE;
 
         QrDrawFrameInfo draw = {};
@@ -1306,7 +1268,7 @@ private:
             return false;
         }
         const float camX = (frameIdx < 8u) ? (-0.35f + 0.05f * float(frameIdx)) : 0.0f;
-        if (!UploadFrameLights(true))
+        if (!UploadFrameLights())
         {
             return false;
         }

@@ -292,30 +292,6 @@ float3 smokeDirectLightAt(const float3 worldPos, const uint cluster, const float
         }
     }
 
-    if (bestLight == uint(LIGHT_INDEX_NONE) && cluster < uint(Q2_MAX_CLUSTERS))
-    {
-        const uint count = min(q2GetClusterLightCount(cluster), uint(SMOKE_CLUSTER_SCAN));
-
-        for (uint i = 0u; i < count; i++)
-        {
-            const uint li = q2GetClusterLight(cluster, i);
-
-            if (li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
-                li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
-            {
-                continue;
-            }
-
-            const float w = smokeLightWeight(lightSources[li], worldPos);
-
-            if (w > bestWeight)
-            {
-                bestWeight = w;
-                bestLight  = li;
-            }
-        }
-    }
-
     if (bestLight != uint(LIGHT_INDEX_NONE))
     {
         const float2 memberRnd = float2(smokeHash(float3(seed, 11.3, 13.7)), smokeHash(float3(seed, 17.9, 23.1)));

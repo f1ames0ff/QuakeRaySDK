@@ -648,7 +648,7 @@ void NudgeProxyPositionOutOfSolid(const EditorScene &scene, const float dir[3], 
     for (int step = 0; step < 4; step++)
     {
         const uint32_t cluster = ResolveEditorLightCluster(scene, pos);
-        if (cluster != 0 && cluster != QR_CLUSTER_LIGHT_NO_CLUSTER)
+        if (cluster != 0 && cluster != QR_CLUSTER_NONE)
         {
             break;
         }
@@ -948,7 +948,7 @@ void MergeTwoBrushDtalClusters(const EditorMaterialEmission &emission, BrushDtal
 
     dst.light.info.area = areaSum;
     dst.light.power += src.light.power;
-    if (dst.light.cluster == 0u || dst.light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+    if (dst.light.cluster == 0u || dst.light.cluster == QR_CLUSTER_NONE)
     {
         dst.light.cluster = src.light.cluster;
     }
@@ -1962,7 +1962,7 @@ EditorLight ResolveEditorSingleGeneratedLight(const EditorGeneratedLightBase &ba
         light.position[2] + offZ,
     };
     light.cluster = ResolveEditorLightCluster(scene, effectivePos);
-    if (light.cluster == 0 || light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+    if (light.cluster == 0 || light.cluster == QR_CLUSTER_NONE)
     {
         light.cluster = ResolveEditorLightCluster(scene, light.position);
     }

@@ -315,20 +315,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         const int gridCell = q2GetLightGridCell(center);
         const uint gridCount = q2GetLightGridCount(gridCell);
         const bool useGrid = gridCount > 0u;
-        const bool hasCluster = puff.cluster < uint(Q2_MAX_CLUSTERS);
         const uint count = useGrid
             ? min(gridCount, VOL_SMOKE_CLUSTER_SCAN)
-            : (hasCluster
-                ? min(q2GetClusterLightCount(puff.cluster), VOL_SMOKE_CLUSTER_SCAN)
-                : min(globalUniform.lightCount, VOL_SMOKE_CLUSTER_SCAN));
+            : min(globalUniform.lightCount, VOL_SMOKE_CLUSTER_SCAN);
 
         for (uint i = 0u; i < count; i++)
         {
             const uint li = useGrid
                 ? q2GetLightGridLight(gridCell, i)
-                : (hasCluster
-                    ? q2GetClusterLight(puff.cluster, i)
-                    : (uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + i));
+                : (uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + i);
 
             if (li == uint(LIGHT_INDEX_NONE) ||
                 li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||

@@ -617,11 +617,6 @@ ShRestirReservoir q2RestirSampleCanonical(const uint seed, const uint cluster, c
 
         if (lightIndex == uint(LIGHT_INDEX_NONE) || !(lightPdf > 0.0))
         {
-            q2ProposeClusterLightRestir(cluster, propRng, lightIndex, lightPdf);
-        }
-
-        if (lightIndex == uint(LIGHT_INDEX_NONE) || !(lightPdf > 0.0))
-        {
             lightIndex = (uint)LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET +
                 min((uint)(rnd16(seed, salt + 2u) * float(count)), count - 1u);
             lightPdf = 1.0 / float(count);

@@ -46,9 +46,9 @@ enum class LightSetAccess : uint32_t
     // Every writable binding as an SRV / sampled image: reflect/refract, indirect specular,
     // GI upscale, volumetric smoke, raster smoke/particles, GPU particles / fluid resolve.
     ReadOnly = 0,
-    // RtRaygenDirect (+ initial candidate pass): q2AccumulateLightStats (6) and ReSTIR reservoirs (17).
+    // RtRaygenDirect (+ initial candidate pass): ReSTIR reservoirs (17).
     DirectRestir,
-    // RtQ2Indirect: q2AccumulateLightStats (6) and q2RadianceCachePut (19 + 22).
+    // RtQ2Indirect: q2RadianceCachePut (19 + 22).
     IndirectWrc,
     // CmFinalGather: q2RadianceCacheGetOrClaimSlot exchanges radianceCacheActiveTags (22) only.
     FinalGatherClaim,
@@ -74,7 +74,6 @@ constexpr uint32_t LightSetBindingBit(uint32_t binding)
 // The eleven bindings any profile may expose as UAV, in binding order.
 constexpr uint32_t LIGHT_SET_WRITABLE_BINDINGS[] =
 {
-    BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS,
     BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS,
     BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES,
     BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE,
@@ -111,11 +110,9 @@ constexpr uint32_t LightSetWriteMask(LightSetAccess access)
         case LightSetAccess::ReadOnly:
             return 0u;
         case LightSetAccess::DirectRestir:
-            return LightSetBindingBit(BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS) |
-                   LightSetBindingBit(BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS);
+            return LightSetBindingBit(BINDING_LIGHT_SOURCES_Q2_RESTIR_RESERVOIRS);
         case LightSetAccess::IndirectWrc:
-            return LightSetBindingBit(BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS) |
-                   LightSetBindingBit(BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE) |
+            return LightSetBindingBit(BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE) |
                    LightSetBindingBit(BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE);
         case LightSetAccess::FinalGatherClaim:
             return LightSetBindingBit(BINDING_LIGHT_SOURCES_Q2_RADIANCE_CACHE_ACTIVE);
@@ -172,10 +169,10 @@ constexpr LightSetAccess VolumetricSmoke = LightSetAccess::ReadOnly;
 constexpr LightSetAccess GpuParticles = LightSetAccess::ReadOnly;
 } // namespace LightSetConsumer
 
-static_assert(LIGHT_SET_WRITABLE_BINDING_COUNT == 11u, "set 6 exposes eleven writable bindings");
+static_assert(LIGHT_SET_WRITABLE_BINDING_COUNT == 10u, "set 6 exposes ten writable bindings");
 static_assert(LightSetUavCount(LightSetAccess::ReadOnly) == 0u, "read-only light set must not expose UAVs");
-static_assert(LightSetUavCount(LightSetAccess::DirectRestir) == 2u, "direct ReSTIR writes stats + reservoirs only");
-static_assert(LightSetUavCount(LightSetAccess::IndirectWrc) == 3u, "indirect RT writes stats + WRC + active tags only");
+static_assert(LightSetUavCount(LightSetAccess::DirectRestir) == 1u, "direct ReSTIR writes reservoirs only");
+static_assert(LightSetUavCount(LightSetAccess::IndirectWrc) == 2u, "indirect RT writes WRC + active tags only");
 static_assert(LightSetUavCount(LightSetAccess::FinalGatherClaim) == 1u, "final gather writes WRC active tags only");
 static_assert(LightSetUavCount(LightSetAccess::WrcWarmup) == 1u, "WRC warmup writes radiance cache only");
 static_assert(LightSetUavCount(LightSetAccess::FroxelFill) == 1u, "light-shaft volume writes froxels only");

@@ -200,12 +200,6 @@
 === block set 5 binding 20
 
 [0] offset 0 array[4](array[3](float32)) stride 12
-=== block set 5 binding 4
-
-[0] offset 0 array[](uint32) stride 4
-=== block set 5 binding 5
-
-[0] offset 0 array[](uint32) stride 4
 === block set 5 binding 8
 
 [0] offset 0 array[](uint32) stride 4
@@ -286,14 +280,6 @@ StorageBuffer
 === descriptor set 5 binding 20
 struct nonwritable
 === descriptor set 5 binding 20: storage class
-StorageBuffer
-=== descriptor set 5 binding 4
-struct nonwritable
-=== descriptor set 5 binding 4: storage class
-StorageBuffer
-=== descriptor set 5 binding 5
-struct nonwritable
-=== descriptor set 5 binding 5: storage class
 StorageBuffer
 === descriptor set 5 binding 8
 struct nonwritable

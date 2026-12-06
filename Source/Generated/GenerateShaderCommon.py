@@ -245,14 +245,9 @@ CONST = {
     "BINDING_LIGHT_SOURCES_PREV"                : 1,
     "BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR"   : 2,
     "BINDING_LIGHT_SOURCES_INDEX_CUR_TO_PREV"   : 3,
-    "BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS" : 4,
-    "BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS"  : 5,
-    "BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS"        : 6,
     "BINDING_LIGHT_SOURCES_TAL_CDF"               : 7,
     "BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS"    : 8,
     "BINDING_LIGHT_SOURCES_DTAL_MEMBERS"          : 9,
-    "BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS" : 10,
-    "BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL"         : 11,
     "BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS"      : 12,
     "BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS"          : 13,
     "BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_HEADER"       : 14,
@@ -431,16 +426,11 @@ CONST = {
 
     "LIGHT_INDEX_NONE"                      : ((1 << 15) - 1),
 
-    "Q2_LIGHT_LIST_TAIL_CAPACITY"           : (1 << 20),
-
     "TAL_CDF_LUT_ENTRIES"                   : 256,
     "TAL_CDF_EMPTY_ENTRY"                   : "0xFFFFFFFFu",
     "TAL_CDF_GRID_MAX_SIZE"                 : 256,
 
     "Q2_MAX_CLUSTERS"                       : 8192,
-    "Q2_LIGHT_LIST_MAX_PER_CELL"            : 128,
-    "Q2_LIGHT_LIST_STATS_SIDES"             : 6,
-    "Q2_LIGHT_LIST_STATS_BUFFERS"           : 3,
     "Q2_LIGHT_GRID_CASCADES"                : 8,
     "Q2_LIGHT_GRID_DIM"                     : 16,
     "Q2_LIGHT_GRID_CELLS"                   : 32768,
@@ -453,7 +443,6 @@ CONST = {
     "Q2_LIGHT_GRID_TAIL_POOL_BASE"          : 32768 * 128,
     "Q2_LIGHT_GRID_TAIL_POOL_CAPACITY"      : 262144,
     "Q2_LIGHT_GRID_TAIL_POOL_SENTINEL"      : 0xFFFE,
-    "COMPUTE_Q2_LIGHT_LIST_GROUP_SIZE_X"    : 64,
 
     "PORTAL_INDEX_NONE"                     : 63,
     "PORTAL_MAX_COUNT"                      : 63,
@@ -638,7 +627,7 @@ GLOBAL_UNIFORM_MEMBERS = [
     (UINT32, 1, "q2DepthGradMode",                1),
     (FLOAT32, 1, "skyNee",                        1),
 
-    (UINT32, 1, "q2LightStatsMode",               1),
+    (UINT32, 1, "__padLightStats",                1),
     (UINT32, 1, "reflRefrEarlyOut",               1),
     (UINT32, 1, "neeLightSamples",                1),
     (FLOAT32, 1, "turbWarpStrength",              1),
@@ -769,13 +758,6 @@ DTAL_MEMBER_MEMBERS = [
     (UINT32,  1, "reserved",             3),
 ]
 
-Q2_LIGHT_TAIL_MEMBERS = [
-    (UINT32, 1, "lightIndex",    1),
-    (UINT32, 1, "aliasIndex",    1),
-    (FLOAT32, 1, "prob",         1),
-    (FLOAT32, 1, "marginalProb", 1),
-]
-
 LIGHT_GRID_SOURCE_MEMBERS = [
     (FLOAT32, 4, "originReach", 1),
     (FLOAT32, 1, "radius",      1),
@@ -885,7 +867,6 @@ STRUCTS = {
     "ShTonemapping":            (TONEMAPPING_MEMBERS,         ALIGN_NONE,   BREAK_NONE),
     "ShLightEncoded":           (LIGHT_ENCODED_MEMBERS,       ALIGN_STD430, BREAK_NONE),
     "ShDtalMember":             (DTAL_MEMBER_MEMBERS,         ALIGN_STD430, BREAK_NONE),
-    "ShQ2LightTail":            (Q2_LIGHT_TAIL_MEMBERS,       ALIGN_STD430, BREAK_NONE),
     "ShLightGridSource":        (LIGHT_GRID_SOURCE_MEMBERS,   ALIGN_STD430, BREAK_NONE),
     "ShLightGridObb":           (LIGHT_GRID_OBB_MEMBERS,      ALIGN_STD430, BREAK_NONE),
     "ShLightGridTail":          (LIGHT_GRID_TAIL_MEMBERS,     ALIGN_NONE,   BREAK_NONE),

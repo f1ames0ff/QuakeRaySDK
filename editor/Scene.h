@@ -180,7 +180,7 @@ struct EditorCameraBasis
 struct EditorSurfaceFace
 {
     float normal[3] = { 0.0f, 0.0f, 0.0f };
-    uint32_t cluster = QR_CLUSTER_LIGHT_NO_CLUSTER;
+    uint32_t cluster = QR_CLUSTER_NONE;
     uint32_t aliasInstanceId = 0;
     uint32_t firstIndex = 0;
     uint32_t indexCount = 0;
@@ -242,8 +242,8 @@ struct EditorLight
     float radius = 0.0f;
     // The world cluster the light stands in, resolved the way RT_ResolveLightLeaf resolves a
     // Quake entity light: the leaf at its origin, or the first non-solid leaf a short probe
-    // outward finds. QR_CLUSTER_LIGHT_NO_CLUSTER when the map has no leaf table.
-    uint32_t cluster = QR_CLUSTER_LIGHT_NO_CLUSTER;
+    // outward finds. QR_CLUSTER_NONE when the map has no leaf table.
+    uint32_t cluster = QR_CLUSTER_NONE;
     // A spot light is a spherical one plus a cone: the game's `spot` key with a direction and
     // the `angle_inner` / `angle_outer` half-angles, both in degrees and clamped to [0, 90]
     // with the inner one never wider than the outer.
@@ -343,10 +343,7 @@ struct EditorWorldClusters
     std::vector<uint8_t> flags;
     std::vector<int32_t> contents;
     std::vector<uint32_t> leafCluster;
-    std::vector<uint8_t> visData;
-    std::vector<int32_t> visOffsets;
     std::vector<uint8_t> skyVis;
-    uint32_t pvsRowBytes = 0;
     uint32_t numLeafs = 0;
 };
 

@@ -284,7 +284,6 @@ struct EditorRenderSettings
     float noTextures = 0.0f;            // rt_no_textures: 1 shades every surface with a flat albedo
     float antifirefly = 1.0f;           // rt_antifirefly, which the game passes outside the block
     int32_t q2DepthGrad = 1;            // rt_q2_depthgrad
-    int32_t q2LightStats = 0;           // rt_q2_lightstats
     bool reflRefrEarlyOut = true;       // rt_reflrefr_earlyout
     float renderScale = 100.0f;         // rt_renderscale (<= 0 means 100%)
     int32_t upscaleFsr31 = 0;           // rt_upscale_fsr31

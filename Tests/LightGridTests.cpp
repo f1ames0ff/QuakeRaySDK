@@ -455,37 +455,6 @@ void TestTailPoolPackingAndPerFrameDecorrelation()
     CHECK(distinctAdjacent >= 32u, "consecutive frames must decorrelate tail picks without rebuilding grid");
 }
 
-void TestLightBudgetRules()
-{
-    // lightStats gating truth table.
-    CHECK(qray::ResolveEffectiveLightStatsMode(0u, false, false, false, true) == 0u,
-          "requested mode 0 stays disabled");
-    CHECK(qray::ResolveEffectiveLightStatsMode(1u, false, false, false, false) == 0u,
-          "no published cluster lists disables lightStats allocation/clear");
-    CHECK(qray::ResolveEffectiveLightStatsMode(1u, true, true, true, true) == 0u,
-          "default ReSTIR + LightGrid + FG disables lightStats");
-    CHECK(qray::ResolveEffectiveLightStatsMode(1u, false, true, true, true) == 0u,
-          "active LightGrid disables lightStats even when ReSTIR is off");
-    CHECK(qray::ResolveEffectiveLightStatsMode(1u, true, false, true, true) == 0u,
-          "ReSTIR + FG disables lightStats because neither pass accumulates counters");
-    CHECK(qray::ResolveEffectiveLightStatsMode(1u, false, false, true, true) == 1u,
-          "non-grid non-ReSTIR cluster fallback keeps lightStats active");
-    CHECK(qray::ResolveEffectiveLightStatsMode(2u, true, false, false, true) == 2u,
-          "non-grid legacy RtQ2Indirect fallback keeps requested lightStats mode");
-
-    // Lazy cluster-list capacity growth.
-    CHECK(qray::GrowClusterListCapacity(64u, 0u, 1024u, 1048576u) == 64u,
-          "zero demand keeps 256B stub");
-    CHECK(qray::GrowClusterListCapacity(64u, 50u, 1024u, 1048576u) == 64u,
-          "demand within stub keeps stub");
-    CHECK(qray::GrowClusterListCapacity(64u, 100u, 1024u, 1048576u) == 1024u,
-          "first growth jumps to minCapacity");
-    CHECK(qray::GrowClusterListCapacity(1024u, 5000u, 1024u, 1048576u) == 8192u,
-          "subsequent growth rounds up to power of two");
-    CHECK(qray::GrowClusterListCapacity(8192u, 2000000u, 1024u, 1048576u) == 1048576u,
-          "growth caps cleanly at maxCapacity");
-}
-
 uint32_t Cascade0Cell(uint32_t cx, uint32_t cy, uint32_t cz)
 {
     return (cz * 16u + cy) * 16u + cx;
@@ -558,7 +527,6 @@ void TestDefaultPolicyRules()
 
     const EditorRenderSettings defaults{};
     CHECK(!defaults.emissiveNee, "editor default disables emissive NEE");
-    CHECK(defaults.q2LightStats == 0, "editor default disables legacy q2LightStats");
     CHECK(defaults.restir == 1.0f, "editor default enables ReSTIR");
     CHECK(defaults.lightGrid && defaults.lightVolume && defaults.radianceCache && defaults.radianceCacheSplit,
           "editor default enables id Tech 8 grid, light volume, and radiance cache");
@@ -581,7 +549,6 @@ int main()
     TestInCellWeakLightDoesNotDominateBrightRoomLight();
     TestMultiFrameAbaSyncAndStaticNoRebuild();
     TestTailPoolPackingAndPerFrameDecorrelation();
-    TestLightBudgetRules();
     TestObbOrientedSatCulling();
     TestDefaultPolicyRules();
 

@@ -488,9 +488,6 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
         *info,
         libconfig);
 
-    worldLights         = std::make_shared<WorldLights>();
-    clusterLightLists   = std::make_shared<ClusterLightLists>();
-
     shaderManager       = std::make_shared<ShaderManager>(
         device,
         info->pShaderFolderPath,

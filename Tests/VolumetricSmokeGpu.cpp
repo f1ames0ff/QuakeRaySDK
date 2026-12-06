@@ -265,13 +265,8 @@ struct LightSetup
     nvrhi::BindingLayoutHandle layout;
     nvrhi::BindingSetHandle set;
     nvrhi::BufferHandle lightSources;
-    nvrhi::BufferHandle clusterOffsets;
-    nvrhi::BufferHandle clusterLights;
-    nvrhi::BufferHandle clusterStats;
     nvrhi::BufferHandle clusterSkyVis;
     nvrhi::BufferHandle dtalMembers;
-    nvrhi::BufferHandle tailOffsets;
-    nvrhi::BufferHandle tail;
     nvrhi::BufferHandle lightGridOffsets;
     nvrhi::BufferHandle lightGridIds;
     nvrhi::BufferHandle lightGridCounts;
@@ -305,13 +300,8 @@ LightSetup CreateLightSetup(nvrhi::IDevice *dev, const float sunDir[3], const fl
                              .setShaderResourceOffset(0)
                              .setUnorderedAccessViewOffset(0));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS));
@@ -323,13 +313,8 @@ LightSetup CreateLightSetup(nvrhi::IDevice *dev, const float sunDir[3], const fl
     ls.layout = dev->createBindingLayout(ld);
 
     ls.lightSources = CreateGpuBuf(dev, sizeof(qray::ShLightEncoded) * 4u, sizeof(qray::ShLightEncoded), false, "lights");
-    ls.clusterOffsets = CreateGpuBuf(dev, sizeof(uint32_t) * (Q2_MAX_CLUSTERS + 1u), sizeof(uint32_t), false, "cOff");
-    ls.clusterLights = CreateGpuBuf(dev, sizeof(uint32_t) * 16u, sizeof(uint32_t), false, "cLights");
-    ls.clusterStats = CreateGpuBuf(dev, sizeof(uint32_t) * 16u, sizeof(uint32_t), true, "cStats");
     ls.clusterSkyVis = CreateGpuBuf(dev, sizeof(uint32_t) * qray::LightManager::CLUSTER_SKY_VIS_WORD_COUNT, sizeof(uint32_t), false, "cSky");
     ls.dtalMembers = CreateGpuBuf(dev, sizeof(qray::ShDtalMember), sizeof(qray::ShDtalMember), false, "dtal");
-    ls.tailOffsets = CreateGpuBuf(dev, sizeof(uint32_t) * 4u, sizeof(uint32_t), false, "tOff");
-    ls.tail = CreateGpuBuf(dev, sizeof(qray::ShQ2LightTail), sizeof(qray::ShQ2LightTail), false, "tail");
     ls.lightGridOffsets = CreateGpuBuf(dev, sizeof(uint32_t) * 64u, sizeof(uint32_t), false, "lgOff");
     ls.lightGridIds = CreateGpuBuf(dev, sizeof(uint32_t) * 64u, sizeof(uint32_t), false, "lgIds");
     ls.lightGridCounts = CreateGpuBuf(dev, sizeof(uint32_t) * 64u, sizeof(uint32_t), false, "lgCnt");
@@ -355,13 +340,8 @@ LightSetup CreateLightSetup(nvrhi::IDevice *dev, const float sunDir[3], const fl
 
     nvrhi::BindingSetDesc sd;
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES, ls.lightSources));
-    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS, ls.clusterOffsets));
-    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS, ls.clusterLights));
-    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS, ls.clusterStats));
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS, ls.clusterSkyVis));
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS, ls.dtalMembers));
-    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS, ls.tailOffsets));
-    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL, ls.tail));
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS, ls.lightGridOffsets));
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS, ls.lightGridIds));
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS, ls.lightGridCounts));
@@ -393,8 +373,6 @@ LightSetup CreateLightSetup(nvrhi::IDevice *dev, const float sunDir[3], const fl
 
     std::vector<uint32_t> skyVis(qray::LightManager::CLUSTER_SKY_VIS_WORD_COUNT, 0xFFFFFFFFu);
     cmd->writeBuffer(ls.clusterSkyVis, skyVis.data(), skyVis.size() * sizeof(uint32_t), 0);
-    std::vector<uint32_t> zeros(Q2_MAX_CLUSTERS + 1u, 0u);
-    cmd->writeBuffer(ls.clusterOffsets, zeros.data(), zeros.size() * sizeof(uint32_t), 0);
     cmd->close();
     dev->executeCommandList(cmd);
     dev->waitForIdle();

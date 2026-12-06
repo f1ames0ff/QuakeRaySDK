@@ -69,10 +69,8 @@ class RhiTextureTable;
 //                                because `RGenDirect` never reads `surf.emission`;
 //   set 2  global uniform      - the engine's wrapped ShGlobalUniform, raw binding 0;
 //   set 4  textures            - the shared bindless table (RhiTextureTable), its own two arrays;
-//   set 6  light sources       - the 5 engine buffers at raw bindings 0 (lightSources,
-//                                StructuredBuffer<ShLightEncoded>, stride 160), 4
-//                                (q2LightListOffsets), 5 (q2LightListLights), 6 (q2LightStats, the
-//                                only UAV) and 8 (q2ClusterSkyVis);
+//   set 6  light sources       - the 10 engine buffers (lightSources, q2ClusterSkyVis, dtalMembers,
+//                                the 6 light-grid buffers, prevToCur) plus owned id Tech 8 buffers;
 //   set 11 ray stats           - an RHI-owned RWStructuredBuffer<RtRayStats> stand-in, raw
 //                                binding 0.
 // The raygen has no specialization constants (measured: no `OpSpecConstant` in the blob), so no
@@ -117,45 +115,21 @@ class RhiTextureTable;
 // under `rhiframe` skips the device copies that used to publish it (`LightManager::CopyFromStaging`
 // is only called from `Scene::SubmitForFrame`, which `RenderThroughRhi` bypasses,
 // VulkanDevice.cpp:1234-1347), so this pass records them itself, on the same list and before its
-// dispatch: the light-array prefix (always, including the sun slot at index 0), the list offsets
-// and words while their publication is pending, and the cluster sky-visibility table while its
-// update is pending. `LightManager::GetBuffers()` hands over the five device-local engine buffers,
+// dispatch: the light-array prefix (always, including the sun slot at index 0), the cluster
+// sky-visibility table while its update is pending, and active light-grid / DTAL buffers.
+// `LightManager::GetBuffers()` hands over the device-local engine buffers and
 // `LightManager::GetFrameCopies(frameIndex)` the frame's staging handles and byte counts
 // (`Copy::size == 0` means nothing to copy). Once the copies are recorded the pass consumes the
-// pending flags through `LightManager::ConsumeFrameCopies(frameIndex)`, so a list buffer or the
-// sky-visibility table is copied again only when a new publication raises its flag; the light-array
-// prefix has no flag and keeps its every-frame copy. The wraps and the copies follow the module's
-// usual change detection and Retire contract.
-//
-// The light statistics (a42_recon.md §1): while `globalUniform.q2LightStatsMode` is not
-// Q2_LIGHT_STATS_DISABLED the direct raygen accumulates into and reads the per-cluster counters of
-// `LightManager`'s statistics buffer (Q2LightLists.hlsli:189-215, 312-358). The RHI list replaces
-// the legacy `LightManager::ResetLightStats` (`VulkanDevice.cpp:873-876`): the pass zeroes the
-// statistics slots the frame needs with the exact range that function fills
-// (`GetLightStatsClusterTarget` / `GetLightStatsClusterSize`, a prefix of 6,144 B per cluster), the
-// slot `frameId % LIGHT_STATS_SLOT_COUNT` always and the slots the lists have grown past what they
-// were last zeroed to. The fill is recorded on the set-6 statistics wrap with the automatic-barrier
-// pass (CopyDest before it, UnorderedAccess after it), and the pass mirrors the engine's cleared
-// bookkeeping itself, so the legacy path's state is untouched. The host runs the compose module's
-// gradient reproject before this pass when the engine's `fltEnable[0]` is raised (A4.5).
+// pending flags through `LightManager::ConsumeFrameCopies(frameIndex)`.
 //
 // Host contract (the skeleton wires the pass, the pass only records):
 //  - Record after the primary pass on the same list: the raygen reads the G-buffer the primary
 //    wrote into the same slot's images, and the NVRHI barriers between the two dispatches are what
 //    orders the writes before the reads.
-//  - Pass the frame's `frameId` and `lightStatsMode`, exactly the `ShGlobalUniform::frameId` and
-//    `ShGlobalUniform::q2LightStatsMode` the host wrote into the uniform this frame's raygen reads
-//    (`sky.uniform->GetData()->frameId` and `sky.uniform->GetData()->q2LightStatsMode`), so that
-//    the fill slot and the shader's slot agree: `frameId` is the engine counter, NOT `frameIndex`
-//    (the statistics rotate over LIGHT_STATS_SLOT_COUNT = 3 slots while MAX_FRAMES_IN_FLIGHT = 2).
-//    A mode of Q2_LIGHT_STATS_DISABLED (0) records no fill and leaves the statistics buffer to the
-//    same untouched path A4.2a had; any other mode makes the pass fill the slots the frame needs
-//    before the dispatch that writes them.
+//  - Pass the frame's `frameId` (`ShGlobalUniform::frameId`).
 //  - The gradient-sample image 115 follows the engine's switch (A4.5): when
-//    `globalUniform.fltEnable[0] >= 0.5` the direct raygen's gradient path reads image 115
-//    (`Q2LightLists.hlsli:141-154`), which the host's ordering has the compose module's reproject
-//    write before this pass; with the switch below 0.5 no reproject runs and the raygen keeps to
-//    the non-gradient path.
+//    `globalUniform.fltEnable[0] >= 0.5` the direct raygen's gradient path reads image 115,
+//    which the host's ordering has the compose module's reproject write before this pass.
 //  - Call ReleaseTargets() before Framebuffers::PrepareForSize destroys the framebuffer images.
 //
 // The pass is a no-op until Create succeeded and while an input is missing (no TLAS, no
@@ -255,15 +229,12 @@ public:
 
     // Prepares this frame's light set early, for the reflect/refract sibling, which records before
     // this pass in the frame and borrows the set at its own position 6 (the same shared-layout
-    // contract the indirect pass uses). The host calls it right before that pass, with the same
-    // 'frameId'/'lightStatsMode' it will pass to Render; Render's own call then finds the set
-    // prepared and records nothing twice. Returns false when the light buffers or a pending copy
+    // contract the indirect pass uses). Returns false when the light buffers or a pending copy
     // source are missing - the caller treats it as "no light data for this frame".
     bool EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t frameId,
-                        uint32_t lightStatsMode, nvrhi::IBuffer *pUniformBuffer = nullptr);
+                        nvrhi::IBuffer *pUniformBuffer = nullptr);
     bool PrepareLightBuffersForFrame(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
-                                     uint32_t frameId, uint32_t lightStatsMode,
-                                     nvrhi::IBuffer *pUniformBuffer);
+                                     uint32_t frameId, nvrhi::IBuffer *pUniformBuffer);
     void DispatchLightGridIfDirty(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                   uint32_t frameId);
     void SetSubpassTimerSink(const rhi::SubpassTimerSink &sink) { subpassTimers = sink; }
@@ -305,10 +276,7 @@ public:
 
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtPrimaryPass::Render of the same slot. 'frameId' is the engine counter
-    // (`ShGlobalUniform::frameId`, i.e. sky.uniform->GetData()->frameId) and 'lightStatsMode' the
-    // ShGlobalUniform::q2LightStatsMode of the same uniform, both exactly as the host wrote them
-    // into this frame's uniform: the mode gates the statistics fill and the frame id picks the
-    // statistics slot (frameId % LIGHT_STATS_SLOT_COUNT, not frameIndex). 'pTopLevel' is the slot's
+    // (`ShGlobalUniform::frameId`). 'pTopLevel' is the slot's
     // top-level structure, 'pUniformBuffer' the engine's global uniform as a static constant-buffer
     // wrap (the same wrap the primary takes), 'vertexData' the seven set 3 buffers
     // ('RhiRtPrimaryPass::VertexData', the type is reused because the list is the same one the
@@ -345,7 +313,6 @@ public:
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 uint32_t frameId,
-                uint32_t lightStatsMode,
                 nvrhi::rt::IAccelStruct *pTopLevel,
                 nvrhi::IBuffer *pUniformBuffer,
                 const RhiRtPrimaryPass::VertexData &vertexData,
@@ -362,7 +329,6 @@ public:
     void ReleaseTargets();
 
     uint64_t GetGridBuildDispatchCount() const { return gridBuildDispatchCount; }
-    uint64_t GetLightStatsFillCount() const { return lightStatsFillCount; }
     uint64_t GetLightVolumeProbesByteSize() const
     {
         return lightVolumeProbes != nullptr ? lightVolumeProbes->getDesc().byteSize : 0u;
@@ -403,17 +369,17 @@ private:
         nvrhi::IBuffer *vertexBuffers[7] = {};
         nvrhi::BindingSetHandle vertexDataSet;
 
-        // Set 6: the fifteen device-local engine buffers as the slot wraps them (the raw handles
-        // are the key) and the set over the wraps, plus the ten copy-source wraps of this slot's
+        // Set 6: the ten device-local engine buffers as the slot wraps them (the raw handles
+        // are the key) and the set over the wraps, plus the six copy-source wraps of this slot's
         // pending light copies, keyed by their staging handles.
-        VkBuffer lightHandles[15] = {};
-        nvrhi::BufferHandle lightWraps[15];
+        VkBuffer lightHandles[10] = {};
+        nvrhi::BufferHandle lightWraps[10];
         nvrhi::BindingSetHandle lightSet;
         // One set per rhi::LightSetAccess profile over the same resources; lightSet aliases the
         // LightVolumeWriter entry and stays the validity key (null = rebuild every profile).
         nvrhi::BindingSetHandle lightSets[rhi::LIGHT_SET_ACCESS_COUNT];
-        VkBuffer lightStagingHandles[10] = {};
-        nvrhi::BufferHandle lightStagingWraps[10];
+        VkBuffer lightStagingHandles[6] = {};
+        nvrhi::BufferHandle lightStagingWraps[6];
 
         VkBuffer gridBuildHandles[7] = {};
         nvrhi::BufferHandle gridObbWrap;
@@ -440,18 +406,17 @@ private:
     bool PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer);
     bool PrepareVertexDataSet(Target &target, const RhiRtPrimaryPass::VertexData &vertexData);
 
-    // Set 6 and this frame's light copies: wraps the five device-local engine buffers (re-wrapping
-    // when a handle changed), builds the set over the module's light layout, records one
+    // Set 6 and this frame's light copies: wraps the engine buffers (re-wrapping
+    // when a handle changed), builds the set over the module's light layout, and records one
     // copyBuffer per pending item of LightManager::GetFrameCopies(frameIndex) and consumes the
-    // flags it recorded, and records the light-statistics fill while 'lightStatsMode' is not 0.
+    // flags it recorded.
     // Returns false when an engine buffer or a pending copy source is missing.
     bool ValidateRenderInputs(nvrhi::rt::IAccelStruct *pTopLevel, const Framebuffers *pFramebuffers,
                               nvrhi::IBuffer *pUniformBuffer,
                               const RhiRtPrimaryPass::VertexData &vertexData);
     void DispatchDirectRayTracing(nvrhi::ICommandList *pCommandList, nvrhi::rt::State &state,
                                   uint32_t width, uint32_t height) const;
-    bool PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex,
-                         uint32_t frameId, uint32_t lightStatsMode);
+    bool PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex);
     bool CreatePassLayouts();
     bool CreateTargetLightSet(Target &target);
     void ReleaseLightSetVariants(Target &target, bool retire);
@@ -494,16 +459,6 @@ private:
                                 const RhiRtPrimaryPass::VertexData &vertexData) const;
     void BarrierLightVolumeOutputs(nvrhi::ICommandList *pCommandList);
 
-    // The ranged statistics fill of the frame: it is recorded on the set-6 wrap of the engine's
-    // statistics buffer inside 'target' (the same wrap the binding set binds, which is what makes
-    // the automatic barriers cover the native fill) and on that buffer's raw handle 'statsBuffer'.
-    // Zeroes exactly the slots LightManager::ResetLightStats would zero for 'frameId', on the range
-    // the lists the device holds can name, and mirrors that function's statsClusterCleared in the
-    // pass. Does nothing while the mode is Q2_LIGHT_STATS_DISABLED.
-    void RecordLightStatsFill(nvrhi::ICommandList *pCommandList, const Target &target,
-                              VkBuffer statsBuffer, uint32_t frameIndex, uint32_t frameId,
-                              uint32_t lightStatsMode);
-
     nvrhi::IDevice *device = nullptr;
     PrintFunction print;
     std::string shaderFolderPath;
@@ -537,7 +492,6 @@ private:
     nvrhi::ComputePipelineHandle gridBuildPipeline;
     uint64_t builtGridRevision = 0;
     uint64_t gridBuildDispatchCount = 0;
-    uint64_t lightStatsFillCount = 0;
     bool     gpuGridDisabledCleared = false;
 
     nvrhi::BufferHandle restirReservoir;
@@ -636,17 +590,6 @@ private:
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];
-
-    /* The rotating slots of the engine's light-statistics buffer and this pass's mirror of what
-       LightManager::statsClusterCleared holds: the RHI fills the slots without telling the engine,
-       so the mirror has to live here, one entry per statistics slot and independent of the
-       two-entry frame-slot Target array (three statistics slots against MAX_FRAMES_IN_FLIGHT = 2).
-       The constant is LightManager::LIGHT_STATS_SLOT_COUNT; this header keeps the engine headers
-       out, so it stands here and the .cpp asserts that the two agree. The entries are zero - every
-       slot is filled - until the pass fills one, and they are dropped when the engine's statistics
-       buffer handle changes, because a re-created buffer holds no counters this pass zeroed. */
-    static constexpr uint32_t LIGHT_STATS_SLOT_COUNT = 3;
-    uint32_t statsClusterCleared[LIGHT_STATS_SLOT_COUNT] = {};
 
     // One-shot warnings for the inputs that can legitimately be missing for a few frames or are a
     // permanent host-side mistake.

@@ -344,8 +344,6 @@ void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFram
     out.illumination.specularSensitivityToChange = Clamp(settings.sensitivitySpecular, 0.0f, 1.0f);
     out.illumination.polygonalLightSpotlightFactor = 2.0f;
     out.illumination.q2DepthGradMode = settings.q2DepthGrad != 0 ? 1u : 0u;
-    out.illumination.q2LightStatsMode =
-        (settings.q2LightStats < 0 || settings.q2LightStats > 4) ? 0u : uint32_t(settings.q2LightStats);
     out.illumination.reflRefrEarlyOut = settings.reflRefrEarlyOut ? 1u : 0u;
     out.illumination.neeLightSamples = settings.neeSamples >= 1.5f ? 2u : 1u;
     out.illumination.restirEnabled = settings.restir > 0.0f ? 1u : 0u;
@@ -1033,7 +1031,6 @@ bool ApplyClampedIntSetting(const std::string &name, int32_t integer,
         { "rt_hdr_mode", &EditorRenderSettings::hdrDisplayMode, 0, 3 },
         { "rt_volume_type", &EditorRenderSettings::volumeType, 0, 2 },
         { "rt_q2_depthgrad", &EditorRenderSettings::q2DepthGrad, -1000, 1000 },
-        { "rt_q2_lightstats", &EditorRenderSettings::q2LightStats, -1000, 1000 },
         { "rt_light_shafts_resolution", &EditorRenderSettings::lightShaftsResolution, 0, 2 },
         { "rt_upscale_fsr31", &EditorRenderSettings::upscaleFsr31, 0, 6 },
         { "rt_upscale_dlss", &EditorRenderSettings::upscaleDlss, 0, 5 },

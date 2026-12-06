@@ -976,18 +976,12 @@ public:
             return false;
         }
 
-        const QrFloat3D boundsMin = { { clusterMin[0], clusterMin[1], clusterMin[2] } };
-        const QrFloat3D boundsMax = { { clusterMax[0], clusterMax[1], clusterMax[2] } };
-        const uint8_t clusterFlags = 0;
+        const uint8_t skyVisBit = 1u;
+        QrClusterSkyVisibilityUploadInfo skyVis = {};
+        skyVis.numClusters = 1;
+        skyVis.pClusterSkyVisibility = &skyVisBit;
 
-        QrWorldLightsUploadInfo world = {};
-        world.numClusters = 1;
-        world.pClusterMins = &boundsMin;
-        world.pClusterMaxs = &boundsMax;
-        world.pClusterFlags = &clusterFlags;
-        world.clusterGeneration = 1;
-
-        if (!Check(qrUploadWorldLights(instance, &world), "upload world lights"))
+        if (!Check(qrUploadClusterSkyVisibility(instance, &skyVis), "upload cluster sky visibility"))
         {
             return false;
         }
