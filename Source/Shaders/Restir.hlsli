@@ -14,9 +14,10 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
-// The weighted-reservoir record and merge of Source/RestirReservoir.h. The direct raygen stores
-// one record per packed pixel and time slot; slot parity follows globalUniform.frameId, so the
-// buffer is a two-slot ring and every dispatch reads the other slot's previous frame.
+// The weighted-reservoir record and merge of Source/RestirReservoir.h. The direct pass stores
+// one record per packed pixel in each of two fixed slots (RestirSampling.hlsli): slot 0 holds the
+// final, shaded reservoir that the next frame reuses temporally, slot 1 the current frame's
+// initial+temporal reservoir that the spatial pass reuses.
 //
 // The math is the CPU twin's: weightSum = sum target(x_i) / p(x_i), W = weightSum /
 // (sampleCount * target(selected)), and a reused reservoir contributes its selected light with
@@ -103,6 +104,49 @@ void q2RestirAddSample(inout ShRestirReservoir reservoir, const uint lightIndex,
     {
         reservoir.lightIndex = lightIndex;
         reservoir.selectedTarget = target;
+    }
+}
+
+// Combines a local-light canonical reservoir with a deterministic directional sun candidate using
+// mixture probability `sunProb` in (0, 1). For any `sunProb` in (0, 1) independent of this
+// frame's RNG, E[W * f(Y)] = f(sun) + sum_i f(local_i), so the canonical reservoir stays strictly
+// unbiased while allowing defensive / history-guided sun allocation without starving local lights
+// in sun-shadowed regions.
+void q2RestirMixSunCandidate(inout ShRestirReservoir reservoir, const uint sunLightIndex,
+                             const float sunTarget, const float sunProb, const float u)
+{
+    const bool hasSun = q2RestirIsFinite(sunTarget) && sunTarget > 0.0;
+    const bool hasLocal = q2RestirIsUsable(reservoir);
+
+    if (!hasSun)
+    {
+        if (reservoir.sampleCount == 0u)
+        {
+            reservoir.sampleCount = 1u;
+        }
+        return;
+    }
+
+    if (!hasLocal)
+    {
+        const uint effM = max(reservoir.sampleCount, 1u);
+        reservoir.lightIndex = sunLightIndex;
+        reservoir.sampleCount = effM;
+        reservoir.selectedTarget = sunTarget;
+        reservoir.weightSum = float(effM) * sunTarget;
+        return;
+    }
+
+    const float pSun = clamp(sunProb, 1e-4, 1.0 - 1e-4);
+    if (u < pSun)
+    {
+        reservoir.lightIndex = sunLightIndex;
+        reservoir.selectedTarget = sunTarget;
+        reservoir.weightSum = (float(reservoir.sampleCount) * sunTarget) / pSun;
+    }
+    else
+    {
+        reservoir.weightSum /= (1.0 - pSun);
     }
 }
 

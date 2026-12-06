@@ -224,21 +224,81 @@ inline void RestirClampSamples(RestirReservoir &reservoir, uint32_t maxSamples)
     reservoir.sampleCount = maxSamples;
 }
 
+// Combines a local-light canonical reservoir with a deterministic directional sun candidate using
+// mixture probability `sunProb` in (0, 1). Mirrors Restir.hlsli::q2RestirMixSunCandidate.
+inline void RestirMixSunCandidate(RestirReservoir &reservoir,
+                                  uint32_t sunLightIndex,
+                                  float sunTarget,
+                                  float sunProb,
+                                  float u)
+{
+    const bool hasSun = RestirIsFinite(sunTarget) && sunTarget > 0.0f;
+    const bool hasLocal = RestirIsUsable(reservoir);
+
+    if (!hasSun)
+    {
+        if (reservoir.sampleCount == 0u)
+        {
+            reservoir.sampleCount = 1u;
+        }
+        return;
+    }
+
+    if (!hasLocal)
+    {
+        const uint32_t effM = reservoir.sampleCount > 0u ? reservoir.sampleCount : 1u;
+        reservoir.lightIndex = sunLightIndex;
+        reservoir.sampleCount = effM;
+        reservoir.selectedTarget = sunTarget;
+        reservoir.weightSum = float(effM) * sunTarget;
+        return;
+    }
+
+    const float pSun = std::fmin(std::fmax(sunProb, 1e-4f), 1.0f - 1e-4f);
+    if (u < pSun)
+    {
+        reservoir.lightIndex = sunLightIndex;
+        reservoir.selectedTarget = sunTarget;
+        reservoir.weightSum = (float(reservoir.sampleCount) * sunTarget) / pSun;
+    }
+    else
+    {
+        reservoir.weightSum /= (1.0f - pSun);
+    }
+}
+
 // Bounds a remapped history reservoir's partition integral when a bright dynamic light despawned
-// between frame t-1 and frame t (mirroring RestirSampling.hlsli::q2RestirMergeHistory).
-inline void RestirClampHistoryPartitionDrop(RestirReservoir &history,
-                                            const RestirReservoir &canonical,
-                                            float targetAtCur)
+// between frame t-1 and frame t using the unoccluded frame-t mean weight (computed before
+// canonical visibility testing so occluded canonical draws do not falsely clamp multi-light
+// history). Mirrors RestirSampling.hlsli::q2RestirMergeTemporal.
+inline void RestirClampHistoryPartitionDropWithMean(RestirReservoir &history,
+                                                    const RestirReservoir &canonical,
+                                                    float unoccludedMeanW,
+                                                    float targetAtCur)
 {
     if (!RestirIsUsable(history) || canonical.sampleCount == 0u || !(targetAtCur > 0.0f))
     {
         return;
     }
 
-    const float curMeanW = canonical.weightSum / float(canonical.sampleCount);
+    const float safeMeanW = (RestirIsFinite(unoccludedMeanW) && unoccludedMeanW > 0.0f) ? unoccludedMeanW : 0.0f;
     const bool sameLight = RestirIsUsable(canonical) && (canonical.lightIndex == history.lightIndex);
-    const float maxMeanW = std::max(curMeanW, targetAtCur) * (sameLight ? 2.5f : 6.0f);
-    history.weightSum = std::min(history.weightSum, maxMeanW * float(history.sampleCount));
+    const float maxMeanW = std::fmax(safeMeanW, targetAtCur) * (sameLight ? 2.5f : 6.0f);
+    history.weightSum = std::fmin(history.weightSum, maxMeanW * float(history.sampleCount));
+}
+
+// Bounds a remapped history reservoir's partition integral when a bright dynamic light despawned
+// between frame t-1 and frame t (legacy overload using canonical.weightSum directly).
+inline void RestirClampHistoryPartitionDrop(RestirReservoir &history,
+                                            const RestirReservoir &canonical,
+                                            float targetAtCur)
+{
+    if (canonical.sampleCount == 0u)
+    {
+        return;
+    }
+    RestirClampHistoryPartitionDropWithMean(
+        history, canonical, canonical.weightSum / float(canonical.sampleCount), targetAtCur);
 }
 
 }

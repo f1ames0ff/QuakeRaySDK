@@ -492,6 +492,9 @@ private:
     // The five engine blobs. The raygen needs no specialization (measured: the module declares no
     // SpecId), so the base module is what the pipeline uses.
     nvrhi::ShaderHandle raygenShader;
+    // Direct ReSTIR dispatch 1 (initial candidates + canonical shadow test + temporal reuse),
+    // recorded before raygenShader whenever the reservoirs are allocated.
+    nvrhi::ShaderHandle restirInitialShader;
     nvrhi::ShaderHandle missShader;
     nvrhi::ShaderHandle shadowMissShader;
     nvrhi::ShaderHandle closestHitShader;
@@ -597,6 +600,9 @@ private:
     // hit groups. Both are created once; the table is uncached, so the backend bakes it per list.
     nvrhi::rt::PipelineHandle pipeline;
     nvrhi::rt::ShaderTableHandle shaderTable;
+    // The same pipeline layout and SBT around the ReSTIR initial/temporal raygen.
+    nvrhi::rt::PipelineHandle restirInitialPipeline;
+    nvrhi::rt::ShaderTableHandle restirInitialShaderTable;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];

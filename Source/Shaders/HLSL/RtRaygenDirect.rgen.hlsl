@@ -28,9 +28,14 @@
 #define DESC_SET_CLOUD_SHADOW 12
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_DIRECT)
 #define Q2_RNG_CELL_SELECT 200
-#define Q2_RNG_LIGHT_POINT 208
-#define Q2_RNG_LIGHT_MEMBER 216
-#define Q2_RNG_SUN_DISK 212
+
+// Direct lighting. Without ReSTIR this is the whole pass (grid / cluster NEE plus a separate sun
+// ray). With ReSTIR it is dispatch 2 of 2, after RtRaygenDirectInitial.rgen has written every
+// pixel's initial+temporal reservoir (canonical sample already shadow-tested) to the intermediate
+// slot: it merges two current-frame spatial neighbours, traces the winner (or reuses the
+// canonical test when the winner is the canonical light), shades it and writes the final slot.
+// The sun is one of the reservoir's candidates there, so it shares the single shadow ray and the
+// single contact march instead of adding its own.
 
 #include "RaygenCommon.hlsli"
 #include "Q2Asvgf.hlsli"
@@ -38,109 +43,262 @@
 #include "GlobalLightSampling.hlsli"
 #include "RestirSampling.hlsli"
 #include "SubsurfaceTranslucency.hlsli"
+#include "DirectRestirShading.hlsli"
 
-float traceScreenContactShadow(
-    const int2 cbPix,
-    const uint instCustomIndex,
-    const float3 lightDir,
-    const float lightDist)
+struct DirectAccum
 {
-    if (globalUniform.ssdoParams.x <= 0.5 ||
-        (instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u)
+    float3 diffuse;
+    float3 specular;
+    float  specHitDistSum;
+    float  specHitLumSum;
+};
+
+// One shaded light sample: diffuse takes the shadow-ray visibility and the screen contact march,
+// specular only the visibility (the march is a diffuse micro-occlusion term).
+void accumulateDirectSample(inout DirectAccum acc, const int2 pix, const Surface surf,
+                            const LightSample light, const float3 vis, const float contactDist,
+                            const float oneOverPdf, const float hitDist)
+{
+    const float contactVis = (getLuminance(vis) > 0.0 && contactDist > 1e-4)
+        ? traceScreenContactShadow(pix, surf.instCustomIndex,
+                                   safeNormalize(light.position - surf.position), contactDist)
+        : 1.0;
+    float3 d, s;
+    shade(surf, light, oneOverPdf, d, s);
+    const float3 specContrib = s * vis;
+    acc.diffuse += d * (vis * contactVis);
+    acc.specular += specContrib;
+    const float specLum = getLuminance(specContrib);
+    acc.specHitDistSum += hitDist * specLum;
+    acc.specHitLumSum += specLum;
+}
+
+// ReSTIR off: neeLightSamples grid/cluster samples, each with its own shadow ray.
+void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, const Surface surf,
+                    const bool isGradient, const int gridCell, const Q2RestirShadeParams params,
+                    const float4 sssData)
+{
+    const int numNeeSamples = clamp((int)globalUniform.neeLightSamples, 1, 2);
+
+    for (int s = 0; s < numNeeSamples; s++)
     {
-        return 1.0;
-    }
+        uint lightIndex = LIGHT_INDEX_NONE;
+        uint lightSlot = 0u;
+        float lightPdf = 0.0;
+        bool sampledFromGrid = false;
 
-    const float depthCurr = framebufQ2ViewDepth_Sampled.Load(int3(cbPix, 0)).r;
-    const float throughputA = framebufThroughput_Sampled.Load(int3(cbPix, 0)).a;
-    if (!(depthCurr > 0.0 && depthCurr <= globalUniform.rayLength) || throughputA > 0.5)
-    {
-        return 1.0;
-    }
+        const uint saltBase = (uint)Q2_RNG_CELL_SELECT + (uint)s * 4u;
+        const float3 rng = float3(
+            rnd24(seed, saltBase),
+            rnd24(seed, saltBase + 1u),
+            rnd24(seed, saltBase + 2u));
 
-    const float3 currGeoNorm = texelFetchNormalGeometry(cbPix);
-    if (dot(currGeoNorm, lightDir) <= 0.02)
-    {
-        return 1.0;
-    }
-
-    const int2 originRegPix = getRegularPixFromCheckerboardPix(cbPix);
-    const float3 camPos = globalUniform.cameraPosition.xyz;
-    const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(originRegPix)));
-    const float3 toCam = -primaryRayDir;
-    const float3 pomOrigin = camPos + primaryRayDir * depthCurr;
-
-    const float maxContactLen = clamp(globalUniform.ssdoParams.z * 0.30, 0.03, 0.16);
-    const float marchLen = min(maxContactLen, lightDist * 0.85);
-    if (marchLen <= 0.004)
-    {
-        return 1.0;
-    }
-
-    const float pixelAngle = max(globalUniform.cameraRayConeSpreadAngle, 5e-4);
-    const float cosView = max(abs(dot(currGeoNorm, toCam)), 0.12);
-    const float maxThickness = max(marchLen * 0.85, 0.035);
-    const float occStrength = saturate(globalUniform.ssdoParams.y * 0.75);
-
-    float contactVis = 1.0;
-    [unroll]
-    for (int step = 0; step < 5; step++)
-    {
-        const float tNorm = (float(step) + 0.5) / 5.0;
-        const float3 samplePos = pomOrigin + lightDir * (marchLen * tNorm);
-        const float4 sampleView = mul(globalUniform.view, float4(samplePos, 1.0));
-        if (sampleView.z >= -1e-4)
+        // Fall back to cluster lists ONLY when outside the grid or the cell is genuinely
+        // empty; never fall back when a populated grid cell's stratum yields zero mass.
+        if (q2IsLightGridCellPopulated(gridCell))
         {
-            break;
+            float lightMass = 0.0;
+            q2SampleGridLights(gridCell, surf.position, surf.normal, surf.toViewerDir,
+                               params.phongExp, params.phongScale, params.phongWeight, rng,
+                               lightIndex, lightSlot, lightPdf, lightMass);
+            sampledFromGrid = true;
+        }
+        else
+        {
+            q2SampleClusterLights(surf.cluster, surf.position, surf.normal, surf.toViewerDir,
+                                  params.phongExp, params.phongScale, params.phongWeight, isGradient, rng,
+                                  lightIndex, lightSlot, lightPdf);
         }
 
-        const float sampleDepth = length(sampleView.xyz);
-        const float4 clip = mul(globalUniform.projection, sampleView);
-        if (abs(clip.w) <= 1e-4)
-        {
-            break;
-        }
-
-        const float2 uv = (clip.xy / clip.w) * 0.5 + 0.5;
-        if (any(uv <= 0.0) || any(uv >= 1.0))
-        {
-            break;
-        }
-
-        const int2 tapReg = int2(floor(
-            uv * float2(float(globalUniform.renderWidth), float(globalUniform.renderHeight)) -
-            float2(globalUniform.jitterX, globalUniform.jitterY)));
-        if (tapReg.x < 0 || tapReg.y < 0 ||
-            tapReg.x >= int(globalUniform.renderWidth) || tapReg.y >= int(globalUniform.renderHeight))
-        {
-            break;
-        }
-        if (all(tapReg == originRegPix))
+        if (lightIndex == LIGHT_INDEX_NONE || !(lightPdf > 0.0))
         {
             continue;
         }
 
-        const int2 tapCb = getCheckerboardPix(tapReg);
-        const float sceneDepth = framebufQ2ViewDepth_Sampled.Load(int3(tapCb, 0)).r;
-        if (!(sceneDepth > 0.0 && sceneDepth <= globalUniform.rayLength) ||
-            framebufIsSky_Sampled.Load(int3(tapCb, 0)).r != 0u ||
-            framebufThroughput_Sampled.Load(int3(tapCb, 0)).a > 0.5)
+        float memberPdf = 1.0;
+        const float2 pointRnd = rnd16_2(seed, (uint)Q2_RNG_LIGHT_POINT + (uint)s * 2u);
+        const float2 memberRnd = float2(
+            rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u),
+            rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u + 1u));
+        LightSample light = sampleLightNee(lightSources[lightIndex], surf.position, pointRnd, memberRnd, memberPdf);
+        q2ApplyDirectLightSolidAngleCap(lightIndex, light);
+
+        if (!(getLuminance(light.color) > 0.0))
         {
             continue;
         }
 
-        const float depthBias = 0.0015 + sampleDepth * pixelAngle * (1.15 / cosView);
-        const float depthDiff = sampleDepth - sceneDepth;
-        if (depthDiff > depthBias && depthDiff < maxThickness)
+        bool lightTraced = false;
+        const float3 vis = traceLightVisibility(surf, light, lightIndex, lightTraced);
+        if (lightTraced)
         {
-            const float stepOcc =
-                saturate((depthDiff - depthBias) / max(0.005, depthBias * 0.5)) *
-                saturate(1.0 - tNorm * 0.30);
-            contactVis = min(contactVis, 1.0 - stepOcc * occStrength);
+            rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
+        }
+
+        if (!sampledFromGrid &&
+            (lightSources[lightIndex].lightType == LIGHT_TYPE_TRIANGLE ||
+             lightSources[lightIndex].lightType == LIGHT_TYPE_TEXTURED_AREA ||
+             lightSources[lightIndex].lightType == LIGHT_TYPE_DTAL_GROUP))
+        {
+            q2AccumulateLightStats(surf.cluster, lightSlot, surf.normal, getLuminance(vis), (uint)s);
+        }
+
+        const float lightDist = length(light.position - surf.position);
+        const float oneOverPdf = 1.0 / max(lightPdf * memberPdf, 1e-9);
+        accumulateDirectSample(acc, pix, surf, light, vis, lightDist, oneOverPdf,
+                               min(lightDist, Q2_MAX_VIEW_DIR_HIT_DIST));
+        if (!lightTraced)
+        {
+            acc.diffuse += shadeSubsurfaceBackLit(surf, light, oneOverPdf, sssData, lightIndex, false);
         }
     }
 
-    return contactVis;
+    const float invSamples = 1.0 / (float)numNeeSamples;
+    acc.diffuse *= invSamples;
+    acc.specular *= invSamples;
+    acc.specHitDistSum *= invSamples;
+    acc.specHitLumSum *= invSamples;
+
+    // The sun keeps its own deterministic sample and ray on this path.
+    if (globalUniform.directionalLightExists != 0)
+    {
+        const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
+        const float2 sunRnd = rnd16_2(seed, Q2_RNG_SUN_DISK) * 0.99;
+        const LightSample sunLight = sampleDirectionalLight(sun, surf.position, sunRnd);
+
+        if (getLuminance(sunLight.color) > 0.0)
+        {
+            bool sunTraced;
+            const float3 sunVis = traceSunVisibility(surf, sunLight, sunTraced);
+            if (sunTraced)
+            {
+                rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
+            }
+
+            accumulateDirectSample(acc, pix, surf, sunLight, sunVis, globalUniform.rayLength, 1.0,
+                                   Q2_MAX_VIEW_DIR_HIT_DIST);
+            if (!sunTraced)
+            {
+                acc.diffuse += shadeSubsurfaceBackLit(surf, sunLight, 1.0, sssData, LIGHT_INDEX_NONE, true);
+            }
+        }
+    }
+}
+
+// The visibility of the reservoir's winner: the canonical shadow test of dispatch 1 when the
+// winner is the canonical light (same sample point, same surface), otherwise one ray.
+float3 restirWinnerVisibility(const Surface surf, const LightSample light, const uint lightIndex,
+                              const bool isSun, const uint flags, const uint canonicalLight)
+{
+    float3 vis;
+    if (lightIndex == canonicalLight && (flags & Q2_RESTIR_FLAG_CANON_VISIBLE) != 0u)
+    {
+        vis = (float3)1.0;
+    }
+    else if (lightIndex == canonicalLight && (flags & Q2_RESTIR_FLAG_CANON_OCCLUDED) != 0u)
+    {
+        vis = (float3)0.0;
+    }
+    else
+    {
+        vis = q2DirectTraceLight(surf, light, lightIndex);
+    }
+
+#ifdef DESC_SET_CLOUD_SHADOW
+    if (isSun && getLuminance(vis) > 0.0)
+    {
+        vis *= getCloudSunTransmittance(surf.position, safeNormalize(light.position - surf.position), false);
+    }
+#endif
+    return vis;
+}
+
+// ReSTIR on: spatial reuse over this frame's intermediate reservoirs, one shaded winner (a local
+// light or the sun), and the final reservoir for the next frame.
+void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, const Surface surf,
+                       const bool isGradient, const int gridCell, const Q2RestirShadeParams params,
+                       const float4 sssData)
+{
+    uint flags;
+    uint canonicalLight;
+    ShRestirReservoir chosen = q2RestirLoadIntermediate(pix, flags, canonicalLight);
+
+    if ((flags & Q2_RESTIR_FLAG_NO_SPATIAL) == 0u)
+    {
+        q2RestirSpatialReuse(chosen, seed, pix, getRegularPixFromCheckerboardPix(pix), surf, params);
+    }
+    q2RestirClampSamples(chosen, 20u);
+
+    const float reservoirWeight = q2RestirFinalWeight(chosen, gridCell);
+    if (reservoirWeight > 0.0)
+    {
+        const uint lightIndex = chosen.lightIndex;
+        const bool isSun = q2RestirIsSun(lightIndex);
+        float memberPdf;
+        const LightSample light = q2DirectLightSample(lightIndex, surf, seed, memberPdf);
+
+        if (getLuminance(light.color) > 0.0)
+        {
+            const bool facing = q2DirectLightFacing(surf, light, isSun);
+            const float3 vis = facing
+                ? restirWinnerVisibility(surf, light, lightIndex, isSun, flags, canonicalLight)
+                : (float3)0.0;
+
+            if (!facing || !(getLuminance(vis) > 0.0))
+            {
+                // Keep the confidence, drop the weight, and remember the occluded light and its
+                // contribution weight for the gradient replay.
+                const uint occludedLight = (lightIndex < 4096u) ? lightIndex : 0xFFFFu;
+                const uint packedReplayW = (occludedLight < 4096u)
+                    ? (f32tof16(clamp(reservoirWeight, 0.0, 65000.0)) & 0xFFFFu)
+                    : 0u;
+                chosen.lightIndex = occludedLight | (packedReplayW << 16u);
+                chosen.weightSum = 0.0;
+                chosen.selectedTarget = 0.0;
+            }
+
+            const float lightPdf = 1.0 / reservoirWeight;
+            const float oneOverPdf = 1.0 / max(lightPdf * memberPdf, 1e-9);
+            const float lightDist = length(light.position - surf.position);
+            accumulateDirectSample(acc, pix, surf, light, vis,
+                                   isSun ? globalUniform.rayLength : lightDist, oneOverPdf,
+                                   isSun ? Q2_MAX_VIEW_DIR_HIT_DIST : min(lightDist, Q2_MAX_VIEW_DIR_HIT_DIST));
+            if (!facing && !isSun)
+            {
+                acc.diffuse += shadeSubsurfaceBackLit(surf, light, oneOverPdf, sssData, lightIndex, false);
+            }
+        }
+        else
+        {
+            chosen.lightIndex = uint(LIGHT_INDEX_NONE);
+            chosen.weightSum = 0.0;
+            chosen.selectedTarget = 0.0;
+        }
+    }
+
+    if ((flags & Q2_RESTIR_FLAG_STORE_EMPTY) != 0u)
+    {
+        q2RestirStoreEmpty(pix);
+    }
+    else
+    {
+        if (isGradient)
+        {
+            q2RestirClampSamples(chosen, 16u);
+        }
+        q2RestirStore(pix, chosen);
+    }
+
+    // The sun's back-lit subsurface term runs only on translucent SSS surfaces (no ray on opaque).
+    if (globalUniform.directionalLightExists != 0 && getSubsurfaceMask(sssData) > 0.0)
+    {
+        const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
+        const LightSample sunLight = sampleDirectionalLight(sun, surf.position, rnd16_2(seed, Q2_RNG_SUN_DISK) * 0.99);
+        if (getLuminance(sunLight.color) > 0.0 && !q2DirectLightFacing(surf, sunLight, true))
+        {
+            acc.diffuse += shadeSubsurfaceBackLit(surf, sunLight, 1.0, sssData, LIGHT_INDEX_NONE, true);
+        }
+    }
 }
 
 [shader("raygeneration")]
@@ -167,252 +325,37 @@ void main()
         return;
     }
 
-    const bool isGradient = q2GetIsGradient(pix);
-    if (isGradient)
-    {
-        const int2 gradResolution = int2(int(globalUniform.renderWidth), int(globalUniform.renderHeight));
-        if (q2InGradBounds(pix, gradResolution.x, gradResolution.y))
-        {
-            const uint gradWord = framebufQ2GradSmplPos_Sampled.Load(int3(pix / Q2_GRAD_DWN, 0)).r;
-            if ((gradWord & (1u << 31)) != 0u)
-            {
-                const int2 prevCheckerPix = clamp(
-                    int2(int((gradWord >> 6u) & 0xFFFu), int((gradWord >> 18u) & 0xFFFu)),
-                    int2(0, 0), gradResolution - int2(1, 1));
-                surf.normalGeom = texelFetchNormalGeometry_Prev(prevCheckerPix);
-            }
-        }
-    }
-
-    const uint cluster = framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r;
+    const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
     const int  gridCell = q2GetLightGridCell(surf.position);
-    const float metallic = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).x;
-    const float ndotv = max(dot(surf.normal, surf.toViewerDir), 0.0);
-    const float f0Lum = lerp(BRDF_MIN_SPECULAR_COLOR, 0.85, metallic);
-    const float fresnelLum = f0Lum + (1.0 - f0Lum) * pow(1.0 - ndotv, 5.0);
-    const float diffLum = (1.0 - metallic) * 0.5;
-    const float alpha = square(surf.roughness);
-    const float phongExp = q2RoughnessSquareToSpecPower(alpha);
-    const float phongScale = min(100.0, 1.0 / (M_PI * max(alpha * alpha, 1e-4)));
-    const float phongWeight = clamp(fresnelLum / max(fresnelLum + diffLum, 1e-4), 0.05, 0.92);
-
-    float3 directDiffuse = (float3)0.0;
-    float3 directSpecular = (float3)0.0;
-    float directSpecHitDistSum = 0.0;
-    float directSpecHitLumSum = 0.0;
+    const Q2RestirShadeParams params = q2DirectPixelShadeParams(pix, surf);
     const float4 sssData = framebufQ2Subsurface_Sampled.Load(int3(pix, 0));
 
-    const int numNeeSamples = useRestir ? 1 : clamp((int)globalUniform.neeLightSamples, 1, 2);
+    DirectAccum acc;
+    acc.diffuse = (float3)0.0;
+    acc.specular = (float3)0.0;
+    acc.specHitDistSum = 0.0;
+    acc.specHitLumSum = 0.0;
 
-    for (int s = 0; s < numNeeSamples; s++)
+    if (useRestir)
     {
-        uint lightIndex = LIGHT_INDEX_NONE;
-        uint lightSlot = 0u;
-        float lightPdf = 0.0;
-        bool sampledFromGrid = false;
-        bool gradientStoreEmpty = false;
-        ShRestirReservoir chosenReservoir = (ShRestirReservoir)0;
-        chosenReservoir.lightIndex = uint(LIGHT_INDEX_NONE);
-
-        if (useRestir)
-        {
-            float reservoirWeight = 0.0;
-            if (isGradient)
-            {
-                const uint replayStatus = q2ReplayGradientRestir(
-                    pix, gridCell, surf, phongExp, phongScale, phongWeight,
-                    chosenReservoir, reservoirWeight);
-
-                if (replayStatus == Q2_RESTIR_REPLAY_FALLBACK)
-                {
-                    const int2 regularPix = getRegularPixFromCheckerboardPix(pix);
-                    q2SampleRestirLights(seed, pix, regularPix, surf, cluster, gridCell,
-                                         phongExp, phongScale, phongWeight,
-                                         chosenReservoir, reservoirWeight);
-                    gradientStoreEmpty = true;
-                }
-                else if ((surf.instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u)
-                {
-                    // Dynamic surface position/normal is restored to frame t in CmQ2GradientImg;
-                    // do not store a frame t-1 dynamic reservoir into frame t's slot.
-                    gradientStoreEmpty = true;
-                }
-            }
-            else
-            {
-                const int2 regularPix = getRegularPixFromCheckerboardPix(pix);
-                q2SampleRestirLights(seed, pix, regularPix, surf, cluster, gridCell,
-                                     phongExp, phongScale, phongWeight,
-                                     chosenReservoir, reservoirWeight);
-            }
-
-            if (chosenReservoir.lightIndex != uint(LIGHT_INDEX_NONE) && reservoirWeight > 0.0)
-            {
-                lightIndex = chosenReservoir.lightIndex;
-                lightPdf = 1.0 / reservoirWeight;
-                sampledFromGrid = true;
-            }
-        }
-        else
-        {
-            const uint saltBase = (uint)Q2_RNG_CELL_SELECT + (uint)s * 4u;
-            const float3 rng = float3(
-                rnd24(seed, saltBase),
-                rnd24(seed, saltBase + 1u),
-                rnd24(seed, saltBase + 2u));
-
-            // Fall back to cluster lists ONLY when outside the grid or the cell is genuinely
-            // empty; never fall back when a populated grid cell's stratum yields zero mass.
-            const bool useGridCell = q2IsLightGridCellPopulated(gridCell);
-            if (useGridCell)
-            {
-                float lightMass = 0.0;
-                q2SampleGridLights(gridCell, surf.position, surf.normal, surf.toViewerDir,
-                                   phongExp, phongScale, phongWeight, rng,
-                                   lightIndex, lightSlot, lightPdf, lightMass);
-                sampledFromGrid = true;
-            }
-            else
-            {
-                q2SampleClusterLights(cluster, surf.position, surf.normal, surf.toViewerDir,
-                                      phongExp, phongScale, phongWeight, isGradient, rng,
-                                      lightIndex, lightSlot, lightPdf);
-            }
-        }
-
-        if (lightIndex != LIGHT_INDEX_NONE && lightPdf > 0.0)
-        {
-            float memberPdf = 1.0;
-            const float2 pointRnd = rnd16_2(seed, (uint)Q2_RNG_LIGHT_POINT + (uint)s * 2u);
-            const float2 memberRnd = float2(
-                rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u),
-                rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u + 1u));
-            LightSample light = sampleLightNee(lightSources[lightIndex], surf.position, pointRnd, memberRnd, memberPdf);
-            q2ApplyDirectLightSolidAngleCap(lightIndex, light);
-
-            if (getLuminance(light.color) > 0.0)
-            {
-                bool lightTraced = false;
-                const float3 vis = traceLightVisibility(surf, light, lightIndex, lightTraced);
-
-                if (lightTraced)
-                {
-                    rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
-                }
-
-                if (useRestir && (!lightTraced || !(getLuminance(vis) > 0.0)))
-                {
-                    const uint occludedLight = (lightIndex < 4096u) ? lightIndex : 0xFFFFu;
-                    const uint packedReplayW = (occludedLight < 4096u && lightPdf > 1e-6)
-                        ? (f32tof16(clamp(1.0 / lightPdf, 0.0, 65000.0)) & 0xFFFFu)
-                        : 0u;
-                    chosenReservoir.lightIndex = occludedLight | (packedReplayW << 16u);
-                    chosenReservoir.weightSum = 0.0;
-                    chosenReservoir.selectedTarget = 0.0;
-                }
-
-                if (!useRestir && !sampledFromGrid &&
-                    (lightSources[lightIndex].lightType == LIGHT_TYPE_TRIANGLE ||
-                     lightSources[lightIndex].lightType == LIGHT_TYPE_TEXTURED_AREA ||
-                     lightSources[lightIndex].lightType == LIGHT_TYPE_DTAL_GROUP))
-                {
-                    q2AccumulateLightStats(cluster, lightSlot, surf.normal, getLuminance(vis), (uint)s);
-                }
-
-                const float3 toLightVec = light.position - surf.position;
-                const float lightDist = length(toLightVec);
-                const float contactVis = (getLuminance(vis) > 0.0 && lightDist > 1e-4)
-                    ? traceScreenContactShadow(pix, surf.instCustomIndex, toLightVec / lightDist, lightDist)
-                    : 1.0;
-                float3 d, s;
-                const float oneOverPdf = 1.0 / max(lightPdf * memberPdf, 1e-9);
-                shade(surf, light, oneOverPdf, d, s);
-                const float3 specContrib = s * vis;
-                directDiffuse += d * (vis * contactVis);
-                directSpecular += specContrib;
-                const float specLum = getLuminance(specContrib);
-                directSpecHitDistSum += min(length(light.position - surf.position), Q2_MAX_VIEW_DIR_HIT_DIST) * specLum;
-                directSpecHitLumSum += specLum;
-                if (!lightTraced)
-                {
-                    directDiffuse += shadeSubsurfaceBackLit(surf, light, oneOverPdf, sssData, lightIndex, false);
-                }
-            }
-            else if (useRestir)
-            {
-                chosenReservoir.lightIndex = uint(LIGHT_INDEX_NONE);
-                chosenReservoir.weightSum = 0.0;
-                chosenReservoir.selectedTarget = 0.0;
-            }
-        }
-
-        if (useRestir)
-        {
-            if (gradientStoreEmpty)
-            {
-                q2RestirStoreEmpty(pix);
-            }
-            else
-            {
-                if (isGradient)
-                {
-                    q2RestirClampSamples(chosenReservoir, 16u);
-                }
-                q2RestirStore(pix, chosenReservoir);
-            }
-        }
+        shadeDirectRestir(acc, pix, seed, surf, isGradient, gridCell, params, sssData);
     }
-    directDiffuse  *= (1.0 / (float)numNeeSamples);
-    directSpecular *= (1.0 / (float)numNeeSamples);
-    directSpecHitDistSum *= (1.0 / (float)numNeeSamples);
-    directSpecHitLumSum *= (1.0 / (float)numNeeSamples);
-
-    if (globalUniform.directionalLightExists != 0)
+    else
     {
-        const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
-        const float2 sunRnd = rnd16_2(seed, Q2_RNG_SUN_DISK) * 0.99;
-        const LightSample sunLight = sampleDirectionalLight(sun, surf.position, sunRnd);
-
-        if (getLuminance(sunLight.color) > 0.0)
-        {
-            bool sunTraced;
-            const float3 sunVis = traceSunVisibility(surf, sunLight, sunTraced);
-
-            if (sunTraced)
-            {
-                rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
-            }
-
-            float3 d, s;
-            shade(surf, sunLight, 1.0, d, s);
-            const float3 toSunDir = safeNormalize(sunLight.position - surf.position);
-            const float sunContactVis = (getLuminance(sunVis) > 0.0)
-                ? traceScreenContactShadow(pix, surf.instCustomIndex, toSunDir, globalUniform.rayLength)
-                : 1.0;
-            const float3 sunSpec = s * sunVis;
-            directDiffuse += d * (sunVis * sunContactVis);
-            directSpecular += sunSpec;
-            const float sunSpecLum = getLuminance(sunSpec);
-            directSpecHitDistSum += Q2_MAX_VIEW_DIR_HIT_DIST * sunSpecLum;
-            directSpecHitLumSum += sunSpecLum;
-            if (!sunTraced)
-            {
-                directDiffuse += shadeSubsurfaceBackLit(surf, sunLight, 1.0, sssData, LIGHT_INDEX_NONE, true);
-            }
-        }
+        shadeDirectNee(acc, pix, seed, surf, isGradient, gridCell, params, sssData);
     }
 
-    const float3 safeDirectDiffuse = all(isfinite(directDiffuse))
-        ? min(max(directDiffuse, (float3)0.0), (float3)32768.0)
+    const float3 safeDirectDiffuse = all(isfinite(acc.diffuse))
+        ? min(max(acc.diffuse, (float3)0.0), (float3)32768.0)
         : (float3)0.0;
     imageStoreUnfilteredDirect(pix, safeDirectDiffuse);
-    const float3 demodDirectSpec = demodulateSpecular(directSpecular, surf.specularColor);
+    const float3 demodDirectSpec = demodulateSpecular(acc.specular, surf.specularColor);
     const float3 safeDirectSpec = (globalUniform.antiFireflyEnabled != 0u)
         ? q2RegularizeDemodulatedSpecular(demodDirectSpec, surf.roughness)
         : min(max(demodDirectSpec, (float3)0.0), (float3)32768.0);
     imageStoreUnfilteredSpecular(pix, safeDirectSpec);
-    const float directHitDist = directSpecHitLumSum > 1e-6
-        ? clamp(directSpecHitDistSum / directSpecHitLumSum, 0.0, Q2_MAX_VIEW_DIR_HIT_DIST)
+    const float directHitDist = acc.specHitLumSum > 1e-6
+        ? clamp(acc.specHitDistSum / acc.specHitLumSum, 0.0, Q2_MAX_VIEW_DIR_HIT_DIST)
         : -1.0;
     framebufViewDirection[pix] = float4(-surf.toViewerDir, directHitDist);
 }
