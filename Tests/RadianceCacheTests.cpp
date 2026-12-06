@@ -16,6 +16,7 @@
 
 #include "RadianceCache.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -154,11 +155,11 @@ void TestLookupStability()
 void TestLodGrowth()
 {
     const float camera[3] = { 0.0f, 0.0f, 0.0f };
-    const float near[3] = { 0.0f, 0.0f, 0.0f };
+    const float nearPos[3] = { 0.0f, 0.0f, 0.0f };
     const float one[3] = { 1024.0f, 0.0f, 0.0f };
     const float three[3] = { 3072.0f, 0.0f, 0.0f };
 
-    CHECK(qray::RadianceCache::MakeLookup(near, camera, 16.0f, 1024.0f).lod == 1u,
+    CHECK(qray::RadianceCache::MakeLookup(nearPos, camera, 16.0f, 1024.0f).lod == 1u,
           "distance zero is LOD 1");
     CHECK(qray::RadianceCache::MakeLookup(one, camera, 16.0f, 1024.0f).lod == 2u,
           "one LOD distance doubles the cell once");
