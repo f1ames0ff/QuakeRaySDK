@@ -52,6 +52,7 @@ public:
     QrMatrix3D CubemapRotation(const QrMatrix3D &value) const;
     QrParticleBurstInfo ParticleBurst(const QrParticleBurstInfo &value) const;
     QrParticleEmitterInfo ParticleEmitter(const QrParticleEmitterInfo &value) const;
+    QrSurfaceStainInfo SurfaceStain(const QrSurfaceStainInfo &value) const;
     QrVectorFieldVolume VectorFieldVolume(const QrVectorFieldVolume &value) const;
     void VectorFieldVelocity(const float src[3], float dst[3]) const;
 

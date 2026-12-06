@@ -1759,6 +1759,10 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
     upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
     upload.geomMaterial.layerMaterials[0] = material;
     ApplyEditorMaterial(effectiveParams, PassThroughTypeForSurface(surface.kind), upload);
+    if (surface.kind == EditorSurfaceKind::Lava || surface.kind == EditorSurfaceKind::Teleport)
+    {
+        upload.flags |= QR_GEOMETRY_UPLOAD_TURB_WARP_BIT;
+    }
     if (emissionMode.emitRayOnly)
     {
         upload.flags |= QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
@@ -2721,6 +2725,64 @@ void UploadSceneVectorFieldVolumes(QrInstance instance,
                             gpuVolumes.empty() ? nullptr : gpuVolumes.data());
 }
 
+void ApplyAcidSettingsTint(const EditorRenderSettings &settings, QrParticleBurstInfo &burst)
+{
+    auto linearizeSrgb = [](float c) { return std::pow(std::clamp(c, 0.0f, 1.0f), 2.2f); };
+    burst.colorStart.data[0] = settings.acidColor[0];
+    burst.colorStart.data[1] = settings.acidColor[1];
+    burst.colorStart.data[2] = settings.acidColor[2];
+    burst.colorEnd.data[0] = settings.acidColor[0] * 0.65f;
+    burst.colorEnd.data[1] = settings.acidColor[1] * 0.65f;
+    burst.colorEnd.data[2] = settings.acidColor[2] * 0.65f;
+    burst.stain.color.data[0] = linearizeSrgb(settings.acidColor[0]) * 0.14f;
+    burst.stain.color.data[1] = linearizeSrgb(settings.acidColor[1]) * 0.28f;
+    burst.stain.color.data[2] = linearizeSrgb(settings.acidColor[2]) * 0.18f;
+}
+
+bool TryBuildGpuEmitterInfo(EditorSceneRuntime &rt,
+                            QrInstance instance,
+                            const EditorAssetSource &assets,
+                            size_t index,
+                            QrParticleEmitterInfo &outInfo)
+{
+    const EditorParticleEmitterDef &def = rt.particleEmitters[index];
+    const bool flickerBurstActive =
+        def.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST && def.burstCount > 0u;
+    if (!def.enabled || (def.spawnRate <= 0.0f && !flickerBurstActive))
+    {
+        return false;
+    }
+
+    QrMaterial mat = QR_NO_MATERIAL;
+    if (!def.textureName.empty())
+    {
+        const int32_t texIdx = rt.ResolveOrLoadTexture(instance, assets, def.textureName);
+        if (texIdx >= 0 && size_t(texIdx) < rt.textureMaterials.size())
+        {
+            mat = rt.textureMaterials[size_t(texIdx)];
+        }
+    }
+
+    uint32_t cluster = def.cluster != 0u ? def.cluster : ResolveEditorLightCluster(rt.scene, def.origin);
+    cluster = cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? 0u : cluster;
+
+    outInfo = {};
+    outInfo.uniqueID = uint64_t(index + 1u);
+    outInfo.spawnRate = def.spawnRate;
+    outInfo.burst = BuildEditorBurstQuakeUnits(def, mat);
+    outInfo.burst.cluster = cluster;
+    if (def.preset == EditorParticlePreset::AcidSplash)
+    {
+        ApplyAcidSettingsTint(rt.settings, outInfo.burst);
+    }
+    outInfo.lightStyleIndex = ResolveEditorEmitterLightStyle(def, rt.scene, rt.customLights);
+    outInfo.lightStyleMode = def.lightStyleMode;
+    outInfo.lightStyleThreshold = std::max(0.0f, def.lightStyleThreshold);
+    outInfo.lightStyleCooldown = std::max(0.0f, def.lightStyleCooldown);
+    EditorMetersParticleEmitter(outInfo);
+    return true;
+}
+
 } // namespace
 
 void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const EditorAssetSource &assets,
@@ -2735,38 +2797,11 @@ void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const Editor
     gpuEmitters.reserve(particleEmitters.size());
     for (size_t i = 0; i < particleEmitters.size(); i++)
     {
-        const EditorParticleEmitterDef &def = particleEmitters[i];
-        const bool flickerBurstActive =
-            def.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST && def.burstCount > 0u;
-        if (!def.enabled || (def.spawnRate <= 0.0f && !flickerBurstActive))
+        QrParticleEmitterInfo info;
+        if (TryBuildGpuEmitterInfo(*this, instance, assets, i, info))
         {
-            continue;
+            gpuEmitters.push_back(info);
         }
-
-        QrMaterial mat = QR_NO_MATERIAL;
-        if (!def.textureName.empty())
-        {
-            const int32_t texIdx = ResolveOrLoadTexture(instance, assets, def.textureName);
-            if (texIdx >= 0 && size_t(texIdx) < textureMaterials.size())
-            {
-                mat = textureMaterials[size_t(texIdx)];
-            }
-        }
-
-        uint32_t cluster = def.cluster != 0u ? def.cluster : ResolveEditorLightCluster(scene, def.origin);
-        cluster = cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? 0u : cluster;
-
-        QrParticleEmitterInfo info = {};
-        info.uniqueID = uint64_t(i + 1u);
-        info.spawnRate = def.spawnRate;
-        info.burst = BuildEditorBurstQuakeUnits(def, mat);
-        info.burst.cluster = cluster;
-        info.lightStyleIndex = ResolveEditorEmitterLightStyle(def, scene, customLights);
-        info.lightStyleMode = def.lightStyleMode;
-        info.lightStyleThreshold = std::max(0.0f, def.lightStyleThreshold);
-        info.lightStyleCooldown = std::max(0.0f, def.lightStyleCooldown);
-        EditorMetersParticleEmitter(info);
-        gpuEmitters.push_back(info);
     }
     qrUploadParticleEmitters(instance, static_cast<uint32_t>(gpuEmitters.size()),
                              gpuEmitters.empty() ? nullptr : gpuEmitters.data());
@@ -2800,8 +2835,27 @@ void EditorSceneRuntime::SpawnPresetBurst(QrInstance instance, EditorParticlePre
                                       emissionScale);
     for (QrParticleBurstInfo &b : bursts)
     {
+        if (preset == EditorParticlePreset::AcidSplash)
+        {
+            ApplyAcidSettingsTint(settings, b);
+        }
         EditorMetersParticleBurst(b);
         qrSpawnParticleBurst(instance, &b);
+    }
+
+    if (preset == EditorParticlePreset::ExplosionSparks)
+    {
+        QrSurfaceStainInfo scorch = {};
+        std::copy_n(originUnits, 3, scorch.position.data);
+        std::copy_n(normal, 3, scorch.normal.data);
+        scorch.kind = QR_SURFACE_STAIN_SCORCH;
+        scorch.radius = 18.0f * std::clamp(scale, 0.25f, 4.0f);
+        scorch.opacity = 0.72f;
+        scorch.wetness = 0.0f;
+        scorch.heat = 0.35f;
+        scorch.color = { { 0.02f, 0.018f, 0.018f } };
+        EditorMetersSurfaceStain(scorch);
+        qrStampSurfaceStain(instance, &scorch);
     }
 }
 
@@ -2812,6 +2866,7 @@ void EditorSceneRuntime::DestroyVectorFields(QrInstance instance)
         qrUploadParticleEmitters(instance, 0u, nullptr);
         qrSetVectorFieldVolumes(instance, 0u, nullptr);
         qrResetGpuParticles(instance);
+        qrClearSurfaceStains(instance);
         for (const auto &kv : vectorFieldCache)
         {
             if (kv.second != QR_EMPTY_VECTOR_FIELD)

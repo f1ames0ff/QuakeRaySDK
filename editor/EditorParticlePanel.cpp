@@ -871,18 +871,13 @@ void DrawBurstTesterTab(const ParticleUiContext &ctx, bool &clickArmed,
                       { clickArmed, true, "Trigger selected burst preset on LMB viewport pick." });
 
     static constexpr int32_t kPresetCount = int32_t(EditorParticlePreset::Count) - 1;
-    const char *kPresetNames[kPresetCount] = {
-        EditorParticlePresetLabel(EditorParticlePreset::ExplosionSparks),
-        EditorParticlePresetLabel(EditorParticlePreset::MetalStrikeSparks),
-        EditorParticlePresetLabel(EditorParticlePreset::LightningConcreteHit),
-        EditorParticlePresetLabel(EditorParticlePreset::FireEmbers),
-        EditorParticlePresetLabel(EditorParticlePreset::WindDust),
-        EditorParticlePresetLabel(EditorParticlePreset::QuakeRetroShotgun),
-        EditorParticlePresetLabel(EditorParticlePreset::QuakeRetroBlood),
-        EditorParticlePresetLabel(EditorParticlePreset::ElectricShortCircuit),
-    };
+    std::array<const char *, size_t(kPresetCount)> presetNames = {};
+    for (int32_t i = 0; i < kPresetCount; i++)
+    {
+        presetNames[size_t(i)] = EditorParticlePresetLabel(static_cast<EditorParticlePreset>(i + 1));
+    }
     int32_t presetIdx = std::clamp(int32_t(preset) - 1, 0, kPresetCount - 1);
-    if (EditorGuiCombo("burst_preset", &presetIdx, kPresetNames, kPresetCount))
+    if (EditorGuiCombo("burst_preset", &presetIdx, presetNames.data(), kPresetCount))
     {
         preset = static_cast<EditorParticlePreset>(presetIdx + 1);
     }
@@ -915,7 +910,18 @@ void DrawBurstTesterTab(const ParticleUiContext &ctx, bool &clickArmed,
     {
         qrResetGpuParticles(ctx.instance);
     }
+    if (ImGui::Button("Clear Surface Stains", ImVec2(-1.0f, 0.0f)))
+    {
+        qrClearSurfaceStains(ctx.instance);
+    }
     ImGui::EndDisabled();
+
+    QrSurfaceStainStats stainStats = {};
+    if (ctx.instance != nullptr && qrGetSurfaceStainStats(ctx.instance, &stainStats) == QR_SUCCESS)
+    {
+        ImGui::Text("Surface Stains: %u / %u tiles",
+                    stainStats.activeTiles, stainStats.maxTiles);
+    }
 
     DrawParticleHdrBloomSection(ctx.runtime.settings, ctx.baselineSettings);
 }
@@ -999,6 +1005,44 @@ void DrawEmitterLightStyleStatus(const ParticleUiContext &ctx, const EditorParti
                        resolved, name, distUnits);
 }
 
+void DrawEmitterSurfaceStainsSection(EditorParticleEmitterDef &em, bool &dirty)
+{
+    EditorGuiSectionHeader("Surface Stains (Persistent PBR)",
+                           "Leave persistent wet/pigmented/hot stains where particles hit static geometry.");
+    dirty |= EditorGuiCheckbox("leave_surface_stain", &em.leaveStain);
+    if (!em.leaveStain)
+    {
+        return;
+    }
+
+    static constexpr const char *kStainKinds[7] = {
+        "None", "Blood", "Acid", "Water", "Lava", "Scorch", "Custom"
+    };
+    int32_t kindIdx = std::clamp(int32_t(em.stainKind), 0, 6);
+    if (EditorGuiCombo("stain_kind", &kindIdx, kStainKinds, 7))
+    {
+        em.stainKind = static_cast<QrSurfaceStainKind>(kindIdx);
+        dirty = true;
+    }
+    dirty |= EditorGuiSliderFloat("stain_radius", &em.stainRadiusUnits, 0.0f, 20.0f,
+                                  { false, true, "Radius in Quake units (0 = derive from particle size).",
+                                    "%.1f u" });
+    dirty |= EditorGuiSliderFloat("stain_opacity", &em.stainOpacity, 0.0f, 1.0f,
+                                  { false, true, nullptr, "%.2f" });
+    dirty |= EditorGuiSliderFloat("stain_wetness", &em.stainWetness, 0.0f, 1.0f,
+                                  { false, true, nullptr, "%.2f" });
+    dirty |= EditorGuiSliderFloat("stain_heat", &em.stainHeat, 0.0f, 1.0f,
+                                  { false, true, nullptr, "%.2f" });
+    if (EditorGuiColorHex("stain_color", em.stainColor))
+    {
+        if (em.preset == EditorParticlePreset::AcidSplash)
+        {
+            em.preset = EditorParticlePreset::Custom;
+        }
+        dirty = true;
+    }
+}
+
 void DrawEmitterLightStyleSection(const ParticleUiContext &ctx, EditorParticleEmitterDef &em,
                                   bool &dirty)
 {
@@ -1078,6 +1122,20 @@ void DrawEmitterQuickBurstButton(const ParticleUiContext &ctx, const EditorParti
     ImGui::EndDisabled();
 }
 
+void DrawEmitterList(const ParticleUiContext &ctx, int32_t &selectedIdx)
+{
+    for (size_t i = 0; i < ctx.runtime.particleEmitters.size(); i++)
+    {
+        const std::string itemLabel =
+            std::to_string(i) + ": " + ctx.runtime.particleEmitters[i].name + "##Emitter" + std::to_string(i);
+        if (ImGui::Selectable(itemLabel.c_str(), int32_t(i) == selectedIdx))
+        {
+            selectedIdx = static_cast<int32_t>(i);
+            ctx.gizmo.activeTarget = EditorApp::ParticleGizmoTarget::Emitter;
+        }
+    }
+}
+
 void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_t pickCluster)
 {
     const float placePos[3] = {
@@ -1101,16 +1159,7 @@ void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_
     }
     ImGui::EndDisabled();
 
-    for (size_t i = 0; i < ctx.runtime.particleEmitters.size(); i++)
-    {
-        const std::string itemLabel =
-            std::to_string(i) + ": " + ctx.runtime.particleEmitters[i].name + "##Emitter" + std::to_string(i);
-        if (ImGui::Selectable(itemLabel.c_str(), int32_t(i) == selectedIdx))
-        {
-            selectedIdx = static_cast<int32_t>(i);
-            ctx.gizmo.activeTarget = EditorApp::ParticleGizmoTarget::Emitter;
-        }
-    }
+    DrawEmitterList(ctx, selectedIdx);
 
     if (selectedIdx < 0 || size_t(selectedIdx) >= ctx.runtime.particleEmitters.size())
     {
@@ -1120,12 +1169,12 @@ void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_
     EditorParticleEmitterDef &em = ctx.runtime.particleEmitters[size_t(selectedIdx)];
     bool dirty = EditStringInput("Name##EmName", em.name);
     int32_t presetIdx = static_cast<int32_t>(em.preset);
-    static constexpr const char *kPresets[int32_t(EditorParticlePreset::Count)] = {
-        "Custom", "ExplosionSparks", "MetalStrikeSparks", "LightningConcreteHit",
-        "FireEmbers", "WindDust", "QuakeRetroShotgun", "QuakeRetroBlood",
-        "ElectricShortCircuit"
-    };
-    if (EditorGuiCombo("apply_preset", &presetIdx, kPresets, int32_t(EditorParticlePreset::Count)))
+    std::array<const char *, size_t(EditorParticlePreset::Count)> presetLabels = {};
+    for (int32_t i = 0; i < int32_t(EditorParticlePreset::Count); i++)
+    {
+        presetLabels[size_t(i)] = EditorParticlePresetLabel(static_cast<EditorParticlePreset>(i));
+    }
+    if (EditorGuiCombo("apply_preset", &presetIdx, presetLabels.data(), int32_t(EditorParticlePreset::Count)))
     {
         ApplyEditorParticlePreset(static_cast<EditorParticlePreset>(presetIdx), em);
         dirty = true;
@@ -1140,6 +1189,7 @@ void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_
     DrawEmitterQuickBurstButton(ctx, em);
     DrawEmitterTransformAndRates(em, dirty);
     DrawEmitterAppearanceAndPhysics(em, dirty);
+    DrawEmitterSurfaceStainsSection(em, dirty);
     DrawEmitterLightStyleSection(ctx, em, dirty);
     if (dirty)
     {

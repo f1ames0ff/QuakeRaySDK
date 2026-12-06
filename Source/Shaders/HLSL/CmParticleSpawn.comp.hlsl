@@ -80,6 +80,10 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
         jitterOffset = randDir * rad;
     }
 
+    const uint packedModeFlags =
+        (cmd.spawnRange.z & 0xFFu) |
+        (((cmd.spawnRange.z >> 8u) & GPU_PARTICLE_PUBLIC_FLAGS_MASK) << 8u);
+
     ShGpuParticle p;
     p.posAndAge      = float4(cmd.originAndJitter.xyz + jitterOffset, 0.0);
     p.velAndLife     = float4(dir * speed, life);
@@ -87,10 +91,11 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     p.colorEnd       = cmd.colorEnd;
     p.sizeAndStretch = float4(sizeStart, sizeEnd, cmd.lifeAndScale.w, cmd.emissionSpinClusterSeed.x);
     p.physics        = cmd.physics;
-    p.meta           = uint4(cmd.spawnRange.z, cmd.spawnRange.w, asuint(cmd.emissionSpinClusterSeed.z), gpuPcgHash(rng));
+    p.meta           = uint4(packedModeFlags, cmd.spawnRange.w, asuint(cmd.emissionSpinClusterSeed.z), gpuPcgHash(rng));
     p.spinData       = float4(2.0 * M_PI * gpuRand01(rng),
                               cmd.emissionSpinClusterSeed.y * (gpuRand01(rng) * 2.0 - 1.0),
                               0.0, 0.0);
+    p.stainConfig    = cmd.stainConfig;
 
     const uint slot = (ringBase + tid) % maxSlots;
     particlePool[slot] = p;

@@ -59,14 +59,17 @@ bool gpuParticleBucketIsAdditive(uint bucket)
     return bucket == GPU_PARTICLE_BUCKET_SPARK || bucket == GPU_PARTICLE_BUCKET_BILLBOARD_ADD;
 }
 
-#define GPU_PARTICLE_FLAG_COLLIDE_WORLD (1u << 0)
-#define GPU_PARTICLE_FLAG_REST_ON_FLOOR (1u << 1)
-#define GPU_PARTICLE_FLAG_VECTOR_FIELDS (1u << 2)
-#define GPU_PARTICLE_FLAG_SELF_LIT      (1u << 3)
-#define GPU_PARTICLE_FLAG_ADDITIVE      (1u << 4)
-#define GPU_PARTICLE_FLAG_RESTING         (1u << 5)
-#define GPU_PARTICLE_FLAG_RESTING_MOVABLE (1u << 6)
-#define GPU_PARTICLE_FLAG_RESTING_DYNAMIC (1u << 7)
+#define GPU_PARTICLE_FLAG_COLLIDE_WORLD   (1u << 0)
+#define GPU_PARTICLE_FLAG_REST_ON_FLOOR   (1u << 1)
+#define GPU_PARTICLE_FLAG_VECTOR_FIELDS   (1u << 2)
+#define GPU_PARTICLE_FLAG_SELF_LIT        (1u << 3)
+#define GPU_PARTICLE_FLAG_ADDITIVE        (1u << 4)
+#define GPU_PARTICLE_FLAG_LEAVE_STAIN     (1u << 14)
+#define GPU_PARTICLE_PUBLIC_FLAGS_MASK    0x7FFFu
+#define GPU_PARTICLE_FLAG_RESTING         (1u << 15)
+#define GPU_PARTICLE_FLAG_RESTING_MOVABLE (1u << 16)
+#define GPU_PARTICLE_FLAG_RESTING_DYNAMIC (1u << 17)
+#define GPU_PARTICLE_FLAG_STAINED_ONCE    (1u << 22)
 
 #define GPU_VECTOR_FIELD_LUT_3D         0u
 #define GPU_VECTOR_FIELD_CURL_NOISE     1u
@@ -89,6 +92,7 @@ struct ShGpuParticle
     float4 physics;
     uint4  meta;
     float4 spinData;
+    float4 stainConfig;
 };
 
 struct ShParticleBurstCmd
@@ -102,6 +106,7 @@ struct ShParticleBurstCmd
     float4 colorStart;
     float4 colorEnd;
     float4 emissionSpinClusterSeed;
+    float4 stainConfig;
 };
 
 struct ShVectorFieldVolume

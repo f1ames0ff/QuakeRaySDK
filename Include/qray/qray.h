@@ -42,7 +42,7 @@
     #define QR_ENUM_UINT32
 #endif
 
-#define QR_API_VERSION "1.08.0000"
+#define QR_API_VERSION "1.09.0000"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -751,8 +751,30 @@ typedef enum QrGpuParticleFlagBits
     QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT = 1u << 2,
     QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT = 1u << 3,
     QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT = 1u << 4,
+    QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT = 1u << 14,
 } QrGpuParticleFlagBits;
 typedef QrFlags QrGpuParticleFlags;
+
+typedef enum QrSurfaceStainKind QR_ENUM_UINT32
+{
+    QR_SURFACE_STAIN_NONE = 0,
+    QR_SURFACE_STAIN_BLOOD = 1,
+    QR_SURFACE_STAIN_ACID = 2,
+    QR_SURFACE_STAIN_WATER = 3,
+    QR_SURFACE_STAIN_LAVA = 4,
+    QR_SURFACE_STAIN_SCORCH = 5,
+    QR_SURFACE_STAIN_CUSTOM = 6,
+} QrSurfaceStainKind;
+
+typedef struct QrParticleStainParams
+{
+    QrSurfaceStainKind          kind;                   /* 0 = default/auto from particle settings */
+    float                       radius;                 /* meters; <= 0 = auto from particle size */
+    float                       opacity;                /* [0..1] pigment opacity */
+    float                       wetness;                /* [0..1] surface wetness */
+    float                       heat;                   /* [0..1] residual emissive heat */
+    QrFloat3D                   color;                  /* linear pigment RGB; zero = per-kind default (custom uses colorStart) */
+} QrParticleStainParams;
 
 /* All spatial values use meters and seconds in host-world coordinates. */
 typedef struct QrParticleBurstInfo
@@ -782,7 +804,28 @@ typedef struct QrParticleBurstInfo
     uint32_t                    cluster;                /* shifted PVS cluster or 0 */
     QrGpuParticleRenderMode     renderMode;
     QrGpuParticleFlags          flags;
+    QrParticleStainParams       stain;
 } QrParticleBurstInfo;
+
+typedef struct QrSurfaceStainInfo
+{
+    QrFloat3D                   position;               /* meters */
+    QrFloat3D                   normal;                 /* unit surface normal */
+    QrFloat3D                   velocity;               /* impact velocity in meters per second */
+    float                       radius;                 /* meters */
+    QrFloat3D                   color;                  /* linear pigment RGB */
+    float                       opacity;                /* [0..1] */
+    float                       wetness;                /* [0..1] */
+    float                       heat;                   /* [0..1] */
+    QrSurfaceStainKind          kind;
+    uint32_t                    seed;
+} QrSurfaceStainInfo;
+
+typedef struct QrSurfaceStainStats
+{
+    uint32_t                    activeTiles;
+    uint32_t                    maxTiles;
+} QrSurfaceStainStats;
 
 typedef enum QrParticleLightStyleMode QR_ENUM_UINT32
 {
@@ -866,6 +909,17 @@ QRAPI QrResult QRCONV qrSetVectorFieldVolumes(
     QrInstance                              qrInstance,
     uint32_t                                count,
     const QrVectorFieldVolume               *pVolumes);
+
+QRAPI QrResult QRCONV qrStampSurfaceStain(
+    QrInstance                              qrInstance,
+    const QrSurfaceStainInfo                *pStainInfo);
+
+QRAPI QrResult QRCONV qrClearSurfaceStains(
+    QrInstance                              qrInstance);
+
+QRAPI QrResult QRCONV qrGetSurfaceStainStats(
+    QrInstance                              qrInstance,
+    QrSurfaceStainStats                     *pOutStats);
 
 typedef struct QrDecalUploadInfo
 {

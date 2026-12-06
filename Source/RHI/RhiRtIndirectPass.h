@@ -27,6 +27,7 @@
 
 #include "RhiRtPrimaryPass.h"
 #include "RhiCloudShadowBinding.h"
+#include "RhiSurfaceStainBinding.h"
 
 namespace qray
 {
@@ -233,6 +234,15 @@ public:
         cloudShadowBinding.SetTexture(texture, sampler);
     }
 
+    void SetSurfaceStains(nvrhi::IBuffer *pCounters,
+                          nvrhi::IBuffer *pHashTable,
+                          nvrhi::ITexture *pAlbedo,
+                          nvrhi::ITexture *pSurface,
+                          nvrhi::ISampler *pSampler)
+    {
+        surfaceStainBinding.SetResources(pCounters, pHashTable, pAlbedo, pSurface, pSampler);
+    }
+
     // Set 5's one texture: the coordinator's wrap of the engine's BlueNoise image, mirroring
     // RhiSkyPass::SetGeometryBuffers. The handle has to satisfy the shader's contract
     // (`Texture2DArray<float4>`, `blueNoiseTextures.Load(int4(x, y, layer, 0))` with
@@ -332,6 +342,7 @@ public:
 
 private:
     rhi::RhiCloudShadowBinding cloudShadowBinding;
+    rhi::RhiSurfaceStainBinding surfaceStainBinding;
     // One entry per engine frame slot: every framebuffer image is a per-slot (swapped) image and the
     // vertex-data buffers are the slot's RHI copies, so neither the sets over them can be shared
     // across slots. Set 6 is not stored: its set belongs to the direct pass and is fetched per
@@ -367,6 +378,7 @@ private:
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
+    bool CreateRtPipeline();
 
     bool ValidateCreateBaseInputs();
     bool ValidateCreatePassDependencies();

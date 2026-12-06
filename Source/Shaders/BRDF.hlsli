@@ -108,7 +108,10 @@ float getFresnelSchlick(float n1, float n2, const float3 V, const float3 N)
     return lerp(R0, 1.0, pow(1.0 - abs(dot(N, V)), 5.0));
 }
 
-float D_GGX( float nm, float alpha )
+#define MIN_GGX_ROUGHNESS 0.005
+#define MIN_GGX_ALPHA 1e-4
+
+float D_GGX_Sin2( float nm, float sin2, float alpha )
 {
 #if SHIPPING_HACK
 #ifdef FORCE_EVALBRDF_GGX_LOOSE
@@ -119,7 +122,14 @@ float D_GGX( float nm, float alpha )
     const float alphaSq = square( alpha );
 
     nm = max( 0.0, nm );
-    return alphaSq / M_PI / square( nm * nm * ( alphaSq - 1 ) + 1 );
+    const float denom = max( sin2 + ( nm * nm ) * alphaSq, 1e-16 );
+    return alphaSq / ( M_PI * denom * denom );
+}
+
+float D_GGX( float nm, float alpha )
+{
+    nm = max( 0.0, nm );
+    return D_GGX_Sin2( nm, max( 0.0, ( 1.0 - nm ) * ( 1.0 + nm ) ), alpha );
 }
 
 float G1_GGX( float ns, float alpha )
@@ -127,11 +137,9 @@ float G1_GGX( float ns, float alpha )
     return 2 * ns * safePositiveRcp( ns * ( 2 - alpha ) + alpha );
 }
 
-#define MIN_GGX_ROUGHNESS 0.005
-
 float3 evalBRDFSmithGGX(const float3 n, const float3 v, const float3 l, float roughness, const float3 specularColor)
 {
-    const float alpha = max(square(roughness), MIN_GGX_ROUGHNESS);
+    const float alpha = max(square(roughness), MIN_GGX_ALPHA);
 
     const float nl = max(dot(n, l), 0);
 
@@ -145,7 +153,8 @@ float3 evalBRDFSmithGGX(const float3 n, const float3 v, const float3 l, float ro
     // glossy surfaces (roughness <= 0.5) keep full Fresnel.
     const float3 fresnelMax = max((float3)(1.0 - smoothstep(0.50, 1.0, roughness)), specularColor);
     const float3 F = specularColor + (fresnelMax - specularColor) * pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0);
-    const float D = D_GGX( dot( n, h ), alpha );
+    const float3 nCrossH = cross(n, h);
+    const float D = D_GGX_Sin2( dot( n, h ), dot( nCrossH, nCrossH ), alpha );
 
     float G2Modif;
     {
@@ -161,7 +170,7 @@ float3 evalBRDFSmithGGX(const float3 n, const float3 v, const float3 l, float ro
 
 float3 sampleGGXVNDF(const float3 v, float alpha, float u1, float u2, out float oneOverPdf)
 {
-    alpha = max( alpha, MIN_GGX_ROUGHNESS );
+    alpha = max( alpha, MIN_GGX_ALPHA );
 
     u1 *= 0.98;
     u2 *= 0.98;
@@ -185,7 +194,7 @@ float3 sampleGGXVNDF(const float3 v, float alpha, float u1, float u2, out float 
 
     {
         const float nm = Ne.z;
-        const float D = D_GGX( nm, alpha );
+        const float D = D_GGX_Sin2( nm, Ne.x * Ne.x + Ne.y * Ne.y, alpha );
 
         const float nv = v.z;
         const float G1 = G1_GGX( nv, alpha );
@@ -198,7 +207,7 @@ float3 sampleGGXVNDF(const float3 v, float alpha, float u1, float u2, out float 
 
 float3 sampleSmithGGX(const float3 n, const float3 v, float roughness, float u1, float u2, out float oneOverPdf)
 {
-    const float alpha = max(square(roughness), MIN_GGX_ROUGHNESS);
+    const float alpha = max(square(roughness), MIN_GGX_ALPHA);
     const float3x3 basis = getONB(n);
 
     const float3 ve = mul(transpose(basis), v);
@@ -221,7 +230,7 @@ float evalSpecularBouncePdf(const float3 n, const float3 v, float roughness, con
         return 0.0;
     }
 
-    const float alpha = max(square(roughness), MIN_GGX_ROUGHNESS);
+    const float alpha = max(square(roughness), MIN_GGX_ALPHA);
 
     const float3 m = normalize(v + l);
     const float nm = dot(n, m);
@@ -231,7 +240,8 @@ float evalSpecularBouncePdf(const float3 n, const float3 v, float roughness, con
         return 0.0;
     }
 
-    const float D = D_GGX(nm, alpha);
+    const float3 nCrossM = cross(n, m);
+    const float D = D_GGX_Sin2(nm, dot(nCrossM, nCrossM), alpha);
     const float G1 = G1_GGX(nv, alpha);
 
     return G1 * D / (4.0 * nv);

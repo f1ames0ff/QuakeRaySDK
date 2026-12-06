@@ -289,6 +289,32 @@ QrParticleLightStyleMode ParseLightStyleModeName(std::string_view val)
     return QR_PARTICLE_LIGHT_STYLE_NONE;
 }
 
+QrSurfaceStainKind ParseSurfaceStainKindName(std::string_view val)
+{
+    static constexpr struct
+    {
+        const char *name;
+        QrSurfaceStainKind kind;
+    } kKinds[] = {
+        { "none", QR_SURFACE_STAIN_NONE },
+        { "blood", QR_SURFACE_STAIN_BLOOD },
+        { "acid", QR_SURFACE_STAIN_ACID },
+        { "water", QR_SURFACE_STAIN_WATER },
+        { "lava", QR_SURFACE_STAIN_LAVA },
+        { "scorch", QR_SURFACE_STAIN_SCORCH },
+        { "custom", QR_SURFACE_STAIN_CUSTOM },
+    };
+    val = UnquoteSv(val);
+    for (const auto &entry : kKinds)
+    {
+        if (val == entry.name)
+        {
+            return entry.kind;
+        }
+    }
+    return QR_SURFACE_STAIN_NONE;
+}
+
 int32_t ParseLightStyleIndex(std::string_view val)
 {
     static constexpr const char *kStyleNames[] = {
@@ -405,6 +431,13 @@ void ApplyEmitterField(std::string_view key, std::string_view val, EditorParticl
         { "light_style", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleIndex = ParseLightStyleIndex(v); } },
         { "light_style_threshold", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleThreshold = ParseFloatValue(v, d.lightStyleThreshold); } },
         { "light_style_cooldown", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleCooldown = ParseFloatValue(v, d.lightStyleCooldown); } },
+        { "leave_stain", [](EditorParticleEmitterDef &d, std::string_view v) { d.leaveStain = ParseBoolValue(v, d.leaveStain); } },
+        { "stain_kind", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainKind = ParseSurfaceStainKindName(v); } },
+        { "stain_radius", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainRadiusUnits = ParseFloatValue(v, d.stainRadiusUnits); } },
+        { "stain_opacity", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainOpacity = ParseFloatValue(v, d.stainOpacity); } },
+        { "stain_wetness", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainWetness = ParseFloatValue(v, d.stainWetness); } },
+        { "stain_heat", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainHeat = ParseFloatValue(v, d.stainHeat); } },
+        { "stain_color", [](EditorParticleEmitterDef &d, std::string_view v) { ParseFloatArray(v, d.stainColor, 3); } },
     };
     ApplyYamlBinding(kBindings, key, val, dst);
 }
@@ -560,6 +593,13 @@ struct PresetTemplate
     bool affectedByFields;
     bool selfLit;
     bool additiveBlend;
+    bool leaveStain;
+    QrSurfaceStainKind stainKind;
+    float stainRadiusUnits;
+    float stainOpacity;
+    float stainWetness;
+    float stainHeat;
+    float stainColor[3];
 };
 
 constexpr PresetTemplate kPresetTemplates[] = {
@@ -569,6 +609,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.15f, 0.7f, 0.58f, 0.25f,
         { 1.0f, 0.76f, 0.28f, 1.0f }, { 1.0f, 0.14f, 0.02f, 0.0f },
         32.0f, 0.0f, true, false, true, true, true,
+        false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f },
     },
     {
         EditorParticlePreset::MetalStrikeSparks, QR_GPU_PARTICLE_RENDER_SPARK,
@@ -576,6 +617,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.25f, 0.4f, 0.72f, 0.15f,
         { 1.0f, 0.92f, 0.65f, 1.0f }, { 1.0f, 0.30f, 0.04f, 0.0f },
         26.0f, 0.0f, true, false, true, true, true,
+        false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f },
     },
     {
         EditorParticlePreset::LightningConcreteHit, QR_GPU_PARTICLE_RENDER_DEBRIS_3D,
@@ -583,6 +625,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.35f, 0.35f, 0.35f, 0.65f,
         { 0.24f, 0.22f, 0.19f, 1.0f }, { 0.16f, 0.15f, 0.13f, 1.0f },
         0.0f, 6.0f, true, true, false, false, false,
+        false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f },
     },
     {
         EditorParticlePreset::FireEmbers, QR_GPU_PARTICLE_RENDER_SPARK,
@@ -590,6 +633,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         -0.18f, 0.9f, 0.40f, 0.25f,
         { 1.0f, 0.55f, 0.14f, 1.0f }, { 0.95f, 0.12f, 0.02f, 0.0f },
         10.0f, 0.0f, true, false, true, true, true,
+        false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f },
     },
     {
         EditorParticlePreset::WindDust, QR_GPU_PARTICLE_RENDER_BILLBOARD,
@@ -597,6 +641,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         0.02f, 0.7f, 0.10f, 0.50f,
         { 0.85f, 0.82f, 0.76f, 0.35f }, { 0.75f, 0.72f, 0.68f, 0.0f },
         0.0f, 1.5f, true, false, true, false, false,
+        false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f },
     },
     {
         EditorParticlePreset::QuakeRetroShotgun, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE,
@@ -604,13 +649,15 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.15f, 0.45f, 0.40f, 0.62f,
         { 0.72f, 0.66f, 0.54f, 1.0f }, { 0.58f, 0.52f, 0.42f, 1.0f },
         0.0f, 0.0f, true, true, false, false, false,
+        false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f },
     },
     {
         EditorParticlePreset::QuakeRetroBlood, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE,
         42.0f, 0.0f, 32u, 80.0f, 220.0f, 2.2f, 4.0f, 1.00f, 0.0f, 5.0f, 8.0f,
         1.15f, 0.40f, 0.25f, 0.75f,
-        { 0.62f, 0.04f, 0.03f, 1.0f }, { 0.42f, 0.02f, 0.02f, 1.0f },
+        { 0.205f, 0.002f, 0.0015f, 1.0f }, { 0.110f, 0.0008f, 0.0005f, 1.0f },
         0.0f, 0.0f, true, true, false, false, false,
+        true, QR_SURFACE_STAIN_BLOOD, 6.5f, 0.45f, 0.85f, 0.0f, { 0.045f, 0.0015f, 0.0012f },
     },
     {
         EditorParticlePreset::ElectricShortCircuit, QR_GPU_PARTICLE_RENDER_SPARK,
@@ -618,6 +665,47 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.30f, 0.45f, 0.72f, 0.18f,
         { 0.72f, 0.94f, 1.0f, 1.0f }, { 0.22f, 0.52f, 1.0f, 0.0f },
         44.0f, 0.0f, true, false, true, true, true,
+        false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f },
+    },
+    {
+        EditorParticlePreset::AcidSplash, QR_GPU_PARTICLE_RENDER_LIQUID,
+        46.0f, 0.0f, 36u, 70.0f, 210.0f, 2.4f, 4.6f, 0.65f, 0.015f, 1.2f, 2.6f,
+        1.15f, 0.35f, 0.20f, 0.65f,
+        { 0.10f, 0.38f, 0.05f, 0.95f }, { 0.035f, 0.14f, 0.015f, 0.85f },
+        1.0f, 0.0f, true, true, true, false, false,
+        true, QR_SURFACE_STAIN_ACID, 6.5f, 0.40f, 0.75f, 0.0f, { 0.009f, 0.0375f, 0.0025f },
+    },
+    {
+        EditorParticlePreset::WaterSplash, QR_GPU_PARTICLE_RENDER_LIQUID,
+        52.0f, 0.0f, 48u, 75.0f, 240.0f, 2.6f, 5.0f, 0.55f, 0.018f, 1.0f, 2.2f,
+        1.15f, 0.30f, 0.25f, 0.45f,
+        { 0.72f, 0.88f, 1.0f, 0.72f }, { 0.55f, 0.78f, 0.95f, 0.35f },
+        0.0f, 0.0f, true, false, true, false, false,
+        true, QR_SURFACE_STAIN_WATER, 10.0f, 0.0f, 0.95f, 0.0f, { 0.0f, 0.0f, 0.0f },
+    },
+    {
+        EditorParticlePreset::WaterDrip, QR_GPU_PARTICLE_RENDER_LIQUID,
+        6.0f, 4.0f, 8u, 8.0f, 28.0f, 1.4f, 2.2f, 0.80f, 0.025f, 1.6f, 3.2f,
+        1.0f, 0.15f, 0.15f, 0.40f,
+        { 0.76f, 0.90f, 1.0f, 0.78f }, { 0.60f, 0.80f, 0.95f, 0.45f },
+        0.0f, 0.0f, true, false, false, false, false,
+        true, QR_SURFACE_STAIN_WATER, 6.0f, 0.0f, 0.78f, 0.0f, { 0.0f, 0.0f, 0.0f },
+    },
+    {
+        EditorParticlePreset::WeatherRain, QR_GPU_PARTICLE_RENDER_SPARK,
+        5.0f, 180.0f, 96u, 380.0f, 520.0f, 0.9f, 1.6f, 0.75f, 0.045f, 0.8f, 1.8f,
+        1.0f, 0.08f, 0.08f, 0.30f,
+        { 0.72f, 0.84f, 0.96f, 0.45f }, { 0.60f, 0.76f, 0.92f, 0.15f },
+        0.0f, 0.0f, true, false, true, false, false,
+        true, QR_SURFACE_STAIN_WATER, 8.0f, 0.0f, 0.45f, 0.0f, { 0.0f, 0.0f, 0.0f },
+    },
+    {
+        EditorParticlePreset::LavaSplash, QR_GPU_PARTICLE_RENDER_LIQUID,
+        42.0f, 0.0f, 32u, 65.0f, 195.0f, 2.4f, 4.4f, 0.60f, 0.015f, 1.2f, 2.6f,
+        1.15f, 0.35f, 0.20f, 0.75f,
+        { 0.85f, 0.08f, 0.006f, 1.0f }, { 0.18f, 0.012f, 0.002f, 0.85f },
+        6.0f, 0.0f, true, true, true, true, false,
+        true, QR_SURFACE_STAIN_LAVA, 7.0f, 0.42f, 0.0f, 1.0f, { 0.065f, 0.058f, 0.052f },
     },
 };
 
@@ -666,6 +754,16 @@ void AppendEmitterYaml(std::string &out, const EditorParticleEmitterDef &e)
         out += "      light_style: " + std::to_string(e.lightStyleIndex) + "\n";
         out += "      light_style_threshold: " + FormatFloatCompact(e.lightStyleThreshold) + "\n";
         out += "      light_style_cooldown: " + FormatFloatCompact(e.lightStyleCooldown) + "\n";
+    }
+    if (e.leaveStain)
+    {
+        out += "      leave_stain: 1\n";
+        out += std::string("      stain_kind: ") + EditorSurfaceStainKindLabel(e.stainKind) + "\n";
+        out += "      stain_radius: " + FormatFloatCompact(e.stainRadiusUnits) + "\n";
+        out += "      stain_opacity: " + FormatFloatCompact(e.stainOpacity) + "\n";
+        out += "      stain_wetness: " + FormatFloatCompact(e.stainWetness) + "\n";
+        out += "      stain_heat: " + FormatFloatCompact(e.stainHeat) + "\n";
+        out += "      stain_color: " + FormatVec(e.stainColor, 3) + "\n";
     }
 }
 
@@ -902,9 +1000,23 @@ const char *EditorParticlePresetLabel(EditorParticlePreset preset)
         "QuakeRetroShotgun",
         "QuakeRetroBlood",
         "ElectricShortCircuit",
+        "AcidSplash",
+        "WaterSplash",
+        "WaterDrip",
+        "WeatherRain",
+        "LavaSplash",
     };
     const uint32_t idx = uint32_t(preset);
     return idx < std::size(kLabels) ? kLabels[idx] : "Custom";
+}
+
+const char *EditorSurfaceStainKindLabel(QrSurfaceStainKind kind)
+{
+    static constexpr const char *kLabels[] = {
+        "none", "blood", "acid", "water", "lava", "scorch", "custom"
+    };
+    const uint32_t idx = uint32_t(kind);
+    return idx < std::size(kLabels) ? kLabels[idx] : "none";
 }
 
 const char *EditorParticleRenderModeLabel(QrGpuParticleRenderMode mode)
@@ -1006,6 +1118,19 @@ void ApplyEditorParticlePreset(EditorParticlePreset preset, EditorParticleEmitte
         ioDef.affectedByVectorFields = t.affectedByFields;
         ioDef.selfLit = t.selfLit;
         ioDef.additiveBlend = t.additiveBlend;
+        ioDef.leaveStain = t.leaveStain;
+        ioDef.stainKind = t.stainKind;
+        ioDef.stainRadiusUnits = t.stainRadiusUnits;
+        ioDef.stainOpacity = t.stainOpacity;
+        ioDef.stainWetness = t.stainWetness;
+        ioDef.stainHeat = t.stainHeat;
+        std::copy_n(t.stainColor, 3, ioDef.stainColor);
+        if (preset == EditorParticlePreset::WaterDrip || preset == EditorParticlePreset::WeatherRain)
+        {
+            ioDef.direction[0] = 0.0f;
+            ioDef.direction[1] = 0.0f;
+            ioDef.direction[2] = -1.0f;
+        }
         if (preset == EditorParticlePreset::ElectricShortCircuit)
         {
             ioDef.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST;
@@ -1058,7 +1183,19 @@ QrParticleBurstInfo BuildEditorBurstQuakeUnits(const EditorParticleEmitterDef &d
                 (def.restOnFloor ? QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT : 0u) |
                 (def.affectedByVectorFields ? QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT : 0u) |
                 (def.selfLit ? QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT : 0u) |
-                (def.additiveBlend ? QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT : 0u);
+                (def.additiveBlend ? QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT : 0u) |
+                (def.leaveStain ? QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT : 0u);
+    if (def.leaveStain)
+    {
+        out.stain.kind = def.stainKind;
+        out.stain.radius = std::max(0.0f, def.stainRadiusUnits);
+        out.stain.opacity = std::clamp(def.stainOpacity, 0.0f, 1.0f);
+        out.stain.wetness = std::clamp(def.stainWetness, 0.0f, 1.0f);
+        out.stain.heat = std::clamp(def.stainHeat, 0.0f, 1.0f);
+        out.stain.color.data[0] = std::clamp(def.stainColor[0], 0.0f, 1.0f);
+        out.stain.color.data[1] = std::clamp(def.stainColor[1], 0.0f, 1.0f);
+        out.stain.color.data[2] = std::clamp(def.stainColor[2], 0.0f, 1.0f);
+    }
     return out;
 }
 

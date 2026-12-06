@@ -185,12 +185,13 @@ float smokeLightWeight(const ShLightEncoded e, const float3 p)
     return intensity * radius2 / (dist2 + radius2 + 6.25e-4);
 }
 
-float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed, const float strength, const float minLight)
+float3 smokeLightAtEx(const float3 worldPos, const uint cluster, const float seed, const float strength, const float minLight, out float outSunVis)
 {
     const float3 toViewer = safeNormalize(globalUniform.cameraPosition.xyz - worldPos);
     const float2 rnd      = float2(smokeHash(float3(seed, 1.7, 3.1)), smokeHash(float3(seed, 5.3, 7.9)));
 
     float3 light = (float3)0.0;
+    outSunVis    = 0.0;
 
     if (globalUniform.directionalLightExists != 0 && q2ClusterSeesSky(cluster))
     {
@@ -207,6 +208,7 @@ float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed,
             if (smokeVisible(worldPos, toSun, distance))
             {
                 light += sunSample.color * sunSample.dw * smokePhase(toSun, toViewer);
+                outSunVis = 1.0;
             }
         }
     }
@@ -263,6 +265,12 @@ float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed,
     }
 
     return max(light * strength, (float3)minLight);
+}
+
+float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed, const float strength, const float minLight)
+{
+    float unusedSunVis = 0.0;
+    return smokeLightAtEx(worldPos, cluster, seed, strength, minLight, unusedSunVis);
 }
 
 float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed)
