@@ -344,7 +344,8 @@ void VertexCollector::BeginCollecting( bool isStatic )
 
 uint32_t VertexCollector::AddGeometry( uint32_t                         frameIndex,
                                        const QrGeometryUploadInfo&      info,
-                                       std::span< MaterialTextures, 3 > materials )
+                                       std::span< MaterialTextures, 3 > materials,
+                                       bool                             waterNormalsPreSmoothed )
 {
     typedef VertexCollectorFilterTypeFlagBits FT;
     const VertexCollectorFilterTypeFlags      geomFlags =
@@ -396,7 +397,7 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
     curTransformCount += 1;
 
     assert( stagingVertBuffer.IsMapped() );
-    CopyDataToStaging( info, vertIndex );
+    CopyDataToStaging( info, vertIndex, waterNormalsPreSmoothed );
 
     if( useIndices )
     {
@@ -524,7 +525,7 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
     return simpleIndex;
 }
 
-void VertexCollector::CopyDataToStaging(const QrGeometryUploadInfo &info, uint32_t vertIndex)
+void VertexCollector::CopyDataToStaging(const QrGeometryUploadInfo &info, uint32_t vertIndex, bool waterNormalsPreSmoothed)
 {
     assert( ( uint64_t( vertIndex ) + info.vertexCount ) * sizeof( ShVertex ) <= vertBuffer->GetSize() );
 
@@ -550,7 +551,7 @@ void VertexCollector::CopyDataToStaging(const QrGeometryUploadInfo &info, uint32
         }
     }
 
-    if( ShouldSmoothWaterGeometry( info ) )
+    if( !waterNormalsPreSmoothed && ShouldSmoothWaterGeometry( info ) )
     {
         ApplyWaterSmoothNormalsToStaging( info, pDst );
     }

@@ -58,12 +58,14 @@ public:
 
 
     void BeginStaticGeometry();
-    uint32_t AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info);
+    uint32_t AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                               bool waterNormalsPreSmoothed = false);
     void SubmitStaticGeometry();
     void ResetStaticGeometry();
 
     void BeginDynamicGeometry(VkCommandBuffer cmd, uint32_t frameIndex);
-    uint32_t AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info);
+    uint32_t AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                bool waterNormalsPreSmoothed = false);
 
 
     void UpdateStaticMovableTransform(uint32_t simpleIndex, const QrUpdateTransformInfo &updateInfo);

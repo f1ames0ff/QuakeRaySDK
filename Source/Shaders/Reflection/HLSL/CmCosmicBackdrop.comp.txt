@@ -1,0 +1,34 @@
+# Format: 1
+# Toolchain: dxc libdxcompiler.so: 1.9(dev;5049-d72f75ee); spirv-dis SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee9
+=== block set 0 binding 1
+
+[0] offset 0 array[18](v4(float32)) stride 16
+[1] offset 288 v4(float32)
+[2] offset 304 v4(float32)
+[3] offset 320 v4(float32)
+[4] offset 336 v4(float32)
+[5] offset 352 v4(float32)
+[6] offset 368 array[4](v4(float32)) stride 16
+[7] offset 432 array[4](v4(float32)) stride 16
+[8] offset 496 array[4](v4(float32)) stride 16
+[9] offset 560 array[4](v4(float32)) stride 16
+[10] offset 624 array[4](v4(float32)) stride 16
+[11] offset 688 array[4](v4(float32)) stride 16
+=== builtin GlobalInvocationId
+v3(int32)
+=== capability ImageQuery
+declared
+=== capability Shader
+declared
+=== descriptor set 0 binding 0
+image:2D:0:1:0:2:Rgba16f
+=== descriptor set 0 binding 0: storage class
+UniformConstant
+=== descriptor set 0 binding 1
+struct
+=== descriptor set 0 binding 1: storage class
+Uniform
+=== entry point
+GLCompute main
+=== workgroup size
+16 16 1
