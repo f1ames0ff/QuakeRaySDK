@@ -33,7 +33,7 @@ bool isRightOutOfBounds(int checkerboardPix_X)
         checkerboardPix_X == (int)globalUniform.renderWidth - 1;
 }
 
-float3 resolveCheckerboard( Texture2D<float4> src, const int2 regularPix, const int2 checkerboardPix, const float3 center )
+float3 resolveCheckerboard( Texture2D<uint4> src, const int2 regularPix, const int2 checkerboardPix, const float3 center )
 {
     const int height = (int)globalUniform.renderHeight;
     float3 accum = (float3)0.0;
@@ -41,22 +41,22 @@ float3 resolveCheckerboard( Texture2D<float4> src, const int2 regularPix, const 
 
     if (!isLeftOutOfBounds(checkerboardPix.x))
     {
-        accum += src.Load(int3(regularPix + int2(-1, 0), 0)).rgb;
+        accum += decodeE5B9G9R9(src.Load(int3(regularPix + int2(-1, 0), 0)).r);
         weightSum += 1.0;
     }
     if (!isRightOutOfBounds(checkerboardPix.x))
     {
-        accum += src.Load(int3(regularPix + int2(1, 0), 0)).rgb;
+        accum += decodeE5B9G9R9(src.Load(int3(regularPix + int2(1, 0), 0)).r);
         weightSum += 1.0;
     }
     if (regularPix.y + 1 < height)
     {
-        accum += src.Load(int3(regularPix + int2(0, 1), 0)).rgb;
+        accum += decodeE5B9G9R9(src.Load(int3(regularPix + int2(0, 1), 0)).r);
         weightSum += 1.0;
     }
     if (regularPix.y - 1 >= 0)
     {
-        accum += src.Load(int3(regularPix + int2(0, -1), 0)).rgb;
+        accum += decodeE5B9G9R9(src.Load(int3(regularPix + int2(0, -1), 0)).r);
         weightSum += 1.0;
     }
 
@@ -66,7 +66,7 @@ float3 resolveCheckerboard( Texture2D<float4> src, const int2 regularPix, const 
 
 float4 sampleGlassLayer(int2 pix, bool reflection)
 {
-    return float4(framebufScreenEmisRT_Sampled.Load(int3(pix, 0)).rgb, framebufDepthNdc.Load(pix).r);
+    return float4(texelFetchScreenEmisRT(pix), framebufDepthNdc.Load(pix).r);
 }
 
 #include "GlassLayers.hlsli"
@@ -83,8 +83,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     float3 hdr  = framebufPreFinal_Sampled.Load(int3( pix, 0 )).rgb;
-    float3 emis = framebufScreenEmisRT_Sampled.Load(int3( pix, 0 )).rgb;
-    float3 fog  = framebufAcidFogRT_Sampled.Load(int3( pix, 0 )).rgb;
+    float3 emis = texelFetchScreenEmisRT(pix);
+    float3 fog  = texelFetchAcidFogRT(pix);
 
     const float glass = framebufQ2GlassFilter_Sampled.Load(int3(checkerboardPix, 0)).a;
     /* The traced particle stand-ins' layer, composited here on purpose: this pass runs right after
@@ -115,5 +115,5 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     framebufFinal[pix] = float4( hdr, 0 );
     framebufScreenEmission[pix] = float4( emis, 0 );
-    framebufAcidFog[pix] = float4( fog, 0 );
+    imageStoreAcidFog(pix, max(fog, (float3)0.0));
 }

@@ -27,59 +27,181 @@
 #define DESC_SET_RAY_STATS 11
 #define DESC_SET_CLOUD_SHADOW 12
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_DIRECT)
+#define Q2_RNG_CELL_SELECT 200
+
+// Direct lighting. Without ReSTIR this is the whole pass (grid / cluster NEE plus a separate sun
+// ray). With ReSTIR it is dispatch 2 of 2, after RtRaygenDirectInitial.rgen has written every
+// pixel's initial+temporal reservoir (canonical sample already shadow-tested) to the intermediate
+// slot: it merges two current-frame spatial neighbours, traces the winner (or reuses the
+// canonical test when the winner is the canonical light), shades it and writes the final slot.
+// The sun is one of the reservoir's candidates there, so it shares the single shadow ray and the
+// single contact march instead of adding its own.
+
 #include "RaygenCommon.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Q2LightLists.hlsli"
 #include "GlobalLightSampling.hlsli"
+#include "RestirSampling.hlsli"
 #include "SubsurfaceTranslucency.hlsli"
+#include "DirectRestirShading.hlsli"
 
-#define Q2_RNG_CELL_SELECT 200
-#define Q2_RNG_LIGHT_POINT 208
-#define Q2_RNG_LIGHT_MEMBER 216
-#define Q2_RNG_SUN_DISK 212
-
-#define Q2_DIRECT_MAX_SPHERE_SOLID_ANGLE (2.0 * M_PI)
-
-[shader("raygeneration")]
-void main()
+struct DirectAccum
 {
-    const int2 pix = (int2)DispatchRaysIndex().xy;
+    float3 diffuse;
+    float3 specular;
+    float  specHitDistSum;
+    float  specHitLumSum;
+};
 
-    const uint seed = framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
-
-    const Surface surf = fetchGbufferSurface(pix);
-
-    if (surf.isSky)
+// One shaded light sample: diffuse takes the shadow-ray visibility and the screen contact march,
+// specular only the visibility (the march is a diffuse micro-occlusion term). Mirror surfaces take
+// their direct specular analytically in shadeMirrorDirectSpecular.
+void accumulateDirectSample(inout DirectAccum acc, const int2 pix, const Surface surf,
+                            const LightSample light, const float3 vis, const float contactDist,
+                            const float oneOverPdf, const float hitDist,
+                            const bool isMirrorSurface)
+{
+    const float contactVis = (getLuminance(vis) > 0.0 && contactDist > 1e-4)
+        ? traceScreenContactShadow(pix, surf.instCustomIndex,
+                                   safeNormalize(light.position - surf.position), contactDist)
+        : 1.0;
+    if (isMirrorSurface)
     {
-        framebufUnfilteredDirect[pix] = (uint4)0;
-        framebufUnfilteredSpecular[pix] = (uint4)0;
-        framebufViewDirection[pix] = float4(-surf.toViewerDir, -1.0);
+        float3 d = (float3)0.0;
+        shadeDiffuse(surf, light, oneOverPdf, d);
+        acc.diffuse += d * (vis * contactVis);
         return;
     }
 
-    const bool useGlobalRestir = globalUniform.restirParams.x != 0u;
-    const bool isGradient = useGlobalRestir ? false : q2GetIsGradient(pix);
-    const uint cluster = framebufQ2Cluster_Sampled.Load(int3(pix, 0)).r;
+    float3 d, s;
+    shade(surf, light, oneOverPdf, d, s);
+    const float3 specContrib = s * vis;
+    acc.diffuse += d * (vis * contactVis);
+    acc.specular += specContrib;
+    const float specLum = getLuminance(specContrib);
+    acc.specHitDistSum += hitDist * specLum;
+    acc.specHitLumSum += specLum;
+}
 
-    const float metallic = framebufMetallicRoughness_Sampled.Load(int3(pix, 0)).x;
-    const float ndotv = max(dot(surf.normal, surf.toViewerDir), 0.0);
-    const float f0Lum = lerp(BRDF_MIN_SPECULAR_COLOR, 0.85, metallic);
-    const float fresnelLum = f0Lum + (1.0 - f0Lum) * pow(1.0 - ndotv, 5.0);
-    const float diffLum = (1.0 - metallic) * 0.5;
-    const float alpha = square(surf.roughness);
-    const float phongExp = min(q2RoughnessSquareToSpecPower(alpha), 256.0);
-    const float phongScale = min(100.0, 1.0 / (M_PI * max(alpha * alpha, 1e-4)));
-    const float phongWeight = clamp(fresnelLum / max(fresnelLum + diffLum, 1e-4), 0.05, 0.92);
-    const bool isMirrorSurface = (surf.roughness <= 0.025);
+void shadeMirrorDirectSpecular(inout DirectAccum acc, const Surface surf, const int gridCell)
+{
     const float3 mirrorR = reflect(-surf.toViewerDir, surf.normal);
-    const float mirrorAlpha = max(alpha, MIN_GGX_ALPHA);
+    if (!(dot(surf.normal, mirrorR) > 0.0 && dot(surf.normalGeom, mirrorR) > 0.0))
+    {
+        return;
+    }
 
-    float3 directDiffuse = (float3)0.0;
-    float3 directSpecular = (float3)0.0;
-    float directSpecHitDistSum = 0.0;
-    float directSpecHitLumSum = 0.0;
-    const float4 sssData = framebufQ2Subsurface_Sampled.Load(int3(pix, 0));
+    const float ndotv = max(dot(surf.normal, surf.toViewerDir), 0.0);
+    const float mirrorAlpha = max(square(surf.roughness), MIN_GGX_ALPHA);
 
+    const uint mirrorLightTotal = q2IsLightGridCellPopulated(gridCell)
+        ? min(q2GetLightGridCount(gridCell), 64u)
+        : 0u;
+
+    for (uint mi = 0u; mi < mirrorLightTotal; mi++)
+    {
+        const uint li = q2GetLightGridLight(gridCell, mi);
+        if (li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
+            li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
+        {
+            continue;
+        }
+
+        const ShLightEncoded encoded = lightSources[li];
+        const uint mLightType = encoded.lightType;
+        if (mLightType != LIGHT_TYPE_SPHERE && mLightType != LIGHT_TYPE_SPOT)
+        {
+            continue;
+        }
+
+        float3 spCenter;
+        float spRadius;
+        float3 spColor;
+        float3 spotDir = (float3)0.0;
+        float spotCosInner = 1.0;
+        float spotCosOuter = 0.0;
+        if (mLightType == LIGHT_TYPE_SPHERE)
+        {
+            const SphereLight sp = decodeAsSphereLight(encoded);
+            spCenter = sp.center;
+            spRadius = max(sp.radius, 1e-4);
+            spColor = sp.color;
+        }
+        else
+        {
+            const SpotLight sp = decodeAsSpotLight(encoded);
+            spCenter = sp.center;
+            spRadius = max(sp.radius, 1e-4);
+            spColor = sp.color;
+            spotDir = sp.direction;
+            spotCosInner = sp.cosAngleInner;
+            spotCosOuter = sp.cosAngleOuter;
+        }
+
+        const float3 toCenter = spCenter - surf.position;
+        const float tProj = dot(toCenter, mirrorR);
+        const float distAxis = sqrt(max(0.0, dot(toCenter, toCenter) - tProj * tProj));
+        const float edgeFeather = max(spRadius * 0.04, max(tProj, 0.0) * 2.5 * mirrorAlpha);
+        float hitMask = (tProj > 0.0)
+            ? (1.0 - smoothstep(max(spRadius - edgeFeather, 0.0), spRadius + edgeFeather, distAxis))
+            : 0.0;
+        if (mLightType == LIGHT_TYPE_SPOT && hitMask > 0.0)
+        {
+            hitMask *= getSpotFactor(dot(-mirrorR, spotDir), spotCosInner, spotCosOuter);
+        }
+        if (hitMask > 0.0 && getLuminance(spColor) > 0.0)
+        {
+            const float hitAlong = max(tProj - sqrt(max(spRadius * spRadius - distAxis * distAxis, 0.0)), 0.01);
+            const float3 P_hit = surf.position + mirrorR * hitAlong;
+            const float3 specVis = traceVisibility(surf, P_hit, li);
+            rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
+            const float3 specContrib = getFresnelSchlick(ndotv, surf.specularColor) * boostChroma(spColor) * hitMask * specVis;
+            acc.specular += specContrib;
+            const float specLum = getLuminance(specContrib);
+            acc.specHitDistSum += min(hitAlong, Q2_MAX_VIEW_DIR_HIT_DIST) * specLum;
+            acc.specHitLumSum += specLum;
+        }
+    }
+
+    if (globalUniform.directionalLightExists != 0 && q2ClusterSeesSky(surf.cluster))
+    {
+        const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
+        const float3 toSun = -sun.direction;
+        const float cosAngle = dot(toSun, mirrorR);
+        const float sunAngRad = max(0.01, sun.angularRadius);
+        const float sinSunRad = sin(sunAngRad);
+        const float sinAngle = sqrt(max(0.0, 1.0 - cosAngle * cosAngle));
+        const float sunFeather = max(sinSunRad * 0.08, 2.5 * mirrorAlpha);
+        const float sunMask = (cosAngle > 0.0)
+            ? (1.0 - smoothstep(max(sinSunRad - sunFeather, 0.0), sinSunRad + sunFeather, sinAngle))
+            : 0.0;
+        if (sunMask > 0.0)
+        {
+            LightSample mirrorSunLight;
+            mirrorSunLight.position = surf.position + mirrorR * MAX_RAY_LENGTH;
+            mirrorSunLight.color = sun.color;
+            mirrorSunLight.dw = 1.0;
+            bool mirrorSunTraced = false;
+            const float3 mirrorSunVis = traceSunVisibility(surf, mirrorSunLight, mirrorSunTraced);
+            if (mirrorSunTraced)
+            {
+                rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
+            }
+            const float3 sunRadiance = sun.color / (M_PI * sunAngRad * sunAngRad);
+            const float3 sunSpec = getFresnelSchlick(ndotv, surf.specularColor) * boostChroma(sunRadiance) * sunMask * mirrorSunVis;
+            acc.specular += sunSpec;
+            const float sunSpecLum = getLuminance(sunSpec);
+            acc.specHitDistSum += Q2_MAX_VIEW_DIR_HIT_DIST * sunSpecLum;
+            acc.specHitLumSum += sunSpecLum;
+        }
+    }
+}
+
+// ReSTIR off: neeLightSamples light-grid samples, each with its own shadow ray.
+void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, const Surface surf,
+                    const int gridCell, const Q2RestirShadeParams params,
+                    const float4 sssData, const bool isMirrorSurface)
+{
     const int numNeeSamples = clamp((int)globalUniform.neeLightSamples, 1, 2);
 
     for (int s = 0; s < numNeeSamples; s++)
@@ -88,265 +210,266 @@ void main()
         uint lightSlot = 0u;
         float lightPdf = 0.0;
 
-        if (useGlobalRestir)
-        {
-            q2SampleGlobalLightsRIS(seed, (uint)s, surf.position, surf.normal, surf.toViewerDir,
-                                    phongExp, phongScale, phongWeight, lightIndex, lightPdf);
-        }
-        else
-        {
-            const uint saltBase = (uint)Q2_RNG_CELL_SELECT + (uint)s * 4u;
-            const float3 rng = float3(
-                rnd24(seed, saltBase),
-                rnd24(seed, saltBase + 1u),
-                rnd24(seed, saltBase + 2u));
+        const uint saltBase = (uint)Q2_RNG_CELL_SELECT + (uint)s * 4u;
+        const float3 rng = float3(
+            rnd24(seed, saltBase),
+            rnd24(seed, saltBase + 1u),
+            rnd24(seed, saltBase + 2u));
 
-            q2SampleClusterLights(cluster, surf.position, surf.normal, surf.toViewerDir,
-                                  phongExp, phongScale, phongWeight, isGradient, rng,
-                                  lightIndex, lightSlot, lightPdf);
+        if (q2IsLightGridCellPopulated(gridCell))
+        {
+            float lightMass = 0.0;
+            q2SampleGridLights(gridCell, surf.position, surf.normal, surf.toViewerDir,
+                               params.phongExp, params.phongScale, params.phongWeight, rng,
+                               lightIndex, lightSlot, lightPdf, lightMass);
         }
 
-        if (lightIndex != LIGHT_INDEX_NONE && lightPdf > 0.0)
+        if (lightIndex == LIGHT_INDEX_NONE || !(lightPdf > 0.0))
         {
-            const float2 pointRnd = rnd16_2(seed, (uint)Q2_RNG_LIGHT_POINT + (uint)s * 2u);
-            const float2 memberRnd = float2(
-                rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u),
-                rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u + 1u));
-            float memberPdf = 1.0;
-            LightSample light = sampleLightNee(lightSources[lightIndex], surf.position, pointRnd, memberRnd, memberPdf);
-
-            const uint lightType = lightSources[lightIndex].lightType;
-            if (lightType == LIGHT_TYPE_SPHERE ||
-                lightType == LIGHT_TYPE_SPOT)
-            {
-                light.dw = min(light.dw, Q2_DIRECT_MAX_SPHERE_SOLID_ANGLE);
-            }
-            else if (lightType == LIGHT_TYPE_TRIANGLE ||
-                     lightType == LIGHT_TYPE_TEXTURED_AREA ||
-                     lightType == LIGHT_TYPE_DTAL_GROUP)
-            {
-                float lightArea = 1.0;
-                if (lightType == LIGHT_TYPE_TEXTURED_AREA)
-                {
-                    lightArea = lightSources[lightIndex].data_7.w;
-                }
-                else if (lightType == LIGHT_TYPE_DTAL_GROUP)
-                {
-                    lightArea = lightSources[lightIndex].data_1.y;
-                }
-                else
-                {
-                    lightArea = length(float3(lightSources[lightIndex].data_0.w,
-                                              lightSources[lightIndex].data_1.w,
-                                              lightSources[lightIndex].data_2.w)) * 0.5;
-                }
-                const float dwCap = 0.5 * lerp(1.0, M_PI, saturate(lightArea * 2.0));
-                if (light.dw > dwCap)
-                {
-                    const float excess = light.dw - dwCap;
-                    light.dw = dwCap + excess / (1.0 + excess / dwCap);
-                }
-            }
-
-            if (getLuminance(light.color) > 0.0)
-            {
-                bool lightTraced;
-                const float3 vis = traceLightVisibility(surf, light, lightIndex, lightTraced);
-
-                if (lightTraced)
-                {
-                    rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
-                }
-
-                if (!useGlobalRestir &&
-                    (lightSources[lightIndex].lightType == LIGHT_TYPE_TRIANGLE ||
-                     lightSources[lightIndex].lightType == LIGHT_TYPE_TEXTURED_AREA ||
-                     lightSources[lightIndex].lightType == LIGHT_TYPE_DTAL_GROUP))
-                {
-                    q2AccumulateLightStats(cluster, lightSlot, surf.normal, getLuminance(vis), (uint)s);
-                }
-
-                const float oneOverPdf = 1.0 / max(lightPdf * memberPdf, 1e-9);
-                float3 d = (float3)0.0;
-
-                if (isMirrorSurface)
-                {
-                    shadeDiffuse(surf, light, oneOverPdf, d);
-                    directDiffuse += d * vis;
-                }
-                else
-                {
-                    float3 s;
-                    shade(surf, light, oneOverPdf, d, s);
-                    const float3 specContrib = s * vis;
-                    directDiffuse += d * vis;
-                    directSpecular += specContrib;
-                    const float specLum = getLuminance(specContrib);
-                    directSpecHitDistSum += min(length(light.position - surf.position), Q2_MAX_VIEW_DIR_HIT_DIST) * specLum;
-                    directSpecHitLumSum += specLum;
-                }
-                if (!lightTraced)
-                {
-                    directDiffuse += shadeSubsurfaceBackLit(surf, light, oneOverPdf, sssData, lightIndex, false);
-                }
-            }
-        }
-    }
-    directDiffuse *= (1.0 / (float)numNeeSamples);
-    if (!isMirrorSurface)
-    {
-        directSpecular *= (1.0 / (float)numNeeSamples);
-        directSpecHitDistSum *= (1.0 / (float)numNeeSamples);
-        directSpecHitLumSum *= (1.0 / (float)numNeeSamples);
-    }
-    else if (dot(surf.normal, mirrorR) > 0.0 && dot(surf.normalGeom, mirrorR) > 0.0)
-    {
-        uint mirrorLightTotal = 0u;
-        if (useGlobalRestir)
-        {
-            mirrorLightTotal = min(globalUniform.lightCount, 64u);
-        }
-        else if (cluster < uint(Q2_MAX_CLUSTERS))
-        {
-            mirrorLightTotal = min(q2GetClusterLightCount(cluster), 64u);
+            continue;
         }
 
-        for (uint mi = 0u; mi < mirrorLightTotal; mi++)
+        float memberPdf = 1.0;
+        const float2 pointRnd = rnd16_2(seed, (uint)Q2_RNG_LIGHT_POINT + (uint)s * 2u);
+        const float2 memberRnd = float2(
+            rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u),
+            rnd24(seed, (uint)Q2_RNG_LIGHT_MEMBER + (uint)s * 2u + 1u));
+        LightSample light = sampleLightNee(lightSources[lightIndex], surf.position, pointRnd, memberRnd, memberPdf);
+        q2ApplyDirectLightSolidAngleCap(lightIndex, light);
+
+        if (!(getLuminance(light.color) > 0.0))
         {
-            const uint li = useGlobalRestir
-                ? (uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + mi)
-                : q2GetClusterLight(cluster, mi);
-            if (li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
-                li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
-            {
-                continue;
-            }
+            continue;
+        }
 
-            const ShLightEncoded encoded = lightSources[li];
-            const uint mLightType = encoded.lightType;
-            if (mLightType != LIGHT_TYPE_SPHERE && mLightType != LIGHT_TYPE_SPOT)
-            {
-                continue;
-            }
+        bool lightTraced = false;
+        const float3 vis = traceLightVisibility(surf, light, lightIndex, lightTraced);
+        if (lightTraced)
+        {
+            rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
+        }
 
-            float3 spCenter;
-            float spRadius;
-            float3 spColor;
-            float3 spotDir = (float3)0.0;
-            float spotCosInner = 1.0;
-            float spotCosOuter = 0.0;
-            if (mLightType == LIGHT_TYPE_SPHERE)
-            {
-                const SphereLight sp = decodeAsSphereLight(encoded);
-                spCenter = sp.center;
-                spRadius = max(sp.radius, 1e-4);
-                spColor = sp.color;
-            }
-            else
-            {
-                const SpotLight sp = decodeAsSpotLight(encoded);
-                spCenter = sp.center;
-                spRadius = max(sp.radius, 1e-4);
-                spColor = sp.color;
-                spotDir = sp.direction;
-                spotCosInner = sp.cosAngleInner;
-                spotCosOuter = sp.cosAngleOuter;
-            }
-
-            const float3 toCenter = spCenter - surf.position;
-            const float tProj = dot(toCenter, mirrorR);
-            const float distAxis = sqrt(max(0.0, dot(toCenter, toCenter) - tProj * tProj));
-            const float edgeFeather = max(spRadius * 0.04, max(tProj, 0.0) * 2.5 * mirrorAlpha);
-            float hitMask = (tProj > 0.0)
-                ? (1.0 - smoothstep(max(spRadius - edgeFeather, 0.0), spRadius + edgeFeather, distAxis))
-                : 0.0;
-            if (mLightType == LIGHT_TYPE_SPOT && hitMask > 0.0)
-            {
-                hitMask *= getSpotFactor(dot(-mirrorR, spotDir), spotCosInner, spotCosOuter);
-            }
-            if (hitMask > 0.0 && getLuminance(spColor) > 0.0)
-            {
-                const float hitAlong = max(tProj - sqrt(max(spRadius * spRadius - distAxis * distAxis, 0.0)), 0.01);
-                const float3 P_hit = surf.position + mirrorR * hitAlong;
-                const float3 specVis = traceVisibility(surf, P_hit, li);
-                rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
-                const float3 specContrib = getFresnelSchlick(ndotv, surf.specularColor) * boostChroma(spColor) * hitMask * specVis;
-                directSpecular += specContrib;
-                const float specLum = getLuminance(specContrib);
-                directSpecHitDistSum += min(hitAlong, Q2_MAX_VIEW_DIR_HIT_DIST) * specLum;
-                directSpecHitLumSum += specLum;
-            }
+        const float lightDist = length(light.position - surf.position);
+        const float oneOverPdf = 1.0 / max(lightPdf * memberPdf, 1e-9);
+        accumulateDirectSample(acc, pix, surf, light, vis, lightDist, oneOverPdf,
+                               min(lightDist, Q2_MAX_VIEW_DIR_HIT_DIST), isMirrorSurface);
+        if (!lightTraced)
+        {
+            acc.diffuse += shadeSubsurfaceBackLit(surf, light, oneOverPdf, sssData, lightIndex, false);
         }
     }
 
+    const float invSamples = 1.0 / (float)numNeeSamples;
+    acc.diffuse *= invSamples;
+    acc.specular *= invSamples;
+    acc.specHitDistSum *= invSamples;
+    acc.specHitLumSum *= invSamples;
+
+    // The sun keeps its own deterministic sample and ray on this path.
     if (globalUniform.directionalLightExists != 0)
     {
         const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
         const float2 sunRnd = rnd16_2(seed, Q2_RNG_SUN_DISK) * 0.99;
         const LightSample sunLight = sampleDirectionalLight(sun, surf.position, sunRnd);
 
-        bool sunTraced;
-        const float3 sunVis = traceSunVisibility(surf, sunLight, sunTraced);
-
-        if (sunTraced)
+        if (getLuminance(sunLight.color) > 0.0)
         {
-            rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
-        }
-
-        float3 d = (float3)0.0;
-        float3 sunSpec = (float3)0.0;
-        if (isMirrorSurface)
-        {
-            shadeDiffuse(surf, sunLight, 1.0, d);
-            const float3 toSun = -sun.direction;
-            const float cosAngle = dot(toSun, mirrorR);
-            const float sunAngRad = max(0.01, sun.angularRadius);
-            const float sinSunRad = sin(sunAngRad);
-            const float sinAngle = sqrt(max(0.0, 1.0 - cosAngle * cosAngle));
-            const float sunFeather = max(sinSunRad * 0.08, 2.5 * mirrorAlpha);
-            const float sunMask = (cosAngle > 0.0 && dot(surf.normal, mirrorR) > 0.0 && dot(surf.normalGeom, mirrorR) > 0.0)
-                ? (1.0 - smoothstep(max(sinSunRad - sunFeather, 0.0), sinSunRad + sunFeather, sinAngle))
-                : 0.0;
-            if (sunMask > 0.0)
+            bool sunTraced;
+            const float3 sunVis = traceSunVisibility(surf, sunLight, sunTraced);
+            if (sunTraced)
             {
-                LightSample mirrorSunLight = sunLight;
-                mirrorSunLight.position = surf.position + mirrorR * MAX_RAY_LENGTH;
-                bool mirrorSunTraced = false;
-                const float3 mirrorSunVis = traceSunVisibility(surf, mirrorSunLight, mirrorSunTraced);
-                if (mirrorSunTraced)
-                {
-                    rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
-                }
-                const float3 sunRadiance = sun.color / (M_PI * sunAngRad * sunAngRad);
-                sunSpec = getFresnelSchlick(ndotv, surf.specularColor) * boostChroma(sunRadiance) * sunMask * mirrorSunVis;
+                rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
+            }
+
+            accumulateDirectSample(acc, pix, surf, sunLight, sunVis, globalUniform.rayLength, 1.0,
+                                   Q2_MAX_VIEW_DIR_HIT_DIST, isMirrorSurface);
+            if (!sunTraced)
+            {
+                acc.diffuse += shadeSubsurfaceBackLit(surf, sunLight, 1.0, sssData, LIGHT_INDEX_NONE, true);
+            }
+        }
+    }
+}
+
+// The visibility of the reservoir's winner: the canonical shadow test of dispatch 1 when the
+// winner is the canonical light (same sample point, same surface), otherwise one ray.
+float3 restirWinnerVisibility(const Surface surf, const LightSample light, const uint lightIndex,
+                              const bool isSun, const uint flags, const uint canonicalLight)
+{
+    float3 vis;
+    if (lightIndex == canonicalLight && (flags & Q2_RESTIR_FLAG_CANON_VISIBLE) != 0u)
+    {
+        vis = (float3)1.0;
+    }
+    else if (lightIndex == canonicalLight && (flags & Q2_RESTIR_FLAG_CANON_OCCLUDED) != 0u)
+    {
+        vis = (float3)0.0;
+    }
+    else
+    {
+        vis = q2DirectTraceLight(surf, light, lightIndex);
+    }
+
+#ifdef DESC_SET_CLOUD_SHADOW
+    if (isSun && getLuminance(vis) > 0.0)
+    {
+        vis *= getCloudSunTransmittance(surf.position, safeNormalize(light.position - surf.position), false);
+    }
+#endif
+    return vis;
+}
+
+// ReSTIR on: spatial reuse over this frame's intermediate reservoirs, one shaded winner (a local
+// light or the sun), and the final reservoir for the next frame.
+void shadeDirectRestir(inout DirectAccum acc, const int2 pix, const uint seed, const Surface surf,
+                       const bool isGradient, const int gridCell, const Q2RestirShadeParams params,
+                       const float4 sssData, const bool isMirrorSurface)
+{
+    uint flags;
+    uint canonicalLight;
+    ShRestirReservoir chosen = q2RestirLoadIntermediate(pix, flags, canonicalLight);
+
+    if ((flags & Q2_RESTIR_FLAG_NO_SPATIAL) == 0u)
+    {
+        q2RestirSpatialReuse(chosen, seed, pix, getRegularPixFromCheckerboardPix(pix), surf, params);
+    }
+    q2RestirClampSamples(chosen, 20u);
+
+    const float reservoirWeight = q2RestirFinalWeight(chosen, gridCell);
+    if (reservoirWeight > 0.0)
+    {
+        const uint lightIndex = chosen.lightIndex;
+        const bool isSun = q2RestirIsSun(lightIndex);
+        float memberPdf;
+        const LightSample light = q2DirectLightSample(lightIndex, surf, seed, memberPdf);
+
+        if (getLuminance(light.color) > 0.0)
+        {
+            const bool facing = q2DirectLightFacing(surf, light, isSun);
+            const float3 vis = facing
+                ? restirWinnerVisibility(surf, light, lightIndex, isSun, flags, canonicalLight)
+                : (float3)0.0;
+
+            if (!facing || !(getLuminance(vis) > 0.0))
+            {
+                // Keep the confidence, drop the weight, and remember the occluded light and its
+                // contribution weight for the gradient replay.
+                const uint occludedLight = (lightIndex < 4096u) ? lightIndex : 0xFFFFu;
+                const uint packedReplayW = (occludedLight < 4096u)
+                    ? (f32tof16(clamp(reservoirWeight, 0.0, 65000.0)) & 0xFFFFu)
+                    : 0u;
+                chosen.lightIndex = occludedLight | (packedReplayW << 16u);
+                chosen.weightSum = 0.0;
+                chosen.selectedTarget = 0.0;
+            }
+
+            const float lightPdf = 1.0 / reservoirWeight;
+            const float oneOverPdf = 1.0 / max(lightPdf * memberPdf, 1e-9);
+            const float lightDist = length(light.position - surf.position);
+            accumulateDirectSample(acc, pix, surf, light, vis,
+                                   isSun ? globalUniform.rayLength : lightDist, oneOverPdf,
+                                   isSun ? Q2_MAX_VIEW_DIR_HIT_DIST : min(lightDist, Q2_MAX_VIEW_DIR_HIT_DIST),
+                                   isMirrorSurface);
+            if (!facing && !isSun)
+            {
+                acc.diffuse += shadeSubsurfaceBackLit(surf, light, oneOverPdf, sssData, lightIndex, false);
             }
         }
         else
         {
-            float3 s;
-            shade(surf, sunLight, 1.0, d, s);
-            sunSpec = s * sunVis;
-        }
-
-        directDiffuse += d * sunVis;
-        directSpecular += sunSpec;
-        const float sunSpecLum = getLuminance(sunSpec);
-        directSpecHitDistSum += Q2_MAX_VIEW_DIR_HIT_DIST * sunSpecLum;
-        directSpecHitLumSum += sunSpecLum;
-        if (!sunTraced && getLuminance(sunLight.color) > 0.0)
-        {
-            directDiffuse += shadeSubsurfaceBackLit(surf, sunLight, 1.0, sssData, LIGHT_INDEX_NONE, true);
+            chosen.lightIndex = uint(LIGHT_INDEX_NONE);
+            chosen.weightSum = 0.0;
+            chosen.selectedTarget = 0.0;
         }
     }
 
-    imageStoreUnfilteredDirect(pix, directDiffuse);
-    const float3 demodDirectSpec = demodulateSpecular(directSpecular, surf.specularColor);
+    if ((flags & Q2_RESTIR_FLAG_STORE_EMPTY) != 0u)
+    {
+        q2RestirStoreEmpty(pix);
+    }
+    else
+    {
+        if (isGradient)
+        {
+            q2RestirClampSamples(chosen, 16u);
+        }
+        q2RestirStore(pix, chosen);
+    }
+
+    // The sun's back-lit subsurface term runs only on translucent SSS surfaces (no ray on opaque).
+    if (globalUniform.directionalLightExists != 0 && getSubsurfaceMask(sssData) > 0.0)
+    {
+        const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
+        const LightSample sunLight = sampleDirectionalLight(sun, surf.position, rnd16_2(seed, Q2_RNG_SUN_DISK) * 0.99);
+        if (getLuminance(sunLight.color) > 0.0 && !q2DirectLightFacing(surf, sunLight, true))
+        {
+            acc.diffuse += shadeSubsurfaceBackLit(surf, sunLight, 1.0, sssData, LIGHT_INDEX_NONE, true);
+        }
+    }
+}
+
+[shader("raygeneration")]
+void main()
+{
+    const int2 pix = (int2)DispatchRaysIndex().xy;
+
+    const uint seed = framebufQ2RngSeed_Sampled.Load(int3(pix, 0)).r;
+
+    const bool useRestir = globalUniform.restirParams.x != 0u;
+
+    Surface surf = fetchGbufferSurface(pix);
+
+    if (surf.isSky)
+    {
+        if (useRestir)
+        {
+            q2RestirStoreEmpty(pix);
+        }
+
+        framebufUnfilteredDirect[pix] = (uint4)0;
+        framebufUnfilteredSpecular[pix] = (uint4)0;
+        framebufViewDirection[pix] = float4(-surf.toViewerDir, -1.0);
+        return;
+    }
+
+    const bool isGradient = q2DirectApplyGradientSurface(pix, surf);
+    const int  gridCell = q2GetLightGridCell(surf.position);
+    const Q2RestirShadeParams params = q2DirectPixelShadeParams(pix, surf);
+    const float4 sssData = framebufQ2Subsurface_Sampled.Load(int3(pix, 0));
+
+    DirectAccum acc;
+    acc.diffuse = (float3)0.0;
+    acc.specular = (float3)0.0;
+    acc.specHitDistSum = 0.0;
+    acc.specHitLumSum = 0.0;
+
+    const bool isMirrorSurface = (surf.roughness <= 0.025);
+
+    if (useRestir)
+    {
+        shadeDirectRestir(acc, pix, seed, surf, isGradient, gridCell, params, sssData, isMirrorSurface);
+    }
+    else
+    {
+        shadeDirectNee(acc, pix, seed, surf, gridCell, params, sssData, isMirrorSurface);
+    }
+
+    if (isMirrorSurface)
+    {
+        shadeMirrorDirectSpecular(acc, surf, gridCell);
+    }
+
+    const float3 safeDirectDiffuse = all(isfinite(acc.diffuse))
+        ? min(max(acc.diffuse, (float3)0.0), (float3)32768.0)
+        : (float3)0.0;
+    imageStoreUnfilteredDirect(pix, safeDirectDiffuse);
+    const float3 demodDirectSpec = demodulateSpecular(acc.specular, surf.specularColor);
     const float3 safeDirectSpec = (globalUniform.antiFireflyEnabled != 0u)
         ? q2RegularizeDemodulatedSpecular(demodDirectSpec, surf.roughness)
         : min(max(demodDirectSpec, (float3)0.0), (float3)32768.0);
     imageStoreUnfilteredSpecular(pix, safeDirectSpec);
-    const float directHitDist = directSpecHitLumSum > 1e-6
-        ? clamp(directSpecHitDistSum / directSpecHitLumSum, 0.0, Q2_MAX_VIEW_DIR_HIT_DIST)
+    const float directHitDist = acc.specHitLumSum > 1e-6
+        ? clamp(acc.specHitDistSum / acc.specHitLumSum, 0.0, Q2_MAX_VIEW_DIR_HIT_DIST)
         : -1.0;
     framebufViewDirection[pix] = float4(-surf.toViewerDir, directHitDist);
 }

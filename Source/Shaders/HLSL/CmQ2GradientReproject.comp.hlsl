@@ -106,107 +106,116 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     int2 found_pos_prev = (int2)0;
     float2 found_prev_lum = (float2)0;
 
-    for (int offy = 0; offy < Q2_GRAD_DWN && globalUniform.restirParams.z == 0u; offy++)
+    const uint startIdx = (uint(pos_grad.x * 3 + pos_grad.y * 5) + globalUniform.frameId) % 9u;
+    for (uint idx = 0u; idx < 9u && globalUniform.restirParams.z == 0u; idx++)
     {
-        for (int offx = 0; offx < Q2_GRAD_DWN; offx++)
+        const uint cell = (startIdx + idx) % 9u;
+        const int offx = int(cell % 3u);
+        const int offy = int(cell / 3u);
+        int2 p = pos_grad * Q2_GRAD_DWN + int2(offx, offy);
+        if (p.x >= width || p.y >= height)
         {
-            int2 p = pos_grad * Q2_GRAD_DWN + int2(offx, offy);
-            if (p.x >= width || p.y >= height)
-            {
-                continue;
-            }
-            if (halfResIndir && ((p.y & 1) != currTracedParity))
-            {
-                continue;
-            }
+            continue;
+        }
+        if (halfResIndir && ((p.y & 1) != currTracedParity))
+        {
+            continue;
+        }
 
-            // Reproject the current pixel into the previous frame
-            float4 motion = framebufMotion_Sampled.Load(int3(p, 0));
-            const bool is_checkerboarded_surface = framebufThroughput_Sampled.Load(int3(p, 0)).a > 0.5;
-            int2 pp;
-            if (!is_checkerboarded_surface)
-            {
-                int2 p_flat = q2CheckerToFlat(p, width);
-                float2 pos_prev_flat = ((float2)p_flat + (float2)0.5 + jitter_delta) * float2(inv_width, inv_height) + motion.xy;
-                int2 pp_flat = int2(floor(pos_prev_flat * float2(width, height)));
+        // Reproject the current pixel into the previous frame
+        float4 motion = framebufMotion_Sampled.Load(int3(p, 0));
+        const bool is_checkerboarded_surface = framebufThroughput_Sampled.Load(int3(p, 0)).a > 0.5;
+        int2 pp;
+        if (!is_checkerboarded_surface)
+        {
+            int2 p_flat = q2CheckerToFlat(p, width);
+            float2 pos_prev_flat = ((float2)p_flat + (float2)0.5 + jitter_delta) * float2(inv_width, inv_height) + motion.xy;
+            int2 pp_flat = int2(floor(pos_prev_flat * float2(width, height)));
 
-                if (pp_flat.x < 0 || pp_flat.x >= width || pp_flat.y < 0 || pp_flat.y >= height)
-                {
-                    continue;
-                }
-
-                pp = q2FlatToChecker(pp_flat, width);
-            }
-            else
-            {
-                int field_left = 0;
-                int field_right = width / 2;
-                if (p.x >= field_right)
-                {
-                    field_left = field_right;
-                    field_right = width;
-                }
-
-                float2 pos_prev = (float2(p) + (float2)0.5 + float2(0.5 * jitter_delta.x, jitter_delta.y)) + motion.xy * float2(width / 2, height);
-                pp = int2(floor(pos_prev));
-
-                if (pp.x < field_left || pp.x >= field_right || pp.y < 0 || pp.y >= height)
-                {
-                    continue;
-                }
-            }
-
-            if (halfResIndir && ((pp.y & 1) != prevTracedParity))
-            {
-                pp.y ^= 1;
-                if (pp.y >= height)
-                {
-                    continue;
-                }
-            }
-
-            // Don't reuse the same pixel if it was a gradient sample on the
-            // previous frame (carrying the same RNG forward would add bias).
-            if (q2IsPrevGradientSample(pp, width, height))
+            if (pp_flat.x < 0 || pp_flat.x >= width || pp_flat.y < 0 || pp_flat.y >= height)
             {
                 continue;
             }
 
-            // Surface matching: cluster, depth and geometric normal similarity.
-            uint cluster_curr = framebufQ2Cluster.Load(p).x;
-            uint cluster_prev = framebufQ2Cluster_Prev_Sampled.Load(int3(pp, 0)).x;
-            float depth_curr = framebufQ2ViewDepth_Sampled.Load(int3(p, 0)).r;
-            float depth_prev = framebufQ2ViewDepth_Prev_Sampled.Load(int3(pp, 0)).r;
-            float3 geo_normal_curr = texelFetchNormalGeometry(p);
-            float3 geo_normal_prev = texelFetchNormalGeometry_Prev(pp);
-
-            const float motion_z = (depth_curr < 0.0) ? -motion.z : motion.z;
-            float dist_depth = abs(depth_curr - depth_prev + motion_z) / max(abs(depth_curr), 1e-6);
-            float dot_geo_normals = dot(geo_normal_curr, geo_normal_prev);
-
-            if (cluster_curr == cluster_prev && dist_depth < 0.1 && dot_geo_normals > 0.9)
+            pp = q2FlatToChecker(pp_flat, width);
+        }
+        else
+        {
+            int field_left = 0;
+            int field_right = width / 2;
+            if (p.x >= field_right)
             {
-                const float3 albedo_curr = framebufAlbedo_Sampled.Load(int3(getRegularPixFromCheckerboardPix(p), 0)).rgb;
-                const float3 albedo_prev = framebufAlbedo_Prev_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pp), 0)).rgb;
-                const float albedo_tol = has_jitter ? 0.12 : 0.01;
-                if (any(abs(albedo_curr - albedo_prev) > albedo_tol))
-                {
-                    continue;
-                }
+                field_left = field_right;
+                field_right = width;
+            }
 
-                float3 prev_hf = q2UnpackRGBE(framebufQ2ColorHF_Prev_Sampled.Load(int3(pp, 0)).r);
-                float3 prev_spec = q2UnpackRGBE(framebufQ2ColorSpec_Prev_Sampled.Load(int3(pp, 0)).r);
-                float2 prev_lum = float2(getLuminance(prev_hf), getLuminance(prev_spec));
+            float2 pos_prev = (float2(p) + (float2)0.5 + float2(0.5 * jitter_delta.x, jitter_delta.y)) + motion.xy * float2(width / 2, height);
+            pp = int2(floor(pos_prev));
 
-                // Pick the brightest pixel in the stratum: avoids bright trails
-                // when a light moves (a random penumbra pixel would miss it).
-                if (prev_lum.x + prev_lum.y > found_prev_lum.x + found_prev_lum.y)
-                {
-                    found_prev_lum = prev_lum;
-                    found_offset = int2(offx, offy);
-                    found_pos_prev = pp;
-                    found = true;
-                }
+            if (pp.x < field_left || pp.x >= field_right || pp.y < 0 || pp.y >= height)
+            {
+                continue;
+            }
+        }
+
+        if (halfResIndir && ((pp.y & 1) != prevTracedParity))
+        {
+            pp.y ^= 1;
+            if (pp.y >= height)
+            {
+                continue;
+            }
+        }
+
+        // Don't reuse the same pixel if it was a gradient sample on the
+        // previous frame (carrying the same RNG forward would add bias).
+        if (q2IsPrevGradientSample(pp, width, height))
+        {
+            continue;
+        }
+
+        // Surface matching: cluster, depth and geometric normal similarity.
+        uint cluster_curr = framebufQ2Cluster.Load(p).x;
+        uint cluster_prev = framebufQ2Cluster_Prev_Sampled.Load(int3(pp, 0)).x;
+        float depth_curr = framebufQ2ViewDepth_Sampled.Load(int3(p, 0)).r;
+        float depth_prev = framebufQ2ViewDepth_Prev_Sampled.Load(int3(pp, 0)).r;
+        float3 geo_normal_curr = texelFetchNormalGeometry(p);
+        float3 geo_normal_prev = texelFetchNormalGeometry_Prev(pp);
+
+        const float motion_z = (depth_curr < 0.0) ? -motion.z : motion.z;
+        float dist_depth = abs(depth_curr - depth_prev + motion_z) / max(abs(depth_curr), 1e-6);
+        float dot_geo_normals = dot(geo_normal_curr, geo_normal_prev);
+
+        if (cluster_curr == cluster_prev && dist_depth < 0.1 && dot_geo_normals > 0.9)
+        {
+            const float3 pos_curr = framebufSurfacePosition.Load(p).xyz;
+            const float3 pos_prev = framebufSurfacePosition_Prev_Sampled.Load(int3(pp, 0)).xyz;
+            const float pos_tol = max(0.015, 0.015 * abs(depth_curr));
+            if (length(pos_curr - pos_prev) > pos_tol)
+            {
+                continue;
+            }
+
+            const float3 albedo_curr = framebufAlbedo_Sampled.Load(int3(getRegularPixFromCheckerboardPix(p), 0)).rgb;
+            const float3 albedo_prev = framebufAlbedo_Prev_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pp), 0)).rgb;
+            const float albedo_tol = has_jitter ? 0.12 : 0.01;
+            if (any(abs(albedo_curr - albedo_prev) > albedo_tol))
+            {
+                continue;
+            }
+
+            float3 prev_hf = q2UnpackRGBE(framebufQ2ColorHF_Prev_Sampled.Load(int3(pp, 0)).r);
+            float3 prev_spec = q2UnpackRGBE(framebufQ2ColorSpec_Prev_Sampled.Load(int3(pp, 0)).r);
+            float2 prev_lum = float2(getLuminance(prev_hf), getLuminance(prev_spec));
+
+            // Pick the brightest pixel in the stratum (and allow zero-lum strata to emit a
+            // gradient sample across a rotated scan so un-shadowing & new flashes fire in 1 frame).
+            if (!found || (prev_lum.x + prev_lum.y > found_prev_lum.x + found_prev_lum.y))
+            {
+                found_prev_lum = prev_lum;
+                found_offset = int2(offx, offy);
+                found_pos_prev = pp;
+                found = true;
             }
         }
     }
@@ -218,11 +227,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    // busy marker + position of the sample inside the stratum (current frame)
+    // busy marker + position of the sample inside the stratum (current frame) +
+    // previous checkerboard coordinate for gradient reservoir replay in direct ReSTIR.
     uint gradient_idx =
           (1u << 31)
         | ((uint)found_offset.x << (Q2_STRATUM_OFFSET_SHIFT * 0))
-        | ((uint)found_offset.y << (Q2_STRATUM_OFFSET_SHIFT * 1));
+        | ((uint)found_offset.y << (Q2_STRATUM_OFFSET_SHIFT * 1))
+        | (((uint)found_pos_prev.x & 0xFFFu) << 6u)
+        | (((uint)found_pos_prev.y & 0xFFFu) << 18u);
 
     framebufQ2GradSmplPos[pos_grad] = (uint4)gradient_idx;
     framebufQ2GradHFSpecPing[pos_grad] = float4(found_prev_lum, 0.0, 0.0);

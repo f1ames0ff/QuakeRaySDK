@@ -30,6 +30,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -38,21 +39,160 @@
 #include <string>
 #include <vector>
 
+#include "VulkanValidationConfig.h"
+
 namespace
 {
 
 constexpr uint32_t kWidth = 640;
 constexpr uint32_t kHeight = 360;
+constexpr uint32_t kBlueNoiseSize = 128;
+constexpr uint32_t kBlueNoiseLayers = 128;
 
 struct FileBlob
 {
     std::vector<uint8_t> bytes;
 };
 
-void PrintMessage(const char *message, void *)
+void AppendBe32(std::vector<uint8_t> &out, uint32_t value)
+{
+    out.push_back(uint8_t((value >> 24u) & 0xFFu));
+    out.push_back(uint8_t((value >> 16u) & 0xFFu));
+    out.push_back(uint8_t((value >> 8u) & 0xFFu));
+    out.push_back(uint8_t(value & 0xFFu));
+}
+
+uint32_t UpdateCrc32(const uint8_t *data, size_t size)
+{
+    uint32_t state = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; i++)
+    {
+        state ^= data[i];
+        for (int bit = 0; bit < 8; bit++)
+        {
+            state = (state & 1u) != 0u ? ((state >> 1u) ^ 0xEDB88320u) : (state >> 1u);
+        }
+    }
+    return state ^ 0xFFFFFFFFu;
+}
+
+uint32_t ComputeAdler32(const uint8_t *data, size_t size)
+{
+    constexpr uint32_t kModAdler = 65521u;
+    uint32_t s1 = 1u;
+    uint32_t s2 = 0u;
+    for (size_t i = 0; i < size; i++)
+    {
+        s1 = (s1 + data[i]) % kModAdler;
+        s2 = (s2 + s1) % kModAdler;
+    }
+    return (s2 << 16u) | s1;
+}
+
+void WritePngChunk(std::vector<uint8_t> &out, const char type[4], const uint8_t *data, size_t size)
+{
+    AppendBe32(out, uint32_t(size));
+    const size_t typeOffset = out.size();
+    out.insert(out.end(), type, type + 4);
+    if (size > 0 && data != nullptr)
+    {
+        out.insert(out.end(), data, data + size);
+    }
+    AppendBe32(out, UpdateCrc32(out.data() + typeOffset, 4u + size));
+}
+
+std::vector<uint8_t> EncodeRgbaPngMemory(uint32_t width, uint32_t height, uint32_t rowPitch,
+                                         const uint8_t *rgba)
+{
+    const size_t rawStride = 1u + size_t(width) * 4u;
+    std::vector<uint8_t> raw(size_t(height) * rawStride, 0u);
+    for (uint32_t y = 0; y < height; y++)
+    {
+        uint8_t *dst = raw.data() + size_t(y) * rawStride;
+        dst[0] = 0u;
+        std::copy_n(rgba + size_t(y) * rowPitch, size_t(width) * 4u, dst + 1u);
+    }
+
+    std::vector<uint8_t> z;
+    z.reserve(raw.size() + 256u);
+    z.push_back(0x78u);
+    z.push_back(0x01u);
+
+    size_t offset = 0;
+    while (offset < raw.size())
+    {
+        const size_t blockLen = std::min<size_t>(65535u, raw.size() - offset);
+        const bool isFinal = (offset + blockLen) >= raw.size();
+        const uint16_t len16 = uint16_t(blockLen);
+        const uint16_t nlen16 = uint16_t(~len16);
+        z.push_back(isFinal ? 0x01u : 0x00u);
+        z.push_back(uint8_t(len16 & 0xFFu));
+        z.push_back(uint8_t(len16 >> 8u));
+        z.push_back(uint8_t(nlen16 & 0xFFu));
+        z.push_back(uint8_t(nlen16 >> 8u));
+        z.insert(z.end(), raw.data() + offset, raw.data() + offset + blockLen);
+        offset += blockLen;
+    }
+    AppendBe32(z, ComputeAdler32(raw.data(), raw.size()));
+
+    std::vector<uint8_t> png = { 137u, 80u, 78u, 71u, 13u, 10u, 26u, 10u };
+    std::vector<uint8_t> ihdr;
+    AppendBe32(ihdr, width);
+    AppendBe32(ihdr, height);
+    ihdr.push_back(8u);
+    ihdr.push_back(6u);
+    ihdr.push_back(0u);
+    ihdr.push_back(0u);
+    ihdr.push_back(0u);
+    WritePngChunk(png, "IHDR", ihdr.data(), ihdr.size());
+    WritePngChunk(png, "IDAT", z.data(), z.size());
+    WritePngChunk(png, "IEND", nullptr, 0u);
+    return png;
+}
+
+uint32_t HashBlueNoiseU32(uint32_t x)
+{
+    x = (x ^ 61u) ^ (x >> 16u);
+    x += (x << 3u);
+    x ^= (x >> 4u);
+    x *= 0x27d4eb2du;
+    x ^= (x >> 15u);
+    return x;
+}
+
+std::vector<uint8_t> SynthesizeBlueNoisePng()
+{
+    const uint32_t height = kBlueNoiseSize * kBlueNoiseLayers;
+    std::vector<uint8_t> pixels(size_t(kBlueNoiseSize) * height * 4u, 0u);
+    for (uint32_t layer = 0; layer < kBlueNoiseLayers; layer++)
+    {
+        for (uint32_t y = 0; y < kBlueNoiseSize; y++)
+        {
+            for (uint32_t x = 0; x < kBlueNoiseSize; x++)
+            {
+                const uint32_t base = ((layer * kBlueNoiseSize + y) * kBlueNoiseSize + x) * 4u;
+                const uint32_t h0 = HashBlueNoiseU32(base ^ 0x13579BDFu);
+                const uint32_t h1 = HashBlueNoiseU32(base ^ 0x2468ACE0u);
+                const size_t idx = (size_t(layer * kBlueNoiseSize + y) * kBlueNoiseSize + x) * 4u;
+                pixels[idx + 0u] = uint8_t(h0 & 0xFFu);
+                pixels[idx + 1u] = uint8_t((h0 >> 16u) & 0xFFu);
+                pixels[idx + 2u] = uint8_t(h1 & 0xFFu);
+                pixels[idx + 3u] = uint8_t((h1 >> 16u) & 0xFFu);
+            }
+        }
+    }
+    return EncodeRgbaPngMemory(kBlueNoiseSize, height, kBlueNoiseSize * 4u, pixels.data());
+}
+
+void PrintMessage(const char *message, void *userData)
 {
     if (message != nullptr)
     {
+        if (userData != nullptr && qray::test::IsValidationErrorMessage(message))
+        {
+            auto *errorCount = static_cast<std::atomic<uint32_t> *>(userData);
+            errorCount->fetch_add(1u, std::memory_order_relaxed);
+        }
         std::fprintf(stderr, "%s\n", message);
     }
 }
@@ -109,6 +249,14 @@ void OpenFile(const char *path, void *, const void **data, uint32_t *size, void 
 
     if (!file)
     {
+        if (path != nullptr && std::string(path).find("BlueNoise") != std::string::npos)
+        {
+            auto *blob = new FileBlob();
+            blob->bytes = SynthesizeBlueNoisePng();
+            *data = blob->bytes.data();
+            *size = uint32_t(blob->bytes.size());
+            *fileHandle = blob;
+        }
         return;
     }
 
@@ -533,17 +681,69 @@ public:
 
     ~TwinRenderer()
     {
+        DestroyInstance();
+    }
+
+    void DestroyInstance()
+    {
         if (instance != nullptr)
             qray::qrSetGpuFrameHooks(instance, nullptr);
         hostProbeBuffer = nullptr;
         if (instance != nullptr)
         {
             qrDestroyInstance(instance);
+            instance = nullptr;
         }
+    }
+
+    uint32_t ValidationErrors() const
+    {
+        return validationErrors.load(std::memory_order_relaxed);
+    }
+
+    bool InitHostGpuContextContract()
+    {
+        qray::QrayGpuContext gpuContext = {};
+        gpuContext.header = {
+            sizeof(qray::QrayGpuContext),
+            qray::kGpuContextContractVersion,
+        };
+        if (!Check(qray::qrGetGpuContext(instance, &gpuContext), "get shared GPU context"))
+            return false;
+
+        if (gpuContext.pDevice == nullptr || gpuContext.pVulkanDevice == nullptr ||
+            gpuContext.nativeVulkan.instance == VK_NULL_HANDLE ||
+            gpuContext.nativeVulkan.physicalDevice == VK_NULL_HANDLE ||
+            gpuContext.nativeVulkan.device == VK_NULL_HANDLE ||
+            gpuContext.nativeVulkan.graphicsQueue == VK_NULL_HANDLE ||
+            gpuContext.capabilities.graphicsQueueCount == 0 ||
+            (gpuContext.capabilities.flags & qray::QRAY_GPU_CAP_SHARED_NVRHI_DEVICE) == 0)
+        {
+            std::fprintf(stderr, "shared GPU context is incomplete\n");
+            return false;
+        }
+
+        nvrhi::BufferDesc hostBufferDesc;
+        hostBufferDesc.byteSize = 256;
+        hostBufferDesc.initialState = nvrhi::ResourceStates::CopyDest;
+        hostBufferDesc.keepInitialState = true;
+        hostBufferDesc.debugName = "Host GPU-context contract probe";
+        hostProbeBuffer = gpuContext.pDevice->createBuffer(hostBufferDesc);
+        if (hostProbeBuffer == nullptr)
+        {
+            std::fprintf(stderr, "host NVRHI resource creation failed\n");
+            return false;
+        }
+        return true;
     }
 
     bool Create()
     {
+        if (!validationConfig.IsActive())
+        {
+            std::fprintf(stderr, "VK_LAYER_KHRONOS_validation must be available and enabled\n");
+            return false;
+        }
 #ifdef _WIN32
         QrWin32SurfaceCreateInfo surface = {
             .hinstance = GetModuleHandleW(nullptr),
@@ -559,12 +759,14 @@ public:
         QrInstanceCreateInfo info = {};
         info.pAppName = "QuakeRay spatial twin";
         info.pAppGUID = "8aeb2a91-6d74-4d32-9a84-0c6a5e4d2a11";
+        info.pConfigPath = validationConfig.ConfigPath();
 #ifdef _WIN32
         info.pWin32SurfaceInfo = &surface;
 #else
         info.pXlibSurfaceCreateInfo = &surface;
 #endif
         info.pfnPrint = PrintMessage;
+        info.pUserPrintData = &validationErrors;
         info.pfnOpenFile = OpenFile;
         info.pfnCloseFile = CloseFile;
         info.pShaderFolderPath = shaderFolder.c_str();
@@ -624,36 +826,8 @@ public:
             return false;
         }
 
-        gpuContext = {};
-        gpuContext.header = {
-            sizeof(qray::QrayGpuContext),
-            qray::kGpuContextContractVersion,
-        };
-        if (!Check(qray::qrGetGpuContext(instance, &gpuContext), "get shared GPU context"))
+        if (!InitHostGpuContextContract())
             return false;
-
-        if (gpuContext.pDevice == nullptr || gpuContext.pVulkanDevice == nullptr ||
-            gpuContext.nativeVulkan.instance == VK_NULL_HANDLE ||
-            gpuContext.nativeVulkan.physicalDevice == VK_NULL_HANDLE ||
-            gpuContext.nativeVulkan.device == VK_NULL_HANDLE ||
-            gpuContext.nativeVulkan.graphicsQueue == VK_NULL_HANDLE ||
-            gpuContext.capabilities.graphicsQueueCount == 0 ||
-            (gpuContext.capabilities.flags & qray::QRAY_GPU_CAP_SHARED_NVRHI_DEVICE) == 0)
-        {
-            std::fprintf(stderr, "shared GPU context is incomplete\n");
-            return false;
-        }
-
-        nvrhi::BufferDesc hostBufferDesc;
-        hostBufferDesc.byteSize = 256;
-        hostBufferDesc.initialState = nvrhi::ResourceStates::CopyDest;
-        hostBufferDesc.debugName = "Host GPU-context contract probe";
-        hostProbeBuffer = gpuContext.pDevice->createBuffer(hostBufferDesc);
-        if (hostProbeBuffer == nullptr)
-        {
-            std::fprintf(stderr, "host NVRHI resource creation failed\n");
-            return false;
-        }
 
         qray::QrayGpuFrameHooks hooks = {};
         hooks.header = { sizeof(qray::QrayGpuFrameHooks), qray::kGpuContextContractVersion };
@@ -802,18 +976,12 @@ public:
             return false;
         }
 
-        const QrFloat3D boundsMin = { { clusterMin[0], clusterMin[1], clusterMin[2] } };
-        const QrFloat3D boundsMax = { { clusterMax[0], clusterMax[1], clusterMax[2] } };
-        const uint8_t clusterFlags = 0;
+        const uint8_t skyVisBit = 1u;
+        QrClusterSkyVisibilityUploadInfo skyVis = {};
+        skyVis.numClusters = 1;
+        skyVis.pClusterSkyVisibility = &skyVisBit;
 
-        QrWorldLightsUploadInfo world = {};
-        world.numClusters = 1;
-        world.pClusterMins = &boundsMin;
-        world.pClusterMaxs = &boundsMax;
-        world.pClusterFlags = &clusterFlags;
-        world.clusterGeneration = 1;
-
-        if (!Check(qrUploadWorldLights(instance, &world), "upload world lights"))
+        if (!Check(qrUploadClusterSkyVisibility(instance, &skyVis), "upload cluster sky visibility"))
         {
             return false;
         }
@@ -969,6 +1137,8 @@ public:
         tonemapping.tonemapType = 0;
 
         QrDrawFrameIlluminationParams illumination = {};
+        illumination.idTech8Configured = QR_TRUE;
+        illumination.lightGridEnabled = 1u;
         illumination.neeLightSamples = 1;
         illumination.giBounceRays = 0.0f;
         illumination.denoiserEnabled = 0;
@@ -1120,12 +1290,14 @@ private:
             self->beforePresentCalls++;
     }
 
+    qray::test::ScopedVulkanValidationConfig validationConfig{ "spatial_twin" };
     const TestWindow &window;
     std::string shaderFolder;
     std::string blueNoisePath;
     QrInstance instance = nullptr;
     QrMaterial material = QR_NO_MATERIAL;
     nvrhi::BufferHandle hostProbeBuffer;
+    std::atomic<uint32_t> validationErrors{ 0u };
     uint32_t beforeRenderCalls = 0;
     uint32_t beforePresentCalls = 0;
 };
@@ -1437,8 +1609,16 @@ bool RunPass(const TestWindow &window, const std::string &shaderFolder, const st
         return false;
     }
 
-    return renderer.Render(sky, options, view, eye, up, nearPlane, farPlane, rayLength, fogDensity,
-                           particlePosition, particleSize, particleRight, particleUp, result);
+    const bool rendered = renderer.Render(sky, options, view, eye, up, nearPlane, farPlane, rayLength,
+                                          fogDensity, particlePosition, particleSize, particleRight,
+                                          particleUp, result);
+    renderer.DestroyInstance();
+    if (renderer.ValidationErrors() != 0u)
+    {
+        std::fprintf(stderr, "spatial twin validation errors: %u\n", renderer.ValidationErrors());
+        return false;
+    }
+    return rendered;
 }
 
 int main(int argc, char **argv)

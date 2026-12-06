@@ -1029,8 +1029,8 @@ bool RhiRasterOverlayPass::Create(nvrhi::IDevice *pDevice,
         }
     }
 
-    pipelineColor0Format = nvrhi::Format::R11G11B10_FLOAT;
-    pipelineColor1Format = nvrhi::Format::R11G11B10_FLOAT;
+    pipelineColor0Format = nvrhi::Format::RGBA16_FLOAT;
+    pipelineColor1Format = nvrhi::Format::RGBA16_FLOAT;
     created = true;
     return true;
 }
@@ -1524,9 +1524,13 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
     {
         ReleaseTarget(target);
 
-        if (!CreateTargetObjects(target, finalImage, screenEmission, depthNdc, storageImage,
-                                 smokeDepthWorld, smokePingLfSh, smokePingLfCocg, glassMask,
-                                 frameIndex, width, height))
+        TargetHandleBundle bundle{
+            finalImage, screenEmission, depthNdc, storageImage,
+            smokeDepthWorld, smokePingLfSh, smokePingLfCocg, glassMask,
+            framebuffers.GetImageExtent(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, frameIndex),
+            framebuffers.GetImageExtent(FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, frameIndex),
+        };
+        if (!CreateTargetObjects(target, bundle, frameIndex, width, height))
         {
             ReleaseTarget(target);
             return false;
@@ -1596,18 +1600,45 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
     return UpdateBufferSets(target, frameIndex, pUniformBuffer);
 }
 
+namespace
+{
+nvrhi::TextureHandle WrapOptionalStorageImage(
+    nvrhi::IDevice *pDevice,
+    const std::tuple<VkImage, VkImageView, VkFormat> &handles,
+    VkExtent2D extent,
+    VkExtent2D fallbackExtent,
+    const char *pDebugName,
+    const std::string &frameTag)
+{
+    if (std::get<0>(handles) == VK_NULL_HANDLE || std::get<1>(handles) == VK_NULL_HANDLE ||
+        std::get<2>(handles) == VK_FORMAT_UNDEFINED)
+    {
+        return nullptr;
+    }
+
+    const uint32_t wrapW = extent.width > 0 ? extent.width : fallbackExtent.width;
+    const uint32_t wrapH = extent.height > 0 ? extent.height : fallbackExtent.height;
+    const uint64_t img = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(std::get<0>(handles)));
+    const uint64_t view = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(std::get<1>(handles)));
+    return rhi::wrapEngineStorageImage(
+        pDevice, img, view, std::get<2>(handles), wrapW, wrapH,
+        std::string(pDebugName) + " frame " + frameTag);
+}
+} // namespace
+
 bool RhiRasterOverlayPass::CreateTargetObjects(
     Target &target,
-    const std::tuple<VkImage, VkImageView, VkFormat> &finalImage,
-    const std::tuple<VkImage, VkImageView, VkFormat> &screenEmission,
-    const std::tuple<VkImage, VkImageView, VkFormat> &depthNdc,
-    const std::tuple<VkImage, VkImageView, VkFormat> &storageImage,
-    const std::tuple<VkImage, VkImageView, VkFormat> &smokeDepthWorld,
-    const std::tuple<VkImage, VkImageView, VkFormat> &smokePingLfSh,
-    const std::tuple<VkImage, VkImageView, VkFormat> &smokePingLfCocg,
-    const std::tuple<VkImage, VkImageView, VkFormat> &glassMask,
+    const TargetHandleBundle &bundle,
     uint32_t frameIndex, uint32_t width, uint32_t height)
 {
+    const auto &finalImage = bundle.finalImage;
+    const auto &screenEmission = bundle.screenEmission;
+    const auto &depthNdc = bundle.depthNdc;
+    const auto &storageImage = bundle.storageImage;
+    const auto &smokeDepthWorld = bundle.smokeDepthWorld;
+    const auto &smokePingLfSh = bundle.smokePingLfSh;
+    const auto &smokePingLfCocg = bundle.smokePingLfCocg;
+    const auto &glassMask = bundle.glassMask;
     const std::string frameTag = std::to_string(frameIndex);
 
     const auto imageHandle = [](const std::tuple<VkImage, VkImageView, VkFormat> &handles)
@@ -1643,33 +1674,17 @@ bool RhiRasterOverlayPass::CreateTargetObjects(
         return false;
     }
 
-    // The smoke fragment's three sampled engine images - DEPTH_WORLD (9) and the two Q2 a-trous LF
-    // ping images (101 SH / 103 COCG, RsSmoke.frag:56-67) - as storage-image wraps, the same form
-    // the compose pass uses for them (they are UAV-writable in the chain, RhiRtComposePass.cpp:
-    // 1563). They are optional inputs: an invalid handle leaves the wrap null and with it the smoke
-    // half's set 4, so the half is skipped for the frame without touching the world half.
-    const auto wrapSmokeImage =
-        [&](const std::tuple<VkImage, VkImageView, VkFormat> &handles, const char *pDebugName) -> nvrhi::TextureHandle
-    {
-        if (std::get<0>(handles) == VK_NULL_HANDLE || std::get<1>(handles) == VK_NULL_HANDLE ||
-            std::get<2>(handles) == VK_FORMAT_UNDEFINED)
-        {
-            return nullptr;
-        }
-
-        return rhi::wrapEngineStorageImage(device, imageHandle(handles), viewHandle(handles),
-                                           std::get<2>(handles), width, height,
-                                           std::string(pDebugName) + " frame " + frameTag);
-    };
-
-    target.smokeDepthWorldTexture =
-        wrapSmokeImage(smokeDepthWorld, "RhiRasterOverlay DEPTH_WORLD");
-    target.smokePingLfShTexture =
-        wrapSmokeImage(smokePingLfSh, "RhiRasterOverlay Q2_ATROUS_PING_LF_SH");
-    target.smokePingLfCocgTexture =
-        wrapSmokeImage(smokePingLfCocg, "RhiRasterOverlay Q2_ATROUS_PING_LF_COCG");
-    target.glassMaskTexture =
-        wrapSmokeImage(glassMask, "RhiRasterOverlay Q2_GLASS_FILTER");
+    const VkExtent2D fullExtent{ width, height };
+    target.smokeDepthWorldTexture = WrapOptionalStorageImage(
+        device, smokeDepthWorld, fullExtent, fullExtent, "RhiRasterOverlay DEPTH_WORLD", frameTag);
+    target.smokePingLfShTexture = WrapOptionalStorageImage(
+        device, smokePingLfSh, bundle.smokePingLfShExtent, fullExtent,
+        "RhiRasterOverlay Q2_ATROUS_PING_LF_SH", frameTag);
+    target.smokePingLfCocgTexture = WrapOptionalStorageImage(
+        device, smokePingLfCocg, bundle.smokePingLfCocgExtent, fullExtent,
+        "RhiRasterOverlay Q2_ATROUS_PING_LF_COCG", frameTag);
+    target.glassMaskTexture = WrapOptionalStorageImage(
+        device, glassMask, fullExtent, fullExtent, "RhiRasterOverlay Q2_GLASS_FILTER", frameTag);
 
     if ((std::get<0>(smokeDepthWorld) != VK_NULL_HANDLE && target.smokeDepthWorldTexture == nullptr) ||
         (std::get<0>(smokePingLfSh) != VK_NULL_HANDLE && target.smokePingLfShTexture == nullptr) ||

@@ -32,6 +32,7 @@ void main(
     [[vk::location(1)]] out float2 outTexCoord : TEXCOORD1,
     [[vk::location(2)]] out float3 outLit      : TEXCOORD2,
     [[vk::location(3)]] out float  outViewDepth : TEXCOORD3,
+    [[vk::location(4)]] out float  outFroxelBlend : TEXCOORD4,
     out float4 outPosition : SV_Position)
 {
     const float3 right = getColumn(globalUniform.invView, 0).xyz;
@@ -57,9 +58,22 @@ void main(
 
     outColor    = unpackLittleEndianUintColor(packedColor);
     outTexCoord = cornerTexCoord;
-    outLit      = particleCluster == QR_PARTICLE_CLUSTER_SELF_LIT
-                      ? float3(0.0, 0.0, -1.0)
-                      : smokeLightAt(worldPos, particleCluster, 0.0, rasterizerVertInfo.particleLook[1], 0.0);
+    // Single-count froxel contract (TransparencyFroxels.hlsli): a lit sprite's outLit is
+    // lerp(direct, froxel, outFroxelBlend) and RsParticle.frag scales its screen-space ambient by
+    // (1 - outFroxelBlend). The froxel is sampled at the sprite's own position, not at the wall
+    // behind it. Self-lit sprites keep the z < 0 marker and never take the froxel.
+    outFroxelBlend = 0.0;
+    if (particleCluster == QR_PARTICLE_CLUSTER_SELF_LIT)
+    {
+        outLit = float3(0.0, 0.0, -1.0);
+    }
+    else
+    {
+        const float directStrength = rasterizerVertInfo.particleLook[1];
+        outLit = smokeLightBlendedAt(worldPos, particleCluster, 0.0, directStrength,
+                                     smokeFroxelGain(directStrength, SMOKE_AMBIENT_GAIN), 0.0,
+                                     outFroxelBlend);
+    }
 
     outPosition = mul(rasterizerVertInfo.viewProj, float4(worldPos, 1.0));
     outViewDepth = outPosition.w;

@@ -149,9 +149,25 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
+    bool HasAllocatedTargets() const { return targetsAllocated; }
+    void ReleaseTargets();
 
     using DepthBoundsInput = qray::DepthBoundsInput;
 
+    struct VolumeRenderInputs
+    {
+        nvrhi::ICommandList *pCommandList = nullptr;
+        uint32_t frameIndex = 0u;
+        nvrhi::IBuffer *pUniformBuffer = nullptr;
+        nvrhi::rt::IAccelStruct *pTopLevel = nullptr;
+        nvrhi::IBindingSet *pLightSet = nullptr;
+        const Params *pParams = nullptr;
+        DepthBoundsInput depthBounds = {};
+        bool mediumActive = true;
+        const uint32_t *froxelDims = nullptr;
+    };
+
+    bool RenderVolume(const VolumeRenderInputs &inputs);
     bool Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 nvrhi::IBuffer *pUniformBuffer,
@@ -215,8 +231,30 @@ private:
     bool CreateVolumeTargets();
     bool EnsureVolumeSize(const Params &params);
     bool IsTargetReady(const Target &target) const;
+    bool PrepareUniformBinding(nvrhi::BindingSetHandle &setHandle,
+                               nvrhi::IBuffer *&cachedBuffer,
+                               nvrhi::IBuffer *pUniformBuffer);
+    bool PrepareTlasBinding(nvrhi::BindingSetHandle &setHandle,
+                            nvrhi::rt::IAccelStruct *&cachedTopLevel,
+                            nvrhi::rt::IAccelStruct *pTopLevel);
     bool PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer);
     bool PrepareTlasSet(Target &target, nvrhi::rt::IAccelStruct *pTopLevel);
+    bool AllocateDryResources();
+    void ClearDryResourcesOnce(nvrhi::ICommandList *pCommandList);
+    bool EnsureDryResources(nvrhi::ICommandList *pCommandList);
+    void DispatchLightShaftAssign(nvrhi::ICommandList *pCommandList,
+                                  Target &target,
+                                  const Params &effectiveParams);
+    void DispatchVolumeAndPrefix(nvrhi::ICommandList *pCommandList,
+                                 Target &target,
+                                 nvrhi::IBindingSet *pLightSet,
+                                 const uint32_t froxelDims[3]);
+    bool RenderDryFroxelsOnly(nvrhi::ICommandList *pCommandList,
+                              uint32_t frameIndex,
+                              nvrhi::IBuffer *pUniformBuffer,
+                              nvrhi::rt::IAccelStruct *pTopLevel,
+                              nvrhi::IBindingSet *pLightSet,
+                              const uint32_t froxelDims[3]);
     void RetireDepthBoundsResources(Target &target);
     bool PrepareDepthBoundsSet(Target &target,
                                uint32_t frameIndex,
@@ -271,14 +309,41 @@ private:
     bool dummySmokeCleared = false;
     SmokeInput smokeInput;
 
-    uint32_t volumeSizeX = VOLUME_SIZE_X;
-    uint32_t volumeSizeY = VOLUME_SIZE_Y;
-    uint32_t volumeSizeZ = VOLUME_SIZE_Z;
+    uint32_t volumeSizeX = 0;
+    uint32_t volumeSizeY = 0;
+    uint32_t volumeSizeZ = 0;
+    bool targetsAllocated = false;
     bool historyReset = true;
     bool depthBoundsCleared = false;
 
+    struct DryResources
+    {
+        nvrhi::TextureHandle dummyVolumeTex3D;
+        nvrhi::TextureHandle dummyHistoryTex3D;
+        nvrhi::TextureHandle dummyDepthBoundsTex2D;
+        nvrhi::BufferHandle dummyLightListBuffer;
+        nvrhi::BufferHandle dummyRayCounterBuffer;
+        nvrhi::BufferHandle dummySunVisibilityBuffer;
+        nvrhi::BufferHandle dummySmokeListBuffer;
+        nvrhi::BindingSetHandle dummyVolumeUavSet;
+        nvrhi::BindingSetHandle dummySmokeVolumeSet;
+        nvrhi::IBuffer *boundSmokePuffBuffer = nullptr;
+        nvrhi::IBuffer *boundSmokeLitBuffer = nullptr;
+        nvrhi::ITexture *boundSmokeNoise3D = nullptr;
+        nvrhi::ISampler *boundSmokeSampler = nullptr;
+        nvrhi::BufferHandle paramsBuffer[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::BindingSetHandle paramsSet[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::BindingSetHandle uniformSet[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::IBuffer *uniformBuffer[MAX_FRAMES_IN_FLIGHT] = {};
+        nvrhi::BindingSetHandle tlasSet[MAX_FRAMES_IN_FLIGHT];
+        nvrhi::rt::IAccelStruct *topLevel[MAX_FRAMES_IN_FLIGHT] = {};
+        bool initialized = false;
+        bool cleared = false;
+    };
+
     rhi::RhiCloudShadowBinding cloudShadowBinding;
     Target targets[MAX_FRAMES_IN_FLIGHT];
+    DryResources dryResources;
 };
 
 static_assert(sizeof(RhiLightShaftVolumePass::Params) == 9424,

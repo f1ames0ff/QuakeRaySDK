@@ -134,10 +134,9 @@ struct QraySceneDtalBatch
     QrayArrayView<QrayStableKey> groupMaterialKeys;
 };
 
-struct QraySceneWorldLights
+struct QraySceneSkyVisibility
 {
-    const QrWorldLightsUploadInfo *pUpload = nullptr;
-    QrayArrayView<QrayStableKey> faceMaterialKeys;
+    const QrClusterSkyVisibilityUploadInfo *pUpload = nullptr;
 };
 
 struct QraySceneAsset
@@ -150,7 +149,7 @@ struct QraySceneAsset
     QrayArrayView<QraySceneGeometry> geometry;
     QrayArrayView<QraySceneLight> lights;
     QrayArrayView<QraySceneDtalBatch> dtalBatches;
-    QraySceneWorldLights worldLights;
+    QraySceneSkyVisibility skyVisibility;
     QrayArrayView<QrFogVolume> fogVolumes;
     QrayArrayView<QrMediumVolume> mediumVolumes;
 };
@@ -225,7 +224,6 @@ struct QrayFrameUpdates
     QrayArrayView<QrPortalUploadInfo> portals;
     QrayArrayView<QraySceneLight> lights;
     QrayArrayView<QraySceneDtalBatch> dtalBatches;
-    const QrClusterLightSourcesUploadInfo *pClusterSources = nullptr;
     QrayArrayView<QrFogVolume> fogVolumes;
     QrayArrayView<QrParticleBurstInfo> particleBursts;
     QrayArrayView<QrParticleEmitterInfo> particleEmitters;

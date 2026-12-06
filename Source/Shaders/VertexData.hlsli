@@ -84,6 +84,50 @@ void setDynamicVerticesNormals(uint index, float3 value)
 {
     g_dynamicVertices[index].normal = float4(value, 0.0);
 }
+
+void clearStaticVertexNormalAccum(uint index)
+{
+    g_staticVertices[index].__pad0 = 0u;
+    g_staticVertices[index].__pad1 = 0u;
+    g_staticVertices[index].__pad2 = 0u;
+}
+
+void clearDynamicVertexNormalAccum(uint index)
+{
+    g_dynamicVertices[index].__pad0 = 0u;
+    g_dynamicVertices[index].__pad1 = 0u;
+    g_dynamicVertices[index].__pad2 = 0u;
+}
+
+void accumStaticVertexNormal(uint index, int3 qNormal)
+{
+    InterlockedAdd(g_staticVertices[index].__pad0, asuint(qNormal.x));
+    InterlockedAdd(g_staticVertices[index].__pad1, asuint(qNormal.y));
+    InterlockedAdd(g_staticVertices[index].__pad2, asuint(qNormal.z));
+}
+
+void accumDynamicVertexNormal(uint index, int3 qNormal)
+{
+    InterlockedAdd(g_dynamicVertices[index].__pad0, asuint(qNormal.x));
+    InterlockedAdd(g_dynamicVertices[index].__pad1, asuint(qNormal.y));
+    InterlockedAdd(g_dynamicVertices[index].__pad2, asuint(qNormal.z));
+}
+
+int3 readStaticVertexNormalAccum(uint index)
+{
+    return int3(
+        asint(g_staticVertices[index].__pad0),
+        asint(g_staticVertices[index].__pad1),
+        asint(g_staticVertices[index].__pad2));
+}
+
+int3 readDynamicVertexNormalAccum(uint index)
+{
+    return int3(
+        asint(g_dynamicVertices[index].__pad0),
+        asint(g_dynamicVertices[index].__pad1),
+        asint(g_dynamicVertices[index].__pad2));
+}
 #endif
 
 uint3 getVertIndicesStatic(uint baseVertexIndex, uint baseIndexIndex, uint primitiveId)
@@ -216,6 +260,21 @@ bool getCurrentGeometryIndexByPrev(int prevInstanceID, int prevLocalGeometryInde
 
 
 
+float3 clampGeneratedVertexNormalToFace(const float3 n, const float3 faceN)
+{
+    if (dot(faceN, faceN) < 0.5)
+    {
+        return n;
+    }
+    const float d = dot(n, faceN);
+    if (d >= 0.05)
+    {
+        return n;
+    }
+    const float3 lifted = n + (0.05 - d) * faceN;
+    return (dot(lifted, lifted) > 1e-6) ? normalize(lifted) : faceN;
+}
+
 ShTriangle getTriangle(int instanceID, int instanceCustomIndex, int localGeometryIndex, int primitiveId)
 {
     ShTriangle tr;
@@ -324,12 +383,28 @@ ShTriangle getTriangle(int instanceID, int instanceCustomIndex, int localGeometr
 
 
     const float3x3 model3 = (float3x3)inst.model;
-    const float3 transformedNormal0 = safeNormalize(
-        transformNormalInverseTranspose(model3, transpose(tr.normals)[0]));
-    const float3 transformedNormal1 = safeNormalize(
-        transformNormalInverseTranspose(model3, transpose(tr.normals)[1]));
-    const float3 transformedNormal2 = safeNormalize(
-        transformNormalInverseTranspose(model3, transpose(tr.normals)[2]));
+    const float3x3 localNormals = transpose(tr.normals);
+    float3 transformedNormal0 = safeNormalize(
+        transformNormalInverseTranspose(model3, localNormals[0]));
+    float3 transformedNormal1 = safeNormalize(
+        transformNormalInverseTranspose(model3, localNormals[1]));
+    float3 transformedNormal2 = safeNormalize(
+        transformNormalInverseTranspose(model3, localNormals[2]));
+    if (((inst.flags & GEOM_INST_FLAG_GENERATE_NORMALS) != 0u) &&
+        ((inst.flags & GEOM_INST_FLAG_EXACT_NORMALS) == 0u))
+    {
+        const float3x3 worldPositions = transpose(tr.positions);
+        float3 geomFaceN = safeNormalize(
+            cross(worldPositions[1] - worldPositions[0],
+                  worldPositions[2] - worldPositions[0]));
+        if ((inst.flags & GEOM_INST_FLAG_INVERTED_NORMALS) != 0u)
+        {
+            geomFaceN *= -1.0;
+        }
+        transformedNormal0 = clampGeneratedVertexNormalToFace(transformedNormal0, geomFaceN);
+        transformedNormal1 = clampGeneratedVertexNormalToFace(transformedNormal1, geomFaceN);
+        transformedNormal2 = clampGeneratedVertexNormalToFace(transformedNormal2, geomFaceN);
+    }
     tr.normals = transpose(float3x3(transformedNormal0, transformedNormal1, transformedNormal2));
 
     const float3 transformedTangentNormal =

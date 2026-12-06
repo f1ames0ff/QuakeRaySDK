@@ -199,6 +199,10 @@ public:
         nvrhi::ITexture *pPingLfShTexture = nullptr;
         nvrhi::ITexture *pPingLfCocgTexture = nullptr;
         nvrhi::ITexture *pPongHfTexture = nullptr;
+        nvrhi::ITexture *pGiDiffuseTexture = nullptr;
+        nvrhi::ITexture *pSsdoTexture = nullptr;
+        nvrhi::ITexture *pSkyCubemapTexture = nullptr;
+        nvrhi::ISampler *pSkyCubemapSampler = nullptr;
         nvrhi::IBuffer *pUniformBuffer = nullptr;
         nvrhi::IBuffer *pTonemappingBuffer = nullptr;
         nvrhi::rt::IAccelStruct *pTopLevel = nullptr;
@@ -280,6 +284,7 @@ private:
         nvrhi::BindingSetHandle drawFramebuffersSet;
         nvrhi::BindingSetHandle drawTlasSet;
         nvrhi::BindingSetHandle drawTonemappingSet;
+        nvrhi::BindingSetHandle drawGiSet;
         nvrhi::IBuffer *simUniformRef = nullptr;
         nvrhi::rt::IAccelStruct *simTlasRef = nullptr;
         nvrhi::IBuffer *vertexDataRefs[8] = {};
@@ -291,12 +296,16 @@ private:
         nvrhi::ITexture *depthWorldRef = nullptr;
         nvrhi::ITexture *pingLfShRef = nullptr;
         nvrhi::ITexture *pingLfCocgRef = nullptr;
+        nvrhi::ITexture *pongHfRef = nullptr;
+        nvrhi::ITexture *drawGiDiffuseRef = nullptr;
+        nvrhi::ITexture *drawSsdoRef = nullptr;
         nvrhi::TextureHandle fluidFieldTex;
         nvrhi::TextureHandle fluidGeomTex;
         nvrhi::TextureHandle fluidOpticsTex;
         nvrhi::TextureHandle fluidLightTex;
         nvrhi::FramebufferHandle fluidFramebuffer;
         nvrhi::BindingSetHandle fluidResolveSet;
+        nvrhi::BindingSetHandle fluidVertexDataSet;
         uint32_t fluidWidth = 0u;
         uint32_t fluidHeight = 0u;
         nvrhi::ITexture *fluidDepthRef = nullptr;
@@ -305,6 +314,11 @@ private:
         nvrhi::ITexture *fluidPingLfShRef = nullptr;
         nvrhi::ITexture *fluidPingLfCocgRef = nullptr;
         nvrhi::ITexture *fluidPongHfRef = nullptr;
+        nvrhi::ITexture *fluidGiDiffuseRef = nullptr;
+        nvrhi::ITexture *fluidSsdoRef = nullptr;
+        nvrhi::ITexture *fluidSkyCubemapRef = nullptr;
+        nvrhi::ISampler *fluidSkySamplerRef = nullptr;
+        nvrhi::IBuffer *fluidVertexDataRefs[8] = {};
     };
 
     bool LoadShaders();
@@ -329,11 +343,14 @@ private:
     bool EnsureFluidTextures(FrameResources &slot, const RenderInputs &inputs);
     void EnsureFluidFramebuffer(FrameResources &slot, const RenderInputs &inputs);
     void EnsureFluidResolveSet(FrameResources &slot, const RenderInputs &inputs);
+    void EnsureFluidVertexDataSet(FrameResources &slot);
     bool EnsureFluidTargets(FrameResources &slot, const RenderInputs &inputs);
     void RenderFluidPass(nvrhi::ICommandList *pCommandList, FrameResources &slot,
                          const RenderInputs &inputs, const nvrhi::Viewport &viewport,
                          const nvrhi::Rect &scissor);
     bool HasValidRenderInputs(const RenderInputs &inputs) const;
+    bool EnsureDrawFramebuffersSet(FrameResources &slot, const RenderInputs &inputs);
+    bool EnsureDrawGiSet(FrameResources &slot, const RenderInputs &inputs);
     bool EnsureDrawBindingSets(FrameResources &slot, const RenderInputs &inputs);
     void BuildSpawnCommands(const SpawnSubmission *pSpawns, uint32_t spawnCount,
                             std::vector<ShParticleBurstCmd> &outCmds, uint32_t &outTotalSpawn);
@@ -377,7 +394,9 @@ private:
     nvrhi::BindingLayoutHandle drawFramebuffersLayout;
     nvrhi::BindingLayoutHandle drawTlasLayout;
     nvrhi::BindingLayoutHandle drawTonemappingLayout;
+    nvrhi::BindingLayoutHandle drawGiLayout;
     nvrhi::BindingLayoutHandle fluidResolveLayout;
+    nvrhi::BindingLayoutHandle fluidVertexDataLayout;
 
     nvrhi::ComputePipelineHandle spawnPipeline;
     nvrhi::ComputePipelineHandle simPipeline;
@@ -394,6 +413,7 @@ private:
     nvrhi::SamplerHandle vectorFieldSampler;
     nvrhi::TextureHandle dummyZeroTexture;
     nvrhi::TextureHandle dummyZeroUintTexture;
+    nvrhi::TextureHandle dummyZeroCubeTexture;
     nvrhi::SamplerHandle dummySampler;
     nvrhi::BufferHandle dummyTonemappingBuffer;
     nvrhi::BufferHandle dummyStainCountersBuffer;

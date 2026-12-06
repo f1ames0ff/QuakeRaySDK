@@ -109,24 +109,16 @@
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Q2ClusterLights.hlsli"
 #include "Light.hlsli"
+#include "Q2LightGrid.hlsli"
 #include "Q2Asvgf.hlsli"
 
 #define Q2_MAX_BRUTEFORCE_SAMPLING 32
-
-// Light statistics modes, mirroring the rt_q2_lightstats cvar: they only affect how
-// often the statistics are accumulated and whether they are applied, so the modes can
-// be compared in-game to measure what the accumulation and the read actually cost.
-#define Q2_LIGHT_STATS_DISABLED     0u
-#define Q2_LIGHT_STATS_DEFAULT      1u
-#define Q2_LIGHT_STATS_FIRST_SAMPLE 2u
-#define Q2_LIGHT_STATS_NO_READ      3u
-#define Q2_LIGHT_STATS_NON_ATOMIC   4u
 
 bool q2GetIsGradient(const int2 pix)
 {
     // The gradient sample positions are only produced by the denoiser; without
     // it (or outside full 3x3 strata) no pixel may be treated as a gradient sample.
-    if (globalUniform.fltEnable.x < 0.5
+    if (globalUniform.fltEnable.x < 0.5 || globalUniform.fltEnable.y >= 0.5
         || !q2InGradBounds(pix, (int)globalUniform.renderWidth, (int)globalUniform.renderHeight))
     {
         return false;
@@ -149,67 +141,6 @@ bool q2GetIsGradient(const int2 pix)
 float q2RoughnessSquareToSpecPower(const float alpha)
 {
     return max(0.01, 2.0 / (alpha * alpha + 1e-4) - 2.0);
-}
-
-uint q2GetPrimaryDirectionSide(const float3 n)
-{
-    const float3 a = abs(n);
-    if (a.x >= a.y && a.x >= a.z) return n.x >= 0.0 ? 0u : 1u;
-    if (a.y >= a.z)               return n.y >= 0.0 ? 2u : 3u;
-    return                            n.z >= 0.0 ? 4u : 5u;
-}
-
-uint q2GetLightStatsAddr(const uint cluster, const uint slot, const uint side)
-{
-    uint addr = cluster;
-    addr = addr * uint(Q2_LIGHT_LIST_MAX_PER_CELL) + slot;
-    addr = addr * uint(Q2_LIGHT_LIST_STATS_SIDES) + side;
-    addr = addr * 2u;
-    return addr;
-}
-
-// sampleIdx is the index of the NEE light sample within the pixel. The statistics are
-// per-(cell, slot, side) counters averaged over the whole frame, so a single
-// accumulation per pixel is enough for them to converge; the remaining samples of the
-// same pixel only reduce the sample count of the frame's statistics.
-void q2AccumulateLightStats(const uint cluster, const uint slot, const float3 n, const float vis,
-                            const uint sampleIdx)
-{
-    const uint mode = globalUniform.q2LightStatsMode;
-    if (mode == Q2_LIGHT_STATS_DISABLED ||
-        (mode == Q2_LIGHT_STATS_FIRST_SAMPLE && sampleIdx != 0u))
-    {
-        return;
-    }
-
-    if (slot >= (uint)Q2_LIGHT_LIST_MAX_PER_CELL)
-    {
-        return;
-    }
-
-    const uint frameSlot = globalUniform.frameId % uint(Q2_LIGHT_LIST_STATS_BUFFERS);
-    const uint statsFrameBase = frameSlot
-        * uint(Q2_MAX_CLUSTERS) * uint(Q2_LIGHT_LIST_MAX_PER_CELL)
-        * uint(Q2_LIGHT_LIST_STATS_SIDES) * 2u;
-    const uint side = q2GetPrimaryDirectionSide(n);
-    const uint addr = statsFrameBase + q2GetLightStatsAddr(cluster, slot, side)
-        + (vis > 0.5 ? 0u : 1u);
-
-    if (mode == Q2_LIGHT_STATS_NON_ATOMIC)
-    {
-        q2LightStats[addr] += 1u;
-    }
-    else if (WaveActiveAllEqual(addr))
-    {
-        if (WaveIsFirstLane())
-        {
-            InterlockedAdd(q2LightStats[addr], WaveActiveCountBits(true));
-        }
-    }
-    else
-    {
-        InterlockedAdd(q2LightStats[addr], 1u);
-    }
 }
 
 float q2Phong(float3 n, float3 L, float3 V, float phongExp)
@@ -324,7 +255,7 @@ float q2LightSelectionMass(const ShLightEncoded encoded, const float3 p, const f
         if (l.coneCosOuter > 0.0)
             mass *= getSpotFactor(cosNL, l.coneCosInner, l.coneCosOuter);
 
-        return mass * brdfW * max(l.meanEmiss, 0.05);
+        return mass * brdfW * max(l.meanEmiss, 1e-4);
     }
     else if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
     {
@@ -343,7 +274,7 @@ float q2LightSelectionMass(const ShLightEncoded encoded, const float3 p, const f
         if (l.coneCosOuter > 0.0)
             mass *= getSpotFactor(cosNL, l.coneCosInner, l.coneCosOuter);
 
-        return max(mass * max(l.meanEmiss, 0.05), 1e-6) * brdfW;
+        return max(mass * max(l.meanEmiss, 1e-4), 1e-6) * brdfW;
     }
     else
     {
@@ -368,64 +299,80 @@ float q2LightSelectionMass(const ShLightEncoded encoded, const float3 p, const f
     }
 }
 
-#define Q2_LIGHT_LIST_INVALID_SLOT 0xFFFFFFFFu
-
 float q2FastMass(float m, float stratumMax)
 {
-    if (!(stratumMax > 0.0))
+    if (!(m > 0.0))
     {
-        return 1.0;
+        return 0.0;
     }
 
     return max(m, 0.001 * stratumMax);
 }
 
-void q2SampleClusterLights(
-    const uint cluster, const float3 p, const float3 n, const float3 V,
-    const float phongExp, const float phongScale, const float phongWeight,
-    const bool isGradient, const float3 rng,
-    out uint outLightIndex, out uint outSlot, out float outPdf)
+void q2SampleGridLights(
+    const int gridCell, const float3 p, const float3 n, const float3 V,
+    const float phongExp, const float phongScale, const float phongWeight, const float3 rng,
+    out uint outLightIndex, out uint outSlot, out float outPdf, out float outMass)
 {
     outLightIndex = LIGHT_INDEX_NONE;
     outSlot = 0u;
     outPdf = 0.0;
+    outMass = 0.0;
 
-    // The host folds the map into the table these lists are built on, so a cluster past its end
-    // means a leaf index reached this far. Reading it would leave the offsets and the lists
-    // behind, and the statistics this cell keeps are written to as well.
-    if (cluster >= uint(Q2_MAX_CLUSTERS))
+    if (gridCell < 0 || gridCell >= int(Q2_LIGHT_GRID_CELLS))
     {
         return;
     }
 
-    const int   lightCount = (int)q2GetClusterLightCount(cluster);
-    const uint  tailStart = q2LightListTailOffsets[cluster];
-    const uint  tailEnd = q2LightListTailOffsets[cluster + 1u];
-    const int   tailCount = (tailEnd > tailStart) ? (int)(tailEnd - tailStart) : 0;
+    const uint cell = uint(gridCell);
+    const uint fastCount = min(q2LightGridCounts[cell], uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL));
 
-    if (lightCount <= 0 && tailCount <= 0)
+    uint  tailLight   = uint(LIGHT_INDEX_NONE);
+    float tailBeta    = 0.0;
+    float tailInvProb = 0.0;
+    bool  hasTail     = q2TryReadLightGridTail(cell, tailLight, tailBeta, tailInvProb);
+
+    if (hasTail &&
+        (tailLight < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
+         tailLight >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount))
     {
+        hasTail = false;
+    }
+
+    const float effectiveBeta = hasTail ? tailBeta : 0.0;
+
+    if (fastCount == 0u)
+    {
+        if (hasTail)
+        {
+            outLightIndex = tailLight;
+            outSlot = uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL);
+            outPdf = 1.0 / tailInvProb;
+            outMass = 1.0;
+        }
         return;
     }
 
-    const int listBase = (int)q2LightListOffsets[cluster];
+    if (hasTail && rng.x < effectiveBeta)
+    {
+        outLightIndex = tailLight;
+        outSlot = uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL);
+        outPdf = effectiveBeta / tailInvProb;
+        outMass = 1.0;
+        return;
+    }
 
-    const float partitions = (lightCount > 0) ? ceil((float)lightCount / (float)Q2_MAX_BRUTEFORCE_SAMPLING) : 1.0;
-    float r0 = rng.x * partitions;
-    const int fpart = (int)min(floor(r0), partitions - 1.0);
+    const float rFast = clamp((rng.x - effectiveBeta) / max(1.0 - effectiveBeta, 1e-6), 0.0, 0.999999);
+    const uint  base = q2LightGridOffsets[uint(Q2_LIGHT_GRID_HEADER_WORDS) + cell];
+    const int   lightCount = int(fastCount);
+    const int   listEnd = int(base) + lightCount;
+
+    const float partitions = ceil((float)lightCount / (float)Q2_MAX_BRUTEFORCE_SAMPLING);
+    float       r0 = rFast * partitions;
+    const int   fpart = (int)min(floor(r0), partitions - 1.0);
     r0 -= (float)fpart;
-    const int stride = (int)partitions;
-    const int listStart = listBase + fpart;
-
-    const uint frameSlot = globalUniform.frameId % uint(Q2_LIGHT_LIST_STATS_BUFFERS);
-    const uint statsSlot = isGradient
-        ? (frameSlot + uint(Q2_LIGHT_LIST_STATS_BUFFERS) - 2u) % uint(Q2_LIGHT_LIST_STATS_BUFFERS)
-        : (frameSlot + uint(Q2_LIGHT_LIST_STATS_BUFFERS) - 1u) % uint(Q2_LIGHT_LIST_STATS_BUFFERS);
-    const uint statsFrameBase = statsSlot
-        * uint(Q2_MAX_CLUSTERS) * uint(Q2_LIGHT_LIST_MAX_PER_CELL)
-        * uint(Q2_LIGHT_LIST_STATS_SIDES) * 2u;
-    const uint side = q2GetPrimaryDirectionSide(n);
-    const uint statsMode = globalUniform.q2LightStatsMode;
+    const int   stride = (int)partitions;
+    const int   listStart = int(base) + fpart;
 
     float masses[Q2_MAX_BRUTEFORCE_SAMPLING];
     float stratumMax = 0.0;
@@ -433,14 +380,22 @@ void q2SampleClusterLights(
     for (int i = 0; i < Q2_MAX_BRUTEFORCE_SAMPLING; i++)
     {
         const int nIdx = listStart + i * stride;
-        if (lightCount <= 0 || nIdx >= listBase + lightCount)
+
+        if (nIdx >= listEnd)
         {
             masses[i] = 0.0;
             continue;
         }
 
-        const int slot = nIdx - listBase;
-        const uint li = q2GetClusterLight(cluster, uint(slot));
+        const uint id = q2LightGridIds[uint(nIdx)];
+
+        if (((id >> Q2_LIGHT_GRID_ID_TYPE_SHIFT) & Q2_LIGHT_GRID_ID_TYPE_MASK) != Q2_LIGHT_GRID_ID_TYPE_LIGHT)
+        {
+            masses[i] = 0.0;
+            continue;
+        }
+
+        const uint li = id & Q2_LIGHT_GRID_ID_INDEX_MASK;
 
         if (li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
             li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
@@ -450,23 +405,8 @@ void q2SampleClusterLights(
         }
 
         const ShLightEncoded l = lightSources[li];
-
         float m = q2LightSelectionMass(l, p, n, V, phongExp, phongScale, phongWeight);
         m *= abs(getLuminance(l.color));
-
-        if (m > 0.0 && statsMode != Q2_LIGHT_STATS_DISABLED && statsMode != Q2_LIGHT_STATS_NO_READ)
-        {
-            const uint statsAddr = statsFrameBase + q2GetLightStatsAddr(cluster, uint(slot), side);
-            const uint numHits = q2LightStats[statsAddr];
-            const uint numMisses = q2LightStats[statsAddr + 1];
-            const uint numTotal = numHits + numMisses;
-
-            if (numTotal > 0)
-            {
-                m *= max(float(numHits) / float(numTotal), 0.1);
-            }
-        }
-
         masses[i] = m;
         stratumMax = max(stratumMax, m);
     }
@@ -476,7 +416,8 @@ void q2SampleClusterLights(
     for (int i = 0; i < Q2_MAX_BRUTEFORCE_SAMPLING; i++)
     {
         const int nIdx = listStart + i * stride;
-        if (lightCount <= 0 || nIdx >= listBase + lightCount)
+
+        if (nIdx >= listEnd)
         {
             break;
         }
@@ -484,71 +425,170 @@ void q2SampleClusterLights(
         massSum += q2FastMass(masses[i], stratumMax);
     }
 
-    const float beta = asfloat(q2LightListTailOffsets[uint(Q2_MAX_CLUSTERS) + 1u + cluster]);
-
-    const bool hasFast = massSum > 0.0;
-    const bool hasTail = tailCount > 0;
-    const bool useTail = hasTail && (rng.y < beta || !hasFast);
-
-    if (useTail)
-    {
-        const int           column = aliasColumn(rng.z, tailCount);
-        const ShQ2LightTail entry = q2LightListTail[tailStart + (uint)column];
-        const uint          chosen = aliasChoice(rng.z, tailCount, column, entry.prob, entry.aliasIndex);
-
-        if (chosen >= (uint)tailCount)
-        {
-            return;
-        }
-
-        const ShQ2LightTail chosenEntry = q2LightListTail[tailStart + chosen];
-
-        if (chosenEntry.lightIndex == (uint)LIGHT_INDEX_NONE)
-        {
-            return;
-        }
-
-        outLightIndex = chosenEntry.lightIndex;
-        outSlot = Q2_LIGHT_LIST_INVALID_SLOT;
-        outPdf = (hasFast ? beta : 1.0) * chosenEntry.marginalProb;
-        return;
-    }
-
-    if (!hasFast)
+    if (!(massSum > 0.0))
     {
         return;
     }
 
     float r = r0 * massSum;
-    const float totalMassScaled = massSum * partitions;
     float pdf = 0.0;
-    int selectedSlot = -1;
+    int   selected = -1;
+    int   lastValid = -1;
+    float lastValidPdf = 0.0;
 
     for (int i = 0; i < Q2_MAX_BRUTEFORCE_SAMPLING; i++)
     {
         const int nIdx = listStart + i * stride;
-        if (nIdx >= listBase + lightCount)
+
+        if (nIdx >= listEnd)
         {
             break;
         }
 
-        pdf = q2FastMass(masses[i], stratumMax);
-        r -= pdf;
-        if (r <= 0.0)
+        const float m = q2FastMass(masses[i], stratumMax);
+        if (m > 0.0)
         {
-            selectedSlot = nIdx - listBase;
+            lastValid = nIdx;
+            lastValidPdf = m;
+        }
+
+        r -= m;
+
+        if (r <= 0.0 && m > 0.0)
+        {
+            selected = nIdx;
+            pdf = m;
             break;
         }
     }
 
-    if (selectedSlot < 0)
+    if (selected < 0)
+    {
+        selected = lastValid;
+        pdf = lastValidPdf;
+    }
+
+    if (selected < 0 || !(pdf > 0.0))
     {
         return;
     }
 
-    outLightIndex = q2GetClusterLight(cluster, uint(selectedSlot));
-    outSlot = (uint)selectedSlot;
-    outPdf = (1.0 - beta) * pdf / totalMassScaled;
+    const uint id = q2LightGridIds[uint(selected)];
+
+    if (((id >> Q2_LIGHT_GRID_ID_TYPE_SHIFT) & Q2_LIGHT_GRID_ID_TYPE_MASK) != Q2_LIGHT_GRID_ID_TYPE_LIGHT)
+    {
+        return;
+    }
+
+    outLightIndex = id & Q2_LIGHT_GRID_ID_INDEX_MASK;
+    outSlot = uint(selected) - base;
+    outPdf = (1.0 - effectiveBeta) * pdf / (massSum * partitions);
+    outMass = pdf;
+}
+
+void q2ProposeGridLightRestir(
+    const int gridCell, const float2 rng,
+    out uint outLightIndex, out float outSourcePdf)
+{
+    outLightIndex = uint(LIGHT_INDEX_NONE);
+    outSourcePdf = 0.0;
+
+    if (gridCell < 0 || gridCell >= int(Q2_LIGHT_GRID_CELLS))
+    {
+        return;
+    }
+
+    const uint cell = uint(gridCell);
+    const uint fastCount = min(q2LightGridCounts[cell], uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL));
+
+    uint  tailLight   = uint(LIGHT_INDEX_NONE);
+    float tailBeta    = 0.0;
+    float tailInvProb = 0.0;
+    bool  hasTail     = q2TryReadLightGridTail(cell, tailLight, tailBeta, tailInvProb);
+
+    if (hasTail &&
+        (tailLight < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
+         tailLight >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount))
+    {
+        hasTail = false;
+    }
+
+    const float effectiveBeta = hasTail ? tailBeta : 0.0;
+
+    if (fastCount == 0u)
+    {
+        if (hasTail)
+        {
+            outLightIndex = tailLight;
+            outSourcePdf = 1.0 / tailInvProb;
+        }
+        return;
+    }
+
+    if (hasTail && rng.x < effectiveBeta)
+    {
+        outLightIndex = tailLight;
+        outSourcePdf = effectiveBeta / tailInvProb;
+        return;
+    }
+
+    const float u = clamp(rng.y, 0.0, 0.999999);
+    const uint  base = q2LightGridOffsets[uint(Q2_LIGHT_GRID_HEADER_WORDS) + cell];
+    const uint  totalCdf = (q2LightGridIds[base + fastCount - 1u] >> 16u) & 0x3FFFu;
+    uint        slot = 0u;
+    float       slotProb = 0.0;
+
+    if (totalCdf > 0u)
+    {
+        const uint targetCdf = min(uint(u * float(totalCdf)) + 1u, totalCdf);
+        uint lo = 0u;
+        uint hi = fastCount - 1u;
+
+        for (uint step = 0u; step < 7u; step++)
+        {
+            if (lo >= hi)
+            {
+                break;
+            }
+            const uint mid = (lo + hi) >> 1u;
+            const uint midCdf = (q2LightGridIds[base + mid] >> 16u) & 0x3FFFu;
+            if (midCdf < targetCdf)
+            {
+                lo = mid + 1u;
+            }
+            else
+            {
+                hi = mid;
+            }
+        }
+
+        slot = lo;
+        const uint curCdf = (q2LightGridIds[base + slot] >> 16u) & 0x3FFFu;
+        const uint prevCdf = (slot > 0u) ? ((q2LightGridIds[base + slot - 1u] >> 16u) & 0x3FFFu) : 0u;
+        const uint binWidth = (curCdf > prevCdf) ? (curCdf - prevCdf) : 1u;
+        slotProb = float(binWidth) / float(totalCdf);
+    }
+    else
+    {
+        slot = min(uint(u * u * float(fastCount)), fastCount - 1u);
+        slotProb = sqrt(float(slot + 1u) / float(fastCount)) - sqrt(float(slot) / float(fastCount));
+    }
+
+    const uint id = q2LightGridIds[base + slot];
+    if (((id >> Q2_LIGHT_GRID_ID_TYPE_SHIFT) & Q2_LIGHT_GRID_ID_TYPE_MASK) != uint(Q2_LIGHT_GRID_ID_TYPE_LIGHT))
+    {
+        return;
+    }
+
+    const uint li = id & Q2_LIGHT_GRID_ID_INDEX_MASK;
+    if (li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
+        li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
+    {
+        return;
+    }
+
+    outLightIndex = li;
+    outSourcePdf = (1.0 - effectiveBeta) * slotProb;
 }
 
 #endif

@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "qray/qray.h"
@@ -26,6 +27,7 @@
 #include "Containers.h"
 #include "AutoBuffer.h"
 #include "LightDefs.h"
+#include "LightGrid.h"
 
 namespace qray
 {
@@ -40,8 +42,7 @@ public:
     static constexpr uint32_t LIGHT_ARRAY_ENTRY_COUNT = 4096;
     static constexpr uint32_t DTAL_MEMBER_CAPACITY = QR_DTAL_MAX_UPLOAD_MEMBERS;
 
-    static constexpr uint32_t LIGHT_STATS_CLUSTER_COUNT = 8192;
-    static constexpr uint32_t LIGHT_STATS_SLOT_COUNT = 3;
+    static constexpr uint32_t MAX_CLUSTERS = 8192;
     static constexpr uint32_t MAX_LIGHT_SHAFTS = 64;
     static constexpr uint32_t MAX_LIGHT_SHAFT_CANDIDATES = 512;
 
@@ -62,7 +63,7 @@ public:
     uint32_t CollectLightShafts(LightShaft *out, uint32_t max, const float cameraPos[3], float volumeFar);
     static constexpr float    kLightMinColorSum = 0.0001f;
 
-    static constexpr uint32_t CLUSTER_SKY_VIS_WORD_COUNT = LIGHT_STATS_CLUSTER_COUNT / 32;
+    static constexpr uint32_t CLUSTER_SKY_VIS_WORD_COUNT = MAX_CLUSTERS / 32;
 
     LightManager(VkDevice device, std::shared_ptr<MemoryAllocator> &allocator, VkBuffer talCdfBuffer);
     ~LightManager();
@@ -94,71 +95,66 @@ public:
     void FlushDeferredUploads();
     bool AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUploadBatch &batch, const uint32_t *pTextureIndices);
 
-    struct ClusterLightTailRange
+    struct DirtyLightAabb
     {
-        const uint32_t *pOffsets = nullptr;
-        const uint64_t *pUniqueIds = nullptr;
-        const float    *pProb = nullptr;
-        const float    *pMarginal = nullptr;
-        const uint32_t *pAlias = nullptr;
-        const float    *pBeta = nullptr;
-        uint32_t        tailCount = 0;
+        float min[4];
+        float max[4];
     };
 
-    bool PrepareClusterListPublication(uint32_t frameIndex, uint32_t numClusters,
-                                       const uint32_t *pOffsets, const uint64_t *pLightUniqueIds,
-                                       uint32_t totalLightCount, uint64_t listGeneration,
-                                       const ClusterLightTailRange &tails,
-                                       const uint32_t *pStatsSlotResets, uint32_t statsSlotResetCount,
-                                       bool clearStatsHistory);
-    void RunClusterListPublishSlice(uint32_t slice, uint32_t sliceCount);
-    void CommitClusterListPublication();
+    void SetGridReachOverrides(const uint64_t *pUids, const float *pReaches, uint32_t count);
+    void FinalizeLightGrid(uint32_t frameIndex, bool enabled, const float viewOrigin[3], uint32_t frameId);
+    bool IsFinalizedGridEnabled() const { return finalizedGridEnabled; }
+    uint64_t GetFinalizedGridRevision() const { return finalizedGridRevision; }
+    uint32_t GetDirtyLightAabbs(DirtyLightAabb *outAabbs, uint32_t maxCount) const;
+    void ClearDirtyLightAabbs();
 
-    uint32_t GetLastPublicationMask() const { return publicationMask; }
+    void GetLightGridStats(QrLightGridStats *pStats) const;
+    void GetLightGridList(uint32_t cell, uint64_t *pUniqueIds, uint32_t maxCount, uint32_t *pCount) const;
+    void GetLightGridTail(uint32_t cell, QrLightGridTailEntry *pEntries, float *pBeta,
+                          uint32_t maxCount, uint32_t *pCount) const;
 
     void SetClusterSkyVisibility(const uint8_t *pBits, uint32_t numClusters);
 
-    void ResetLightStats(VkCommandBuffer cmd, uint32_t frameIndex, uint32_t frameId);
-    void BarrierQ2ClusterLists(VkCommandBuffer cmd, uint32_t frameIndex);
-
-    uint32_t GetLightStatsClusterTarget() const;
-    VkDeviceSize GetLightStatsClusterSize() const;
-
-    const uint32_t *GetClusterStatsResets(uint32_t frameIndex, uint32_t &count, bool &clearHistory) const;
-
-    VkDescriptorSetLayout GetDescSetLayout();
-    VkDescriptorSet GetDescSet(uint32_t frameIndex);
+    VkDeviceSize GetLightGridIdsDeviceBytes() const;
 
     struct Buffers
     {
         VkBuffer lights;
-        VkBuffer listOffsets;
-        VkBuffer listLights;
-        VkBuffer lightStats;
+        VkBuffer prevToCur;
         VkBuffer clusterSkyVis;
         VkBuffer dtalMembers;
-        VkBuffer tailOffsets;
-        VkBuffer tailEntries;
+        VkBuffer gridOffsets;
+        VkBuffer gridIds;
+        VkBuffer gridHeader;
+        VkBuffer gridSources;
+        VkBuffer gridObbs;
+        VkBuffer gridCounts;
+        VkBuffer gridTail;
+        // The grid ids carry the per-cell fast lists plus the tail pool (Q2_LIGHT_GRID_TAIL_POOL_*).
+        VkDeviceSize gridIdsBytes;
     };
 
     struct Copy
     {
         VkBuffer staging;
         VkDeviceSize size;
+        // Capacity of 'staging' when it is not the fixed binding size, else 0.
+        VkDeviceSize bufferSize = 0;
     };
 
     struct FrameCopies
     {
         Copy lights;
-        Copy listOffsets;
-        Copy listLights;
+        Copy prevToCur;
         Copy clusterSkyVis;
         Copy dtalMembers;
-        Copy tailOffsets;
-        Copy tailEntries;
+        Copy gridHeader;
+        Copy gridSources;
+        Copy gridObbs;
     };
 
     Buffers GetBuffers() const;
+    uint64_t GetBufferByteSizeOverride(uint32_t binding, const Buffers &buffers) const;
     FrameCopies GetFrameCopies(uint32_t frame) const;
     void ConsumeFrameCopies(uint32_t frame);
 
@@ -179,18 +175,20 @@ private:
 
     LightArrayIndex GetIndex(const ShLightEncoded &encodedLight) const;
     void IncrementCount(const ShLightEncoded &encodedLight);
-    void AddLight(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight);
+    bool AddLight(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight);
+    void AddLightWithGrid(uint32_t frameIndex, uint64_t uniqueId, const ShLightEncoded &encodedLight,
+                          const LightGridSource &gridSource);
     void AddLightShaft(const LightShaft &shaft);
     void AddDtalGroupLightShafts(const QrDtalGroupUploadInfo &info, const QrDtalMemberUpload *pMembers,
                                  uint32_t textureIndex);
 
+    void CreateLightGridBuffers(const std::shared_ptr<MemoryAllocator> &allocator);
+    void BeginLightGridFrame();
+    void ResetLightGridState();
+    void FillGridFrameCopies(uint32_t frame, FrameCopies &copies) const;
+    void EnsureLightGridOracle() const;
+
     void FillMatchPrev(uint32_t curFrameIndex, LightArrayIndex lightIndexInCurFrame, UniqueLightID uniqueID, uint32_t ordinal);
-
-    bool DeviceHoldsPublishedList(uint32_t frameIndex) const;
-    void RecordDeviceListPublication(uint32_t frameIndex);
-
-    void CreateDescriptors();
-    void UpdateDescriptors(uint32_t frameIndex);
 
 private:
     VkDevice device;
@@ -201,11 +199,6 @@ private:
     std::shared_ptr<AutoBuffer> lightsBuffer;
     Buffer lightsBuffer_Prev;
 
-    std::shared_ptr<AutoBuffer> lightListOffsets;
-    std::shared_ptr<AutoBuffer> lightListLights;
-    std::shared_ptr<AutoBuffer> lightListTailOffsets;
-    std::shared_ptr<AutoBuffer> lightListTailEntries;
-
     std::shared_ptr<AutoBuffer> clusterSkyVis;
     bool                        clusterSkyVisCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
 
@@ -214,26 +207,62 @@ private:
     uint32_t                    dtalMemberCount = 0;
     bool                        dtalMembersCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
 
-    bool     lightListCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
-    bool     publishedListValid[MAX_FRAMES_IN_FLIGHT] = {};
-    uint64_t publishedListGeneration[MAX_FRAMES_IN_FLIGHT] = {};
-    uint32_t publishedListClusters[MAX_FRAMES_IN_FLIGHT] = {};
-    uint32_t publishedListWords[MAX_FRAMES_IN_FLIGHT] = {};
-    uint32_t publishedTailWords[MAX_FRAMES_IN_FLIGHT] = {};
-    uint32_t publishedTailClusters[MAX_FRAMES_IN_FLIGHT] = {};
-    std::vector<uint64_t> publishedLightOrder[MAX_FRAMES_IN_FLIGHT];
-    std::vector<uint32_t> publishedLightIndex[MAX_FRAMES_IN_FLIGHT];
-
-    bool     deviceListValid = false;
-    uint64_t deviceListGeneration = 0;
-    uint32_t deviceListClusters = 0;
-    uint32_t deviceListWords = 0;
-    uint32_t deviceTailWords = 0;
-    uint32_t deviceTailClusters = 0;
-    std::vector<uint64_t> deviceLightOrder;
-    std::vector<uint32_t> deviceLightIndex;
-
-    uint32_t publicationMask = 0;
+    Buffer                      lightGridOffsets;
+    Buffer                      lightGridIds;
+    std::shared_ptr<AutoBuffer> lightGridHeader;
+    std::shared_ptr<AutoBuffer> lightGridSources;
+    std::shared_ptr<AutoBuffer> lightGridObbs;
+    Buffer                      lightGridCounts;
+    Buffer                      lightGridTail;
+    bool                        gridHeaderCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
+    bool                        gridSourcesCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    publishedGridSources[MAX_FRAMES_IN_FLIGHT] = {};
+    uint64_t                    pendingSlotGridHash[MAX_FRAMES_IN_FLIGHT] = {};
+    bool                        pendingSlotGridHashValid[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t                    pendingSlotGridSeed[MAX_FRAMES_IN_FLIGHT] = {};
+    bool                        pendingSlotGridSeedValid[MAX_FRAMES_IN_FLIGHT] = {};
+    uint64_t                    deviceGridHash = 0;
+    bool                        deviceGridHashValid = false;
+    uint32_t                    deviceGridSeed = 0;
+    bool                        deviceGridSeedValid = false;
+    std::vector<LightGridSource> nativeGridSources;
+    std::unordered_map<uint64_t, float> gridReachOverrides;
+    bool                        gridReachOverridesActive = false;
+    std::vector<LightGridSource> finalizedGridSources;
+    std::vector<LightGridSource> prevFinalizedGridSources;
+    bool                        prevFinalizedGridSourcesValid = false;
+    bool                        lastGridEnabled = false;
+    struct PeakLightState
+    {
+        float peakPower;
+        float peakReach;
+    };
+    std::unordered_map<uint64_t, PeakLightState> peakGridSources;
+    struct ActiveDirtyLightAabb
+    {
+        float    min[4];
+        float    max[4];
+        uint32_t ttlFrames;
+        uint32_t screenStaleFrames;
+        bool     probeStale;
+    };
+    static constexpr uint32_t   kDirtyLightTtlFrames = 8u;
+    static constexpr uint32_t   kMaxActiveDirtyLightAabbs = 8u;
+    std::vector<ActiveDirtyLightAabb> activeDirtyLightAabbs;
+    void AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],
+                                  uint32_t frameId, uint32_t screenStaleFrames,
+                                  bool probeStale, uint32_t ttlFrames);
+    void AgeDirtyLightAabbs();
+    void RecordDynamicLightDeltaAabb(const LightGridSource &cur, const LightGridSource &prev, uint32_t frameId);
+    void UpdateDirtyLightAabbs(uint32_t frameId);
+    float                       finalizedGridViewOrigin[3] = {};
+    bool                        finalizedGridEnabled = false;
+    uint64_t                    finalizedGridHash = 0;
+    bool                        finalizedGridHashValid = false;
+    uint64_t                    finalizedGridRevision = 1;
+    mutable LightGrid           lightGridOracle;
+    mutable QrLightGridStats    lightGridStats{};
+    mutable bool                lightGridOracleDirty = false;
 
     struct ResolveCacheEntry
     {
@@ -243,24 +272,12 @@ private:
     };
 
     static constexpr uint32_t kResolveCacheSize = 2048;
-    static constexpr uint32_t kMaxSliceCaches = 32;
 
     uint32_t BeginResolveCache(std::vector<ResolveCacheEntry> &cache, uint32_t &generation);
     uint32_t ResolveLightUid(uint32_t frameIndex, uint64_t uid, ResolveCacheEntry *pCache, uint32_t generation);
 
     std::vector<ResolveCacheEntry> resolveCache;
     uint32_t resolveCacheGeneration = 0;
-    std::vector<ResolveCacheEntry> sliceResolveCaches[kMaxSliceCaches];
-    uint32_t sliceResolveGenerations[kMaxSliceCaches] = {};
-
-    bool            publishPending = false;
-    uint32_t        publishFrameIndex = 0;
-    uint32_t        publishNumClusters = 0;
-    uint32_t        publishWordCount = 0;
-    uint32_t        publishTailWordCount = 0;
-    uint64_t        publishGeneration = 0;
-    const uint64_t *publishLightUniqueIds = nullptr;
-    ClusterLightTailRange publishTails = {};
 
     static constexpr uint32_t kDeferredUploadSlots = 8;
     static constexpr uint32_t kDeferredUploadCapacity = 8192;
@@ -295,17 +312,7 @@ private:
     bool TryDeferUpload(uint32_t frameIndex, DeferredUploadKind kind, const void *pPayload, size_t payloadSize,
                         uint32_t textureIndex);
 
-    Buffer lightStats;
-
-    uint32_t statsClusterTarget = LIGHT_STATS_CLUSTER_COUNT;
-    uint32_t statsClusterCleared[LIGHT_STATS_SLOT_COUNT] = {};
-
-    std::vector<uint32_t> statsSlotResets[MAX_FRAMES_IN_FLIGHT];
-    bool                  statsHistoryCleared[MAX_FRAMES_IN_FLIGHT] = {};
-    bool                  warnedTailUnresolved = false;
-
     std::shared_ptr<AutoBuffer> prevToCurIndex;
-    std::shared_ptr<AutoBuffer> curToPrevIndex;
 
     RegistryEntry registry[MAX_FRAMES_IN_FLIGHT][LIGHT_REGISTRY_SIZE] = {};
     uint32_t registryGeneration[MAX_FRAMES_IN_FLIGHT] = {};
@@ -321,10 +328,6 @@ private:
     float lastDirLightColor[3];
     float lastDirLightDirection[3];
     float lastDirLightAngularRadius;
-
-    VkDescriptorSetLayout descSetLayout;
-    VkDescriptorPool descPool;
-    VkDescriptorSet descSets[MAX_FRAMES_IN_FLIGHT];
 };
 
 }

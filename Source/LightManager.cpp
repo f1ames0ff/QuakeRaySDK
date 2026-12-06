@@ -19,11 +19,13 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 
 #include "Generated/ShaderCommonC.h"
+#include "LightBudget.h"
 #include "LightShaftMath.h"
 #include "QrException.h"
 #include "Utils.h"
@@ -39,26 +41,32 @@ constexpr float kMinSphereRadius = 0.000125f;
 constexpr uint32_t kLightArrayMaxSize = LightManager::LIGHT_ARRAY_ENTRY_COUNT;
 
 static_assert(sizeof(QrDtalMemberUpload) == sizeof(ShDtalMember), "the DTAL member upload record has to match the shader layout");
-static_assert(sizeof(ShQ2LightTail) == 16, "the overflow tail entry is one 16-byte record");
+static_assert(sizeof(ShLightGridSource) == Q2_LIGHT_GRID_SOURCE_STRIDE, "the grid source record has to match the shader stride");
+static_assert(sizeof(ShLightGridObb) == Q2_LIGHT_GRID_OBB_STRIDE, "the grid OBB record has to match the shader stride");
+static_assert(sizeof(ShLightGridTail) == Q2_LIGHT_GRID_TAIL_STRIDE, "the grid tail reservoir record has to be 8 bytes");
 static_assert(LightManager::DTAL_MEMBER_CAPACITY <= QR_DTAL_MAX_UPLOAD_MEMBERS, "renderer member capacity is part of the public budget");
 
-static_assert(LightManager::LIGHT_STATS_CLUSTER_COUNT == Q2_MAX_CLUSTERS, "cluster count of the light statistics buffer");
-static_assert(LightManager::LIGHT_STATS_SLOT_COUNT == Q2_LIGHT_LIST_STATS_BUFFERS, "slots of the light statistics buffer");
+static_assert(LightManager::MAX_CLUSTERS == Q2_MAX_CLUSTERS, "cluster count for sky visibility");
 
 namespace
 {
     bool g_arrayOverflowWarned;
     bool g_arrayOverflowed;
 
-    VkDeviceSize GetLightStatsSlotSize()
-    {
-        return sizeof(uint32_t) * Q2_MAX_CLUSTERS * Q2_LIGHT_LIST_MAX_PER_CELL *
-               Q2_LIGHT_LIST_STATS_SIDES * 2;
-    }
-
     uint32_t GetLightArrayEnd(uint32_t regCount, uint32_t dirCount)
     {
+        (void)dirCount;
         return LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET + regCount;
+    }
+
+    bool HasLightSlotAvailable(const ShLightEncoded &encodedLight, uint32_t regCount, uint32_t dirCount)
+    {
+        if (encodedLight.lightType == LIGHT_TYPE_DIRECTIONAL)
+        {
+            return dirCount < LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET;
+        }
+
+        return LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET + regCount < kLightArrayMaxSize;
     }
 
     float GetAngularRadius(float angularDiameterDegrees)
@@ -581,6 +589,154 @@ namespace
         outSurfaceDistance = std::max(0.0f, dist - bounds);
         return true;
     }
+
+    float ComputeColorLuminance(const float color[3])
+    {
+        return std::max(0.0f, 0.2126f * std::fabs(color[0]) +
+                              0.7152f * std::fabs(color[1]) +
+                              0.0722f * std::fabs(color[2]));
+    }
+
+    float EstimateNativeLightReach(float power, float radius)
+    {
+        if (!(power > 0.0f))
+        {
+            return std::max(4.0f, radius * 2.0f);
+        }
+
+        return std::clamp(std::sqrt(power / 1.0e-3f) + radius, 4.0f, 64.0f);
+    }
+
+    LightGridSource MakeSphereGridSource(const QrSphericalLightUploadInfo &info)
+    {
+        const float radius = std::max(kMinSphereRadius, SafePositiveFloat(info.radius));
+        const float power = ComputeColorLuminance(info.color.data);
+        return {
+            info.uniqueID,
+            { info.position.data[0], info.position.data[1], info.position.data[2] },
+            EstimateNativeLightReach(power, radius),
+            radius,
+            power,
+        };
+    }
+
+    LightGridSource MakeSpotGridSource(const QrSpotLightUploadInfo &info)
+    {
+        const float radius = std::max(kMinSphereRadius, SafePositiveFloat(info.radius));
+        const float power = ComputeColorLuminance(info.color.data);
+        return {
+            info.uniqueID,
+            { info.position.data[0], info.position.data[1], info.position.data[2] },
+            EstimateNativeLightReach(power, radius),
+            radius,
+            power,
+        };
+    }
+
+    LightGridSource MakeTriangleGridSource(const QrPolygonalLightUploadInfo &info)
+    {
+        float origin[3] = {};
+        for (int axis = 0; axis < 3; axis++)
+        {
+            origin[axis] = (info.positions[0].data[axis] + info.positions[1].data[axis] +
+                            info.positions[2].data[axis]) * (1.0f / 3.0f);
+        }
+
+        float radius = 0.0f;
+        for (int v = 0; v < 3; v++)
+        {
+            float d[3] = {
+                info.positions[v].data[0] - origin[0],
+                info.positions[v].data[1] - origin[1],
+                info.positions[v].data[2] - origin[2],
+            };
+            radius = std::max(radius, Utils::Length(d));
+        }
+
+        const float power = ComputeColorLuminance(info.color.data);
+        return {
+            info.uniqueID,
+            { origin[0], origin[1], origin[2] },
+            EstimateNativeLightReach(power, radius),
+            radius,
+            power,
+        };
+    }
+
+    float ComputeAreaLightGridPower(const float color[3], float rawArea, float rawMeanEmiss, float radius)
+    {
+        const float area = SafePositiveFloat(rawArea);
+        const float effectiveArea =
+            area > 0.0f ? area : std::max(static_cast<float>(kPi) * radius * radius, 1.0e-4f);
+        const float meanEmiss = SafePositiveFloat(rawMeanEmiss);
+        const float effectiveEmiss = meanEmiss > 0.0f ? meanEmiss : 1.0f;
+        return ComputeColorLuminance(color) * effectiveArea * effectiveEmiss;
+    }
+
+    LightGridSource MakeTexturedAreaGridSource(const QrTexturedAreaLightUploadInfo &info)
+    {
+        const int numVerts = std::clamp(info.numVerts, 0, MAX_TEXTURED_AREA_LIGHT_VERTS);
+        float uvCenter[2] = {};
+        for (int i = 0; i < numVerts; i++)
+        {
+            uvCenter[0] += info.uvVerts[i].data[0];
+            uvCenter[1] += info.uvVerts[i].data[1];
+        }
+        if (numVerts > 0)
+        {
+            uvCenter[0] /= float(numVerts);
+            uvCenter[1] /= float(numVerts);
+        }
+
+        float origin[3] = {};
+        for (int axis = 0; axis < 3; axis++)
+        {
+            origin[axis] = info.C.data[axis] + info.A.data[axis] * uvCenter[0] + info.B.data[axis] * uvCenter[1];
+        }
+
+        float radius = numVerts > 0 ? 0.0f : std::sqrt(std::max(SafePositiveFloat(info.area) / float(kPi), 0.0f));
+        for (int i = 0; i < numVerts; i++)
+        {
+            float d[3] = {};
+            for (int axis = 0; axis < 3; axis++)
+            {
+                const float pos = info.C.data[axis] + info.A.data[axis] * info.uvVerts[i].data[0] +
+                                  info.B.data[axis] * info.uvVerts[i].data[1];
+                d[axis] = pos - origin[axis];
+            }
+            radius = std::max(radius, Utils::Length(d));
+        }
+
+        const float power =
+            std::max(ComputeAreaLightGridPower(info.color.data, info.area, info.meanEmiss, radius), 1.0e-6f);
+        return {
+            info.uniqueID,
+            { origin[0], origin[1], origin[2] },
+            EstimateNativeLightReach(power, radius),
+            radius,
+            power,
+        };
+    }
+
+    LightGridSource MakeDtalGridSource(const QrDtalGroupUploadInfo &info)
+    {
+        const float radius = SafePositiveFloat(info.boundsRadius);
+        const float metricPower =
+            ComputeAreaLightGridPower(info.color.data, info.area, info.meanEmiss, radius);
+        const float power = metricPower > 0.0f
+                                ? metricPower
+                                : std::max(SafePositiveFloat(info.estimatedPower), 1.0e-6f);
+        const float reach = (std::isfinite(info.reach) && info.reach > 0.0f)
+                                ? info.reach
+                                : EstimateNativeLightReach(power, radius);
+        return {
+            info.uniqueID,
+            { info.center.data[0], info.center.data[1], info.center.data[2] },
+            reach,
+            radius,
+            power,
+        };
+    }
 }
 
 qray::LightManager::LightManager(
@@ -593,9 +749,6 @@ qray::LightManager::LightManager(
     , regLightCount_Prev(0)
     , dirLightCount(0)
     , dirLightCount_Prev(0)
-    , descSetLayout(VK_NULL_HANDLE)
-    , descPool(VK_NULL_HANDLE)
-    , descSets{}
 {
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
@@ -607,35 +760,6 @@ qray::LightManager::LightManager(
                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                          "Lights buffer");
-
-    lightListOffsets = std::make_shared<AutoBuffer>(device, _allocator);
-    lightListOffsets->Create(sizeof(uint32_t) * (Q2_MAX_CLUSTERS + 1),
-                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                             "Q2 light list offsets");
-
-    lightListLights = std::make_shared<AutoBuffer>(device, _allocator);
-    lightListLights->Create(sizeof(uint32_t) * Q2_MAX_CLUSTERS * Q2_LIGHT_LIST_MAX_PER_CELL,
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                            "Q2 light list lights");
-
-    lightListTailOffsets = std::make_shared<AutoBuffer>(device, _allocator);
-    lightListTailOffsets->Create(sizeof(uint32_t) * (Q2_MAX_CLUSTERS + 1 + Q2_MAX_CLUSTERS),
-                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                 "Q2 light list tail offsets");
-
-    lightListTailEntries = std::make_shared<AutoBuffer>(device, _allocator);
-    lightListTailEntries->Create(sizeof(ShQ2LightTail) * Q2_LIGHT_LIST_TAIL_CAPACITY,
-                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                 "Q2 light list tail entries");
-
-    lightStats.Init(_allocator, GetLightStatsSlotSize() * LIGHT_STATS_SLOT_COUNT,
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light stats");
 
     clusterSkyVis = std::make_shared<AutoBuffer>(device, _allocator);
     clusterSkyVis->Create(sizeof(uint32_t) * CLUSTER_SKY_VIS_WORD_COUNT,
@@ -654,19 +778,11 @@ qray::LightManager::LightManager(
                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                               "DTAL group members");
+
+    CreateLightGridBuffers(_allocator);
 }
 
-qray::LightManager::~LightManager()
-{
-    if (descSetLayout != VK_NULL_HANDLE)
-    {
-        vkDestroyDescriptorSetLayout(device, descSetLayout, nullptr);
-    }
-    if (descPool != VK_NULL_HANDLE)
-    {
-        vkDestroyDescriptorPool(device, descPool, nullptr);
-    }
-}
+qray::LightManager::~LightManager() = default;
 
 void qray::LightManager::AddLightShaft(const LightShaft &shaft)
 {
@@ -760,6 +876,10 @@ void qray::LightManager::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameInde
 
     registeredLightOrder[frameIndex].clear();
     registeredLightIndex[frameIndex].clear();
+    BeginLightGridFrame();
+
+    std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(frameIndex)),
+                kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
 }
 
 void qray::LightManager::Reset()
@@ -774,28 +894,20 @@ void qray::LightManager::Reset()
         memset(registry[i], 0, sizeof(registry[i]));
         registryGeneration[i] = 1;
 
-        publishedListValid[i] = false;
-        publishedLightOrder[i].clear();
-        publishedLightIndex[i].clear();
-        publishedTailWords[i] = 0;
-        publishedTailClusters[i] = 0;
-        lightListCopyPending[i] = false;
-
         memset(clusterSkyVis->GetMapped(i), 0xFF, sizeof(uint32_t) * CLUSTER_SKY_VIS_WORD_COUNT);
         clusterSkyVisCopyPending[i] = true;
 
         dtalMembersCopyPending[i] = false;
+
+        std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(i)),
+                    kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
     }
 
     dtalMemberCount = 0;
 
-    deviceListValid = false;
-
-    statsClusterTarget = Q2_MAX_CLUSTERS;
-    memset(statsClusterCleared, 0, sizeof(statsClusterCleared));
-
     regLightCount_Prev = regLightCount = 0;
     dirLightCount_Prev = dirLightCount = 0;
+    ResetLightGridState();
 }
 
 qray::LightArrayIndex qray::LightManager::GetIndex(const ShLightEncoded &encodedLight) const
@@ -880,31 +992,7 @@ bool qray::LightManager::FindRegisteredLight(uint32_t frameIndex, uint64_t uniqu
     return found;
 }
 
-bool qray::LightManager::DeviceHoldsPublishedList(uint32_t frameIndex) const
-{
-    return deviceListValid &&
-           deviceListGeneration == publishedListGeneration[frameIndex] &&
-           deviceListClusters == publishedListClusters[frameIndex] &&
-           deviceListWords == publishedListWords[frameIndex] &&
-           deviceTailWords == publishedTailWords[frameIndex] &&
-           deviceTailClusters == publishedTailClusters[frameIndex] &&
-           deviceLightOrder == publishedLightOrder[frameIndex] &&
-           deviceLightIndex == publishedLightIndex[frameIndex];
-}
-
-void qray::LightManager::RecordDeviceListPublication(uint32_t frameIndex)
-{
-    deviceListValid = true;
-    deviceListGeneration = publishedListGeneration[frameIndex];
-    deviceListClusters = publishedListClusters[frameIndex];
-    deviceListWords = publishedListWords[frameIndex];
-    deviceTailWords = publishedTailWords[frameIndex];
-    deviceTailClusters = publishedTailClusters[frameIndex];
-    deviceLightOrder = publishedLightOrder[frameIndex];
-    deviceLightIndex = publishedLightIndex[frameIndex];
-}
-
-void qray::LightManager::AddLight(uint32_t frameIndex, uint64_t uniqueId,
+bool qray::LightManager::AddLight(uint32_t frameIndex, uint64_t uniqueId,
                                   const ShLightEncoded &encodedLight)
 {
     std::lock_guard<std::mutex> registryLock(registryMutex);
@@ -915,10 +1003,10 @@ void qray::LightManager::AddLight(uint32_t frameIndex, uint64_t uniqueId,
 
     if (found)
     {
-        return;
+        return false;
     }
 
-    if (GetLightArrayEnd(regLightCount, dirLightCount) >= kLightArrayMaxSize)
+    if (!HasLightSlotAvailable(encodedLight, regLightCount, dirLightCount))
     {
         g_arrayOverflowed = true;
 
@@ -929,7 +1017,7 @@ void qray::LightManager::AddLight(uint32_t frameIndex, uint64_t uniqueId,
                     regLightCount, dirLightCount, kLightArrayMaxSize);
         }
 
-        return;
+        return false;
     }
 
     const LightArrayIndex index = GetIndex(encodedLight);
@@ -943,8 +1031,24 @@ void qray::LightManager::AddLight(uint32_t frameIndex, uint64_t uniqueId,
     entry.arrayIndex = index.GetArrayIndex();
     entry.uniqueID = uniqueId;
 
+    const uint32_t ordinal = static_cast<uint32_t>(registeredLightOrder[frameIndex].size());
     registeredLightOrder[frameIndex].push_back(uniqueId);
     registeredLightIndex[frameIndex].push_back(index.GetArrayIndex());
+    FillMatchPrev(frameIndex, index, uniqueId, ordinal);
+    return true;
+}
+
+void qray::LightManager::AddLightWithGrid(uint32_t frameIndex, uint64_t uniqueId,
+                                          const ShLightEncoded &encodedLight,
+                                          const LightGridSource &gridSource)
+{
+    if (!AddLight(frameIndex, uniqueId, encodedLight))
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+    nativeGridSources.push_back(gridSource);
 }
 
 static thread_local int activeDeferredSlot = -1;
@@ -1046,7 +1150,7 @@ void qray::LightManager::AddSphericalLight(uint32_t frameIndex, const QrSpherica
         return;
     }
 
-    AddLight(frameIndex, info.uniqueID, EncodeAsSphereLight(info));
+    AddLightWithGrid(frameIndex, info.uniqueID, EncodeAsSphereLight(info), MakeSphereGridSource(info));
 
     if (info.lightShafts)
     {
@@ -1079,7 +1183,8 @@ void qray::LightManager::AddPolygonalLight(uint32_t frameIndex, const QrPolygona
         return;
     }
 
-    AddLight(frameIndex, info.uniqueID, EncodeAsTriangleLight(info, unnormalizedNormal));
+    AddLightWithGrid(frameIndex, info.uniqueID, EncodeAsTriangleLight(info, unnormalizedNormal),
+                     MakeTriangleGridSource(info));
 }
 
 void qray::LightManager::AddTexturedAreaLight(uint32_t frameIndex, const QrTexturedAreaLightUploadInfo &info,
@@ -1095,7 +1200,8 @@ void qray::LightManager::AddTexturedAreaLight(uint32_t frameIndex, const QrTextu
         return;
     }
 
-    AddLight(frameIndex, info.uniqueID, EncodeAsTexturedAreaLight(info, textureIndex));
+    AddLightWithGrid(frameIndex, info.uniqueID, EncodeAsTexturedAreaLight(info, textureIndex),
+                     MakeTexturedAreaGridSource(info));
 
     uint32_t areaLightIndex = 0;
     const bool areaLightRegistered = FindRegisteredLight(frameIndex, info.uniqueID, areaLightIndex);
@@ -1163,7 +1269,7 @@ bool qray::LightManager::AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUpl
         }
 
         const ShLightEncoded encoded = EncodeAsDtalGroup(info, pTextureIndices[i]);
-        AddLight(frameIndex, info.uniqueID, encoded);
+        AddLightWithGrid(frameIndex, info.uniqueID, encoded, MakeDtalGridSource(info));
         published++;
         AddDtalGroupLightShafts(info, batch.pMembers, pTextureIndices[i]);
     }
@@ -1198,7 +1304,7 @@ void qray::LightManager::AddSpotlight(uint32_t frameIndex, const QrSpotLightUplo
         return;
     }
 
-    AddLight(frameIndex, info.uniqueID, EncodeAsSpotLight(info));
+    AddLightWithGrid(frameIndex, info.uniqueID, EncodeAsSpotLight(info), MakeSpotGridSource(info));
 
     if (info.lightShafts)
     {
@@ -1273,13 +1379,17 @@ qray::LightManager::Buffers qray::LightManager::GetBuffers() const
     return Buffers
     {
         lightsBuffer->GetDeviceLocal(),
-        lightListOffsets->GetDeviceLocal(),
-        lightListLights->GetDeviceLocal(),
-        lightStats.GetBuffer(),
+        prevToCurIndex->GetDeviceLocal(),
         clusterSkyVis->GetDeviceLocal(),
         dtalMembersBuffer->GetDeviceLocal(),
-        lightListTailOffsets->GetDeviceLocal(),
-        lightListTailEntries->GetDeviceLocal(),
+        lightGridOffsets.GetBuffer(),
+        lightGridIds.GetBuffer(),
+        lightGridHeader->GetDeviceLocal(),
+        lightGridSources->GetDeviceLocal(),
+        lightGridObbs->GetDeviceLocal(),
+        lightGridCounts.GetBuffer(),
+        lightGridTail.GetBuffer(),
+        lightGridIds.GetSize(),
     };
 }
 
@@ -1295,29 +1405,11 @@ qray::LightManager::FrameCopies qray::LightManager::GetFrameCopies(uint32_t fram
         sizeof(ShLightEncoded) * GetLightArrayEnd(regLightCount, dirLightCount),
     };
 
-    if (lightListCopyPending[frame])
+    copies.prevToCur =
     {
-        copies.listOffsets =
-        {
-            lightListOffsets->GetStaging(frame),
-            sizeof(uint32_t) * (Q2_MAX_CLUSTERS + 1),
-        };
-        copies.listLights =
-        {
-            lightListLights->GetStaging(frame),
-            sizeof(uint32_t) * publishedListWords[frame],
-        };
-        copies.tailOffsets =
-        {
-            lightListTailOffsets->GetStaging(frame),
-            sizeof(uint32_t) * (2 * Q2_MAX_CLUSTERS + 1),
-        };
-        copies.tailEntries =
-        {
-            lightListTailEntries->GetStaging(frame),
-            sizeof(ShQ2LightTail) * publishedTailWords[frame],
-        };
-    }
+        prevToCurIndex->GetStaging(frame),
+        sizeof(uint32_t) * kLightArrayMaxSize,
+    };
 
     if (clusterSkyVisCopyPending[frame])
     {
@@ -1337,6 +1429,7 @@ qray::LightManager::FrameCopies qray::LightManager::GetFrameCopies(uint32_t fram
         };
     }
 
+    FillGridFrameCopies(frame, copies);
     return copies;
 }
 
@@ -1344,176 +1437,43 @@ void qray::LightManager::ConsumeFrameCopies(uint32_t frame)
 {
     assert(frame < MAX_FRAMES_IN_FLIGHT);
 
-    if (lightListCopyPending[frame])
+    if (gridSourcesCopyPending[frame])
     {
-        RecordDeviceListPublication(frame);
-        lightListCopyPending[frame] = false;
+        if (pendingSlotGridHashValid[frame])
+        {
+            deviceGridHash = pendingSlotGridHash[frame];
+            deviceGridHashValid = true;
+        }
+        gridSourcesCopyPending[frame] = false;
+    }
+
+    if (gridHeaderCopyPending[frame])
+    {
+        if (pendingSlotGridSeedValid[frame])
+        {
+            deviceGridSeed = pendingSlotGridSeed[frame];
+            deviceGridSeedValid = true;
+        }
+        gridHeaderCopyPending[frame] = false;
     }
 
     clusterSkyVisCopyPending[frame] = false;
     dtalMembersCopyPending[frame] = false;
 }
 
-uint32_t qray::LightManager::GetLightStatsClusterTarget() const
+uint64_t qray::LightManager::GetBufferByteSizeOverride(uint32_t binding, const Buffers &buffers) const
 {
-    return std::min(statsClusterTarget, LIGHT_STATS_CLUSTER_COUNT);
+    if (binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS)
+    {
+        return uint64_t(buffers.gridIdsBytes);
+    }
+
+    return 0u;
 }
 
-VkDeviceSize qray::LightManager::GetLightStatsClusterSize() const
+VkDeviceSize qray::LightManager::GetLightGridIdsDeviceBytes() const
 {
-    return GetLightStatsSlotSize() / LIGHT_STATS_CLUSTER_COUNT;
-}
-
-const uint32_t *qray::LightManager::GetClusterStatsResets(uint32_t frameIndex, uint32_t &count, bool &clearHistory) const
-{
-    const std::vector<uint32_t> &resets = statsSlotResets[frameIndex];
-
-    count = uint32_t(resets.size());
-    clearHistory = statsHistoryCleared[frameIndex];
-
-    return resets.empty() ? nullptr : resets.data();
-}
-
-bool qray::LightManager::PrepareClusterListPublication(uint32_t frameIndex, uint32_t numClusters,
-                                                       const uint32_t *pOffsets, const uint64_t *pLightUniqueIds,
-                                                       uint32_t totalLightCount, uint64_t listGeneration,
-                                                       const ClusterLightTailRange &tails,
-                                                       const uint32_t *pStatsSlotResets, uint32_t statsSlotResetCount,
-                                                       bool clearStatsHistory)
-{
-    publishPending = false;
-
-    statsSlotResets[frameIndex].clear();
-    statsHistoryCleared[frameIndex] = false;
-
-    numClusters = std::min(numClusters, uint32_t(Q2_MAX_CLUSTERS));
-    statsClusterTarget = numClusters;
-
-    const uint32_t lightWordCapacity = Q2_MAX_CLUSTERS * Q2_LIGHT_LIST_MAX_PER_CELL;
-    const uint32_t listWordCount = std::min(totalLightCount, lightWordCapacity);
-
-    const bool tailsProvided = tails.tailCount > 0 && tails.pOffsets != nullptr && tails.pUniqueIds != nullptr &&
-                               tails.pProb != nullptr && tails.pMarginal != nullptr && tails.pAlias != nullptr &&
-                               tails.pBeta != nullptr;
-    uint32_t tailWordCount =
-        tailsProvided ? std::min(tails.tailCount, uint32_t(Q2_LIGHT_LIST_TAIL_CAPACITY)) : 0;
-
-    const uint32_t registeredCount = uint32_t(registeredLightOrder[frameIndex].size());
-    const bool samePlaces =
-        publishedLightIndex[frameIndex].size() == registeredCount &&
-        (registeredCount == 0 ||
-         memcmp(publishedLightIndex[frameIndex].data(), registeredLightIndex[frameIndex].data(),
-                sizeof(uint32_t) * registeredCount) == 0);
-
-    const bool sameGeneration = publishedListGeneration[frameIndex] == listGeneration;
-    const bool sameClusters = publishedListClusters[frameIndex] == numClusters;
-    const bool sameWords = publishedListWords[frameIndex] == listWordCount;
-    const bool sameTailWords = publishedTailWords[frameIndex] == tailWordCount;
-    const bool sameTailClusters = publishedTailClusters[frameIndex] == numClusters;
-    const bool sameOrder = publishedLightOrder[frameIndex] == registeredLightOrder[frameIndex];
-
-    const bool sameAsPublished =
-        publishedListValid[frameIndex] && sameGeneration && sameClusters && sameWords &&
-        sameTailWords && samePlaces && sameOrder;
-
-    const bool deviceHoldsCurrent =
-        deviceListValid && deviceListGeneration == listGeneration && deviceListClusters == numClusters &&
-        deviceListWords == listWordCount && deviceTailWords == tailWordCount &&
-        deviceTailClusters == numClusters && deviceLightOrder == registeredLightOrder[frameIndex] &&
-        deviceLightIndex.size() == registeredCount &&
-        (registeredCount == 0 ||
-         memcmp(deviceLightIndex.data(), registeredLightIndex[frameIndex].data(),
-                sizeof(uint32_t) * registeredCount) == 0);
-
-    uint32_t staleMask = 0;
-
-    if (!publishedListValid[frameIndex])
-        staleMask |= QR_CLUSTER_PUB_STALE_VALID;
-    if (!sameGeneration)
-        staleMask |= QR_CLUSTER_PUB_STALE_GENERATION;
-    if (!sameClusters)
-        staleMask |= QR_CLUSTER_PUB_STALE_CLUSTERS;
-    if (!sameWords)
-        staleMask |= QR_CLUSTER_PUB_STALE_WORDS;
-    if (!sameTailWords || !sameTailClusters)
-        staleMask |= QR_CLUSTER_PUB_STALE_TAILS;
-    if (!samePlaces)
-        staleMask |= QR_CLUSTER_PUB_STALE_PLACES;
-    if (!sameOrder)
-        staleMask |= QR_CLUSTER_PUB_STALE_ORDER;
-
-    if (deviceHoldsCurrent)
-    {
-        publicationMask = staleMask | QR_CLUSTER_PUB_SKIP_DEVICE;
-        return false;
-    }
-
-    if (sameAsPublished)
-    {
-        publicationMask = staleMask | QR_CLUSTER_PUB_SKIP_SLOT;
-
-        if (!DeviceHoldsPublishedList(frameIndex))
-        {
-            lightListCopyPending[frameIndex] = true;
-        }
-        return false;
-    }
-
-    publicationMask = staleMask | QR_CLUSTER_PUB_COPY;
-
-    publishPending = true;
-    publishFrameIndex = frameIndex;
-    publishNumClusters = numClusters;
-    publishWordCount = listWordCount;
-    publishTailWordCount = tailWordCount;
-    publishGeneration = listGeneration;
-    publishLightUniqueIds = pLightUniqueIds;
-    publishTails = tailsProvided ? tails : ClusterLightTailRange{};
-
-    if (statsSlotResetCount > 0 && pStatsSlotResets != nullptr)
-    {
-        statsSlotResets[frameIndex].assign(pStatsSlotResets, pStatsSlotResets + statsSlotResetCount);
-    }
-
-    statsHistoryCleared[frameIndex] = clearStatsHistory;
-
-    uint32_t *pDstOffsets = static_cast<uint32_t *>(lightListOffsets->GetMapped(frameIndex));
-
-    for (uint32_t i = 0; i <= Q2_MAX_CLUSTERS; i++)
-    {
-        pDstOffsets[i] = 0;
-    }
-
-    for (uint32_t i = 0; i <= numClusters; i++)
-    {
-        pDstOffsets[i] = pOffsets[i];
-    }
-
-    uint32_t *pTailOffsets = static_cast<uint32_t *>(lightListTailOffsets->GetMapped(frameIndex));
-
-    for (uint32_t i = 0; i < 2 * Q2_MAX_CLUSTERS + 1; i++)
-    {
-        pTailOffsets[i] = 0;
-    }
-
-    if (tailWordCount > 0)
-    {
-        for (uint32_t i = 0; i <= numClusters; i++)
-        {
-            pTailOffsets[i] = tails.pOffsets[i];
-        }
-
-        float *pTailBeta = reinterpret_cast<float *>(pTailOffsets + Q2_MAX_CLUSTERS + 1);
-
-        for (uint32_t c = 0; c < numClusters; c++)
-        {
-            const float beta = tails.pBeta[c];
-
-            pTailBeta[c] = (std::isfinite(beta) && beta > 0.0f) ? (beta > 1.0f ? 1.0f : beta) : 0.0f;
-        }
-    }
-
-    return true;
+    return lightGridIds.GetSize();
 }
 
 uint32_t qray::LightManager::BeginResolveCache(std::vector<ResolveCacheEntry> &cache, uint32_t &generation)
@@ -1576,113 +1536,1147 @@ uint32_t qray::LightManager::ResolveLightUid(uint32_t frameIndex, uint64_t uid, 
     return index;
 }
 
-void qray::LightManager::RunClusterListPublishSlice(uint32_t slice, uint32_t sliceCount)
+void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllocator> &allocator)
 {
-    if (!publishPending || sliceCount == 0 || slice >= sliceCount || publishWordCount == 0)
+    constexpr VkBufferUsageFlags kGpuGridUsage =
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+
+    lightGridOffsets.Init(allocator,
+                          sizeof(uint32_t) * (Q2_LIGHT_GRID_HEADER_WORDS + Q2_LIGHT_GRID_CELLS + 1),
+                          kGpuGridUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light grid offsets");
+
+    constexpr uint64_t kLightGridIdsWordCount =
+        uint64_t(Q2_LIGHT_GRID_TAIL_POOL_BASE) + 4ull + 2ull * uint64_t(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY);
+    static_assert(uint64_t(Q2_LIGHT_GRID_TAIL_POOL_BASE) ==
+                      uint64_t(Q2_LIGHT_GRID_CELLS) * uint64_t(Q2_LIGHT_GRID_MAX_IDS_PER_CELL),
+                  "tail pool must immediately follow the per-cell fast ID lists");
+    lightGridIds.Init(allocator,
+                      sizeof(uint32_t) * kLightGridIdsWordCount,
+                      kGpuGridUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light grid ids");
+
+    lightGridHeader = std::make_shared<AutoBuffer>(device, allocator);
+    lightGridHeader->Create(sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS,
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                            "Q2 light grid header");
+
+    lightGridSources = std::make_shared<AutoBuffer>(device, allocator);
+    lightGridSources->Create(sizeof(ShLightGridSource) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
+                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                             "Q2 light grid sources");
+
+    lightGridObbs = std::make_shared<AutoBuffer>(device, allocator);
+    lightGridObbs->Create(sizeof(ShLightGridObb) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                          "Q2 light grid OBBs");
+
+    lightGridCounts.Init(allocator, sizeof(uint32_t) * Q2_LIGHT_GRID_CELLS,
+                         kGpuGridUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light grid counts");
+
+    lightGridTail.Init(allocator, sizeof(ShLightGridTail) * Q2_LIGHT_GRID_CELLS,
+                       kGpuGridUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light grid tail");
+
+    constexpr VkBufferUsageFlags kMatchUsage =
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    prevToCurIndex = std::make_shared<AutoBuffer>(device, allocator);
+    prevToCurIndex->Create(sizeof(uint32_t) * kLightArrayMaxSize, kMatchUsage, "Light index prev to cur");
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        memset(lightGridHeader->GetMapped(i), 0, sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS);
+        gridHeaderCopyPending[i] = true;
+        gridSourcesCopyPending[i] = false;
+        pendingSlotGridHash[i] = 0;
+        pendingSlotGridHashValid[i] = false;
+        pendingSlotGridSeed[i] = 0;
+        pendingSlotGridSeedValid[i] = false;
+        std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(i)),
+                    kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
+    }
+    deviceGridHash = 0;
+    deviceGridHashValid = false;
+    deviceGridSeed = 0;
+    deviceGridSeedValid = false;
+}
+
+void qray::LightManager::BeginLightGridFrame()
+{
+    nativeGridSources.clear();
+    gridReachOverrides.clear();
+    gridReachOverridesActive = false;
+}
+
+void qray::LightManager::ResetLightGridState()
+{
+    nativeGridSources.clear();
+    gridReachOverrides.clear();
+    gridReachOverridesActive = false;
+    finalizedGridSources.clear();
+    prevFinalizedGridSources.clear();
+    prevFinalizedGridSourcesValid = false;
+    lastGridEnabled = false;
+    peakGridSources.clear();
+    activeDirtyLightAabbs.clear();
+    finalizedGridEnabled = false;
+    finalizedGridHash = 0;
+    finalizedGridHashValid = false;
+    finalizedGridRevision++;
+    deviceGridHash = 0;
+    deviceGridHashValid = false;
+    deviceGridSeed = 0;
+    deviceGridSeedValid = false;
+    lightGridOracle.Reset();
+    lightGridStats = {};
+    lightGridOracleDirty = false;
+    for (int i = 0; i < 3; i++)
+    {
+        finalizedGridViewOrigin[i] = 0.0f;
+    }
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        gridHeaderCopyPending[i] = false;
+        gridSourcesCopyPending[i] = false;
+        publishedGridSources[i] = 0;
+        pendingSlotGridHash[i] = 0;
+        pendingSlotGridHashValid[i] = false;
+        pendingSlotGridSeed[i] = 0;
+        pendingSlotGridSeedValid[i] = false;
+    }
+}
+
+void qray::LightManager::FillGridFrameCopies(uint32_t frame, FrameCopies &copies) const
+{
+    if (gridHeaderCopyPending[frame])
+    {
+        copies.gridHeader =
+        {
+            lightGridHeader->GetStaging(frame),
+            sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS,
+        };
+    }
+
+    if (gridSourcesCopyPending[frame] && publishedGridSources[frame] > 0u)
+    {
+        copies.gridSources =
+        {
+            lightGridSources->GetStaging(frame),
+            sizeof(ShLightGridSource) * publishedGridSources[frame],
+        };
+        copies.gridObbs =
+        {
+            lightGridObbs->GetStaging(frame),
+            sizeof(ShLightGridObb) * publishedGridSources[frame],
+        };
+    }
+}
+
+void qray::LightManager::SetGridReachOverrides(const uint64_t *pUids, const float *pReaches, uint32_t count)
+{
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+    gridReachOverrides.clear();
+    gridReachOverridesActive = count > 0 && pUids != nullptr && pReaches != nullptr;
+    if (!gridReachOverridesActive)
     {
         return;
     }
 
-    const uint32_t wordBegin = uint32_t((uint64_t(publishWordCount) * slice) / sliceCount);
-    const uint32_t wordEnd = uint32_t((uint64_t(publishWordCount) * (slice + 1)) / sliceCount);
-
-    uint32_t *pDstLights = static_cast<uint32_t *>(lightListLights->GetMapped(publishFrameIndex));
-
-    std::vector<ResolveCacheEntry> fallbackCache;
-    std::vector<ResolveCacheEntry> &cache = (slice < kMaxSliceCaches) ? sliceResolveCaches[slice] : fallbackCache;
-    uint32_t localGeneration = 0;
-    uint32_t &generation = (slice < kMaxSliceCaches) ? sliceResolveGenerations[slice] : localGeneration;
-    const uint32_t gen = BeginResolveCache(cache, generation);
-
-    for (uint32_t i = wordBegin; i < wordEnd; i++)
+    gridReachOverrides.reserve(count * 2u);
+    for (uint32_t i = 0; i < count; i++)
     {
-        pDstLights[i] = ResolveLightUid(publishFrameIndex, publishLightUniqueIds[i], cache.data(), gen);
-    }
-
-    if (wordBegin < wordEnd)
-    {
-        const uint32_t probes[] = { wordBegin, wordEnd - 1 };
-
-        for (uint32_t probe = 0; probe < 2; probe++)
+        if (pReaches[i] > 0.0f)
         {
-            const uint32_t word = probes[probe];
-            const uint64_t uid = publishLightUniqueIds[word];
-            uint32_t       expected = uint32_t(LIGHT_INDEX_NONE);
-
-            if (uid != kLightUidHole)
-            {
-                uint32_t resolved = 0;
-                expected = FindRegisteredLight(publishFrameIndex, uid, resolved) ? resolved : uint32_t(LIGHT_INDEX_NONE);
-            }
-
-            if (pDstLights[word] != expected)
-            {
-                fprintf(stderr, "qray: cluster list word %u resolved to %u, the serial resolve gives %u\n",
-                        word, pDstLights[word], expected);
-                assert(0);
-            }
+            gridReachOverrides[pUids[i]] = pReaches[i];
         }
     }
 }
 
-void qray::LightManager::CommitClusterListPublication()
+uint32_t ComputeLightGridFrameSeed(uint64_t contentHash, uint32_t frameId);
+bool LightGridNeedsSourcesCopy(bool deviceHashValid, uint64_t deviceHash, uint64_t contentHash);
+bool LightGridNeedsHeaderCopy(bool sourcesCopyNeeded, bool deviceSeedValid, uint32_t deviceSeed, uint32_t gridSeed);
+
+namespace
 {
-    if (!publishPending)
+
+uint64_t Fnv1aMixBytes(uint64_t hash, const void *pData, size_t byteCount)
+{
+    const auto *pBytes = static_cast<const uint8_t *>(pData);
+    for (size_t i = 0; i < byteCount; i++)
+    {
+        hash ^= uint64_t(pBytes[i]);
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+template <typename T>
+uint64_t Fnv1aMixPod(uint64_t hash, const T &value)
+{
+    return Fnv1aMixBytes(hash, &value, sizeof(T));
+}
+
+void ComputeGridSnapOrigin(const float *viewOrigin, float outViewOrigin[3], float outSnapOrigin[3])
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float v = (viewOrigin != nullptr && std::isfinite(viewOrigin[axis])) ? viewOrigin[axis] : 0.0f;
+        outViewOrigin[axis] = v;
+        outSnapOrigin[axis] = float(std::floor(double(v) / double(qray::LightGrid::kSnap) + 0.5) *
+                                    double(qray::LightGrid::kSnap));
+    }
+}
+
+bool TryNormalizeFloat3(const float src[3], float outDir[3])
+{
+    if (!std::isfinite(src[0]) || !std::isfinite(src[1]) || !std::isfinite(src[2]))
+    {
+        return false;
+    }
+
+    const float lenSq = src[0] * src[0] + src[1] * src[1] + src[2] * src[2];
+    if (!(lenSq > 1e-12f))
+    {
+        return false;
+    }
+
+    const float invLen = 1.0f / std::sqrt(lenSq);
+    outDir[0] = src[0] * invLen;
+    outDir[1] = src[1] * invLen;
+    outDir[2] = src[2] * invLen;
+    return true;
+}
+
+uint32_t ComputeLightGridCascadeMask(const LightGridSource &source, const float snapOrigin[3])
+{
+    const float reach = SafePositiveFloat(source.reach);
+    const float radius = SafePositiveFloat(source.radius);
+    const float influence = reach + radius + LightGrid::kInfluenceMargin;
+    const float influenceSq = influence * influence;
+
+    float pos[3] = {};
+    float obbWorldHalf[3] = {};
+    for (int axis = 0; axis < 3; axis++)
+    {
+        pos[axis] = std::isfinite(source.origin[axis]) ? source.origin[axis] : 0.0f;
+        if (source.obb.active)
+        {
+            obbWorldHalf[axis] = std::fabs(source.obb.axisX[axis]) * source.obb.halfExtents[0] +
+                                 std::fabs(source.obb.axisY[axis]) * source.obb.halfExtents[1] +
+                                 std::fabs(source.obb.axisZ[axis]) * source.obb.halfExtents[2];
+        }
+    }
+
+    uint32_t mask = 0u;
+    for (uint32_t cascade = 0; cascade < Q2_LIGHT_GRID_CASCADES; cascade++)
+    {
+        const float halfBounds = LightGrid::kBaseCell * float(1u << cascade) * float(LightGrid::kDim) * 0.5f;
+        float distSq = 0.0f;
+        bool obbSeparated = false;
+        for (int axis = 0; axis < 3; axis++)
+        {
+            const float delta = std::max(0.0f, std::fabs(pos[axis] - snapOrigin[axis]) - halfBounds);
+            distSq += delta * delta;
+            if (source.obb.active &&
+                std::fabs(source.obb.center[axis] - snapOrigin[axis]) > halfBounds + obbWorldHalf[axis])
+            {
+                obbSeparated = true;
+            }
+        }
+        if (distSq <= influenceSq && !obbSeparated)
+        {
+            const float cascadeHalfVec[3] = { halfBounds, halfBounds, halfBounds };
+            if (!source.obb.active || LightGrid::IntersectsObbAabb(source.obb, snapOrigin, cascadeHalfVec))
+            {
+                mask |= (1u << cascade);
+            }
+        }
+    }
+    return mask;
+}
+
+uint32_t EncodeGridOctDirection(const float dir[3])
+{
+    const float l1 = std::fabs(dir[0]) + std::fabs(dir[1]) + std::fabs(dir[2]);
+    if (!(l1 > 0.0f))
+    {
+        return 0u;
+    }
+
+    float ox = dir[0] / l1;
+    float oy = dir[1] / l1;
+    if (dir[2] < 0.0f)
+    {
+        const float prevX = ox;
+        ox = (1.0f - std::fabs(oy)) * (prevX >= 0.0f ? 1.0f : -1.0f);
+        oy = (1.0f - std::fabs(prevX)) * (oy >= 0.0f ? 1.0f : -1.0f);
+    }
+
+    const uint32_t qx = static_cast<uint32_t>(std::clamp(std::floor((ox * 0.5f + 0.5f) * 255.0f + 0.5f), 0.0f, 255.0f));
+    const uint32_t qy = static_cast<uint32_t>(std::clamp(std::floor((oy * 0.5f + 0.5f) * 255.0f + 0.5f), 0.0f, 255.0f));
+    return (qx << 8u) | (qy << 16u);
+}
+
+uint32_t PackGridDirectionalBits(const float dir[3], float cosOuter)
+{
+    uint32_t coneByte = 1u;
+    if (std::isfinite(cosOuter) && cosOuter > 0.0f)
+    {
+        const float conservativeCos = std::max(0.0f, cosOuter - 0.025f);
+        const uint32_t quantized = static_cast<uint32_t>(
+            std::clamp(std::floor(conservativeCos * 255.0f), 0.0f, 254.0f));
+        coneByte = quantized + 1u;
+    }
+
+    return EncodeGridOctDirection(dir) | (coneByte << 24u);
+}
+
+bool IsDtalMemberCoplanar(const ShDtalMember &member, const float origin[3], const float groupNormal[3])
+{
+    float memberNormal[3] = {};
+    if (!TryNormalizeFloat3(member.normal, memberNormal) ||
+        Utils::Dot(memberNormal, groupNormal) < 0.995f)
+    {
+        return false;
+    }
+
+    const int vertCount = std::clamp(static_cast<int>(std::lround(member.numVerts)), 0, MAX_TEXTURED_AREA_LIGHT_VERTS);
+    if (vertCount <= 0)
+    {
+        return false;
+    }
+
+    for (int v = 0; v < vertCount; v++)
+    {
+        const float u = member.uv[v][0];
+        const float w = member.uv[v][1];
+        const float rel[3] = {
+            member.C[0] + member.A[0] * u + member.B[0] * w - origin[0],
+            member.C[1] + member.A[1] * u + member.B[1] * w - origin[1],
+            member.C[2] + member.A[2] * u + member.B[2] * w - origin[2],
+        };
+        if (Utils::Dot(rel, groupNormal) < -0.05f)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool IsDtalGroupCoplanar(const ShLightEncoded &encoded, const float origin[3], const float groupNormal[3],
+                         const ShDtalMember *pMembers, uint32_t memberCapacity)
+{
+    if (pMembers == nullptr || memberCapacity == 0u)
+    {
+        return false;
+    }
+
+    uint32_t memberBase = 0u;
+    uint32_t memberCount = 0u;
+    memcpy(&memberBase, &encoded.data_0[0], sizeof(uint32_t));
+    memcpy(&memberCount, &encoded.data_0[1], sizeof(uint32_t));
+    if (memberCount == 0u || memberBase > memberCapacity || memberCount > memberCapacity - memberBase)
+    {
+        return false;
+    }
+
+    for (uint32_t m = 0u; m < memberCount; m++)
+    {
+        if (!IsDtalMemberCoplanar(pMembers[memberBase + m], origin, groupNormal))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+uint32_t ComputeLightGridDirectionalBits(const ShLightEncoded &encoded, const float origin[3],
+                                         const ShDtalMember *pMembers, uint32_t memberCapacity)
+{
+    float dir[3] = {};
+    switch (encoded.lightType)
+    {
+    case LIGHT_TYPE_SPOT:
+        if (TryNormalizeFloat3(encoded.data_1, dir) &&
+            std::isfinite(encoded.data_2[1]) && encoded.data_2[1] >= 0.0f)
+        {
+            return PackGridDirectionalBits(dir, encoded.data_2[1]);
+        }
+        return 0u;
+
+    case LIGHT_TYPE_TEXTURED_AREA:
+        if (TryNormalizeFloat3(encoded.data_7, dir))
+        {
+            return PackGridDirectionalBits(dir, SafePositiveFloat(encoded.coneCosOuter));
+        }
+        return 0u;
+
+    case LIGHT_TYPE_TRIANGLE:
+    {
+        const float triNormal[3] = { encoded.data_0[3], encoded.data_1[3], encoded.data_2[3] };
+        if (TryNormalizeFloat3(triNormal, dir))
+        {
+            return PackGridDirectionalBits(dir, 0.0f);
+        }
+        return 0u;
+    }
+
+    case LIGHT_TYPE_DTAL_GROUP:
+        if (TryNormalizeFloat3(encoded.data_7, dir) &&
+            IsDtalGroupCoplanar(encoded, origin, dir, pMembers, memberCapacity))
+        {
+            return PackGridDirectionalBits(dir, SafePositiveFloat(encoded.coneCosOuter));
+        }
+        return 0u;
+
+    default:
+        return 0u;
+    }
+}
+
+void FinalizePlanarObbFromSpan(const float origin[3], const float axisX[3], const float axisY[3],
+                               const float axisZ[3], const float minLocal[3], const float maxLocal[3],
+                               LightGridObb &outObb)
+{
+    outObb.active = true;
+    std::memcpy(outObb.axisX, axisX, sizeof(outObb.axisX));
+    std::memcpy(outObb.axisY, axisY, sizeof(outObb.axisY));
+    std::memcpy(outObb.axisZ, axisZ, sizeof(outObb.axisZ));
+
+    const float mid[3] = {
+        0.5f * (minLocal[0] + maxLocal[0]),
+        0.5f * (minLocal[1] + maxLocal[1]),
+        0.5f * (minLocal[2] + maxLocal[2]),
+    };
+    for (int axis = 0; axis < 3; axis++)
+    {
+        outObb.center[axis] = origin[axis] +
+            axisX[axis] * mid[0] + axisY[axis] * mid[1] + axisZ[axis] * mid[2];
+        outObb.halfExtents[axis] = std::max(1.0e-3f, 0.5f * (maxLocal[axis] - minLocal[axis]));
+    }
+}
+
+float ComputeConeSinOuter(float rawCosOuter)
+{
+    const float cosOuter = std::max(0.0f, SafePositiveFloat(rawCosOuter) - 0.025f);
+    return std::sqrt(std::max(0.0f, 1.0f - cosOuter * cosOuter));
+}
+
+void ExpandBoundsWithPoint(const float rel[3], const float axisX[3], const float axisY[3],
+                           const float axisZ[3], float ioMin[3], float ioMax[3])
+{
+    const float coords[3] = {
+        Utils::Dot(rel, axisX),
+        Utils::Dot(rel, axisY),
+        Utils::Dot(rel, axisZ),
+    };
+    for (int axis = 0; axis < 3; axis++)
+    {
+        ioMin[axis] = std::min(ioMin[axis], coords[axis]);
+        ioMax[axis] = std::max(ioMax[axis], coords[axis]);
+    }
+}
+
+bool TryBuildSpotSourceObb(const ShLightEncoded &encoded, const LightGridSource &source, LightGridObb &outObb)
+{
+    float axisZ[3] = {};
+    if (!TryNormalizeFloat3(encoded.data_1, axisZ) ||
+        !std::isfinite(encoded.data_2[1]) || !(encoded.data_2[1] >= 0.0f))
+    {
+        return false;
+    }
+
+    const float fallbackHint[3] = { 1.0f, 0.0f, 0.0f };
+    float axisX[3] = {};
+    float axisY[3] = {};
+    BuildPlaneOrthonormalBasis(fallbackHint, axisZ, axisX, axisY);
+
+    const float reach = SafePositiveFloat(source.reach);
+    const float radius = SafePositiveFloat(source.radius);
+    const float margin = LightGrid::kInfluenceMargin;
+    const float sinOuter = ComputeConeSinOuter(encoded.data_2[1]);
+    const float lateral = (reach + radius) * sinOuter + radius + margin;
+    const float minLocal[3] = { -lateral, -lateral, -(radius + margin * 0.25f) };
+    const float maxLocal[3] = { lateral, lateral, reach + radius + margin };
+    FinalizePlanarObbFromSpan(source.origin, axisX, axisY, axisZ, minLocal, maxLocal, outObb);
+    return true;
+}
+
+bool TryBuildTexturedAreaSourceObb(const ShLightEncoded &encoded, const LightGridSource &source,
+                                   LightGridObb &outObb)
+{
+    float axisZ[3] = {};
+    const int vertCount = std::clamp(static_cast<int>(std::lround(encoded.data_2[3])), 0,
+                                     MAX_TEXTURED_AREA_LIGHT_VERTS);
+    if (vertCount <= 0 || !TryNormalizeFloat3(encoded.data_7, axisZ))
+    {
+        return false;
+    }
+
+    float axisX[3] = {};
+    float axisY[3] = {};
+    BuildPlaneOrthonormalBasis(encoded.data_0, axisZ, axisX, axisY);
+
+    float minLocal[3] = { 1e30f, 1e30f, 1e30f };
+    float maxLocal[3] = { -1e30f, -1e30f, -1e30f };
+    const float *const uvSlots[4] = { encoded.data_3, encoded.data_4, encoded.data_5, encoded.data_6 };
+    for (int v = 0; v < vertCount; v++)
+    {
+        const float *uv = uvSlots[v >> 1] + (v & 1) * 2;
+        const float rel[3] = {
+            encoded.data_2[0] + encoded.data_0[0] * uv[0] + encoded.data_1[0] * uv[1] - source.origin[0],
+            encoded.data_2[1] + encoded.data_0[1] * uv[0] + encoded.data_1[1] * uv[1] - source.origin[1],
+            encoded.data_2[2] + encoded.data_0[2] * uv[0] + encoded.data_1[2] * uv[1] - source.origin[2],
+        };
+        ExpandBoundsWithPoint(rel, axisX, axisY, axisZ, minLocal, maxLocal);
+    }
+
+    const float reach = SafePositiveFloat(source.reach);
+    const float margin = LightGrid::kInfluenceMargin;
+    const float lateralGrow = reach * ComputeConeSinOuter(encoded.coneCosOuter) + margin;
+    const float planeSlack = 0.08f + 0.02f * (reach + SafePositiveFloat(source.radius));
+    minLocal[0] -= lateralGrow;
+    maxLocal[0] += lateralGrow;
+    minLocal[1] -= lateralGrow;
+    maxLocal[1] += lateralGrow;
+    minLocal[2] -= planeSlack;
+    maxLocal[2] += reach + margin;
+    FinalizePlanarObbFromSpan(source.origin, axisX, axisY, axisZ, minLocal, maxLocal, outObb);
+    return true;
+}
+
+bool TryBuildTriangleSourceObb(const ShLightEncoded &encoded, const LightGridSource &source,
+                               LightGridObb &outObb)
+{
+    const float triNormal[3] = { encoded.data_0[3], encoded.data_1[3], encoded.data_2[3] };
+    float axisZ[3] = {};
+    if (!TryNormalizeFloat3(triNormal, axisZ))
+    {
+        return false;
+    }
+
+    const float edgeHint[3] = {
+        encoded.data_1[0] - encoded.data_0[0],
+        encoded.data_1[1] - encoded.data_0[1],
+        encoded.data_1[2] - encoded.data_0[2],
+    };
+    float axisX[3] = {};
+    float axisY[3] = {};
+    BuildPlaneOrthonormalBasis(edgeHint, axisZ, axisX, axisY);
+
+    float minLocal[3] = { 1e30f, 1e30f, 1e30f };
+    float maxLocal[3] = { -1e30f, -1e30f, -1e30f };
+    const float *const verts[3] = { encoded.data_0, encoded.data_1, encoded.data_2 };
+    for (int v = 0; v < 3; v++)
+    {
+        const float rel[3] = {
+            verts[v][0] - source.origin[0],
+            verts[v][1] - source.origin[1],
+            verts[v][2] - source.origin[2],
+        };
+        ExpandBoundsWithPoint(rel, axisX, axisY, axisZ, minLocal, maxLocal);
+    }
+
+    const float reach = SafePositiveFloat(source.reach);
+    const float margin = LightGrid::kInfluenceMargin;
+    const float planeSlack = 0.08f + 0.02f * (reach + SafePositiveFloat(source.radius));
+    minLocal[0] -= reach + margin;
+    maxLocal[0] += reach + margin;
+    minLocal[1] -= reach + margin;
+    maxLocal[1] += reach + margin;
+    minLocal[2] -= planeSlack;
+    maxLocal[2] += reach + margin;
+    FinalizePlanarObbFromSpan(source.origin, axisX, axisY, axisZ, minLocal, maxLocal, outObb);
+    return true;
+}
+
+bool TryBuildDtalGroupSourceObb(const ShLightEncoded &encoded, const LightGridSource &source,
+                                const ShDtalMember *pMembers, uint32_t memberCapacity,
+                                LightGridObb &outObb)
+{
+    float axisZ[3] = {};
+    if (!TryNormalizeFloat3(encoded.data_7, axisZ) ||
+        !IsDtalGroupCoplanar(encoded, source.origin, axisZ, pMembers, memberCapacity))
+    {
+        return false;
+    }
+
+    uint32_t memberBase = 0u;
+    uint32_t memberCount = 0u;
+    memcpy(&memberBase, &encoded.data_0[0], sizeof(uint32_t));
+    memcpy(&memberCount, &encoded.data_0[1], sizeof(uint32_t));
+
+    float axisX[3] = {};
+    float axisY[3] = {};
+    BuildPlaneOrthonormalBasis(pMembers[memberBase].A, axisZ, axisX, axisY);
+
+    float minLocal[3] = { 1e30f, 1e30f, 1e30f };
+    float maxLocal[3] = { -1e30f, -1e30f, -1e30f };
+    for (uint32_t m = 0u; m < memberCount; m++)
+    {
+        const ShDtalMember &member = pMembers[memberBase + m];
+        const int vc = std::clamp(static_cast<int>(std::lround(member.numVerts)), 0,
+                                  MAX_TEXTURED_AREA_LIGHT_VERTS);
+        for (int v = 0; v < vc; v++)
+        {
+            const float u = member.uv[v][0];
+            const float w = member.uv[v][1];
+            const float rel[3] = {
+                member.C[0] + member.A[0] * u + member.B[0] * w - source.origin[0],
+                member.C[1] + member.A[1] * u + member.B[1] * w - source.origin[1],
+                member.C[2] + member.A[2] * u + member.B[2] * w - source.origin[2],
+            };
+            ExpandBoundsWithPoint(rel, axisX, axisY, axisZ, minLocal, maxLocal);
+        }
+    }
+
+    const float reach = SafePositiveFloat(source.reach);
+    const float margin = LightGrid::kInfluenceMargin;
+    const float lateralGrow = reach * ComputeConeSinOuter(encoded.coneCosOuter) + margin;
+    const float planeSlack = 0.08f + 0.02f * (reach + SafePositiveFloat(source.radius));
+    minLocal[0] -= lateralGrow;
+    maxLocal[0] += lateralGrow;
+    minLocal[1] -= lateralGrow;
+    maxLocal[1] += lateralGrow;
+    minLocal[2] -= planeSlack;
+    maxLocal[2] += reach + margin;
+    FinalizePlanarObbFromSpan(source.origin, axisX, axisY, axisZ, minLocal, maxLocal, outObb);
+    return true;
+}
+
+LightGridObb BuildLightGridSourceObb(const ShLightEncoded &encoded, const LightGridSource &source,
+                                     const ShDtalMember *pMembers, uint32_t memberCapacity)
+{
+    LightGridObb obb = {};
+    switch (encoded.lightType)
+    {
+    case LIGHT_TYPE_SPOT:
+        TryBuildSpotSourceObb(encoded, source, obb);
+        break;
+    case LIGHT_TYPE_TEXTURED_AREA:
+        TryBuildTexturedAreaSourceObb(encoded, source, obb);
+        break;
+    case LIGHT_TYPE_TRIANGLE:
+        TryBuildTriangleSourceObb(encoded, source, obb);
+        break;
+    case LIGHT_TYPE_DTAL_GROUP:
+        TryBuildDtalGroupSourceObb(encoded, source, pMembers, memberCapacity, obb);
+        break;
+    default:
+        break;
+    }
+    return obb;
+}
+
+void EncodeShLightGridObb(const LightGridObb &obb, ShLightGridObb &outGpuObb)
+{
+    outGpuObb = {};
+    if (!obb.active)
     {
         return;
     }
 
-    const uint32_t frameIndex = publishFrameIndex;
-    uint32_t       tailWordCount = publishTailWordCount;
+    outGpuObb.centerFlags[0] = obb.center[0];
+    outGpuObb.centerFlags[1] = obb.center[1];
+    outGpuObb.centerFlags[2] = obb.center[2];
+    outGpuObb.centerFlags[3] = 1.0f;
+    outGpuObb.axisXExtent[0] = obb.axisX[0];
+    outGpuObb.axisXExtent[1] = obb.axisX[1];
+    outGpuObb.axisXExtent[2] = obb.axisX[2];
+    outGpuObb.axisXExtent[3] = obb.halfExtents[0];
+    outGpuObb.axisYExtent[0] = obb.axisY[0];
+    outGpuObb.axisYExtent[1] = obb.axisY[1];
+    outGpuObb.axisYExtent[2] = obb.axisY[2];
+    outGpuObb.axisYExtent[3] = obb.halfExtents[1];
+    outGpuObb.axisZExtent[0] = obb.axisZ[0];
+    outGpuObb.axisZExtent[1] = obb.axisZ[1];
+    outGpuObb.axisZExtent[2] = obb.axisZ[2];
+    outGpuObb.axisZExtent[3] = obb.halfExtents[2];
+}
 
-    ShQ2LightTail *pTailEntries = static_cast<ShQ2LightTail *>(lightListTailEntries->GetMapped(frameIndex));
+void ApplyGridReachOverride(LightGridSource &source, bool active, const std::unordered_map<uint64_t, float> &overrides)
+{
+    if (!active)
+    {
+        return;
+    }
 
-    if (tailWordCount > 0)
+    const auto it = overrides.find(source.uid);
+    if (it != overrides.end())
+    {
+        source.reach = it->second;
+    }
+}
+
+float ResolveGridSourcePower(float rawPower, uint32_t lightIndex, const ShLightEncoded *pEncodedLights)
+{
+    if (rawPower > 0.0f || lightIndex >= kLightArrayMaxSize || pEncodedLights == nullptr)
+    {
+        return rawPower;
+    }
+
+    return std::max(1.0e-4f, ComputeColorLuminance(pEncodedLights[lightIndex].color));
+}
+
+uint64_t ComputeLightGridContentHash(bool enabled, const float snapOrigin[3],
+                                     const ShLightGridSource *pSources,
+                                     const ShLightGridObb *pObbs, uint32_t count)
+{
+    uint64_t hash = 14695981039346656037ull;
+    const uint32_t enabledFlag = enabled ? 1u : 0u;
+    hash = Fnv1aMixPod(hash, enabledFlag);
+    if (!enabled)
+    {
+        return hash;
+    }
+
+    hash = Fnv1aMixBytes(hash, snapOrigin, sizeof(float) * 3u);
+    hash = Fnv1aMixPod(hash, count);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        hash = Fnv1aMixBytes(hash, pSources[i].originReach, sizeof(pSources[i].originReach));
+        hash = Fnv1aMixPod(hash, pSources[i].radius);
+        hash = Fnv1aMixPod(hash, pSources[i].power);
+        hash = Fnv1aMixPod(hash, pSources[i].lightIndex);
+        hash = Fnv1aMixPod(hash, pSources[i].pad);
+        if (pObbs != nullptr)
+        {
+            hash = Fnv1aMixPod(hash, pObbs[i]);
+        }
+    }
+    return hash;
+}
+
+void FillLightGridHeaderWords(uint32_t *pHeader, const float snapOrigin[3], uint32_t gridSeed,
+                              QrLightGridStats &stats)
+{
+    memset(pHeader, 0, sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS);
+
+    for (uint32_t cascade = 0; cascade < Q2_LIGHT_GRID_CASCADES; cascade++)
+    {
+        const float cell = qray::LightGrid::kBaseCell * float(1u << cascade);
+        const float bounds = cell * float(qray::LightGrid::kDim);
+        stats.cellSize[cascade] = cell;
+        for (int axis = 0; axis < 3; axis++)
+        {
+            const float origin = snapOrigin[axis] - bounds * 0.5f;
+            stats.origin[cascade].data[axis] = origin;
+            memcpy(&pHeader[2 + cascade * 3 + axis], &origin, sizeof(origin));
+        }
+        memcpy(&pHeader[2 + Q2_LIGHT_GRID_CASCADES * 3 + cascade], &cell, sizeof(cell));
+    }
+
+    pHeader[0] = stats.enabled;
+    pHeader[1] = Q2_LIGHT_GRID_CASCADES;
+    pHeader[34] = stats.sources;
+    pHeader[35] = gridSeed;
+}
+
+void EncodeFinalizedGridEntry(const qray::LightGridSource &source, uint32_t lightIndex,
+                              const float snapOrigin[3], const qray::ShLightEncoded *pEncodedLights,
+                              const qray::ShDtalMember *pDtalMembers, uint32_t dtalCount,
+                              qray::ShLightGridSource &outSrc)
+{
+    const uint32_t cascadeMask = ComputeLightGridCascadeMask(source, snapOrigin);
+    const uint32_t dirBits = (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr)
+        ? ComputeLightGridDirectionalBits(pEncodedLights[lightIndex], source.origin, pDtalMembers, dtalCount)
+        : 0u;
+
+    outSrc.originReach[0] = source.origin[0];
+    outSrc.originReach[1] = source.origin[1];
+    outSrc.originReach[2] = source.origin[2];
+    outSrc.originReach[3] = source.reach;
+    outSrc.radius = source.radius;
+    outSrc.power = source.power;
+    outSrc.lightIndex = lightIndex;
+    outSrc.pad = (cascadeMask & 0xFFu) | dirBits;
+}
+
+} // namespace
+
+void qray::LightManager::FinalizeLightGrid(uint32_t frameIndex, bool enabled,
+                                           const float viewOrigin[3], uint32_t frameId)
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+
+    uint32_t *pHeader = static_cast<uint32_t *>(lightGridHeader->GetMapped(frameIndex));
+
+    finalizedGridSources.clear();
+    const uint32_t count = enabled
+        ? std::min<uint32_t>(uint32_t(nativeGridSources.size()), Q2_LIGHT_GRID_SOURCE_CAPACITY)
+        : 0u;
+    finalizedGridEnabled = enabled && count > 0u;
+    lastGridEnabled = enabled;
+
+    lightGridStats = {};
+    lightGridStats.cells = LightGrid::kCells;
+    lightGridStats.cascades = LightGrid::kCascades;
+    lightGridStats.enabled = finalizedGridEnabled ? 1u : 0u;
+    lightGridStats.sources = count;
+
+    float snapOrigin[3] = {};
+    ComputeGridSnapOrigin(viewOrigin, finalizedGridViewOrigin, snapOrigin);
+
+    ShLightGridSource *pDst = static_cast<ShLightGridSource *>(lightGridSources->GetMapped(frameIndex));
+    ShLightGridObb *pDstObbs = static_cast<ShLightGridObb *>(lightGridObbs->GetMapped(frameIndex));
+    if (count > 0u)
     {
         const uint32_t gen = BeginResolveCache(resolveCache, resolveCacheGeneration);
+        const ShLightEncoded *pEncodedLights =
+            static_cast<const ShLightEncoded *>(lightsBuffer->GetMapped(frameIndex));
+        const ShDtalMember *pDtalMembers =
+            static_cast<const ShDtalMember *>(dtalMembersBuffer->GetMapped(frameIndex));
 
-        uint32_t unresolved = 0;
-
-        for (uint32_t i = 0; i < tailWordCount; i++)
+        finalizedGridSources.reserve(count);
+        for (uint32_t i = 0; i < count; i++)
         {
-            const uint32_t index = ResolveLightUid(frameIndex, publishTails.pUniqueIds[i], resolveCache.data(), gen);
-            const bool     resolved = index != uint32_t(LIGHT_INDEX_NONE);
+            LightGridSource source = nativeGridSources[i];
+            ApplyGridReachOverride(source, gridReachOverridesActive, gridReachOverrides);
 
-            pTailEntries[i].lightIndex = index;
-            pTailEntries[i].aliasIndex = resolved ? publishTails.pAlias[i] : i;
-            pTailEntries[i].prob = publishTails.pProb[i];
-            pTailEntries[i].marginalProb = resolved ? publishTails.pMarginal[i] : 0.0f;
-
-            if (!resolved)
+            const uint32_t lightIndex = ResolveLightUid(frameIndex, source.uid, resolveCache.data(), gen);
+            source.power = ResolveGridSourcePower(source.power, lightIndex, pEncodedLights);
+            if (lightIndex < kLightArrayMaxSize && pEncodedLights != nullptr)
             {
-                unresolved++;
+                source.obb = BuildLightGridSourceObb(pEncodedLights[lightIndex], source,
+                                                     pDtalMembers, dtalMemberCount);
             }
-        }
-
-        if (unresolved > 0 && !warnedTailUnresolved)
-        {
-            /* An accepted overflow source without a renderer record is a coherence failure, and
-               the entries that name it are dropped on their own: the rest of the frame's tail is
-               published the way it is, instead of the whole table going empty for one light. */
-            warnedTailUnresolved = true;
-
-            fprintf(stderr, "qray: %u overflow tail sources have no renderer record - those entries are dropped\n",
-                    unresolved);
+            finalizedGridSources.push_back(source);
+            EncodeFinalizedGridEntry(source, lightIndex, snapOrigin, pEncodedLights, pDtalMembers,
+                                     dtalMemberCount, pDst[i]);
+            EncodeShLightGridObb(source.obb, pDstObbs[i]);
         }
     }
 
-    publishedListValid[frameIndex] = true;
-    publishedListGeneration[frameIndex] = publishGeneration;
-    publishedListClusters[frameIndex] = publishNumClusters;
-    publishedListWords[frameIndex] = publishWordCount;
-    publishedTailWords[frameIndex] = tailWordCount;
-    publishedTailClusters[frameIndex] = publishNumClusters;
-    publishedLightOrder[frameIndex] = registeredLightOrder[frameIndex];
-    publishedLightIndex[frameIndex].assign(registeredLightIndex[frameIndex].begin(),
-                                           registeredLightIndex[frameIndex].end());
+    const uint64_t contentHash =
+        ComputeLightGridContentHash(finalizedGridEnabled, snapOrigin, pDst, pDstObbs, count);
+    const uint32_t gridSeed = finalizedGridEnabled ? ComputeLightGridFrameSeed(contentHash, frameId) : 0u;
+    FillLightGridHeaderWords(pHeader, snapOrigin, gridSeed, lightGridStats);
 
-    lightListCopyPending[frameIndex] = true;
-    publishPending = false;
+    const bool contentChanged = !finalizedGridHashValid || finalizedGridHash != contentHash;
+    if (contentChanged)
+    {
+        finalizedGridHash = contentHash;
+        finalizedGridHashValid = true;
+        lightGridOracleDirty = true;
+    }
+
+    const bool sourcesCopyNeeded = LightGridNeedsSourcesCopy(deviceGridHashValid, deviceGridHash, contentHash);
+    const bool headerCopyNeeded = LightGridNeedsHeaderCopy(sourcesCopyNeeded, deviceGridSeedValid,
+                                                           deviceGridSeed, gridSeed);
+    if (contentChanged || sourcesCopyNeeded || headerCopyNeeded)
+    {
+        finalizedGridRevision++;
+    }
+
+    publishedGridSources[frameIndex] = count;
+    gridSourcesCopyPending[frameIndex] = sourcesCopyNeeded;
+    gridHeaderCopyPending[frameIndex] = headerCopyNeeded;
+    pendingSlotGridHash[frameIndex] = contentHash;
+    pendingSlotGridHashValid[frameIndex] = true;
+    pendingSlotGridSeed[frameIndex] = gridSeed;
+    pendingSlotGridSeedValid[frameIndex] = true;
+
+    UpdateDirtyLightAabbs(frameId);
+}
+
+void qray::LightManager::ClearDirtyLightAabbs()
+{
+    activeDirtyLightAabbs.clear();
+    prevFinalizedGridSources.clear();
+    prevFinalizedGridSourcesValid = false;
+    peakGridSources.clear();
+}
+
+uint32_t qray::LightManager::GetDirtyLightAabbs(DirtyLightAabb *outAabbs, uint32_t maxCount) const
+{
+    if (outAabbs == nullptr || maxCount == 0u)
+    {
+        return 0u;
+    }
+
+    const uint32_t count = std::min<uint32_t>(
+        uint32_t(activeDirtyLightAabbs.size()), maxCount);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        std::copy_n(activeDirtyLightAabbs[i].min, 4, outAabbs[i].min);
+        std::copy_n(activeDirtyLightAabbs[i].max, 4, outAabbs[i].max);
+    }
+    return count;
+}
+
+namespace
+{
+
+float EncodeDirtyAabbMode(uint32_t staleFrames, bool flushProbes)
+{
+    if (staleFrames > 0u)
+    {
+        return 2.0f;
+    }
+    return flushProbes ? 1.0f : 0.0f;
+}
+
+bool DirtyAabbOverlaps(const float entryMin[4], const float entryMax[4],
+                       const float bmin[3], const float bmax[3], float pad)
+{
+    for (int k = 0; k < 3; k++)
+    {
+        if (entryMax[k] + pad < bmin[k] || entryMin[k] - pad > bmax[k])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+float ComputeDirtyLightHalfExtent(float reach)
+{
+    return std::clamp(std::isfinite(reach) ? reach : 4.0f, 2.0f, 12.0f);
+}
+
+} // namespace
+
+void qray::LightManager::AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],
+                                                  uint32_t frameId, uint32_t screenStaleFrames,
+                                                  bool probeStale, uint32_t ttlFrames)
+{
+    constexpr float kMergePad = 0.5f;
+    const uint32_t frameTag = frameId + 1u;
+
+    for (ActiveDirtyLightAabb &entry : activeDirtyLightAabbs)
+    {
+        if (!DirtyAabbOverlaps(entry.min, entry.max, bmin, bmax, kMergePad))
+        {
+            continue;
+        }
+        for (int k = 0; k < 3; k++)
+        {
+            entry.min[k] = std::min(entry.min[k], bmin[k]);
+            entry.max[k] = std::max(entry.max[k], bmax[k]);
+        }
+        entry.screenStaleFrames = std::max(entry.screenStaleFrames, screenStaleFrames);
+        entry.probeStale = entry.probeStale || probeStale;
+        entry.ttlFrames = std::max(entry.ttlFrames, ttlFrames);
+        entry.min[3] = EncodeDirtyAabbMode(entry.screenStaleFrames, entry.probeStale);
+        entry.max[3] = std::bit_cast<float>(frameTag);
+        return;
+    }
+
+    ActiveDirtyLightAabb created = {};
+    for (int k = 0; k < 3; k++)
+    {
+        created.min[k] = bmin[k];
+        created.max[k] = bmax[k];
+    }
+    created.screenStaleFrames = screenStaleFrames;
+    created.probeStale = probeStale;
+    created.ttlFrames = ttlFrames;
+    created.min[3] = EncodeDirtyAabbMode(screenStaleFrames, probeStale);
+    created.max[3] = std::bit_cast<float>(frameTag);
+
+    if (activeDirtyLightAabbs.size() < kMaxActiveDirtyLightAabbs)
+    {
+        activeDirtyLightAabbs.push_back(created);
+        return;
+    }
+
+    uint32_t bestIdx = 0u;
+    for (uint32_t i = 1u; i < uint32_t(activeDirtyLightAabbs.size()); i++)
+    {
+        if (activeDirtyLightAabbs[i].ttlFrames < activeDirtyLightAabbs[bestIdx].ttlFrames)
+        {
+            bestIdx = i;
+        }
+    }
+    activeDirtyLightAabbs[bestIdx] = created;
+}
+
+void qray::LightManager::AgeDirtyLightAabbs()
+{
+    for (size_t i = activeDirtyLightAabbs.size(); i > 0; i--)
+    {
+        ActiveDirtyLightAabb &entry = activeDirtyLightAabbs[i - 1];
+        if (entry.ttlFrames <= 1u)
+        {
+            activeDirtyLightAabbs.erase(activeDirtyLightAabbs.begin() + ptrdiff_t(i - 1));
+            continue;
+        }
+        entry.ttlFrames--;
+        if (entry.screenStaleFrames > 0u)
+        {
+            entry.screenStaleFrames--;
+        }
+        entry.min[3] = EncodeDirtyAabbMode(entry.screenStaleFrames, entry.probeStale);
+    }
+}
+
+void qray::LightManager::RecordDynamicLightDeltaAabb(const LightGridSource &cur, const LightGridSource &prev,
+                                                     uint32_t frameId)
+{
+    PeakLightState &peak = peakGridSources[cur.uid];
+    if (cur.power >= peak.peakPower)
+    {
+        peak.peakPower = cur.power;
+        peak.peakReach = std::max(peak.peakReach, cur.reach);
+    }
+    const float dx = cur.origin[0] - prev.origin[0];
+    const float dy = cur.origin[1] - prev.origin[1];
+    const float dz = cur.origin[2] - prev.origin[2];
+    const float distSq = dx * dx + dy * dy + dz * dz;
+    const float loP = std::min(cur.power, prev.power);
+    const float hiP = std::max(cur.power, prev.power);
+    const bool gradualDrop = (cur.power < peak.peakPower * 0.30f) && (peak.peakPower > 0.05f);
+    const bool powerJumped = (hiP > loP * 3.0f + 0.05f) || gradualDrop;
+    if (distSq <= 0.15f * 0.15f && !powerJumped)
+    {
+        return;
+    }
+
+    const float rCur = ComputeDirtyLightHalfExtent(cur.reach);
+    const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach),
+                                 ComputeDirtyLightHalfExtent(peak.peakReach));
+    float bmin[3] = {};
+    float bmax[3] = {};
+    for (int k = 0; k < 3; k++)
+    {
+        bmin[k] = std::min(prev.origin[k] - rPrev, cur.origin[k] - rCur);
+        bmax[k] = std::max(prev.origin[k] + rPrev, cur.origin[k] + rCur);
+    }
+    if (powerJumped)
+    {
+        AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);
+        peak = { cur.power, cur.reach };
+    }
+    else
+    {
+        AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 1u, false, 4u);
+    }
+}
+
+void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
+{
+    AgeDirtyLightAabbs();
+
+    if (!lastGridEnabled)
+    {
+        prevFinalizedGridSources.clear();
+        prevFinalizedGridSourcesValid = false;
+        peakGridSources.clear();
+        return;
+    }
+
+    if (!prevFinalizedGridSourcesValid)
+    {
+        prevFinalizedGridSources = finalizedGridSources;
+        prevFinalizedGridSourcesValid = true;
+        peakGridSources.clear();
+        for (const LightGridSource &cur : finalizedGridSources)
+        {
+            peakGridSources[cur.uid] = { cur.power, cur.reach };
+        }
+        return;
+    }
+
+    struct PrevEntry
+    {
+        LightGridSource src;
+        bool            matched;
+    };
+    std::unordered_map<uint64_t, PrevEntry> prevMap;
+    prevMap.reserve(prevFinalizedGridSources.size() + 8u);
+    for (const LightGridSource &src : prevFinalizedGridSources)
+    {
+        prevMap.emplace(src.uid, PrevEntry{ src, false });
+    }
+
+    for (const LightGridSource &cur : finalizedGridSources)
+    {
+        auto it = prevMap.find(cur.uid);
+        if (it == prevMap.end())
+        {
+            const float rCur = ComputeDirtyLightHalfExtent(cur.reach);
+            const float bmin[3] = { cur.origin[0] - rCur, cur.origin[1] - rCur, cur.origin[2] - rCur };
+            const float bmax[3] = { cur.origin[0] + rCur, cur.origin[1] + rCur, cur.origin[2] + rCur };
+            AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);
+            peakGridSources[cur.uid] = { cur.power, cur.reach };
+            continue;
+        }
+
+        it->second.matched = true;
+        RecordDynamicLightDeltaAabb(cur, it->second.src, frameId);
+    }
+
+    for (const auto &kv : prevMap)
+    {
+        if (kv.second.matched)
+        {
+            continue;
+        }
+        const LightGridSource &prev = kv.second.src;
+        auto peakIt = peakGridSources.find(kv.first);
+        const float peakReach = (peakIt != peakGridSources.end()) ? peakIt->second.peakReach : prev.reach;
+        const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach),
+                                     ComputeDirtyLightHalfExtent(peakReach));
+        const float bmin[3] = { prev.origin[0] - rPrev, prev.origin[1] - rPrev, prev.origin[2] - rPrev };
+        const float bmax[3] = { prev.origin[0] + rPrev, prev.origin[1] + rPrev, prev.origin[2] + rPrev };
+        AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);
+        if (peakIt != peakGridSources.end())
+        {
+            peakGridSources.erase(peakIt);
+        }
+    }
+
+    prevFinalizedGridSources = finalizedGridSources;
+    prevFinalizedGridSourcesValid = true;
+}
+
+void qray::LightManager::EnsureLightGridOracle() const
+{
+    if (!lightGridOracleDirty)
+    {
+        return;
+    }
+
+    lightGridOracleDirty = false;
+    if (!finalizedGridEnabled || finalizedGridSources.empty())
+    {
+        lightGridOracle.Reset();
+        return;
+    }
+
+    lightGridOracle.Build(finalizedGridSources.data(), uint32_t(finalizedGridSources.size()),
+                          finalizedGridViewOrigin);
+    lightGridStats = lightGridOracle.GetStats();
+}
+
+void qray::LightManager::GetLightGridStats(QrLightGridStats *pStats) const
+{
+    if (pStats == nullptr)
+    {
+        return;
+    }
+
+    EnsureLightGridOracle();
+    *pStats = lightGridStats;
+}
+
+void qray::LightManager::GetLightGridList(uint32_t cell, uint64_t *pUniqueIds, uint32_t maxCount,
+                                          uint32_t *pCount) const
+{
+    EnsureLightGridOracle();
+    lightGridOracle.GetCellList(cell, pUniqueIds, maxCount, pCount);
+}
+
+void qray::LightManager::GetLightGridTail(uint32_t cell, QrLightGridTailEntry *pEntries, float *pBeta,
+                                          uint32_t maxCount, uint32_t *pCount) const
+{
+    EnsureLightGridOracle();
+    lightGridOracle.GetCellTail(cell, pEntries, pBeta, maxCount, pCount);
 }
 
 void qray::LightManager::SetClusterSkyVisibility(const uint8_t *pBits, uint32_t numClusters)
@@ -1692,7 +2686,7 @@ void qray::LightManager::SetClusterSkyVisibility(const uint8_t *pBits, uint32_t 
 
     if (pBits != nullptr)
     {
-        const uint32_t count = std::min(numClusters, LIGHT_STATS_CLUSTER_COUNT);
+        const uint32_t count = std::min(numClusters, MAX_CLUSTERS);
 
         for (uint32_t cluster = 0; cluster < count; cluster++)
         {
@@ -1708,70 +2702,6 @@ void qray::LightManager::SetClusterSkyVisibility(const uint8_t *pBits, uint32_t 
         memcpy(clusterSkyVis->GetMapped(i), words, sizeof(words));
         clusterSkyVisCopyPending[i] = true;
     }
-}
-
-void qray::LightManager::ResetLightStats(VkCommandBuffer cmd, uint32_t frameIndex, uint32_t frameId)
-{
-    const uint32_t slot = frameId % LIGHT_STATS_SLOT_COUNT;
-
-    const VkDeviceSize slotSize = GetLightStatsSlotSize();
-    const uint32_t clusterCount = std::min(statsClusterTarget, LIGHT_STATS_CLUSTER_COUNT);
-    const VkDeviceSize clusterSize = slotSize / LIGHT_STATS_CLUSTER_COUNT;
-    const VkDeviceSize fillSize = clusterSize * clusterCount;
-
-    for (uint32_t i = 0; i < LIGHT_STATS_SLOT_COUNT; i++)
-    {
-        if (i != slot && statsClusterCleared[i] >= clusterCount)
-        {
-            continue;
-        }
-
-        vkCmdFillBuffer(cmd, lightStats.GetBuffer(), slotSize * i, fillSize, 0);
-        statsClusterCleared[i] = clusterCount;
-    }
-}
-
-void qray::LightManager::BarrierQ2ClusterLists(VkCommandBuffer cmd, uint32_t frameIndex)
-{
-    const VkBuffer buffers[] =
-    {
-        lightListOffsets->GetDeviceLocal(),
-        lightListLights->GetDeviceLocal(),
-        lightStats.GetBuffer(),
-    };
-
-    VkBufferMemoryBarrier2 barriers[std::size(buffers)] = {};
-
-    for (uint32_t i = 0; i < std::size(buffers); i++)
-    {
-        barriers[i].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-        barriers[i].srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
-        barriers[i].srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        barriers[i].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
-        barriers[i].dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-        barriers[i].buffer = buffers[i];
-        barriers[i].offset = 0;
-        barriers[i].size = VK_WHOLE_SIZE;
-    }
-
-    VkDependencyInfo dependency =
-    {
-        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-        .bufferMemoryBarrierCount = static_cast<uint32_t>(std::size(barriers)),
-        .pBufferMemoryBarriers = barriers
-    };
-
-    svkCmdPipelineBarrier2KHR(cmd, &dependency);
-}
-
-VkDescriptorSetLayout qray::LightManager::GetDescSetLayout()
-{
-    return descSetLayout;
-}
-
-VkDescriptorSet qray::LightManager::GetDescSet(uint32_t frameIndex)
-{
-    return descSets[frameIndex];
 }
 
 void qray::LightManager::FillMatchPrev(uint32_t curFrameIndex, LightArrayIndex lightIndexInCurFrame,
@@ -1793,131 +2723,6 @@ void qray::LightManager::FillMatchPrev(uint32_t curFrameIndex, LightArrayIndex l
 
     auto *pPrevToCur = static_cast<uint32_t *>(prevToCurIndex->GetMapped(curFrameIndex));
     pPrevToCur[lightIndexInPrevFrame] = lightIndexInCurFrame.GetArrayIndex();
-
-    auto *pCurToPrev = static_cast<uint32_t *>(curToPrevIndex->GetMapped(curFrameIndex));
-    pCurToPrev[lightIndexInCurFrame.GetArrayIndex()] = lightIndexInPrevFrame;
-}
-
-constexpr uint32_t BINDINGS[] =
-{
-    BINDING_LIGHT_SOURCES,
-    BINDING_LIGHT_SOURCES_PREV,
-    BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR,
-    BINDING_LIGHT_SOURCES_INDEX_CUR_TO_PREV,
-    BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS,
-    BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS,
-    BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS,
-    BINDING_LIGHT_SOURCES_TAL_CDF,
-    BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS,
-    BINDING_LIGHT_SOURCES_DTAL_MEMBERS,
-    BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS,
-    BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL,
-};
-
-void qray::LightManager::CreateDescriptors()
-{
-    std::array<VkDescriptorSetLayoutBinding, std::size(BINDINGS)> bindings = {};
-
-    for (uint32_t i = 0; i < std::size(BINDINGS); i++)
-    {
-        const uint32_t binding = BINDINGS[i];
-        assert(i == binding);
-
-        VkDescriptorSetLayoutBinding &b = bindings[binding];
-        b.binding = binding;
-        b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        b.descriptorCount = 1;
-        b.stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT;
-    }
-
-    VkDescriptorSetLayoutCreateInfo layoutInfo = {};
-    layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layoutInfo.bindingCount = static_cast<uint32_t>(bindings.size());
-    layoutInfo.pBindings = bindings.data();
-
-    VkResult result = vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &descSetLayout);
-    VK_CHECKERROR(result);
-
-    SET_DEBUG_NAME(device, descSetLayout, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, "Light buffers Desc set layout");
-
-    VkDescriptorPoolSize poolSize = {};
-    poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSize.descriptorCount = static_cast<uint32_t>(bindings.size()) * MAX_FRAMES_IN_FLIGHT;
-
-    VkDescriptorPoolCreateInfo poolInfo = {};
-    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.maxSets = MAX_FRAMES_IN_FLIGHT;
-    poolInfo.poolSizeCount = 1;
-    poolInfo.pPoolSizes = &poolSize;
-
-    result = vkCreateDescriptorPool(device, &poolInfo, nullptr, &descPool);
-    VK_CHECKERROR(result);
-
-    SET_DEBUG_NAME(device, descPool, VK_OBJECT_TYPE_DESCRIPTOR_POOL, "Light buffers Desc set pool");
-
-    VkDescriptorSetAllocateInfo allocInfo = {};
-    allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    allocInfo.descriptorPool = descPool;
-    allocInfo.descriptorSetCount = 1;
-    allocInfo.pSetLayouts = &descSetLayout;
-
-    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-    {
-        result = vkAllocateDescriptorSets(device, &allocInfo, &descSets[i]);
-        VK_CHECKERROR(result);
-
-        SET_DEBUG_NAME(device, descSets[i], VK_OBJECT_TYPE_DESCRIPTOR_SET, "Light buffers Desc set");
-    }
-
-    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-    {
-        UpdateDescriptors(i);
-    }
-}
-
-void qray::LightManager::UpdateDescriptors(uint32_t frameIndex)
-{
-    const VkBuffer buffers[] =
-    {
-        lightsBuffer->GetDeviceLocal(),
-        lightsBuffer_Prev.GetBuffer(),
-        prevToCurIndex->GetDeviceLocal(),
-        curToPrevIndex->GetDeviceLocal(),
-        lightListOffsets->GetDeviceLocal(),
-        lightListLights->GetDeviceLocal(),
-        lightStats.GetBuffer(),
-        talCdf,
-        clusterSkyVis->GetDeviceLocal(),
-        dtalMembersBuffer->GetDeviceLocal(),
-        lightListTailOffsets->GetDeviceLocal(),
-        lightListTailEntries->GetDeviceLocal(),
-    };
-    static_assert(std::size(BINDINGS) == std::size(buffers));
-
-    std::array<VkDescriptorBufferInfo, std::size(BINDINGS)> bufferInfos = {};
-    std::array<VkWriteDescriptorSet, std::size(BINDINGS)> writes = {};
-
-    for (uint32_t i = 0; i < std::size(BINDINGS); i++)
-    {
-        const uint32_t binding = BINDINGS[i];
-        assert(i == binding);
-
-        VkDescriptorBufferInfo &bufferInfo = bufferInfos[binding];
-        bufferInfo.buffer = buffers[binding];
-        bufferInfo.offset = 0;
-        bufferInfo.range = VK_WHOLE_SIZE;
-
-        VkWriteDescriptorSet &write = writes[binding];
-        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        write.dstSet = descSets[frameIndex];
-        write.dstBinding = binding;
-        write.dstArrayElement = 0;
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        write.pBufferInfo = &bufferInfo;
-    }
-
-    vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 }
 
 uint32_t qray::LightManager::GetLightCount() const

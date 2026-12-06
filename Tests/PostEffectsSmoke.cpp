@@ -353,26 +353,30 @@ nvrhi::TextureHandle CreateTexture2D(nvrhi::IDevice *device, uint32_t width, uin
     return texture;
 }
 
-uint32_t PackUnsignedFloat(float value, uint32_t mantissaBits)
+uint16_t FloatToHalf(float value)
 {
-    if (!std::isfinite(value) || value <= 0.0f) return 0u;
     const uint32_t bits = std::bit_cast<uint32_t>(value);
-    const uint32_t rawExp = (bits >> 23) & 0xffu;
-    if (rawExp < 113u) return 0u;
-    const uint32_t exponent = std::min(rawExp, 142u) - 112u;
-    const uint32_t mantissa = (bits & 0x7fffffu) >> (23u - mantissaBits);
-    return (exponent << mantissaBits) | mantissa;
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const uint32_t absBits = bits & 0x7fffffffu;
+    if (absBits >= 0x47800000u)
+    {
+        return static_cast<uint16_t>(sign | (absBits > 0x7f800000u ? 0x7e00u : 0x7c00u));
+    }
+    if (absBits < 0x38800000u)
+    {
+        return static_cast<uint16_t>(sign);
+    }
+    const uint32_t exp = ((absBits >> 23) - 112u) << 10;
+    const uint32_t mant = (absBits & 0x7fffffu) >> 13;
+    return static_cast<uint16_t>(sign | exp | mant);
 }
 
-std::vector<uint32_t> PackR11G11B10(const std::vector<float> &rgba)
+std::vector<uint16_t> PackRGBA16F(const std::vector<float> &rgba)
 {
-    std::vector<uint32_t> packed(rgba.size() / 4);
-    for (size_t i = 0; i < packed.size(); i++)
+    std::vector<uint16_t> packed(rgba.size());
+    for (size_t i = 0; i < rgba.size(); i++)
     {
-        const size_t base = i * 4;
-        packed[i] = PackUnsignedFloat(rgba[base], 6u) |
-            (PackUnsignedFloat(rgba[base + 1], 6u) << 11) |
-            (PackUnsignedFloat(rgba[base + 2], 5u) << 22);
+        packed[i] = FloatToHalf(rgba[i]);
     }
     return packed;
 }
@@ -440,8 +444,8 @@ private:
     std::vector<float> RunImpl(uint32_t width, uint32_t height, float fill, const std::vector<float> *rgba,
         const PostFinishTestParams &params, uint32_t frameId)
     {
-        auto ping = CreateTexture2D(device, width, height, nvrhi::Format::R11G11B10_FLOAT, true);
-        auto pong = CreateTexture2D(device, width, height, nvrhi::Format::R11G11B10_FLOAT, true);
+        auto ping = CreateTexture2D(device, width, height, nvrhi::Format::RGBA16_FLOAT, true);
+        auto pong = CreateTexture2D(device, width, height, nvrhi::Format::RGBA16_FLOAT, true);
         auto imageSet = device->createBindingSet(nvrhi::BindingSetDesc()
             .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING), ping))
             .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG), pong)),
@@ -452,8 +456,8 @@ private:
         cmd->open();
         if (rgba != nullptr)
         {
-            const auto packed = PackR11G11B10(*rgba);
-            cmd->writeTexture(pong, 0, 0, packed.data(), size_t(width) * sizeof(uint32_t));
+            const auto packed = PackRGBA16F(*rgba);
+            cmd->writeTexture(pong, 0, 0, packed.data(), size_t(width) * 4u * sizeof(uint16_t));
         }
         else
         {
@@ -670,8 +674,8 @@ public:
         linearSampler = device->createSampler(nvrhi::SamplerDesc()
             .setMinFilter(true).setMagFilter(true).setMipFilter(false)
             .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
-        dummyUav = CreateTexture2D(device, 1, 1, nvrhi::Format::R11G11B10_FLOAT, true);
-        dummySrv = CreateTexture2D(device, 1, 1, nvrhi::Format::R11G11B10_FLOAT, false);
+        dummyUav = CreateTexture2D(device, 1, 1, nvrhi::Format::RGBA16_FLOAT, true);
+        dummySrv = CreateTexture2D(device, 1, 1, nvrhi::Format::RGBA16_FLOAT, false);
 
         nvrhi::BufferDesc uniformDesc;
         uniformDesc.byteSize = sizeof(ShGlobalUniform);
@@ -684,7 +688,7 @@ public:
         Require(linearSampler != nullptr && uniform != nullptr && uniformSet != nullptr,
             "create bilinear effect probe resources");
 
-        const uint32_t zeroPixel = 0u;
+        const uint64_t zeroPixel = 0u;
         auto cmd = device->createCommandList();
         cmd->open();
         cmd->writeTexture(dummyUav, 0, 0, &zeroPixel, sizeof(zeroPixel));
@@ -701,8 +705,8 @@ public:
     std::vector<float> Run(nvrhi::IComputePipeline *pipeline, uint32_t width, uint32_t height,
         const std::vector<float> &rgba, const void *push, uint32_t pushSize)
     {
-        auto ping = CreateTexture2D(device, width, height, nvrhi::Format::R11G11B10_FLOAT, true);
-        auto pong = CreateTexture2D(device, width, height, nvrhi::Format::R11G11B10_FLOAT, false);
+        auto ping = CreateTexture2D(device, width, height, nvrhi::Format::RGBA16_FLOAT, true);
+        auto pong = CreateTexture2D(device, width, height, nvrhi::Format::RGBA16_FLOAT, false);
         auto imageSet = device->createBindingSet(nvrhi::BindingSetDesc()
             .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING), ping))
             .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG), dummyUav))
@@ -712,10 +716,10 @@ public:
             imagesLayout);
         Require(imageSet != nullptr, "create bilinear effect image set");
 
-        const auto packed = PackR11G11B10(rgba);
+        const auto packed = PackRGBA16F(rgba);
         auto cmd = device->createCommandList();
         cmd->open();
-        cmd->writeTexture(pong, 0, 0, packed.data(), size_t(width) * sizeof(uint32_t));
+        cmd->writeTexture(pong, 0, 0, packed.data(), size_t(width) * 4u * sizeof(uint16_t));
         ShGlobalUniform frame{};
         frame.renderWidth = width;
         frame.renderHeight = height;
@@ -1909,7 +1913,7 @@ void CheckTaauHistoryReset(nvrhi::IDevice *device, const std::string &shaderFold
     auto previous = CreateTexture2D(device, 32, 32, nvrhi::Format::RGBA16_FLOAT, false);
     auto reactiveTex = CreateTexture2D(device, 32, 32, nvrhi::Format::R8_UNORM, false);
     auto history = CreateTexture2D(device, 32, 32, nvrhi::Format::RGBA16_FLOAT, true);
-    auto output = CreateTexture2D(device, 32, 32, nvrhi::Format::R11G11B10_FLOAT, true);
+    auto output = CreateTexture2D(device, 32, 32, nvrhi::Format::RGBA16_FLOAT, true);
 
     nvrhi::SamplerDesc samplerDesc;
     samplerDesc.setAllFilters(false).setAllAddressModes(nvrhi::SamplerAddressMode::Clamp);
@@ -2059,7 +2063,7 @@ public:
         surfTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
         hdrSrcTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
         fieldTex = CreateTexture2D(device, FW, FH, nvrhi::Format::RGBA16_FLOAT, true);
-        outHdrTex = CreateTexture2D(device, W, H, nvrhi::Format::R11G11B10_FLOAT, true);
+        outHdrTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, true);
         reactiveTex = CreateTexture2D(device, W, H, nvrhi::Format::R8_UNORM, true);
         auto sampler = device->createSampler(nvrhi::SamplerDesc().setAllFilters(true)
             .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
@@ -2338,8 +2342,8 @@ public:
         depthTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
         throughputTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, false);
         isSkyTex = CreateTexture2D(device, W, H, nvrhi::Format::R8_UINT, false);
-        pingTex = CreateTexture2D(device, W, H, nvrhi::Format::R11G11B10_FLOAT, false);
-        pongTex = CreateTexture2D(device, W, H, nvrhi::Format::R11G11B10_FLOAT, true);
+        pingTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, false);
+        pongTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, true);
         objVelTex = CreateTexture2D(device, W, H, nvrhi::Format::RG16_FLOAT, true);
         tileMaxTex = CreateTexture2D(device, TW, TH, nvrhi::Format::RG16_FLOAT, true);
         nbMaxTex = CreateTexture2D(device, TW, TH, nvrhi::Format::RG16_FLOAT, true);
@@ -2398,8 +2402,8 @@ public:
         cmd->writeTexture(depthTex, 0, 0, depths.data(), size_t(W) * sizeof(float) * 4);
         cmd->writeTexture(throughputTex, 0, 0, throughputData.data(), size_t(W) * sizeof(uint16_t) * 4u);
         cmd->writeTexture(isSkyTex, 0, 0, skyData.data(), size_t(W));
-        const auto packedPing = PackR11G11B10(pingPixels);
-        cmd->writeTexture(pingTex, 0, 0, packedPing.data(), size_t(W) * sizeof(uint32_t));
+        const auto packedPing = PackRGBA16F(pingPixels);
+        cmd->writeTexture(pingTex, 0, 0, packedPing.data(), size_t(W) * 4u * sizeof(uint16_t));
 
         const uint32_t weaponFlag = extra.blurWeapon ? 1u : 0u;
         const uint32_t velPush[4] = {std::bit_cast<uint32_t>(1.0f), std::bit_cast<uint32_t>(0.0f),
@@ -2658,7 +2662,7 @@ public:
         const uint32_t cbW = W / 2u;
         std::vector<float> depths(size_t(cbW) * H, 10.0f);
         std::vector<float> surfPos(size_t(cbW) * H * 4u, 1.0f);
-        const auto packedIn = PackR11G11B10(bloomInputRgba);
+        const auto packedIn = PackRGBA16F(bloomInputRgba);
 
         ShGlobalUniform gu{};
         gu.renderWidth = W;
@@ -2673,7 +2677,7 @@ public:
 
         auto cmd = device->createCommandList();
         cmd->open();
-        cmd->writeTexture(bloomInputTex, 0, 0, packedIn.data(), size_t(W) * sizeof(uint32_t));
+        cmd->writeTexture(bloomInputTex, 0, 0, packedIn.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(bloomTex, 0, 0, bloomResultRgba.data(), size_t(W) * sizeof(float) * 4u);
         cmd->writeTexture(depthWorldTex, 0, 0, depths.data(), size_t(cbW) * sizeof(float));
         cmd->writeTexture(surfPosTex, 0, 0, surfPos.data(), size_t(cbW) * sizeof(float) * 4u);

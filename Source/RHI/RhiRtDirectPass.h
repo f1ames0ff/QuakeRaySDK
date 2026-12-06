@@ -26,13 +26,17 @@
 #include "../Common.h"
 
 #include "RhiRtPrimaryPass.h"
+#include "RhiAccelStructs.h"
 #include "RhiCloudShadowBinding.h"
+#include "RhiLightSetAccess.h"
+#include "RhiSubpassTimers.h"
 
 namespace qray
 {
 
 class Framebuffers;
 class LightManager;
+class RhiRtIndirectPass;
 
 namespace rhi
 {
@@ -65,10 +69,8 @@ class RhiTextureTable;
 //                                because `RGenDirect` never reads `surf.emission`;
 //   set 2  global uniform      - the engine's wrapped ShGlobalUniform, raw binding 0;
 //   set 4  textures            - the shared bindless table (RhiTextureTable), its own two arrays;
-//   set 6  light sources       - the 5 engine buffers at raw bindings 0 (lightSources,
-//                                StructuredBuffer<ShLightEncoded>, stride 160), 4
-//                                (q2LightListOffsets), 5 (q2LightListLights), 6 (q2LightStats, the
-//                                only UAV) and 8 (q2ClusterSkyVis);
+//   set 6  light sources       - the 10 engine buffers (lightSources, q2ClusterSkyVis, dtalMembers,
+//                                the 6 light-grid buffers, prevToCur) plus owned id Tech 8 buffers;
 //   set 11 ray stats           - an RHI-owned RWStructuredBuffer<RtRayStats> stand-in, raw
 //                                binding 0.
 // The raygen has no specialization constants (measured: no `OpSpecConstant` in the blob), so no
@@ -113,45 +115,21 @@ class RhiTextureTable;
 // under `rhiframe` skips the device copies that used to publish it (`LightManager::CopyFromStaging`
 // is only called from `Scene::SubmitForFrame`, which `RenderThroughRhi` bypasses,
 // VulkanDevice.cpp:1234-1347), so this pass records them itself, on the same list and before its
-// dispatch: the light-array prefix (always, including the sun slot at index 0), the list offsets
-// and words while their publication is pending, and the cluster sky-visibility table while its
-// update is pending. `LightManager::GetBuffers()` hands over the five device-local engine buffers,
+// dispatch: the light-array prefix (always, including the sun slot at index 0), the cluster
+// sky-visibility table while its update is pending, and active light-grid / DTAL buffers.
+// `LightManager::GetBuffers()` hands over the device-local engine buffers and
 // `LightManager::GetFrameCopies(frameIndex)` the frame's staging handles and byte counts
 // (`Copy::size == 0` means nothing to copy). Once the copies are recorded the pass consumes the
-// pending flags through `LightManager::ConsumeFrameCopies(frameIndex)`, so a list buffer or the
-// sky-visibility table is copied again only when a new publication raises its flag; the light-array
-// prefix has no flag and keeps its every-frame copy. The wraps and the copies follow the module's
-// usual change detection and Retire contract.
-//
-// The light statistics (a42_recon.md §1): while `globalUniform.q2LightStatsMode` is not
-// Q2_LIGHT_STATS_DISABLED the direct raygen accumulates into and reads the per-cluster counters of
-// `LightManager`'s statistics buffer (Q2LightLists.hlsli:189-215, 312-358). The RHI list replaces
-// the legacy `LightManager::ResetLightStats` (`VulkanDevice.cpp:873-876`): the pass zeroes the
-// statistics slots the frame needs with the exact range that function fills
-// (`GetLightStatsClusterTarget` / `GetLightStatsClusterSize`, a prefix of 6,144 B per cluster), the
-// slot `frameId % LIGHT_STATS_SLOT_COUNT` always and the slots the lists have grown past what they
-// were last zeroed to. The fill is recorded on the set-6 statistics wrap with the automatic-barrier
-// pass (CopyDest before it, UnorderedAccess after it), and the pass mirrors the engine's cleared
-// bookkeeping itself, so the legacy path's state is untouched. The host runs the compose module's
-// gradient reproject before this pass when the engine's `fltEnable[0]` is raised (A4.5).
+// pending flags through `LightManager::ConsumeFrameCopies(frameIndex)`.
 //
 // Host contract (the skeleton wires the pass, the pass only records):
 //  - Record after the primary pass on the same list: the raygen reads the G-buffer the primary
 //    wrote into the same slot's images, and the NVRHI barriers between the two dispatches are what
 //    orders the writes before the reads.
-//  - Pass the frame's `frameId` and `lightStatsMode`, exactly the `ShGlobalUniform::frameId` and
-//    `ShGlobalUniform::q2LightStatsMode` the host wrote into the uniform this frame's raygen reads
-//    (`sky.uniform->GetData()->frameId` and `sky.uniform->GetData()->q2LightStatsMode`), so that
-//    the fill slot and the shader's slot agree: `frameId` is the engine counter, NOT `frameIndex`
-//    (the statistics rotate over LIGHT_STATS_SLOT_COUNT = 3 slots while MAX_FRAMES_IN_FLIGHT = 2).
-//    A mode of Q2_LIGHT_STATS_DISABLED (0) records no fill and leaves the statistics buffer to the
-//    same untouched path A4.2a had; any other mode makes the pass fill the slots the frame needs
-//    before the dispatch that writes them.
+//  - Pass the frame's `frameId` (`ShGlobalUniform::frameId`).
 //  - The gradient-sample image 115 follows the engine's switch (A4.5): when
-//    `globalUniform.fltEnable[0] >= 0.5` the direct raygen's gradient path reads image 115
-//    (`Q2LightLists.hlsli:141-154`), which the host's ordering has the compose module's reproject
-//    write before this pass; with the switch below 0.5 no reproject runs and the raygen keeps to
-//    the non-gradient path.
+//    `globalUniform.fltEnable[0] >= 0.5` the direct raygen's gradient path reads image 115,
+//    which the host's ordering has the compose module's reproject write before this pass.
 //  - Call ReleaseTargets() before Framebuffers::PrepareForSize destroys the framebuffer images.
 //
 // The pass is a no-op until Create succeeded and while an input is missing (no TLAS, no
@@ -194,11 +172,27 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
+    bool IsVolumeSplitReady() const
+    {
+        return volumeTracePipeline != nullptr && volumePrepareIndirectPipeline != nullptr &&
+               volumeShadePipeline != nullptr && volumeIntegratePipeline != nullptr;
+    }
+
+    void SetCubemapSource(RhiRtIndirectPass *pIndirectPass);
+    void SetLocalLightVolumes(uint32_t count, const QrLightVolumeLocal *pVolumes);
+    bool HasStagedLocalLightVolumes() const { return hasStagedLocalLightVolumes; }
+    uint32_t SetDirtyDynamicAabbs(const rhi::RhiAccelStructs::DirtyDynamicAabb *pAabbs, uint32_t count);
+    void GetLightVolumeAtlasParams(uint32_t outParams[4]) const;
 
     void SetCloudShadow(nvrhi::ITexture *texture, nvrhi::ISampler *sampler)
     {
         cloudShadowBinding.SetTexture(texture, sampler);
     }
+
+    nvrhi::IBindingLayout *GetCloudShadowLayout() const { return cloudShadowBinding.GetLayout(); }
+    nvrhi::IBindingSet *GetCloudShadowSet() const { return cloudShadowBinding.GetSet(); }
+    void BarrierRadianceCache(nvrhi::ICommandList *pCommandList) const;
+    void BarrierTransparencyFroxels(nvrhi::ICommandList *pCommandList) const;
 
     // The module's set-6 layout and one slot's light set, handed over read-only to the
     // indirect-lighting sibling (RhiRtIndirectPass, A4.3): that pass declares the same layout handle
@@ -210,31 +204,79 @@ public:
     // this object is created; GetLightSet returns null for a slot this pass has not rendered yet or
     // whose light wraps were just released (a light-buffer handle change, ReleaseTargets), which the
     // caller has to treat as "no light data for this frame" instead of binding it.
-    nvrhi::BindingLayoutHandle GetLightLayout() const { return lightLayout; }
-    nvrhi::BindingSetHandle GetLightSet(uint32_t frameIndex) const
+    //
+    // Each consumer names its access profile (RhiLightSetAccess.h): a binding is a UAV only in the
+    // profiles that write it and an SRV / sampled image everywhere else, so a reader pass carries
+    // no RW view of the light set and NVRHI records UAV -> ShaderResource transitions (the
+    // write-to-read barrier) before the first reader and back before the next writer. All
+    // profiles share the same wraps and buffers; the per-profile sets are rebuilt together with
+    // the writer set (LightVolumeWriter, the historical all-UAV set this module itself binds).
+    nvrhi::BindingLayoutHandle GetLightLayout(rhi::LightSetAccess access) const
     {
-        if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+        const uint32_t index = static_cast<uint32_t>(access);
+        return index < rhi::LIGHT_SET_ACCESS_COUNT ? lightLayouts[index] : nullptr;
+    }
+    nvrhi::BindingSetHandle GetLightSet(uint32_t frameIndex, rhi::LightSetAccess access) const
+    {
+        const uint32_t index = static_cast<uint32_t>(access);
+        if (frameIndex >= MAX_FRAMES_IN_FLIGHT || index >= rhi::LIGHT_SET_ACCESS_COUNT ||
+            targets[frameIndex].lightSet == nullptr)
         {
             return nullptr;
         }
-        return targets[frameIndex].lightSet;
+        return targets[frameIndex].lightSets[index];
     }
 
     // Prepares this frame's light set early, for the reflect/refract sibling, which records before
     // this pass in the frame and borrows the set at its own position 6 (the same shared-layout
-    // contract the indirect pass uses). The host calls it right before that pass, with the same
-    // 'frameId'/'lightStatsMode' it will pass to Render; Render's own call then finds the set
-    // prepared and records nothing twice. Returns false when the light buffers or a pending copy
+    // contract the indirect pass uses). Returns false when the light buffers or a pending copy
     // source are missing - the caller treats it as "no light data for this frame".
     bool EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t frameId,
-                        uint32_t lightStatsMode);
+                        nvrhi::IBuffer *pUniformBuffer = nullptr);
+    bool PrepareLightBuffersForFrame(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                     uint32_t frameId, nvrhi::IBuffer *pUniformBuffer);
+    void DispatchLightGridIfDirty(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                  uint32_t frameId);
+    void SetSubpassTimerSink(const rhi::SubpassTimerSink &sink) { subpassTimers = sink; }
+
+    bool ConfigureRestir(uint32_t width, uint32_t height, bool enabled);
+
+    bool ConfigureLightVolume(bool enabled, const float cameraPosition[3],
+                              uint32_t localVolumeCount, const float *localVolumeParams,
+                              uint32_t raysPerProbe, bool split);
+
+    void ConfigureRadianceCache(bool enabled, float cellSize, float lodDistance);
+
+    void ConfigureTransparencyFroxels(bool enabled, uint32_t probeCount);
+
+    void InvalidateScreenHistory();
+    void InvalidateWorldCaches();
+
+    void DispatchLightVolume(nvrhi::ICommandList *pCommandList,
+                             uint32_t frameIndex,
+                             nvrhi::rt::IAccelStruct *pTopLevel,
+                             nvrhi::IBuffer *pUniformBuffer,
+                             const RhiRtPrimaryPass::VertexData &vertexData);
+    bool DispatchLightVolumeTrace(nvrhi::ICommandList *pCommandList,
+                                  uint32_t frameIndex,
+                                  nvrhi::rt::IAccelStruct *pTopLevel,
+                                  nvrhi::IBuffer *pUniformBuffer,
+                                  const RhiRtPrimaryPass::VertexData &vertexData);
+    void DispatchLightVolumeShadeAndIntegrate(nvrhi::ICommandList *pCommandList,
+                                              uint32_t frameIndex,
+                                              nvrhi::rt::IAccelStruct *pTopLevel,
+                                              nvrhi::IBuffer *pUniformBuffer,
+                                              const RhiRtPrimaryPass::VertexData &vertexData);
+    bool PreTransitionGbuffersForAsyncOverlap(nvrhi::ICommandList *pCommandList,
+                                              uint32_t frameIndex,
+                                              const Framebuffers *pFramebuffers,
+                                              uint32_t width,
+                                              uint32_t height);
+    void RestoreGbuffersAfterAsyncOverlap(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
 
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtPrimaryPass::Render of the same slot. 'frameId' is the engine counter
-    // (`ShGlobalUniform::frameId`, i.e. sky.uniform->GetData()->frameId) and 'lightStatsMode' the
-    // ShGlobalUniform::q2LightStatsMode of the same uniform, both exactly as the host wrote them
-    // into this frame's uniform: the mode gates the statistics fill and the frame id picks the
-    // statistics slot (frameId % LIGHT_STATS_SLOT_COUNT, not frameIndex). 'pTopLevel' is the slot's
+    // (`ShGlobalUniform::frameId`). 'pTopLevel' is the slot's
     // top-level structure, 'pUniformBuffer' the engine's global uniform as a static constant-buffer
     // wrap (the same wrap the primary takes), 'vertexData' the seven set 3 buffers
     // ('RhiRtPrimaryPass::VertexData', the type is reused because the list is the same one the
@@ -271,7 +313,6 @@ public:
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 uint32_t frameId,
-                uint32_t lightStatsMode,
                 nvrhi::rt::IAccelStruct *pTopLevel,
                 nvrhi::IBuffer *pUniformBuffer,
                 const RhiRtPrimaryPass::VertexData &vertexData,
@@ -287,6 +328,12 @@ public:
     // so the pass survives a resize without a second Create.
     void ReleaseTargets();
 
+    uint64_t GetGridBuildDispatchCount() const { return gridBuildDispatchCount; }
+    uint64_t GetLightVolumeProbesByteSize() const
+    {
+        return lightVolumeProbes != nullptr ? lightVolumeProbes->getDesc().byteSize : 0u;
+    }
+
 private:
     rhi::RhiCloudShadowBinding cloudShadowBinding;
     // One entry per engine frame slot: every framebuffer image is a per-slot (swapped) image and the
@@ -296,15 +343,15 @@ private:
     // same handle-change rule.
     struct Target
     {
-        // Set 1: the 13 engine images (the .cpp's FRAMEBUFFER_BINDINGS table) the slot currently
+        // Set 1: the 20 engine images (the .cpp's FRAMEBUFFER_BINDINGS table) the slot currently
         // wraps and the set over them. The handles are kept in the form Render received them, not
         // as VkImages, because they are what the change detection compares; a change in any of them
         // or in the size means the engine re-created the framebuffers and the wraps and the set
         // have to follow.
-        uint64_t imageHandles[13] = {};
+        uint64_t imageHandles[20] = {};
         uint32_t width = 0;
         uint32_t height = 0;
-        nvrhi::TextureHandle framebufferTextures[13];
+        nvrhi::TextureHandle framebufferTextures[20];
         nvrhi::BindingSetHandle framebufferSet;
 
         // Set 0: the pointer is only the cache key that tells whether the set still addresses the
@@ -322,14 +369,23 @@ private:
         nvrhi::IBuffer *vertexBuffers[7] = {};
         nvrhi::BindingSetHandle vertexDataSet;
 
-        // Set 6: the eight device-local engine buffers as the slot wraps them (the raw handles are
-        // the key) and the set over the wraps, plus the seven copy-source wraps of this slot's
+        // Set 6: the ten device-local engine buffers as the slot wraps them (the raw handles
+        // are the key) and the set over the wraps, plus the six copy-source wraps of this slot's
         // pending light copies, keyed by their staging handles.
-        VkBuffer lightHandles[8] = {};
-        nvrhi::BufferHandle lightWraps[8];
+        VkBuffer lightHandles[10] = {};
+        nvrhi::BufferHandle lightWraps[10];
         nvrhi::BindingSetHandle lightSet;
-        VkBuffer lightStagingHandles[7] = {};
-        nvrhi::BufferHandle lightStagingWraps[7];
+        // One set per rhi::LightSetAccess profile over the same resources; lightSet aliases the
+        // LightVolumeWriter entry and stays the validity key (null = rebuild every profile).
+        nvrhi::BindingSetHandle lightSets[rhi::LIGHT_SET_ACCESS_COUNT];
+        VkBuffer lightStagingHandles[6] = {};
+        nvrhi::BufferHandle lightStagingWraps[6];
+
+        VkBuffer gridBuildHandles[7] = {};
+        nvrhi::BufferHandle gridObbWrap;
+        VkBuffer gridObbStagingHandle = VK_NULL_HANDLE;
+        nvrhi::BufferHandle gridObbStagingWrap;
+        nvrhi::BindingSetHandle gridBuildSet;
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
@@ -350,23 +406,58 @@ private:
     bool PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer);
     bool PrepareVertexDataSet(Target &target, const RhiRtPrimaryPass::VertexData &vertexData);
 
-    // Set 6 and this frame's light copies: wraps the five device-local engine buffers (re-wrapping
-    // when a handle changed), builds the set over the module's light layout, records one
+    // Set 6 and this frame's light copies: wraps the engine buffers (re-wrapping
+    // when a handle changed), builds the set over the module's light layout, and records one
     // copyBuffer per pending item of LightManager::GetFrameCopies(frameIndex) and consumes the
-    // flags it recorded, and records the light-statistics fill while 'lightStatsMode' is not 0.
+    // flags it recorded.
     // Returns false when an engine buffer or a pending copy source is missing.
-    bool PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex,
-                         uint32_t frameId, uint32_t lightStatsMode);
-
-    // The ranged statistics fill of the frame: it is recorded on the set-6 wrap of the engine's
-    // statistics buffer inside 'target' (the same wrap the binding set binds, which is what makes
-    // the automatic barriers cover the native fill) and on that buffer's raw handle 'statsBuffer'.
-    // Zeroes exactly the slots LightManager::ResetLightStats would zero for 'frameId', on the range
-    // the lists the device holds can name, and mirrors that function's statsClusterCleared in the
-    // pass. Does nothing while the mode is Q2_LIGHT_STATS_DISABLED.
-    void RecordLightStatsFill(nvrhi::ICommandList *pCommandList, const Target &target,
-                              VkBuffer statsBuffer, uint32_t frameIndex, uint32_t frameId,
-                              uint32_t lightStatsMode);
+    bool ValidateRenderInputs(nvrhi::rt::IAccelStruct *pTopLevel, const Framebuffers *pFramebuffers,
+                              nvrhi::IBuffer *pUniformBuffer,
+                              const RhiRtPrimaryPass::VertexData &vertexData);
+    void DispatchDirectRayTracing(nvrhi::ICommandList *pCommandList, nvrhi::rt::State &state,
+                                  uint32_t width, uint32_t height) const;
+    bool PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex);
+    bool CreatePassLayouts();
+    bool CreateTargetLightSet(Target &target);
+    void ReleaseLightSetVariants(Target &target, bool retire);
+    bool RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex);
+    void RecordFrameGridObbCopy(nvrhi::ICommandList *pCommandList, Target &target,
+                                VkBuffer obbStaging, uint64_t obbCopySize, uint32_t frameIndex);
+    bool CreateGridBuildPipeline();
+    bool PrepareGridBuildSet(Target &target);
+    void BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t frameIndex);
+    bool CreateRestirReservoir(uint64_t elementCount);
+    void ReleaseRestirReservoir();
+    void InvalidateLightSets();
+    bool CreateUavBuffer(uint64_t byteSize, uint32_t stride, const char *pDebugName,
+                         nvrhi::BufferHandle &outBuffer);
+    bool EnsureLightVolumeHitsCapacity(uint64_t desiredHitCount);
+    bool EnsureOctahedralAtlasCapacity(uint32_t localCount);
+    bool EnsureTransparencyFroxelsCapacity(uint32_t desiredProbes);
+    bool CreateIdTech8PassBuffers();
+    bool CreateRayTracingPipelines();
+    bool BuildRayTracingPipeline(const nvrhi::ShaderHandle &shader, const char *pExportName,
+                                 nvrhi::IBindingLayout *pSet1Layout,
+                                 nvrhi::rt::PipelineHandle &outPipeline,
+                                 nvrhi::rt::ShaderTableHandle &outTable);
+    void CreateVolumeComputePipelines();
+    void CreateVolumeTracePipeline();
+    void CreateVolumeIntegratePipeline();
+    bool EnsureFramebufferTarget(Target &target, uint32_t frameIndex,
+                                 const Framebuffers *pFramebuffers,
+                                 uint32_t width, uint32_t height);
+    void ClearLocalLightVolumeProbes(nvrhi::ICommandList *pCommandList);
+    void ClearPendingOwnedLightBuffers(nvrhi::ICommandList *pCommandList);
+    void UpdateLocalLightVolumes(uint32_t localCount, const float *localVolumeParams);
+    void StreamAndScheduleLightVolumes(const float cameraPosition[3]);
+    void UpdateLightVolumeOrigin(const float cameraPosition[3]);
+    uint32_t GetActiveLightVolumeProbeCount() const;
+    bool CanDispatchLightVolume(nvrhi::ICommandList *pCommandList,
+                                uint32_t frameIndex,
+                                nvrhi::rt::IAccelStruct *pTopLevel,
+                                nvrhi::IBuffer *pUniformBuffer,
+                                const RhiRtPrimaryPass::VertexData &vertexData) const;
+    void BarrierLightVolumeOutputs(nvrhi::ICommandList *pCommandList);
 
     nvrhi::IDevice *device = nullptr;
     PrintFunction print;
@@ -383,6 +474,9 @@ private:
     // The five engine blobs. The raygen needs no specialization (measured: the module declares no
     // SpecId), so the base module is what the pipeline uses.
     nvrhi::ShaderHandle raygenShader;
+    // Direct ReSTIR dispatch 1 (initial candidates + canonical shadow test + temporal reuse),
+    // recorded before raygenShader whenever the reservoirs are allocated.
+    nvrhi::ShaderHandle restirInitialShader;
     nvrhi::ShaderHandle missShader;
     nvrhi::ShaderHandle shadowMissShader;
     nvrhi::ShaderHandle closestHitShader;
@@ -393,6 +487,93 @@ private:
     // items). Every other layout is the primary's.
     nvrhi::BindingLayoutHandle framebufferLayout;
     nvrhi::BindingLayoutHandle lightLayout;
+    nvrhi::BindingLayoutHandle lightLayouts[rhi::LIGHT_SET_ACCESS_COUNT];
+    nvrhi::BindingLayoutHandle gridBuildLayout;
+    nvrhi::ComputePipelineHandle gridBuildPipeline;
+    uint64_t builtGridRevision = 0;
+    uint64_t gridBuildDispatchCount = 0;
+    bool     gpuGridDisabledCleared = false;
+
+    nvrhi::BufferHandle restirReservoir;
+    uint64_t restirReservoirElements = 0;
+    uint32_t restirWidth = 0;
+    uint32_t restirHeight = 0;
+    bool     restirEnabled = false;
+    bool     restirRequested = false;
+    bool     restirReservoirClearPending = false;
+
+    RhiRtIndirectPass *cubemapSource = nullptr;
+
+    nvrhi::BufferHandle lightVolumeProbes;
+    nvrhi::BufferHandle lightVolumeHits;
+    nvrhi::BufferHandle wrcActiveCells;
+    nvrhi::BufferHandle wrcIndirectArgs;
+    nvrhi::BufferHandle wrcDispatchArgsBuf;
+    nvrhi::BufferHandle lightVolumeLocalBuf;
+    nvrhi::BufferHandle dirtyAabbsBuf;
+    nvrhi::TextureHandle lightVolumeOctaColor;
+    nvrhi::TextureHandle lightVolumeOctaVis;
+    uint64_t lightVolumeHitsByteSize = 0;
+    uint32_t lightVolumeOctaLocalSlots = 0;
+    uint32_t lightVolumeAtlasWidth = 0;
+    uint32_t lightVolumeAtlasHeight = 0;
+    uint32_t lightVolumeMaxAllocatedProbes = 0;
+    bool     lightVolumeOctaClearPending = false;
+    nvrhi::ShaderHandle volumeTraceShader;
+    nvrhi::ShaderHandle volumePrepareIndirectShader;
+    nvrhi::ShaderHandle volumeShadeShader;
+    nvrhi::ShaderHandle volumeIntegrateShader;
+    nvrhi::ComputePipelineHandle volumeTracePipeline;
+    nvrhi::ComputePipelineHandle volumePrepareIndirectPipeline;
+    nvrhi::ComputePipelineHandle volumeShadePipeline;
+    nvrhi::ComputePipelineHandle volumeIntegratePipeline;
+    struct LocalSlotBox
+    {
+        float    origin[3] = {};
+        float    halfExtents[3] = {};
+        uint32_t tagSalt = 0u;
+        bool     occupied = false;
+    };
+
+    float    lightVolumeTeleportAnchor[3] = {};
+    float    lightVolumePrevCamera[3] = {};
+    bool     lightVolumePrevCameraValid = false;
+    uint32_t lightVolumeCameraCutAge = 1000u;
+    uint32_t lightVolumeCascadeTick = 0u;
+    uint32_t lightVolumeLocalRoundRobin = 0u;
+    uint32_t lightVolumeLocalCount = 0;
+    uint32_t lightVolumeActiveSlotSpan = 0;
+    uint32_t lightVolumeRaysPerProbe = 16u;
+    QrLightVolumeLocal lightVolumeAuthoredStaging[QR_LIGHT_VOLUME_MAX_LOCAL] = {};
+    int32_t  lightVolumeSlotAuthored[QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL] = {};
+    uint32_t lightVolumeSlotAge[QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL] = {};
+    LocalSlotBox lightVolumeActiveSlots[QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL] = {};
+    float    lightVolumeGpuLocalUpload[QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL * 2 + 1][4] = {};
+    uint32_t lightVolumeDirtySlotMask = 0u;
+    bool     hasStagedLocalLightVolumes = false;
+    bool     lightVolumeLocalUploadPending = false;
+    rhi::RhiAccelStructs::DirtyDynamicAabb dirtyDynamicAabbs[rhi::RhiAccelStructs::kMaxDirtyDynamicAabbs] = {};
+    uint32_t dirtyDynamicAabbCount = 0;
+    bool     lightVolumeEnabled = false;
+    bool     lightVolumeSplitEnabled = false;
+    bool     lightVolumeTeleportAnchorValid = false;
+    bool     lightVolumeClearPending = false;
+    bool     lightVolumeLocalClearPending = false;
+    bool     lightVolumeHitsClearPending = false;
+
+    nvrhi::BufferHandle radianceCache;
+    nvrhi::BufferHandle radianceCacheActiveTags;
+    bool     radianceCacheClearPending = false;
+    bool     radianceCacheActiveTagsClearPending = false;
+    bool     radianceCacheParamsInitialized = false;
+    float    radianceCacheCellSizePrev = 0.0f;
+    float    radianceCacheLodDistancePrev = 0.0f;
+
+    nvrhi::BufferHandle transparencyFroxels;
+    uint32_t transparencyFroxelProbeCount = 96u * 54u * 48u;
+    uint32_t allocatedFroxelProbes = 0;
+    bool     transparencyFroxelsEnabled = false;
+    bool     transparencyFroxelsClearPending = false;
 
     // The frame id each slot's set 6 was prepared for: one preparation per frame, whether
     // EnsureLightSet (the reflect/refract sibling asking early) or Render made it.
@@ -403,20 +584,12 @@ private:
     // hit groups. Both are created once; the table is uncached, so the backend bakes it per list.
     nvrhi::rt::PipelineHandle pipeline;
     nvrhi::rt::ShaderTableHandle shaderTable;
+    // The same pipeline layout and SBT around the ReSTIR initial/temporal raygen.
+    nvrhi::rt::PipelineHandle restirInitialPipeline;
+    nvrhi::rt::ShaderTableHandle restirInitialShaderTable;
 
     // One entry per engine frame slot (MAX_FRAMES_IN_FLIGHT, Common.h:31).
     Target targets[MAX_FRAMES_IN_FLIGHT];
-
-    /* The rotating slots of the engine's light-statistics buffer and this pass's mirror of what
-       LightManager::statsClusterCleared holds: the RHI fills the slots without telling the engine,
-       so the mirror has to live here, one entry per statistics slot and independent of the
-       two-entry frame-slot Target array (three statistics slots against MAX_FRAMES_IN_FLIGHT = 2).
-       The constant is LightManager::LIGHT_STATS_SLOT_COUNT; this header keeps the engine headers
-       out, so it stands here and the .cpp asserts that the two agree. The entries are zero - every
-       slot is filled - until the pass fills one, and they are dropped when the engine's statistics
-       buffer handle changes, because a re-created buffer holds no counters this pass zeroed. */
-    static constexpr uint32_t LIGHT_STATS_SLOT_COUNT = 3;
-    uint32_t statsClusterCleared[LIGHT_STATS_SLOT_COUNT] = {};
 
     // One-shot warnings for the inputs that can legitimately be missing for a few frames or are a
     // permanent host-side mistake.
@@ -428,8 +601,11 @@ private:
     bool warnedBadVertexData = false;
     bool warnedMissingLights = false;
     bool warnedMissingLightStaging = false;
+    bool warnedRestirUnavailable = false;
 
     bool created = false;
+    bool gbuffersPreTransitioned = false;
+    rhi::SubpassTimerSink subpassTimers;
 };
 
 }

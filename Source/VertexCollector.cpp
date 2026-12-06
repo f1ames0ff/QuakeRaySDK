@@ -398,6 +398,7 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
 
     assert( stagingVertBuffer.IsMapped() );
     CopyDataToStaging( info, vertIndex, waterNormalsPreSmoothed );
+    RecordLocalBounds( geomFlags, info, vertIndex );
 
     if( useIndices )
     {
@@ -557,6 +558,28 @@ void VertexCollector::CopyDataToStaging(const QrGeometryUploadInfo &info, uint32
     }
 }
 
+void VertexCollector::RecordLocalBounds( VertexCollectorFilterTypeFlags geomFlags,
+                                         const QrGeometryUploadInfo&    info,
+                                         uint32_t                       vertIndex )
+{
+    using FT = VertexCollectorFilterTypeFlagBits;
+    // Cache local-space AABB + centroid in system RAM while info.pVertices is hot in L1 cache so
+    // UpdateDirtyDynamicAabbs never reads back from uncached write-combined staging memory.
+    const bool trackLocalBounds =
+        ( geomFlags & ( FT::CF_DYNAMIC | FT::CF_STATIC_MOVABLE ) ) != 0 &&
+        ( geomFlags & ( FT::PV_FIRST_PERSON | FT::PV_FIRST_PERSON_VIEWER ) ) == 0;
+    if( !trackLocalBounds || info.vertexCount == 0u )
+    {
+        return;
+    }
+    const rhi::DynamicDirtyLocalBounds bounds =
+        rhi::ComputeDynamicDirtyLocalBounds( info.pVertices, info.vertexCount );
+    if( bounds.valid )
+    {
+        localBounds.push_back( { vertIndex, info.vertexCount, bounds } );
+    }
+}
+
 void VertexCollector::EndCollecting()
 {
 }
@@ -570,6 +593,7 @@ void VertexCollector::Reset()
 
     simpleIndexToTransformIndex.clear();
     pendingTexCoordUpdates.clear();
+    localBounds.clear();
 
     materialDependencies.clear();
 
@@ -816,6 +840,25 @@ void VertexCollector::UpdateTexCoords( uint32_t                     simpleIndex,
 const ShVertex *VertexCollector::GetStagingVertexData() const
 {
     return mappedVertexData;
+}
+
+const rhi::DynamicDirtyLocalBounds *VertexCollector::FindLocalBounds(uint32_t baseVertexIndex,
+                                                                     uint32_t vertexCount) const
+{
+    if (vertexCount == 0u || baseVertexIndex == UINT32_MAX || localBounds.empty())
+    {
+        return nullptr;
+    }
+    const auto it = std::lower_bound(
+        localBounds.begin(),
+        localBounds.end(),
+        baseVertexIndex,
+        [](const LocalBoundsEntry &e, uint32_t target) { return e.baseVertexIndex < target; });
+    if (it != localBounds.end() && it->baseVertexIndex == baseVertexIndex && it->vertexCount == vertexCount)
+    {
+        return &it->bounds;
+    }
+    return nullptr;
 }
 
 void VertexCollector::ConsumePendingTexCoordUpdates( std::vector< TexCoordUpdateRange >& outRanges )

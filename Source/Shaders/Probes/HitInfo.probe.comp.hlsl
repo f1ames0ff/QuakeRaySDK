@@ -110,16 +110,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float depthLinear;
     float screenEmission;
     uint emissionBlendCode;
+    float pomRayDist = 0.0;
 
     const ShHitInfo hPrim = getHitInfoPrimaryRay(
-        pl, dir, dir, dir, motion, motionDepthLinear, gradDepth, depthNDC, depthLinear, screenEmission, emissionBlendCode);
+        pl, dir, dir, dir, motion, motionDepthLinear, gradDepth, depthNDC, depthLinear, screenEmission, emissionBlendCode, pomRayDist);
 
     v += hPrim.albedo.x + hPrim.metallic + hPrim.normal.y + hPrim.roughness + hPrim.normalGeom.z +
          hPrim.emission + hPrim.hitPosition.x + float(hPrim.instCustomIndex) +
          float(hPrim.geometryInstanceFlags) + float(hPrim.portalIndex) + float(hPrim.cluster) +
          hPrim.transparency;
     v += motion.x + motionDepthLinear + gradDepth.y + depthNDC + depthLinear + screenEmission +
-         float(emissionBlendCode);
+         float(emissionBlendCode) + pomRayDist;
 
     // HITINFO_INL_RFL: the same hit through a cone, with the virtual position that keeps the motion
     // of a reflection stable

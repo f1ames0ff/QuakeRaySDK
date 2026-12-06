@@ -159,10 +159,9 @@ void main(
     }
 
     const uint cluster = p.meta.z;
+    const uint safeCluster = (cluster != 0u && cluster != 0xFFFFFFFFu) ? cluster : 0xFFFFFFFFu;
     float sunVis3d = 0.0;
-    const float3 direct3d = (cluster != 0u && cluster != 0xFFFFFFFFu)
-        ? smokeLightAtEx(particleCenter, cluster, 0.0, 0.55, 0.0, sunVis3d)
-        : (float3)0.08;
+    const float3 direct3d = smokeLightAtEx(particleCenter, safeCluster, 0.0, 0.55, 0.0, sunVis3d);
 
     outColor       = col;
     outUv          = corner;

@@ -20,6 +20,7 @@
 #include "Smoke.hlsli"
 #include "Q2ClusterLights.hlsli"
 #include "SmokeLight.hlsli"
+#include "TransparencyFroxels.hlsli"
 #include "VolumetricSmokeCommon.hlsli"
 
 // Like DESC_SET_RANDOM in RaygenPrimary.hlsli this is the position itself: the reflect/refract
@@ -182,19 +183,27 @@ bool intersectParticleTriangle(const ShParticleProxy proxy, const float3 origin,
     return true;
 }
 
+// The screen-space ambient of the raster fragments (the LF ping at the pane's pixel) - the
+// indirect half of the fallback lighting. The froxel is not folded in here: the callers replace
+// direct + this ambient with the froxel exactly once (TransparencyFroxels.hlsli).
 float3 particleProxyAmbient(const int2 cbPix)
 {
-    const int2 lfPix = int2(clamp(cbPix / Q2_GRAD_DWN, (int2)0,
-                                  int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN -
-                                      (int2)1));
+    float3 ambient = (float3)0.0;
+    if (globalUniform.finalGatherParams.x == 0u)
+    {
+        const int2 lfPix = int2(clamp(cbPix / Q2_GRAD_DWN, (int2)0,
+                                      int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN -
+                                          (int2)1));
 
-    Q2SH lf;
-    lf.shY = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0));
-    lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy;
-    lf.shY /= Q2_STORAGE_SCALE_LF;
-    lf.CoCg /= Q2_STORAGE_SCALE_LF;
+        Q2SH lf;
+        lf.shY = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0));
+        lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy;
+        lf.shY /= Q2_STORAGE_SCALE_LF;
+        lf.CoCg /= Q2_STORAGE_SCALE_LF;
 
-    return q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+        ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
+    }
+    return ambient;
 }
 
 // The one inline query of the pixel: the same shadow-ray flags-and-commit shape SmokeLight.hlsli
@@ -311,10 +320,27 @@ ShParticleHit traceParticleProxy(const float3 origin, const float3 dir, const fl
     }
     else
     {
+        // The raster sprite's single-count froxel contract (SmokeLight.hlsli), viewed along the
+        // traced ray: lerp(direct + ambient, froxel, weight), the froxel weighted with the mean of
+        // the direct and ambient gains it stands in for.
         const float3 normDir = normalize(dir);
-        const float3 lighting = smokeLightAt(origin + t * normDir, proxy.cluster, 0.0,
-                                             proxy.direct, 0.0);
-        const float3 factor = proxy.gain * max(lighting + particleProxyAmbient(cbPix), (float3)proxy.lightFloor);
+        const float3 hitPos = origin + t * normDir;
+        const float3 toViewer = -normDir;
+        float3 froxel;
+        bool debugGreen;
+        const float froxelBlend = smokeFroxelSample(hitPos, toViewer, froxel, debugGreen);
+        float3 direct = (float3)0.0;
+        if (froxelBlend < SMOKE_FROXEL_SKIP_DIRECT)
+        {
+            direct = smokeDirectLightAt(hitPos, proxy.cluster, 0.0, toViewer) * proxy.direct;
+        }
+        float3 lighting = lerp(direct + particleProxyAmbient(cbPix),
+                               froxel * smokeFroxelGain(proxy.direct, SMOKE_AMBIENT_GAIN), froxelBlend);
+        if (debugGreen)
+        {
+            lighting += float3(0.0, 10.0, 0.0);
+        }
+        const float3 factor = proxy.gain * max(lighting, (float3)proxy.lightFloor);
         rgb = texel.rgb * vertexColor.rgb * factor;
     }
 
@@ -499,8 +525,12 @@ void q2TraceVolumetricSmokeSegment(const float3 origin,
                 lit.localColorAndParam[2].w);
             const float3 sunDir = dot(rawSun, rawSun) > 1e-6 ? normalize(rawSun) : float3(0.0, 0.0, 1.0);
             const float scatterAlbedo = max(smokeReflParams.scatterAlbedo, 0.05);
-            const float3 stepGi =
-                reflGi * smokeUnpackColor(puff.packedColor) * lerp(0.55, 1.15, detailValue) * scatterAlbedo;
+            // lit.ambientIrradiance already carries the froxel-consistent indirect (Light Volume)
+            // with weight .w (CmSmokeLight); the screen-space GI only fills the legacy share, so
+            // the indirect light is not counted twice in reflections.
+            const float legacyGiShare = 1.0 - saturate(lit.ambientIrradiance.w);
+            const float3 stepGi = reflGi * smokeUnpackColor(puff.packedColor) *
+                                  (lerp(0.55, 1.15, detailValue) * scatterAlbedo * legacyGiShare);
             const float3 stepRadiance = stepGi + smokeShadePuffPoint(
                 puff, lit, toViewer, sunDir, sigmaT * minRad * 0.35, detailValue,
                 smokeReflParams.anisotropyG, smokeReflParams.multiScatterAtten, smokeReflParams.scatterAlbedo);

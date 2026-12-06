@@ -1122,7 +1122,6 @@ struct ParsedBspLeafTable
     std::vector<QrFloat3D> mins;
     std::vector<QrFloat3D> maxs;
     std::vector<int32_t> contents;
-    std::vector<int32_t> visOffsets;
     QrFloat3D allMins = {};
     QrFloat3D allMaxs = {};
     QrFloat3D openMins = {};
@@ -1164,14 +1163,12 @@ uint8_t ClusterFlagsForContents(int32_t contents)
 void ReadBspLeafTable(const std::vector<uint8_t> &bytes, const BspLump lumps[15], size_t leafCount,
                       const BspFormat &format, ParsedBspLeafTable &out)
 {
-    const BspLump &visLump = lumps[4];
     const BspLump &leafLump = lumps[10];
     const BspLump &modelLump = lumps[14];
 
     out.mins.resize(leafCount);
     out.maxs.resize(leafCount);
     out.contents.assign(leafCount, kBspContentsSolid);
-    out.visOffsets.assign(leafCount, -1);
     out.visLeafs = uint32_t(leafCount);
 
     if (LumpFits(modelLump, bytes.size(), 64) && modelLump.length >= 64)
@@ -1201,21 +1198,10 @@ void ReadBspLeafTable(const std::vector<uint8_t> &bytes, const BspLump lumps[15]
         {
             ExpandBounds(out.mins[i], out.maxs[i], out.openMins, out.openMaxs, out.hasOpenBounds);
         }
-
-        if (visLump.length > 0 && i < out.worldLeafLimit)
-        {
-            const int32_t visOfs = ReadLittleEndian<int32_t>(bytes, offset + 4);
-
-            if (visOfs >= 0 && size_t(visOfs) < visLump.length)
-            {
-                out.visOffsets[i] = visOfs;
-            }
-        }
     }
 }
 
-void BuildWorldClustersIdentity(const std::vector<uint8_t> &bytes, const BspLump &visLump,
-                                const ParsedBspLeafTable &table, EditorWorldClusters &clusters)
+void BuildWorldClustersIdentity(const ParsedBspLeafTable &table, EditorWorldClusters &clusters)
 {
     const size_t leafCount = table.contents.size();
 
@@ -1225,9 +1211,6 @@ void BuildWorldClustersIdentity(const std::vector<uint8_t> &bytes, const BspLump
     clusters.flags.assign(leafCount + 1, QR_WORLD_CLUSTER_SOLID_BIT);
     clusters.contents = table.contents;
     clusters.leafCluster.assign(leafCount, 0);
-    clusters.visData.clear();
-    clusters.visOffsets.clear();
-    clusters.pvsRowBytes = 0;
 
     for (size_t i = 1; i < leafCount; i++)
     {
@@ -1244,22 +1227,6 @@ void BuildWorldClustersIdentity(const std::vector<uint8_t> &bytes, const BspLump
         clusters.mins[cluster] = table.allMins;
         clusters.maxs[cluster] = table.allMaxs;
         clusters.flags[cluster] = QR_WORLD_CLUSTER_SOLID_BIT;
-    }
-
-    if (visLump.length == 0 || leafCount <= 1)
-    {
-        return;
-    }
-
-    const uint32_t rowBytes = (table.visLeafs + 7u) / 8u;
-    clusters.pvsRowBytes = rowBytes;
-    clusters.visData.assign(visLump.length + size_t(rowBytes) + 2u, 0xFF);
-    std::memcpy(clusters.visData.data(), bytes.data() + visLump.offset, visLump.length);
-    clusters.visOffsets.assign(clusters.mins.size(), -1);
-
-    for (size_t i = 1; i < table.worldLeafLimit; i++)
-    {
-        clusters.visOffsets[i] = table.visOffsets[i];
     }
 }
 
@@ -1357,94 +1324,8 @@ void BuildClusterGridSpec(const ParsedBspLeafTable &table, ClusterGridSpec &grid
     }
 }
 
-void ProjectVisBits(uint8_t bits, uint32_t byteIndex, uint32_t visLeafs,
-                    const std::vector<uint32_t> &leafCluster, std::vector<uint8_t> &outRow)
-{
-    for (uint32_t k = 0; k < 8u; k++)
-    {
-        const uint32_t leaf = (byteIndex << 3u) + k + 1u;
-
-        if ((bits & (1u << k)) == 0 || leaf > visLeafs || size_t(leaf) >= leafCluster.size())
-        {
-            continue;
-        }
-
-        const uint32_t targetCluster = leafCluster[leaf];
-
-        if (targetCluster == 0)
-        {
-            continue;
-        }
-
-        const uint32_t bit = targetCluster - 1u;
-
-        if ((bit >> 3u) < outRow.size())
-        {
-            outRow[bit >> 3u] |= uint8_t(1u << (bit & 7u));
-        }
-    }
-}
-
-void ProjectVisRow(const uint8_t *compressed, size_t avail, uint32_t leafRowBytes,
-                   uint32_t visLeafs, const std::vector<uint32_t> &leafCluster,
-                   std::vector<uint8_t> &outRow)
-{
-    const size_t inLimit = std::min(avail, size_t(leafRowBytes) * 2u);
-    size_t in = 0;
-
-    for (uint32_t b = 0; b < leafRowBytes && in < inLimit;)
-    {
-        const uint8_t bits = compressed[in++];
-
-        if (bits != 0)
-        {
-            ProjectVisBits(bits, b, visLeafs, leafCluster, outRow);
-            b++;
-            continue;
-        }
-
-        if (in >= inLimit)
-        {
-            return;
-        }
-
-        uint32_t run = compressed[in++];
-
-        if (run > leafRowBytes - b)
-        {
-            run = leafRowBytes - b;
-        }
-
-        b += run;
-    }
-}
-
-void AppendCompressedVisRow(const std::vector<uint8_t> &row, std::vector<uint8_t> &visData)
-{
-    for (size_t i = 0; i < row.size();)
-    {
-        if (row[i] != 0)
-        {
-            visData.push_back(row[i++]);
-            continue;
-        }
-
-        size_t run = 0;
-
-        while (i + run < row.size() && run < 255u && row[i + run] == 0)
-        {
-            run++;
-        }
-
-        visData.push_back(0);
-        visData.push_back(uint8_t(run));
-        i += run;
-    }
-}
-
 void PopulateGridCells(const ParsedBspLeafTable &table, const ClusterGridSpec &grid,
-                       EditorWorldClusters &clusters, std::vector<int32_t> &cellLeafStart,
-                       std::vector<uint32_t> &cellMembers)
+                       EditorWorldClusters &clusters)
 {
     const size_t leafCount = table.contents.size();
     const size_t numClusters = size_t(grid.numCells) + 1u;
@@ -1489,32 +1370,6 @@ void PopulateGridCells(const ParsedBspLeafTable &table, const ClusterGridSpec &g
         cellCounts[size_t(cell)]++;
     }
 
-    cellLeafStart.assign(size_t(grid.numCells) + 1u, 0);
-    int32_t totalMembers = 0;
-
-    for (int32_t cell = 0; cell < grid.numCells; cell++)
-    {
-        cellLeafStart[size_t(cell)] = totalMembers;
-        totalMembers += cellCounts[size_t(cell)];
-    }
-
-    cellLeafStart[size_t(grid.numCells)] = totalMembers;
-    cellMembers.assign(size_t(totalMembers), 0);
-    std::vector<int32_t> filled(size_t(grid.numCells), 0);
-
-    for (size_t i = 1; i < table.worldLeafLimit; i++)
-    {
-        if (table.contents[i] == kBspContentsSolid)
-        {
-            continue;
-        }
-
-        const size_t cell = size_t(clusters.leafCluster[i] - 1u);
-        const size_t slot = size_t(cellLeafStart[cell]) + size_t(filled[cell]);
-        cellMembers[slot] = uint32_t(i);
-        filled[cell]++;
-    }
-
     for (int32_t cell = 0; cell < grid.numCells; cell++)
     {
         if (cellCounts[size_t(cell)] == 0)
@@ -1529,77 +1384,11 @@ void PopulateGridCells(const ParsedBspLeafTable &table, const ClusterGridSpec &g
     clusters.flags[0] = QR_WORLD_CLUSTER_SOLID_BIT;
 }
 
-void BuildGridVisibility(const std::vector<uint8_t> &bytes, const BspLump &visLump,
-                         const ParsedBspLeafTable &table, int32_t numCells,
-                         const std::vector<int32_t> &cellLeafStart,
-                         const std::vector<uint32_t> &cellMembers, EditorWorldClusters &clusters)
-{
-    clusters.visData.clear();
-    clusters.visOffsets.clear();
-    clusters.pvsRowBytes = 0;
-
-    if (visLump.length == 0 || numCells <= 0)
-    {
-        return;
-    }
-
-    const uint32_t numClusters = uint32_t(clusters.mins.size());
-    const uint32_t clusterRowBytes = (numClusters + 7u) / 8u;
-    const uint32_t leafRowBytes = (table.visLeafs + 7u) / 8u;
-
-    clusters.pvsRowBytes = clusterRowBytes;
-    clusters.visOffsets.assign(numClusters, -1);
-
-    std::vector<uint8_t> row(clusterRowBytes, 0);
-
-    for (int32_t cell = 0; cell < numCells; cell++)
-    {
-        const int32_t start = cellLeafStart[size_t(cell)];
-        const int32_t end = cellLeafStart[size_t(cell) + 1u];
-
-        if (start >= end)
-        {
-            continue;
-        }
-
-        std::fill(row.begin(), row.end(), 0);
-        bool haveRow = false;
-
-        for (int32_t idx = start; idx < end; idx++)
-        {
-            const int32_t visOfs = table.visOffsets[cellMembers[size_t(idx)]];
-
-            if (visOfs < 0 || size_t(visOfs) >= visLump.length)
-            {
-                continue;
-            }
-
-            ProjectVisRow(bytes.data() + visLump.offset + size_t(visOfs),
-                          visLump.length - size_t(visOfs), leafRowBytes, table.visLeafs,
-                          clusters.leafCluster, row);
-            haveRow = true;
-        }
-
-        if (haveRow)
-        {
-            clusters.visOffsets[size_t(cell) + 1u] = int32_t(clusters.visData.size());
-            AppendCompressedVisRow(row, clusters.visData);
-        }
-    }
-
-    clusters.visData.resize(clusters.visData.size() + size_t(clusterRowBytes) + 2u, 0xFF);
-}
-
-void BuildWorldClustersGrid(const std::vector<uint8_t> &bytes, const BspLump &visLump,
-                            const ParsedBspLeafTable &table, EditorWorldClusters &clusters)
+void BuildWorldClustersGrid(const ParsedBspLeafTable &table, EditorWorldClusters &clusters)
 {
     ClusterGridSpec grid;
     BuildClusterGridSpec(table, grid);
-
-    std::vector<int32_t> cellLeafStart;
-    std::vector<uint32_t> cellMembers;
-    PopulateGridCells(table, grid, clusters, cellLeafStart, cellMembers);
-    BuildGridVisibility(bytes, visLump, table, grid.numCells, cellLeafStart, cellMembers, clusters);
+    PopulateGridCells(table, grid, clusters);
 }
 
 bool ParseBspTreeAndVis(const std::vector<uint8_t> &bytes, const BspLump lumps[15],
@@ -1624,11 +1413,11 @@ bool ParseBspTreeAndVis(const std::vector<uint8_t> &bytes, const BspLump lumps[1
 
     if (leafCount < kWorldClusterMax)
     {
-        BuildWorldClustersIdentity(bytes, lumps[4], table, scene.worldClusters);
+        BuildWorldClustersIdentity(table, scene.worldClusters);
     }
     else
     {
-        BuildWorldClustersGrid(bytes, lumps[4], table, scene.worldClusters);
+        BuildWorldClustersGrid(table, scene.worldClusters);
     }
 
     return true;
@@ -1688,7 +1477,7 @@ uint32_t ResolveLightCluster(const EditorScene &scene, const float origin[3])
 
     if (scene.nodes.empty() || clusters.numLeafs == 0)
     {
-        return QR_CLUSTER_LIGHT_NO_CLUSTER;
+        return QR_CLUSTER_NONE;
     }
 
     auto usableLeaf = [&clusters](int32_t leaf) {
@@ -1726,7 +1515,7 @@ uint32_t ResolveLightCluster(const EditorScene &scene, const float origin[3])
         }
     }
 
-    return QR_CLUSTER_LIGHT_NO_CLUSTER;
+    return QR_CLUSTER_NONE;
 }
 
 // RT_SurfaceCentroidLeaf: a surface belongs to the leaf just outside its own face, probed at
@@ -3378,7 +3167,7 @@ void AppendAliasModelInstance(const ParsedAliasModel &mdl, const EntityModelSpec
     const std::vector<AliasPoseVertex> &pose = mdl.framePoses[frameIndex];
     const uint32_t entityCluster = ResolveSurfaceCluster(scene, spec.origin, kAnorms[5]);
     const uint32_t cluster = entityCluster != 0 ? entityCluster : ResolveLightCluster(scene, spec.origin);
-    const uint32_t resolvedCluster = cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? 0 : cluster;
+    const uint32_t resolvedCluster = cluster == QR_CLUSTER_NONE ? 0 : cluster;
 
     EditorAliasInstance instance;
     instance.className = spec.className;

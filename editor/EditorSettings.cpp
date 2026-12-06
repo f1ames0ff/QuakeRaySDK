@@ -306,6 +306,30 @@ void PopulatePostEffectParams(const EditorRenderSettings &settings, EditorFrameP
     out.postEffects.localExposure = Clamp(settings.localExposure, 0.0f, 1.0f);
 }
 
+void PopulateIdTech8IlluminationParams(const EditorRenderSettings &settings, QrDrawFrameIlluminationParams &illum)
+{
+    illum.idTech8Configured = QR_TRUE;
+    illum.lightGridEnabled = settings.lightGrid ? 1u : 0u;
+    illum.restirGiEnabled = settings.restirGi ? 1u : 0u;
+    illum.lightVolumeEnabled = settings.lightVolume ? 1u : 0u;
+    illum.lightVolumeWeight = Clamp(settings.lightVolumeWeight, 0.0f, 1.0f);
+    illum.lightVolumeRays = uint32_t(std::clamp(settings.lightVolumeRays, 16, 64));
+    illum.radianceCacheEnabled = settings.radianceCache ? 1u : 0u;
+    illum.radianceCacheSplitEnabled = settings.radianceCacheSplit ? 1u : 0u;
+    illum.radianceCacheCellSize = std::max(settings.radianceCacheCellSize, 0.01f);
+    illum.radianceCacheLodDistance = std::max(settings.radianceCacheLodDistance, 1.0f);
+    illum.radianceCacheAge = std::max(settings.radianceCacheAge, 0.0f);
+    illum.transparencyFroxelEnabled = settings.transparencyFroxel ? 1u : 0u;
+    illum.transparencyFroxelQuality = uint32_t(std::clamp(settings.transparencyFroxelQuality, 0, 2));
+    illum.transparencyFroxelBlend = Clamp(settings.transparencyFroxelBlend, 0.0f, 1.0f);
+    illum.finalGatherEnabled = settings.finalGather ? 1u : 0u;
+    illum.finalGatherQuality = uint32_t(std::clamp(settings.finalGatherQuality, 0, 1));
+    illum.ssdoEnabled = settings.ssdo ? 1u : 0u;
+    illum.ssdoStrength = Clamp(settings.ssdoStrength, 0.0f, 2.0f);
+    illum.ssdoRadius = Clamp(settings.ssdoRadius, 2.0f, 160.0f);
+    illum.asyncComputeEnabled = settings.asyncCompute ? 1u : 0u;
+}
+
 void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFrameParams &out)
 {
     // The estimator the game runs. Every derivation here is VulkanDevice.cpp:575's, applied
@@ -320,9 +344,6 @@ void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFram
     out.illumination.specularSensitivityToChange = Clamp(settings.sensitivitySpecular, 0.0f, 1.0f);
     out.illumination.polygonalLightSpotlightFactor = 2.0f;
     out.illumination.q2DepthGradMode = settings.q2DepthGrad != 0 ? 1u : 0u;
-    out.illumination.q2LightStatsMode = settings.q2LightStats < 0 ? 1u
-                                        : (settings.q2LightStats > 4 ? 1u
-                                                                     : uint32_t(settings.q2LightStats));
     out.illumination.reflRefrEarlyOut = settings.reflRefrEarlyOut ? 1u : 0u;
     out.illumination.neeLightSamples = settings.neeSamples >= 1.5f ? 2u : 1u;
     out.illumination.restirEnabled = settings.restir > 0.0f ? 1u : 0u;
@@ -333,6 +354,7 @@ void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFram
     out.illumination.sunBounceRange = std::max(settings.sunBounceRange, 0.0f);
     out.illumination.sunBounceScale = std::max(settings.sunBounceScale, 0.0f);
     out.illumination.lightUniqueIdIgnoreFirstPersonViewerShadows = nullptr;
+    PopulateIdTech8IlluminationParams(settings, out.illumination);
 
     out.antifirefly = settings.antifirefly > 0.0f ? 1 : 0;
     out.disableEyeAdaptation = settings.autoExposure ? 0 : 1;
@@ -902,6 +924,15 @@ bool ApplyGlobalFloatSetting(const std::string &name, float value, EditorRenderS
         { "rt_denoiser", &EditorRenderSettings::denoiser },
         { "rt_restir", &EditorRenderSettings::restir },
         { "rt_restir_candidates", &EditorRenderSettings::restirCandidates },
+        { "rt_light_volume_weight", &EditorRenderSettings::lightVolumeWeight },
+        { "rt_radiance_cache_cell", &EditorRenderSettings::radianceCacheCellSize },
+        { "rt_radiance_cache_cell_size", &EditorRenderSettings::radianceCacheCellSize },
+        { "rt_radiance_cache_lod", &EditorRenderSettings::radianceCacheLodDistance },
+        { "rt_radiance_cache_lod_distance", &EditorRenderSettings::radianceCacheLodDistance },
+        { "rt_radiance_cache_age", &EditorRenderSettings::radianceCacheAge },
+        { "rt_transparency_froxel_blend", &EditorRenderSettings::transparencyFroxelBlend },
+        { "rt_ssdo_strength", &EditorRenderSettings::ssdoStrength },
+        { "rt_ssdo_radius", &EditorRenderSettings::ssdoRadius },
         { "rt_gi_level", &EditorRenderSettings::giLevel },
         { "rt_nee_samples", &EditorRenderSettings::neeSamples },
         { "rt_sensit_dir", &EditorRenderSettings::sensitivityDirect },
@@ -1000,7 +1031,6 @@ bool ApplyClampedIntSetting(const std::string &name, int32_t integer,
         { "rt_hdr_mode", &EditorRenderSettings::hdrDisplayMode, 0, 3 },
         { "rt_volume_type", &EditorRenderSettings::volumeType, 0, 2 },
         { "rt_q2_depthgrad", &EditorRenderSettings::q2DepthGrad, -1000, 1000 },
-        { "rt_q2_lightstats", &EditorRenderSettings::q2LightStats, -1000, 1000 },
         { "rt_light_shafts_resolution", &EditorRenderSettings::lightShaftsResolution, 0, 2 },
         { "rt_upscale_fsr31", &EditorRenderSettings::upscaleFsr31, 0, 6 },
         { "rt_upscale_dlss", &EditorRenderSettings::upscaleDlss, 0, 5 },
@@ -1034,6 +1064,15 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "fov_adapt", &EditorRenderSettings::fovAdapt },
         { "rt_emissive_nee", &EditorRenderSettings::emissiveNee },
         { "rt_light_shafts", &EditorRenderSettings::lightShafts },
+        { "rt_light_grid", &EditorRenderSettings::lightGrid },
+        { "rt_restir_gi", &EditorRenderSettings::restirGi },
+        { "rt_light_volume", &EditorRenderSettings::lightVolume },
+        { "rt_radiance_cache", &EditorRenderSettings::radianceCache },
+        { "rt_radiance_cache_split", &EditorRenderSettings::radianceCacheSplit },
+        { "rt_transparency_froxel", &EditorRenderSettings::transparencyFroxel },
+        { "rt_final_gather", &EditorRenderSettings::finalGather },
+        { "rt_ssdo", &EditorRenderSettings::ssdo },
+        { "rt_async_compute", &EditorRenderSettings::asyncCompute },
         { "rt_auto_exposure", &EditorRenderSettings::autoExposure },
     };
     for (const auto &entry : kBoolBindings)
@@ -1056,6 +1095,26 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
     if (name == "rt_shadowrays")
     {
         settings.shadowRays = uint32_t(std::clamp(integer, 0, 8));
+        return true;
+    }
+    return false;
+}
+
+bool ApplyIdTech8IntSetting(const std::string &name, int32_t integer, EditorRenderSettings &settings)
+{
+    if (name == "rt_light_volume_rays")
+    {
+        settings.lightVolumeRays = std::clamp(integer, 16, 64);
+        return true;
+    }
+    if (name == "rt_transparency_froxel_quality")
+    {
+        settings.transparencyFroxelQuality = std::clamp(integer, 0, 2);
+        return true;
+    }
+    if (name == "rt_final_gather_quality")
+    {
+        settings.finalGatherQuality = std::clamp(integer, 0, 1);
         return true;
     }
     return false;
@@ -1166,6 +1225,7 @@ bool ApplyEditorGlobalSettingText(const std::string &name, const std::string &te
     const int32_t integer = int32_t(value);
     return ApplyGlobalFloatSetting(name, value, settings) ||
            ApplyGlobalBoolOrIntSetting(name, value, integer, settings) ||
+           ApplyIdTech8IntSetting(name, integer, settings) ||
            ApplyDtalSetting(name, value, integer, settings);
 }
 

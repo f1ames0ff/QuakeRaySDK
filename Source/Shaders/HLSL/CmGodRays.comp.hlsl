@@ -123,7 +123,14 @@ float GetShadow(float3 worldPos)
 }
 
 static const float PI = 3.1415926535;
-static const float Q2_UNIT_IN_METERS = 0.0254;
+
+// Q2RTX authored its march steps and shadow-map bias in Quake units. The scene is metric
+// (docs/spatial-contract.md): hosts convert at the SDK boundary with the reference scale of
+// 40 Quake units per metre, so one Quake unit is 1 / 40 = 0.025 m - not an inch (0.0254 m).
+// globalUniform.sceneUnitsPerHostUnit cannot be used here: the SDK's spatial frame fixes it to
+// 1 (scene metres per already-metric host metre, SpatialFrame.cpp kSceneUnitsPerMeter).
+static const float Q2_REFERENCE_UNITS_PER_METER = 40.0;
+static const float Q2_UNIT_IN_METERS = 1.0 / Q2_REFERENCE_UNITS_PER_METER;
 
 float ScatterPhase_HenyeyGreenstein(float cosa, float g)
 {
@@ -182,18 +189,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
         if (godRaysParams[0].godRaysEnabled == 0)
         {
-            framebufGodRays[pixelPos] = float4(0.0, 1.0, 0.0, 0.0);
+            imageStoreGodRays(pixelPos, float3(0.0, 1.0, 0.0));
             return;
         }
         if (getLuminance(godRaysParams[0].sunColor.rgb) == 0.0)
         {
-            framebufGodRays[pixelPos] = float4(1.0, 1.0, 0.0, 0.0);
+            imageStoreGodRays(pixelPos, float3(1.0, 1.0, 0.0));
             return;
         }
 
         const float2 mapUv = ((float2)pixelPos + 0.5) / (float2)screenSize;
         const float dOpaque = texShadowMap.SampleLevel(texShadowMap_Sampler, mapUv, 0).x;
-        framebufGodRays[pixelPos] = float4(dOpaque * 0.25, dOpaque * 0.25, dOpaque * 0.25, 0.0);
+        imageStoreGodRays(pixelPos, float3(dOpaque * 0.25, dOpaque * 0.25, dOpaque * 0.25));
         return;
     }
 
@@ -201,7 +208,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         if (push.passIndex == 0)
         {
-            framebufGodRays[pixelPos] = (float4)0;
+            imageStoreGodRays(pixelPos, (float3)0.0);
         }
         return;
     }
@@ -211,7 +218,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         if (push.passIndex == 0)
         {
-            framebufGodRays[pixelPos] = (float4)0;
+            imageStoreGodRays(pixelPos, (float3)0.0);
         }
         return;
     }
@@ -261,7 +268,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     {
         if (push.passIndex == 0)
         {
-            framebufGodRays[pixelPos] = (float4)0;
+            imageStoreGodRays(pixelPos, (float3)0.0);
         }
         return;
     }
@@ -314,7 +321,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         {
             // Q2RTX clears in both passes: a reflection whose segment misses
             // the world box shows no god rays at all
-            framebufGodRays[pixelPos] = (float4)0;
+            imageStoreGodRays(pixelPos, (float3)0.0);
             if (push.passIndex == 0)
             {
             }
@@ -326,7 +333,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
     else
     {
-        framebufGodRays[pixelPos] = (float4)0;
+        imageStoreGodRays(pixelPos, (float3)0.0);
         if (push.passIndex == 0)
         {
         }
@@ -394,11 +401,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (push.passIndex != 0)
     {
         // accumulate the reflected-segment god rays on top of the primary result
-        const float3 prevColor = framebufGodRays[pixelPos].rgb;
-        framebufGodRays[pixelPos] = float4(inscatterColor + prevColor, 0);
+        const float3 prevColor = decodeE5B9G9R9(framebufGodRays[pixelPos].r);
+        imageStoreGodRays(pixelPos, inscatterColor + prevColor);
     }
     else
     {
-        framebufGodRays[pixelPos] = float4(inscatterColor, 0);
+        imageStoreGodRays(pixelPos, inscatterColor);
     }
 }

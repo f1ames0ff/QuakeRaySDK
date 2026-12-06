@@ -1,0 +1,473 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+// Full-resolution Wave 3 bilateral 3x3 upscale, bent-normal SH evaluation
+// (with LightVolume octahedral fallback), and trust-gated temporal accumulation
+// for Final Gather diffuse GI.
+
+#define DESC_SET_GI_UPSCALE 0
+#define DESC_SET_GLOBAL_UNIFORM 1
+#define DESC_SET_LIGHT_SOURCES 2
+#include "ShaderCommonHLSLFunc.hlsli"
+#include "LightVolumeGpu.hlsli"
+#include "FinalGatherCommon.hlsli"
+
+struct GiUpscalePush
+{
+    uint historyReset;
+};
+[[vk::push_constant]] ConstantBuffer<GiUpscalePush> g_giUpscalePush;
+
+[[vk::binding(0,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseShR;
+[[vk::binding(1,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseShG;
+[[vk::binding(2,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseShB;
+[[vk::binding(3,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upDiffuseMeta;
+[[vk::binding(4,  DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormal;
+[[vk::binding(5,  DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormalGeometry;
+[[vk::binding(6,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSurfacePosition;
+[[vk::binding(7,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDirection;
+[[vk::binding(8,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upMotion;
+[[vk::binding(9,  DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDepth;
+[[vk::binding(10, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upViewDepthPrev;
+[[vk::binding(11, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upNormalGeometryPrev;
+[[vk::binding(12, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSurfacePositionPrev;
+[[vk::binding(13, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upSsdoHistory;
+[[vk::binding(14, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upPrevDiffuse;
+[[vk::binding(15, DESC_SET_GI_UPSCALE)]] Texture2D<float4> g_upPrevMoments;
+[[vk::binding(16, DESC_SET_GI_UPSCALE)]] Texture2D<uint4>  g_upIsSky;
+
+[[vk::binding(20, DESC_SET_GI_UPSCALE), vk::image_format("r32ui")]] RWTexture2D<uint4>  g_upOutDiffuse;
+[[vk::binding(21, DESC_SET_GI_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_upOutMoments;
+
+[numthreads(8, 8, 1)]
+void main(uint3 dispatchThreadID : SV_DispatchThreadID)
+{
+    const int width = int(globalUniform.renderWidth);
+    const int height = int(globalUniform.renderHeight);
+    const int2 regPix = int2(dispatchThreadID.xy);
+    if (regPix.x >= width || regPix.y >= height)
+    {
+        return;
+    }
+
+    const int2 cbPix = getCheckerboardPix(regPix);
+    const float depthCurr = g_upViewDepth.Load(int3(cbPix, 0)).r;
+    const bool isSky = (g_upIsSky.Load(int3(cbPix, 0)).r != 0u) ||
+                       !(abs(depthCurr) <= globalUniform.rayLength);
+    if (isSky)
+    {
+        g_upOutDiffuse[regPix] = uint4(0u, 0u, 0u, 0u);
+        g_upOutMoments[regPix] = (float4)0.0;
+        return;
+    }
+
+    const float3 surfNorm = decodeNormal(g_upNormal.Load(int3(cbPix, 0)).r);
+    const float3 surfGeoNorm = decodeNormal(g_upNormalGeometry.Load(int3(cbPix, 0)).r);
+    const float4 surfPosEnc = g_upSurfacePosition.Load(int3(cbPix, 0));
+    const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(regPix)));
+    const float3 surfPos = (depthCurr > 0.0)
+        ? (globalUniform.cameraPosition.xyz + primaryRayDir * depthCurr)
+        : surfPosEnc.xyz;
+    const uint surfFlags = asuint(surfPosEnc.a);
+    const bool isDynamic = (surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+    const bool isFirstPerson = (surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+    const float4 viewDirAndDist = g_upViewDirection.Load(int3(cbPix, 0));
+    const float3 viewDir = (depthCurr > 0.0) ? primaryRayDir : safeNormalize(viewDirAndDist.xyz);
+
+    const float ndotvGeo = abs(dot(surfGeoNorm, viewDir));
+    const float grazing = smoothstep(0.45, 0.10, ndotvGeo);
+    const float planeTol = max(abs(depthCurr) * (isDynamic ? 0.06 : lerp(0.035, 0.10, grazing)), 0.03);
+
+    const int step = q2FgGridStep(globalUniform.finalGatherParams.y);
+    const int2 gridDim = q2FgGridDim(width, height, step);
+    const int2 maxFg = max(gridDim - int2(1, 1), int2(0, 0));
+    const float2 fgCont = (float2(regPix) + 0.5) / float(step) - 0.5;
+    const int2 baseFg = clamp(int2(floor(fgCont + 0.5)), int2(0, 0), maxFg);
+    const int regSplitParity = isRegularPixOdd(regPix);
+    const bool isSplitSurface = (depthCurr < 0.0);
+
+    float4 sumShR = (float4)0.0;
+    float4 sumShG = (float4)0.0;
+    float4 sumShB = (float4)0.0;
+    float sumDiffW = 0.0;
+    float sumDiffWSq = 0.0;
+    int validTapCount = 0;
+
+    float3 evalN = surfNorm;
+    if (globalUniform.ssdoParams.x > 0.5 && depthCurr > 0.0)
+    {
+        const float bentWeight = saturate(globalUniform.ssdoParams.y) *
+                                 (isDynamic ? (1.0 - smoothstep(1.5, 5.0, depthCurr)) : 1.0);
+        if (bentWeight > 1e-3)
+        {
+            const float4 ssdoVal = g_upSsdoHistory.Load(int3(regPix, 0));
+            const float3 bentN = safeNormalize(ssdoVal.xyz);
+            if (all(isfinite(bentN)) && dot(bentN, bentN) > 0.5)
+            {
+                evalN = safeNormalize(lerp(surfNorm, bentN, bentWeight));
+            }
+        }
+    }
+
+    float3 diffMin = (float3)1e9;
+    float3 diffMax = (float3)0.0;
+    const float sigmaPx = max(float(step) * 1.15, 1.0);
+
+    [unroll]
+    for (int dy = -1; dy <= 1; dy++)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; dx++)
+        {
+            const int2 tapFg = baseFg + int2(dx, dy);
+            if (tapFg.x < 0 || tapFg.y < 0 || tapFg.x > maxFg.x || tapFg.y > maxFg.y)
+            {
+                continue;
+            }
+            const int2 tapReg = q2FgSampleCoord(tapFg, step, globalUniform.frameId, width, height);
+            if (isSplitSurface && isRegularPixOdd(tapReg) != regSplitParity)
+            {
+                continue;
+            }
+            const int2 tapCb = getCheckerboardPix(tapReg);
+
+            const float2 tapMeta = g_upDiffuseMeta.Load(int3(tapFg, 0)).xy;
+            if (tapMeta.y < 0.5)
+            {
+                continue;
+            }
+
+            const float tapDepth = g_upViewDepth.Load(int3(tapCb, 0)).r;
+            if (!(abs(tapDepth) <= globalUniform.rayLength) || (depthCurr * tapDepth) <= 0.0)
+            {
+                continue;
+            }
+
+            const float4 tapPosEnc = g_upSurfacePosition.Load(int3(tapCb, 0));
+            const uint tapFlags = asuint(tapPosEnc.a);
+            const bool tapIsDynamic = (tapFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+            const bool tapIsFirstPerson = (tapFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+            if (tapIsDynamic != isDynamic || tapIsFirstPerson != isFirstPerson)
+            {
+                continue;
+            }
+
+            const float3 tapRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(tapReg)));
+            const float3 tapPos = (tapDepth > 0.0)
+                ? (globalUniform.cameraPosition.xyz + tapRayDir * tapDepth)
+                : tapPosEnc.xyz;
+            const float tapPlaneErr = abs(dot(tapPos - surfPos, surfGeoNorm));
+            if (tapPlaneErr > planeTol)
+            {
+                continue;
+            }
+
+            const float3 tapGeoNorm = decodeNormal(g_upNormalGeometry.Load(int3(tapCb, 0)).r);
+            const float geoDot = saturate(dot(surfGeoNorm, tapGeoNorm));
+            if (geoDot <= (isDynamic ? 0.35 : 0.45))
+            {
+                continue;
+            }
+
+            const float wPlane = exp(-square(tapPlaneErr / max(planeTol * 0.5, 1e-3)));
+            const float wNorm = pow(geoDot, isDynamic ? 4.0 : 8.0);
+            const float2 deltaPx = float2(regPix - tapReg);
+            const float wSpatial = exp(-0.5 * dot(deltaPx, deltaPx) / (sigmaPx * sigmaPx));
+            const float wDiff = wPlane * wNorm * wSpatial;
+            if (wDiff <= 1e-5)
+            {
+                continue;
+            }
+
+            const float4 tapShR = g_upDiffuseShR.Load(int3(tapFg, 0));
+            const float4 tapShG = g_upDiffuseShG.Load(int3(tapFg, 0));
+            const float4 tapShB = g_upDiffuseShB.Load(int3(tapFg, 0));
+            sumShR += tapShR * wDiff;
+            sumShG += tapShG * wDiff;
+            sumShB += tapShB * wDiff;
+            sumDiffW += wDiff;
+            sumDiffWSq += wDiff * wDiff;
+            validTapCount++;
+
+            const float3 tapRgb = q2FgEvalRgbSH(tapShR, tapShG, tapShB, evalN);
+            diffMin = min(diffMin, tapRgb);
+            diffMax = max(diffMax, tapRgb);
+        }
+    }
+
+    const bool hasValidTaps = (sumDiffW > 1e-4);
+    const bool hasConsensusBounds = (validTapCount >= 3);
+    const float effTaps = (sumDiffWSq > 1e-10) ? ((sumDiffW * sumDiffW) / sumDiffWSq) : 0.0;
+    const bool surfDirty = isDynamic
+        ? q2LightVolumeIsLightDirty(surfPos, 0.35)
+        : q2LightVolumeIsPointDirty(surfPos, 0.35);
+
+    float3 currDiff = (float3)0.0;
+    if (hasValidTaps)
+    {
+        const float invDiffW = 1.0 / sumDiffW;
+        currDiff = q2FgEvalRgbSH(sumShR * invDiffW, sumShG * invDiffW, sumShB * invDiffW, evalN);
+    }
+    else
+    {
+        float3 fallbackIrr = (float3)0.0;
+        if (isDynamic)
+        {
+            q2EvaluateLightVolumeIrradiance(surfPos, evalN, fallbackIrr);
+        }
+        else
+        {
+            q2SampleLightVolumeOctahedral(surfPos, evalN, -viewDir, fallbackIrr);
+        }
+        currDiff = max(fallbackIrr * (1.0 / M_PI), (float3)0.0);
+    }
+
+    if (isDynamic && depthCurr > 0.0 && hasValidTaps)
+    {
+        float3 lvIrr = (float3)0.0;
+        if (q2EvaluateLightVolumeIrradiance(surfPos, evalN, lvIrr))
+        {
+            const float3 lvDiff = max(lvIrr * (1.0 / M_PI), (float3)0.0);
+            if (!surfDirty && globalUniform.antiFireflyEnabled != 0u)
+            {
+                const float3 lvCap = lvDiff * 1.65 + (float3)0.015;
+                const float3 lvExcess = max(currDiff - lvCap, (float3)0.0);
+                currDiff = min(currDiff, lvCap) + lvExcess / (1.0 + lvExcess / max(lvCap, (float3)0.015));
+            }
+            float dynDistT = smoothstep(3.0, 8.0, depthCurr) * (surfDirty ? 0.35 : 0.85);
+            const float currFgLum = getLuminance(currDiff);
+            const float lvLum = getLuminance(lvDiff);
+            if (lvLum > currFgLum * 2.0 + 0.02)
+            {
+                dynDistT *= saturate((currFgLum * 2.0 + 0.02) / max(lvLum, 1e-4));
+            }
+            currDiff = lerp(currDiff, lvDiff, dynDistT);
+        }
+    }
+
+    if (!all(isfinite(currDiff)))
+    {
+        currDiff = (float3)0.0;
+    }
+
+    // Temporal accumulation (Mattausch diffuse GI with trust-gated antilag and spike clamping)
+    const float4 motion = g_upMotion.Load(int3(cbPix, 0));
+    const bool allowTemporal = (g_giUpscalePush.historyReset == 0u) && (globalUniform.restirParams.z == 0u);
+    const bool validPrimary = (depthCurr > 1e-4) && (dot(surfGeoNorm, surfGeoNorm) > 0.5);
+
+    const float2 jitterDelta = float2(
+        globalUniform.jitterX - globalUniform.jitterPrevX,
+        globalUniform.jitterY - globalUniform.jitterPrevY);
+
+    float currLum = getLuminance(currDiff);
+    float3 outDiff = currDiff;
+    float outDiffHistLen = 1.0;
+    float outFastLum = currLum;
+
+    if (allowTemporal)
+    {
+        const int cbHalf = getCheckerboardSeparatorX();
+        const int2 histFieldMin = isSplitSurface
+            ? int2((cbPix.x < cbHalf) ? 0 : cbHalf, 0)
+            : int2(0, 0);
+        const int2 histFieldMax = isSplitSurface
+            ? int2((cbPix.x < cbHalf) ? cbHalf : width, height)
+            : int2(width, height);
+        const float2 posPrevDiff = isSplitSurface
+            ? ((float2(cbPix) + 0.5 + float2(0.5 * jitterDelta.x, jitterDelta.y)) + motion.xy * float2(float(cbHalf), float(height)))
+            : ((float2(regPix) + 0.5 + jitterDelta) + motion.xy * float2(float(width), float(height)));
+        const float2 posLd = floor(posPrevDiff - 0.5);
+        const float2 subpix = frac(posPrevDiff - 0.5 - posLd);
+        const int2 off[4] = { int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1) };
+        const float bWeights[4] = {
+            (1.0 - subpix.x) * (1.0 - subpix.y),
+            subpix.x * (1.0 - subpix.y),
+            (1.0 - subpix.x) * subpix.y,
+            subpix.x * subpix.y
+        };
+
+        float3 histDiff = (float3)0.0;
+        float3 momAcc = (float3)0.0;
+        float wAcc = 0.0;
+        const float motionZ = isSplitSurface ? -motion.z : motion.z;
+        const float relTol = lerp(0.10, 0.35, grazing);
+        const float minGeoDot = isDynamic ? 0.30 : (isSplitSurface ? 0.70 : 0.80);
+
+        [unroll]
+        for (int i = 0; i < 4; i++)
+        {
+            const int2 p = int2(posLd) + off[i];
+            if (p.x < histFieldMin.x || p.y < histFieldMin.y || p.x >= histFieldMax.x || p.y >= histFieldMax.y)
+            {
+                continue;
+            }
+            const int2 pCb = isSplitSurface ? p : getCheckerboardPix(p);
+            const int2 pReg = isSplitSurface ? getRegularPixFromCheckerboardPix(p) : p;
+            const float dPrev = g_upViewDepthPrev.Load(int3(pCb, 0)).r;
+            if (!(abs(dPrev) <= globalUniform.rayLength) || (depthCurr * dPrev) <= 0.0)
+            {
+                continue;
+            }
+            const float4 posPrevEnc = g_upSurfacePositionPrev.Load(int3(pCb, 0));
+            const uint prevFlags = asuint(posPrevEnc.a);
+            const bool prevIsDynamic = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+            const bool prevIsFirstPerson = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+            if ((prevIsFirstPerson != isFirstPerson) ||
+                (isDynamic && !prevIsDynamic) ||
+                (!isSplitSurface && !isDynamic && prevIsDynamic))
+            {
+                continue;
+            }
+            const float3 posPrev = posPrevEnc.xyz;
+            const float3 gNormPrev = decodeNormal(g_upNormalGeometryPrev.Load(int3(pCb, 0)).r);
+            const float distD = abs(depthCurr - dPrev + motionZ) / max(abs(depthCurr), 1e-4) * (isSplitSurface ? 0.25 : 1.0);
+            const float pDist = abs(dot(surfPos - posPrev, surfGeoNorm)) / max(abs(depthCurr), 0.25);
+            const float maxPDist = isDynamic ? 0.12 : 0.035;
+            const float maxDistD = isDynamic ? max(relTol, 0.22) : (validPrimary ? relTol : 0.10);
+            if ((!validPrimary || pDist < maxPDist) &&
+                distD < maxDistD &&
+                dot(surfGeoNorm, gNormPrev) > minGeoDot)
+            {
+                const float w = bWeights[i];
+                histDiff += decodeE5B9G9R9(g_upPrevDiffuse.Load(int3(pReg, 0)).r) * w;
+                momAcc += g_upPrevMoments.Load(int3(pReg, 0)).xyz * w;
+                wAcc += w;
+            }
+        }
+
+        if (isDynamic && wAcc <= 1e-4)
+        {
+            const int2 rescueBase = int2(round(posPrevDiff - 0.5));
+            const int2 rescueOff[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+            [unroll]
+            for (int r = 0; r < 4; r++)
+            {
+                const int2 p = rescueBase + rescueOff[r];
+                if (p.x < histFieldMin.x || p.y < histFieldMin.y || p.x >= histFieldMax.x || p.y >= histFieldMax.y)
+                {
+                    continue;
+                }
+                const int2 pCb = isSplitSurface ? p : getCheckerboardPix(p);
+                const int2 pReg = isSplitSurface ? getRegularPixFromCheckerboardPix(p) : p;
+                const float dPrev = g_upViewDepthPrev.Load(int3(pCb, 0)).r;
+                if (!(abs(dPrev) <= globalUniform.rayLength) || (depthCurr * dPrev) <= 0.0)
+                {
+                    continue;
+                }
+                const float4 posPrevEnc = g_upSurfacePositionPrev.Load(int3(pCb, 0));
+                const uint prevFlags = asuint(posPrevEnc.a);
+                const bool prevIsDynamic = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+                const bool prevIsFirstPerson = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                if (!prevIsDynamic || prevIsFirstPerson != isFirstPerson)
+                {
+                    continue;
+                }
+                const float3 gNormPrev = decodeNormal(g_upNormalGeometryPrev.Load(int3(pCb, 0)).r);
+                const float distD = abs(depthCurr - dPrev + motionZ) / max(abs(depthCurr), 1e-4) * (isSplitSurface ? 0.25 : 1.0);
+                if (distD < 0.22 && dot(surfGeoNorm, gNormPrev) > 0.25)
+                {
+                    histDiff += decodeE5B9G9R9(g_upPrevDiffuse.Load(int3(pReg, 0)).r);
+                    momAcc += g_upPrevMoments.Load(int3(pReg, 0)).xyz;
+                    wAcc += 1.0;
+                }
+            }
+        }
+
+        if (wAcc > 1e-4)
+        {
+            histDiff /= wAcc;
+            momAcc /= wAcc;
+            const float histLenAcc = momAcc.x;
+            const float histLum = getLuminance(histDiff);
+            const float prevFast = (histLenAcc >= 0.5) ? momAcc.y : histLum;
+            const float prevSlow = (histLenAcc >= 0.5) ? momAcc.z : histLum;
+
+            const float refCurrHi = hasConsensusBounds ? max(currLum, getLuminance(diffMax)) : currLum;
+            const float dropRatio = (histLum > refCurrHi)
+                ? saturate((histLum - refCurrHi) / max(histLum, 0.03))
+                : 0.0;
+            const float candFast = lerp(prevFast, currLum, 0.55);
+            const float fastForGrad = (!surfDirty && candFast > prevSlow) ? prevFast : candFast;
+            const float fastGrad = abs(fastForGrad - prevSlow) / max(max(fastForGrad, prevSlow), 0.04);
+            const float riseConf = surfDirty
+                ? currLum
+                : max(hasConsensusBounds ? getLuminance(diffMin) : 0.0, min(prevFast, currLum));
+            const float riseRatio = (riseConf > histLum)
+                ? saturate((riseConf - histLum) / max(riseConf, 0.05))
+                : 0.0;
+
+            const float tapTrust = hasValidTaps ? saturate((effTaps - 1.25) / 2.75) : 0.0;
+            const float nbSpanLum = hasConsensusBounds ? getLuminance(max(diffMax - diffMin, (float3)0.0)) : 0.0;
+            const float coherentNb = hasConsensusBounds
+                ? smoothstep(2.0, 0.45, nbSpanLum / max((isSplitSurface ? currLum : max(currLum, histLum)), 0.005))
+                : ((!isSplitSurface && hasValidTaps && dropRatio > 0.35) ? 1.0 : 0.0);
+            const float effectiveTapTrust = (!isSplitSurface && hasValidTaps && dropRatio > 0.45)
+                ? max(tapTrust, smoothstep(0.40, 0.70, dropRatio) * 0.75)
+                : tapTrust;
+            const float rawAntilag = max(
+                smoothstep(0.18, 0.52, dropRatio),
+                max(smoothstep(0.24, 0.65, fastGrad), smoothstep(0.26, 0.68, riseRatio)));
+            const float dynDropCap = lerp(0.22, 0.85, smoothstep(0.25, 0.65, dropRatio));
+            const float nonDirtyCap = isSplitSurface ? 0.12 : (isDynamic ? dynDropCap : 0.90);
+            float antilag = min(rawAntilag * effectiveTapTrust * coherentNb, nonDirtyCap);
+            if (surfDirty)
+            {
+                antilag = max(antilag, smoothstep(0.08, 0.30, max(dropRatio, riseRatio)) * (hasValidTaps ? 1.0 : 0.5));
+            }
+
+            if (!surfDirty && antilag < 0.35 && wAcc > 0.2 && histLenAcc >= 3.0 &&
+                globalUniform.antiFireflyEnabled != 0u)
+            {
+                const float spikeMult = isSplitSurface ? lerp(1.45, 2.0, tapTrust) : lerp(1.75, 2.75, tapTrust);
+                const float spikeCap = histLum * spikeMult + 0.008;
+                if (currLum > spikeCap && currLum > 1e-6)
+                {
+                    const float excess = currLum - spikeCap;
+                    const float softLum = spikeCap + (excess * spikeCap) / (excess + spikeCap * 2.0);
+                    currDiff *= (softLum / currLum);
+                    currLum = softLum;
+                }
+            }
+            outFastLum = lerp(prevFast, currLum, 0.55);
+
+            const float maxHistLen = isSplitSurface ? 24.0 : 16.0;
+            if (!hasValidTaps && !surfDirty)
+            {
+                const float clearDrop = (!isSplitSurface && histLum > currLum * 2.5 + 0.015)
+                    ? smoothstep(0.35, 0.70, dropRatio)
+                    : 0.0;
+                outDiffHistLen = min(histLenAcc * (1.0 - clearDrop * 0.65) + 0.25, maxHistLen);
+                const float alphaDiff = max(
+                    min(max(1.0 / outDiffHistLen, 1.0 / maxHistLen), 0.10),
+                    clearDrop * 0.65);
+                outDiff = lerp(histDiff, currDiff, alphaDiff);
+            }
+            else
+            {
+                outDiffHistLen = min(histLenAcc * pow(1.0 - antilag, 4.0) + 1.0, maxHistLen);
+                const float alphaDiff = lerp(max(1.0 / outDiffHistLen, 1.0 / maxHistLen), 1.0, antilag);
+                outDiff = lerp(histDiff, currDiff, alphaDiff);
+            }
+        }
+    }
+
+    const float3 cleanDiff = all(isfinite(outDiff)) ? max(outDiff, (float3)0.0) : (float3)0.0;
+    const float diffLum = getLuminance(cleanDiff);
+    const float cleanFast = isfinite(outFastLum) ? max(outFastLum, 0.0) : (isfinite(diffLum) ? diffLum : 0.0);
+    const float cleanSlow = isfinite(diffLum) ? diffLum : 0.0;
+    g_upOutDiffuse[regPix] = uint4(encodeE5B9G9R9(cleanDiff), 0u, 0u, 0u);
+    g_upOutMoments[regPix] = float4(outDiffHistLen, cleanFast, cleanSlow, 0.0);
+}

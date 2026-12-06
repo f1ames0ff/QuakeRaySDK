@@ -26,7 +26,7 @@
 [[vk::binding(1, DESC_SET_DISTORTION_PASS)]] Texture2D<float4> hdrSource;
 [[vk::binding(2, DESC_SET_DISTORTION_PASS)]] Texture2D<float4> distortionField;
 [[vk::binding(3, DESC_SET_DISTORTION_PASS)]] SamplerState linearSampler;
-[[vk::binding(4, DESC_SET_DISTORTION_PASS), vk::image_format("r11g11b10f")]] RWTexture2D<float4> distortedHdrOut;
+[[vk::binding(4, DESC_SET_DISTORTION_PASS)]] RWTexture2D<float4> distortedHdrOut;
 [[vk::binding(5, DESC_SET_DISTORTION_PASS), vk::image_format("r8")]] RWTexture2D<float> reactiveMaskOut;
 
 bool distReadDepthAndWeapon(const int2 pix, const int2 renderSize, out float outDepth, out bool outIsWeapon)

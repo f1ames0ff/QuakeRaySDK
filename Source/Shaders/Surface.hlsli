@@ -53,7 +53,7 @@ Surface fetchGbufferSurface(const int2 pix)
     }
 
     s.albedo = framebufAlbedo_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pix), 0)).rgb;
-    s.emission = getLuminance(framebufScreenEmisRT_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pix), 0)).rgb);
+    s.emission = getLuminance(texelFetchScreenEmisRT(getRegularPixFromCheckerboardPix(pix)));
     {
         float4 posEnc           = framebufSurfacePosition_Sampled.Load(int3(pix, 0));
         s.position              = posEnc.xyz;

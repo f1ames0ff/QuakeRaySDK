@@ -98,12 +98,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             return;
         }
 
-        const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
-        const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
+        const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
+        const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
         const float radialDistance = length(surfacePos - globalUniform.cameraPosition.xyz);
         maxDepthDist = radialDistance;
-        const float normalizedDepth = (radialDistance - nearPlane) / (farPlane - nearPlane);
-        uvw.z = saturate(sqrt(saturate(normalizedDepth)));
+        uvw.z = shaftFroxelDistanceToSlice(radialDistance, nearPlane, farPlane);
     }
 
     const float3 clampedUvw = saturate(uvw);
@@ -140,9 +139,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 }
             }
             const float wSmoke = 0.5 * (wLo + wHi);
-            const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
-            const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
-            const float smokeDist = nearPlane + (farPlane - nearPlane) * wSmoke * wSmoke;
+            const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
+            const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
+            const float smokeDist = shaftFroxelSliceToDistance(wSmoke, nearPlane, farPlane);
             const float wallMargin = sky ? 1.0 : saturate((maxDepthDist - smokeDist) * 2.0);
             const float3 smokeWorldPos =
                 globalUniform.cameraPosition.xyz + accumVolumeRayDir(clampedUvw.xy) * smokeDist;

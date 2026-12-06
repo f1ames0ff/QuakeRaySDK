@@ -247,11 +247,30 @@ struct EditorRenderSettings
     // below are the values the game ships in id1/config.cfg, so a preview of a level with
     // no config file is still the estimator the game would run on it.
     float denoiser = 1.0f;              // rt_denoiser
-    float restir = 0.0f;                // rt_restir
+    float restir = 1.0f;                // rt_restir
     float restirCandidates = 8.0f;      // rt_restir_candidates
+    bool lightGrid = true;              // rt_light_grid
+    bool restirGi = false;              // rt_restir_gi
+    bool lightVolume = true;            // rt_light_volume
+    float lightVolumeWeight = 0.25f;    // rt_light_volume_weight
+    int32_t lightVolumeRays = 16;       // rt_light_volume_rays
+    bool radianceCache = true;          // rt_radiance_cache
+    bool radianceCacheSplit = true;     // rt_radiance_cache_split
+    float radianceCacheCellSize = 10.0f;    // rt_radiance_cache_cell_size (Quake units)
+    float radianceCacheLodDistance = 1024.0f; // rt_radiance_cache_lod_distance (Quake units)
+    float radianceCacheAge = 30.0f;     // rt_radiance_cache_age
+    bool transparencyFroxel = true;     // rt_transparency_froxel
+    int32_t transparencyFroxelQuality = 1; // rt_transparency_froxel_quality (0..2)
+    float transparencyFroxelBlend = 1.0f; // rt_transparency_froxel_blend
+    bool finalGather = true;            // rt_final_gather
+    int32_t finalGatherQuality = 0;     // rt_final_gather_quality (0=1/2, 1=1/4)
+    bool ssdo = true;                   // rt_ssdo
+    float ssdoStrength = 1.0f;          // rt_ssdo_strength
+    float ssdoRadius = 18.0f;           // rt_ssdo_radius (Quake units, 40 u = 1 m)
+    bool asyncCompute = true;           // rt_async_compute
     float giLevel = 2.0f;               // rt_gi_level
     float neeSamples = 2.0f;            // rt_nee_samples
-    bool emissiveNee = true;            // rt_emissive_nee
+    bool emissiveNee = false;           // rt_emissive_nee
     uint32_t shadowRays = 2;            // rt_shadowrays
     float sensitivityDirect = 0.4f;     // rt_sensit_dir
     float sensitivityIndirect = 0.06f;  // rt_sensit_indir
@@ -265,7 +284,6 @@ struct EditorRenderSettings
     float noTextures = 0.0f;            // rt_no_textures: 1 shades every surface with a flat albedo
     float antifirefly = 1.0f;           // rt_antifirefly, which the game passes outside the block
     int32_t q2DepthGrad = 1;            // rt_q2_depthgrad
-    int32_t q2LightStats = 1;           // rt_q2_lightstats
     bool reflRefrEarlyOut = true;       // rt_reflrefr_earlyout
     float renderScale = 100.0f;         // rt_renderscale (<= 0 means 100%)
     int32_t upscaleFsr31 = 0;           // rt_upscale_fsr31
@@ -290,7 +308,7 @@ struct EditorRenderSettings
     bool lightShafts = true;               // rt_light_shafts
     float lightShaftsIntensity = 1.0f;     // rt_light_shafts_intensity
     int32_t lightShaftsResolution = 1;     // rt_light_shafts_resolution
-    float lightShaftsDensity = 0.002f;     // rt_light_shafts_density
+    float lightShaftsDensity = 0.002f;     // rt_light_shafts_density (1/Quake unit; converted to 1/m in EditorSpatial.cpp)
     float lightShaftsAlbedo = 1.0f;        // rt_light_shafts_albedo
     float lightShaftsLocalFogScale = 1.0f; // rt_light_shafts_local_fog
     float lightShaftsEmissive[3] = { 0.0f, 0.0f, 0.0f }; // rt_light_shafts_emissive_r/g/b

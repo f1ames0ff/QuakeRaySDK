@@ -50,7 +50,17 @@ void Buffer::Init(
     bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     bufferInfo.size = newSize;
     bufferInfo.usage = usage;
-    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    uint32_t sharedQueueFamilies[2] = {};
+    if (allocator->GetSharedQueueFamilies(sharedQueueFamilies))
+    {
+        bufferInfo.sharingMode = VK_SHARING_MODE_CONCURRENT;
+        bufferInfo.queueFamilyIndexCount = 2u;
+        bufferInfo.pQueueFamilyIndices = sharedQueueFamilies;
+    }
+    else
+    {
+        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
 
     VK_CHECKERROR(vkCreateBuffer(device, &bufferInfo, nullptr, &buffer));
 

@@ -2,7 +2,7 @@
 # Toolchain: dxc libdxcompiler.so: 1.9(dev;5049-d72f75ee); spirv-dis SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee9
 === block set 11 binding 0
 
-[0] offset 0 array[6](uint32) stride 4
+[0] offset 0 array[10](uint32) stride 4
 === block set 13 binding 0
 
 [0] offset 0 array[](uint32) stride 4
@@ -142,18 +142,28 @@
 [125] offset 3384 uint32
 [126] offset 3388 uint32
 [127] offset 3392 v4(float32)
-[128] offset 3408 v4(float32)
-[129] offset 3424 v4(float32)
-[130] offset 3440 v4(float32)
-[131] offset 3456 v4(float32)
-[132] offset 3472 v4(float32)
-[133] offset 3488 v4(float32)
-[134] offset 3504 array[4](v4(float32)) stride 16
-[135] offset 3568 array[4](v4(float32)) stride 16
-[136] offset 3632 array[4](v4(float32)) stride 16
-[137] offset 3696 array[4](v4(float32)) stride 16
-[138] offset 3760 array[4](v4(float32)) stride 16
-[139] offset 3824 array[4](v4(float32)) stride 16
+[128] offset 3408 array[8](v4(float32)) stride 16
+[129] offset 3536 v4(float32)
+[130] offset 3552 v4(uint32)
+[131] offset 3568 v4(uint32)
+[132] offset 3584 v4(uint32)
+[133] offset 3600 v4(float32)
+[134] offset 3616 v4(uint32)
+[135] offset 3632 v4(float32)
+[136] offset 3648 v4(uint32)
+[137] offset 3664 v4(float32)
+[138] offset 3680 v4(float32)
+[139] offset 3696 v4(float32)
+[140] offset 3712 v4(float32)
+[141] offset 3728 v4(float32)
+[142] offset 3744 v4(float32)
+[143] offset 3760 v4(float32)
+[144] offset 3776 array[4](v4(float32)) stride 16
+[145] offset 3840 array[4](v4(float32)) stride 16
+[146] offset 3904 array[4](v4(float32)) stride 16
+[147] offset 3968 array[4](v4(float32)) stride 16
+[148] offset 4032 array[4](v4(float32)) stride 16
+[149] offset 4096 array[4](v4(float32)) stride 16
 === block set 3 binding 0
 
 [0] offset 0 v4(float32)
@@ -227,24 +237,35 @@
 [11] offset 148 float32
 [12] offset 152 float32
 [13] offset 156 uint32
-=== block set 6 binding 10
+=== block set 6 binding 12
 
 [0] offset 0 array[](uint32) stride 4
-=== block set 6 binding 11
+=== block set 6 binding 13
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 6 binding 16
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 6 binding 18
+
+[0] offset 0 array[4](array[3](float32)) stride 12
+[1] offset 48 v4(float32)
+=== block set 6 binding 19
 
 [0] offset 0 uint32
 [1] offset 4 uint32
-[2] offset 8 float32
-[3] offset 12 float32
-=== block set 6 binding 4
+[2] offset 8 uint32
+[3] offset 12 uint32
+=== block set 6 binding 22
 
 [0] offset 0 array[](uint32) stride 4
-=== block set 6 binding 5
+=== block set 6 binding 23
 
-[0] offset 0 array[](uint32) stride 4
-=== block set 6 binding 6
+[0] offset 0 uint32
+[1] offset 4 float32
+=== block set 6 binding 26
 
-[0] offset 0 array[](uint32) stride 4
+[0] offset 0 array[](v4(float32)) stride 16
 === block set 6 binding 8
 
 [0] offset 0 array[](uint32) stride 4
@@ -261,14 +282,16 @@
 [8] offset 64 array[8](v2(float32)) stride 8
 [9] offset 128 uint32
 [10] offset 132 array[3](uint32) stride 4
+=== block set 9 binding 0
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 float32
+[3] offset 36 float32
+[4] offset 40 uint32
+[5] offset 44 uint32
 === builtin LaunchIdKHR
 v3(int32)
-=== capability GroupNonUniform
-declared
-=== capability GroupNonUniformBallot
-declared
-=== capability GroupNonUniformVote
-declared
 === capability ImageQuery
 declared
 === capability RayTracingKHR
@@ -299,9 +322,17 @@ UniformConstant
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 138: storage class
 UniformConstant
+=== descriptor set 1 binding 139
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 139: storage class
+UniformConstant
 === descriptor set 1 binding 140
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 140: storage class
+UniformConstant
+=== descriptor set 1 binding 141
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 141: storage class
 UniformConstant
 === descriptor set 1 binding 142
 image:2D:0:0:0:1:Unknown
@@ -315,17 +346,41 @@ UniformConstant
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 154: storage class
 UniformConstant
+=== descriptor set 1 binding 155
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 155: storage class
+UniformConstant
 === descriptor set 1 binding 16
 image:2D:0:0:0:2:Rgba16f
+=== descriptor set 1 binding 161
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 161: storage class
+UniformConstant
 === descriptor set 1 binding 16: storage class
 UniformConstant
 === descriptor set 1 binding 17
 image:2D:0:0:0:2:Rgba16f
+=== descriptor set 1 binding 174
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 174: storage class
+UniformConstant
+=== descriptor set 1 binding 176
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 176: storage class
+UniformConstant
 === descriptor set 1 binding 17: storage class
 UniformConstant
 === descriptor set 1 binding 18
 image:2D:0:0:0:2:Rgba16f
 === descriptor set 1 binding 18: storage class
+UniformConstant
+=== descriptor set 1 binding 218
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 218: storage class
+UniformConstant
+=== descriptor set 1 binding 220
+image:2D:0:0:0:1:Unknown
+=== descriptor set 1 binding 220: storage class
 UniformConstant
 === descriptor set 1 binding 23
 image:2D:0:0:0:2:Rgba16f
@@ -346,6 +401,10 @@ UniformConstant
 === descriptor set 1 binding 40
 image:2D:0:0:0:2:Rgba16f
 === descriptor set 1 binding 40: storage class
+UniformConstant
+=== descriptor set 10 binding 0
+image:2D:0:0:0:1:Unknown
+=== descriptor set 10 binding 0: storage class
 UniformConstant
 === descriptor set 11 binding 0
 struct
@@ -419,25 +478,37 @@ UniformConstant
 struct nonwritable
 === descriptor set 6 binding 0: storage class
 StorageBuffer
-=== descriptor set 6 binding 10
+=== descriptor set 6 binding 12
 struct nonwritable
-=== descriptor set 6 binding 10: storage class
+=== descriptor set 6 binding 12: storage class
 StorageBuffer
-=== descriptor set 6 binding 11
+=== descriptor set 6 binding 13
 struct nonwritable
-=== descriptor set 6 binding 11: storage class
+=== descriptor set 6 binding 13: storage class
 StorageBuffer
-=== descriptor set 6 binding 4
+=== descriptor set 6 binding 16
 struct nonwritable
-=== descriptor set 6 binding 4: storage class
+=== descriptor set 6 binding 16: storage class
 StorageBuffer
-=== descriptor set 6 binding 5
+=== descriptor set 6 binding 18
 struct nonwritable
-=== descriptor set 6 binding 5: storage class
+=== descriptor set 6 binding 18: storage class
 StorageBuffer
-=== descriptor set 6 binding 6
+=== descriptor set 6 binding 19
 struct
-=== descriptor set 6 binding 6: storage class
+=== descriptor set 6 binding 19: storage class
+StorageBuffer
+=== descriptor set 6 binding 22
+struct
+=== descriptor set 6 binding 22: storage class
+StorageBuffer
+=== descriptor set 6 binding 23
+struct nonwritable
+=== descriptor set 6 binding 23: storage class
+StorageBuffer
+=== descriptor set 6 binding 26
+struct nonwritable
+=== descriptor set 6 binding 26: storage class
 StorageBuffer
 === descriptor set 6 binding 8
 struct nonwritable
@@ -471,6 +542,10 @@ UniformConstant
 sampler
 === descriptor set 8 binding 3: storage class
 UniformConstant
+=== descriptor set 9 binding 0
+struct
+=== descriptor set 9 binding 0: storage class
+StorageBuffer
 === entry point
 RayGenerationKHR main
 === extension SPV_KHR_ray_tracing

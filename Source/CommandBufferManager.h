@@ -59,6 +59,8 @@ public:
     void WaitTransferIdle();
     void WaitDeviceIdle();
 
+    std::shared_ptr<Queues> GetQueues() const { return queues.lock(); }
+
 private:
     struct AllocatedCmds
     {

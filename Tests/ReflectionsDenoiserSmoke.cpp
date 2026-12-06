@@ -145,7 +145,7 @@ constexpr std::array<FbEntry, 29> kReprojectBindings = {{
     { FB_IMAGE_INDEX_Q2_CLUSTER_PREV, false },
 }};
 
-constexpr std::array<FbEntry, 22> kAdapterBindings = {{
+constexpr std::array<FbEntry, 24> kAdapterBindings = {{
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_S_H, true },
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_C_O_C_G, true },
     { FB_IMAGE_INDEX_Q2_COLOR_H_F, true },
@@ -168,9 +168,11 @@ constexpr std::array<FbEntry, 22> kAdapterBindings = {{
     { FB_IMAGE_INDEX_Q2_FOG_ACCUM, false },
     { FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS, false },
     { FB_IMAGE_INDEX_Q2_SUBSURFACE, false },
+    { FB_IMAGE_INDEX_SCREEN_EMIS_R_T, false },
+    { FB_IMAGE_INDEX_VIEW_DIRECTION, false },
 }};
 
-constexpr std::array<FbEntry, 16> kGradImgBindings = {{
+constexpr std::array<FbEntry, 19> kGradImgBindings = {{
     { FB_IMAGE_INDEX_NORMAL, true },
     { FB_IMAGE_INDEX_METALLIC_ROUGHNESS, true },
     { FB_IMAGE_INDEX_SURFACE_POSITION, true },
@@ -178,11 +180,14 @@ constexpr std::array<FbEntry, 16> kGradImgBindings = {{
     { FB_IMAGE_INDEX_Q2_GRAD_L_F_PING, true },
     { FB_IMAGE_INDEX_Q2_GRAD_H_F_SPEC_PING, true },
     { FB_IMAGE_INDEX_MOTION, false },
+    { FB_IMAGE_INDEX_THROUGHPUT, false },
     { FB_IMAGE_INDEX_Q2_GRAD_SAVED_SURF_POS, false },
     { FB_IMAGE_INDEX_Q2_GRAD_SAVED_VIEW_DIR, false },
     { FB_IMAGE_INDEX_Q2_COLOR_L_F_S_H, false },
     { FB_IMAGE_INDEX_Q2_COLOR_H_F, false },
     { FB_IMAGE_INDEX_Q2_COLOR_SPEC, false },
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH, false },
+    { FB_IMAGE_INDEX_Q2_VIEW_DEPTH_PREV, false },
     { FB_IMAGE_INDEX_Q2_BASE_COLOR, false },
     { FB_IMAGE_INDEX_Q2_METALLIC, false },
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_L_F_S_H_PREV, false },
@@ -236,17 +241,18 @@ constexpr std::array<FbEntry, 37> kTemporalBindings = {{
     { FB_IMAGE_INDEX_Q2_GRAD_SMPL_POS, false },
 }};
 
-constexpr std::array<FbEntry, 7> kAtrousLfBindings = {{
+constexpr std::array<FbEntry, 8> kAtrousLfBindings = {{
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, true },
     { FB_IMAGE_INDEX_Q2_ATROUS_PONG_L_F_S_H, true },
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, true },
     { FB_IMAGE_INDEX_Q2_ATROUS_PONG_L_F_C_O_C_G, true },
     { FB_IMAGE_INDEX_NORMAL_GEOMETRY, false },
     { FB_IMAGE_INDEX_DEPTH_GRAD, false },
+    { FB_IMAGE_INDEX_SURFACE_POSITION, false },
     { FB_IMAGE_INDEX_Q2_VIEW_DEPTH, false },
 }};
 
-constexpr std::array<FbEntry, 28> kAtrousBindings = {{
+constexpr std::array<FbEntry, 29> kAtrousBindings = {{
     { FB_IMAGE_INDEX_Q2_HIST_COLOR_H_F, true },
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_H_F, true },
     { FB_IMAGE_INDEX_Q2_ATROUS_PONG_H_F, true },
@@ -275,6 +281,7 @@ constexpr std::array<FbEntry, 28> kAtrousBindings = {{
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_S_H, false },
     { FB_IMAGE_INDEX_Q2_ATROUS_PING_L_F_C_O_C_G, false },
     { FB_IMAGE_INDEX_Q2_SUBSURFACE, false },
+    { FB_IMAGE_INDEX_SCREEN_EMIS_R_T, false },
 }};
 
 constexpr std::array<FbEntry, 21> kPrepareFinalBindings = {{
@@ -685,6 +692,8 @@ struct SynthHarness
     std::array<nvrhi::TextureHandle, ShFramebuffers_Count> fb{};
     nvrhi::TextureHandle refSpecTex;
     nvrhi::TextureHandle bloomDummyTex;
+    nvrhi::TextureHandle giDiffDummyTex;
+    nvrhi::TextureHandle ssdoDummyTex;
     nvrhi::TextureHandle volDummyTex;
     nvrhi::SamplerHandle clampSampler;
     nvrhi::BufferHandle globalUniformBuf;
@@ -705,6 +714,8 @@ struct SynthHarness
     nvrhi::BindingSetHandle emptySet;
     nvrhi::BindingLayoutHandle volLayout;
     nvrhi::BindingSetHandle volSet;
+    nvrhi::BindingLayoutHandle giDummyLayout;
+    nvrhi::BindingSetHandle giDummySet;
 
     PassBundle synthGbuffer;
     PassBundle synthShade;
@@ -742,6 +753,10 @@ void SynthHarness::ClearAndPoisonResources()
     }
     cmd->clearTextureFloat(bloomDummyTex, nvrhi::AllSubresources, nvrhi::Color(0.f));
     cmd->setTextureState(bloomDummyTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    cmd->clearTextureUInt(giDiffDummyTex, nvrhi::AllSubresources, 0u);
+    cmd->setTextureState(giDiffDummyTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+    cmd->clearTextureFloat(ssdoDummyTex, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 1.f, 1.f));
+    cmd->setTextureState(ssdoDummyTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
     cmd->clearTextureFloat(volDummyTex, nvrhi::AllSubresources, nvrhi::Color(0.f));
     cmd->setTextureState(volDummyTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
 
@@ -807,6 +822,11 @@ void SynthHarness::InitResources(nvrhi::IDevice *dev)
     d2.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
     d2.keepInitialState = true;
     bloomDummyTex = device->createTexture(d2);
+    ssdoDummyTex = device->createTexture(d2);
+
+    nvrhi::TextureDesc d2Ui = d2;
+    d2Ui.format = nvrhi::Format::R32_UINT;
+    giDiffDummyTex = device->createTexture(d2Ui);
 
     d2.dimension = nvrhi::TextureDimension::Texture3D;
     d2.depth = 1;
@@ -831,7 +851,8 @@ void SynthHarness::InitResources(nvrhi::IDevice *dev)
     tbuf.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
     tbuf.keepInitialState = true;
     tonemappingBuf = device->createBuffer(tbuf);
-    Require(refSpecTex != nullptr && bloomDummyTex != nullptr && volDummyTex != nullptr &&
+    Require(refSpecTex != nullptr && bloomDummyTex != nullptr && giDiffDummyTex != nullptr &&
+            ssdoDummyTex != nullptr && volDummyTex != nullptr &&
             clampSampler != nullptr && globalUniformBuf != nullptr && testParamsBuf != nullptr &&
             tonemappingBuf != nullptr, "create aux resources");
 
@@ -984,6 +1005,16 @@ void SynthHarness::InitPipelines(const std::filesystem::path &probeDir)
     volDesc.addItem(nvrhi::BindingSetItem::Sampler(BINDING_VOLUMETRIC_SAMPLER, clampSampler));
     volSet = device->createBindingSet(volDesc, volLayout);
 
+    giDummyLayout = MakeZeroOffsetLayout(device,
+        { nvrhi::BindingLayoutItem::Texture_SRV(0),
+          nvrhi::BindingLayoutItem::Texture_SRV(1),
+          nvrhi::BindingLayoutItem::Texture_SRV(2) });
+    nvrhi::BindingSetDesc giDesc;
+    giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, giDiffDummyTex));
+    giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(1, bloomDummyTex));
+    giDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, ssdoDummyTex));
+    giDummySet = device->createBindingSet(giDesc, giDummyLayout);
+
     ShTonemapping tm{};
     tm.tmExposureBias = 2.0f;
     tm.tmKneeStart = 1.0f;
@@ -1005,14 +1036,14 @@ void SynthHarness::InitPipelines(const std::filesystem::path &probeDir)
     synthGbuffer = BuildPass(spv("SynthGbuffer.comp.spv"), kGbufferBindings, false, testGbufLayout, nullptr);
     synthShade = BuildPass(spv("SynthShade.comp.spv"), kShadeBindings, false, testShadeLayout, nullptr);
     gradReproj = BuildPass(spv("CmQ2GradientReproject.comp.spv"), kReprojectBindings, false, nullptr, nullptr);
-    adapter = BuildPass(spv("CmQ2Adapter.comp.spv"), kAdapterBindings, false, nullptr, nullptr);
+    adapter = BuildPass(spv("CmQ2Adapter.comp.spv"), kAdapterBindings, false, giDummyLayout, nullptr);
     gradImg = BuildPass(spv("CmQ2GradientImg.comp.spv"), kGradImgBindings, false, nullptr, nullptr);
     gradAtrous = BuildPass(spv("CmQ2GradientAtrous.comp.spv"), kGradAtrousBindings, true, nullptr, nullptr);
     temporal = BuildPass(spv("CmQ2Temporal.comp.spv"), kTemporalBindings, false, nullptr, nullptr);
     atrousLf = BuildPass(spv("CmQ2AtrousLF.comp.spv"), kAtrousLfBindings, true, nullptr, nullptr);
     for (uint32_t i = 0; i < 4; i++)
     {
-        atrous[i] = BuildPass(spv("CmQ2Atrous.comp.spv"), kAtrousBindings, false, nullptr, &i);
+        atrous[i] = BuildPass(spv("CmQ2Atrous.comp.spv"), kAtrousBindings, false, giDummyLayout, &i);
     }
     prepareFinal = BuildPrepareFinalPass(spv("CmPrepareFinal.comp.spv"));
 }
@@ -1078,7 +1109,7 @@ void SynthHarness::RecordFilteredChain(nvrhi::ICommandList *cmd, uint32_t fullGr
     };
     for (uint32_t iter = 0; iter < 4; iter++)
     {
-        DispatchBundle(cmd, atrous[iter], nullptr, fullGroups, fullGroups, nullptr);
+        DispatchBundle(cmd, atrous[iter], giDummySet, fullGroups, fullGroups, nullptr);
         if (iter < 3u)
         {
             RequireUavBarriers(cmd, std::array<nvrhi::ITexture *, 3>{
@@ -1137,7 +1168,7 @@ void SynthHarness::RunFrame(const FrameConfig &cfg) const
         DispatchBundle(cmd, gradReproj, nullptr, gradGroups, gradGroups, nullptr);
     }
     DispatchBundle(cmd, synthShade, testShadeSet, fullGroups, fullGroups, nullptr);
-    DispatchBundle(cmd, adapter, nullptr, fullGroups, fullGroups, nullptr);
+    DispatchBundle(cmd, adapter, giDummySet, fullGroups, fullGroups, nullptr);
 
     if (cfg.fltEnable >= 0.5f)
     {
@@ -1734,8 +1765,9 @@ void PopulateHighResAtrousScene(nvrhi::ICommandList *cmd,
     }
 }
 
-void VerifyHighResAtrousNoRinging(nvrhi::IDevice *device, const std::filesystem::path &probeDir)
+void VerifyHighResAtrousNoRinging(const SynthHarness &h, const std::filesystem::path &probeDir)
 {
+    nvrhi::IDevice *device = h.device;
     constexpr uint32_t hw = 64u, hh = 1446u;
     const auto texs = CreateHighResAtrousTextures(device, hw, hh);
     auto cmd = device->createCommandList();
@@ -1756,6 +1788,7 @@ void VerifyHighResAtrousNoRinging(nvrhi::IDevice *device, const std::filesystem:
     ShGlobalUniform gu{};
     gu.renderWidth = static_cast<float>(hw);
     gu.renderHeight = static_cast<float>(hh);
+    gu.rayLength = 1000.0f;
     gu.fltEnable[0] = 1.0f;
     gu.debugShowFlags = DEBUG_SHOW_FLAG_ONLY_SPECULAR;
     cmd->writeBuffer(guBuf, &gu, sizeof(gu));
@@ -1792,11 +1825,13 @@ void VerifyHighResAtrousNoRinging(nvrhi::IDevice *device, const std::filesystem:
         pdesc.CS = sh;
         pdesc.addBindingLayout(fbLayout);
         pdesc.addBindingLayout(guLayout);
+        pdesc.addBindingLayout(h.giDummyLayout);
         auto pipe = device->createComputePipeline(pdesc);
         nvrhi::ComputeState state;
         state.setPipeline(pipe);
         state.addBindingSet(fbSet);
         state.addBindingSet(guSet);
+        state.addBindingSet(h.giDummySet);
         cmd->setComputeState(state);
         cmd->dispatch(gx, gy, 1);
         if (iter < 3u)
@@ -1846,7 +1881,7 @@ int main(int argc, char **argv)
             VerifyIndirectDiffuseHalfResEnergy(harness);
             VerifyStrafeParallaxAndOcclusion(harness);
             VerifyPrepareFinalAndProbes(harness);
-            VerifyHighResAtrousNoRinging(device, argv[2]);
+            VerifyHighResAtrousNoRinging(harness, argv[2]);
             Require(device->waitForIdle(), "final waitForIdle");
         }
         Require(gpu.errors.load() == 0, "zero Vulkan validation errors");

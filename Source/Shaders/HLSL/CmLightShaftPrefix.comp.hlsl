@@ -40,8 +40,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    const float nearPlane = max(globalUniform.volumeCameraNear, 0.001);
-    const float farPlane = max(globalUniform.volumeCameraFar, nearPlane + 0.001);
+    const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
+    const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
     const uint3 volumeSize = uint3(params.volumeSizeX, params.volumeSizeY, params.volumeSizeZ);
     const int maxActiveSlice = (params.debugMode == 0u && params.depthBoundsEnabled != 0u)
         ? computeColumnMaxActiveSlice(depthBounds, column, volumeSize, nearPlane, farPlane)
@@ -63,7 +63,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
         const float t0 = (float)z / (float)params.volumeSizeZ;
         const float t1 = (float)(z + 1) / (float)params.volumeSizeZ;
-        const float stepLength = (farPlane - nearPlane) * (t1 * t1 - t0 * t0);
+        const float stepLength =
+            shaftFroxelSliceToDistance(t1, nearPlane, farPlane) -
+            shaftFroxelSliceToDistance(t0, nearPlane, farPlane);
         const float sigma = max(current.a, 0.0);
         const float stepTransmittance = mediumTransmittance(sigma, stepLength);
         const float integration = mediumIntegration(sigma, stepLength);

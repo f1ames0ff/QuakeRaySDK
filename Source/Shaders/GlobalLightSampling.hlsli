@@ -71,6 +71,13 @@ float globalLightSolidAngleProxy(const ShLightEncoded encoded, const float3 p)
 
         return calcSolidAngleForSphere(r, max(distance(center, p), r));
     }
+    else if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+    {
+        const DtalGroupLight l = decodeAsDtalGroupLight(encoded);
+        const float r = max(max(l.boundsRadius, sqrt(max(l.area, 0.0) / M_PI)), 2.5e-6);
+
+        return calcSolidAngleForSphere(r, max(distance(l.center, p), r));
+    }
 
     else if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
     {
@@ -81,6 +88,21 @@ float globalLightSolidAngleProxy(const ShLightEncoded encoded, const float3 p)
     }
 
     return calcSolidAngleForSphere(encoded.data_0.w, max(length(encoded.data_0.xyz - p), encoded.data_0.w));
+}
+
+float globalLightAreaScale(const ShLightEncoded encoded)
+{
+    if (encoded.lightType == LIGHT_TYPE_TEXTURED_AREA)
+    {
+        return max(decodeAsTexturedAreaLight(encoded).meanEmiss, 0.0);
+    }
+
+    if (encoded.lightType == LIGHT_TYPE_DTAL_GROUP)
+    {
+        return max(decodeAsDtalGroupLight(encoded).meanEmiss, 0.0);
+    }
+
+    return 1.0;
 }
 
 float globalLightTarget(const ShLightEncoded encoded, const float3 p, const float3 n, const float3 V,
@@ -99,6 +121,19 @@ float globalLightTarget(const ShLightEncoded encoded, const float3 p, const floa
 
     const float proxy = globalLightSolidAngleProxy(encoded, p);
     return max(mass, proxy * kGlobalLightTargetFloor) * max(getLuminance(encoded.color), 0.0);
+}
+
+float globalLightTargetUnfloored(const ShLightEncoded encoded, const float3 p, const float3 n,
+                                 const float3 V, const float phongExp, const float phongScale,
+                                 const float phongWeight)
+{
+    if (encoded.lightType == LIGHT_TYPE_DIRECTIONAL)
+    {
+        return 0.0;
+    }
+
+    const float mass = q2LightSelectionMass(encoded, p, n, V, phongExp, phongScale, phongWeight);
+    return mass * max(getLuminance(encoded.color), 0.0);
 }
 
 void q2SampleGlobalLightsRIS(const uint seed, const uint sampleIndex,

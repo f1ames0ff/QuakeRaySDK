@@ -72,6 +72,62 @@ float HalfToFloat(uint16_t bits)
     return (bits & 0x8000u) != 0u ? -value : value;
 }
 
+uint16_t FloatToHalf(float value)
+{
+    const uint32_t bits = std::bit_cast<uint32_t>(value);
+    const uint32_t sign = (bits >> 16u) & 0x8000u;
+    const uint32_t mant = bits & 0x007FFFFFu;
+    const int32_t exp = int32_t((bits >> 23u) & 0xFFu) - 127 + 15;
+    if (exp <= 0)
+    {
+        return uint16_t(sign);
+    }
+    if (exp >= 31)
+    {
+        return uint16_t(sign | 0x7C00u);
+    }
+    return uint16_t(sign | (uint32_t(exp) << 10u) | (mant >> 13u));
+}
+
+uint32_t PackE5B9G9R9(float r, float g, float b)
+{
+    constexpr int kMantBits = 9;
+    constexpr int kExpBias = 15;
+    constexpr float kMaxVal = 65408.0f;
+    r = std::clamp(r, 0.0f, kMaxVal);
+    g = std::clamp(g, 0.0f, kMaxVal);
+    b = std::clamp(b, 0.0f, kMaxVal);
+    const float maxC = std::max(r, std::max(g, b));
+    if (maxC == 0.0f)
+    {
+        return 0u;
+    }
+    const int expP = std::max(-kExpBias - 1, int(std::floor(std::log2(maxC)))) + 1 + kExpBias;
+    const int maxS = int(std::lround(maxC * std::exp2(-float(expP - kExpBias - kMantBits))));
+    const int expShared = (maxS != (1 << kMantBits)) ? expP : (expP + 1);
+    const float s = std::exp2(-float(expShared - kExpBias - kMantBits));
+    const uint32_t ur = std::min(511u, uint32_t(std::lround(r * s)));
+    const uint32_t ug = std::min(511u, uint32_t(std::lround(g * s)));
+    const uint32_t ub = std::min(511u, uint32_t(std::lround(b * s)));
+    return (uint32_t(expShared) << 27u) | (ub << 18u) | (ug << 9u) | ur;
+}
+
+uint32_t PackRgbE32(float r, float g, float b)
+{
+    const float maxC = std::max(0.0f, std::max(r, std::max(g, b)));
+    if (maxC <= 0.0f)
+    {
+        return 0u;
+    }
+    const float exponent = std::clamp(std::floor(std::log2(maxC)), -20.0f, 11.0f);
+    const uint32_t resExp = uint32_t(exponent + 20.0f) << 27u;
+    const float scale = std::pow(2.0f, -exponent) * 256.0f;
+    const uint32_t vr = std::min(511u, uint32_t(std::lround(std::max(0.0f, r) * scale)));
+    const uint32_t vg = std::min(511u, uint32_t(std::lround(std::max(0.0f, g) * scale)));
+    const uint32_t vb = std::min(511u, uint32_t(std::lround(std::max(0.0f, b) * scale)));
+    return resExp | vr | (vg << 9u) | (vb << 18u);
+}
+
 class RtSmokeContext
 {
 public:
@@ -330,7 +386,11 @@ struct SmokeSceneResources
     nvrhi::BindingLayoutHandle lightLayout;
     nvrhi::BindingLayoutHandle rayStatsLayout;
     nvrhi::BufferHandle lightDummy;
-    nvrhi::BufferHandle lightStatsDummy;
+    nvrhi::BufferHandle lightVolumeProbesDummy;
+    nvrhi::BufferHandle transparencyFroxelsBuf;
+    nvrhi::BufferHandle lightVolumeLocalDummy;
+    nvrhi::TextureHandle lightVolumeOctaColorDummy;
+    nvrhi::TextureHandle lightVolumeOctaVisDummy;
     nvrhi::BufferHandle rayStatsDummy;
     nvrhi::BindingSetHandle lightSet;
     nvrhi::BindingSetHandle rayStatsSet;
@@ -367,7 +427,7 @@ void AppendSmokeQuadVerts(std::vector<ShVertex> &verts, std::vector<uint32_t> &i
     for (int i = 0; i < 4; i++)
     {
         ShVertex v = {};
-        std::memcpy(v.position, coords[i], sizeof(v.position));
+        std::memcpy(v.position, coords[i], sizeof(coords[i]));
         v.normal[1] = 1.0f;
         verts.push_back(v);
     }
@@ -445,6 +505,19 @@ void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r, bool inclu
     gu.worldUpVector[1] = 1.0f;
     gu.instanceGeomInfoOffset[0] = 0;
     gu.instanceGeomCount[0] = 1;
+    gu.volumeCameraNear = 0.05f;
+    gu.volumeCameraFar = 64.0f;
+    float volProj[16] = {};
+    qray::Matrix::MakeProjectionMatrix(volProj, 1.0f, 1.0f, 0.05f, 64.0f);
+    qray::Matrix::Multiply(gu.volumeViewProj, gu.view, volProj);
+    qray::Matrix::Inverse(gu.volumeViewProjInv, gu.volumeViewProj);
+    gu.finalGatherParams[0] = 1u;
+    gu.lightVolumeParams[0] = 1.0f;
+    gu.transparencyFroxelParams[0] = 1u;
+    gu.transparencyFroxelParams[1] = 16u;
+    gu.transparencyFroxelParams[2] = 12u;
+    gu.transparencyFroxelParams[3] = 8u;
+    gu.transparencyFroxelBlendParams[0] = 1.0f;
 
     nvrhi::rt::GeometryDesc geomDesc;
     geomDesc.geometryType = nvrhi::rt::GeometryType::Triangles;
@@ -492,6 +565,25 @@ void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r, bool inclu
     dev->waitForIdle();
 }
 
+void ClearInitialSmokeTargets(nvrhi::IDevice *dev, const SmokeSceneResources &r,
+                              const std::vector<float> &froxInit)
+{
+    auto initCmd = dev->createCommandList();
+    initCmd->open();
+    initCmd->clearBufferUInt(r.lightDummy, 0u);
+    initCmd->clearBufferUInt(r.lightVolumeProbesDummy, 0u);
+    initCmd->clearBufferUInt(r.lightVolumeLocalDummy, 0u);
+    initCmd->clearBufferUInt(r.rayStatsDummy, 0u);
+    initCmd->writeBuffer(r.transparencyFroxelsBuf, froxInit.data(), froxInit.size() * sizeof(float), 0);
+    initCmd->clearTextureUInt(r.lightVolumeOctaColorDummy, nvrhi::AllSubresources, 0u);
+    initCmd->clearTextureFloat(r.lightVolumeOctaVisDummy, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+    initCmd->clearTextureFloat(r.pingSh, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+    initCmd->clearTextureFloat(r.pingCocg, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+    initCmd->close();
+    dev->executeCommandList(initCmd);
+    dev->waitForIdle();
+}
+
 void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
 {
     nvrhi::BindingLayoutDesc ld;
@@ -499,13 +591,16 @@ void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
                     nvrhi::ShaderType::Pixel | nvrhi::ShaderType::Compute;
     ld.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0).setUnorderedAccessViewOffset(0));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL));
+    ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR));
+    ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS));
     r.lightLayout = dev->createBindingLayout(ld);
 
     nvrhi::BindingLayoutDesc rsd;
@@ -516,20 +611,41 @@ void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
 
     r.lightDummy = MakeStructBuf(dev, sizeof(ShLightEncoded) * 4u, sizeof(ShLightEncoded),
                                  nvrhi::ResourceStates::ShaderResource, "smokeLightDummy");
-    r.lightStatsDummy = MakeStructBuf(dev, 64u, sizeof(uint32_t),
-                                      nvrhi::ResourceStates::UnorderedAccess, "smokeLightStats", true);
+    r.lightVolumeProbesDummy = MakeStructBuf(dev, uint64_t(24576u) * 64u, 64u,
+                                             nvrhi::ResourceStates::UnorderedAccess, "smokeLvProbes", true);
+    r.transparencyFroxelsBuf = MakeStructBuf(dev, uint64_t(16u * 12u * 8u) * 48u, 48u,
+                                             nvrhi::ResourceStates::UnorderedAccess, "smokeFroxels", true);
+    r.lightVolumeLocalDummy = MakeStructBuf(dev, 16u, 16u,
+                                            nvrhi::ResourceStates::ShaderResource, "smokeLvLocal");
+
+    nvrhi::TextureDesc octaColDesc;
+    octaColDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    octaColDesc.width = 10u;
+    octaColDesc.height = 10u;
+    octaColDesc.format = nvrhi::Format::R32_UINT;
+    octaColDesc.isUAV = true;
+    octaColDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    octaColDesc.keepInitialState = true;
+    r.lightVolumeOctaColorDummy = dev->createTexture(octaColDesc);
+    nvrhi::TextureDesc octaVisDesc = octaColDesc;
+    octaVisDesc.format = nvrhi::Format::RG16_FLOAT;
+    r.lightVolumeOctaVisDummy = dev->createTexture(octaVisDesc);
+
     r.rayStatsDummy = MakeStructBuf(dev, 1024u, 1024u,
                                     nvrhi::ResourceStates::UnorderedAccess, "smokeRayStats", true);
 
     nvrhi::BindingSetDesc lsd;
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES, r.lightDummy));
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS, r.lightDummy));
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS, r.lightDummy));
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS, r.lightStatsDummy));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS, r.lightDummy));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS, r.lightDummy));
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS, r.lightDummy));
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL, r.lightDummy));
+    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS, r.lightDummy));
+    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS, r.lightDummy));
+    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS, r.lightDummy));
+    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES, r.lightVolumeProbesDummy));
+    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS, r.transparencyFroxelsBuf));
+    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL, r.lightVolumeLocalDummy));
+    lsd.addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, r.lightVolumeOctaColorDummy));
+    lsd.addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS, r.lightVolumeOctaVisDummy));
     r.lightSet = dev->createBindingSet(lsd, r.lightLayout);
 
     nvrhi::BindingSetDesc rssd;
@@ -564,6 +680,15 @@ void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
     fbd.setDepthAttachment(r.depthTex);
     r.framebuffer = dev->createFramebuffer(fbd);
     Require(r.framebuffer != nullptr, "create particle smoke framebuffer");
+
+    std::vector<float> froxInit(size_t(16u * 12u * 8u) * 12u, 0.0f);
+    for (size_t i = 0; i < size_t(16u * 12u * 8u); i++)
+    {
+        froxInit[i * 12u + 0u] = 2.8f;
+        froxInit[i * 12u + 1u] = 1.9f;
+        froxInit[i * 12u + 2u] = 1.1f;
+    }
+    ClearInitialSmokeTargets(dev, r, froxInit);
 }
 
 uint32_t VerifySmokePoolAndColorReadback(nvrhi::IDevice *dev,
@@ -758,6 +883,388 @@ void RunSmokeSimulationLoop(
         frameCtx.EndSlot(fi);
     }
     dev->waitForIdle();
+}
+
+void VerifyFroxelDebrisLighting(nvrhi::IDevice *dev,
+                              qray::rhi::RhiFrameContext &frameCtx,
+                              qray::rhi::RhiTextureTable &texTable,
+                              const qray::RhiGpuParticlePass::CreateInfo &ci,
+                              const SmokeSceneResources &r)
+{
+    qray::RhiGpuParticlePass froxelPass;
+    Require(froxelPass.Create(ci), "RhiGpuParticlePass::Create non-self-lit");
+    froxelPass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
+
+    auto debris = MakeModeBurst(QR_GPU_PARTICLE_RENDER_DEBRIS_3D, 0.0f, 1.0f, 0.0f, 0u);
+    debris.burst.emission = 0.0f;
+    debris.burst.sizeStartMin = 0.8f;
+    debris.burst.sizeStartMax = 0.8f;
+    debris.burst.colorStart = { { 1.0f, 0.9f, 0.8f, 1.0f } };
+    debris.burst.colorEnd = { { 1.0f, 0.9f, 0.8f, 1.0f } };
+
+    float view[16] = {}, proj[16] = {}, viewProj[16] = {};
+    const float camPos[3] = { 0.0f, 1.0f, 4.5f };
+    qray::Matrix::GetViewMatrix(view, camPos, 0.0f, 0.0f, 0.0f);
+    qray::Matrix::MakeProjectionMatrix(proj, 1.0f, 1.0f, 0.1f, 50.0f);
+    qray::Matrix::Multiply(viewProj, view, proj);
+
+    qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
+    vb.staticVertices = r.staticVerts;
+    vb.dynamicVertices = r.dynamicDummy;
+    vb.staticIndices = r.staticIndices;
+    vb.dynamicIndices = r.indexDummy;
+    vb.geometryInstances = r.geomInstances;
+    vb.geometryInstancesMatchPrev = r.matchPrev;
+    vb.previousDynamicVertices = r.dynamicDummy;
+    vb.previousDynamicIndices = r.indexDummy;
+
+    frameCtx.BeginSlot(0u);
+    nvrhi::ICommandList *cmd = frameCtx.GetCommandList(0u);
+    texTable.TrackPendingTextures(cmd);
+    cmd->clearTextureFloat(r.color0, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+    cmd->clearTextureFloat(r.color1, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+    cmd->clearDepthStencilTexture(r.depthTex, nvrhi::AllSubresources, true, 1.0f, false, 0u);
+
+    qray::RhiGpuParticlePass::SimInputs si = {};
+    si.frameIndex = 0u;
+    si.pUniformBuffer = r.uniformBuf;
+    si.pTopLevel = r.tlas;
+    si.vertexData = vb;
+    si.pSpawns = &debris;
+    si.spawnCount = 1u;
+    si.dt = 0.01f;
+    si.worldUp[1] = 1.0f;
+    Require(froxelPass.Simulate(cmd, si), "froxel debris Simulate");
+
+    qray::RhiGpuParticlePass::RenderInputs ri = {};
+    ri.frameIndex = 0u;
+    ri.pFramebuffer = r.framebuffer;
+    ri.pPingLfShTexture = r.pingSh;
+    ri.pPingLfCocgTexture = r.pingCocg;
+    ri.pUniformBuffer = r.uniformBuf;
+    ri.pTopLevel = r.tlas;
+    ri.pLightSet = r.lightSet;
+    ri.pRayStatsSet = r.rayStatsSet;
+    ri.pViewProj = viewProj;
+    ri.width = 64u;
+    ri.height = 64u;
+    ri.color0Format = nvrhi::Format::RGBA16_FLOAT;
+    ri.color1Format = nvrhi::Format::RGBA16_FLOAT;
+    Require(froxelPass.Render(cmd, ri), "froxel debris Render");
+    frameCtx.EndSlot(0u);
+    dev->waitForIdle();
+
+    nvrhi::TextureDesc colStageDesc = r.color0->getDesc();
+    colStageDesc.isRenderTarget = false;
+    colStageDesc.keepInitialState = false;
+    auto colStage = dev->createStagingTexture(colStageDesc, nvrhi::CpuAccessMode::Read);
+    auto copyCmd = dev->createCommandList();
+    copyCmd->open();
+    copyCmd->copyTexture(colStage, nvrhi::TextureSlice(), r.color0, nvrhi::TextureSlice());
+    copyCmd->close();
+    dev->executeCommandList(copyCmd);
+    dev->waitForIdle();
+
+    size_t pitch = 0;
+    const auto *px = static_cast<const uint8_t *>(
+        dev->mapStagingTexture(colStage, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    Require(px != nullptr, "map froxel debris color0");
+    uint32_t debrisLitPixels = 0u;
+    for (uint32_t y = 0; y < 64u; y++)
+    {
+        const auto *row = reinterpret_cast<const uint16_t *>(px + y * pitch);
+        for (uint32_t x = 0; x < 64u; x++)
+        {
+            const float sum = HalfToFloat(row[x * 4u + 0u]) +
+                              HalfToFloat(row[x * 4u + 1u]) +
+                              HalfToFloat(row[x * 4u + 2u]);
+            Require(std::isfinite(sum), "froxel debris pixel must be finite");
+            if (sum > 0.05f)
+            {
+                debrisLitPixels++;
+            }
+        }
+    }
+    dev->unmapStagingTexture(colStage);
+    Require(debrisLitPixels > 0u,
+            "non-self-lit 3D debris must be lit by TransparencyFroxels with zero pingSh");
+    froxelPass.ReleaseTargets();
+}
+
+struct SurfaceShadowTestResources
+{
+    nvrhi::TextureHandle depthWorldTex;
+    nvrhi::TextureHandle pongHfTex;
+    nvrhi::TextureHandle giDiffTex;
+    nvrhi::TextureHandle ssdoTex;
+    nvrhi::TextureHandle preFinalTex;
+    nvrhi::BufferHandle shadowUniform;
+    float viewProj[16] = {};
+};
+
+void PopulateSurfaceShadowBuffers(std::vector<float> &depthData,
+                                std::vector<uint32_t> &pongHfData,
+                                std::vector<uint32_t> &giData,
+                                std::vector<uint16_t> &ssdoData)
+{
+    const float tanHalf = std::tan(0.5f);
+    for (uint32_t cbY = 0u; cbY < 64u; cbY++)
+    {
+        for (uint32_t cbX = 0u; cbX < 64u; cbX++)
+        {
+            const uint32_t isOdd = cbX >= 32u ? 1u : 0u;
+            const uint32_t regX = (cbX - isOdd * 32u) * 2u + ((isOdd + cbY) & 1u);
+            const float u = (float(regX) + 0.5f) / 64.0f;
+            const float v = (float(cbY) + 0.5f) / 64.0f;
+            const float rx = (2.0f * u - 1.0f) * tanHalf;
+            const float ry = -(2.0f * v - 1.0f) * tanHalf;
+            const float rz = -1.0f;
+            const float rLen = std::sqrt(rx * rx + ry * ry + rz * rz);
+            const float dirY = ry / rLen;
+            if (dirY < -1e-4f)
+            {
+                depthData[cbY * 64u + cbX] = -1.0f / dirY;
+            }
+            if (regX < 32u)
+            {
+                pongHfData[cbY * 64u + cbX] = PackRgbE32(128.0f, 128.0f, 128.0f);
+            }
+        }
+    }
+
+    const uint32_t litGi = PackE5B9G9R9(1.2f, 1.2f, 1.2f);
+    const uint32_t darkGi = PackE5B9G9R9(0.04f, 0.04f, 0.04f);
+    for (uint32_t y = 0u; y < 64u; y++)
+    {
+        for (uint32_t x = 0u; x < 64u; x++)
+        {
+            const bool litHalf = (x < 32u);
+            giData[y * 64u + x] = litHalf ? litGi : darkGi;
+            const size_t base = (size_t(y) * 64u + x) * 4u;
+            ssdoData[base + 1u] = FloatToHalf(1.0f);
+            ssdoData[base + 3u] = FloatToHalf(litHalf ? 1.0f : 0.20f);
+        }
+    }
+}
+
+void CreateSurfaceShadowTestResources(nvrhi::IDevice *dev, SurfaceShadowTestResources &res)
+{
+    auto makeSrvTex = [&](nvrhi::Format fmt, const char *name)
+    {
+        nvrhi::TextureDesc td;
+        td.width = 64u;
+        td.height = 64u;
+        td.format = fmt;
+        td.isShaderResource = true;
+        td.keepInitialState = true;
+        td.initialState = nvrhi::ResourceStates::ShaderResource;
+        td.debugName = name;
+        return dev->createTexture(td);
+    };
+    res.depthWorldTex = makeSrvTex(nvrhi::Format::R32_FLOAT, "smokeShadowDepthWorld");
+    res.pongHfTex = makeSrvTex(nvrhi::Format::R32_UINT, "smokeShadowPongHf");
+    res.giDiffTex = makeSrvTex(nvrhi::Format::R32_UINT, "smokeShadowGiDiff");
+    res.ssdoTex = makeSrvTex(nvrhi::Format::RGBA16_FLOAT, "smokeShadowSsdo");
+    res.preFinalTex = makeSrvTex(nvrhi::Format::RGBA16_FLOAT, "smokeShadowPreFinal");
+
+    std::vector<float> depthData(64u * 64u, 1000.0f);
+    std::vector<uint32_t> pongHfData(64u * 64u, 0u);
+    std::vector<uint32_t> giData(64u * 64u, 0u);
+    std::vector<uint16_t> ssdoData(64u * 64u * 4u, 0u);
+    std::vector<uint16_t> preFinalData(64u * 64u * 4u, 0u);
+    PopulateSurfaceShadowBuffers(depthData, pongHfData, giData, ssdoData);
+
+    ShGlobalUniform sgu = {};
+    const float camPos[3] = { 0.0f, 1.0f, 4.5f };
+    std::copy_n(camPos, 3, sgu.cameraPosition);
+    qray::Matrix::GetViewMatrix(sgu.view, camPos, 0.0f, 0.0f, 0.0f);
+    qray::Matrix::Inverse(sgu.invView, sgu.view);
+    qray::Matrix::MakeProjectionMatrix(sgu.projection, 1.0f, 1.0f, 0.1f, 50.0f);
+    qray::Matrix::Inverse(sgu.invProjection, sgu.projection);
+    sgu.renderWidth = 64.0f;
+    sgu.renderHeight = 64.0f;
+    sgu.upscaledRenderWidth = 64.0f;
+    sgu.upscaledRenderHeight = 64.0f;
+    sgu.rayLength = 100.0f;
+    sgu.rayCullMaskWorld = INSTANCE_MASK_WORLD_0;
+    sgu.worldUpVector[1] = 1.0f;
+    sgu.instanceGeomCount[0] = 1;
+    sgu.finalGatherParams[0] = 1u;
+    sgu.ssdoParams[0] = 1.0f;
+    sgu.ssdoParams[1] = 1.0f;
+    qray::Matrix::Multiply(res.viewProj, sgu.view, sgu.projection);
+
+    nvrhi::BufferDesc ud;
+    ud.byteSize = sizeof(ShGlobalUniform);
+    ud.isConstantBuffer = true;
+    ud.keepInitialState = true;
+    ud.initialState = nvrhi::ResourceStates::ConstantBuffer;
+    res.shadowUniform = dev->createBuffer(ud);
+
+    auto upCmd = dev->createCommandList();
+    upCmd->open();
+    upCmd->writeBuffer(res.shadowUniform, &sgu, sizeof(sgu));
+    upCmd->writeTexture(res.depthWorldTex, 0u, 0u, depthData.data(), 64u * sizeof(float));
+    upCmd->writeTexture(res.pongHfTex, 0u, 0u, pongHfData.data(), 64u * sizeof(uint32_t));
+    upCmd->writeTexture(res.giDiffTex, 0u, 0u, giData.data(), 64u * sizeof(uint32_t));
+    upCmd->writeTexture(res.ssdoTex, 0u, 0u, ssdoData.data(), 64u * 4u * sizeof(uint16_t));
+    upCmd->writeTexture(res.preFinalTex, 0u, 0u, preFinalData.data(), 64u * 4u * sizeof(uint16_t));
+    upCmd->close();
+    dev->executeCommandList(upCmd);
+    dev->waitForIdle();
+}
+
+void ReadbackAndCheckSurfaceShadow(nvrhi::IDevice *dev, const SmokeSceneResources &r, const char *label)
+{
+    nvrhi::TextureDesc colStageDesc = r.color0->getDesc();
+    colStageDesc.isRenderTarget = false;
+    colStageDesc.keepInitialState = false;
+    auto colStage = dev->createStagingTexture(colStageDesc, nvrhi::CpuAccessMode::Read);
+    auto copyCmd = dev->createCommandList();
+    copyCmd->open();
+    copyCmd->copyTexture(colStage, nvrhi::TextureSlice(), r.color0, nvrhi::TextureSlice());
+    copyCmd->close();
+    dev->executeCommandList(copyCmd);
+    dev->waitForIdle();
+
+    size_t pitch = 0;
+    const auto *px = static_cast<const uint8_t *>(
+        dev->mapStagingTexture(colStage, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    Require(px != nullptr, std::string("map shadow color0 ") + label);
+    double leftSum = 0.0, rightSum = 0.0;
+    uint32_t leftCnt = 0u, rightCnt = 0u;
+    for (uint32_t y = 0u; y < 64u; y++)
+    {
+        const auto *row = reinterpret_cast<const uint16_t *>(px + y * pitch);
+        for (uint32_t x = 0u; x < 64u; x++)
+        {
+            const float rC = HalfToFloat(row[x * 4u + 0u]);
+            const float gC = HalfToFloat(row[x * 4u + 1u]);
+            const float bC = HalfToFloat(row[x * 4u + 2u]);
+            const float lum = rC * 0.2126f + gC * 0.7152f + bC * 0.0722f;
+            Require(std::isfinite(lum), std::string("shadow blood pixel must be finite ") + label);
+            if (lum <= 1e-4f)
+            {
+                continue;
+            }
+            if (x < 30u)
+            {
+                leftSum += double(lum);
+                leftCnt++;
+            }
+            else if (x > 33u)
+            {
+                rightSum += double(lum);
+                rightCnt++;
+            }
+        }
+    }
+    dev->unmapStagingTexture(colStage);
+    Require(leftCnt > 0u && rightCnt > 0u, std::string("both lit and shadowed halves must draw ") + label);
+    const double leftMean = leftSum / double(leftCnt);
+    const double rightMean = rightSum / double(rightCnt);
+    std::cout << "qray_gpu_particles_smoke [" << label << "]: leftCnt=" << leftCnt
+              << " leftMean=" << leftMean << " rightCnt=" << rightCnt
+              << " rightMean=" << rightMean << '\n';
+    Require(rightMean < leftMean * 0.40,
+            std::string("shadowed surface must darken resting ") + label);
+}
+
+void VerifySurfaceShadowCase(nvrhi::IDevice *dev,
+                             qray::rhi::RhiFrameContext &frameCtx,
+                             qray::rhi::RhiTextureTable &texTable,
+                             const qray::RhiGpuParticlePass::CreateInfo &ci,
+                             const SmokeSceneResources &r,
+                             QrGpuParticleRenderMode mode,
+                             const char *label)
+{
+    qray::RhiGpuParticlePass shadowPass;
+    Require(shadowPass.Create(ci), std::string("Create shadow pass ") + label);
+    shadowPass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
+
+    SurfaceShadowTestResources res;
+    CreateSurfaceShadowTestResources(dev, res);
+
+    const uint32_t restFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                               QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT;
+    std::array<qray::RhiGpuParticlePass::SpawnSubmission, 2> bloodSpawns = {
+        MakeModeBurst(mode, -1.2f, 0.30f, -2.5f, restFlags),
+        MakeModeBurst(mode,  1.2f, 0.30f, -2.5f, restFlags),
+    };
+    for (auto &sub : bloodSpawns)
+    {
+        sub.burst.count = 16u;
+        sub.burst.sizeStartMin = 0.35f;
+        sub.burst.sizeStartMax = 0.35f;
+        sub.burst.emission = 0.0f;
+        sub.burst.colorStart = { { 0.85f, 0.06f, 0.06f, 1.0f } };
+        sub.burst.colorEnd = { { 0.85f, 0.06f, 0.06f, 1.0f } };
+    }
+
+    qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
+    vb.staticVertices = r.staticVerts;
+    vb.dynamicVertices = r.dynamicDummy;
+    vb.staticIndices = r.staticIndices;
+    vb.dynamicIndices = r.indexDummy;
+    vb.geometryInstances = r.geomInstances;
+    vb.geometryInstancesMatchPrev = r.matchPrev;
+    vb.previousDynamicVertices = r.dynamicDummy;
+    vb.previousDynamicIndices = r.indexDummy;
+
+    for (int step = 0; step < 18; step++)
+    {
+        const uint32_t fi = uint32_t(step % qray::MAX_FRAMES_IN_FLIGHT);
+        frameCtx.BeginSlot(fi);
+        nvrhi::ICommandList *cmd = frameCtx.GetCommandList(fi);
+        texTable.TrackPendingTextures(cmd);
+        if (step == 0)
+        {
+            cmd->clearTextureFloat(r.color0, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearTextureFloat(r.color1, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearDepthStencilTexture(r.depthTex, nvrhi::AllSubresources, true, 1.0f, false, 0u);
+        }
+        qray::RhiGpuParticlePass::SimInputs si = {};
+        si.frameIndex = fi;
+        si.pUniformBuffer = res.shadowUniform;
+        si.pTopLevel = r.tlas;
+        si.vertexData = vb;
+        si.pSpawns = step == 0 ? bloodSpawns.data() : nullptr;
+        si.spawnCount = step == 0 ? 2u : 0u;
+        si.dt = 0.03f;
+        si.time = float(step) * 0.03f;
+        si.worldUp[1] = 1.0f;
+        si.enableCollision = true;
+        Require(shadowPass.Simulate(cmd, si), std::string("shadow Simulate ") + label);
+
+        if (step == 17)
+        {
+            qray::RhiGpuParticlePass::RenderInputs ri = {};
+            ri.frameIndex = fi;
+            ri.pFramebuffer = r.framebuffer;
+            ri.pDepthTexture = r.depthTex;
+            ri.pDepthWorldTexture = res.depthWorldTex;
+            ri.pPreFinalTexture = res.preFinalTex;
+            ri.pPingLfShTexture = r.pingSh;
+            ri.pPingLfCocgTexture = r.pingCocg;
+            ri.pPongHfTexture = res.pongHfTex;
+            ri.pGiDiffuseTexture = res.giDiffTex;
+            ri.pSsdoTexture = res.ssdoTex;
+            ri.pUniformBuffer = res.shadowUniform;
+            ri.pTopLevel = r.tlas;
+            ri.pLightSet = r.lightSet;
+            ri.pRayStatsSet = r.rayStatsSet;
+            ri.pViewProj = res.viewProj;
+            ri.width = 64u;
+            ri.height = 64u;
+            ri.color0Format = nvrhi::Format::RGBA16_FLOAT;
+            ri.color1Format = nvrhi::Format::RGBA16_FLOAT;
+            Require(shadowPass.Render(cmd, ri), std::string("shadow Render ") + label);
+        }
+        frameCtx.EndSlot(fi);
+    }
+    dev->waitForIdle();
+    ReadbackAndCheckSurfaceShadow(dev, r, label);
+    shadowPass.ReleaseTargets();
 }
 
 struct MediumTestSpec
@@ -1221,7 +1728,6 @@ int main(int argc, char **argv)
         Require(pass.Create(ci), "RhiGpuParticlePass::Create");
         pass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
 
-        // Allocate an LUT_3D brick driving particles along +X.
         std::vector<float> lutVecs(2u * 2u * 2u * 3u, 0.0f);
         for (size_t i = 0; i < 8u; i++)
         {
@@ -1269,8 +1775,11 @@ int main(int argc, char **argv)
         };
 
         RunSmokeSimulationLoop(dev, frameCtx, texTable, pass, r, vol, spawns);
-
         const uint32_t litPixels = VerifySmokePoolAndColorReadback(dev, pass, r);
+
+        VerifyFroxelDebrisLighting(dev, frameCtx, texTable, ci, r);
+        VerifySurfaceShadowCase(dev, frameCtx, texTable, ci, r, QR_GPU_PARTICLE_RENDER_LIQUID, "liquid_blood");
+        VerifySurfaceShadowCase(dev, frameCtx, texTable, ci, r, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, "retro_blood");
 
         pass.RequestReset();
         SmokeSceneResources medRes;

@@ -97,7 +97,7 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
             if (any(highResPos >= int2(globalUniform.renderWidth, globalUniform.renderHeight)))
                 continue;
 
-            const float4 color = framebufGodRays_Sampled.Load(int3(lowResPos, 0));
+            const float4 color = float4(texelFetchGodRays(lowResPos), 0.0);
             const float viewDepth = abs(framebufQ2ViewDepth_Sampled.Load(int3(getCheckerboardPix(highResPos), 0)).r);
 
             // depth-aware (bilateral) and spatial weights, exactly as Q2RTX

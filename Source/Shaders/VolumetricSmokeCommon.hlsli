@@ -41,7 +41,9 @@ struct ShVolumetricSmokeLit
     float4 sunAndSky;              // rgb = direct sun irradiance * shadow, w = upward sky vis
     float4 localDirAndDist[3];     // [0..2]: xyz = unit dir to light, w = effective radius
     float4 localColorAndParam[3];  // [0..2]: rgb = attenuated light * shadow, w = packed toSun.xyz
-    float4 ambientIrradiance;      // rgb = 3D hemisphere ambient + bounce, w = bounce floor
+    float4 ambientIrradiance;      // rgb = indirect lift (Light Volume when froxels are on, else
+                                   //       hemisphere ambient + bounce), w = froxel blend weight
+                                   //       of the rgb (0 = legacy ambient, 1 = Light Volume)
 };
 
 struct VolumetricSmokeParams_BT

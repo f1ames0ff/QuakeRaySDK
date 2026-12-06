@@ -85,10 +85,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          float(globalUniform.antiFireflyEnabled) + globalUniform.volumeAmbient.x +
          globalUniform.volumeSourceColor.x + globalUniform.volumeDirToSource.x +
          globalUniform.volumeSourceAsymmetry + float(globalUniform.coreQ2RTX) +
-         float(globalUniform.q2DepthGradMode) + globalUniform.skyNee +
-         float(globalUniform.q2LightStatsMode) + float(globalUniform.reflRefrEarlyOut) +
-         float(globalUniform.neeLightSamples) + globalUniform.turbWarpStrength +
-         float(globalUniform.instanceGeomInfoOffset[0].x) +
+         float(globalUniform.q2DepthGradMode) + globalUniform.skyNee + float(globalUniform.__padLightStats) +
+         float(globalUniform.reflRefrEarlyOut) + float(globalUniform.neeLightSamples) +
+         globalUniform.turbWarpStrength + float(globalUniform.instanceGeomInfoOffset[0].x) +
          float(globalUniform.instanceGeomInfoOffsetPrev[0].x) + float(globalUniform.instanceGeomCount[0].x) +
          globalUniform.viewProjCubemap[0][0][0] + globalUniform.skyCubemapRotationTransform[0][0] +
          globalUniform.fogMins[0].x + float(globalUniform.fogIsActive[0]) + globalUniform.fogMaxs[0].x +
@@ -100,7 +99,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          float(globalUniform.glassBlur) + float(globalUniform.glassDenoise) +
          float(globalUniform.glassParticles) + globalUniform.sceneUnitsPerHostUnit +
          float(globalUniform.__pad7) + float(globalUniform.__pad8) + float(globalUniform.__pad9) +
-         float(globalUniform.__pad10) + globalUniform.proceduralSkySunDirRadius.x +
+         float(globalUniform.__pad10) + globalUniform.lightVolumeParams.x +
+         globalUniform.lightVolumeLocalParams[0].x + globalUniform.radianceCacheParams.x +
+         float(globalUniform.giReservoirParams.x) + float(globalUniform.radianceSplitParams.x) +
+         float(globalUniform.transparencyFroxelParams.x) + globalUniform.transparencyFroxelBlendParams.x +
+         float(globalUniform.finalGatherParams.x) + globalUniform.ssdoParams.x +
+         float(globalUniform.lightVolumeAtlasParams.x) + globalUniform.proceduralSkySunDirRadius.x +
          globalUniform.proceduralSkySunColorMode.x + globalUniform.proceduralSkyMoonDirRadius.x +
          globalUniform.proceduralSkyMoonColorPhase.x + globalUniform.proceduralSkyStarParams.x +
          globalUniform.proceduralSkyAtmoExtinction.x + globalUniform.proceduralSkyCosmicMeta.x +
@@ -166,13 +170,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // The sampled view is fetched and sampled too. A uint texture can not be sampled,
     // so one float texture samples every sampler of the table in turn.
 
-    // framebufAlbedo  r11g11b10f
+    // framebufAlbedo  rgba16f
     framebufAlbedo[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufAlbedo[pix].x);
     v += float(framebufAlbedo_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufAlbedo_Sampler, uv, 0.0).x;
 
-    // framebufAlbedo_Prev  r11g11b10f
+    // framebufAlbedo_Prev  rgba16f
     framebufAlbedo_Prev[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufAlbedo_Prev[pix].x);
     v += float(framebufAlbedo_Prev_Sampled.Load(int3(pix, 0)).x);
@@ -328,25 +332,25 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufThroughput_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufThroughput_Sampler, uv, 0.0).x;
 
-    // framebufPreFinal  r11g11b10f
+    // framebufPreFinal  rgba16f
     framebufPreFinal[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufPreFinal[pix].x);
     v += float(framebufPreFinal_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufPreFinal_Sampler, uv, 0.0).x;
 
-    // framebufFinal  r11g11b10f
+    // framebufFinal  rgba16f
     framebufFinal[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufFinal[pix].x);
     v += float(framebufFinal_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufFinal_Sampler, uv, 0.0).x;
 
-    // framebufUpscaledPing  r11g11b10f
+    // framebufUpscaledPing  rgba16f
     framebufUpscaledPing[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufUpscaledPing[pix].x);
     v += float(framebufUpscaledPing_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufUpscaledPing_Sampler, uv, 0.0).x;
 
-    // framebufUpscaledPong  r11g11b10f
+    // framebufUpscaledPong  rgba16f
     framebufUpscaledPong[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufUpscaledPong[pix].x);
     v += float(framebufUpscaledPong_Sampled.Load(int3(pix, 0)).x);
@@ -520,32 +524,32 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufAtrousFilteredVariance_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufAtrousFilteredVariance_Sampler, uv, 0.0).x;
 
-    // framebufAcidFogRT  r11g11b10f
-    framebufAcidFogRT[pix] = float4(1.0, 1.0, 1.0, 1.0);
+    // framebufAcidFogRT  r32ui
+    framebufAcidFogRT[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufAcidFogRT[pix].x);
     v += float(framebufAcidFogRT_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufAcidFogRT_Sampler, uv, 0.0).x;
 
-    // framebufAcidFog  r11g11b10f
-    framebufAcidFog[pix] = float4(1.0, 1.0, 1.0, 1.0);
+    // framebufAcidFog  r32ui
+    framebufAcidFog[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufAcidFog[pix].x);
     v += float(framebufAcidFog_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufAcidFog_Sampler, uv, 0.0).x;
 
-    // framebufScreenEmisRT  r11g11b10f
-    framebufScreenEmisRT[pix] = float4(1.0, 1.0, 1.0, 1.0);
+    // framebufScreenEmisRT  r32ui
+    framebufScreenEmisRT[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufScreenEmisRT[pix].x);
     v += float(framebufScreenEmisRT_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufScreenEmisRT_Sampler, uv, 0.0).x;
 
-    // framebufScreenEmission  r11g11b10f
+    // framebufScreenEmission  rgba16f
     framebufScreenEmission[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufScreenEmission[pix].x);
     v += float(framebufScreenEmission_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufScreenEmission_Sampler, uv, 0.0).x;
 
-    // framebufGodRays  r11g11b10f
-    framebufGodRays[pix] = float4(1.0, 1.0, 1.0, 1.0);
+    // framebufGodRays  r32ui
+    framebufGodRays[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufGodRays[pix].x);
     v += float(framebufGodRays_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufGodRays_Sampler, uv, 0.0).x;
@@ -556,49 +560,49 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufGodRaysFiltered_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufGodRaysFiltered_Sampler, uv, 0.0).x;
 
-    // framebufBloomInput  r11g11b10f
+    // framebufBloomInput  rgba16f
     framebufBloomInput[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufBloomInput[pix].x);
     v += float(framebufBloomInput_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufBloomInput_Sampler, uv, 0.0).x;
 
-    // framebufBloom_Mip1  r11g11b10f
+    // framebufBloom_Mip1  rgba16f
     framebufBloom_Mip1[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufBloom_Mip1[pix].x);
     v += float(framebufBloom_Mip1_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufBloom_Mip1_Sampler, uv, 0.0).x;
 
-    // framebufBloom_Mip2  r11g11b10f
+    // framebufBloom_Mip2  rgba16f
     framebufBloom_Mip2[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufBloom_Mip2[pix].x);
     v += float(framebufBloom_Mip2_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufBloom_Mip2_Sampler, uv, 0.0).x;
 
-    // framebufBloom_Mip3  r11g11b10f
+    // framebufBloom_Mip3  rgba16f
     framebufBloom_Mip3[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufBloom_Mip3[pix].x);
     v += float(framebufBloom_Mip3_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufBloom_Mip3_Sampler, uv, 0.0).x;
 
-    // framebufBloom_Mip4  r11g11b10f
+    // framebufBloom_Mip4  rgba16f
     framebufBloom_Mip4[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufBloom_Mip4[pix].x);
     v += float(framebufBloom_Mip4_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufBloom_Mip4_Sampler, uv, 0.0).x;
 
-    // framebufBloom_Mip5  r11g11b10f
+    // framebufBloom_Mip5  rgba16f
     framebufBloom_Mip5[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufBloom_Mip5[pix].x);
     v += float(framebufBloom_Mip5_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufBloom_Mip5_Sampler, uv, 0.0).x;
 
-    // framebufBloom_Result  r11g11b10f
+    // framebufBloom_Result  rgba16f
     framebufBloom_Result[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufBloom_Result[pix].x);
     v += float(framebufBloom_Result_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufBloom_Result_Sampler, uv, 0.0).x;
 
-    // framebufWipeEffectSource  r11g11b10f
+    // framebufWipeEffectSource  rgba16f
     framebufWipeEffectSource[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufWipeEffectSource[pix].x);
     v += float(framebufWipeEffectSource_Sampled.Load(int3(pix, 0)).x);
@@ -964,14 +968,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2Subsurface_Sampler, uv, 0.0).x;
 
-    // framebufQ2SssDiffuse  r11g11b10f
-    framebufQ2SssDiffuse[pix] = float4(1.0, 1.0, 1.0, 1.0);
+    // framebufQ2SssDiffuse  r32ui
+    framebufQ2SssDiffuse[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufQ2SssDiffuse[pix].x);
     v += float(framebufQ2SssDiffuse_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2SssDiffuse_Sampler, uv, 0.0).x;
 
-    // framebufQ2SssTemp  r11g11b10f
-    framebufQ2SssTemp[pix] = float4(1.0, 1.0, 1.0, 1.0);
+    // framebufQ2SssTemp  r32ui
+    framebufQ2SssTemp[pix] = uint4(1u, 1u, 1u, 1u);
     v += float(framebufQ2SssTemp[pix].x);
     v += float(framebufQ2SssTemp_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2SssTemp_Sampler, uv, 0.0).x;

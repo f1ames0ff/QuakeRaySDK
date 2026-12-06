@@ -21,6 +21,7 @@
 #include "EditorSession.h"
 #include "EditorSpatial.h"
 #include "EditorUi.h"
+#include "EditorViewport.h"
 
 #include <imgui.h>
 
@@ -2049,7 +2050,7 @@ void DrawSystemIndirectGiSection(EditorRenderSettings &s, const EditorRenderSett
     }
     ResetIfClicked(s.restir, b.restir, &restirReset);
 
-    int32_t cand = std::clamp(int32_t(s.restirCandidates + 0.5f), 1, 64);
+    int32_t cand = std::clamp(int32_t(std::lround(s.restirCandidates)), 1, 64);
     bool candReset = false;
     if (EditorGuiSliderInt("rt_restir_candidates", &cand, 1, 64,
                            { !AlmostEq(s.restirCandidates, b.restirCandidates), s.restir > 0.0f,
@@ -2199,6 +2200,55 @@ void DrawComboSettingRow(const char *label, int32_t *value, int32_t baseValue,
         *value = clamped;
     }
     ResetIfClicked(*value, baseValue, &reset);
+}
+
+void DrawGlobalIdTech8Section(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    DrawBoolSettingRow("rt_restir_gi", &s.restirGi, b.restirGi,
+                       "Temporal + spatial ReSTIR resampling of 1-bounce indirect GI.");
+    DrawBoolSettingRow("rt_light_volume", &s.lightVolume, b.lightVolume,
+                       "Cascaded SH4 irradiance volume for diffuse bounce fallback.");
+    DrawIntSettingRow("rt_light_volume_rays", &s.lightVolumeRays, b.lightVolumeRays, 16, 64,
+                      "Probe update ray budget per volume update.");
+    DrawBoolSettingRow("rt_radiance_cache", &s.radianceCache, b.radianceCache,
+                       "World-space hash radiance cache queried by volume probes.");
+    DrawBoolSettingRow("rt_radiance_cache_split", &s.radianceCacheSplit, b.radianceCacheSplit,
+                       "Split volume probe updates into visibility and deferred shading passes.");
+    DrawBoolSettingRow("rt_transparency_froxel", &s.transparencyFroxel, b.transparencyFroxel,
+                       "Frustum-aligned SH4 froxel volume for glass paint, particles, and light shafts.");
+
+    static constexpr const char *kFroxelQualityItems[] = { "low (64x36x32)", "medium (96x54x48)", "high (128x72x64)" };
+    DrawComboSettingRow("rt_transparency_froxel_quality", &s.transparencyFroxelQuality,
+                        b.transparencyFroxelQuality, kFroxelQualityItems, 3,
+                        "Transparency froxel grid resolution tier.");
+
+    DrawBoolSettingRow("rt_final_gather", &s.finalGather, b.finalGather,
+                       "0-shading 3-tier Final Gather (screen cache -> WRC -> octahedral light volume).");
+    static constexpr const char *kFgQualityItems[] = { "half (1/2)", "quarter (1/4)" };
+    DrawComboSettingRow("rt_final_gather_quality", &s.finalGatherQuality,
+                        b.finalGatherQuality, kFgQualityItems, 2,
+                        "Final Gather dispatch resolution divisor.");
+    DrawBoolSettingRow("rt_ssdo", &s.ssdo, b.ssdo,
+                       "Horizon SSDO micro-occlusion and bent-normal specular occlusion.");
+    DrawBoolSettingRow("rt_async_compute", &s.asyncCompute, b.asyncCompute,
+                       "Overlap LightVolume + Frustum Froxels on compute queue with Primary/Decals.");
+
+    const FloatSettingRow idTech8Rows[] = {
+        { "rt_light_volume_weight", &s.lightVolumeWeight, b.lightVolumeWeight, 0.0f, 1.0f, "%.2f", nullptr },
+        { "rt_radiance_cache_cell", &s.radianceCacheCellSize, b.radianceCacheCellSize, 1.0f, 80.0f, "%.1f",
+          "World radiance cache cell size in Quake units (40 u = 1 m)." },
+        { "rt_radiance_cache_lod", &s.radianceCacheLodDistance, b.radianceCacheLodDistance, 40.0f, 4096.0f, "%.0f",
+          "World radiance cache LOD distance in Quake units (40 u = 1 m)." },
+        { "rt_radiance_cache_age", &s.radianceCacheAge, b.radianceCacheAge, 1.0f, 300.0f, "%.0f",
+          "Radiance cache entry lifetime in frames." },
+        { "rt_transparency_froxel_blend", &s.transparencyFroxelBlend, b.transparencyFroxelBlend, 0.0f, 1.0f, "%.2f",
+          nullptr },
+        { "rt_ssdo_strength", &s.ssdoStrength, b.ssdoStrength, 0.0f, 2.0f, "%.2f",
+          "SSDO ambient & specular occlusion crevice strength." },
+        { "rt_ssdo_radius", &s.ssdoRadius, b.ssdoRadius, 2.0f, 160.0f, "%.1f",
+          "SSDO screen-space micro-occlusion radius in Quake units (40 u = 1 m)." },
+    };
+    DrawFloatSettingRows(idTech8Rows, std::size(idTech8Rows));
 }
 
 void DrawClampedVec3SettingRow(const char *label, float vec[3], const float baseVec[3],
@@ -2376,14 +2426,29 @@ void DrawGlobalLightingSection(EditorRenderSettings &s, const EditorRenderSettin
                        "rt_model_lights: light character models from emissive geometry (DTAL).");
     DrawBoolSettingRow("DTAL level lights", &s.levelLights, b.levelLights,
                        "rt_level_lights: light level flame/torch models from emissive geometry.");
+    DrawBoolSettingRow("rt_light_grid", &s.lightGrid, b.lightGrid,
+                       "Cascaded GPU light grid for direct and indirect NEE.");
+
+    bool restirOn = s.restir > 0.0f;
+    bool restirReset = false;
+    if (EditorGuiCheckbox("rt_restir", &restirOn,
+                          { (s.restir > 0.0f) != (b.restir > 0.0f), true,
+                            "Temporal + spatial direct-light ReSTIR resampling.", nullptr, &restirReset }))
+    {
+        s.restir = restirOn ? 1.0f : 0.0f;
+    }
+    ResetIfClicked(s.restir, b.restir, &restirReset);
 
     const FloatSettingRow rows[] = {
         { "rt_brightness", &s.brightness, b.brightness, 0.1f, 4.0f, "%.2f", nullptr },
         { "rt_globallight_mult", &s.globalLightMult, b.globalLightMult, 0.0f, 32.0f, "%.2f", nullptr },
         { "rt_emis_mapboost", &s.emissionMapBoost, b.emissionMapBoost, 0.0f, 100.0f, "%.1f", nullptr },
         { "rt_emis_light_intensity", &s.emissionLightIntensity, b.emissionLightIntensity, 0.0f, 8.0f, "%.2f", nullptr },
+        { "rt_restir_candidates", &s.restirCandidates, b.restirCandidates, 1.0f, 64.0f, "%.0f",
+          "Initial candidate count for direct ReSTIR." },
     };
     DrawFloatSettingRows(rows, std::size(rows));
+    DrawGlobalIdTech8Section(s, b);
 }
 
 void DrawGlobalSkySection(EditorRenderSettings &s, const EditorRenderSettings &b)
@@ -2684,6 +2749,7 @@ void EditorApp::ApplyBaselineCapture()
     m_baselineCustomLights = m_customLights;
     m_baselineMapLights = m_scene.lights;
     m_baselineEffects = m_levelEffects;
+    m_baselineLocalVolumes = m_localLightVolumes;
     m_baselineEmitterOverrides = m_emitterLightOverrides;
     m_baselineParticleEmitters = m_runtime.particleEmitters;
     m_baselineVectorFields = m_runtime.vectorFields;
@@ -2717,6 +2783,8 @@ void EditorApp::InitEditorSessionMode()
         { "Entity", EditorMode::Light, 0 },
         { "Custom", EditorMode::Light, 1 },
         { "Global", EditorMode::Light, 2 },
+        { "LocalGI", EditorMode::Light, 4 },
+        { "LocalVolumes", EditorMode::Light, 4 },
         { "Models", EditorMode::Material, 1 },
         { "MDL", EditorMode::Material, 1 },
         { "Entities", EditorMode::Material, 2 },
@@ -2769,6 +2837,7 @@ void EditorApp::StartEditorMode(EditorMode mode)
     m_placingSun = false;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    FinishLocalVolumeGizmoDrag(false);
     if (m_sceneLoaded && m_materialsChanged)
     {
         m_materialsChanged = false;
@@ -2791,6 +2860,7 @@ void EditorApp::BackToChooser()
     m_placingSun = false;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    FinishLocalVolumeGizmoDrag(false);
     m_choosingMode = true;
     SetCursorMode(true);
 }
@@ -2844,11 +2914,13 @@ bool EditorApp::HandleEditorModeKeyDown(int key)
     {
         return true;
     }
-    if (m_gizmoDragging || m_grabDragging || m_effectGizmoDragging || m_particleGizmo.dragging)
+    if (m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
+        m_localVolumeGizmoDragging || m_particleGizmo.dragging)
     {
         FinishGizmoDrag(false);
         FinishLightGrab(false);
         FinishEffectGizmoDrag(false);
+        FinishLocalVolumeGizmoDrag(false);
         FinishParticleGizmoDrag(false);
     }
     else if (!m_textureBrowserMaterial.empty())
@@ -7298,6 +7370,46 @@ void EditorApp::DrawLightEditorGlobalTab()
     ImGui::Spacing();
 }
 
+void EditorApp::ResetActiveLightEditorTab()
+{
+    if ((m_lightTab == 0 || m_lightTab == 1) && HasMultiLightSelection())
+    {
+        ResetMultiSelectedLightsToBaseline();
+    }
+    else if (m_lightTab == 0 && m_selectedLight >= 0)
+    {
+        ResetEntityEmitterLight(m_selectedLight);
+    }
+    else if (m_lightTab == 1)
+    {
+        if (const EditorLight *base =
+                BaselineCustomLightAt(m_selectedCustomLight, m_customLights, m_baselineCustomLights))
+        {
+            m_customLights[size_t(m_selectedCustomLight)] = *base;
+            ClearDirtyFlagIfClean();
+        }
+    }
+    else if (m_lightTab == 2)
+    {
+        m_settings = m_baselineSettings;
+        m_sun = m_baselineSun;
+        ClearDirtyFlagIfClean();
+    }
+    else if (m_lightTab == 3)
+    {
+        ResetSystemTab();
+    }
+    else if (m_lightTab == 4)
+    {
+        m_localLightVolumes = m_baselineLocalVolumes;
+        if (m_selectedLocalVolume >= int32_t(m_localLightVolumes.size()))
+        {
+            m_selectedLocalVolume = m_localLightVolumes.empty() ? -1 : 0;
+        }
+        ClearDirtyFlagIfClean();
+    }
+}
+
 void EditorApp::DrawLightEditorPanel()
 {
     if (!EditorGuiBeginPanel("LIGHT EDITOR", float(m_clientWidth), float(m_clientHeight)))
@@ -7309,58 +7421,515 @@ void EditorApp::DrawLightEditorPanel()
     m_panelLeft = ImGui::GetWindowPos().x;
 
     DrawPanelActionBar(true);
-    static constexpr const char *kTabs[] = { "Entity", "Custom", "Global", "System" };
+    static constexpr const char *kTabs[] = { "Entity", "Custom", "Global", "System", "Local GI" };
     bool resetClicked = false;
-    EditorGuiTabs(kTabs, 4, &m_lightTab, true, &resetClicked,
-                  "Reset current light / global parameters to baseline");
+    EditorGuiTabs(kTabs, 5, &m_lightTab, true, &resetClicked,
+                  "Reset current light / global / local volume parameters to baseline");
     if (resetClicked)
     {
-        if ((m_lightTab == 0 || m_lightTab == 1) && HasMultiLightSelection())
-        {
-            ResetMultiSelectedLightsToBaseline();
-        }
-        else if (m_lightTab == 0 && m_selectedLight >= 0)
-        {
-            ResetEntityEmitterLight(m_selectedLight);
-        }
-        else if (m_lightTab == 1)
-        {
-            if (const EditorLight *base = BaselineCustomLightAt(
-                    m_selectedCustomLight, m_customLights, m_baselineCustomLights))
-            {
-                m_customLights[size_t(m_selectedCustomLight)] = *base;
-                ClearDirtyFlagIfClean();
-            }
-        }
-        else if (m_lightTab == 2)
-        {
-            m_settings = m_baselineSettings;
-            m_sun = m_baselineSun;
-            ClearDirtyFlagIfClean();
-        }
-        else if (m_lightTab == 3)
-        {
-            ResetSystemTab();
-        }
+        ResetActiveLightEditorTab();
     }
 
     EditorGuiBeginScroll("##LightScroll");
-    if (m_lightTab == 0)
+    switch (m_lightTab)
     {
+    case 0:
         DrawLightEditorEntityTab();
-    }
-    else if (m_lightTab == 1)
-    {
+        break;
+    case 1:
         DrawLightEditorCustomTab();
-    }
-    else if (m_lightTab == 2)
-    {
+        break;
+    case 2:
         DrawLightEditorGlobalTab();
-    }
-    else
-    {
+        break;
+    case 3:
         DrawSystemTab();
+        break;
+    default:
+        DrawLightEditorLocalVolumesTab();
+        break;
     }
     EditorGuiEndScroll();
     EditorGuiEndPanel();
+}
+
+namespace
+{
+
+constexpr float kLvGizmoArrowUnits = 56.0f;
+constexpr float kLvGizmoGrabPixels = 10.0f;
+
+void LvAxisDir(int32_t axis, float outDir[3])
+{
+    outDir[0] = (axis == 0) ? 1.0f : 0.0f;
+    outDir[1] = (axis == 1) ? 1.0f : 0.0f;
+    outDir[2] = (axis == 2) ? 1.0f : 0.0f;
+}
+
+float LvSegDistPx(float px, float py, float x0, float y0, float x1, float y1)
+{
+    const float dx = x1 - x0;
+    const float dy = y1 - y0;
+    const float lenSq = dx * dx + dy * dy;
+    if (!(lenSq > 1e-6f))
+    {
+        return std::hypot(px - x0, py - y0);
+    }
+    const float t = std::clamp(((px - x0) * dx + (py - y0) * dy) / lenSq, 0.0f, 1.0f);
+    return std::hypot(px - (x0 + t * dx), py - (y0 + t * dy));
+}
+
+void DrawWireLocalAabb(ImDrawList *draw, const EditorCameraBasis &cam,
+                       const EditorLocalLightVolume &vol, ImU32 color, float thickness)
+{
+    const float bMin[3] = {
+        vol.origin[0] - vol.halfExtents[0],
+        vol.origin[1] - vol.halfExtents[1],
+        vol.origin[2] - vol.halfExtents[2],
+    };
+    const float bMax[3] = {
+        vol.origin[0] + vol.halfExtents[0],
+        vol.origin[1] + vol.halfExtents[1],
+        vol.origin[2] + vol.halfExtents[2],
+    };
+    EmitClippedAabbOutline(draw, cam, bMin, bMax, color, thickness);
+}
+
+void DrawLocalVolumeActionButtons(std::vector<EditorLocalLightVolume> &vols,
+                                  const EditorScene &scene, const float camPos[3],
+                                  int32_t &sel, bool &touched)
+{
+    const float s = EditorGuiScale();
+    const float halfW = (ImGui::GetContentRegionAvail().x - 6.0f * s) * 0.5f;
+    if (ImGui::Button("Auto-Gen Rooms", ImVec2(halfW, 26.0f * s)))
+    {
+        vols = GenerateEditorLocalLightVolumes(scene);
+        sel = vols.empty() ? -1 : 0;
+        touched = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Add at Camera", ImVec2(halfW, 26.0f * s)) &&
+        vols.size() < QR_LIGHT_VOLUME_MAX_LOCAL)
+    {
+        EditorLocalLightVolume added;
+        char buf[32] = {};
+        std::snprintf(buf, sizeof(buf), "room_%02u", unsigned(vols.size()));
+        added.name = buf;
+        std::copy_n(camPos, 3, added.origin);
+        vols.push_back(std::move(added));
+        sel = int32_t(vols.size() - 1);
+        touched = true;
+    }
+
+    const bool hasSel = sel >= 0 && size_t(sel) < vols.size();
+    const float thirdW = (ImGui::GetContentRegionAvail().x - 12.0f * s) / 3.0f;
+    ImGui::BeginDisabled(!hasSel || vols.size() >= QR_LIGHT_VOLUME_MAX_LOCAL);
+    if (ImGui::Button("Duplicate", ImVec2(thirdW, 24.0f * s)) && hasSel)
+    {
+        EditorLocalLightVolume copy = vols[size_t(sel)];
+        copy.origin[0] += 40.0f;
+        vols.push_back(std::move(copy));
+        sel = int32_t(vols.size() - 1);
+        touched = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(!hasSel);
+    if (ImGui::Button("Delete", ImVec2(thirdW, 24.0f * s)) && hasSel)
+    {
+        vols.erase(vols.begin() + std::ptrdiff_t(sel));
+        sel = vols.empty() ? -1 : std::min(sel, int32_t(vols.size() - 1));
+        touched = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(vols.empty());
+    if (ImGui::Button("Clear All", ImVec2(thirdW, 24.0f * s)))
+    {
+        vols.clear();
+        sel = -1;
+        touched = true;
+    }
+    ImGui::EndDisabled();
+}
+
+} // namespace
+
+bool EditorApp::ShouldWriteLocalVolumesBlock() const
+{
+    if (m_runtime.hasSavedLocalVolumes)
+    {
+        return true;
+    }
+    return m_localLightVolumes != GenerateEditorLocalLightVolumes(m_scene);
+}
+
+void EditorApp::DrawLightEditorLocalVolumesTab()
+{
+    const float s = EditorGuiScale();
+    EditorGuiSectionHeader(
+        "Local 10x10x10 Volumes",
+        "Up to 100 AABB room boxes per level (nearest 32 streamed into GPU slots). Saved in qray.lights.yaml (local_volumes:).");
+    ImGui::Text("Authored: %zu / %d  (Active GPU cap: %d)",
+                m_localLightVolumes.size(), QR_LIGHT_VOLUME_MAX_LOCAL,
+                QR_LIGHT_VOLUME_MAX_ACTIVE_LOCAL);
+
+    bool actionTouched = false;
+    DrawLocalVolumeActionButtons(m_localLightVolumes, m_scene, m_cameraPosition,
+                                 m_selectedLocalVolume, actionTouched);
+    if (actionTouched)
+    {
+        m_levelTouched = true;
+    }
+
+    if (m_localLightVolumes.empty())
+    {
+        ImGui::Spacing();
+        ImGui::TextDisabled("No local light volumes on this level.");
+        return;
+    }
+
+    const float listH = std::clamp(float(m_localLightVolumes.size()) * 22.0f * s, 66.0f * s, 190.0f * s);
+    if (ImGui::BeginChild("##LocalVolList", ImVec2(0.0f, listH), true))
+    {
+        for (size_t i = 0; i < m_localLightVolumes.size(); i++)
+        {
+            const EditorLocalLightVolume &vol = m_localLightVolumes[i];
+            char rowLabel[128] = {};
+            std::snprintf(rowLabel, sizeof(rowLabel), "%02zu: %s (%.1fx%.1fx%.1fm)%s",
+                          i, vol.name.empty() ? "unnamed" : vol.name.c_str(),
+                          (vol.halfExtents[0] * 2.0f) / kEditorUnitsPerMeter,
+                          (vol.halfExtents[1] * 2.0f) / kEditorUnitsPerMeter,
+                          (vol.halfExtents[2] * 2.0f) / kEditorUnitsPerMeter,
+                          vol.enabled ? "" : " [off]");
+            if (ImGui::Selectable(rowLabel, m_selectedLocalVolume == int32_t(i)))
+            {
+                m_selectedLocalVolume = int32_t(i);
+            }
+        }
+    }
+    ImGui::EndChild();
+
+    if (m_selectedLocalVolume < 0 || size_t(m_selectedLocalVolume) >= m_localLightVolumes.size())
+    {
+        return;
+    }
+
+    EditorLocalLightVolume &sel = m_localLightVolumes[size_t(m_selectedLocalVolume)];
+    EditorGuiSectionHeader("Selected Volume AABB",
+                           "Drag RGB center arrows to move, or square face handles to resize single room walls.");
+    if (ImGui::Checkbox("Enabled##LocalVol", &sel.enabled))
+    {
+        m_levelTouched = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Teleport Camera"))
+    {
+        std::copy_n(sel.origin, 3, m_cameraPosition);
+    }
+    if (EditorGuiVec3Input("Origin (u)", sel.origin, 1.0f, { false, true, "AABB center in map units" }))
+    {
+        m_levelTouched = true;
+    }
+    if (EditorGuiVec3Input("Half Extents (u)", sel.halfExtents, 1.0f,
+                           { false, true, "Half-size X/Y/Z in map units (40 u = 1 m)" }))
+    {
+        for (float &h : sel.halfExtents)
+        {
+            h = std::clamp(h, 20.0f, 1280.0f);
+        }
+        m_levelTouched = true;
+    }
+}
+
+void EditorApp::DrawSelectedLocalVolumeGizmo(ImDrawList *draw, const EditorLocalLightVolume &sel)
+{
+    static constexpr ImU32 kAxisCols[3] = {
+        IM_COL32(255, 72, 72, 255),
+        IM_COL32(72, 255, 72, 255),
+        IM_COL32(72, 140, 255, 255),
+    };
+    float ox = 0.0f;
+    float oy = 0.0f;
+    if (ProjectPoint(sel.origin, ox, oy))
+    {
+        for (int32_t axis = 0; axis < 3; axis++)
+        {
+            float dir[3] = {};
+            LvAxisDir(axis, dir);
+            const float tip[3] = {
+                sel.origin[0] + kLvGizmoArrowUnits * dir[0],
+                sel.origin[1] + kLvGizmoArrowUnits * dir[1],
+                sel.origin[2] + kLvGizmoArrowUnits * dir[2],
+            };
+            float tx = 0.0f;
+            float ty = 0.0f;
+            if (ProjectPoint(tip, tx, ty))
+            {
+                const ImU32 c = (m_hoverLocalVolumeGizmoHandle == axis)
+                    ? IM_COL32(255, 220, 64, 255)
+                    : kAxisCols[axis];
+                draw->AddLine(ImVec2(ox, oy), ImVec2(tx, ty), c, 4.5f);
+            }
+        }
+    }
+
+    const float r = 5.5f * EditorGuiScale();
+    for (int32_t handle = 3; handle < 9; handle++)
+    {
+        const int32_t axis = (handle - 3) / 2;
+        const float signVal = (((handle - 3) & 1) == 0) ? 1.0f : -1.0f;
+        float faceCenter[3] = { sel.origin[0], sel.origin[1], sel.origin[2] };
+        faceCenter[axis] += signVal * sel.halfExtents[axis];
+        float fx = 0.0f;
+        float fy = 0.0f;
+        if (ProjectPoint(faceCenter, fx, fy))
+        {
+            const ImU32 c = (m_hoverLocalVolumeGizmoHandle == handle)
+                ? IM_COL32(255, 220, 64, 255)
+                : kAxisCols[axis];
+            draw->AddRectFilled(ImVec2(fx - r, fy - r), ImVec2(fx + r, fy + r), c, 2.0f);
+        }
+    }
+}
+
+void EditorApp::DrawLocalVolumesViewportExtras()
+{
+    if (m_choosingMode || m_editorMode != EditorMode::Light || m_lightTab != 4 ||
+        m_clientWidth == 0 || m_clientHeight == 0)
+    {
+        return;
+    }
+
+    ImDrawList *draw = ImGui::GetBackgroundDrawList();
+    if (draw == nullptr)
+    {
+        return;
+    }
+
+    const EditorCameraBasis cam = CameraBasis();
+    for (size_t i = 0; i < m_localLightVolumes.size(); i++)
+    {
+        const EditorLocalLightVolume &vol = m_localLightVolumes[i];
+        const bool isSel = (m_selectedLocalVolume == int32_t(i));
+        const bool isHov = (m_hoverLocalVolume == int32_t(i));
+        const ImU32 idleCol = vol.enabled ? IM_COL32(56, 208, 224, 175) : IM_COL32(120, 120, 120, 110);
+        const ImU32 col = isHov ? IM_COL32(255, 214, 64, 255)
+                                : (isSel ? IM_COL32(255, 255, 255, 255) : idleCol);
+        DrawWireLocalAabb(draw, cam, vol, col, (isSel || isHov) ? 2.4f : 1.5f);
+    }
+
+    if (m_selectedLocalVolume >= 0 && size_t(m_selectedLocalVolume) < m_localLightVolumes.size())
+    {
+        DrawSelectedLocalVolumeGizmo(draw, m_localLightVolumes[size_t(m_selectedLocalVolume)]);
+    }
+}
+
+bool EditorApp::TryHitLocalVolumeAxisArrow(const EditorLocalLightVolume &sel, int32_t axis,
+                                           const float originScreen[2], const float cursor[2],
+                                           float &ioBestDist, float outDir[2],
+                                           float &outPixelsPerUnit) const
+{
+    float dir[3] = {};
+    LvAxisDir(axis, dir);
+    const float tip[3] = {
+        sel.origin[0] + kLvGizmoArrowUnits * dir[0],
+        sel.origin[1] + kLvGizmoArrowUnits * dir[1],
+        sel.origin[2] + kLvGizmoArrowUnits * dir[2],
+    };
+    float tx = 0.0f;
+    float ty = 0.0f;
+    if (!ProjectPoint(tip, tx, ty))
+    {
+        return false;
+    }
+    const float grabPx = kLvGizmoGrabPixels * EditorGuiScale();
+    const float pixLen = std::hypot(tx - originScreen[0], ty - originScreen[1]);
+    const float d = LvSegDistPx(cursor[0], cursor[1], originScreen[0], originScreen[1], tx, ty);
+    if (!(pixLen >= 4.0f && d <= grabPx && d < ioBestDist))
+    {
+        return false;
+    }
+    ioBestDist = d;
+    outDir[0] = (tx - originScreen[0]) / pixLen;
+    outDir[1] = (ty - originScreen[1]) / pixLen;
+    outPixelsPerUnit = pixLen / kLvGizmoArrowUnits;
+    return true;
+}
+
+bool EditorApp::TryHitLocalVolumeFaceHandle(const EditorLocalLightVolume &sel, int32_t axis,
+                                            int32_t sgn, const float cursor[2], float &ioBestDist,
+                                            float outDir[2], float &outPixelsPerUnit) const
+{
+    const float signVal = (sgn == 0) ? 1.0f : -1.0f;
+    float fc[3] = { sel.origin[0], sel.origin[1], sel.origin[2] };
+    fc[axis] += signVal * sel.halfExtents[axis];
+    float stepPt[3] = { fc[0], fc[1], fc[2] };
+    stepPt[axis] += 16.0f;
+    float fx = 0.0f, fy = 0.0f, sx = 0.0f, sy = 0.0f;
+    if (!ProjectPoint(fc, fx, fy) || !ProjectPoint(stepPt, sx, sy))
+    {
+        return false;
+    }
+    const float grabPx = kLvGizmoGrabPixels * EditorGuiScale() * 1.2f;
+    const float d = std::hypot(cursor[0] - fx, cursor[1] - fy);
+    const float stepPx = std::hypot(sx - fx, sy - fy);
+    if (!(stepPx >= 1.0f && d <= grabPx && d < ioBestDist))
+    {
+        return false;
+    }
+    ioBestDist = d;
+    outDir[0] = (sx - fx) / stepPx;
+    outDir[1] = (sy - fy) / stepPx;
+    outPixelsPerUnit = stepPx / 16.0f;
+    return true;
+}
+
+int32_t EditorApp::HitTestLocalVolumeGizmoHandle(float cursorX, float cursorY, float outDir[2],
+                                                 float &outPixelsPerUnit) const
+{
+    if (m_selectedLocalVolume < 0 || size_t(m_selectedLocalVolume) >= m_localLightVolumes.size())
+    {
+        return -1;
+    }
+    const EditorLocalLightVolume &sel = m_localLightVolumes[size_t(m_selectedLocalVolume)];
+    int32_t bestHandle = -1;
+    float bestDist = 1e30f;
+    const float cursor[2] = { cursorX, cursorY };
+
+    float originScreen[2] = {};
+    const bool hasOriginProj = ProjectPoint(sel.origin, originScreen[0], originScreen[1]);
+    for (int32_t axis = 0; axis < 3; axis++)
+    {
+        if (hasOriginProj && TryHitLocalVolumeAxisArrow(sel, axis, originScreen, cursor, bestDist,
+                                                        outDir, outPixelsPerUnit))
+        {
+            bestHandle = axis;
+        }
+        for (int32_t sgn = 0; sgn < 2; sgn++)
+        {
+            if (TryHitLocalVolumeFaceHandle(sel, axis, sgn, cursor, bestDist, outDir, outPixelsPerUnit))
+            {
+                bestHandle = 3 + axis * 2 + sgn;
+            }
+        }
+    }
+    return bestHandle;
+}
+
+void EditorApp::UpdateLocalVolumesHover()
+{
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
+    if (m_showPanel && m_ui.WantsMouse())
+    {
+        return;
+    }
+    if (m_localVolumeGizmoDragging)
+    {
+        m_hoverLocalVolumeGizmoHandle = m_localVolumeGizmoHandle;
+        return;
+    }
+    float dir2[2] = {};
+    float ppu = 0.0f;
+    m_hoverLocalVolumeGizmoHandle = HitTestLocalVolumeGizmoHandle(m_ui.MouseX(), m_ui.MouseY(), dir2, ppu);
+    if (m_hoverLocalVolumeGizmoHandle >= 0)
+    {
+        return;
+    }
+    float rayDir[3] = {};
+    if (CursorDirection(rayDir))
+    {
+        float dist = 0.0f;
+        m_hoverLocalVolume = PickLocalLightVolume(m_localLightVolumes, m_cameraPosition, rayDir, dist);
+    }
+}
+
+bool EditorApp::BeginLocalVolumeGizmoDrag(float cursorX, float cursorY)
+{
+    float dir2[2] = {};
+    float ppu = 0.0f;
+    const int32_t handle = HitTestLocalVolumeGizmoHandle(cursorX, cursorY, dir2, ppu);
+    if (handle < 0 || m_selectedLocalVolume < 0 ||
+        size_t(m_selectedLocalVolume) >= m_localLightVolumes.size())
+    {
+        return false;
+    }
+    const EditorLocalLightVolume &sel = m_localLightVolumes[size_t(m_selectedLocalVolume)];
+    m_localVolumeGizmoDragging = true;
+    m_localVolumeGizmoHandle = handle;
+    m_localVolumeGizmoStart[0] = cursorX;
+    m_localVolumeGizmoStart[1] = cursorY;
+    m_localVolumeGizmoDirection[0] = dir2[0];
+    m_localVolumeGizmoDirection[1] = dir2[1];
+    m_localVolumeGizmoPixelsPerUnit = ppu;
+    std::copy_n(sel.origin, 3, m_localVolumeGizmoBackupOrigin);
+    std::copy_n(sel.halfExtents, 3, m_localVolumeGizmoBackupHalf);
+    return true;
+}
+
+void EditorApp::UpdateLocalVolumeGizmoDrag(float cursorX, float cursorY)
+{
+    if (!m_localVolumeGizmoDragging || m_selectedLocalVolume < 0 ||
+        size_t(m_selectedLocalVolume) >= m_localLightVolumes.size() ||
+        !(m_localVolumeGizmoPixelsPerUnit > 0.0f))
+    {
+        return;
+    }
+    const float px = (cursorX - m_localVolumeGizmoStart[0]) * m_localVolumeGizmoDirection[0] +
+                     (cursorY - m_localVolumeGizmoStart[1]) * m_localVolumeGizmoDirection[1];
+    const float delta = std::round(px / m_localVolumeGizmoPixelsPerUnit);
+    EditorLocalLightVolume &sel = m_localLightVolumes[size_t(m_selectedLocalVolume)];
+    if (m_localVolumeGizmoHandle < 3)
+    {
+        std::copy_n(m_localVolumeGizmoBackupOrigin, 3, sel.origin);
+        sel.origin[m_localVolumeGizmoHandle] += delta;
+        return;
+    }
+
+    const int32_t axis = (m_localVolumeGizmoHandle - 3) / 2;
+    const float signVal = (((m_localVolumeGizmoHandle - 3) & 1) == 0) ? 1.0f : -1.0f;
+    const float fixedWall =
+        m_localVolumeGizmoBackupOrigin[axis] - signVal * m_localVolumeGizmoBackupHalf[axis];
+    const float rawMovingWall =
+        m_localVolumeGizmoBackupOrigin[axis] + signVal * m_localVolumeGizmoBackupHalf[axis] + delta;
+    const float span = std::clamp((rawMovingWall - fixedWall) * signVal, 40.0f, 2560.0f);
+    const float clampedWall = fixedWall + signVal * span;
+    sel.origin[axis] = 0.5f * (fixedWall + clampedWall);
+    sel.halfExtents[axis] = 0.5f * span;
+}
+
+void EditorApp::FinishLocalVolumeGizmoDrag(bool kept)
+{
+    if (!m_localVolumeGizmoDragging)
+    {
+        return;
+    }
+    m_localVolumeGizmoDragging = false;
+    if (!kept && m_selectedLocalVolume >= 0 &&
+        size_t(m_selectedLocalVolume) < m_localLightVolumes.size())
+    {
+        EditorLocalLightVolume &sel = m_localLightVolumes[size_t(m_selectedLocalVolume)];
+        std::copy_n(m_localVolumeGizmoBackupOrigin, 3, sel.origin);
+        std::copy_n(m_localVolumeGizmoBackupHalf, 3, sel.halfExtents);
+    }
+    else if (kept)
+    {
+        m_levelTouched = true;
+    }
+}
+
+bool EditorApp::TryPickLocalVolumeViewport(float cursorX, float cursorY)
+{
+    (void)cursorX;
+    (void)cursorY;
+    float rayDir[3] = {};
+    if (!CursorDirection(rayDir))
+    {
+        return false;
+    }
+    float dist = 0.0f;
+    const int32_t hit = PickLocalLightVolume(m_localLightVolumes, m_cameraPosition, rayDir, dist);
+    m_selectedLocalVolume = hit;
+    return hit >= 0;
 }

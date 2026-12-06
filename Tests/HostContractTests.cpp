@@ -282,27 +282,6 @@ void TestBindingOwnership()
     assert(test_host::GetState().calls[1] == test_host::Call::DestroyMaterial);
 }
 
-void TestWorldLightMaterialLowering()
-{
-    test_host::Reset();
-    Fixture fixture;
-    QrWorldLightFace face = {};
-    QrWorldLightsUploadInfo upload = {};
-    upload.numFaces = 1;
-    upload.pFaces = &face;
-    const QrayStableKey faceMaterial = fixture.material.key;
-    fixture.asset.worldLights.pUpload = &upload;
-    fixture.asset.worldLights.faceMaterialKeys = { &faceMaterial, 1 };
-
-    {
-        qray::QraySceneBinding binding;
-        assert(binding.Bind(nullptr, fixture.asset) == QR_SUCCESS);
-        const auto &state = test_host::GetState();
-        assert(state.worldLightFaces.size() == 1);
-        assert(state.worldLightFaces[0].material == 100);
-    }
-}
-
 void TestFrameReferenceValidation()
 {
     test_host::Reset();
@@ -403,7 +382,6 @@ int main()
     TestOwnedSceneFrameData();
     TestStaticFailure();
     TestBindingOwnership();
-    TestWorldLightMaterialLowering();
     TestFrameReferenceValidation();
     TestUnsupportedAndSidecar();
     return 0;

@@ -95,13 +95,10 @@ class RhiRtDirectPass;
 //                                `blueNoiseTextures`), no sampler. The engine's BlueNoise asset is
 //                                128x128 RGBA8_UNORM with 128 array layers (BlueNoise.cpp:51-55,
 //                                66-74; ShaderCommonC.h:120-122) and rests read-only;
-//   set 6  light sources       - the 5 engine buffers at raw bindings 0 (lightSources,
-//                                StructuredBuffer<ShLightEncoded>, 160 B stride), 4
-//                                (q2LightListOffsets), 5 (q2LightListLights), 6 (q2LightStats, the
-//                                only UAV) and 8 (q2ClusterSkyVis) - exactly the direct pass's five
-//                                (a43_recon.md §1.1). This module binds the direct pass's own layout
-//                                handle and per-slot set: that pass already wraps the buffers and
-//                                records the four light copies, and the copies must have one consumer
+//   set 6  light sources       - the engine buffers bound by the direct pass (lightSources,
+//                                q2ClusterSkyVis, dtalMembers, light grid, etc.). This module binds the
+//                                direct pass's own layout handle and per-slot set: that pass already
+//                                wraps the buffers and records the light copies, and the copies must have one consumer
 //                                (a43_recon.md §6.2). If the direct pass did not render the slot this
 //                                frame there is no set and this pass skips;
 //   set 7  cubemaps            - the `globalCubemaps[]` bindless array and its sampler, raw bindings
@@ -292,6 +289,15 @@ public:
     // set survive ReleaseTargets exactly like the placeholder's.
     void SetRenderCubemaps(nvrhi::ITexture *pCubemap, nvrhi::ITexture *pEnvCubemap, nvrhi::ISampler *pSampler);
 
+    bool PrepareCubemapSets(nvrhi::ICommandList *pCommandList);
+    nvrhi::BindingLayoutHandle GetCubemapLayout() const { return cubemapLayout; }
+    nvrhi::BindingSetHandle GetCubemapTable() const { return cubemapTable; }
+    nvrhi::BindingLayoutHandle GetRenderCubemapLayout() const { return renderCubemapLayout; }
+    nvrhi::BindingSetHandle GetRenderCubemapSet() const { return renderCubemapSet; }
+    bool EnsureBlueNoiseSet(nvrhi::ICommandList *pCommandList) { return PrepareBlueNoiseSet(pCommandList); }
+    nvrhi::BindingLayoutHandle GetBlueNoiseLayout() const { return blueNoiseLayout; }
+    nvrhi::BindingSetHandle GetBlueNoiseSet() const { return blueNoiseSet; }
+
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtDirectPass::Render and before the compose chain of the same slot. 'numBounceRays' is
     // `ShGlobalUniform::giBounceRays[0]` exactly as the host wrote it into this frame's uniform
@@ -320,6 +326,13 @@ public:
     // blue-noise texture is not set, the direct pass has no light set for the slot, the TLAS or the
     // framebuffers are missing, or the uniform/vertex-data inputs are missing or in a shape NVRHI's
     // validation refuses.
+    // Creates or resizes the ReSTIR GI history buffer outside the frame's command list. The
+    // skeleton calls it with the render size before Render; when disabled it keeps a 1x1 stand-in
+    // so Set 9 stays bound without wasting 48-99 MiB.
+    bool ConfigureGiReservoirs(uint32_t width, uint32_t height, bool halfRes, bool enabled);
+
+    void InvalidateHistory();
+
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 float numBounceRays,
@@ -350,16 +363,21 @@ private:
     // bind whatever set the direct pass's own dispatch used.
     struct Target
     {
-        // Set 1: the 14 engine images (the .cpp's FRAMEBUFFER_BINDINGS table) the slot currently
+        // Set 1: the 24 engine images (the .cpp's FRAMEBUFFER_BINDINGS table) the slot currently
         // wraps and the set over them. The handles are kept in the form Render received them, not as
         // VkImages, because they are what the change detection compares; a change in any of them or
         // in the size means the engine re-created the framebuffers and the wraps and the set have to
         // follow.
-        uint64_t imageHandles[15] = {};
+        uint64_t imageHandles[24] = {};
         uint32_t width = 0;
         uint32_t height = 0;
-        nvrhi::TextureHandle framebufferTextures[15];
+        nvrhi::TextureHandle framebufferTextures[24];
         nvrhi::BindingSetHandle framebufferSet;
+
+        // Set 10: the engine's screen-space motion vectors, wrapped separately so set 1 keeps its
+        // own interface.
+        nvrhi::TextureHandle motionTexture;
+        nvrhi::BindingSetHandle motionSet;
 
         // Set 0: the pointer is only the cache key that tells whether the set still addresses the
         // current AS; the set itself holds the reference that keeps the AS alive.
@@ -382,6 +400,9 @@ private:
 
     bool ValidateCreateBaseInputs();
     bool ValidateCreatePassDependencies();
+    bool CreatePassLayouts();
+    bool CreateGiLayouts();
+    bool RebuildGiReservoirs(uint32_t targetWidth, uint32_t targetHeight, bool targetHalfRes, bool enabled);
     bool ValidateRenderInputs(nvrhi::rt::IAccelStruct *pTopLevel,
                               const Framebuffers *pFramebuffers,
                               nvrhi::IBuffer *pUniformBuffer,
@@ -394,6 +415,12 @@ private:
 
     // The per-slot sets 0-3, rebuilt when their key changed. Return false when the input is unusable
     // for this frame (the caller skips the dispatch).
+    bool PrepareFramebufferTarget(Target &target, uint32_t frameIndex, const Framebuffers *pFramebuffers,
+                                  uint32_t width, uint32_t height);
+    bool PrepareMotionSet(Target &target, uint32_t frameIndex, const Framebuffers *pFramebuffers,
+                          uint32_t width, uint32_t height);
+    bool PrepareGiDispatchState(nvrhi::ICommandList *pCommandList, const Target &target,
+                                uint32_t width, uint32_t giRows);
     bool PrepareTlasSet(Target &target, nvrhi::rt::IAccelStruct *pTopLevel);
     bool PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer);
     bool PrepareVertexDataSet(Target &target, const RhiRtPrimaryPass::VertexData &vertexData);
@@ -444,6 +471,18 @@ private:
     nvrhi::TextureHandle blueNoiseTexture;
     nvrhi::ITexture *blueNoiseSetTexture = nullptr;
     nvrhi::BindingSetHandle blueNoiseSet;
+
+    // ReSTIR GI: two history slots over the render width and full/half height (48 bytes per pixel).
+    // Disabled paths keep a 1x1 stand-in so Set 9 stays bound without wasting memory.
+    nvrhi::BindingLayoutHandle giReservoirLayout;
+    nvrhi::BindingLayoutHandle giMotionLayout;
+    nvrhi::BufferHandle giReservoirs;
+    nvrhi::BindingSetHandle giReservoirSet;
+    uint32_t giReservoirWidth = 0;
+    uint32_t giReservoirHeight = 0;
+    bool     giReservoirHalfRes = false;
+    bool     giReservoirEnabled = false;
+    bool     giReservoirClearPending = false;
 
     // The two placeholder cube sets: the 32-slot bindless table for set 7 and the two-cube set for
     // set 8, all backed by the same 1x1 dummy texture (the primary pass's placeholder, until the

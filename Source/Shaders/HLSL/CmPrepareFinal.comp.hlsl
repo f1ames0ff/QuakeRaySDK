@@ -584,7 +584,7 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
     const float invExposure = 1.0 / max( exposureScale, 1e-4 );
     hdr = applyVolumetrics( pix, hdr, invExposure );
 #if SHIPPING_HACK
-    float3 acidFog = framebufAcidFog_Sampled.Load( int3( pix, 0 ) ).rgb;
+    float3 acidFog = texelFetchAcidFog(pix);
     if( any( isnan( acidFog ) ) || any( isinf( acidFog ) ) )
     {
         acidFog = (float3)0.0;
@@ -655,7 +655,7 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
 
 bool q2PrepareIsCurrGradientSample(const int2 p, const int width, const int height)
 {
-    if (globalUniform.fltEnable.x < 0.5 || !q2InGradBounds(p, width, height))
+    if (globalUniform.fltEnable.x < 0.5 || globalUniform.fltEnable.y >= 0.5 || !q2InGradBounds(p, width, height))
     {
         return false;
     }

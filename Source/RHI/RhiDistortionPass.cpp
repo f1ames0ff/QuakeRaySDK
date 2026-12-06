@@ -51,6 +51,11 @@ struct DistortionParamsGpu
 
 static_assert(sizeof(DistortionParamsGpu) == 64, "DistortionParamsGpu must match 64-byte HLSL cbuffer");
 
+bool IsSupportedHdrSourceFormat(nvrhi::Format format)
+{
+    return format == nvrhi::Format::R11G11B10_FLOAT || format == nvrhi::Format::RGBA16_FLOAT;
+}
+
 void LogMessage(const RhiDistortionPass::PrintFunction &print, const std::string &message)
 {
     if (print != nullptr)
@@ -428,13 +433,13 @@ bool RhiDistortionPass::ValidateRenderSource(const RenderInputs &inputs)
 
     const nvrhi::TextureDesc &sourceDesc = inputs.pHdrSource->getDesc();
     if (sourceDesc.dimension != nvrhi::TextureDimension::Texture2D ||
-        sourceDesc.format != nvrhi::Format::R11G11B10_FLOAT ||
+        !IsSupportedHdrSourceFormat(sourceDesc.format) ||
         sourceDesc.width != inputs.width || sourceDesc.height != inputs.height)
     {
         if (!warnedBadSource)
         {
             warnedBadSource = true;
-            LogMessage(print, "Warning: RHI: the distortion pass needs a render-sized R11G11B10_FLOAT HDR source");
+            LogMessage(print, "Warning: RHI: the distortion pass needs a render-sized rgba16f or r11g11b10f HDR source");
         }
         return false;
     }
@@ -469,7 +474,11 @@ bool RhiDistortionPass::EnsureTargetBuffers(Target &target, uint32_t frameIndex)
     return target.paramsBuffer != nullptr && target.primitivesBuffer != nullptr;
 }
 
-bool RhiDistortionPass::EnsureTargetSizes(Target &target, uint32_t width, uint32_t height, uint32_t frameIndex)
+bool RhiDistortionPass::EnsureTargetSizes(Target &target,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          nvrhi::Format hdrFormat,
+                                          uint32_t frameIndex)
 {
     if (!EnsureTargetBuffers(target, frameIndex))
     {
@@ -480,6 +489,7 @@ bool RhiDistortionPass::EnsureTargetSizes(Target &target, uint32_t width, uint32
     const uint32_t halfHeight = std::max(1u, (height + 1u) / 2u);
 
     if (target.width == width && target.height == height &&
+        target.hdrFormat == hdrFormat &&
         target.distortionFieldTexture != nullptr &&
         target.distortedHdrTexture != nullptr &&
         target.reactiveMaskTexture != nullptr)
@@ -505,7 +515,7 @@ bool RhiDistortionPass::EnsureTargetSizes(Target &target, uint32_t width, uint32
     target.distortionFieldTexture = CreateOwnedTexture2D(
         device, nvrhi::Format::RGBA16_FLOAT, halfWidth, halfHeight, "RhiDistortionPass field" + suffix);
     target.distortedHdrTexture = CreateOwnedTexture2D(
-        device, nvrhi::Format::R11G11B10_FLOAT, width, height, "RhiDistortionPass hdr" + suffix);
+        device, hdrFormat, width, height, "RhiDistortionPass hdr" + suffix);
     target.reactiveMaskTexture = CreateOwnedTexture2D(
         device, nvrhi::Format::R8_UNORM, width, height, "RhiDistortionPass reactive" + suffix);
 
@@ -520,6 +530,7 @@ bool RhiDistortionPass::EnsureTargetSizes(Target &target, uint32_t width, uint32
     target.height = height;
     target.halfWidth = halfWidth;
     target.halfHeight = halfHeight;
+    target.hdrFormat = hdrFormat;
     return true;
 }
 
@@ -766,7 +777,8 @@ void RhiDistortionPass::Render(const RenderInputs &inputs)
     }
 
     Target &target = targets[inputs.frameIndex];
-    if (!EnsureTargetSizes(target, inputs.width, inputs.height, inputs.frameIndex) ||
+    const nvrhi::Format hdrFormat = inputs.pHdrSource->getDesc().format;
+    if (!EnsureTargetSizes(target, inputs.width, inputs.height, hdrFormat, inputs.frameIndex) ||
         !PrepareFramebufferSets(target, inputs) ||
         !PreparePassSets(target, inputs.pHdrSource) ||
         !PrepareUniformSet(target, inputs.pUniformBuffer))
@@ -870,4 +882,5 @@ void RhiDistortionPass::ClearTarget(Target &target)
     target.height = 0;
     target.halfWidth = 0;
     target.halfHeight = 0;
+    target.hdrFormat = nvrhi::Format::UNKNOWN;
 }

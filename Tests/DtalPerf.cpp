@@ -145,7 +145,6 @@ private:
     nvrhi::BufferHandle m_outputBuffer;
     nvrhi::BufferHandle m_readbackBuffer;
     std::vector<nvrhi::BufferHandle> m_lightDummies;
-    nvrhi::BufferHandle m_lightStatsDummy;
     uint32_t m_groups = 0;
 };
 
@@ -205,16 +204,11 @@ void CaseRunner::Prepare(VulkanTestContext &gpu, nvrhi::IShader *shader, const P
 
     std::vector<nvrhi::BufferHandle> lightDummies;
 
-    for (int i = 0; i < 7; i++)
+    for (int i = 0; i < 6; i++)
     {
         lightDummies.push_back(device->createBuffer(dummyDesc));
         Require(lightDummies.back() != nullptr, "create perf light dummy");
     }
-
-    dummyDesc.canHaveUAVs = true;
-    dummyDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-    auto lightStatsDummy = device->createBuffer(dummyDesc);
-    Require(lightStatsDummy != nullptr, "create perf light stats dummy");
 
     nvrhi::VulkanBindingOffsets zeroOffsets;
     zeroOffsets.shaderResource = 0;
@@ -233,26 +227,22 @@ void CaseRunner::Prepare(VulkanTestContext &gpu, nvrhi::IShader *shader, const P
     layoutDesc = {};
     layoutDesc.visibility = nvrhi::ShaderType::Compute;
     layoutDesc.setBindingOffsets(zeroOffsets);
-    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
-    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1));
-    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2));
-    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(3));
-    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(4));
-    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(5));
-    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(6));
-    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(7));
-    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(8));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_PREV));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_INDEX_CUR_TO_PREV));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_TAL_CDF));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS));
     auto lightLayout = device->createBindingLayout(layoutDesc);
     auto lightSet = device->createBindingSet(nvrhi::BindingSetDesc()
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, lightsBuffer))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, lightDummies[0]))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, lightDummies[1]))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, lightDummies[2]))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(4, lightDummies[3]))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(5, lightDummies[4]))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(6, lightStatsDummy))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(7, lightDummies[5]))
-        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(8, lightDummies[6])), lightLayout);
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES, lightsBuffer))
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_PREV, lightDummies[0]))
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR, lightDummies[1]))
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_INDEX_CUR_TO_PREV, lightDummies[2]))
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_TAL_CDF, lightDummies[3]))
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS, lightDummies[4]))
+        .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS, lightDummies[5])), lightLayout);
 
     layoutDesc = {};
     layoutDesc.visibility = nvrhi::ShaderType::Compute;
@@ -299,7 +289,6 @@ void CaseRunner::Prepare(VulkanTestContext &gpu, nvrhi::IShader *shader, const P
     m_outputBuffer = outputBuffer;
     m_readbackBuffer = readbackBuffer;
     m_lightDummies = lightDummies;
-    m_lightStatsDummy = lightStatsDummy;
 
     {
         auto setup = device->createCommandList();

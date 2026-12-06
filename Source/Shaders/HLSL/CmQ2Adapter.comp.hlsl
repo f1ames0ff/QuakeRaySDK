@@ -64,10 +64,13 @@
 
 #define DESC_SET_FRAMEBUFFERS 0
 #define DESC_SET_GLOBAL_UNIFORM 1
+#define DESC_SET_IDTECH8_GI 2
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "BRDF.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Subsurface.hlsli"
+#include "IdTech8GiCompose.hlsli"
+#include "SsdoMicroOcclusion.hlsli"
 
 #define Q2_FIREFLY_FACTOR 8.0
 #define Q2_FIREFLY_MIN_LUM 1.0
@@ -136,7 +139,7 @@ float3 q2AntiFirefly(const int2 pix, const float3 center, const Texture2D<uint4>
 
 bool q2IsCurrGradientSample(const int2 p, const int width, const int height)
 {
-    if (globalUniform.fltEnable.x < 0.5 || !q2InGradBounds(p, width, height))
+    if (globalUniform.fltEnable.x < 0.5 || globalUniform.fltEnable.y >= 0.5 || !q2InGradBounds(p, width, height))
     {
         return false;
     }
@@ -405,18 +408,93 @@ SH q2FetchReconstructedIndirectSH(const int2 pix, const int width, const int hei
     return newSH();
 }
 
+SH q2AntiFireflySH(const int2 pix, const SH center, const int width, const int height)
+{
+    const float centerLum = (0.25 * center.r.x + 0.5 * center.g.x + 0.25 * center.b.x) * Q2_LF_CHROMA_TO_RADIANCE;
+    if (!isfinite(centerLum))
+    {
+        return newSH();
+    }
+    if (centerLum < Q2_FIREFLY_MIN_LUM)
+    {
+        return center;
+    }
+
+    const int halfWidth = width / 2;
+    const int field_left = (pix.x >= halfWidth) ? halfWidth : 0;
+    const int field_right = (pix.x >= halfWidth) ? width : halfWidth;
+    const bool halfRes = globalUniform.giBounceRays.x < 0.75;
+    const int currParity = (int)(globalUniform.frameId & 1u);
+    const int rY = halfRes ? 2 : 1;
+
+    float max1 = 1.5;
+    float max2 = 1.5;
+    for (int yy = -rY; yy <= rY; yy++)
+    {
+        for (int xx = -1; xx <= 1; xx++)
+        {
+            if (xx == 0 && yy == 0)
+            {
+                continue;
+            }
+
+            const int2 p = pix + int2(xx, yy);
+            if (p.x < field_left || p.x >= field_right || p.y < 0 || p.y >= height)
+            {
+                continue;
+            }
+            if (halfRes && ((p.y & 1) != currParity))
+            {
+                continue;
+            }
+
+            const SH nSh = texelFetchUnfilteredIndirectSH(p);
+            const float lum = (0.25 * nSh.r.x + 0.5 * nSh.g.x + 0.25 * nSh.b.x) * Q2_LF_CHROMA_TO_RADIANCE;
+            if (!isfinite(lum) || lum < 0.0)
+            {
+                continue;
+            }
+            if (lum > max1)
+            {
+                max2 = max1;
+                max1 = lum;
+            }
+            else if (lum > max2)
+            {
+                max2 = lum;
+            }
+        }
+    }
+
+    const float limit = max(Q2_FIREFLY_MIN_LUM, max2 * 6.0);
+    if (centerLum > limit)
+    {
+        SH clamped = center;
+        multiplySH(clamped, limit / centerLum);
+        return clamped;
+    }
+
+    return center;
+}
+
 // Composites the raw, unfiltered ReSTIR signal. Used when the denoiser is
 // disabled (Q2RTX flt_enable = 0): the lighting channels come straight from the
 // path tracer instead of the ASVGF reconstructions, so the image is noisy but
 // reacts to any lighting change immediately.
 void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
 {
+    const int2 regPix = getRegularPixFromCheckerboardPix(pix);
+    const bool useFg = (globalUniform.finalGatherParams.x != 0u);
     const float3 diffuse = texelFetchUnfilteredDirect(pix);
-    const float3 specular = texelFetchUnfilteredSpecular(pix) + q2FetchReconstructedIndirectSpec(pix, width, height, false);
-    const SH indir = q2FetchReconstructedIndirectSH(pix, width, height);
+    const float3 fgIndir = useFg ? q2LoadGiUpscaledDiffuse(regPix) : (float3)0.0;
+    float3 directSpec = texelFetchUnfilteredSpecular(pix);
+    float3 indirectSpec = useFg
+        ? g_giUpscaledSpecular.Load(int3(regPix, 0)).rgb
+        : q2FetchReconstructedIndirectSpec(pix, width, height, false);
 
-    const float3 albedo = framebufAlbedo_Sampled.Load(int3(getRegularPixFromCheckerboardPix(pix), 0)).rgb;
-    const float3 throughput = framebufThroughput_Sampled.Load(int3(pix, 0)).rgb;
+    const float3 albedo = framebufAlbedo_Sampled.Load(int3(regPix, 0)).rgb;
+    const float4 throughputSample = framebufThroughput_Sampled.Load(int3(pix, 0));
+    const float3 throughput = throughputSample.rgb;
 
     float3 illuminated;
     float3 sssDiffuse = (float3)0.0;
@@ -429,7 +507,23 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
         const float metallic = mrFb.x;
         const float roughness = mrFb.y;
 
-        const float3 indirect = SHToIrradiance(indir, normal);
+        float3 indirect = useFg ? fgIndir : SHToIrradiance(q2FetchReconstructedIndirectSH(pix, width, height), normal);
+        if (globalUniform.ssdoParams.x > 0.5 &&
+            !wasSplit(throughputSample.a) &&
+            getLuminance(texelFetchScreenEmisRT(regPix)) <= 0.05)
+        {
+            const float4 ssdoVal = g_ssdoBentNormalVis.Load(int3(regPix, 0));
+            const float effVis = lerp(1.0, saturate(ssdoVal.w), saturate(globalUniform.ssdoParams.y));
+            indirect *= q2MultiBounceAO(effVis, albedo);
+            const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(pix, 0)).xyz);
+            const float NdotV = saturate(dot(normal, toViewerDir));
+            const float3 R = reflect(-toViewerDir, normal);
+            const float specOcc = q2SpecularOcclusion(
+                NdotV, ssdoVal.w, roughness, R, ssdoVal.xyz, globalUniform.ssdoParams.y);
+            indirectSpec *= specOcc;
+            directSpec *= lerp(1.0, specOcc, 0.35);
+        }
+        const float3 specular = directSpec + indirectSpec;
 
         const float3 ro_s = q2GetCompositeSpecularColor(albedo, metallic, roughness);
         float3 ro_d = albedo * (1.0 - metallic);
@@ -486,7 +580,7 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
     illuminated = fogAccum.rgb + illuminated * (1.0 - fogAccum.a);
 
     framebufQ2Color[pix] = float4(max((float3)0.0, illuminated), 0);
-    framebufQ2SssDiffuse[pix] = float4(sssDiffuse, 0);
+    imageStoreQ2SssDiffuse(pix, sssDiffuse);
 }
 
 [numthreads(16, 16, 1)]
@@ -507,12 +601,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
+    const bool useFg = (globalUniform.finalGatherParams.x != 0u);
     const float3 diffuse = q2AntiFirefly(pix, texelFetchUnfilteredDirect(pix), framebufUnfilteredDirect_Sampled, width, height);
     const float3 rawDirectSpec = texelFetchUnfilteredSpecular(pix);
     const float3 directSpec = isfinite(getLuminance(rawDirectSpec)) ? max(rawDirectSpec, (float3)0.0) : (float3)0.0;
-    const float3 indirectSpec = q2FetchReconstructedIndirectSpec(pix, width, height, false);
+    const float3 indirectSpec = useFg ? (float3)0.0 : q2FetchReconstructedIndirectSpec(pix, width, height, false);
     const float3 specular = directSpec + indirectSpec;
-    const SH indir = q2FetchReconstructedIndirectSH(pix, width, height);
 
     const float3 hf = diffuse * Q2_STORAGE_SCALE_HF;
     framebufQ2ColorHF[pix] = (uint4)q2PackRGBE(hf);
@@ -522,7 +616,20 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     framebufQ2ColorSpec[pix] = (uint4)q2PackRGBE(spec);
 
     // LF: indirect diffuse SH converted to the YCoCg luma-SH + chroma format
-    const Q2SH lf = q2IrradianceToSH(indir.r, indir.g, indir.b);
-    framebufQ2ColorLF_SH[pix] = lf.shY * Q2_STORAGE_SCALE_LF;
-    framebufQ2ColorLF_COCG[pix] = float4(lf.CoCg * Q2_LF_CHROMA_TO_RADIANCE * Q2_STORAGE_SCALE_LF, 0.0, 0.0);
+    if (!useFg)
+    {
+        const SH rawIndir = q2FetchReconstructedIndirectSH(pix, width, height);
+        const SH indir = q2AntiFireflySH(pix, rawIndir, width, height);
+        const Q2SH lf = q2IrradianceToSH(indir.r, indir.g, indir.b);
+        const float4 rawLfShY = lf.shY * Q2_STORAGE_SCALE_LF;
+        const float2 rawLfCoCg = lf.CoCg * Q2_LF_CHROMA_TO_RADIANCE * Q2_STORAGE_SCALE_LF;
+        const float4 lfShY = all(isfinite(rawLfShY))
+            ? clamp(rawLfShY, (float4)-65000.0, (float4)65000.0)
+            : (float4)0.0;
+        const float2 lfCoCg = all(isfinite(rawLfCoCg))
+            ? clamp(rawLfCoCg, (float2)-65000.0, (float2)65000.0)
+            : (float2)0.0;
+        framebufQ2ColorLF_SH[pix] = float4(lfShY.xyz, max(lfShY.w, 0.0));
+        framebufQ2ColorLF_COCG[pix] = float4(lfCoCg, 0.0, 0.0);
+    }
 }

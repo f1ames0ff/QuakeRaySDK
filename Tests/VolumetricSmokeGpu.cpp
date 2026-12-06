@@ -265,13 +265,16 @@ struct LightSetup
     nvrhi::BindingLayoutHandle layout;
     nvrhi::BindingSetHandle set;
     nvrhi::BufferHandle lightSources;
-    nvrhi::BufferHandle clusterOffsets;
-    nvrhi::BufferHandle clusterLights;
-    nvrhi::BufferHandle clusterStats;
     nvrhi::BufferHandle clusterSkyVis;
     nvrhi::BufferHandle dtalMembers;
-    nvrhi::BufferHandle tailOffsets;
-    nvrhi::BufferHandle tail;
+    nvrhi::BufferHandle lightGridOffsets;
+    nvrhi::BufferHandle lightGridIds;
+    nvrhi::BufferHandle lightGridCounts;
+    nvrhi::BufferHandle lightVolumeProbes;
+    nvrhi::BufferHandle transparencyFroxels;
+    nvrhi::BufferHandle lightVolumeLocal;
+    nvrhi::TextureHandle lightVolumeOctaColor;
+    nvrhi::TextureHandle lightVolumeOctaVis;
 };
 
 nvrhi::BufferHandle CreateGpuBuf(nvrhi::IDevice *dev, uint64_t bytes, uint32_t stride, bool uav, const char *name)
@@ -297,37 +300,66 @@ LightSetup CreateLightSetup(nvrhi::IDevice *dev, const float sunDir[3], const fl
                              .setShaderResourceOffset(0)
                              .setUnorderedAccessViewOffset(0));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS));
+    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL));
+    ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR));
+    ld.addItem(nvrhi::BindingLayoutItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS));
     ls.layout = dev->createBindingLayout(ld);
 
     ls.lightSources = CreateGpuBuf(dev, sizeof(qray::ShLightEncoded) * 4u, sizeof(qray::ShLightEncoded), false, "lights");
-    ls.clusterOffsets = CreateGpuBuf(dev, sizeof(uint32_t) * (Q2_MAX_CLUSTERS + 1u), sizeof(uint32_t), false, "cOff");
-    ls.clusterLights = CreateGpuBuf(dev, sizeof(uint32_t) * 16u, sizeof(uint32_t), false, "cLights");
-    ls.clusterStats = CreateGpuBuf(dev, sizeof(uint32_t) * 16u, sizeof(uint32_t), true, "cStats");
     ls.clusterSkyVis = CreateGpuBuf(dev, sizeof(uint32_t) * qray::LightManager::CLUSTER_SKY_VIS_WORD_COUNT, sizeof(uint32_t), false, "cSky");
     ls.dtalMembers = CreateGpuBuf(dev, sizeof(qray::ShDtalMember), sizeof(qray::ShDtalMember), false, "dtal");
-    ls.tailOffsets = CreateGpuBuf(dev, sizeof(uint32_t) * 4u, sizeof(uint32_t), false, "tOff");
-    ls.tail = CreateGpuBuf(dev, sizeof(qray::ShQ2LightTail), sizeof(qray::ShQ2LightTail), false, "tail");
+    ls.lightGridOffsets = CreateGpuBuf(dev, sizeof(uint32_t) * 64u, sizeof(uint32_t), false, "lgOff");
+    ls.lightGridIds = CreateGpuBuf(dev, sizeof(uint32_t) * 64u, sizeof(uint32_t), false, "lgIds");
+    ls.lightGridCounts = CreateGpuBuf(dev, sizeof(uint32_t) * 64u, sizeof(uint32_t), false, "lgCnt");
+    ls.lightVolumeProbes = CreateGpuBuf(dev, uint64_t(24576u) * 64u, 64u, true, "lvProbes");
+    ls.transparencyFroxels = CreateGpuBuf(dev, uint64_t(32u * 32u * 16u) * 48u, 48u, true, "tFrox");
+    ls.lightVolumeLocal = CreateGpuBuf(dev, 16u, 16u, false, "lvLocal");
+
+    nvrhi::TextureDesc octaColDesc;
+    octaColDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    octaColDesc.width = 10u;
+    octaColDesc.height = 10u;
+    octaColDesc.format = nvrhi::Format::R32_UINT;
+    octaColDesc.isUAV = true;
+    octaColDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    octaColDesc.keepInitialState = true;
+    ls.lightVolumeOctaColor = dev->createTexture(octaColDesc);
+    Require(ls.lightVolumeOctaColor != nullptr, "create octa color tex");
+
+    nvrhi::TextureDesc octaVisDesc = octaColDesc;
+    octaVisDesc.format = nvrhi::Format::RG16_FLOAT;
+    ls.lightVolumeOctaVis = dev->createTexture(octaVisDesc);
+    Require(ls.lightVolumeOctaVis != nullptr, "create octa vis tex");
 
     nvrhi::BindingSetDesc sd;
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES, ls.lightSources));
-    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS, ls.clusterOffsets));
-    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS, ls.clusterLights));
-    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS, ls.clusterStats));
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS, ls.clusterSkyVis));
     sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS, ls.dtalMembers));
-    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS, ls.tailOffsets));
-    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL, ls.tail));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS, ls.lightGridOffsets));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS, ls.lightGridIds));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS, ls.lightGridCounts));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_PROBES, ls.lightVolumeProbes));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(BINDING_LIGHT_SOURCES_Q2_TRANSPARENCY_FROXELS, ls.transparencyFroxels));
+    sd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_LOCAL, ls.lightVolumeLocal));
+    sd.addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_COLOR, ls.lightVolumeOctaColor));
+    sd.addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_VOLUME_OCTA_VIS, ls.lightVolumeOctaVis));
     ls.set = dev->createBindingSet(sd, ls.layout);
 
     auto cmd = dev->createCommandList();
     cmd->open();
+    cmd->clearBufferUInt(ls.lightVolumeProbes, 0u);
+    cmd->clearBufferUInt(ls.transparencyFroxels, 0u);
+    cmd->clearBufferUInt(ls.lightGridOffsets, 0u);
+    cmd->clearBufferUInt(ls.lightGridCounts, 0u);
+    cmd->clearTextureUInt(ls.lightVolumeOctaColor, nvrhi::AllSubresources, 0u);
+    cmd->clearTextureFloat(ls.lightVolumeOctaVis, nvrhi::AllSubresources, nvrhi::Color(0.f, 0.f, 0.f, 0.f));
     qray::ShLightEncoded sun{};
     sun.lightType = LIGHT_TYPE_DIRECTIONAL;
     sun.color[0] = sunColor[0];
@@ -341,8 +373,6 @@ LightSetup CreateLightSetup(nvrhi::IDevice *dev, const float sunDir[3], const fl
 
     std::vector<uint32_t> skyVis(qray::LightManager::CLUSTER_SKY_VIS_WORD_COUNT, 0xFFFFFFFFu);
     cmd->writeBuffer(ls.clusterSkyVis, skyVis.data(), skyVis.size() * sizeof(uint32_t), 0);
-    std::vector<uint32_t> zeros(Q2_MAX_CLUSTERS + 1u, 0u);
-    cmd->writeBuffer(ls.clusterOffsets, zeros.data(), zeros.size() * sizeof(uint32_t), 0);
     cmd->close();
     dev->executeCommandList(cmd);
     dev->waitForIdle();
@@ -1275,6 +1305,369 @@ void TestBrightSunPreservesTranslucencyAndGradient(const SmokeTestEnv &baseEnv)
                 ", shadow=" + std::to_string(shadowSourceMean) + ")");
 }
 
+uint32_t HashMix32(uint32_t x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return x;
+}
+
+uint32_t PackLvCellTag(uint32_t volumeId, int32_t cx, int32_t cy, int32_t cz)
+{
+    uint32_t h = HashMix32(volumeId + 1u);
+    h = HashMix32(h ^ static_cast<uint32_t>(cx));
+    h = HashMix32(h ^ static_cast<uint32_t>(cy));
+    h = HashMix32(h ^ static_cast<uint32_t>(cz));
+    return (h & 0x1FFFFFFFu) | 0x40000000u;
+}
+
+void TestDryUnifiedFroxels(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    qray::RhiLightShaftVolumePass dryPass;
+    Require(dryPass.Create(baseEnv.dev, baseEnv.fc, baseEnv.tt, baseEnv.ls->layout.Get(), pShaderDir, nullptr),
+            "create dry froxel pass");
+    Require(!dryPass.HasAllocatedTargets(), "fresh pass must not preallocate 3D medium targets");
+
+    struct alignas(16) CpuLvProbe
+    {
+        float sh[4][3];
+        float meta[4];
+    };
+    std::vector<CpuLvProbe> probes(4096u);
+    for (int32_t z = -8; z < 8; z++)
+    {
+        for (int32_t y = -8; y < 8; y++)
+        {
+            for (int32_t x = -8; x < 8; x++)
+            {
+                const uint32_t sx = static_cast<uint32_t>(x) & 15u;
+                const uint32_t sy = static_cast<uint32_t>(y) & 15u;
+                const uint32_t sz = static_cast<uint32_t>(z) & 15u;
+                const uint32_t idx = (sz * 16u + sy) * 16u + sx;
+                probes[idx].sh[0][0] = 2.4f;
+                probes[idx].sh[0][1] = 1.6f;
+                probes[idx].sh[0][2] = 1.0f;
+                probes[idx].meta[0] = 1.0f;
+                probes[idx].meta[1] = 8.0f;
+                probes[idx].meta[2] = 64.0f;
+                probes[idx].meta[3] = std::bit_cast<float>(PackLvCellTag(0u, x, y, z));
+            }
+        }
+    }
+
+    const float worldUp[3] = { 0.0f, 1.0f, 0.0f };
+    qray::ShGlobalUniform uDry = BuildTestUniform(baseEnv.width, baseEnv.height, worldUp, 1.0f);
+    uDry.volumeCameraNear = 0.05f;
+    uDry.volumeCameraFar = 64.0f;
+    float volProj[16] = {};
+    qray::Matrix::MakeProjectionMatrix(volProj, float(baseEnv.width) / float(baseEnv.height), 1.0f, 0.05f, 64.0f);
+    qray::Matrix::Multiply(uDry.volumeViewProj, uDry.view, volProj);
+    qray::Matrix::Inverse(uDry.volumeViewProjInv, uDry.volumeViewProj);
+    uDry.lightVolumeParams[0] = 1.0f;
+    uDry.transparencyFroxelParams[0] = 1u;
+    uDry.transparencyFroxelParams[1] = 16u;
+    uDry.transparencyFroxelParams[2] = 12u;
+    uDry.transparencyFroxelParams[3] = 8u;
+    uDry.transparencyFroxelBlendParams[0] = 1.0f;
+
+    const auto uDryBuf = UploadTestUniformCopy(baseEnv.dev, uDry);
+    baseEnv.fc->BeginSlot(0u);
+    auto *cmd = baseEnv.fc->GetCommandList(0u);
+    cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(), probes.size() * sizeof(CpuLvProbe), 0);
+    cmd->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
+    baseEnv.tt->TrackPendingTextures(cmd);
+
+    const qray::RhiLightShaftVolumePass::Params dryParams{};
+    const uint32_t froxelDims[3] = { 16u, 12u, 8u };
+    qray::RhiLightShaftVolumePass::VolumeRenderInputs dryInputs = {};
+    dryInputs.pCommandList = cmd;
+    dryInputs.frameIndex = 0u;
+    dryInputs.pUniformBuffer = uDryBuf.Get();
+    dryInputs.pTopLevel = baseEnv.tlas;
+    dryInputs.pLightSet = baseEnv.ls->set.Get();
+    dryInputs.pParams = &dryParams;
+    dryInputs.mediumActive = false;
+    dryInputs.froxelDims = froxelDims;
+    Require(dryPass.RenderVolume(dryInputs),
+            "dry unified froxel dispatch");
+    baseEnv.fc->EndSlot(0u);
+    baseEnv.fc->WaitForIdle();
+
+    Require(!dryPass.HasAllocatedTargets(), "dry unified froxels must leave 3D medium targets unallocated");
+
+    constexpr uint32_t kProbeCount = 16u * 12u * 8u;
+    nvrhi::BufferDesc stageDesc;
+    stageDesc.byteSize = uint64_t(kProbeCount) * 48u;
+    stageDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
+    auto stageBuf = baseEnv.dev->createBuffer(stageDesc);
+    auto copyCmd = baseEnv.dev->createCommandList();
+    copyCmd->open();
+    copyCmd->copyBuffer(stageBuf, 0, baseEnv.ls->transparencyFroxels, 0, stageDesc.byteSize);
+    copyCmd->close();
+    baseEnv.dev->executeCommandList(copyCmd);
+    baseEnv.dev->waitForIdle();
+
+    const auto *froxData = static_cast<const float *>(
+        baseEnv.dev->mapBuffer(stageBuf, nvrhi::CpuAccessMode::Read));
+    Require(froxData != nullptr, "map dry froxel readback");
+    uint32_t litProbes = 0u;
+    for (uint32_t i = 0u; i < kProbeCount; i++)
+    {
+        const float l0R = froxData[size_t(i) * 12u + 0u];
+        Require(std::isfinite(l0R), "dry froxel SH must remain finite");
+        if (l0R > 1.5f)
+        {
+            litProbes++;
+        }
+    }
+    baseEnv.dev->unmapBuffer(stageBuf);
+    Require(litProbes >= kProbeCount / 2u, "dry unified froxels must populate valid Chebyshev SH irradiance");
+}
+
+struct alignas(16) CpuLvProbeUniform
+{
+    float sh[4][3];
+    float meta[4];
+};
+
+std::vector<CpuLvProbeUniform> BuildUniformCascade0Probes(float sh0R, float sh0G, float sh0B)
+{
+    std::vector<CpuLvProbeUniform> probes(4096u);
+    for (int32_t z = -8; z < 8; z++)
+    {
+        for (int32_t y = -8; y < 8; y++)
+        {
+            for (int32_t x = -8; x < 8; x++)
+            {
+                const uint32_t sx = static_cast<uint32_t>(x) & 15u;
+                const uint32_t sy = static_cast<uint32_t>(y) & 15u;
+                const uint32_t sz = static_cast<uint32_t>(z) & 15u;
+                const uint32_t idx = (sz * 16u + sy) * 16u + sx;
+                probes[idx].sh[0][0] = sh0R;
+                probes[idx].sh[0][1] = sh0G;
+                probes[idx].sh[0][2] = sh0B;
+                probes[idx].meta[0] = 1.0f;
+                probes[idx].meta[1] = 8.0f;
+                probes[idx].meta[2] = 64.0f;
+                probes[idx].meta[3] = std::bit_cast<float>(PackLvCellTag(0u, x, y, z));
+            }
+        }
+    }
+    return probes;
+}
+
+qray::ShGlobalUniform BuildFroxelParityUniform(uint32_t w, uint32_t h, uint32_t froxelMode,
+                                               float froxelBlend, bool lvEnabled)
+{
+    const float worldUp[3] = { 0.0f, 1.0f, 0.0f };
+    qray::ShGlobalUniform u = BuildTestUniform(w, h, worldUp, 1.0f);
+    u.volumeCameraNear = 0.05f;
+    u.volumeCameraFar = 64.0f;
+    float volProj[16] = {};
+    qray::Matrix::MakeProjectionMatrix(volProj, float(w) / float(h), 1.0f, 0.05f, 64.0f);
+    qray::Matrix::Multiply(u.volumeViewProj, u.view, volProj);
+    qray::Matrix::Inverse(u.volumeViewProjInv, u.volumeViewProj);
+    u.lightVolumeParams[0] = lvEnabled ? 1.0f : 0.0f;
+    u.transparencyFroxelParams[0] = froxelMode;
+    u.transparencyFroxelParams[1] = 16u;
+    u.transparencyFroxelParams[2] = 12u;
+    u.transparencyFroxelParams[3] = 8u;
+    u.transparencyFroxelBlendParams[0] = froxelBlend;
+    return u;
+}
+
+qray::VolumetricSmokeLit ReadSingleSmokeLit(nvrhi::IDevice *dev, nvrhi::IBuffer *litBuf)
+{
+    nvrhi::BufferDesc sd;
+    sd.byteSize = sizeof(qray::VolumetricSmokeLit);
+    sd.cpuAccess = nvrhi::CpuAccessMode::Read;
+    auto stage = dev->createBuffer(sd);
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->copyBuffer(stage, 0, litBuf, 0, sizeof(qray::VolumetricSmokeLit));
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+
+    qray::VolumetricSmokeLit out{};
+    const void *mapped = dev->mapBuffer(stage, nvrhi::CpuAccessMode::Read);
+    Require(mapped != nullptr, "map smokeLit readback");
+    std::memcpy(&out, mapped, sizeof(out));
+    dev->unmapBuffer(stage);
+    return out;
+}
+
+void TestCmSmokeLightFroxelParity(const SmokeTestEnv &baseEnv)
+{
+    const auto probes = BuildUniformCascade0Probes(2.4f, 1.6f, 1.0f);
+    auto upCmd = baseEnv.dev->createCommandList();
+    upCmd->open();
+    upCmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(),
+                       probes.size() * sizeof(CpuLvProbeUniform), 0);
+    upCmd->close();
+    baseEnv.dev->executeCommandList(upCmd);
+    baseEnv.dev->waitForIdle();
+
+    const std::vector<qray::VolumetricSmokePuff> puffs = {
+        MakeTestPuff(0.0f, 0.0f, -4.0f, 1.0f, 0xFFFFFFFFu, 1.0f)
+    };
+    qray::VolumetricSmokeParams sp{};
+    sp.puffCount = 1u;
+    sp.scatterAlbedo = 0.88f;
+    sp.extinctionScale = 1.35f;
+    sp.anisotropyG = 0.38f;
+    sp.multiScatterAtten = 0.55f;
+
+    auto runCase = [&](uint32_t mode, float blend, bool lvOn) {
+        const auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, mode, blend, lvOn);
+        const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+        auto cmd = baseEnv.dev->createCommandList();
+        cmd->open();
+        qray::RhiVolumetricSmokePass::PrepareInput pi;
+        pi.uniformBuffer = uBuf.Get();
+        pi.topLevel = baseEnv.tlas;
+        pi.lightSet = baseEnv.ls->set.Get();
+        pi.puffs = puffs.data();
+        pi.puffCount = 1u;
+        pi.params = sp;
+        Require(baseEnv.pass->PrepareAndLight(cmd, 0u, pi), "CmSmokeLight froxel case failed");
+        cmd->close();
+        baseEnv.dev->executeCommandList(cmd);
+        baseEnv.dev->waitForIdle();
+        return ReadSingleSmokeLit(baseEnv.dev, baseEnv.pass->GetLitBuffer(0u));
+    };
+
+    const auto litOff = runCase(0u, 1.0f, true);
+    const auto litHalf = runCase(1u, 0.5f, true);
+    const auto litFull = runCase(1u, 1.0f, true);
+    const auto litFallback = runCase(1u, 1.0f, false);
+    const auto litGreen = runCase(2u, 1.0f, true);
+
+    // Expected isotropic in-scatter: Y00 * sh0 = E(0) / PI = 0.282095 * (2.4, 1.6, 1.0).
+    constexpr float kY00 = 0.282095f;
+    const float expR = 2.4f * kY00;
+    const float expG = 1.6f * kY00;
+    const float expB = 1.0f * kY00;
+    const float expHalfR = 0.5f * litOff.ambientIrradiance[0] + 0.5f * expR;
+
+    std::cout << "CmSmokeLight froxel parity: off=" << litOff.ambientIrradiance[0]
+              << " half=" << litHalf.ambientIrradiance[0]
+              << " full=(" << litFull.ambientIrradiance[0] << ","
+              << litFull.ambientIrradiance[1] << "," << litFull.ambientIrradiance[2]
+              << ",w=" << litFull.ambientIrradiance[3] << ") expected=("
+              << expR << "," << expG << "," << expB << ") fallback="
+              << litFallback.ambientIrradiance[0] << " greenG="
+              << litGreen.ambientIrradiance[1] << '\n';
+
+    Require(std::fabs(litOff.ambientIrradiance[3]) < 1e-4f,
+            "CmSmokeLight disabled froxel weight must be 0");
+    Require(std::fabs(litFull.ambientIrradiance[3] - 1.0f) < 1e-4f,
+            "CmSmokeLight enabled froxel weight must be 1");
+    Require(std::fabs(litFull.ambientIrradiance[0] - expR) < 0.02f &&
+            std::fabs(litFull.ambientIrradiance[1] - expG) < 0.02f &&
+            std::fabs(litFull.ambientIrradiance[2] - expB) < 0.02f,
+            "CmSmokeLight froxel indirect must equal Y00*sh0 = E(0)/PI");
+    Require(std::fabs(litHalf.ambientIrradiance[3] - 0.5f) < 1e-4f &&
+            std::fabs(litHalf.ambientIrradiance[0] - expHalfR) < 0.02f,
+            "CmSmokeLight blend=0.5 must linearly interpolate legacy and froxel");
+    Require(std::fabs(litFallback.ambientIrradiance[3]) < 1e-4f &&
+            std::fabs(litFallback.ambientIrradiance[0] - litOff.ambientIrradiance[0]) < 1e-3f,
+            "CmSmokeLight invalid/disabled LightVolume must preserve legacy fallback");
+    Require(litGreen.ambientIrradiance[1] > 9.0f,
+            "CmSmokeLight debug mode 2 must emit green coverage signal");
+}
+
+std::array<float, 4> ReadInjectionVoxel(nvrhi::IDevice *dev, nvrhi::ITexture *injTex,
+                                        uint32_t vx, uint32_t vy, uint32_t vz)
+{
+    const auto slice = ReadIntegratedSlice(dev, injTex, vz);
+    const auto desc = injTex->getDesc();
+    return slice[size_t(vy) * desc.width + vx];
+}
+
+struct FogCaseSpec
+{
+    uint32_t frox[3];
+    uint32_t vol[3];
+    float    sh0[3];
+    uint32_t voxel[3];
+};
+
+void TestFogFroxelNormalizationAndSizeMismatch(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    qray::RhiLightShaftVolumePass fogPass;
+    Require(fogPass.Create(baseEnv.dev, baseEnv.fc, baseEnv.tt, baseEnv.ls->layout.Get(), pShaderDir, nullptr),
+            "create fog normalization pass");
+    fogPass.SetSmokeInput({});
+
+    auto runFog = [&](const FogCaseSpec &spec) {
+        const auto probes = BuildUniformCascade0Probes(spec.sh0[0], spec.sh0[1], spec.sh0[2]);
+        auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 1u, 1.0f, true);
+        u.transparencyFroxelParams[1] = spec.frox[0];
+        u.transparencyFroxelParams[2] = spec.frox[1];
+        u.transparencyFroxelParams[3] = spec.frox[2];
+        const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+        qray::RhiLightShaftVolumePass::Params fp = BuildSmokeFroxelParams();
+        fp.volumeSizeX = spec.vol[0];
+        fp.volumeSizeY = spec.vol[1];
+        fp.volumeSizeZ = spec.vol[2];
+        fp.tilesX = (spec.vol[0] + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+                    qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+        fp.tilesY = (spec.vol[1] + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+                    qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+        fp.lightListClusterCount = fp.tilesX * fp.tilesY * fp.zBins;
+        fp.mediumSigma = 0.5f;
+        fp.mediumAlbedo = 1.0f;
+        fp.lightShaftIntensity = 1.0f;
+        fp.sunEnabled = 0u;
+        fp.temporalEnabled = 0u;
+
+        auto cmd = baseEnv.dev->createCommandList();
+        cmd->open();
+        cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(),
+                         probes.size() * sizeof(CpuLvProbeUniform), 0);
+        cmd->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
+        baseEnv.tt->TrackPendingTextures(cmd);
+        Require(fogPass.Render(cmd, 0u, uBuf.Get(), baseEnv.tlas, baseEnv.ls->set.Get(), fp),
+                "fog froxel render failed");
+        cmd->close();
+        baseEnv.dev->executeCommandList(cmd);
+        baseEnv.dev->waitForIdle();
+        return ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u),
+                                  spec.voxel[0], spec.voxel[1], spec.voxel[2]);
+    };
+
+    // Case 1: matched froxelDim == volumeSize == 32x32x16 with LV sh0=(2.4,1.6,1.0) + sun=(6,5.5,5).
+    // Expected in-scatter / sigma = (LV_sh0 * Y00) + (sunE / 4PI) = froxelIrr / PI.
+    constexpr float kY00 = 0.282095f;
+    constexpr float kInv4Pi = 1.0f / (4.0f * 3.1415926535f);
+    const FogCaseSpec matchedSpec = { { 32u, 32u, 16u }, { 32u, 32u, 16u }, { 2.4f, 1.6f, 1.0f }, { 16u, 16u, 8u } };
+    const auto matched = runFog(matchedSpec);
+    const float matchedRadR = matched[0] / std::max(matched[3], 1e-5f);
+    const float expectedMatchedR = 2.4f * kY00 + 6.0f * kInv4Pi;
+
+    // Case 2: mismatched froxelDim (16x12x8) != volumeSize (32x32x16) with zero LV sh0 so all
+    // energy comes from the direct sun. The fallback must NOT silently drop direct sun/grid light.
+    const FogCaseSpec mismatchedSpec = { { 16u, 12u, 8u }, { 32u, 32u, 16u }, { 0.0f, 0.0f, 0.0f }, { 16u, 16u, 8u } };
+    const auto mismatched = runFog(mismatchedSpec);
+    const float mismatchedRadR = mismatched[0] / std::max(mismatched[3], 1e-5f);
+    const float expectedSunOnlyR = 6.0f * kInv4Pi;
+
+    std::cout << "Fog froxel normalization: matchedRadR=" << matchedRadR
+              << " expected=" << expectedMatchedR
+              << " | mismatchedSunOnlyR=" << mismatchedRadR
+              << " expected=" << expectedSunOnlyR << '\n';
+
+    Require(std::fabs(matchedRadR - expectedMatchedR) < expectedMatchedR * 0.10f,
+            "Fog froxel normalization must equal froxelIrr/PI (not divided by 4*PI)");
+    Require(std::fabs(mismatchedRadR - expectedSunOnlyR) < expectedSunOnlyR * 0.12f,
+            "Fog froxelDim != volumeSize fallback must preserve direct sun/grid light");
+}
+
 int RunAllSmokeGpuTests(const char *pShaderPath)
 {
     Require(pShaderPath != nullptr && pShaderPath[0] != '\0',
@@ -1348,6 +1741,9 @@ int RunAllSmokeGpuTests(const char *pShaderPath)
     TestObliqueCrossingTrailsNoTileCutout(env);
     TestBrightSunPreservesTranslucencyAndGradient(env);
     TestFroxelInjectionAndBenchmark(env);
+    TestDryUnifiedFroxels(env, shaderDir.c_str());
+    TestCmSmokeLightFroxelParity(env);
+    TestFogFroxelNormalizationAndSizeMismatch(env, shaderDir.c_str());
 
     dev->waitForIdle();
     Require(vk.errors == 0u, "Vulkan validation errors observed");

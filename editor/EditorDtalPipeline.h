@@ -90,7 +90,7 @@ struct EditorEmissiveLight
     size_t surfaceIndex = 0;
     float power = 0.0f;
     float center[3] = { 0.0f, 0.0f, 0.0f };
-    uint32_t cluster = QR_CLUSTER_LIGHT_NO_CLUSTER;
+    uint32_t cluster = QR_CLUSTER_NONE;
     bool isAliasModel = false;
 };
 
@@ -122,7 +122,7 @@ struct EditorDynamicMeshDtalRequest
     EditorMaterialEmission emission;
     const std::vector<QrVertex> *vertices = nullptr;
     const std::vector<uint32_t> *indices = nullptr;
-    uint32_t cluster = QR_CLUSTER_LIGHT_NO_CLUSTER;
+    uint32_t cluster = QR_CLUSTER_NONE;
     int32_t *budgetRemaining = nullptr;
     uint64_t *nextUniqueId = nullptr;
 };

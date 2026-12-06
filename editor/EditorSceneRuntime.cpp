@@ -345,22 +345,6 @@ bool ShouldUploadStaticSurface(const EditorScene &scene, const EditorSurface &su
     return !IsSurfaceBaseStageDisabled(scene, surface, params);
 }
 
-void AttachWorldClusterVis(const EditorWorldClusters &clusters, QrWorldLightsUploadInfo &upload)
-{
-    if (!clusters.visData.empty() && clusters.visOffsets.size() == upload.numClusters &&
-        clusters.pvsRowBytes > 0)
-    {
-        upload.pVisData = clusters.visData.data();
-        upload.visDataSize = uint32_t(clusters.visData.size());
-        upload.pvsRowBytes = clusters.pvsRowBytes;
-        upload.pVisOffsets = clusters.visOffsets.data();
-    }
-    if (!clusters.skyVis.empty())
-    {
-        upload.pClusterSkyVisibility = clusters.skyVis.data();
-    }
-}
-
 void LogSurfaceClusterSummary(const EditorScene &scene, uint32_t numClusters,
                               const EditorRuntimeLogFn &log)
 {
@@ -603,74 +587,6 @@ void UploadSkyboxGeometry(QrInstance instance, const ScrollingSkyContext &ctx,
         upload.pVertices = faceVerts;
         upload.material = materials[face];
         qrUploadRasterizedGeometry(instance, &upload, nullptr, nullptr);
-    }
-}
-
-void FillEditorLightClusterSource(const EditorLight &light, uint64_t uniqueID, float reach,
-                                  QrClusterLightSource &out)
-{
-    const float px = light.position[0] + (light.hasOffset ? light.offset[0] : 0.0f);
-    const float py = light.position[1] + (light.hasOffset ? light.offset[1] : 0.0f);
-    const float pz = light.position[2] + (light.hasOffset ? light.offset[2] : 0.0f);
-    const float lum =
-        0.2125f * light.color[0] + 0.7154f * light.color[1] + 0.0721f * light.color[2];
-    const float effRadius = std::max(light.radius, 8.0f);
-    out = {};
-    out.uniqueID = uniqueID;
-    out.origin = { px, py, pz };
-    out.cluster = light.cluster;
-    out.reach = reach;
-    out.radius = effRadius;
-    // LightManager::EncodeAsSphereLight divides uploaded color by pi * r^2 after
-    // EditorMetersSphericalLight divides by kEditorUnitsPerMeter^2, so lum(light.color) is already
-    // in the same (1600 * meter-flux) units as EditorDtalPipeline's area_qu * meanEmiss * lum(color).
-    out.power = std::max(0.0f, lum);
-}
-
-void AppendPointLightClusterSources(const std::vector<EditorLight> &lights,
-                                    uint64_t uniqueIdBase, float reach,
-                                    std::vector<QrClusterLightSource> &sources)
-{
-    for (size_t i = 0; i < lights.size(); i++)
-    {
-        if (!lights[i].enabled)
-        {
-            continue;
-        }
-        QrClusterLightSource source = {};
-        FillEditorLightClusterSource(lights[i], uniqueIdBase + uint64_t(i), reach, source);
-        if (std::isfinite(source.power) && source.power > 0.0f)
-        {
-            sources.push_back(source);
-        }
-    }
-}
-
-void AppendEmissiveClusterSources(const std::vector<EditorEmissiveLight> &emissiveLights,
-                                  float staticReach, float dynamicReach,
-                                  std::vector<QrClusterLightSource> &sources)
-{
-    for (const EditorEmissiveLight &light : emissiveLights)
-    {
-        if (!std::isfinite(light.power) || !(light.power > 0.0f))
-        {
-            continue;
-        }
-        const float normal[3] = {
-            light.info.normal.data[0], light.info.normal.data[1], light.info.normal.data[2],
-        };
-        QrClusterLightSource source = {};
-        source.uniqueID = light.info.uniqueID;
-        source.origin = {
-            light.center[0] + 2.0f * normal[0],
-            light.center[1] + 2.0f * normal[1],
-            light.center[2] + 2.0f * normal[2],
-        };
-        source.cluster = light.cluster;
-        source.reach = light.isAliasModel ? dynamicReach : staticReach;
-        source.radius = std::sqrt(std::max(light.info.area, 0.0f) / kRuntimePi);
-        source.power = light.power;
-        sources.push_back(source);
     }
 }
 
@@ -1019,6 +935,8 @@ bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
     }
     levelEffects = GenerateLavaHeatEffectsFromScene(scene);
     hasSavedEffects = false;
+    localLightVolumes = GenerateEditorLocalLightVolumes(scene);
+    hasSavedLocalVolumes = false;
     mediumVolumesDirty = true;
     return true;
 }
@@ -1194,7 +1112,7 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
     for (EditorParticleEmitterDef &em : particleEmitters)
     {
         em.cluster = ResolveEditorLightCluster(scene, em.origin);
-        if (em.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+        if (em.cluster == QR_CLUSTER_NONE)
         {
             em.cluster = 0u;
         }
@@ -1211,6 +1129,21 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
     {
         levelEffects = GenerateLavaHeatEffectsFromScene(scene);
         hasSavedEffects = false;
+    }
+
+    std::vector<EditorLocalLightVolume> parsedLocalVolumes;
+    bool hasLocalBlock = false;
+    ReadEditorLocalLightVolumesYaml(levelDoc.Text(), levelKey, parsedLocalVolumes, hasLocalBlock);
+    if (hasLocalBlock)
+    {
+        localLightVolumes = std::move(parsedLocalVolumes);
+        hasSavedLocalVolumes = true;
+        result.hasLocalVolumes = true;
+    }
+    else
+    {
+        localLightVolumes = GenerateEditorLocalLightVolumes(scene);
+        hasSavedLocalVolumes = false;
     }
 
     return result;
@@ -1922,44 +1855,36 @@ bool EditorSceneRuntime::UploadWorldClusters(QrInstance instance, const EditorRu
     }
 
     const EditorWorldClusters &clusters = scene.worldClusters;
-    if (clusters.numLeafs == 0u || clusters.mins.empty())
+    QrClusterSkyVisibilityUploadInfo upload = {};
+    const uint32_t numClusters = uint32_t(clusters.mins.size());
+    if (clusters.numLeafs != 0u && numClusters > 0u && !clusters.skyVis.empty())
     {
-        QrWorldLightsUploadInfo emptyUpload = {};
-        emptyUpload.clusterGeneration = ++clusterGeneration;
-        return qrUploadWorldLights(instance, &emptyUpload) == QR_SUCCESS;
+        upload.numClusters = numClusters;
+        upload.pClusterSkyVisibility = clusters.skyVis.data();
     }
 
-    QrWorldLightsUploadInfo upload = {};
-    upload.numClusters = uint32_t(clusters.mins.size());
-    upload.pClusterMins = clusters.mins.data();
-    upload.pClusterMaxs = clusters.maxs.data();
-    upload.pClusterFlags = clusters.flags.data();
-    upload.clusterGeneration = ++clusterGeneration;
-    AttachWorldClusterVis(clusters, upload);
-
-    std::vector<QrFloat3D> meterMins;
-    std::vector<QrFloat3D> meterMaxs;
-    EditorMetersWorldLights(upload, meterMins, meterMaxs);
-
-    const QrResult result = qrUploadWorldLights(instance, &upload);
+    const QrResult result = qrUploadClusterSkyVisibility(instance, &upload);
     if (result != QR_SUCCESS)
     {
-        EmitLog(log, "world clusters: " + std::string(qrGetResultDescription(result)));
+        EmitLog(log, "cluster sky visibility: " + std::string(qrGetResultDescription(result)));
         return false;
     }
 
-    size_t resolved = 0;
-    for (const EditorLight &light : scene.lights)
+    if (upload.numClusters > 0u)
     {
-        if (light.cluster != QR_CLUSTER_LIGHT_NO_CLUSTER)
+        size_t resolved = 0;
+        for (const EditorLight &light : scene.lights)
         {
-            resolved++;
+            if (light.cluster != QR_CLUSTER_NONE)
+            {
+                resolved++;
+            }
         }
+        EmitLog(log, "world clusters: " + std::to_string(numClusters) +
+                         " clusters, lights resolved " + std::to_string(resolved) + "/" +
+                         std::to_string(scene.lights.size()));
+        LogSurfaceClusterSummary(scene, numClusters, log);
     }
-    EmitLog(log, "world clusters: " + std::to_string(upload.numClusters) +
-                     " clusters, lights resolved " + std::to_string(resolved) + "/" +
-                     std::to_string(scene.lights.size()));
-    LogSurfaceClusterSummary(scene, upload.numClusters, log);
     return true;
 }
 
@@ -2275,75 +2200,6 @@ QrResult EditorSceneRuntime::UploadEmissiveLights(
     return result;
 }
 
-void AppendExtraClusterLightSources(const EditorClusterLightUploadExtras *extras,
-                                      std::vector<QrClusterLightSource> &sources)
-{
-    if (extras == nullptr)
-    {
-        return;
-    }
-
-    if (extras->extraQuakeUnitSources != nullptr)
-    {
-        for (const QrClusterLightSource &source : *extras->extraQuakeUnitSources)
-        {
-            if (std::isfinite(source.power) && source.power > 0.0f)
-            {
-                sources.push_back(source);
-            }
-        }
-    }
-
-    if (extras->extraDynamicEmissiveLights != nullptr)
-    {
-        AppendEmissiveClusterSources(*extras->extraDynamicEmissiveLights, kEditorLightReachUnits,
-                                     kEditorDynamicLightReachUnits, sources);
-    }
-}
-
-QrResult EditorSceneRuntime::UploadClusterLightSources(
-    QrInstance instance, const EditorClusterLightUploadExtras *extras,
-    const EditorRuntimeLogFn &log) const
-{
-    if (instance == nullptr || scene.worldClusters.numLeafs == 0u)
-    {
-        return QR_SUCCESS;
-    }
-
-    std::vector<QrClusterLightSource> sources;
-    const size_t baseCount = scene.lights.size() + customLights.size() + emissiveLights.size();
-    sources.reserve(baseCount);
-
-    const float mapReach =
-        scene.usesExternalLightingModel ? kEditorLightReachUnits : kEditorDynamicLightReachUnits;
-    AppendPointLightClusterSources(scene.lights, kEditorFirstLightUniqueID, mapReach, sources);
-    AppendPointLightClusterSources(customLights, kEditorFirstCustomLightUniqueID,
-                                   kEditorDynamicLightReachUnits, sources);
-    AppendEmissiveClusterSources(emissiveLights, kEditorLightReachUnits,
-                                 kEditorDynamicLightReachUnits, sources);
-    AppendExtraClusterLightSources(extras, sources);
-
-    for (QrClusterLightSource &source : sources)
-    {
-        EditorMetersClusterLightSource(source);
-    }
-
-    QrClusterLightSourcesUploadInfo info = {};
-    info.numLights = uint32_t(sources.size());
-    info.pLights = sources.empty() ? nullptr : sources.data();
-    info.topUpReach = EditorMetersLength(kEditorLightTopUpReachUnits);
-    info.allowIncremental = 1;
-    info.allowOverflow = 1;
-    info.validate = 0;
-
-    const QrResult result = qrUploadClusterLightSources(instance, &info);
-    if (result != QR_SUCCESS)
-    {
-        EmitLog(log, "cluster light sources: " + std::string(qrGetResultDescription(result)));
-    }
-    return result;
-}
-
 namespace
 {
 
@@ -2586,6 +2442,19 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
     const float activeSunIntensity = ResolveEditorSunIntensity(settings, sun);
     BuildEditorFrameParams(settings, toSun, toMoon, celestialRotRad, activeSunIntensity, viewerPos,
                            scene.hasSkyFlatColor ? scene.skyFlatColor : nullptr, outFrameParams);
+    uint32_t lvCount = 0u;
+    for (const EditorLocalLightVolume &lv : localLightVolumes)
+    {
+        if (!lv.enabled || lvCount >= QR_LIGHT_VOLUME_MAX_LOCAL)
+        {
+            continue;
+        }
+        QrLightVolumeLocal &dst = outFrameParams.illumination.lightVolumeLocal[lvCount++];
+        std::copy_n(lv.origin, 3, dst.origin.data);
+        std::copy_n(lv.halfExtents, 3, dst.halfExtents.data);
+        dst.bounds = 2.0f * std::max({ lv.halfExtents[0], lv.halfExtents[1], lv.halfExtents[2] });
+    }
+    outFrameParams.illumination.lightVolumeLocalCount = lvCount;
     for (int32_t i = 1; i < kEditorStyleCount; i++)
     {
         outFrameParams.textures.lightStyleScales[i] = EvaluateEditorLightStyle(i, ioDraw.currentTime);
@@ -3617,7 +3486,7 @@ uint32_t ResolveEmitterClusterId(const EditorScene &scene, const EditorParticleE
 {
     uint32_t cluster =
         def.cluster != 0u ? def.cluster : ResolveEditorLightCluster(scene, def.origin);
-    return cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? 0u : cluster;
+    return cluster == QR_CLUSTER_NONE ? 0u : cluster;
 }
 
 bool ShouldEmitParticleEntry(const EditorParticleEmitterDef &def)
@@ -3733,7 +3602,7 @@ void EditorSceneRuntime::SpawnPresetBurst(QrInstance instance, EditorParticlePre
         originUnits[2] + normal[2] * 1.5f,
     };
     uint32_t cluster = ResolveEditorLightCluster(scene, nudged);
-    if (cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+    if (cluster == QR_CLUSTER_NONE)
     {
         cluster = 0u;
     }
@@ -3831,9 +3700,8 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
         {
             qrSubmitStaticGeometries(instance);
         }
-        QrWorldLightsUploadInfo emptyClusters = {};
-        emptyClusters.clusterGeneration = ++clusterGeneration;
-        qrUploadWorldLights(instance, &emptyClusters);
+        QrClusterSkyVisibilityUploadInfo emptySkyVis = {};
+        qrUploadClusterSkyVisibility(instance, &emptySkyVis);
         materialBakes.Destroy(instance);
         dynamicMaterialBakes.Destroy(instance);
         DestroyPoolMaterials(instance);

@@ -362,35 +362,13 @@ bool DtalValid(const QraySceneDtalBatch &dtal) noexcept
     return true;
 }
 
-bool WorldLightsValid(const QraySceneWorldLights &world) noexcept
+bool SkyVisibilityValid(const QraySceneSkyVisibility &sky) noexcept
 {
-    if (world.pUpload == nullptr)
-        return world.faceMaterialKeys.count == 0 && world.faceMaterialKeys.pData == nullptr;
+    if (sky.pUpload == nullptr)
+        return true;
 
-    const QrWorldLightsUploadInfo &upload = *world.pUpload;
-    if (upload.numClusters != 0 &&
-        (upload.pClusterMins == nullptr || upload.pClusterMaxs == nullptr))
-        return false;
-    if (upload.numFaces != 0)
-    {
-        if (upload.pFaces == nullptr)
-            return false;
-        if (world.faceMaterialKeys.count != upload.numFaces ||
-            world.faceMaterialKeys.pData == nullptr)
-            return false;
-        for (uint32_t i = 0; i < upload.numFaces; ++i)
-        {
-            if (upload.pFaces[i].material != QR_NO_MATERIAL ||
-                !KeyIsOptionalMaterial(world.faceMaterialKeys.pData[i]))
-                return false;
-        }
-    }
-    if (upload.numFaceVertices != 0 && upload.pFaceVertices == nullptr)
-        return false;
-    if (upload.visDataSize != 0 &&
-        (upload.pVisData == nullptr || upload.pVisOffsets == nullptr || upload.pvsRowBytes == 0))
-        return false;
-    return true;
+    const QrClusterSkyVisibilityUploadInfo &upload = *sky.pUpload;
+    return upload.numClusters == 0 || upload.pClusterSkyVisibility != nullptr;
 }
 
 bool MaterialContentUpdateValid(const QrayMaterialContentUpdate &update) noexcept
@@ -418,25 +396,6 @@ bool DecalUpdateValid(const QrayDecalUpdate &update) noexcept
 {
     return KeyIsOptionalMaterial(update.material) &&
            update.upload.material == QR_NO_MATERIAL;
-}
-
-bool ClusterSourcesValid(const QrClusterLightSourcesUploadInfo &sources) noexcept
-{
-    if (sources.numLights != 0 && sources.pLights == nullptr)
-        return false;
-    if (sources.numLights > QR_CLUSTER_MAX_REGISTERED_LIGHTS)
-        return false;
-    std::unordered_set<uint64_t> ids;
-    ids.reserve(sources.numLights);
-    for (uint32_t i = 0; i < sources.numLights; ++i)
-    {
-        const QrClusterLightSource &light = sources.pLights[i];
-        if (light.uniqueID == 0 ||
-            (light.clusterCount != 0 && light.pClusters == nullptr) ||
-            !ids.insert(light.uniqueID).second)
-            return false;
-    }
-    return true;
 }
 
 QrResult ApplyLight(QrInstance instance, const QraySceneLight &light,
@@ -628,20 +587,11 @@ bool AssetArraysValid(const QraySceneAsset &asset) noexcept
            asset.mediumVolumes.count <= QR_MAX_MEDIUM_VOLUMES;
 }
 
-QrResult ValidateAssetWorldLights(const QraySceneAsset &asset,
-                                  const std::unordered_set<QrayStableKey, KeyHash> &materialKeys,
-                                  QrayContractDiagnostic *pDiagnostic) noexcept
+QrResult ValidateAssetSkyVisibility(const QraySceneAsset &asset,
+                                      QrayContractDiagnostic *pDiagnostic) noexcept
 {
-    if (!WorldLightsValid(asset.worldLights))
+    if (!SkyVisibilityValid(asset.skyVisibility))
         return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_GEOMETRY);
-    if (asset.worldLights.pUpload == nullptr)
-        return Success(pDiagnostic);
-    for (uint32_t i = 0; i < asset.worldLights.faceMaterialKeys.count; ++i)
-    {
-        const QrayStableKey &key = asset.worldLights.faceMaterialKeys.pData[i];
-        if (key.value != 0 && materialKeys.find(key) == materialKeys.end())
-            return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_MATERIAL, i);
-    }
     return Success(pDiagnostic);
 }
 
@@ -796,7 +746,7 @@ QrResult qrayValidateSceneAsset(const QraySceneAsset *pAsset,
                 return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_MATERIAL, i);
         }
     }
-    return ValidateAssetWorldLights(*pAsset, materialKeys, pDiagnostic);
+    return ValidateAssetSkyVisibility(*pAsset, pDiagnostic);
 }
 
 QrResult qrayValidateFrameView(const QrayFrameView *pView,
@@ -868,9 +818,6 @@ QrResult qrayValidateFrameUpdates(const QrayFrameUpdates *pUpdates,
     for (uint32_t i = 0; i < pUpdates->dtalBatches.count; ++i)
         if (!DtalValid(pUpdates->dtalBatches.pData[i]))
             return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_DTAL, i);
-    if (pUpdates->pClusterSources != nullptr &&
-        !ClusterSourcesValid(*pUpdates->pClusterSources))
-        return Fail(pDiagnostic, QR_WRONG_ARGUMENT, QRAY_DIAG_BAD_ARRAY);
     return Success(pDiagnostic);
 }
 
@@ -1099,15 +1046,6 @@ QrResult QraySceneBinding::Bind(QrInstance instance, const QraySceneAsset &asset
         newMaterials.emplace(record.key, material);
     }
 
-    std::vector<QrWorldLightFace> faces;
-    if (asset.worldLights.pUpload != nullptr && asset.worldLights.pUpload->numFaces != 0)
-    {
-        faces.assign(asset.worldLights.pUpload->pFaces,
-                     asset.worldLights.pUpload->pFaces + asset.worldLights.pUpload->numFaces);
-        for (uint32_t i = 0; i < asset.worldLights.pUpload->numFaces; ++i)
-            faces[i].material = MaterialFor(newMaterials, asset.worldLights.faceMaterialKeys.pData[i]);
-    }
-
     result = qrBeginStaticGeometries(instance);
     if (result != QR_SUCCESS)
     {
@@ -1134,12 +1072,9 @@ QrResult QraySceneBinding::Bind(QrInstance instance, const QraySceneAsset &asset
     if (result != QR_SUCCESS)
         return poison(result);
 
-    if (asset.worldLights.pUpload != nullptr)
+    if (asset.skyVisibility.pUpload != nullptr)
     {
-        QrWorldLightsUploadInfo upload = *asset.worldLights.pUpload;
-        if (!faces.empty())
-            upload.pFaces = faces.data();
-        result = qrUploadWorldLights(instance, &upload);
+        result = qrUploadClusterSkyVisibility(instance, asset.skyVisibility.pUpload);
         if (result != QR_SUCCESS)
             return poison(result);
     }
@@ -1297,8 +1232,6 @@ QrResult QraySceneBinding::RenderFrame(const QrayFrameView &view,
         apply(ApplyLight(m_impl->instance, light, m_impl->materials));
     for (const QraySceneDtalBatch &dtal : updates.dtalBatches)
         apply(ApplyDtal(m_impl->instance, dtal, m_impl->materials, m_impl->scratchDtalGroups));
-    if (updates.pClusterSources != nullptr)
-        apply(qrUploadClusterLightSources(m_impl->instance, updates.pClusterSources));
     apply(ApplyParticlesAndEnvironment(m_impl->instance, updates));
 
     const QrResult drawResult = qrDrawFrame(m_impl->instance, view.pDrawInfo);

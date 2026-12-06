@@ -714,6 +714,7 @@ EditorApp::EditorApp(void *nativeInstance)
     , m_sun(m_runtime.sun)
     , m_customLights(m_runtime.customLights)
     , m_levelEffects(m_runtime.levelEffects)
+    , m_localLightVolumes(m_runtime.localLightVolumes)
     , m_emissiveLights(m_runtime.emissiveLights)
     , m_generatedLightBases(m_runtime.generatedLightBases)
     , m_emitterLightOverrides(m_runtime.emitterLightOverrides)
@@ -1467,11 +1468,11 @@ uint32_t ResolvePreviewModelCluster(const EditorScene &scene, const float worldC
                                     const float cameraPosition[3])
 {
     uint32_t cluster = ResolveEditorLightCluster(scene, worldCenter);
-    if (cluster == 0 || cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+    if (cluster == 0 || cluster == QR_CLUSTER_NONE)
     {
         cluster = ResolveEditorLightCluster(scene, cameraPosition);
     }
-    return cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? 0 : cluster;
+    return cluster == QR_CLUSTER_NONE ? 0 : cluster;
 }
 
 } // namespace
@@ -2393,6 +2394,7 @@ void EditorApp::UnloadSceneResources()
     FinishGizmoDrag(false);
     FinishLightGrab(false);
     FinishEffectGizmoDrag(false);
+    FinishLocalVolumeGizmoDrag(false);
     CancelMarqueeSelection();
     ClearSelection();
     m_hoverSurface = -1;
@@ -2407,6 +2409,11 @@ void EditorApp::UnloadSceneResources()
     m_effectPlacing = false;
     m_levelEffects.clear();
     m_runtime.hasSavedEffects = false;
+    m_selectedLocalVolume = -1;
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
+    m_localLightVolumes.clear();
+    m_runtime.hasSavedLocalVolumes = false;
     m_customPlacing = false;
     m_customCloning = -1;
     m_placingSun = false;
@@ -2468,8 +2475,6 @@ bool EditorApp::OpenSceneNow(const std::string &path)
 
     UnloadSceneResources();
     m_scene = std::move(nextScene);
-    m_framesSinceSceneLoad = 0;
-    m_lightStatsLogged = false;
     m_sessionPaths = BuildEffectiveSessionPaths(m_materialsOverride, m_lightsOverride, m_gamePath,
                                                  m_scenePath);
 
@@ -2920,7 +2925,6 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         UploadSun();
         UploadLights();
         UploadEmissiveLights();
-        UploadClusterLightSources();
         m_runtime.UploadParticleSystems(
             m_instance, m_assets, false,
             [this](const char *msg) { PrintMessage(msg, this); });
@@ -3150,26 +3154,6 @@ void EditorApp::SubmitSceneFrame()
     }
 
     AdvanceRenderedFrameCount();
-
-    if (m_sceneLoaded && !m_lightStatsLogged && ++m_framesSinceSceneLoad == 120)
-    {
-        m_lightStatsLogged = true;
-
-        QrClusterLightStats clusterStats = {};
-
-        if (qrGetClusterLightStats(m_instance, &clusterStats) == QR_SUCCESS)
-        {
-            char message[320];
-            std::snprintf(message, sizeof(message),
-                          "cluster lights: %u sources, %u grants, %u entries, %u denied, "
-                          "%u clusters, %u full, %u tail, %u tailDropped, %u candidates max",
-                          clusterStats.sources, clusterStats.grants, clusterStats.listEntries,
-                          clusterStats.denied, clusterStats.clusters, clusterStats.fullClusters,
-                          clusterStats.tailEntries, clusterStats.tailCandidatesDropped,
-                          clusterStats.candidateMax);
-            PrintMessage(message, this);
-        }
-    }
 }
 
 bool EditorApp::HasModalOpen() const
@@ -3217,6 +3201,7 @@ void EditorApp::SetCursorMode(bool panelOpen)
         FinishGizmoDrag(false);
         FinishLightGrab(false);
         FinishEffectGizmoDrag(false);
+        FinishLocalVolumeGizmoDrag(false);
         m_hoverSurface = -1;
         m_hoverFace = -1;
         m_hoverLight = -1;
@@ -3225,6 +3210,8 @@ void EditorApp::SetCursorMode(bool panelOpen)
         m_hoverGizmoAxis = -1;
         m_hoverEffect = -1;
         m_hoverEffectGizmoAxis = -1;
+        m_hoverLocalVolume = -1;
+        m_hoverLocalVolumeGizmoHandle = -1;
         m_window.SetMouseCapture(false);
         m_ui.SetCursorVisible(true);
         return;
@@ -3302,6 +3289,7 @@ void EditorApp::HandleMouseMoveEvent(const EditorEvent &event)
     UpdateGizmoDrag(event.x, event.y);
     UpdateParticleGizmoDrag(event.x, event.y);
     UpdateEffectGizmoDrag(event.x, event.y);
+    UpdateLocalVolumeGizmoDrag(float(event.x), float(event.y));
 }
 
 void EditorApp::UpdatePreviewOrbitDrag(int32_t x, int32_t y)
@@ -3378,6 +3366,14 @@ bool EditorApp::TryBeginModeViewportManipulator(bool additive)
     }
     if (m_editorMode == EditorMode::Light)
     {
+        if (m_lightTab == 4)
+        {
+            if (BeginLocalVolumeGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
+            {
+                return true;
+            }
+            return TryPickLocalVolumeViewport(m_ui.MouseX(), m_ui.MouseY());
+        }
         if (!HasMultiLightSelection() && BeginGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
         {
             return true;
@@ -3400,6 +3396,11 @@ void EditorApp::HandleViewportLeftPress(const EditorEvent &event)
     const bool additive = event.modifiers.ctrl || event.modifiers.shift ||
                           m_keys[size_t(EditorKey::Ctrl)] || m_keys[size_t(EditorKey::Shift)];
     if (TryBeginModeViewportManipulator(additive))
+    {
+        return;
+    }
+
+    if (m_editorMode == EditorMode::Light && m_lightTab == 4)
     {
         return;
     }
@@ -3448,6 +3449,7 @@ void EditorApp::HandleViewportLeftRelease(const EditorEvent &event)
     FinishGizmoDrag(true);
     FinishLightGrab(true);
     FinishEffectGizmoDrag(true);
+    FinishLocalVolumeGizmoDrag(true);
 }
 
 void EditorApp::HandleMouseButtonEvent(const EditorEvent &event)
@@ -3997,84 +3999,6 @@ void EditorApp::UploadLights()
                          this);
         }
     }
-}
-
-void EditorApp::LogLightCluster(const EditorLight &light, uint64_t uniqueID, const char *label)
-{
-    uint64_t uids[128] = {};
-    uint32_t count = 0;
-
-    if (qrGetClusterLightList(m_instance, light.cluster, uids, 128, &count) != QR_SUCCESS)
-    {
-        PrintMessage((std::string(label) + ": cluster " + std::to_string(light.cluster) +
-                      " unreadable")
-                         .c_str(),
-                     this);
-        return;
-    }
-
-    // A light its own cluster does not list cannot be shaded there, whatever it was authored to:
-    // this is what says so, instead of a dark viewport that looks like a bad radiance value.
-    bool listed = false;
-
-    for (uint32_t slot = 0; slot < count; slot++)
-    {
-        listed = listed || uids[slot] == uniqueID;
-    }
-
-    PrintMessage((std::string(label) + ": cluster " + std::to_string(light.cluster) + " lists " +
-                  std::to_string(count) + (listed ? " with it" : " without it") + ", radiance " +
-                  std::to_string(light.color[0]) + " " + std::to_string(light.color[1]) + " " +
-                  std::to_string(light.color[2]) + ", radius " + std::to_string(light.radius))
-                     .c_str(),
-                 this);
-}
-
-namespace
-{
-
-void AppendPriorityClusterSource(const EditorLight &light, uint64_t uniqueID, float reach,
-                                 std::vector<QrClusterLightSource> &sources)
-{
-    const float px = light.position[0] + (light.hasOffset ? light.offset[0] : 0.0f);
-    const float py = light.position[1] + (light.hasOffset ? light.offset[1] : 0.0f);
-    const float pz = light.position[2] + (light.hasOffset ? light.offset[2] : 0.0f);
-    QrClusterLightSource source = {};
-    source.uniqueID = uniqueID;
-    source.origin = { px, py, pz };
-    source.cluster = light.cluster;
-    source.reach = reach;
-    source.power = 1.0e7f;
-    sources.push_back(source);
-}
-
-} // namespace
-
-void EditorApp::UploadClusterLightSources()
-{
-    std::vector<QrClusterLightSource> extraSources;
-    if (m_torchMode)
-    {
-        EditorLight torchLight;
-        std::copy_n(m_cameraPosition, 3, torchLight.position);
-        torchLight.cluster = ResolveEditorLightCluster(m_scene, m_cameraPosition);
-        AppendPriorityClusterSource(torchLight, kEditorTorchUniqueID,
-                                    kEditorDynamicLightReachUnits, extraSources);
-    }
-    if (IsModelPreviewActive() && m_previewLight)
-    {
-        EditorLight previewLight;
-        BuildPreviewLight(previewLight);
-        AppendPriorityClusterSource(previewLight, kPreviewLightUniqueId,
-                                    kEditorDynamicLightReachUnits, extraSources);
-    }
-
-    const EditorClusterLightUploadExtras extras{
-        extraSources.empty() ? nullptr : &extraSources,
-        nullptr,
-    };
-    m_runtime.UploadClusterLightSources(
-        m_instance, &extras, [this](const char *msg) { PrintMessage(msg, this); });
 }
 
 namespace
@@ -4788,7 +4712,7 @@ void EditorApp::AddCustomLight(const EditorLight *source, LightSpawn spawn)
 
     light.cluster = ResolveEditorLightCluster(m_scene, light.position);
 
-    if (light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER && m_pickCluster != 0)
+    if (light.cluster == QR_CLUSTER_NONE && m_pickCluster != 0)
     {
         light.cluster = m_pickCluster;
     }
@@ -4884,7 +4808,7 @@ void EditorApp::PasteCopiedLights()
     for (EditorLight &light : pasted)
     {
         light.cluster = ResolveEditorLightCluster(m_scene, light.position);
-        if (light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER && m_pickCluster != 0)
+        if (light.cluster == QR_CLUSTER_NONE && m_pickCluster != 0)
         {
             light.cluster = m_pickCluster;
         }
@@ -5353,6 +5277,30 @@ const char *ActiveViewportDragHint(bool grabDragging, bool gizmoDragging, bool m
 }
 } // namespace
 
+bool EditorApp::DispatchModeSpecificHover()
+{
+    if (m_editorMode == EditorMode::Effects)
+    {
+        UpdateEffectsHover();
+        return true;
+    }
+    if (m_editorMode == EditorMode::Light && m_lightTab == 4)
+    {
+        UpdateLocalVolumesHover();
+        return true;
+    }
+    if (m_placingSun)
+    {
+        float sunRay[3] = {};
+        if (CursorDirection(sunRay))
+        {
+            ApplySunDirectionFromRay(sunRay, m_sun);
+        }
+        return true;
+    }
+    return false;
+}
+
 void EditorApp::UpdateHoverPick()
 {
     m_hoverSurface = -1;
@@ -5363,25 +5311,12 @@ void EditorApp::UpdateHoverPick()
     m_hoverGizmoAxis = -1;
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
 
-    if (ShouldSkipSceneHoverPick(m_choosingMode, HasModalOpen(), IsModelPreviewActive()))
+    if (ShouldSkipSceneHoverPick(m_choosingMode, HasModalOpen(), IsModelPreviewActive()) ||
+        DispatchModeSpecificHover())
     {
-        return;
-    }
-
-    if (m_editorMode == EditorMode::Effects)
-    {
-        UpdateEffectsHover();
-        return;
-    }
-
-    if (m_placingSun)
-    {
-        float sunRay[3] = {};
-        if (CursorDirection(sunRay))
-        {
-            ApplySunDirectionFromRay(sunRay, m_sun);
-        }
         return;
     }
 
@@ -5907,6 +5842,7 @@ void EditorApp::DrawSelectionOverlay()
     DrawLightEditorViewportExtras();
     DrawParticleEditorViewportExtras(drawList, cam, showWorldExtras);
     DrawEffectsEditorViewportExtras();
+    DrawLocalVolumesViewportExtras();
 
     if (m_choosingMode || m_editorMode != EditorMode::Light || HasMultiLightSelection() ||
         m_selectedCustomLight < 0 || size_t(m_selectedCustomLight) >= m_customLights.size())
@@ -6161,7 +6097,6 @@ void EditorApp::FinishGizmoDrag(bool kept)
 
         light.cluster = ResolveEditorLightCluster(m_scene, light.position);
         PrintMessage((label + ": gizmo cancelled").c_str(), this);
-        LogLightCluster(light, CustomLightUniqueID(size_t(m_selectedCustomLight)), label.c_str());
         return;
     }
 
@@ -6171,7 +6106,6 @@ void EditorApp::FinishGizmoDrag(bool kept)
                   std::to_string(m_gizmoAxis) + " cluster " + std::to_string(light.cluster))
                      .c_str(),
                  this);
-    LogLightCluster(light, CustomLightUniqueID(size_t(m_selectedCustomLight)), label.c_str());
 }
 
 bool EditorApp::CursorDirection(float outDirection[3]) const
@@ -6432,7 +6366,6 @@ void EditorApp::FinishLightGrab(bool kept)
 
         light->cluster = ResolveEditorLightCluster(m_scene, light->position);
         PrintMessage((label + ": drag cancelled").c_str(), this);
-        LogLightCluster(*light, SelectedLightUniqueID(), label.c_str());
         return;
     }
 
@@ -6447,7 +6380,6 @@ void EditorApp::FinishLightGrab(bool kept)
                   std::to_string(light->cluster))
                      .c_str(),
                  this);
-    LogLightCluster(*light, SelectedLightUniqueID(), label.c_str());
 }
 
 void EditorApp::DrawLightList()
@@ -6722,15 +6654,6 @@ void EditorApp::DrawPanel(float deltaSeconds)
                             m_scene.textures.size());
                 ImGui::Text("Lights    %zu", m_scene.lights.size());
 
-                QrClusterLightStats clusterStats = {};
-
-                if (qrGetClusterLightStats(m_instance, &clusterStats) == QR_SUCCESS)
-                {
-                    ImGui::Text("Clusters  %u  sources %u", clusterStats.clusters, clusterStats.sources);
-                    ImGui::Text("Grants    %u  entries %u  denied %u", clusterStats.grants,
-                                clusterStats.listEntries, clusterStats.denied);
-                }
-
                 if (m_scene.hasBounds)
                 {
                     ImGui::Text("Bounds    %.1f %.1f %.1f .. %.1f %.1f %.1f",
@@ -6767,7 +6690,6 @@ void EditorApp::DrawPanel(float deltaSeconds)
                 {
                     EditorLight &light = *selected;
                     const std::string selectionLabel = SelectedLightLabel();
-                    const uint64_t selectionID = SelectedLightUniqueID();
 
                     ImGui::Text("%s  %s", selectionLabel.c_str(),
                                 light.className.empty() ? "light" : light.className.c_str());
@@ -6775,7 +6697,7 @@ void EditorApp::DrawPanel(float deltaSeconds)
                                 light.position[2]);
                     ImGui::Text("Radiance  %.0f %.0f %.0f", light.color[0], light.color[1], light.color[2]);
                     ImGui::Text("Cluster   %s (%u)",
-                                light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? "none" : "resolved",
+                                light.cluster == QR_CLUSTER_NONE ? "none" : "resolved",
                                 light.cluster);
 
                     // Authoring mirrors the map entity keys the game honours: `light` (which becomes
@@ -6945,7 +6867,7 @@ void EditorApp::DrawPanel(float deltaSeconds)
 
                             // A light that fell outside every leaf still belongs to what was
                             // picked: the surface's own cluster is where its list has to be.
-                            if (light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+                            if (light.cluster == QR_CLUSTER_NONE)
                             {
                                 light.cluster = m_pickCluster;
                             }
@@ -6957,7 +6879,6 @@ void EditorApp::DrawPanel(float deltaSeconds)
                                           std::to_string(light.cluster))
                                              .c_str(),
                                          this);
-                            LogLightCluster(light, selectionID, selectionLabel.c_str());
                         }
                     }
 
@@ -6976,7 +6897,6 @@ void EditorApp::DrawPanel(float deltaSeconds)
                                       (light.spot ? "on" : "off"))
                                          .c_str(),
                                      this);
-                        LogLightCluster(light, selectionID, selectionLabel.c_str());
                     }
 
                     if (light.spot)
@@ -9063,7 +8983,8 @@ std::string EditorApp::LevelFingerprint() const
                                     ShouldWriteEmptyLightsBlock(), m_levelEffects,
                                     ShouldWriteEmptyEffectsBlock()) +
            RenderEmitterLightsBlock(m_emitterLightOverrides) +
-           RenderEditorLevelParticlesYaml(m_runtime.particleEmitters, m_runtime.vectorFields);
+           RenderEditorLevelParticlesYaml(m_runtime.particleEmitters, m_runtime.vectorFields) +
+           RenderEditorLocalLightVolumesYaml(m_localLightVolumes, ShouldWriteLocalVolumesBlock());
 }
 
 void EditorApp::LoadLightsSession()
@@ -9106,6 +9027,10 @@ void EditorApp::LoadLightsSession()
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    m_selectedLocalVolume = -1;
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
+    FinishLocalVolumeGizmoDrag(false);
 
     m_levelTouched = false;
     m_levelFingerprint = LevelFingerprint();
@@ -9745,6 +9670,8 @@ bool EditorApp::SaveLevelLightsSession()
     MaybeAppendEmitterLightsYaml(merged, m_emitterLightOverrides, m_baselineEmitterOverrides);
     MergeEditorLevelParticlesYaml(merged, m_sessionPaths.level,
                                   m_runtime.particleEmitters, m_runtime.vectorFields);
+    MergeEditorLocalLightVolumesYaml(merged, m_sessionPaths.level,
+                                     m_localLightVolumes, ShouldWriteLocalVolumesBlock());
 
     std::string error;
     if (m_levelDocument.Exists() &&
@@ -9777,6 +9704,11 @@ bool EditorApp::SaveLevelLightsSession()
         m_levelDocument.ReadLevel(m_sessionPaths.level);
     AdoptSkyScope(savedLevel);
     m_runtime.hasSavedEffects = savedLevel.hasEffects;
+    std::vector<EditorLocalLightVolume> savedLocalVols;
+    bool hasSavedLocalBlock = false;
+    ReadEditorLocalLightVolumesYaml(m_levelDocument.Text(), m_sessionPaths.level,
+                                    savedLocalVols, hasSavedLocalBlock);
+    m_runtime.hasSavedLocalVolumes = hasSavedLocalBlock;
 
     m_levelTouched = false;
     // The session now matches the file: the text it was written from is the baseline the next
@@ -9896,6 +9828,8 @@ void EditorApp::DiscardSession()
     m_customLights.clear();
     m_levelEffects.clear();
     m_runtime.hasSavedEffects = false;
+    m_localLightVolumes.clear();
+    m_runtime.hasSavedLocalVolumes = false;
     m_selectedCustomLight = -1;
     m_selectedCustomLights.clear();
     m_selectedLight = -1;
@@ -9909,6 +9843,10 @@ void EditorApp::DiscardSession()
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    m_selectedLocalVolume = -1;
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
+    FinishLocalVolumeGizmoDrag(false);
     if (m_sceneLoaded)
     {
         m_scene.lights.clear();
@@ -9992,6 +9930,8 @@ void EditorApp::ResetSession()
     m_customLights.clear();
     m_levelEffects.clear();
     m_runtime.hasSavedEffects = false;
+    m_localLightVolumes.clear();
+    m_runtime.hasSavedLocalVolumes = false;
     m_selectedCustomLight = -1;
     m_selectedLight = -1;
     m_selectedLights.clear();
@@ -10003,6 +9943,10 @@ void EditorApp::ResetSession()
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    m_selectedLocalVolume = -1;
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
+    FinishLocalVolumeGizmoDrag(false);
     m_scene.lights.clear();
 
     LoadMaterialsSession();
