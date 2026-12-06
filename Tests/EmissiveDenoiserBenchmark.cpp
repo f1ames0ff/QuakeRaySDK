@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -41,6 +42,8 @@
 #include <sstream>
 #include <string>
 #include <vector>
+
+#include "VulkanValidationConfig.h"
 
 namespace
 {
@@ -92,10 +95,15 @@ struct BenchmarkMetrics
     double gridRingingEnergy = 0.0;
 };
 
-void PrintMessage(const char *message, void *)
+void PrintMessage(const char *message, void *userData)
 {
     if (message != nullptr)
     {
+        if (userData != nullptr && qray::test::IsValidationErrorMessage(message))
+        {
+            auto *errorCount = static_cast<std::atomic<uint32_t> *>(userData);
+            errorCount->fetch_add(1u, std::memory_order_relaxed);
+        }
         std::fprintf(stderr, "%s\n", message);
     }
 }
@@ -844,6 +852,27 @@ public:
         return false;
     }
 
+    uint32_t ValidationErrors() const
+    {
+        return m_validationErrors.load(std::memory_order_relaxed);
+    }
+
+    void Shutdown()
+    {
+        m_capturedSlots.clear();
+        if (m_instance != nullptr)
+        {
+            qray::qrSetGpuFrameHooks(m_instance, nullptr);
+            if (m_whiteMat != QR_NO_MATERIAL)
+            {
+                qrDestroyMaterial(m_instance, m_whiteMat);
+                m_whiteMat = QR_NO_MATERIAL;
+            }
+            qrDestroyInstance(m_instance);
+            m_instance = nullptr;
+        }
+    }
+
 private:
     static bool ShouldCaptureFrame(uint32_t frameIdx)
     {
@@ -887,6 +916,12 @@ private:
 
     bool CreateInstanceAndHooks()
     {
+        if (!m_validationConfig.IsActive())
+        {
+            std::fprintf(stderr, "VK_LAYER_KHRONOS_validation must be available and enabled\n");
+            return false;
+        }
+
         const std::filesystem::path bnCandidate =
             std::filesystem::path(m_args.textureDir) / "BlueNoise_LDR_RGBA_128.png";
         m_blueNoisePath = bnCandidate.string();
@@ -905,12 +940,14 @@ private:
         QrInstanceCreateInfo info = {};
         info.pAppName = "QuakeRay Emissive Denoiser Benchmark";
         info.pAppGUID = "4b9c7161-5f2a-43e1-93ab-98ef41b8d302";
+        info.pConfigPath = m_validationConfig.ConfigPath();
 #ifdef _WIN32
         info.pWin32SurfaceInfo = &surface;
 #else
         info.pXlibSurfaceCreateInfo = &surface;
 #endif
         info.pfnPrint = PrintMessage;
+        info.pUserPrintData = &m_validationErrors;
         info.pfnOpenFile = OpenFile;
         info.pfnCloseFile = CloseFile;
         info.pShaderFolderPath = m_args.shaderDir.c_str();
@@ -1307,28 +1344,14 @@ private:
         return true;
     }
 
-    void Shutdown()
-    {
-        m_capturedSlots.clear();
-        if (m_instance != nullptr)
-        {
-            qray::qrSetGpuFrameHooks(m_instance, nullptr);
-            if (m_whiteMat != QR_NO_MATERIAL)
-            {
-                qrDestroyMaterial(m_instance, m_whiteMat);
-                m_whiteMat = QR_NO_MATERIAL;
-            }
-            qrDestroyInstance(m_instance);
-            m_instance = nullptr;
-        }
-    }
-
+    qray::test::ScopedVulkanValidationConfig m_validationConfig{ "emissive_denoiser" };
     BenchmarkArgs m_args;
     TestWindow m_window;
     std::string m_blueNoisePath;
     QrInstance m_instance = nullptr;
     qray::QrayGpuContext m_gpuContext = {};
     QrMaterial m_whiteMat = QR_NO_MATERIAL;
+    std::atomic<uint32_t> m_validationErrors{ 0u };
     uint32_t m_activeFrame = 0;
     std::vector<CapturedSlot> m_capturedSlots;
 };
@@ -1590,6 +1613,14 @@ int main(int argc, char **argv)
     RgbaImage readbackCheck;
     if (!runner.SavePublicReadbackCheck(readbackCheck))
     {
+        return 1;
+    }
+
+    runner.Shutdown();
+    if (runner.ValidationErrors() != 0u)
+    {
+        std::fprintf(stderr, "emissive denoiser benchmark validation errors: %u\n",
+                     runner.ValidationErrors());
         return 1;
     }
 

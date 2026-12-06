@@ -122,6 +122,14 @@ public:
     // and re-opens the graphics command list so subsequent passes read compute outputs safely.
     void WaitGraphicsOnAsyncCompute(uint32_t slot, uint64_t computeInstance);
 
+    // Binds a compute state safely on both Graphics and Compute queues. On CommandQueue::Compute,
+    // NVRHI's automatic barrier pass maps any binding layout containing ShaderType::Pixel to
+    // ResourceStates::ShaderResource (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT), which is invalid
+    // on compute-only queues (VUID-vkCmdPipelineBarrier2-srcStageMask-09675 / -dstStageMask-09676).
+    // On compute queues, transitions every bound resource with compute-legal stages instead.
+    static void SetComputeStateForQueue(nvrhi::ICommandList *pCommandList,
+                                        const nvrhi::ComputeState &state);
+
     // Defers the release of a resource until the queue has finished the submission it was used in. The
     // queue takes a reference immediately, so the caller may drop its own handle right after. Before the
     // first BeginSlot everything lands in slot 0, which is safe because nothing is in flight yet.

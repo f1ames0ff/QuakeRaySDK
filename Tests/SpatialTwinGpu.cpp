@@ -30,6 +30,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,8 @@
 #include <fstream>
 #include <string>
 #include <vector>
+
+#include "VulkanValidationConfig.h"
 
 namespace
 {
@@ -181,10 +184,15 @@ std::vector<uint8_t> SynthesizeBlueNoisePng()
     return EncodeRgbaPngMemory(kBlueNoiseSize, height, kBlueNoiseSize * 4u, pixels.data());
 }
 
-void PrintMessage(const char *message, void *)
+void PrintMessage(const char *message, void *userData)
 {
     if (message != nullptr)
     {
+        if (userData != nullptr && qray::test::IsValidationErrorMessage(message))
+        {
+            auto *errorCount = static_cast<std::atomic<uint32_t> *>(userData);
+            errorCount->fetch_add(1u, std::memory_order_relaxed);
+        }
         std::fprintf(stderr, "%s\n", message);
     }
 }
@@ -673,17 +681,33 @@ public:
 
     ~TwinRenderer()
     {
+        DestroyInstance();
+    }
+
+    void DestroyInstance()
+    {
         if (instance != nullptr)
             qray::qrSetGpuFrameHooks(instance, nullptr);
         hostProbeBuffer = nullptr;
         if (instance != nullptr)
         {
             qrDestroyInstance(instance);
+            instance = nullptr;
         }
+    }
+
+    uint32_t ValidationErrors() const
+    {
+        return validationErrors.load(std::memory_order_relaxed);
     }
 
     bool Create()
     {
+        if (!validationConfig.IsActive())
+        {
+            std::fprintf(stderr, "VK_LAYER_KHRONOS_validation must be available and enabled\n");
+            return false;
+        }
 #ifdef _WIN32
         QrWin32SurfaceCreateInfo surface = {
             .hinstance = GetModuleHandleW(nullptr),
@@ -699,12 +723,14 @@ public:
         QrInstanceCreateInfo info = {};
         info.pAppName = "QuakeRay spatial twin";
         info.pAppGUID = "8aeb2a91-6d74-4d32-9a84-0c6a5e4d2a11";
+        info.pConfigPath = validationConfig.ConfigPath();
 #ifdef _WIN32
         info.pWin32SurfaceInfo = &surface;
 #else
         info.pXlibSurfaceCreateInfo = &surface;
 #endif
         info.pfnPrint = PrintMessage;
+        info.pUserPrintData = &validationErrors;
         info.pfnOpenFile = OpenFile;
         info.pfnCloseFile = CloseFile;
         info.pShaderFolderPath = shaderFolder.c_str();
@@ -787,6 +813,7 @@ public:
         nvrhi::BufferDesc hostBufferDesc;
         hostBufferDesc.byteSize = 256;
         hostBufferDesc.initialState = nvrhi::ResourceStates::CopyDest;
+        hostBufferDesc.keepInitialState = true;
         hostBufferDesc.debugName = "Host GPU-context contract probe";
         hostProbeBuffer = gpuContext.pDevice->createBuffer(hostBufferDesc);
         if (hostProbeBuffer == nullptr)
@@ -1262,12 +1289,14 @@ private:
             self->beforePresentCalls++;
     }
 
+    qray::test::ScopedVulkanValidationConfig validationConfig{ "spatial_twin" };
     const TestWindow &window;
     std::string shaderFolder;
     std::string blueNoisePath;
     QrInstance instance = nullptr;
     QrMaterial material = QR_NO_MATERIAL;
     nvrhi::BufferHandle hostProbeBuffer;
+    std::atomic<uint32_t> validationErrors{ 0u };
     uint32_t beforeRenderCalls = 0;
     uint32_t beforePresentCalls = 0;
 };
@@ -1579,8 +1608,16 @@ bool RunPass(const TestWindow &window, const std::string &shaderFolder, const st
         return false;
     }
 
-    return renderer.Render(sky, options, view, eye, up, nearPlane, farPlane, rayLength, fogDensity,
-                           particlePosition, particleSize, particleRight, particleUp, result);
+    const bool rendered = renderer.Render(sky, options, view, eye, up, nearPlane, farPlane, rayLength,
+                                          fogDensity, particlePosition, particleSize, particleRight,
+                                          particleUp, result);
+    renderer.DestroyInstance();
+    if (renderer.ValidationErrors() != 0u)
+    {
+        std::fprintf(stderr, "spatial twin validation errors: %u\n", renderer.ValidationErrors());
+        return false;
+    }
+    return rendered;
 }
 
 int main(int argc, char **argv)

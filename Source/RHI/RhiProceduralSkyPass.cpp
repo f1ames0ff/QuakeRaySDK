@@ -273,9 +273,38 @@ bool RhiProceduralSkyPass::CreateTexturesAndSamplers()
             .setAllAddressModes(nvrhi::SamplerAddressMode::ClampToEdge),
         "RhiProceduralSkyPass atmo sampler (linear, clamp)");
 
-    return cubemapTexture != nullptr && environmentTexture != nullptr && atmoTexture != nullptr &&
-           placeholderCloudLayer != nullptr && placeholderUavLayer != nullptr &&
-           skySampler != nullptr && atmoSampler != nullptr;
+    if (cubemapTexture == nullptr || environmentTexture == nullptr || atmoTexture == nullptr ||
+        placeholderCloudLayer == nullptr || placeholderUavLayer == nullptr ||
+        skySampler == nullptr || atmoSampler == nullptr)
+    {
+        return false;
+    }
+
+    // Initialize all procedural-sky textures into their declared initialState on the graphics
+    // queue before any frame renders. Otherwise, when skyType != SKY_TYPE_PROCEDURAL, async
+    // compute (Phase 1b) can be the first command list to touch cubemapTexture, transitioning it
+    // on CommandQueue::Compute and marking NVRHI's stateInitialized=true while the concurrent
+    // graphics command list (rtPrimaryPass) reads it without waiting (VUID-vkCmdDraw-None-09600).
+    nvrhi::CommandListHandle initList = device->createCommandList();
+    if (initList == nullptr)
+    {
+        return false;
+    }
+    initList->open();
+    const nvrhi::Color zeroColor(0.0f, 0.0f, 0.0f, 0.0f);
+    initList->clearTextureFloat(cubemapTexture, nvrhi::AllSubresources, zeroColor);
+    initList->clearTextureFloat(environmentTexture, nvrhi::AllSubresources, zeroColor);
+    initList->clearTextureFloat(atmoTexture, nvrhi::AllSubresources, zeroColor);
+    initList->clearTextureFloat(placeholderUavLayer, nvrhi::AllSubresources, zeroColor);
+    const uint16_t zeroTexel[4] = { 0u, 0u, 0u, 0u };
+    for (uint32_t face = 0u; face < CUBEMAP_FACE_COUNT; face++)
+    {
+        initList->writeTexture(placeholderCloudLayer, face, 0u, zeroTexel, sizeof(zeroTexel));
+    }
+    initList->close();
+    device->executeCommandList(initList, nvrhi::CommandQueue::Graphics);
+    device->waitForIdle();
+    return true;
 }
 
 bool RhiProceduralSkyPass::CreateFrameResources()
