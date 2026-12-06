@@ -229,6 +229,7 @@ QrGpuParticleRenderMode ParseRenderModeName(std::string_view val)
         { "retro_square", QR_GPU_PARTICLE_RENDER_RETRO_SQUARE },
         { "debris_3d", QR_GPU_PARTICLE_RENDER_DEBRIS_3D },
         { "liquid", QR_GPU_PARTICLE_RENDER_LIQUID },
+        { "nail_3d", QR_GPU_PARTICLE_RENDER_NAIL_3D },
     };
     val = UnquoteSv(val);
     for (const auto &entry : kModes)
@@ -377,6 +378,7 @@ void ApplyEmitterField(std::string_view key, std::string_view val, EditorParticl
         { "spawn_rate", [](EditorParticleEmitterDef &d, std::string_view v) { d.spawnRate = ParseFloatValue(v, d.spawnRate); } },
         { "burst_count", [](EditorParticleEmitterDef &d, std::string_view v) { d.burstCount = ParseUIntValue(v, d.burstCount); } },
         { "origin_jitter", [](EditorParticleEmitterDef &d, std::string_view v) { d.originJitterUnits = ParseFloatValue(v, d.originJitterUnits); } },
+        { "spawn_box_half_extents", [](EditorParticleEmitterDef &d, std::string_view v) { ParseFloatArray(v, d.spawnBoxHalfExtents, 3); } },
         { "speed_min", [](EditorParticleEmitterDef &d, std::string_view v) { d.speedMinUnits = ParseFloatValue(v, d.speedMinUnits); } },
         { "speed_max", [](EditorParticleEmitterDef &d, std::string_view v) { d.speedMaxUnits = ParseFloatValue(v, d.speedMaxUnits); } },
         { "size_min", [](EditorParticleEmitterDef &d, std::string_view v) { d.sizeStartMinUnits = ParseFloatValue(v, d.sizeStartMinUnits); } },
@@ -399,6 +401,21 @@ void ApplyEmitterField(std::string_view key, std::string_view val, EditorParticl
         { "affected_by_vector_fields", [](EditorParticleEmitterDef &d, std::string_view v) { d.affectedByVectorFields = ParseBoolValue(v, d.affectedByVectorFields); } },
         { "self_lit", [](EditorParticleEmitterDef &d, std::string_view v) { d.selfLit = ParseBoolValue(v, d.selfLit); } },
         { "additive_blend", [](EditorParticleEmitterDef &d, std::string_view v) { d.additiveBlend = ParseBoolValue(v, d.additiveBlend); } },
+        { "affected_by_media", [](EditorParticleEmitterDef &d, std::string_view v) { d.affectedByMedia = ParseBoolValue(v, d.affectedByMedia); } },
+        { "extinguish_in_liquid", [](EditorParticleEmitterDef &d, std::string_view v) { d.extinguishInLiquid = ParseBoolValue(v, d.extinguishInLiquid); } },
+        { "pop_on_liquid_exit", [](EditorParticleEmitterDef &d, std::string_view v) { d.popOnLiquidExit = ParseBoolValue(v, d.popOnLiquidExit); } },
+        { "float_on_surface", [](EditorParticleEmitterDef &d, std::string_view v) { d.floatOnSurface = ParseBoolValue(v, d.floatOnSurface); } },
+        { "no_floor_rest_in_liquid", [](EditorParticleEmitterDef &d, std::string_view v) { d.noFloorRestInLiquid = ParseBoolValue(v, d.noFloorRestInLiquid); } },
+        { "kill_on_collision", [](EditorParticleEmitterDef &d, std::string_view v) { d.killOnCollision = ParseBoolValue(v, d.killOnCollision); } },
+        { "kill_on_liquid_entry", [](EditorParticleEmitterDef &d, std::string_view v) { d.killOnLiquidEntry = ParseBoolValue(v, d.killOnLiquidEntry); } },
+        { "shatter_on_collision", [](EditorParticleEmitterDef &d, std::string_view v) { d.shatterOnCollision = ParseBoolValue(v, d.shatterOnCollision); } },
+        { "soft_depth_fade", [](EditorParticleEmitterDef &d, std::string_view v) { d.softDepthFade = ParseBoolValue(v, d.softDepthFade); } },
+        { "buoyancy", [](EditorParticleEmitterDef &d, std::string_view v) { d.buoyancy = ParseFloatValue(v, d.buoyancy); } },
+        { "medium_drag_scale", [](EditorParticleEmitterDef &d, std::string_view v) { d.mediumDragScale = ParseFloatValue(v, d.mediumDragScale); } },
+        { "quench_rate", [](EditorParticleEmitterDef &d, std::string_view v) { d.quenchRate = ParseFloatValue(v, d.quenchRate); } },
+        { "hazard_decay_rate", [](EditorParticleEmitterDef &d, std::string_view v) { d.hazardDecayRate = ParseFloatValue(v, d.hazardDecayRate); } },
+        { "entry_speed_retention", [](EditorParticleEmitterDef &d, std::string_view v) { d.entrySpeedRetention = ParseFloatValue(v, d.entrySpeedRetention); } },
+        { "medium_turbulence_scale", [](EditorParticleEmitterDef &d, std::string_view v) { d.mediumTurbulenceScale = ParseFloatValue(v, d.mediumTurbulenceScale); } },
         { "texture", [](EditorParticleEmitterDef &d, std::string_view v) { d.textureName = std::string(UnquoteSv(v)); } },
         { "light_style_mode", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleMode = ParseLightStyleModeName(v); } },
         { "light_style_auto", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleAuto = ParseBoolValue(v, d.lightStyleAuto); } },
@@ -532,6 +549,32 @@ std::vector<float> TokenizeFgaNumbers(std::string_view text)
     return numbers;
 }
 
+struct MediumPresetTemplate
+{
+    bool affectedByMedia;
+    bool extinguishInLiquid;
+    bool popOnLiquidExit;
+    bool floatOnSurface;
+    bool noFloorRestInLiquid;
+    float buoyancy;
+    float dragScale;
+    float quenchRate;
+    float hazardDecayRate;
+    float entrySpeedRetention;
+    float turbulenceScale;
+};
+
+struct ExtraPresetFlags
+{
+    float spawnBox[3];
+    float originJitter;
+    bool downDirection;
+    bool killOnCollision;
+    bool killOnLiquidEntry;
+    bool shatterOnCollision;
+    bool softDepthFade;
+};
+
 struct PresetTemplate
 {
     EditorParticlePreset preset;
@@ -560,6 +603,8 @@ struct PresetTemplate
     bool affectedByFields;
     bool selfLit;
     bool additiveBlend;
+    MediumPresetTemplate medium;
+    ExtraPresetFlags extra;
 };
 
 constexpr PresetTemplate kPresetTemplates[] = {
@@ -569,6 +614,8 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.15f, 0.7f, 0.58f, 0.25f,
         { 1.0f, 0.76f, 0.28f, 1.0f }, { 1.0f, 0.14f, 0.02f, 0.0f },
         32.0f, 0.0f, true, false, true, true, true,
+        { true, true, false, false, false, 0.15f, 2.2f, 16.0f, 0.0f, 0.20f, 0.0f },
+        { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
     },
     {
         EditorParticlePreset::MetalStrikeSparks, QR_GPU_PARTICLE_RENDER_SPARK,
@@ -576,6 +623,8 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.25f, 0.4f, 0.72f, 0.15f,
         { 1.0f, 0.92f, 0.65f, 1.0f }, { 1.0f, 0.30f, 0.04f, 0.0f },
         26.0f, 0.0f, true, false, true, true, true,
+        { true, true, false, false, false, 0.10f, 2.0f, 15.0f, 0.0f, 0.22f, 0.0f },
+        { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
     },
     {
         EditorParticlePreset::LightningConcreteHit, QR_GPU_PARTICLE_RENDER_DEBRIS_3D,
@@ -583,6 +632,8 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.35f, 0.35f, 0.35f, 0.65f,
         { 0.24f, 0.22f, 0.19f, 1.0f }, { 0.16f, 0.15f, 0.13f, 1.0f },
         0.0f, 6.0f, true, true, false, false, false,
+        { true, false, false, false, false, 0.70f, 1.2f, 0.0f, 1.5f, 0.45f, 0.15f },
+        { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
     },
     {
         EditorParticlePreset::FireEmbers, QR_GPU_PARTICLE_RENDER_SPARK,
@@ -590,6 +641,8 @@ constexpr PresetTemplate kPresetTemplates[] = {
         -0.18f, 0.9f, 0.40f, 0.25f,
         { 1.0f, 0.55f, 0.14f, 1.0f }, { 0.95f, 0.12f, 0.02f, 0.0f },
         10.0f, 0.0f, true, false, true, true, true,
+        { true, true, false, false, false, 0.0f, 2.0f, 14.0f, 0.0f, 0.15f, 0.0f },
+        { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
     },
     {
         EditorParticlePreset::WindDust, QR_GPU_PARTICLE_RENDER_BILLBOARD,
@@ -597,6 +650,8 @@ constexpr PresetTemplate kPresetTemplates[] = {
         0.02f, 0.7f, 0.10f, 0.50f,
         { 0.85f, 0.82f, 0.76f, 0.35f }, { 0.75f, 0.72f, 0.68f, 0.0f },
         0.0f, 1.5f, true, false, true, false, false,
+        { true, false, false, false, true, 0.02f, 2.5f, 2.5f, 3.0f, 0.20f, 1.0f },
+        { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
     },
     {
         EditorParticlePreset::QuakeRetroShotgun, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE,
@@ -604,6 +659,8 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.15f, 0.45f, 0.40f, 0.62f,
         { 0.72f, 0.66f, 0.54f, 1.0f }, { 0.58f, 0.52f, 0.42f, 1.0f },
         0.0f, 0.0f, true, true, false, false, false,
+        { true, false, false, false, false, 0.70f, 1.2f, 0.0f, 1.5f, 0.45f, 0.15f },
+        { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
     },
     {
         EditorParticlePreset::QuakeRetroBlood, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE,
@@ -611,6 +668,8 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.15f, 0.40f, 0.25f, 0.75f,
         { 0.62f, 0.04f, 0.03f, 1.0f }, { 0.42f, 0.02f, 0.02f, 1.0f },
         0.0f, 0.0f, true, true, false, false, false,
+        { true, false, false, false, true, 1.06f, 1.5f, 0.35f, 5.0f, 0.30f, 1.0f },
+        { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
     },
     {
         EditorParticlePreset::ElectricShortCircuit, QR_GPU_PARTICLE_RENDER_SPARK,
@@ -618,8 +677,105 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.30f, 0.45f, 0.72f, 0.18f,
         { 0.72f, 0.94f, 1.0f, 1.0f }, { 0.22f, 0.52f, 1.0f, 0.0f },
         44.0f, 0.0f, true, false, true, true, true,
+        { true, false, false, false, false, 0.10f, 1.8f, 6.0f, 0.5f, 0.25f, 0.0f },
+        { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
+    },
+    {
+        EditorParticlePreset::WaterSplash, QR_GPU_PARTICLE_RENDER_LIQUID,
+        52.0f, 0.0f, 26u, 65.0f, 195.0f, 3.2f, 5.4f, 0.78f, 0.022f, 0.45f, 0.95f,
+        1.15f, 0.45f, 0.08f, 0.65f,
+        { 0.45f, 0.57f, 0.68f, 0.24f }, { 0.45f, 0.57f, 0.68f, 0.20f },
+        0.0f, 0.0f, true, true, false, false, false,
+        { true, false, false, false, true, 0.92f, 1.2f, 0.0f, 0.0f, 0.35f, 0.25f },
+        { { 0.0f, 0.0f, 0.0f }, 4.5f, false, false, true, false, false },
+    },
+    {
+        EditorParticlePreset::AcidSplash, QR_GPU_PARTICLE_RENDER_LIQUID,
+        48.0f, 0.0f, 24u, 55.0f, 165.0f, 3.6f, 6.2f, 0.85f, 0.018f, 0.55f, 1.15f,
+        1.25f, 0.55f, 0.05f, 0.80f,
+        { 0.229f, 0.314f, 0.0068f, 0.56f }, { 0.195f, 0.267f, 0.0058f, 0.52f },
+        0.0f, 0.0f, true, true, false, false, false,
+        { true, false, false, false, true, 0.85f, 1.5f, 0.0f, 0.0f, 0.28f, 0.15f },
+        { { 0.0f, 0.0f, 0.0f }, 4.2f, false, false, true, false, false },
+    },
+    {
+        EditorParticlePreset::LavaSplash, QR_GPU_PARTICLE_RENDER_LIQUID,
+        46.0f, 0.0f, 20u, 50.0f, 155.0f, 3.8f, 6.8f, 0.85f, 0.014f, 0.60f, 1.25f,
+        1.35f, 0.35f, 0.05f, 0.85f,
+        { 1.0f, 0.38f, 0.04f, 1.0f }, { 0.42f, 0.08f, 0.01f, 1.0f },
+        30.0f, 0.0f, true, true, false, false, false,
+        { true, false, false, false, true, 0.65f, 1.6f, 0.0f, 1.5f, 0.25f, 0.10f },
+        { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
+    },
+    {
+        EditorParticlePreset::WeatherRain, QR_GPU_PARTICLE_RENDER_LIQUID,
+        4.0f, 220.0f, 48u, 460.0f, 540.0f, 1.8f, 1.8f, 1.00f, 0.032f, 1.5f, 1.8f,
+        0.65f, 0.10f, 0.0f, 0.50f,
+        { 0.45f, 0.57f, 0.68f, 0.26f }, { 0.45f, 0.57f, 0.68f, 0.24f },
+        0.0f, 0.0f, true, false, true, false, false,
+        { true, false, false, false, false, 0.85f, 1.0f, 0.0f, 0.0f, 0.35f, 0.0f },
+        { { 128.0f, 128.0f, 8.0f }, 0.0f, true, false, false, true, false },
+    },
+    {
+        EditorParticlePreset::WaterDrip, QR_GPU_PARTICLE_RENDER_LIQUID,
+        1.5f, 2.5f, 1u, 20.0f, 35.0f, 2.4f, 2.4f, 1.00f, 0.018f, 2.5f, 3.0f,
+        1.00f, 0.05f, 0.0f, 0.50f,
+        { 0.45f, 0.57f, 0.68f, 0.28f }, { 0.45f, 0.57f, 0.68f, 0.26f },
+        0.0f, 0.0f, true, false, false, false, false,
+        { true, false, false, false, false, 0.85f, 1.0f, 0.0f, 0.0f, 0.35f, 0.0f },
+        { { 0.0f, 0.0f, 0.0f }, 1.0f, true, false, false, true, false },
+    },
+    {
+        EditorParticlePreset::VolumetricSmoke, QR_GPU_PARTICLE_RENDER_BILLBOARD,
+        55.0f, 18.0f, 16u, 8.0f, 24.0f, 18.0f, 32.0f, 1.85f, 0.0f, 3.5f, 6.0f,
+        -0.06f, 0.85f, 0.10f, 0.50f,
+        { 0.52f, 0.53f, 0.55f, 0.28f }, { 0.42f, 0.43f, 0.45f, 0.0f },
+        0.0f, 0.4f, true, false, true, false, false,
+        { true, false, false, false, false, 0.15f, 2.5f, 2.0f, 0.0f, 0.25f, 0.60f },
+        { { 48.0f, 48.0f, 24.0f }, 4.0f, false, false, false, false, true },
     },
 };
+
+void AppendEmitterMediumYaml(std::string &out, const EditorParticleEmitterDef &e)
+{
+    out += std::string("      affected_by_media: ") + (e.affectedByMedia ? "1" : "0") + "\n";
+    out += std::string("      extinguish_in_liquid: ") + (e.extinguishInLiquid ? "1" : "0") + "\n";
+    out += std::string("      pop_on_liquid_exit: ") + (e.popOnLiquidExit ? "1" : "0") + "\n";
+    out += std::string("      float_on_surface: ") + (e.floatOnSurface ? "1" : "0") + "\n";
+    out += std::string("      no_floor_rest_in_liquid: ") + (e.noFloorRestInLiquid ? "1" : "0") + "\n";
+    out += "      buoyancy: " + FormatFloatCompact(e.buoyancy) + "\n";
+    out += "      medium_drag_scale: " + FormatFloatCompact(e.mediumDragScale) + "\n";
+    out += "      quench_rate: " + FormatFloatCompact(e.quenchRate) + "\n";
+    out += "      hazard_decay_rate: " + FormatFloatCompact(e.hazardDecayRate) + "\n";
+    out += "      entry_speed_retention: " + FormatFloatCompact(e.entrySpeedRetention) + "\n";
+    out += "      medium_turbulence_scale: " + FormatFloatCompact(e.mediumTurbulenceScale) + "\n";
+}
+
+void AppendEmitterFlagsYaml(std::string &out, const EditorParticleEmitterDef &e)
+{
+    out += std::string("      collide_world: ") + (e.collideWorld ? "1" : "0") + "\n";
+    out += std::string("      rest_on_floor: ") + (e.restOnFloor ? "1" : "0") + "\n";
+    out += std::string("      affected_by_vector_fields: ") + (e.affectedByVectorFields ? "1" : "0") + "\n";
+    out += std::string("      self_lit: ") + (e.selfLit ? "1" : "0") + "\n";
+    out += std::string("      additive_blend: ") + (e.additiveBlend ? "1" : "0") + "\n";
+    static constexpr struct
+    {
+        bool EditorParticleEmitterDef::*member;
+        const char *line;
+    } kOptFlags[] = {
+        { &EditorParticleEmitterDef::killOnCollision, "      kill_on_collision: 1\n" },
+        { &EditorParticleEmitterDef::killOnLiquidEntry, "      kill_on_liquid_entry: 1\n" },
+        { &EditorParticleEmitterDef::shatterOnCollision, "      shatter_on_collision: 1\n" },
+        { &EditorParticleEmitterDef::softDepthFade, "      soft_depth_fade: 1\n" },
+    };
+    for (const auto &entry : kOptFlags)
+    {
+        if (e.*(entry.member))
+        {
+            out += entry.line;
+        }
+    }
+}
 
 void AppendEmitterYaml(std::string &out, const EditorParticleEmitterDef &e)
 {
@@ -632,6 +788,11 @@ void AppendEmitterYaml(std::string &out, const EditorParticleEmitterDef &e)
     out += "      spawn_rate: " + FormatFloatCompact(e.spawnRate) + "\n";
     out += "      burst_count: " + std::to_string(e.burstCount) + "\n";
     out += "      origin_jitter: " + FormatFloatCompact(e.originJitterUnits) + "\n";
+    if (e.spawnBoxHalfExtents[0] > 0.0f || e.spawnBoxHalfExtents[1] > 0.0f ||
+        e.spawnBoxHalfExtents[2] > 0.0f)
+    {
+        out += "      spawn_box_half_extents: " + FormatVec(e.spawnBoxHalfExtents, 3) + "\n";
+    }
     out += "      speed_min: " + FormatFloatCompact(e.speedMinUnits) + "\n";
     out += "      speed_max: " + FormatFloatCompact(e.speedMaxUnits) + "\n";
     out += "      size_min: " + FormatFloatCompact(e.sizeStartMinUnits) + "\n";
@@ -649,11 +810,8 @@ void AppendEmitterYaml(std::string &out, const EditorParticleEmitterDef &e)
     out += "      emission: " + FormatFloatCompact(e.emission) + "\n";
     out += "      spin_speed: " + FormatFloatCompact(e.spinSpeed) + "\n";
     out += std::string("      render_mode: ") + EditorParticleRenderModeLabel(e.renderMode) + "\n";
-    out += std::string("      collide_world: ") + (e.collideWorld ? "1" : "0") + "\n";
-    out += std::string("      rest_on_floor: ") + (e.restOnFloor ? "1" : "0") + "\n";
-    out += std::string("      affected_by_vector_fields: ") + (e.affectedByVectorFields ? "1" : "0") + "\n";
-    out += std::string("      self_lit: ") + (e.selfLit ? "1" : "0") + "\n";
-    out += std::string("      additive_blend: ") + (e.additiveBlend ? "1" : "0") + "\n";
+    AppendEmitterFlagsYaml(out, e);
+    AppendEmitterMediumYaml(out, e);
     if (!e.textureName.empty())
     {
         out += "      texture: \"" + e.textureName + "\"\n";
@@ -888,6 +1046,241 @@ void AppendShortCircuitPresetBursts(const EditorParticleEmitterDef &base, float 
     outBursts.push_back(BuildEditorBurstQuakeUnits(arcFlash));
 }
 
+struct SplashScaleFactors
+{
+    float countMul = 1.0f;
+    float speedMul = 1.0f;
+    float sizeMul = 1.0f;
+    float ringMul = 1.0f;
+};
+
+SplashScaleFactors ComputeSplashScaleFactors(float sizeScale, float impactEnergy)
+{
+    const float s = std::clamp(std::isfinite(sizeScale) ? sizeScale : 1.0f, 0.15f, 6.0f);
+    const float e = std::clamp(std::isfinite(impactEnergy) ? impactEnergy : 1.0f, 0.25f, 4.0f);
+    SplashScaleFactors f;
+    f.countMul = std::pow(s, 0.90f) * (0.65f + 0.35f * e);
+    f.speedMul = std::pow(s, 0.48f) * e;
+    f.sizeMul = std::pow(s, 0.35f);
+    f.ringMul = std::pow(s, 0.75f);
+    return f;
+}
+
+uint32_t ScaleSplashCount(uint32_t baseCount, float mul, uint32_t minCount)
+{
+    return std::max(minCount, uint32_t(std::round(float(baseCount) * mul)));
+}
+
+void ComputeLinearSplashTint(const float *optSetting, const float fallback[3], float outLin[3])
+{
+    const float *src = optSetting != nullptr ? optSetting : fallback;
+    for (int i = 0; i < 3; i++)
+    {
+        const float v = std::clamp(std::isfinite(src[i]) ? src[i] : fallback[i], 0.01f, 1.0f);
+        outLin[i] = v * v;
+    }
+}
+
+EditorParticleEmitterDef MakeSplashBaseDef(const EditorLiquidSplashParams &params,
+                                           const float dir[3], EditorParticlePreset preset)
+{
+    EditorParticleEmitterDef def;
+    ApplyEditorParticlePreset(preset, def);
+    for (int i = 0; i < 3; i++)
+    {
+        def.origin[i] = params.origin[i] + dir[i] * 1.5f;
+        def.direction[i] = dir[i];
+    }
+    def.cluster = params.cluster;
+    return def;
+}
+
+void AppendSubmergedBubbles(const EditorLiquidSplashParams &params, const float dir[3],
+                            const SplashScaleFactors &sc, const float tint[3],
+                            float alpha, float buoyancy,
+                            std::vector<QrParticleBurstInfo> &outBursts)
+{
+    EditorParticleEmitterDef bubbles;
+    bubbles.renderMode = QR_GPU_PARTICLE_RENDER_BILLBOARD;
+    for (int i = 0; i < 3; i++)
+    {
+        bubbles.origin[i] = params.origin[i] - dir[i] * (4.0f * sc.ringMul);
+        bubbles.direction[i] = dir[i];
+    }
+    bubbles.cluster = params.cluster;
+    bubbles.coneHalfAngleDeg = 42.0f;
+    bubbles.burstCount = ScaleSplashCount(10u, sc.countMul, 3u);
+    bubbles.originJitterUnits = 5.0f * sc.ringMul;
+    bubbles.speedMinUnits = 14.0f * sc.speedMul;
+    bubbles.speedMaxUnits = 42.0f * sc.speedMul;
+    bubbles.sizeStartMinUnits = 1.6f * sc.sizeMul;
+    bubbles.sizeStartMaxUnits = 3.2f * sc.sizeMul;
+    bubbles.sizeEndScale = 1.15f;
+    bubbles.velocityStretch = 0.0f;
+    bubbles.lifetimeMin = 0.45f;
+    bubbles.lifetimeMax = 1.15f;
+    bubbles.gravityScale = 0.25f;
+    bubbles.drag = 1.6f;
+    bubbles.restitution = 0.0f;
+    bubbles.friction = 0.2f;
+    bubbles.collideWorld = true;
+    bubbles.restOnFloor = false;
+    bubbles.affectedByVectorFields = false;
+    bubbles.selfLit = false;
+    bubbles.additiveBlend = false;
+    bubbles.affectedByMedia = true;
+    bubbles.popOnLiquidExit = true;
+    bubbles.buoyancy = buoyancy;
+    bubbles.mediumTurbulenceScale = 0.85f;
+    bubbles.emission = 0.0f;
+    std::copy_n(tint, 3, bubbles.colorStart);
+    bubbles.colorStart[3] = alpha;
+    std::copy_n(tint, 3, bubbles.colorEnd);
+    bubbles.colorEnd[3] = alpha * 0.45f;
+    outBursts.push_back(BuildEditorBurstQuakeUnits(bubbles));
+}
+
+EditorParticleEmitterDef BuildSplashMistDef(const EditorParticleEmitterDef &drops,
+                                          const SplashScaleFactors &sc, bool isSlime,
+                                          const float lin[3])
+{
+    EditorParticleEmitterDef mist = drops;
+    mist.renderMode = QR_GPU_PARTICLE_RENDER_BILLBOARD;
+    mist.coneHalfAngleDeg = 68.0f;
+    mist.burstCount = ScaleSplashCount(isSlime ? 10u : 12u, sc.countMul, 3u);
+    mist.originJitterUnits = 5.5f * sc.ringMul;
+    mist.speedMinUnits = (isSlime ? 20.0f : 28.0f) * sc.speedMul;
+    mist.speedMaxUnits = (isSlime ? 65.0f : 88.0f) * sc.speedMul;
+    mist.sizeStartMinUnits = 6.5f * sc.sizeMul;
+    mist.sizeStartMaxUnits = 13.0f * sc.sizeMul;
+    mist.sizeEndScale = 2.05f;
+    mist.velocityStretch = 0.0f;
+    mist.lifetimeMin = 0.35f;
+    mist.lifetimeMax = 0.80f;
+    mist.gravityScale = isSlime ? -0.10f : 0.15f;
+    mist.drag = isSlime ? 2.4f : 2.8f;
+    mist.restOnFloor = false;
+    mist.killOnLiquidEntry = false;
+    mist.softDepthFade = true;
+    mist.emission = 0.0f;
+    if (isSlime)
+    {
+        mist.colorStart[0] = std::min(lin[0] * 1.15f, 1.0f);
+        mist.colorStart[1] = std::min(lin[1] * 1.15f, 1.0f);
+        mist.colorStart[2] = lin[2];
+        mist.colorStart[3] = 0.24f;
+        mist.colorEnd[0] = lin[0] * 0.90f;
+        mist.colorEnd[1] = lin[1] * 0.90f;
+        mist.colorEnd[2] = lin[2];
+    }
+    else
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            mist.colorStart[i] = lin[i] * 0.65f + 0.32f;
+            mist.colorEnd[i] = mist.colorStart[i];
+        }
+        mist.colorStart[3] = 0.30f;
+    }
+    mist.colorEnd[3] = 0.0f;
+    return mist;
+}
+
+void AppendWaterOrSlimeSplashBursts(const EditorLiquidSplashParams &params, const float dir[3],
+                                    const SplashScaleFactors &sc, bool isSlime,
+                                    std::vector<QrParticleBurstInfo> &outBursts)
+{
+    static constexpr float kDefaultWater[3] = { 171.0f / 255.0f, 193.0f / 255.0f, 210.0f / 255.0f };
+    static constexpr float kDefaultAcid[3] = { 122.0f / 255.0f, 143.0f / 255.0f, 21.0f / 255.0f };
+
+    float lin[3] = {};
+    ComputeLinearSplashTint(isSlime ? params.acidColor : params.waterColor,
+                            isSlime ? kDefaultAcid : kDefaultWater, lin);
+
+    EditorParticleEmitterDef drops = MakeSplashBaseDef(
+        params, dir, isSlime ? EditorParticlePreset::AcidSplash : EditorParticlePreset::WaterSplash);
+    drops.burstCount = ScaleSplashCount(isSlime ? 24u : 26u, sc.countMul, 6u);
+    drops.originJitterUnits = (isSlime ? 4.2f : 4.5f) * sc.ringMul;
+    drops.speedMinUnits *= sc.speedMul;
+    drops.speedMaxUnits *= sc.speedMul;
+    drops.sizeStartMinUnits *= sc.sizeMul;
+    drops.sizeStartMaxUnits *= sc.sizeMul;
+    std::copy_n(lin, 3, drops.colorStart);
+    drops.colorStart[3] = isSlime ? 0.56f : 0.24f;
+    for (int i = 0; i < 3; i++)
+    {
+        drops.colorEnd[i] = lin[i] * (isSlime ? 0.85f : 1.0f);
+    }
+    drops.colorEnd[3] = isSlime ? 0.52f : 0.20f;
+    drops.emission = 0.0f;
+    drops.selfLit = false;
+    drops.additiveBlend = false;
+    outBursts.push_back(BuildEditorBurstQuakeUnits(drops));
+    outBursts.push_back(BuildEditorBurstQuakeUnits(BuildSplashMistDef(drops, sc, isSlime, lin)));
+
+    const float bubbleTint[3] = {
+        isSlime ? std::min(lin[0] * 1.25f, 1.0f) : 0.85f,
+        isSlime ? std::min(lin[1] * 1.25f, 1.0f) : 0.94f,
+        isSlime ? std::min(lin[2] + 0.03f, 1.0f) : 1.0f,
+    };
+    AppendSubmergedBubbles(params, dir, sc, bubbleTint, isSlime ? 0.48f : 0.42f,
+                           isSlime ? 1.35f : 1.65f, outBursts);
+}
+
+void AppendLavaSplashBursts(const EditorLiquidSplashParams &params, const float dir[3],
+                            const SplashScaleFactors &sc, std::vector<QrParticleBurstInfo> &outBursts)
+{
+    const float clampedEmis = std::clamp(params.emissionScale, 0.0f, 20.0f);
+
+    EditorParticleEmitterDef clots = MakeSplashBaseDef(params, dir, EditorParticlePreset::LavaSplash);
+    clots.burstCount = ScaleSplashCount(20u, sc.countMul, 5u);
+    clots.originJitterUnits = 4.0f * sc.ringMul;
+    clots.speedMinUnits *= sc.speedMul;
+    clots.speedMaxUnits *= sc.speedMul;
+    clots.sizeStartMinUnits *= sc.sizeMul;
+    clots.sizeStartMaxUnits *= sc.sizeMul;
+    clots.emission *= clampedEmis;
+    outBursts.push_back(BuildEditorBurstQuakeUnits(clots));
+
+    EditorParticleEmitterDef cinders = MakeSplashBaseDef(params, dir, EditorParticlePreset::FireEmbers);
+    cinders.coneHalfAngleDeg = 60.0f;
+    cinders.burstCount = ScaleSplashCount(24u, sc.countMul, 4u);
+    cinders.originJitterUnits = 4.5f * sc.ringMul;
+    cinders.speedMinUnits = 95.0f * sc.speedMul;
+    cinders.speedMaxUnits = 250.0f * sc.speedMul;
+    cinders.sizeStartMinUnits = 1.4f * sc.sizeMul;
+    cinders.sizeStartMaxUnits = 2.8f * sc.sizeMul;
+    cinders.sizeEndScale = 0.20f;
+    cinders.velocityStretch = 0.025f;
+    cinders.lifetimeMin = 0.65f;
+    cinders.lifetimeMax = 1.65f;
+    cinders.gravityScale = 1.05f;
+    cinders.drag = 0.7f;
+    cinders.colorStart[0] = 1.0f;  cinders.colorStart[1] = 0.65f; cinders.colorStart[2] = 0.16f; cinders.colorStart[3] = 1.0f;
+    cinders.colorEnd[0] = 0.95f;   cinders.colorEnd[1] = 0.14f;   cinders.colorEnd[2] = 0.01f;   cinders.colorEnd[3] = 0.0f;
+    cinders.emission = 34.0f * clampedEmis;
+    outBursts.push_back(BuildEditorBurstQuakeUnits(cinders));
+
+    EditorParticleEmitterDef smoke = MakeSplashBaseDef(params, dir, EditorParticlePreset::VolumetricSmoke);
+    smoke.coneHalfAngleDeg = 64.0f;
+    smoke.burstCount = ScaleSplashCount(8u, sc.countMul, 3u);
+    std::fill_n(smoke.spawnBoxHalfExtents, 3, 0.0f);
+    smoke.originJitterUnits = 5.5f * sc.ringMul;
+    smoke.speedMinUnits = 16.0f * sc.speedMul;
+    smoke.speedMaxUnits = 52.0f * sc.speedMul;
+    smoke.sizeStartMinUnits = 8.0f * sc.sizeMul;
+    smoke.sizeStartMaxUnits = 15.0f * sc.sizeMul;
+    smoke.sizeEndScale = 2.2f;
+    smoke.lifetimeMin = 0.75f;
+    smoke.lifetimeMax = 1.65f;
+    smoke.gravityScale = -0.22f;
+    smoke.drag = 1.8f;
+    smoke.colorStart[0] = 0.14f; smoke.colorStart[1] = 0.12f; smoke.colorStart[2] = 0.11f; smoke.colorStart[3] = 0.42f;
+    smoke.colorEnd[0] = 0.09f;   smoke.colorEnd[1] = 0.08f;   smoke.colorEnd[2] = 0.08f;   smoke.colorEnd[3] = 0.0f;
+    smoke.emission = 0.0f;
+    outBursts.push_back(BuildEditorBurstQuakeUnits(smoke));
+}
+
 } // namespace
 
 const char *EditorParticlePresetLabel(EditorParticlePreset preset)
@@ -902,6 +1295,12 @@ const char *EditorParticlePresetLabel(EditorParticlePreset preset)
         "QuakeRetroShotgun",
         "QuakeRetroBlood",
         "ElectricShortCircuit",
+        "WaterSplash",
+        "AcidSplash",
+        "LavaSplash",
+        "WeatherRain",
+        "WaterDrip",
+        "VolumetricSmoke",
     };
     const uint32_t idx = uint32_t(preset);
     return idx < std::size(kLabels) ? kLabels[idx] : "Custom";
@@ -909,7 +1308,9 @@ const char *EditorParticlePresetLabel(EditorParticlePreset preset)
 
 const char *EditorParticleRenderModeLabel(QrGpuParticleRenderMode mode)
 {
-    static constexpr const char *kLabels[] = { "spark", "billboard", "retro_square", "debris_3d", "liquid" };
+    static constexpr const char *kLabels[] = {
+        "spark", "billboard", "retro_square", "debris_3d", "liquid", "nail_3d"
+    };
     const uint32_t idx = uint32_t(mode);
     return idx < std::size(kLabels) ? kLabels[idx] : "spark";
 }
@@ -1006,6 +1407,29 @@ void ApplyEditorParticlePreset(EditorParticlePreset preset, EditorParticleEmitte
         ioDef.affectedByVectorFields = t.affectedByFields;
         ioDef.selfLit = t.selfLit;
         ioDef.additiveBlend = t.additiveBlend;
+        ioDef.affectedByMedia = t.medium.affectedByMedia;
+        ioDef.extinguishInLiquid = t.medium.extinguishInLiquid;
+        ioDef.popOnLiquidExit = t.medium.popOnLiquidExit;
+        ioDef.floatOnSurface = t.medium.floatOnSurface;
+        ioDef.noFloorRestInLiquid = t.medium.noFloorRestInLiquid;
+        ioDef.buoyancy = t.medium.buoyancy;
+        ioDef.mediumDragScale = t.medium.dragScale;
+        ioDef.quenchRate = t.medium.quenchRate;
+        ioDef.hazardDecayRate = t.medium.hazardDecayRate;
+        ioDef.entrySpeedRetention = t.medium.entrySpeedRetention;
+        ioDef.mediumTurbulenceScale = t.medium.turbulenceScale;
+        std::copy_n(t.extra.spawnBox, 3, ioDef.spawnBoxHalfExtents);
+        ioDef.originJitterUnits = t.extra.originJitter;
+        if (t.extra.downDirection)
+        {
+            ioDef.direction[0] = 0.0f;
+            ioDef.direction[1] = 0.0f;
+            ioDef.direction[2] = -1.0f;
+        }
+        ioDef.killOnCollision = t.extra.killOnCollision;
+        ioDef.killOnLiquidEntry = t.extra.killOnLiquidEntry;
+        ioDef.shatterOnCollision = t.extra.shatterOnCollision;
+        ioDef.softDepthFade = t.extra.softDepthFade;
         if (preset == EditorParticlePreset::ElectricShortCircuit)
         {
             ioDef.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST;
@@ -1023,6 +1447,48 @@ void ApplyEditorParticlePreset(EditorParticlePreset preset, EditorParticleEmitte
     }
 }
 
+namespace
+{
+
+uint32_t PackEditorParticleFlags(const EditorParticleEmitterDef &def)
+{
+    static constexpr struct
+    {
+        bool EditorParticleEmitterDef::*member;
+        uint32_t bit;
+    } kFlagBits[] = {
+        { &EditorParticleEmitterDef::collideWorld, QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT },
+        { &EditorParticleEmitterDef::restOnFloor, QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT },
+        { &EditorParticleEmitterDef::affectedByVectorFields,
+          QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT },
+        { &EditorParticleEmitterDef::selfLit, QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT },
+        { &EditorParticleEmitterDef::additiveBlend, QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT },
+        { &EditorParticleEmitterDef::affectedByMedia, QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT },
+        { &EditorParticleEmitterDef::extinguishInLiquid,
+          QR_GPU_PARTICLE_FLAG_EXTINGUISH_IN_LIQUID_BIT },
+        { &EditorParticleEmitterDef::popOnLiquidExit, QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT },
+        { &EditorParticleEmitterDef::floatOnSurface, QR_GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE_BIT },
+        { &EditorParticleEmitterDef::noFloorRestInLiquid,
+          QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT },
+        { &EditorParticleEmitterDef::killOnCollision, QR_GPU_PARTICLE_FLAG_KILL_ON_COLLISION_BIT },
+        { &EditorParticleEmitterDef::killOnLiquidEntry, QR_GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY_BIT },
+        { &EditorParticleEmitterDef::shatterOnCollision,
+          QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT },
+        { &EditorParticleEmitterDef::softDepthFade, QR_GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE_BIT },
+    };
+    uint32_t flags = 0u;
+    for (const auto &entry : kFlagBits)
+    {
+        if (def.*(entry.member))
+        {
+            flags |= entry.bit;
+        }
+    }
+    return flags;
+}
+
+} // namespace
+
 QrParticleBurstInfo BuildEditorBurstQuakeUnits(const EditorParticleEmitterDef &def, QrMaterial material)
 {
     static constexpr float kUp[3] = { 0.0f, 0.0f, 1.0f };
@@ -1035,6 +1501,9 @@ QrParticleBurstInfo BuildEditorBurstQuakeUnits(const EditorParticleEmitterDef &d
     out.coneHalfAngleRadians = std::clamp(def.coneHalfAngleDeg, 0.0f, 180.0f) * kDegToRad;
     out.count = def.burstCount;
     out.originJitterRadius = std::max(0.0f, def.originJitterUnits);
+    out.spawnBoxHalfExtents.data[0] = std::max(0.0f, def.spawnBoxHalfExtents[0]);
+    out.spawnBoxHalfExtents.data[1] = std::max(0.0f, def.spawnBoxHalfExtents[1]);
+    out.spawnBoxHalfExtents.data[2] = std::max(0.0f, def.spawnBoxHalfExtents[2]);
     out.speedMin = std::max(0.0f, def.speedMinUnits);
     out.speedMax = std::max(out.speedMin, def.speedMaxUnits);
     out.sizeStartMin = std::max(0.25f, def.sizeStartMinUnits);
@@ -1054,12 +1523,34 @@ QrParticleBurstInfo BuildEditorBurstQuakeUnits(const EditorParticleEmitterDef &d
     out.material = material;
     out.cluster = def.cluster;
     out.renderMode = def.renderMode;
-    out.flags = (def.collideWorld ? QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT : 0u) |
-                (def.restOnFloor ? QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT : 0u) |
-                (def.affectedByVectorFields ? QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT : 0u) |
-                (def.selfLit ? QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT : 0u) |
-                (def.additiveBlend ? QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT : 0u);
+    out.flags = PackEditorParticleFlags(def);
+    out.mediumResponse.buoyancy = def.buoyancy;
+    out.mediumResponse.dragScale = def.mediumDragScale > 0.0f ? def.mediumDragScale : -1.0f;
+    out.mediumResponse.quenchRate = std::max(0.0f, def.quenchRate);
+    out.mediumResponse.hazardDecayRate = std::max(0.0f, def.hazardDecayRate);
+    out.mediumResponse.entrySpeedRetention = def.entrySpeedRetention;
+    out.mediumResponse.turbulenceScale = std::max(0.0f, def.mediumTurbulenceScale);
     return out;
+}
+
+void BuildEditorLiquidSplashBurstsQuakeUnits(const EditorLiquidSplashParams &params,
+                                             std::vector<QrParticleBurstInfo> &outBursts)
+{
+    outBursts.clear();
+    static constexpr float kUp[3] = { 0.0f, 0.0f, 1.0f };
+    float dir[3] = {};
+    NormalizeSafe3(params.normal, dir, kUp);
+    const SplashScaleFactors sc = ComputeSplashScaleFactors(params.sizeScale, params.impactEnergy);
+
+    if (params.liquid == EditorParticleMediumType::Lava)
+    {
+        AppendLavaSplashBursts(params, dir, sc, outBursts);
+    }
+    else
+    {
+        const bool isSlime = params.liquid == EditorParticleMediumType::Slime;
+        AppendWaterOrSlimeSplashBursts(params, dir, sc, isSlime, outBursts);
+    }
 }
 
 void BuildEditorPresetBurstsQuakeUnits(EditorParticlePreset preset, const float origin[3],
@@ -1068,6 +1559,26 @@ void BuildEditorPresetBurstsQuakeUnits(EditorParticlePreset preset, const float 
                                        float emissionScale)
 {
     outBursts.clear();
+    if (preset == EditorParticlePreset::WaterSplash ||
+        preset == EditorParticlePreset::AcidSplash ||
+        preset == EditorParticlePreset::LavaSplash)
+    {
+        EditorLiquidSplashParams sp;
+        sp.liquid = preset == EditorParticlePreset::LavaSplash
+                        ? EditorParticleMediumType::Lava
+                        : (preset == EditorParticlePreset::AcidSplash
+                               ? EditorParticleMediumType::Slime
+                               : EditorParticleMediumType::Water);
+        std::copy_n(origin, 3, sp.origin);
+        std::copy_n(normal, 3, sp.normal);
+        sp.cluster = cluster;
+        sp.sizeScale = scale;
+        sp.impactEnergy = 1.0f;
+        sp.emissionScale = emissionScale;
+        BuildEditorLiquidSplashBurstsQuakeUnits(sp, outBursts);
+        return;
+    }
+
     static constexpr float kUp[3] = { 0.0f, 0.0f, 1.0f };
     float dir[3] = {};
     NormalizeSafe3(normal, dir, kUp);
@@ -1078,7 +1589,11 @@ void BuildEditorPresetBurstsQuakeUnits(EditorParticlePreset preset, const float 
     for (int i = 0; i < 3; i++)
     {
         base.origin[i] = origin[i] + dir[i] * 1.5f;
-        base.direction[i] = dir[i];
+        if (preset != EditorParticlePreset::WeatherRain &&
+            preset != EditorParticlePreset::WaterDrip)
+        {
+            base.direction[i] = dir[i];
+        }
     }
     base.cluster = cluster;
 

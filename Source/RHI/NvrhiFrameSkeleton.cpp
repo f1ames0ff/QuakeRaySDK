@@ -742,13 +742,151 @@ static bool IsReadbackSourceFormat(nvrhi::Format format)
     return format == nvrhi::Format::BGRA8_UNORM ||
            format == nvrhi::Format::RGBA8_UNORM ||
            format == nvrhi::Format::SBGRA8_UNORM ||
-           format == nvrhi::Format::SRGBA8_UNORM;
+           format == nvrhi::Format::SRGBA8_UNORM ||
+           format == nvrhi::Format::R10G10B10A2_UNORM ||
+           format == nvrhi::Format::RGBA16_FLOAT;
+}
+
+static uint32_t ReadbackSourceBytesPerPixel(nvrhi::Format format)
+{
+    return format == nvrhi::Format::RGBA16_FLOAT ? 8u : 4u;
+}
+
+static float DecodeHalfFloat(uint16_t h)
+{
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    const float signScale = (h & 0x8000u) != 0 ? -1.0f : 1.0f;
+    if (exp == 0u)
+    {
+        return mant == 0u ? 0.0f : signScale * std::ldexp(float(mant), -24);
+    }
+    if (exp == 31u)
+    {
+        return 0.0f;
+    }
+    return signScale * std::ldexp(float(mant | 0x0400u), int(exp) - 25);
+}
+
+static float PqToLinearNits(float v)
+{
+    constexpr float kM1 = 2610.0f / 16384.0f;
+    constexpr float kM2 = 2523.0f / 32.0f;
+    constexpr float kC1 = 3424.0f / 4096.0f;
+    constexpr float kC2 = 2413.0f / 128.0f;
+    constexpr float kC3 = 2392.0f / 128.0f;
+    const float p = std::pow(std::clamp(v, 0.0f, 1.0f), 1.0f / kM2);
+    const float num = std::max(p - kC1, 0.0f);
+    const float den = std::max(kC2 - kC3 * p, 1e-6f);
+    return 10000.0f * std::pow(num / den, 1.0f / kM1);
+}
+
+static uint8_t LinearToSrgbByte(float c)
+{
+    const float x = std::clamp(c, 0.0f, 1.0f);
+    const float s = (x <= 0.0031308f) ? (x * 12.92f) : (1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f);
+    return static_cast<uint8_t>(std::clamp(s * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+static void StoreCompressedHdrPixelSrgb8(float r, float g, float b, float a, bool swapRb, uint8_t *dst)
+{
+    r = (std::isfinite(r) && r > 0.0f) ? r : 0.0f;
+    g = (std::isfinite(g) && g > 0.0f) ? g : 0.0f;
+    b = (std::isfinite(b) && b > 0.0f) ? b : 0.0f;
+    const float peak = std::max({r, g, b});
+    const float scale = peak > 0.8f ? (0.8f + (peak - 0.8f) / (1.0f + (peak - 0.8f))) / peak : 1.0f;
+    const uint8_t rByte = LinearToSrgbByte(r * scale);
+    const uint8_t gByte = LinearToSrgbByte(g * scale);
+    const uint8_t bByte = LinearToSrgbByte(b * scale);
+    dst[0] = swapRb ? bByte : rByte;
+    dst[1] = gByte;
+    dst[2] = swapRb ? rByte : bByte;
+    dst[3] = static_cast<uint8_t>(std::clamp((std::isfinite(a) ? a : 1.0f) * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+static void ConvertSwapchainRowToSdr8(nvrhi::Format format, uint32_t width, float paperWhiteNits,
+                                        bool targetBgra, const uint8_t *src, uint8_t *dst)
+{
+    const float safeWhite = std::max(paperWhiteNits, 80.0f);
+    if (format == nvrhi::Format::R10G10B10A2_UNORM)
+    {
+        for (uint32_t x = 0; x < width; x++)
+        {
+            uint32_t px = 0;
+            memcpy(&px, src + size_t(x) * 4u, sizeof(px));
+            const float nitsR = PqToLinearNits(float(px & 0x3FFu) / 1023.0f);
+            const float nitsG = PqToLinearNits(float((px >> 10) & 0x3FFu) / 1023.0f);
+            const float nitsB = PqToLinearNits(float((px >> 20) & 0x3FFu) / 1023.0f);
+            const float r = (1.6605f * nitsR - 0.5876f * nitsG - 0.0728f * nitsB) / safeWhite;
+            const float g = (-0.1246f * nitsR + 1.1329f * nitsG - 0.0083f * nitsB) / safeWhite;
+            const float b = (-0.0182f * nitsR - 0.1006f * nitsG + 1.1187f * nitsB) / safeWhite;
+            const float a = float((px >> 30) & 0x3u) / 3.0f;
+            StoreCompressedHdrPixelSrgb8(r, g, b, a, targetBgra, dst + size_t(x) * 4u);
+        }
+        return;
+    }
+
+    if (format == nvrhi::Format::RGBA16_FLOAT)
+    {
+        const float scrgbScale = 80.0f / safeWhite;
+        for (uint32_t x = 0; x < width; x++)
+        {
+            uint16_t h[4] = {};
+            memcpy(h, src + size_t(x) * 8u, sizeof(h));
+            StoreCompressedHdrPixelSrgb8(
+                DecodeHalfFloat(h[0]) * scrgbScale,
+                DecodeHalfFloat(h[1]) * scrgbScale,
+                DecodeHalfFloat(h[2]) * scrgbScale,
+                DecodeHalfFloat(h[3]),
+                targetBgra, dst + size_t(x) * 4u);
+        }
+        return;
+    }
+
+    const bool sourceBgra = format == nvrhi::Format::BGRA8_UNORM ||
+                            format == nvrhi::Format::SBGRA8_UNORM;
+    if (sourceBgra == targetBgra)
+    {
+        memcpy(dst, src, size_t(width) * 4u);
+        return;
+    }
+
+    for (uint32_t x = 0; x < width; x++)
+    {
+        const uint8_t *s = src + size_t(x) * 4u;
+        uint8_t *d = dst + size_t(x) * 4u;
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
 }
 
 static bool IsReadbackFormatSupported(QrFrameReadbackFormat format)
 {
     return format == QR_FRAME_READBACK_FORMAT_RGBA8_UNORM ||
            format == QR_FRAME_READBACK_FORMAT_BGRA8_UNORM;
+}
+
+static float FillPresentHdrParams(nvrhi::Format pipelineColorFormat, bool traced,
+                                  bool needsDirectTexture, bool compose,
+                                  float hdrPaperWhiteNits, RhiPresentParams &presentParams)
+{
+    const bool isPq = pipelineColorFormat == nvrhi::Format::R10G10B10A2_UNORM;
+    const bool isScrgb = pipelineColorFormat == nvrhi::Format::RGBA16_FLOAT;
+    const float paperWhite = std::max(hdrPaperWhiteNits, 80.0f);
+    presentParams.exposure[0] = (isPq || isScrgb) ? paperWhite : PRESENT_PARAMS.exposure[0];
+    presentParams.exposure[1] = traced ? 1.0f : 0.0f;
+    presentParams.exposure[2] = needsDirectTexture ? 1.0f : 0.0f;
+    if (compose)
+    {
+        presentParams.exposure[3] = isScrgb ? 3.0f : (isPq ? 2.0f : 1.0f);
+    }
+    else
+    {
+        presentParams.exposure[3] = isScrgb ? -3.0f : (isPq ? -2.0f : 0.0f);
+    }
+    return paperWhite;
 }
 
 QrResult NvrhiFrameSkeleton::GetFrameReadbackRequirements(QrFrameReadbackFormat format,
@@ -898,11 +1036,10 @@ void NvrhiFrameSkeleton::CompleteFrameReadback(uint32_t frameIndex)
     }
 
     const nvrhi::TextureDesc &desc = slot.staging->getDesc();
-    const bool sourceBgra = desc.format == nvrhi::Format::BGRA8_UNORM ||
-                            desc.format == nvrhi::Format::SBGRA8_UNORM;
     const bool targetBgra = slot.info.format == QR_FRAME_READBACK_FORMAT_BGRA8_UNORM;
+    const uint32_t bpp = ReadbackSourceBytesPerPixel(desc.format);
 
-    if (sourceRowPitch < size_t(desc.width) * 4u ||
+    if (sourceRowPitch < size_t(desc.width) * bpp ||
         slot.info.bufferSize < uint64_t(slot.info.rowPitch) * desc.height)
     {
         device->unmapStagingTexture(slot.staging);
@@ -914,22 +1051,7 @@ void NvrhiFrameSkeleton::CompleteFrameReadback(uint32_t frameIndex)
     {
         const uint8_t *src = static_cast<const uint8_t *>(data) + size_t(y) * sourceRowPitch;
         uint8_t *dst = static_cast<uint8_t *>(slot.info.pDst) + size_t(y) * slot.info.rowPitch;
-
-        if (sourceBgra == targetBgra)
-        {
-            memcpy(dst, src, size_t(desc.width) * 4u);
-            continue;
-        }
-
-        for (uint32_t x = 0; x < desc.width; x++)
-        {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-            dst[3] = src[3];
-            src += 4;
-            dst += 4;
-        }
+        ConvertSwapchainRowToSdr8(desc.format, desc.width, lastHdrPaperWhiteNits, targetBgra, src, dst);
     }
 
     device->unmapStagingTexture(slot.staging);
@@ -1007,21 +1129,15 @@ static void PngAppendChunk(std::vector<uint8_t> &out, const char *type, const st
 }
 
 static bool WriteScreenshotPng(const std::string &path, const nvrhi::TextureDesc &desc,
-                               const void *data, size_t rowPitch)
+                               const void *data, size_t rowPitch, float paperWhiteNits)
 {
-    if (data == nullptr || desc.width == 0 || desc.height == 0)
+    if (data == nullptr || desc.width == 0 || desc.height == 0 || !IsReadbackSourceFormat(desc.format))
     {
         return false;
     }
 
-    const bool swapRedBlue =
-        desc.format == nvrhi::Format::SBGRA8_UNORM ||
-        desc.format == nvrhi::Format::BGRA8_UNORM;
-    const bool isRgba =
-        desc.format == nvrhi::Format::SRGBA8_UNORM ||
-        desc.format == nvrhi::Format::RGBA8_UNORM;
-
-    if (!swapRedBlue && !isRgba)
+    const uint32_t bpp = ReadbackSourceBytesPerPixel(desc.format);
+    if (rowPitch < size_t(desc.width) * bpp)
     {
         return false;
     }
@@ -1032,17 +1148,7 @@ static bool WriteScreenshotPng(const std::string &path, const nvrhi::TextureDesc
     {
         const uint8_t *src = static_cast<const uint8_t *>(data) + size_t(y) * rowPitch;
         uint8_t *dst = rgba.data() + size_t(y) * desc.width * 4;
-
-        for (uint32_t x = 0; x < desc.width; x++)
-        {
-            dst[0] = swapRedBlue ? src[2] : src[0];
-            dst[1] = src[1];
-            dst[2] = swapRedBlue ? src[0] : src[2];
-            dst[3] = src[3];
-
-            src += 4;
-            dst += 4;
-        }
+        ConvertSwapchainRowToSdr8(desc.format, desc.width, paperWhiteNits, false, src, dst);
     }
 
     std::vector<uint8_t> raw;
@@ -1985,6 +2091,8 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
     sim.spawnCount = sky.gpuParticles.spawnCount;
     sim.pVolumes = sky.gpuParticles.pVolumes;
     sim.volumeCount = sky.gpuParticles.volumeCount;
+    sim.pMediumVolumes = sky.gpuParticles.pMediumVolumes;
+    sim.mediumVolumeCount = sky.gpuParticles.mediumVolumeCount;
     sim.dt = sky.gpuParticles.dt;
     sim.time = sky.gpuParticles.time;
     sim.worldUp[0] = sky.gpuParticles.worldUp[0];
@@ -2874,12 +2982,9 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         // diagnostic present - the compose pass feeds display-referred FINAL, which already carries
         // the light and the tone curve, so the term and the curve stay off (exposure.w).
         RhiPresentParams presentParams = PRESENT_PARAMS;
-        presentParams.exposure[1] = traced ? 1.0f : 0.0f;
-        presentParams.exposure[2] = needsDirectTexture ? 1.0f : 0.0f;
-        // exposure.w tells the present that the source is display-referred: the composed FINAL has
-        // already been through the tone curve, so the present must skip its own x / (1 + x) curve
-        // (RhiPresent.frag.hlsl documents the flag).
-        presentParams.exposure[3] = compose ? 1.0f : 0.0f;
+        lastHdrPaperWhiteNits = FillPresentHdrParams(
+            pipelineColorFormat, traced, needsDirectTexture, compose,
+            sky.hdrPaperWhiteNits, presentParams);
         rhi::writeBuffer(commandList, presentParamsBuffer, &presentParams, sizeof(presentParams));
 
         if (commandList->getTextureSubresourceState(albedo, 0, 0) == nvrhi::ResourceStates::Unknown)
@@ -3029,7 +3134,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
             if (data != nullptr)
             {
                 const bool written = WriteScreenshotPng(screenshotPath, screenshotStaging->getDesc(),
-                                                        data, rowPitch);
+                                                        data, rowPitch, lastHdrPaperWhiteNits);
                 device->unmapStagingTexture(screenshotStaging);
 
                 const std::string message = written
@@ -3342,6 +3447,11 @@ void NvrhiFrameSkeleton::RecordComposePass(nvrhi::ICommandList *commandList,
     composeInputs.pWorldUp = uniform != nullptr ? uniform->worldUpVector : nullptr;
     composeInputs.cameraNear = sky.cameraNear;
     composeInputs.cameraFar = sky.cameraFar;
+    composeInputs.hdrDisplayPeakRatio =
+        (sky.hdrDisplayMode == QR_HDR_DISPLAY_MODE_HDR10_PQ ||
+         sky.hdrDisplayMode == QR_HDR_DISPLAY_MODE_SCRGB)
+            ? std::max(sky.hdrPeakBrightnessNits / std::max(sky.hdrPaperWhiteNits, 80.0f), 1.0f)
+            : 1.0f;
     composeInputs.pfnRasterOverlay = overlayCallback;
 
     PrepareComposeIdTech8Gi(commandList, frameIndex, uniform);
@@ -3606,6 +3716,10 @@ nvrhi::Format NvrhiFrameSkeleton::ConvertSurfaceFormat(VkFormat format)
             return nvrhi::Format::SRGBA8_UNORM;
         case VK_FORMAT_B8G8R8A8_SRGB:
             return nvrhi::Format::SBGRA8_UNORM;
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            return nvrhi::Format::R10G10B10A2_UNORM;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+            return nvrhi::Format::RGBA16_FLOAT;
         default:
             return nvrhi::Format::UNKNOWN;
     }

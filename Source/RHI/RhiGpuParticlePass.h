@@ -49,12 +49,15 @@ public:
     static constexpr uint32_t DEFAULT_MAX_PARTICLES = 65536u;
     static constexpr uint32_t MAX_PARTICLES_LIMIT = 262144u;
     static constexpr uint32_t MAX_SPAWN_CMDS_PER_FRAME = 256u;
+    static constexpr uint32_t MAX_SHATTER_EVENTS = 2048u;
+    static constexpr uint32_t MAX_SHATTER_POOL = 8192u;
     static constexpr uint32_t MAX_VECTOR_FIELD_SLOTS = QR_MAX_VECTOR_FIELD_VOLUMES;
+    static constexpr uint32_t MAX_MEDIUM_VOLUMES = QR_MAX_MEDIUM_VOLUMES;
     static constexpr uint32_t VECTOR_FIELD_BRICK_RES = 32u;
     static constexpr uint32_t VECTOR_FIELD_INTERIOR_RES = 30u;
     static constexpr uint32_t VECTOR_FIELD_ATLAS_DEPTH = MAX_VECTOR_FIELD_SLOTS * VECTOR_FIELD_BRICK_RES;
-    static constexpr uint32_t DRAW_BUCKET_COUNT = 6u;
-    static constexpr uint32_t STANDARD_BUCKET_COUNT = 5u;
+    static constexpr uint32_t DRAW_BUCKET_COUNT = 7u;
+    static constexpr uint32_t STANDARD_BUCKET_COUNT = 6u;
 
     struct alignas(16) ShGpuParticle
     {
@@ -66,6 +69,7 @@ public:
         float physics[4];
         uint32_t meta[4];
         float spinData[4];
+        float mediumResponse[4];
     };
 
     struct alignas(16) ShParticleBurstCmd
@@ -79,6 +83,17 @@ public:
         float colorStart[4];
         float colorEnd[4];
         float emissionSpinClusterSeed[4];
+        float mediumResponse[4];
+        float spawnBoxAndPad[4];
+    };
+
+    struct alignas(16) ShParticleShatterEvent
+    {
+        float posAndSize[4];
+        float normalAndPhi[4];
+        float colorStart[4];
+        float colorEnd[4];
+        uint32_t meta[4];
     };
 
     struct alignas(16) ShVectorFieldVolume
@@ -94,12 +109,29 @@ public:
         float axisAndPad[4];
     };
 
+    struct alignas(16) ShMediumVolume
+    {
+        float worldToLocalRow0[4];
+        float worldToLocalRow1[4];
+        float worldToLocalRow2[4];
+        float flowAndTurb[4];
+        float physParams[4];
+        float decayAndMeta[4];
+    };
+
     struct alignas(16) SimParams
     {
         float worldUpAndDt[4];
         uint32_t counts[4];
         float timeAndGravity[4];
+        uint32_t shatterInfo[4];
         ShVectorFieldVolume volumes[MAX_VECTOR_FIELD_SLOTS];
+    };
+
+    struct alignas(16) ShatterParams
+    {
+        float worldUpAndPad[4];
+        uint32_t shatterRange[4];
     };
 
     struct DrawPush
@@ -145,6 +177,8 @@ public:
         uint32_t spawnCount = 0u;
         const VolumeSubmission *pVolumes = nullptr;
         uint32_t volumeCount = 0u;
+        const QrMediumVolume *pMediumVolumes = nullptr;
+        uint32_t mediumVolumeCount = 0u;
         float dt = 0.0f;
         float time = 0.0f;
         float worldUp[3] = { 0.0f, 0.0f, 1.0f };
@@ -219,6 +253,7 @@ public:
     void ReleaseTargets();
 
     uint32_t GetMaxParticles() const { return maxParticles; }
+    uint32_t GetPrimaryPoolCapacity() const { return primaryPoolCapacity; }
     uint32_t GetActiveSlotLimit() const { return activeSlotLimit; }
     nvrhi::IBuffer *GetParticlePoolBuffer() const { return particlePoolBuffer; }
 
@@ -230,8 +265,12 @@ private:
         nvrhi::BufferHandle simParamsBuffer;
         nvrhi::BufferHandle indirectArgsBuffer;
         nvrhi::BufferHandle renderIndicesBuffer;
+        nvrhi::BufferHandle mediumVolumesBuffer;
+        nvrhi::BufferHandle shatterParamsBuffer;
+        nvrhi::BufferHandle shatterEventsBuffer;
         nvrhi::BindingSetHandle spawnSet;
         nvrhi::BindingSetHandle simSet;
+        nvrhi::BindingSetHandle shatterSet;
         nvrhi::BindingSetHandle simUniformSet;
         nvrhi::BindingSetHandle simTlasSet;
         nvrhi::BindingSetHandle simVertexDataSet;
@@ -247,14 +286,15 @@ private:
         nvrhi::IBuffer *drawUniformRef = nullptr;
         nvrhi::rt::IAccelStruct *drawTlasRef = nullptr;
         nvrhi::IBuffer *drawTonemappingRef = nullptr;
+        nvrhi::ITexture *depthWorldRef = nullptr;
         nvrhi::ITexture *pingLfShRef = nullptr;
         nvrhi::ITexture *pingLfCocgRef = nullptr;
         nvrhi::ITexture *pongHfRef = nullptr;
-        nvrhi::ITexture *depthWorldRef = nullptr;
         nvrhi::ITexture *drawGiDiffuseRef = nullptr;
         nvrhi::ITexture *drawSsdoRef = nullptr;
         nvrhi::TextureHandle fluidFieldTex;
         nvrhi::TextureHandle fluidGeomTex;
+        nvrhi::TextureHandle fluidAuxTex;
         nvrhi::FramebufferHandle fluidFramebuffer;
         nvrhi::BindingSetHandle fluidResolveSet;
         nvrhi::BindingSetHandle fluidVertexDataSet;
@@ -281,6 +321,8 @@ private:
     bool CreatePipelines(nvrhi::Format color0Format, nvrhi::Format color1Format);
     bool CreateFluidPipelines(nvrhi::Format color0Format, nvrhi::Format color1Format);
     void RetireFrameResources(FrameResources &slot);
+    bool AllocateSlotBuffers(FrameResources &slot, uint32_t frameIndex);
+    bool CreateSlotBindingSets(FrameResources &slot);
     bool EnsureFrameBuffers(FrameResources &slot, uint32_t frameIndex);
     bool EnsureSimBindingSets(FrameResources &slot, const SimInputs &inputs);
     bool EnsureDrawUniformAndTlasSets(FrameResources &slot, const RenderInputs &inputs);
@@ -300,6 +342,10 @@ private:
     void BuildSpawnCommands(const SpawnSubmission *pSpawns, uint32_t spawnCount,
                             std::vector<ShParticleBurstCmd> &outCmds, uint32_t &outTotalSpawn);
     void BuildSimParams(const SimInputs &inputs, uint32_t activeLimit, SimParams &outParams) const;
+    static void BuildMediumVolumes(const QrMediumVolume *pVolumes, uint32_t count,
+                                   std::vector<ShMediumVolume> &outGpu);
+    void DispatchSimulation(nvrhi::ICommandList *pCommandList, FrameResources &slot,
+                            const SimInputs &inputs);
     void UploadDirtyAtlas(nvrhi::ICommandList *pCommandList);
 
     nvrhi::IDevice *device = nullptr;
@@ -310,10 +356,13 @@ private:
     std::string shaderFolderPath;
     PrintFunction print;
     uint32_t maxParticles = DEFAULT_MAX_PARTICLES;
+    uint32_t primaryPoolCapacity = DEFAULT_MAX_PARTICLES;
+    uint32_t shatterPoolCapacity = 0u;
     bool created = false;
 
     nvrhi::ShaderHandle spawnShader;
     nvrhi::ShaderHandle simShader;
+    nvrhi::ShaderHandle shatterShader;
     nvrhi::ShaderHandle drawVertShader;
     nvrhi::ShaderHandle drawFragShader;
     nvrhi::ShaderHandle fluidFieldVertShader;
@@ -323,6 +372,7 @@ private:
 
     nvrhi::BindingLayoutHandle spawnLayout;
     nvrhi::BindingLayoutHandle simLayout;
+    nvrhi::BindingLayoutHandle shatterLayout;
     nvrhi::BindingLayoutHandle simUniformLayout;
     nvrhi::BindingLayoutHandle simTlasLayout;
     nvrhi::BindingLayoutHandle simVertexDataLayout;
@@ -337,6 +387,7 @@ private:
 
     nvrhi::ComputePipelineHandle spawnPipeline;
     nvrhi::ComputePipelineHandle simPipeline;
+    nvrhi::ComputePipelineHandle shatterPipeline;
     nvrhi::GraphicsPipelineHandle drawPipelines[STANDARD_BUCKET_COUNT];
     nvrhi::GraphicsPipelineHandle fluidFieldPipeline;
     nvrhi::GraphicsPipelineHandle fluidResolvePipeline;
@@ -344,6 +395,7 @@ private:
     nvrhi::Format pipelineColor1Format = nvrhi::Format::UNKNOWN;
 
     nvrhi::BufferHandle particlePoolBuffer;
+    nvrhi::BufferHandle shatterCountersBuffer;
     nvrhi::TextureHandle vectorFieldAtlas;
     nvrhi::SamplerHandle vectorFieldSampler;
     nvrhi::TextureHandle dummyZeroTexture;
@@ -361,14 +413,18 @@ private:
     uint32_t activeSlotLimit = 0u;
     float remainingMaxLifetime = 0.0f;
     float remainingLiquidLifetime = 0.0f;
+    float remainingShatterLifetime = 0.0f;
     uint32_t frameSeedCounter = 1u;
     bool pendingPoolReset = true;
 };
 
-static_assert(sizeof(RhiGpuParticlePass::ShGpuParticle) == 128, "ShGpuParticle must be 128 bytes");
-static_assert(sizeof(RhiGpuParticlePass::ShParticleBurstCmd) == 144, "ShParticleBurstCmd must be 144 bytes");
+static_assert(sizeof(RhiGpuParticlePass::ShGpuParticle) == 144, "ShGpuParticle must be 144 bytes");
+static_assert(sizeof(RhiGpuParticlePass::ShParticleBurstCmd) == 176, "ShParticleBurstCmd must be 176 bytes");
+static_assert(sizeof(RhiGpuParticlePass::ShParticleShatterEvent) == 80, "ShParticleShatterEvent must be 80 bytes");
 static_assert(sizeof(RhiGpuParticlePass::ShVectorFieldVolume) == 144, "ShVectorFieldVolume must be 144 bytes");
-static_assert(sizeof(RhiGpuParticlePass::SimParams) == 48 + 16 * 144, "SimParams layout mismatch");
+static_assert(sizeof(RhiGpuParticlePass::ShMediumVolume) == 96, "ShMediumVolume must be 96 bytes");
+static_assert(sizeof(RhiGpuParticlePass::SimParams) == 64 + 16 * 144, "SimParams layout mismatch");
+static_assert(sizeof(RhiGpuParticlePass::ShatterParams) == 32, "ShatterParams must be 32 bytes");
 static_assert(sizeof(RhiGpuParticlePass::DrawPush) == 80, "DrawPush must be 80 bytes");
 
 }

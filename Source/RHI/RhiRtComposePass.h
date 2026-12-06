@@ -334,6 +334,7 @@ public:
         const float *pWorldUp = nullptr;
         float cameraNear = 0.0f;
         float cameraFar = 0.0f;
+        float hdrDisplayPeakRatio = 1.0f;
         std::function<void(nvrhi::ICommandList *)> pfnRasterOverlay = {};
     };
 

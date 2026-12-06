@@ -59,12 +59,13 @@ void evalParticleHdrGains(const float emission, const float coreHotness, const f
 }
 
 RsGpuParticleFragOutput main(
-    [[vk::location(0)]] float4 inColor    : COLOR0,
-    [[vk::location(1)]] float2 inUv       : TEXCOORD0,
-    [[vk::location(2)]] float3 inLit      : TEXCOORD1,
-    [[vk::location(3)]] float3 inNormal   : TEXCOORD2,
-    [[vk::location(4)]] float4 inMeta     : TEXCOORD3,
-    [[vk::location(5)]] float3 inWorldPos : TEXCOORD4,
+    [[vk::location(0)]] float4 inColor     : COLOR0,
+    [[vk::location(1)]] float2 inUv        : TEXCOORD0,
+    [[vk::location(2)]] float3 inLit       : TEXCOORD1,
+    [[vk::location(3)]] float3 inNormal    : TEXCOORD2,
+    [[vk::location(4)]] float4 inMeta      : TEXCOORD3,
+    [[vk::location(5)]] float3 inWorldPos  : TEXCOORD4,
+    [[vk::location(6)]] float2 inSoftDepth : TEXCOORD5,
     float4 fragCoord : SV_Position)
 {
     const uint bucket       = drawPush.mode;
@@ -74,8 +75,10 @@ RsGpuParticleFragOutput main(
     const float emission    = max(inMeta.z, 0.0);
     const bool selfLit      = inLit.z < 0.0;
 
-    const float adaptedLum = tonemapping[0].adaptedLuminance;
-    const float sceneExposure = adaptedLum > 0.0
+    const float adaptedLum = (isfinite(tonemapping[0].adaptedLuminance) && tonemapping[0].adaptedLuminance > 0.0)
+        ? tonemapping[0].adaptedLuminance
+        : tonemapping[0].avgLuminance;
+    const float sceneExposure = (isfinite(adaptedLum) && adaptedLum > 0.0)
         ? adaptedLum * exp2(2.0 - tonemapping[0].tmExposureBias)
         : 1.0;
 
@@ -121,11 +124,24 @@ RsGpuParticleFragOutput main(
         const float shade = lerp(0.78, 1.12, grain);
         texSample = float4(shade, shade, shade, 1.0);
     }
-
-    const float alpha = saturate(inColor.a * texSample.a);
-    if (mode == GPU_PARTICLE_MODE_RETRO_SQUARE && alpha < 0.5)
+    else if (mode == GPU_PARTICLE_MODE_NAIL_3D)
     {
-        discard;
+        const float grain = smokeHash(float3(floor(inUv * 6.0), inMeta.w));
+        const float shade = lerp(0.88, 1.12, grain);
+        texSample = float4(shade, shade, shade, 1.0);
+    }
+
+    float alpha = saturate(inColor.a * texSample.a);
+    if (inSoftDepth.y > 0.0)
+    {
+        uint dwW = 0u, dwH = 0u;
+        framebufDepthWorld_Sampled.GetDimensions(dwW, dwH);
+        if (dwW > 1u && dwH > 1u)
+        {
+            const int2 cbPixDepth = getCheckerboardPix(int2(fragCoord.xy));
+            const float sceneDist = abs(framebufDepthWorld_Sampled.Load(int3(cbPixDepth, 0)).r);
+            alpha *= saturate((sceneDist - inSoftDepth.x) / inSoftDepth.y);
+        }
     }
     if (alpha <= 1e-4)
     {
@@ -135,14 +151,21 @@ RsGpuParticleFragOutput main(
     float3 lightFactor = (float3)1.0;
     if (!selfLit)
     {
-        const float3 shNormal = mode == GPU_PARTICLE_MODE_DEBRIS_3D ? safeNormalize(inNormal) : (float3)0.0;
+        const float3 shNormal =
+            (mode == GPU_PARTICLE_MODE_DEBRIS_3D || mode == GPU_PARTICLE_MODE_NAIL_3D)
+                ? safeNormalize(inNormal)
+                : (float3)0.0;
+        const float ambientScale =
+            (mode == GPU_PARTICLE_MODE_NAIL_3D && textureIndex != MATERIAL_NO_TEXTURE)
+                ? 0.85
+                : 0.25;
         float3 fallbackAmbient = (float3)0.0;
         if (globalUniform.lightVolumeParams.x > 0.5)
         {
             float lvSh[4][3];
             if (q2SampleLightVolumeShChebyshev(inWorldPos, lvSh))
             {
-                fallbackAmbient = (q2EvalLightVolumeShIrradiance(lvSh, shNormal) / M_PI) * 0.25;
+                fallbackAmbient = (q2EvalLightVolumeShIrradiance(lvSh, shNormal) / M_PI) * ambientScale;
             }
         }
         else if (globalUniform.finalGatherParams.x == 0u)
@@ -154,7 +177,7 @@ RsGpuParticleFragOutput main(
             Q2SH lf;
             lf.shY  = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
             lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
-            fallbackAmbient = q2SHToIrradiance(lf, shNormal) * 0.25;
+            fallbackAmbient = q2SHToIrradiance(lf, shNormal) * ambientScale;
         }
 
         const float3 baseLight = inLit + fallbackAmbient;
@@ -173,7 +196,7 @@ RsGpuParticleFragOutput main(
                 else
                 {
                     const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
-                    const float froxelGain = (mode == GPU_PARTICLE_MODE_DEBRIS_3D) ? 0.45 : 0.35;
+                    const float froxelGain = (mode == GPU_PARTICLE_MODE_DEBRIS_3D) ? 0.45 : (mode == GPU_PARTICLE_MODE_NAIL_3D ? 0.65 : 0.35);
                     const float3 froxelLit = (froxelIrr / M_PI) * froxelGain;
                     lightFactor = max(lerp(baseLight, froxelLit, froxelBlend), (float3)0.015);
                 }

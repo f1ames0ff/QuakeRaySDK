@@ -1430,16 +1430,64 @@ void ApplyEditorWaterTextureDefaults(const EditorMaterialParams &material,
     }
 }
 
+float ComputeHdrEmissiveGain(const EditorMaterialParams &material)
+{
+    if (!material.enabled || !material.emissiveEnabled)
+    {
+        return 0.0f;
+    }
+
+    if (material.hasColorEmissive && !material.emissiveBlocks.empty() &&
+        material.emissiveTexture.empty())
+    {
+        float peakBlockFactor = 0.0f;
+        for (const EditorEmissiveBlock &block : material.emissiveBlocks)
+        {
+            if (std::isfinite(block.factor))
+            {
+                peakBlockFactor = std::max(peakBlockFactor, block.factor);
+            }
+        }
+        return peakBlockFactor > 0.0f ? std::max(peakBlockFactor, 1.0f) : 0.0f;
+    }
+
+    if (!std::isfinite(material.emissiveFactor) || !(material.emissiveFactor > 0.0f))
+    {
+        return 0.0f;
+    }
+    return std::max(material.emissiveFactor, 1.0f);
+}
+
+float ComputeEditorMaterialEmissionScale(const EditorMaterialParams &material)
+{
+    const float hdrEmissiveGain = ComputeHdrEmissiveGain(material);
+    if (!(hdrEmissiveGain > 0.0f))
+    {
+        return 0.0f;
+    }
+
+    if (material.luma)
+    {
+        constexpr float kLightBrightnessScreenEmissionScale = 0.35f;
+        const float safeBrightness =
+            std::isfinite(material.lightBrightness) ? std::max(material.lightBrightness, 0.0f)
+                                                    : 0.0f;
+        const float scale = safeBrightness * kLightBrightnessScreenEmissionScale * hdrEmissiveGain;
+        return std::clamp(scale > 0.0f ? scale : 1e-6f, 1e-6f, 1000.0f);
+    }
+
+    return hdrEmissiveGain > 1.0f ? std::clamp(hdrEmissiveGain, 1.0f, 1000.0f) : 0.0f;
+}
+
 void ApplyEditorMaterial(const EditorMaterialParams &material,
                          QrGeometryPassThroughType derivedPassThrough,
                          QrGeometryUploadInfo &upload)
 {
     ApplyMaterialPassThroughAndRoughness(material, derivedPassThrough, upload);
 
-    // The game uploads no scalar emission for any geometry kind (r_world.c, r_alias.c and
-    // r_sprite.c all pass 0): a surface's glow is the emission channel of its packed set, so the
-    // scalar path is only the fallback for geometry that has no set at all.
-    upload.defaultEmission = 0.0f;
+    // Scale packed RME emission into HDR using light_brightness / emissive_factor when active,
+    // while keeping 0.0 for default <= 1.0 non-light materials so legacy RME materials behave 1:1.
+    upload.defaultEmission = ComputeEditorMaterialEmissionScale(material);
 
     const float base = material.baseFactor;
     upload.layerColors[0] = { base, base, base, 1.0f };

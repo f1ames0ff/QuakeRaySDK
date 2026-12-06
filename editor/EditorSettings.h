@@ -113,11 +113,19 @@ struct EditorRenderSettings
 
     // Tonemap
     float tonemapWhite = 20.0f;
-    float tonemapChroma = 0.15f;
-    float tonemapDesat = 0.0f;
+    float tonemapChroma = 0.35f;
+    float tonemapDesat = 0.35f;
     float tonemapMaxLog = 0.0f;
     float tonemapMinLog = -8.0f;
     int32_t tonemapType = 1;
+    bool autoExposure = true;               // rt_auto_exposure
+    float exposureBias = 0.0f;              // rt_exposure_bias
+    int32_t hdrDisplayMode = 0;             // rt_hdr_mode (0=Off, 1=HDR10 PQ, 2=scRGB, 3=Auto)
+    float hdrPeakNits = 1000.0f;            // rt_hdr_peak_nits
+    float hdrPaperWhiteNits = 200.0f;       // rt_hdr_paper_white
+    bool hdrDisplaySupported = false;       // transient runtime status
+    bool hdrDisplayActive = false;          // transient runtime status
+    int32_t hdrDisplayActiveMode = 0;       // transient runtime status
 
     // Water / Acid: how every `water` and `acid` surface of the scene looks. The game's
     // editor keeps these in the System tab rather than on a surface, because they are
@@ -381,6 +389,7 @@ struct EditorFrameParams
     // QrDrawFrameInfo::forceAntiFirefly sits outside the illumination block, so it is carried
     // beside it rather than inside the record the SDK reads.
     QrBool32 antifirefly = 0;
+    QrBool32 disableEyeAdaptation = 0;
     QrDrawFrameBloomParams bloom = {};
     QrPostEffectsBloomParams bloomEffect = {};
     QrPostEffectChromaticAberration chromaticAberration = {};

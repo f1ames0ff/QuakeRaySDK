@@ -55,16 +55,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 result;
     if (push.extract != 0)
     {
+        const float exposure = max(postEffectsExtractExposure(), POST_EFFECTS_EPSILON);
         float3 taps[13];
         [unroll]
         for (int i = 0; i < 13; ++i)
         {
             const float3 tap = bloomSource.SampleLevel(
                 bloomSource_Sampler, uv + kPostEffectsDownsample13Offsets[i] * sourceTexelSize, 0).rgb;
-            taps[i] = bloomPrefilterExtract(tap, push.threshold, push.knee);
+            taps[i] = bloomPrefilterExtractExposed(tap, push.threshold, push.knee, exposure);
         }
 
-        result = postEffectsCombineKarisQuads(postEffectsBuildDownsampleQuads(taps));
+        result = postEffectsSanitize(postEffectsCombineKarisQuads(postEffectsBuildDownsampleQuads(taps)) / exposure);
     }
     else
     {

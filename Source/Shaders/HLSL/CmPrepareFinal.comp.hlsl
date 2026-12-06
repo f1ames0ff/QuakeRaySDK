@@ -188,8 +188,34 @@ bool isSkyPix( const int2 pix, const float virtualdepth )
     return invalidSurf || invalidDepth;
 }
 
-float3 finalizeColor( const float3 input_color, const bool isSky, const float exposure_scale )
+float3 hdrExtendDisplayHeadroom( const float3 mappedSdr, const float3 exposedHdr, const float displayPeak )
 {
+    const float safePeak = max( displayPeak, 1.0 );
+    const float3 cleanSdr = max( mappedSdr, (float3)0.0 );
+    if( safePeak <= 1.001 )
+    {
+        return cleanSdr;
+    }
+
+    const float3 cleanHdr = max( exposedHdr, (float3)0.0 );
+    const float hdrPeak = colorPeak( cleanHdr );
+    if( hdrPeak <= 1.0 )
+    {
+        return cleanSdr;
+    }
+
+    const float headroom = safePeak - 1.0;
+    const float excess = hdrPeak - 1.0;
+    const float targetPeak = 1.0 + ( excess * headroom ) / max( excess + headroom, 1e-4 );
+    const float sdrPeak = max( colorPeak( cleanSdr ), 1e-4 );
+    const float3 rawDir = lerp( cleanSdr / sdrPeak, cleanHdr / hdrPeak, smoothstep( 1.0, 2.0, hdrPeak ) );
+    const float3 hdrExtended = ( rawDir / max( colorPeak( rawDir ), 1e-5 ) ) * targetPeak;
+    return lerp( cleanSdr, hdrExtended, smoothstep( 1.0, 1.5, hdrPeak ) );
+}
+
+float3 finalizeColor( const float3 input_color, const bool isSky, const float exposure_scale, const float display_peak )
+{
+    const float safe_display_peak = isfinite( display_peak ) ? max( display_peak, 1.0 ) : 1.0;
     const float3 clean_input = ( any( isnan( input_color ) ) || any( isinf( input_color ) ) )
         ? (float3)0.0
         : max( input_color, (float3)0.0 );
@@ -244,33 +270,51 @@ float3 finalizeColor( const float3 input_color, const bool isSky, const float ex
         operator_color = exposed_color * ( mapped_luminance / scaled_luminance );
     }
 
-    float3 mapped_color = tonemap_type == 0u ?
-        exposed_color :
-        lerp( curve_color, operator_color, saturate( tonemapping[0].tonemapPower ) );
-
-    if( tonemap_type != 0u && tonemapping[0].chromaPreservation > 0.0 )
+    float3 mapped_color;
+    if( tonemap_type == 0u )
     {
-        const float3 input_positive = clean_input;
-        const float input_peak = colorPeak( input_positive );
-        const float mapped_peak = colorPeak( max( mapped_color, (float3)0.0 ) );
-        if( input_peak > 1e-6 && mapped_peak > 0.0 )
-        {
-            const float3 input_chroma = input_positive / input_peak;
-            mapped_color = lerp( mapped_color, input_chroma * mapped_peak,
-                                 saturate( tonemapping[0].chromaPreservation ) );
-        }
+        mapped_color = exposed_color;
+    }
+    else if( tonemap_type == 1u )
+    {
+        mapped_color = lerp( curve_color, operator_color, saturate( tonemapping[0].tonemapPower ) );
+    }
+    else
+    {
+        mapped_color = operator_color;
     }
 
     const float exposed_peak = colorPeak( exposed_color );
-    const float highlight_ramp = ( white_point > 1e-4 )
-        ? smoothstep( white_point, white_point * 2.0, exposed_peak )
-        : 0.0;
+    if( tonemap_type != 0u && tonemapping[0].chromaPreservation > 0.0 )
+    {
+        const float chroma_highlight_fade = 1.0 - smoothstep( 0.8 * safe_display_peak,
+                                                              3.5 * safe_display_peak,
+                                                              exposed_peak );
+        const float chroma_amount = saturate( tonemapping[0].chromaPreservation ) * chroma_highlight_fade;
+        const float3 input_positive = clean_input;
+        const float input_peak = colorPeak( input_positive );
+        const float mapped_peak = colorPeak( max( mapped_color, (float3)0.0 ) );
+        if( chroma_amount > 0.0 && input_peak > 1e-6 && mapped_peak > 0.0 )
+        {
+            const float3 input_chroma = input_positive / input_peak;
+            mapped_color = lerp( mapped_color, input_chroma * mapped_peak, chroma_amount );
+        }
+    }
+
+    if( tonemap_type != 0u && safe_display_peak > 1.001 )
+    {
+        mapped_color = hdrExtendDisplayHeadroom( mapped_color, exposed_color, safe_display_peak );
+    }
+
+    const float desat_start = safe_display_peak * 1.2;
+    const float desat_end = max( white_point * 0.5, safe_display_peak * 4.0 );
+    const float highlight_ramp = smoothstep( desat_start, max( desat_end, desat_start + 0.5 ), exposed_peak );
     const float highlight_amount = !isSky && ( tonemap_type == 1u || tonemap_type == 2u )
         ? highlight_ramp * saturate( tonemapping[0].highlightDesaturation )
         : 0.0;
     mapped_color = colorDesaturateHighlights( mapped_color, highlight_amount );
 
-    return colorLimitPreserveHue( mapped_color, 1.0 );
+    return colorCompressGamutToWhite( mapped_color, safe_display_peak );
 }
 
 
@@ -549,10 +593,6 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
 #endif
     hdr = applyLevelFog( pix, hdr, invExposure );
 
-    const float virtualdepth = framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r;
-    const bool isSky = isSkyPix( pix, virtualdepth );
-    float3 color = finalizeColor( hdr, isSky, exposureScale );
-
     if( postEffectsControl.opticalControl.z != 0.0 )
     {
         float3 bloom = bloomResultTexture.SampleLevel( opticalResultSampler, screenUV, 0.0 ).rgb;
@@ -564,8 +604,19 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
         const float3 bloomHdr = ( postEffectsControl.opticalControl.w > 0.0 )
             ? bloom
             : max( bloom - scene, (float3)0.0 );
-        color = colorComposeBloom( color, bloomHdr * exposureScale, postEffectsControl.opticalControl.x );
+        const float bloomStrength = isfinite( postEffectsControl.opticalControl.x )
+            ? max( postEffectsControl.opticalControl.x, 0.0 )
+            : 0.0;
+        hdr += bloomHdr * bloomStrength * 0.65;
     }
+
+    const float displayPeak = isfinite( postEffectsControl.opticalCaControl.y )
+        ? max( postEffectsControl.opticalCaControl.y, 1.0 )
+        : 1.0;
+
+    const float virtualdepth = framebufDepthWorld_Sampled.Load( int3( getCheckerboardPix( pix ), 0 ) ).r;
+    const bool isSky = isSkyPix( pix, virtualdepth );
+    float3 color = finalizeColor( hdr, isSky, exposureScale, displayPeak );
 
     if( postEffectsControl.opticalControl.y > 0.0 )
     {
@@ -574,8 +625,8 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
         {
             lensFlare = (float3)0.0;
         }
-        color = colorComposeLensFlare( color, max( lensFlare, (float3)0.0 ) * exposureScale,
-                                       postEffectsControl.opticalControl.y );
+        color = colorComposeLensFlareHdr( color, max( lensFlare, (float3)0.0 ) * exposureScale,
+                                          postEffectsControl.opticalControl.y, displayPeak );
     }
 
 
@@ -584,18 +635,18 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
         color = processDebug( pix, color );
     }
 
-    color = colorLimitPreserveHue( color, 1.0 );
-    if( globalUniform.restirParams.w != 0u )
+    color = colorCompressGamutToWhite( color, displayPeak );
+    if( globalUniform.restirParams.w != 0u && displayPeak <= 1.001 )
     {
         const float3 dither = float3(
             outputDither( pix, 0u ),
             outputDither( pix, 1u ),
             outputDither( pix, 2u ) );
-        color = clamp( color + dither * OUTPUT_DITHER_CODES * outputCodeStepLinear( color ), (float3)0.0, (float3)1.0 );
+        color = clamp( color + dither * OUTPUT_DITHER_CODES * outputCodeStepLinear( color ), (float3)0.0, displayPeak );
     }
     else
     {
-        color = clamp( color, (float3)0.0, (float3)1.0 );
+        color = clamp( color, (float3)0.0, (float3)displayPeak );
     }
 
     framebufFinal[pix] = float4( color, 0 );

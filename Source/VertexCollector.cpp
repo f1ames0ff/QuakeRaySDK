@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 #include "Generated/ShaderCommonC.h"
@@ -39,9 +40,18 @@ namespace
         return ( ( x + 2 ) / 3 ) * 3;
     }
 
-    uint32_t ResolvePortalIndex( const QrGeometryUploadInfo &info )
+    uint32_t PackPortalIndexField( const QrGeometryUploadInfo &info )
     {
-        return info.pPortalIndex != nullptr ? *info.pPortalIndex : PORTAL_INDEX_NONE;
+        const uint32_t rawPortal =
+            info.pPortalIndex != nullptr ? uint32_t( *info.pPortalIndex ) : uint32_t( PORTAL_INDEX_NONE );
+        const uint32_t decalBit =
+            ( info.flags & QR_GEOMETRY_UPLOAD_RECEIVE_DECALS_BIT ) != 0u ? uint32_t( PORTAL_FLAG_RECEIVE_DECALS ) : 0u;
+        return rawPortal | decalBit;
+    }
+
+    float SanitizeDefaultEmission( float emission )
+    {
+        return std::isfinite( emission ) ? std::clamp( emission, 0.0f, 1000.0f ) : 0.0f;
     }
 
     void ApplySubsurfaceInstanceParams( const QrGeometryUploadInfo &info,
@@ -450,7 +460,7 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
     geomInfo.indexCount         = useIndices ? info.indexCount : UINT32_MAX;
     geomInfo.defaultRoughness   = std::clamp( info.defaultRoughness, 0.0f, 1.0f );
     geomInfo.defaultMetallicity = std::clamp( info.defaultMetallicity, 0.0f, 1.0f );
-    geomInfo.defaultEmission    = std::clamp( info.defaultEmission, 0.0f, 1.0f );
+    geomInfo.defaultEmission    = SanitizeDefaultEmission( info.defaultEmission );
 
     Matrix::ToMat4Transposed( geomInfo.model, info.transform );
 
@@ -481,7 +491,7 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
 
     ApplyWaterInstanceParams( info, geomInfo );
 
-    geomInfo.portalIndex = ResolvePortalIndex( info );
+    geomInfo.portalIndex = PackPortalIndexField( info );
     geomInfo.clusterOverride = info.clusterOverride;
 
     const uint32_t simpleIndex = geomInfoMgr->WriteGeomInfo( frameIndex, info.uniqueID, localIndex, geomFlags, geomInfo );
