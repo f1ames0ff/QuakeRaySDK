@@ -1257,17 +1257,12 @@ EditorParticleEmitterDef BuildSplashMistDef(const EditorParticleEmitterDef &drop
     return mist;
 }
 
-void AppendWaterOrSlimeSplashBursts(const EditorLiquidSplashParams &params, const float dir[3],
-                                    const SplashScaleFactors &sc, bool isSlime,
-                                    std::vector<QrParticleBurstInfo> &outBursts)
+EditorParticleEmitterDef BuildSplashDropsDef(const EditorLiquidSplashParams &params,
+                                             const float dir[3],
+                                             const SplashScaleFactors &sc,
+                                             bool isSlime,
+                                             const float lin[3])
 {
-    static constexpr float kDefaultWater[3] = { 171.0f / 255.0f, 193.0f / 255.0f, 210.0f / 255.0f };
-    static constexpr float kDefaultAcid[3] = { 122.0f / 255.0f, 143.0f / 255.0f, 21.0f / 255.0f };
-
-    float lin[3] = {};
-    ComputeLinearSplashTint(isSlime ? params.acidColor : params.waterColor,
-                            isSlime ? kDefaultAcid : kDefaultWater, lin);
-
     EditorParticleEmitterDef drops = MakeSplashBaseDef(
         params, dir, isSlime ? EditorParticlePreset::AcidSplash : EditorParticlePreset::WaterSplash);
     drops.burstCount = ScaleSplashCount(isSlime ? 24u : 26u, sc.countMul, 6u);
@@ -1292,6 +1287,21 @@ void AppendWaterOrSlimeSplashBursts(const EditorLiquidSplashParams &params, cons
         drops.stainColor[1] = lin[1] * 0.12f;
         drops.stainColor[2] = lin[2] * 0.12f;
     }
+    return drops;
+}
+
+void AppendWaterOrSlimeSplashBursts(const EditorLiquidSplashParams &params, const float dir[3],
+                                    const SplashScaleFactors &sc, bool isSlime,
+                                    std::vector<QrParticleBurstInfo> &outBursts)
+{
+    static constexpr float kDefaultWater[3] = { 171.0f / 255.0f, 193.0f / 255.0f, 210.0f / 255.0f };
+    static constexpr float kDefaultAcid[3] = { 122.0f / 255.0f, 143.0f / 255.0f, 21.0f / 255.0f };
+
+    float lin[3] = {};
+    ComputeLinearSplashTint(isSlime ? params.acidColor : params.waterColor,
+                            isSlime ? kDefaultAcid : kDefaultWater, lin);
+
+    const EditorParticleEmitterDef drops = BuildSplashDropsDef(params, dir, sc, isSlime, lin);
     outBursts.push_back(BuildEditorBurstQuakeUnits(drops));
     outBursts.push_back(BuildEditorBurstQuakeUnits(BuildSplashMistDef(drops, sc, isSlime, lin)));
 
