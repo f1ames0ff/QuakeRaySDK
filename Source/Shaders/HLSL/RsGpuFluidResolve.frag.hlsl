@@ -20,6 +20,7 @@
 
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Q2Asvgf.hlsli"
+#include "LiquidOptics.hlsli"
 
 [[vk::binding(0, 0)]] Texture2D<float4> fluidFieldTex;
 [[vk::binding(1, 0)]] Texture2D<float4> fluidGeomTex;
@@ -28,6 +29,8 @@
 [[vk::binding(4, 0)]] Texture2D<uint>   pongHfTex;
 [[vk::binding(5, 0)]] Texture2D<float4> depthWorldTex;
 [[vk::binding(6, 0)]] Texture2D<float4> preFinalTex;
+[[vk::binding(7, 0)]] Texture2D<float4> fluidOpticsTex;
+[[vk::binding(8, 0)]] Texture2D<float4> fluidLightTex;
 
 static const float kFluidThreshold = 0.26;
 static const float kFluidEdgeSoft  = 0.08;
@@ -256,19 +259,58 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float rayT = refDepth / max(dot(rayCenter, camForward), 1e-4);
     const float3 worldPos = camPos + rayCenter * rayT;
     const float sceneDistHere = hasSceneBuffers ? abs(depthWorldTex.Load(int3(cbPix, 0)).r) : rayT;
-    const bool isAirborne = hasSceneBuffers && ((sceneDistHere - rayT) > 0.18);
+    const float airborneFactor = hasSceneBuffers ? smoothstep(0.06, 0.24, sceneDistHere - rayT) : 1.0;
+    const bool isAirborne = airborneFactor > 0.5;
+
+    const float invWeight = 1.0 / max(D, 1e-4);
+    const float4 light3d = fluidLightTex.Load(int3(pix, 0)) * invWeight;
+    const float3 direct3d = max(light3d.rgb, (float3)0.0);
+    const float sunVis3d = saturate(light3d.a);
+    const float3 effectiveDirect = lerp(directHf, direct3d, airborneFactor);
+    const float3 airborneIndirect = max(direct3d * 0.22 + (float3)0.045, indirect * 0.16);
+    const float3 effectiveIndirect = lerp(indirect, airborneIndirect, airborneFactor);
+
+    const float4 optics = fluidOpticsTex.Load(int3(pix, 0)) * invWeight;
+    uint liquidKind = uint(round(optics.x));
+    if (liquidKind == 0u)
+    {
+        liquidKind = liquidResolveKind(0u, rawColor);
+    }
+    const float scatterStrength = saturate(optics.y);
+    const float f0 = clamp(optics.z, 0.015, 0.080);
+    const float emissionGain = saturate(optics.w);
+    const float3 sigma = liquidSigmaForKind(liquidKind);
 
     const float thickness = saturate((D - kFluidThreshold) / 1.15);
-    const float opticalDepth = (isAirborne ? 1.15 : 0.40) + thickness * 2.60;
-    const float3 transmittance = exp(-float3(1.6, 26.0, 40.0) * opticalDepth);
+    const float opticalDepth = (isAirborne ? 0.55 : 0.22) + thickness * 1.60;
+    const float3 transmittance = exp(-sigma * opticalDepth);
 
-    const float3 bgColor = hasSceneBuffers ? max(preFinalTex.Load(int3(pix, 0)).rgb, (float3)0.0) : (float3)0.0;
-    const float3 albedo = rawColor * lerp(1.00, 0.35, thickness);
-    const float3 scatterRgb = albedo * max(directHf + indirect, (float3)0.008) * (1.0 - transmittance.r);
-    const float3 bodyRgb = bgColor * transmittance + scatterRgb;
+    // Screen-space refraction: water bends the already composed scene instead of
+    // becoming a white diffuse volume. Blood/acid use a smaller offset.
+    const float refractScale = liquidKind == LIQUID_KIND_WATER
+        ? 0.0075
+        : (liquidKind == LIQUID_KIND_ACID ? 0.0045 : 0.0025);
+    const float2 refractDir = float2(dot(N, screenRight), dot(N, screenDown));
+    const int2 refractPix = clamp(
+        pix + int2(refractDir * refractScale * (0.35 + thickness) *
+                   float2(globalUniform.renderWidth, globalUniform.renderHeight)),
+        (int2)0, renderMax);
+
+    const float3 bgColor = hasSceneBuffers
+        ? max(preFinalTex.Load(int3(refractPix, 0)).rgb, (float3)0.0)
+        : (float3)0.0;
+    const float3 tint = lerp((float3)1.0, saturate(rawColor), 0.28);
+    const float scatterVisibility = 1.0 - dot(transmittance, float3(0.3333333, 0.3333333, 0.3333333));
+    const float3 scatterAlbedo = (liquidKind == LIQUID_KIND_LAVA)
+        ? float3(0.055, 0.048, 0.044)
+        : rawColor;
+    const float3 scatterRgb = scatterAlbedo * max(effectiveDirect + effectiveIndirect, (float3)0.008) *
+                              scatterStrength * scatterVisibility;
+    const float3 bodyRgb = bgColor * transmittance * tint + scatterRgb;
 
     const float NdotV = saturate(dot(N, V));
-    const float F = 0.030 + 0.970 * pow(1.0 - NdotV, 5.0);
+    const float F = f0 + (1.0 - f0) * pow(1.0 - NdotV, 5.0);
+    const float specF = max(F, f0);
 
     const float3 reflRgb = hasSceneBuffers
         ? traceLiquidSsr(worldPos, N, V, camPos, camForward, renderMax, lf)
@@ -280,26 +322,45 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     {
         const float3 L_sh = lf.shY.xyz / shDirLen;
         const float shDirectness = saturate(shDirLen / max(lf.shY.w * 1.15, 1e-4));
-        specRgb += (directHf * 1.10 + indirect * 0.25) * evalWetGgx(N, V, L_sh, 0.042) *
-                   (0.35 + 0.65 * shDirectness) * max(F, 0.04);
+        specRgb += (effectiveDirect * 1.10 + effectiveIndirect * 0.25) * evalWetGgx(N, V, L_sh, 0.042) *
+                   (0.35 + 0.65 * shDirectness) * specF;
     }
 
     const float3 L_top = safeNormalize(baseN + V * 0.15);
-    specRgb += directHf * evalWetGgx(N, V, L_top, 0.038) * 0.65 * max(F, 0.04);
+    specRgb += effectiveDirect * evalWetGgx(N, V, L_top, 0.038) * 0.65 * specF;
 
     if (globalUniform.directionalLightExists != 0u)
     {
         const ShLightEncoded sunEnc = lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET];
         const float3 toSun = safeNormalize(-sunEnc.data_0.xyz);
-        const float sunVis = saturate(dot(directHf, float3(0.2126, 0.7152, 0.0722)) * 2.5);
-        specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.028) * sunVis * max(F, 0.04) * 1.10;
+        const float sceneSunVis = saturate(dot(directHf, float3(0.2126, 0.7152, 0.0722)) * 2.5);
+        const float sunVis = lerp(sceneSunVis, sunVis3d, airborneFactor);
+        specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.028) * sunVis * specF * 1.10;
     }
 
-    const float3 finalRgb = bodyRgb * (1.0 - F) + reflRgb * F + specRgb;
+    float3 lavaEmisRgb = (float3)0.0;
+    if (liquidKind == LIQUID_KIND_LAVA && emissionGain > 0.003)
+    {
+        // Scale magma pockets to ~0.4-0.6m matching Quake *lava, avoiding thin contour bands.
+        const float3 wp = worldPos * 5.2;
+        const float magmaVein = 0.5 + 0.5 * (
+            0.55 * sin(wp.x * 1.3 + wp.z * 1.8 + sin(wp.y * 2.1)) +
+            0.45 * cos(wp.y * 2.5 - wp.x * 1.6 + sin(wp.z * 2.3)));
+        const float veinFactor = smoothstep(0.15, 0.85, magmaVein);
+        const float coreProfile = saturate(thickness * 0.78 + NdotV * 0.12);
+        const float localTemp = saturate(
+            emissionGain * lerp(0.45, 1.06, coreProfile * lerp(0.62, 1.10, veinFactor)));
+        const float emisScale = max(globalUniform.emissionMaxScreenColor, 0.0) *
+                                saturate(globalUniform.emissionBlendStrength);
+        lavaEmisRgb = liquidLavaScreenEmission(localTemp) * emisScale;
+    }
+
+    const float3 finalRgb = bodyRgb * (1.0 - F) + reflRgb * F + specRgb + lavaEmisRgb;
     const float coverage = smoothstep(kFluidThreshold - kFluidEdgeSoft, kFluidThreshold + kFluidEdgeSoft, D);
+    const float avgTrans = dot(transmittance, float3(0.3333333, 0.3333333, 0.3333333));
 
     RsGpuFluidResolveOutput o;
     o.outColor          = float4(min(finalRgb, (float3)32000.0), coverage);
-    o.outScreenEmission = float4(0.0, 0.0, 0.0, 0.0);
+    o.outScreenEmission = float4(0.0, 0.0, 0.0, coverage * saturate(1.0 - avgTrans));
     return o;
 }

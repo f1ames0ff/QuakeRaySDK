@@ -43,6 +43,7 @@
 #include "RhiRasterSkyPass.h"
 #include "RhiResources.h"
 #include "RhiSkyPass.h"
+#include "RhiSurfaceStainPass.h"
 #include "RhiTextureTable.h"
 
 #include <fstream>
@@ -1059,6 +1060,11 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
     sim.spawnCount = sky.gpuParticles.spawnCount;
     sim.pVolumes = sky.gpuParticles.pVolumes;
     sim.volumeCount = sky.gpuParticles.volumeCount;
+    if (surfaceStainPass != nullptr && surfaceStainPass->IsCreated())
+    {
+        sim.pStainCountersBuffer = surfaceStainPass->GetCountersBuffer();
+        sim.pStainEventBuffer = surfaceStainPass->GetGpuEventBuffer();
+    }
     sim.dt = sky.gpuParticles.dt;
     sim.time = sky.gpuParticles.time;
     sim.worldUp[0] = sky.gpuParticles.worldUp[0];
@@ -1066,6 +1072,72 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
     sim.worldUp[2] = sky.gpuParticles.worldUp[2];
     sim.enableCollision = sky.gpuParticles.enableCollision;
     gpuParticlePass->Simulate(commandList, sim);
+}
+
+void NvrhiFrameSkeleton::RecordSurfaceStainUpdate(nvrhi::ICommandList *commandList,
+                                                  uint32_t frameIndex,
+                                                  const SkyFrameInputs &sky,
+                                                  bool tracedFrame)
+{
+    if (!tracedFrame || surfaceStainPass == nullptr || !surfaceStainPass->IsCreated())
+    {
+        return;
+    }
+
+    RhiSurfaceStainPass::UpdateInputs upd = {};
+    upd.frameIndex = frameIndex;
+    upd.dt = sky.surfaceStains.dt;
+    upd.hasGpuStainCandidates = (gpuParticlePass != nullptr && gpuParticlePass->IsCreated() &&
+                                 gpuParticlePass->HasStainCapableParticles());
+    upd.pCpuStains = sky.surfaceStains.pCpuStains;
+    upd.cpuStainCount = sky.surfaceStains.cpuStainCount;
+    surfaceStainPass->Update(commandList, upd);
+}
+
+void NvrhiFrameSkeleton::RecordTracedPreprocessAndStains(nvrhi::ICommandList *commandList,
+                                                         uint32_t frameIndex,
+                                                         const SkyFrameInputs &sky,
+                                                         bool tracedFrame)
+{
+    if (!tracedFrame || accelStructs == nullptr)
+    {
+        return;
+    }
+
+    BeginGpuPass(commandList, frameIndex, GPU_PASS_SETUP_PREPROC);
+    accelStructs->RecordVertexPreprocessing(commandList, frameIndex,
+                                            worldUniformBuffer.Get(),
+                                            sky.preprocessStatic);
+    EndGpuPass(commandList, frameIndex, GPU_PASS_SETUP_PREPROC);
+    if (surfaceStainPass != nullptr && surfaceStainPass->IsCreated())
+    {
+        surfaceStainPass->PrepareForFrame(commandList);
+    }
+    RecordGpuParticleSimulation(commandList, frameIndex, sky, true);
+    RecordSurfaceStainUpdate(commandList, frameIndex, sky, true);
+}
+
+void NvrhiFrameSkeleton::RenderRasterSkyAndWorld(nvrhi::ICommandList *commandList,
+                                                 uint32_t frameIndex,
+                                                 const SkyFrameInputs &sky)
+{
+    if (skyPass != nullptr && sky.framebuffers != nullptr)
+    {
+        skyPass->SetSkyCamera(sky.view, sky.projection, sky.jitter, sky.skyViewerPos);
+        skyPass->Render(commandList, sky.draws, sky.drawCount, sky.applyVertexColorGamma);
+    }
+
+    if (skyPass != nullptr && !skyPass->IsWorldCreated() && !worldCreationFailed)
+    {
+        PrepareWorld(frameIndex, sky);
+    }
+
+    if (skyPass != nullptr && skyPass->IsWorldCreated() &&
+        sky.uniform != nullptr && sky.tonemapping != nullptr)
+    {
+        sky.tonemapping->SetAvgLuminance(frameIndex, 1.0f / 9.6f);
+        skyPass->RenderWorld(commandList, sky.worldDraws, sky.worldDrawCount, sky.applyVertexColorGamma);
+    }
 }
 
 void NvrhiFrameSkeleton::ConfigureGpuParticleOverlay(uint32_t frameIndex,
@@ -1382,15 +1454,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         // just above: the pass reads the per-instance geometry ranges out of that uniform, and this
         // frame's ranges are what the patch above wrote into it. Only the traced modes need it; the
         // raster chain has no consumer of a normal.
-        if (tracedFrame && accelStructs != nullptr)
-        {
-            BeginGpuPass(commandList, frameIndex, GPU_PASS_SETUP_PREPROC);
-            accelStructs->RecordVertexPreprocessing(commandList, frameIndex,
-                                                    worldUniformBuffer.Get(),
-                                                    sky.preprocessStatic);
-            EndGpuPass(commandList, frameIndex, GPU_PASS_SETUP_PREPROC);
-            RecordGpuParticleSimulation(commandList, frameIndex, sky, tracedFrame);
-        }
+        RecordTracedPreprocessAndStains(commandList, frameIndex, sky, tracedFrame);
     }
 
     nvrhi::ITexture *uiTarget = sky.renderUiOnly ? PrepareUiTarget(frameIndex, sky) : nullptr;
@@ -1404,49 +1468,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
     }
     else if (!tracedFrame)
     {
-        // The engine's rasterized sky, exactly the calls the pass's contract requires, on the one
-        // open list: Prepare above selected the slot's ALBEDO target, SetSkyCamera carries the same
-        // values the legacy DrawSkyToAlbedo call receives (VulkanDevice.cpp:748-756), and Render
-        // records the frame's sky list.
-        if (skyPass != nullptr && sky.framebuffers != nullptr)
-        {
-            skyPass->SetSkyCamera(sky.view, sky.projection, sky.jitter, sky.skyViewerPos);
-            skyPass->Render(commandList, sky.draws, sky.drawCount, sky.applyVertexColorGamma);
-        }
-
-        // The rasterized world sub-pass on top of the sky, into the same ALBEDO and depth. The world
-        // is created here, on the first frame that can have it, and not in the constructor: its
-        // engine image handles come from the Framebuffers accessors, and those answer from the image
-        // vector only Framebuffers::PrepareForSize fills - which the host calls per frame, before this
-        // Render, so the sky's Prepare above is the earliest point at which the handles are valid.
-        // When the world was not created (the frame carried no engine inputs yet, or PrepareWorld hit
-        // a permanent failure and logged it), the world's per-frame steps below - the exposure
-        // stand-in, the uniform write and RenderWorld - are all skipped, and the frame is exactly what
-        // the sky above and the present below made of it.
-        if (skyPass != nullptr && !skyPass->IsWorldCreated() && !worldCreationFailed)
-        {
-            PrepareWorld(frameIndex, sky);
-        }
-
-        if (skyPass != nullptr && skyPass->IsWorldCreated() &&
-            sky.uniform != nullptr && sky.tonemapping != nullptr)
-        {
-            // The raster mode has no PRE_FINAL for the exposure chain to histogram (A4.4's chain runs
-            // only in the traced mode, Tonemapping.h documents the split), so nothing computes the
-            // engine buffer's avgLuminance here. The world shader multiplies every output by a factor
-            // derived from it (Exposure.h:33-51):
-            //   factor = 1 / (1.2 * exp2(log2(avg * 100 / 12.5))) = 1 / (9.6 * avg).
-            // The buffer is constructed zeroed, which would make the factor zero and the whole
-            // rasterized world black; the neutral stand-in is the value that gives factor 1,
-            // 1 / 9.6 = 0.10417, which is also close to a dim map's real average. Raster-mode dev
-            // fallback only; never call it in the traced mode, where the average pass owns the field.
-            sky.tonemapping->SetAvgLuminance(frameIndex, 1.0f / 9.6f);
-
-            // The world draws, exactly the sequence the sky got above: the pass owns the target, the
-            // binding sets, the state changes and the depth - it does not clear the depth a second
-            // time, so the world depth-tests against the sky's.
-            skyPass->RenderWorld(commandList, sky.worldDraws, sky.worldDrawCount, sky.applyVertexColorGamma);
-        }
+        RenderRasterSkyAndWorld(commandList, frameIndex, sky);
     }
     else if (frameMode == FrameMode::Traced && rtPrimaryPass != nullptr && sky.framebuffers != nullptr)
     {

@@ -60,6 +60,7 @@
 #include "RayStats.h"
 #include "CpuFrameProfiler.h"
 #include "RHI/RhiGpuParticlePass.h"
+#include "RHI/RhiSurfaceStainPass.h"
 
 namespace qray
 {
@@ -163,6 +164,9 @@ public:
     QrResult CreateVectorField(const QrVectorFieldCreateInfo *pCreateInfo, QrVectorField *pResult);
     QrResult DestroyVectorField(QrVectorField vectorField);
     QrResult SetVectorFieldVolumes(uint32_t count, const QrVectorFieldVolume *pVolumes);
+    QrResult StampSurfaceStain(const QrSurfaceStainInfo *pStainInfo);
+    QrResult ClearSurfaceStains();
+    QrResult GetSurfaceStainStats(QrSurfaceStainStats *pStats);
 
     void CreateMaterial(const QrMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
     void CreateAnimatedMaterial(const QrAnimatedMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
@@ -240,6 +244,7 @@ private:
     void CreateDevice(const QrayGpuRequirements &gpuRequirements);
     void CreateNvrhiDevice(const QrayGpuRequirements &gpuRequirements);
     void InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo *info);
+    void WireSurfaceStainPassToRtPasses();
     void InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *info);
     void InitOpticalAndPostPasses(const QrInstanceCreateInfo *info);
     void WireOpticalPassesToSkeleton();
@@ -373,6 +378,7 @@ private:
     std::shared_ptr<RhiRtGodRaysPass>       rhiRtGodRaysPass;
     std::shared_ptr<RhiLightShaftVolumePass> rhiLightShaftVolumePass;
     std::shared_ptr<RhiGpuParticlePass>     rhiGpuParticlePass;
+    std::shared_ptr<RhiSurfaceStainPass>    rhiSurfaceStainPass;
 
     friend struct GpuParticleFrameBuilder;
     uint32_t ResolveParticleMaterialTexture(QrMaterial material) const;
@@ -388,6 +394,7 @@ private:
     std::vector<uint32_t>                                 activeEmitterTextureIndices;
     std::vector<QrParticleBurstInfo>        pendingParticleBursts;
     std::vector<uint32_t>                   pendingParticleBurstTextureIndices;
+    std::vector<QrSurfaceStainInfo>         pendingSurfaceStains;
     float                                   gpuParticleSimTime = 0.0f;
 
     std::shared_ptr<RhiRtReflRefrPass>      rhiRtReflRefrPass;

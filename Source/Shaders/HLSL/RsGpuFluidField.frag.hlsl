@@ -19,16 +19,20 @@
 
 struct RsGpuFluidFieldOutput
 {
-    [[vk::location(0)]] float4 outField : SV_Target0;
-    [[vk::location(1)]] float4 outGeom  : SV_Target1;
+    [[vk::location(0)]] float4 outField  : SV_Target0;
+    [[vk::location(1)]] float4 outGeom   : SV_Target1;
+    [[vk::location(2)]] float4 outOptics : SV_Target2;
+    [[vk::location(3)]] float4 outLight  : SV_Target3;
 };
 
 RsGpuFluidFieldOutput main(
-    [[vk::location(0)]] float4 inColor     : COLOR0,
-    [[vk::location(1)]] float2 inUv        : TEXCOORD0,
-    [[vk::location(2)]] float3 inNormal    : TEXCOORD1,
-    [[vk::location(3)]] float  inViewDepth : TEXCOORD2,
-    [[vk::location(4)]] float  inIsResting : TEXCOORD3)
+    [[vk::location(0)]] float4 inColor       : COLOR0,
+    [[vk::location(1)]] float2 inUv          : TEXCOORD0,
+    [[vk::location(2)]] float3 inNormal      : TEXCOORD1,
+    [[vk::location(3)]] float  inViewDepth   : TEXCOORD2,
+    [[vk::location(4)]] float  inIsResting   : TEXCOORD3,
+    [[vk::location(5)]] float4 inOptics      : TEXCOORD4,
+    [[vk::location(6)]] float4 inDirectLight : TEXCOORD5)
 {
     float2 q = inUv;
     if (inIsResting < 0.5)
@@ -51,7 +55,9 @@ RsGpuFluidFieldOutput main(
     }
 
     RsGpuFluidFieldOutput o;
-    o.outField = float4(inColor.rgb * w, w);
-    o.outGeom  = float4(safeNormalize(inNormal) * w, inViewDepth * w);
+    o.outField  = float4(inColor.rgb * w, w);
+    o.outGeom   = float4(safeNormalize(inNormal) * w, inViewDepth * w);
+    o.outOptics = float4(inOptics.rgb * w, inOptics.a * w);
+    o.outLight  = float4(inDirectLight.rgb * w, inDirectLight.a * w);
     return o;
 }

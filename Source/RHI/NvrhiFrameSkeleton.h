@@ -63,6 +63,7 @@ class RhiRtPrimaryPass;
 class RhiRtReflRefrPass;
 class RhiShadowMapPass;
 class RhiSkyPass;
+class RhiSurfaceStainPass;
 class RhiUiPass;
 class Swapchain;
 class Tonemapping;
@@ -196,6 +197,13 @@ public:
             float worldUp[3] = { 0.0f, 0.0f, 1.0f };
             bool enableCollision = true;
         } gpuParticles;
+
+        struct SurfaceStains
+        {
+            const QrSurfaceStainInfo *pCpuStains = nullptr;
+            uint32_t cpuStainCount = 0u;
+            float dt = 0.0f;
+        } surfaceStains;
 
         // -- rasterized geometry buffers (sky, world overlay, particle points, UI) --
         const RasterizedDataCollector::DrawInfo *swapchainDraws = nullptr;
@@ -476,6 +484,7 @@ public:
 
     void SetLightShaftVolumePass(RhiLightShaftVolumePass *pPass) { lightShaftVolumePass = pPass; }
     void SetGpuParticlePass(RhiGpuParticlePass *pPass) { gpuParticlePass = pPass; }
+    void SetSurfaceStainPass(RhiSurfaceStainPass *pPass) { surfaceStainPass = pPass; }
     void SetDistortionPass(RhiDistortionPass *pPass) { distortionPass = pPass; }
     void SetLensFlarePass(RhiLensFlarePass *pPass) { lensFlarePass = pPass; }
     void SetMotionBlurPass(RhiMotionBlurPass *pPass) { motionBlurPass = pPass; }
@@ -766,9 +775,16 @@ private:
     RhiRtGodRaysPass *godRaysPass = nullptr;
     RhiLightShaftVolumePass *lightShaftVolumePass = nullptr;
     RhiGpuParticlePass *gpuParticlePass = nullptr;
+    RhiSurfaceStainPass *surfaceStainPass = nullptr;
 
     void RecordGpuParticleSimulation(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                      const SkyFrameInputs &sky, bool tracedFrame);
+    void RecordSurfaceStainUpdate(nvrhi::ICommandList *commandList, uint32_t frameIndex,
+                                  const SkyFrameInputs &sky, bool tracedFrame);
+    void RecordTracedPreprocessAndStains(nvrhi::ICommandList *commandList, uint32_t frameIndex,
+                                         const SkyFrameInputs &sky, bool tracedFrame);
+    void RenderRasterSkyAndWorld(nvrhi::ICommandList *commandList, uint32_t frameIndex,
+                                 const SkyFrameInputs &sky);
     void ConfigureGpuParticleOverlay(uint32_t frameIndex, const SkyFrameInputs &sky, bool enabled);
 
     // The 2D-UI pass (RhiUiPass, RHI/RhiUiPass.h), driven in the traced chain once the compose ran:

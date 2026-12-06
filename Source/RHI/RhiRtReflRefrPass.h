@@ -26,6 +26,7 @@
 #include "../Common.h"
 
 #include "RhiRtPrimaryPass.h"
+#include "RhiSurfaceStainBinding.h"
 
 namespace qray
 {
@@ -301,6 +302,15 @@ public:
     // set survive ReleaseTargets exactly like the placeholder's.
     void SetRenderCubemaps(nvrhi::ITexture *pCubemap, nvrhi::ITexture *pEnvCubemap, nvrhi::ISampler *pSampler);
 
+    void SetSurfaceStains(nvrhi::IBuffer *pCounters,
+                          nvrhi::IBuffer *pHashTable,
+                          nvrhi::ITexture *pAlbedo,
+                          nvrhi::ITexture *pSurface,
+                          nvrhi::ISampler *pSampler)
+    {
+        surfaceStainBinding.SetResources(pCounters, pHashTable, pAlbedo, pSurface, pSampler);
+    }
+
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtPrimaryPass::Render and the input side of the god rays, before the reflected-segment
     // god-rays dispatch and the compose chain's gradient reproject. The caller applies the legacy
@@ -361,6 +371,8 @@ public:
     void ReleaseTargets();
 
 private:
+    rhi::RhiSurfaceStainBinding surfaceStainBinding;
+
     // One entry per engine frame slot: every framebuffer image is a per-slot (swapped) image and
     // the vertex-data buffers are the slot's RHI copies, so neither the sets over them can be
     // shared across slots. Set 9's set follows the portal buffer pointer the way the primary's
@@ -410,6 +422,7 @@ private:
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
+    bool CreateRtPipeline();
 
     bool ValidateRenderInputs(nvrhi::IBindingSet *pLightSet,
                               nvrhi::rt::IAccelStruct *pTopLevel,

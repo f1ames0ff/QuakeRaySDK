@@ -113,8 +113,16 @@ void main(
 
     const uint flags = p.meta.x >> 8u;
     const float lifeFrac = saturate(p.posAndAge.w / max(p.velAndLife.w, 1e-4));
-    const float curSize = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac), 1e-4);
+    const bool settledStain =
+        (flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u &&
+        (flags & (GPU_PARTICLE_FLAG_RESTING | GPU_PARTICLE_FLAG_STAINED_ONCE)) != 0u;
+    const float sizeFade = settledStain ? lerp(1.0, 0.25, smoothstep(0.60, 1.0, lifeFrac)) : 1.0;
+    const float curSize = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac) * sizeFade, 1e-4);
     float4 col = lerp(p.colorStart, p.colorEnd, lifeFrac);
+    if (settledStain)
+    {
+        col.a *= smoothstep(1.0, 0.55, lifeFrac);
+    }
 
     const float3 camRight   = getColumn(globalUniform.invView, 0).xyz;
     const float3 camUp      = getColumn(globalUniform.invView, 1).xyz;

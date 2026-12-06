@@ -264,4 +264,21 @@ QrResult qrSetVectorFieldVolumes(QrInstance, uint32_t, const QrVectorFieldVolume
     return QR_SUCCESS;
 }
 
+QrResult qrStampSurfaceStain(QrInstance, const QrSurfaceStainInfo *)
+{
+    return QR_SUCCESS;
+}
+
+QrResult qrClearSurfaceStains(QrInstance)
+{
+    return QR_SUCCESS;
+}
+
+QrResult qrGetSurfaceStainStats(QrInstance, QrSurfaceStainStats *pOutStats)
+{
+    if (pOutStats != nullptr)
+        *pOutStats = {};
+    return QR_SUCCESS;
+}
+
 } // extern "C"
