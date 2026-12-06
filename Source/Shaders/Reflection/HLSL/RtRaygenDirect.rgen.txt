@@ -182,9 +182,6 @@
 [1] offset 4 uint32
 [2] offset 8 float32
 [3] offset 12 float32
-=== block set 6 binding 2
-
-[0] offset 0 array[](uint32) stride 4
 === block set 6 binding 23
 
 [0] offset 0 uint32
@@ -252,10 +249,6 @@ UniformConstant
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 138: storage class
 UniformConstant
-=== descriptor set 1 binding 139
-image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 139: storage class
-UniformConstant
 === descriptor set 1 binding 14
 image:2D:0:0:0:2:R32ui
 === descriptor set 1 binding 140
@@ -270,10 +263,6 @@ UniformConstant
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 142: storage class
 UniformConstant
-=== descriptor set 1 binding 143
-image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 143: storage class
-UniformConstant
 === descriptor set 1 binding 14: storage class
 UniformConstant
 === descriptor set 1 binding 15
@@ -282,19 +271,11 @@ image:2D:0:0:0:2:R32ui
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 154: storage class
 UniformConstant
-=== descriptor set 1 binding 155
-image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 155: storage class
-UniformConstant
 === descriptor set 1 binding 15: storage class
 UniformConstant
 === descriptor set 1 binding 161
 image:2D:0:0:0:1:Unknown
 === descriptor set 1 binding 161: storage class
-UniformConstant
-=== descriptor set 1 binding 166
-image:2D:0:0:0:1:Unknown
-=== descriptor set 1 binding 166: storage class
 UniformConstant
 === descriptor set 1 binding 216
 image:2D:0:0:0:1:Unknown
@@ -372,13 +353,9 @@ StorageBuffer
 struct
 === descriptor set 6 binding 17: storage class
 StorageBuffer
-=== descriptor set 6 binding 2
-struct nonwritable
 === descriptor set 6 binding 23
 struct nonwritable
 === descriptor set 6 binding 23: storage class
-StorageBuffer
-=== descriptor set 6 binding 2: storage class
 StorageBuffer
 === descriptor set 6 binding 4
 struct nonwritable

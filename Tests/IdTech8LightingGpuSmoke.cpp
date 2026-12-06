@@ -720,12 +720,13 @@ struct SmokeHarness
     }
 
     template <typename UploadLightsFn>
-    bool CollectRayStats(const float eye[3], const QrDrawFrameIlluminationParams *pIllum,
-                         bool uploadParticle, UploadLightsFn &&uploadLights,
-                         QrFrameStats &outStats)
+    bool CollectRayStatsAtSize(const float eye[3], const QrDrawFrameIlluminationParams *pIllum,
+                               uint32_t renderWidth, uint32_t renderHeight,
+                               bool uploadParticle, UploadLightsFn &&uploadLights,
+                               QrFrameStats &outStats)
     {
         m_debugDrawFlags = QR_DEBUG_DRAW_STATS_BIT;
-        for (uint32_t i = 0; i < 4u; i++)
+        for (uint32_t i = 0; i < 6u; i++)
         {
             QrStartFrameInfo start = {};
             start.presentMode = QR_PRESENT_MODE_IMMEDIATE;
@@ -735,7 +736,7 @@ struct SmokeHarness
                 !CheckQr(qrAcquireFrame(m_instance), "acquire ray-stats frame") ||
                 (uploadParticle && !UploadLeftParticle()) ||
                 !uploadLights(m_frameCounter) ||
-                !SubmitFrame(eye, pIllum, kWidth, kHeight))
+                !SubmitFrame(eye, pIllum, renderWidth, renderHeight))
             {
                 m_debugDrawFlags = 0u;
                 return false;
@@ -745,6 +746,14 @@ struct SmokeHarness
         m_debugDrawFlags = 0u;
         outStats = {};
         return CheckQr(qrGetFrameStatsEx(m_instance, &outStats), "get frame ray stats");
+    }
+
+    template <typename UploadLightsFn>
+    bool CollectRayStats(const float eye[3], const QrDrawFrameIlluminationParams *pIllum,
+                         bool uploadParticle, UploadLightsFn &&uploadLights,
+                         QrFrameStats &outStats)
+    {
+        return CollectRayStatsAtSize(eye, pIllum, kWidth, kHeight, uploadParticle, uploadLights, outStats);
     }
 
     QrMaterial WhiteMat() const { return m_whiteMat; }
@@ -3639,6 +3648,475 @@ bool RunScenario15W36AsyncSkySplitTimingsAndLazyVram(SmokeHarness &h)
                    "Scenario 15 zero Vulkan/NVRHI validation errors");
 }
 
+bool UploadDirectionalSun(QrInstance instance, uint64_t uniqueID, const float dir[3],
+                          const float color[3], float angularDiameterDegrees)
+{
+    QrDirectionalLightUploadInfo sun = {};
+    sun.uniqueID = uniqueID;
+    sun.direction = { { dir[0], dir[1], dir[2] } };
+    sun.color = { { color[0], color[1], color[2] } };
+    sun.angularDiameterDegrees = angularDiameterDegrees;
+    return CheckQr(qrUploadDirectionalLight(instance, &sun), "upload directional sun");
+}
+
+bool UploadOccludedBrightWallScene(QrInstance instance, QrMaterial whiteMat, bool includeOccludedLamps)
+{
+    // Seal completely past room bounds (x=[-3.2,3.2], z=[0,3.4]) so occluded lamps behind y=4.9
+    // cannot leak GI bounce light around edges into the front chamber.
+    const float blocker[4][3] = {
+        { -3.35f, 4.9f, -0.1f }, {  3.35f, 4.9f, -0.1f },
+        {  3.35f, 4.9f,  3.5f }, { -3.35f, 4.9f,  3.5f },
+    };
+    const float blockerNorm[3] = { 0.0f, -1.0f, 0.0f };
+    const float blockerCol[3] = { 0.45f, 0.45f, 0.48f };
+    if (!UploadDynamicQuad(instance, whiteMat, 0x4000000000009A10ull,
+                           QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                           blocker, blockerNorm, blockerCol, 0.85f))
+    {
+        return false;
+    }
+
+    const float visPos[3] = { 0.0f, 2.7f, 2.2f };
+    const float visCol[3] = { 3.5f, 3.5f, 3.5f };
+    if (!UploadSpherical(instance, 9960ull, visPos, visCol, 0.20f))
+    {
+        return false;
+    }
+
+    if (!includeOccludedLamps)
+    {
+        return true;
+    }
+
+    const float occCol[3] = { 120.0f, 60.0f, 30.0f };
+    for (uint32_t i = 0; i < 4u; i++)
+    {
+        const float occPos[3] = { -1.8f + 1.2f * float(i), 6.2f, 1.8f };
+        if (!UploadSpherical(instance, 9961ull + i, occPos, occCol, 0.25f))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CheckScenario16aCase(SmokeHarness &h, float fixedAlbedo, bool moving)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    QrDrawFrameIlluminationParams illumTruth = MakeW36FullStackIllum(h, 1u);
+    illumTruth.restirEnabled = QR_FALSE;
+    illumTruth.fixedAlbedo = fixedAlbedo;
+
+    QrDrawFrameIlluminationParams illumRestir = illumTruth;
+    illumRestir.restirEnabled = QR_TRUE;
+    illumRestir.restirCandidates = 8u;
+
+    auto uploadTruth = [&](uint32_t) -> bool {
+        return UploadOccludedBrightWallScene(h.Instance(), h.WhiteMat(), false);
+    };
+    auto uploadOccluded = [&](uint32_t) -> bool {
+        return UploadOccludedBrightWallScene(h.Instance(), h.WhiteMat(), true);
+    };
+
+    Rgba16fImage imgTruth, imgRestirPrev, imgRestirCur;
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetEyeStepY(moving ? 0.14f : 0.0f);
+    const bool ok =
+        h.RunFramesAndCapture(10u, eye, &illumTruth, kWidth, kHeight, false, uploadTruth, imgTruth) &&
+        h.RunFramesAndCapture(12u, eye, &illumRestir, kWidth, kHeight, false, uploadOccluded, imgRestirPrev) &&
+        h.RunFramesAndCapture(1u, eye, &illumRestir, kWidth, kHeight, false, uploadOccluded, imgRestirCur);
+    h.SetEyeStepY(0.0f);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats sTruth = AnalyzeRoi(imgTruth, 140u, 220u, 500u, 330u);
+    const RoiStats sRes = AnalyzeRoi(imgRestirCur, 140u, 220u, 500u, 330u);
+    const TemporalDiffStats diff = AnalyzeTemporalDiffRoi(imgRestirPrev, imgRestirCur, 140u, 220u, 500u, 330u);
+    const double relErr = std::fabs(sRes.meanLum - sTruth.meanLum) / std::max(sTruth.meanLum, 1e-4);
+
+    std::printf("Scenario 16a (PreReuseVis alb=%.1f mov=%u): truth=%.4f restir=%.4f relErr=%.1f%% salt=%.2f dtMean=%.4f\n",
+                fixedAlbedo, moving ? 1u : 0u, sTruth.meanLum, sRes.meanLum,
+                relErr * 100.0, sRes.maxImpulseRatio, diff.meanAbsLumDiff);
+
+    return Require(sTruth.meanLum > 0.05 && sRes.meanLum > 0.05 && relErr < 0.15,
+                   "Scenario 16a pre-reuse visibility keeps ReSTIR unbiased next to bright occluded lights") &&
+           Require(sRes.maxImpulseRatio < 1.35 && diff.nonFiniteCount == 0u &&
+                       (moving || diff.meanAbsLumDiff < 0.015),
+                   "Scenario 16a pre-reuse visibility + current-frame spatial reuse stays noise-free");
+}
+
+bool CheckScenario16aFreshDisocclusion(SmokeHarness &h)
+{
+    const float farEye[3] = { 360.0f, 0.2f, 1.3f };
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.restirEnabled = QR_TRUE;
+    illum.restirCandidates = 8u;
+    illum.fixedAlbedo = 0.5f;
+
+    auto uploadMultiLightRoom = [&](uint32_t) -> bool {
+        const float col[3] = { 2.4f, 2.2f, 2.0f };
+        for (uint32_t i = 0; i < 8u; i++)
+        {
+            const float x = -2.2f + 1.46f * float(i % 4u);
+            const float y = (i < 4u) ? 2.2f : 5.4f;
+            const float pos[3] = { x, y, 2.5f };
+            if (!UploadSpherical(h.Instance(), 9965ull + i, pos, col, 0.18f))
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    Rgba16fImage imgFar, imgFresh, imgConv;
+    h.SetSuppressAutoEyeJitter(true);
+    const bool ok =
+        h.RunFramesAndCapture(2u, farEye, &illum, kWidth, kHeight, false, uploadMultiLightRoom, imgFar) &&
+        h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadMultiLightRoom, imgFresh) &&
+        h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, uploadMultiLightRoom, imgConv);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats sFresh = AnalyzeRoi(imgFresh, 140u, 220u, 500u, 330u);
+    const RoiStats sConv = AnalyzeRoi(imgConv, 140u, 220u, 500u, 330u);
+    const double relErr = std::fabs(sFresh.meanLum - sConv.meanLum) / std::max(sConv.meanLum, 1e-4);
+    std::printf("Scenario 16a (FreshDisocclusion CurFrameSpatial): fresh=%.4f (salt=%.2f) conv=%.4f relErr=%.1f%%\n",
+                sFresh.meanLum, sFresh.maxImpulseRatio, sConv.meanLum, relErr * 100.0);
+
+    return Require(sFresh.meanLum > 0.10 && sFresh.nonFiniteCount == 0u &&
+                       sFresh.maxImpulseRatio < 1.35 && relErr < 0.25,
+                   "Scenario 16a current-frame spatial reuse stabilizes fresh disocclusion on frame 1");
+}
+
+bool UploadOutdoorSunCourtyard(QrInstance instance, QrMaterial whiteMat, bool includeLocalLights)
+{
+    const float floorPts[4][3] = {
+        { 18.0f, -0.5f, 0.0f }, { 30.0f, -0.5f, 0.0f },
+        { 30.0f,  9.0f, 0.0f }, { 18.0f,  9.0f, 0.0f },
+    };
+    const float floorNorm[3] = { 0.0f, 0.0f, 1.0f };
+    const float floorCol[3] = { 0.65f, 0.65f, 0.65f };
+
+    const float backPts[4][3] = {
+        { 18.0f, 8.2f, 0.0f }, { 30.0f, 8.2f, 0.0f },
+        { 30.0f, 8.2f, 4.5f }, { 18.0f, 8.2f, 4.5f },
+    };
+    const float backNorm[3] = { 0.0f, -1.0f, 0.0f };
+    const float backCol[3] = { 0.58f, 0.58f, 0.60f };
+
+    // Left shadow awning shadows x < 24.0 while leaving x > 24.0 directly sunlit.
+    const float awningPts[4][3] = {
+        { 18.0f, 6.5f, 2.6f }, { 24.0f, 6.5f, 2.6f },
+        { 24.0f, -1.0f, 2.6f }, { 18.0f, -1.0f, 2.6f },
+    };
+    const float awningNorm[3] = { 0.0f, 0.0f, -1.0f };
+    const float awningCol[3] = { 0.45f, 0.45f, 0.48f };
+
+    if (!UploadDynamicQuad(instance, whiteMat, 0x4000000000009A20ull,
+                           QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                           floorPts, floorNorm, floorCol, 0.85f) ||
+        !UploadDynamicQuad(instance, whiteMat, 0x4000000000009A21ull,
+                           QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                           backPts, backNorm, backCol, 0.85f) ||
+        !UploadDynamicQuad(instance, whiteMat, 0x4000000000009A22ull,
+                           QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                           awningPts, awningNorm, awningCol, 0.85f))
+    {
+        return false;
+    }
+
+    const float sunDir[3] = { 0.0f, 0.55f, -0.835165f };
+    const float sunCol[3] = { 4.2f, 3.8f, 3.3f };
+    if (!UploadDirectionalSun(instance, 9970ull, sunDir, sunCol, 1.0f))
+    {
+        return false;
+    }
+
+    if (!includeLocalLights)
+    {
+        return true;
+    }
+
+    const float torchPos[3] = { 21.8f, 3.6f, 1.5f };
+    const float torchCol[3] = { 2.8f, 1.8f, 1.0f };
+    const float lampPos[3] = { 26.5f, 4.2f, 1.9f };
+    const float lampCol[3] = { 1.4f, 1.4f, 1.8f };
+    return UploadSpherical(instance, 9971ull, torchPos, torchCol, 0.18f) &&
+           UploadSpherical(instance, 9972ull, lampPos, lampCol, 0.18f);
+}
+
+bool CheckScenario16bSunCase(SmokeHarness &h, float fixedAlbedo, bool moving)
+{
+    const float eye[3] = { 24.0f, 0.2f, 1.4f };
+    QrDrawFrameIlluminationParams illumNee = MakeW36FullStackIllum(h, 1u);
+    illumNee.restirEnabled = QR_FALSE;
+    illumNee.fixedAlbedo = fixedAlbedo;
+
+    QrDrawFrameIlluminationParams illumRestir = illumNee;
+    illumRestir.restirEnabled = QR_TRUE;
+    illumRestir.restirCandidates = 8u;
+
+    auto uploadCourtyard = [&](uint32_t) -> bool {
+        return UploadOutdoorSunCourtyard(h.Instance(), h.WhiteMat(), true);
+    };
+
+    Rgba16fImage imgNee, imgResPrev, imgResCur;
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetEyeStepY(moving ? 0.12f : 0.0f);
+    const bool ok =
+        h.RunFramesAndCapture(10u, eye, &illumNee, kWidth, kHeight, false, uploadCourtyard, imgNee) &&
+        h.RunFramesAndCapture(14u, eye, &illumRestir, kWidth, kHeight, false, uploadCourtyard, imgResPrev) &&
+        h.RunFramesAndCapture(1u, eye, &illumRestir, kWidth, kHeight, false, uploadCourtyard, imgResCur);
+    h.SetEyeStepY(0.0f);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats neeSun = AnalyzeRoi(imgNee, 360u, 225u, 520u, 325u);
+    const RoiStats resSun = AnalyzeRoi(imgResCur, 360u, 225u, 520u, 325u);
+    const RoiStats neeShd = AnalyzeRoi(imgNee, 120u, 225u, 270u, 325u);
+    const RoiStats resShd = AnalyzeRoi(imgResCur, 120u, 225u, 270u, 325u);
+    const TemporalDiffStats shdDiff = AnalyzeTemporalDiffRoi(imgResPrev, imgResCur, 120u, 225u, 270u, 325u);
+
+    const double sunRelErr = std::fabs(resSun.meanLum - neeSun.meanLum) / std::max(neeSun.meanLum, 1e-4);
+    const double shdRelErr = std::fabs(resShd.meanLum - neeShd.meanLum) / std::max(neeShd.meanLum, 1e-4);
+
+    std::printf("Scenario 16b (SunReSTIR alb=%.1f mov=%u): sunlit %.4f vs %.4f (%.1f%%) | "
+                "shadowTorch %.4f vs %.4f (%.1f%%, dt=%.4f)\n",
+                fixedAlbedo, moving ? 1u : 0u, resSun.meanLum, neeSun.meanLum, sunRelErr * 100.0,
+                resShd.meanLum, neeShd.meanLum, shdRelErr * 100.0, shdDiff.meanAbsLumDiff);
+
+    return Require(resSun.meanLum > 0.10 && sunRelErr < 0.12,
+                   "Scenario 16b sunlit floor matches NEE reference with sun folded into ReSTIR") &&
+           Require(resShd.meanLum > 0.03 && shdRelErr < 0.18 && (moving || shdDiff.meanAbsLumDiff < 0.015),
+                   "Scenario 16b torch in sun shadow stays bright and flicker-free under ReSTIR") &&
+           Require(resSun.meanLum > resShd.meanLum * 1.35,
+                   "Scenario 16b sun shadow contrast is preserved");
+}
+
+bool UploadOutdoorSunPomPanel(QrInstance instance, QrMaterial pomMat)
+{
+    QrVertex verts[4] = {};
+    const float coords[4][3] = {
+        { 23.0f, 2.6f, 0.6f }, { 25.0f, 2.6f, 0.6f },
+        { 25.0f, 2.6f, 2.1f }, { 23.0f, 2.6f, 2.1f },
+    };
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 4.0f, 0.0f }, { 4.0f, 4.0f }, { 0.0f, 4.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(coords[i], 3, verts[i].position);
+        verts[i].normal[1] = -1.0f;
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = 0x4000000000009A30ull;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { 0.85f, 0.85f, 0.85f, 1.0f };
+    geom.layerColors[2] = { 1.0f, 1.0f, 0.14f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = pomMat;
+    geom.defaultRoughness = 0.75f;
+    MakeIdentityTransform(geom.transform);
+
+    const float sunDir[3] = { 0.0f, 0.55f, -0.835165f };
+    const float sunCol[3] = { 4.2f, 3.8f, 3.3f };
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload outdoor POM panel") &&
+           UploadDirectionalSun(instance, 9975ull, sunDir, sunCol, 1.0f);
+}
+
+bool CheckScenario16bSunContactAndBudget(SmokeHarness &h)
+{
+    const float eye[3] = { 24.0f, 0.2f, 1.4f };
+    QrDrawFrameIlluminationParams illumNee = MakeW36FullStackIllum(h, 1u);
+    illumNee.restirEnabled = QR_FALSE;
+    QrDrawFrameIlluminationParams illumRestir = illumNee;
+    illumRestir.restirEnabled = QR_TRUE;
+
+    auto uploadCourtyard = [&](uint32_t) -> bool {
+        return UploadOutdoorSunCourtyard(h.Instance(), h.WhiteMat(), true);
+    };
+    auto uploadSunPom = [&](uint32_t) -> bool {
+        return UploadOutdoorSunPomPanel(h.Instance(), h.PomMat());
+    };
+
+    QrFrameStats statsNee = {};
+    QrFrameStats statsRestir = {};
+    if (!h.CollectRayStats(eye, &illumNee, false, uploadCourtyard, statsNee) ||
+        !h.CollectRayStats(eye, &illumRestir, false, uploadCourtyard, statsRestir))
+    {
+        return false;
+    }
+
+    const uint32_t neeShadowDirect = statsNee.raysPerCategory[3];
+    const uint32_t restirShadowDirect = statsRestir.raysPerCategory[3];
+    std::printf("Scenario 16b (Sun Ray Budget 640x360): shadowDirect nee=%u -> restir=%u (%.1f%%) | total %u -> %u\n",
+                neeShadowDirect, restirShadowDirect,
+                100.0 * double(restirShadowDirect) / std::max(double(neeShadowDirect), 1.0),
+                statsNee.raysTotal, statsRestir.raysTotal);
+
+    QrDrawFrameIlluminationParams illumPomOff = illumRestir;
+    illumPomOff.ssdoEnabled = 0u;
+    illumPomOff.ssdoStrength = 0.0f;
+    QrDrawFrameIlluminationParams illumPomOn = illumRestir;
+    illumPomOn.ssdoEnabled = 1u;
+    illumPomOn.ssdoStrength = 1.0f;
+    illumPomOn.ssdoRadius = 0.45f;
+
+    Rgba16fImage pomOff, pomOn;
+    h.SetSuppressAutoEyeJitter(true);
+    const bool pomOk =
+        h.RunFramesAndCapture(10u, eye, &illumPomOff, kWidth, kHeight, false, uploadSunPom, pomOff) &&
+        h.RunFramesAndCapture(10u, eye, &illumPomOn, kWidth, kHeight, false, uploadSunPom, pomOn);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!pomOk)
+    {
+        return false;
+    }
+
+    const RoiStats sOff = AnalyzeRoi(pomOff, 240u, 110u, 400u, 235u);
+    const RoiStats sOn = AnalyzeRoi(pomOn, 240u, 110u, 400u, 235u);
+    std::printf("Scenario 16b (Sun-Only POM Contact ReSTIR): off=%.4f -> on=%.4f\n", sOff.meanLum, sOn.meanLum);
+
+    return Require(neeShadowDirect > 0u && restirShadowDirect < uint32_t(double(neeShadowDirect) * 0.85),
+                   "Scenario 16b folding sun into ReSTIR cuts direct shadow rays vs unconditional sun") &&
+           Require(sOff.meanLum > 0.15 && sOn.meanLum < sOff.meanLum - 0.015,
+                   "Scenario 16b sun-only Relief POM keeps contact shadow darkening under ReSTIR");
+}
+
+bool UploadDenseIndoor32Lights(QrInstance instance)
+{
+    const float col[3] = { 1.8f, 1.6f, 1.4f };
+    for (uint32_t i = 0; i < 32u; i++)
+    {
+        const float x = -2.6f + 0.74f * float(i % 8u);
+        const float y = 1.0f + 1.8f * float(i / 8u);
+        const float pos[3] = { x, y, 2.7f };
+        if (!UploadSpherical(instance, 9980ull + i, pos, col, 0.14f))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename UploadFn>
+bool MeasureDirectPassAtSize(SmokeHarness &h, const float eye[3],
+                             const QrDrawFrameIlluminationParams &illum,
+                             uint32_t w, uint32_t hRes,
+                             UploadFn &&uploadFn,
+                             QrIdTech8GpuTimings &outTimings)
+{
+    Rgba16fImage dummyImg;
+    return h.RunFramesAndCapture(8u, eye, &illum, w, hRes, false, uploadFn, dummyImg) &&
+           CheckQr(qrGetIdTech8GpuTimings(h.Instance(), &outTimings), "get high-res ReSTIR timings");
+}
+
+bool CheckScenario16cHighResDirectTiming(SmokeHarness &h)
+{
+    static constexpr uint32_t kHighW = 1920u;
+    static constexpr uint32_t kHighH = 1080u;
+    const float eye[3] = { 24.0f, 0.2f, 1.4f };
+    const float indoorEye[3] = { 0.0f, 0.2f, 1.3f };
+    const QrDrawFrameIlluminationParams illumSync = MakeW36FullStackIllum(h, 0u);
+    const QrDrawFrameIlluminationParams illumAsync = MakeW36FullStackIllum(h, 1u);
+    QrDrawFrameIlluminationParams illumNeeSync = illumSync;
+    illumNeeSync.restirEnabled = QR_FALSE;
+
+    auto uploadCourtyard = [&](uint32_t) -> bool {
+        return UploadOutdoorSunCourtyard(h.Instance(), h.WhiteMat(), true);
+    };
+    auto uploadDenseIndoor = [&](uint32_t) -> bool {
+        return UploadDenseIndoor32Lights(h.Instance());
+    };
+
+    // Measure GPU pass timings WITHOUT QR_DEBUG_DRAW_STATS_BIT (avoids global atomic contention
+    // in rayStatsAdd skewing GPU pass durations), then collect exact ray counts separately.
+    QrIdTech8GpuTimings neeSyncTimings = {};
+    QrIdTech8GpuTimings syncTimings = {};
+    QrIdTech8GpuTimings asyncTimings = {};
+    QrIdTech8GpuTimings indoorSyncTimings = {};
+    const bool timed =
+        MeasureDirectPassAtSize(h, eye, illumNeeSync, kHighW, kHighH, uploadCourtyard, neeSyncTimings) &&
+        MeasureDirectPassAtSize(h, eye, illumSync, kHighW, kHighH, uploadCourtyard, syncTimings) &&
+        MeasureDirectPassAtSize(h, eye, illumAsync, kHighW, kHighH, uploadCourtyard, asyncTimings) &&
+        MeasureDirectPassAtSize(h, indoorEye, illumSync, kHighW, kHighH, uploadDenseIndoor, indoorSyncTimings);
+    if (!timed)
+    {
+        return false;
+    }
+
+    QrFrameStats highNeeStats = {};
+    QrFrameStats highStats = {};
+    QrFrameStats indoorStats = {};
+    Rgba16fImage restoreImg;
+    const bool counted =
+        h.CollectRayStatsAtSize(eye, &illumNeeSync, kHighW, kHighH, false, uploadCourtyard, highNeeStats) &&
+        h.CollectRayStatsAtSize(eye, &illumAsync, kHighW, kHighH, false, uploadCourtyard, highStats) &&
+        h.CollectRayStatsAtSize(indoorEye, &illumSync, kHighW, kHighH, false, uploadDenseIndoor, indoorStats) &&
+        h.RunFramesAndCapture(2u, eye, &illumAsync, kWidth, kHeight, false, uploadCourtyard, restoreImg);
+    if (!counted)
+    {
+        return false;
+    }
+
+    std::printf("Scenario 16c (HighRes %ux%u Sun+Local): "
+                "NEE direct=%.2fms (shadowDirect=%u) | "
+                "ReSTIR sync direct=%.2fms frame=%.2fms | "
+                "ReSTIR async direct=%.2fms frame=%.2fms (shadowDirect=%u, %.1f%%)\n",
+                kHighW, kHighH,
+                neeSyncTimings.directRestirMs, highNeeStats.raysPerCategory[3],
+                syncTimings.directRestirMs, syncTimings.frameTotalMs,
+                asyncTimings.directRestirMs, asyncTimings.frameTotalMs,
+                highStats.raysPerCategory[3],
+                100.0 * double(highStats.raysPerCategory[3]) / std::max(double(highNeeStats.raysPerCategory[3]), 1.0));
+    std::printf("Scenario 16c (HighRes %ux%u 32-Light Indoor): "
+                "ReSTIR sync direct=%.2fms frame=%.2fms shadowDirect=%u\n",
+                kHighW, kHighH,
+                indoorSyncTimings.directRestirMs, indoorSyncTimings.frameTotalMs,
+                indoorStats.raysPerCategory[3]);
+
+    const bool timingsValid = syncTimings.valid == QR_TRUE && asyncTimings.valid == QR_TRUE &&
+                              std::isfinite(syncTimings.directRestirMs) && syncTimings.directRestirMs > 0.0f;
+    const bool raysReduced = highStats.raysPerCategory[3] > 0u &&
+                             highStats.raysPerCategory[3] < uint32_t(double(highNeeStats.raysPerCategory[3]) * 0.85);
+    return Require(timingsValid && raysReduced,
+                   "Scenario 16c high-res 1920x1080 Direct ReSTIR reports valid timing and reduced direct shadow rays");
+}
+
+bool RunScenario16DirectRestirVisSpatialSun(SmokeHarness &h)
+{
+    return CheckScenario16aCase(h, 0.0f, false) &&
+           CheckScenario16aCase(h, 0.5f, false) &&
+           CheckScenario16aCase(h, 0.5f, true) &&
+           CheckScenario16aFreshDisocclusion(h) &&
+           CheckScenario16bSunCase(h, 0.0f, false) &&
+           CheckScenario16bSunCase(h, 0.5f, false) &&
+           CheckScenario16bSunCase(h, 0.5f, true) &&
+           CheckScenario16bSunContactAndBudget(h) &&
+           CheckScenario16cHighResDirectTiming(h) &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 16 zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -3677,6 +4155,7 @@ int main(int argc, char **argv)
         RunScenario13W33PomSsdoAndContactShadows,
         RunScenario14W35LocalVolumeStreamingTeleportAndObb,
         RunScenario15W36AsyncSkySplitTimingsAndLazyVram,
+        RunScenario16DirectRestirVisSpatialSun,
     };
 
     bool ok = true;

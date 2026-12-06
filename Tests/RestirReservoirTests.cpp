@@ -364,6 +364,169 @@ void TestDespawnedDlightPartitionDropClamp()
           "narrow spotlight missed by canonical must preserve W == 4.0");
 }
 
+void TestPreReuseCanonicalOcclusionUnbiasedPairwiseMis()
+{
+    // Pixel q sees light 1 (visible, target = 2.0) while light 0 (bright, target = 20.0) is
+    // occluded at q. Neighbor n sees the same visibility (light 0 occluded, light 1 visible).
+    // With canonical visibility tested BEFORE reuse, drawing light 0 produces a valid-zero
+    // canonical reservoir (sampleCount = M, weightSum = 0), and Pairwise MIS must remain
+    // unbiased (expected visible integral == 2.0) and never let occluded light 0 beat visible 1.
+    const float p[2] = { 20.0f, 2.0f };
+    const float vis[2] = { 0.0f, 1.0f };
+    const float pdf = 0.5f;
+
+    float expectedVisible = 0.0f;
+    for (uint32_t d = 0u; d < 2u; d++)
+    {
+        for (uint32_t n = 0u; n < 2u; n++)
+        {
+            qray::RestirReservoir canonical;
+            qray::RestirAddSample(canonical, d, p[d] / pdf, p[d], 0.0f);
+            if (vis[d] == 0.0f)
+            {
+                canonical.lightIndex = qray::kRestirLightIndexNone;
+                canonical.weightSum = 0.0f;
+                canonical.selectedTarget = 0.0f;
+            }
+
+            qray::RestirReservoir neighbor;
+            qray::RestirAddSample(neighbor, n, p[n] / pdf, p[n], 0.0f);
+            if (vis[n] == 0.0f)
+            {
+                neighbor.lightIndex = qray::kRestirLightIndexNone;
+                neighbor.weightSum = 0.0f;
+                neighbor.selectedTarget = 0.0f;
+            }
+
+            const float targetAtCur = qray::RestirIsUsable(neighbor) ? p[neighbor.lightIndex] : 0.0f;
+            const float canonAtNbr = qray::RestirIsUsable(canonical) ? p[canonical.lightIndex] : 0.0f;
+            qray::RestirMerge(canonical, neighbor, targetAtCur, canonAtNbr, 0.5f);
+
+            if (vis[d] == 0.0f && vis[n] > 0.0f)
+            {
+                CHECK(qray::RestirIsUsable(canonical) && canonical.lightIndex == 1u,
+                      "occluded canonical must yield to visible neighbor under pre-reuse visibility");
+            }
+            const float estimate = qray::RestirIsUsable(canonical)
+                ? (qray::RestirWeight(canonical) * p[canonical.lightIndex])
+                : 0.0f;
+            expectedVisible += 0.25f * estimate;
+        }
+    }
+
+    CHECK(NearlyEqual(expectedVisible, p[1], 1e-4f),
+          "pre-reuse canonical visibility + Pairwise MIS must recover exact visible integral (got %.5f)",
+          expectedVisible);
+}
+
+float EvalSunMixPairwiseMisExpectation(const float localDest[2], const float localNbr[2],
+                                       float sunDest, float sunNbr, float alpha)
+{
+    const float localPdf = 0.5f;
+    const float nbrAlpha = 0.5f;
+    float misExpectation = 0.0f;
+    for (uint32_t dLoc = 0u; dLoc < 2u; dLoc++)
+    {
+        for (int dBranch = 0; dBranch < 2; dBranch++)
+        {
+            const float pD = 0.5f * (dBranch == 0 ? alpha : (1.0f - alpha));
+            qray::RestirReservoir destBase;
+            qray::RestirAddSample(destBase, dLoc + 1u, localDest[dLoc] / localPdf, localDest[dLoc], 0.0f);
+            qray::RestirMixSunCandidate(destBase, 0u, sunDest, alpha, dBranch == 0 ? 0.0f : 0.9999f);
+
+            for (uint32_t nLoc = 0u; nLoc < 2u; nLoc++)
+            {
+                for (int nBranch = 0; nBranch < 2; nBranch++)
+                {
+                    const float pN = 0.5f * (nBranch == 0 ? nbrAlpha : (1.0f - nbrAlpha));
+                    qray::RestirReservoir nbr;
+                    qray::RestirAddSample(nbr, nLoc + 1u, localNbr[nLoc] / localPdf, localNbr[nLoc], 0.0f);
+                    qray::RestirMixSunCandidate(nbr, 0u, sunNbr, nbrAlpha, nBranch == 0 ? 0.0f : 0.9999f);
+
+                    qray::RestirReservoir merged = destBase;
+                    const float targetAtDest = (nbr.lightIndex == 0u) ? sunDest : localDest[nbr.lightIndex - 1u];
+                    const float canonAtNbr = (merged.lightIndex == 0u) ? sunNbr : localNbr[merged.lightIndex - 1u];
+                    qray::RestirMerge(merged, nbr, targetAtDest, canonAtNbr, 0.0f);
+                    misExpectation += pD * pN * (merged.weightSum / float(merged.sampleCount));
+                }
+            }
+        }
+    }
+    return misExpectation;
+}
+
+void TestSunCandidateDefensiveMixUnbiased()
+{
+    // Local light 1 (target = 2.0, pdf = 0.5) + local light 2 (target = 4.0, pdf = 0.5) +
+    // deterministic directional sun 0 (target = 18.0). Exact integral = 24.0.
+    // Mixing sun with ANY probability alpha in (0, 1) must keep both single-pixel expectation
+    // and Pairwise MIS across mismatched domains strictly unbiased.
+    const float localDest[2] = { 2.0f, 4.0f };
+    const float localNbr[2] = { 5.0f, 1.0f };
+    const float sunDest = 18.0f;
+    const float sunNbr = 6.0f;
+    const float localPdf = 0.5f;
+    const float exactDest = sunDest + localDest[0] + localDest[1];
+
+    const float alphas[5] = { 0.10f, 0.12f, 0.50f, 0.85f, 0.90f };
+    for (float alpha : alphas)
+    {
+        float singlePixelExpectation = 0.0f;
+        for (uint32_t j = 0u; j < 2u; j++)
+        {
+            qray::RestirReservoir rSun;
+            qray::RestirAddSample(rSun, j + 1u, localDest[j] / localPdf, localDest[j], 0.0f);
+            qray::RestirMixSunCandidate(rSun, 0u, sunDest, alpha, 0.0f);
+            CHECK(rSun.lightIndex == 0u && NearlyEqual(qray::RestirWeight(rSun), 1.0f / alpha),
+                  "sun branch must select sun with W = 1 / alpha");
+
+            qray::RestirReservoir rLoc;
+            qray::RestirAddSample(rLoc, j + 1u, localDest[j] / localPdf, localDest[j], 0.0f);
+            qray::RestirMixSunCandidate(rLoc, 0u, sunDest, alpha, 0.9999f);
+            CHECK(rLoc.lightIndex == j + 1u &&
+                      NearlyEqual(qray::RestirWeight(rLoc), 1.0f / (localPdf * (1.0f - alpha))),
+                  "local branch must scale W by 1 / (1 - alpha)");
+
+            singlePixelExpectation += 0.5f * (alpha * qray::RestirWeight(rSun) * sunDest +
+                                              (1.0f - alpha) * qray::RestirWeight(rLoc) * localDest[j]);
+        }
+        CHECK(NearlyEqual(singlePixelExpectation, exactDest, 1e-4f),
+              "sun defensive mix must be unbiased for alpha=%.2f (got %.5f vs %.5f)",
+              alpha, singlePixelExpectation, exactDest);
+
+        const float misExpectation = EvalSunMixPairwiseMisExpectation(localDest, localNbr, sunDest, sunNbr, alpha);
+        CHECK(NearlyEqual(misExpectation, exactDest, 1e-3f),
+              "sun defensive mix + Pairwise MIS must be unbiased for alpha=%.2f (got %.5f vs %.5f)",
+              alpha, misExpectation, exactDest);
+    }
+
+    // Sun-only scene (0 local lights): must yield W == 1.0 deterministically.
+    qray::RestirReservoir sunOnly;
+    qray::RestirMixSunCandidate(sunOnly, 0u, 12.0f, 1.0f, 0.5f);
+    CHECK(sunOnly.lightIndex == 0u && sunOnly.sampleCount == 1u && NearlyEqual(qray::RestirWeight(sunOnly), 1.0f),
+          "sun-only reservoir must have deterministic W == 1.0");
+}
+
+void TestUnoccludedMeanPartitionDropClamp()
+{
+    // 1. Multi-light room (20 equal lights of target = 1.0, total integral = 20.0):
+    //    canonical drew an OCCLUDED light (weightSum = 0 after pre-reuse visibility),
+    //    but unoccludedMeanW == 20.0. History holding visible light (W = 20.0) must NOT be crushed.
+    qray::RestirReservoir multiHistory = MakeReservoir(4u, 16u, 16.0f * 20.0f, 1.0f);
+    const qray::RestirReservoir occludedCanon = MakeReservoir(qray::kRestirLightIndexNone, 8u, 0.0f, 0.0f);
+    qray::RestirClampHistoryPartitionDropWithMean(multiHistory, occludedCanon, 20.0f, 1.0f);
+    CHECK(NearlyEqual(qray::RestirWeight(multiHistory), 20.0f),
+          "occluded canonical in multi-light room must not crush visible history using unoccludedMeanW");
+
+    // 2. Muzzle flash despawned (unoccludedMeanW dropped to dim fill 0.24) while canonical also
+    //    happened to be occluded: history carrying old flash weight (W = 168) MUST still be clamped.
+    qray::RestirReservoir flashHistory = MakeReservoir(1u, 16u, 16.0f * 0.24f * 168.0f, 0.24f);
+    qray::RestirClampHistoryPartitionDropWithMean(flashHistory, occludedCanon, 0.24f, 0.24f);
+    CHECK(qray::RestirWeight(flashHistory) <= 6.01f,
+          "despawned muzzle flash must still be clamped when canonical is occluded (got W=%.2f)",
+          qray::RestirWeight(flashHistory));
+}
+
 } // namespace
 
 int main()
@@ -385,6 +548,9 @@ int main()
     TestDenseCellHighWeightAnd64Candidates();
     TestHistoryPrevToCurRemap();
     TestDespawnedDlightPartitionDropClamp();
+    TestPreReuseCanonicalOcclusionUnbiasedPairwiseMis();
+    TestSunCandidateDefensiveMixUnbiased();
+    TestUnoccludedMeanPartitionDropClamp();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

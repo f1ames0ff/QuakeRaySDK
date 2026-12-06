@@ -52,6 +52,8 @@ namespace
 // engine's SBT indices are fixed, so `RtMiss` has to fill index 0 for the shadow miss to stay at
 // index 1.
 const char *const RAYGEN_SHADER_FILE_NAME = "RtRaygenDirect.rgen.spv";
+// Direct ReSTIR dispatch 1 of 2: initial candidates, canonical shadow test, temporal reuse.
+const char *const RESTIR_INITIAL_SHADER_FILE_NAME = "RtRaygenDirectInitial.rgen.spv";
 const char *const MISS_SHADER_FILE_NAME = "RtMiss.rmiss.spv";
 const char *const SHADOW_MISS_SHADER_FILE_NAME = "RtMissShadowCheck.rmiss.spv";
 const char *const CLOSEST_HIT_SHADER_FILE_NAME = "RtClsOpaque.rchit.spv";
@@ -68,6 +70,7 @@ const char *const ANY_HIT_SHADOW_SHADER_FILE_NAME = "RtAlphaTestShadow.rahit.spv
 // (instanceShaderBindingTableRecordOffset 0/1, ASManager.cpp:976-991). The names carry this
 // module's prefix so a message or a capture can tell the two pipelines' groups apart.
 const char *const RAYGEN_EXPORT_NAME = "RhiRtDirectRGen";
+const char *const RESTIR_INITIAL_EXPORT_NAME = "RhiRtDirectRestirInitialRGen";
 const char *const MISS_EXPORT_NAME = "RhiRtDirectRMiss";
 const char *const SHADOW_MISS_EXPORT_NAME = "RhiRtDirectRMissShadow";
 const char *const HIT_GROUP_OPAQUE_EXPORT_NAME = "RhiRtDirectRClsOpaque";
@@ -449,6 +452,8 @@ RhiRtDirectPass::~RhiRtDirectPass()
     // both are reference-counted and the order below only documents the dependency.
     shaderTable = nullptr;
     pipeline = nullptr;
+    restirInitialShaderTable = nullptr;
+    restirInitialPipeline = nullptr;
 
     for (Target &target : targets)
     {
@@ -528,6 +533,7 @@ RhiRtDirectPass::~RhiRtDirectPass()
     shadowMissShader = nullptr;
     missShader = nullptr;
     raygenShader = nullptr;
+    restirInitialShader = nullptr;
 }
 
 bool RhiRtDirectPass::ValidateCreateBaseInputs()
@@ -610,6 +616,7 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
     }
 
     if (!LoadShader(RAYGEN_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, raygenShader) ||
+        !LoadShader(RESTIR_INITIAL_SHADER_FILE_NAME, nvrhi::ShaderType::RayGeneration, restirInitialShader) ||
         !LoadShader(MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, missShader) ||
         !LoadShader(SHADOW_MISS_SHADER_FILE_NAME, nvrhi::ShaderType::Miss, shadowMissShader) ||
         !LoadShader(CLOSEST_HIT_SHADER_FILE_NAME, nvrhi::ShaderType::ClosestHit, closestHitShader) ||
@@ -689,7 +696,6 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
     textureTable->TrackPendingTextures(pCommandList);
 
     nvrhi::rt::State state;
-    state.setShaderTable(shaderTable);
     state.addBindingSet(target.tlasSet);                          // 0
     state.addBindingSet(target.framebufferSet);                   // 1
     state.addBindingSet(target.uniformSet);                       // 2
@@ -704,10 +710,25 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex)); // 11
     state.addBindingSet(cloudShadowBinding.GetSet());             // 12
 
-    pCommandList->setRayTracingState(state);
-
     nvrhi::rt::DispatchRaysArguments args;
     args.setDimensions(width, height, 1);
+
+    // Direct ReSTIR runs as two dispatches over the same sets: the initial/temporal raygen writes
+    // the intermediate reservoir slot (reading the previous frame's final slot), then the main
+    // raygen reuses current-frame neighbours from that slot and writes the final one. The UAV
+    // barrier on the reservoirs between them is what makes the spatial reads see this frame.
+    if (restirEnabled && restirReservoir != nullptr && restirInitialShaderTable != nullptr)
+    {
+        state.setShaderTable(restirInitialShaderTable);
+        pCommandList->setRayTracingState(state);
+        pCommandList->dispatchRays(args);
+
+        pCommandList->setBufferState(restirReservoir, nvrhi::ResourceStates::UnorderedAccess);
+        pCommandList->commitBarriers();
+    }
+
+    state.setShaderTable(shaderTable);
+    pCommandList->setRayTracingState(state);
     pCommandList->dispatchRays(args);
 
     if (!gbuffersPreTransitioned)
@@ -2334,6 +2355,13 @@ bool RhiRtDirectPass::CreateRayTracingPipelines()
                                  framebufferLayout, pipeline, shaderTable))
     {
         LogMessage(print, "Warning: RHI: failed to create the direct RT pass pipeline or shader table");
+        return false;
+    }
+
+    if (!BuildRayTracingPipeline(restirInitialShader, RESTIR_INITIAL_EXPORT_NAME,
+                                 framebufferLayout, restirInitialPipeline, restirInitialShaderTable))
+    {
+        LogMessage(print, "Warning: RHI: failed to create the direct ReSTIR initial pipeline or shader table");
         return false;
     }
 
