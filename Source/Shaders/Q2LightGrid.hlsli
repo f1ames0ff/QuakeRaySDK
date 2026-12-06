@@ -95,11 +95,89 @@ uint q2GetLightGridLight(const int gridCell, const uint slot)
     return id & Q2_LIGHT_GRID_ID_INDEX_MASK;
 }
 
+uint q2LightGridTailHash(uint v)
+{
+    v ^= v >> 16u;
+    v *= 0x7feb352du;
+    v ^= v >> 15u;
+    v *= 0x846ca68bu;
+    v ^= v >> 16u;
+    return v;
+}
+
+// Tail-pool cell (CmBuildLightGrid q2WriteGridTailPool): draws one tail light per (cell, frame)
+// from the stored score prefix sums. Every caller of the frame sees the same light for the cell and
+// the draw changes every frame, which is the decorrelation the per-frame grid rebuild used to buy.
+// The selection probability is (P[i] - P[i-1]) / P[n-1] of the stored prefixes, so the returned
+// inverse probability matches the draw exactly.
+bool q2ReadLightGridTailPool(const uint cell, const uint encoded, out uint outLightIndex, out float outTailInvProb)
+{
+    outLightIndex = uint(LIGHT_INDEX_NONE);
+    outTailInvProb = 0.0;
+
+    if ((encoded & 0xC0000000u) != 0x40000000u)
+    {
+        return false;
+    }
+
+    const uint poolBase = encoded & 0x3FFFFu;
+    const uint count = ((encoded >> 18u) & 0xFFFu) + 1u;
+    if (count > 3968u || poolBase + count > uint(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY))
+    {
+        return false;
+    }
+
+    const uint first = uint(Q2_LIGHT_GRID_TAIL_POOL_BASE) + 4u + 2u * poolBase;
+    const float total = asfloat(q2LightGridIds[first + 2u * (count - 1u) + 1u]);
+    if (!(total > 0.0) || !isfinite(total))
+    {
+        return false;
+    }
+
+    const uint h = q2LightGridTailHash(cell ^ (globalUniform.frameId * 0x9e3779b9u) ^ 0x6a09e667u);
+    const float target = float(h >> 8u) * (1.0 / 16777216.0) * total;
+
+    uint lo = 0u;
+    uint hi = count - 1u;
+    while (lo < hi)
+    {
+        const uint mid = (lo + hi) >> 1u;
+        if (asfloat(q2LightGridIds[first + 2u * mid + 1u]) > target)
+        {
+            hi = mid;
+        }
+        else
+        {
+            lo = mid + 1u;
+        }
+    }
+
+    const float prefixHi = asfloat(q2LightGridIds[first + 2u * lo + 1u]);
+    const float prefixLo = (lo > 0u) ? asfloat(q2LightGridIds[first + 2u * (lo - 1u) + 1u]) : 0.0;
+    const float score = prefixHi - prefixLo;
+    const uint li = q2LightGridIds[first + 2u * lo] & 0xFFFFu;
+    if (!(score > 0.0) || li >= uint(LIGHT_INDEX_NONE))
+    {
+        return false;
+    }
+
+    outLightIndex = li;
+    outTailInvProb = total / score;
+    return true;
+}
+
 bool q2TryReadLightGridTail(const uint cell, out uint outLightIndex, out float outBeta, out float outTailInvProb)
 {
     const ShLightGridTail tail = q2LightGridTail[cell];
     const uint li = tail.packedIndexAndBeta & 0xFFFFu;
     const float beta = float(tail.packedIndexAndBeta >> 16u) * (1.0 / 65535.0);
+
+    if (li == uint(Q2_LIGHT_GRID_TAIL_POOL_SENTINEL) && beta > 0.0 &&
+        q2ReadLightGridTailPool(cell, asuint(tail.tailInvProb), outLightIndex, outTailInvProb))
+    {
+        outBeta = beta;
+        return true;
+    }
 
     if (li >= uint(LIGHT_INDEX_NONE) || !(beta > 0.0) || !(tail.tailInvProb > 0.0))
     {

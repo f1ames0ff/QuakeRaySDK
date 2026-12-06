@@ -25,6 +25,7 @@
 #include <cstring>
 
 #include "Generated/ShaderCommonC.h"
+#include "LightBudget.h"
 #include "LightShaftMath.h"
 #include "QrException.h"
 #include "Utils.h"
@@ -756,9 +757,6 @@ qray::LightManager::LightManager(
     , regLightCount_Prev(0)
     , dirLightCount(0)
     , dirLightCount_Prev(0)
-    , descSetLayout(VK_NULL_HANDLE)
-    , descPool(VK_NULL_HANDLE)
-    , descSets{}
 {
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
@@ -777,11 +775,9 @@ qray::LightManager::LightManager(
                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                              "Q2 light list offsets");
 
-    lightListLights = std::make_shared<AutoBuffer>(device, _allocator);
-    lightListLights->Create(sizeof(uint32_t) * Q2_MAX_CLUSTERS * Q2_LIGHT_LIST_MAX_PER_CELL,
-                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                            "Q2 light list lights");
+    listAllocator = _allocator;
+    listLightsCapacity = kStubClusterListWords;
+    lightListLights = CreateClusterListBuffer(sizeof(uint32_t) * listLightsCapacity, "Q2 light list lights", nullptr);
 
     lightListTailOffsets = std::make_shared<AutoBuffer>(device, _allocator);
     lightListTailOffsets->Create(sizeof(uint32_t) * (Q2_MAX_CLUSTERS + 1 + Q2_MAX_CLUSTERS),
@@ -789,11 +785,16 @@ qray::LightManager::LightManager(
                                      VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                                  "Q2 light list tail offsets");
 
-    lightListTailEntries = std::make_shared<AutoBuffer>(device, _allocator);
-    lightListTailEntries->Create(sizeof(ShQ2LightTail) * Q2_LIGHT_LIST_TAIL_CAPACITY,
-                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                     VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                                 "Q2 light list tail entries");
+    tailEntriesCapacity = kStubClusterTailEntries;
+    lightListTailEntries =
+        CreateClusterListBuffer(sizeof(ShQ2LightTail) * tailEntriesCapacity, "Q2 light list tail entries", nullptr);
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        memset(lightListOffsets->GetMapped(i), 0, sizeof(uint32_t) * (Q2_MAX_CLUSTERS + 1));
+        memset(lightListTailOffsets->GetMapped(i), 0, sizeof(uint32_t) * (2 * Q2_MAX_CLUSTERS + 1));
+    }
+    lightListZeroClearPending = true;
 
     statsAllocator = _allocator;
     lightStatsStub.Init(_allocator, 256,
@@ -823,17 +824,7 @@ qray::LightManager::LightManager(
     CreateLightGridBuffers(_allocator);
 }
 
-qray::LightManager::~LightManager()
-{
-    if (descSetLayout != VK_NULL_HANDLE)
-    {
-        vkDestroyDescriptorSetLayout(device, descSetLayout, nullptr);
-    }
-    if (descPool != VK_NULL_HANDLE)
-    {
-        vkDestroyDescriptorPool(device, descPool, nullptr);
-    }
-}
+qray::LightManager::~LightManager() = default;
 
 void qray::LightManager::AddLightShaft(const LightShaft &shaft)
 {
@@ -931,8 +922,8 @@ void qray::LightManager::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameInde
 
     std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(frameIndex)),
                 kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
-    std::fill_n(static_cast<uint32_t *>(curToPrevIndex->GetMapped(frameIndex)),
-                kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
+
+    ReleaseRetiredListBuffers();
 }
 
 void qray::LightManager::Reset()
@@ -948,11 +939,14 @@ void qray::LightManager::Reset()
         registryGeneration[i] = 1;
 
         publishedListValid[i] = false;
+        publishedListWords[i] = 0;
         publishedLightOrder[i].clear();
         publishedLightIndex[i].clear();
         publishedTailWords[i] = 0;
         publishedTailClusters[i] = 0;
         lightListCopyPending[i] = false;
+        memset(lightListOffsets->GetMapped(i), 0, sizeof(uint32_t) * (Q2_MAX_CLUSTERS + 1));
+        memset(lightListTailOffsets->GetMapped(i), 0, sizeof(uint32_t) * (2 * Q2_MAX_CLUSTERS + 1));
 
         memset(clusterSkyVis->GetMapped(i), 0xFF, sizeof(uint32_t) * CLUSTER_SKY_VIS_WORD_COUNT);
         clusterSkyVisCopyPending[i] = true;
@@ -961,15 +955,31 @@ void qray::LightManager::Reset()
 
         std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(i)),
                     kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
-        std::fill_n(static_cast<uint32_t *>(curToPrevIndex->GetMapped(i)),
-                    kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
     }
 
     dtalMemberCount = 0;
 
     deviceListValid = false;
+    deviceListWords = 0;
+    lightListZeroClearPending = true;
 
-    statsClusterTarget = Q2_MAX_CLUSTERS;
+    // A new map starts from the stub lists again; the grown ones are retired, not destroyed, since
+    // frames in flight may still read them.
+    if (listLightsCapacity != kStubClusterListWords)
+    {
+        retiredListBuffers.push_back({ lightListLights, MAX_FRAMES_IN_FLIGHT + 1u });
+        listLightsCapacity = kStubClusterListWords;
+        lightListLights = CreateClusterListBuffer(sizeof(uint32_t) * listLightsCapacity, "Q2 light list lights", nullptr);
+    }
+    if (tailEntriesCapacity != kStubClusterTailEntries)
+    {
+        retiredListBuffers.push_back({ lightListTailEntries, MAX_FRAMES_IN_FLIGHT + 1u });
+        tailEntriesCapacity = kStubClusterTailEntries;
+        lightListTailEntries = CreateClusterListBuffer(sizeof(ShQ2LightTail) * tailEntriesCapacity,
+                                                       "Q2 light list tail entries", nullptr);
+    }
+
+    statsClusterTarget = 0u;
     memset(statsClusterCleared, 0, sizeof(statsClusterCleared));
 
     regLightCount_Prev = regLightCount = 0;
@@ -1485,6 +1495,9 @@ qray::LightManager::Buffers qray::LightManager::GetBuffers() const
         lightGridObbs->GetDeviceLocal(),
         lightGridCounts.GetBuffer(),
         lightGridTail.GetBuffer(),
+        lightListLights->GetSize(),
+        lightListTailEntries->GetSize(),
+        lightGridIds.GetSize(),
     };
 }
 
@@ -1517,6 +1530,7 @@ qray::LightManager::FrameCopies qray::LightManager::GetFrameCopies(uint32_t fram
         {
             lightListLights->GetStaging(frame),
             sizeof(uint32_t) * publishedListWords[frame],
+            lightListLights->GetSize(),
         };
         copies.tailOffsets =
         {
@@ -1527,6 +1541,22 @@ qray::LightManager::FrameCopies qray::LightManager::GetFrameCopies(uint32_t fram
         {
             lightListTailEntries->GetStaging(frame),
             sizeof(ShQ2LightTail) * publishedTailWords[frame],
+            lightListTailEntries->GetSize(),
+        };
+    }
+    else if (lightListZeroClearPending)
+    {
+        // Zero the offset tables once on startup/reset so any cluster-list fallback sees 0 lights
+        // per cluster without reading past the small stub list buffers.
+        copies.listOffsets =
+        {
+            lightListOffsets->GetStaging(frame),
+            sizeof(uint32_t) * (Q2_MAX_CLUSTERS + 1),
+        };
+        copies.tailOffsets =
+        {
+            lightListTailOffsets->GetStaging(frame),
+            sizeof(uint32_t) * (2 * Q2_MAX_CLUSTERS + 1),
         };
     }
 
@@ -1560,6 +1590,11 @@ void qray::LightManager::ConsumeFrameCopies(uint32_t frame)
     {
         RecordDeviceListPublication(frame);
         lightListCopyPending[frame] = false;
+        lightListZeroClearPending = false;
+    }
+    else if (lightListZeroClearPending)
+    {
+        lightListZeroClearPending = false;
     }
 
     if (gridSourcesCopyPending[frame])
@@ -1611,9 +1646,127 @@ void qray::LightManager::EnsureLightStatsAllocated(bool needed)
     memset(statsClusterCleared, 0, sizeof(statsClusterCleared));
 }
 
+std::shared_ptr<qray::AutoBuffer> qray::LightManager::CreateClusterListBuffer(VkDeviceSize byteSize,
+                                                                              const char *debugName,
+                                                                              AutoBuffer *pPrevious)
+{
+    auto buffer = std::make_shared<AutoBuffer>(device, listAllocator);
+    buffer->Create(byteSize,
+                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                   debugName);
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        void *pDst = buffer->GetMapped(i);
+        if (pPrevious != nullptr)
+        {
+            /* A slot whose publication is still waiting for its copy (lightListCopyPending) or that
+               a later "same as published" frame re-copies keeps its staged words. */
+            const VkDeviceSize keep = std::min(byteSize, pPrevious->GetSize());
+            memcpy(pDst, pPrevious->GetMapped(i), size_t(keep));
+            memset(static_cast<uint8_t *>(pDst) + keep, 0, size_t(byteSize - keep));
+        }
+        else
+        {
+            memset(pDst, 0, size_t(byteSize));
+        }
+    }
+
+    return buffer;
+}
+
+void qray::LightManager::EnsureClusterListCapacity(uint32_t listWords, uint32_t tailEntries)
+{
+    const uint32_t newListCapacity = GrowClusterListCapacity(
+        listLightsCapacity, listWords, kMinClusterListWords, Q2_MAX_CLUSTERS * Q2_LIGHT_LIST_MAX_PER_CELL);
+    const uint32_t newTailCapacity = GrowClusterListCapacity(
+        tailEntriesCapacity, tailEntries, kMinClusterTailEntries, Q2_LIGHT_LIST_TAIL_CAPACITY);
+
+    // The device copy of a replaced buffer is gone with it: the next publication of either slot
+    // copies its full list again.
+    if (newListCapacity != listLightsCapacity)
+    {
+        auto grown = CreateClusterListBuffer(sizeof(uint32_t) * newListCapacity, "Q2 light list lights",
+                                             lightListLights.get());
+        retiredListBuffers.push_back({ lightListLights, MAX_FRAMES_IN_FLIGHT + 1u });
+        lightListLights = std::move(grown);
+        listLightsCapacity = newListCapacity;
+        deviceListValid = false;
+    }
+
+    if (newTailCapacity != tailEntriesCapacity)
+    {
+        auto grown = CreateClusterListBuffer(sizeof(ShQ2LightTail) * newTailCapacity,
+                                             "Q2 light list tail entries", lightListTailEntries.get());
+        retiredListBuffers.push_back({ lightListTailEntries, MAX_FRAMES_IN_FLIGHT + 1u });
+        lightListTailEntries = std::move(grown);
+        tailEntriesCapacity = newTailCapacity;
+        deviceListValid = false;
+    }
+}
+
+void qray::LightManager::ReleaseRetiredListBuffers()
+{
+    for (size_t i = 0; i < retiredListBuffers.size();)
+    {
+        if (--retiredListBuffers[i].framesLeft == 0u)
+        {
+            retiredListBuffers[i] = std::move(retiredListBuffers.back());
+            retiredListBuffers.pop_back();
+            continue;
+        }
+        i++;
+    }
+}
+
 VkDeviceSize qray::LightManager::GetLightStatsByteSize() const
 {
     return lightStatsFullAllocated ? lightStats.GetSize() : lightStatsStub.GetSize();
+}
+
+uint64_t qray::LightManager::GetBufferByteSizeOverride(uint32_t binding, const Buffers &buffers) const
+{
+    switch (binding)
+    {
+    case BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS:
+        return uint64_t(GetLightStatsByteSize());
+    case BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS:
+        return uint64_t(buffers.listLightsBytes);
+    case BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL:
+        return uint64_t(buffers.tailEntriesBytes);
+    case BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS:
+        return uint64_t(buffers.gridIdsBytes);
+    default:
+        return 0u;
+    }
+}
+
+bool qray::LightManager::HasPublishedClusterLists(uint32_t frameIndex) const
+{
+    if (deviceListValid && deviceListWords > 0u)
+    {
+        return true;
+    }
+
+    return frameIndex < MAX_FRAMES_IN_FLIGHT && publishedListValid[frameIndex] &&
+           publishedListWords[frameIndex] > 0u;
+}
+
+VkDeviceSize qray::LightManager::GetClusterListDeviceBytes() const
+{
+    return lightListOffsets->GetSize() + lightListLights->GetSize() +
+           lightListTailOffsets->GetSize() + lightListTailEntries->GetSize();
+}
+
+VkDeviceSize qray::LightManager::GetClusterListStagingBytes() const
+{
+    return GetClusterListDeviceBytes() * MAX_FRAMES_IN_FLIGHT;
+}
+
+VkDeviceSize qray::LightManager::GetLightGridIdsDeviceBytes() const
+{
+    return lightGridIds.GetSize();
 }
 
 const uint32_t *qray::LightManager::GetClusterStatsResets(uint32_t frameIndex, uint32_t &count, bool &clearHistory) const
@@ -1712,6 +1865,8 @@ bool qray::LightManager::PrepareClusterListPublication(uint32_t frameIndex, uint
     }
 
     publicationMask = staleMask | QR_CLUSTER_PUB_COPY;
+
+    EnsureClusterListCapacity(listWordCount, tailWordCount);
 
     publishPending = true;
     publishFrameIndex = frameIndex;
@@ -1947,8 +2102,13 @@ void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllo
                           sizeof(uint32_t) * (Q2_LIGHT_GRID_HEADER_WORDS + Q2_LIGHT_GRID_CELLS + 1),
                           kGpuGridUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light grid offsets");
 
+    constexpr uint64_t kLightGridIdsWordCount =
+        uint64_t(Q2_LIGHT_GRID_TAIL_POOL_BASE) + 4ull + 2ull * uint64_t(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY);
+    static_assert(uint64_t(Q2_LIGHT_GRID_TAIL_POOL_BASE) ==
+                      uint64_t(Q2_LIGHT_GRID_CELLS) * uint64_t(Q2_LIGHT_GRID_MAX_IDS_PER_CELL),
+                  "tail pool must immediately follow the per-cell fast ID lists");
     lightGridIds.Init(allocator,
-                      sizeof(uint32_t) * Q2_LIGHT_GRID_CELLS * Q2_LIGHT_GRID_MAX_IDS_PER_CELL,
+                      sizeof(uint32_t) * kLightGridIdsWordCount,
                       kGpuGridUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light grid ids");
 
     lightGridHeader = std::make_shared<AutoBuffer>(device, allocator);
@@ -1980,8 +2140,6 @@ void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllo
         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     prevToCurIndex = std::make_shared<AutoBuffer>(device, allocator);
     prevToCurIndex->Create(sizeof(uint32_t) * kLightArrayMaxSize, kMatchUsage, "Light index prev to cur");
-    curToPrevIndex = std::make_shared<AutoBuffer>(device, allocator);
-    curToPrevIndex->Create(sizeof(uint32_t) * kLightArrayMaxSize, kMatchUsage, "Light index cur to prev");
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
@@ -1993,8 +2151,6 @@ void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllo
         pendingSlotGridSeed[i] = 0;
         pendingSlotGridSeedValid[i] = false;
         std::fill_n(static_cast<uint32_t *>(prevToCurIndex->GetMapped(i)),
-                    kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
-        std::fill_n(static_cast<uint32_t *>(curToPrevIndex->GetMapped(i)),
                     kLightArrayMaxSize, uint32_t(LIGHT_INDEX_NONE));
     }
     deviceGridHash = 0;
@@ -3163,16 +3319,6 @@ void qray::LightManager::BarrierQ2ClusterLists(VkCommandBuffer cmd, uint32_t fra
     svkCmdPipelineBarrier2KHR(cmd, &dependency);
 }
 
-VkDescriptorSetLayout qray::LightManager::GetDescSetLayout()
-{
-    return descSetLayout;
-}
-
-VkDescriptorSet qray::LightManager::GetDescSet(uint32_t frameIndex)
-{
-    return descSets[frameIndex];
-}
-
 void qray::LightManager::FillMatchPrev(uint32_t curFrameIndex, LightArrayIndex lightIndexInCurFrame,
                                        UniqueLightID uniqueID, uint32_t ordinal)
 {
@@ -3192,131 +3338,6 @@ void qray::LightManager::FillMatchPrev(uint32_t curFrameIndex, LightArrayIndex l
 
     auto *pPrevToCur = static_cast<uint32_t *>(prevToCurIndex->GetMapped(curFrameIndex));
     pPrevToCur[lightIndexInPrevFrame] = lightIndexInCurFrame.GetArrayIndex();
-
-    auto *pCurToPrev = static_cast<uint32_t *>(curToPrevIndex->GetMapped(curFrameIndex));
-    pCurToPrev[lightIndexInCurFrame.GetArrayIndex()] = lightIndexInPrevFrame;
-}
-
-constexpr uint32_t BINDINGS[] =
-{
-    BINDING_LIGHT_SOURCES,
-    BINDING_LIGHT_SOURCES_PREV,
-    BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR,
-    BINDING_LIGHT_SOURCES_INDEX_CUR_TO_PREV,
-    BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS,
-    BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS,
-    BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS,
-    BINDING_LIGHT_SOURCES_TAL_CDF,
-    BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS,
-    BINDING_LIGHT_SOURCES_DTAL_MEMBERS,
-    BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS,
-    BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL,
-};
-
-void qray::LightManager::CreateDescriptors()
-{
-    std::array<VkDescriptorSetLayoutBinding, std::size(BINDINGS)> bindings = {};
-
-    for (uint32_t i = 0; i < std::size(BINDINGS); i++)
-    {
-        const uint32_t binding = BINDINGS[i];
-        assert(i == binding);
-
-        VkDescriptorSetLayoutBinding &b = bindings[binding];
-        b.binding = binding;
-        b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        b.descriptorCount = 1;
-        b.stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT;
-    }
-
-    VkDescriptorSetLayoutCreateInfo layoutInfo = {};
-    layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layoutInfo.bindingCount = static_cast<uint32_t>(bindings.size());
-    layoutInfo.pBindings = bindings.data();
-
-    VkResult result = vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &descSetLayout);
-    VK_CHECKERROR(result);
-
-    SET_DEBUG_NAME(device, descSetLayout, VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT, "Light buffers Desc set layout");
-
-    VkDescriptorPoolSize poolSize = {};
-    poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSize.descriptorCount = static_cast<uint32_t>(bindings.size()) * MAX_FRAMES_IN_FLIGHT;
-
-    VkDescriptorPoolCreateInfo poolInfo = {};
-    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.maxSets = MAX_FRAMES_IN_FLIGHT;
-    poolInfo.poolSizeCount = 1;
-    poolInfo.pPoolSizes = &poolSize;
-
-    result = vkCreateDescriptorPool(device, &poolInfo, nullptr, &descPool);
-    VK_CHECKERROR(result);
-
-    SET_DEBUG_NAME(device, descPool, VK_OBJECT_TYPE_DESCRIPTOR_POOL, "Light buffers Desc set pool");
-
-    VkDescriptorSetAllocateInfo allocInfo = {};
-    allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    allocInfo.descriptorPool = descPool;
-    allocInfo.descriptorSetCount = 1;
-    allocInfo.pSetLayouts = &descSetLayout;
-
-    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-    {
-        result = vkAllocateDescriptorSets(device, &allocInfo, &descSets[i]);
-        VK_CHECKERROR(result);
-
-        SET_DEBUG_NAME(device, descSets[i], VK_OBJECT_TYPE_DESCRIPTOR_SET, "Light buffers Desc set");
-    }
-
-    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-    {
-        UpdateDescriptors(i);
-    }
-}
-
-void qray::LightManager::UpdateDescriptors(uint32_t frameIndex)
-{
-    const VkBuffer buffers[] =
-    {
-        lightsBuffer->GetDeviceLocal(),
-        lightsBuffer_Prev.GetBuffer(),
-        prevToCurIndex->GetDeviceLocal(),
-        curToPrevIndex->GetDeviceLocal(),
-        lightListOffsets->GetDeviceLocal(),
-        lightListLights->GetDeviceLocal(),
-        lightStatsFullAllocated ? lightStats.GetBuffer() : lightStatsStub.GetBuffer(),
-        talCdf,
-        clusterSkyVis->GetDeviceLocal(),
-        dtalMembersBuffer->GetDeviceLocal(),
-        lightListTailOffsets->GetDeviceLocal(),
-        lightListTailEntries->GetDeviceLocal(),
-    };
-    static_assert(std::size(BINDINGS) == std::size(buffers));
-
-    std::array<VkDescriptorBufferInfo, std::size(BINDINGS)> bufferInfos = {};
-    std::array<VkWriteDescriptorSet, std::size(BINDINGS)> writes = {};
-
-    for (uint32_t i = 0; i < std::size(BINDINGS); i++)
-    {
-        const uint32_t binding = BINDINGS[i];
-        assert(i == binding);
-
-        VkDescriptorBufferInfo &bufferInfo = bufferInfos[binding];
-        bufferInfo.buffer = buffers[binding];
-        bufferInfo.offset = 0;
-        bufferInfo.range = VK_WHOLE_SIZE;
-
-        VkWriteDescriptorSet &write = writes[binding];
-        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        write.dstSet = descSets[frameIndex];
-        write.dstBinding = binding;
-        write.dstArrayElement = 0;
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        write.pBufferInfo = &bufferInfo;
-    }
-
-    vkUpdateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
 }
 
 uint32_t qray::LightManager::GetLightCount() const

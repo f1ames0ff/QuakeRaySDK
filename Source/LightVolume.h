@@ -55,12 +55,39 @@ public:
     static constexpr uint32_t kProbeCount = kCascadeProbeCount + kMaxLocalVolumes * kProbesPerLocalVolume;
     static constexpr uint32_t kMaxActiveAtlasProbes =
         kCascadeProbeCount + kMaxActiveLocalSlots * kProbesPerLocalVolume;
+    // GPU lightVolumeProbes storage covers cascades + streamed active local slots (56,576 probes);
+    // every shader addresses local probes by active slot (< 32), never by authored volume id (< 100).
+    static constexpr uint32_t kGpuProbeCount = kMaxActiveAtlasProbes;
     static constexpr uint32_t kOctaTileInner = 8;
     static constexpr uint32_t kOctaTileBorder = 1;
     static constexpr uint32_t kOctaTileStride = kOctaTileInner + 2u * kOctaTileBorder;
     static constexpr uint32_t kOctaProbesPerRow = 256;
     static constexpr float kBaseBounds = 16.0f;
-    static constexpr float kSnap = 1.0f;
+    // One-frame camera jump beyond which the RHI wipes every probe (RhiRtDirectPass::
+    // UpdateLightVolumeOrigin). The cascades themselves snap per cascade cell, so there is no
+    // separate global volume snap.
+    static constexpr float kTeleportClearDistance = 128.0f;
+
+    // True on the first frame ('prevCamera' == nullptr) and when the camera moved farther than
+    // kTeleportClearDistance since the previous frame.
+    static bool IsTeleport(const float *prevCamera, const float *curCamera)
+    {
+        if (curCamera == nullptr)
+        {
+            return false;
+        }
+        if (prevCamera == nullptr)
+        {
+            return true;
+        }
+        float distSq = 0.0f;
+        for (int axis = 0; axis < 3; axis++)
+        {
+            const float d = curCamera[axis] - prevCamera[axis];
+            distSq += d * d;
+        }
+        return !(distSq <= kTeleportClearDistance * kTeleportClearDistance);
+    }
 
     struct Cascade
     {

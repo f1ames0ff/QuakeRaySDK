@@ -488,6 +488,8 @@ private:
         uint32_t filterId = 0;
         bool     movable = false;
         bool     isStatic = false;
+        // PV_FIRST_PERSON / PV_FIRST_PERSON_VIEWER filter: ignored for dirty AABB invalidation.
+        bool     firstPerson = false;
     };
 
     struct StaticCollectorMemory

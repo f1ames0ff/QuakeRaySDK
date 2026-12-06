@@ -347,6 +347,13 @@ public:
     // so the pass survives a resize without a second Create.
     void ReleaseTargets();
 
+    uint64_t GetGridBuildDispatchCount() const { return gridBuildDispatchCount; }
+    uint64_t GetLightStatsFillCount() const { return lightStatsFillCount; }
+    uint64_t GetLightVolumeProbesByteSize() const
+    {
+        return lightVolumeProbes != nullptr ? lightVolumeProbes->getDesc().byteSize : 0u;
+    }
+
 private:
     rhi::RhiCloudShadowBinding cloudShadowBinding;
     // One entry per engine frame slot: every framebuffer image is a per-slot (swapped) image and the
@@ -508,6 +515,8 @@ private:
     nvrhi::BindingLayoutHandle gridBuildLayout;
     nvrhi::ComputePipelineHandle gridBuildPipeline;
     uint64_t builtGridRevision = 0;
+    uint64_t gridBuildDispatchCount = 0;
+    uint64_t lightStatsFillCount = 0;
     bool     gpuGridDisabledCleared = false;
 
     nvrhi::BufferHandle restirReservoir;
@@ -551,7 +560,7 @@ private:
         bool     occupied = false;
     };
 
-    float    lightVolumeOrigin[3] = {};
+    float    lightVolumeTeleportAnchor[3] = {};
     float    lightVolumePrevCamera[3] = {};
     bool     lightVolumePrevCameraValid = false;
     uint32_t lightVolumeCameraCutAge = 1000u;
@@ -572,7 +581,7 @@ private:
     uint32_t dirtyDynamicAabbCount = 0;
     bool     lightVolumeEnabled = false;
     bool     lightVolumeSplitEnabled = false;
-    bool     lightVolumeOriginInitialized = false;
+    bool     lightVolumeTeleportAnchorValid = false;
     bool     lightVolumeClearPending = false;
     bool     lightVolumeLocalClearPending = false;
     bool     lightVolumeHitsClearPending = false;

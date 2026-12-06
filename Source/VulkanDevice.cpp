@@ -24,6 +24,7 @@
 #include <cstring>
 
 #include "HaltonSequence.h"
+#include "LightBudget.h"
 #include "LightShaftMath.h"
 #include "Matrix.h"
 #include "RenderResolutionHelper.h"
@@ -1323,7 +1324,7 @@ static void FillUniformBaseIllumination(ShGlobalUniform *gu,
     gu->gradientMultIndirect       = 0.2f;
     gu->gradientMultSpecular       = 0.5f;
     gu->q2DepthGradMode            = 1u;
-    gu->q2LightStatsMode           = 1u;
+    gu->q2LightStatsMode           = 0u;
     gu->reflRefrEarlyOut           = 1u;
     gu->neeLightSamples            = 1u;
     gu->restirParams[0]            = 1u;
@@ -1510,6 +1511,20 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
     FillUniformBaseIllumination(gu, drawInfo.pIlluminationParams, lightIndexIgnoreFpv, externalUpscaler);
 
     FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams, rhiRtDirectPass.get());
+
+    // The RHI allocates (144 MiB) and clears (48 MiB/frame) the light statistics from this very
+    // field, so it carries the mode that is actually consumed, not the one the host asked for.
+    const bool gridEnabled =
+        (drawInfo.pIlluminationParams == nullptr || drawInfo.pIlluminationParams->idTech8Configured == QR_FALSE)
+            ? true
+            : (drawInfo.pIlluminationParams->lightGridEnabled != 0);
+    const bool finalGatherActive = gu->finalGatherParams[0] != 0u && rhiIdTech8GiPass != nullptr &&
+                                   rhiIdTech8GiPass->IsCreated();
+    const bool hasClusterLists =
+        scene != nullptr && scene->GetLightManager() != nullptr &&
+        scene->GetLightManager()->HasPublishedClusterLists(currentFrameState.GetFrameIndex());
+    gu->q2LightStatsMode = ResolveEffectiveLightStatsMode(
+        gu->q2LightStatsMode, gu->restirParams[0] != 0u, gridEnabled, finalGatherActive, hasClusterLists);
 
     if( drawInfo.pBloomParams != nullptr )
     {
@@ -3751,6 +3766,25 @@ void VulkanDevice::GetIdTech8GpuTimings(QrIdTech8GpuTimings *pTimings) const
     if (nvrhiFrameSkeleton != nullptr)
     {
         nvrhiFrameSkeleton->FillIdTech8GpuTimings(*pTimings);
+    }
+}
+
+void VulkanDevice::GetLightMemoryDiagnostics(LightMemoryDiagnostics &outDiagnostics) const
+{
+    outDiagnostics = {};
+    if (scene != nullptr && scene->GetLightManager() != nullptr)
+    {
+        const auto &lm = scene->GetLightManager();
+        outDiagnostics.lightStatsDeviceBytes = lm->GetLightStatsByteSize();
+        outDiagnostics.clusterListDeviceBytes = lm->GetClusterListDeviceBytes();
+        outDiagnostics.clusterListStagingBytes = lm->GetClusterListStagingBytes();
+        outDiagnostics.lightGridIdsDeviceBytes = lm->GetLightGridIdsDeviceBytes();
+    }
+    if (rhiRtDirectPass != nullptr)
+    {
+        outDiagnostics.lightStatsFillCount = rhiRtDirectPass->GetLightStatsFillCount();
+        outDiagnostics.lightVolumeProbesDeviceBytes = rhiRtDirectPass->GetLightVolumeProbesByteSize();
+        outDiagnostics.gridBuildDispatchCount = rhiRtDirectPass->GetGridBuildDispatchCount();
     }
 }
 

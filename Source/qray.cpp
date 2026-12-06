@@ -16,6 +16,7 @@
 //
 
 #include "VulkanDevice.h"
+#include "LightBudget.h"
 #include "QrException.h"
 #include "LightVolume.h"
 #include <qray/gpu_context.h>
@@ -792,4 +793,16 @@ const char *qrGetGpuPassName(uint32_t passIndex)
 const char *qrGetResultDescription(QrResult result)
 {
     return QrException::GetQrResultName(result);
+}
+
+bool qray::GetLightMemoryDiagnostics(QrInstance qrInstance, LightMemoryDiagnostics &outDiagnostics)
+{
+    const auto it = G_DEVICES.find(qrInstance);
+    if (it == G_DEVICES.end() || it->second == nullptr)
+    {
+        return false;
+    }
+
+    it->second->GetLightMemoryDiagnostics(outDiagnostics);
+    return true;
 }

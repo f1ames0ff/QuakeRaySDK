@@ -18,6 +18,7 @@
 #include "RadianceCache.h"
 
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 
@@ -103,7 +104,19 @@ void TestDefaults()
     CHECK(stats.activeLocalVolumes == 0u, "a reset volume has no active local volume");
     CHECK(stats.baseBounds == qray::LightVolume::kBaseBounds, "the base bounds match the metric constant");
     CHECK(NearlyEqual(qray::LightVolume::kBaseBounds, 16.0f), "cascade 0 base bounds must be 16 m");
-    CHECK(NearlyEqual(qray::LightVolume::kSnap, 1.0f), "camera snap constant must be 1 m");
+    CHECK(qray::LightVolume::kMaxActiveLocalSlots == 32u, "GPU streams 32 active local light volume slots");
+    CHECK(qray::LightVolume::kGpuProbeCount == 56576u, "GPU probe storage covers 6*16^3 + 32*10^3 = 56,576 probes");
+    {
+        const float a[3] = { 0.0f, 0.0f, 0.0f };
+        const float edge[3] = { 128.0f, 0.0f, 0.0f };
+        const float far[3] = { 100.0f, 100.0f, 0.0f };
+        const float nanPos[3] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f };
+        CHECK(qray::LightVolume::IsTeleport(nullptr, a), "the first frame clears the light volume");
+        CHECK(!qray::LightVolume::IsTeleport(a, edge), "exact 128 m frame step is not a teleport");
+        CHECK(qray::LightVolume::IsTeleport(a, far), "a 141 m frame step is a teleport");
+        CHECK(qray::LightVolume::IsTeleport(a, nanPos), "non-finite camera triggers a clear");
+        CHECK(!qray::LightVolume::IsTeleport(a, nullptr), "no camera, no clear");
+    }
 }
 
 void TestCameraSnap()

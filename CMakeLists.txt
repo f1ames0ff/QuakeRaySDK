@@ -381,6 +381,12 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_radiance_cache_tests COMMAND qray_radiance_cache_tests)
     set_tests_properties(qray_radiance_cache_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_dynamic_dirty_aabb_tests Tests/DynamicDirtyAabbTests.cpp)
+    target_compile_features(qray_dynamic_dirty_aabb_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_dynamic_dirty_aabb_tests PRIVATE Include Source)
+    add_test(NAME qray_dynamic_dirty_aabb_tests COMMAND qray_dynamic_dirty_aabb_tests)
+    set_tests_properties(qray_dynamic_dirty_aabb_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_restir_gi_reservoir_tests Tests/RestirGiReservoirTests.cpp)
     target_compile_features(qray_restir_gi_reservoir_tests PRIVATE cxx_std_20)
     target_include_directories(qray_restir_gi_reservoir_tests PRIVATE Include Source)
