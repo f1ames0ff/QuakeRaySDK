@@ -126,6 +126,8 @@ set(renderer_SOURCES
     Source/RHI/RhiLightShaftVolumePass.cpp
     Source/RHI/RhiVolumetricSmokePass.cpp
     Source/RHI/RhiGpuParticlePass.cpp
+    Source/RHI/RhiSurfaceStainBinding.cpp
+    Source/RHI/RhiSurfaceStainPass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
     Source/RHI/RhiIdTech8GiPass.cpp
     Source/RHI/RhiIdTech8Specular.cpp
@@ -797,6 +799,47 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_gpu_particles_smoke COMMAND qray_gpu_particles_smoke
         "${CMAKE_CURRENT_SOURCE_DIR}/Build")
     set_tests_properties(qray_gpu_particles_smoke PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    set(QR_STAIN_PROBE_SPV "${QR_PROBE_DIR}/SurfaceStainsProbe.comp.spv")
+    add_custom_command(OUTPUT "${QR_STAIN_PROBE_SPV}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${QR_PROBE_DIR}"
+        COMMAND "${QR_DXC}" -spirv -fspv-target-env=vulkan1.2 -T cs_6_2 -E main
+            -I "${CMAKE_CURRENT_SOURCE_DIR}/Source/Shaders"
+            -I "${CMAKE_CURRENT_SOURCE_DIR}/Source/Generated"
+            "${CMAKE_CURRENT_SOURCE_DIR}/Tests/SurfaceStainsProbe.comp.hlsl"
+            -Fo "${QR_STAIN_PROBE_SPV}"
+        DEPENDS
+            Tests/SurfaceStainsProbe.comp.hlsl
+            Source/Shaders/SurfaceStains.hlsli
+            Source/Shaders/LiquidOptics.hlsli
+            Source/Shaders/Utils.hlsli
+            Source/Generated/ShaderCommonHLSL.hlsli
+        VERBATIM)
+    add_executable(qray_surface_stains_smoke Tests/SurfaceStainsSmoke.cpp "${QR_STAIN_PROBE_SPV}")
+    target_compile_features(qray_surface_stains_smoke PRIVATE cxx_std_20)
+    target_include_directories(qray_surface_stains_smoke PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_surface_stains_smoke PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_surface_stains_smoke PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_surface_stains_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_surface_stains_smoke>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_surface_stains_smoke PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_surface_stains_smoke PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_surface_stains_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_surface_stains_smoke>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_surface_stains_smoke COMMAND qray_surface_stains_smoke
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_PROBE_DIR}")
+    set_tests_properties(qray_surface_stains_smoke PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 endif()
 

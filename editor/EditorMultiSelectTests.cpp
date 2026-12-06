@@ -241,6 +241,29 @@ QrResult QRCONV qrSetVectorFieldVolumes(QrInstance qrInstance, uint32_t count,
     return QR_SUCCESS;
 }
 
+QrResult QRCONV qrStampSurfaceStain(QrInstance qrInstance, const QrSurfaceStainInfo *pStainInfo)
+{
+    (void)qrInstance;
+    (void)pStainInfo;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrClearSurfaceStains(QrInstance qrInstance)
+{
+    (void)qrInstance;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrGetSurfaceStainStats(QrInstance qrInstance, QrSurfaceStainStats *pOutStats)
+{
+    (void)qrInstance;
+    if (pOutStats != nullptr)
+    {
+        *pOutStats = {};
+    }
+    return QR_SUCCESS;
+}
+
 QrResult QRCONV qrSetMediumVolumes(QrInstance qrInstance, uint32_t count,
                                    const QrMediumVolume *pVolumes)
 {

@@ -342,7 +342,8 @@ filter_image(
     const float hist_floor_radius = lerp(6.0, 0.0, saturate((hist_len_spec - 1.0) / 7.0));
     const float noise_floor_radius = lerp(0.0, 6.0, smoothstep(0.04, 0.18, roughness_center)) * active_noise_t;
     const float hist_taper = lerp(1.0, lerp(0.55, 1.0, active_noise_t), saturate((hist_len_spec - 8.0) / 32.0));
-    const float mirror_gate = lerp(1.0, smoothstep(0.02, 0.035, roughness_center), saturate((hist_len_spec - 1.0) / 3.0));
+    const float mirror_hist_blend = (globalUniform.giBounceRays.x < 0.75) ? saturate((hist_len_spec - 1.0) / 3.0) : 1.0;
+    const float mirror_gate = lerp(1.0, smoothstep(0.02, 0.035, roughness_center), mirror_hist_blend);
     const float eff_spec_radius = max(spec_cone_radius * hist_taper, max(hist_floor_radius, noise_floor_radius)) * mirror_gate;
     const float spec_filter_width_scale = depth_center > 0.0
         ? saturate(eff_spec_radius / float(step_size))
@@ -721,9 +722,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 ? 0.0
                 : getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(ipos, 0)));
 
+            const float matAmbient = getMaterialAmbient(albedo);
+            const float specAmbient = lerp(1.0, matAmbient, smoothstep(0.02, 0.25, roughness));
             illuminated =
-                (diffuse + indirect) * ((1.0 - sssMask) * ro_d) +
-                specular * ro_s;
+                (diffuse + indirect) * ((1.0 - sssMask) * ro_d) * matAmbient +
+                specular * ro_s * specAmbient;
             if (sssMask > 0.0)
             {
                 sssDiffuse = max(diffuse + indirect, (float3)0.0);
@@ -731,19 +734,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
             if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE) != 0)
             {
-                illuminated = diffuse * albedo;
+                illuminated = diffuse * albedo * matAmbient;
             }
             else if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_SPECULAR) != 0)
             {
-                illuminated = specular * ro_s;
+                illuminated = specular * ro_s * specAmbient;
             }
             else if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE) != 0)
             {
-                illuminated = indirect;
+                illuminated = indirect * matAmbient;
             }
 
             illuminated *= throughput;
-            illuminated *= getMaterialAmbient(albedo);
         }
         else
         {

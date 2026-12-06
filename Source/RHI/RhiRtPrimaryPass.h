@@ -24,6 +24,7 @@
 #include <nvrhi/vulkan.h>
 
 #include "../Common.h"
+#include "RhiSurfaceStainBinding.h"
 
 namespace qray
 {
@@ -221,6 +222,15 @@ public:
         SetRenderCubemaps(pCubemap, pCubemap, pSampler);
     }
 
+    void SetSurfaceStains(nvrhi::IBuffer *pCounters,
+                          nvrhi::IBuffer *pHashTable,
+                          nvrhi::ITexture *pAlbedo,
+                          nvrhi::ITexture *pSurface,
+                          nvrhi::ISampler *pSampler)
+    {
+        surfaceStainBinding.SetResources(pCounters, pHashTable, pAlbedo, pSurface, pSampler);
+    }
+
     // One call per frame, on the frame context's open command list of 'frameIndex'. 'pTopLevel' is
     // the RHI acceleration-structure stream's top-level structure of the slot
     // (RhiAccelStructs::GetTopLevel); 'pUniformBuffer' is the engine's global uniform as a static
@@ -276,6 +286,8 @@ public:
     void ReleaseTargets();
 
 private:
+    rhi::RhiSurfaceStainBinding surfaceStainBinding;
+
     // One entry per engine frame slot: every image the engine owns is a per-slot (swapped) image
     // and the vertex-data buffers are the slot's RHI copies, so neither set can be shared across
     // slots.
@@ -309,6 +321,7 @@ private:
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
+    bool CreateRtPipeline();
 
     // Retires the slot's image wraps and the framebuffer set over them (the framebuffer re-create
     // path), and the slot's TLAS/uniform/vertex-data sets (ReleaseTargets).

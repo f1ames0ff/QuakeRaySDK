@@ -236,11 +236,12 @@ float smokeFroxelSample(const float3 worldPos, const float3 toViewer,
     return q2TransparencyFroxelBlendWeight(edgeFade);
 }
 
-float3 smokeDirectLightAt(const float3 worldPos, const uint cluster, const float seed, const float3 toViewer)
+float3 smokeDirectLightAtEx(const float3 worldPos, const uint cluster, const float seed, const float3 toViewer, out float outSunVis)
 {
     const float2 rnd      = float2(smokeHash(float3(seed, 1.7, 3.1)), smokeHash(float3(seed, 5.3, 7.9)));
 
     float3 light = (float3)0.0;
+    outSunVis    = 0.0;
 
     if (globalUniform.directionalLightExists != 0 && q2ClusterSeesSky(cluster))
     {
@@ -257,6 +258,7 @@ float3 smokeDirectLightAt(const float3 worldPos, const uint cluster, const float
             if (smokeVisible(worldPos, toSun, distance))
             {
                 light += sunSample.color * sunSample.dw * smokePhase(toSun, toViewer);
+                outSunVis = 1.0;
             }
         }
     }
@@ -319,6 +321,12 @@ float3 smokeDirectLightAt(const float3 worldPos, const uint cluster, const float
     return light;
 }
 
+float3 smokeDirectLightAt(const float3 worldPos, const uint cluster, const float seed, const float3 toViewer)
+{
+    float unusedSunVis = 0.0;
+    return smokeDirectLightAtEx(worldPos, cluster, seed, toViewer, unusedSunVis);
+}
+
 // Lighting of a raster smoke puff / particle vertex with the froxel folded in exactly once:
 //     lit = lerp(direct * strength, froxelInScatter * froxelGain, outFroxelBlend)
 // The caller's screen-space ambient (the indirect half of the fallback) must then be added scaled
@@ -361,18 +369,30 @@ float3 smokeLightBlendedAt(const float3 worldPos, const uint cluster, const floa
 // (RsGpuParticle.frag lerps (inLit + ambient) towards its own froxel sample). Where the froxel
 // covers the point fully the direct term is replaced downstream, so the ray queries are skipped
 // and the froxel in-scatter stands in for the (fully weighted-out) direct value.
-float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed, const float strength, const float minLight)
+float3 smokeLightAtEx(const float3 worldPos, const uint cluster, const float seed,
+                      const float strength, const float minLight, out float outSunVis)
 {
     const float3 toViewer = safeNormalize(globalUniform.cameraPosition.xyz - worldPos);
+    outSunVis = 0.0;
 
     float3 froxel;
     bool   debugGreen;
     if (smokeFroxelSample(worldPos, toViewer, froxel, debugGreen) >= SMOKE_FROXEL_SKIP_DIRECT)
     {
+        if (globalUniform.directionalLightExists != 0 && q2ClusterSeesSky(cluster))
+        {
+            outSunVis = saturate(dot(froxel * strength, float3(0.2126, 0.7152, 0.0722)) * 2.5);
+        }
         return max(froxel * strength, (float3)minLight);
     }
 
-    return max(smokeDirectLightAt(worldPos, cluster, seed, toViewer) * strength, (float3)minLight);
+    return max(smokeDirectLightAtEx(worldPos, cluster, seed, toViewer, outSunVis) * strength, (float3)minLight);
+}
+
+float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed, const float strength, const float minLight)
+{
+    float unusedSunVis = 0.0;
+    return smokeLightAtEx(worldPos, cluster, seed, strength, minLight, unusedSunVis);
 }
 
 float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed)

@@ -165,7 +165,13 @@ GPU physics particle bursts (`QrParticleBurstInfo`) and continuous emitters
 and particle sizes in host-world meters, plus direction vectors rotated by the
 active `QrSpatialConvention`. `velocityStretch`, `lifetimeMin/Max` (seconds),
 `gravityScale` (relative to `9.81 m/s^2` along `-worldUp`), `drag` (`1/s`),
-`restitution`, `friction` and cluster indices are axis-invariant.
+`restitution`, `friction` and cluster indices are axis-invariant. `QrParticleStainParams.radius`
+is in meters (`<= 0` resolves automatically from particle size).
+
+Persistent surface stains (`QrSurfaceStainInfo`, submitted via `qrStampSurfaceStain`
+and cleared via `qrClearSurfaceStains`) accept `position` in host-world meters,
+unit `normal` rotated as a direction, impact `velocity` in `m/s`, and `radius` in
+meters; `color`, `opacity`, `wetness`, `heat`, `kind`, and `seed` are spatial-invariant.
 
 3D vector field grids (`QrVectorFieldCreateInfo`) accept velocities in `m/s`
 and are rotated into canonical scene axes on upload. Active vector field volumes

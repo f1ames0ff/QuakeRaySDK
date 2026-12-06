@@ -15,11 +15,23 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
 
-#define DESC_SET_PARTICLE_DRAW  0
-#define DESC_SET_GLOBAL_UNIFORM 1
+#define DESC_SET_TEXTURES         0
+#define DESC_SET_PARTICLE_DRAW    1
+#define DESC_SET_GLOBAL_UNIFORM   2
+#define SMOKE_LIGHT_EXTERNAL_TLAS 1
+#define DESC_SET_LIGHT_SOURCES    4
+#define SMOKE_RAY_STATS_SET       5
+
+[[vk::binding(0, 3)]] RaytracingAccelerationStructure topLevelAS;
 
 #include "ShaderCommonHLSLFunc.hlsli"
+#include "Random.hlsli"
+#include "Smoke.hlsli"
+#include "Light.hlsli"
+#include "Q2ClusterLights.hlsli"
+#include "SmokeLight.hlsli"
 #include "GpuParticles.hlsli"
+#include "LiquidOptics.hlsli"
 
 struct GpuParticleDrawPush_BT
 {
@@ -50,8 +62,10 @@ void main(
     [[vk::location(0)]] out float4 outColor     : COLOR0,
     [[vk::location(1)]] out float2 outUv        : TEXCOORD0,
     [[vk::location(2)]] out float3 outNormal    : TEXCOORD1,
-    [[vk::location(3)]] out float  outViewDepth : TEXCOORD2,
-    [[vk::location(4)]] out float3 outAuxMeta   : TEXCOORD3,
+    [[vk::location(3)]] out float  outViewDepth   : TEXCOORD2,
+    [[vk::location(4)]] out float2 outMeta        : TEXCOORD3,
+    [[vk::location(5)]] out float4 outOptics      : TEXCOORD4,
+    [[vk::location(6)]] out float4 outDirectLight : TEXCOORD5,
     out float4 outPosition : SV_Position)
 {
     const uint bucket = drawPush.mode;
@@ -64,16 +78,22 @@ void main(
         isResting && (flags & (GPU_PARTICLE_FLAG_RESTING_MOVABLE | GPU_PARTICLE_FLAG_RESTING_DYNAMIC)) == 0u;
 
     const float lifeFrac = saturate(p.posAndAge.w / max(p.velAndLife.w, 1e-4));
-    const float curSize  = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac), 1e-4);
+    const bool hasStain = (flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u;
+    const bool stainedOnce = (asuint(p.stainConfig.z) & GPU_PARTICLE_STAIN_EMITTED_BIT) != 0u;
+    const bool settledStain = hasStain && (((flags & GPU_PARTICLE_FLAG_RESTING) != 0u) || stainedOnce);
+    const float endFade = settledStain ? smoothstep(1.0, 0.55, lifeFrac) : smoothstep(1.0, 0.85, lifeFrac);
+    const float sizeFade = settledStain ? lerp(1.0, 0.25, smoothstep(0.60, 1.0, lifeFrac)) : 1.0;
+    const float curSize  = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac) * sizeFade, 1e-4);
 
     float4 col = lerp(p.colorStart, p.colorEnd, lifeFrac);
-    const float lifeFade = smoothstep(1.0, 0.85, lifeFrac);
+    col.a *= endFade;
 
     const float3 camRight   = getColumn(globalUniform.invView, 0).xyz;
     const float3 camForward = -getColumn(globalUniform.invView, 2).xyz;
     const float3 camPos     = globalUniform.cameraPosition.xyz;
 
     float3 worldPos = p.posAndAge.xyz;
+    const float3 particleCenter = worldPos;
     const float distToCam = max(dot(worldPos - camPos, camForward), 0.08);
     const float3 toCam = safeNormalize(camPos - worldPos);
     const float2 corner = kQuadCorners[vertexId % 6u];
@@ -126,10 +146,29 @@ void main(
         worldNormal = toCam;
     }
 
-    outColor     = col;
-    outUv        = corner;
-    outNormal    = worldNormal;
-    outViewDepth = max(dot(worldPos - camPos, camForward), 0.05);
-    outAuxMeta   = float3(isResting ? 1.0 : 0.0, lifeFade, max(p.sizeAndStretch.w, 0.0));
-    outPosition  = mul(drawPush.viewProj, float4(worldPos, 1.0));
+    // The stain kind already travels with liquid bursts; use it as the medium id.
+    // Custom liquids without stain data fall back to a colour-based inference.
+    uint liquidKind = (asuint(p.stainConfig.z) >> 16u) & 0xFFu;
+    float4 optics = liquidOpticsForKind(liquidKind, p.colorStart.rgb);
+    if (uint(round(optics.x)) == LIQUID_KIND_LAVA)
+    {
+        const float heatWeight = settledStain
+            ? lerp(0.96, 0.52, smoothstep(0.0, 1.0, lifeFrac))
+            : lerp(1.00, 0.52, smoothstep(0.0, 1.0, lifeFrac));
+        optics.w = heatWeight * saturate(p.sizeAndStretch.w / 6.0);
+    }
+
+    const uint cluster = p.meta.z;
+    const uint safeCluster = (cluster != 0u && cluster != 0xFFFFFFFFu) ? cluster : 0xFFFFFFFFu;
+    float sunVis3d = 0.0;
+    const float3 direct3d = smokeLightAtEx(particleCenter, safeCluster, 0.0, 0.55, 0.0, sunVis3d);
+
+    outColor       = col;
+    outUv          = corner;
+    outNormal      = worldNormal;
+    outViewDepth   = max(dot(worldPos - camPos, camForward), 0.05);
+    outMeta        = float2(isResting ? 1.0 : 0.0, endFade);
+    outOptics      = optics;
+    outDirectLight = float4(direct3d, sunVis3d);
+    outPosition    = mul(drawPush.viewProj, float4(worldPos, 1.0));
 }

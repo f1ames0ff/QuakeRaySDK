@@ -298,7 +298,7 @@ Q2RestirShadeParams q2MakeRestirShadeParams(const Surface surf, const float meta
     const float fresnelLum = f0Lum + (1.0 - f0Lum) * pow(1.0 - ndotv, 5.0);
     const float diffLum = (1.0 - metallic) * 0.5;
     const float alpha = square(surf.roughness);
-    params.phongExp = q2RoughnessSquareToSpecPower(alpha);
+    params.phongExp = min(q2RoughnessSquareToSpecPower(alpha), 256.0);
     params.phongScale = min(100.0, 1.0 / (M_PI * max(alpha * alpha, 1e-4)));
     params.phongWeight = clamp(fresnelLum / max(fresnelLum + diffLum, 1e-4), 0.05, 0.92);
     return params;

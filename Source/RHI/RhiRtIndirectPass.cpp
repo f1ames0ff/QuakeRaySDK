@@ -86,13 +86,16 @@ constexpr uint32_t SET_RENDER_CUBEMAP = 8;
 constexpr uint32_t SET_PORTALS = 9;
 constexpr uint32_t SET_VOLUMETRIC = 10;
 constexpr uint32_t SET_RAY_STATS = 11;
-constexpr uint32_t PIPELINE_SET_COUNT = 13;
+constexpr uint32_t SET_CLOUD_SHADOW = 12;
+constexpr uint32_t SET_SURFACE_STAINS = 13;
+constexpr uint32_t PIPELINE_SET_COUNT = 14;
 
 static_assert(SET_TLAS == 0 && SET_FRAMEBUFFERS == 1 && SET_GLOBAL_UNIFORM == 2 &&
               SET_VERTEX_DATA == 3 && SET_TEXTURES == 4 && SET_RANDOM == 5 &&
               SET_LIGHT_SOURCES == 6 && SET_CUBEMAPS == 7 && SET_RENDER_CUBEMAP == 8 &&
               SET_PORTALS == 9 && SET_VOLUMETRIC == 10 && SET_RAY_STATS == 11 &&
-    PIPELINE_SET_COUNT == 13,
+              SET_CLOUD_SHADOW == 12 && SET_SURFACE_STAINS == 13 &&
+              PIPELINE_SET_COUNT == 14,
               "the RT set order is frozen by the engine's RT shaders");
 
 // The 14 images `RtQ2Indirect.rgen` references after stream 1's fix: the five UAVs (its storage
@@ -503,66 +506,8 @@ bool RhiRtIndirectPass::Create(nvrhi::IDevice *pDevice,
         }
     }
 
-    // The pipeline: one raygen (the specialized RGenQ2Indirect), the engine's two miss shaders as
-    // two GENERAL groups, and the engine's two hit groups in the order the instance records address
-    // (fully opaque first, alpha tested second). The twelve layouts are added in set order; the
-    // shared positions are the primary's and the direct's own handles, so a set of theirs makes it
-    // through validation-commandlist.cpp:509-520. Per-shader and per-hit-group binding layouts stay
-    // null - the Vulkan backend rejects them with NotSupported (vulkan-raytracing.cpp:1531-1535,
-    // :1543-1547).
+    if (!CreateRtPipeline())
     {
-        if (!cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
-        {
-            return false;
-        }
-        nvrhi::rt::PipelineDesc desc;
-
-        desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                           .setExportName(RAYGEN_EXPORT_NAME)
-                           .setShader(specializedRaygenShader));
-        desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                           .setExportName(MISS_EXPORT_NAME)
-                           .setShader(missShader));
-        desc.addShader(nvrhi::rt::PipelineShaderDesc()
-                           .setExportName(SHADOW_MISS_EXPORT_NAME)
-                           .setShader(shadowMissShader));
-        desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                             .setExportName(HIT_GROUP_OPAQUE_EXPORT_NAME)
-                             .setClosestHitShader(closestHitShader));
-        desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                             .setExportName(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME)
-                             .setClosestHitShader(closestHitShader)
-                             .setAnyHitShader(anyHitShader));
-        desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                             .setExportName(HIT_GROUP_SHADOW_OPAQUE_EXPORT_NAME));
-        desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
-                             .setExportName(HIT_GROUP_SHADOW_ALPHA_TESTED_EXPORT_NAME)
-                             .setAnyHitShader(shadowAnyHitShader));
-
-        desc.addBindingLayout(primaryPass->GetTlasLayout());           // 0
-        desc.addBindingLayout(framebufferLayout);                      // 1
-        desc.addBindingLayout(primaryPass->GetUniformLayout());        // 2
-        desc.addBindingLayout(primaryPass->GetVertexDataLayout());     // 3
-        desc.addBindingLayout(textureTable->GetLayout());              // 4
-        desc.addBindingLayout(blueNoiseLayout);                        // 5
-        desc.addBindingLayout(directPass->GetLightLayout(rhi::LightSetConsumer::IndirectTrace)); // 6
-        desc.addBindingLayout(cubemapLayout);                          // 7
-        desc.addBindingLayout(renderCubemapLayout);                    // 8
-        desc.addBindingLayout(giReservoirLayout);                      // 9
-        desc.addBindingLayout(giMotionLayout);                         // 10
-        desc.addBindingLayout(primaryPass->GetRayStatsLayout());       // 11
-        desc.addBindingLayout(cloudShadowBinding.GetLayout());
-
-        desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
-        desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);
-        desc.setMaxRecursionDepth(MAX_RECURSION_DEPTH);
-
-        pipeline = device->createRayTracingPipeline(desc);
-    }
-
-    if (pipeline == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the indirect RT pass ray-tracing pipeline");
         return false;
     }
 
@@ -1154,7 +1099,9 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    // The thirteen sets, in the layout order the pipeline was built with.
+    // The fourteen sets, in the layout order the pipeline was built with.
+    surfaceStainBinding.EnsureFallbackInitialized(pCommandList);
+
     nvrhi::rt::State state;
     state.setShaderTable(shaderTable);
     state.addBindingSet(target.tlasSet);                  // 0
@@ -1169,7 +1116,8 @@ void RhiRtIndirectPass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(giReservoirSet);                  // 9
     state.addBindingSet(target.motionSet);                // 10
     state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex)); // 11
-    state.addBindingSet(cloudShadowBinding.GetSet());
+    state.addBindingSet(cloudShadowBinding.GetSet());     // 12
+    state.addBindingSet(surfaceStainBinding.GetSet());    // 13
 
     pCommandList->setRayTracingState(state);
 
@@ -1535,6 +1483,65 @@ bool RhiRtIndirectPass::PrepareCubemapSets(nvrhi::ICommandList *pCommandList)
     }
 
     return cubemapTable != nullptr && renderCubemapSet != nullptr;
+}
+
+bool RhiRtIndirectPass::CreateRtPipeline()
+{
+    if (!cloudShadowBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing) ||
+        !surfaceStainBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
+    {
+        return false;
+    }
+
+    nvrhi::rt::PipelineDesc desc;
+    desc.addShader(nvrhi::rt::PipelineShaderDesc()
+                       .setExportName(RAYGEN_EXPORT_NAME)
+                       .setShader(specializedRaygenShader));
+    desc.addShader(nvrhi::rt::PipelineShaderDesc()
+                       .setExportName(MISS_EXPORT_NAME)
+                       .setShader(missShader));
+    desc.addShader(nvrhi::rt::PipelineShaderDesc()
+                       .setExportName(SHADOW_MISS_EXPORT_NAME)
+                       .setShader(shadowMissShader));
+    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
+                         .setExportName(HIT_GROUP_OPAQUE_EXPORT_NAME)
+                         .setClosestHitShader(closestHitShader));
+    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
+                         .setExportName(HIT_GROUP_ALPHA_TESTED_EXPORT_NAME)
+                         .setClosestHitShader(closestHitShader)
+                         .setAnyHitShader(anyHitShader));
+    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
+                         .setExportName(HIT_GROUP_SHADOW_OPAQUE_EXPORT_NAME));
+    desc.addHitGroup(nvrhi::rt::PipelineHitGroupDesc()
+                         .setExportName(HIT_GROUP_SHADOW_ALPHA_TESTED_EXPORT_NAME)
+                         .setAnyHitShader(shadowAnyHitShader));
+
+    desc.addBindingLayout(primaryPass->GetTlasLayout());       // 0
+    desc.addBindingLayout(framebufferLayout);                  // 1
+    desc.addBindingLayout(primaryPass->GetUniformLayout());    // 2
+    desc.addBindingLayout(primaryPass->GetVertexDataLayout()); // 3
+    desc.addBindingLayout(textureTable->GetLayout());          // 4
+    desc.addBindingLayout(blueNoiseLayout);                    // 5
+    desc.addBindingLayout(directPass->GetLightLayout(rhi::LightSetConsumer::IndirectTrace)); // 6
+    desc.addBindingLayout(cubemapLayout);                      // 7
+    desc.addBindingLayout(renderCubemapLayout);                // 8
+    desc.addBindingLayout(giReservoirLayout);                  // 9
+    desc.addBindingLayout(giMotionLayout);                     // 10
+    desc.addBindingLayout(primaryPass->GetRayStatsLayout());   // 11
+    desc.addBindingLayout(cloudShadowBinding.GetLayout());     // 12
+    desc.addBindingLayout(surfaceStainBinding.GetLayout());    // 13
+
+    desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
+    desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);
+    desc.setMaxRecursionDepth(MAX_RECURSION_DEPTH);
+
+    pipeline = device->createRayTracingPipeline(desc);
+    if (pipeline == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the indirect RT pass ray-tracing pipeline");
+        return false;
+    }
+    return true;
 }
 
 bool RhiRtIndirectPass::LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result)

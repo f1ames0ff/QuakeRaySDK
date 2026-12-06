@@ -20,18 +20,17 @@
 #define DESC_SET_TLAS           3
 #define DESC_SET_VERTEX_DATA    4
 #define DESC_SET_TEXTURES       5
-#define DESC_SET_TONEMAPPING    6
 
 [[vk::binding(0, DESC_SET_TLAS)]] RaytracingAccelerationStructure topLevelAS;
 
 #include "ShaderCommonHLSLFunc.hlsli"
-#include "Exposure.hlsli"
 #include "TurbWarp.hlsli"
 #include "VertexData.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Q2LightGrid.hlsli"
 #include "LightVolumeGpu.hlsli"
 #include "TransparencyFroxels.hlsli"
+#include "LiquidOptics.hlsli"
 
 [[vk::binding(0, 0)]]  Texture2D<float4>   fluidFieldTex;
 [[vk::binding(1, 0)]]  Texture2D<float4>   fluidGeomTex;
@@ -40,11 +39,12 @@
 [[vk::binding(4, 0)]]  Texture2D<uint>     pongHfTex;
 [[vk::binding(5, 0)]]  Texture2D<float4>   depthWorldTex;
 [[vk::binding(6, 0)]]  Texture2D<float4>   preFinalTex;
-[[vk::binding(7, 0)]]  Texture2D<float2>   fluidAuxTex;
-[[vk::binding(8, 0)]]  Texture2D<uint4>    giDiffuseTex;
-[[vk::binding(9, 0)]]  Texture2D<float4>   ssdoTex;
-[[vk::binding(10, 0)]] TextureCube<float4> skyCubemapTex;
-[[vk::binding(11, 0)]] SamplerState        skyCubemapSampler;
+[[vk::binding(7, 0)]]  Texture2D<float4>   fluidOpticsTex;
+[[vk::binding(8, 0)]]  Texture2D<float4>   fluidLightTex;
+[[vk::binding(9, 0)]]  Texture2D<uint4>    giDiffuseTex;
+[[vk::binding(10, 0)]] Texture2D<float4>   ssdoTex;
+[[vk::binding(11, 0)]] TextureCube<float4> skyCubemapTex;
+[[vk::binding(12, 0)]] SamplerState        skyCubemapSampler;
 
 static const float kFluidThreshold = 0.26;
 static const float kFluidEdgeSoft  = 0.08;
@@ -463,13 +463,10 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     }
 
     const float4 geom = fluidGeomTex.Load(int3(pix, 0));
-    const float2 aux  = fluidAuxTex.Load(int3(pix, 0));
     const float invD = 1.0 / max(D, 1e-4);
     const float3 rawColor = field.rgb * invD;
     const float3 baseN = safeNormalize(geom.xyz * invD);
     const float refDepth = geom.w * invD;
-    const float opacity = clamp(aux.x * invD, 0.02, 1.0);
-    const float emission = max(aux.y * invD, 0.0);
 
     const int2 renderMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) - 1, (int2)0);
     const float hTL = sampleNeighborHeight(pix + int2(-1, -1), renderMax, refDepth);
@@ -508,7 +505,8 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float rayT = refDepth / max(dot(rayCenter, camForward), 1e-4);
     const float3 worldPos = camPos + rayCenter * rayT;
     const float sceneDistHere = hasSceneBuffers ? abs(depthWorldTex.Load(int3(cbPix, 0)).r) : rayT;
-    const bool isAirborne = !hasSceneBuffers || ((sceneDistHere - rayT) > 0.18);
+    const float airborneFactor = hasSceneBuffers ? smoothstep(0.06, 0.24, sceneDistHere - rayT) : 1.0;
+    const bool isAirborne = airborneFactor > 0.5;
 
     const float hCenter = evalLiquidHeight(D);
     const float normalBump = isAirborne ? 0.85 : lerp(0.18, 0.0, smoothstep(0.06, 0.26, hCenter));
@@ -534,63 +532,21 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
                        hasGrid1, gridDir1, gridCol1, gridAng1,
                        hasGrid2, gridDir2, gridCol2, gridAng2);
 
-    float3 directLit = (float3)0.0;
-    float3 indirect = (float3)0.0;
-
-    if (isAirborne)
+    const float3 groundDirect = q2UnpackRGBE(pongHfTex.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
+    float3 groundIndirect = (float3)0.0;
+    uint giW = 0u, giH = 0u;
+    giDiffuseTex.GetDimensions(giW, giH);
+    if (giW > 1u && giH > 1u && globalUniform.finalGatherParams.x != 0u)
     {
-        float3 airFallback = (float3)0.0;
-        if (hasLvSh)
-        {
-            airFallback = max(q2EvalLightVolumeShIrradiance(lvSh, N) * (1.0 / M_PI), (float3)0.0);
-        }
-        else if (globalUniform.finalGatherParams.x == 0u)
-        {
-            airFallback = q2SHToIrradiance(lf, N);
-        }
-
-        const float3 fallbackTotal = airFallback + gridCol1 * 0.45;
-        indirect = airFallback;
-        directLit = gridCol1 * 0.45;
-
-        if (globalUniform.transparencyFroxelParams.x != 0u)
-        {
-            float froxSh[4][3];
-            float froxFade = 0.0;
-            if (q2SampleTransparencyFroxelSh(worldPos, froxSh, froxFade))
-            {
-                if (globalUniform.transparencyFroxelParams.x == 2u)
-                {
-                    indirect += float3(0.0, 10.0, 0.0);
-                }
-                else
-                {
-                    const float froxBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxFade;
-                    const float3 froxIrr = q2EvalLightVolumeShIrradiance(froxSh, N) * (1.0 / M_PI);
-                    const float3 blended = lerp(fallbackTotal, froxIrr, froxBlend);
-                    indirect = blended;
-                    directLit = (float3)0.0;
-                }
-            }
-        }
+        groundIndirect = max(decodeE5B9G9R9(giDiffuseTex.Load(int3(pix, 0)).r), (float3)0.0);
     }
-    else
+    else if (hasLvSh)
     {
-        directLit = q2UnpackRGBE(pongHfTex.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
-        uint giW = 0u, giH = 0u;
-        giDiffuseTex.GetDimensions(giW, giH);
-        if (giW > 1u && giH > 1u && globalUniform.finalGatherParams.x != 0u)
-        {
-            indirect = max(decodeE5B9G9R9(giDiffuseTex.Load(int3(pix, 0)).r), (float3)0.0);
-        }
-        else if (hasLvSh)
-        {
-            indirect = max(q2EvalLightVolumeShIrradiance(lvSh, N) * (1.0 / M_PI), (float3)0.0);
-        }
-        else if (globalUniform.finalGatherParams.x == 0u)
-        {
-            indirect = q2SHToIrradiance(lf, N);
-        }
+        groundIndirect = max(q2EvalLightVolumeShIrradiance(lvSh, N) * (1.0 / M_PI), (float3)0.0);
+    }
+    else if (globalUniform.finalGatherParams.x == 0u)
+    {
+        groundIndirect = q2SHToIrradiance(lf, N);
     }
 
     float surfaceAo = 1.0;
@@ -602,58 +558,104 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
         {
             surfaceAo = lerp(1.0, saturate(ssdoTex.Load(int3(pix, 0)).w), saturate(globalUniform.ssdoParams.y));
         }
-        indirect *= surfaceAo;
+        groundIndirect *= surfaceAo;
     }
 
-    const float thickness = saturate((D - kFluidThreshold) / 1.15);
-    const float airBase = lerp(0.28, 1.15, opacity);
-    const float puddleBase = lerp(0.18, 0.40, opacity);
-    const float depthSpan = lerp(0.85, 2.60, opacity);
-    const float opticalDepth = (isAirborne ? airBase : puddleBase) + thickness * depthSpan;
+    const float invWeight = 1.0 / max(D, 1e-4);
+    const float4 light3d = fluidLightTex.Load(int3(pix, 0)) * invWeight;
+    const float3 direct3d = max(light3d.rgb, (float3)0.0);
+    const float sunVis3d = saturate(light3d.a);
 
-    const float refractStrength = (1.0 - smoothstep(0.20, 0.92, opacity)) * (0.35 + 0.65 * thickness);
-    int2 samplePix = pix;
-    if (hasSceneBuffers && refractStrength > 1e-3)
+    float3 airDirect = direct3d;
+    float3 airIndirect = (float3)0.0;
+    if (hasLvSh)
     {
-        const float2 nScreen = float2(-dot(N, screenRight), -dot(N, screenDown));
-        const float pxScale = clamp(14.0 / max(refDepth, 0.35), 1.5, 22.0);
-        const int2 candidatePix = clamp(pix + int2(round(nScreen * (refractStrength * pxScale))), (int2)0, renderMax);
-        const float candSceneDist = abs(depthWorldTex.Load(int3(getCheckerboardPix(candidatePix), 0)).r);
-        if (candSceneDist >= rayT - 0.05)
+        airIndirect = max(q2EvalLightVolumeShIrradiance(lvSh, N) * (1.0 / M_PI), (float3)0.0);
+    }
+    else if (globalUniform.finalGatherParams.x == 0u)
+    {
+        airIndirect = q2SHToIrradiance(lf, N);
+    }
+    else
+    {
+        airIndirect = max(direct3d * 0.22 + (float3)0.045, (float3)0.0);
+    }
+
+    if (globalUniform.transparencyFroxelParams.x != 0u)
+    {
+        float froxSh[4][3];
+        float froxFade = 0.0;
+        if (q2SampleTransparencyFroxelSh(worldPos, froxSh, froxFade))
         {
-            samplePix = candidatePix;
+            if (globalUniform.transparencyFroxelParams.x == 2u)
+            {
+                airIndirect += float3(0.0, 10.0, 0.0);
+            }
+            else
+            {
+                const float froxBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxFade;
+                const float3 froxIrr = q2EvalLightVolumeShIrradiance(froxSh, N) * (1.0 / M_PI);
+                const float3 fallbackTotal = airDirect + airIndirect;
+                airIndirect = lerp(fallbackTotal, froxIrr, froxBlend);
+                airDirect = (float3)0.0;
+            }
         }
     }
 
-    const float3 fluidColor = clamp(rawColor, (float3)0.002, (float3)0.995);
-    const float densityScale = lerp(0.10, 4.80, pow(opacity, 2.2));
-    const float3 transmittance = exp(log(fluidColor) * (densityScale * opticalDepth));
+    const float3 directLit = lerp(groundDirect, airDirect, airborneFactor);
+    const float3 indirect = lerp(groundIndirect, airIndirect, airborneFactor);
 
-    const float3 bgColor = hasSceneBuffers ? max(preFinalTex.Load(int3(samplePix, 0)).rgb, (float3)0.0) : (float3)0.0;
-    const float turbidity = smoothstep(0.32, 0.94, opacity);
-    const float3 albedo = rawColor * lerp(1.00, 0.35, thickness * turbidity);
-    const float3 scatterRgb = albedo * max(directLit + indirect, (float3)0.008) * (1.0 - transmittance) * turbidity;
-    float3 bodyRgb = bgColor * transmittance + scatterRgb;
+    const float4 optics = fluidOpticsTex.Load(int3(pix, 0)) * invWeight;
+    uint liquidKind = uint(round(optics.x));
+    if (liquidKind == 0u)
+    {
+        liquidKind = liquidResolveKind(0u, rawColor);
+    }
+    const float scatterStrength = saturate(optics.y);
+    const float f0 = clamp(optics.z, 0.015, 0.080);
+    const float emissionGain = saturate(optics.w);
+    const float3 sigma = liquidSigmaForKind(liquidKind);
 
-    const float adaptedLum = (isfinite(tonemapping[0].adaptedLuminance) && tonemapping[0].adaptedLuminance > 0.0)
-        ? tonemapping[0].adaptedLuminance
-        : tonemapping[0].avgLuminance;
-    const float sceneExposure = (isfinite(adaptedLum) && adaptedLum > 0.0)
-        ? adaptedLum * exp2(2.0 - tonemapping[0].tmExposureBias)
-        : 1.0;
-    const float lavaWeight = saturate((emission - 0.05) / 1.5);
-    const float crust = smoothstep(0.65, 0.06, thickness);
-    const float overbright = max(emission - 6.0, 0.0);
-    const float emisGain = (emission * 0.38 + overbright * overbright * 0.045) * sceneExposure;
-    const float3 hotCore = lerp(rawColor, float3(1.0, 0.82, 0.34), saturate(thickness * 0.65));
-    const float3 cooledCrust = float3(0.045, 0.035, 0.030) * max(directLit + indirect, (float3)0.02);
-    bodyRgb = lerp(bodyRgb, cooledCrust, lavaWeight * crust * 0.82);
-    bodyRgb += hotCore * (emisGain * (1.0 - crust * 0.90) * lerp(0.55, 1.25, thickness)) * lavaWeight;
+    const float thickness = saturate((D - kFluidThreshold) / 1.15);
+    const float opticalDepth = (isAirborne ? 0.55 : 0.22) + thickness * 1.60;
+    const float3 transmittance = exp(-sigma * opticalDepth);
+
+    // Screen-space refraction: water bends the already composed scene instead of
+    // becoming a white diffuse volume. Blood/acid use a smaller offset.
+    const float refractScale = liquidKind == LIQUID_KIND_WATER
+        ? 0.0075
+        : (liquidKind == LIQUID_KIND_ACID ? 0.0045 : 0.0025);
+    const float2 refractDir = float2(dot(N, screenRight), dot(N, screenDown));
+    const int2 candidatePix = clamp(
+        pix + int2(refractDir * refractScale * (0.35 + thickness) *
+                   float2(globalUniform.renderWidth, globalUniform.renderHeight)),
+        (int2)0, renderMax);
+    int2 refractPix = pix;
+    if (hasSceneBuffers)
+    {
+        const float candSceneDist = abs(depthWorldTex.Load(int3(getCheckerboardPix(candidatePix), 0)).r);
+        if (candSceneDist >= rayT - 0.05)
+        {
+            refractPix = candidatePix;
+        }
+    }
+
+    const float3 bgColor = hasSceneBuffers
+        ? max(preFinalTex.Load(int3(refractPix, 0)).rgb, (float3)0.0)
+        : (float3)0.0;
+    const float3 tint = lerp((float3)1.0, saturate(rawColor), 0.28);
+    const float scatterVisibility = 1.0 - dot(transmittance, float3(0.3333333, 0.3333333, 0.3333333));
+    const float3 scatterAlbedo = (liquidKind == LIQUID_KIND_LAVA)
+        ? float3(0.055, 0.048, 0.044)
+        : rawColor;
+    const float3 scatterRgb = scatterAlbedo * max(directLit + indirect, (float3)0.008) *
+                              scatterStrength * scatterVisibility;
+    const float3 bodyRgb = bgColor * transmittance * tint + scatterRgb;
 
     const float rawNdotV = saturate(dot(N, V));
     const float NdotV = isAirborne ? rawNdotV : max(rawNdotV, saturate(dot(baseN, V)) * 0.75);
-    const float F0 = isAirborne ? 0.04 : 0.055;
-    const float F = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
+    const float F = f0 + (1.0 - f0) * pow(1.0 - NdotV, 5.0);
+    const float specF = max(F, f0);
 
     float fallbackReflScale = 1.0;
     if (!isAirborne && hasLvSh)
@@ -691,29 +693,57 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     float3 specRgb = (float3)0.0;
     if (hasGrid1)
     {
-        specRgb += gridCol1 * evalWetGgx(N, V, gridDir1, 0.003, gridAng1) * gridSpecVis * max(F, 0.045) * 0.90;
+        specRgb += gridCol1 * evalWetGgx(N, V, gridDir1, 0.003, gridAng1) * gridSpecVis * specF * 0.90;
     }
     if (hasGrid2)
     {
-        specRgb += gridCol2 * evalWetGgx(N, V, gridDir2, 0.003, gridAng2) * gridSpecVis * max(F, 0.045) * 0.90;
+        specRgb += gridCol2 * evalWetGgx(N, V, gridDir2, 0.003, gridAng2) * gridSpecVis * specF * 0.90;
     }
     if (globalUniform.directionalLightExists != 0u)
     {
         const ShLightEncoded sunEnc = lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET];
         const float3 toSun = safeNormalize(-sunEnc.data_0.xyz);
-        const float sunVis = isAirborne
-            ? saturate(dot(indirect, float3(0.2126, 0.7152, 0.0722)) * 2.5)
-            : saturate(dot(directLit, float3(0.2126, 0.7152, 0.0722)) * 2.5);
-        specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.0025, 0.0045) * sunVis * max(F, 0.045) * 1.10;
+        const float sceneSunVis = saturate(dot(groundDirect, float3(0.2126, 0.7152, 0.0722)) * 2.5);
+        const float sunVis = lerp(sceneSunVis, sunVis3d, airborneFactor);
+        specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.0025, 0.0045) * sunVis * specF * 1.10;
     }
 
-    const float specScale = lerp(1.0, 1.0 - 0.82 * crust, lavaWeight);
-    const float fresnelMask = F * lerp(1.0, 0.25, lavaWeight);
-    const float3 finalRgb = bodyRgb * (1.0 - fresnelMask) + reflRgb * fresnelMask + specRgb * specScale;
+    float3 lavaEmisRgb = (float3)0.0;
+    if (liquidKind == LIQUID_KIND_LAVA && emissionGain > 0.003)
+    {
+        // Scale magma pockets to ~0.4-0.6m matching Quake *lava, avoiding thin contour bands.
+        const float3 wp = worldPos * 5.2;
+        const float magmaVein = 0.5 + 0.5 * (
+            0.55 * sin(wp.x * 1.3 + wp.z * 1.8 + sin(wp.y * 2.1)) +
+            0.45 * cos(wp.y * 2.5 - wp.x * 1.6 + sin(wp.z * 2.3)));
+        const float veinFactor = smoothstep(0.15, 0.85, magmaVein);
+        const float coreProfile = saturate(thickness * 0.78 + NdotV * 0.12);
+        const float localTemp = saturate(
+            emissionGain * lerp(0.45, 1.06, coreProfile * lerp(0.62, 1.10, veinFactor)));
+        const float emisScale = max(globalUniform.emissionMaxScreenColor, 0.0) *
+                                saturate(globalUniform.emissionBlendStrength);
+        const float3 lavaLayer = liquidLavaScreenEmission(localTemp) * emisScale;
+        if (globalUniform.emissionBlendMode == 0u)
+        {
+            lavaEmisRgb = (float3)0.0;
+        }
+        else if (globalUniform.emissionBlendMode == 2u)
+        {
+            lavaEmisRgb = lavaLayer;
+        }
+        else
+        {
+            const float lavaCov = saturate(max(lavaLayer.r, max(lavaLayer.g, lavaLayer.b)));
+            lavaEmisRgb = min(lavaLayer, (float3)1.0) * lavaCov + max(lavaLayer - 1.0, 0.0);
+        }
+    }
+
+    const float3 finalRgb = bodyRgb * (1.0 - F) + reflRgb * F + specRgb + lavaEmisRgb;
     const float coverage = smoothstep(kFluidThreshold - kFluidEdgeSoft, kFluidThreshold + kFluidEdgeSoft, D);
+    const float avgTrans = dot(transmittance, float3(0.3333333, 0.3333333, 0.3333333));
 
     RsGpuFluidResolveOutput o;
     o.outColor          = float4(min(finalRgb, (float3)32000.0), coverage);
-    o.outScreenEmission = float4(0.0, 0.0, 0.0, 0.0);
+    o.outScreenEmission = float4(0.0, 0.0, 0.0, coverage * saturate(1.0 - avgTrans));
     return o;
 }
