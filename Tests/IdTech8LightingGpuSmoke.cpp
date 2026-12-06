@@ -3724,7 +3724,7 @@ bool CheckScenario16aCase(SmokeHarness &h, float fixedAlbedo, bool moving)
     h.SetEyeStepY(moving ? 0.14f : 0.0f);
     const bool ok =
         h.RunFramesAndCapture(10u, eye, &illumTruth, kWidth, kHeight, false, uploadTruth, imgTruth) &&
-        h.RunFramesAndCapture(12u, eye, &illumRestir, kWidth, kHeight, false, uploadOccluded, imgRestirPrev) &&
+        h.RunFramesAndCapture(16u, eye, &illumRestir, kWidth, kHeight, false, uploadOccluded, imgRestirPrev) &&
         h.RunFramesAndCapture(1u, eye, &illumRestir, kWidth, kHeight, false, uploadOccluded, imgRestirCur);
     h.SetEyeStepY(0.0f);
     h.SetSuppressAutoEyeJitter(false);
