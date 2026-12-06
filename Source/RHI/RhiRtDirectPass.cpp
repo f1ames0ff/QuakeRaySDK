@@ -770,6 +770,26 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex)); // 11
     state.addBindingSet(cloudShadowBinding.GetSet());             // 12
 
+    DispatchDirectRayTracing(pCommandList, state, width, height);
+
+    if (!gbuffersPreTransitioned)
+    {
+        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
+        {
+            if (!FRAMEBUFFER_BINDINGS[i].isUAV)
+            {
+                pCommandList->setTextureState(
+                    target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+            }
+        }
+    }
+}
+
+void RhiRtDirectPass::DispatchDirectRayTracing(nvrhi::ICommandList *pCommandList,
+                                               nvrhi::rt::State &state,
+                                               uint32_t width,
+                                               uint32_t height) const
+{
     nvrhi::rt::DispatchRaysArguments args;
     args.setDimensions(width, height, 1);
 
@@ -790,18 +810,6 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
     state.setShaderTable(shaderTable);
     pCommandList->setRayTracingState(state);
     pCommandList->dispatchRays(args);
-
-    if (!gbuffersPreTransitioned)
-    {
-        for (uint32_t i = 0; i < FRAMEBUFFER_BINDING_COUNT; i++)
-        {
-            if (!FRAMEBUFFER_BINDINGS[i].isUAV)
-            {
-                pCommandList->setTextureState(
-                    target.framebufferTextures[i], nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-            }
-        }
-    }
 }
 
 bool RhiRtDirectPass::EnsureFramebufferTarget(Target &target, uint32_t frameIndex,

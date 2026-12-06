@@ -1336,6 +1336,27 @@ static void FillUniformBaseIllumination(ShGlobalUniform *gu,
     gu->sunBounce[1]               = 1.0f;
 }
 
+static void UpdateEffectiveLightStatsMode(ShGlobalUniform *gu,
+                                          const QrDrawFrameIlluminationParams *pIllum,
+                                          const RhiIdTech8GiPass *giPass,
+                                          const std::shared_ptr<Scene> &scene,
+                                          uint32_t frameIndex)
+{
+    // The RHI allocates (144 MiB) and clears (48 MiB/frame) the light statistics from this very
+    // field, so it carries the mode that is actually consumed, not the one the host asked for.
+    const bool gridEnabled =
+        (pIllum == nullptr || pIllum->idTech8Configured == QR_FALSE)
+            ? true
+            : (pIllum->lightGridEnabled != 0);
+    const bool finalGatherActive = gu->finalGatherParams[0] != 0u && giPass != nullptr &&
+                                   giPass->IsCreated();
+    const bool hasClusterLists =
+        scene != nullptr && scene->GetLightManager() != nullptr &&
+        scene->GetLightManager()->HasPublishedClusterLists(frameIndex);
+    gu->q2LightStatsMode = ResolveEffectiveLightStatsMode(
+        gu->q2LightStatsMode, gu->restirParams[0] != 0u, gridEnabled, finalGatherActive, hasClusterLists);
+}
+
 void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const
 {
     const float IdentityMat4x4[16] =
@@ -1511,20 +1532,8 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
     FillUniformBaseIllumination(gu, drawInfo.pIlluminationParams, lightIndexIgnoreFpv, externalUpscaler);
 
     FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams, rhiRtDirectPass.get());
-
-    // The RHI allocates (144 MiB) and clears (48 MiB/frame) the light statistics from this very
-    // field, so it carries the mode that is actually consumed, not the one the host asked for.
-    const bool gridEnabled =
-        (drawInfo.pIlluminationParams == nullptr || drawInfo.pIlluminationParams->idTech8Configured == QR_FALSE)
-            ? true
-            : (drawInfo.pIlluminationParams->lightGridEnabled != 0);
-    const bool finalGatherActive = gu->finalGatherParams[0] != 0u && rhiIdTech8GiPass != nullptr &&
-                                   rhiIdTech8GiPass->IsCreated();
-    const bool hasClusterLists =
-        scene != nullptr && scene->GetLightManager() != nullptr &&
-        scene->GetLightManager()->HasPublishedClusterLists(currentFrameState.GetFrameIndex());
-    gu->q2LightStatsMode = ResolveEffectiveLightStatsMode(
-        gu->q2LightStatsMode, gu->restirParams[0] != 0u, gridEnabled, finalGatherActive, hasClusterLists);
+    UpdateEffectiveLightStatsMode(gu, drawInfo.pIlluminationParams, rhiIdTech8GiPass.get(), scene,
+                                  currentFrameState.GetFrameIndex());
 
     if( drawInfo.pBloomParams != nullptr )
     {

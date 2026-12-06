@@ -293,12 +293,8 @@ void TestInCellWeakLightDoesNotDominateBrightRoomLight()
           "bright room light must rank ahead of weak tiny in-cell light");
 }
 
-void TestMultiFrameAbaSyncAndStaticNoRebuild()
+struct LightGridSyncSim
 {
-    const uint64_t kHashA = 0x1111222233334444ull;
-    const uint64_t kHashB = 0x5555666677778888ull;
-    const uint64_t kHashDisabled = 0x9999aaaabbbbccccull;
-
     bool     deviceHashValid = false;
     uint64_t deviceHash = 0;
     bool     deviceSeedValid = false;
@@ -307,8 +303,7 @@ void TestMultiFrameAbaSyncAndStaticNoRebuild()
     uint64_t builtRevision = 0;
     uint32_t gpuDispatches = 0;
 
-    auto stepFrame = [&](bool enabled, uint64_t contentHash, uint32_t frameId,
-                         bool &outSourcesCopy, bool &outHeaderCopy)
+    void Step(bool enabled, uint64_t contentHash, uint32_t frameId, bool &outSourcesCopy, bool &outHeaderCopy)
     {
         const uint32_t seed = enabled ? qray::ComputeLightGridFrameSeed(contentHash, frameId) : 0u;
         outSourcesCopy = qray::LightGridNeedsSourcesCopy(deviceHashValid, deviceHash, contentHash);
@@ -332,17 +327,23 @@ void TestMultiFrameAbaSyncAndStaticNoRebuild()
             builtRevision = finalizedRevision;
             gpuDispatches++;
         }
-    };
+    }
+    void ExpectStep(bool enabled, uint64_t contentHash, uint32_t frameId,
+                    bool expectSrc, bool expectHdr, uint32_t expectDispatches, const char *label)
+    {
+        bool srcCopy = false;
+        bool hdrCopy = false;
+        Step(enabled, contentHash, frameId, srcCopy, hdrCopy);
+        CHECK(srcCopy == expectSrc && hdrCopy == expectHdr && gpuDispatches == expectDispatches, "%s", label);
+    }
+};
 
-    bool srcCopy = false;
-    bool hdrCopy = false;
+void TestMultiFrameAbaSyncAndStaticNoRebuild()
+{
+    const uint64_t kHashA = 0x1111222233334444ull;
+    const uint64_t kHashB = 0x5555666677778888ull;
+    const uint64_t kHashDisabled = 0x9999aaaabbbbccccull;
 
-    // Frame 0 (slot 0): state A -> initial upload copies both sources and header and dispatches once.
-    stepFrame(true, kHashA, 0u, srcCopy, hdrCopy);
-    CHECK(srcCopy && hdrCopy && gpuDispatches == 1u,
-          "initial enabled frame must copy both grid sources and header and dispatch once");
-
-    // Frame 1 (slot 1): identical static state A with advancing frameId -> zero copies, zero dispatches.
     const uint32_t seed0 = qray::ComputeLightGridFrameSeed(kHashA, 0u);
     const uint32_t seed1 = qray::ComputeLightGridFrameSeed(kHashA, 1u);
     const uint32_t seed2 = qray::ComputeLightGridFrameSeed(kHashA, 2u);
@@ -350,36 +351,23 @@ void TestMultiFrameAbaSyncAndStaticNoRebuild()
     CHECK(seed0 == seed1 && seed1 == seed2 && seed0 != seedB,
           "header gridSeed must depend on contentHash only, not frameId");
 
-    stepFrame(true, kHashA, 1u, srcCopy, hdrCopy);
-    CHECK(!srcCopy && !hdrCopy && gpuDispatches == 1u,
-          "two static frames must dispatch CmBuildLightGrid exactly once with zero copies on frame 2");
-
-    // Frame 2 (slot 0): state B -> replaces device buffer with B and dispatches again.
-    stepFrame(true, kHashB, 2u, srcCopy, hdrCopy);
-    CHECK(srcCopy && hdrCopy && gpuDispatches == 2u,
-          "state change A->B must copy both grid sources and header and dispatch");
-
-    // Frame 3 (slot 1): returns to state A (A->B->A desync regression).
-    // Even though staging slot 0 held A earlier, device memory holds B so sources MUST be copied.
-    stepFrame(true, kHashA, 3u, srcCopy, hdrCopy);
-    CHECK(srcCopy && hdrCopy && gpuDispatches == 3u,
-          "A->B->A transition must re-copy sources and header over stale device state B");
-
-    // Frame 4 (slot 0): static A again -> zero copies, zero dispatches.
-    stepFrame(true, kHashA, 4u, srcCopy, hdrCopy);
-    CHECK(!srcCopy && !hdrCopy && gpuDispatches == 3u,
-          "steady state after ABA must skip copies and GPU rebuild");
-
-    // Enabled -> Disabled -> Enabled sequence must copy both on re-enable.
-    stepFrame(false, kHashDisabled, 5u, srcCopy, hdrCopy);
-    CHECK(srcCopy && hdrCopy, "disabling grid must upload disabled header and update device hash");
-
-    stepFrame(false, kHashDisabled, 6u, srcCopy, hdrCopy);
-    CHECK(!srcCopy && !hdrCopy, "steady disabled grid must perform zero copies");
-
-    stepFrame(true, kHashA, 7u, srcCopy, hdrCopy);
-    CHECK(srcCopy && hdrCopy && gpuDispatches == 4u,
-          "re-enabling grid after disabled state must re-copy both sources and header and dispatch");
+    LightGridSyncSim sim;
+    sim.ExpectStep(true, kHashA, 0u, true, true, 1u,
+                   "initial enabled frame must copy both grid sources and header and dispatch once");
+    sim.ExpectStep(true, kHashA, 1u, false, false, 1u,
+                   "two static frames must dispatch CmBuildLightGrid exactly once with zero copies on frame 2");
+    sim.ExpectStep(true, kHashB, 2u, true, true, 2u,
+                   "state change A->B must copy both grid sources and header and dispatch");
+    sim.ExpectStep(true, kHashA, 3u, true, true, 3u,
+                   "A->B->A transition must re-copy sources and header over stale device state B");
+    sim.ExpectStep(true, kHashA, 4u, false, false, 3u,
+                   "steady state after ABA must skip copies and GPU rebuild");
+    sim.ExpectStep(false, kHashDisabled, 5u, true, true, 3u,
+                   "disabling grid must upload disabled header and update device hash");
+    sim.ExpectStep(false, kHashDisabled, 6u, false, false, 3u,
+                   "steady disabled grid must perform zero copies");
+    sim.ExpectStep(true, kHashA, 7u, true, true, 4u,
+                   "re-enabling grid after disabled state must re-copy both sources and header and dispatch");
 }
 
 void TestTailPoolPackingAndPerFrameDecorrelation()

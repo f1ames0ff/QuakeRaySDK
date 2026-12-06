@@ -701,6 +701,42 @@ public:
         return validationErrors.load(std::memory_order_relaxed);
     }
 
+    bool InitHostGpuContextContract()
+    {
+        qray::QrayGpuContext gpuContext = {};
+        gpuContext.header = {
+            sizeof(qray::QrayGpuContext),
+            qray::kGpuContextContractVersion,
+        };
+        if (!Check(qray::qrGetGpuContext(instance, &gpuContext), "get shared GPU context"))
+            return false;
+
+        if (gpuContext.pDevice == nullptr || gpuContext.pVulkanDevice == nullptr ||
+            gpuContext.nativeVulkan.instance == VK_NULL_HANDLE ||
+            gpuContext.nativeVulkan.physicalDevice == VK_NULL_HANDLE ||
+            gpuContext.nativeVulkan.device == VK_NULL_HANDLE ||
+            gpuContext.nativeVulkan.graphicsQueue == VK_NULL_HANDLE ||
+            gpuContext.capabilities.graphicsQueueCount == 0 ||
+            (gpuContext.capabilities.flags & qray::QRAY_GPU_CAP_SHARED_NVRHI_DEVICE) == 0)
+        {
+            std::fprintf(stderr, "shared GPU context is incomplete\n");
+            return false;
+        }
+
+        nvrhi::BufferDesc hostBufferDesc;
+        hostBufferDesc.byteSize = 256;
+        hostBufferDesc.initialState = nvrhi::ResourceStates::CopyDest;
+        hostBufferDesc.keepInitialState = true;
+        hostBufferDesc.debugName = "Host GPU-context contract probe";
+        hostProbeBuffer = gpuContext.pDevice->createBuffer(hostBufferDesc);
+        if (hostProbeBuffer == nullptr)
+        {
+            std::fprintf(stderr, "host NVRHI resource creation failed\n");
+            return false;
+        }
+        return true;
+    }
+
     bool Create()
     {
         if (!validationConfig.IsActive())
@@ -790,37 +826,8 @@ public:
             return false;
         }
 
-        gpuContext = {};
-        gpuContext.header = {
-            sizeof(qray::QrayGpuContext),
-            qray::kGpuContextContractVersion,
-        };
-        if (!Check(qray::qrGetGpuContext(instance, &gpuContext), "get shared GPU context"))
+        if (!InitHostGpuContextContract())
             return false;
-
-        if (gpuContext.pDevice == nullptr || gpuContext.pVulkanDevice == nullptr ||
-            gpuContext.nativeVulkan.instance == VK_NULL_HANDLE ||
-            gpuContext.nativeVulkan.physicalDevice == VK_NULL_HANDLE ||
-            gpuContext.nativeVulkan.device == VK_NULL_HANDLE ||
-            gpuContext.nativeVulkan.graphicsQueue == VK_NULL_HANDLE ||
-            gpuContext.capabilities.graphicsQueueCount == 0 ||
-            (gpuContext.capabilities.flags & qray::QRAY_GPU_CAP_SHARED_NVRHI_DEVICE) == 0)
-        {
-            std::fprintf(stderr, "shared GPU context is incomplete\n");
-            return false;
-        }
-
-        nvrhi::BufferDesc hostBufferDesc;
-        hostBufferDesc.byteSize = 256;
-        hostBufferDesc.initialState = nvrhi::ResourceStates::CopyDest;
-        hostBufferDesc.keepInitialState = true;
-        hostBufferDesc.debugName = "Host GPU-context contract probe";
-        hostProbeBuffer = gpuContext.pDevice->createBuffer(hostBufferDesc);
-        if (hostProbeBuffer == nullptr)
-        {
-            std::fprintf(stderr, "host NVRHI resource creation failed\n");
-            return false;
-        }
 
         qray::QrayGpuFrameHooks hooks = {};
         hooks.header = { sizeof(qray::QrayGpuFrameHooks), qray::kGpuContextContractVersion };

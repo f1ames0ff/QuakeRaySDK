@@ -448,6 +448,8 @@ private:
     bool ValidateRenderInputs(nvrhi::rt::IAccelStruct *pTopLevel, const Framebuffers *pFramebuffers,
                               nvrhi::IBuffer *pUniformBuffer,
                               const RhiRtPrimaryPass::VertexData &vertexData);
+    void DispatchDirectRayTracing(nvrhi::ICommandList *pCommandList, nvrhi::rt::State &state,
+                                  uint32_t width, uint32_t height) const;
     bool PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target, uint32_t frameIndex,
                          uint32_t frameId, uint32_t lightStatsMode);
     bool CreatePassLayouts();

@@ -1814,6 +1814,60 @@ bool CheckParticleFrontBackPhase(SmokeHarness &h, QrDrawFrameIlluminationParams 
     return true;
 }
 
+struct ParticleProxyCaptures
+{
+    Rgba16fImage imgOff;
+    Rgba16fImage imgHalf;
+    Rgba16fImage imgEdge98;
+    Rgba16fImage imgFull;
+    Rgba16fImage imgGreen;
+    RoiStats pFront;
+    RoiStats pBack;
+};
+
+bool VerifyParticleAndProxySingleCountStats(const ParticleProxyCaptures &c)
+{
+    const RoiStats pOff = AnalyzeRoi(c.imgOff, 155u, 110u, 195u, 150u);
+    const RoiStats pHalf = AnalyzeRoi(c.imgHalf, 155u, 110u, 195u, 150u);
+    const RoiStats p98 = AnalyzeRoi(c.imgEdge98, 155u, 110u, 195u, 150u);
+    const RoiStats pFull = AnalyzeRoi(c.imgFull, 155u, 110u, 195u, 150u);
+    const RoiStats pGreen = AnalyzeRoi(c.imgGreen, 155u, 110u, 195u, 150u);
+    const RoiStats qOff = AnalyzeRoi(c.imgOff, 245u, 95u, 295u, 140u);
+    const RoiStats qHalf = AnalyzeRoi(c.imgHalf, 245u, 95u, 295u, 140u);
+    const RoiStats q98 = AnalyzeRoi(c.imgEdge98, 245u, 95u, 295u, 140u);
+    const RoiStats qFull = AnalyzeRoi(c.imgFull, 245u, 95u, 295u, 140u);
+    const RoiStats gOff = AnalyzeRoi(c.imgOff, 420u, 95u, 490u, 150u);
+    const RoiStats g98 = AnalyzeRoi(c.imgEdge98, 420u, 95u, 490u, 150u);
+    const RoiStats gFull = AnalyzeRoi(c.imgFull, 420u, 95u, 490u, 150u);
+
+    const double partGlassRatio = pFull.meanLum / std::max(gFull.meanLum, 1e-4);
+    std::printf("Scenario 6b (ParticlePoints): off=%.4f b0.5=%.4f b0.98=%.4f b1.0=%.4f greenG=%.4f front=%.4f back=%.4f\n",
+                pOff.meanLum, pHalf.meanLum, p98.meanLum, pFull.meanLum, pGreen.meanG,
+                c.pFront.meanLum, c.pBack.meanLum);
+    std::printf("Scenario 6b (ParticleQuad+Proxy): quad off=%.4f b0.5=%.4f b0.98=%.4f b1.0=%.4f | "
+                "proxy+glass off=%.4f b0.98=%.4f b1.0=%.4f ratio=%.3f\n",
+                qOff.meanLum, qHalf.meanLum, q98.meanLum, qFull.meanLum,
+                gOff.meanLum, g98.meanLum, gFull.meanLum, partGlassRatio);
+
+    const double pHi = std::max(pOff.meanLum, pFull.meanLum);
+    const double pLo = std::min(pOff.meanLum, pFull.meanLum);
+    const double qHi = std::max(qOff.meanLum, qFull.meanLum);
+    const double qLo = std::min(qOff.meanLum, qFull.meanLum);
+    const bool noCliff = std::fabs(pFull.meanLum - p98.meanLum) < 0.03 &&
+                         std::fabs(qFull.meanLum - q98.meanLum) < 0.03 &&
+                         std::fabs(gFull.meanLum - g98.meanLum) < 0.03;
+    const bool convex = pHalf.meanLum >= pLo - 0.03 && pHalf.meanLum <= pHi + 0.03 &&
+                        qHalf.meanLum >= qLo - 0.03 && qHalf.meanLum <= qHi + 0.03;
+    return Require(noCliff, "Scenario 6b particle/quad/proxy have no 0.999 cliff / double-count jump") &&
+           Require(convex, "Scenario 6b particle/quad blend=0.5 stays convex between off and full froxel") &&
+           Require(partGlassRatio >= 0.30 && partGlassRatio <= 1.40,
+                   "Scenario 6b particle/glass froxel ratio matches single-count expectation") &&
+           Require(c.pFront.meanLum > c.pBack.meanLum + 0.01 && c.pBack.meanLum > 0.01,
+                   "Scenario 6b front-lit particle brighter than back-lit (no -toViewer inversion) and back-lit positive") &&
+           Require(pGreen.meanG - pOff.meanG > 0.05,
+                   "Scenario 6b particle froxel green coverage signal");
+}
+
 bool CheckParticleAndProxySingleCount(SmokeHarness &h, QrDrawFrameIlluminationParams illum)
 {
     const float eye[3] = { 0.0f, 0.2f, 1.3f };
@@ -1836,66 +1890,62 @@ bool CheckParticleAndProxySingleCount(SmokeHarness &h, QrDrawFrameIlluminationPa
     };
 
     h.SetSuppressAutoEyeJitter(true);
-    Rgba16fImage imgOff, imgHalf, imgEdge98, imgFull, imgGreen;
+    ParticleProxyCaptures cap;
     illum.transparencyFroxelEnabled = 0u;
     illum.transparencyFroxelBlend = 1.0f;
-    bool ok = h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, imgOff);
+    bool ok = h.RunFramesAndCapture(6u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, cap.imgOff);
     illum.transparencyFroxelEnabled = 1u;
     illum.transparencyFroxelBlend = 0.5f;
-    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, imgHalf);
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, cap.imgHalf);
     illum.transparencyFroxelBlend = 0.98f;
-    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, imgEdge98);
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, cap.imgEdge98);
     illum.transparencyFroxelBlend = 1.0f;
-    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, imgFull);
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, cap.imgFull);
     illum.transparencyFroxelEnabled = 2u;
-    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, imgGreen);
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadSpritesAndLights, cap.imgGreen);
     h.SetSuppressAutoEyeJitter(false);
-    RoiStats pFront, pBack;
-    ok = ok && CheckParticleFrontBackPhase(h, illum, eye, leftPtPos, pFront, pBack);
+    ok = ok && CheckParticleFrontBackPhase(h, illum, eye, leftPtPos, cap.pFront, cap.pBack);
+    return ok && VerifyParticleAndProxySingleCountStats(cap);
+}
+
+bool CheckVolumetricSmokeFroxelIndirect(SmokeHarness &h, QrDrawFrameIlluminationParams illum,
+                                        const float eye[3], const float smokeCenter[3])
+{
+    if (!CheckQr(qrSetSmokeRenderMode(h.Instance(), QR_SMOKE_RENDER_MODE_VOLUMETRIC),
+                 "restore volumetric smoke mode"))
+    {
+        return false;
+    }
+    auto uploadVolSmokeIndirect = [&](uint32_t) -> bool {
+        const float spotPos[3] = { 0.0f, 4.0f, 2.4f };
+        const float spotCol[3] = { 60.0f, 52.0f, 44.0f };
+        return UploadSmokePuff(h.Instance(), h.WhiteMat(), smokeCenter, 0.85f, 0.95f, 1.5f) &&
+               UploadUpSpot(h.Instance(), 9073ull, spotPos, spotCol);
+    };
+    h.SetSuppressAutoEyeJitter(true);
+    Rgba16fImage vOff, vOn, vGreen;
+    illum.transparencyFroxelEnabled = 0u;
+    illum.transparencyFroxelBlend = 1.0f;
+    bool ok = h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadVolSmokeIndirect, vOff);
+    illum.transparencyFroxelEnabled = 1u;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadVolSmokeIndirect, vOn);
+    illum.transparencyFroxelEnabled = 2u;
+    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadVolSmokeIndirect, vGreen);
+    h.SetSuppressAutoEyeJitter(false);
     if (!ok)
     {
         return false;
     }
 
-    const RoiStats pOff = AnalyzeRoi(imgOff, 155u, 110u, 195u, 150u);
-    const RoiStats pHalf = AnalyzeRoi(imgHalf, 155u, 110u, 195u, 150u);
-    const RoiStats p98 = AnalyzeRoi(imgEdge98, 155u, 110u, 195u, 150u);
-    const RoiStats pFull = AnalyzeRoi(imgFull, 155u, 110u, 195u, 150u);
-    const RoiStats pGreen = AnalyzeRoi(imgGreen, 155u, 110u, 195u, 150u);
-    const RoiStats qOff = AnalyzeRoi(imgOff, 245u, 95u, 295u, 140u);
-    const RoiStats qHalf = AnalyzeRoi(imgHalf, 245u, 95u, 295u, 140u);
-    const RoiStats q98 = AnalyzeRoi(imgEdge98, 245u, 95u, 295u, 140u);
-    const RoiStats qFull = AnalyzeRoi(imgFull, 245u, 95u, 295u, 140u);
-    const RoiStats gOff = AnalyzeRoi(imgOff, 420u, 95u, 490u, 150u);
-    const RoiStats g98 = AnalyzeRoi(imgEdge98, 420u, 95u, 490u, 150u);
-    const RoiStats gFull = AnalyzeRoi(imgFull, 420u, 95u, 490u, 150u);
-
-    const double partGlassRatio = pFull.meanLum / std::max(gFull.meanLum, 1e-4);
-    std::printf("Scenario 6b (ParticlePoints): off=%.4f b0.5=%.4f b0.98=%.4f b1.0=%.4f greenG=%.4f front=%.4f back=%.4f\n",
-                pOff.meanLum, pHalf.meanLum, p98.meanLum, pFull.meanLum, pGreen.meanG,
-                pFront.meanLum, pBack.meanLum);
-    std::printf("Scenario 6b (ParticleQuad+Proxy): quad off=%.4f b0.5=%.4f b0.98=%.4f b1.0=%.4f | "
-                "proxy+glass off=%.4f b0.98=%.4f b1.0=%.4f ratio=%.3f\n",
-                qOff.meanLum, qHalf.meanLum, q98.meanLum, qFull.meanLum,
-                gOff.meanLum, g98.meanLum, gFull.meanLum, partGlassRatio);
-
-    const double pHi = std::max(pOff.meanLum, pFull.meanLum);
-    const double pLo = std::min(pOff.meanLum, pFull.meanLum);
-    const double qHi = std::max(qOff.meanLum, qFull.meanLum);
-    const double qLo = std::min(qOff.meanLum, qFull.meanLum);
-    const bool noCliff = std::fabs(pFull.meanLum - p98.meanLum) < 0.03 &&
-                         std::fabs(qFull.meanLum - q98.meanLum) < 0.03 &&
-                         std::fabs(gFull.meanLum - g98.meanLum) < 0.03;
-    const bool convex = pHalf.meanLum >= pLo - 0.03 && pHalf.meanLum <= pHi + 0.03 &&
-                        qHalf.meanLum >= qLo - 0.03 && qHalf.meanLum <= qHi + 0.03;
-    return Require(noCliff, "Scenario 6b particle/quad/proxy have no 0.999 cliff / double-count jump") &&
-           Require(convex, "Scenario 6b particle/quad blend=0.5 stays convex between off and full froxel") &&
-           Require(partGlassRatio >= 0.30 && partGlassRatio <= 1.40,
-                   "Scenario 6b particle/glass froxel ratio matches single-count expectation") &&
-           Require(pFront.meanLum > pBack.meanLum + 0.01 && pBack.meanLum > 0.01,
-                   "Scenario 6b front-lit particle brighter than back-lit (no -toViewer inversion) and back-lit positive") &&
-           Require(pGreen.meanG - pOff.meanG > 0.05,
-                   "Scenario 6b particle froxel green coverage signal");
+    const RoiStats rvOff = AnalyzeRoi(vOff, 160u, 88u, 216u, 140u);
+    const RoiStats rvOn = AnalyzeRoi(vOn, 160u, 88u, 216u, 140u);
+    const RoiStats rvGreen = AnalyzeRoi(vGreen, 160u, 88u, 216u, 140u);
+    std::printf("Scenario 6b (VolSmoke CmSmokeLight): off=%.4f on=%.4f greenG=%.4f\n",
+                rvOff.meanLum, rvOn.meanLum, rvGreen.meanG);
+    return Require(rvOn.meanLum > rvOff.meanLum + 0.005,
+                   "Scenario 6b primary volumetric smoke reacts to indirect froxel GI") &&
+           Require(rvGreen.meanG - rvOff.meanG > 0.02,
+                   "Scenario 6b primary volumetric smoke green coverage signal");
 }
 
 bool CheckRasterAndVolumetricSmokeFroxels(SmokeHarness &h, QrDrawFrameIlluminationParams illum)
@@ -1930,6 +1980,11 @@ bool CheckRasterAndVolumetricSmokeFroxels(SmokeHarness &h, QrDrawFrameIlluminati
     ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadLegacySmokeAndLight, sFull);
     illum.transparencyFroxelEnabled = 2u;
     ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadLegacySmokeAndLight, sGreen);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
 
     const RoiStats rOff = AnalyzeRoi(sOff, 160u, 88u, 216u, 140u);
     const RoiStats rHalf = AnalyzeRoi(sHalf, 160u, 88u, 216u, 140u);
@@ -1937,53 +1992,21 @@ bool CheckRasterAndVolumetricSmokeFroxels(SmokeHarness &h, QrDrawFrameIlluminati
     const RoiStats rFull = AnalyzeRoi(sFull, 160u, 88u, 216u, 140u);
     const RoiStats rGreen = AnalyzeRoi(sGreen, 160u, 88u, 216u, 140u);
     const RoiStats gFull = AnalyzeRoi(sFull, 415u, 90u, 535u, 155u);
-
-    // Primary volumetric smoke (CmSmokeLight + CmLightShaftVolume) with indirect upward spot bounce.
-    ok = ok && CheckQr(qrSetSmokeRenderMode(h.Instance(), QR_SMOKE_RENDER_MODE_VOLUMETRIC),
-                       "restore volumetric smoke mode");
-    auto uploadVolSmokeIndirect = [&](uint32_t) -> bool {
-        const float spotPos[3] = { 0.0f, 4.0f, 2.4f };
-        const float spotCol[3] = { 60.0f, 52.0f, 44.0f };
-        return UploadSmokePuff(h.Instance(), h.WhiteMat(), smokeCenter, 0.85f, 0.95f, 1.5f) &&
-               UploadUpSpot(h.Instance(), 9073ull, spotPos, spotCol);
-    };
-    Rgba16fImage vOff, vOn, vGreen;
-    illum.transparencyFroxelEnabled = 0u;
-    illum.transparencyFroxelBlend = 1.0f;
-    ok = ok && h.RunFramesAndCapture(8u, eye, &illum, kWidth, kHeight, false, uploadVolSmokeIndirect, vOff);
-    illum.transparencyFroxelEnabled = 1u;
-    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadVolSmokeIndirect, vOn);
-    illum.transparencyFroxelEnabled = 2u;
-    ok = ok && h.RunFramesAndCapture(4u, eye, &illum, kWidth, kHeight, false, uploadVolSmokeIndirect, vGreen);
-    h.SetSuppressAutoEyeJitter(false);
-    if (!ok)
-    {
-        return false;
-    }
-
-    const RoiStats rvOff = AnalyzeRoi(vOff, 160u, 88u, 216u, 140u);
-    const RoiStats rvOn = AnalyzeRoi(vOn, 160u, 88u, 216u, 140u);
-    const RoiStats rvGreen = AnalyzeRoi(vGreen, 160u, 88u, 216u, 140u);
-
     std::printf("Scenario 6b (RsSmoke single-count): off=%.4f b0.5=%.4f b0.98=%.4f b1.0=%.4f glass=%.4f greenG=%.4f\n",
                 rOff.meanLum, rHalf.meanLum, r98.meanLum, rFull.meanLum, gFull.meanLum, rGreen.meanG);
-    std::printf("Scenario 6b (VolSmoke CmSmokeLight): off=%.4f on=%.4f greenG=%.4f\n",
-                rvOff.meanLum, rvOn.meanLum, rvGreen.meanG);
 
     const double rHi = std::max(rOff.meanLum, rFull.meanLum);
     const double rLo = std::min(rOff.meanLum, rFull.meanLum);
-    return Require(std::fabs(rFull.meanLum - r98.meanLum) < 0.03,
-                   "Scenario 6b RsSmoke has no 0.999 cliff / double-count jump") &&
-           Require(rHalf.meanLum >= rLo - 0.03 && rHalf.meanLum <= rHi + 0.03,
-                   "Scenario 6b RsSmoke blend=0.5 stays convex between off and full froxel") &&
-           Require(rFull.meanLum > 0.01 && rFull.meanLum <= gFull.meanLum * 1.15,
-                   "Scenario 6b RsSmoke brightness bounded by single-count glass expectation") &&
-           Require(rGreen.meanG - rOff.meanG > 0.05,
-                   "Scenario 6b RsSmoke green coverage signal") &&
-           Require(rvOn.meanLum > rvOff.meanLum + 0.005,
-                   "Scenario 6b primary volumetric smoke reacts to indirect froxel GI") &&
-           Require(rvGreen.meanG - rvOff.meanG > 0.02,
-                   "Scenario 6b primary volumetric smoke green coverage signal");
+    const bool rasterOk =
+        Require(std::fabs(rFull.meanLum - r98.meanLum) < 0.03,
+                "Scenario 6b RsSmoke has no 0.999 cliff / double-count jump") &&
+        Require(rHalf.meanLum >= rLo - 0.03 && rHalf.meanLum <= rHi + 0.03,
+                "Scenario 6b RsSmoke blend=0.5 stays convex between off and full froxel") &&
+        Require(rFull.meanLum > 0.01 && rFull.meanLum <= gFull.meanLum * 1.15,
+                "Scenario 6b RsSmoke brightness bounded by single-count glass expectation") &&
+        Require(rGreen.meanG - rOff.meanG > 0.05,
+                "Scenario 6b RsSmoke green coverage signal");
+    return CheckVolumetricSmokeFroxelIndirect(h, illum, eye, smokeCenter) && rasterOk;
 }
 
 bool CheckWaterMaterialFroxelsAndGreyMotion(SmokeHarness &h, QrDrawFrameIlluminationParams illum)
@@ -4008,8 +4031,10 @@ bool UploadDenseIndoor32Lights(QrInstance instance)
     const float col[3] = { 1.8f, 1.6f, 1.4f };
     for (uint32_t i = 0; i < 32u; i++)
     {
-        const float x = -2.6f + 0.74f * float(i % 8u);
-        const float y = 1.0f + 1.8f * float(i / 8u);
+        const uint32_t colIdx = i % 8u;
+        const uint32_t rowIdx = i / 8u;
+        const float x = -2.6f + 0.74f * float(colIdx);
+        const float y = 1.0f + 1.8f * float(rowIdx);
         const float pos[3] = { x, y, 2.7f };
         if (!UploadSpherical(instance, 9980ull + i, pos, col, 0.14f))
         {
@@ -4207,6 +4232,41 @@ bool CheckScenario17StaticLightGridNoRebuild(SmokeHarness &h, const float eye[3]
                    "Scenario 17 dense tail-pool grid illuminates textured and grey-lighting static/motion views");
 }
 
+bool UploadScenario17ClusterFallbackLights(QrInstance instance)
+{
+    std::array<QrClusterLightSource, 140> sources = {};
+    for (uint32_t i = 0u; i < 140u; i++)
+    {
+        const uint32_t colIdx = i % 7u;
+        const uint32_t rowIdx = (i / 7u) % 5u;
+        const uint32_t layerIdx = i / 35u;
+        const float px = -2.0f + float(colIdx) * 0.65f;
+        const float py = 2.8f + float(rowIdx) * 0.65f;
+        const float pz = 0.8f + float(layerIdx) * 0.50f;
+        const float pos[3] = { px, py, pz };
+        const float col[3] = { 0.45f, 0.38f, 0.30f };
+        const uint64_t uid = 17000ull + i;
+        if (!UploadSpherical(instance, uid, pos, col, 0.15f))
+        {
+            return false;
+        }
+        sources[i].uniqueID = uid;
+        sources[i].origin = { { px, py, pz } };
+        sources[i].cluster = 1u;
+        sources[i].reach = 12.0f;
+        sources[i].radius = 0.15f;
+        sources[i].power = 1.2f;
+    }
+    QrClusterLightSourcesUploadInfo clInfo = {};
+    clInfo.numLights = uint32_t(sources.size());
+    clInfo.pLights = sources.data();
+    clInfo.topUpReach = 12.0f;
+    clInfo.allowIncremental = 1;
+    clInfo.allowOverflow = 1;
+    return CheckQr(qrUploadClusterLightSources(instance, &clInfo),
+                   "Scenario 17 upload cluster light sources");
+}
+
 bool CheckScenario17NonGridClusterFallback(SmokeHarness &h, const float eye[3],
                                           const qray::LightMemoryDiagnostics &diagBefore)
 {
@@ -4225,34 +4285,7 @@ bool CheckScenario17NonGridClusterFallback(SmokeHarness &h, const float eye[3],
     }
 
     auto uploadClusterFallback = [&](uint32_t) -> bool {
-        std::array<QrClusterLightSource, 140> sources = {};
-        for (uint32_t i = 0u; i < 140u; i++)
-        {
-            const float px = -2.0f + float(i % 7u) * 0.65f;
-            const float py = 2.8f + float((i / 7u) % 5u) * 0.65f;
-            const float pz = 0.8f + float(i / 35u) * 0.50f;
-            const float pos[3] = { px, py, pz };
-            const float col[3] = { 0.45f, 0.38f, 0.30f };
-            const uint64_t uid = 17000ull + i;
-            if (!UploadSpherical(h.Instance(), uid, pos, col, 0.15f))
-            {
-                return false;
-            }
-            sources[i].uniqueID = uid;
-            sources[i].origin = { { px, py, pz } };
-            sources[i].cluster = 1u;
-            sources[i].reach = 12.0f;
-            sources[i].radius = 0.15f;
-            sources[i].power = 1.2f;
-        }
-        QrClusterLightSourcesUploadInfo clInfo = {};
-        clInfo.numLights = uint32_t(sources.size());
-        clInfo.pLights = sources.data();
-        clInfo.topUpReach = 12.0f;
-        clInfo.allowIncremental = 1;
-        clInfo.allowOverflow = 1;
-        return CheckQr(qrUploadClusterLightSources(h.Instance(), &clInfo),
-                       "Scenario 17 upload cluster light sources");
+        return UploadScenario17ClusterFallbackLights(h.Instance());
     };
 
     QrDrawFrameIlluminationParams illumFallback = h.MakeBaseIllum();
@@ -4265,31 +4298,20 @@ bool CheckScenario17NonGridClusterFallback(SmokeHarness &h, const float eye[3],
     illumFallbackGrey.fixedAlbedo = 0.5f;
 
     Rgba16fImage imgFallbackTex, imgFallbackGrey, imgGridBack0, imgGridBack1;
-    if (!h.RunFramesAndCapture(4u, eye, &illumFallback, kWidth, kHeight, false,
-                               uploadClusterFallback, imgFallbackTex) ||
-        !h.RunFramesAndCapture(2u, eye, &illumFallbackGrey, kWidth, kHeight, false,
-                               uploadClusterFallback, imgFallbackGrey))
-    {
-        return false;
-    }
-
     qray::LightMemoryDiagnostics dFallback = {};
-    if (!qray::GetLightMemoryDiagnostics(h.Instance(), dFallback))
-    {
-        return false;
-    }
-
-    // Re-enabling the light grid must immediately halt per-frame lightStats fills.
-    QrDrawFrameIlluminationParams illumGridBack = illumFallback;
-    illumGridBack.lightGridEnabled = 1u;
     qray::LightMemoryDiagnostics dBack0 = {};
     qray::LightMemoryDiagnostics dBack1 = {};
-    if (!h.RunFramesAndCapture(1u, eye, &illumGridBack, kWidth, kHeight, false,
-                               uploadClusterFallback, imgGridBack0) ||
-        !qray::GetLightMemoryDiagnostics(h.Instance(), dBack0) ||
-        !h.RunFramesAndCapture(2u, eye, &illumGridBack, kWidth, kHeight, false,
-                               uploadClusterFallback, imgGridBack1) ||
-        !qray::GetLightMemoryDiagnostics(h.Instance(), dBack1))
+    QrDrawFrameIlluminationParams illumGridBack = illumFallback;
+    illumGridBack.lightGridEnabled = 1u;
+    const bool ran =
+        h.RunFramesAndCapture(4u, eye, &illumFallback, kWidth, kHeight, false, uploadClusterFallback, imgFallbackTex) &&
+        h.RunFramesAndCapture(2u, eye, &illumFallbackGrey, kWidth, kHeight, false, uploadClusterFallback, imgFallbackGrey) &&
+        qray::GetLightMemoryDiagnostics(h.Instance(), dFallback) &&
+        h.RunFramesAndCapture(1u, eye, &illumGridBack, kWidth, kHeight, false, uploadClusterFallback, imgGridBack0) &&
+        qray::GetLightMemoryDiagnostics(h.Instance(), dBack0) &&
+        h.RunFramesAndCapture(2u, eye, &illumGridBack, kWidth, kHeight, false, uploadClusterFallback, imgGridBack1) &&
+        qray::GetLightMemoryDiagnostics(h.Instance(), dBack1);
+    if (!ran)
     {
         return false;
     }
@@ -4307,16 +4329,18 @@ bool CheckScenario17NonGridClusterFallback(SmokeHarness &h, const float eye[3],
                 sTex.meanLum, sGrey.meanLum);
 
     constexpr uint64_t kFullStatsBytes = 144ull * 1024ull * 1024ull;
+    const bool growthOk = dFallback.clusterListDeviceBytes > diagBefore.clusterListDeviceBytes &&
+                          dFallback.clusterListDeviceBytes < 1024ull * 1024ull;
+    const bool litOk = sTex.meanLum > 0.05 && sGrey.meanLum > 0.05;
     return Require(dFallback.lightStatsDeviceBytes == kFullStatsBytes,
                    "Scenario 17 non-grid fallback lazily allocates 144 MiB lightStats") &&
            Require(dFallback.lightStatsFillCount > 0u,
                    "Scenario 17 non-grid fallback fills active lightStats clusters") &&
            Require(dBack1.lightStatsFillCount == dBack0.lightStatsFillCount,
                    "Scenario 17 re-enabling light grid stops lightStats fills immediately") &&
-           Require(dFallback.clusterListDeviceBytes > diagBefore.clusterListDeviceBytes &&
-                       dFallback.clusterListDeviceBytes < 1024ull * 1024ull,
+           Require(growthOk,
                    "Scenario 17 cluster lists grow lazily to published demand without allocating 20 MiB") &&
-           Require(sTex.meanLum > 0.05 && sGrey.meanLum > 0.05,
+           Require(litOk,
                    "Scenario 17 non-grid cluster fallback illuminates textured and grey-lighting views");
 }
 
