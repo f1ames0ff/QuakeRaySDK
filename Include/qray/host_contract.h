@@ -152,6 +152,7 @@ struct QraySceneAsset
     QrayArrayView<QraySceneDtalBatch> dtalBatches;
     QraySceneWorldLights worldLights;
     QrayArrayView<QrFogVolume> fogVolumes;
+    QrayArrayView<QrMediumVolume> mediumVolumes;
 };
 
 enum QrayFrameViewFlagBits : uint32_t
@@ -229,6 +230,7 @@ struct QrayFrameUpdates
     QrayArrayView<QrParticleBurstInfo> particleBursts;
     QrayArrayView<QrParticleEmitterInfo> particleEmitters;
     QrayArrayView<QrVectorFieldVolume> vectorFieldVolumes;
+    QrayArrayView<QrMediumVolume> mediumVolumes;
 };
 
 enum QrayMaterialIntentFlagBits : uint32_t

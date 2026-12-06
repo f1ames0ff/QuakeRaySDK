@@ -19,11 +19,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 #include "Generated/ShaderCommonC.h"
 #include "Matrix.h"
 #include "SubsurfacePacking.h"
+#include "WaterPacking.h"
+#include "WaterSmoothing.h"
 
 using namespace qray;
 
@@ -35,6 +38,20 @@ namespace
     uint32_t AlignUpBy3( uint32_t x )
     {
         return ( ( x + 2 ) / 3 ) * 3;
+    }
+
+    uint32_t PackPortalIndexField( const QrGeometryUploadInfo &info )
+    {
+        const uint32_t rawPortal =
+            info.pPortalIndex != nullptr ? uint32_t( *info.pPortalIndex ) : uint32_t( PORTAL_INDEX_NONE );
+        const uint32_t decalBit =
+            ( info.flags & QR_GEOMETRY_UPLOAD_RECEIVE_DECALS_BIT ) != 0u ? uint32_t( PORTAL_FLAG_RECEIVE_DECALS ) : 0u;
+        return rawPortal | decalBit;
+    }
+
+    float SanitizeDefaultEmission( float emission )
+    {
+        return std::isfinite( emission ) ? std::clamp( emission, 0.0f, 1000.0f ) : 0.0f;
     }
 
     void ApplySubsurfaceInstanceParams( const QrGeometryUploadInfo &info,
@@ -59,6 +76,25 @@ namespace
         {
             geomInfo.flags |= GEOM_INST_FLAG_SUBSURFACE;
         }
+    }
+
+    void ApplyWaterInstanceParams( const QrGeometryUploadInfo &info,
+                                   ShGeometryInstance         &geomInfo )
+    {
+        const bool enabled =
+            ( info.flags & QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT ) != 0 &&
+            IsWaterMaterialPassThrough( info.passThroughType );
+
+        if( !enabled )
+        {
+            return;
+        }
+
+        const PackedWaterGeometryWords packed = PackWaterParams( info.waterParams );
+        geomInfo.materialColors[ 0 ][ 3 ]     = packed.color0Alpha;
+        memcpy( geomInfo.materialColors[ 1 ], packed.layerColor1, sizeof( packed.layerColor1 ) );
+        memcpy( geomInfo.materialColors[ 2 ], packed.layerColor2, sizeof( packed.layerColor2 ) );
+        geomInfo.subsurfacePacked             = packed.packedWord;
     }
 
     uint32_t GetMaterialsBlendFlags( const QrGeometryMaterialBlendType blendingTypes[],
@@ -86,7 +122,6 @@ namespace
     uint32_t GetGeometryPassThroughFlags( const QrGeometryUploadInfo &info )
     {
         uint32_t flags = 0;
-
         switch( info.passThroughType )
         {
             case QR_GEOMETRY_PASS_THROUGH_TYPE_MIRROR:
@@ -159,6 +194,11 @@ namespace
             {
                 flags |= entry.instFlags;
             }
+        }
+
+        if( ShouldSmoothWaterGeometry( info ) )
+        {
+            flags &= ~( GEOM_INST_FLAG_GENERATE_NORMALS | GEOM_INST_FLAG_INVERTED_NORMALS );
         }
 
         if( info.flags & QR_GEOMETRY_UPLOAD_REFL_REFR_ALBEDO_MULTIPLY_BIT )
@@ -419,7 +459,7 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
     geomInfo.indexCount         = useIndices ? info.indexCount : UINT32_MAX;
     geomInfo.defaultRoughness   = std::clamp( info.defaultRoughness, 0.0f, 1.0f );
     geomInfo.defaultMetallicity = std::clamp( info.defaultMetallicity, 0.0f, 1.0f );
-    geomInfo.defaultEmission    = std::clamp( info.defaultEmission, 0.0f, 1.0f );
+    geomInfo.defaultEmission    = SanitizeDefaultEmission( info.defaultEmission );
 
     Matrix::ToMat4Transposed( geomInfo.model, info.transform );
 
@@ -448,7 +488,9 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
                 sizeof( info.layerColors[ layer ].data ) );
     }
 
-    geomInfo.portalIndex = info.pPortalIndex ? *info.pPortalIndex : PORTAL_INDEX_NONE;
+    ApplyWaterInstanceParams( info, geomInfo );
+
+    geomInfo.portalIndex = PackPortalIndexField( info );
     geomInfo.clusterOverride = info.clusterOverride;
 
     const uint32_t simpleIndex = geomInfoMgr->WriteGeomInfo( frameIndex, info.uniqueID, localIndex, geomFlags, geomInfo );
@@ -506,6 +548,11 @@ void VertexCollector::CopyDataToStaging(const QrGeometryUploadInfo &info, uint32
             pDst[ i ].texCoord[0] = pDst[ i ].texCoord[0] * info.texCoordScale[0] + info.texCoordOffset[0];
             pDst[ i ].texCoord[1] = pDst[ i ].texCoord[1] * info.texCoordScale[1] + info.texCoordOffset[1];
         }
+    }
+
+    if( ShouldSmoothWaterGeometry( info ) )
+    {
+        ApplyWaterSmoothNormalsToStaging( info, pDst );
     }
 }
 

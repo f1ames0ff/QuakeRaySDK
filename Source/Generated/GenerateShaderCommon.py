@@ -269,6 +269,7 @@ CONST = {
     "INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON"           : "1 << 1",
     "INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER"    : "1 << 2",
     "INSTANCE_CUSTOM_INDEX_FLAG_SKY"                    : "1 << 3",
+    "INSTANCE_CUSTOM_INDEX_FLAG_DECALS"                 : "1 << 4",
 
     "INSTANCE_MASK_WORLD_0"                 : 1 << 0,
     "INSTANCE_MASK_WORLD_1"                 : 1 << 1,
@@ -426,6 +427,8 @@ CONST = {
 
     "PORTAL_INDEX_NONE"                     : 63,
     "PORTAL_MAX_COUNT"                      : 63,
+    "PORTAL_INDEX_MASK"                     : "0xFF",
+    "PORTAL_FLAG_RECEIVE_DECALS"            : "1 << 8",
 
     "PACKED_INDIRECT_SAMPLE_SIZE_IN_WORDS"    : 6,
     "PACKED_INDIRECT_RESERVOIR_SIZE_IN_WORDS" : 8,

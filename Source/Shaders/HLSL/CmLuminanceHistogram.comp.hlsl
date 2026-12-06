@@ -47,7 +47,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint linear_idx : SV_Gro
 
     GroupMemoryBarrierWithGroupSync();
 
-    if (validThread && getLuminance(input_color) > 0.0)
+    if (validThread)
     {
         const float lum = max(getLuminance(input_color), exp2(min_log_luminance));
         const float biased_log_luminance = log2(lum) * log_luminance_scale + log_luminance_bias;

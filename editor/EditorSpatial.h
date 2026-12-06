@@ -60,6 +60,7 @@ void EditorMetersParticleBurst(QrParticleBurstInfo &burst);
 void EditorMetersParticleEmitter(QrParticleEmitterInfo &emitter);
 void EditorMetersSurfaceStain(QrSurfaceStainInfo &stain);
 void EditorMetersVectorFieldVolume(QrVectorFieldVolume &volume);
+void EditorMetersMediumVolume(QrMediumVolume &volume);
 void EditorMetersFgaVectors(std::vector<float> &vectorsXYZ);
 
 // The frame's own block: the view translation, the camera range, and every parameter block the

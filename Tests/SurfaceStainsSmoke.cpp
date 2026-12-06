@@ -920,8 +920,8 @@ void RunScenario3_LavaCooling(SmokeRunner &r)
     r.dev->waitForIdle();
 
     const ProbeResult hotPr = RunProbe(r.dev, *r.scene, 3.5f, 3.5f);
-    Require(hotPr.emis[0] > 2.0f && hotPr.albedo[0] < 0.2f,
-            "Fresh lava stain must emit glow and apply dark pigment");
+    Require(hotPr.emis[0] > 0.08f && hotPr.emis[0] < 0.30f && hotPr.albedo[0] < 0.2f,
+            "Fresh lava stain must emit bounded volcanic glow and apply dark pigment");
 
     StepIdleFrames(r, 50, 0.4f);
 

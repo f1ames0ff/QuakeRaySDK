@@ -54,6 +54,7 @@ public:
     QrParticleEmitterInfo ParticleEmitter(const QrParticleEmitterInfo &value) const;
     QrSurfaceStainInfo SurfaceStain(const QrSurfaceStainInfo &value) const;
     QrVectorFieldVolume VectorFieldVolume(const QrVectorFieldVolume &value) const;
+    QrMediumVolume MediumVolume(const QrMediumVolume &value) const;
     void VectorFieldVelocity(const float src[3], float dst[3]) const;
 
     // A negative determinant in the composed scene transform reverses the

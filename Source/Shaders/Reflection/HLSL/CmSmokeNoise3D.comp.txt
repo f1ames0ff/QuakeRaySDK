@@ -1,0 +1,14 @@
+# Format: 1
+# Toolchain: dxc libdxcompiler.so: 1.9(dev;5049-d72f75ee); spirv-dis SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee9
+=== builtin GlobalInvocationId
+v3(int32)
+=== capability Shader
+declared
+=== descriptor set 0 binding 0
+image:3D:0:0:0:2:Rgba8
+=== descriptor set 0 binding 0: storage class
+UniformConstant
+=== entry point
+GLCompute main
+=== workgroup size
+4 4 4

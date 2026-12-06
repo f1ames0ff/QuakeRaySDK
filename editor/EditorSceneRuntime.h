@@ -64,6 +64,19 @@ struct EditorClusterLightUploadExtras
     const std::vector<EditorEmissiveLight> *extraDynamicEmissiveLights = nullptr;
 };
 
+struct EditorResolvedMediumVolume
+{
+    std::string materialName;
+    EditorParticleMediumType kind = EditorParticleMediumType::None;
+    float boundsMinUnits[3] = {};
+    float boundsMaxUnits[3] = {};
+    QrMediumVolume gpuVolume = {};
+};
+
+void BuildSceneMaterialMediumVolumes(const EditorScene &scene,
+                                     const EditorMaterialTable &materials,
+                                     std::vector<EditorResolvedMediumVolume> &outVolumes);
+
 void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings &settings,
                                  uint32_t clientWidth, uint32_t clientHeight,
                                  QrDrawFrameRenderResolutionParams &out);
@@ -88,6 +101,8 @@ public:
     std::vector<EditorVectorFieldDef> vectorFields;
     std::unordered_map<std::string, QrVectorField> vectorFieldCache;
     bool particlesDirty = true;
+    std::vector<EditorResolvedMediumVolume> resolvedMediumVolumes;
+    bool mediumVolumesDirty = true;
     std::vector<QrMaterial> textureMaterials;
     std::vector<EditorMaterialEmission> textureEmissions;
     std::unordered_map<std::string, int32_t> textureIndexByName;
@@ -180,9 +195,16 @@ public:
 
     void UploadParticleSystems(QrInstance instance, const EditorAssetSource &assets,
                                bool force = false, const EditorRuntimeLogFn &log = {});
+    void UploadMediumVolumes(QrInstance instance,
+                             const std::vector<QrMediumVolume> *extraMeterVolumes = nullptr,
+                             const EditorRuntimeLogFn &log = {});
     void SpawnPresetBurst(QrInstance instance, EditorParticlePreset preset,
                           const float originUnits[3], const float normal[3],
-                          float scale = 1.0f, float emissionScale = 1.0f) const;
+                          float scale = 1.0f, float emissionScale = 1.0f,
+                          float impactEnergy = 1.0f) const;
+    void SpawnLiquidSplash(QrInstance instance, EditorParticleMediumType liquid,
+                           const float originUnits[3], const float normal[3],
+                           float sizeScale, float impactEnergy = 1.0f) const;
     void DestroyVectorFields(QrInstance instance);
 
     void PopulateDrawFrame(QrInstance instance, const float viewerPos[3], uint32_t clientWidth,

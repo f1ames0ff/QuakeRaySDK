@@ -20,6 +20,7 @@
 #include "Smoke.hlsli"
 #include "Q2ClusterLights.hlsli"
 #include "SmokeLight.hlsli"
+#include "VolumetricSmokeCommon.hlsli"
 
 // Like DESC_SET_RANDOM in RaygenPrimary.hlsli this is the position itself: the reflect/refract
 // pipeline's fifth layout is this module's one-item proxy layout.
@@ -63,6 +64,11 @@ struct ShParticleProxy
 };
 
 [[vk::binding(0, DESC_SET_PARTICLE_PROXIES)]] StructuredBuffer<ShParticleProxy> particleProxies;
+[[vk::binding(1, DESC_SET_PARTICLE_PROXIES)]] ConstantBuffer<VolumetricSmokeParams_BT> smokeReflParams;
+[[vk::binding(2, DESC_SET_PARTICLE_PROXIES)]] StructuredBuffer<ShVolumetricSmokePuff> smokeReflPuffs;
+[[vk::binding(3, DESC_SET_PARTICLE_PROXIES)]] StructuredBuffer<ShVolumetricSmokeLit> smokeReflLit;
+[[vk::binding(4, DESC_SET_PARTICLE_PROXIES)]] Texture3D<float4> smokeReflNoise3D;
+[[vk::binding(5, DESC_SET_PARTICLE_PROXIES)]] SamplerState smokeReflNoiseSampler;
 
 [[vk::binding(0, DESC_SET_PARTICLE_TONEMAPPING)]] StructuredBuffer<ShTonemapping> particleTonemapping;
 
@@ -226,6 +232,11 @@ ShParticleHit traceParticleProxy(const float3 origin, const float3 dir, const fl
             continue;
         }
 
+        if (query.CandidateInstanceID() != 0u)
+        {
+            continue;
+        }
+
         const ShParticleProxy candidate = particleProxies[query.CandidatePrimitiveIndex()];
 
         float tHit;
@@ -372,6 +383,175 @@ void q2BlendParticleProxies(const float3 origin, const float3 dir, const float t
     framebufQ2ParticleLayer[layerPix] =
         q2AlphaBlendPremultiplied(float4(contribution * throughput, coverage),
                                   framebufQ2ParticleLayer[layerPix]);
+}
+
+void q2TraceVolumetricSmokeSegment(const float3 origin,
+                                   const float3 dir,
+                                   const float  tMax,
+                                   const int2   cbPix,
+                                   out float3   outScatter,
+                                   out float    outTransmittance)
+{
+    outScatter = (float3)0.0;
+    outTransmittance = 1.0;
+
+    if (smokeReflParams.puffCount == 0u || tMax <= 1e-3)
+    {
+        return;
+    }
+
+    RayQuery<RAY_FLAG_NONE> query;
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = dir;
+    ray.TMin = 2.5e-4;
+    ray.TMax = tMax;
+
+    query.TraceRayInline(topLevelAS, RAY_FLAG_NONE, INSTANCE_MASK_PARTICLE, ray);
+
+    uint hitPuffs[12];
+    uint hitCount = 0u;
+    float segMin = tMax;
+    float segMax = 0.0;
+    float minRad = 100.0;
+
+    while (query.Proceed())
+    {
+        if (query.CandidateType() != CANDIDATE_PROCEDURAL_PRIMITIVE ||
+            query.CandidateInstanceID() != SMOKE_TLAS_INSTANCE_ID)
+        {
+            continue;
+        }
+
+        const uint pIdx = query.CandidatePrimitiveIndex();
+        if (pIdx >= smokeReflParams.puffCount)
+        {
+            continue;
+        }
+
+        const ShVolumetricSmokePuff puff = smokeReflPuffs[pIdx];
+        float h0;
+        float h1;
+        if (!smokeIntersectSphere(origin, dir, puff.centerRadius.xyz, puff.centerRadius.w, h0, h1))
+        {
+            continue;
+        }
+
+        const float c0 = max(h0, 2.5e-4);
+        const float c1 = min(h1, tMax);
+        if (c1 <= c0)
+        {
+            continue;
+        }
+
+        segMin = min(segMin, c0);
+        segMax = max(segMax, c1);
+        minRad = min(minRad, puff.centerRadius.w);
+        if (hitCount < 12u)
+        {
+            hitPuffs[hitCount++] = pIdx;
+        }
+    }
+
+    if (hitCount == 0u || segMax <= segMin)
+    {
+        return;
+    }
+
+    const float span = segMax - segMin;
+    const uint stepCount = clamp(uint(ceil(span / max(minRad * 0.45, 0.12))), 6u, 10u);
+    const float dt = span / float(stepCount);
+    const float3 windDir = float3(smokeReflParams.windDirX, smokeReflParams.windDirY, smokeReflParams.windDirZ);
+    const float3 toViewer = -dir;
+    const float3 reflGi = particleProxyAmbient(cbPix);
+
+    for (uint s = 0u; s < stepCount; s++)
+    {
+        if (outTransmittance < 0.02)
+        {
+            break;
+        }
+
+        const float t = segMin + (float(s) + 0.5) * dt;
+        const float3 pos = origin + dir * t;
+
+        float totalSigmaT = 0.0;
+        float3 weightedLight = (float3)0.0;
+
+        for (uint j = 0u; j < hitCount; j++)
+        {
+            const uint pIdx = hitPuffs[j];
+            const ShVolumetricSmokePuff puff = smokeReflPuffs[pIdx];
+            float detailValue = 0.0;
+            const float rho = smokeEvalPuffDensity(
+                puff, pos, windDir, smokeReflParams.time,
+                smokeReflNoise3D, smokeReflNoiseSampler, detailValue);
+            if (rho <= 1e-5)
+            {
+                continue;
+            }
+
+            const float sigmaT = rho * max(smokeReflParams.extinctionScale, 0.05);
+            const ShVolumetricSmokeLit lit = smokeReflLit[pIdx];
+            const float3 rawSun = float3(
+                lit.localColorAndParam[0].w,
+                lit.localColorAndParam[1].w,
+                lit.localColorAndParam[2].w);
+            const float3 sunDir = dot(rawSun, rawSun) > 1e-6 ? normalize(rawSun) : float3(0.0, 0.0, 1.0);
+            const float scatterAlbedo = max(smokeReflParams.scatterAlbedo, 0.05);
+            const float3 stepGi =
+                reflGi * smokeUnpackColor(puff.packedColor) * lerp(0.55, 1.15, detailValue) * scatterAlbedo;
+            const float3 stepRadiance = stepGi + smokeShadePuffPoint(
+                puff, lit, toViewer, sunDir, sigmaT * minRad * 0.35, detailValue,
+                smokeReflParams.anisotropyG, smokeReflParams.multiScatterAtten, smokeReflParams.scatterAlbedo);
+
+            totalSigmaT += sigmaT;
+            weightedLight += stepRadiance * sigmaT;
+        }
+
+        if (totalSigmaT > 1e-4)
+        {
+            const float stepT = exp(-totalSigmaT * dt);
+            const float3 avgEmission = weightedLight / totalSigmaT;
+            outScatter += outTransmittance * avgEmission * (1.0 - stepT);
+            outTransmittance *= stepT;
+        }
+    }
+}
+
+void q2BlendVolumetricSmoke(const float3 origin,
+                            const float3 dir,
+                            const float  tMax,
+                            const float3 throughput,
+                            const bool   routeToParticleLayer,
+                            inout float4 q2Transparent,
+                            const int2   cbPix)
+{
+    if (smokeReflParams.puffCount == 0u)
+    {
+        return;
+    }
+
+    float3 scatter;
+    float transmittance;
+    q2TraceVolumetricSmokeSegment(origin, dir, tMax, cbPix, scatter, transmittance);
+
+    const float coverage = saturate(1.0 - transmittance);
+    if (coverage <= 1e-4 && max(scatter.r, max(scatter.g, scatter.b)) <= 1e-5)
+    {
+        return;
+    }
+
+    const float4 layer = float4(scatter * throughput, coverage);
+    if (routeToParticleLayer)
+    {
+        const int2 layerPix = getRegularPixFromCheckerboardPix(cbPix);
+        framebufQ2ParticleLayer[layerPix] = q2AlphaBlendPremultiplied(layer, framebufQ2ParticleLayer[layerPix]);
+    }
+    else
+    {
+        q2Transparent = q2AlphaBlendPremultiplied(layer, q2Transparent);
+    }
 }
 
 #endif // Q2_REFL_REFR_SHADER

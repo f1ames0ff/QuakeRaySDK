@@ -30,12 +30,12 @@ RsGpuFluidFieldOutput main(
     [[vk::location(1)]] float2 inUv          : TEXCOORD0,
     [[vk::location(2)]] float3 inNormal      : TEXCOORD1,
     [[vk::location(3)]] float  inViewDepth   : TEXCOORD2,
-    [[vk::location(4)]] float  inIsResting   : TEXCOORD3,
+    [[vk::location(4)]] float2 inMeta        : TEXCOORD3,
     [[vk::location(5)]] float4 inOptics      : TEXCOORD4,
     [[vk::location(6)]] float4 inDirectLight : TEXCOORD5)
 {
     float2 q = inUv;
-    if (inIsResting < 0.5)
+    if (inMeta.x < 0.5)
     {
         const float tailFactor = lerp(0.45, 1.05, saturate(q.x * 0.5 + 0.5));
         q.y /= max(tailFactor, 0.2);
@@ -48,7 +48,7 @@ RsGpuFluidFieldOutput main(
     }
 
     const float k = 1.0 - r2;
-    const float w = k * k * k * saturate(inColor.a);
+    const float w = k * k * k * saturate(inMeta.y);
     if (w <= 1e-4)
     {
         discard;

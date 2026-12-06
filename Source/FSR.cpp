@@ -246,12 +246,28 @@ qray::FidelityFX::FSR::FSR(VkDevice _device, VkPhysicalDevice _physDevice, UserP
     , m_displayHeight(0)
     , m_hasSize(false)
     , m_loggedFirstDispatch(false)
+    , m_hdrDisplayActive(false)
 {
 }
 
 qray::FidelityFX::FSR::~FSR()
 {
     DestroyContext();
+}
+
+void qray::FidelityFX::FSR::SetHdrDisplayActive(bool active)
+{
+    if (m_hdrDisplayActive == active)
+    {
+        return;
+    }
+
+    m_hdrDisplayActive = active;
+    if (m_requestedTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3 && m_context)
+    {
+        vkDeviceWaitIdle(m_device);
+        RecreateContext();
+    }
 }
 
 void qray::FidelityFX::FSR::SetUpscaleVersion(QrRenderUpscaleTechnique technique)
@@ -384,7 +400,7 @@ void qray::FidelityFX::FSR::RecreateContext()
     upscaleDesc.header.type   = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
     upscaleDesc.header.pNext  = &overrideDesc.header;
     overrideDesc.header.pNext = &backendDesc.header;
-    upscaleDesc.flags         = 0;
+    upscaleDesc.flags         = m_hdrDisplayActive ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : 0u;
     upscaleDesc.maxRenderSize  = { m_renderWidth, m_renderHeight };
     upscaleDesc.maxUpscaleSize = { m_displayWidth, m_displayHeight };
     upscaleDesc.fpMessage      = FsrMessageCallback;

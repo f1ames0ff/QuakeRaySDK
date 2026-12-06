@@ -198,7 +198,8 @@ void Framebuffers::CreateImages(ResolutionState resolutionState)
             VK_IMAGE_USAGE_SAMPLED_BIT;
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-        if (flags & FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_IS_ATTACHMENT)
+        if ((flags & FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_IS_ATTACHMENT) != 0 ||
+            i == FB_IMAGE_INDEX_SCREEN_EMIS_R_T)
         {
             imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         }

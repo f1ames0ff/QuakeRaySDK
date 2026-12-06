@@ -77,6 +77,35 @@ static const uint3 kOctaFaces[8] =
     uint3(0u, 3u, 5u),
 };
 
+static const float3 kNailVerts[4] =
+{
+    float3(-0.5000, -0.1037, -0.0925),
+    float3( 0.5000, -0.0006,  0.0051),
+    float3(-0.5000,  0.1002, -0.0903),
+    float3(-0.5000, -0.0006,  0.0974),
+};
+
+static const uint3 kNailFaces[4] =
+{
+    uint3(2u, 1u, 0u),
+    uint3(1u, 3u, 0u),
+    uint3(3u, 1u, 2u),
+    uint3(0u, 3u, 2u),
+};
+
+static const float2 kNailUvs[12] =
+{
+    float2(0.3681, 0.8750), float2(0.2569, 0.5250), float2(0.1458, 0.9250),
+    float2(0.2569, 0.5250), float2(0.2569, 0.1250), float2(0.1458, 0.9250),
+    float2(0.2569, 0.1250), float2(0.2569, 0.5250), float2(0.3681, 0.8750),
+    float2(0.6458, 0.9250), float2(0.7569, 0.1250), float2(0.8681, 0.8750),
+};
+
+float3 nailLocalToWorld(const float3 lv, const float3 axisX, const float3 axisY, const float3 axisZ, float scale)
+{
+    return (axisX * lv.x + axisY * lv.y + axisZ * lv.z) * scale;
+}
+
 float3 rotateAroundAxis(const float3 v, const float3 axis, float angle)
 {
     const float c = cos(angle);
@@ -104,6 +133,7 @@ void main(
     [[vk::location(2)]] out float3 outLit         : TEXCOORD1,
     [[vk::location(3)]] out float3 outNormal      : TEXCOORD2,
     [[vk::location(4)]] out float4 outMeta        : TEXCOORD3,
+    [[vk::location(5)]] out float2 outSoftDepth   : TEXCOORD4,
     out float4 outPosition : SV_Position)
 {
     const uint bucket     = drawPush.mode;
@@ -113,16 +143,26 @@ void main(
 
     const uint flags = p.meta.x >> 8u;
     const float lifeFrac = saturate(p.posAndAge.w / max(p.velAndLife.w, 1e-4));
+    const bool stainedOnce = (asuint(p.stainConfig.z) & GPU_PARTICLE_STAIN_EMITTED_BIT) != 0u;
     const bool settledStain =
+        renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE &&
         (flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u &&
-        (flags & (GPU_PARTICLE_FLAG_RESTING | GPU_PARTICLE_FLAG_STAINED_ONCE)) != 0u;
-    const float sizeFade = settledStain ? lerp(1.0, 0.25, smoothstep(0.60, 1.0, lifeFrac)) : 1.0;
-    const float curSize = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac) * sizeFade, 1e-4);
-    float4 col = lerp(p.colorStart, p.colorEnd, lifeFrac);
+        (((flags & GPU_PARTICLE_FLAG_RESTING) != 0u) || stainedOnce);
     if (settledStain)
     {
-        col.a *= smoothstep(1.0, 0.55, lifeFrac);
+        outColor = (float4)0.0;
+        outUv = (float2)0.0;
+        outLit = (float3)0.0;
+        outNormal = float3(0.0, 0.0, 1.0);
+        outMeta = (float4)0.0;
+        outSoftDepth = (float2)0.0;
+        outPosition = float4(2.0, 2.0, 2.0, 1.0);
+        return;
     }
+
+    const float curSize = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac), 1e-4);
+    float4 col = lerp(p.colorStart, p.colorEnd, lifeFrac);
+    col.a *= smoothstep(1.0, 0.78, lifeFrac);
 
     const float3 camRight   = getColumn(globalUniform.invView, 0).xyz;
     const float3 camUp      = getColumn(globalUniform.invView, 1).xyz;
@@ -150,6 +190,48 @@ void main(
         worldPos += localPos;
         worldNormal = safeNormalize(cross(lv1 - lv0, lv2 - lv0));
         uv = cornerIdx == 0u ? float2(0.0, 0.0) : (cornerIdx == 1u ? float2(1.0, 0.0) : float2(0.5, 1.0));
+    }
+    else if (renderMode == GPU_PARTICLE_MODE_NAIL_3D)
+    {
+        const uint faceIdx = (vertexId / 3u) & 3u;
+        const uint cornerIdx = vertexId % 3u;
+        const uint3 faceVerts = kNailFaces[faceIdx];
+
+        float3 axisX, axisY, axisZ;
+        if ((flags & GPU_PARTICLE_FLAG_RESTING) != 0u)
+        {
+            const float3 worldUp = safeNormalize(globalUniform.worldUpVector.xyz);
+            const float3 floorN = ((flags & GPU_PARTICLE_FLAG_RESTING_MOVABLE) == 0u && length(p.velAndLife.xyz) > 0.5)
+                ? safeNormalize(p.velAndLife.xyz)
+                : worldUp;
+            float3 tU, tV;
+            gpuBuildOrthoBasis(floorN, tU, tV);
+            const float yaw = p.spinData.x;
+            axisX = tU * cos(yaw) + tV * sin(yaw);
+            axisY = cross(floorN, axisX);
+            axisZ = floorN;
+        }
+        else
+        {
+            const float3 fwd = length(p.velAndLife.xyz) > 1e-3 ? safeNormalize(p.velAndLife.xyz) : float3(1.0, 0.0, 0.0);
+            float3 u, v;
+            gpuBuildOrthoBasis(fwd, u, v);
+            const float tumbleAngle = float(p.meta.w & 0xFFFFu) * (2.0 * M_PI / 65536.0);
+            const float3 tumbleAxis = safeNormalize(u * cos(tumbleAngle) + v * sin(tumbleAngle));
+            const float ang = p.spinData.x;
+            axisX = safeNormalize(rotateAroundAxis(fwd, tumbleAxis, ang));
+            axisY = safeNormalize(rotateAroundAxis(u, tumbleAxis, ang));
+            axisZ = cross(axisX, axisY);
+        }
+
+        const float3 lv0 = nailLocalToWorld(kNailVerts[faceVerts.x], axisX, axisY, axisZ, curSize);
+        const float3 lv1 = nailLocalToWorld(kNailVerts[faceVerts.y], axisX, axisY, axisZ, curSize);
+        const float3 lv2 = nailLocalToWorld(kNailVerts[faceVerts.z], axisX, axisY, axisZ, curSize);
+
+        const float3 localPos = cornerIdx == 0u ? lv0 : (cornerIdx == 1u ? lv1 : lv2);
+        worldPos += localPos;
+        worldNormal = safeNormalize(cross(lv1 - lv0, lv2 - lv0));
+        uv = kNailUvs[faceIdx * 3u + cornerIdx];
     }
     else
     {
@@ -183,7 +265,21 @@ void main(
         }
         else
         {
-            worldPos += (camRight * corner.x + camUp * corner.y) * (0.5 * curSize);
+            float renderSize = curSize;
+            if ((flags & GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE) != 0u)
+            {
+                const float camDist = dot(worldPos - globalUniform.cameraPosition.xyz, camForward);
+                const float distScale = (camDist < 0.5) ? 1.08 : (1.0 + camDist * 0.16);
+                renderSize = curSize * distScale;
+                if ((flags & GPU_PARTICLE_FLAG_RESTING) != 0u && renderSize > curSize)
+                {
+                    const float3 worldUp = dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25
+                        ? safeNormalize(globalUniform.worldUpVector.xyz)
+                        : float3(0.0, 0.0, 1.0);
+                    worldPos += worldUp * (0.5 * (renderSize - curSize));
+                }
+            }
+            worldPos += (camRight * corner.x + camUp * corner.y) * (0.5 * renderSize);
         }
     }
 
@@ -203,16 +299,30 @@ void main(
             const float faceShade = lerp(0.28, 1.15, 0.5 + 0.5 * dot(worldNormal, keyDir));
             lit = direct * (0.45 * faceShade);
         }
+        else if (renderMode == GPU_PARTICLE_MODE_NAIL_3D)
+        {
+            const float3 nrm = safeNormalize(worldNormal);
+            const float3 keyDir = safeNormalize(float3(0.35, 0.25, 0.90));
+            const float3 viewDir = safeNormalize(globalUniform.cameraPosition.xyz - worldPos);
+            const float3 halfDir = safeNormalize(keyDir + viewDir);
+            const float diffShade = lerp(0.45, 1.15, 0.5 + 0.5 * dot(nrm, keyDir));
+            const float specGlint = pow(saturate(dot(nrm, halfDir)), 20.0) * 0.75;
+            lit = direct * (2.0 * diffShade + specGlint);
+        }
         else
         {
             lit = direct * 0.45;
         }
     }
 
-    outColor    = col;
-    outUv       = uv;
-    outLit      = lit;
-    outNormal   = worldNormal;
-    outMeta     = float4(float(bucket), float(p.meta.y), p.sizeAndStretch.w, float(p.meta.w & 0xFFFFu));
-    outPosition = mul(drawPush.viewProj, float4(worldPos, 1.0));
+    const float camDist = length(worldPos - globalUniform.cameraPosition.xyz);
+    const float softRange = (flags & GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE) != 0u ? max(curSize * 0.85, 0.08) : 0.0;
+
+    outColor     = col;
+    outUv        = uv;
+    outLit       = lit;
+    outNormal    = worldNormal;
+    outMeta      = float4(float(bucket), float(p.meta.y), p.sizeAndStretch.w, float(p.meta.w & 0xFFFFu));
+    outSoftDepth = float2(camDist, softRange);
+    outPosition  = mul(drawPush.viewProj, float4(worldPos, 1.0));
 }

@@ -338,6 +338,8 @@ struct SmokeSceneResources
     nvrhi::TextureHandle color0;
     nvrhi::TextureHandle color1;
     nvrhi::TextureHandle depthTex;
+    nvrhi::TextureHandle depthWorld;
+    nvrhi::TextureHandle preFinal;
     nvrhi::TextureHandle pingSh;
     nvrhi::TextureHandle pingCocg;
     nvrhi::FramebufferHandle framebuffer;
@@ -358,24 +360,39 @@ nvrhi::BufferHandle MakeStructBuf(nvrhi::IDevice *dev, uint64_t bytes, uint32_t 
     return dev->createBuffer(d);
 }
 
-void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r)
+void AppendSmokeQuadVerts(std::vector<ShVertex> &verts, std::vector<uint32_t> &indices,
+                          const float coords[4][3])
 {
-    // 4-vertex horizontal floor at y = 0 (X/Z spanning [-10, +10] in Y-up camera space).
-    std::array<ShVertex, 4> verts = {};
-    const float coords[4][3] = {
-        { -10.0f, 0.0f, -10.0f },
-        {  10.0f, 0.0f, -10.0f },
-        {  10.0f, 0.0f,  10.0f },
-        { -10.0f, 0.0f,  10.0f },
-    };
+    const uint32_t base = static_cast<uint32_t>(verts.size());
     for (int i = 0; i < 4; i++)
     {
-        verts[size_t(i)].position[0] = coords[i][0];
-        verts[size_t(i)].position[1] = coords[i][1];
-        verts[size_t(i)].position[2] = coords[i][2];
-        verts[size_t(i)].normal[1] = 1.0f;
+        ShVertex v = {};
+        std::memcpy(v.position, coords[i], sizeof(v.position));
+        v.normal[1] = 1.0f;
+        verts.push_back(v);
     }
-    const std::array<uint32_t, 6> indices = { 0u, 1u, 2u, 0u, 2u, 3u };
+    indices.insert(indices.end(), { base, base + 1u, base + 2u, base, base + 2u, base + 3u });
+}
+
+void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r, bool includeLavaCrust = false)
+{
+    // 4-vertex horizontal floor at y = 0 (X/Z spanning [-10, +10] in Y-up camera space),
+    // plus an optional opaque lava surface at y = 2 (x in [4, 8], z in [-4, 4]).
+    std::vector<ShVertex> verts;
+    std::vector<uint32_t> indices;
+    const float floorCoords[4][3] = {
+        { -10.0f, 0.0f, -10.0f }, {  10.0f, 0.0f, -10.0f },
+        {  10.0f, 0.0f,  10.0f }, { -10.0f, 0.0f,  10.0f },
+    };
+    AppendSmokeQuadVerts(verts, indices, floorCoords);
+    if (includeLavaCrust)
+    {
+        const float lavaCoords[4][3] = {
+            { 4.0f, 2.0f, -4.0f }, { 8.0f, 2.0f, -4.0f },
+            { 8.0f, 2.0f,  4.0f }, { 4.0f, 2.0f,  4.0f },
+        };
+        AppendSmokeQuadVerts(verts, indices, lavaCoords);
+    }
 
     ShGeometryInstance gi = {};
     gi.model[0] = gi.model[5] = gi.model[10] = gi.model[15] = 1.0f;
@@ -384,11 +401,16 @@ void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r)
     gi.baseIndexIndex = 0u;
     gi.prevBaseVertexIndex = UINT32_MAX;
     gi.clusterOverride = 2u;
-    gi.materialColors[0][0] = gi.materialColors[0][1] = gi.materialColors[0][2] = gi.materialColors[0][3] = 1.0f;
+    gi.materialColors[0][0] = 0.08f;
+    gi.materialColors[0][1] = 0.42f;
+    gi.materialColors[0][2] = 0.10f;
+    gi.materialColors[0][3] = 1.0f;
 
-    r.staticVerts = MakeStructBuf(dev, sizeof(verts), sizeof(ShVertex),
+    const uint64_t vertsBytes = uint64_t(verts.size()) * sizeof(ShVertex);
+    const uint64_t idxBytes = uint64_t(indices.size()) * sizeof(uint32_t);
+    r.staticVerts = MakeStructBuf(dev, vertsBytes, sizeof(ShVertex),
                                   nvrhi::ResourceStates::ShaderResource, "smokeStaticVerts", false, true);
-    r.staticIndices = MakeStructBuf(dev, sizeof(indices), sizeof(uint32_t),
+    r.staticIndices = MakeStructBuf(dev, idxBytes, sizeof(uint32_t),
                                     nvrhi::ResourceStates::ShaderResource, "smokeStaticIndices", false, true);
     r.dynamicDummy = MakeStructBuf(dev, sizeof(ShVertex), sizeof(ShVertex),
                                    nvrhi::ResourceStates::ShaderResource, "smokeDynDummy");
@@ -431,11 +453,11 @@ void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r)
         .setVertexBuffer(r.staticVerts)
         .setVertexOffset(0)
         .setVertexStride(sizeof(ShVertex))
-        .setVertexCount(4)
+        .setVertexCount(uint32_t(verts.size()))
         .setVertexFormat(nvrhi::Format::RGB32_FLOAT)
         .setIndexBuffer(r.staticIndices)
         .setIndexOffset(0)
-        .setIndexCount(6)
+        .setIndexCount(uint32_t(indices.size()))
         .setIndexFormat(nvrhi::Format::R32_UINT);
 
     nvrhi::rt::AccelStructDesc blasDesc;
@@ -452,8 +474,8 @@ void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r)
 
     auto cmd = dev->createCommandList();
     cmd->open();
-    cmd->writeBuffer(r.staticVerts, verts.data(), sizeof(verts));
-    cmd->writeBuffer(r.staticIndices, indices.data(), sizeof(indices));
+    cmd->writeBuffer(r.staticVerts, verts.data(), vertsBytes);
+    cmd->writeBuffer(r.staticIndices, indices.data(), idxBytes);
     cmd->writeBuffer(r.geomInstances, &gi, sizeof(gi));
     cmd->writeBuffer(r.uniformBuf, &gu, sizeof(gu));
     cmd->buildBottomLevelAccelStruct(r.blas, &geomDesc, 1);
@@ -531,6 +553,8 @@ void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
     r.color0 = makeTex(nvrhi::Format::RGBA16_FLOAT, true, false, false);
     r.color1 = makeTex(nvrhi::Format::RGBA16_FLOAT, true, false, false);
     r.depthTex = makeTex(nvrhi::Format::D32, false, true, false);
+    r.depthWorld = makeTex(nvrhi::Format::R32_FLOAT, false, false, true);
+    r.preFinal = makeTex(nvrhi::Format::RGBA16_FLOAT, false, false, true);
     r.pingSh = makeTex(nvrhi::Format::RGBA16_FLOAT, false, false, true);
     r.pingCocg = makeTex(nvrhi::Format::RGBA16_FLOAT, false, false, true);
 
@@ -573,6 +597,25 @@ uint32_t VerifySmokePoolAndColorReadback(nvrhi::IDevice *dev,
         Require(poolData[i].posAndAge[1] >= -0.05f, "Retro square fell through floor plane!");
         Require((poolData[i].meta[0] & 0xFFu) == 2u, "Retro square mode tag lost");
         Require(poolData[i].meta[2] == 2u, "Retro square cluster was not updated from floor hit triangle");
+    }
+
+    for (uint32_t i = 40u; i < 48u; i++)
+    {
+        Require(poolData[i].posAndAge[1] >= -0.05f, "Nail 3D particle fell through floor plane!");
+        Require((poolData[i].meta[0] & 0xFFu) == 5u, "Nail 3D mode tag lost");
+        Require(poolData[i].meta[2] == 2u, "Nail 3D cluster was not updated from floor hit triangle");
+    }
+
+    for (uint32_t i = 48u; i < 56u; i++)
+    {
+        const float rCol = poolData[i].colorStart[0];
+        const float gCol = poolData[i].colorStart[1];
+        const float bCol = poolData[i].colorStart[2];
+        Require(gCol > rCol * 2.5f && gCol > bCol * 2.5f,
+                "Surface color sampling did not capture green floor albedo!");
+        Require(((poolData[i].meta[0] >> 8u) & (1u << 8u)) == 0u,
+                "Spawn-only surface sample bit leaked into simulated flags!");
+        Require(poolData[i].posAndAge[1] >= -0.05f, "Surface-sampled chip fell through floor plane!");
     }
 
     bool movedPositiveX = false;
@@ -646,7 +689,7 @@ void RunSmokeSimulationLoop(
     qray::RhiGpuParticlePass &pass,
     const SmokeSceneResources &r,
     const qray::RhiGpuParticlePass::VolumeSubmission &vol,
-    const std::array<qray::RhiGpuParticlePass::SpawnSubmission, 5> &spawns)
+    const std::vector<qray::RhiGpuParticlePass::SpawnSubmission> &spawns)
 {
     float viewProj[16] = {};
     const float camPos[3] = { 0.0f, 1.0f, 4.5f };
@@ -717,6 +760,433 @@ void RunSmokeSimulationLoop(
     dev->waitForIdle();
 }
 
+struct MediumTestSpec
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    float velY = 0.0f;
+    float gravityScale = 1.0f;
+    float drag = 0.0f;
+    float lifetime = 5.0f;
+    float emission = 20.0f;
+    uint32_t flags = 0u;
+    QrParticleMediumResponse response = {};
+};
+
+qray::RhiGpuParticlePass::SpawnSubmission MakeMediumTestBurst(const MediumTestSpec &spec)
+{
+    qray::RhiGpuParticlePass::SpawnSubmission sub = {};
+    sub.burst.origin = { { spec.x, spec.y, 0.0f } };
+    sub.burst.direction = { { 0.0f, spec.velY >= 0.0f ? 1.0f : -1.0f, 0.0f } };
+    sub.burst.coneHalfAngleRadians = 0.0f;
+    sub.burst.count = 1u;
+    sub.burst.speedMin = std::abs(spec.velY);
+    sub.burst.speedMax = std::abs(spec.velY);
+    sub.burst.sizeStartMin = 0.05f;
+    sub.burst.sizeStartMax = 0.05f;
+    sub.burst.sizeEndScale = 1.0f;
+    sub.burst.lifetimeMin = spec.lifetime;
+    sub.burst.lifetimeMax = spec.lifetime;
+    sub.burst.gravityScale = spec.gravityScale;
+    sub.burst.drag = spec.drag;
+    sub.burst.restitution = 0.25f;
+    sub.burst.friction = 0.5f;
+    sub.burst.colorStart = { { 1.0f, 0.2f, 0.1f, 1.0f } };
+    sub.burst.colorEnd = { { 1.0f, 0.1f, 0.05f, 0.0f } };
+    sub.burst.emission = spec.emission;
+    sub.burst.material = QR_NO_MATERIAL;
+    sub.burst.renderMode = QR_GPU_PARTICLE_RENDER_RETRO_SQUARE;
+    sub.burst.flags = spec.flags;
+    sub.burst.mediumResponse = spec.response;
+    return sub;
+}
+
+std::vector<qray::RhiGpuParticlePass::ShGpuParticle> ReadbackParticlePool(
+    nvrhi::IDevice *dev, qray::RhiGpuParticlePass &pass)
+{
+    const uint32_t count = pass.GetActiveSlotLimit();
+    nvrhi::BufferDesc stageDesc;
+    stageDesc.byteSize = uint64_t(count) * sizeof(qray::RhiGpuParticlePass::ShGpuParticle);
+    stageDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
+    stageDesc.debugName = "mediumPoolReadback";
+    nvrhi::BufferHandle poolStage = dev->createBuffer(stageDesc);
+
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->copyBuffer(poolStage, 0, pass.GetParticlePoolBuffer(), 0, stageDesc.byteSize);
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+
+    const auto *mapped = static_cast<const qray::RhiGpuParticlePass::ShGpuParticle *>(
+        dev->mapBuffer(poolStage, nvrhi::CpuAccessMode::Read));
+    Require(mapped != nullptr, "map medium particle pool readback");
+    std::vector<qray::RhiGpuParticlePass::ShGpuParticle> out(mapped, mapped + count);
+    dev->unmapBuffer(poolStage);
+    return out;
+}
+
+std::array<QrMediumVolume, 2> BuildSmokeTestMediumVolumes()
+{
+    QrMediumVolume water = {};
+    water.kind = QR_PARTICLE_MEDIUM_WATER;
+    water.worldFromLocal.matrix[0][0] = 2.0f;
+    water.worldFromLocal.matrix[1][1] = 1.5f;
+    water.worldFromLocal.matrix[2][2] = 4.0f;
+    water.worldFromLocal.matrix[0][3] = -2.0f;
+    water.worldFromLocal.matrix[1][3] = 1.5f;
+    water.turbulenceStrength = -1.0f;
+
+    QrMediumVolume lava = {};
+    lava.kind = QR_PARTICLE_MEDIUM_LAVA;
+    lava.worldFromLocal.matrix[0][0] = 2.0f;
+    lava.worldFromLocal.matrix[1][1] = 1.0f;
+    lava.worldFromLocal.matrix[2][2] = 4.0f;
+    lava.worldFromLocal.matrix[0][3] = 6.0f;
+    lava.worldFromLocal.matrix[1][3] = 1.0f;
+    lava.turbulenceStrength = -1.0f;
+    return { water, lava };
+}
+
+std::array<qray::RhiGpuParticlePass::SpawnSubmission, 11> BuildMediumTestSpawns()
+{
+    const uint32_t collideMedia =
+        QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT |
+        QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT;
+    const uint32_t bloodFlags = collideMedia | QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT;
+    const QrParticleMediumResponse bloodResp = { 1.06f, 1.5f, 0.0f, 0.0f, 0.30f, 0.0f };
+    const QrParticleMediumResponse entryResp = { 0.0f, -1.0f, 0.0f, 0.0f, 0.20f, 0.0f };
+    const QrParticleMediumResponse fireResp = { 0.0f, 1.0f, 14.0f, 0.0f, 0.15f, 0.0f };
+    const QrParticleMediumResponse debrisResp = { 0.2f, 0.5f, 0.0f, 0.0f, 0.50f, 0.0f };
+    const QrParticleMediumResponse stoneResp = { 0.0f, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+    const QrParticleMediumResponse bubbleResp = { 1.5f, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+
+    return {
+        MakeMediumTestBurst({ -2.0f, 2.5f, 0.0f, 1.0f, 0.0f, 5.0f, 0.0f,
+                              QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT,
+                              {} }),
+        MakeMediumTestBurst({ -6.0f, 2.5f, 0.0f, 1.15f, 0.4f, 5.0f, 0.0f, bloodFlags, bloodResp }),
+        MakeMediumTestBurst({ -2.0f, 2.5f, 0.0f, 1.15f, 0.4f, 5.0f, 0.0f, bloodFlags, bloodResp }),
+        MakeMediumTestBurst({ -3.0f, 3.15f, -10.0f, 0.0f, 0.0f, 5.0f, 0.0f,
+                              QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT, entryResp }),
+        MakeMediumTestBurst({ -1.0f, 2.85f, -10.0f, 0.0f, 0.0f, 5.0f, 0.0f,
+                              QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT, entryResp }),
+        MakeMediumTestBurst({ -2.0f, 1.5f, 0.0f, 0.0f, 0.0f, 2.0f, 20.0f,
+                              QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+                              QR_GPU_PARTICLE_FLAG_EXTINGUISH_IN_LIQUID_BIT, fireResp }),
+        MakeMediumTestBurst({ 6.0f, 1.0f, 0.0f, 0.0f, 0.0f, 2.0f, 20.0f,
+                              QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+                              QR_GPU_PARTICLE_FLAG_EXTINGUISH_IN_LIQUID_BIT, fireResp }),
+        MakeMediumTestBurst({ 6.0f, 2.35f, -2.0f, 1.0f, 0.0f, 5.0f, 0.0f, collideMedia, debrisResp }),
+        MakeMediumTestBurst({ 6.0f, 0.50f, -4.0f, 2.0f, 0.0f, 5.0f, 0.0f, collideMedia, stoneResp }),
+        MakeMediumTestBurst({ -2.0f, 2.6f, 2.0f, 0.0f, 0.0f, 5.0f, 0.0f,
+                              QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+                              QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT, bubbleResp }),
+        MakeMediumTestBurst({ -2.0f, 2.6f, 2.0f, 0.0f, 0.0f, 5.0f, 0.0f,
+                              QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+                              QR_GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE_BIT, bubbleResp }),
+    };
+}
+
+void VerifyMediumShortStep(const std::vector<qray::RhiGpuParticlePass::ShGpuParticle> &pool)
+{
+    Require(pool.size() >= 11u, "Medium short-step pool count mismatch");
+    Require(std::abs(pool[3].velAndLife[1] - (-2.0f)) < 0.15f,
+            "Air-to-water entry brake did not damp velocity");
+    Require(std::abs(pool[4].velAndLife[1] - (-10.0f)) < 0.15f,
+            "Underwater spawn must not trigger false frame-0 surface entry brake");
+}
+
+void VerifyMediumLongStep(const std::vector<qray::RhiGpuParticlePass::ShGpuParticle> &pool)
+{
+    Require(pool.size() >= 11u, "Medium long-step pool count mismatch");
+    Require(pool[0].posAndAge[1] < 0.25f, "Opt-in particle without AFFECTED_BY_MEDIA must ignore water");
+    Require(pool[1].posAndAge[1] < 0.35f && pool[2].posAndAge[1] > 2.10f,
+            "Blood in water must settle noticeably slower than in air");
+    const uint32_t bloodWaterFlags = pool[2].meta[0] >> 8u;
+    Require((bloodWaterFlags & (1u << 5)) == 0u,
+            "NO_FLOOR_REST_IN_LIQUID particle unexpectedly entered resting state");
+    Require(pool[5].posAndAge[3] >= pool[5].velAndLife[3] && pool[5].sizeAndStretch[3] < 2.0f,
+            "Fire in water did not quench and cool emission");
+    Require(pool[6].posAndAge[3] < pool[6].velAndLife[3] && pool[6].sizeAndStretch[3] > 19.0f,
+            "Fire in lava should remain alive and emissive");
+    Require(pool[7].posAndAge[1] < 1.85f && pool[7].posAndAge[1] >= 0.0f,
+            "Particle above opaque lava surface bounced instead of plunging into lava");
+    Require(pool[8].posAndAge[1] >= -0.05f && pool[8].posAndAge[1] <= 0.15f,
+            "Particle inside lava failed to collide with solid pit floor");
+    Require(pool[9].posAndAge[3] >= pool[9].velAndLife[3],
+            "Bubble with POP_ON_LIQUID_EXIT did not pop on water exit");
+    Require(pool[10].posAndAge[3] < pool[10].velAndLife[3] &&
+                pool[10].posAndAge[1] >= 2.85f && pool[10].posAndAge[1] <= 3.05f,
+            "Floater with FLOAT_ON_SURFACE did not stay clamped near water surface");
+}
+
+void RunMediumPhysicsTests(
+    nvrhi::IDevice *dev,
+    qray::rhi::RhiFrameContext &frameCtx,
+    qray::rhi::RhiTextureTable &texTable,
+    qray::RhiGpuParticlePass &pass,
+    const SmokeSceneResources &r)
+{
+    const auto media = BuildSmokeTestMediumVolumes();
+    const auto spawns = BuildMediumTestSpawns();
+
+    qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
+    vb.staticVertices = r.staticVerts;
+    vb.dynamicVertices = r.dynamicDummy;
+    vb.staticIndices = r.staticIndices;
+    vb.dynamicIndices = r.indexDummy;
+    vb.geometryInstances = r.geomInstances;
+    vb.geometryInstancesMatchPrev = r.matchPrev;
+    vb.previousDynamicVertices = r.dynamicDummy;
+    vb.previousDynamicIndices = r.indexDummy;
+
+    for (int step = 0; step < 30; step++)
+    {
+        const uint32_t fi = uint32_t(step % qray::MAX_FRAMES_IN_FLIGHT);
+        frameCtx.BeginSlot(fi);
+        nvrhi::ICommandList *cmd = frameCtx.GetCommandList(fi);
+        texTable.TrackPendingTextures(cmd);
+
+        qray::RhiGpuParticlePass::SimInputs si = {};
+        si.frameIndex = fi;
+        si.pUniformBuffer = r.uniformBuf;
+        si.pTopLevel = r.tlas;
+        si.vertexData = vb;
+        si.pSpawns = step == 0 ? spawns.data() : nullptr;
+        si.spawnCount = step == 0 ? uint32_t(spawns.size()) : 0u;
+        si.pMediumVolumes = media.data();
+        si.mediumVolumeCount = uint32_t(media.size());
+        si.dt = 0.03f;
+        si.time = float(step) * 0.03f;
+        si.worldUp[1] = 1.0f;
+        si.enableCollision = true;
+        Require(pass.Simulate(cmd, si), "RhiGpuParticlePass::Simulate (medium test)");
+        frameCtx.EndSlot(fi);
+
+        if (step == 2)
+        {
+            dev->waitForIdle();
+            VerifyMediumShortStep(ReadbackParticlePool(dev, pass));
+        }
+    }
+
+    dev->waitForIdle();
+    VerifyMediumLongStep(ReadbackParticlePool(dev, pass));
+}
+
+qray::RhiGpuParticlePass::SpawnSubmission MakeFluidTestBurst(
+    float originX, float originY, float velY, QrFloat4D col, float emission)
+{
+    qray::RhiGpuParticlePass::SpawnSubmission sub = {};
+    sub.burst.origin = { { originX, originY, 0.0f } };
+    sub.burst.direction = { { 0.0f, 1.0f, 0.0f } };
+    sub.burst.coneHalfAngleRadians = 0.25f;
+    sub.burst.count = 8u;
+    sub.burst.speedMin = velY;
+    sub.burst.speedMax = velY;
+    sub.burst.sizeStartMin = 0.25f;
+    sub.burst.sizeStartMax = 0.25f;
+    sub.burst.sizeEndScale = 1.0f;
+    sub.burst.lifetimeMin = 2.0f;
+    sub.burst.lifetimeMax = 2.0f;
+    sub.burst.gravityScale = 0.2f;
+    sub.burst.colorStart = col;
+    sub.burst.colorEnd = col;
+    sub.burst.emission = emission;
+    sub.burst.material = QR_NO_MATERIAL;
+    sub.burst.renderMode = QR_GPU_PARTICLE_RENDER_LIQUID;
+    sub.burst.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT;
+    return sub;
+}
+
+std::vector<qray::RhiGpuParticlePass::ShGpuParticle> ReadbackFullPool(
+    nvrhi::IDevice *dev, qray::RhiGpuParticlePass &pass)
+{
+    const uint32_t count = pass.GetMaxParticles();
+    nvrhi::BufferDesc stageDesc;
+    stageDesc.byteSize = uint64_t(count) * sizeof(qray::RhiGpuParticlePass::ShGpuParticle);
+    stageDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
+    stageDesc.debugName = "shatterPoolReadback";
+    nvrhi::BufferHandle poolStage = dev->createBuffer(stageDesc);
+
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->copyBuffer(poolStage, 0, pass.GetParticlePoolBuffer(), 0, stageDesc.byteSize);
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+
+    const auto *mapped = static_cast<const qray::RhiGpuParticlePass::ShGpuParticle *>(
+        dev->mapBuffer(poolStage, nvrhi::CpuAccessMode::Read));
+    Require(mapped != nullptr, "map shatter particle pool readback");
+    std::vector<qray::RhiGpuParticlePass::ShGpuParticle> out(mapped, mapped + count);
+    dev->unmapBuffer(poolStage);
+    return out;
+}
+
+std::array<qray::RhiGpuParticlePass::SpawnSubmission, 6> BuildShatterAndMultiLiquidSpawns()
+{
+    qray::RhiGpuParticlePass::SpawnSubmission rain = {};
+    rain.burst.origin = { { 0.0f, 0.25f, 0.0f } };
+    rain.burst.direction = { { 0.0f, -1.0f, 0.0f } };
+    rain.burst.spawnBoxHalfExtents = { { 0.8f, 0.0f, 0.8f } };
+    rain.burst.count = 8u;
+    rain.burst.speedMin = 4.0f;
+    rain.burst.speedMax = 4.0f;
+    rain.burst.sizeStartMin = 0.045f;
+    rain.burst.sizeStartMax = 0.045f;
+    rain.burst.sizeEndScale = 1.0f;
+    rain.burst.lifetimeMin = 1.0f;
+    rain.burst.lifetimeMax = 1.0f;
+    rain.burst.gravityScale = 1.0f;
+    rain.burst.colorStart = { { 0.45f, 0.57f, 0.68f, 0.25f } };
+    rain.burst.colorEnd = { { 0.45f, 0.57f, 0.68f, 0.22f } };
+    rain.burst.material = QR_NO_MATERIAL;
+    rain.burst.renderMode = QR_GPU_PARTICLE_RENDER_LIQUID;
+    rain.burst.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                       QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT;
+
+    qray::RhiGpuParticlePass::SpawnSubmission softSmoke = {};
+    softSmoke.burst.origin = { { 0.0f, 0.7f, 0.0f } };
+    softSmoke.burst.count = 6u;
+    softSmoke.burst.sizeStartMin = 0.55f;
+    softSmoke.burst.sizeStartMax = 0.55f;
+    softSmoke.burst.sizeEndScale = 1.2f;
+    softSmoke.burst.lifetimeMin = 2.0f;
+    softSmoke.burst.lifetimeMax = 2.0f;
+    softSmoke.burst.colorStart = { { 0.6f, 0.6f, 0.6f, 0.5f } };
+    softSmoke.burst.colorEnd = { { 0.5f, 0.5f, 0.5f, 0.2f } };
+    softSmoke.burst.material = QR_NO_MATERIAL;
+    softSmoke.burst.renderMode = QR_GPU_PARTICLE_RENDER_BILLBOARD;
+    softSmoke.burst.flags = QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT | QR_GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE_BIT;
+
+    return {
+        rain,
+        MakeFluidTestBurst(-1.2f, 0.8f, 0.3f, { { 0.45f, 0.57f, 0.68f, 0.24f } }, 0.0f),
+        MakeFluidTestBurst(-0.4f, 0.8f, 0.3f, { { 0.229f, 0.314f, 0.0068f, 0.56f } }, 0.0f),
+        MakeFluidTestBurst(0.4f,  0.8f, 0.3f, { { 1.0f, 0.38f, 0.04f, 1.0f } }, 30.0f),
+        MakeFluidTestBurst(1.2f,  0.8f, 0.3f, { { 0.62f, 0.04f, 0.03f, 1.0f } }, 0.0f),
+        softSmoke,
+    };
+}
+
+void VerifyShatterAndBoxReadback(nvrhi::IDevice *dev, qray::RhiGpuParticlePass &pass)
+{
+    dev->waitForIdle();
+    const auto pool = ReadbackFullPool(dev, pass);
+    float minX = 1e9f, maxX = -1e9f;
+    bool sawChildDroplets = false;
+    for (uint32_t i = 0; i < 8u; i++)
+    {
+        minX = std::min(minX, pool[i].posAndAge[0]);
+        maxX = std::max(maxX, pool[i].posAndAge[0]);
+        const uint32_t cFlags = pool[i].meta[0] >> 8u;
+        if ((cFlags & QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT) == 0u &&
+            pool[i].sizeAndStretch[0] < 0.03f)
+        {
+            sawChildDroplets = true;
+        }
+    }
+    Require(sawChildDroplets && (maxX - minX) > 0.25f,
+            "Rain box spawn + 1->3 floor shatter verification failed");
+
+    uint32_t activeSh = 0u;
+    for (uint32_t i = pass.GetPrimaryPoolCapacity(); i < pass.GetMaxParticles(); i++)
+    {
+        if (pool[i].velAndLife[3] > 0.0f && pool[i].sizeAndStretch[0] < 0.03f &&
+            pool[i].posAndAge[1] > 0.0f)
+        {
+            activeSh++;
+        }
+    }
+    Require(activeSh >= 8u, "Expected 2 sibling shatter droplets per hit in secondary shatter pool");
+}
+
+void RunShatterBoxAndMultiLiquidTests(
+    nvrhi::IDevice *dev,
+    qray::rhi::RhiFrameContext &frameCtx,
+    qray::rhi::RhiTextureTable &texTable,
+    qray::RhiGpuParticlePass &pass,
+    const SmokeSceneResources &r)
+{
+    float viewProj[16] = {};
+    const float camPos[3] = { 0.0f, 1.0f, 4.5f };
+    float view[16] = {}, proj[16] = {};
+    qray::Matrix::GetViewMatrix(view, camPos, 0.0f, 0.0f, 0.0f);
+    qray::Matrix::MakeProjectionMatrix(proj, 1.0f, 1.0f, 0.1f, 50.0f);
+    qray::Matrix::Multiply(viewProj, view, proj);
+
+    qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
+    vb.staticVertices = r.staticVerts;
+    vb.dynamicVertices = r.dynamicDummy;
+    vb.staticIndices = r.staticIndices;
+    vb.dynamicIndices = r.indexDummy;
+    vb.geometryInstances = r.geomInstances;
+    vb.geometryInstancesMatchPrev = r.matchPrev;
+    vb.previousDynamicVertices = r.dynamicDummy;
+    vb.previousDynamicIndices = r.indexDummy;
+
+    const auto spawns = BuildShatterAndMultiLiquidSpawns();
+    for (int step = 0; step < 12; step++)
+    {
+        const uint32_t fi = uint32_t(step % qray::MAX_FRAMES_IN_FLIGHT);
+        frameCtx.BeginSlot(fi);
+        nvrhi::ICommandList *cmd = frameCtx.GetCommandList(fi);
+        texTable.TrackPendingTextures(cmd);
+
+        if (step == 0)
+        {
+            cmd->clearTextureFloat(r.color0, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearTextureFloat(r.color1, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearTextureFloat(r.preFinal, nvrhi::AllSubresources, nvrhi::Color(0.25f));
+            cmd->clearTextureFloat(r.depthWorld, nvrhi::AllSubresources, nvrhi::Color(25.0f));
+            cmd->clearDepthStencilTexture(r.depthTex, nvrhi::AllSubresources, true, 1.0f, false, 0u);
+        }
+
+        qray::RhiGpuParticlePass::SimInputs si = {};
+        si.frameIndex = fi;
+        si.pUniformBuffer = r.uniformBuf;
+        si.pTopLevel = r.tlas;
+        si.vertexData = vb;
+        si.pSpawns = step == 0 ? spawns.data() : nullptr;
+        si.spawnCount = step == 0 ? uint32_t(spawns.size()) : 0u;
+        si.dt = 0.03f;
+        si.time = float(step) * 0.03f;
+        si.worldUp[1] = 1.0f;
+        si.enableCollision = true;
+        Require(pass.Simulate(cmd, si), "RhiGpuParticlePass::Simulate (shatter/fluid test)");
+
+        if (step == 11)
+        {
+            qray::RhiGpuParticlePass::RenderInputs ri = {};
+            ri.frameIndex = fi;
+            ri.pFramebuffer = r.framebuffer;
+            ri.pDepthTexture = r.depthTex;
+            ri.pDepthWorldTexture = r.depthWorld;
+            ri.pPreFinalTexture = r.preFinal;
+            ri.pPingLfShTexture = r.pingSh;
+            ri.pPingLfCocgTexture = r.pingCocg;
+            ri.pUniformBuffer = r.uniformBuf;
+            ri.pTopLevel = r.tlas;
+            ri.pLightSet = r.lightSet;
+            ri.pRayStatsSet = r.rayStatsSet;
+            ri.pViewProj = viewProj;
+            ri.width = 64u;
+            ri.height = 64u;
+            ri.color0Format = nvrhi::Format::RGBA16_FLOAT;
+            ri.color1Format = nvrhi::Format::RGBA16_FLOAT;
+            Require(pass.Render(cmd, ri), "RhiGpuParticlePass::Render (fluid + soft smoke)");
+        }
+        frameCtx.EndSlot(fi);
+
+        if (step == 3)
+        {
+            VerifyShatterAndBoxReadback(dev, pass);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -775,23 +1245,41 @@ int main(int argc, char **argv)
         vol.volume.edgeFalloff = 0.0f;
         vol.atlasSlot = lutSlot;
 
-        // Spawn 4 modes: floor-colliding retro square + sparks + billboard + debris,
-        // plus one set starting inside the LUT vector field at x = 2.0 to verify lateral deflection.
+        // Spawn floor-colliding retro square + sparks + billboard + debris + nail_3d,
+        // one set inside the LUT vector field at x = 2.0, and one floor-color-sampled burst.
         const uint32_t colFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
                                   QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT |
                                   QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT;
-        std::array<qray::RhiGpuParticlePass::SpawnSubmission, 5> spawns = {
+        qray::RhiGpuParticlePass::SpawnSubmission colorSampleBurst = MakeModeBurst(
+            QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, 1.2f, 0.12f, 2.5f,
+            colFlags | QR_GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR_BIT);
+        colorSampleBurst.burst.direction = { { 0.0f, 1.0f, 0.0f } };
+        colorSampleBurst.burst.colorStart = { { 0.64f, 0.59f, 0.50f, 1.0f } };
+        colorSampleBurst.burst.colorEnd = { { 0.42f, 0.39f, 0.34f, 0.55f } };
+
+        const std::vector<qray::RhiGpuParticlePass::SpawnSubmission> spawns = {
             MakeModeBurst(QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, -1.0f, 0.45f, -3.5f, colFlags),
             MakeModeBurst(QR_GPU_PARTICLE_RENDER_SPARK,         0.0f, 0.6f,  -1.0f, colFlags),
             MakeModeBurst(QR_GPU_PARTICLE_RENDER_BILLBOARD,    -0.5f, 0.8f,   0.0f, colFlags),
             MakeModeBurst(QR_GPU_PARTICLE_RENDER_DEBRIS_3D,     0.5f, 0.8f,  -2.0f, colFlags),
             MakeModeBurst(QR_GPU_PARTICLE_RENDER_BILLBOARD,     2.0f, 1.0f,   0.0f,
                           QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT | QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT),
+            MakeModeBurst(QR_GPU_PARTICLE_RENDER_NAIL_3D,      -1.5f, 0.45f, -2.5f, colFlags),
+            colorSampleBurst,
         };
 
         RunSmokeSimulationLoop(dev, frameCtx, texTable, pass, r, vol, spawns);
 
         const uint32_t litPixels = VerifySmokePoolAndColorReadback(dev, pass, r);
+
+        pass.RequestReset();
+        SmokeSceneResources medRes;
+        BuildSmokeFloorGeom(dev, medRes, true);
+        RunMediumPhysicsTests(dev, frameCtx, texTable, pass, medRes);
+
+        pass.RequestReset();
+        RunShatterBoxAndMultiLiquidTests(dev, frameCtx, texTable, pass, r);
+
         pass.ReleaseTargets();
         frameCtx.WaitForIdle();
         Require(ctx.errors == 0u, "Vulkan validation errors during GPU particle smoke");

@@ -1875,6 +1875,7 @@ struct PreviewSectionUploadContext
         *resolveMat = nullptr;
     const std::function<QrMaterial(const std::string &, bool, bool, bool)> *resolveOverlayMat =
         nullptr;
+    const std::function<bool(QrMaterial)> *hasMaterialEmission = nullptr;
 };
 
 struct PreviewSectionState
@@ -1894,6 +1895,23 @@ struct PreviewOverlaySliceRange
     float normalOffset = 0.0f;
     bool cutoutUnderlay = false;
 };
+
+bool HasPreviewMaterialEmission(const EditorMaterialBakes &previewBakes,
+                                const EditorSceneRuntime &runtime, QrMaterial mat)
+{
+    return previewBakes.EmissionOf(mat).valid || runtime.MaterialEmissionOf(mat).valid;
+}
+
+void ClearPreviewEmissionIfUnmasked(const EditorMaterialBakes &previewBakes,
+                                    const EditorSceneRuntime &runtime,
+                                    QrGeometryUploadInfo &upload)
+{
+    if (!HasPreviewMaterialEmission(previewBakes, runtime,
+                                    upload.geomMaterial.layerMaterials[0]))
+    {
+        upload.defaultEmission = 0.0f;
+    }
+}
 
 void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
                                 const EditorPreviewModelSection &sec,
@@ -1920,6 +1938,11 @@ void UploadPreviewTracedSection(const PreviewSectionUploadContext &ctx,
                         sec.alphaTested ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
                                         : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
                         upload);
+    if (ctx.hasMaterialEmission != nullptr &&
+        !(*ctx.hasMaterialEmission)(upload.geomMaterial.layerMaterials[0]))
+    {
+        upload.defaultEmission = 0.0f;
+    }
     ApplyPreviewPoseTransform(pose.rotation, pose.scale, pose.worldCenter, upload);
     EditorMetersGeometry(upload, meterVertices);
     qrUploadGeometry(ctx.instance, &upload);
@@ -1979,7 +2002,9 @@ void UploadPreviewSectionOverlaySlice(const PreviewSectionUploadContext &ctx,
     input.metallicEnvBase = sec.metallicEnvBase;
     input.suppressEnvironmentStages =
         state.params.mirror && state.params.type == EditorMaterialType::None;
-    input.promotedOverlayToTraced = state.promoteOverlayToTraced;
+    input.promotedOverlayToTraced =
+        state.promoteOverlayToTraced &&
+        !(state.params.type == EditorMaterialType::Water && state.params.waterKeepOverlays);
     input.surfaceLight = sec.surfaceLight;
     input.colorScale = state.params.baseFactor;
     input.alphaScale =
@@ -2195,9 +2220,13 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
                 return GetOverlayStageMaterial(imageName, clampMap, cleanAdditiveBlack,
                                                addScreenEmission);
             };
+        const std::function<bool(QrMaterial)> hasMaterialEmission = [this](QrMaterial mat) {
+            return HasPreviewMaterialEmission(m_previewMaterialBakes, m_runtime, mat);
+        };
         const PreviewSectionUploadContext secCtx{
             m_instance, &m_previewModel, &pose, &cam, timeSeconds,
             &m_materials, cutoutBacking, &resolveMat, &resolveOverlayMat,
+            &hasMaterialEmission,
         };
         UploadPreviewModelSections(secCtx, frame);
         m_previewMaterialBakes.EndPass(m_instance);
@@ -2243,6 +2272,7 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
         m_previewModel.holey ? QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED
                              : QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
     ApplyEditorMaterial(params, passThrough, upload);
+    ClearPreviewEmissionIfUnmasked(m_previewMaterialBakes, m_runtime, upload);
     ApplyPreviewPoseTransform(rotation, scale, worldCenter, upload);
 
     EditorMetersGeometry(upload, meterVertices);
@@ -3018,6 +3048,25 @@ void EditorApp::Frame()
     SubmitSceneFrame();
 }
 
+namespace
+{
+void SyncHdrDisplayStatusToSettings(QrInstance instance, EditorRenderSettings &settings)
+{
+    if (instance == nullptr)
+    {
+        return;
+    }
+
+    QrHdrDisplayStatus hdrStatus = {};
+    if (qrGetHdrDisplayStatus(instance, &hdrStatus) == QR_SUCCESS)
+    {
+        settings.hdrDisplaySupported = hdrStatus.hdrSupported != 0;
+        settings.hdrDisplayActive = hdrStatus.hdrActive != 0;
+        settings.hdrDisplayActiveMode = int32_t(hdrStatus.activeMode);
+    }
+}
+} // namespace
+
 void EditorApp::SubmitSceneFrame()
 {
     const float cosPitch = std::cos(m_cameraPitch);
@@ -3061,6 +3110,7 @@ void EditorApp::SubmitSceneFrame()
     draw.enableCpuProfiling = 0;
 
     m_runtime.PopulateDrawFrame(m_instance, eye, m_clientWidth, m_clientHeight, m_frameParams, draw);
+    SyncHdrDisplayStatusToSettings(m_instance, m_runtime.settings);
     SyncPreviewLightStyleScales(m_editorMode, m_previewLightStyles, m_runtime.particleEmitters,
                                 m_frameParams);
     if (m_testWaterDropsActive && m_settings.waterDropsEnabled)
@@ -5654,6 +5704,61 @@ void DrawMaterialPickOutlines(ImDrawList *drawList, const EditorCameraBasis &cam
     }
 }
 
+uint32_t MediumWireColor(EditorParticleMediumType kind, uint8_t alpha)
+{
+    switch (kind)
+    {
+    case EditorParticleMediumType::Water:
+        return IM_COL32(64, 200, 255, alpha);
+    case EditorParticleMediumType::Slime:
+        return IM_COL32(110, 235, 85, alpha);
+    case EditorParticleMediumType::Lava:
+        return IM_COL32(255, 110, 45, alpha);
+    case EditorParticleMediumType::Custom:
+    case EditorParticleMediumType::None:
+    default:
+        return IM_COL32(195, 130, 255, alpha);
+    }
+}
+
+bool SameMaterialNameIgnoreCase(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+    {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++)
+    {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i])))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void DrawMaterialMediumVolumeOutlines(ImDrawList *drawList, const EditorCameraBasis &cam,
+                                      const std::vector<EditorResolvedMediumVolume> &volumes,
+                                      const EditorMaterialTable &materials,
+                                      int32_t selectedMaterial)
+{
+    if (drawList == nullptr || selectedMaterial < 0 || size_t(selectedMaterial) >= materials.Count())
+    {
+        return;
+    }
+    const std::string &selectedName = materials.NameAt(size_t(selectedMaterial));
+    const float thickness = 2.0f * EditorGuiScale();
+    for (const EditorResolvedMediumVolume &vol : volumes)
+    {
+        if (SameMaterialNameIgnoreCase(vol.materialName, selectedName))
+        {
+            EmitClippedAabbOutline(drawList, cam, vol.boundsMinUnits, vol.boundsMaxUnits,
+                                   MediumWireColor(vol.kind, 220u), thickness);
+        }
+    }
+}
+
 void DrawViewportCrosshair(ImDrawList *draw, float width, float height)
 {
     const ImVec2 centre(width * 0.5f, height * 0.5f);
@@ -5790,6 +5895,8 @@ void EditorApp::DrawSelectionOverlay()
             m_hoverFace,
         };
         DrawMaterialPickOutlines(drawList, cam, m_scene, m_materials, state);
+        DrawMaterialMediumVolumeOutlines(drawList, cam, m_runtime.resolvedMediumVolumes,
+                                         m_materials, m_selectedMaterial);
     }
 
     if (showWorldExtras && m_settings.dtalDebug > 0)
@@ -7033,6 +7140,35 @@ void EditorApp::LogRect(const char *name)
     }
 }
 
+namespace
+{
+void DrawLegacyTonemapAndHdrSection(EditorRenderSettings &settings, ImGuiTreeNodeFlags openGroup)
+{
+    if (!ImGui::CollapsingHeader("Tonemap", openGroup))
+    {
+        return;
+    }
+
+    static constexpr const char *kTonemapModes[] = {
+        "Linear (Off)", "Filmic Reinhard", "Reinhard RGB", "ACES Filmic", "AgX"
+    };
+    static constexpr const char *kHdrModes[] = {
+        "Off (SDR)", "HDR10 PQ", "scRGB FP16", "Auto"
+    };
+    ImGui::Combo("Tonemap type", &settings.tonemapType, kTonemapModes, IM_ARRAYSIZE(kTonemapModes));
+    ImGui::Checkbox("Auto exposure", &settings.autoExposure);
+    ImGui::SliderFloat("Exposure bias", &settings.exposureBias, -4.0f, 4.0f, "%.2f");
+    ImGui::SliderFloat("White point", &settings.tonemapWhite, 1.0f, 40.0f, "%.2f");
+    ImGui::SliderFloat("Chroma", &settings.tonemapChroma, 0.0f, 1.0f, "%.2f");
+    ImGui::SliderFloat("Desaturation", &settings.tonemapDesat, 0.0f, 1.0f, "%.2f");
+    ImGui::SliderFloat("Max log", &settings.tonemapMaxLog, -4.0f, 4.0f, "%.2f");
+    ImGui::SliderFloat("Min log", &settings.tonemapMinLog, -12.0f, 0.0f, "%.2f");
+    ImGui::Combo("HDR mode", &settings.hdrDisplayMode, kHdrModes, IM_ARRAYSIZE(kHdrModes));
+    ImGui::SliderFloat("HDR peak (nits)", &settings.hdrPeakNits, 200.0f, 4000.0f, "%.0f");
+    ImGui::SliderFloat("HDR paper white", &settings.hdrPaperWhiteNits, 80.0f, 500.0f, "%.0f");
+}
+} // namespace
+
 void EditorApp::DrawGlobalSettings()
 {
     EditorRenderSettings &settings = m_settings;
@@ -7155,15 +7291,7 @@ void EditorApp::DrawGlobalSettings()
         ImGui::SliderFloat("Asymmetry", &settings.volumeAsymmetry, -0.99f, 0.99f, "%.2f");
     }
 
-    if (ImGui::CollapsingHeader("Tonemap", openGroup))
-    {
-        ImGui::SliderFloat("White point", &settings.tonemapWhite, 1.0f, 40.0f, "%.2f");
-        ImGui::SliderFloat("Chroma", &settings.tonemapChroma, 0.0f, 1.0f, "%.2f");
-        ImGui::SliderFloat("Desaturation", &settings.tonemapDesat, 0.0f, 1.0f, "%.2f");
-        ImGui::SliderFloat("Max log", &settings.tonemapMaxLog, -4.0f, 4.0f, "%.2f");
-        ImGui::SliderFloat("Min log", &settings.tonemapMinLog, -12.0f, 0.0f, "%.2f");
-        ImGui::SliderInt("Tonemap type", &settings.tonemapType, 0, 4);
-    }
+    DrawLegacyTonemapAndHdrSection(settings, openGroup);
 
     if (ImGui::CollapsingHeader("Water / Acid", openGroup))
     {
@@ -9118,6 +9246,9 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
         { "rt_tonemap_desat", s.tonemapDesat },
         { "rt_tonemap_max_log", s.tonemapMaxLog },
         { "rt_tonemap_min_log", s.tonemapMinLog },
+        { "rt_exposure_bias", s.exposureBias },
+        { "rt_hdr_peak_nits", s.hdrPeakNits },
+        { "rt_hdr_paper_white", s.hdrPaperWhiteNits },
         { "rt_volume_scatter", s.volumeScatter },
         { "rt_volume_ambient", s.volumeAmbient },
         { "rt_volume_far", s.volumeFar },
@@ -9135,6 +9266,8 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
     out.emplace_back("rt_model_lights", s.modelLights ? "1" : "0");
     out.emplace_back("rt_level_lights", s.levelLights ? "1" : "0");
     out.emplace_back("rt_tonemap", std::to_string(s.tonemapType));
+    out.emplace_back("rt_auto_exposure", s.autoExposure ? "1" : "0");
+    out.emplace_back("rt_hdr_mode", std::to_string(s.hdrDisplayMode));
     out.emplace_back("rt_volume_type", std::to_string(s.volumeType));
 }
 

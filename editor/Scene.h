@@ -425,6 +425,7 @@ bool ExtractEditorSceneBspLights(const std::string &path, const EditorScene &sce
 // Re-resolves the cluster a light stands in, the way the loader does when it reads the map, so
 // moving a light in the panel keeps its world cluster light list correct.
 uint32_t ResolveEditorLightCluster(const EditorScene &scene, const float origin[3]);
+int32_t FindEditorSceneLeafAtPoint(const EditorScene &scene, const float point[3]);
 
 struct EditorPreviewModelSection
 {

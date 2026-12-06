@@ -32,6 +32,7 @@
 #include "../CpuFrameProfiler.h"
 #include "../ISwapchainDependency.h"
 #include "../RasterizedDataCollector.h"
+#include "../VolumetricSmoke.h"
 #include "RhiCloudsPass.h"
 #include "RhiGpuParticlePass.h"
 #include "RhiProceduralSkyPass.h"
@@ -57,6 +58,7 @@ class RhiRasterSkyPass;
 class RhiRtComposePass;
 class RhiRtDirectPass;
 class RhiLightShaftVolumePass;
+class RhiVolumetricSmokePass;
 class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
 class RhiRtPrimaryPass;
@@ -186,12 +188,18 @@ public:
         const ParticleProxy *particleProxies = nullptr;
         uint32_t particleProxyCount = 0;
 
+        const VolumetricSmokePuff *volumetricSmokePuffs = nullptr;
+        uint32_t volumetricSmokePuffCount = 0;
+        bool volumetricSmokeEnabled = true;
+
         struct GpuParticles
         {
             const RhiGpuParticlePass::SpawnSubmission *pSpawns = nullptr;
             uint32_t spawnCount = 0;
             const RhiGpuParticlePass::VolumeSubmission *pVolumes = nullptr;
             uint32_t volumeCount = 0;
+            const QrMediumVolume *pMediumVolumes = nullptr;
+            uint32_t mediumVolumeCount = 0;
             float dt = 0.0f;
             float time = 0.0f;
             float worldUp[3] = { 0.0f, 0.0f, 1.0f };
@@ -350,10 +358,19 @@ public:
         // the contrast is clamped in the engine. They feed the traced mode's host-only
         // exposure-parameter write; the raster mode's neutral stand-in does not use them.
         float exposureBias = 0.0f;
-        float tonemapPower = 0.6f;
+        float tonemapPower = 1.0f;
         uint32_t tonemapType = 1;
-        QrDrawFrameTonemappingParams exposureParams = {};
+        QrDrawFrameTonemappingParams exposureParams = {
+            -12.0f, 8.0f, 20.0f,
+            0.0f, 1.0f, 0.35f, 0.35f,
+            1.0f, 0.5f, 25.0f, 85.0f,
+            0.05f, 16.0f,
+            1
+        };
         bool disableEyeAdaptation = false;
+        QrHdrDisplayMode hdrDisplayMode = QR_HDR_DISPLAY_MODE_OFF;
+        float hdrPeakBrightnessNits = 1000.0f;
+        float hdrPaperWhiteNits = 200.0f;
 
         // -- the acceleration-structure stream --
 
@@ -483,6 +500,7 @@ public:
     ~NvrhiFrameSkeleton() override;
 
     void SetLightShaftVolumePass(RhiLightShaftVolumePass *pPass) { lightShaftVolumePass = pPass; }
+    void SetVolumetricSmokePass(RhiVolumetricSmokePass *pPass) { volumetricSmokePass = pPass; }
     void SetGpuParticlePass(RhiGpuParticlePass *pPass) { gpuParticlePass = pPass; }
     void SetSurfaceStainPass(RhiSurfaceStainPass *pPass) { surfaceStainPass = pPass; }
     void SetDistortionPass(RhiDistortionPass *pPass) { distortionPass = pPass; }
@@ -602,6 +620,7 @@ private:
                                            const SkyFrameInputs &sky,
                                            const ShGlobalUniform *pUniform,
                                            bool froxelSunActive,
+                                           bool lightShaftsActive,
                                            RhiRtGodRaysPass::Params &godRaysParams);
     bool RecordGodRaysAndLightShafts(nvrhi::ICommandList *pCommandList,
                                      uint32_t frameIndex,
@@ -611,7 +630,7 @@ private:
                                      RhiRtGodRaysPass::Params &godRaysParams);
     bool HasActiveGpuParticles(const SkyFrameInputs &sky) const;
     void InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverlayList, uint32_t frameIndex,
-                                    const SkyFrameInputs &sky);
+                                    const SkyFrameInputs &sky, bool hasLegacySmoke);
     void RecordComposeAndPost(nvrhi::ICommandList *commandList,
                               uint32_t frameIndex,
                               const SkyFrameInputs &sky,
@@ -640,6 +659,7 @@ private:
     std::string screenshotPath;
     nvrhi::StagingTextureHandle screenshotStaging;
     bool screenshotPending = false;
+    float lastHdrPaperWhiteNits = 200.0f;
 
     struct ReadbackSlot
     {
@@ -774,9 +794,20 @@ private:
     RhiShadowMapPass *shadowMapPass = nullptr;
     RhiRtGodRaysPass *godRaysPass = nullptr;
     RhiLightShaftVolumePass *lightShaftVolumePass = nullptr;
+    RhiVolumetricSmokePass *volumetricSmokePass = nullptr;
     RhiGpuParticlePass *gpuParticlePass = nullptr;
     RhiSurfaceStainPass *surfaceStainPass = nullptr;
 
+    bool UseVolumetricSmoke(const SkyFrameInputs &sky) const;
+    void AssignSmokeToAccelStructs(const SkyFrameInputs &sky);
+    void SetDownstreamSmokeInputs(uint32_t frameIndex, bool active);
+    void ReleaseSmokeTargets();
+    bool HasLegacySmokeDraws(uint32_t frameIndex, const SkyFrameInputs &sky) const;
+    bool HasAnyRasterOverlayDraws(const SkyFrameInputs &sky, bool hasLegacySmoke) const;
+    void PrepareVolumetricSmokeForFrame(nvrhi::ICommandList *commandList,
+                                        uint32_t frameIndex,
+                                        const SkyFrameInputs &sky,
+                                        const ShGlobalUniform *pUniform);
     void RecordGpuParticleSimulation(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                      const SkyFrameInputs &sky, bool tracedFrame);
     void RecordSurfaceStainUpdate(nvrhi::ICommandList *commandList, uint32_t frameIndex,
