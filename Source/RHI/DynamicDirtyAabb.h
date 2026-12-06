@@ -184,6 +184,64 @@ inline void DynamicDirtyTransformPoint(const float m[16], const float p[3], floa
     out[2] = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14];
 }
 
+// Local-space bounds + sampled vertex centroid cached in system RAM during geometry upload, so
+// UpdateDirtyDynamicAabbs never reads back from uncached write-combined GPU staging buffers.
+struct DynamicDirtyLocalBounds
+{
+    float min[3] = { 1e30f, 1e30f, 1e30f };
+    float max[3] = { -1e30f, -1e30f, -1e30f };
+    float centroid[3] = { 0.0f, 0.0f, 0.0f };
+    bool  valid = false;
+};
+
+template <typename VertexT>
+inline DynamicDirtyLocalBounds ComputeDynamicDirtyLocalBounds(const VertexT *pVertices, uint32_t vertexCount)
+{
+    DynamicDirtyLocalBounds out;
+    if (pVertices == nullptr || vertexCount == 0u)
+    {
+        return out;
+    }
+
+    double sum[3] = { 0.0, 0.0, 0.0 };
+    uint32_t accepted = 0u;
+    auto visit = [&](uint32_t idx) {
+        const float *p = pVertices[idx].position;
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]))
+        {
+            return;
+        }
+        for (int k = 0; k < 3; k++)
+        {
+            out.min[k] = std::min(out.min[k], p[k]);
+            out.max[k] = std::max(out.max[k], p[k]);
+            sum[k] += double(p[k]);
+        }
+        accepted++;
+    };
+
+    const uint32_t step = DynamicDirtySampleStep(vertexCount);
+    uint32_t v = 0u;
+    for (; v < vertexCount; v += step)
+    {
+        visit(v);
+    }
+    if (v - step != vertexCount - 1u)
+    {
+        visit(vertexCount - 1u);
+    }
+
+    if (accepted > 0u)
+    {
+        const double inv = 1.0 / double(accepted);
+        out.centroid[0] = float(sum[0] * inv);
+        out.centroid[1] = float(sum[1] * inv);
+        out.centroid[2] = float(sum[2] * inv);
+        out.valid = true;
+    }
+    return out;
+}
+
 // Accumulates the sampled vertices of one record.
 class DynamicDirtyAccumulator
 {
@@ -236,6 +294,69 @@ public:
         const float prevHi[3] = { prevOrigin[0] + r, prevOrigin[1] + r, prevOrigin[2] + r };
         AddSample(curLo, prevLo);
         AddSample(curHi, prevHi);
+    }
+
+    // Evaluates one record from cached local-space bounds + sampled vertex centroid (zero WC
+    // staging-buffer reads). Transforming the 8 box corners bounds max vertex displacement for
+    // sliding/rotating brush movers, and transforming cur/prev centroids reproduces exact bulk
+    // translation by linearity.
+    void AddLocalBounds(const float curModel[16], const DynamicDirtyLocalBounds &curBounds,
+                        const float *prevModel, const DynamicDirtyLocalBounds *prevBounds)
+    {
+        if (!IsValidBounds(curBounds))
+        {
+            return;
+        }
+        float curMin[3] = { 1e30f, 1e30f, 1e30f };
+        float curMax[3] = { -1e30f, -1e30f, -1e30f };
+        float curCorners[8][3] = {};
+        if (!TransformBoxCorners(curModel, curBounds, curCorners, curMin, curMax))
+        {
+            return;
+        }
+
+        const bool hasPrev = prevModel != nullptr && prevBounds != nullptr && IsValidBounds(*prevBounds);
+        float prevMin[3] = { 1e30f, 1e30f, 1e30f };
+        float prevMax[3] = { -1e30f, -1e30f, -1e30f };
+        float prevCorners[8][3] = {};
+        float curCent[3] = {};
+        float prevCent[3] = {};
+        if (hasPrev)
+        {
+            DynamicDirtyTransformPoint(curModel, curBounds.centroid, curCent);
+            DynamicDirtyTransformPoint(prevModel, prevBounds->centroid, prevCent);
+            if (!TransformBoxCorners(prevModel, *prevBounds, prevCorners, prevMin, prevMax) ||
+                !IsFinite3(curCent) || !IsFinite3(prevCent))
+            {
+                return;
+            }
+        }
+
+        Expand(poseMin, poseMax, curMin);
+        Expand(poseMin, poseMax, curMax);
+        Expand(sweptMin, sweptMax, curMin);
+        Expand(sweptMin, sweptMax, curMax);
+        sampleCount += 1u;
+
+        if (hasPrev)
+        {
+            Expand(prevPoseMin, prevPoseMax, prevMin);
+            Expand(prevPoseMin, prevPoseMax, prevMax);
+            Expand(sweptMin, sweptMax, prevMin);
+            Expand(sweptMin, sweptMax, prevMax);
+            for (uint32_t c = 0u; c < 8u; c++)
+            {
+                const float dx = curCorners[c][0] - prevCorners[c][0];
+                const float dy = curCorners[c][1] - prevCorners[c][1];
+                const float dz = curCorners[c][2] - prevCorners[c][2];
+                maxDisplacementSq = std::max(maxDisplacementSq, dx * dx + dy * dy + dz * dz);
+            }
+            for (int k = 0; k < 3; k++)
+            {
+                displacementSum[k] += double(curCent[k]) - double(prevCent[k]);
+            }
+            prevSampleCount += 1u;
+        }
     }
 
     bool HasSamples() const { return sampleCount > 0u; }
@@ -292,6 +413,31 @@ private:
     static bool IsFinite3(const float p[3])
     {
         return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]);
+    }
+
+    static bool IsValidBounds(const DynamicDirtyLocalBounds &b)
+    {
+        return b.valid && IsFinite3(b.min) && IsFinite3(b.max) && IsFinite3(b.centroid);
+    }
+
+    static bool TransformBoxCorners(const float m[16], const DynamicDirtyLocalBounds &b,
+                                    float outCorners[8][3], float outMin[3], float outMax[3])
+    {
+        for (uint32_t c = 0u; c < 8u; c++)
+        {
+            const float local[3] = {
+                (c & 1u) ? b.max[0] : b.min[0],
+                (c & 2u) ? b.max[1] : b.min[1],
+                (c & 4u) ? b.max[2] : b.min[2],
+            };
+            DynamicDirtyTransformPoint(m, local, outCorners[c]);
+            if (!IsFinite3(outCorners[c]))
+            {
+                return false;
+            }
+            Expand(outMin, outMax, outCorners[c]);
+        }
+        return true;
     }
 
     static void Expand(float bmin[3], float bmax[3], const float p[3])

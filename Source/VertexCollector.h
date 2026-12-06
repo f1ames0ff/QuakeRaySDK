@@ -25,6 +25,7 @@
 #include "GeomInfoManager.h"
 #include "IMaterialDependency.h"
 #include "Material.h"
+#include "RHI/DynamicDirtyAabb.h"
 #include "VertexCollectorFilter.h"
 #include "qray/qray.h"
 
@@ -94,6 +95,7 @@ public:
     };
 
     const ShVertex *GetStagingVertexData() const;
+    const rhi::DynamicDirtyLocalBounds *FindLocalBounds(uint32_t baseVertexIndex, uint32_t vertexCount) const;
     void ConsumePendingTexCoordUpdates(std::vector<TexCoordUpdateRange> &outRanges);
 
     struct GeometryDrawInfo
@@ -127,6 +129,7 @@ private:
     void InitStagingBuffers(const std::shared_ptr<MemoryAllocator> &allocator);
 
     void CopyDataToStaging(const QrGeometryUploadInfo &info, uint32_t vertIndex);
+    void RecordLocalBounds(VertexCollectorFilterTypeFlags geomFlags, const QrGeometryUploadInfo &info, uint32_t vertIndex);
 
     bool CopyVertexDataFromStaging(VkCommandBuffer cmd);
     bool CopyIndexDataFromStaging(VkCommandBuffer cmd);
@@ -178,8 +181,16 @@ private:
     rgl::unordered_map<uint32_t, std::vector<MaterialRef>> materialDependencies;
     rgl::unordered_map<VertexCollectorFilterTypeFlags, std::shared_ptr<VertexCollectorFilter>> filters;
 
+    struct LocalBoundsEntry
+    {
+        uint32_t baseVertexIndex = 0u;
+        uint32_t vertexCount = 0u;
+        rhi::DynamicDirtyLocalBounds bounds = {};
+    };
+
     rgl::unordered_map<uint32_t, uint32_t> simpleIndexToTransformIndex;
     std::vector<TexCoordUpdateRange> pendingTexCoordUpdates;
+    std::vector<LocalBoundsEntry> localBounds;
 };
 
 }

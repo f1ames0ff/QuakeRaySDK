@@ -2859,29 +2859,22 @@ bool ModelMatricesDiffer(const float a[16], const float b[16])
     return false;
 }
 
-// The vertex source of one record's current and previous pose.
-struct DirtyVertexSource
+// Cached system-RAM local-space bounds source for one record's current and previous pose (zero
+// reads from write-combined GPU staging buffers).
+struct DirtyBoundsSource
 {
-    const ShVertex *cur = nullptr;
-    uint64_t curCount = 0;
-    // Null when the previous pose is read from the current vertices (brush movers: the vertices are
-    // the static local-space ones, only the model matrix changes).
-    const ShVertex *prev = nullptr;
-    uint64_t prevCount = 0;
+    const VertexCollector *cur = nullptr;
+    const VertexCollector *prev = nullptr;
 };
 
-bool RecordRangeFits(uint32_t base, uint32_t count, uint64_t available)
-{
-    return count > 0u && base != UINT32_MAX && uint64_t(base) + uint64_t(count) <= available;
-}
-
-// Samples one record into acc: every step-th vertex (plus the last one) at model * v, and when the
-// record has a previous pose the same vertex at prevModel * vPrev. Brush movers fall back to their
-// model/prevModel origins if static staging vertices are unavailable.
-void SampleDirtyRecord(const ShGeometryInstance &rec, const DirtyVertexSource &src, bool brushMover,
+// Samples one record into acc from its system-RAM cached local bounds + centroid. Brush movers
+// fall back to their model/prevModel origins if static local bounds are unavailable.
+void SampleDirtyRecord(const ShGeometryInstance &rec, const DirtyBoundsSource &src, bool brushMover,
                        DynamicDirtyAccumulator &acc)
 {
-    if (src.cur == nullptr || !RecordRangeFits(rec.baseVertexIndex, rec.vertexCount, src.curCount))
+    const DynamicDirtyLocalBounds *curBounds =
+        (src.cur != nullptr) ? src.cur->FindLocalBounds(rec.baseVertexIndex, rec.vertexCount) : nullptr;
+    if (curBounds == nullptr)
     {
         if (brushMover)
         {
@@ -2892,44 +2885,18 @@ void SampleDirtyRecord(const ShGeometryInstance &rec, const DirtyVertexSource &s
         return;
     }
 
-    const ShVertex *prevVerts = nullptr;
-    uint32_t prevBase = 0u;
+    const DynamicDirtyLocalBounds *prevBounds = nullptr;
     if (brushMover)
     {
         // GeomInfoManager keeps prevModel == model for a mover that did not move this frame.
-        prevVerts = src.cur;
-        prevBase = rec.baseVertexIndex;
+        prevBounds = curBounds;
     }
-    else if (src.prev != nullptr && RecordRangeFits(rec.prevBaseVertexIndex, rec.vertexCount, src.prevCount))
+    else if (src.prev != nullptr && rec.prevBaseVertexIndex != UINT32_MAX)
     {
-        // prevBaseVertexIndex is UINT32_MAX (MarkNoPrevInfo) when the record has no previous pose.
-        prevVerts = src.prev;
-        prevBase = rec.prevBaseVertexIndex;
+        prevBounds = src.prev->FindLocalBounds(rec.prevBaseVertexIndex, rec.vertexCount);
     }
 
-    auto addVertex = [&](uint32_t v) {
-        float cur[3] = {};
-        DynamicDirtyTransformPoint(rec.model, src.cur[rec.baseVertexIndex + v].position, cur);
-        if (prevVerts == nullptr)
-        {
-            acc.AddSample(cur, nullptr);
-            return;
-        }
-        float prev[3] = {};
-        DynamicDirtyTransformPoint(rec.prevModel, prevVerts[prevBase + v].position, prev);
-        acc.AddSample(cur, prev);
-    };
-
-    const uint32_t step = DynamicDirtySampleStep(rec.vertexCount);
-    uint32_t v = 0u;
-    for (; v < rec.vertexCount; v += step)
-    {
-        addVertex(v);
-    }
-    if (v - step != rec.vertexCount - 1u)
-    {
-        addVertex(rec.vertexCount - 1u);
-    }
+    acc.AddLocalBounds(rec.model, *curBounds, prevBounds != nullptr ? rec.prevModel : nullptr, prevBounds);
 }
 
 bool MatchesPreviousDynamicAabb(const RhiAccelStructs::DirtyDynamicAabb &cur,
@@ -2957,7 +2924,7 @@ bool MatchesPreviousDynamicAabb(const RhiAccelStructs::DirtyDynamicAabb &cur,
 
 constexpr size_t kMaxTrackedFallbackAabbs = 128u;
 
-void EvaluateDirtyDynamicRecord(const ShGeometryInstance &rec, const DirtyVertexSource &source,
+void EvaluateDirtyDynamicRecord(const ShGeometryInstance &rec, const DirtyBoundsSource &source,
                                 DynamicDirtyKind kind,
                                 const std::vector<RhiAccelStructs::DirtyDynamicAabb> &prevAabbs,
                                 std::vector<RhiAccelStructs::DirtyDynamicAabb> &currentAabbs,
@@ -3019,28 +2986,19 @@ void RhiAccelStructs::UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeome
     // prevBaseVertexIndex points into (the same data RecordMatchPrevUpdates copies for the shaders;
     // BeginDynamicGeometry only resets the current frame's collector).
     const uint32_t prevFrameIndex = (frameIndex + MAX_FRAMES_IN_FLIGHT - 1u) % MAX_FRAMES_IN_FLIGHT;
-    DirtyVertexSource dynSource = {};
-    DirtyVertexSource staticSource = {};
+    DirtyBoundsSource dynSource = {};
+    DirtyBoundsSource staticSource = {};
     if (asManager != nullptr)
     {
         const std::shared_ptr<VertexCollector> &dynCollector = asManager->GetDynamicCollector(frameIndex);
         const std::shared_ptr<VertexCollector> &prevCollector = asManager->GetDynamicCollector(prevFrameIndex);
         const std::shared_ptr<VertexCollector> &staticCollector = asManager->GetStaticCollector();
-        if (dynCollector != nullptr)
-        {
-            dynSource.cur = dynCollector->GetStagingVertexData();
-            dynSource.curCount = dynamicCopies[frameIndex].vertexBytes / sizeof(ShVertex);
-        }
+        dynSource.cur = dynCollector.get();
         if (prevCollector != nullptr && prevCollector != dynCollector)
         {
-            dynSource.prev = prevCollector->GetStagingVertexData();
-            dynSource.prevCount = dynamicCopies[prevFrameIndex].vertexBytes / sizeof(ShVertex);
+            dynSource.prev = prevCollector.get();
         }
-        if (staticCollector != nullptr)
-        {
-            staticSource.cur = staticCollector->GetStagingVertexData();
-            staticSource.curCount = staticCollector->GetCurrentVertexCount();
-        }
+        staticSource.cur = staticCollector.get();
     }
 
     std::vector<DirtyDynamicAabb> currentAabbs;
@@ -3055,7 +3013,7 @@ void RhiAccelStructs::UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeome
         }
 
         const DynamicDirtyKind kind = info.movable ? DynamicDirtyKind::BrushMover : DynamicDirtyKind::Dynamic;
-        const DirtyVertexSource &source = info.movable ? staticSource : dynSource;
+        const DirtyBoundsSource &source = info.movable ? staticSource : dynSource;
         for (uint32_t g = 0; g < uint32_t(info.count); g++)
         {
             EvaluateDirtyDynamicRecord(stagingRecords[info.offset + g], source, kind,

@@ -390,6 +390,72 @@ void TestRobustnessAndPriority()
     CHECK(entries[2].min[0] == 0.0f && entries[15].min[0] == 13.0f, "geometry entries keep submission order");
 }
 
+struct TestPosVertex
+{
+    float position[3];
+};
+
+qray::rhi::DynamicDirtyLocalBounds BoundsFromPose(const std::vector<std::array<float, 3>> &pose)
+{
+    std::vector<TestPosVertex> verts;
+    verts.reserve(pose.size());
+    for (const auto &p : pose)
+    {
+        verts.push_back({ { p[0], p[1], p[2] } });
+    }
+    return qray::rhi::ComputeDynamicDirtyLocalBounds(verts.data(), static_cast<uint32_t>(verts.size()));
+}
+
+void TestCachedLocalBoundsParity()
+{
+    const float identity[16] = {
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+    };
+
+    // Idle monster limb swing cancels centroid translation identically to per-vertex sampling.
+    const auto idlePrev = BoundsFromPose(MonsterPose(5.0f, 3.0f, -1.0f));
+    const auto idleCur = BoundsFromPose(MonsterPose(5.0f, 3.0f, 1.0f));
+    DynamicDirtyAccumulator idleAcc;
+    idleAcc.AddLocalBounds(identity, idleCur, identity, &idlePrev);
+    const auto idleDec = ClassifyDynamicDirtyAabb(idleAcc.Motion(DynamicDirtyKind::Dynamic), false);
+    CHECK(!idleDec.emit, "cached local bounds skip idle monster animation");
+
+    // Walking monster (+0.12 m) triggers probe-flush mode 1.
+    const auto walkCur = BoundsFromPose(MonsterPose(5.12f, 3.0f, 1.0f));
+    DynamicDirtyAccumulator walkAcc;
+    walkAcc.AddLocalBounds(identity, walkCur, identity, &idlePrev);
+    const auto walkDec = ClassifyDynamicDirtyAabb(walkAcc.Motion(DynamicDirtyKind::Dynamic), false);
+    CHECK(walkDec.emit && walkDec.mode == qray::rhi::kDynamicDirtyModeProbeFlush,
+          "cached local bounds classify walking monster as probe-flush");
+
+    // Rotating hinged door (0 -> 0.10 rad on a 2 m slab) moves tip ~0.20 m -> probe-flush mode 1.
+    const auto doorLocal = BoundsFromPose(DoorPose(0.0f, 0.0f));
+    const float c = std::cos(0.10f);
+    const float s = std::sin(0.10f);
+    const float rotModel[16] = {
+        c,  s, 0, 0,
+        -s, c, 0, 0,
+        0,  0, 1, 0,
+        0,  0, 0, 1,
+    };
+    DynamicDirtyAccumulator doorAcc;
+    doorAcc.AddLocalBounds(rotModel, doorLocal, identity, &doorLocal);
+    const auto doorDec = ClassifyDynamicDirtyAabb(doorAcc.Motion(DynamicDirtyKind::BrushMover), false);
+    CHECK(doorDec.emit && doorDec.mode == qray::rhi::kDynamicDirtyModeProbeFlush,
+          "cached local bounds classify hinged door rotation as probe-flush");
+
+    // Teleporting model (>= 1.0 m jump) triggers screen-stale mode 2.
+    const auto jumpCur = BoundsFromPose(MonsterPose(6.5f, 3.0f, 0.0f));
+    DynamicDirtyAccumulator jumpAcc;
+    jumpAcc.AddLocalBounds(identity, jumpCur, identity, &idlePrev);
+    const auto jumpDec = ClassifyDynamicDirtyAabb(jumpAcc.Motion(DynamicDirtyKind::Dynamic), false);
+    CHECK(jumpDec.emit && jumpDec.mode == qray::rhi::kDynamicDirtyModeScreenStale,
+          "cached local bounds classify >=1 m jump as screen-stale");
+}
+
 } // namespace
 
 int main()
@@ -401,6 +467,7 @@ int main()
     TestMovingAndTeleportingDynamicModels();
     TestBrushMovers();
     TestRobustnessAndPriority();
+    TestCachedLocalBoundsParity();
 
     std::printf("qray_dynamic_dirty_aabb_tests: %d/%d checks passed\n", g_checks - g_failures, g_checks);
     return g_failures == 0 ? 0 : 1;
