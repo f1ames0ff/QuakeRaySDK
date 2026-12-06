@@ -267,6 +267,37 @@ inline void InitWaterVertRef( const QrGeometryUploadInfo &info, WaterSampleBuild
     }
 }
 
+inline bool TryComputeWaterTriangleNormal( const QrGeometryUploadInfo &info,
+                                           bool                        useIndices,
+                                           uint32_t                    tri,
+                                           float                       normalSign,
+                                           uint32_t                    outIdx[ 3 ],
+                                           WaterVec3                  &outNormal )
+{
+    const uint32_t base = tri * 3u;
+    for( uint32_t c = 0; c < 3u; c++ )
+    {
+        const uint32_t v = useIndices ? info.pIndices[ base + c ] : ( base + c );
+        if( v >= info.vertexCount )
+        {
+            return false;
+        }
+        outIdx[ c ] = v;
+    }
+
+    const WaterVec3 p0 = LoadWaterPos( info.pVertices[ outIdx[ 0 ] ].position );
+    const WaterVec3 p1 = LoadWaterPos( info.pVertices[ outIdx[ 1 ] ].position );
+    const WaterVec3 p2 = LoadWaterPos( info.pVertices[ outIdx[ 2 ] ].position );
+    WaterVec3       n  = CrossWaterVec( SubWaterVec( p1, p0 ), SubWaterVec( p2, p0 ) );
+    if( !SafeNormalizeWaterVec( n ) )
+    {
+        return false;
+    }
+
+    outNormal = { n.x * normalSign, n.y * normalSign, n.z * normalSign };
+    return true;
+}
+
 inline bool TryFastCoplanarWaterNormals( const QrGeometryUploadInfo &info,
                                          bool                        generateNormals,
                                          float                       normalSign,
@@ -286,37 +317,19 @@ inline bool TryFastCoplanarWaterNormals( const QrGeometryUploadInfo &info,
     }
 
     scratch.vertTouched.assign( info.vertexCount, 0u );
-    bool      hasValid = false;
     WaterVec3 firstN {};
 
     for( uint32_t tri = 0; tri < triCount; tri++ )
     {
-        const uint32_t idx[ 3 ] = {
-            useIndices ? info.pIndices[ tri * 3u + 0u ] : ( tri * 3u + 0u ),
-            useIndices ? info.pIndices[ tri * 3u + 1u ] : ( tri * 3u + 1u ),
-            useIndices ? info.pIndices[ tri * 3u + 2u ] : ( tri * 3u + 2u ),
-        };
-        if( idx[ 0 ] >= info.vertexCount || idx[ 1 ] >= info.vertexCount ||
-            idx[ 2 ] >= info.vertexCount )
+        uint32_t  idx[ 3 ] {};
+        WaterVec3 n {};
+        if( !TryComputeWaterTriangleNormal( info, useIndices, tri, normalSign, idx, n ) )
         {
             return false;
         }
-
-        const WaterVec3 p0 = LoadWaterPos( info.pVertices[ idx[ 0 ] ].position );
-        const WaterVec3 p1 = LoadWaterPos( info.pVertices[ idx[ 1 ] ].position );
-        const WaterVec3 p2 = LoadWaterPos( info.pVertices[ idx[ 2 ] ].position );
-        WaterVec3       n  = CrossWaterVec( SubWaterVec( p1, p0 ), SubWaterVec( p2, p0 ) );
-        if( !SafeNormalizeWaterVec( n ) )
+        if( tri == 0u )
         {
-            return false;
-        }
-        n.x *= normalSign;
-        n.y *= normalSign;
-        n.z *= normalSign;
-        if( !hasValid )
-        {
-            firstN   = n;
-            hasValid = true;
+            firstN = n;
         }
         else if( DotWaterVec( firstN, n ) < 0.9999f )
         {
@@ -328,13 +341,9 @@ inline bool TryFastCoplanarWaterNormals( const QrGeometryUploadInfo &info,
         scratch.vertTouched[ idx[ 2 ] ] = 1u;
     }
 
-    if( !hasValid )
+    for( const uint8_t touched : scratch.vertTouched )
     {
-        return false;
-    }
-    for( uint32_t i = 0; i < info.vertexCount; i++ )
-    {
-        if( scratch.vertTouched[ i ] == 0u )
+        if( touched == 0u )
         {
             return false;
         }
