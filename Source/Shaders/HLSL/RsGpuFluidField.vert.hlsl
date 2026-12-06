@@ -51,7 +51,7 @@ void main(
     [[vk::location(1)]] out float2 outUv        : TEXCOORD0,
     [[vk::location(2)]] out float3 outNormal    : TEXCOORD1,
     [[vk::location(3)]] out float  outViewDepth : TEXCOORD2,
-    [[vk::location(4)]] out float  outIsResting : TEXCOORD3,
+    [[vk::location(4)]] out float3 outAuxMeta   : TEXCOORD3,
     out float4 outPosition : SV_Position)
 {
     const uint bucket = drawPush.mode;
@@ -67,7 +67,7 @@ void main(
     const float curSize  = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac), 1e-4);
 
     float4 col = lerp(p.colorStart, p.colorEnd, lifeFrac);
-    col.a *= smoothstep(1.0, 0.85, lifeFrac);
+    const float lifeFade = smoothstep(1.0, 0.85, lifeFrac);
 
     const float3 camRight   = getColumn(globalUniform.invView, 0).xyz;
     const float3 camForward = -getColumn(globalUniform.invView, 2).xyz;
@@ -130,6 +130,6 @@ void main(
     outUv        = corner;
     outNormal    = worldNormal;
     outViewDepth = max(dot(worldPos - camPos, camForward), 0.05);
-    outIsResting = isResting ? 1.0 : 0.0;
+    outAuxMeta   = float3(isResting ? 1.0 : 0.0, lifeFade, max(p.sizeAndStretch.w, 0.0));
     outPosition  = mul(drawPush.viewProj, float4(worldPos, 1.0));
 }

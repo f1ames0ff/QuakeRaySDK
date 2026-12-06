@@ -676,6 +676,7 @@ private:
     bool m_burstTestClickArmed = true;
     EditorParticlePreset m_burstTestPreset = EditorParticlePreset::ExplosionSparks;
     float m_burstTestScale = 1.0f;
+    float m_burstTestImpactEnergy = 1.0f;
     float m_burstTestEmissionScale = 1.0f;
     bool m_previewLightStyles = true;
     float m_pickNormal[3] = { 0.0f, 0.0f, 1.0f };

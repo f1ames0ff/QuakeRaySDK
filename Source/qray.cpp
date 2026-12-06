@@ -623,6 +623,11 @@ QrResult qrSetVectorFieldVolumes(QrInstance qrInstance, uint32_t count, const Qr
     return CallParticleApi(qrInstance, &VulkanDevice::SetVectorFieldVolumes, count, pVolumes);
 }
 
+QrResult qrSetMediumVolumes(QrInstance qrInstance, uint32_t count, const QrMediumVolume *pVolumes)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::SetMediumVolumes, count, pVolumes);
+}
+
 QrResult qrUploadDistortions(QrInstance qrInstance, uint32_t count, const QrDistortionPrimitive *pPrimitives)
 {
     return Call(qrInstance, &VulkanDevice::UploadDistortions, count, pPrimitives);
@@ -691,6 +696,16 @@ QrResult qrRequestFrameReadback(QrInstance qrInstance, const QrFrameReadbackInfo
 QrResult qrGetFrameReadbackStatus(QrInstance qrInstance, uint64_t requestId, QrBool32 *pDone)
 {
     return Call(qrInstance, &VulkanDevice::GetFrameReadbackStatus, requestId, pDone);
+}
+
+QrResult qrSetHdrDisplay(QrInstance qrInstance, const QrHdrDisplayInfo *pInfo)
+{
+    return Call(qrInstance, &VulkanDevice::SetHdrDisplay, pInfo);
+}
+
+QrResult qrGetHdrDisplayStatus(QrInstance qrInstance, QrHdrDisplayStatus *pStatus)
+{
+    return Call(qrInstance, &VulkanDevice::GetHdrDisplayStatus, pStatus);
 }
 
 const char *qrGetCpuPassName(uint32_t passIndex)

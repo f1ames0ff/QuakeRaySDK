@@ -114,6 +114,10 @@ void TestValidation()
     assert(qray::qrayValidateSceneAsset(&fixture.asset) == QR_WRONG_ARGUMENT);
 
     fixture.asset.header = Header<QraySceneAsset>();
+    fixture.asset.mediumVolumes = { nullptr, QR_MAX_MEDIUM_VOLUMES + 1u };
+    assert(qray::qrayValidateSceneAsset(&fixture.asset) == QR_WRONG_ARGUMENT);
+    fixture.asset.mediumVolumes = {};
+
     fixture.geometry.geometry.pVertices = nullptr;
     assert(qray::qrayValidateSceneAsset(&fixture.asset) == QR_WRONG_ARGUMENT);
 }
@@ -175,8 +179,15 @@ void TestFrameDispatch()
     updates.header = Header<QrayFrameUpdates>();
     updates.transforms = { &transform, 1 };
     updates.materialContents = { &materialUpdate, 1 };
+    QrMediumVolume medium = {};
+    medium.kind = QR_PARTICLE_MEDIUM_WATER;
+    updates.mediumVolumes = { &medium, 1 };
 
     assert(binding.RenderFrame(view, updates) == QR_SUCCESS);
+
+    updates.mediumVolumes = { &medium, QR_MAX_MEDIUM_VOLUMES + 1u };
+    assert(qray::qrayValidateFrameUpdates(&updates) == QR_WRONG_ARGUMENT);
+    updates.mediumVolumes = {};
     const auto &calls = test_host::GetState().calls;
     assert(calls.size() == 4);
     assert(calls[0] == test_host::Call::StartFrame);

@@ -401,6 +401,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                                                        swapchainMaintenance1Enabled, fullScreenExclusiveSupported, win32Hwnd,
                                                        acquireFullScreenExclusiveMode, releaseFullScreenExclusiveMode);
     swapchain->SetPrintFunction([this](const char *message) { Print(message); });
+    swapchain->SetHdrMetadataFunction(setHdrMetadata);
 
     const uint32_t maxSupportedAnisotropy = QueryMaxSupportedAnisotropy(*physDevice);
     worldSamplerManager     = std::make_shared<SamplerManager>(device, kDefaultWorldAnisotropy,
@@ -916,6 +917,36 @@ VKAPI_ATTR VkBool32 VKAPI_CALL DebugMessengerCallback(
     return VK_FALSE;
 }
 
+static void AppendExtensionIfSupported(std::vector<const char *> &extensions,
+                                       const std::vector<VkExtensionProperties> &supported,
+                                       const char *name)
+{
+    const bool found = std::any_of(supported.cbegin(), supported.cend(),
+        [name](const VkExtensionProperties &ext)
+        {
+            return !std::strcmp(ext.extensionName, name);
+        });
+    if (found)
+    {
+        extensions.push_back(name);
+    }
+}
+
+static PFN_vkSetHdrMetadataEXT LoadHdrMetadataProcIfEnabled(VkDevice dev,
+                                                            const std::vector<const char *> &enabled)
+{
+    const bool hasExt = std::any_of(enabled.cbegin(), enabled.cend(),
+        [](const char *name)
+        {
+            return !std::strcmp(name, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+        });
+    if (!hasExt)
+    {
+        return nullptr;
+    }
+    return reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(dev, "vkSetHdrMetadataEXT"));
+}
+
 void VulkanDevice::CreateInstance(const QrInstanceCreateInfo &info,
                                   const QrayGpuRequirements &gpuRequirements)
 {
@@ -962,6 +993,9 @@ void VulkanDevice::CreateInstance(const QrInstanceCreateInfo &info,
     {
         extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     }
+
+    AppendExtensionIfSupported(extensions, supportedInstanceExtensions,
+                               VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
     AppendSurfaceMaintenanceExtensions(extensions, supportedInstanceExtensions, surfaceCapabilities2Supported);
 
@@ -1323,6 +1357,9 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
         deviceExtensions.push_back(swapchainMaintenance1ExtensionName);
     }
 
+    AppendExtensionIfSupported(deviceExtensions, supportedDeviceExtensions,
+                               VK_EXT_HDR_METADATA_EXTENSION_NAME);
+
 #ifdef _WIN32
     if (fullScreenExclusiveExtensionSupported)
     {
@@ -1392,6 +1429,8 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
     {
         InitDeviceExtensionFunctions_DebugUtils(device);
     }
+
+    setHdrMetadata = LoadHdrMetadataProcIfEnabled(device, deviceExtensions);
 }
 
 void VulkanDevice::CreateNvrhiDevice(const QrayGpuRequirements &gpuRequirements)

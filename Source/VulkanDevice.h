@@ -166,6 +166,7 @@ public:
     QrResult CreateVectorField(const QrVectorFieldCreateInfo *pCreateInfo, QrVectorField *pResult);
     QrResult DestroyVectorField(QrVectorField vectorField);
     QrResult SetVectorFieldVolumes(uint32_t count, const QrVectorFieldVolume *pVolumes);
+    QrResult SetMediumVolumes(uint32_t count, const QrMediumVolume *pVolumes);
 
     void CreateMaterial(const QrMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
     void CreateAnimatedMaterial(const QrAnimatedMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
@@ -226,6 +227,8 @@ public:
                                           uint64_t *pBufferSize) const;
     QrResult RequestFrameReadback(const QrFrameReadbackInfo *pInfo, uint64_t *pRequestId);
     QrResult GetFrameReadbackStatus(uint64_t requestId, QrBool32 *pDone) const;
+    QrResult SetHdrDisplay(const QrHdrDisplayInfo *pInfo);
+    QrResult GetHdrDisplayStatus(QrHdrDisplayStatus *pStatus) const;
 
     void Print(const char *pMessage) const;
 
@@ -311,6 +314,7 @@ private:
     void                                   *win32Hwnd = nullptr;
     PFN_vkAcquireFullScreenExclusiveModeEXT acquireFullScreenExclusiveMode = nullptr;
     PFN_vkReleaseFullScreenExclusiveModeEXT releaseFullScreenExclusiveMode = nullptr;
+    PFN_vkSetHdrMetadataEXT                 setHdrMetadata = nullptr;
     std::string                             printedPresentModeName;
     bool                                    printedRasterUploadWithoutFrame = false;
     bool                                    printedRasterOverflow = false;
@@ -390,6 +394,7 @@ private:
     std::unordered_map<QrVectorField, uint32_t> vectorFieldSlots;
     std::vector<QrVectorFieldVolume>                      activeVectorFieldVolumes;
     std::vector<uint32_t>                                 activeVectorFieldAtlasSlots;
+    std::vector<QrMediumVolume>                           activeMediumVolumes;
     std::vector<QrParticleEmitterInfo>                    activeParticleEmitters;
     std::vector<RhiGpuParticlePass::EmitterRuntimeState>  activeEmitterStates;
     std::vector<uint32_t>                                 activeEmitterTextureIndices;

@@ -53,11 +53,12 @@ void evalParticleHdrGains(const float emission, const float coreHotness, const f
 }
 
 RsGpuParticleFragOutput main(
-    [[vk::location(0)]] float4 inColor  : COLOR0,
-    [[vk::location(1)]] float2 inUv     : TEXCOORD0,
-    [[vk::location(2)]] float3 inLit    : TEXCOORD1,
-    [[vk::location(3)]] float3 inNormal : TEXCOORD2,
-    [[vk::location(4)]] float4 inMeta   : TEXCOORD3,
+    [[vk::location(0)]] float4 inColor     : COLOR0,
+    [[vk::location(1)]] float2 inUv        : TEXCOORD0,
+    [[vk::location(2)]] float3 inLit       : TEXCOORD1,
+    [[vk::location(3)]] float3 inNormal    : TEXCOORD2,
+    [[vk::location(4)]] float4 inMeta      : TEXCOORD3,
+    [[vk::location(5)]] float2 inSoftDepth : TEXCOORD4,
     float4 fragCoord : SV_Position)
 {
     const uint bucket       = drawPush.mode;
@@ -67,8 +68,10 @@ RsGpuParticleFragOutput main(
     const float emission    = max(inMeta.z, 0.0);
     const bool selfLit      = inLit.z < 0.0;
 
-    const float adaptedLum = tonemapping[0].adaptedLuminance;
-    const float sceneExposure = adaptedLum > 0.0
+    const float adaptedLum = (isfinite(tonemapping[0].adaptedLuminance) && tonemapping[0].adaptedLuminance > 0.0)
+        ? tonemapping[0].adaptedLuminance
+        : tonemapping[0].avgLuminance;
+    const float sceneExposure = (isfinite(adaptedLum) && adaptedLum > 0.0)
         ? adaptedLum * exp2(2.0 - tonemapping[0].tmExposureBias)
         : 1.0;
 
@@ -121,7 +124,18 @@ RsGpuParticleFragOutput main(
         texSample = float4(shade, shade, shade, 1.0);
     }
 
-    const float alpha = saturate(inColor.a * texSample.a);
+    float alpha = saturate(inColor.a * texSample.a);
+    if (inSoftDepth.y > 0.0)
+    {
+        uint dwW = 0u, dwH = 0u;
+        framebufDepthWorld_Sampled.GetDimensions(dwW, dwH);
+        if (dwW > 1u && dwH > 1u)
+        {
+            const int2 cbPixDepth = getCheckerboardPix(int2(fragCoord.xy));
+            const float sceneDist = abs(framebufDepthWorld_Sampled.Load(int3(cbPixDepth, 0)).r);
+            alpha *= saturate((sceneDist - inSoftDepth.x) / inSoftDepth.y);
+        }
+    }
     if (alpha <= 1e-4)
     {
         discard;
