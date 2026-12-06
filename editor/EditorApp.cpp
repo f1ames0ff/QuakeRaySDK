@@ -1468,11 +1468,11 @@ uint32_t ResolvePreviewModelCluster(const EditorScene &scene, const float worldC
                                     const float cameraPosition[3])
 {
     uint32_t cluster = ResolveEditorLightCluster(scene, worldCenter);
-    if (cluster == 0 || cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+    if (cluster == 0 || cluster == QR_CLUSTER_NONE)
     {
         cluster = ResolveEditorLightCluster(scene, cameraPosition);
     }
-    return cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? 0 : cluster;
+    return cluster == QR_CLUSTER_NONE ? 0 : cluster;
 }
 
 } // namespace
@@ -2475,8 +2475,6 @@ bool EditorApp::OpenSceneNow(const std::string &path)
 
     UnloadSceneResources();
     m_scene = std::move(nextScene);
-    m_framesSinceSceneLoad = 0;
-    m_lightStatsLogged = false;
     m_sessionPaths = BuildEffectiveSessionPaths(m_materialsOverride, m_lightsOverride, m_gamePath,
                                                  m_scenePath);
 
@@ -2927,7 +2925,6 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         UploadSun();
         UploadLights();
         UploadEmissiveLights();
-        UploadClusterLightSources();
         m_runtime.UploadParticleSystems(
             m_instance, m_assets, false,
             [this](const char *msg) { PrintMessage(msg, this); });
@@ -3157,26 +3154,6 @@ void EditorApp::SubmitSceneFrame()
     }
 
     AdvanceRenderedFrameCount();
-
-    if (m_sceneLoaded && !m_lightStatsLogged && ++m_framesSinceSceneLoad == 120)
-    {
-        m_lightStatsLogged = true;
-
-        QrClusterLightStats clusterStats = {};
-
-        if (qrGetClusterLightStats(m_instance, &clusterStats) == QR_SUCCESS)
-        {
-            char message[320];
-            std::snprintf(message, sizeof(message),
-                          "cluster lights: %u sources, %u grants, %u entries, %u denied, "
-                          "%u clusters, %u full, %u tail, %u tailDropped, %u candidates max",
-                          clusterStats.sources, clusterStats.grants, clusterStats.listEntries,
-                          clusterStats.denied, clusterStats.clusters, clusterStats.fullClusters,
-                          clusterStats.tailEntries, clusterStats.tailCandidatesDropped,
-                          clusterStats.candidateMax);
-            PrintMessage(message, this);
-        }
-    }
 }
 
 bool EditorApp::HasModalOpen() const
@@ -4024,84 +4001,6 @@ void EditorApp::UploadLights()
     }
 }
 
-void EditorApp::LogLightCluster(const EditorLight &light, uint64_t uniqueID, const char *label)
-{
-    uint64_t uids[128] = {};
-    uint32_t count = 0;
-
-    if (qrGetClusterLightList(m_instance, light.cluster, uids, 128, &count) != QR_SUCCESS)
-    {
-        PrintMessage((std::string(label) + ": cluster " + std::to_string(light.cluster) +
-                      " unreadable")
-                         .c_str(),
-                     this);
-        return;
-    }
-
-    // A light its own cluster does not list cannot be shaded there, whatever it was authored to:
-    // this is what says so, instead of a dark viewport that looks like a bad radiance value.
-    bool listed = false;
-
-    for (uint32_t slot = 0; slot < count; slot++)
-    {
-        listed = listed || uids[slot] == uniqueID;
-    }
-
-    PrintMessage((std::string(label) + ": cluster " + std::to_string(light.cluster) + " lists " +
-                  std::to_string(count) + (listed ? " with it" : " without it") + ", radiance " +
-                  std::to_string(light.color[0]) + " " + std::to_string(light.color[1]) + " " +
-                  std::to_string(light.color[2]) + ", radius " + std::to_string(light.radius))
-                     .c_str(),
-                 this);
-}
-
-namespace
-{
-
-void AppendPriorityClusterSource(const EditorLight &light, uint64_t uniqueID, float reach,
-                                 std::vector<QrClusterLightSource> &sources)
-{
-    const float px = light.position[0] + (light.hasOffset ? light.offset[0] : 0.0f);
-    const float py = light.position[1] + (light.hasOffset ? light.offset[1] : 0.0f);
-    const float pz = light.position[2] + (light.hasOffset ? light.offset[2] : 0.0f);
-    QrClusterLightSource source = {};
-    source.uniqueID = uniqueID;
-    source.origin = { px, py, pz };
-    source.cluster = light.cluster;
-    source.reach = reach;
-    source.power = 1.0e7f;
-    sources.push_back(source);
-}
-
-} // namespace
-
-void EditorApp::UploadClusterLightSources()
-{
-    std::vector<QrClusterLightSource> extraSources;
-    if (m_torchMode)
-    {
-        EditorLight torchLight;
-        std::copy_n(m_cameraPosition, 3, torchLight.position);
-        torchLight.cluster = ResolveEditorLightCluster(m_scene, m_cameraPosition);
-        AppendPriorityClusterSource(torchLight, kEditorTorchUniqueID,
-                                    kEditorDynamicLightReachUnits, extraSources);
-    }
-    if (IsModelPreviewActive() && m_previewLight)
-    {
-        EditorLight previewLight;
-        BuildPreviewLight(previewLight);
-        AppendPriorityClusterSource(previewLight, kPreviewLightUniqueId,
-                                    kEditorDynamicLightReachUnits, extraSources);
-    }
-
-    const EditorClusterLightUploadExtras extras{
-        extraSources.empty() ? nullptr : &extraSources,
-        nullptr,
-    };
-    m_runtime.UploadClusterLightSources(
-        m_instance, &extras, [this](const char *msg) { PrintMessage(msg, this); });
-}
-
 namespace
 {
 std::string NormalizeEmitterBase(const std::string &name)
@@ -4813,7 +4712,7 @@ void EditorApp::AddCustomLight(const EditorLight *source, LightSpawn spawn)
 
     light.cluster = ResolveEditorLightCluster(m_scene, light.position);
 
-    if (light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER && m_pickCluster != 0)
+    if (light.cluster == QR_CLUSTER_NONE && m_pickCluster != 0)
     {
         light.cluster = m_pickCluster;
     }
@@ -4909,7 +4808,7 @@ void EditorApp::PasteCopiedLights()
     for (EditorLight &light : pasted)
     {
         light.cluster = ResolveEditorLightCluster(m_scene, light.position);
-        if (light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER && m_pickCluster != 0)
+        if (light.cluster == QR_CLUSTER_NONE && m_pickCluster != 0)
         {
             light.cluster = m_pickCluster;
         }
@@ -6198,7 +6097,6 @@ void EditorApp::FinishGizmoDrag(bool kept)
 
         light.cluster = ResolveEditorLightCluster(m_scene, light.position);
         PrintMessage((label + ": gizmo cancelled").c_str(), this);
-        LogLightCluster(light, CustomLightUniqueID(size_t(m_selectedCustomLight)), label.c_str());
         return;
     }
 
@@ -6208,7 +6106,6 @@ void EditorApp::FinishGizmoDrag(bool kept)
                   std::to_string(m_gizmoAxis) + " cluster " + std::to_string(light.cluster))
                      .c_str(),
                  this);
-    LogLightCluster(light, CustomLightUniqueID(size_t(m_selectedCustomLight)), label.c_str());
 }
 
 bool EditorApp::CursorDirection(float outDirection[3]) const
@@ -6469,7 +6366,6 @@ void EditorApp::FinishLightGrab(bool kept)
 
         light->cluster = ResolveEditorLightCluster(m_scene, light->position);
         PrintMessage((label + ": drag cancelled").c_str(), this);
-        LogLightCluster(*light, SelectedLightUniqueID(), label.c_str());
         return;
     }
 
@@ -6484,7 +6380,6 @@ void EditorApp::FinishLightGrab(bool kept)
                   std::to_string(light->cluster))
                      .c_str(),
                  this);
-    LogLightCluster(*light, SelectedLightUniqueID(), label.c_str());
 }
 
 void EditorApp::DrawLightList()
@@ -6759,15 +6654,6 @@ void EditorApp::DrawPanel(float deltaSeconds)
                             m_scene.textures.size());
                 ImGui::Text("Lights    %zu", m_scene.lights.size());
 
-                QrClusterLightStats clusterStats = {};
-
-                if (qrGetClusterLightStats(m_instance, &clusterStats) == QR_SUCCESS)
-                {
-                    ImGui::Text("Clusters  %u  sources %u", clusterStats.clusters, clusterStats.sources);
-                    ImGui::Text("Grants    %u  entries %u  denied %u", clusterStats.grants,
-                                clusterStats.listEntries, clusterStats.denied);
-                }
-
                 if (m_scene.hasBounds)
                 {
                     ImGui::Text("Bounds    %.1f %.1f %.1f .. %.1f %.1f %.1f",
@@ -6804,7 +6690,6 @@ void EditorApp::DrawPanel(float deltaSeconds)
                 {
                     EditorLight &light = *selected;
                     const std::string selectionLabel = SelectedLightLabel();
-                    const uint64_t selectionID = SelectedLightUniqueID();
 
                     ImGui::Text("%s  %s", selectionLabel.c_str(),
                                 light.className.empty() ? "light" : light.className.c_str());
@@ -6812,7 +6697,7 @@ void EditorApp::DrawPanel(float deltaSeconds)
                                 light.position[2]);
                     ImGui::Text("Radiance  %.0f %.0f %.0f", light.color[0], light.color[1], light.color[2]);
                     ImGui::Text("Cluster   %s (%u)",
-                                light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? "none" : "resolved",
+                                light.cluster == QR_CLUSTER_NONE ? "none" : "resolved",
                                 light.cluster);
 
                     // Authoring mirrors the map entity keys the game honours: `light` (which becomes
@@ -6982,7 +6867,7 @@ void EditorApp::DrawPanel(float deltaSeconds)
 
                             // A light that fell outside every leaf still belongs to what was
                             // picked: the surface's own cluster is where its list has to be.
-                            if (light.cluster == QR_CLUSTER_LIGHT_NO_CLUSTER)
+                            if (light.cluster == QR_CLUSTER_NONE)
                             {
                                 light.cluster = m_pickCluster;
                             }
@@ -6994,7 +6879,6 @@ void EditorApp::DrawPanel(float deltaSeconds)
                                           std::to_string(light.cluster))
                                              .c_str(),
                                          this);
-                            LogLightCluster(light, selectionID, selectionLabel.c_str());
                         }
                     }
 
@@ -7013,7 +6897,6 @@ void EditorApp::DrawPanel(float deltaSeconds)
                                       (light.spot ? "on" : "off"))
                                          .c_str(),
                                      this);
-                        LogLightCluster(light, selectionID, selectionLabel.c_str());
                     }
 
                     if (light.spot)

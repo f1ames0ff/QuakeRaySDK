@@ -555,7 +555,6 @@ void main()
         }
         else
         {
-            const bool isGradient = q2GetIsGradient( pix );
             const uint cluster    = hitSurf.cluster;
 
             float3 localDirectDiffuse = (float3)0.0;
@@ -569,32 +568,20 @@ void main()
                 uint       lightIndex = LIGHT_INDEX_NONE;
                 uint       lightSlot  = 0u;
                 float      lightPdf   = 0.0;
-                bool       sampledFromGrid = false;
-                bool       gridCellPopulated = false;
 
                 if ( gridCell >= 0 )
                 {
                     uint  tmpTailIdx = LIGHT_INDEX_NONE;
                     float tmpTailBeta = 0.0;
                     float tmpTailInvProb = 0.0;
-                    gridCellPopulated =
-                        ( q2GetLightGridCount( gridCell ) > 0u ) ||
-                        q2TryReadLightGridTail( uint( gridCell ), tmpTailIdx, tmpTailBeta, tmpTailInvProb );
-                    if ( gridCellPopulated )
+                    if ( ( q2GetLightGridCount( gridCell ) > 0u ) ||
+                         q2TryReadLightGridTail( uint( gridCell ), tmpTailIdx, tmpTailBeta, tmpTailInvProb ) )
                     {
                         float lightMass = 0.0;
                         q2SampleGridLights( gridCell, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
                                             1.0, 1.0, 0.0, rng,
                                             lightIndex, lightSlot, lightPdf, lightMass );
-                        sampledFromGrid = true;
                     }
-                }
-
-                if ( !gridCellPopulated )
-                {
-                    q2SampleClusterLights( cluster, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
-                                           1.0, 1.0, 0.0, isGradient, rng,
-                                           lightIndex, lightSlot, lightPdf );
                 }
 
                 if ( lightIndex != LIGHT_INDEX_NONE && lightPdf > 0.0 )
@@ -629,14 +616,6 @@ void main()
                         if ( lightTraced )
                         {
                             rayStatsAdd( RAY_STATS_CATEGORY_SHADOW_INDIRECT, 1 );
-                        }
-
-                        if ( !sampledFromGrid &&
-                             ( lightSources[ lightIndex ].lightType == LIGHT_TYPE_TRIANGLE ||
-                               lightSources[ lightIndex ].lightType == LIGHT_TYPE_TEXTURED_AREA ||
-                               lightSources[ lightIndex ].lightType == LIGHT_TYPE_DTAL_GROUP ) )
-                        {
-                            q2AccumulateLightStats( cluster, lightSlot, hitSurf.normal, getLuminance( vis ), 0u );
                         }
 
                         float3 d;

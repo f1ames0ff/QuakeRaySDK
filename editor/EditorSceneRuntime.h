@@ -59,12 +59,6 @@ struct EditorLevelApplyResult
     EditorLevelDocument::ReadResult read;
 };
 
-struct EditorClusterLightUploadExtras
-{
-    const std::vector<QrClusterLightSource> *extraQuakeUnitSources = nullptr;
-    const std::vector<EditorEmissiveLight> *extraDynamicEmissiveLights = nullptr;
-};
-
 struct EditorResolvedMediumVolume
 {
     std::string materialName;
@@ -120,7 +114,6 @@ public:
     uint32_t skyboxWidths[6] = {};
     uint32_t skyboxHeights[6] = {};
     bool hasSkybox = false;
-    uint32_t clusterGeneration = 0;
 
     bool LoadBspSceneMemory(const std::vector<uint8_t> &bytes, const std::string &sourceName,
                             const uint8_t *palette768, const EditorSceneLoadOptions &options,
@@ -190,9 +183,6 @@ public:
         QrInstance instance, float timeSeconds,
         const std::vector<EditorEmissiveLight> *extraDynamicLights = nullptr,
         const EditorRuntimeLogFn &log = {}) const;
-    QrResult UploadClusterLightSources(QrInstance instance,
-                                       const EditorClusterLightUploadExtras *extras = nullptr,
-                                       const EditorRuntimeLogFn &log = {}) const;
     QrResult UploadDistortions(QrInstance instance,
                                const std::vector<QrDistortionPrimitive> *extraPrimitives = nullptr) const;
 

@@ -94,13 +94,10 @@ class RhiRtDirectPass;
 //                                `blueNoiseTextures`), no sampler. The engine's BlueNoise asset is
 //                                128x128 RGBA8_UNORM with 128 array layers (BlueNoise.cpp:51-55,
 //                                66-74; ShaderCommonC.h:120-122) and rests read-only;
-//   set 6  light sources       - the 5 engine buffers at raw bindings 0 (lightSources,
-//                                StructuredBuffer<ShLightEncoded>, 160 B stride), 4
-//                                (q2LightListOffsets), 5 (q2LightListLights), 6 (q2LightStats, the
-//                                only UAV) and 8 (q2ClusterSkyVis) - exactly the direct pass's five
-//                                (a43_recon.md §1.1). This module binds the direct pass's own layout
-//                                handle and per-slot set: that pass already wraps the buffers and
-//                                records the four light copies, and the copies must have one consumer
+//   set 6  light sources       - the engine buffers bound by the direct pass (lightSources,
+//                                q2ClusterSkyVis, dtalMembers, light grid, etc.). This module binds the
+//                                direct pass's own layout handle and per-slot set: that pass already
+//                                wraps the buffers and records the light copies, and the copies must have one consumer
 //                                (a43_recon.md §6.2). If the direct pass did not render the slot this
 //                                frame there is no set and this pass skips;
 //   set 7  cubemaps            - the `globalCubemaps[]` bindless array and its sampler, raw bindings

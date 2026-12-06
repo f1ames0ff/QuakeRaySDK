@@ -42,8 +42,7 @@ public:
     static constexpr uint32_t LIGHT_ARRAY_ENTRY_COUNT = 4096;
     static constexpr uint32_t DTAL_MEMBER_CAPACITY = QR_DTAL_MAX_UPLOAD_MEMBERS;
 
-    static constexpr uint32_t LIGHT_STATS_CLUSTER_COUNT = 8192;
-    static constexpr uint32_t LIGHT_STATS_SLOT_COUNT = 3;
+    static constexpr uint32_t MAX_CLUSTERS = 8192;
     static constexpr uint32_t MAX_LIGHT_SHAFTS = 64;
     static constexpr uint32_t MAX_LIGHT_SHAFT_CANDIDATES = 512;
 
@@ -64,7 +63,7 @@ public:
     uint32_t CollectLightShafts(LightShaft *out, uint32_t max, const float cameraPos[3], float volumeFar);
     static constexpr float    kLightMinColorSum = 0.0001f;
 
-    static constexpr uint32_t CLUSTER_SKY_VIS_WORD_COUNT = LIGHT_STATS_CLUSTER_COUNT / 32;
+    static constexpr uint32_t CLUSTER_SKY_VIS_WORD_COUNT = MAX_CLUSTERS / 32;
 
     LightManager(VkDevice device, std::shared_ptr<MemoryAllocator> &allocator, VkBuffer talCdfBuffer);
     ~LightManager();
@@ -96,26 +95,6 @@ public:
     void FlushDeferredUploads();
     bool AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUploadBatch &batch, const uint32_t *pTextureIndices);
 
-    struct ClusterLightTailRange
-    {
-        const uint32_t *pOffsets = nullptr;
-        const uint64_t *pUniqueIds = nullptr;
-        const float    *pProb = nullptr;
-        const float    *pMarginal = nullptr;
-        const uint32_t *pAlias = nullptr;
-        const float    *pBeta = nullptr;
-        uint32_t        tailCount = 0;
-    };
-
-    bool PrepareClusterListPublication(uint32_t frameIndex, uint32_t numClusters,
-                                       const uint32_t *pOffsets, const uint64_t *pLightUniqueIds,
-                                       uint32_t totalLightCount, uint64_t listGeneration,
-                                       const ClusterLightTailRange &tails,
-                                       const uint32_t *pStatsSlotResets, uint32_t statsSlotResetCount,
-                                       bool clearStatsHistory);
-    void RunClusterListPublishSlice(uint32_t slice, uint32_t sliceCount);
-    void CommitClusterListPublication();
-
     struct DirtyLightAabb
     {
         float min[4];
@@ -134,35 +113,16 @@ public:
     void GetLightGridTail(uint32_t cell, QrLightGridTailEntry *pEntries, float *pBeta,
                           uint32_t maxCount, uint32_t *pCount) const;
 
-    uint32_t GetLastPublicationMask() const { return publicationMask; }
-
     void SetClusterSkyVisibility(const uint8_t *pBits, uint32_t numClusters);
 
-    void ResetLightStats(VkCommandBuffer cmd, uint32_t frameIndex, uint32_t frameId);
-    void BarrierQ2ClusterLists(VkCommandBuffer cmd, uint32_t frameIndex);
-
-    uint32_t GetLightStatsClusterTarget() const;
-    VkDeviceSize GetLightStatsClusterSize() const;
-    void EnsureLightStatsAllocated(bool needed);
-    VkDeviceSize GetLightStatsByteSize() const;
-    bool HasPublishedClusterLists(uint32_t frameIndex) const;
-    VkDeviceSize GetClusterListDeviceBytes() const;
-    VkDeviceSize GetClusterListStagingBytes() const;
     VkDeviceSize GetLightGridIdsDeviceBytes() const;
-
-    const uint32_t *GetClusterStatsResets(uint32_t frameIndex, uint32_t &count, bool &clearHistory) const;
 
     struct Buffers
     {
         VkBuffer lights;
         VkBuffer prevToCur;
-        VkBuffer listOffsets;
-        VkBuffer listLights;
-        VkBuffer lightStats;
         VkBuffer clusterSkyVis;
         VkBuffer dtalMembers;
-        VkBuffer tailOffsets;
-        VkBuffer tailEntries;
         VkBuffer gridOffsets;
         VkBuffer gridIds;
         VkBuffer gridHeader;
@@ -170,10 +130,6 @@ public:
         VkBuffer gridObbs;
         VkBuffer gridCounts;
         VkBuffer gridTail;
-        // Byte sizes of the two lazily grown cluster-list buffers (their capacity follows the
-        // published demand, see EnsureClusterListCapacity); every other buffer keeps its fixed size.
-        VkDeviceSize listLightsBytes;
-        VkDeviceSize tailEntriesBytes;
         // The grid ids carry the per-cell fast lists plus the tail pool (Q2_LIGHT_GRID_TAIL_POOL_*).
         VkDeviceSize gridIdsBytes;
     };
@@ -182,7 +138,7 @@ public:
     {
         VkBuffer staging;
         VkDeviceSize size;
-        // Capacity of 'staging' when it is not the fixed binding size (lazily grown lists), else 0.
+        // Capacity of 'staging' when it is not the fixed binding size, else 0.
         VkDeviceSize bufferSize = 0;
     };
 
@@ -190,12 +146,8 @@ public:
     {
         Copy lights;
         Copy prevToCur;
-        Copy listOffsets;
-        Copy listLights;
         Copy clusterSkyVis;
         Copy dtalMembers;
-        Copy tailOffsets;
-        Copy tailEntries;
         Copy gridHeader;
         Copy gridSources;
         Copy gridObbs;
@@ -238,22 +190,6 @@ private:
 
     void FillMatchPrev(uint32_t curFrameIndex, LightArrayIndex lightIndexInCurFrame, UniqueLightID uniqueID, uint32_t ordinal);
 
-    bool DeviceHoldsPublishedList(uint32_t frameIndex) const;
-    void RecordDeviceListPublication(uint32_t frameIndex);
-
-    // Cluster lists are only consumed when a host publishes them (qrUploadClusterLightSources);
-    // the light-grid path never does. Both big list buffers therefore start as 256 B stubs and
-    // grow (power of two, monotonic) to the published demand; replaced buffers are retired and
-    // destroyed only after every frame in flight that could still reference them has finished.
-    static constexpr uint32_t kStubClusterListWords = 64;
-    static constexpr uint32_t kStubClusterTailEntries = 16;
-    static constexpr uint32_t kMinClusterListWords = 1024;
-    static constexpr uint32_t kMinClusterTailEntries = 256;
-    void EnsureClusterListCapacity(uint32_t listWords, uint32_t tailEntries);
-    void ReleaseRetiredListBuffers();
-    std::shared_ptr<AutoBuffer> CreateClusterListBuffer(VkDeviceSize byteSize, const char *debugName,
-                                                        AutoBuffer *pPrevious);
-
 private:
     VkDevice device;
     VkBuffer talCdf;
@@ -262,21 +198,6 @@ private:
 
     std::shared_ptr<AutoBuffer> lightsBuffer;
     Buffer lightsBuffer_Prev;
-
-    std::shared_ptr<AutoBuffer> lightListOffsets;
-    std::shared_ptr<AutoBuffer> lightListLights;
-    std::shared_ptr<AutoBuffer> lightListTailOffsets;
-    std::shared_ptr<AutoBuffer> lightListTailEntries;
-    std::shared_ptr<MemoryAllocator> listAllocator;
-    uint32_t listLightsCapacity = 0;
-    uint32_t tailEntriesCapacity = 0;
-    bool lightListZeroClearPending = false;
-    struct RetiredListBuffer
-    {
-        std::shared_ptr<AutoBuffer> buffer;
-        uint32_t                    framesLeft;
-    };
-    std::vector<RetiredListBuffer> retiredListBuffers;
 
     std::shared_ptr<AutoBuffer> clusterSkyVis;
     bool                        clusterSkyVisCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
@@ -343,27 +264,6 @@ private:
     mutable QrLightGridStats    lightGridStats{};
     mutable bool                lightGridOracleDirty = false;
 
-    bool     lightListCopyPending[MAX_FRAMES_IN_FLIGHT] = {};
-    bool     publishedListValid[MAX_FRAMES_IN_FLIGHT] = {};
-    uint64_t publishedListGeneration[MAX_FRAMES_IN_FLIGHT] = {};
-    uint32_t publishedListClusters[MAX_FRAMES_IN_FLIGHT] = {};
-    uint32_t publishedListWords[MAX_FRAMES_IN_FLIGHT] = {};
-    uint32_t publishedTailWords[MAX_FRAMES_IN_FLIGHT] = {};
-    uint32_t publishedTailClusters[MAX_FRAMES_IN_FLIGHT] = {};
-    std::vector<uint64_t> publishedLightOrder[MAX_FRAMES_IN_FLIGHT];
-    std::vector<uint32_t> publishedLightIndex[MAX_FRAMES_IN_FLIGHT];
-
-    bool     deviceListValid = false;
-    uint64_t deviceListGeneration = 0;
-    uint32_t deviceListClusters = 0;
-    uint32_t deviceListWords = 0;
-    uint32_t deviceTailWords = 0;
-    uint32_t deviceTailClusters = 0;
-    std::vector<uint64_t> deviceLightOrder;
-    std::vector<uint32_t> deviceLightIndex;
-
-    uint32_t publicationMask = 0;
-
     struct ResolveCacheEntry
     {
         uint64_t uid = 0;
@@ -372,24 +272,12 @@ private:
     };
 
     static constexpr uint32_t kResolveCacheSize = 2048;
-    static constexpr uint32_t kMaxSliceCaches = 32;
 
     uint32_t BeginResolveCache(std::vector<ResolveCacheEntry> &cache, uint32_t &generation);
     uint32_t ResolveLightUid(uint32_t frameIndex, uint64_t uid, ResolveCacheEntry *pCache, uint32_t generation);
 
     std::vector<ResolveCacheEntry> resolveCache;
     uint32_t resolveCacheGeneration = 0;
-    std::vector<ResolveCacheEntry> sliceResolveCaches[kMaxSliceCaches];
-    uint32_t sliceResolveGenerations[kMaxSliceCaches] = {};
-
-    bool            publishPending = false;
-    uint32_t        publishFrameIndex = 0;
-    uint32_t        publishNumClusters = 0;
-    uint32_t        publishWordCount = 0;
-    uint32_t        publishTailWordCount = 0;
-    uint64_t        publishGeneration = 0;
-    const uint64_t *publishLightUniqueIds = nullptr;
-    ClusterLightTailRange publishTails = {};
 
     static constexpr uint32_t kDeferredUploadSlots = 8;
     static constexpr uint32_t kDeferredUploadCapacity = 8192;
@@ -423,18 +311,6 @@ private:
 
     bool TryDeferUpload(uint32_t frameIndex, DeferredUploadKind kind, const void *pPayload, size_t payloadSize,
                         uint32_t textureIndex);
-
-    std::shared_ptr<MemoryAllocator> statsAllocator;
-    Buffer lightStatsStub;
-    Buffer lightStats;
-    bool lightStatsFullAllocated = false;
-
-    uint32_t statsClusterTarget = 0u;
-    uint32_t statsClusterCleared[LIGHT_STATS_SLOT_COUNT] = {};
-
-    std::vector<uint32_t> statsSlotResets[MAX_FRAMES_IN_FLIGHT];
-    bool                  statsHistoryCleared[MAX_FRAMES_IN_FLIGHT] = {};
-    bool                  warnedTailUnresolved = false;
 
     std::shared_ptr<AutoBuffer> prevToCurIndex;
 

@@ -51,53 +51,6 @@ inline void ResolveEffectiveRestirParams(bool idTech8Configured,
     outCandidates = std::clamp(requestedCandidates, 1u, 64u);
 }
 
-// The per-(cluster, slot, side) visibility counters (144 MiB, a 48 MiB clear per frame) are only
-// consumed on the legacy cluster-list fallback path:
-//   * Nothing reads or writes them when no cluster lists have been published.
-//   * RtRaygenDirect only calls q2AccumulateLightStats when !useRestir && !sampledFromGrid, and
-//     RtQ2Indirect only runs when Final Gather is off and !sampledFromGrid.
-//   * When the cascaded light grid is active (covering 4096 m around the camera) or both ReSTIR
-//     and Final Gather are active, skipping stats allocation and per-frame fills saves 144 MiB
-//     VRAM + 48 MiB/frame transfer traffic while keeping the non-grid cluster fallback intact.
-inline uint32_t ResolveEffectiveLightStatsMode(uint32_t requestedMode,
-                                               bool restirActive,
-                                               bool lightGridActive,
-                                               bool finalGatherActive,
-                                               bool hasClusterLists)
-{
-    if (requestedMode == 0u || !hasClusterLists)
-    {
-        return 0u;
-    }
-
-    if (lightGridActive || (restirActive && finalGatherActive))
-    {
-        return 0u;
-    }
-
-    return requestedMode;
-}
-
-// Capacity (in elements) of a lazily grown cluster-list buffer: monotonic power-of-two growth
-// starting from at least 'minCapacity' once demand exceeds 'currentCapacity', capped at
-// 'maxCapacity'.
-inline uint32_t GrowClusterListCapacity(uint32_t currentCapacity, uint32_t demand,
-                                        uint32_t minCapacity, uint32_t maxCapacity)
-{
-    if (demand <= currentCapacity)
-    {
-        return currentCapacity;
-    }
-
-    uint64_t cap = minCapacity > 0u ? minCapacity : 1u;
-    while (cap < uint64_t(demand))
-    {
-        cap <<= 1u;
-    }
-
-    return cap > uint64_t(maxCapacity) ? maxCapacity : uint32_t(cap);
-}
-
 // IEEE-754 safe packing of (poolBase < 262144, 1 <= poolCount <= 3968) into ShLightGridTail::
 // tailInvProb (float): bit 30 is forced to 1 and bit 31 to 0, while the top 7 bits of
 // (poolCount - 1) <= 0xF7F land in exponent bits [29:23] <= 123, so the resulting exponent lies
@@ -160,10 +113,6 @@ inline uint32_t LightGridTailFrameHash(uint32_t cell, uint32_t frameId)
 // the public C ABI) so GPU smoke tests can directly verify lazy VRAM and dispatch counts.
 struct LightMemoryDiagnostics
 {
-    uint64_t lightStatsDeviceBytes = 0;
-    uint64_t lightStatsFillCount = 0;
-    uint64_t clusterListDeviceBytes = 0;
-    uint64_t clusterListStagingBytes = 0;
     uint64_t lightVolumeProbesDeviceBytes = 0;
     uint64_t lightGridIdsDeviceBytes = 0;
     uint64_t gridBuildDispatchCount = 0;

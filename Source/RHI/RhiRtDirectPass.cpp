@@ -192,19 +192,9 @@ constexpr uint32_t MAX_ATTRIBUTE_SIZE = 2 * sizeof(float);
 // The eight device-local engine buffers of set 6, in the order of `LightManager::Buffers` and of
 // the engine's own descriptor writes (LightManager::CreateDescriptors / UpdateDescriptors): the
 // light array, the list offsets, the list words, the light statistics, the cluster sky visibility,
-// the DTAL group members and the two overflow tail buffers. The raw bindings are the generated
-// BINDING_LIGHT_SOURCES* numbers (0, 4, 5, 6, 8, 9, 10, 11); the sizes are the engine's own
-// creation sizes (LightManager.cpp:71-96) and are what a native wrap has to carry, because
-// `LightManager::Buffers` hands out the VkBuffers without their sizes. The strides are the shader's
-// element strides: ShLightEncoded is 160 B, ShDtalMember is 144 B, ShQ2LightTail is 16 B and the
-// remaining buffers are uint arrays.
-//
-// The statistics buffer is the only UAV item (the raygen's `q2AccumulateLightStats` writes it) and
-// the only one the RHI never copies. While `globalUniform.q2LightStatsMode` is
-// Q2_LIGHT_STATS_DISABLED the shader neither reads nor writes it (Q2LightLists.hlsli:192-197,
-// 348) and the pass records no fill; any other mode makes `RecordLightStatsFill` zero the slots the
-// frame needs through a native ranged fill, on the range `LightManager::ResetLightStats` would
-// (a42_recon.md §1.5(b), §2.5).
+// Set 6's ten engine buffers: the light array, the cluster sky visibility, the DTAL group members,
+// the 6 light-grid buffers, and prev-to-cur light index map. The raw bindings are the generated
+// BINDING_LIGHT_SOURCES* numbers (0, 8, 9, 12..16, 23, 26).
 struct LightBufferBinding
 {
     uint32_t binding;
@@ -213,7 +203,7 @@ struct LightBufferBinding
     uint32_t structStride;
 };
 
-constexpr uint32_t LIGHT_BUFFER_COUNT = 15;
+constexpr uint32_t LIGHT_BUFFER_COUNT = 10;
 constexpr LightBufferBinding LIGHT_BUFFER_BINDINGS[LIGHT_BUFFER_COUNT] =
 {
     {
@@ -221,25 +211,6 @@ constexpr LightBufferBinding LIGHT_BUFFER_BINDINGS[LIGHT_BUFFER_COUNT] =
         false,
         uint64_t(LightManager::LIGHT_ARRAY_ENTRY_COUNT) * sizeof(ShLightEncoded),
         static_cast<uint32_t>(sizeof(ShLightEncoded)),
-    },
-    {
-        BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS,
-        false,
-        uint64_t(sizeof(uint32_t)) * (Q2_MAX_CLUSTERS + 1),
-        static_cast<uint32_t>(sizeof(uint32_t)),
-    },
-    {
-        BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS,
-        false,
-        uint64_t(sizeof(uint32_t)) * Q2_MAX_CLUSTERS * Q2_LIGHT_LIST_MAX_PER_CELL,
-        static_cast<uint32_t>(sizeof(uint32_t)),
-    },
-    {
-        BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS,
-        true,
-        uint64_t(sizeof(uint32_t)) * Q2_MAX_CLUSTERS * Q2_LIGHT_LIST_MAX_PER_CELL *
-            Q2_LIGHT_LIST_STATS_SIDES * 2 * Q2_LIGHT_LIST_STATS_BUFFERS,
-        static_cast<uint32_t>(sizeof(uint32_t)),
     },
     {
         BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS,
@@ -252,18 +223,6 @@ constexpr LightBufferBinding LIGHT_BUFFER_BINDINGS[LIGHT_BUFFER_COUNT] =
         false,
         uint64_t(sizeof(ShDtalMember)) * LightManager::DTAL_MEMBER_CAPACITY,
         static_cast<uint32_t>(sizeof(ShDtalMember)),
-    },
-    {
-        BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS,
-        false,
-        uint64_t(sizeof(uint32_t)) * (Q2_MAX_CLUSTERS + 1 + Q2_MAX_CLUSTERS),
-        static_cast<uint32_t>(sizeof(uint32_t)),
-    },
-    {
-        BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL,
-        false,
-        uint64_t(sizeof(ShQ2LightTail)) * Q2_LIGHT_LIST_TAIL_CAPACITY,
-        static_cast<uint32_t>(sizeof(ShQ2LightTail)),
     },
     {
         BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS,
@@ -309,6 +268,28 @@ constexpr LightBufferBinding LIGHT_BUFFER_BINDINGS[LIGHT_BUFFER_COUNT] =
     },
 };
 
+constexpr uint32_t LIGHT_BUF_LIGHTS = 0;
+constexpr uint32_t LIGHT_BUF_CLUSTER_SKY_VIS = 1;
+constexpr uint32_t LIGHT_BUF_DTAL_MEMBERS = 2;
+constexpr uint32_t LIGHT_BUF_GRID_OFFSETS = 3;
+constexpr uint32_t LIGHT_BUF_GRID_IDS = 4;
+constexpr uint32_t LIGHT_BUF_GRID_HEADER = 5;
+constexpr uint32_t LIGHT_BUF_GRID_SOURCES = 6;
+constexpr uint32_t LIGHT_BUF_GRID_COUNTS = 7;
+constexpr uint32_t LIGHT_BUF_GRID_TAIL = 8;
+constexpr uint32_t LIGHT_BUF_PREV_TO_CUR = 9;
+
+static_assert(LIGHT_BUFFER_BINDINGS[LIGHT_BUF_LIGHTS].binding == BINDING_LIGHT_SOURCES);
+static_assert(LIGHT_BUFFER_BINDINGS[LIGHT_BUF_CLUSTER_SKY_VIS].binding == BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS);
+static_assert(LIGHT_BUFFER_BINDINGS[LIGHT_BUF_DTAL_MEMBERS].binding == BINDING_LIGHT_SOURCES_DTAL_MEMBERS);
+static_assert(LIGHT_BUFFER_BINDINGS[LIGHT_BUF_GRID_OFFSETS].binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS);
+static_assert(LIGHT_BUFFER_BINDINGS[LIGHT_BUF_GRID_IDS].binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS);
+static_assert(LIGHT_BUFFER_BINDINGS[LIGHT_BUF_GRID_HEADER].binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_HEADER);
+static_assert(LIGHT_BUFFER_BINDINGS[LIGHT_BUF_GRID_SOURCES].binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_SOURCES);
+static_assert(LIGHT_BUFFER_BINDINGS[LIGHT_BUF_GRID_COUNTS].binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS);
+static_assert(LIGHT_BUFFER_BINDINGS[LIGHT_BUF_GRID_TAIL].binding == BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_TAIL);
+static_assert(LIGHT_BUFFER_BINDINGS[LIGHT_BUF_PREV_TO_CUR].binding == BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR);
+
 static_assert(sizeof(RestirReservoir) == 16,
               "the shader's ShRestirReservoir is four 4-byte fields (Shaders/Restir.hlsli)");
 
@@ -325,46 +306,27 @@ constexpr uint32_t WRC_MAX_ACTIVE_CELLS = 65536u;
 constexpr uint32_t OCTA_LOCAL_CHUNK = 16u;
 constexpr uint32_t DIRTY_AABB_FLOAT4_COUNT = 32u;
 
-// The statistics buffer of the table above: the only item the light-statistics fill touches, and
-// the only one whose automatic barrier state the pass drives by hand.
-constexpr uint32_t LIGHT_STATS_BUFFER_INDEX = 3;
-static_assert(LIGHT_BUFFER_BINDINGS[LIGHT_STATS_BUFFER_INDEX].binding ==
-                  BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS &&
-              LIGHT_BUFFER_BINDINGS[LIGHT_STATS_BUFFER_INDEX].isUAV,
-              "LIGHT_STATS_BUFFER_INDEX has to name the statistics buffer of the set-6 table");
-
 static_assert(sizeof(ShLightEncoded) == 160,
               "the shader's StructuredBuffer<ShLightEncoded> strides by 160 B (Generated/ShaderCommonC.h:389-401)");
 
-// The seven items `LightManager::GetFrameCopies` reports, mapped to the set-6 buffer each one
-// copies into: the light-array prefix (binding 0), the list offsets (4), the list words (5), the
-// sky visibility (8), the DTAL group members (9) and the two overflow tail buffers (10, 11). The
-// statistics buffer (6) has no copy. The order is `FrameCopies`'s.
-constexpr uint32_t LIGHT_COPY_COUNT = 10;
+// The six items `LightManager::GetFrameCopies` reports, mapped to the set-6 buffer each one copies
+// into. The order is `FrameCopies`'s.
+constexpr uint32_t LIGHT_COPY_COUNT = 6;
 constexpr uint32_t LIGHT_COPY_BUFFER_INDICES[LIGHT_COPY_COUNT] =
 {
-    0, // lights
-    1, // listOffsets
-    2, // listLights
-    4, // clusterSkyVis
-    5, // dtalMembers
-    6, // tailOffsets
-    7, // tailEntries
-    10, // gridHeader
-    11, // gridSources
-    14, // prevToCur
+    LIGHT_BUF_LIGHTS,          // lights
+    LIGHT_BUF_CLUSTER_SKY_VIS, // clusterSkyVis
+    LIGHT_BUF_DTAL_MEMBERS,    // dtalMembers
+    LIGHT_BUF_GRID_HEADER,     // gridHeader
+    LIGHT_BUF_GRID_SOURCES,    // gridSources
+    LIGHT_BUF_PREV_TO_CUR,     // prevToCur
 };
 
 const char *const LIGHT_BUFFER_DEBUG_NAMES[LIGHT_BUFFER_COUNT] =
 {
     "light sources",
-    "q2 light list offsets",
-    "q2 light list lights",
-    "q2 light stats",
     "q2 cluster sky visibility",
     "dtal group members",
-    "q2 light list tail offsets",
-    "q2 light list tail entries",
     "q2 light grid offsets",
     "q2 light grid ids",
     "q2 light grid header",
@@ -586,7 +548,6 @@ RhiRtDirectPass::~RhiRtDirectPass()
     gridBuildPipeline = nullptr;
     gridBuildLayout = nullptr;
     gridBuildDispatchCount = 0;
-    lightStatsFillCount = 0;
     shadowAnyHitShader = nullptr;
     anyHitShader = nullptr;
     closestHitShader = nullptr;
@@ -703,7 +664,6 @@ bool RhiRtDirectPass::Create(nvrhi::IDevice *pDevice,
 void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
                              uint32_t frameIndex,
                              uint32_t frameId,
-                             uint32_t lightStatsMode,
                              nvrhi::rt::IAccelStruct *pTopLevel,
                              nvrhi::IBuffer *pUniformBuffer,
                              const RhiRtPrimaryPass::VertexData &vertexData,
@@ -739,7 +699,7 @@ void RhiRtDirectPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    if (!EnsureLightSet(pCommandList, frameIndex, frameId, lightStatsMode, pUniformBuffer))
+    if (!EnsureLightSet(pCommandList, frameIndex, frameId, pUniformBuffer))
     {
         return;
     }
@@ -1248,8 +1208,7 @@ bool RhiRtDirectPass::PrepareVertexDataSet(Target &target, const RhiRtPrimaryPas
 }
 
 bool RhiRtDirectPass::PrepareLightBuffersForFrame(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
-                                                  uint32_t frameId, uint32_t lightStatsMode,
-                                                  nvrhi::IBuffer *pUniformBuffer)
+                                                  uint32_t frameId, nvrhi::IBuffer *pUniformBuffer)
 {
     if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
@@ -1268,7 +1227,7 @@ bool RhiRtDirectPass::PrepareLightBuffersForFrame(nvrhi::ICommandList *pCommandL
         return true;
     }
 
-    if (!PrepareLightSet(pCommandList, targets[frameIndex], frameIndex, frameId, lightStatsMode))
+    if (!PrepareLightSet(pCommandList, targets[frameIndex], frameIndex))
     {
         return false;
     }
@@ -1323,8 +1282,7 @@ void RhiRtDirectPass::DispatchLightGridIfDirty(nvrhi::ICommandList *pCommandList
 }
 
 bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
-                                     uint32_t frameId, uint32_t lightStatsMode,
-                                     nvrhi::IBuffer *pUniformBuffer)
+                                     uint32_t frameId, nvrhi::IBuffer *pUniformBuffer)
 {
     if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
@@ -1336,7 +1294,7 @@ bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t
         return true;
     }
 
-    if (!PrepareLightBuffersForFrame(pCommandList, frameIndex, frameId, lightStatsMode, pUniformBuffer))
+    if (!PrepareLightBuffersForFrame(pCommandList, frameIndex, frameId, pUniformBuffer))
     {
         return false;
     }
@@ -1346,21 +1304,14 @@ bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t
 }
 
 bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target &target,
-                                      uint32_t frameIndex, uint32_t frameId, uint32_t lightStatsMode)
+                                      uint32_t frameIndex)
 {
-    lightManager->EnsureLightStatsAllocated(lightStatsMode != 0 &&
-                                            lightManager->GetLightStatsClusterTarget() > 0u);
     const LightManager::Buffers buffers = lightManager->GetBuffers();
     const VkBuffer rawBuffers[LIGHT_BUFFER_COUNT] =
     {
         buffers.lights,
-        buffers.listOffsets,
-        buffers.listLights,
-        buffers.lightStats,
         buffers.clusterSkyVis,
         buffers.dtalMembers,
-        buffers.tailOffsets,
-        buffers.tailEntries,
         buffers.gridOffsets,
         buffers.gridIds,
         buffers.gridHeader,
@@ -1391,15 +1342,6 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
 
     if (buffersChanged)
     {
-        // A changed statistics buffer is a buffer whose counters this pass never zeroed, so the
-        // fill mirror starts over; the engine's own statsClusterCleared belongs to ResetLightStats
-        // and cannot be read here. A release that only dropped the wraps (a resize) re-wraps the
-        // same buffer, and the mirror stays valid.
-        if (target.lightHandles[LIGHT_STATS_BUFFER_INDEX] != rawBuffers[LIGHT_STATS_BUFFER_INDEX])
-        {
-            std::memset(statsClusterCleared, 0, sizeof(statsClusterCleared));
-        }
-
         // A light buffer handle changed (the engine re-created its buffers): the wraps, the set
         // over them and this slot's copy sources are retired and rebuilt from the new handles.
         ReleaseLightTarget(target);
@@ -1441,12 +1383,6 @@ bool RhiRtDirectPass::PrepareLightSet(nvrhi::ICommandList *pCommandList, Target 
             dirtyAabbsBuf, dirtyDynamicAabbs,
             size_t(dirtyDynamicAabbCount) * sizeof(rhi::RhiAccelStructs::DirtyDynamicAabb), 0u);
     }
-
-    // The statistics fill, on the same wrap the set binds and with the range the legacy
-    // ResetLightStats fills. It is the second thing this pass adds to the list before the
-    // dispatch that both reads the counters of slot frameId - 1 and accumulates into slot
-    // frameId; setRayTracingState is what commits the barriers that order it against them.
-    RecordLightStatsFill(pCommandList, target, buffers.lightStats, frameIndex, frameId, lightStatsMode);
 
     return true;
 }
@@ -1624,12 +1560,8 @@ bool RhiRtDirectPass::RecordFrameLightCopies(nvrhi::ICommandList *pCommandList, 
     const LightManager::Copy copyItems[LIGHT_COPY_COUNT] =
     {
         copies.lights,
-        copies.listOffsets,
-        copies.listLights,
         copies.clusterSkyVis,
         copies.dtalMembers,
-        copies.tailOffsets,
-        copies.tailEntries,
         copies.gridHeader,
         copies.gridSources,
         copies.prevToCur,
@@ -1828,12 +1760,12 @@ bool RhiRtDirectPass::PrepareGridBuildSet(Target &target)
     if (target.gridBuildSet == nullptr)
     {
         nvrhi::BindingSetDesc desc;
-        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, target.lightWraps[10]));
-        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, target.lightWraps[11]));
-        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, target.lightWraps[8]));
-        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, target.lightWraps[9]));
-        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(4, target.lightWraps[12]));
-        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, target.lightWraps[13]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, target.lightWraps[LIGHT_BUF_GRID_HEADER]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, target.lightWraps[LIGHT_BUF_GRID_SOURCES]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(2, target.lightWraps[LIGHT_BUF_GRID_OFFSETS]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(3, target.lightWraps[LIGHT_BUF_GRID_IDS]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(4, target.lightWraps[LIGHT_BUF_GRID_COUNTS]));
+        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(5, target.lightWraps[LIGHT_BUF_GRID_TAIL]));
         desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(6, target.gridObbWrap));
 
         target.gridBuildSet = device->createBindingSet(desc, gridBuildLayout);
@@ -1863,7 +1795,7 @@ void RhiRtDirectPass::BuildLightGrid(nvrhi::ICommandList *pCommandList, uint32_t
                       uint64_t(Q2_LIGHT_GRID_CELLS) * Q2_LIGHT_GRID_MAX_IDS_PER_CELL,
                   "the tail pool follows the per-cell fast lists in gridIds");
     const uint32_t poolCounterReset[4] = {};
-    pCommandList->writeBuffer(target.lightWraps[9], poolCounterReset, sizeof(poolCounterReset),
+    pCommandList->writeBuffer(target.lightWraps[LIGHT_BUF_GRID_IDS], poolCounterReset, sizeof(poolCounterReset),
                               uint64_t(Q2_LIGHT_GRID_TAIL_POOL_BASE) * sizeof(uint32_t));
 
     nvrhi::ComputeState state;
@@ -3197,177 +3129,6 @@ void RhiRtDirectPass::DispatchLightVolume(nvrhi::ICommandList *pCommandList,
         return;
     }
     DispatchLightVolumeShadeAndIntegrate(pCommandList, frameIndex, pTopLevel, pUniformBuffer, vertexData);
-}
-
-struct ClusterStatsResetLayout
-{
-    VkDeviceSize slotSize = 0;
-    VkDeviceSize clusterSize = 0;
-    uint32_t clusterTarget = 0;
-};
-
-static void RecordClusterStatsResets(VkCommandBuffer nativeCmdBuffer,
-                                     VkBuffer statsBuffer,
-                                     const ClusterStatsResetLayout &layout,
-                                     const uint32_t readSlots[2],
-                                     const uint32_t *pStatsResets,
-                                     uint32_t statsResetCount)
-{
-    std::vector<uint32_t> resets(pStatsResets, pStatsResets + statsResetCount);
-    std::sort(resets.begin(), resets.end());
-    resets.erase(std::unique(resets.begin(), resets.end()), resets.end());
-
-    const VkDeviceSize slotBytes = VkDeviceSize(sizeof(uint32_t) * 2 * Q2_LIGHT_LIST_STATS_SIDES);
-
-    size_t i = 0;
-    while (i < resets.size())
-    {
-        const uint32_t first = resets[i];
-        const uint32_t cluster = first / uint32_t(Q2_LIGHT_LIST_MAX_PER_CELL);
-        const uint32_t slotInCluster = first % uint32_t(Q2_LIGHT_LIST_MAX_PER_CELL);
-
-        size_t j = i + 1;
-        while (j < resets.size() && resets[j] == resets[j - 1] + 1 &&
-               resets[j] / uint32_t(Q2_LIGHT_LIST_MAX_PER_CELL) == cluster)
-        {
-            j++;
-        }
-
-        if (cluster < layout.clusterTarget)
-        {
-            const VkDeviceSize byteOffset = VkDeviceSize(cluster) * layout.clusterSize +
-                                            VkDeviceSize(slotInCluster) * slotBytes;
-            const VkDeviceSize byteSize = VkDeviceSize(j - i) * slotBytes;
-
-            for (uint32_t r = 0; r < 2; r++)
-            {
-                vkCmdFillBuffer(nativeCmdBuffer, statsBuffer, layout.slotSize * readSlots[r] + byteOffset, byteSize, 0);
-            }
-        }
-
-        i = j;
-    }
-}
-
-void RhiRtDirectPass::RecordLightStatsFill(nvrhi::ICommandList *pCommandList, const Target &target,
-                                           VkBuffer statsBuffer, uint32_t frameIndex, uint32_t frameId,
-                                           uint32_t lightStatsMode)
-{
-    // The constant of this header is the engine's slot count; the two have to spin together.
-    static_assert(LIGHT_STATS_SLOT_COUNT == LightManager::LIGHT_STATS_SLOT_COUNT,
-                  "the direct RT pass mirrors the engine's statistics slot rotation");
-
-    /* Q2_LIGHT_STATS_DISABLED: the raygen neither accumulates into nor reads the statistics
-       (Q2LightLists.hlsli:110, 192-197), so a fill would be dead transfer work and the A4.2a
-       no-fill behavior is exactly what a disabled mode has to keep. The host passes the mode of the
-       uniform the raygen reads, so the fill and the shader can never disagree. */
-    if (lightStatsMode == 0 || lightManager->GetLightStatsByteSize() <= 256u)
-    {
-        return;
-    }
-
-    /* The fill plan of LightManager::ResetLightStats, without the engine's own vkCmdFillBuffer: a
-       cluster's counter pair costs GetLightStatsClusterSize() bytes, and only the clusters the
-       lists the device holds can name have to be zero - at most LIGHT_STATS_CLUSTER_COUNT of them,
-       which is the whole 48 MiB slot. */
-    const uint32_t clusterTarget = lightManager->GetLightStatsClusterTarget();
-    const VkDeviceSize clusterSize = lightManager->GetLightStatsClusterSize();
-
-    if (clusterTarget == 0 || clusterSize == 0)
-    {
-        return;
-    }
-
-    const uint32_t slot = frameId % LIGHT_STATS_SLOT_COUNT;
-    const VkDeviceSize slotSize = clusterSize * LightManager::LIGHT_STATS_CLUSTER_COUNT;
-    const VkDeviceSize fillSize = clusterSize * clusterTarget;
-
-    /* The native command buffer of the very list NVRHI records to (getNativeObject returns the open
-       VkCommandBuffer, vulkan-commandlist.cpp:50-58): NVRHI has no ranged buffer fill, and
-       clearBufferUInt clears the whole 144 MiB buffer - it would destroy the counters of the two
-       other slots the same frame reads, at three times the legacy traffic (a42_recon.md §1.5(a)).
-       Offset and size are multiples of 4 (whole clusters of a whole slot), which vkCmdFillBuffer
-       requires, and the buffer carries TRANSFER_DST (LightManager.cpp:91-94). */
-    const VkCommandBuffer nativeCmdBuffer = static_cast<VkCommandBuffer>(
-        pCommandList->getNativeObject(nvrhi::ObjectTypes::VK_CommandBuffer).pointer);
-
-    bool anyFill = false;
-
-    for (uint32_t i = 0; i < LIGHT_STATS_SLOT_COUNT; i++)
-    {
-        /* The slot of this frame is filled at every rotation, because the raygen accumulates into
-           it; the others only while the lists have grown past what they were last filled up to -
-           exactly the legacy condition, which is what leaves the frame's read slot (frameId - 1)
-           accumulated by the frame before it instead of zeroing it underneath. */
-        if (i != slot && statsClusterCleared[i] >= clusterTarget)
-        {
-            continue;
-        }
-
-        if (!anyFill)
-        {
-            /* Into the fill's state and out of the UnorderedAccess claim the wrap starts every
-               list with, committed before the native fill: a pending barrier would otherwise be
-               flushed after it and the fill would run unordered against the previous frame's
-               raygen atomics it overwrites. The fill is recorded on this wrap - the one the
-               binding set binds - because NVRHI's barrier bookkeeping is per wrap object
-               (a42_recon.md §1.5(b), §2.2). */
-            pCommandList->setBufferState(target.lightWraps[LIGHT_STATS_BUFFER_INDEX],
-                                         nvrhi::ResourceStates::CopyDest);
-            pCommandList->commitBarriers();
-            anyFill = true;
-        }
-
-        vkCmdFillBuffer(nativeCmdBuffer, statsBuffer, slotSize * i, fillSize, 0);
-
-        // This slot is zero up to the target now, the pass's mirror of statsClusterCleared: the
-        // next frames skip it again until the lists grow.
-        statsClusterCleared[i] = clusterTarget;
-    }
-
-    uint32_t        statsResetCount = 0;
-    bool            clearStatsHistory = false;
-    const uint32_t *pStatsResets = lightManager->GetClusterStatsResets(frameIndex, statsResetCount, clearStatsHistory);
-
-    if (statsResetCount > 0 || clearStatsHistory)
-    {
-        if (!anyFill)
-        {
-            pCommandList->setBufferState(target.lightWraps[LIGHT_STATS_BUFFER_INDEX],
-                                         nvrhi::ResourceStates::CopyDest);
-            pCommandList->commitBarriers();
-            anyFill = true;
-        }
-
-        const uint32_t readSlots[2] = { (slot + 1u) % LIGHT_STATS_SLOT_COUNT, (slot + 2u) % LIGHT_STATS_SLOT_COUNT };
-
-        if (clearStatsHistory)
-        {
-            for (uint32_t r = 0; r < 2; r++)
-            {
-                vkCmdFillBuffer(nativeCmdBuffer, statsBuffer, slotSize * readSlots[r], slotSize, 0);
-                statsClusterCleared[readSlots[r]] = clusterTarget;
-            }
-        }
-
-        if (statsResetCount > 0 && pStatsResets != nullptr)
-        {
-            const ClusterStatsResetLayout resetLayout = { slotSize, clusterSize, clusterTarget };
-            RecordClusterStatsResets(
-                nativeCmdBuffer, statsBuffer, resetLayout, readSlots, pStatsResets, statsResetCount);
-        }
-    }
-
-    if (anyFill)
-    {
-        lightStatsFillCount++;
-        /* Back to the state the set-6 UAV binding requires. The pending CopyDest ->
-           UnorderedAccess barrier is committed by the setRayTracingState of this list, which also
-           emits the same-state UAV barrier that orders the previous submissions' atomics before
-           this frame's (a42_recon.md §2.2). */
-        pCommandList->setBufferState(target.lightWraps[LIGHT_STATS_BUFFER_INDEX],
-                                     nvrhi::ResourceStates::UnorderedAccess);
-    }
 }
 
 bool RhiRtDirectPass::LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result)

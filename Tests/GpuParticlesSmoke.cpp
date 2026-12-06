@@ -386,7 +386,6 @@ struct SmokeSceneResources
     nvrhi::BindingLayoutHandle lightLayout;
     nvrhi::BindingLayoutHandle rayStatsLayout;
     nvrhi::BufferHandle lightDummy;
-    nvrhi::BufferHandle lightStatsDummy;
     nvrhi::BufferHandle lightVolumeProbesDummy;
     nvrhi::BufferHandle transparencyFroxelsBuf;
     nvrhi::BufferHandle lightVolumeLocalDummy;
@@ -572,7 +571,6 @@ void ClearInitialSmokeTargets(nvrhi::IDevice *dev, const SmokeSceneResources &r,
     auto initCmd = dev->createCommandList();
     initCmd->open();
     initCmd->clearBufferUInt(r.lightDummy, 0u);
-    initCmd->clearBufferUInt(r.lightStatsDummy, 0u);
     initCmd->clearBufferUInt(r.lightVolumeProbesDummy, 0u);
     initCmd->clearBufferUInt(r.lightVolumeLocalDummy, 0u);
     initCmd->clearBufferUInt(r.rayStatsDummy, 0u);
@@ -593,13 +591,8 @@ void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
                     nvrhi::ShaderType::Pixel | nvrhi::ShaderType::Compute;
     ld.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0).setUnorderedAccessViewOffset(0));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS));
-    ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS));
     ld.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS));
@@ -618,8 +611,6 @@ void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
 
     r.lightDummy = MakeStructBuf(dev, sizeof(ShLightEncoded) * 4u, sizeof(ShLightEncoded),
                                  nvrhi::ResourceStates::ShaderResource, "smokeLightDummy");
-    r.lightStatsDummy = MakeStructBuf(dev, sizeof(float) * 12u * 16u, sizeof(uint32_t),
-                                      nvrhi::ResourceStates::UnorderedAccess, "smokeLightStats", true);
     r.lightVolumeProbesDummy = MakeStructBuf(dev, uint64_t(24576u) * 64u, 64u,
                                              nvrhi::ResourceStates::UnorderedAccess, "smokeLvProbes", true);
     r.transparencyFroxelsBuf = MakeStructBuf(dev, uint64_t(16u * 12u * 8u) * 48u, 48u,
@@ -645,13 +636,8 @@ void BuildSmokeTargetsAndBindings(nvrhi::IDevice *dev, SmokeSceneResources &r)
 
     nvrhi::BindingSetDesc lsd;
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES, r.lightDummy));
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS, r.lightDummy));
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS, r.lightDummy));
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS, r.lightStatsDummy));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS, r.lightDummy));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_DTAL_MEMBERS, r.lightDummy));
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS, r.lightDummy));
-    lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL, r.lightDummy));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS, r.lightDummy));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS, r.lightDummy));
     lsd.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_COUNTS, r.lightDummy));

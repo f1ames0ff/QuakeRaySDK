@@ -73,9 +73,9 @@ void accumulateDirectSample(inout DirectAccum acc, const int2 pix, const Surface
     acc.specHitLumSum += specLum;
 }
 
-// ReSTIR off: neeLightSamples grid/cluster samples, each with its own shadow ray.
+// ReSTIR off: neeLightSamples light-grid samples, each with its own shadow ray.
 void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, const Surface surf,
-                    const bool isGradient, const int gridCell, const Q2RestirShadeParams params,
+                    const int gridCell, const Q2RestirShadeParams params,
                     const float4 sssData)
 {
     const int numNeeSamples = clamp((int)globalUniform.neeLightSamples, 1, 2);
@@ -85,7 +85,6 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
         uint lightIndex = LIGHT_INDEX_NONE;
         uint lightSlot = 0u;
         float lightPdf = 0.0;
-        bool sampledFromGrid = false;
 
         const uint saltBase = (uint)Q2_RNG_CELL_SELECT + (uint)s * 4u;
         const float3 rng = float3(
@@ -93,21 +92,12 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
             rnd24(seed, saltBase + 1u),
             rnd24(seed, saltBase + 2u));
 
-        // Fall back to cluster lists ONLY when outside the grid or the cell is genuinely
-        // empty; never fall back when a populated grid cell's stratum yields zero mass.
         if (q2IsLightGridCellPopulated(gridCell))
         {
             float lightMass = 0.0;
             q2SampleGridLights(gridCell, surf.position, surf.normal, surf.toViewerDir,
                                params.phongExp, params.phongScale, params.phongWeight, rng,
                                lightIndex, lightSlot, lightPdf, lightMass);
-            sampledFromGrid = true;
-        }
-        else
-        {
-            q2SampleClusterLights(surf.cluster, surf.position, surf.normal, surf.toViewerDir,
-                                  params.phongExp, params.phongScale, params.phongWeight, isGradient, rng,
-                                  lightIndex, lightSlot, lightPdf);
         }
 
         if (lightIndex == LIGHT_INDEX_NONE || !(lightPdf > 0.0))
@@ -133,14 +123,6 @@ void shadeDirectNee(inout DirectAccum acc, const int2 pix, const uint seed, cons
         if (lightTraced)
         {
             rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
-        }
-
-        if (!sampledFromGrid &&
-            (lightSources[lightIndex].lightType == LIGHT_TYPE_TRIANGLE ||
-             lightSources[lightIndex].lightType == LIGHT_TYPE_TEXTURED_AREA ||
-             lightSources[lightIndex].lightType == LIGHT_TYPE_DTAL_GROUP))
-        {
-            q2AccumulateLightStats(surf.cluster, lightSlot, surf.normal, getLuminance(vis), (uint)s);
         }
 
         const float lightDist = length(light.position - surf.position);
@@ -342,7 +324,7 @@ void main()
     }
     else
     {
-        shadeDirectNee(acc, pix, seed, surf, isGradient, gridCell, params, sssData);
+        shadeDirectNee(acc, pix, seed, surf, gridCell, params, sssData);
     }
 
     const float3 safeDirectDiffuse = all(isfinite(acc.diffuse))

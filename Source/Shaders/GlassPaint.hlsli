@@ -129,30 +129,6 @@ float4 shadeGlassPaint(const ShHitInfo pane, const RayCone cone, const float3 ra
             }
         }
     }
-    else if (surf.cluster < Q2_MAX_CLUSTERS)
-    {
-        const uint count = min(q2GetClusterLightCount(surf.cluster), uint(SMOKE_CLUSTER_SCAN));
-        for (uint i = 0u; i < count; i++)
-        {
-            const uint index = q2GetClusterLight(surf.cluster, i);
-            if (index < LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET ||
-                index >= LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET + globalUniform.lightCount)
-            {
-                continue;
-            }
-            float memberPdf = 1.0;
-            const LightSample light = sampleLightNee(lightSources[index], surf.position,
-                                                float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
-            const float3 direction = safeNormalize(light.position - surf.position);
-            if (light.dw > 0.0 && dot(surf.normal, direction) > 0.0 &&
-                smokeVisible(surf.position, direction, length(light.position - surf.position)))
-            {
-                float3 diffuse;
-                shadeDiffuse(surf, light, 1.0 / max(memberPdf, 1e-9), diffuse);
-                direct += diffuse;
-            }
-        }
-    }
 
     const float3 ambient = (surf.cluster == 0u || q2ClusterSeesSky(surf.cluster))
         ? getSkyAmbientMultiplied(surf.normal, SKY_DIFFUSE_BOUNCE_LOD)

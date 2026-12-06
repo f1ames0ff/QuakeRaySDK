@@ -47,14 +47,8 @@ void EditorMetersTransmittance(QrFloat3D &color);
 // The vertices of an upload, retargeted at a converted copy the caller keeps alive for the call.
 void EditorMetersGeometry(QrGeometryUploadInfo &upload, std::vector<QrVertex> &scratch);
 
-// The cluster bounds of an upload. The editor passes no world light faces, so the face lane of the
-// block keeps whatever the caller left in it.
-void EditorMetersWorldLights(QrWorldLightsUploadInfo &upload, std::vector<QrFloat3D> &mins,
-                             std::vector<QrFloat3D> &maxs);
-
 void EditorMetersSphericalLight(QrSphericalLightUploadInfo &upload);
 void EditorMetersSpotLight(QrSpotLightUploadInfo &upload);
-void EditorMetersClusterLightSource(QrClusterLightSource &source);
 void EditorMetersAreaLight(QrTexturedAreaLightUploadInfo &upload);
 void EditorMetersParticleBurst(QrParticleBurstInfo &burst);
 void EditorMetersParticleEmitter(QrParticleEmitterInfo &emitter);

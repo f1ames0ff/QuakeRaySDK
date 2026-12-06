@@ -493,14 +493,11 @@ float3 shadeWaterSurfaceLighting(
 
     const int  gridCell = q2GetLightGridCell(surf.position);
     const uint gridCount = q2GetLightGridCount(gridCell);
-    const bool useGrid = gridCount > 0u;
-    const uint candidateCount = useGrid
-        ? min(gridCount, uint(SMOKE_CLUSTER_SCAN))
-        : (surf.cluster < Q2_MAX_CLUSTERS ? min(q2GetClusterLightCount(surf.cluster), uint(SMOKE_CLUSTER_SCAN)) : 0u);
+    const uint candidateCount = min(gridCount, uint(SMOKE_CLUSTER_SCAN));
 
     for (uint i = 0u; i < candidateCount; i++)
     {
-        const uint index = useGrid ? q2GetLightGridLight(gridCell, i) : q2GetClusterLight(surf.cluster, i);
+        const uint index = q2GetLightGridLight(gridCell, i);
         if (index == uint(LIGHT_INDEX_NONE) ||
             index < LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET ||
             index >= LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET + globalUniform.lightCount)

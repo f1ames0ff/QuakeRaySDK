@@ -111,9 +111,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // DESC_SET_LIGHT_SOURCES
     v += lightSources[0].color.x + lightSources_Prev[0].color.x;
     v += float(lightSources_Index_PrevToCur[0]) + float(lightSources_Index_CurToPrev[0]) +
-         float(q2LightListOffsets[0]) + float(q2LightListLights[0]) +
          float(talCdf[0]) + float(q2ClusterSkyVis[0]);
-    q2LightStats[0] = 1u;
 
     // DESC_SET_VOLUMETRIC
     g_volumetric[int3(0, 0, 0)] = float4(v, v, v, v);

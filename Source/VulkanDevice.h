@@ -55,8 +55,6 @@
 #include "LibraryConfig.h"
 #include "PortalList.h"
 #include "SpatialFrame.h"
-#include "WorldLights.h"
-#include "ClusterLightLists.h"
 #include "RayStats.h"
 #include "CpuFrameProfiler.h"
 #include "RHI/RhiGpuParticlePass.h"
@@ -143,26 +141,13 @@ public:
 
     void UploadDtalGroups(const QrDtalGroupUploadBatch *pUploadInfo);
 
-    void UploadClusterLightSources(const QrClusterLightSourcesUploadInfo *pInfo);
-    void BeginClusterLightSources(const QrClusterLightSourcesUploadInfo *pInfo, uint32_t sliceCount);
-    void RunClusterLightSourceSlice(uint32_t slice, uint32_t sliceCount);
-    void FinishClusterLightSources();
-    void RunClusterListPublishSlice(uint32_t slice, uint32_t sliceCount);
-    void CommitClusterListPublication();
-
-    void GetClusterLightStats(QrClusterLightStats *pStats);
-    void GetClusterLightGrants(uint32_t *pGranted, uint32_t *pDenied, uint32_t maxCount, uint32_t *pCount);
-    void GetClusterLightList(uint32_t cluster, uint64_t *pLightUniqueIds, uint32_t maxCount, uint32_t *pCount);
-    void GetClusterLightTail(uint32_t cluster, uint64_t *pLightUniqueIds, float *pProb, float *pMarginal,
-                             uint32_t *pAlias, float *pBeta, uint32_t maxCount, uint32_t *pCount);
-
     void GetLightGridStats(QrLightGridStats *pStats);
     void GetLightGridList(uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount, uint32_t *pCount);
     void GetLightGridTail(uint32_t cell, QrLightGridTailEntry *pEntries, float *pBeta,
                           uint32_t maxCount, uint32_t *pCount);
     void SetLightGridReachOverrides(const uint64_t *pLightUniqueIds, const float *pReaches, uint32_t count);
 
-    void UploadWorldLights(const QrWorldLightsUploadInfo *pInfo);
+    void UploadClusterSkyVisibility(const QrClusterSkyVisibilityUploadInfo *pInfo);
 
     void SetFogVolumes(uint32_t count, const QrFogVolume *pVolumes);
     void UploadDistortions(uint32_t count, const QrDistortionPrimitive *pPrimitives);
@@ -363,9 +348,6 @@ private:
     std::shared_ptr<rhi::RhiFrameContext>   rhiFrameContext;
 
     std::shared_ptr<rhi::RhiTextureTable>   rhiTextureTable;
-
-    std::shared_ptr<WorldLights>            worldLights;
-    std::shared_ptr<ClusterLightLists>      clusterLightLists;
 
     LibraryConfig::Config                   libconfig;
     VkDebugUtilsMessengerEXT                debugMessenger;

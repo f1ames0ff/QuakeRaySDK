@@ -36,14 +36,9 @@
 #define BINDING_LIGHT_SOURCES_PREV (1)
 #define BINDING_LIGHT_SOURCES_INDEX_PREV_TO_CUR (2)
 #define BINDING_LIGHT_SOURCES_INDEX_CUR_TO_PREV (3)
-#define BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_OFFSETS (4)
-#define BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_LIGHTS (5)
-#define BINDING_LIGHT_SOURCES_Q2_LIGHT_STATS (6)
 #define BINDING_LIGHT_SOURCES_TAL_CDF (7)
 #define BINDING_LIGHT_SOURCES_Q2_CLUSTER_SKY_VIS (8)
 #define BINDING_LIGHT_SOURCES_DTAL_MEMBERS (9)
-#define BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL_OFFSETS (10)
-#define BINDING_LIGHT_SOURCES_Q2_LIGHT_LIST_TAIL (11)
 #define BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_OFFSETS (12)
 #define BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_IDS (13)
 #define BINDING_LIGHT_SOURCES_Q2_LIGHT_GRID_HEADER (14)
@@ -197,14 +192,10 @@
 #define LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET (0)
 #define LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET (1)
 #define LIGHT_INDEX_NONE (32767)
-#define Q2_LIGHT_LIST_TAIL_CAPACITY (1048576)
 #define TAL_CDF_LUT_ENTRIES (256)
 #define TAL_CDF_EMPTY_ENTRY (0xFFFFFFFFu)
 #define TAL_CDF_GRID_MAX_SIZE (256)
 #define Q2_MAX_CLUSTERS (8192)
-#define Q2_LIGHT_LIST_MAX_PER_CELL (128)
-#define Q2_LIGHT_LIST_STATS_SIDES (6)
-#define Q2_LIGHT_LIST_STATS_BUFFERS (3)
 #define Q2_LIGHT_GRID_CASCADES (8)
 #define Q2_LIGHT_GRID_DIM (16)
 #define Q2_LIGHT_GRID_CELLS (32768)
@@ -217,7 +208,6 @@
 #define Q2_LIGHT_GRID_TAIL_POOL_BASE (4194304)
 #define Q2_LIGHT_GRID_TAIL_POOL_CAPACITY (262144)
 #define Q2_LIGHT_GRID_TAIL_POOL_SENTINEL (65534)
-#define COMPUTE_Q2_LIGHT_LIST_GROUP_SIZE_X (64)
 #define PORTAL_INDEX_NONE (63)
 #define PORTAL_MAX_COUNT (63)
 #define PORTAL_INDEX_MASK (0xFF)
@@ -347,7 +337,7 @@ struct ShGlobalUniform
     uint coreQ2RTX;
     uint q2DepthGradMode;
     float skyNee;
-    uint q2LightStatsMode;
+    uint __padLightStats;
     uint reflRefrEarlyOut;
     uint neeLightSamples;
     float turbWarpStrength;
@@ -493,14 +483,6 @@ struct ShDtalMember
     float2 uv[8];
     uint aliasIndex;
     uint reserved[3];
-};
-
-struct ShQ2LightTail
-{
-    uint lightIndex;
-    uint aliasIndex;
-    float prob;
-    float marginalProb;
 };
 
 struct ShLightGridSource

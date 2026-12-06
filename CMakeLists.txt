@@ -83,7 +83,6 @@ set(renderer_SOURCES
     Source/Framebuffers.cpp
     Source/BlueNoise.cpp
     Source/Tonemapping.cpp
-    Source/ClusterLightLists.cpp
     Source/LightManager.cpp
     Source/AutoBuffer.cpp
     Source/ASComponent.cpp
@@ -142,7 +141,6 @@ set(renderer_SOURCES
     Source/LightVolume.cpp
     Source/RadianceCache.cpp
     Source/TransparencyFroxelVolume.cpp
-    Source/WorldLights.cpp
 )
 
 set(renderer_KTX_FOLDER Source/KTX/lib)
@@ -346,14 +344,6 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_water_material_tests PRIVATE Include Source Source/Stb editor)
     add_test(NAME qray_water_material_tests COMMAND qray_water_material_tests)
     set_tests_properties(qray_water_material_tests PROPERTIES TIMEOUT 30)
-
-    add_executable(qray_worldlights_tests Tests/WorldLightsTests.cpp Source/WorldLights.cpp
-        Source/QrException.cpp Source/UserFunction.cpp)
-    target_compile_features(qray_worldlights_tests PRIVATE cxx_std_20)
-    target_compile_definitions(qray_worldlights_tests PRIVATE QR_STATIC)
-    target_include_directories(qray_worldlights_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
-    add_test(NAME qray_worldlights_tests COMMAND qray_worldlights_tests)
-    set_tests_properties(qray_worldlights_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_light_grid_tests Tests/LightGridTests.cpp Source/LightGrid.cpp)
     target_compile_features(qray_light_grid_tests PRIVATE cxx_std_20)

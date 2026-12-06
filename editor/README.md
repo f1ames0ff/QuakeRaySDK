@@ -13,10 +13,8 @@ through the SDK. The default asset is `assets/editor_scene.obj`.
 For a BSP29 map, the loader reads the world geometry, computes per-face UVs from
 the BSP texinfo data, decodes the miptex entries of the texture lump into RGBA
 materials and starts the camera at `info_player_start`. Every surface is
-uploaded with the world cluster its BSP leaf resolves to, and the map light
-entities are resolved to their clusters and pushed through
-`qrUploadClusterLightSources`, so the cluster light path the game uses is the
-path the editor previews.
+uploaded with the world cluster its BSP leaf resolves to, and the light
+entities are resolved and uploaded for the renderer's id Tech 8 light grid.
 
 Clicking in the viewport picks geometry or a light. A surface pick reports the
 selected triangle, its texture, its kind and its cluster; a light pick reports
@@ -66,10 +64,8 @@ global settings above) and `Materials`. The
 720p window once the panel is fixed at 660 px; the key hints stay pinned below
 the scroll area. The light fields log their screen rectangle to `editor.log`
 whenever the selection or the scroll offset changes, so a scripted session can
-find them without reading pixels. Selecting or re-aiming a light also logs the
-cluster list it landed in and the radiance the upload carries
-(`EditorApp::LogLightCluster`), which is what tells a dark viewport apart from a
-light that never reached a cluster. The gizmo logs its projected axes as
+find them without reading pixels. Selecting or re-aiming a light updates its position and radiance in the per-frame
+light upload. The gizmo logs its projected axes as
 `gizmo axes:` whenever the layout moves and neither drag is running, so a
 scripted drag can read the segment it has to grab from the log instead of
 guessing; a mouse-down that found no axis within reach logs `gizmo miss:` with

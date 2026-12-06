@@ -150,7 +150,8 @@ QrResult QRCONV qrSubmitStaticGeometries(QrInstance qrInstance)
     return QR_SUCCESS;
 }
 
-QrResult QRCONV qrUploadWorldLights(QrInstance qrInstance, const QrWorldLightsUploadInfo *pUploadInfo)
+QrResult QRCONV qrUploadClusterSkyVisibility(QrInstance qrInstance,
+                                             const QrClusterSkyVisibilityUploadInfo *pUploadInfo)
 {
     (void)qrInstance;
     (void)pUploadInfo;
@@ -174,14 +175,6 @@ QrResult QRCONV qrUploadSphericalLight(QrInstance qrInstance,
 }
 
 QrResult QRCONV qrUploadSpotLight(QrInstance qrInstance, const QrSpotLightUploadInfo *pUploadInfo)
-{
-    (void)qrInstance;
-    (void)pUploadInfo;
-    return QR_SUCCESS;
-}
-
-QrResult QRCONV qrUploadClusterLightSources(QrInstance qrInstance,
-                                            const QrClusterLightSourcesUploadInfo *pUploadInfo)
 {
     (void)qrInstance;
     (void)pUploadInfo;

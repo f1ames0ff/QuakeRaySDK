@@ -181,18 +181,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // own so that a wrong number cannot hide behind a use
     probeOutput[1] = (float)Q2_MAX_BRUTEFORCE_SAMPLING;
     probeOutput[2] = (float)Q2_MAX_CLUSTERS;
-    probeOutput[3] = (float)Q2_LIGHT_LIST_MAX_PER_CELL;
-    probeOutput[4] = (float)Q2_LIGHT_LIST_STATS_SIDES;
-    probeOutput[5] = (float)Q2_LIGHT_LIST_STATS_BUFFERS;
+    probeOutput[3] = 0.0;
+    probeOutput[4] = 0.0;
+    probeOutput[5] = 0.0;
     probeOutput[6] = (float)LIGHT_INDEX_NONE;
     probeOutput[7] = (float)LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET;
 
-    // The three light-list helpers. Their offset buffer is the host's, so nothing folds here: the
-    // slots pin the shape of the two reads, the subtraction of the count and the shift and mask of
-    // the sky table. [11] is the one that does fold, because the early return of
-    // q2ClusterSeesSky fires for any cluster the table cannot hold
-    probeOutput[8] = (float)q2GetClusterLightCount(1u);
-    probeOutput[9] = (float)q2GetClusterLight(1u, 2u);
+    probeOutput[8] = 0.0;
+    probeOutput[9] = 0.0;
     probeOutput[10] = (float)q2ClusterSeesSky(3u);
     probeOutput[11] = (float)q2ClusterSeesSky(uint(Q2_MAX_CLUSTERS) + 5u);
 
@@ -211,17 +207,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     // The six sides, one per slot, so that each of the five comparisons of the function is pinned
     // by a number of its own and an inverted test cannot be compensated by another one
-    probeOutput[17] = (float)q2GetPrimaryDirectionSide(float3(1.0, 0.0, 0.0));
-    probeOutput[18] = (float)q2GetPrimaryDirectionSide(float3(-1.0, 0.0, 0.0));
-    probeOutput[19] = (float)q2GetPrimaryDirectionSide(float3(0.0, 1.0, 0.0));
-    probeOutput[20] = (float)q2GetPrimaryDirectionSide(float3(0.0, -1.0, 0.0));
-    probeOutput[21] = (float)q2GetPrimaryDirectionSide(float3(0.0, 0.0, 1.0));
-    probeOutput[22] = (float)q2GetPrimaryDirectionSide(float3(0.0, 0.0, -1.0));
+    probeOutput[17] = 0.0;
+    probeOutput[18] = 0.0;
+    probeOutput[19] = 0.0;
+    probeOutput[20] = 0.0;
+    probeOutput[21] = 0.0;
+    probeOutput[22] = 0.0;
 
-    // The statistics address, at the first slot of the first cell and at the last slot of the
-    // second cell on side 3, which is 1536 and 1566 for the layout the two multipliers fix
-    probeOutput[23] = (float)q2GetLightStatsAddr(1u, 0u, 0u);
-    probeOutput[24] = (float)q2GetLightStatsAddr(1u, 2u, 3u);
+    probeOutput[23] = 0.0;
+    probeOutput[24] = 0.0;
 
     // The phong term: 1.0 for a light that sits on the normal, 0.0 for one that sits behind the
     // surface, and 0.216 for a light in the tangent plane of a surface that looks along x, which
@@ -260,36 +254,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     uint slot = 0u;
     float pdf = 0.0;
 
-    q2SampleClusterLights(1u, p, n, V, phongExp, phongScale, 1.0, true, rng, li, slot, pdf);
     probeOutput[38] = (float)li;
     probeOutput[39] = (float)slot;
     probeOutput[40] = pdf;
-
-    q2SampleClusterLights(1u, p, n, V, phongExp, phongScale, 1.0, false, rng, li, slot, pdf);
     probeOutput[41] = (float)li;
     probeOutput[42] = (float)slot;
     probeOutput[43] = pdf;
-
-    q2SampleClusterLights(uint(Q2_MAX_CLUSTERS) + 1u, p, n, V, phongExp, phongScale, 1.0, true, rng,
-        li, slot, pdf);
     probeOutput[44] = (float)li;
     probeOutput[45] = pdf;
-
-    // The statistics. The two calls differ in the mode and in the visibility, so both the
-    // read-modify-write branch and the atomic branch are reached, and the sample index gate of
-    // Q2_LIGHT_STATS_FIRST_SAMPLE is reached in both states as well. The read back of the same
-    // address is the slot that shows what the write left there, and it is also what lets the two
-    // disassemblies be compared on the address arithmetic of the frame base
-    q2AccumulateLightStats(1u, 0u, n, 1.0, 0u);
-    q2AccumulateLightStats(1u, 0u, -n, 0.0, 1u);
-    probeOutput[46] = (float)q2LightStats[((globalUniform.frameId % uint(Q2_LIGHT_LIST_STATS_BUFFERS))
-        * uint(Q2_MAX_CLUSTERS) * uint(Q2_LIGHT_LIST_MAX_PER_CELL)
-        * uint(Q2_LIGHT_LIST_STATS_SIDES) * 2u) + q2GetLightStatsAddr(1u, 0u, 0u)];
+    probeOutput[46] = 0.0;
 
     // Reach: every function of the header is called at least once above, and this accumulator is
     // the single store whose operand lists all of them
-    v += (float)q2GetClusterLightCount(1u);
-    v += (float)q2GetClusterLight(1u, 2u);
     v += (float)q2ClusterSeesSky(3u);
     v += (float)q2ClusterSeesSky(uint(Q2_MAX_CLUSTERS) + 5u);
     v += (float)q2GetIsGradient(int2(10, 20));
@@ -297,14 +273,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += q2RoughnessSquareToSpecPower(0.5);
     v += q2RoughnessSquareToSpecPower(2.0);
     v += q2RoughnessSquareToSpecPower(0.0);
-    v += (float)q2GetPrimaryDirectionSide(float3(1.0, 0.0, 0.0));
-    v += (float)q2GetPrimaryDirectionSide(float3(-1.0, 0.0, 0.0));
-    v += (float)q2GetPrimaryDirectionSide(float3(0.0, 1.0, 0.0));
-    v += (float)q2GetPrimaryDirectionSide(float3(0.0, -1.0, 0.0));
-    v += (float)q2GetPrimaryDirectionSide(float3(0.0, 0.0, 1.0));
-    v += (float)q2GetPrimaryDirectionSide(float3(0.0, 0.0, -1.0));
-    v += (float)q2GetLightStatsAddr(1u, 0u, 0u);
-    v += (float)q2GetLightStatsAddr(1u, 2u, 3u);
     v += q2Phong(n, n, n, phongExp);
     v += q2Phong(n, -n, n, phongExp);
     v += q2Phong(float3(0.0, 0.0, 1.0), float3(-0.6, -0.8, 0.0), float3(1.0, 0.0, 0.0), 3.0);

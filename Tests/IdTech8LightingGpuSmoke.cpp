@@ -618,7 +618,6 @@ struct SmokeHarness
         illum.indirectDiffuseSensitivityToChange = 0.5f;
         illum.specularSensitivityToChange = 0.5f;
         illum.q2DepthGradMode = 1u;
-        illum.q2LightStatsMode = 1u;
         illum.reflRefrEarlyOut = QR_TRUE;
         illum.restirCandidates = 8u;
         illum.radianceCacheCellSize = 0.25f;
@@ -4170,7 +4169,6 @@ bool CheckScenario17StaticLightGridNoRebuild(SmokeHarness &h, const float eye[3]
     QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 0u);
     illum.lightGridEnabled = 1u;
     illum.restirEnabled = QR_FALSE;
-    illum.q2LightStatsMode = 1u;
 
     auto uploadStatic = [&](uint32_t) -> bool { return UploadScenario17DenseLights(h.Instance(), 0.0f); };
     auto uploadMoved = [&](uint32_t) -> bool { return UploadScenario17DenseLights(h.Instance(), 1.0f); };
@@ -4216,134 +4214,18 @@ bool CheckScenario17StaticLightGridNoRebuild(SmokeHarness &h, const float eye[3]
     const RoiStats sGrey = AnalyzeRoi(imgStaticGrey, 120u, 180u, 520u, 320u);
     const RoiStats sMove = AnalyzeRoi(imgMoveGrey, 120u, 180u, 520u, 320u);
     std::printf("Scenario 17 (Static LightGrid): dispatches static=%llu->%llu moved=%llu "
-                "texLum=%.4f greyStatic=%.4f greyMove=%.4f statsBytes=%llu fills=%llu\n",
+                "texLum=%.4f greyStatic=%.4f greyMove=%.4f\n",
                 static_cast<unsigned long long>(dStart.gridBuildDispatchCount),
                 static_cast<unsigned long long>(dEnd.gridBuildDispatchCount),
                 static_cast<unsigned long long>(dMoved.gridBuildDispatchCount),
-                sTex.meanLum, sGrey.meanLum, sMove.meanLum,
-                static_cast<unsigned long long>(dEnd.lightStatsDeviceBytes),
-                static_cast<unsigned long long>(dEnd.lightStatsFillCount));
+                sTex.meanLum, sGrey.meanLum, sMove.meanLum);
 
     return Require(dEnd.gridBuildDispatchCount == dStart.gridBuildDispatchCount,
                    "Scenario 17 static light-grid frames execute zero additional CmBuildLightGrid dispatches") &&
            Require(dMoved.gridBuildDispatchCount > dEnd.gridBuildDispatchCount,
                    "Scenario 17 moving a light triggers a fresh CmBuildLightGrid dispatch") &&
-           Require(dEnd.lightStatsDeviceBytes == 256u && dEnd.lightStatsFillCount == 0u,
-                   "Scenario 17 active light grid keeps lightStats at 256B stub with zero fills") &&
            Require(sTex.meanLum > 0.05 && sGrey.meanLum > 0.05 && sMove.meanLum > 0.05,
                    "Scenario 17 dense tail-pool grid illuminates textured and grey-lighting static/motion views");
-}
-
-bool UploadScenario17ClusterFallbackLights(QrInstance instance)
-{
-    std::array<QrClusterLightSource, 140> sources = {};
-    for (uint32_t i = 0u; i < 140u; i++)
-    {
-        const uint32_t colIdx = i % 7u;
-        const uint32_t rowIdx = (i / 7u) % 5u;
-        const uint32_t layerIdx = i / 35u;
-        const float px = -2.0f + float(colIdx) * 0.65f;
-        const float py = 2.8f + float(rowIdx) * 0.65f;
-        const float pz = 0.8f + float(layerIdx) * 0.50f;
-        const float pos[3] = { px, py, pz };
-        const float col[3] = { 0.45f, 0.38f, 0.30f };
-        const uint64_t uid = 17000ull + i;
-        if (!UploadSpherical(instance, uid, pos, col, 0.15f))
-        {
-            return false;
-        }
-        sources[i].uniqueID = uid;
-        sources[i].origin = { { px, py, pz } };
-        sources[i].cluster = 1u;
-        sources[i].reach = 12.0f;
-        sources[i].radius = 0.15f;
-        sources[i].power = 1.2f;
-    }
-    QrClusterLightSourcesUploadInfo clInfo = {};
-    clInfo.numLights = uint32_t(sources.size());
-    clInfo.pLights = sources.data();
-    clInfo.topUpReach = 12.0f;
-    clInfo.allowIncremental = 1;
-    clInfo.allowOverflow = 1;
-    return CheckQr(qrUploadClusterLightSources(instance, &clInfo),
-                   "Scenario 17 upload cluster light sources");
-}
-
-bool CheckScenario17NonGridClusterFallback(SmokeHarness &h, const float eye[3],
-                                          const qray::LightMemoryDiagnostics &diagBefore)
-{
-    const QrFloat3D cMins[2] = { { { -4.0f, -2.0f, -1.0f } }, { { -4.0f, -2.0f, -1.0f } } };
-    const QrFloat3D cMaxs[2] = { { {  4.0f,  8.0f,  4.0f } }, { {  4.0f,  8.0f,  4.0f } } };
-    const uint8_t cFlags[2] = { 0u, 0u };
-    QrWorldLightsUploadInfo world = {};
-    world.numClusters = 2u;
-    world.pClusterMins = cMins;
-    world.pClusterMaxs = cMaxs;
-    world.pClusterFlags = cFlags;
-    world.clusterGeneration = 1u;
-    if (!CheckQr(qrUploadWorldLights(h.Instance(), &world), "Scenario 17 upload world lights"))
-    {
-        return false;
-    }
-
-    auto uploadClusterFallback = [&](uint32_t) -> bool {
-        return UploadScenario17ClusterFallbackLights(h.Instance());
-    };
-
-    QrDrawFrameIlluminationParams illumFallback = h.MakeBaseIllum();
-    illumFallback.lightGridEnabled = 0u;
-    illumFallback.restirEnabled = QR_FALSE;
-    illumFallback.finalGatherEnabled = 1u;
-    illumFallback.q2LightStatsMode = 1u;
-
-    QrDrawFrameIlluminationParams illumFallbackGrey = illumFallback;
-    illumFallbackGrey.fixedAlbedo = 0.5f;
-
-    Rgba16fImage imgFallbackTex, imgFallbackGrey, imgGridBack0, imgGridBack1;
-    qray::LightMemoryDiagnostics dFallback = {};
-    qray::LightMemoryDiagnostics dBack0 = {};
-    qray::LightMemoryDiagnostics dBack1 = {};
-    QrDrawFrameIlluminationParams illumGridBack = illumFallback;
-    illumGridBack.lightGridEnabled = 1u;
-    const bool ran =
-        h.RunFramesAndCapture(4u, eye, &illumFallback, kWidth, kHeight, false, uploadClusterFallback, imgFallbackTex) &&
-        h.RunFramesAndCapture(2u, eye, &illumFallbackGrey, kWidth, kHeight, false, uploadClusterFallback, imgFallbackGrey) &&
-        qray::GetLightMemoryDiagnostics(h.Instance(), dFallback) &&
-        h.RunFramesAndCapture(1u, eye, &illumGridBack, kWidth, kHeight, false, uploadClusterFallback, imgGridBack0) &&
-        qray::GetLightMemoryDiagnostics(h.Instance(), dBack0) &&
-        h.RunFramesAndCapture(2u, eye, &illumGridBack, kWidth, kHeight, false, uploadClusterFallback, imgGridBack1) &&
-        qray::GetLightMemoryDiagnostics(h.Instance(), dBack1);
-    if (!ran)
-    {
-        return false;
-    }
-
-    const RoiStats sTex = AnalyzeRoi(imgFallbackTex, 120u, 180u, 520u, 320u);
-    const RoiStats sGrey = AnalyzeRoi(imgFallbackGrey, 120u, 180u, 520u, 320u);
-    std::printf("Scenario 17 (Non-grid fallback): statsBytes=%.2f MiB fills=%llu (gridBack=%llu->%llu) "
-                "clusterDev=%.1f->%.1f KiB texLum=%.4f greyLum=%.4f\n",
-                double(dFallback.lightStatsDeviceBytes) / (1024.0 * 1024.0),
-                static_cast<unsigned long long>(dFallback.lightStatsFillCount),
-                static_cast<unsigned long long>(dBack0.lightStatsFillCount),
-                static_cast<unsigned long long>(dBack1.lightStatsFillCount),
-                double(diagBefore.clusterListDeviceBytes) / 1024.0,
-                double(dFallback.clusterListDeviceBytes) / 1024.0,
-                sTex.meanLum, sGrey.meanLum);
-
-    constexpr uint64_t kFullStatsBytes = 144ull * 1024ull * 1024ull;
-    const bool growthOk = dFallback.clusterListDeviceBytes > diagBefore.clusterListDeviceBytes &&
-                          dFallback.clusterListDeviceBytes < 1024ull * 1024ull;
-    const bool litOk = sTex.meanLum > 0.05 && sGrey.meanLum > 0.05;
-    return Require(dFallback.lightStatsDeviceBytes == kFullStatsBytes,
-                   "Scenario 17 non-grid fallback lazily allocates 144 MiB lightStats") &&
-           Require(dFallback.lightStatsFillCount > 0u,
-                   "Scenario 17 non-grid fallback fills active lightStats clusters") &&
-           Require(dBack1.lightStatsFillCount == dBack0.lightStatsFillCount,
-                   "Scenario 17 re-enabling light grid stops lightStats fills immediately") &&
-           Require(growthOk,
-                   "Scenario 17 cluster lists grow lazily to published demand without allocating 20 MiB") &&
-           Require(litOk,
-                   "Scenario 17 non-grid cluster fallback illuminates textured and grey-lighting views");
 }
 
 bool RunScenario17LightMemStaticGridAndFallback(SmokeHarness &h)
@@ -4358,27 +4240,16 @@ bool RunScenario17LightMemStaticGridAndFallback(SmokeHarness &h)
     }
 
     constexpr uint64_t kExpectedProbeBytes = 56576ull * 64ull;
-    std::printf("Scenario 17 (Lazy VRAM Audit): stats=%llu B (fills=%llu) clusterDev=%.1f KiB "
-                "clusterStg=%.1f KiB probes=%.2f MiB gridIds=%.2f MiB\n",
-                static_cast<unsigned long long>(diagBefore.lightStatsDeviceBytes),
-                static_cast<unsigned long long>(diagBefore.lightStatsFillCount),
-                double(diagBefore.clusterListDeviceBytes) / 1024.0,
-                double(diagBefore.clusterListStagingBytes) / 1024.0,
+    std::printf("Scenario 17 (VRAM Audit): probes=%.2f MiB gridIds=%.2f MiB\n",
                 double(diagBefore.lightVolumeProbesDeviceBytes) / (1024.0 * 1024.0),
                 double(diagBefore.lightGridIdsDeviceBytes) / (1024.0 * 1024.0));
 
     const bool vramOk =
-        Require(diagBefore.lightStatsDeviceBytes == 256u && diagBefore.lightStatsFillCount == 0u,
-                "Scenario 17 default/ReSTIR/LightGrid allocates 256B lightStats stub with 0 fills") &&
-        Require(diagBefore.clusterListDeviceBytes < 128ull * 1024ull &&
-                    diagBefore.clusterListStagingBytes < 256ull * 1024ull,
-                "Scenario 17 unused cluster lists stay under 128 KiB dev / 256 KiB staging") &&
         Require(diagBefore.lightVolumeProbesDeviceBytes == kExpectedProbeBytes,
                 "Scenario 17 lightVolumeProbes sized to 56,576 active probes (3.45 MiB)");
 
     return vramOk &&
            CheckScenario17StaticLightGridNoRebuild(h, eye) &&
-           CheckScenario17NonGridClusterFallback(h, eye, diagBefore) &&
            Require(h.ValidationErrors() == 0u, "Scenario 17 zero Vulkan/NVRHI validation errors");
 }
 

@@ -187,15 +187,6 @@ QrDtalMemberUpload SpatialDtalMember(const SpatialFrame &frame, const QrDtalMemb
     return result;
 }
 
-QrClusterLightSource SpatialClusterLightSource(const SpatialFrame &frame, const QrClusterLightSource &source)
-{
-    QrClusterLightSource result = source;
-    result.origin = SpatialPoint(frame, source.origin);
-    result.reach = frame.Length(source.reach);
-    result.radius = frame.Length(source.radius);
-    return result;
-}
-
 QrFogVolume SpatialFogVolume(const SpatialFrame &frame, const QrFogVolume &source)
 {
     QrFogVolume result = source;
@@ -1565,7 +1556,6 @@ static void FillUniformBaseIllumination(ShGlobalUniform *gu,
         gu->gradientMultIndirect       = std::clamp(pIllum->indirectDiffuseSensitivityToChange, 0.0f, 1.0f);
         gu->gradientMultSpecular       = std::clamp(pIllum->specularSensitivityToChange, 0.0f, 1.0f);
         gu->q2DepthGradMode            = pIllum->q2DepthGradMode;
-        gu->q2LightStatsMode           = pIllum->q2LightStatsMode;
         gu->reflRefrEarlyOut           = pIllum->reflRefrEarlyOut != 0;
         gu->neeLightSamples            = std::clamp(pIllum->neeLightSamples, 1u, 2u);
         ResolveEffectiveRestirParams(pIllum->idTech8Configured != QR_FALSE,
@@ -1589,7 +1579,6 @@ static void FillUniformBaseIllumination(ShGlobalUniform *gu,
     gu->gradientMultIndirect       = 0.2f;
     gu->gradientMultSpecular       = 0.5f;
     gu->q2DepthGradMode            = 1u;
-    gu->q2LightStatsMode           = 0u;
     gu->reflRefrEarlyOut           = 1u;
     gu->neeLightSamples            = 1u;
     gu->restirParams[0]            = 1u;
@@ -1599,27 +1588,6 @@ static void FillUniformBaseIllumination(ShGlobalUniform *gu,
     gu->fixedAlbedo[0]             = 0.0f;
     gu->sunBounce[0]               = 50.0f;
     gu->sunBounce[1]               = 1.0f;
-}
-
-static void UpdateEffectiveLightStatsMode(ShGlobalUniform *gu,
-                                          const QrDrawFrameIlluminationParams *pIllum,
-                                          const RhiIdTech8GiPass *giPass,
-                                          const std::shared_ptr<Scene> &scene,
-                                          uint32_t frameIndex)
-{
-    // The RHI allocates (144 MiB) and clears (48 MiB/frame) the light statistics from this very
-    // field, so it carries the mode that is actually consumed, not the one the host asked for.
-    const bool gridEnabled =
-        (pIllum == nullptr || pIllum->idTech8Configured == QR_FALSE)
-            ? true
-            : (pIllum->lightGridEnabled != 0);
-    const bool finalGatherActive = gu->finalGatherParams[0] != 0u && giPass != nullptr &&
-                                   giPass->IsCreated();
-    const bool hasClusterLists =
-        scene != nullptr && scene->GetLightManager() != nullptr &&
-        scene->GetLightManager()->HasPublishedClusterLists(frameIndex);
-    gu->q2LightStatsMode = ResolveEffectiveLightStatsMode(
-        gu->q2LightStatsMode, gu->restirParams[0] != 0u, gridEnabled, finalGatherActive, hasClusterLists);
 }
 
 void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const
@@ -1797,8 +1765,6 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
     FillUniformBaseIllumination(gu, drawInfo.pIlluminationParams, lightIndexIgnoreFpv, externalUpscaler);
 
     FillIdTech8Uniforms(gu, drawInfo.pIlluminationParams, rhiRtDirectPass.get());
-    UpdateEffectiveLightStatsMode(gu, drawInfo.pIlluminationParams, rhiIdTech8GiPass.get(), scene,
-                                  currentFrameState.GetFrameIndex());
 
     if( drawInfo.pBloomParams != nullptr )
     {
@@ -3879,100 +3845,6 @@ void VulkanDevice::UploadDtalGroups(const QrDtalGroupUploadBatch *pUploadInfo)
     }
 }
 
-void VulkanDevice::UploadClusterLightSources(const QrClusterLightSourcesUploadInfo *pInfo)
-{
-    BeginClusterLightSources(pInfo, 1);
-    RunClusterLightSourceSlice(0, 1);
-    FinishClusterLightSources();
-    RunClusterListPublishSlice(0, 1);
-    CommitClusterListPublication();
-}
-
-void VulkanDevice::BeginClusterLightSources(const QrClusterLightSourcesUploadInfo *pInfo, uint32_t sliceCount)
-{
-    statsApiCallsLights.fetch_add(1, std::memory_order_relaxed);
-
-    if (pInfo == nullptr)
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
-    }
-
-    LockSpatialFrame();
-
-    std::vector<QrClusterLightSource> convertedSources;
-    QrClusterLightSourcesUploadInfo converted = *pInfo;
-
-    if (!spatialFrame.IsIdentity())
-    {
-        converted.topUpReach = spatialFrame.Length(pInfo->topUpReach);
-        converted.viewOrigin = spatialFrame.Point(pInfo->viewOrigin);
-
-        if (pInfo->pLights != nullptr)
-        {
-            convertedSources.resize(pInfo->numLights);
-
-            for (uint32_t i = 0; i < pInfo->numLights; i++)
-            {
-                convertedSources[i] = SpatialClusterLightSource(spatialFrame, pInfo->pLights[i]);
-            }
-
-            converted.pLights = convertedSources.data();
-        }
-    }
-
-    clusterLightLists->BeginSources(*worldLights, converted, scene->GetLightManager().get(), userPrint.get(),
-                                    currentFrameState.GetFrameIndex(), sliceCount);
-}
-
-void VulkanDevice::RunClusterLightSourceSlice(uint32_t slice, uint32_t sliceCount)
-{
-    clusterLightLists->RunTopUpSlice(slice, sliceCount);
-}
-
-void VulkanDevice::FinishClusterLightSources()
-{
-    clusterLightLists->FinishSources();
-}
-
-void VulkanDevice::RunClusterListPublishSlice(uint32_t slice, uint32_t sliceCount)
-{
-    scene->GetLightManager()->RunClusterListPublishSlice(slice, sliceCount);
-}
-
-void VulkanDevice::CommitClusterListPublication()
-{
-    scene->GetLightManager()->CommitClusterListPublication();
-}
-
-void VulkanDevice::GetClusterLightStats(QrClusterLightStats *pStats)
-{
-    if (pStats == nullptr)
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
-    }
-
-    *pStats = clusterLightLists->GetStats();
-}
-
-void VulkanDevice::GetClusterLightGrants(uint32_t *pGranted, uint32_t *pDenied, uint32_t maxCount,
-                                         uint32_t *pCount)
-{
-    clusterLightLists->GetGrants(pGranted, pDenied, maxCount, pCount);
-}
-
-void VulkanDevice::GetClusterLightList(uint32_t cluster, uint64_t *pLightUniqueIds, uint32_t maxCount,
-                                       uint32_t *pCount)
-{
-    clusterLightLists->GetClusterList(cluster, pLightUniqueIds, maxCount, pCount);
-}
-
-void VulkanDevice::GetClusterLightTail(uint32_t cluster, uint64_t *pLightUniqueIds, float *pProb,
-                                       float *pMarginal, uint32_t *pAlias, float *pBeta, uint32_t maxCount,
-                                       uint32_t *pCount)
-{
-    clusterLightLists->GetClusterTail(cluster, pLightUniqueIds, pProb, pMarginal, pAlias, pBeta, maxCount, pCount);
-}
-
 void VulkanDevice::PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex)
 {
     if (scene == nullptr || scene->GetLightManager() == nullptr || uniform == nullptr)
@@ -4021,14 +3893,10 @@ void VulkanDevice::GetLightMemoryDiagnostics(LightMemoryDiagnostics &outDiagnost
     if (scene != nullptr && scene->GetLightManager() != nullptr)
     {
         const auto &lm = scene->GetLightManager();
-        outDiagnostics.lightStatsDeviceBytes = lm->GetLightStatsByteSize();
-        outDiagnostics.clusterListDeviceBytes = lm->GetClusterListDeviceBytes();
-        outDiagnostics.clusterListStagingBytes = lm->GetClusterListStagingBytes();
         outDiagnostics.lightGridIdsDeviceBytes = lm->GetLightGridIdsDeviceBytes();
     }
     if (rhiRtDirectPass != nullptr)
     {
-        outDiagnostics.lightStatsFillCount = rhiRtDirectPass->GetLightStatsFillCount();
         outDiagnostics.lightVolumeProbesDeviceBytes = rhiRtDirectPass->GetLightVolumeProbesByteSize();
         outDiagnostics.gridBuildDispatchCount = rhiRtDirectPass->GetGridBuildDispatchCount();
     }
@@ -4067,88 +3935,17 @@ void VulkanDevice::SetLightGridReachOverrides(const uint64_t *pLightUniqueIds, c
     scene->GetLightManager()->SetGridReachOverrides(pLightUniqueIds, scaledReaches.data(), clampedCount);
 }
 
-void VulkanDevice::UploadWorldLights(const QrWorldLightsUploadInfo *pInfo)
+void VulkanDevice::UploadClusterSkyVisibility(const QrClusterSkyVisibilityUploadInfo *pInfo)
 {
     if (pInfo == nullptr)
     {
         throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
     }
 
-    LockSpatialFrame();
-
-    std::vector<QrFloat3D> clusterMins;
-    std::vector<QrFloat3D> clusterMaxs;
-    std::vector<QrWorldLightFace> faceRecords;
-    std::vector<QrVertex> faceVertices;
-    QrWorldLightsUploadInfo converted = *pInfo;
-
-    if (!spatialFrame.IsIdentity())
+    if (scene != nullptr && scene->GetLightManager() != nullptr)
     {
-        if (pInfo->pClusterMins != nullptr && pInfo->pClusterMaxs != nullptr)
-        {
-            clusterMins.resize(pInfo->numClusters);
-            clusterMaxs.resize(pInfo->numClusters);
-
-            for (uint32_t i = 0; i < pInfo->numClusters; i++)
-            {
-                spatialFrame.Aabb(pInfo->pClusterMins[i], pInfo->pClusterMaxs[i],
-                                  clusterMins[i], clusterMaxs[i]);
-            }
-
-            converted.pClusterMins = clusterMins.data();
-            converted.pClusterMaxs = clusterMaxs.data();
-        }
-
-        if (pInfo->pFaceVertices != nullptr)
-        {
-            faceVertices.resize(pInfo->numFaceVertices);
-
-            for (uint32_t i = 0; i < pInfo->numFaceVertices; i++)
-            {
-                faceVertices[i] = pInfo->pFaceVertices[i];
-                const QrFloat3D position = SpatialPoint(spatialFrame, { {
-                    pInfo->pFaceVertices[i].position[0],
-                    pInfo->pFaceVertices[i].position[1],
-                    pInfo->pFaceVertices[i].position[2],
-                } });
-                const QrFloat3D normal = SpatialDirection(spatialFrame, { {
-                    pInfo->pFaceVertices[i].normal[0],
-                    pInfo->pFaceVertices[i].normal[1],
-                    pInfo->pFaceVertices[i].normal[2],
-                } });
-                faceVertices[i].position[0] = position.data[0];
-                faceVertices[i].position[1] = position.data[1];
-                faceVertices[i].position[2] = position.data[2];
-                faceVertices[i].normal[0] = normal.data[0];
-                faceVertices[i].normal[1] = normal.data[1];
-                faceVertices[i].normal[2] = normal.data[2];
-            }
-
-            converted.pFaceVertices = faceVertices.data();
-        }
+        scene->GetLightManager()->SetClusterSkyVisibility(pInfo->pClusterSkyVisibility, pInfo->numClusters);
     }
-
-    if (spatialFrame.IsMirrored() && pInfo->numFaces > 0)
-    {
-        if (pInfo->pFaces == nullptr || faceVertices.empty())
-        {
-            throw QrException(QR_WRONG_ARGUMENT, "Mirrored world-light faces require both face and vertex arrays");
-        }
-
-        faceRecords.assign(pInfo->pFaces, pInfo->pFaces + pInfo->numFaces);
-
-        if (!ReverseWorldLightFaceOrder(faceRecords, faceVertices))
-        {
-            throw QrException(QR_WRONG_ARGUMENT, "World-light face range is outside the vertex array");
-        }
-
-        converted.pFaces = faceRecords.data();
-    }
-
-    worldLights->Upload(converted, userPrint.get());
-
-    scene->GetLightManager()->SetClusterSkyVisibility(worldLights->GetClusterSkyVisibility(),
-                                                      worldLights->GetClusterCount());
 }
 
 void VulkanDevice::SetFogVolumes(uint32_t count, const QrFogVolume *pVolumes)
