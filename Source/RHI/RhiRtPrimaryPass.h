@@ -212,7 +212,13 @@ public:
     // The set-8 set over the pair is rebuilt on the next Render and the replaced set goes through
     // the frame context's retire queue; the real cube is not a framebuffer image, so it and the
     // set survive ReleaseTargets exactly like the placeholder's.
-    void SetRenderCubemap(nvrhi::ITexture *pCubemap, nvrhi::ISampler *pSampler);
+    void SetRenderCubemaps(nvrhi::ITexture *pCubemap,
+                           nvrhi::ITexture *pEnvCubemap,
+                           nvrhi::ISampler *pSampler);
+    void SetRenderCubemap(nvrhi::ITexture *pCubemap, nvrhi::ISampler *pSampler)
+    {
+        SetRenderCubemaps(pCubemap, pCubemap, pSampler);
+    }
 
     void SetSurfaceStains(nvrhi::IBuffer *pCounters,
                           nvrhi::IBuffer *pHashTable,
@@ -381,6 +387,8 @@ private:
     // pointer means the placeholder pair is the current set (what the module starts with).
     nvrhi::TextureHandle renderCubemapTexture;
     nvrhi::ITexture *renderCubemapSetTexture = nullptr;
+    nvrhi::TextureHandle renderEnvCubemapTexture;
+    nvrhi::ITexture *renderEnvCubemapSetTexture = nullptr;
     nvrhi::SamplerHandle renderCubemapSampler;
     nvrhi::ISampler *renderCubemapSetSampler = nullptr;
     nvrhi::BindingSetHandle renderCubemapSet;

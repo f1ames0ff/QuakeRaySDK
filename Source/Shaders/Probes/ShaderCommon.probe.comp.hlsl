@@ -99,7 +99,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          globalUniform.cloudShadowPlacement.x + globalUniform.cloudLayerMotion.x +
          float(globalUniform.glassBlur) + float(globalUniform.glassDenoise) +
          float(globalUniform.glassParticles) + globalUniform.sceneUnitsPerHostUnit +
-         float(globalUniform.__pad7) + float(globalUniform.__pad8) + float(globalUniform.__pad9);
+         float(globalUniform.__pad7) + float(globalUniform.__pad8) + float(globalUniform.__pad9) +
+         float(globalUniform.__pad10) + globalUniform.proceduralSkySunDirRadius.x +
+         globalUniform.proceduralSkySunColorMode.x + globalUniform.proceduralSkyMoonDirRadius.x +
+         globalUniform.proceduralSkyMoonColorPhase.x + globalUniform.proceduralSkyStarParams.x +
+         globalUniform.proceduralSkyAtmoExtinction.x + globalUniform.proceduralSkyCosmicMeta.x +
+         globalUniform.proceduralPlanetDirRadius[0].x + globalUniform.proceduralPlanetAlbedoSeed[0].x +
+         globalUniform.proceduralPlanetAtmo[0].x + globalUniform.proceduralPlanetRingNormalInner[0].x +
+         globalUniform.proceduralPlanetRingColorOuter[0].x + globalUniform.proceduralPlanetMeta[0].x;
 
     // ShVertPreprocessing
     v += float(pushConstant.push.tlasInstanceCount) + float(pushConstant.push.tlasInstanceIsDynamicBits[0]);

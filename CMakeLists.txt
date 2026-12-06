@@ -457,6 +457,8 @@ if(QR_BUILD_TESTS)
         Source/Shaders/CloudLayer.hlsli
         Source/Shaders/CloudShadowWorld.hlsli
         Source/Shaders/CloudShadowMap.hlsli
+        Source/Shaders/ProceduralCelestial.hlsli
+        Source/Shaders/CosmicSkyCommon.hlsli
         Source/Generated/ShaderCommonHLSL.hlsli)
     add_custom_command(OUTPUT "${QR_PROBE_DIR}/CloudsProbe.comp.spv" "${QR_PROBE_DIR}/CloudsPush.comp.spv"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${QR_PROBE_DIR}"
