@@ -1813,8 +1813,9 @@ typedef struct QrDrawFrameIlluminationParams
 
     // 1: the direct pass uses the temporal/spatial ReSTIR reservoir instead of
     // the per-frame grid/cluster selection (host cvar rt_restir; 0 keeps the
-    // grid/cluster path).
-    // Default: 0 for zero-initialized host structs (1 when pIlluminationParams is null)
+    // grid/cluster path when idTech8Configured == QR_TRUE).
+    // Default: 1 (also treated as 1 when pIlluminationParams is null or
+    // idTech8Configured == QR_FALSE)
     uint32_t    restirEnabled;
     // Initial candidates drawn per pixel for the ReSTIR reservoir (host cvar
     // rt_restir_candidates), clamped to 1..64. Temporal and spatial reuse add
@@ -1836,11 +1837,11 @@ typedef struct QrDrawFrameIlluminationParams
 
     // Set to QR_TRUE by hosts/editor code configuring the id Tech 8 lighting fields below.
     // When QR_FALSE (legacy zero-initialized host structs), the SDK enables Wave 3
-    // id Tech 8 defaults (lightGridEnabled + 15-axis SAT OBB culling, lightVolumeEnabled +
-    // 32-slot active streaming, radianceCacheEnabled + same-frame warmup,
-    // radianceCacheSplitEnabled, merged Wronski transparencyFroxelEnabled,
-    // RGB 2-band SH finalGatherEnabled + standalone W3.2 Indirect Specular,
-    // Relief POM ssdoEnabled + contact shadows, multi-window asyncComputeEnabled;
+    // id Tech 8 defaults (restirEnabled = 1 with 8 candidates, lightGridEnabled +
+    // 15-axis SAT OBB culling, lightVolumeEnabled + 32-slot active streaming,
+    // radianceCacheEnabled + same-frame warmup, radianceCacheSplitEnabled, merged Wronski
+    // transparencyFroxelEnabled, RGB 2-band SH finalGatherEnabled + standalone W3.2 Indirect
+    // Specular, Relief POM ssdoEnabled + contact shadows, multi-window asyncComputeEnabled;
     // restirGiEnabled = 0) and metric defaults.
     QrBool32    idTech8Configured;
 

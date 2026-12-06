@@ -17,6 +17,7 @@
 #include "LightBudget.h"
 #include "LightGrid.h"
 #include "Generated/ShaderCommonC.h"
+#include "../editor/EditorSettings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -536,6 +537,36 @@ void TestObbOrientedSatCulling()
           "LightGrid::Build must cull off-axis cell via 15-axis SAT OBB");
 }
 
+void TestDefaultPolicyRules()
+{
+    uint32_t enabled = 0u;
+    uint32_t candidates = 0u;
+    qray::ResolveEffectiveRestirParams(false, 0u, 0u, enabled, candidates);
+    CHECK(enabled == 1u && candidates == 8u, "unconfigured host defaults to ReSTIR ON with 8 candidates");
+
+    qray::ResolveEffectiveRestirParams(false, 0u, 16u, enabled, candidates);
+    CHECK(enabled == 1u && candidates == 16u, "unconfigured host keeps explicit candidate count");
+
+    qray::ResolveEffectiveRestirParams(true, 0u, 8u, enabled, candidates);
+    CHECK(enabled == 0u && candidates == 8u, "configured host allows disabling ReSTIR");
+
+    qray::ResolveEffectiveRestirParams(true, 1u, 0u, enabled, candidates);
+    CHECK(enabled == 1u && candidates == 1u, "configured host clamps minimum candidate count to 1");
+
+    qray::ResolveEffectiveRestirParams(true, 1u, 99u, enabled, candidates);
+    CHECK(enabled == 1u && candidates == 64u, "configured host clamps maximum candidate count to 64");
+
+    const EditorRenderSettings defaults{};
+    CHECK(!defaults.emissiveNee, "editor default disables emissive NEE");
+    CHECK(defaults.q2LightStats == 0, "editor default disables legacy q2LightStats");
+    CHECK(defaults.restir == 1.0f, "editor default enables ReSTIR");
+    CHECK(defaults.lightGrid && defaults.lightVolume && defaults.radianceCache && defaults.radianceCacheSplit,
+          "editor default enables id Tech 8 grid, light volume, and radiance cache");
+    CHECK(defaults.finalGather && defaults.ssdo && defaults.asyncCompute && defaults.transparencyFroxel,
+          "editor default enables final gather, SSDO, async compute, and transparency froxels");
+    CHECK(!defaults.restirGi, "editor default keeps legacy ReSTIR GI fallback off");
+}
+
 } // namespace
 
 int main()
@@ -552,6 +583,7 @@ int main()
     TestTailPoolPackingAndPerFrameDecorrelation();
     TestLightBudgetRules();
     TestObbOrientedSatCulling();
+    TestDefaultPolicyRules();
 
     std::printf("%i checks, %i failures\n", g_checks, g_failures);
 

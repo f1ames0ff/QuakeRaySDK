@@ -344,9 +344,8 @@ void PopulateIlluminationParams(const EditorRenderSettings &settings, EditorFram
     out.illumination.specularSensitivityToChange = Clamp(settings.sensitivitySpecular, 0.0f, 1.0f);
     out.illumination.polygonalLightSpotlightFactor = 2.0f;
     out.illumination.q2DepthGradMode = settings.q2DepthGrad != 0 ? 1u : 0u;
-    out.illumination.q2LightStatsMode = settings.q2LightStats < 0 ? 1u
-                                        : (settings.q2LightStats > 4 ? 1u
-                                                                     : uint32_t(settings.q2LightStats));
+    out.illumination.q2LightStatsMode =
+        (settings.q2LightStats < 0 || settings.q2LightStats > 4) ? 0u : uint32_t(settings.q2LightStats);
     out.illumination.reflRefrEarlyOut = settings.reflRefrEarlyOut ? 1u : 0u;
     out.illumination.neeLightSamples = settings.neeSamples >= 1.5f ? 2u : 1u;
     out.illumination.restirEnabled = settings.restir > 0.0f ? 1u : 0u;

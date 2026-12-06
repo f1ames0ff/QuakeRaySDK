@@ -1306,8 +1306,11 @@ static void FillUniformBaseIllumination(ShGlobalUniform *gu,
         gu->q2LightStatsMode           = pIllum->q2LightStatsMode;
         gu->reflRefrEarlyOut           = pIllum->reflRefrEarlyOut != 0;
         gu->neeLightSamples            = std::clamp(pIllum->neeLightSamples, 1u, 2u);
-        gu->restirParams[0]            = pIllum->restirEnabled != 0 ? 1u : 0u;
-        gu->restirParams[1]            = std::clamp(pIllum->restirCandidates, 1u, 64u);
+        ResolveEffectiveRestirParams(pIllum->idTech8Configured != QR_FALSE,
+                                     pIllum->restirEnabled,
+                                     pIllum->restirCandidates,
+                                     gu->restirParams[0],
+                                     gu->restirParams[1]);
         gu->giBounceRays[0]            = std::clamp(pIllum->giBounceRays, 0.0f, 2.0f);
         gu->fltEnable[0]               = pIllum->denoiserEnabled != 0 ? 1.0f : 0.0f;
         gu->fixedAlbedo[0]             = std::max(pIllum->fixedAlbedo, 0.0f);
