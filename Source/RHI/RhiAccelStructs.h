@@ -27,6 +27,7 @@
 #include "../Common.h"
 #include "../Generated/ShaderCommonC.h"
 #include "../ParticleProxies.h"
+#include "../VolumetricSmoke.h"
 
 namespace qray
 {
@@ -256,6 +257,8 @@ public:
     // geometry range (it has no engine geometries) and its BLAS is rebuilt each frame from the
     // frame's records. An empty list, a list over MAX_PARTICLE_PROXY_COUNT or
     // 'disableRayTracedGeometry' records nothing and leaves the slot's previous TLAS in place.
+    void SetVolumetricSmokePuffs(const VolumetricSmokePuff *pPuffs, uint32_t count);
+
     void BuildTopLevel(nvrhi::ICommandList *pCommandList,
                        uint32_t frameIndex,
                        uint32_t rayCullMaskWorld,
@@ -541,6 +544,16 @@ private:
                               const ParticleProxy *pProxies,
                               uint32_t proxyCount);
 
+    bool BuildVolumetricSmokeProxies(nvrhi::ICommandList *pCommandList,
+                                    uint32_t frameIndex,
+                                    const VolumetricSmokePuff *pPuffs,
+                                    uint32_t puffCount);
+
+    void TryAppendVolumetricSmokeInstance(nvrhi::ICommandList *pCommandList,
+                                          uint32_t frameIndex,
+                                          bool disableRayTracedGeometry,
+                                          std::vector<nvrhi::rt::InstanceDesc> &instances);
+
     // Makes 'buffer' at least 'needed' bytes large: creates a new buffer sized to the doubled
     // capacity (capped at 'maxCapacity', the collector's staging size) and retires the replaced one.
     // The buffer carries 'structStride' and the build-input flag, so it serves the BLAS build and the
@@ -688,6 +701,9 @@ private:
     // Per-frame scratch vectors reused across AppendDynamicSlot / BuildParticleProxies.
     std::vector<uint32_t> sortedShapeScratch;
     std::vector<ParticleAabb> particleAabbScratch;
+    std::vector<ParticleAabb> smokeAabbScratch;
+    const VolumetricSmokePuff *pendingSmokePuffs = nullptr;
+    uint32_t pendingSmokePuffCount = 0;
 
     // The static structures, one per non-empty static component of the current generation.
     std::vector<StaticBlas> staticBlas;
@@ -730,6 +746,11 @@ private:
     // the proxy buffer describe this frame's sprites, which is what the caller's uniform gate and
     // the reflect/refract pass read.
     bool particleProxyActive[MAX_FRAMES_IN_FLIGHT] = {};
+
+    nvrhi::BufferHandle smokeAabbBuffer[MAX_FRAMES_IN_FLIGHT];
+    uint64_t smokeAabbCapacity[MAX_FRAMES_IN_FLIGHT] = {};
+    nvrhi::rt::AccelStructHandle smokeBlas[MAX_FRAMES_IN_FLIGHT];
+    bool smokeProxyActive[MAX_FRAMES_IN_FLIGHT] = {};
 
     // The one-time evidence line: printed after the static decision so that its figures are final,
     // with a grace period for a scene that never brings static geometry.

@@ -109,8 +109,8 @@ float3 liquidLavaScreenEmission(float heat)
     }
 
     const float gRatio = 0.004 + 0.095 * pow(h, 1.65);
-    const float bRatio = 0.0002 + 0.0072 * pow(h, 2.30);
-    const float intensity = 3.20 * pow(h, 2.95);
+    const float bRatio = 0.0002 + 0.0035 * pow(h, 2.30);
+    const float intensity = 0.145 * pow(h, 1.15);
     return float3(1.0, gRatio, bRatio) * intensity;
 }
 

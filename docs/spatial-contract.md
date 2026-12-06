@@ -160,8 +160,9 @@ rotated as directions. Particle point clusters are topology identifiers and
 are never changed.
 
 GPU physics particle bursts (`QrParticleBurstInfo`) and continuous emitters
-(`QrParticleEmitterInfo`) accept origins, jitter radii, speeds (`m/s`) and
-particle sizes in host-world meters, plus direction vectors rotated by the
+(`QrParticleEmitterInfo`) accept origins, jitter radii, `spawnBoxHalfExtents`
+(host world-axis box half-extents rotated by axis permutation), speeds (`m/s`)
+and particle sizes in host-world meters, plus direction vectors rotated by the
 active `QrSpatialConvention`. `velocityStretch`, `lifetimeMin/Max` (seconds),
 `gravityScale` (relative to `9.81 m/s^2` along `-worldUp`), `drag` (`1/s`),
 `restitution`, `friction` and cluster indices are axis-invariant. `QrParticleStainParams.radius`
@@ -179,6 +180,17 @@ host-world meters, `maxSpeed` in `m/s`, `curlScrollSpeed` in `m/s`,
 `curlFrequency` in inverse meters (`1/m`), `intensity` in `m/s^2` for procedural
 fields (dimensionless gain multiplier for `LUT_3D`), and local/world `axis`
 rotated by the spatial frame.
+
+Particle medium volumes (`QrMediumVolume`) use `worldFromLocal` mapping local
+`[-1, +1]^3` into host-world meters, `flowVelocity` in `m/s` rotated and scaled
+by the spatial frame, `turbulenceStrength` in `m/s^2`, and `turbulenceFrequency`
+in inverse meters (`1/m`). `density` (relative to water), `viscosity` (`1/s`),
+`gravityMultiplier`, `quenchStrength`, and `hazardStrength` are axis-invariant,
+with `0` selecting kind defaults and `< 0` forcing zero (for `gravityMultiplier`,
+`QR_MEDIUM_VOLUME_OVERRIDE_GRAVITY_BIT` allows explicit `0`). `QrParticleMediumResponse`
+coefficients on `QrParticleBurstInfo` (`buoyancy`, `dragScale`, `quenchRate`,
+`hazardDecayRate`, `entrySpeedRetention`, `turbulenceScale`) are dimensionless or
+inverse-second rates and are not scaled by `QrSpatialConvention`.
 
 Smoke raster batches additionally carry puff radii in meters in the vertex
 normal channel and spatial noise scales in `smokeNoise`. The renderer consumes

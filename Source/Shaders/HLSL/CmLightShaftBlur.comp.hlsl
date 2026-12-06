@@ -38,7 +38,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    if (lightShaftParams[0].lightShaftCount == 0u)
+    if (lightShaftParams[0].lightShaftCount == 0u && lightShaftParams[0].volumeActive == 0u)
     {
         lightShaftScatterOut[pixelPos] = float4(0.0, 0.0, 0.0, 1.0);
         return;
@@ -50,8 +50,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    const float froxelPxX = clamp(
+    float froxelPxX = clamp(
         (float)renderSize.x / max((float)lightShaftParams[0].accumVolumeSizeX, 1.0), 1.0, 12.0);
+    if (lightShaftParams[0].smokePuffCount > 0u)
+    {
+        const float centerT = saturate(lightShaftScatterIn.Load(int3(pixelPos, 0)).a);
+        froxelPxX *= lerp(1.0, 0.35, saturate((1.0 - centerT) * 2.5));
+    }
     lightShaftScatterOut[pixelPos] = filterLightShaft1D(
         lightShaftScatterIn, framebufQ2ViewDepth_Sampled, pixelPos, renderSize,
         int2(1, 0), froxelPxX);

@@ -1320,16 +1320,174 @@ std::vector<uint8_t> BuildEditorSssMask(const EditorMaterialParams &params,
     return BuildFactorMaskBytes(params.sssBlocks, inputs);
 }
 
+void ApplyEditorWater(const EditorMaterialParams &material, QrGeometryUploadInfo &upload)
+{
+    const bool isWater =
+        upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT ||
+        upload.passThroughType == QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_ONLY_REFLECT;
+    if (!isWater)
+    {
+        upload.flags &= ~QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT;
+        upload.waterParams = {};
+        return;
+    }
+
+    auto clampRange = [](float v, float lo, float hi, float fallback) {
+        return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
+    };
+
+    upload.flags |= QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT;
+    QrWaterMaterialParams &wp = upload.waterParams;
+    wp.mode = static_cast<QrWaterMode>(
+        std::clamp(int32_t(material.waterMode), 0, 2));
+    wp.useCustomColor = material.hasWaterColor ? QR_TRUE : QR_FALSE;
+    wp.color = { {
+        clampRange(material.waterColor[0], 0.0f, 1.0f, 0.0f),
+        clampRange(material.waterColor[1], 0.0f, 1.0f, 0.0f),
+        clampRange(material.waterColor[2], 0.0f, 1.0f, 0.0f),
+    } };
+    wp.transparency = clampRange(material.waterTransparency, 0.0f, 1.0f, 1.0f);
+    wp.ior = (std::isfinite(material.waterIor) && material.waterIor > 0.0f)
+                 ? std::clamp(material.waterIor, 1.0f, 2.5f)
+                 : 0.0f;
+    wp.thickness = clampRange(material.waterThickness, 0.0f, 4.0f, 0.15f);
+    wp.reflection = clampRange(material.waterReflection, 0.0f, 2.0f, 1.0f);
+    wp.waveSpeed = clampRange(material.waterWaveSpeed, 0.0f, 4.0f, 1.0f);
+    wp.waveStrength = clampRange(material.waterWaveStrength, 0.0f, 4.0f, 1.0f);
+    wp.waveScale = clampRange(material.waterWaveScale, 0.1f, 4.0f, 1.0f);
+    wp.flowStretch = clampRange(material.waterFlowStretch, 1.0f, 8.0f, 3.0f);
+    wp.textureBlend =
+        (std::isfinite(material.waterTextureBlend) && material.waterTextureBlend >= 0.0f)
+            ? std::clamp(material.waterTextureBlend, 0.0f, 1.0f)
+            : 0.0f;
+    wp.scrollU = clampRange(material.waterScrollU, -8.0f, 8.0f, 0.0f);
+    wp.scrollV = clampRange(material.waterScrollV, -8.0f, 8.0f, 0.0f);
+    wp.foamIntensity = clampRange(material.waterFoamIntensity, 0.0f, 2.0f, 0.0f);
+    wp.foamWidth = clampRange(material.waterFoamWidth, 0.05f, 2.0f, 0.45f);
+    wp.foamScale = clampRange(material.waterFoamScale, 0.25f, 4.0f, 1.0f);
+    wp.foamColor = { {
+        clampRange(material.waterFoamColor[0], 0.0f, 1.0f, 0.92f),
+        clampRange(material.waterFoamColor[1], 0.0f, 1.0f, 0.96f),
+        clampRange(material.waterFoamColor[2], 0.0f, 1.0f, 1.0f),
+    } };
+}
+
+void ResolveEditorWaterShaderScroll(const EditorTexture *texture, float &outScrollU,
+                                    float &outScrollV)
+{
+    outScrollU = 0.0f;
+    outScrollV = 0.0f;
+    if (texture == nullptr || texture->shaderStages.empty())
+    {
+        return;
+    }
+
+    size_t stageIdx = texture->baseStageIndex;
+    if (stageIdx >= texture->shaderStages.size())
+    {
+        stageIdx = 0u;
+        while (stageIdx < texture->shaderStages.size() &&
+               texture->shaderStages[stageIdx].isLightmap)
+        {
+            stageIdx++;
+        }
+    }
+    if (stageIdx >= texture->shaderStages.size())
+    {
+        return;
+    }
+
+    for (const EditorTcMod &mod : texture->shaderStages[stageIdx].tcMods)
+    {
+        if (mod.type == EditorTcModType::Scroll)
+        {
+            outScrollU += mod.params[0];
+            outScrollV += mod.params[1];
+        }
+    }
+}
+
+void ApplyEditorWaterTextureDefaults(const EditorMaterialParams &material,
+                                     const EditorTexture *texture, QrGeometryUploadInfo &upload)
+{
+    if ((upload.flags & QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT) == 0u || texture == nullptr)
+    {
+        return;
+    }
+
+    if (material.waterTextureBlend < 0.0f && texture->isNonTracedOverlay)
+    {
+        upload.waterParams.textureBlend = 0.55f;
+    }
+
+    if (!material.hasWaterScroll)
+    {
+        float scrollU = 0.0f;
+        float scrollV = 0.0f;
+        ResolveEditorWaterShaderScroll(texture, scrollU, scrollV);
+        upload.waterParams.scrollU = std::clamp(scrollU, -8.0f, 8.0f);
+        upload.waterParams.scrollV = std::clamp(scrollV, -8.0f, 8.0f);
+    }
+}
+
+float ComputeHdrEmissiveGain(const EditorMaterialParams &material)
+{
+    if (!material.enabled || !material.emissiveEnabled)
+    {
+        return 0.0f;
+    }
+
+    if (material.hasColorEmissive && !material.emissiveBlocks.empty() &&
+        material.emissiveTexture.empty())
+    {
+        float peakBlockFactor = 0.0f;
+        for (const EditorEmissiveBlock &block : material.emissiveBlocks)
+        {
+            if (std::isfinite(block.factor))
+            {
+                peakBlockFactor = std::max(peakBlockFactor, block.factor);
+            }
+        }
+        return peakBlockFactor > 0.0f ? std::max(peakBlockFactor, 1.0f) : 0.0f;
+    }
+
+    if (!std::isfinite(material.emissiveFactor) || !(material.emissiveFactor > 0.0f))
+    {
+        return 0.0f;
+    }
+    return std::max(material.emissiveFactor, 1.0f);
+}
+
+float ComputeEditorMaterialEmissionScale(const EditorMaterialParams &material)
+{
+    const float hdrEmissiveGain = ComputeHdrEmissiveGain(material);
+    if (!(hdrEmissiveGain > 0.0f))
+    {
+        return 0.0f;
+    }
+
+    if (material.luma)
+    {
+        constexpr float kLightBrightnessScreenEmissionScale = 0.35f;
+        const float safeBrightness =
+            std::isfinite(material.lightBrightness) ? std::max(material.lightBrightness, 0.0f)
+                                                    : 0.0f;
+        const float scale = safeBrightness * kLightBrightnessScreenEmissionScale * hdrEmissiveGain;
+        return std::clamp(scale > 0.0f ? scale : 1e-6f, 1e-6f, 1000.0f);
+    }
+
+    return hdrEmissiveGain > 1.0f ? std::clamp(hdrEmissiveGain, 1.0f, 1000.0f) : 0.0f;
+}
+
 void ApplyEditorMaterial(const EditorMaterialParams &material,
                          QrGeometryPassThroughType derivedPassThrough,
                          QrGeometryUploadInfo &upload)
 {
     ApplyMaterialPassThroughAndRoughness(material, derivedPassThrough, upload);
 
-    // The game uploads no scalar emission for any geometry kind (r_world.c, r_alias.c and
-    // r_sprite.c all pass 0): a surface's glow is the emission channel of its packed set, so the
-    // scalar path is only the fallback for geometry that has no set at all.
-    upload.defaultEmission = 0.0f;
+    // Scale packed RME emission into HDR using light_brightness / emissive_factor when active,
+    // while keeping 0.0 for default <= 1.0 non-light materials so legacy RME materials behave 1:1.
+    upload.defaultEmission = ComputeEditorMaterialEmissionScale(material);
 
     const float base = material.baseFactor;
     upload.layerColors[0] = { base, base, base, 1.0f };
@@ -1340,7 +1498,7 @@ void ApplyEditorMaterial(const EditorMaterialParams &material,
                                   material.glassColor[2], 0.0f };
         upload.layerColors[2] = { material.glassIor, material.glassThickness, 0.0f, 0.0f };
     }
-    else if (derivedPassThrough != QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT &&
+    else if (!IsWaterFamilyPassThrough(upload.passThroughType) &&
              !HasEditorSubsurface(material) && !material.heightTexture.empty() &&
              material.parallaxScale > 0.0f)
     {
@@ -1363,6 +1521,7 @@ void ApplyEditorMaterial(const EditorMaterialParams &material,
     }
 
     ApplyEditorSubsurface(material, upload);
+    ApplyEditorWater(material, upload);
 }
 
 namespace

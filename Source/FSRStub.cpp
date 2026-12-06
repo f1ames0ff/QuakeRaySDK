@@ -33,6 +33,8 @@ FSR::FSR(VkDevice device, VkPhysicalDevice physDevice, UserPrint *pUserPrint)
     , m_displayWidth(0)
     , m_displayHeight(0)
     , m_hasSize(false)
+    , m_loggedFirstDispatch(false)
+    , m_hdrDisplayActive(false)
 {
 }
 
@@ -41,6 +43,11 @@ FSR::~FSR() = default;
 void FSR::SetUpscaleVersion(QrRenderUpscaleTechnique technique)
 {
     m_requestedTechnique = technique;
+}
+
+void FSR::SetHdrDisplayActive(bool active)
+{
+    m_hdrDisplayActive = active;
 }
 
 void FSR::OnFramebuffersSizeChange(const ResolutionState &resolutionState)

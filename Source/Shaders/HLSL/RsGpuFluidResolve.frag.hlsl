@@ -291,10 +291,19 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
         ? 0.0075
         : (liquidKind == LIQUID_KIND_ACID ? 0.0045 : 0.0025);
     const float2 refractDir = float2(dot(N, screenRight), dot(N, screenDown));
-    const int2 refractPix = clamp(
+    const int2 candidatePix = clamp(
         pix + int2(refractDir * refractScale * (0.35 + thickness) *
                    float2(globalUniform.renderWidth, globalUniform.renderHeight)),
         (int2)0, renderMax);
+    int2 refractPix = pix;
+    if (hasSceneBuffers)
+    {
+        const float candSceneDist = abs(depthWorldTex.Load(int3(getCheckerboardPix(candidatePix), 0)).r);
+        if (candSceneDist >= rayT - 0.05)
+        {
+            refractPix = candidatePix;
+        }
+    }
 
     const float3 bgColor = hasSceneBuffers
         ? max(preFinalTex.Load(int3(refractPix, 0)).rgb, (float3)0.0)
@@ -352,7 +361,20 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
             emissionGain * lerp(0.45, 1.06, coreProfile * lerp(0.62, 1.10, veinFactor)));
         const float emisScale = max(globalUniform.emissionMaxScreenColor, 0.0) *
                                 saturate(globalUniform.emissionBlendStrength);
-        lavaEmisRgb = liquidLavaScreenEmission(localTemp) * emisScale;
+        const float3 lavaLayer = liquidLavaScreenEmission(localTemp) * emisScale;
+        if (globalUniform.emissionBlendMode == 0u)
+        {
+            lavaEmisRgb = (float3)0.0;
+        }
+        else if (globalUniform.emissionBlendMode == 2u)
+        {
+            lavaEmisRgb = lavaLayer;
+        }
+        else
+        {
+            const float lavaCov = saturate(max(lavaLayer.r, max(lavaLayer.g, lavaLayer.b)));
+            lavaEmisRgb = min(lavaLayer, (float3)1.0) * lavaCov + max(lavaLayer - 1.0, 0.0);
+        }
     }
 
     const float3 finalRgb = bodyRgb * (1.0 - F) + reflRgb * F + specRgb + lavaEmisRgb;

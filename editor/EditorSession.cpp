@@ -461,6 +461,100 @@ std::string FormatColor(const float color[3])
     return buffer;
 }
 
+std::string FormatVector(const float value[3]);
+void ParseVector(std::string_view value, float out[3]);
+
+const char *ParticleMediumTypeName(EditorParticleMediumType type)
+{
+    switch (type)
+    {
+    case EditorParticleMediumType::Water:
+        return "water";
+    case EditorParticleMediumType::Slime:
+        return "slime";
+    case EditorParticleMediumType::Lava:
+        return "lava";
+    case EditorParticleMediumType::Custom:
+        return "custom";
+    case EditorParticleMediumType::None:
+    default:
+        return "";
+    }
+}
+
+EditorParticleMediumType ParseParticleMediumType(std::string_view value,
+                                                 EditorParticleMediumType fallback)
+{
+    const std::string lower = Lowercase(TextOf(value));
+    if (lower == "none" || lower == "off" || lower == "0" || lower.empty())
+    {
+        return EditorParticleMediumType::None;
+    }
+    if (lower == "water")
+    {
+        return EditorParticleMediumType::Water;
+    }
+    if (lower == "slime" || lower == "acid")
+    {
+        return EditorParticleMediumType::Slime;
+    }
+    if (lower == "lava")
+    {
+        return EditorParticleMediumType::Lava;
+    }
+    if (lower == "custom")
+    {
+        return EditorParticleMediumType::Custom;
+    }
+    return fallback;
+}
+
+void AppendOwnedParticleMediumTailValues(const EditorMaterialParams &params,
+                                         std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (params.particleMedium == EditorParticleMediumType::None)
+    {
+        return;
+    }
+    values.emplace_back("particle_medium", ParticleMediumTypeName(params.particleMedium));
+
+    struct FloatKey
+    {
+        const char *key;
+        float EditorMaterialParams::*member;
+    };
+    static constexpr FloatKey kFloatKeys[] = {
+        { "particle_medium_density", &EditorMaterialParams::particleMediumDensity },
+        { "particle_medium_viscosity", &EditorMaterialParams::particleMediumViscosity },
+        { "particle_medium_gravity_scale", &EditorMaterialParams::particleMediumGravityScale },
+        { "particle_medium_turbulence_strength",
+          &EditorMaterialParams::particleMediumTurbulenceStrength },
+        { "particle_medium_turbulence_frequency",
+          &EditorMaterialParams::particleMediumTurbulenceFrequency },
+        { "particle_medium_quench", &EditorMaterialParams::particleMediumQuench },
+        { "particle_medium_hazard", &EditorMaterialParams::particleMediumHazard },
+        { "particle_medium_depth", &EditorMaterialParams::particleMediumDepth },
+    };
+    for (const FloatKey &fk : kFloatKeys)
+    {
+        const float v = params.*(fk.member);
+        if (v != 0.0f)
+        {
+            values.emplace_back(fk.key, FormatFloat(v));
+        }
+    }
+    if (params.particleMediumFlow[0] != 0.0f || params.particleMediumFlow[1] != 0.0f ||
+        params.particleMediumFlow[2] != 0.0f)
+    {
+        values.emplace_back("particle_medium_flow", FormatVector(params.particleMediumFlow));
+    }
+    if (params.particleMediumPassThrough >= 0)
+    {
+        values.emplace_back("particle_medium_pass_through",
+                            params.particleMediumPassThrough != 0 ? "true" : "false");
+    }
+}
+
 void AppendSssOwnedValues(const EditorMaterialParams &params,
                           std::vector<std::pair<const char *, std::string>> &values)
 {
@@ -520,6 +614,100 @@ void AppendOwnedHeatHazeTailValues(const EditorMaterialParams &params,
     {
         values.emplace_back("heat_haze_height", FormatFloat(params.heatHazeHeight));
     }
+}
+
+void AppendWaterOpticsOwnedValues(const EditorMaterialParams &params,
+                                  std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (params.waterMode == EditorWaterMode::Volume)
+    {
+        values.emplace_back("water_mode", "volume");
+    }
+    else if (params.waterMode == EditorWaterMode::Waterfall)
+    {
+        values.emplace_back("water_mode", "waterfall");
+    }
+    if (params.hasWaterColor)
+    {
+        values.emplace_back("water_color", FormatColor(params.waterColor));
+    }
+    if (params.waterTransparency != 1.0f)
+    {
+        values.emplace_back("water_transparency", FormatFloat(params.waterTransparency));
+    }
+    if (params.waterIor > 0.0f)
+    {
+        values.emplace_back("water_ior", FormatFloat(params.waterIor));
+    }
+    if (params.waterThickness != 0.15f)
+    {
+        values.emplace_back("water_thickness", FormatFloat(params.waterThickness));
+    }
+    if (params.waterReflection != 1.0f)
+    {
+        values.emplace_back("water_reflection", FormatFloat(params.waterReflection));
+    }
+}
+
+void AppendWaterFlowAndFoamOwnedValues(
+    const EditorMaterialParams &params,
+    std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (params.waterWaveSpeed != 1.0f)
+    {
+        values.emplace_back("water_wave_speed", FormatFloat(params.waterWaveSpeed));
+    }
+    if (params.waterWaveStrength != 1.0f)
+    {
+        values.emplace_back("water_wave_strength", FormatFloat(params.waterWaveStrength));
+    }
+    if (params.waterWaveScale != 1.0f)
+    {
+        values.emplace_back("water_wave_scale", FormatFloat(params.waterWaveScale));
+    }
+    if (params.waterFlowStretch != 3.0f)
+    {
+        values.emplace_back("water_flow_stretch", FormatFloat(params.waterFlowStretch));
+    }
+    if (params.waterTextureBlend >= 0.0f)
+    {
+        values.emplace_back("water_texture_blend", FormatFloat(params.waterTextureBlend));
+    }
+    if (params.hasWaterScroll)
+    {
+        values.emplace_back("water_scroll_u", FormatFloat(params.waterScrollU));
+        values.emplace_back("water_scroll_v", FormatFloat(params.waterScrollV));
+    }
+    if (params.waterFoamIntensity != 0.0f)
+    {
+        values.emplace_back("water_foam_intensity", FormatFloat(params.waterFoamIntensity));
+    }
+    if (params.waterFoamWidth != 0.45f)
+    {
+        values.emplace_back("water_foam_width", FormatFloat(params.waterFoamWidth));
+    }
+    if (params.waterFoamScale != 1.0f)
+    {
+        values.emplace_back("water_foam_scale", FormatFloat(params.waterFoamScale));
+    }
+    const bool defaultFoamColor = params.waterFoamColor[0] == 0.92f &&
+                                  params.waterFoamColor[1] == 0.96f &&
+                                  params.waterFoamColor[2] == 1.0f;
+    if (!defaultFoamColor)
+    {
+        values.emplace_back("water_foam_color", FormatColor(params.waterFoamColor));
+    }
+    if (params.waterKeepOverlays)
+    {
+        values.emplace_back("water_keep_overlays", "true");
+    }
+}
+
+void AppendWaterOwnedValues(const EditorMaterialParams &params,
+                            std::vector<std::pair<const char *, std::string>> &values)
+{
+    AppendWaterOpticsOwnedValues(params, values);
+    AppendWaterFlowAndFoamOwnedValues(params, values);
 }
 
 void AppendOwnedLightAndShaftTailValues(const EditorMaterialParams &params,
@@ -605,6 +793,8 @@ void AppendOwnedTailValues(const EditorMaterialParams &params,
         values.emplace_back("gloss_feather", FormatFloat(params.glossFeather));
     }
     AppendSssOwnedValues(params, values);
+    AppendWaterOwnedValues(params, values);
+    AppendOwnedParticleMediumTailValues(params, values);
 }
 
 void AppendOwnedTextureAndBumpValues(
@@ -1654,6 +1844,111 @@ void ApplySssScalarKey(std::string_view key, std::string_view value, EditorMater
     }
 }
 
+void ApplyWaterOpticsScalarKey(std::string_view key, std::string_view value,
+                               EditorMaterialParams &params)
+{
+    if (key == "water_mode")
+    {
+        std::string mode = TextOf(value);
+        for (char &ch : mode)
+        {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (mode == "volume")
+        {
+            params.waterMode = EditorWaterMode::Volume;
+        }
+        else if (mode == "waterfall")
+        {
+            params.waterMode = EditorWaterMode::Waterfall;
+        }
+        else
+        {
+            params.waterMode = EditorWaterMode::Auto;
+        }
+    }
+    else if (key == "water_color")
+    {
+        params.hasWaterColor = true;
+        ParseColor(value, params.waterColor);
+    }
+    else if (key == "water_transparency")
+    {
+        params.waterTransparency = std::clamp(FloatOf(value, params.waterTransparency), 0.0f, 1.0f);
+    }
+    else if (key == "water_ior")
+    {
+        const float raw = FloatOf(value, params.waterIor);
+        params.waterIor = raw > 0.0f ? std::clamp(raw, 1.0f, 2.5f) : 0.0f;
+    }
+    else if (key == "water_thickness")
+    {
+        params.waterThickness = std::clamp(FloatOf(value, params.waterThickness), 0.0f, 4.0f);
+    }
+    else if (key == "water_reflection")
+    {
+        params.waterReflection = std::clamp(FloatOf(value, params.waterReflection), 0.0f, 2.0f);
+    }
+}
+
+void ApplyWaterFlowFoamScalarKey(std::string_view key, std::string_view value,
+                                 EditorMaterialParams &params)
+{
+    if (key == "water_wave_speed")
+    {
+        params.waterWaveSpeed = std::clamp(FloatOf(value, params.waterWaveSpeed), 0.0f, 4.0f);
+    }
+    else if (key == "water_wave_strength")
+    {
+        params.waterWaveStrength =
+            std::clamp(FloatOf(value, params.waterWaveStrength), 0.0f, 4.0f);
+    }
+    else if (key == "water_wave_scale")
+    {
+        params.waterWaveScale = std::clamp(FloatOf(value, params.waterWaveScale), 0.1f, 4.0f);
+    }
+    else if (key == "water_flow_stretch")
+    {
+        params.waterFlowStretch = std::clamp(FloatOf(value, params.waterFlowStretch), 1.0f, 8.0f);
+    }
+    else if (key == "water_texture_blend")
+    {
+        const float raw = FloatOf(value, -1.0f);
+        params.waterTextureBlend = raw < 0.0f ? -1.0f : std::clamp(raw, 0.0f, 1.0f);
+    }
+    else if (key == "water_scroll_u")
+    {
+        params.hasWaterScroll = true;
+        params.waterScrollU = std::clamp(FloatOf(value, params.waterScrollU), -8.0f, 8.0f);
+    }
+    else if (key == "water_scroll_v")
+    {
+        params.hasWaterScroll = true;
+        params.waterScrollV = std::clamp(FloatOf(value, params.waterScrollV), -8.0f, 8.0f);
+    }
+    else if (key == "water_foam_intensity")
+    {
+        params.waterFoamIntensity =
+            std::clamp(FloatOf(value, params.waterFoamIntensity), 0.0f, 2.0f);
+    }
+    else if (key == "water_foam_width")
+    {
+        params.waterFoamWidth = std::clamp(FloatOf(value, params.waterFoamWidth), 0.05f, 2.0f);
+    }
+    else if (key == "water_foam_scale")
+    {
+        params.waterFoamScale = std::clamp(FloatOf(value, params.waterFoamScale), 0.25f, 4.0f);
+    }
+    else if (key == "water_foam_color")
+    {
+        ParseColor(value, params.waterFoamColor);
+    }
+    else if (key == "water_keep_overlays")
+    {
+        params.waterKeepOverlays = BoolOf(value, params.waterKeepOverlays);
+    }
+}
+
 void ResetMaterialBlockState(EditorMaterialParams &params)
 {
     params.emissiveBlocks.clear();
@@ -1681,6 +1976,87 @@ void ApplyHeatHazeScalarKey(std::string_view key, std::string_view value,
     else if (key == "heat_haze_height")
     {
         params.heatHazeHeight = std::clamp(FloatOf(value, params.heatHazeHeight), 0.0f, 25.0f);
+    }
+}
+
+void ParseParticleMediumPassThrough(std::string_view value, int32_t &outValue)
+{
+    const std::string lower = Lowercase(TextOf(value));
+    if (lower == "auto" || lower == "-1")
+    {
+        outValue = -1;
+        return;
+    }
+    static constexpr const char *kTrueWords[] = { "true", "1", "yes" };
+    for (const char *w : kTrueWords)
+    {
+        if (lower == w)
+        {
+            outValue = 1;
+            return;
+        }
+    }
+    static constexpr const char *kFalseWords[] = { "false", "0", "no" };
+    for (const char *w : kFalseWords)
+    {
+        if (lower == w)
+        {
+            outValue = 0;
+            return;
+        }
+    }
+}
+
+void ApplyParticleMediumScalarKey(std::string_view key, std::string_view value,
+                                  EditorMaterialParams &params)
+{
+    if (key == "particle_medium")
+    {
+        params.particleMedium = ParseParticleMediumType(value, params.particleMedium);
+        return;
+    }
+    if (key == "particle_medium_flow")
+    {
+        ParseVector(value, params.particleMediumFlow);
+        for (float &c : params.particleMediumFlow)
+        {
+            c = std::isfinite(c) ? std::clamp(c, -20.0f, 20.0f) : 0.0f;
+        }
+        return;
+    }
+    if (key == "particle_medium_pass_through")
+    {
+        ParseParticleMediumPassThrough(value, params.particleMediumPassThrough);
+        return;
+    }
+    struct FloatRule
+    {
+        const char *name;
+        float EditorMaterialParams::*member;
+        float minVal;
+        float maxVal;
+    };
+    static constexpr FloatRule kRules[] = {
+        { "particle_medium_density", &EditorMaterialParams::particleMediumDensity, 0.0f, 8.0f },
+        { "particle_medium_viscosity", &EditorMaterialParams::particleMediumViscosity, -1.0f, 32.0f },
+        { "particle_medium_gravity_scale", &EditorMaterialParams::particleMediumGravityScale, 0.0f,
+          4.0f },
+        { "particle_medium_turbulence_strength",
+          &EditorMaterialParams::particleMediumTurbulenceStrength, -1.0f, 16.0f },
+        { "particle_medium_turbulence_frequency",
+          &EditorMaterialParams::particleMediumTurbulenceFrequency, 0.0f, 16.0f },
+        { "particle_medium_quench", &EditorMaterialParams::particleMediumQuench, -1.0f, 40.0f },
+        { "particle_medium_hazard", &EditorMaterialParams::particleMediumHazard, -1.0f, 20.0f },
+        { "particle_medium_depth", &EditorMaterialParams::particleMediumDepth, 0.0f, 64.0f },
+    };
+    for (const FloatRule &rule : kRules)
+    {
+        if (key == rule.name)
+        {
+            params.*(rule.member) = std::clamp(FloatOf(value, params.*(rule.member)), rule.minVal,
+                                               rule.maxVal);
+            return;
+        }
     }
 }
 
@@ -1753,6 +2129,9 @@ void ApplyExtraMaterialScalarKey(std::string_view key, std::string_view value,
         ApplyGlossScalarKey(key, value, params);
         ApplySssScalarKey(key, value, params, flags.hasSssStrength);
         ApplyHeatHazeScalarKey(key, value, params);
+        ApplyWaterOpticsScalarKey(key, value, params);
+        ApplyWaterFlowFoamScalarKey(key, value, params);
+        ApplyParticleMediumScalarKey(key, value, params);
     }
 }
 
@@ -2979,6 +3358,24 @@ bool IsEmittedMaterialKey(std::string_view key,
         "glass_ior",
         "glass_thickness",
         "glass_color",
+        "water_mode",
+        "water_color",
+        "water_transparency",
+        "water_ior",
+        "water_thickness",
+        "water_reflection",
+        "water_wave_speed",
+        "water_wave_strength",
+        "water_wave_scale",
+        "water_flow_stretch",
+        "water_texture_blend",
+        "water_scroll_u",
+        "water_scroll_v",
+        "water_foam_intensity",
+        "water_foam_width",
+        "water_foam_scale",
+        "water_foam_color",
+        "water_keep_overlays",
         "luma",
         "color_emissive",
         "luma_threshold",
@@ -2996,6 +3393,17 @@ bool IsEmittedMaterialKey(std::string_view key,
         "sss",
         "sss_threshold",
         "sss_feather",
+        "particle_medium",
+        "particle_medium_density",
+        "particle_medium_viscosity",
+        "particle_medium_gravity_scale",
+        "particle_medium_flow",
+        "particle_medium_turbulence_strength",
+        "particle_medium_turbulence_frequency",
+        "particle_medium_quench",
+        "particle_medium_hazard",
+        "particle_medium_depth",
+        "particle_medium_pass_through",
     };
 
     for (const char *owned : kOwnedMaterialKeys)

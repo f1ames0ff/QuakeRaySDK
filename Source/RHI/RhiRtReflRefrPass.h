@@ -24,6 +24,7 @@
 #include <nvrhi/vulkan.h>
 
 #include "../Common.h"
+#include "../VolumetricSmoke.h"
 
 #include "RhiRtPrimaryPass.h"
 #include "RhiSurfaceStainBinding.h"
@@ -348,6 +349,18 @@ public:
     // it at this pass's set 10. A null handle binds the module's one-element placeholder, whose
     // zero average luminance makes the factor 1 (the stand-ins then differ from the raster copies
     // by that factor only in the pathological case the wrap failed).
+    struct VolumetricSmokeInput
+    {
+        nvrhi::IBuffer *paramsBuffer = nullptr;
+        nvrhi::IBuffer *puffBuffer = nullptr;
+        nvrhi::IBuffer *litBuffer = nullptr;
+        nvrhi::ITexture *noise3D = nullptr;
+        nvrhi::ISampler *noiseSampler = nullptr;
+        uint32_t puffCount = 0;
+    };
+
+    void SetVolumetricSmoke(const VolumetricSmokeInput &input) { volumetricSmokeInput = input; }
+
     void Render(nvrhi::ICommandList *pCommandList,
                 uint32_t frameIndex,
                 nvrhi::IBuffer *pParticleProxies,
@@ -414,6 +427,11 @@ private:
         // key; the buffer it names is rewritten every frame, so only a replaced handle rebuilds
         // it) and the set itself.
         nvrhi::IBuffer *particleProxyBuffer = nullptr;
+        nvrhi::IBuffer *boundSmokeParamsBuffer = nullptr;
+        nvrhi::IBuffer *boundSmokePuffBuffer = nullptr;
+        nvrhi::IBuffer *boundSmokeLitBuffer = nullptr;
+        nvrhi::ITexture *boundSmokeNoise3D = nullptr;
+        nvrhi::ISampler *boundSmokeSampler = nullptr;
         nvrhi::BindingSetHandle particleSet;
 
         // Set 10: the tonemapping buffer the set was built over, the same pointer-keyed shape.
@@ -448,7 +466,25 @@ private:
     // Set 5 over 'pParticleProxies' (or the module's dummy while the caller has none and the slot
     // never had one): the set follows the buffer pointer, so a replaced handle rebuilds it through
     // the retire queue while the per-frame contents never do.
-    bool PrepareParticleSet(Target &target, nvrhi::IBuffer *pParticleProxies);
+    struct ResolvedParticleSmokeKeys
+    {
+        nvrhi::IBuffer *proxyBuffer = nullptr;
+        nvrhi::IBuffer *smokeParams = nullptr;
+        nvrhi::IBuffer *smokePuffs = nullptr;
+        nvrhi::IBuffer *smokeLit = nullptr;
+        nvrhi::ITexture *smokeNoise3D = nullptr;
+        nvrhi::ISampler *smokeSampler = nullptr;
+    };
+
+    nvrhi::BindingLayoutHandle CreateParticleAndSmokeLayout();
+    ResolvedParticleSmokeKeys ResolveParticleSmokeKeys(
+        const Target &target, nvrhi::IBuffer *pParticleProxies) const;
+    bool AreParticleSmokeKeysEqual(
+        const Target &target, const ResolvedParticleSmokeKeys &keys) const;
+    bool PrepareParticleSet(nvrhi::ICommandList *pCommandList, Target &target,
+                            nvrhi::IBuffer *pParticleProxies);
+    bool CreateDummySmokeResources();
+    void EnsureDummySmokeResources(nvrhi::ICommandList *pCommandList);
 
     // Set 10 over 'pTonemappingBuffer' (or the module's placeholder while the caller has none -
     // its one zero record is written on the first list that binds it, so the shader's exposure
@@ -494,6 +530,13 @@ private:
     nvrhi::BindingLayoutHandle lightLayout;
     nvrhi::BindingLayoutHandle particleLayout;
     nvrhi::BufferHandle particleDummyBuffer;
+    nvrhi::BufferHandle smokeDummyParamsBuffer;
+    nvrhi::BufferHandle smokeDummyPuffBuffer;
+    nvrhi::BufferHandle smokeDummyLitBuffer;
+    nvrhi::TextureHandle smokeDummyNoise3D;
+    nvrhi::SamplerHandle smokeDummySampler;
+    bool smokeDummyInitialized = false;
+    VolumetricSmokeInput volumetricSmokeInput;
 
     // Set 10: the one-item `StructuredBuffer<ShTonemapping>` layout the raygen's exposure read
     // uses, and the placeholder buffer for a frame that brought none.

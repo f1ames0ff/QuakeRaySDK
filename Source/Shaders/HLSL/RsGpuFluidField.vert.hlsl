@@ -62,9 +62,9 @@ void main(
     [[vk::location(0)]] out float4 outColor     : COLOR0,
     [[vk::location(1)]] out float2 outUv        : TEXCOORD0,
     [[vk::location(2)]] out float3 outNormal    : TEXCOORD1,
-    [[vk::location(3)]] out float  outViewDepth : TEXCOORD2,
-    [[vk::location(4)]] out float  outIsResting : TEXCOORD3,
-    [[vk::location(5)]] out float4 outOptics    : TEXCOORD4,
+    [[vk::location(3)]] out float  outViewDepth   : TEXCOORD2,
+    [[vk::location(4)]] out float2 outMeta        : TEXCOORD3,
+    [[vk::location(5)]] out float4 outOptics      : TEXCOORD4,
     [[vk::location(6)]] out float4 outDirectLight : TEXCOORD5,
     out float4 outPosition : SV_Position)
 {
@@ -79,7 +79,8 @@ void main(
 
     const float lifeFrac = saturate(p.posAndAge.w / max(p.velAndLife.w, 1e-4));
     const bool hasStain = (flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u;
-    const bool settledStain = hasStain && ((flags & (GPU_PARTICLE_FLAG_RESTING | GPU_PARTICLE_FLAG_STAINED_ONCE)) != 0u);
+    const bool stainedOnce = (asuint(p.stainConfig.z) & GPU_PARTICLE_STAIN_EMITTED_BIT) != 0u;
+    const bool settledStain = hasStain && (((flags & GPU_PARTICLE_FLAG_RESTING) != 0u) || stainedOnce);
     const float endFade = settledStain ? smoothstep(1.0, 0.55, lifeFrac) : smoothstep(1.0, 0.85, lifeFrac);
     const float sizeFade = settledStain ? lerp(1.0, 0.25, smoothstep(0.60, 1.0, lifeFrac)) : 1.0;
     const float curSize  = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac) * sizeFade, 1e-4);
@@ -151,9 +152,10 @@ void main(
     float4 optics = liquidOpticsForKind(liquidKind, p.colorStart.rgb);
     if (uint(round(optics.x)) == LIQUID_KIND_LAVA)
     {
-        optics.w = settledStain
+        const float heatWeight = settledStain
             ? lerp(0.96, 0.52, smoothstep(0.0, 1.0, lifeFrac))
             : lerp(1.00, 0.52, smoothstep(0.0, 1.0, lifeFrac));
+        optics.w = heatWeight * saturate(p.sizeAndStretch.w / 6.0);
     }
 
     const uint cluster = p.meta.z;
@@ -166,7 +168,7 @@ void main(
     outUv          = corner;
     outNormal      = worldNormal;
     outViewDepth   = max(dot(worldPos - camPos, camForward), 0.05);
-    outIsResting   = isResting ? 1.0 : 0.0;
+    outMeta        = float2(isResting ? 1.0 : 0.0, endFade);
     outOptics      = optics;
     outDirectLight = float4(direct3d, sunVis3d);
     outPosition    = mul(drawPush.viewProj, float4(worldPos, 1.0));

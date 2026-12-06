@@ -507,16 +507,7 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
 
         renderCubemapLayout = device->createBindingLayout(desc);
     }
-    {
-        // Set 5: the frame's particle proxy records (ShParticleProxy, ParticleProxies.h), one
-        // structured buffer at raw binding 0. The per-slot set follows the buffer pointer the
-        // caller passes; the dummy below fills the position until the first frame with proxies.
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
-        desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
-
-        particleLayout = device->createBindingLayout(desc);
-    }
+    particleLayout = CreateParticleAndSmokeLayout();
     {
         // Set 10: the engine's `ShTonemapping` array (one element per slot) the unlit traced
         // particle stand-ins read for the world fragment's exposure factor. The engine keeps the
@@ -844,7 +835,7 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     Target &target = targets[frameIndex];
 
     if (!PreparePortalSet(target) ||
-        !PrepareParticleSet(target, pParticleProxies) ||
+        !PrepareParticleSet(pCommandList, target, pParticleProxies) ||
         !PrepareTonemappingSet(pCommandList, target, pTonemappingBuffer) ||
         !ValidateRenderInputs(pLightSet, pTopLevel, pFramebuffers, pUniformBuffer, vertexData))
     {
@@ -1144,6 +1135,11 @@ void RhiRtReflRefrPass::ReleaseTarget(Target &target)
     target.portalBuffer = nullptr;
     target.particleSet = nullptr;
     target.particleProxyBuffer = nullptr;
+    target.boundSmokeParamsBuffer = nullptr;
+    target.boundSmokePuffBuffer = nullptr;
+    target.boundSmokeLitBuffer = nullptr;
+    target.boundSmokeNoise3D = nullptr;
+    target.boundSmokeSampler = nullptr;
     target.tonemappingSet = nullptr;
     target.tonemappingBuffer = nullptr;
 
@@ -1335,19 +1331,150 @@ bool RhiRtReflRefrPass::PreparePortalSet(Target &target)
     return true;
 }
 
-bool RhiRtReflRefrPass::PrepareParticleSet(Target &target, nvrhi::IBuffer *pParticleProxies)
+nvrhi::BindingLayoutHandle RhiRtReflRefrPass::CreateParticleAndSmokeLayout()
 {
-    // The buffer the set binds: this frame's proxy buffer while it has one, otherwise the slot's
-    // last real buffer (the contents are rewritten every frame the proxies are active, and no ray
-    // reaches the buffer while the instance is out of the TLAS) or the placeholder before the
-    // first frame with proxies. Only a replaced handle rebuilds the set.
-    nvrhi::IBuffer *const buffer = pParticleProxies != nullptr
-                                       ? pParticleProxies
-                                       : (target.particleProxyBuffer != nullptr
-                                              ? target.particleProxyBuffer
-                                              : particleDummyBuffer.Get());
+    nvrhi::BindingLayoutDesc desc;
+    desc.visibility = nvrhi::ShaderType::AllRayTracing;
+    desc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                               .setConstantBufferOffset(0)
+                               .setShaderResourceOffset(0)
+                               .setSamplerOffset(0));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0));
+    desc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(1));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(2));
+    desc.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_SRV(3));
+    desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(4));
+    desc.addItem(nvrhi::BindingLayoutItem::Sampler(5));
+    return device->createBindingLayout(desc);
+}
 
-    if (target.particleSet != nullptr && target.particleProxyBuffer == buffer)
+bool RhiRtReflRefrPass::CreateDummySmokeResources()
+{
+    if (smokeDummyParamsBuffer != nullptr)
+    {
+        return true;
+    }
+
+    {
+        nvrhi::BufferDesc desc;
+        desc.byteSize = sizeof(VolumetricSmokeParams);
+        desc.isConstantBuffer = true;
+        desc.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        desc.keepInitialState = true;
+        desc.debugName = "RhiRtReflRefrPass smoke dummy params";
+        smokeDummyParamsBuffer = device->createBuffer(desc);
+    }
+    {
+        nvrhi::BufferDesc desc;
+        desc.byteSize = sizeof(VolumetricSmokePuff);
+        desc.structStride = sizeof(VolumetricSmokePuff);
+        desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+        desc.keepInitialState = true;
+        desc.debugName = "RhiRtReflRefrPass smoke dummy puffs";
+        smokeDummyPuffBuffer = device->createBuffer(desc);
+    }
+    {
+        nvrhi::BufferDesc desc;
+        desc.byteSize = sizeof(VolumetricSmokeLit);
+        desc.structStride = sizeof(VolumetricSmokeLit);
+        desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+        desc.keepInitialState = true;
+        desc.debugName = "RhiRtReflRefrPass smoke dummy lit";
+        smokeDummyLitBuffer = device->createBuffer(desc);
+    }
+    {
+        nvrhi::TextureDesc desc;
+        desc.dimension = nvrhi::TextureDimension::Texture3D;
+        desc.format = nvrhi::Format::RGBA8_UNORM;
+        desc.width = 1;
+        desc.height = 1;
+        desc.depth = 1;
+        desc.mipLevels = 1;
+        desc.isShaderResource = true;
+        desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+        desc.keepInitialState = true;
+        desc.debugName = "RhiRtReflRefrPass smoke dummy noise3D";
+        smokeDummyNoise3D = rhi::createTexture(device, desc, desc.debugName);
+    }
+
+    nvrhi::SamplerDesc sampDesc;
+    sampDesc.setAllAddressModes(nvrhi::SamplerAddressMode::Repeat);
+    sampDesc.setMinFilter(true).setMagFilter(true).setMipFilter(false);
+    smokeDummySampler = device->createSampler(sampDesc);
+
+    return smokeDummyParamsBuffer != nullptr && smokeDummyPuffBuffer != nullptr &&
+           smokeDummyLitBuffer != nullptr && smokeDummyNoise3D != nullptr &&
+           smokeDummySampler != nullptr;
+}
+
+void RhiRtReflRefrPass::EnsureDummySmokeResources(nvrhi::ICommandList *pCommandList)
+{
+    if (smokeDummyInitialized || pCommandList == nullptr || !CreateDummySmokeResources())
+    {
+        return;
+    }
+
+    const VolumetricSmokeParams zeroParams{};
+    const VolumetricSmokePuff zeroPuff{};
+    const VolumetricSmokeLit zeroLit{};
+    const uint8_t zeroTexel[4] = { 0, 0, 0, 0 };
+
+    pCommandList->writeBuffer(smokeDummyParamsBuffer, &zeroParams, sizeof(zeroParams));
+    pCommandList->writeBuffer(smokeDummyPuffBuffer, &zeroPuff, sizeof(zeroPuff));
+    pCommandList->writeBuffer(smokeDummyLitBuffer, &zeroLit, sizeof(zeroLit));
+    pCommandList->writeTexture(smokeDummyNoise3D, 0, 0, zeroTexel, 4, 4);
+    smokeDummyInitialized = true;
+}
+
+RhiRtReflRefrPass::ResolvedParticleSmokeKeys RhiRtReflRefrPass::ResolveParticleSmokeKeys(
+    const Target &target, nvrhi::IBuffer *pParticleProxies) const
+{
+    ResolvedParticleSmokeKeys keys;
+    keys.proxyBuffer = pParticleProxies != nullptr
+                           ? pParticleProxies
+                           : (target.particleProxyBuffer != nullptr
+                                  ? target.particleProxyBuffer
+                                  : particleDummyBuffer.Get());
+    keys.smokeParams = volumetricSmokeInput.paramsBuffer != nullptr
+                           ? volumetricSmokeInput.paramsBuffer
+                           : smokeDummyParamsBuffer.Get();
+    keys.smokePuffs = volumetricSmokeInput.puffBuffer != nullptr
+                          ? volumetricSmokeInput.puffBuffer
+                          : smokeDummyPuffBuffer.Get();
+    keys.smokeLit = volumetricSmokeInput.litBuffer != nullptr
+                        ? volumetricSmokeInput.litBuffer
+                        : smokeDummyLitBuffer.Get();
+    keys.smokeNoise3D = volumetricSmokeInput.noise3D != nullptr
+                            ? volumetricSmokeInput.noise3D
+                            : smokeDummyNoise3D.Get();
+    keys.smokeSampler = volumetricSmokeInput.noiseSampler != nullptr
+                            ? volumetricSmokeInput.noiseSampler
+                            : smokeDummySampler.Get();
+    return keys;
+}
+
+bool RhiRtReflRefrPass::AreParticleSmokeKeysEqual(
+    const Target &target, const ResolvedParticleSmokeKeys &keys) const
+{
+    if (target.particleSet == nullptr)
+    {
+        return false;
+    }
+    return target.particleProxyBuffer == keys.proxyBuffer &&
+           target.boundSmokeParamsBuffer == keys.smokeParams &&
+           target.boundSmokePuffBuffer == keys.smokePuffs &&
+           target.boundSmokeLitBuffer == keys.smokeLit &&
+           target.boundSmokeNoise3D == keys.smokeNoise3D &&
+           target.boundSmokeSampler == keys.smokeSampler;
+}
+
+bool RhiRtReflRefrPass::PrepareParticleSet(nvrhi::ICommandList *pCommandList, Target &target,
+                                           nvrhi::IBuffer *pParticleProxies)
+{
+    EnsureDummySmokeResources(pCommandList);
+
+    const ResolvedParticleSmokeKeys keys = ResolveParticleSmokeKeys(target, pParticleProxies);
+    if (AreParticleSmokeKeysEqual(target, keys))
     {
         return true;
     }
@@ -1359,7 +1486,12 @@ bool RhiRtReflRefrPass::PrepareParticleSet(Target &target, nvrhi::IBuffer *pPart
     target.particleSet = nullptr;
 
     nvrhi::BindingSetDesc setDesc;
-    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, buffer));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, keys.proxyBuffer));
+    setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(1, keys.smokeParams));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(2, keys.smokePuffs));
+    setDesc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(3, keys.smokeLit));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(4, keys.smokeNoise3D));
+    setDesc.addItem(nvrhi::BindingSetItem::Sampler(5, keys.smokeSampler));
 
     target.particleSet = device->createBindingSet(setDesc, particleLayout);
 
@@ -1369,7 +1501,12 @@ bool RhiRtReflRefrPass::PrepareParticleSet(Target &target, nvrhi::IBuffer *pPart
         return false;
     }
 
-    target.particleProxyBuffer = buffer;
+    target.particleProxyBuffer = keys.proxyBuffer;
+    target.boundSmokeParamsBuffer = keys.smokeParams;
+    target.boundSmokePuffBuffer = keys.smokePuffs;
+    target.boundSmokeLitBuffer = keys.smokeLit;
+    target.boundSmokeNoise3D = keys.smokeNoise3D;
+    target.boundSmokeSampler = keys.smokeSampler;
     return true;
 }
 

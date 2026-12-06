@@ -23,15 +23,17 @@
 #define GPU_PARTICLE_MODE_RETRO_SQUARE  2u
 #define GPU_PARTICLE_MODE_DEBRIS_3D     3u
 #define GPU_PARTICLE_MODE_LIQUID        4u
-#define GPU_PARTICLE_MODE_COUNT         5u
+#define GPU_PARTICLE_MODE_NAIL_3D       5u
+#define GPU_PARTICLE_MODE_COUNT         6u
 
 #define GPU_PARTICLE_BUCKET_SPARK           0u
 #define GPU_PARTICLE_BUCKET_BILLBOARD_ALPHA 1u
 #define GPU_PARTICLE_BUCKET_BILLBOARD_ADD   2u
 #define GPU_PARTICLE_BUCKET_RETRO_SQUARE    3u
 #define GPU_PARTICLE_BUCKET_DEBRIS_3D       4u
-#define GPU_PARTICLE_BUCKET_LIQUID          5u
-#define GPU_PARTICLE_BUCKET_COUNT           6u
+#define GPU_PARTICLE_BUCKET_NAIL_3D         5u
+#define GPU_PARTICLE_BUCKET_LIQUID          6u
+#define GPU_PARTICLE_BUCKET_COUNT           7u
 
 uint gpuParticleBucketToMode(uint bucket)
 {
@@ -47,6 +49,10 @@ uint gpuParticleBucketToMode(uint bucket)
     {
         return GPU_PARTICLE_MODE_RETRO_SQUARE;
     }
+    if (bucket == GPU_PARTICLE_BUCKET_NAIL_3D)
+    {
+        return GPU_PARTICLE_MODE_NAIL_3D;
+    }
     if (bucket == GPU_PARTICLE_BUCKET_LIQUID)
     {
         return GPU_PARTICLE_MODE_LIQUID;
@@ -59,17 +65,37 @@ bool gpuParticleBucketIsAdditive(uint bucket)
     return bucket == GPU_PARTICLE_BUCKET_SPARK || bucket == GPU_PARTICLE_BUCKET_BILLBOARD_ADD;
 }
 
-#define GPU_PARTICLE_FLAG_COLLIDE_WORLD   (1u << 0)
-#define GPU_PARTICLE_FLAG_REST_ON_FLOOR   (1u << 1)
-#define GPU_PARTICLE_FLAG_VECTOR_FIELDS   (1u << 2)
-#define GPU_PARTICLE_FLAG_SELF_LIT        (1u << 3)
-#define GPU_PARTICLE_FLAG_ADDITIVE        (1u << 4)
-#define GPU_PARTICLE_FLAG_LEAVE_STAIN     (1u << 14)
-#define GPU_PARTICLE_PUBLIC_FLAGS_MASK    0x7FFFu
-#define GPU_PARTICLE_FLAG_RESTING         (1u << 15)
-#define GPU_PARTICLE_FLAG_RESTING_MOVABLE (1u << 16)
-#define GPU_PARTICLE_FLAG_RESTING_DYNAMIC (1u << 17)
-#define GPU_PARTICLE_FLAG_STAINED_ONCE    (1u << 22)
+#define GPU_PARTICLE_FLAG_COLLIDE_WORLD            (1u << 0)
+#define GPU_PARTICLE_FLAG_REST_ON_FLOOR            (1u << 1)
+#define GPU_PARTICLE_FLAG_VECTOR_FIELDS            (1u << 2)
+#define GPU_PARTICLE_FLAG_SELF_LIT                 (1u << 3)
+#define GPU_PARTICLE_FLAG_ADDITIVE                 (1u << 4)
+#define GPU_PARTICLE_FLAG_RESTING                  (1u << 5)
+#define GPU_PARTICLE_FLAG_RESTING_MOVABLE          (1u << 6)
+#define GPU_PARTICLE_FLAG_RESTING_DYNAMIC          (1u << 7)
+#define GPU_PARTICLE_FLAG_SAMPLE_SURFACE_COLOR     (1u << 8)
+#define GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE   (1u << 9)
+#define GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA        (1u << 10)
+#define GPU_PARTICLE_FLAG_EXTINGUISH_IN_LIQUID     (1u << 11)
+#define GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT       (1u << 12)
+#define GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE         (1u << 13)
+#define GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID  (1u << 14)
+#define GPU_PARTICLE_FLAG_KILL_ON_COLLISION        (1u << 15)
+#define GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY     (1u << 16)
+#define GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION     (1u << 17)
+#define GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE          (1u << 18)
+#define GPU_PARTICLE_FLAG_LEAVE_STAIN              (1u << 19)
+#define GPU_PARTICLE_PUBLIC_FLAGS_MASK             0xFFFFFu
+#define GPU_PARTICLE_STAIN_EMITTED_BIT             (1u << 31)
+
+#define GPU_PARTICLE_MEDIUM_SHIFT                  20u
+#define GPU_PARTICLE_MEDIUM_MASK                   0xFu
+#define GPU_PARTICLE_MEDIUM_AIR                    0u
+#define GPU_PARTICLE_MEDIUM_WATER                  1u
+#define GPU_PARTICLE_MEDIUM_SLIME                  2u
+#define GPU_PARTICLE_MEDIUM_LAVA                   3u
+#define GPU_PARTICLE_MEDIUM_CUSTOM                 4u
+#define GPU_PARTICLE_MEDIUM_UNINITIALIZED          15u
 
 #define GPU_VECTOR_FIELD_LUT_3D         0u
 #define GPU_VECTOR_FIELD_CURL_NOISE     1u
@@ -78,6 +104,8 @@ bool gpuParticleBucketIsAdditive(uint bucket)
 #define GPU_VECTOR_FIELD_DIRECTIONAL    4u
 
 #define MAX_GPU_VECTOR_FIELD_VOLUMES    16u
+#define MAX_GPU_MEDIUM_VOLUMES          256u
+#define GPU_MEDIUM_VOL_FLAG_PASS_THROUGH_SURFACE (1u << 8)
 #define VECTOR_FIELD_BRICK_RES          32.0
 #define VECTOR_FIELD_INTERIOR_RES       30.0
 #define VECTOR_FIELD_ATLAS_DEPTH        512.0
@@ -92,6 +120,7 @@ struct ShGpuParticle
     float4 physics;
     uint4  meta;
     float4 spinData;
+    float4 mediumResponse;
     float4 stainConfig;
 };
 
@@ -106,7 +135,18 @@ struct ShParticleBurstCmd
     float4 colorStart;
     float4 colorEnd;
     float4 emissionSpinClusterSeed;
+    float4 mediumResponse;
+    float4 spawnBoxAndPad;
     float4 stainConfig;
+};
+
+struct ShParticleShatterEvent
+{
+    float4 posAndSize;
+    float4 normalAndPhi;
+    float4 colorStart;
+    float4 colorEnd;
+    uint4  meta;
 };
 
 struct ShVectorFieldVolume
@@ -121,6 +161,45 @@ struct ShVectorFieldVolume
     float4 params1;
     float4 axisAndPad;
 };
+
+struct ShMediumVolume
+{
+    float4 worldToLocalRow0;
+    float4 worldToLocalRow1;
+    float4 worldToLocalRow2;
+    float4 flowAndTurb;
+    float4 physParams;
+    float4 decayAndMeta;
+};
+
+uint gpuParticleGetMedium(uint flags)
+{
+    return (flags >> GPU_PARTICLE_MEDIUM_SHIFT) & GPU_PARTICLE_MEDIUM_MASK;
+}
+
+uint gpuParticleSetMedium(uint flags, uint kind)
+{
+    return (flags & ~(GPU_PARTICLE_MEDIUM_MASK << GPU_PARTICLE_MEDIUM_SHIFT)) |
+           ((kind & GPU_PARTICLE_MEDIUM_MASK) << GPU_PARTICLE_MEDIUM_SHIFT);
+}
+
+void gpuUnpackMediumResponse(
+    const float4 resp,
+    out float buoyancy,
+    out float dragScale,
+    out float quenchRate,
+    out float hazardRate,
+    out float entryRetention,
+    out float turbScale)
+{
+    buoyancy = resp.x;
+    dragScale = resp.y;
+    quenchRate = resp.z;
+    const uint packed = asuint(resp.w);
+    hazardRate = f16tof32(packed & 0xFFFFu);
+    entryRetention = float((packed >> 16u) & 0xFFu) / 255.0;
+    turbScale = float((packed >> 24u) & 0xFFu) * (4.0 / 255.0);
+}
 
 uint gpuPcgHash(uint v)
 {
@@ -217,6 +296,82 @@ float3 gpuParticleCurlNoise(float3 pos, float timeScroll)
     const float dFx_dy = (py1.x - py0.x) * inv2Eps;
 
     return float3(dFz_dy - dFy_dz, dFx_dz - dFz_dx, dFy_dx - dFx_dy);
+}
+
+ShGpuParticle gpuMakeShatterDroplet(
+    const float3 hitPos,
+    const float3 hitNormal,
+    const float3 worldUp,
+    const float  parentSize,
+    const float  basePhi,
+    const uint   siblingIdx,
+    const float4 colorStart,
+    const float4 colorEnd,
+    const uint   childModeAndFlags,
+    const uint   textureIndex,
+    const uint   cluster,
+    const uint   seed)
+{
+    uint rng = seed ^ (siblingIdx * 747796405u + 2891336453u);
+    (void)gpuRand01(rng);
+
+    const float phi = basePhi + float(siblingIdx) * 2.0943951 + (gpuRand01(rng) - 0.5) * 0.45;
+    const float3 nrm = dot(hitNormal, hitNormal) > 1e-6 ? safeNormalize(hitNormal) : worldUp;
+    const float3 upAxis = dot(nrm, worldUp) > 0.2
+        ? safeNormalize(lerp(nrm, worldUp, 0.35))
+        : nrm;
+
+    float3 tangentU, tangentV;
+    gpuBuildOrthoBasis(upAxis, tangentU, tangentV);
+
+    const float3 outDir = tangentU * cos(phi) + tangentV * sin(phi);
+    const float vUp  = lerp(0.72, 0.94, gpuRand01(rng));
+    const float vOut = lerp(0.34, 0.58, gpuRand01(rng));
+
+    const float childSize = max(parentSize * 0.42, 0.004);
+    const float sizeEnd   = childSize * 0.55;
+    const float life      = lerp(0.15, 0.21, gpuRand01(rng));
+    const float3 spawnPos = hitPos + upAxis * max(childSize * 0.65, 0.015) + outDir * (childSize * 0.35);
+
+    ShGpuParticle p;
+    p.posAndAge      = float4(spawnPos, 0.0);
+    p.velAndLife     = float4(upAxis * vUp + outDir * vOut, life);
+    p.colorStart     = colorStart;
+    p.colorEnd       = colorEnd;
+    p.sizeAndStretch = float4(childSize, sizeEnd, 0.006, 0.0);
+    p.physics        = float4(1.0, 0.6, 0.0, 1.0);
+    p.meta           = uint4(childModeAndFlags, textureIndex, cluster, gpuPcgHash(rng));
+    p.spinData       = float4(phi, 0.0, 0.0, 0.0);
+    p.mediumResponse = float4(0.0, 1.0, 0.0, 0.0);
+    p.stainConfig    = (float4)0.0;
+    return p;
+}
+
+uint gpuParticleSelectBucket(uint mode, uint flags)
+{
+    if (mode == GPU_PARTICLE_MODE_SPARK)
+    {
+        return GPU_PARTICLE_BUCKET_SPARK;
+    }
+    if (mode == GPU_PARTICLE_MODE_BILLBOARD)
+    {
+        return (flags & GPU_PARTICLE_FLAG_ADDITIVE) != 0u
+            ? GPU_PARTICLE_BUCKET_BILLBOARD_ADD
+            : GPU_PARTICLE_BUCKET_BILLBOARD_ALPHA;
+    }
+    if (mode == GPU_PARTICLE_MODE_RETRO_SQUARE)
+    {
+        return GPU_PARTICLE_BUCKET_RETRO_SQUARE;
+    }
+    if (mode == GPU_PARTICLE_MODE_NAIL_3D)
+    {
+        return GPU_PARTICLE_BUCKET_NAIL_3D;
+    }
+    if (mode == GPU_PARTICLE_MODE_LIQUID)
+    {
+        return GPU_PARTICLE_BUCKET_LIQUID;
+    }
+    return GPU_PARTICLE_BUCKET_DEBRIS_3D;
 }
 
 #endif

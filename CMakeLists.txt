@@ -101,6 +101,7 @@ set(renderer_SOURCES
     Source/PortalList.cpp
     Source/TextureObserver.cpp
     Source/RayStats.cpp
+    Source/VolumetricSmoke.cpp
     Source/RHI/NvrhiContext.cpp
     Source/RHI/NvrhiFrameSkeleton.cpp
     Source/RHI/NvrhiRequirements.cpp
@@ -124,6 +125,7 @@ set(renderer_SOURCES
     Source/RHI/RhiRtDirectPass.cpp
     Source/RHI/RhiRtGodRaysPass.cpp
     Source/RHI/RhiLightShaftVolumePass.cpp
+    Source/RHI/RhiVolumetricSmokePass.cpp
     Source/RHI/RhiGpuParticlePass.cpp
     Source/RHI/RhiSurfaceStainBinding.cpp
     Source/RHI/RhiSurfaceStainPass.cpp
@@ -325,6 +327,20 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_subsurface_tests PRIVATE Include Source Source/Stb editor)
     add_test(NAME qray_subsurface_tests COMMAND qray_subsurface_tests)
     set_tests_properties(qray_subsurface_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_water_material_tests Tests/WaterMaterialTests.cpp Source/SpatialFrame.cpp
+        editor/EditorMaterial.cpp editor/EditorSession.cpp editor/Assets.cpp editor/Scene.cpp
+        Source/Stb/stb_image.cpp)
+    target_compile_features(qray_water_material_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_water_material_tests PRIVATE QR_STATIC)
+    if(WIN32)
+        target_compile_definitions(qray_water_material_tests PRIVATE QR_USE_SURFACE_WIN32 NOMINMAX)
+    else()
+        target_compile_definitions(qray_water_material_tests PRIVATE QR_USE_SURFACE_XLIB)
+    endif()
+    target_include_directories(qray_water_material_tests PRIVATE Include Source Source/Stb editor)
+    add_test(NAME qray_water_material_tests COMMAND qray_water_material_tests)
+    set_tests_properties(qray_water_material_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_worldlights_tests Tests/WorldLightsTests.cpp Source/WorldLights.cpp
         Source/QrException.cpp Source/UserFunction.cpp)
@@ -619,6 +635,38 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_light_shaft_tests COMMAND qray_light_shaft_tests)
     set_tests_properties(qray_light_shaft_tests PROPERTIES TIMEOUT 300 ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~")
 
+    add_executable(qray_volumetric_smoke_tests
+        Tests/VolumetricSmokeTests.cpp
+    )
+    target_compile_features(qray_volumetric_smoke_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_volumetric_smoke_tests PRIVATE
+        Include
+        Source
+    )
+    target_link_libraries(qray_volumetric_smoke_tests PRIVATE renderer)
+    if(WIN32)
+        target_link_libraries(qray_volumetric_smoke_tests PRIVATE user32)
+    endif()
+    add_test(NAME qray_volumetric_smoke_tests COMMAND qray_volumetric_smoke_tests)
+    set_tests_properties(qray_volumetric_smoke_tests PROPERTIES TIMEOUT 120 ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~")
+
+    add_executable(qray_volumetric_smoke_gpu
+        Tests/VolumetricSmokeGpu.cpp
+    )
+    target_compile_features(qray_volumetric_smoke_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_volumetric_smoke_gpu PRIVATE
+        Include
+        Source
+    )
+    target_link_libraries(qray_volumetric_smoke_gpu PRIVATE renderer nvrhi_vk nvrhi)
+    if(WIN32)
+        target_link_libraries(qray_volumetric_smoke_gpu PRIVATE user32)
+    endif()
+    add_test(NAME qray_volumetric_smoke_gpu COMMAND qray_volumetric_smoke_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_volumetric_smoke_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
     add_executable(qray_gpu_particles_tests
         Tests/GpuParticlesTests.cpp
         editor/EditorParticles.cpp
@@ -687,6 +735,7 @@ if(QR_BUILD_TESTS)
         DEPENDS
             Tests/SurfaceStainsProbe.comp.hlsl
             Source/Shaders/SurfaceStains.hlsli
+            Source/Shaders/LiquidOptics.hlsli
             Source/Shaders/Utils.hlsli
             Source/Generated/ShaderCommonHLSL.hlsli
         VERBATIM)

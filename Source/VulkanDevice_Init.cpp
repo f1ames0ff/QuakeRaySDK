@@ -43,8 +43,10 @@
 #include "VulkanDevice.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 #include "QrException.h"
 #include "Const.h"
@@ -73,6 +75,7 @@
 #include "RHI/RhiRtDirectPass.h"
 #include "RHI/RhiGpuParticlePass.h"
 #include "RHI/RhiLightShaftVolumePass.h"
+#include "RHI/RhiVolumetricSmokePass.h"
 #include "RHI/RhiRtGodRaysPass.h"
 #include "RHI/RhiRtIndirectPass.h"
 #include "RHI/RhiRtPrimaryPass.h"
@@ -95,6 +98,55 @@ uint32_t QueryMaxSupportedAnisotropy(const PhysicalDevice &physDevice)
     return raw >= 1.0f ? static_cast<uint32_t>(raw) : 1u;
 }
 
+QrSmokeRenderMode ResolveDefaultSmokeRenderMode()
+{
+    if (const char *envSmokeMode = std::getenv("QRAY_SMOKE_MODE"))
+    {
+        const std::string_view modeView(envSmokeMode);
+        if (modeView == "legacy" || modeView == "0")
+        {
+            return QR_SMOKE_RENDER_MODE_LEGACY;
+        }
+        if (modeView == "volumetric" || modeView == "1")
+        {
+            return QR_SMOKE_RENDER_MODE_VOLUMETRIC;
+        }
+    }
+    return QR_SMOKE_RENDER_MODE_VOLUMETRIC;
+}
+
+}
+
+void VulkanDevice::InitVolumetricSmokePass(
+    const QrInstanceCreateInfo *info, nvrhi::ITexture *blueNoiseTexture)
+{
+    rhiVolumetricSmokePass = std::make_shared<RhiVolumetricSmokePass>();
+    RhiVolumetricSmokePass::CreateInfo smokeInfo;
+    smokeInfo.device = nvrhi->GetDevice();
+    smokeInfo.frameContext = rhiFrameContext.get();
+    smokeInfo.textureTable = rhiTextureTable.get();
+    smokeInfo.lightLayout = rhiRtDirectPass->GetLightLayout();
+    smokeInfo.shaderFolderPath = info->pShaderFolderPath;
+    smokeInfo.print = [this](const char *pMessage) { Print(pMessage); };
+    if (!rhiVolumetricSmokePass->Create(smokeInfo))
+    {
+        rhiVolumetricSmokePass.reset();
+        Print("Warning: RHI: volumetric smoke pass unavailable, using legacy fallback");
+        return;
+    }
+    (void)blueNoiseTexture;
+}
+
+void VulkanDevice::ConnectVolumetricSmokeEnvironment()
+{
+    if (rhiVolumetricSmokePass != nullptr &&
+        rhiProceduralSkyPass != nullptr &&
+        rhiProceduralSkyPass->IsCreated())
+    {
+        rhiVolumetricSmokePass->SetEnvironmentCubemap(
+            rhiProceduralSkyPass->GetEnvironmentTexture(),
+            rhiProceduralSkyPass->GetCubemapSampler());
+    }
 }
 
 void VulkanDevice::WireSurfaceStainPassToRtPasses()
@@ -266,6 +318,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
     , rayCullBackFacingTriangles( info->rayCullBackFacingTriangles )
     , allowGeometryWithSkyFlag( info->allowGeometryWithSkyFlag )
     , rasterizedVertexColorGamma( info->rasterizedVertexColorGamma != 0 )
+    , smokeRenderMode( ResolveDefaultSmokeRenderMode() )
     , previousFrameTime( -1.0 / 60.0 )
     , currentFrameTime( 0 )
 {
@@ -337,6 +390,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                                                        swapchainMaintenance1Enabled, fullScreenExclusiveSupported, win32Hwnd,
                                                        acquireFullScreenExclusiveMode, releaseFullScreenExclusiveMode);
     swapchain->SetPrintFunction([this](const char *message) { Print(message); });
+    swapchain->SetHdrMetadataFunction(setHdrMetadata);
 
     const uint32_t maxSupportedAnisotropy = QueryMaxSupportedAnisotropy(*physDevice);
     worldSamplerManager     = std::make_shared<SamplerManager>(device, kDefaultWorldAnisotropy,
@@ -590,6 +644,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                             {
                                 rhiRtGodRaysPass->SetBlueNoiseTexture(blueNoiseTexture);
                             }
+                            InitVolumetricSmokePass(info, blueNoiseTexture);
                         }
                     }
                 }
@@ -627,6 +682,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                                                              rhiProceduralSkyPass->GetEnvironmentTexture(),
                                                              rhiProceduralSkyPass->GetCubemapSampler());
                     }
+                    ConnectVolumetricSmokeEnvironment();
                 }
 
                 WireSurfaceStainPassToRtPasses();
@@ -683,6 +739,8 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                 frameMode,
                 [this](const char *pMessage) { Print(pMessage); });
 
+            nvrhiFrameSkeleton->SetLightShaftVolumePass(rhiLightShaftVolumePass.get());
+            nvrhiFrameSkeleton->SetVolumetricSmokePass(rhiVolumetricSmokePass.get());
             WireOpticalPassesToSkeleton();
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
             nvrhiFrameSkeleton->SetSurfaceStainPass(rhiSurfaceStainPass.get());
@@ -762,6 +820,7 @@ void VulkanDevice::Destroy() noexcept
     rhiBloomPass.reset();
     rhiRtGodRaysPass.reset();
     rhiLightShaftVolumePass.reset();
+    rhiVolumetricSmokePass.reset();
     rhiGpuParticlePass.reset();
     rhiShadowMapPass.reset();
     rhiUiPass.reset();
@@ -874,6 +933,36 @@ VKAPI_ATTR VkBool32 VKAPI_CALL DebugMessengerCallback(
     return VK_FALSE;
 }
 
+static void AppendExtensionIfSupported(std::vector<const char *> &extensions,
+                                       const std::vector<VkExtensionProperties> &supported,
+                                       const char *name)
+{
+    const bool found = std::any_of(supported.cbegin(), supported.cend(),
+        [name](const VkExtensionProperties &ext)
+        {
+            return !std::strcmp(ext.extensionName, name);
+        });
+    if (found)
+    {
+        extensions.push_back(name);
+    }
+}
+
+static PFN_vkSetHdrMetadataEXT LoadHdrMetadataProcIfEnabled(VkDevice dev,
+                                                            const std::vector<const char *> &enabled)
+{
+    const bool hasExt = std::any_of(enabled.cbegin(), enabled.cend(),
+        [](const char *name)
+        {
+            return !std::strcmp(name, VK_EXT_HDR_METADATA_EXTENSION_NAME);
+        });
+    if (!hasExt)
+    {
+        return nullptr;
+    }
+    return reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(dev, "vkSetHdrMetadataEXT"));
+}
+
 void VulkanDevice::CreateInstance(const QrInstanceCreateInfo &info,
                                   const QrayGpuRequirements &gpuRequirements)
 {
@@ -920,6 +1009,9 @@ void VulkanDevice::CreateInstance(const QrInstanceCreateInfo &info,
     {
         extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
     }
+
+    AppendExtensionIfSupported(extensions, supportedInstanceExtensions,
+                               VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
 
     AppendSurfaceMaintenanceExtensions(extensions, supportedInstanceExtensions, surfaceCapabilities2Supported);
 
@@ -1281,6 +1373,9 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
         deviceExtensions.push_back(swapchainMaintenance1ExtensionName);
     }
 
+    AppendExtensionIfSupported(deviceExtensions, supportedDeviceExtensions,
+                               VK_EXT_HDR_METADATA_EXTENSION_NAME);
+
 #ifdef _WIN32
     if (fullScreenExclusiveExtensionSupported)
     {
@@ -1350,6 +1445,8 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
     {
         InitDeviceExtensionFunctions_DebugUtils(device);
     }
+
+    setHdrMetadata = LoadHdrMetadataProcIfEnabled(device, deviceExtensions);
 }
 
 void VulkanDevice::CreateNvrhiDevice(const QrayGpuRequirements &gpuRequirements)

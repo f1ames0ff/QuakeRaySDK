@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <utility>
 
 #include "QrException.h"
@@ -40,23 +41,6 @@ namespace
     bool AreExtentsEqual(const VkExtent2D &a, const VkExtent2D &b)
     {
         return a.width == b.width && a.height == b.height;
-    }
-
-    VkSurfaceFormatKHR PickSurfaceFormat(const std::vector<VkSurfaceFormatKHR> &availableFormats)
-    {
-        for (const VkFormat wanted : { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB })
-        {
-            const auto match = std::find_if(
-                availableFormats.rbegin(), availableFormats.rend(),
-                [wanted](const VkSurfaceFormatKHR &format) { return format.format == wanted; });
-
-            if (match != availableFormats.rend())
-            {
-                return *match;
-            }
-        }
-
-        return !availableFormats.empty() ? availableFormats.front() : VkSurfaceFormatKHR{};
     }
 
     const char *VkPresentModeName(VkPresentModeKHR mode)
@@ -118,23 +102,11 @@ Swapchain::Swapchain(
     , cachedSurfaceCapsValid(false)
     , cachedIsExtentOptimal(false)
 {
-    uint32_t formatCount = 0;
-    VkResult r = vkGetPhysicalDeviceSurfaceFormatsKHR(physDevice, surface, &formatCount, nullptr);
-    VK_CHECKERROR(r);
-
-    std::vector<VkSurfaceFormatKHR> availableFormats(formatCount);
-    r = vkGetPhysicalDeviceSurfaceFormatsKHR(physDevice, surface, &formatCount, availableFormats.data());
-    VK_CHECKERROR(r);
-
-    if (availableFormats.empty())
-    {
-        throw QrException(QR_GRAPHICS_API_ERROR, "Vulkan surface reported no supported formats");
-    }
-
-    surfaceFormat = PickSurfaceFormat(availableFormats);
+    RefreshSurfaceFormats();
+    SelectActiveSurfaceFormat();
 
     uint32_t presentModeCount = 0;
-    r = vkGetPhysicalDeviceSurfacePresentModesKHR(physDevice, surface, &presentModeCount, nullptr);
+    VkResult r = vkGetPhysicalDeviceSurfacePresentModesKHR(physDevice, surface, &presentModeCount, nullptr);
     VK_CHECKERROR(r);
 
     std::vector<VkPresentModeKHR> presentModes(presentModeCount);
@@ -254,6 +226,131 @@ void Swapchain::SetPrintFunction(PrintFunction pfnPrint)
     print = std::move(pfnPrint);
 }
 
+void Swapchain::SetHdrMetadataFunction(PFN_vkSetHdrMetadataEXT pfnSetHdrMetadata)
+{
+    setHdrMetadata = pfnSetHdrMetadata;
+}
+
+void Swapchain::RefreshSurfaceFormats()
+{
+    uint32_t formatCount = 0;
+    VkResult r = vkGetPhysicalDeviceSurfaceFormatsKHR(physDevice, surface, &formatCount, nullptr);
+    VK_CHECKERROR(r);
+
+    std::vector<VkSurfaceFormatKHR> availableFormats(formatCount);
+    r = vkGetPhysicalDeviceSurfaceFormatsKHR(physDevice, surface, &formatCount, availableFormats.data());
+    VK_CHECKERROR(r);
+
+    if (availableFormats.empty())
+    {
+        throw QrException(QR_GRAPHICS_API_ERROR, "Vulkan surface reported no supported formats");
+    }
+
+    cachedSurfaceFormats = std::move(availableFormats);
+    surfaceHdrSupported = HasHdrSurfaceSupport(cachedSurfaceFormats.data(), cachedSurfaceFormats.size());
+}
+
+void Swapchain::SelectActiveSurfaceFormat()
+{
+    const SwapchainFormatSelection selection = SelectSwapchainSurfaceFormat(
+        cachedSurfaceFormats.data(), cachedSurfaceFormats.size(), requestedHdr.mode);
+    surfaceFormat = selection.surfaceFormat;
+    activeHdrMode = selection.activeMode;
+    surfaceHdrSupported = selection.hdrSupported;
+    hdrRecreatePending = false;
+}
+
+void Swapchain::ApplyHdrMetadata()
+{
+    hdrMetadataDirty = false;
+    if (setHdrMetadata == nullptr || swapchain == VK_NULL_HANDLE ||
+        activeHdrMode != QR_HDR_DISPLAY_MODE_HDR10_PQ)
+    {
+        return;
+    }
+
+    VkHdrMetadataEXT metadata = {};
+    metadata.sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
+    metadata.displayPrimaryRed = { 0.708f, 0.292f };
+    metadata.displayPrimaryGreen = { 0.170f, 0.797f };
+    metadata.displayPrimaryBlue = { 0.131f, 0.046f };
+    metadata.whitePoint = { 0.3127f, 0.3290f };
+    metadata.maxLuminance = requestedHdr.peakBrightnessNits;
+    metadata.minLuminance = 0.001f;
+    metadata.maxContentLightLevel = requestedHdr.peakBrightnessNits;
+    metadata.maxFrameAverageLightLevel = requestedHdr.paperWhiteNits;
+    setHdrMetadata(device, 1, &swapchain, &metadata);
+}
+
+bool Swapchain::SetHdrDisplay(const QrHdrDisplayInfo &info)
+{
+    const QrHdrDisplayMode mode =
+        info.mode <= QR_HDR_DISPLAY_MODE_AUTO ? info.mode : QR_HDR_DISPLAY_MODE_OFF;
+    const float peak = (std::isfinite(info.peakBrightnessNits) && info.peakBrightnessNits > 0.0f)
+        ? std::clamp(info.peakBrightnessNits, 200.0f, 10000.0f)
+        : 1000.0f;
+    const float paperWhite = (std::isfinite(info.paperWhiteNits) && info.paperWhiteNits > 0.0f)
+        ? std::clamp(info.paperWhiteNits, 80.0f, std::min(peak, 1000.0f))
+        : std::min(200.0f, peak);
+
+    const bool changed = requestedHdr.mode != mode ||
+                         std::abs(requestedHdr.peakBrightnessNits - peak) > 0.1f ||
+                         std::abs(requestedHdr.paperWhiteNits - paperWhite) > 0.1f;
+    if (!changed)
+    {
+        return false;
+    }
+
+    requestedHdr = { mode, peak, paperWhite };
+
+    const SwapchainFormatSelection selection = SelectSwapchainSurfaceFormat(
+        cachedSurfaceFormats.data(), cachedSurfaceFormats.size(), requestedHdr.mode);
+    surfaceHdrSupported = selection.hdrSupported;
+
+    const bool formatChanged = selection.surfaceFormat.format != surfaceFormat.format ||
+                               selection.surfaceFormat.colorSpace != surfaceFormat.colorSpace;
+    if (formatChanged)
+    {
+        hdrRecreatePending = true;
+        hdrMetadataDirty = true;
+    }
+    else if (activeHdrMode == QR_HDR_DISPLAY_MODE_HDR10_PQ)
+    {
+        ApplyHdrMetadata();
+    }
+
+    return true;
+}
+
+QrHdrDisplayStatus Swapchain::GetHdrDisplayStatus() const
+{
+    QrHdrDisplayStatus status = {};
+    status.hdrSupported = surfaceHdrSupported ? QR_TRUE : QR_FALSE;
+    status.hdrActive = activeHdrMode != QR_HDR_DISPLAY_MODE_OFF ? QR_TRUE : QR_FALSE;
+    status.activeMode = activeHdrMode;
+    status.peakBrightnessNits = requestedHdr.peakBrightnessNits;
+    status.paperWhiteNits = requestedHdr.paperWhiteNits;
+    return status;
+}
+
+QrHdrDisplayStatus Swapchain::GetEffectiveHdrStatus() const
+{
+    if (!hdrRecreatePending)
+    {
+        return GetHdrDisplayStatus();
+    }
+
+    const SwapchainFormatSelection selection = SelectSwapchainSurfaceFormat(
+        cachedSurfaceFormats.data(), cachedSurfaceFormats.size(), requestedHdr.mode);
+    QrHdrDisplayStatus status = {};
+    status.hdrSupported = selection.hdrSupported ? QR_TRUE : QR_FALSE;
+    status.hdrActive = selection.activeMode != QR_HDR_DISPLAY_MODE_OFF ? QR_TRUE : QR_FALSE;
+    status.activeMode = selection.activeMode;
+    status.peakBrightnessNits = requestedHdr.peakBrightnessNits;
+    status.paperWhiteNits = requestedHdr.paperWhiteNits;
+    return status;
+}
+
 bool Swapchain::WantFullscreenExclusive() const
 {
     return wantFullscreenExclusive && hasFocus && fullScreenExclusiveSupported && !exclusiveDenied;
@@ -320,7 +417,8 @@ bool Swapchain::RecreateIfNeeded(bool allowRecreate)
         surfacePresentWait2Supported && maxFrameLatency > 0 && IsWaitablePresentMode(requestedPresentMode);
     const bool parametersChanged =
         !AreExtentsEqual(requestedExtent, surfaceExtent) || requestedPresentMode != isPresentMode ||
-        usePresentWait2 != wantPresentWait2 || WantFullscreenExclusive() != createdExclusive;
+        usePresentWait2 != wantPresentWait2 || WantFullscreenExclusive() != createdExclusive ||
+        hdrRecreatePending;
 
     const bool forceRecreate = recreateState.BeginAcquire(parametersChanged);
     const bool wasPending = recreatePending;
@@ -418,6 +516,11 @@ SwapchainAcquireTimings Swapchain::AcquireImage(VkSemaphore imageAvailableSemaph
     if (!allowRecreate && recreatePending)
     {
         return timings;
+    }
+
+    if (hdrMetadataDirty)
+    {
+        ApplyHdrMetadata();
     }
 
     PollPresentFences();
@@ -620,7 +723,8 @@ bool Swapchain::TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, boo
         surfacePresentWait2Supported && maxFrameLatency > 0 && IsWaitablePresentMode(mode);
 
     if (!force && AreExtentsEqual(surfaceExtent, newExtent) && isPresentMode == mode &&
-        usePresentWait2 == wantPresentWait2 && WantFullscreenExclusive() == createdExclusive)
+        usePresentWait2 == wantPresentWait2 && WantFullscreenExclusive() == createdExclusive &&
+        !hdrRecreatePending)
     {
         return false;
     }
@@ -635,6 +739,8 @@ bool Swapchain::TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, boo
 
 void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode, VkSwapchainKHR oldSwapchain)
 {
+    RefreshSurfaceFormats();
+    SelectActiveSurfaceFormat();
     isPresentMode = mode;
     surfaceExtent = { newWidth, newHeight };
     currentPresentId = 0;
@@ -772,6 +878,7 @@ void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode
 
     VK_CHECKERROR(r);
     createdExclusive = useExclusive && !exclusiveDenied;
+    ApplyHdrMetadata();
 
     if (oldSwapchain != VK_NULL_HANDLE)
     {

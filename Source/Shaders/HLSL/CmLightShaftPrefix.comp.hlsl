@@ -72,4 +72,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         transmittance *= stepTransmittance;
         lightShaftVolume[cell] = float4(accumulated, transmittance);
     }
+
+    if (params.debugMode == 0u || params.debugMode == 3u)
+    {
+        const float4 clampedVal = float4(accumulated, transmittance);
+        for (int zTail = maxActiveSlice + 1; zTail < (int)params.volumeSizeZ; zTail++)
+        {
+            lightShaftVolume[int3(column, zTail)] = clampedVal;
+        }
+    }
 }

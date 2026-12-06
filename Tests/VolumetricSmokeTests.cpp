@@ -1,0 +1,351 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+
+#include "VolumetricSmoke.h"
+#include "RHI/RhiLightShaftVolumePass.h"
+#include "RHI/RhiRtGodRaysPass.h"
+#include "LightShaftMath.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <vector>
+
+namespace
+{
+
+int g_failures = 0;
+int g_checks = 0;
+
+#define CHECK(condition, ...)                          \
+    do                                                 \
+    {                                                  \
+        g_checks++;                                    \
+        if (!(condition))                              \
+        {                                              \
+            g_failures++;                              \
+            std::printf("FAIL: ");                     \
+            std::printf(__VA_ARGS__);                  \
+            std::printf("\n");                         \
+        }                                              \
+    } while (0)
+
+bool NearlyEqual(float a, float b, float eps = 1e-4f)
+{
+    return std::fabs(a - b) <= eps * (1.0f + std::fabs(a) + std::fabs(b));
+}
+
+QrTransform IdentityTransform()
+{
+    QrTransform t{};
+    t.matrix[0][0] = 1.0f;
+    t.matrix[1][1] = 1.0f;
+    t.matrix[2][2] = 1.0f;
+    return t;
+}
+
+struct SmokeVertexSpec
+{
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float age01 = 0.0f;
+    float radius = 0.0f;
+    float seed = 0.0f;
+    float alpha = 0.0f;
+    float density = 0.0f;
+    float cornerX = 0.0f;
+    float cornerY = 0.0f;
+    uint32_t packedColor = 0u;
+    uint32_t cluster = 0u;
+};
+
+QrVertex MakeSmokeVertex(const SmokeVertexSpec &s)
+{
+    QrVertex v{};
+    v.position[0] = s.x;
+    v.position[1] = s.y;
+    v.position[2] = s.z;
+    v.normal[0] = s.age01;
+    v.normal[1] = s.radius;
+    v.normal[2] = s.seed;
+    v.texCoord[0] = s.cornerX;
+    v.texCoord[1] = s.cornerY;
+    v.texCoordLayer1[0] = s.alpha;
+    v.texCoordLayer1[1] = s.density;
+    v.packedColor = s.packedColor;
+    v.cluster = s.cluster;
+    return v;
+}
+
+void AppendQuadVertices(std::vector<QrVertex> &verts, SmokeVertexSpec spec)
+{
+    spec.cornerX = -1.0f; spec.cornerY = -1.0f; verts.push_back(MakeSmokeVertex(spec));
+    spec.cornerX = 1.0f;  spec.cornerY = -1.0f; verts.push_back(MakeSmokeVertex(spec));
+    spec.cornerX = 1.0f;  spec.cornerY = 1.0f;  verts.push_back(MakeSmokeVertex(spec));
+    spec.cornerX = -1.0f; spec.cornerY = 1.0f;  verts.push_back(MakeSmokeVertex(spec));
+}
+
+void TestStructLayouts()
+{
+    CHECK(qray::MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS == 1024u, "MAX_ACTIVE_VOLUMETRIC_SMOKE_PUFFS must be 1024");
+    CHECK(sizeof(qray::VolumetricSmokePuff) == 80, "VolumetricSmokePuff must be 80 bytes");
+    CHECK(sizeof(qray::VolumetricSmokeLit) == 128, "VolumetricSmokeLit must be 128 bytes");
+    CHECK(sizeof(qray::VolumetricSmokeParams) == 80, "VolumetricSmokeParams must be 80 bytes");
+    CHECK(sizeof(qray::RhiLightShaftVolumePass::Params) == 9424, "RhiLightShaftVolumePass::Params must be 9424 bytes");
+    CHECK(sizeof(qray::RhiRtGodRaysPass::Params) == 9424, "RhiRtGodRaysPass::Params must be 9424 bytes");
+}
+
+void TestIndexedQuadExtraction()
+{
+    std::vector<QrVertex> verts;
+    AppendQuadVertices(verts, { 1.0f, 2.0f, -5.0f, 0.25f, 1.5f, 7.25f, 0.8f, 1.2f, 0.f, 0.f, 0xFF336699u, 12u });
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+
+    QrRasterizedGeometryUploadInfo info{};
+    info.pVertices = verts.data();
+    info.vertexCount = static_cast<uint32_t>(verts.size());
+    info.pIndices = indices;
+    info.indexCount = 6;
+    info.transform = IdentityTransform();
+    info.smokeNoise = { { 0.4f, 0.8f, 1.6f, 0.9f } };
+    info.smokeLook = { { 0.35f, 0.25f, 1.4f, 1.3f } };
+
+    std::vector<qray::VolumetricSmokePuff> puffs;
+    qray::ExtractVolumetricSmokePuffs(info, 99u, puffs);
+
+    CHECK(puffs.size() == 1, "Indexed 4-vertex quad must produce exactly 1 puff");
+    if (puffs.size() == 1)
+    {
+        CHECK(NearlyEqual(puffs[0].centerRadius[0], 1.0f), "center x");
+        CHECK(NearlyEqual(puffs[0].centerRadius[1], 2.0f), "center y");
+        CHECK(NearlyEqual(puffs[0].centerRadius[2], -5.0f), "center z");
+        CHECK(NearlyEqual(puffs[0].centerRadius[3], 1.5f), "radius");
+        CHECK(NearlyEqual(puffs[0].ageSeedAlphaDens[0], 0.25f), "age01");
+        CHECK(NearlyEqual(puffs[0].ageSeedAlphaDens[1], 7.25f), "seed");
+        CHECK(NearlyEqual(puffs[0].ageSeedAlphaDens[2], 0.8f), "alpha");
+        CHECK(NearlyEqual(puffs[0].ageSeedAlphaDens[3], 1.2f), "density");
+        CHECK(puffs[0].packedColor == 0xFF336699u, "packedColor");
+        CHECK(puffs[0].cluster == 12u, "cluster");
+        CHECK(puffs[0].textureIndex == 99u, "textureIndex");
+    }
+}
+
+void TestNonIndexedAndTransformScaling()
+{
+    const SmokeVertexSpec base{ 1.0f, 0.0f, 2.0f, 0.1f, 0.5f, 3.0f, 0.7f, 1.0f, 0.f, 0.f, 0x00112233u, 5u };
+    std::vector<QrVertex> corners;
+    AppendQuadVertices(corners, base);
+    const std::vector<QrVertex> verts = { corners[0], corners[1], corners[2], corners[0], corners[2], corners[3] };
+
+    QrTransform xform = IdentityTransform();
+    xform.matrix[0][0] = 2.0f;
+    xform.matrix[1][1] = 3.0f;
+    xform.matrix[2][2] = 1.0f;
+    xform.matrix[0][3] = 10.0f;
+    xform.matrix[1][3] = -4.0f;
+    xform.matrix[2][3] = 1.0f;
+
+    QrRasterizedGeometryUploadInfo info{};
+    info.pVertices = verts.data();
+    info.vertexCount = static_cast<uint32_t>(verts.size());
+    info.transform = xform;
+
+    std::vector<qray::VolumetricSmokePuff> puffs;
+    qray::ExtractVolumetricSmokePuffs(info, 4u, puffs);
+
+    CHECK(puffs.size() == 1, "RGB-only packedColor with 0x00 alpha and 6-vert quad must extract 1 puff");
+    if (puffs.size() == 1)
+    {
+        CHECK(NearlyEqual(puffs[0].centerRadius[0], 12.0f), "transformed center x");
+        CHECK(NearlyEqual(puffs[0].centerRadius[1], -4.0f), "transformed center y");
+        CHECK(NearlyEqual(puffs[0].centerRadius[2], 3.0f), "transformed center z");
+        CHECK(NearlyEqual(puffs[0].centerRadius[3], 1.5f), "radius scaled by max column scale 3.0");
+        CHECK(puffs[0].lookParams[3] > 0.0f, "zero smokeLook defaults cleanly");
+    }
+}
+
+void TestFilteringNegativeZeroAndCap()
+{
+    const float negZero = -0.0f;
+    const float nanVal = std::numeric_limits<float>::quiet_NaN();
+
+    std::vector<QrVertex> verts = {
+        MakeSmokeVertex({ +0.0f, 0.0f, -3.0f, 0.2f, 1.0f, 1.0f, 0.5f, 1.0f, -1.0f, -1.0f, 0xFFFFFFFFu, 1u }),
+        MakeSmokeVertex({ negZero, 0.0f, -3.0f, 0.2f, 1.0f, 1.0f, 0.5f, 1.0f, 1.0f, 1.0f, 0xFFFFFFFFu, 1u }),
+        MakeSmokeVertex({ 1.0f, 0.0f, -3.0f, 1.0f, 1.0f, 2.0f, 0.5f, 1.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 1u }),
+        MakeSmokeVertex({ 2.0f, 0.0f, -3.0f, 0.2f, 0.0f, 3.0f, 0.5f, 1.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 1u }),
+        MakeSmokeVertex({ nanVal, 0.0f, -3.0f, 0.2f, 1.0f, 4.0f, 0.5f, 1.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 1u }),
+        MakeSmokeVertex({ 3.0f, 0.0f, -3.0f, 0.2f, 1.0f, 5.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0xFFFFFFFFu, 1u }),
+    };
+
+    QrRasterizedGeometryUploadInfo info{};
+    info.pVertices = verts.data();
+    info.vertexCount = static_cast<uint32_t>(verts.size());
+    info.transform = IdentityTransform();
+
+    std::vector<qray::VolumetricSmokePuff> puffs;
+    qray::ExtractVolumetricSmokePuffs(info, 0u, puffs);
+    CHECK(puffs.size() == 1, "Filtering drops expired/zero/NaN puffs and deduplicates -0.0f");
+
+    std::vector<QrVertex> manyVerts;
+    manyVerts.reserve(qray::MAX_VOLUMETRIC_SMOKE_PUFFS + 64u);
+    for (uint32_t i = 0; i < qray::MAX_VOLUMETRIC_SMOKE_PUFFS + 64u; i++)
+    {
+        manyVerts.push_back(MakeSmokeVertex({
+            static_cast<float>(i), 0.0f, -5.0f, 0.2f, 1.0f, static_cast<float>(i), 0.5f, 1.0f,
+            0.0f, 0.0f, 0xFFFFFFFFu, 1u }));
+    }
+
+    puffs.clear();
+    info.pVertices = manyVerts.data();
+    info.vertexCount = static_cast<uint32_t>(manyVerts.size());
+    qray::ExtractVolumetricSmokePuffs(info, 0u, puffs);
+    CHECK(puffs.size() == qray::MAX_VOLUMETRIC_SMOKE_PUFFS, "Extraction caps at MAX_VOLUMETRIC_SMOKE_PUFFS");
+}
+
+void TestCompactVolumetricSmokePuffs()
+{
+    std::vector<qray::VolumetricSmokePuff> trail;
+    trail.reserve(241u);
+    for (uint32_t i = 0u; i < 240u; i++)
+    {
+        qray::VolumetricSmokePuff p{};
+        p.centerRadius[0] = 1.0f + 0.03f * float(i);
+        p.centerRadius[1] = 0.0f;
+        p.centerRadius[2] = -5.0f;
+        p.centerRadius[3] = 0.40f;
+        p.ageSeedAlphaDens[0] = 0.2f;
+        p.ageSeedAlphaDens[1] = 0.1f + 0.37f * float(i);
+        p.ageSeedAlphaDens[2] = 0.9f;
+        p.ageSeedAlphaDens[3] = 1.5f;
+        p.packedColor = 0xFF808080u;
+        trail.push_back(p);
+    }
+
+    std::vector<qray::VolumetricSmokePuff> compacted;
+    qray::CompactVolumetricSmokePuffs(trail.data(), static_cast<uint32_t>(trail.size()), compacted);
+    CHECK(compacted.size() >= 45u && compacted.size() <= 112u,
+          "Tight rocket trail preserves close spacing (~0.30*r) for smooth froxel splatting");
+
+    float maxDens = 0.0f;
+    for (const auto &p : compacted)
+    {
+        maxDens = std::max(maxDens, p.ageSeedAlphaDens[3]);
+    }
+    CHECK(maxDens > 1.5f && maxDens <= 3.2f,
+          "Compaction applies bounded density compensation");
+
+    qray::VolumetricSmokePuff distant = trail.front();
+    distant.centerRadius[0] = 25.0f;
+    distant.ageSeedAlphaDens[1] = 999.0f;
+    trail.push_back(distant);
+
+    std::vector<qray::VolumetricSmokePuff> compactedPlusDistant;
+    qray::CompactVolumetricSmokePuffs(trail.data(), static_cast<uint32_t>(trail.size()), compactedPlusDistant);
+    CHECK(compactedPlusDistant.size() == compacted.size() + 1u,
+          "Adding distant puff preserves existing compacted puffs");
+
+    bool nearIdentical = compactedPlusDistant.size() == compacted.size() + 1u;
+    if (nearIdentical)
+    {
+        for (size_t i = 0; i < compacted.size(); i++)
+        {
+            if (!NearlyEqual(compactedPlusDistant[i].centerRadius[0], compacted[i].centerRadius[0]) ||
+                !NearlyEqual(compactedPlusDistant[i].ageSeedAlphaDens[1], compacted[i].ageSeedAlphaDens[1]))
+            {
+                nearIdentical = false;
+                break;
+            }
+        }
+    }
+    CHECK(nearIdentical, "Existing compacted positions and seeds remain temporally stable");
+}
+
+void TestVolumetricSmokeCameraFar()
+{
+    CHECK(qray::kVolumetricSmokeMinVolumeFarMeters >= 50.0f,
+          "Volumetric smoke minimum volume far floor is at least 50m");
+    CHECK(qray::ResolveVolumetricCameraFar(false, 2.5f, 0.01f, 500.0f, false, true) >= 50.0f,
+          "Volumetric smoke extends volumetricCameraFar to >= 50m even with small explicit far and no light shafts");
+    CHECK(NearlyEqual(qray::ResolveVolumetricCameraFar(false, 16.0f, 0.01f, 500.0f, true, true), 50.0f),
+          "Volumetric smoke overrides 16m floor up to 50m floor");
+    CHECK(NearlyEqual(qray::ResolveVolumetricCameraFar(false, 80.0f, 0.01f, 500.0f, false, true), 80.0f),
+          "Explicit >50m volumetricFar is preserved");
+    CHECK(NearlyEqual(qray::ResolveVolumetricCameraFar(false, 0.0f, 0.01f, 500.0f, false, false), 2.5f),
+          "Without volumetric smoke or shafts, legacy fallback stays at 2.5m");
+}
+
+void TestExplicitZeroSmokeParams()
+{
+    const QrVertex vert = MakeSmokeVertex({ 0.0f, 0.0f, -5.0f, 0.25f, 1.0f, 2.0f, 0.8f, 1.5f, 0.0f, 0.0f, 0xFFFFFFFFu, 1u });
+
+    QrRasterizedGeometryUploadInfo infoZeroLook{};
+    infoZeroLook.pVertices = &vert;
+    infoZeroLook.vertexCount = 1;
+    infoZeroLook.transform = IdentityTransform();
+    infoZeroLook.smokeNoise = { { 0.0f, 0.0f, 0.0f, 0.0f } };
+    infoZeroLook.smokeLook = { { 0.0f, 0.0f, 2.0f, 0.0f } };
+
+    std::vector<qray::VolumetricSmokePuff> puffs;
+    qray::ExtractVolumetricSmokePuffs(infoZeroLook, 0u, puffs);
+    CHECK(puffs.size() == 1, "Explicit host lookParams extracts 1 puff");
+    if (puffs.size() == 1)
+    {
+        CHECK(NearlyEqual(puffs[0].noiseParams[0], 0.0f), "explicit zero shape preserved");
+        CHECK(NearlyEqual(puffs[0].noiseParams[1], 0.0f), "explicit zero medium preserved");
+        CHECK(NearlyEqual(puffs[0].noiseParams[2], 0.0f), "explicit zero detail preserved");
+        CHECK(NearlyEqual(puffs[0].noiseParams[3], 0.0f), "explicit zero wind preserved");
+        CHECK(NearlyEqual(puffs[0].lookParams[0], 0.0f), "explicit zero displace preserved");
+        CHECK(NearlyEqual(puffs[0].lookParams[1], 0.0f), "explicit zero breakup preserved");
+        CHECK(NearlyEqual(puffs[0].lookParams[2], 2.0f), "explicit edgePower preserved");
+        CHECK(NearlyEqual(puffs[0].lookParams[3], 0.0f), "explicit zero edgeGain preserved");
+    }
+
+    puffs.clear();
+    QrRasterizedGeometryUploadInfo infoZeroNoiseCh{};
+    infoZeroNoiseCh.pVertices = &vert;
+    infoZeroNoiseCh.vertexCount = 1;
+    infoZeroNoiseCh.transform = IdentityTransform();
+    infoZeroNoiseCh.smokeNoise = { { 0.0f, 4.0f, 0.0f, 0.2f } };
+    infoZeroNoiseCh.smokeLook = { { 1.0f, 0.25f, 2.0f, 1.0f } };
+    qray::ExtractVolumetricSmokePuffs(infoZeroNoiseCh, 0u, puffs);
+    CHECK(puffs.size() == 1, "Mixed noise channels extract 1 puff");
+    if (puffs.size() == 1)
+    {
+        CHECK(NearlyEqual(puffs[0].noiseParams[0], 0.0f), "shape stays 0 while medium is 4");
+        CHECK(NearlyEqual(puffs[0].noiseParams[1], 4.0f), "medium stays 4");
+        CHECK(NearlyEqual(puffs[0].noiseParams[2], 0.0f), "detail stays 0 while medium is 4");
+    }
+}
+
+}
+
+int main()
+{
+    TestStructLayouts();
+    TestIndexedQuadExtraction();
+    TestNonIndexedAndTransformScaling();
+    TestFilteringNegativeZeroAndCap();
+    TestCompactVolumetricSmokePuffs();
+    TestVolumetricSmokeCameraFar();
+    TestExplicitZeroSmokeParams();
+
+    std::printf("VolumetricSmokeTests: %d checks, %d failures\n", g_checks, g_failures);
+    return g_failures == 0 ? 0 : 1;
+}

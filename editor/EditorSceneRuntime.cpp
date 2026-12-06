@@ -48,6 +48,16 @@ void EmitLog(const EditorRuntimeLogFn &log, const std::string &msg)
     }
 }
 
+void ClearSurfaceEmissionIfSuppressedOrUnmasked(bool suppressBaseSurfaceEmission,
+                                                bool hasValidMaterialEmission,
+                                                QrGeometryUploadInfo &upload)
+{
+    if (suppressBaseSurfaceEmission || !hasValidMaterialEmission)
+    {
+        upload.defaultEmission = 0.0f;
+    }
+}
+
 void BuildFullbrightRmeAndEmission(const EditorTexture &texture, std::vector<uint8_t> &outRme,
                                    EditorMaterialEmission &outEmission)
 {
@@ -1009,6 +1019,7 @@ bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,
     }
     levelEffects = GenerateLavaHeatEffectsFromScene(scene);
     hasSavedEffects = false;
+    mediumVolumesDirty = true;
     return true;
 }
 
@@ -1120,6 +1131,7 @@ void EditorSceneRuntime::ApplyMaterialsDocuments(const EditorMaterialsDocument &
     {
         *outInherited = inherited;
     }
+    mediumVolumesDirty = true;
 }
 
 int EditorSceneRuntime::ApplyConfigText(const std::string &text)
@@ -1763,6 +1775,13 @@ bool EditorSceneRuntime::UploadSurfaceGeometry(QrInstance instance, const Editor
     {
         upload.flags |= QR_GEOMETRY_UPLOAD_TURB_WARP_BIT;
     }
+    const EditorTexture *surfaceTex =
+        (surface.texture >= 0 && size_t(surface.texture) < scene.textures.size())
+            ? &scene.textures[size_t(surface.texture)]
+            : nullptr;
+    ApplyEditorWaterTextureDefaults(effectiveParams, surfaceTex, upload);
+    ClearSurfaceEmissionIfSuppressedOrUnmasked(emissionMode.suppressBaseSurfaceEmission,
+                                               MaterialEmissionOf(material).valid, upload);
     if (emissionMode.emitRayOnly)
     {
         upload.flags |= QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
@@ -1887,6 +1906,7 @@ bool EditorSceneRuntime::UploadStaticGeometry(QrInstance instance, const EditorA
     if (submitResult == QR_SUCCESS)
     {
         materialBakes.EndPass(instance);
+        UploadMediumVolumes(instance, nullptr, log);
     }
 
     EmitLog(log, "material bakes: " + std::to_string(materialBakes.Count()));
@@ -2548,6 +2568,16 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
                                            EditorFrameParams &outFrameParams,
                                            QrDrawFrameInfo &ioDraw) const
 {
+    if (instance != nullptr)
+    {
+        const QrHdrDisplayInfo hdrInfo = {
+            static_cast<QrHdrDisplayMode>(std::clamp(settings.hdrDisplayMode, 0, 3)),
+            settings.hdrPeakNits,
+            settings.hdrPaperWhiteNits
+        };
+        qrSetHdrDisplay(instance, &hdrInfo);
+    }
+
     float toSun[3] = {};
     float toMoon[3] = {};
     float celestialRotRad = 0.0f;
@@ -2583,6 +2613,10 @@ void EditorSceneRuntime::PopulateDrawFrame(QrInstance instance, const float view
     ioDraw.pBloomParams = &outFrameParams.bloom;
     ioDraw.pIlluminationParams = &outFrameParams.illumination;
     ioDraw.forceAntiFirefly = outFrameParams.antifirefly;
+    if (outFrameParams.disableEyeAdaptation != 0)
+    {
+        ioDraw.disableEyeAdaptation = 1;
+    }
     ioDraw.pRenderResolutionParams = &outFrameParams.resolution;
     ioDraw.postEffectParams = outFrameParams.postEffects;
 }
@@ -2725,6 +2759,874 @@ void UploadSceneVectorFieldVolumes(QrInstance instance,
                             gpuVolumes.empty() ? nullptr : gpuVolumes.data());
 }
 
+struct MediumLeafInfo
+{
+    int32_t leaf = -1;
+    int32_t tag = 0;
+    float minU[3] = {};
+    float maxU[3] = {};
+};
+
+struct MediumSurfaceSample
+{
+    float centroid[3] = {};
+    float normal[3] = {};
+    float minU[3] = {};
+    float maxU[3] = {};
+};
+
+struct TaggedMediumBox
+{
+    std::string materialName;
+    const EditorMaterialParams *params = nullptr;
+    bool surfaceIsOpaque = true;
+    float minU[3] = {};
+    float maxU[3] = {};
+};
+
+struct MediumLeafCache
+{
+    bool hasIdentity = false;
+    std::vector<MediumLeafInfo> leaves;
+    std::vector<int32_t> leafToIdx;
+    std::vector<bool> claimed;
+};
+
+bool EqualsIgnoreCaseRuntime(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+    {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); i++)
+    {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i])))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool HasIdentityLiquidLeafBounds(const EditorScene &scene)
+{
+    const EditorWorldClusters &wc = scene.worldClusters;
+    return !scene.nodes.empty() && wc.numLeafs > 1u &&
+           wc.leafCluster.size() == size_t(wc.numLeafs) &&
+           wc.mins.size() == size_t(wc.numLeafs) + 1u &&
+           wc.maxs.size() == wc.mins.size() &&
+           wc.flags.size() == wc.mins.size();
+}
+
+bool IsValidIdentityLiquidLeaf(const EditorScene &scene, int32_t leaf, MediumLeafInfo &outInfo)
+{
+    const EditorWorldClusters &wc = scene.worldClusters;
+    if (leaf <= 0 || uint32_t(leaf) >= wc.numLeafs ||
+        wc.leafCluster[size_t(leaf)] != uint32_t(leaf) ||
+        (wc.flags[size_t(leaf)] & QR_WORLD_CLUSTER_LIQUID_BIT) == 0u)
+    {
+        return false;
+    }
+    const QrFloat3D &mn = wc.mins[size_t(leaf)];
+    const QrFloat3D &mx = wc.maxs[size_t(leaf)];
+    for (int axis = 0; axis < 3; axis++)
+    {
+        if (mx.data[axis] - mn.data[axis] < 1.0f)
+        {
+            return false;
+        }
+        outInfo.minU[axis] = mn.data[axis];
+        outInfo.maxU[axis] = mx.data[axis];
+    }
+    outInfo.leaf = leaf;
+    outInfo.tag = size_t(leaf) < wc.contents.size() ? wc.contents[size_t(leaf)] : 0;
+    return true;
+}
+
+MediumLeafCache CollectAllLiquidLeaves(const EditorScene &scene)
+{
+    MediumLeafCache cache;
+    cache.hasIdentity = HasIdentityLiquidLeafBounds(scene);
+    if (!cache.hasIdentity)
+    {
+        return cache;
+    }
+
+    const uint32_t numLeafs = scene.worldClusters.numLeafs;
+    cache.leafToIdx.assign(numLeafs, -1);
+    for (uint32_t leaf = 1u; leaf < numLeafs; leaf++)
+    {
+        MediumLeafInfo info;
+        if (IsValidIdentityLiquidLeaf(scene, int32_t(leaf), info))
+        {
+            cache.leafToIdx[leaf] = int32_t(cache.leaves.size());
+            cache.leaves.push_back(info);
+        }
+    }
+    cache.claimed.assign(cache.leaves.size(), false);
+    return cache;
+}
+
+bool TryProbeLeafAlongDir(const EditorScene &scene, const float centroid[3], const float dir[3],
+                          const std::vector<int32_t> &leafToIdx, int32_t &outIdx)
+{
+    static constexpr float kOffsets[3] = { 2.0f, 8.0f, 20.0f };
+    if (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2] < 1e-6f)
+    {
+        return false;
+    }
+    for (float ofs : kOffsets)
+    {
+        const float pt[3] = {
+            centroid[0] + dir[0] * ofs,
+            centroid[1] + dir[1] * ofs,
+            centroid[2] + dir[2] * ofs,
+        };
+        const int32_t leaf = FindEditorSceneLeafAtPoint(scene, pt);
+        if (leaf > 0 && size_t(leaf) < leafToIdx.size() && leafToIdx[size_t(leaf)] >= 0)
+        {
+            outIdx = leafToIdx[size_t(leaf)];
+            return true;
+        }
+    }
+    return false;
+}
+
+int32_t ProbeFaceLiquidLeaf(const EditorScene &scene, const MediumSurfaceSample &sample,
+                            const MediumLeafCache &cache)
+{
+    if (!cache.hasIdentity)
+    {
+        return -1;
+    }
+    const float dirs[3][3] = {
+        { -sample.normal[0], -sample.normal[1], -sample.normal[2] },
+        { 0.0f, 0.0f, -1.0f },
+        { sample.normal[0], sample.normal[1], sample.normal[2] },
+    };
+    int32_t idx = -1;
+    for (const auto &dir : dirs)
+    {
+        if (TryProbeLeafAlongDir(scene, sample.centroid, dir, cache.leafToIdx, idx))
+        {
+            return idx;
+        }
+    }
+    return -1;
+}
+
+bool BoxesShareFaceOrOverlap(const float aMin[3], const float aMax[3],
+                             const float bMin[3], const float bMax[3])
+{
+    int32_t overlapAxes = 0;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float lo = std::max(aMin[axis], bMin[axis]);
+        const float hi = std::min(aMax[axis], bMax[axis]);
+        if (hi + 2.0f < lo)
+        {
+            return false;
+        }
+        if (hi - lo >= 1.0f)
+        {
+            overlapAxes++;
+        }
+    }
+    return overlapAxes >= 2;
+}
+
+void FloodFillLiquidLeaves(const std::vector<int32_t> &seedIndices, MediumLeafCache &cache,
+                           const std::string &materialName, const EditorMaterialParams &params,
+                           bool surfaceIsOpaque, std::vector<TaggedMediumBox> &outBoxes)
+{
+    std::vector<int32_t> queue;
+    for (int32_t seed : seedIndices)
+    {
+        if (seed >= 0 && size_t(seed) < cache.claimed.size() && !cache.claimed[size_t(seed)])
+        {
+            cache.claimed[size_t(seed)] = true;
+            queue.push_back(seed);
+        }
+    }
+
+    for (size_t q = 0; q < queue.size(); q++)
+    {
+        const MediumLeafInfo &cur = cache.leaves[size_t(queue[q])];
+        TaggedMediumBox box;
+        box.materialName = materialName;
+        box.params = &params;
+        box.surfaceIsOpaque = surfaceIsOpaque;
+        std::copy_n(cur.minU, 3, box.minU);
+        std::copy_n(cur.maxU, 3, box.maxU);
+        outBoxes.push_back(std::move(box));
+
+        for (size_t next = 0; next < cache.leaves.size(); next++)
+        {
+            if (cache.claimed[next] || cache.leaves[next].tag != cur.tag)
+            {
+                continue;
+            }
+            if (BoxesShareFaceOrOverlap(cur.minU, cur.maxU, cache.leaves[next].minU,
+                                        cache.leaves[next].maxU))
+            {
+                cache.claimed[next] = true;
+                queue.push_back(int32_t(next));
+            }
+        }
+    }
+}
+
+void ComputePolygonSample(const float *const *pts, size_t count, const float hintNormal[3],
+                          MediumSurfaceSample &outSample)
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        outSample.minU[axis] = pts[0][axis];
+        outSample.maxU[axis] = pts[0][axis];
+        outSample.centroid[axis] = 0.0f;
+    }
+    for (size_t i = 0; i < count; i++)
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            outSample.minU[axis] = std::min(outSample.minU[axis], pts[i][axis]);
+            outSample.maxU[axis] = std::max(outSample.maxU[axis], pts[i][axis]);
+            outSample.centroid[axis] += pts[i][axis];
+        }
+    }
+    const float invCount = 1.0f / float(count);
+    for (int axis = 0; axis < 3; axis++)
+    {
+        outSample.centroid[axis] *= invCount;
+        outSample.normal[axis] = hintNormal[axis];
+    }
+    const float nLenSq = outSample.normal[0] * outSample.normal[0] +
+                         outSample.normal[1] * outSample.normal[1] +
+                         outSample.normal[2] * outSample.normal[2];
+    if (nLenSq < 1e-6f && count >= 3u)
+    {
+        const float e1[3] = { pts[1][0] - pts[0][0], pts[1][1] - pts[0][1], pts[1][2] - pts[0][2] };
+        const float e2[3] = { pts[2][0] - pts[0][0], pts[2][1] - pts[0][1], pts[2][2] - pts[0][2] };
+        outSample.normal[0] = e1[1] * e2[2] - e1[2] * e2[1];
+        outSample.normal[1] = e1[2] * e2[0] - e1[0] * e2[2];
+        outSample.normal[2] = e1[0] * e2[1] - e1[1] * e2[0];
+        const float len = std::sqrt(outSample.normal[0] * outSample.normal[0] +
+                                    outSample.normal[1] * outSample.normal[1] +
+                                    outSample.normal[2] * outSample.normal[2]);
+        if (len > 1e-5f)
+        {
+            outSample.normal[0] /= len;
+            outSample.normal[1] /= len;
+            outSample.normal[2] /= len;
+        }
+    }
+}
+
+void ExtractSurfaceFaceSamples(const EditorSurface &surface,
+                               std::vector<MediumSurfaceSample> &outSamples)
+{
+    outSamples.clear();
+    if (!surface.faces.empty())
+    {
+        std::vector<const float *> ptrs;
+        for (const EditorSurfaceFace &face : surface.faces)
+        {
+            if (face.positions.size() < 3u)
+            {
+                continue;
+            }
+            ptrs.resize(face.positions.size());
+            for (size_t i = 0; i < face.positions.size(); i++)
+            {
+                ptrs[i] = face.positions[i].data;
+            }
+            MediumSurfaceSample sample;
+            ComputePolygonSample(ptrs.data(), ptrs.size(), face.normal, sample);
+            outSamples.push_back(sample);
+        }
+        return;
+    }
+
+    const float zeroHint[3] = {};
+    for (size_t i = 0; i + 2u < surface.indices.size(); i += 3u)
+    {
+        const uint32_t i0 = surface.indices[i];
+        const uint32_t i1 = surface.indices[i + 1u];
+        const uint32_t i2 = surface.indices[i + 2u];
+        if (i0 >= surface.vertices.size() || i1 >= surface.vertices.size() ||
+            i2 >= surface.vertices.size())
+        {
+            continue;
+        }
+        const float *triPtrs[3] = {
+            surface.vertices[i0].position,
+            surface.vertices[i1].position,
+            surface.vertices[i2].position,
+        };
+        MediumSurfaceSample sample;
+        ComputePolygonSample(triPtrs, 3u, zeroHint, sample);
+        outSamples.push_back(sample);
+    }
+}
+
+bool TryMergeCoplanarPair(const TaggedMediumBox &a, const TaggedMediumBox &b, TaggedMediumBox &out)
+{
+    if (!EqualsIgnoreCaseRuntime(a.materialName, b.materialName) ||
+        a.surfaceIsOpaque != b.surfaceIsOpaque)
+    {
+        return false;
+    }
+    for (int mergeAxis = 0; mergeAxis < 3; mergeAxis++)
+    {
+        bool otherMatch = true;
+        for (int axis = 0; axis < 3; axis++)
+        {
+            if (axis == mergeAxis)
+            {
+                continue;
+            }
+            if (std::fabs(a.minU[axis] - b.minU[axis]) > 1.0f ||
+                std::fabs(a.maxU[axis] - b.maxU[axis]) > 1.0f)
+            {
+                otherMatch = false;
+                break;
+            }
+        }
+        if (!otherMatch)
+        {
+            continue;
+        }
+        const float gapLo = std::max(a.minU[mergeAxis], b.minU[mergeAxis]);
+        const float gapHi = std::min(a.maxU[mergeAxis], b.maxU[mergeAxis]);
+        if (gapLo <= gapHi + 1.0f)
+        {
+            out = a;
+            for (int axis = 0; axis < 3; axis++)
+            {
+                out.minU[axis] = std::min(a.minU[axis], b.minU[axis]);
+                out.maxU[axis] = std::max(a.maxU[axis], b.maxU[axis]);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+void MergeCoplanarBoxes(std::vector<TaggedMediumBox> &boxes)
+{
+    bool changed = true;
+    while (changed)
+    {
+        changed = false;
+        for (size_t i = 0; i < boxes.size(); i++)
+        {
+            for (size_t j = i + 1u; j < boxes.size();)
+            {
+                TaggedMediumBox merged;
+                if (TryMergeCoplanarPair(boxes[i], boxes[j], merged))
+                {
+                    boxes[i] = std::move(merged);
+                    boxes.erase(boxes.begin() + ptrdiff_t(j));
+                    changed = true;
+                }
+                else
+                {
+                    j++;
+                }
+            }
+        }
+    }
+}
+
+bool HitDownwardTriangleZ(float px, float py, float maxZ,
+                          const float v0[3], const float v1[3], const float v2[3],
+                          float &outHitZ)
+{
+    const float d0 = (v1[0] - v0[0]) * (py - v0[1]) - (v1[1] - v0[1]) * (px - v0[0]);
+    const float d1 = (v2[0] - v1[0]) * (py - v1[1]) - (v2[1] - v1[1]) * (px - v1[0]);
+    const float d2 = (v0[0] - v2[0]) * (py - v2[1]) - (v0[1] - v2[1]) * (px - v2[0]);
+    const float area = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0]);
+    if (std::fabs(area) <= 1e-6f)
+    {
+        return false;
+    }
+    const bool allPos = (d0 >= -1e-4f && d1 >= -1e-4f && d2 >= -1e-4f);
+    const bool allNeg = (d0 <= 1e-4f && d1 <= 1e-4f && d2 <= 1e-4f);
+    if (!allPos && !allNeg)
+    {
+        return false;
+    }
+    const float invArea = 1.0f / area;
+    const float z = (d1 * v0[2] + d2 * v1[2] + d0 * v2[2]) * invArea;
+    if (z >= maxZ)
+    {
+        return false;
+    }
+    outHitZ = z;
+    return true;
+}
+
+bool RaycastSurfaceFloorZ(const EditorSurface &surface, float px, float py, float maxZ,
+                          float &ioBestZ, bool &ioHasHit)
+{
+    bool updated = false;
+    for (size_t i = 0; i + 2u < surface.indices.size(); i += 3u)
+    {
+        const uint32_t i0 = surface.indices[i];
+        const uint32_t i1 = surface.indices[i + 1u];
+        const uint32_t i2 = surface.indices[i + 2u];
+        if (i0 >= surface.vertices.size() || i1 >= surface.vertices.size() ||
+            i2 >= surface.vertices.size())
+        {
+            continue;
+        }
+        float z = 0.0f;
+        if (HitDownwardTriangleZ(px, py, maxZ, surface.vertices[i0].position,
+                                 surface.vertices[i1].position, surface.vertices[i2].position, z))
+        {
+            if (!ioHasHit || z > ioBestZ)
+            {
+                ioBestZ = z;
+                ioHasHit = true;
+                updated = true;
+            }
+        }
+    }
+    return updated;
+}
+
+struct MediumFallbackCtx
+{
+    const EditorScene &scene;
+    const EditorMaterialTable &materials;
+    size_t surfaceIndex = 0;
+    const std::string &matName;
+    const EditorMaterialParams &params;
+    bool surfaceIsOpaque = true;
+};
+
+struct MediumVerticalProbe
+{
+    float px = 0.0f;
+    float py = 0.0f;
+    float maxZ = 0.0f;
+};
+
+bool RaycastSceneFloorDown(const MediumFallbackCtx &ctx, const MediumVerticalProbe &probe,
+                           float &outFloorZ)
+{
+    bool hasHit = false;
+    float bestZ = 0.0f;
+    for (size_t s = 0; s < ctx.scene.surfaces.size(); s++)
+    {
+        if (s == ctx.surfaceIndex)
+        {
+            continue;
+        }
+        const EditorSurface &other = ctx.scene.surfaces[s];
+        if (other.kind == EditorSurfaceKind::Sky || other.kind == EditorSurfaceKind::Teleport)
+        {
+            continue;
+        }
+        const EditorMaterialParams &otherMat = ctx.materials.For(other);
+        if (!otherMat.enabled || otherMat.particleMedium != EditorParticleMediumType::None ||
+            EqualsIgnoreCaseRuntime(ctx.materials.EffectiveNameFor(other), ctx.matName))
+        {
+            continue;
+        }
+        RaycastSurfaceFloorZ(other, probe.px, probe.py, probe.maxZ, bestZ, hasHit);
+    }
+    outFloorZ = bestZ;
+    return hasHit;
+}
+
+float ComputePatchBottomZ(const MediumFallbackCtx &ctx, const MediumSurfaceSample &patch)
+{
+    const float topZ = patch.maxU[2];
+    if (ctx.params.particleMediumDepth > 0.0f)
+    {
+        return topZ - ctx.params.particleMediumDepth * kEditorUnitsPerMeter;
+    }
+
+    const float cx = 0.5f * (patch.minU[0] + patch.maxU[0]);
+    const float cy = 0.5f * (patch.minU[1] + patch.maxU[1]);
+    const float qx = 0.25f * (patch.maxU[0] - patch.minU[0]);
+    const float qy = 0.25f * (patch.maxU[1] - patch.minU[1]);
+    const float probes[5][2] = {
+        { cx, cy }, { cx - qx, cy - qy }, { cx + qx, cy - qy },
+        { cx - qx, cy + qy }, { cx + qx, cy + qy },
+    };
+
+    bool hasFloor = false;
+    float lowestFloorZ = topZ;
+    for (const auto &pt : probes)
+    {
+        float floorZ = 0.0f;
+        const MediumVerticalProbe vp{ pt[0], pt[1], topZ - 2.0f };
+        if (RaycastSceneFloorDown(ctx, vp, floorZ))
+        {
+            lowestFloorZ = hasFloor ? std::min(lowestFloorZ, floorZ) : floorZ;
+            hasFloor = true;
+        }
+    }
+
+    const float rawDepth = hasFloor ? (topZ - lowestFloorZ) : 160.0f;
+    const float clampedDepth = std::clamp(rawDepth, 20.0f, 640.0f);
+    return topZ - clampedDepth;
+}
+
+bool PatchesCanMerge(const MediumSurfaceSample &a, const MediumSurfaceSample &b)
+{
+    constexpr float kHorizontalGap = 12.0f;
+    constexpr float kVerticalBand = 16.0f;
+    if (std::fabs(a.maxU[2] - b.maxU[2]) > kVerticalBand)
+    {
+        return false;
+    }
+    return a.maxU[0] + kHorizontalGap >= b.minU[0] && a.minU[0] - kHorizontalGap <= b.maxU[0] &&
+           a.maxU[1] + kHorizontalGap >= b.minU[1] && a.minU[1] - kHorizontalGap <= b.maxU[1];
+}
+
+void BuildFallbackSurfaceBoxes(const MediumFallbackCtx &ctx,
+                               const std::vector<MediumSurfaceSample> &samples,
+                               std::vector<TaggedMediumBox> &outBoxes)
+{
+    std::vector<MediumSurfaceSample> patches;
+    bool hasHorizontal = false;
+    for (const MediumSurfaceSample &s : samples)
+    {
+        if (std::fabs(s.normal[2]) >= 0.25f)
+        {
+            hasHorizontal = true;
+            patches.push_back(s);
+        }
+    }
+    if (!hasHorizontal)
+    {
+        patches = samples;
+    }
+
+    bool merged = true;
+    while (merged)
+    {
+        merged = false;
+        for (size_t i = 0; i < patches.size(); i++)
+        {
+            for (size_t j = i + 1u; j < patches.size();)
+            {
+                if (PatchesCanMerge(patches[i], patches[j]))
+                {
+                    for (int axis = 0; axis < 3; axis++)
+                    {
+                        patches[i].minU[axis] = std::min(patches[i].minU[axis], patches[j].minU[axis]);
+                        patches[i].maxU[axis] = std::max(patches[i].maxU[axis], patches[j].maxU[axis]);
+                    }
+                    patches.erase(patches.begin() + ptrdiff_t(j));
+                    merged = true;
+                }
+                else
+                {
+                    j++;
+                }
+            }
+        }
+    }
+
+    for (const MediumSurfaceSample &patch : patches)
+    {
+        if (patch.maxU[0] - patch.minU[0] < 1.0f || patch.maxU[1] - patch.minU[1] < 1.0f)
+        {
+            continue;
+        }
+        TaggedMediumBox box;
+        box.materialName = ctx.matName;
+        box.params = &ctx.params;
+        box.surfaceIsOpaque = ctx.surfaceIsOpaque;
+        box.minU[0] = patch.minU[0];
+        box.minU[1] = patch.minU[1];
+        box.maxU[0] = patch.maxU[0];
+        box.maxU[1] = patch.maxU[1];
+        box.maxU[2] = patch.maxU[2];
+        box.minU[2] = ComputePatchBottomZ(ctx, patch);
+        outBoxes.push_back(std::move(box));
+    }
+}
+
+float MediumBoxVolumeUnits(const float minU[3], const float maxU[3])
+{
+    return std::max(0.0f, maxU[0] - minU[0]) * std::max(0.0f, maxU[1] - minU[1]) *
+           std::max(0.0f, maxU[2] - minU[2]);
+}
+
+bool TryMergeCheapestSameMaterialPair(std::vector<TaggedMediumBox> &boxes)
+{
+    size_t bestI = 0u;
+    size_t bestJ = 0u;
+    float bestWaste = 1e30f;
+    bool found = false;
+
+    for (size_t i = 0; i < boxes.size(); i++)
+    {
+        for (size_t j = i + 1u; j < boxes.size(); j++)
+        {
+            if (!EqualsIgnoreCaseRuntime(boxes[i].materialName, boxes[j].materialName) ||
+                boxes[i].surfaceIsOpaque != boxes[j].surfaceIsOpaque)
+            {
+                continue;
+            }
+            float uMin[3] = {};
+            float uMax[3] = {};
+            for (int axis = 0; axis < 3; axis++)
+            {
+                uMin[axis] = std::min(boxes[i].minU[axis], boxes[j].minU[axis]);
+                uMax[axis] = std::max(boxes[i].maxU[axis], boxes[j].maxU[axis]);
+            }
+            const float waste = MediumBoxVolumeUnits(uMin, uMax) -
+                                MediumBoxVolumeUnits(boxes[i].minU, boxes[i].maxU) -
+                                MediumBoxVolumeUnits(boxes[j].minU, boxes[j].maxU);
+            if (!found || waste < bestWaste)
+            {
+                found = true;
+                bestWaste = waste;
+                bestI = i;
+                bestJ = j;
+            }
+        }
+    }
+    if (!found)
+    {
+        return false;
+    }
+    for (int axis = 0; axis < 3; axis++)
+    {
+        boxes[bestI].minU[axis] = std::min(boxes[bestI].minU[axis], boxes[bestJ].minU[axis]);
+        boxes[bestI].maxU[axis] = std::max(boxes[bestI].maxU[axis], boxes[bestJ].maxU[axis]);
+    }
+    boxes.erase(boxes.begin() + ptrdiff_t(bestJ));
+    return true;
+}
+
+void CapMediumBoxesToLimit(std::vector<TaggedMediumBox> &boxes, size_t maxCount)
+{
+    while (boxes.size() > maxCount && TryMergeCheapestSameMaterialPair(boxes))
+    {
+    }
+    while (boxes.size() > maxCount)
+    {
+        size_t smallest = 0u;
+        float minVol = MediumBoxVolumeUnits(boxes[0].minU, boxes[0].maxU);
+        for (size_t i = 1u; i < boxes.size(); i++)
+        {
+            const float v = MediumBoxVolumeUnits(boxes[i].minU, boxes[i].maxU);
+            if (v < minVol)
+            {
+                minVol = v;
+                smallest = i;
+            }
+        }
+        boxes.erase(boxes.begin() + ptrdiff_t(smallest));
+    }
+}
+
+QrParticleMediumKind ToQrMediumKind(EditorParticleMediumType kind)
+{
+    switch (kind)
+    {
+    case EditorParticleMediumType::Water:
+        return QR_PARTICLE_MEDIUM_WATER;
+    case EditorParticleMediumType::Slime:
+        return QR_PARTICLE_MEDIUM_SLIME;
+    case EditorParticleMediumType::Lava:
+        return QR_PARTICLE_MEDIUM_LAVA;
+    case EditorParticleMediumType::Custom:
+    case EditorParticleMediumType::None:
+    default:
+        return QR_PARTICLE_MEDIUM_CUSTOM;
+    }
+}
+
+EditorResolvedMediumVolume MakeResolvedMediumVolume(const TaggedMediumBox &box)
+{
+    const EditorMaterialParams &params = *box.params;
+    EditorResolvedMediumVolume out;
+    out.materialName = box.materialName;
+    out.kind = params.particleMedium;
+    std::copy_n(box.minU, 3, out.boundsMinUnits);
+    std::copy_n(box.maxU, 3, out.boundsMaxUnits);
+
+    if (params.particleMediumDepth > 0.0f)
+    {
+        out.boundsMinUnits[2] = out.boundsMaxUnits[2] - params.particleMediumDepth * kEditorUnitsPerMeter;
+    }
+    if (out.boundsMaxUnits[2] - out.boundsMinUnits[2] < 8.0f)
+    {
+        out.boundsMinUnits[2] = out.boundsMaxUnits[2] - 8.0f;
+    }
+
+    QrMediumVolume &vol = out.gpuVolume;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        const float halfMeters = EditorMetersLength(0.5f * (out.boundsMaxUnits[axis] - out.boundsMinUnits[axis]));
+        const float centerMeters = EditorMetersLength(0.5f * (out.boundsMaxUnits[axis] + out.boundsMinUnits[axis]));
+        vol.worldFromLocal.matrix[axis][axis] = std::max(halfMeters, 0.05f);
+        vol.worldFromLocal.matrix[axis][3] = centerMeters;
+    }
+
+    vol.kind = ToQrMediumKind(params.particleMedium);
+    vol.density = params.particleMediumDensity;
+    vol.viscosity = params.particleMediumViscosity;
+    vol.gravityMultiplier = params.particleMediumGravityScale;
+    vol.flowVelocity = { { params.particleMediumFlow[0], params.particleMediumFlow[1],
+                           params.particleMediumFlow[2] } };
+    vol.turbulenceStrength = params.particleMediumTurbulenceStrength;
+    vol.turbulenceFrequency = params.particleMediumTurbulenceFrequency;
+    vol.quenchStrength = params.particleMediumQuench;
+    vol.hazardStrength = params.particleMediumHazard;
+    vol.priority = params.particleMedium == EditorParticleMediumType::Lava ? 20
+                 : (params.particleMedium == EditorParticleMediumType::Slime ? 10 : 0);
+
+    if (params.particleMediumPassThrough == 1)
+    {
+        vol.flags |= QR_MEDIUM_VOLUME_PASS_THROUGH_SURFACE_BIT;
+    }
+    else if (params.particleMediumPassThrough == 0)
+    {
+        vol.flags |= QR_MEDIUM_VOLUME_SOLID_SURFACE_BIT;
+    }
+    else if (box.surfaceIsOpaque)
+    {
+        vol.flags |= QR_MEDIUM_VOLUME_PASS_THROUGH_SURFACE_BIT;
+    }
+    return out;
+}
+
+} // namespace
+
+void BuildSceneMaterialMediumVolumes(const EditorScene &scene,
+                                     const EditorMaterialTable &materials,
+                                     std::vector<EditorResolvedMediumVolume> &outVolumes)
+{
+    outVolumes.clear();
+    MediumLeafCache leafCache = CollectAllLiquidLeaves(scene);
+    std::vector<TaggedMediumBox> boxes;
+    std::vector<MediumSurfaceSample> allSamples;
+    std::vector<MediumSurfaceSample> unmatchedSamples;
+
+    for (size_t s = 0; s < scene.surfaces.size(); s++)
+    {
+        const EditorSurface &surf = scene.surfaces[s];
+        const EditorMaterialParams &params = materials.For(surf);
+        if (!params.enabled || params.particleMedium == EditorParticleMediumType::None)
+        {
+            continue;
+        }
+
+        ExtractSurfaceFaceSamples(surf, allSamples);
+        if (allSamples.empty())
+        {
+            continue;
+        }
+
+        const bool surfaceIsOpaque = params.type != EditorMaterialType::Water &&
+                                     surf.kind != EditorSurfaceKind::Water &&
+                                     surf.kind != EditorSurfaceKind::Slime;
+        const std::string &matName = materials.EffectiveNameFor(surf);
+
+        std::vector<int32_t> seedLeaves;
+        unmatchedSamples.clear();
+        for (const MediumSurfaceSample &sample : allSamples)
+        {
+            const int32_t leafIdx = ProbeFaceLiquidLeaf(scene, sample, leafCache);
+            if (leafIdx >= 0)
+            {
+                seedLeaves.push_back(leafIdx);
+            }
+            else
+            {
+                unmatchedSamples.push_back(sample);
+            }
+        }
+
+        if (!seedLeaves.empty())
+        {
+            FloodFillLiquidLeaves(seedLeaves, leafCache, matName, params, surfaceIsOpaque, boxes);
+        }
+        if (!unmatchedSamples.empty())
+        {
+            const MediumFallbackCtx fbCtx{ scene, materials, s, matName, params, surfaceIsOpaque };
+            BuildFallbackSurfaceBoxes(fbCtx, unmatchedSamples, boxes);
+        }
+    }
+
+    MergeCoplanarBoxes(boxes);
+    CapMediumBoxesToLimit(boxes, QR_MAX_MEDIUM_VOLUMES);
+    outVolumes.reserve(boxes.size());
+    for (const TaggedMediumBox &box : boxes)
+    {
+        outVolumes.push_back(MakeResolvedMediumVolume(box));
+    }
+}
+
+void EditorSceneRuntime::UploadMediumVolumes(QrInstance instance,
+                                             const std::vector<QrMediumVolume> *extraMeterVolumes,
+                                             const EditorRuntimeLogFn &log)
+{
+    BuildSceneMaterialMediumVolumes(scene, materials, resolvedMediumVolumes);
+    mediumVolumesDirty = false;
+    if (instance == nullptr)
+    {
+        return;
+    }
+
+    std::vector<QrMediumVolume> upload;
+    upload.reserve(resolvedMediumVolumes.size() +
+                   (extraMeterVolumes != nullptr ? extraMeterVolumes->size() : 0u));
+    for (const EditorResolvedMediumVolume &resolved : resolvedMediumVolumes)
+    {
+        if (upload.size() >= QR_MAX_MEDIUM_VOLUMES)
+        {
+            break;
+        }
+        upload.push_back(resolved.gpuVolume);
+    }
+    if (extraMeterVolumes != nullptr)
+    {
+        for (const QrMediumVolume &extra : *extraMeterVolumes)
+        {
+            if (upload.size() >= QR_MAX_MEDIUM_VOLUMES)
+            {
+                break;
+            }
+            upload.push_back(extra);
+        }
+    }
+
+    const QrResult res = qrSetMediumVolumes(instance, static_cast<uint32_t>(upload.size()),
+                                            upload.empty() ? nullptr : upload.data());
+    if (res != QR_SUCCESS)
+    {
+        EmitLog(log, "medium volumes upload: " + std::string(qrGetResultDescription(res)));
+    }
+}
+
+namespace
+{
+
+uint32_t ResolveEmitterClusterId(const EditorScene &scene, const EditorParticleEmitterDef &def)
+{
+    uint32_t cluster =
+        def.cluster != 0u ? def.cluster : ResolveEditorLightCluster(scene, def.origin);
+    return cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? 0u : cluster;
+}
+
+bool ShouldEmitParticleEntry(const EditorParticleEmitterDef &def)
+{
+    const bool flickerBurstActive =
+        def.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST && def.burstCount > 0u;
+    return def.enabled && (def.spawnRate > 0.0f || flickerBurstActive);
+}
+
 void ApplyAcidSettingsTint(const EditorRenderSettings &settings, QrParticleBurstInfo &burst)
 {
     auto linearizeSrgb = [](float c) { return std::pow(std::clamp(c, 0.0f, 1.0f), 2.2f); };
@@ -2746,9 +3648,7 @@ bool TryBuildGpuEmitterInfo(EditorSceneRuntime &rt,
                             QrParticleEmitterInfo &outInfo)
 {
     const EditorParticleEmitterDef &def = rt.particleEmitters[index];
-    const bool flickerBurstActive =
-        def.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST && def.burstCount > 0u;
-    if (!def.enabled || (def.spawnRate <= 0.0f && !flickerBurstActive))
+    if (!ShouldEmitParticleEntry(def))
     {
         return false;
     }
@@ -2763,14 +3663,11 @@ bool TryBuildGpuEmitterInfo(EditorSceneRuntime &rt,
         }
     }
 
-    uint32_t cluster = def.cluster != 0u ? def.cluster : ResolveEditorLightCluster(rt.scene, def.origin);
-    cluster = cluster == QR_CLUSTER_LIGHT_NO_CLUSTER ? 0u : cluster;
-
     outInfo = {};
     outInfo.uniqueID = uint64_t(index + 1u);
     outInfo.spawnRate = def.spawnRate;
     outInfo.burst = BuildEditorBurstQuakeUnits(def, mat);
-    outInfo.burst.cluster = cluster;
+    outInfo.burst.cluster = ResolveEmitterClusterId(rt.scene, def);
     if (def.preset == EditorParticlePreset::AcidSplash)
     {
         ApplyAcidSettingsTint(rt.settings, outInfo.burst);
@@ -2788,7 +3685,17 @@ bool TryBuildGpuEmitterInfo(EditorSceneRuntime &rt,
 void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const EditorAssetSource &assets,
                                                bool force, const EditorRuntimeLogFn &log)
 {
-    if (instance == nullptr || (!force && !particlesDirty))
+    if (instance == nullptr)
+    {
+        return;
+    }
+
+    if (force || mediumVolumesDirty)
+    {
+        UploadMediumVolumes(instance, nullptr, log);
+    }
+
+    if (!force && !particlesDirty)
     {
         return;
     }
@@ -2812,7 +3719,8 @@ void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const Editor
 
 void EditorSceneRuntime::SpawnPresetBurst(QrInstance instance, EditorParticlePreset preset,
                                             const float originUnits[3], const float normal[3],
-                                            float scale, float emissionScale) const
+                                            float scale, float emissionScale,
+                                            float impactEnergy) const
 {
     if (instance == nullptr || originUnits == nullptr || normal == nullptr)
     {
@@ -2831,14 +3739,33 @@ void EditorSceneRuntime::SpawnPresetBurst(QrInstance instance, EditorParticlePre
     }
 
     std::vector<QrParticleBurstInfo> bursts;
-    BuildEditorPresetBurstsQuakeUnits(preset, originUnits, normal, cluster, scale, bursts,
-                                      emissionScale);
+    if (preset == EditorParticlePreset::WaterSplash ||
+        preset == EditorParticlePreset::AcidSplash ||
+        preset == EditorParticlePreset::LavaSplash)
+    {
+        EditorLiquidSplashParams sp;
+        sp.liquid = preset == EditorParticlePreset::LavaSplash
+                        ? EditorParticleMediumType::Lava
+                        : (preset == EditorParticlePreset::AcidSplash
+                               ? EditorParticleMediumType::Slime
+                               : EditorParticleMediumType::Water);
+        std::copy_n(originUnits, 3, sp.origin);
+        std::copy_n(normal, 3, sp.normal);
+        sp.cluster = cluster;
+        sp.sizeScale = scale;
+        sp.impactEnergy = impactEnergy;
+        sp.emissionScale = emissionScale;
+        sp.waterColor = settings.waterColor;
+        sp.acidColor = settings.acidColor;
+        BuildEditorLiquidSplashBurstsQuakeUnits(sp, bursts);
+    }
+    else
+    {
+        BuildEditorPresetBurstsQuakeUnits(preset, originUnits, normal, cluster, scale, bursts,
+                                          emissionScale);
+    }
     for (QrParticleBurstInfo &b : bursts)
     {
-        if (preset == EditorParticlePreset::AcidSplash)
-        {
-            ApplyAcidSettingsTint(settings, b);
-        }
         EditorMetersParticleBurst(b);
         qrSpawnParticleBurst(instance, &b);
     }
@@ -2859,12 +3786,29 @@ void EditorSceneRuntime::SpawnPresetBurst(QrInstance instance, EditorParticlePre
     }
 }
 
+void EditorSceneRuntime::SpawnLiquidSplash(QrInstance instance, EditorParticleMediumType liquid,
+                                             const float originUnits[3], const float normal[3],
+                                             float sizeScale, float impactEnergy) const
+{
+    EditorParticlePreset preset = EditorParticlePreset::WaterSplash;
+    if (liquid == EditorParticleMediumType::Slime)
+    {
+        preset = EditorParticlePreset::AcidSplash;
+    }
+    else if (liquid == EditorParticleMediumType::Lava)
+    {
+        preset = EditorParticlePreset::LavaSplash;
+    }
+    SpawnPresetBurst(instance, preset, originUnits, normal, sizeScale, 1.0f, impactEnergy);
+}
+
 void EditorSceneRuntime::DestroyVectorFields(QrInstance instance)
 {
     if (instance != nullptr)
     {
         qrUploadParticleEmitters(instance, 0u, nullptr);
         qrSetVectorFieldVolumes(instance, 0u, nullptr);
+        qrSetMediumVolumes(instance, 0u, nullptr);
         qrResetGpuParticles(instance);
         qrClearSurfaceStains(instance);
         for (const auto &kv : vectorFieldCache)
@@ -2908,6 +3852,8 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
     particleEmitters.clear();
     vectorFields.clear();
     particlesDirty = true;
+    resolvedMediumVolumes.clear();
+    mediumVolumesDirty = true;
     m_dynamicMaterialCache.clear();
     m_uploadedForceRasterizedAliasIds.clear();
     m_forceRasterizedBatches.clear();

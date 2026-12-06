@@ -211,7 +211,10 @@ QrPortalUploadInfo SpatialPortal(const SpatialFrame &frame, const QrPortalUpload
     ( dst )[ 1 ] = std::max( ( dst )[ 1 ], ( m ) );  \
     ( dst )[ 2 ] = std::max( ( dst )[ 2 ], ( m ) )
 
-void FillVolumetricCameraUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo, float aspect)
+void FillVolumetricCameraUniform(ShGlobalUniform *gu,
+                                 const QrDrawFrameInfo &drawInfo,
+                                 float aspect,
+                                 bool volumetricSmokeRequested)
 {
     const bool lightShaftsRequested = drawInfo.pSkyParams != nullptr &&
                                       (drawInfo.pSkyParams->lightShaftsEnabled != 0 ||
@@ -258,9 +261,10 @@ void FillVolumetricCameraUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &dra
     const bool legacyVolumeOn =
         gu->coreQ2RTX == 0 && drawInfo.pVolumetricParams != nullptr && drawInfo.pVolumetricParams->enable != 0;
     gu->volumeCameraFar = ResolveVolumetricCameraFar(legacyVolumeOn, volumetricFar, gu->volumeCameraNear,
-                                                     drawInfo.cameraFar, lightShaftsRequested);
+                                                     drawInfo.cameraFar, lightShaftsRequested,
+                                                     volumetricSmokeRequested);
 
-    if (gu->volumeEnableType != VOLUME_ENABLE_NONE || lightShaftsRequested)
+    if (gu->volumeEnableType != VOLUME_ENABLE_NONE || lightShaftsRequested || volumetricSmokeRequested)
     {
         memcpy(gu->volumeViewProj_Prev, gu->volumeViewProj, 16 * sizeof(float));
         memcpy(gu->volumeViewProjInv_Prev, gu->volumeViewProjInv, 16 * sizeof(float));
@@ -738,6 +742,46 @@ void VulkanDevice::GetSmokeWindDirection(QrFloat3D *pDirection) const
     }
 
     *pDirection = smokeWindDirection;
+}
+
+void VulkanDevice::SetSmokeRenderMode(QrSmokeRenderMode mode)
+{
+    if (mode != QR_SMOKE_RENDER_MODE_VOLUMETRIC &&
+        mode != QR_SMOKE_RENDER_MODE_LEGACY)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Invalid QrSmokeRenderMode");
+    }
+
+    smokeRenderMode = mode;
+}
+
+namespace
+{
+
+void FillVolumetricSmokeInputs(const RasterizedDataCollector *collector,
+                               QrSmokeRenderMode smokeRenderMode,
+                               NvrhiFrameSkeleton::SkyFrameInputs &sky)
+{
+    if (collector == nullptr)
+    {
+        return;
+    }
+    const std::vector<VolumetricSmokePuff> &puffs = collector->GetVolumetricSmokePuffs();
+    sky.volumetricSmokePuffs = puffs.empty() ? nullptr : puffs.data();
+    sky.volumetricSmokePuffCount = static_cast<uint32_t>(puffs.size());
+    sky.volumetricSmokeEnabled = (smokeRenderMode == QR_SMOKE_RENDER_MODE_VOLUMETRIC);
+}
+
+}
+
+void VulkanDevice::GetSmokeRenderMode(QrSmokeRenderMode *pMode) const
+{
+    if (pMode == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    *pMode = smokeRenderMode;
 }
 
 void VulkanDevice::LockSpatialFrame()
@@ -1452,7 +1496,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->worldUpVector[ 2 ] = drawInfo.worldUpVector.data[ 2 ];
     }
 
-    FillVolumetricCameraUniform(gu, drawInfo, aspect);
+    FillVolumetricCameraUniform(gu, drawInfo, aspect, smokeRenderMode == QR_SMOKE_RENDER_MODE_VOLUMETRIC);
 
     gu->antiFireflyEnabled = !!drawInfo.forceAntiFirefly;
 
@@ -1590,6 +1634,44 @@ QrResult VulkanDevice::GetFrameReadbackStatus(uint64_t requestId, QrBool32 *pDon
     return nvrhiFrameSkeleton->GetFrameReadbackStatus(requestId, *pDone);
 }
 
+QrResult VulkanDevice::SetHdrDisplay(const QrHdrDisplayInfo *pInfo)
+{
+    if (pInfo == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    if (swapchain == nullptr)
+    {
+        return QR_FEATURE_UNAVAILABLE;
+    }
+
+    swapchain->SetHdrDisplay(*pInfo);
+    if (amdFsr != nullptr)
+    {
+        const QrHdrDisplayStatus effective = swapchain->GetEffectiveHdrStatus();
+        amdFsr->SetHdrDisplayActive(effective.hdrActive != 0);
+    }
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::GetHdrDisplayStatus(QrHdrDisplayStatus *pStatus) const
+{
+    if (pStatus == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    *pStatus = {};
+    if (swapchain == nullptr)
+    {
+        return QR_FEATURE_UNAVAILABLE;
+    }
+
+    *pStatus = swapchain->GetHdrDisplayStatus();
+    return QR_SUCCESS;
+}
+
 namespace qray
 {
 
@@ -1599,6 +1681,7 @@ struct GpuParticleFrameBuilder
     {
         std::vector<RhiGpuParticlePass::SpawnSubmission> spawns;
         std::vector<RhiGpuParticlePass::VolumeSubmission> volumes;
+        std::vector<QrMediumVolume> mediumVolumes;
         std::vector<QrSurfaceStainInfo> cpuStains;
         NvrhiFrameSkeleton::SkyFrameInputs::SurfaceStains stains = {};
         NvrhiFrameSkeleton::SkyFrameInputs::GpuParticles inputs = {};
@@ -1612,6 +1695,7 @@ struct GpuParticleFrameBuilder
     {
         out.spawns.clear();
         out.volumes.clear();
+        out.mediumVolumes.clear();
         out.cpuStains.clear();
         out.stains = {};
         out.inputs = {};
@@ -1626,7 +1710,8 @@ struct GpuParticleFrameBuilder
 
         for (size_t i = 0; i < dev.pendingParticleBursts.size(); i++)
         {
-            out.spawns.push_back({ dev.pendingParticleBursts[i], dev.pendingParticleBurstTextureIndices[i] });
+            out.spawns.push_back(
+                { dev.pendingParticleBursts[i], dev.pendingParticleBurstTextureIndices[i] });
         }
         dev.pendingParticleBursts.clear();
         dev.pendingParticleBurstTextureIndices.clear();
@@ -1656,13 +1741,19 @@ struct GpuParticleFrameBuilder
         out.volumes.reserve(volumeCount);
         for (size_t i = 0; i < volumeCount; i++)
         {
-            out.volumes.push_back({ dev.activeVectorFieldVolumes[i], dev.activeVectorFieldAtlasSlots[i] });
+            out.volumes.push_back(
+                { dev.activeVectorFieldVolumes[i], dev.activeVectorFieldAtlasSlots[i] });
         }
+
+        out.mediumVolumes = dev.activeMediumVolumes;
 
         out.inputs.pSpawns = out.spawns.empty() ? nullptr : out.spawns.data();
         out.inputs.spawnCount = static_cast<uint32_t>(out.spawns.size());
         out.inputs.pVolumes = out.volumes.empty() ? nullptr : out.volumes.data();
         out.inputs.volumeCount = static_cast<uint32_t>(out.volumes.size());
+        out.inputs.pMediumVolumes =
+            out.mediumVolumes.empty() ? nullptr : out.mediumVolumes.data();
+        out.inputs.mediumVolumeCount = static_cast<uint32_t>(out.mediumVolumes.size());
         out.inputs.dt = dt;
         out.inputs.time = dev.gpuParticleSimTime;
         if (globalUniform != nullptr)
@@ -1672,6 +1763,28 @@ struct GpuParticleFrameBuilder
         out.inputs.enableCollision = enableCollision;
     }
 };
+
+namespace
+{
+void SyncFrameHdrDisplayState(const Swapchain *pSwapchain,
+                              FidelityFX::FSR *pFsr,
+                              NvrhiFrameSkeleton::SkyFrameInputs &sky)
+{
+    if (pSwapchain == nullptr)
+    {
+        return;
+    }
+
+    const QrHdrDisplayStatus hdrStatus = pSwapchain->GetEffectiveHdrStatus();
+    sky.hdrDisplayMode = hdrStatus.hdrActive != 0 ? hdrStatus.activeMode : QR_HDR_DISPLAY_MODE_OFF;
+    sky.hdrPeakBrightnessNits = hdrStatus.peakBrightnessNits;
+    sky.hdrPaperWhiteNits = hdrStatus.paperWhiteNits;
+    if (pFsr != nullptr)
+    {
+        pFsr->SetHdrDisplayActive(hdrStatus.hdrActive != 0);
+    }
+}
+} // namespace
 
 } // namespace qray
 
@@ -1770,6 +1883,8 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.particleProxies = particleProxies.empty() ? nullptr : particleProxies.data();
     sky.particleProxyCount = static_cast<uint32_t>(particleProxies.size());
 
+    FillVolumetricSmokeInputs(rasterizedDataCollector.get(), smokeRenderMode, sky);
+
     sky.swapchainDraws = swapchainDraws.data();
     sky.swapchainDrawCount = static_cast<uint32_t>(swapchainDraws.size());
     sky.swapchainVertexStaging = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
@@ -1795,6 +1910,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         sky.tonemapType = std::min(drawInfo.pTonemappingParams->tonemapType, 4u);
         sky.exposureParams = *drawInfo.pTonemappingParams;
     }
+    SyncFrameHdrDisplayState(swapchain.get(), amdFsr.get(), sky);
     sky.rayCullMaskWorld = uniform->GetData()->rayCullMaskWorld;
     sky.allowGeometryWithSkyFlag = allowGeometryWithSkyFlag;
     sky.disableRayTracedGeometry = drawInfo.disableRayTracedGeometry;
@@ -3799,6 +3915,28 @@ QrResult VulkanDevice::GetSurfaceStainStats(QrSurfaceStainStats *pStats)
     {
         *pStats = { 0u, RhiSurfaceStainPass::MAX_TILES };
     }
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::SetMediumVolumes(uint32_t count, const QrMediumVolume *pVolumes)
+{
+    if (count > 0u && pVolumes == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    LockSpatialFrame();
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+
+    const uint32_t capped = std::min<uint32_t>(count, QR_MAX_MEDIUM_VOLUMES);
+    std::vector<QrMediumVolume> nextVolumes;
+    nextVolumes.reserve(capped);
+    for (uint32_t i = 0; i < capped; i++)
+    {
+        nextVolumes.push_back(spatialFrame.MediumVolume(pVolumes[i]));
+    }
+
+    activeMediumVolumes = std::move(nextVolumes);
     return QR_SUCCESS;
 }
 

@@ -24,6 +24,8 @@
 
 #include <qray/qray.h>
 
+#include "EditorMaterial.h"
+
 class EditorAssetSource;
 struct EditorScene;
 struct EditorLight;
@@ -39,11 +41,12 @@ enum class EditorParticlePreset : uint32_t
     QuakeRetroShotgun,
     QuakeRetroBlood,
     ElectricShortCircuit,
-    AcidSplash,
     WaterSplash,
-    WaterDrip,
-    WeatherRain,
+    AcidSplash,
     LavaSplash,
+    WeatherRain,
+    WaterDrip,
+    VolumetricSmoke,
     Count,
 };
 
@@ -58,6 +61,7 @@ struct EditorParticleEmitterDef
     float spawnRate = 45.0f;
     uint32_t burstCount = 32u;
     float originJitterUnits = 4.0f;
+    float spawnBoxHalfExtents[3] = { 0.0f, 0.0f, 0.0f };
     float speedMinUnits = 80.0f;
     float speedMaxUnits = 200.0f;
     float sizeStartMinUnits = 2.0f;
@@ -80,6 +84,21 @@ struct EditorParticleEmitterDef
     bool affectedByVectorFields = true;
     bool selfLit = true;
     bool additiveBlend = true;
+    bool affectedByMedia = true;
+    bool extinguishInLiquid = false;
+    bool popOnLiquidExit = false;
+    bool floatOnSurface = false;
+    bool noFloorRestInLiquid = false;
+    bool killOnCollision = false;
+    bool killOnLiquidEntry = false;
+    bool shatterOnCollision = false;
+    bool softDepthFade = false;
+    float buoyancy = 0.0f;
+    float mediumDragScale = 1.0f;
+    float quenchRate = 0.0f;
+    float hazardDecayRate = 0.0f;
+    float entrySpeedRetention = 0.35f;
+    float mediumTurbulenceScale = 0.0f;
     std::string textureName;
     uint32_t cluster = 0u;
     bool lightStyleAuto = false;
@@ -141,10 +160,26 @@ void ApplyEditorParticlePreset(EditorParticlePreset preset, EditorParticleEmitte
 QrParticleBurstInfo BuildEditorBurstQuakeUnits(const EditorParticleEmitterDef &def,
                                                QrMaterial material = QR_NO_MATERIAL);
 
+struct EditorLiquidSplashParams
+{
+    EditorParticleMediumType liquid = EditorParticleMediumType::Water;
+    float origin[3] = {};
+    float normal[3] = { 0.0f, 0.0f, 1.0f };
+    uint32_t cluster = 0u;
+    float sizeScale = 1.0f;
+    float impactEnergy = 1.0f;
+    float emissionScale = 1.0f;
+    const float *waterColor = nullptr;
+    const float *acidColor = nullptr;
+};
+
 void BuildEditorPresetBurstsQuakeUnits(EditorParticlePreset preset, const float origin[3],
                                        const float normal[3], uint32_t cluster, float scale,
                                        std::vector<QrParticleBurstInfo> &outBursts,
                                        float emissionScale = 1.0f);
+
+void BuildEditorLiquidSplashBurstsQuakeUnits(const EditorLiquidSplashParams &params,
+                                             std::vector<QrParticleBurstInfo> &outBursts);
 
 QrVectorFieldVolume BuildEditorVectorFieldVolumeQuakeUnits(const EditorVectorFieldDef &def,
                                                            QrVectorField fieldHandle);

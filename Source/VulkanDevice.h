@@ -81,6 +81,7 @@ class RhiRtComposePass;
 class RhiRtDirectPass;
 class RhiGpuParticlePass;
 class RhiLightShaftVolumePass;
+class RhiVolumetricSmokePass;
 class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
 class RhiRtPrimaryPass;
@@ -112,6 +113,8 @@ public:
     void GetSpatialConvention(QrSpatialConvention *pConvention) const;
     void SetSmokeWindDirection(const QrFloat3D *pDirection);
     void GetSmokeWindDirection(QrFloat3D *pDirection) const;
+    void SetSmokeRenderMode(QrSmokeRenderMode mode);
+    void GetSmokeRenderMode(QrSmokeRenderMode *pMode) const;
 
     void UploadGeometry(const QrGeometryUploadInfo *pUploadInfo);
     void UpdateGeometryTransform(const QrUpdateTransformInfo *pUpdateInfo);
@@ -167,6 +170,7 @@ public:
     QrResult StampSurfaceStain(const QrSurfaceStainInfo *pStainInfo);
     QrResult ClearSurfaceStains();
     QrResult GetSurfaceStainStats(QrSurfaceStainStats *pStats);
+    QrResult SetMediumVolumes(uint32_t count, const QrMediumVolume *pVolumes);
 
     void CreateMaterial(const QrMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
     void CreateAnimatedMaterial(const QrAnimatedMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
@@ -227,6 +231,8 @@ public:
                                           uint64_t *pBufferSize) const;
     QrResult RequestFrameReadback(const QrFrameReadbackInfo *pInfo, uint64_t *pRequestId);
     QrResult GetFrameReadbackStatus(uint64_t requestId, QrBool32 *pDone) const;
+    QrResult SetHdrDisplay(const QrHdrDisplayInfo *pInfo);
+    QrResult GetHdrDisplayStatus(QrHdrDisplayStatus *pStatus) const;
 
     void Print(const char *pMessage) const;
 
@@ -246,6 +252,8 @@ private:
     void InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo *info);
     void WireSurfaceStainPassToRtPasses();
     void InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *info);
+    void InitVolumetricSmokePass(const QrInstanceCreateInfo *info, nvrhi::ITexture *blueNoiseTexture);
+    void ConnectVolumetricSmokeEnvironment();
     void InitOpticalAndPostPasses(const QrInstanceCreateInfo *info);
     void WireOpticalPassesToSkeleton();
     void CreateSyncPrimitives();
@@ -289,6 +297,7 @@ private:
     std::atomic<bool>   spatialFrameLocked{ false };
     bool                smokeWindDirectionSet = false;
     QrFloat3D           smokeWindDirection = { { 0.45f, 0.20f, 0.87f } };
+    QrSmokeRenderMode   smokeRenderMode = QR_SMOKE_RENDER_MODE_VOLUMETRIC;
     std::unordered_map<uint64_t, bool> geometryWindingFlips;
 
     uint32_t            frameId;
@@ -310,6 +319,7 @@ private:
     void                                   *win32Hwnd = nullptr;
     PFN_vkAcquireFullScreenExclusiveModeEXT acquireFullScreenExclusiveMode = nullptr;
     PFN_vkReleaseFullScreenExclusiveModeEXT releaseFullScreenExclusiveMode = nullptr;
+    PFN_vkSetHdrMetadataEXT                 setHdrMetadata = nullptr;
     std::string                             printedPresentModeName;
     bool                                    printedRasterUploadWithoutFrame = false;
     bool                                    printedRasterOverflow = false;
@@ -377,6 +387,7 @@ private:
     std::shared_ptr<RhiShadowMapPass>       rhiShadowMapPass;
     std::shared_ptr<RhiRtGodRaysPass>       rhiRtGodRaysPass;
     std::shared_ptr<RhiLightShaftVolumePass> rhiLightShaftVolumePass;
+    std::shared_ptr<RhiVolumetricSmokePass> rhiVolumetricSmokePass;
     std::shared_ptr<RhiGpuParticlePass>     rhiGpuParticlePass;
     std::shared_ptr<RhiSurfaceStainPass>    rhiSurfaceStainPass;
 
@@ -389,6 +400,7 @@ private:
     std::unordered_map<QrVectorField, uint32_t> vectorFieldSlots;
     std::vector<QrVectorFieldVolume>                      activeVectorFieldVolumes;
     std::vector<uint32_t>                                 activeVectorFieldAtlasSlots;
+    std::vector<QrMediumVolume>                           activeMediumVolumes;
     std::vector<QrParticleEmitterInfo>                    activeParticleEmitters;
     std::vector<RhiGpuParticlePass::EmitterRuntimeState>  activeEmitterStates;
     std::vector<uint32_t>                                 activeEmitterTextureIndices;

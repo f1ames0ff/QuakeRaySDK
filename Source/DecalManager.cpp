@@ -20,6 +20,9 @@
 #include "Matrix.h"
 #include "Generated/ShaderCommonC.h"
 
+#include <algorithm>
+#include <cmath>
+
 namespace
 {
     constexpr uint32_t DECAL_MAX_COUNT = 4096;
@@ -66,6 +69,11 @@ void qray::DecalManager::Upload(uint32_t frameIndex, const QrDecalUploadInfo &up
     decalInstance.textureAlbedoAlpha      = materialTextures.indices[MATERIAL_ALBEDO_ALPHA_INDEX];
     decalInstance.textureRougnessMetallic = materialTextures.indices[MATERIAL_ROUGHNESS_METALLIC_EMISSION_INDEX];
     decalInstance.textureNormals          = materialTextures.indices[MATERIAL_NORMAL_INDEX];
+    const float    opacity       = (uploadInfo.opacity > 0.0f) ? std::clamp(uploadInfo.opacity, 0.0f, 1.0f) : 1.0f;
+    const float    heat          = std::clamp(uploadInfo.emissiveHeat, 0.0f, 1.0f);
+    const uint32_t packedOpacity = static_cast<uint32_t>(std::clamp(std::lround(opacity * 65535.0f), 1L, 65535L));
+    const uint32_t packedHeat    = static_cast<uint32_t>(std::clamp(std::lround(heat * 65535.0f), 0L, 65535L));
+    decalInstance.__pad0         = packedOpacity | (packedHeat << 16u);
     Matrix::ToMat4Transposed(decalInstance.transform, uploadInfo.transform);
 
     decalCount++;
