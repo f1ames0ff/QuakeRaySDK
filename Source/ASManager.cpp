@@ -340,7 +340,8 @@ bool ASManager::SetupBLAS(BLASComponent &blas, const std::shared_ptr<VertexColle
     return true;
 }
 
-uint32_t ASManager::AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info)
+uint32_t ASManager::AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                      bool waterNormalsPreSmoothed)
 {
     if (info.geomType == QR_GEOMETRY_TYPE_STATIC || info.geomType == QR_GEOMETRY_TYPE_STATIC_MOVABLE)
     {
@@ -351,14 +352,15 @@ uint32_t ASManager::AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploa
             textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[2]),
         };
 
-        return collectorStatic->AddGeometry(frameIndex, info, materials);
+        return collectorStatic->AddGeometry(frameIndex, info, materials, waterNormalsPreSmoothed);
     }
 
     assert(0);
     return UINT32_MAX;
 }
 
-uint32_t ASManager::AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info)
+uint32_t ASManager::AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                       bool waterNormalsPreSmoothed)
 {
     if (info.geomType == QR_GEOMETRY_TYPE_DYNAMIC)
     {
@@ -369,7 +371,7 @@ uint32_t ASManager::AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUplo
             textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[2]),
         };
 
-        return collectorDynamic[frameIndex]->AddGeometry(frameIndex, info, materials);
+        return collectorDynamic[frameIndex]->AddGeometry(frameIndex, info, materials, waterNormalsPreSmoothed);
     }
 
     assert(0);

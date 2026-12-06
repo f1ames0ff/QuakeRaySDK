@@ -31,6 +31,7 @@
 #include "SamplerFilterPolicy.h"
 #include "QrException.h"
 #include "Utils.h"
+#include "WaterSmoothing.h"
 #include "Const.h"
 #include "Generated/ShaderCommonC.h"
 #include "GeometryBounds.h"
@@ -49,6 +50,30 @@ float ElapsedMilliseconds(std::chrono::steady_clock::time_point begin,
                           std::chrono::steady_clock::time_point end)
 {
     return std::chrono::duration<float, std::milli>(end - begin).count();
+}
+
+bool PreparePreLockWaterSmoothing(const QrGeometryUploadInfo *&uploadInfo,
+                                  QrGeometryUploadInfo &converted,
+                                  std::vector<QrVertex> &convertedVertices)
+{
+    if (uploadInfo == nullptr || !ShouldSmoothWaterGeometry(*uploadInfo))
+    {
+        return false;
+    }
+
+    if (uploadInfo->pVertices != convertedVertices.data())
+    {
+        convertedVertices.assign(uploadInfo->pVertices, uploadInfo->pVertices + uploadInfo->vertexCount);
+    }
+    if (uploadInfo != &converted)
+    {
+        converted = *uploadInfo;
+    }
+
+    ApplyWaterSmoothNormalsToVertices(*uploadInfo, convertedVertices.data());
+    converted.pVertices = convertedVertices.data();
+    uploadInfo = &converted;
+    return true;
 }
 
 QrFloat3D SpatialPoint(const SpatialFrame &frame, const QrFloat3D &value)
@@ -2955,6 +2980,8 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
         std::chrono::steady_clock::now() - boundsStart).count());
     scene->RecordBoundsScan(boundsNs, uploadInfo->vertexCount);
 
+    const bool waterNormalsPreSmoothed = PreparePreLockWaterSmoothing(uploadInfo, converted, convertedVertices);
+
     UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
 
     if (scene->DoesUniqueIDExist(uploadInfo->uniqueID))
@@ -2974,7 +3001,8 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
         geometryWindingFlips[uploadInfo->uniqueID] = reversesWinding;
     }
 
-    scene->UploadWithBounds(currentFrameState.GetFrameIndex(), *uploadInfo, localInit, localMin, localMax);
+    scene->UploadWithBounds(currentFrameState.GetFrameIndex(), *uploadInfo, localInit, localMin, localMax,
+                            waterNormalsPreSmoothed);
 }
 
 void VulkanDevice::UpdateGeometryTransform(const QrUpdateTransformInfo *updateInfo)

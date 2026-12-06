@@ -15,12 +15,14 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -698,6 +700,114 @@ bool TestWaterSmoothNormalsCreaseAndDoubleSided()
     return Check(!qray::ShouldSmoothWaterGeometry(upload), "opaque geometry must skip smoothing");
 }
 
+bool TestCoplanarWaterFastPathAndAlternation()
+{
+    std::vector<QrVertex> flat(4);
+    flat[0].position[0] = 0.0f; flat[0].position[1] = 0.0f;
+    flat[1].position[0] = 2.0f; flat[1].position[1] = 0.0f;
+    flat[2].position[0] = 2.0f; flat[2].position[1] = 2.0f;
+    flat[3].position[0] = 0.0f; flat[3].position[1] = 2.0f;
+    const uint32_t quadIdx[6] = {0u, 1u, 2u, 0u, 2u, 3u};
+
+    QrGeometryUploadInfo flatUpload = {};
+    flatUpload.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
+    flatUpload.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+    flatUpload.vertexCount = 4u;
+    flatUpload.pVertices = flat.data();
+    flatUpload.indexCount = 6u;
+    flatUpload.pIndices = quadIdx;
+    flatUpload.transform.matrix[0][0] = 1.0f;
+    flatUpload.transform.matrix[1][1] = 1.0f;
+    flatUpload.transform.matrix[2][2] = 1.0f;
+
+    std::vector<qray::WaterVec3> nUp;
+    qray::ComputeWaterSmoothNormals(flatUpload, nUp);
+    for (const qray::WaterVec3 &n : nUp)
+    {
+        if (!Check(NearlyEqual(n.x, 0.0f) && NearlyEqual(n.y, 0.0f) && NearlyEqual(n.z, 1.0f),
+                   "coplanar fast path failed +Z normal"))
+        {
+            return false;
+        }
+    }
+
+    flatUpload.flags = QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT;
+    qray::ApplyWaterSmoothNormalsToVertices(flatUpload, flat.data());
+    for (const QrVertex &v : flat)
+    {
+        if (!Check(NearlyEqual(v.normal[0], 0.0f) && NearlyEqual(v.normal[1], 0.0f) &&
+                       NearlyEqual(v.normal[2], -1.0f),
+                   "inverted coplanar fast path failed -Z normal"))
+        {
+            return false;
+        }
+    }
+
+    std::vector<QrVertex> cylVerts;
+    std::vector<uint32_t> cylIdx;
+    BuildWaterCylinder(12, 1.0f, 0.0f, cylVerts, cylIdx);
+    QrGeometryUploadInfo cylUpload = {};
+    cylUpload.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
+    cylUpload.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+    cylUpload.vertexCount = static_cast<uint32_t>(cylVerts.size());
+    cylUpload.pVertices = cylVerts.data();
+    cylUpload.indexCount = static_cast<uint32_t>(cylIdx.size());
+    cylUpload.pIndices = cylIdx.data();
+    cylUpload.transform.matrix[0][0] = 1.0f;
+    cylUpload.transform.matrix[1][1] = 1.0f;
+    cylUpload.transform.matrix[2][2] = 1.0f;
+
+    std::vector<qray::WaterVec3> cylNormals;
+    qray::ComputeWaterSmoothNormals(cylUpload, cylNormals);
+    return CheckCylinderRadialNormals(cylVerts, cylNormals, "alternation after flat mesh corrupted scratch");
+}
+
+bool TestConcurrentWaterSmoothing()
+{
+    std::vector<QrVertex> baseVerts;
+    std::vector<uint32_t> indices;
+    BuildWaterCylinder(16, 1.0f, 0.002f, baseVerts, indices);
+
+    std::atomic<bool> allOk{true};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t)
+    {
+        workers.emplace_back([&, t]() {
+            for (int iter = 0; iter < 8; ++iter)
+            {
+                std::vector<QrVertex> verts = baseVerts;
+                QrGeometryUploadInfo upload = {};
+                upload.flags = QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT;
+                upload.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT;
+                upload.vertexCount = static_cast<uint32_t>(verts.size());
+                upload.pVertices = verts.data();
+                upload.indexCount = static_cast<uint32_t>(indices.size());
+                upload.pIndices = indices.data();
+                upload.transform.matrix[0][0] = 1.0f;
+                upload.transform.matrix[1][1] = 1.0f;
+                upload.transform.matrix[2][2] = 1.0f;
+
+                qray::ApplyWaterSmoothNormalsToVertices(upload, verts.data());
+                std::vector<qray::WaterVec3> out(verts.size());
+                for (size_t i = 0; i < verts.size(); ++i)
+                {
+                    out[i] = {verts[i].normal[0], verts[i].normal[1], verts[i].normal[2]};
+                }
+                if (((t + iter) & 1) == 0 &&
+                    !CheckCylinderRadialNormals(verts, out, "concurrent smoothing mismatch"))
+                {
+                    allOk.store(false);
+                }
+            }
+        });
+    }
+    for (auto &worker : workers)
+    {
+        worker.join();
+    }
+    return Check(allOk.load(), "concurrent water smoothing failed");
+}
+
 } // namespace
 
 extern "C"
@@ -726,6 +836,7 @@ int main()
                     TestApplyEditorMaterialWater() && TestWaterTextureDefaultsAndScroll() &&
                     TestSpatialFrameWaterConversion() && TestWaterYamlSessionRoundTrip() &&
                     TestWaterSmoothNormalsCylinder() && TestWaterSmoothNormalsNearSeamAndScale() &&
-                    TestWaterSmoothNormalsCreaseAndDoubleSided();
+                    TestWaterSmoothNormalsCreaseAndDoubleSided() &&
+                    TestCoplanarWaterFastPathAndAlternation() && TestConcurrentWaterSmoothing();
     return ok ? 0 : 1;
 }
