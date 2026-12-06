@@ -83,10 +83,12 @@
 #define DESC_SET_RENDER_CUBEMAP 8
 #define DESC_SET_RAY_STATS 11
 #define DESC_SET_CLOUD_SHADOW 12
+#define DESC_SET_SURFACE_STAINS 13
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_INDIR)
 #include "RaygenCommon.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Q2LightLists.hlsli"
+#include "SurfaceStains.hlsli"
 
 #define Q2_RNG_INDIR_CELL_SELECT 220
 #define Q2_RNG_INDIR_LIGHT_POINT 223
@@ -185,8 +187,9 @@ float q2SunBounceAttenuation(float hitDistance, float sunBounceRange)
 #define SECOND_BOUNCE_MIP_BIAS 32.0
 
 Surface traceBounce(const float3 originPosition, float originRoughness, uint originInstCustomIndex,
-                    const float3 bounceDir, float bounceMipBias)
+                    const float3 bounceDir, float bounceMipBias, out float3 outStainEmis)
 {
+    outStainEmis = (float3)0.0;
     const ShPayload p = traceIndirectRay( originInstCustomIndex, originPosition, bounceDir );
     rayStatsAdd( RAY_STATS_CATEGORY_INDIRECT, 1 );
 
@@ -198,9 +201,11 @@ Surface traceBounce(const float3 originPosition, float originRoughness, uint ori
         return s;
     }
 
-    return hitInfoToSurface_Indirect(
-        getHitInfoBounce( p, originPosition, originRoughness, bounceMipBias ),
-        bounceDir );
+    ShHitInfo h = getHitInfoBounce( p, originPosition, originRoughness, bounceMipBias );
+    applySurfaceStain( h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags,
+                       float(SURFACE_STAIN_MIP_COUNT - 1u), h.normal, h.albedo, h.metallic, h.roughness,
+                       h.subsurface, outStainEmis );
+    return hitInfoToSurface_Indirect( h, bounceDir );
 }
 
 float3 q2RegularizeBounceEmission(const float3 emissionRadiance, float hitDistance,
@@ -230,9 +235,10 @@ float3 q2RegularizeBounceEmission(const float3 emissionRadiance, float hitDistan
 float3 processSecondDiffuseBounce(const uint seed, const Surface surf, const float3 bounceDir,
                                   float oneOverPdf)
 {
+    float3 secondStainEmis;
     const Surface hitSurf = traceBounce(
         surf.position + surf.normalGeom * 2.5e-4,
-        surf.roughness, surf.instCustomIndex, bounceDir, SECOND_BOUNCE_MIP_BIAS );
+        surf.roughness, surf.instCustomIndex, bounceDir, SECOND_BOUNCE_MIP_BIAS, secondStainEmis );
 
     if ( hitSurf.isSky )
     {
@@ -279,12 +285,18 @@ float3 processSecondDiffuseBounce(const uint seed, const Surface surf, const flo
         radiance += q2RegularizeBounceEmission(
             hitSurf.emission * hitSurf.albedo, bounceDist, oneOverPdf, 18.0 );
     }
+    if ( any( secondStainEmis > 0.0 ) )
+    {
+        const float bounceDist = length( hitSurf.position - surf.position );
+        radiance += q2RegularizeBounceEmission(
+            secondStainEmis, bounceDist, oneOverPdf, 18.0 );
+    }
 
     return radiance * oneOverPdf;
 }
 
 void q2ShadeIndirect(const Surface surf, const float3 hitPos, const float3 hitRadiance,
-                     float oneOverPdf,
+                     const float3 mirrorOnlyEmis, float oneOverPdf,
                      out float3 diffuse, out float3 specular)
 {
     const float3 l  = safeNormalize( hitPos - surf.position );
@@ -307,8 +319,9 @@ void q2ShadeIndirect(const Surface surf, const float3 hitPos, const float3 hitRa
     const float  specMaxRadiance = ( globalUniform.antiFireflyEnabled != 0u )
         ? lerp( 36.0, 8.0, smoothstep( 0.05, 0.40, surf.roughness ) )
         : 50.0;
-    const float  specLum         = getLuminance( radiance );
-    const float3 specRadiance    = ( specLum > specMaxRadiance ) ? radiance * ( specMaxRadiance / specLum ) : radiance;
+    const float3 specInRadiance  = radiance + boostChroma( mirrorOnlyEmis );
+    const float  specLum         = getLuminance( specInRadiance );
+    const float3 specRadiance    = ( specLum > specMaxRadiance ) ? specInRadiance * ( specMaxRadiance / specLum ) : specInRadiance;
 
     // Without FORCE_EVALBRDF_GGX_LOOSE, D_GGX cancels identically for 1-spp VNDF (<= F <= 1.0);
     // [0, 2] still bounds ReSTIR GI reused neighbor samples where oneOverPdf comes from reservoir shadingWeight.
@@ -430,12 +443,14 @@ void main()
         seed, 1, surf.normal, surf.roughness, surf.specularColor, surf.toViewerDir,
         oneOverSourcePdf );
 
+    float3 firstStainEmis;
     const Surface hitSurf = traceBounce(
         surf.position + surf.normalGeom * 2.5e-4,
-        surf.roughness, surf.instCustomIndex, bounceDir, FIRST_BOUNCE_MIP_BIAS );
+        surf.roughness, surf.instCustomIndex, bounceDir, FIRST_BOUNCE_MIP_BIAS, firstStainEmis );
 
     float3 hitPos;
     float3 hitRadiance;
+    float3 mirrorOnlyEmis = (float3)0.0;
     float skyBsdfWeight = 1.0;
     if ( hitSurf.isSky )
     {
@@ -577,10 +592,23 @@ void main()
             hitRadiance += q2RegularizeBounceEmission(
                 hitSurf.emission * hitSurf.albedo, bounceDist, oneOverSourcePdf, bounceCap );
         }
+        else if ( surf.roughness <= 0.025 && hitSurf.emission > 0.0 )
+        {
+            const float bounceDist = length( hitSurf.position - surf.position );
+            mirrorOnlyEmis = q2RegularizeBounceEmission(
+                hitSurf.emission * hitSurf.albedo, bounceDist, oneOverSourcePdf, 50.0 );
+        }
+        if ( any( firstStainEmis > 0.0 ) )
+        {
+            const float bounceDist = length( hitSurf.position - surf.position );
+            const float bounceCap = lerp( 50.0, 20.0, smoothstep( 0.08, 0.45, surf.roughness ) );
+            hitRadiance += q2RegularizeBounceEmission(
+                firstStainEmis, bounceDist, oneOverSourcePdf, bounceCap );
+        }
     }
 
     float3 diffuse, specular;
-    q2ShadeIndirect( surf, hitPos, hitRadiance, oneOverSourcePdf, diffuse, specular );
+    q2ShadeIndirect( surf, hitPos, hitRadiance, mirrorOnlyEmis, oneOverSourcePdf, diffuse, specular );
 
     {
         const float3 direct = texelFetchUnfilteredSpecular( pix );
@@ -590,7 +618,8 @@ void main()
             : min( max( rawDemodIndir, (float3)0.0 ), (float3)32768.0 );
         const float indirLum = getLuminance( demodIndir );
         const float4 prevViewDir = framebufViewDirection.Load( pix );
-        if ( indirLum > 1e-5 && ( prevViewDir.w < 0.0 || getLuminance( direct ) < indirLum ) )
+        if ( ( indirLum > 1e-5 && ( prevViewDir.w < 0.0 || getLuminance( direct ) < indirLum ) ) ||
+             ( surf.roughness <= 0.025 && prevViewDir.w < 0.0 ) )
         {
             const float hitDist = clamp( length( hitPos - surf.position ), 0.0, Q2_MAX_VIEW_DIR_HIT_DIST );
             framebufViewDirection[pix] = float4( -surf.toViewerDir, hitDist );

@@ -25,6 +25,7 @@
 [6] offset 96 v4(uint32)
 [7] offset 112 v4(float32)
 [8] offset 128 v4(float32)
+[9] offset 144 v4(float32)
 === block set 0 binding 4
 
 [0] offset 0 array[](uint32) stride 4

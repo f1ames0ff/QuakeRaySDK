@@ -84,6 +84,9 @@ bool gpuParticleBucketIsAdditive(uint bucket)
 #define GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY     (1u << 16)
 #define GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION     (1u << 17)
 #define GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE          (1u << 18)
+#define GPU_PARTICLE_FLAG_LEAVE_STAIN              (1u << 19)
+#define GPU_PARTICLE_PUBLIC_FLAGS_MASK             0xFFFFFu
+#define GPU_PARTICLE_STAIN_EMITTED_BIT             (1u << 31)
 
 #define GPU_PARTICLE_MEDIUM_SHIFT                  20u
 #define GPU_PARTICLE_MEDIUM_MASK                   0xFu
@@ -118,6 +121,7 @@ struct ShGpuParticle
     uint4  meta;
     float4 spinData;
     float4 mediumResponse;
+    float4 stainConfig;
 };
 
 struct ShParticleBurstCmd
@@ -133,6 +137,7 @@ struct ShParticleBurstCmd
     float4 emissionSpinClusterSeed;
     float4 mediumResponse;
     float4 spawnBoxAndPad;
+    float4 stainConfig;
 };
 
 struct ShParticleShatterEvent
@@ -338,6 +343,7 @@ ShGpuParticle gpuMakeShatterDroplet(
     p.meta           = uint4(childModeAndFlags, textureIndex, cluster, gpuPcgHash(rng));
     p.spinData       = float4(phi, 0.0, 0.0, 0.0);
     p.mediumResponse = float4(0.0, 1.0, 0.0, 0.0);
+    p.stainConfig    = (float4)0.0;
     return p;
 }
 

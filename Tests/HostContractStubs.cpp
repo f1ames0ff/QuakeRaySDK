@@ -264,6 +264,28 @@ QrResult qrSetVectorFieldVolumes(QrInstance, uint32_t, const QrVectorFieldVolume
     return QR_SUCCESS;
 }
 
+QrResult qrStampSurfaceStain(QrInstance, const QrSurfaceStainInfo *)
+{
+    return QR_SUCCESS;
+}
+
+QrResult qrClearSurfaceStains(QrInstance)
+{
+    return QR_SUCCESS;
+}
+
+QrResult qrGetSurfaceStainStats(QrInstance, QrSurfaceStainStats *pOutStats)
+{
+    if (pOutStats != nullptr)
+        *pOutStats = {};
+    return QR_SUCCESS;
+}
+
+QrResult qrSetMediumVolumes(QrInstance, uint32_t, const QrMediumVolume *)
+{
+    return QR_SUCCESS;
+}
+
 QrResult qrSetHdrDisplay(QrInstance, const QrHdrDisplayInfo *pInfo)
 {
     return pInfo == nullptr ? QR_WRONG_ARGUMENT : QR_SUCCESS;
@@ -276,11 +298,6 @@ QrResult qrGetHdrDisplayStatus(QrInstance, QrHdrDisplayStatus *pStatus)
         return QR_WRONG_ARGUMENT;
     }
     *pStatus = {};
-    return QR_SUCCESS;
-}
-
-QrResult qrSetMediumVolumes(QrInstance, uint32_t, const QrMediumVolume *)
-{
     return QR_SUCCESS;
 }
 

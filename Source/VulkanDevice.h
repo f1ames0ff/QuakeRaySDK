@@ -60,6 +60,7 @@
 #include "RayStats.h"
 #include "CpuFrameProfiler.h"
 #include "RHI/RhiGpuParticlePass.h"
+#include "RHI/RhiSurfaceStainPass.h"
 
 namespace qray
 {
@@ -166,6 +167,9 @@ public:
     QrResult CreateVectorField(const QrVectorFieldCreateInfo *pCreateInfo, QrVectorField *pResult);
     QrResult DestroyVectorField(QrVectorField vectorField);
     QrResult SetVectorFieldVolumes(uint32_t count, const QrVectorFieldVolume *pVolumes);
+    QrResult StampSurfaceStain(const QrSurfaceStainInfo *pStainInfo);
+    QrResult ClearSurfaceStains();
+    QrResult GetSurfaceStainStats(QrSurfaceStainStats *pStats);
     QrResult SetMediumVolumes(uint32_t count, const QrMediumVolume *pVolumes);
 
     void CreateMaterial(const QrMaterialCreateInfo *pCreateInfo, QrMaterial *pResult);
@@ -246,6 +250,7 @@ private:
     void CreateDevice(const QrayGpuRequirements &gpuRequirements);
     void CreateNvrhiDevice(const QrayGpuRequirements &gpuRequirements);
     void InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo *info);
+    void WireSurfaceStainPassToRtPasses();
     void InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *info);
     void InitVolumetricSmokePass(const QrInstanceCreateInfo *info, nvrhi::ITexture *blueNoiseTexture);
     void ConnectVolumetricSmokeEnvironment();
@@ -384,6 +389,7 @@ private:
     std::shared_ptr<RhiLightShaftVolumePass> rhiLightShaftVolumePass;
     std::shared_ptr<RhiVolumetricSmokePass> rhiVolumetricSmokePass;
     std::shared_ptr<RhiGpuParticlePass>     rhiGpuParticlePass;
+    std::shared_ptr<RhiSurfaceStainPass>    rhiSurfaceStainPass;
 
     friend struct GpuParticleFrameBuilder;
     uint32_t ResolveParticleMaterialTexture(QrMaterial material) const;
@@ -400,6 +406,7 @@ private:
     std::vector<uint32_t>                                 activeEmitterTextureIndices;
     std::vector<QrParticleBurstInfo>        pendingParticleBursts;
     std::vector<uint32_t>                   pendingParticleBurstTextureIndices;
+    std::vector<QrSurfaceStainInfo>         pendingSurfaceStains;
     float                                   gpuParticleSimTime = 0.0f;
 
     std::shared_ptr<RhiRtReflRefrPass>      rhiRtReflRefrPass;

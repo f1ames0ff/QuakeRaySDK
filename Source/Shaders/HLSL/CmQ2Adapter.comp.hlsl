@@ -449,9 +449,11 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
             ? 0.0
             : getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(pix, 0)));
 
+        const float matAmbient = getMaterialAmbient(albedo);
+        const float specAmbient = lerp(1.0, matAmbient, smoothstep(0.02, 0.25, roughness));
         illuminated =
-            (diffuse + indirect) * ((1.0 - sssMask) * ro_d) +
-            specular * ro_s;
+            (diffuse + indirect) * ((1.0 - sssMask) * ro_d) * matAmbient +
+            specular * ro_s * specAmbient;
         if (sssMask > 0.0)
         {
             sssDiffuse = max(diffuse + indirect, (float3)0.0);
@@ -459,19 +461,18 @@ void q2CompositeUnfiltered(const int2 pix, const int width, const int height)
 
         if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE) != 0)
         {
-            illuminated = diffuse * albedo;
+            illuminated = diffuse * albedo * matAmbient;
         }
         else if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_SPECULAR) != 0)
         {
-            illuminated = specular * ro_s;
+            illuminated = specular * ro_s * specAmbient;
         }
         else if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE) != 0)
         {
-            illuminated = indirect;
+            illuminated = indirect * matAmbient;
         }
 
         illuminated *= throughput;
-        illuminated *= getMaterialAmbient(albedo);
     }
     else
     {

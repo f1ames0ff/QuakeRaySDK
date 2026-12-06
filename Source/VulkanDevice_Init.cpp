@@ -198,6 +198,32 @@ void VulkanDevice::ConnectVolumetricSmokeEnvironment()
     }
 }
 
+void VulkanDevice::WireSurfaceStainPassToRtPasses()
+{
+    if (rhiSurfaceStainPass == nullptr || !rhiSurfaceStainPass->IsCreated())
+    {
+        return;
+    }
+
+    nvrhi::IBuffer *pCounters = rhiSurfaceStainPass->GetCountersBuffer();
+    nvrhi::IBuffer *pHash = rhiSurfaceStainPass->GetHashTableBuffer();
+    nvrhi::ITexture *pAlbedo = rhiSurfaceStainPass->GetAlbedoTexture();
+    nvrhi::ITexture *pSurface = rhiSurfaceStainPass->GetSurfaceTexture();
+    nvrhi::ISampler *pSampler = rhiSurfaceStainPass->GetSampler();
+    if (rhiRtPrimaryPass != nullptr)
+    {
+        rhiRtPrimaryPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+    }
+    if (rhiRtIndirectPass != nullptr)
+    {
+        rhiRtIndirectPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+    }
+    if (rhiRtReflRefrPass != nullptr)
+    {
+        rhiRtReflRefrPass->SetSurfaceStains(pCounters, pHash, pAlbedo, pSurface, pSampler);
+    }
+}
+
 void VulkanDevice::InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo *info)
 {
     if (rhiRasterOverlayPass != nullptr && rhiRtPrimaryPass != nullptr)
@@ -228,6 +254,18 @@ void VulkanDevice::InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo 
         rhiGpuParticlePass->SetBorrowedLayouts(
             rhiRtDirectPass->GetLightLayout(),
             rhiRtPrimaryPass->GetRayStatsLayout());
+    }
+
+    rhiSurfaceStainPass = std::make_shared<RhiSurfaceStainPass>();
+    RhiSurfaceStainPass::CreateInfo stainCreateInfo = {};
+    stainCreateInfo.pDevice = nvrhi->GetDevice();
+    stainCreateInfo.pFrameContext = rhiFrameContext.get();
+    stainCreateInfo.pShaderFolderPath = info->pShaderFolderPath;
+    stainCreateInfo.pfnPrint = [this](const char *pMessage) { Print(pMessage); };
+    if (!rhiSurfaceStainPass->Create(stainCreateInfo))
+    {
+        rhiSurfaceStainPass.reset();
+        Print("Warning: RHI: the surface stain pass is unavailable, persistent surface stains are skipped");
     }
 }
 
@@ -673,6 +711,8 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                     ConnectVolumetricSmokeEnvironment();
                 }
 
+                WireSurfaceStainPassToRtPasses();
+
                 {
                     rhiRtComposePass = std::make_shared<RhiRtComposePass>();
                     if (!rhiRtComposePass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
@@ -729,6 +769,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
             nvrhiFrameSkeleton->SetVolumetricSmokePass(rhiVolumetricSmokePass.get());
             WireOpticalPassesToSkeleton();
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
+            nvrhiFrameSkeleton->SetSurfaceStainPass(rhiSurfaceStainPass.get());
             swapchain->Subscribe(nvrhiFrameSkeleton);
 
             if (RhiSkyPass *skyPass = nvrhiFrameSkeleton->GetSkyPass())
@@ -820,6 +861,7 @@ void VulkanDevice::Destroy() noexcept
     rhiRasterSkyPass.reset();
     rhiProceduralSkyPass.reset();
     rhiCloudsPass.reset();
+    rhiSurfaceStainPass.reset();
     rhiAccelStructs.reset();
 
     rhiTextureTable.reset();

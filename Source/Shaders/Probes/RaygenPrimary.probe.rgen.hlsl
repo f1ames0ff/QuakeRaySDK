@@ -177,7 +177,7 @@
 #include "RaygenPrimary.hlsli"
 #undef main
 
-#define PROBE_DESC_SET 12
+#define PROBE_DESC_SET 13
 
 [[vk::binding(0, PROBE_DESC_SET)]] RWStructuredBuffer<float> probeOutput;
 

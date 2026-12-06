@@ -290,6 +290,32 @@ QrParticleLightStyleMode ParseLightStyleModeName(std::string_view val)
     return QR_PARTICLE_LIGHT_STYLE_NONE;
 }
 
+QrSurfaceStainKind ParseSurfaceStainKindName(std::string_view val)
+{
+    static constexpr struct
+    {
+        const char *name;
+        QrSurfaceStainKind kind;
+    } kKinds[] = {
+        { "none", QR_SURFACE_STAIN_NONE },
+        { "blood", QR_SURFACE_STAIN_BLOOD },
+        { "acid", QR_SURFACE_STAIN_ACID },
+        { "water", QR_SURFACE_STAIN_WATER },
+        { "lava", QR_SURFACE_STAIN_LAVA },
+        { "scorch", QR_SURFACE_STAIN_SCORCH },
+        { "custom", QR_SURFACE_STAIN_CUSTOM },
+    };
+    val = UnquoteSv(val);
+    for (const auto &entry : kKinds)
+    {
+        if (val == entry.name)
+        {
+            return entry.kind;
+        }
+    }
+    return QR_SURFACE_STAIN_NONE;
+}
+
 int32_t ParseLightStyleIndex(std::string_view val)
 {
     static constexpr const char *kStyleNames[] = {
@@ -422,6 +448,13 @@ void ApplyEmitterField(std::string_view key, std::string_view val, EditorParticl
         { "light_style", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleIndex = ParseLightStyleIndex(v); } },
         { "light_style_threshold", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleThreshold = ParseFloatValue(v, d.lightStyleThreshold); } },
         { "light_style_cooldown", [](EditorParticleEmitterDef &d, std::string_view v) { d.lightStyleCooldown = ParseFloatValue(v, d.lightStyleCooldown); } },
+        { "leave_stain", [](EditorParticleEmitterDef &d, std::string_view v) { d.leaveStain = ParseBoolValue(v, d.leaveStain); } },
+        { "stain_kind", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainKind = ParseSurfaceStainKindName(v); } },
+        { "stain_radius", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainRadiusUnits = ParseFloatValue(v, d.stainRadiusUnits); } },
+        { "stain_opacity", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainOpacity = ParseFloatValue(v, d.stainOpacity); } },
+        { "stain_wetness", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainWetness = ParseFloatValue(v, d.stainWetness); } },
+        { "stain_heat", [](EditorParticleEmitterDef &d, std::string_view v) { d.stainHeat = ParseFloatValue(v, d.stainHeat); } },
+        { "stain_color", [](EditorParticleEmitterDef &d, std::string_view v) { ParseFloatArray(v, d.stainColor, 3); } },
     };
     ApplyYamlBinding(kBindings, key, val, dst);
 }
@@ -575,6 +608,17 @@ struct ExtraPresetFlags
     bool softDepthFade;
 };
 
+struct StainPresetTemplate
+{
+    bool leaveStain;
+    QrSurfaceStainKind kind;
+    float radiusUnits;
+    float opacity;
+    float wetness;
+    float heat;
+    float color[3];
+};
+
 struct PresetTemplate
 {
     EditorParticlePreset preset;
@@ -605,6 +649,7 @@ struct PresetTemplate
     bool additiveBlend;
     MediumPresetTemplate medium;
     ExtraPresetFlags extra;
+    StainPresetTemplate stain;
 };
 
 constexpr PresetTemplate kPresetTemplates[] = {
@@ -616,6 +661,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         32.0f, 0.0f, true, false, true, true, true,
         { true, true, false, false, false, 0.15f, 2.2f, 16.0f, 0.0f, 0.20f, 0.0f },
         { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
+        { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
     {
         EditorParticlePreset::MetalStrikeSparks, QR_GPU_PARTICLE_RENDER_SPARK,
@@ -625,6 +671,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         26.0f, 0.0f, true, false, true, true, true,
         { true, true, false, false, false, 0.10f, 2.0f, 15.0f, 0.0f, 0.22f, 0.0f },
         { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
+        { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
     {
         EditorParticlePreset::LightningConcreteHit, QR_GPU_PARTICLE_RENDER_DEBRIS_3D,
@@ -634,6 +681,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         0.0f, 6.0f, true, true, false, false, false,
         { true, false, false, false, false, 0.70f, 1.2f, 0.0f, 1.5f, 0.45f, 0.15f },
         { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
+        { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
     {
         EditorParticlePreset::FireEmbers, QR_GPU_PARTICLE_RENDER_SPARK,
@@ -643,6 +691,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         10.0f, 0.0f, true, false, true, true, true,
         { true, true, false, false, false, 0.0f, 2.0f, 14.0f, 0.0f, 0.15f, 0.0f },
         { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
+        { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
     {
         EditorParticlePreset::WindDust, QR_GPU_PARTICLE_RENDER_BILLBOARD,
@@ -652,6 +701,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         0.0f, 1.5f, true, false, true, false, false,
         { true, false, false, false, true, 0.02f, 2.5f, 2.5f, 3.0f, 0.20f, 1.0f },
         { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
+        { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
     {
         EditorParticlePreset::QuakeRetroShotgun, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE,
@@ -661,15 +711,17 @@ constexpr PresetTemplate kPresetTemplates[] = {
         0.0f, 0.0f, true, true, false, false, false,
         { true, false, false, false, false, 0.70f, 1.2f, 0.0f, 1.5f, 0.45f, 0.15f },
         { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
+        { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
     {
         EditorParticlePreset::QuakeRetroBlood, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE,
         42.0f, 0.0f, 32u, 80.0f, 220.0f, 2.2f, 4.0f, 1.00f, 0.0f, 5.0f, 8.0f,
         1.15f, 0.40f, 0.25f, 0.75f,
-        { 0.62f, 0.04f, 0.03f, 1.0f }, { 0.42f, 0.02f, 0.02f, 1.0f },
+        { 0.205f, 0.002f, 0.0015f, 1.0f }, { 0.110f, 0.0008f, 0.0005f, 1.0f },
         0.0f, 0.0f, true, true, false, false, false,
         { true, false, false, false, true, 1.06f, 1.5f, 0.35f, 5.0f, 0.30f, 1.0f },
         { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
+        { true, QR_SURFACE_STAIN_BLOOD, 6.5f, 0.45f, 0.85f, 0.0f, { 0.045f, 0.0015f, 0.0012f } },
     },
     {
         EditorParticlePreset::ElectricShortCircuit, QR_GPU_PARTICLE_RENDER_SPARK,
@@ -679,6 +731,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         44.0f, 0.0f, true, false, true, true, true,
         { true, false, false, false, false, 0.10f, 1.8f, 6.0f, 0.5f, 0.25f, 0.0f },
         { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
+        { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
     {
         EditorParticlePreset::WaterSplash, QR_GPU_PARTICLE_RENDER_LIQUID,
@@ -688,6 +741,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         0.0f, 0.0f, true, true, false, false, false,
         { true, false, false, false, true, 0.92f, 1.2f, 0.0f, 0.0f, 0.35f, 0.25f },
         { { 0.0f, 0.0f, 0.0f }, 4.5f, false, false, true, false, false },
+        { true, QR_SURFACE_STAIN_WATER, 10.0f, 0.0f, 0.95f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
     {
         EditorParticlePreset::AcidSplash, QR_GPU_PARTICLE_RENDER_LIQUID,
@@ -697,15 +751,17 @@ constexpr PresetTemplate kPresetTemplates[] = {
         0.0f, 0.0f, true, true, false, false, false,
         { true, false, false, false, true, 0.85f, 1.5f, 0.0f, 0.0f, 0.28f, 0.15f },
         { { 0.0f, 0.0f, 0.0f }, 4.2f, false, false, true, false, false },
+        { true, QR_SURFACE_STAIN_ACID, 6.5f, 0.40f, 0.75f, 0.0f, { 0.009f, 0.0375f, 0.0025f } },
     },
     {
         EditorParticlePreset::LavaSplash, QR_GPU_PARTICLE_RENDER_LIQUID,
-        46.0f, 0.0f, 20u, 50.0f, 155.0f, 3.8f, 6.8f, 0.85f, 0.014f, 0.60f, 1.25f,
-        1.35f, 0.35f, 0.05f, 0.85f,
-        { 1.0f, 0.38f, 0.04f, 1.0f }, { 0.42f, 0.08f, 0.01f, 1.0f },
-        30.0f, 0.0f, true, true, false, false, false,
+        42.0f, 0.0f, 32u, 65.0f, 195.0f, 2.4f, 4.4f, 0.60f, 0.015f, 1.2f, 2.6f,
+        1.15f, 0.35f, 0.20f, 0.75f,
+        { 0.85f, 0.08f, 0.006f, 1.0f }, { 0.18f, 0.012f, 0.002f, 0.85f },
+        6.0f, 0.0f, true, true, true, true, false,
         { true, false, false, false, true, 0.65f, 1.6f, 0.0f, 1.5f, 0.25f, 0.10f },
         { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
+        { true, QR_SURFACE_STAIN_LAVA, 7.0f, 0.42f, 0.0f, 1.0f, { 0.065f, 0.058f, 0.052f } },
     },
     {
         EditorParticlePreset::WeatherRain, QR_GPU_PARTICLE_RENDER_LIQUID,
@@ -715,6 +771,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         0.0f, 0.0f, true, false, true, false, false,
         { true, false, false, false, false, 0.85f, 1.0f, 0.0f, 0.0f, 0.35f, 0.0f },
         { { 128.0f, 128.0f, 8.0f }, 0.0f, true, false, false, true, false },
+        { true, QR_SURFACE_STAIN_WATER, 8.0f, 0.0f, 0.45f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
     {
         EditorParticlePreset::WaterDrip, QR_GPU_PARTICLE_RENDER_LIQUID,
@@ -724,6 +781,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         0.0f, 0.0f, true, false, false, false, false,
         { true, false, false, false, false, 0.85f, 1.0f, 0.0f, 0.0f, 0.35f, 0.0f },
         { { 0.0f, 0.0f, 0.0f }, 1.0f, true, false, false, true, false },
+        { true, QR_SURFACE_STAIN_WATER, 6.0f, 0.0f, 0.78f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
     {
         EditorParticlePreset::VolumetricSmoke, QR_GPU_PARTICLE_RENDER_BILLBOARD,
@@ -733,6 +791,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         0.0f, 0.4f, true, false, true, false, false,
         { true, false, false, false, false, 0.15f, 2.5f, 2.0f, 0.0f, 0.25f, 0.60f },
         { { 48.0f, 48.0f, 24.0f }, 4.0f, false, false, false, false, true },
+        { false, QR_SURFACE_STAIN_NONE, 0.0f, 0.0f, 0.0f, 0.0f, { 0.0f, 0.0f, 0.0f } },
     },
 };
 
@@ -824,6 +883,16 @@ void AppendEmitterYaml(std::string &out, const EditorParticleEmitterDef &e)
         out += "      light_style: " + std::to_string(e.lightStyleIndex) + "\n";
         out += "      light_style_threshold: " + FormatFloatCompact(e.lightStyleThreshold) + "\n";
         out += "      light_style_cooldown: " + FormatFloatCompact(e.lightStyleCooldown) + "\n";
+    }
+    if (e.leaveStain)
+    {
+        out += "      leave_stain: 1\n";
+        out += std::string("      stain_kind: ") + EditorSurfaceStainKindLabel(e.stainKind) + "\n";
+        out += "      stain_radius: " + FormatFloatCompact(e.stainRadiusUnits) + "\n";
+        out += "      stain_opacity: " + FormatFloatCompact(e.stainOpacity) + "\n";
+        out += "      stain_wetness: " + FormatFloatCompact(e.stainWetness) + "\n";
+        out += "      stain_heat: " + FormatFloatCompact(e.stainHeat) + "\n";
+        out += "      stain_color: " + FormatVec(e.stainColor, 3) + "\n";
     }
 }
 
@@ -1133,6 +1202,7 @@ void AppendSubmergedBubbles(const EditorLiquidSplashParams &params, const float 
     bubbles.buoyancy = buoyancy;
     bubbles.mediumTurbulenceScale = 0.85f;
     bubbles.emission = 0.0f;
+    bubbles.leaveStain = false;
     std::copy_n(tint, 3, bubbles.colorStart);
     bubbles.colorStart[3] = alpha;
     std::copy_n(tint, 3, bubbles.colorEnd);
@@ -1163,6 +1233,7 @@ EditorParticleEmitterDef BuildSplashMistDef(const EditorParticleEmitterDef &drop
     mist.killOnLiquidEntry = false;
     mist.softDepthFade = true;
     mist.emission = 0.0f;
+    mist.leaveStain = false;
     if (isSlime)
     {
         mist.colorStart[0] = std::min(lin[0] * 1.15f, 1.0f);
@@ -1186,17 +1257,12 @@ EditorParticleEmitterDef BuildSplashMistDef(const EditorParticleEmitterDef &drop
     return mist;
 }
 
-void AppendWaterOrSlimeSplashBursts(const EditorLiquidSplashParams &params, const float dir[3],
-                                    const SplashScaleFactors &sc, bool isSlime,
-                                    std::vector<QrParticleBurstInfo> &outBursts)
+EditorParticleEmitterDef BuildSplashDropsDef(const EditorLiquidSplashParams &params,
+                                             const float dir[3],
+                                             const SplashScaleFactors &sc,
+                                             bool isSlime,
+                                             const float lin[3])
 {
-    static constexpr float kDefaultWater[3] = { 171.0f / 255.0f, 193.0f / 255.0f, 210.0f / 255.0f };
-    static constexpr float kDefaultAcid[3] = { 122.0f / 255.0f, 143.0f / 255.0f, 21.0f / 255.0f };
-
-    float lin[3] = {};
-    ComputeLinearSplashTint(isSlime ? params.acidColor : params.waterColor,
-                            isSlime ? kDefaultAcid : kDefaultWater, lin);
-
     EditorParticleEmitterDef drops = MakeSplashBaseDef(
         params, dir, isSlime ? EditorParticlePreset::AcidSplash : EditorParticlePreset::WaterSplash);
     drops.burstCount = ScaleSplashCount(isSlime ? 24u : 26u, sc.countMul, 6u);
@@ -1215,6 +1281,27 @@ void AppendWaterOrSlimeSplashBursts(const EditorLiquidSplashParams &params, cons
     drops.emission = 0.0f;
     drops.selfLit = false;
     drops.additiveBlend = false;
+    if (isSlime)
+    {
+        drops.stainColor[0] = lin[0] * 0.12f;
+        drops.stainColor[1] = lin[1] * 0.12f;
+        drops.stainColor[2] = lin[2] * 0.12f;
+    }
+    return drops;
+}
+
+void AppendWaterOrSlimeSplashBursts(const EditorLiquidSplashParams &params, const float dir[3],
+                                    const SplashScaleFactors &sc, bool isSlime,
+                                    std::vector<QrParticleBurstInfo> &outBursts)
+{
+    static constexpr float kDefaultWater[3] = { 171.0f / 255.0f, 193.0f / 255.0f, 210.0f / 255.0f };
+    static constexpr float kDefaultAcid[3] = { 122.0f / 255.0f, 143.0f / 255.0f, 21.0f / 255.0f };
+
+    float lin[3] = {};
+    ComputeLinearSplashTint(isSlime ? params.acidColor : params.waterColor,
+                            isSlime ? kDefaultAcid : kDefaultWater, lin);
+
+    const EditorParticleEmitterDef drops = BuildSplashDropsDef(params, dir, sc, isSlime, lin);
     outBursts.push_back(BuildEditorBurstQuakeUnits(drops));
     outBursts.push_back(BuildEditorBurstQuakeUnits(BuildSplashMistDef(drops, sc, isSlime, lin)));
 
@@ -1304,6 +1391,15 @@ const char *EditorParticlePresetLabel(EditorParticlePreset preset)
     };
     const uint32_t idx = uint32_t(preset);
     return idx < std::size(kLabels) ? kLabels[idx] : "Custom";
+}
+
+const char *EditorSurfaceStainKindLabel(QrSurfaceStainKind kind)
+{
+    static constexpr const char *kLabels[] = {
+        "none", "blood", "acid", "water", "lava", "scorch", "custom"
+    };
+    const uint32_t idx = uint32_t(kind);
+    return idx < std::size(kLabels) ? kLabels[idx] : "none";
 }
 
 const char *EditorParticleRenderModeLabel(QrGpuParticleRenderMode mode)
@@ -1430,6 +1526,13 @@ void ApplyEditorParticlePreset(EditorParticlePreset preset, EditorParticleEmitte
         ioDef.killOnLiquidEntry = t.extra.killOnLiquidEntry;
         ioDef.shatterOnCollision = t.extra.shatterOnCollision;
         ioDef.softDepthFade = t.extra.softDepthFade;
+        ioDef.leaveStain = t.stain.leaveStain;
+        ioDef.stainKind = t.stain.kind;
+        ioDef.stainRadiusUnits = t.stain.radiusUnits;
+        ioDef.stainOpacity = t.stain.opacity;
+        ioDef.stainWetness = t.stain.wetness;
+        ioDef.stainHeat = t.stain.heat;
+        std::copy_n(t.stain.color, 3, ioDef.stainColor);
         if (preset == EditorParticlePreset::ElectricShortCircuit)
         {
             ioDef.lightStyleMode = QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST;
@@ -1475,6 +1578,7 @@ uint32_t PackEditorParticleFlags(const EditorParticleEmitterDef &def)
         { &EditorParticleEmitterDef::shatterOnCollision,
           QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT },
         { &EditorParticleEmitterDef::softDepthFade, QR_GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE_BIT },
+        { &EditorParticleEmitterDef::leaveStain, QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT },
     };
     uint32_t flags = 0u;
     for (const auto &entry : kFlagBits)
@@ -1530,6 +1634,17 @@ QrParticleBurstInfo BuildEditorBurstQuakeUnits(const EditorParticleEmitterDef &d
     out.mediumResponse.hazardDecayRate = std::max(0.0f, def.hazardDecayRate);
     out.mediumResponse.entrySpeedRetention = def.entrySpeedRetention;
     out.mediumResponse.turbulenceScale = std::max(0.0f, def.mediumTurbulenceScale);
+    if (def.leaveStain)
+    {
+        out.stain.kind = def.stainKind;
+        out.stain.radius = std::max(0.0f, def.stainRadiusUnits);
+        out.stain.opacity = std::clamp(def.stainOpacity, 0.0f, 1.0f);
+        out.stain.wetness = std::clamp(def.stainWetness, 0.0f, 1.0f);
+        out.stain.heat = std::clamp(def.stainHeat, 0.0f, 1.0f);
+        out.stain.color.data[0] = std::clamp(def.stainColor[0], 0.0f, 1.0f);
+        out.stain.color.data[1] = std::clamp(def.stainColor[1], 0.0f, 1.0f);
+        out.stain.color.data[2] = std::clamp(def.stainColor[2], 0.0f, 1.0f);
+    }
     return out;
 }
 

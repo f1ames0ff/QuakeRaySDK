@@ -315,6 +315,7 @@ QrParticleBurstInfo SpatialFrame::ParticleBurst(const QrParticleBurstInfo &value
     result.spawnBoxHalfExtents = { { 0.5f * (boxMax.data[0] - boxMin.data[0]),
                                      0.5f * (boxMax.data[1] - boxMin.data[1]),
                                      0.5f * (boxMax.data[2] - boxMin.data[2]) } };
+    result.stain.radius = Length(value.stain.radius);
     return result;
 }
 
@@ -322,6 +323,16 @@ QrParticleEmitterInfo SpatialFrame::ParticleEmitter(const QrParticleEmitterInfo 
 {
     QrParticleEmitterInfo result = value;
     result.burst = ParticleBurst(value.burst);
+    return result;
+}
+
+QrSurfaceStainInfo SpatialFrame::SurfaceStain(const QrSurfaceStainInfo &value) const
+{
+    QrSurfaceStainInfo result = value;
+    result.position = Point(value.position);
+    result.normal = Direction(value.normal);
+    result.velocity = Point(value.velocity);
+    result.radius = Length(value.radius);
     return result;
 }
 

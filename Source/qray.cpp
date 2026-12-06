@@ -623,6 +623,21 @@ QrResult qrSetVectorFieldVolumes(QrInstance qrInstance, uint32_t count, const Qr
     return CallParticleApi(qrInstance, &VulkanDevice::SetVectorFieldVolumes, count, pVolumes);
 }
 
+QrResult qrStampSurfaceStain(QrInstance qrInstance, const QrSurfaceStainInfo *pStainInfo)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::StampSurfaceStain, pStainInfo);
+}
+
+QrResult qrClearSurfaceStains(QrInstance qrInstance)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::ClearSurfaceStains);
+}
+
+QrResult qrGetSurfaceStainStats(QrInstance qrInstance, QrSurfaceStainStats *pOutStats)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::GetSurfaceStainStats, pOutStats);
+}
+
 QrResult qrSetMediumVolumes(QrInstance qrInstance, uint32_t count, const QrMediumVolume *pVolumes)
 {
     return CallParticleApi(qrInstance, &VulkanDevice::SetMediumVolumes, count, pVolumes);
