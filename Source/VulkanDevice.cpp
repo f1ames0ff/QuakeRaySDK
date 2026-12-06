@@ -26,10 +26,12 @@
 #include "HaltonSequence.h"
 #include "LightShaftMath.h"
 #include "Matrix.h"
+#include "ProceduralSkyMath.h"
 #include "RenderResolutionHelper.h"
 #include "SamplerFilterPolicy.h"
 #include "QrException.h"
 #include "Utils.h"
+#include "WaterSmoothing.h"
 #include "Const.h"
 #include "Generated/ShaderCommonC.h"
 #include "GeometryBounds.h"
@@ -48,6 +50,30 @@ float ElapsedMilliseconds(std::chrono::steady_clock::time_point begin,
                           std::chrono::steady_clock::time_point end)
 {
     return std::chrono::duration<float, std::milli>(end - begin).count();
+}
+
+bool PreparePreLockWaterSmoothing(const QrGeometryUploadInfo *&uploadInfo,
+                                  QrGeometryUploadInfo &converted,
+                                  std::vector<QrVertex> &convertedVertices)
+{
+    if (uploadInfo == nullptr || !ShouldSmoothWaterGeometry(*uploadInfo))
+    {
+        return false;
+    }
+
+    if (uploadInfo->pVertices != convertedVertices.data())
+    {
+        convertedVertices.assign(uploadInfo->pVertices, uploadInfo->pVertices + uploadInfo->vertexCount);
+    }
+    if (uploadInfo != &converted)
+    {
+        converted = *uploadInfo;
+    }
+
+    ApplyWaterSmoothNormalsToVertices(*uploadInfo, convertedVertices.data());
+    converted.pVertices = convertedVertices.data();
+    uploadInfo = &converted;
+    return true;
 }
 
 QrFloat3D SpatialPoint(const SpatialFrame &frame, const QrFloat3D &value)
@@ -684,6 +710,242 @@ void SyncRenderedCloudShadowPlacement(const RhiCloudsPass *pCloudsPass,
     std::memcpy(pUniform->cloudShadowPlacement,
                 pCloudsPass->GetShadowPlacement(),
                 sizeof(pUniform->cloudShadowPlacement));
+}
+
+struct ProceduralSkyWiringContext
+{
+    const RhiCloudsPass *cloudsPass = nullptr;
+    const RhiProceduralSkyPass *skyPass = nullptr;
+    ShGlobalUniform *mutableUniform = nullptr;
+};
+
+void NormalizeVec3Or(const float src[3], const float fallback[3], float dst[3])
+{
+    const float lenSq = src[0] * src[0] + src[1] * src[1] + src[2] * src[2];
+    if (lenSq > 1.0e-8f)
+    {
+        const float invLen = 1.0f / std::sqrt(lenSq);
+        dst[0] = src[0] * invLen;
+        dst[1] = src[1] * invLen;
+        dst[2] = src[2] * invLen;
+    }
+    else
+    {
+        dst[0] = fallback[0];
+        dst[1] = fallback[1];
+        dst[2] = fallback[2];
+    }
+}
+
+bool PopulateSinglePlanetSlot(const QrSkyPlanet &src,
+                              uint32_t outSlot,
+                              RhiProceduralSkyPass::CosmicParams &cp)
+{
+    if (src.enabled == QR_FALSE || src.angularRadius <= 1.0e-4f)
+    {
+        return false;
+    }
+
+    const float fallbackDir[3] = { 0.45f, 0.35f, 0.82f };
+    const float fallbackRing[3] = { 0.35f, -0.45f, 0.82f };
+    NormalizeVec3Or(src.direction.data, fallbackDir, cp.planetDirRadius[outSlot]);
+    cp.planetDirRadius[outSlot][3] = std::clamp(src.angularRadius, 0.0f, 0.55f);
+
+    cp.planetAlbedoSeed[outSlot][0] = std::max(src.albedoTint.data[0], 0.0f);
+    cp.planetAlbedoSeed[outSlot][1] = std::max(src.albedoTint.data[1], 0.0f);
+    cp.planetAlbedoSeed[outSlot][2] = std::max(src.albedoTint.data[2], 0.0f);
+    cp.planetAlbedoSeed[outSlot][3] = src.seed;
+
+    cp.planetAtmo[outSlot][0] = std::max(src.atmosphereColor.data[0], 0.0f);
+    cp.planetAtmo[outSlot][1] = std::max(src.atmosphereColor.data[1], 0.0f);
+    cp.planetAtmo[outSlot][2] = std::max(src.atmosphereColor.data[2], 0.0f);
+    cp.planetAtmo[outSlot][3] = std::max(src.atmosphereDensity, 0.0f);
+
+    const bool ringsOn = src.ringsEnabled != QR_FALSE && src.ringOuterRadius > src.ringInnerRadius;
+    NormalizeVec3Or(src.ringNormal.data, fallbackRing, cp.planetRingNormalInner[outSlot]);
+    cp.planetRingNormalInner[outSlot][3] = ringsOn ? std::max(src.ringInnerRadius, 1.02f) : 0.0f;
+
+    cp.planetRingColorOuter[outSlot][0] = std::max(src.ringColor.data[0], 0.0f);
+    cp.planetRingColorOuter[outSlot][1] = std::max(src.ringColor.data[1], 0.0f);
+    cp.planetRingColorOuter[outSlot][2] = std::max(src.ringColor.data[2], 0.0f);
+    cp.planetRingColorOuter[outSlot][3] = ringsOn ? std::max(src.ringOuterRadius, 1.15f) : 0.0f;
+
+    cp.planetMeta[outSlot][0] = float(uint32_t(src.surfaceType));
+    cp.planetMeta[outSlot][1] = ringsOn ? 1.0f : 0.0f;
+    return true;
+}
+
+void PopulateCosmicAndPlanetParams(const QrDrawFrameSkyParams *pSkyParams,
+                                   float timeSeconds,
+                                   float baseWind,
+                                   RhiProceduralSkyPass::CosmicParams &cp)
+{
+    cp = {};
+    if (pSkyParams == nullptr)
+    {
+        return;
+    }
+
+    cp.cosmicConfig[0] = float(uint32_t(pSkyParams->proceduralCosmicStyle));
+    cp.cosmicConfig[1] = std::max(pSkyParams->proceduralCosmicIntensity, 0.0f);
+    cp.cosmicConfig[2] = pSkyParams->proceduralCosmicSeed;
+    cp.cosmicConfig[3] = pSkyParams->proceduralCosmicScale > 0.0f ? pSkyParams->proceduralCosmicScale : 1.0f;
+
+    cp.cosmicPrimary[0] = std::max(pSkyParams->proceduralCosmicPrimaryColor.data[0], 0.0f);
+    cp.cosmicPrimary[1] = std::max(pSkyParams->proceduralCosmicPrimaryColor.data[1], 0.0f);
+    cp.cosmicPrimary[2] = std::max(pSkyParams->proceduralCosmicPrimaryColor.data[2], 0.0f);
+    cp.cosmicPrimary[3] = std::clamp(pSkyParams->proceduralSpaceFactor, 0.0f, 1.0f);
+
+    cp.cosmicSecondary[0] = std::max(pSkyParams->proceduralCosmicSecondaryColor.data[0], 0.0f);
+    cp.cosmicSecondary[1] = std::max(pSkyParams->proceduralCosmicSecondaryColor.data[1], 0.0f);
+    cp.cosmicSecondary[2] = std::max(pSkyParams->proceduralCosmicSecondaryColor.data[2], 0.0f);
+    cp.cosmicSecondary[3] = 1.0f;
+
+    const bool cirrusOn = pSkyParams->proceduralCirrusEnabled != QR_FALSE &&
+                          pSkyParams->proceduralCirrusCoverage < 0.999f &&
+                          pSkyParams->proceduralCirrusDensity > 0.0f;
+    const float cirrusHeight = pSkyParams->proceduralCirrusHeightMeters > 0.0f
+        ? pSkyParams->proceduralCirrusHeightMeters
+        : 9500.0f;
+    const float cirrusWindScale = pSkyParams->proceduralCirrusWindScale > 0.0f
+        ? pSkyParams->proceduralCirrusWindScale
+        : 1.0f;
+    const float cirrusBaseWind = std::abs(baseWind) > 1.0e-3f ? baseWind : 0.8f;
+
+    cp.cirrusParams[0] = cirrusOn ? 1.0f : 0.0f;
+    cp.cirrusParams[1] = std::clamp(pSkyParams->proceduralCirrusCoverage, 0.0f, 0.99f);
+    cp.cirrusParams[2] = std::max(pSkyParams->proceduralCirrusDensity, 0.0f);
+    cp.cirrusParams[3] = cirrusHeight;
+    cp.cirrusMotion[0] = cirrusBaseWind * cirrusWindScale;
+    cp.cirrusMotion[1] = timeSeconds;
+    cp.cirrusMotion[2] = pSkyParams->celestialRotationRadians;
+
+    uint32_t outCount = 0;
+    for (uint32_t i = 0; i < QR_MAX_SKY_PLANETS; ++i)
+    {
+        if (PopulateSinglePlanetSlot(pSkyParams->proceduralPlanets[i], outCount, cp))
+        {
+            ++outCount;
+        }
+    }
+    cp.cirrusMotion[3] = float(outCount);
+}
+
+void FillProceduralCubemapFaceBasis(float (&faceBasis)[18][4])
+{
+    constexpr float PI = 3.14159265358979323846f;
+    const float faceAngles[6][2] = {
+        { 0.0f, PI / 2.0f }, { 0.0f, -PI / 2.0f }, { -PI / 2.0f, 0.0f },
+        { PI / 2.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, PI },
+    };
+    float view[16];
+    const float origin[3] = { 0.0f, 0.0f, 0.0f };
+    for (uint32_t face = 0; face < 6; ++face)
+    {
+        Matrix::GetViewMatrix(view, origin, faceAngles[face][0], faceAngles[face][1], 0.0f);
+        faceBasis[face * 3 + 0][0] = view[0]; faceBasis[face * 3 + 0][1] = view[4]; faceBasis[face * 3 + 0][2] = view[8];
+        faceBasis[face * 3 + 1][0] = view[1]; faceBasis[face * 3 + 1][1] = view[5]; faceBasis[face * 3 + 1][2] = view[9];
+        faceBasis[face * 3 + 2][0] = view[2]; faceBasis[face * 3 + 2][1] = view[6]; faceBasis[face * 3 + 2][2] = view[10];
+    }
+}
+
+void UpdateCloudMotionUniforms(uint32_t skyType,
+                               const ProceduralSkyWiringContext &ctx,
+                               const NvrhiFrameSkeleton::SkyFrameInputs &sky)
+{
+    const auto &p = sky.proceduralSkyParams;
+    const bool cloudsEnabled = skyType == SKY_TYPE_PROCEDURAL && sky.cloudsLayer;
+    const bool volumeEnabled = cloudsEnabled &&
+                               ctx.cloudsPass != nullptr && ctx.cloudsPass->IsCreated() &&
+                               ctx.skyPass != nullptr && ctx.skyPass->IsCreated();
+    ctx.mutableUniform->cloudLayerMotion[0] = cloudsEnabled ? p.cloudParams[2] : 0.0f;
+    ctx.mutableUniform->cloudLayerMotion[1] = volumeEnabled ? p.cloudLayer[0] : 0.0f;
+    ctx.mutableUniform->cloudLayerMotion[2] = volumeEnabled ? p.cloudLayer[1] : 0.0f;
+    ctx.mutableUniform->cloudLayerMotion[3] = cloudsEnabled ? std::clamp(p.skyParams[1], 0.0f, 1.0f) : 0.0f;
+    AssignCloudShadowPlacement(ctx.cloudsPass, sky.cloudsParams, sky.cloudsShadowParams,
+                               sky.cloudsQuality, volumeEnabled, ctx.mutableUniform);
+}
+
+void PopulateProceduralSkyFrameInputs(const QrDrawFrameInfo &drawInfo,
+                                      const ShGlobalUniform *globalUniform,
+                                      Scene &scene,
+                                      const ProceduralSkyWiringContext &ctx,
+                                      NvrhiFrameSkeleton::SkyFrameInputs &sky)
+{
+    RhiProceduralSkyPass::Params p = {};
+    float sunColor[3] = {};
+    const bool applyLegacySunColor = ConfigureProceduralSkySunAndTint(
+        drawInfo.pSkyParams, globalUniform, scene, p, sunColor);
+
+    const uint32_t cloudsQuality = drawInfo.pSkyParams != nullptr
+        ? std::min(drawInfo.pSkyParams->skyCloudsQuality, uint32_t(QR_SKY_CLOUDS_MAX_QUALITY))
+        : 2;
+    float cloudAltitude = 3500.0f;
+    float cloudThickness = 2250.0f;
+
+    p.cloudColor[3] = globalUniform->time;
+    if (drawInfo.pSkyParams != nullptr)
+    {
+        const float *c = &drawInfo.pSkyParams->skyCubemapRotationTransform.matrix[0][0];
+        p.cloudColor[0] = c[0];
+        p.cloudColor[1] = c[1];
+        p.cloudColor[2] = c[2];
+        p.cloudParams[0] = c[3];
+        p.cloudParams[1] = c[4];
+        p.cloudParams[2] = c[5];
+        p.cloudParams[3] = c[6];
+        cloudAltitude = c[7] > 0.0f ? c[7] : cloudAltitude;
+        cloudThickness = c[8] > 0.0f ? c[8] : cloudThickness;
+    }
+
+    const float wind = RhiCloudsPass::GetWindSpeed(p.cloudParams[2], cloudAltitude);
+    p.cloudParams[2] = wind;
+    p.cloudLayer[0] = cloudAltitude;
+    p.cloudLayer[1] = cloudThickness;
+    p.cloudLayer[2] = 1.0f;
+    p.cloudLayer[3] = 1.0f;
+    p.cloudAnchor[0] = globalUniform->cameraPosition[0];
+    p.cloudAnchor[1] = globalUniform->cameraPosition[1];
+    p.cloudAnchor[2] = globalUniform->cameraPosition[2];
+    p.cloudAnchor[3] = 0.35f;
+    FillProceduralCubemapFaceBasis(p.faceBasis);
+
+    RhiCloudsPass::LayerParams clouds = {};
+    static_assert(offsetof(RhiCloudsPass::LayerParams, cloudMarch) == sizeof(RhiProceduralSkyPass::Params),
+                  "the layer params must start with the procedural sky params");
+    std::memcpy(&clouds, &p, sizeof(p));
+    if (applyLegacySunColor)
+    {
+        clouds.sunDiscColor[0] = sunColor[0];
+        clouds.sunDiscColor[1] = sunColor[1];
+        clouds.sunDiscColor[2] = sunColor[2];
+    }
+    clouds.cloudParams[2] = wind;
+    clouds.cloudMarch[0] = float(RhiCloudsPass::GetViewSteps(cloudsQuality));
+    clouds.cloudMarch[2] = 0.35f;
+    clouds.cloudMarch[3] = 0.75f;
+    sky.cloudsParams = clouds;
+
+    RhiCloudsPass::ShadowParams cloudsShadow = {};
+    cloudsShadow.sunDirection[0] = p.sunDirection[0];
+    cloudsShadow.sunDirection[1] = p.sunDirection[1];
+    cloudsShadow.sunDirection[2] = p.sunDirection[2];
+    cloudsShadow.sunDirection[3] = cloudAltitude;
+    cloudsShadow.cloudLayer[0] = cloudThickness;
+    cloudsShadow.cloudLayer[1] = p.cloudParams[0];
+    cloudsShadow.cloudLayer[2] = p.cloudParams[1];
+    cloudsShadow.cloudLayer[3] = clouds.cloudMarch[2];
+    cloudsShadow.cloudMarch[0] = p.cloudColor[3];
+    cloudsShadow.cloudMarch[1] = wind;
+    sky.cloudsShadowParams = cloudsShadow;
+    sky.cloudsLayer = p.cloudParams[3] > 0.5f && p.skyParams[1] > 0.0f;
+    sky.cloudsQuality = cloudsQuality;
+    sky.proceduralSkyParams = p;
+
+    UpdateCloudMotionUniforms(globalUniform->skyType, ctx, sky);
+    PopulateCosmicAndPlanetParams(drawInfo.pSkyParams, globalUniform->time, wind, sky.proceduralCosmicParams);
+    std::memcpy(sky.proceduralCosmicParams.faceBasis, p.faceBasis, sizeof(p.faceBasis));
+    PopulateProceduralSkyCosmicUniform(p, sky.proceduralCosmicParams, globalUniform->skyType, false, ctx.mutableUniform);
 }
 
 }
@@ -1942,119 +2204,14 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
 
     if (!drawInfo.renderUiOnly)
     {
-        RhiProceduralSkyPass::Params p = {};
-        float sunColor[3] = {};
-        const bool applyLegacySunColor = ConfigureProceduralSkySunAndTint(
-            drawInfo.pSkyParams, globalUniform, *scene, p, sunColor);
-
-        const uint32_t cloudsQuality = drawInfo.pSkyParams != nullptr
-            ? std::min(drawInfo.pSkyParams->skyCloudsQuality, uint32_t(QR_SKY_CLOUDS_MAX_QUALITY))
-            : 2;
-        float cloudAltitude = 3500.0f;
-        float cloudThickness = 2250.0f;
-
-        p.cloudColor[3] = globalUniform->time;
-        if (drawInfo.pSkyParams)
-        {
-            const float *c = &drawInfo.pSkyParams->skyCubemapRotationTransform.matrix[0][0];
-            p.cloudColor[0] = c[0];
-            p.cloudColor[1] = c[1];
-            p.cloudColor[2] = c[2];
-            p.cloudParams[0] = c[3];
-            p.cloudParams[1] = c[4];
-            p.cloudParams[2] = c[5];
-            p.cloudParams[3] = c[6];
-
-            if (c[7] > 0.0f)
-            {
-                cloudAltitude = c[7];
-            }
-            if (c[8] > 0.0f)
-            {
-                cloudThickness = c[8];
-            }
-        }
-
-        const float wind = RhiCloudsPass::GetWindSpeed(p.cloudParams[2], cloudAltitude);
-        p.cloudParams[2] = wind;
-        p.cloudLayer[0] = cloudAltitude;
-        p.cloudLayer[1] = cloudThickness;
-        p.cloudLayer[2] = 1.0f;
-        p.cloudLayer[3] = 1.0f;
-        p.cloudAnchor[0] = globalUniform->cameraPosition[0];
-        p.cloudAnchor[1] = globalUniform->cameraPosition[1];
-        p.cloudAnchor[2] = globalUniform->cameraPosition[2];
-        p.cloudAnchor[3] = 0.35f;
-
-        constexpr float PI = 3.14159265358979323846f;
-        const float faceAngles[6][2] = {
-            { 0.0f,        PI / 2.0f },
-            { 0.0f,       -PI / 2.0f },
-            { -PI / 2.0f, 0.0f       },
-            {  PI / 2.0f, 0.0f       },
-            { 0.0f,        0.0f      },
-            { 0.0f,        PI        },
+        const ProceduralSkyWiringContext skyCtx{
+            rhiCloudsPass.get(), rhiProceduralSkyPass.get(), uniform->GetData()
         };
-
-        float view[16];
-        const float origin[3] = { 0.0f, 0.0f, 0.0f };
-        for (uint32_t face = 0; face < 6; face++)
-        {
-            Matrix::GetViewMatrix(view, origin, faceAngles[face][0], faceAngles[face][1], 0.0f);
-
-            p.faceBasis[face * 3 + 0][0] = view[0];  p.faceBasis[face * 3 + 0][1] = view[4];  p.faceBasis[face * 3 + 0][2] = view[8];
-            p.faceBasis[face * 3 + 1][0] = view[1];  p.faceBasis[face * 3 + 1][1] = view[5];  p.faceBasis[face * 3 + 1][2] = view[9];
-            p.faceBasis[face * 3 + 2][0] = view[2];  p.faceBasis[face * 3 + 2][1] = view[6];  p.faceBasis[face * 3 + 2][2] = view[10];
-        }
-
-        RhiCloudsPass::LayerParams clouds = {};
-        static_assert(offsetof(RhiCloudsPass::LayerParams, cloudMarch) == sizeof(RhiProceduralSkyPass::Params),
-                      "the layer params must start with the procedural sky params");
-        memcpy(&clouds, &p, sizeof(p));
-
-        if (applyLegacySunColor)
-        {
-            clouds.sunDiscColor[0] = sunColor[0];
-            clouds.sunDiscColor[1] = sunColor[1];
-            clouds.sunDiscColor[2] = sunColor[2];
-        }
-
-        clouds.cloudParams[2] = wind;
-        clouds.cloudMarch[0] = float(RhiCloudsPass::GetViewSteps(cloudsQuality));
-        clouds.cloudMarch[2] = 0.35f;
-        clouds.cloudMarch[3] = 0.75f;
-        sky.cloudsParams = clouds;
-
-        RhiCloudsPass::ShadowParams cloudsShadow = {};
-        cloudsShadow.sunDirection[0] = p.sunDirection[0];
-        cloudsShadow.sunDirection[1] = p.sunDirection[1];
-        cloudsShadow.sunDirection[2] = p.sunDirection[2];
-        cloudsShadow.sunDirection[3] = cloudAltitude;
-        cloudsShadow.cloudLayer[0] = cloudThickness;
-        cloudsShadow.cloudLayer[1] = p.cloudParams[0];
-        cloudsShadow.cloudLayer[2] = p.cloudParams[1];
-        cloudsShadow.cloudLayer[3] = clouds.cloudMarch[2];
-        cloudsShadow.cloudMarch[0] = p.cloudColor[3];
-        cloudsShadow.cloudMarch[1] = wind;
-        sky.cloudsShadowParams = cloudsShadow;
-
-        sky.cloudsLayer = p.cloudParams[3] > 0.5f && p.skyParams[1] > 0.0f;
-        sky.cloudsQuality = cloudsQuality;
-
-        auto *cloudUniform = uniform->GetData();
-        const bool cloudsEnabled = globalUniform->skyType == SKY_TYPE_PROCEDURAL &&
-                                   p.cloudParams[3] > 0.5f && p.skyParams[1] > 0.0f;
-        const bool volumeEnabled = cloudsEnabled &&
-                                   rhiCloudsPass != nullptr && rhiCloudsPass->IsCreated() &&
-                                   rhiProceduralSkyPass != nullptr && rhiProceduralSkyPass->IsCreated();
-        cloudUniform->cloudLayerMotion[0] = cloudsEnabled ? p.cloudParams[2] : 0.0f;
-        cloudUniform->cloudLayerMotion[1] = volumeEnabled ? cloudAltitude : 0.0f;
-        cloudUniform->cloudLayerMotion[2] = volumeEnabled ? cloudThickness : 0.0f;
-        cloudUniform->cloudLayerMotion[3] = cloudsEnabled ? std::clamp(p.skyParams[1], 0.0f, 1.0f) : 0.0f;
-        AssignCloudShadowPlacement(
-            rhiCloudsPass.get(), clouds, cloudsShadow, cloudsQuality, volumeEnabled, cloudUniform);
-
-        sky.proceduralSkyParams = p;
+        PopulateProceduralSkyFrameInputs(drawInfo, globalUniform, *scene, skyCtx, sky);
+    }
+    else
+    {
+        PopulateProceduralSkyCosmicUniform({}, {}, SKY_TYPE_COLOR, true, uniform->GetData());
     }
 
     if (!pendingScreenshotPath.empty())
@@ -2897,6 +3054,8 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
         std::chrono::steady_clock::now() - boundsStart).count());
     scene->RecordBoundsScan(boundsNs, uploadInfo->vertexCount);
 
+    const bool waterNormalsPreSmoothed = PreparePreLockWaterSmoothing(uploadInfo, converted, convertedVertices);
+
     UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
 
     if (scene->DoesUniqueIDExist(uploadInfo->uniqueID))
@@ -2916,7 +3075,8 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
         geometryWindingFlips[uploadInfo->uniqueID] = reversesWinding;
     }
 
-    scene->UploadWithBounds(currentFrameState.GetFrameIndex(), *uploadInfo, localInit, localMin, localMax);
+    scene->UploadWithBounds(currentFrameState.GetFrameIndex(), *uploadInfo, localInit, localMin, localMax,
+                            waterNormalsPreSmoothed);
 }
 
 void VulkanDevice::UpdateGeometryTransform(const QrUpdateTransformInfo *updateInfo)

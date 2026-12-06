@@ -96,28 +96,43 @@ void generateCubemapMips(nvrhi::ICommandList *commandList,
                          uint32_t mipLevels,
                          nvrhi::ResourceStates finalState)
 {
+    const uint32_t arraySize = cubemap != nullptr ? cubemap->getDesc().arraySize : 0u;
+    generateCubemapMips(commandList, cubemap, baseSize, mipLevels, 0u, arraySize, finalState);
+}
+
+void generateCubemapMips(nvrhi::ICommandList *commandList,
+                         nvrhi::ITexture *cubemap,
+                         uint32_t baseSize,
+                         uint32_t mipLevels,
+                         uint32_t firstFace,
+                         uint32_t faceCount,
+                         nvrhi::ResourceStates finalState)
+{
     if (commandList == nullptr || cubemap == nullptr)
     {
         return;
     }
 
-    if (mipLevels <= 1)
+    const uint32_t arraySize = cubemap->getDesc().arraySize;
+    if (mipLevels <= 1 || faceCount == 0 || firstFace >= arraySize)
     {
         commandList->setTextureState(cubemap, nvrhi::AllSubresources, finalState);
         return;
     }
 
-    const uint32_t arraySize = cubemap->getDesc().arraySize;
+    const uint32_t clampedFaceCount = std::min(faceCount, arraySize - firstFace);
+    const nvrhi::ArraySlice baseSlice = nvrhi::ArraySlice(firstFace);
+    const nvrhi::ArraySlice sliceCount = nvrhi::ArraySlice(clampedFaceCount);
 
     // Move mip 0 to CopySource and mips 1..N-1 to CopyDest so vkCmdBlitImage can walk down
-    // the chain across all layers, then flush NVRHI's queued barriers onto VkCommandBuffer.
+    // the chain across the updated array slices, then flush NVRHI's queued barriers.
     commandList->setTextureState(
         cubemap,
-        nvrhi::TextureSubresourceSet(0, 1, 0, nvrhi::TextureSubresourceSet::AllArraySlices),
+        nvrhi::TextureSubresourceSet(0, 1, baseSlice, sliceCount),
         nvrhi::ResourceStates::CopySource);
     commandList->setTextureState(
         cubemap,
-        nvrhi::TextureSubresourceSet(1, nvrhi::MipLevel(mipLevels - 1), 0, nvrhi::TextureSubresourceSet::AllArraySlices),
+        nvrhi::TextureSubresourceSet(1, nvrhi::MipLevel(mipLevels - 1), baseSlice, sliceCount),
         nvrhi::ResourceStates::CopyDest);
     commandList->commitBarriers();
 
@@ -140,15 +155,15 @@ void generateCubemapMips(nvrhi::ICommandList *commandList,
         VkImageBlit blit = {};
         blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         blit.srcSubresource.mipLevel = mip - 1;
-        blit.srcSubresource.baseArrayLayer = 0;
-        blit.srcSubresource.layerCount = arraySize;
+        blit.srcSubresource.baseArrayLayer = firstFace;
+        blit.srcSubresource.layerCount = clampedFaceCount;
         blit.srcOffsets[0] = { 0, 0, 0 };
         blit.srcOffsets[1] = { int32_t(srcSize), int32_t(srcSize), 1 };
 
         blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
         blit.dstSubresource.mipLevel = mip;
-        blit.dstSubresource.baseArrayLayer = 0;
-        blit.dstSubresource.layerCount = arraySize;
+        blit.dstSubresource.baseArrayLayer = firstFace;
+        blit.dstSubresource.layerCount = clampedFaceCount;
         blit.dstOffsets[0] = { 0, 0, 0 };
         blit.dstOffsets[1] = { int32_t(dstSize), int32_t(dstSize), 1 };
 
@@ -172,8 +187,8 @@ void generateCubemapMips(nvrhi::ICommandList *commandList,
             barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             barrier.subresourceRange.baseMipLevel = mip;
             barrier.subresourceRange.levelCount = 1;
-            barrier.subresourceRange.baseArrayLayer = 0;
-            barrier.subresourceRange.layerCount = arraySize;
+            barrier.subresourceRange.baseArrayLayer = firstFace;
+            barrier.subresourceRange.layerCount = clampedFaceCount;
 
             vkCmdPipelineBarrier(
                 cmd,
@@ -185,14 +200,14 @@ void generateCubemapMips(nvrhi::ICommandList *commandList,
         }
     }
 
-    // Re-sync NVRHI's state tracker with the actual Vulkan layouts before transitioning all mips to finalState.
+    // Re-sync NVRHI's state tracker with the updated slices before transitioning all mips to finalState.
     commandList->beginTrackingTextureState(
         cubemap,
-        nvrhi::TextureSubresourceSet(0, nvrhi::MipLevel(mipLevels - 1), 0, nvrhi::TextureSubresourceSet::AllArraySlices),
+        nvrhi::TextureSubresourceSet(0, nvrhi::MipLevel(mipLevels - 1), baseSlice, sliceCount),
         nvrhi::ResourceStates::CopySource);
     commandList->beginTrackingTextureState(
         cubemap,
-        nvrhi::TextureSubresourceSet(nvrhi::MipLevel(mipLevels - 1), 1, 0, nvrhi::TextureSubresourceSet::AllArraySlices),
+        nvrhi::TextureSubresourceSet(nvrhi::MipLevel(mipLevels - 1), 1, baseSlice, sliceCount),
         nvrhi::ResourceStates::CopyDest);
     commandList->setTextureState(cubemap, nvrhi::AllSubresources, finalState);
 }

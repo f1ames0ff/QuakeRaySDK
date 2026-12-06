@@ -107,7 +107,8 @@ bool qray::Scene::Upload(uint32_t frameIndex, const QrGeometryUploadInfo &upload
 }
 
 bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
-                                   bool localInit, const float localMin[3], const float localMax[3])
+                                   bool localInit, const float localMin[3], const float localMax[3],
+                                   bool waterNormalsPreSmoothed)
 {
     if (localInit)
     {
@@ -134,7 +135,7 @@ bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadIn
             throw QrException(QR_WRONG_FUNCTION_CALL, "Dynamic geometry must not be uploaded between qrStartNewScene and qrSubmitStaticGeometries calls");
         }
 
-        const uint32_t simpleIndex = asManager->AddDynamicGeometry(frameIndex, uploadInfo);
+        const uint32_t simpleIndex = asManager->AddDynamicGeometry(frameIndex, uploadInfo, waterNormalsPreSmoothed);
 
         if (simpleIndex != UINT32_MAX)
         {
@@ -151,7 +152,7 @@ bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadIn
             throw QrException(QR_WRONG_FUNCTION_CALL, "Submitting static geometry is only allowed between qrStartNewScene and qrSubmitStaticGeometries calls");
         }
 
-        const uint32_t simpleIndex = asManager->AddStaticGeometry(frameIndex, uploadInfo);
+        const uint32_t simpleIndex = asManager->AddStaticGeometry(frameIndex, uploadInfo, waterNormalsPreSmoothed);
 
         if (simpleIndex != UINT32_MAX)
         {

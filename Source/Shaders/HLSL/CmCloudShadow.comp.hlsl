@@ -25,6 +25,9 @@ struct CmCloudShadowParams_BT
 
 [[vk::binding(0, 0), vk::image_format("r16f")]] RWTexture3D<float> cloudShadowOut;
 [[vk::binding(1, 0)]] ConstantBuffer<CmCloudShadowParams_BT> params;
+[[vk::binding(2, 0)]] Texture3D<float4> cloudShapeNoiseTex;
+[[vk::binding(3, 0)]] Texture3D<float4> cloudDetailNoiseTex;
+[[vk::binding(4, 0)]] SamplerState cloudNoiseSampler;
 
 #include "CloudLayer.hlsli"
 
@@ -87,9 +90,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     for (int i = steps - 1; i >= 0; i--)
     {
         const float at = ((float)i + 0.5) * dt;
-        const float col = cloudDensity(
+        const float col = cloudDensity3D(
             layer, cloudSunSample(origin, sunDir, at, tangent, bitangent, sampleStep, i),
-            false) * dt;
+            false, cloudShapeNoiseTex, cloudDetailNoiseTex, cloudNoiseSampler) * dt;
 
         while (k >= 0)
         {

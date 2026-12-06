@@ -19,7 +19,7 @@ shared with runtime hosts.
 
 ## Package contents
 
-- Package version `0.60.0`; the independently versioned C ABI is
+- Package version `0.60.1`; the independently versioned C ABI is
   `QR_API_VERSION 1.07.0000`.
 - `Include/qray/qray.h` — public C ABI, `QR_API_VERSION 1.07.0000`.
 - `Include/qray/host_contract.h` — C++20 scene/frame/update/host/sidecar
