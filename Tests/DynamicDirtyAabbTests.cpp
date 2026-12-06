@@ -122,6 +122,7 @@ float ProbeBaseAlpha(const Entry &e, const float p[3], float cellSize)
 std::vector<std::array<float, 3>> MonsterPose(float ox, float oy, float limbPhase, float reachScale = 0.08f)
 {
     std::vector<std::array<float, 3>> verts;
+    verts.reserve(16);
     for (int i = 0; i < 8; i++)
     {
         verts.push_back({ ox + ((i & 1) ? 0.4f : -0.4f), oy + ((i & 2) ? 0.4f : -0.4f), (i & 4) ? 1.8f : 0.0f });
@@ -376,6 +377,7 @@ void TestRobustnessAndPriority()
 
     // Priority cap: strongest modes survive 16-entry cap in stable submission order.
     std::vector<Entry> entries;
+    entries.reserve(22);
     for (int i = 0; i < 20; i++)
     {
         entries.push_back({ { float(i), 0, 0, 0.0f }, { 0, 0, 0, 0.0f } });

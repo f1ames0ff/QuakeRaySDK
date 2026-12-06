@@ -444,8 +444,12 @@ float EvalSunMixPairwiseMisExpectation(const float localDest[2], const float loc
                     qray::RestirMixSunCandidate(nbr, 0u, sunNbr, nbrAlpha, nBranch == 0 ? 0.0f : 0.9999f);
 
                     qray::RestirReservoir merged = destBase;
-                    const float targetAtDest = (nbr.lightIndex == 0u) ? sunDest : localDest[nbr.lightIndex - 1u];
-                    const float canonAtNbr = (merged.lightIndex == 0u) ? sunNbr : localNbr[merged.lightIndex - 1u];
+                    const float targetAtDest = (nbr.lightIndex == 0u)
+                                                   ? sunDest
+                                                   : (nbr.lightIndex <= 2u ? localDest[nbr.lightIndex - 1u] : 0.0f);
+                    const float canonAtNbr = (merged.lightIndex == 0u)
+                                                 ? sunNbr
+                                                 : (merged.lightIndex <= 2u ? localNbr[merged.lightIndex - 1u] : 0.0f);
                     qray::RestirMerge(merged, nbr, targetAtDest, canonAtNbr, 0.0f);
                     misExpectation += pD * pN * (merged.weightSum / float(merged.sampleCount));
                 }
