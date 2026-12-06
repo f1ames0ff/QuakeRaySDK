@@ -123,7 +123,14 @@ float GetShadow(float3 worldPos)
 }
 
 static const float PI = 3.1415926535;
-static const float Q2_UNIT_IN_METERS = 0.0254;
+
+// Q2RTX authored its march steps and shadow-map bias in Quake units. The scene is metric
+// (docs/spatial-contract.md): hosts convert at the SDK boundary with the reference scale of
+// 40 Quake units per metre, so one Quake unit is 1 / 40 = 0.025 m - not an inch (0.0254 m).
+// globalUniform.sceneUnitsPerHostUnit cannot be used here: the SDK's spatial frame fixes it to
+// 1 (scene metres per already-metric host metre, SpatialFrame.cpp kSceneUnitsPerMeter).
+static const float Q2_REFERENCE_UNITS_PER_METER = 40.0;
+static const float Q2_UNIT_IN_METERS = 1.0 / Q2_REFERENCE_UNITS_PER_METER;
 
 float ScatterPhase_HenyeyGreenstein(float cosa, float g)
 {

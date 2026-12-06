@@ -188,24 +188,56 @@ float smokeLightWeight(const ShLightEncoded e, const float3 p)
     return intensity * radius2 / (dist2 + radius2 + 6.25e-4);
 }
 
-float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed, const float strength, const float minLight)
-{
-    const float3 toViewer = safeNormalize(globalUniform.cameraPosition.xyz - worldPos);
+// Froxel blend weights at or above this skip the direct ray queries: the froxel replaces at
+// least 99.9 % of the direct term there, so the traced contribution is below one 8-bit step.
+#define SMOKE_FROXEL_SKIP_DIRECT 0.999
 
-    if (globalUniform.transparencyFroxelParams.x != 0u)
+// The froxel stands in for both halves of the fallback lighting (the direct term scaled by the
+// caller's strength and the screen-space ambient scaled by SMOKE_AMBIENT_GAIN) without telling
+// them apart, so it is weighted with the mean of the two gains. With strength == ambient gain
+// (raster smoke) that is the strength itself; it keeps the full-coverage calibration the
+// froxel path shipped with (0.5 * strength + 0.5 * ambientGain) while counting the froxel once.
+float smokeFroxelGain(const float strength, const float ambientGain)
+{
+    return 0.5 * (max(strength, 0.0) + max(ambientGain, 0.0));
+}
+
+// Froxel sample for raster smoke and particles. smokePhase peaks for toLight == toViewer, so the
+// matching SH lobe points along toViewer with the same asymmetry SMOKE_PHASE_G (Funk-Hecke, see
+// q2TransparencyFroxelInScatter): froxel and traced lights share one angular response.
+// Returns the single-count replacement weight (0 when froxels are disabled, the probes are invalid
+// (sh[0][0] < 0) or the point lies outside the froxel frustum). outDebug flags the green
+// coverage view (transparencyFroxelParams.x == 2): the weight is 0 there and the caller adds green.
+float smokeFroxelSample(const float3 worldPos, const float3 toViewer,
+                        out float3 outInScatter, out bool outDebug)
+{
+    outInScatter = (float3)0.0;
+    outDebug = false;
+
+    if (globalUniform.transparencyFroxelParams.x == 0u)
     {
-        float3 froxel;
-        float  edgeFade;
-        if (q2SampleTransparencyFroxel(worldPos, -toViewer, froxel, edgeFade))
-        {
-            const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * edgeFade;
-            if (froxelBlend >= 0.999)
-            {
-                return max((froxel / 3.14159265) * (0.5 * strength), (float3)minLight);
-            }
-        }
+        return 0.0;
     }
 
+    float sh[4][3];
+    float edgeFade;
+    if (!q2SampleTransparencyFroxelSh(worldPos, sh, edgeFade))
+    {
+        return 0.0;
+    }
+
+    if (globalUniform.transparencyFroxelParams.x == 2u)
+    {
+        outDebug = true;
+        return 0.0;
+    }
+
+    outInScatter = q2TransparencyFroxelInScatter(sh, toViewer, SMOKE_PHASE_G);
+    return q2TransparencyFroxelBlendWeight(edgeFade);
+}
+
+float3 smokeDirectLightAt(const float3 worldPos, const uint cluster, const float seed, const float3 toViewer)
+{
     const float2 rnd      = float2(smokeHash(float3(seed, 1.7, 3.1)), smokeHash(float3(seed, 5.3, 7.9)));
 
     float3 light = (float3)0.0;
@@ -308,7 +340,63 @@ float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed,
         }
     }
 
-    return max(light * strength, (float3)minLight);
+    return light;
+}
+
+// Lighting of a raster smoke puff / particle vertex with the froxel folded in exactly once:
+//     lit = lerp(direct * strength, froxelInScatter * froxelGain, outFroxelBlend)
+// The caller's screen-space ambient (the indirect half of the fallback) must then be added scaled
+// by (1 - outFroxelBlend), so that the froxel replaces direct + indirect together, like
+// GlassPaint.hlsli. The green debug view keeps the fallback and adds green on covered points.
+float3 smokeLightBlendedAt(const float3 worldPos, const float3 toViewer, const uint cluster,
+                           const float seed, const float strength, const float froxelGain,
+                           const float minLight, out float outFroxelBlend)
+{
+    float3 froxel;
+    bool   debugGreen;
+    const float froxelBlend = smokeFroxelSample(worldPos, toViewer, froxel, debugGreen);
+
+    float3 direct = (float3)0.0;
+    if (froxelBlend < SMOKE_FROXEL_SKIP_DIRECT)
+    {
+        direct = smokeDirectLightAt(worldPos, cluster, seed, toViewer) * strength;
+    }
+
+    float3 lit = lerp(direct, froxel * froxelGain, froxelBlend);
+    if (debugGreen)
+    {
+        lit += float3(0.0, 10.0, 0.0);
+    }
+
+    outFroxelBlend = froxelBlend;
+    return max(lit, (float3)minLight);
+}
+
+float3 smokeLightBlendedAt(const float3 worldPos, const uint cluster, const float seed,
+                           const float strength, const float froxelGain, const float minLight,
+                           out float outFroxelBlend)
+{
+    const float3 toViewer = safeNormalize(globalUniform.cameraPosition.xyz - worldPos);
+    return smokeLightBlendedAt(worldPos, toViewer, cluster, seed, strength, froxelGain, minLight,
+                               outFroxelBlend);
+}
+
+// Direct-only lighting for callers that blend the froxel themselves per fragment
+// (RsGpuParticle.frag lerps (inLit + ambient) towards its own froxel sample). Where the froxel
+// covers the point fully the direct term is replaced downstream, so the ray queries are skipped
+// and the froxel in-scatter stands in for the (fully weighted-out) direct value.
+float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed, const float strength, const float minLight)
+{
+    const float3 toViewer = safeNormalize(globalUniform.cameraPosition.xyz - worldPos);
+
+    float3 froxel;
+    bool   debugGreen;
+    if (smokeFroxelSample(worldPos, toViewer, froxel, debugGreen) >= SMOKE_FROXEL_SKIP_DIRECT)
+    {
+        return max(froxel * strength, (float3)minLight);
+    }
+
+    return max(smokeDirectLightAt(worldPos, cluster, seed, toViewer) * strength, (float3)minLight);
 }
 
 float3 smokeLightAt(const float3 worldPos, const uint cluster, const float seed)

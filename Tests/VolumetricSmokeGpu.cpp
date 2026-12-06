@@ -334,7 +334,7 @@ LightSetup CreateLightSetup(nvrhi::IDevice *dev, const float sunDir[3], const fl
     ls.lightGridIds = CreateGpuBuf(dev, sizeof(uint32_t) * 64u, sizeof(uint32_t), false, "lgIds");
     ls.lightGridCounts = CreateGpuBuf(dev, sizeof(uint32_t) * 64u, sizeof(uint32_t), false, "lgCnt");
     ls.lightVolumeProbes = CreateGpuBuf(dev, uint64_t(24576u) * 64u, 64u, true, "lvProbes");
-    ls.transparencyFroxels = CreateGpuBuf(dev, uint64_t(16u * 12u * 8u) * 48u, 48u, true, "tFrox");
+    ls.transparencyFroxels = CreateGpuBuf(dev, uint64_t(32u * 32u * 16u) * 48u, 48u, true, "tFrox");
     ls.lightVolumeLocal = CreateGpuBuf(dev, 16u, 16u, false, "lvLocal");
 
     nvrhi::TextureDesc octaColDesc;
@@ -1449,6 +1449,247 @@ void TestDryUnifiedFroxels(const SmokeTestEnv &baseEnv, const char *pShaderDir)
     Require(litProbes >= kProbeCount / 2u, "dry unified froxels must populate valid Chebyshev SH irradiance");
 }
 
+struct alignas(16) CpuLvProbeUniform
+{
+    float sh[4][3];
+    float meta[4];
+};
+
+std::vector<CpuLvProbeUniform> BuildUniformCascade0Probes(float sh0R, float sh0G, float sh0B)
+{
+    std::vector<CpuLvProbeUniform> probes(4096u);
+    for (int32_t z = -8; z < 8; z++)
+    {
+        for (int32_t y = -8; y < 8; y++)
+        {
+            for (int32_t x = -8; x < 8; x++)
+            {
+                const uint32_t sx = static_cast<uint32_t>(x) & 15u;
+                const uint32_t sy = static_cast<uint32_t>(y) & 15u;
+                const uint32_t sz = static_cast<uint32_t>(z) & 15u;
+                const uint32_t idx = (sz * 16u + sy) * 16u + sx;
+                probes[idx].sh[0][0] = sh0R;
+                probes[idx].sh[0][1] = sh0G;
+                probes[idx].sh[0][2] = sh0B;
+                probes[idx].meta[0] = 1.0f;
+                probes[idx].meta[1] = 8.0f;
+                probes[idx].meta[2] = 64.0f;
+                probes[idx].meta[3] = std::bit_cast<float>(PackLvCellTag(0u, x, y, z));
+            }
+        }
+    }
+    return probes;
+}
+
+qray::ShGlobalUniform BuildFroxelParityUniform(uint32_t w, uint32_t h, uint32_t froxelMode,
+                                               float froxelBlend, bool lvEnabled)
+{
+    const float worldUp[3] = { 0.0f, 1.0f, 0.0f };
+    qray::ShGlobalUniform u = BuildTestUniform(w, h, worldUp, 1.0f);
+    u.volumeCameraNear = 0.05f;
+    u.volumeCameraFar = 64.0f;
+    float volProj[16] = {};
+    qray::Matrix::MakeProjectionMatrix(volProj, float(w) / float(h), 1.0f, 0.05f, 64.0f);
+    qray::Matrix::Multiply(u.volumeViewProj, u.view, volProj);
+    qray::Matrix::Inverse(u.volumeViewProjInv, u.volumeViewProj);
+    u.lightVolumeParams[0] = lvEnabled ? 1.0f : 0.0f;
+    u.transparencyFroxelParams[0] = froxelMode;
+    u.transparencyFroxelParams[1] = 16u;
+    u.transparencyFroxelParams[2] = 12u;
+    u.transparencyFroxelParams[3] = 8u;
+    u.transparencyFroxelBlendParams[0] = froxelBlend;
+    return u;
+}
+
+qray::VolumetricSmokeLit ReadSingleSmokeLit(nvrhi::IDevice *dev, nvrhi::IBuffer *litBuf)
+{
+    nvrhi::BufferDesc sd;
+    sd.byteSize = sizeof(qray::VolumetricSmokeLit);
+    sd.cpuAccess = nvrhi::CpuAccessMode::Read;
+    auto stage = dev->createBuffer(sd);
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->copyBuffer(stage, 0, litBuf, 0, sizeof(qray::VolumetricSmokeLit));
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+
+    qray::VolumetricSmokeLit out{};
+    const void *mapped = dev->mapBuffer(stage, nvrhi::CpuAccessMode::Read);
+    Require(mapped != nullptr, "map smokeLit readback");
+    std::memcpy(&out, mapped, sizeof(out));
+    dev->unmapBuffer(stage);
+    return out;
+}
+
+void TestCmSmokeLightFroxelParity(const SmokeTestEnv &baseEnv)
+{
+    const auto probes = BuildUniformCascade0Probes(2.4f, 1.6f, 1.0f);
+    auto upCmd = baseEnv.dev->createCommandList();
+    upCmd->open();
+    upCmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(),
+                       probes.size() * sizeof(CpuLvProbeUniform), 0);
+    upCmd->close();
+    baseEnv.dev->executeCommandList(upCmd);
+    baseEnv.dev->waitForIdle();
+
+    const std::vector<qray::VolumetricSmokePuff> puffs = {
+        MakeTestPuff(0.0f, 0.0f, -4.0f, 1.0f, 0xFFFFFFFFu, 1.0f)
+    };
+    qray::VolumetricSmokeParams sp{};
+    sp.puffCount = 1u;
+    sp.scatterAlbedo = 0.88f;
+    sp.extinctionScale = 1.35f;
+    sp.anisotropyG = 0.38f;
+    sp.multiScatterAtten = 0.55f;
+
+    auto runCase = [&](uint32_t mode, float blend, bool lvOn) {
+        const auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, mode, blend, lvOn);
+        const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+        auto cmd = baseEnv.dev->createCommandList();
+        cmd->open();
+        qray::RhiVolumetricSmokePass::PrepareInput pi;
+        pi.uniformBuffer = uBuf.Get();
+        pi.topLevel = baseEnv.tlas;
+        pi.lightSet = baseEnv.ls->set.Get();
+        pi.puffs = puffs.data();
+        pi.puffCount = 1u;
+        pi.params = sp;
+        Require(baseEnv.pass->PrepareAndLight(cmd, 0u, pi), "CmSmokeLight froxel case failed");
+        cmd->close();
+        baseEnv.dev->executeCommandList(cmd);
+        baseEnv.dev->waitForIdle();
+        return ReadSingleSmokeLit(baseEnv.dev, baseEnv.pass->GetLitBuffer(0u));
+    };
+
+    const auto litOff = runCase(0u, 1.0f, true);
+    const auto litHalf = runCase(1u, 0.5f, true);
+    const auto litFull = runCase(1u, 1.0f, true);
+    const auto litFallback = runCase(1u, 1.0f, false);
+    const auto litGreen = runCase(2u, 1.0f, true);
+
+    // Expected isotropic in-scatter: Y00 * sh0 = E(0) / PI = 0.282095 * (2.4, 1.6, 1.0).
+    constexpr float kY00 = 0.282095f;
+    const float expR = 2.4f * kY00;
+    const float expG = 1.6f * kY00;
+    const float expB = 1.0f * kY00;
+    const float expHalfR = 0.5f * litOff.ambientIrradiance[0] + 0.5f * expR;
+
+    std::cout << "CmSmokeLight froxel parity: off=" << litOff.ambientIrradiance[0]
+              << " half=" << litHalf.ambientIrradiance[0]
+              << " full=(" << litFull.ambientIrradiance[0] << ","
+              << litFull.ambientIrradiance[1] << "," << litFull.ambientIrradiance[2]
+              << ",w=" << litFull.ambientIrradiance[3] << ") expected=("
+              << expR << "," << expG << "," << expB << ") fallback="
+              << litFallback.ambientIrradiance[0] << " greenG="
+              << litGreen.ambientIrradiance[1] << '\n';
+
+    Require(std::fabs(litOff.ambientIrradiance[3]) < 1e-4f,
+            "CmSmokeLight disabled froxel weight must be 0");
+    Require(std::fabs(litFull.ambientIrradiance[3] - 1.0f) < 1e-4f,
+            "CmSmokeLight enabled froxel weight must be 1");
+    Require(std::fabs(litFull.ambientIrradiance[0] - expR) < 0.02f &&
+            std::fabs(litFull.ambientIrradiance[1] - expG) < 0.02f &&
+            std::fabs(litFull.ambientIrradiance[2] - expB) < 0.02f,
+            "CmSmokeLight froxel indirect must equal Y00*sh0 = E(0)/PI");
+    Require(std::fabs(litHalf.ambientIrradiance[3] - 0.5f) < 1e-4f &&
+            std::fabs(litHalf.ambientIrradiance[0] - expHalfR) < 0.02f,
+            "CmSmokeLight blend=0.5 must linearly interpolate legacy and froxel");
+    Require(std::fabs(litFallback.ambientIrradiance[3]) < 1e-4f &&
+            std::fabs(litFallback.ambientIrradiance[0] - litOff.ambientIrradiance[0]) < 1e-3f,
+            "CmSmokeLight invalid/disabled LightVolume must preserve legacy fallback");
+    Require(litGreen.ambientIrradiance[1] > 9.0f,
+            "CmSmokeLight debug mode 2 must emit green coverage signal");
+}
+
+std::array<float, 4> ReadInjectionVoxel(nvrhi::IDevice *dev, nvrhi::ITexture *injTex,
+                                        uint32_t vx, uint32_t vy, uint32_t vz)
+{
+    const auto slice = ReadIntegratedSlice(dev, injTex, vz);
+    const auto desc = injTex->getDesc();
+    return slice[size_t(vy) * desc.width + vx];
+}
+
+struct FogCaseSpec
+{
+    uint32_t frox[3];
+    uint32_t vol[3];
+    float    sh0[3];
+    uint32_t voxel[3];
+};
+
+void TestFogFroxelNormalizationAndSizeMismatch(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    qray::RhiLightShaftVolumePass fogPass;
+    Require(fogPass.Create(baseEnv.dev, baseEnv.fc, baseEnv.tt, baseEnv.ls->layout.Get(), pShaderDir, nullptr),
+            "create fog normalization pass");
+    fogPass.SetSmokeInput({});
+
+    auto runFog = [&](const FogCaseSpec &spec) {
+        const auto probes = BuildUniformCascade0Probes(spec.sh0[0], spec.sh0[1], spec.sh0[2]);
+        auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 1u, 1.0f, true);
+        u.transparencyFroxelParams[1] = spec.frox[0];
+        u.transparencyFroxelParams[2] = spec.frox[1];
+        u.transparencyFroxelParams[3] = spec.frox[2];
+        const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+        qray::RhiLightShaftVolumePass::Params fp = BuildSmokeFroxelParams();
+        fp.volumeSizeX = spec.vol[0];
+        fp.volumeSizeY = spec.vol[1];
+        fp.volumeSizeZ = spec.vol[2];
+        fp.tilesX = (spec.vol[0] + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+                    qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+        fp.tilesY = (spec.vol[1] + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+                    qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+        fp.lightListClusterCount = fp.tilesX * fp.tilesY * fp.zBins;
+        fp.mediumSigma = 0.5f;
+        fp.mediumAlbedo = 1.0f;
+        fp.lightShaftIntensity = 1.0f;
+        fp.sunEnabled = 0u;
+        fp.temporalEnabled = 0u;
+
+        auto cmd = baseEnv.dev->createCommandList();
+        cmd->open();
+        cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(),
+                         probes.size() * sizeof(CpuLvProbeUniform), 0);
+        cmd->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
+        baseEnv.tt->TrackPendingTextures(cmd);
+        Require(fogPass.Render(cmd, 0u, uBuf.Get(), baseEnv.tlas, baseEnv.ls->set.Get(), fp),
+                "fog froxel render failed");
+        cmd->close();
+        baseEnv.dev->executeCommandList(cmd);
+        baseEnv.dev->waitForIdle();
+        return ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u),
+                                  spec.voxel[0], spec.voxel[1], spec.voxel[2]);
+    };
+
+    // Case 1: matched froxelDim == volumeSize == 32x32x16 with LV sh0=(2.4,1.6,1.0) + sun=(6,5.5,5).
+    // Expected in-scatter / sigma = (LV_sh0 * Y00) + (sunE / 4PI) = froxelIrr / PI.
+    constexpr float kY00 = 0.282095f;
+    constexpr float kInv4Pi = 1.0f / (4.0f * 3.1415926535f);
+    const FogCaseSpec matchedSpec = { { 32u, 32u, 16u }, { 32u, 32u, 16u }, { 2.4f, 1.6f, 1.0f }, { 16u, 16u, 8u } };
+    const auto matched = runFog(matchedSpec);
+    const float matchedRadR = matched[0] / std::max(matched[3], 1e-5f);
+    const float expectedMatchedR = 2.4f * kY00 + 6.0f * kInv4Pi;
+
+    // Case 2: mismatched froxelDim (16x12x8) != volumeSize (32x32x16) with zero LV sh0 so all
+    // energy comes from the direct sun. The fallback must NOT silently drop direct sun/grid light.
+    const FogCaseSpec mismatchedSpec = { { 16u, 12u, 8u }, { 32u, 32u, 16u }, { 0.0f, 0.0f, 0.0f }, { 16u, 16u, 8u } };
+    const auto mismatched = runFog(mismatchedSpec);
+    const float mismatchedRadR = mismatched[0] / std::max(mismatched[3], 1e-5f);
+    const float expectedSunOnlyR = 6.0f * kInv4Pi;
+
+    std::cout << "Fog froxel normalization: matchedRadR=" << matchedRadR
+              << " expected=" << expectedMatchedR
+              << " | mismatchedSunOnlyR=" << mismatchedRadR
+              << " expected=" << expectedSunOnlyR << '\n';
+
+    Require(std::fabs(matchedRadR - expectedMatchedR) < expectedMatchedR * 0.10f,
+            "Fog froxel normalization must equal froxelIrr/PI (not divided by 4*PI)");
+    Require(std::fabs(mismatchedRadR - expectedSunOnlyR) < expectedSunOnlyR * 0.12f,
+            "Fog froxelDim != volumeSize fallback must preserve direct sun/grid light");
+}
+
 int RunAllSmokeGpuTests(const char *pShaderPath)
 {
     Require(pShaderPath != nullptr && pShaderPath[0] != '\0',
@@ -1523,6 +1764,8 @@ int RunAllSmokeGpuTests(const char *pShaderPath)
     TestBrightSunPreservesTranslucencyAndGradient(env);
     TestFroxelInjectionAndBenchmark(env);
     TestDryUnifiedFroxels(env, shaderDir.c_str());
+    TestCmSmokeLightFroxelParity(env);
+    TestFogFroxelNormalizationAndSizeMismatch(env, shaderDir.c_str());
 
     dev->waitForIdle();
     Require(vk.errors == 0u, "Vulkan validation errors observed");

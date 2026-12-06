@@ -837,9 +837,127 @@ void writeInvalidFroxelProbe(const uint probeIndex)
     transparencyFroxels[probeIndex].sh[0][0] = -1.0;
 }
 
-bool fillTransparencyFroxelSh(const uint3 cell, const uint3 froxelDim, out float3 outInlineIrr)
+// The froxel's direct light: the sun (shadowed, cloud transmittance) and the two brightest
+// Light Grid candidates (shadowed). Shared by the froxel fill and the fog's fallback when the
+// fog volume and the froxel volume have different dimensions, so both see the same light.
+// outSunE is the sun's irradiance towards the sun direction (0 when occluded or absent).
+void accumulateFroxelSun(const float3 position, inout float sh[4][3], out float3 outSunE)
 {
-    outInlineIrr = (float3)0.0;
+    outSunE = (float3)0.0;
+    if (globalUniform.directionalLightExists == 0)
+    {
+        return;
+    }
+
+    const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
+    const LightSample sunSample = sampleDirectionalLight(sun, position, float2(0.5, 0.5));
+    const float3 diff = sunSample.position - position;
+    const float dist = length(diff);
+    if (dist > 1e-5 && sunSample.dw > 0.0)
+    {
+        const float3 toSun = diff / dist;
+        if (froxelShadowVisible(position, toSun, dist))
+        {
+            const float cloudTrans = getCloudSunTransmittance(position, toSun, true);
+            outSunE = sunSample.color * (sunSample.dw * cloudTrans);
+            q2TransparencyFroxelAccumulate(toSun, outSunE, sh);
+        }
+    }
+}
+
+// Top-2 Light Grid candidates by unshadowed luminance. With singleSample the pair is reduced to
+// one stochastic pick proportional to luminance (weight sum / picked weight keeps the estimate
+// unbiased), which the fog's temporal accumulation integrates, so the fallback costs one ray.
+void accumulateFroxelGridLights(const float3 position, const bool singleSample, const uint rngSeed,
+                                inout float sh[4][3])
+{
+    const int gridCell = q2GetLightGridCell(position);
+    const uint gridCount = q2GetLightGridCount(gridCell);
+    if (gridCount == 0u)
+    {
+        return;
+    }
+
+    const uint count = min(gridCount, Q2_FROXEL_GRID_SCAN);
+    float bestLum[2] = { 0.0, 0.0 };
+    float3 bestPos[2] = { (float3)0.0, (float3)0.0 };
+    float3 bestRad[2] = { (float3)0.0, (float3)0.0 };
+
+    for (uint i = 0u; i < count; i++)
+    {
+        const uint li = q2GetLightGridLight(gridCell, i);
+        if (li == uint(LIGHT_INDEX_NONE) ||
+            li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
+            li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
+        {
+            continue;
+        }
+
+        float memberPdf = 1.0;
+        const LightSample s = sampleLightNee(lightSources[li], position,
+                                             float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
+        const float dw = memberPdf > 1e-6 ? (s.dw / memberPdf) : 0.0;
+        const float lum = getLuminance(s.color) * dw;
+        if (!(lum > 1e-6))
+        {
+            continue;
+        }
+
+        if (lum > bestLum[0])
+        {
+            bestLum[1] = bestLum[0];
+            bestPos[1] = bestPos[0];
+            bestRad[1] = bestRad[0];
+            bestLum[0] = lum;
+            bestPos[0] = s.position;
+            bestRad[0] = s.color * dw;
+        }
+        else if (lum > bestLum[1])
+        {
+            bestLum[1] = lum;
+            bestPos[1] = s.position;
+            bestRad[1] = s.color * dw;
+        }
+    }
+
+    uint first = 0u;
+    uint last = 1u;
+    float scale = 1.0;
+    if (singleSample && bestLum[1] > 1e-6)
+    {
+        const float lumSum = bestLum[0] + bestLum[1];
+        uint rng = rngSeed;
+        const uint pick = (shaftRand01(rng) * lumSum < bestLum[0]) ? 0u : 1u;
+        first = pick;
+        last = pick;
+        scale = lumSum / bestLum[pick];
+    }
+
+    for (uint k = first; k <= last; k++)
+    {
+        if (bestLum[k] > 1e-6)
+        {
+            const float3 diff = bestPos[k] - position;
+            const float dist = length(diff);
+            if (dist > 1e-5)
+            {
+                const float3 toLight = diff / dist;
+                if (froxelShadowVisible(position, toLight, dist))
+                {
+                    q2TransparencyFroxelAccumulate(toLight, bestRad[k] * scale, sh);
+                }
+            }
+        }
+    }
+}
+
+// Fills this thread's froxel probe and returns its L0 coefficients split into the total and the
+// sun's share (outSunSh0 = sunE * Y00), so the fog can drop the sun it already scatters itself.
+bool fillTransparencyFroxelSh(const uint3 cell, const uint3 froxelDim,
+                              out float3 outSh0, out float3 outSunSh0)
+{
+    outSh0 = (float3)0.0;
+    outSunSh0 = (float3)0.0;
     const uint probeIndex = (cell.z * froxelDim.y + cell.y) * froxelDim.x + cell.x;
 
     if (!(globalUniform.lightVolumeParams.x > 0.5))
@@ -858,86 +976,9 @@ bool fillTransparencyFroxelSh(const uint3 cell, const uint3 froxelDim, out float
         return false;
     }
 
-    if (globalUniform.directionalLightExists != 0)
-    {
-        const DirectionalLight sun = decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
-        const LightSample sunSample = sampleDirectionalLight(sun, position, float2(0.5, 0.5));
-        const float3 diff = sunSample.position - position;
-        const float dist = length(diff);
-        if (dist > 1e-5 && sunSample.dw > 0.0)
-        {
-            const float3 toSun = diff / dist;
-            if (froxelShadowVisible(position, toSun, dist))
-            {
-                const float cloudTrans = getCloudSunTransmittance(position, toSun, true);
-                q2TransparencyFroxelAccumulate(toSun, sunSample.color * (sunSample.dw * cloudTrans), sh);
-            }
-        }
-    }
-
-    const int gridCell = q2GetLightGridCell(position);
-    const uint gridCount = q2GetLightGridCount(gridCell);
-    if (gridCount > 0u)
-    {
-        const uint count = min(gridCount, Q2_FROXEL_GRID_SCAN);
-        float bestLum[2] = { 0.0, 0.0 };
-        float3 bestPos[2] = { (float3)0.0, (float3)0.0 };
-        float3 bestRad[2] = { (float3)0.0, (float3)0.0 };
-
-        for (uint i = 0u; i < count; i++)
-        {
-            const uint li = q2GetLightGridLight(gridCell, i);
-            if (li == uint(LIGHT_INDEX_NONE) ||
-                li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
-                li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
-            {
-                continue;
-            }
-
-            float memberPdf = 1.0;
-            const LightSample s = sampleLightNee(lightSources[li], position,
-                                                 float2(0.5, 0.5), float2(0.5, 0.5), memberPdf);
-            const float dw = memberPdf > 1e-6 ? (s.dw / memberPdf) : 0.0;
-            const float lum = getLuminance(s.color) * dw;
-            if (!(lum > 1e-6))
-            {
-                continue;
-            }
-
-            if (lum > bestLum[0])
-            {
-                bestLum[1] = bestLum[0];
-                bestPos[1] = bestPos[0];
-                bestRad[1] = bestRad[0];
-                bestLum[0] = lum;
-                bestPos[0] = s.position;
-                bestRad[0] = s.color * dw;
-            }
-            else if (lum > bestLum[1])
-            {
-                bestLum[1] = lum;
-                bestPos[1] = s.position;
-                bestRad[1] = s.color * dw;
-            }
-        }
-
-        for (uint k = 0u; k < 2u; k++)
-        {
-            if (bestLum[k] > 1e-6)
-            {
-                const float3 diff = bestPos[k] - position;
-                const float dist = length(diff);
-                if (dist > 1e-5)
-                {
-                    const float3 toLight = diff / dist;
-                    if (froxelShadowVisible(position, toLight, dist))
-                    {
-                        q2TransparencyFroxelAccumulate(toLight, bestRad[k], sh);
-                    }
-                }
-            }
-        }
-    }
+    float3 sunE;
+    accumulateFroxelSun(position, sh, sunE);
+    accumulateFroxelGridLights(position, false, 0u, sh);
 
     for (uint band = 0u; band < 4u; band++)
     {
@@ -949,11 +990,11 @@ bool fillTransparencyFroxelSh(const uint3 cell, const uint3 froxelDim, out float
         }
     }
 
-    const float3 band0 = float3(
+    outSh0 = float3(
         max(isfinite(sh[0][0]) ? sh[0][0] : 0.0, 0.0),
         max(isfinite(sh[0][1]) ? sh[0][1] : 0.0, 0.0),
         max(isfinite(sh[0][2]) ? sh[0][2] : 0.0, 0.0));
-    outInlineIrr = band0 * 0.886227;
+    outSunSh0 = min(sunE * 0.282095, outSh0);
     return true;
 }
 
@@ -964,13 +1005,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const uint3 cellU = dispatchThreadID;
 
     const uint3 froxelDim = q2TransparencyFroxelDim();
-    float3 inlineFroxelIrr = (float3)0.0;
-    bool hasInlineFroxelIrr = false;
+    float3 inlineFroxelSh0 = (float3)0.0;
+    float3 inlineFroxelSunSh0 = (float3)0.0;
+    bool hasInlineFroxel = false;
     if (globalUniform.transparencyFroxelParams.x != 0u &&
         froxelDim.x > 0u && froxelDim.y > 0u && froxelDim.z > 0u &&
         all(cellU < froxelDim))
     {
-        hasInlineFroxelIrr = fillTransparencyFroxelSh(cellU, froxelDim, inlineFroxelIrr);
+        hasInlineFroxel = fillTransparencyFroxelSh(cellU, froxelDim, inlineFroxelSh0, inlineFroxelSunSh0);
     }
 
     uint volTexW = 0u, volTexH = 0u, volTexD = 0u;
@@ -1325,29 +1367,52 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         sunRadiance += params.sunColor.rgb * visibility * shaftPhase(dot(sunDirection, toViewer), 0.5);
     }
 
+    // Froxel in-scatter of the fog (Light Volume indirect + the two brightest grid lights, plus
+    // the sun only when the fog's own sun term above is off, so every source is scattered once).
+    // Normalization, derived like the glass path: the froxel SH holds sh0 = integral L Y00 dw and
+    // the irradiance E(0) = 0.886227 * sh0 = PI * Y00 * sh0. An isotropic medium scatters
+    // integral L p dw with p = 1 / (4 PI), i.e. fluence / (4 PI) = Y00 * sh0 = E(0) / PI: the
+    // same E / PI the glass applies (GlassPaint.hlsli), and the same footing as sunRadiance
+    // (sunColor * shaftPhase, a 1 / (4 PI)-normalized phase), so no extra gain is applied.
     float3 froxelIndirect = (float3)0.0;
     if (globalUniform.transparencyFroxelParams.x == 1u && fogScatteringSigma > 1e-6)
     {
+        const bool fogSunActive = params.sunEnabled != 0u &&
+                                  dot(params.sunDirection.xyz, params.sunDirection.xyz) > 0.000001;
         const float froxelBlendBase = saturate(globalUniform.transparencyFroxelBlendParams.x);
-        if (hasInlineFroxelIrr &&
+        if (hasInlineFroxel &&
             froxelDim.x == params.volumeSizeX &&
             froxelDim.y == params.volumeSizeY &&
             froxelDim.z == params.volumeSizeZ)
         {
             const float3 uvw = (float3(cellU) + 0.5) / float3(froxelDim);
             const float froxelFade = q2TransparencyFroxelEdgeFade(uvw);
-            froxelIndirect = inlineFroxelIrr * (1.0 / (4.0 * PI)) * 0.35 * (froxelBlendBase * froxelFade);
+            const float3 fogSh0 = fogSunActive ? max(inlineFroxelSh0 - inlineFroxelSunSh0, (float3)0.0)
+                                               : inlineFroxelSh0;
+            froxelIndirect = fogSh0 * 0.282095 * (froxelBlendBase * froxelFade);
         }
         else if (globalUniform.lightVolumeParams.x > 0.5)
         {
+            // The froxel buffer is written by this very dispatch, so a fog volume of another size
+            // cannot read it: evaluate the same froxel lighting inline at the fog cell instead
+            // (one stochastic grid-light ray when the fog accumulates temporally).
             float3 uvw;
             float lvSh[4][3];
             if (q2TransparencyFroxelWorldToUvw(center, uvw) &&
-                q2SampleLightVolumeShChebyshev(center, lvSh))
+                q2SampleLightVolumeShChebyshev(center, lvSh) && isfinite(lvSh[0][0]))
             {
-                const float3 lvIrr = q2EvalLightVolumeShIrradiance(lvSh, (float3)0.0);
+                if (!fogSunActive)
+                {
+                    float3 sunE;
+                    accumulateFroxelSun(center, lvSh, sunE);
+                }
+                const bool singleSample = params.temporalEnabled != 0u && params.historyValid != 0u;
+                const uint rngSeed = shaftPcgHash((uint)cell.x + 7919u * (uint)cell.y +
+                                                  104729u * (uint)cell.z + 31337u * globalUniform.frameId);
+                accumulateFroxelGridLights(center, singleSample, rngSeed, lvSh);
+                const float3 fogSh0 = max(float3(lvSh[0][0], lvSh[0][1], lvSh[0][2]), (float3)0.0);
                 const float froxelFade = q2TransparencyFroxelEdgeFade(uvw);
-                froxelIndirect = lvIrr * (1.0 / (4.0 * PI)) * 0.35 * (froxelBlendBase * froxelFade);
+                froxelIndirect = fogSh0 * 0.282095 * (froxelBlendBase * froxelFade);
             }
         }
     }

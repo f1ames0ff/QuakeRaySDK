@@ -175,6 +175,61 @@ float q2TransparencyFroxelEdgeFade(const float3 uvw)
     return smoothstep(1.0, 0.88, edgeXY) * edgeZ;
 }
 
+// Single-count contract shared by every froxel consumer: the froxel SH already holds the direct
+// (sun + top grid lights, shadowed) AND the indirect (Light Volume) radiance at the cell, so a
+// consumer replaces its own direct + indirect lighting with it exactly once:
+//     lit = lerp(fallbackDirect + fallbackIndirect, froxelLight, q2TransparencyFroxelBlendWeight(fade))
+// (GlassPaint.hlsli, RsGpuFluidResolve.frag.hlsl). Adding a froxel term on top of a fallback term
+// that was not scaled by (1 - weight) counts the froxel's direct light twice.
+float q2TransparencyFroxelBlendWeight(const float edgeFade)
+{
+    return saturate(globalUniform.transparencyFroxelBlendParams.x) * saturate(edgeFade);
+}
+
+// Phase-weighted in-scattered radiance of a participating medium lit by the froxel field.
+// The SH coefficients are sh_lm = integral L(w) Y_lm(w) dw with w pointing towards the light
+// (q2TransparencyFroxelAccumulate). For a normalized Henyey-Greenstein lobe p_g(dot(w, lobeDir))
+// the Funk-Hecke theorem gives the zonal factors g^l, so with L truncated to L1:
+//     integral L(w) p_g dw = Y00 * sh0 + g * Y1 * dot(sh1, lobeDir)
+//                          = 0.282095 * sh0 + g * 0.488603 * dot(sh1, lobeDir).
+// For a Dirac point light this evaluates (E / 4PI) * (1 + 3 g cosTheta), which rings negative
+// whenever |g| > 1/3; windowing |g| to 0.25 keeps the L1 lobe strictly positive ([0.25, 1.75])
+// while staying energy-conserving. For g = 0 this is 0.282095 * sh0 = (0.886227 * sh0) / PI,
+// i.e. exactly the isotropic irradiance q2SampleTransparencyFroxel(pos, normal = 0) divided by PI:
+// E(0) / PI is the radiance an isotropic medium scatters (fluence / 4PI), the same /PI glass
+// applies to E(n) for Lambert.
+float3 q2TransparencyFroxelInScatter(const float sh[4][3], const float3 lobeDir, const float g)
+{
+    const float lenSq = dot(lobeDir, lobeDir);
+    const float3 d = (isfinite(lenSq) && lenSq > 1e-12) ? (lobeDir * rsqrt(lenSq)) : (float3)0.0;
+    const float g1 = clamp(g, -0.25, 0.25) * 0.488603;
+
+    float3 outRgb;
+    for (uint channel = 0u; channel < 3u; channel++)
+    {
+        const float value = 0.282095 * sh[0][channel] +
+                            g1 * (sh[1][channel] * d.x + sh[2][channel] * d.y + sh[3][channel] * d.z);
+        outRgb[channel] = max(value, 0.0);
+    }
+    return outRgb;
+}
+
+// Lambert irradiance of an L1 SH field around a unit normal (zero normal: isotropic L0 only).
+float3 q2TransparencyFroxelIrradiance(const float sh[4][3], const float3 normal)
+{
+    const float lenSq = dot(normal, normal);
+    const float3 n = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : (float3)0.0;
+
+    float3 outRgb;
+    for (uint channel = 0u; channel < 3u; channel++)
+    {
+        const float irradiance = 0.886227 * sh[0][channel] +
+                                 1.023328 * (sh[1][channel] * n.x + sh[2][channel] * n.y + sh[3][channel] * n.z);
+        outRgb[channel] = max(irradiance, 0.0);
+    }
+    return outRgb;
+}
+
 // Trilinear frustum froxel lookup followed by Lambertian SH4 convolution. Corners with sentinel
 // sh[0][0] < 0.0 are excluded and remaining valid corners are renormalized so wall interiors or
 // disabled volumes never black out fallback ambient. A zero normal evaluates isotropic L0 irradiance.
@@ -282,16 +337,7 @@ bool q2SampleTransparencyFroxel(const float3 position, const float3 normal,
         return false;
     }
 
-    const float lenSq = dot(normal, normal);
-    const float3 n = (isfinite(lenSq) && lenSq > 1e-12) ? (normal * rsqrt(lenSq)) : (float3)0.0;
-
-    for (uint channel = 0u; channel < 3u; channel++)
-    {
-        const float irradiance = 0.886227 * sh[0][channel] +
-                                 1.023328 * (sh[1][channel] * n.x + sh[2][channel] * n.y + sh[3][channel] * n.z);
-        outRgb[channel] = max(irradiance, 0.0);
-    }
-
+    outRgb = q2TransparencyFroxelIrradiance(sh, normal);
     return true;
 }
 
@@ -299,39 +345,6 @@ bool q2SampleTransparencyFroxel(const float3 position, const float3 normal, out 
 {
     float edgeFade;
     return q2SampleTransparencyFroxel(position, normal, outRgb, edgeFade);
-}
-
-float3 q2BlendTransparencyFroxelAmbient(const float3 worldPos,
-                                        const float3 normal,
-                                        const float3 fallbackAmbient,
-                                        const float ambientGain)
-{
-    if (globalUniform.transparencyFroxelParams.x == 0u)
-    {
-        return fallbackAmbient;
-    }
-
-    float3 froxel;
-    float  edgeFade;
-    if (!q2SampleTransparencyFroxel(worldPos, normal, froxel, edgeFade))
-    {
-        return fallbackAmbient;
-    }
-
-    if (globalUniform.transparencyFroxelParams.x == 2u)
-    {
-        return fallbackAmbient + float3(0.0, 10.0, 0.0);
-    }
-
-    const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * edgeFade;
-    return lerp(fallbackAmbient, (froxel / 3.14159265) * (0.5 * ambientGain), froxelBlend);
-}
-
-float3 q2BlendTransparencyFroxelAmbient(const float3 worldPos,
-                                        const float3 fallbackAmbient,
-                                        const float ambientGain)
-{
-    return q2BlendTransparencyFroxelAmbient(worldPos, (float3)0.0, fallbackAmbient, ambientGain);
 }
 
 #endif

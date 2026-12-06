@@ -47,13 +47,11 @@
 #define DESC_SET_GLOBAL_UNIFORM 1
 #define DESC_SET_TONEMAPPING    2
 #define DESC_SET_FRAMEBUFFERS   4
-#define DESC_SET_LIGHT_SOURCES  6
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Exposure.hlsli"
 #include "Q2Asvgf.hlsli"
 #include "Smoke.hlsli"
 #include "SmokeShade.hlsli"
-#include "TransparencyFroxels.hlsli"
 
 struct RasterizerSmoke_BT
 {
@@ -75,6 +73,7 @@ RsSmokeFragOutput main( [[vk::location(0)]] float4 inColor    : TEXCOORD0,
                         [[vk::location(3)]] float3 inParams   : TEXCOORD3,
                         [[vk::location(4)]] float2 inLook     : TEXCOORD4,
                         [[vk::location(5)]] float3 inLit      : TEXCOORD5,
+                        [[vk::location(6)]] float  inFroxelBlend : TEXCOORD6,
                         float4 fragCoord : SV_Position )
 {
     const float age01 = clamp(inParams.x, 0.0, 1.0);
@@ -115,10 +114,13 @@ RsSmokeFragOutput main( [[vk::location(0)]] float4 inColor    : TEXCOORD0,
 
         ambient = q2SHToIrradiance(lf, (float3)0.0) * SMOKE_AMBIENT_GAIN;
     }
-    ambient = q2BlendTransparencyFroxelAmbient(inWorldPos, ambient, SMOKE_AMBIENT_GAIN);
+
+    // inLit = lerp(direct, froxel, inFroxelBlend) from the vertex stage: the ambient is the
+    // indirect half of the fallback the froxel replaces, so it keeps only (1 - inFroxelBlend).
+    const float froxelBlend = saturate(inFroxelBlend);
 
     RsSmokeFragOutput o;
-    o.outColor = smokeColor(inColor.rgb, inLit + ambient, alpha);
+    o.outColor = smokeColor(inColor.rgb, inLit + ambient * (1.0 - froxelBlend), alpha);
     o.outScreenEmission = (float3)0.0;
     return o;
 }
