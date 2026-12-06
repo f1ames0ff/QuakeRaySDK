@@ -16,6 +16,7 @@
 [8] offset 128 v4(float32)
 [9] offset 144 v4(float32)
 [10] offset 160 v4(float32)
+[11] offset 176 v4(float32)
 === block set 0 binding 2
 
 [0] offset 0 v4(float32)
@@ -27,6 +28,7 @@
 [6] offset 96 v4(uint32)
 [7] offset 112 v4(float32)
 [8] offset 128 v4(float32)
+[9] offset 144 v4(float32)
 === block set 1 binding 0
 
 [0] offset 0 m4(v4(float32)) matrixstride 16

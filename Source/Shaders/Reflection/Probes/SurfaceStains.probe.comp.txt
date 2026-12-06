@@ -1,0 +1,89 @@
+# Format: 1
+# Toolchain: dxc libdxcompiler.so: 1.9(dev;5049-d72f75ee); spirv-dis SPIRV-Tools v2025.4 v2025.4-0-g7f2d9ee9
+=== block set 12 binding 0
+
+[0] offset 0 array[](uint32) stride 4
+=== block set 12 binding 1
+
+[0] offset 0 uint32
+[1] offset 4 uint32
+[2] offset 8 uint32
+[3] offset 12 uint32
+=== block set 13 binding 0
+
+[0] offset 0 uint32
+[1] offset 4 uint32
+[2] offset 8 uint32
+[3] offset 12 uint32
+=== block set 13 binding 1
+
+[0] offset 0 v4(float32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
+[4] offset 64 v4(float32)
+=== block set 13 binding 2
+
+[0] offset 0 v4(uint32)
+[1] offset 16 v4(float32)
+[2] offset 32 v4(float32)
+[3] offset 48 v4(float32)
+=== block set 13 binding 3
+
+[0] offset 0 uint32
+[1] offset 4 uint32
+[2] offset 8 uint32
+[3] offset 12 uint32
+[4] offset 16 float32
+[5] offset 20 uint32
+[6] offset 24 float32
+[7] offset 28 uint32
+=== block set 13 binding 4
+
+[0] offset 0 array[](float32) stride 4
+=== capability Shader
+declared
+=== descriptor set 12 binding 0
+struct nonwritable
+=== descriptor set 12 binding 0: storage class
+StorageBuffer
+=== descriptor set 12 binding 1
+struct nonwritable
+=== descriptor set 12 binding 1: storage class
+StorageBuffer
+=== descriptor set 12 binding 2
+image:2D:0:1:0:1:Unknown
+=== descriptor set 12 binding 2: storage class
+UniformConstant
+=== descriptor set 12 binding 3
+image:2D:0:1:0:1:Unknown
+=== descriptor set 12 binding 3: storage class
+UniformConstant
+=== descriptor set 12 binding 4
+sampler
+=== descriptor set 12 binding 4: storage class
+UniformConstant
+=== descriptor set 13 binding 0
+struct
+=== descriptor set 13 binding 0: storage class
+StorageBuffer
+=== descriptor set 13 binding 1
+struct
+=== descriptor set 13 binding 1: storage class
+StorageBuffer
+=== descriptor set 13 binding 2
+struct
+=== descriptor set 13 binding 2: storage class
+StorageBuffer
+=== descriptor set 13 binding 3
+struct
+=== descriptor set 13 binding 3: storage class
+StorageBuffer
+=== descriptor set 13 binding 4
+struct
+=== descriptor set 13 binding 4: storage class
+StorageBuffer
+=== entry point
+GLCompute main
+=== workgroup size
+1 1 1

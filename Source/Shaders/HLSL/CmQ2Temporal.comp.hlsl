@@ -1089,6 +1089,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 : Q2_FLT_ANTILAG_SPEC;
             float antilag = grad_spec_clean * antilag_spec_mult + motion_length_spec * Q2_FLT_ANTILAG_SPEC_MOTION;
             float antilag_alpha_spec = clamp(lerp(1.0, antilag, Q2_FLT_TEMPORAL_SPEC), 0, 1);
+            if (metal_rough.y <= 0.025 && motion_length > 0.25)
+            {
+                const float prevSpecLum = getLuminance(temporal_color_histlen_spec.rgb);
+                const float relJump = abs(lum_curr_spec - prevSpecLum) / max(max(lum_curr_spec, prevSpecLum), 0.1 * Q2_STORAGE_SCALE_SPEC);
+                antilag_alpha_spec = max(antilag_alpha_spec, smoothstep(0.35, 0.75, relJump));
+            }
             float hist_len_spec = min(temporal_color_histlen_spec.a * pow(1.0 - antilag_alpha_spec, 10) + 1.0, 256.0);
             float alpha_color_spec = max(Q2_FLT_MIN_ALPHA_COLOR_SPEC, 1.0 / hist_len_spec);
             alpha_color_spec = lerp(alpha_color_spec, 1.0, antilag_alpha_spec);

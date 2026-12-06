@@ -179,7 +179,9 @@ float getBounceLOD(float roughness, float viewDist, float hitDist, float screenW
     mip += f.x * 10.0;
     mip += f.y * 10.0;
 
-    return mip + bounceMipBias;
+    const float diffuseRoughMip = mip + bounceMipBias;
+    const float mirrorMip = max(0.0, log2(max((viewDist + hitDist) * 0.10, 1.0)));
+    return lerp(mirrorMip + bounceMipBias, diffuseRoughMip, smoothstep(0.02, 0.06, roughness));
 }
 #endif
 

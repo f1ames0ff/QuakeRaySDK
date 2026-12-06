@@ -44,6 +44,7 @@
 #define DESC_SET_RENDER_CUBEMAP 8
 #define DESC_SET_PORTALS 9
 #define DESC_SET_RAY_STATS 11
+#define DESC_SET_SURFACE_STAINS 12
 #define LIGHT_SAMPLE_METHOD (LIGHT_SAMPLE_METHOD_NONE)
 
 #ifndef RAYGEN_PRIMARY_ENTRY_ATTR
@@ -57,6 +58,7 @@
 #define SMOKE_RAY_STATS_SET DESC_SET_RAY_STATS
 #include "ParticleProxies.hlsli"
 #include "GlassPaint.hlsli"
+#include "SurfaceStains.hlsli"
 
 #if defined(Q2_REFL_REFR_SHADER)
 
@@ -427,7 +429,13 @@ void main()
     float screenEmission;
     uint emissionBlendCode;
     float pomRayDist = 0.0;
-    const ShHitInfo h = getHitInfoPrimaryRay(primaryPayload, cameraOrigin, cameraRayDirAX, cameraRayDirAY, motionCurToPrev, motionDepthLinearCurToPrev, gradDepth, firstHitDepthNDC, firstHitDepthLinear, screenEmission, emissionBlendCode, pomRayDist);
+    ShHitInfo h = getHitInfoPrimaryRay(primaryPayload, cameraOrigin, cameraRayDirAX, cameraRayDirAY, motionCurToPrev, motionDepthLinearCurToPrev, gradDepth, firstHitDepthNDC, firstHitDepthLinear, screenEmission, emissionBlendCode, pomRayDist);
+    {
+        const float stainLod = clamp(log2(max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
+        float3 stainEmis;
+        applySurfaceStain(h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
+        h.vertexEmission += stainEmis;
+    }
     if (globalUniform.glassBlur == 0u && 
         globalUniform.reflectRefractMaxDepth > 0u &&
         (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u &&
@@ -720,6 +728,12 @@ void main()
             emisBlendCode,
             0.0f
         );
+        {
+            const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
+            float3 stainEmis;
+            applySurfaceStain(h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
+            h.vertexEmission += stainEmis;
+        }
 
         uint4 q2SegFog1, q2SegFog2;
         q2FindFogVolumes(rayOrigin, rayDir, 0.0, rayLen, q2SegFog1, q2SegFog2);
@@ -1416,6 +1430,12 @@ void main()
             emisBlendCode,
             traversalBlur
         );
+        {
+            const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
+            float3 stainEmis;
+            applySurfaceStain(h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
+            h.vertexEmission += stainEmis;
+        }
 
         uint4 q2SegFog1, q2SegFog2;
         q2FindFogVolumes(rayOrigin, rayDir, 0.0, rayLen, q2SegFog1, q2SegFog2);

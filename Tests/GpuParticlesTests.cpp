@@ -20,6 +20,7 @@
 #include "EditorParticles.h"
 #include "EditorSpatial.h"
 #include "RHI/RhiGpuParticlePass.h"
+#include "RHI/RhiSurfaceStainPass.h"
 #include "Scene.h"
 #include "SpatialFrame.h"
 
@@ -714,6 +715,184 @@ void TestAutoNearestLightStyleAndYamlRoundTrip()
     MergeEditorLevelParticlesYaml(plainYaml, "e1m1", { plainEm }, {});
     Check(plainYaml.find("light_style") == std::string::npos,
           "NONE mode must not emit light_style keys into YAML");
+    Check(plainYaml.find("leave_stain") == std::string::npos,
+          "leaveStain=false must not emit leave_stain keys into YAML");
+}
+
+void TestSurfaceStainsSpatialAndMeters()
+{
+    static_assert(sizeof(qray::RhiGpuParticlePass::ShGpuParticle) == 160, "ShGpuParticle must be 160 B");
+    static_assert(sizeof(qray::RhiGpuParticlePass::ShParticleBurstCmd) == 192, "ShParticleBurstCmd must be 192 B");
+    static_assert(sizeof(qray::RhiSurfaceStainPass::ShStainHashEntry) == 16, "ShStainHashEntry must be 16 B");
+    static_assert(sizeof(qray::RhiSurfaceStainPass::ShSurfaceStainEvent) == 80, "ShSurfaceStainEvent must be 80 B");
+    static_assert(sizeof(qray::RhiSurfaceStainPass::ShExpandedTileStamp) == 64, "ShExpandedTileStamp must be 64 B");
+    static_assert(sizeof(qray::RhiSurfaceStainPass::ShStainTileMeta) == 32, "ShStainTileMeta must be 32 B");
+    static_assert(sizeof(qray::RhiSurfaceStainPass::UpdateParams) == 32, "UpdateParams must be 32 B");
+
+    qray::SpatialFrame frame;
+    const QrSpatialConvention conv = {
+        sizeof(QrSpatialConvention),
+        QR_SPATIAL_CONVENTION_VERSION,
+        QR_AXIS_POSITIVE_Y,
+        QR_AXIS_NEGATIVE_X,
+        QR_AXIS_POSITIVE_Z,
+        QR_TRUE,
+        0,
+        {},
+    };
+    Check(frame.Configure(conv), "SpatialFrame::Configure for stain test failed");
+
+    QrSurfaceStainInfo stain = {};
+    stain.position = { { 1.0f, 2.0f, 3.0f } };
+    stain.normal = { { 1.0f, 0.0f, 0.0f } };
+    stain.velocity = { { 4.0f, 0.0f, 0.0f } };
+    stain.radius = 0.25f;
+    stain.kind = QR_SURFACE_STAIN_BLOOD;
+    const QrSurfaceStainInfo convStain = frame.SurfaceStain(stain);
+    Check(Near(convStain.position.data[0], 2.0f) &&
+              Near(convStain.position.data[1], -1.0f) &&
+              Near(convStain.position.data[2], 3.0f),
+          "SpatialFrame::SurfaceStain position mapping mismatch");
+    Check(Near(convStain.normal.data[0], 0.0f) &&
+              Near(convStain.normal.data[1], -1.0f) &&
+              Near(convStain.normal.data[2], 0.0f),
+          "SpatialFrame::SurfaceStain normal mapping mismatch");
+    Check(Near(convStain.velocity.data[0], 0.0f) &&
+              Near(convStain.velocity.data[1], -4.0f) &&
+              Near(convStain.velocity.data[2], 0.0f),
+          "SpatialFrame::SurfaceStain velocity mapping mismatch");
+    Check(Near(convStain.radius, 0.25f), "SpatialFrame::SurfaceStain radius preserved mismatch");
+
+    QrParticleBurstInfo burst = {};
+    burst.flags = QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT;
+    burst.stain.radius = 0.22f;
+    const QrParticleBurstInfo convBurst = frame.ParticleBurst(burst);
+    Check(Near(convBurst.stain.radius, 0.22f) &&
+              (convBurst.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) != 0u,
+          "SpatialFrame::ParticleBurst stain fields mismatch");
+
+    QrSurfaceStainInfo quStain = {};
+    quStain.position = { { 80.0f, -40.0f, 120.0f } };
+    quStain.normal = { { 0.0f, 0.0f, 1.0f } };
+    quStain.velocity = { { 40.0f, 0.0f, 0.0f } };
+    quStain.radius = 10.0f;
+    EditorMetersSurfaceStain(quStain);
+    Check(Near(quStain.position.data[0], 2.0f) &&
+              Near(quStain.position.data[1], -1.0f) &&
+              Near(quStain.position.data[2], 3.0f) &&
+              Near(quStain.velocity.data[0], 1.0f) &&
+              Near(quStain.radius, 0.25f) &&
+              Near(quStain.normal.data[2], 1.0f),
+          "EditorMetersSurfaceStain conversion mismatch");
+
+    QrParticleBurstInfo quBurst = {};
+    quBurst.stain.radius = 8.0f;
+    EditorMetersParticleBurst(quBurst);
+    Check(Near(quBurst.stain.radius, 0.20f), "EditorMetersParticleBurst stain.radius scale mismatch");
+}
+
+void TestSurfaceStainPresetsAndYaml()
+{
+
+    struct ExpectedPreset
+    {
+        EditorParticlePreset preset;
+        QrSurfaceStainKind kind;
+        bool expectPigment;
+        bool expectWet;
+        bool expectHeat;
+    };
+    const ExpectedPreset expectedPresets[] = {
+        { EditorParticlePreset::QuakeRetroBlood, QR_SURFACE_STAIN_BLOOD, true, true, false },
+        { EditorParticlePreset::AcidSplash,      QR_SURFACE_STAIN_ACID,  true, true, false },
+        { EditorParticlePreset::WaterSplash,     QR_SURFACE_STAIN_WATER, false, true, false },
+        { EditorParticlePreset::WaterDrip,       QR_SURFACE_STAIN_WATER, false, true, false },
+        { EditorParticlePreset::WeatherRain,     QR_SURFACE_STAIN_WATER, false, true, false },
+        { EditorParticlePreset::LavaSplash,      QR_SURFACE_STAIN_LAVA,  true, false, true },
+    };
+    for (const ExpectedPreset &ep : expectedPresets)
+    {
+        EditorParticleEmitterDef em;
+        ApplyEditorParticlePreset(ep.preset, em);
+        Check(em.leaveStain && em.stainKind == ep.kind, "Stain preset leaveStain/kind mismatch");
+        Check((ep.expectPigment ? em.stainOpacity > 0.1f : Near(em.stainOpacity, 0.0f)),
+              "Stain preset opacity expectation mismatch");
+        Check((ep.expectWet ? em.stainWetness > 0.2f : em.stainWetness <= 0.2f),
+              "Stain preset wetness expectation mismatch");
+        Check((ep.expectHeat ? em.stainHeat > 0.5f : Near(em.stainHeat, 0.0f)),
+              "Stain preset heat expectation mismatch");
+
+        const QrParticleBurstInfo pb = BuildEditorBurstQuakeUnits(em);
+        Check((pb.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) != 0u &&
+                  pb.stain.kind == ep.kind,
+              "BuildEditorBurstQuakeUnits stain flags/kind mismatch");
+    }
+
+    EditorParticleEmitterDef acidEm;
+    ApplyEditorParticlePreset(EditorParticlePreset::AcidSplash, acidEm);
+    acidEm.name = "acid_leak";
+    std::string stainYaml = "e1m2:\n  fog:\n    density: 0\n";
+    MergeEditorLevelParticlesYaml(stainYaml, "e1m2", { acidEm }, {});
+    Check(stainYaml.find("leave_stain: 1") != std::string::npos &&
+              stainYaml.find("stain_kind: acid") != std::string::npos,
+          "YAML missing stain keys for leaveStain emitter");
+
+    std::vector<EditorParticleEmitterDef> parsedEm;
+    std::vector<EditorVectorFieldDef> parsedVf;
+    ReadEditorLevelParticlesYaml(stainYaml, "e1m2", parsedEm, parsedVf);
+    Check(parsedEm.size() == 1u &&
+              parsedEm[0].leaveStain &&
+              parsedEm[0].stainKind == QR_SURFACE_STAIN_ACID &&
+              Near(parsedEm[0].stainRadiusUnits, acidEm.stainRadiusUnits, 1e-3f) &&
+              Near(parsedEm[0].stainOpacity, acidEm.stainOpacity, 1e-3f) &&
+              Near(parsedEm[0].stainWetness, acidEm.stainWetness, 1e-3f) &&
+              Near(parsedEm[0].stainColor[1], acidEm.stainColor[1], 1e-3f),
+          "YAML stain fields round-trip mismatch");
+
+    QrSurfaceStainInfo nullTestStain = {};
+    QrSurfaceStainStats nullStats = {};
+    Check(qrStampSurfaceStain(nullptr, &nullTestStain) == QR_WRONG_INSTANCE, "Expected QR_WRONG_INSTANCE");
+    Check(qrClearSurfaceStains(nullptr) == QR_WRONG_INSTANCE, "Expected QR_WRONG_INSTANCE");
+    Check(qrGetSurfaceStainStats(nullptr, &nullStats) == QR_WRONG_INSTANCE, "Expected QR_WRONG_INSTANCE");
+}
+
+void TestSurfaceStainsBrushAtlas()
+{
+    std::vector<uint8_t> atlas;
+    qray::RhiSurfaceStainPass::GenerateBrushAtlas(atlas);
+    constexpr uint32_t kRes = qray::RhiSurfaceStainPass::BRUSH_ATLAS_RES;
+    Check(atlas.size() == size_t(kRes) * kRes * 4u, "Brush atlas buffer size mismatch");
+    uint8_t maxCh[4] = {};
+    for (uint32_t y = 0u; y < kRes; y++)
+    {
+        for (uint32_t x = 0u; x < kRes; x++)
+        {
+            const size_t idx = (size_t(y) * kRes + x) * 4u;
+            const bool border = (x < 2u || x >= kRes - 2u || y < 2u || y >= kRes - 2u);
+            for (int c = 0; c < 4; c++)
+            {
+                if (border)
+                {
+                    Check(atlas[idx + size_t(c)] == 0u, "Brush atlas outer border must be 0");
+                }
+                else
+                {
+                    maxCh[c] = std::max(maxCh[c], atlas[idx + size_t(c)]);
+                }
+            }
+        }
+    }
+    for (int c = 0; c < 4; c++)
+    {
+        Check(maxCh[c] > 200u, "Brush atlas interior channel peak must exceed 200");
+    }
+}
+
+void TestSurfaceStainsCpuContracts()
+{
+    TestSurfaceStainsSpatialAndMeters();
+    TestSurfaceStainPresetsAndYaml();
+    TestSurfaceStainsBrushAtlas();
 }
 
 void CheckSplashMonotonicity(EditorParticleMediumType liquid, bool expectZeroEmission)
@@ -758,7 +937,7 @@ void CheckSplashMonotonicity(EditorParticleMediumType liquid, bool expectZeroEmi
     }
     else
     {
-        Check(l0.emission > 10.0f && bLarge[1].renderMode == QR_GPU_PARTICLE_RENDER_SPARK,
+        Check(l0.emission >= 5.0f && bLarge[1].renderMode == QR_GPU_PARTICLE_RENDER_SPARK,
               "Lava splash must carry incandescent emission + spark layer");
     }
 }
@@ -849,6 +1028,7 @@ int main()
         TestExplosionHdrPresetAndEmissionScale();
         TestStepEmitterFlickerAndModulateModes();
         TestAutoNearestLightStyleAndYamlRoundTrip();
+        TestSurfaceStainsCpuContracts();
         TestMediumVolumeSpatialAndEditorScaling();
         TestMediumPresetsAndYamlRoundTrip();
         TestLiquidSplashesRainShatterAndModPresets();

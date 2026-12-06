@@ -2170,26 +2170,30 @@ QrResult VulkanDevice::GetHdrDisplayStatus(QrHdrDisplayStatus *pStatus) const
 namespace qray
 {
 
-struct GpuParticleFrameStorage
-{
-    std::vector<RhiGpuParticlePass::SpawnSubmission> spawns;
-    std::vector<RhiGpuParticlePass::VolumeSubmission> volumes;
-    std::vector<QrMediumVolume> mediumVolumes;
-};
-
 struct GpuParticleFrameBuilder
 {
+    struct Outputs
+    {
+        std::vector<RhiGpuParticlePass::SpawnSubmission> spawns;
+        std::vector<RhiGpuParticlePass::VolumeSubmission> volumes;
+        std::vector<QrMediumVolume> mediumVolumes;
+        std::vector<QrSurfaceStainInfo> cpuStains;
+        NvrhiFrameSkeleton::SkyFrameInputs::SurfaceStains stains = {};
+        NvrhiFrameSkeleton::SkyFrameInputs::GpuParticles inputs = {};
+    };
+
     static void Build(VulkanDevice &dev,
                       const ShGlobalUniform *globalUniform,
                       bool renderUiOnly,
                       bool enableCollision,
-                      GpuParticleFrameStorage &outStorage,
-                      NvrhiFrameSkeleton::SkyFrameInputs::GpuParticles &outInputs)
+                      Outputs &out)
     {
-        outStorage.spawns.clear();
-        outStorage.volumes.clear();
-        outStorage.mediumVolumes.clear();
-        outInputs = {};
+        out.spawns.clear();
+        out.volumes.clear();
+        out.mediumVolumes.clear();
+        out.cpuStains.clear();
+        out.stains = {};
+        out.inputs = {};
         if (renderUiOnly)
         {
             return;
@@ -2201,11 +2205,16 @@ struct GpuParticleFrameBuilder
 
         for (size_t i = 0; i < dev.pendingParticleBursts.size(); i++)
         {
-            outStorage.spawns.push_back(
+            out.spawns.push_back(
                 { dev.pendingParticleBursts[i], dev.pendingParticleBurstTextureIndices[i] });
         }
         dev.pendingParticleBursts.clear();
         dev.pendingParticleBurstTextureIndices.clear();
+
+        out.cpuStains.swap(dev.pendingSurfaceStains);
+        out.stains.pCpuStains = out.cpuStains.empty() ? nullptr : out.cpuStains.data();
+        out.stains.cpuStainCount = static_cast<uint32_t>(out.cpuStains.size());
+        out.stains.dt = dt;
 
         if (dt > 0.0f)
         {
@@ -2218,35 +2227,35 @@ struct GpuParticleFrameBuilder
                 RhiGpuParticlePass::StepEmitterSpawns(dev.activeParticleEmitters[i],
                                                       dev.activeEmitterTextureIndices[i], dt,
                                                       styleView, dev.activeEmitterStates[i],
-                                                      outStorage.spawns);
+                                                      out.spawns);
             }
         }
 
         const size_t volumeCount = std::min(dev.activeVectorFieldVolumes.size(),
                                             dev.activeVectorFieldAtlasSlots.size());
-        outStorage.volumes.reserve(volumeCount);
+        out.volumes.reserve(volumeCount);
         for (size_t i = 0; i < volumeCount; i++)
         {
-            outStorage.volumes.push_back(
+            out.volumes.push_back(
                 { dev.activeVectorFieldVolumes[i], dev.activeVectorFieldAtlasSlots[i] });
         }
 
-        outStorage.mediumVolumes = dev.activeMediumVolumes;
+        out.mediumVolumes = dev.activeMediumVolumes;
 
-        outInputs.pSpawns = outStorage.spawns.empty() ? nullptr : outStorage.spawns.data();
-        outInputs.spawnCount = static_cast<uint32_t>(outStorage.spawns.size());
-        outInputs.pVolumes = outStorage.volumes.empty() ? nullptr : outStorage.volumes.data();
-        outInputs.volumeCount = static_cast<uint32_t>(outStorage.volumes.size());
-        outInputs.pMediumVolumes =
-            outStorage.mediumVolumes.empty() ? nullptr : outStorage.mediumVolumes.data();
-        outInputs.mediumVolumeCount = static_cast<uint32_t>(outStorage.mediumVolumes.size());
-        outInputs.dt = dt;
-        outInputs.time = dev.gpuParticleSimTime;
+        out.inputs.pSpawns = out.spawns.empty() ? nullptr : out.spawns.data();
+        out.inputs.spawnCount = static_cast<uint32_t>(out.spawns.size());
+        out.inputs.pVolumes = out.volumes.empty() ? nullptr : out.volumes.data();
+        out.inputs.volumeCount = static_cast<uint32_t>(out.volumes.size());
+        out.inputs.pMediumVolumes =
+            out.mediumVolumes.empty() ? nullptr : out.mediumVolumes.data();
+        out.inputs.mediumVolumeCount = static_cast<uint32_t>(out.mediumVolumes.size());
+        out.inputs.dt = dt;
+        out.inputs.time = dev.gpuParticleSimTime;
         if (globalUniform != nullptr)
         {
-            std::memcpy(outInputs.worldUp, globalUniform->worldUpVector, sizeof(outInputs.worldUp));
+            std::memcpy(out.inputs.worldUp, globalUniform->worldUpVector, sizeof(out.inputs.worldUp));
         }
-        outInputs.enableCollision = enableCollision;
+        out.inputs.enableCollision = enableCollision;
     }
 };
 
@@ -2411,10 +2420,11 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.decalCopySize = static_cast<uint64_t>(decalManager->GetCopySize());
     sky.decalCount = decalManager->GetDecalCount();
 
-    GpuParticleFrameStorage gpuParticleStorage;
+    GpuParticleFrameBuilder::Outputs particleFrame;
     GpuParticleFrameBuilder::Build(*this, globalUniform, drawInfo.renderUiOnly != 0,
-                                   !drawInfo.disableRayTracedGeometry,
-                                   gpuParticleStorage, sky.gpuParticles);
+                                   !drawInfo.disableRayTracedGeometry, particleFrame);
+    sky.surfaceStains = particleFrame.stains;
+    sky.gpuParticles = particleFrame.inputs;
 
     sky.renderResolution = &renderResolution;
     sky.cameraNear = drawInfo.cameraNear;
@@ -3617,6 +3627,7 @@ void VulkanDevice::StartNewStaticScene()
     geometryWindingFlips.clear();
     scene->StartNewStatic();
     ResetGpuParticles();
+    ClearSurfaceStains();
 }
 
 void VulkanDevice::UploadDirectionalLight(const QrDirectionalLightUploadInfo *pLightInfo)
@@ -4168,6 +4179,53 @@ QrResult VulkanDevice::SetVectorFieldVolumes(uint32_t count, const QrVectorField
 
     activeVectorFieldVolumes = std::move(nextVolumes);
     activeVectorFieldAtlasSlots = std::move(nextSlots);
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::StampSurfaceStain(const QrSurfaceStainInfo *pStainInfo)
+{
+    if (pStainInfo == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    LockSpatialFrame();
+    const QrSurfaceStainInfo converted = spatialFrame.SurfaceStain(*pStainInfo);
+
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    if (pendingSurfaceStains.size() < RhiSurfaceStainPass::MAX_CPU_EVENTS)
+    {
+        pendingSurfaceStains.push_back(converted);
+    }
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::ClearSurfaceStains()
+{
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    pendingSurfaceStains.clear();
+    if (rhiSurfaceStainPass != nullptr)
+    {
+        rhiSurfaceStainPass->RequestClear();
+    }
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::GetSurfaceStainStats(QrSurfaceStainStats *pStats)
+{
+    if (pStats == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    if (rhiSurfaceStainPass != nullptr && rhiSurfaceStainPass->IsCreated())
+    {
+        *pStats = rhiSurfaceStainPass->GetStats();
+    }
+    else
+    {
+        *pStats = { 0u, RhiSurfaceStainPass::MAX_TILES };
+    }
     return QR_SUCCESS;
 }
 

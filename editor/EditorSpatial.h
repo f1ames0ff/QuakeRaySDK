@@ -52,6 +52,7 @@ void EditorMetersSpotLight(QrSpotLightUploadInfo &upload);
 void EditorMetersAreaLight(QrTexturedAreaLightUploadInfo &upload);
 void EditorMetersParticleBurst(QrParticleBurstInfo &burst);
 void EditorMetersParticleEmitter(QrParticleEmitterInfo &emitter);
+void EditorMetersSurfaceStain(QrSurfaceStainInfo &stain);
 void EditorMetersVectorFieldVolume(QrVectorFieldVolume &volume);
 void EditorMetersMediumVolume(QrMediumVolume &volume);
 void EditorMetersFgaVectors(std::vector<float> &vectorsXYZ);

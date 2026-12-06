@@ -144,6 +144,24 @@ void main(
 
     const uint flags = p.meta.x >> 8u;
     const float lifeFrac = saturate(p.posAndAge.w / max(p.velAndLife.w, 1e-4));
+    const bool stainedOnce = (asuint(p.stainConfig.z) & GPU_PARTICLE_STAIN_EMITTED_BIT) != 0u;
+    const bool settledStain =
+        renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE &&
+        (flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u &&
+        (((flags & GPU_PARTICLE_FLAG_RESTING) != 0u) || stainedOnce);
+    if (settledStain)
+    {
+        outColor = (float4)0.0;
+        outUv = (float2)0.0;
+        outLit = (float3)0.0;
+        outNormal = float3(0.0, 0.0, 1.0);
+        outMeta = (float4)0.0;
+        outWorldPos = (float3)0.0;
+        outSoftDepth = (float2)0.0;
+        outPosition = float4(2.0, 2.0, 2.0, 1.0);
+        return;
+    }
+
     const float curSize = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac), 1e-4);
     float4 col = lerp(p.colorStart, p.colorEnd, lifeFrac);
     col.a *= smoothstep(1.0, 0.78, lifeFrac);

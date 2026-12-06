@@ -19,20 +19,23 @@
 
 struct RsGpuFluidFieldOutput
 {
-    [[vk::location(0)]] float4 outField : SV_Target0;
-    [[vk::location(1)]] float4 outGeom  : SV_Target1;
-    [[vk::location(2)]] float2 outAux   : SV_Target2;
+    [[vk::location(0)]] float4 outField  : SV_Target0;
+    [[vk::location(1)]] float4 outGeom   : SV_Target1;
+    [[vk::location(2)]] float4 outOptics : SV_Target2;
+    [[vk::location(3)]] float4 outLight  : SV_Target3;
 };
 
 RsGpuFluidFieldOutput main(
-    [[vk::location(0)]] float4 inColor     : COLOR0,
-    [[vk::location(1)]] float2 inUv        : TEXCOORD0,
-    [[vk::location(2)]] float3 inNormal    : TEXCOORD1,
-    [[vk::location(3)]] float  inViewDepth : TEXCOORD2,
-    [[vk::location(4)]] float3 inAuxMeta   : TEXCOORD3)
+    [[vk::location(0)]] float4 inColor       : COLOR0,
+    [[vk::location(1)]] float2 inUv          : TEXCOORD0,
+    [[vk::location(2)]] float3 inNormal      : TEXCOORD1,
+    [[vk::location(3)]] float  inViewDepth   : TEXCOORD2,
+    [[vk::location(4)]] float2 inMeta        : TEXCOORD3,
+    [[vk::location(5)]] float4 inOptics      : TEXCOORD4,
+    [[vk::location(6)]] float4 inDirectLight : TEXCOORD5)
 {
     float2 q = inUv;
-    if (inAuxMeta.x < 0.5)
+    if (inMeta.x < 0.5)
     {
         const float tailFactor = lerp(0.45, 1.05, saturate(q.x * 0.5 + 0.5));
         q.y /= max(tailFactor, 0.2);
@@ -45,15 +48,16 @@ RsGpuFluidFieldOutput main(
     }
 
     const float k = 1.0 - r2;
-    const float w = k * k * k * saturate(inAuxMeta.y);
+    const float w = k * k * k * saturate(inMeta.y);
     if (w <= 1e-4)
     {
         discard;
     }
 
     RsGpuFluidFieldOutput o;
-    o.outField = float4(inColor.rgb * w, w);
-    o.outGeom  = float4(safeNormalize(inNormal) * w, inViewDepth * w);
-    o.outAux   = float2(saturate(inColor.a) * w, max(inAuxMeta.z, 0.0) * w);
+    o.outField  = float4(inColor.rgb * w, w);
+    o.outGeom   = float4(safeNormalize(inNormal) * w, inViewDepth * w);
+    o.outOptics = float4(inOptics.rgb * w, inOptics.a * w);
+    o.outLight  = float4(inDirectLight.rgb * w, inDirectLight.a * w);
     return o;
 }
