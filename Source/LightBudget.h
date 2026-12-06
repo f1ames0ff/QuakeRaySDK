@@ -21,6 +21,7 @@
 // LightManager / VulkanDevice and the CPU/GPU regression tests (Tests/LightGridTests.cpp,
 // Tests/IdTech8LightingGpuSmoke.cpp).
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -29,6 +30,26 @@
 
 namespace qray
 {
+
+// Resolves Direct ReSTIR enable and candidate count from QrDrawFrameIlluminationParams:
+// when idTech8Configured == QR_FALSE (legacy zero-initialized struct), Direct ReSTIR defaults ON
+// (enabled = 1, candidates = 8 unless explicitly > 0); when configured, host values pass through.
+inline void ResolveEffectiveRestirParams(bool idTech8Configured,
+                                         uint32_t requestedEnabled,
+                                         uint32_t requestedCandidates,
+                                         uint32_t &outEnabled,
+                                         uint32_t &outCandidates)
+{
+    if (!idTech8Configured)
+    {
+        outEnabled = 1u;
+        outCandidates = requestedCandidates > 0u ? std::clamp(requestedCandidates, 1u, 64u) : 8u;
+        return;
+    }
+
+    outEnabled = requestedEnabled != 0u ? 1u : 0u;
+    outCandidates = std::clamp(requestedCandidates, 1u, 64u);
+}
 
 // The per-(cluster, slot, side) visibility counters (144 MiB, a 48 MiB clear per frame) are only
 // consumed on the legacy cluster-list fallback path:
