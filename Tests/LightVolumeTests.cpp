@@ -109,11 +109,11 @@ void TestDefaults()
     {
         const float a[3] = { 0.0f, 0.0f, 0.0f };
         const float edge[3] = { 128.0f, 0.0f, 0.0f };
-        const float far[3] = { 100.0f, 100.0f, 0.0f };
+        const float farPos[3] = { 100.0f, 100.0f, 0.0f };
         const float nanPos[3] = { std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f };
         CHECK(qray::LightVolume::IsTeleport(nullptr, a), "the first frame clears the light volume");
         CHECK(!qray::LightVolume::IsTeleport(a, edge), "exact 128 m frame step is not a teleport");
-        CHECK(qray::LightVolume::IsTeleport(a, far), "a 141 m frame step is a teleport");
+        CHECK(qray::LightVolume::IsTeleport(a, farPos), "a 141 m frame step is a teleport");
         CHECK(qray::LightVolume::IsTeleport(a, nanPos), "non-finite camera triggers a clear");
         CHECK(!qray::LightVolume::IsTeleport(a, nullptr), "no camera, no clear");
     }

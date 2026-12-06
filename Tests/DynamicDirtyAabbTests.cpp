@@ -332,9 +332,9 @@ void TestBrushMovers()
     // Probe right behind the sliding door gets flushed; far probe keeps history; cascade 0 not locked.
     const Entry eDoor = EncodeEntry(Accumulate(slideCur, &slidePrev), DynamicDirtyKind::BrushMover);
     const float behind[3] = { 1.0f, 0.8f, 1.5f };
-    const float far[3] = { 10.0f, 10.0f, 1.5f };
+    const float farPos[3] = { 10.0f, 10.0f, 1.5f };
     CHECK(ProbeBaseAlpha(eDoor, behind, 1.0f) == 1.0f, "probe behind sliding door flushed");
-    CHECK(ProbeBaseAlpha(eDoor, far, 1.0f) == 0.08f, "far probe keeps history");
+    CHECK(ProbeBaseAlpha(eDoor, farPos, 1.0f) == 0.08f, "far probe keeps history");
     CHECK(!HasScreenStale({ eDoor }), "sliding door does not starve cascades 1..5");
 
     // Defensive origin fallback when staging vertices are unavailable.
