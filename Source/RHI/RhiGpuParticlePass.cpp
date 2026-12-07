@@ -847,6 +847,7 @@ bool RhiGpuParticlePass::CreateLayouts()
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(8));
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(9));
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(10));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(11));
         simLayout = device->createBindingLayout(d);
     }
     {
@@ -1041,6 +1042,9 @@ void RhiGpuParticlePass::RequestReset()
     remainingShatterLifetime = 0.0f;
     remainingStainLifetime = 0.0f;
     ranStainSimThisFrame = false;
+    screenHitResetEpoch.fetch_add(1u, std::memory_order_release);
+    pendingBloodHits.store(0u, std::memory_order_relaxed);
+    pendingAcidHits.store(0u, std::memory_order_relaxed);
 }
 
 void RhiGpuParticlePass::NotifyStaticGeometryChanged()
@@ -1049,6 +1053,12 @@ void RhiGpuParticlePass::NotifyStaticGeometryChanged()
     {
         pendingStaticAttachInvalidate = true;
     }
+}
+
+void RhiGpuParticlePass::ConsumeScreenHits(uint32_t &outBloodHits, uint32_t &outAcidHits)
+{
+    outBloodHits = pendingBloodHits.exchange(0u, std::memory_order_relaxed);
+    outAcidHits = pendingAcidHits.exchange(0u, std::memory_order_relaxed);
 }
 
 bool RhiGpuParticlePass::AllocateSlotBuffers(FrameResources &slot, uint32_t frameIndex)
@@ -1074,11 +1084,22 @@ bool RhiGpuParticlePass::AllocateSlotBuffers(FrameResources &slot, uint32_t fram
         device, uint64_t(MAX_SHATTER_EVENTS) * sizeof(ShParticleShatterEvent),
         sizeof(ShParticleShatterEvent), true, false, nvrhi::ResourceStates::UnorderedAccess,
         "RhiGpuParticle shatterEvents" + tag);
+    slot.screenHitCounterBuffer = CreateStructuredBuffer(
+        device, sizeof(uint32_t) * 2u, sizeof(uint32_t), true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle screenHitCounters" + tag);
+    {
+        nvrhi::BufferDesc readbackDesc;
+        readbackDesc.byteSize = sizeof(uint32_t) * 2u;
+        readbackDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
+        readbackDesc.debugName = "RhiGpuParticle screenHitReadback" + tag;
+        slot.screenHitReadbackBuffer = rhi::createBuffer(device, readbackDesc, readbackDesc.debugName);
+    }
 
     return slot.spawnParamsBuffer != nullptr && slot.spawnCmdBuffer != nullptr &&
            slot.simParamsBuffer != nullptr && slot.indirectArgsBuffer != nullptr &&
            slot.renderIndicesBuffer != nullptr && slot.mediumVolumesBuffer != nullptr &&
-           slot.shatterParamsBuffer != nullptr && slot.shatterEventsBuffer != nullptr;
+           slot.shatterParamsBuffer != nullptr && slot.shatterEventsBuffer != nullptr &&
+           slot.screenHitCounterBuffer != nullptr && slot.screenHitReadbackBuffer != nullptr;
 }
 
 bool RhiGpuParticlePass::CreateSlotBindingSets(FrameResources &slot)
@@ -1146,6 +1167,7 @@ bool RhiGpuParticlePass::EnsureSimMainSet(FrameResources &slot, const SimInputs 
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(8, shatterCountersBuffer));
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(9, stainCountersBuf));
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(10, stainEventsBuf));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(11, slot.screenHitCounterBuffer));
         slot.simSet = device->createBindingSet(d, simLayout);
         slot.simStainCountersRef = stainCountersBuf;
         slot.simStainEventRef = stainEventsBuf;
@@ -1395,6 +1417,16 @@ void RhiGpuParticlePass::BuildSpawnCommands(const SpawnSubmission *pSpawns, uint
         cmd.spawnBoxAndPad[2] = std::max(b.spawnBoxHalfExtents.data[2], 0.0f);
         cmd.spawnBoxAndPad[3] = 0.0f;
         PackParticleStainConfig(b, cmd.stainConfig);
+        uint32_t sc2 = std::bit_cast<uint32_t>(cmd.stainConfig[2]);
+        if ((b.flags & QR_GPU_PARTICLE_FLAG_SCREEN_BLOOD_BIT) != 0u)
+        {
+            sc2 |= (1u << 24u);
+        }
+        if ((b.flags & QR_GPU_PARTICLE_FLAG_SCREEN_ACID_BIT) != 0u)
+        {
+            sc2 |= (1u << 25u);
+        }
+        cmd.stainConfig[2] = std::bit_cast<float>(sc2);
         outTotalSpawn += count;
         remainingMaxLifetime = std::max(remainingMaxLifetime, cmd.lifeAndScale[1] + 0.1f);
         if (b.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID)
@@ -1646,6 +1678,9 @@ void RhiGpuParticlePass::DispatchSimulation(nvrhi::ICommandList *pCommandList, F
         pCommandList->writeBuffer(shatterCountersBuffer, &zeroCount, sizeof(zeroCount), 0u);
     }
 
+    const uint32_t kZeroScreenHits[2] = { 0u, 0u };
+    pCommandList->writeBuffer(slot.screenHitCounterBuffer, kZeroScreenHits, sizeof(kZeroScreenHits), 0u);
+
     SimParams simParams = {};
     BuildSimParams(inputs, activeSlotLimit, simParams);
     pCommandList->writeBuffer(slot.simParamsBuffer, &simParams, sizeof(simParams));
@@ -1659,6 +1694,11 @@ void RhiGpuParticlePass::DispatchSimulation(nvrhi::ICommandList *pCommandList, F
     pCommandList->setComputeState(cs);
     pCommandList->dispatch((simParams.shatterInfo[3] + 63u) / 64u, 1u, 1u);
     pendingStaticAttachInvalidate = false;
+
+    pCommandList->copyBuffer(slot.screenHitReadbackBuffer, 0u, slot.screenHitCounterBuffer, 0u,
+                             sizeof(uint32_t) * 2u);
+    slot.screenHitReadbackValid = true;
+    slot.screenHitEpoch = screenHitResetEpoch.load(std::memory_order_acquire);
 
     if (shatterActive && shatterPipeline != nullptr)
     {
@@ -1680,6 +1720,29 @@ void RhiGpuParticlePass::DispatchSimulation(nvrhi::ICommandList *pCommandList, F
     }
 }
 
+void RhiGpuParticlePass::ConsumePendingScreenHitReadback(FrameResources &slot)
+{
+    if (!slot.screenHitReadbackValid)
+    {
+        return;
+    }
+
+    if (slot.screenHitEpoch == screenHitResetEpoch.load(std::memory_order_acquire) &&
+        slot.screenHitReadbackBuffer != nullptr)
+    {
+        const void *mapped = device->mapBuffer(slot.screenHitReadbackBuffer, nvrhi::CpuAccessMode::Read);
+        if (mapped != nullptr)
+        {
+            uint32_t hits[2] = {};
+            std::memcpy(hits, mapped, sizeof(hits));
+            device->unmapBuffer(slot.screenHitReadbackBuffer);
+            pendingBloodHits.fetch_add(hits[0], std::memory_order_relaxed);
+            pendingAcidHits.fetch_add(hits[1], std::memory_order_relaxed);
+        }
+    }
+    slot.screenHitReadbackValid = false;
+}
+
 bool RhiGpuParticlePass::Simulate(nvrhi::ICommandList *pCommandList, const SimInputs &inputs)
 {
     ranStainSimThisFrame = false;
@@ -1696,7 +1759,9 @@ bool RhiGpuParticlePass::Simulate(nvrhi::ICommandList *pCommandList, const SimIn
         return false;
     }
 
+    ConsumePendingScreenHitReadback(slot);
     ResetPoolIfPending(pCommandList);
+
     UploadDirtyAtlas(pCommandList);
 
     std::vector<ShParticleBurstCmd> cmds;
@@ -2208,6 +2273,10 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.mediumVolumesBuffer = nullptr;
     slot.shatterParamsBuffer = nullptr;
     slot.shatterEventsBuffer = nullptr;
+    slot.screenHitCounterBuffer = nullptr;
+    slot.screenHitReadbackBuffer = nullptr;
+    slot.screenHitReadbackValid = false;
+    slot.screenHitEpoch = 0u;
     slot.simUniformRef = nullptr;
     slot.simTlasRef = nullptr;
     std::fill(std::begin(slot.vertexDataRefs), std::end(slot.vertexDataRefs), nullptr);

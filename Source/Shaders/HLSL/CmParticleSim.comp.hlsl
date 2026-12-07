@@ -42,6 +42,7 @@ struct ParticleSimParams_BT
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint> shatterCounters;
 [[vk::binding(9, 0)]] RWStructuredBuffer<uint> stainEventCounter;
 [[vk::binding(10, 0)]] RWStructuredBuffer<ShSurfaceStainEvent> stainEventBuffer;
+[[vk::binding(11, 0)]] RWStructuredBuffer<uint> screenHitCounters;
 
 [[vk::binding(0, DESC_SET_TLAS)]] RaytracingAccelerationStructure topLevelAS;
 
@@ -1020,6 +1021,39 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                                       p.meta.w, p.colorStart.rgb,
                                       curMed.passThrough, mediumCount, effRestitution, allowFloorRest,
                                       hitKilled, hitShattered, shatterHitPos, shatterHitNormal);
+            const uint screenHitBits = asuint(stainConfig.z) & (GPU_PARTICLE_SCREEN_BLOOD_BIT | GPU_PARTICLE_SCREEN_ACID_BIT);
+            if (screenHitBits != 0u)
+            {
+                const float3 camPos = globalUniform.cameraPosition.xyz;
+                if (all(isfinite(camPos)))
+                {
+                    const float3 endPos = hitShattered ? shatterHitPos : pos;
+                    const float3 seg = endPos - prevPos;
+                    const float segLenSq = dot(seg, seg);
+                    const float t = (segLenSq > 1e-10) ? saturate(dot(camPos - prevPos, seg) / segLenSq) : 0.0;
+                    const float3 closest = prevPos + seg * t;
+                    const float hitRadius = clamp(0.45 + curSize * 7.5, 0.45, 9.5);
+                    const float3 delta = closest - camPos;
+                    if (dot(delta, delta) <= hitRadius * hitRadius)
+                    {
+                        if ((screenHitBits & GPU_PARTICLE_SCREEN_BLOOD_BIT) != 0u)
+                        {
+                            InterlockedAdd(screenHitCounters[0], 1u);
+                        }
+                        if ((screenHitBits & GPU_PARTICLE_SCREEN_ACID_BIT) != 0u)
+                        {
+                            InterlockedAdd(screenHitCounters[1], 1u);
+                        }
+                        stainConfig.z = asfloat(asuint(stainConfig.z) & ~(GPU_PARTICLE_SCREEN_BLOOD_BIT | GPU_PARTICLE_SCREEN_ACID_BIT));
+                        p.posAndAge.xyz = endPos;
+                        p.velAndLife.xyz = vel;
+                        p.posAndAge.w = p.velAndLife.w;
+                        p.stainConfig = stainConfig;
+                        particlePool[slot] = p;
+                        return;
+                    }
+                }
+            }
             if (hitShattered)
             {
                 emitShatterAndReplaceWithChild0(slot, shatterHitPos, shatterHitNormal, worldUp,

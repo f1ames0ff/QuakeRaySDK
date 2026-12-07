@@ -18,6 +18,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -251,6 +252,7 @@ public:
     void FreeVectorFieldSlot(uint32_t slot);
     void RequestReset();
     void NotifyStaticGeometryChanged();
+    void ConsumeScreenHits(uint32_t &outBloodHits, uint32_t &outAcidHits);
 
     bool Simulate(nvrhi::ICommandList *pCommandList, const SimInputs &inputs);
     bool Render(nvrhi::ICommandList *pCommandList, const RenderInputs &inputs);
@@ -274,6 +276,10 @@ private:
         nvrhi::BufferHandle mediumVolumesBuffer;
         nvrhi::BufferHandle shatterParamsBuffer;
         nvrhi::BufferHandle shatterEventsBuffer;
+        nvrhi::BufferHandle screenHitCounterBuffer;
+        nvrhi::BufferHandle screenHitReadbackBuffer;
+        bool screenHitReadbackValid = false;
+        uint32_t screenHitEpoch = 0u;
         nvrhi::BindingSetHandle spawnSet;
         nvrhi::BindingSetHandle simSet;
         nvrhi::BindingSetHandle shatterSet;
@@ -358,6 +364,7 @@ private:
     void BuildSimParams(const SimInputs &inputs, uint32_t activeLimit, SimParams &outParams) const;
     static void BuildMediumVolumes(const QrMediumVolume *pVolumes, uint32_t count,
                                    std::vector<ShMediumVolume> &outGpu);
+    void ConsumePendingScreenHitReadback(FrameResources &slot);
     void DispatchSimulation(nvrhi::ICommandList *pCommandList, FrameResources &slot,
                             const SimInputs &inputs);
     void UploadDirtyAtlas(nvrhi::ICommandList *pCommandList);
@@ -435,6 +442,9 @@ private:
     uint32_t frameSeedCounter = 1u;
     bool pendingPoolReset = true;
     bool pendingStaticAttachInvalidate = false;
+    std::atomic<uint32_t> pendingBloodHits{ 0u };
+    std::atomic<uint32_t> pendingAcidHits{ 0u };
+    std::atomic<uint32_t> screenHitResetEpoch{ 1u };
 };
 
 static_assert(sizeof(RhiGpuParticlePass::ShGpuParticle) == 160, "ShGpuParticle must be 160 bytes");

@@ -2431,8 +2431,11 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.cameraFar = drawInfo.cameraFar;
     sky.fovYRadians = drawInfo.fovYRadians;
 
+    ScreenLiquids::FrameOutput managedScreenLiquids = {};
     sky.postEffectParams = drawInfo.postEffectParams;
     sky.postEffectFrameId = frameId;
+    ResolveManagedScreenLiquids(drawInfo, globalUniform, sky.upscaledWidth, sky.upscaledHeight,
+                                sky.postEffectParams, managedScreenLiquids);
     PopulateDistortionAndOpticalInputs(distortionUploadMutex, frameDistortions,
                                        convertedDistortions, *globalUniform, sky);
 
@@ -4080,6 +4083,21 @@ QrResult VulkanDevice::ResetGpuParticles()
     return QR_SUCCESS;
 }
 
+QrResult VulkanDevice::ConsumeGpuParticleScreenHits(QrGpuParticleScreenHits *pOutHits)
+{
+    if (pOutHits == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    pOutHits->bloodHits = 0u;
+    pOutHits->acidHits = 0u;
+    if (rhiGpuParticlePass != nullptr)
+    {
+        rhiGpuParticlePass->ConsumeScreenHits(pOutHits->bloodHits, pOutHits->acidHits);
+    }
+    return QR_SUCCESS;
+}
+
 QrResult VulkanDevice::CreateVectorField(const QrVectorFieldCreateInfo *pCreateInfo, QrVectorField *pResult)
 {
     if (pResult == nullptr || pCreateInfo == nullptr)
@@ -4284,6 +4302,107 @@ void VulkanDevice::UploadDistortions(uint32_t count, const QrDistortionPrimitive
     {
         frameDistortions.push_back(SpatialDistortionPrimitive(spatialFrame, pPrimitives[i]));
     }
+}
+
+void VulkanDevice::ResolveManagedScreenLiquids(const QrDrawFrameInfo &drawInfo,
+                                               const ShGlobalUniform *globalUniform,
+                                               uint32_t upscaledWidth,
+                                               uint32_t upscaledHeight,
+                                               QrDrawFramePostEffectsParams &outPostEffectParams,
+                                               ScreenLiquids::FrameOutput &outStorage)
+{
+    if (drawInfo.renderUiOnly != 0 || drawInfo.postEffectParams.pScreenLiquids == nullptr)
+    {
+        return;
+    }
+
+    ScreenLiquids::FrameInput in{};
+    in.config = *drawInfo.postEffectParams.pScreenLiquids;
+    in.cameraMedia = (drawInfo.pReflectRefractParams != nullptr)
+                         ? drawInfo.pReflectRefractParams->typeOfMediaAroundCamera
+                         : QR_MEDIA_TYPE_VACUUM;
+    if (globalUniform != nullptr)
+    {
+        ScreenLiquids::ComputeScreenGravityFromInvView(
+            globalUniform->invView, globalUniform->worldUpVector, in.gravX, in.gravY);
+    }
+    in.aspect = (upscaledHeight > 0u)
+                    ? (static_cast<float>(upscaledWidth) / static_cast<float>(upscaledHeight))
+                    : (16.0f / 9.0f);
+    in.currentTime = drawInfo.currentTime;
+
+    if ((in.config.flags & QR_SCREEN_LIQUIDS_DISABLE_GPU_PARTICLE_HITS_BIT) == 0u &&
+        rhiGpuParticlePass != nullptr)
+    {
+        rhiGpuParticlePass->ConsumeScreenHits(in.gpuBloodHits, in.gpuAcidHits);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(screenLiquidsMutex);
+        screenLiquids.StepFrame(in, outStorage);
+    }
+
+    if (outPostEffectParams.pWaterDrops == nullptr && outStorage.water.isActive != 0)
+    {
+        outPostEffectParams.pWaterDrops = &outStorage.water;
+    }
+    if (outPostEffectParams.pAcidDrops == nullptr && outStorage.acidEmerge.isActive != 0)
+    {
+        outPostEffectParams.pAcidDrops = &outStorage.acidEmerge;
+    }
+    if (outPostEffectParams.pScreenDrops == nullptr && outStorage.screenDrops.isActive != 0)
+    {
+        outPostEffectParams.pScreenDrops = &outStorage.screenDrops;
+    }
+}
+
+QrResult VulkanDevice::AddScreenLiquidSplash(const QrScreenLiquidSplashInfo *pSplashInfo)
+{
+    if (pSplashInfo == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    if (pSplashInfo->kind != QR_SCREEN_LIQUID_DROP_BLOOD &&
+        pSplashInfo->kind != QR_SCREEN_LIQUID_DROP_ACID)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    std::lock_guard<std::mutex> lock(screenLiquidsMutex);
+    screenLiquids.QueueSplash(*pSplashInfo);
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::TriggerScreenLiquidEmerge(QrScreenLiquidEmergeKind kind)
+{
+    if (kind != QR_SCREEN_LIQUID_EMERGE_WATER &&
+        kind != QR_SCREEN_LIQUID_EMERGE_ACID)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    std::lock_guard<std::mutex> lock(screenLiquidsMutex);
+    screenLiquids.QueueEmerge(kind);
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::ResetScreenLiquids()
+{
+    std::lock_guard<std::mutex> lock(screenLiquidsMutex);
+    screenLiquids.Reset();
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::GetScreenLiquidsStatus(QrScreenLiquidsStatus *pOutStatus) const
+{
+    if (pOutStatus == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    std::lock_guard<std::mutex> lock(screenLiquidsMutex);
+    *pOutStatus = screenLiquids.GetStatus();
+    return QR_SUCCESS;
 }
 
 void VulkanDevice::CreateMaterial(const QrMaterialCreateInfo *createInfo, QrMaterial *result)

@@ -552,7 +552,7 @@ QrResult qrSetFogVolumes(QrInstance qrInstance, uint32_t count, const QrFogVolum
 }
 
 template<typename Func, typename... Args>
-static QrResult CallParticleApi(QrInstance qrInstance, Func f, Args&&... args)
+static QrResult CallDirectResult(QrInstance qrInstance, Func f, Args&&... args)
 {
     try
     {
@@ -565,6 +565,12 @@ static QrResult CallParticleApi(QrInstance qrInstance, Func f, Args&&... args)
         TryPrintError(qrInstance, e.what());
         return e.GetErrorCode();
     }
+}
+
+template<typename Func, typename... Args>
+static QrResult CallParticleApi(QrInstance qrInstance, Func f, Args&&... args)
+{
+    return CallDirectResult(qrInstance, f, std::forward<Args>(args)...);
 }
 
 QrResult qrSpawnParticleBurst(QrInstance qrInstance, const QrParticleBurstInfo *pBurstInfo)
@@ -580,6 +586,11 @@ QrResult qrUploadParticleEmitters(QrInstance qrInstance, uint32_t count, const Q
 QrResult qrResetGpuParticles(QrInstance qrInstance)
 {
     return CallParticleApi(qrInstance, &VulkanDevice::ResetGpuParticles);
+}
+
+QrResult qrConsumeGpuParticleScreenHits(QrInstance qrInstance, QrGpuParticleScreenHits *pOutHits)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::ConsumeGpuParticleScreenHits, pOutHits);
 }
 
 QrResult qrCreateVectorField(QrInstance qrInstance, const QrVectorFieldCreateInfo *pCreateInfo, QrVectorField *pResult)
@@ -620,6 +631,26 @@ QrResult qrSetMediumVolumes(QrInstance qrInstance, uint32_t count, const QrMediu
 QrResult qrUploadDistortions(QrInstance qrInstance, uint32_t count, const QrDistortionPrimitive *pPrimitives)
 {
     return Call(qrInstance, &VulkanDevice::UploadDistortions, count, pPrimitives);
+}
+
+QrResult qrAddScreenLiquidSplash(QrInstance qrInstance, const QrScreenLiquidSplashInfo *pSplashInfo)
+{
+    return CallDirectResult(qrInstance, &VulkanDevice::AddScreenLiquidSplash, pSplashInfo);
+}
+
+QrResult qrTriggerScreenLiquidEmerge(QrInstance qrInstance, QrScreenLiquidEmergeKind kind)
+{
+    return CallDirectResult(qrInstance, &VulkanDevice::TriggerScreenLiquidEmerge, kind);
+}
+
+QrResult qrResetScreenLiquids(QrInstance qrInstance)
+{
+    return CallDirectResult(qrInstance, &VulkanDevice::ResetScreenLiquids);
+}
+
+QrResult qrGetScreenLiquidsStatus(QrInstance qrInstance, QrScreenLiquidsStatus *pOutStatus)
+{
+    return CallDirectResult(qrInstance, &VulkanDevice::GetScreenLiquidsStatus, pOutStatus);
 }
 
 QrBool32 qrIsRenderUpscaleTechniqueAvailable(QrInstance qrInstance, QrRenderUpscaleTechnique technique)

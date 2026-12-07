@@ -819,6 +819,8 @@ typedef enum QrGpuParticleFlagBits
     QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT = 1u << 17,
     QR_GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE_BIT = 1u << 18,
     QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT = 1u << 19,
+    QR_GPU_PARTICLE_FLAG_SCREEN_BLOOD_BIT = 1u << 20,
+    QR_GPU_PARTICLE_FLAG_SCREEN_ACID_BIT = 1u << 21,
 } QrGpuParticleFlagBits;
 typedef QrFlags QrGpuParticleFlags;
 
@@ -974,6 +976,16 @@ QRAPI QrResult QRCONV qrUploadParticleEmitters(
 
 QRAPI QrResult QRCONV qrResetGpuParticles(
     QrInstance                              qrInstance);
+
+typedef struct QrGpuParticleScreenHits
+{
+    uint32_t                                bloodHits;
+    uint32_t                                acidHits;
+} QrGpuParticleScreenHits;
+
+QRAPI QrResult QRCONV qrConsumeGpuParticleScreenHits(
+    QrInstance                              qrInstance,
+    QrGpuParticleScreenHits                 *pOutHits);
 
 QRAPI QrResult QRCONV qrCreateVectorField(
     QrInstance                              qrInstance,
@@ -2118,6 +2130,109 @@ typedef struct QrPostEffectsWaterDropsParams
     QrFloat3D   tint;           /* linear refraction/meniscus tint ({1,1,1} for water) */
 } QrPostEffectsWaterDropsParams;
 
+#define QR_MAX_SCREEN_LIQUID_DROPS 64
+
+typedef enum QrScreenLiquidDropKind QR_ENUM_UINT32
+{
+    QR_SCREEN_LIQUID_DROP_BLOOD = 0,
+    QR_SCREEN_LIQUID_DROP_ACID  = 1,
+} QrScreenLiquidDropKind;
+
+typedef struct QrScreenLiquidDrop
+{
+    float                   x;           /* normalized screen X in [-0.5..0.5], centered at 0 (scaled by aspect in shader) */
+    float                   y;           /* normalized screen Y (-0.5 top .. +0.5 bottom, +Y downward; may exceed +0.5 while trail drains) */
+    float                   radius;      /* base droplet half-width in screen-height units */
+    float                   trailLength; /* trailing wet-streak length in screen-height units */
+    float                   seed;        /* deterministic path variation seed */
+    float                   surge;       /* [0..1] stick-slip vertical tear stretch factor */
+    QrScreenLiquidDropKind  kind;
+    float                   wiggleAmp;   /* lateral meandering scale */
+} QrScreenLiquidDrop;
+
+typedef struct QrPostEffectsScreenDropsParams
+{
+    QrBool32            isActive;
+    float               bloodIntensity; /* [0..2] optical refraction/absorption multiplier */
+    float               acidIntensity;  /* [0..2] optical refraction/absorption multiplier */
+    QrFloat3D           bloodTint;      /* linear arterial blood tint */
+    QrFloat3D           acidTint;       /* linear Quake acid tint */
+    float               gravityDirX;    /* unit 2D screen-space gravity direction; {0,0} falls back to invView/worldUp */
+    float               gravityDirY;
+    uint32_t            dropCount;      /* active count clamped to QR_MAX_SCREEN_LIQUID_DROPS */
+    QrScreenLiquidDrop  drops[QR_MAX_SCREEN_LIQUID_DROPS];
+} QrPostEffectsScreenDropsParams;
+
+typedef enum QrScreenLiquidEmergeKind QR_ENUM_UINT32
+{
+    QR_SCREEN_LIQUID_EMERGE_WATER = 0,
+    QR_SCREEN_LIQUID_EMERGE_ACID  = 1,
+} QrScreenLiquidEmergeKind;
+
+typedef enum QrScreenLiquidsFlagBits
+{
+    /* Pause timers and droplet motion while keeping existing drops/condensation visible. */
+    QR_SCREEN_LIQUIDS_FROZEN_BIT                    = 1u << 0,
+    /* Treat camera as dry for automatic emerge detection (e.g. lava-mapped-to-water or menu preview). */
+    QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT       = 1u << 1,
+    /* Opt out of automatic GPU-particle screen-hit consumption so the host can poll qrConsumeGpuParticleScreenHits manually. */
+    QR_SCREEN_LIQUIDS_DISABLE_GPU_PARTICLE_HITS_BIT = 1u << 2,
+} QrScreenLiquidsFlagBits;
+typedef QrFlags QrScreenLiquidsFlags;
+
+typedef enum QrScreenLiquidSplashFlagBits
+{
+    /* Treat `count` as the minimum active count of `kind` rather than an additive splash count. */
+    QR_SCREEN_LIQUID_SPLASH_ENSURE_MIN_COUNT_BIT = 1u << 0,
+    /* Snap 2D screen gravity to the current camera tilt before computing edge spawn positions. */
+    QR_SCREEN_LIQUID_SPLASH_SNAP_GRAVITY_BIT     = 1u << 1,
+} QrScreenLiquidSplashFlagBits;
+typedef QrFlags QrScreenLiquidSplashFlags;
+
+typedef struct QrScreenLiquidSplashInfo
+{
+    QrScreenLiquidDropKind      kind;
+    uint32_t                    count;
+    float                       sizeScale;
+    float                       cooldownSec;
+    QrScreenLiquidSplashFlags   flags;
+} QrScreenLiquidSplashInfo;
+
+typedef struct QrScreenLiquidsStatus
+{
+    QrBool32    waterEmergeActive;
+    QrBool32    acidEmergeActive;
+    uint32_t    activeBloodDropCount;
+    uint32_t    activeAcidDropCount;
+    QrBool32    acidSuppressingBlood;
+} QrScreenLiquidsStatus;
+
+typedef struct QrPostEffectsScreenLiquidsParams
+{
+    /* Durations/densities <= 0 and all-zero tints select canonical SDK defaults;
+       intensities are kept verbatim (clamped to [0..2]) so 0 disables visible output. */
+    QrBool32                waterEnabled;
+    float                   waterIntensity;
+    float                   waterDuration;
+    float                   waterDensity;
+    QrFloat3D               waterTint;
+
+    QrBool32                bloodEnabled;
+    float                   bloodIntensity;
+    float                   bloodDuration;
+    float                   bloodDensity;
+    QrFloat3D               bloodTint;
+
+    QrBool32                acidEnabled;
+    float                   acidIntensity;
+    float                   acidDuration;
+    float                   acidHitDuration;
+    float                   acidDensity;
+    QrFloat3D               acidTint;
+
+    QrScreenLiquidsFlags    flags;
+} QrPostEffectsScreenLiquidsParams;
+
 typedef enum QrDistortionType QR_ENUM_UINT32
 {
     QR_DISTORTION_TYPE_HEAT_HAZE = 0,
@@ -2166,6 +2281,10 @@ typedef struct QrDrawFramePostEffectsParams
     const QrPostEffectsDistortionParams     *pDistortion;
     const QrPostEffectsMotionBlurParams     *pMotionBlur;
     const QrPostEffectsWaterDropsParams     *pWaterDrops;
+    const QrPostEffectsWaterDropsParams     *pBloodDrops;
+    const QrPostEffectsWaterDropsParams     *pAcidDrops;
+    const QrPostEffectsScreenDropsParams    *pScreenDrops;
+    const QrPostEffectsScreenLiquidsParams  *pScreenLiquids;
 } QrDrawFramePostEffectsParams;
 
 typedef enum QrMediaType
@@ -2305,6 +2424,21 @@ QRAPI QrResult QRCONV qrUploadDistortions(
     QrInstance                          qrInstance,
     uint32_t                            count,
     const QrDistortionPrimitive         *pPrimitives);
+
+QRAPI QrResult QRCONV qrAddScreenLiquidSplash(
+    QrInstance                          qrInstance,
+    const QrScreenLiquidSplashInfo      *pSplashInfo);
+
+QRAPI QrResult QRCONV qrTriggerScreenLiquidEmerge(
+    QrInstance                          qrInstance,
+    QrScreenLiquidEmergeKind            kind);
+
+QRAPI QrResult QRCONV qrResetScreenLiquids(
+    QrInstance                          qrInstance);
+
+QRAPI QrResult QRCONV qrGetScreenLiquidsStatus(
+    QrInstance                          qrInstance,
+    QrScreenLiquidsStatus               *pOutStatus);
 
 QRAPI QrBool32 QRCONV qrIsRenderUpscaleTechniqueAvailable(
     QrInstance                          qrInstance,
