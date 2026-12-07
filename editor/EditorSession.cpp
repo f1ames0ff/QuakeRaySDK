@@ -3475,7 +3475,8 @@ bool ReadFileText(const std::string &path, std::string &text)
 
 EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
                                            const std::string &lightsOverride,
-                                           const std::string &scenePath)
+                                           const std::string &scenePath,
+                                           const std::string &modelsOverride)
 {
     EditorSessionPaths paths;
     const std::string sceneDirectory = EditorDirectoryOf(scenePath);
@@ -3500,6 +3501,16 @@ EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
                                               : sceneDirectory + "/qray.lights.yaml";
     }
 
+    if (!modelsOverride.empty())
+    {
+        paths.models = modelsOverride;
+    }
+    else
+    {
+        paths.models = sceneDirectory.empty() ? "qray.models.yaml"
+                                              : sceneDirectory + "/qray.models.yaml";
+    }
+
     const std::string materialsDirectory = EditorDirectoryOf(paths.materials);
     paths.materialsBackup = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
                             "/qray.backup_materials.yaml";
@@ -3507,6 +3518,10 @@ EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
     const std::string lightsDirectory = EditorDirectoryOf(paths.lights);
     paths.lightsBackup = (lightsDirectory.empty() ? std::string(".") : lightsDirectory) +
                          "/qray.backup_lights.yaml";
+
+    const std::string modelsDirectory = EditorDirectoryOf(paths.models);
+    paths.modelsBackup = (modelsDirectory.empty() ? std::string(".") : modelsDirectory) +
+                         "/qray.backup_models.yaml";
 
     paths.level = LevelKeyOf(scenePath);
     return paths;

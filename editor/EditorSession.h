@@ -38,6 +38,8 @@ struct EditorSessionPaths
     std::string materialsBackup;
     std::string lights;
     std::string lightsBackup;
+    std::string models;
+    std::string modelsBackup;
     // The level section the lights file is keyed by: the map's base name without its extension,
     // lower case, exactly as RT_CustomLights_LevelKey derives it.
     std::string level;
@@ -45,7 +47,8 @@ struct EditorSessionPaths
 
 EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
                                            const std::string &lightsOverride,
-                                           const std::string &scenePath);
+                                           const std::string &scenePath,
+                                           const std::string &modelsOverride = {});
 
 // The level section of qray.lights.yaml, in the units the file uses: `origin` is a map-space
 // position, `radius` is metres (a Quake unit is 0.025 m, so RT_CUSTOM_RADIUS_DEFAULT's 0.4 is
@@ -123,6 +126,7 @@ struct EditorLevelSky
     std::vector<std::string> extra;
 
     bool Empty() const;
+    bool operator==(const EditorLevelSky &) const = default;
 };
 
 // Per-emitter dynamic light override from the `qray_lights:` section of `qray.lights.yaml`.

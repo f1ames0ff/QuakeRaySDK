@@ -294,6 +294,8 @@ struct EditorAliasInstance
     bool hasBounds = false;
     float boundsMin[3] = {};
     float boundsMax[3] = {};
+    bool isDecoration = false;
+    int32_t decorationIndex = -1;
 };
 
 // Radiance per unit of a map light's `light` key, matching RT_FIXUP_LIGHT_INTENSITY: the game
@@ -458,12 +460,24 @@ struct EditorPreviewModelSkinPreset
     std::unordered_map<std::string, std::string> surfaceMaterials;
 };
 
+struct EditorPreviewModelGroupPose
+{
+    std::string name;
+    float intervalSeconds = 0.1f;
+    std::vector<QrVertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<EditorPreviewModelSection> sections;
+    float center[3] = {};
+    float radius = 16.0f;
+};
+
 struct EditorPreviewModelFrame
 {
     std::string name;
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<EditorPreviewModelSection> sections;
+    std::vector<EditorPreviewModelGroupPose> groupPoses;
     float center[3] = {};
     float radius = 16.0f;
 };
@@ -473,6 +487,8 @@ struct EditorPreviewModel
     std::string path;
     bool holey = false;
     bool hasMultiSections = false;
+    float defaultAnimationFps = 10.0f;
+    bool randomSync = false;
     std::vector<EditorTexture> skins;
     std::vector<EditorPreviewModelSkinPreset> skinPresets;
     std::vector<EditorTexture> surfaceTextures;
@@ -492,6 +508,7 @@ struct EditorPlayLevelRequest
     std::string waterNormalPath;
     std::string materialsPath;
     std::string lightsPath;
+    std::string modelsPath;
     std::string configPath;
     bool multiplayer = false;
 };

@@ -27,6 +27,7 @@
 #include <qray/qray.h>
 
 #include "Assets.h"
+#include "EditorDecorations.h"
 #include "EditorDtalPipeline.h"
 #include "EditorMaterial.h"
 #include "EditorOverlayPipeline.h"
@@ -100,6 +101,10 @@ public:
     bool particlesDirty = true;
     std::vector<EditorResolvedMediumVolume> resolvedMediumVolumes;
     bool mediumVolumesDirty = true;
+    std::vector<EditorModelDecoration> decorations;
+    bool hasSavedDecorations = false;
+    std::unordered_map<std::string, EditorPreviewModel> decorationModelCache;
+    int32_t liveDynamicDecorationIndex = -1;
     std::vector<QrMaterial> textureMaterials;
     std::vector<EditorMaterialEmission> textureEmissions;
     std::unordered_map<std::string, int32_t> textureIndexByName;
@@ -200,6 +205,34 @@ public:
                            float sizeScale, float impactEnergy = 1.0f) const;
     void DestroyVectorFields(QrInstance instance);
 
+    void CaptureBaseSceneCounts();
+    const EditorPreviewModel *GetOrLoadDecorationModel(const std::string &modelPath,
+                                                       const EditorAssetSource &assets,
+                                                       const uint8_t *palette768 = nullptr,
+                                                       std::string *outError = nullptr);
+    EditorDecorationsDocument::ReadResult ApplyDecorationsDocument(
+        const EditorDecorationsDocument &doc, const std::string &levelKey,
+        const EditorAssetSource &assets, const uint8_t *palette768 = nullptr,
+        const EditorMaterialsDocument *activeMaterialsDoc = nullptr,
+        const EditorMaterialsDocument *baseMaterialsDoc = nullptr,
+        QrInstance instance = nullptr, const EditorRuntimeLogFn &log = {});
+    void RebuildDecorationSceneGeometry(QrInstance instance, const EditorAssetSource &assets,
+                                        const uint8_t *palette768 = nullptr,
+                                        const EditorMaterialsDocument *activeMaterialsDoc = nullptr,
+                                        const EditorMaterialsDocument *baseMaterialsDoc = nullptr,
+                                        const EditorRuntimeLogFn &log = {});
+    QrMaterial ResolveDynamicDecorationMaterial(QrInstance instance,
+                                              const EditorAssetSource &assets,
+                                              const std::string &matName,
+                                              const EditorMaterialParams &params,
+                                              QrMaterial fallbackMaterial,
+                                              bool forceEnvBase = false);
+    void UploadDynamicDecorations(QrInstance instance, const EditorAssetSource &assets,
+                                  const EditorCameraBasis &cam, float timeSeconds,
+                                  QrMaterial fallbackMaterial,
+                                  const EditorRuntimeLogFn &log = {},
+                                  const uint8_t *palette768 = nullptr);
+
     void PopulateDrawFrame(QrInstance instance, const float viewerPos[3], uint32_t clientWidth,
                            uint32_t clientHeight, EditorFrameParams &outFrameParams,
                            QrDrawFrameInfo &ioDraw) const;
@@ -258,4 +291,9 @@ private:
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
+    size_t m_baseSurfaceCount = 0;
+    size_t m_baseOverlaySurfaceCount = 0;
+    size_t m_baseAliasInstanceCount = 0;
+    uint32_t m_baseMaxAliasInstanceId = 0;
+    bool m_baseSceneCountsCaptured = false;
 };
