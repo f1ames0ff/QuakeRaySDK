@@ -57,6 +57,7 @@
 #include "SpatialFrame.h"
 #include "RayStats.h"
 #include "CpuFrameProfiler.h"
+#include "ScreenLiquids.h"
 #include "RHI/RhiGpuParticlePass.h"
 #include "RHI/RhiSurfaceStainPass.h"
 
@@ -152,10 +153,15 @@ public:
 
     void SetFogVolumes(uint32_t count, const QrFogVolume *pVolumes);
     void UploadDistortions(uint32_t count, const QrDistortionPrimitive *pPrimitives);
+    QrResult AddScreenLiquidSplash(const QrScreenLiquidSplashInfo *pSplashInfo);
+    QrResult TriggerScreenLiquidEmerge(QrScreenLiquidEmergeKind kind);
+    QrResult ResetScreenLiquids();
+    QrResult GetScreenLiquidsStatus(QrScreenLiquidsStatus *pOutStatus) const;
 
     QrResult SpawnParticleBurst(const QrParticleBurstInfo *pBurstInfo);
     QrResult UploadParticleEmitters(uint32_t count, const QrParticleEmitterInfo *pEmitters);
     QrResult ResetGpuParticles();
+    QrResult ConsumeGpuParticleScreenHits(QrGpuParticleScreenHits *pOutHits);
     QrResult CreateVectorField(const QrVectorFieldCreateInfo *pCreateInfo, QrVectorField *pResult);
     QrResult DestroyVectorField(QrVectorField vectorField);
     QrResult SetVectorFieldVolumes(uint32_t count, const QrVectorFieldVolume *pVolumes);
@@ -434,6 +440,16 @@ private:
     static constexpr size_t                     kMaxFrameDistortionPrimitives = 256;
     std::vector<QrDistortionPrimitive>          frameDistortions;
     std::vector<DistortionPrimitive>            convertedDistortions;
+
+    void ResolveManagedScreenLiquids(const QrDrawFrameInfo &drawInfo,
+                                     const ShGlobalUniform *globalUniform,
+                                     uint32_t upscaledWidth,
+                                     uint32_t upscaledHeight,
+                                     QrDrawFramePostEffectsParams &outPostEffectParams,
+                                     ScreenLiquids::FrameOutput &outStorage);
+
+    mutable std::mutex                      screenLiquidsMutex;
+    ScreenLiquids                           screenLiquids;
 
     bool                                    rayCullBackFacingTriangles;
     bool                                    allowGeometryWithSkyFlag;

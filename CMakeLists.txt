@@ -100,6 +100,7 @@ set(renderer_SOURCES
     Source/PortalList.cpp
     Source/TextureObserver.cpp
     Source/RayStats.cpp
+    Source/ScreenLiquids.cpp
     Source/VolumetricSmoke.cpp
     Source/RHI/NvrhiContext.cpp
     Source/RHI/NvrhiFrameSkeleton.cpp
@@ -318,6 +319,13 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_distortion_tests PRIVATE Include Source)
     add_test(NAME qray_distortion_tests COMMAND qray_distortion_tests)
     set_tests_properties(qray_distortion_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_screen_liquids_tests Tests/ScreenLiquidsTests.cpp Source/ScreenLiquids.cpp)
+    target_compile_features(qray_screen_liquids_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_screen_liquids_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_screen_liquids_tests PRIVATE Include Source)
+    add_test(NAME qray_screen_liquids_tests COMMAND qray_screen_liquids_tests)
+    set_tests_properties(qray_screen_liquids_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_subsurface_tests Tests/SubsurfaceTests.cpp editor/EditorMaterial.cpp
         editor/Assets.cpp editor/Scene.cpp Source/Stb/stb_image.cpp)

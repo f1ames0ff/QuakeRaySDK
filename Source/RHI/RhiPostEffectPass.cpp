@@ -105,18 +105,31 @@ struct EffectColorTintPush
 static_assert(sizeof(EffectColorTintPush) == 28);
 static_assert(offsetof(EffectColorTintPush, intensity) == 12);
 
-struct EffectWaterDropsPush
+struct EffectLiquidLayerUniform
 {
-    float wetness;
-    float elapsed;
-    float intensity;
-    float density;
-    float flowSpeed;
-    float tintR;
-    float tintG;
-    float tintB;
+    float pack0[4]; // { activeFlag, elapsed, intensity, density }
+    float pack1[4]; // { flowSpeed, tintR, tintG, tintB }
 };
-static_assert(sizeof(EffectWaterDropsPush) == 32);
+static_assert(sizeof(EffectLiquidLayerUniform) == 32);
+
+struct EffectScreenDropUniform
+{
+    float posAndRadius[4]; // { x, y, radius, trailLength }
+    float params[4];       // { seed, surge, kindFloat, wiggleAmp }
+};
+static_assert(sizeof(EffectScreenDropUniform) == 32);
+
+struct EffectWaterDropsUniform
+{
+    EffectLiquidLayerUniform water;
+    EffectLiquidLayerUniform acidEmerge;
+    float bloodMeta[4];      // { intensity, tintR, tintG, tintB }
+    float acidSplashMeta[4]; // { intensity, tintR, tintG, tintB }
+    uint32_t counts[4];      // { dropCount, 0, 0, 0 }
+    float gravityMeta[4];    // { dirX, dirY, 0, 0 }
+    EffectScreenDropUniform drops[QR_MAX_SCREEN_LIQUID_DROPS];
+};
+static_assert(sizeof(EffectWaterDropsUniform) == 128u + QR_MAX_SCREEN_LIQUID_DROPS * 32u);
 
 void LogMessage(const RhiPostEffectPass::PrintFunction &print, const std::string &message)
 {
@@ -323,6 +336,8 @@ RhiPostEffectPass::~RhiPostEffectPass()
     {
         postFinishSets[i] = nullptr;
         postFinishUniforms[i] = nullptr;
+        waterDropsSets[i] = nullptr;
+        waterDropsUniforms[i] = nullptr;
     }
 
     dummySrvTexture = nullptr;
@@ -336,7 +351,6 @@ RhiPostEffectPass::~RhiPostEffectPass()
     uniformLayout = nullptr;
     postFinishParamsLayout = nullptr;
     pushConstantLayout = nullptr;
-    waterDropsPushLayout = nullptr;
 }
 
 bool RhiPostEffectPass::CreateBindingLayouts()
@@ -414,17 +428,10 @@ bool RhiPostEffectPass::CreateBindingLayouts()
         pushConstantLayout = device->createBindingLayout(desc);
     }
 
-    {
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::Compute;
-        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(EffectWaterDropsPush)));
-        waterDropsPushLayout = device->createBindingLayout(desc);
-    }
-
     if (simpleFramebufferLayout == nullptr || bilinearFramebufferLayout == nullptr ||
         albedoFramebufferLayout == nullptr || wipeFramebufferLayout == nullptr ||
         uniformLayout == nullptr || postFinishParamsLayout == nullptr ||
-        pushConstantLayout == nullptr || waterDropsPushLayout == nullptr)
+        pushConstantLayout == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create a post-effect pass binding layout");
         return false;
@@ -471,30 +478,33 @@ bool RhiPostEffectPass::CreateBilinearResources()
     return true;
 }
 
-bool RhiPostEffectPass::CreatePostFinishResources()
+bool RhiPostEffectPass::CreatePerFrameUniformResources(size_t byteSize,
+                                                     const char *debugPrefix,
+                                                     nvrhi::BufferHandle *outBuffers,
+                                                     nvrhi::BindingSetHandle *outSets)
 {
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         nvrhi::BufferDesc desc;
-        desc.byteSize = sizeof(PostFinishParams);
+        desc.byteSize = byteSize;
         desc.isConstantBuffer = true;
         desc.initialState = nvrhi::ResourceStates::ConstantBuffer;
         desc.keepInitialState = true;
-        desc.debugName = "RhiPostEffectPass postFinishUniforms " + std::to_string(i);
+        desc.debugName = std::string(debugPrefix) + " " + std::to_string(i);
 
-        postFinishUniforms[i] = rhi::createBuffer(device, desc, desc.debugName);
-        if (postFinishUniforms[i] == nullptr)
+        outBuffers[i] = rhi::createBuffer(device, desc, desc.debugName);
+        if (outBuffers[i] == nullptr)
         {
-            LogMessage(print, "Warning: RHI: failed to create post-finish uniform buffer");
+            LogMessage(print, std::string("Warning: RHI: failed to create uniform buffer: ") + debugPrefix);
             return false;
         }
 
         nvrhi::BindingSetDesc setDesc;
-        setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, postFinishUniforms[i]));
-        postFinishSets[i] = device->createBindingSet(setDesc, postFinishParamsLayout);
-        if (postFinishSets[i] == nullptr)
+        setDesc.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, outBuffers[i]));
+        outSets[i] = device->createBindingSet(setDesc, postFinishParamsLayout);
+        if (outSets[i] == nullptr)
         {
-            LogMessage(print, "Warning: RHI: failed to create post-finish uniform binding set");
+            LogMessage(print, std::string("Warning: RHI: failed to create uniform binding set: ") + debugPrefix);
             return false;
         }
     }
@@ -589,13 +599,9 @@ bool RhiPostEffectPass::CreateEffectPipelines()
         }
 
         nvrhi::IBindingLayout *thirdLayout = pushConstantLayout.Get();
-        if (desc.id == EFFECT_POST_FINISH)
+        if (desc.id == EFFECT_POST_FINISH || desc.id == EFFECT_WATER_DROPS)
         {
             thirdLayout = postFinishParamsLayout.Get();
-        }
-        else if (desc.id == EFFECT_WATER_DROPS)
-        {
-            thirdLayout = waterDropsPushLayout.Get();
         }
 
         for (uint32_t sourceIsPing = 0; sourceIsPing < 2; sourceIsPing++)
@@ -648,7 +654,11 @@ bool RhiPostEffectPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    if (!CreateBindingLayouts() || !CreateBilinearResources() || !CreatePostFinishResources())
+    if (!CreateBindingLayouts() || !CreateBilinearResources() ||
+        !CreatePerFrameUniformResources(sizeof(PostFinishParams), "RhiPostEffectPass postFinishUniforms",
+                                        postFinishUniforms, postFinishSets) ||
+        !CreatePerFrameUniformResources(sizeof(EffectWaterDropsUniform), "RhiPostEffectPass waterDropsUniforms",
+                                        waterDropsUniforms, waterDropsSets))
     {
         return false;
     }
@@ -846,32 +856,113 @@ void RhiPostEffectPass::RecordPostFinish(RenderState &state)
     }
 }
 
-void RhiPostEffectPass::RecordWaterDrops(RenderState &state)
+static bool BuildLiquidLayerUniform(const QrPostEffectsWaterDropsParams *pDrops,
+                                    EffectLiquidLayerUniform &outUniform)
 {
-    const QrPostEffectsWaterDropsParams *pDrops = state.inputs.params.pWaterDrops;
+    outUniform = {};
     if (pDrops == nullptr || pDrops->isActive == 0)
     {
-        return;
+        return false;
     }
 
     const float wetness = ClampFiniteOrDefault(pDrops->wetness, 0.0f, 1.0f, 0.0f);
     const float intensity = ClampFiniteOrDefault(pDrops->intensity, 0.0f, 2.0f, 0.0f);
     if (wetness <= 1e-4f || intensity <= 1e-4f)
     {
+        return false;
+    }
+
+    outUniform.pack0[0] = 1.0f;
+    outUniform.pack0[1] = ClampFiniteOrDefault(pDrops->elapsed, 0.0f, 10000.0f, 0.0f);
+    outUniform.pack0[2] = intensity;
+    outUniform.pack0[3] = ClampFiniteOrDefault(pDrops->density, 0.25f, 2.0f, 1.0f);
+    outUniform.pack1[0] = ClampFiniteOrDefault(pDrops->flowSpeed, 0.1f, 3.0f, 1.0f);
+    outUniform.pack1[1] = ClampFiniteOrDefault(pDrops->tint.data[0], 0.0f, 2.0f, 1.0f);
+    outUniform.pack1[2] = ClampFiniteOrDefault(pDrops->tint.data[1], 0.0f, 2.0f, 1.0f);
+    outUniform.pack1[3] = ClampFiniteOrDefault(pDrops->tint.data[2], 0.0f, 2.0f, 1.0f);
+    return true;
+}
+
+static uint32_t PopulateScreenDropsUniform(
+    const QrPostEffectsScreenDropsParams *pScreen,
+    EffectWaterDropsUniform &ubo)
+{
+    if (pScreen == nullptr || pScreen->isActive == 0 || pScreen->dropCount == 0u)
+    {
+        return 0u;
+    }
+
+    const float bloodIntensity = ClampFiniteOrDefault(pScreen->bloodIntensity, 0.0f, 2.0f, 0.0f);
+    const float acidIntensity = ClampFiniteOrDefault(pScreen->acidIntensity, 0.0f, 2.0f, 0.0f);
+    ubo.bloodMeta[0] = bloodIntensity;
+    ubo.bloodMeta[1] = ClampFiniteOrDefault(pScreen->bloodTint.data[0], 0.0f, 2.0f, 0.85f);
+    ubo.bloodMeta[2] = ClampFiniteOrDefault(pScreen->bloodTint.data[1], 0.0f, 2.0f, 0.032f);
+    ubo.bloodMeta[3] = ClampFiniteOrDefault(pScreen->bloodTint.data[2], 0.0f, 2.0f, 0.018f);
+
+    ubo.acidSplashMeta[0] = acidIntensity;
+    ubo.acidSplashMeta[1] = ClampFiniteOrDefault(pScreen->acidTint.data[0], 0.0f, 2.0f, 0.1946f);
+    ubo.acidSplashMeta[2] = ClampFiniteOrDefault(pScreen->acidTint.data[1], 0.0f, 2.0f, 0.2747f);
+    ubo.acidSplashMeta[3] = ClampFiniteOrDefault(pScreen->acidTint.data[2], 0.0f, 2.0f, 0.0075f);
+
+    uint32_t validDropCount = 0u;
+    const uint32_t capped = std::min<uint32_t>(pScreen->dropCount, QR_MAX_SCREEN_LIQUID_DROPS);
+    for (uint32_t i = 0u; i < capped; ++i)
+    {
+        const QrScreenLiquidDrop &src = pScreen->drops[i];
+        const bool isAcid = (src.kind == QR_SCREEN_LIQUID_DROP_ACID);
+        if ((isAcid && acidIntensity <= 1e-4f) || (!isAcid && bloodIntensity <= 1e-4f))
+        {
+            continue;
+        }
+        const float radius = ClampFiniteOrDefault(src.radius, 0.0f, 0.25f, 0.0f);
+        if (radius <= 1e-4f)
+        {
+            continue;
+        }
+        EffectScreenDropUniform &dst = ubo.drops[validDropCount++];
+        dst.posAndRadius[0] = ClampFiniteOrDefault(src.x, -2.5f, 2.5f, 0.0f);
+        dst.posAndRadius[1] = ClampFiniteOrDefault(src.y, -2.5f, 2.5f, 0.0f);
+        dst.posAndRadius[2] = radius;
+        dst.posAndRadius[3] = ClampFiniteOrDefault(src.trailLength, 0.0f, 1.5f, 0.0f);
+        dst.params[0] = ClampFiniteOrDefault(src.seed, -10000.0f, 10000.0f, 0.0f);
+        dst.params[1] = ClampFiniteOrDefault(src.surge, 0.0f, 1.0f, 0.0f);
+        dst.params[2] = isAcid ? 1.0f : 0.0f;
+        dst.params[3] = ClampFiniteOrDefault(src.wiggleAmp, 0.0f, 2.5f, 0.6f);
+    }
+    ubo.gravityMeta[0] = ClampFiniteOrDefault(pScreen->gravityDirX, -1.0f, 1.0f, 0.0f);
+    ubo.gravityMeta[1] = ClampFiniteOrDefault(pScreen->gravityDirY, -1.0f, 1.0f, 0.0f);
+    return validDropCount;
+}
+
+void RhiPostEffectPass::RecordWaterDrops(RenderState &state)
+{
+    EffectWaterDropsUniform ubo{};
+    const bool hasWater = BuildLiquidLayerUniform(state.inputs.params.pWaterDrops, ubo.water);
+    const bool hasAcidEmerge = BuildLiquidLayerUniform(state.inputs.params.pAcidDrops, ubo.acidEmerge);
+
+    const uint32_t validDropCount = PopulateScreenDropsUniform(state.inputs.params.pScreenDrops, ubo);
+    ubo.counts[0] = validDropCount;
+
+    if (!hasWater && !hasAcidEmerge && validDropCount == 0u)
+    {
         return;
     }
 
-    EffectWaterDropsPush push{};
-    push.wetness = wetness;
-    push.elapsed = ClampFiniteOrDefault(pDrops->elapsed, 0.0f, 10000.0f, 0.0f);
-    push.intensity = intensity;
-    push.density = ClampFiniteOrDefault(pDrops->density, 0.25f, 2.0f, 1.0f);
-    push.flowSpeed = ClampFiniteOrDefault(pDrops->flowSpeed, 0.1f, 3.0f, 1.0f);
-    push.tintR = ClampFiniteOrDefault(pDrops->tint.data[0], 0.0f, 2.0f, 1.0f);
-    push.tintG = ClampFiniteOrDefault(pDrops->tint.data[1], 0.0f, 2.0f, 1.0f);
-    push.tintB = ClampFiniteOrDefault(pDrops->tint.data[2], 0.0f, 2.0f, 1.0f);
+    if (!EnsureTargetReady(state))
+    {
+        return;
+    }
 
-    if (DispatchReadyEffect(state, EFFECT_WATER_DROPS, &push, sizeof(push)))
+    nvrhi::IBuffer *const paramsBuffer =
+        (state.inputs.frameIndex < MAX_FRAMES_IN_FLIGHT) ? waterDropsUniforms[state.inputs.frameIndex].Get() : nullptr;
+    if (paramsBuffer == nullptr)
+    {
+        return;
+    }
+
+    rhi::writeBuffer(state.inputs.pCommandList, paramsBuffer, &ubo, sizeof(ubo));
+
+    if (DispatchReadyEffect(state, EFFECT_WATER_DROPS, nullptr, 0))
     {
         state.sourceIsPing = !state.sourceIsPing;
         state.bilinearSampled = true;
@@ -1449,15 +1540,17 @@ bool RhiPostEffectPass::BindEffectResources(const DispatchArgs &args, nvrhi::Com
     computeState.addBindingSet(framebufferSet);
     computeState.addBindingSet(target.uniformSet);
 
-    if (args.effect == EFFECT_POST_FINISH)
+    if (args.effect == EFFECT_POST_FINISH || args.effect == EFFECT_WATER_DROPS)
     {
-        nvrhi::IBindingSet *finishSet =
-            (args.frameIndex < MAX_FRAMES_IN_FLIGHT) ? postFinishSets[args.frameIndex].Get() : nullptr;
-        if (finishSet == nullptr)
+        const nvrhi::BindingSetHandle *sets =
+            (args.effect == EFFECT_POST_FINISH) ? postFinishSets : waterDropsSets;
+        nvrhi::IBindingSet *paramSet =
+            (args.frameIndex < MAX_FRAMES_IN_FLIGHT) ? sets[args.frameIndex].Get() : nullptr;
+        if (paramSet == nullptr)
         {
             return false;
         }
-        computeState.addBindingSet(finishSet);
+        computeState.addBindingSet(paramSet);
     }
 
     return true;

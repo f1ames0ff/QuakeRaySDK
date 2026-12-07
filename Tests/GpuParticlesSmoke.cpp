@@ -1935,6 +1935,103 @@ void RunShatterBoxAndMultiLiquidTests(
     }
 }
 
+void RunScreenHitSubTest(
+    qray::rhi::RhiFrameContext &frameCtx,
+    qray::rhi::RhiTextureTable &texTable,
+    qray::RhiGpuParticlePass &pass,
+    const SmokeSceneResources &r,
+    const std::vector<qray::RhiGpuParticlePass::SpawnSubmission> &spawns,
+    uint32_t &outBloodHits,
+    uint32_t &outAcidHits)
+{
+    pass.RequestReset();
+    uint32_t trashB = 0u, trashA = 0u;
+    pass.ConsumeScreenHits(trashB, trashA);
+
+    qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
+    vb.staticVertices = r.staticVerts;
+    vb.dynamicVertices = r.dynamicDummy;
+    vb.staticIndices = r.staticIndices;
+    vb.dynamicIndices = r.indexDummy;
+    vb.geometryInstances = r.geomInstances;
+    vb.geometryInstancesMatchPrev = r.matchPrev;
+    vb.previousDynamicVertices = r.dynamicDummy;
+    vb.previousDynamicIndices = r.indexDummy;
+
+    for (int step = 0; step < 12; step++)
+    {
+        const uint32_t fi = uint32_t(step % qray::MAX_FRAMES_IN_FLIGHT);
+        frameCtx.BeginSlot(fi);
+        nvrhi::ICommandList *cmd = frameCtx.GetCommandList(fi);
+        texTable.TrackPendingTextures(cmd);
+
+        qray::RhiGpuParticlePass::SimInputs si = {};
+        si.frameIndex = fi;
+        si.pUniformBuffer = r.uniformBuf;
+        si.pTopLevel = r.tlas;
+        si.vertexData = vb;
+        si.pSpawns = step == 0 ? spawns.data() : nullptr;
+        si.spawnCount = step == 0 ? uint32_t(spawns.size()) : 0u;
+        si.dt = 0.03f;
+        si.time = float(step) * 0.03f;
+        si.worldUp[1] = 1.0f;
+        si.enableCollision = true;
+        Require(pass.Simulate(cmd, si), "RhiGpuParticlePass::Simulate (screen hit test)");
+        frameCtx.EndSlot(fi);
+    }
+    pass.ConsumeScreenHits(outBloodHits, outAcidHits);
+}
+
+void RunScreenHitTests(
+    qray::rhi::RhiFrameContext &frameCtx,
+    qray::rhi::RhiTextureTable &texTable,
+    qray::RhiGpuParticlePass &pass,
+    const SmokeSceneResources &r)
+{
+    auto makeAimedBurst = [](uint32_t flags, float dirZ) {
+        qray::RhiGpuParticlePass::SpawnSubmission sub = {};
+        sub.burst.renderMode = QR_GPU_PARTICLE_RENDER_RETRO_SQUARE;
+        sub.burst.flags = flags | QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT;
+        sub.burst.count = 16u;
+        sub.burst.origin = { { 0.0f, 1.0f, 3.0f } };
+        sub.burst.direction = { { 0.0f, 0.0f, dirZ } };
+        sub.burst.coneHalfAngleRadians = 0.04f;
+        sub.burst.speedMin = 10.0f;
+        sub.burst.speedMax = 10.0f;
+        sub.burst.sizeStartMin = 0.05f;
+        sub.burst.sizeStartMax = 0.05f;
+        sub.burst.lifetimeMin = 2.0f;
+        sub.burst.lifetimeMax = 2.0f;
+        sub.burst.gravityScale = 0.0f;
+        sub.burst.colorStart = { { 0.8f, 0.1f, 0.1f, 1.0f } };
+        sub.burst.colorEnd = { { 0.4f, 0.05f, 0.05f, 0.0f } };
+        return sub;
+    };
+
+    uint32_t bloodHits = 0u, acidHits = 0u;
+
+    // 1. Unflagged toward camera + blood-flagged flying away from camera -> 0 hits.
+    RunScreenHitSubTest(frameCtx, texTable, pass, r,
+        { makeAimedBurst(0u, 1.0f), makeAimedBurst(QR_GPU_PARTICLE_FLAG_SCREEN_BLOOD_BIT, -1.0f) },
+        bloodHits, acidHits);
+    Require(bloodHits == 0u && acidHits == 0u, "unflagged / away bursts must not trigger screen hits");
+
+    // 2. Blood-flagged burst aimed into camera -> bloodHits > 0, acidHits == 0, consumed once.
+    RunScreenHitSubTest(frameCtx, texTable, pass, r,
+        { makeAimedBurst(QR_GPU_PARTICLE_FLAG_SCREEN_BLOOD_BIT, 1.0f) },
+        bloodHits, acidHits);
+    Require(bloodHits > 0u && acidHits == 0u, "SCREEN_BLOOD burst hitting camera must report blood hits");
+    uint32_t secondB = 99u, secondA = 99u;
+    pass.ConsumeScreenHits(secondB, secondA);
+    Require(secondB == 0u && secondA == 0u, "ConsumeScreenHits must reset pending counters atomically");
+
+    // 3. Acid-flagged burst aimed into camera -> acidHits > 0, bloodHits == 0.
+    RunScreenHitSubTest(frameCtx, texTable, pass, r,
+        { makeAimedBurst(QR_GPU_PARTICLE_FLAG_SCREEN_ACID_BIT, 1.0f) },
+        bloodHits, acidHits);
+    Require(acidHits > 0u && bloodHits == 0u, "SCREEN_ACID burst hitting camera must report acid hits");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -2033,6 +2130,8 @@ int main(int argc, char **argv)
         pass.RequestReset();
         StaticRebuildCtx rebuildCtx = { dev, &frameCtx, &texTable, &pass, 0u };
         RunStaticRebuildPersistenceTests(rebuildCtx, medRes, r);
+
+        RunScreenHitTests(frameCtx, texTable, pass, r);
 
         pass.ReleaseTargets();
         frameCtx.WaitForIdle();
