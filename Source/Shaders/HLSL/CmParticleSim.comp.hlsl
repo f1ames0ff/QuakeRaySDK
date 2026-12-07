@@ -313,7 +313,8 @@ void updateRestingOnStaticMovable(
     const float curSize,
     const uint mode)
 {
-    if (simParams.counts.w == 0u || (flags & GPU_PARTICLE_FLAG_COLLIDE_WORLD) == 0u)
+    if ((simParams.counts.w & GPU_PARTICLE_SIM_FLAG_ENABLE_COLLISION) == 0u ||
+        (flags & GPU_PARTICLE_FLAG_COLLIDE_WORLD) == 0u)
     {
         wakeRestingParticle(vel, flags);
         return;
@@ -405,7 +406,8 @@ void updateRestingOnDynamic(
     const uint mode,
     const float dt)
 {
-    if (simParams.counts.w == 0u || (flags & GPU_PARTICLE_FLAG_COLLIDE_WORLD) == 0u)
+    if ((simParams.counts.w & GPU_PARTICLE_SIM_FLAG_ENABLE_COLLISION) == 0u ||
+        (flags & GPU_PARTICLE_FLAG_COLLIDE_WORLD) == 0u)
     {
         wakeRestingParticle(vel, flags);
         return;
@@ -506,6 +508,10 @@ void updateRestingOnDynamic(
     if (abs(heightError) <= 0.025)
     {
         flags &= ~GPU_PARTICLE_FLAG_RESTING_DYNAMIC;
+        if (mode == GPU_PARTICLE_MODE_LIQUID || mode == GPU_PARTICLE_MODE_NAIL_3D)
+        {
+            vel = N;
+        }
         if (tr.cluster != 0u)
         {
             cluster = tr.cluster;
@@ -653,7 +659,8 @@ void advanceWithWorldCollision(
     outHitPos = pos;
     outHitNormal = safeNormalize(simParams.worldUpAndDt.xyz);
 
-    if (simParams.counts.w == 0u || (flags & GPU_PARTICLE_FLAG_COLLIDE_WORLD) == 0u)
+    if ((simParams.counts.w & GPU_PARTICLE_SIM_FLAG_ENABLE_COLLISION) == 0u ||
+        (flags & GPU_PARTICLE_FLAG_COLLIDE_WORLD) == 0u)
     {
         pos += vel * dt;
         return;
@@ -870,6 +877,21 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     uint2 attachMeta = uint2(asuint(p.spinData.z), asuint(p.spinData.w));
     uint cluster = p.meta.z;
     float4 stainConfig = p.stainConfig;
+
+    if ((simParams.counts.w & GPU_PARTICLE_SIM_FLAG_INVALIDATE_STATIC_ATTACH) != 0u &&
+        (flags & GPU_PARTICLE_FLAG_RESTING) != 0u)
+    {
+        if ((flags & GPU_PARTICLE_FLAG_RESTING_MOVABLE) != 0u)
+        {
+            flags = (flags & ~GPU_PARTICLE_FLAG_RESTING_MOVABLE) | GPU_PARTICLE_FLAG_RESTING_DYNAMIC;
+            vel = (float3)0.0;
+            attachMeta = uint2(0u, 0u);
+        }
+        else if ((flags & GPU_PARTICLE_FLAG_RESTING_DYNAMIC) == 0u)
+        {
+            flags |= GPU_PARTICLE_FLAG_RESTING_DYNAMIC;
+        }
+    }
 
     if (dt > 0.0)
     {

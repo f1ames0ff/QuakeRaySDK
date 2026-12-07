@@ -3626,7 +3626,7 @@ void VulkanDevice::StartNewStaticScene()
     std::lock_guard<std::mutex> geometryLock(geometryUploadMutex);
     geometryWindingFlips.clear();
     scene->StartNewStatic();
-    ResetGpuParticles();
+    NotifyGpuParticlesStaticSceneChanged();
     ClearSurfaceStains();
 }
 
@@ -4054,6 +4054,15 @@ QrResult VulkanDevice::UploadParticleEmitters(uint32_t count, const QrParticleEm
     activeEmitterStates = std::move(states);
     activeEmitterTextureIndices = std::move(textureIndices);
     return QR_SUCCESS;
+}
+
+void VulkanDevice::NotifyGpuParticlesStaticSceneChanged()
+{
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    if (rhiGpuParticlePass != nullptr)
+    {
+        rhiGpuParticlePass->NotifyStaticGeometryChanged();
+    }
 }
 
 QrResult VulkanDevice::ResetGpuParticles()

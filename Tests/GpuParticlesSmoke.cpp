@@ -1610,6 +1610,247 @@ void VerifyShatterAndBoxReadback(nvrhi::IDevice *dev, qray::RhiGpuParticlePass &
     Require(activeSh >= 8u, "Expected 2 sibling shatter droplets per hit in secondary shatter pool");
 }
 
+struct StaticRebuildCtx
+{
+    nvrhi::IDevice *dev = nullptr;
+    qray::rhi::RhiFrameContext *frameCtx = nullptr;
+    qray::rhi::RhiTextureTable *texTable = nullptr;
+    qray::RhiGpuParticlePass *pass = nullptr;
+    uint32_t step = 0u;
+};
+
+qray::rhi::RhiAccelStructs::VertexDataBuffers MakeSmokeVertexData(const SmokeSceneResources &r)
+{
+    qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
+    vb.staticVertices = r.staticVerts;
+    vb.dynamicVertices = r.dynamicDummy;
+    vb.staticIndices = r.staticIndices;
+    vb.dynamicIndices = r.indexDummy;
+    vb.geometryInstances = r.geomInstances;
+    vb.geometryInstancesMatchPrev = r.matchPrev;
+    vb.previousDynamicVertices = r.dynamicDummy;
+    vb.previousDynamicIndices = r.indexDummy;
+    return vb;
+}
+
+qray::RhiGpuParticlePass::SpawnSubmission MakeStaticRebuildBurst(
+    QrGpuParticleRenderMode mode,
+    float x,
+    float y,
+    float speedDown,
+    float sizeStart,
+    uint32_t flags)
+{
+    qray::RhiGpuParticlePass::SpawnSubmission sub = {};
+    sub.burst.origin = { { x, y, 0.0f } };
+    sub.burst.direction = { { 0.0f, -1.0f, 0.0f } };
+    sub.burst.coneHalfAngleRadians = 0.0f;
+    sub.burst.count = 1u;
+    sub.burst.speedMin = speedDown;
+    sub.burst.speedMax = speedDown;
+    sub.burst.sizeStartMin = sizeStart;
+    sub.burst.sizeStartMax = sizeStart;
+    sub.burst.sizeEndScale = 1.0f;
+    sub.burst.velocityStretch = 0.03f;
+    sub.burst.lifetimeMin = 8.0f;
+    sub.burst.lifetimeMax = 8.0f;
+    sub.burst.gravityScale = 1.0f;
+    sub.burst.drag = 0.0f;
+    sub.burst.restitution = 0.0f;
+    sub.burst.friction = 1.0f;
+    sub.burst.colorStart = { { 0.7f, 0.1f, 0.1f, 1.0f } };
+    sub.burst.colorEnd = { { 0.5f, 0.05f, 0.05f, 1.0f } };
+    sub.burst.emission = 1.0f;
+    sub.burst.material = QR_NO_MATERIAL;
+    sub.burst.renderMode = mode;
+    sub.burst.flags = flags;
+    return sub;
+}
+
+void StepStaticRebuildSim(
+    StaticRebuildCtx &ctx,
+    const SmokeSceneResources &scene,
+    int numSteps,
+    float dt,
+    const qray::RhiGpuParticlePass::SpawnSubmission *pSpawns = nullptr,
+    uint32_t spawnCount = 0u)
+{
+    const auto vb = MakeSmokeVertexData(scene);
+    for (int i = 0; i < numSteps; i++)
+    {
+        const uint32_t fi = ctx.step % qray::MAX_FRAMES_IN_FLIGHT;
+        ctx.frameCtx->BeginSlot(fi);
+        nvrhi::ICommandList *cmd = ctx.frameCtx->GetCommandList(fi);
+        ctx.texTable->TrackPendingTextures(cmd);
+
+        qray::RhiGpuParticlePass::SimInputs si = {};
+        si.frameIndex = fi;
+        si.pUniformBuffer = scene.uniformBuf;
+        si.pTopLevel = scene.tlas;
+        si.vertexData = vb;
+        si.pSpawns = i == 0 ? pSpawns : nullptr;
+        si.spawnCount = i == 0 ? spawnCount : 0u;
+        si.dt = dt;
+        si.time = float(ctx.step) * (1.0f / 60.0f);
+        si.worldUp[0] = 0.0f;
+        si.worldUp[1] = 1.0f;
+        si.worldUp[2] = 0.0f;
+        si.enableCollision = true;
+        Require(ctx.pass->Simulate(cmd, si), "RhiGpuParticlePass::Simulate (static rebuild persistence test)");
+        ctx.frameCtx->EndSlot(fi);
+        ctx.step++;
+    }
+}
+
+void VerifyStaticRebuildSurvival(
+    StaticRebuildCtx &ctx,
+    const SmokeSceneResources &shelfScene,
+    float airborneYBefore)
+{
+    constexpr uint32_t kRestingBit = 1u << 5;
+    constexpr float kDt = 1.0f / 60.0f;
+
+    ctx.pass->NotifyStaticGeometryChanged();
+    StepStaticRebuildSim(ctx, shelfScene, 2, kDt);
+    ctx.dev->waitForIdle();
+
+    Require(ctx.pass->GetActiveSlotLimit() == 4u, "NotifyStaticGeometryChanged wiped activeSlotLimit");
+    const auto survivedPool = ReadbackParticlePool(ctx.dev, *ctx.pass);
+    Require(survivedPool[3].posAndAge[3] < survivedPool[3].velAndLife[3] &&
+                survivedPool[3].posAndAge[1] < airborneYBefore,
+            "Airborne particle stopped or died after static scene change");
+    Require(((survivedPool[0].meta[0] >> 8u) & kRestingBit) != 0u &&
+                std::abs(survivedPool[0].posAndAge[1]) < 0.08f && survivedPool[0].velAndLife[1] > 0.9f,
+            "Main floor resting liquid lost resting state or normal after static scene change");
+    Require(((survivedPool[1].meta[0] >> 8u) & kRestingBit) != 0u &&
+                std::abs(survivedPool[1].posAndAge[1] - 2.0f) < 0.08f && survivedPool[1].velAndLife[1] > 0.9f,
+            "Shelf resting liquid lost resting state or normal after static scene change");
+    Require(((survivedPool[2].meta[0] >> 8u) & kRestingBit) != 0u &&
+                std::abs(survivedPool[2].posAndAge[1] - 2.0f) < 0.08f && survivedPool[2].velAndLife[1] > 0.9f,
+            "Shelf resting 3D nail lost resting state or normal after static scene change");
+}
+
+void VerifyStaleMovableInvalidation(
+    StaticRebuildCtx &ctx,
+    const SmokeSceneResources &shelfScene,
+    const qray::RhiGpuParticlePass::ShGpuParticle &baseSlot0)
+{
+    constexpr uint32_t kRestingBit = 1u << 5;
+    constexpr uint32_t kRestingMovableBit = 1u << 6;
+    constexpr uint32_t kRestingDynamicBit = 1u << 7;
+    constexpr float kDt = 1.0f / 60.0f;
+
+    qray::RhiGpuParticlePass::ShGpuParticle patchedSlot0 = baseSlot0;
+    uint32_t patchedFlags = (patchedSlot0.meta[0] >> 8u) & ~kRestingDynamicBit;
+    patchedFlags |= kRestingBit | kRestingMovableBit;
+    patchedSlot0.meta[0] = (patchedSlot0.meta[0] & 0xFFu) | (patchedFlags << 8u);
+    patchedSlot0.velAndLife[0] = 0.25f;
+    patchedSlot0.velAndLife[1] = 0.25f;
+    patchedSlot0.velAndLife[2] = 1.0f;
+    patchedSlot0.spinData[2] = std::bit_cast<float>(99999u);
+    patchedSlot0.spinData[3] = std::bit_cast<float>(99999u);
+    {
+        auto patchCmd = ctx.dev->createCommandList();
+        patchCmd->open();
+        patchCmd->writeBuffer(ctx.pass->GetParticlePoolBuffer(), &patchedSlot0, sizeof(patchedSlot0), 0u);
+        patchCmd->close();
+        ctx.dev->executeCommandList(patchCmd);
+        ctx.dev->waitForIdle();
+    }
+
+    ctx.pass->NotifyStaticGeometryChanged();
+    StepStaticRebuildSim(ctx, shelfScene, 1, 0.0f);
+    ctx.dev->waitForIdle();
+
+    const auto dtZeroPool = ReadbackParticlePool(ctx.dev, *ctx.pass);
+    const uint32_t dtZeroFlags = dtZeroPool[0].meta[0] >> 8u;
+    Require((dtZeroFlags & kRestingMovableBit) == 0u && (dtZeroFlags & kRestingDynamicBit) != 0u &&
+                std::bit_cast<uint32_t>(dtZeroPool[0].spinData[2]) == 0u &&
+                std::bit_cast<uint32_t>(dtZeroPool[0].spinData[3]) == 0u,
+            "Stale RESTING_MOVABLE attachment was not invalidated on dt == 0 frame");
+
+    StepStaticRebuildSim(ctx, shelfScene, 1, kDt);
+    ctx.dev->waitForIdle();
+
+    const auto reprobedPool = ReadbackParticlePool(ctx.dev, *ctx.pass);
+    const uint32_t reprobedFlags = reprobedPool[0].meta[0] >> 8u;
+    Require((reprobedFlags & kRestingBit) != 0u &&
+                (reprobedFlags & (kRestingMovableBit | kRestingDynamicBit)) == 0u &&
+                std::abs(reprobedPool[0].posAndAge[1]) < 0.08f && reprobedPool[0].velAndLife[1] > 0.9f,
+            "Invalidated RESTING_MOVABLE liquid did not cleanly re-rest and restore normal on static floor");
+}
+
+void VerifyPropRemovalWakeup(StaticRebuildCtx &ctx, const SmokeSceneResources &floorOnlyScene)
+{
+    constexpr uint32_t kRestingBit = 1u << 5;
+    constexpr float kDt = 1.0f / 60.0f;
+
+    ctx.pass->NotifyStaticGeometryChanged();
+    StepStaticRebuildSim(ctx, floorOnlyScene, 12, kDt);
+    ctx.dev->waitForIdle();
+
+    const auto postRemovePool = ReadbackParticlePool(ctx.dev, *ctx.pass);
+    Require(((postRemovePool[0].meta[0] >> 8u) & kRestingBit) != 0u &&
+                std::abs(postRemovePool[0].posAndAge[1]) < 0.08f,
+            "Main floor particle moved unexpectedly when unrelated shelf was removed");
+    Require(((postRemovePool[1].meta[0] >> 8u) & kRestingBit) == 0u && postRemovePool[1].posAndAge[1] < 1.85f,
+            "Shelf liquid particle remained floating after static prop removal");
+    Require(((postRemovePool[2].meta[0] >> 8u) & kRestingBit) == 0u && postRemovePool[2].posAndAge[1] < 1.85f,
+            "Shelf 3D nail remained floating after static prop removal");
+}
+
+void VerifyExplicitParticleReset(StaticRebuildCtx &ctx, const SmokeSceneResources &floorOnlyScene)
+{
+    constexpr float kDt = 1.0f / 60.0f;
+
+    ctx.pass->RequestReset();
+    StepStaticRebuildSim(ctx, floorOnlyScene, 1, kDt);
+    ctx.dev->waitForIdle();
+
+    Require(ctx.pass->GetActiveSlotLimit() == 0u, "RequestReset did not clear activeSlotLimit");
+    const auto clearedPool = ReadbackFullPool(ctx.dev, *ctx.pass);
+    for (uint32_t i = 0u; i < 4u; i++)
+    {
+        Require(clearedPool[i].velAndLife[3] == 0.0f, "RequestReset did not clear GPU particle pool slot");
+    }
+}
+
+void RunStaticRebuildPersistenceTests(
+    StaticRebuildCtx &ctx,
+    const SmokeSceneResources &shelfScene,
+    const SmokeSceneResources &floorOnlyScene)
+{
+    constexpr uint32_t kRestingBit = 1u << 5;
+    constexpr float kDt = 1.0f / 60.0f;
+    const uint32_t colFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                              QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT |
+                              QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT;
+    const std::array<qray::RhiGpuParticlePass::SpawnSubmission, 4> spawns = {
+        MakeStaticRebuildBurst(QR_GPU_PARTICLE_RENDER_LIQUID, 0.0f, 0.35f, 2.0f, 0.08f, colFlags),
+        MakeStaticRebuildBurst(QR_GPU_PARTICLE_RENDER_LIQUID, 6.0f, 2.35f, 2.0f, 0.08f, colFlags),
+        MakeStaticRebuildBurst(QR_GPU_PARTICLE_RENDER_NAIL_3D, 6.2f, 2.35f, 2.0f, 0.12f, colFlags),
+        MakeStaticRebuildBurst(QR_GPU_PARTICLE_RENDER_SPARK, -4.0f, 8.0f, 0.5f, 0.08f, colFlags),
+    };
+
+    StepStaticRebuildSim(ctx, shelfScene, 25, kDt, spawns.data(), uint32_t(spawns.size()));
+    ctx.dev->waitForIdle();
+
+    const auto settledPool = ReadbackParticlePool(ctx.dev, *ctx.pass);
+    Require(settledPool.size() == 4u, "Static rebuild test expected 4 active particle slots");
+    Require(((settledPool[0].meta[0] >> 8u) & kRestingBit) != 0u,
+            "Floor liquid particle failed to settle before static rebuild");
+    Require(((settledPool[1].meta[0] >> 8u) & kRestingBit) != 0u &&
+                ((settledPool[2].meta[0] >> 8u) & kRestingBit) != 0u,
+            "Shelf particles failed to settle before static rebuild");
+    Require(((settledPool[3].meta[0] >> 8u) & kRestingBit) == 0u && settledPool[3].posAndAge[1] > 5.0f,
+            "Airborne particle should remain airborne before static rebuild");
+
+    VerifyStaticRebuildSurvival(ctx, shelfScene, settledPool[3].posAndAge[1]);
+    VerifyStaleMovableInvalidation(ctx, shelfScene, settledPool[0]);
+    VerifyPropRemovalWakeup(ctx, floorOnlyScene);
+    VerifyExplicitParticleReset(ctx, floorOnlyScene);
+}
+
 void RunShatterBoxAndMultiLiquidTests(
     nvrhi::IDevice *dev,
     qray::rhi::RhiFrameContext &frameCtx,
@@ -1788,6 +2029,10 @@ int main(int argc, char **argv)
 
         pass.RequestReset();
         RunShatterBoxAndMultiLiquidTests(dev, frameCtx, texTable, pass, r);
+
+        pass.RequestReset();
+        StaticRebuildCtx rebuildCtx = { dev, &frameCtx, &texTable, &pass, 0u };
+        RunStaticRebuildPersistenceTests(rebuildCtx, medRes, r);
 
         pass.ReleaseTargets();
         frameCtx.WaitForIdle();
