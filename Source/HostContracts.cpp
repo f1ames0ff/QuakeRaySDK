@@ -110,6 +110,14 @@ struct SurfaceBinding
     uint32_t vertexCount = 0;
 };
 
+void ResetGpuParticlesIfSceneChanged(QrInstance instance, bool bound,
+                                     const QrayStableKey &prevKey,
+                                     const QrayStableKey &nextKey) noexcept
+{
+    if (bound && !(prevKey == nextKey))
+        qrResetGpuParticles(instance);
+}
+
 QrResult Fail(QrayContractDiagnostic *pDiagnostic, QrResult result, uint32_t code,
               uint32_t index = UINT32_MAX) noexcept
 {
@@ -1116,6 +1124,8 @@ QrResult QraySceneBinding::Bind(QrInstance instance, const QraySceneAsset &asset
         (void)key;
         qrDestroyMaterial(m_impl->instance, material);
     }
+
+    ResetGpuParticlesIfSceneChanged(instance, m_impl->bound, m_impl->sceneKey, asset.sceneKey);
 
     m_impl->instance = instance;
     m_impl->sceneKey = asset.sceneKey;

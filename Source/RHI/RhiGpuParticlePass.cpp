@@ -47,6 +47,8 @@ constexpr const char *FLUID_FIELD_FRAG_SHADER_NAME = "RsGpuFluidField.frag.spv";
 constexpr const char *FULLSCREEN_QUAD_VERT_SHADER_NAME = "RsFullscreenQuad.vert.spv";
 constexpr const char *FLUID_RESOLVE_FRAG_SHADER_NAME = "RsGpuFluidResolve.frag.spv";
 constexpr uint32_t FLUID_BUCKET_INDEX = 6u;
+constexpr uint32_t SIM_FLAG_ENABLE_COLLISION = 1u << 0;
+constexpr uint32_t SIM_FLAG_INVALIDATE_STATIC_ATTACH = 1u << 1;
 
 constexpr uint32_t kInitialIndirectArgs[RhiGpuParticlePass::DRAW_BUCKET_COUNT * 4u] = {
     6u,  0u, 0u, 0u,
@@ -1031,6 +1033,7 @@ void RhiGpuParticlePass::FreeVectorFieldSlot(uint32_t slot)
 void RhiGpuParticlePass::RequestReset()
 {
     pendingPoolReset = true;
+    pendingStaticAttachInvalidate = false;
     activeSlotLimit = 0u;
     ringWriteCursor = 0u;
     remainingMaxLifetime = 0.0f;
@@ -1038,6 +1041,14 @@ void RhiGpuParticlePass::RequestReset()
     remainingShatterLifetime = 0.0f;
     remainingStainLifetime = 0.0f;
     ranStainSimThisFrame = false;
+}
+
+void RhiGpuParticlePass::NotifyStaticGeometryChanged()
+{
+    if (!pendingPoolReset)
+    {
+        pendingStaticAttachInvalidate = true;
+    }
 }
 
 bool RhiGpuParticlePass::AllocateSlotBuffers(FrameResources &slot, uint32_t frameIndex)
@@ -1429,7 +1440,12 @@ void RhiGpuParticlePass::BuildSimParams(const SimInputs &inputs, uint32_t active
     outParams.counts[0] = maxParticles;
     outParams.counts[1] = activeLimit;
     outParams.counts[2] = (volumeCount & 0xFFFFu) | ((mediumCount & 0xFFFFu) << 16u);
-    outParams.counts[3] = inputs.enableCollision ? 1u : 0u;
+    uint32_t simFlags = inputs.enableCollision ? SIM_FLAG_ENABLE_COLLISION : 0u;
+    if (pendingStaticAttachInvalidate)
+    {
+        simFlags |= SIM_FLAG_INVALIDATE_STATIC_ATTACH;
+    }
+    outParams.counts[3] = simFlags;
 
     outParams.timeAndGravity[0] = inputs.time;
     outParams.timeAndGravity[1] = 9.81f;
@@ -1567,6 +1583,7 @@ void RhiGpuParticlePass::ResetPoolIfPending(nvrhi::ICommandList *pCommandList)
     remainingShatterLifetime = 0.0f;
     remainingStainLifetime = 0.0f;
     pendingPoolReset = false;
+    pendingStaticAttachInvalidate = false;
 }
 
 void RhiGpuParticlePass::DispatchSpawnBatch(nvrhi::ICommandList *pCommandList,
@@ -1641,6 +1658,7 @@ void RhiGpuParticlePass::DispatchSimulation(nvrhi::ICommandList *pCommandList, F
     cs.addBindingSet(slot.simVertexDataSet);
     pCommandList->setComputeState(cs);
     pCommandList->dispatch((simParams.shatterInfo[3] + 63u) / 64u, 1u, 1u);
+    pendingStaticAttachInvalidate = false;
 
     if (shatterActive && shatterPipeline != nullptr)
     {
@@ -1687,6 +1705,7 @@ bool RhiGpuParticlePass::Simulate(nvrhi::ICommandList *pCommandList, const SimIn
 
     if (totalSpawn == 0u && activeSlotLimit == 0u)
     {
+        pendingStaticAttachInvalidate = false;
         return true;
     }
 

@@ -250,6 +250,7 @@ public:
     uint32_t AllocateVectorFieldSlot(const std::vector<uint16_t> &brickHalfRgba);
     void FreeVectorFieldSlot(uint32_t slot);
     void RequestReset();
+    void NotifyStaticGeometryChanged();
 
     bool Simulate(nvrhi::ICommandList *pCommandList, const SimInputs &inputs);
     bool Render(nvrhi::ICommandList *pCommandList, const RenderInputs &inputs);
@@ -433,6 +434,7 @@ private:
     bool ranStainSimThisFrame = false;
     uint32_t frameSeedCounter = 1u;
     bool pendingPoolReset = true;
+    bool pendingStaticAttachInvalidate = false;
 };
 
 static_assert(sizeof(RhiGpuParticlePass::ShGpuParticle) == 160, "ShGpuParticle must be 160 bytes");

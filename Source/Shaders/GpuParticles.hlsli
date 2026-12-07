@@ -88,6 +88,9 @@ bool gpuParticleBucketIsAdditive(uint bucket)
 #define GPU_PARTICLE_PUBLIC_FLAGS_MASK             0xFFFFFu
 #define GPU_PARTICLE_STAIN_EMITTED_BIT             (1u << 31)
 
+#define GPU_PARTICLE_SIM_FLAG_ENABLE_COLLISION         (1u << 0)
+#define GPU_PARTICLE_SIM_FLAG_INVALIDATE_STATIC_ATTACH (1u << 1)
+
 #define GPU_PARTICLE_MEDIUM_SHIFT                  20u
 #define GPU_PARTICLE_MEDIUM_MASK                   0xFu
 #define GPU_PARTICLE_MEDIUM_AIR                    0u
