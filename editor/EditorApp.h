@@ -445,9 +445,20 @@ private:
     void UpdatePreviewOrbitDrag(int32_t x, int32_t y);
     void HandlePreviewOrbitMouseButton(const EditorEvent &event);
     void HandleKeyEvent(const EditorEvent &event);
+    bool CanDispatchCtrlShortcut(bool ctrl, bool alt) const;
+    void HandleModeCopyShortcut();
+    void HandleModePasteShortcut();
     void HandleModeCtrlShortcut(EditorKey key);
+    bool HasActiveViewportDrag() const;
+    void HandleUndoRedoShortcut(bool shift);
     void HandleCtrlShortcut(EditorKey key, bool shift);
     void HandleFocusLost();
+    bool HasPickableSceneContent() const;
+    bool TryPickDecorationMaterial(const EditorFacePick &facePick, const float direction[3]);
+    const char *ResolveActiveViewportDragHint() const;
+    void LatchSessionFingerprints();
+    std::string FormatSessionBarState() const;
+    void DrawSessionPromptDirtyFiles();
 
     EditorWindow m_window;
     void *m_nativeInstance = nullptr;
@@ -621,8 +632,38 @@ private:
                                           bool showWorldExtras);
     void HandleParticleModePick(const EditorFacePick &facePick);
     void DrawDecorationsEditorPanel();
+    void DrawDecorationCatalogSection();
+    void DrawDecorationCatalogList();
+    void DrawPlacedDecorationsListSection();
+    bool DrawSelectedDecorationIdentityFields(EditorModelDecoration &dec,
+                                              const EditorModelDecoration *base,
+                                              const uint8_t *pal,
+                                              const EditorPreviewModel *&model);
+    bool DrawSelectedDecorationTransformFields(EditorModelDecoration &dec,
+                                               const EditorModelDecoration *base,
+                                               int32_t attachedLightIdx);
+    bool DrawSelectedDecorationTransformButtons(EditorModelDecoration &dec,
+                                                int32_t attachedLightIdx);
+    bool DrawSelectedDecorationVariantFields(EditorModelDecoration &dec,
+                                             const EditorModelDecoration *base,
+                                             const EditorPreviewModel *model);
+    bool DrawSelectedDecorationAnimationFields(EditorModelDecoration &dec,
+                                               const EditorModelDecoration *base,
+                                               const EditorPreviewModel *model);
+    void DrawSelectedDecorationSceneLinks(const EditorModelDecoration &dec,
+                                          int32_t attachedLightIdx);
+    void OpenDecorationBrowseDialog(bool targetSelectedModel);
+    void DrawDecorationBrowseDirectoryControls();
+    void DrawDecorationBrowseFileList(std::string &outChosenFile);
+    void ApplyImportedDecorationFile(const std::string &chosenFile);
     void DrawDecorationBrowseDialog();
+    void DrawDecorationViewportMarker(ImDrawList *drawList, const EditorCameraBasis &cam,
+                                      const uint8_t *palette768, size_t index);
     void DrawDecorationsEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam);
+    void PlaceSelectedCatalogDecoration(const EditorFacePick &facePick, const float direction[3]);
+    int32_t PickDecorationFromScene(const EditorFacePick &facePick, const float direction[3]) const;
+    void RotateAttachedLightForDecoration(int32_t attachedLightIdx, const float pivotOrigin[3],
+                                          const float prevAngles[3], const float nextAngles[3]);
     void UpdateDecorationGizmoHover();
     bool BeginDecorationGizmoDrag(float cursorX, float cursorY);
     void UpdateDecorationGizmoDrag(float cursorX, float cursorY);
@@ -699,8 +740,12 @@ private:
     void ResetUndoHistory();
     void ClearUndoHistory();
     void CommitPendingUndoSnapshotIfNeeded();
+    void RestoreUndoSelectionAndClearHover(const EditorUndoSelection &selection);
     void ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot);
     void RebuildDirtyFlagsAfterUndo();
+    void FlushPendingSceneUpdatesIfDirty();
+    const EditorUndoSnapshot *StepUndoHistory(int32_t requestedDelta, std::string &outLabel,
+                                              int32_t &outStepsDone);
     void RequestUndo();
     void RequestRedo();
     void ProcessPendingUndoRedo();

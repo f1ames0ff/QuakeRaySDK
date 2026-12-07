@@ -7012,41 +7012,25 @@ bool WriteBinaryBytes(const std::filesystem::path &path, const std::vector<uint8
     return out.good();
 }
 
-bool VerifyModelsYamlRoundTripAndMerge()
+bool VerifyInitialModelsYamlRead(const std::string &initial, EditorDecorationsDocument &outDoc)
 {
-    const std::string initial =
-        "e1m1:\n"
-        "  models:\n"
-        "    - name: torch_old\n"
-        "      model: progs/flame.mdl\n"
-        "      origin: 10 20 30\n"
-        "      angles: 0 90 0\n"
-        "      scale: 1\n"
-        "      skin: 0\n"
-        "      frame: 0\n"
-        "      animate: true\n"
-        "      enabled: true\n"
-        "      note: keep_item_extra\n"
-        "e1m2:\n"
-        "  # keep comment\n"
-        "  custom_note: preserve_level\n"
-        "  models:\n"
-        "    - model: progs/barrel.mdl\n"
-        "      origin: 1 2 3\n";
-
-    EditorDecorationsDocument doc;
-    doc.LoadFromText(initial);
-    const EditorDecorationsDocument::ReadResult read1 = doc.ReadLevel("e1m1");
+    outDoc.LoadFromText(initial);
+    const EditorDecorationsDocument::ReadResult read1 = outDoc.ReadLevel("e1m1");
     if (!Check(read1.present && read1.hasModels && read1.models.size() == 1u,
                "models yaml should parse e1m1 entry") ||
         !Check(read1.models[0].name == "torch_old", "parsed name") ||
-        !Check(read1.models[0].model == "progs/flame.mdl", "parsed model") ||
-        !Check(read1.models[0].animate && read1.models[0].fps == 0.0f, "parsed native animate"))
+        !Check(read1.models[0].model == "progs/flame.mdl", "parsed model"))
     {
         return false;
     }
+    return Check(read1.models[0].animate && read1.models[0].fps == 0.0f,
+                 "parsed native animate");
+}
 
-    EditorModelDecoration updated = read1.models[0];
+bool VerifyModelsYamlMergeAndClear(EditorDecorationsDocument &doc,
+                                   const EditorModelDecoration &initialModel)
+{
+    EditorModelDecoration updated = initialModel;
     updated.origin[0] = 64.0f;
     updated.fps = 12.0f;
     EditorModelDecoration added;
@@ -7081,10 +7065,44 @@ bool VerifyModelsYamlRoundTripAndMerge()
     const std::string cleared = doc.WriteMerged("e1m1", {}, true);
     doc.LoadFromText(cleared);
     const EditorDecorationsDocument::ReadResult readCleared = doc.ReadLevel("e1m1");
-    return Check(cleared.find("models: []") != std::string::npos,
-                 "clearing saved models must write models: []") &&
-           Check(readCleared.present && readCleared.hasModels && readCleared.models.empty(),
+    if (!Check(cleared.find("models: []") != std::string::npos,
+               "clearing saved models must write models: []"))
+    {
+        return false;
+    }
+    return Check(readCleared.present && readCleared.hasModels && readCleared.models.empty(),
                  "re-reading cleared models must keep empty models block");
+}
+
+bool VerifyModelsYamlRoundTripAndMerge()
+{
+    const std::string initial =
+        "e1m1:\n"
+        "  models:\n"
+        "    - name: torch_old\n"
+        "      model: progs/flame.mdl\n"
+        "      origin: 10 20 30\n"
+        "      angles: 0 90 0\n"
+        "      scale: 1\n"
+        "      skin: 0\n"
+        "      frame: 0\n"
+        "      animate: true\n"
+        "      enabled: true\n"
+        "      note: keep_item_extra\n"
+        "e1m2:\n"
+        "  # keep comment\n"
+        "  custom_note: preserve_level\n"
+        "  models:\n"
+        "    - model: progs/barrel.mdl\n"
+        "      origin: 1 2 3\n";
+
+    EditorDecorationsDocument doc;
+    if (!VerifyInitialModelsYamlRead(initial, doc))
+    {
+        return false;
+    }
+    const EditorDecorationsDocument::ReadResult read1 = doc.ReadLevel("e1m1");
+    return VerifyModelsYamlMergeAndClear(doc, read1.models[0]);
 }
 
 bool VerifyDecorationTransformAndBounds()
@@ -7172,57 +7190,41 @@ bool VerifyDecorationTransformAndBounds()
                  "PickEditorDecorationBounds should skip disabled decoration");
 }
 
-bool VerifyAliasFrameGroupNativeTiming()
+bool VerifySyntheticGroupModelLoading(const EditorAssetSource &assets,
+                                     EditorPreviewModel &outSyncModel,
+                                     EditorPreviewModel &outRandModel)
 {
-    const std::filesystem::path tmpDir =
-        std::filesystem::temp_directory_path() / "qray_decor_timing_test";
-    std::error_code ec;
-    std::filesystem::remove_all(tmpDir, ec);
-
-    // Model A: ST_SYNC with cumulative intervals 0.08, 0.18, 0.30 -> durations 0.08, 0.10, 0.12
-    const auto bytesSync = BuildSyntheticAliasMdl(0, { 0.08f, 0.18f, 0.30f });
-    // Model B: ST_RAND with non-monotonic per-frame intervals 0.12, 0.08, 0.12
-    const auto bytesRand = BuildSyntheticAliasMdl(1, { 0.12f, 0.08f, 0.12f });
-    if (!Check(WriteBinaryBytes(tmpDir / "progs" / "sync_grp.mdl", bytesSync), "write sync mdl") ||
-        !Check(WriteBinaryBytes(tmpDir / "progs" / "rand_grp.mdl", bytesRand), "write rand mdl"))
-    {
-        return false;
-    }
-
-    EditorAssetSource assets;
-    MountEditorGameDirectory(assets, tmpDir.string());
-    EditorPreviewModel syncModel;
-    EditorPreviewModel randModel;
     std::string err;
-    if (!Check(LoadEditorPreviewModel("progs/sync_grp.mdl", assets, nullptr, syncModel, err),
+    if (!Check(LoadEditorPreviewModel("progs/sync_grp.mdl", assets, nullptr, outSyncModel, err),
                "load sync mdl") ||
-        !Check(LoadEditorPreviewModel("progs/rand_grp.mdl", assets, nullptr, randModel, err),
+        !Check(LoadEditorPreviewModel("progs/rand_grp.mdl", assets, nullptr, outRandModel, err),
                "load rand mdl"))
     {
-        std::filesystem::remove_all(tmpDir, ec);
         return false;
     }
 
-    if (!Check(!syncModel.randomSync && randModel.randomSync, "synctype parsed") ||
-        !Check(syncModel.frames.size() == 1u && syncModel.frames[0].groupPoses.size() == 3u,
+    if (!Check(!outSyncModel.randomSync && outRandModel.randomSync, "synctype parsed") ||
+        !Check(outSyncModel.frames.size() == 1u && outSyncModel.frames[0].groupPoses.size() == 3u,
                "group poses count"))
     {
-        std::filesystem::remove_all(tmpDir, ec);
         return false;
     }
 
-    const auto &gp = syncModel.frames[0].groupPoses;
-    if (!Check(std::abs(gp[0].intervalSeconds - 0.08f) < 1e-4f &&
-                   std::abs(gp[1].intervalSeconds - 0.10f) < 1e-4f &&
-                   std::abs(gp[2].intervalSeconds - 0.12f) < 1e-4f,
-               "cumulative interval decoding") ||
-        !Check(std::abs(randModel.frames[0].groupPoses[1].intervalSeconds - 0.08f) < 1e-4f,
-               "per-frame interval decoding"))
+    const auto &gp = outSyncModel.frames[0].groupPoses;
+    if (!Check(std::abs(gp[0].intervalSeconds - 0.08f) < 1e-4f, "cumulative interval 0") ||
+        !Check(std::abs(gp[1].intervalSeconds - 0.10f) < 1e-4f, "cumulative interval 1") ||
+        !Check(std::abs(gp[2].intervalSeconds - 0.12f) < 1e-4f, "cumulative interval 2"))
     {
-        std::filesystem::remove_all(tmpDir, ec);
         return false;
     }
+    return Check(std::abs(outRandModel.frames[0].groupPoses[1].intervalSeconds - 0.08f) < 1e-4f,
+                 "per-frame interval decoding");
+}
 
+bool VerifyGroupIntervalAndPhaseStepping(const EditorPreviewModel &syncModel,
+                                         const EditorPreviewModel &randModel)
+{
+    const auto &gp = syncModel.frames[0].groupPoses;
     EditorModelDecoration dec;
     dec.animate = true;
     dec.fps = 0.0f; // Native
@@ -7230,13 +7232,11 @@ bool VerifyAliasFrameGroupNativeTiming()
     const EditorDecorationPoseRef p1 = ResolveEditorDecorationPose(dec, syncModel, 0.10, 1u);
     const EditorDecorationPoseRef p2 = ResolveEditorDecorationPose(dec, syncModel, 0.20, 1u);
     const EditorDecorationPoseRef pWrap = ResolveEditorDecorationPose(dec, syncModel, 0.34, 1u);
-    if (!Check(std::abs(p0.center[2] - gp[0].center[2]) < 1e-3f &&
-                   std::abs(p1.center[2] - gp[1].center[2]) < 1e-3f &&
-                   std::abs(p2.center[2] - gp[2].center[2]) < 1e-3f &&
-                   std::abs(pWrap.center[2] - gp[0].center[2]) < 1e-3f,
-               "native group interval stepping and wrap"))
+    if (!Check(std::abs(p0.center[2] - gp[0].center[2]) < 1e-3f, "native group step 0") ||
+        !Check(std::abs(p1.center[2] - gp[1].center[2]) < 1e-3f, "native group step 1") ||
+        !Check(std::abs(p2.center[2] - gp[2].center[2]) < 1e-3f, "native group step 2") ||
+        !Check(std::abs(pWrap.center[2] - gp[0].center[2]) < 1e-3f, "native group step wrap"))
     {
-        std::filesystem::remove_all(tmpDir, ec);
         return false;
     }
 
@@ -7253,9 +7253,49 @@ bool VerifyAliasFrameGroupNativeTiming()
     }
     dec.fps = 20.0f; // 0.05s uniform override
     const EditorDecorationPoseRef ov = ResolveEditorDecorationPose(dec, syncModel, 0.06, 1u);
+    if (!Check(sawDiffPhase, "ST_RAND deterministic phase spread across seeds"))
+    {
+        return false;
+    }
+    return Check(std::abs(ov.center[2] - gp[1].center[2]) < 1e-3f, "explicit fps override");
+}
+
+bool VerifyAliasFrameGroupNativeTiming()
+{
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "qray_decor_timing_test";
+    struct TempDirCleanup
+    {
+        std::filesystem::path dir;
+        ~TempDirCleanup()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    };
+    std::error_code ec;
     std::filesystem::remove_all(tmpDir, ec);
-    return Check(sawDiffPhase, "ST_RAND deterministic phase spread across seeds") &&
-           Check(std::abs(ov.center[2] - gp[1].center[2]) < 1e-3f, "explicit fps override");
+    const TempDirCleanup cleanup{ tmpDir };
+
+    // Model A: ST_SYNC with cumulative intervals 0.08, 0.18, 0.30 -> durations 0.08, 0.10, 0.12
+    const auto bytesSync = BuildSyntheticAliasMdl(0, { 0.08f, 0.18f, 0.30f });
+    // Model B: ST_RAND with non-monotonic per-frame intervals 0.12, 0.08, 0.12
+    const auto bytesRand = BuildSyntheticAliasMdl(1, { 0.12f, 0.08f, 0.12f });
+    if (!Check(WriteBinaryBytes(tmpDir / "progs" / "sync_grp.mdl", bytesSync), "write sync mdl") ||
+        !Check(WriteBinaryBytes(tmpDir / "progs" / "rand_grp.mdl", bytesRand), "write rand mdl"))
+    {
+        return false;
+    }
+
+    EditorAssetSource assets;
+    MountEditorGameDirectory(assets, tmpDir.string());
+    EditorPreviewModel syncModel;
+    EditorPreviewModel randModel;
+    if (!VerifySyntheticGroupModelLoading(assets, syncModel, randModel))
+    {
+        return false;
+    }
+    return VerifyGroupIntervalAndPhaseStepping(syncModel, randModel);
 }
 
 bool VerifyRuntimeDecorationsStaticDynamicAndMaterials()
@@ -7326,8 +7366,10 @@ bool VerifyRuntimeDecorationsStaticDynamicAndMaterials()
 
     rt.CreateTextureMaterials(dummyInstance, assets);
     rt.ApplyMaterialsDocuments(matDoc, &baseMatDoc);
-    rt.ApplyDecorationsDocument(decDoc, "e1m1", assets, nullptr, &matDoc, &baseMatDoc,
-                                dummyInstance);
+    const EditorDecorationBuildContext decCtx{
+        dummyInstance, nullptr, &matDoc, &baseMatDoc, {},
+    };
+    rt.ApplyDecorationsDocument(decDoc, "e1m1", assets, decCtx);
 
     const int32_t crateMatIdx = rt.materials.IndexOf("progs/crate.mdl:frame0");
     const int32_t flameMatIdx = rt.materials.IndexOf("progs/flame.mdl:frame0");
@@ -7448,29 +7490,16 @@ bool TestDecorationsLayerEndToEnd()
            VerifyDecorationModelLightGenerationAndMove();
 }
 
-bool TestUndoBasicBranchingAndNoOp()
+bool VerifyUndoCommitCombinedLabel(EditorUndoHistory &history)
 {
-    EditorMaterialTable materials;
-    materials.Ensure("textures/wall");
-
-    EditorUndoHistory history;
-    EditorUndoSnapshot s0;
-    history.Reset(materials, s0);
-    if (!Check(history.IsInitialized() && history.MaxSteps() == kEditorUndoMaxSteps &&
-               !history.CanUndo() && !history.CanRedo(),
-               "undo history initial state"))
-    {
-        return false;
-    }
-
     EditorUndoSnapshot s1 = history.Current();
     EditorLight c1;
     c1.position[0] = 100.0f;
     s1.state.customLights.push_back(c1);
     s1.selection.selectedCustomLight = 0;
-    if (!Check(history.CommitIfChanged(s1) && history.UndoCount() == 1u && !history.CanRedo() &&
-               history.NextUndoLabel() == "Lights",
-               "commit step 1 label Lights"))
+    if (!Check(history.CommitIfChanged(s1) && history.UndoCount() == 1u && !history.CanRedo(),
+               "commit step 1 stack state") ||
+        !Check(history.NextUndoLabel() == "Lights", "commit step 1 label Lights"))
     {
         return false;
     }
@@ -7482,51 +7511,126 @@ bool TestUndoBasicBranchingAndNoOp()
     s2.state.decorations.push_back(d1);
     s2.state.customLights[0].position[0] = 120.0f;
     s2.selection.selectedDecoration = 0;
-    if (!Check(history.CommitIfChanged(s2) && history.UndoCount() == 2u &&
-               history.NextUndoLabel() == "Models + Lights",
-               "commit step 2 combined label"))
+    if (!Check(history.CommitIfChanged(s2) && history.UndoCount() == 2u,
+               "commit step 2 count") ||
+        !Check(history.NextUndoLabel() == "Models + Lights", "commit step 2 combined label"))
     {
         return false;
     }
+    return true;
+}
 
+bool VerifyUndoStepAndNoOpSelection(EditorUndoHistory &history)
+{
     std::string label;
     const EditorUndoSnapshot *u1 = history.Undo(&label);
-    if (!Check(u1 != nullptr && label == "Models + Lights" &&
-               u1->state.decorations.empty() &&
-               u1->state.customLights.size() == 1u &&
-               std::fabs(u1->state.customLights[0].position[0] - 100.0f) < 1.0e-5f &&
-               history.UndoCount() == 1u && history.RedoCount() == 1u &&
-               history.NextRedoLabel() == "Models + Lights" &&
-               history.NextUndoLabel() == "Lights",
-               "undo step 2 restores step 1 and pushes redo"))
+    if (!Check(u1 != nullptr && label == "Models + Lights", "undo step 2 label") ||
+        !Check(u1->state.decorations.empty() && u1->state.customLights.size() == 1u,
+               "undo step 2 state collections") ||
+        !Check(std::fabs(u1->state.customLights[0].position[0] - 100.0f) < 1.0e-5f,
+               "undo step 2 custom light pos") ||
+        !Check(history.UndoCount() == 1u && history.RedoCount() == 1u, "undo/redo counts"))
+    {
+        return false;
+    }
+    if (!Check(history.NextRedoLabel() == "Models + Lights" &&
+                   history.NextUndoLabel() == "Lights",
+               "next undo/redo labels after step 2"))
     {
         return false;
     }
 
-    // No-op commit updates selection without recording a history step or clearing redo.
     EditorUndoSnapshot selOnly = history.Current();
     selOnly.selection.selectedMaterial = 0;
-    if (!Check(!history.CommitIfChanged(selOnly) && history.UndoCount() == 1u &&
-               history.RedoCount() == 1u &&
-               history.Current().selection.selectedMaterial == 0,
-               "no-op selection commit preserves undo/redo stacks"))
+    return Check(!history.CommitIfChanged(selOnly) && history.UndoCount() == 1u,
+                 "no-op selection commit skips history step") &&
+           Check(history.RedoCount() == 1u && history.Current().selection.selectedMaterial == 0,
+                 "no-op selection commit preserves redo and updates selection");
+}
+
+bool TestUndoBasicBranchingAndNoOp()
+{
+    EditorMaterialTable materials;
+    materials.Ensure("textures/wall");
+
+    EditorUndoHistory history;
+    EditorUndoSnapshot s0;
+    history.Reset(materials, s0);
+    if (!Check(history.IsInitialized() && history.MaxSteps() == kEditorUndoMaxSteps,
+               "undo history initialized") ||
+        !Check(!history.CanUndo() && !history.CanRedo(), "undo history initial empty stacks"))
+    {
+        return false;
+    }
+    if (!VerifyUndoCommitCombinedLabel(history) || !VerifyUndoStepAndNoOpSelection(history))
     {
         return false;
     }
 
-    // New edit after Undo clears the redo stack (standard branching).
     EditorUndoSnapshot sBranch = history.Current();
     sBranch.label.clear();
     sBranch.state.settings.bloomIntensity = 0.75f;
-    if (!Check(history.CommitIfChanged(sBranch) && history.UndoCount() == 2u &&
-               !history.CanRedo() && history.RedoCount() == 0u &&
-               history.NextUndoLabel() == "Sky & Settings",
-               "new edit after undo clears redo stack"))
+    if (!Check(history.CommitIfChanged(sBranch) && history.UndoCount() == 2u,
+               "new edit after undo commits"))
     {
         return false;
     }
+    return Check(!history.CanRedo() && history.RedoCount() == 0u,
+                 "new edit after undo clears redo stack") &&
+           Check(history.NextUndoLabel() == "Sky & Settings", "branch commit label");
+}
 
-    return true;
+bool CommitSequentialExposureSteps(EditorUndoHistory &history, int count)
+{
+    for (int i = 1; i <= count; i++)
+    {
+        EditorUndoSnapshot snap = history.Current();
+        snap.label.clear();
+        snap.state.settings.localExposure = float(i);
+        if (!Check(history.CommitIfChanged(snap), "commit step inside 130 loop"))
+        {
+            return false;
+        }
+    }
+    return Check(history.UndoCount() == 100u && history.RedoCount() == 0u,
+                 "undo stack capped at 100 entries after 130 edits") &&
+           Check(std::fabs(history.Current().state.settings.localExposure - 130.0f) < 1.0e-5f,
+                 "latest localExposure is 130");
+}
+
+bool VerifyUndo100StepsDownTo30(EditorUndoHistory &history)
+{
+    for (int step = 0; step < 100; step++)
+    {
+        const EditorUndoSnapshot *undone = history.Undo();
+        if (!Check(undone != nullptr &&
+                       std::fabs(undone->state.settings.localExposure - float(129 - step)) <
+                           1.0e-5f,
+                   "undo LIFO order down to oldest retained entry 30"))
+        {
+            return false;
+        }
+    }
+    return Check(!history.CanUndo() && history.Undo() == nullptr, "undo exhausted at step 30") &&
+           Check(history.RedoCount() == 100u &&
+                     std::fabs(history.Current().state.settings.localExposure - 30.0f) < 1.0e-5f,
+                 "oldest retained step is 30");
+}
+
+bool VerifyRedo100StepsUpTo130(EditorUndoHistory &history)
+{
+    for (int step = 0; step < 100; step++)
+    {
+        const EditorUndoSnapshot *redone = history.Redo();
+        if (!Check(redone != nullptr &&
+                       std::fabs(redone->state.settings.localExposure - float(31 + step)) < 1.0e-5f,
+                   "redo LIFO order back up to 130"))
+        {
+            return false;
+        }
+    }
+    return Check(!history.CanRedo() && history.Redo() == nullptr && history.UndoCount() == 100u,
+                 "redo exhausted after restoring all 100 steps");
 }
 
 bool TestUndoMax100StepCapacity()
@@ -7537,74 +7641,25 @@ bool TestUndoMax100StepCapacity()
     initial.state.settings.localExposure = 0.0f;
     history.Reset(materials, initial);
 
-    for (int i = 1; i <= 130; i++)
-    {
-        EditorUndoSnapshot snap = history.Current();
-        snap.label.clear();
-        snap.state.settings.localExposure = float(i);
-        if (!Check(history.CommitIfChanged(snap), "commit step inside 130 loop"))
-        {
-            return false;
-        }
-    }
-
-    if (!Check(history.UndoCount() == 100u && history.RedoCount() == 0u &&
-               std::fabs(history.Current().state.settings.localExposure - 130.0f) < 1.0e-5f,
-               "undo stack capped at 100 entries after 130 edits"))
-    {
-        return false;
-    }
-
-    for (int step = 0; step < 100; step++)
-    {
-        const EditorUndoSnapshot *undone = history.Undo();
-        if (!Check(undone != nullptr &&
-                   std::fabs(undone->state.settings.localExposure - float(129 - step)) < 1.0e-5f,
-                   "undo LIFO order down to oldest retained entry 30"))
-        {
-            return false;
-        }
-    }
-
-    if (!Check(!history.CanUndo() && history.Undo() == nullptr && history.RedoCount() == 100u &&
-               std::fabs(history.Current().state.settings.localExposure - 30.0f) < 1.0e-5f,
-               "oldest retained step is 30 and undo exhausted"))
-    {
-        return false;
-    }
-
-    for (int step = 0; step < 100; step++)
-    {
-        const EditorUndoSnapshot *redone = history.Redo();
-        if (!Check(redone != nullptr &&
-                   std::fabs(redone->state.settings.localExposure - float(31 + step)) < 1.0e-5f,
-                   "redo LIFO order back up to 130"))
-        {
-            return false;
-        }
-    }
-
-    return Check(!history.CanRedo() && history.Redo() == nullptr && history.UndoCount() == 100u,
-                 "redo exhausted after restoring all 100 steps");
+    return CommitSequentialExposureSteps(history, 130) && VerifyUndo100StepsDownTo30(history) &&
+           VerifyRedo100StepsUpTo130(history);
 }
 
-bool TestUndoMaterialsOriginAndDirtyTracking()
+bool SetupMaterialUndoDeltaScenario(EditorMaterialTable &current, EditorMaterialTable &baseline,
+                                    EditorUndoHistory &history, int32_t &outFlameIdx,
+                                    std::vector<uint8_t> &outExpectedMask)
 {
-    EditorMaterialTable current;
     const int32_t wallIdx = current.Ensure("textures/wall");
     current.At(size_t(wallIdx)).roughnessOverride = 0.5f;
-    EditorMaterialTable baseline = current;
-
-    EditorUndoHistory history;
-    EditorUndoSnapshot s0;
-    history.Reset(current, s0);
+    baseline = current;
+    history.Reset(current, EditorUndoSnapshot{});
 
     // Passive lazy registration of a model skin must not create an undo diff.
-    const int32_t flameIdx = current.Ensure("progs/flame.mdl:frame0");
+    outFlameIdx = current.Ensure("progs/flame.mdl:frame0");
     EditorMaterialParams flameBaseParams;
     flameBaseParams.luma = true;
     flameBaseParams.emissiveFactor = 2.0f;
-    current.At(size_t(flameIdx)) = flameBaseParams;
+    current.At(size_t(outFlameIdx)) = flameBaseParams;
     const int32_t baseFlameIdx = baseline.Ensure("progs/flame.mdl:frame0");
     baseline.At(size_t(baseFlameIdx)) = flameBaseParams;
     history.RegisterInitialMaterialIfAbsent("progs/flame.mdl:frame0", flameBaseParams);
@@ -7617,26 +7672,27 @@ bool TestUndoMaterialsOriginAndDirtyTracking()
         return false;
     }
 
-    // Edit flame material roughness + brush mask.
-    current.At(size_t(flameIdx)).roughnessOverride = 0.15f;
+    current.At(size_t(outFlameIdx)).roughnessOverride = 0.15f;
     EditorEmissiveBlock brush;
     brush.brushWidth = 2u;
     brush.brushHeight = 2u;
     brush.brushMask = { 0u, 128u, 255u, 64u };
-    current.At(size_t(flameIdx)).emissiveBlocks.push_back(brush);
+    outExpectedMask = brush.brushMask;
+    current.At(size_t(outFlameIdx)).emissiveBlocks.push_back(brush);
 
     EditorUndoSnapshot sEdited;
     sEdited.state.modifiedMaterials = history.CaptureModifiedMaterials(current);
-    if (!Check(sEdited.state.modifiedMaterials.size() == 1u &&
-               sEdited.state.modifiedMaterials.count("textures/wall") == 0u &&
-               history.CommitIfChanged(sEdited),
-               "only edited material recorded in delta map"))
-    {
-        return false;
-    }
+    return Check(sEdited.state.modifiedMaterials.size() == 1u &&
+                     sEdited.state.modifiedMaterials.count("textures/wall") == 0u,
+                 "only edited material recorded in delta map") &&
+           Check(history.CommitIfChanged(sEdited), "edited material snapshot commits");
+}
 
-    // Simulate Save/Apply updating baseline to current.
-    baseline = current;
+bool VerifyMaterialUndoPastSaveAndRedo(EditorMaterialTable &current,
+                                       const EditorMaterialTable &baseline,
+                                       EditorUndoHistory &history, int32_t flameIdx,
+                                       const std::vector<uint8_t> &expectedMask)
+{
     auto defaultFn = [](const std::string &) { return EditorMaterialParams{}; };
     if (!Check(CollectDirtyMaterialNames(current, baseline, defaultFn).empty(),
                "clean after simulated Apply"))
@@ -7644,40 +7700,54 @@ bool TestUndoMaterialsOriginAndDirtyTracking()
         return false;
     }
 
-    // Undo past the save point -> material restores to pre-save params and is dirty vs baseline.
     const EditorUndoSnapshot *undone = history.Undo();
     if (!Check(undone != nullptr &&
-               ApplyEditorUndoMaterials(current, history.MaterialOrigin(),
-                                        undone->state.modifiedMaterials),
+                   ApplyEditorUndoMaterials(current, history.MaterialOrigin(),
+                                            undone->state.modifiedMaterials),
                "undo applies material restore"))
     {
         return false;
     }
     const std::vector<std::string> dirtyAfterUndo =
         CollectDirtyMaterialNames(current, baseline, defaultFn);
-    if (!Check(std::fabs(current.At(size_t(flameIdx)).roughnessOverride + 1.0f) < 1.0e-5f &&
-               current.At(size_t(flameIdx)).emissiveBlocks.empty() &&
-               dirtyAfterUndo.size() == 1u && dirtyAfterUndo[0] == "progs/flame.mdl:frame0",
+    if (!Check(std::fabs(current.At(size_t(flameIdx)).roughnessOverride + 1.0f) < 1.0e-5f,
+               "undo restores initial roughnessOverride") ||
+        !Check(current.At(size_t(flameIdx)).emissiveBlocks.empty() &&
+                   dirtyAfterUndo.size() == 1u && dirtyAfterUndo[0] == "progs/flame.mdl:frame0",
                "undo past save restores initial params and flags dirty"))
     {
         return false;
     }
 
-    // Redo back to saved state -> material restores and dirty flag clears.
     const EditorUndoSnapshot *redone = history.Redo();
     if (!Check(redone != nullptr &&
-               ApplyEditorUndoMaterials(current, history.MaterialOrigin(),
-                                        redone->state.modifiedMaterials) &&
-               CollectDirtyMaterialNames(current, baseline, defaultFn).empty() &&
-               std::fabs(current.At(size_t(flameIdx)).roughnessOverride - 0.15f) < 1.0e-5f &&
-               current.At(size_t(flameIdx)).emissiveBlocks.size() == 1u &&
-               current.At(size_t(flameIdx)).emissiveBlocks[0].brushMask == brush.brushMask,
-               "redo restores material brush mask and clears dirty flag"))
+                   ApplyEditorUndoMaterials(current, history.MaterialOrigin(),
+                                            redone->state.modifiedMaterials),
+               "redo applies material restore") ||
+        !Check(CollectDirtyMaterialNames(current, baseline, defaultFn).empty() &&
+                   std::fabs(current.At(size_t(flameIdx)).roughnessOverride - 0.15f) < 1.0e-5f,
+               "redo restores roughness and clears dirty flag"))
     {
         return false;
     }
+    return Check(current.At(size_t(flameIdx)).emissiveBlocks.size() == 1u &&
+                     current.At(size_t(flameIdx)).emissiveBlocks[0].brushMask == expectedMask,
+                 "redo restores material brush mask");
+}
 
-    return true;
+bool TestUndoMaterialsOriginAndDirtyTracking()
+{
+    EditorMaterialTable current;
+    EditorMaterialTable baseline;
+    EditorUndoHistory history;
+    int32_t flameIdx = -1;
+    std::vector<uint8_t> expectedMask;
+    if (!SetupMaterialUndoDeltaScenario(current, baseline, history, flameIdx, expectedMask))
+    {
+        return false;
+    }
+    baseline = current;
+    return VerifyMaterialUndoPastSaveAndRedo(current, baseline, history, flameIdx, expectedMask);
 }
 
 bool TestUndoFullSubsystemRoundTrip()
@@ -7730,10 +7800,17 @@ bool TestUndoFullSubsystemRoundTrip()
     dec.animate = true;
     s1.state.decorations.push_back(dec);
     s1.state.hasSavedDecorations = true;
+    EditorLocalLightVolume lv;
+    lv.name = "room_01";
+    lv.origin[0] = 128.0f;
+    lv.halfExtents[2] = 96.0f;
+    s1.state.localLightVolumes.push_back(lv);
+    s1.state.hasSavedLocalVolumes = true;
     s1.selection.selectedEffect = 0;
     s1.selection.selectedParticleEmitter = 0;
     s1.selection.selectedVectorField = 0;
     s1.selection.selectedDecoration = 0;
+    s1.selection.selectedLocalVolume = 0;
 
     if (!Check(history.CommitIfChanged(s1) && history.NextUndoLabel() == "Scene",
                "multi-subsystem commit produces Scene label"))
@@ -7744,6 +7821,7 @@ bool TestUndoFullSubsystemRoundTrip()
     const EditorUndoSnapshot *undone = history.Undo();
     if (!Check(undone != nullptr && undone->state == s0.state &&
                undone->selection.selectedDecoration == -1 &&
+               undone->selection.selectedLocalVolume == -1 &&
                undone->selection.selectedMaterial == 0,
                "full subsystem undo restores bit-for-bit initial state"))
     {
@@ -7753,6 +7831,7 @@ bool TestUndoFullSubsystemRoundTrip()
     const EditorUndoSnapshot *redone = history.Redo();
     return Check(redone != nullptr && redone->state == s1.state &&
                  redone->selection.selectedDecoration == 0 &&
+                 redone->selection.selectedLocalVolume == 0 &&
                  redone->selection.selectedEffect == 0,
                  "full subsystem redo restores bit-for-bit edited state");
 }

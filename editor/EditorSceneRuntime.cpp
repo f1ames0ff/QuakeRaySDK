@@ -3776,7 +3776,7 @@ namespace
 uint32_t ResolveDecorationVertexCluster(const EditorScene &scene, const float origin[3])
 {
     const uint32_t c = ResolveEditorLightCluster(scene, origin);
-    return (c == QR_CLUSTER_LIGHT_NO_CLUSTER) ? 0u : c;
+    return (c == QR_CLUSTER_NONE) ? 0u : c;
 }
 
 std::string ResolveDecorationSectionMatName(const EditorPreviewModel &model,
@@ -3971,7 +3971,107 @@ bool DecorationSectionHasEnabledUnderlay(const EditorPreviewModelSection &sec,
     return false;
 }
 
+bool HasMultiSectionPoseData(const EditorPreviewModel &model, const EditorDecorationPoseRef &pose)
+{
+    return model.hasMultiSections && pose.sections != nullptr && !pose.sections->empty();
+}
+
+bool HasSingleSkinPoseData(const EditorPreviewModel &model, const EditorDecorationPoseRef &pose)
+{
+    return !model.skins.empty() && pose.vertices != nullptr && pose.indices != nullptr &&
+           !pose.vertices->empty() && !pose.indices->empty();
+}
+
+void AppendStaticDecorationOverlay(const EditorPreviewModelSection &sec, const std::string &matName,
+                                   const std::vector<QrVertex> &worldVerts,
+                                   const std::vector<uint32_t> &worldIndices,
+                                   std::vector<EditorOverlaySurface> &outOverlays)
+{
+    EditorOverlaySurface overlay;
+    overlay.shaderName = matName;
+    overlay.tracedBase = sec.tracedBase;
+    overlay.cutoutUnderlay = sec.cutoutFrameUnderlay;
+    overlay.metallicEnvBase = sec.metallicEnvBase;
+    overlay.twoSided = sec.twoSided;
+    overlay.autoSprite = sec.autoSprite;
+    overlay.autoSprite2 = sec.autoSprite2;
+    overlay.deformWave = sec.deformWave;
+    overlay.deformSpread = sec.deformSpread;
+    overlay.deformBase = sec.deformBase;
+    overlay.deformAmplitude = sec.deformAmplitude;
+    overlay.deformPhase = sec.deformPhase;
+    overlay.deformFrequency = sec.deformFrequency;
+    overlay.surfaceLight = sec.surfaceLight;
+    overlay.baseStageIndex = sec.baseStageIndex;
+    overlay.firstOverlayStage =
+        (sec.tracedBase && sec.baseStageIndex < sec.stages.size()) ? (sec.baseStageIndex + 1u) : 0u;
+    overlay.endOverlayStage = sec.stages.size();
+    overlay.stages = sec.stages;
+    overlay.vertices = worldVerts;
+    overlay.indices = worldIndices;
+    outOverlays.push_back(std::move(overlay));
+}
+
+bool IsBaseStageDisabled(const EditorPreviewModelSection &sec, uint32_t disabledStagesMask)
+{
+    return sec.baseStageIndex < sec.stages.size() && sec.baseStageIndex < 32u &&
+           ((disabledStagesMask >> sec.baseStageIndex) & 1u) != 0u;
+}
+
+void SetIdentityMatrix3x4(QrTransform &matrix)
+{
+    matrix.matrix[0][0] = 1.0f;
+    matrix.matrix[1][1] = 1.0f;
+    matrix.matrix[2][2] = 1.0f;
+}
+
 } // namespace
+
+struct EditorSceneRuntime::StaticDecorationBatchContext
+{
+    QrInstance instance = nullptr;
+    const EditorAssetSource *assets = nullptr;
+    const uint8_t *palette768 = nullptr;
+    const EditorMaterialsDocument *activeMaterialsDoc = nullptr;
+    const EditorMaterialsDocument *baseMaterialsDoc = nullptr;
+    EditorRuntimeLogFn log;
+    std::unordered_map<std::string, size_t> surfaceBatchMap;
+    std::vector<QrVertex> worldVerts;
+    std::vector<uint32_t> worldIndices;
+    uint32_t currentAliasId = 0;
+    uint32_t currentCluster = 0;
+    float currentCenter[3] = {};
+};
+
+struct EditorSceneRuntime::DynamicDecorationFrameContext
+{
+    QrInstance instance = nullptr;
+    const EditorAssetSource *assets = nullptr;
+    const EditorCameraBasis *cam = nullptr;
+    float timeSeconds = 0.0f;
+    QrMaterial fallbackMaterial = QR_NO_MATERIAL;
+    EditorRuntimeLogFn log;
+    const uint8_t *palette768 = nullptr;
+    std::vector<QrVertex> worldVerts;
+    std::vector<uint32_t> worldIndices;
+    std::vector<QrVertex> meterVertices;
+    size_t decorationIndex = 0;
+    uint32_t cluster = 0;
+    uint32_t aliasInstanceId = 0;
+};
+
+struct EditorSceneRuntime::DynamicDecorationSectionReq
+{
+    uint64_t uniqueId = 0;
+    uint32_t aliasInstanceId = 0;
+    std::string matName;
+    EditorMaterialParams params;
+    EditorSurfaceKind kind = EditorSurfaceKind::Opaque;
+    bool hasAuthoredNormals = true;
+    bool forceEnvBase = false;
+    const std::vector<QrVertex> *vertices = nullptr;
+    const std::vector<uint32_t> *indices = nullptr;
+};
 
 void EditorSceneRuntime::CaptureBaseSceneCounts()
 {
@@ -4033,10 +4133,7 @@ const EditorPreviewModel *EditorSceneRuntime::GetOrLoadDecorationModel(
 
 EditorDecorationsDocument::ReadResult EditorSceneRuntime::ApplyDecorationsDocument(
     const EditorDecorationsDocument &doc, const std::string &levelKey,
-    const EditorAssetSource &assets, const uint8_t *palette768,
-    const EditorMaterialsDocument *activeMaterialsDoc,
-    const EditorMaterialsDocument *baseMaterialsDoc, QrInstance instance,
-    const EditorRuntimeLogFn &log)
+    const EditorAssetSource &assets, const EditorDecorationBuildContext &ctx)
 {
     const EditorDecorationsDocument::ReadResult read = doc.ReadLevel(levelKey);
     if (read.hasModels)
@@ -4050,9 +4147,288 @@ EditorDecorationsDocument::ReadResult EditorSceneRuntime::ApplyDecorationsDocume
         hasSavedDecorations = false;
     }
 
-    RebuildDecorationSceneGeometry(instance, assets, palette768, activeMaterialsDoc,
-                                   baseMaterialsDoc, log);
+    RebuildDecorationSceneGeometry(ctx.instance, assets, ctx.palette768, ctx.activeMaterialsDoc,
+                                   ctx.baseMaterialsDoc, ctx.log);
     return read;
+}
+
+int32_t EditorSceneRuntime::EnsureDecorationTexture(QrInstance instance, const EditorTexture &tex)
+{
+    const std::string key = NormalizeEditorAssetPath(tex.name);
+    if (key.empty() || tex.width == 0u || tex.height == 0u || tex.rgba.empty())
+    {
+        return -1;
+    }
+
+    int32_t existing = FindTextureIndexByKey(textureIndexByName, key);
+    if (existing < 0)
+    {
+        existing = FindDecorationSectionTextureIndex(key);
+    }
+    if (existing >= 0 && size_t(existing) < scene.textures.size())
+    {
+        scene.textures[size_t(existing)].isExternal = false;
+        return existing;
+    }
+
+    const int32_t newIdx = int32_t(scene.textures.size());
+    EditorTexture copy = tex;
+    copy.isExternal = false;
+    scene.textures.push_back(std::move(copy));
+
+    if (instance != nullptr && textureMaterials.size() == scene.textures.size() - 1u)
+    {
+        QrMaterial gpuMat = QR_NO_MATERIAL;
+        EditorMaterialEmission emission;
+        CreatePoolMaterial(instance, scene.textures.back(), gpuMat, emission);
+        textureMaterials.push_back(gpuMat);
+        textureEmissions.push_back(emission);
+        textureIndexByName.emplace(key, newIdx);
+    }
+    return newIdx;
+}
+
+void EditorSceneRuntime::EnsureDecorationMaterial(
+    const std::string &matName, const EditorMaterialsDocument *activeMaterialsDoc,
+    const EditorMaterialsDocument *baseMaterialsDoc)
+{
+    if (matName.empty() || materials.IndexOf(matName) >= 0)
+    {
+        return;
+    }
+
+    const int32_t idx = materials.Ensure(matName);
+    EditorMaterialParams params = DefaultMaterialParamsFor(matName);
+    const bool foundActive =
+        ReadDocumentMaterialNormalized(activeMaterialsDoc, m_activeDocIndex.exact,
+                                       m_activeDocIndex.stem, matName, params) ||
+        (activeMaterialsDoc != nullptr && activeMaterialsDoc->ReadMaterial(matName, params));
+    if (!foundActive && baseMaterialsDoc != nullptr &&
+        !ReadDocumentMaterialNormalized(baseMaterialsDoc, m_baseDocIndex.exact,
+                                        m_baseDocIndex.stem, matName, params))
+    {
+        baseMaterialsDoc->ReadMaterial(matName, params);
+    }
+    materials.At(size_t(idx)) = params;
+}
+
+void EditorSceneRuntime::RegisterDecorationModelAssets(const EditorPreviewModel &model,
+                                                       const StaticDecorationBatchContext &ctx)
+{
+    for (const EditorTexture &skin : model.skins)
+    {
+        EnsureDecorationTexture(ctx.instance, skin);
+        EnsureDecorationMaterial(skin.name, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc);
+    }
+    for (const EditorTexture &tex : model.surfaceTextures)
+    {
+        EnsureDecorationTexture(ctx.instance, tex);
+        EnsureDecorationMaterial(tex.name, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc);
+    }
+    for (const EditorPreviewModelSkinPreset &preset : model.skinPresets)
+    {
+        for (const auto &kv : preset.surfaceMaterials)
+        {
+            if (!kv.second.empty())
+            {
+                EnsureDecorationMaterial(kv.second, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc);
+            }
+        }
+    }
+}
+
+void EditorSceneRuntime::PopulateDecorationAliasTexture(const EditorModelDecoration &dec,
+                                                        const EditorPreviewModel &model,
+                                                        const EditorDecorationPoseRef &staticPose,
+                                                        const StaticDecorationBatchContext &ctx,
+                                                        EditorAliasInstance &alias)
+{
+    if (HasMultiSectionPoseData(model, staticPose))
+    {
+        for (const EditorPreviewModelSection &sec : *staticPose.sections)
+        {
+            const std::string secMat = ResolveDecorationSectionMatName(model, sec, dec.skin);
+            if (secMat.empty())
+            {
+                continue;
+            }
+            EnsureDecorationMaterial(secMat, ctx.activeMaterialsDoc, ctx.baseMaterialsDoc);
+            if (alias.textureName.empty() &&
+                model.hiddenMaterials.count(LowerAsciiRuntime(secMat)) == 0u)
+            {
+                alias.textureName = secMat;
+            }
+        }
+        return;
+    }
+
+    if (!model.skins.empty())
+    {
+        const size_t skinIdx =
+            std::clamp<size_t>(size_t(std::max(0, dec.skin)), 0, model.skins.size() - 1);
+        alias.textureName = model.skins[skinIdx].name;
+    }
+}
+
+bool EditorSceneRuntime::ResolveEnabledDecorationMaterial(const EditorPreviewModel &model,
+                                                          const std::string &matName,
+                                                          EditorMaterialParams &outParams) const
+{
+    if (!matName.empty() && model.hiddenMaterials.count(LowerAsciiRuntime(matName)) != 0u)
+    {
+        return false;
+    }
+    const int32_t matIdx = materials.IndexOf(matName);
+    outParams = (matIdx >= 0 && size_t(matIdx) < materials.Count()) ? materials.At(size_t(matIdx))
+                                                                   : EditorMaterialParams{};
+    return outParams.enabled;
+}
+
+int32_t EditorSceneRuntime::FindDecorationSectionTextureIndex(const std::string &matName) const
+{
+    const int32_t direct = TextureIndexByName(matName);
+    if (direct >= 0)
+    {
+        return direct;
+    }
+    const std::string key = NormalizeEditorAssetPath(matName);
+    for (size_t t = 0; t < scene.textures.size(); t++)
+    {
+        if (NormalizeEditorAssetPath(scene.textures[t].name) == key && scene.textures[t].width > 0u)
+        {
+            return int32_t(t);
+        }
+    }
+    return -1;
+}
+
+void EditorSceneRuntime::AppendStaticMultiSectionEntry(const EditorModelDecoration &dec,
+                                                       const EditorPreviewModel &model,
+                                                       const EditorPreviewModelSection &sec,
+                                                       StaticDecorationBatchContext &ctx)
+{
+    if (sec.vertices.empty() || sec.indices.empty())
+    {
+        return;
+    }
+    const std::string matName = ResolveDecorationSectionMatName(model, sec, dec.skin);
+    EditorMaterialParams params;
+    if (!ResolveEnabledDecorationMaterial(model, matName, params))
+    {
+        return;
+    }
+
+    TransformDecorationVertices(dec, ctx.currentCenter, sec.vertices, ctx.currentCluster,
+                                ctx.worldVerts);
+    ctx.worldIndices = sec.indices;
+
+    if (sec.usesOverlay && !sec.stages.empty())
+    {
+        AppendStaticDecorationOverlay(sec, matName, ctx.worldVerts, ctx.worldIndices,
+                                      scene.overlaySurfaces);
+    }
+
+    const bool promoted = sec.isNonTracedOverlay && EditorMaterialPromotesOverlayToTraced(params);
+    if (sec.isNonTracedOverlay && !promoted)
+    {
+        return;
+    }
+
+    if (sec.twoSided)
+    {
+        AppendTwoSidedBackfaces(ctx.worldVerts, ctx.worldIndices);
+    }
+
+    const int32_t secTexIdx = FindDecorationSectionTextureIndex(matName);
+    const EditorSurfaceKind kind =
+        sec.alphaTested ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque;
+    EditorSurface &surf =
+        FindOrCreateDecorationSurface(matName, secTexIdx, kind, sec.cutoutFrameUnderlay,
+                                      sec.hasAuthoredNormals, scene.surfaces, ctx.surfaceBatchMap);
+    AppendTransformedTrianglesToSurface(ctx.worldVerts, ctx.worldIndices, ctx.currentAliasId,
+                                        ctx.currentCluster, surf);
+}
+
+void EditorSceneRuntime::AppendStaticSingleSkinDecoration(const EditorModelDecoration &dec,
+                                                          const EditorPreviewModel &model,
+                                                          const EditorDecorationPoseRef &staticPose,
+                                                          StaticDecorationBatchContext &ctx)
+{
+    const size_t skinIdx =
+        std::clamp<size_t>(size_t(std::max(0, dec.skin)), 0, model.skins.size() - 1);
+    const EditorTexture &skinTex = model.skins[skinIdx];
+    const int32_t texIdx = EnsureDecorationTexture(ctx.instance, skinTex);
+    const EditorSurfaceKind kind =
+        model.holey ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque;
+
+    TransformDecorationVertices(dec, staticPose.center, *staticPose.vertices, ctx.currentCluster,
+                                ctx.worldVerts);
+    EditorSurface &surf = FindOrCreateDecorationSurface(
+        skinTex.name, texIdx, kind, false, true, scene.surfaces, ctx.surfaceBatchMap);
+    AppendTransformedTrianglesToSurface(ctx.worldVerts, *staticPose.indices, ctx.currentAliasId,
+                                        ctx.currentCluster, surf);
+}
+
+void EditorSceneRuntime::AppendStaticDecorationInstance(const EditorModelDecoration &dec,
+                                                        size_t index,
+                                                        StaticDecorationBatchContext &ctx)
+{
+    if (!dec.enabled || dec.model.empty())
+    {
+        return;
+    }
+
+    std::string loadError;
+    const EditorPreviewModel *model =
+        GetOrLoadDecorationModel(dec.model, *ctx.assets, ctx.palette768, &loadError);
+    const uint32_t aliasInstanceId = m_baseMaxAliasInstanceId + 1u + uint32_t(index);
+
+    EditorAliasInstance alias;
+    alias.isDecoration = true;
+    alias.decorationIndex = int32_t(index);
+    alias.className = "decoration";
+    alias.modelName = LowerAsciiRuntime(NormalizeEditorAssetPath(dec.model));
+    std::copy_n(dec.origin, 3, alias.origin);
+    alias.uniqueID = (uint64_t(3) << 60) | uint64_t(index + 1u);
+    alias.aliasInstanceId = aliasInstanceId;
+
+    if (model == nullptr)
+    {
+        EmitLog(ctx.log, "decoration model skipped (" + loadError + ")");
+        scene.aliasInstances.push_back(std::move(alias));
+        return;
+    }
+
+    RegisterDecorationModelAssets(*model, ctx);
+    const EditorDecorationPoseRef staticPose =
+        ResolveEditorDecorationPose(dec, *model, 0.0, uint32_t(index + 1u), true);
+    PopulateDecorationAliasTexture(dec, *model, staticPose, ctx, alias);
+    alias.hasBounds = ComputeEditorDecorationBounds(dec, *model, alias.boundsMin, alias.boundsMax,
+                                                    alias.modelSizeMeters);
+    scene.aliasInstances.push_back(std::move(alias));
+
+    const bool isDynamic = (int32_t(index) == liveDynamicDecorationIndex) ||
+                           (dec.animate && EditorDecorationModelCanAnimate(*model, dec.frame));
+    if (isDynamic || !staticPose.valid)
+    {
+        return;
+    }
+
+    ctx.currentAliasId = aliasInstanceId;
+    ctx.currentCluster = ResolveDecorationVertexCluster(scene, dec.origin);
+    std::copy_n(staticPose.center, 3, ctx.currentCenter);
+
+    if (HasMultiSectionPoseData(*model, staticPose))
+    {
+        for (const EditorPreviewModelSection &sec : *staticPose.sections)
+        {
+            AppendStaticMultiSectionEntry(dec, *model, sec, ctx);
+        }
+    }
+    else if (HasSingleSkinPoseData(*model, staticPose))
+    {
+        AppendStaticSingleSkinDecoration(dec, *model, staticPose, ctx);
+    }
 }
 
 void EditorSceneRuntime::RebuildDecorationSceneGeometry(
@@ -4069,271 +4445,17 @@ void EditorSceneRuntime::RebuildDecorationSceneGeometry(
     scene.overlaySurfaces.resize(std::min(m_baseOverlaySurfaceCount, scene.overlaySurfaces.size()));
     scene.aliasInstances.resize(std::min(m_baseAliasInstanceCount, scene.aliasInstances.size()));
 
-    auto ensureTexture = [&](const EditorTexture &tex) -> int32_t {
-        const std::string key = NormalizeEditorAssetPath(tex.name);
-        if (key.empty() || tex.width == 0u || tex.height == 0u || tex.rgba.empty())
-        {
-            return -1;
-        }
-        int32_t existing = FindTextureIndexByKey(textureIndexByName, key);
-        if (existing < 0)
-        {
-            for (size_t t = 0; t < scene.textures.size(); t++)
-            {
-                if (NormalizeEditorAssetPath(scene.textures[t].name) == key &&
-                    scene.textures[t].width > 0u)
-                {
-                    existing = int32_t(t);
-                    break;
-                }
-            }
-        }
-        if (existing >= 0 && size_t(existing) < scene.textures.size())
-        {
-            scene.textures[size_t(existing)].isExternal = false;
-            return existing;
-        }
-
-        const int32_t newIdx = int32_t(scene.textures.size());
-        EditorTexture copy = tex;
-        copy.isExternal = false;
-        scene.textures.push_back(std::move(copy));
-
-        if (instance != nullptr && textureMaterials.size() == scene.textures.size() - 1u)
-        {
-            QrMaterial gpuMat = QR_NO_MATERIAL;
-            EditorMaterialEmission emission;
-            CreatePoolMaterial(instance, scene.textures.back(), gpuMat, emission);
-            textureMaterials.push_back(gpuMat);
-            textureEmissions.push_back(emission);
-            textureIndexByName.emplace(key, newIdx);
-        }
-        return newIdx;
-    };
-
-    auto ensureMaterial = [&](const std::string &matName) {
-        if (matName.empty() || materials.IndexOf(matName) >= 0)
-        {
-            return;
-        }
-        const int32_t idx = materials.Ensure(matName);
-        EditorMaterialParams params = DefaultMaterialParamsFor(matName);
-        if (!ReadDocumentMaterialNormalized(activeMaterialsDoc, m_activeDocIndex.exact,
-                                            m_activeDocIndex.stem, matName, params) &&
-            !(activeMaterialsDoc != nullptr && activeMaterialsDoc->ReadMaterial(matName, params)))
-        {
-            if (!ReadDocumentMaterialNormalized(baseMaterialsDoc, m_baseDocIndex.exact,
-                                                m_baseDocIndex.stem, matName, params) &&
-                baseMaterialsDoc != nullptr)
-            {
-                baseMaterialsDoc->ReadMaterial(matName, params);
-            }
-        }
-        materials.At(size_t(idx)) = params;
-    };
-
-    std::unordered_map<std::string, size_t> surfaceBatchMap;
-    std::vector<QrVertex> worldVerts;
-    std::vector<uint32_t> worldIndices;
+    StaticDecorationBatchContext ctx;
+    ctx.instance = instance;
+    ctx.assets = &assets;
+    ctx.palette768 = palette768;
+    ctx.activeMaterialsDoc = activeMaterialsDoc;
+    ctx.baseMaterialsDoc = baseMaterialsDoc;
+    ctx.log = log;
 
     for (size_t i = 0; i < decorations.size(); i++)
     {
-        const EditorModelDecoration &dec = decorations[i];
-        if (!dec.enabled || dec.model.empty())
-        {
-            continue;
-        }
-
-        std::string loadError;
-        const EditorPreviewModel *model =
-            GetOrLoadDecorationModel(dec.model, assets, palette768, &loadError);
-        const uint32_t aliasInstanceId = m_baseMaxAliasInstanceId + 1u + uint32_t(i);
-        const uint64_t uniqueId = (uint64_t(3) << 60) | uint64_t(i + 1u);
-
-        EditorAliasInstance alias;
-        alias.isDecoration = true;
-        alias.decorationIndex = int32_t(i);
-        alias.className = "decoration";
-        alias.modelName = LowerAsciiRuntime(NormalizeEditorAssetPath(dec.model));
-        std::copy_n(dec.origin, 3, alias.origin);
-        alias.uniqueID = uniqueId;
-        alias.aliasInstanceId = aliasInstanceId;
-
-        if (model == nullptr)
-        {
-            EmitLog(log, "decoration model skipped (" + loadError + ")");
-            scene.aliasInstances.push_back(std::move(alias));
-            continue;
-        }
-
-        for (const EditorTexture &skin : model->skins)
-        {
-            ensureTexture(skin);
-            ensureMaterial(skin.name);
-        }
-        for (const EditorTexture &tex : model->surfaceTextures)
-        {
-            ensureTexture(tex);
-            ensureMaterial(tex.name);
-        }
-        for (const EditorPreviewModelSkinPreset &preset : model->skinPresets)
-        {
-            for (const auto &kv : preset.surfaceMaterials)
-            {
-                if (!kv.second.empty())
-                {
-                    ensureMaterial(kv.second);
-                }
-            }
-        }
-
-        const EditorDecorationPoseRef staticPose =
-            ResolveEditorDecorationPose(dec, *model, 0.0, uint32_t(i + 1u), true);
-
-        if (model->hasMultiSections && staticPose.sections != nullptr && !staticPose.sections->empty())
-        {
-            for (const EditorPreviewModelSection &sec : *staticPose.sections)
-            {
-                const std::string secMat = ResolveDecorationSectionMatName(*model, sec, dec.skin);
-                if (!secMat.empty())
-                {
-                    ensureMaterial(secMat);
-                    if (alias.textureName.empty() &&
-                        model->hiddenMaterials.count(LowerAsciiRuntime(secMat)) == 0u)
-                    {
-                        alias.textureName = secMat;
-                    }
-                }
-            }
-        }
-        else if (!model->skins.empty())
-        {
-            const size_t skinIdx =
-                std::clamp<size_t>(size_t(std::max(0, dec.skin)), 0, model->skins.size() - 1);
-            alias.textureName = model->skins[skinIdx].name;
-        }
-
-        alias.hasBounds = ComputeEditorDecorationBounds(dec, *model, alias.boundsMin,
-                                                        alias.boundsMax, alias.modelSizeMeters);
-        scene.aliasInstances.push_back(std::move(alias));
-
-        const bool isDynamic = (int32_t(i) == liveDynamicDecorationIndex) ||
-                               (dec.animate && EditorDecorationModelCanAnimate(*model, dec.frame));
-        if (isDynamic || !staticPose.valid)
-        {
-            continue;
-        }
-
-        const uint32_t cluster = ResolveDecorationVertexCluster(scene, dec.origin);
-
-        if (model->hasMultiSections && staticPose.sections != nullptr &&
-            !staticPose.sections->empty())
-        {
-            for (const EditorPreviewModelSection &sec : *staticPose.sections)
-            {
-                if (sec.vertices.empty() || sec.indices.empty())
-                {
-                    continue;
-                }
-                const std::string matName = ResolveDecorationSectionMatName(*model, sec, dec.skin);
-                if (!matName.empty() && model->hiddenMaterials.count(LowerAsciiRuntime(matName)) != 0u)
-                {
-                    continue;
-                }
-                const int32_t matIdx = materials.IndexOf(matName);
-                const EditorMaterialParams params =
-                    (matIdx >= 0 && size_t(matIdx) < materials.Count()) ? materials.At(size_t(matIdx))
-                                                                        : EditorMaterialParams{};
-                if (!params.enabled)
-                {
-                    continue;
-                }
-
-                TransformDecorationVertices(dec, staticPose.center, sec.vertices, cluster,
-                                            worldVerts);
-                worldIndices = sec.indices;
-
-                if (sec.usesOverlay && !sec.stages.empty())
-                {
-                    EditorOverlaySurface overlay;
-                    overlay.shaderName = matName;
-                    overlay.tracedBase = sec.tracedBase;
-                    overlay.cutoutUnderlay = sec.cutoutFrameUnderlay;
-                    overlay.metallicEnvBase = sec.metallicEnvBase;
-                    overlay.twoSided = sec.twoSided;
-                    overlay.autoSprite = sec.autoSprite;
-                    overlay.autoSprite2 = sec.autoSprite2;
-                    overlay.deformWave = sec.deformWave;
-                    overlay.deformSpread = sec.deformSpread;
-                    overlay.deformBase = sec.deformBase;
-                    overlay.deformAmplitude = sec.deformAmplitude;
-                    overlay.deformPhase = sec.deformPhase;
-                    overlay.deformFrequency = sec.deformFrequency;
-                    overlay.surfaceLight = sec.surfaceLight;
-                    overlay.baseStageIndex = sec.baseStageIndex;
-                    overlay.firstOverlayStage =
-                        (sec.tracedBase && sec.baseStageIndex < sec.stages.size())
-                            ? (sec.baseStageIndex + 1u)
-                            : 0u;
-                    overlay.endOverlayStage = sec.stages.size();
-                    overlay.stages = sec.stages;
-                    overlay.vertices = worldVerts;
-                    overlay.indices = worldIndices;
-                    scene.overlaySurfaces.push_back(std::move(overlay));
-                }
-
-                const bool promoted = sec.isNonTracedOverlay &&
-                                      EditorMaterialPromotesOverlayToTraced(params);
-                if (sec.isNonTracedOverlay && !promoted)
-                {
-                    continue;
-                }
-
-                if (sec.twoSided)
-                {
-                    AppendTwoSidedBackfaces(worldVerts, worldIndices);
-                }
-
-                int32_t secTexIdx = TextureIndexByName(matName);
-                if (secTexIdx < 0)
-                {
-                    const std::string key = NormalizeEditorAssetPath(matName);
-                    for (size_t t = 0; t < scene.textures.size(); t++)
-                    {
-                        if (NormalizeEditorAssetPath(scene.textures[t].name) == key)
-                        {
-                            secTexIdx = int32_t(t);
-                            break;
-                        }
-                    }
-                }
-                const EditorSurfaceKind kind =
-                    sec.alphaTested ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque;
-                EditorSurface &surf = FindOrCreateDecorationSurface(
-                    matName, secTexIdx, kind, sec.cutoutFrameUnderlay, sec.hasAuthoredNormals,
-                    scene.surfaces, surfaceBatchMap);
-                AppendTransformedTrianglesToSurface(worldVerts, worldIndices, aliasInstanceId,
-                                                    cluster, surf);
-            }
-        }
-        else if (!model->skins.empty() && staticPose.vertices != nullptr &&
-                 staticPose.indices != nullptr && !staticPose.vertices->empty() &&
-                 !staticPose.indices->empty())
-        {
-            const size_t skinIdx =
-                std::clamp<size_t>(size_t(std::max(0, dec.skin)), 0, model->skins.size() - 1);
-            const EditorTexture &skinTex = model->skins[skinIdx];
-            const int32_t texIdx = ensureTexture(skinTex);
-            const EditorSurfaceKind kind =
-                model->holey ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque;
-
-            TransformDecorationVertices(dec, staticPose.center, *staticPose.vertices, cluster,
-                                        worldVerts);
-            EditorSurface &surf = FindOrCreateDecorationSurface(
-                skinTex.name, texIdx, kind, false, true, scene.surfaces, surfaceBatchMap);
-            AppendTransformedTrianglesToSurface(worldVerts, *staticPose.indices, aliasInstanceId,
-                                                cluster, surf);
-        }
+        AppendStaticDecorationInstance(decorations[i], i, ctx);
     }
 }
 
@@ -4369,6 +4491,326 @@ QrMaterial EditorSceneRuntime::ResolveDynamicDecorationMaterial(
     return fallbackMaterial;
 }
 
+void EditorSceneRuntime::UploadDynamicDecorationSectionGeometry(
+    const DynamicDecorationFrameContext &frame, const DynamicDecorationSectionReq &req,
+    std::vector<QrVertex> &meterVertices)
+{
+    if (req.vertices == nullptr || req.indices == nullptr)
+    {
+        return;
+    }
+
+    EditorSurface metaSurface;
+    metaSurface.textureName = req.matName;
+    metaSurface.texture = TextureIndexByName(req.matName);
+    metaSurface.kind = req.kind;
+    metaSurface.hasAuthoredNormals = req.hasAuthoredNormals;
+
+    const EditorSurfaceEmissionUploadMode emissionMode = ResolveEditorSurfaceEmissionUploadMode(
+        scene, metaSurface, req.params, settings.truelight > 0.0f, settings.emissiveNee);
+    EditorMaterialParams effectiveParams = req.params;
+    if (emissionMode.suppressBaseSurfaceEmission)
+    {
+        effectiveParams.emissiveFactor = 0.0f;
+        effectiveParams.emissiveTexture.clear();
+    }
+
+    const QrMaterial material = ResolveDynamicDecorationMaterial(
+        frame.instance, *frame.assets, req.matName, effectiveParams, frame.fallbackMaterial,
+        req.forceEnvBase);
+
+    const bool forceRaster =
+        req.params.forceRasterize ||
+        std::binary_search(m_uploadedForceRasterizedAliasIds.begin(),
+                           m_uploadedForceRasterizedAliasIds.end(), req.aliasInstanceId);
+    if (forceRaster)
+    {
+        const ForceRasterizedBatch batch =
+            MakeForceRasterizedBatch(metaSurface, req.params, material,
+                                     std::vector<QrVertex>(*req.vertices),
+                                     std::vector<uint32_t>(*req.indices));
+        if (batch.meterVertices.empty() || batch.indices.empty() || batch.material == QR_NO_MATERIAL)
+        {
+            return;
+        }
+        QrRasterizedGeometryUploadInfo rUpload = {};
+        rUpload.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+        rUpload.vertexCount = uint32_t(batch.meterVertices.size());
+        rUpload.pVertices = batch.meterVertices.data();
+        rUpload.indexCount = uint32_t(batch.indices.size());
+        rUpload.pIndices = batch.indices.data();
+        SetIdentityMatrix3x4(rUpload.transform);
+        rUpload.color = batch.color;
+        rUpload.texCoordScale[0] = batch.texCoordScale.data[0];
+        rUpload.texCoordScale[1] = batch.texCoordScale.data[1];
+        rUpload.texCoordOffset[0] = batch.texCoordOffset.data[0];
+        rUpload.texCoordOffset[1] = batch.texCoordOffset.data[1];
+        rUpload.material = batch.material;
+        rUpload.pipelineState = batch.pipelineState;
+        qrUploadRasterizedGeometry(frame.instance, &rUpload, nullptr, nullptr);
+        return;
+    }
+
+    QrGeometryUploadInfo upload = {};
+    upload.uniqueID = req.uniqueId;
+    upload.flags = req.hasAuthoredNormals ? 0u : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
+    upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    upload.vertexCount = uint32_t(req.vertices->size());
+    upload.pVertices = req.vertices->data();
+    upload.indexCount = uint32_t(req.indices->size());
+    upload.pIndices = req.indices->data();
+    upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    upload.geomMaterial.layerMaterials[0] = material;
+    ApplyEditorMaterial(effectiveParams, PassThroughTypeForSurface(req.kind), upload);
+    if (!emissionMode.suppressBaseSurfaceEmission)
+    {
+        upload.flags |= QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
+    }
+    SetIdentityMatrix3x4(upload.transform);
+    EditorMetersGeometry(upload, meterVertices);
+    const QrResult res = qrUploadGeometry(frame.instance, &upload);
+    if (res != QR_SUCCESS)
+    {
+        EmitLog(frame.log, "dynamic decoration upload for '" + req.matName + "': " +
+                               std::string(qrGetResultDescription(res)));
+    }
+}
+
+void EditorSceneRuntime::UploadDynamicDecorationCutoutBacking(
+    QrInstance instance, uint64_t backingUid, bool hasAuthoredNormals,
+    const std::vector<QrVertex> &tracedVerts, const std::vector<uint32_t> &tracedIndices,
+    std::vector<QrVertex> &meterVertices)
+{
+    const QrMaterial backingMat = overlayCache.GetCutoutBackingMaterial(instance);
+    if (backingMat == QR_NO_MATERIAL)
+    {
+        return;
+    }
+
+    std::vector<QrVertex> backingVerts = tracedVerts;
+    OffsetEditorVerticesAlongSmoothNormals(backingVerts, tracedIndices, -1.6f);
+
+    QrGeometryUploadInfo backingUpload = {};
+    backingUpload.uniqueID = backingUid;
+    backingUpload.flags =
+        (hasAuthoredNormals ? 0u : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT)) |
+        uint32_t(QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT);
+    backingUpload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    backingUpload.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    backingUpload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    backingUpload.vertexCount = uint32_t(backingVerts.size());
+    backingUpload.pVertices = backingVerts.data();
+    backingUpload.indexCount = uint32_t(tracedIndices.size());
+    backingUpload.pIndices = tracedIndices.data();
+    backingUpload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    backingUpload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    backingUpload.texCoordScale[0] = 1.0f;
+    backingUpload.texCoordScale[1] = 1.0f;
+    backingUpload.defaultRoughness = 0.9f;
+    backingUpload.geomMaterial.layerMaterials[0] = backingMat;
+    SetIdentityMatrix3x4(backingUpload.transform);
+    EditorMetersGeometry(backingUpload, meterVertices);
+    qrUploadGeometry(instance, &backingUpload);
+}
+
+void EditorSceneRuntime::UploadDynamicMultiSectionTracedAndBacking(
+    DynamicDecorationFrameContext &frame, const EditorPreviewModelSection &sec,
+    const std::string &matName, const EditorMaterialParams &params, size_t sectionIndex,
+    bool promoteToTraced)
+{
+    if ((sec.isNonTracedOverlay && !promoteToTraced) ||
+        IsBaseStageDisabled(sec, params.disabledStagesMask))
+    {
+        return;
+    }
+
+    std::vector<QrVertex> tracedVerts = frame.worldVerts;
+    std::vector<uint32_t> tracedIndices = frame.worldIndices;
+    if (sec.twoSided)
+    {
+        AppendTwoSidedBackfaces(tracedVerts, tracedIndices);
+    }
+
+    DynamicDecorationSectionReq req;
+    req.uniqueId = 0x60000000ull + (uint64_t(frame.decorationIndex) << 8) +
+                   uint64_t(sectionIndex & 0xFFu);
+    req.aliasInstanceId = frame.aliasInstanceId;
+    req.matName = matName;
+    req.params = params;
+    req.kind = sec.alphaTested ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque;
+    req.hasAuthoredNormals = sec.hasAuthoredNormals;
+    req.forceEnvBase =
+        sec.baseStageIndex < sec.stages.size() && sec.stages[sec.baseStageIndex].isEnvironment;
+    req.vertices = &tracedVerts;
+    req.indices = &tracedIndices;
+    UploadDynamicDecorationSectionGeometry(frame, req, frame.meterVertices);
+
+    if (DecorationSectionHasEnabledUnderlay(sec, params.disabledStagesMask))
+    {
+        const uint64_t backingUid = 0x61000000ull + (uint64_t(frame.decorationIndex) << 8) +
+                                    uint64_t(sectionIndex & 0xFFu);
+        UploadDynamicDecorationCutoutBacking(frame.instance, backingUid, sec.hasAuthoredNormals,
+                                             tracedVerts, tracedIndices, frame.meterVertices);
+    }
+}
+
+void EditorSceneRuntime::UploadDynamicMultiSectionOverlay(
+    const DynamicDecorationFrameContext &frame, const EditorPreviewModel &model,
+    const EditorPreviewModelSection &sec, const EditorMaterialParams &params, bool promoteToTraced)
+{
+    if (!sec.usesOverlay || sec.stages.empty())
+    {
+        return;
+    }
+
+    const auto resolveOverlayMat = [&](const std::string &imageName, bool clampMap,
+                                       bool cleanAdditiveBlack, bool addScreenEmission) {
+        const std::vector<const std::vector<EditorTexture> *> extraLists = {
+            &model.surfaceTextures,
+            &model.skins,
+        };
+        const EditorOverlayMaterialRequest request{
+            imageName, clampMap, cleanAdditiveBlack, addScreenEmission, &extraLists,
+        };
+        return overlayCache.GetOverlayStageMaterial(frame.instance, *frame.assets, scene, request);
+    };
+
+    std::vector<QrVertex> overlayVerts = frame.worldVerts;
+    std::vector<uint32_t> overlayIndices = frame.worldIndices;
+    DeformEditorAutoSpriteVertices(overlayVerts, overlayIndices, sec.autoSprite, sec.autoSprite2,
+                                   *frame.cam);
+
+    EditorOverlayUploadInput ovInput;
+    ovInput.cutoutUnderlay = sec.cutoutFrameUnderlay;
+    ovInput.tracedBase = sec.tracedBase;
+    ovInput.metallicEnvBase = sec.metallicEnvBase;
+    ovInput.suppressEnvironmentStages = params.mirror && params.type == EditorMaterialType::None;
+    ovInput.promotedOverlayToTraced = promoteToTraced;
+    ovInput.twoSided = sec.twoSided;
+    ovInput.surfaceLight = sec.surfaceLight;
+    ovInput.colorScale = params.baseFactor;
+    ovInput.alphaScale = (params.type == EditorMaterialType::Glass) ? params.transparency : 1.0f;
+    ovInput.disabledStagesMask = params.disabledStagesMask;
+    ovInput.baseStageIndex = sec.baseStageIndex;
+    ovInput.firstStage =
+        (sec.tracedBase && sec.baseStageIndex < sec.stages.size()) ? (sec.baseStageIndex + 1u) : 0u;
+    ovInput.endStage = sec.stages.size();
+    ovInput.stages = &sec.stages;
+    ovInput.vertices = &overlayVerts;
+    ovInput.indices = &overlayIndices;
+    UploadEditorOverlayStageSet(frame.instance, ovInput, *frame.cam, frame.timeSeconds,
+                                resolveOverlayMat);
+}
+
+void EditorSceneRuntime::UploadDynamicMultiSectionEntry(
+    DynamicDecorationFrameContext &frame, const EditorPreviewModel &model,
+    const EditorModelDecoration &dec, const EditorPreviewModelSection &sec, size_t sectionIndex,
+    const float poseCenter[3])
+{
+    if (sec.vertices.empty() || sec.indices.empty())
+    {
+        return;
+    }
+    const std::string matName = ResolveDecorationSectionMatName(model, sec, dec.skin);
+    EditorMaterialParams params;
+    if (!ResolveEnabledDecorationMaterial(model, matName, params))
+    {
+        return;
+    }
+
+    TransformDecorationVertices(dec, poseCenter, sec.vertices, frame.cluster, frame.worldVerts);
+    frame.worldIndices = sec.indices;
+
+    const EditorWaveDeformParams deform{
+        sec.deformWave, sec.deformSpread, sec.deformBase,
+        sec.deformAmplitude, sec.deformPhase, sec.deformFrequency,
+    };
+    DeformEditorWaveVertices(frame.worldVerts, deform, frame.timeSeconds);
+
+    const bool promoteToTraced =
+        sec.isNonTracedOverlay && EditorMaterialPromotesOverlayToTraced(params);
+    UploadDynamicMultiSectionTracedAndBacking(frame, sec, matName, params, sectionIndex,
+                                              promoteToTraced);
+    UploadDynamicMultiSectionOverlay(frame, model, sec, params, promoteToTraced);
+}
+
+void EditorSceneRuntime::UploadDynamicSingleSkinDecoration(DynamicDecorationFrameContext &frame,
+                                                           const EditorModelDecoration &dec,
+                                                           const EditorPreviewModel &model,
+                                                           const EditorDecorationPoseRef &pose)
+{
+    const size_t skinIdx =
+        std::clamp<size_t>(size_t(std::max(0, dec.skin)), 0, model.skins.size() - 1);
+    const std::string &matName = model.skins[skinIdx].name;
+    EditorMaterialParams params;
+    if (!ResolveEnabledDecorationMaterial(model, matName, params))
+    {
+        return;
+    }
+
+    TransformDecorationVertices(dec, pose.center, *pose.vertices, frame.cluster, frame.worldVerts);
+    DynamicDecorationSectionReq req;
+    req.uniqueId = 0x60000000ull + (uint64_t(frame.decorationIndex) << 8);
+    req.aliasInstanceId = frame.aliasInstanceId;
+    req.matName = matName;
+    req.params = params;
+    req.kind = model.holey ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque;
+    req.hasAuthoredNormals = true;
+    req.forceEnvBase = false;
+    req.vertices = &frame.worldVerts;
+    req.indices = pose.indices;
+    UploadDynamicDecorationSectionGeometry(frame, req, frame.meterVertices);
+}
+
+void EditorSceneRuntime::UploadDynamicDecorationInstance(DynamicDecorationFrameContext &frame,
+                                                         const EditorModelDecoration &dec,
+                                                         size_t index)
+{
+    if (!dec.enabled || dec.model.empty())
+    {
+        return;
+    }
+
+    const EditorPreviewModel *model =
+        GetOrLoadDecorationModel(dec.model, *frame.assets, frame.palette768, nullptr);
+    if (model == nullptr)
+    {
+        return;
+    }
+
+    const bool liveDrag = (int32_t(index) == liveDynamicDecorationIndex);
+    const bool isAnimated = dec.animate && EditorDecorationModelCanAnimate(*model, dec.frame);
+    if (!liveDrag && !isAnimated)
+    {
+        return;
+    }
+
+    const EditorDecorationPoseRef pose = ResolveEditorDecorationPose(
+        dec, *model, double(frame.timeSeconds), uint32_t(index + 1u), !isAnimated);
+    if (!pose.valid)
+    {
+        return;
+    }
+
+    frame.decorationIndex = index;
+    frame.cluster = ResolveDecorationVertexCluster(scene, dec.origin);
+    frame.aliasInstanceId = m_baseMaxAliasInstanceId + 1u + uint32_t(index);
+
+    if (HasMultiSectionPoseData(*model, pose))
+    {
+        for (size_t s = 0; s < pose.sections->size(); s++)
+        {
+            UploadDynamicMultiSectionEntry(frame, *model, dec, (*pose.sections)[s], s, pose.center);
+        }
+    }
+    else if (HasSingleSkinPoseData(*model, pose))
+    {
+        UploadDynamicSingleSkinDecoration(frame, dec, *model, pose);
+    }
+}
+
 void EditorSceneRuntime::UploadDynamicDecorations(QrInstance instance,
                                                     const EditorAssetSource &assets,
                                                     const EditorCameraBasis &cam,
@@ -4381,286 +4823,17 @@ void EditorSceneRuntime::UploadDynamicDecorations(QrInstance instance,
         return;
     }
 
-    const auto isAliasForceRasterized = [&](uint32_t aliasId) -> bool {
-        return std::binary_search(m_uploadedForceRasterizedAliasIds.begin(),
-                                  m_uploadedForceRasterizedAliasIds.end(), aliasId);
-    };
-
-    std::vector<QrVertex> worldVerts;
-    std::vector<uint32_t> worldIndices;
-    std::vector<QrVertex> meterVertices;
-
-    auto uploadSectionGeometry = [&](uint64_t uniqueId, uint32_t aliasInstanceId,
-                                     const std::string &matName, const EditorMaterialParams &params,
-                                     EditorSurfaceKind kind, bool hasAuthoredNormals,
-                                     bool forceEnvBase, std::vector<QrVertex> &verts,
-                                     const std::vector<uint32_t> &indices) {
-        EditorSurface metaSurface;
-        metaSurface.textureName = matName;
-        metaSurface.texture = TextureIndexByName(matName);
-        metaSurface.kind = kind;
-        metaSurface.hasAuthoredNormals = hasAuthoredNormals;
-
-        const EditorSurfaceEmissionUploadMode emissionMode = ResolveEditorSurfaceEmissionUploadMode(
-            scene, metaSurface, params, settings.truelight > 0.0f, settings.emissiveNee);
-        EditorMaterialParams effectiveParams = params;
-        if (emissionMode.suppressBaseSurfaceEmission)
-        {
-            effectiveParams.emissiveFactor = 0.0f;
-            effectiveParams.emissiveTexture.clear();
-        }
-
-        const QrMaterial material = ResolveDynamicDecorationMaterial(
-            instance, assets, matName, effectiveParams, fallbackMaterial, forceEnvBase);
-
-        if (params.forceRasterize || isAliasForceRasterized(aliasInstanceId))
-        {
-            const ForceRasterizedBatch batch = MakeForceRasterizedBatch(
-                metaSurface, params, material, std::move(verts), std::vector<uint32_t>(indices));
-            if (batch.meterVertices.empty() || batch.indices.empty() ||
-                batch.material == QR_NO_MATERIAL)
-            {
-                return;
-            }
-            QrRasterizedGeometryUploadInfo rUpload = {};
-            rUpload.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
-            rUpload.vertexCount = uint32_t(batch.meterVertices.size());
-            rUpload.pVertices = batch.meterVertices.data();
-            rUpload.indexCount = uint32_t(batch.indices.size());
-            rUpload.pIndices = batch.indices.data();
-            rUpload.transform.matrix[0][0] = 1.0f;
-            rUpload.transform.matrix[1][1] = 1.0f;
-            rUpload.transform.matrix[2][2] = 1.0f;
-            rUpload.color = batch.color;
-            rUpload.texCoordScale[0] = batch.texCoordScale.data[0];
-            rUpload.texCoordScale[1] = batch.texCoordScale.data[1];
-            rUpload.texCoordOffset[0] = batch.texCoordOffset.data[0];
-            rUpload.texCoordOffset[1] = batch.texCoordOffset.data[1];
-            rUpload.material = batch.material;
-            rUpload.pipelineState = batch.pipelineState;
-            qrUploadRasterizedGeometry(instance, &rUpload, nullptr, nullptr);
-            return;
-        }
-
-        QrGeometryUploadInfo upload = {};
-        upload.uniqueID = uniqueId;
-        upload.flags = hasAuthoredNormals ? 0u : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT);
-        upload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
-        upload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-        upload.vertexCount = uint32_t(verts.size());
-        upload.pVertices = verts.data();
-        upload.indexCount = uint32_t(indices.size());
-        upload.pIndices = indices.data();
-        upload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
-        upload.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-        upload.geomMaterial.layerMaterials[0] = material;
-        ApplyEditorMaterial(effectiveParams, PassThroughTypeForSurface(kind), upload);
-        if (!emissionMode.suppressBaseSurfaceEmission)
-        {
-            upload.flags |= QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
-        }
-        upload.transform.matrix[0][0] = 1.0f;
-        upload.transform.matrix[1][1] = 1.0f;
-        upload.transform.matrix[2][2] = 1.0f;
-        EditorMetersGeometry(upload, meterVertices);
-        const QrResult res = qrUploadGeometry(instance, &upload);
-        if (res != QR_SUCCESS)
-        {
-            EmitLog(log, "dynamic decoration upload for '" + matName + "': " +
-                             std::string(qrGetResultDescription(res)));
-        }
-    };
+    DynamicDecorationFrameContext frame;
+    frame.instance = instance;
+    frame.assets = &assets;
+    frame.cam = &cam;
+    frame.timeSeconds = timeSeconds;
+    frame.fallbackMaterial = fallbackMaterial;
+    frame.log = log;
+    frame.palette768 = palette768;
 
     for (size_t i = 0; i < decorations.size(); i++)
     {
-        const EditorModelDecoration &dec = decorations[i];
-        if (!dec.enabled || dec.model.empty())
-        {
-            continue;
-        }
-
-        const EditorPreviewModel *model =
-            GetOrLoadDecorationModel(dec.model, assets, palette768, nullptr);
-        if (model == nullptr)
-        {
-            continue;
-        }
-
-        const bool liveDrag = (int32_t(i) == liveDynamicDecorationIndex);
-        const bool isAnimated = dec.animate && EditorDecorationModelCanAnimate(*model, dec.frame);
-        if (!liveDrag && !isAnimated)
-        {
-            continue;
-        }
-
-        const EditorDecorationPoseRef pose = ResolveEditorDecorationPose(
-            dec, *model, double(timeSeconds), uint32_t(i + 1u), !isAnimated);
-        if (!pose.valid)
-        {
-            continue;
-        }
-
-        const uint32_t cluster = ResolveDecorationVertexCluster(scene, dec.origin);
-        const uint32_t aliasInstanceId = m_baseMaxAliasInstanceId + 1u + uint32_t(i);
-
-        if (model->hasMultiSections && pose.sections != nullptr && !pose.sections->empty())
-        {
-            const auto resolveOverlayMat = [&](const std::string &imageName, bool clampMap,
-                                               bool cleanAdditiveBlack, bool addScreenEmission) {
-                const std::vector<const std::vector<EditorTexture> *> extraLists = {
-                    &model->surfaceTextures,
-                    &model->skins,
-                };
-                const EditorOverlayMaterialRequest request{
-                    imageName, clampMap, cleanAdditiveBlack, addScreenEmission, &extraLists,
-                };
-                return overlayCache.GetOverlayStageMaterial(instance, assets, scene, request);
-            };
-
-            for (size_t s = 0; s < pose.sections->size(); s++)
-            {
-                const EditorPreviewModelSection &sec = (*pose.sections)[s];
-                if (sec.vertices.empty() || sec.indices.empty())
-                {
-                    continue;
-                }
-                const std::string matName = ResolveDecorationSectionMatName(*model, sec, dec.skin);
-                if (!matName.empty() && model->hiddenMaterials.count(LowerAsciiRuntime(matName)) != 0u)
-                {
-                    continue;
-                }
-                const int32_t matIdx = materials.IndexOf(matName);
-                const EditorMaterialParams params =
-                    (matIdx >= 0 && size_t(matIdx) < materials.Count()) ? materials.At(size_t(matIdx))
-                                                                        : EditorMaterialParams{};
-                if (!params.enabled)
-                {
-                    continue;
-                }
-
-                TransformDecorationVertices(dec, pose.center, sec.vertices, cluster, worldVerts);
-                worldIndices = sec.indices;
-
-                const EditorWaveDeformParams deform{
-                    sec.deformWave, sec.deformSpread, sec.deformBase,
-                    sec.deformAmplitude, sec.deformPhase, sec.deformFrequency,
-                };
-                DeformEditorWaveVertices(worldVerts, deform, timeSeconds);
-
-                const bool baseDisabled = sec.baseStageIndex < sec.stages.size() &&
-                                          sec.baseStageIndex < 32u &&
-                                          ((params.disabledStagesMask >> sec.baseStageIndex) & 1u) != 0u;
-                const bool promoteToTraced =
-                    sec.isNonTracedOverlay && EditorMaterialPromotesOverlayToTraced(params);
-
-                if ((!sec.isNonTracedOverlay || promoteToTraced) && !baseDisabled)
-                {
-                    std::vector<QrVertex> tracedVerts = worldVerts;
-                    std::vector<uint32_t> tracedIndices = worldIndices;
-                    if (sec.twoSided)
-                    {
-                        AppendTwoSidedBackfaces(tracedVerts, tracedIndices);
-                    }
-                    const bool isEnvBase = sec.baseStageIndex < sec.stages.size() &&
-                                           sec.stages[sec.baseStageIndex].isEnvironment;
-                    const uint64_t uid = 0x60000000ull + (uint64_t(i) << 8) + uint64_t(s & 0xFFu);
-                    uploadSectionGeometry(
-                        uid, aliasInstanceId, matName, params,
-                        sec.alphaTested ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque,
-                        sec.hasAuthoredNormals, isEnvBase, tracedVerts, tracedIndices);
-
-                    if (DecorationSectionHasEnabledUnderlay(sec, params.disabledStagesMask))
-                    {
-                        const QrMaterial backingMat = overlayCache.GetCutoutBackingMaterial(instance);
-                        if (backingMat != QR_NO_MATERIAL)
-                        {
-                            std::vector<QrVertex> backingVerts = tracedVerts;
-                            OffsetEditorVerticesAlongSmoothNormals(backingVerts, tracedIndices, -1.6f);
-                            QrGeometryUploadInfo backingUpload = {};
-                            backingUpload.uniqueID =
-                                0x61000000ull + (uint64_t(i) << 8) + uint64_t(s & 0xFFu);
-                            backingUpload.flags =
-                                (sec.hasAuthoredNormals
-                                     ? 0u
-                                     : uint32_t(QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT)) |
-                                uint32_t(QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT);
-                            backingUpload.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
-                            backingUpload.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-                            backingUpload.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-                            backingUpload.vertexCount = uint32_t(backingVerts.size());
-                            backingUpload.pVertices = backingVerts.data();
-                            backingUpload.indexCount = uint32_t(tracedIndices.size());
-                            backingUpload.pIndices = tracedIndices.data();
-                            backingUpload.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
-                            backingUpload.layerBlendingTypes[0] =
-                                QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-                            backingUpload.texCoordScale[0] = 1.0f;
-                            backingUpload.texCoordScale[1] = 1.0f;
-                            backingUpload.defaultRoughness = 0.9f;
-                            backingUpload.geomMaterial.layerMaterials[0] = backingMat;
-                            backingUpload.transform.matrix[0][0] = 1.0f;
-                            backingUpload.transform.matrix[1][1] = 1.0f;
-                            backingUpload.transform.matrix[2][2] = 1.0f;
-                            EditorMetersGeometry(backingUpload, meterVertices);
-                            qrUploadGeometry(instance, &backingUpload);
-                        }
-                    }
-                }
-
-                if (sec.usesOverlay && !sec.stages.empty())
-                {
-                    std::vector<QrVertex> overlayVerts = worldVerts;
-                    std::vector<uint32_t> overlayIndices = worldIndices;
-                    DeformEditorAutoSpriteVertices(overlayVerts, overlayIndices, sec.autoSprite,
-                                                   sec.autoSprite2, cam);
-                    EditorOverlayUploadInput ovInput;
-                    ovInput.cutoutUnderlay = sec.cutoutFrameUnderlay;
-                    ovInput.tracedBase = sec.tracedBase;
-                    ovInput.metallicEnvBase = sec.metallicEnvBase;
-                    ovInput.suppressEnvironmentStages =
-                        params.mirror && params.type == EditorMaterialType::None;
-                    ovInput.promotedOverlayToTraced = promoteToTraced;
-                    ovInput.twoSided = sec.twoSided;
-                    ovInput.surfaceLight = sec.surfaceLight;
-                    ovInput.colorScale = params.baseFactor;
-                    ovInput.alphaScale =
-                        (params.type == EditorMaterialType::Glass) ? params.transparency : 1.0f;
-                    ovInput.disabledStagesMask = params.disabledStagesMask;
-                    ovInput.baseStageIndex = sec.baseStageIndex;
-                    ovInput.firstStage =
-                        (sec.tracedBase && sec.baseStageIndex < sec.stages.size())
-                            ? (sec.baseStageIndex + 1u)
-                            : 0u;
-                    ovInput.endStage = sec.stages.size();
-                    ovInput.stages = &sec.stages;
-                    ovInput.vertices = &overlayVerts;
-                    ovInput.indices = &overlayIndices;
-                    UploadEditorOverlayStageSet(instance, ovInput, cam, timeSeconds,
-                                                resolveOverlayMat);
-                }
-            }
-        }
-        else if (!model->skins.empty() && pose.vertices != nullptr && pose.indices != nullptr &&
-                 !pose.vertices->empty() && !pose.indices->empty())
-        {
-            const size_t skinIdx =
-                std::clamp<size_t>(size_t(std::max(0, dec.skin)), 0, model->skins.size() - 1);
-            const std::string &matName = model->skins[skinIdx].name;
-            const int32_t matIdx = materials.IndexOf(matName);
-            const EditorMaterialParams params =
-                (matIdx >= 0 && size_t(matIdx) < materials.Count()) ? materials.At(size_t(matIdx))
-                                                                    : EditorMaterialParams{};
-            if (!params.enabled)
-            {
-                continue;
-            }
-
-            TransformDecorationVertices(dec, pose.center, *pose.vertices, cluster, worldVerts);
-            const uint64_t uid = 0x60000000ull + (uint64_t(i) << 8);
-            uploadSectionGeometry(
-                uid, aliasInstanceId, matName, params,
-                model->holey ? EditorSurfaceKind::Fence : EditorSurfaceKind::Opaque, true, false,
-                worldVerts, *pose.indices);
-        }
+        UploadDynamicDecorationInstance(frame, decorations[i], i);
     }
 }

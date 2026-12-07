@@ -62,10 +62,13 @@ std::string DescribeEditorUndoChange(const EditorUndoState &prev, const EditorUn
           "Effects" },
         { prev.particleEmitters != next.particleEmitters || prev.vectorFields != next.vectorFields,
           "Particles" },
+        { prev.localLightVolumes != next.localLightVolumes ||
+              prev.hasSavedLocalVolumes != next.hasSavedLocalVolumes,
+          "Local Volumes" },
         { SkyOrSettingsDiffer(prev, next), "Sky & Settings" },
     };
 
-    const char *matches[6] = {};
+    const char *matches[7] = {};
     size_t matchCount = 0;
 
     for (const CategoryCheck &check : checks)

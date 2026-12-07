@@ -2701,8 +2701,8 @@ std::vector<int32_t> FilterValidUndoIndices(const std::vector<int32_t> &indices,
 bool EditorApp::IsUndoGestureInProgress() const
 {
     return ImGui::IsAnyItemActive() || m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
-           m_particleGizmo.dragging || m_decorGizmoDragging || m_decorGrabDragging ||
-           m_placingSun;
+           m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_decorGizmoDragging ||
+           m_decorGrabDragging || m_placingSun;
 }
 
 void EditorApp::CancelActiveViewportDrags()
@@ -2710,6 +2710,7 @@ void EditorApp::CancelActiveViewportDrags()
     FinishGizmoDrag(false);
     FinishLightGrab(false);
     FinishEffectGizmoDrag(false);
+    FinishLocalVolumeGizmoDrag(false);
     FinishParticleGizmoDrag(false);
     FinishDecorationGizmoDrag(false);
     FinishDecorationGrab(false);
@@ -2750,6 +2751,8 @@ EditorUndoSnapshot EditorApp::CaptureUndoSnapshot() const
     snap.state.vectorFields = m_runtime.vectorFields;
     snap.state.decorations = m_runtime.decorations;
     snap.state.hasSavedDecorations = m_runtime.hasSavedDecorations;
+    snap.state.localLightVolumes = m_localLightVolumes;
+    snap.state.hasSavedLocalVolumes = m_runtime.hasSavedLocalVolumes;
 
     snap.selection.selectedMaterial = m_selectedMaterial;
     snap.selection.selectedLight = m_selectedLight;
@@ -2760,6 +2763,7 @@ EditorUndoSnapshot EditorApp::CaptureUndoSnapshot() const
     snap.selection.selectedParticleEmitter = m_selectedParticleEmitter;
     snap.selection.selectedVectorField = m_selectedVectorField;
     snap.selection.selectedDecoration = m_selectedDecoration;
+    snap.selection.selectedLocalVolume = m_selectedLocalVolume;
     return snap;
 }
 
@@ -2809,14 +2813,65 @@ void EditorApp::RebuildDirtyFlagsAfterUndo()
     m_sessionDirty = !m_touchedMaterials.empty() || m_levelTouched || m_modelsTouched || systemDirty;
 }
 
+void EditorApp::RestoreUndoSelectionAndClearHover(const EditorUndoSelection &selection)
+{
+    const int32_t defaultMat = m_materials.Empty() ? -1 : 0;
+    m_selectedMaterial =
+        ClampUndoIndex(selection.selectedMaterial, m_materials.Count(), defaultMat);
+    m_selectedLights = FilterValidUndoIndices(selection.selectedLights, m_scene.lights.size());
+    const int32_t lightFallback = m_selectedLights.empty() ? -1 : m_selectedLights.front();
+    m_selectedLight =
+        ClampUndoIndex(selection.selectedLight, m_scene.lights.size(), lightFallback);
+    m_selectedCustomLights =
+        FilterValidUndoIndices(selection.selectedCustomLights, m_customLights.size());
+    const int32_t customFallback =
+        m_selectedCustomLights.empty() ? -1 : m_selectedCustomLights.front();
+    m_selectedCustomLight =
+        ClampUndoIndex(selection.selectedCustomLight, m_customLights.size(), customFallback);
+    SyncPrimaryLightSelection();
+
+    m_selectedEffect = ClampUndoIndex(selection.selectedEffect, m_levelEffects.size());
+    m_selectedParticleEmitter =
+        ClampUndoIndex(selection.selectedParticleEmitter, m_runtime.particleEmitters.size());
+    m_selectedVectorField =
+        ClampUndoIndex(selection.selectedVectorField, m_runtime.vectorFields.size());
+    m_selectedDecoration =
+        ClampUndoIndex(selection.selectedDecoration, m_runtime.decorations.size());
+    m_selectedLocalVolume =
+        ClampUndoIndex(selection.selectedLocalVolume, m_localLightVolumes.size());
+
+    if (m_selectedSurface >= int32_t(m_scene.surfaces.size()))
+    {
+        m_selectedSurface = -1;
+        m_selectedFace = -1;
+    }
+
+    m_hoverSurface = -1;
+    m_hoverFace = -1;
+    m_hoverLight = -1;
+    m_hoverCustomLight = -1;
+    m_hoverEffect = -1;
+    m_hoverEffectGizmoAxis = -1;
+    m_hoverDecoration = -1;
+    m_hoverDecorGizmoPart = EditorGizmoPart::None;
+    m_hoverDecorGizmoAxis = -1;
+    m_hoverLocalVolume = -1;
+    m_hoverLocalVolumeGizmoHandle = -1;
+}
+
 void EditorApp::ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot)
 {
     CancelActiveViewportDrags();
 
-    const bool decorationsChanged = m_runtime.decorations != snapshot.state.decorations ||
-                                    m_runtime.hasSavedDecorations != snapshot.state.hasSavedDecorations;
-    const bool particlesChanged = m_runtime.particleEmitters != snapshot.state.particleEmitters ||
-                                  m_runtime.vectorFields != snapshot.state.vectorFields;
+    const bool decorationsChanged =
+        m_runtime.decorations != snapshot.state.decorations ||
+        m_runtime.hasSavedDecorations != snapshot.state.hasSavedDecorations;
+    const bool particlesChanged =
+        m_runtime.particleEmitters != snapshot.state.particleEmitters ||
+        m_runtime.vectorFields != snapshot.state.vectorFields;
+    const bool localVolumesChanged =
+        m_localLightVolumes != snapshot.state.localLightVolumes ||
+        m_runtime.hasSavedLocalVolumes != snapshot.state.hasSavedLocalVolumes;
 
     m_runtime.decorations = snapshot.state.decorations;
     m_runtime.hasSavedDecorations = snapshot.state.hasSavedDecorations;
@@ -2846,14 +2901,21 @@ void EditorApp::ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot)
     m_runtime.hasSavedEffects = snapshot.state.hasSavedEffects;
     m_runtime.particleEmitters = snapshot.state.particleEmitters;
     m_runtime.vectorFields = snapshot.state.vectorFields;
+    m_localLightVolumes = snapshot.state.localLightVolumes;
+    m_runtime.hasSavedLocalVolumes = snapshot.state.hasSavedLocalVolumes;
 
     if (particlesChanged)
     {
         m_runtime.particlesDirty = true;
     }
+    if (localVolumesChanged)
+    {
+        m_runtime.mediumVolumesDirty = true;
+    }
 
     if (materialsChanged || decorationsChanged)
     {
+        m_runtime.mediumVolumesDirty = true;
         m_materialsChanged = false;
         m_decorationsChanged = false;
         if (m_instance != nullptr)
@@ -2872,46 +2934,7 @@ void EditorApp::ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot)
     }
 
     RebuildDirtyFlagsAfterUndo();
-
-    const int32_t defaultMat = m_materials.Empty() ? -1 : 0;
-    m_selectedMaterial =
-        ClampUndoIndex(snapshot.selection.selectedMaterial, m_materials.Count(), defaultMat);
-    m_selectedLights =
-        FilterValidUndoIndices(snapshot.selection.selectedLights, m_scene.lights.size());
-    const int32_t lightFallback = m_selectedLights.empty() ? -1 : m_selectedLights.front();
-    m_selectedLight =
-        ClampUndoIndex(snapshot.selection.selectedLight, m_scene.lights.size(), lightFallback);
-    m_selectedCustomLights =
-        FilterValidUndoIndices(snapshot.selection.selectedCustomLights, m_customLights.size());
-    const int32_t customFallback =
-        m_selectedCustomLights.empty() ? -1 : m_selectedCustomLights.front();
-    m_selectedCustomLight = ClampUndoIndex(snapshot.selection.selectedCustomLight,
-                                           m_customLights.size(), customFallback);
-    SyncPrimaryLightSelection();
-
-    m_selectedEffect = ClampUndoIndex(snapshot.selection.selectedEffect, m_levelEffects.size());
-    m_selectedParticleEmitter = ClampUndoIndex(snapshot.selection.selectedParticleEmitter,
-                                               m_runtime.particleEmitters.size());
-    m_selectedVectorField =
-        ClampUndoIndex(snapshot.selection.selectedVectorField, m_runtime.vectorFields.size());
-    m_selectedDecoration =
-        ClampUndoIndex(snapshot.selection.selectedDecoration, m_runtime.decorations.size());
-
-    if (m_selectedSurface >= int32_t(m_scene.surfaces.size()))
-    {
-        m_selectedSurface = -1;
-        m_selectedFace = -1;
-    }
-
-    m_hoverSurface = -1;
-    m_hoverFace = -1;
-    m_hoverLight = -1;
-    m_hoverCustomLight = -1;
-    m_hoverEffect = -1;
-    m_hoverEffectGizmoAxis = -1;
-    m_hoverDecoration = -1;
-    m_hoverDecorGizmoPart = EditorGizmoPart::None;
-    m_hoverDecorGizmoAxis = -1;
+    RestoreUndoSelectionAndClearHover(snapshot.selection);
 }
 
 void EditorApp::RequestUndo()
@@ -2932,51 +2955,21 @@ void EditorApp::RequestRedo()
     m_pendingUndoDelta++;
 }
 
-void EditorApp::ProcessPendingUndoRedo()
+void EditorApp::FlushPendingSceneUpdatesIfDirty()
 {
-    if (!m_sceneLoaded)
+    if (m_materialsChanged || m_decorationsChanged)
     {
-        m_pendingUndoDelta = 0;
-        return;
+        FlushPendingSceneUpdates();
     }
+}
 
-    if (m_undoResetPending && !IsUndoGestureInProgress())
-    {
-        if (m_materialsChanged || m_decorationsChanged)
-        {
-            FlushPendingSceneUpdates();
-        }
-        m_undoResetPending = false;
-        ResetUndoHistory();
-    }
-
-    if (m_pendingUndoDelta == 0)
-    {
-        return;
-    }
-
-    if (IsUndoGestureInProgress())
-    {
-        m_pendingUndoDelta = 0;
-        return;
-    }
-
-    const int32_t requestedDelta = m_pendingUndoDelta;
-    m_pendingUndoDelta = 0;
-
-    if (requestedDelta < 0)
-    {
-        if (m_materialsChanged || m_decorationsChanged)
-        {
-            FlushPendingSceneUpdates();
-        }
-        CommitPendingUndoSnapshotIfNeeded();
-    }
-
+const EditorUndoSnapshot *EditorApp::StepUndoHistory(int32_t requestedDelta,
+                                                     std::string &outLabel,
+                                                     int32_t &outStepsDone)
+{
     const bool isRedo = requestedDelta > 0;
     const EditorUndoSnapshot *target = nullptr;
-    std::string lastLabel;
-    int32_t stepsDone = 0;
+    outStepsDone = 0;
 
     for (int32_t i = 0; i < std::abs(requestedDelta); i++)
     {
@@ -2988,19 +2981,55 @@ void EditorApp::ProcessPendingUndoRedo()
             break;
         }
         target = step;
-        lastLabel = std::move(stepLabel);
-        stepsDone++;
+        outLabel = std::move(stepLabel);
+        outStepsDone++;
     }
+    return target;
+}
+
+void EditorApp::ProcessPendingUndoRedo()
+{
+    if (!m_sceneLoaded)
+    {
+        m_pendingUndoDelta = 0;
+        return;
+    }
+
+    if (m_undoResetPending && !IsUndoGestureInProgress())
+    {
+        FlushPendingSceneUpdatesIfDirty();
+        m_undoResetPending = false;
+        ResetUndoHistory();
+    }
+
+    if (m_pendingUndoDelta == 0 || IsUndoGestureInProgress())
+    {
+        m_pendingUndoDelta = 0;
+        return;
+    }
+
+    const int32_t requestedDelta = m_pendingUndoDelta;
+    m_pendingUndoDelta = 0;
+
+    if (requestedDelta < 0)
+    {
+        FlushPendingSceneUpdatesIfDirty();
+        CommitPendingUndoSnapshotIfNeeded();
+    }
+
+    std::string lastLabel;
+    int32_t stepsDone = 0;
+    const EditorUndoSnapshot *target = StepUndoHistory(requestedDelta, lastLabel, stepsDone);
+    const std::string actionVerb = (requestedDelta > 0) ? "Redo" : "Undo";
 
     if (target == nullptr)
     {
-        Notify(isRedo ? "Nothing to redo" : "Nothing to undo");
+        Notify((requestedDelta > 0) ? "Nothing to redo" : "Nothing to undo");
         return;
     }
 
     ApplyUndoSnapshot(*target);
 
-    const std::string actionVerb = isRedo ? "Redo" : "Undo";
     const std::string summary =
         stepsDone == 1 ? lastLabel : (std::to_string(stepsDone) + " steps");
     PrintMessage(("history: " + actionVerb + " " + summary + " (" +
@@ -3574,6 +3603,38 @@ void EditorApp::HandleMouseButtonEvent(const EditorEvent &event)
     }
 }
 
+void EditorApp::HandleModeCopyShortcut()
+{
+    if (m_editorMode == EditorMode::Light)
+    {
+        CopySelectedLights();
+    }
+    else if (m_editorMode == EditorMode::Effects)
+    {
+        CopySelectedEffect();
+    }
+    else if (m_editorMode == EditorMode::Decorations)
+    {
+        CopySelectedDecoration();
+    }
+}
+
+void EditorApp::HandleModePasteShortcut()
+{
+    if (m_editorMode == EditorMode::Light)
+    {
+        PasteCopiedLights();
+    }
+    else if (m_editorMode == EditorMode::Effects)
+    {
+        PasteCopiedEffect();
+    }
+    else if (m_editorMode == EditorMode::Decorations)
+    {
+        PasteCopiedDecoration();
+    }
+}
+
 void EditorApp::HandleModeCtrlShortcut(EditorKey key)
 {
     if (!m_sceneLoaded)
@@ -3589,29 +3650,44 @@ void EditorApp::HandleModeCtrlShortcut(EditorKey key)
     {
         RequestPlayLevel();
     }
-    else if (key == EditorKey::C && m_editorMode == EditorMode::Light)
+    else if (key == EditorKey::C)
     {
-        CopySelectedLights();
+        HandleModeCopyShortcut();
     }
-    else if (key == EditorKey::V && m_editorMode == EditorMode::Light)
+    else if (key == EditorKey::V)
     {
-        PasteCopiedLights();
+        HandleModePasteShortcut();
     }
-    else if (key == EditorKey::C && m_editorMode == EditorMode::Effects)
+}
+
+bool EditorApp::HasActiveViewportDrag() const
+{
+    return m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
+           m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_decorGizmoDragging ||
+           m_decorGrabDragging || m_placingSun || m_marqueePending || m_marqueeDragging;
+}
+
+void EditorApp::HandleUndoRedoShortcut(bool shift)
+{
+    if (!m_sceneLoaded || HasModalOpen())
     {
-        CopySelectedEffect();
+        return;
     }
-    else if (key == EditorKey::V && m_editorMode == EditorMode::Effects)
+    if (HasActiveViewportDrag())
     {
-        PasteCopiedEffect();
+        CancelActiveViewportDrags();
+        return;
     }
-    else if (key == EditorKey::C && m_editorMode == EditorMode::Decorations)
+    if (!ImGui::IsAnyItemActive())
     {
-        CopySelectedDecoration();
-    }
-    else if (key == EditorKey::V && m_editorMode == EditorMode::Decorations)
-    {
-        PasteCopiedDecoration();
+        if (shift)
+        {
+            RequestRedo();
+        }
+        else
+        {
+            RequestUndo();
+        }
     }
 }
 
@@ -3620,28 +3696,7 @@ void EditorApp::HandleCtrlShortcut(EditorKey key, bool shift)
     switch (key)
     {
     case EditorKey::Z:
-        if (m_sceneLoaded && !HasModalOpen())
-        {
-            const bool dragActive =
-                m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
-                m_particleGizmo.dragging || m_decorGizmoDragging || m_decorGrabDragging ||
-                m_placingSun || m_marqueePending || m_marqueeDragging;
-            if (dragActive)
-            {
-                CancelActiveViewportDrags();
-            }
-            else if (!ImGui::IsAnyItemActive())
-            {
-                if (shift)
-                {
-                    RequestRedo();
-                }
-                else
-                {
-                    RequestUndo();
-                }
-            }
-        }
+        HandleUndoRedoShortcut(shift);
         break;
     case EditorKey::O:
         OpenLevelBrowserDialog();
@@ -3689,6 +3744,12 @@ void EditorApp::HandleUnmodifiedEditorKey(EditorKey key)
     }
 }
 
+bool EditorApp::CanDispatchCtrlShortcut(bool ctrl, bool alt) const
+{
+    return ctrl && !alt && !m_ui.WantsTextInput() && m_sessionPrompt == 0 &&
+           m_resetPrompt == 0 && m_regenPrompt == 0;
+}
+
 void EditorApp::HandleKeyEvent(const EditorEvent &event)
 {
     const size_t keyIndex = size_t(event.key);
@@ -3712,16 +3773,14 @@ void EditorApp::HandleKeyEvent(const EditorEvent &event)
     const bool ctrl = event.modifiers.ctrl || m_keys[size_t(EditorKey::Ctrl)];
     const bool shift = event.modifiers.shift || m_keys[size_t(EditorKey::Shift)];
     const bool alt = event.modifiers.alt || m_keys[size_t(EditorKey::Alt)];
-    const bool wantsText = m_ui.WantsTextInput();
-    const bool hasPrompt = m_sessionPrompt != 0 || m_resetPrompt != 0 || m_regenPrompt != 0;
 
-    if (ctrl && !alt && !wantsText && !hasPrompt)
+    if (CanDispatchCtrlShortcut(ctrl, alt))
     {
         HandleCtrlShortcut(event.key, shift);
         return;
     }
 
-    if (!wantsText && !HasModalOpen() && m_sceneLoaded)
+    if (!m_ui.WantsTextInput() && !HasModalOpen() && m_sceneLoaded)
     {
         HandleUnmodifiedEditorKey(event.key);
     }
@@ -5594,18 +5653,66 @@ void EditorApp::ResolveMaterialModePick(const EditorFacePick &facePick)
     }
 }
 
+bool EditorApp::HasPickableSceneContent() const
+{
+    return !m_scene.surfaces.empty() || !m_scene.lights.empty() || !m_customLights.empty() ||
+           !m_levelEffects.empty() || !m_runtime.particleEmitters.empty() ||
+           !m_runtime.decorations.empty();
+}
+
+bool EditorApp::TryPickDecorationMaterial(const EditorFacePick &facePick, const float direction[3])
+{
+    if (m_editorMode != EditorMode::Material || m_runtime.decorations.empty())
+    {
+        return false;
+    }
+
+    float decDist = 0.0f;
+    const int32_t decIdx = PickEditorDecorationBounds(
+        m_runtime.decorations, m_scene.aliasInstances, m_cameraPosition, direction, decDist);
+    const float faceDist = (facePick.surface >= 0) ? facePick.distance : 1.0e30f;
+    if (decIdx < 0 || decDist >= faceDist)
+    {
+        return false;
+    }
+
+    const EditorAliasInstance *inst = FindAliasInstanceForDecoration(decIdx);
+    if (inst == nullptr || inst->textureName.empty())
+    {
+        return false;
+    }
+
+    const int32_t matIdx = m_materials.IndexOf(inst->textureName);
+    if (matIdx < 0)
+    {
+        return false;
+    }
+
+    m_selectedSurface = -1;
+    m_selectedFace = -1;
+    m_selectedLight = -1;
+    m_selectedCustomLight = -1;
+    m_selectedLights.clear();
+    m_selectedCustomLights.clear();
+    m_selectedMaterial = matIdx;
+    m_hasPickPoint = true;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        m_pickPoint[axis] = m_cameraPosition[axis] + direction[axis] * decDist;
+    }
+    m_pickCluster = ResolveEditorLightCluster(m_scene, m_pickPoint);
+    PrintMessage(("pick: decoration material " + inst->textureName).c_str(), this);
+    return true;
+}
+
 void EditorApp::Pick()
 {
-    if (m_choosingMode ||
-        (m_scene.surfaces.empty() && m_scene.lights.empty() && m_customLights.empty() &&
-         m_levelEffects.empty() && m_runtime.particleEmitters.empty() &&
-         m_runtime.decorations.empty()))
+    if (m_choosingMode || !HasPickableSceneContent())
     {
         return;
     }
 
     float direction[3] = {};
-
     if (!CursorDirection(direction))
     {
         return;
@@ -5613,44 +5720,10 @@ void EditorApp::Pick()
 
     const EditorFacePick facePick =
         PickSceneFace(m_scene, m_cameraPosition, direction, &m_materials);
-
-    if (TryHandleModeSpecificPick(facePick, direction))
+    if (TryHandleModeSpecificPick(facePick, direction) ||
+        TryPickDecorationMaterial(facePick, direction))
     {
         return;
-    }
-
-    if (m_editorMode == EditorMode::Material && !m_runtime.decorations.empty())
-    {
-        float decDist = 0.0f;
-        const int32_t decIdx = PickEditorDecorationBounds(
-            m_runtime.decorations, m_scene.aliasInstances, m_cameraPosition, direction, decDist);
-        const float faceDist = (facePick.surface >= 0) ? facePick.distance : 1.0e30f;
-        if (decIdx >= 0 && decDist < faceDist)
-        {
-            const EditorAliasInstance *inst = FindAliasInstanceForDecoration(decIdx);
-            if (inst != nullptr && !inst->textureName.empty())
-            {
-                const int32_t matIdx = m_materials.IndexOf(inst->textureName);
-                if (matIdx >= 0)
-                {
-                    m_selectedSurface = -1;
-                    m_selectedFace = -1;
-                    m_selectedLight = -1;
-                    m_selectedCustomLight = -1;
-                    m_selectedLights.clear();
-                    m_selectedCustomLights.clear();
-                    m_selectedMaterial = matIdx;
-                    m_hasPickPoint = true;
-                    for (int axis = 0; axis < 3; axis++)
-                    {
-                        m_pickPoint[axis] = m_cameraPosition[axis] + direction[axis] * decDist;
-                    }
-                    m_pickCluster = ResolveEditorLightCluster(m_scene, m_pickPoint);
-                    PrintMessage(("pick: decoration material " + inst->textureName).c_str(), this);
-                    return;
-                }
-            }
-        }
     }
 
     ResolveMaterialModePick(facePick);
@@ -6041,6 +6114,15 @@ void EditorApp::DrawViewportMarquee(ImDrawList *draw, float width, float height)
     draw->PopClipRect();
 }
 
+const char *EditorApp::ResolveActiveViewportDragHint() const
+{
+    return ActiveViewportDragHint(
+        m_grabDragging || m_decorGrabDragging,
+        m_gizmoDragging || m_effectGizmoDragging || m_particleGizmo.dragging ||
+            m_decorGizmoDragging,
+        IsModelOrbitMode());
+}
+
 void EditorApp::DrawViewportOverlay()
 {
     if (m_clientWidth == 0 || m_clientHeight == 0)
@@ -6065,11 +6147,7 @@ void EditorApp::DrawViewportOverlay()
         DrawViewportKeyHints(draw, height, m_notifyActive);
     }
 
-    const char *dragLine = ActiveViewportDragHint(
-        m_grabDragging || m_decorGrabDragging,
-        m_gizmoDragging || m_effectGizmoDragging || m_particleGizmo.dragging ||
-            m_decorGizmoDragging,
-        IsModelOrbitMode());
+    const char *dragLine = ResolveActiveViewportDragHint();
     if (dragLine != nullptr)
     {
         const float padding = 14.0f * EditorGuiScale();
@@ -9274,9 +9352,15 @@ void EditorApp::LoadModelsSession()
     }
 
     const uint8_t *pal = m_palette.size() >= 768 ? m_palette.data() : nullptr;
-    m_runtime.ApplyDecorationsDocument(
-        m_modelsDocument, m_sessionPaths.level, m_assets, pal, &m_materialsDocument,
-        &m_baseMaterialsDocument, m_instance, [this](const char *msg) { PrintMessage(msg, this); });
+    const EditorDecorationBuildContext decBuildCtx{
+        m_instance,
+        pal,
+        &m_materialsDocument,
+        &m_baseMaterialsDocument,
+        [this](const char *msg) { PrintMessage(msg, this); },
+    };
+    m_runtime.ApplyDecorationsDocument(m_modelsDocument, m_sessionPaths.level, m_assets,
+                                       decBuildCtx);
     m_selectedDecoration = -1;
     m_hoverDecoration = -1;
     m_decorPlacing = false;
@@ -10639,7 +10723,7 @@ void EditorApp::RequestExit()
     RequestSessionAction(PendingSessionAction::Exit);
 }
 
-void EditorApp::DrawSessionBar()
+void EditorApp::LatchSessionFingerprints()
 {
     // The latch runs the comparison only until the level is first edited: after that the flag is
     // the answer, and a save or a discard is what clears it.
@@ -10655,23 +10739,31 @@ void EditorApp::DrawSessionBar()
         m_sessionDirty = true;
         PrintMessage(("session: models " + m_sessionPaths.level + " touched").c_str(), this);
     }
+}
 
+std::string EditorApp::FormatSessionBarState() const
+{
     std::string state = m_sessionDirty ? "unsaved" : "clean";
-
     if (!m_touchedMaterials.empty())
     {
         state += ", " + std::to_string(m_touchedMaterials.size()) + " touched";
     }
-
     if (m_levelTouched)
     {
         state += ", level " + m_sessionPaths.level;
     }
-
     if (m_modelsTouched)
     {
         state += ", models " + m_sessionPaths.level;
     }
+    return state;
+}
+
+void EditorApp::DrawSessionBar()
+{
+    LatchSessionFingerprints();
+
+    const std::string state = FormatSessionBarState();
 
     // Only the file name fits the bar; the full path is in the log line the session prints and in
     // the save toast.
@@ -10786,6 +10878,26 @@ int32_t DrawSessionPromptButtons(std::string &buttonRects)
 }
 } // namespace
 
+void EditorApp::DrawSessionPromptDirtyFiles()
+{
+    if (!m_touchedMaterials.empty())
+    {
+        ImGui::TextWrapped("%s", m_sessionPaths.materials.c_str());
+    }
+    if (m_levelTouched || LevelFingerprint() != m_levelFingerprint)
+    {
+        ImGui::TextWrapped("%s", m_sessionPaths.lights.c_str());
+    }
+    if (m_modelsTouched || ModelsFingerprint() != m_modelsFingerprint)
+    {
+        ImGui::TextWrapped("%s", m_sessionPaths.models.c_str());
+    }
+    if (HasUnsavedSystemSettings())
+    {
+        ImGui::TextWrapped("%s", ResolveSystemConfigPath().c_str());
+    }
+}
+
 void EditorApp::DrawSessionPrompt()
 {
     if (m_sessionPrompt == 0)
@@ -10816,22 +10928,7 @@ void EditorApp::DrawSessionPrompt()
     {
         ImGui::TextWrapped("Save unsaved session changes before %s?",
                            PendingActionDescription(m_pendingAction));
-        if (!m_touchedMaterials.empty())
-        {
-            ImGui::TextWrapped("%s", m_sessionPaths.materials.c_str());
-        }
-        if (m_levelTouched || LevelFingerprint() != m_levelFingerprint)
-        {
-            ImGui::TextWrapped("%s", m_sessionPaths.lights.c_str());
-        }
-        if (m_modelsTouched || ModelsFingerprint() != m_modelsFingerprint)
-        {
-            ImGui::TextWrapped("%s", m_sessionPaths.models.c_str());
-        }
-        if (HasUnsavedSystemSettings())
-        {
-            ImGui::TextWrapped("%s", ResolveSystemConfigPath().c_str());
-        }
+        DrawSessionPromptDirtyFiles();
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();

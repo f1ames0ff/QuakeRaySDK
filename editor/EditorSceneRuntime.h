@@ -60,6 +60,15 @@ struct EditorLevelApplyResult
     EditorLevelDocument::ReadResult read;
 };
 
+struct EditorDecorationBuildContext
+{
+    QrInstance instance = nullptr;
+    const uint8_t *palette768 = nullptr;
+    const EditorMaterialsDocument *activeMaterialsDoc = nullptr;
+    const EditorMaterialsDocument *baseMaterialsDoc = nullptr;
+    EditorRuntimeLogFn log;
+};
+
 struct EditorResolvedMediumVolume
 {
     std::string materialName;
@@ -212,10 +221,7 @@ public:
                                                        std::string *outError = nullptr);
     EditorDecorationsDocument::ReadResult ApplyDecorationsDocument(
         const EditorDecorationsDocument &doc, const std::string &levelKey,
-        const EditorAssetSource &assets, const uint8_t *palette768 = nullptr,
-        const EditorMaterialsDocument *activeMaterialsDoc = nullptr,
-        const EditorMaterialsDocument *baseMaterialsDoc = nullptr,
-        QrInstance instance = nullptr, const EditorRuntimeLogFn &log = {});
+        const EditorAssetSource &assets, const EditorDecorationBuildContext &ctx = {});
     void RebuildDecorationSceneGeometry(QrInstance instance, const EditorAssetSource &assets,
                                         const uint8_t *palette768 = nullptr,
                                         const EditorMaterialsDocument *activeMaterialsDoc = nullptr,
@@ -279,6 +285,65 @@ private:
                                size_t surfaceIndex, QrMaterial fallbackMaterial,
                                std::vector<QrVertex> &meterVertices,
                                const EditorRuntimeLogFn &log);
+
+    struct StaticDecorationBatchContext;
+    struct DynamicDecorationFrameContext;
+    struct DynamicDecorationSectionReq;
+
+    int32_t EnsureDecorationTexture(QrInstance instance, const EditorTexture &tex);
+    void EnsureDecorationMaterial(const std::string &matName,
+                                  const EditorMaterialsDocument *activeMaterialsDoc,
+                                  const EditorMaterialsDocument *baseMaterialsDoc);
+    void RegisterDecorationModelAssets(const EditorPreviewModel &model,
+                                       const StaticDecorationBatchContext &ctx);
+    void PopulateDecorationAliasTexture(const EditorModelDecoration &dec,
+                                      const EditorPreviewModel &model,
+                                      const EditorDecorationPoseRef &staticPose,
+                                      const StaticDecorationBatchContext &ctx,
+                                      EditorAliasInstance &alias);
+    bool ResolveEnabledDecorationMaterial(const EditorPreviewModel &model,
+                                          const std::string &matName,
+                                          EditorMaterialParams &outParams) const;
+    int32_t FindDecorationSectionTextureIndex(const std::string &matName) const;
+    void AppendStaticMultiSectionEntry(const EditorModelDecoration &dec,
+                                       const EditorPreviewModel &model,
+                                       const EditorPreviewModelSection &sec,
+                                       StaticDecorationBatchContext &ctx);
+    void AppendStaticSingleSkinDecoration(const EditorModelDecoration &dec,
+                                          const EditorPreviewModel &model,
+                                          const EditorDecorationPoseRef &staticPose,
+                                          StaticDecorationBatchContext &ctx);
+    void AppendStaticDecorationInstance(const EditorModelDecoration &dec, size_t index,
+                                        StaticDecorationBatchContext &ctx);
+    void UploadDynamicDecorationSectionGeometry(const DynamicDecorationFrameContext &frame,
+                                                const DynamicDecorationSectionReq &req,
+                                                std::vector<QrVertex> &meterVertices);
+    void UploadDynamicDecorationCutoutBacking(QrInstance instance, uint64_t backingUid,
+                                              bool hasAuthoredNormals,
+                                              const std::vector<QrVertex> &tracedVerts,
+                                              const std::vector<uint32_t> &tracedIndices,
+                                              std::vector<QrVertex> &meterVertices);
+    void UploadDynamicMultiSectionTracedAndBacking(DynamicDecorationFrameContext &frame,
+                                                   const EditorPreviewModelSection &sec,
+                                                   const std::string &matName,
+                                                   const EditorMaterialParams &params,
+                                                   size_t sectionIndex, bool promoteToTraced);
+    void UploadDynamicMultiSectionOverlay(const DynamicDecorationFrameContext &frame,
+                                          const EditorPreviewModel &model,
+                                          const EditorPreviewModelSection &sec,
+                                          const EditorMaterialParams &params,
+                                          bool promoteToTraced);
+    void UploadDynamicMultiSectionEntry(DynamicDecorationFrameContext &frame,
+                                        const EditorPreviewModel &model,
+                                        const EditorModelDecoration &dec,
+                                        const EditorPreviewModelSection &sec,
+                                        size_t sectionIndex, const float poseCenter[3]);
+    void UploadDynamicSingleSkinDecoration(DynamicDecorationFrameContext &frame,
+                                           const EditorModelDecoration &dec,
+                                           const EditorPreviewModel &model,
+                                           const EditorDecorationPoseRef &pose);
+    void UploadDynamicDecorationInstance(DynamicDecorationFrameContext &frame,
+                                         const EditorModelDecoration &dec, size_t index);
 
     struct DocumentNameIndex
     {

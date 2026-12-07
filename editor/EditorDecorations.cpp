@@ -986,6 +986,69 @@ std::string DescribeEditorDecorationNativeTiming(const EditorPreviewModel &model
     return "Static (1 pose)";
 }
 
+namespace
+{
+EditorDecorationPoseRef ResolveGroupPose(const EditorModelDecoration &dec,
+                                         const EditorPreviewModel &model,
+                                         const EditorPreviewModelFrame &baseFrame,
+                                         double timeSeconds, uint32_t instanceSeed)
+{
+    const size_t count = baseFrame.groupPoses.size();
+    const bool overrideFps = dec.fps > 0.0f;
+    const double overrideStep = overrideFps ? (1.0 / double(dec.fps)) : 0.0;
+
+    double totalDur = 0.0;
+    for (size_t g = 0; g < count; g++)
+    {
+        totalDur +=
+            overrideFps ? overrideStep
+                        : double(std::max(1.0e-4f, baseFrame.groupPoses[g].intervalSeconds));
+    }
+
+    const double syncBase =
+        model.randomSync ? (DeterministicSeedPhase01(instanceSeed) * totalDur) : 0.0;
+    const double wrapped =
+        totalDur > 1.0e-6 ? std::fmod(std::max(0.0, timeSeconds) + syncBase, totalDur) : 0.0;
+
+    size_t chosen = count - 1;
+    double accum = 0.0;
+    for (size_t g = 0; g < count; g++)
+    {
+        accum +=
+            overrideFps ? overrideStep
+                        : double(std::max(1.0e-4f, baseFrame.groupPoses[g].intervalSeconds));
+        if (accum > wrapped)
+        {
+            chosen = g;
+            break;
+        }
+    }
+
+    const EditorPreviewModelGroupPose &pose = baseFrame.groupPoses[chosen];
+    EditorDecorationPoseRef ref;
+    ref.vertices = &pose.vertices;
+    ref.indices = &pose.indices;
+    ref.sections = pose.sections.empty() ? &baseFrame.sections : &pose.sections;
+    std::copy_n(pose.center, 3, ref.center);
+    ref.radius = pose.radius;
+    ref.valid = true;
+    return ref;
+}
+
+size_t ResolveAnimatedFrameIndex(const EditorModelDecoration &dec,
+                                 const EditorPreviewModel &model, double timeSeconds,
+                                 uint32_t instanceSeed)
+{
+    const float defaultFps = model.defaultAnimationFps > 0.0f ? model.defaultAnimationFps : 10.0f;
+    const double fps = dec.fps > 0.0f ? double(dec.fps) : double(defaultFps);
+    const double syncFrames =
+        model.randomSync ? (DeterministicSeedPhase01(instanceSeed) * double(model.frames.size()))
+                         : 0.0;
+    const double step = std::floor(std::max(0.0, timeSeconds) * fps + syncFrames);
+    return size_t(std::fmod(step, double(model.frames.size())));
+}
+} // namespace
+
 EditorDecorationPoseRef ResolveEditorDecorationPose(const EditorModelDecoration &dec,
                                                     const EditorPreviewModel &model,
                                                     double timeSeconds, uint32_t instanceSeed,
@@ -1003,58 +1066,13 @@ EditorDecorationPoseRef ResolveEditorDecorationPose(const EditorModelDecoration 
 
     if (dec.animate && !forceStaticPose && baseFrame.groupPoses.size() > 1)
     {
-        const size_t count = baseFrame.groupPoses.size();
-        const bool overrideFps = dec.fps > 0.0f;
-        const double overrideStep = overrideFps ? (1.0 / double(dec.fps)) : 0.0;
-
-        double totalDur = 0.0;
-        for (size_t g = 0; g < count; g++)
-        {
-            totalDur +=
-                overrideFps ? overrideStep : double(std::max(1.0e-4f, baseFrame.groupPoses[g].intervalSeconds));
-        }
-
-        const double syncBase =
-            model.randomSync ? (DeterministicSeedPhase01(instanceSeed) * totalDur) : 0.0;
-        const double wrapped =
-            totalDur > 1.0e-6 ? std::fmod(std::max(0.0, timeSeconds) + syncBase, totalDur) : 0.0;
-
-        size_t chosen = count - 1;
-        double accum = 0.0;
-        for (size_t g = 0; g < count; g++)
-        {
-            accum +=
-                overrideFps ? overrideStep : double(std::max(1.0e-4f, baseFrame.groupPoses[g].intervalSeconds));
-            if (accum > wrapped)
-            {
-                chosen = g;
-                break;
-            }
-        }
-
-        const EditorPreviewModelGroupPose &pose = baseFrame.groupPoses[chosen];
-        ref.vertices = &pose.vertices;
-        ref.indices = &pose.indices;
-        ref.sections = pose.sections.empty() ? &baseFrame.sections : &pose.sections;
-        std::copy_n(pose.center, 3, ref.center);
-        ref.radius = pose.radius;
-        ref.valid = true;
-        return ref;
+        return ResolveGroupPose(dec, model, baseFrame, timeSeconds, instanceSeed);
     }
 
-    size_t frameIdx = baseFrameIdx;
-    if (dec.animate && !forceStaticPose && model.frames.size() > 1)
-    {
-        const double fps = dec.fps > 0.0f
-                               ? double(dec.fps)
-                               : double(model.defaultAnimationFps > 0.0f ? model.defaultAnimationFps
-                                                                         : 10.0f);
-        const double syncFrames =
-            model.randomSync ? (DeterministicSeedPhase01(instanceSeed) * double(model.frames.size()))
-                             : 0.0;
-        const double step = std::floor(std::max(0.0, timeSeconds) * fps + syncFrames);
-        frameIdx = size_t(std::fmod(step, double(model.frames.size())));
-    }
+    const bool animateFrames = dec.animate && !forceStaticPose && model.frames.size() > 1;
+    const size_t frameIdx =
+        animateFrames ? ResolveAnimatedFrameIndex(dec, model, timeSeconds, instanceSeed)
+                      : baseFrameIdx;
 
     const EditorPreviewModelFrame &fr = model.frames[frameIdx];
     ref.vertices = &fr.vertices;

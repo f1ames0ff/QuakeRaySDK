@@ -45,6 +45,7 @@ struct EditorUndoSelection
     int32_t selectedParticleEmitter = -1;
     int32_t selectedVectorField = -1;
     int32_t selectedDecoration = -1;
+    int32_t selectedLocalVolume = -1;
 };
 
 struct EditorUndoState
@@ -65,6 +66,8 @@ struct EditorUndoState
     std::vector<EditorVectorFieldDef> vectorFields;
     std::vector<EditorModelDecoration> decorations;
     bool hasSavedDecorations = false;
+    std::vector<EditorLocalLightVolume> localLightVolumes;
+    bool hasSavedLocalVolumes = false;
 
     bool operator==(const EditorUndoState &) const = default;
 };
