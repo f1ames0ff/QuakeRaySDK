@@ -227,7 +227,9 @@ static auto Call(QrInstance qrInstance, Func f, Args&&... args)
     return ReturnType{};
 }
 
-template<typename Func, typename... Args>
+template<typename Func, typename... Args> requires (
+    std::is_same_v< std::invoke_result_t<Func, VulkanDevice, Args...>, void>
+    )
 static QrResult CallAlways(QrInstance qrInstance, Func f, Args&&... args)
 {
     try
@@ -243,6 +245,25 @@ static QrResult CallAlways(QrInstance qrInstance, Func f, Args&&... args)
         return e.GetErrorCode();
     }
     return QR_SUCCESS;
+}
+
+template<typename Func, typename... Args> requires (
+    std::is_same_v< std::invoke_result_t<Func, VulkanDevice, Args...>, QrResult>
+    )
+static QrResult CallAlways(QrInstance qrInstance, Func f, Args&&... args)
+{
+    try
+    {
+        VulkanDevice &dev = GetDevice(qrInstance);
+
+        G_EntryPointCalls.fetch_add(1, std::memory_order_relaxed);
+        return (dev.*f)(std::forward<Args>(args)...);
+    }
+    catch (QrException &e)
+    {
+        TryPrintError(qrInstance, e.what());
+        return e.GetErrorCode();
+    }
 }
 
 QrResult qrSetSpatialConvention(QrInstance qrInstance, const QrSpatialConvention *pConvention)
@@ -740,7 +761,7 @@ QrResult qrSetHdrDisplay(QrInstance qrInstance, const QrHdrDisplayInfo *pInfo)
 
 QrResult qrGetHdrDisplayStatus(QrInstance qrInstance, QrHdrDisplayStatus *pStatus)
 {
-    return Call(qrInstance, &VulkanDevice::GetHdrDisplayStatus, pStatus);
+    return CallAlways(qrInstance, &VulkanDevice::GetHdrDisplayStatus, pStatus);
 }
 
 const char *qrGetCpuPassName(uint32_t passIndex)

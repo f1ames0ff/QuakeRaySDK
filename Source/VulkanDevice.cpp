@@ -17,6 +17,8 @@
 
 #include "VulkanDevice.h"
 
+#include <qray/effects_policy.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -47,6 +49,45 @@
 #include "RHI/RhiGpuParticlePass.h"
 
 using namespace qray;
+
+namespace
+{
+
+// Calibrated SDK Native SDR lighting budget constants (applied only when tonemapType == QR_TONEMAP_MODE_SDR).
+constexpr float kSdrLightGain = 22.0f;
+constexpr float kSdrFalloffCoreSq = 0.90f;
+constexpr float kSdrIrradianceCeiling = 6.0f;
+constexpr float kSdrAmbientFloor = 0.22f;
+constexpr float kSdrSkyColorScale = 1.50f;
+constexpr float kSdrSkyLightScale = 4.8f;
+constexpr float kSdrEmissionMaxScreenColor = 1.30f;
+constexpr float kSdrEmissionMapBoostMax = 8.5f;
+constexpr float kSdrSunDiscIntensity = 3.0f;
+
+bool IsSdrLightingActive(const QrDrawFrameInfo &drawInfo)
+{
+    const uint32_t resolvedTonemapType = (drawInfo.pTonemappingParams != nullptr)
+        ? std::min(drawInfo.pTonemappingParams->tonemapType, uint32_t(QR_TONEMAP_MODE_MAX))
+        : uint32_t(QR_TONEMAP_MODE_SDR);
+    return resolvedTonemapType == uint32_t(QR_TONEMAP_MODE_SDR);
+}
+
+void ApplySdrLightingUniforms(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo)
+{
+    if (IsSdrLightingActive(drawInfo))
+    {
+        gu->sdrLightingParams[0] = kSdrLightGain;
+        gu->sdrLightingParams[1] = kSdrFalloffCoreSq;
+        gu->sdrLightingParams[2] = kSdrIrradianceCeiling;
+        gu->sdrLightingParams[3] = kSdrAmbientFloor;
+        gu->emissionMaxScreenColor = std::min(gu->emissionMaxScreenColor, kSdrEmissionMaxScreenColor);
+        gu->emissionMapBoost       = std::min(gu->emissionMapBoost, kSdrEmissionMapBoostMax);
+        return;
+    }
+    std::fill_n(gu->sdrLightingParams, 4, 0.0f);
+}
+
+} // namespace
 
 namespace
 {
@@ -670,7 +711,7 @@ bool ConfigureProceduralSkySunAndTint(const QrDrawFrameSkyParams *pSkyParams,
 
     p.skyParams[0] = globalUniform->skyColorMultiplier;
     p.skyParams[1] = globalUniform->skyColorSaturation;
-    p.skyParams[2] = 30.0f;
+    p.skyParams[2] = (globalUniform->sdrLightingParams[0] > 0.0f) ? kSdrSunDiscIntensity : 30.0f;
     float sunDiscSize = pSkyParams != nullptr ? pSkyParams->sunDiscSize : 1.0f;
     sunDiscSize = std::isfinite(sunDiscSize) ? std::clamp(sunDiscSize, 0.0f, 10.0f) : 1.0f;
     p.skyParams[3] = 0.025f * sunDiscSize;
@@ -1342,6 +1383,12 @@ static void FillUniformTonemappingAndSky(ShGlobalUniform *gu,
         gu->skyCubemapIndex = QR_EMPTY_CUBEMAP;
     }
 
+    if (IsSdrLightingActive(drawInfo))
+    {
+        gu->skyColorMultiplier *= kSdrSkyColorScale;
+        gu->skyLightMultiplier *= kSdrSkyLightScale;
+    }
+
     QrFloat3D skyViewerPosition = drawInfo.pSkyParams ? drawInfo.pSkyParams->skyViewerPosition : QrFloat3D{ 0, 0, 0 };
 
     for (uint32_t i = 0; i < 6; i++)
@@ -1753,6 +1800,8 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
             gu->lightStyleScales[ i ] = 1.0f;
         }
     }
+
+    ApplySdrLightingUniforms(gu, drawInfo);
 
     const bool externalUpscaler = (nvrhiFrameSkeleton != nullptr)
         ? renderResolution.IsAmdFsr3Enabled()
@@ -2393,7 +2442,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     {
         sky.exposureBias = drawInfo.pTonemappingParams->exposureBias;
         sky.tonemapPower = std::clamp(drawInfo.pTonemappingParams->tonemapPower, 0.0f, 1.0f);
-        sky.tonemapType = std::min(drawInfo.pTonemappingParams->tonemapType, 4u);
+        sky.tonemapType = std::min(drawInfo.pTonemappingParams->tonemapType, uint32_t(QR_TONEMAP_MODE_MAX));
         sky.exposureParams = *drawInfo.pTonemappingParams;
     }
     SyncFrameHdrDisplayState(swapchain.get(), amdFsr.get(), sky);

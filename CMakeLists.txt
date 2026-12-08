@@ -302,6 +302,13 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_swapchain_policy COMMAND qray_swapchain_policy)
     set_tests_properties(qray_swapchain_policy PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_effects_policy Tests/EffectsPolicyTests.cpp)
+    target_compile_features(qray_effects_policy PRIVATE cxx_std_20)
+    target_compile_definitions(qray_effects_policy PRIVATE QR_STATIC)
+    target_include_directories(qray_effects_policy PRIVATE Include)
+    add_test(NAME qray_effects_policy COMMAND qray_effects_policy)
+    set_tests_properties(qray_effects_policy PROPERTIES TIMEOUT 30)
+
     add_executable(qray_sampler_filter_tests Tests/SamplerFilterTests.cpp)
     target_compile_features(qray_sampler_filter_tests PRIVATE cxx_std_20)
     target_include_directories(qray_sampler_filter_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
