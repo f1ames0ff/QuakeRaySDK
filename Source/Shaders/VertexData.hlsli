@@ -249,9 +249,30 @@ int getGeometryIndex(int instanceID, int localGeometryIndex)
     return globalUniform.instanceGeomInfoOffset[instanceID / 4][instanceID % 4] + localGeometryIndex;
 }
 
+int getGeometryIndex(int instanceID, int instanceCustomIndex, int localGeometryIndex)
+{
+    if ((instanceCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM) != 0)
+    {
+        const int slot = (instanceCustomIndex >> INSTANCE_CUSTOM_INDEX_GEOM_SHIFT) & INSTANCE_CUSTOM_INDEX_GEOM_MASK;
+        return INSTANCED_GEOM_OFFSET + slot + localGeometryIndex;
+    }
+    return getGeometryIndex(instanceID, localGeometryIndex);
+}
+
 bool getCurrentGeometryIndexByPrev(int prevInstanceID, int prevLocalGeometryIndex, out int curFrameGlobalGeomIndex)
 {
     const int prevFrameGeomIndex = globalUniform.instanceGeomInfoOffsetPrev[prevInstanceID / 4][prevInstanceID % 4] + prevLocalGeometryIndex;
+
+    curFrameGlobalGeomIndex = geomIndexPrevToCur[prevFrameGeomIndex];
+
+    return curFrameGlobalGeomIndex != UINT32_MAX;
+}
+
+bool getCurrentGeometryIndexByPrev(int prevInstanceID, int prevInstCustomIndex, int prevLocalGeometryIndex, out int curFrameGlobalGeomIndex)
+{
+    const int prevFrameGeomIndex = ((prevInstCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM) != 0)
+        ? (INSTANCED_GEOM_OFFSET + ((prevInstCustomIndex >> INSTANCE_CUSTOM_INDEX_GEOM_SHIFT) & INSTANCE_CUSTOM_INDEX_GEOM_MASK) + prevLocalGeometryIndex)
+        : (globalUniform.instanceGeomInfoOffsetPrev[prevInstanceID / 4][prevInstanceID % 4] + prevLocalGeometryIndex);
 
     curFrameGlobalGeomIndex = geomIndexPrevToCur[prevFrameGeomIndex];
 
@@ -279,7 +300,7 @@ ShTriangle getTriangle(int instanceID, int instanceCustomIndex, int localGeometr
 {
     ShTriangle tr;
 
-    const int globalGeometryIndex = getGeometryIndex(instanceID, localGeometryIndex);
+    const int globalGeometryIndex = getGeometryIndex(instanceID, instanceCustomIndex, localGeometryIndex);
     const ShGeometryInstance inst = geometryInstances[globalGeometryIndex];
 
     const bool isDynamic = (instanceCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
@@ -566,7 +587,7 @@ bool unpackPrevVisibilityBuffer(const float4 v, out float3 prevPos)
     unpackGeometryAndPrimitiveIndex(asuint(v[1]), prevLocalGeomIndex, primIndex);
 
     int curFrameGlobalGeomIndex;
-    const bool matched = getCurrentGeometryIndexByPrev(prevInstanceID, prevLocalGeomIndex, curFrameGlobalGeomIndex);
+    const bool matched = getCurrentGeometryIndexByPrev(prevInstanceID, instCustomIndex, prevLocalGeomIndex, curFrameGlobalGeomIndex);
 
     if (!matched)
     {

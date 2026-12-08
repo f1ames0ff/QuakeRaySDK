@@ -201,6 +201,8 @@ public:
     void SetDynamicShapeSortedReuse(bool enable);
     void SetDynamicShapeHeadroom(uint32_t percent);
     void SetDynamicShapeRefit(bool enable);
+    void SetMovableBlasRefit(bool enable);
+    void ResetInstancedMeshes();
     void ResetUploadLockStats();
     void GetUploadLockStats(QrUploadLockStats *pStats) const;
 

@@ -42,6 +42,44 @@ public:
         uint32_t instanceCount;
     };
 
+    struct InstancedMeshRecord
+    {
+        uint64_t meshKey = 0;
+        uint32_t baseVertex = 0;
+        uint32_t vertexCount = 0;
+        uint32_t baseIndex = UINT32_MAX;
+        uint32_t indexCount = 0;
+        bool     opaque = true;
+        float    localMin[3] = {};
+        float    localMax[3] = {};
+        uint32_t generation = 0;
+    };
+
+    struct PendingInstancedMeshUpload
+    {
+        uint64_t              meshKey = 0;
+        uint32_t              baseVertex = 0;
+        uint32_t              baseIndex = UINT32_MAX;
+        bool                  opaque = true;
+        std::vector<ShVertex> vertices;
+        std::vector<uint32_t> indices;
+        uint32_t              generation = 0;
+    };
+
+    struct InstancedFrameDraw
+    {
+        uint64_t                       meshKey = 0;
+        uint32_t                       slotIndex = 0;
+        VertexCollectorFilterTypeFlags filterFlags = 0;
+        QrTransform                    transform = {};
+        uint32_t                       baseVertex = 0;
+        uint32_t                       baseIndex = UINT32_MAX;
+        uint32_t                       vertexCount = 0;
+        uint32_t                       indexCount = 0;
+        float                          localMin[3] = {};
+        float                          localMax[3] = {};
+    };
+
 public:
     ASManager(VkDevice device,
               std::shared_ptr<PhysicalDevice> physDevice,
@@ -66,6 +104,16 @@ public:
     void BeginDynamicGeometry(VkCommandBuffer cmd, uint32_t frameIndex);
     uint32_t AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                                 bool waterNormalsPreSmoothed = false);
+    bool TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                 bool allowCacheMiss,
+                                 float outLocalMin[3], float outLocalMax[3]);
+    void ResetInstancedMeshes();
+    void ConsumePendingInstancedMeshUploads(std::vector<PendingInstancedMeshUpload> &outUploads);
+    const std::vector<InstancedFrameDraw> &GetInstancedFrameDraws(uint32_t frameIndex) const;
+    void AppendInstancedShadowDrawInfos(uint32_t frameIndex,
+                                        std::vector<VertexCollector::GeometryDrawInfo> &out) const;
+    uint32_t GetInstancedMeshCount() const;
+    uint32_t GetInstancedGeneration() const;
 
 
     void UpdateStaticMovableTransform(uint32_t simpleIndex, const QrUpdateTransformInfo &updateInfo);
@@ -154,6 +202,13 @@ private:
 
     uint32_t staticGeneration = 0;
     std::atomic<uint32_t> staticMovableRevision{0};
+
+    uint32_t instancedVertexFloor = 0;
+    uint32_t instancedIndexFloor = 0;
+    std::atomic<uint32_t> instancedGeneration{1};
+    rgl::unordered_map<uint64_t, InstancedMeshRecord> instancedMeshes;
+    std::vector<PendingInstancedMeshUpload> pendingInstancedUploads;
+    std::vector<InstancedFrameDraw> instancedFrameDraws[MAX_FRAMES_IN_FLIGHT];
 
     VkAccelerationStructureBuildSizesInfoKHR tlasBuildSizes[MAX_FRAMES_IN_FLIGHT] = {};
     uint32_t tlasBuildSizesInstanceCount[MAX_FRAMES_IN_FLIGHT] = {};

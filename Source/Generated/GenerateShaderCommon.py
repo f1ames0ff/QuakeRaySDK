@@ -283,6 +283,12 @@ CONST = {
     "INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER"    : "1 << 2",
     "INSTANCE_CUSTOM_INDEX_FLAG_SKY"                    : "1 << 3",
     "INSTANCE_CUSTOM_INDEX_FLAG_DECALS"                 : "1 << 4",
+    "INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM"            : "1 << 5",
+    "INSTANCE_CUSTOM_INDEX_FLAGS_MASK"                  : "0x1F",
+    "INSTANCE_CUSTOM_INDEX_GEOM_SHIFT"                  : 6,
+    "INSTANCE_CUSTOM_INDEX_GEOM_MASK"                   : "0x1FFF",
+    "MAX_INSTANCED_GEOMETRIES_COUNT"                    : 8192,
+    "INSTANCED_GEOM_OFFSET"                             : 153600,
 
     "INSTANCE_MASK_WORLD_0"                 : 1 << 0,
     "INSTANCE_MASK_WORLD_1"                 : 1 << 1,

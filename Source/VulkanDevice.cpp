@@ -2879,6 +2879,9 @@ void VulkanDevice::GetFrameStatsEx(QrFrameStats *pStats) const
     {
         rhiAccelStructs->GetDynamicFrameCounters(&pStats->dynamicBlasBuilds, &pStats->dynamicBlasRecreations,
                                                  &pStats->dynamicBlasCreateMs);
+        rhiAccelStructs->GetStaticFrameCounters(&pStats->staticWorldRebuilds, &pStats->staticMovableRebuilds,
+                                                &pStats->staticMovableRefits, &pStats->instancedMeshCount,
+                                                &pStats->instancedInstanceCount, &pStats->tlasRecreations);
 
         uint32_t filterCount = 0;
         const rhi::RhiAccelStructs::DynamicFilterCounters *filters =
@@ -3102,6 +3105,23 @@ void VulkanDevice::SetDynamicShapeRefit(bool enable)
     }
 }
 
+void VulkanDevice::SetMovableBlasRefit(bool enable)
+{
+    if (rhiAccelStructs != nullptr)
+    {
+        rhiAccelStructs->SetStaticMovableRefit(enable);
+    }
+}
+
+void VulkanDevice::ResetInstancedMeshes()
+{
+    std::lock_guard<std::mutex> geometryLock(geometryUploadMutex);
+    if (scene != nullptr)
+    {
+        scene->ResetInstancedMeshes();
+    }
+}
+
 void VulkanDevice::ResetUploadLockStats()
 {
     for (uint32_t i = 0; i < QR_UPLOAD_LANE_COUNT; ++i)
@@ -3245,12 +3265,51 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
     thread_local std::vector<uint32_t> convertedIndices;
     thread_local std::vector<QrVertex> convertedVertices;
 
+    const bool reversesWinding = spatialFrame.ReversesWinding(uploadInfo->transform);
+
+    if (uploadInfo->instancedMeshKey != 0 &&
+        uploadInfo->geomType == QR_GEOMETRY_TYPE_DYNAMIC &&
+        (uploadInfo->flags & QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT) == 0 &&
+        !reversesWinding)
+    {
+        UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
+
+        if (scene->DoesUniqueIDExist(uploadInfo->uniqueID))
+        {
+            if (scene->DoesDynamicUniqueIDExist(uploadInfo->uniqueID))
+            {
+                return;
+            }
+            throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(uploadInfo->uniqueID) + " already exists");
+        }
+
+        LockSpatialFrame();
+
+        QrGeometryUploadInfo hitInfo = *uploadInfo;
+        if (!spatialFrame.IsIdentity())
+        {
+            hitInfo.transform = SpatialTransform(spatialFrame, uploadInfo->transform);
+        }
+
+        if (scene->TryUploadInstancedCached(currentFrameState.GetFrameIndex(), hitInfo))
+        {
+            return;
+        }
+
+        const QrGeometryUploadInfo &missInfo = !spatialFrame.IsIdentity()
+            ? (converted = spatialFrame.Geometry(*uploadInfo), converted)
+            : *uploadInfo;
+
+        if (scene->TryUploadInstanced(currentFrameState.GetFrameIndex(), missInfo))
+        {
+            return;
+        }
+    }
+
     if (!spatialFrame.IsIdentity())
     {
         converted = spatialFrame.Geometry(*uploadInfo);
     }
-
-    const bool reversesWinding = spatialFrame.ReversesWinding(uploadInfo->transform);
 
     if (reversesWinding)
     {

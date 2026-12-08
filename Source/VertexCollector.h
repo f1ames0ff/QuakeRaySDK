@@ -58,6 +58,14 @@ public:
 
 
     void BeginCollecting(bool isStatic);
+    static ShGeometryInstance BuildGeometryInstance(
+        const QrGeometryUploadInfo &info,
+        VertexCollectorFilterTypeFlags geomFlags,
+        std::span<MaterialTextures, 3> materials,
+        uint32_t baseVertexIndex,
+        uint32_t baseIndexIndex,
+        uint32_t vertexCount,
+        uint32_t indexCount);
     uint32_t AddGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                          std::span<MaterialTextures, 3> materials,
                          bool waterNormalsPreSmoothed = false);

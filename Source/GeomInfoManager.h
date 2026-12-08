@@ -47,6 +47,7 @@ public:
 
     void PrepareForFrame(uint32_t frameIndex);
     void ResetWithStatic();
+    void ResetInstanced();
 
 
     uint32_t WriteGeomInfo(
@@ -54,6 +55,12 @@ public:
         uint64_t geomUniqueID,
         uint32_t localGeomIndex,
         VertexCollectorFilterTypeFlags flags,
+        ShGeometryInstance &src);
+
+    void WriteInstancedGeomInfo(
+        uint32_t frameIndex,
+        uint64_t geomUniqueID,
+        uint32_t instancedSlotIndex,
         ShGeometryInstance &src);
 
 
@@ -67,6 +74,8 @@ public:
     uint32_t GetCount() const;
     uint32_t GetStaticCount() const;
     uint32_t GetDynamicCount() const;
+    uint32_t GetInstancedCount(uint32_t frameIndex) const;
+    uint32_t GetInstancedMatchPrevBound() const;
     VkBuffer GetBuffer() const;
     VkBuffer GetMatchPrevBuffer() const;
     uint32_t GetStaticGeomBaseVertexIndex(uint32_t simpleIndex);
@@ -146,6 +155,9 @@ private:
 
     rgl::unordered_map<uint64_t, GeomFrameInfo> dynamicIDToGeomFrameInfo[MAX_FRAMES_IN_FLIGHT];
     rgl::unordered_map<uint64_t, GeomFrameInfo> movableIDToGeomFrameInfo;
+    rgl::unordered_map<uint64_t, GeomFrameInfo> instancedIDToGeomFrameInfo[MAX_FRAMES_IN_FLIGHT];
+    uint32_t instancedGeomCount[MAX_FRAMES_IN_FLIGHT] = {};
+    uint32_t maxInstancedMatchPrevCount = 0;
 };
 
 }

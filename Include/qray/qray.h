@@ -496,6 +496,10 @@ typedef struct QrGeometryUploadInfo
     /* Per-material water parameters when QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT
        is set on water pass-through geometry. */
     QrWaterMaterialParams           waterParams;
+    /* Optional rigid-mesh cache key (0 = standard per-upload geometry). When
+       non-zero on QR_GEOMETRY_TYPE_DYNAMIC, the renderer caches the mesh into a
+       resident BLAS on first sight and instances it via TLAS transform updates. */
+    uint64_t                        instancedMeshKey;
 } QrGeometryUploadInfo;
 
 typedef struct QrUpdateTransformInfo
@@ -578,6 +582,13 @@ QRAPI QrResult QRCONV qrSetDynamicShapeHeadroom(
 QRAPI QrResult QRCONV qrSetDynamicShapeRefit(
     QrInstance                          qrInstance,
     QrBool32                            enable);
+
+QRAPI QrResult QRCONV qrSetMovableBlasRefit(
+    QrInstance                          qrInstance,
+    QrBool32                            enable);
+
+QRAPI QrResult QRCONV qrResetInstancedMeshes(
+    QrInstance                          qrInstance);
 
 QRAPI QrResult QRCONV qrUploadLockStatsReset(
     QrInstance                          qrInstance);
@@ -2527,6 +2538,12 @@ typedef struct QrFrameStats
     float       dynamicBlasCreateMs;
     uint32_t    dynamicFilterCount;
     QrDynamicBlasFilterCounters dynamicFilters[QR_DYNAMIC_BLAS_FILTER_MAX];
+    uint32_t    staticWorldRebuilds;
+    uint32_t    staticMovableRebuilds;
+    uint32_t    staticMovableRefits;
+    uint32_t    instancedMeshCount;
+    uint32_t    instancedInstanceCount;
+    uint32_t    tlasRecreations;
 } QrFrameStats;
 
 QRAPI QrResult QRCONV qrGetFrameStatsEx(
