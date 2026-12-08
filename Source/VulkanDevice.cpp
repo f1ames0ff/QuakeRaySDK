@@ -1825,8 +1825,9 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
         gu->talSelfLitOffset       = std::max( drawInfo.pTexturesParams->talSelfLitOffset, 0.0f );
         gu->squareInputRoughness   = !!drawInfo.pTexturesParams->squareInputRoughness;
         gu->minRoughness           = std::clamp( drawInfo.pTexturesParams->minRoughness, 0.0f, 1.0f );
-        gu->emissionBlendMode      = drawInfo.pTexturesParams->emissionBlendMode;
-        gu->emissionBlendStrength  = std::clamp( drawInfo.pTexturesParams->emissionBlendStrength, 0.0f, 1.0f );
+        gu->emissionBlendMode          = drawInfo.pTexturesParams->emissionBlendMode;
+        gu->emissionBlendStrength      = std::clamp( drawInfo.pTexturesParams->emissionBlendStrength, 0.0f, 1.0f );
+        gu->surfaceStainWetReflections = ( drawInfo.pTexturesParams->surfaceStainWetReflections != QR_FALSE ) ? 1u : 0u;
         for( uint32_t i = 0; i < QR_LIGHT_STYLE_COUNT; i++ )
         {
             gu->lightStyleScales[ i ] = drawInfo.pTexturesParams->lightStyleScales[ i ];
@@ -1834,15 +1835,16 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
     }
     else
     {
-        gu->normalMapStrength      = 1.0f;
-        gu->emissionMapBoost       = 100.0f;
-        gu->emissionMaxScreenColor = 1.5f;
-        gu->emissionSharpMask      = true;
-        gu->talSelfLitOffset       = 0.0f;
-        gu->squareInputRoughness   = 1;
-        gu->minRoughness           = 0.0f;
-        gu->emissionBlendMode      = 0u;
-        gu->emissionBlendStrength  = 1.0f;
+        gu->normalMapStrength          = 1.0f;
+        gu->emissionMapBoost           = 100.0f;
+        gu->emissionMaxScreenColor     = 1.5f;
+        gu->emissionSharpMask          = true;
+        gu->talSelfLitOffset           = 0.0f;
+        gu->squareInputRoughness       = 1;
+        gu->minRoughness               = 0.0f;
+        gu->emissionBlendMode          = 0u;
+        gu->emissionBlendStrength      = 1.0f;
+        gu->surfaceStainWetReflections = 0u;
         for( uint32_t i = 0; i < QR_LIGHT_STYLE_COUNT; i++ )
         {
             gu->lightStyleScales[ i ] = 1.0f;

@@ -1778,6 +1778,12 @@ typedef struct QrDrawFrameTexturesParams
        1 = off (isotropic),
        2 / 4 / 8 / 16 = 2x / 4x / 8x / 16x anisotropy. */
     uint32_t            samplerAnisotropy;
+
+    /* Enable mirror-smooth specular/reflection film on wet surface stains and resting
+       water/acid fluid droplets:
+       0 (QR_FALSE, default) = matte wet darkening only (for diffuse-only assets without PBR/normal maps),
+       non-zero (QR_TRUE)    = optically flat glossy/mirror wet film for PBR normal-mapped materials. */
+    QrBool32            surfaceStainWetReflections;
 } QrDrawFrameTexturesParams;
 
 typedef enum QrDebugDrawFlagBits

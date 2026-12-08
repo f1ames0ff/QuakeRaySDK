@@ -395,6 +395,10 @@ struct ShGlobalUniform
     float4 proceduralPlanetRingNormalInner[4];
     float4 proceduralPlanetRingColorOuter[4];
     float4 proceduralPlanetMeta[4];
+    uint surfaceStainWetReflections;
+    uint __padSurfaceStain1;
+    uint __padSurfaceStain2;
+    uint __padSurfaceStain3;
 };
 
 struct ShGeometryInstance

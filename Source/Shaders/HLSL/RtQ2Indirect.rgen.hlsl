@@ -213,8 +213,8 @@ Surface traceBounce(const float3 originPosition, float originRoughness, uint ori
 
     ShHitInfo h = getHitInfoBounce( p, originPosition, originRoughness, bounceMipBias );
     applySurfaceStain( h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags,
-                       float(SURFACE_STAIN_MIP_COUNT - 1u), h.normal, h.albedo, h.metallic, h.roughness,
-                       h.subsurface, outStainEmis );
+                       float(SURFACE_STAIN_MIP_COUNT - 1u), (globalUniform.surfaceStainWetReflections != 0u),
+                       h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, outStainEmis );
     return hitInfoToSurface_Indirect( h, bounceDir );
 }
 

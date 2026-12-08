@@ -52,12 +52,15 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 emis = (float3)0.0;
     float4 subsurface = (float4)0.0;
 
+    const bool enableWetReflections = (probeParams.shadingNormalAndPad.w > 0.5);
+
     applySurfaceStain(
         probeParams.posAndLod.xyz,
         probeParams.normalAndCustomIdx.xyz,
         instCustomIdx,
         geomFlags,
         probeParams.posAndLod.w,
+        enableWetReflections,
         shadingNormal,
         albedo,
         metallic,
