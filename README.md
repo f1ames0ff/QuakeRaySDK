@@ -35,7 +35,7 @@ pluggable `EditorFormatAdapter` hooks, meter conversion via `EditorSpatial`
 authoring, local Vulkan AI PBR texture generation, and `EditorSceneRuntime`
 shared with runtime hosts.
 
-## Renderer highlights (`0.70.0`)
+## Renderer highlights (`0.70.1`)
 
 - **id Tech 8-inspired real-time lighting pipeline (default ON)**: cascaded world-space GPU Light Grid (15-axis OBB culling + power-weighted tail reservoir), 2-pass temporal/spatial Direct ReSTIR, cascaded + streaming local Irradiance Volumes, World Radiance Cache with same-frame warmup, 3-tier Final Gather GI, hybrid Hi-Z SSR/RT specular, Relief POM SSDO + contact shadows, single-pass Wronski transparency froxels, and multi-window Async Compute overlap; legacy cluster light-list/stats paths ship disabled by default (see [docs/idtech8-architecture.md](docs/idtech8-architecture.md)).
 - **Analytic 4K procedural sky, 3D LUT clouds & cosmic backdrops**: cached 256px spherical atmosphere LUTs, native 4K primary/reflection-ray sun, phased moon, starfield, and tilted-ring planets, prebaked 3D cloud noise LUTs + high-altitude cirrus, and cached procedural cosmic backdrops (Milky Way, Nebula Rift, Alien Void, Deep Galaxies).
@@ -43,7 +43,7 @@ shared with runtime hosts.
 
 ## Package contents
 
-- Package version `0.70.0`; the independently versioned C ABI is
+- Package version `0.70.1`; the independently versioned C ABI is
   `QR_API_VERSION 1.08.0000`.
 - `Include/qray/qray.h` — public C ABI, `QR_API_VERSION 1.08.0000`.
 - `Include/qray/host_contract.h` — C++20 scene/frame/update/host/sidecar

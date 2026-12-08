@@ -40,7 +40,9 @@ qray::GeomInfoManager::GeomInfoManager(VkDevice _device, std::shared_ptr<MemoryA
     buffer->Create(
         totalGeomsCount * sizeof(qray::ShGeometryInstance),
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-        "Geometry info buffer");
+        "Geometry info buffer",
+        MAX_FRAMES_IN_FLIGHT,
+        true);
 
     matchPrev->Create(
         totalGeomsCount * sizeof(int32_t),

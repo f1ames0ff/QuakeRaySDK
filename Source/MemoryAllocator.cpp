@@ -303,7 +303,8 @@ bool MemoryAllocator::GetSharedQueueFamilies(uint32_t (&outFamilies)[2]) const
 }
 
 VkDeviceMemory MemoryAllocator::AllocDedicated(const VkMemoryRequirements &memReqs, VkMemoryPropertyFlags properties,
-                                               AllocType allocType, const char *pDebugName) const
+                                               AllocType allocType, const char *pDebugName,
+                                               VkMemoryPropertyFlags preferredProperties) const
 {
     VkMemoryAllocateFlagsInfo allocFlagsInfo{};
     allocFlagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
@@ -312,7 +313,7 @@ VkDeviceMemory MemoryAllocator::AllocDedicated(const VkMemoryRequirements &memRe
     VkMemoryAllocateInfo allocInfo{};
     allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     allocInfo.allocationSize = memReqs.size;
-    allocInfo.memoryTypeIndex = physDevice->GetMemoryTypeIndex(memReqs.memoryTypeBits, properties);
+    allocInfo.memoryTypeIndex = physDevice->GetMemoryTypeIndex(memReqs.memoryTypeBits, properties, preferredProperties);
 
     if (allocType == AllocType::WITH_ADDRESS_QUERY)
     {
@@ -333,9 +334,10 @@ VkDeviceMemory MemoryAllocator::AllocDedicated(const VkMemoryRequirements &memRe
 }
 
 VkDeviceMemory MemoryAllocator::AllocDedicated(const VkMemoryRequirements2 &memReqs2, VkMemoryPropertyFlags properties,
-                                               AllocType allocType, const char *pDebugName) const
+                                               AllocType allocType, const char *pDebugName,
+                                               VkMemoryPropertyFlags preferredProperties) const
 {
-    return AllocDedicated(memReqs2.memoryRequirements, properties, allocType, pDebugName);
+    return AllocDedicated(memReqs2.memoryRequirements, properties, allocType, pDebugName, preferredProperties);
 }
 
 void MemoryAllocator::FreeDedicated(VkDevice device, VkDeviceMemory memory)
