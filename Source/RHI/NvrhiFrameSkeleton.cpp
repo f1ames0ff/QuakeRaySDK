@@ -1549,6 +1549,23 @@ void NvrhiFrameSkeleton::FillIdTech8GpuTimings(QrIdTech8GpuTimings &outTimings) 
     outTimings.streamlinedComposeMs = gpuPassMs[GPU_PASS_COMPOSE];
 }
 
+void NvrhiFrameSkeleton::FillComposePostGpuTimings(QrComposePostGpuTimings &outTimings) const
+{
+    outTimings.valid = gpuTimingValid ? QR_TRUE : QR_FALSE;
+    if (!gpuTimingValid)
+    {
+        return;
+    }
+
+    outTimings.composeTemporalMs = internalGpuPassMs[INTERNAL_GPU_PASS_COMPOSE_TEMPORAL];
+    outTimings.composeAtrousMs = internalGpuPassMs[INTERNAL_GPU_PASS_COMPOSE_ATROUS];
+    outTimings.composeOverlayMs = internalGpuPassMs[INTERNAL_GPU_PASS_COMPOSE_OVERLAY];
+    outTimings.composeOpticalMs = internalGpuPassMs[INTERNAL_GPU_PASS_COMPOSE_OPTICAL];
+    outTimings.composeFlareMs = internalGpuPassMs[INTERNAL_GPU_PASS_COMPOSE_FLARE];
+    outTimings.postFinishMs = internalGpuPassMs[INTERNAL_GPU_PASS_POST_FINISH];
+    outTimings.postCopyMs = internalGpuPassMs[INTERNAL_GPU_PASS_POST_COPY];
+}
+
 bool NvrhiFrameSkeleton::PrepareIdTech8LightSet(nvrhi::ICommandList *pCommandList,
                                                 uint32_t frameIndex,
                                                 const ShGlobalUniform *pUniform)
@@ -3497,6 +3514,7 @@ void NvrhiFrameSkeleton::RecordComposePass(nvrhi::ICommandList *commandList,
             ? std::max(sky.hdrPeakBrightnessNits / std::max(sky.hdrPaperWhiteNits, 80.0f), 1.0f)
             : 1.0f;
     composeInputs.pfnRasterOverlay = overlayCallback;
+    composeInputs.timerSink = MakeSubpassTimerSink(frameIndex, false);
 
     PrepareComposeIdTech8Gi(commandList, frameIndex, uniform);
 
@@ -3631,6 +3649,7 @@ void NvrhiFrameSkeleton::RecordPostEffects(nvrhi::ICommandList *commandList,
         peInputs.sharpenTechnique = sky.renderResolution != nullptr
             ? sky.renderResolution->GetSharpeningTechnique()
             : QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+        peInputs.timerSink = MakeSubpassTimerSink(frameIndex, false);
         postEffectPass->Render(peInputs);
     }
 

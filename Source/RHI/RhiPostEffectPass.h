@@ -26,6 +26,7 @@
 
 #include "../Common.h"
 #include "../UserFunction.h"
+#include "RhiSubpassTimers.h"
 
 namespace qray
 {
@@ -71,6 +72,7 @@ public:
         nvrhi::IBuffer *pUniformBuffer = nullptr;
         QrDrawFramePostEffectsParams params = {};
         QrRenderSharpenTechnique sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+        rhi::SubpassTimerSink timerSink = {};
     };
 
     RhiPostEffectPass();
