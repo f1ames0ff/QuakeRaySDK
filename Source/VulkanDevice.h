@@ -270,6 +270,7 @@ private:
     void Destroy() noexcept;
 
     void LockSpatialFrame();
+    bool TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding);
     void NotifyGpuParticlesStaticSceneChanged();
     void FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const;
     void PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);

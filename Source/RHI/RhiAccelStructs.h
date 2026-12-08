@@ -552,6 +552,35 @@ private:
                                     bool rebuildMovable,
                                     std::vector<StaticBlas> &candidates,
                                     StaticBlasCounts &counts) const;
+    void SyncAndBuildInstancedBlas(nvrhi::ICommandList *pCommandList);
+    bool BuildOrUpdateMovableCandidate(nvrhi::ICommandList *pCommandList,
+                                       uint32_t frameIndex,
+                                       uint32_t movableRevision,
+                                       bool rebuildMovable,
+                                       nvrhi::rt::AccelStructBuildFlags buildFlags,
+                                       StaticBlas &candidate,
+                                       StaticBlas *existing);
+    bool BuildOrUpdateStaticWorldCandidate(nvrhi::ICommandList *pCommandList,
+                                           nvrhi::rt::AccelStructBuildFlags buildFlags,
+                                           StaticBlas &candidate,
+                                           StaticBlas *existing);
+    void AppendInstancedTlasInstances(uint32_t frameIndex,
+                                      uint32_t rayCullMaskWorld,
+                                      bool allowGeometryWithSkyFlag,
+                                      bool disableRayTracedGeometry,
+                                      std::vector<nvrhi::rt::InstanceDesc> &instances);
+    void TryAppendParticleProxyInstance(nvrhi::ICommandList *pCommandList,
+                                        uint32_t frameIndex,
+                                        bool disableRayTracedGeometry,
+                                        const ParticleProxy *pParticleProxies,
+                                        uint32_t particleProxyCount,
+                                        std::vector<nvrhi::rt::InstanceDesc> &instances);
+    void BuildOrGrowTopLevelAccelStruct(nvrhi::ICommandList *pCommandList,
+                                        uint32_t frameIndex,
+                                        const std::vector<nvrhi::rt::InstanceDesc> &instances);
+    void EvaluateInstancedDirtyAabbs(uint32_t frameIndex,
+                                     const ShGeometryInstance *stagingRecords,
+                                     std::vector<DirtyDynamicAabb> &currentAabbs);
     bool CopyDynamicPrefixBuffers(nvrhi::ICommandList *pCommandList,
                                   uint32_t frameIndex,
                                   const VertexCollector &collector,

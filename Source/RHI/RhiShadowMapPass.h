@@ -262,6 +262,8 @@ private:
     // Converts one collector's GeometryDrawInfos into the module's DrawItems (the VkBuffer fields are
     // deliberately dropped, see the class comment). A null collector gives an empty list.
     static void MakeDrawItems(const VertexCollector *pCollector, std::vector<DrawItem> &outItems);
+    static void AppendInstancedDrawItems(const std::vector<VertexCollector::GeometryDrawInfo> *pInstancedDraws,
+                                         std::vector<DrawItem> &outItems);
 
     // Records one draw list against one buffer pair: the per-draw push constant with the model
     // matrix, the graphics state and the indexed/non-indexed draw, in the legacy's order. An empty

@@ -927,6 +927,78 @@ void ASManager::ResetInstancedMeshes()
     geomInfoMgr->ResetInstanced();
 }
 
+bool ASManager::CacheNewInstancedMesh(const QrGeometryUploadInfo &info, const InstancedMeshRecord **outRecord)
+{
+    const bool useIndices = info.indexCount != 0 && info.pIndices != nullptr;
+    const uint32_t alignVerts = AlignInstancedUpBy3(info.vertexCount);
+    const uint32_t alignInds = useIndices ? AlignInstancedUpBy3(info.indexCount) : 0u;
+
+    if (alignVerts > instancedVertexFloor ||
+        instancedVertexFloor - alignVerts < collectorStatic->GetCurrentVertexCount())
+    {
+        return false;
+    }
+    if (useIndices &&
+        (alignInds > instancedIndexFloor ||
+         instancedIndexFloor - alignInds < collectorStatic->GetCurrentIndexCount()))
+    {
+        return false;
+    }
+
+    instancedVertexFloor -= alignVerts;
+    instancedIndexFloor -= alignInds;
+
+    const VertexCollectorFilterTypeFlags geomFlags = VertexCollectorFilterTypeFlags_GetForGeometry(info);
+    const uint32_t generation = instancedGeneration.load(std::memory_order_relaxed);
+
+    PendingInstancedMeshUpload upload;
+    upload.meshKey = info.instancedMeshKey;
+    upload.baseVertex = instancedVertexFloor;
+    upload.baseIndex = useIndices ? instancedIndexFloor : UINT32_MAX;
+    upload.opaque = (geomFlags & VertexCollectorFilterTypeFlagBits::PT_OPAQUE) != 0;
+    upload.generation = generation;
+    upload.vertices.resize(info.vertexCount);
+    std::memcpy(upload.vertices.data(), info.pVertices, info.vertexCount * sizeof(ShVertex));
+    if (useIndices)
+    {
+        upload.indices.assign(info.pIndices, info.pIndices + info.indexCount);
+    }
+
+    if ((info.flags & (QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT |
+                       QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT)) != 0)
+    {
+        ComputeFlatInstancedNormals(info, useIndices, upload);
+    }
+
+    InstancedMeshRecord record;
+    record.meshKey = info.instancedMeshKey;
+    record.baseVertex = upload.baseVertex;
+    record.vertexCount = info.vertexCount;
+    record.baseIndex = upload.baseIndex;
+    record.indexCount = useIndices ? info.indexCount : UINT32_MAX;
+    record.opaque = upload.opaque;
+    record.generation = generation;
+    record.localMin[0] = upload.vertices[0].position[0];
+    record.localMin[1] = upload.vertices[0].position[1];
+    record.localMin[2] = upload.vertices[0].position[2];
+    record.localMax[0] = record.localMin[0];
+    record.localMax[1] = record.localMin[1];
+    record.localMax[2] = record.localMin[2];
+    for (const ShVertex &v : upload.vertices)
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            record.localMin[axis] = std::min(record.localMin[axis], v.position[axis]);
+            record.localMax[axis] = std::max(record.localMax[axis], v.position[axis]);
+        }
+    }
+
+    auto inserted = instancedMeshes.emplace(info.instancedMeshKey, record).first;
+    pendingInstancedUploads.push_back(std::move(upload));
+    *outRecord = &inserted->second;
+    return true;
+}
+
 bool ASManager::TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                                         bool allowCacheMiss,
                                         float outLocalMin[3], float outLocalMax[3])
@@ -942,85 +1014,18 @@ bool ASManager::TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUpl
         return false;
     }
 
+    const InstancedMeshRecord *pRecord = nullptr;
     auto it = instancedMeshes.find(info.instancedMeshKey);
-    if (it == instancedMeshes.end())
+    if (it != instancedMeshes.end())
     {
-        if (!allowCacheMiss)
-        {
-            return false;
-        }
-
-        const bool useIndices = info.indexCount != 0 && info.pIndices != nullptr;
-        const uint32_t alignVerts = AlignInstancedUpBy3(info.vertexCount);
-        const uint32_t alignInds = useIndices ? AlignInstancedUpBy3(info.indexCount) : 0u;
-
-        if (alignVerts > instancedVertexFloor ||
-            instancedVertexFloor - alignVerts < collectorStatic->GetCurrentVertexCount())
-        {
-            return false;
-        }
-        if (useIndices &&
-            (alignInds > instancedIndexFloor ||
-             instancedIndexFloor - alignInds < collectorStatic->GetCurrentIndexCount()))
-        {
-            return false;
-        }
-
-        instancedVertexFloor -= alignVerts;
-        instancedIndexFloor -= alignInds;
-
-        const VertexCollectorFilterTypeFlags geomFlags =
-            VertexCollectorFilterTypeFlags_GetForGeometry(info);
-
-        const uint32_t generation = instancedGeneration.load(std::memory_order_relaxed);
-
-        PendingInstancedMeshUpload upload;
-        upload.meshKey = info.instancedMeshKey;
-        upload.baseVertex = instancedVertexFloor;
-        upload.baseIndex = useIndices ? instancedIndexFloor : UINT32_MAX;
-        upload.opaque = (geomFlags & VertexCollectorFilterTypeFlagBits::PT_OPAQUE) != 0;
-        upload.generation = generation;
-        upload.vertices.resize(info.vertexCount);
-        std::memcpy(upload.vertices.data(), info.pVertices, info.vertexCount * sizeof(ShVertex));
-        if (useIndices)
-        {
-            upload.indices.assign(info.pIndices, info.pIndices + info.indexCount);
-        }
-
-        if ((info.flags & (QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT |
-                           QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT)) != 0)
-        {
-            ComputeFlatInstancedNormals(info, useIndices, upload);
-        }
-
-        InstancedMeshRecord record;
-        record.meshKey = info.instancedMeshKey;
-        record.baseVertex = upload.baseVertex;
-        record.vertexCount = info.vertexCount;
-        record.baseIndex = upload.baseIndex;
-        record.indexCount = useIndices ? info.indexCount : UINT32_MAX;
-        record.opaque = upload.opaque;
-        record.generation = generation;
-        record.localMin[0] = upload.vertices[0].position[0];
-        record.localMin[1] = upload.vertices[0].position[1];
-        record.localMin[2] = upload.vertices[0].position[2];
-        record.localMax[0] = record.localMin[0];
-        record.localMax[1] = record.localMin[1];
-        record.localMax[2] = record.localMin[2];
-        for (const ShVertex &v : upload.vertices)
-        {
-            for (int axis = 0; axis < 3; axis++)
-            {
-                record.localMin[axis] = std::min(record.localMin[axis], v.position[axis]);
-                record.localMax[axis] = std::max(record.localMax[axis], v.position[axis]);
-            }
-        }
-
-        it = instancedMeshes.emplace(info.instancedMeshKey, record).first;
-        pendingInstancedUploads.push_back(std::move(upload));
+        pRecord = &it->second;
+    }
+    else if (!allowCacheMiss || !CacheNewInstancedMesh(info, &pRecord))
+    {
+        return false;
     }
 
-    const InstancedMeshRecord &record = it->second;
+    const InstancedMeshRecord &record = *pRecord;
     std::memcpy(outLocalMin, record.localMin, sizeof(record.localMin));
     std::memcpy(outLocalMax, record.localMax, sizeof(record.localMax));
 

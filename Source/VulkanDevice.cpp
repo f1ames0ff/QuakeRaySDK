@@ -3230,6 +3230,50 @@ static void ValidateGeometryFlagsAndPortal(const QrGeometryUploadInfo &info, boo
     }
 }
 
+bool VulkanDevice::TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding)
+{
+    using namespace std::string_literals;
+
+    if (uploadInfo.instancedMeshKey == 0 ||
+        uploadInfo.geomType != QR_GEOMETRY_TYPE_DYNAMIC ||
+        (uploadInfo.flags & QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT) != 0 ||
+        reversesWinding)
+    {
+        return false;
+    }
+
+    UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
+
+    if (scene->DoesUniqueIDExist(uploadInfo.uniqueID))
+    {
+        if (scene->DoesDynamicUniqueIDExist(uploadInfo.uniqueID))
+        {
+            return true;
+        }
+        throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(uploadInfo.uniqueID) + " already exists");
+    }
+
+    LockSpatialFrame();
+
+    QrGeometryUploadInfo hitInfo = uploadInfo;
+    if (!spatialFrame.IsIdentity())
+    {
+        hitInfo.transform = SpatialTransform(spatialFrame, uploadInfo.transform);
+    }
+
+    if (scene->TryUploadInstancedCached(currentFrameState.GetFrameIndex(), hitInfo))
+    {
+        return true;
+    }
+
+    QrGeometryUploadInfo converted;
+    const QrGeometryUploadInfo &missInfo = !spatialFrame.IsIdentity()
+        ? (converted = spatialFrame.Geometry(uploadInfo), converted)
+        : uploadInfo;
+
+    return scene->TryUploadInstanced(currentFrameState.GetFrameIndex(), missInfo);
+}
+
 void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
 {
     statsApiCallsGeometry.fetch_add(1, std::memory_order_relaxed);
@@ -3246,8 +3290,7 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
         throw QrException(QR_WRONG_ARGUMENT, "Incorrect vertex data");
     }
 
-    if ((uploadInfo->pIndices == nullptr && uploadInfo->indexCount != 0) ||
-        (uploadInfo->pIndices != nullptr && uploadInfo->indexCount == 0))
+    if ((uploadInfo->pIndices == nullptr) != (uploadInfo->indexCount == 0))
     {
         throw QrException(QR_WRONG_ARGUMENT, "Incorrect index data");
     }
@@ -3261,50 +3304,15 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
 
     ValidateGeometryFlagsAndPortal(*uploadInfo, allowGeometryWithSkyFlag);
 
+    const bool reversesWinding = spatialFrame.ReversesWinding(uploadInfo->transform);
+    if (TryUploadInstancedGeometry(*uploadInfo, reversesWinding))
+    {
+        return;
+    }
+
     QrGeometryUploadInfo converted = *uploadInfo;
     thread_local std::vector<uint32_t> convertedIndices;
     thread_local std::vector<QrVertex> convertedVertices;
-
-    const bool reversesWinding = spatialFrame.ReversesWinding(uploadInfo->transform);
-
-    if (uploadInfo->instancedMeshKey != 0 &&
-        uploadInfo->geomType == QR_GEOMETRY_TYPE_DYNAMIC &&
-        (uploadInfo->flags & QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT) == 0 &&
-        !reversesWinding)
-    {
-        UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
-
-        if (scene->DoesUniqueIDExist(uploadInfo->uniqueID))
-        {
-            if (scene->DoesDynamicUniqueIDExist(uploadInfo->uniqueID))
-            {
-                return;
-            }
-            throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(uploadInfo->uniqueID) + " already exists");
-        }
-
-        LockSpatialFrame();
-
-        QrGeometryUploadInfo hitInfo = *uploadInfo;
-        if (!spatialFrame.IsIdentity())
-        {
-            hitInfo.transform = SpatialTransform(spatialFrame, uploadInfo->transform);
-        }
-
-        if (scene->TryUploadInstancedCached(currentFrameState.GetFrameIndex(), hitInfo))
-        {
-            return;
-        }
-
-        const QrGeometryUploadInfo &missInfo = !spatialFrame.IsIdentity()
-            ? (converted = spatialFrame.Geometry(*uploadInfo), converted)
-            : *uploadInfo;
-
-        if (scene->TryUploadInstanced(currentFrameState.GetFrameIndex(), missInfo))
-        {
-            return;
-        }
-    }
 
     if (!spatialFrame.IsIdentity())
     {

@@ -179,6 +179,8 @@ private:
 
     static bool IsFastBuild(VertexCollectorFilterTypeFlags filter);
 
+    bool CacheNewInstancedMesh(const QrGeometryUploadInfo &info, const InstancedMeshRecord **outRecord);
+
 private:
     VkDevice device;
     std::shared_ptr<MemoryAllocator> allocator;

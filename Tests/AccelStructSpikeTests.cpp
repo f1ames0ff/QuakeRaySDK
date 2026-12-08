@@ -394,33 +394,26 @@ QrTransform MakeTranslationTransform(float tx, float ty, float tz)
     return t;
 }
 
-bool TestMonotonicPeakEnvelopeCpu()
+std::vector<uint32_t> MakeTestShape(const std::vector<std::pair<uint32_t, uint32_t>> &items)
 {
-    auto makeShape = [](const std::vector<std::pair<uint32_t, uint32_t>> &items) {
-        std::vector<uint32_t> s;
-        s.reserve(items.size() * 5u);
-        for (const auto &[prims, verts] : items)
-        {
-            s.push_back(prims);
-            s.push_back(verts);
-            s.push_back(80u);
-            s.push_back(1u);
-            s.push_back(0u);
-        }
-        return s;
-    };
-
-    std::vector<std::pair<uint32_t, uint32_t>> burstItems;
-    burstItems.reserve(40);
-    for (uint32_t i = 0; i < 40; i++)
+    std::vector<uint32_t> s;
+    s.reserve(items.size() * 5u);
+    for (const auto &[prims, verts] : items)
     {
-        burstItems.emplace_back(20u + i, 30u + i);
+        s.push_back(prims);
+        s.push_back(verts);
+        s.push_back(80u);
+        s.push_back(1u);
+        s.push_back(0u);
     }
-    const std::vector<uint32_t> burst40 = makeShape(burstItems);
-    const std::vector<uint32_t> quiet2 = makeShape({ { 5u, 10u }, { 10u, 20u } });
+    return s;
+}
 
-    std::vector<uint32_t> peakPrims;
-    std::vector<uint32_t> peakVerts;
+bool VerifyBurstPeakEnvelope(const std::vector<uint32_t> &burst40,
+                             const std::vector<uint32_t> &quiet2,
+                             std::vector<uint32_t> &peakPrims,
+                             std::vector<uint32_t> &peakVerts)
+{
     std::vector<uint32_t> scratchPrims;
     std::vector<uint32_t> scratchVerts;
 
@@ -433,9 +426,25 @@ bool TestMonotonicPeakEnvelopeCpu()
     }
 
     qray::rhi::MergeMonotonicPeakCounts(quiet2, peakPrims, peakVerts, scratchPrims, scratchVerts);
-    if (!Require(peakPrims.size() == 40u && peakVerts.size() == 40u, "quiet2 must not shrink peak size") ||
-        !Require(peakPrims[0] == 59u && peakPrims[39] == 20u, "quiet2 must retain peak prims") ||
-        !Require(peakVerts[0] == 69u && peakVerts[39] == 30u, "quiet2 must retain peak verts"))
+    return Require(peakPrims.size() == 40u && peakVerts.size() == 40u, "quiet2 must not shrink peak size") &&
+           Require(peakPrims[0] == 59u && peakPrims[39] == 20u, "quiet2 must retain peak prims") &&
+           Require(peakVerts[0] == 69u && peakVerts[39] == 30u, "quiet2 must retain peak verts");
+}
+
+bool TestMonotonicPeakEnvelopeCpu()
+{
+    std::vector<std::pair<uint32_t, uint32_t>> burstItems;
+    burstItems.reserve(40);
+    for (uint32_t i = 0; i < 40; i++)
+    {
+        burstItems.emplace_back(20u + i, 30u + i);
+    }
+    const std::vector<uint32_t> burst40 = MakeTestShape(burstItems);
+    const std::vector<uint32_t> quiet2 = MakeTestShape({ { 5u, 10u }, { 10u, 20u } });
+
+    std::vector<uint32_t> peakPrims;
+    std::vector<uint32_t> peakVerts;
+    if (!VerifyBurstPeakEnvelope(burst40, quiet2, peakPrims, peakVerts))
     {
         return false;
     }
@@ -451,7 +460,9 @@ bool TestMonotonicPeakEnvelopeCpu()
         return false;
     }
 
-    const std::vector<uint32_t> tallOne = makeShape({ { 100u, 120u } });
+    std::vector<uint32_t> scratchPrims;
+    std::vector<uint32_t> scratchVerts;
+    const std::vector<uint32_t> tallOne = MakeTestShape({ { 100u, 120u } });
     qray::rhi::MergeMonotonicPeakCounts(tallOne, peakPrims, peakVerts, scratchPrims, scratchVerts);
     if (!Require(peakPrims.size() == 40u && peakPrims[0] == 100u && peakPrims[1] == 58u,
                  "asymmetric rank merge keeps max at rank 0 and older tail"))
@@ -603,8 +614,10 @@ public:
     }
 
     template <typename UploadFn>
-    bool StepFrame(uint32_t frameNum, UploadFn &&uploadFn, QrFrameStats &outStats)
+    bool StepFrame(UploadFn &&uploadFn, QrFrameStats &outStats)
     {
+        const uint32_t frameNum = m_frameNum;
+        m_frameNum++;
         QrStartFrameInfo start = {};
         start.presentMode = QR_PRESENT_MODE_IMMEDIATE;
         start.maxFrameLatency = 1;
@@ -672,10 +685,152 @@ public:
         draw.pIlluminationParams = &illum;
         draw.enableCpuProfiling = 1;
 
-        if (!CheckQr(qrDrawFrame(m_instance, &draw), "qrDrawFrame") ||
-            !CheckQr(qrGetFrameStatsEx(m_instance, &outStats), "qrGetFrameStatsEx"))
+        return CheckQr(qrDrawFrame(m_instance, &draw), "qrDrawFrame") &&
+               CheckQr(qrGetFrameStatsEx(m_instance, &outStats), "qrGetFrameStatsEx");
+    }
+
+    bool UploadQuadGrid(uint64_t baseId,
+                        uint32_t count,
+                        uint32_t columns,
+                        float zPos,
+                        const uint64_t *keys,
+                        uint32_t keyCount)
+    {
+        for (uint32_t k = 0; k < count; k++)
+        {
+            const uint32_t col = k % columns;
+            const uint32_t row = k / columns;
+            const uint64_t key = (keys != nullptr && keyCount > 0u) ? keys[k % keyCount] : 0ull;
+            if (!UploadQuad(baseId + k, QR_GEOMETRY_TYPE_DYNAMIC, key, float(col), float(row), zPos))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool VerifyWarmup()
+    {
+        if (!CheckQr(qrBeginStaticGeometries(m_instance), "begin static") ||
+            !UploadQuad(1ull, QR_GEOMETRY_TYPE_STATIC, 0ull, 0.0f, 0.0f, 0.0f) ||
+            !UploadQuad(2ull, QR_GEOMETRY_TYPE_STATIC_MOVABLE, 0ull, 2.0f, 0.0f, 0.0f) ||
+            !CheckQr(qrSubmitStaticGeometries(m_instance), "submit static"))
         {
             return false;
+        }
+
+        for (uint32_t i = 0; i < 4; i++)
+        {
+            QrFrameStats stats = {};
+            if (!StepFrame([]() { return true; }, stats))
+            {
+                return false;
+            }
+            if (i >= 1u && !Require(stats.staticWorldRebuilds == 0u, "steady warmup staticWorldRebuilds == 0"))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool VerifyMovableRefit(uint32_t &outTotalRefits)
+    {
+        outTotalRefits = 0u;
+        for (uint32_t i = 0; i < 6; i++)
+        {
+            QrUpdateTransformInfo upd = {};
+            upd.movableStaticUniqueID = 2ull;
+            upd.transform = MakeTranslationTransform(2.0f + 0.1f * float(i + 1u), 0.0f, 0.0f);
+            if (!CheckQr(qrUpdateGeometryTransform(m_instance, &upd), "qrUpdateGeometryTransform"))
+            {
+                return false;
+            }
+            QrFrameStats stats = {};
+            if (!StepFrame([]() { return true; }, stats) ||
+                !Require(stats.staticWorldRebuilds == 0u, "movable move staticWorldRebuilds == 0") ||
+                !Require(stats.staticMovableRebuilds == 0u, "movable move staticMovableRebuilds == 0"))
+            {
+                return false;
+            }
+            outTotalRefits += stats.staticMovableRefits;
+        }
+        return Require(outTotalRefits >= 6u, "movable refits >= 6");
+    }
+
+    bool VerifyInstancedGrowth()
+    {
+        const uint64_t keys3[3] = { 0x101ull, 0x102ull, 0x103ull };
+        for (uint32_t phase = 0; phase < 2; phase++)
+        {
+            const uint32_t instanceCount = (phase == 0u) ? 40u : 60u;
+            for (uint32_t f = 0; f < 5; f++)
+            {
+                QrFrameStats stats = {};
+                if (!StepFrame([&]() { return UploadQuadGrid(10000ull, instanceCount, 10u, 1.0f, keys3, 3u); },
+                               stats) ||
+                    !Require(stats.staticWorldRebuilds == 0u, "instanced staticWorldRebuilds == 0") ||
+                    !Require(stats.tlasRecreations == 0u, "instanced tlasRecreations == 0") ||
+                    !Require(stats.dynamicBlasRecreations == 0u, "instanced dynamicBlasRecreations == 0"))
+                {
+                    return false;
+                }
+                if (phase == 1u &&
+                    (!Require(stats.instancedMeshCount == 3u, "instancedMeshCount == 3") ||
+                     !Require(stats.instancedInstanceCount == 60u, "instancedInstanceCount == 60")))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool VerifyDynamicBurstReuse()
+    {
+        const uint32_t burstCounts[3] = { 40u, 4u, 40u };
+        for (uint32_t stage = 0; stage < 3; stage++)
+        {
+            const uint32_t count = burstCounts[stage];
+            for (uint32_t f = 0; f < 4; f++)
+            {
+                QrFrameStats stats = {};
+                if (!StepFrame([&]() { return UploadQuadGrid(20000ull, count, 10u, 2.0f, nullptr, 0u); }, stats) ||
+                    !Require(stats.staticWorldRebuilds == 0u, "non-instanced burst staticWorldRebuilds == 0") ||
+                    !Require(stats.tlasRecreations == 0u, "non-instanced burst tlasRecreations == 0"))
+                {
+                    return false;
+                }
+                if (stage == 2u &&
+                    !Require(stats.dynamicBlasRecreations == 0u, "second burst dynamicBlasRecreations == 0"))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool VerifyPostResetInstancing()
+    {
+        if (!CheckQr(qrResetInstancedMeshes(m_instance), "qrResetInstancedMeshes") ||
+            !CheckQr(qrBeginStaticGeometries(m_instance), "reset begin static") ||
+            !UploadQuad(1ull, QR_GEOMETRY_TYPE_STATIC, 0ull, 0.0f, 0.0f, 0.0f) ||
+            !CheckQr(qrSubmitStaticGeometries(m_instance), "reset submit static"))
+        {
+            return false;
+        }
+
+        const uint64_t keys2[2] = { 0x201ull, 0x202ull };
+        for (uint32_t f = 0; f < 3; f++)
+        {
+            QrFrameStats stats = {};
+            if (!StepFrame([&]() { return UploadQuadGrid(30000ull, 10u, 5u, 3.0f, keys2, 2u); }, stats) ||
+                !Require(stats.instancedMeshCount == 2u, "post-reset instancedMeshCount == 2") ||
+                !Require(stats.instancedInstanceCount == 10u, "post-reset instancedInstanceCount == 10"))
+            {
+                return false;
+            }
         }
         return true;
     }
@@ -690,164 +845,14 @@ public:
             return false;
         }
 
-        // Step 2: Upload static world quad (id 1) + static movable quad (id 2), 4 warm-up frames.
-        if (!CheckQr(qrBeginStaticGeometries(m_instance), "begin static") ||
-            !UploadQuad(1ull, QR_GEOMETRY_TYPE_STATIC, 0ull, 0.0f, 0.0f, 0.0f) ||
-            !UploadQuad(2ull, QR_GEOMETRY_TYPE_STATIC_MOVABLE, 0ull, 2.0f, 0.0f, 0.0f) ||
-            !CheckQr(qrSubmitStaticGeometries(m_instance), "submit static"))
-        {
-            return false;
-        }
-
-        uint32_t frameNum = 0;
-        for (uint32_t i = 0; i < 4; i++)
-        {
-            QrFrameStats stats = {};
-            if (!StepFrame(frameNum++, []() { return true; }, stats))
-            {
-                return false;
-            }
-            if (i >= 1u && !Require(stats.staticWorldRebuilds == 0u, "steady warmup staticWorldRebuilds == 0"))
-            {
-                return false;
-            }
-        }
-
-        // Step 3: Move id 2 across 6 frames -> movable refit without static/movable rebuilds.
         uint32_t totalMovableRefits = 0u;
-        for (uint32_t i = 0; i < 6; i++)
-        {
-            QrUpdateTransformInfo upd = {};
-            upd.movableStaticUniqueID = 2ull;
-            upd.transform = MakeTranslationTransform(2.0f + 0.1f * float(i + 1u), 0.0f, 0.0f);
-            if (!CheckQr(qrUpdateGeometryTransform(m_instance, &upd), "qrUpdateGeometryTransform"))
-            {
-                return false;
-            }
-            QrFrameStats stats = {};
-            if (!StepFrame(frameNum++, []() { return true; }, stats) ||
-                !Require(stats.staticWorldRebuilds == 0u, "movable move staticWorldRebuilds == 0") ||
-                !Require(stats.staticMovableRebuilds == 0u, "movable move staticMovableRebuilds == 0"))
-            {
-                return false;
-            }
-            totalMovableRefits += stats.staticMovableRefits;
-        }
-        if (!Require(totalMovableRefits >= 6u, "movable refits >= 6"))
+        if (!VerifyWarmup() ||
+            !VerifyMovableRefit(totalMovableRefits) ||
+            !VerifyInstancedGrowth() ||
+            !VerifyDynamicBurstReuse() ||
+            !VerifyPostResetInstancing())
         {
             return false;
-        }
-
-        // Step 4: Upload 40 (5 frames) then 60 (5 frames) instanced quads sharing 3 keys.
-        const uint64_t keys3[3] = { 0x101ull, 0x102ull, 0x103ull };
-        for (uint32_t phase = 0; phase < 2; phase++)
-        {
-            const uint32_t instanceCount = (phase == 0u) ? 40u : 60u;
-            for (uint32_t f = 0; f < 5; f++)
-            {
-                QrFrameStats stats = {};
-                if (!StepFrame(
-                        frameNum++,
-                        [&]() {
-                            for (uint32_t k = 0; k < instanceCount; k++)
-                            {
-                                if (!UploadQuad(10000ull + k, QR_GEOMETRY_TYPE_DYNAMIC, keys3[k % 3u],
-                                                float(k % 10u), float(k / 10u), 1.0f))
-                                {
-                                    return false;
-                                }
-                            }
-                            return true;
-                        },
-                        stats))
-                {
-                    return false;
-                }
-                if (!Require(stats.staticWorldRebuilds == 0u, "instanced staticWorldRebuilds == 0") ||
-                    !Require(stats.tlasRecreations == 0u, "instanced tlasRecreations == 0") ||
-                    !Require(stats.dynamicBlasRecreations == 0u, "instanced dynamicBlasRecreations == 0"))
-                {
-                    return false;
-                }
-                if (phase == 1u &&
-                    (!Require(stats.instancedMeshCount == 3u, "instancedMeshCount == 3") ||
-                     !Require(stats.instancedInstanceCount == 60u, "instancedInstanceCount == 60")))
-                {
-                    return false;
-                }
-            }
-        }
-
-        // Step 5: Burst 40 non-instanced -> drop to 4 -> burst 40 again (0 recreations on burst 2).
-        const uint32_t burstCounts[3] = { 40u, 4u, 40u };
-        for (uint32_t stage = 0; stage < 3; stage++)
-        {
-            const uint32_t count = burstCounts[stage];
-            for (uint32_t f = 0; f < 4; f++)
-            {
-                QrFrameStats stats = {};
-                if (!StepFrame(
-                        frameNum++,
-                        [&]() {
-                            for (uint32_t k = 0; k < count; k++)
-                            {
-                                if (!UploadQuad(20000ull + k, QR_GEOMETRY_TYPE_DYNAMIC, 0ull,
-                                                float(k % 10u), float(k / 10u), 2.0f))
-                                {
-                                    return false;
-                                }
-                            }
-                            return true;
-                        },
-                        stats))
-                {
-                    return false;
-                }
-                if (!Require(stats.staticWorldRebuilds == 0u, "non-instanced burst staticWorldRebuilds == 0") ||
-                    !Require(stats.tlasRecreations == 0u, "non-instanced burst tlasRecreations == 0"))
-                {
-                    return false;
-                }
-                if (stage == 2u &&
-                    !Require(stats.dynamicBlasRecreations == 0u, "second burst dynamicBlasRecreations == 0"))
-                {
-                    return false;
-                }
-            }
-        }
-
-        // Step 6: Reset instanced cache + static rebuild, then 3 frames of 10 instances sharing 2 keys.
-        if (!CheckQr(qrResetInstancedMeshes(m_instance), "qrResetInstancedMeshes") ||
-            !CheckQr(qrBeginStaticGeometries(m_instance), "reset begin static") ||
-            !UploadQuad(1ull, QR_GEOMETRY_TYPE_STATIC, 0ull, 0.0f, 0.0f, 0.0f) ||
-            !CheckQr(qrSubmitStaticGeometries(m_instance), "reset submit static"))
-        {
-            return false;
-        }
-
-        const uint64_t keys2[2] = { 0x201ull, 0x202ull };
-        for (uint32_t f = 0; f < 3; f++)
-        {
-            QrFrameStats stats = {};
-            if (!StepFrame(
-                    frameNum++,
-                    [&]() {
-                        for (uint32_t k = 0; k < 10u; k++)
-                        {
-                            if (!UploadQuad(30000ull + k, QR_GEOMETRY_TYPE_DYNAMIC, keys2[k % 2u],
-                                            float(k % 5u), float(k / 5u), 3.0f))
-                            {
-                                return false;
-                            }
-                        }
-                        return true;
-                    },
-                    stats) ||
-                !Require(stats.instancedMeshCount == 2u, "post-reset instancedMeshCount == 2") ||
-                !Require(stats.instancedInstanceCount == 10u, "post-reset instancedInstanceCount == 10"))
-            {
-                return false;
-            }
         }
 
         std::printf("GPU AccelStructSpikeTests PASSED (movableRefits=%u)\n", totalMovableRefits);
@@ -859,6 +864,7 @@ private:
     TestWindow m_window;
     QrInstance m_instance = nullptr;
     QrMaterial m_whiteMat = QR_NO_MATERIAL;
+    uint32_t m_frameNum = 0u;
 };
 
 } // namespace
