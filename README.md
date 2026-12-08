@@ -1,4 +1,22 @@
-# QuakeRay SDK
+<p align="center">
+  <img src="docs/media/quakeray-logo.png" alt="QuakeRay SDK" width="100%">
+</p>
+
+<h1 align="center">QuakeRay SDK</h1>
+
+<p align="center">
+  Real-time Vulkan / NVRHI path-tracing renderer SDK, C/C++ host contracts, and standalone <code>quakerayeditor</code>.
+</p>
+
+<p align="center">
+  <a href="docs/README.md">Documentation</a> ·
+  <a href="docs/agent-integration-guide.md">Integration Guide</a> ·
+  <a href="docs/api.md">C ABI Reference</a> ·
+  <a href="editor/README.md">Editor</a> ·
+  <a href="AGENTS.md">AGENTS.md</a>
+</p>
+
+---
 
 Source-level renderer package for QuakeRay. It owns the Vulkan/NVRHI ray-tracing
 renderer, the public `qray.h` C ABI, and the CMake package interface used by a
