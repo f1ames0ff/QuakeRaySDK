@@ -27,6 +27,7 @@
 #include <qray/qray.h>
 
 #include "Assets.h"
+#include "EditorDecorations.h"
 #include "EditorDtalPipeline.h"
 #include "EditorMaterial.h"
 #include "EditorOverlayPipeline.h"
@@ -57,6 +58,15 @@ struct EditorLevelApplyResult
     bool hasLocalVolumes = false;
     bool replacedStandardLights = false;
     EditorLevelDocument::ReadResult read;
+};
+
+struct EditorDecorationBuildContext
+{
+    QrInstance instance = nullptr;
+    const uint8_t *palette768 = nullptr;
+    const EditorMaterialsDocument *activeMaterialsDoc = nullptr;
+    const EditorMaterialsDocument *baseMaterialsDoc = nullptr;
+    EditorRuntimeLogFn log;
 };
 
 struct EditorResolvedMediumVolume
@@ -100,6 +110,10 @@ public:
     bool particlesDirty = true;
     std::vector<EditorResolvedMediumVolume> resolvedMediumVolumes;
     bool mediumVolumesDirty = true;
+    std::vector<EditorModelDecoration> decorations;
+    bool hasSavedDecorations = false;
+    std::unordered_map<std::string, EditorPreviewModel> decorationModelCache;
+    int32_t liveDynamicDecorationIndex = -1;
     std::vector<QrMaterial> textureMaterials;
     std::vector<EditorMaterialEmission> textureEmissions;
     std::unordered_map<std::string, int32_t> textureIndexByName;
@@ -200,6 +214,31 @@ public:
                            float sizeScale, float impactEnergy = 1.0f) const;
     void DestroyVectorFields(QrInstance instance);
 
+    void CaptureBaseSceneCounts();
+    const EditorPreviewModel *GetOrLoadDecorationModel(const std::string &modelPath,
+                                                       const EditorAssetSource &assets,
+                                                       const uint8_t *palette768 = nullptr,
+                                                       std::string *outError = nullptr);
+    EditorDecorationsDocument::ReadResult ApplyDecorationsDocument(
+        const EditorDecorationsDocument &doc, const std::string &levelKey,
+        const EditorAssetSource &assets, const EditorDecorationBuildContext &ctx = {});
+    void RebuildDecorationSceneGeometry(QrInstance instance, const EditorAssetSource &assets,
+                                        const uint8_t *palette768 = nullptr,
+                                        const EditorMaterialsDocument *activeMaterialsDoc = nullptr,
+                                        const EditorMaterialsDocument *baseMaterialsDoc = nullptr,
+                                        const EditorRuntimeLogFn &log = {});
+    QrMaterial ResolveDynamicDecorationMaterial(QrInstance instance,
+                                              const EditorAssetSource &assets,
+                                              const std::string &matName,
+                                              const EditorMaterialParams &params,
+                                              QrMaterial fallbackMaterial,
+                                              bool forceEnvBase = false);
+    void UploadDynamicDecorations(QrInstance instance, const EditorAssetSource &assets,
+                                  const EditorCameraBasis &cam, float timeSeconds,
+                                  QrMaterial fallbackMaterial,
+                                  const EditorRuntimeLogFn &log = {},
+                                  const uint8_t *palette768 = nullptr);
+
     void PopulateDrawFrame(QrInstance instance, const float viewerPos[3], uint32_t clientWidth,
                            uint32_t clientHeight, EditorFrameParams &outFrameParams,
                            QrDrawFrameInfo &ioDraw) const;
@@ -247,6 +286,65 @@ private:
                                std::vector<QrVertex> &meterVertices,
                                const EditorRuntimeLogFn &log);
 
+    struct StaticDecorationBatchContext;
+    struct DynamicDecorationFrameContext;
+    struct DynamicDecorationSectionReq;
+
+    int32_t EnsureDecorationTexture(QrInstance instance, const EditorTexture &tex);
+    void EnsureDecorationMaterial(const std::string &matName,
+                                  const EditorMaterialsDocument *activeMaterialsDoc,
+                                  const EditorMaterialsDocument *baseMaterialsDoc);
+    void RegisterDecorationModelAssets(const EditorPreviewModel &model,
+                                       const StaticDecorationBatchContext &ctx);
+    void PopulateDecorationAliasTexture(const EditorModelDecoration &dec,
+                                      const EditorPreviewModel &model,
+                                      const EditorDecorationPoseRef &staticPose,
+                                      const StaticDecorationBatchContext &ctx,
+                                      EditorAliasInstance &alias);
+    bool ResolveEnabledDecorationMaterial(const EditorPreviewModel &model,
+                                          const std::string &matName,
+                                          EditorMaterialParams &outParams) const;
+    int32_t FindDecorationSectionTextureIndex(const std::string &matName) const;
+    void AppendStaticMultiSectionEntry(const EditorModelDecoration &dec,
+                                       const EditorPreviewModel &model,
+                                       const EditorPreviewModelSection &sec,
+                                       StaticDecorationBatchContext &ctx);
+    void AppendStaticSingleSkinDecoration(const EditorModelDecoration &dec,
+                                          const EditorPreviewModel &model,
+                                          const EditorDecorationPoseRef &staticPose,
+                                          StaticDecorationBatchContext &ctx);
+    void AppendStaticDecorationInstance(const EditorModelDecoration &dec, size_t index,
+                                        StaticDecorationBatchContext &ctx);
+    void UploadDynamicDecorationSectionGeometry(const DynamicDecorationFrameContext &frame,
+                                                const DynamicDecorationSectionReq &req,
+                                                std::vector<QrVertex> &meterVertices);
+    void UploadDynamicDecorationCutoutBacking(QrInstance instance, uint64_t backingUid,
+                                              bool hasAuthoredNormals,
+                                              const std::vector<QrVertex> &tracedVerts,
+                                              const std::vector<uint32_t> &tracedIndices,
+                                              std::vector<QrVertex> &meterVertices);
+    void UploadDynamicMultiSectionTracedAndBacking(DynamicDecorationFrameContext &frame,
+                                                   const EditorPreviewModelSection &sec,
+                                                   const std::string &matName,
+                                                   const EditorMaterialParams &params,
+                                                   size_t sectionIndex, bool promoteToTraced);
+    void UploadDynamicMultiSectionOverlay(const DynamicDecorationFrameContext &frame,
+                                          const EditorPreviewModel &model,
+                                          const EditorPreviewModelSection &sec,
+                                          const EditorMaterialParams &params,
+                                          bool promoteToTraced);
+    void UploadDynamicMultiSectionEntry(DynamicDecorationFrameContext &frame,
+                                        const EditorPreviewModel &model,
+                                        const EditorModelDecoration &dec,
+                                        const EditorPreviewModelSection &sec,
+                                        size_t sectionIndex, const float poseCenter[3]);
+    void UploadDynamicSingleSkinDecoration(DynamicDecorationFrameContext &frame,
+                                           const EditorModelDecoration &dec,
+                                           const EditorPreviewModel &model,
+                                           const EditorDecorationPoseRef &pose);
+    void UploadDynamicDecorationInstance(DynamicDecorationFrameContext &frame,
+                                         const EditorModelDecoration &dec, size_t index);
+
     struct DocumentNameIndex
     {
         std::unordered_map<std::string, std::string> exact;
@@ -258,4 +356,9 @@ private:
     std::unordered_map<std::string, EditorDynamicMaterialResult> m_dynamicMaterialCache;
     std::vector<uint32_t> m_uploadedForceRasterizedAliasIds;
     std::vector<ForceRasterizedBatch> m_forceRasterizedBatches;
+    size_t m_baseSurfaceCount = 0;
+    size_t m_baseOverlaySurfaceCount = 0;
+    size_t m_baseAliasInstanceCount = 0;
+    uint32_t m_baseMaxAliasInstanceId = 0;
+    bool m_baseSceneCountsCaptured = false;
 };

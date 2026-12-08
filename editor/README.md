@@ -320,6 +320,7 @@ layout:
     --scene C:\path\to\e1m1.bsp `
     --materials C:\path\to\qray.materials.yaml `
     --lights C:\path\to\qray.lights.yaml `
+    --models C:\path\to\qray.models.yaml `
     --tab Entities `
     --max-frames 10
 ```
@@ -328,7 +329,9 @@ layout:
 on `Apply`; without it the editor targets `qray.materials.yaml` next to the
 scene. `--lights` names the level document the same way, defaulting to
 `qray.lights.yaml` next to the scene, and its previous generation is copied to
-`qray.backup_lights.yaml` before a write. Both paths are logged on startup -
+`qray.backup_lights.yaml` before a write. `--models` overrides the placed
+decorative models document (`qray.models.yaml` / `qray.backup_models.yaml` with
+`models:` per level). Both paths are logged on startup -
 `session: <path> read, <n> entries` and
 `session: <path> read, <n> lights for <level>` - which is also how a scripted
 session tells what the files already carried.
@@ -359,9 +362,12 @@ Relief POM, `luma`/`gloss`/`sss` colour-key/polygon/brush blocks, non-destructiv
 `*_enabled` toggles, `force_rasterize`, and `light_*` / `light_shafts*` DTAL
 controls), light authoring (colour, position, spot cone, aim-and-drop placement,
 axis gizmo, marker drag), archive mounting (`.pak`/`.pk3`/`.pkz`/`.zip`), local
-Vulkan AI PBR generation, and the session lifecycle (`qray.materials.yaml`,
-`qray.lights.yaml` with explicit `lights: []` empty persistence, `sky:`/`fog:`
-blocks, and scope switching) are implemented.
+Vulkan AI PBR generation, bounded 100-step two-stack Undo/Redo history
+(`Ctrl+Z` / `Ctrl+Shift+Z` and the **Edit** menu, backed by `EditorUndoHistory`),
+and the session lifecycle (`qray.materials.yaml`, `qray.lights.yaml` with explicit
+`lights: []` empty persistence, `sky:`/`fog:` blocks, and scope switching, plus
+`qray.models.yaml` with per-level `models:` placed decorative models) are
+implemented.
 
 The current loader uses Quake units and Z-up (`kEditorUnitsPerMeter = 40.0f`).
 `QR_API_VERSION 1.07.0000` accepts the Z-up orientation via

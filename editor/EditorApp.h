@@ -28,6 +28,8 @@
 #include <qray/qray.h>
 
 #include "Assets.h"
+#include "EditorDecorations.h"
+#include "EditorGizmo.h"
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
 #include "EditorPlatform.h"
@@ -35,6 +37,7 @@
 #include "EditorSession.h"
 #include "EditorSettings.h"
 #include "EditorUi.h"
+#include "EditorUndoHistory.h"
 #include "EditorViewport.h"
 #include "Scene.h"
 
@@ -63,6 +66,7 @@ public:
         Light,
         Effects,
         Particles,
+        Decorations,
     };
 
     enum class EditorTextureSlot
@@ -237,6 +241,7 @@ private:
     // qray.lights.yaml, read into the sky controls, the fog settings and the custom lights, and
     // written back only for the blocks the live state no longer matches.
     void LoadLightsSession();
+    void LoadModelsSession();
     // The global set the panel starts from: the `name "value"` lines of the game's config.cfg,
     // which is where the cvars the Global tab drives are archived. Reads the file once, before
     // the first level scope, because after that the panel's own values are the live state.
@@ -258,9 +263,11 @@ private:
     std::vector<EditorLevelLight> LevelLights() const;
     bool ShouldWriteEmptyLightsBlock() const;
     bool ShouldWriteEmptyEffectsBlock() const;
+    bool ShouldWriteEmptyModelsBlock() const;
     // Renders the section the live state stands for, which is both what a save writes and how an
     // edit is noticed: a frame whose section differs from the loaded one is unsaved level work.
     std::string LevelFingerprint() const;
+    std::string ModelsFingerprint() const;
     bool IsMaterialInActiveMod(const std::string &name) const;
     bool IsMaterialFromBaseMod(const std::string &name) const;
     bool IsModelCatalogEntryInActiveMod(const EditorAssetCatalogEntry &entry) const;
@@ -269,8 +276,11 @@ private:
     bool IsPreviewPresetFromBaseMod(int32_t skinIndex) const;
     std::string FormatMaterialListLabel(const std::string &name) const;
     void TouchMaterial(const std::string &name);
+    void SyncNewDecorationMaterialsToBaseline();
+    void MarkDecorationsEdited(bool rebuildNow = false);
     bool SaveMaterialsSession();
     bool SaveLevelLightsSession();
+    bool SaveModelsSession();
     bool ApplySession();
     void DiscardSession();
     void RequestExit();
@@ -289,7 +299,8 @@ private:
     bool EnsureBspLightsExtracted();
     const EditorAliasInstance *FindSelectedAliasInstance() const;
     void EnableEmitterLightsByUniqueIds(const std::vector<uint64_t> &uids);
-    void GenerateOrRestoreLightForAliasInstance(uint32_t aliasInstanceId);
+    void GenerateOrRestoreLightForAliasInstance(uint32_t aliasInstanceId,
+                                                bool switchToLightMode = true);
     void RegenerateConfiguredModelLights();
     void DrawSelectedModelLightAction(const std::string *expectedMaterialName = nullptr);
     void HandleEntityLightActionButton(EditorLight &light, int32_t action, bool isProtected);
@@ -434,9 +445,20 @@ private:
     void UpdatePreviewOrbitDrag(int32_t x, int32_t y);
     void HandlePreviewOrbitMouseButton(const EditorEvent &event);
     void HandleKeyEvent(const EditorEvent &event);
+    bool CanDispatchCtrlShortcut(bool ctrl, bool alt) const;
+    void HandleModeCopyShortcut();
+    void HandleModePasteShortcut();
     void HandleModeCtrlShortcut(EditorKey key);
-    void HandleCtrlShortcut(EditorKey key);
+    bool HasActiveViewportDrag() const;
+    void HandleUndoRedoShortcut(bool shift);
+    void HandleCtrlShortcut(EditorKey key, bool shift);
     void HandleFocusLost();
+    bool HasPickableSceneContent() const;
+    bool TryPickDecorationMaterial(const EditorFacePick &facePick, const float direction[3]);
+    const char *ResolveActiveViewportDragHint() const;
+    void LatchSessionFingerprints();
+    std::string FormatSessionBarState() const;
+    void DrawSessionPromptDirtyFiles();
 
     EditorWindow m_window;
     void *m_nativeInstance = nullptr;
@@ -481,6 +503,7 @@ private:
     void OpenModBrowserDialog();
     void DrawMainMenuBar();
     void DrawFileMenu();
+    void DrawEditMenu();
     void DrawLevelsInModSubmenu();
     void DrawSwitchModSubmenu();
     void DrawModeMenu();
@@ -608,6 +631,59 @@ private:
     void DrawParticleEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam,
                                           bool showWorldExtras);
     void HandleParticleModePick(const EditorFacePick &facePick);
+    void DrawDecorationsEditorPanel();
+    void DrawDecorationCatalogSection();
+    void DrawDecorationCatalogList();
+    void DrawPlacedDecorationsListSection();
+    bool DrawSelectedDecorationIdentityFields(EditorModelDecoration &dec,
+                                              const EditorModelDecoration *base,
+                                              const uint8_t *pal,
+                                              const EditorPreviewModel *&model);
+    bool DrawSelectedDecorationTransformFields(EditorModelDecoration &dec,
+                                               const EditorModelDecoration *base,
+                                               int32_t attachedLightIdx);
+    bool DrawSelectedDecorationTransformButtons(EditorModelDecoration &dec,
+                                                int32_t attachedLightIdx);
+    bool DrawSelectedDecorationVariantFields(EditorModelDecoration &dec,
+                                             const EditorModelDecoration *base,
+                                             const EditorPreviewModel *model);
+    bool DrawSelectedDecorationAnimationFields(EditorModelDecoration &dec,
+                                               const EditorModelDecoration *base,
+                                               const EditorPreviewModel *model);
+    void DrawSelectedDecorationSceneLinks(const EditorModelDecoration &dec,
+                                          int32_t attachedLightIdx);
+    void OpenDecorationBrowseDialog(bool targetSelectedModel);
+    void DrawDecorationBrowseDirectoryControls();
+    void DrawDecorationBrowseFileList(std::string &outChosenFile);
+    void ApplyImportedDecorationFile(const std::string &chosenFile);
+    void DrawDecorationBrowseDialog();
+    void DrawDecorationViewportMarker(ImDrawList *drawList, const EditorCameraBasis &cam,
+                                      const uint8_t *palette768, size_t index);
+    void DrawDecorationsEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam);
+    void PlaceSelectedCatalogDecoration(const EditorFacePick &facePick, const float direction[3]);
+    int32_t PickDecorationFromScene(const EditorFacePick &facePick, const float direction[3]) const;
+    void RotateAttachedLightForDecoration(int32_t attachedLightIdx, const float pivotOrigin[3],
+                                          const float prevAngles[3], const float nextAngles[3]);
+    void UpdateDecorationGizmoHover();
+    bool BeginDecorationGizmoDrag(float cursorX, float cursorY);
+    void UpdateDecorationGizmoDrag(float cursorX, float cursorY);
+    void FinishDecorationGizmoDrag(bool kept);
+    bool BeginDecorationGrab();
+    void UpdateDecorationGrab();
+    void FinishDecorationGrab(bool kept);
+    void HandleDecorationsModePick(const EditorFacePick &facePick, const float direction[3]);
+    const EditorAliasInstance *FindAliasInstanceForDecoration(int32_t decIdx) const;
+    int32_t FindAttachedLightIndexForDecoration(int32_t decIdx) const;
+    void TransformAttachedLightForDecoration(int32_t lightIdx, const float oldOrigin[3],
+                                             const float newOrigin[3], const float *rotAxis,
+                                             float deltaDeg, float scaleRatio);
+    bool AddDecorationModel(const std::string &modelPath, const float origin[3],
+                            const float angles[3]);
+    void DuplicateSelectedDecoration();
+    void CopySelectedDecoration();
+    void PasteCopiedDecoration();
+    void RemoveSelectedDecoration();
+    void FocusSelectedDecoration();
     void DrawPanelActionBar(bool isLightEditor);
     void DrawLightEditorViewportExtras();
     void UploadTorchLight(QrResult &lastResult);
@@ -658,6 +734,21 @@ private:
     bool PollPlayProcess();
     void ApplyBaselineCapture();
     bool HasUnsavedEditorChanges() const;
+    bool IsUndoGestureInProgress() const;
+    void CancelActiveViewportDrags();
+    EditorUndoSnapshot CaptureUndoSnapshot() const;
+    void ResetUndoHistory();
+    void ClearUndoHistory();
+    void CommitPendingUndoSnapshotIfNeeded();
+    void RestoreUndoSelectionAndClearHover(const EditorUndoSelection &selection);
+    void ApplyUndoSnapshot(const EditorUndoSnapshot &snapshot);
+    void RebuildDirtyFlagsAfterUndo();
+    void FlushPendingSceneUpdatesIfDirty();
+    const EditorUndoSnapshot *StepUndoHistory(int32_t requestedDelta, std::string &outLabel,
+                                              int32_t &outStepsDone);
+    void RequestUndo();
+    void RequestRedo();
+    void ProcessPendingUndoRedo();
 
     bool m_sceneLoaded = false;
     PendingSessionAction m_pendingAction = PendingSessionAction::None;
@@ -738,6 +829,7 @@ private:
     std::vector<EditorEmitterLightOverride> m_baselineEmitterOverrides;
     std::vector<EditorParticleEmitterDef> m_baselineParticleEmitters;
     std::vector<EditorVectorFieldDef> m_baselineVectorFields;
+    std::vector<EditorModelDecoration> m_baselineDecorations;
     EditorRenderSettings m_lastLightBuildSettings;
     bool m_hasLightBuildSettings = false;
     std::string m_scenePath;
@@ -848,24 +940,29 @@ private:
     // Set by an edit, cleared once the scene has been re-uploaded with the new values. The
     // rebuild waits for the pointer to leave the control so a drag does not rebuild per frame.
     bool m_materialsChanged = false;
+    bool m_decorationsChanged = false;
 
     // The session. --materials names the target, or the scene's own folder is used; the target is
     // qray.materials.yaml and its previous generation is qray.backup_materials.yaml, the two names
     // the game editor saves under. --lights names qray.lights.yaml the same way, whose level
-    // section is qray.backup_lights.yaml's previous generation.
+    // section is qray.backup_lights.yaml's previous generation. --models names qray.models.yaml.
     std::string m_materialsOverride;
     std::string m_lightsOverride;
+    std::string m_modelsOverride;
     EditorSessionPaths m_sessionPaths;
     EditorMaterialsDocument m_materialsDocument;
     EditorMaterialsDocument m_baseMaterialsDocument;
     std::string m_baseMaterialsPath;
     EditorLevelDocument m_levelDocument;
+    EditorDecorationsDocument m_modelsDocument;
     // The level section as the file holds it after the last read or save. A frame whose live fog
     // and custom lights render a different section has unsaved level work.
     std::string m_levelFingerprint;
+    std::string m_modelsFingerprint;
     // Latched by the first frame that renders a different section, so the comparison runs until
     // the level is edited and not once per frame after that.
     bool m_levelTouched = false;
+    bool m_modelsTouched = false;
     // The materials the panel authored since the last Apply, which are the blocks a save
     // rewrites. Everything else in the file is left exactly as it was.
     std::vector<std::string> m_touchedMaterials;
@@ -969,4 +1066,46 @@ private:
     float m_grabStart[2] = {};
     float m_grabLoggedPosition[3] = {};
     ParticleGizmoState m_particleGizmo;
+
+    int32_t m_selectedDecoration = -1;
+    int32_t m_hoverDecoration = -1;
+    bool m_decorPlacing = false;
+    bool m_decorPlaceAlignToNormal = false;
+    float m_decorPlaceNormalOffset = 0.0f;
+    int32_t m_decorCatalogSelected = -1;
+    char m_decorCatalogSearch[64] = {};
+    EditorModelDecoration m_decorClipboard;
+    bool m_hasDecorClipboard = false;
+
+    bool m_decorBrowseOpen = false;
+    std::string m_decorBrowseDir;
+    char m_decorBrowsePathInput[512] = {};
+    std::string m_decorBrowseSelectedFile;
+
+    EditorGizmoPart m_hoverDecorGizmoPart = EditorGizmoPart::None;
+    int32_t m_hoverDecorGizmoAxis = -1;
+    bool m_decorGizmoDragging = false;
+    bool m_decorGizmoRotating = false;
+    int32_t m_decorGizmoAxis = 0;
+    float m_decorGizmoStart[2] = {};
+    float m_decorGizmoDir[2] = {};
+    float m_decorGizmoPixelsPerUnit = 0.0f;
+    float m_decorGizmoAxisVector[3] = {};
+    float m_decorGizmoOriginStart[3] = {};
+    float m_decorGizmoAnglesStart[3] = {};
+    int32_t m_decorGizmoAttachedLightIndex = -1;
+    float m_decorGizmoLightStartPos[3] = {};
+    float m_decorGizmoLightStartDir[3] = {};
+
+    bool m_decorGrabDragging = false;
+    bool m_decorGrabMoved = false;
+    int32_t m_decorGrabIndex = -1;
+    float m_decorGrabStart[2] = {};
+    float m_decorGrabOriginStart[3] = {};
+    int32_t m_decorGrabAttachedLightIndex = -1;
+    float m_decorGrabLightStartPos[3] = {};
+
+    EditorUndoHistory m_undoHistory;
+    int32_t m_pendingUndoDelta = 0;
+    bool m_undoResetPending = false;
 };

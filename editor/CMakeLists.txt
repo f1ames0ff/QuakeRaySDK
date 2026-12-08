@@ -34,7 +34,10 @@ set(QR_EDITOR_COMMON_SOURCES
     EditorAiTexture.cpp
     EditorAiWorkerClient.cpp
     EditorAiWorkerProtocol.cpp
+    EditorDecorationPanel.cpp
+    EditorDecorations.cpp
     EditorDtalPipeline.cpp
+    EditorGizmo.cpp
     EditorGui.cpp
     EditorOverlayPipeline.cpp
     EditorEffectsPanel.cpp
@@ -48,6 +51,7 @@ set(QR_EDITOR_COMMON_SOURCES
     EditorLightSelection.cpp
     EditorLightSelection.h
     EditorUi.cpp
+    EditorUndoHistory.cpp
     EditorViewport.cpp
     EditorSpatial.cpp
     Scene.cpp
@@ -164,6 +168,7 @@ if(QR_BUILD_TESTS)
         EditorAiTexture.cpp
         EditorAiWorkerClient.cpp
         EditorAiWorkerProtocol.cpp
+        EditorDecorations.cpp
         EditorDtalPipeline.cpp
         EditorGui.cpp
         EditorLightSelection.cpp
@@ -175,6 +180,7 @@ if(QR_BUILD_TESTS)
         EditorSettings.cpp
         EditorSpatial.cpp
         EditorUi.cpp
+        EditorUndoHistory.cpp
         EditorViewport.cpp
         Scene.cpp
         Assets.cpp

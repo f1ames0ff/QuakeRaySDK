@@ -20,6 +20,7 @@
 #include "EditorAiTexture.h"
 #include "EditorAiWorkerClient.h"
 #include "EditorAiWorkerProtocol.h"
+#include "EditorDecorations.h"
 #include "EditorDtalPipeline.h"
 #include "EditorGui.h"
 #include "EditorLightSelection.h"
@@ -27,6 +28,7 @@
 #include "EditorSceneRuntime.h"
 #include "EditorSession.h"
 #include "EditorUi.h"
+#include "EditorUndoHistory.h"
 #include "EditorViewport.h"
 #include "Scene.h"
 
@@ -60,6 +62,8 @@ struct RecordedTracedUpload
 {
     uint64_t uniqueID = 0;
     float defaultEmission = 0.0f;
+    uint32_t flags = 0;
+    QrGeometryType geomType = QR_GEOMETRY_TYPE_STATIC;
     std::vector<QrVertex> vertices;
     std::vector<uint32_t> indices;
 };
@@ -89,6 +93,7 @@ void ResetRuntimeUploadLog(bool enableRecording)
     g_uploadedMediumVolumes.clear();
     g_mediumVolumeUploadCalls = 0u;
 }
+
 } // namespace
 
 extern "C" {
@@ -325,6 +330,8 @@ QrResult QRCONV qrUploadGeometry(QrInstance qrInstance, const QrGeometryUploadIn
         RecordedTracedUpload rec;
         rec.uniqueID = pUploadInfo->uniqueID;
         rec.defaultEmission = pUploadInfo->defaultEmission;
+        rec.flags = pUploadInfo->flags;
+        rec.geomType = pUploadInfo->geomType;
         if (pUploadInfo->pVertices != nullptr && pUploadInfo->vertexCount > 0u)
         {
             rec.vertices.assign(pUploadInfo->pVertices,
@@ -6888,6 +6895,953 @@ bool TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync()
     return clearedOk;
 }
 
+void AppendAliasPose(std::vector<uint8_t> &out, const char *name, uint8_t zTop)
+{
+    for (int i = 0; i < 8; i++)
+    {
+        out.push_back(0);
+    }
+    for (int i = 0; i < 16; i++)
+    {
+        const char ch = (name != nullptr && name[i] != '\0') ? name[i] : '\0';
+        out.push_back(uint8_t(ch));
+        if (ch == '\0')
+        {
+            for (int j = i + 1; j < 16; j++)
+            {
+                out.push_back(0);
+            }
+            break;
+        }
+    }
+    const uint8_t verts[3][4] = {
+        { 10, 0, zTop, 0 },
+        { 0, 10, 0, 0 },
+        { 0, 0, 0, 0 },
+    };
+    for (const auto &v : verts)
+    {
+        out.insert(out.end(), v, v + 4);
+    }
+}
+
+std::vector<uint8_t> BuildSyntheticAliasMdl(int32_t synctype,
+                                            const std::vector<float> &groupIntervals,
+                                            int32_t singleFrameCount = 1)
+{
+    std::vector<uint8_t> out;
+    const bool hasGroup = groupIntervals.size() > 1u;
+    const int32_t numFrames = hasGroup ? 1 : std::max(1, singleFrameCount);
+
+    AppendLe32(out, 0x4F504449u); // "IDPO"
+    AppendLe32(out, 6u);
+    AppendLeF32(out, 1.0f);
+    AppendLeF32(out, 1.0f);
+    AppendLeF32(out, 1.0f);
+    AppendLeF32(out, 0.0f);
+    AppendLeF32(out, 0.0f);
+    AppendLeF32(out, 0.0f);
+    AppendLeF32(out, 16.0f);
+    AppendLeF32(out, 0.0f);
+    AppendLeF32(out, 0.0f);
+    AppendLeF32(out, 0.0f);
+    AppendLe32(out, 1u); // numSkins
+    AppendLe32(out, 2u); // skinWidth
+    AppendLe32(out, 2u); // skinHeight
+    AppendLe32(out, 3u); // numVerts
+    AppendLe32(out, 1u); // numTris
+    AppendLe32(out, uint32_t(numFrames));
+    AppendLe32(out, uint32_t(synctype));
+    AppendLe32(out, 0u);
+    AppendLeF32(out, 1.0f);
+
+    // 1 skin (type 0, 4 pixels)
+    AppendLe32(out, 0u);
+    out.insert(out.end(), 4u, 200u);
+
+    // 3 stverts
+    for (int i = 0; i < 3; i++)
+    {
+        AppendLe32(out, 0u);
+        AppendLe32(out, uint32_t(i & 1));
+        AppendLe32(out, uint32_t((i >> 1) & 1));
+    }
+
+    // 1 triangle
+    AppendLe32(out, 1u);
+    AppendLe32(out, 0u);
+    AppendLe32(out, 1u);
+    AppendLe32(out, 2u);
+
+    if (hasGroup)
+    {
+        AppendLe32(out, 1u); // frameType = group
+        AppendLe32(out, uint32_t(groupIntervals.size()));
+        for (int i = 0; i < 8; i++)
+        {
+            out.push_back(0);
+        }
+        for (float iv : groupIntervals)
+        {
+            AppendLeF32(out, iv);
+        }
+        for (size_t g = 0; g < groupIntervals.size(); g++)
+        {
+            const std::string fname = "g" + std::to_string(g);
+            AppendAliasPose(out, fname.c_str(), uint8_t(10u + g * 20u));
+        }
+    }
+    else
+    {
+        for (int32_t f = 0; f < numFrames; f++)
+        {
+            AppendLe32(out, 0u);
+            const std::string fname = "f" + std::to_string(f);
+            AppendAliasPose(out, fname.c_str(), uint8_t(10u + f * 20u));
+        }
+    }
+    return out;
+}
+
+bool WriteBinaryBytes(const std::filesystem::path &path, const std::vector<uint8_t> &bytes)
+{
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char *>(bytes.data()), std::streamsize(bytes.size()));
+    return out.good();
+}
+
+bool VerifyInitialModelsYamlRead(const std::string &initial, EditorDecorationsDocument &outDoc)
+{
+    outDoc.LoadFromText(initial);
+    const EditorDecorationsDocument::ReadResult read1 = outDoc.ReadLevel("e1m1");
+    if (!Check(read1.present && read1.hasModels && read1.models.size() == 1u,
+               "models yaml should parse e1m1 entry") ||
+        !Check(read1.models[0].name == "torch_old", "parsed name") ||
+        !Check(read1.models[0].model == "progs/flame.mdl", "parsed model"))
+    {
+        return false;
+    }
+    return Check(read1.models[0].animate && read1.models[0].fps == 0.0f,
+                 "parsed native animate");
+}
+
+bool VerifyModelsYamlMergeAndClear(EditorDecorationsDocument &doc,
+                                   const EditorModelDecoration &initialModel)
+{
+    EditorModelDecoration updated = initialModel;
+    updated.origin[0] = 64.0f;
+    updated.fps = 12.0f;
+    EditorModelDecoration added;
+    added.name = "custom_mdl";
+    added.model = "models/prop.mdl";
+    added.origin[0] = 100.0f;
+    added.origin[1] = -20.0f;
+    added.origin[2] = 12.0f;
+    added.scale = 1.5f;
+
+    const std::string merged = doc.WriteMerged("e1m1", { updated, added }, false);
+    if (!Check(merged.find("note: keep_item_extra") != std::string::npos,
+               "unknown item field should survive merge") ||
+        !Check(merged.find("custom_note: preserve_level") != std::string::npos,
+               "unrelated level should survive merge") ||
+        !Check(merged.find("# keep comment") != std::string::npos,
+               "unrelated comment should survive merge") ||
+        !Check(merged.find("fps: 12") != std::string::npos, "explicit fps should serialize"))
+    {
+        return false;
+    }
+
+    doc.LoadFromText(merged);
+    const EditorDecorationsDocument::ReadResult read2 = doc.ReadLevel("e1m1");
+    if (!Check(read2.models.size() == 2u, "round-trip should read 2 models") ||
+        !Check(std::abs(read2.models[0].origin[0] - 64.0f) < 1e-4f, "round-trip origin") ||
+        !Check(std::abs(read2.models[1].scale - 1.5f) < 1e-4f, "round-trip scale"))
+    {
+        return false;
+    }
+
+    const std::string cleared = doc.WriteMerged("e1m1", {}, true);
+    doc.LoadFromText(cleared);
+    const EditorDecorationsDocument::ReadResult readCleared = doc.ReadLevel("e1m1");
+    if (!Check(cleared.find("models: []") != std::string::npos,
+               "clearing saved models must write models: []"))
+    {
+        return false;
+    }
+    return Check(readCleared.present && readCleared.hasModels && readCleared.models.empty(),
+                 "re-reading cleared models must keep empty models block");
+}
+
+bool VerifyModelsYamlRoundTripAndMerge()
+{
+    const std::string initial =
+        "e1m1:\n"
+        "  models:\n"
+        "    - name: torch_old\n"
+        "      model: progs/flame.mdl\n"
+        "      origin: 10 20 30\n"
+        "      angles: 0 90 0\n"
+        "      scale: 1\n"
+        "      skin: 0\n"
+        "      frame: 0\n"
+        "      animate: true\n"
+        "      enabled: true\n"
+        "      note: keep_item_extra\n"
+        "e1m2:\n"
+        "  # keep comment\n"
+        "  custom_note: preserve_level\n"
+        "  models:\n"
+        "    - model: progs/barrel.mdl\n"
+        "      origin: 1 2 3\n";
+
+    EditorDecorationsDocument doc;
+    if (!VerifyInitialModelsYamlRead(initial, doc))
+    {
+        return false;
+    }
+    const EditorDecorationsDocument::ReadResult read1 = doc.ReadLevel("e1m1");
+    return VerifyModelsYamlMergeAndClear(doc, read1.models[0]);
+}
+
+bool VerifyDecorationTransformAndBounds()
+{
+    const float angles[3] = { 15.0f, -45.0f, 25.0f };
+    float rot[3][3] = {};
+    BuildEditorDecorationRotation3x3(angles, rot);
+    float extracted[3] = {};
+    ExtractEditorDecorationAnglesDeg3x3(rot, extracted);
+    float rot2[3][3] = {};
+    BuildEditorDecorationRotation3x3(extracted, rot2);
+    for (int r = 0; r < 3; r++)
+    {
+        for (int c = 0; c < 3; c++)
+        {
+            if (!Check(std::abs(rot[r][c] - rot2[r][c]) < 1e-4f, "euler rot round-trip"))
+            {
+                return false;
+            }
+        }
+    }
+
+    const float startAngles[3] = { 0.0f, 0.0f, 0.0f };
+    const float zAxis[3] = { 0.0f, 0.0f, 1.0f };
+    float rotatedAngles[3] = {};
+    RotateEditorDecorationAnglesAroundAxis(startAngles, zAxis, 90.0f, rotatedAngles);
+    EditorModelDecoration dec;
+    dec.origin[0] = 100.0f;
+    dec.origin[1] = 200.0f;
+    dec.origin[2] = 50.0f;
+    dec.scale = 2.0f;
+    std::copy_n(rotatedAngles, 3, dec.angles);
+
+    const float localPos[3] = { 3.0f, 0.0f, 0.0f };
+    const float center[3] = { 1.0f, 0.0f, 2.0f };
+    float world[3] = {};
+    TransformEditorDecorationPoint(dec, localPos, center, world);
+    // (3 + 1) * 2 = +8 along local +X, rotated +90 around Z -> +8 along world +Y; z = 2*2 = +4
+    if (!Check(std::abs(world[0] - 100.0f) < 1e-3f && std::abs(world[1] - 208.0f) < 1e-3f &&
+                   std::abs(world[2] - 54.0f) < 1e-3f,
+               "TransformEditorDecorationPoint must apply frameCenter, scale, rot, and origin"))
+    {
+        return false;
+    }
+
+    EditorPreviewModel model;
+    model.frames.resize(1);
+    std::copy_n(center, 3, model.frames[0].center);
+    QrVertex v0 = {};
+    v0.position[0] = -1.0f;
+    v0.position[1] = -2.0f;
+    v0.position[2] = -2.0f;
+    QrVertex v1 = {};
+    v1.position[0] = 3.0f;
+    v1.position[1] = 2.0f;
+    v1.position[2] = 4.0f;
+    model.frames[0].vertices = { v0, v1 };
+
+    float bmin[3] = {};
+    float bmax[3] = {};
+    float sizeMeters = 0.0f;
+    if (!Check(ComputeEditorDecorationBounds(dec, model, bmin, bmax, sizeMeters),
+               "ComputeEditorDecorationBounds failed") ||
+        !Check(sizeMeters > 0.0f, "bounds size meters positive"))
+    {
+        return false;
+    }
+
+    EditorAliasInstance alias;
+    alias.isDecoration = true;
+    alias.decorationIndex = 0;
+    alias.hasBounds = true;
+    std::copy_n(bmin, 3, alias.boundsMin);
+    std::copy_n(bmax, 3, alias.boundsMax);
+    const float rayOrigin[3] = { 50.0f, 200.0f, 54.0f };
+    const float rayDir[3] = { 1.0f, 0.0f, 0.0f };
+    float pickDist = 0.0f;
+    if (!Check(PickEditorDecorationBounds({ dec }, { alias }, rayOrigin, rayDir, pickDist) == 0,
+               "PickEditorDecorationBounds should hit enabled decoration"))
+    {
+        return false;
+    }
+    dec.enabled = false;
+    return Check(PickEditorDecorationBounds({ dec }, { alias }, rayOrigin, rayDir, pickDist) == -1,
+                 "PickEditorDecorationBounds should skip disabled decoration");
+}
+
+bool VerifySyntheticGroupModelLoading(const EditorAssetSource &assets,
+                                     EditorPreviewModel &outSyncModel,
+                                     EditorPreviewModel &outRandModel)
+{
+    std::string err;
+    if (!Check(LoadEditorPreviewModel("progs/sync_grp.mdl", assets, nullptr, outSyncModel, err),
+               "load sync mdl") ||
+        !Check(LoadEditorPreviewModel("progs/rand_grp.mdl", assets, nullptr, outRandModel, err),
+               "load rand mdl"))
+    {
+        return false;
+    }
+
+    if (!Check(!outSyncModel.randomSync && outRandModel.randomSync, "synctype parsed") ||
+        !Check(outSyncModel.frames.size() == 1u && outSyncModel.frames[0].groupPoses.size() == 3u,
+               "group poses count"))
+    {
+        return false;
+    }
+
+    const auto &gp = outSyncModel.frames[0].groupPoses;
+    if (!Check(std::abs(gp[0].intervalSeconds - 0.08f) < 1e-4f, "cumulative interval 0") ||
+        !Check(std::abs(gp[1].intervalSeconds - 0.10f) < 1e-4f, "cumulative interval 1") ||
+        !Check(std::abs(gp[2].intervalSeconds - 0.12f) < 1e-4f, "cumulative interval 2"))
+    {
+        return false;
+    }
+    return Check(std::abs(outRandModel.frames[0].groupPoses[1].intervalSeconds - 0.08f) < 1e-4f,
+                 "per-frame interval decoding");
+}
+
+bool VerifyGroupIntervalAndPhaseStepping(const EditorPreviewModel &syncModel,
+                                         const EditorPreviewModel &randModel)
+{
+    const auto &gp = syncModel.frames[0].groupPoses;
+    EditorModelDecoration dec;
+    dec.animate = true;
+    dec.fps = 0.0f; // Native
+    const EditorDecorationPoseRef p0 = ResolveEditorDecorationPose(dec, syncModel, 0.04, 1u);
+    const EditorDecorationPoseRef p1 = ResolveEditorDecorationPose(dec, syncModel, 0.10, 1u);
+    const EditorDecorationPoseRef p2 = ResolveEditorDecorationPose(dec, syncModel, 0.20, 1u);
+    const EditorDecorationPoseRef pWrap = ResolveEditorDecorationPose(dec, syncModel, 0.34, 1u);
+    if (!Check(std::abs(p0.center[2] - gp[0].center[2]) < 1e-3f, "native group step 0") ||
+        !Check(std::abs(p1.center[2] - gp[1].center[2]) < 1e-3f, "native group step 1") ||
+        !Check(std::abs(p2.center[2] - gp[2].center[2]) < 1e-3f, "native group step 2") ||
+        !Check(std::abs(pWrap.center[2] - gp[0].center[2]) < 1e-3f, "native group step wrap"))
+    {
+        return false;
+    }
+
+    bool sawDiffPhase = false;
+    for (uint32_t s = 2u; s < 32u; s++)
+    {
+        const EditorDecorationPoseRef a = ResolveEditorDecorationPose(dec, randModel, 0.02, 1u);
+        const EditorDecorationPoseRef b = ResolveEditorDecorationPose(dec, randModel, 0.02, s);
+        if (std::abs(a.center[2] - b.center[2]) > 1e-2f)
+        {
+            sawDiffPhase = true;
+            break;
+        }
+    }
+    dec.fps = 20.0f; // 0.05s uniform override
+    const EditorDecorationPoseRef ov = ResolveEditorDecorationPose(dec, syncModel, 0.06, 1u);
+    if (!Check(sawDiffPhase, "ST_RAND deterministic phase spread across seeds"))
+    {
+        return false;
+    }
+    return Check(std::abs(ov.center[2] - gp[1].center[2]) < 1e-3f, "explicit fps override");
+}
+
+bool VerifyAliasFrameGroupNativeTiming()
+{
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "qray_decor_timing_test";
+    struct TempDirCleanup
+    {
+        std::filesystem::path dir;
+        ~TempDirCleanup()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    };
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+    const TempDirCleanup cleanup{ tmpDir };
+
+    // Model A: ST_SYNC with cumulative intervals 0.08, 0.18, 0.30 -> durations 0.08, 0.10, 0.12
+    const auto bytesSync = BuildSyntheticAliasMdl(0, { 0.08f, 0.18f, 0.30f });
+    // Model B: ST_RAND with non-monotonic per-frame intervals 0.12, 0.08, 0.12
+    const auto bytesRand = BuildSyntheticAliasMdl(1, { 0.12f, 0.08f, 0.12f });
+    if (!Check(WriteBinaryBytes(tmpDir / "progs" / "sync_grp.mdl", bytesSync), "write sync mdl") ||
+        !Check(WriteBinaryBytes(tmpDir / "progs" / "rand_grp.mdl", bytesRand), "write rand mdl"))
+    {
+        return false;
+    }
+
+    EditorAssetSource assets;
+    MountEditorGameDirectory(assets, tmpDir.string());
+    EditorPreviewModel syncModel;
+    EditorPreviewModel randModel;
+    if (!VerifySyntheticGroupModelLoading(assets, syncModel, randModel))
+    {
+        return false;
+    }
+    return VerifyGroupIntervalAndPhaseStepping(syncModel, randModel);
+}
+
+bool VerifyRuntimeDecorationsStaticDynamicAndMaterials()
+{
+    struct LogGuard
+    {
+        ~LogGuard() { ResetRuntimeUploadLog(false); }
+    } guard;
+
+    const std::filesystem::path tmpDir =
+        std::filesystem::temp_directory_path() / "qray_decor_runtime_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmpDir, ec);
+
+    const auto crateBytes = BuildSyntheticAliasMdl(0, {}, 1);
+    const auto flameBytes = BuildSyntheticAliasMdl(1, { 0.1f, 0.1f }, 1);
+    if (!Check(WriteBinaryBytes(tmpDir / "progs" / "crate.mdl", crateBytes), "write crate.mdl") ||
+        !Check(WriteBinaryBytes(tmpDir / "progs" / "flame.mdl", flameBytes), "write flame.mdl"))
+    {
+        return false;
+    }
+
+    EditorAssetSource assets;
+    MountEditorGameDirectory(assets, tmpDir.string());
+    EditorCameraBasis cam;
+    QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    QrMaterial fallbackMat = 999u;
+
+    EditorSceneRuntime rt;
+    rt.settings = EditorRenderSettings{};
+    rt.settings.truelight = 1.0f;
+    EditorTexture wallTex;
+    wallTex.name = "textures/wall";
+    wallTex.width = 2;
+    wallTex.height = 2;
+    wallTex.rgba.assign(16u, 180u);
+    rt.scene.textures.push_back(std::move(wallTex));
+    EditorSurface wallSurf;
+    wallSurf.textureName = "textures/wall";
+    wallSurf.texture = 0;
+    wallSurf.hasAuthoredNormals = true;
+    AppendForceRasterTriangle(wallSurf, 0u, 0.0f);
+    rt.scene.surfaces.push_back(std::move(wallSurf));
+    rt.materials.Rebuild(rt.scene);
+    rt.CaptureBaseSceneCounts();
+
+    EditorMaterialsDocument matDoc;
+    matDoc.LoadFromText(
+        "materials:\n"
+        "  - name: progs/crate.mdl:frame0\n"
+        "    roughness_override: 0.25\n"
+        "  - name: progs/flame.mdl:frame0\n"
+        "    is_light: true\n"
+        "    emissive_factor: 3\n");
+    EditorMaterialsDocument baseMatDoc;
+    EditorDecorationsDocument decDoc;
+    decDoc.LoadFromText(
+        "e1m1:\n"
+        "  models:\n"
+        "    - name: crate1\n"
+        "      model: progs/crate.mdl\n"
+        "      origin: 32 0 16\n"
+        "      animate: false\n"
+        "    - name: flame1\n"
+        "      model: progs/flame.mdl\n"
+        "      origin: 96 0 24\n"
+        "      animate: true\n");
+
+    rt.CreateTextureMaterials(dummyInstance, assets);
+    rt.ApplyMaterialsDocuments(matDoc, &baseMatDoc);
+    const EditorDecorationBuildContext decCtx{
+        dummyInstance, nullptr, &matDoc, &baseMatDoc, {},
+    };
+    rt.ApplyDecorationsDocument(decDoc, "e1m1", assets, decCtx);
+
+    const int32_t crateMatIdx = rt.materials.IndexOf("progs/crate.mdl:frame0");
+    const int32_t flameMatIdx = rt.materials.IndexOf("progs/flame.mdl:frame0");
+    if (!Check(rt.scene.aliasInstances.size() == 2u, "2 decoration alias instances") ||
+        !Check(rt.scene.aliasInstances[0].isDecoration &&
+                   rt.scene.aliasInstances[0].uniqueID == ((uint64_t(3) << 60) | 1u),
+               "static decoration alias UID") ||
+        !Check(crateMatIdx >= 0 &&
+                   std::abs(rt.materials.At(size_t(crateMatIdx)).roughnessOverride - 0.25f) < 1e-4f,
+               "crate material override loaded") ||
+        !Check(flameMatIdx >= 0 && rt.materials.At(size_t(flameMatIdx)).luma,
+               "flame material override loaded") ||
+        !Check(rt.scene.surfaces.size() == 2u,
+               "only static crate should batch into static scene.surfaces (not animated flame)"))
+    {
+        rt.DestroyGpuResources(dummyInstance);
+        std::filesystem::remove_all(tmpDir, ec);
+        return false;
+    }
+
+    ResetRuntimeUploadLog(true);
+    rt.UploadStaticGeometry(dummyInstance, assets, fallbackMat);
+    const size_t staticCount = g_recordedTracedUploads.size();
+    rt.UploadDynamicDecorations(dummyInstance, assets, cam, 0.15f, fallbackMat);
+    const bool dynamicUploaded =
+        g_recordedTracedUploads.size() == staticCount + 1u &&
+        g_recordedTracedUploads.back().uniqueID == 0x60000100ull &&
+        g_recordedTracedUploads.back().geomType == QR_GEOMETRY_TYPE_DYNAMIC &&
+        (g_recordedTracedUploads.back().flags & QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT) != 0u;
+
+    rt.DestroyGpuResources(dummyInstance);
+    std::filesystem::remove_all(tmpDir, ec);
+    return Check(staticCount == 2u, "wall + static crate uploaded statically") &&
+           Check(dynamicUploaded,
+                 "animated flame must upload dynamically with ray-only emission bit");
+}
+
+bool VerifyDecorationModelLightGenerationAndMove()
+{
+    const std::vector<std::string> lightModels = { "flame.mdl", "torch_custom.mdl" };
+    if (!Check(EditorModelPathMatchesLightModelList("progs/flame.mdl", lightModels),
+               "default flame.mdl matches") ||
+        !Check(EditorModelPathMatchesLightModelList("models/torch_custom.mdl", lightModels),
+               "custom torch_custom.mdl matches") ||
+        !Check(!EditorModelPathMatchesLightModelList("progs/crate.mdl", lightModels),
+               "crate.mdl should not match"))
+    {
+        return false;
+    }
+
+    EditorScene scene;
+    std::vector<EditorLight> bspLights;
+    EditorLight nearbyBsp;
+    nearbyBsp.position[0] = 80.0f;
+    nearbyBsp.position[1] = 200.0f;
+    nearbyBsp.position[2] = 32.0f;
+    nearbyBsp.className = "light";
+    nearbyBsp.radius = 200.0f;
+    SetEditorLightIntensity(nearbyBsp, 250.0f);
+    bspLights.push_back(nearbyBsp);
+
+    EditorAliasInstance alias;
+    alias.isDecoration = true;
+    alias.decorationIndex = 0;
+    alias.modelName = "models/torch_custom.mdl";
+    alias.className = "decoration";
+    alias.origin[0] = 100.0f;
+    alias.origin[1] = 200.0f;
+    alias.origin[2] = 30.0f;
+    alias.uniqueID = (uint64_t(3) << 60) | 1u;
+    alias.aliasInstanceId = 1u;
+    alias.hasBounds = true;
+    alias.boundsMin[0] = 94.0f;
+    alias.boundsMin[1] = 194.0f;
+    alias.boundsMin[2] = 24.0f;
+    alias.boundsMax[0] = 106.0f;
+    alias.boundsMax[1] = 206.0f;
+    alias.boundsMax[2] = 54.0f;
+    scene.aliasInstances.push_back(alias);
+
+    const ModelLightRestoreResult first =
+        RestoreLightsForAliasInstances(scene, bspLights, { &scene.aliasInstances[0] });
+    const ModelLightRestoreResult second =
+        RestoreLightsForAliasInstances(scene, bspLights, { &scene.aliasInstances[0] });
+    if (!Check(first.added == 1u && scene.lights.size() == 1u,
+               "decoration should generate 1 fallback light") ||
+        !Check(second.added == 0u && scene.lights.size() == 1u,
+               "second generate must not duplicate light") ||
+        !Check(scene.lights[0].className == "light_decoration", "light_decoration className") ||
+        !Check(std::abs(scene.lights[0].position[0] - 100.0f) < 1e-3f &&
+                   std::abs(scene.lights[0].position[2] - 43.5f) < 1e-2f,
+               "decoration light spawned at bounds zFrac=0.65 (not stolen from nearby BSP light)"))
+    {
+        return false;
+    }
+
+    // Move decoration + attached light together by (+64, -32, +16)
+    const float delta[3] = { 64.0f, -32.0f, 16.0f };
+    for (int axis = 0; axis < 3; axis++)
+    {
+        scene.aliasInstances[0].origin[axis] += delta[axis];
+        scene.aliasInstances[0].boundsMin[axis] += delta[axis];
+        scene.aliasInstances[0].boundsMax[axis] += delta[axis];
+        scene.lights[0].position[axis] += delta[axis];
+    }
+    return Check(EditorMapLightMatchesAliasInstance(scene.lights[0], scene.aliasInstances[0]),
+                 "moved attached light matches moved decoration") &&
+           Check(FindAttachedAliasInstanceForLight(scene, scene.lights[0]) ==
+                     &scene.aliasInstances[0],
+                 "FindAttachedAliasInstanceForLight stays linked after move");
+}
+
+bool TestDecorationsLayerEndToEnd()
+{
+    return VerifyModelsYamlRoundTripAndMerge() && VerifyDecorationTransformAndBounds() &&
+           VerifyAliasFrameGroupNativeTiming() &&
+           VerifyRuntimeDecorationsStaticDynamicAndMaterials() &&
+           VerifyDecorationModelLightGenerationAndMove();
+}
+
+bool VerifyUndoCommitCombinedLabel(EditorUndoHistory &history)
+{
+    EditorUndoSnapshot s1 = history.Current();
+    EditorLight c1;
+    c1.position[0] = 100.0f;
+    s1.state.customLights.push_back(c1);
+    s1.selection.selectedCustomLight = 0;
+    if (!Check(history.CommitIfChanged(s1) && history.UndoCount() == 1u && !history.CanRedo(),
+               "commit step 1 stack state") ||
+        !Check(history.NextUndoLabel() == "Lights", "commit step 1 label Lights"))
+    {
+        return false;
+    }
+
+    EditorUndoSnapshot s2 = history.Current();
+    s2.label.clear();
+    EditorModelDecoration d1;
+    d1.model = "progs/flame.mdl";
+    s2.state.decorations.push_back(d1);
+    s2.state.customLights[0].position[0] = 120.0f;
+    s2.selection.selectedDecoration = 0;
+    if (!Check(history.CommitIfChanged(s2) && history.UndoCount() == 2u,
+               "commit step 2 count") ||
+        !Check(history.NextUndoLabel() == "Models + Lights", "commit step 2 combined label"))
+    {
+        return false;
+    }
+    return true;
+}
+
+bool VerifyUndoStepAndNoOpSelection(EditorUndoHistory &history)
+{
+    std::string label;
+    const EditorUndoSnapshot *u1 = history.Undo(&label);
+    if (!Check(u1 != nullptr && label == "Models + Lights", "undo step 2 label") ||
+        !Check(u1->state.decorations.empty() && u1->state.customLights.size() == 1u,
+               "undo step 2 state collections") ||
+        !Check(std::fabs(u1->state.customLights[0].position[0] - 100.0f) < 1.0e-5f,
+               "undo step 2 custom light pos") ||
+        !Check(history.UndoCount() == 1u && history.RedoCount() == 1u, "undo/redo counts"))
+    {
+        return false;
+    }
+    if (!Check(history.NextRedoLabel() == "Models + Lights" &&
+                   history.NextUndoLabel() == "Lights",
+               "next undo/redo labels after step 2"))
+    {
+        return false;
+    }
+
+    EditorUndoSnapshot selOnly = history.Current();
+    selOnly.selection.selectedMaterial = 0;
+    return Check(!history.CommitIfChanged(selOnly) && history.UndoCount() == 1u,
+                 "no-op selection commit skips history step") &&
+           Check(history.RedoCount() == 1u && history.Current().selection.selectedMaterial == 0,
+                 "no-op selection commit preserves redo and updates selection");
+}
+
+bool TestUndoBasicBranchingAndNoOp()
+{
+    EditorMaterialTable materials;
+    materials.Ensure("textures/wall");
+
+    EditorUndoHistory history;
+    EditorUndoSnapshot s0;
+    history.Reset(materials, s0);
+    if (!Check(history.IsInitialized() && history.MaxSteps() == kEditorUndoMaxSteps,
+               "undo history initialized") ||
+        !Check(!history.CanUndo() && !history.CanRedo(), "undo history initial empty stacks"))
+    {
+        return false;
+    }
+    if (!VerifyUndoCommitCombinedLabel(history) || !VerifyUndoStepAndNoOpSelection(history))
+    {
+        return false;
+    }
+
+    EditorUndoSnapshot sBranch = history.Current();
+    sBranch.label.clear();
+    sBranch.state.settings.bloomIntensity = 0.75f;
+    if (!Check(history.CommitIfChanged(sBranch) && history.UndoCount() == 2u,
+               "new edit after undo commits"))
+    {
+        return false;
+    }
+    return Check(!history.CanRedo() && history.RedoCount() == 0u,
+                 "new edit after undo clears redo stack") &&
+           Check(history.NextUndoLabel() == "Sky & Settings", "branch commit label");
+}
+
+bool CommitSequentialExposureSteps(EditorUndoHistory &history, int count)
+{
+    for (int i = 1; i <= count; i++)
+    {
+        EditorUndoSnapshot snap = history.Current();
+        snap.label.clear();
+        snap.state.settings.localExposure = float(i);
+        if (!Check(history.CommitIfChanged(snap), "commit step inside 130 loop"))
+        {
+            return false;
+        }
+    }
+    return Check(history.UndoCount() == 100u && history.RedoCount() == 0u,
+                 "undo stack capped at 100 entries after 130 edits") &&
+           Check(std::fabs(history.Current().state.settings.localExposure - 130.0f) < 1.0e-5f,
+                 "latest localExposure is 130");
+}
+
+bool VerifyUndo100StepsDownTo30(EditorUndoHistory &history)
+{
+    for (int step = 0; step < 100; step++)
+    {
+        const EditorUndoSnapshot *undone = history.Undo();
+        if (!Check(undone != nullptr &&
+                       std::fabs(undone->state.settings.localExposure - float(129 - step)) <
+                           1.0e-5f,
+                   "undo LIFO order down to oldest retained entry 30"))
+        {
+            return false;
+        }
+    }
+    return Check(!history.CanUndo() && history.Undo() == nullptr, "undo exhausted at step 30") &&
+           Check(history.RedoCount() == 100u &&
+                     std::fabs(history.Current().state.settings.localExposure - 30.0f) < 1.0e-5f,
+                 "oldest retained step is 30");
+}
+
+bool VerifyRedo100StepsUpTo130(EditorUndoHistory &history)
+{
+    for (int step = 0; step < 100; step++)
+    {
+        const EditorUndoSnapshot *redone = history.Redo();
+        if (!Check(redone != nullptr &&
+                       std::fabs(redone->state.settings.localExposure - float(31 + step)) < 1.0e-5f,
+                   "redo LIFO order back up to 130"))
+        {
+            return false;
+        }
+    }
+    return Check(!history.CanRedo() && history.Redo() == nullptr && history.UndoCount() == 100u,
+                 "redo exhausted after restoring all 100 steps");
+}
+
+bool TestUndoMax100StepCapacity()
+{
+    EditorMaterialTable materials;
+    EditorUndoHistory history(kEditorUndoMaxSteps);
+    EditorUndoSnapshot initial;
+    initial.state.settings.localExposure = 0.0f;
+    history.Reset(materials, initial);
+
+    return CommitSequentialExposureSteps(history, 130) && VerifyUndo100StepsDownTo30(history) &&
+           VerifyRedo100StepsUpTo130(history);
+}
+
+bool SetupMaterialUndoDeltaScenario(EditorMaterialTable &current, EditorMaterialTable &baseline,
+                                    EditorUndoHistory &history, int32_t &outFlameIdx,
+                                    std::vector<uint8_t> &outExpectedMask)
+{
+    const int32_t wallIdx = current.Ensure("textures/wall");
+    current.At(size_t(wallIdx)).roughnessOverride = 0.5f;
+    baseline = current;
+    history.Reset(current, EditorUndoSnapshot{});
+
+    // Passive lazy registration of a model skin must not create an undo diff.
+    outFlameIdx = current.Ensure("progs/flame.mdl:frame0");
+    EditorMaterialParams flameBaseParams;
+    flameBaseParams.luma = true;
+    flameBaseParams.emissiveFactor = 2.0f;
+    current.At(size_t(outFlameIdx)) = flameBaseParams;
+    const int32_t baseFlameIdx = baseline.Ensure("progs/flame.mdl:frame0");
+    baseline.At(size_t(baseFlameIdx)) = flameBaseParams;
+    history.RegisterInitialMaterialIfAbsent("progs/flame.mdl:frame0", flameBaseParams);
+
+    EditorUndoSnapshot sPassive;
+    sPassive.state.modifiedMaterials = history.CaptureModifiedMaterials(current);
+    if (!Check(!history.CommitIfChanged(sPassive) && history.UndoCount() == 0u,
+               "passive material registration creates zero undo steps"))
+    {
+        return false;
+    }
+
+    current.At(size_t(outFlameIdx)).roughnessOverride = 0.15f;
+    EditorEmissiveBlock brush;
+    brush.brushWidth = 2u;
+    brush.brushHeight = 2u;
+    brush.brushMask = { 0u, 128u, 255u, 64u };
+    outExpectedMask = brush.brushMask;
+    current.At(size_t(outFlameIdx)).emissiveBlocks.push_back(brush);
+
+    EditorUndoSnapshot sEdited;
+    sEdited.state.modifiedMaterials = history.CaptureModifiedMaterials(current);
+    return Check(sEdited.state.modifiedMaterials.size() == 1u &&
+                     sEdited.state.modifiedMaterials.count("textures/wall") == 0u,
+                 "only edited material recorded in delta map") &&
+           Check(history.CommitIfChanged(sEdited), "edited material snapshot commits");
+}
+
+bool VerifyMaterialUndoPastSaveAndRedo(EditorMaterialTable &current,
+                                       const EditorMaterialTable &baseline,
+                                       EditorUndoHistory &history, int32_t flameIdx,
+                                       const std::vector<uint8_t> &expectedMask)
+{
+    auto defaultFn = [](const std::string &) { return EditorMaterialParams{}; };
+    if (!Check(CollectDirtyMaterialNames(current, baseline, defaultFn).empty(),
+               "clean after simulated Apply"))
+    {
+        return false;
+    }
+
+    const EditorUndoSnapshot *undone = history.Undo();
+    if (!Check(undone != nullptr &&
+                   ApplyEditorUndoMaterials(current, history.MaterialOrigin(),
+                                            undone->state.modifiedMaterials),
+               "undo applies material restore"))
+    {
+        return false;
+    }
+    const std::vector<std::string> dirtyAfterUndo =
+        CollectDirtyMaterialNames(current, baseline, defaultFn);
+    if (!Check(std::fabs(current.At(size_t(flameIdx)).roughnessOverride + 1.0f) < 1.0e-5f,
+               "undo restores initial roughnessOverride") ||
+        !Check(current.At(size_t(flameIdx)).emissiveBlocks.empty() &&
+                   dirtyAfterUndo.size() == 1u && dirtyAfterUndo[0] == "progs/flame.mdl:frame0",
+               "undo past save restores initial params and flags dirty"))
+    {
+        return false;
+    }
+
+    const EditorUndoSnapshot *redone = history.Redo();
+    if (!Check(redone != nullptr &&
+                   ApplyEditorUndoMaterials(current, history.MaterialOrigin(),
+                                            redone->state.modifiedMaterials),
+               "redo applies material restore") ||
+        !Check(CollectDirtyMaterialNames(current, baseline, defaultFn).empty() &&
+                   std::fabs(current.At(size_t(flameIdx)).roughnessOverride - 0.15f) < 1.0e-5f,
+               "redo restores roughness and clears dirty flag"))
+    {
+        return false;
+    }
+    return Check(current.At(size_t(flameIdx)).emissiveBlocks.size() == 1u &&
+                     current.At(size_t(flameIdx)).emissiveBlocks[0].brushMask == expectedMask,
+                 "redo restores material brush mask");
+}
+
+bool TestUndoMaterialsOriginAndDirtyTracking()
+{
+    EditorMaterialTable current;
+    EditorMaterialTable baseline;
+    EditorUndoHistory history;
+    int32_t flameIdx = -1;
+    std::vector<uint8_t> expectedMask;
+    if (!SetupMaterialUndoDeltaScenario(current, baseline, history, flameIdx, expectedMask))
+    {
+        return false;
+    }
+    baseline = current;
+    return VerifyMaterialUndoPastSaveAndRedo(current, baseline, history, flameIdx, expectedMask);
+}
+
+bool TestUndoFullSubsystemRoundTrip()
+{
+    EditorMaterialTable mats;
+    mats.Ensure("textures/floor");
+
+    EditorUndoHistory history;
+    EditorUndoSnapshot s0;
+    s0.state.skyGlobal = true;
+    s0.state.sun.enabled = false;
+    s0.selection.selectedMaterial = 0;
+    history.Reset(mats, s0);
+
+    EditorUndoSnapshot s1 = history.Current();
+    mats.At(0).mirror = true;
+    s1.state.modifiedMaterials = history.CaptureModifiedMaterials(mats);
+    s1.state.settings.fogDensity = 0.08f;
+    s1.state.sun.enabled = true;
+    s1.state.sun.pitch = 125.0f;
+    s1.state.skyGlobal = false;
+    s1.state.skyLevel.set[0] = true;
+    s1.state.skyLevel.values[0] = "1";
+    EditorLight ml;
+    ml.position[2] = 64.0f;
+    s1.state.mapLights.push_back(ml);
+    EditorLight cl;
+    cl.position[1] = -32.0f;
+    s1.state.customLights.push_back(cl);
+    EditorEmitterLightOverride ov;
+    ov.name = "progs/flame.mdl";
+    ov.hasRadius = true;
+    ov.radius = 0.75f;
+    s1.state.emitterLightOverrides.push_back(ov);
+    EditorLevelEffect fx;
+    fx.name = "lava_haze";
+    s1.state.levelEffects.push_back(fx);
+    s1.state.hasSavedEffects = true;
+    EditorParticleEmitterDef pem;
+    pem.name = "sparks";
+    pem.spawnRate = 90.0f;
+    s1.state.particleEmitters.push_back(pem);
+    EditorVectorFieldDef vf;
+    vf.name = "wind";
+    vf.intensityUnits = 400.0f;
+    s1.state.vectorFields.push_back(vf);
+    EditorModelDecoration dec;
+    dec.model = "progs/flame2.mdl";
+    dec.origin[0] = 55.0f;
+    dec.animate = true;
+    s1.state.decorations.push_back(dec);
+    s1.state.hasSavedDecorations = true;
+    EditorLocalLightVolume lv;
+    lv.name = "room_01";
+    lv.origin[0] = 128.0f;
+    lv.halfExtents[2] = 96.0f;
+    s1.state.localLightVolumes.push_back(lv);
+    s1.state.hasSavedLocalVolumes = true;
+    s1.selection.selectedEffect = 0;
+    s1.selection.selectedParticleEmitter = 0;
+    s1.selection.selectedVectorField = 0;
+    s1.selection.selectedDecoration = 0;
+    s1.selection.selectedLocalVolume = 0;
+
+    if (!Check(history.CommitIfChanged(s1) && history.NextUndoLabel() == "Scene",
+               "multi-subsystem commit produces Scene label"))
+    {
+        return false;
+    }
+
+    const EditorUndoSnapshot *undone = history.Undo();
+    if (!Check(undone != nullptr && undone->state == s0.state &&
+               undone->selection.selectedDecoration == -1 &&
+               undone->selection.selectedLocalVolume == -1 &&
+               undone->selection.selectedMaterial == 0,
+               "full subsystem undo restores bit-for-bit initial state"))
+    {
+        return false;
+    }
+
+    const EditorUndoSnapshot *redone = history.Redo();
+    return Check(redone != nullptr && redone->state == s1.state &&
+                 redone->selection.selectedDecoration == 0 &&
+                 redone->selection.selectedLocalVolume == 0 &&
+                 redone->selection.selectedEffect == 0,
+                 "full subsystem redo restores bit-for-bit edited state");
+}
+
+bool TestUndoRedoHistory()
+{
+    return TestUndoBasicBranchingAndNoOp() && TestUndoMax100StepCapacity() &&
+           TestUndoMaterialsOriginAndDirtyTracking() && TestUndoFullSubsystemRoundTrip();
+}
+
 } // namespace
 
 int main()
@@ -6947,6 +7901,8 @@ int main()
         TestMaterialParticleMediumYamlRoundTrip,
         TestSceneMaterialMediumVolumesBspLeaves,
         TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync,
+        TestDecorationsLayerEndToEnd,
+        TestUndoRedoHistory,
     };
 
     for (TestFn test : kTests)
