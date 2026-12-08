@@ -179,6 +179,7 @@ if [[ "$no_build" -eq 0 ]]; then
         qray_sampler_filter_tests \
         qray_spatial_contract_tests \
         qray_distortion_tests \
+        qray_screen_liquids_tests \
         qray_subsurface_tests \
         qray_water_material_tests \
         qray_light_shaft_tests \

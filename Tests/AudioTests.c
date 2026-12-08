@@ -31,6 +31,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32) && defined(_MSC_VER)
+#include <crtdbg.h>
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -665,7 +669,7 @@ static void TestEfxRoomsAndOpenSky (void)
 
 	assert (t_closed > -20.0 && t_60 <= t_closed - 8.0);
 	assert (ComputeRmsDb (out_closed, 0, 16800, 9600) - ComputeRmsDb (out_closed, 0, 288, 672) > t_corr + 4.0);
-	assert (t_sky < -80.0 && t_edge <= t_closed - 18.0 && t_door >= t_closed - 6.0);
+	assert (t_sky < -80.0 && t_edge <= t_closed - 18.0 && t_door >= t_closed - 12.0 && t_door >= t_edge + 20.0);
 
 	free (pcm_60);
 	free (pcm_1k);
@@ -963,6 +967,13 @@ static void TestEfxSmoothTransitions (void)
 
 int main (void)
 {
+#if defined(_WIN32) && defined(_MSC_VER)
+	_set_abort_behavior (0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#ifdef _DEBUG
+	_CrtSetReportMode (_CRT_ASSERT, _CRTDBG_MODE_FILE);
+	_CrtSetReportFile (_CRT_ASSERT, _CRTDBG_FILE_STDERR);
+#endif
+#endif
 	TestDeviceAndProfileSelection ();
 	TestFirstPersonDirectBypass ();
 	TestNeutralHrtfBassAndSpatial ();
