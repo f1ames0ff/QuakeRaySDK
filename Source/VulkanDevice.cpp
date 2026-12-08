@@ -2757,6 +2757,13 @@ void VulkanDevice::DrawFrame(const QrDrawFrameInfo *drawInfo)
 
     LockSpatialFrame();
 
+    if (!Utils::IsAlmostZero(drawInfo->worldUpVector))
+    {
+        std::lock_guard<std::mutex> lock(gpuParticleMutex);
+        std::copy_n(drawInfo->worldUpVector.data, 3, lastHostWorldUp);
+        hasHostWorldUp = true;
+    }
+
     SpatialFrameDrawStorage storage;
 
     if (!spatialFrame.IsIdentity())
@@ -4172,6 +4179,56 @@ QrResult VulkanDevice::SpawnParticleBurst(const QrParticleBurstInfo *pBurstInfo)
     std::lock_guard<std::mutex> lock(gpuParticleMutex);
     pendingParticleBursts.push_back(converted);
     pendingParticleBurstTextureIndices.push_back(texIdx);
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::SpawnLiquidSplash(const QrLiquidSplashInfo *pSplashInfo)
+{
+    if (pSplashInfo == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    if (pSplashInfo->medium != QR_PARTICLE_MEDIUM_WATER &&
+        pSplashInfo->medium != QR_PARTICLE_MEDIUM_SLIME &&
+        pSplashInfo->medium != QR_PARTICLE_MEDIUM_LAVA)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    LockSpatialFrame();
+    QrFloat3D hostUp = spatialFrame.SceneUpInHost();
+    {
+        std::lock_guard<std::mutex> lock(gpuParticleMutex);
+        if (hasHostWorldUp)
+        {
+            std::copy_n(lastHostWorldUp, 3, hostUp.data);
+        }
+    }
+
+    QrParticleBurstInfo bursts[4] = {};
+    const uint32_t burstCount = qrBuildLiquidSplashBursts(pSplashInfo, &hostUp, 4u, bursts);
+    if (burstCount == 0u)
+    {
+        return QR_SUCCESS;
+    }
+
+    const uint32_t clampedCount = std::min(burstCount, 4u);
+    for (uint32_t i = 0; i < clampedCount; i++)
+    {
+        bursts[i] = spatialFrame.ParticleBurst(bursts[i]);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(gpuParticleMutex);
+        for (uint32_t i = 0; i < clampedCount; i++)
+        {
+            pendingParticleBursts.push_back(bursts[i]);
+            pendingParticleBurstTextureIndices.push_back(0u);
+        }
+    }
+
+    // Step 2 hook: enqueue a wave heightfield impulse when
+    // (pSplashInfo->flags & QR_LIQUID_SPLASH_DISABLE_WAVES_BIT) == 0u.
     return QR_SUCCESS;
 }
 

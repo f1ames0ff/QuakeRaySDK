@@ -484,6 +484,12 @@ void PackParticleStainConfig(const QrParticleBurstInfo &b, float outConfig[4])
     std::fill_n(outConfig, 4, 0.0f);
     if ((b.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) == 0u)
     {
+        if (b.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
+            b.stain.kind != QR_SURFACE_STAIN_NONE)
+        {
+            const uint32_t kindOnly = (static_cast<uint32_t>(b.stain.kind) & 0xFFu) << 16u;
+            outConfig[2] = std::bit_cast<float>(kindOnly);
+        }
         return;
     }
 

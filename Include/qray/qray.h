@@ -1064,6 +1064,41 @@ QRAPI QrResult QRCONV qrSetMediumVolumes(
     uint32_t                                count,
     const QrMediumVolume                    *pVolumes);
 
+typedef enum QrLiquidSplashFlagBits
+{
+    QR_LIQUID_SPLASH_DISABLE_MIST_BIT     = 1u << 0,
+    QR_LIQUID_SPLASH_DISABLE_BUBBLES_BIT  = 1u << 1,
+    QR_LIQUID_SPLASH_DISABLE_STAIN_BIT    = 1u << 2,
+    QR_LIQUID_SPLASH_SCREEN_DROPS_BIT     = 1u << 3,
+    QR_LIQUID_SPLASH_DISABLE_WAVES_BIT    = 1u << 4,
+} QrLiquidSplashFlagBits;
+typedef QrFlags QrLiquidSplashFlags;
+
+typedef struct QrLiquidSplashInfo
+{
+    QrParticleMediumKind    medium;         /* QR_PARTICLE_MEDIUM_WATER, _SLIME, or _LAVA */
+    QrFloat3D               origin;         /* meters, on liquid surface */
+    QrFloat3D               normal;         /* unit surface normal; zero -> worldUp */
+    QrFloat3D               velocity;       /* optional entity/impact velocity in m/s */
+    uint32_t                cluster;        /* shifted PVS cluster or 0 */
+    float                   sizeScale;      /* 1.0 = human-sized splash; <= 0 -> 1.0 */
+    float                   impactEnergy;   /* 1.0 = standard drop; <= 0 -> 1.0 */
+    float                   emissionScale;  /* lava emission scale; <= 0 -> 1.0 */
+    QrBool32                useCustomColor; /* QR_TRUE uses customColor; QR_FALSE uses linear defaults */
+    QrFloat3D               customColor;    /* linear RGB liquid tint */
+    QrLiquidSplashFlags     flags;
+} QrLiquidSplashInfo;
+
+QRAPI QrResult QRCONV qrSpawnLiquidSplash(
+    QrInstance                              qrInstance,
+    const QrLiquidSplashInfo                *pSplashInfo);
+
+QRAPI uint32_t QRCONV qrBuildLiquidSplashBursts(
+    const QrLiquidSplashInfo                *pSplashInfo,
+    const QrFloat3D                         *pWorldUp,
+    uint32_t                                maxBursts,
+    QrParticleBurstInfo                     *pOutBursts);
+
 typedef struct QrDecalUploadInfo
 {
     QrTransform     transform;

@@ -664,6 +664,11 @@ QrResult qrSetMediumVolumes(QrInstance qrInstance, uint32_t count, const QrMediu
     return CallParticleApi(qrInstance, &VulkanDevice::SetMediumVolumes, count, pVolumes);
 }
 
+QrResult qrSpawnLiquidSplash(QrInstance qrInstance, const QrLiquidSplashInfo *pSplashInfo)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::SpawnLiquidSplash, pSplashInfo);
+}
+
 QrResult qrUploadDistortions(QrInstance qrInstance, uint32_t count, const QrDistortionPrimitive *pPrimitives)
 {
     return Call(qrInstance, &VulkanDevice::UploadDistortions, count, pPrimitives);

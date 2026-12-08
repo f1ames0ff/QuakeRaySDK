@@ -2032,6 +2032,121 @@ void RunScreenHitTests(
     Require(acidHits > 0u && bloodHits == 0u, "SCREEN_ACID burst hitting camera must report acid hits");
 }
 
+void RunLiquidSplashApiSmokeTest(
+    nvrhi::IDevice *dev,
+    qray::rhi::RhiFrameContext &frameCtx,
+    qray::rhi::RhiTextureTable &texTable,
+    qray::RhiGpuParticlePass &pass,
+    const SmokeSceneResources &r)
+{
+    pass.RequestReset();
+    const QrFloat3D worldUp = { { 0.0f, 1.0f, 0.0f } };
+
+    QrLiquidSplashInfo water = {};
+    water.medium = QR_PARTICLE_MEDIUM_WATER;
+    water.origin = { { -1.0f, 0.5f, 0.0f } };
+    water.normal = worldUp;
+    water.velocity = { { 4.0f, -2.0f, 0.0f } };
+    water.flags = QR_LIQUID_SPLASH_DISABLE_STAIN_BIT;
+
+    QrLiquidSplashInfo slime = {};
+    slime.medium = QR_PARTICLE_MEDIUM_SLIME;
+    slime.origin = { { 0.0f, 0.5f, 0.0f } };
+    slime.normal = worldUp;
+
+    QrLiquidSplashInfo lava = {};
+    lava.medium = QR_PARTICLE_MEDIUM_LAVA;
+    lava.origin = { { 1.0f, 0.5f, 0.0f } };
+    lava.normal = worldUp;
+
+    std::vector<qray::RhiGpuParticlePass::SpawnSubmission> spawns;
+    uint32_t waterDropCount = 0u;
+    for (const QrLiquidSplashInfo &splash : { water, slime, lava })
+    {
+        QrParticleBurstInfo bursts[4] = {};
+        const uint32_t n = std::min(qrBuildLiquidSplashBursts(&splash, &worldUp, 4u, bursts), 4u);
+        Require(n == 3u, "RunLiquidSplashApiSmokeTest expected 3 bursts per splash");
+        if (splash.medium == QR_PARTICLE_MEDIUM_WATER)
+        {
+            waterDropCount = bursts[0].count;
+        }
+        for (uint32_t i = 0; i < n; i++)
+        {
+            qray::RhiGpuParticlePass::SpawnSubmission sub = {};
+            sub.burst = bursts[i];
+            spawns.push_back(sub);
+        }
+    }
+
+    const auto media = BuildSmokeTestMediumVolumes();
+    const auto vb = MakeSmokeVertexData(r);
+
+    float viewProj[16] = {};
+    const float camPos[3] = { 0.0f, 1.2f, 4.5f };
+    float view[16] = {}, proj[16] = {};
+    qray::Matrix::GetViewMatrix(view, camPos, 0.0f, 0.0f, 0.0f);
+    qray::Matrix::MakeProjectionMatrix(proj, 1.0f, 1.0f, 0.1f, 50.0f);
+    qray::Matrix::Multiply(viewProj, view, proj);
+
+    for (int step = 0; step < 6; step++)
+    {
+        const uint32_t fi = uint32_t(step % qray::MAX_FRAMES_IN_FLIGHT);
+        frameCtx.BeginSlot(fi);
+        nvrhi::ICommandList *cmd = frameCtx.GetCommandList(fi);
+        texTable.TrackPendingTextures(cmd);
+
+        qray::RhiGpuParticlePass::SimInputs si = {};
+        si.frameIndex = fi;
+        si.pUniformBuffer = r.uniformBuf;
+        si.pTopLevel = r.tlas;
+        si.vertexData = vb;
+        si.pSpawns = step == 0 ? spawns.data() : nullptr;
+        si.spawnCount = step == 0 ? uint32_t(spawns.size()) : 0u;
+        si.pMediumVolumes = media.data();
+        si.mediumVolumeCount = uint32_t(media.size());
+        si.dt = 0.02f;
+        si.time = float(step) * 0.02f;
+        si.worldUp[1] = 1.0f;
+        si.enableCollision = true;
+        Require(pass.Simulate(cmd, si), "RhiGpuParticlePass::Simulate (liquid splash API smoke)");
+
+        if (step == 5)
+        {
+            qray::RhiGpuParticlePass::RenderInputs ri = {};
+            ri.frameIndex = fi;
+            ri.pFramebuffer = r.framebuffer;
+            ri.pDepthTexture = r.depthTex;
+            ri.pDepthWorldTexture = r.depthWorld;
+            ri.pPreFinalTexture = r.preFinal;
+            ri.pPingLfShTexture = r.pingSh;
+            ri.pPingLfCocgTexture = r.pingCocg;
+            ri.pUniformBuffer = r.uniformBuf;
+            ri.pTopLevel = r.tlas;
+            ri.pLightSet = r.lightSet;
+            ri.pRayStatsSet = r.rayStatsSet;
+            ri.pViewProj = viewProj;
+            ri.width = 64u;
+            ri.height = 64u;
+            ri.color0Format = nvrhi::Format::RGBA16_FLOAT;
+            ri.color1Format = nvrhi::Format::RGBA16_FLOAT;
+            Require(pass.Render(cmd, ri), "RhiGpuParticlePass::Render (liquid splash API smoke)");
+        }
+        frameCtx.EndSlot(fi);
+
+        if (step == 0)
+        {
+            dev->waitForIdle();
+            const auto pool = ReadbackParticlePool(dev, pass);
+            Require(pool.size() >= waterDropCount && waterDropCount > 0u,
+                    "Liquid splash smoke readback missing active water drops");
+            const uint32_t packedKind =
+                (std::bit_cast<uint32_t>(pool[0].stainConfig[2]) >> 16u) & 0xFFu;
+            Require(packedKind == static_cast<uint32_t>(QR_SURFACE_STAIN_WATER),
+                    "DISABLE_STAIN liquid splash dropped stain.kind needed by fluid resolve");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -2132,6 +2247,7 @@ int main(int argc, char **argv)
         RunStaticRebuildPersistenceTests(rebuildCtx, medRes, r);
 
         RunScreenHitTests(frameCtx, texTable, pass, r);
+        RunLiquidSplashApiSmokeTest(dev, frameCtx, texTable, pass, r);
 
         pass.ReleaseTargets();
         frameCtx.WaitForIdle();
