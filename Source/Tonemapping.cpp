@@ -17,6 +17,8 @@
 
 #include "Tonemapping.h"
 
+#include <qray/effects_policy.h>
+
 #include <cstring>
 #include <algorithm>
 #include <cmath>
@@ -85,28 +87,34 @@ void Tonemapping::PrepareExposureParams(uint32_t frameIndex, const std::shared_p
         return;
     }
 
-    tm->tmExposureBias = BoundedTonemapParam(exposureBias, -16.0f, 16.0f, 0.0f);
+    tm->tmExposureBias = BoundedTonemapParam(exposureBias, -16.0f, 16.0f, QR_DEFAULT_EXPOSURE_BIAS);
     tm->tmExposureSpeedDown = ResolvePositiveParam(params.exposureSpeedDown, 0.01f, 20.0f, 0.5f);
     tm->tmExposureSpeedUp = ResolvePositiveParam(params.exposureSpeedUp, 0.01f, 20.0f, 1.0f);
-    tm->tmLowPercentile = BoundedTonemapParam(params.exposureLowPercentile, 0.0f, 99.0f, 25.0f);
-    tm->tmHighPercentile = BoundedTonemapParam(params.exposureHighPercentile, tm->tmLowPercentile + 1.0f, 100.0f, 85.0f);
+    tm->tmLowPercentile = BoundedTonemapParam(params.exposureLowPercentile, 0.0f, 99.0f,
+                                              QR_DEFAULT_EXPOSURE_LOW_PERCENTILE);
+    tm->tmHighPercentile = BoundedTonemapParam(params.exposureHighPercentile, tm->tmLowPercentile + 1.0f, 100.0f,
+                                               QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE);
     if (params.exposureHighPercentile <= 0.0f)
     {
-        tm->tmLowPercentile = 25.0f;
-        tm->tmHighPercentile = 85.0f;
+        tm->tmLowPercentile = QR_DEFAULT_EXPOSURE_LOW_PERCENTILE;
+        tm->tmHighPercentile = QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE;
     }
-    tm->tmMinLuminance = ResolvePositiveParam(params.minAdaptedLuminance, 1e-4f, 60000.0f, 0.05f);
+    tm->tmMinLuminance = ResolvePositiveParam(params.minAdaptedLuminance, 1e-4f, 60000.0f,
+                                              QR_DEFAULT_EXPOSURE_MIN_LUMINANCE);
     tm->tmMaxLuminance = ResolvePositiveParam(params.maxAdaptedLuminance, tm->tmMinLuminance, 60000.0f,
-                                              std::max(tm->tmMinLuminance, 16.0f));
+                                              std::max(tm->tmMinLuminance, QR_DEFAULT_EXPOSURE_MAX_LUMINANCE));
     tm->tmNoiseBlend        = 0.5f;
     tm->tmNoiseStops        = -12.0f;
     tm->tmDynRangeStops     = 7.0f;
-    tm->tonemapPower        = BoundedTonemapParam(tonemapPower, 0.0f, 1.0f, 1.0f);
-    tm->tonemapType         = std::min(tonemapType, 4u);
+    tm->tonemapPower        = BoundedTonemapParam(tonemapPower, 0.0f, 1.0f, QR_DEFAULT_TONEMAP_POWER);
+    tm->tonemapType         = std::min(tonemapType, uint32_t(QR_TONEMAP_MODE_MAX));
     tm->tmKneeStart         = 0.6f;
-    tm->tmWhitePoint        = ResolvePositiveParam(params.luminanceWhitePoint, 1.05f, 40.0f, 20.0f);
-    tm->highlightDesaturation = BoundedTonemapParam(params.highlightDesaturation, 0.0f, 1.0f, 0.0f);
-    tm->chromaPreservation    = BoundedTonemapParam(params.chromaPreservation, 0.0f, 1.0f, 0.35f);
+    tm->tmWhitePoint        = ResolvePositiveParam(params.luminanceWhitePoint, 1.05f, 40.0f,
+                                                   QR_DEFAULT_TONEMAP_WHITE_POINT);
+    tm->highlightDesaturation = BoundedTonemapParam(params.highlightDesaturation, 0.0f, 1.0f,
+                                                    QR_DEFAULT_TONEMAP_DESAT);
+    tm->chromaPreservation    = BoundedTonemapParam(params.chromaPreservation, 0.0f, 1.0f,
+                                                    QR_DEFAULT_TONEMAP_CHROMA);
     tm->tmSlopeBlurSigma    = 12.0f;
     const auto *frame = uniform->GetData();
     tm->frameTime = BoundedTonemapParam(frame->timeDelta, 0.0f, 0.25f, 0.0f);

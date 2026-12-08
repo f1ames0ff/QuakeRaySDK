@@ -17,6 +17,8 @@
 
 #include "EditorApp.h"
 #include "EditorGui.h"
+
+#include <qray/effects_policy.h>
 #include "EditorLightSelection.h"
 #include "EditorSession.h"
 #include "EditorSpatial.h"
@@ -2650,10 +2652,8 @@ void DrawGlobalCloudsControls(EditorRenderSettings &s, const EditorRenderSetting
 void DrawGlobalTonemapSection(EditorRenderSettings &s, const EditorRenderSettings &b)
 {
     EditorGuiSectionHeader("Tonemap & Exposure");
-    static constexpr const char *kTonemapModes[] = {
-        "Linear (Off)", "Filmic Reinhard", "Reinhard RGB", "ACES Filmic", "AgX"
-    };
-    DrawComboSettingRow("rt_tonemap", &s.tonemapType, b.tonemapType, kTonemapModes, 5, nullptr);
+    const char *const *tonemapModes = qrGetTonemapEngineLabels();
+    DrawComboSettingRow("rt_tonemap", &s.tonemapType, b.tonemapType, tonemapModes, QR_TONEMAP_MENU_COUNT, nullptr);
     DrawBoolSettingRow("rt_auto_exposure", &s.autoExposure, b.autoExposure,
                        "Enable soft automatic eye adaptation.");
     const FloatSettingRow rows[] = {

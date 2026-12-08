@@ -684,10 +684,9 @@ GLOBAL_UNIFORM_MEMBERS = [
     # the following float4 constants off their 16-byte boundary, and the compiler then
     # realigned them, shifting every later member in the shader's view of the block.
     (FLOAT32, 1, "sceneUnitsPerHostUnit",         1),
-    (UINT32, 1, "__pad7",                         1),
-    (UINT32, 1, "__pad8",                         1),
-    (UINT32, 1, "__pad9",                         1),
-    (UINT32, 1, "__pad10",                        1),
+    # Native SDR lighting budget parameters (.x = gain / enable flag > 0, .y = falloff core d0^2 m^2,
+    # .z = pre-albedo irradiance ceiling, .w = AO-modulated ambient irradiance floor).
+    (FLOAT32, 4, "sdrLightingParams",             1),
 
     # id Tech 8 lighting uniforms appended at tail (16-byte aligned vec4/uvec4 members).
     (FLOAT32, 4, "lightVolumeParams",             1),

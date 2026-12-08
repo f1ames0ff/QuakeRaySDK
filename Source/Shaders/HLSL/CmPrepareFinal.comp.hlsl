@@ -219,76 +219,81 @@ float3 finalizeColor( const float3 input_color, const bool isSky, const float ex
     const float3 clean_input = ( any( isnan( input_color ) ) || any( isinf( input_color ) ) )
         ? (float3)0.0
         : max( input_color, (float3)0.0 );
-    const float lum = max( getLuminance( clean_input ), exp2( min_log_luminance ) );
+    const float3 exposed_color = min( clean_input * exposure_scale, (float3)1e12 );
+    const uint tonemap_type    = tonemapping[0].tonemapType;
+    const float tonemap_power  = isfinite( tonemapping[0].tonemapPower )
+        ? saturate( tonemapping[0].tonemapPower )
+        : 1.0;
 
-    const float biased_log_luminance = log2( lum ) * log_luminance_scale + log_luminance_bias;
-    const float histogram_bin = clamp( biased_log_luminance * HISTOGRAM_BINS, 0.0, (float)( HISTOGRAM_BINS - 1 ) );
-    const uint  left_bin       = (uint)histogram_bin;
-    const uint  right_bin      = min( left_bin + 1, (uint)( HISTOGRAM_BINS - 1 ) );
-    const float right_weight_F = frac( histogram_bin );
-    const float left_weight_F  = 1.0 - right_weight_F;
+    if( tonemap_type == 5u )
+    {
+        // Native SDR mode: direct 1:1 linear output in [0, 1] without any tonemap curve.
+        return colorCompressGamutToWhite( exposed_color, 1.0 );
+    }
 
-    const float raw_out_log = left_weight_F * tonemapping[0].curve[left_bin] +
-                              right_weight_F * tonemapping[0].curve[right_bin];
-    const float safe_out_log = isfinite( raw_out_log ) ? clamp( raw_out_log, -32.0, 32.0 ) : 0.0;
-    const float safe_bias = isfinite( tonemapping[0].tmExposureBias )
-        ? clamp( tonemapping[0].tmExposureBias, -16.0, 16.0 )
-        : 0.0;
-    const float out_luminance = exp2( safe_out_log + safe_bias );
+    const float3 off_color = colorCompressGamutToWhite( exposed_color, safe_display_peak );
+    if( tonemap_type == 0u || tonemap_power <= 0.0 )
+    {
+        return off_color;
+    }
+
+    const float mode_display_peak = safe_display_peak;
 
     const float white_point = isfinite( tonemapping[0].tmWhitePoint )
         ? max( tonemapping[0].tmWhitePoint, 0.0 )
         : 20.0;
     const float white_point_squared = max( white_point * white_point, 1e-4 );
-    const float3 exposed_color      = min( clean_input * exposure_scale, (float3)1e12 );
 
-    float3 curve_color = clean_input * out_luminance / lum;
-
-    curve_color = colorHighlightShoulder( curve_color, tonemapping[0].tmKneeStart,
-                                          tonemapping[0].kneeW, tonemapping[0].kneeA, tonemapping[0].kneeB );
-
-    float3 operator_color;
-    const uint tonemap_type = tonemapping[0].tonemapType;
-
+    float3 mapped_color;
     if( tonemap_type == 2u )
     {
-        operator_color = exposed_color * ( 1.0 + exposed_color / white_point_squared ) / ( 1.0 + exposed_color );
+        mapped_color = exposed_color * ( 1.0 + exposed_color / white_point_squared ) / ( 1.0 + exposed_color );
     }
     else if( tonemap_type == 3u )
     {
-        operator_color = acesFilmic( exposed_color );
+        mapped_color = acesFilmic( exposed_color );
     }
     else if( tonemap_type == 4u )
     {
-        operator_color = agxFilmic( exposed_color );
+        mapped_color = agxFilmic( exposed_color );
     }
     else
     {
+        const float lum = max( getLuminance( clean_input ), exp2( min_log_luminance ) );
+        const float biased_log_luminance = log2( lum ) * log_luminance_scale + log_luminance_bias;
+        const float histogram_bin = clamp( biased_log_luminance * HISTOGRAM_BINS, 0.0, (float)( HISTOGRAM_BINS - 1 ) );
+        const uint  left_bin       = (uint)histogram_bin;
+        const uint  right_bin      = min( left_bin + 1, (uint)( HISTOGRAM_BINS - 1 ) );
+        const float right_weight_F = frac( histogram_bin );
+        const float left_weight_F  = 1.0 - right_weight_F;
+
+        const float raw_out_log = left_weight_F * tonemapping[0].curve[left_bin] +
+                                  right_weight_F * tonemapping[0].curve[right_bin];
+        const float safe_out_log = isfinite( raw_out_log ) ? clamp( raw_out_log, -32.0, 32.0 ) : 0.0;
+        const float safe_bias = isfinite( tonemapping[0].tmExposureBias )
+            ? clamp( tonemapping[0].tmExposureBias, -16.0, 16.0 )
+            : 0.0;
+        const float out_luminance = exp2( safe_out_log + safe_bias );
+
+        float3 curve_color = clean_input * out_luminance / lum;
+        if( tonemapping[0].kneeW > 0.0 )
+        {
+            curve_color = colorHighlightShoulder( curve_color, tonemapping[0].tmKneeStart,
+                                                  tonemapping[0].kneeW, tonemapping[0].kneeA, tonemapping[0].kneeB );
+        }
+
         const float scaled_luminance = max( getLuminance( exposed_color ), 1e-6 );
         const float mapped_luminance = ( scaled_luminance * ( 1.0 + scaled_luminance / white_point_squared ) ) /
                                        ( 1.0 + scaled_luminance );
-        operator_color = exposed_color * ( mapped_luminance / scaled_luminance );
-    }
-
-    float3 mapped_color;
-    if( tonemap_type == 0u )
-    {
-        mapped_color = exposed_color;
-    }
-    else if( tonemap_type == 1u )
-    {
-        mapped_color = lerp( curve_color, operator_color, saturate( tonemapping[0].tonemapPower ) );
-    }
-    else
-    {
-        mapped_color = operator_color;
+        const float3 q2_reinhard = exposed_color * ( mapped_luminance / scaled_luminance );
+        mapped_color = lerp( curve_color, q2_reinhard, 0.5 );
     }
 
     const float exposed_peak = colorPeak( exposed_color );
-    if( tonemap_type != 0u && tonemapping[0].chromaPreservation > 0.0 )
+    if( tonemapping[0].chromaPreservation > 0.0 )
     {
-        const float chroma_highlight_fade = 1.0 - smoothstep( 0.8 * safe_display_peak,
-                                                              3.5 * safe_display_peak,
+        const float chroma_highlight_fade = 1.0 - smoothstep( 0.8 * mode_display_peak,
+                                                              3.5 * mode_display_peak,
                                                               exposed_peak );
         const float chroma_amount = saturate( tonemapping[0].chromaPreservation ) * chroma_highlight_fade;
         const float3 input_positive = clean_input;
@@ -301,20 +306,21 @@ float3 finalizeColor( const float3 input_color, const bool isSky, const float ex
         }
     }
 
-    if( tonemap_type != 0u && safe_display_peak > 1.001 )
+    if( mode_display_peak > 1.001 )
     {
-        mapped_color = hdrExtendDisplayHeadroom( mapped_color, exposed_color, safe_display_peak );
+        mapped_color = hdrExtendDisplayHeadroom( mapped_color, exposed_color, mode_display_peak );
     }
 
-    const float desat_start = safe_display_peak * 1.2;
-    const float desat_end = max( white_point * 0.5, safe_display_peak * 4.0 );
+    const float desat_start = mode_display_peak * 1.2;
+    const float desat_end = max( white_point * 0.5, mode_display_peak * 4.0 );
     const float highlight_ramp = smoothstep( desat_start, max( desat_end, desat_start + 0.5 ), exposed_peak );
     const float highlight_amount = !isSky && ( tonemap_type == 1u || tonemap_type == 2u )
         ? highlight_ramp * saturate( tonemapping[0].highlightDesaturation )
         : 0.0;
     mapped_color = colorDesaturateHighlights( mapped_color, highlight_amount );
 
-    return colorCompressGamutToWhite( mapped_color, safe_display_peak );
+    const float3 tonemapped_color = colorCompressGamutToWhite( mapped_color, mode_display_peak );
+    return ( tonemap_power < 1.0 ) ? lerp( off_color, tonemapped_color, tonemap_power ) : tonemapped_color;
 }
 
 

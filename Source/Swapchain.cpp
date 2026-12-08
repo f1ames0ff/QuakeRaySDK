@@ -18,6 +18,7 @@
 #include "Swapchain.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <utility>
@@ -212,6 +213,8 @@ bool Swapchain::RequestPresentMode(QrPresentMode mode)
 
 void Swapchain::SetFullscreenExclusive(bool want, bool focus)
 {
+    const bool regainedFocus = !hasFocus && focus;
+
     if (!want)
     {
         exclusiveDenied = false;
@@ -219,6 +222,11 @@ void Swapchain::SetFullscreenExclusive(bool want, bool focus)
 
     wantFullscreenExclusive = want;
     hasFocus = focus;
+
+    if (regainedFocus && surface != VK_NULL_HANDLE)
+    {
+        RefreshHdrDisplayFormatSelection();
+    }
 }
 
 void Swapchain::SetPrintFunction(PrintFunction pfnPrint)
@@ -248,6 +256,29 @@ void Swapchain::RefreshSurfaceFormats()
 
     cachedSurfaceFormats = std::move(availableFormats);
     surfaceHdrSupported = HasHdrSurfaceSupport(cachedSurfaceFormats.data(), cachedSurfaceFormats.size());
+    PublishHdrDisplayStatus();
+}
+
+bool Swapchain::RefreshHdrDisplayFormatSelection()
+{
+    if (surface != VK_NULL_HANDLE)
+    {
+        RefreshSurfaceFormats();
+    }
+
+    const SwapchainFormatSelection selection = SelectSwapchainSurfaceFormat(
+        cachedSurfaceFormats.data(), cachedSurfaceFormats.size(), requestedHdr.mode);
+    surfaceHdrSupported = selection.hdrSupported;
+
+    const bool formatChanged = selection.surfaceFormat.format != surfaceFormat.format ||
+                               selection.surfaceFormat.colorSpace != surfaceFormat.colorSpace;
+    if (formatChanged)
+    {
+        hdrRecreatePending = true;
+        hdrMetadataDirty = true;
+    }
+    PublishHdrDisplayStatus();
+    return formatChanged;
 }
 
 void Swapchain::SelectActiveSurfaceFormat()
@@ -258,6 +289,20 @@ void Swapchain::SelectActiveSurfaceFormat()
     activeHdrMode = selection.activeMode;
     surfaceHdrSupported = selection.hdrSupported;
     hdrRecreatePending = false;
+    PublishHdrDisplayStatus();
+}
+
+void Swapchain::PublishHdrDisplayStatus() noexcept
+{
+    const uint32_t flags =
+        (surfaceHdrSupported ? 1u : 0u) |
+        (activeHdrMode != QR_HDR_DISPLAY_MODE_OFF ? 2u : 0u) |
+        ((static_cast<uint32_t>(activeHdrMode) & 0xFFu) << 8);
+    publishedHdrPeakBits.store(std::bit_cast<uint32_t>(requestedHdr.peakBrightnessNits),
+                               std::memory_order_release);
+    publishedHdrPaperWhiteBits.store(std::bit_cast<uint32_t>(requestedHdr.paperWhiteNits),
+                                     std::memory_order_release);
+    publishedHdrFlags.store(flags, std::memory_order_release);
 }
 
 void Swapchain::ApplyHdrMetadata()
@@ -288,10 +333,10 @@ bool Swapchain::SetHdrDisplay(const QrHdrDisplayInfo &info)
         info.mode <= QR_HDR_DISPLAY_MODE_AUTO ? info.mode : QR_HDR_DISPLAY_MODE_OFF;
     const float peak = (std::isfinite(info.peakBrightnessNits) && info.peakBrightnessNits > 0.0f)
         ? std::clamp(info.peakBrightnessNits, 200.0f, 10000.0f)
-        : 1000.0f;
+        : QR_DEFAULT_HDR_PEAK_NITS;
     const float paperWhite = (std::isfinite(info.paperWhiteNits) && info.paperWhiteNits > 0.0f)
         ? std::clamp(info.paperWhiteNits, 80.0f, std::min(peak, 1000.0f))
-        : std::min(200.0f, peak);
+        : std::min(QR_DEFAULT_HDR_PAPER_WHITE, peak);
 
     const bool changed = requestedHdr.mode != mode ||
                          std::abs(requestedHdr.peakBrightnessNits - peak) > 0.1f ||
@@ -303,18 +348,7 @@ bool Swapchain::SetHdrDisplay(const QrHdrDisplayInfo &info)
 
     requestedHdr = { mode, peak, paperWhite };
 
-    const SwapchainFormatSelection selection = SelectSwapchainSurfaceFormat(
-        cachedSurfaceFormats.data(), cachedSurfaceFormats.size(), requestedHdr.mode);
-    surfaceHdrSupported = selection.hdrSupported;
-
-    const bool formatChanged = selection.surfaceFormat.format != surfaceFormat.format ||
-                               selection.surfaceFormat.colorSpace != surfaceFormat.colorSpace;
-    if (formatChanged)
-    {
-        hdrRecreatePending = true;
-        hdrMetadataDirty = true;
-    }
-    else if (activeHdrMode == QR_HDR_DISPLAY_MODE_HDR10_PQ)
+    if (!RefreshHdrDisplayFormatSelection() && activeHdrMode == QR_HDR_DISPLAY_MODE_HDR10_PQ)
     {
         ApplyHdrMetadata();
     }
@@ -324,12 +358,15 @@ bool Swapchain::SetHdrDisplay(const QrHdrDisplayInfo &info)
 
 QrHdrDisplayStatus Swapchain::GetHdrDisplayStatus() const
 {
+    const uint32_t flags = publishedHdrFlags.load(std::memory_order_acquire);
     QrHdrDisplayStatus status = {};
-    status.hdrSupported = surfaceHdrSupported ? QR_TRUE : QR_FALSE;
-    status.hdrActive = activeHdrMode != QR_HDR_DISPLAY_MODE_OFF ? QR_TRUE : QR_FALSE;
-    status.activeMode = activeHdrMode;
-    status.peakBrightnessNits = requestedHdr.peakBrightnessNits;
-    status.paperWhiteNits = requestedHdr.paperWhiteNits;
+    status.hdrSupported = (flags & 1u) != 0u ? QR_TRUE : QR_FALSE;
+    status.hdrActive = (flags & 2u) != 0u ? QR_TRUE : QR_FALSE;
+    status.activeMode = static_cast<QrHdrDisplayMode>((flags >> 8) & 0xFFu);
+    status.peakBrightnessNits = std::bit_cast<float>(
+        publishedHdrPeakBits.load(std::memory_order_acquire));
+    status.paperWhiteNits = std::bit_cast<float>(
+        publishedHdrPaperWhiteBits.load(std::memory_order_acquire));
     return status;
 }
 

@@ -1535,6 +1535,19 @@ typedef enum QrSkyType
     QR_SKY_TYPE_PROCEDURAL
 } QrSkyType;
 
+typedef enum QrTonemapMode QR_ENUM_UINT32
+{
+    QR_TONEMAP_MODE_OFF      = 0,
+    QR_TONEMAP_MODE_Q2RTX    = 1,
+    QR_TONEMAP_MODE_REINHARD = 2,
+    QR_TONEMAP_MODE_ACES     = 3,
+    QR_TONEMAP_MODE_AGX      = 4,
+    QR_TONEMAP_MODE_SDR      = 5,
+} QrTonemapMode;
+
+#define QR_TONEMAP_MODE_COUNT 6u
+#define QR_TONEMAP_MODE_MAX   5u
+
 typedef struct QrDrawFrameTonemappingParams
 {
     float       minLogLuminance;
@@ -1553,7 +1566,7 @@ typedef struct QrDrawFrameTonemappingParams
     float       minAdaptedLuminance;
     float       maxAdaptedLuminance;
 
-    uint32_t    tonemapType;
+    uint32_t    tonemapType; /* QrTonemapMode (0 = Off, 1 = Q2RTX, 2 = Reinhard, 3 = ACES, 4 = AgX, 5 = Classic SDR) */
 } QrDrawFrameTonemappingParams;
 
 #define QR_SKY_CLOUDS_MAX_QUALITY 3
@@ -2695,6 +2708,8 @@ QRAPI QrResult QRCONV qrSetHdrDisplay(
     QrInstance                          qrInstance,
     const QrHdrDisplayInfo             *pInfo);
 
+/* Thread-safe, lock-free snapshot query: safe to call concurrently from UI or worker threads
+ * regardless of device suspension state while frame rendering runs on another thread. */
 QRAPI QrResult QRCONV qrGetHdrDisplayStatus(
     QrInstance                          qrInstance,
     QrHdrDisplayStatus                 *pStatus);

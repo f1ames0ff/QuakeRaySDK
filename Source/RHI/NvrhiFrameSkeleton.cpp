@@ -2066,26 +2066,49 @@ bool NvrhiFrameSkeleton::ShouldResetHistory(const SkyFrameInputs &sky,
                                             bool &outFilterEnabled,
                                             bool &outResetWorldCaches) const
 {
-    outFilterEnabled = (sky.uniform != nullptr && sky.uniform->GetData() != nullptr) &&
-                       (sky.uniform->GetData()->fltEnable[0] >= 0.5f);
+    const ShGlobalUniform *uniformData =
+        (sky.uniform != nullptr) ? sky.uniform->GetData() : nullptr;
+    outFilterEnabled = (uniformData != nullptr) && (uniformData->fltEnable[0] >= 0.5f);
     outResetWorldCaches = false;
     if (sky.renderUiOnly)
     {
         return false;
     }
+    const bool sdrLightingActive = (uniformData != nullptr) && (uniformData->sdrLightingParams[0] > 0.0f);
+    const bool sdrLightingChanged = hasTrackedSdrLighting && (sdrLightingActive != previousSdrLightingActive);
     constexpr float kWorldTeleportDistMeters = 128.0f;
-    outResetWorldCaches = sky.preprocessStatic || DidCameraJumpBeyond(sky, kWorldTeleportDistMeters);
+    outResetWorldCaches = sky.preprocessStatic || sdrLightingChanged ||
+                          DidCameraJumpBeyond(sky, kWorldTeleportDistMeters);
     return outResetWorldCaches || previousFrameUiOnly || pendingHistoryReset ||
            DidCameraTeleport(sky) || (!previousFilterEnabled && outFilterEnabled);
 }
 
-void NvrhiFrameSkeleton::UpdateHistoryTracking(bool renderUiOnly, bool filterEnabledNow)
+void NvrhiFrameSkeleton::UpdateHistoryTracking(const SkyFrameInputs &sky, bool filterEnabledNow)
 {
-    previousFrameUiOnly = renderUiOnly;
-    if (!renderUiOnly)
+    previousFrameUiOnly = sky.renderUiOnly;
+    if (!sky.renderUiOnly)
     {
         pendingHistoryReset = false;
         previousFilterEnabled = filterEnabledNow;
+        const ShGlobalUniform *uniformData =
+            (sky.uniform != nullptr) ? sky.uniform->GetData() : nullptr;
+        previousSdrLightingActive =
+            (uniformData != nullptr) && (uniformData->sdrLightingParams[0] > 0.0f);
+        hasTrackedSdrLighting = true;
+    }
+}
+
+void NvrhiFrameSkeleton::MaybeInvalidateProceduralSkyForSdrChange(const ShGlobalUniform *pUniform)
+{
+    if (pUniform == nullptr || !hasTrackedSdrLighting ||
+        proceduralSkyPass == nullptr || !proceduralSkyPass->IsCreated())
+    {
+        return;
+    }
+    const bool sdrLightingNow = pUniform->sdrLightingParams[0] > 0.0f;
+    if (sdrLightingNow != previousSdrLightingActive)
+    {
+        proceduralSkyPass->Invalidate();
     }
 }
 
@@ -3133,7 +3156,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         slotCommitted = true;
         frameContext->EndSlot(frameIndex, submission.semaphoreToWait, submission.semaphoreToSignal);
     }
-    UpdateHistoryTracking(sky.renderUiOnly, filterEnabledNow);
+    UpdateHistoryTracking(sky, filterEnabledNow);
 
     if (screenshotPending)
     {
@@ -3414,6 +3437,8 @@ void NvrhiFrameSkeleton::RecordProceduralSkyPasses(nvrhi::ICommandList *pCommand
     {
         return;
     }
+
+    MaybeInvalidateProceduralSkyForSdrChange(pUniform);
 
     bool cloudsUpdated = false;
     uint32_t cloudFaceOffset = 0;

@@ -25,6 +25,7 @@
 
 #include <nvrhi/vulkan.h>
 
+#include <qray/effects_policy.h>
 #include <qray/qray.h>
 #include <qray/gpu_context.h>
 
@@ -360,20 +361,21 @@ public:
         // copies them (VulkanDevice.cpp:1051-1059): the bias is authoritative (the game clamps it),
         // the contrast is clamped in the engine. They feed the traced mode's host-only
         // exposure-parameter write; the raster mode's neutral stand-in does not use them.
-        float exposureBias = 0.0f;
-        float tonemapPower = 1.0f;
-        uint32_t tonemapType = 1;
+        float exposureBias = QR_DEFAULT_EXPOSURE_BIAS;
+        float tonemapPower = QR_DEFAULT_TONEMAP_POWER;
+        uint32_t tonemapType = QR_TONEMAP_MODE_SDR;
         QrDrawFrameTonemappingParams exposureParams = {
-            -12.0f, 8.0f, 20.0f,
-            0.0f, 1.0f, 0.35f, 0.35f,
-            1.0f, 0.5f, 25.0f, 85.0f,
-            0.05f, 16.0f,
-            1
+            -12.0f, 8.0f, QR_DEFAULT_TONEMAP_WHITE_POINT,
+            QR_DEFAULT_EXPOSURE_BIAS, QR_DEFAULT_TONEMAP_POWER,
+            QR_DEFAULT_TONEMAP_DESAT, QR_DEFAULT_TONEMAP_CHROMA,
+            1.0f, 0.5f, QR_DEFAULT_EXPOSURE_LOW_PERCENTILE, QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE,
+            QR_DEFAULT_EXPOSURE_MIN_LUMINANCE, QR_DEFAULT_EXPOSURE_MAX_LUMINANCE,
+            QR_TONEMAP_MODE_SDR
         };
         bool disableEyeAdaptation = false;
         QrHdrDisplayMode hdrDisplayMode = QR_HDR_DISPLAY_MODE_OFF;
-        float hdrPeakBrightnessNits = 1000.0f;
-        float hdrPaperWhiteNits = 200.0f;
+        float hdrPeakBrightnessNits = QR_DEFAULT_HDR_PEAK_NITS;
+        float hdrPaperWhiteNits = QR_DEFAULT_HDR_PAPER_WHITE;
 
         // -- the acceleration-structure stream --
 
@@ -868,6 +870,8 @@ private:
     bool previousFrameUiOnly = true;
     bool pendingHistoryReset = true;
     bool previousFilterEnabled = false;
+    bool previousSdrLightingActive = false;
+    bool hasTrackedSdrLighting = false;
 
     // The frame mode of the whole run: which chain Render records into ALBEDO. The host hard-wires
     // it to Traced (VulkanDevice_Init.cpp) and it does not change while the skeleton lives.
@@ -1001,7 +1005,8 @@ private:
     void ResetPublicGpuTimers(uint32_t frameIndex, nvrhi::ITimerQuery *frameQuery, uint32_t recordedPasses);
     void ReadAndResetInternalGpuTimers(uint32_t frameIndex, bool complete);
     bool ShouldResetHistory(const SkyFrameInputs &sky, bool &outFilterEnabled, bool &outResetWorldCaches) const;
-    void UpdateHistoryTracking(bool renderUiOnly, bool filterEnabledNow);
+    void UpdateHistoryTracking(const SkyFrameInputs &sky, bool filterEnabledNow);
+    void MaybeInvalidateProceduralSkyForSdrChange(const ShGlobalUniform *pUniform);
     static QrCpuPassIndex CpuPassForGpuPass(uint32_t pass);
     void ReadGpuTimings(uint32_t frameIndex);
     void BeginGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);

@@ -680,13 +680,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             float3 indirectSpec = useFg ? g_giUpscaledSpecular.Load(int3(regPix, 0)).rgb : (float3)0.0;
             float3 combinedWave1Spec = useFg ? (float3)0.0 : lerp(filtered_spec, roughSpecFallback, roughBlend);
 
+            float3 sdrAmbientAo = (float3)1.0;
             if (globalUniform.ssdoParams.x > 0.5 &&
                 !wasSplit(throughputSample.a) &&
                 getLuminance(texelFetchScreenEmisRT(regPix)) <= 0.05)
             {
                 const float4 ssdoVal = g_ssdoBentNormalVis.Load(int3(regPix, 0));
                 const float effVis = lerp(1.0, saturate(ssdoVal.w), saturate(globalUniform.ssdoParams.y));
-                indirect *= q2MultiBounceAO(effVis, albedo);
+                sdrAmbientAo = q2MultiBounceAO(effVis, albedo);
+                indirect *= sdrAmbientAo;
                 const float3 toViewerDir = safeNormalize(-framebufViewDirection_Sampled.Load(int3(ipos, 0)).xyz);
                 const float NdotV = saturate(dot(normal, toViewerDir));
                 const float3 R = reflect(-toViewerDir, normal);
@@ -705,45 +707,25 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float3 specular = useFg ? (directSpecOut + indirectSpec) : combinedWave1Spec;
 
             const float3 ro_s = q2GetCompositeSpecularColor(albedo, metallic, roughness);
-            float3 ro_d = albedo * (1.0 - metallic);
+            const float3 ro_d = albedo * (1.0 - metallic);
 
-            // Q2RTX flt_fixed_albedo: replace the diffuse albedo after filtering,
-            // keeping the specular reflectivity textured, for a "no textures" mode.
-            if (globalUniform.fixedAlbedo.x != 0.0)
-            {
-                ro_d = (float3)globalUniform.fixedAlbedo.x;
-            }
-
-            const bool debugDisableSss = (globalUniform.debugShowFlags &
-                (DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE |
-                 DEBUG_SHOW_FLAG_ONLY_SPECULAR |
-                 DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE)) != 0u;
+            const bool onlyDirectDiffuse = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE) != 0;
+            const bool onlySpecular = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_SPECULAR) != 0;
+            const bool onlyIndirectDiffuse = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE) != 0;
+            const bool debugDisableSss = onlyDirectDiffuse || onlySpecular || onlyIndirectDiffuse;
             const float sssMask = debugDisableSss
                 ? 0.0
                 : getSubsurfaceMask(framebufQ2Subsurface_Sampled.Load(int3(ipos, 0)));
 
-            const float matAmbient = getMaterialAmbient(albedo);
-            const float specAmbient = lerp(1.0, matAmbient, smoothstep(0.02, 0.25, roughness));
-            illuminated =
-                (diffuse + indirect) * ((1.0 - sssMask) * ro_d) * matAmbient +
-                specular * ro_s * specAmbient;
-            if (sssMask > 0.0)
-            {
-                sssDiffuse = max(diffuse + indirect, (float3)0.0);
-            }
-
-            if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE) != 0)
-            {
-                illuminated = diffuse * albedo * matAmbient;
-            }
-            else if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_SPECULAR) != 0)
-            {
-                illuminated = specular * ro_s * specAmbient;
-            }
-            else if ((globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE) != 0)
-            {
-                illuminated = indirect * matAmbient;
-            }
+            illuminated = q2ComposeIlluminatedSurface(
+                albedo, diffuse, indirect, specular, ro_d, ro_s, roughness, sssMask,
+                globalUniform.fixedAlbedo.x,
+                globalUniform.sdrLightingParams.x > 0.0,
+                globalUniform.sdrLightingParams.z,
+                globalUniform.sdrLightingParams.w,
+                sdrAmbientAo,
+                onlyDirectDiffuse, onlySpecular, onlyIndirectDiffuse,
+                sssDiffuse);
 
             illuminated *= throughput;
         }

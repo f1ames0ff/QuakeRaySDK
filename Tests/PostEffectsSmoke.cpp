@@ -216,8 +216,30 @@ public:
             "create exposure probe resources");
     }
 
+    struct ExposureRunConfig
+    {
+        bool reset = true;
+        float dt = 1.0f / 60.0f;
+        float low = 0.0f;
+        float high = 100.0f;
+        float minLuminance = 0.0001f;
+        float maxLuminance = 64.0f;
+        uint32_t tonemapType = 0u;
+    };
+
     ShTonemapping Run(uint32_t width, uint32_t height, std::vector<float> &pixels,
         bool reset, float dt, float low = 0.0f, float high = 100.0f)
+    {
+        ExposureRunConfig cfg{};
+        cfg.reset = reset;
+        cfg.dt = dt;
+        cfg.low = low;
+        cfg.high = high;
+        return RunWithConfig(width, height, pixels, cfg);
+    }
+
+    ShTonemapping RunWithConfig(uint32_t width, uint32_t height, const std::vector<float> &pixels,
+        const ExposureRunConfig &cfg)
     {
         nvrhi::TextureDesc desc;
         desc.width = width;
@@ -237,16 +259,17 @@ public:
         ShTonemapping settings{};
         settings.tmExposureSpeedUp = 3.0f;
         settings.tmExposureSpeedDown = 1.0f;
-        settings.tmLowPercentile = low;
-        settings.tmHighPercentile = high;
-        settings.tmMinLuminance = 0.0001f;
-        settings.tmMaxLuminance = 64.0f;
+        settings.tmLowPercentile = cfg.low;
+        settings.tmHighPercentile = cfg.high;
+        settings.tmMinLuminance = cfg.minLuminance;
+        settings.tmMaxLuminance = cfg.maxLuminance;
         settings.tmNoiseStops = -12.0f;
         settings.tmDynRangeStops = 7.0f;
         settings.tmNoiseBlend = 0.5f;
         settings.tmSlopeBlurSigma = 12.0f;
-        settings.frameTime = dt;
-        settings.resetCurve = reset ? 1u : 0u;
+        settings.frameTime = cfg.dt;
+        settings.resetCurve = cfg.reset ? 1u : 0u;
+        settings.tonemapType = cfg.tonemapType;
 
         const uint32_t slot = serial % uint32_t(exposure.size());
         const uint32_t previous = (serial + uint32_t(exposure.size()) - 1) % uint32_t(exposure.size());
@@ -254,7 +277,7 @@ public:
         cmd->open();
         cmd->writeTexture(input, 0, 0, pixels.data(), size_t(width) * sizeof(float) * 4);
         cmd->writeBuffer(uniform, &frame, sizeof(frame));
-        if (reset || serial == 0)
+        if (cfg.reset || serial == 0)
             cmd->writeBuffer(exposure[slot], &settings, sizeof(settings));
         else
         {
@@ -3098,9 +3121,8 @@ public:
                            const PrepareFinalPush &push,
                            const ShTonemapping &tmOverride)
     {
-        const uint32_t cbW = W / 2u;
-        std::vector<float> depths(size_t(cbW) * H, 10.0f);
-        std::vector<float> surfPos(size_t(cbW) * H * 4u, 1.0f);
+        std::vector<float> depths(size_t(W) * H, 10.0f);
+        std::vector<float> surfPos(size_t(W) * H * 4u, 1.0f);
         const auto packedIn = PackRGBA16F(bloomInputRgba);
 
         ShGlobalUniform gu{};
@@ -3118,8 +3140,8 @@ public:
         cmd->open();
         cmd->writeTexture(bloomInputTex, 0, 0, packedIn.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(bloomTex, 0, 0, bloomResultRgba.data(), size_t(W) * sizeof(float) * 4u);
-        cmd->writeTexture(depthWorldTex, 0, 0, depths.data(), size_t(cbW) * sizeof(float));
-        cmd->writeTexture(surfPosTex, 0, 0, surfPos.data(), size_t(cbW) * sizeof(float) * 4u);
+        cmd->writeTexture(depthWorldTex, 0, 0, depths.data(), size_t(W) * sizeof(float));
+        cmd->writeTexture(surfPosTex, 0, 0, surfPos.data(), size_t(W) * sizeof(float) * 4u);
         cmd->writeBuffer(guBuf, &gu, sizeof(gu));
         cmd->writeBuffer(tmBuf, &tm, sizeof(tm));
 
@@ -3226,8 +3248,7 @@ private:
 
         for (const Entry &e : kEntries)
         {
-            const uint32_t w = (e.idx == FB_IMAGE_INDEX_DEPTH_WORLD || e.idx == FB_IMAGE_INDEX_SURFACE_POSITION) ? W / 2u : W;
-            auto tex = MakeFbTex(e.idx, w, H);
+            auto tex = MakeFbTex(e.idx, W, H);
             fbTextures.push_back(tex);
             if (e.idx == FB_IMAGE_INDEX_FINAL) finalTex = tex;
             if (e.idx == FB_IMAGE_INDEX_BLOOM_INPUT) bloomInputTex = tex;
@@ -3303,6 +3324,11 @@ ShTonemapping MakeLinearNeutralTonemapping()
     tm.highlightDesaturation = 0.35f;
     tm.chromaPreservation = 0.35f;
     tm.tmKneeStart = 0.6f;
+    const float kneeW = (tm.tmKneeStart * (tm.tmKneeStart - 2.0f) + tm.tmWhitePoint) /
+                        std::max(tm.tmWhitePoint - 1.0f, 1e-4f);
+    tm.kneeW = kneeW;
+    tm.kneeA = -tm.tmKneeStart * tm.tmKneeStart;
+    tm.kneeB = kneeW - 2.0f * tm.tmKneeStart;
     for (float &v : tm.curve) v = -2.0f;
     return tm;
 }
@@ -3347,7 +3373,7 @@ void CheckTonemapPathToWhiteAndLinearBloom(nvrhi::IDevice *device, const std::st
     };
 
     const ShTonemapping tmBase = MakeLinearNeutralTonemapping();
-    for (uint32_t type = 0u; type <= 4u; ++type)
+    for (uint32_t type = 0u; type <= 5u; ++type)
     {
         const auto out = probe.Run(type, input, bloom, push, tmBase);
         const auto mid = atCol(out, 1);
@@ -3369,6 +3395,348 @@ void CheckTonemapPathToWhiteAndLinearBloom(nvrhi::IDevice *device, const std::st
     const auto linCore = atCol(linOut, 9);
     Require(linCore[0] > 0.99f && linCore[1] > 0.99f && linCore[2] > 0.99f,
         "linear mode must compress super-bright core to white without flat muddy orange clamp");
+}
+
+struct TonemapPowerTestContext
+{
+    PrepareFinalProbe *probe = nullptr;
+    const std::vector<float> *input = nullptr;
+    const std::vector<float> *zeroBloom = nullptr;
+    const ShTonemapping *tmBase = nullptr;
+};
+
+std::array<float, 3> SampleFinalColumn(const std::vector<float> &out, uint32_t x)
+{
+    const size_t i = size_t(x) * 4u;
+    return {out[i], out[i + 1], out[i + 2]};
+}
+
+double ColumnL1Distance(const std::vector<float> &a, const std::vector<float> &b)
+{
+    double dist = 0.0;
+    for (uint32_t x : {4u, 8u, 11u, 14u})
+    {
+        const auto ca = SampleFinalColumn(a, x);
+        const auto cb = SampleFinalColumn(b, x);
+        for (size_t c = 0; c < 3; ++c)
+        {
+            dist += std::abs(double(ca[c]) - double(cb[c]));
+        }
+    }
+    return dist;
+}
+
+void VerifyFinalOutputBoundedAndBlackPreserved(const std::vector<float> &out, float displayPeak)
+{
+    for (size_t i = 0; i < out.size(); i += 4)
+    {
+        for (size_t c = 0; c < 3; ++c)
+        {
+            const float v = out[i + c];
+            Require(std::isfinite(v) && v >= 0.0f && v <= displayPeak + 0.01f,
+                "tonemap power output stays finite and bounded by display peak");
+        }
+    }
+    const auto black = SampleFinalColumn(out, 1u);
+    for (size_t c = 0; c < 3; ++c)
+    {
+        Require(black[c] <= 1e-4f, "tonemap power preserves pure black");
+    }
+}
+
+void VerifySingleTonemapPowerMode(const TonemapPowerTestContext &ctx,
+                                  const PrepareFinalPush &push,
+                                  const std::vector<float> &offOut,
+                                  uint32_t type,
+                                  float displayPeak)
+{
+    const std::array<uint32_t, 5> sampleCols = {1u, 4u, 8u, 11u, 14u};
+    const std::array<float, 5> powers = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+    std::array<std::vector<float>, 5> outputs;
+    for (size_t p = 0; p < powers.size(); ++p)
+    {
+        ShTonemapping tm = *ctx.tmBase;
+        tm.tonemapPower = powers[p];
+        outputs[p] = ctx.probe->Run(type, *ctx.input, *ctx.zeroBloom, push, tm);
+        VerifyFinalOutputBoundedAndBlackPreserved(outputs[p], displayPeak);
+    }
+
+    float maxDiffFromOff = 0.0f;
+    for (uint32_t x : sampleCols)
+    {
+        const auto offCol = SampleFinalColumn(offOut, x);
+        const auto p0Col = SampleFinalColumn(outputs[0], x);
+        const auto p50Col = SampleFinalColumn(outputs[2], x);
+        const auto p100Col = SampleFinalColumn(outputs[4], x);
+        for (size_t c = 0; c < 3; ++c)
+        {
+            Require(std::abs(p0Col[c] - offCol[c]) < 0.01f * std::max(1.0f, offCol[c]),
+                "tonemap power 0% matches Off tonemap mode");
+            const float expectedMid = 0.5f * (p0Col[c] + p100Col[c]);
+            Require(std::abs(p50Col[c] - expectedMid) < 0.02f * std::max(1.0f, expectedMid),
+                "tonemap power 50% blends linearly between 0% and 100%");
+            if (x >= 4u)
+            {
+                maxDiffFromOff = std::max(maxDiffFromOff, std::abs(p100Col[c] - offCol[c]));
+            }
+        }
+    }
+    Require(maxDiffFromOff > 0.05f, "tonemap power 100% differs visibly from Off");
+
+    double prevDist = ColumnL1Distance(outputs[0], outputs[4]);
+    for (size_t p = 1; p < powers.size(); ++p)
+    {
+        const double dist = ColumnL1Distance(outputs[p], outputs[4]);
+        Require(dist + 1e-3 < prevDist,
+            "increasing tonemap power moves output monotonically toward full tonemapping");
+        prevDist = dist;
+    }
+
+    if (displayPeak > 1.5f)
+    {
+        const auto p50Hi = SampleFinalColumn(outputs[2], 14u);
+        const auto p0Hi = SampleFinalColumn(outputs[0], 14u);
+        const auto p100Hi = SampleFinalColumn(outputs[4], 14u);
+        Require(p100Hi[0] > 1.5f, "HDR tonemap power 100% preserves HDR display headroom");
+        Require(p50Hi[0] >= std::min(p0Hi[0], p100Hi[0]) - 0.02f &&
+            p50Hi[0] <= std::max(p0Hi[0], p100Hi[0]) + 0.02f,
+            "HDR tonemap power 50% stays between 0% and 100%");
+    }
+}
+
+void VerifyQ2RtxZeroPowerBypass(const TonemapPowerTestContext &ctx, const PrepareFinalPush &sdrPush)
+{
+    ShTonemapping tmQ2Off = *ctx.tmBase;
+    tmQ2Off.chromaPreservation = 0.8f;
+    for (float &v : tmQ2Off.curve) v = -1.5f;
+    const auto q2ExpectedOff = ctx.probe->Run(0u, *ctx.input, *ctx.zeroBloom, sdrPush, tmQ2Off);
+    tmQ2Off.tonemapPower = 0.0f;
+    const auto q2Power0 = ctx.probe->Run(1u, *ctx.input, *ctx.zeroBloom, sdrPush, tmQ2Off);
+    for (uint32_t x : {1u, 4u, 8u, 11u, 14u})
+    {
+        const auto ref = SampleFinalColumn(q2ExpectedOff, x);
+        const auto actual = SampleFinalColumn(q2Power0, x);
+        for (size_t c = 0; c < 3; ++c)
+        {
+            Require(std::abs(actual[c] - ref[c]) < 1e-3f,
+                "Q2RTX 0% power must bypass curve and chroma preservation identically to Off");
+        }
+    }
+}
+
+std::vector<float> BuildIndoorSkyHistogramImage()
+{
+    auto roomHist = Image(128, 64, 0.0f);
+    FillColoredRect(roomHist, 128, 0, 128, 0, 64, {0.00060f, 0.00035f, 0.00015f});
+    FillColoredRect(roomHist, 128, 0, 26, 0, 64, {0.15f, 0.15f, 0.14f});
+    FillColoredRect(roomHist, 128, 26, 58, 0, 64, {0.00005f, 0.00003f, 0.00001f});
+    return roomHist;
+}
+
+ShTonemapping VerifyCalibratedIndoorMetering(const TonemapPowerTestContext &ctx,
+                                           ExposureProbe &exposureProbe,
+                                           const std::vector<float> &roomHist,
+                                           const PrepareFinalPush &sdrPush)
+{
+    ExposureProbe::ExposureRunConfig cfg{};
+    cfg.low = 25.0f;
+    cfg.high = 85.0f;
+    cfg.minLuminance = 0.0035f;
+    cfg.maxLuminance = 16.0f;
+    ShTonemapping metered = exposureProbe.RunWithConfig(128, 64, roomHist, cfg);
+    metered.tmWhitePoint = 20.0f;
+    metered.chromaPreservation = 0.8f;
+    metered.highlightDesaturation = 0.0f;
+    metered.tmKneeStart = 0.6f;
+    metered.kneeW = (metered.tmKneeStart * (metered.tmKneeStart - 2.0f) + metered.tmWhitePoint) /
+                    std::max(metered.tmWhitePoint - 1.0f, 1e-4f);
+    metered.kneeA = -metered.tmKneeStart * metered.tmKneeStart;
+    metered.kneeB = metered.kneeW - 2.0f * metered.tmKneeStart;
+
+    auto roomSample = Image(PrepareFinalProbe::W, PrepareFinalProbe::H, 0.0f);
+    FillColoredRect(roomSample, PrepareFinalProbe::W, 0, 4, 0, PrepareFinalProbe::H, {0.00005f, 0.00003f, 0.00001f});
+    FillColoredRect(roomSample, PrepareFinalProbe::W, 4, 12, 0, PrepareFinalProbe::H, {0.00060f, 0.00035f, 0.00015f});
+    FillColoredRect(roomSample, PrepareFinalProbe::W, 12, 16, 0, PrepareFinalProbe::H, {0.15f, 0.15f, 0.14f});
+
+    const auto meteredOff = ctx.probe->Run(0u, roomSample, *ctx.zeroBloom, sdrPush, metered);
+    Require(SampleFinalColumn(meteredOff, 6u)[0] >= 0.011f,
+        "calibrated min adapted luminance keeps indoor walls visible without black crush in Off mode");
+    for (uint32_t type : {1u, 2u, 3u, 4u})
+    {
+        for (float power : {0.0f, 1.0f})
+        {
+            ShTonemapping tmMode = metered;
+            tmMode.tonemapPower = power;
+            const auto out = ctx.probe->Run(type, roomSample, *ctx.zeroBloom, sdrPush, tmMode);
+            Require(SampleFinalColumn(out, 6u)[0] >= 0.011f,
+                "calibrated exposure keeps indoor walls visible across every tonemapper");
+            if (power == 0.0f)
+            {
+                for (uint32_t col : {6u, 14u})
+                {
+                    const auto ref = SampleFinalColumn(meteredOff, col);
+                    const auto actual = SampleFinalColumn(out, col);
+                    for (size_t c = 0; c < 3; ++c)
+                    {
+                        Require(std::abs(actual[c] - ref[c]) < 1e-3f,
+                            "0% tonemap power matches Off under calibrated indoor+sky exposure");
+                    }
+                }
+            }
+        }
+    }
+    return metered;
+}
+
+void VerifyNativeSdrFixedExposure(ExposureProbe &exposureProbe,
+                                  const std::vector<float> &roomHist,
+                                  const ShTonemapping &hdrDarkMetered)
+{
+    auto brightRoomHist = Image(128, 64, 0.0f);
+    FillColoredRect(brightRoomHist, 128, 0, 128, 0, 64, {0.04f, 0.035f, 0.025f});
+    FillColoredRect(brightRoomHist, 128, 0, 48, 0, 64, {0.02f, 0.018f, 0.014f});
+    FillColoredRect(brightRoomHist, 128, 48, 108, 0, 64, {0.08f, 0.07f, 0.05f});
+    FillColoredRect(brightRoomHist, 128, 108, 128, 0, 64, {0.8f, 0.75f, 0.7f});
+
+    ExposureProbe::ExposureRunConfig cfg{};
+    cfg.low = 25.0f;
+    cfg.high = 85.0f;
+    cfg.minLuminance = 0.0035f;
+    cfg.maxLuminance = 16.0f;
+    const ShTonemapping brightMetered = exposureProbe.RunWithConfig(128, 64, brightRoomHist, cfg);
+    Require(brightMetered.adaptedLuminance > hdrDarkMetered.adaptedLuminance * 2.0f,
+        "HDR auto-exposure still adapts dynamically across dark and bright scenes");
+
+    cfg.tonemapType = 5u;
+    const ShTonemapping sdrDarkExp = exposureProbe.RunWithConfig(128, 64, roomHist, cfg);
+    const ShTonemapping sdrBrightExp = exposureProbe.RunWithConfig(128, 64, brightRoomHist, cfg);
+    Require(std::abs(sdrDarkExp.adaptedLuminance - 0.25f) < 1e-4f &&
+            std::abs(sdrDarkExp.avgLuminance - 0.25f) < 1e-4f &&
+            std::abs(sdrBrightExp.adaptedLuminance - 0.25f) < 1e-4f &&
+            std::abs(sdrBrightExp.avgLuminance - 0.25f) < 1e-4f,
+        "Native SDR locks adapted and average luminance to fixed 0.25 without auto-exposure pumping");
+}
+
+void VerifyNativeSdrLinearRampAndBias(const TonemapPowerTestContext &ctx, const PrepareFinalPush &sdrPush)
+{
+    constexpr uint32_t W = PrepareFinalProbe::W;
+    constexpr uint32_t H = PrepareFinalProbe::H;
+    const std::array<float, 16> sdrLinearRamp = {
+        0.005f, 0.01f, 0.02f, 0.04f, 0.08f, 0.12f, 0.18f, 0.25f,
+        0.35f,  0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.92f, 1.0f
+    };
+    auto sdrRampImg = Image(W, H, 0.0f);
+    for (uint32_t x = 0; x < W; ++x)
+    {
+        const float v = sdrLinearRamp[x];
+        FillColoredRect(sdrRampImg, W, x, x + 1u, 0, H, {v, v, v});
+    }
+    for (float power : {1.0f, 0.0f})
+    {
+        ShTonemapping tmSdr = *ctx.tmBase;
+        tmSdr.adaptedLuminance = 0.25f;
+        tmSdr.tmExposureBias = 0.0f;
+        tmSdr.tonemapPower = power;
+        const auto sdrRampOut = ctx.probe->Run(5u, sdrRampImg, *ctx.zeroBloom, sdrPush, tmSdr);
+        float prevLuma = -1.0f;
+        for (uint32_t x = 0; x < W; ++x)
+        {
+            const auto c = SampleFinalColumn(sdrRampOut, x);
+            for (size_t ch = 0; ch < 3; ++ch)
+            {
+                Require(std::abs(c[ch] - sdrLinearRamp[x]) < 2e-3f,
+                    "Native SDR outputs exact 1:1 linear values across [0, 1] without a tonemap curve");
+            }
+            const float l = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+            Require(l > prevLuma, "Native SDR output must be strictly monotonic");
+            prevLuma = l;
+        }
+    }
+
+    auto biasImg = Image(W, H, 0.0f);
+    FillColoredRect(biasImg, W, 0, W, 0, H, {0.2f, 0.2f, 0.2f});
+    ShTonemapping tmBias = *ctx.tmBase;
+    tmBias.adaptedLuminance = 0.25f;
+    tmBias.tmExposureBias = 1.0f;
+    const auto plus1 = SampleFinalColumn(ctx.probe->Run(5u, biasImg, *ctx.zeroBloom, sdrPush, tmBias), 0u);
+    tmBias.tmExposureBias = -1.0f;
+    const auto minus1 = SampleFinalColumn(ctx.probe->Run(5u, biasImg, *ctx.zeroBloom, sdrPush, tmBias), 0u);
+    for (size_t ch = 0; ch < 3; ++ch)
+    {
+        Require(std::abs(plus1[ch] - 0.4f) < 2e-3f, "Native SDR +1 EV scales linear midtone by 2x");
+        Require(std::abs(minus1[ch] - 0.1f) < 2e-3f, "Native SDR -1 EV scales linear midtone by 0.5x");
+    }
+}
+
+void VerifyNativeSdrSpikeHeadroom(const TonemapPowerTestContext &ctx, const PrepareFinalPush &sdrPush)
+{
+    constexpr uint32_t W = PrepareFinalProbe::W;
+    constexpr uint32_t H = PrepareFinalProbe::H;
+    auto spikeImg = Image(W, H, 0.0f);
+    FillColoredRect(spikeImg, W, 0, 5, 0, H, {2.0f, 2.0f, 2.0f});
+    FillColoredRect(spikeImg, W, 5, 10, 0, H, {4.0f, 4.0f, 4.0f});
+    FillColoredRect(spikeImg, W, 10, 16, 0, H, {2.5f, 0.3f, 0.1f});
+
+    ShTonemapping tmSpike = *ctx.tmBase;
+    tmSpike.adaptedLuminance = 0.25f;
+    tmSpike.tmExposureBias = 0.0f;
+
+    PrepareFinalPush hdrPush{};
+    hdrPush.opticalCaControl[1] = 5.0f;
+    for (const auto &pushCfg : {sdrPush, hdrPush})
+    {
+        const auto spikeOut = ctx.probe->Run(5u, spikeImg, *ctx.zeroBloom, pushCfg, tmSpike);
+        for (uint32_t col : {2u, 7u, 13u})
+        {
+            const auto c = SampleFinalColumn(spikeOut, col);
+            for (size_t ch = 0; ch < 3; ++ch)
+            {
+                Require(std::isfinite(c[ch]) && c[ch] >= 0.0f && c[ch] <= 1.005f,
+                    "Native SDR caps super-1.0 spikes within [0, 1] even on an HDR display");
+            }
+        }
+        const auto redSpike = SampleFinalColumn(spikeOut, 13u);
+        Require(redSpike[0] > redSpike[1] && redSpike[1] >= redSpike[2],
+            "Native SDR preserves dominant channel ordering on saturated super-1.0 spikes");
+    }
+}
+
+void CheckTonemapPowerAllModes(nvrhi::IDevice *device, const std::string &shaders, ExposureProbe &exposureProbe)
+{
+    PrepareFinalProbe probe(device, shaders);
+    constexpr uint32_t W = PrepareFinalProbe::W;
+    constexpr uint32_t H = PrepareFinalProbe::H;
+
+    auto input = Image(W, H, 0.0f);
+    FillColoredRect(input, W, 3, 6, 0, H, {0.05f, 0.03f, 0.02f});
+    FillColoredRect(input, W, 6, 10, 0, H, {0.6f, 0.25f, 0.10f});
+    FillColoredRect(input, W, 10, 13, 0, H, {4.0f, 1.5f, 0.4f});
+    FillColoredRect(input, W, 13, 16, 0, H, {12.0f, 3.6f, 0.6f});
+
+    const auto zeroBloom = Image(W, H, 0.0f);
+    const ShTonemapping tmBase = MakeLinearNeutralTonemapping();
+    const TonemapPowerTestContext ctx{&probe, &input, &zeroBloom, &tmBase};
+
+    for (float displayPeak : {1.0f, 5.0f})
+    {
+        PrepareFinalPush push{};
+        push.opticalCaControl[1] = displayPeak;
+        const auto offOut = probe.Run(0u, input, zeroBloom, push, tmBase);
+        for (uint32_t type : {1u, 2u, 3u, 4u})
+        {
+            VerifySingleTonemapPowerMode(ctx, push, offOut, type, displayPeak);
+        }
+    }
+
+    PrepareFinalPush sdrPush{};
+    sdrPush.opticalCaControl[1] = 1.0f;
+    VerifyQ2RtxZeroPowerBypass(ctx, sdrPush);
+
+    const std::vector<float> roomHist = BuildIndoorSkyHistogramImage();
+    const ShTonemapping metered = VerifyCalibratedIndoorMetering(ctx, exposureProbe, roomHist, sdrPush);
+    VerifyNativeSdrFixedExposure(exposureProbe, roomHist, metered);
+    VerifyNativeSdrLinearRampAndBias(ctx, sdrPush);
+    VerifyNativeSdrSpikeHeadroom(ctx, sdrPush);
 }
 
 class BloomChainProbe
@@ -3775,6 +4143,7 @@ int main(int argc, char **argv)
             CheckCasAndColorGrading(device, argv[1]);
             CheckColorCompositing(device, argv[2]);
             CheckTonemapPathToWhiteAndLinearBloom(device, argv[1]);
+            CheckTonemapPowerAllModes(device, argv[1], probe);
             CheckHdrPresentOutput(device, argv[1]);
             CheckGameplayColor(device, argv[1]);
             CheckBilinearEffects(device, argv[1]);

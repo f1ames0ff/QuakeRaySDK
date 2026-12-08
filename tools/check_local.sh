@@ -176,6 +176,7 @@ if [[ "$no_build" -eq 0 ]]; then
         qray_gpu_context_tests \
         qray_readback_api_tests \
         qray_swapchain_policy \
+        qray_effects_policy \
         qray_sampler_filter_tests \
         qray_spatial_contract_tests \
         qray_distortion_tests \

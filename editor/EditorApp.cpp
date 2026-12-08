@@ -17,6 +17,8 @@
 
 #include "EditorApp.h"
 
+#include <qray/effects_policy.h>
+
 #include "EditorGizmo.h"
 #include "EditorGui.h"
 #include "EditorLightSelection.h"
@@ -7325,13 +7327,11 @@ void DrawLegacyTonemapAndHdrSection(EditorRenderSettings &settings, ImGuiTreeNod
         return;
     }
 
-    static constexpr const char *kTonemapModes[] = {
-        "Linear (Off)", "Filmic Reinhard", "Reinhard RGB", "ACES Filmic", "AgX"
-    };
+    const char *const *tonemapModes = qrGetTonemapEngineLabels();
     static constexpr const char *kHdrModes[] = {
         "Off (SDR)", "HDR10 PQ", "scRGB FP16", "Auto"
     };
-    ImGui::Combo("Tonemap type", &settings.tonemapType, kTonemapModes, IM_ARRAYSIZE(kTonemapModes));
+    ImGui::Combo("Tonemap type", &settings.tonemapType, tonemapModes, QR_TONEMAP_MENU_COUNT);
     ImGui::Checkbox("Auto exposure", &settings.autoExposure);
     ImGui::SliderFloat("Exposure bias", &settings.exposureBias, -4.0f, 4.0f, "%.2f");
     ImGui::SliderFloat("White point", &settings.tonemapWhite, 1.0f, 40.0f, "%.2f");
