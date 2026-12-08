@@ -2184,6 +2184,37 @@ bool RunScenario8FinalGatherQuarterResSwitch(SmokeHarness &h)
            Require(ratio >= 0.45 && ratio <= 2.2, "Scenario 8 quarter-res brightness matches half-res");
 }
 
+double ComputeSsdoCheckerboardParityRel(const Rgba16fImage &img, double meanLum)
+{
+    double evenLumSum = 0.0;
+    double oddLumSum = 0.0;
+    uint64_t evenCount = 0u;
+    uint64_t oddCount = 0u;
+    for (uint32_t y = 205u; y < 250u; y++)
+    {
+        for (uint32_t x = 80u; x < 560u; x++)
+        {
+            const size_t idx = (size_t(y) * img.width + x) * 4u;
+            const double pxLum = 0.2126 * img.rgba[idx + 0u] +
+                                 0.7152 * img.rgba[idx + 1u] +
+                                 0.0722 * img.rgba[idx + 2u];
+            if ((x & 1u) == 0u)
+            {
+                evenLumSum += pxLum;
+                evenCount++;
+            }
+            else
+            {
+                oddLumSum += pxLum;
+                oddCount++;
+            }
+        }
+    }
+    const double evenMean = evenCount > 0u ? (evenLumSum / double(evenCount)) : 0.0;
+    const double oddMean = oddCount > 0u ? (oddLumSum / double(oddCount)) : 0.0;
+    return std::abs(evenMean - oddMean) / std::max(meanLum, 1e-4);
+}
+
 bool RunScenario9SsdoMicroOcclusion(SmokeHarness &h)
 {
     const float eye[3] = { 0.0f, 5.2f, 0.35f };
@@ -2229,13 +2260,17 @@ bool RunScenario9SsdoMicroOcclusion(SmokeHarness &h)
 
         const RoiStats cornerOff = AnalyzeRoi(imgOff, 80u, 205u, 560u, 250u);
         const RoiStats cornerOn = AnalyzeRoi(imgOn, 80u, 205u, 560u, 250u);
-        std::printf("Scenario 9 (SSDO fg=%u): cornerOff=%.4f cornerOn=%.4f\n",
-                    fgMode, cornerOff.meanLum, cornerOn.meanLum);
+        const double parityRel = ComputeSsdoCheckerboardParityRel(imgOn, cornerOn.meanLum);
+
+        std::printf("Scenario 9 (SSDO fg=%u): cornerOff=%.4f cornerOn=%.4f parityRel=%.4f\n",
+                    fgMode, cornerOff.meanLum, cornerOn.meanLum, parityRel);
 
         if (!Require(cornerOn.meanLum > 0.01 && cornerOn.meanLum <= cornerOff.meanLum * 1.05,
                      "Scenario 9 SSDO stays finite/non-black without energy blowup") ||
             !Require(cornerOn.meanLum >= cornerOff.meanLum * 0.25 && cornerOn.meanLum < cornerOff.meanLum,
-                     "Scenario 9 SSDO applies measurable corner micro-occlusion"))
+                     "Scenario 9 SSDO applies measurable corner micro-occlusion") ||
+            !Require(parityRel < 0.03,
+                     "Scenario 9 half-width checkerboard SSDO shows no even/odd column striping"))
         {
             return false;
         }
