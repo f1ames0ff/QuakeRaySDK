@@ -2332,6 +2332,27 @@ void NvrhiFrameSkeleton::InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverla
     }
 }
 
+static void ResetPostEffectLastOutput(RhiPostEffectPass *postEffectPass, uint32_t frameIndex)
+{
+    if (postEffectPass != nullptr)
+    {
+        postEffectPass->ResetLastOutput(frameIndex);
+    }
+}
+
+static nvrhi::ITexture *ResolvePostOrComposeTexture(const RhiPostEffectPass *postEffectPass,
+                                                    const RhiRtComposePass *rtComposePass,
+                                                    uint32_t frameIndex)
+{
+    nvrhi::ITexture *const postOutput =
+        postEffectPass != nullptr ? postEffectPass->GetLastOutputTexture(frameIndex) : nullptr;
+    if (postOutput != nullptr)
+    {
+        return postOutput;
+    }
+    return rtComposePass != nullptr ? rtComposePass->GetUpscaledTexture(frameIndex) : nullptr;
+}
+
 bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex, const SkyFrameInputs &sky,
                                 FrameSubmissionSynchronization &submission)
 {
@@ -2552,6 +2573,8 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
     EndGpuPass(commandList, frameIndex, GPU_PASS_SETUP);
 
     CpuProfileScope sceneRecording(sky.renderUiOnly ? nullptr : cpuProfiler, QR_CPU_PASS_SCENE);
+
+    ResetPostEffectLastOutput(postEffectPass, frameIndex);
 
     if (sky.renderUiOnly)
     {
@@ -2968,7 +2991,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
     }
     else if (rtComposePass != nullptr)
     {
-        albedo = rtComposePass->GetUpscaledTexture(frameIndex);
+        albedo = ResolvePostOrComposeTexture(postEffectPass, rtComposePass, frameIndex);
     }
     else if (skyPass != nullptr)
     {
@@ -3484,8 +3507,10 @@ void NvrhiFrameSkeleton::RecordComposeAndPost(nvrhi::ICommandList *commandList,
 {
     RecordComposePass(commandList, frameIndex, sky, filterEnabled);
     RecordUpscale(commandList, frameIndex, sky, resetHistory);
+    ResetPostEffectLastOutput(postEffectPass, frameIndex);
     RecordPostEffects(commandList, frameIndex, sky);
-    RenderUi(commandList, frameIndex, sky, rtComposePass->GetUpscaledTexture(frameIndex));
+    RenderUi(commandList, frameIndex, sky,
+             ResolvePostOrComposeTexture(postEffectPass, rtComposePass, frameIndex));
     RenderPostUi(commandList, frameIndex, sky);
 }
 
@@ -3675,6 +3700,7 @@ void NvrhiFrameSkeleton::RecordPostEffects(nvrhi::ICommandList *commandList,
             ? sky.renderResolution->GetSharpeningTechnique()
             : QR_RENDER_SHARPEN_TECHNIQUE_NONE;
         peInputs.timerSink = MakeSubpassTimerSink(frameIndex, false);
+        peInputs.allowPongOutput = (sky.postEffectParams.pWipe == nullptr);
         postEffectPass->Render(peInputs);
     }
 

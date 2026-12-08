@@ -1030,8 +1030,8 @@ if Q2_CORE_ENABLED:
         "Q2AtrousPongHF"                : (UINT32,    CHANNELS_R,    0),
         "Q2AtrousPingSpec"              : (UINT32,    CHANNELS_R,    0),
         "Q2AtrousPongSpec"              : (UINT32,    CHANNELS_R,    0),
-        "Q2AtrousPingMoments"           : (FLOAT32,   CHANNELS_RGBA, 0),
-        "Q2AtrousPongMoments"           : (FLOAT32,   CHANNELS_RGBA, 0),
+        "Q2AtrousPingMoments"           : (FLOAT16,   CHANNELS_RGBA, 0),
+        "Q2AtrousPongMoments"           : (FLOAT16,   CHANNELS_RGBA, 0),
 
         "Q2GradLFPing"                  : (FLOAT16,   CHANNELS_RG,   FRAMEBUF_FLAGS_FORCE_SIZE_1_3),
         "Q2GradLFPong"                  : (FLOAT16,   CHANNELS_RG,   FRAMEBUF_FLAGS_FORCE_SIZE_1_3),

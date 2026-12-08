@@ -44,11 +44,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
     const int width = int(globalUniform.renderWidth);
     const int height = int(globalUniform.renderHeight);
-    const int2 regPix = int2(dispatchThreadID.xy);
+    const int activeField = int(globalUniform.frameId & 1u);
+    const int traceX = int(dispatchThreadID.x);
+    const int y = int(dispatchThreadID.y);
+    const int regX = traceX * 2 + ((activeField + y) & 1);
+    const int2 regPix = int2(regX, y);
     if (regPix.x >= width || regPix.y >= height)
     {
         return;
     }
+    const int2 outPix = int2(traceX, y);
 
     const int2 cbPix = getCheckerboardPix(regPix);
     const float3 surfNorm = decodeNormal(g_ssdoNormal.Load(int3(cbPix, 0)).r);
@@ -61,93 +66,113 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (globalUniform.ssdoParams.x <= 0.5 || invalidOrReflRefr || isEmissive)
     {
-        g_outSsdoRaw[regPix] = float4(surfNorm, 1.0);
+        g_outSsdoRaw[outPix] = float4(surfNorm, 1.0);
         return;
     }
 
-    const float3 camPos = globalUniform.cameraPosition.xyz;
     const float4 surfPosEnc = g_ssdoSurfacePosition.Load(int3(cbPix, 0));
-    const float3 rawSurfPos = surfPosEnc.xyz;
     const bool centerIsFp = (asuint(surfPosEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
-    const float centerPomDist = max(g_ssdoMotion.Load(int3(cbPix, 0)).w, 0.0);
-    const float3 surfPos = rawSurfPos - safeNormalize(camPos - rawSurfPos) * centerPomDist;
+
+    const float4 ip0 = getColumn(globalUniform.invProjection, 0);
+    const float4 ip1 = getColumn(globalUniform.invProjection, 1);
+    const float4 ip2 = getColumn(globalUniform.invProjection, 2);
+    const float4 ip3 = getColumn(globalUniform.invProjection, 3);
+    const float2 invRes = float2(1.0 / float(width), 1.0 / float(height));
+    const float2 ndcOrigin = ((float2(0.5, 0.5) + float2(globalUniform.jitterX, globalUniform.jitterY)) * invRes) * 2.0 - 1.0;
+    const float4 t0 = ip0 * ndcOrigin.x + ip1 * ndcOrigin.y + ip2 + ip3;
+    const float4 tDx = ip0 * (2.0 * invRes.x);
+    const float4 tDy = ip1 * (2.0 * invRes.y);
+    const float invW = (abs(t0.w) < 0.001) ? 1.0 : (1.0 / t0.w);
+    const float3 rayBaseV = t0.xyz * invW;
+    const float3 rayStepXV = tDx.xyz * invW;
+    const float3 rayStepYV = tDy.xyz * invW;
+
+    const float3 surfPosV = safeNormalize(rayBaseV + float(regPix.x) * rayStepXV + float(regPix.y) * rayStepYV) * depthCurr;
+    const float3 surfNormV = safeNormalize(mul(globalUniform.view, float4(surfNorm, 0.0)).xyz);
     const float worldRadius = max(globalUniform.ssdoParams.z, 0.05);
 
-    // Project worldRadius in view space without subscripting matrix elements.
-    const float4 viewPos = mul(globalUniform.view, float4(surfPos, 1.0));
-    const float4 clipCenter = mul(globalUniform.projection, viewPos);
-    const float4 clipOffset = mul(globalUniform.projection, float4(viewPos.x + worldRadius, viewPos.y, viewPos.z, 1.0));
+    const float4 clipCenter = mul(globalUniform.projection, float4(surfPosV, 1.0));
+    const float4 clipOffset = mul(globalUniform.projection, float4(surfPosV + float3(worldRadius, 0.0, 0.0), 1.0));
     float radiusPx = 18.0;
     if (abs(clipCenter.w) > 1e-4 && abs(clipOffset.w) > 1e-4)
     {
         const float2 uvDelta = (clipOffset.xy / clipOffset.w - clipCenter.xy / clipCenter.w) * 0.5;
-        radiusPx = clamp(length(uvDelta * float2(float(width), float(height))), 4.0, 56.0);
+        radiusPx = clamp(length(uvDelta * float2(float(width), float(height))), 4.0, 32.0);
     }
 
     const float jitterPhi = ssdoIgnNoise(regPix, globalUniform.frameId);
     const float jitterRad = frac(jitterPhi * 1.61803399 + 0.5);
 
     const float baseAngle = jitterPhi * (2.0 * M_PI);
-    const float stepAngle = (2.0 * M_PI) / 6.0;
+    const float stepAngle = (2.0 * M_PI) / 4.0;
     const float horizonBias = 0.04;
 
     float occSum = 0.0;
-    float3 bentAccum = (float3)0.0;
+    float3 bentAccumV = (float3)0.0;
 
     [unroll]
-    for (int a = 0; a < 6; a++)
+    for (int a = 0; a < 4; a++)
     {
         const float phi = baseAngle + float(a) * stepAngle;
         const float2 dir2D = float2(cos(phi), sin(phi));
         float maxOcc = 0.0;
-        float3 blockDirTangent = (float3)0.0;
+        float3 blockDirTangentV = (float3)0.0;
 
         [unroll]
-        for (int s = 0; s < 4; s++)
+        for (int s = 0; s < 3; s++)
         {
-            const float rNorm = square((float(s) + 0.30 + 0.65 * jitterRad) / 4.0);
-            const float stepPx = max(rNorm * radiusPx, (s == 0) ? 1.35 : 1.0);
-            const int2 tapReg = regPix + int2(round(dir2D * stepPx));
-            if (tapReg.x < 0 || tapReg.y < 0 || tapReg.x >= width || tapReg.y >= height ||
-                all(tapReg == regPix))
+            const float t = (float(s) + jitterRad) / 3.0;
+            const float stepPx = max(1.0, radiusPx * (0.15 * t + 0.85 * t * t));
+            int2 tapReg = regPix + int2(round(dir2D * stepPx));
+            if (tapReg.x < 0 || tapReg.y < 0 || tapReg.x >= width || tapReg.y >= height)
+            {
+                continue;
+            }
+            if (isRegularPixOdd(tapReg) != activeField)
+            {
+                const int nudge = (dir2D.x >= 0.0) ? 1 : -1;
+                const int altX = tapReg.x + nudge;
+                tapReg.x = (altX >= 0 && altX < width) ? altX : (tapReg.x - nudge);
+            }
+            if (tapReg.x < 0 || tapReg.x >= width || all(tapReg == regPix))
             {
                 continue;
             }
 
             const int2 tapCb = getCheckerboardPix(tapReg);
             const float tapDepth = g_ssdoViewDepth.Load(int3(tapCb, 0)).r;
-            if (!(tapDepth > 0.0 && tapDepth <= globalUniform.rayLength) ||
-                g_ssdoIsSky.Load(int3(tapCb, 0)).r != 0u ||
-                g_ssdoThroughput.Load(int3(tapCb, 0)).a > 0.5)
+            if (!(tapDepth > 0.0 && tapDepth <= globalUniform.rayLength))
             {
                 continue;
             }
 
-            const float4 tapPosEnc = g_ssdoSurfacePosition.Load(int3(tapCb, 0));
-            const bool tapIsFp = (asuint(tapPosEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
-            if (tapIsFp != centerIsFp)
+            const float depthDelta = depthCurr - tapDepth;
+            if (abs(depthDelta) > worldRadius * 1.15)
             {
                 continue;
             }
-            const float3 rawTapPos = tapPosEnc.xyz;
-            const float tapPomDist = max(g_ssdoMotion.Load(int3(tapCb, 0)).w, 0.0);
-            const float3 tapPos = rawTapPos - safeNormalize(camPos - rawTapPos) * tapPomDist;
-            const float3 delta = tapPos - surfPos;
-            const float dist2 = dot(delta, delta);
+
+            if (centerIsFp || tapDepth < 1.5)
+            {
+                const float4 tapPosEnc = g_ssdoSurfacePosition.Load(int3(tapCb, 0));
+                const bool tapIsFp = (asuint(tapPosEnc.w) & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                if (tapIsFp != centerIsFp)
+                {
+                    continue;
+                }
+            }
+
+            const float3 tapPosV = safeNormalize(rayBaseV + float(tapReg.x) * rayStepXV + float(tapReg.y) * rayStepYV) * tapDepth;
+            const float3 deltaV = tapPosV - surfPosV;
+            const float dist2 = dot(deltaV, deltaV);
             const float dist = sqrt(max(dist2, 1e-8));
             if (dist <= 0.0015 || dist >= worldRadius)
             {
                 continue;
             }
 
-            const float depthDelta = depthCurr - tapDepth;
-            if (depthDelta > worldRadius * 1.15)
-            {
-                continue;
-            }
-
-            const float3 deltaDir = delta / dist;
-            const float sinH = dot(deltaDir, surfNorm) - horizonBias;
+            const float3 deltaDirV = deltaV / dist;
+            const float sinH = dot(deltaDirV, surfNormV) - horizonBias;
             if (sinH <= 0.0)
             {
                 continue;
@@ -159,22 +184,27 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             if (occ > maxOcc)
             {
                 maxOcc = occ;
-                const float3 tang = deltaDir - surfNorm * dot(deltaDir, surfNorm);
-                const float tLen = length(tang);
-                blockDirTangent = (tLen > 1e-4) ? (tang / tLen) : (float3)0.0;
+                const float3 tangV = deltaDirV - surfNormV * dot(deltaDirV, surfNormV);
+                const float tLen = length(tangV);
+                blockDirTangentV = (tLen > 1e-4) ? (tangV / tLen) : (float3)0.0;
+                if (maxOcc >= 0.99)
+                {
+                    break;
+                }
             }
         }
 
         occSum += maxOcc;
-        bentAccum += surfNorm - blockDirTangent * (maxOcc * 0.60);
+        bentAccumV += surfNormV - blockDirTangentV * (maxOcc * 0.60);
     }
 
-    const float vis = saturate(1.0 - (occSum / 6.0));
+    const float vis = saturate(1.0 - (occSum / 4.0));
+    const float3 bentAccum = mul(globalUniform.invView, float4(bentAccumV, 0.0)).xyz;
     float3 bentNormal = safeNormalize(bentAccum);
     if (dot(bentNormal, surfNorm) <= 0.0)
     {
         bentNormal = surfNorm;
     }
 
-    g_outSsdoRaw[regPix] = float4(bentNormal, vis);
+    g_outSsdoRaw[outPix] = float4(bentNormal, vis);
 }

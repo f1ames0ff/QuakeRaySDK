@@ -52,11 +52,89 @@ struct GiUpscalePush
 [[vk::binding(20, DESC_SET_GI_UPSCALE), vk::image_format("r32ui")]] RWTexture2D<uint4>  g_upOutDiffuse;
 [[vk::binding(21, DESC_SET_GI_UPSCALE), vk::image_format("rgba16f")]] RWTexture2D<float4> g_upOutMoments;
 
+// Cooperative 6x6 FG grid tile per 8x8 pixel workgroup (for step in {2, 4}, baseFg spans <= 4x4 + 1px border).
+groupshared float  s_fgDepth[6][6];
+groupshared uint   s_fgFlags[6][6];
+groupshared uint   s_fgRegPix[6][6];
+groupshared float3 s_fgPos[6][6];
+groupshared uint   s_fgGeoNorm[6][6];
+groupshared float4 s_fgShR[6][6];
+groupshared float4 s_fgShG[6][6];
+groupshared float4 s_fgShB[6][6];
+
+void preloadGiFgTile(const uint3 groupID, const uint groupIndex, const int step, const int2 maxFg, const int width, const int height)
+{
+    if (groupIndex >= 36u)
+    {
+        return;
+    }
+
+    const int2 minFg = (int2(groupID.xy) * 8) / step - int2(1, 1);
+    const int ly = int(groupIndex / 6u);
+    const int lx = int(groupIndex % 6u);
+    const int2 tapFg = minFg + int2(lx, ly);
+
+    if (tapFg.x < 0 || tapFg.y < 0 || tapFg.x > maxFg.x || tapFg.y > maxFg.y)
+    {
+        s_fgFlags[ly][lx] = 0u;
+        return;
+    }
+
+    const float2 tapMeta = g_upDiffuseMeta.Load(int3(tapFg, 0)).xy;
+    if (tapMeta.y < 0.5)
+    {
+        s_fgFlags[ly][lx] = 0u;
+        return;
+    }
+
+    const int2 tapReg = q2FgSampleCoord(tapFg, step, globalUniform.frameId, width, height);
+    const int2 tapCb = getCheckerboardPix(tapReg);
+    const float tapDepth = g_upViewDepth.Load(int3(tapCb, 0)).r;
+    if (!(abs(tapDepth) <= globalUniform.rayLength))
+    {
+        s_fgFlags[ly][lx] = 0u;
+        return;
+    }
+
+    const float4 tapPosEnc = g_upSurfacePosition.Load(int3(tapCb, 0));
+    const uint tapFlags = asuint(tapPosEnc.a);
+    uint packedFlags = 1u;
+    if ((tapFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u)
+    {
+        packedFlags |= 2u;
+    }
+    if ((tapFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u)
+    {
+        packedFlags |= 4u;
+    }
+
+    const float3 tapRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(tapReg)));
+    const float3 tapPos = (tapDepth > 0.0)
+        ? (globalUniform.cameraPosition.xyz + tapRayDir * tapDepth)
+        : tapPosEnc.xyz;
+
+    s_fgDepth[ly][lx] = tapDepth;
+    s_fgFlags[ly][lx] = packedFlags;
+    s_fgRegPix[ly][lx] = (uint(tapReg.x) & 0xFFFFu) | (uint(tapReg.y) << 16);
+    s_fgPos[ly][lx] = tapPos;
+    s_fgGeoNorm[ly][lx] = g_upNormalGeometry.Load(int3(tapCb, 0)).r;
+    s_fgShR[ly][lx] = g_upDiffuseShR.Load(int3(tapFg, 0));
+    s_fgShG[ly][lx] = g_upDiffuseShG.Load(int3(tapFg, 0));
+    s_fgShB[ly][lx] = g_upDiffuseShB.Load(int3(tapFg, 0));
+}
+
 [numthreads(8, 8, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID)
+void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_GroupID, uint groupIndex : SV_GroupIndex)
 {
     const int width = int(globalUniform.renderWidth);
     const int height = int(globalUniform.renderHeight);
+    const int step = q2FgGridStep(globalUniform.finalGatherParams.y);
+    const int2 gridDim = q2FgGridDim(width, height, step);
+    const int2 maxFg = max(gridDim - int2(1, 1), int2(0, 0));
+
+    preloadGiFgTile(groupID, groupIndex, step, maxFg, width, height);
+    GroupMemoryBarrierWithGroupSync();
+
     const int2 regPix = int2(dispatchThreadID.xy);
     if (regPix.x >= width || regPix.y >= height)
     {
@@ -91,9 +169,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float grazing = smoothstep(0.45, 0.10, ndotvGeo);
     const float planeTol = max(abs(depthCurr) * (isDynamic ? 0.06 : lerp(0.035, 0.10, grazing)), 0.03);
 
-    const int step = q2FgGridStep(globalUniform.finalGatherParams.y);
-    const int2 gridDim = q2FgGridDim(width, height, step);
-    const int2 maxFg = max(gridDim - int2(1, 1), int2(0, 0));
+    const int2 minFg = (int2(groupID.xy) * 8) / step - int2(1, 1);
     const float2 fgCont = (float2(regPix) + 0.5) / float(step) - 0.5;
     const int2 baseFg = clamp(int2(floor(fgCont + 0.5)), int2(0, 0), maxFg);
     const int regSplitParity = isRegularPixOdd(regPix);
@@ -137,45 +213,40 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             {
                 continue;
             }
-            const int2 tapReg = q2FgSampleCoord(tapFg, step, globalUniform.frameId, width, height);
+            const int2 localFg = tapFg - minFg;
+            const uint packedFlags = s_fgFlags[localFg.y][localFg.x];
+            if ((packedFlags & 1u) == 0u)
+            {
+                continue;
+            }
+            const uint packedReg = s_fgRegPix[localFg.y][localFg.x];
+            const int2 tapReg = int2(int(packedReg & 0xFFFFu), int(packedReg >> 16));
             if (isSplitSurface && isRegularPixOdd(tapReg) != regSplitParity)
             {
                 continue;
             }
-            const int2 tapCb = getCheckerboardPix(tapReg);
 
-            const float2 tapMeta = g_upDiffuseMeta.Load(int3(tapFg, 0)).xy;
-            if (tapMeta.y < 0.5)
+            const float tapDepth = s_fgDepth[localFg.y][localFg.x];
+            if ((depthCurr * tapDepth) <= 0.0)
             {
                 continue;
             }
 
-            const float tapDepth = g_upViewDepth.Load(int3(tapCb, 0)).r;
-            if (!(abs(tapDepth) <= globalUniform.rayLength) || (depthCurr * tapDepth) <= 0.0)
-            {
-                continue;
-            }
-
-            const float4 tapPosEnc = g_upSurfacePosition.Load(int3(tapCb, 0));
-            const uint tapFlags = asuint(tapPosEnc.a);
-            const bool tapIsDynamic = (tapFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
-            const bool tapIsFirstPerson = (tapFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+            const bool tapIsDynamic = (packedFlags & 2u) != 0u;
+            const bool tapIsFirstPerson = (packedFlags & 4u) != 0u;
             if (tapIsDynamic != isDynamic || tapIsFirstPerson != isFirstPerson)
             {
                 continue;
             }
 
-            const float3 tapRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(tapReg)));
-            const float3 tapPos = (tapDepth > 0.0)
-                ? (globalUniform.cameraPosition.xyz + tapRayDir * tapDepth)
-                : tapPosEnc.xyz;
+            const float3 tapPos = s_fgPos[localFg.y][localFg.x];
             const float tapPlaneErr = abs(dot(tapPos - surfPos, surfGeoNorm));
             if (tapPlaneErr > planeTol)
             {
                 continue;
             }
 
-            const float3 tapGeoNorm = decodeNormal(g_upNormalGeometry.Load(int3(tapCb, 0)).r);
+            const float3 tapGeoNorm = decodeNormal(s_fgGeoNorm[localFg.y][localFg.x]);
             const float geoDot = saturate(dot(surfGeoNorm, tapGeoNorm));
             if (geoDot <= (isDynamic ? 0.35 : 0.45))
             {
@@ -192,9 +263,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 continue;
             }
 
-            const float4 tapShR = g_upDiffuseShR.Load(int3(tapFg, 0));
-            const float4 tapShG = g_upDiffuseShG.Load(int3(tapFg, 0));
-            const float4 tapShB = g_upDiffuseShB.Load(int3(tapFg, 0));
+            const float4 tapShR = s_fgShR[localFg.y][localFg.x];
+            const float4 tapShG = s_fgShG[localFg.y][localFg.x];
+            const float4 tapShB = s_fgShB[localFg.y][localFg.x];
             sumShR += tapShR * wDiff;
             sumShG += tapShG * wDiff;
             sumShB += tapShB * wDiff;
