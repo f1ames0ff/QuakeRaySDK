@@ -764,10 +764,11 @@ bool RhiLightShaftVolumePass::CreateSmokeLayouts()
 }
 
 RhiLightShaftVolumePass::Params RhiLightShaftVolumePass::FillEffectiveParams(
-    const Params &params, bool hasDepthBounds) const
+    const Params &params, bool hasDepthBounds, bool froxelPrepopulated) const
 {
     Params effectiveParams = params;
     effectiveParams.depthBoundsEnabled = hasDepthBounds ? 1u : 0u;
+    effectiveParams.prevCameraPosition[3] = froxelPrepopulated ? 1.0f : 0.0f;
     effectiveParams.smokePuffCount =
         smokeInput.puffBuffer != nullptr ? std::min(smokeInput.puffCount, MAX_VOLUMETRIC_SMOKE_PUFFS) : 0u;
     effectiveParams.smokeClusterCapacity = SMOKE_FROXEL_CLUSTER_MAX_PUFFS;
@@ -1183,7 +1184,7 @@ bool RhiLightShaftVolumePass::RenderVolume(const VolumeRenderInputs &inputs)
     ClearDepthBoundsIfNeeded(inputs.pCommandList);
 
     const bool hasDepthBounds = PrepareDepthBoundsSet(target, inputs.frameIndex, inputs.depthBounds);
-    const Params effectiveParams = FillEffectiveParams(params, hasDepthBounds);
+    const Params effectiveParams = FillEffectiveParams(params, hasDepthBounds, inputs.froxelPrepopulated);
 
     rhi::writeBuffer(inputs.pCommandList, target.paramsBuffer, &effectiveParams, sizeof(effectiveParams));
     inputs.pCommandList->clearBufferUInt(target.rayCounterBuffer, 0);

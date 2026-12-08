@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 
@@ -35,6 +36,12 @@ constexpr uint32_t TRANSFORM_BUFFER_SIZE =  MAX_BOTTOM_LEVEL_GEOMETRIES_COUNT * 
 
 namespace
 {
+    uint64_t NextNonMovableGeneration()
+    {
+        static std::atomic<uint64_t> counter{ 1u };
+        return counter.fetch_add( 1u, std::memory_order_relaxed );
+    }
+
     uint32_t AlignUpBy3( uint32_t x )
     {
         return ( ( x + 2 ) / 3 ) * 3;
@@ -236,6 +243,7 @@ VertexCollector::VertexCollector( VkDevice                                  _dev
     , mappedVertexData( nullptr )
     , mappedIndexData( nullptr )
     , mappedTransformData( nullptr )
+    , nonMovableGeneration( NextNonMovableGeneration() )
 {
     assert( filtersFlags != 0 );
 
@@ -286,6 +294,7 @@ VertexCollector::VertexCollector( const std::shared_ptr< const VertexCollector >
     , mappedVertexData( nullptr )
     , mappedIndexData( nullptr )
     , mappedTransformData( nullptr )
+    , nonMovableGeneration( NextNonMovableGeneration() )
 {
     InitStagingBuffers( _allocator );
     InitFilters( filtersFlags );
@@ -519,33 +528,46 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
 
     const uint32_t simpleIndex = geomInfoMgr->WriteGeomInfo( frameIndex, info.uniqueID, localIndex, geomFlags, geomInfo );
 
+    if( ( geomFlags & FT::CF_STATIC_NON_MOVABLE ) != 0 )
+    {
+        nonMovableGeneration = NextNonMovableGeneration();
+    }
+
     if( collectStatic )
     {
-        const uint32_t layerTextureCounts[ MATERIALS_MAX_LAYER_COUNT ] = { 3, 2, 2 };
-
-        for( uint32_t layer = 0; layer < MATERIALS_MAX_LAYER_COUNT; layer++ )
-        {
-            bool hasTexture = false;
-
-            for( uint32_t texture = 0; texture < layerTextureCounts[ layer ]; texture++ )
-            {
-                if( materials[ layer ].indices[ texture ] != EMPTY_TEXTURE_INDEX )
-                {
-                    hasTexture = true;
-                    break;
-                }
-            }
-
-            if( hasTexture )
-            {
-                AddMaterialDependency( simpleIndex, layer, info.geomMaterial.layerMaterials[ layer ] );
-            }
-        }
-
-        simpleIndexToTransformIndex[ simpleIndex ] = transformIndex;
+        TrackStaticMaterialDependencies( simpleIndex, info, materials, transformIndex );
     }
 
     return simpleIndex;
+}
+
+void VertexCollector::TrackStaticMaterialDependencies( uint32_t                         simpleIndex,
+                                                       const QrGeometryUploadInfo&      info,
+                                                       std::span< MaterialTextures, 3 > materials,
+                                                       uint32_t                         transformIndex )
+{
+    const uint32_t layerTextureCounts[ MATERIALS_MAX_LAYER_COUNT ] = { 3, 2, 2 };
+
+    for( uint32_t layer = 0; layer < MATERIALS_MAX_LAYER_COUNT; layer++ )
+    {
+        bool hasTexture = false;
+
+        for( uint32_t texture = 0; texture < layerTextureCounts[ layer ]; texture++ )
+        {
+            if( materials[ layer ].indices[ texture ] != EMPTY_TEXTURE_INDEX )
+            {
+                hasTexture = true;
+                break;
+            }
+        }
+
+        if( hasTexture )
+        {
+            AddMaterialDependency( simpleIndex, layer, info.geomMaterial.layerMaterials[ layer ] );
+        }
+    }
+
+    simpleIndexToTransformIndex[ simpleIndex ] = transformIndex;
 }
 
 void VertexCollector::CopyDataToStaging(const QrGeometryUploadInfo &info, uint32_t vertIndex, bool waterNormalsPreSmoothed)
@@ -623,6 +645,8 @@ void VertexCollector::Reset()
     {
         f.second->Reset();
     }
+
+    nonMovableGeneration = NextNonMovableGeneration();
 }
 
 bool VertexCollector::CopyVertexDataFromStaging( VkCommandBuffer cmd )
@@ -957,13 +981,14 @@ VkBuffer VertexCollector::GetStagingIndexBuffer() const
     return stagingIndexBuffer.GetBuffer();
 }
 
-std::vector<VertexCollector::GeometryDrawInfo> VertexCollector::GetGeometryDrawInfos() const
+void VertexCollector::GetDrawInfosByFilterMask( VertexCollectorFilterTypeFlags filterMask,
+                                               std::vector< GeometryDrawInfo >& outResult ) const
 {
-    std::vector<GeometryDrawInfo> result;
+    outResult.clear();
 
     if( vertBuffer == nullptr || indexBuffer == nullptr )
     {
-        return result;
+        return;
     }
 
     const VkDeviceAddress vertexBase     = vertBuffer->GetAddress() + offsetof( ShVertex, position );
@@ -973,6 +998,10 @@ std::vector<VertexCollector::GeometryDrawInfo> VertexCollector::GetGeometryDrawI
     for( const auto& [filter, f] : filters )
     {
         if( filter & (VertexCollectorFilterTypeFlags)VertexCollectorFilterTypeFlagBits::PV_WORLD_2 )
+        {
+            continue;
+        }
+        if( ( filter & filterMask ) == 0 )
         {
             continue;
         }
@@ -1013,10 +1042,15 @@ std::vector<VertexCollector::GeometryDrawInfo> VertexCollector::GetGeometryDrawI
             const QrTransform& t = reinterpret_cast< const QrTransform& >( mappedTransformData[ transformIndex ] );
             Matrix::ToMat4Transposed( info.model, t );
 
-            result.push_back( info );
+            outResult.push_back( info );
         }
     }
+}
 
+std::vector<VertexCollector::GeometryDrawInfo> VertexCollector::GetGeometryDrawInfos() const
+{
+    std::vector<GeometryDrawInfo> result;
+    GetDrawInfosByFilterMask( filtersFlags, result );
     return result;
 }
 

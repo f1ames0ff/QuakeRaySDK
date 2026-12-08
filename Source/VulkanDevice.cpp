@@ -274,42 +274,18 @@ QrPortalUploadInfo SpatialPortal(const SpatialFrame &frame, const QrPortalUpload
     ( dst )[ 1 ] = std::max( ( dst )[ 1 ], ( m ) );  \
     ( dst )[ 2 ] = std::max( ( dst )[ 2 ], ( m ) )
 
-void FillVolumetricCameraUniform(ShGlobalUniform *gu,
-                                 const QrDrawFrameInfo &drawInfo,
-                                 float aspect,
-                                 bool volumetricSmokeRequested)
+bool IsLevelFogActive(const ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo)
 {
-    const bool lightShaftsRequested = drawInfo.pSkyParams != nullptr &&
-                                      (drawInfo.pSkyParams->lightShaftsEnabled != 0 ||
-                                       drawInfo.pSkyParams->lightShaftsSun != 0);
-    gu->volumeCameraNear = std::max(drawInfo.cameraNear, 2.5e-5f);
+    return gu != nullptr &&
+           (gu->coreQ2RTX != 0u) &&
+           drawInfo.pLevelFogParams != nullptr &&
+           std::isfinite(drawInfo.pLevelFogParams->density) &&
+           drawInfo.pLevelFogParams->density > 0.0f;
+}
 
-    if (drawInfo.pVolumetricParams != nullptr)
-    {
-        if (drawInfo.pVolumetricParams->enable != 0)
-        {
-            gu->volumeEnableType = drawInfo.pVolumetricParams->useSimpleDepthBased
-                                       ? VOLUME_ENABLE_SIMPLE
-                                       : VOLUME_ENABLE_VOLUMETRIC;
-        }
-        else
-        {
-            gu->volumeEnableType = VOLUME_ENABLE_NONE;
-        }
-        gu->volumeScattering = drawInfo.pVolumetricParams->scaterring;
-        gu->volumeSourceAsymmetry = std::clamp(drawInfo.pVolumetricParams->sourceAssymetry, -1.0f, 1.0f);
-
-        QR_SET_VEC3_A(gu->volumeAmbient, drawInfo.pVolumetricParams->ambientColor.data);
-        QR_MAX_VEC3(gu->volumeAmbient, 0.0f);
-
-        QR_SET_VEC3_A(gu->volumeSourceColor, drawInfo.pVolumetricParams->sourceColor.data);
-        QR_MAX_VEC3(gu->volumeSourceColor, 0.0f);
-
-        QR_SET_VEC3_A(gu->volumeDirToSource, drawInfo.pVolumetricParams->sourceDirection.data);
-        Utils::Negate(gu->volumeDirToSource);
-        Utils::Normalize(gu->volumeDirToSource);
-    }
-    else
+void ApplyVolumetricParams(ShGlobalUniform *gu, const QrDrawFrameVolumetricParams *pParams)
+{
+    if (pParams == nullptr)
     {
         gu->volumeEnableType = VOLUME_ENABLE_VOLUMETRIC;
         gu->volumeScattering = 0.2f;
@@ -317,7 +293,39 @@ void FillVolumetricCameraUniform(ShGlobalUniform *gu,
         QR_SET_VEC3(gu->volumeAmbient, 0.8f, 0.85f, 1.0f);
         QR_SET_VEC3(gu->volumeSourceColor, 0, 0, 0);
         QR_SET_VEC3(gu->volumeDirToSource, 0, 1, 0);
+        return;
     }
+
+    gu->volumeEnableType = (pParams->enable == 0)
+        ? VOLUME_ENABLE_NONE
+        : (pParams->useSimpleDepthBased ? VOLUME_ENABLE_SIMPLE : VOLUME_ENABLE_VOLUMETRIC);
+    gu->volumeScattering = pParams->scaterring;
+    gu->volumeSourceAsymmetry = std::clamp(pParams->sourceAssymetry, -1.0f, 1.0f);
+
+    QR_SET_VEC3_A(gu->volumeAmbient, pParams->ambientColor.data);
+    QR_MAX_VEC3(gu->volumeAmbient, 0.0f);
+
+    QR_SET_VEC3_A(gu->volumeSourceColor, pParams->sourceColor.data);
+    QR_MAX_VEC3(gu->volumeSourceColor, 0.0f);
+
+    QR_SET_VEC3_A(gu->volumeDirToSource, pParams->sourceDirection.data);
+    Utils::Negate(gu->volumeDirToSource);
+    Utils::Normalize(gu->volumeDirToSource);
+}
+
+void FillVolumetricCameraUniform(ShGlobalUniform *gu,
+                                 const QrDrawFrameInfo &drawInfo,
+                                 float aspect,
+                                 bool volumetricSmokeRequested)
+{
+    const bool levelFogRequested = IsLevelFogActive(gu, drawInfo);
+    const bool skyShaftsRequested = drawInfo.pSkyParams != nullptr &&
+                                    (drawInfo.pSkyParams->lightShaftsEnabled != 0 ||
+                                     drawInfo.pSkyParams->lightShaftsSun != 0);
+    const bool lightShaftsRequested = skyShaftsRequested || levelFogRequested;
+    gu->volumeCameraNear = std::max(drawInfo.cameraNear, 2.5e-5f);
+
+    ApplyVolumetricParams(gu, drawInfo.pVolumetricParams);
 
     const bool froxelsRequested =
         drawInfo.pIlluminationParams == nullptr ||
@@ -470,6 +478,46 @@ void PopulateFallbackShaftDirection(const LightManager::LightShaft &firstShaft,
     }
 }
 
+void ApplyLevelFogToGodRays(const ShGlobalUniform *globalUniform,
+                            const QrDrawFrameInfo &drawInfo,
+                            bool sunShaftsOn,
+                            bool lightShaftsOn,
+                            NvrhiFrameSkeleton::SkyFrameInputs::GodRays &out)
+{
+    const bool levelFogOn = IsLevelFogActive(globalUniform, drawInfo);
+    out.enabled = sunShaftsOn || lightShaftsOn || levelFogOn;
+    out.levelFogActive = levelFogOn;
+    out.levelFogDensity = levelFogOn ? drawInfo.pLevelFogParams->density : 0.0f;
+    for (int k = 0; k < 3; k++)
+    {
+        out.levelFogColor[k] = levelFogOn
+            ? std::clamp(drawInfo.pLevelFogParams->color.data[k], 0.0f, 1.0f)
+            : 1.0f;
+    }
+}
+
+void FillLevelFogUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo)
+{
+    if (drawInfo.pLevelFogParams == nullptr)
+    {
+        QR_SET_VEC3(gu->levelFogColorDensity, 0.0f, 0.0f, 0.0f);
+        gu->levelFogColorDensity[3] = 0.0f;
+        QR_SET_VEC3(gu->levelFogSkyBlend, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    QR_SET_VEC3_A(gu->levelFogColorDensity, drawInfo.pLevelFogParams->color.data);
+    QR_MAX_VEC3(gu->levelFogColorDensity, 0.0f);
+    gu->levelFogColorDensity[3] = (gu->coreQ2RTX != 0u)
+        ? 0.0f
+        : std::max(drawInfo.pLevelFogParams->density, 0.0f);
+
+    QR_SET_VEC3(gu->levelFogSkyBlend, 0.0f, 0.0f, 0.0f);
+    gu->levelFogSkyBlend[0] = std::clamp(drawInfo.pLevelFogParams->skyBlend, 0.0f, 1.0f);
+    gu->levelFogSkyBlend[1] = IsLevelFogActive(gu, drawInfo) ? 1.0f : 0.0f;
+    gu->levelFogSkyBlend[3] = 0.0f;
+}
+
 void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
                            uint32_t frameIndex,
                            const ShGlobalUniform *globalUniform,
@@ -502,7 +550,7 @@ void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
         : 0;
     const bool lightShaftsOn = lightShaftCount > 0;
 
-    out.enabled = sunShaftsOn || lightShaftsOn;
+    ApplyLevelFogToGodRays(globalUniform, drawInfo, sunShaftsOn, lightShaftsOn, out);
     out.intensity = kGodRaysRadianceScale * godRaysIntensity;
     out.eccentricity = 0.75f;
     const uint32_t quality = (drawInfo.pSkyParams != nullptr) ? std::min(drawInfo.pSkyParams->godRaysQuality, 4u) : 2u;
@@ -2044,22 +2092,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
 
     gu->antiFireflyEnabled = !!drawInfo.forceAntiFirefly;
 
-    if( drawInfo.pLevelFogParams != nullptr )
-    {
-        QR_SET_VEC3_A( gu->levelFogColorDensity, drawInfo.pLevelFogParams->color.data );
-        QR_MAX_VEC3( gu->levelFogColorDensity, 0.0f );
-        gu->levelFogColorDensity[ 3 ] = std::max( drawInfo.pLevelFogParams->density, 0.0f );
-
-        QR_SET_VEC3( gu->levelFogSkyBlend, 0.0f, 0.0f, 0.0f );
-        gu->levelFogSkyBlend[ 0 ] = std::clamp( drawInfo.pLevelFogParams->skyBlend, 0.0f, 1.0f );
-    }
-    else
-    {
-        QR_SET_VEC3( gu->levelFogColorDensity, 0.0f, 0.0f, 0.0f );
-        gu->levelFogColorDensity[ 3 ] = 0.0f;
-
-        QR_SET_VEC3( gu->levelFogSkyBlend, 0.0f, 0.0f, 0.0f );
-    }
+    FillLevelFogUniform( gu, drawInfo );
 
     {
         for (uint32_t i = 0; i < MAX_FOG_VOLUMES; i++)
