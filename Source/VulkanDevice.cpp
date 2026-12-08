@@ -3968,6 +3968,20 @@ void VulkanDevice::GetIdTech8GpuTimings(QrIdTech8GpuTimings *pTimings) const
     }
 }
 
+void VulkanDevice::GetComposePostGpuTimings(QrComposePostGpuTimings *pTimings) const
+{
+    if (pTimings == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    *pTimings = {};
+    if (nvrhiFrameSkeleton != nullptr)
+    {
+        nvrhiFrameSkeleton->FillComposePostGpuTimings(*pTimings);
+    }
+}
+
 void VulkanDevice::GetLightMemoryDiagnostics(LightMemoryDiagnostics &outDiagnostics) const
 {
     outDiagnostics = {};

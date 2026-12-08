@@ -2646,6 +2646,22 @@ QRAPI QrResult QRCONV qrGetIdTech8GpuTimings(
     QrInstance                          qrInstance,
     QrIdTech8GpuTimings                *pTimings);
 
+typedef struct QrComposePostGpuTimings
+{
+    QrBool32                valid;
+    float                   composeTemporalMs;
+    float                   composeAtrousMs;
+    float                   composeOverlayMs;
+    float                   composeOpticalMs;
+    float                   composeFlareMs;
+    float                   postFinishMs;
+    float                   postCopyMs;
+} QrComposePostGpuTimings;
+
+QRAPI QrResult QRCONV qrGetComposePostGpuTimings(
+    QrInstance                          qrInstance,
+    QrComposePostGpuTimings            *pTimings);
+
 QRAPI const char* QRCONV qrGetGpuPassName(
     uint32_t                            passIndex);
 

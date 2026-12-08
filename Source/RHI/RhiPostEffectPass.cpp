@@ -850,10 +850,12 @@ void RhiPostEffectPass::RecordPostFinish(RenderState &state)
 
     rhi::writeBuffer(state.inputs.pCommandList, paramsBuffer, &finishParams, sizeof(finishParams));
 
+    state.inputs.timerSink.Begin(state.inputs.pCommandList, rhi::IDTECH8_TIMER_POST_FINISH);
     if (DispatchReadyEffect(state, EFFECT_POST_FINISH, nullptr, 0))
     {
         state.sourceIsPing = !state.sourceIsPing;
     }
+    state.inputs.timerSink.End(state.inputs.pCommandList, rhi::IDTECH8_TIMER_POST_FINISH);
 }
 
 static bool BuildLiquidLayerUniform(const QrPostEffectsWaterDropsParams *pDrops,
@@ -984,7 +986,9 @@ void RhiPostEffectPass::FinalizeRenderStates(const RenderState &state) const
 
     if (!state.sourceIsPing)
     {
+        state.inputs.timerSink.Begin(state.inputs.pCommandList, rhi::IDTECH8_TIMER_POST_COPY);
         CopyPongToPing(state.inputs.pCommandList, *state.pTarget);
+        state.inputs.timerSink.End(state.inputs.pCommandList, rhi::IDTECH8_TIMER_POST_COPY);
     }
     else if (state.bilinearSampled)
     {

@@ -193,6 +193,7 @@ public:
     void GetFrameStatsEx(QrFrameStats *pStats) const;
 
     void GetIdTech8GpuTimings(QrIdTech8GpuTimings *pTimings) const;
+    void GetComposePostGpuTimings(QrComposePostGpuTimings *pTimings) const;
     void GetLightMemoryDiagnostics(struct LightMemoryDiagnostics &outDiagnostics) const;
 
     void UploadLanePush(uint32_t lane);

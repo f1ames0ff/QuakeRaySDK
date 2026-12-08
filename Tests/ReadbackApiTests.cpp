@@ -33,6 +33,10 @@ static_assert(offsetof(QrIdTech8GpuTimings, valid) == 0 &&
                   offsetof(QrIdTech8GpuTimings, framebufferAllocatedBytes) == 80 &&
                   sizeof(QrIdTech8GpuTimings) == 88,
               "unexpected QrIdTech8GpuTimings C ABI layout");
+static_assert(offsetof(QrComposePostGpuTimings, valid) == 0 &&
+                  offsetof(QrComposePostGpuTimings, postCopyMs) == 28 &&
+                  sizeof(QrComposePostGpuTimings) == 32,
+              "unexpected QrComposePostGpuTimings C ABI layout");
 
 int main()
 {

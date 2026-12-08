@@ -567,6 +567,7 @@ public:
     bool GetGpuTimings(float *pFrameMs, float *pPassMs) const;
     bool GetInternalIdTech8GpuTimings(float *pLightGridMs, float *pLightVolumeMs, float *pFroxelsMs) const;
     void FillIdTech8GpuTimings(QrIdTech8GpuTimings &outTimings) const;
+    void FillComposePostGpuTimings(QrComposePostGpuTimings &outTimings) const;
 
 private:
     static nvrhi::Format ConvertSurfaceFormat(VkFormat format);
@@ -975,6 +976,13 @@ private:
         INTERNAL_GPU_PASS_SSDO_TRACE = rhi::IDTECH8_TIMER_SSDO_TRACE,
         INTERNAL_GPU_PASS_SSDO_DENOISE = rhi::IDTECH8_TIMER_SSDO_DENOISE,
         INTERNAL_GPU_PASS_FROXELS = rhi::IDTECH8_TIMER_FROXELS,
+        INTERNAL_GPU_PASS_COMPOSE_TEMPORAL = rhi::IDTECH8_TIMER_COMPOSE_TEMPORAL,
+        INTERNAL_GPU_PASS_COMPOSE_ATROUS = rhi::IDTECH8_TIMER_COMPOSE_ATROUS,
+        INTERNAL_GPU_PASS_COMPOSE_OVERLAY = rhi::IDTECH8_TIMER_COMPOSE_OVERLAY,
+        INTERNAL_GPU_PASS_COMPOSE_OPTICAL = rhi::IDTECH8_TIMER_COMPOSE_OPTICAL,
+        INTERNAL_GPU_PASS_COMPOSE_FLARE = rhi::IDTECH8_TIMER_COMPOSE_FLARE,
+        INTERNAL_GPU_PASS_POST_FINISH = rhi::IDTECH8_TIMER_POST_FINISH,
+        INTERNAL_GPU_PASS_POST_COPY = rhi::IDTECH8_TIMER_POST_COPY,
         INTERNAL_GPU_PASS_COUNT = rhi::IDTECH8_TIMER_COUNT
     };
 
