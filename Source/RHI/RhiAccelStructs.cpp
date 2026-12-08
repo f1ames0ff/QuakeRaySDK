@@ -3324,6 +3324,14 @@ void RhiAccelStructs::EvaluateInstancedDirtyAabbs(uint32_t frameIndex,
             continue;
         }
 
+        const ShGeometryInstance &record = stagingRecords[INSTANCED_GEOM_OFFSET + draw.slotIndex];
+        if (currentAabbs.size() >= kMaxTrackedFallbackAabbs &&
+            record.prevBaseVertexIndex != UINT32_MAX &&
+            !ModelMatricesDiffer(record.model, record.prevModel))
+        {
+            continue;
+        }
+
         DynamicDirtyLocalBounds localBounds = {};
         for (int k = 0; k < 3; k++)
         {
@@ -3336,7 +3344,7 @@ void RhiAccelStructs::EvaluateInstancedDirtyAabbs(uint32_t frameIndex,
         DirtyBoundsSource instSource = {};
         instSource.overrideBounds = &localBounds;
 
-        EvaluateDirtyDynamicRecord(stagingRecords[INSTANCED_GEOM_OFFSET + draw.slotIndex],
+        EvaluateDirtyDynamicRecord(record,
                                    instSource, DynamicDirtyKind::Dynamic,
                                    prevDynamicFrameAabbs, currentAabbs, dirtyDynamicAabbs);
     }

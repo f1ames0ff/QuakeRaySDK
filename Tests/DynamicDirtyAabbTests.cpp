@@ -18,6 +18,7 @@
 // CPU replicas of the LightVolumeGpu.hlsli predicates and CmLightVolumeIntegrate /
 // CmGiUpscaleTemporal consumers that read q2LightVolumeDirtyAabbs.
 
+#include "MemoryTypeSelection.h"
 #include "RHI/DynamicDirtyAabb.h"
 
 #include <array>
@@ -456,6 +457,80 @@ void TestCachedLocalBoundsParity()
           "cached local bounds classify >=1 m jump as screen-stale");
 }
 
+void TestMemoryTypeSelection()
+{
+    constexpr uint32_t kDeviceLocal = 0x00000001u;
+    constexpr uint32_t kHostVisible = 0x00000002u;
+    constexpr uint32_t kHostCoherent = 0x00000004u;
+    constexpr uint32_t kHostCached = 0x00000008u;
+
+    // RADV layout:
+    //   0: DEVICE_LOCAL
+    //   2: HOST_VISIBLE | HOST_COHERENT (write-combined GTT)
+    //   3: DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (ReBAR)
+    //   5: HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (cached system RAM)
+    const uint32_t radvTypes[6] = {
+        kDeviceLocal,
+        kDeviceLocal,
+        kHostVisible | kHostCoherent,
+        kDeviceLocal | kHostVisible | kHostCoherent,
+        kDeviceLocal | kHostVisible | kHostCoherent,
+        kHostVisible | kHostCoherent | kHostCached,
+    };
+
+    uint32_t idx = 99u;
+    qray::MemoryTypeSelectionQuery wcQuery = {
+        radvTypes, 6u, 0x3Fu, kHostVisible | kHostCoherent, 0u, kDeviceLocal
+    };
+    CHECK(qray::SelectMemoryTypeIndex(wcQuery, idx) && idx == 2u,
+          "RADV default streaming query keeps write-combined index 2");
+
+    qray::MemoryTypeSelectionQuery cachedQuery = {
+        radvTypes, 6u, 0x3Fu, kHostVisible | kHostCoherent, kHostCached, kDeviceLocal
+    };
+    CHECK(qray::SelectMemoryTypeIndex(cachedQuery, idx) && idx == 5u,
+          "RADV host-cached staging query picks cached index 5 over WC and ReBAR");
+
+    qray::MemoryTypeSelectionQuery devQuery = {
+        radvTypes, 6u, 0x3Fu, kDeviceLocal, 0u, kHostVisible
+    };
+    CHECK(qray::SelectMemoryTypeIndex(devQuery, idx) && idx == 0u,
+          "RADV device-local query picks index 0 avoiding host-visible");
+
+    // Driver without HOST_CACHED gracefully falls back to WC index 2.
+    const uint32_t noCachedTypes[4] = {
+        kDeviceLocal,
+        kDeviceLocal,
+        kHostVisible | kHostCoherent,
+        kDeviceLocal | kHostVisible | kHostCoherent,
+    };
+    qray::MemoryTypeSelectionQuery fallbackQuery = {
+        noCachedTypes, 4u, 0x0Fu, kHostVisible | kHostCoherent, kHostCached, kDeviceLocal
+    };
+    CHECK(qray::SelectMemoryTypeIndex(fallbackQuery, idx) && idx == 2u,
+          "fallback without HOST_CACHED selects WC index 2");
+
+    // Driver where only a DEVICE_LOCAL heap has HOST_CACHED still prefers HOST_CACHED over WC.
+    const uint32_t cachedDevTypes[4] = {
+        kDeviceLocal,
+        kHostVisible | kHostCoherent,
+        kDeviceLocal | kHostVisible | kHostCoherent | kHostCached,
+        kDeviceLocal,
+    };
+    qray::MemoryTypeSelectionQuery devCachedQuery = {
+        cachedDevTypes, 4u, 0x0Fu, kHostVisible | kHostCoherent, kHostCached, kDeviceLocal
+    };
+    CHECK(qray::SelectMemoryTypeIndex(devCachedQuery, idx) && idx == 2u,
+          "prefers HOST_CACHED even when paired with DEVICE_LOCAL over uncached WC");
+
+    // Unsatisfiable requirements return false.
+    qray::MemoryTypeSelectionQuery missingQuery = {
+        noCachedTypes, 4u, 0x0Fu, kHostVisible | kHostCoherent | kHostCached, 0u, kDeviceLocal
+    };
+    CHECK(!qray::SelectMemoryTypeIndex(missingQuery, idx),
+          "unsatisfiable required flags returns false");
+}
+
 } // namespace
 
 int main()
@@ -468,6 +543,7 @@ int main()
     TestBrushMovers();
     TestRobustnessAndPriority();
     TestCachedLocalBoundsParity();
+    TestMemoryTypeSelection();
 
     std::printf("qray_dynamic_dirty_aabb_tests: %d/%d checks passed\n", g_checks - g_failures, g_checks);
     return g_failures == 0 ? 0 : 1;

@@ -298,13 +298,17 @@ void VertexCollector::InitStagingBuffers( const std::shared_ptr< MemoryAllocator
     assert( transformsBuffer && transformsBuffer->GetSize() > 0 );
     assert( geomInfoMgr );
 
+    const VkMemoryPropertyFlags vertPreferred =
+        ( filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC ) ? 0u : VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+
     stagingVertBuffer.Init( allocator,
                             vertBuffer->GetSize(),
                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                             filtersFlags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC
                                 ? "Dynamic Vertices data staging buffer"
-                                : "Static Vertices data staging buffer" );
+                                : "Static Vertices data staging buffer",
+                            vertPreferred );
 
     stagingIndexBuffer.Init( allocator,
                              indexBuffer->GetSize(),

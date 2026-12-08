@@ -759,7 +759,9 @@ qray::LightManager::LightManager(
     lightsBuffer->Create(sizeof(ShLightEncoded) * kLightArrayMaxSize,
                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                         "Lights buffer");
+                         "Lights buffer",
+                         MAX_FRAMES_IN_FLIGHT,
+                         true);
 
     clusterSkyVis = std::make_shared<AutoBuffer>(device, _allocator);
     clusterSkyVis->Create(sizeof(uint32_t) * CLUSTER_SKY_VIS_WORD_COUNT,
@@ -777,7 +779,9 @@ qray::LightManager::LightManager(
     dtalMembersBuffer->Create(sizeof(ShDtalMember) * DTAL_MEMBER_CAPACITY,
                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                              "DTAL group members");
+                              "DTAL group members",
+                              MAX_FRAMES_IN_FLIGHT,
+                              true);
 
     CreateLightGridBuffers(_allocator);
 }
@@ -1559,19 +1563,25 @@ void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllo
     lightGridHeader->Create(sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS,
                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                            "Q2 light grid header");
+                            "Q2 light grid header",
+                            MAX_FRAMES_IN_FLIGHT,
+                            true);
 
     lightGridSources = std::make_shared<AutoBuffer>(device, allocator);
     lightGridSources->Create(sizeof(ShLightGridSource) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                             "Q2 light grid sources");
+                             "Q2 light grid sources",
+                             MAX_FRAMES_IN_FLIGHT,
+                             true);
 
     lightGridObbs = std::make_shared<AutoBuffer>(device, allocator);
     lightGridObbs->Create(sizeof(ShLightGridObb) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                          "Q2 light grid OBBs");
+                          "Q2 light grid OBBs",
+                          MAX_FRAMES_IN_FLIGHT,
+                          true);
 
     lightGridCounts.Init(allocator, sizeof(uint32_t) * Q2_LIGHT_GRID_CELLS,
                          kGpuGridUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light grid counts");
