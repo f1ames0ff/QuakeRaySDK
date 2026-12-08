@@ -957,7 +957,9 @@ ShHitInfo getHitInfoBounce(
 
     const uint decalCustomFlag =
         ((tr.portalIndex & uint(PORTAL_FLAG_RECEIVE_DECALS)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DECALS) : 0u;
-    h.instCustomIndex = uint(instCustomIndex) | decalCustomFlag;
+    const uint directDynamicFlag =
+        ((uint(instCustomIndex) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) : 0u;
+    h.instCustomIndex = (uint(instCustomIndex) & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) | directDynamicFlag | decalCustomFlag;
     h.geometryInstanceFlags = tr.geometryInstanceFlags;
     h.portalIndex = tr.portalIndex & uint(PORTAL_INDEX_MASK);
 
@@ -984,7 +986,7 @@ void getPayloadWorldPosAndNormalWithFacingCluster(
     unpackInstanceIdAndCustomIndex(pl.instIdAndIndex, instanceId, instCustomIndex);
     unpackGeometryAndPrimitiveIndex(pl.geomAndPrimIndex, geomIndex, primIndex);
 
-    const int globalGeometryIndex = getGeometryIndex(instanceId, geomIndex);
+    const int globalGeometryIndex = getGeometryIndex(instanceId, instCustomIndex, geomIndex);
     const ShGeometryInstance inst = geometryInstances[globalGeometryIndex];
     const float3x3 positions = getOnlyCurPositions(globalGeometryIndex, instCustomIndex, primIndex);
 

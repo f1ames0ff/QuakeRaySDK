@@ -98,6 +98,8 @@ constexpr nvrhi::rt::AccelStructBuildFlags TOP_LEVEL_BUILD_FLAGS =
 // MAX_TOP_LEVEL_INSTANCE_COUNT). The engine's per-instance uniform arrays index by the same order, so
 // never exceeding this keeps the two indexings aligned.
 constexpr uint32_t MAX_TLAS_INSTANCES = MAX_TOP_LEVEL_INSTANCE_COUNT;
+constexpr uint32_t MAX_TOTAL_TLAS_INSTANCES =
+    MAX_TOP_LEVEL_INSTANCE_COUNT + MAX_INSTANCED_GEOMETRIES_COUNT;
 
 // The AABB record matches VkAabbPositionsKHR (min xyz, max xyz = 24 bytes).
 static_assert(sizeof(VkAabbPositionsKHR) == 24, "The particle AABB record must stay a VkAabbPositionsKHR");
@@ -117,32 +119,6 @@ constexpr uint32_t VERTEX_PREPROCESS_DYNAMIC_CHUNKS = 64;
 
 // The descriptor of a native wrap of an engine buffer that an acceleration-structure build reads.
 //
-//  - isAccelStructBuildInput is what the validation device checks on every vertex, index or AABB
-//    buffer of a BLAS build (validation-commandlist.cpp:1342, :1451, :1487); without it the NVRHI
-//    validation wrapper would reject the build. The Vulkan backend turns the flag into
-//    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR only for buffers it creates
-//    itself (vulkan-buffer.cpp:72-73); on a native wrap it is bookkeeping, and the engine's own
-//    buffers already carry the usage bit (VertexCollector.cpp:66-84).
-//  - The engine writes these buffers with its own Vulkan commands, so NVRHI cannot have seen the
-//    writes and would report an unknown prior state on the first use without a claim
-//    (state-tracking.cpp:290-297). Claiming AccelStructBuildInput - the state every build requires
-//    (vulkan-raytracing.cpp:709-711, :1054) - with keepInitialState makes the first use
-//    transition-free and keeps the claim for every later list.
-//  - A buffer starts from initialState even on the very first command list, because
-//    getBufferStateTracking reads it unconditionally under keepInitialState
-//    (state-tracking.cpp:447-450), unlike a texture, which starts from Common and needs a
-//    beginTrackingTextureState call (RhiTextureSource.h:30-44). No such call is needed here.
-nvrhi::BufferDesc MakeASInputBufferDesc(uint64_t byteSize, std::string debugName)
-{
-    nvrhi::BufferDesc desc;
-    desc.byteSize = byteSize;
-    desc.isAccelStructBuildInput = true;
-    desc.initialState = nvrhi::ResourceStates::AccelStructBuildInput;
-    desc.keepInitialState = true;
-    desc.debugName = std::move(debugName);
-    return desc;
-}
-
 // The descriptor of a native wrap of an engine *staging* buffer that the RHI list only copies from.
 //
 // The engine fills these buffers with plain host stores (persistently mapped, host coherent,
@@ -196,6 +172,7 @@ nvrhi::BufferDesc MakeVertexDataBufferDesc(uint64_t byteSize, uint32_t structStr
     // carries (VertexCollector.cpp:73-77). The index wrap stays without the flag - the pass reads it
     // as an SRV.
     desc.canHaveUAVs = isVertexBuffer;
+    desc.isAccelStructBuildInput = true;
 
     desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
     desc.keepInitialState = true;
@@ -443,14 +420,91 @@ static size_t FindDominantIdentityIndex(const std::vector<uint32_t> &shape, size
     return reference;
 }
 
+static uint32_t PadDynamicCount(uint32_t value, uint32_t percent, uint32_t minimum)
+{
+    const uint32_t scaled = value + uint32_t((uint64_t(value) * percent + 99) / 100);
+    return scaled > value + minimum ? scaled : value + minimum;
+}
+
+static void ComputeHeadroomReserveCounts(const std::vector<uint32_t> &shape,
+                                         const std::vector<size_t> &rankOrder,
+                                         const std::vector<uint32_t> &peakPrims,
+                                         const std::vector<uint32_t> &peakVerts,
+                                         size_t geometryCount,
+                                         uint32_t &outBasePrims,
+                                         uint32_t &outBaseVerts)
+{
+    if (!peakPrims.empty())
+    {
+        const size_t quartileIdx = peakPrims.size() / 4;
+        outBasePrims = peakPrims[quartileIdx];
+        outBaseVerts = quartileIdx < peakVerts.size() ? peakVerts[quartileIdx] : outBasePrims;
+        return;
+    }
+
+    std::vector<uint32_t> curVerts(geometryCount);
+    for (size_t i = 0; i < geometryCount; i++)
+    {
+        curVerts[i] = shape[i * 5 + 1];
+    }
+    std::sort(curVerts.begin(), curVerts.end(), [](uint32_t a, uint32_t b) { return a > b; });
+    const size_t quartileIdx = geometryCount / 4;
+    outBasePrims = shape[rankOrder[quartileIdx] * 5];
+    outBaseVerts = curVerts[quartileIdx];
+}
+
+static uint32_t SelectPaddedHeadroomCount(size_t rank,
+                                          uint32_t currentCount,
+                                          const std::vector<uint32_t> &peaks,
+                                          uint32_t percent,
+                                          uint32_t minPadding,
+                                          uint32_t fallbackPadded,
+                                          bool useFallbackWhenMissing)
+{
+    if (rank < peaks.size())
+    {
+        return PadDynamicCount(std::max(currentCount, peaks[rank]), percent, minPadding);
+    }
+
+    return useFallbackWhenMissing ? fallbackPadded : PadDynamicCount(currentCount, percent, minPadding);
+}
+
+static void AppendPaddedHeadroomGeometry(const nvrhi::rt::GeometryDesc &sourceGeom,
+                                       const uint32_t *shapeTuple,
+                                       uint32_t primitiveCount,
+                                       uint32_t vertexCount,
+                                       std::vector<nvrhi::rt::GeometryDesc> &paddedGeometries,
+                                       std::vector<uint32_t> &paddedShape)
+{
+    nvrhi::rt::GeometryDesc padded = sourceGeom;
+    nvrhi::rt::GeometryTriangles &triangles = padded.geometryData.triangles;
+    const bool indexed = triangles.indexFormat != nvrhi::Format::UNKNOWN;
+
+    if (indexed)
+    {
+        triangles.indexCount = primitiveCount * 3;
+    }
+    triangles.vertexCount = vertexCount;
+
+    paddedGeometries.push_back(padded);
+    paddedShape.push_back(indexed ? primitiveCount : vertexCount / 3);
+    paddedShape.push_back(vertexCount);
+    paddedShape.push_back(shapeTuple[2]);
+    paddedShape.push_back(shapeTuple[3]);
+    paddedShape.push_back(shapeTuple[4]);
+}
+
 static void BuildDynamicHeadroom(const std::vector<nvrhi::rt::GeometryDesc> &geometries,
-                                 const std::vector<uint32_t> &shape, uint32_t percent,
+                                 const std::vector<uint32_t> &shape,
+                                 uint32_t percent,
+                                 const std::vector<uint32_t> &peakPrims,
+                                 const std::vector<uint32_t> &peakVerts,
                                  std::vector<nvrhi::rt::GeometryDesc> &paddedGeometries,
                                  std::vector<uint32_t> &paddedShape)
 {
-    constexpr uint32_t MIN_PRIMITIVE_PADDING = 16;
-    constexpr uint32_t MIN_VERTEX_PADDING = 32;
-    constexpr size_t   MIN_EXTRA_SLOTS = 8;
+    constexpr uint32_t MIN_PRIMITIVE_PADDING = 64;
+    constexpr uint32_t MIN_VERTEX_PADDING = 128;
+    constexpr size_t   MIN_EXTRA_SLOTS = 64;
 
     const size_t geometryCount = shape.size() / 5;
 
@@ -459,77 +513,56 @@ static void BuildDynamicHeadroom(const std::vector<nvrhi::rt::GeometryDesc> &geo
         return;
     }
 
-    const auto padCount = [percent](uint32_t value, uint32_t minimum) {
-        const uint32_t scaled = value + uint32_t((uint64_t(value) * percent + 99) / 100);
+    const size_t reference = FindDominantIdentityIndex(shape, geometryCount);
 
-        return scaled > value + minimum ? scaled : value + minimum;
-    };
+    std::vector<size_t> rankOrder(geometryCount);
+    for (size_t i = 0; i < geometryCount; i++)
+    {
+        rankOrder[i] = i;
+    }
+    std::sort(rankOrder.begin(), rankOrder.end(), [&shape](size_t a, size_t b) {
+        return shape[a * 5] > shape[b * 5];
+    });
 
-    uint64_t primitiveSum = 0;
-    uint64_t vertexSum = 0;
+    std::vector<uint32_t> rankToPeakIndex(geometryCount, 0u);
+    for (size_t rank = 0; rank < geometryCount; rank++)
+    {
+        rankToPeakIndex[rankOrder[rank]] = static_cast<uint32_t>(rank);
+    }
+
+    const size_t baseCount = std::max(geometryCount, peakPrims.size());
+    const size_t extraSlots = std::max(baseCount * percent / 100, MIN_EXTRA_SLOTS);
+
+    uint32_t reserveBasePrims = 0;
+    uint32_t reserveBaseVerts = 0;
+    ComputeHeadroomReserveCounts(shape, rankOrder, peakPrims, peakVerts, geometryCount,
+                                 reserveBasePrims, reserveBaseVerts);
+
+    const uint32_t reservePrimitives = PadDynamicCount(reserveBasePrims, percent, MIN_PRIMITIVE_PADDING);
+    const uint32_t reserveVertices = PadDynamicCount(reserveBaseVerts, percent, MIN_VERTEX_PADDING);
+
+    paddedGeometries.reserve(baseCount + extraSlots);
+    paddedShape.reserve((baseCount + extraSlots) * 5);
 
     for (size_t i = 0; i < geometryCount; i++)
     {
-        primitiveSum += shape[i * 5 + 0];
-        vertexSum += shape[i * 5 + 1];
+        const size_t rank = rankToPeakIndex[i];
+        const uint32_t primitiveCount = SelectPaddedHeadroomCount(
+            rank, shape[i * 5 + 0], peakPrims, percent, MIN_PRIMITIVE_PADDING, 0u, false);
+        const uint32_t vertexCount = SelectPaddedHeadroomCount(
+            rank, shape[i * 5 + 1], peakVerts, percent, MIN_VERTEX_PADDING, 0u, false);
+        AppendPaddedHeadroomGeometry(geometries[i], &shape[i * 5], primitiveCount, vertexCount,
+                                     paddedGeometries, paddedShape);
     }
 
-    const size_t   reference = FindDominantIdentityIndex(shape, geometryCount);
-
-    const size_t   extraSlots = geometryCount * percent / 100 > MIN_EXTRA_SLOTS
-                                    ? geometryCount * percent / 100
-                                    : MIN_EXTRA_SLOTS;
-    const uint32_t reservePrimitives =
-        padCount(uint32_t((primitiveSum + geometryCount - 1) / geometryCount), MIN_PRIMITIVE_PADDING);
-    const uint32_t reserveVertices =
-        padCount(uint32_t((vertexSum + geometryCount - 1) / geometryCount), MIN_VERTEX_PADDING);
-
-    paddedGeometries.reserve(geometries.size() + extraSlots);
-    paddedShape.reserve((geometryCount + extraSlots) * 5);
-
-    for (size_t i = 0; i < geometryCount; i++)
+    for (size_t rank = geometryCount; rank < baseCount + extraSlots; rank++)
     {
-        nvrhi::rt::GeometryDesc padded = geometries[i];
-        nvrhi::rt::GeometryTriangles &triangles = padded.geometryData.triangles;
-        const bool indexed = triangles.indexFormat != nvrhi::Format::UNKNOWN;
-        const uint32_t primitiveCount = padCount(shape[i * 5 + 0], MIN_PRIMITIVE_PADDING);
-        const uint32_t vertexCount = padCount(shape[i * 5 + 1], MIN_VERTEX_PADDING);
-        // The non-indexed primitive count derives from the vertex count (vertexCount / 3), so the
-        // envelope element carries that same derivation and the allocation covers it.
-        const uint32_t envelopePrimitives = indexed ? primitiveCount : vertexCount / 3;
-
-        if (indexed)
-        {
-            triangles.indexCount = primitiveCount * 3;
-        }
-        triangles.vertexCount = vertexCount;
-
-        paddedGeometries.push_back(padded);
-        paddedShape.push_back(envelopePrimitives);
-        paddedShape.push_back(vertexCount);
-        paddedShape.push_back(shape[i * 5 + 2]);
-        paddedShape.push_back(shape[i * 5 + 3]);
-        paddedShape.push_back(shape[i * 5 + 4]);
-    }
-
-    for (size_t i = 0; i < extraSlots; i++)
-    {
-        nvrhi::rt::GeometryDesc padded = geometries[reference];
-        nvrhi::rt::GeometryTriangles &triangles = padded.geometryData.triangles;
-        const bool indexed = triangles.indexFormat != nvrhi::Format::UNKNOWN;
-
-        if (indexed)
-        {
-            triangles.indexCount = reservePrimitives * 3;
-        }
-        triangles.vertexCount = reserveVertices;
-
-        paddedGeometries.push_back(padded);
-        paddedShape.push_back(indexed ? reservePrimitives : reserveVertices / 3);
-        paddedShape.push_back(reserveVertices);
-        paddedShape.push_back(shape[reference * 5 + 2]);
-        paddedShape.push_back(shape[reference * 5 + 3]);
-        paddedShape.push_back(shape[reference * 5 + 4]);
+        const uint32_t slotPrims = SelectPaddedHeadroomCount(
+            rank, 0u, peakPrims, percent, MIN_PRIMITIVE_PADDING, reservePrimitives, true);
+        const uint32_t slotVerts = SelectPaddedHeadroomCount(
+            rank, 0u, peakVerts, percent, MIN_VERTEX_PADDING, reserveVertices, true);
+        AppendPaddedHeadroomGeometry(geometries[reference], &shape[reference * 5], slotPrims, slotVerts,
+                                     paddedGeometries, paddedShape);
     }
 }
 
@@ -579,10 +612,17 @@ RhiAccelStructs::~RhiAccelStructs()
         vertexDataCopies[i].matchPrevCapacity = 0;
     }
 
+    for (StaticBlas &blas : staticBlas)
+    {
+        blas.handle = nullptr;
+        for (uint32_t slot = 0; slot < MAX_FRAMES_IN_FLIGHT; slot++)
+        {
+            blas.movableHandles[slot] = nullptr;
+        }
+    }
     staticBlas.clear();
+    instancedBlas.clear();
 
-    vertexBuffer = nullptr;
-    indexBuffer = nullptr;
     staticVertexDataBuffer = nullptr;
     staticIndexDataBuffer = nullptr;
     previousVertexBuffer = nullptr;
@@ -643,20 +683,23 @@ bool RhiAccelStructs::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The wraps reference engine buffers that belong to the collectors and stay alive for the run
-    // (the collectors never re-create their buffers; Reset only clears the collected geometry), so
-    // one wrap per buffer is enough.
-    nvrhi::BufferHandle vertex = pDevice->createHandleForNativeBuffer(
+    // Unified wraps of the engine's static device-local vertex and index buffers (usable as
+    // AS build input, Compute UAV/SRV, Transfer dst, and ShadowMap vertex/index input).
+    nvrhi::BufferHandle staticVertexData = pDevice->createHandleForNativeBuffer(
         nvrhi::ObjectTypes::VK_Buffer,
         nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(staticCollector->GetVertexBuffer()))),
-        MakeASInputBufferDesc(staticCollector->GetVertexBufferSize(), "RHI static vertices (AS input)"));
+        MakeVertexDataBufferDesc(staticCollector->GetVertexBufferSize(), sizeof(ShVertex),
+                                 true, false,
+                                 "RHI static vertices (unified)"));
 
-    nvrhi::BufferHandle index = pDevice->createHandleForNativeBuffer(
+    nvrhi::BufferHandle staticIndexData = pDevice->createHandleForNativeBuffer(
         nvrhi::ObjectTypes::VK_Buffer,
         nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(staticCollector->GetIndexBuffer()))),
-        MakeASInputBufferDesc(staticCollector->GetIndexBufferSize(), "RHI static indices (AS input)"));
+        MakeVertexDataBufferDesc(staticCollector->GetIndexBufferSize(), sizeof(uint32_t),
+                                 false, true,
+                                 "RHI static indices (unified)"));
 
-    if (vertex == nullptr || index == nullptr)
+    if (staticVertexData == nullptr || staticIndexData == nullptr)
     {
         print("Warning: RHI: failed to wrap the engine's static geometry buffers, no acceleration "
               "structures are created");
@@ -722,8 +765,6 @@ bool RhiAccelStructs::Create(nvrhi::IDevice *pDevice,
     // (MakeCopySourceBufferDesc holds the state rationale: the engine writes them with host stores).
     // A missing engine object or a failed wrap does not disable the AS stream - it only makes the
     // vertex-data getters answer with nulls, and the caller then keeps the set unbound.
-    nvrhi::BufferHandle staticVertexData;
-    nvrhi::BufferHandle staticIndexData;
     nvrhi::BufferHandle geometryStaging[MAX_FRAMES_IN_FLIGHT];
 
     const std::shared_ptr<GeomInfoManager> &geomInfoMgr = pAsManager->GetGeomInfoManager();
@@ -732,30 +773,6 @@ bool RhiAccelStructs::Create(nvrhi::IDevice *pDevice,
         print("Warning: RHI: the engine's geometry-instance manager is unavailable, the RT "
               "vertex-data set is skipped");
         vertexDataCreationFailed = true;
-    }
-
-    if (!vertexDataCreationFailed)
-    {
-        staticVertexData = pDevice->createHandleForNativeBuffer(
-            nvrhi::ObjectTypes::VK_Buffer,
-            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(staticCollector->GetVertexBuffer()))),
-            MakeVertexDataBufferDesc(staticCollector->GetVertexBufferSize(), sizeof(ShVertex),
-                                     true, false,
-                                     "RHI static vertices (vertex data)"));
-
-        staticIndexData = pDevice->createHandleForNativeBuffer(
-            nvrhi::ObjectTypes::VK_Buffer,
-            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(staticCollector->GetIndexBuffer()))),
-            MakeVertexDataBufferDesc(staticCollector->GetIndexBufferSize(), sizeof(uint32_t),
-                                     false, true,
-                                     "RHI static indices (vertex data)"));
-
-        if (staticVertexData == nullptr || staticIndexData == nullptr)
-        {
-            print("Warning: RHI: failed to wrap the engine's static geometry buffers for the "
-                  "vertex-data set");
-            vertexDataCreationFailed = true;
-        }
     }
 
     // Slot 0 and the other slots share one geometry buffer, but each slot has its own staging buffer
@@ -797,16 +814,21 @@ bool RhiAccelStructs::Create(nvrhi::IDevice *pDevice,
         {
             const std::shared_ptr<VertexCollector> &dynamicCollector = pAsManager->GetDynamicCollector(i);
 
+            const uint64_t maxDynVertBytes = uint64_t(dynamicCollector->GetVertexBufferSize());
+            const uint64_t maxDynIdxBytes = uint64_t(dynamicCollector->GetIndexBufferSize());
+            const uint64_t initDynVertBytes = std::min<uint64_t>(4ull << 20, maxDynVertBytes);
+            const uint64_t initDynIdxBytes = std::min<uint64_t>(2ull << 20, maxDynIdxBytes);
+
             vertexDataCreationFailed =
                 !EnsureDynamicCopyBuffer(dynamicCopies[i].vertex, dynamicCopies[i].vertexCapacity,
-                                         sizeof(ShVertex), uint64_t(dynamicCollector->GetVertexBufferSize()),
+                                         initDynVertBytes, maxDynVertBytes,
                                          sizeof(ShVertex), true, false, i, "vertex") ||
                 !EnsureDynamicCopyBuffer(dynamicCopies[i].index, dynamicCopies[i].indexCapacity,
-                                         sizeof(uint32_t), uint64_t(dynamicCollector->GetIndexBufferSize()),
+                                         initDynIdxBytes, maxDynIdxBytes,
                                          sizeof(uint32_t), false, true, i, "index") ||
                 !EnsureVertexDataCopyBuffer(vertexDataCopies[i].geometryInstances,
                                             vertexDataCopies[i].geometryInstancesCapacity,
-                                            sizeof(ShGeometryInstance), uint64_t(geomInfoMgr->GetBufferSize()),
+                                            uint64_t(geomInfoMgr->GetBufferSize()), uint64_t(geomInfoMgr->GetBufferSize()),
                                             sizeof(ShGeometryInstance), i, "geometry records") ||
                 !EnsureVertexDataCopyBuffer(vertexDataCopies[i].matchPrev, vertexDataCopies[i].matchPrevCapacity,
                                             uint64_t(geomInfoMgr->GetMatchPrevSize()),
@@ -828,8 +850,6 @@ bool RhiAccelStructs::Create(nvrhi::IDevice *pDevice,
         }
     }
 
-    vertexBuffer = std::move(vertex);
-    indexBuffer = std::move(index);
     staticVertexDataBuffer = std::move(staticVertexData);
     staticIndexDataBuffer = std::move(staticIndexData);
 
@@ -840,11 +860,9 @@ bool RhiAccelStructs::Create(nvrhi::IDevice *pDevice,
         geometryStagingBuffer[i] = std::move(geometryStaging[i]);
     }
 
-    // The generation the "no static set built yet" state belongs to. A later value means the engine
-    // submitted a static set (see BuildStatic); aligning the counter here keeps that decision
-    // correct when the first level was submitted before this object existed.
     staticGeneration = pAsManager->GetStaticGeneration();
     staticMovableRevision = pAsManager->GetStaticMovableRevision();
+    instancedGeneration = pAsManager->GetInstancedGeneration();
 
     return true;
 }
@@ -999,6 +1017,13 @@ void RhiAccelStructs::RetireStaticSet()
         {
             frameContext->Retire(std::move(blas.handle));
         }
+        for (uint32_t slot = 0; slot < MAX_FRAMES_IN_FLIGHT; slot++)
+        {
+            if (blas.movableHandles[slot] != nullptr)
+            {
+                frameContext->Retire(std::move(blas.movableHandles[slot]));
+            }
+        }
     }
 
     staticBlas.clear();
@@ -1042,9 +1067,15 @@ RhiAccelStructs::StaticBlas *RhiAccelStructs::FindMutableStaticBlas(uint32_t fil
     return nullptr;
 }
 
-bool RhiAccelStructs::CanRefitStaticMovableInPlace(const VertexCollector &collector,
+bool RhiAccelStructs::CanRefitStaticMovableInPlace(uint32_t frameIndex,
+                                                   const VertexCollector &collector,
                                                    const StaticCollectorMemory &mem) const
 {
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return false;
+    }
+
     for (const std::unique_ptr<BLASComponent> &component : asManager->GetStaticBlasComponents())
     {
         if (component == nullptr)
@@ -1069,15 +1100,17 @@ bool RhiAccelStructs::CanRefitStaticMovableInPlace(const VertexCollector &collec
         }
 
         const StaticBlas *existing = FindStaticBlas(filter);
-        if (existing == nullptr || existing->handle == nullptr ||
-            existing->geometries.size() != geoms.size() || existing->lastBuildId.empty())
+        if (existing == nullptr || existing->movableHandles[frameIndex] == nullptr ||
+            !existing->movableBuilt[frameIndex] ||
+            existing->movableGeometries[frameIndex].size() != geoms.size() ||
+            existing->lastBuildId.empty())
         {
             return false;
         }
 
         for (size_t i = 0; i < geoms.size(); i++)
         {
-            if (!StaticGeometryMatchesPrev(geoms[i], ranges[i], existing->geometries[i],
+            if (!StaticGeometryMatchesPrev(geoms[i], ranges[i], existing->movableGeometries[frameIndex][i],
                                            mem.vertexBufferAddress, mem.indexBufferAddress,
                                            mem.transformsBufferAddress))
             {
@@ -1088,10 +1121,17 @@ bool RhiAccelStructs::CanRefitStaticMovableInPlace(const VertexCollector &collec
     return true;
 }
 
-void RhiAccelStructs::RefitStaticMovableInPlace(nvrhi::ICommandList *pCommandList,
-                                                const VertexCollector &collector,
-                                                const StaticCollectorMemory &mem)
+uint32_t RhiAccelStructs::RefitStaticMovableInPlace(nvrhi::ICommandList *pCommandList,
+                                                    uint32_t frameIndex,
+                                                    const VertexCollector &collector,
+                                                    const StaticCollectorMemory &mem)
 {
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return 0u;
+    }
+
+    uint32_t refitCount = 0u;
     for (const std::unique_ptr<BLASComponent> &component : asManager->GetStaticBlasComponents())
     {
         if (component == nullptr)
@@ -1108,7 +1148,7 @@ void RhiAccelStructs::RefitStaticMovableInPlace(nvrhi::ICommandList *pCommandLis
 
         const std::vector<VkAccelerationStructureGeometryKHR> &geoms = collector.GetASGeometries(filter);
         StaticBlas *existing = FindMutableStaticBlas(filter);
-        if (geoms.empty() || existing == nullptr)
+        if (geoms.empty() || existing == nullptr || existing->movableHandles[frameIndex] == nullptr)
         {
             continue;
         }
@@ -1123,14 +1163,18 @@ void RhiAccelStructs::RefitStaticMovableInPlace(nvrhi::ICommandList *pCommandLis
                     sizeof(VkTransformMatrixKHR));
                 nvrhi::rt::AffineTransform transform;
                 memcpy(transform, &mem.transforms[transformIndex], sizeof(transform));
-                existing->geometries[i].setTransform(transform);
+                existing->movableGeometries[frameIndex][i].setTransform(transform);
             }
         }
 
         pCommandList->buildBottomLevelAccelStruct(
-            existing->handle.Get(), existing->geometries.data(), existing->geometries.size(),
+            existing->movableHandles[frameIndex].Get(),
+            existing->movableGeometries[frameIndex].data(),
+            existing->movableGeometries[frameIndex].size(),
             STATIC_MOVABLE_BLAS_BUILD_FLAGS | nvrhi::rt::AccelStructBuildFlags::PerformUpdate);
+        refitCount++;
     }
+    return refitCount;
 }
 
 void RhiAccelStructs::GatherStaticBlasCandidates(const VertexCollector &collector,
@@ -1177,7 +1221,8 @@ void RhiAccelStructs::GatherStaticBlasCandidates(const VertexCollector &collecto
         {
             blas.geometries.push_back(MakeGeometryDesc(geoms[i], ranges[i], mem.vertexBufferAddress,
                                                        mem.indexBufferAddress, mem.transformsBufferAddress,
-                                                       mem.transforms, vertexBuffer, indexBuffer));
+                                                       mem.transforms, staticVertexDataBuffer.Get(),
+                                                       staticIndexDataBuffer.Get()));
             counts.geometryCount++;
             counts.vertexCount += geoms[i].geometry.triangles.maxVertex;
             counts.primitiveCount += ranges[i].primitiveCount;
@@ -1189,25 +1234,229 @@ void RhiAccelStructs::GatherStaticBlasCandidates(const VertexCollector &collecto
         {
             AppendGeometryIdentity(blas.lastBuildId, geoms[i], ranges[i],
                                    mem.vertexBufferAddress, mem.indexBufferAddress,
-                                   vertexBuffer, indexBuffer);
+                                   staticVertexDataBuffer.Get(), staticIndexDataBuffer.Get());
         }
 
         candidates.push_back(std::move(blas));
     }
 }
 
-void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList)
+static void FillInstancedGeometryDesc(nvrhi::IBuffer *vertexBuf,
+                                      nvrhi::IBuffer *indexBuf,
+                                      const ASManager::PendingInstancedMeshUpload &u,
+                                      nvrhi::rt::GeometryDesc &outGeom)
 {
-    if (device == nullptr || pCommandList == nullptr || asManager == nullptr || staticCreationFailed)
+    outGeom.geometryType = nvrhi::rt::GeometryType::Triangles;
+    outGeom.flags = u.opaque ? nvrhi::rt::GeometryFlags::Opaque
+                             : nvrhi::rt::GeometryFlags::NoDuplicateAnyHitInvocation;
+    outGeom.useTransform = false;
+
+    nvrhi::rt::GeometryTriangles &tri = outGeom.geometryData.triangles;
+    tri.vertexBuffer = vertexBuf;
+    tri.vertexOffset = uint64_t(u.baseVertex) * sizeof(ShVertex) + offsetof(ShVertex, position);
+    tri.vertexFormat = nvrhi::Format::RGB32_FLOAT;
+    tri.vertexStride = sizeof(ShVertex);
+    tri.vertexCount = uint32_t(u.vertices.size());
+
+    const bool useIndices = (u.baseIndex != UINT32_MAX && !u.indices.empty());
+    if (useIndices)
+    {
+        tri.indexBuffer = indexBuf;
+        tri.indexOffset = uint64_t(u.baseIndex) * sizeof(uint32_t);
+        tri.indexFormat = nvrhi::Format::R32_UINT;
+        tri.indexCount = uint32_t(u.indices.size());
+    }
+    else
+    {
+        tri.indexBuffer = nullptr;
+        tri.indexFormat = nvrhi::Format::UNKNOWN;
+        tri.indexCount = 0;
+    }
+}
+
+void RhiAccelStructs::SyncAndBuildInstancedBlas(nvrhi::ICommandList *pCommandList)
+{
+    const uint32_t curInstGen = asManager->GetInstancedGeneration();
+    if (curInstGen != instancedGeneration)
+    {
+        for (auto &[key, entry] : instancedBlas)
+        {
+            if (entry.handle != nullptr)
+            {
+                frameContext->Retire(std::move(entry.handle));
+            }
+        }
+        instancedBlas.clear();
+        instancedGeneration = curInstGen;
+    }
+
+    std::vector<ASManager::PendingInstancedMeshUpload> pendingInstanced;
+    asManager->ConsumePendingInstancedMeshUploads(pendingInstanced);
+    for (const ASManager::PendingInstancedMeshUpload &u : pendingInstanced)
+    {
+        if (u.generation != curInstGen || u.vertices.empty() ||
+            staticVertexDataBuffer == nullptr || staticIndexDataBuffer == nullptr)
+        {
+            continue;
+        }
+
+        pCommandList->writeBuffer(staticVertexDataBuffer.Get(), u.vertices.data(),
+                                  u.vertices.size() * sizeof(ShVertex),
+                                  uint64_t(u.baseVertex) * sizeof(ShVertex));
+        if (u.baseIndex != UINT32_MAX && !u.indices.empty())
+        {
+            pCommandList->writeBuffer(staticIndexDataBuffer.Get(), u.indices.data(),
+                                      u.indices.size() * sizeof(uint32_t),
+                                      uint64_t(u.baseIndex) * sizeof(uint32_t));
+        }
+
+        nvrhi::rt::GeometryDesc geom;
+        FillInstancedGeometryDesc(staticVertexDataBuffer.Get(), staticIndexDataBuffer.Get(), u, geom);
+
+        nvrhi::rt::AccelStructDesc desc;
+        desc.bottomLevelGeometries = { geom };
+        desc.setBuildFlags(STATIC_BLAS_BUILD_FLAGS);
+        desc.setDebugName("RHI Instanced BLAS");
+
+        nvrhi::rt::AccelStructHandle handle = device->createAccelStruct(desc);
+        if (handle == nullptr)
+        {
+            print("Warning: RHI: failed to create instanced BLAS");
+            continue;
+        }
+
+        pCommandList->buildBottomLevelAccelStruct(handle.Get(), &geom, 1, STATIC_BLAS_BUILD_FLAGS);
+
+        auto existingIt = instancedBlas.find(u.meshKey);
+        if (existingIt != instancedBlas.end() && existingIt->second.handle != nullptr)
+        {
+            frameContext->Retire(std::move(existingIt->second.handle));
+        }
+        instancedBlas[u.meshKey] = CachedInstancedBlas{ std::move(handle) };
+    }
+}
+
+bool RhiAccelStructs::BuildOrUpdateMovableCandidate(nvrhi::ICommandList *pCommandList,
+                                                    uint32_t frameIndex,
+                                                    uint32_t movableRevision,
+                                                    bool rebuildMovable,
+                                                    nvrhi::rt::AccelStructBuildFlags buildFlags,
+                                                    StaticBlas &candidate,
+                                                    StaticBlas *existing)
+{
+    if (rebuildMovable && staticMovableRefit && existing != nullptr &&
+        existing->movableHandles[frameIndex] != nullptr &&
+        existing->movableBuilt[frameIndex] &&
+        !existing->lastBuildId.empty() &&
+        existing->lastBuildId == candidate.lastBuildId)
+    {
+        pCommandList->buildBottomLevelAccelStruct(
+            existing->movableHandles[frameIndex].Get(),
+            candidate.geometries.data(),
+            candidate.geometries.size(),
+            buildFlags | nvrhi::rt::AccelStructBuildFlags::PerformUpdate);
+
+        existing->movableGeometries[frameIndex] = std::move(candidate.geometries);
+        existing->lastBuildId = std::move(candidate.lastBuildId);
+        existing->movableBuiltRevision[frameIndex] = movableRevision;
+        frameStaticMovableRefits++;
+        return true;
+    }
+
+    nvrhi::rt::AccelStructDesc desc;
+    desc.bottomLevelGeometries = candidate.geometries;
+    desc.setBuildFlags(buildFlags);
+    desc.setDebugName(candidate.debugName + " slot " + std::to_string(frameIndex));
+
+    nvrhi::rt::AccelStructHandle handle = device->createAccelStruct(desc);
+    if (handle == nullptr)
+    {
+        print(("Warning: RHI: failed to create the BLAS \"" + candidate.debugName +
+               "\", the static acceleration structures are skipped").c_str());
+        staticCreationFailed = true;
+        return false;
+    }
+
+    pCommandList->buildBottomLevelAccelStruct(handle.Get(), candidate.geometries.data(),
+                                              candidate.geometries.size(), buildFlags);
+    frameStaticMovableRebuilds++;
+
+    if (existing != nullptr)
+    {
+        if (existing->movableHandles[frameIndex] != nullptr)
+        {
+            frameContext->Retire(std::move(existing->movableHandles[frameIndex]));
+        }
+        existing->movableHandles[frameIndex] = std::move(handle);
+        existing->movableGeometries[frameIndex] = std::move(candidate.geometries);
+        existing->movableBuilt[frameIndex] = true;
+        existing->movableBuiltRevision[frameIndex] = movableRevision;
+        existing->lastBuildId = std::move(candidate.lastBuildId);
+    }
+    else
+    {
+        candidate.movableHandles[frameIndex] = std::move(handle);
+        candidate.movableGeometries[frameIndex] = std::move(candidate.geometries);
+        candidate.movableBuilt[frameIndex] = true;
+        candidate.movableBuiltRevision[frameIndex] = movableRevision;
+        staticBlas.push_back(std::move(candidate));
+    }
+    return true;
+}
+
+bool RhiAccelStructs::BuildOrUpdateStaticWorldCandidate(nvrhi::ICommandList *pCommandList,
+                                                        nvrhi::rt::AccelStructBuildFlags buildFlags,
+                                                        StaticBlas &candidate,
+                                                        StaticBlas *existing)
+{
+    nvrhi::rt::AccelStructDesc desc;
+    desc.bottomLevelGeometries = candidate.geometries;
+    desc.setBuildFlags(buildFlags);
+    desc.setDebugName(candidate.debugName);
+
+    nvrhi::rt::AccelStructHandle handle = device->createAccelStruct(desc);
+    if (handle == nullptr)
+    {
+        print(("Warning: RHI: failed to create the BLAS \"" + candidate.debugName +
+               "\", the static acceleration structures are skipped").c_str());
+        staticCreationFailed = true;
+        return false;
+    }
+
+    pCommandList->buildBottomLevelAccelStruct(handle.Get(), candidate.geometries.data(),
+                                              candidate.geometries.size(), buildFlags);
+    frameStaticWorldRebuilds++;
+
+    candidate.handle = std::move(handle);
+
+    if (existing == nullptr)
+    {
+        staticBlas.push_back(std::move(candidate));
+    }
+    else
+    {
+        frameContext->Retire(std::move(existing->handle));
+        existing->handle = std::move(candidate.handle);
+        existing->geometries = std::move(candidate.geometries);
+        existing->lastBuildId = std::move(candidate.lastBuildId);
+    }
+    return true;
+}
+
+void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
+{
+    frameStaticWorldRebuilds = 0;
+    frameStaticMovableRebuilds = 0;
+    frameStaticMovableRefits = 0;
+
+    if (device == nullptr || pCommandList == nullptr || asManager == nullptr || staticCreationFailed ||
+        frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return;
     }
 
-    // ASManager::SubmitStaticGeometry destroys every static component and rebuilds the non-empty
-    // ones (and it runs for an empty new level too), so every handle and address this module
-    // mirrored belongs to the previous level once the counter moved. Retire the whole set and fall
-    // through to the rebuild; the vkDeviceWaitIdle inside SubmitStaticGeometry already drained the
-    // queue, and Retire keeps the ordering contract with the frame context anyway.
+    SyncAndBuildInstancedBlas(pCommandList);
+
     const uint32_t generation = asManager->GetStaticGeneration();
     if (generation != staticGeneration)
     {
@@ -1217,14 +1466,33 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList)
         staticGeometryCount = 0;
         staticVertexCount = 0;
         staticPrimitiveCount = 0;
+        for (uint32_t slot = 0; slot < MAX_FRAMES_IN_FLIGHT; slot++)
+        {
+            for (DynamicBlas &dyn : dynamicBlas[slot])
+            {
+                dyn.peakPrims.clear();
+                dyn.peakVerts.clear();
+            }
+        }
     }
 
     const uint32_t movableRevision = asManager->GetStaticMovableRevision();
-    const bool rebuildMovable = staticBuilt && movableRevision != staticMovableRevision;
-
-    if (staticBuilt && !rebuildMovable)
+    bool anyMovableNeedsUpdate = false;
+    if (staticBuilt)
     {
-        return;
+        for (const StaticBlas &blas : staticBlas)
+        {
+            if ((blas.filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0 &&
+                (!blas.movableBuilt[frameIndex] || blas.movableBuiltRevision[frameIndex] != movableRevision))
+            {
+                anyMovableNeedsUpdate = true;
+                break;
+            }
+        }
+        if (!anyMovableNeedsUpdate)
+        {
+            return;
+        }
     }
 
     const std::shared_ptr<VertexCollector> &collector = asManager->GetStaticCollector();
@@ -1241,8 +1509,6 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList)
     if (vertexBufferAddress == 0 || indexBufferAddress == 0 || transformsBufferAddress == 0 ||
         transforms == nullptr)
     {
-        // The engine's buffers carry SHADER_DEVICE_ADDRESS by construction (VertexCollector.cpp:
-        // 66-84), so this is a configuration error, not a state that fixes itself.
         print("Warning: RHI: the engine's static geometry buffers have no device address, no static "
               "BLAS is built");
         staticCreationFailed = true;
@@ -1252,18 +1518,22 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList)
     const StaticCollectorMemory staticMem = {
         vertexBufferAddress, indexBufferAddress, transformsBufferAddress, transforms
     };
-    if (rebuildMovable && shapeRefit && CanRefitStaticMovableInPlace(*collector, staticMem))
+    const bool rebuildMovable = staticBuilt;
+    if (rebuildMovable && staticMovableRefit && CanRefitStaticMovableInPlace(frameIndex, *collector, staticMem))
     {
-        RefitStaticMovableInPlace(pCommandList, *collector, staticMem);
+        const uint32_t refitCount = RefitStaticMovableInPlace(pCommandList, frameIndex, *collector, staticMem);
+        for (StaticBlas &blas : staticBlas)
+        {
+            if ((blas.filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0)
+            {
+                blas.movableBuiltRevision[frameIndex] = movableRevision;
+            }
+        }
         staticMovableRevision = movableRevision;
+        frameStaticMovableRefits += refitCount;
         return;
     }
 
-    // Gather first, create second: the create-time descriptors of an NVRHI acceleration structure
-    // decide the size of its allocation (vulkan-raytracing.cpp:376-386) and the build re-queries the
-    // size from the descriptors it is given (:803-815), so both calls have to describe the same
-    // geometry. Collecting a frame's geometry once and using that one list for both is what makes
-    // the sizes match by construction.
     std::vector<StaticBlas> candidates;
     StaticBlasCounts counts;
     GatherStaticBlasCandidates(*collector, staticMem, rebuildMovable, candidates, counts);
@@ -1273,84 +1543,26 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList)
 
     if (candidates.empty())
     {
-        // No decision: static geometry arrives with a level load, so a later frame may still bring
-        // it and the build stays pending.
         staticMovableRevision = movableRevision;
         return;
     }
 
-    // One structure per non-empty static component, created and recorded in the same call, so that
-    // the first frame that follows a level load is also the frame that builds. A movable rebuild
-    // whose topology identity matches the last build refits the existing structure instead
-    // (PerformUpdate), so a moving mover costs a refit rather than a recreation and a full build.
     for (StaticBlas &candidate : candidates)
     {
         const bool isMovableFilter =
             (candidate.filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
         const nvrhi::rt::AccelStructBuildFlags buildFlags =
             (rebuildMovable || isMovableFilter) ? STATIC_MOVABLE_BLAS_BUILD_FLAGS : STATIC_BLAS_BUILD_FLAGS;
+        StaticBlas *existing = rebuildMovable ? FindMutableStaticBlas(candidate.filter) : nullptr;
 
-        StaticBlas *existing = nullptr;
-
-        if (rebuildMovable)
+        const bool ok = isMovableFilter
+            ? BuildOrUpdateMovableCandidate(pCommandList, frameIndex, movableRevision, rebuildMovable,
+                                            buildFlags, candidate, existing)
+            : BuildOrUpdateStaticWorldCandidate(pCommandList, buildFlags, candidate, existing);
+        if (!ok)
         {
-            for (StaticBlas &blas : staticBlas)
-            {
-                if (blas.filter == candidate.filter)
-                {
-                    existing = &blas;
-                    break;
-                }
-            }
-        }
-
-        if (rebuildMovable && shapeRefit && existing != nullptr && existing->handle != nullptr &&
-            !existing->lastBuildId.empty() && existing->lastBuildId == candidate.lastBuildId)
-        {
-            pCommandList->buildBottomLevelAccelStruct(
-                existing->handle.Get(), candidate.geometries.data(), candidate.geometries.size(),
-                buildFlags | nvrhi::rt::AccelStructBuildFlags::PerformUpdate);
-
-            existing->geometries = std::move(candidate.geometries);
-            existing->lastBuildId = std::move(candidate.lastBuildId);
-            continue;
-        }
-
-        nvrhi::rt::AccelStructDesc desc;
-        desc.bottomLevelGeometries = candidate.geometries;
-        desc.setBuildFlags(buildFlags);
-        desc.setDebugName(candidate.debugName);
-
-        nvrhi::rt::AccelStructHandle handle = device->createAccelStruct(desc);
-        if (handle == nullptr)
-        {
-            print(("Warning: RHI: failed to create the BLAS \"" + candidate.debugName +
-                   "\", the static acceleration structures are skipped").c_str());
-            staticCreationFailed = true;
             return;
         }
-
-        pCommandList->buildBottomLevelAccelStruct(handle.Get(), candidate.geometries.data(),
-                                                  candidate.geometries.size(), buildFlags);
-
-        candidate.handle = std::move(handle);
-
-        if (!rebuildMovable)
-        {
-            staticBlas.push_back(std::move(candidate));
-            continue;
-        }
-
-        if (existing == nullptr)
-        {
-            staticBlas.push_back(std::move(candidate));
-            continue;
-        }
-
-        frameContext->Retire(std::move(existing->handle));
-        existing->handle = std::move(candidate.handle);
-        existing->geometries = std::move(candidate.geometries);
-        existing->lastBuildId = std::move(candidate.lastBuildId);
     }
 
     staticMovableRevision = movableRevision;
@@ -1377,21 +1589,17 @@ const RhiAccelStructs::StaticBlas *RhiAccelStructs::FindStaticBlas(uint32_t filt
     return nullptr;
 }
 
-void RhiAccelStructs::AppendStaticInstances(uint32_t rayCullMaskWorld,
+void RhiAccelStructs::AppendStaticInstances(uint32_t frameIndex,
+                                            uint32_t rayCullMaskWorld,
                                             bool allowGeometryWithSkyFlag,
                                             std::vector<nvrhi::rt::InstanceDesc> &instances)
 {
     const std::shared_ptr<VertexCollector> &collector = asManager->GetStaticCollector();
-    if (collector == nullptr)
+    if (collector == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return;
     }
 
-    // GetStaticBlasComponents() enumerates the static components in construction order, which is the
-    // filter grid order (ASManager.cpp:55-68 iterates VertexCollectorFilterTypeFlags_IterateOverFlags)
-    // - the same order the engine's own prepared instance list has, and the order this module built
-    // staticBlas in. Iterating the components (rather than staticBlas) keeps that order authoritative
-    // and makes a non-empty component without a handle visible.
     for (const std::unique_ptr<BLASComponent> &component : asManager->GetStaticBlasComponents())
     {
         if (component == nullptr)
@@ -1406,10 +1614,25 @@ void RhiAccelStructs::AppendStaticInstances(uint32_t rayCullMaskWorld,
         }
 
         const StaticBlas *blas = FindStaticBlas(filter);
-        if (blas == nullptr || blas->handle == nullptr)
+        const bool isMovable = (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
+        nvrhi::rt::IAccelStruct *blasHandle = nullptr;
+        uint32_t geomCount = 0;
+        if (blas != nullptr)
         {
-            // Only a create failure (already reported) or a frame that skipped BuildStatic can get
-            // here; an empty component is not an error and is simply not an instance.
+            if (isMovable)
+            {
+                blasHandle = blas->movableHandles[frameIndex].Get();
+                geomCount = static_cast<uint32_t>(blas->movableGeometries[frameIndex].size());
+            }
+            else
+            {
+                blasHandle = blas->handle.Get();
+                geomCount = static_cast<uint32_t>(blas->geometries.size());
+            }
+        }
+
+        if (blas == nullptr || blasHandle == nullptr)
+        {
             if (!collector->GetASGeometries(filter).empty())
             {
                 WarnUnresolvedFilter(filter);
@@ -1417,35 +1640,25 @@ void RhiAccelStructs::AppendStaticInstances(uint32_t rayCullMaskWorld,
             continue;
         }
 
-        // The engine's own attribute rules - the mask against the cull mask, the first-person /
-        // viewer / sky custom-index bits, the refract rewrite, the alpha-tested SBT offset and the
-        // instance flags (ASManager.cpp:877-995). The reference is this module's BLAS.
         VkAccelerationStructureInstanceKHR record = {};
         if (!ASManager::GetTLASInstanceForFilter(filter, rayCullMaskWorld, allowGeometryWithSkyFlag, record))
         {
             continue;
         }
 
-        // The uniform's per-instance geometry information for this instance (see
-        // GetInstanceGeometryInfo): the filter's global-array offset and its geometry count - the
-        // values the engine's WriteInstanceGeomInfo writes for the same filter
-        // (ASManager.cpp:1016-1028). One instance per static filter, so the count is the number of
-        // geometries this module's BLAS was built from, which equals the component's geometry count
-        // (BLASComponent::GetGeomCount, ASManager.cpp:450).
         const uint32_t instanceIndex = static_cast<uint32_t>(instances.size());
         if (instanceIndex < MAX_TLAS_INSTANCES)
         {
             instanceGeomInfo[instanceIndex].offset =
                 static_cast<int32_t>(VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter));
-            instanceGeomInfo[instanceIndex].count = static_cast<int32_t>(blas->geometries.size());
+            instanceGeomInfo[instanceIndex].count = static_cast<int32_t>(geomCount);
             instanceGeomInfo[instanceIndex].filterId = VertexCollectorFilterTypeFlags_GetID(filter);
-            instanceGeomInfo[instanceIndex].movable =
-                (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
+            instanceGeomInfo[instanceIndex].movable = isMovable;
             instanceGeomInfo[instanceIndex].isStatic = true;
             instanceGeomInfo[instanceIndex].firstPerson = IsFirstPersonFilter(filter);
         }
 
-        instances.push_back(MakeInstanceDesc(record, blas->handle.Get()));
+        instances.push_back(MakeInstanceDesc(record, blasHandle));
         hasGlassInstances |= (filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) == uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
     }
 }
@@ -1845,8 +2058,12 @@ void RhiAccelStructs::AppendDynamicSlot(nvrhi::ICommandList *pCommandList,
 
                 if (dynamicHeadroomPercent > 0)
                 {
-                    BuildDynamicHeadroom(geometries, shape, dynamicHeadroomPercent, headroomGeometries,
-                                         headroomShape);
+                    std::vector<uint32_t> peakVertScratch;
+                    MergeMonotonicPeakCounts(shape, blas->peakPrims, blas->peakVerts,
+                                             sortedShapeScratch, peakVertScratch);
+                    BuildDynamicHeadroom(geometries, shape, dynamicHeadroomPercent,
+                                         blas->peakPrims, blas->peakVerts,
+                                         headroomGeometries, headroomShape);
                 }
 
                 nvrhi::rt::AccelStructDesc desc;
@@ -2074,7 +2291,7 @@ void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommand
 
     const ShGeometryInstance *stagingRecords = geomInfoMgr.GetStagingData(frameIndex);
 
-    for (uint32_t i = 0; i < tlasInstanceCount; i++)
+    for (uint32_t i = 0; i < filterInstanceCount; i++)
     {
         const uint64_t offset = uint64_t(instanceGeomInfo[i].offset) * sizeof(ShGeometryInstance);
         const uint64_t size = uint64_t(instanceGeomInfo[i].count) * sizeof(ShGeometryInstance);
@@ -2105,6 +2322,16 @@ void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommand
         }
 
         vertexDataCopyBytes += size;
+    }
+
+    const uint32_t instancedCount = geomInfoMgr.GetInstancedCount(frameIndex);
+    if (instancedCount > 0)
+    {
+        const uint64_t instOffset = uint64_t(INSTANCED_GEOM_OFFSET) * sizeof(ShGeometryInstance);
+        const uint64_t instSize = uint64_t(instancedCount) * sizeof(ShGeometryInstance);
+        pCommandList->copyBuffer(copies.geometryInstances.Get(), instOffset,
+                                 geometryStagingBuffer[frameIndex].Get(), instOffset, instSize);
+        vertexDataCopyBytes += instSize;
     }
 
     UpdateDirtyDynamicAabbs(frameIndex, stagingRecords);
@@ -2171,6 +2398,16 @@ void RhiAccelStructs::RecordMatchPrevUpdates(nvrhi::ICommandList *pCommandList,
     {
         copies.uploadedMatchPrevStaticRevision = staticMatchRev;
     }
+
+    const uint32_t instMatchBound = geomInfoMgr.GetInstancedMatchPrevBound();
+    if (instMatchBound > 0)
+    {
+        const uint64_t byteOffset = uint64_t(INSTANCED_GEOM_OFFSET) * sizeof(int32_t);
+        const uint64_t byteSize = uint64_t(instMatchBound) * sizeof(int32_t);
+        pCommandList->writeBuffer(copies.matchPrev.Get(), matchPrev + INSTANCED_GEOM_OFFSET,
+                                  size_t(byteSize), byteOffset);
+        vertexDataCopyBytes += byteSize;
+    }
 }
 
 void RhiAccelStructs::RecordVertexDataCopies(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
@@ -2196,12 +2433,19 @@ void RhiAccelStructs::RecordVertexDataCopies(nvrhi::ICommandList *pCommandList, 
     VertexDataCopies &copies = vertexDataCopies[frameIndex];
 
     uint64_t geometryInstancesNeeded = 0;
-    for (uint32_t i = 0; i < tlasInstanceCount; i++)
+    for (uint32_t i = 0; i < filterInstanceCount; i++)
     {
         geometryInstancesNeeded =
             std::max(geometryInstancesNeeded,
                      (uint64_t(instanceGeomInfo[i].offset) + uint64_t(instanceGeomInfo[i].count)) *
                          sizeof(ShGeometryInstance));
+    }
+    const uint32_t instancedCount = geomInfoMgr->GetInstancedCount(frameIndex);
+    if (instancedCount > 0)
+    {
+        geometryInstancesNeeded =
+            std::max(geometryInstancesNeeded,
+                     uint64_t(INSTANCED_GEOM_OFFSET + instancedCount) * sizeof(ShGeometryInstance));
     }
 
     if (geometryInstancesNeeded > 0)
@@ -2633,6 +2877,144 @@ void RhiAccelStructs::TryAppendVolumetricSmokeInstance(
     smokeProxyActive[frameIndex] = true;
 }
 
+void RhiAccelStructs::AppendInstancedTlasInstances(uint32_t frameIndex,
+                                                   uint32_t rayCullMaskWorld,
+                                                   bool allowGeometryWithSkyFlag,
+                                                   bool disableRayTracedGeometry,
+                                                   std::vector<nvrhi::rt::InstanceDesc> &instances)
+{
+    if (disableRayTracedGeometry || asManager == nullptr)
+    {
+        return;
+    }
+
+    for (const ASManager::InstancedFrameDraw &draw : asManager->GetInstancedFrameDraws(frameIndex))
+    {
+        if (instances.size() >= MAX_TOTAL_TLAS_INSTANCES)
+        {
+            if (!warnedInstanceOverflow)
+            {
+                warnedInstanceOverflow = true;
+                print("Warning: RHI: TLAS instanced draw count exceeded MAX_TOTAL_TLAS_INSTANCES; clamping");
+            }
+            break;
+        }
+
+        const auto blasIt = instancedBlas.find(draw.meshKey);
+        if (blasIt == instancedBlas.end() || blasIt->second.handle == nullptr)
+        {
+            continue;
+        }
+
+        VkAccelerationStructureInstanceKHR templateInst = {};
+        if (!ASManager::GetTLASInstanceForFilter(draw.filterFlags, rayCullMaskWorld,
+                                                 allowGeometryWithSkyFlag, templateInst))
+        {
+            continue;
+        }
+
+        nvrhi::rt::InstanceDesc inst;
+        static_assert(sizeof(inst.transform) == sizeof(draw.transform));
+        std::memcpy(inst.transform, &draw.transform, sizeof(inst.transform));
+
+        const uint32_t baseFlags =
+            (templateInst.instanceCustomIndex & uint32_t(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) &
+            ~uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC);
+        inst.instanceID = baseFlags |
+                          uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM) |
+                          ((draw.slotIndex & uint32_t(INSTANCE_CUSTOM_INDEX_GEOM_MASK))
+                           << uint32_t(INSTANCE_CUSTOM_INDEX_GEOM_SHIFT));
+        inst.instanceMask = templateInst.mask;
+        inst.instanceContributionToHitGroupIndex = templateInst.instanceShaderBindingTableRecordOffset;
+        inst.flags = static_cast<nvrhi::rt::InstanceFlags>(templateInst.flags);
+        inst.setBLAS(blasIt->second.handle.Get());
+        instances.push_back(inst);
+        frameInstancedInstanceCount++;
+        hasGlassInstances |= (draw.filterFlags & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) ==
+                             uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
+    }
+}
+
+void RhiAccelStructs::TryAppendParticleProxyInstance(nvrhi::ICommandList *pCommandList,
+                                                     uint32_t frameIndex,
+                                                     bool disableRayTracedGeometry,
+                                                     const ParticleProxy *pParticleProxies,
+                                                     uint32_t particleProxyCount,
+                                                     std::vector<nvrhi::rt::InstanceDesc> &instances)
+{
+    if (disableRayTracedGeometry || pParticleProxies == nullptr || particleProxyCount == 0 ||
+        instances.size() >= MAX_TLAS_INSTANCES ||
+        !BuildParticleProxies(pCommandList, frameIndex, pParticleProxies, particleProxyCount))
+    {
+        return;
+    }
+
+    nvrhi::rt::InstanceDesc instance;
+    instance.setBLAS(particleBlas[frameIndex].Get());
+    instance.setInstanceMask(INSTANCE_MASK_PARTICLE);
+    instance.setInstanceID(0);
+    instance.setInstanceContributionToHitGroupIndex(0);
+    instance.setFlags(nvrhi::rt::InstanceFlags::None);
+    instances.push_back(instance);
+
+    instanceGeomInfo[instances.size() - 1] = InstanceGeomInfo{};
+    particleProxyActive[frameIndex] = true;
+}
+
+void RhiAccelStructs::BuildOrGrowTopLevelAccelStruct(nvrhi::ICommandList *pCommandList,
+                                                     uint32_t frameIndex,
+                                                     const std::vector<nvrhi::rt::InstanceDesc> &instances)
+{
+    if (instances.empty())
+    {
+        return;
+    }
+
+    const uint32_t instanceCount = static_cast<uint32_t>(instances.size());
+    if (topLevel[frameIndex] == nullptr || topLevelCapacity[frameIndex] < instanceCount)
+    {
+        const bool replacingTlas = (topLevel[frameIndex] != nullptr);
+        uint32_t capacity = 1024u;
+        while (capacity < instanceCount && capacity < MAX_TOTAL_TLAS_INSTANCES)
+        {
+            capacity <<= 1u;
+        }
+        capacity = std::min(capacity, MAX_TOTAL_TLAS_INSTANCES);
+
+        nvrhi::rt::AccelStructDesc desc;
+        desc.setTopLevelMaxInstances(capacity);
+        desc.setBuildFlags(TOP_LEVEL_BUILD_FLAGS);
+        desc.setDebugName("RHI TLAS slot " + std::to_string(frameIndex));
+
+        nvrhi::rt::AccelStructHandle handle = device->createAccelStruct(desc);
+        if (handle == nullptr)
+        {
+            print("Warning: RHI: failed to create the top-level acceleration structure");
+        }
+        else
+        {
+            if (replacingTlas)
+            {
+                frameContext->Retire(std::move(topLevel[frameIndex]));
+                frameTlasRecreations++;
+            }
+
+            topLevel[frameIndex] = std::move(handle);
+            topLevelCapacity[frameIndex] = capacity;
+        }
+    }
+
+    if (topLevel[frameIndex] != nullptr)
+    {
+        // The instances were synthesized on the CPU this frame (their references are this
+        // module's BLAS handles), so NVRHI copies the array into its own upload buffer and the
+        // TLAS of frame N describes frame N - no engine instance buffer, no one-frame lag, no
+        // warm-up.
+        pCommandList->buildTopLevelAccelStruct(topLevel[frameIndex].Get(), instances.data(),
+                                               instances.size(), TOP_LEVEL_BUILD_FLAGS);
+    }
+}
+
 void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
                                     uint32_t frameIndex,
                                     uint32_t rayCullMaskWorld,
@@ -2659,47 +3041,34 @@ void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
     dynamicPrimitiveCount = 0;
     dynamicCopyBytes = 0;
     vertexDataCopyBytes = 0;
+    filterInstanceCount = 0;
     tlasInstanceCount = 0;
+    frameInstancedMeshCount = 0;
+    frameInstancedInstanceCount = 0;
+    frameTlasRecreations = 0;
     dirtyDynamicAabbs.clear();
     hasGlassInstances = false;
     particleProxyActive[frameIndex] = false;
 
-    // The vertex-preprocessing push describes this frame's instance list only; a frame that records
-    // none (disabled or all culled) leaves a zero count, and RecordVertexPreprocessing then does
-    // nothing.
     vertexPreprocessPush[frameIndex] = {};
 
     std::vector<nvrhi::rt::InstanceDesc> instances;
-    instances.reserve(MAX_TLAS_INSTANCES);
+    size_t reserveCount = MAX_TLAS_INSTANCES;
+    if (asManager != nullptr)
+    {
+        frameInstancedMeshCount = asManager->GetInstancedMeshCount();
+        reserveCount += asManager->GetInstancedFrameDraws(frameIndex).size();
+    }
+    instances.reserve(reserveCount);
 
     if (!disableRayTracedGeometry)
     {
-        // The engine's order: the static components first, then the slot's dynamic filters, each in
-        // filter-grid order (ASManager.cpp:1045-1049 walks allStaticBlas then allDynamicBlas[slot]).
-        AppendStaticInstances(rayCullMaskWorld, allowGeometryWithSkyFlag, instances);
+        AppendStaticInstances(frameIndex, rayCullMaskWorld, allowGeometryWithSkyFlag, instances);
         AppendDynamicSlot(pCommandList, frameIndex, rayCullMaskWorld, allowGeometryWithSkyFlag, instances);
     }
 
-    // The frame's traced particle stand-ins: the reserved slot after the engine's instances, so
-    // every engine instance keeps its index in the uniform's per-instance ranges. Its BLAS and
-    // buffers are built here, before the TLAS build records them, and the instance carries the
-    // particle mask alone - no scene ray's cull mask includes it, only the reflect/refract raygen's
-    // inline query opts in with its own mask.
-    if (!disableRayTracedGeometry && pParticleProxies != nullptr && particleProxyCount > 0 &&
-        instances.size() < MAX_TLAS_INSTANCES &&
-        BuildParticleProxies(pCommandList, frameIndex, pParticleProxies, particleProxyCount))
-    {
-        nvrhi::rt::InstanceDesc instance;
-        instance.setBLAS(particleBlas[frameIndex].Get());
-        instance.setInstanceMask(INSTANCE_MASK_PARTICLE);
-        instance.setInstanceID(0);
-        instance.setInstanceContributionToHitGroupIndex(0);
-        instance.setFlags(nvrhi::rt::InstanceFlags::None);
-        instances.push_back(instance);
-
-        instanceGeomInfo[instances.size() - 1] = InstanceGeomInfo{};
-        particleProxyActive[frameIndex] = true;
-    }
+    TryAppendParticleProxyInstance(pCommandList, frameIndex, disableRayTracedGeometry,
+                                   pParticleProxies, particleProxyCount, instances);
 
     TryAppendVolumetricSmokeInstance(pCommandList, frameIndex, disableRayTracedGeometry, instances);
 
@@ -2716,63 +3085,18 @@ void RhiAccelStructs::BuildTopLevel(nvrhi::ICommandList *pCommandList,
         instances.resize(MAX_TLAS_INSTANCES);
     }
 
+    filterInstanceCount = static_cast<uint32_t>(instances.size());
+
+    AppendInstancedTlasInstances(frameIndex, rayCullMaskWorld, allowGeometryWithSkyFlag,
+                                 disableRayTracedGeometry, instances);
+
     tlasInstanceCount = static_cast<uint32_t>(instances.size());
 
-    // The instance count of the push the pass dispatches with (the shader's workgroup count); the
-    // dynamic bits were set on the same instance indices by AppendDynamicSlot.
-    vertexPreprocessPush[frameIndex].tlasInstanceCount = tlasInstanceCount;
+    vertexPreprocessPush[frameIndex].tlasInstanceCount = filterInstanceCount;
 
-    // The vertex-data set's per-frame copies (set 3): the geometry records of the instances above
-    // and the previous-frame dynamic data. Recorded before the TLAS build so the pass that follows
-    // in the same list finds them current; a frame without an instance list copies nothing and keeps
-    // the previous frame's content, which is exactly what the TLAS it still binds describes.
     RecordVertexDataCopies(pCommandList, frameIndex);
 
-    if (tlasInstanceCount > 0)
-    {
-        if (topLevel[frameIndex] == nullptr || topLevelCapacity[frameIndex] < tlasInstanceCount)
-        {
-            // The first build creates the structure for the instance count it is actually used with;
-            // a later frame that needs more grows the slot once, straight to the module's maximum.
-            // Either way a replaced structure is not dropped while the queue may still read it - it
-            // goes through the frame context's retire queue.
-            const uint32_t capacity =
-                topLevel[frameIndex] == nullptr ? tlasInstanceCount : MAX_TLAS_INSTANCES;
-
-            nvrhi::rt::AccelStructDesc desc;
-            desc.setTopLevelMaxInstances(capacity);
-            desc.setBuildFlags(TOP_LEVEL_BUILD_FLAGS);
-            desc.setDebugName("RHI TLAS slot " + std::to_string(frameIndex));
-
-            nvrhi::rt::AccelStructHandle handle = device->createAccelStruct(desc);
-            if (handle == nullptr)
-            {
-                // Keep the previous structure (if any) and skip the build; the frame still reaches
-                // the summary below.
-                print("Warning: RHI: failed to create the top-level acceleration structure");
-            }
-            else
-            {
-                if (topLevel[frameIndex] != nullptr)
-                {
-                    frameContext->Retire(std::move(topLevel[frameIndex]));
-                }
-
-                topLevel[frameIndex] = std::move(handle);
-                topLevelCapacity[frameIndex] = capacity;
-            }
-        }
-
-        if (topLevel[frameIndex] != nullptr)
-        {
-            // The instances were synthesized on the CPU this frame (their references are this
-            // module's BLAS handles), so NVRHI copies the array into its own upload buffer and the
-            // TLAS of frame N describes frame N - no engine instance buffer, no one-frame lag, no
-            // warm-up.
-            pCommandList->buildTopLevelAccelStruct(topLevel[frameIndex].Get(), instances.data(),
-                                                   instances.size(), TOP_LEVEL_BUILD_FLAGS);
-        }
-    }
+    BuildOrGrowTopLevelAccelStruct(pCommandList, frameIndex, instances);
 
     if (summaryDue)
     {
@@ -2835,13 +3159,13 @@ uint32_t RhiAccelStructs::GetInstanceGeometryInfo(int32_t *pInstanceGeomInfoOffs
         return 0;
     }
 
-    for (uint32_t i = 0; i < tlasInstanceCount; i++)
+    for (uint32_t i = 0; i < filterInstanceCount; i++)
     {
         pInstanceGeomInfoOffset[i] = instanceGeomInfo[i].offset;
         pInstanceGeomInfoCount[i] = instanceGeomInfo[i].count;
     }
 
-    return tlasInstanceCount;
+    return filterInstanceCount;
 }
 
 namespace
@@ -2865,6 +3189,7 @@ struct DirtyBoundsSource
 {
     const VertexCollector *cur = nullptr;
     const VertexCollector *prev = nullptr;
+    const DynamicDirtyLocalBounds *overrideBounds = nullptr;
 };
 
 // Samples one record into acc from its system-RAM cached local bounds + centroid. Brush movers
@@ -2873,7 +3198,9 @@ void SampleDirtyRecord(const ShGeometryInstance &rec, const DirtyBoundsSource &s
                        DynamicDirtyAccumulator &acc)
 {
     const DynamicDirtyLocalBounds *curBounds =
-        (src.cur != nullptr) ? src.cur->FindLocalBounds(rec.baseVertexIndex, rec.vertexCount) : nullptr;
+        (src.overrideBounds != nullptr)
+            ? src.overrideBounds
+            : ((src.cur != nullptr) ? src.cur->FindLocalBounds(rec.baseVertexIndex, rec.vertexCount) : nullptr);
     if (curBounds == nullptr)
     {
         if (brushMover)
@@ -2890,6 +3217,13 @@ void SampleDirtyRecord(const ShGeometryInstance &rec, const DirtyBoundsSource &s
     {
         // GeomInfoManager keeps prevModel == model for a mover that did not move this frame.
         prevBounds = curBounds;
+    }
+    else if (src.overrideBounds != nullptr)
+    {
+        if (rec.prevBaseVertexIndex != UINT32_MAX)
+        {
+            prevBounds = src.overrideBounds;
+        }
     }
     else if (src.prev != nullptr && rec.prevBaseVertexIndex != UINT32_MAX)
     {
@@ -2973,6 +3307,41 @@ void EvaluateDirtyDynamicRecord(const ShGeometryInstance &rec, const DirtyBounds
 
 } // namespace
 
+void RhiAccelStructs::EvaluateInstancedDirtyAabbs(uint32_t frameIndex,
+                                                  const ShGeometryInstance *stagingRecords,
+                                                  std::vector<DirtyDynamicAabb> &currentAabbs)
+{
+    if (asManager == nullptr)
+    {
+        return;
+    }
+
+    for (const ASManager::InstancedFrameDraw &draw : asManager->GetInstancedFrameDraws(frameIndex))
+    {
+        if (IsFirstPersonFilter(draw.filterFlags) ||
+            draw.slotIndex >= MAX_INSTANCED_GEOMETRIES_COUNT)
+        {
+            continue;
+        }
+
+        DynamicDirtyLocalBounds localBounds = {};
+        for (int k = 0; k < 3; k++)
+        {
+            localBounds.min[k] = draw.localMin[k];
+            localBounds.max[k] = draw.localMax[k];
+            localBounds.centroid[k] = 0.5f * (draw.localMin[k] + draw.localMax[k]);
+        }
+        localBounds.valid = true;
+
+        DirtyBoundsSource instSource = {};
+        instSource.overrideBounds = &localBounds;
+
+        EvaluateDirtyDynamicRecord(stagingRecords[INSTANCED_GEOM_OFFSET + draw.slotIndex],
+                                   instSource, DynamicDirtyKind::Dynamic,
+                                   prevDynamicFrameAabbs, currentAabbs, dirtyDynamicAabbs);
+    }
+}
+
 void RhiAccelStructs::UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeometryInstance *stagingRecords)
 {
     dirtyDynamicAabbs.clear();
@@ -3004,7 +3373,7 @@ void RhiAccelStructs::UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeome
     std::vector<DirtyDynamicAabb> currentAabbs;
     currentAabbs.reserve(32);
 
-    for (uint32_t i = 0; i < tlasInstanceCount; i++)
+    for (uint32_t i = 0; i < filterInstanceCount; i++)
     {
         const InstanceGeomInfo &info = instanceGeomInfo[i];
         if ((info.isStatic && !info.movable) || info.firstPerson)
@@ -3020,6 +3389,8 @@ void RhiAccelStructs::UpdateDirtyDynamicAabbs(uint32_t frameIndex, const ShGeome
                                        prevDynamicFrameAabbs, currentAabbs, dirtyDynamicAabbs);
         }
     }
+
+    EvaluateInstancedDirtyAabbs(frameIndex, stagingRecords, currentAabbs);
 
     // The shared 16-entry buffer (lights first, then these, RhiRtDirectPass::SetDirtyDynamicAabbs)
     // keeps the strongest invalidations: probe-flush / screen-stale entries of real movers must not
@@ -3131,6 +3502,60 @@ const RhiAccelStructs::DynamicFilterCounters *RhiAccelStructs::GetDynamicFilterC
 void RhiAccelStructs::SetShapeRefit(bool enable)
 {
     shapeRefit = enable;
+}
+
+void RhiAccelStructs::SetStaticMovableRefit(bool enable)
+{
+    staticMovableRefit = enable;
+}
+
+void RhiAccelStructs::ResetInstancedMeshes()
+{
+    for (auto &[key, entry] : instancedBlas)
+    {
+        if (entry.handle != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(std::move(entry.handle));
+        }
+    }
+    instancedBlas.clear();
+    if (asManager != nullptr)
+    {
+        instancedGeneration = asManager->GetInstancedGeneration();
+    }
+}
+
+void RhiAccelStructs::GetStaticFrameCounters(uint32_t *worldRebuilds,
+                                             uint32_t *movableRebuilds,
+                                             uint32_t *movableRefits,
+                                             uint32_t *instancedMeshesCount,
+                                             uint32_t *instancedInstancesCount,
+                                             uint32_t *tlasRecreations) const
+{
+    if (worldRebuilds != nullptr)
+    {
+        *worldRebuilds = frameStaticWorldRebuilds;
+    }
+    if (movableRebuilds != nullptr)
+    {
+        *movableRebuilds = frameStaticMovableRebuilds;
+    }
+    if (movableRefits != nullptr)
+    {
+        *movableRefits = frameStaticMovableRefits;
+    }
+    if (instancedMeshesCount != nullptr)
+    {
+        *instancedMeshesCount = frameInstancedMeshCount;
+    }
+    if (instancedInstancesCount != nullptr)
+    {
+        *instancedInstancesCount = frameInstancedInstanceCount;
+    }
+    if (tlasRecreations != nullptr)
+    {
+        *tlasRecreations = frameTlasRecreations;
+    }
 }
 
 void RhiAccelStructs::SetSortedShapeReuse(bool enable)

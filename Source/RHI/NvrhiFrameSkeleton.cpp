@@ -53,6 +53,7 @@
 #include <cstring>
 #include <fstream>
 
+#include "../ASManager.h"
 #include "../Const.h"
 #include "../DistortionMath.h"
 #include "../Framebuffers.h"
@@ -2464,7 +2465,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
     if (!sky.renderUiOnly && accelStructs != nullptr)
     {
         BeginGpuPass(commandList, frameIndex, GPU_PASS_SETUP_BLAS);
-        accelStructs->BuildStatic(commandList);
+        accelStructs->BuildStatic(commandList, frameIndex);
         EndGpuPass(commandList, frameIndex, GPU_PASS_SETUP_BLAS);
 
         if (tracedFrame)
@@ -4224,6 +4225,7 @@ bool NvrhiFrameSkeleton::UpdateLightShaftHistoryValid(const ShGlobalUniform *pUn
 }
 
 bool NvrhiFrameSkeleton::TryRenderGodRaysShadowMap(nvrhi::ICommandList *pCommandList,
+                                                   uint32_t frameIndex,
                                                    const SkyFrameInputs::GodRays &godRays,
                                                    const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
                                                    float shadowMapVP[16],
@@ -4234,11 +4236,19 @@ bool NvrhiFrameSkeleton::TryRenderGodRaysShadowMap(nvrhi::ICommandList *pCommand
         return false;
     }
 
+    std::vector<VertexCollector::GeometryDrawInfo> instancedShadowDraws;
+    const ASManager *asMgr = accelStructs != nullptr ? accelStructs->GetASManager() : nullptr;
+    if (asMgr != nullptr)
+    {
+        asMgr->AppendInstancedShadowDrawInfos(frameIndex, instancedShadowDraws);
+    }
+
     return shadowMapPass->Render(
         pCommandList, godRays.shadowLightDirection,
         godRays.aabbMin, godRays.aabbMax,
         godRays.staticCollector, godRays.dynamicCollector,
-        shadowGeometry, shadowMapVP, &shadowMapDepthScale);
+        shadowGeometry, shadowMapVP, &shadowMapDepthScale,
+        instancedShadowDraws.empty() ? nullptr : &instancedShadowDraws);
 }
 
 bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *pCommandList,
@@ -4354,7 +4364,7 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
     float shadowMapVP[16] = {};
     float shadowMapDepthScale = 0.0f;
     const bool shadowRendered = ShouldRenderGodRaysShadow(sky.godRays, modes.sunShadowMapNeeded) &&
-                                TryRenderGodRaysShadowMap(pCommandList, sky.godRays, shadowGeometry,
+                                TryRenderGodRaysShadowMap(pCommandList, frameIndex, sky.godRays, shadowGeometry,
                                                           shadowMapVP, shadowMapDepthScale);
 
     bool reflectionsPending = false;

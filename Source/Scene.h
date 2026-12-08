@@ -58,6 +58,10 @@ public:
     bool UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
                           bool localAabbInitialized, const float localMin[3], const float localMax[3],
                           bool waterNormalsPreSmoothed = false);
+    bool TryUploadInstancedCached(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo);
+    bool TryUploadInstanced(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo);
+    void ResetInstancedMeshes();
+
     void RecordBoundsScan(uint64_t durationNs, uint32_t vertexCount);
     bool UpdateTransform(const QrUpdateTransformInfo &updateInfo);
     bool UpdateTexCoords(const QrUpdateTexCoordsInfo &texCoordsInfo);
@@ -91,6 +95,7 @@ void FlushDeferredLightUploads();
     void ResetBoundsScanStats();
 
 private:
+    bool TryUploadInstancedImpl(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo, bool allowCacheMiss);
     bool TryGetStaticSimpleIndex(uint64_t uniqueID, uint32_t *result) const;
 
 private:

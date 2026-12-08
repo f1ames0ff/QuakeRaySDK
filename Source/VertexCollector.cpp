@@ -342,6 +342,58 @@ void VertexCollector::BeginCollecting( bool isStatic )
     assert( GetAllGeometryCount() == 0 );
 }
 
+ShGeometryInstance VertexCollector::BuildGeometryInstance(
+    const QrGeometryUploadInfo&      info,
+    VertexCollectorFilterTypeFlags   geomFlags,
+    std::span< MaterialTextures, 3 > materials,
+    uint32_t                         baseVertexIndex,
+    uint32_t                         baseIndexIndex,
+    uint32_t                         vertexCount,
+    uint32_t                         indexCount )
+{
+    ShGeometryInstance geomInfo = {};
+    geomInfo.baseVertexIndex    = baseVertexIndex;
+    geomInfo.baseIndexIndex     = baseIndexIndex;
+    geomInfo.vertexCount        = vertexCount;
+    geomInfo.indexCount         = indexCount;
+    geomInfo.defaultRoughness   = std::clamp( info.defaultRoughness, 0.0f, 1.0f );
+    geomInfo.defaultMetallicity = std::clamp( info.defaultMetallicity, 0.0f, 1.0f );
+    geomInfo.defaultEmission    = SanitizeDefaultEmission( info.defaultEmission );
+
+    Matrix::ToMat4Transposed( geomInfo.model, info.transform );
+
+    geomInfo.flags = GetMaterialsBlendFlags( info.layerBlendingTypes, MATERIALS_MAX_LAYER_COUNT ) |
+                     GetGeometryInstanceUploadFlags( info, geomFlags );
+    ApplySubsurfaceInstanceParams( info, geomInfo );
+
+    static_assert( sizeof( QrLayeredMaterial ) / sizeof( QrMaterial ) == MATERIALS_MAX_LAYER_COUNT,
+                   "Layer count mismatch with ShGeometryInstance" );
+    {
+        geomInfo.materials0A = materials[ 0 ].indices[ 0 ];
+        geomInfo.materials0B = materials[ 0 ].indices[ 1 ];
+        geomInfo.materials0C = materials[ 0 ].indices[ 2 ];
+
+        geomInfo.materials1A = materials[ 1 ].indices[ 0 ];
+        geomInfo.materials1B = materials[ 1 ].indices[ 1 ];
+
+        geomInfo.materials2A = materials[ 2 ].indices[ 0 ];
+        geomInfo.materials2B = materials[ 2 ].indices[ 1 ];
+    }
+
+    for( uint32_t layer = 0; layer < MATERIALS_MAX_LAYER_COUNT; layer++ )
+    {
+        memcpy( geomInfo.materialColors[ layer ],
+                info.layerColors[ layer ].data,
+                sizeof( info.layerColors[ layer ].data ) );
+    }
+
+    ApplyWaterInstanceParams( info, geomInfo );
+
+    geomInfo.portalIndex     = PackPortalIndexField( info );
+    geomInfo.clusterOverride = info.clusterOverride;
+    return geomInfo;
+}
+
 uint32_t VertexCollector::AddGeometry( uint32_t                         frameIndex,
                                        const QrGeometryUploadInfo&      info,
                                        std::span< MaterialTextures, 3 > materials,
@@ -454,46 +506,12 @@ uint32_t VertexCollector::AddGeometry( uint32_t                         frameInd
 
     PushPrimitiveCount( geomFlags, primitiveCount );
 
-    ShGeometryInstance geomInfo = {};
-    geomInfo.baseVertexIndex    = vertIndex;
-    geomInfo.baseIndexIndex     = useIndices ? indIndex : UINT32_MAX;
-    geomInfo.vertexCount        = info.vertexCount;
-    geomInfo.indexCount         = useIndices ? info.indexCount : UINT32_MAX;
-    geomInfo.defaultRoughness   = std::clamp( info.defaultRoughness, 0.0f, 1.0f );
-    geomInfo.defaultMetallicity = std::clamp( info.defaultMetallicity, 0.0f, 1.0f );
-    geomInfo.defaultEmission    = SanitizeDefaultEmission( info.defaultEmission );
-
-    Matrix::ToMat4Transposed( geomInfo.model, info.transform );
-
-    geomInfo.flags = GetMaterialsBlendFlags( info.layerBlendingTypes, MATERIALS_MAX_LAYER_COUNT ) |
-                     GetGeometryInstanceUploadFlags( info, geomFlags );
-    ApplySubsurfaceInstanceParams( info, geomInfo );
-
-    static_assert( sizeof( QrLayeredMaterial ) / sizeof( QrMaterial ) == MATERIALS_MAX_LAYER_COUNT,
-                   "Layer count mismatch with ShGeometryInstance" );
-    {
-        geomInfo.materials0A = materials[ 0 ].indices[ 0 ];
-        geomInfo.materials0B = materials[ 0 ].indices[ 1 ];
-        geomInfo.materials0C = materials[ 0 ].indices[ 2 ];
-
-        geomInfo.materials1A = materials[ 1 ].indices[ 0 ];
-        geomInfo.materials1B = materials[ 1 ].indices[ 1 ];
-
-        geomInfo.materials2A = materials[ 2 ].indices[ 0 ];
-        geomInfo.materials2B = materials[ 2 ].indices[ 1 ];
-    }
-
-    for( uint32_t layer = 0; layer < MATERIALS_MAX_LAYER_COUNT; layer++ )
-    {
-        memcpy( geomInfo.materialColors[ layer ],
-                info.layerColors[ layer ].data,
-                sizeof( info.layerColors[ layer ].data ) );
-    }
-
-    ApplyWaterInstanceParams( info, geomInfo );
-
-    geomInfo.portalIndex = PackPortalIndexField( info );
-    geomInfo.clusterOverride = info.clusterOverride;
+    ShGeometryInstance geomInfo = BuildGeometryInstance(
+        info, geomFlags, materials,
+        vertIndex,
+        useIndices ? indIndex : UINT32_MAX,
+        info.vertexCount,
+        useIndices ? info.indexCount : UINT32_MAX);
 
     const uint32_t simpleIndex = geomInfoMgr->WriteGeomInfo( frameIndex, info.uniqueID, localIndex, geomFlags, geomInfo );
 

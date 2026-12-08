@@ -326,6 +326,16 @@ QrResult qrSetDynamicShapeRefit(QrInstance qrInstance, QrBool32 enable)
     return Call(qrInstance, &VulkanDevice::SetDynamicShapeRefit, enable != 0);
 }
 
+QrResult qrSetMovableBlasRefit(QrInstance qrInstance, QrBool32 enable)
+{
+    return Call(qrInstance, &VulkanDevice::SetMovableBlasRefit, enable != 0);
+}
+
+QrResult qrResetInstancedMeshes(QrInstance qrInstance)
+{
+    return Call(qrInstance, &VulkanDevice::ResetInstancedMeshes);
+}
+
 QrResult qrUploadLockStatsReset(QrInstance qrInstance)
 {
     return Call(qrInstance, &VulkanDevice::ResetUploadLockStats);

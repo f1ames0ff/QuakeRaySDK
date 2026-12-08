@@ -575,7 +575,7 @@ void main()
 
     for (int i = 0; i < globalUniform.reflectRefractMaxDepth; i++)
     {
-        const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
+        const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK);
 
 
         bool isPixOdd = isCheckerboardPixOdd(pix) != 0;
@@ -878,7 +878,10 @@ void main()
 
     propagateRayCone(rayCone, firstHitDepthLinear);
     h.cluster = framebufQ2Cluster[pix].r;
-    h.instCustomIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
+    const uint rawCustomIdx = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
+    const uint directDynamicFlag =
+        ((rawCustomIdx & uint(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) : 0u;
+    h.instCustomIndex = (rawCustomIdx & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) | directDynamicFlag;
     h.emission = 0.0;
     const float4 panePaint = shadeGlassPaint(h, rayCone, rayDir, pix) * float4(throughput, 1.0);
     float4 surfaceOverlay = panePaint;
@@ -887,7 +890,7 @@ void main()
 
     for (int i = 0; i < globalUniform.reflectRefractMaxDepth; i++)
     {
-        const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
+        const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK);
         bool isPixOdd = isCheckerboardPixOdd(pix) != 0;
 
         uint newRayMedia = getNewRayMedia(i, currentRayMedia, h.geometryInstanceFlags);

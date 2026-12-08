@@ -201,6 +201,8 @@ public:
     void SetDynamicShapeSortedReuse(bool enable);
     void SetDynamicShapeHeadroom(uint32_t percent);
     void SetDynamicShapeRefit(bool enable);
+    void SetMovableBlasRefit(bool enable);
+    void ResetInstancedMeshes();
     void ResetUploadLockStats();
     void GetUploadLockStats(QrUploadLockStats *pStats) const;
 
@@ -268,6 +270,7 @@ private:
     void Destroy() noexcept;
 
     void LockSpatialFrame();
+    bool TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding);
     void NotifyGpuParticlesStaticSceneChanged();
     void FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const;
     void PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);

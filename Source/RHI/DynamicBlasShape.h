@@ -146,4 +146,33 @@ inline bool DynamicShapeSortedFits(const std::vector<uint32_t> &envelope, const 
     return true;
 }
 
+inline void MergeMonotonicPeakCounts(const std::vector<uint32_t> &currentShape,
+                                     std::vector<uint32_t> &peakPrims,
+                                     std::vector<uint32_t> &peakVerts,
+                                     std::vector<uint32_t> &scratchPrims,
+                                     std::vector<uint32_t> &scratchVerts)
+{
+    const size_t currentCount = currentShape.size() / 5;
+    scratchPrims.resize(currentCount);
+    scratchVerts.resize(currentCount);
+    for (size_t i = 0; i < currentCount; i++)
+    {
+        scratchPrims[i] = currentShape[i * 5 + 0];
+        scratchVerts[i] = currentShape[i * 5 + 1];
+    }
+
+    const auto greater = [](uint32_t a, uint32_t b) { return a > b; };
+    std::sort(scratchPrims.begin(), scratchPrims.end(), greater);
+    std::sort(scratchVerts.begin(), scratchVerts.end(), greater);
+
+    const size_t mergedCount = std::max(peakPrims.size(), currentCount);
+    peakPrims.resize(mergedCount, 0u);
+    peakVerts.resize(mergedCount, 0u);
+    for (size_t i = 0; i < currentCount; i++)
+    {
+        peakPrims[i] = std::max(peakPrims[i], scratchPrims[i]);
+        peakVerts[i] = std::max(peakVerts[i], scratchVerts[i]);
+    }
+}
+
 }

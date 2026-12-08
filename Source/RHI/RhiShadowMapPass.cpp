@@ -470,13 +470,33 @@ bool RhiShadowMapPass::Create(nvrhi::IDevice *pDevice,
     return true;
 }
 
+void RhiShadowMapPass::AppendInstancedDrawItems(const std::vector<VertexCollector::GeometryDrawInfo> *pInstancedDraws,
+                                                std::vector<DrawItem> &outItems)
+{
+    if (pInstancedDraws == nullptr)
+    {
+        return;
+    }
+    for (const VertexCollector::GeometryDrawInfo &src : *pInstancedDraws)
+    {
+        DrawItem item = {};
+        item.baseVertex = src.baseVertex;
+        item.firstIndex = src.firstIndex;
+        item.indexCount = src.indexCount;
+        item.vertexCount = src.vertexCount;
+        memcpy(item.model, src.model, sizeof(item.model));
+        outItems.push_back(item);
+    }
+}
+
 bool RhiShadowMapPass::Render(nvrhi::ICommandList *pCommandList,
                               const float sunDirection[3],
                               const float aabbMin[3], const float aabbMax[3],
                               const VertexCollector *pStaticCollector,
                               const VertexCollector *pDynamicCollector,
                               const GeometryBuffers &geometryBuffers,
-                              float outViewProjection[16], float *outDepthScale)
+                              float outViewProjection[16], float *outDepthScale,
+                              const std::vector<VertexCollector::GeometryDrawInfo> *pInstancedDraws)
 {
     if (sunDirection == nullptr || aabbMin == nullptr || aabbMax == nullptr ||
         outViewProjection == nullptr || outDepthScale == nullptr)
@@ -497,6 +517,7 @@ bool RhiShadowMapPass::Render(nvrhi::ICommandList *pCommandList,
     staticDraws.clear();
     dynamicDraws.clear();
     MakeDrawItems(pStaticCollector, staticDraws);
+    AppendInstancedDrawItems(pInstancedDraws, staticDraws);
     MakeDrawItems(pDynamicCollector, dynamicDraws);
 
     if (staticDraws.empty() && dynamicDraws.empty())

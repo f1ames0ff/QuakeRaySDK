@@ -66,7 +66,10 @@ int2 getTextureSize(uint textureIndex, uint mipLevel)
 
 uint packInstanceIdAndCustomIndex(int instanceID, int instanceCustomIndexEXT)
 {
-    return (instanceID << 24) | instanceCustomIndexEXT;
+    const uint packedInst = ((instanceCustomIndexEXT & INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM) != 0)
+        ? 1u
+        : uint(instanceID);
+    return (packedInst << 24) | (uint(instanceCustomIndexEXT) & 0x00FFFFFFu);
 }
 
 int2 unpackInstanceIdAndCustomIndex(uint instanceIdAndIndex)

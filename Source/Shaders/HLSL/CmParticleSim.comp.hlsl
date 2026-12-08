@@ -285,14 +285,14 @@ float computeParticleClearance(float curSize, uint mode)
 
 bool isDynamicInstance(int instCustomIdx)
 {
-    return (instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
+    return (instCustomIdx & (INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC | INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM)) != 0;
 }
 
 bool isStaticMovableGeom(int instIdx, int instCustomIdx, int geomIdx, out uint outGlobalGeomIdx)
 {
-    const int globalIdx = getGeometryIndex(instIdx, geomIdx);
+    const int globalIdx = getGeometryIndex(instIdx, instCustomIdx, geomIdx);
     outGlobalGeomIdx = uint(max(globalIdx, 0));
-    if (isDynamicInstance(instCustomIdx) || globalIdx < 0)
+    if (isDynamicInstance(instCustomIdx) || (instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM) != 0 || globalIdx < 0)
     {
         return false;
     }

@@ -809,6 +809,32 @@ if(QR_BUILD_TESTS)
     set_tests_properties(qray_gpu_particles_smoke PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
+    add_executable(qray_accel_struct_spike_tests Tests/AccelStructSpikeTests.cpp)
+    target_compile_features(qray_accel_struct_spike_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_accel_struct_spike_tests PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_accel_struct_spike_tests PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_accel_struct_spike_tests PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_accel_struct_spike_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_accel_struct_spike_tests>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_accel_struct_spike_tests PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_accel_struct_spike_tests PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_accel_struct_spike_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_accel_struct_spike_tests>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_accel_struct_spike_tests COMMAND qray_accel_struct_spike_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_accel_struct_spike_tests PROPERTIES TIMEOUT 120
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
     set(QR_STAIN_PROBE_SPV "${QR_PROBE_DIR}/SurfaceStainsProbe.comp.spv")
     add_custom_command(OUTPUT "${QR_STAIN_PROBE_SPV}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${QR_PROBE_DIR}"

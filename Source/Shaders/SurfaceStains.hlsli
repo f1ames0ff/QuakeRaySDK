@@ -171,7 +171,11 @@ uint surfaceStainHashKey(const uint2 key)
 #if defined(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)
 bool surfaceStainCanReceive(uint instCustomIndex, uint geometryInstanceFlags)
 {
-    if ((instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)
+    uint dynamicMask = uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC);
+#if defined(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM)
+    dynamicMask |= uint(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM);
+#endif
+    if ((instCustomIndex & dynamicMask) != 0u)
     {
         return false;
     }

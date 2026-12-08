@@ -29,10 +29,10 @@
 
 #include <nvrhi/nvrhi.h>
 
+#include "../VertexCollector.h"
+
 namespace qray
 {
-
-class VertexCollector;
 
 // The RHI port of the engine's ShadowMap (ShadowMap.h/.cpp, itself a port of Q2RTX's shadow_map.c):
 // a depth-only raster pass that draws the frame's static and dynamic world geometry from the sun's
@@ -223,7 +223,8 @@ public:
                 const VertexCollector *pStaticCollector,
                 const VertexCollector *pDynamicCollector,
                 const GeometryBuffers &geometryBuffers,
-                float outViewProjection[16], float *outDepthScale);
+                float outViewProjection[16], float *outDepthScale,
+                const std::vector<VertexCollector::GeometryDrawInfo> *pInstancedDraws = nullptr);
 
     // The shadow map image as the wrapped RHI texture, or null before Create. Borrowed: the pass
     // owns it and it lives until the pass is destroyed. The image is shared by every frame slot, so a
@@ -261,6 +262,8 @@ private:
     // Converts one collector's GeometryDrawInfos into the module's DrawItems (the VkBuffer fields are
     // deliberately dropped, see the class comment). A null collector gives an empty list.
     static void MakeDrawItems(const VertexCollector *pCollector, std::vector<DrawItem> &outItems);
+    static void AppendInstancedDrawItems(const std::vector<VertexCollector::GeometryDrawInfo> *pInstancedDraws,
+                                         std::vector<DrawItem> &outItems);
 
     // Records one draw list against one buffer pair: the per-draw push constant with the model
     // matrix, the graphics state and the indexed/non-indexed draw, in the legacy's order. An empty

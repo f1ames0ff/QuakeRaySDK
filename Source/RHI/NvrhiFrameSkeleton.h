@@ -617,6 +617,7 @@ private:
 
     bool UpdateLightShaftHistoryValid(const ShGlobalUniform *pUniform, bool temporalEnabled, float outPrevCamera[4]);
     bool TryRenderGodRaysShadowMap(nvrhi::ICommandList *pCommandList,
+                                   uint32_t frameIndex,
                                    const SkyFrameInputs::GodRays &godRays,
                                    const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
                                    float shadowMapVP[16],

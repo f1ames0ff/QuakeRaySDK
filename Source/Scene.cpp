@@ -106,6 +106,67 @@ bool qray::Scene::Upload(uint32_t frameIndex, const QrGeometryUploadInfo &upload
     return UploadWithBounds(frameIndex, uploadInfo, localInit, localMin, localMax);
 }
 
+bool qray::Scene::TryUploadInstancedImpl(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo, bool allowCacheMiss)
+{
+    if (isRecordingStatic)
+    {
+        throw QrException(QR_WRONG_FUNCTION_CALL, "Dynamic geometry must not be uploaded between qrStartNewScene and qrSubmitStaticGeometries calls");
+    }
+
+    float localMin[3] = {};
+    float localMax[3] = {};
+    if (!asManager->TryAddInstancedGeometry(frameIndex, uploadInfo, allowCacheMiss, localMin, localMax))
+    {
+        return false;
+    }
+
+    for (uint32_t corner = 0; corner < 8; corner++)
+    {
+        const float lx = (corner & 1u) ? localMax[0] : localMin[0];
+        const float ly = (corner & 2u) ? localMax[1] : localMin[1];
+        const float lz = (corner & 4u) ? localMax[2] : localMin[2];
+        const auto &m = uploadInfo.transform.matrix;
+        const float wx = m[0][0] * lx + m[0][1] * ly + m[0][2] * lz + m[0][3];
+        const float wy = m[1][0] * lx + m[1][1] * ly + m[1][2] * lz + m[1][3];
+        const float wz = m[2][0] * lx + m[2][1] * ly + m[2][2] * lz + m[2][3];
+        const float pt[3] = { wx, wy, wz };
+        if (!aabbInitialized)
+        {
+            aabbInitialized = true;
+            std::copy(pt, pt + 3, aabbMin);
+            std::copy(pt, pt + 3, aabbMax);
+        }
+        else
+        {
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                aabbMin[axis] = std::min(aabbMin[axis], pt[axis]);
+                aabbMax[axis] = std::max(aabbMax[axis], pt[axis]);
+            }
+        }
+    }
+
+    const auto inserted = dynamicUniqueIDToSimpleIndex.insert_or_assign(uploadInfo.uniqueID, UINT32_MAX);
+    assert(inserted.second);
+    (void)inserted;
+    return true;
+}
+
+bool qray::Scene::TryUploadInstancedCached(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo)
+{
+    return TryUploadInstancedImpl(frameIndex, uploadInfo, false);
+}
+
+bool qray::Scene::TryUploadInstanced(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo)
+{
+    return TryUploadInstancedImpl(frameIndex, uploadInfo, true);
+}
+
+void qray::Scene::ResetInstancedMeshes()
+{
+    asManager->ResetInstancedMeshes();
+}
+
 bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
                                    bool localInit, const float localMin[3], const float localMax[3],
                                    bool waterNormalsPreSmoothed)

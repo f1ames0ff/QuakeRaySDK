@@ -25,6 +25,7 @@
 #include <nvrhi/nvrhi.h>
 
 #include "../Common.h"
+#include "../Containers.h"
 #include "../Generated/ShaderCommonC.h"
 #include "../ParticleProxies.h"
 #include "../VolumetricSmoke.h"
@@ -232,7 +233,9 @@ public:
     // (but stays ready) on a frame whose static collector has no geometry yet, so the build happens
     // on the first frame that follows a level load. Must be called on the slot's open command list,
     // before BuildTopLevel.
-    void BuildStatic(nvrhi::ICommandList *pCommandList);
+    // Records the static BLAS of the current static geometry and consumes any pending instanced
+    // mesh uploads into the static vertex/index pool.
+    void BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t frameIndex = 0);
 
     // Records the slot's dynamic geometry and TLAS build for this frame:
     //  - copies the used prefix of the slot's dynamic vertex and index staging into the slot's RHI
@@ -350,9 +353,18 @@ public:
 
     void SetSortedShapeReuse(bool enable);
     void SetShapeRefit(bool enable);
+    void SetStaticMovableRefit(bool enable);
     void SetDynamicHeadroom(uint32_t percent);
+    void ResetInstancedMeshes();
+    const ASManager *GetASManager() const { return asManager; }
 
     void GetDynamicFrameCounters(uint32_t *builds, uint32_t *recreations, float *createMs) const;
+    void GetStaticFrameCounters(uint32_t *worldRebuilds,
+                                uint32_t *movableRebuilds,
+                                uint32_t *movableRefits,
+                                uint32_t *instancedMeshesCount,
+                                uint32_t *instancedInstancesCount,
+                                uint32_t *tlasRecreations) const;
 
     struct DynamicFilterCounters
     {
@@ -388,6 +400,13 @@ private:
         std::string debugName;
         nvrhi::rt::AccelStructHandle handle;
 
+        // Double-buffered movable static BLAS per in-flight slot so in-place PerformUpdate
+        // never mutates a BLAS still referenced by the other slot's submitted command list.
+        nvrhi::rt::AccelStructHandle movableHandles[MAX_FRAMES_IN_FLIGHT];
+        std::vector<nvrhi::rt::GeometryDesc> movableGeometries[MAX_FRAMES_IN_FLIGHT];
+        bool movableBuilt[MAX_FRAMES_IN_FLIGHT] = {};
+        uint32_t movableBuiltRevision[MAX_FRAMES_IN_FLIGHT] = {};
+
         // The descriptors the structure was created and is built with. createAccelStruct copies
         // them but nulls the buffer pointers in its own copy (vulkan-raytracing.cpp:406-427), so
         // the build call needs this original vector, which therefore has to stay alive.
@@ -396,6 +415,11 @@ private:
         // The topology identity of the last build. When a movable rebuild brings the same
         // identity, the structure is refit with PerformUpdate instead of recreated and rebuilt.
         std::vector<uint64_t> lastBuildId;
+    };
+
+    struct CachedInstancedBlas
+    {
+        nvrhi::rt::AccelStructHandle handle;
     };
 
     struct DynamicBlas
@@ -415,6 +439,8 @@ private:
         std::vector<uint32_t> shape;
         std::vector<uint32_t> sortedEnvelopeCounts;
         std::vector<uint32_t> shapeScratch;
+        std::vector<uint32_t> peakPrims;
+        std::vector<uint32_t> peakVerts;
 
         // The topology identity of the last build and the current frame's scratch copy: equal,
         // the frame refits this structure with PerformUpdate instead of a full build.
@@ -514,23 +540,55 @@ private:
     // The static structure that mirrors 'filter', or null.
     const StaticBlas *FindStaticBlas(uint32_t filter) const;
     StaticBlas *FindMutableStaticBlas(uint32_t filter);
-    bool CanRefitStaticMovableInPlace(const VertexCollector &collector,
+    bool CanRefitStaticMovableInPlace(uint32_t frameIndex,
+                                      const VertexCollector &collector,
                                       const StaticCollectorMemory &mem) const;
-    void RefitStaticMovableInPlace(nvrhi::ICommandList *pCommandList,
-                                   const VertexCollector &collector,
-                                   const StaticCollectorMemory &mem);
+    uint32_t RefitStaticMovableInPlace(nvrhi::ICommandList *pCommandList,
+                                       uint32_t frameIndex,
+                                       const VertexCollector &collector,
+                                       const StaticCollectorMemory &mem);
     void GatherStaticBlasCandidates(const VertexCollector &collector,
                                     const StaticCollectorMemory &mem,
                                     bool rebuildMovable,
                                     std::vector<StaticBlas> &candidates,
                                     StaticBlasCounts &counts) const;
+    void SyncAndBuildInstancedBlas(nvrhi::ICommandList *pCommandList);
+    bool BuildOrUpdateMovableCandidate(nvrhi::ICommandList *pCommandList,
+                                       uint32_t frameIndex,
+                                       uint32_t movableRevision,
+                                       bool rebuildMovable,
+                                       nvrhi::rt::AccelStructBuildFlags buildFlags,
+                                       StaticBlas &candidate,
+                                       StaticBlas *existing);
+    bool BuildOrUpdateStaticWorldCandidate(nvrhi::ICommandList *pCommandList,
+                                           nvrhi::rt::AccelStructBuildFlags buildFlags,
+                                           StaticBlas &candidate,
+                                           StaticBlas *existing);
+    void AppendInstancedTlasInstances(uint32_t frameIndex,
+                                      uint32_t rayCullMaskWorld,
+                                      bool allowGeometryWithSkyFlag,
+                                      bool disableRayTracedGeometry,
+                                      std::vector<nvrhi::rt::InstanceDesc> &instances);
+    void TryAppendParticleProxyInstance(nvrhi::ICommandList *pCommandList,
+                                        uint32_t frameIndex,
+                                        bool disableRayTracedGeometry,
+                                        const ParticleProxy *pParticleProxies,
+                                        uint32_t particleProxyCount,
+                                        std::vector<nvrhi::rt::InstanceDesc> &instances);
+    void BuildOrGrowTopLevelAccelStruct(nvrhi::ICommandList *pCommandList,
+                                        uint32_t frameIndex,
+                                        const std::vector<nvrhi::rt::InstanceDesc> &instances);
+    void EvaluateInstancedDirtyAabbs(uint32_t frameIndex,
+                                     const ShGeometryInstance *stagingRecords,
+                                     std::vector<DirtyDynamicAabb> &currentAabbs);
     bool CopyDynamicPrefixBuffers(nvrhi::ICommandList *pCommandList,
                                   uint32_t frameIndex,
                                   const VertexCollector &collector,
                                   DynamicCopies &copies);
 
     // Appends the static instances, in GetStaticBlasComponents() order.
-    void AppendStaticInstances(uint32_t rayCullMaskWorld,
+    void AppendStaticInstances(uint32_t frameIndex,
+                               uint32_t rayCullMaskWorld,
                                bool allowGeometryWithSkyFlag,
                                std::vector<nvrhi::rt::InstanceDesc> &instances);
 
@@ -629,12 +687,10 @@ private:
     RhiFrameContext *frameContext = nullptr;
     ASManager *asManager = nullptr;
 
-    // The wraps of the engine buffers the builds read: the static collector's device-local vertex
-    // and index buffers and the per-slot dynamic collectors' staging vertex and index buffers.
-    // Created once, alive for the run (the collectors never re-create their buffers; Reset only
-    // clears the collected geometry).
-    nvrhi::BufferHandle vertexBuffer;
-    nvrhi::BufferHandle indexBuffer;
+    // Unified wraps of the engine's static collector device-local vertex and index buffers
+    // (StructuredBuffer SRVs + UAV + AS build input + shadow-map Vertex/Index bindings).
+    nvrhi::BufferHandle staticVertexDataBuffer;
+    nvrhi::BufferHandle staticIndexDataBuffer;
     nvrhi::BufferHandle stagingVertexBuffer[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BufferHandle stagingIndexBuffer[MAX_FRAMES_IN_FLIGHT];
 
@@ -642,16 +698,6 @@ private:
     // and 3).
     DynamicCopies dynamicCopies[MAX_FRAMES_IN_FLIGHT];
 
-    // The vertex-data set the engine cannot supply: the second wraps of the static collector's
-    // device-local buffers (StructuredBuffer SRVs, the AS-input wraps above stay without a stride),
-    // the per-slot wraps of the geometry manager's staging buffer (copy sources), the per-slot RHI
-    // copies of the geometry records and the match table, and the shared previous-frame dynamic
-    // copies. The previous-frame pair is written from the other slot's dynamic copy: that source was
-    // written on the other slot's previous list and is read here before that slot's next list
-    // overwrites it, the same single-queue ordering the engine's own shared previousDynamicPositions
-    // buffers rely on.
-    nvrhi::BufferHandle staticVertexDataBuffer;
-    nvrhi::BufferHandle staticIndexDataBuffer;
     nvrhi::BufferHandle geometryStagingBuffer[MAX_FRAMES_IN_FLIGHT];
     VertexDataCopies vertexDataCopies[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BufferHandle previousVertexBuffer;
@@ -718,11 +764,11 @@ private:
     // The static structures, one per non-empty static component of the current generation.
     std::vector<StaticBlas> staticBlas;
     bool staticBuilt = false;
-    // Set after a permanent failure inside the static path (a removed device, mostly): the module
-    // then stops trying instead of logging the same failure every frame.
     bool staticCreationFailed = false;
-    // The ASManager::GetStaticGeneration() value the current static set (or its absence) belongs to.
     uint32_t staticGeneration = 0;
+
+    rgl::unordered_map<uint64_t, CachedInstancedBlas> instancedBlas;
+    uint32_t instancedGeneration = 0;
 
     // The ASManager::GetStaticMovableRevision() value the movable components were last rebuilt for.
     uint32_t staticMovableRevision = 0;
@@ -782,6 +828,7 @@ private:
     double   dynamicFrameCreateMs = 0.0;
     bool     sortedShapeReuse = false;
     bool     shapeRefit = false;
+    bool     staticMovableRefit = true;
     uint32_t dynamicHeadroomPercent = 25;
     static constexpr uint32_t MAX_DYNAMIC_FILTER_COUNTERS = 20;
     DynamicFilterCounters dynamicFrameFilters[MAX_DYNAMIC_FILTER_COUNTERS];
@@ -794,7 +841,17 @@ private:
     // records and of the previous-frame dynamic data (set 3).
     uint64_t vertexDataCopyBytes = 0;
 
-    // The instance count of the last BuildTopLevel, for the summary.
+    uint32_t frameStaticWorldRebuilds = 0;
+    uint32_t frameStaticMovableRebuilds = 0;
+    uint32_t frameStaticMovableRefits = 0;
+    uint32_t frameInstancedMeshCount = 0;
+    uint32_t frameInstancedInstanceCount = 0;
+    uint32_t frameTlasRecreations = 0;
+
+    // The instance count of the last BuildTopLevel: filterInstanceCount covers filter-grid
+    // instances [0..filterInstanceCount) (uniform offsets & preprocessing), while tlasInstanceCount
+    // includes appended DIRECT_GEOM instanced draws.
+    uint32_t filterInstanceCount = 0;
     uint32_t tlasInstanceCount = 0;
     bool hasGlassInstances = false;
 
