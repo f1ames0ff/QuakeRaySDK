@@ -36,6 +36,7 @@
 #include "../VolumetricSmoke.h"
 #include "RhiCloudsPass.h"
 #include "RhiGpuParticlePass.h"
+#include "RhiLightShaftVolumePass.h"
 #include "RhiProceduralSkyPass.h"
 #include "RhiRtGodRaysPass.h"
 #include "RhiRtPrimaryPass.h"
@@ -59,7 +60,6 @@ class RhiRasterOverlayPass;
 class RhiRasterSkyPass;
 class RhiRtComposePass;
 class RhiRtDirectPass;
-class RhiLightShaftVolumePass;
 class RhiVolumetricSmokePass;
 class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
@@ -273,6 +273,9 @@ public:
             float lightShaftHistoryWeight = 0.85f;
             bool lightShaftTemporal = true;
             bool lightShaftSun = false;
+            bool levelFogActive = false;
+            float levelFogDensity = 0.0f;
+            float levelFogColor[3] = { 1.0f, 1.0f, 1.0f };
             uint32_t lightShaftDebug = 0;
             uint32_t lightShaftRayBudget = 1048576;
             uint32_t lightShaftSteps = 8;
@@ -1050,6 +1053,14 @@ private:
                                           const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
                                           bool filterEnabled);
     void ReleaseLightShaftTargetsIfIdle(bool active, bool forceRelease);
+    void ResetIdleLightShaftVolume(RhiRtGodRaysPass::Params &godRaysParams);
+    void DispatchLightShaftFroxelVolume(nvrhi::ICommandList *pCommandList,
+                                        uint32_t frameIndex,
+                                        const ShGlobalUniform *pUniform,
+                                        const RhiLightShaftVolumePass::VolumeRenderInputs &volumeInputs,
+                                        bool froxelsMatchVolume,
+                                        bool &outFroxelsDispatched,
+                                        bool &outRendered);
     void RecordProceduralSkyPasses(nvrhi::ICommandList *pCommandList,
                                    uint32_t frameIndex,
                                    const ShGlobalUniform *pUniform,

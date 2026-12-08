@@ -119,6 +119,9 @@ public:
         float model[16];
     };
     std::vector<GeometryDrawInfo> GetGeometryDrawInfos() const;
+    void GetDrawInfosByFilterMask(VertexCollectorFilterTypeFlags filterMask,
+                                  std::vector<GeometryDrawInfo> &outResult) const;
+    uint64_t GetNonMovableGeneration() const { return nonMovableGeneration; }
 
 
     const std::vector<uint32_t> &GetPrimitiveCounts(VertexCollectorFilterTypeFlags filter) const;
@@ -146,6 +149,10 @@ private:
     bool CopyTransformsFromStaging(VkCommandBuffer cmd);
 
     void AddMaterialDependency(uint32_t simpleIndex, uint32_t layer, uint32_t materialIndex);
+    void TrackStaticMaterialDependencies(uint32_t simpleIndex,
+                                         const QrGeometryUploadInfo &info,
+                                         std::span<MaterialTextures, 3> materials,
+                                         uint32_t transformIndex);
 
     void InitFilters(VertexCollectorFilterTypeFlags flags);
 
@@ -201,6 +208,7 @@ private:
     rgl::unordered_map<uint32_t, uint32_t> simpleIndexToTransformIndex;
     std::vector<TexCoordUpdateRange> pendingTexCoordUpdates;
     std::vector<LocalBoundsEntry> localBounds;
+    uint64_t nonMovableGeneration = 0;
 };
 
 }

@@ -405,14 +405,20 @@ public:
     // call. The call is a no-op when the pass is not created, the frame index is out of range, the
     // size is zero, the shadow map or blue-noise texture is not set, or the framebuffers/uniform
     // are missing or in a shape NVRHI refuses.
-    bool RenderInput(nvrhi::ICommandList *pCommandList,
-                     uint32_t frameIndex,
-                     const Framebuffers *pFramebuffers,
-                     uint32_t width,
-                     uint32_t height,
-                     nvrhi::IBuffer *pUniformBuffer,
-                     const Params &params,
-                     bool traceReflections);
+    struct RenderInputs
+    {
+        nvrhi::ICommandList *pCommandList = nullptr;
+        uint32_t frameIndex = 0;
+        const Framebuffers *pFramebuffers = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        nvrhi::IBuffer *pUniformBuffer = nullptr;
+        const Params *pParams = nullptr;
+        bool traceReflections = false;
+        bool debugShowGodRays = false;
+    };
+
+    bool RenderInput(const RenderInputs &inputs);
 
     // The reflected half of the frame's block (the legacy :1022-1028): the passIndex 1 accumulation
     // over the reflected/refracted segments the coordinator's reflect/refract block just wrote into
@@ -476,6 +482,7 @@ private:
         // RenderReflections. The wraps and sets above stay valid across the reflect/refract block
         // in between; this flag is what keeps the second call safe against a missing input call.
         bool reflectionsPending = false;
+        bool halfResLightShafts = false;
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
@@ -531,7 +538,25 @@ private:
                               const Target &target,
                               uint32_t groupsX,
                               uint32_t groupsY,
-                              bool volumeActive);
+                              bool volumeActive,
+                              bool halfRes);
+    static void ClearFilteredGodRaysDirect(nvrhi::ICommandList *pCommandList, const Target &target);
+    void RecordVolumeShaftsDispatch(nvrhi::ICommandList *pCommandList,
+                                    uint32_t frameIndex,
+                                    const Target &target,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    bool halfRes);
+    void RecordSunPrimaryAndFilter(const RenderInputs &inputs,
+                                   const Target &target,
+                                   bool halfRes,
+                                   bool sunGodRaysActive,
+                                   bool reflectionsFollow);
+    bool PrepareActiveRenderSets(const RenderInputs &inputs, Target &target);
+    bool RecordActiveRenderInput(const RenderInputs &inputs,
+                                 Target &target,
+                                 bool sunGodRaysActive,
+                                 bool volumeShaftsActive);
 
     // Set 0: builds (or rebuilds, when either pointer changed) the shadow map set. Returns false
     // when no valid shadow map was set.
@@ -638,7 +663,9 @@ private:
     nvrhi::TextureHandle lightShaftBlurTextures[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle lightShaftHistorySets[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle lightShaftBlurSets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BindingSetHandle lightShaftBlurVSets[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle lightShaftFilterSets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BindingSetHandle lightShaftFilterHalfSets[MAX_FRAMES_IN_FLIGHT];
     uint32_t lightShaftHistoryWidth = 0;
     uint32_t lightShaftHistoryHeight = 0;
     bool lightShaftHistoryCleared = false;

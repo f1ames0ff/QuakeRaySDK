@@ -978,7 +978,7 @@ FRAMEBUFFERS = {
     "ScreenEmisRT"                      : (PACKED_E5, CHANNELS_RGB,  0),
     "ScreenEmission"                    : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT),
     "GodRays"                           : (PACKED_E5, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_2),
-    "GodRaysFiltered"                   : (FLOAT16,   CHANNELS_RGBA, 0),
+    "GodRaysFiltered"                   : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_USAGE_TRANSFER),
     "BloomInput"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_USAGE_TRANSFER),
     "Bloom_Mip1"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_2  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
     "Bloom_Mip2"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_4  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),

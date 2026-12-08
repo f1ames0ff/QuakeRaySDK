@@ -209,7 +209,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     lightLists[listBase] = count;
 
     float sun = 0.0;
-    if (params.sunEnabled != 0 && dot(params.sunDirection.xyz, params.sunDirection.xyz) > 0.000001)
+    if (params.sunEnabled == 1u && dot(params.sunDirection.xyz, params.sunDirection.xyz) > 0.000001)
     {
         uint slot;
         InterlockedAdd(rayCounter[0], 1u, slot);

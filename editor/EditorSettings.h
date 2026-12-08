@@ -300,6 +300,7 @@ struct EditorRenderSettings
     // key gets. The colour starts white because that is the engine's own default
     // for a level whose file carries no `color:` key, so the preview of such a
     // level is the fog the game shows rather than a black one.
+    bool fogEnabled = false;
     float fogColor[3] = { 1.0f, 1.0f, 1.0f };
     float fogDensity = 0.0f;
     float fogSkyBlend = 0.0f;

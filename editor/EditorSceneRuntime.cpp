@@ -1087,8 +1087,8 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
     if (result.read.hasFog)
     {
         std::copy_n(result.read.fog.color, 3, settings.fogColor);
-        settings.fogDensity =
-            result.read.fog.enabled ? std::max(0.0f, result.read.fog.density) : 0.0f;
+        settings.fogDensity = std::max(0.0f, result.read.fog.density);
+        settings.fogEnabled = result.read.fog.enabled && settings.fogDensity > 0.0f;
     }
 
     if (result.read.hasLights)
