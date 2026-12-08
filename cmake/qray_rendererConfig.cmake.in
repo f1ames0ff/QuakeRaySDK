@@ -19,6 +19,13 @@ include("${CMAKE_CURRENT_LIST_DIR}/qray_rendererTargets.cmake")
 
 set_property(TARGET qray::renderer APPEND PROPERTY INTERFACE_LINK_LIBRARIES nvrhi_vk nvrhi)
 
+if(TARGET qray::audio)
+    if(NOT TARGET OpenAL::OpenAL)
+        find_dependency(OpenAL)
+    endif()
+    set_property(TARGET qray::audio APPEND PROPERTY INTERFACE_LINK_LIBRARIES OpenAL::OpenAL)
+endif()
+
 if(WIN32)
     if(NOT TARGET qray::ffx)
         add_library(qray::ffx UNKNOWN IMPORTED)

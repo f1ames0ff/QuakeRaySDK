@@ -54,7 +54,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build clang clang-tidy cppcheck ccache \
-            glslang-tools libvulkan-dev libx11-dev \
+            glslang-tools libvulkan-dev libx11-dev libopenal-dev \
             python3 python3-pip curl unzip tar ca-certificates
           python3 -m pip install --break-system-packages --only-binary :all: \
             ruff==0.17.6 lizard==1.26.1 pygments==2.21.0 pathspec==1.1.1
@@ -156,6 +156,7 @@ jobs:
             -DQR_NVRHI_SOURCE_DIR="$QR_NVRHI_DIR" \
             -DQR_FFX_VK_SO="$PWD/build/quality/ffx/libamd_fidelityfx_vk.so" \
             -DQR_DXC="$QR_DXC" \
+            -DQR_BUILD_AUDIO=ON \
             -DQR_BUILD_TESTS=ON \
             -DQR_ENABLE_SANITIZERS=ON
           cmake --build build/quality --parallel 4

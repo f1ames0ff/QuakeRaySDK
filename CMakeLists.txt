@@ -40,6 +40,8 @@ endif()
 
 set(renderer_CXX_STANDARD 20)
 
+option(QR_BUILD_AUDIO "Build the QuakeRaySDK OpenAL Soft acoustics/HRTF library" ON)
+
 # The renderer source + public headers + shaders live in this folder.
 set(renderer_PUBLIC_HEADERS
     Include/qray/qray.h
@@ -983,10 +985,91 @@ else()
     target_link_libraries(renderer PRIVATE qray_ffx)
 endif()
 
+if(QR_BUILD_AUDIO)
+    if(NOT TARGET OpenAL::OpenAL)
+        find_package(OpenAL QUIET)
+    endif()
+    if(TARGET OpenAL::OpenAL)
+        set(QRAY_AUDIO_PUBLIC_HEADERS
+            Include/qray/audio_acoustics.h
+            Include/qray/audio_device.h
+            Include/qray/audio_efx.h)
+        set(QRAY_AUDIO_SOURCES
+            Source/Audio/AudioAcoustics.c
+            Source/Audio/AudioDevice.c
+            Source/Audio/AudioEfx.c)
+        add_library(qray_audio STATIC
+            ${QRAY_AUDIO_SOURCES}
+            ${QRAY_AUDIO_PUBLIC_HEADERS})
+        add_library(qray::audio ALIAS qray_audio)
+        target_compile_features(qray_audio PUBLIC c_std_11)
+        target_include_directories(qray_audio PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+        target_link_libraries(qray_audio
+            PUBLIC $<BUILD_INTERFACE:OpenAL::OpenAL>
+            PRIVATE $<$<NOT:$<BOOL:${WIN32}>>:m>)
+        if(MSVC)
+            target_compile_options(qray_audio PRIVATE /W4)
+        else()
+            target_compile_options(qray_audio PRIVATE -Wall -Wextra)
+        endif()
+
+        if(QR_BUILD_TESTS)
+            add_executable(qray_audio_tests Tests/AudioTests.c)
+            target_compile_features(qray_audio_tests PRIVATE c_std_11)
+            target_link_libraries(qray_audio_tests PRIVATE
+                qray_audio
+                $<$<NOT:$<BOOL:${WIN32}>>:m>)
+            if(MSVC)
+                target_compile_options(qray_audio_tests PRIVATE /W4)
+            else()
+                target_compile_options(qray_audio_tests PRIVATE -Wall -Wextra)
+            endif()
+            add_custom_command(TARGET qray_audio_tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory
+                    "$<TARGET_FILE_DIR:qray_audio_tests>/hrtf"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${CMAKE_CURRENT_SOURCE_DIR}/Assets/audio/quakeray-neutral.mhr"
+                    "$<TARGET_FILE_DIR:qray_audio_tests>/hrtf/quakeray-neutral.mhr")
+            if(WIN32 AND TARGET OpenAL)
+                add_custom_command(TARGET qray_audio_tests POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "$<TARGET_FILE:OpenAL>"
+                        "$<TARGET_FILE_DIR:qray_audio_tests>")
+            endif()
+            add_test(NAME qray_audio_tests COMMAND qray_audio_tests)
+            set_tests_properties(qray_audio_tests PROPERTIES
+                TIMEOUT 60
+                ENVIRONMENT "ALSOFT_DRIVERS=null")
+        endif()
+    else()
+        message(STATUS "QuakeRaySDK: OpenAL::OpenAL not found; skipping qray_audio")
+    endif()
+endif()
+
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
 set(QRAY_RENDERER_VERSION "0.70.1")
+
+if(TARGET qray_audio)
+    install(TARGETS qray_audio
+        EXPORT qray_rendererTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    install(FILES
+        Include/qray/audio_acoustics.h
+        Include/qray/audio_device.h
+        Include/qray/audio_efx.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
+    if(DEFINED CMAKE_INSTALL_DATADIR)
+        install(FILES Assets/audio/quakeray-neutral.mhr
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/quakeray/hrtf)
+    endif()
+endif()
 
 if(WIN32)
     install(TARGETS renderer
