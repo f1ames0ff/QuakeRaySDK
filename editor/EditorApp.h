@@ -28,6 +28,7 @@
 #include <qray/qray.h>
 
 #include "Assets.h"
+#include "EditorDismember.h"
 #include "EditorDecorations.h"
 #include "EditorGizmo.h"
 #include "EditorLightSelection.h"
@@ -66,6 +67,7 @@ public:
         Light,
         Effects,
         Particles,
+        Physics,
         Decorations,
     };
 
@@ -281,6 +283,8 @@ private:
     bool SaveMaterialsSession();
     bool SaveLevelLightsSession();
     bool SaveModelsSession();
+    bool SaveModifiedSessionFiles(bool writeMaterials, bool levelChanged, bool modelsChanged,
+                                  bool systemChanged, bool dismemberChanged);
     bool ApplySession();
     void DiscardSession();
     void RequestExit();
@@ -631,6 +635,37 @@ private:
     void DrawParticleEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam,
                                           bool showWorldExtras);
     void HandleParticleModePick(const EditorFacePick &facePick);
+    void EnsurePhysicsPreviewReady();
+    void EnsurePhysicsEvalFresh();
+    void SyncPhysicsPresetForCurrentModel();
+    void MarkPhysicsPresetEdited();
+    void AdvancePhysicsPreview(float deltaSeconds);
+    void DrawPhysicsEditorPanel();
+    void DrawPhysicsModelBrowserSection();
+    void DrawPhysicsPresetPreviewSection();
+    void DrawPhysicsCutListSection();
+    void DrawSelectedPhysicsCutInspector();
+    bool DrawSelectedCutClipboardActions(EditorCutPlaneDef &cut);
+    bool DrawSelectedCutParentCombo(EditorCutPlaneDef &cut);
+    void DrawPhysicsEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam);
+    bool HandlePhysicsViewportMouseButton(const EditorEvent &event);
+    bool TryBeginPhysicsGizmoDrag(const EditorEvent &event);
+    bool TryPlaceClickCutAtCursor(const EditorEvent &event);
+    bool TrySelectPhysicsCutAtCursor(const EditorEvent &event);
+    bool UpdatePhysicsGizmoDrag(float cursorX, float cursorY);
+    void FinishPhysicsGizmoDrag(bool kept);
+    void UpdatePhysicsGizmoHover(float cursorX, float cursorY, bool uiWantsMouse);
+    void UploadPhysicsPreviewModel(const float worldCenter[3], float scale,
+                                   const float rotation[3][3], uint32_t cluster);
+    void LoadDismemberSession();
+    bool SaveDismemberSession();
+    bool HasUnsavedDismemberChanges() const;
+    void ResetPhysicsRuntimeResources();
+    const EditorDismemberPreset *FindActiveOrBaseDismemberPreset(const std::string &modelPath) const;
+    void CopyPhysicsPreset();
+    void PastePhysicsPreset();
+    void ResetCurrentPhysicsPresetToBaseline();
+    void TriggerPhysicsDropSimulation();
     void DrawDecorationsEditorPanel();
     void DrawDecorationCatalogSection();
     void DrawDecorationCatalogList();
@@ -948,6 +983,8 @@ private:
     // section is qray.backup_lights.yaml's previous generation. --models names qray.models.yaml.
     std::string m_materialsOverride;
     std::string m_lightsOverride;
+    std::string m_physicsModelOverride;
+    int32_t m_physicsCutOverride = -1;
     std::string m_modelsOverride;
     EditorSessionPaths m_sessionPaths;
     EditorMaterialsDocument m_materialsDocument;
@@ -1067,6 +1104,99 @@ private:
     float m_grabLoggedPosition[3] = {};
     ParticleGizmoState m_particleGizmo;
 
+    struct PhysicsPreviewPose
+    {
+        const float *worldCenter = nullptr;
+        const float (*rotation)[3] = nullptr;
+        uint32_t cluster = 0;
+        float scale = 1.0f;
+    };
+    struct PhysicsCutParentTransform
+    {
+        float pivot[3] = {};
+        float angles[3] = {};
+        float offset[3] = {};
+        bool hasSim = false;
+    };
+    struct PhysicsSimPiece
+    {
+        float offset[3] = {};
+        float velocity[3] = {};
+        float angles[3] = {};
+        float angVel[3] = {};
+        float localMinZOffset = -4.0f;
+        bool sleeping = false;
+    };
+    void AdvancePhysicsSimPieces(float dt);
+    float ComputeSimPieceMinRelZ(const EditorSlicedPiece &pc, const PhysicsSimPiece &sp) const;
+    void ResolveSimPieceFloorBounce(const EditorSlicedPiece &pc, float floorZ,
+                                    PhysicsSimPiece &sp);
+    void EnsurePhysicsPreviewTextures();
+    QrMaterial ResolvePhysicsClayMaterial(int32_t texIndex) const;
+    void TransformPhysicsPieceVerts(const EditorSlicedPiece &pc, const PhysicsSimPiece *sp,
+                                    uint32_t cluster, std::vector<QrVertex> &verts) const;
+    void UploadPhysicsPieceSubMeshes(size_t pieceIdx, size_t skinIdx,
+                                     const PhysicsPreviewPose &pose,
+                                     std::vector<QrVertex> &meterVertices);
+    void UploadPhysicsPieceCap(size_t pieceIdx, const PhysicsPreviewPose &pose,
+                               std::vector<QrVertex> &meterVertices);
+    PhysicsCutParentTransform ResolvePhysicsCutParentTransform(size_t cutIdx) const;
+    static void ApplyCutParentPoint(const PhysicsCutParentTransform &xf, const float localPos[3],
+                                    float outLocal[3]);
+    void DrawPhysicsSelectedCutQuad(ImDrawList *drawList, const EditorCameraBasis &cam,
+                                    const PhysicsCutParentTransform &parentXf,
+                                    const PhysicsPreviewPose &pose) const;
+    void DrawPhysicsSelectedCutSeams(ImDrawList *drawList, const EditorCameraBasis &cam,
+                                     const PhysicsCutParentTransform &parentXf,
+                                     const PhysicsPreviewPose &pose) const;
+    struct PhysicsEditorState
+    {
+        EditorDismemberDocument baseDoc;
+        EditorDismemberDocument activeDoc;
+        std::string basePath;
+        std::vector<EditorDismemberPreset> baseModPresets;
+        std::vector<EditorDismemberPreset> activePresets;
+        std::vector<EditorDismemberPreset> baselinePresets;
+        EditorDismemberPreset workingPreset;
+        EditorDismemberPreset presetClipboard;
+        bool hasPresetClipboard = false;
+        EditorCutPlaneDef cutClipboard;
+        bool hasCutClipboard = false;
+        int32_t selectedCut = -1;
+        bool gizmoLocalSpace = true;
+        char modelSearch[64] = {};
+        bool filterCharactersOnly = true;
+        bool filterUnconfiguredOnly = false;
+        float explodeAmount = 14.0f;
+        EditorDismemberPreviewZone previewZone = EditorDismemberPreviewZone::AllCuts;
+        bool playAnim = false;
+        float animAccumulator = 0.0f;
+        bool greyLighting = false;
+        bool highlightSelected = true;
+        bool clickToCutMode = false;
+        bool evalDirty = true;
+        std::string evalKey;
+        EditorDismemberEvalResult cachedEval;
+        EditorTransformGizmo gizmo;
+        float dragStartScale = 1.0f;
+        float dragStartRotation[3][3] = {};
+        float dragStartPos[3] = {};
+        float dragStartNormal[3] = {};
+        float dragStartRotDeg[3] = {};
+        float dragPrevRotDeg[3] = {};
+        bool dragStartHasRot = false;
+        float dragStartBasisLocal[3][3] = {};
+        bool orbitPressWasClick = false;
+        float orbitPressCursor[2] = {};
+        int32_t meatCapTextureIndex = -1;
+        int32_t greyClayTextureIndex = -1;
+        bool simActive = false;
+        float simElapsed = 0.0f;
+        float simFloorZ = -24.0f;
+        std::vector<PhysicsSimPiece> simPieces;
+        uint64_t loggedPhysicsLayout = 0;
+    };
+    PhysicsEditorState m_physics;
     int32_t m_selectedDecoration = -1;
     int32_t m_hoverDecoration = -1;
     bool m_decorPlacing = false;

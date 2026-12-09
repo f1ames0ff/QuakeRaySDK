@@ -38,6 +38,8 @@ struct EditorSessionPaths
     std::string materialsBackup;
     std::string lights;
     std::string lightsBackup;
+    std::string dismember;
+    std::string dismemberBackup;
     std::string models;
     std::string modelsBackup;
     // The level section the lights file is keyed by: the map's base name without its extension,

@@ -168,6 +168,7 @@ jobs:
             -DQR_BUILD_AUDIO=ON \
             -DQR_BUILD_DISMEMBER=ON \
             -DQR_BUILD_PHYSICS=ON \
+            -DQR_BUILD_EDITOR=ON \
             -DQR_BUILD_TESTS=ON \
             -DQR_ENABLE_SANITIZERS=ON
           cmake --build build/quality --parallel 4

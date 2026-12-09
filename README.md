@@ -32,19 +32,21 @@ textures, materials, and UI artwork stay in the host repository. The optional
 includes OBJ/BSP loading, archive mounting (`.pak`/`.pk3`/`.pkz`/`.zip`),
 pluggable `EditorFormatAdapter` hooks, meter conversion via `EditorSpatial`
 (`qrSetSpatialConvention` + 40 units/m boundary), picking, material/light/render
-authoring, local Vulkan AI PBR texture generation, and `EditorSceneRuntime`
+and `Physics` dismemberment cut-plane authoring with a shared 3D translate/rotate
+gizmo, local Vulkan AI PBR texture generation, and `EditorSceneRuntime`
 shared with runtime hosts.
 
-## Renderer highlights (`0.73.0`)
+## Renderer highlights (`0.74.0`)
 
 - **id Tech 8-inspired real-time lighting pipeline (default ON)**: cascaded world-space GPU Light Grid (15-axis OBB culling + power-weighted tail reservoir), 2-pass temporal/spatial Direct ReSTIR, cascaded + streaming local Irradiance Volumes, World Radiance Cache with same-frame warmup, 3-tier Final Gather GI, hybrid Hi-Z SSR/RT specular, Relief POM SSDO + contact shadows, single-pass Wronski transparency froxels, and multi-window Async Compute overlap; legacy cluster light-list/stats paths ship disabled by default (see [docs/idtech8-architecture.md](docs/idtech8-architecture.md)).
 - **Analytic 4K procedural sky, 3D LUT clouds & cosmic backdrops**: cached 256px spherical atmosphere LUTs, native 4K primary/reflection-ray sun, phased moon, starfield, and tilted-ring planets, prebaked 3D cloud noise LUTs + high-altitude cirrus, and cached procedural cosmic backdrops (Milky Way, Nebula Rift, Alien Void, Deep Galaxies).
 - **Modern materials, HDR & GPU effects**: native HDR output with wide-gamut tone mapping and brightness-scaled bloom, 3D froxel volumetric smoke, viewmodel-scale heat haze distortion and smooth-threshold weapon heat glow, GPU-physics particles (liquid blood optics, medium physics with decal-floor pass-through guard, liquid splashes, rain shatter), local-space moving-brush surface stains, dynamic-only and movable-brush projected decals, thin-sheet waterfalls & lock-free coplanar water normal smoothing, Relief POM, real-time SSS, and source-built AMD FSR 3.1.
 - **Host-independent rig, dismemberment & Jolt physics (`qray::dismember` / `qray::physics`)**: optional CPU modules providing `.qrig`/MD5 rig loading, generic vertex-animation SSDR rig baking, capped bounded-plane mesh slicing, dependency-free `qray.dismember.yaml` preset I/O, Jolt Physics ragdolls, dismembered chunk simulation, and wall-pinning parameterized via `QR_PhysicsCore_InitEx`.
+- **Standalone editor (`quakerayeditor`)**: interactive **Physics** tab for `.mdl`/`.qrig` dismemberment preset authoring, bounded cut-plane manipulation via the shared 3D translate/rotate gizmo, live capped mesh slicing preview, and `qray.dismember.yaml` session persistence.
 
 ## Package contents
 
-- Package version `0.73.0`; the independently versioned C ABI is
+- Package version `0.74.0`; the independently versioned C ABI is
   `QR_API_VERSION 1.10.0000`.
 - `Include/qray/qray.h` — public C ABI, `QR_API_VERSION 1.10.0000`.
 - `Include/qray/host_contract.h` — C++20 scene/frame/update/host/sidecar
