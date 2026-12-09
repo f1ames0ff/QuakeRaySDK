@@ -718,11 +718,11 @@ constexpr PresetTemplate kPresetTemplates[] = {
         EditorParticlePreset::QuakeRetroBlood, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE,
         42.0f, 0.0f, 32u, 80.0f, 220.0f, 2.2f, 4.0f, 1.00f, 0.0f, 5.0f, 8.0f,
         1.15f, 0.40f, 0.25f, 0.75f,
-        { 0.205f, 0.002f, 0.0015f, 1.0f }, { 0.110f, 0.0008f, 0.0005f, 1.0f },
+        { 0.205f, 0.0f, 0.0f, 1.0f }, { 0.110f, 0.0f, 0.0f, 1.0f },
         0.0f, 0.0f, true, true, false, false, false,
         { true, false, false, true, true, 1.45f, 2.0f, 1.20f, 5.0f, 0.16f, 0.65f },
         { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
-        { true, QR_SURFACE_STAIN_BLOOD, 6.5f, 0.45f, 0.85f, 0.0f, { 0.045f, 0.0015f, 0.0012f } },
+        { true, QR_SURFACE_STAIN_BLOOD, 6.5f, 0.55f, 0.85f, 0.0f, { 0.068f, 0.0f, 0.0f } },
     },
     {
         EditorParticlePreset::ElectricShortCircuit, QR_GPU_PARTICLE_RENDER_SPARK,

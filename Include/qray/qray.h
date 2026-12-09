@@ -42,7 +42,7 @@
     #define QR_ENUM_UINT32
 #endif
 
-#define QR_API_VERSION "1.09.0000"
+#define QR_API_VERSION "1.10.0000"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -496,6 +496,10 @@ typedef struct QrGeometryUploadInfo
     /* Per-material water parameters when QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT
        is set on water pass-through geometry. */
     QrWaterMaterialParams           waterParams;
+    /* Optional stable non-zero object ID grouping batches of a moving rigid
+       brush/entity for local-space surface stains (0 = static world space or
+       renderer-derived fallback for QR_GEOMETRY_TYPE_STATIC_MOVABLE). */
+    uint32_t                        stainObjectId;
     /* Optional rigid-mesh cache key (0 = standard per-upload geometry). When
        non-zero on QR_GEOMETRY_TYPE_DYNAMIC, the renderer caches the mesh into a
        resident BLAS on first sight and instances it via TLAS transform updates. */
@@ -1099,16 +1103,25 @@ QRAPI uint32_t QRCONV qrBuildLiquidSplashBursts(
     uint32_t                                maxBursts,
     QrParticleBurstInfo                     *pOutBursts);
 
+typedef enum QrDecalUploadFlagBits
+{
+    /* Project strictly onto dynamic non-brush meshes (monsters, ragdoll corpses, alias models)
+       instead of static world or decal-receiving brush surfaces. */
+    QR_DECAL_UPLOAD_DYNAMIC_ONLY_BIT = 1u << 0,
+} QrDecalUploadFlagBits;
+typedef QrFlags QrDecalUploadFlags;
+
 typedef struct QrDecalUploadInfo
 {
-    QrTransform     transform;
-    QrMaterial      material;
+    QrTransform         transform;
+    QrMaterial          material;
     /* 0.0f means default full opacity (1.0f) for zero-initialized structs;
        positive values scale decal alpha in (0, 1]. */
-    float           opacity;
+    float               opacity;
     /* Optional molten/incandescent emission heat in [0, 1]; 0.0f disables
        emission writes. */
-    float           emissiveHeat;
+    float               emissiveHeat;
+    QrDecalUploadFlags  flags;
 } QrDecalUploadInfo;
 
 QRAPI QrResult QRCONV qrUploadDecal(

@@ -306,6 +306,7 @@ private:
         nvrhi::ITexture *pongHfRef = nullptr;
         nvrhi::ITexture *drawGiDiffuseRef = nullptr;
         nvrhi::ITexture *drawSsdoRef = nullptr;
+        nvrhi::ITexture *drawPreFinalRef = nullptr;
         nvrhi::TextureHandle fluidFieldTex;
         nvrhi::TextureHandle fluidGeomTex;
         nvrhi::TextureHandle fluidOpticsTex;

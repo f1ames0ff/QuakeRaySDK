@@ -11,7 +11,7 @@ with [embedding.md](embedding.md) for a walkthrough and use
 The [host feature matrix](host-feature-matrix.md) links the focused guides for
 sun/god rays, lights/DTAL/NEE, GI/ReSTIR/denoiser and other frame blocks.
 
-Current API version: `QR_API_VERSION 1.09.0000`.
+Current API version: `QR_API_VERSION 1.10.0000`.
 
 The package is source-level: rebuild the host and SDK together when updating.
 `QR_API_VERSION`, `QR_SPATIAL_CONVENTION_VERSION` and the in/out
@@ -208,7 +208,7 @@ texture override conventions, color spaces and optional feature budgets. See
 | Function | Purpose |
 |---|---|
 | `qrBeginStaticGeometries` | Open a static world submission window. |
-| `qrUploadGeometry` | Upload static, static-movable or dynamic triangle geometry described by `QrGeometryUploadInfo`. |
+| `qrUploadGeometry` | Upload static, static-movable or dynamic triangle geometry described by `QrGeometryUploadInfo` (including optional `stainObjectId` for moving-brush local-space surface stains). |
 | `qrSubmitStaticGeometries` | Close the static window and build/update the static acceleration structures. |
 | `qrUpdateGeometryTransform` | Change the transform of stable static-movable or dynamic geometry. |
 | `qrUpdateGeometryTexCoords` | Patch one or more UV layers without re-uploading the mesh. |
@@ -223,7 +223,7 @@ lights and renderer-side matching remain coherent.
 |---|---|
 | `qrUploadRasterizedGeometry` | Upload `DEFAULT`, `SKY` or `SWAPCHAIN` raster geometry using the pipeline state in the payload. |
 | `qrUploadParticles` | Upload per-frame camera-facing or smoke particle points. |
-| `qrUploadDecal` | Upload a decal transform and material. |
+| `qrUploadDecal` | Upload a decal transform, material and optional `QrDecalUploadFlags` (including `QR_DECAL_UPLOAD_DYNAMIC_ONLY_BIT` to project strictly onto dynamic non-brush meshes). |
 | `qrUploadPortal` | Upload the two-sided transform data for a portal. |
 | `qrSetParticleProxyGate` | Control traced particle proxies behind reflection/refraction surfaces. `gate`: `0` force open, `1` automatic, `2` force closed; `glassParticles` enables proxy capture for the frame. |
 
@@ -420,7 +420,7 @@ retain these pointers after `qrDrawFrame`.
 |---|---|
 | `qrSpawnParticleBurst` | Queue a one-shot GPU particle burst (`QrParticleBurstInfo`) with world-collision (`RayQuery`) and optional vector-field flags (`SPARK`, `BILLBOARD`, `RETRO_SQUARE`, `DEBRIS_3D`, `LIQUID`). |
 | `qrUploadParticleEmitters` | Replace persistent GPU particle emitters (`QrParticleEmitterInfo`: continuous `spawnRate`, optional `lightStyleIndex` + `QrParticleLightStyleMode` sync `MODULATE`/`FLICKER_BURST`/`ON_LOW`/`ON_HIGH` driven by `lightStyleScales[]`). |
-| `qrResetGpuParticles` | Clear all active GPU particles and reset continuous emitter/light-style state accumulators. Call explicitly on map/scene transitions (`qrBeginStaticGeometries` preserves active particles and re-validates resting attachments against the updated static scene). |
+| `qrResetGpuParticles` | Clear all active GPU particles and reset continuous emitter/light-style state accumulators. Call explicitly on map/scene transitions (`qrBeginStaticGeometries` preserves active particles and surface stains and re-validates resting attachments against the updated static scene). |
 | `qrCreateVectorField` | Upload a 3D velocity LUT (`QrVectorFieldCreateInfo`, meters per second) into the GPU 3D atlas (up to 16 active `QrVectorField` handles). |
 | `qrDestroyVectorField` | Free a `QrVectorField` slot allocated by `qrCreateVectorField`. |
 | `qrSetVectorFieldVolumes` | Set up to `QR_MAX_VECTOR_FIELD_VOLUMES` (16) active oriented 3D vector field boxes (`LUT_3D`, `CURL_NOISE`, `VORTEX`, `POINT_FORCE`, `DIRECTIONAL`). |

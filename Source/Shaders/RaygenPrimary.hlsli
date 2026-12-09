@@ -433,7 +433,7 @@ void main()
     {
         const float stainLod = clamp(log2(max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
         float3 stainEmis;
-        applySurfaceStain(h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
+        applySurfaceStainForPayload(primaryPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
         h.vertexEmission += stainEmis;
     }
     if (globalUniform.glassBlur == 0u && 
@@ -731,7 +731,7 @@ void main()
         {
             const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
             float3 stainEmis;
-            applySurfaceStain(h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
+            applySurfaceStainForPayload(currentPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
             h.vertexEmission += stainEmis;
         }
 
@@ -1436,7 +1436,7 @@ void main()
         {
             const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
             float3 stainEmis;
-            applySurfaceStain(h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
+            applySurfaceStainForPayload(currentPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
             h.vertexEmission += stainEmis;
         }
 

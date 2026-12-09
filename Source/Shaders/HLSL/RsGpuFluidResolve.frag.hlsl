@@ -126,134 +126,12 @@ bool projectWorldToScreen(float3 worldPos, int2 renderMax, out float2 outUv, out
     return true;
 }
 
-float3 fluidLightCenter(const ShLightEncoded e, out float outRadius)
-{
-    outRadius = 0.025;
-    if (e.lightType == LIGHT_TYPE_SPHERE || e.lightType == LIGHT_TYPE_SPOT)
-    {
-        outRadius = max(abs(e.data_0.w), 0.025);
-        return e.data_0.xyz;
-    }
-    if (e.lightType == LIGHT_TYPE_TRIANGLE)
-    {
-        const float3 center = (e.data_0.xyz + e.data_1.xyz + e.data_2.xyz) / 3.0;
-        outRadius = max(max(length(e.data_0.xyz - center), length(e.data_1.xyz - center)),
-                        max(length(e.data_2.xyz - center), 0.025));
-        return center;
-    }
-    if (e.lightType == LIGHT_TYPE_TEXTURED_AREA)
-    {
-        const int numVerts = clamp(int(e.data_2.w), 0, 8);
-        float2 uvs[8];
-        uvs[0] = e.data_3.xy; uvs[1] = e.data_3.zw;
-        uvs[2] = e.data_4.xy; uvs[3] = e.data_4.zw;
-        uvs[4] = e.data_5.xy; uvs[5] = e.data_5.zw;
-        uvs[6] = e.data_6.xy; uvs[7] = e.data_6.zw;
-        float2 uvCenter = (float2)0.0;
-        for (int i = 0; i < numVerts; i++)
-        {
-            uvCenter += uvs[i];
-        }
-        uvCenter /= max(float(numVerts), 1.0);
-        outRadius = max(0.025, 0.5 * (length(e.data_0.xyz) + length(e.data_1.xyz)));
-        return e.data_2.xyz + e.data_0.xyz * uvCenter.x + e.data_1.xyz * uvCenter.y;
-    }
-    if (e.lightType == LIGHT_TYPE_DTAL_GROUP)
-    {
-        outRadius = max(e.data_1.w, 0.025);
-        return e.data_2.xyz;
-    }
-    return e.data_0.xyz;
-}
-
-void findTop2GridLights(const float3 worldPos, const float3 N,
-                        out bool outHas1, out float3 outDir1, out float3 outColor1, out float outAng1,
-                        out bool outHas2, out float3 outDir2, out float3 outColor2, out float outAng2)
-{
-    outHas1 = false;
-    outDir1 = float3(0.0, 0.0, 1.0);
-    outColor1 = (float3)0.0;
-    outAng1 = 0.0;
-
-    outHas2 = false;
-    outDir2 = float3(0.0, 0.0, 1.0);
-    outColor2 = (float3)0.0;
-    outAng2 = 0.0;
-
-    float score1 = 0.0;
-    float score2 = 0.0;
-
-    const int gridCell = q2GetLightGridCell(worldPos);
-    const uint gridCount = q2GetLightGridCount(gridCell);
-    if (gridCount == 0u)
-    {
-        return;
-    }
-
-    const uint count = min(gridCount, 16u);
-    for (uint i = 0u; i < count; i++)
-    {
-        const uint li = q2GetLightGridLight(gridCell, i);
-        if (li == uint(LIGHT_INDEX_NONE) ||
-            li < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
-            li >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount)
-        {
-            continue;
-        }
-
-        const ShLightEncoded e = lightSources[li];
-        if (e.lightType == LIGHT_TYPE_DIRECTIONAL || e.lightType == LIGHT_TYPE_NONE)
-        {
-            continue;
-        }
-
-        float r;
-        const float3 center = fluidLightCenter(e, r);
-        const float3 diff = center - worldPos;
-        const float dist2 = dot(diff, diff);
-        const float lum = dot(max(e.color, (float3)0.0), float3(0.2126, 0.7152, 0.0722));
-        const float score = lum * (r * r) / (dist2 + r * r + 0.01);
-        if (dist2 <= 1e-8)
-        {
-            continue;
-        }
-
-        const float3 dir = diff * rsqrt(dist2);
-        const float angRadius = clamp(r / max(8.0 * sqrt(dist2), 0.25), 0.001, 0.009);
-        const float nDotL = saturate(dot(N, dir)) * 0.8 + 0.2;
-        const float3 col = max(e.color, (float3)0.0) * (r * r / (dist2 + r * r + 0.04)) * nDotL;
-
-        if (score > score1)
-        {
-            score2 = score1;
-            outHas2 = outHas1;
-            outDir2 = outDir1;
-            outColor2 = outColor1;
-            outAng2 = outAng1;
-
-            score1 = score;
-            outHas1 = true;
-            outDir1 = dir;
-            outColor1 = col;
-            outAng1 = angRadius;
-        }
-        else if (score > score2)
-        {
-            score2 = score;
-            outHas2 = true;
-            outDir2 = dir;
-            outColor2 = col;
-            outAng2 = angRadius;
-        }
-    }
-}
-
 float3 evalGridDirectDiffuse(const float3 worldPos, const float3 N)
 {
     bool h1, h2;
     float3 d1, c1, d2, c2;
     float a1, a2;
-    findTop2GridLights(worldPos, N, h1, d1, c1, a1, h2, d2, c2, a2);
+    liquidFindTop2GridLights(worldPos, N, h1, d1, c1, a1, h2, d2, c2, a2);
     float3 sum = (float3)0.0;
     if (h1)
     {
@@ -531,9 +409,9 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     float3 gridDir1 = float3(0.0, 0.0, 1.0), gridCol1 = (float3)0.0;
     float3 gridDir2 = float3(0.0, 0.0, 1.0), gridCol2 = (float3)0.0;
     float gridAng1 = 0.0, gridAng2 = 0.0;
-    findTop2GridLights(worldPos, N,
-                       hasGrid1, gridDir1, gridCol1, gridAng1,
-                       hasGrid2, gridDir2, gridCol2, gridAng2);
+    liquidFindTop2GridLights(worldPos, N,
+                             hasGrid1, gridDir1, gridCol1, gridAng1,
+                             hasGrid2, gridDir2, gridCol2, gridAng2);
 
     const float3 groundDirect = q2UnpackRGBE(pongHfTex.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
     float3 groundIndirect = (float3)0.0;
@@ -750,7 +628,13 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
         }
     }
 
-    const float3 finalRgb = bodyRgb * (1.0 - F_eff) + reflRgb * F_eff + specRgb + lavaEmisRgb;
+    const float envReflWeight = (liquidKind == LIQUID_KIND_BLOOD) ? 0.0 : 1.0;
+    const float specWeight = (liquidKind == LIQUID_KIND_BLOOD) ? 0.0 : 1.0;
+    const float finalF = F_eff * envReflWeight;
+    const float3 finalRgb = bodyRgb * (1.0 - finalF) +
+                            reflRgb * finalF +
+                            specRgb * specWeight +
+                            lavaEmisRgb;
     const float coverage = smoothstep(kFluidThreshold - kFluidEdgeSoft, kFluidThreshold + kFluidEdgeSoft, D);
     const float avgTrans = dot(transmittance, float3(0.3333333, 0.3333333, 0.3333333));
 

@@ -33,6 +33,7 @@
 #include "RHI/NvrhiRequirements.h"
 #include "RHI/RhiFrameContext.h"
 #include "RHI/RhiGpuParticlePass.h"
+#include "RHI/RhiSurfaceStainPass.h"
 #include "RHI/RhiTextureTable.h"
 #include "SpatialFrame.h"
 #include "Generated/ShaderCommonC.h"
@@ -434,7 +435,8 @@ void AppendSmokeQuadVerts(std::vector<ShVertex> &verts, std::vector<uint32_t> &i
     indices.insert(indices.end(), { base, base + 1u, base + 2u, base, base + 2u, base + 3u });
 }
 
-void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r, bool includeLavaCrust = false)
+void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r, bool includeLavaCrust = false,
+                         uint32_t portalIndex = 0u)
 {
     // 4-vertex horizontal floor at y = 0 (X/Z spanning [-10, +10] in Y-up camera space),
     // plus an optional opaque lava surface at y = 2 (x in [4, 8], z in [-4, 4]).
@@ -461,6 +463,7 @@ void BuildSmokeFloorGeom(nvrhi::IDevice *dev, SmokeSceneResources &r, bool inclu
     gi.baseIndexIndex = 0u;
     gi.prevBaseVertexIndex = UINT32_MAX;
     gi.clusterOverride = 2u;
+    gi.portalIndex = portalIndex;
     gi.materialColors[0][0] = 0.08f;
     gi.materialColors[0][1] = 0.42f;
     gi.materialColors[0][2] = 0.10f;
@@ -1267,6 +1270,199 @@ void VerifySurfaceShadowCase(nvrhi::IDevice *dev,
     shadowPass.ReleaseTargets();
 }
 
+void UploadRetroLiquidPreFinal(nvrhi::IDevice *dev, const SurfaceShadowTestResources &res)
+{
+    std::vector<uint16_t> preFinalData(64u * 64u * 4u, 0u);
+    for (uint32_t y = 0u; y < 64u; y++)
+    {
+        for (uint32_t x = 0u; x < 64u; x++)
+        {
+            const bool litHalf = (x < 32u);
+            const size_t base = (size_t(y) * 64u + x) * 4u;
+            preFinalData[base + 0u] = FloatToHalf(litHalf ? 0.32f : 0.004f);
+            preFinalData[base + 1u] = FloatToHalf(litHalf ? 0.30f : 0.004f);
+            preFinalData[base + 2u] = FloatToHalf(litHalf ? 0.28f : 0.004f);
+            preFinalData[base + 3u] = FloatToHalf(1.0f);
+        }
+    }
+    auto pfCmd = dev->createCommandList();
+    pfCmd->open();
+    pfCmd->writeTexture(res.preFinalTex, 0u, 0u, preFinalData.data(), 64u * 4u * sizeof(uint16_t));
+    pfCmd->close();
+    dev->executeCommandList(pfCmd);
+    dev->waitForIdle();
+}
+
+void ReadbackAndVerifyRetroLiquidBlood(nvrhi::IDevice *dev, const SmokeSceneResources &r)
+{
+    nvrhi::TextureDesc colStageDesc = r.color0->getDesc();
+    colStageDesc.isRenderTarget = false;
+    colStageDesc.keepInitialState = false;
+    auto colStage = dev->createStagingTexture(colStageDesc, nvrhi::CpuAccessMode::Read);
+    auto copyCmd = dev->createCommandList();
+    copyCmd->open();
+    copyCmd->copyTexture(colStage, nvrhi::TextureSlice(), r.color0, nvrhi::TextureSlice());
+    copyCmd->close();
+    dev->executeCommandList(copyCmd);
+    dev->waitForIdle();
+
+    size_t pitch = 0;
+    const auto *px = static_cast<const uint8_t *>(
+        dev->mapStagingTexture(colStage, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    Require(px != nullptr, "map retro liquid blood color0");
+
+    double leftSumR = 0.0, leftSumG = 0.0, leftSumB = 0.0, leftSumLum = 0.0, rightSumLum = 0.0;
+    uint32_t leftCnt = 0u, rightCnt = 0u;
+    for (uint32_t y = 0u; y < 64u; y++)
+    {
+        const auto *row = reinterpret_cast<const uint16_t *>(px + y * pitch);
+        for (uint32_t x = 0u; x < 64u; x++)
+        {
+            const float rC = HalfToFloat(row[x * 4u + 0u]);
+            const float gC = HalfToFloat(row[x * 4u + 1u]);
+            const float bC = HalfToFloat(row[x * 4u + 2u]);
+            Require(std::isfinite(rC) && std::isfinite(gC) && std::isfinite(bC) &&
+                        rC >= 0.0f && gC >= 0.0f && bC >= 0.0f,
+                    "retro liquid blood pixel must be finite non-negative");
+            const float maxC = std::max(rC, std::max(gC, bC));
+            if (maxC <= 1e-5f)
+            {
+                continue;
+            }
+            const float lum = rC * 0.2126f + gC * 0.7152f + bC * 0.0722f;
+            if (x < 30u)
+            {
+                leftSumR += double(rC);
+                leftSumG += double(gC);
+                leftSumB += double(bC);
+                leftSumLum += double(lum);
+                leftCnt++;
+            }
+            else if (x > 33u)
+            {
+                rightSumLum += double(lum);
+                rightCnt++;
+            }
+        }
+    }
+    dev->unmapStagingTexture(colStage);
+
+    Require(leftCnt > 0u && rightCnt > 0u,
+            "both lit and shadowed halves must draw retro_liquid_blood");
+    const double leftMeanR = leftSumR / double(leftCnt);
+    const double leftMeanG = leftSumG / double(leftCnt);
+    const double leftMeanB = leftSumB / double(leftCnt);
+    const double leftMeanLum = leftSumLum / double(leftCnt);
+    const double rightMeanLum = rightSumLum / double(rightCnt);
+    std::cout << "qray_gpu_particles_smoke [retro_liquid_blood]: leftCnt=" << leftCnt
+              << " leftMeanR=" << leftMeanR << " leftMeanLum=" << leftMeanLum
+              << " rightCnt=" << rightCnt << " rightMeanLum=" << rightMeanLum << '\n';
+    Require(leftMeanR > leftMeanG * 4.0 && leftMeanR > leftMeanB * 4.0,
+            "lit retro liquid blood stays pure dark crimson");
+    Require(leftMeanLum < 0.15,
+            "lit retro liquid blood absorbs bright stone rather than glowing like confetti");
+    Require(rightMeanLum < leftMeanLum * 0.15 && rightMeanLum < 0.005,
+            "shadowed retro liquid blood stays genuinely dark on shadowed floor");
+}
+
+void VerifyRetroLiquidBloodMaterial(nvrhi::IDevice *dev,
+                                    qray::rhi::RhiFrameContext &frameCtx,
+                                    qray::rhi::RhiTextureTable &texTable,
+                                    const qray::RhiGpuParticlePass::CreateInfo &ci,
+                                    const SmokeSceneResources &r)
+{
+    qray::RhiGpuParticlePass pass;
+    Require(pass.Create(ci), "Create retro liquid blood pass");
+    pass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
+
+    SurfaceShadowTestResources res;
+    CreateSurfaceShadowTestResources(dev, res);
+    UploadRetroLiquidPreFinal(dev, res);
+
+    const uint32_t restFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                               QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT |
+                               QR_GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE_BIT;
+    std::array<qray::RhiGpuParticlePass::SpawnSubmission, 2> bloodSpawns = {
+        MakeModeBurst(QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, -1.2f, 0.30f, -2.5f, restFlags),
+        MakeModeBurst(QR_GPU_PARTICLE_RENDER_RETRO_SQUARE,  1.2f, 0.30f, -2.5f, restFlags),
+    };
+    for (auto &sub : bloodSpawns)
+    {
+        sub.burst.count = 16u;
+        sub.burst.sizeStartMin = 0.35f;
+        sub.burst.sizeStartMax = 0.35f;
+        sub.burst.emission = 0.0f;
+        sub.burst.stain.kind = QR_SURFACE_STAIN_BLOOD;
+        sub.burst.colorStart = { { 0.068f, 0.0f, 0.0f, 1.0f } };
+        sub.burst.colorEnd = { { 0.022f, 0.0f, 0.0f, 1.0f } };
+    }
+
+    qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
+    vb.staticVertices = r.staticVerts;
+    vb.dynamicVertices = r.dynamicDummy;
+    vb.staticIndices = r.staticIndices;
+    vb.dynamicIndices = r.indexDummy;
+    vb.geometryInstances = r.geomInstances;
+    vb.geometryInstancesMatchPrev = r.matchPrev;
+    vb.previousDynamicVertices = r.dynamicDummy;
+    vb.previousDynamicIndices = r.indexDummy;
+
+    for (int step = 0; step < 18; step++)
+    {
+        const uint32_t fi = uint32_t(step % qray::MAX_FRAMES_IN_FLIGHT);
+        frameCtx.BeginSlot(fi);
+        nvrhi::ICommandList *cmd = frameCtx.GetCommandList(fi);
+        texTable.TrackPendingTextures(cmd);
+        if (step == 0)
+        {
+            cmd->clearTextureFloat(r.color0, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearTextureFloat(r.color1, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearDepthStencilTexture(r.depthTex, nvrhi::AllSubresources, true, 1.0f, false, 0u);
+        }
+        qray::RhiGpuParticlePass::SimInputs si = {};
+        si.frameIndex = fi;
+        si.pUniformBuffer = res.shadowUniform;
+        si.pTopLevel = r.tlas;
+        si.vertexData = vb;
+        si.pSpawns = step == 0 ? bloodSpawns.data() : nullptr;
+        si.spawnCount = step == 0 ? 2u : 0u;
+        si.dt = 0.03f;
+        si.time = float(step) * 0.03f;
+        si.worldUp[1] = 1.0f;
+        si.enableCollision = true;
+        Require(pass.Simulate(cmd, si), "retro liquid blood Simulate");
+
+        if (step == 17)
+        {
+            qray::RhiGpuParticlePass::RenderInputs ri = {};
+            ri.frameIndex = fi;
+            ri.pFramebuffer = r.framebuffer;
+            ri.pDepthTexture = r.depthTex;
+            ri.pDepthWorldTexture = res.depthWorldTex;
+            ri.pPreFinalTexture = res.preFinalTex;
+            ri.pPingLfShTexture = r.pingSh;
+            ri.pPingLfCocgTexture = r.pingCocg;
+            ri.pPongHfTexture = res.pongHfTex;
+            ri.pGiDiffuseTexture = res.giDiffTex;
+            ri.pSsdoTexture = res.ssdoTex;
+            ri.pUniformBuffer = res.shadowUniform;
+            ri.pTopLevel = r.tlas;
+            ri.pLightSet = r.lightSet;
+            ri.pRayStatsSet = r.rayStatsSet;
+            ri.pViewProj = res.viewProj;
+            ri.width = 64u;
+            ri.height = 64u;
+            ri.color0Format = nvrhi::Format::RGBA16_FLOAT;
+            ri.color1Format = nvrhi::Format::RGBA16_FLOAT;
+            Require(pass.Render(cmd, ri), "retro liquid blood Render");
+        }
+        frameCtx.EndSlot(fi);
+    }
+    dev->waitForIdle();
+    ReadbackAndVerifyRetroLiquidBlood(dev, r);
+    pass.ReleaseTargets();
+}
+
 struct MediumTestSpec
 {
     float x = 0.0f;
@@ -1331,6 +1527,129 @@ std::vector<qray::RhiGpuParticlePass::ShGpuParticle> ReadbackParticlePool(
     std::vector<qray::RhiGpuParticlePass::ShGpuParticle> out(mapped, mapped + count);
     dev->unmapBuffer(poolStage);
     return out;
+}
+
+void VerifyImpactStainKillAndClear(nvrhi::IDevice *dev,
+                                   qray::rhi::RhiFrameContext &frameCtx,
+                                   qray::rhi::RhiTextureTable &texTable,
+                                   const qray::RhiGpuParticlePass::CreateInfo &ci,
+                                   const SmokeSceneResources &r)
+{
+    qray::RhiGpuParticlePass pass;
+    Require(pass.Create(ci), "Create impact kill pass");
+    pass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
+
+    SurfaceShadowTestResources res;
+    CreateSurfaceShadowTestResources(dev, res);
+
+    qray::RhiGpuParticlePass::SpawnSubmission impactBurst = MakeModeBurst(
+        QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, -1.2f, 0.30f, -2.5f,
+        QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_KILL_ON_COLLISION_BIT |
+            QR_GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE_BIT);
+    impactBurst.burst.count = 16u;
+    impactBurst.burst.sizeStartMin = 0.35f;
+    impactBurst.burst.sizeStartMax = 0.35f;
+    impactBurst.burst.emission = 0.0f;
+    impactBurst.burst.stain.kind = QR_SURFACE_STAIN_BLOOD;
+    impactBurst.burst.colorStart = { { 0.068f, 0.0f, 0.0f, 1.0f } };
+    impactBurst.burst.colorEnd = { { 0.022f, 0.0f, 0.0f, 1.0f } };
+
+    qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
+    vb.staticVertices = r.staticVerts;
+    vb.dynamicVertices = r.dynamicDummy;
+    vb.staticIndices = r.staticIndices;
+    vb.dynamicIndices = r.indexDummy;
+    vb.geometryInstances = r.geomInstances;
+    vb.geometryInstancesMatchPrev = r.matchPrev;
+    vb.previousDynamicVertices = r.dynamicDummy;
+    vb.previousDynamicIndices = r.indexDummy;
+
+    for (int step = 0; step < 18; step++)
+    {
+        const uint32_t fi = uint32_t(step % qray::MAX_FRAMES_IN_FLIGHT);
+        frameCtx.BeginSlot(fi);
+        nvrhi::ICommandList *cmd = frameCtx.GetCommandList(fi);
+        texTable.TrackPendingTextures(cmd);
+        if (step == 0)
+        {
+            cmd->clearTextureFloat(r.color0, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearTextureFloat(r.color1, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearDepthStencilTexture(r.depthTex, nvrhi::AllSubresources, true, 1.0f, false, 0u);
+        }
+        qray::RhiGpuParticlePass::SimInputs si = {};
+        si.frameIndex = fi;
+        si.pUniformBuffer = res.shadowUniform;
+        si.pTopLevel = r.tlas;
+        si.vertexData = vb;
+        si.pSpawns = step == 0 ? &impactBurst : nullptr;
+        si.spawnCount = step == 0 ? 1u : 0u;
+        si.dt = 0.03f;
+        si.time = float(step) * 0.03f;
+        si.worldUp[1] = 1.0f;
+        si.enableCollision = true;
+        Require(pass.Simulate(cmd, si), "impact kill Simulate");
+
+        if (step == 17)
+        {
+            qray::RhiGpuParticlePass::RenderInputs ri = {};
+            ri.frameIndex = fi;
+            ri.pFramebuffer = r.framebuffer;
+            ri.pDepthTexture = r.depthTex;
+            ri.pDepthWorldTexture = res.depthWorldTex;
+            ri.pPreFinalTexture = res.preFinalTex;
+            ri.pPingLfShTexture = r.pingSh;
+            ri.pPingLfCocgTexture = r.pingCocg;
+            ri.pPongHfTexture = res.pongHfTex;
+            ri.pGiDiffuseTexture = res.giDiffTex;
+            ri.pSsdoTexture = res.ssdoTex;
+            ri.pUniformBuffer = res.shadowUniform;
+            ri.pTopLevel = r.tlas;
+            ri.pLightSet = r.lightSet;
+            ri.pRayStatsSet = r.rayStatsSet;
+            ri.pViewProj = res.viewProj;
+            ri.width = 64u;
+            ri.height = 64u;
+            ri.color0Format = nvrhi::Format::RGBA16_FLOAT;
+            ri.color1Format = nvrhi::Format::RGBA16_FLOAT;
+            Require(pass.Render(cmd, ri), "impact kill Render");
+        }
+        frameCtx.EndSlot(fi);
+    }
+    dev->waitForIdle();
+
+    const auto pool = ReadbackParticlePool(dev, pass);
+    for (uint32_t i = 0u; i < pool.size(); i++)
+    {
+        Require(pool[i].velAndLife[3] == 0.0f && pool[i].posAndAge[3] == 0.0f,
+                "Impact-killed blood particle must clear GPU pool slot on hit");
+    }
+
+    nvrhi::TextureDesc colStageDesc = r.color0->getDesc();
+    colStageDesc.isRenderTarget = false;
+    colStageDesc.keepInitialState = false;
+    auto colStage = dev->createStagingTexture(colStageDesc, nvrhi::CpuAccessMode::Read);
+    auto copyCmd = dev->createCommandList();
+    copyCmd->open();
+    copyCmd->copyTexture(colStage, nvrhi::TextureSlice(), r.color0, nvrhi::TextureSlice());
+    copyCmd->close();
+    dev->executeCommandList(copyCmd);
+    dev->waitForIdle();
+
+    size_t pitch = 0;
+    const auto *px = static_cast<const uint8_t *>(
+        dev->mapStagingTexture(colStage, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    Require(px != nullptr, "map impact kill color0");
+    for (uint32_t y = 0u; y < 64u; y++)
+    {
+        const auto *row = reinterpret_cast<const uint16_t *>(px + y * pitch);
+        for (uint32_t x = 0u; x < 64u; x++)
+        {
+            Require(HalfToFloat(row[x * 4u + 3u]) == 0.0f,
+                    "Impact-killed blood particle must draw zero alpha after collision");
+        }
+    }
+    dev->unmapStagingTexture(colStage);
+    pass.ReleaseTargets();
 }
 
 std::array<QrMediumVolume, 2> BuildSmokeTestMediumVolumes()
@@ -1488,6 +1807,105 @@ void RunMediumPhysicsTests(
 
     dev->waitForIdle();
     VerifyMediumLongStep(ReadbackParticlePool(dev, pass));
+}
+
+void VerifyDecalFloorBlocksPassThroughLiquid(
+    nvrhi::IDevice *dev,
+    qray::rhi::RhiFrameContext &frameCtx,
+    qray::rhi::RhiTextureTable &texTable,
+    qray::RhiGpuParticlePass &pass)
+{
+    SmokeSceneResources floorRes;
+    BuildSmokeFloorGeom(dev, floorRes, false, uint32_t(PORTAL_FLAG_RECEIVE_DECALS));
+
+    nvrhi::BufferHandle stainCntBuf = MakeStructBuf(
+        dev, 64u, sizeof(uint32_t), nvrhi::ResourceStates::UnorderedAccess, "decalTestStainCnt", true);
+    nvrhi::BufferHandle stainEvtBuf = MakeStructBuf(
+        dev, sizeof(qray::RhiSurfaceStainPass::ShSurfaceStainEvent) * 16u,
+        sizeof(qray::RhiSurfaceStainPass::ShSurfaceStainEvent),
+        nvrhi::ResourceStates::UnorderedAccess, "decalTestStainEvts", true);
+    nvrhi::BufferDesc cntStageDesc;
+    cntStageDesc.byteSize = 16u;
+    cntStageDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
+    cntStageDesc.debugName = "decalTestStainCntStage";
+    nvrhi::BufferHandle stainCntStage = dev->createBuffer(cntStageDesc);
+
+    QrMediumVolume subSlime = {};
+    subSlime.kind = QR_PARTICLE_MEDIUM_SLIME;
+    subSlime.worldFromLocal.matrix[0][0] = 4.0f;
+    subSlime.worldFromLocal.matrix[1][1] = 0.98f;
+    subSlime.worldFromLocal.matrix[2][2] = 4.0f;
+    subSlime.worldFromLocal.matrix[1][3] = -1.0f;
+    subSlime.flags = QR_MEDIUM_VOLUME_PASS_THROUGH_SURFACE_BIT;
+
+    MediumTestSpec spec = {};
+    spec.y = 0.20f;
+    spec.velY = -5.0f;
+    spec.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                 QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT |
+                 QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+                 QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT;
+    qray::RhiGpuParticlePass::SpawnSubmission spawn = MakeMediumTestBurst(spec);
+    spawn.burst.stain.kind = QR_SURFACE_STAIN_BLOOD;
+    spawn.burst.stain.radius = 0.25f;
+    spawn.burst.stain.opacity = 0.7f;
+    spawn.burst.stain.wetness = 0.85f;
+    spawn.burst.stain.color = { { 0.068f, 0.0f, 0.0f } };
+
+    qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
+    vb.staticVertices = floorRes.staticVerts;
+    vb.dynamicVertices = floorRes.dynamicDummy;
+    vb.staticIndices = floorRes.staticIndices;
+    vb.dynamicIndices = floorRes.indexDummy;
+    vb.geometryInstances = floorRes.geomInstances;
+    vb.geometryInstancesMatchPrev = floorRes.matchPrev;
+    vb.previousDynamicVertices = floorRes.dynamicDummy;
+    vb.previousDynamicIndices = floorRes.indexDummy;
+
+    for (int step = 0; step < 6; step++)
+    {
+        const uint32_t fi = uint32_t(step % qray::MAX_FRAMES_IN_FLIGHT);
+        frameCtx.BeginSlot(fi);
+        nvrhi::ICommandList *cmd = frameCtx.GetCommandList(fi);
+        texTable.TrackPendingTextures(cmd);
+        if (step == 0)
+        {
+            cmd->clearBufferUInt(stainCntBuf, 0u);
+        }
+
+        qray::RhiGpuParticlePass::SimInputs si = {};
+        si.frameIndex = fi;
+        si.pUniformBuffer = floorRes.uniformBuf;
+        si.pTopLevel = floorRes.tlas;
+        si.vertexData = vb;
+        si.pSpawns = step == 0 ? &spawn : nullptr;
+        si.spawnCount = step == 0 ? 1u : 0u;
+        si.pMediumVolumes = &subSlime;
+        si.mediumVolumeCount = 1u;
+        si.pStainCountersBuffer = stainCntBuf;
+        si.pStainEventBuffer = stainEvtBuf;
+        si.dt = 0.03f;
+        si.time = float(step) * 0.03f;
+        si.worldUp[1] = 1.0f;
+        si.enableCollision = true;
+        Require(pass.Simulate(cmd, si), "RhiGpuParticlePass::Simulate (decal floor vs sub-floor liquid)");
+        frameCtx.EndSlot(fi);
+    }
+
+    auto readCmd = dev->createCommandList();
+    readCmd->open();
+    readCmd->copyBuffer(stainCntStage, 0u, stainCntBuf, 0u, 16u);
+    readCmd->close();
+    dev->executeCommandList(readCmd);
+    dev->waitForIdle();
+
+    const auto pool = ReadbackParticlePool(dev, pass);
+    Require(pool[0].posAndAge[1] >= -0.05f,
+            "Decal-receiving solid floor above pass-through liquid must block tunneling");
+    const auto *cnt = static_cast<const uint32_t *>(dev->mapBuffer(stainCntStage, nvrhi::CpuAccessMode::Read));
+    Require(cnt != nullptr && cnt[0] > 0u,
+            "Particle hitting decal-receiving floor above pass-through liquid must emit a surface stain");
+    dev->unmapBuffer(stainCntStage);
 }
 
 qray::RhiGpuParticlePass::SpawnSubmission MakeFluidTestBurst(
@@ -2242,11 +2660,16 @@ int main(int argc, char **argv)
         VerifyFroxelDebrisLighting(dev, frameCtx, texTable, ci, r);
         VerifySurfaceShadowCase(dev, frameCtx, texTable, ci, r, QR_GPU_PARTICLE_RENDER_LIQUID, "liquid_blood");
         VerifySurfaceShadowCase(dev, frameCtx, texTable, ci, r, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, "retro_blood");
+        VerifyRetroLiquidBloodMaterial(dev, frameCtx, texTable, ci, r);
+        VerifyImpactStainKillAndClear(dev, frameCtx, texTable, ci, r);
 
         pass.RequestReset();
         SmokeSceneResources medRes;
         BuildSmokeFloorGeom(dev, medRes, true);
         RunMediumPhysicsTests(dev, frameCtx, texTable, pass, medRes);
+
+        pass.RequestReset();
+        VerifyDecalFloorBlocksPassThroughLiquid(dev, frameCtx, texTable, pass);
 
         pass.RequestReset();
         RunShatterBoxAndMultiLiquidTests(dev, frameCtx, texTable, pass, r);

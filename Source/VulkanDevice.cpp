@@ -3797,7 +3797,6 @@ void VulkanDevice::StartNewStaticScene()
     geometryWindingFlips.clear();
     scene->StartNewStatic();
     NotifyGpuParticlesStaticSceneChanged();
-    ClearSurfaceStains();
 }
 
 void VulkanDevice::UploadDirectionalLight(const QrDirectionalLightUploadInfo *pLightInfo)
