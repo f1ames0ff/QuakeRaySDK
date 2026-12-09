@@ -1685,6 +1685,43 @@ static void FillUniformBaseIllumination(ShGlobalUniform *gu,
     gu->sunBounce[1]               = 1.0f;
 }
 
+static void FillUniformTextures(ShGlobalUniform *gu, const QrDrawFrameTexturesParams *texturesParams)
+{
+    if (texturesParams != nullptr)
+    {
+        gu->normalMapStrength          = texturesParams->normalMapStrength;
+        gu->emissionMapBoost           = std::max(texturesParams->emissionMapBoost, 0.0f);
+        gu->emissionMaxScreenColor     = std::max(texturesParams->emissionMaxScreenColor, 0.0f);
+        gu->emissionSharpMask          = std::max(texturesParams->emissionSharpMask, 0.0f);
+        gu->talSelfLitOffset           = std::max(texturesParams->talSelfLitOffset, 0.0f);
+        gu->squareInputRoughness       = !!texturesParams->squareInputRoughness;
+        gu->minRoughness               = std::clamp(texturesParams->minRoughness, 0.0f, 1.0f);
+        gu->emissionBlendMode          = texturesParams->emissionBlendMode;
+        gu->emissionBlendStrength      = std::clamp(texturesParams->emissionBlendStrength, 0.0f, 1.0f);
+        gu->surfaceStainWetReflections = (texturesParams->surfaceStainWetReflections != QR_FALSE) ? 1u : 0u;
+        for (uint32_t i = 0; i < QR_LIGHT_STYLE_COUNT; i++)
+        {
+            gu->lightStyleScales[i] = texturesParams->lightStyleScales[i];
+        }
+        return;
+    }
+
+    gu->normalMapStrength          = 1.0f;
+    gu->emissionMapBoost           = 100.0f;
+    gu->emissionMaxScreenColor     = 1.5f;
+    gu->emissionSharpMask          = true;
+    gu->talSelfLitOffset           = 0.0f;
+    gu->squareInputRoughness       = 1;
+    gu->minRoughness               = 0.0f;
+    gu->emissionBlendMode          = 0u;
+    gu->emissionBlendStrength      = 1.0f;
+    gu->surfaceStainWetReflections = 0u;
+    for (uint32_t i = 0; i < QR_LIGHT_STYLE_COUNT; i++)
+    {
+        gu->lightStyleScales[i] = 1.0f;
+    }
+}
+
 void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const
 {
     const float IdentityMat4x4[16] =
@@ -1816,40 +1853,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
 
     gu->coreQ2RTX = 1u;
 
-    if( drawInfo.pTexturesParams != nullptr )
-    {
-        gu->normalMapStrength      = drawInfo.pTexturesParams->normalMapStrength;
-        gu->emissionMapBoost       = std::max( drawInfo.pTexturesParams->emissionMapBoost, 0.0f );
-        gu->emissionMaxScreenColor = std::max( drawInfo.pTexturesParams->emissionMaxScreenColor, 0.0f );
-        gu->emissionSharpMask      = std::max( drawInfo.pTexturesParams->emissionSharpMask, 0.0f );
-        gu->talSelfLitOffset       = std::max( drawInfo.pTexturesParams->talSelfLitOffset, 0.0f );
-        gu->squareInputRoughness   = !!drawInfo.pTexturesParams->squareInputRoughness;
-        gu->minRoughness           = std::clamp( drawInfo.pTexturesParams->minRoughness, 0.0f, 1.0f );
-        gu->emissionBlendMode          = drawInfo.pTexturesParams->emissionBlendMode;
-        gu->emissionBlendStrength      = std::clamp( drawInfo.pTexturesParams->emissionBlendStrength, 0.0f, 1.0f );
-        gu->surfaceStainWetReflections = ( drawInfo.pTexturesParams->surfaceStainWetReflections != QR_FALSE ) ? 1u : 0u;
-        for( uint32_t i = 0; i < QR_LIGHT_STYLE_COUNT; i++ )
-        {
-            gu->lightStyleScales[ i ] = drawInfo.pTexturesParams->lightStyleScales[ i ];
-        }
-    }
-    else
-    {
-        gu->normalMapStrength          = 1.0f;
-        gu->emissionMapBoost           = 100.0f;
-        gu->emissionMaxScreenColor     = 1.5f;
-        gu->emissionSharpMask          = true;
-        gu->talSelfLitOffset           = 0.0f;
-        gu->squareInputRoughness       = 1;
-        gu->minRoughness               = 0.0f;
-        gu->emissionBlendMode          = 0u;
-        gu->emissionBlendStrength      = 1.0f;
-        gu->surfaceStainWetReflections = 0u;
-        for( uint32_t i = 0; i < QR_LIGHT_STYLE_COUNT; i++ )
-        {
-            gu->lightStyleScales[ i ] = 1.0f;
-        }
-    }
+    FillUniformTextures(gu, drawInfo.pTexturesParams);
 
     ApplySdrLightingUniforms(gu, drawInfo);
 
@@ -2745,6 +2749,16 @@ void VulkanDevice::UpdateFrameStatsAndResolution(const QrDrawFrameInfo &drawInfo
     }
 }
 
+void VulkanDevice::RecordHostWorldUp(const QrFloat3D &worldUp)
+{
+    if (!Utils::IsAlmostZero(worldUp))
+    {
+        std::lock_guard<std::mutex> lock(gpuParticleMutex);
+        std::copy_n(worldUp.data, 3, lastHostWorldUp);
+        hasHostWorldUp = true;
+    }
+}
+
 void VulkanDevice::DrawFrame(const QrDrawFrameInfo *drawInfo)
 {
     if (!currentFrameState.WasFrameStarted())
@@ -2759,12 +2773,7 @@ void VulkanDevice::DrawFrame(const QrDrawFrameInfo *drawInfo)
 
     LockSpatialFrame();
 
-    if (!Utils::IsAlmostZero(drawInfo->worldUpVector))
-    {
-        std::lock_guard<std::mutex> lock(gpuParticleMutex);
-        std::copy_n(drawInfo->worldUpVector.data, 3, lastHostWorldUp);
-        hasHostWorldUp = true;
-    }
+    RecordHostWorldUp(drawInfo->worldUpVector);
 
     SpatialFrameDrawStorage storage;
 

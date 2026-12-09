@@ -161,19 +161,127 @@ QrParticleBurstInfo MakeBaseSplashBurst(const QrLiquidSplashInfo &info,
     return b;
 }
 
-void AppendWaterOrSlimeSplash(const QrLiquidSplashInfo &info,
-                              const float surfNormal[3],
-                              const float sprayDir[3],
-                              float tiltRad,
-                              const SplashScaleFactors &sc,
-                              bool isSlime,
-                              std::vector<QrParticleBurstInfo> &outBursts)
+struct WaterOrSlimeStyle
 {
-    float lin[3] = {};
-    ResolveLinearLiquidTint(info, isSlime ? kDefaultAcidLinear : kDefaultWaterLinear, lin);
+    bool isSlime;
+    const float *defaultLinear;
+    QrSurfaceStainKind stainKind;
+    float dropConeDeg;
+    uint32_t dropBaseCount;
+    float dropJitterUnits;
+    float dropSpeedMinUnits;
+    float dropSpeedMaxUnits;
+    float dropSizeMinUnits;
+    float dropSizeMaxUnits;
+    float dropSizeEndScale;
+    float dropVelocityStretch;
+    float dropLifetimeMin;
+    float dropLifetimeMax;
+    float dropGravityScale;
+    float dropDrag;
+    float dropRestitution;
+    float dropFriction;
+    float dropAlphaStart;
+    float dropAlphaEnd;
+    float dropRgbEndScale;
+    float dropBuoyancy;
+    float dropDragScale;
+    float dropEntryRetention;
+    float dropTurbulenceScale;
+    float stainRadiusUnits;
+    float stainOpacity;
+    float stainWetness;
+    float stainTintScale;
+    float bubbleAlpha;
+    float bubbleBuoyancy;
+    float bubbleFallbackRgb[3];
+};
 
+constexpr WaterOrSlimeStyle kWaterSplashStyle = {
+    false,
+    kDefaultWaterLinear,
+    QR_SURFACE_STAIN_WATER,
+    45.0f,
+    30u,
+    5.5f,
+    65.0f,
+    195.0f,
+    1.6f,
+    2.8f,
+    0.78f,
+    0.022f,
+    0.45f,
+    0.95f,
+    1.15f,
+    0.45f,
+    0.08f,
+    0.65f,
+    0.24f,
+    0.20f,
+    1.0f,
+    0.92f,
+    1.2f,
+    0.35f,
+    0.25f,
+    8.5f,
+    0.0f,
+    0.95f,
+    0.0f,
+    0.42f,
+    1.65f,
+    { 0.85f, 0.94f, 1.0f },
+};
+
+constexpr WaterOrSlimeStyle kSlimeSplashStyle = {
+    true,
+    kDefaultAcidLinear,
+    QR_SURFACE_STAIN_ACID,
+    44.0f,
+    28u,
+    5.0f,
+    55.0f,
+    165.0f,
+    1.8f,
+    3.1f,
+    0.85f,
+    0.018f,
+    0.55f,
+    1.15f,
+    1.25f,
+    0.55f,
+    0.05f,
+    0.80f,
+    0.56f,
+    0.52f,
+    0.85f,
+    0.85f,
+    1.5f,
+    0.28f,
+    0.15f,
+    5.5f,
+    0.40f,
+    0.75f,
+    0.12f,
+    0.48f,
+    1.35f,
+    { 0.0f, 0.0f, 0.0f },
+};
+
+struct SplashPlacement
+{
+    const float *surfNormal;
+    const float *sprayDir;
+    float tiltRad;
+    SplashScaleFactors sc;
+};
+
+QrParticleBurstInfo BuildWaterOrSlimeDropsBurst(const QrLiquidSplashInfo &info,
+                                                const SplashPlacement &pl,
+                                                const WaterOrSlimeStyle &st,
+                                                const float lin[3])
+{
     const bool disableStain = (info.flags & QR_LIQUID_SPLASH_DISABLE_STAIN_BIT) != 0u;
-    const bool screenAcid = isSlime && ((info.flags & QR_LIQUID_SPLASH_SCREEN_DROPS_BIT) != 0u);
+    const bool screenAcid = st.isSlime && ((info.flags & QR_LIQUID_SPLASH_SCREEN_DROPS_BIT) != 0u);
 
     QrGpuParticleFlags dropFlags =
         QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
@@ -191,113 +299,143 @@ void AppendWaterOrSlimeSplash(const QrLiquidSplashInfo &info,
     }
 
     QrParticleBurstInfo drops = MakeBaseSplashBurst(
-        info, surfNormal, 1.5f * kUnitInMeters, sprayDir, QR_GPU_PARTICLE_RENDER_LIQUID, dropFlags);
-    drops.coneHalfAngleRadians = ClampConeToNormalBudget(isSlime ? 44.0f : 45.0f, tiltRad);
-    drops.count = ScaleSplashCount(isSlime ? 28u : 30u, sc.countMul, 8u, 260u);
-    drops.originJitterRadius = (isSlime ? 5.0f : 5.5f) * kUnitInMeters * sc.ringMul;
-    drops.speedMin = (isSlime ? 55.0f : 65.0f) * kUnitInMeters * sc.speedMul;
-    drops.speedMax = (isSlime ? 165.0f : 195.0f) * kUnitInMeters * sc.speedMul;
-    drops.sizeStartMin = (isSlime ? 1.8f : 1.6f) * kUnitInMeters * sc.dropSizeMul;
-    drops.sizeStartMax = (isSlime ? 3.1f : 2.8f) * kUnitInMeters * sc.dropSizeMul;
-    drops.sizeEndScale = isSlime ? 0.85f : 0.78f;
-    drops.velocityStretch = isSlime ? 0.018f : 0.022f;
-    drops.lifetimeMin = isSlime ? 0.55f : 0.45f;
-    drops.lifetimeMax = isSlime ? 1.15f : 0.95f;
-    drops.gravityScale = isSlime ? 1.25f : 1.15f;
-    drops.drag = isSlime ? 0.55f : 0.45f;
-    drops.restitution = isSlime ? 0.05f : 0.08f;
-    drops.friction = isSlime ? 0.80f : 0.65f;
-    drops.colorStart = { { lin[0], lin[1], lin[2], isSlime ? 0.56f : 0.24f } };
+        info, pl.surfNormal, 1.5f * kUnitInMeters, pl.sprayDir, QR_GPU_PARTICLE_RENDER_LIQUID, dropFlags);
+    drops.coneHalfAngleRadians = ClampConeToNormalBudget(st.dropConeDeg, pl.tiltRad);
+    drops.count = ScaleSplashCount(st.dropBaseCount, pl.sc.countMul, 8u, 260u);
+    drops.originJitterRadius = st.dropJitterUnits * kUnitInMeters * pl.sc.ringMul;
+    drops.speedMin = st.dropSpeedMinUnits * kUnitInMeters * pl.sc.speedMul;
+    drops.speedMax = st.dropSpeedMaxUnits * kUnitInMeters * pl.sc.speedMul;
+    drops.sizeStartMin = st.dropSizeMinUnits * kUnitInMeters * pl.sc.dropSizeMul;
+    drops.sizeStartMax = st.dropSizeMaxUnits * kUnitInMeters * pl.sc.dropSizeMul;
+    drops.sizeEndScale = st.dropSizeEndScale;
+    drops.velocityStretch = st.dropVelocityStretch;
+    drops.lifetimeMin = st.dropLifetimeMin;
+    drops.lifetimeMax = st.dropLifetimeMax;
+    drops.gravityScale = st.dropGravityScale;
+    drops.drag = st.dropDrag;
+    drops.restitution = st.dropRestitution;
+    drops.friction = st.dropFriction;
+    drops.colorStart = { { lin[0], lin[1], lin[2], st.dropAlphaStart } };
     drops.colorEnd = { {
-        lin[0] * (isSlime ? 0.85f : 1.0f),
-        lin[1] * (isSlime ? 0.85f : 1.0f),
-        lin[2] * (isSlime ? 0.85f : 1.0f),
-        isSlime ? 0.52f : 0.20f,
+        lin[0] * st.dropRgbEndScale,
+        lin[1] * st.dropRgbEndScale,
+        lin[2] * st.dropRgbEndScale,
+        st.dropAlphaEnd,
     } };
-    drops.mediumResponse.buoyancy = isSlime ? 0.85f : 0.92f;
-    drops.mediumResponse.dragScale = isSlime ? 1.5f : 1.2f;
-    drops.mediumResponse.entrySpeedRetention = isSlime ? 0.28f : 0.35f;
-    drops.mediumResponse.turbulenceScale = isSlime ? 0.15f : 0.25f;
-    drops.stain.kind = isSlime ? QR_SURFACE_STAIN_ACID : QR_SURFACE_STAIN_WATER;
+    drops.mediumResponse.buoyancy = st.dropBuoyancy;
+    drops.mediumResponse.dragScale = st.dropDragScale;
+    drops.mediumResponse.entrySpeedRetention = st.dropEntryRetention;
+    drops.mediumResponse.turbulenceScale = st.dropTurbulenceScale;
+    drops.stain.kind = st.stainKind;
     if (!disableStain)
     {
-        drops.stain.radius = (isSlime ? 5.5f : 8.5f) * kUnitInMeters;
-        drops.stain.opacity = isSlime ? 0.40f : 0.0f;
-        drops.stain.wetness = isSlime ? 0.75f : 0.95f;
-        if (isSlime)
-        {
-            drops.stain.color = { { lin[0] * 0.12f, lin[1] * 0.12f, lin[2] * 0.12f } };
-        }
+        drops.stain.radius = st.stainRadiusUnits * kUnitInMeters;
+        drops.stain.opacity = st.stainOpacity;
+        drops.stain.wetness = st.stainWetness;
+        drops.stain.color = { {
+            lin[0] * st.stainTintScale,
+            lin[1] * st.stainTintScale,
+            lin[2] * st.stainTintScale,
+        } };
     }
+    return drops;
+}
+
+void AppendSlimeMist(const QrLiquidSplashInfo &info,
+                     const SplashPlacement &pl,
+                     const float lin[3],
+                     const QrParticleBurstInfo &dropsTemplate,
+                     std::vector<QrParticleBurstInfo> &outBursts)
+{
+    const QrGpuParticleFlags mistFlags =
+        QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+        QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+        QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT |
+        QR_GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE_BIT;
+    QrParticleBurstInfo mist = MakeBaseSplashBurst(
+        info, pl.surfNormal, 1.5f * kUnitInMeters, pl.sprayDir, QR_GPU_PARTICLE_RENDER_BILLBOARD, mistFlags);
+    mist.coneHalfAngleRadians = ClampConeToNormalBudget(45.0f, pl.tiltRad);
+    mist.count = ScaleSplashCount(9u, pl.sc.countMul, 3u, 56u);
+    mist.originJitterRadius = 5.5f * kUnitInMeters * pl.sc.ringMul;
+    mist.speedMin = 20.0f * kUnitInMeters * pl.sc.speedMul;
+    mist.speedMax = 65.0f * kUnitInMeters * pl.sc.speedMul;
+    mist.sizeStartMin = 6.5f * kUnitInMeters * pl.sc.mistSizeMul;
+    mist.sizeStartMax = 13.0f * kUnitInMeters * pl.sc.mistSizeMul;
+    mist.sizeEndScale = 2.05f;
+    mist.lifetimeMin = 0.35f;
+    mist.lifetimeMax = 0.80f;
+    mist.gravityScale = -0.10f;
+    mist.drag = 2.4f;
+    mist.restitution = dropsTemplate.restitution;
+    mist.friction = dropsTemplate.friction;
+    mist.mediumResponse = dropsTemplate.mediumResponse;
+    mist.colorStart = { {
+        std::min(lin[0] * 1.15f, 1.0f),
+        std::min(lin[1] * 1.15f, 1.0f),
+        lin[2],
+        0.24f,
+    } };
+    mist.colorEnd = { { lin[0] * 0.90f, lin[1] * 0.90f, lin[2], 0.0f } };
+    outBursts.push_back(mist);
+}
+
+void AppendWaterOrSlimeBubbles(const QrLiquidSplashInfo &info,
+                               const SplashPlacement &pl,
+                               const WaterOrSlimeStyle &st,
+                               const float lin[3],
+                               std::vector<QrParticleBurstInfo> &outBursts)
+{
+    const QrGpuParticleFlags bubbleFlags =
+        QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+        QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+        QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT;
+    QrParticleBurstInfo bubbles = MakeBaseSplashBurst(
+        info, pl.surfNormal, -4.0f * kUnitInMeters * pl.sc.ringMul, pl.surfNormal,
+        QR_GPU_PARTICLE_RENDER_BILLBOARD, bubbleFlags);
+    bubbles.coneHalfAngleRadians = 40.0f * kDegToRad;
+    bubbles.count = ScaleSplashCount(12u, pl.sc.countMul, 3u, 80u);
+    bubbles.originJitterRadius = 5.0f * kUnitInMeters * pl.sc.ringMul;
+    bubbles.speedMin = 14.0f * kUnitInMeters * pl.sc.speedMul;
+    bubbles.speedMax = 42.0f * kUnitInMeters * pl.sc.speedMul;
+    bubbles.sizeStartMin = 1.3f * kUnitInMeters * pl.sc.dropSizeMul;
+    bubbles.sizeStartMax = 2.5f * kUnitInMeters * pl.sc.dropSizeMul;
+    bubbles.sizeEndScale = 1.15f;
+    bubbles.lifetimeMin = 0.45f;
+    bubbles.lifetimeMax = 1.15f;
+    bubbles.gravityScale = 0.25f;
+    bubbles.drag = 1.6f;
+    bubbles.friction = 0.2f;
+    bubbles.mediumResponse.buoyancy = st.bubbleBuoyancy;
+    bubbles.mediumResponse.turbulenceScale = 0.85f;
+    const float bt[3] = {
+        st.isSlime ? std::min(lin[0] * 1.25f, 1.0f) : st.bubbleFallbackRgb[0],
+        st.isSlime ? std::min(lin[1] * 1.25f, 1.0f) : st.bubbleFallbackRgb[1],
+        st.isSlime ? std::min(lin[2] + 0.03f, 1.0f) : st.bubbleFallbackRgb[2],
+    };
+    bubbles.colorStart = { { bt[0], bt[1], bt[2], st.bubbleAlpha } };
+    bubbles.colorEnd = { { bt[0], bt[1], bt[2], st.bubbleAlpha * 0.45f } };
+    outBursts.push_back(bubbles);
+}
+
+void AppendWaterOrSlimeSplash(const QrLiquidSplashInfo &info,
+                              const SplashPlacement &pl,
+                              bool isSlime,
+                              std::vector<QrParticleBurstInfo> &outBursts)
+{
+    const WaterOrSlimeStyle &st = isSlime ? kSlimeSplashStyle : kWaterSplashStyle;
+    float lin[3] = {};
+    ResolveLinearLiquidTint(info, st.defaultLinear, lin);
+
+    const QrParticleBurstInfo drops = BuildWaterOrSlimeDropsBurst(info, pl, st, lin);
     outBursts.push_back(drops);
 
-    if (isSlime && (info.flags & QR_LIQUID_SPLASH_DISABLE_MIST_BIT) == 0u)
+    if (st.isSlime && (info.flags & QR_LIQUID_SPLASH_DISABLE_MIST_BIT) == 0u)
     {
-        const QrGpuParticleFlags mistFlags =
-            QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
-            QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
-            QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT |
-            QR_GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE_BIT;
-        QrParticleBurstInfo mist = MakeBaseSplashBurst(
-            info, surfNormal, 1.5f * kUnitInMeters, sprayDir, QR_GPU_PARTICLE_RENDER_BILLBOARD, mistFlags);
-        mist.coneHalfAngleRadians = ClampConeToNormalBudget(45.0f, tiltRad);
-        mist.count = ScaleSplashCount(9u, sc.countMul, 3u, 56u);
-        mist.originJitterRadius = 5.5f * kUnitInMeters * sc.ringMul;
-        mist.speedMin = 20.0f * kUnitInMeters * sc.speedMul;
-        mist.speedMax = 65.0f * kUnitInMeters * sc.speedMul;
-        mist.sizeStartMin = 6.5f * kUnitInMeters * sc.mistSizeMul;
-        mist.sizeStartMax = 13.0f * kUnitInMeters * sc.mistSizeMul;
-        mist.sizeEndScale = 2.05f;
-        mist.lifetimeMin = 0.35f;
-        mist.lifetimeMax = 0.80f;
-        mist.gravityScale = -0.10f;
-        mist.drag = 2.4f;
-        mist.restitution = drops.restitution;
-        mist.friction = drops.friction;
-        mist.mediumResponse = drops.mediumResponse;
-        mist.colorStart = { {
-            std::min(lin[0] * 1.15f, 1.0f),
-            std::min(lin[1] * 1.15f, 1.0f),
-            lin[2],
-            0.24f,
-        } };
-        mist.colorEnd = { { lin[0] * 0.90f, lin[1] * 0.90f, lin[2], 0.0f } };
-        outBursts.push_back(mist);
+        AppendSlimeMist(info, pl, lin, drops, outBursts);
     }
-
     if ((info.flags & QR_LIQUID_SPLASH_DISABLE_BUBBLES_BIT) == 0u)
     {
-        const QrGpuParticleFlags bubbleFlags =
-            QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
-            QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
-            QR_GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT_BIT;
-        QrParticleBurstInfo bubbles = MakeBaseSplashBurst(
-            info, surfNormal, -4.0f * kUnitInMeters * sc.ringMul, surfNormal,
-            QR_GPU_PARTICLE_RENDER_BILLBOARD, bubbleFlags);
-        bubbles.coneHalfAngleRadians = 40.0f * kDegToRad;
-        bubbles.count = ScaleSplashCount(12u, sc.countMul, 3u, 80u);
-        bubbles.originJitterRadius = 5.0f * kUnitInMeters * sc.ringMul;
-        bubbles.speedMin = 14.0f * kUnitInMeters * sc.speedMul;
-        bubbles.speedMax = 42.0f * kUnitInMeters * sc.speedMul;
-        bubbles.sizeStartMin = 1.3f * kUnitInMeters * sc.dropSizeMul;
-        bubbles.sizeStartMax = 2.5f * kUnitInMeters * sc.dropSizeMul;
-        bubbles.sizeEndScale = 1.15f;
-        bubbles.lifetimeMin = 0.45f;
-        bubbles.lifetimeMax = 1.15f;
-        bubbles.gravityScale = 0.25f;
-        bubbles.drag = 1.6f;
-        bubbles.friction = 0.2f;
-        bubbles.mediumResponse.buoyancy = isSlime ? 1.35f : 1.65f;
-        bubbles.mediumResponse.turbulenceScale = 0.85f;
-        const float bAlpha = isSlime ? 0.48f : 0.42f;
-        const float bt[3] = {
-            isSlime ? std::min(lin[0] * 1.25f, 1.0f) : 0.85f,
-            isSlime ? std::min(lin[1] * 1.25f, 1.0f) : 0.94f,
-            isSlime ? std::min(lin[2] + 0.03f, 1.0f) : 1.0f,
-        };
-        bubbles.colorStart = { { bt[0], bt[1], bt[2], bAlpha } };
-        bubbles.colorEnd = { { bt[0], bt[1], bt[2], bAlpha * 0.45f } };
-        outBursts.push_back(bubbles);
+        AppendWaterOrSlimeBubbles(info, pl, st, lin, outBursts);
     }
 }
 
@@ -465,7 +603,8 @@ void BuildLiquidSplashBurstsMeters(const QrLiquidSplashInfo &info,
     else
     {
         const bool isSlime = info.medium == QR_PARTICLE_MEDIUM_SLIME;
-        AppendWaterOrSlimeSplash(info, surfNormal, sprayDir, tiltRad, sc, isSlime, outBursts);
+        const SplashPlacement pl = { surfNormal, sprayDir, tiltRad, sc };
+        AppendWaterOrSlimeSplash(info, pl, isSlime, outBursts);
     }
 }
 

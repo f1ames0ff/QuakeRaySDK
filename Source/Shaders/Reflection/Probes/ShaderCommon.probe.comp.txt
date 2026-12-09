@@ -153,10 +153,6 @@
 [144] offset 3968 array[4](v4(float32)) stride 16
 [145] offset 4032 array[4](v4(float32)) stride 16
 [146] offset 4096 array[4](v4(float32)) stride 16
-[147] offset 4160 uint32
-[148] offset 4164 uint32
-[149] offset 4168 uint32
-[150] offset 4172 uint32
 === block set 2 binding 0
 
 [0] offset 0 v4(float32)

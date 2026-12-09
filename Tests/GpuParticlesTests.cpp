@@ -26,6 +26,7 @@
 
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -904,10 +905,71 @@ void TestSurfaceStainsCpuContracts()
     TestSurfaceStainsBrushAtlas();
 }
 
-void CheckSplashMonotonicity(EditorParticleMediumType liquid, bool expectZeroEmission)
+void CheckSplashLayerLayout(EditorParticleMediumType liquid,
+                            const std::vector<std::vector<QrParticleBurstInfo>> &groups)
+{
+    const size_t expectedLayers = (liquid == EditorParticleMediumType::Water) ? 2u : 3u;
+    for (const auto &group : groups)
+    {
+        Check(group.size() == expectedLayers, "Liquid splash layer count mismatch");
+    }
+    if (liquid == EditorParticleMediumType::Water)
+    {
+        const auto &med = groups[1];
+        Check(med[0].renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
+                  med[1].origin.data[2] < 0.0f,
+              "Water splash must omit billboard smoke/mist layer and emit drops + bubbles only");
+    }
+}
+
+void CheckSplashScalingAndCones(const std::vector<std::vector<QrParticleBurstInfo>> &groups)
 {
     constexpr float kMaxConeRad = 45.01f * (3.14159265358979323846f / 180.0f);
+    const QrParticleBurstInfo &s0 = groups[0][0];
+    const QrParticleBurstInfo &m0 = groups[1][0];
+    const QrParticleBurstInfo &l0 = groups[2][0];
+    const QrParticleBurstInfo &g0 = groups[3][0];
+    Check(s0.count < m0.count && m0.count < l0.count && l0.count < g0.count && l0.count >= m0.count * 2u,
+          "Splash droplet count must scale strongly and monotonically with object size");
+    Check(s0.speedMax < m0.speedMax && m0.speedMax < l0.speedMax, "Splash speed must scale monotonically");
+    Check(s0.sizeStartMax <= m0.sizeStartMax &&
+              Near(m0.sizeStartMax, l0.sizeStartMax, 1e-4f) &&
+              Near(m0.sizeStartMax, g0.sizeStartMax, 1e-4f) &&
+              g0.sizeStartMax <= 3.5f,
+          "Splash droplet size must remain naturally bounded and not balloon on large objects");
+    Check(s0.originJitterRadius < m0.originJitterRadius && m0.originJitterRadius < l0.originJitterRadius,
+          "Splash ring radius must scale monotonically");
 
+    for (const auto &layers : groups)
+    {
+        for (const QrParticleBurstInfo &layer : layers)
+        {
+            Check(layer.coneHalfAngleRadians <= kMaxConeRad,
+                  "Splash cone half-angle must stay within 45 degrees");
+        }
+    }
+}
+
+void CheckSplashEmissionAndColor(const std::vector<QrParticleBurstInfo> &largeBursts,
+                                 bool expectZeroEmission)
+{
+    if (expectZeroEmission)
+    {
+        for (const QrParticleBurstInfo &layer : largeBursts)
+        {
+            Check(Near(layer.emission, 0.0f) &&
+                      (layer.flags & QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT) == 0u &&
+                      (layer.flags & QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT) == 0u,
+                  "Water/Acid splash layers must stay strictly non-emissive");
+        }
+        return;
+    }
+    Check(largeBursts[0].emission >= 5.0f && largeBursts[1].renderMode == QR_GPU_PARTICLE_RENDER_SPARK,
+          "Lava splash must carry incandescent emission + spark layer");
+}
+
+void CheckSplashMonotonicity(EditorParticleMediumType liquid, bool expectZeroEmission)
+{
     EditorLiquidSplashParams smallP;
     smallP.liquid = liquid;
     smallP.sizeScale = 0.25f;
@@ -922,61 +984,15 @@ void CheckSplashMonotonicity(EditorParticleMediumType liquid, bool expectZeroEmi
     giantP.sizeScale = 6.0f;
     giantP.impactEnergy = 2.0f;
 
-    std::vector<QrParticleBurstInfo> bSmall, bMed, bLarge, bGiant;
-    BuildEditorLiquidSplashBurstsQuakeUnits(smallP, bSmall);
-    BuildEditorLiquidSplashBurstsQuakeUnits(medP, bMed);
-    BuildEditorLiquidSplashBurstsQuakeUnits(largeP, bLarge);
-    BuildEditorLiquidSplashBurstsQuakeUnits(giantP, bGiant);
-    const size_t expectedLayers = (liquid == EditorParticleMediumType::Water) ? 2u : 3u;
-    Check(bSmall.size() == expectedLayers && bMed.size() == expectedLayers &&
-              bLarge.size() == expectedLayers && bGiant.size() == expectedLayers,
-          "Liquid splash layer count mismatch");
-    if (liquid == EditorParticleMediumType::Water)
-    {
-        Check(bMed[0].renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
-                  bMed[1].origin.data[2] < 0.0f,
-              "Water splash must omit billboard smoke/mist layer and emit drops + bubbles only");
-    }
+    std::vector<std::vector<QrParticleBurstInfo>> groups(4u);
+    BuildEditorLiquidSplashBurstsQuakeUnits(smallP, groups[0]);
+    BuildEditorLiquidSplashBurstsQuakeUnits(medP, groups[1]);
+    BuildEditorLiquidSplashBurstsQuakeUnits(largeP, groups[2]);
+    BuildEditorLiquidSplashBurstsQuakeUnits(giantP, groups[3]);
 
-    const QrParticleBurstInfo &s0 = bSmall[0];
-    const QrParticleBurstInfo &m0 = bMed[0];
-    const QrParticleBurstInfo &l0 = bLarge[0];
-    const QrParticleBurstInfo &g0 = bGiant[0];
-    Check(s0.count < m0.count && m0.count < l0.count && l0.count < g0.count && l0.count >= m0.count * 2u,
-          "Splash droplet count must scale strongly and monotonically with object size");
-    Check(s0.speedMax < m0.speedMax && m0.speedMax < l0.speedMax, "Splash speed must scale monotonically");
-    Check(s0.sizeStartMax <= m0.sizeStartMax &&
-              Near(m0.sizeStartMax, l0.sizeStartMax, 1e-4f) &&
-              Near(m0.sizeStartMax, g0.sizeStartMax, 1e-4f) &&
-              g0.sizeStartMax <= 3.5f,
-          "Splash droplet size must remain naturally bounded and not balloon on large objects");
-    Check(s0.originJitterRadius < m0.originJitterRadius && m0.originJitterRadius < l0.originJitterRadius,
-          "Splash ring radius must scale monotonically");
-
-    for (const auto *layers : { &bSmall, &bMed, &bLarge, &bGiant })
-    {
-        for (const QrParticleBurstInfo &layer : *layers)
-        {
-            Check(layer.coneHalfAngleRadians <= kMaxConeRad,
-                  "Splash cone half-angle must stay within 45 degrees");
-        }
-    }
-
-    if (expectZeroEmission)
-    {
-        for (const QrParticleBurstInfo &layer : bLarge)
-        {
-            Check(Near(layer.emission, 0.0f) &&
-                      (layer.flags & QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT) == 0u &&
-                      (layer.flags & QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT) == 0u,
-                  "Water/Acid splash layers must stay strictly non-emissive");
-        }
-    }
-    else
-    {
-        Check(l0.emission >= 5.0f && bLarge[1].renderMode == QR_GPU_PARTICLE_RENDER_SPARK,
-              "Lava splash must carry incandescent emission + spark layer");
-    }
+    CheckSplashLayerLayout(liquid, groups);
+    CheckSplashScalingAndCones(groups);
+    CheckSplashEmissionAndColor(groups[2], expectZeroEmission);
 }
 
 void VerifyRainDripAndSmokePresets()
@@ -1050,7 +1066,7 @@ void TestLiquidSplashesRainShatterAndModPresets()
     VerifyModParticleYamlRoundTrip();
 }
 
-void TestQrSpawnLiquidSplashApiAndBuilder()
+void TestLiquidSplashValidationAndDefaults(const QrFloat3D &worldUpY)
 {
     QrParticleBurstInfo bursts[4] = {};
     Check(qrBuildLiquidSplashBursts(nullptr, nullptr, 4u, bursts) == 0u,
@@ -1063,11 +1079,11 @@ void TestQrSpawnLiquidSplashApiAndBuilder()
     invalid.medium = QR_PARTICLE_MEDIUM_CUSTOM;
     Check(qrBuildLiquidSplashBursts(&invalid, nullptr, 4u, bursts) == 0u,
           "qrBuildLiquidSplashBursts must reject CUSTOM medium");
-    invalid.medium = static_cast<QrParticleMediumKind>(99u);
+    const uint32_t outOfRangeMedium = 99u;
+    std::memcpy(&invalid.medium, &outOfRangeMedium, sizeof(outOfRangeMedium));
     Check(qrBuildLiquidSplashBursts(&invalid, nullptr, 4u, bursts) == 0u,
           "qrBuildLiquidSplashBursts must reject out-of-range medium");
 
-    const QrFloat3D worldUpY = { { 0.0f, 1.0f, 0.0f } };
     QrLiquidSplashInfo water = {};
     water.medium = QR_PARTICLE_MEDIUM_WATER;
     water.origin = { { 1.0f, 2.0f, 3.0f } };
@@ -1088,9 +1104,14 @@ void TestQrSpawnLiquidSplashApiAndBuilder()
     Check(Near(bursts[0].origin.data[1], 2.0f + 1.5f * 0.025f, 1e-3f) &&
               bursts[1].origin.data[1] < 2.0f,
           "Water drops must spawn slightly above surface and bubbles below surface");
+}
 
-    // Horizontal velocity tilts drops slightly while keeping bubbles normal-aligned and the entire cone inside 45 deg.
-    QrLiquidSplashInfo tilted = water;
+void TestLiquidSplashVelocityTiltAndConeBudget(const QrFloat3D &worldUpY)
+{
+    QrParticleBurstInfo bursts[4] = {};
+    QrLiquidSplashInfo tilted = {};
+    tilted.medium = QR_PARTICLE_MEDIUM_WATER;
+    tilted.origin = { { 1.0f, 2.0f, 3.0f } };
     tilted.normal = worldUpY;
     tilted.velocity = { { 8.0f, -2.0f, 0.0f } };
     tilted.useCustomColor = QR_TRUE;
@@ -1100,12 +1121,17 @@ void TestQrSpawnLiquidSplashApiAndBuilder()
     Check(bursts[0].direction.data[0] > 0.10f && bursts[0].direction.data[1] > 0.95f &&
               Near(bursts[1].direction.data[0], 0.0f) && Near(bursts[1].direction.data[1], 1.0f),
           "Velocity tilt must gently bias water drops without tilting bubbles");
+    Check(Near(bursts[0].colorStart.data[0], 0.25f) &&
+              Near(bursts[0].colorStart.data[1], 0.50f) &&
+              Near(bursts[0].colorStart.data[2], 0.75f),
+          "useCustomColor must override water splash linear RGB tint");
 
     const float maxTotalAngleRad = 45.05f * (3.14159265358979323846f / 180.0f);
     for (QrParticleMediumKind med : { QR_PARTICLE_MEDIUM_WATER, QR_PARTICLE_MEDIUM_SLIME, QR_PARTICLE_MEDIUM_LAVA })
     {
-        QrLiquidSplashInfo highVel = water;
+        QrLiquidSplashInfo highVel = {};
         highVel.medium = med;
+        highVel.origin = tilted.origin;
         highVel.velocity = { { 20.0f, -2.0f, 0.0f } };
         QrParticleBurstInfo hvBursts[4] = {};
         const uint32_t expectedCnt = (med == QR_PARTICLE_MEDIUM_WATER) ? 2u : 3u;
@@ -1123,13 +1149,14 @@ void TestQrSpawnLiquidSplashApiAndBuilder()
                   "Tilted splash outer cone boundary exceeded 45 degrees from surface normal");
         }
     }
-    Check(Near(bursts[0].colorStart.data[0], 0.25f) &&
-              Near(bursts[0].colorStart.data[1], 0.50f) &&
-              Near(bursts[0].colorStart.data[2], 0.75f),
-          "useCustomColor must override water splash linear RGB tint");
+}
 
-    // Disable mist/bubbles/stain flags, plus SCREEN_DROPS on slime vs water.
-    QrLiquidSplashInfo noStainWater = water;
+void TestLiquidSplashFlagsAndMedia(const QrFloat3D &worldUpY)
+{
+    QrParticleBurstInfo bursts[4] = {};
+    QrLiquidSplashInfo noStainWater = {};
+    noStainWater.medium = QR_PARTICLE_MEDIUM_WATER;
+    noStainWater.origin = { { 1.0f, 2.0f, 3.0f } };
     noStainWater.flags = QR_LIQUID_SPLASH_DISABLE_MIST_BIT |
                          QR_LIQUID_SPLASH_DISABLE_BUBBLES_BIT |
                          QR_LIQUID_SPLASH_DISABLE_STAIN_BIT |
@@ -1159,6 +1186,14 @@ void TestQrSpawnLiquidSplashApiAndBuilder()
     Check(bursts[0].emission >= 5.0f && bursts[1].renderMode == QR_GPU_PARTICLE_RENDER_SPARK &&
               bursts[1].emission >= 25.0f,
           "Lava splash default emissionScale <= 0 must resolve to full 1.0 emission");
+}
+
+void TestQrSpawnLiquidSplashApiAndBuilder()
+{
+    const QrFloat3D worldUpY = { { 0.0f, 1.0f, 0.0f } };
+    TestLiquidSplashValidationAndDefaults(worldUpY);
+    TestLiquidSplashVelocityTiltAndConeBudget(worldUpY);
+    TestLiquidSplashFlagsAndMedia(worldUpY);
 }
 
 } // namespace

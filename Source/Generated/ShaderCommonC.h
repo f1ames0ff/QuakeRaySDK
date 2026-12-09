@@ -346,7 +346,7 @@ struct ShGlobalUniform
     uint32_t coreQ2RTX;
     uint32_t q2DepthGradMode;
     float skyNee;
-    uint32_t __padLightStats;
+    uint32_t surfaceStainWetReflections;
     uint32_t reflRefrEarlyOut;
     uint32_t neeLightSamples;
     float turbWarpStrength;
@@ -398,10 +398,6 @@ struct ShGlobalUniform
     float proceduralPlanetRingNormalInner[16];
     float proceduralPlanetRingColorOuter[16];
     float proceduralPlanetMeta[16];
-    uint32_t surfaceStainWetReflections;
-    uint32_t __padSurfaceStain1;
-    uint32_t __padSurfaceStain2;
-    uint32_t __padSurfaceStain3;
 };
 
 struct ShGeometryInstance

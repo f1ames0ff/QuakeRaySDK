@@ -633,7 +633,7 @@ GLOBAL_UNIFORM_MEMBERS = [
     (UINT32, 1, "q2DepthGradMode",                1),
     (FLOAT32, 1, "skyNee",                        1),
 
-    (UINT32, 1, "__padLightStats",                1),
+    (UINT32, 1, "surfaceStainWetReflections",     1),
     (UINT32, 1, "reflRefrEarlyOut",               1),
     (UINT32, 1, "neeLightSamples",                1),
     (FLOAT32, 1, "turbWarpStrength",              1),
@@ -716,12 +716,6 @@ GLOBAL_UNIFORM_MEMBERS = [
     (FLOAT32, 4, "proceduralPlanetRingNormalInner", 4),
     (FLOAT32, 4, "proceduralPlanetRingColorOuter",  4),
     (FLOAT32, 4, "proceduralPlanetMeta",          4),
-
-    # Surface stain runtime toggles (16-byte padded tail block).
-    (UINT32, 1, "surfaceStainWetReflections",     1),
-    (UINT32, 1, "__padSurfaceStain1",             1),
-    (UINT32, 1, "__padSurfaceStain2",             1),
-    (UINT32, 1, "__padSurfaceStain3",             1),
 ]
 
 GEOM_INSTANCE_MEMBERS = [

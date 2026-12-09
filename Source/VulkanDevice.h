@@ -272,6 +272,7 @@ private:
     void Destroy() noexcept;
 
     void LockSpatialFrame();
+    void RecordHostWorldUp(const QrFloat3D &worldUp);
     bool TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding);
     void NotifyGpuParticlesStaticSceneChanged();
     void FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const;
