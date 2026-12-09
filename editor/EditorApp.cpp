@@ -1181,8 +1181,11 @@ void EditorApp::RebuildModelCatalog()
 
 bool EditorApp::IsModelPreviewActive() const
 {
-    return m_sceneLoaded && m_editorMode == EditorMode::Material && m_materialTab == 1 &&
-           m_previewModelLoaded && !m_previewModel.frames.empty() &&
+    const bool modeWantsModel =
+        (m_editorMode == EditorMode::Material && m_materialTab == 1) ||
+        m_editorMode == EditorMode::Physics;
+    return m_sceneLoaded && modeWantsModel && m_previewModelLoaded &&
+           !m_previewModel.frames.empty() &&
            (!m_previewModel.skins.empty() || m_previewModel.hasMultiSections) && !m_choosingMode;
 }
 
@@ -1402,6 +1405,11 @@ bool EditorApp::SelectPreviewModel(int32_t catalogIndex)
     m_previewModelSection = 0;
     SelectPreviewModelSkin(0);
     ResetPreviewView();
+    m_physics.evalDirty = true;
+    if (m_editorMode == EditorMode::Physics)
+    {
+        SyncPhysicsPresetForCurrentModel();
+    }
 
     PrintMessage(("preview model: " + modelPath + " (" +
                   std::to_string(ActivePreviewSkinCount()) + " skins, " +
@@ -1879,6 +1887,12 @@ void EditorApp::UploadPreviewModel(float timeSeconds)
     const uint32_t cluster = ResolvePreviewModelCluster(m_scene, worldCenter, m_cameraPosition);
 
     m_previewMaterialBakes.BeginPass();
+    if (m_editorMode == EditorMode::Physics)
+    {
+        UploadPhysicsPreviewModel(worldCenter, scale, rotation, cluster);
+        m_previewMaterialBakes.EndPass(m_instance);
+        return;
+    }
     std::vector<QrVertex> verts;
     std::vector<QrVertex> meterVertices;
 
@@ -2130,6 +2144,7 @@ void EditorApp::UnloadSceneResources()
     m_previewModelLoaded = false;
     m_previewMaterialIndex = -1;
     m_previewModel = EditorPreviewModel{};
+    ResetPhysicsRuntimeResources();
 
     m_previewMaterialBakes.Destroy(m_instance);
     m_runtime.DestroyGpuResources(m_instance);
@@ -2205,6 +2220,7 @@ bool EditorApp::OpenSceneNow(const std::string &path)
     m_runtime.ApplySceneRenderDefaults();
 
     LoadMaterialsSession();
+    LoadDismemberSession();
     LoadModelsSession();
     LoadGameConfigGlobals();
     LoadLightsSession();
@@ -2624,6 +2640,7 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
     {
         AdvanceCelestialClock(deltaSeconds);
         AdvancePreviewEffects(deltaSeconds);
+        AdvancePhysicsPreview(deltaSeconds);
         if (IsModelPreviewActive() && m_previewAutoRotate && !m_previewModelDragging)
         {
             m_previewYaw += deltaSeconds * 0.65f;
@@ -2704,8 +2721,8 @@ std::vector<int32_t> FilterValidUndoIndices(const std::vector<int32_t> &indices,
 bool EditorApp::IsUndoGestureInProgress() const
 {
     return ImGui::IsAnyItemActive() || m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
-           m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_decorGizmoDragging ||
-           m_decorGrabDragging || m_placingSun;
+           m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_physics.gizmo.IsDragging() ||
+           m_decorGizmoDragging || m_decorGrabDragging || m_placingSun;
 }
 
 void EditorApp::CancelActiveViewportDrags()
@@ -2713,6 +2730,7 @@ void EditorApp::CancelActiveViewportDrags()
     FinishGizmoDrag(false);
     FinishLightGrab(false);
     FinishEffectGizmoDrag(false);
+    FinishPhysicsGizmoDrag(false);
     FinishLocalVolumeGizmoDrag(false);
     FinishParticleGizmoDrag(false);
     FinishDecorationGizmoDrag(false);
@@ -2732,6 +2750,7 @@ void EditorApp::CancelActiveViewportDrags()
     m_customPlacing = false;
     m_customCloning = -1;
     m_effectPlacing = false;
+    m_physics.clickToCutMode = false;
     m_decorPlacing = false;
 }
 
@@ -3305,6 +3324,7 @@ void EditorApp::SetCursorMode(bool panelOpen)
         FinishGizmoDrag(false);
         FinishLightGrab(false);
         FinishEffectGizmoDrag(false);
+        FinishPhysicsGizmoDrag(false);
         FinishLocalVolumeGizmoDrag(false);
         FinishDecorationGizmoDrag(false);
         FinishDecorationGrab(false);
@@ -3371,6 +3391,12 @@ void EditorApp::HandleMouseMoveEvent(const EditorEvent &event)
             m_window.WarpCursorToCenter(m_lastMouseX, m_lastMouseY);
         }
 
+        return;
+    }
+
+    if (!m_looking && m_editorMode == EditorMode::Physics &&
+        UpdatePhysicsGizmoDrag(event.x, event.y))
+    {
         return;
     }
 
@@ -3444,6 +3470,11 @@ void EditorApp::HandleFlyMouseButton(const EditorEvent &event)
 void EditorApp::HandlePreviewOrbitMouseButton(const EditorEvent &event)
 {
     if (event.button != 0)
+    {
+        return;
+    }
+
+    if (m_editorMode == EditorMode::Physics && HandlePhysicsViewportMouseButton(event))
     {
         return;
     }
@@ -3620,6 +3651,10 @@ void EditorApp::HandleModeCopyShortcut()
     {
         CopySelectedDecoration();
     }
+    else if (m_editorMode == EditorMode::Physics)
+    {
+        CopyPhysicsPreset();
+    }
 }
 
 void EditorApp::HandleModePasteShortcut()
@@ -3635,6 +3670,10 @@ void EditorApp::HandleModePasteShortcut()
     else if (m_editorMode == EditorMode::Decorations)
     {
         PasteCopiedDecoration();
+    }
+    else if (m_editorMode == EditorMode::Physics)
+    {
+        PastePhysicsPreset();
     }
 }
 
@@ -3666,8 +3705,9 @@ void EditorApp::HandleModeCtrlShortcut(EditorKey key)
 bool EditorApp::HasActiveViewportDrag() const
 {
     return m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
-           m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_decorGizmoDragging ||
-           m_decorGrabDragging || m_placingSun || m_marqueePending || m_marqueeDragging;
+           m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_physics.gizmo.IsDragging() ||
+           m_decorGizmoDragging || m_decorGrabDragging || m_placingSun || m_marqueePending ||
+           m_marqueeDragging;
 }
 
 void EditorApp::HandleUndoRedoShortcut(bool shift)
@@ -5461,7 +5501,8 @@ bool ShouldSkipSceneHoverPick(bool choosingMode, bool hasModal, bool modelPrevie
     return choosingMode || hasModal || modelPreviewActive;
 }
 
-const char *ActiveViewportDragHint(bool grabDragging, bool gizmoDragging, bool modelOrbitMode)
+const char *ActiveViewportDragHint(bool grabDragging, bool gizmoDragging, bool modelOrbitMode,
+                                   bool physicsMode)
 {
     if (grabDragging)
     {
@@ -5470,6 +5511,10 @@ const char *ActiveViewportDragHint(bool grabDragging, bool gizmoDragging, bool m
     if (gizmoDragging)
     {
         return "Release LMB to keep the move, Esc to return it";
+    }
+    if (modelOrbitMode && physicsMode)
+    {
+        return "LMB drag - orbit / gizmo   Shift+LMB - click cut on model   Wheel - zoom";
     }
     return modelOrbitMode ? "LMB drag - rotate model   Wheel - zoom" : nullptr;
 }
@@ -5519,6 +5564,8 @@ void EditorApp::UpdateHoverPick()
     m_hoverDecoration = -1;
     m_hoverDecorGizmoPart = EditorGizmoPart::None;
     m_hoverDecorGizmoAxis = -1;
+
+    UpdatePhysicsGizmoHover(m_ui.MouseX(), m_ui.MouseY(), m_ui.WantsMouse());
 
     if (ShouldSkipSceneHoverPick(m_choosingMode, HasModalOpen(), IsModelPreviewActive()) ||
         DispatchModeSpecificHover())
@@ -6090,6 +6137,7 @@ void EditorApp::DrawSelectionOverlay()
     DrawLightEditorViewportExtras();
     DrawParticleEditorViewportExtras(drawList, cam, showWorldExtras);
     DrawEffectsEditorViewportExtras();
+    DrawPhysicsEditorViewportExtras(drawList, cam);
     DrawLocalVolumesViewportExtras();
     DrawDecorationsEditorViewportExtras(drawList, cam);
 
@@ -6122,8 +6170,8 @@ const char *EditorApp::ResolveActiveViewportDragHint() const
     return ActiveViewportDragHint(
         m_grabDragging || m_decorGrabDragging,
         m_gizmoDragging || m_effectGizmoDragging || m_particleGizmo.dragging ||
-            m_decorGizmoDragging,
-        IsModelOrbitMode());
+            m_physics.gizmo.IsDragging() || m_decorGizmoDragging,
+        IsModelOrbitMode(), m_editorMode == EditorMode::Physics);
 }
 
 void EditorApp::DrawViewportOverlay()
@@ -6244,7 +6292,9 @@ bool EditorApp::BeginGizmoDrag(float cursorX, float cursorY)
             m_gizmoDirStart[2] = 0.0f;
         }
         PrintMessage(("gizmo: rotate custom " + std::to_string(m_selectedCustomLight) + " axis " +
-                      std::to_string(m_gizmoAxis)).c_str(), this);
+                      std::to_string(m_gizmoAxis))
+                         .c_str(),
+                     this);
         return true;
     }
 
@@ -6257,7 +6307,9 @@ bool EditorApp::BeginGizmoDrag(float cursorX, float cursorY)
                   std::to_string(m_gizmoAxis) + " from " +
                   std::to_string(int32_t(m_gizmoOrigin[0])) + " " +
                   std::to_string(int32_t(m_gizmoOrigin[1])) + " " +
-                  std::to_string(int32_t(m_gizmoOrigin[2]))).c_str(), this);
+                  std::to_string(int32_t(m_gizmoOrigin[2])))
+                     .c_str(),
+                 this);
     return true;
 }
 
@@ -6279,7 +6331,8 @@ void EditorApp::UpdateGizmoDrag(float cursorX, float cursorY)
         ViewBasis(side, up, forward);
 
         float deltaDeg = ((m_gizmoAxis == 1) ? (cursorY - m_gizmoStart[1])
-                                             : (cursorX - m_gizmoStart[0])) * 0.5f;
+                                             : (cursorX - m_gizmoStart[0])) *
+                         0.5f;
         const float dot = forward[0] * m_gizmoAxisVector[0] +
                           forward[1] * m_gizmoAxisVector[1] +
                           forward[2] * m_gizmoAxisVector[2];
@@ -10171,6 +10224,33 @@ bool EditorApp::SaveSystemConfigSession()
     return true;
 }
 
+bool EditorApp::SaveModifiedSessionFiles(bool writeMaterials, bool levelChanged,
+                                         bool modelsChanged, bool systemChanged,
+                                         bool dismemberChanged)
+{
+    if (writeMaterials && !SaveMaterialsSession())
+    {
+        return false;
+    }
+    if (levelChanged && !SaveLevelLightsSession())
+    {
+        return false;
+    }
+    if (modelsChanged && !SaveModelsSession())
+    {
+        return false;
+    }
+    if (systemChanged && !SaveSystemConfigSession())
+    {
+        return false;
+    }
+    if (dismemberChanged && !SaveDismemberSession())
+    {
+        return false;
+    }
+    return true;
+}
+
 bool EditorApp::ApplySession()
 {
     // Rendering the section rather than trusting the latch also settles an edit that was taken
@@ -10178,34 +10258,26 @@ bool EditorApp::ApplySession()
     const bool levelChanged = LevelFingerprint() != m_levelFingerprint;
     const bool modelsChanged = ModelsFingerprint() != m_modelsFingerprint;
     const bool systemChanged = HasUnsavedSystemSettings();
+    const bool dismemberChanged = HasUnsavedDismemberChanges();
+    const bool anyChanged =
+        !m_touchedMaterials.empty() || levelChanged || modelsChanged || systemChanged ||
+        dismemberChanged;
 
-    if (m_touchedMaterials.empty() && !levelChanged && !modelsChanged && !systemChanged)
+    if (!anyChanged)
     {
         PrintMessage("session: apply with nothing touched", this);
-        Notify("nothing to save: no material or level was edited");
+        Notify("nothing to save: no material, level, models, or dismember preset was edited");
         return false;
     }
 
     // The game's apply writes the whole merged session, so a target that does not exist yet is
-    // created by the first save even when only the level was edited.
-    const bool writeMaterials = !m_touchedMaterials.empty() || !m_materialsDocument.Exists();
+    // created by the first save when materials or level changes are written.
+    const bool writeMaterials =
+        !m_touchedMaterials.empty() ||
+        (!m_materialsDocument.Exists() && (levelChanged || systemChanged));
 
-    if (writeMaterials && !SaveMaterialsSession())
-    {
-        return false;
-    }
-
-    if (levelChanged && !SaveLevelLightsSession())
-    {
-        return false;
-    }
-
-    if (modelsChanged && !SaveModelsSession())
-    {
-        return false;
-    }
-
-    if (systemChanged && !SaveSystemConfigSession())
+    if (!SaveModifiedSessionFiles(writeMaterials, levelChanged, modelsChanged, systemChanged,
+                                  dismemberChanged))
     {
         return false;
     }
@@ -10256,6 +10328,7 @@ void EditorApp::DiscardSession()
         ApplyEditorSkyScope(m_skyGlobals, false, m_settings, m_sun);
     }
     LoadMaterialsSession();
+    LoadDismemberSession();
     LoadModelsSession();
     LoadLightsSession();
     if (m_sceneLoaded)
@@ -10302,8 +10375,9 @@ void EditorApp::ResetSession()
     std::string failed;
 
     for (const std::string &path : { m_sessionPaths.materials, m_sessionPaths.lights,
-                                     m_sessionPaths.models, m_sessionPaths.materialsBackup,
-                                     m_sessionPaths.lightsBackup, m_sessionPaths.modelsBackup })
+                                     m_sessionPaths.dismember, m_sessionPaths.models,
+                                     m_sessionPaths.materialsBackup, m_sessionPaths.lightsBackup,
+                                     m_sessionPaths.dismemberBackup, m_sessionPaths.modelsBackup })
     {
         if (!RemoveSessionFile(path, failed))
         {
@@ -10359,6 +10433,7 @@ void EditorApp::ResetSession()
     m_scene.lights.clear();
 
     LoadMaterialsSession();
+    LoadDismemberSession();
     LoadModelsSession();
     LoadLightsSession();
     if (m_sceneLoaded)
@@ -10370,7 +10445,8 @@ void EditorApp::ResetSession()
     m_undoResetPending = true;
 
     const std::string message = "session: reset, removed " + m_sessionPaths.materials + ", " +
-                                m_sessionPaths.lights + " and " + m_sessionPaths.models;
+                                m_sessionPaths.lights + ", " + m_sessionPaths.dismember +
+                                " and " + m_sessionPaths.models;
 
     PrintMessage(message.c_str(), this);
     Notify("session reset, defaults restored");
@@ -10413,7 +10489,8 @@ void EditorApp::RequestSessionAction(PendingSessionAction action, const std::str
     m_pendingActionFlag = flag;
 
     if (m_sceneLoaded && m_touchedMaterials.empty() && LevelFingerprint() == m_levelFingerprint &&
-        ModelsFingerprint() == m_modelsFingerprint && !HasUnsavedSystemSettings())
+        ModelsFingerprint() == m_modelsFingerprint && !HasUnsavedSystemSettings() &&
+        !HasUnsavedDismemberChanges())
     {
         m_levelTouched = false;
         m_modelsTouched = false;
@@ -10639,7 +10716,8 @@ bool EditorApp::PlayLevelNow()
     }
 
     if (m_touchedMaterials.empty() && LevelFingerprint() == m_levelFingerprint &&
-        ModelsFingerprint() == m_modelsFingerprint && !HasUnsavedSystemSettings())
+        ModelsFingerprint() == m_modelsFingerprint && !HasUnsavedSystemSettings() &&
+        !HasUnsavedDismemberChanges())
     {
         m_levelTouched = false;
         m_modelsTouched = false;
@@ -10905,6 +10983,10 @@ void EditorApp::DrawSessionPromptDirtyFiles()
     {
         ImGui::TextWrapped("%s", ResolveSystemConfigPath().c_str());
     }
+    if (HasUnsavedDismemberChanges())
+    {
+        ImGui::TextWrapped("%s", m_sessionPaths.dismember.c_str());
+    }
 }
 
 void EditorApp::DrawSessionPrompt()
@@ -11029,6 +11111,7 @@ void EditorApp::DrawResetPrompt()
         ImGui::Spacing();
         ImGui::TextWrapped("%s", m_sessionPaths.materials.c_str());
         ImGui::TextWrapped("%s", m_sessionPaths.lights.c_str());
+        ImGui::TextWrapped("%s", m_sessionPaths.dismember.c_str());
         ImGui::TextWrapped("%s", m_sessionPaths.models.c_str());
         ImGui::Spacing();
         ImGui::Separator();
@@ -11716,6 +11799,8 @@ struct EditorLaunchConfig
     std::string initialTab;
     std::string materialsOverride;
     std::string lightsOverride;
+    std::string physicsModel;
+    int32_t physicsCut = -1;
     std::string modelsOverride;
     std::string screenshotPath;
     uint32_t maxFrames = 0;
@@ -11723,6 +11808,7 @@ struct EditorLaunchConfig
     bool hasShaders = false;
     bool hasBlueNoise = false;
     bool noPanel = false;
+    bool physicsGrey = false;
 };
 
 struct StringFlagBinding
@@ -11743,6 +11829,7 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
         { "--tab", &config.initialTab, nullptr },
         { "--materials", &config.materialsOverride, nullptr },
         { "--lights", &config.lightsOverride, nullptr },
+        { "--physics-model", &config.physicsModel, nullptr },
         { "--models", &config.modelsOverride, nullptr },
         { "--screenshot", &config.screenshotPath, nullptr },
     };
@@ -11754,6 +11841,11 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
         if (argument == "--no-panel")
         {
             config.noPanel = true;
+            continue;
+        }
+        if (argument == "--physics-grey")
+        {
+            config.physicsGrey = true;
             continue;
         }
 
@@ -11770,6 +11862,18 @@ void ParseEditorCliArgs(const std::vector<std::string> &args, EditorLaunchConfig
             if (end != nullptr && *end == '\0')
             {
                 config.maxFrames = uint32_t(parsed);
+            }
+
+            continue;
+        }
+        if (argument == "--physics-cut")
+        {
+            char *end = nullptr;
+            const long parsed = std::strtol(args[++i].c_str(), &end, 10);
+
+            if (end != nullptr && *end == '\0')
+            {
+                config.physicsCut = int32_t(parsed);
             }
 
             continue;
@@ -11906,6 +12010,9 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
     m_screenshotPath = config.screenshotPath;
     m_maxFrames = config.maxFrames;
     m_noPanel = config.noPanel;
+    m_physics.greyLighting = config.physicsGrey;
+    m_physicsModelOverride = config.physicsModel;
+    m_physicsCutOverride = config.physicsCut;
 
     NormalizeFolder(m_shaderFolder);
     m_sessionPaths = BuildEffectiveSessionPaths(m_materialsOverride, m_lightsOverride,

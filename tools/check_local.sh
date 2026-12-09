@@ -186,6 +186,10 @@ if [[ "$no_build" -eq 0 ]]; then
     else
         cmake_args+=(-DQR_BUILD_PHYSICS=OFF)
     fi
+    if [[ "${QR_CHECK_EDITOR:-0}" == "1" ]]; then
+        cmake_args+=(-DQR_BUILD_EDITOR=ON)
+        build_targets+=(qray_editor_multiselect_tests)
+    fi
     if [[ -n "${VULKAN_HEADERS_DIR:-}" ]]; then
         cmake_args+=(-DVulkan_INCLUDE_DIR="$VULKAN_HEADERS_DIR")
     fi

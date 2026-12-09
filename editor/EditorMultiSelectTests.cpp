@@ -16,6 +16,8 @@
 //
 
 #include "Assets.h"
+#include "EditorDismember.h"
+#include "EditorGizmo.h"
 #include "EditorAiModelDownload.h"
 #include "EditorAiTexture.h"
 #include "EditorAiWorkerClient.h"
@@ -6903,6 +6905,7 @@ bool TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync()
     return clearedOk;
 }
 
+
 void AppendAliasPose(std::vector<uint8_t> &out, const char *name, uint8_t zTop)
 {
     for (int i = 0; i < 8; i++)
@@ -7942,6 +7945,1119 @@ bool TestEditorLevelFogEnabledRoundTrip()
     return CheckLevelFogPersistenceAndUndo(doc, runtime.settings);
 }
 
+void AppendTestBoxMesh(std::vector<QrVertex> &verts, std::vector<uint32_t> &indices,
+                       const float bmin[3], const float bmax[3], const float frameCenter[3])
+{
+    static constexpr int kFaces[6][4] = {
+        { 0, 2, 3, 1 }, { 4, 5, 7, 6 }, { 0, 1, 5, 4 },
+        { 2, 6, 7, 3 }, { 0, 4, 6, 2 }, { 1, 3, 7, 5 },
+    };
+    static constexpr float kNormals[6][3] = {
+        { -1, 0, 0 }, { 1, 0, 0 }, { 0, -1, 0 }, { 0, 1, 0 }, { 0, 0, -1 }, { 0, 0, 1 },
+    };
+    float corners[8][3] = {};
+    for (int i = 0; i < 8; i++)
+    {
+        corners[i][0] = ((i & 1) ? bmax[0] : bmin[0]) - frameCenter[0];
+        corners[i][1] = ((i & 2) ? bmax[1] : bmin[1]) - frameCenter[1];
+        corners[i][2] = ((i & 4) ? bmax[2] : bmin[2]) - frameCenter[2];
+    }
+    for (int f = 0; f < 6; f++)
+    {
+        const uint32_t base = uint32_t(verts.size());
+        for (int c = 0; c < 4; c++)
+        {
+            QrVertex v{};
+            std::copy_n(corners[kFaces[f][c]], 3, v.position);
+            std::copy_n(kNormals[f], 3, v.normal);
+            v.texCoord[0] = (c == 1 || c == 2) ? 1.0f : 0.0f;
+            v.texCoord[1] = (c >= 2) ? 1.0f : 0.0f;
+            v.packedColor = 0xFFFFFFFFu;
+            verts.push_back(v);
+        }
+        indices.push_back(base + 0);
+        indices.push_back(base + 1);
+        indices.push_back(base + 2);
+        indices.push_back(base + 0);
+        indices.push_back(base + 2);
+        indices.push_back(base + 3);
+    }
+}
+
+EditorPreviewModel MakeTestHumanMdl()
+{
+    EditorPreviewModel model;
+    model.path = "progs/soldier.mdl";
+    EditorTexture skin;
+    skin.name = "progs/soldier.mdl:skin0";
+    skin.width = 4;
+    skin.height = 4;
+    skin.rgba.assign(64, 200u);
+    model.skins.push_back(skin);
+
+    for (int f = 0; f < 2; f++)
+    {
+        EditorPreviewModelFrame frame;
+        frame.name = (f == 0) ? "stand1" : "run1";
+        frame.center[0] = (f == 0) ? 1.0f : 5.0f;
+        frame.center[1] = (f == 0) ? 0.0f : -2.0f;
+        frame.center[2] = (f == 0) ? 12.0f : 14.0f;
+        frame.radius = 28.0f;
+
+        const float dyArmR = (f == 1) ? 4.0f : 0.0f;
+        const float torsoMin[3] = { -6.0f, -6.0f, 0.0f };
+        const float torsoMax[3] = { 6.0f, 6.0f, 24.0f };
+        const float armRMin[3] = { -3.0f, 4.0f + dyArmR, 12.0f };
+        const float armRMax[3] = { 3.0f, 22.0f + dyArmR, 18.0f };
+        const float armLMin[3] = { -3.0f, -22.0f, 12.0f };
+        const float armLMax[3] = { 3.0f, -4.0f, 18.0f };
+
+        AppendTestBoxMesh(frame.vertices, frame.indices, torsoMin, torsoMax, frame.center);
+        AppendTestBoxMesh(frame.vertices, frame.indices, armRMin, armRMax, frame.center);
+        AppendTestBoxMesh(frame.vertices, frame.indices, armLMin, armLMax, frame.center);
+        model.frames.push_back(std::move(frame));
+    }
+    return model;
+}
+
+bool TestDismemberYamlRoundTrip()
+{
+    const EditorSessionPaths sp = BuildEditorSessionPaths("", "", "/tmp/quake/id1/maps/e1m1.bsp");
+    if (!Check(sp.dismember == "/tmp/quake/id1/maps/qray.dismember.yaml", "dismember session path") ||
+        !Check(sp.dismemberBackup == "/tmp/quake/id1/maps/qray.backup_dismember.yaml",
+               "dismember backup path"))
+    {
+        return false;
+    }
+
+    EditorDismemberPreset preset;
+    preset.modelName = "PROGS\\SOLDIER.MDL";
+    preset.topologyHash = 0x1122334455667788ull;
+    preset.tier = EditorDismemberTier::Normal;
+    preset.refFrame = 0;
+
+    EditorCutPlaneDef arm;
+    arm.name = "arm_r";
+    arm.parentPiece = 0;
+    arm.kind = EditorCutKind::Limb;
+    arm.zone = EditorCutZone::Upper;
+    arm.pos[0] = 0.0f;
+    arm.pos[1] = 10.0f;
+    arm.pos[2] = 15.0f;
+    arm.normal[0] = 0.0f;
+    arm.normal[1] = 1.0f;
+    arm.normal[2] = 0.0f;
+    arm.halfSize[0] = 8.0f;
+    arm.halfSize[1] = 7.0f;
+    arm.depth = 20.0f;
+
+    EditorCutPlaneDef gun;
+    gun.name = "gun";
+    gun.parentPiece = 1;
+    gun.kind = EditorCutKind::Weapon;
+    gun.zone = EditorCutZone::Auto;
+    gun.pos[0] = 2.0f;
+    gun.pos[1] = 18.0f;
+    gun.pos[2] = 15.0f;
+    gun.normal[0] = 0.0f;
+    gun.normal[1] = 1.0f;
+    gun.normal[2] = 0.0f;
+    gun.halfSize[0] = 6.0f;
+    gun.halfSize[1] = 6.0f;
+    gun.depth = 12.0f;
+
+    preset.cuts = { arm, gun };
+    const std::string yaml = EditorDismemberDocument::FormatPresetsYaml({ preset });
+
+    EditorDismemberDocument doc;
+    doc.LoadFromText(yaml);
+    const std::vector<EditorDismemberPreset> parsed = doc.ReadAll();
+    if (!Check(parsed.size() == 1u, "parsed 1 preset"))
+    {
+        return false;
+    }
+    const EditorDismemberPreset &rp = parsed[0];
+    return Check(rp.modelName == "progs/soldier.mdl", "normalized model name") &&
+           Check(rp.topologyHash == 0x1122334455667788ull, "topology hash") &&
+           Check(rp.tier == EditorDismemberTier::Normal, "tier roundtrip") &&
+           Check(rp.cuts.size() == 2u, "2 cuts roundtrip") &&
+           Check(rp.cuts[1].parentPiece == 1, "named parent roundtrip") &&
+           Check(rp.cuts[1].kind == EditorCutKind::Weapon, "weapon kind roundtrip") &&
+           Check(rp.cuts[0].zone == EditorCutZone::Upper, "upper zone roundtrip") &&
+           Check(std::fabs(rp.cuts[0].halfSize[0] - 8.0f) < 0.05f, "halfSize roundtrip") &&
+           Check(std::fabs(rp.cuts[0].depth - 20.0f) < 0.05f, "depth roundtrip");
+}
+
+bool TestBoundedPlaneSingleLimbAndCaps()
+{
+    const EditorPreviewModel model = MakeTestHumanMdl();
+    EditorDismemberPreset preset;
+    preset.modelName = "progs/soldier.mdl";
+    preset.refFrame = 0;
+
+    EditorCutPlaneDef cut;
+    cut.name = "arm_r";
+    cut.parentPiece = 0;
+    cut.kind = EditorCutKind::Limb;
+    cut.pos[0] = 0.0f;
+    cut.pos[1] = 12.0f;
+    cut.pos[2] = 15.0f;
+    cut.normal[0] = 0.0f;
+    cut.normal[1] = 1.0f;
+    cut.normal[2] = 0.0f;
+    cut.halfSize[0] = 8.0f;
+    cut.halfSize[1] = 8.0f;
+    cut.depth = 20.0f;
+    preset.cuts.push_back(cut);
+
+    EditorDismemberEvalResult eval0, eval1;
+    if (!Check(EvaluateDismemberPreview(model, preset, 0, 10.0f,
+                                         EditorDismemberPreviewZone::AllCuts, eval0),
+               "eval frame 0") ||
+        !Check(EvaluateDismemberPreview(model, preset, 1, 10.0f,
+                                         EditorDismemberPreviewZone::AllCuts, eval1),
+               "eval frame 1"))
+    {
+        return false;
+    }
+
+    return Check(eval0.pieces.size() == 2u, "2 pieces (body + right arm)") &&
+           Check(eval0.cutDetachedTris.size() == 1u && eval0.cutDetachedTris[0] > 0u,
+                 "detached tris > 0") &&
+           Check(eval0.pieces[0].capTriangleCount > 0u && eval0.pieces[1].capTriangleCount > 0u,
+                 "both body and limb have ear-clipped meat caps") &&
+           Check(eval0.pieces[1].refCentroid[1] > 10.0f,
+                 "detached piece is +Y arm (opposite -Y arm stays on body)") &&
+           Check(eval0.cutDetachedTris[0] == eval1.cutDetachedTris[0],
+                 "ref_frame invariance across animated frame 1");
+}
+
+bool TestClickPickCutPlacement()
+{
+    const EditorPreviewModel model = MakeTestHumanMdl();
+    EditorDismemberPreset emptyPreset;
+    emptyPreset.modelName = "progs/soldier.mdl";
+    emptyPreset.refFrame = 0;
+
+    EditorDismemberEvalResult eval;
+    if (!Check(EvaluateDismemberPreview(model, emptyPreset, 1, 0.0f,
+                                         EditorDismemberPreviewZone::AllCuts, eval),
+               "eval un-cut frame 1"))
+    {
+        return false;
+    }
+
+    const float worldCenter[3] = { 0.0f, 0.0f, 0.0f };
+    const float scale = 1.0f;
+    const float rotation[3][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+    const float rayOrigin[3] = { 100.0f, 19.0f - model.frames[1].center[1],
+                                 15.0f - model.frames[1].center[2] };
+    const float rayDir[3] = { -1.0f, 0.0f, 0.0f };
+
+    const EditorModelRayHit hit =
+        RaycastDismemberPieces(eval.pieces, worldCenter, scale, rotation, rayOrigin, rayDir);
+    if (!Check(hit.hit, "ray hit +Y arm on frame 1") ||
+        !Check(std::fabs(hit.refPoint[1] - 15.0f) < 0.1f, "recovered exact ref_frame Y=15"))
+    {
+        return false;
+    }
+
+    EditorCutPlaneDef autoCut;
+    if (!Check(EstimateBoundedCutAtHit(model, 0, hit, 0, autoCut), "estimate cut at hit"))
+    {
+        return false;
+    }
+
+    emptyPreset.cuts.push_back(autoCut);
+    EditorDismemberEvalResult sliced;
+    return Check(EvaluateDismemberPreview(model, emptyPreset, 1, 0.0f,
+                                          EditorDismemberPreviewZone::AllCuts, sliced),
+                 "eval click-estimated cut") &&
+           Check(!sliced.cutDetachedTris.empty() && sliced.cutDetachedTris[0] > 0u,
+                 "click-estimated cut detaches limb triangles");
+}
+
+bool HasLeftFootOnConnectedPiece(const EditorSlicedPiece &pc)
+{
+    for (const auto &sm : pc.subMeshes)
+    {
+        for (const QrVertex &v : sm.vertices)
+        {
+            if (v.position[1] > 4.0f && v.position[2] < -15.0f)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool ArmPieceHasSword(const EditorSlicedPiece &pc)
+{
+    for (const auto &sm : pc.subMeshes)
+    {
+        for (const QrVertex &v : sm.vertices)
+        {
+            if (v.position[1] < -19.0f)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+EditorPreviewModel BuildConnectedHumanTestModel()
+{
+    EditorPreviewModel model;
+    model.path = "progs/connected_human.mdl";
+    EditorTexture skin;
+    skin.name = "progs/connected_human.mdl:skin0";
+    skin.width = 4;
+    skin.height = 4;
+    skin.rgba.assign(64, 200u);
+    model.skins.push_back(skin);
+
+    EditorPreviewModelFrame frame;
+    frame.name = "stand";
+    frame.radius = 28.0f;
+
+    const float pelvis[2][3] = { { -4.0f, -4.0f, 0.0f }, { 4.0f, 4.0f, 12.0f } };
+    const float hipL[2][3] = { { -4.0f, 4.0f, 0.0f }, { 4.0f, 10.0f, 8.0f } };
+    const float legL[2][3] = { { -4.0f, 4.0f, -20.0f }, { 4.0f, 10.0f, 0.0f } };
+    const float hipR[2][3] = { { -4.0f, -10.0f, 0.0f }, { 4.0f, -4.0f, 8.0f } };
+    const float legR[2][3] = { { -4.0f, -10.0f, -20.0f }, { 4.0f, -4.0f, 0.0f } };
+    const float chest[2][3] = { { -4.0f, -4.0f, 12.0f }, { 4.0f, 4.0f, 24.0f } };
+    const float armL[2][3] = { { -4.0f, 4.0f, 12.0f }, { 4.0f, 16.0f, 20.0f } };
+    const float armR[2][3] = { { -4.0f, -16.0f, 12.0f }, { 4.0f, -4.0f, 20.0f } };
+    const float sword[2][3] = { { -2.0f, -20.0f, 13.0f }, { 2.0f, -17.5f, 22.0f } };
+
+    AppendTestBoxMesh(frame.vertices, frame.indices, pelvis[0], pelvis[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, hipL[0], hipL[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, legL[0], legL[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, hipR[0], hipR[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, legR[0], legR[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, chest[0], chest[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, armL[0], armL[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, armR[0], armR[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, sword[0], sword[1], frame.center);
+    model.frames.push_back(std::move(frame));
+    return model;
+}
+
+bool VerifyFlippedAndArmSwordCuts(const EditorPreviewModel &model, EditorDismemberPreset preset,
+                                   uint32_t expectedLegTris)
+{
+    float pitchPlus90[3] = {};
+    PitchYawDegToNormal(90.0f, 35.0f, pitchPlus90);
+    preset.cuts[0].normal[0] = pitchPlus90[0];
+    preset.cuts[0].normal[1] = pitchPlus90[1];
+    preset.cuts[0].normal[2] = pitchPlus90[2];
+    EditorDismemberEvalResult evalUp;
+    if (!Check(EvaluateDismemberPreview(model, preset, 0, 10.0f,
+                                         EditorDismemberPreviewZone::AllCuts, evalUp),
+               "eval flipped +Z normal") ||
+        !Check(evalUp.cutDetachedTris[0] == expectedLegTris,
+               "flipped normal detaches exact same right leg") ||
+        !Check(evalUp.pieces[1].refCentroid[1] < -4.0f, "flipped cut still detaches right leg") ||
+        !Check(evalUp.pieces[1].explodeOffsetLocal[2] < 0.0f,
+               "flipped explode still pushes leg outward (-Z)"))
+    {
+        return false;
+    }
+
+    EditorCutPlaneDef mirrored = preset.cuts[0];
+    MirrorCutPlaneLeftRight(mirrored);
+    if (!Check(mirrored.name == "limb_1", "MirrorCutPlaneLeftRight does not append _m"))
+    {
+        return false;
+    }
+
+    EditorCutPlaneDef cutArmR;
+    cutArmR.name = "arm_r";
+    cutArmR.parentPiece = 1; // intentionally wrong parent (legR)
+    cutArmR.pos[0] = 0.0f;
+    cutArmR.pos[1] = -10.0f;
+    cutArmR.pos[2] = 16.0f;
+    cutArmR.normal[0] = 0.0f;
+    cutArmR.normal[1] = -1.0f;
+    cutArmR.normal[2] = 0.0f;
+    cutArmR.halfSize[0] = 5.5f;
+    cutArmR.halfSize[1] = 5.5f;
+    preset.cuts.push_back(cutArmR);
+
+    EditorDismemberEvalResult evalArm;
+    if (!Check(EvaluateDismemberPreview(model, preset, 0, 10.0f,
+                                         EditorDismemberPreviewZone::AllCuts, evalArm),
+               "eval stale parent armR + floating sword") ||
+        !Check(evalArm.pieces.size() == 3u, "body + legR + armR(with sword)"))
+    {
+        return false;
+    }
+    return Check(ArmPieceHasSword(evalArm.pieces[2]), "floating sword attached to severed right arm");
+}
+
+bool TestConnectedTwoLegsSingleLegCutAndFlipInvariance()
+{
+    const EditorPreviewModel model = BuildConnectedHumanTestModel();
+
+    EditorDismemberPreset preset;
+    preset.modelName = "progs/connected_human.mdl";
+    preset.refFrame = 0;
+
+    EditorCutPlaneDef cutLegR;
+    cutLegR.name = "limb_1";
+    cutLegR.parentPiece = 0;
+    cutLegR.pos[0] = 0.0f;
+    cutLegR.pos[1] = -7.0f;
+    cutLegR.pos[2] = -10.0f;
+    cutLegR.normal[0] = 0.0f;
+    cutLegR.normal[1] = 0.0f;
+    cutLegR.normal[2] = -1.0f;
+    cutLegR.halfSize[0] = 5.5f;
+    cutLegR.halfSize[1] = 5.5f;
+    preset.cuts.push_back(cutLegR);
+
+    EditorDismemberEvalResult evalDown;
+    if (!Check(EvaluateDismemberPreview(model, preset, 0, 10.0f,
+                                         EditorDismemberPreviewZone::AllCuts, evalDown),
+               "eval connected human legR -Z") ||
+        !Check(evalDown.pieces.size() == 2u, "only 2 pieces (body+legL vs legR)") ||
+        !Check(evalDown.cutDetachedTris[0] > 0u, "legR detached tris > 0"))
+    {
+        return false;
+    }
+    if (!Check(evalDown.pieces[1].refCentroid[1] < -4.0f, "detached piece is -Y right leg") ||
+        !Check(HasLeftFootOnConnectedPiece(evalDown.pieces[0]),
+               "left leg stays 100% intact on body") ||
+        !Check(!HasLeftFootOnConnectedPiece(evalDown.pieces[1]),
+               "left leg did not leak into right leg piece") ||
+        !Check(!evalDown.cutSeamSegmentsLocal.empty() && !evalDown.cutSeamSegmentsLocal[0].empty(),
+               "seam ring recorded for viewport"))
+    {
+        return false;
+    }
+
+    return VerifyFlippedAndArmSwordCuts(model, preset, evalDown.cutDetachedTris[0]);
+}
+
+bool NearVec3Eq(const float a[3], const float b[3])
+{
+    return Near(a[0], b[0]) && Near(a[1], b[1]) && Near(a[2], b[2]);
+}
+
+bool NearZeroVec3(const float a[3])
+{
+    return Near(a[0], 0.0f) && Near(a[1], 0.0f) && Near(a[2], 0.0f);
+}
+
+bool VerifyExplodedParentEdgeCases(const EditorPreviewModel &model, EditorDismemberPreset preset)
+{
+    EditorDismemberEvalResult evalZero;
+    if (!Check(EvaluateDismemberPreview(model, preset, 0, 0.0f,
+                                         EditorDismemberPreviewZone::AllCuts, evalZero),
+               "eval zero explode") ||
+        !Check(NearZeroVec3(evalZero.cutVisualOffsetLocal[1].data()),
+               "zero explode produces zero child cut visual offset"))
+    {
+        return false;
+    }
+
+    preset.cuts[1].pos[0] = 200.0f;
+    EditorDismemberEvalResult evalMiss;
+    if (!Check(EvaluateDismemberPreview(model, preset, 0, 14.0f,
+                                         EditorDismemberPreviewZone::AllCuts, evalMiss),
+               "eval unsliced child cut") ||
+        !Check(evalMiss.cutEffectiveParentPiece[1] == 1 &&
+                   Near(evalMiss.cutVisualOffsetLocal[1][0],
+                        evalMiss.pieces[1].explodeOffsetLocal[0]),
+               "unsliced child cut must not snap visual offset back to body"))
+    {
+        return false;
+    }
+
+    preset.cuts[1].pos[0] = -1.0f;
+    EditorDismemberEvalResult evalFallback;
+    if (!Check(EvaluateDismemberPreview(model, preset, 0, 14.0f,
+                                         EditorDismemberPreviewZone::AllCuts, evalFallback),
+               "eval body-fallback cut") ||
+        !Check(evalFallback.cutEffectiveParentPiece[1] == 0 &&
+                   NearZeroVec3(evalFallback.cutVisualOffsetLocal[1].data()),
+               "body-fallback cut reports body visual offset"))
+    {
+        return false;
+    }
+    return true;
+}
+
+bool TestDismemberExplodedParentCutVisualOffset()
+{
+    EditorPreviewModel model;
+    model.path = "progs/chain_limb.mdl";
+    EditorTexture skin;
+    skin.name = "progs/chain_limb.mdl:skin0";
+    skin.width = 4;
+    skin.height = 4;
+    skin.rgba.assign(64, 200u);
+    model.skins.push_back(skin);
+
+    EditorPreviewModelFrame frame;
+    frame.name = "stand";
+    frame.radius = 40.0f;
+
+    const float body[2][3] = { { -6.0f, -6.0f, -6.0f }, { 4.0f, 6.0f, 6.0f } };
+    const float upperLimb[2][3] = { { 4.0f, -3.0f, -3.0f }, { 20.0f, 3.0f, 3.0f } };
+    const float lowerLimb[2][3] = { { 20.0f, -3.0f, -3.0f }, { 36.0f, 3.0f, 3.0f } };
+    AppendTestBoxMesh(frame.vertices, frame.indices, body[0], body[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, upperLimb[0], upperLimb[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, lowerLimb[0], lowerLimb[1], frame.center);
+    model.frames.push_back(std::move(frame));
+
+    EditorDismemberPreset preset;
+    preset.modelName = "progs/chain_limb.mdl";
+    preset.refFrame = 0;
+
+    EditorCutPlaneDef cut0;
+    cut0.name = "limb_1";
+    cut0.parentPiece = 0;
+    cut0.pos[0] = 12.0f;
+    cut0.pos[1] = 0.0f;
+    cut0.pos[2] = 0.0f;
+    cut0.normal[0] = 1.0f;
+    cut0.normal[1] = 0.0f;
+    cut0.normal[2] = 0.0f;
+    cut0.halfSize[0] = 8.0f;
+    cut0.halfSize[1] = 8.0f;
+
+    EditorCutPlaneDef cut1 = cut0;
+    cut1.name = "limb_2";
+    cut1.parentPiece = 1;
+    cut1.pos[0] = 28.0f;
+    preset.cuts = { cut0, cut1 };
+
+    EditorDismemberEvalResult eval;
+    if (!Check(EvaluateDismemberPreview(model, preset, 0, 14.0f,
+                                         EditorDismemberPreviewZone::AllCuts, eval),
+               "eval hierarchical exploded cuts") ||
+        !Check(eval.pieces.size() == 3u && eval.cutEffectiveParentPiece.size() == 2u &&
+                   eval.cutVisualOffsetLocal.size() == 2u,
+               "exploded eval piece and visual offset counts") ||
+        !Check(eval.cutEffectiveParentPiece[0] == 0 && eval.cutEffectiveParentPiece[1] == 1,
+               "cutEffectiveParentPiece tracks parent piece 1 for child cut"))
+    {
+        return false;
+    }
+
+    const float *p1Off = eval.pieces[1].explodeOffsetLocal;
+    const float p1Len = std::sqrt(p1Off[0] * p1Off[0] + p1Off[1] * p1Off[1] + p1Off[2] * p1Off[2]);
+    if (!Check(p1Len > 10.0f, "parent piece 1 must explode outward") ||
+        !Check(NearZeroVec3(eval.cutVisualOffsetLocal[0].data()),
+               "root cut 0 must stay at zero parent offset") ||
+        !Check(NearVec3Eq(eval.cutVisualOffsetLocal[1].data(), p1Off),
+               "child cut 1 visual offset must equal shifted parent piece explodeOffsetLocal"))
+    {
+        return false;
+    }
+    return VerifyExplodedParentEdgeCases(model, preset);
+}
+
+float TestDot3(const float a[3], const float b[3])
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+bool CheckRightHandedOrthonormal(const float axes[3][3], const char *msg)
+{
+    const float cx[3] = {
+        axes[0][1] * axes[1][2] - axes[0][2] * axes[1][1],
+        axes[0][2] * axes[1][0] - axes[0][0] * axes[1][2],
+        axes[0][0] * axes[1][1] - axes[0][1] * axes[1][0],
+    };
+    return Check(Near(TestDot3(axes[0], axes[0]), 1.0f, 1e-4f) &&
+                     Near(TestDot3(axes[1], axes[1]), 1.0f, 1e-4f) &&
+                     Near(TestDot3(axes[2], axes[2]), 1.0f, 1e-4f) &&
+                     Near(TestDot3(axes[0], axes[1]), 0.0f, 1e-4f) &&
+                     Near(TestDot3(axes[0], axes[2]), 0.0f, 1e-4f) &&
+                     Near(TestDot3(axes[1], axes[2]), 0.0f, 1e-4f) &&
+                     TestDot3(cx, axes[2]) > 0.99f,
+                 msg);
+}
+
+bool VerifyGizmoBases()
+{
+    float axes[3][3] = {};
+    const float nUp[3] = { 0.0f, 0.0f, 1.0f };
+    EditorTransformGizmo::BuildNormalBasis(nUp, axes);
+    if (!CheckRightHandedOrthonormal(axes, "BuildNormalBasis +Z orthonormal right-handed"))
+    {
+        return false;
+    }
+    const float nDown[3] = { 0.0f, 0.0f, -1.0f };
+    EditorTransformGizmo::BuildNormalBasis(nDown, axes);
+    if (!CheckRightHandedOrthonormal(axes, "BuildNormalBasis -Z orthonormal right-handed"))
+    {
+        return false;
+    }
+    const float nTilt[3] = { 0.26f, -0.88f, 0.39f };
+    EditorTransformGizmo::BuildNormalBasis(nTilt, axes);
+    if (!CheckRightHandedOrthonormal(axes, "BuildNormalBasis tilted orthonormal right-handed"))
+    {
+        return false;
+    }
+    const float spotDir[3] = { 0.0f, 2.0f, 0.0f };
+    EditorTransformGizmo::BuildSpotBasis(true, spotDir, axes);
+    return Check(Near(axes[0][0], 0.0f) && Near(axes[0][1], 1.0f) && Near(axes[1][0], -1.0f) &&
+                     Near(axes[1][1], 0.0f) && Near(axes[2][2], 1.0f),
+                 "BuildSpotBasis aligns local X/Y horizontally with spot direction");
+}
+
+bool VerifyGizmoCenterAndArrowDrag(const EditorCameraBasis &cam, EditorTransformGizmo &gizmo)
+{
+    EditorGizmoPose pose;
+    EditorGizmoConfig cfg;
+    cfg.arrowLength = 2.5f;
+    cfg.centerGrabPixels = 10.0f;
+    cfg.snapTranslationToInt = false;
+    cfg.rotationArcMask = uint8_t((1u << 1) | (1u << 2));
+
+    const EditorGizmoHit centerHit = gizmo.HitTest(cam, pose, cfg, 642.0f, 360.0f);
+    if (!Check(centerHit.part == EditorGizmoPart::Center, "Center hit when centerGrabPixels > 0"))
+    {
+        return false;
+    }
+
+    cfg.centerGrabPixels = 0.0f;
+    float ox = 0.0f, oy = 0.0f, tx = 0.0f, ty = 0.0f;
+    const float tipXWorld[3] = { cfg.arrowLength, 0.0f, 0.0f };
+    if (!Check(EditorTransformGizmo::ProjectWorldPoint(cam, pose.origin, ox, oy) &&
+                   EditorTransformGizmo::ProjectWorldPoint(cam, tipXWorld, tx, ty),
+               "ProjectWorldPoint origin and X arrow tip"))
+    {
+        return false;
+    }
+
+    const float midX = 0.5f * (ox + tx);
+    const float midY = 0.5f * (oy + ty);
+    if (!Check(gizmo.BeginDrag(cam, pose, cfg, midX, midY), "BeginDrag on X arrow") ||
+        !Check(gizmo.IsDragging() && !gizmo.IsDraggingRotation() && gizmo.DragAxis() == 0,
+               "Axis drag state matches X arrow"))
+    {
+        return false;
+    }
+    float deltaWorld[3] = {};
+    if (!Check(gizmo.ComputeDragTranslationWorld(midX + (tx - ox), midY + (ty - oy), deltaWorld) &&
+                   Near(deltaWorld[0], cfg.arrowLength, 1e-2f) && Near(deltaWorld[1], 0.0f, 1e-3f),
+               "ComputeDragTranslationWorld unsnapped full arrow move"))
+    {
+        return false;
+    }
+    gizmo.EndDrag();
+
+    cfg.snapTranslationToInt = true;
+    if (!Check(gizmo.BeginDrag(cam, pose, cfg, midX, midY) &&
+                   gizmo.ComputeDragTranslationWorld(midX + (tx - ox), midY + (ty - oy),
+                                                     deltaWorld) &&
+                   Near(deltaWorld[0], 3.0f, 1e-4f),
+               "ComputeDragTranslationWorld integer snapping rounds to 3"))
+    {
+        return false;
+    }
+    gizmo.EndDrag();
+    return true;
+}
+
+bool VerifyGizmoArcAndRingRotation(const EditorCameraBasis &cam, EditorTransformGizmo &gizmo)
+{
+    EditorGizmoPose pose;
+    EditorGizmoConfig cfg;
+    cfg.arrowLength = 2.5f;
+    cfg.centerGrabPixels = 0.0f;
+    cfg.rotationArcMask = uint8_t((1u << 1) | (1u << 2));
+
+    const float arcRadius = cfg.arrowLength * cfg.arcRadiusScale;
+    const float arcPt[3] = { arcRadius * std::cos(2.3561945f), arcRadius * std::sin(2.3561945f),
+                             0.0f };
+    float ax = 0.0f, ay = 0.0f;
+    const float startDir[3] = { 1.0f, 0.0f, 0.0f };
+    if (!Check(EditorTransformGizmo::ProjectWorldPoint(cam, arcPt, ax, ay),
+               "Project rotation arc point") ||
+        !Check(gizmo.BeginDrag(cam, pose, cfg, ax, ay, startDir),
+               "BeginDrag on Z rotation arc") ||
+        !Check(gizmo.IsDraggingRotation() && gizmo.DragAxis() == 2,
+               "RotateArc drag state matches Z arc"))
+    {
+        return false;
+    }
+    float rotDir[3] = {};
+    if (!Check(gizmo.ComputeDragDirectionWorld(cam.forward, ax - 90.0f, ay, rotDir) &&
+                   Near(rotDir[0], std::cos(45.0f * 3.14159265f / 180.0f), 1e-3f) &&
+                   Near(rotDir[1], std::sin(45.0f * 3.14159265f / 180.0f), 1e-3f) &&
+                   Near(rotDir[2], 0.0f, 1e-4f),
+               "ComputeDragDirectionWorld edge-on tangent drag rotates unit direction by +45 deg around Z"))
+    {
+        return false;
+    }
+    gizmo.EndDrag();
+
+    EditorCameraBasis topCam;
+    topCam.origin[2] = 30.0f;
+    topCam.forward[2] = -1.0f;
+    topCam.right[0] = 1.0f;
+    topCam.up[1] = 1.0f;
+    topCam.tanHalfFovX = 1.0f;
+    topCam.tanHalfFovY = 0.5625f;
+    topCam.viewportWidth = 1280.0f;
+    topCam.viewportHeight = 720.0f;
+    cfg.rotationArcMask = uint8_t((1u << 0) | (1u << 1) | (1u << 2));
+
+    const float topArcPt[3] = { arcRadius * 0.70710678f, arcRadius * 0.70710678f, 0.0f };
+    float tax = 0.0f, tay = 0.0f, oxTop = 0.0f, oyTop = 0.0f;
+    if (!Check(EditorTransformGizmo::ProjectWorldPoint(topCam, pose.origin, oxTop, oyTop) &&
+                   EditorTransformGizmo::ProjectWorldPoint(topCam, topArcPt, tax, tay) &&
+                   gizmo.BeginDrag(topCam, pose, cfg, tax, tay, startDir),
+               "BeginDrag on face-on Z rotation ring"))
+    {
+        return false;
+    }
+    const float sPx = tax - oxTop;
+    float deg = 0.0f;
+    const float quadSteps[5][3] = {
+        { oxTop - sPx, oyTop - sPx, 90.0f },  { oxTop - sPx, oyTop + sPx, 180.0f },
+        { oxTop + sPx, oyTop + sPx, 270.0f }, { oxTop + sPx, oyTop - sPx, 360.0f },
+        { oxTop - sPx, oyTop - sPx, 450.0f },
+    };
+    for (int qi = 0; qi < 5; qi++)
+    {
+        if (!Check(gizmo.ComputeDragRotationDegrees(quadSteps[qi][0], quadSteps[qi][1], deg) &&
+                       Near(deg, quadSteps[qi][2], 0.25f),
+                   "Face-on circular ring drag tracks continuous 0..450 deg rotation"))
+        {
+            return false;
+        }
+    }
+    gizmo.EndDrag();
+    return true;
+}
+
+bool TestSharedEditorTransformGizmo()
+{
+    if (!VerifyGizmoBases())
+    {
+        return false;
+    }
+    EditorCameraBasis cam;
+    cam.origin[1] = -30.0f;
+    cam.forward[1] = 1.0f;
+    cam.right[0] = 1.0f;
+    cam.up[2] = 1.0f;
+    cam.tanHalfFovX = 1.0f;
+    cam.tanHalfFovY = 0.5625f;
+    cam.viewportWidth = 1280.0f;
+    cam.viewportHeight = 720.0f;
+
+    EditorTransformGizmo gizmo;
+    if (!VerifyGizmoCenterAndArrowDrag(cam, gizmo) || !VerifyGizmoArcAndRingRotation(cam, gizmo))
+    {
+        return false;
+    }
+
+    EditorGizmoPose pose;
+    EditorGizmoConfig cfg;
+    cfg.arrowLength = 2.5f;
+    cfg.centerGrabPixels = 0.0f;
+    cfg.rotationArcMask = uint8_t((1u << 0) | (1u << 1) | (1u << 2));
+    const std::string logStr = gizmo.FormatAxesLog(cam, pose, cfg);
+    return Check(logStr.find(" 0 640,360 ") != std::string::npos,
+                 "FormatAxesLog formats origin and axis tips");
+}
+
+bool VerifyEulerRoundTrips()
+{
+    float u[3] = {}, v[3] = {}, n[3] = {};
+    const float zeroRot[3] = { 0.0f, 0.0f, 0.0f };
+    EulerXYZDegToBasis(zeroRot, u, v, n);
+    if (!Check(Near(u[0], 1.0f, 1e-4f) && Near(v[1], 1.0f, 1e-4f) && Near(n[2], 1.0f, 1e-4f),
+               "Identity rot (0,0,0) forms horizontal +Z plane with u=+X, v=+Y"))
+    {
+        return false;
+    }
+
+    const float cases[][3] = {
+        { 0.0f, 0.0f, 0.0f },   { 90.0f, 0.0f, 0.0f },  { 180.0f, 0.0f, 0.0f },
+        { 0.0f, 90.0f, 0.0f },  { 0.0f, 270.0f, 0.0f }, { 35.0f, 120.0f, 245.0f },
+        { 315.0f, 15.0f, 195.0f },
+    };
+    for (const auto &rotIn : cases)
+    {
+        float u0[3] = {}, v0[3] = {}, n0[3] = {}, extracted[3] = {};
+        EulerXYZDegToBasis(rotIn, u0, v0, n0);
+        BasisToEulerXYZDeg(u0, v0, n0, extracted);
+        for (int a = 0; a < 3; a++)
+        {
+            if (!Check(extracted[a] >= 0.0f && extracted[a] < 360.0f,
+                       "BasisToEulerXYZDeg wraps into [0, 360)"))
+            {
+                return false;
+            }
+        }
+        float u1[3] = {}, v1[3] = {}, n1[3] = {};
+        EulerXYZDegToBasis(extracted, u1, v1, n1);
+        for (int k = 0; k < 3; k++)
+        {
+            if (!Check(Near(u0[k], u1[k], 1e-3f) && Near(v0[k], v1[k], 1e-3f) &&
+                           Near(n0[k], n1[k], 1e-3f),
+                       "EulerXYZDegToBasis/BasisToEulerXYZDeg round-trips orthonormal basis"))
+            {
+                return false;
+            }
+        }
+    }
+
+    const float refRot[3] = { 15.0f, 85.0f, 40.0f };
+    const float past90[3] = { 15.0f, 95.0f, 40.0f };
+    EulerXYZDegToBasis(past90, u, v, n);
+    float contRot[3] = {};
+    BasisToEulerXYZDeg(u, v, n, contRot, refRot);
+    return Check(Near(contRot[0], 15.0f, 0.1f) && Near(contRot[1], 95.0f, 0.1f) &&
+                     Near(contRot[2], 40.0f, 0.1f),
+                 "BasisToEulerXYZDeg preserves continuous branch across Y=90 deg");
+}
+
+bool VerifyMirroredCutBasis()
+{
+    EditorCutPlaneDef origCut;
+    origCut.pos[1] = 8.0f;
+    origCut.rotDeg[0] = 25.0f;
+    origCut.rotDeg[1] = 140.0f;
+    origCut.rotDeg[2] = 65.0f;
+    SyncCutNormalFromRot(origCut);
+    const float origN[3] = { origCut.normal[0], origCut.normal[1], origCut.normal[2] };
+    EditorCutPlaneDef mir = origCut;
+    MirrorCutPlaneLeftRight(mir);
+    float mu[3] = {}, mv[3] = {}, mn[3] = {};
+    ComputeCutPlaneBasis(mir, mu, mv, mn);
+    const float crossCheck[3] = {
+        mu[1] * mv[2] - mu[2] * mv[1],
+        mu[2] * mv[0] - mu[0] * mv[2],
+        mu[0] * mv[1] - mu[1] * mv[0],
+    };
+    return Check(Near(mir.pos[1], -8.0f, 1e-4f) && Near(mn[0], origN[0], 1e-4f) &&
+                     Near(mn[1], -origN[1], 1e-4f) && Near(mn[2], origN[2], 1e-4f) &&
+                     Near(crossCheck[0], mn[0], 1e-4f) && Near(crossCheck[1], mn[1], 1e-4f) &&
+                     Near(crossCheck[2], mn[2], 1e-4f),
+                 "MirrorCutPlaneLeftRight keeps right-handed orthonormal mirrored basis");
+}
+
+bool VerifyLegacyAndRolledYamlRoundTrip()
+{
+    const std::string legacyYaml =
+        "version: 1\n"
+        "models:\n"
+        "  \"progs/test_compat.mdl#0000000000000000\":\n"
+        "    model: \"progs/test_compat.mdl\"\n"
+        "    tier: auto\n"
+        "    ref_frame: 0\n"
+        "    cuts:\n"
+        "      - name: \"legacy\"\n"
+        "        pos: [0.0, 0.0, 12.0]\n"
+        "        normal: [0.6, 0.0, 0.8]\n"
+        "        size: [16.0, 8.0]\n"
+        "        depth: 16.0\n";
+    EditorDismemberDocument doc;
+    if (!Check(doc.LoadFromText(legacyYaml), "Load legacy YAML without rot"))
+    {
+        return false;
+    }
+    std::vector<EditorDismemberPreset> presets = doc.ReadAll();
+    if (!Check(presets.size() == 1u && presets[0].cuts.size() == 1u && !presets[0].cuts[0].hasRot,
+               "Legacy preset cut keeps hasRot=false"))
+    {
+        return false;
+    }
+    float legU[3] = {}, legV[3] = {}, u[3] = {}, v[3] = {}, n[3] = {};
+    ComputeCutBasisVectors(presets[0].cuts[0].normal, legU, legV);
+    ComputeCutPlaneBasis(presets[0].cuts[0], u, v, n);
+    if (!Check(Near(u[0], legU[0], 1e-4f) && Near(u[1], legU[1], 1e-4f) &&
+                   Near(v[2], legV[2], 1e-4f),
+               "Legacy preset without rot computes exact legacy card basis"))
+    {
+        return false;
+    }
+
+    EditorCutPlaneDef rolledCut;
+    rolledCut.name = "rolled";
+    rolledCut.rotDeg[2] = 45.0f;
+    SyncCutNormalFromRot(rolledCut);
+    presets[0].cuts.push_back(rolledCut);
+
+    const std::string formatted = EditorDismemberDocument::FormatPresetsYaml(presets);
+    EditorDismemberDocument docReload;
+    if (!Check(docReload.LoadFromText(formatted), "Reload formatted YAML with rot"))
+    {
+        return false;
+    }
+    const std::vector<EditorDismemberPreset> reloaded = docReload.ReadAll();
+    return Check(reloaded.size() == 1u && reloaded[0].cuts.size() == 2u &&
+                     !reloaded[0].cuts[0].hasRot && reloaded[0].cuts[1].hasRot &&
+                     Near(reloaded[0].cuts[1].rotDeg[2], 45.0f, 0.05f),
+                 "YAML round-trip preserves rot on rotated cuts while leaving legacy untouched");
+}
+
+bool TestCutPlaneEuler3AxisAndBackwardCompat()
+{
+    return VerifyEulerRoundTrips() && VerifyMirroredCutBasis() &&
+           VerifyLegacyAndRolledYamlRoundTrip();
+}
+
+bool VerifyHangingArmCutSequence(const EditorPreviewModel &model, const EditorDismemberPreset &preset)
+{
+    EditorDismemberEvalResult eval;
+    if (!Check(EvaluateDismemberPreview(model, preset, 0, 14.0f,
+                                         EditorDismemberPreviewZone::AllCuts, eval),
+               "eval hanging arm cut sequence") ||
+        !Check(eval.pieces.size() == 4u, "expected body + waist + armR + armL") ||
+        !Check(eval.pieces[0].refCentroid[2] > 10.0f &&
+                   std::fabs(eval.pieces[0].refCentroid[1]) < 2.0f &&
+                   NearZeroVec3(eval.pieces[0].explodeOffsetLocal),
+               "torso stays body (piece 0) with zero explode offset") ||
+        !Check(eval.pieces[3].refCentroid[1] > 4.0f &&
+                   eval.pieces[3].surfaceTriangleCount < eval.pieces[0].surfaceTriangleCount,
+               "left arm detaches as smaller limb while keeping torso as body") ||
+        !Check(eval.cutEffectiveParentPiece[1] == 0 && eval.cutEffectiveParentPiece[2] == 0 &&
+                   Near(eval.cutVisualOffsetLocal[1][1], 0.0f) &&
+                   Near(eval.cutVisualOffsetLocal[2][1], 0.0f),
+               "both arm cuts remain anchored at zero body offset"))
+    {
+        return false;
+    }
+    return true;
+}
+
+bool TestRootBodyHangingArmCutKeepsLargerTorso()
+{
+    EditorPreviewModel model;
+    model.path = "progs/hanging_arm_human.mdl";
+    EditorTexture skin;
+    skin.name = "progs/hanging_arm_human.mdl:skin0";
+    skin.width = 4;
+    skin.height = 4;
+    skin.rgba.assign(64, 200u);
+    model.skins.push_back(skin);
+
+    EditorPreviewModelFrame frame;
+    frame.name = "stand";
+    frame.radius = 32.0f;
+
+    const float legs[2][3] = { { -3.0f, -4.0f, -28.0f }, { 3.0f, 4.0f, 7.0f } };
+    const float torso[2][3] = { { -3.0f, -4.0f, 7.0f }, { 3.0f, 4.0f, 22.0f } };
+    const float rShoulder[2][3] = { { -3.0f, -8.0f, 7.0f }, { 3.0f, -4.0f, 20.0f } };
+    const float rForearm[2][3] = { { -3.0f, -8.0f, 1.0f }, { 3.0f, -6.0f, 7.0f } };
+    const float lShoulder[2][3] = { { -3.0f, 4.0f, 7.0f }, { 3.0f, 8.0f, 20.0f } };
+    const float lForearm[2][3] = { { -3.0f, 6.0f, 1.0f }, { 3.0f, 8.0f, 7.0f } };
+    AppendTestBoxMesh(frame.vertices, frame.indices, legs[0], legs[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, torso[0], torso[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, rShoulder[0], rShoulder[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, rForearm[0], rForearm[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, lShoulder[0], lShoulder[1], frame.center);
+    AppendTestBoxMesh(frame.vertices, frame.indices, lForearm[0], lForearm[1], frame.center);
+    model.frames.push_back(std::move(frame));
+
+    EditorDismemberPreset preset;
+    preset.modelName = "progs/hanging_arm_human.mdl";
+    preset.refFrame = 0;
+
+    EditorCutPlaneDef cutWaist;
+    cutWaist.name = "limb_1";
+    cutWaist.parentPiece = 0;
+    cutWaist.pos[0] = 0.0f;
+    cutWaist.pos[1] = 0.0f;
+    cutWaist.pos[2] = 6.5f;
+    cutWaist.normal[0] = 0.0f;
+    cutWaist.normal[1] = 0.0f;
+    cutWaist.normal[2] = -1.0f;
+    cutWaist.halfSize[0] = 5.0f;
+    cutWaist.halfSize[1] = 5.0f;
+
+    EditorCutPlaneDef cutArmR = cutWaist;
+    cutArmR.name = "limb_2";
+    cutArmR.pos[0] = 0.0f;
+    cutArmR.pos[1] = -4.5f;
+    cutArmR.pos[2] = 13.5f;
+    cutArmR.normal[0] = 0.0f;
+    cutArmR.normal[1] = -1.0f;
+    cutArmR.normal[2] = 0.0f;
+    cutArmR.halfSize[0] = 5.0f;
+    cutArmR.halfSize[1] = 8.0f;
+
+    EditorCutPlaneDef cutArmL = cutArmR;
+    cutArmL.name = "limb_3";
+    cutArmL.pos[1] = 4.5f;
+    cutArmL.normal[1] = 1.0f;
+
+    preset.cuts = { cutWaist, cutArmR, cutArmL };
+
+    const float nudgeYs[3] = { 4.3f, 4.5f, 4.7f };
+    const float signNs[2] = { 1.0f, -1.0f };
+    for (float ny : nudgeYs)
+    {
+        for (float sn : signNs)
+        {
+            preset.cuts[2].pos[1] = ny;
+            preset.cuts[2].normal[1] = sn;
+            if (!VerifyHangingArmCutSequence(model, preset))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool CheckClipboardCut0(const EditorCutPlaneDef &cut0)
+{
+    if (!Check(cut0.hasRot && Near(cut0.rotDeg[0], 15.0f, 0.05f) &&
+                   Near(cut0.rotDeg[1], 310.0f, 0.05f) &&
+                   Near(cut0.rotDeg[2], 42.0f, 0.05f) &&
+                   cut0.kind == EditorCutKind::Weapon && cut0.zone == EditorCutZone::Upper,
+               "Pasted preset preserves rotated cut orientation and flags"))
+    {
+        return false;
+    }
+    return Check(Near(cut0.pos[0], 3.5f) && Near(cut0.halfSize[1], 11.5f) &&
+                     Near(cut0.depth, 28.0f),
+                 "Pasted preset preserves cut[0] geometry bounds cleanly");
+}
+
+bool CheckClipboardCut1(const EditorCutPlaneDef &cut1)
+{
+    return Check(cut1.parentPiece == 1 && !cut1.hasRot && Near(cut1.normal[0], 0.6f, 1e-4f) &&
+                     Near(cut1.normal[2], 0.8f, 1e-4f),
+                 "Pasted preset preserves legacy cut[1] orientation cleanly");
+}
+
+bool CheckClipboardPresetFields(const EditorDismemberPreset &dst)
+{
+    if (!Check(dst.modelName == "progs/dog_explosive.mdl" &&
+                   dst.topologyHash == 0x123456789abcdef0ULL &&
+                   dst.tier == EditorDismemberTier::Large && dst.refFrame == 40 &&
+                   dst.cuts.size() == 2u,
+               "Pasted preset keeps target identity, copies tier, and clamps refFrame"))
+    {
+        return false;
+    }
+    return CheckClipboardCut0(dst.cuts[0]) && CheckClipboardCut1(dst.cuts[1]);
+}
+
+bool CheckClipboardYamlAndCap(const EditorDismemberPreset &src, const EditorDismemberPreset &dst,
+                              const EditorCutPlaneDef &cut1)
+{
+    const std::string yamlText = EditorDismemberDocument::FormatPresetsYaml({ src, dst });
+    EditorDismemberDocument reloadDoc;
+    if (!Check(reloadDoc.LoadFromText(yamlText), "Reload YAML with source and pasted presets"))
+    {
+        return false;
+    }
+    const std::vector<EditorDismemberPreset> reloaded = reloadDoc.ReadAll();
+    if (!Check(reloaded.size() == 2u && reloaded[0].modelName == "progs/dog.mdl" &&
+                   reloaded[1].modelName == "progs/dog_explosive.mdl" &&
+                   reloaded[1].cuts.size() == 2u && reloaded[1].cuts[0].hasRot &&
+                   !reloaded[1].cuts[1].hasRot &&
+                   Near(reloaded[1].cuts[0].rotDeg[2], 42.0f, 0.05f),
+               "YAML round-trip preserves copied preset on destination model"))
+    {
+        return false;
+    }
+
+    EditorDismemberPreset oversized = src;
+    oversized.cuts.clear();
+    for (size_t i = 0; i < kEditorMaxCutPlanes + 4u; i++)
+    {
+        EditorCutPlaneDef c = cut1;
+        c.name = "c_" + std::to_string(i);
+        c.parentPiece = int32_t(i + 5u);
+        oversized.cuts.push_back(c);
+    }
+    EditorDismemberPreset cappedTarget;
+    cappedTarget.modelName = "progs/capped.mdl";
+    ApplyCopiedDismemberPreset(oversized, 10, cappedTarget);
+    return Check(cappedTarget.cuts.size() == kEditorMaxCutPlanes &&
+                     cappedTarget.cuts[0].parentPiece == 0 &&
+                     cappedTarget.cuts[kEditorMaxCutPlanes - 1u].parentPiece ==
+                         int32_t(kEditorMaxCutPlanes - 1u),
+                 "Preset paste caps cut count and clamps parentPiece per index");
+}
+
+bool CheckSingleCutPaste(const EditorCutPlaneDef &cut1)
+{
+    EditorCutPlaneDef cutDst;
+    cutDst.name = "torso_keep_name";
+    EditorCutPlaneDef cutSrc = cut1;
+    cutSrc.parentPiece = 4;
+    ApplyCopiedCutPlane(cutSrc, 1, cutDst);
+    if (!Check(cutDst.name == "torso_keep_name" && cutDst.parentPiece == 1 &&
+                   cutDst.kind == EditorCutKind::Weapon && cutDst.zone == EditorCutZone::Upper &&
+                   Near(cutDst.pos[0], 3.5f) && Near(cutDst.pos[1], -2.0f) &&
+                   Near(cutDst.pos[2], 14.0f),
+               "Single cut paste preserves target name, clamps parent, copies coords"))
+    {
+        return false;
+    }
+    return Check(cutDst.hasRot && Near(cutDst.rotDeg[0], 15.0f, 0.05f) &&
+                     Near(cutDst.rotDeg[1], 310.0f, 0.05f) &&
+                     Near(cutDst.rotDeg[2], 42.0f, 0.05f) && Near(cutDst.halfSize[0], 9.0f) &&
+                     Near(cutDst.halfSize[1], 11.5f) && Near(cutDst.depth, 28.0f),
+                 "Single cut paste copies rotation and card bounds");
+}
+
+bool TestDismemberPresetAndCutClipboard()
+{
+    EditorDismemberPreset src;
+    src.modelName = "progs/dog.mdl";
+    src.topologyHash = 0x0102030405060708ULL;
+    src.tier = EditorDismemberTier::Large;
+    src.refFrame = 90;
+
+    EditorCutPlaneDef cut1;
+    cut1.name = "limb_1";
+    cut1.kind = EditorCutKind::Weapon;
+    cut1.zone = EditorCutZone::Upper;
+    cut1.pos[0] = 3.5f;
+    cut1.pos[1] = -2.0f;
+    cut1.pos[2] = 14.0f;
+    cut1.rotDeg[0] = 15.0f;
+    cut1.rotDeg[1] = 310.0f;
+    cut1.rotDeg[2] = 42.0f;
+    SyncCutNormalFromRot(cut1);
+    cut1.halfSize[0] = 9.0f;
+    cut1.halfSize[1] = 11.5f;
+    cut1.depth = 28.0f;
+
+    EditorCutPlaneDef cut2;
+    cut2.name = "limb_2";
+    cut2.parentPiece = 1;
+    cut2.kind = EditorCutKind::Limb;
+    cut2.zone = EditorCutZone::Lower;
+    cut2.pos[0] = 8.0f;
+    cut2.pos[1] = 4.0f;
+    cut2.pos[2] = 19.0f;
+    cut2.normal[0] = 0.6f;
+    cut2.normal[1] = 0.0f;
+    cut2.normal[2] = 0.8f;
+    cut2.hasRot = false;
+    cut2.halfSize[0] = 6.5f;
+    cut2.halfSize[1] = 7.5f;
+    cut2.depth = 20.0f;
+    src.cuts = { cut1, cut2 };
+
+    EditorDismemberPreset dst;
+    dst.modelName = "progs/dog_explosive.mdl";
+    dst.topologyHash = 0x123456789abcdef0ULL;
+    ApplyCopiedDismemberPreset(src, 40, dst);
+
+    return CheckClipboardPresetFields(dst) && CheckClipboardYamlAndCap(src, dst, cut1) &&
+           CheckSingleCutPaste(cut1);
+}
+
 } // namespace
 
 int main()
@@ -8004,6 +9120,15 @@ int main()
         TestDecorationsLayerEndToEnd,
         TestUndoRedoHistory,
         TestEditorLevelFogEnabledRoundTrip,
+        TestDismemberYamlRoundTrip,
+        TestBoundedPlaneSingleLimbAndCaps,
+        TestClickPickCutPlacement,
+        TestConnectedTwoLegsSingleLegCutAndFlipInvariance,
+        TestDismemberExplodedParentCutVisualOffset,
+        TestSharedEditorTransformGizmo,
+        TestCutPlaneEuler3AxisAndBackwardCompat,
+        TestRootBodyHangingArmCutKeepsLargerTorso,
+        TestDismemberPresetAndCutClipboard,
     };
 
     for (TestFn test : kTests)

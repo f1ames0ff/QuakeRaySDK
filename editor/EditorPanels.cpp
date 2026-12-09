@@ -2755,6 +2755,7 @@ void EditorApp::ApplyBaselineCapture()
     m_baselineEmitterOverrides = m_emitterLightOverrides;
     m_baselineParticleEmitters = m_runtime.particleEmitters;
     m_baselineVectorFields = m_runtime.vectorFields;
+    m_physics.baselinePresets = m_physics.activePresets;
     m_baselineDecorations = m_runtime.decorations;
 }
 
@@ -2762,7 +2763,7 @@ bool EditorApp::HasUnsavedEditorChanges() const
 {
     return m_sceneLoaded &&
            (m_sessionDirty || !m_touchedMaterials.empty() || m_levelTouched ||
-            m_modelsTouched || HasUnsavedSystemSettings() ||
+            m_modelsTouched || HasUnsavedSystemSettings() || HasUnsavedDismemberChanges() ||
             (!m_levelFingerprint.empty() && LevelFingerprint() != m_levelFingerprint) ||
             (!m_modelsFingerprint.empty() && ModelsFingerprint() != m_modelsFingerprint));
 }
@@ -2799,6 +2800,8 @@ void EditorApp::InitEditorSessionMode()
         { "Render", EditorMode::Material, 3 },
         { "Particles", EditorMode::Particles, 0 },
         { "VFX", EditorMode::Particles, 0 },
+        { "Physics", EditorMode::Physics, 0 },
+        { "Dismember", EditorMode::Physics, 0 },
         { "Decorations", EditorMode::Decorations, 0 },
         { "Props", EditorMode::Decorations, 0 },
         { "ModelsLayer", EditorMode::Decorations, 0 },
@@ -2826,6 +2829,10 @@ void EditorApp::InitEditorSessionMode()
         {
             m_particleTab = spec.tabIndex;
         }
+        else if (spec.mode == EditorMode::Physics)
+        {
+            EnsurePhysicsPreviewReady();
+        }
         else if (spec.mode == EditorMode::Material)
         {
             m_materialTab = spec.tabIndex;
@@ -2843,10 +2850,15 @@ void EditorApp::StartEditorMode(EditorMode mode)
     m_customCloning = -1;
     m_placingSun = false;
     m_effectPlacing = false;
+    m_physics.clickToCutMode = false;
     m_decorPlacing = false;
     FinishEffectGizmoDrag(false);
-    FinishEffectGizmoDrag(false);
+    FinishPhysicsGizmoDrag(false);
     FinishLocalVolumeGizmoDrag(false);
+    if (mode == EditorMode::Physics)
+    {
+        EnsurePhysicsPreviewReady();
+    }
     FinishDecorationGizmoDrag(false);
     FinishDecorationGrab(false);
     if (m_sceneLoaded && m_decorationsChanged)
@@ -2915,7 +2927,7 @@ bool EditorApp::CancelActivePlacementOrDialog()
         return true;
     }
     if (m_placingSun || m_customPlacing || m_customCloning >= 0 || m_effectPlacing ||
-        m_decorPlacing)
+        m_physics.clickToCutMode || m_decorPlacing)
     {
         if (m_placingSun)
         {
@@ -2925,6 +2937,7 @@ bool EditorApp::CancelActivePlacementOrDialog()
         m_customPlacing = false;
         m_customCloning = -1;
         m_effectPlacing = false;
+        m_physics.clickToCutMode = false;
         m_decorPlacing = false;
         SetCursorMode(true);
         return true;
@@ -2945,7 +2958,7 @@ bool EditorApp::HandleEditorModeKeyDown(int key)
         return true;
     }
     if (m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
-        m_localVolumeGizmoDragging || m_particleGizmo.dragging ||
+        m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_physics.gizmo.IsDragging() ||
         m_decorGizmoDragging || m_decorGrabDragging)
     {
         FinishGizmoDrag(false);
@@ -2953,6 +2966,7 @@ bool EditorApp::HandleEditorModeKeyDown(int key)
         FinishEffectGizmoDrag(false);
         FinishLocalVolumeGizmoDrag(false);
         FinishParticleGizmoDrag(false);
+        FinishPhysicsGizmoDrag(false);
         FinishDecorationGizmoDrag(false);
         FinishDecorationGrab(false);
     }
@@ -3325,7 +3339,8 @@ void EditorApp::DrawLightEditorViewportExtras()
                           { cam, m_selectedLight, &m_selectedLights, hoverMap, m_hoverLight,
                             false, project, false });
     const bool centerActive =
-        !HasMultiLightSelection() && (m_hoverGizmoPart == GizmoPart::Center || m_grabDragging);
+        !HasMultiLightSelection() &&
+        (m_hoverGizmoPart == GizmoPart::Center || m_grabDragging);
     DrawViewportLightList(draw, m_customLights,
                           { cam, m_selectedCustomLight, &m_selectedCustomLights, hoverCustom,
                             m_hoverCustomLight, true, project, centerActive });
@@ -3649,6 +3664,7 @@ void EditorApp::DrawModeMenu()
         { "Light Editor", EditorMode::Light },
         { "Effects Editor", EditorMode::Effects },
         { "Particles & VFX", EditorMode::Particles },
+        { "Physics Editor", EditorMode::Physics },
         { "Models Editor", EditorMode::Decorations },
     };
     for (const ModeMenuEntry &entry : kEntries)
@@ -4175,6 +4191,10 @@ void EditorApp::DrawEditorOverlay(float deltaSeconds)
         {
             DrawEffectsEditorPanel();
         }
+        else if (m_editorMode == EditorMode::Physics)
+        {
+            DrawPhysicsEditorPanel();
+        }
         else if (m_editorMode == EditorMode::Decorations)
         {
             DrawDecorationsEditorPanel();
@@ -4199,19 +4219,20 @@ void EditorApp::DrawModeChooser()
     EditorGuiBackdrop(float(m_clientWidth), float(m_clientHeight), 0.52f);
     static constexpr const char *kButtons[] = {
         "Material Editor", "Light Editor", "Effects Editor", "Particles & VFX",
-        "Models Editor",   "Exit",
+        "Physics Editor",  "Models Editor", "Exit",
     };
     static constexpr const char *kDescs[] = {
         "Edit texture overrides, PBR parameters, is_light emission and DTAL system cvars.",
         "Inspect entity lights, place custom spotlights/lights and adjust sky & sun.",
         "Author 3D heat haze boxes (lava pools), plumes, and screen post-processing effects.",
         "Author GPU physics particles, surface burst presets, and 3D vector fields.",
+        "Author bounded dismemberment cut planes and preview ragdoll piece separation.",
         "Place custom 3D models & props, animate natively, and link lights (qray.models.yaml).",
         "Quit QuakeRay Editor (prompts if there are unsaved session changes).",
     };
     const int32_t choice = EditorGuiDialogVertical(
         "##ModeChooser", "QuakeRay Editor", "Choose the editor to run on this level (Esc closes).",
-        kButtons, kDescs, 6);
+        kButtons, kDescs, 7);
     if (choice == 0)
     {
         StartEditorMode(EditorMode::Material);
@@ -4230,9 +4251,13 @@ void EditorApp::DrawModeChooser()
     }
     else if (choice == 4)
     {
-        StartEditorMode(EditorMode::Decorations);
+        StartEditorMode(EditorMode::Physics);
     }
     else if (choice == 5)
+    {
+        StartEditorMode(EditorMode::Decorations);
+    }
+    else if (choice == 6)
     {
         RequestEditorExit();
     }

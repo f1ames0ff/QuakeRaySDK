@@ -57,9 +57,10 @@ panel authors in meters is stated in units by its builder first - the same
 `METRIC_TO_QUAKEUNIT` the game wraps its metric cvars in - so the boundary
 stays the only place the two spaces meet.
 
-The panel has four tabs: `Scene` (frame stats, the selection and the light
+The panel has five tabs: `Scene` (frame stats, the selection and the light
 authoring above), `Entities` (the map and custom light lists), `Render` (the
-global settings above) and `Materials`. The
+global settings above), `Materials`, and `Physics` (dismemberment cut-plane
+authoring via `qray::dismember` and `qray.dismember.yaml`). The
 `Scene` body scrolls, because the selection and sun blocks are taller than a
 720p window once the panel is fixed at 660 px; the key hints stay pinned below
 the scroll area. The light fields log their screen rectangle to `editor.log`
@@ -368,6 +369,18 @@ and the session lifecycle (`qray.materials.yaml`, `qray.lights.yaml` with explic
 `lights: []` empty persistence, `sky:`/`fog:` blocks, and scope switching, plus
 `qray.models.yaml` with per-level `models:` placed decorative models) are
 implemented.
+
+## Physics dismemberment authoring & 3D gizmo (`0.74.0`)
+
+- **Physics tab (`EditorPhysicsPanel` / `EditorDismember`)**: opens monster
+  `.mdl` / `.qrig` assets directly in the editor viewport, edits bounded cut
+  planes (origin, normal, Euler angles, box bounds, part assignments), previews
+  live capped mesh slices using `qray::dismember` (`QR_MeshCut_SliceByBoundedPlaneEx`),
+  supports copy/paste of cut-plane presets between models, and persists entries into
+  `qray.dismember.yaml`.
+- **Shared 3D translate/rotate gizmo (`EditorGizmo`)**: unified arrow-axis
+  translation and arc-axis rotation gizmo shared between placed lights/entities
+  and dismemberment cut planes.
 
 The current loader uses Quake units and Z-up (`kEditorUnitsPerMeter = 40.0f`).
 `QR_API_VERSION 1.07.0000` accepts the Z-up orientation via

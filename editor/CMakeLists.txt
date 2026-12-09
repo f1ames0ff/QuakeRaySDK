@@ -37,17 +37,20 @@ set(QR_EDITOR_COMMON_SOURCES
     EditorDecorationPanel.cpp
     EditorDecorations.cpp
     EditorDtalPipeline.cpp
-    EditorGizmo.cpp
+    EditorDismember.cpp
     EditorGui.cpp
     EditorOverlayPipeline.cpp
     EditorEffectsPanel.cpp
     EditorPanels.cpp
     EditorParticlePanel.cpp
+    EditorPhysicsPanel.cpp
     EditorParticles.cpp
     EditorMaterial.cpp
     EditorSceneRuntime.cpp
     EditorSettings.cpp
     EditorSession.cpp
+    EditorGizmo.cpp
+    EditorGizmo.h
     EditorLightSelection.cpp
     EditorLightSelection.h
     EditorUi.cpp
@@ -60,13 +63,13 @@ set(QR_EDITOR_COMMON_SOURCES
 if(WIN32)
     add_executable(quakerayeditor WIN32 ${QR_EDITOR_COMMON_SOURCES} EditorPlatformWin32.cpp)
     target_compile_definitions(quakerayeditor PRIVATE QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
-    target_link_libraries(quakerayeditor PRIVATE qray::renderer quakerayeditor_imgui user32 gdi32 shell32 winhttp)
+    target_link_libraries(quakerayeditor PRIVATE qray::renderer qray::dismember quakerayeditor_imgui user32 gdi32 shell32 winhttp)
 else()
     find_package(X11 REQUIRED)
     find_package(Threads REQUIRED)
     add_executable(quakerayeditor ${QR_EDITOR_COMMON_SOURCES} EditorPlatformX11.cpp)
     target_compile_definitions(quakerayeditor PRIVATE QR_USE_SURFACE_XLIB)
-    target_link_libraries(quakerayeditor PRIVATE qray::renderer quakerayeditor_imgui X11::X11 Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(quakerayeditor PRIVATE qray::renderer qray::dismember quakerayeditor_imgui X11::X11 Threads::Threads ${CMAKE_DL_LIBS})
     set_target_properties(quakerayeditor PROPERTIES
         BUILD_RPATH "$ORIGIN"
         INSTALL_RPATH "$ORIGIN")
@@ -170,6 +173,8 @@ if(QR_BUILD_TESTS)
         EditorAiWorkerProtocol.cpp
         EditorDecorations.cpp
         EditorDtalPipeline.cpp
+        EditorDismember.cpp
+        EditorGizmo.cpp
         EditorGui.cpp
         EditorLightSelection.cpp
         EditorMaterial.cpp
@@ -196,9 +201,9 @@ if(QR_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/../Source"
         "${CMAKE_CURRENT_SOURCE_DIR}/../Source/Stb")
     if(WIN32)
-        target_link_libraries(qray_editor_multiselect_tests PRIVATE quakerayeditor_imgui winhttp)
+        target_link_libraries(qray_editor_multiselect_tests PRIVATE qray::dismember quakerayeditor_imgui winhttp)
     else()
-        target_link_libraries(qray_editor_multiselect_tests PRIVATE quakerayeditor_imgui Threads::Threads ${CMAKE_DL_LIBS})
+        target_link_libraries(qray_editor_multiselect_tests PRIVATE qray::dismember quakerayeditor_imgui Threads::Threads ${CMAKE_DL_LIBS})
     endif()
     if(TARGET quakeray_ai_worker)
         add_dependencies(qray_editor_multiselect_tests quakeray_ai_worker)
