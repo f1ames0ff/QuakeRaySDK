@@ -858,6 +858,7 @@ void qray::LightManager::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameInde
 {
     (void)cmd;
     std::lock_guard<std::mutex> registryLock(registryMutex);
+    deferredQueue.ClearAll();
     regLightCount_Prev = regLightCount;
     dirLightCount_Prev = dirLightCount;
 
@@ -889,6 +890,7 @@ void qray::LightManager::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameInde
 void qray::LightManager::Reset()
 {
     std::lock_guard<std::mutex> registryLock(registryMutex);
+    deferredQueue.ClearAll();
     lightShafts.clear();
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
@@ -1055,96 +1057,53 @@ void qray::LightManager::AddLightWithGrid(uint32_t frameIndex, uint64_t uniqueId
     nativeGridSources.push_back(gridSource);
 }
 
-static thread_local int activeDeferredSlot = -1;
-
-bool qray::LightManager::TryDeferUpload(uint32_t frameIndex, DeferredUploadKind kind, const void *pPayload,
+bool qray::LightManager::TryDeferUpload(uint32_t frameIndex, DeferredLightKind kind, const void *pPayload,
                                         size_t payloadSize, uint32_t textureIndex)
 {
-    if (activeDeferredSlot < 0)
-    {
-        return false;
-    }
-
-    std::vector<DeferredUpload> &queue = deferredUploads[activeDeferredSlot];
-
-    if (queue.size() >= kDeferredUploadCapacity)
-    {
-        deferredUploadsDropped++;
-
-        if (deferredUploadsDropped == 1)
-        {
-            fprintf(stderr, "qray: more than %u deferred light uploads in one slot; the extra lights are dropped\n",
-                    kDeferredUploadCapacity);
-        }
-
-        return true;
-    }
-
-    DeferredUpload entry = {};
-    entry.frameIndex = frameIndex;
-    entry.kind = kind;
-    entry.textureIndex = textureIndex;
-    memcpy(&entry.payload, pPayload, payloadSize);
-    queue.push_back(entry);
-
-    return true;
+    return deferredQueue.TryDefer(frameIndex, kind, pPayload, payloadSize, textureIndex);
 }
 
 void qray::LightManager::BeginDeferredUploads(uint32_t slot)
 {
-    assert(slot < kDeferredUploadSlots);
-    activeDeferredSlot = int(slot);
+    deferredQueue.BeginSlot(slot);
 }
 
 void qray::LightManager::EndDeferredUploads()
 {
-    activeDeferredSlot = -1;
+    DeferredLightUploadQueue::EndSlot();
 }
 
 void qray::LightManager::FlushDeferredUploads()
 {
-    const int previous = activeDeferredSlot;
-    activeDeferredSlot = -1;
-
-    for (uint32_t slot = 0; slot < kDeferredUploadSlots; slot++)
-    {
-        std::vector<DeferredUpload> &queue = deferredUploads[slot];
-
-        for (const DeferredUpload &entry : queue)
+    deferredQueue.Flush([this](const DeferredLightEntry &entry) {
+        switch (entry.kind)
         {
-            switch (entry.kind)
-            {
-            case kDeferredDirectional:
-                AddDirectionalLight(entry.frameIndex, entry.payload.dir);
-                break;
+        case DeferredLightKind::Directional:
+            AddDirectionalLight(entry.frameIndex, entry.payload.dir);
+            break;
 
-            case kDeferredSpherical:
-                AddSphericalLight(entry.frameIndex, entry.payload.sph);
-                break;
+        case DeferredLightKind::Spherical:
+            AddSphericalLight(entry.frameIndex, entry.payload.sph);
+            break;
 
-            case kDeferredPolygonal:
-                AddPolygonalLight(entry.frameIndex, entry.payload.poly);
-                break;
+        case DeferredLightKind::Polygonal:
+            AddPolygonalLight(entry.frameIndex, entry.payload.poly);
+            break;
 
-            case kDeferredTexturedArea:
-                AddTexturedAreaLight(entry.frameIndex, entry.payload.area, entry.textureIndex);
-                break;
+        case DeferredLightKind::TexturedArea:
+            AddTexturedAreaLight(entry.frameIndex, entry.payload.area, entry.textureIndex);
+            break;
 
-            case kDeferredSpot:
-                AddSpotlight(entry.frameIndex, entry.payload.spot);
-                break;
-            }
+        case DeferredLightKind::Spot:
+            AddSpotlight(entry.frameIndex, entry.payload.spot);
+            break;
         }
-
-        queue.clear();
-    }
-
-    activeDeferredSlot = previous;
+    });
 }
 
 void qray::LightManager::AddSphericalLight(uint32_t frameIndex, const QrSphericalLightUploadInfo &info)
 {
-    if (TryDeferUpload(frameIndex, kDeferredSpherical, &info, sizeof(info), 0))
+    if (TryDeferUpload(frameIndex, DeferredLightKind::Spherical, &info, sizeof(info), 0))
     {
         return;
     }
@@ -1170,7 +1129,7 @@ void qray::LightManager::AddSphericalLight(uint32_t frameIndex, const QrSpherica
 
 void qray::LightManager::AddPolygonalLight(uint32_t frameIndex, const QrPolygonalLightUploadInfo &info)
 {
-    if (TryDeferUpload(frameIndex, kDeferredPolygonal, &info, sizeof(info), 0))
+    if (TryDeferUpload(frameIndex, DeferredLightKind::Polygonal, &info, sizeof(info), 0))
     {
         return;
     }
@@ -1194,7 +1153,7 @@ void qray::LightManager::AddPolygonalLight(uint32_t frameIndex, const QrPolygona
 void qray::LightManager::AddTexturedAreaLight(uint32_t frameIndex, const QrTexturedAreaLightUploadInfo &info,
                                               uint32_t textureIndex)
 {
-    if (TryDeferUpload(frameIndex, kDeferredTexturedArea, &info, sizeof(info), textureIndex))
+    if (TryDeferUpload(frameIndex, DeferredLightKind::TexturedArea, &info, sizeof(info), textureIndex))
     {
         return;
     }
@@ -1297,7 +1256,7 @@ bool qray::LightManager::AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUpl
 
 void qray::LightManager::AddSpotlight(uint32_t frameIndex, const QrSpotLightUploadInfo &info)
 {
-    if (TryDeferUpload(frameIndex, kDeferredSpot, &info, sizeof(info), 0))
+    if (TryDeferUpload(frameIndex, DeferredLightKind::Spot, &info, sizeof(info), 0))
     {
         return;
     }
@@ -1324,7 +1283,7 @@ void qray::LightManager::AddSpotlight(uint32_t frameIndex, const QrSpotLightUplo
 
 void qray::LightManager::AddDirectionalLight(uint32_t frameIndex, const QrDirectionalLightUploadInfo &info)
 {
-    if (TryDeferUpload(frameIndex, kDeferredDirectional, &info, sizeof(info), 0))
+    if (TryDeferUpload(frameIndex, DeferredLightKind::Directional, &info, sizeof(info), 0))
     {
         return;
     }

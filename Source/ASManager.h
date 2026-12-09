@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 
 #include "ASBuilder.h"
@@ -80,6 +81,18 @@ public:
         float                          localMax[3] = {};
     };
 
+    struct InstancedGeometryReservation
+    {
+        uint32_t                       instancedSlotIndex = UINT32_MAX;
+        VertexCollectorFilterTypeFlags geomFlags = 0;
+        uint32_t                       baseVertex = 0;
+        uint32_t                       baseIndex = UINT32_MAX;
+        uint32_t                       vertexCount = 0;
+        uint32_t                       indexCount = UINT32_MAX;
+        float                          localMin[3] = {};
+        float                          localMax[3] = {};
+    };
+
 public:
     ASManager(VkDevice device,
               std::shared_ptr<PhysicalDevice> physDevice,
@@ -102,11 +115,33 @@ public:
     void ResetStaticGeometry();
 
     void BeginDynamicGeometry(VkCommandBuffer cmd, uint32_t frameIndex);
+    std::array<MaterialTextures, 3> ResolveLayerMaterials(const QrLayeredMaterial &geomMaterial) const;
     uint32_t AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                                 bool waterNormalsPreSmoothed = false);
+    bool TryReserveDynamicGeometry(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        const rhi::DynamicDirtyLocalBounds *precomputedBounds,
+        DynamicGeometryReservation &outReservation);
+    void PopulateDynamicGeometry(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        std::span<const MaterialTextures, 3> materials,
+        const DynamicGeometryReservation &reservation,
+        bool waterNormalsPreSmoothed = false);
     bool TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                                  bool allowCacheMiss,
                                  float outLocalMin[3], float outLocalMax[3]);
+    bool TryReserveInstancedGeometry(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        bool allowCacheMiss,
+        InstancedGeometryReservation &outReservation);
+    void PopulateInstancedGeometry(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        std::span<const MaterialTextures, 3> materials,
+        const InstancedGeometryReservation &reservation);
     void ResetInstancedMeshes();
     void ConsumePendingInstancedMeshUploads(std::vector<PendingInstancedMeshUpload> &outUploads);
     const std::vector<InstancedFrameDraw> &GetInstancedFrameDraws(uint32_t frameIndex) const;

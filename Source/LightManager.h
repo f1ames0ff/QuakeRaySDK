@@ -26,6 +26,7 @@
 #include "Common.h"
 #include "Containers.h"
 #include "AutoBuffer.h"
+#include "DeferredLightUploads.h"
 #include "LightDefs.h"
 #include "LightGrid.h"
 
@@ -279,37 +280,9 @@ private:
     std::vector<ResolveCacheEntry> resolveCache;
     uint32_t resolveCacheGeneration = 0;
 
-    static constexpr uint32_t kDeferredUploadSlots = 8;
-    static constexpr uint32_t kDeferredUploadCapacity = 8192;
+    DeferredLightUploadQueue deferredQueue;
 
-    enum DeferredUploadKind : uint32_t
-    {
-        kDeferredDirectional = 1,
-        kDeferredSpherical,
-        kDeferredPolygonal,
-        kDeferredTexturedArea,
-        kDeferredSpot
-    };
-
-    struct DeferredUpload
-    {
-        uint32_t           frameIndex;
-        DeferredUploadKind kind;
-        uint32_t           textureIndex;
-        union
-        {
-            QrDirectionalLightUploadInfo  dir;
-            QrSphericalLightUploadInfo    sph;
-            QrPolygonalLightUploadInfo    poly;
-            QrTexturedAreaLightUploadInfo area;
-            QrSpotLightUploadInfo         spot;
-        } payload;
-    };
-
-    std::vector<DeferredUpload> deferredUploads[kDeferredUploadSlots];
-    uint32_t                    deferredUploadsDropped = 0;
-
-    bool TryDeferUpload(uint32_t frameIndex, DeferredUploadKind kind, const void *pPayload, size_t payloadSize,
+    bool TryDeferUpload(uint32_t frameIndex, DeferredLightKind kind, const void *pPayload, size_t payloadSize,
                         uint32_t textureIndex);
 
     std::shared_ptr<AutoBuffer> prevToCurIndex;

@@ -17,11 +17,13 @@
 
 #pragma once
 
+#include <memory>
 #include <vector>
 
 #include "AutoBuffer.h"
 #include "Common.h"
 #include "Containers.h"
+#include "FlatUidTable.h"
 #include "Material.h"
 #include "MemoryAllocator.h"
 #include "VertexCollectorFilterType.h"
@@ -29,7 +31,25 @@
 namespace qray
 {
 
+struct HostMemoryTestTag
+{};
+
 struct ShGeometryInstance;
+
+struct DynamicGeometryReservation
+{
+    VertexCollectorFilterTypeFlags geomFlags = 0;
+    uint32_t simpleIndex = UINT32_MAX;
+    uint32_t localGeomIndex = 0;
+    uint32_t globalGeomIndex = 0;
+    uint32_t frameInfoSlot = 0;
+    uint32_t baseVertexIndex = 0;
+    uint32_t baseIndexIndex = UINT32_MAX;
+    uint32_t transformIndex = 0;
+    uint32_t vertexCount = 0;
+    uint32_t indexCount = UINT32_MAX;
+    bool     useIndices = false;
+};
 
 class GeomInfoManager
 {
@@ -37,6 +57,7 @@ public:
     explicit GeomInfoManager(
         VkDevice device,
         std::shared_ptr<MemoryAllocator> &allocator);
+    explicit GeomInfoManager(HostMemoryTestTag);
     ~GeomInfoManager();
 
     GeomInfoManager(const GeomInfoManager &other) = delete;
@@ -58,6 +79,29 @@ public:
         ShGeometryInstance &src);
 
     void WriteInstancedGeomInfo(
+        uint32_t frameIndex,
+        uint64_t geomUniqueID,
+        uint32_t instancedSlotIndex,
+        ShGeometryInstance &src);
+
+    bool CanReserveDynamicGeomInfo(uint32_t frameIndex) const noexcept;
+    bool TryReserveDynamicGeomInfo(
+        uint32_t frameIndex,
+        uint64_t geomUniqueID,
+        uint32_t localGeomIndex,
+        VertexCollectorFilterTypeFlags flags,
+        DynamicGeometryReservation &outReservation);
+    void PopulateDynamicGeomInfo(
+        uint32_t frameIndex,
+        uint64_t geomUniqueID,
+        const DynamicGeometryReservation &reservation,
+        ShGeometryInstance &src);
+
+    bool TryReserveInstancedGeomInfo(
+        uint32_t frameIndex,
+        uint64_t geomUniqueID,
+        uint32_t instancedSlotIndex);
+    void PopulateInstancedGeomInfo(
         uint32_t frameIndex,
         uint64_t geomUniqueID,
         uint32_t instancedSlotIndex,
@@ -112,6 +156,10 @@ private:
     };
 
 private:
+    static constexpr uint32_t kDynamicFrameInfoCapacity = 8192;
+    static constexpr uint32_t kInstancedFrameInfoCapacity = 16384;
+
+    void InitFrameTables();
     void ResetMatchPrevForGroup(uint32_t frameIndex, VertexCollectorFilterTypeFlags groupFlags);
 
     void ResetOnlyDynamic(uint32_t frameIndex);
@@ -153,9 +201,14 @@ private:
 
     std::vector<uint32_t> simpleToLocalIndex;
 
-    rgl::unordered_map<uint64_t, GeomFrameInfo> dynamicIDToGeomFrameInfo[MAX_FRAMES_IN_FLIGHT];
+    ShGeometryInstance *mappedGeomStaging[MAX_FRAMES_IN_FLIGHT] = {};
+    std::unique_ptr<ShGeometryInstance[]> hostStaging[MAX_FRAMES_IN_FLIGHT];
+
+    FlatUidTable<kDynamicFrameInfoCapacity> dynamicFrameKeys[MAX_FRAMES_IN_FLIGHT];
+    std::unique_ptr<GeomFrameInfo[]> dynamicFrameValues[MAX_FRAMES_IN_FLIGHT];
     rgl::unordered_map<uint64_t, GeomFrameInfo> movableIDToGeomFrameInfo;
-    rgl::unordered_map<uint64_t, GeomFrameInfo> instancedIDToGeomFrameInfo[MAX_FRAMES_IN_FLIGHT];
+    FlatUidTable<kInstancedFrameInfoCapacity> instancedFrameKeys[MAX_FRAMES_IN_FLIGHT];
+    std::unique_ptr<GeomFrameInfo[]> instancedFrameValues[MAX_FRAMES_IN_FLIGHT];
     uint32_t instancedGeomCount[MAX_FRAMES_IN_FLIGHT] = {};
     uint32_t maxInstancedMatchPrevCount = 0;
 };

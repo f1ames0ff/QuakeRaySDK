@@ -71,6 +71,7 @@ ASManager::ASManager(
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         tlas[i] = std::make_unique<TLASComponent>(device, "TLAS main");
+        instancedFrameDraws[i].reserve(MAX_INSTANCED_GEOMETRIES_COUNT);
     }
 
     const uint32_t scratchOffsetAlignment = physDevice->GetASProperties().minAccelerationStructureScratchOffsetAlignment;
@@ -346,18 +347,21 @@ bool ASManager::SetupBLAS(BLASComponent &blas, const std::shared_ptr<VertexColle
     return true;
 }
 
+std::array<MaterialTextures, 3> ASManager::ResolveLayerMaterials(const QrLayeredMaterial &geomMaterial) const
+{
+    return {
+        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[0]),
+        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[1]),
+        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[2]),
+    };
+}
+
 uint32_t ASManager::AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                                       bool waterNormalsPreSmoothed)
 {
     if (info.geomType == QR_GEOMETRY_TYPE_STATIC || info.geomType == QR_GEOMETRY_TYPE_STATIC_MOVABLE)
     {
-        MaterialTextures materials[] =
-        {
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[0]),
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[1]),
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[2]),
-        };
-
+        const std::array<MaterialTextures, 3> materials = ResolveLayerMaterials(info.geomMaterial);
         return collectorStatic->AddGeometry(frameIndex, info, materials, waterNormalsPreSmoothed);
     }
 
@@ -370,18 +374,40 @@ uint32_t ASManager::AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUplo
 {
     if (info.geomType == QR_GEOMETRY_TYPE_DYNAMIC)
     {
-        MaterialTextures materials[] =
-        {
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[0]),
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[1]),
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[2]),
-        };
-
+        const std::array<MaterialTextures, 3> materials = ResolveLayerMaterials(info.geomMaterial);
         return collectorDynamic[frameIndex]->AddGeometry(frameIndex, info, materials, waterNormalsPreSmoothed);
     }
 
     assert(0);
     return UINT32_MAX;
+}
+
+bool ASManager::TryReserveDynamicGeometry(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &info,
+    const rhi::DynamicDirtyLocalBounds *precomputedBounds,
+    DynamicGeometryReservation &outReservation)
+{
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT && info.geomType == QR_GEOMETRY_TYPE_DYNAMIC)
+    {
+        return collectorDynamic[frameIndex]->TryReserveDynamicGeometry(
+            frameIndex, info, precomputedBounds, outReservation);
+    }
+
+    assert(0);
+    return false;
+}
+
+void ASManager::PopulateDynamicGeometry(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &info,
+    std::span<const MaterialTextures, 3> materials,
+    const DynamicGeometryReservation &reservation,
+    bool waterNormalsPreSmoothed)
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    collectorDynamic[frameIndex]->PopulateDynamicGeometry(
+        frameIndex, info, materials, reservation, waterNormalsPreSmoothed);
 }
 
 void ASManager::ResetStaticGeometry()
@@ -999,9 +1025,9 @@ bool ASManager::CacheNewInstancedMesh(const QrGeometryUploadInfo &info, const In
     return true;
 }
 
-bool ASManager::TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
-                                        bool allowCacheMiss,
-                                        float outLocalMin[3], float outLocalMax[3])
+bool ASManager::TryReserveInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                            bool allowCacheMiss,
+                                            InstancedGeometryReservation &outReservation)
 {
     if (frameIndex >= MAX_FRAMES_IN_FLIGHT ||
         info.instancedMeshKey == 0 ||
@@ -1026,31 +1052,13 @@ bool ASManager::TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUpl
     }
 
     const InstancedMeshRecord &record = *pRecord;
-    std::memcpy(outLocalMin, record.localMin, sizeof(record.localMin));
-    std::memcpy(outLocalMax, record.localMax, sizeof(record.localMax));
-
-    MaterialTextures materials[3] = {
-        textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[0]),
-        textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[1]),
-        textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[2]),
-    };
-
-    const VertexCollectorFilterTypeFlags geomFlags =
-        VertexCollectorFilterTypeFlags_GetForGeometry(info);
-
-    ShGeometryInstance geomInfo = VertexCollector::BuildGeometryInstance(
-        info,
-        geomFlags,
-        materials,
-        record.baseVertex,
-        record.baseIndex,
-        record.vertexCount,
-        record.indexCount);
-    geomInfo.flags &= ~(GEOM_INST_FLAG_GENERATE_NORMALS | GEOM_INST_FLAG_INVERTED_NORMALS);
-    geomInfo.flags |= GEOM_INST_FLAG_IS_MOVABLE;
-
+    const VertexCollectorFilterTypeFlags geomFlags = VertexCollectorFilterTypeFlags_GetForGeometry(info);
     const uint32_t slotIndex = static_cast<uint32_t>(instancedFrameDraws[frameIndex].size());
-    geomInfoMgr->WriteInstancedGeomInfo(frameIndex, info.uniqueID, slotIndex, geomInfo);
+
+    if (!geomInfoMgr->TryReserveInstancedGeomInfo(frameIndex, info.uniqueID, slotIndex))
+    {
+        return false;
+    }
 
     InstancedFrameDraw draw;
     draw.meshKey = record.meshKey;
@@ -1064,6 +1072,53 @@ bool ASManager::TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUpl
     std::memcpy(draw.localMin, record.localMin, sizeof(draw.localMin));
     std::memcpy(draw.localMax, record.localMax, sizeof(draw.localMax));
     instancedFrameDraws[frameIndex].push_back(draw);
+
+    outReservation = {};
+    outReservation.instancedSlotIndex = slotIndex;
+    outReservation.geomFlags = geomFlags;
+    outReservation.baseVertex = record.baseVertex;
+    outReservation.baseIndex = record.baseIndex;
+    outReservation.vertexCount = record.vertexCount;
+    outReservation.indexCount = record.indexCount;
+    std::memcpy(outReservation.localMin, record.localMin, sizeof(record.localMin));
+    std::memcpy(outReservation.localMax, record.localMax, sizeof(record.localMax));
+    return true;
+}
+
+void ASManager::PopulateInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                          std::span<const MaterialTextures, 3> materials,
+                                          const InstancedGeometryReservation &reservation)
+{
+    ShGeometryInstance geomInfo = VertexCollector::BuildGeometryInstance(
+        info,
+        reservation.geomFlags,
+        materials,
+        reservation.baseVertex,
+        reservation.baseIndex,
+        reservation.vertexCount,
+        reservation.indexCount);
+    geomInfo.flags &= ~(GEOM_INST_FLAG_GENERATE_NORMALS | GEOM_INST_FLAG_INVERTED_NORMALS);
+    geomInfo.flags |= GEOM_INST_FLAG_IS_MOVABLE;
+
+    geomInfoMgr->PopulateInstancedGeomInfo(
+        frameIndex, info.uniqueID, reservation.instancedSlotIndex, geomInfo);
+}
+
+bool ASManager::TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                        bool allowCacheMiss,
+                                        float outLocalMin[3], float outLocalMax[3])
+{
+    InstancedGeometryReservation reservation = {};
+    if (!TryReserveInstancedGeometry(frameIndex, info, allowCacheMiss, reservation))
+    {
+        return false;
+    }
+
+    std::memcpy(outLocalMin, reservation.localMin, sizeof(reservation.localMin));
+    std::memcpy(outLocalMax, reservation.localMax, sizeof(reservation.localMax));
+
+    const std::array<MaterialTextures, 3> materials = ResolveLayerMaterials(info.geomMaterial);
+    PopulateInstancedGeometry(frameIndex, info, materials, reservation);
     return true;
 }
 

@@ -18,6 +18,7 @@
 #pragma once
 
 #include "ASManager.h"
+#include "FlatUidTable.h"
 #include "LightManager.h"
 #include "VertexPreprocessing.h"
 
@@ -30,6 +31,14 @@ namespace qray
 class Scene
 {
 public:
+    struct DynamicUploadBounds
+    {
+        bool                         localInit = false;
+        float                        localMin[3] = {};
+        float                        localMax[3] = {};
+        rhi::DynamicDirtyLocalBounds localDirtyBounds = {};
+    };
+
     explicit Scene(
         VkDevice device,
         std::shared_ptr<PhysicalDevice> physDevice,
@@ -58,8 +67,21 @@ public:
     bool UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
                           bool localAabbInitialized, const float localMin[3], const float localMax[3],
                           bool waterNormalsPreSmoothed = false);
+    bool TryReserveDynamicUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
+                                 const DynamicUploadBounds &bounds,
+                                 DynamicGeometryReservation &outReservation);
+    void PopulateDynamicUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
+                               std::span<const MaterialTextures, 3> materials,
+                               const DynamicGeometryReservation &reservation,
+                               bool waterNormalsPreSmoothed = false);
     bool TryUploadInstancedCached(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo);
     bool TryUploadInstanced(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo);
+    bool TryReserveInstancedUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
+                                   bool allowCacheMiss,
+                                   ASManager::InstancedGeometryReservation &outReservation);
+    void PopulateInstancedUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
+                                 std::span<const MaterialTextures, 3> materials,
+                                 const ASManager::InstancedGeometryReservation &reservation);
     void ResetInstancedMeshes();
 
     void RecordBoundsScan(uint64_t durationNs, uint32_t vertexCount);
@@ -95,6 +117,10 @@ void FlushDeferredLightUploads();
     void ResetBoundsScanStats();
 
 private:
+    static constexpr uint32_t kDynamicUniqueIdTableCapacity = 32768;
+
+    void MergeWorldBounds(const float localMin[3], const float localMax[3]) noexcept;
+    void MergeInstancedBounds(const QrTransform &transform, const float localMin[3], const float localMax[3]) noexcept;
     bool TryUploadInstancedImpl(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo, bool allowCacheMiss);
     bool TryGetStaticSimpleIndex(uint64_t uniqueID, uint32_t *result) const;
 
@@ -104,7 +130,7 @@ private:
     std::shared_ptr<GeomInfoManager> geomInfoMgr;
     std::shared_ptr<VertexPreprocessing> vertPreproc;
 
-    rgl::unordered_map<uint64_t, uint32_t> dynamicUniqueIDToSimpleIndex;
+    FlatUidTable<kDynamicUniqueIdTableCapacity> dynamicUniqueIDToSimpleIndex;
     rgl::unordered_map<uint64_t, uint32_t> staticUniqueIDToSimpleIndex;
 
     std::atomic<uint64_t> boundsScanSumNs{0};
