@@ -76,13 +76,23 @@ void main(
     const bool isResting = (flags & GPU_PARTICLE_FLAG_RESTING) != 0u;
     const bool isStaticRest =
         isResting && (flags & (GPU_PARTICLE_FLAG_RESTING_MOVABLE | GPU_PARTICLE_FLAG_RESTING_DYNAMIC)) == 0u;
+    const uint curMedium = gpuParticleGetMedium(flags);
+    const bool isInLiquid =
+        (curMedium != GPU_PARTICLE_MEDIUM_AIR) && (curMedium != GPU_PARTICLE_MEDIUM_UNINITIALIZED);
+    const bool isFloatingInLiquid = ((flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u) && isInLiquid;
 
     const float lifeFrac = saturate(p.posAndAge.w / max(p.velAndLife.w, 1e-4));
     const bool hasStain = (flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u;
     const bool stainedOnce = (asuint(p.stainConfig.z) & GPU_PARTICLE_STAIN_EMITTED_BIT) != 0u;
     const bool settledStain = hasStain && (((flags & GPU_PARTICLE_FLAG_RESTING) != 0u) || stainedOnce);
-    const float endFade = settledStain ? smoothstep(1.0, 0.55, lifeFrac) : smoothstep(1.0, 0.85, lifeFrac);
-    const float sizeFade = settledStain ? lerp(1.0, 0.25, smoothstep(0.60, 1.0, lifeFrac)) : 1.0;
+    const float endFade = isFloatingInLiquid
+        ? smoothstep(1.0, 0.15, lifeFrac)
+        : (settledStain ? smoothstep(1.0, 0.55, lifeFrac) : smoothstep(1.0, 0.85, lifeFrac));
+    const float floatSpread =
+        lerp(1.0, 1.25, smoothstep(0.0, 0.40, lifeFrac)) * lerp(1.0, 0.40, smoothstep(0.40, 1.0, lifeFrac));
+    const float sizeFade = isFloatingInLiquid
+        ? floatSpread
+        : (settledStain ? lerp(1.0, 0.25, smoothstep(0.60, 1.0, lifeFrac)) : 1.0);
     const float curSize  = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac) * sizeFade, 1e-4);
 
     float4 col = lerp(p.colorStart, p.colorEnd, lifeFrac);
@@ -98,15 +108,27 @@ void main(
     const float3 toCam = safeNormalize(camPos - worldPos);
     const float2 corner = kQuadCorners[vertexId % 6u];
 
+    const float3 fallbackUp = dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25
+        ? safeNormalize(globalUniform.worldUpVector.xyz)
+        : float3(0.0, 0.0, 1.0);
+    const bool isSurfaceFloating =
+        !isResting && isFloatingInLiquid && abs(dot(p.velAndLife.xyz, fallbackUp)) < 0.45;
+
     float3 worldNormal = toCam;
-    if (isResting)
+    if (isResting || isSurfaceFloating)
     {
-        const float3 fallbackUp = dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25
-            ? safeNormalize(globalUniform.worldUpVector.xyz)
-            : float3(0.0, 0.0, 1.0);
-        const float3 floorNormal = (isStaticRest && dot(p.velAndLife.xyz, p.velAndLife.xyz) > 0.25)
-            ? safeNormalize(p.velAndLife.xyz)
-            : fallbackUp;
+        float3 floorNormal;
+        if (isSurfaceFloating)
+        {
+            const float sideSign = (dot(toCam, fallbackUp) >= 0.0) ? 1.0 : -1.0;
+            floorNormal = fallbackUp * sideSign;
+        }
+        else
+        {
+            floorNormal = (isStaticRest && dot(p.velAndLife.xyz, p.velAndLife.xyz) > 0.25)
+                ? safeNormalize(p.velAndLife.xyz)
+                : fallbackUp;
+        }
 
         float3 tangentU, tangentV;
         gpuBuildOrthoBasis(floorNormal, tangentU, tangentV);
@@ -122,10 +144,19 @@ void main(
             (corner.x * c - corner.y * s) * aspect,
             (corner.x * s + corner.y * c) / aspect);
 
-        const float radius = curSize * 2.8 * scaleVar;
+        const float radius = curSize * (isSurfaceFloating ? 2.6 : 2.8) * scaleVar;
         const float3 liftDir = safeNormalize(floorNormal * 0.5 + toCam * 0.5);
-        worldPos += (tangentU * rCorner.x + tangentV * rCorner.y) * radius +
-                    liftDir * min(0.012, 0.0025 * distToCam);
+        if (isSurfaceFloating)
+        {
+            worldPos += (tangentU * rCorner.x + tangentV * rCorner.y) * radius +
+                        floorNormal * 0.018 +
+                        liftDir * min(0.016, 0.003 * distToCam);
+        }
+        else
+        {
+            worldPos += (tangentU * rCorner.x + tangentV * rCorner.y) * radius +
+                        liftDir * min(0.012, 0.0025 * distToCam);
+        }
         worldNormal = floorNormal;
     }
     else
@@ -167,7 +198,7 @@ void main(
     outUv          = corner;
     outNormal      = worldNormal;
     outViewDepth   = max(dot(worldPos - camPos, camForward), 0.05);
-    outMeta        = float2(isResting ? 1.0 : 0.0, endFade);
+    outMeta        = float2((isResting || isSurfaceFloating) ? 1.0 : 0.0, endFade);
     outOptics      = optics;
     outDirectLight = float4(direct3d, sunVis3d);
     outPosition    = mul(drawPush.viewProj, float4(worldPos, 1.0));

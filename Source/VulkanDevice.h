@@ -159,6 +159,7 @@ public:
     QrResult GetScreenLiquidsStatus(QrScreenLiquidsStatus *pOutStatus) const;
 
     QrResult SpawnParticleBurst(const QrParticleBurstInfo *pBurstInfo);
+    QrResult SpawnLiquidSplash(const QrLiquidSplashInfo *pSplashInfo);
     QrResult UploadParticleEmitters(uint32_t count, const QrParticleEmitterInfo *pEmitters);
     QrResult ResetGpuParticles();
     QrResult ConsumeGpuParticleScreenHits(QrGpuParticleScreenHits *pOutHits);
@@ -271,6 +272,7 @@ private:
     void Destroy() noexcept;
 
     void LockSpatialFrame();
+    void RecordHostWorldUp(const QrFloat3D &worldUp);
     bool TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding);
     void NotifyGpuParticlesStaticSceneChanged();
     void FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const;
@@ -413,6 +415,8 @@ private:
     std::vector<QrParticleBurstInfo>        pendingParticleBursts;
     std::vector<uint32_t>                   pendingParticleBurstTextureIndices;
     std::vector<QrSurfaceStainInfo>         pendingSurfaceStains;
+    float                                   lastHostWorldUp[3] = { 0.0f, 1.0f, 0.0f };
+    bool                                    hasHostWorldUp = false;
     float                                   gpuParticleSimTime = 0.0f;
 
     std::shared_ptr<RhiRtReflRefrPass>      rhiRtReflRefrPass;

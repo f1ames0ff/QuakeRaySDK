@@ -346,7 +346,7 @@ struct ShGlobalUniform
     uint32_t coreQ2RTX;
     uint32_t q2DepthGradMode;
     float skyNee;
-    uint32_t __padLightStats;
+    uint32_t surfaceStainWetReflections;
     uint32_t reflRefrEarlyOut;
     uint32_t neeLightSamples;
     float turbWarpStrength;

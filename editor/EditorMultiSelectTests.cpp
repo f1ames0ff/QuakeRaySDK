@@ -285,6 +285,14 @@ QrResult QRCONV qrSetMediumVolumes(QrInstance qrInstance, uint32_t count,
     return QR_SUCCESS;
 }
 
+QrResult QRCONV qrSpawnLiquidSplash(QrInstance qrInstance,
+                                    const QrLiquidSplashInfo *pSplashInfo)
+{
+    (void)qrInstance;
+    (void)pSplashInfo;
+    return QR_SUCCESS;
+}
+
 QrBool32 QRCONV qrIsRenderUpscaleTechniqueAvailable(QrInstance qrInstance,
                                                     QrRenderUpscaleTechnique technique)
 {

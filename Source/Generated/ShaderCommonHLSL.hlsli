@@ -343,7 +343,7 @@ struct ShGlobalUniform
     uint coreQ2RTX;
     uint q2DepthGradMode;
     float skyNee;
-    uint __padLightStats;
+    uint surfaceStainWetReflections;
     uint reflRefrEarlyOut;
     uint neeLightSamples;
     float turbWarpStrength;

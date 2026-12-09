@@ -625,6 +625,7 @@ struct ProbeQuery
     uint32_t geomFlags = 0u;
     float baseAlbedoRgb = 0.5f;
     const float *shadingNormal = nullptr;
+    bool enableWetReflections = true;
 };
 
 ProbeResult RunProbeEx(nvrhi::IDevice *dev, SmokeScene &s, const ProbeQuery &q)
@@ -648,6 +649,7 @@ ProbeResult RunProbeEx(nvrhi::IDevice *dev, SmokeScene &s, const ProbeQuery &q)
         p.shadingNormalAndPad[1] = q.shadingNormal[1];
         p.shadingNormalAndPad[2] = q.shadingNormal[2];
     }
+    p.shadingNormalAndPad[3] = q.enableWetReflections ? 1.0f : 0.0f;
 
     auto cmd = dev->createCommandList();
     cmd->open();
@@ -1362,6 +1364,79 @@ void RunScenario11_MonotonicDryingAndPooling(SmokeRunner &r)
             "Heavily pooled dried blood must keep Multiply texture detail and be much darker than wet blood");
 }
 
+void RunScenario12_MatteWetWithoutReflections(SmokeRunner &r)
+{
+    ClearAndSettle(r);
+
+    QrSurfaceStainInfo water = {};
+    water.position = { { 0.5f, 0.5f, 0.0f } };
+    water.normal = { { 0.0f, 0.0f, 1.0f } };
+    water.radius = 0.24f;
+    water.opacity = 0.0f;
+    water.wetness = 0.90f;
+    water.kind = QR_SURFACE_STAIN_WATER;
+
+    QrSurfaceStainInfo acid = {};
+    acid.position = { { 2.5f, 0.5f, 0.0f } };
+    acid.normal = { { 0.0f, 0.0f, 1.0f } };
+    acid.radius = 0.24f;
+    acid.color = { { 0.009f, 0.0375f, 0.0025f } };
+    acid.opacity = 0.45f;
+    acid.wetness = 0.85f;
+    acid.kind = QR_SURFACE_STAIN_ACID;
+
+    QrSurfaceStainInfo blood = {};
+    blood.position = { { 0.5f, 2.5f, 0.0f } };
+    blood.normal = { { 0.0f, 0.0f, 1.0f } };
+    blood.radius = 0.24f;
+    blood.color = { { 0.045f, 0.0015f, 0.0012f } };
+    blood.opacity = 0.55f;
+    blood.wetness = 0.90f;
+    blood.kind = QR_SURFACE_STAIN_BLOOD;
+
+    const std::array<QrSurfaceStainInfo, 3> batch = { water, acid, blood };
+    StepFrame(r, { 0.016f, nullptr, 0u, batch.data(), uint32_t(batch.size()) });
+    r.dev->waitForIdle();
+
+    const float tiltedStoneNormal[3] = { 0.45f, 0.0f, 0.893f };
+    const ProbeResult wetWater = RunProbeEx(
+        r.dev, *r.scene, { 0.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, false });
+    const ProbeResult wetAcid = RunProbeEx(
+        r.dev, *r.scene, { 2.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, false });
+    const ProbeResult wetBlood = RunProbeEx(
+        r.dev, *r.scene, { 0.5f, 2.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, false });
+
+    Require(wetWater.albedo[0] < 0.40f &&
+                std::abs(wetWater.roughness - 0.8f) < 1e-3f &&
+                std::abs(wetWater.shadingNormal[0] - 0.45f) < 1e-3f &&
+                std::abs(wetWater.shadingNormal[2] - 0.893f) < 1e-3f,
+            "Matte wet water must darken albedo without mirror roughness or normal flattening");
+    Require(wetAcid.albedo[1] > wetAcid.albedo[0] * 1.5f && wetAcid.albedo[1] < 0.35f &&
+                std::abs(wetAcid.roughness - 0.8f) < 1e-3f &&
+                std::abs(wetAcid.shadingNormal[0] - 0.45f) < 1e-3f,
+            "Matte wet acid must darken/tint stone without mirror roughness or normal flattening");
+    Require(wetBlood.albedo[0] > wetBlood.albedo[1] * 2.5f && wetBlood.albedo[0] < 0.35f &&
+                std::abs(wetBlood.roughness - 0.8f) < 1e-3f &&
+                std::abs(wetBlood.shadingNormal[0] - 0.45f) < 1e-3f,
+            "Matte wet blood must darken/tint stone without mirror roughness or normal flattening");
+
+    StepIdleFrames(r, 110, 0.6f);
+
+    const ProbeResult dryWater = RunProbeEx(
+        r.dev, *r.scene, { 0.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, false });
+    const ProbeResult dryAcid = RunProbeEx(
+        r.dev, *r.scene, { 2.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, false });
+    const ProbeResult dryBlood = RunProbeEx(
+        r.dev, *r.scene, { 0.5f, 2.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, false });
+
+    Require(std::abs(dryWater.albedo[0] - 0.5f) < 1e-3f && std::abs(dryWater.roughness - 0.8f) < 1e-3f,
+            "Clear water in matte mode must still evaporate back to unstained albedo/roughness");
+    Require(dryAcid.albedo[1] < wetAcid.albedo[1] * 0.5f && dryAcid.roughness >= 0.85f,
+            "Dried acid in matte mode must darken into matte crust");
+    Require(dryBlood.albedo[0] < wetBlood.albedo[0] * 0.5f && dryBlood.roughness >= 0.85f,
+            "Dried blood in matte mode must darken into matte crust");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1425,6 +1500,7 @@ int main(int argc, char **argv)
         RunScenario9_LegacyZeroColorFallback(r);
         RunScenario10_BinaryRoughnessAndCoalescence(r);
         RunScenario11_MonotonicDryingAndPooling(r);
+        RunScenario12_MatteWetWithoutReflections(r);
 
         stainPass.ReleaseTargets();
         partPass.ReleaseTargets();
@@ -1433,7 +1509,7 @@ int main(int argc, char **argv)
         frameCtx.WaitForIdle();
 
         Require(ctx.errors == 0u, "Vulkan validation reported errors during surface stain smoke test");
-        std::cout << "qray_surface_stains_smoke: all 11 scenarios passed with 0 validation errors\n";
+        std::cout << "qray_surface_stains_smoke: all 12 scenarios passed with 0 validation errors\n";
         return 0;
     }
     catch (const std::exception &ex)

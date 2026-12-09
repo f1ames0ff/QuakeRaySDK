@@ -224,6 +224,7 @@ void applySurfaceStain(
     const uint instCustomIndex,
     const uint geometryInstanceFlags,
     const float mipLod,
+    const bool enableWetReflections,
     inout float3 shadingNormal,
     inout float3 albedo,
     inout float metallic,
@@ -340,7 +341,7 @@ void applySurfaceStain(
         metallic = min(metallic, 0.02);
     }
 
-    if (isWetLiquid)
+    if (enableWetReflections && isWetLiquid)
     {
         // Calm, razor-sharp mirror dielectric liquid pool with exact optically flat normal.
         metallic = 0.0;

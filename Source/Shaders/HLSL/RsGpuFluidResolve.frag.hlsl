@@ -619,12 +619,16 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float thickness = saturate((D - kFluidThreshold) / 1.15);
     const float opticalDepth = (isAirborne ? 0.55 : 0.22) + thickness * 1.60;
     const float3 transmittance = exp(-sigma * opticalDepth);
+    const bool suppressRestingWetRefl =
+        (globalUniform.surfaceStainWetReflections == 0u) &&
+        (liquidKind == LIQUID_KIND_WATER || liquidKind == LIQUID_KIND_ACID);
+    const float reflWeight = suppressRestingWetRefl ? airborneFactor : 1.0;
 
     // Screen-space refraction: water bends the already composed scene instead of
     // becoming a white diffuse volume. Blood/acid use a smaller offset.
-    const float refractScale = liquidKind == LIQUID_KIND_WATER
+    const float refractScale = (liquidKind == LIQUID_KIND_WATER
         ? 0.0075
-        : (liquidKind == LIQUID_KIND_ACID ? 0.0045 : 0.0025);
+        : (liquidKind == LIQUID_KIND_ACID ? 0.0045 : 0.0025)) * reflWeight;
     const float2 refractDir = float2(dot(N, screenRight), dot(N, screenDown));
     const int2 candidatePix = clamp(
         pix + int2(refractDir * refractScale * (0.35 + thickness) *
@@ -655,57 +659,62 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
     const float rawNdotV = saturate(dot(N, V));
     const float NdotV = isAirborne ? rawNdotV : max(rawNdotV, saturate(dot(baseN, V)) * 0.75);
     const float F = f0 + (1.0 - f0) * pow(1.0 - NdotV, 5.0);
-    const float specF = max(F, f0);
+    const float F_eff = F * reflWeight;
+    const float specF = max(F, f0) * reflWeight;
 
-    float fallbackReflScale = 1.0;
-    if (!isAirborne && hasLvSh)
-    {
-        const float lvFloorLum = max(getLuminance(q2EvalLightVolumeShIrradiance(lvSh, baseN) * (1.0 / M_PI)), 1e-4);
-        const float floorGiLum = getLuminance(indirect);
-        fallbackReflScale = clamp(floorGiLum / lvFloorLum, 0.06, 1.25);
-    }
-
-    float3 R = reflect(-V, N);
-    if (!isAirborne)
-    {
-        const float rDotB = dot(R, baseN);
-        if (rDotB < 0.02)
-        {
-            R = safeNormalize(R - baseN * (rDotB - 0.02));
-        }
-    }
-
-    float3 reflRgb = traceLiquidRtReflection(
-        worldPos, isAirborne ? N : baseN, R, V, camPos, renderMax, hasSceneBuffers, lf, fallbackReflScale);
-    if (!isAirborne)
-    {
-        reflRgb *= lerp(0.45, 1.0, surfaceAo);
-    }
-
-    const float directLum = getLuminance(directLit);
-    float gridSpecVis = 1.0;
-    if (!isAirborne && hasSceneBuffers && hasGrid1)
-    {
-        const float expectedGridLum = max(getLuminance(gridCol1), 1e-4);
-        gridSpecVis = saturate(directLum / max(expectedGridLum * 0.35, 0.015));
-    }
-
+    float3 reflRgb = (float3)0.0;
     float3 specRgb = (float3)0.0;
-    if (hasGrid1)
+    if (reflWeight > 0.001)
     {
-        specRgb += gridCol1 * evalWetGgx(N, V, gridDir1, 0.003, gridAng1) * gridSpecVis * specF * 0.90;
-    }
-    if (hasGrid2)
-    {
-        specRgb += gridCol2 * evalWetGgx(N, V, gridDir2, 0.003, gridAng2) * gridSpecVis * specF * 0.90;
-    }
-    if (globalUniform.directionalLightExists != 0u)
-    {
-        const ShLightEncoded sunEnc = lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET];
-        const float3 toSun = safeNormalize(-sunEnc.data_0.xyz);
-        const float sceneSunVis = saturate(dot(groundDirect, float3(0.2126, 0.7152, 0.0722)) * 2.5);
-        const float sunVis = lerp(sceneSunVis, sunVis3d, airborneFactor);
-        specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.0025, 0.0045) * sunVis * specF * 1.10;
+        float fallbackReflScale = 1.0;
+        if (!isAirborne && hasLvSh)
+        {
+            const float lvFloorLum = max(getLuminance(q2EvalLightVolumeShIrradiance(lvSh, baseN) * (1.0 / M_PI)), 1e-4);
+            const float floorGiLum = getLuminance(indirect);
+            fallbackReflScale = clamp(floorGiLum / lvFloorLum, 0.06, 1.25);
+        }
+
+        float3 R = reflect(-V, N);
+        if (!isAirborne)
+        {
+            const float rDotB = dot(R, baseN);
+            if (rDotB < 0.02)
+            {
+                R = safeNormalize(R - baseN * (rDotB - 0.02));
+            }
+        }
+
+        reflRgb = traceLiquidRtReflection(
+            worldPos, isAirborne ? N : baseN, R, V, camPos, renderMax, hasSceneBuffers, lf, fallbackReflScale);
+        if (!isAirborne)
+        {
+            reflRgb *= lerp(0.45, 1.0, surfaceAo);
+        }
+
+        const float directLum = getLuminance(directLit);
+        float gridSpecVis = 1.0;
+        if (!isAirborne && hasSceneBuffers && hasGrid1)
+        {
+            const float expectedGridLum = max(getLuminance(gridCol1), 1e-4);
+            gridSpecVis = saturate(directLum / max(expectedGridLum * 0.35, 0.015));
+        }
+
+        if (hasGrid1)
+        {
+            specRgb += gridCol1 * evalWetGgx(N, V, gridDir1, 0.003, gridAng1) * gridSpecVis * specF * 0.90;
+        }
+        if (hasGrid2)
+        {
+            specRgb += gridCol2 * evalWetGgx(N, V, gridDir2, 0.003, gridAng2) * gridSpecVis * specF * 0.90;
+        }
+        if (globalUniform.directionalLightExists != 0u)
+        {
+            const ShLightEncoded sunEnc = lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET];
+            const float3 toSun = safeNormalize(-sunEnc.data_0.xyz);
+            const float sceneSunVis = saturate(dot(groundDirect, float3(0.2126, 0.7152, 0.0722)) * 2.5);
+            const float sunVis = lerp(sceneSunVis, sunVis3d, airborneFactor);
+            specRgb += sunEnc.color * evalWetGgx(N, V, toSun, 0.0025, 0.0045) * sunVis * specF * 1.10;
+        }
     }
 
     float3 lavaEmisRgb = (float3)0.0;
@@ -738,7 +747,7 @@ RsGpuFluidResolveOutput main(float4 fragCoord : SV_Position)
         }
     }
 
-    const float3 finalRgb = bodyRgb * (1.0 - F) + reflRgb * F + specRgb + lavaEmisRgb;
+    const float3 finalRgb = bodyRgb * (1.0 - F_eff) + reflRgb * F_eff + specRgb + lavaEmisRgb;
     const float coverage = smoothstep(kFluidThreshold - kFluidEdgeSoft, kFluidThreshold + kFluidEdgeSoft, D);
     const float avgTrans = dot(transmittance, float3(0.3333333, 0.3333333, 0.3333333));
 

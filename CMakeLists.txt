@@ -129,6 +129,7 @@ set(renderer_SOURCES
     Source/RHI/RhiLightShaftVolumePass.cpp
     Source/RHI/RhiVolumetricSmokePass.cpp
     Source/RHI/RhiGpuParticlePass.cpp
+    Source/LiquidSplash.cpp
     Source/RHI/RhiSurfaceStainBinding.cpp
     Source/RHI/RhiSurfaceStainPass.cpp
     Source/RHI/RhiRtIndirectPass.cpp

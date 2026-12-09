@@ -1115,6 +1115,31 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                         particlePool[slot] = p;
                         return;
                     }
+                    if ((flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u)
+                    {
+                        const float vUp = dot(vel, worldUp);
+                        if (vUp < 0.0)
+                        {
+                            float3 airPt = prevPos;
+                            float3 liqPt = pos;
+                            [unroll]
+                            for (uint b = 0u; b < 4u; b++)
+                            {
+                                const float3 mid = 0.5 * (airPt + liqPt);
+                                if (sampleMediumAt(mid, mediumCount).kind == GPU_PARTICLE_MEDIUM_AIR)
+                                {
+                                    airPt = mid;
+                                }
+                                else
+                                {
+                                    liqPt = mid;
+                                }
+                            }
+                            pos = liqPt;
+                            vel -= worldUp * (vUp * 0.90);
+                            postMed = sampleMediumAt(pos, mediumCount);
+                        }
+                    }
                 }
                 else if (curMed.kind != GPU_PARTICLE_MEDIUM_AIR && postMed.kind == GPU_PARTICLE_MEDIUM_AIR)
                 {

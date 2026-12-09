@@ -85,9 +85,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          float(globalUniform.antiFireflyEnabled) + globalUniform.volumeAmbient.x +
          globalUniform.volumeSourceColor.x + globalUniform.volumeDirToSource.x +
          globalUniform.volumeSourceAsymmetry + float(globalUniform.coreQ2RTX) +
-         float(globalUniform.q2DepthGradMode) + globalUniform.skyNee + float(globalUniform.__padLightStats) +
-         float(globalUniform.reflRefrEarlyOut) + float(globalUniform.neeLightSamples) +
-         globalUniform.turbWarpStrength + float(globalUniform.instanceGeomInfoOffset[0].x) +
+         float(globalUniform.q2DepthGradMode) + globalUniform.skyNee +
+         float(globalUniform.surfaceStainWetReflections) + float(globalUniform.reflRefrEarlyOut) +
+         float(globalUniform.neeLightSamples) + globalUniform.turbWarpStrength +
+         float(globalUniform.instanceGeomInfoOffset[0].x) +
          float(globalUniform.instanceGeomInfoOffsetPrev[0].x) + float(globalUniform.instanceGeomCount[0].x) +
          globalUniform.viewProjCubemap[0][0][0] + globalUniform.skyCubemapRotationTransform[0][0] +
          globalUniform.fogMins[0].x + float(globalUniform.fogIsActive[0]) + globalUniform.fogMaxs[0].x +

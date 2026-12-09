@@ -186,6 +186,11 @@ QrFloat3D SpatialFrame::Point(const QrFloat3D &value) const
     } };
 }
 
+QrFloat3D SpatialFrame::SceneUpInHost() const
+{
+    return { { sceneToHost[0][1], sceneToHost[1][1], sceneToHost[2][1] } };
+}
+
 QrFloat3D SpatialFrame::Direction(const QrFloat3D &value) const
 {
     return { {

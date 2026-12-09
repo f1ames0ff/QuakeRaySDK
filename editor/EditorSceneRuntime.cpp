@@ -3613,32 +3613,51 @@ void EditorSceneRuntime::SpawnPresetBurst(QrInstance instance, EditorParticlePre
         cluster = 0u;
     }
 
-    std::vector<QrParticleBurstInfo> bursts;
     if (preset == EditorParticlePreset::WaterSplash ||
         preset == EditorParticlePreset::AcidSplash ||
         preset == EditorParticlePreset::LavaSplash)
     {
-        EditorLiquidSplashParams sp;
-        sp.liquid = preset == EditorParticlePreset::LavaSplash
-                        ? EditorParticleMediumType::Lava
-                        : (preset == EditorParticlePreset::AcidSplash
-                               ? EditorParticleMediumType::Slime
-                               : EditorParticleMediumType::Water);
-        std::copy_n(originUnits, 3, sp.origin);
-        std::copy_n(normal, 3, sp.normal);
-        sp.cluster = cluster;
-        sp.sizeScale = scale;
-        sp.impactEnergy = impactEnergy;
-        sp.emissionScale = emissionScale;
-        sp.waterColor = settings.waterColor;
-        sp.acidColor = settings.acidColor;
-        BuildEditorLiquidSplashBurstsQuakeUnits(sp, bursts);
+        QrLiquidSplashInfo splash = {};
+        if (preset == EditorParticlePreset::LavaSplash)
+        {
+            splash.medium = QR_PARTICLE_MEDIUM_LAVA;
+        }
+        else if (preset == EditorParticlePreset::AcidSplash)
+        {
+            splash.medium = QR_PARTICLE_MEDIUM_SLIME;
+            splash.useCustomColor = QR_TRUE;
+            for (int i = 0; i < 3; i++)
+            {
+                const float c = std::clamp(settings.acidColor[i], 0.01f, 1.0f);
+                splash.customColor.data[i] = c * c;
+            }
+        }
+        else
+        {
+            splash.medium = QR_PARTICLE_MEDIUM_WATER;
+            splash.useCustomColor = QR_TRUE;
+            for (int i = 0; i < 3; i++)
+            {
+                const float c = std::clamp(settings.waterColor[i], 0.01f, 1.0f);
+                splash.customColor.data[i] = c * c;
+            }
+        }
+        for (int i = 0; i < 3; i++)
+        {
+            splash.origin.data[i] = EditorMetersLength(originUnits[i]);
+            splash.normal.data[i] = normal[i];
+        }
+        splash.cluster = cluster;
+        splash.sizeScale = scale;
+        splash.impactEnergy = impactEnergy;
+        splash.emissionScale = emissionScale;
+        qrSpawnLiquidSplash(instance, &splash);
+        return;
     }
-    else
-    {
-        BuildEditorPresetBurstsQuakeUnits(preset, originUnits, normal, cluster, scale, bursts,
-                                          emissionScale);
-    }
+
+    std::vector<QrParticleBurstInfo> bursts;
+    BuildEditorPresetBurstsQuakeUnits(preset, originUnits, normal, cluster, scale, bursts,
+                                      emissionScale);
     for (QrParticleBurstInfo &b : bursts)
     {
         EditorMetersParticleBurst(b);

@@ -633,7 +633,7 @@ GLOBAL_UNIFORM_MEMBERS = [
     (UINT32, 1, "q2DepthGradMode",                1),
     (FLOAT32, 1, "skyNee",                        1),
 
-    (UINT32, 1, "__padLightStats",                1),
+    (UINT32, 1, "surfaceStainWetReflections",     1),
     (UINT32, 1, "reflRefrEarlyOut",               1),
     (UINT32, 1, "neeLightSamples",                1),
     (FLOAT32, 1, "turbWarpStrength",              1),
