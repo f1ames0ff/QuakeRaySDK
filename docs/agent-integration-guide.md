@@ -931,6 +931,13 @@ Every item below happened in real integration and debugging sessions. Treat each
 
 ---
 
+### Host-Independent Rigging, Dismemberment & Jolt Physics (`qray::dismember` / `qray::physics`)
+- Character rig loading (`qray/rig.h`), generic vertex-animation SSDR rig baking (`qray/rig_baker.h`), authored cut-preset YAML parsing/formatting (`qray/dismember_preset.h`), and bounded-plane capped mesh slicing (`qray/mesh_cut.h`) live in `qray::dismember` (`Source/Physics/{Rig.c,DismemberPreset.cpp,MeshCut.cpp,RigBaker.cpp}`) with **zero** third-party dependencies.
+- Both `quakerayeditor` (`editor/EditorDismember.cpp`) and `qray::physics` call `qray::dismember` directly — do not re-implement cut slicing or YAML preset parsers in the editor or host.
+- Optional Jolt rigid-body, ragdoll, chunk, and wall-pinning runtime simulation lives in `qray::physics` (`qray/physics.h`, `Source/Physics/{PhysicsWorld.cpp,Ragdoll.cpp,Chunks.cpp}`). Hosts provide unit scale (`meters_per_unit`) and game-specific weapon/sever/hit rules exclusively through `qr_physics_config_t` callbacks in `QR_PhysicsCore_InitEx`, and handle host-only entity sync, asset loaders, and format-specific offline bakers in host code.
+
+---
+
 ## Part 4 — Verification, Shader Builds, Validation, & Quality Gate Checklist
 
 Always run these checks before opening or updating any `QuakeRaySDK` PR or host-engine integration PR:

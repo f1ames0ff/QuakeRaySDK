@@ -26,6 +26,21 @@ if(TARGET qray::audio)
     set_property(TARGET qray::audio APPEND PROPERTY INTERFACE_LINK_LIBRARIES OpenAL::OpenAL)
 endif()
 
+if(TARGET qray::physics)
+    if(NOT TARGET Jolt AND NOT TARGET Jolt::Jolt)
+        find_package(Jolt CONFIG QUIET)
+    endif()
+    if(TARGET Jolt::Jolt)
+        set_property(TARGET qray::physics APPEND PROPERTY INTERFACE_LINK_LIBRARIES Jolt::Jolt)
+    elseif(TARGET Jolt)
+        set_property(TARGET qray::physics APPEND PROPERTY INTERFACE_LINK_LIBRARIES Jolt)
+    else()
+        message(FATAL_ERROR
+            "QuakeRay SDK needs a JoltPhysics target (Jolt::Jolt or Jolt) for qray::physics. "
+            "Add JoltPhysics before find_package(qray_renderer), or install Jolt CMake package.")
+    endif()
+endif()
+
 if(WIN32)
     if(NOT TARGET qray::ffx)
         add_library(qray::ffx UNKNOWN IMPORTED)

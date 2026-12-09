@@ -151,7 +151,41 @@ if [[ "$no_build" -eq 0 ]]; then
         -DQR_NVRHI_SOURCE_DIR="$nvrhi_dir"
         -DQR_FFX_VK_SO="$build_dir/ffx/libamd_fidelityfx_vk.so"
         -DQR_BUILD_TESTS=ON
+        -DQR_BUILD_DISMEMBER=ON
     )
+    jolt_dir="${QR_JOLT_SOURCE_DIR:-$repo_root/../third_party/JoltPhysics}"
+    build_targets=(
+        qray_host_contract_tests
+        qray_gpu_context_tests
+        qray_readback_api_tests
+        qray_swapchain_policy
+        qray_effects_policy
+        qray_sampler_filter_tests
+        qray_spatial_contract_tests
+        qray_distortion_tests
+        qray_screen_liquids_tests
+        qray_subsurface_tests
+        qray_water_material_tests
+        qray_light_shaft_tests
+        qray_light_grid_tests
+        qray_restir_reservoir_tests
+        qray_light_volume_tests
+        qray_radiance_cache_tests
+        qray_dynamic_dirty_aabb_tests
+        qray_restir_gi_reservoir_tests
+        qray_transparency_froxel_tests
+        qray_light_set_access_tests
+        qray_volumetric_smoke_tests
+        qray_gpu_particles_tests
+        qray_audio_tests
+        qray_dismember_tests
+    )
+    if [[ -f "$jolt_dir/Build/CMakeLists.txt" ]]; then
+        cmake_args+=(-DQR_BUILD_PHYSICS=ON -DQR_JOLT_SOURCE_DIR="$jolt_dir")
+        build_targets+=(qray_physics_world_tests qray_ragdoll_runtime_tests)
+    else
+        cmake_args+=(-DQR_BUILD_PHYSICS=OFF)
+    fi
     if [[ -n "${VULKAN_HEADERS_DIR:-}" ]]; then
         cmake_args+=(-DVulkan_INCLUDE_DIR="$VULKAN_HEADERS_DIR")
     fi
@@ -171,30 +205,7 @@ if [[ "$no_build" -eq 0 ]]; then
     fi
 
     cmake "${cmake_args[@]}"
-    cmake --build "$build_dir" --parallel "$jobs" --target \
-        qray_host_contract_tests \
-        qray_gpu_context_tests \
-        qray_readback_api_tests \
-        qray_swapchain_policy \
-        qray_effects_policy \
-        qray_sampler_filter_tests \
-        qray_spatial_contract_tests \
-        qray_distortion_tests \
-        qray_screen_liquids_tests \
-        qray_subsurface_tests \
-        qray_water_material_tests \
-        qray_light_shaft_tests \
-        qray_light_grid_tests \
-        qray_restir_reservoir_tests \
-        qray_light_volume_tests \
-        qray_radiance_cache_tests \
-        qray_dynamic_dirty_aabb_tests \
-        qray_restir_gi_reservoir_tests \
-        qray_transparency_froxel_tests \
-        qray_light_set_access_tests \
-        qray_volumetric_smoke_tests \
-        qray_gpu_particles_tests \
-        qray_audio_tests
+    cmake --build "$build_dir" --parallel "$jobs" --target "${build_targets[@]}"
 
     if [[ "$use_asan" -eq 1 ]]; then
         ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
