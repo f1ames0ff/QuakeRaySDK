@@ -72,8 +72,10 @@ void qray::DecalManager::Upload(uint32_t frameIndex, const QrDecalUploadInfo &up
     const float    opacity       = (uploadInfo.opacity > 0.0f) ? std::clamp(uploadInfo.opacity, 0.0f, 1.0f) : 1.0f;
     const float    heat          = std::clamp(uploadInfo.emissiveHeat, 0.0f, 1.0f);
     const uint32_t packedOpacity = static_cast<uint32_t>(std::clamp(std::lround(opacity * 65535.0f), 1L, 65535L));
-    const uint32_t packedHeat    = static_cast<uint32_t>(std::clamp(std::lround(heat * 65535.0f), 0L, 65535L));
-    decalInstance.__pad0         = packedOpacity | (packedHeat << 16u);
+    const uint32_t packedHeat    = static_cast<uint32_t>(std::clamp(std::lround(heat * 32767.0f), 0L, 32767L));
+    const uint32_t dynamicOnlyBit =
+        (uploadInfo.flags & QR_DECAL_UPLOAD_DYNAMIC_ONLY_BIT) ? (1u << 31u) : 0u;
+    decalInstance.__pad0         = packedOpacity | (packedHeat << 16u) | dynamicOnlyBit;
     Matrix::ToMat4Transposed(decalInstance.transform, uploadInfo.transform);
 
     decalCount++;

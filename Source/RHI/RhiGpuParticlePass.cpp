@@ -459,8 +459,8 @@ struct StainKindDefaults
 };
 
 constexpr StainKindDefaults kStainKindDefaults[] = {
-    // The dark venous tone absorbs green/blue instead of repeating the bright sprite colour.
-    { QR_SURFACE_STAIN_BLOOD, 0.55f, 0.85f, 0.0f, { 0.045f, 0.0015f, 0.0012f } },
+    // The pure red tone absorbs green/blue instead of repeating the sprite colour.
+    { QR_SURFACE_STAIN_BLOOD, 0.55f, 0.85f, 0.0f, { 0.045f, 0.0f, 0.0f } },
     // Dark olive acid; the bright chartreuse belongs to the live spray only.
     { QR_SURFACE_STAIN_ACID, 0.45f, 0.80f, 0.0f, { 0.009f, 0.0375f, 0.0025f } },
     { QR_SURFACE_STAIN_LAVA, 0.42f, 0.0f, 0.95f, { 0.065f, 0.058f, 0.052f } },
@@ -479,13 +479,57 @@ const StainKindDefaults *FindStainKindDefaults(QrSurfaceStainKind kind)
     return nullptr;
 }
 
-void PackLiquidStainKindOnly(const QrParticleBurstInfo &b, float outConfig[4])
+void ResolveStainSurfaceParams(const QrParticleBurstInfo &b,
+                               uint32_t &kind,
+                               float &opacity,
+                               float &wetness,
+                               float &heat,
+                               float color[3])
 {
-    if (b.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
-        b.stain.kind != QR_SURFACE_STAIN_NONE)
+    const bool allSurfaceZero = opacity <= 0.0f && wetness <= 0.0f && heat <= 0.0f;
+    const bool colorZero = color[0] <= 0.0f && color[1] <= 0.0f && color[2] <= 0.0f;
+    const StainKindDefaults *defaults = FindStainKindDefaults(b.stain.kind);
+
+    if (b.stain.kind == QR_SURFACE_STAIN_WATER)
     {
-        const uint32_t kindOnly = (static_cast<uint32_t>(b.stain.kind) & 0xFFu) << 16u;
-        outConfig[2] = std::bit_cast<float>(kindOnly);
+        opacity = 0.0f;
+        if (wetness <= 0.0f)
+        {
+            wetness = 0.75f;
+        }
+        return;
+    }
+
+    if (defaults != nullptr)
+    {
+        if (allSurfaceZero)
+        {
+            opacity = defaults->opacity;
+            wetness = defaults->wetness;
+            heat = defaults->heat;
+        }
+        if (colorZero)
+        {
+            std::copy_n(defaults->color, 3, color);
+        }
+        return;
+    }
+
+    if (kind == QR_SURFACE_STAIN_NONE)
+    {
+        kind = QR_SURFACE_STAIN_CUSTOM;
+    }
+    if (allSurfaceZero)
+    {
+        opacity = 0.70f;
+        wetness = 0.45f;
+        heat = 0.0f;
+    }
+    if (colorZero)
+    {
+        color[0] = b.colorStart.data[0];
+        color[1] = b.colorStart.data[1];
+        color[2] = b.colorStart.data[2];
     }
 }
 
@@ -494,7 +538,10 @@ void PackParticleStainConfig(const QrParticleBurstInfo &b, float outConfig[4])
     std::fill_n(outConfig, 4, 0.0f);
     if ((b.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) == 0u)
     {
-        PackLiquidStainKindOnly(b, outConfig);
+        if (b.stain.kind != QR_SURFACE_STAIN_NONE)
+        {
+            outConfig[2] = std::bit_cast<float>((static_cast<uint32_t>(b.stain.kind) & 0xFFu) << 16u);
+        }
         return;
     }
 
@@ -507,51 +554,7 @@ void PackParticleStainConfig(const QrParticleBurstInfo &b, float outConfig[4])
         b.stain.color.data[1],
         b.stain.color.data[2],
     };
-
-    const bool allSurfaceZero = opacity <= 0.0f && wetness <= 0.0f && heat <= 0.0f;
-    const bool colorZero = color[0] <= 0.0f && color[1] <= 0.0f && color[2] <= 0.0f;
-    const StainKindDefaults *defaults = FindStainKindDefaults(b.stain.kind);
-
-    if (b.stain.kind == QR_SURFACE_STAIN_WATER)
-    {
-        opacity = 0.0f;
-        if (wetness <= 0.0f)
-        {
-            wetness = 0.75f;
-        }
-    }
-    else if (defaults != nullptr)
-    {
-        if (allSurfaceZero)
-        {
-            opacity = defaults->opacity;
-            wetness = defaults->wetness;
-            heat = defaults->heat;
-        }
-        if (colorZero)
-        {
-            std::copy_n(defaults->color, 3, color);
-        }
-    }
-    else
-    {
-        if (kind == QR_SURFACE_STAIN_NONE)
-        {
-            kind = QR_SURFACE_STAIN_CUSTOM;
-        }
-        if (allSurfaceZero)
-        {
-            opacity = 0.70f;
-            wetness = 0.45f;
-            heat = 0.0f;
-        }
-        if (colorZero)
-        {
-            color[0] = b.colorStart.data[0];
-            color[1] = b.colorStart.data[1];
-            color[2] = b.colorStart.data[2];
-        }
-    }
+    ResolveStainSurfaceParams(b, kind, opacity, wetness, heat, color);
 
     const float radius = b.stain.radius > 0.0f ? std::clamp(b.stain.radius, 0.015f, 0.45f) : 0.0f;
     const uint32_t c1 = PackUnorm16(opacity) | (PackUnorm16(wetness) << 16u);
@@ -817,6 +820,7 @@ bool RhiGpuParticlePass::CreateDrawLayouts()
         d.setBindingOffsets(zeroOffsets);
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0u));
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(1u));
+        d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2u));
         drawGiLayout = device->createBindingLayout(d);
     }
 
@@ -1346,7 +1350,9 @@ bool RhiGpuParticlePass::EnsureDrawGiSet(FrameResources &slot, const RenderInput
 {
     nvrhi::ITexture *giDiffTex = SelectOrFallback(inputs.pGiDiffuseTexture, dummyZeroUintTexture.Get());
     nvrhi::ITexture *ssdoTex = SelectOrFallback(inputs.pSsdoTexture, dummyZeroTexture.Get());
-    if (slot.drawGiSet != nullptr && slot.drawGiDiffuseRef == giDiffTex && slot.drawSsdoRef == ssdoTex)
+    nvrhi::ITexture *preFinalTex = SelectOrFallback(inputs.pPreFinalTexture, dummyZeroTexture.Get());
+    if (slot.drawGiSet != nullptr && slot.drawGiDiffuseRef == giDiffTex &&
+        slot.drawSsdoRef == ssdoTex && slot.drawPreFinalRef == preFinalTex)
     {
         return true;
     }
@@ -1355,9 +1361,11 @@ bool RhiGpuParticlePass::EnsureDrawGiSet(FrameResources &slot, const RenderInput
     nvrhi::BindingSetDesc d;
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(0u, giDiffTex));
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, ssdoTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, preFinalTex));
     slot.drawGiSet = device->createBindingSet(d, drawGiLayout);
     slot.drawGiDiffuseRef = giDiffTex;
     slot.drawSsdoRef = ssdoTex;
+    slot.drawPreFinalRef = preFinalTex;
     return slot.drawGiSet != nullptr;
 }
 
@@ -2252,6 +2260,7 @@ void RhiGpuParticlePass::ReleaseScreenTargets()
         slot.depthWorldRef = nullptr;
         slot.drawGiDiffuseRef = nullptr;
         slot.drawSsdoRef = nullptr;
+        slot.drawPreFinalRef = nullptr;
     }
 }
 
@@ -2303,6 +2312,7 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.pongHfRef = nullptr;
     slot.drawGiDiffuseRef = nullptr;
     slot.drawSsdoRef = nullptr;
+    slot.drawPreFinalRef = nullptr;
     slot.fluidDepthRef = nullptr;
     slot.fluidDepthWorldRef = nullptr;
     slot.fluidPreFinalRef = nullptr;

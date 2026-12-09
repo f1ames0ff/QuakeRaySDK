@@ -528,6 +528,7 @@ void emitSurfaceStainFromHit(
     const float3 hitSurfacePos,
     const float3 hitNormal,
     const float3 impactVel,
+    const uint stainObjectId,
     const float curSize,
     const uint seed,
     const float4 stainConfig,
@@ -549,6 +550,8 @@ void emitSurfaceStainFromHit(
     const float wetness = float((c1 >> 16u) & 0xFFFFu) / 65535.0;
     const float heat    = float(c2 & 0xFFFFu) / 65535.0;
     const uint  kind    = (c2 >> 16u) & 0xFFu;
+    const uint  packedKindAndObj =
+        (kind & 0xFFu) | ((stainObjectId & SURFACE_STAIN_OBJECT_ID_MASK) << SURFACE_STAIN_EVENT_OBJ_SHIFT);
 
     float3 stainColor = colorStartRgb;
     if ((c3 >> 24u) != 0u)
@@ -563,7 +566,7 @@ void emitSurfaceStainFromHit(
     ShSurfaceStainEvent ev;
     ev.posAndRadius    = float4(hitSurfacePos, radius);
     ev.normalAndSeed   = float4(hitNormal, asfloat(seed));
-    ev.velAndKind      = float4(impactVel, asfloat(kind));
+    ev.velAndKind      = float4(impactVel, asfloat(packedKindAndObj));
     ev.colorAndOpacity = float4(stainColor, opacity);
     ev.surfaceProps    = float4(wetness, heat, 1.0, 0.0);
     stainEventBuffer[evtIdx] = ev;
@@ -578,6 +581,11 @@ void appendParticleToBucket(uint slot, uint mode, uint flags, uint maxParticles)
     {
         renderIndices[bucket * maxParticles + dstIdx] = slot;
     }
+}
+
+void killParticleSlot(const uint slot)
+{
+    particlePool[slot] = (ShGpuParticle)0;
 }
 
 void emitShatterAndReplaceWithChild0(
@@ -721,7 +729,13 @@ void advanceWithWorldCollision(
 
         const float hitDist = query.CommittedRayT();
         const float3 hitPos = pos + stepDir * hitDist;
-        if ((flags & GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA) != 0u && mediumCount > 0u && !inPassThrough)
+        const bool isLiquidOrNonDecalSurface =
+            (tr.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER |
+                                         GEOM_INST_FLAG_MEDIA_TYPE_ACID |
+                                         GEOM_INST_FLAG_TURB_WARP)) != 0u ||
+            (tr.portalIndex & uint(PORTAL_FLAG_RECEIVE_DECALS)) == 0u;
+        if ((flags & GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA) != 0u && mediumCount > 0u && !inPassThrough &&
+            isLiquidOrNonDecalSurface)
         {
             const MediumSample behindMed = sampleMediumAt(hitPos - N * 0.08, mediumCount);
             if (behindMed.passThrough)
@@ -743,13 +757,31 @@ void advanceWithWorldCollision(
         }
 
         const float3 impactVel = vel;
+        const bool hitSubmerged =
+            mediumCount > 0u &&
+            sampleMediumAt(hitPos + N * 0.04, mediumCount).kind != GPU_PARTICLE_MEDIUM_AIR;
         if (simParams.timeAndGravity.w > 0.5 &&
             (flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u &&
             (asuint(stainConfig.z) & GPU_PARTICLE_STAIN_EMITTED_BIT) == 0u &&
-            surfaceStainCanReceive(uint(instCustomIdx), tr.geometryInstanceFlags))
+            !hitSubmerged &&
+            surfaceStainCanReceive(uint(instCustomIdx), tr.geometryInstanceFlags, tr.portalIndex))
         {
-            emitSurfaceStainFromHit(hitPos, N, impactVel, curSize, particleSeed, stainConfig, colorStartRgb);
-            stainConfig.z = asfloat(asuint(stainConfig.z) | GPU_PARTICLE_STAIN_EMITTED_BIT);
+            const uint stainObjectId = surfaceStainUnpackObjectId(tr.portalIndex);
+            float3 stainPos = hitPos;
+            float3 stainN = N;
+            float3 stainVel = impactVel;
+            bool canStamp = true;
+            if (stainObjectId != 0u)
+            {
+                const int globalGeomIdx = getGeometryIndex(instIdx, instCustomIdx, geomIdx);
+                const ShGeometryInstance inst = geometryInstances[globalGeomIdx];
+                canStamp = surfaceStainWorldToLocal(inst.model, hitPos, N, impactVel, stainPos, stainN, stainVel);
+            }
+            if (canStamp)
+            {
+                emitSurfaceStainFromHit(stainPos, stainN, stainVel, stainObjectId, curSize, particleSeed, stainConfig, colorStartRgb);
+                stainConfig.z = asfloat(asuint(stainConfig.z) | GPU_PARTICLE_STAIN_EMITTED_BIT);
+            }
         }
 
         if ((flags & GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION) != 0u)
@@ -863,7 +895,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     p.posAndAge.w += dt;
     if (p.posAndAge.w >= p.velAndLife.w)
     {
-        particlePool[slot] = p;
+        killParticleSlot(slot);
         return;
     }
 
@@ -930,8 +962,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                 }
                 if ((flags & GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY) != 0u)
                 {
-                    p.posAndAge.w = p.velAndLife.w;
-                    particlePool[slot] = p;
+                    killParticleSlot(slot);
                     return;
                 }
                 applyLiquidEntry(vel, p.posAndAge.w, p.velAndLife.w, p.sizeAndStretch.w,
@@ -942,8 +973,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                      curMed.kind == GPU_PARTICLE_MEDIUM_AIR &&
                      (flags & GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT) != 0u)
             {
-                p.posAndAge.w = p.velAndLife.w;
-                particlePool[slot] = p;
+                killParticleSlot(slot);
                 return;
             }
 
@@ -963,7 +993,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
             }
             if (p.posAndAge.w >= p.velAndLife.w)
             {
-                particlePool[slot] = p;
+                killParticleSlot(slot);
                 return;
             }
         }
@@ -1044,12 +1074,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                         {
                             InterlockedAdd(screenHitCounters[1], 1u);
                         }
-                        stainConfig.z = asfloat(asuint(stainConfig.z) & ~(GPU_PARTICLE_SCREEN_BLOOD_BIT | GPU_PARTICLE_SCREEN_ACID_BIT));
-                        p.posAndAge.xyz = endPos;
-                        p.velAndLife.xyz = vel;
-                        p.posAndAge.w = p.velAndLife.w;
-                        p.stainConfig = stainConfig;
-                        particlePool[slot] = p;
+                        killParticleSlot(slot);
                         return;
                     }
                 }
@@ -1062,11 +1087,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
             }
             if (hitKilled)
             {
-                p.posAndAge.xyz = pos;
-                p.velAndLife.xyz = vel;
-                p.posAndAge.w = p.velAndLife.w;
-                p.stainConfig = stainConfig;
-                particlePool[slot] = p;
+                killParticleSlot(slot);
                 return;
             }
             p.spinData.x += spinSpeed * dt;
@@ -1098,21 +1119,14 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                     }
                     if ((flags & GPU_PARTICLE_FLAG_KILL_ON_LIQUID_ENTRY) != 0u)
                     {
-                        p.posAndAge.xyz = pos;
-                        p.velAndLife.xyz = vel;
-                        p.posAndAge.w = p.velAndLife.w;
-                        p.meta.x = mode | (gpuParticleSetMedium(flags, postMed.kind) << 8u);
-                        particlePool[slot] = p;
+                        killParticleSlot(slot);
                         return;
                     }
                     applyLiquidEntry(vel, p.posAndAge.w, p.velAndLife.w, p.sizeAndStretch.w,
                                      flags, entryRetention, postMed.quench);
                     if (p.posAndAge.w >= p.velAndLife.w)
                     {
-                        p.posAndAge.xyz = pos;
-                        p.velAndLife.xyz = vel;
-                        p.meta.x = mode | (gpuParticleSetMedium(flags, postMed.kind) << 8u);
-                        particlePool[slot] = p;
+                        killParticleSlot(slot);
                         return;
                     }
                     if ((flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u)
@@ -1145,8 +1159,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                 {
                     if ((flags & GPU_PARTICLE_FLAG_POP_ON_LIQUID_EXIT) != 0u)
                     {
-                        p.posAndAge.w = p.velAndLife.w;
-                        particlePool[slot] = p;
+                        killParticleSlot(slot);
                         return;
                     }
                     if ((flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u)

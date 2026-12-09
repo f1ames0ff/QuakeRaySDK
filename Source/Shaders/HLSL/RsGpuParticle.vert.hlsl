@@ -32,6 +32,7 @@
 #include "Q2ClusterLights.hlsli"
 #include "SmokeLight.hlsli"
 #include "GpuParticles.hlsli"
+#include "LiquidOptics.hlsli"
 
 struct GpuParticleDrawPush_BT
 {
@@ -135,6 +136,7 @@ void main(
     [[vk::location(4)]] out float4 outMeta        : TEXCOORD3,
     [[vk::location(5)]] out float3 outWorldPos    : TEXCOORD4,
     [[vk::location(6)]] out float2 outSoftDepth   : TEXCOORD5,
+    [[vk::location(7)]] out float4 outLiquidInfo  : TEXCOORD6,
     out float4 outPosition : SV_Position)
 {
     const uint bucket     = drawPush.mode;
@@ -143,6 +145,10 @@ void main(
     const ShGpuParticle p = particlePool[slot];
 
     const uint flags = p.meta.x >> 8u;
+    const bool isResting = (flags & GPU_PARTICLE_FLAG_RESTING) != 0u;
+    const bool isStaticRest =
+        isResting && (flags & (GPU_PARTICLE_FLAG_RESTING_MOVABLE | GPU_PARTICLE_FLAG_RESTING_DYNAMIC)) == 0u;
+    const uint liquidKind = (asuint(p.stainConfig.z) >> 16u) & 0xFFu;
     const float lifeFrac = saturate(p.posAndAge.w / max(p.velAndLife.w, 1e-4));
     const uint curMedium = gpuParticleGetMedium(flags);
     const bool isInLiquid =
@@ -152,29 +158,20 @@ void main(
     const bool settledStain =
         renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE &&
         (flags & GPU_PARTICLE_FLAG_LEAVE_STAIN) != 0u &&
-        (((flags & GPU_PARTICLE_FLAG_RESTING) != 0u) || stainedOnce);
-    if (settledStain)
-    {
-        outColor = (float4)0.0;
-        outUv = (float2)0.0;
-        outLit = (float3)0.0;
-        outNormal = float3(0.0, 0.0, 1.0);
-        outMeta = (float4)0.0;
-        outWorldPos = (float3)0.0;
-        outSoftDepth = (float2)0.0;
-        outPosition = float4(2.0, 2.0, 2.0, 1.0);
-        return;
-    }
-
-    const float curSize = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac), 1e-4);
+        (isResting || stainedOnce);
+    const float sizeFade = settledStain ? lerp(1.0, 0.35, smoothstep(0.45, 1.0, lifeFrac)) : 1.0;
+    const float curSize = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac) * sizeFade, 1e-4);
     float4 col = lerp(p.colorStart, p.colorEnd, lifeFrac);
-    col.a *= isFloatingInLiquid ? smoothstep(1.0, 0.15, lifeFrac) : smoothstep(1.0, 0.78, lifeFrac);
+    col.a *= isFloatingInLiquid
+        ? smoothstep(1.0, 0.15, lifeFrac)
+        : (settledStain ? smoothstep(1.0, 0.35, lifeFrac) : smoothstep(1.0, 0.78, lifeFrac));
 
     const float3 camRight   = getColumn(globalUniform.invView, 0).xyz;
     const float3 camUp      = getColumn(globalUniform.invView, 1).xyz;
     const float3 camForward = -getColumn(globalUniform.invView, 2).xyz;
 
     float3 worldPos = p.posAndAge.xyz;
+    const float anchorCamDist = length(worldPos - globalUniform.cameraPosition.xyz);
     float3 worldNormal = -camForward;
     float2 uv = float2(0.5, 0.5);
 
@@ -280,7 +277,7 @@ void main(
                 const float camDist = dot(worldPos - globalUniform.cameraPosition.xyz, camForward);
                 const float distScale = (camDist < 0.5) ? 1.08 : (1.0 + camDist * 0.16);
                 renderSize = curSize * distScale;
-                if ((flags & GPU_PARTICLE_FLAG_RESTING) != 0u && renderSize > curSize)
+                if (isResting && renderSize > curSize)
                 {
                     worldPos += worldUp * (0.5 * (renderSize - curSize));
                 }
@@ -289,6 +286,12 @@ void main(
             {
                 const float sideSign = (dot(globalUniform.cameraPosition.xyz - worldPos, worldUp) >= 0.0) ? 1.0 : -1.0;
                 worldPos += worldUp * (0.018 * sideSign);
+            }
+            if (isResting)
+            {
+                worldNormal = (isStaticRest && dot(p.velAndLife.xyz, p.velAndLife.xyz) > 0.25)
+                    ? safeNormalize(p.velAndLife.xyz)
+                    : worldUp;
             }
             worldPos += (camRight * corner.x + camUp * corner.y) * (0.5 * renderSize);
         }
@@ -321,19 +324,20 @@ void main(
         }
         else
         {
-            lit = direct * 0.45;
+            lit = direct * ((renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE && liquidKind == LIQUID_KIND_BLOOD) ? 0.25 : 0.45);
         }
     }
 
     const float camDist = length(worldPos - globalUniform.cameraPosition.xyz);
     const float softRange = (flags & GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE) != 0u ? max(curSize * 0.85, 0.08) : 0.0;
 
-    outColor     = col;
-    outUv        = uv;
-    outLit       = lit;
-    outNormal    = worldNormal;
-    outMeta      = float4(float(bucket), float(p.meta.y), p.sizeAndStretch.w, float(p.meta.w & 0xFFFFu));
-    outWorldPos  = worldPos;
-    outSoftDepth = float2(camDist, softRange);
-    outPosition  = mul(drawPush.viewProj, float4(worldPos, 1.0));
+    outColor      = col;
+    outUv         = uv;
+    outLit        = lit;
+    outNormal     = worldNormal;
+    outMeta       = float4(float(liquidKind), float(p.meta.y), p.sizeAndStretch.w, float(p.meta.w & 0xFFFFu));
+    outWorldPos   = worldPos;
+    outSoftDepth  = float2(camDist, softRange);
+    outLiquidInfo = float4(isResting ? 1.0 : 0.0, lifeFrac, anchorCamDist, 0.0);
+    outPosition   = mul(drawPush.viewProj, float4(worldPos, 1.0));
 }

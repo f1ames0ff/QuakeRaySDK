@@ -81,8 +81,10 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float3 uvn = (float3)0.0;
     surfaceStainProjectPoint(biasedPos, N, axis, uvn);
 
-    const uint seed = asuint(ev.normalAndSeed.w) ^ expandStainHash(tid + 1u);
-    const uint kind = asuint(ev.velAndKind.w);
+    const uint seed       = asuint(ev.normalAndSeed.w) ^ expandStainHash(tid + 1u);
+    const uint kindAndObj = asuint(ev.velAndKind.w);
+    const uint kind       = kindAndObj & 0xFFu;
+    const uint objectId   = (kindAndObj >> SURFACE_STAIN_EVENT_OBJ_SHIFT) & SURFACE_STAIN_OBJECT_ID_MASK;
 
     const float3 vel = ev.velAndKind.xyz;
     const float3 velTang = vel - N * dot(vel, N);
@@ -170,7 +172,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
                     return;
                 }
 
-                const uint2 key = surfaceStainMakeKey(cu, cv, cn, axis);
+                const uint2 key = surfaceStainMakeKey(cu, cv, cn, axis, objectId);
 
                 ShExpandedTileStamp stamp;
                 stamp.keyAndLink = uint4(

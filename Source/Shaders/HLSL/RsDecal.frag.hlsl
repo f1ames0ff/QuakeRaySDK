@@ -36,12 +36,16 @@ void main(
     const int2 pix = getCheckerboardPix(int2(fragCoord.xy));
 
     const ShDecalInstance decal = decalInstances[instanceIndex];
+    const bool dynamicOnly = (decal.__pad0 & 0x80000000u) != 0u;
 
     const float4 surfSample = framebufSurfacePosition_Sampled.Load(int3(pix, 0));
     const uint instCustomIdx = asuint(surfSample.w);
-    const bool blockedDynamic = (instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) != 0u &&
-                                (instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_DECALS) == 0u;
-    if (blockedDynamic ||
+    const bool isDynamic = (instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) != 0u;
+    const bool receivesWorldDecals = (instCustomIdx & INSTANCE_CUSTOM_INDEX_FLAG_DECALS) != 0u;
+    const bool blockedBySurface = dynamicOnly
+        ? (!isDynamic || receivesWorldDecals)
+        : (isDynamic && !receivesWorldDecals);
+    if (blockedBySurface ||
         (instCustomIdx & (INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON | INSTANCE_CUSTOM_INDEX_FLAG_SKY)) != 0u)
     {
         discard;
@@ -61,9 +65,9 @@ void main(
     const float2 texCoord = localPosition.xy + 0.5;
 
     const uint packedOpacity = decal.__pad0 & 0xFFFFu;
-    const uint packedHeat    = (decal.__pad0 >> 16u) & 0xFFFFu;
+    const uint packedHeat    = (decal.__pad0 >> 16u) & 0x7FFFu;
     const float opacity      = packedOpacity != 0u ? saturate(float(packedOpacity) / 65535.0) : 1.0;
-    const float heat         = saturate(float(packedHeat) / 65535.0);
+    const float heat         = saturate(float(packedHeat) / 32767.0);
 
     float4 decalAlbedo = getTextureSample(decal.textureAlbedoAlpha, texCoord);
     const float rawAlpha = decalAlbedo.a;

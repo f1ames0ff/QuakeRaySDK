@@ -47,13 +47,46 @@ namespace
         return ( ( x + 2 ) / 3 ) * 3;
     }
 
+    uint32_t PackStainObjectId( uint64_t rawId )
+    {
+        if( rawId == 0ull )
+        {
+            return 0u;
+        }
+        return uint32_t( ( ( rawId - 1ull ) % 4095ull ) + 1ull );
+    }
+
+    uint32_t HashUniqueIdToStainObjectId( uint64_t uniqueID )
+    {
+        uint64_t x = uniqueID ^ 0x9E3779B97F4A7C15ull;
+        x = ( x ^ ( x >> 30u ) ) * 0xBF58476D1CE4E5B9ull;
+        x = ( x ^ ( x >> 27u ) ) * 0x94D049BB133111EBull;
+        x ^= ( x >> 31u );
+        return uint32_t( ( x % 4095ull ) + 1ull );
+    }
+
     uint32_t PackPortalIndexField( const QrGeometryUploadInfo &info )
     {
         const uint32_t rawPortal =
             info.pPortalIndex != nullptr ? uint32_t( *info.pPortalIndex ) : uint32_t( PORTAL_INDEX_NONE );
         const uint32_t decalBit =
             ( info.flags & QR_GEOMETRY_UPLOAD_RECEIVE_DECALS_BIT ) != 0u ? uint32_t( PORTAL_FLAG_RECEIVE_DECALS ) : 0u;
-        return rawPortal | decalBit;
+
+        uint32_t stainObjId = 0u;
+        if( info.geomType == QR_GEOMETRY_TYPE_STATIC_MOVABLE )
+        {
+            stainObjId = info.stainObjectId != 0u
+                ? PackStainObjectId( info.stainObjectId )
+                : HashUniqueIdToStainObjectId( info.uniqueID );
+        }
+        else if( info.geomType == QR_GEOMETRY_TYPE_DYNAMIC &&
+                 ( info.flags & QR_GEOMETRY_UPLOAD_RECEIVE_DECALS_BIT ) != 0u &&
+                 info.stainObjectId != 0u )
+        {
+            stainObjId = PackStainObjectId( info.stainObjectId );
+        }
+
+        return ( rawPortal & uint32_t( PORTAL_INDEX_MASK ) ) | decalBit | ( ( stainObjId & 0xFFFu ) << 16u );
     }
 
     float SanitizeDefaultEmission( float emission )
