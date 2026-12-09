@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.72.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.73.0 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -41,6 +41,9 @@ endif()
 set(renderer_CXX_STANDARD 20)
 
 option(QR_BUILD_AUDIO "Build the QuakeRaySDK OpenAL Soft acoustics/HRTF library" ON)
+option(QR_BUILD_DISMEMBER "Build QuakeRaySDK rig, dismemberment preset, mesh cutter and rig baker library" ON)
+option(QR_BUILD_PHYSICS "Build QuakeRaySDK optional Jolt physics/ragdoll/chunks library" ON)
+set(QR_JOLT_SOURCE_DIR "" CACHE PATH "Optional path to JoltPhysics source tree (containing Build/CMakeLists.txt)")
 
 # The renderer source + public headers + shaders live in this folder.
 set(renderer_PUBLIC_HEADERS
@@ -1056,10 +1059,187 @@ if(QR_BUILD_AUDIO)
     endif()
 endif()
 
+if(QR_BUILD_DISMEMBER)
+    set(QRAY_DISMEMBER_PUBLIC_HEADERS
+        Include/qray/rig.h
+        Include/qray/dismember_preset.h
+        Include/qray/mesh_cut.h
+        Include/qray/rig_baker.h)
+    set(QRAY_DISMEMBER_SOURCES
+        Source/Physics/Rig.c
+        Source/Physics/DismemberPreset.cpp
+        Source/Physics/MeshCut.cpp
+        Source/Physics/RigBaker.cpp)
+    add_library(qray_dismember STATIC
+        ${QRAY_DISMEMBER_SOURCES}
+        ${QRAY_DISMEMBER_PUBLIC_HEADERS})
+    add_library(qray::dismember ALIAS qray_dismember)
+    set_target_properties(qray_dismember PROPERTIES EXPORT_NAME dismember)
+    target_compile_features(qray_dismember PUBLIC c_std_11)
+    target_compile_features(qray_dismember PRIVATE cxx_std_20)
+    target_include_directories(qray_dismember PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+    target_compile_definitions(qray_dismember PUBLIC
+        QR_STATIC
+        $<$<AND:$<BOOL:${WIN32}>,$<COMPILE_LANGUAGE:CXX>>:NOMINMAX>)
+    target_link_libraries(qray_dismember PRIVATE $<$<NOT:$<BOOL:${WIN32}>>:m>)
+    if(MSVC)
+        target_compile_options(qray_dismember PRIVATE /W4 $<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
+    else()
+        target_compile_options(qray_dismember PRIVATE -Wall -Wextra)
+    endif()
+
+    if(QR_BUILD_TESTS)
+        add_executable(qray_dismember_tests Tests/DismemberCoreTests.cpp)
+        target_compile_features(qray_dismember_tests PRIVATE cxx_std_20)
+        target_link_libraries(qray_dismember_tests PRIVATE qray_dismember $<$<NOT:$<BOOL:${WIN32}>>:m>)
+        if(MSVC)
+            target_compile_options(qray_dismember_tests PRIVATE /W4 /EHsc)
+        else()
+            target_compile_options(qray_dismember_tests PRIVATE -Wall -Wextra)
+        endif()
+        add_test(NAME qray_dismember_tests COMMAND qray_dismember_tests)
+        set_tests_properties(qray_dismember_tests PROPERTIES TIMEOUT 30)
+    endif()
+endif()
+
+if(QR_BUILD_PHYSICS AND TARGET qray_dismember)
+    set(QR_JOLT_TARGET "")
+    if(TARGET Jolt)
+        set(QR_JOLT_TARGET Jolt)
+    elseif(TARGET Jolt::Jolt)
+        set(QR_JOLT_TARGET Jolt::Jolt)
+    else()
+        set(QR_RESOLVED_JOLT_DIR "${QR_JOLT_SOURCE_DIR}")
+        if(QR_RESOLVED_JOLT_DIR STREQUAL "" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/JoltPhysics/Build/CMakeLists.txt")
+            set(QR_RESOLVED_JOLT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/JoltPhysics")
+        endif()
+        file(TO_CMAKE_PATH "${QR_RESOLVED_JOLT_DIR}" QR_RESOLVED_JOLT_DIR)
+        if(NOT QR_RESOLVED_JOLT_DIR STREQUAL "" AND EXISTS "${QR_RESOLVED_JOLT_DIR}/Build/CMakeLists.txt")
+            set(TARGET_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+            set(TARGET_HELLO_WORLD OFF CACHE BOOL "" FORCE)
+            set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
+            set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
+            set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
+            set(DOUBLE_PRECISION OFF CACHE BOOL "" FORCE)
+            set(GENERATE_DEBUG_SYMBOLS OFF CACHE BOOL "" FORCE)
+            set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)
+            set(CROSS_PLATFORM_DETERMINISTIC OFF CACHE BOOL "" FORCE)
+            set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+            set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
+            set(CPP_EXCEPTIONS_ENABLED ON CACHE BOOL "" FORCE)
+            set(CPP_RTTI_ENABLED ON CACHE BOOL "" FORCE)
+            set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+            set(ENABLE_OBJECT_STREAM OFF CACHE BOOL "" FORCE)
+            set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+            set(DEBUG_RENDERER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+            set(PROFILER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+            set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL "" FORCE)
+            set(USE_AVX OFF CACHE BOOL "" FORCE)
+            set(USE_AVX2 OFF CACHE BOOL "" FORCE)
+            set(USE_LZCNT OFF CACHE BOOL "" FORCE)
+            set(USE_TZCNT OFF CACHE BOOL "" FORCE)
+            set(USE_F16C OFF CACHE BOOL "" FORCE)
+            set(USE_FMADD OFF CACHE BOOL "" FORCE)
+            if(QR_ENABLE_SANITIZERS AND NOT MSVC)
+                set(DISABLE_CUSTOM_ALLOCATOR ON CACHE BOOL "" FORCE)
+            else()
+                set(DISABLE_CUSTOM_ALLOCATOR OFF CACHE BOOL "" FORCE)
+            endif()
+            add_subdirectory("${QR_RESOLVED_JOLT_DIR}/Build" "${CMAKE_CURRENT_BINARY_DIR}/jolt" EXCLUDE_FROM_ALL)
+            if(MSVC)
+                target_compile_options(Jolt PRIVATE /W0 /WX-)
+            else()
+                target_compile_options(Jolt PRIVATE -w)
+            endif()
+            set(QR_JOLT_TARGET Jolt)
+        else()
+            find_package(Jolt CONFIG QUIET)
+            if(TARGET Jolt::Jolt)
+                set(QR_JOLT_TARGET Jolt::Jolt)
+            elseif(TARGET Jolt)
+                set(QR_JOLT_TARGET Jolt)
+            endif()
+        endif()
+    endif()
+
+    if(QR_JOLT_TARGET)
+        set(QRAY_PHYSICS_PUBLIC_HEADERS Include/qray/physics.h)
+        set(QRAY_PHYSICS_SOURCES
+            Source/Physics/PhysicsInternal.hpp
+            Source/Physics/PhysicsWorld.cpp
+            Source/Physics/Ragdoll.cpp
+            Source/Physics/Chunks.cpp)
+        add_library(qray_physics STATIC
+            ${QRAY_PHYSICS_SOURCES}
+            ${QRAY_PHYSICS_PUBLIC_HEADERS})
+        add_library(qray::physics ALIAS qray_physics)
+        set_target_properties(qray_physics PROPERTIES EXPORT_NAME physics)
+        target_compile_features(qray_physics PRIVATE cxx_std_20)
+        target_include_directories(qray_physics PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+        target_compile_definitions(qray_physics PRIVATE
+            $<$<CONFIG:Debug>:_DEBUG>
+            $<$<CONFIG:Release>:NDEBUG>)
+        target_link_libraries(qray_physics
+            PUBLIC qray_dismember
+            PRIVATE $<BUILD_INTERFACE:${QR_JOLT_TARGET}> $<$<NOT:$<BOOL:${WIN32}>>:m>)
+        if(MSVC)
+            target_compile_options(qray_physics PRIVATE /W4 /EHsc)
+        else()
+            target_compile_options(qray_physics PRIVATE -Wall -Wextra)
+        endif()
+
+        if(QR_BUILD_TESTS)
+            add_executable(qray_physics_world_tests Tests/PhysicsWorldTests.cpp)
+            target_compile_features(qray_physics_world_tests PRIVATE cxx_std_20)
+            target_link_libraries(qray_physics_world_tests PRIVATE qray_physics $<$<NOT:$<BOOL:${WIN32}>>:m>)
+            add_test(NAME qray_physics_world_tests COMMAND qray_physics_world_tests)
+            set_tests_properties(qray_physics_world_tests PROPERTIES TIMEOUT 30)
+
+            add_executable(qray_ragdoll_runtime_tests Tests/RagdollRuntimeTests.cpp)
+            target_compile_features(qray_ragdoll_runtime_tests PRIVATE cxx_std_20)
+            target_link_libraries(qray_ragdoll_runtime_tests PRIVATE qray_physics $<$<NOT:$<BOOL:${WIN32}>>:m>)
+            add_test(NAME qray_ragdoll_runtime_tests COMMAND qray_ragdoll_runtime_tests)
+            set_tests_properties(qray_ragdoll_runtime_tests PROPERTIES TIMEOUT 30)
+        endif()
+    else()
+        message(STATUS "QuakeRaySDK: Jolt not found; skipping qray_physics")
+    endif()
+endif()
+
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.72.0")
+set(QRAY_RENDERER_VERSION "0.73.0")
+
+if(TARGET qray_dismember)
+    install(TARGETS qray_dismember
+        EXPORT qray_rendererTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    install(FILES
+        Include/qray/rig.h
+        Include/qray/dismember_preset.h
+        Include/qray/mesh_cut.h
+        Include/qray/rig_baker.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
+endif()
+
+if(TARGET qray_physics)
+    install(TARGETS qray_physics
+        EXPORT qray_rendererTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    install(FILES Include/qray/physics.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
+endif()
 
 if(TARGET qray_audio)
     install(TARGETS qray_audio

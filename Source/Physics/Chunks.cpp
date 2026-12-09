@@ -1,0 +1,1356 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+
+#include "PhysicsInternal.hpp"
+
+#include <Jolt/Physics/Collision/Shape/BoxShape.h>
+#include <Jolt/Physics/Collision/Shape/ConvexHullShape.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <vector>
+
+namespace qr_phys
+{
+
+namespace
+{
+
+constexpr size_t kMaxFrozenChunks = 4096u;
+constexpr size_t kMaxChunkImpactQueue = 32u;
+
+struct ChunkSlot
+{
+	bool                                active = false;
+	JPH::BodyID                         body_id;
+	const void                         *model_key = nullptr;
+	int                                 skinnum = 0;
+	std::vector<std::vector<QrVertex>>  surf_verts;
+	std::vector<std::vector<uint32_t>>  surf_indices;
+	std::vector<QrVertex>               cap_verts;
+	std::vector<uint32_t>               cap_indices;
+	std::vector<qr_chunk_surf_render_t> surf_views;
+	qr_chunk_surf_render_t              cap_view {};
+	QrTransform                         render_transform {};
+	float                               prev_pos_qu[3] {};
+	float                               curr_pos_qu[3] {};
+	double                              age_sec = 0.0;
+	double                              last_impact_sound_age = -10.0;
+	int                                 impact_sound_count = 0;
+	float                               settle_sec = 0.0f;
+	bool                                sleeping = false;
+	bool                                synced_at_rest = false;
+	int                                 in_liquid = 0;
+	int                                 cluster = 0;
+	bool                                is_weapon_prop = false;
+	bool                                is_heavy_remnant = false;
+	JPH::RefConst<JPH::Shape>           shape;
+	float                               mass_kg = 5.0f;
+	float                               mover_hold_sec = 0.0f;
+	uint64_t                            last_wake_gen = 0u;
+	uint64_t                            spawn_seq = 0u;
+};
+
+struct FrozenChunk
+{
+	uint32_t                            unique_slot_id = 0u;
+	const void                         *model_key = nullptr;
+	int                                 skinnum = 0;
+	std::vector<std::vector<QrVertex>>  surf_verts;
+	std::vector<std::vector<uint32_t>>  surf_indices;
+	std::vector<QrVertex>               cap_verts;
+	std::vector<uint32_t>               cap_indices;
+	std::vector<qr_chunk_surf_render_t> surf_views;
+	qr_chunk_surf_render_t              cap_view {};
+	QrTransform                         render_transform {};
+	float                               pos_qu[3] {};
+	JPH::RVec3                          pos_m = JPH::RVec3::sZero ();
+	JPH::Quat                           rot = JPH::Quat::sIdentity ();
+	JPH::RefConst<JPH::Shape>           shape;
+	JPH::AABox                          world_bounds_m;
+	float                               mass_kg = 5.0f;
+	int                                 cluster = 0;
+	bool                                is_weapon_prop = false;
+	bool                                is_heavy_remnant = false;
+	bool                                allow_static_promote = true;
+	bool                                promoted_to_static = false;
+	bool                                wall_pinned = false;
+};
+
+std::array<ChunkSlot, QR_MAX_ACTIVE_CHUNKS> g_chunks;
+std::deque<FrozenChunk>                     g_frozen_chunks;
+std::mutex                                  g_impact_mutex;
+std::vector<ChunkRawImpact>                 g_substep_impacts;
+std::deque<qr_chunk_impact_t>               g_impact_queue;
+uint64_t                                    g_chunk_seq = 1u;
+uint32_t                                    g_frozen_seq = 1u;
+uint64_t                                    g_frozen_static_mut_gen = 1u;
+
+void BumpFrozenStaticMutGen ()
+{
+	if (++g_frozen_static_mut_gen == 0u)
+		g_frozen_static_mut_gen = 1u;
+}
+
+void RetireChunkSlot (ChunkSlot &slot)
+{
+	PhysicsWorldState &w = GetWorldState ();
+	if (w.initialized && w.physics_system && !slot.body_id.IsInvalid ())
+	{
+		JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
+		if (bi.IsAdded (slot.body_id))
+			bi.RemoveBody (slot.body_id);
+		bi.DestroyBody (slot.body_id);
+	}
+	slot.body_id = JPH::BodyID ();
+	slot.shape = nullptr;
+	slot.surf_verts.clear ();
+	slot.surf_indices.clear ();
+	slot.cap_verts.clear ();
+	slot.cap_indices.clear ();
+	slot.surf_views.clear ();
+	slot.cap_view = {};
+	slot.active = false;
+	slot.age_sec = 0.0;
+	slot.last_impact_sound_age = -10.0;
+	slot.impact_sound_count = 0;
+	slot.settle_sec = 0.0f;
+	slot.is_weapon_prop = false;
+	slot.is_heavy_remnant = false;
+	slot.mass_kg = 5.0f;
+	slot.mover_hold_sec = 0.0f;
+	slot.last_wake_gen = 0u;
+	slot.model_key = nullptr;
+}
+
+void BuildChunkViews (const std::vector<std::vector<QrVertex>> &surf_verts,
+                      const std::vector<std::vector<uint32_t>> &surf_indices, const std::vector<QrVertex> &cap_verts,
+                      const std::vector<uint32_t> &cap_indices, std::vector<qr_chunk_surf_render_t> &out_surf_views,
+                      qr_chunk_surf_render_t &out_cap_view)
+{
+	out_surf_views.assign (surf_verts.size (), {});
+	for (size_t s = 0u; s < surf_verts.size (); s++)
+	{
+		if (!surf_verts[s].empty () && !surf_indices[s].empty ())
+		{
+			out_surf_views[s] = {surf_verts[s].data (), static_cast<uint32_t> (surf_verts[s].size ()),
+			                     surf_indices[s].data (), static_cast<uint32_t> (surf_indices[s].size ())};
+		}
+	}
+	if (!cap_verts.empty () && !cap_indices.empty ())
+	{
+		out_cap_view = {cap_verts.data (), static_cast<uint32_t> (cap_verts.size ()), cap_indices.data (),
+		                static_cast<uint32_t> (cap_indices.size ())};
+	}
+	else
+	{
+		out_cap_view = {};
+	}
+}
+
+void UpdateChunkTransformFromJolt (ChunkSlot &slot, const JPH::BodyInterface &bi)
+{
+	const JPH::RMat44 m = bi.GetWorldTransform (slot.body_id);
+	const JPH::RVec3  t = m.GetTranslation ();
+	slot.prev_pos_qu[0] = slot.curr_pos_qu[0];
+	slot.prev_pos_qu[1] = slot.curr_pos_qu[1];
+	slot.prev_pos_qu[2] = slot.curr_pos_qu[2];
+
+	for (int c = 0; c < 3; c++)
+	{
+		const JPH::Vec4 col = m.GetColumn4 (c);
+		slot.render_transform.matrix[0][c] = col.GetX ();
+		slot.render_transform.matrix[1][c] = col.GetY ();
+		slot.render_transform.matrix[2][c] = col.GetZ ();
+	}
+	slot.curr_pos_qu[0] = static_cast<float> (t.GetX ()) * UnitsPerMeter ();
+	slot.curr_pos_qu[1] = static_cast<float> (t.GetY ()) * UnitsPerMeter ();
+	slot.curr_pos_qu[2] = static_cast<float> (t.GetZ ()) * UnitsPerMeter ();
+	slot.render_transform.matrix[0][3] = slot.curr_pos_qu[0];
+	slot.render_transform.matrix[1][3] = slot.curr_pos_qu[1];
+	slot.render_transform.matrix[2][3] = slot.curr_pos_qu[2];
+}
+
+JPH::BodyID CreateChunkBody (JPH::BodyInterface &bi, const JPH::RefConst<JPH::Shape> &shape, const JPH::RVec3 &pos_m,
+                             const JPH::Quat &rot, float mass_kg, bool is_weapon_prop, bool is_heavy_remnant)
+{
+	JPH::BodyCreationSettings bcs (shape, pos_m, rot, JPH::EMotionType::Dynamic, Layers::CHUNKS);
+	bcs.mMotionQuality = JPH::EMotionQuality::LinearCast;
+	bcs.mFriction = is_weapon_prop ? 0.80f : (is_heavy_remnant ? 0.85f : 0.65f);
+	bcs.mRestitution = is_weapon_prop ? 0.05f : (is_heavy_remnant ? 0.04f : 0.22f);
+	bcs.mLinearDamping = is_heavy_remnant ? 0.45f : 0.25f;
+	bcs.mAngularDamping = is_weapon_prop ? 2.0f : (is_heavy_remnant ? 1.40f : 0.35f);
+	bcs.mAllowSleeping = true;
+	bcs.mOverrideMassProperties = JPH::EOverrideMassProperties::CalculateInertia;
+	bcs.mMassPropertiesOverride.mMass =
+	    is_heavy_remnant ? std::clamp (mass_kg, 10.0f, 55.0f) : std::clamp (mass_kg, 1.2f, 35.0f);
+	return bi.CreateAndAddBody (bcs, JPH::EActivation::Activate);
+}
+
+bool ChunkProbeTouchesMover (const JPH::AABox &probe)
+{
+	if (WorldInternal_BoxTouchesKinematicBrush (probe))
+		return true;
+	for (const FrozenChunk &other : g_frozen_chunks)
+	{
+		if (!other.allow_static_promote && other.world_bounds_m.Overlaps (probe))
+			return true;
+	}
+	PhysicsWorldState &w = GetWorldState ();
+	if (w.physics_system)
+	{
+		const JPH::BodyLockInterface &bli = w.physics_system->GetBodyLockInterface ();
+		for (const ChunkSlot &other_dyn : g_chunks)
+		{
+			if (!other_dyn.active || other_dyn.mover_hold_sec <= 0.0f || other_dyn.body_id.IsInvalid ())
+				continue;
+			JPH::BodyLockRead lock (bli, other_dyn.body_id);
+			if (lock.Succeeded () && lock.GetBody ().GetWorldSpaceBounds ().Overlaps (probe))
+				return true;
+		}
+	}
+	return false;
+}
+
+void EvictOneFrozenChunkIfFull ()
+{
+	if (g_frozen_chunks.size () < kMaxFrozenChunks)
+		return;
+
+	size_t evict_idx = 0u;
+	for (size_t i = 0u; i < g_frozen_chunks.size (); i++)
+	{
+		if (!g_frozen_chunks[i].wall_pinned)
+		{
+			evict_idx = i;
+			break;
+		}
+	}
+	if (g_frozen_chunks[evict_idx].promoted_to_static)
+		BumpFrozenStaticMutGen ();
+	g_frozen_chunks.erase (g_frozen_chunks.begin () + static_cast<std::ptrdiff_t> (evict_idx));
+}
+
+void FreezeChunkSlot (ChunkSlot &slot, JPH::BodyInterface &bi)
+{
+	if (!slot.active)
+		return;
+
+	JPH::RVec3 pos_m (slot.curr_pos_qu[0] * MetersPerUnit (), slot.curr_pos_qu[1] * MetersPerUnit (),
+	                  slot.curr_pos_qu[2] * MetersPerUnit ());
+	JPH::Quat  rot = JPH::Quat::sIdentity ();
+	JPH::AABox world_bounds_m (JPH::Vec3 (pos_m) - JPH::Vec3::sReplicate (0.08f),
+	                           JPH::Vec3 (pos_m) + JPH::Vec3::sReplicate (0.08f));
+	JPH::RefConst<JPH::Shape> shape = slot.shape;
+	PhysicsWorldState        &w = GetWorldState ();
+
+	if (!slot.body_id.IsInvalid ())
+	{
+		if (bi.IsAdded (slot.body_id))
+		{
+			UpdateChunkTransformFromJolt (slot, bi);
+			if (w.physics_system)
+			{
+				JPH::BodyLockRead lock (w.physics_system->GetBodyLockInterface (), slot.body_id);
+				if (lock.Succeeded ())
+				{
+					const JPH::Body &b = lock.GetBody ();
+					pos_m = b.GetPosition ();
+					rot = b.GetRotation ();
+					world_bounds_m = b.GetWorldSpaceBounds ();
+					if (!shape)
+						shape = b.GetShape ();
+				}
+			}
+			bi.RemoveBody (slot.body_id);
+		}
+		bi.DestroyBody (slot.body_id);
+		slot.body_id = JPH::BodyID ();
+	}
+
+	EvictOneFrozenChunkIfFull ();
+
+	JPH::AABox probe = world_bounds_m;
+	probe.mMin -= JPH::Vec3 (0.10f, 0.10f, 0.25f);
+	probe.mMax += JPH::Vec3 (0.10f, 0.10f, 0.10f);
+	const bool allow_static = !ChunkProbeTouchesMover (probe);
+
+	g_frozen_chunks.emplace_back ();
+	FrozenChunk &fc = g_frozen_chunks.back ();
+	fc.unique_slot_id = g_frozen_seq++;
+	if (g_frozen_seq == 0u)
+		g_frozen_seq = 1u;
+	fc.model_key = slot.model_key;
+	fc.skinnum = slot.skinnum;
+	fc.render_transform = slot.render_transform;
+	for (int k = 0; k < 3; k++)
+		fc.pos_qu[k] = slot.curr_pos_qu[k];
+	fc.pos_m = pos_m;
+	fc.rot = rot;
+	fc.shape = shape;
+	fc.world_bounds_m = world_bounds_m;
+	fc.mass_kg = slot.mass_kg;
+	fc.cluster = slot.cluster;
+	fc.is_weapon_prop = slot.is_weapon_prop;
+	fc.is_heavy_remnant = slot.is_heavy_remnant;
+	fc.allow_static_promote = allow_static;
+	fc.promoted_to_static = false;
+	fc.surf_verts = std::move (slot.surf_verts);
+	fc.surf_indices = std::move (slot.surf_indices);
+	fc.cap_verts = std::move (slot.cap_verts);
+	fc.cap_indices = std::move (slot.cap_indices);
+	BuildChunkViews (fc.surf_verts, fc.surf_indices, fc.cap_verts, fc.cap_indices, fc.surf_views, fc.cap_view);
+	RetireChunkSlot (slot);
+}
+
+ChunkSlot *FindOldestDynamicChunk (uint64_t protected_wake_gen = 0u)
+{
+	ChunkSlot *oldest = nullptr;
+	for (auto &s : g_chunks)
+	{
+		if (!s.active)
+			continue;
+		if (protected_wake_gen != 0u && s.last_wake_gen == protected_wake_gen)
+			continue;
+		if (!oldest)
+		{
+			oldest = &s;
+			continue;
+		}
+		const bool s_on_mover = (s.mover_hold_sec > 0.0f);
+		const bool o_on_mover = (oldest->mover_hold_sec > 0.0f);
+		if (!s_on_mover && o_on_mover)
+			oldest = &s;
+		else if (s_on_mover == o_on_mover &&
+		         ((s.sleeping && !oldest->sleeping) ||
+		          (s.sleeping == oldest->sleeping && s.spawn_seq < oldest->spawn_seq)))
+			oldest = &s;
+	}
+	return oldest;
+}
+
+ChunkSlot *AllocateChunkSlot (JPH::BodyInterface &bi, uint64_t protected_wake_gen = 0u)
+{
+	for (auto &s : g_chunks)
+	{
+		if (!s.active)
+			return &s;
+	}
+	ChunkSlot *victim = FindOldestDynamicChunk (protected_wake_gen);
+	if (victim)
+		FreezeChunkSlot (*victim, bi);
+	return victim;
+}
+
+bool ThawFrozenChunk (FrozenChunk &fc, JPH::BodyInterface &bi, uint64_t wake_gen, JPH::AABox *out_bounds_m)
+{
+	if (!fc.shape)
+		return false;
+
+	ChunkSlot *slot = AllocateChunkSlot (bi, wake_gen);
+	if (!slot)
+		return false;
+
+	const JPH::BodyID bid =
+	    CreateChunkBody (bi, fc.shape, fc.pos_m, fc.rot, fc.mass_kg, fc.is_weapon_prop, fc.is_heavy_remnant);
+	if (bid.IsInvalid ())
+	{
+		RetireChunkSlot (*slot);
+		return false;
+	}
+
+	slot->body_id = bid;
+	slot->active = true;
+	slot->is_weapon_prop = fc.is_weapon_prop;
+	slot->is_heavy_remnant = fc.is_heavy_remnant;
+	slot->model_key = fc.model_key;
+	slot->skinnum = fc.skinnum;
+	slot->shape = std::move (fc.shape);
+	slot->mass_kg = fc.mass_kg;
+	slot->age_sec = 0.0;
+	slot->last_impact_sound_age = -10.0;
+	slot->impact_sound_count = 0;
+	slot->settle_sec = 0.0f;
+	slot->sleeping = false;
+	slot->synced_at_rest = false;
+	slot->in_liquid = 0;
+	slot->cluster = fc.cluster;
+	slot->mover_hold_sec = 0.10f;
+	slot->last_wake_gen = wake_gen;
+	slot->spawn_seq = g_chunk_seq++;
+	slot->surf_verts = std::move (fc.surf_verts);
+	slot->surf_indices = std::move (fc.surf_indices);
+	slot->cap_verts = std::move (fc.cap_verts);
+	slot->cap_indices = std::move (fc.cap_indices);
+	BuildChunkViews (slot->surf_verts, slot->surf_indices, slot->cap_verts, slot->cap_indices, slot->surf_views,
+	                 slot->cap_view);
+
+	UpdateChunkTransformFromJolt (*slot, bi);
+	for (int k = 0; k < 3; k++)
+		slot->prev_pos_qu[k] = slot->curr_pos_qu[k];
+	if (out_bounds_m)
+		*out_bounds_m = fc.world_bounds_m;
+	return true;
+}
+
+JPH::RefConst<JPH::Shape> BuildChunkShape (const std::vector<JPH::Vec3> &hull_pts_m, const float half_ext_qu[3])
+{
+	if (hull_pts_m.size () >= 4u)
+	{
+		JPH::ConvexHullShapeSettings chs (hull_pts_m.data (), static_cast<int> (hull_pts_m.size ()), 0.015f);
+		JPH::Shape::ShapeResult      res = chs.Create ();
+		if (!res.HasError ())
+			return res.Get ();
+	}
+
+	const JPH::Vec3 he (std::max (0.04f, half_ext_qu[0] * MetersPerUnit ()),
+	                    std::max (0.04f, half_ext_qu[1] * MetersPerUnit ()),
+	                    std::max (0.04f, half_ext_qu[2] * MetersPerUnit ()));
+	JPH::BoxShapeSettings bss (he);
+	bss.mConvexRadius = std::min ({0.015f, he.GetX () * 0.25f, he.GetY () * 0.25f, he.GetZ () * 0.25f});
+	JPH::Shape::ShapeResult bres = bss.Create ();
+	return bres.HasError () ? nullptr : bres.Get ();
+}
+
+void AccumulateCutSurface (const qr_cut_surface_t &src, const float *skin_mats12, uint32_t num_bones,
+                           std::vector<QrVertex> &dst_v, std::vector<uint32_t> &dst_i, double sum_p[3],
+                           float min_p[3], float max_p[3], size_t &total_v)
+{
+	if (src.num_verts == 0u || src.num_indices == 0u || !src.verts || !src.indices)
+		return;
+	dst_v.resize (src.num_verts);
+	dst_i.assign (src.indices, src.indices + src.num_indices);
+	QR_MeshCut_EvalSurface (&src, skin_mats12, num_bones, nullptr, dst_v.data ());
+	for (const QrVertex &qv : dst_v)
+	{
+		for (int a = 0; a < 3; a++)
+		{
+			sum_p[a] += qv.position[a];
+			min_p[a] = std::min (min_p[a], qv.position[a]);
+			max_p[a] = std::max (max_p[a], qv.position[a]);
+		}
+		total_v++;
+	}
+}
+
+void CenterAndSampleSurface (const float com_qu[3], size_t step, std::vector<QrVertex> &verts,
+                             const std::vector<uint32_t> &idx, qr_chunk_surf_render_t &view,
+                             std::vector<JPH::Vec3> &out_hull_m, size_t &cursor)
+{
+	for (QrVertex &qv : verts)
+	{
+		qv.position[0] -= com_qu[0];
+		qv.position[1] -= com_qu[1];
+		qv.position[2] -= com_qu[2];
+		if ((cursor % step) == 0u && out_hull_m.size () < QR_CUT_MAX_HULL_POINTS)
+		{
+			out_hull_m.emplace_back (qv.position[0] * MetersPerUnit (),
+			                         qv.position[1] * MetersPerUnit (),
+			                         qv.position[2] * MetersPerUnit ());
+		}
+		cursor++;
+	}
+	if (!verts.empty () && !idx.empty ())
+		view = {verts.data (), static_cast<uint32_t> (verts.size ()), idx.data (),
+		        static_cast<uint32_t> (idx.size ())};
+}
+
+bool ComputePosedChunkGeometry (const qr_cut_piece_t &piece, const float *skin_mats12, uint32_t num_bones,
+                                ChunkSlot &slot, float out_com_qu[3], float out_he_qu[3],
+                                std::vector<JPH::Vec3> &out_hull_m)
+{
+	slot.surf_verts.assign (piece.num_surfaces, {});
+	slot.surf_indices.assign (piece.num_surfaces, {});
+	slot.surf_views.assign (piece.num_surfaces, {});
+
+	double sum_p[3] {};
+	size_t total_v = 0u;
+	float  min_p[3] {1e30f, 1e30f, 1e30f}, max_p[3] {-1e30f, -1e30f, -1e30f};
+
+	for (uint32_t s = 0u; s < piece.num_surfaces; s++)
+		AccumulateCutSurface (piece.surfaces[s], skin_mats12, num_bones, slot.surf_verts[s], slot.surf_indices[s],
+		                      sum_p, min_p, max_p, total_v);
+	AccumulateCutSurface (piece.meat_cap, skin_mats12, num_bones, slot.cap_verts, slot.cap_indices, sum_p, min_p,
+	                      max_p, total_v);
+	if (total_v == 0u)
+		return false;
+
+	for (int a = 0; a < 3; a++)
+	{
+		out_com_qu[a] = static_cast<float> (sum_p[a] / static_cast<double> (total_v));
+		out_he_qu[a] = std::max (2.0f, 0.5f * (max_p[a] - min_p[a]));
+	}
+
+	out_hull_m.clear ();
+	const size_t step = std::max<size_t> (1u, total_v / QR_CUT_MAX_HULL_POINTS);
+	size_t       cursor = 0u;
+	for (uint32_t s = 0u; s < piece.num_surfaces; s++)
+		CenterAndSampleSurface (out_com_qu, step, slot.surf_verts[s], slot.surf_indices[s], slot.surf_views[s],
+		                        out_hull_m, cursor);
+	CenterAndSampleSurface (out_com_qu, step, slot.cap_verts, slot.cap_indices, slot.cap_view, out_hull_m, cursor);
+	return true;
+}
+
+void ApplyInitialChunkVelocity (JPH::BodyInterface &bi, const JPH::BodyID &bid, const ChunkSpawnReq &req,
+                                const float com_qu[3], uint64_t seq)
+{
+	const qr_ragdoll_impulse_t zero_imp {};
+	const qr_ragdoll_impulse_t &imp = req.imp ? *req.imp : zero_imp;
+	JPH::Vec3                   dir (com_qu[0] - imp.hit_pos_qu[0], com_qu[1] - imp.hit_pos_qu[1],
+	                                 com_qu[2] - imp.hit_pos_qu[2]);
+	if (dir.LengthSq () < 1e-4f)
+		dir = JPH::Vec3 (std::cos (static_cast<float> (seq) * 1.7f), std::sin (static_cast<float> (seq) * 2.3f), 0.5f);
+	dir = dir.Normalized ();
+
+	float lin_speed_qu = std::clamp (210.0f + imp.damage * 2.1f, 220.0f, 580.0f) * std::clamp (req.impulse_scale, 0.25f, 3.0f);
+	float lift_qu = 135.0f + static_cast<float> ((seq * 37u) % 105u);
+	float spin_rate = 4.5f + static_cast<float> ((seq * 19u) % 60u) * 0.11f;
+	if (req.is_weapon_prop)
+	{
+		if (imp.is_explosion)
+		{
+			lin_speed_qu = std::clamp (120.0f + imp.damage * 1.1f, 120.0f, 320.0f);
+			lift_qu = 75.0f + static_cast<float> ((seq * 23u) % 45u);
+			spin_rate = 3.2f + static_cast<float> ((seq * 17u) % 30u) * 0.08f;
+		}
+		else
+		{
+			lin_speed_qu = 38.0f * std::clamp (req.impulse_scale, 0.5f, 1.5f);
+			lift_qu = 22.0f + static_cast<float> ((seq * 13u) % 22u);
+			spin_rate = 1.6f + static_cast<float> ((seq * 11u) % 25u) * 0.05f;
+		}
+	}
+	else if (req.is_heavy_remnant)
+	{
+		lin_speed_qu *= 0.42f;
+		lift_qu = 38.0f + static_cast<float> ((seq * 19u) % 28u);
+		spin_rate *= 0.45f;
+	}
+
+	JPH::Vec3 vel_m = dir * (lin_speed_qu * MetersPerUnit ());
+	vel_m.SetZ (vel_m.GetZ () + lift_qu * MetersPerUnit ());
+	if (req.base_vel_qu)
+	{
+		vel_m += JPH::Vec3 (req.base_vel_qu[0] * MetersPerUnit (),
+		                    req.base_vel_qu[1] * MetersPerUnit (),
+		                    req.base_vel_qu[2] * MetersPerUnit ());
+	}
+
+	const JPH::Vec3 spin_axis = dir.Cross (JPH::Vec3::sAxisZ ()).NormalizedOr (JPH::Vec3::sAxisX ());
+	const JPH::Vec3 ang_vel = req.is_weapon_prop
+	                              ? JPH::Vec3::sZero ()
+	                              : spin_axis * spin_rate + JPH::Vec3 (0.0f, 0.0f, (seq & 1u) ? 2.0f : -2.0f);
+	bi.SetLinearAndAngularVelocity (bid, vel_m, ang_vel);
+}
+
+void EnforceMaxChunkLimit (int max_chunks, JPH::BodyInterface &bi)
+{
+	const uint32_t limit = static_cast<uint32_t> (std::clamp (max_chunks, 1, QR_MAX_ACTIVE_CHUNKS));
+	while (ChunksInternal_CountDynamic () > limit)
+	{
+		ChunkSlot *victim = FindOldestDynamicChunk ();
+		if (!victim)
+			break;
+		FreezeChunkSlot (*victim, bi);
+	}
+}
+
+struct ChunkRenderSrc
+{
+	uint32_t                             slot_id;
+	const void                          *model_key;
+	int                                  skinnum;
+	const QrTransform                   &xf;
+	const float                         *prev_qu;
+	const float                         *curr_qu;
+	double                               age_sec;
+	bool                                 sleeping;
+	int                                  cluster;
+	const std::vector<qr_chunk_surf_render_t> &surf_views;
+	const qr_chunk_surf_render_t        &cap_view;
+	bool                                 is_weapon_prop;
+	bool                                 promoted_to_static;
+};
+
+void FillChunkRender (qr_chunk_render_t &out, const ChunkRenderSrc &src)
+{
+	out.active = 1;
+	out.slot_id = src.slot_id;
+	out.model_key = src.model_key;
+	out.skinnum = src.skinnum;
+	out.transform = src.xf;
+	for (int k = 0; k < 3; k++)
+	{
+		out.prev_pos_qu[k] = src.prev_qu[k];
+		out.curr_pos_qu[k] = src.curr_qu[k];
+	}
+	out.age_sec = src.age_sec;
+	out.sleeping = src.sleeping ? 1 : 0;
+	out.cluster = src.cluster;
+	out.num_surfaces = static_cast<uint32_t> (src.surf_views.size ());
+	out.surfaces = src.surf_views.data ();
+	out.meat_cap = src.cap_view;
+	out.is_weapon_prop = src.is_weapon_prop ? 1 : 0;
+	out.promoted_to_static = src.promoted_to_static ? 1 : 0;
+}
+
+void WakeDynamicSlotsInBox (const JPH::AABox &box, uint64_t wake_gen, const JPH::BodyLockInterface &bli,
+                           JPH::BodyInterface &bi)
+{
+	for (ChunkSlot &s : g_chunks)
+	{
+		if (!s.active || s.body_id.IsInvalid ())
+			continue;
+		bool touches = false;
+		{
+			JPH::BodyLockRead lock (bli, s.body_id);
+			touches = lock.Succeeded () && lock.GetBody ().GetWorldSpaceBounds ().Overlaps (box);
+		}
+		if (!touches)
+			continue;
+		bi.ActivateBody (s.body_id);
+		s.sleeping = false;
+		s.synced_at_rest = false;
+		s.settle_sec = 0.0f;
+		s.mover_hold_sec = 0.10f;
+		s.last_wake_gen = wake_gen;
+		if (s.age_sec > 1.0)
+			s.age_sec = 1.0;
+	}
+}
+
+bool BoxOverlapsAnyFrontier (const JPH::AABox &fbox, const std::vector<JPH::AABox> &frontier)
+{
+	for (const JPH::AABox &fb : frontier)
+	{
+		if (fbox.Overlaps (fb))
+			return true;
+	}
+	return false;
+}
+
+bool RunFrozenWakePass (const std::vector<JPH::AABox> &frontier, JPH::BodyInterface &bi, uint64_t wake_gen,
+                        std::vector<JPH::AABox> &out_next_frontier)
+{
+	out_next_frontier.clear ();
+	size_t scan_limit = g_frozen_chunks.size ();
+	size_t i = 0u;
+	while (i < scan_limit)
+	{
+		if (g_frozen_chunks[i].wall_pinned || !BoxOverlapsAnyFrontier (g_frozen_chunks[i].world_bounds_m, frontier))
+		{
+			i++;
+			continue;
+		}
+		FrozenChunk fc = std::move (g_frozen_chunks[i]);
+		g_frozen_chunks.erase (g_frozen_chunks.begin () + static_cast<std::ptrdiff_t> (i));
+		scan_limit--;
+
+		JPH::AABox thawed_bounds;
+		if (!ThawFrozenChunk (fc, bi, wake_gen, &thawed_bounds))
+		{
+			g_frozen_chunks.push_back (std::move (fc));
+			return false;
+		}
+		if (fc.promoted_to_static)
+			BumpFrozenStaticMutGen ();
+
+		thawed_bounds.mMin -= JPH::Vec3 (0.15f, 0.15f, 0.10f);
+		thawed_bounds.mMax += JPH::Vec3 (0.15f, 0.15f, 0.30f);
+		out_next_frontier.push_back (thawed_bounds);
+	}
+	return true;
+}
+
+const ChunkRawImpact *FindBestChunkImpact (const std::vector<ChunkRawImpact> &raw, uint32_t body_raw)
+{
+	const ChunkRawImpact *best = nullptr;
+	for (const ChunkRawImpact &ev : raw)
+	{
+		if (ev.body_raw == body_raw && ev.speed_m_s >= 1.35f && (!best || ev.speed_m_s > best->speed_m_s))
+			best = &ev;
+	}
+	return best;
+}
+
+int SpawnWallPinnedFrozenPiece (const ChunkSpawnReq &req)
+{
+	ChunkSlot              tmp {};
+	float                  com_qu[3] {}, he_qu[3] {};
+	std::vector<JPH::Vec3> hull_pts_m;
+	if (!ComputePosedChunkGeometry (*req.piece, req.skin_mats12, req.num_bones, tmp, com_qu, he_qu, hull_pts_m))
+		return 0;
+
+	EvictOneFrozenChunkIfFull ();
+	g_frozen_chunks.emplace_back ();
+	FrozenChunk &fc = g_frozen_chunks.back ();
+	fc.unique_slot_id = g_frozen_seq++;
+	if (g_frozen_seq == 0u)
+		g_frozen_seq = 1u;
+	fc.model_key = req.model_key;
+	fc.skinnum = req.skinnum;
+	fc.render_transform = {};
+	fc.render_transform.matrix[0][0] = 1.0f;
+	fc.render_transform.matrix[1][1] = 1.0f;
+	fc.render_transform.matrix[2][2] = 1.0f;
+	for (int k = 0; k < 3; k++)
+	{
+		fc.pos_qu[k] = com_qu[k];
+		fc.render_transform.matrix[k][3] = com_qu[k];
+	}
+	const JPH::RVec3 com_m (com_qu[0] * MetersPerUnit (), com_qu[1] * MetersPerUnit (), com_qu[2] * MetersPerUnit ());
+	const JPH::Vec3  he_m (std::max (0.04f, he_qu[0] * MetersPerUnit ()), std::max (0.04f, he_qu[1] * MetersPerUnit ()),
+	                       std::max (0.04f, he_qu[2] * MetersPerUnit ()));
+	fc.pos_m = com_m;
+	fc.rot = JPH::Quat::sIdentity ();
+	fc.world_bounds_m = JPH::AABox (JPH::Vec3 (com_m) - he_m, JPH::Vec3 (com_m) + he_m);
+	fc.mass_kg = req.is_heavy_remnant ? std::clamp (req.mass_kg, 10.0f, 55.0f) : std::clamp (req.mass_kg, 1.2f, 35.0f);
+	fc.is_weapon_prop = req.is_weapon_prop;
+	fc.is_heavy_remnant = req.is_heavy_remnant;
+	fc.wall_pinned = true;
+	fc.surf_verts = std::move (tmp.surf_verts);
+	fc.surf_indices = std::move (tmp.surf_indices);
+	fc.cap_verts = std::move (tmp.cap_verts);
+	fc.cap_indices = std::move (tmp.cap_indices);
+	BuildChunkViews (fc.surf_verts, fc.surf_indices, fc.cap_verts, fc.cap_indices, fc.surf_views, fc.cap_view);
+	return 1;
+}
+
+bool ShouldFreezeActiveChunk (ChunkSlot &s, JPH::BodyInterface &bi, float dt)
+{
+	const bool   awake = bi.IsActive (s.body_id);
+	const float  lin_thresh = s.is_heavy_remnant ? 0.14f : 0.08f;
+	const float  ang_thresh = s.is_heavy_remnant ? 0.40f : 0.25f;
+	const double min_age = s.is_heavy_remnant ? 0.30 : 0.35;
+	const float  min_settle = s.is_heavy_remnant ? 0.25f : 0.30f;
+	if (awake && dt > 0.0f)
+	{
+		const bool slow = bi.GetLinearVelocity (s.body_id).LengthSq () < (lin_thresh * lin_thresh) &&
+		                  bi.GetAngularVelocity (s.body_id).LengthSq () < (ang_thresh * ang_thresh);
+		s.settle_sec = slow ? (s.settle_sec + dt) : 0.0f;
+	}
+	return !awake || (s.age_sec >= min_age && s.settle_sec >= min_settle) || s.age_sec >= 12.0;
+}
+
+bool UpdateSingleActiveChunk (ChunkSlot &s, JPH::BodyInterface &bi, float dt)
+{
+	if (dt > 0.0f)
+	{
+		s.age_sec += static_cast<double> (dt);
+		s.mover_hold_sec = std::max (0.0f, s.mover_hold_sec - dt);
+	}
+	if (s.mover_hold_sec > 0.0f)
+	{
+		s.settle_sec = 0.0f;
+		if (!bi.IsActive (s.body_id))
+			bi.ActivateBody (s.body_id);
+		UpdateChunkTransformFromJolt (s, bi);
+		return true;
+	}
+	if (ShouldFreezeActiveChunk (s, bi, dt))
+	{
+		FreezeChunkSlot (s, bi);
+		return false;
+	}
+	UpdateChunkTransformFromJolt (s, bi);
+	return true;
+}
+
+} // namespace
+
+void ChunksInternal_ClearAll ()
+{
+	bool had_promoted = false;
+	for (const FrozenChunk &fc : g_frozen_chunks)
+	{
+		if (fc.promoted_to_static)
+		{
+			had_promoted = true;
+			break;
+		}
+	}
+	for (auto &s : g_chunks)
+	{
+		if (s.active)
+			RetireChunkSlot (s);
+	}
+	g_frozen_chunks.clear ();
+	if (had_promoted)
+		BumpFrozenStaticMutGen ();
+	{
+		std::lock_guard<std::mutex> lock (g_impact_mutex);
+		g_substep_impacts.clear ();
+	}
+	g_impact_queue.clear ();
+	g_chunk_seq = 1u;
+	g_frozen_seq = 1u;
+}
+
+void ChunksInternal_WakeInBox (const JPH::AABox &box, uint64_t wake_gen)
+{
+	PhysicsWorldState &w = GetWorldState ();
+	if (!w.initialized || !w.physics_system)
+		return;
+
+	const JPH::BodyLockInterface &bli = w.physics_system->GetBodyLockInterface ();
+	JPH::BodyInterface           &bi = w.physics_system->GetBodyInterface ();
+	WakeDynamicSlotsInBox (box, wake_gen, bli, bi);
+	if (g_frozen_chunks.empty ())
+		return;
+
+	std::vector<JPH::AABox> frontier {box};
+	std::vector<JPH::AABox> next_frontier;
+	for (int pass = 0; pass < 4 && !frontier.empty () && !g_frozen_chunks.empty (); pass++)
+	{
+		if (!RunFrozenWakePass (frontier, bi, wake_gen, next_frontier))
+			break;
+		frontier.swap (next_frontier);
+	}
+}
+
+void ChunksInternal_BeginSubstepContacts ()
+{
+	std::lock_guard<std::mutex> lock (g_impact_mutex);
+	g_substep_impacts.clear ();
+}
+
+void ChunksInternal_RecordImpact (const ChunkRawImpact &c)
+{
+	std::lock_guard<std::mutex> lock (g_impact_mutex);
+	g_substep_impacts.push_back (c);
+}
+
+void ChunksInternal_EvaluateImpacts ()
+{
+	std::vector<ChunkRawImpact> raw;
+	{
+		std::lock_guard<std::mutex> lock (g_impact_mutex);
+		if (g_substep_impacts.empty ())
+			return;
+		raw.swap (g_substep_impacts);
+	}
+
+	for (ChunkSlot &s : g_chunks)
+	{
+		if (!s.active || s.body_id.IsInvalid () || s.age_sec < 0.04 ||
+		    (s.age_sec - s.last_impact_sound_age) < 0.16 || s.impact_sound_count >= 3)
+			continue;
+
+		const ChunkRawImpact *best = FindBestChunkImpact (raw, s.body_id.GetIndexAndSequenceNumber ());
+		if (!best)
+			continue;
+
+		if (g_impact_queue.size () >= kMaxChunkImpactQueue)
+			g_impact_queue.pop_front ();
+		qr_chunk_impact_t out {};
+		std::copy_n (best->pos_qu, 3, out.pos_qu);
+		out.speed_m_s = best->speed_m_s;
+		out.chunk_seq = s.spawn_seq;
+		out.is_weapon_prop = s.is_weapon_prop ? 1 : 0;
+		out.is_heavy_remnant = s.is_heavy_remnant ? 1 : 0;
+		out.in_liquid = s.in_liquid;
+		out.bounce_index = s.impact_sound_count;
+		g_impact_queue.push_back (out);
+
+		s.last_impact_sound_age = s.age_sec;
+		s.impact_sound_count++;
+	}
+}
+
+void ChunksInternal_ApplyLiquidForces (float dt)
+{
+	PhysicsWorldState &w = GetWorldState ();
+	if (!w.initialized || !w.physics_system)
+		return;
+	JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
+	const float         damp = std::exp (-3.8f * dt);
+	const JPH::Vec3     buoyancy (0.0f, 0.0f, 12.0f * dt);
+
+	for (const auto &s : g_chunks)
+	{
+		if (!s.active || !s.in_liquid || s.sleeping || s.body_id.IsInvalid ())
+			continue;
+		if (!bi.IsActive (s.body_id))
+			continue;
+		bi.SetLinearAndAngularVelocity (s.body_id, bi.GetLinearVelocity (s.body_id) * damp + buoyancy,
+		                                bi.GetAngularVelocity (s.body_id) * damp);
+	}
+}
+
+uint32_t ChunksInternal_CountDynamic ()
+{
+	uint32_t dyn = 0u;
+	for (const auto &s : g_chunks)
+	{
+		if (s.active)
+			dyn++;
+	}
+	return dyn;
+}
+
+uint32_t ChunksInternal_CountActive (uint32_t *out_sleeping)
+{
+	uint32_t dyn = 0u, sleep = static_cast<uint32_t> (g_frozen_chunks.size ());
+	for (const auto &s : g_chunks)
+	{
+		if (!s.active)
+			continue;
+		dyn++;
+		if (s.sleeping)
+			sleep++;
+	}
+	if (out_sleeping)
+		*out_sleeping = sleep;
+	return dyn + static_cast<uint32_t> (g_frozen_chunks.size ());
+}
+
+void ChunksInternal_ApplyBlast (const float pos_qu[3], float radius_qu, float damage)
+{
+	PhysicsWorldState &w = GetWorldState ();
+	if (!w.initialized || !w.physics_system || !pos_qu || radius_qu <= 1.0f)
+		return;
+
+	const JPH::Vec3 org_m (pos_qu[0] * MetersPerUnit (), pos_qu[1] * MetersPerUnit (),
+	                       pos_qu[2] * MetersPerUnit ());
+	const float     rad_m = radius_qu * MetersPerUnit ();
+	JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
+
+	for (auto &s : g_chunks)
+	{
+		if (!s.active || s.body_id.IsInvalid () || s.is_heavy_remnant)
+			continue;
+		const JPH::Vec3 p_m (bi.GetPosition (s.body_id));
+		JPH::Vec3       dir = p_m - org_m;
+		const float     dist = dir.Length ();
+		if (dist > rad_m)
+			continue;
+		dir = (dist > 1e-4f) ? (dir / dist) : JPH::Vec3::sAxisZ ();
+		dir.SetZ (dir.GetZ () + 0.45f);
+		dir = dir.Normalized ();
+		const float falloff = 1.0f - (dist / rad_m);
+		const float dv = std::clamp (2.0f + 0.04f * damage, 2.5f, 8.5f) * falloff;
+		bi.ActivateBody (s.body_id);
+		bi.AddImpulse (s.body_id, dir * (5.5f * dv * Tuning::kExplosionImpulseScale));
+		bi.AddAngularImpulse (s.body_id, dir.Cross (JPH::Vec3::sAxisZ ()).NormalizedOr (JPH::Vec3::sAxisX ()) *
+		                                         (0.4f * dv * Tuning::kExplosionImpulseScale));
+		s.sleeping = false;
+		s.synced_at_rest = false;
+	}
+}
+
+int ChunksInternal_SpawnPiece (const ChunkSpawnReq &req)
+{
+	PhysicsWorldState &w = GetWorldState ();
+	if (!w.initialized || !w.physics_system || !req.piece || !req.skin_mats12 || req.num_bones == 0u)
+		return 0;
+
+	if (req.wall_pinned)
+		return SpawnWallPinnedFrozenPiece (req);
+
+	JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
+	ChunkSlot          *slot = AllocateChunkSlot (bi);
+	if (!slot)
+		return 0;
+
+	float                  com_qu[3] {}, he_qu[3] {};
+	std::vector<JPH::Vec3> hull_pts_m;
+	if (!ComputePosedChunkGeometry (*req.piece, req.skin_mats12, req.num_bones, *slot, com_qu, he_qu, hull_pts_m))
+	{
+		RetireChunkSlot (*slot);
+		return 0;
+	}
+
+	JPH::RefConst<JPH::Shape> shape = BuildChunkShape (hull_pts_m, he_qu);
+	if (!shape)
+	{
+		RetireChunkSlot (*slot);
+		return 0;
+	}
+
+	const JPH::RVec3 start_m (com_qu[0] * MetersPerUnit (), com_qu[1] * MetersPerUnit (),
+	                          com_qu[2] * MetersPerUnit ());
+	const float clamped_mass =
+	    req.is_heavy_remnant ? std::clamp (req.mass_kg, 10.0f, 55.0f) : std::clamp (req.mass_kg, 1.2f, 35.0f);
+	slot->body_id = CreateChunkBody (bi, shape, start_m, JPH::Quat::sIdentity (), clamped_mass, req.is_weapon_prop,
+	                                 req.is_heavy_remnant);
+	if (slot->body_id.IsInvalid ())
+	{
+		RetireChunkSlot (*slot);
+		return 0;
+	}
+
+	slot->active = true;
+	slot->is_weapon_prop = req.is_weapon_prop;
+	slot->is_heavy_remnant = req.is_heavy_remnant;
+	slot->model_key = req.model_key;
+	slot->skinnum = req.skinnum;
+	slot->shape = shape;
+	slot->mass_kg = clamped_mass;
+	slot->age_sec = 0.0;
+	slot->last_impact_sound_age = -10.0;
+	slot->impact_sound_count = 0;
+	slot->settle_sec = 0.0f;
+	slot->sleeping = false;
+	slot->synced_at_rest = false;
+	slot->in_liquid = 0;
+	slot->cluster = 0;
+	slot->mover_hold_sec = 0.0f;
+	slot->last_wake_gen = 0u;
+	slot->spawn_seq = g_chunk_seq++;
+	slot->curr_pos_qu[0] = com_qu[0];
+	slot->curr_pos_qu[1] = com_qu[1];
+	slot->curr_pos_qu[2] = com_qu[2];
+
+	ApplyInitialChunkVelocity (bi, slot->body_id, req, com_qu, slot->spawn_seq);
+	UpdateChunkTransformFromJolt (*slot, bi);
+	slot->prev_pos_qu[0] = slot->curr_pos_qu[0];
+	slot->prev_pos_qu[1] = slot->curr_pos_qu[1];
+	slot->prev_pos_qu[2] = slot->curr_pos_qu[2];
+	return 1;
+}
+
+struct DismemberSpawnPrep
+{
+	uint32_t           num_bones = 1u;
+	std::vector<float> skin_mats;
+	float              base_vel_qu[3] {};
+	qr_cut_piece_t     init {};
+};
+
+bool PrepareDismemberSpawn (const qr_ragdoll_spawn_desc_t *desc, DismemberSpawnPrep &out)
+{
+	PhysicsWorldState &w = GetWorldState ();
+	if (!w.initialized || !w.physics_system || !desc || !desc->surfaces || desc->num_surfaces == 0u)
+		return false;
+	if (!desc->rig && !desc->template_verts)
+		return false;
+
+	out.num_bones = desc->rig ? std::max<uint32_t> (1u, desc->rig->num_bones) : 1u;
+	std::vector<float> world_mats (static_cast<size_t> (out.num_bones) * 12u, 0.0f);
+	out.skin_mats.assign (static_cast<size_t> (out.num_bones) * 12u, 0.0f);
+	if (desc->rig)
+	{
+		RagdollInternal_EvalPoseSkinMats (*desc->rig, desc->pose1, desc->pose2, desc->blend, desc->curr_entity_mat12,
+		                                  world_mats.data (), out.skin_mats.data ());
+	}
+	else
+	{
+		std::memcpy (out.skin_mats.data (), desc->curr_entity_mat12, 12u * sizeof (float));
+	}
+
+	const float dt = std::clamp (desc->entity_dt > 1e-4f ? desc->entity_dt : 0.05f, 0.016f, 0.1f);
+	out.base_vel_qu[0] = ((desc->curr_entity_mat12[3] - desc->prev_entity_mat12[3]) / dt) * 0.45f;
+	out.base_vel_qu[1] = ((desc->curr_entity_mat12[7] - desc->prev_entity_mat12[7]) / dt) * 0.45f;
+	out.base_vel_qu[2] = ((desc->curr_entity_mat12[11] - desc->prev_entity_mat12[11]) / dt) * 0.45f;
+
+	qr_cut_mesh_in_t cin {};
+	cin.rig = desc->rig;
+	cin.template_verts = desc->template_verts;
+	cin.num_template_verts = desc->num_template_verts;
+	cin.surfaces = desc->surfaces;
+	cin.num_surfaces = desc->num_surfaces;
+	for (int k = 0; k < 4; k++)
+		cin.meat_uv_box[k] = desc->meat_uv_box[k];
+	cin.ref_positions_xyz = desc->ref_positions_xyz;
+	return QR_MeshCut_BuildInitialPiece (&cin, &out.init) != 0;
+}
+
+int SpawnWeaponPieceArray (const DismemberSpawnPrep &prep, const qr_ragdoll_spawn_desc_t &desc,
+                           qr_cut_piece_t *weapons, int w_count)
+{
+	int spawned = 0;
+	for (int i = 0; i < w_count; i++)
+	{
+		const ChunkSpawnReq wreq {&weapons[i], prep.skin_mats.data (), prep.num_bones, desc.model_key, desc.skinnum,
+		                          4.5f,        prep.base_vel_qu,       &desc.impulse,  desc.impulse_scale, true};
+		spawned += ChunksInternal_SpawnPiece (wreq);
+	}
+	QR_MeshCut_FreePieces (weapons, static_cast<uint32_t> (std::max (0, w_count)));
+	return spawned;
+}
+
+int SpawnPresetOrRigChunks (const DismemberSpawnPrep &prep, const qr_ragdoll_spawn_desc_t &desc,
+                              qr_cut_piece_t *init_body, qr_cut_piece_t *pieces, qr_cut_piece_t *weapons, int &io_wc)
+{
+	const qr_dismember_zone_t zone = static_cast<qr_dismember_zone_t> (desc.impulse.dismember_zone);
+	const bool                is_md5 = (desc.rig != nullptr && desc.rig->is_native_md5 != 0u);
+	int                       body_mod = 0;
+	if (desc.preset && QR_DismemberPresets_HasSeverableCuts (desc.preset))
+	{
+		if (desc.rig != nullptr)
+			io_wc = QR_MeshCut_ExtractDetachedWeapons (desc.rig, init_body, weapons, 4u, &body_mod);
+		const uint32_t                 rem_w = (io_wc < 4) ? static_cast<uint32_t> (4 - io_wc) : 0u;
+		int                            preset_w = 0;
+		const qr_cut_preset_zone_req_t zreq {desc.rig, init_body, desc.preset, desc.meat_uv_box, zone};
+		qr_cut_preset_zone_out_t       zout {pieces, (rem_w > 0u) ? (weapons + io_wc) : nullptr, &preset_w,
+		                                     QR_CUT_MAX_PIECES, rem_w};
+		const int                      cnt = QR_MeshCut_ApplyPresetZone (&zreq, &zout);
+		io_wc += preset_w;
+		return cnt;
+	}
+	if (desc.rig != nullptr)
+	{
+		io_wc = QR_MeshCut_ExtractDetachedWeapons (desc.rig, init_body, weapons, 4u, &body_mod);
+		if (!is_md5)
+			QR_MeshCut_SanitizeClassicBodyWeights (desc.rig, init_body);
+		return QR_MeshCut_DismemberPieceZone (desc.rig, init_body, zone, desc.meat_uv_box, pieces, QR_CUT_MAX_PIECES);
+	}
+	(void)prep;
+	return 0;
+}
+
+} // namespace qr_phys
+
+extern "C" {
+
+int QR_PhysicsCore_SpawnDismemberedChunks (const qr_ragdoll_spawn_desc_t *desc)
+{
+	using namespace qr_phys;
+	DismemberSpawnPrep prep {};
+	if (!PrepareDismemberSpawn (desc, prep))
+		return 0;
+
+	std::array<qr_cut_piece_t, 4>                   weapons {};
+	std::array<qr_cut_piece_t, QR_CUT_MAX_PIECES>   pieces {};
+	int                                             w_count = 0;
+	const int                                       count =
+	    SpawnPresetOrRigChunks (prep, *desc, &prep.init, pieces.data (), weapons.data (), w_count);
+	QR_MeshCut_FreePiece (&prep.init);
+
+	int                       spawned = SpawnWeaponPieceArray (prep, *desc, weapons.data (), w_count);
+	const qr_dismember_zone_t zone = static_cast<qr_dismember_zone_t> (desc->impulse.dismember_zone);
+	int                       limb_count = 0;
+	for (int i = 0; i < count; i++)
+		limb_count += (pieces[i].root_part != 0) ? 1 : 0;
+	const bool  split_remnant = (zone != QR_DISMEMBER_FULL && count >= 2 && limb_count > 0);
+	const float limb_mass = split_remnant
+	                            ? std::max (2.0f, (0.45f * desc->total_mass_kg) / static_cast<float> (limb_count))
+	                            : std::max (2.0f, desc->total_mass_kg / std::max (1, count));
+	const float remnant_mass = std::max (4.0f, 0.55f * desc->total_mass_kg);
+	for (int i = 0; i < count; i++)
+	{
+		const bool          heavy = split_remnant && (pieces[i].root_part == 0);
+		const ChunkSpawnReq req {&pieces[i], prep.skin_mats.data (), prep.num_bones, desc->model_key, desc->skinnum,
+		                         heavy ? remnant_mass : limb_mass, prep.base_vel_qu, &desc->impulse,
+		                         desc->impulse_scale, false, heavy};
+		spawned += ChunksInternal_SpawnPiece (req);
+	}
+	QR_MeshCut_FreePieces (pieces.data (), static_cast<uint32_t> (count));
+	return spawned;
+}
+
+int QR_PhysicsCore_SpawnDetachedWeaponsOnly (const qr_ragdoll_spawn_desc_t *desc)
+{
+	using namespace qr_phys;
+	DismemberSpawnPrep prep {};
+	if (!PrepareDismemberSpawn (desc, prep))
+		return 0;
+
+	std::array<qr_cut_piece_t, 4> weapons {};
+	int                           body_mod = 0;
+	int                           w_count = 0;
+	if (desc->rig != nullptr)
+		w_count = QR_MeshCut_ExtractDetachedWeapons (desc->rig, &prep.init, weapons.data (), 4u, &body_mod);
+	if ((desc->rig == nullptr || desc->rig->is_native_md5 == 0u) && desc->preset &&
+	    QR_DismemberPresets_HasKind (desc->preset, QR_CUT_KIND_WEAPON))
+	{
+		const uint32_t rem_w = (w_count < 4) ? static_cast<uint32_t> (4 - w_count) : 0u;
+		if (rem_w > 0u)
+			w_count += QR_MeshCut_ApplyPresetWeapons (desc->rig, desc->preset, &prep.init, desc->meat_uv_box,
+			                                          weapons.data () + w_count, rem_w, nullptr);
+	}
+	QR_MeshCut_FreePiece (&prep.init);
+	return SpawnWeaponPieceArray (prep, *desc, weapons.data (), w_count);
+}
+
+void QR_PhysicsCore_UpdateChunks (float dt, int max_chunks)
+{
+	using namespace qr_phys;
+	PhysicsWorldState &w = GetWorldState ();
+	if (!w.initialized || !w.physics_system)
+		return;
+
+	JPH::BodyInterface &bi = w.physics_system->GetBodyInterface ();
+	EnforceMaxChunkLimit (max_chunks, bi);
+	for (auto &s : g_chunks)
+	{
+		if (s.active && !s.body_id.IsInvalid ())
+			(void)UpdateSingleActiveChunk (s, bi, dt);
+	}
+}
+
+int QR_PhysicsCore_GetChunkRender (uint32_t slot_idx, qr_chunk_render_t *out_render)
+{
+	using namespace qr_phys;
+	if (slot_idx >= QR_MAX_ACTIVE_CHUNKS || !out_render)
+		return 0;
+	const ChunkSlot &s = g_chunks[slot_idx];
+	if (!s.active)
+	{
+		*out_render = {};
+		return 0;
+	}
+	const ChunkRenderSrc src {slot_idx, s.model_key, s.skinnum,   s.render_transform, s.prev_pos_qu,
+	                          s.curr_pos_qu, s.age_sec, s.sleeping, s.cluster,       s.surf_views,
+	                          s.cap_view,    s.is_weapon_prop, false};
+	FillChunkRender (*out_render, src);
+	return 1;
+}
+
+uint32_t QR_PhysicsCore_GetDynamicChunkCount (void)
+{
+	return qr_phys::ChunksInternal_CountDynamic ();
+}
+
+uint32_t QR_PhysicsCore_GetFrozenChunkCount (void)
+{
+	return static_cast<uint32_t> (qr_phys::g_frozen_chunks.size ());
+}
+
+int QR_PhysicsCore_GetFrozenChunkRender (uint32_t frozen_idx, qr_chunk_render_t *out_render)
+{
+	using namespace qr_phys;
+	if (frozen_idx >= g_frozen_chunks.size () || !out_render)
+		return 0;
+	const FrozenChunk   &fc = g_frozen_chunks[frozen_idx];
+	const ChunkRenderSrc src {fc.unique_slot_id, fc.model_key, fc.skinnum,   fc.render_transform, fc.pos_qu,
+	                          fc.pos_qu,         0.0,          true,         fc.cluster,       fc.surf_views,
+	                          fc.cap_view,       fc.is_weapon_prop, fc.promoted_to_static};
+	FillChunkRender (*out_render, src);
+	return 1;
+}
+
+void QR_PhysicsCore_SetFrozenChunkCluster (uint32_t frozen_idx, int cluster)
+{
+	using namespace qr_phys;
+	if (frozen_idx < g_frozen_chunks.size ())
+		g_frozen_chunks[frozen_idx].cluster = cluster;
+}
+
+void QR_PhysicsCore_GetFrozenStaticState (uint32_t *out_promoted, uint32_t *out_pending, uint64_t *out_mut_gen)
+{
+	using namespace qr_phys;
+	uint32_t promoted = 0u;
+	uint32_t pending = 0u;
+	for (const FrozenChunk &fc : g_frozen_chunks)
+	{
+		if (fc.promoted_to_static)
+			promoted++;
+		else if (fc.allow_static_promote)
+			pending++;
+	}
+	if (out_promoted)
+		*out_promoted = promoted;
+	if (out_pending)
+		*out_pending = pending;
+	if (out_mut_gen)
+		*out_mut_gen = g_frozen_static_mut_gen;
+}
+
+void QR_PhysicsCore_PromoteFrozenChunksToStatic (void)
+{
+	using namespace qr_phys;
+	for (FrozenChunk &fc : g_frozen_chunks)
+	{
+		if (fc.allow_static_promote)
+			fc.promoted_to_static = true;
+	}
+}
+
+void QR_PhysicsCore_ResetFrozenStaticPromotion (void)
+{
+	using namespace qr_phys;
+	bool changed = false;
+	for (FrozenChunk &fc : g_frozen_chunks)
+	{
+		if (fc.promoted_to_static)
+		{
+			fc.promoted_to_static = false;
+			changed = true;
+		}
+	}
+	if (changed)
+		BumpFrozenStaticMutGen ();
+}
+
+int QR_PhysicsCore_PopChunkImpact (qr_chunk_impact_t *out_impact)
+{
+	using namespace qr_phys;
+	if (g_impact_queue.empty ())
+		return 0;
+
+	const qr_chunk_impact_t front = g_impact_queue.front ();
+	g_impact_queue.pop_front ();
+	if (out_impact)
+		*out_impact = front;
+	return 1;
+}
+
+void QR_PhysicsCore_SetChunkEnv (uint32_t slot_idx, int in_liquid, int cluster)
+{
+	using namespace qr_phys;
+	if (slot_idx >= QR_MAX_ACTIVE_CHUNKS)
+		return;
+	ChunkSlot &s = g_chunks[slot_idx];
+	if (!s.active)
+		return;
+	s.in_liquid = in_liquid ? 1 : 0;
+	s.cluster = cluster;
+}
+
+int QR_PhysicsCore_ApplyExplosionEx (const qr_physics_explosion_desc_t *desc, qr_physics_explosion_out_t *out)
+{
+	using namespace qr_phys;
+	if (out && out->sever_count)
+		*out->sever_count = 0;
+	if (!desc || desc->radius_qu <= 1.0f)
+		return 0;
+
+	const float mins_qu[3] = {desc->pos_qu[0] - desc->radius_qu, desc->pos_qu[1] - desc->radius_qu,
+	                          desc->pos_qu[2] - desc->radius_qu};
+	const float maxs_qu[3] = {desc->pos_qu[0] + desc->radius_qu, desc->pos_qu[1] + desc->radius_qu,
+	                          desc->pos_qu[2] + desc->radius_qu};
+	QR_PhysicsCore_WakeRagdollsInBox (mins_qu, maxs_qu);
+
+	int retired = 0;
+	ChunksInternal_ApplyBlast (desc->pos_qu, desc->radius_qu, desc->damage);
+	RagdollInternal_ApplyBlast (desc, out, &retired);
+	return retired;
+}
+
+int QR_PhysicsCore_ApplyExplosion (const float pos_qu[3], float radius_qu, float damage, int allow_dismember,
+                                   int *out_retired_ents, int max_retired)
+{
+	if (!pos_qu)
+		return 0;
+	const qr_physics_explosion_desc_t desc {
+		{pos_qu[0], pos_qu[1], pos_qu[2]},
+		radius_qu,
+		damage,
+		qr_phys::GetWorldState ().config.default_explosion_weapon_class,
+		0,
+		allow_dismember,
+	};
+	qr_physics_explosion_out_t out {out_retired_ents, nullptr, nullptr, max_retired, 0};
+	return QR_PhysicsCore_ApplyExplosionEx (&desc, &out);
+}
+
+} // extern "C"

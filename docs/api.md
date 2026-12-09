@@ -509,3 +509,26 @@ non-uniform vertex transforms. A new host adapter should preserve the API
 contract rather than reproducing QuakeRay's native units or coordinate frame.
 The adapter-side feature mapping and unsupported legacy effects are in
 [host-contract.md](host-contract.md).
+
+## Optional Rig, Dismemberment & Jolt Physics Modules
+
+In addition to `qray::renderer` and `qray::audio`, the SDK provides two optional
+host-independent CPU libraries for character dismemberment and physics simulation:
+
+- **`qray::dismember`** (`QR_BUILD_DISMEMBER=ON`, zero external dependencies):
+  - `qray/rig.h` — Skeletal/SSDR `.qrig` binary loader, FK pose evaluator, and
+    default part rules (`QR_Rig_ApplyDefaultPartRules`).
+  - `qray/rig_baker.h` — Host-agnostic procedural rig & SSDR weight baker
+    (`QR_RigBaker_Bake`) supporting any vertex-animated mesh or optional reference
+    skeleton transfer without Quake asset formats.
+  - `qray/dismember_preset.h` — Dependency-free YAML parser/formatter for authored
+    cut presets (`qray.dismember.yaml`) plus Euler/plane-basis math shared between
+    runtime and `quakerayeditor`.
+  - `qray/mesh_cut.h` — Capped bounded-plane mesh slicing (`QR_MeshCut_*`), also
+    shared directly by `quakerayeditor` via `QR_MeshCut_SliceByBoundedPlaneEx`.
+- **`qray::physics`** (`QR_BUILD_PHYSICS=ON`, requires Jolt Physics):
+  - `qray/physics.h` — Jolt Physics simulation world, articulated ragdolls,
+    dismembered chunk dynamics, and wall-pinning (`QR_PhysicsCore_*`).
+  - Configure spatial scale and optional game-specific hit/sever/impulse policies
+    at initialization via `QR_PhysicsCore_InitEx(&qr_physics_config_t)` without
+    coupling the SDK to host game rules.
