@@ -720,7 +720,7 @@ constexpr PresetTemplate kPresetTemplates[] = {
         1.15f, 0.40f, 0.25f, 0.75f,
         { 0.205f, 0.002f, 0.0015f, 1.0f }, { 0.110f, 0.0008f, 0.0005f, 1.0f },
         0.0f, 0.0f, true, true, false, false, false,
-        { true, false, false, false, true, 1.06f, 1.5f, 0.35f, 5.0f, 0.30f, 1.0f },
+        { true, false, false, true, true, 1.45f, 2.0f, 1.20f, 5.0f, 0.16f, 0.65f },
         { { 0.0f, 0.0f, 0.0f }, 4.0f, false, false, false, false, false },
         { true, QR_SURFACE_STAIN_BLOOD, 6.5f, 0.45f, 0.85f, 0.0f, { 0.045f, 0.0015f, 0.0012f } },
     },

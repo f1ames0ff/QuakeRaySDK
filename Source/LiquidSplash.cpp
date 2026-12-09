@@ -231,7 +231,7 @@ void AppendWaterOrSlimeSplash(const QrLiquidSplashInfo &info,
     }
     outBursts.push_back(drops);
 
-    if ((info.flags & QR_LIQUID_SPLASH_DISABLE_MIST_BIT) == 0u)
+    if (isSlime && (info.flags & QR_LIQUID_SPLASH_DISABLE_MIST_BIT) == 0u)
     {
         const QrGpuParticleFlags mistFlags =
             QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
@@ -241,38 +241,27 @@ void AppendWaterOrSlimeSplash(const QrLiquidSplashInfo &info,
         QrParticleBurstInfo mist = MakeBaseSplashBurst(
             info, surfNormal, 1.5f * kUnitInMeters, sprayDir, QR_GPU_PARTICLE_RENDER_BILLBOARD, mistFlags);
         mist.coneHalfAngleRadians = ClampConeToNormalBudget(45.0f, tiltRad);
-        mist.count = ScaleSplashCount(isSlime ? 9u : 10u, sc.countMul, 3u, 56u);
+        mist.count = ScaleSplashCount(9u, sc.countMul, 3u, 56u);
         mist.originJitterRadius = 5.5f * kUnitInMeters * sc.ringMul;
-        mist.speedMin = (isSlime ? 20.0f : 28.0f) * kUnitInMeters * sc.speedMul;
-        mist.speedMax = (isSlime ? 65.0f : 88.0f) * kUnitInMeters * sc.speedMul;
+        mist.speedMin = 20.0f * kUnitInMeters * sc.speedMul;
+        mist.speedMax = 65.0f * kUnitInMeters * sc.speedMul;
         mist.sizeStartMin = 6.5f * kUnitInMeters * sc.mistSizeMul;
         mist.sizeStartMax = 13.0f * kUnitInMeters * sc.mistSizeMul;
         mist.sizeEndScale = 2.05f;
         mist.lifetimeMin = 0.35f;
         mist.lifetimeMax = 0.80f;
-        mist.gravityScale = isSlime ? -0.10f : 0.15f;
-        mist.drag = isSlime ? 2.4f : 2.8f;
+        mist.gravityScale = -0.10f;
+        mist.drag = 2.4f;
         mist.restitution = drops.restitution;
         mist.friction = drops.friction;
         mist.mediumResponse = drops.mediumResponse;
-        if (isSlime)
-        {
-            mist.colorStart = { {
-                std::min(lin[0] * 1.15f, 1.0f),
-                std::min(lin[1] * 1.15f, 1.0f),
-                lin[2],
-                0.24f,
-            } };
-            mist.colorEnd = { { lin[0] * 0.90f, lin[1] * 0.90f, lin[2], 0.0f } };
-        }
-        else
-        {
-            const float mr = lin[0] * 0.65f + 0.32f;
-            const float mg = lin[1] * 0.65f + 0.32f;
-            const float mb = lin[2] * 0.65f + 0.32f;
-            mist.colorStart = { { mr, mg, mb, 0.30f } };
-            mist.colorEnd = { { mr, mg, mb, 0.0f } };
-        }
+        mist.colorStart = { {
+            std::min(lin[0] * 1.15f, 1.0f),
+            std::min(lin[1] * 1.15f, 1.0f),
+            lin[2],
+            0.24f,
+        } };
+        mist.colorEnd = { { lin[0] * 0.90f, lin[1] * 0.90f, lin[2], 0.0f } };
         outBursts.push_back(mist);
     }
 

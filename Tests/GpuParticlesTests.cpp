@@ -430,9 +430,12 @@ void TestMediumPresetBursts()
     Check(blood.size() == 1u, "QuakeRetroBlood expected 1 burst");
     Check((blood[0].flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT) != 0u,
           "QuakeRetroBlood must enable AFFECTED_BY_MEDIA");
+    Check((blood[0].flags & QR_GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE_BIT) != 0u,
+          "QuakeRetroBlood must enable FLOAT_ON_SURFACE");
     Check((blood[0].flags & QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT) != 0u,
           "QuakeRetroBlood must enable NO_FLOOR_REST_IN_LIQUID");
-    Check(blood[0].mediumResponse.buoyancy > 1.0f, "QuakeRetroBlood buoyancy mismatch");
+    Check(blood[0].mediumResponse.buoyancy > blood[0].gravityScale,
+          "QuakeRetroBlood buoyancy must exceed gravityScale so blood floats on water");
     Check(blood[0].mediumResponse.hazardDecayRate > 1.0f, "QuakeRetroBlood hazardDecayRate mismatch");
 
     std::vector<QrParticleBurstInfo> fire;
@@ -924,8 +927,16 @@ void CheckSplashMonotonicity(EditorParticleMediumType liquid, bool expectZeroEmi
     BuildEditorLiquidSplashBurstsQuakeUnits(medP, bMed);
     BuildEditorLiquidSplashBurstsQuakeUnits(largeP, bLarge);
     BuildEditorLiquidSplashBurstsQuakeUnits(giantP, bGiant);
-    Check(bSmall.size() == 3u && bMed.size() == 3u && bLarge.size() == 3u && bGiant.size() == 3u,
-          "Liquid splash must emit 3 coordinated layers");
+    const size_t expectedLayers = (liquid == EditorParticleMediumType::Water) ? 2u : 3u;
+    Check(bSmall.size() == expectedLayers && bMed.size() == expectedLayers &&
+              bLarge.size() == expectedLayers && bGiant.size() == expectedLayers,
+          "Liquid splash layer count mismatch");
+    if (liquid == EditorParticleMediumType::Water)
+    {
+        Check(bMed[0].renderMode == QR_GPU_PARTICLE_RENDER_LIQUID &&
+                  bMed[1].origin.data[2] < 0.0f,
+              "Water splash must omit billboard smoke/mist layer and emit drops + bubbles only");
+    }
 
     const QrParticleBurstInfo &s0 = bSmall[0];
     const QrParticleBurstInfo &m0 = bMed[0];
@@ -1060,11 +1071,11 @@ void TestQrSpawnLiquidSplashApiAndBuilder()
     QrLiquidSplashInfo water = {};
     water.medium = QR_PARTICLE_MEDIUM_WATER;
     water.origin = { { 1.0f, 2.0f, 3.0f } };
-    Check(qrBuildLiquidSplashBursts(&water, &worldUpY, 0u, nullptr) == 3u,
-          "qrBuildLiquidSplashBursts count query must return 3 bursts");
+    Check(qrBuildLiquidSplashBursts(&water, &worldUpY, 0u, nullptr) == 2u,
+          "qrBuildLiquidSplashBursts water count query must return 2 bursts (drops + bubbles)");
 
     const uint32_t waterCount = qrBuildLiquidSplashBursts(&water, &worldUpY, 4u, bursts);
-    Check(waterCount == 3u, "Water splash must build 3 bursts");
+    Check(waterCount == 2u, "Water splash must build 2 bursts (no smoke/mist)");
     Check(Near(bursts[0].direction.data[0], 0.0f) &&
               Near(bursts[0].direction.data[1], 1.0f) &&
               Near(bursts[0].direction.data[2], 0.0f),
@@ -1075,21 +1086,20 @@ void TestQrSpawnLiquidSplashApiAndBuilder()
               Near(bursts[0].emission, 0.0f),
           "Water splash primary burst properties mismatch");
     Check(Near(bursts[0].origin.data[1], 2.0f + 1.5f * 0.025f, 1e-3f) &&
-              bursts[2].origin.data[1] < 2.0f,
+              bursts[1].origin.data[1] < 2.0f,
           "Water drops must spawn slightly above surface and bubbles below surface");
 
-    // Horizontal velocity tilts drops + mist spray slightly while keeping the entire cone inside 45 deg of surface normal.
+    // Horizontal velocity tilts drops slightly while keeping bubbles normal-aligned and the entire cone inside 45 deg.
     QrLiquidSplashInfo tilted = water;
     tilted.normal = worldUpY;
     tilted.velocity = { { 8.0f, -2.0f, 0.0f } };
     tilted.useCustomColor = QR_TRUE;
     tilted.customColor = { { 0.25f, 0.50f, 0.75f } };
-    Check(qrBuildLiquidSplashBursts(&tilted, &worldUpY, 4u, bursts) == 3u,
-          "Tilted splash must emit 3 bursts");
+    Check(qrBuildLiquidSplashBursts(&tilted, &worldUpY, 4u, bursts) == 2u,
+          "Tilted water splash must emit 2 bursts");
     Check(bursts[0].direction.data[0] > 0.10f && bursts[0].direction.data[1] > 0.95f &&
-              bursts[1].direction.data[0] > 0.10f &&
-              Near(bursts[2].direction.data[0], 0.0f) && Near(bursts[2].direction.data[1], 1.0f),
-          "Velocity tilt must gently bias spray + mist direction without tilting bubbles");
+              Near(bursts[1].direction.data[0], 0.0f) && Near(bursts[1].direction.data[1], 1.0f),
+          "Velocity tilt must gently bias water drops without tilting bubbles");
 
     const float maxTotalAngleRad = 45.05f * (3.14159265358979323846f / 180.0f);
     for (QrParticleMediumKind med : { QR_PARTICLE_MEDIUM_WATER, QR_PARTICLE_MEDIUM_SLIME, QR_PARTICLE_MEDIUM_LAVA })
@@ -1098,8 +1108,9 @@ void TestQrSpawnLiquidSplashApiAndBuilder()
         highVel.medium = med;
         highVel.velocity = { { 20.0f, -2.0f, 0.0f } };
         QrParticleBurstInfo hvBursts[4] = {};
+        const uint32_t expectedCnt = (med == QR_PARTICLE_MEDIUM_WATER) ? 2u : 3u;
         const uint32_t cnt = qrBuildLiquidSplashBursts(&highVel, &worldUpY, 4u, hvBursts);
-        Check(cnt == 3u, "High-velocity splash must emit 3 bursts");
+        Check(cnt == expectedCnt, "High-velocity splash burst count mismatch");
         for (uint32_t i = 0u; i < cnt; i++)
         {
             const float dotN = std::clamp(

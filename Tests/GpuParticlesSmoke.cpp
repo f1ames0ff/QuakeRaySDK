@@ -1355,13 +1355,14 @@ std::array<QrMediumVolume, 2> BuildSmokeTestMediumVolumes()
     return { water, lava };
 }
 
-std::array<qray::RhiGpuParticlePass::SpawnSubmission, 11> BuildMediumTestSpawns()
+std::array<qray::RhiGpuParticlePass::SpawnSubmission, 12> BuildMediumTestSpawns()
 {
     const uint32_t collideMedia =
         QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT |
         QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT;
     const uint32_t bloodFlags = collideMedia | QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT;
     const QrParticleMediumResponse bloodResp = { 1.06f, 1.5f, 0.0f, 0.0f, 0.30f, 0.0f };
+    const QrParticleMediumResponse floatingBloodResp = { 1.95f, 2.0f, 2.2f, 4.5f, 0.14f, 0.0f };
     const QrParticleMediumResponse entryResp = { 0.0f, -1.0f, 0.0f, 0.0f, 0.20f, 0.0f };
     const QrParticleMediumResponse fireResp = { 0.0f, 1.0f, 14.0f, 0.0f, 0.15f, 0.0f };
     const QrParticleMediumResponse debrisResp = { 0.2f, 0.5f, 0.0f, 0.0f, 0.50f, 0.0f };
@@ -1392,12 +1393,14 @@ std::array<qray::RhiGpuParticlePass::SpawnSubmission, 11> BuildMediumTestSpawns(
         MakeMediumTestBurst({ -2.0f, 2.6f, 2.0f, 0.0f, 0.0f, 5.0f, 0.0f,
                               QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
                               QR_GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE_BIT, bubbleResp }),
+        MakeMediumTestBurst({ -2.0f, 3.25f, -4.0f, 1.45f, 1.05f, 14.0f, 0.0f,
+                              bloodFlags | QR_GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE_BIT, floatingBloodResp }),
     };
 }
 
 void VerifyMediumShortStep(const std::vector<qray::RhiGpuParticlePass::ShGpuParticle> &pool)
 {
-    Require(pool.size() >= 11u, "Medium short-step pool count mismatch");
+    Require(pool.size() >= 12u, "Medium short-step pool count mismatch");
     Require(std::abs(pool[3].velAndLife[1] - (-2.0f)) < 0.15f,
             "Air-to-water entry brake did not damp velocity");
     Require(std::abs(pool[4].velAndLife[1] - (-10.0f)) < 0.15f,
@@ -1406,7 +1409,7 @@ void VerifyMediumShortStep(const std::vector<qray::RhiGpuParticlePass::ShGpuPart
 
 void VerifyMediumLongStep(const std::vector<qray::RhiGpuParticlePass::ShGpuParticle> &pool)
 {
-    Require(pool.size() >= 11u, "Medium long-step pool count mismatch");
+    Require(pool.size() >= 12u, "Medium long-step pool count mismatch");
     Require(pool[0].posAndAge[1] < 0.25f, "Opt-in particle without AFFECTED_BY_MEDIA must ignore water");
     Require(pool[1].posAndAge[1] < 0.35f && pool[2].posAndAge[1] > 2.10f,
             "Blood in water must settle noticeably slower than in air");
@@ -1426,6 +1429,11 @@ void VerifyMediumLongStep(const std::vector<qray::RhiGpuParticlePass::ShGpuParti
     Require(pool[10].posAndAge[3] < pool[10].velAndLife[3] &&
                 pool[10].posAndAge[1] >= 2.85f && pool[10].posAndAge[1] <= 3.05f,
             "Floater with FLOAT_ON_SURFACE did not stay clamped near water surface");
+    Require(pool[11].posAndAge[3] > 2.0f &&
+                pool[11].posAndAge[3] < pool[11].velAndLife[3] &&
+                pool[11].posAndAge[1] >= 2.75f &&
+                pool[11].posAndAge[1] <= 3.05f,
+            "Air-dropped blood with FLOAT_ON_SURFACE must stay floating at water surface and slowly dissolve");
 }
 
 void RunMediumPhysicsTests(
@@ -2065,7 +2073,8 @@ void RunLiquidSplashApiSmokeTest(
     {
         QrParticleBurstInfo bursts[4] = {};
         const uint32_t n = std::min(qrBuildLiquidSplashBursts(&splash, &worldUp, 4u, bursts), 4u);
-        Require(n == 3u, "RunLiquidSplashApiSmokeTest expected 3 bursts per splash");
+        const uint32_t expectedBursts = (splash.medium == QR_PARTICLE_MEDIUM_WATER) ? 2u : 3u;
+        Require(n == expectedBursts, "RunLiquidSplashApiSmokeTest burst count mismatch");
         if (splash.medium == QR_PARTICLE_MEDIUM_WATER)
         {
             waterDropCount = bursts[0].count;

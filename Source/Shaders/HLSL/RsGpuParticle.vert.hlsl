@@ -144,6 +144,10 @@ void main(
 
     const uint flags = p.meta.x >> 8u;
     const float lifeFrac = saturate(p.posAndAge.w / max(p.velAndLife.w, 1e-4));
+    const uint curMedium = gpuParticleGetMedium(flags);
+    const bool isInLiquid =
+        (curMedium != GPU_PARTICLE_MEDIUM_AIR) && (curMedium != GPU_PARTICLE_MEDIUM_UNINITIALIZED);
+    const bool isFloatingInLiquid = ((flags & GPU_PARTICLE_FLAG_FLOAT_ON_SURFACE) != 0u) && isInLiquid;
     const bool stainedOnce = (asuint(p.stainConfig.z) & GPU_PARTICLE_STAIN_EMITTED_BIT) != 0u;
     const bool settledStain =
         renderMode == GPU_PARTICLE_MODE_RETRO_SQUARE &&
@@ -164,7 +168,7 @@ void main(
 
     const float curSize = max(lerp(p.sizeAndStretch.x, p.sizeAndStretch.y, lifeFrac), 1e-4);
     float4 col = lerp(p.colorStart, p.colorEnd, lifeFrac);
-    col.a *= smoothstep(1.0, 0.78, lifeFrac);
+    col.a *= isFloatingInLiquid ? smoothstep(1.0, 0.15, lifeFrac) : smoothstep(1.0, 0.78, lifeFrac);
 
     const float3 camRight   = getColumn(globalUniform.invView, 0).xyz;
     const float3 camUp      = getColumn(globalUniform.invView, 1).xyz;
@@ -268,6 +272,9 @@ void main(
         else
         {
             float renderSize = curSize;
+            const float3 worldUp = dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25
+                ? safeNormalize(globalUniform.worldUpVector.xyz)
+                : float3(0.0, 0.0, 1.0);
             if ((flags & GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE) != 0u)
             {
                 const float camDist = dot(worldPos - globalUniform.cameraPosition.xyz, camForward);
@@ -275,11 +282,13 @@ void main(
                 renderSize = curSize * distScale;
                 if ((flags & GPU_PARTICLE_FLAG_RESTING) != 0u && renderSize > curSize)
                 {
-                    const float3 worldUp = dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25
-                        ? safeNormalize(globalUniform.worldUpVector.xyz)
-                        : float3(0.0, 0.0, 1.0);
                     worldPos += worldUp * (0.5 * (renderSize - curSize));
                 }
+            }
+            if (isFloatingInLiquid)
+            {
+                const float sideSign = (dot(globalUniform.cameraPosition.xyz - worldPos, worldUp) >= 0.0) ? 1.0 : -1.0;
+                worldPos += worldUp * (0.018 * sideSign);
             }
             worldPos += (camRight * corner.x + camUp * corner.y) * (0.5 * renderSize);
         }
