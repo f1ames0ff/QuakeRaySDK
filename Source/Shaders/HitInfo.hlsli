@@ -848,7 +848,8 @@ ShHitInfo getHitInfoBounce(
         const float4 vc1 = unpackLittleEndianUintColor(tr.vertexColors[1]);
         const float4 vc2 = unpackLittleEndianUintColor(tr.vertexColors[2]);
         const float4 vc  = vc0 * baryCoords.x + vc1 * baryCoords.y + vc2 * baryCoords.z;
-        h.vertexEmission = (vc.rgb * vc.rgb) * vc.a;
+        const float  w   = smoothstep(0.72f, 1.0f, vc.a);
+        h.vertexEmission = (vc.rgb * vc.rgb) * (w * w);
     }
 
 

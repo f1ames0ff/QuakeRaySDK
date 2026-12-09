@@ -2814,6 +2814,44 @@ void CheckHdrDistortionAndReactiveMask(nvrhi::IDevice *device, const std::string
         Require(blackBoxHdr[i] <= 1e-5f && blackBoxHdr[i + 1] <= 1e-5f && blackBoxHdr[i + 2] <= 1e-5f,
             "HeatBox preserves pure black background");
     }
+
+    const std::vector<GpuDistortionPrimitiveTest> vmPrims = {
+        { {0.11f, -0.06f, -0.22f, 0.084f}, {0.0f, 1.0f, 0.0f, 0.136f}, {5.0f, 14.0f, 0.32f, 0.06f}, {0.0f, 0.0f, 1.0f, 17.3f} },
+    };
+    const DistortionParamsTest vmParams{
+        {64.0f, 64.0f, 32.0f, 32.0f},
+        {18.0f, 1.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {1u, 1u, 0u, 0u},
+    };
+    probe.Run(gu, vmParams, vmPrims, depths, surfaces, hdr);
+    const auto vmOutHdr = ReadTextureRGBA(device, probe.outHdrTex);
+    const auto vmReactive = ReadTextureR8(device, probe.reactiveTex);
+    float maxVmReactive = 0.0f;
+    float maxVmDelta = 0.0f;
+    for (uint32_t y = 0; y < DistortionProbe::H; y++)
+    {
+        for (uint32_t x = 0; x < DistortionProbe::W; x++)
+        {
+            const size_t idx = size_t(y) * DistortionProbe::W + x;
+            const size_t p = idx * 4u;
+            Require(std::isfinite(vmOutHdr[p]) && vmOutHdr[p] >= 0.0f, "viewmodel haze finite HDR");
+            if (InRect(x, y, 4u, 16u, 48u, 60u))
+            {
+                Require(vmReactive[idx] == 0.0f, "viewmodel weapon has zero reactive mask for viewmodel haze");
+                Require(std::abs(vmOutHdr[p + 1] - 1.0f) < 0.02f && vmOutHdr[p] < 0.02f,
+                    "viewmodel weapon stays undistorted under viewmodel haze");
+            }
+            else if (!InRect(x, y, 26u, 34u, 24u, 38u))
+            {
+                maxVmReactive = std::max(maxVmReactive, vmReactive[idx]);
+                maxVmDelta = std::max(maxVmDelta,
+                    std::max(std::abs(vmOutHdr[p] - hdr[p]), std::abs(vmOutHdr[p + 1] - hdr[p + 1])));
+            }
+        }
+    }
+    Require(maxVmReactive > 0.05f, "viewmodel-scale heat haze produces visible reactive mask");
+    Require(maxVmDelta > 0.002f, "viewmodel-scale heat haze refracts HDR scene");
 }
 
 struct MotionBlurExtraInputs
