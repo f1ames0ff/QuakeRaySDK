@@ -428,7 +428,10 @@ float3 traceLiquidRtReflection(
         const float4 vc1 = unpackLittleEndianUintColor(tr.vertexColors[1]);
         const float4 vc2 = unpackLittleEndianUintColor(tr.vertexColors[2]);
         const float4 vc = vc0 * baryCoords.x + vc1 * baryCoords.y + vc2 * baryCoords.z;
-        vertexEmis = (vc.rgb * vc.rgb) * vc.a;
+        const float  w   = smoothstep(0.48f, 1.0f, vc.a);
+        const float  w2  = w * w;
+        const float3 coolTint = float3(1.0f, w2, w2 * w);
+        vertexEmis = (vc.rgb * vc.rgb) * (w2 * coolTint);
     }
 
     float3 hitIrr = (float3)0.0;
