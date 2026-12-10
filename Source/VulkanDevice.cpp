@@ -47,6 +47,7 @@
 #include "RHI/RhiIdTech8GiPass.h"
 #include "RHI/RhiRtDirectPass.h"
 #include "RHI/RhiGpuParticlePass.h"
+#include "RHI/RhiLiquidWavePass.h"
 
 using namespace qray;
 
@@ -2269,7 +2270,9 @@ struct GpuParticleFrameBuilder
         std::vector<RhiGpuParticlePass::VolumeSubmission> volumes;
         std::vector<QrMediumVolume> mediumVolumes;
         std::vector<QrSurfaceStainInfo> cpuStains;
+        std::vector<QrLiquidWaveImpulseInfo> cpuWaveImpulses;
         NvrhiFrameSkeleton::SkyFrameInputs::SurfaceStains stains = {};
+        NvrhiFrameSkeleton::SkyFrameInputs::LiquidWaves liquidWaves = {};
         NvrhiFrameSkeleton::SkyFrameInputs::GpuParticles inputs = {};
     };
 
@@ -2283,12 +2286,18 @@ struct GpuParticleFrameBuilder
         out.volumes.clear();
         out.mediumVolumes.clear();
         out.cpuStains.clear();
+        out.cpuWaveImpulses.clear();
         out.stains = {};
+        out.liquidWaves = {};
         out.inputs = {};
         if (renderUiOnly)
         {
             return;
         }
+
+        // ResolveSceneUp locks gpuParticleMutex internally, so resolve before acquiring lock.
+        float sceneUp[3] = { 0.0f, 0.0f, 1.0f };
+        dev.ResolveSceneUp(sceneUp);
 
         const float dt = globalUniform != nullptr ? std::clamp(globalUniform->timeDelta, 0.0f, 0.1f) : 0.0f;
         std::lock_guard<std::mutex> lock(dev.gpuParticleMutex);
@@ -2306,6 +2315,20 @@ struct GpuParticleFrameBuilder
         out.stains.pCpuStains = out.cpuStains.empty() ? nullptr : out.cpuStains.data();
         out.stains.cpuStainCount = static_cast<uint32_t>(out.cpuStains.size());
         out.stains.dt = dt;
+
+        out.cpuWaveImpulses.swap(dev.pendingLiquidWaveImpulses);
+        out.liquidWaves.pCpuImpulses = out.cpuWaveImpulses.empty() ? nullptr : out.cpuWaveImpulses.data();
+        out.liquidWaves.cpuImpulseCount = static_cast<uint32_t>(out.cpuWaveImpulses.size());
+        std::memcpy(out.liquidWaves.sceneUp, sceneUp, sizeof(out.liquidWaves.sceneUp));
+        if (globalUniform != nullptr)
+        {
+            out.liquidWaves.cameraPos[0] = globalUniform->cameraPosition[0];
+            out.liquidWaves.cameraPos[1] = globalUniform->cameraPosition[1];
+            out.liquidWaves.cameraPos[2] = globalUniform->cameraPosition[2];
+            out.liquidWaves.hasCameraPos = true;
+        }
+        out.liquidWaves.dt = dt;
+        out.liquidWaves.simTime = dev.gpuParticleSimTime;
 
         if (dt > 0.0f)
         {
@@ -2515,6 +2538,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     GpuParticleFrameBuilder::Build(*this, globalUniform, drawInfo.renderUiOnly != 0,
                                    !drawInfo.disableRayTracedGeometry, particleFrame);
     sky.surfaceStains = particleFrame.stains;
+    sky.liquidWaves = particleFrame.liquidWaves;
     sky.gpuParticles = particleFrame.inputs;
 
     sky.renderResolution = &renderResolution;
@@ -3888,10 +3912,38 @@ void VulkanDevice::UploadPortal(const QrPortalUploadInfo *pUploadInfo)
     portalList->Upload(currentFrameState.GetFrameIndex(), *pUploadInfo);
 }
 
+void VulkanDevice::ResolveSceneUp(float outUp[3])
+{
+    LockSpatialFrame();
+    if (!spatialFrame.IsIdentity())
+    {
+        outUp[0] = 0.0f;
+        outUp[1] = 0.0f;
+        outUp[2] = 1.0f;
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    if (hasHostWorldUp)
+    {
+        outUp[0] = lastHostWorldUp[0];
+        outUp[1] = lastHostWorldUp[1];
+        outUp[2] = lastHostWorldUp[2];
+    }
+    else
+    {
+        outUp[0] = 0.0f;
+        outUp[1] = 0.0f;
+        outUp[2] = 1.0f;
+    }
+}
+
 void VulkanDevice::SubmitStaticGeometries()
 {
+    float sceneUp[3] = { 0.0f, 0.0f, 1.0f };
+    ResolveSceneUp(sceneUp);
     std::lock_guard<std::mutex> geometryLock(geometryUploadMutex);
-    scene->SubmitStatic();
+    scene->SubmitStatic(sceneUp);
 }
 
 void VulkanDevice::StartNewStaticScene()
@@ -3900,6 +3952,15 @@ void VulkanDevice::StartNewStaticScene()
     geometryWindingFlips.clear();
     scene->StartNewStatic();
     NotifyGpuParticlesStaticSceneChanged();
+    ClearSurfaceStains();
+    {
+        std::lock_guard<std::mutex> lock(gpuParticleMutex);
+        pendingLiquidWaveImpulses.clear();
+    }
+    if (rhiLiquidWavePass != nullptr)
+    {
+        rhiLiquidWavePass->RequestClear();
+    }
 }
 
 void VulkanDevice::UploadDirectionalLight(const QrDirectionalLightUploadInfo *pLightInfo)
@@ -4340,8 +4401,55 @@ QrResult VulkanDevice::SpawnLiquidSplash(const QrLiquidSplashInfo *pSplashInfo)
         }
     }
 
-    // Step 2 hook: enqueue a wave heightfield impulse when
-    // (pSplashInfo->flags & QR_LIQUID_SPLASH_DISABLE_WAVES_BIT) == 0u.
+    if ((pSplashInfo->flags & QR_LIQUID_SPLASH_DISABLE_WAVES_BIT) == 0u)
+    {
+        const float sizeScale =
+            pSplashInfo->sizeScale > 0.0f ? std::clamp(pSplashInfo->sizeScale, 0.2f, 4.0f) : 1.0f;
+        const float energy =
+            pSplashInfo->impactEnergy > 0.0f ? std::clamp(pSplashInfo->impactEnergy, 0.1f, 8.0f) : 1.0f;
+
+        QrLiquidWaveImpulseInfo wave = {};
+        wave.position = spatialFrame.Point(pSplashInfo->origin);
+        wave.velocity = spatialFrame.Point(pSplashInfo->velocity);
+        const bool isLava = (pSplashInfo->medium == QR_PARTICLE_MEDIUM_LAVA);
+        if (isLava)
+        {
+            wave.radius = std::clamp(0.65f * std::max(sizeScale, 0.85f), 0.52f, 1.85f);
+            wave.strength = std::clamp(
+                2.20f * std::sqrt(energy) * std::pow(std::max(sizeScale, 0.70f), 0.25f), 1.35f, 3.60f);
+        }
+        else
+        {
+            wave.radius = std::clamp(0.36f * sizeScale, 0.24f, 1.40f);
+            wave.strength = std::clamp(0.90f * std::sqrt(energy) * std::pow(sizeScale, 0.35f), 0.30f, 2.50f);
+        }
+        wave.medium = pSplashInfo->medium;
+        wave.flags = QR_LIQUID_WAVE_IMPULSE_RING_BIT;
+
+        std::lock_guard<std::mutex> lock(gpuParticleMutex);
+        if (pendingLiquidWaveImpulses.size() < 128u)
+        {
+            pendingLiquidWaveImpulses.push_back(wave);
+        }
+    }
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::AddLiquidWaveImpulse(const QrLiquidWaveImpulseInfo *pImpulseInfo)
+{
+    if (pImpulseInfo == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    LockSpatialFrame();
+    const QrLiquidWaveImpulseInfo converted = spatialFrame.LiquidWaveImpulse(*pImpulseInfo);
+
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    if (pendingLiquidWaveImpulses.size() < 128u)
+    {
+        pendingLiquidWaveImpulses.push_back(converted);
+    }
     return QR_SUCCESS;
 }
 

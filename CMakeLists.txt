@@ -133,6 +133,9 @@ set(renderer_SOURCES
     Source/RHI/RhiVolumetricSmokePass.cpp
     Source/RHI/RhiGpuParticlePass.cpp
     Source/LiquidSplash.cpp
+    Source/LiquidWaveMesh.cpp
+    Source/RHI/RhiLiquidWaveBinding.cpp
+    Source/RHI/RhiLiquidWavePass.cpp
     Source/RHI/RhiSurfaceStainBinding.cpp
     Source/RHI/RhiSurfaceStainPass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
@@ -339,6 +342,14 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_screen_liquids_tests PRIVATE Include Source)
     add_test(NAME qray_screen_liquids_tests COMMAND qray_screen_liquids_tests)
     set_tests_properties(qray_screen_liquids_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_liquid_wave_tests Tests/LiquidWaveTests.cpp
+        Source/LiquidWaveMesh.cpp Source/SpatialFrame.cpp)
+    target_compile_features(qray_liquid_wave_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_liquid_wave_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_liquid_wave_tests PRIVATE Include Source)
+    add_test(NAME qray_liquid_wave_tests COMMAND qray_liquid_wave_tests)
+    set_tests_properties(qray_liquid_wave_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_subsurface_tests Tests/SubsurfaceTests.cpp editor/EditorMaterial.cpp
         editor/Assets.cpp editor/Scene.cpp Source/Stb/stb_image.cpp)
@@ -915,6 +926,32 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_surface_stains_smoke COMMAND qray_surface_stains_smoke
         "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_PROBE_DIR}")
     set_tests_properties(qray_surface_stains_smoke PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_liquid_wave_gpu_smoke Tests/LiquidWaveGpuSmoke.cpp)
+    target_compile_features(qray_liquid_wave_gpu_smoke PRIVATE cxx_std_20)
+    target_include_directories(qray_liquid_wave_gpu_smoke PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_liquid_wave_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_liquid_wave_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_liquid_wave_gpu_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_liquid_wave_gpu_smoke>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_liquid_wave_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_liquid_wave_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_liquid_wave_gpu_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_liquid_wave_gpu_smoke>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_liquid_wave_gpu_smoke COMMAND qray_liquid_wave_gpu_smoke
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_liquid_wave_gpu_smoke PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 endif()
 

@@ -409,6 +409,19 @@ public:
         outMax[3] = 0.0f; // asuint() == 0u: geometry entry, never a light tag.
     }
 
+    static bool ComputeWorldAabb(const float m[16], const DynamicDirtyLocalBounds &b,
+                                 float outMin[3], float outMax[3])
+    {
+        if (!IsValidBounds(b))
+        {
+            return false;
+        }
+        outMin[0] = outMin[1] = outMin[2] = 1e30f;
+        outMax[0] = outMax[1] = outMax[2] = -1e30f;
+        float corners[8][3] = {};
+        return TransformBoxCorners(m, b, corners, outMin, outMax);
+    }
+
 private:
     static bool IsFinite3(const float p[3])
     {

@@ -249,6 +249,38 @@ void qray::Scene::PopulateDynamicUpload(
         frameIndex, uploadInfo, materials, reservation, waterNormalsPreSmoothed);
 }
 
+bool qray::Scene::TryQueueStaticLiquidUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
+                                             bool localInit, const float localMin[3], const float localMax[3],
+                                             bool waterNormalsPreSmoothed)
+{
+    const QrParticleMediumKind liquidMedium = ClassifyStaticLiquidGeometry(uploadInfo);
+    if (liquidMedium == QR_PARTICLE_MEDIUM_AIR)
+    {
+        return false;
+    }
+
+    QueuedStaticLiquidUpload queued;
+    queued.info = uploadInfo;
+    queued.vertices.assign(uploadInfo.pVertices, uploadInfo.pVertices + uploadInfo.vertexCount);
+    if (uploadInfo.indexCount > 0u && uploadInfo.pIndices != nullptr)
+    {
+        queued.indices.assign(uploadInfo.pIndices, uploadInfo.pIndices + uploadInfo.indexCount);
+    }
+    queued.hasLocalBounds = localInit;
+    if (localInit)
+    {
+        queued.localMin = { { localMin[0], localMin[1], localMin[2] } };
+        queued.localMax = { { localMax[0], localMax[1], localMax[2] } };
+    }
+    queued.medium = liquidMedium;
+    queued.RefreshPointers();
+
+    pendingStaticLiquids.push_back(std::move(queued));
+    pendingStaticLiquidFrameIndices.push_back(frameIndex);
+    pendingStaticLiquidPreSmoothed.push_back(waterNormalsPreSmoothed ? 1u : 0u);
+    pendingStaticLiquidUniqueIDs.insert(uploadInfo.uniqueID);
+    return true;
+}
 bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
                                    bool localInit, const float localMin[3], const float localMax[3],
                                    bool waterNormalsPreSmoothed)
@@ -288,6 +320,12 @@ bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadIn
         if (!isRecordingStatic)
         {
             throw QrException(QR_WRONG_FUNCTION_CALL, "Submitting static geometry is only allowed between qrStartNewScene and qrSubmitStaticGeometries calls");
+        }
+
+        if (TryQueueStaticLiquidUpload(frameIndex, uploadInfo, localInit, localMin, localMax,
+                                       waterNormalsPreSmoothed))
+        {
+            return true;
         }
 
         const uint32_t simpleIndex = asManager->AddStaticGeometry(frameIndex, uploadInfo, waterNormalsPreSmoothed);
@@ -383,13 +421,91 @@ bool qray::Scene::UpdateTexCoords(const QrUpdateTexCoordsInfo &texCoordsInfo)
     return true;
 }
 
-void qray::Scene::SubmitStatic()
+void qray::Scene::FlushPendingStaticLiquids(const float sceneUp[3])
+{
+    if (pendingStaticLiquids.empty())
+    {
+        asManager->SetLiquidWaveBuildResult(LiquidWaveBuildResult{});
+        return;
+    }
+
+    const uint32_t fallbackFrameIndex =
+        pendingStaticLiquidFrameIndices.empty() ? 0u : pendingStaticLiquidFrameIndices.front();
+    bool allPreSmoothed = true;
+    for (uint8_t flag : pendingStaticLiquidPreSmoothed)
+    {
+        allPreSmoothed = allPreSmoothed && (flag != 0u);
+    }
+
+    LiquidWaveBuildResult waveResult = BuildSubdividedLiquidStaticMeshes(pendingStaticLiquids, sceneUp);
+    size_t batchCursor = 0u;
+
+    for (size_t i = 0; i < waveResult.outputs.size(); i++)
+    {
+        QueuedStaticLiquidUpload &out = waveResult.outputs[i];
+        out.RefreshPointers();
+        const bool isWave = (i < waveResult.outputIsWaveSurface.size()) && waveResult.outputIsWaveSurface[i];
+
+        if (isWave && batchCursor < waveResult.batches.size())
+        {
+            LiquidWaveGeomSlotMeta slotMeta = {};
+            const uint32_t simpleIndex =
+                asManager->AddStaticLiquidGeometry(fallbackFrameIndex, out.info, slotMeta);
+            LiquidWaveBatchMeta &meta = waveResult.batches[batchCursor++];
+
+            if (simpleIndex != UINT32_MAX)
+            {
+                staticUniqueIDToSimpleIndex.insert_or_assign(out.info.uniqueID, simpleIndex);
+                meta.baseSlot0Vertex = slotMeta.baseSlot0Vertex;
+                meta.ringStrideVertices = slotMeta.ringStrideVertices;
+                meta.filter = slotMeta.filter;
+                meta.filterGeomIndex = slotMeta.filterGeomIndex;
+
+                const uint32_t endVert = std::min(meta.restVertexOffset + meta.restVertexCount,
+                                                  static_cast<uint32_t>(waveResult.restVertices.size()));
+                for (uint32_t rv = meta.restVertexOffset; rv < endVert; rv++)
+                {
+                    waveResult.restVertices[rv].dstBaseSlot0Vertex =
+                        slotMeta.baseSlot0Vertex + (rv - meta.restVertexOffset);
+                    waveResult.restVertices[rv].ringStrideVertices = slotMeta.ringStrideVertices;
+                }
+            }
+            else
+            {
+                meta.restVertexCount = 0u;
+                const uint32_t fallbackSimple = asManager->AddStaticGeometry(fallbackFrameIndex, out.info, true);
+                if (fallbackSimple != UINT32_MAX)
+                {
+                    staticUniqueIDToSimpleIndex.insert_or_assign(out.info.uniqueID, fallbackSimple);
+                }
+            }
+        }
+        else
+        {
+            const uint32_t simpleIndex =
+                asManager->AddStaticGeometry(fallbackFrameIndex, out.info, allPreSmoothed);
+            if (simpleIndex != UINT32_MAX)
+            {
+                staticUniqueIDToSimpleIndex.insert_or_assign(out.info.uniqueID, simpleIndex);
+            }
+        }
+    }
+
+    asManager->SetLiquidWaveBuildResult(std::move(waveResult));
+    pendingStaticLiquids.clear();
+    pendingStaticLiquidFrameIndices.clear();
+    pendingStaticLiquidPreSmoothed.clear();
+    pendingStaticLiquidUniqueIDs.clear();
+}
+
+void qray::Scene::SubmitStatic(const float sceneUp[3])
 {
     if (!isRecordingStatic)
     {
         asManager->BeginStaticGeometry();
     }
 
+    FlushPendingStaticLiquids(sceneUp);
     asManager->SubmitStaticGeometry();
     isRecordingStatic = false;
 
@@ -410,6 +526,10 @@ void qray::Scene::StartNewStatic()
     staticUniqueIDToSimpleIndex.clear();
     dynamicUniqueIDToSimpleIndex.ResetForNextGeneration();
     isMovableSimpleIndex.clear();
+    pendingStaticLiquids.clear();
+    pendingStaticLiquidFrameIndices.clear();
+    pendingStaticLiquidPreSmoothed.clear();
+    pendingStaticLiquidUniqueIDs.clear();
 }
 
 const std::shared_ptr<ASManager> &qray::Scene::GetASManager()
@@ -431,6 +551,7 @@ bool qray::Scene::DoesUniqueIDExist(uint64_t uniqueID) const
 {
     return
         staticUniqueIDToSimpleIndex.find(uniqueID) != staticUniqueIDToSimpleIndex.end() ||
+        pendingStaticLiquidUniqueIDs.find(uniqueID) != pendingStaticLiquidUniqueIDs.end() ||
         dynamicUniqueIDToSimpleIndex.Contains(uniqueID);
 }
 

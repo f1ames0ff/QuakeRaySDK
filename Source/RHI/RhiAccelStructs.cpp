@@ -622,6 +622,14 @@ RhiAccelStructs::~RhiAccelStructs()
     }
     staticBlas.clear();
     instancedBlas.clear();
+    for (LiquidWaveBlas &lw : liquidWaveBlas)
+    {
+        for (uint32_t r = 0u; r < 3u; r++)
+        {
+            lw.handles[r] = nullptr;
+        }
+    }
+    liquidWaveBlas.clear();
 
     staticVertexDataBuffer = nullptr;
     staticIndexDataBuffer = nullptr;
@@ -1026,7 +1034,22 @@ void RhiAccelStructs::RetireStaticSet()
         }
     }
 
+    for (LiquidWaveBlas &lw : liquidWaveBlas)
+    {
+        for (uint32_t r = 0; r < 3u; r++)
+        {
+            if (lw.handles[r] != nullptr)
+            {
+                frameContext->Retire(std::move(lw.handles[r]));
+            }
+        }
+    }
+
     staticBlas.clear();
+    liquidWaveBlas.clear();
+    activeLiquidWaveRing = 0u;
+    prevLiquidWaveRing = 0u;
+    hasPrevLiquidWaveRing = false;
 }
 
 static bool StaticGeometryMatchesPrev(const VkAccelerationStructureGeometryKHR &srcGeom,
@@ -1177,10 +1200,58 @@ uint32_t RhiAccelStructs::RefitStaticMovableInPlace(nvrhi::ICommandList *pComman
     return refitCount;
 }
 
+bool RhiAccelStructs::TryAppendLiquidWaveBlasGeometry(const VertexCollector &collector,
+                                                      uint32_t filter,
+                                                      uint32_t geomIndex,
+                                                      bool allowLiquidWave,
+                                                      const nvrhi::rt::GeometryDesc &gdesc,
+                                                      LiquidWaveBlas &liqBlas) const
+{
+    LiquidWaveGeomSlotMeta slotMeta = {};
+    if (!allowLiquidWave || !collector.TryGetLiquidWaveGeomSlot(filter, geomIndex, slotMeta))
+    {
+        return false;
+    }
+
+    liqBlas.originalGeomIndices.push_back(geomIndex);
+    liqBlas.slotMetas.push_back(slotMeta);
+    for (uint32_t r = 0u; r < 3u; r++)
+    {
+        nvrhi::rt::GeometryDesc rdesc = gdesc;
+        rdesc.geometryData.triangles.vertexOffset =
+            uint64_t(slotMeta.baseSlot0Vertex + r * slotMeta.ringStrideVertices) * sizeof(ShVertex) +
+            offsetof(ShVertex, position);
+        liqBlas.ringGeometries[r].push_back(rdesc);
+    }
+    return true;
+}
+
+void RhiAccelStructs::FinalizeStaticBlasCandidate(bool allowLiquidWave,
+                                                  StaticBlas &blas,
+                                                  LiquidWaveBlas &liqBlas,
+                                                  std::vector<StaticBlas> &candidates,
+                                                  std::vector<LiquidWaveBlas> &liquidCandidates) const
+{
+    if (liqBlas.originalGeomIndices.empty() || !allowLiquidWave)
+    {
+        blas.nonLiquidOrigGeomIndices.clear();
+    }
+
+    if (!blas.geometries.empty())
+    {
+        candidates.push_back(std::move(blas));
+    }
+    if (!liqBlas.originalGeomIndices.empty())
+    {
+        liquidCandidates.push_back(std::move(liqBlas));
+    }
+}
+
 void RhiAccelStructs::GatherStaticBlasCandidates(const VertexCollector &collector,
                                                  const StaticCollectorMemory &mem,
                                                  bool rebuildMovable,
                                                  std::vector<StaticBlas> &candidates,
+                                                 std::vector<LiquidWaveBlas> &liquidCandidates,
                                                  StaticBlasCounts &counts) const
 {
     for (const std::unique_ptr<BLASComponent> &component : asManager->GetStaticBlasComponents())
@@ -1197,7 +1268,8 @@ void RhiAccelStructs::GatherStaticBlasCandidates(const VertexCollector &collecto
             continue;
         }
 
-        if (rebuildMovable && !(filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE))
+        const bool isMovable = (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
+        if (rebuildMovable && !isMovable)
         {
             continue;
         }
@@ -1216,28 +1288,107 @@ void RhiAccelStructs::GatherStaticBlasCandidates(const VertexCollector &collecto
         blas.filter = filter;
         blas.debugName = MakeBlasDebugName(filter);
         blas.geometries.reserve(geoms.size());
+        blas.lastBuildId.reserve(geoms.size() * 12);
+
+        LiquidWaveBlas liqBlas;
+        liqBlas.filter = filter;
+        liqBlas.debugName = blas.debugName;
+        const bool allowLiquidWave = !isMovable && !rebuildMovable;
 
         for (size_t i = 0; i < geoms.size(); i++)
         {
-            blas.geometries.push_back(MakeGeometryDesc(geoms[i], ranges[i], mem.vertexBufferAddress,
-                                                       mem.indexBufferAddress, mem.transformsBufferAddress,
-                                                       mem.transforms, staticVertexDataBuffer.Get(),
-                                                       staticIndexDataBuffer.Get()));
+            nvrhi::rt::GeometryDesc gdesc = MakeGeometryDesc(
+                geoms[i], ranges[i], mem.vertexBufferAddress,
+                mem.indexBufferAddress, mem.transformsBufferAddress,
+                mem.transforms, staticVertexDataBuffer.Get(),
+                staticIndexDataBuffer.Get());
+
             counts.geometryCount++;
             counts.vertexCount += geoms[i].geometry.triangles.maxVertex;
             counts.primitiveCount += ranges[i].primitiveCount;
+
+            if (!TryAppendLiquidWaveBlasGeometry(collector, filter, uint32_t(i),
+                                                  allowLiquidWave, gdesc, liqBlas))
+            {
+                blas.geometries.push_back(gdesc);
+                blas.nonLiquidOrigGeomIndices.push_back(uint32_t(i));
+                AppendGeometryIdentity(blas.lastBuildId, geoms[i], ranges[i],
+                                       mem.vertexBufferAddress, mem.indexBufferAddress,
+                                       staticVertexDataBuffer.Get(), staticIndexDataBuffer.Get());
+            }
         }
 
-        blas.lastBuildId.reserve(geoms.size() * 12);
+        FinalizeStaticBlasCandidate(allowLiquidWave, blas, liqBlas, candidates, liquidCandidates);
+    }
+}
 
-        for (size_t i = 0; i < geoms.size(); i++)
+bool RhiAccelStructs::BuildInitialLiquidWaveBlas(nvrhi::ICommandList *pCommandList, LiquidWaveBlas &candidate)
+{
+    for (uint32_t r = 0u; r < 3u; r++)
+    {
+        nvrhi::rt::AccelStructDesc desc;
+        desc.bottomLevelGeometries = candidate.ringGeometries[r];
+        desc.setBuildFlags(STATIC_MOVABLE_BLAS_BUILD_FLAGS);
+        desc.setDebugName(candidate.debugName + " liquid ring " + std::to_string(r));
+
+        nvrhi::rt::AccelStructHandle handle = device->createAccelStruct(desc);
+        if (handle == nullptr)
         {
-            AppendGeometryIdentity(blas.lastBuildId, geoms[i], ranges[i],
-                                   mem.vertexBufferAddress, mem.indexBufferAddress,
-                                   staticVertexDataBuffer.Get(), staticIndexDataBuffer.Get());
+            print(("Warning: RHI: failed to create liquid BLAS \"" + candidate.debugName + "\"").c_str());
+            staticCreationFailed = true;
+            return false;
         }
 
-        candidates.push_back(std::move(blas));
+        pCommandList->buildBottomLevelAccelStruct(handle.Get(), candidate.ringGeometries[r].data(),
+                                                  candidate.ringGeometries[r].size(),
+                                                  STATIC_MOVABLE_BLAS_BUILD_FLAGS);
+        candidate.handles[r] = std::move(handle);
+        candidate.ringBuilt[r] = true;
+        candidate.refitsSinceFullBuild[r] = 0u;
+    }
+
+    liquidWaveBlas.push_back(std::move(candidate));
+    return true;
+}
+
+uint32_t RhiAccelStructs::AdvanceLiquidWaveRing()
+{
+    prevLiquidWaveRing = activeLiquidWaveRing;
+    activeLiquidWaveRing = (activeLiquidWaveRing + 1u) % 3u;
+    hasPrevLiquidWaveRing = true;
+    return activeLiquidWaveRing;
+}
+
+void RhiAccelStructs::RefitLiquidBlases(nvrhi::ICommandList *pCommandList, uint32_t activeRing)
+{
+    if (pCommandList == nullptr || staticCreationFailed || activeRing >= 3u || liquidWaveBlas.empty())
+    {
+        return;
+    }
+
+    for (LiquidWaveBlas &lw : liquidWaveBlas)
+    {
+        if (lw.handles[activeRing] == nullptr || lw.ringGeometries[activeRing].empty())
+        {
+            continue;
+        }
+
+        const bool needFullBuild = !lw.ringBuilt[activeRing] || lw.refitsSinceFullBuild[activeRing] >= 60u;
+        const nvrhi::rt::AccelStructBuildFlags flags = needFullBuild
+            ? STATIC_MOVABLE_BLAS_BUILD_FLAGS
+            : (STATIC_MOVABLE_BLAS_BUILD_FLAGS | nvrhi::rt::AccelStructBuildFlags::PerformUpdate);
+        pCommandList->buildBottomLevelAccelStruct(lw.handles[activeRing].Get(),
+                                                  lw.ringGeometries[activeRing].data(),
+                                                  lw.ringGeometries[activeRing].size(), flags);
+        if (needFullBuild)
+        {
+            lw.ringBuilt[activeRing] = true;
+            lw.refitsSinceFullBuild[activeRing] = 0u;
+        }
+        else
+        {
+            lw.refitsSinceFullBuild[activeRing]++;
+        }
     }
 }
 
@@ -1443,6 +1594,50 @@ bool RhiAccelStructs::BuildOrUpdateStaticWorldCandidate(nvrhi::ICommandList *pCo
     return true;
 }
 
+bool RhiAccelStructs::BuildStaticCandidates(nvrhi::ICommandList *pCommandList,
+                                            uint32_t frameIndex,
+                                            uint32_t movableRevision,
+                                            bool rebuildMovable,
+                                            std::vector<StaticBlas> &candidates)
+{
+    for (StaticBlas &candidate : candidates)
+    {
+        const bool isMovableFilter =
+            (candidate.filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
+        const nvrhi::rt::AccelStructBuildFlags buildFlags =
+            (rebuildMovable || isMovableFilter) ? STATIC_MOVABLE_BLAS_BUILD_FLAGS : STATIC_BLAS_BUILD_FLAGS;
+        StaticBlas *existing = rebuildMovable ? FindMutableStaticBlas(candidate.filter) : nullptr;
+
+        const bool ok = isMovableFilter
+            ? BuildOrUpdateMovableCandidate(pCommandList, frameIndex, movableRevision, rebuildMovable,
+                                            buildFlags, candidate, existing)
+            : BuildOrUpdateStaticWorldCandidate(pCommandList, buildFlags, candidate, existing);
+        if (!ok)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RhiAccelStructs::BuildStaticLiquidWaveBlasList(nvrhi::ICommandList *pCommandList,
+                                                    bool rebuildMovable,
+                                                    std::vector<LiquidWaveBlas> &liquidCandidates)
+{
+    if (rebuildMovable)
+    {
+        return true;
+    }
+    for (LiquidWaveBlas &lc : liquidCandidates)
+    {
+        if (!BuildInitialLiquidWaveBlas(pCommandList, lc))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t frameIndex)
 {
     frameStaticWorldRebuilds = 0;
@@ -1535,34 +1730,23 @@ void RhiAccelStructs::BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t fr
     }
 
     std::vector<StaticBlas> candidates;
+    std::vector<LiquidWaveBlas> liquidCandidates;
     StaticBlasCounts counts;
-    GatherStaticBlasCandidates(*collector, staticMem, rebuildMovable, candidates, counts);
+    GatherStaticBlasCandidates(*collector, staticMem, rebuildMovable, candidates, liquidCandidates, counts);
     const uint32_t geometryCount = counts.geometryCount;
     const uint64_t vertexCount = counts.vertexCount;
     const uint64_t primitiveCount = counts.primitiveCount;
 
-    if (candidates.empty())
+    if (candidates.empty() && liquidCandidates.empty())
     {
         staticMovableRevision = movableRevision;
         return;
     }
 
-    for (StaticBlas &candidate : candidates)
+    if (!BuildStaticCandidates(pCommandList, frameIndex, movableRevision, rebuildMovable, candidates) ||
+        !BuildStaticLiquidWaveBlasList(pCommandList, rebuildMovable, liquidCandidates))
     {
-        const bool isMovableFilter =
-            (candidate.filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
-        const nvrhi::rt::AccelStructBuildFlags buildFlags =
-            (rebuildMovable || isMovableFilter) ? STATIC_MOVABLE_BLAS_BUILD_FLAGS : STATIC_BLAS_BUILD_FLAGS;
-        StaticBlas *existing = rebuildMovable ? FindMutableStaticBlas(candidate.filter) : nullptr;
-
-        const bool ok = isMovableFilter
-            ? BuildOrUpdateMovableCandidate(pCommandList, frameIndex, movableRevision, rebuildMovable,
-                                            buildFlags, candidate, existing)
-            : BuildOrUpdateStaticWorldCandidate(pCommandList, buildFlags, candidate, existing);
-        if (!ok)
-        {
-            return;
-        }
+        return;
     }
 
     staticMovableRevision = movableRevision;
@@ -1587,6 +1771,109 @@ const RhiAccelStructs::StaticBlas *RhiAccelStructs::FindStaticBlas(uint32_t filt
     }
 
     return nullptr;
+}
+
+const RhiAccelStructs::LiquidWaveBlas *RhiAccelStructs::FindLiquidWaveBlas(uint32_t filter) const
+{
+    for (const LiquidWaveBlas &lw : liquidWaveBlas)
+    {
+        if (lw.filter == filter)
+        {
+            return &lw;
+        }
+    }
+
+    return nullptr;
+}
+
+nvrhi::rt::IAccelStruct *RhiAccelStructs::ResolveStaticBlasHandle(const StaticBlas *blas,
+                                                                bool isMovable,
+                                                                uint32_t frameIndex,
+                                                                uint32_t &outGeomCount) const
+{
+    outGeomCount = 0u;
+    if (blas == nullptr)
+    {
+        return nullptr;
+    }
+    if (isMovable)
+    {
+        outGeomCount = static_cast<uint32_t>(blas->movableGeometries[frameIndex].size());
+        return blas->movableHandles[frameIndex].Get();
+    }
+    outGeomCount = static_cast<uint32_t>(blas->geometries.size());
+    return blas->handle.Get();
+}
+
+void RhiAccelStructs::RecordStaticInstanceSlot(uint32_t instanceIndex, const InstanceGeomInfo &geomMeta)
+{
+    if (instanceIndex < MAX_TLAS_INSTANCES)
+    {
+        instanceGeomInfo[instanceIndex] = geomMeta;
+    }
+}
+
+void RhiAccelStructs::AppendPartitionedStaticInstances(const VkAccelerationStructureInstanceKHR &record,
+                                                       uint32_t filter,
+                                                       uint32_t frameIndex,
+                                                       const StaticBlas *blas,
+                                                       std::vector<nvrhi::rt::InstanceDesc> &instances)
+{
+    const bool isMovable = (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
+    const LiquidWaveBlas *liquidBlas = isMovable ? nullptr : FindLiquidWaveBlas(filter);
+
+    uint32_t geomCount = 0u;
+    nvrhi::rt::IAccelStruct *blasHandle = ResolveStaticBlasHandle(blas, isMovable, frameIndex, geomCount);
+    nvrhi::rt::IAccelStruct *liquidHandle =
+        (liquidBlas != nullptr && activeLiquidWaveRing < 3u)
+            ? liquidBlas->handles[activeLiquidWaveRing].Get()
+            : nullptr;
+    const uint32_t liquidGeomCount =
+        (liquidBlas != nullptr) ? static_cast<uint32_t>(liquidBlas->originalGeomIndices.size()) : 0u;
+
+    const int32_t bucketOffset =
+        static_cast<int32_t>(VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter));
+    const uint32_t filterId = VertexCollectorFilterTypeFlags_GetID(filter);
+    const bool isFirstPerson = IsFirstPersonFilter(filter);
+    const bool isGlassFilter =
+        (filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) ==
+        uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
+
+    if (blasHandle != nullptr && geomCount > 0u)
+    {
+        InstanceGeomInfo geomMeta = {};
+        geomMeta.offset = bucketOffset;
+        geomMeta.count = static_cast<int32_t>(geomCount);
+        geomMeta.filterId = filterId;
+        geomMeta.filter = filter;
+        geomMeta.movable = isMovable;
+        geomMeta.isStatic = true;
+        geomMeta.firstPerson = isFirstPerson;
+        geomMeta.isPartitionedNonLiquid = (liquidHandle != nullptr && liquidGeomCount > 0u);
+        geomMeta.isPartitionedLiquid = false;
+        RecordStaticInstanceSlot(static_cast<uint32_t>(instances.size()), geomMeta);
+        instances.push_back(MakeInstanceDesc(record, blasHandle));
+        hasGlassInstances |= isGlassFilter;
+    }
+
+    if (liquidHandle != nullptr && liquidGeomCount > 0u)
+    {
+        InstanceGeomInfo geomMeta = {};
+        geomMeta.offset = bucketOffset + static_cast<int32_t>(geomCount);
+        geomMeta.count = static_cast<int32_t>(liquidGeomCount);
+        geomMeta.filterId = filterId;
+        geomMeta.filter = filter;
+        geomMeta.movable = false;
+        geomMeta.isStatic = true;
+        geomMeta.firstPerson = isFirstPerson;
+        geomMeta.isPartitionedNonLiquid = false;
+        geomMeta.isPartitionedLiquid = true;
+        RecordStaticInstanceSlot(static_cast<uint32_t>(instances.size()), geomMeta);
+        VkAccelerationStructureInstanceKHR liquidRecord = record;
+        liquidRecord.flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        instances.push_back(MakeInstanceDesc(liquidRecord, liquidHandle));
+        hasGlassInstances |= isGlassFilter;
+    }
 }
 
 void RhiAccelStructs::AppendStaticInstances(uint32_t frameIndex,
@@ -1615,23 +1902,8 @@ void RhiAccelStructs::AppendStaticInstances(uint32_t frameIndex,
 
         const StaticBlas *blas = FindStaticBlas(filter);
         const bool isMovable = (filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) != 0;
-        nvrhi::rt::IAccelStruct *blasHandle = nullptr;
-        uint32_t geomCount = 0;
-        if (blas != nullptr)
-        {
-            if (isMovable)
-            {
-                blasHandle = blas->movableHandles[frameIndex].Get();
-                geomCount = static_cast<uint32_t>(blas->movableGeometries[frameIndex].size());
-            }
-            else
-            {
-                blasHandle = blas->handle.Get();
-                geomCount = static_cast<uint32_t>(blas->geometries.size());
-            }
-        }
-
-        if (blas == nullptr || blasHandle == nullptr)
+        const LiquidWaveBlas *liquidBlas = isMovable ? nullptr : FindLiquidWaveBlas(filter);
+        if (blas == nullptr && liquidBlas == nullptr)
         {
             if (!collector->GetASGeometries(filter).empty())
             {
@@ -1646,20 +1918,7 @@ void RhiAccelStructs::AppendStaticInstances(uint32_t frameIndex,
             continue;
         }
 
-        const uint32_t instanceIndex = static_cast<uint32_t>(instances.size());
-        if (instanceIndex < MAX_TLAS_INSTANCES)
-        {
-            instanceGeomInfo[instanceIndex].offset =
-                static_cast<int32_t>(VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter));
-            instanceGeomInfo[instanceIndex].count = static_cast<int32_t>(geomCount);
-            instanceGeomInfo[instanceIndex].filterId = VertexCollectorFilterTypeFlags_GetID(filter);
-            instanceGeomInfo[instanceIndex].movable = isMovable;
-            instanceGeomInfo[instanceIndex].isStatic = true;
-            instanceGeomInfo[instanceIndex].firstPerson = IsFirstPersonFilter(filter);
-        }
-
-        instances.push_back(MakeInstanceDesc(record, blasHandle));
-        hasGlassInstances |= (filter & uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS)) == uint32_t(VertexCollectorFilterTypeFlagBits::PT_GLASS);
+        AppendPartitionedStaticInstances(record, filter, frameIndex, blas, instances);
     }
 }
 
@@ -2260,6 +2519,93 @@ void RhiAccelStructs::RecordStaticTexCoordUpdates(nvrhi::ICommandList *pCommandL
     }
 }
 
+void RhiAccelStructs::WritePartitionedGeometryInstances(nvrhi::ICommandList *pCommandList,
+                                                        nvrhi::IBuffer *dstBuffer,
+                                                        const ShGeometryInstance *stagingRecords,
+                                                        const InstanceGeomInfo &info) const
+{
+    if (pCommandList == nullptr || dstBuffer == nullptr || stagingRecords == nullptr)
+    {
+        return;
+    }
+
+    const uint32_t bucketOffset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(info.filter);
+    partitionedGeomInstScratch.clear();
+
+    if (info.isPartitionedLiquid)
+    {
+        const LiquidWaveBlas *lw = FindLiquidWaveBlas(info.filter);
+        if (lw == nullptr || activeLiquidWaveRing >= 3u)
+        {
+            return;
+        }
+        partitionedGeomInstScratch.reserve(lw->originalGeomIndices.size());
+        for (size_t i = 0; i < lw->originalGeomIndices.size(); i++)
+        {
+            const uint32_t origIdx = lw->originalGeomIndices[i];
+            const LiquidWaveGeomSlotMeta &slot = lw->slotMetas[i];
+            ShGeometryInstance rec = stagingRecords[bucketOffset + origIdx];
+            rec.baseVertexIndex = slot.baseSlot0Vertex + activeLiquidWaveRing * slot.ringStrideVertices;
+            rec.prevBaseVertexIndex = hasPrevLiquidWaveRing
+                ? (slot.baseSlot0Vertex + prevLiquidWaveRing * slot.ringStrideVertices)
+                : rec.baseVertexIndex;
+            partitionedGeomInstScratch.push_back(rec);
+        }
+    }
+    else
+    {
+        const StaticBlas *sb = FindStaticBlas(info.filter);
+        if (sb == nullptr)
+        {
+            return;
+        }
+        partitionedGeomInstScratch.reserve(sb->nonLiquidOrigGeomIndices.size());
+        for (uint32_t origIdx : sb->nonLiquidOrigGeomIndices)
+        {
+            partitionedGeomInstScratch.push_back(stagingRecords[bucketOffset + origIdx]);
+        }
+    }
+
+    if (!partitionedGeomInstScratch.empty())
+    {
+        pCommandList->writeBuffer(dstBuffer, partitionedGeomInstScratch.data(),
+                                  partitionedGeomInstScratch.size() * sizeof(ShGeometryInstance),
+                                  uint64_t(info.offset) * sizeof(ShGeometryInstance));
+    }
+}
+
+bool RhiAccelStructs::TryCopyPartitionedInstance(nvrhi::ICommandList *pCommandList,
+                                                 VertexDataCopies &copies,
+                                                 const ShGeometryInstance *stagingRecords,
+                                                 const InstanceGeomInfo &info,
+                                                 uint64_t copyBytes)
+{
+    if (stagingRecords == nullptr || !(info.isPartitionedLiquid || info.isPartitionedNonLiquid))
+    {
+        return false;
+    }
+
+    if (info.isPartitionedLiquid)
+    {
+        WritePartitionedGeometryInstances(pCommandList, copies.geometryInstances.Get(),
+                                          stagingRecords, info);
+        vertexDataCopyBytes += copyBytes;
+        return true;
+    }
+
+    const uint64_t staticBit = (info.filterId < 64u) ? (1ull << info.filterId) : 0ull;
+    if (staticBit != 0u && (copies.uploadedStaticFilterMask & staticBit) != 0u)
+    {
+        return true;
+    }
+
+    WritePartitionedGeometryInstances(pCommandList, copies.geometryInstances.Get(),
+                                      stagingRecords, info);
+    copies.uploadedStaticFilterMask |= staticBit;
+    vertexDataCopyBytes += copyBytes;
+    return true;
+}
+
 void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommandList,
                                                    uint32_t frameIndex,
                                                    GeomInfoManager &geomInfoMgr,
@@ -2296,6 +2642,11 @@ void RhiAccelStructs::RecordGeometryInstanceCopies(nvrhi::ICommandList *pCommand
         const uint64_t offset = uint64_t(instanceGeomInfo[i].offset) * sizeof(ShGeometryInstance);
         const uint64_t size = uint64_t(instanceGeomInfo[i].count) * sizeof(ShGeometryInstance);
         if (size == 0)
+        {
+            continue;
+        }
+
+        if (TryCopyPartitionedInstance(pCommandList, copies, stagingRecords, instanceGeomInfo[i], size))
         {
             continue;
         }
@@ -3421,6 +3772,156 @@ uint32_t RhiAccelStructs::GetDirtyDynamicAabbs(DirtyDynamicAabb *outAabbs, uint3
         outAabbs[i] = dirtyDynamicAabbs[i];
     }
     return count;
+}
+
+static void AppendWakeMoverFromBounds(const ShGeometryInstance &rec,
+                                      const DynamicDirtyLocalBounds *curBounds,
+                                      const DynamicDirtyLocalBounds *prevBounds,
+                                      std::vector<RhiAccelStructs::DynamicLiquidWakeMover> &outMovers)
+{
+    if (curBounds == nullptr)
+    {
+        return;
+    }
+
+    RhiAccelStructs::DynamicLiquidWakeMover mover = {};
+    if (!DynamicDirtyAccumulator::ComputeWorldAabb(rec.model, *curBounds, mover.min, mover.max))
+    {
+        return;
+    }
+
+    if (prevBounds != nullptr &&
+        DynamicDirtyAccumulator::ComputeWorldAabb(rec.prevModel, *prevBounds, mover.prevMin, mover.prevMax))
+    {
+        mover.hasPrev = true;
+    }
+
+    outMovers.push_back(mover);
+}
+
+void RhiAccelStructs::CollectDynamicCollectorWakeMovers(uint32_t frameIndex,
+                                                          const ShGeometryInstance *stagingRecords,
+                                                          std::vector<DynamicLiquidWakeMover> &outMovers) const
+{
+    const uint32_t prevFrameIndex = (frameIndex + MAX_FRAMES_IN_FLIGHT - 1u) % MAX_FRAMES_IN_FLIGHT;
+    const std::shared_ptr<VertexCollector> &dynCollector = asManager->GetDynamicCollector(frameIndex);
+    const std::shared_ptr<VertexCollector> &prevDynCollector = asManager->GetDynamicCollector(prevFrameIndex);
+    if (dynCollector == nullptr)
+    {
+        return;
+    }
+
+    VertexCollectorFilterTypeFlags_IterateOverFlags(
+        [&](VertexCollectorFilterTypeFlags filter)
+        {
+            if ((filter & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC) == 0 ||
+                IsFirstPersonFilter(filter))
+            {
+                return;
+            }
+            const uint32_t count = static_cast<uint32_t>(dynCollector->GetASGeometries(filter).size());
+            if (count == 0u)
+            {
+                return;
+            }
+            const uint32_t offset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter);
+            for (uint32_t g = 0u; g < count; g++)
+            {
+                const ShGeometryInstance &rec = stagingRecords[offset + g];
+                const DynamicDirtyLocalBounds *curB =
+                    dynCollector->FindLocalBounds(rec.baseVertexIndex, rec.vertexCount);
+                const DynamicDirtyLocalBounds *prevB =
+                    (prevDynCollector != nullptr && prevDynCollector != dynCollector &&
+                     rec.prevBaseVertexIndex != UINT32_MAX)
+                        ? prevDynCollector->FindLocalBounds(rec.prevBaseVertexIndex, rec.vertexCount)
+                        : nullptr;
+                AppendWakeMoverFromBounds(rec, curB, prevB, outMovers);
+            }
+        });
+}
+
+void RhiAccelStructs::CollectStaticMovableWakeMovers(const ShGeometryInstance *stagingRecords,
+                                                       std::vector<DynamicLiquidWakeMover> &outMovers) const
+{
+    const std::shared_ptr<VertexCollector> &staticCollector = asManager->GetStaticCollector();
+    if (staticCollector == nullptr)
+    {
+        return;
+    }
+
+    for (const std::unique_ptr<BLASComponent> &component : asManager->GetStaticBlasComponents())
+    {
+        if (component == nullptr)
+        {
+            continue;
+        }
+        const VertexCollectorFilterTypeFlags filter = component->GetFilter();
+        if ((filter & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE) == 0 ||
+            IsFirstPersonFilter(filter))
+        {
+            continue;
+        }
+        const uint32_t count = static_cast<uint32_t>(staticCollector->GetASGeometries(filter).size());
+        const uint32_t offset = VertexCollectorFilterTypeFlags_GetOffsetInGlobalArray(filter);
+        for (uint32_t g = 0u; g < count; g++)
+        {
+            const ShGeometryInstance &rec = stagingRecords[offset + g];
+            const DynamicDirtyLocalBounds *curB =
+                staticCollector->FindLocalBounds(rec.baseVertexIndex, rec.vertexCount);
+            AppendWakeMoverFromBounds(rec, curB, curB, outMovers);
+        }
+    }
+}
+
+void RhiAccelStructs::CollectInstancedWakeMovers(uint32_t frameIndex,
+                                                   const ShGeometryInstance *stagingRecords,
+                                                   std::vector<DynamicLiquidWakeMover> &outMovers) const
+{
+    for (const ASManager::InstancedFrameDraw &draw : asManager->GetInstancedFrameDraws(frameIndex))
+    {
+        if (IsFirstPersonFilter(draw.filterFlags) || draw.slotIndex >= MAX_INSTANCED_GEOMETRIES_COUNT)
+        {
+            continue;
+        }
+        const ShGeometryInstance &rec = stagingRecords[INSTANCED_GEOM_OFFSET + draw.slotIndex];
+        DynamicDirtyLocalBounds localBounds = {};
+        for (int k = 0; k < 3; k++)
+        {
+            localBounds.min[k] = draw.localMin[k];
+            localBounds.max[k] = draw.localMax[k];
+            localBounds.centroid[k] = 0.5f * (draw.localMin[k] + draw.localMax[k]);
+        }
+        localBounds.valid = true;
+        const DynamicDirtyLocalBounds *prevB =
+            (rec.prevBaseVertexIndex != UINT32_MAX) ? &localBounds : nullptr;
+        AppendWakeMoverFromBounds(rec, &localBounds, prevB, outMovers);
+    }
+}
+
+void RhiAccelStructs::CollectDynamicLiquidWakeMovers(uint32_t frameIndex,
+                                                     std::vector<DynamicLiquidWakeMover> &outMovers) const
+{
+    outMovers.clear();
+    if (asManager == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return;
+    }
+
+    const std::shared_ptr<GeomInfoManager> &geomInfoMgr = asManager->GetGeomInfoManager();
+    if (geomInfoMgr == nullptr)
+    {
+        return;
+    }
+
+    const ShGeometryInstance *stagingRecords = geomInfoMgr->GetStagingData(frameIndex);
+    if (stagingRecords == nullptr)
+    {
+        return;
+    }
+
+    CollectDynamicCollectorWakeMovers(frameIndex, stagingRecords, outMovers);
+    CollectStaticMovableWakeMovers(stagingRecords, outMovers);
+    CollectInstancedWakeMovers(frameIndex, stagingRecords, outMovers);
 }
 
 bool RhiAccelStructs::IsSummaryDue()

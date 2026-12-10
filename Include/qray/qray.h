@@ -1111,6 +1111,27 @@ typedef enum QrDecalUploadFlagBits
 } QrDecalUploadFlagBits;
 typedef QrFlags QrDecalUploadFlags;
 
+typedef enum QrLiquidWaveImpulseFlagBits
+{
+    QR_LIQUID_WAVE_IMPULSE_RING_BIT = 1u << 0, /* radial plunge / splash ring */
+    QR_LIQUID_WAVE_IMPULSE_WAKE_BIT = 1u << 1, /* directional moving wake */
+} QrLiquidWaveImpulseFlagBits;
+typedef QrFlags QrLiquidWaveImpulseFlags;
+
+typedef struct QrLiquidWaveImpulseInfo
+{
+    QrFloat3D                               position;   /* meters, world position on or near liquid surface */
+    QrFloat3D                               velocity;   /* m/s, velocity vector driving wake direction/amplitude */
+    float                                   radius;     /* meters, impulse footprint radius (> 0) */
+    float                                   strength;   /* dimensionless wave impulse strength (1.0 nominal) */
+    QrParticleMediumKind                    medium;     /* target medium kind or QR_PARTICLE_MEDIUM_AIR for any */
+    QrLiquidWaveImpulseFlags                flags;      /* QrLiquidWaveImpulseFlagBits */
+} QrLiquidWaveImpulseInfo;
+
+QRAPI QrResult QRCONV qrAddLiquidWaveImpulse(
+    QrInstance                              qrInstance,
+    const QrLiquidWaveImpulseInfo           *pImpulseInfo);
+
 typedef struct QrDecalUploadInfo
 {
     QrTransform         transform;

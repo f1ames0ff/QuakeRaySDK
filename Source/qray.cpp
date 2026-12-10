@@ -669,6 +669,11 @@ QrResult qrSpawnLiquidSplash(QrInstance qrInstance, const QrLiquidSplashInfo *pS
     return CallParticleApi(qrInstance, &VulkanDevice::SpawnLiquidSplash, pSplashInfo);
 }
 
+QrResult qrAddLiquidWaveImpulse(QrInstance qrInstance, const QrLiquidWaveImpulseInfo *pImpulseInfo)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::AddLiquidWaveImpulse, pImpulseInfo);
+}
+
 QrResult qrUploadDistortions(QrInstance qrInstance, uint32_t count, const QrDistortionPrimitive *pPrimitives)
 {
     return Call(qrInstance, &VulkanDevice::UploadDistortions, count, pPrimitives);

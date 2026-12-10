@@ -45,6 +45,7 @@
 #include "RhiRasterSkyPass.h"
 #include "RhiResources.h"
 #include "RhiSkyPass.h"
+#include "RhiLiquidWavePass.h"
 #include "RhiSurfaceStainPass.h"
 #include "RhiTextureTable.h"
 
@@ -2192,6 +2193,11 @@ void NvrhiFrameSkeleton::RecordGpuParticleSimulation(nvrhi::ICommandList *comman
         sim.pStainCountersBuffer = surfaceStainPass->GetCountersBuffer();
         sim.pStainEventBuffer = surfaceStainPass->GetGpuEventBuffer();
     }
+    if (liquidWavePass != nullptr && liquidWavePass->IsCreated())
+    {
+        sim.pWaveImpulseCounterBuffer = liquidWavePass->GetGpuImpulseCounterBuffer();
+        sim.pWaveImpulseBuffer = liquidWavePass->GetGpuImpulseBuffer();
+    }
     sim.dt = sky.gpuParticles.dt;
     sim.time = sky.gpuParticles.time;
     sim.worldUp[0] = sky.gpuParticles.worldUp[0];
@@ -2247,6 +2253,62 @@ RhiGpuParticlePass::RenderInputs BuildGpuParticleOverlayInputs(
 }
 
 } // namespace
+
+void NvrhiFrameSkeleton::RecordLiquidWaveUpdate(nvrhi::ICommandList *commandList,
+                                                  uint32_t frameIndex,
+                                                  const SkyFrameInputs &sky,
+                                                  bool tracedFrame)
+{
+    if (!tracedFrame || accelStructs == nullptr || liquidWavePass == nullptr || !liquidWavePass->IsCreated())
+    {
+        return;
+    }
+
+    const ASManager *asMgr = accelStructs->GetASManager();
+    const LiquidWaveBuildResult *waveBuild = nullptr;
+    if (asMgr != nullptr && asMgr->GetStaticCollector() != nullptr)
+    {
+        waveBuild = &asMgr->GetStaticCollector()->GetLiquidWaveBuildResult();
+    }
+
+    const uint32_t activeRing = accelStructs->HasLiquidWaveBlases()
+                                    ? accelStructs->AdvanceLiquidWaveRing()
+                                    : 0u;
+
+    accelStructs->CollectDynamicLiquidWakeMovers(frameIndex, wakeMoversScratch);
+
+    RhiLiquidWavePass::UpdateInputs liq = {};
+    liq.frameIndex = frameIndex;
+    liq.staticGeneration = accelStructs->GetStaticGeneration();
+    liq.pWaveBuild = waveBuild;
+    liq.pMovers = &wakeMoversScratch;
+    liq.pCpuImpulses = sky.liquidWaves.pCpuImpulses;
+    liq.cpuImpulseCount = sky.liquidWaves.cpuImpulseCount;
+    std::memcpy(liq.sceneUp, sky.liquidWaves.sceneUp, sizeof(liq.sceneUp));
+    std::memcpy(liq.cameraPos, sky.liquidWaves.cameraPos, sizeof(liq.cameraPos));
+    liq.hasCameraPos = sky.liquidWaves.hasCameraPos;
+    liq.dt = sky.liquidWaves.dt;
+    liq.simTime = sky.liquidWaves.simTime;
+    liq.pStaticVertexDataBuffer = accelStructs->GetStaticVertexDataBuffer();
+    liq.activeRing = activeRing;
+
+    liquidWavePass->Update(commandList, liq);
+
+    if (accelStructs->HasLiquidWaveBlases())
+    {
+        accelStructs->RefitLiquidBlases(commandList, activeRing);
+    }
+
+    const uint32_t activeAtlas = liquidWavePass->GetActiveAtlasIndex();
+    if (rtPrimaryPass != nullptr)
+    {
+        rtPrimaryPass->SetLiquidWaveActiveAtlas(activeAtlas);
+    }
+    if (reflRefrPass != nullptr)
+    {
+        reflRefrPass->SetLiquidWaveActiveAtlas(activeAtlas);
+    }
+}
 
 void NvrhiFrameSkeleton::RecordSurfaceStainUpdate(nvrhi::ICommandList *commandList,
                                                   uint32_t frameIndex,
@@ -2584,6 +2646,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
 
         if (tracedFrame)
         {
+            RecordLiquidWaveUpdate(commandList, frameIndex, sky, true);
             BeginGpuPass(commandList, frameIndex, GPU_PASS_SETUP_TLAS);
             AssignSmokeToAccelStructs(sky);
             accelStructs->BuildTopLevel(commandList, frameIndex, sky.rayCullMaskWorld,

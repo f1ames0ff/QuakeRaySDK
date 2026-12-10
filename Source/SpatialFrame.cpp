@@ -341,6 +341,15 @@ QrSurfaceStainInfo SpatialFrame::SurfaceStain(const QrSurfaceStainInfo &value) c
     return result;
 }
 
+QrLiquidWaveImpulseInfo SpatialFrame::LiquidWaveImpulse(const QrLiquidWaveImpulseInfo &value) const
+{
+    QrLiquidWaveImpulseInfo result = value;
+    result.position = Point(value.position);
+    result.velocity = Point(value.velocity);
+    result.radius = Length(value.radius);
+    return result;
+}
+
 QrVectorFieldVolume SpatialFrame::VectorFieldVolume(const QrVectorFieldVolume &value) const
 {
     QrVectorFieldVolume result = value;

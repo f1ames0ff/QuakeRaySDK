@@ -552,7 +552,8 @@ bool VertexCollector::TryPrepareGeometrySlice(
     const VertexCollectorFilter* filter,
     VertexCollectorFilterTypeFlags geomFlags,
     const QrGeometryUploadInfo&  info,
-    PreparedReservationSlice&    outSlice ) const noexcept
+    PreparedReservationSlice&    outSlice,
+    uint32_t                     ringCount ) const noexcept
 {
     if( filter->GetGeometryCount() + 1u >= VertexCollectorFilterTypeFlags_GetAmountInGlobalArray( geomFlags ) )
     {
@@ -570,7 +571,8 @@ bool VertexCollector::TryPrepareGeometrySlice(
     const bool     useIndices     = info.indexCount != 0 && info.pIndices != nullptr;
     const uint32_t primitiveCount = useIndices ? info.indexCount / 3u : info.vertexCount / 3u;
 
-    const uint64_t nextVertexCount = uint64_t( vertIndex ) + info.vertexCount;
+    const uint32_t ringStride      = ( ringCount > 1u ) ? AlignUpBy3( info.vertexCount ) : info.vertexCount;
+    const uint64_t nextVertexCount = uint64_t( vertIndex ) + uint64_t( ringCount ) * uint64_t( ringStride );
     const uint64_t nextIndexCount  = uint64_t( indIndex ) + ( useIndices ? info.indexCount : 0u );
 
     if( nextVertexCount > maxVertexCount || nextIndexCount > maxIndexCount ||
@@ -591,6 +593,7 @@ bool VertexCollector::TryPrepareGeometrySlice(
     outSlice.nextVertexCount        = static_cast< uint32_t >( nextVertexCount );
     outSlice.nextIndexCount         = static_cast< uint32_t >( nextIndexCount );
     outSlice.primitiveCount         = primitiveCount;
+    outSlice.ringStride             = ringStride;
     return true;
 }
 
@@ -687,6 +690,108 @@ void VertexCollector::PopulateDynamicGeometry(
     geomInfoMgr->PopulateDynamicGeomInfo( frameIndex, info.uniqueID, reservation, geomInfo );
 }
 
+void VertexCollector::RegisterLiquidWaveGeomSlot( VertexCollectorFilterTypeFlags geomFlags,
+                                                  uint32_t                       localIndex,
+                                                  uint32_t                       vertIndex,
+                                                  uint32_t                       ringStride,
+                                                  LiquidWaveGeomSlotMeta*        outSlotMeta )
+{
+    const LiquidWaveGeomSlotMeta meta = {
+        .filter             = geomFlags,
+        .filterGeomIndex    = localIndex,
+        .baseSlot0Vertex    = vertIndex,
+        .ringStrideVertices = ringStride,
+    };
+    const uint64_t slotKey = ( uint64_t( geomFlags ) << 32u ) | uint64_t( localIndex );
+    liquidWaveGeomSlots[ slotKey ]      = meta;
+    liquidWaveBaseToStride[ vertIndex ] = ringStride;
+    if( outSlotMeta != nullptr )
+    {
+        *outSlotMeta = meta;
+    }
+}
+
+uint32_t VertexCollector::FinalizeStaticGeometryUpload( uint32_t                               frameIndex,
+                                                        const QrGeometryUploadInfo&            info,
+                                                        std::span< const MaterialTextures, 3 > materials,
+                                                        bool                                   waterNormalsPreSmoothed,
+                                                        uint32_t                               ringCount,
+                                                        LiquidWaveGeomSlotMeta*                outSlotMeta )
+{
+    typedef VertexCollectorFilterTypeFlagBits FT;
+    const VertexCollectorFilterTypeFlags      geomFlags =
+        VertexCollectorFilterTypeFlags_GetForGeometry( info );
+    VertexCollectorFilter* const filter = GetFilterByFlags( geomFlags );
+    PreparedReservationSlice     slice  = {};
+    if( !TryPrepareGeometrySlice( filter, geomFlags, info, slice, ringCount ) )
+    {
+        return UINT32_MAX;
+    }
+    if( geomInfoMgr->GetCount() + 1 > MAX_BOTTOM_LEVEL_GEOMETRIES_COUNT )
+    {
+        assert( 0 );
+        return UINT32_MAX;
+    }
+
+    CommitPreparedGeometrySlice( slice );
+    const DynamicGeometryReservation& res = slice.reservation;
+
+    assert( stagingVertBuffer.IsMapped() );
+    for( uint32_t r = 0u; r < ringCount; r++ )
+    {
+        CopyDataToStaging( info, res.baseVertexIndex + r * slice.ringStride, waterNormalsPreSmoothed );
+    }
+    RecordLocalBounds( geomFlags, info, res.baseVertexIndex );
+
+    if( res.useIndices )
+    {
+        assert( stagingIndexBuffer.IsMapped() );
+        memcpy( mappedIndexData + res.baseIndexIndex, info.pIndices, info.indexCount * sizeof( uint32_t ) );
+    }
+
+    static_assert( sizeof( QrTransform ) == sizeof( VkTransformMatrixKHR ),
+                   "QrTransform and VkTransformMatrixKHR must have the same structure to be used "
+                   "in AS building" );
+    memcpy( mappedTransformData + res.transformIndex, &info.transform, sizeof( VkTransformMatrixKHR ) );
+
+    VkAccelerationStructureGeometryKHR       geom      = {};
+    VkAccelerationStructureBuildRangeInfoKHR rangeInfo = {};
+    BuildAsGeometryDescriptor( geomFlags, info, res, geom, rangeInfo );
+
+    const uint32_t localIndex = filter->ReserveSlot( geom, rangeInfo, slice.primitiveCount );
+
+    ShGeometryInstance geomInfo = BuildGeometryInstance(
+        info, geomFlags, materials,
+        res.baseVertexIndex,
+        res.baseIndexIndex,
+        res.vertexCount,
+        res.indexCount );
+
+    const uint32_t simpleIndex = geomInfoMgr->WriteGeomInfo( frameIndex, info.uniqueID, localIndex, geomFlags, geomInfo );
+
+    if( ringCount > 1u )
+    {
+        RegisterLiquidWaveGeomSlot( geomFlags, localIndex, res.baseVertexIndex, slice.ringStride, outSlotMeta );
+    }
+
+    if( ( geomFlags & FT::CF_STATIC_NON_MOVABLE ) != 0 )
+    {
+        nonMovableGeneration = NextNonMovableGeneration();
+    }
+
+    TrackStaticMaterialDependencies( simpleIndex, info, materials, res.transformIndex );
+
+    return simpleIndex;
+}
+
+uint32_t VertexCollector::AddStaticLiquidGeometry( uint32_t                               frameIndex,
+                                                   const QrGeometryUploadInfo&            info,
+                                                   std::span< const MaterialTextures, 3 > materials,
+                                                   LiquidWaveGeomSlotMeta&                outSlotMeta )
+{
+    return FinalizeStaticGeometryUpload( frameIndex, info, materials, true, 3u, &outSlotMeta );
+}
+
 uint32_t VertexCollector::AddGeometry( uint32_t                               frameIndex,
                                        const QrGeometryUploadInfo&            info,
                                        std::span< const MaterialTextures, 3 > materials,
@@ -713,59 +818,7 @@ uint32_t VertexCollector::AddGeometry( uint32_t                               fr
         return reservation.simpleIndex;
     }
 
-    VertexCollectorFilter* const filter = GetFilterByFlags( geomFlags );
-    PreparedReservationSlice     slice  = {};
-    if( !TryPrepareGeometrySlice( filter, geomFlags, info, slice ) )
-    {
-        return UINT32_MAX;
-    }
-    if( geomInfoMgr->GetCount() + 1 > MAX_BOTTOM_LEVEL_GEOMETRIES_COUNT )
-    {
-        assert( 0 );
-        return UINT32_MAX;
-    }
-
-    CommitPreparedGeometrySlice( slice );
-    const DynamicGeometryReservation& res = slice.reservation;
-
-    assert( stagingVertBuffer.IsMapped() );
-    CopyDataToStaging( info, res.baseVertexIndex, waterNormalsPreSmoothed );
-    RecordLocalBounds( geomFlags, info, res.baseVertexIndex );
-
-    if( res.useIndices )
-    {
-        assert( stagingIndexBuffer.IsMapped() );
-        memcpy( mappedIndexData + res.baseIndexIndex, info.pIndices, info.indexCount * sizeof( uint32_t ) );
-    }
-
-    static_assert( sizeof( QrTransform ) == sizeof( VkTransformMatrixKHR ),
-                   "QrTransform and VkTransformMatrixKHR must have the same structure to be used "
-                   "in AS building" );
-    memcpy( mappedTransformData + res.transformIndex, &info.transform, sizeof( VkTransformMatrixKHR ) );
-
-    VkAccelerationStructureGeometryKHR       geom      = {};
-    VkAccelerationStructureBuildRangeInfoKHR rangeInfo = {};
-    BuildAsGeometryDescriptor( geomFlags, info, res, geom, rangeInfo );
-
-    const uint32_t localIndex = filter->ReserveSlot( geom, rangeInfo, slice.primitiveCount );
-
-    ShGeometryInstance geomInfo = BuildGeometryInstance(
-        info, geomFlags, materials,
-        res.baseVertexIndex,
-        res.baseIndexIndex,
-        res.vertexCount,
-        res.indexCount);
-
-    const uint32_t simpleIndex = geomInfoMgr->WriteGeomInfo( frameIndex, info.uniqueID, localIndex, geomFlags, geomInfo );
-
-    if( ( geomFlags & FT::CF_STATIC_NON_MOVABLE ) != 0 )
-    {
-        nonMovableGeneration = NextNonMovableGeneration();
-    }
-
-    TrackStaticMaterialDependencies( simpleIndex, info, materials, res.transformIndex );
-
-    return simpleIndex;
+    return FinalizeStaticGeometryUpload( frameIndex, info, materials, waterNormalsPreSmoothed, 1u, nullptr );
 }
 
 void VertexCollector::TrackStaticMaterialDependencies( uint32_t                               simpleIndex,
@@ -866,6 +919,9 @@ void VertexCollector::Reset()
     simpleIndexToTransformIndex.clear();
     pendingTexCoordUpdates.clear();
     localBounds.clear();
+    liquidWaveBuildResult = {};
+    liquidWaveGeomSlots.clear();
+    liquidWaveBaseToStride.clear();
 
     materialDependencies.clear();
 
@@ -1040,6 +1096,54 @@ void VertexCollector::UpdateTransform( uint32_t                     simpleIndex,
         simpleIndex, updateInfo.movableStaticUniqueID, updateInfo.transform );
 }
 
+uint32_t VertexCollector::GetLiquidWaveRingStride( uint32_t globalVertIndex, uint32_t& outRingCount ) const
+{
+    const auto lwIt = liquidWaveBaseToStride.find( globalVertIndex );
+    if( lwIt != liquidWaveBaseToStride.end() )
+    {
+        outRingCount = 3u;
+        return lwIt->second;
+    }
+    outRingCount = 1u;
+    return 0u;
+}
+
+void VertexCollector::UpdateTexCoordRing( uint32_t                     dstVertIndex,
+                                          const QrUpdateTexCoordsInfo& texCoordsInfo,
+                                          uint32_t                     geomFlags )
+{
+    bool        anyLayerUpdated = false;
+    ShVertex* const pDst        = &mappedVertexData[ dstVertIndex ];
+
+    for( uint32_t layer = 0; layer < 3; layer++ )
+    {
+        const float* const pSrc = static_cast< const float* >( texCoordsInfo.pTexCoordLayerData[ layer ] );
+        if( pSrc == nullptr )
+        {
+            continue;
+        }
+
+        anyLayerUpdated = true;
+        for( uint32_t i = 0; i < texCoordsInfo.vertexCount; i++ )
+        {
+            float* const pUv = layer == 0 ? pDst[ i ].texCoord
+                             : layer == 1 ? pDst[ i ].texCoordLayer1
+                                          : pDst[ i ].texCoordLayer2;
+            pUv[ 0 ]         = pSrc[ i * 2 + 0 ];
+            pUv[ 1 ]         = pSrc[ i * 2 + 1 ];
+        }
+    }
+
+    if( anyLayerUpdated )
+    {
+        pendingTexCoordUpdates.push_back( TexCoordUpdateRange{
+            .firstVertex        = dstVertIndex,
+            .vertexCount        = texCoordsInfo.vertexCount,
+            .preserveGpuNormals = ( geomFlags & GEOM_INST_FLAG_GENERATE_NORMALS ) != 0,
+        } );
+    }
+}
+
 void VertexCollector::UpdateTexCoords( uint32_t                     simpleIndex,
                                        const QrUpdateTexCoordsInfo& texCoordsInfo,
                                        bool                         isStatic )
@@ -1076,39 +1180,32 @@ void VertexCollector::UpdateTexCoords( uint32_t                     simpleIndex,
         return;
     }
 
-    ShVertex* const pDst = &mappedVertexData[ dstVertIndex ];
-    bool anyLayerUpdated = false;
+    uint32_t       ringCount  = 1u;
+    const uint32_t ringStride = GetLiquidWaveRingStride( globalVertIndex, ringCount );
 
-    for( uint32_t layer = 0; layer < 3; layer++ )
+    for( uint32_t r = 0u; r < ringCount; r++ )
     {
-        const float* const pSrc = static_cast< const float* >( texCoordsInfo.pTexCoordLayerData[ layer ] );
-
-        if( pSrc == nullptr )
-        {
-            continue;
-        }
-
-        anyLayerUpdated = true;
-
-        for( uint32_t i = 0; i < texCoordsInfo.vertexCount; i++ )
-        {
-            float* const pUv = layer == 0 ? pDst[ i ].texCoord
-                             : layer == 1 ? pDst[ i ].texCoordLayer1
-                                          : pDst[ i ].texCoordLayer2;
-
-            pUv[ 0 ] = pSrc[ i * 2 + 0 ];
-            pUv[ 1 ] = pSrc[ i * 2 + 1 ];
-        }
+        UpdateTexCoordRing( dstVertIndex + r * ringStride, texCoordsInfo, geomFlags );
     }
+}
 
-    if( anyLayerUpdated )
+void VertexCollector::SetLiquidWaveBuildResult( LiquidWaveBuildResult&& result )
+{
+    liquidWaveBuildResult = std::move( result );
+}
+
+bool VertexCollector::TryGetLiquidWaveGeomSlot( VertexCollectorFilterTypeFlags filter,
+                                                uint32_t                       filterGeomIndex,
+                                                LiquidWaveGeomSlotMeta&        outMeta ) const
+{
+    const uint64_t slotKey = ( uint64_t( filter ) << 32u ) | uint64_t( filterGeomIndex );
+    const auto it = liquidWaveGeomSlots.find( slotKey );
+    if( it == liquidWaveGeomSlots.end() )
     {
-        pendingTexCoordUpdates.push_back( TexCoordUpdateRange{
-            .firstVertex = dstVertIndex,
-            .vertexCount = texCoordsInfo.vertexCount,
-            .preserveGpuNormals = ( geomFlags & GEOM_INST_FLAG_GENERATE_NORMALS ) != 0,
-        } );
+        return false;
     }
+    outMeta = it->second;
+    return true;
 }
 
 const ShVertex *VertexCollector::GetStagingVertexData() const

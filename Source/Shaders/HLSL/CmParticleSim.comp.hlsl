@@ -21,6 +21,7 @@
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "GpuParticles.hlsli"
 #include "SurfaceStains.hlsli"
+#include "LiquidWaves.hlsli"
 
 struct ParticleSimParams_BT
 {
@@ -43,6 +44,8 @@ struct ParticleSimParams_BT
 [[vk::binding(9, 0)]] RWStructuredBuffer<uint> stainEventCounter;
 [[vk::binding(10, 0)]] RWStructuredBuffer<ShSurfaceStainEvent> stainEventBuffer;
 [[vk::binding(11, 0)]] RWStructuredBuffer<uint> screenHitCounters;
+[[vk::binding(12, 0)]] RWStructuredBuffer<uint> liquidWaveImpulseCounter;
+[[vk::binding(13, 0)]] RWStructuredBuffer<ShLiquidWaveImpulse> liquidWaveImpulseBuffer;
 
 [[vk::binding(0, DESC_SET_TLAS)]] RaytracingAccelerationStructure topLevelAS;
 
@@ -729,6 +732,52 @@ void advanceWithWorldCollision(
 
         const float hitDist = query.CommittedRayT();
         const float3 hitPos = pos + stepDir * hitDist;
+
+        const uint nonLavaFlags = GEOM_INST_FLAG_MEDIA_TYPE_WATER |
+                                  GEOM_INST_FLAG_MEDIA_TYPE_ACID |
+                                  GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
+                                  GEOM_INST_FLAG_PORTAL;
+        const bool hitOpaqueLava =
+            ((tr.geometryInstanceFlags & GEOM_INST_FLAG_TURB_WARP) != 0u) &&
+            ((tr.geometryInstanceFlags & nonLavaFlags) == 0u) &&
+            (abs(dot(N, worldUp)) >= 0.65);
+        if (hitOpaqueLava)
+        {
+            if (dot(vel, worldUp) < -0.15)
+            {
+                if ((simParams.counts.w & GPU_PARTICLE_SIM_FLAG_LIQUID_WAVES) != 0u)
+                {
+                    const float hitSpeed = length(vel);
+                    if (hitSpeed > 0.35)
+                    {
+                        uint waveIdx = 0u;
+                        InterlockedAdd(liquidWaveImpulseCounter[0], 1u, waveIdx);
+                        if (waveIdx < LIQUID_WAVE_MAX_GPU_IMPULSES)
+                        {
+                            ShLiquidWaveImpulse imp;
+                            imp.posAndRadius = float4(hitPos, clamp(curSize * 9.0, 0.42, 0.85));
+                            imp.velAndStrength = float4(
+                                vel,
+                                clamp(hitSpeed * 0.58 * max(curSize / 0.03, 0.75), 0.75, 2.30));
+                            imp.mediumFlagsAndPad = uint4(LIQUID_WAVE_MEDIUM_LAVA, LIQUID_WAVE_IMPULSE_RING_BIT, 0u, 0u);
+                            liquidWaveImpulseBuffer[waveIdx] = imp;
+                        }
+                    }
+                }
+                outKilled = true;
+                pos = hitPos;
+                break;
+            }
+
+            pos = hitPos + stepDir * 0.004;
+            remDt *= saturate(1.0 - hitDist / max(stepLen, 1e-5));
+            if (remDt <= 1e-5)
+            {
+                break;
+            }
+            continue;
+        }
+
         const bool isLiquidOrNonDecalSurface =
             (tr.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_WATER |
                                          GEOM_INST_FLAG_MEDIA_TYPE_ACID |
@@ -954,6 +1003,33 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
 
             if (prevKind == GPU_PARTICLE_MEDIUM_AIR && curMed.kind != GPU_PARTICLE_MEDIUM_AIR)
             {
+                if ((simParams.counts.w & GPU_PARTICLE_SIM_FLAG_LIQUID_WAVES) != 0u &&
+                    (curMed.kind == GPU_PARTICLE_MEDIUM_WATER ||
+                     curMed.kind == GPU_PARTICLE_MEDIUM_SLIME ||
+                     curMed.kind == GPU_PARTICLE_MEDIUM_LAVA))
+                {
+                    const float entrySpeed = length(vel);
+                    if (entrySpeed > 0.6)
+                    {
+                        uint waveIdx = 0u;
+                        InterlockedAdd(liquidWaveImpulseCounter[0], 1u, waveIdx);
+                        if (waveIdx < LIQUID_WAVE_MAX_GPU_IMPULSES)
+                        {
+                            const bool isLavaMed = (curMed.kind == GPU_PARTICLE_MEDIUM_LAVA);
+                            ShLiquidWaveImpulse imp;
+                            imp.posAndRadius = float4(
+                                pos,
+                                isLavaMed ? clamp(curSize * 9.0, 0.42, 0.85) : clamp(curSize * 5.0, 0.22, 0.50));
+                            imp.velAndStrength = float4(
+                                vel,
+                                isLavaMed
+                                    ? clamp(entrySpeed * 0.58 * max(curSize / 0.03, 0.75), 0.75, 2.30)
+                                    : clamp(entrySpeed * 0.16 * max(curSize / 0.03, 0.4), 0.12, 0.85));
+                            imp.mediumFlagsAndPad = uint4(curMed.kind, LIQUID_WAVE_IMPULSE_RING_BIT, 0u, 0u);
+                            liquidWaveImpulseBuffer[waveIdx] = imp;
+                        }
+                    }
+                }
                 if ((flags & GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION) != 0u)
                 {
                     const float3 worldUpInit = safeNormalize(simParams.worldUpAndDt.xyz);
