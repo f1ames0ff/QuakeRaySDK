@@ -17,11 +17,14 @@
 
 #pragma once
 
+#include <array>
+#include <memory>
 #include <span>
 #include <vector>
 
 #include "Buffer.h"
 #include "Common.h"
+#include "Generated/ShaderCommonC.h"
 #include "GeomInfoManager.h"
 #include "IMaterialDependency.h"
 #include "Material.h"
@@ -49,6 +52,13 @@ public:
         const std::shared_ptr<const VertexCollector> &src,
         const std::shared_ptr<MemoryAllocator> &allocator);
 
+    explicit VertexCollector(
+        HostMemoryTestTag,
+        VertexCollectorFilterTypeFlags filters,
+        std::shared_ptr<GeomInfoManager> geomInfoManager,
+        uint32_t maxVertexCount = 262144,
+        uint32_t maxIndexCount = 262144);
+
     ~VertexCollector() override;
 
     VertexCollector(const VertexCollector& other) = delete;
@@ -61,14 +71,26 @@ public:
     static ShGeometryInstance BuildGeometryInstance(
         const QrGeometryUploadInfo &info,
         VertexCollectorFilterTypeFlags geomFlags,
-        std::span<MaterialTextures, 3> materials,
+        std::span<const MaterialTextures, 3> materials,
         uint32_t baseVertexIndex,
         uint32_t baseIndexIndex,
         uint32_t vertexCount,
         uint32_t indexCount);
     uint32_t AddGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
-                         std::span<MaterialTextures, 3> materials,
+                         std::span<const MaterialTextures, 3> materials,
                          bool waterNormalsPreSmoothed = false);
+    static bool ShouldTrackLocalBounds(VertexCollectorFilterTypeFlags geomFlags) noexcept;
+    bool TryReserveDynamicGeometry(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        const rhi::DynamicDirtyLocalBounds *precomputedBounds,
+        DynamicGeometryReservation &outReservation);
+    void PopulateDynamicGeometry(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        std::span<const MaterialTextures, 3> materials,
+        const DynamicGeometryReservation &reservation,
+        bool waterNormalsPreSmoothed = false);
     void EndCollecting();
 
 
@@ -151,12 +173,32 @@ private:
     void AddMaterialDependency(uint32_t simpleIndex, uint32_t layer, uint32_t materialIndex);
     void TrackStaticMaterialDependencies(uint32_t simpleIndex,
                                          const QrGeometryUploadInfo &info,
-                                         std::span<MaterialTextures, 3> materials,
+                                         std::span<const MaterialTextures, 3> materials,
                                          uint32_t transformIndex);
 
     void InitFilters(VertexCollectorFilterTypeFlags flags);
 
     void AddFilter(VertexCollectorFilterTypeFlags filterGroup);
+    VertexCollectorFilter *GetFilterByFlags(VertexCollectorFilterTypeFlags type) const noexcept;
+    struct PreparedReservationSlice
+    {
+        DynamicGeometryReservation reservation = {};
+        uint32_t nextVertexCount = 0;
+        uint32_t nextIndexCount = 0;
+        uint32_t primitiveCount = 0;
+    };
+    bool TryPrepareGeometrySlice(
+        const VertexCollectorFilter *filter,
+        VertexCollectorFilterTypeFlags geomFlags,
+        const QrGeometryUploadInfo &info,
+        PreparedReservationSlice &outSlice) const noexcept;
+    void CommitPreparedGeometrySlice(const PreparedReservationSlice &slice) noexcept;
+    void BuildAsGeometryDescriptor(
+        VertexCollectorFilterTypeFlags geomFlags,
+        const QrGeometryUploadInfo &info,
+        const DynamicGeometryReservation &reservation,
+        VkAccelerationStructureGeometryKHR &outGeom,
+        VkAccelerationStructureBuildRangeInfoKHR &outRange) const noexcept;
     uint32_t PushGeometry(VertexCollectorFilterTypeFlags type, const VkAccelerationStructureGeometryKHR &geom);
     void PushPrimitiveCount(VertexCollectorFilterTypeFlags type, uint32_t primCount);
     void PushRangeInfo(VertexCollectorFilterTypeFlags type, const VkAccelerationStructureBuildRangeInfoKHR &rangeInfo);
@@ -195,8 +237,19 @@ private:
     uint32_t *mappedIndexData;
     VkTransformMatrixKHR *mappedTransformData;
 
+    VkDeviceSize vertexBufferByteSize = 0;
+    VkDeviceSize indexBufferByteSize = 0;
+    VkDeviceAddress vertexBufferBaseAddress = 0;
+    VkDeviceAddress indexBufferBaseAddress = 0;
+    VkDeviceAddress transformsBufferBaseAddress = 0;
+
+    std::unique_ptr<ShVertex[]> hostVertices;
+    std::unique_ptr<uint32_t[]> hostIndices;
+    std::unique_ptr<VkTransformMatrixKHR[]> hostTransforms;
+
     rgl::unordered_map<uint32_t, std::vector<MaterialRef>> materialDependencies;
     rgl::unordered_map<VertexCollectorFilterTypeFlags, std::shared_ptr<VertexCollectorFilter>> filters;
+    std::array<VertexCollectorFilter *, MAX_TOP_LEVEL_INSTANCE_COUNT> filtersById{};
 
     struct LocalBoundsEntry
     {

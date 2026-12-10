@@ -274,6 +274,11 @@ private:
     void LockSpatialFrame();
     void RecordHostWorldUp(const QrFloat3D &worldUp);
     bool TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding);
+    void UploadDynamicGeometryPrepared(const QrGeometryUploadInfo &info,
+                                       const float localMin[3],
+                                       const float localMax[3],
+                                       bool localInit,
+                                       bool waterNormalsPreSmoothed);
     void NotifyGpuParticlesStaticSceneChanged();
     void FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const;
     void PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);

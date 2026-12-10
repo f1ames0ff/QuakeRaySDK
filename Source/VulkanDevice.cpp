@@ -1139,7 +1139,10 @@ void VulkanDevice::GetSmokeRenderMode(QrSmokeRenderMode *pMode) const
 
 void VulkanDevice::LockSpatialFrame()
 {
-    spatialFrameLocked.store(true, std::memory_order_release);
+    if (!spatialFrameLocked.load(std::memory_order_relaxed))
+    {
+        spatialFrameLocked.store(true, std::memory_order_release);
+    }
 }
 
 VkCommandBuffer VulkanDevice::BeginFrame(const QrStartFrameInfo &startInfo)
@@ -3330,56 +3333,11 @@ static void ValidateGeometryFlagsAndPortal(const QrGeometryUploadInfo &info, boo
     }
 }
 
-bool VulkanDevice::TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding)
+namespace
 {
-    using namespace std::string_literals;
 
-    if (uploadInfo.instancedMeshKey == 0 ||
-        uploadInfo.geomType != QR_GEOMETRY_TYPE_DYNAMIC ||
-        (uploadInfo.flags & QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT) != 0 ||
-        reversesWinding)
-    {
-        return false;
-    }
-
-    UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
-
-    if (scene->DoesUniqueIDExist(uploadInfo.uniqueID))
-    {
-        if (scene->DoesDynamicUniqueIDExist(uploadInfo.uniqueID))
-        {
-            return true;
-        }
-        throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(uploadInfo.uniqueID) + " already exists");
-    }
-
-    LockSpatialFrame();
-
-    QrGeometryUploadInfo hitInfo = uploadInfo;
-    if (!spatialFrame.IsIdentity())
-    {
-        hitInfo.transform = SpatialTransform(spatialFrame, uploadInfo.transform);
-    }
-
-    if (scene->TryUploadInstancedCached(currentFrameState.GetFrameIndex(), hitInfo))
-    {
-        return true;
-    }
-
-    QrGeometryUploadInfo converted;
-    const QrGeometryUploadInfo &missInfo = !spatialFrame.IsIdentity()
-        ? (converted = spatialFrame.Geometry(uploadInfo), converted)
-        : uploadInfo;
-
-    return scene->TryUploadInstanced(currentFrameState.GetFrameIndex(), missInfo);
-}
-
-void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
+void ValidateGeometryUploadArgs(const QrGeometryUploadInfo *uploadInfo, bool allowGeometryWithSkyFlag)
 {
-    statsApiCallsGeometry.fetch_add(1, std::memory_order_relaxed);
-
-    using namespace std::string_literals;
-
     if (uploadInfo == nullptr)
     {
         throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
@@ -3403,6 +3361,176 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
     }
 
     ValidateGeometryFlagsAndPortal(*uploadInfo, allowGeometryWithSkyFlag);
+}
+
+void ValidateRasterizedPipelineStates(const QrRasterizedGeometryUploadInfo &info)
+{
+    const uint32_t particleFlags =
+        QR_RASTERIZED_GEOMETRY_STATE_PARTICLE | QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+
+    if (info.renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT &&
+        (info.pipelineState & (QR_RASTERIZED_GEOMETRY_STATE_SMOKE | particleFlags)) != 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT,
+                          "Smoke and particle states are only valid for DEFAULT rasterized geometry");
+    }
+
+    if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0 &&
+        (info.pipelineState & particleFlags) != 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT,
+                          "SMOKE and PARTICLE raster states are mutually exclusive");
+    }
+
+    const uint32_t depthFlags =
+        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
+    if (info.renderType == QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN &&
+        (info.pipelineState & depthFlags) != 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "SWAPCHAIN rasterized geometry cannot use depth state");
+    }
+}
+
+void ValidateRasterizedUploadArgs(const QrRasterizedGeometryUploadInfo *pUploadInfo)
+{
+    if (pUploadInfo == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    if (pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT &&
+        pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN &&
+        pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SKY)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Incorrect render type of rasterized geometry");
+    }
+
+    if (pUploadInfo->pVertices == nullptr || pUploadInfo->vertexCount == 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Vertex data / count is null");
+    }
+
+    const bool hasIndices = pUploadInfo->pIndices != nullptr;
+    const bool hasIndexCount = pUploadInfo->indexCount != 0;
+    if (hasIndices != hasIndexCount)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Index data / count must be both not null or null");
+    }
+
+    ValidateRasterizedPipelineStates(*pUploadInfo);
+}
+
+} // namespace
+
+bool VulkanDevice::TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding)
+{
+    using namespace std::string_literals;
+
+    if (uploadInfo.instancedMeshKey == 0 ||
+        uploadInfo.geomType != QR_GEOMETRY_TYPE_DYNAMIC ||
+        (uploadInfo.flags & QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT) != 0 ||
+        reversesWinding ||
+        ShouldSmoothWaterGeometry(uploadInfo))
+    {
+        return false;
+    }
+
+    const uint32_t frameIndex = currentFrameState.GetFrameIndex();
+    const std::array<MaterialTextures, 3> layerMaterials =
+        scene->GetASManager()->ResolveLayerMaterials(uploadInfo.geomMaterial);
+
+    QrGeometryUploadInfo hitInfo = uploadInfo;
+    if (!spatialFrame.IsIdentity())
+    {
+        hitInfo.transform = SpatialTransform(spatialFrame, uploadInfo.transform);
+    }
+
+    ASManager::InstancedGeometryReservation reservation = {};
+    const QrGeometryUploadInfo *resolvedInfo = &hitInfo;
+    QrGeometryUploadInfo missInfo = {};
+
+    {
+        UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
+
+        if (scene->DoesUniqueIDExist(uploadInfo.uniqueID))
+        {
+            if (scene->DoesDynamicUniqueIDExist(uploadInfo.uniqueID))
+            {
+                return true;
+            }
+            throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(uploadInfo.uniqueID) + " already exists");
+        }
+
+        LockSpatialFrame();
+
+        if (!scene->TryReserveInstancedUpload(frameIndex, hitInfo, false, reservation))
+        {
+            missInfo = !spatialFrame.IsIdentity() ? spatialFrame.Geometry(uploadInfo) : uploadInfo;
+            if (!scene->TryReserveInstancedUpload(frameIndex, missInfo, true, reservation))
+            {
+                return false;
+            }
+            resolvedInfo = &missInfo;
+        }
+    }
+
+    scene->PopulateInstancedUpload(frameIndex, *resolvedInfo, layerMaterials, reservation);
+    return true;
+}
+
+void VulkanDevice::UploadDynamicGeometryPrepared(const QrGeometryUploadInfo &info,
+                                                 const float localMin[3],
+                                                 const float localMax[3],
+                                                 bool localInit,
+                                                 bool waterNormalsPreSmoothed)
+{
+    using namespace std::string_literals;
+
+    Scene::DynamicUploadBounds dynamicBounds = {};
+    dynamicBounds.localInit = localInit;
+    std::memcpy(dynamicBounds.localMin, localMin, sizeof(dynamicBounds.localMin));
+    std::memcpy(dynamicBounds.localMax, localMax, sizeof(dynamicBounds.localMax));
+
+    const VertexCollectorFilterTypeFlags geomFlags = VertexCollectorFilterTypeFlags_GetForGeometry(info);
+    if (VertexCollector::ShouldTrackLocalBounds(geomFlags) && info.vertexCount != 0u)
+    {
+        dynamicBounds.localDirtyBounds = rhi::ComputeDynamicDirtyLocalBounds(info.pVertices, info.vertexCount);
+    }
+
+    const std::array<MaterialTextures, 3> layerMaterials =
+        scene->GetASManager()->ResolveLayerMaterials(info.geomMaterial);
+    const uint32_t frameIndex = currentFrameState.GetFrameIndex();
+
+    DynamicGeometryReservation reservation = {};
+    {
+        UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
+
+        if (scene->DoesUniqueIDExist(info.uniqueID))
+        {
+            if (scene->DoesDynamicUniqueIDExist(info.uniqueID))
+            {
+                return;
+            }
+            throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(info.uniqueID) + " already exists");
+        }
+
+        LockSpatialFrame();
+
+        if (!scene->TryReserveDynamicUpload(frameIndex, info, dynamicBounds, reservation))
+        {
+            return;
+        }
+    }
+
+    scene->PopulateDynamicUpload(frameIndex, info, layerMaterials, reservation, waterNormalsPreSmoothed);
+}
+
+void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
+{
+    statsApiCallsGeometry.fetch_add(1, std::memory_order_relaxed);
+    ValidateGeometryUploadArgs(uploadInfo, allowGeometryWithSkyFlag);
+
+    using namespace std::string_literals;
 
     const bool reversesWinding = spatialFrame.ReversesWinding(uploadInfo->transform);
     if (TryUploadInstancedGeometry(*uploadInfo, reversesWinding))
@@ -3461,15 +3589,16 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
 
     const bool waterNormalsPreSmoothed = PreparePreLockWaterSmoothing(uploadInfo, converted, convertedVertices);
 
+    if (uploadInfo->geomType == QR_GEOMETRY_TYPE_DYNAMIC)
+    {
+        UploadDynamicGeometryPrepared(*uploadInfo, localMin, localMax, localInit, waterNormalsPreSmoothed);
+        return;
+    }
+
     UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
 
     if (scene->DoesUniqueIDExist(uploadInfo->uniqueID))
     {
-        if (uploadInfo->geomType == QR_GEOMETRY_TYPE_DYNAMIC && scene->DoesDynamicUniqueIDExist(uploadInfo->uniqueID))
-        {
-            return;
-        }
-
         throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(uploadInfo->uniqueID) + " already exists");
     }
 
@@ -3526,56 +3655,8 @@ void VulkanDevice::UpdateGeometryTexCoords(const QrUpdateTexCoordsInfo *updateIn
 void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo *pUploadInfo,
                                                 const float *pViewProjection, const QrViewport *pViewport)
 {
-    UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
     statsApiCallsRasterized.fetch_add(1, std::memory_order_relaxed);
-
-    if (pUploadInfo == nullptr)
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
-    }
-
-    if (pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT &&
-        pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN &&
-        pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SKY)
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "Incorrect render type of rasterized geometry");
-    }
-
-    if (pUploadInfo->pVertices == nullptr || pUploadInfo->vertexCount == 0)
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "Vertex data / count is null");
-    }
-
-    if ((pUploadInfo->pIndices == nullptr && pUploadInfo->indexCount != 0) ||
-        (pUploadInfo->pIndices != nullptr && pUploadInfo->indexCount == 0))
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "Index data / count must be both not null or null");
-    }
-
-    const uint32_t particleFlags =
-        QR_RASTERIZED_GEOMETRY_STATE_PARTICLE | QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
-
-    if (pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT &&
-        (pUploadInfo->pipelineState &
-         (QR_RASTERIZED_GEOMETRY_STATE_SMOKE | particleFlags)) != 0)
-    {
-        throw QrException(QR_WRONG_ARGUMENT,
-                          "Smoke and particle states are only valid for DEFAULT rasterized geometry");
-    }
-
-    if ((pUploadInfo->pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0 &&
-        (pUploadInfo->pipelineState & particleFlags) != 0)
-    {
-        throw QrException(QR_WRONG_ARGUMENT,
-                          "SMOKE and PARTICLE raster states are mutually exclusive");
-    }
-
-    if (pUploadInfo->renderType == QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN &&
-        (pUploadInfo->pipelineState &
-         (QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE)) != 0)
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "SWAPCHAIN rasterized geometry cannot use depth state");
-    }
+    ValidateRasterizedUploadArgs(pUploadInfo);
 
     // An upload outside a started frame cannot be drawn -- the collector is
     // reset when the next frame starts -- so it is dropped here instead of
@@ -3583,12 +3664,16 @@ void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo
     // and with it any draw producing uploads, running).
     if (!currentFrameState.WasFrameStarted())
     {
-        if (!printedRasterUploadWithoutFrame)
+        UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
+        if (!currentFrameState.WasFrameStarted())
         {
-            printedRasterUploadWithoutFrame = true;
-            Print("RHI: rasterized geometry uploaded outside a frame was dropped; the renderer is not drawing (minimized?)");
+            if (!printedRasterUploadWithoutFrame)
+            {
+                printedRasterUploadWithoutFrame = true;
+                Print("RHI: rasterized geometry uploaded outside a frame was dropped; the renderer is not drawing (minimized?)");
+            }
+            return;
         }
-        return;
     }
 
     if (pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN)
@@ -3600,6 +3685,8 @@ void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo
     float convertedViewProjection[16] = {};
     thread_local std::vector<QrVertex> convertedVertices;
     thread_local std::vector<uint32_t> convertedIndices;
+    convertedVertices.clear();
+    convertedIndices.clear();
 
     const bool spatialRenderType =
         pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN;
@@ -3675,6 +3762,12 @@ void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo
         pUploadInfo = &converted;
     }
 
+    UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
+    if (!currentFrameState.WasFrameStarted())
+    {
+        return;
+    }
+
     if (!rasterizedDataCollector->AddGeometry(currentFrameState.GetFrameIndex(), *pUploadInfo, pViewProjection, pViewport))
     {
         if (!printedRasterOverflow)
@@ -3687,8 +3780,7 @@ void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo
 
 QrResult VulkanDevice::UploadParticles(const QrParticleUploadInfo *pUploadInfo)
 {
-    UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
-    statsApiCallsRasterized++;
+    statsApiCallsRasterized.fetch_add(1, std::memory_order_relaxed);
 
     if (pUploadInfo == nullptr)
     {
@@ -3702,18 +3794,23 @@ QrResult VulkanDevice::UploadParticles(const QrParticleUploadInfo *pUploadInfo)
 
     if (!currentFrameState.WasFrameStarted())
     {
-        if (!printedRasterUploadWithoutFrame)
+        UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
+        if (!currentFrameState.WasFrameStarted())
         {
-            printedRasterUploadWithoutFrame = true;
-            Print("RHI: particle points uploaded outside a frame were dropped; the renderer is not drawing (minimized?)");
+            if (!printedRasterUploadWithoutFrame)
+            {
+                printedRasterUploadWithoutFrame = true;
+                Print("RHI: particle points uploaded outside a frame were dropped; the renderer is not drawing (minimized?)");
+            }
+            return QR_SUCCESS;
         }
-        return QR_SUCCESS;
     }
 
     LockSpatialFrame();
 
     QrParticleUploadInfo converted = *pUploadInfo;
     thread_local std::vector<QrParticlePoint> convertedPoints;
+    convertedPoints.clear();
 
     if (!spatialFrame.IsIdentity())
     {
@@ -3728,6 +3825,12 @@ QrResult VulkanDevice::UploadParticles(const QrParticleUploadInfo *pUploadInfo)
         converted.viewRight = SpatialDirection(spatialFrame, pUploadInfo->viewRight);
         converted.viewUp = SpatialDirection(spatialFrame, pUploadInfo->viewUp);
         pUploadInfo = &converted;
+    }
+
+    UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
+    if (!currentFrameState.WasFrameStarted())
+    {
+        return QR_SUCCESS;
     }
 
     if (!rasterizedDataCollector->AddParticles(currentFrameState.GetFrameIndex(), *pUploadInfo))

@@ -1230,6 +1230,10 @@ QRAPI QrResult QRCONV qrUploadSpotLight(
     QrInstance                          qrInstance,
     const QrSpotLightUploadInfo         *pUploadInfo);
 
+#define QR_MAX_DEFERRED_LIGHT_UPLOAD_SLOTS 64
+
+/* Valid slot indices are [0, QR_MAX_DEFERRED_LIGHT_UPLOAD_SLOTS - 1]. Each active slot is owned
+   by at most one thread concurrently until qrEndDeferredLightUploads or qrFlushDeferredLightUploads. */
 QRAPI QrResult QRCONV qrBeginDeferredLightUploads(
     QrInstance                          qrInstance,
     uint32_t                            slot);

@@ -60,7 +60,7 @@ qray::Scene::~Scene()
 
 void qray::Scene::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameIndex)
 {
-    dynamicUniqueIDToSimpleIndex.clear();
+    dynamicUniqueIDToSimpleIndex.ResetForNextGeneration();
 
     geomInfoMgr->PrepareForFrame(frameIndex);
     lightManager->PrepareForFrame(cmd, frameIndex);
@@ -106,49 +106,88 @@ bool qray::Scene::Upload(uint32_t frameIndex, const QrGeometryUploadInfo &upload
     return UploadWithBounds(frameIndex, uploadInfo, localInit, localMin, localMax);
 }
 
-bool qray::Scene::TryUploadInstancedImpl(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo, bool allowCacheMiss)
+void qray::Scene::MergeWorldBounds(const float localMin[3], const float localMax[3]) noexcept
+{
+    if (!aabbInitialized)
+    {
+        aabbInitialized = true;
+        std::copy(localMin, localMin + 3, aabbMin);
+        std::copy(localMax, localMax + 3, aabbMax);
+    }
+    else
+    {
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            aabbMin[axis] = std::min(aabbMin[axis], localMin[axis]);
+            aabbMax[axis] = std::max(aabbMax[axis], localMax[axis]);
+        }
+    }
+}
+
+void qray::Scene::MergeInstancedBounds(
+    const QrTransform &transform, const float localMin[3], const float localMax[3]) noexcept
+{
+    for (uint32_t corner = 0; corner < 8; corner++)
+    {
+        const float lx = (corner & 1u) ? localMax[0] : localMin[0];
+        const float ly = (corner & 2u) ? localMax[1] : localMin[1];
+        const float lz = (corner & 4u) ? localMax[2] : localMin[2];
+        const auto &m = transform.matrix;
+        const float wx = m[0][0] * lx + m[0][1] * ly + m[0][2] * lz + m[0][3];
+        const float wy = m[1][0] * lx + m[1][1] * ly + m[1][2] * lz + m[1][3];
+        const float wz = m[2][0] * lx + m[2][1] * ly + m[2][2] * lz + m[2][3];
+        const float pt[3] = { wx, wy, wz };
+        MergeWorldBounds(pt, pt);
+    }
+}
+
+bool qray::Scene::TryReserveInstancedUpload(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &uploadInfo,
+    bool allowCacheMiss,
+    ASManager::InstancedGeometryReservation &outReservation)
 {
     if (isRecordingStatic)
     {
         throw QrException(QR_WRONG_FUNCTION_CALL, "Dynamic geometry must not be uploaded between qrStartNewScene and qrSubmitStaticGeometries calls");
     }
 
-    float localMin[3] = {};
-    float localMax[3] = {};
-    if (!asManager->TryAddInstancedGeometry(frameIndex, uploadInfo, allowCacheMiss, localMin, localMax))
+    if (!asManager->TryReserveInstancedGeometry(frameIndex, uploadInfo, allowCacheMiss, outReservation))
     {
         return false;
     }
 
-    for (uint32_t corner = 0; corner < 8; corner++)
+    MergeInstancedBounds(uploadInfo.transform, outReservation.localMin, outReservation.localMax);
+
+    bool insertedNew = false;
+    const bool inserted = dynamicUniqueIDToSimpleIndex.TryInsertOrAssign(
+        uploadInfo.uniqueID, UINT32_MAX, &insertedNew);
+    assert(inserted && insertedNew);
+    (void)inserted;
+    (void)insertedNew;
+    return true;
+}
+
+void qray::Scene::PopulateInstancedUpload(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &uploadInfo,
+    std::span<const MaterialTextures, 3> materials,
+    const ASManager::InstancedGeometryReservation &reservation)
+{
+    asManager->PopulateInstancedGeometry(frameIndex, uploadInfo, materials, reservation);
+}
+
+bool qray::Scene::TryUploadInstancedImpl(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo, bool allowCacheMiss)
+{
+    ASManager::InstancedGeometryReservation reservation = {};
+    if (!TryReserveInstancedUpload(frameIndex, uploadInfo, allowCacheMiss, reservation))
     {
-        const float lx = (corner & 1u) ? localMax[0] : localMin[0];
-        const float ly = (corner & 2u) ? localMax[1] : localMin[1];
-        const float lz = (corner & 4u) ? localMax[2] : localMin[2];
-        const auto &m = uploadInfo.transform.matrix;
-        const float wx = m[0][0] * lx + m[0][1] * ly + m[0][2] * lz + m[0][3];
-        const float wy = m[1][0] * lx + m[1][1] * ly + m[1][2] * lz + m[1][3];
-        const float wz = m[2][0] * lx + m[2][1] * ly + m[2][2] * lz + m[2][3];
-        const float pt[3] = { wx, wy, wz };
-        if (!aabbInitialized)
-        {
-            aabbInitialized = true;
-            std::copy(pt, pt + 3, aabbMin);
-            std::copy(pt, pt + 3, aabbMax);
-        }
-        else
-        {
-            for (int axis = 0; axis < 3; ++axis)
-            {
-                aabbMin[axis] = std::min(aabbMin[axis], pt[axis]);
-                aabbMax[axis] = std::max(aabbMax[axis], pt[axis]);
-            }
-        }
+        return false;
     }
 
-    const auto inserted = dynamicUniqueIDToSimpleIndex.insert_or_assign(uploadInfo.uniqueID, UINT32_MAX);
-    assert(inserted.second);
-    (void)inserted;
+    const std::array<MaterialTextures, 3> materials =
+        asManager->ResolveLayerMaterials(uploadInfo.geomMaterial);
+    PopulateInstancedUpload(frameIndex, uploadInfo, materials, reservation);
     return true;
 }
 
@@ -167,28 +206,53 @@ void qray::Scene::ResetInstancedMeshes()
     asManager->ResetInstancedMeshes();
 }
 
+bool qray::Scene::TryReserveDynamicUpload(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &uploadInfo,
+    const DynamicUploadBounds &bounds,
+    DynamicGeometryReservation &outReservation)
+{
+    if (isRecordingStatic)
+    {
+        throw QrException(QR_WRONG_FUNCTION_CALL, "Dynamic geometry must not be uploaded between qrStartNewScene and qrSubmitStaticGeometries calls");
+    }
+
+    if (bounds.localInit)
+    {
+        MergeWorldBounds(bounds.localMin, bounds.localMax);
+    }
+
+    const rhi::DynamicDirtyLocalBounds *pDirty =
+        bounds.localDirtyBounds.valid ? &bounds.localDirtyBounds : nullptr;
+    if (!asManager->TryReserveDynamicGeometry(frameIndex, uploadInfo, pDirty, outReservation))
+    {
+        return false;
+    }
+
+    bool insertedNew = false;
+    const bool inserted = dynamicUniqueIDToSimpleIndex.TryInsertOrAssign(
+        uploadInfo.uniqueID, outReservation.simpleIndex, &insertedNew);
+    assert(inserted && insertedNew);
+    (void)inserted;
+    (void)insertedNew;
+    return true;
+}
+
+void qray::Scene::PopulateDynamicUpload(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &uploadInfo,
+    std::span<const MaterialTextures, 3> materials,
+    const DynamicGeometryReservation &reservation,
+    bool waterNormalsPreSmoothed)
+{
+    asManager->PopulateDynamicGeometry(
+        frameIndex, uploadInfo, materials, reservation, waterNormalsPreSmoothed);
+}
+
 bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
                                    bool localInit, const float localMin[3], const float localMax[3],
                                    bool waterNormalsPreSmoothed)
 {
-    if (localInit)
-    {
-        if (!aabbInitialized)
-        {
-            aabbInitialized = true;
-            std::copy(localMin, localMin + 3, aabbMin);
-            std::copy(localMax, localMax + 3, aabbMax);
-        }
-        else
-        {
-            for (int axis = 0; axis < 3; ++axis)
-            {
-                aabbMin[axis] = std::min(aabbMin[axis], localMin[axis]);
-                aabbMax[axis] = std::max(aabbMax[axis], localMax[axis]);
-            }
-        }
-    }
-
     if (uploadInfo.geomType == QR_GEOMETRY_TYPE_DYNAMIC)
     {
         if (isRecordingStatic)
@@ -196,18 +260,31 @@ bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadIn
             throw QrException(QR_WRONG_FUNCTION_CALL, "Dynamic geometry must not be uploaded between qrStartNewScene and qrSubmitStaticGeometries calls");
         }
 
+        if (localInit)
+        {
+            MergeWorldBounds(localMin, localMax);
+        }
+
         const uint32_t simpleIndex = asManager->AddDynamicGeometry(frameIndex, uploadInfo, waterNormalsPreSmoothed);
 
         if (simpleIndex != UINT32_MAX)
         {
-            const auto inserted = dynamicUniqueIDToSimpleIndex.insert_or_assign(uploadInfo.uniqueID, simpleIndex);
-            assert(inserted.second);
+            bool insertedNew = false;
+            const bool inserted = dynamicUniqueIDToSimpleIndex.TryInsertOrAssign(
+                uploadInfo.uniqueID, simpleIndex, &insertedNew);
+            assert(inserted && insertedNew);
             (void)inserted;
+            (void)insertedNew;
             return true;
         }
     }
     else
     {
+        if (localInit)
+        {
+            MergeWorldBounds(localMin, localMax);
+        }
+
         if (!isRecordingStatic)
         {
             throw QrException(QR_WRONG_FUNCTION_CALL, "Submitting static geometry is only allowed between qrStartNewScene and qrSubmitStaticGeometries calls");
@@ -331,6 +408,7 @@ void qray::Scene::StartNewStatic()
     lightManager->Reset();
 
     staticUniqueIDToSimpleIndex.clear();
+    dynamicUniqueIDToSimpleIndex.ResetForNextGeneration();
     isMovableSimpleIndex.clear();
 }
 
@@ -353,12 +431,12 @@ bool qray::Scene::DoesUniqueIDExist(uint64_t uniqueID) const
 {
     return
         staticUniqueIDToSimpleIndex.find(uniqueID) != staticUniqueIDToSimpleIndex.end() ||
-        dynamicUniqueIDToSimpleIndex.find(uniqueID) != dynamicUniqueIDToSimpleIndex.end();
+        dynamicUniqueIDToSimpleIndex.Contains(uniqueID);
 }
 
 bool qray::Scene::DoesDynamicUniqueIDExist(uint64_t uniqueID) const
 {
-    return dynamicUniqueIDToSimpleIndex.find(uniqueID) != dynamicUniqueIDToSimpleIndex.end();
+    return dynamicUniqueIDToSimpleIndex.Contains(uniqueID);
 }
 
 bool qray::Scene::TryGetStaticSimpleIndex(uint64_t uniqueID, uint32_t *result) const

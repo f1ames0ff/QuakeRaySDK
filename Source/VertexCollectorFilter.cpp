@@ -80,6 +80,24 @@ void VertexCollectorFilter::PushRangeInfo(
     asBuildRangeInfos.push_back(rangeInfo);
 }
 
+uint32_t VertexCollectorFilter::ReserveSlot(
+    const VkAccelerationStructureGeometryKHR &geom,
+    const VkAccelerationStructureBuildRangeInfoKHR &rangeInfo,
+    uint32_t primCount)
+{
+    assert(asGeometries.size() == primitiveCounts.size());
+    assert(asGeometries.size() == asBuildRangeInfos.size());
+
+    const uint32_t localIndex = (uint32_t)asGeometries.size();
+    assert(localIndex < VertexCollectorFilterTypeFlags_GetAmountInGlobalArray(filter));
+
+    asGeometries.push_back(geom);
+    primitiveCounts.push_back(primCount);
+    asBuildRangeInfos.push_back(rangeInfo);
+
+    return localIndex;
+}
+
 VertexCollectorFilterTypeFlags VertexCollectorFilter::GetFilter() const
 {
     return filter;
