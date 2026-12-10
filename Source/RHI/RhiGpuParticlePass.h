@@ -184,6 +184,8 @@ public:
         uint32_t mediumVolumeCount = 0u;
         nvrhi::IBuffer *pStainCountersBuffer = nullptr;
         nvrhi::IBuffer *pStainEventBuffer = nullptr;
+        nvrhi::IBuffer *pWaveImpulseCounterBuffer = nullptr;
+        nvrhi::IBuffer *pWaveImpulseBuffer = nullptr;
         float dt = 0.0f;
         float time = 0.0f;
         float worldUp[3] = { 0.0f, 0.0f, 1.0f };
@@ -297,6 +299,8 @@ private:
         nvrhi::IBuffer *vertexDataRefs[8] = {};
         nvrhi::IBuffer *simStainCountersRef = nullptr;
         nvrhi::IBuffer *simStainEventRef = nullptr;
+        nvrhi::IBuffer *simWaveCountersRef = nullptr;
+        nvrhi::IBuffer *simWaveImpulsesRef = nullptr;
         nvrhi::IBuffer *drawUniformRef = nullptr;
         nvrhi::rt::IAccelStruct *drawTlasRef = nullptr;
         nvrhi::IBuffer *drawTonemappingRef = nullptr;
@@ -427,6 +431,8 @@ private:
     nvrhi::BufferHandle dummyTonemappingBuffer;
     nvrhi::BufferHandle dummyStainCountersBuffer;
     nvrhi::BufferHandle dummyStainEventBuffer;
+    nvrhi::BufferHandle dummyWaveImpulseCounterBuffer;
+    nvrhi::BufferHandle dummyWaveImpulseBuffer;
 
     std::array<bool, MAX_VECTOR_FIELD_SLOTS> slotInUse = {};
     std::vector<uint16_t> atlasCpu;

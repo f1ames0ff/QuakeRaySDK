@@ -49,6 +49,7 @@ constexpr const char *FLUID_RESOLVE_FRAG_SHADER_NAME = "RsGpuFluidResolve.frag.s
 constexpr uint32_t FLUID_BUCKET_INDEX = 6u;
 constexpr uint32_t SIM_FLAG_ENABLE_COLLISION = 1u << 0;
 constexpr uint32_t SIM_FLAG_INVALIDATE_STATIC_ATTACH = 1u << 1;
+constexpr uint32_t SIM_FLAG_LIQUID_WAVES = 1u << 2;
 
 constexpr uint32_t kInitialIndirectArgs[RhiGpuParticlePass::DRAW_BUCKET_COUNT * 4u] = {
     6u,  0u, 0u, 0u,
@@ -863,6 +864,8 @@ bool RhiGpuParticlePass::CreateLayouts()
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(9));
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(10));
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(11));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(12));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(13));
         simLayout = device->createBindingLayout(d);
     }
     {
@@ -1003,6 +1006,12 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
     dummyStainEventBuffer = CreateStructuredBuffer(
         device, 80u, 80u, true, false,
         nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle dummyStainEvents");
+    dummyWaveImpulseCounterBuffer = CreateStructuredBuffer(
+        device, 16u, sizeof(uint32_t), true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle dummyWaveCounters");
+    dummyWaveImpulseBuffer = CreateStructuredBuffer(
+        device, 48u, 48u, true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle dummyWaveImpulses");
 
     atlasCpu.assign(size_t(VECTOR_FIELD_BRICK_RES) * VECTOR_FIELD_BRICK_RES * VECTOR_FIELD_ATLAS_DEPTH * 4u, 0u);
     atlasDirty = true;
@@ -1014,7 +1023,8 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
            dummyZeroTexture != nullptr && dummyZeroUintTexture != nullptr &&
            dummyZeroCubeTexture != nullptr &&
            dummySampler != nullptr && dummyTonemappingBuffer != nullptr &&
-           dummyStainCountersBuffer != nullptr && dummyStainEventBuffer != nullptr;
+           dummyStainCountersBuffer != nullptr && dummyStainEventBuffer != nullptr &&
+           dummyWaveImpulseCounterBuffer != nullptr && dummyWaveImpulseBuffer != nullptr;
 }
 
 uint32_t RhiGpuParticlePass::AllocateVectorFieldSlot(const std::vector<uint16_t> &brickHalfRgba)
@@ -1163,8 +1173,17 @@ bool RhiGpuParticlePass::EnsureSimMainSet(FrameResources &slot, const SimInputs 
         inputs.pStainCountersBuffer != nullptr ? inputs.pStainCountersBuffer : dummyStainCountersBuffer.Get();
     nvrhi::IBuffer *stainEventsBuf =
         inputs.pStainEventBuffer != nullptr ? inputs.pStainEventBuffer : dummyStainEventBuffer.Get();
+    nvrhi::IBuffer *waveCountersBuf =
+        inputs.pWaveImpulseCounterBuffer != nullptr
+            ? inputs.pWaveImpulseCounterBuffer
+            : dummyWaveImpulseCounterBuffer.Get();
+    nvrhi::IBuffer *waveImpulsesBuf =
+        inputs.pWaveImpulseBuffer != nullptr
+            ? inputs.pWaveImpulseBuffer
+            : dummyWaveImpulseBuffer.Get();
     if (slot.simSet == nullptr || slot.simStainCountersRef != stainCountersBuf ||
-        slot.simStainEventRef != stainEventsBuf)
+        slot.simStainEventRef != stainEventsBuf || slot.simWaveCountersRef != waveCountersBuf ||
+        slot.simWaveImpulsesRef != waveImpulsesBuf)
     {
         if (slot.simSet != nullptr && frameContext != nullptr)
         {
@@ -1183,9 +1202,13 @@ bool RhiGpuParticlePass::EnsureSimMainSet(FrameResources &slot, const SimInputs 
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(9, stainCountersBuf));
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(10, stainEventsBuf));
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(11, slot.screenHitCounterBuffer));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(12, waveCountersBuf));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(13, waveImpulsesBuf));
         slot.simSet = device->createBindingSet(d, simLayout);
         slot.simStainCountersRef = stainCountersBuf;
         slot.simStainEventRef = stainEventsBuf;
+        slot.simWaveCountersRef = waveCountersBuf;
+        slot.simWaveImpulsesRef = waveImpulsesBuf;
     }
     return slot.simSet != nullptr;
 }
@@ -1495,6 +1518,10 @@ void RhiGpuParticlePass::BuildSimParams(const SimInputs &inputs, uint32_t active
     if (pendingStaticAttachInvalidate)
     {
         simFlags |= SIM_FLAG_INVALIDATE_STATIC_ATTACH;
+    }
+    if (inputs.pWaveImpulseCounterBuffer != nullptr && inputs.pWaveImpulseBuffer != nullptr)
+    {
+        simFlags |= SIM_FLAG_LIQUID_WAVES;
     }
     outParams.counts[3] = simFlags;
 
@@ -2359,6 +2386,8 @@ void RhiGpuParticlePass::ReleaseTargets()
     dummyTonemappingBuffer = nullptr;
     dummyStainCountersBuffer = nullptr;
     dummyStainEventBuffer = nullptr;
+    dummyWaveImpulseCounterBuffer = nullptr;
+    dummyWaveImpulseBuffer = nullptr;
     spawnShader = nullptr;
     simShader = nullptr;
     shatterShader = nullptr;

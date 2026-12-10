@@ -282,6 +282,11 @@ QrResult qrSpawnLiquidSplash(QrInstance, const QrLiquidSplashInfo *)
     return QR_SUCCESS;
 }
 
+QrResult qrAddLiquidWaveImpulse(QrInstance, const QrLiquidWaveImpulseInfo *)
+{
+    return QR_SUCCESS;
+}
+
 uint32_t qrBuildLiquidSplashBursts(const QrLiquidSplashInfo *,
                                    const QrFloat3D *,
                                    uint32_t,

@@ -20,10 +20,13 @@
 #include "ASManager.h"
 #include "FlatUidTable.h"
 #include "LightManager.h"
+#include "LiquidWaveMesh.h"
 #include "VertexPreprocessing.h"
 
 #include <atomic>
 #include <cstdint>
+#include <unordered_set>
+#include <vector>
 
 namespace qray
 {
@@ -98,7 +101,7 @@ void EndDeferredLightUploads();
 void FlushDeferredLightUploads();
     bool UploadDtalGroups(uint32_t frameIndex, const QrDtalGroupUploadBatch &batch, const uint32_t *pTextureIndices);
 
-    void SubmitStatic();
+    void SubmitStatic(const float sceneUp[3]);
     void StartNewStatic();
 
     const std::shared_ptr<ASManager> &GetASManager();
@@ -123,6 +126,10 @@ private:
     void MergeInstancedBounds(const QrTransform &transform, const float localMin[3], const float localMax[3]) noexcept;
     bool TryUploadInstancedImpl(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo, bool allowCacheMiss);
     bool TryGetStaticSimpleIndex(uint64_t uniqueID, uint32_t *result) const;
+    bool TryQueueStaticLiquidUpload(uint32_t frameIndex, const QrGeometryUploadInfo &uploadInfo,
+                                    bool localInit, const float localMin[3], const float localMax[3],
+                                    bool waterNormalsPreSmoothed);
+    void FlushPendingStaticLiquids(const float sceneUp[3]);
 
 private:
     std::shared_ptr<ASManager> asManager;
@@ -132,6 +139,10 @@ private:
 
     FlatUidTable<kDynamicUniqueIdTableCapacity> dynamicUniqueIDToSimpleIndex;
     rgl::unordered_map<uint64_t, uint32_t> staticUniqueIDToSimpleIndex;
+    std::vector<QueuedStaticLiquidUpload> pendingStaticLiquids;
+    std::vector<uint32_t> pendingStaticLiquidFrameIndices;
+    std::vector<uint8_t> pendingStaticLiquidPreSmoothed;
+    std::unordered_set<uint64_t> pendingStaticLiquidUniqueIDs;
 
     std::atomic<uint64_t> boundsScanSumNs{0};
     std::atomic<uint64_t> boundsScanCalls{0};

@@ -387,6 +387,20 @@ ShTriangle getTriangle(int instanceID, int instanceCustomIndex, int localGeometr
                 mul(inst.prevModel, prevLocalPos[1]).xyz,
                 mul(inst.prevModel, prevLocalPos[2]).xyz));
         }
+        else if (!isMovable && hasPrevInfo && inst.prevBaseVertexIndex != inst.baseVertexIndex)
+        {
+            const uint3 prevVertIndices = getVertIndicesStatic(inst.prevBaseVertexIndex, inst.baseIndexIndex, primitiveId);
+            const float4 prevWaveLocalPos[3] =
+            {
+                float4(getStaticVerticesPositions(prevVertIndices[0]), 1.0),
+                float4(getStaticVerticesPositions(prevVertIndices[1]), 1.0),
+                float4(getStaticVerticesPositions(prevVertIndices[2]), 1.0)
+            };
+            tr.prevPositions = transpose(float3x3(
+                mul(inst.model, prevWaveLocalPos[0]).xyz,
+                mul(inst.model, prevWaveLocalPos[1]).xyz,
+                mul(inst.model, prevWaveLocalPos[2]).xyz));
+        }
         else
         {
             tr.prevPositions = tr.positions;

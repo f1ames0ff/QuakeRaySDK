@@ -27,6 +27,7 @@
 #include "../Common.h"
 #include "../Containers.h"
 #include "../Generated/ShaderCommonC.h"
+#include "../LiquidWaveMesh.h"
 #include "../ParticleProxies.h"
 #include "../VolumetricSmoke.h"
 
@@ -235,6 +236,17 @@ public:
     // before BuildTopLevel.
     // Records the static BLAS of the current static geometry and consumes any pending instanced
     // mesh uploads into the static vertex/index pool.
+    using DynamicLiquidWakeMover = LiquidWakeMoverBounds;
+
+    bool HasLiquidWaveBlases() const { return !liquidWaveBlas.empty(); }
+    uint32_t AdvanceLiquidWaveRing();
+    uint32_t GetActiveLiquidWaveRing() const { return activeLiquidWaveRing; }
+    void RefitLiquidBlases(nvrhi::ICommandList *pCommandList, uint32_t activeRing);
+    nvrhi::IBuffer *GetStaticVertexDataBuffer() const { return staticVertexDataBuffer.Get(); }
+    uint32_t GetStaticGeneration() const { return staticGeneration; }
+    void CollectDynamicLiquidWakeMovers(uint32_t frameIndex,
+                                        std::vector<DynamicLiquidWakeMover> &outMovers) const;
+
     void BuildStatic(nvrhi::ICommandList *pCommandList, uint32_t frameIndex = 0);
 
     // Records the slot's dynamic geometry and TLAS build for this frame:
@@ -415,6 +427,19 @@ private:
         // The topology identity of the last build. When a movable rebuild brings the same
         // identity, the structure is refit with PerformUpdate instead of recreated and rebuilt.
         std::vector<uint64_t> lastBuildId;
+        std::vector<uint32_t> nonLiquidOrigGeomIndices;
+    };
+
+    struct LiquidWaveBlas
+    {
+        uint32_t filter = 0;
+        std::string debugName;
+        nvrhi::rt::AccelStructHandle handles[3];
+        std::vector<nvrhi::rt::GeometryDesc> ringGeometries[3];
+        std::vector<uint32_t> originalGeomIndices;
+        std::vector<LiquidWaveGeomSlotMeta> slotMetas;
+        bool ringBuilt[3] = {};
+        uint32_t refitsSinceFullBuild[3] = {};
     };
 
     struct CachedInstancedBlas
@@ -512,10 +537,13 @@ private:
         int32_t  offset = 0;
         int32_t  count = 0;
         uint32_t filterId = 0;
+        uint32_t filter = 0;
         bool     movable = false;
         bool     isStatic = false;
         // PV_FIRST_PERSON / PV_FIRST_PERSON_VIEWER filter: ignored for dirty AABB invalidation.
         bool     firstPerson = false;
+        bool     isPartitionedNonLiquid = false;
+        bool     isPartitionedLiquid = false;
     };
 
     struct StaticCollectorMemory
@@ -540,6 +568,7 @@ private:
     // The static structure that mirrors 'filter', or null.
     const StaticBlas *FindStaticBlas(uint32_t filter) const;
     StaticBlas *FindMutableStaticBlas(uint32_t filter);
+    const LiquidWaveBlas *FindLiquidWaveBlas(uint32_t filter) const;
     bool CanRefitStaticMovableInPlace(uint32_t frameIndex,
                                       const VertexCollector &collector,
                                       const StaticCollectorMemory &mem) const;
@@ -551,7 +580,56 @@ private:
                                     const StaticCollectorMemory &mem,
                                     bool rebuildMovable,
                                     std::vector<StaticBlas> &candidates,
+                                    std::vector<LiquidWaveBlas> &liquidCandidates,
                                     StaticBlasCounts &counts) const;
+    bool TryAppendLiquidWaveBlasGeometry(const VertexCollector &collector,
+                                         uint32_t filter,
+                                         uint32_t geomIndex,
+                                         bool allowLiquidWave,
+                                         const nvrhi::rt::GeometryDesc &gdesc,
+                                         LiquidWaveBlas &liqBlas) const;
+    void FinalizeStaticBlasCandidate(bool allowLiquidWave,
+                                     StaticBlas &blas,
+                                     LiquidWaveBlas &liqBlas,
+                                     std::vector<StaticBlas> &candidates,
+                                     std::vector<LiquidWaveBlas> &liquidCandidates) const;
+    bool BuildStaticCandidates(nvrhi::ICommandList *pCommandList,
+                               uint32_t frameIndex,
+                               uint32_t movableRevision,
+                               bool rebuildMovable,
+                               std::vector<StaticBlas> &candidates);
+    bool BuildStaticLiquidWaveBlasList(nvrhi::ICommandList *pCommandList,
+                                       bool rebuildMovable,
+                                       std::vector<LiquidWaveBlas> &liquidCandidates);
+    bool BuildInitialLiquidWaveBlas(nvrhi::ICommandList *pCommandList, LiquidWaveBlas &candidate);
+    nvrhi::rt::IAccelStruct *ResolveStaticBlasHandle(const StaticBlas *blas,
+                                                     bool isMovable,
+                                                     uint32_t frameIndex,
+                                                     uint32_t &outGeomCount) const;
+    void RecordStaticInstanceSlot(uint32_t instanceIndex,
+                                  const InstanceGeomInfo &geomMeta);
+    void AppendPartitionedStaticInstances(const VkAccelerationStructureInstanceKHR &record,
+                                          uint32_t filter,
+                                          uint32_t frameIndex,
+                                          const StaticBlas *blas,
+                                          std::vector<nvrhi::rt::InstanceDesc> &instances);
+    bool TryCopyPartitionedInstance(nvrhi::ICommandList *pCommandList,
+                                    VertexDataCopies &copies,
+                                    const ShGeometryInstance *stagingRecords,
+                                    const InstanceGeomInfo &info,
+                                    uint64_t copyBytes);
+    void CollectDynamicCollectorWakeMovers(uint32_t frameIndex,
+                                           const ShGeometryInstance *stagingRecords,
+                                           std::vector<DynamicLiquidWakeMover> &outMovers) const;
+    void CollectStaticMovableWakeMovers(const ShGeometryInstance *stagingRecords,
+                                        std::vector<DynamicLiquidWakeMover> &outMovers) const;
+    void CollectInstancedWakeMovers(uint32_t frameIndex,
+                                    const ShGeometryInstance *stagingRecords,
+                                    std::vector<DynamicLiquidWakeMover> &outMovers) const;
+    void WritePartitionedGeometryInstances(nvrhi::ICommandList *pCommandList,
+                                           nvrhi::IBuffer *dstBuffer,
+                                           const ShGeometryInstance *stagingRecords,
+                                           const InstanceGeomInfo &info) const;
     void SyncAndBuildInstancedBlas(nvrhi::ICommandList *pCommandList);
     bool BuildOrUpdateMovableCandidate(nvrhi::ICommandList *pCommandList,
                                        uint32_t frameIndex,
@@ -763,6 +841,10 @@ private:
 
     // The static structures, one per non-empty static component of the current generation.
     std::vector<StaticBlas> staticBlas;
+    std::vector<LiquidWaveBlas> liquidWaveBlas;
+    uint32_t activeLiquidWaveRing = 0;
+    uint32_t prevLiquidWaveRing = 0;
+    bool hasPrevLiquidWaveRing = false;
     bool staticBuilt = false;
     bool staticCreationFailed = false;
     uint32_t staticGeneration = 0;
@@ -864,6 +946,7 @@ private:
 
     std::vector<DirtyDynamicAabb> dirtyDynamicAabbs;
     std::vector<DirtyDynamicAabb> prevDynamicFrameAabbs;
+    mutable std::vector<ShGeometryInstance> partitionedGeomInstScratch;
 };
 
 }

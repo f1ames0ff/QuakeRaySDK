@@ -369,6 +369,35 @@ uint32_t ASManager::AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploa
     return UINT32_MAX;
 }
 
+uint32_t ASManager::AddStaticLiquidGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                            LiquidWaveGeomSlotMeta &outSlotMeta)
+{
+    if (info.geomType == QR_GEOMETRY_TYPE_STATIC)
+    {
+        MaterialTextures materials[] =
+        {
+            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[0]),
+            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[1]),
+            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[2]),
+        };
+
+        return collectorStatic->AddStaticLiquidGeometry(frameIndex, info, materials, outSlotMeta);
+    }
+
+    assert(0);
+    return UINT32_MAX;
+}
+
+void ASManager::SetLiquidWaveBuildResult(LiquidWaveBuildResult &&result)
+{
+    collectorStatic->SetLiquidWaveBuildResult(std::move(result));
+}
+
+const LiquidWaveBuildResult &ASManager::GetLiquidWaveBuildResult() const
+{
+    return collectorStatic->GetLiquidWaveBuildResult();
+}
+
 uint32_t ASManager::AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                                        bool waterNormalsPreSmoothed)
 {

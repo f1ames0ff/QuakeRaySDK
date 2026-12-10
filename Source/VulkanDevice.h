@@ -70,6 +70,7 @@ class RhiDecalPass;
 class RhiDistortionPass;
 class RhiFsrPass;
 class RhiLensFlarePass;
+class RhiLiquidWavePass;
 class RhiMotionBlurPass;
 class RhiPostEffectPass;
 class RhiProceduralSkyPass;
@@ -160,6 +161,7 @@ public:
 
     QrResult SpawnParticleBurst(const QrParticleBurstInfo *pBurstInfo);
     QrResult SpawnLiquidSplash(const QrLiquidSplashInfo *pSplashInfo);
+    QrResult AddLiquidWaveImpulse(const QrLiquidWaveImpulseInfo *pImpulseInfo);
     QrResult UploadParticleEmitters(uint32_t count, const QrParticleEmitterInfo *pEmitters);
     QrResult ResetGpuParticles();
     QrResult ConsumeGpuParticleScreenHits(QrGpuParticleScreenHits *pOutHits);
@@ -256,6 +258,7 @@ private:
     void CreateNvrhiDevice(const QrayGpuRequirements &gpuRequirements);
     void InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo *info);
     void WireSurfaceStainPassToRtPasses();
+    void WireLiquidWavePassToRtPasses();
     void InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *info);
     void InitIdTech8GiAndComposePasses(const QrInstanceCreateInfo *info);
     void InitVolumetricSmokePass(const QrInstanceCreateInfo *info, nvrhi::ITexture *blueNoiseTexture);
@@ -401,8 +404,11 @@ private:
     std::shared_ptr<RhiRtGodRaysPass>       rhiRtGodRaysPass;
     std::shared_ptr<RhiLightShaftVolumePass> rhiLightShaftVolumePass;
     std::shared_ptr<RhiVolumetricSmokePass> rhiVolumetricSmokePass;
+    void ResolveSceneUp(float outUp[3]);
+
     std::shared_ptr<RhiGpuParticlePass>     rhiGpuParticlePass;
     std::shared_ptr<RhiSurfaceStainPass>    rhiSurfaceStainPass;
+    std::shared_ptr<RhiLiquidWavePass>      rhiLiquidWavePass;
 
     friend struct GpuParticleFrameBuilder;
     uint32_t ResolveParticleMaterialTexture(QrMaterial material) const;
@@ -420,6 +426,7 @@ private:
     std::vector<QrParticleBurstInfo>        pendingParticleBursts;
     std::vector<uint32_t>                   pendingParticleBurstTextureIndices;
     std::vector<QrSurfaceStainInfo>         pendingSurfaceStains;
+    std::vector<QrLiquidWaveImpulseInfo>    pendingLiquidWaveImpulses;
     float                                   lastHostWorldUp[3] = { 0.0f, 1.0f, 0.0f };
     bool                                    hasHostWorldUp = false;
     float                                   gpuParticleSimTime = 0.0f;

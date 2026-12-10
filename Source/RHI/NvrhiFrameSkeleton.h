@@ -54,6 +54,7 @@ class RhiDecalPass;
 class RhiDistortionPass;
 class RhiFsrPass;
 class RhiLensFlarePass;
+class RhiLiquidWavePass;
 class RhiMotionBlurPass;
 class RhiPostEffectPass;
 class RhiRasterOverlayPass;
@@ -215,6 +216,17 @@ public:
             uint32_t cpuStainCount = 0u;
             float dt = 0.0f;
         } surfaceStains;
+
+        struct LiquidWaves
+        {
+            const QrLiquidWaveImpulseInfo *pCpuImpulses = nullptr;
+            uint32_t cpuImpulseCount = 0u;
+            float sceneUp[3] = { 0.0f, 0.0f, 1.0f };
+            float cameraPos[3] = {};
+            bool hasCameraPos = false;
+            float dt = 0.0f;
+            float simTime = 0.0f;
+        } liquidWaves;
 
         // -- rasterized geometry buffers (sky, world overlay, particle points, UI) --
         const RasterizedDataCollector::DrawInfo *swapchainDraws = nullptr;
@@ -512,6 +524,7 @@ public:
     void SetVolumetricSmokePass(RhiVolumetricSmokePass *pPass) { volumetricSmokePass = pPass; }
     void SetGpuParticlePass(RhiGpuParticlePass *pPass) { gpuParticlePass = pPass; }
     void SetSurfaceStainPass(RhiSurfaceStainPass *pPass) { surfaceStainPass = pPass; }
+    void SetLiquidWavePass(RhiLiquidWavePass *pPass) { liquidWavePass = pPass; }
     void SetDistortionPass(RhiDistortionPass *pPass) { distortionPass = pPass; }
     void SetLensFlarePass(RhiLensFlarePass *pPass) { lensFlarePass = pPass; }
     void SetMotionBlurPass(RhiMotionBlurPass *pPass) { motionBlurPass = pPass; }
@@ -821,6 +834,8 @@ private:
     RhiVolumetricSmokePass *volumetricSmokePass = nullptr;
     RhiGpuParticlePass *gpuParticlePass = nullptr;
     RhiSurfaceStainPass *surfaceStainPass = nullptr;
+    RhiLiquidWavePass *liquidWavePass = nullptr;
+    std::vector<LiquidWakeMoverBounds> wakeMoversScratch;
 
     bool UseVolumetricSmoke(const SkyFrameInputs &sky) const;
     void AssignSmokeToAccelStructs(const SkyFrameInputs &sky);
@@ -834,6 +849,8 @@ private:
                                         const ShGlobalUniform *pUniform);
     void RecordGpuParticleSimulation(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                      const SkyFrameInputs &sky, bool tracedFrame);
+    void RecordLiquidWaveUpdate(nvrhi::ICommandList *commandList, uint32_t frameIndex,
+                                const SkyFrameInputs &sky, bool tracedFrame);
     void RecordSurfaceStainUpdate(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                   const SkyFrameInputs &sky, bool tracedFrame);
     void RecordTracedPreprocessAndStains(nvrhi::ICommandList *commandList, uint32_t frameIndex,

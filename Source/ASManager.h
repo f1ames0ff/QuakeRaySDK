@@ -111,6 +111,10 @@ public:
     void BeginStaticGeometry();
     uint32_t AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                                bool waterNormalsPreSmoothed = false);
+    uint32_t AddStaticLiquidGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                     LiquidWaveGeomSlotMeta &outSlotMeta);
+    void SetLiquidWaveBuildResult(LiquidWaveBuildResult &&result);
+    const LiquidWaveBuildResult &GetLiquidWaveBuildResult() const;
     void SubmitStaticGeometry();
     void ResetStaticGeometry();
 
