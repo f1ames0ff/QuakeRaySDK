@@ -7842,6 +7842,87 @@ bool TestUndoRedoHistory()
            TestUndoMaterialsOriginAndDirtyTracking() && TestUndoFullSubsystemRoundTrip();
 }
 
+bool TestEditorLevelFogEnabledRoundTrip()
+{
+    EditorLevelDocument doc;
+    doc.LoadFromText(
+        "start:\n"
+        "  fog:\n"
+        "    color: 4d334d\n"
+        "    density: 0.04\n"
+        "    enabled: false\n");
+
+    EditorSceneRuntime runtime;
+    const EditorLevelApplyResult applied = runtime.ApplyLevelDocument(doc, "start");
+    if (!Check(applied.hasFog && !runtime.settings.fogEnabled &&
+                   std::fabs(runtime.settings.fogDensity - 0.04f) < 1e-5f,
+               "ApplyLevelDocument must keep fogDensity while fogEnabled is false"))
+    {
+        return false;
+    }
+
+    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
+    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float viewer[3] = { 0.0f, 0.0f, 0.0f };
+    EditorFrameParams disabledParams;
+    BuildEditorFrameParams(runtime.settings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr,
+                           disabledParams);
+    if (!Check(disabledParams.fog.density == 0.0f && disabledParams.fog.skyBlend == 0.0f,
+               "BuildEditorFrameParams must send zero fog density when fogEnabled is false"))
+    {
+        return false;
+    }
+
+    runtime.settings.fogEnabled = true;
+    EditorFrameParams enabledParams;
+    BuildEditorFrameParams(runtime.settings, sunDir, moonDir, 0.0f, 0.0f, viewer, nullptr,
+                           enabledParams);
+    if (!Check(std::fabs(enabledParams.fog.density - (0.04f / 64.0f)) < 1e-6f,
+               "BuildEditorFrameParams must emit density / 64 when fogEnabled is true"))
+    {
+        return false;
+    }
+
+    EditorLevelFog savedFog;
+    std::copy_n(runtime.settings.fogColor, 3, savedFog.color);
+    savedFog.density = runtime.settings.fogDensity;
+    savedFog.enabled = runtime.settings.fogEnabled && savedFog.density > 0.0f;
+    const std::string merged = doc.WriteMerged("start", EditorLevelSky{}, savedFog, {});
+    EditorLevelDocument reloaded;
+    reloaded.LoadFromText(merged);
+    const EditorLevelDocument::ReadResult readBack = reloaded.ReadLevel("start");
+    if (!Check(readBack.hasFog && readBack.fog.enabled &&
+                   std::fabs(readBack.fog.density - 0.04f) < 1e-4f,
+               "EditorLevelDocument must persist enabled: true and density round-trip"))
+    {
+        return false;
+    }
+
+    EditorMaterialTable mats;
+    EditorUndoHistory history;
+    EditorUndoSnapshot s0;
+    s0.state.settings.fogEnabled = false;
+    s0.state.settings.fogDensity = 0.04f;
+    history.Reset(mats, s0);
+
+    EditorUndoSnapshot s1 = s0;
+    s1.state.settings.fogEnabled = true;
+    if (!Check(history.CommitIfChanged(s1) && history.NextUndoLabel() == "Sky & Settings",
+               "Toggling fogEnabled must record Sky & Settings undo step"))
+    {
+        return false;
+    }
+    const EditorUndoSnapshot *undone = history.Undo();
+    if (!Check(undone != nullptr && !undone->state.settings.fogEnabled,
+               "Undo must restore fogEnabled cleanly"))
+    {
+        return false;
+    }
+    const EditorUndoSnapshot *redone = history.Redo();
+    return Check(redone != nullptr && redone->state.settings.fogEnabled,
+                 "Redo must restore fogEnabled cleanly");
+}
+
 } // namespace
 
 int main()
@@ -7903,6 +7984,7 @@ int main()
         TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync,
         TestDecorationsLayerEndToEnd,
         TestUndoRedoHistory,
+        TestEditorLevelFogEnabledRoundTrip,
     };
 
     for (TestFn test : kTests)

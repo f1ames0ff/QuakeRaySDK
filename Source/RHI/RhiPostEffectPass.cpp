@@ -982,11 +982,11 @@ void RhiPostEffectPass::FinalizeRenderStates(const RenderState &state) const
                                                    nvrhi::ResourceStates::UnorderedAccess);
     }
 
-    if (!state.sourceIsPing)
+    if (!state.sourceIsPing && !state.inputs.allowPongOutput)
     {
         CopyPongToPing(state.inputs.pCommandList, *state.pTarget);
     }
-    else if (state.bilinearSampled)
+    else if (state.bilinearSampled || !state.sourceIsPing)
     {
         state.inputs.pCommandList->setTextureState(state.pTarget->textures[IMAGE_PING], nvrhi::AllSubresources,
                                                    nvrhi::ResourceStates::UnorderedAccess);
@@ -1003,6 +1003,8 @@ void RhiPostEffectPass::Render(const RenderInputs &inputs)
     {
         return;
     }
+
+    lastOutputIsPong[inputs.frameIndex] = false;
 
     RenderState state{
         inputs,
@@ -1024,6 +1026,11 @@ void RhiPostEffectPass::Render(const RenderInputs &inputs)
     RecordWaterDrops(state);
 
     FinalizeRenderStates(state);
+
+    if (state.pTarget != nullptr && !state.sourceIsPing && state.inputs.allowPongOutput)
+    {
+        lastOutputIsPong[inputs.frameIndex] = true;
+    }
 }
 
 void RhiPostEffectPass::Render(nvrhi::ICommandList *pCommandList,
@@ -1113,10 +1120,29 @@ void RhiPostEffectPass::RenderPostUi(nvrhi::ICommandList *pCommandList,
 
 void RhiPostEffectPass::ReleaseTargets()
 {
-    for (Target &target : targets)
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
-        ReleaseTarget(target);
+        ReleaseTarget(targets[i]);
+        lastOutputIsPong[i] = false;
     }
+}
+
+void RhiPostEffectPass::ResetLastOutput(uint32_t frameIndex)
+{
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        lastOutputIsPong[frameIndex] = false;
+    }
+}
+
+nvrhi::ITexture *RhiPostEffectPass::GetLastOutputTexture(uint32_t frameIndex) const
+{
+    if (!created || frameIndex >= MAX_FRAMES_IN_FLIGHT || !lastOutputIsPong[frameIndex])
+    {
+        return nullptr;
+    }
+
+    return targets[frameIndex].textures[IMAGE_PONG].Get();
 }
 
 bool RhiPostEffectPass::FetchAndValidateFramebuffers(uint32_t frameIndex,
@@ -1728,6 +1754,11 @@ void RhiPostEffectPass::ReleaseTarget(Target &target)
     target.renderHeight = 0;
     target.upscaledWidth = 0;
     target.upscaledHeight = 0;
+
+    if (&target >= targets && &target < targets + MAX_FRAMES_IN_FLIGHT)
+    {
+        lastOutputIsPong[&target - targets] = false;
+    }
 }
 
 bool RhiPostEffectPass::LoadShader(const char *pFileName, nvrhi::ShaderHandle &result)

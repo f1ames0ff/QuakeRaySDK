@@ -412,7 +412,8 @@ public:
                      uint32_t height,
                      nvrhi::IBuffer *pUniformBuffer,
                      const Params &params,
-                     bool traceReflections);
+                     bool traceReflections,
+                     bool debugShowGodRays = false);
 
     // The reflected half of the frame's block (the legacy :1022-1028): the passIndex 1 accumulation
     // over the reflected/refracted segments the coordinator's reflect/refract block just wrote into
@@ -476,6 +477,7 @@ private:
         // RenderReflections. The wraps and sets above stay valid across the reflect/refract block
         // in between; this flag is what keeps the second call safe against a missing input call.
         bool reflectionsPending = false;
+        bool halfResLightShafts = false;
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
@@ -531,7 +533,8 @@ private:
                               const Target &target,
                               uint32_t groupsX,
                               uint32_t groupsY,
-                              bool volumeActive);
+                              bool volumeActive,
+                              bool halfRes);
 
     // Set 0: builds (or rebuilds, when either pointer changed) the shadow map set. Returns false
     // when no valid shadow map was set.
@@ -638,7 +641,9 @@ private:
     nvrhi::TextureHandle lightShaftBlurTextures[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle lightShaftHistorySets[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle lightShaftBlurSets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BindingSetHandle lightShaftBlurVSets[MAX_FRAMES_IN_FLIGHT];
     nvrhi::BindingSetHandle lightShaftFilterSets[MAX_FRAMES_IN_FLIGHT];
+    nvrhi::BindingSetHandle lightShaftFilterHalfSets[MAX_FRAMES_IN_FLIGHT];
     uint32_t lightShaftHistoryWidth = 0;
     uint32_t lightShaftHistoryHeight = 0;
     bool lightShaftHistoryCleared = false;

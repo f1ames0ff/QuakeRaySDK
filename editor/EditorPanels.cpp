@@ -2705,21 +2705,23 @@ void DrawGlobalAtmosphereSection(EditorRenderSettings &s, const EditorRenderSett
     DrawComboSettingRow("rt_sky_godrays_quality", &s.godRaysQuality, b.godRaysQuality,
                         kGodrayQuality, 5, nullptr);
 
-    static constexpr const char *kVolItems[] = { "off", "simple", "volumetric" };
-    DrawComboSettingRow("rt_volume_type", &s.volumeType, b.volumeType, kVolItems, 3, nullptr);
-
-    const FloatSettingRow volRows[] = {
-        { "rt_volume_scatter", &s.volumeScatter, b.volumeScatter, 0.0f, 2.0f, "%.2f", nullptr },
-        { "rt_volume_ambient", &s.volumeAmbient, b.volumeAmbient, 0.0f, 8.0f, "%.2f", nullptr },
-        { "rt_volume_far", &s.volumeFar, b.volumeFar, 0.0f, 4000.0f, "%.0f", nullptr },
-    };
-    DrawFloatSettingRows(volRows, std::size(volRows));
-
-    DrawColorSettingRow("fog_color", s.fogColor, b.fogColor, nullptr);
-    const FloatSettingRow fogRows[] = {
-        { "fog_density", &s.fogDensity, b.fogDensity, 0.0f, 4.0f, "%.3f", nullptr },
-    };
-    DrawFloatSettingRows(fogRows, std::size(fogRows));
+    const bool wasFogEnabled = s.fogEnabled;
+    DrawBoolSettingRow("fog", &s.fogEnabled, b.fogEnabled,
+                       "Enable volumetric level fog scattered by GI, lights, and sun.");
+    if (!wasFogEnabled && s.fogEnabled && s.fogDensity <= 0.0f)
+    {
+        s.fogDensity = 0.08f;
+    }
+    if (s.fogEnabled)
+    {
+        DrawColorSettingRow("fog_color", s.fogColor, b.fogColor,
+                            "Scattering tint color of volumetric level fog.");
+        const FloatSettingRow fogRows[] = {
+            { "fog_density", &s.fogDensity, b.fogDensity, 0.0f, 1.0f, "%.3f",
+              "Volumetric fog density (0.04 = light mist, 0.12 = dense fog)." },
+        };
+        DrawFloatSettingRows(fogRows, std::size(fogRows));
+    }
 
     DrawGlobalTonemapSection(s, b);
 }

@@ -2229,13 +2229,44 @@ bool RunScenario9SsdoMicroOcclusion(SmokeHarness &h)
 
         const RoiStats cornerOff = AnalyzeRoi(imgOff, 80u, 205u, 560u, 250u);
         const RoiStats cornerOn = AnalyzeRoi(imgOn, 80u, 205u, 560u, 250u);
-        std::printf("Scenario 9 (SSDO fg=%u): cornerOff=%.4f cornerOn=%.4f\n",
-                    fgMode, cornerOff.meanLum, cornerOn.meanLum);
+
+        double evenLumSum = 0.0;
+        double oddLumSum = 0.0;
+        uint64_t evenCount = 0u;
+        uint64_t oddCount = 0u;
+        for (uint32_t y = 205u; y < 250u; y++)
+        {
+            for (uint32_t x = 80u; x < 560u; x++)
+            {
+                const size_t idx = (size_t(y) * imgOn.width + x) * 4u;
+                const double pxLum = 0.2126 * imgOn.rgba[idx + 0u] +
+                                     0.7152 * imgOn.rgba[idx + 1u] +
+                                     0.0722 * imgOn.rgba[idx + 2u];
+                if ((x & 1u) == 0u)
+                {
+                    evenLumSum += pxLum;
+                    evenCount++;
+                }
+                else
+                {
+                    oddLumSum += pxLum;
+                    oddCount++;
+                }
+            }
+        }
+        const double evenMean = evenCount > 0u ? (evenLumSum / double(evenCount)) : 0.0;
+        const double oddMean = oddCount > 0u ? (oddLumSum / double(oddCount)) : 0.0;
+        const double parityRel = std::abs(evenMean - oddMean) / std::max(cornerOn.meanLum, 1e-4);
+
+        std::printf("Scenario 9 (SSDO fg=%u): cornerOff=%.4f cornerOn=%.4f parityRel=%.4f\n",
+                    fgMode, cornerOff.meanLum, cornerOn.meanLum, parityRel);
 
         if (!Require(cornerOn.meanLum > 0.01 && cornerOn.meanLum <= cornerOff.meanLum * 1.05,
                      "Scenario 9 SSDO stays finite/non-black without energy blowup") ||
             !Require(cornerOn.meanLum >= cornerOff.meanLum * 0.25 && cornerOn.meanLum < cornerOff.meanLum,
-                     "Scenario 9 SSDO applies measurable corner micro-occlusion"))
+                     "Scenario 9 SSDO applies measurable corner micro-occlusion") ||
+            !Require(parityRel < 0.03,
+                     "Scenario 9 half-width checkerboard SSDO shows no even/odd column striping"))
         {
             return false;
         }
@@ -4253,6 +4284,454 @@ bool RunScenario17LightMemStaticGridAndFallback(SmokeHarness &h)
            Require(h.ValidationErrors() == 0u, "Scenario 17 zero Vulkan/NVRHI validation errors");
 }
 
+bool UploadScenario18FlickerRoom(QrInstance instance, uint32_t frameIdx)
+{
+    const float fillPos[3] = { 0.0f, 3.2f, 2.8f };
+    const float fillCol[3] = { 4.0f, 3.8f, 3.5f };
+    const float lavaPos[3] = { -1.4f, 4.6f, 0.9f };
+    const float lavaCol[3] = { 18.0f, 4.5f, 1.2f };
+    const float flickPos[3] = { 1.1f, 3.8f, 1.6f };
+    const float flickScale = ((frameIdx & 1u) != 0u) ? 1.18f : 0.82f;
+    const float flickCol[3] = { 6.0f * flickScale, 4.5f * flickScale, 2.5f * flickScale };
+    return UploadSpherical(instance, 18001ull, fillPos, fillCol, 0.25f) &&
+           UploadSpherical(instance, 18002ull, lavaPos, lavaCol, 0.28f) &&
+           UploadSpherical(instance, 18003ull, flickPos, flickCol, 0.22f);
+}
+
+bool CaptureScenario18Pair(SmokeHarness &h,
+                           const QrDrawFrameIlluminationParams &illum,
+                           uint32_t debugFlags,
+                           uint32_t warmupFrames,
+                           Rgba16fImage &outPrev,
+                           Rgba16fImage &outCur)
+{
+    const float eye[3] = { 0.0f, 0.3f, 1.4f };
+    auto uploadFn = [&](uint32_t frameIdx) -> bool {
+        return UploadScenario18FlickerRoom(h.Instance(), frameIdx);
+    };
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetDebugDrawFlags(debugFlags);
+    const bool ok =
+        h.RunFramesAndCapture(warmupFrames, eye, &illum, kWidth, kHeight, false, uploadFn, outPrev) &&
+        h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadFn, outCur);
+    h.SetDebugDrawFlags(0u);
+    h.SetSuppressAutoEyeJitter(false);
+    return ok;
+}
+
+bool VerifyScenario18ModeStable(const char *msg,
+                                const RoiStats &stats,
+                                const TemporalDiffStats &diff,
+                                double minLum)
+{
+    const bool finite = (stats.nonFiniteCount == 0u && diff.nonFiniteCount == 0u);
+    const bool stable = (stats.meanLum > minLum &&
+                         diff.meanAbsLumDiff < 0.025 &&
+                         diff.maxAbsLumDiff < 0.18);
+    return Require(finite && stable, msg);
+}
+
+bool UploadScenario18GrazingEmissive(QrInstance instance, QrMaterial whiteMat, uint32_t frameIdx)
+{
+    QrVertex verts[4] = {};
+    const float pts[4][3] = {
+        { -2.1f, 1.6f, 0.05f },
+        { -2.1f, 4.4f, 0.05f },
+        { -2.1f, 4.4f, 2.15f },
+        { -2.1f, 1.6f, 2.15f },
+    };
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    const float wallNorm[3] = { 1.0f, 0.0f, 0.0f };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(pts[i], 3, verts[i].position);
+        std::copy_n(wallNorm, 3, verts[i].normal);
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo emisWall = {};
+    emisWall.uniqueID = 0x4000000000009B10ull;
+    emisWall.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT | QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
+    emisWall.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    emisWall.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    emisWall.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    emisWall.vertexCount = 4;
+    emisWall.pVertices = verts;
+    emisWall.indexCount = 6;
+    emisWall.pIndices = indices;
+    emisWall.layerColors[0] = { 1.0f, 0.24f, 0.05f, 1.0f };
+    emisWall.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    emisWall.geomMaterial.layerMaterials[0] = whiteMat;
+    emisWall.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    emisWall.defaultRoughness = 0.9f;
+    emisWall.defaultEmission = 12.0f;
+    MakeIdentityTransform(emisWall.transform);
+
+    const float consolePts[4][3] = {
+        { -1.65f, 2.55f, 1.28f },
+        { -0.35f, 2.55f, 1.28f },
+        { -0.35f, 2.55f, 2.35f },
+        { -1.65f, 2.55f, 2.35f },
+    };
+    const float consoleNorm[3] = { 0.0f, -1.0f, 0.0f };
+    const float consoleCol[3] = { 0.65f, 0.65f, 0.65f };
+
+    const float zBall = 0.7f + 0.5f * (float(frameIdx & 3u) / 3.0f);
+    const float ballPts[4][3] = {
+        { -1.5f, 3.2f, zBall },
+        { -1.2f, 3.2f, zBall },
+        { -1.2f, 3.2f, zBall + 0.3f },
+        { -1.5f, 3.2f, zBall + 0.3f },
+    };
+    const float ballNorm[3] = { 0.0f, -1.0f, 0.0f };
+    const float ballCol[3] = { 0.35f, 0.20f, 0.15f };
+    const float fillPos[3] = { 0.0f, 3.2f, 2.8f };
+    const float fillCol[3] = { 0.6f, 0.55f, 0.5f };
+    const float lavaBallPos[3] = { -1.35f, 2.15f, zBall };
+    const float lavaBallCol[3] = { 1.5f, 0.5f, 0.15f };
+
+    return CheckQr(qrUploadGeometry(instance, &emisWall), "upload scenario 18 grazing emissive wall") &&
+           UploadDynamicQuad(instance, whiteMat, 0x4000000000009B11ull,
+                             QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                             ballPts, ballNorm, ballCol, 0.8f) &&
+           UploadDynamicQuad(instance, whiteMat, 0x4000000000009B12ull,
+                             QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE, QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0,
+                             consolePts, consoleNorm, consoleCol, 0.85f) &&
+           UploadSpherical(instance, 18010ull, fillPos, fillCol, 0.25f) &&
+           UploadSpherical(instance, 18011ull, lavaBallPos, lavaBallCol, 0.15f);
+}
+
+uint32_t CountWarmChromaInversionsRoi(const Rgba16fImage &img, uint32_t x0, uint32_t y0,
+                                      uint32_t x1, uint32_t y1)
+{
+    const uint32_t ex0 = std::min(x0, img.width);
+    const uint32_t ey0 = std::min(y0, img.height);
+    const uint32_t ex1 = std::min(x1, img.width);
+    const uint32_t ey1 = std::min(y1, img.height);
+    uint32_t count = 0u;
+    for (uint32_t y = ey0; y < ey1; y++)
+    {
+        for (uint32_t x = ex0; x < ex1; x++)
+        {
+            const size_t idx = (size_t(y) * img.width + x) * 4u;
+            const float r = img.rgba[idx + 0u];
+            const float g = img.rgba[idx + 1u];
+            const float b = img.rgba[idx + 2u];
+            if (g > r + 0.015f || b > r + 0.015f)
+            {
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
+double ComputeBlockMeanLum(const Rgba16fImage &img, uint32_t x0, uint32_t y0, uint32_t blockSize)
+{
+    double sum = 0.0;
+    for (uint32_t dy = 0u; dy < blockSize; dy++)
+    {
+        for (uint32_t dx = 0u; dx < blockSize; dx++)
+        {
+            const size_t idx = (size_t(y0 + dy) * img.width + (x0 + dx)) * 4u;
+            sum += 0.2126 * img.rgba[idx + 0u] + 0.7152 * img.rgba[idx + 1u] + 0.0722 * img.rgba[idx + 2u];
+        }
+    }
+    return sum / double(blockSize * blockSize);
+}
+
+double ComputeMaxBlockMeanLumJump(const std::vector<Rgba16fImage> &frames,
+                                    uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t blockSize)
+{
+    double worstJump = 0.0;
+    for (size_t f = 1u; f < frames.size(); f++)
+    {
+        const uint32_t ex1 = std::min(x1, std::min(frames[f - 1u].width, frames[f].width));
+        const uint32_t ey1 = std::min(y1, std::min(frames[f - 1u].height, frames[f].height));
+        for (uint32_t by = y0; by + blockSize <= ey1; by += blockSize)
+        {
+            for (uint32_t bx = x0; bx + blockSize <= ex1; bx += blockSize)
+            {
+                const double l0 = ComputeBlockMeanLum(frames[f - 1u], bx, by, blockSize);
+                const double l1 = ComputeBlockMeanLum(frames[f], bx, by, blockSize);
+                worstJump = std::max(worstJump, std::abs(l1 - l0));
+            }
+        }
+    }
+    return worstJump;
+}
+
+bool VerifyScenario18GrazingEmissive(SmokeHarness &h, const QrDrawFrameIlluminationParams &illumTex)
+{
+    const float eye[3] = { 0.0f, 0.3f, 1.4f };
+    auto uploadFn = [&](uint32_t frameIdx) -> bool {
+        return UploadScenario18GrazingEmissive(h.Instance(), h.WhiteMat(), frameIdx);
+    };
+    const float panEye[3] = { -1.35f, 0.3f, 1.4f };
+    Rgba16fImage grazPrePan, grazFresh, grazA, grazB;
+    std::vector<Rgba16fImage> grazSeq(6u);
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT);
+    bool ok =
+        h.RunFramesAndCapture(2u, panEye, &illumTex, kWidth, kHeight, false, uploadFn, grazPrePan) &&
+        h.RunFramesAndCapture(1u, eye, &illumTex, kWidth, kHeight, false, uploadFn, grazFresh) &&
+        h.RunFramesAndCapture(20u, eye, &illumTex, kWidth, kHeight, false, uploadFn, grazA) &&
+        h.RunFramesAndCapture(1u, eye, &illumTex, kWidth, kHeight, false, uploadFn, grazB);
+    if (ok)
+    {
+        grazSeq[0] = grazB;
+        for (uint32_t f = 1u; ok && f < 6u; f++)
+        {
+            ok = h.RunFramesAndCapture(1u, eye, &illumTex, kWidth, kHeight, false, uploadFn, grazSeq[f]);
+        }
+    }
+    h.SetDebugDrawFlags(0u);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats grazFreshPlanar = AnalyzeRoi(grazFresh, 240u, 240u, 480u, 325u);
+    const RoiStats grazPlanar = AnalyzeRoi(grazB, 240u, 240u, 480u, 325u);
+    const RoiStats grazStats = AnalyzeRoi(grazB, 140u, 220u, 500u, 330u);
+    const TemporalDiffStats grazDiff = AnalyzeTemporalDiffRoi(grazA, grazB, 140u, 220u, 500u, 330u);
+    const double block16Jump = ComputeMaxBlockMeanLumJump(grazSeq, 240u, 240u, 480u, 320u, 16u);
+    std::printf("Scenario 18 (Grazing Emissive Floor): lum=%.4f freshSalt=%.2f planarSalt=%.2f dtMean=%.4f dtMax=%.4f blk16Jump=%.4f vuidErrs=%u\n",
+                grazStats.meanLum, grazFreshPlanar.maxImpulseRatio, grazPlanar.maxImpulseRatio,
+                grazDiff.meanAbsLumDiff, grazDiff.maxAbsLumDiff, block16Jump, h.ValidationErrors());
+
+    const RoiStats consStats = AnalyzeRoi(grazB, 130u, 75u, 250u, 175u);
+    const TemporalDiffStats consDiff = AnalyzeTemporalDiffRoi(grazA, grazB, 130u, 75u, 250u, 175u);
+    const uint32_t chromaInv = CountWarmChromaInversionsRoi(grazB, 130u, 75u, 250u, 175u);
+    std::printf("Scenario 18 (Grazing Dynamic Console): lum=%.4f rgb=(%.4f,%.4f,%.4f) dtMean=%.4f dtMax=%.4f chromaInv=%u vuidErrs=%u\n",
+                consStats.meanLum, consStats.meanR, consStats.meanG, consStats.meanB,
+                consDiff.meanAbsLumDiff, consDiff.maxAbsLumDiff, chromaInv, h.ValidationErrors());
+
+    return Require(grazFreshPlanar.nonFiniteCount == 0u && grazFreshPlanar.meanLum > 0.010 &&
+                       grazFreshPlanar.maxImpulseRatio < 1.45 && grazPlanar.maxImpulseRatio < 1.30,
+                   "Scenario 18 planar grazing ray-only emissive floor has zero low-history or steady-state spatial blotches") &&
+           Require(grazStats.nonFiniteCount == 0u && grazDiff.nonFiniteCount == 0u &&
+                       grazStats.meanLum > 0.02 && grazDiff.meanAbsLumDiff < 0.015 &&
+                       grazDiff.maxAbsLumDiff < 0.14 && block16Jump < 0.035,
+                   "Scenario 18 grazing emissive floor stays temporally stable without boiling blotches") &&
+           Require(consStats.nonFiniteCount == 0u && consDiff.nonFiniteCount == 0u &&
+                       consStats.meanLum > 0.02 && consDiff.meanAbsLumDiff < 0.015 &&
+                       consDiff.maxAbsLumDiff < 0.14 && chromaInv == 0u,
+                   "Scenario 18 stationary dynamic console under dirty warm light stays temporally and chroma stable") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 18 grazing emissive zero Vulkan/NVRHI validation errors");
+}
+
+bool UploadScenario18CornerRedSlitScene(QrInstance instance, QrMaterial whiteMat)
+{
+    QrVertex verts[4] = {};
+    // Narrow bright pure-red emissive wall slit next to the static room corner (-3.2, 7.5).
+    const float pts[4][3] = {
+        { 0.35f, 4.5f, 0.35f },
+        { 0.35f, 4.95f, 0.35f },
+        { 0.35f, 4.95f, 2.75f },
+        { 0.35f, 4.5f, 2.75f },
+    };
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    const float norm[3] = { -1.0f, 0.0f, 0.0f };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(pts[i], 3, verts[i].position);
+        std::copy_n(norm, 3, verts[i].normal);
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo emisSlit = {};
+    emisSlit.uniqueID = 0x4000000000009B20ull;
+    emisSlit.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT | QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT;
+    emisSlit.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    emisSlit.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    emisSlit.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    emisSlit.vertexCount = 4;
+    emisSlit.pVertices = verts;
+    emisSlit.indexCount = 6;
+    emisSlit.pIndices = indices;
+    emisSlit.layerColors[0] = { 1.0f, 0.02f, 0.01f, 1.0f };
+    emisSlit.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    emisSlit.geomMaterial.layerMaterials[0] = whiteMat;
+    emisSlit.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    emisSlit.defaultRoughness = 0.9f;
+    emisSlit.defaultEmission = 22.0f;
+    MakeIdentityTransform(emisSlit.transform);
+
+    const float fillPos[3] = { 0.0f, 3.5f, 2.8f };
+    const float fillCol[3] = { 0.35f, 0.35f, 0.35f };
+    QrPolygonalLightUploadInfo redArea = {};
+    redArea.uniqueID = 18021ull;
+    redArea.color = { { 16.0f, 0.15f, 0.08f } };
+    redArea.positions[0] = { { -0.5f, 4.6f, 0.6f } };
+    redArea.positions[1] = { { -0.5f, 4.6f, 2.2f } };
+    redArea.positions[2] = { { -0.5f, 5.1f, 1.4f } };
+
+    return CheckQr(qrUploadGeometry(instance, &emisSlit), "upload scenario 18 red slit") &&
+           UploadSpherical(instance, 18020ull, fillPos, fillCol, 0.25f) &&
+           CheckQr(qrUploadPolygonalLight(instance, &redArea), "upload scenario 18 red area light");
+}
+
+bool VerifyScenario18CornerRedSlitWrcStability(SmokeHarness &h, const QrDrawFrameIlluminationParams &illumBase)
+{
+    QrDrawFrameIlluminationParams illum = illumBase;
+    illum.radianceCacheEnabled = 1u;
+    illum.radianceCacheCellSize = 0.25f;
+    illum.radianceCacheLodDistance = 25.6f;
+    illum.radianceCacheAge = 30.0f;
+    illum.radianceCacheSplitEnabled = 1u;
+    illum.finalGatherEnabled = 1u;
+
+    const float eye[3] = { 0.0f, 0.3f, 1.4f };
+    bool auxLightOn = false;
+    auto uploadFn = [&](uint32_t) -> bool {
+        if (!UploadScenario18CornerRedSlitScene(h.Instance(), h.WhiteMat()))
+        {
+            return false;
+        }
+        if (!auxLightOn)
+        {
+            return true;
+        }
+        const float auxPos[3] = { 0.8f, 3.8f, 2.2f };
+        const float auxCol[3] = { 0.35f, 0.35f, 0.33f };
+        return UploadSpherical(h.Instance(), 18022ull, auxPos, auxCol, 0.25f);
+    };
+
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT);
+
+    // Warm 24 frames, capture 12 consecutive frames (25..36) spanning the 30-frame WRC TTL,
+    // then capture 6 consecutive frames (12..17) with a lightstyle-like white spherical light toggling ON/OFF/ON.
+    std::vector<Rgba16fImage> seq(18u);
+    bool ok = h.RunFramesAndCapture(24u, eye, &illum, kWidth, kHeight, false, uploadFn, seq[0]);
+    for (uint32_t f = 1u; ok && f < 12u; f++)
+    {
+        ok = h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadFn, seq[f]);
+    }
+    for (uint32_t f = 12u; ok && f < 18u; f++)
+    {
+        auxLightOn = (f < 14u || f >= 16u);
+        ok = h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadFn, seq[f]);
+    }
+    h.SetDebugDrawFlags(0u);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    // Back-left 90-degree static corner ROI around x = 140..250, y = 70..260 at 648x360.
+    constexpr uint32_t kX0 = 140u, kY0 = 70u, kX1 = 250u, kY1 = 260u;
+    double worstMeanDiff = 0.0;
+    double worstMaxDiff = 0.0;
+    double flickerWorstMaxDiff = 0.0;
+    double minCornerMeanR = 1e9;
+    double maxCornerMeanR = 0.0;
+    uint32_t ringFlipFrames = 0u;
+    for (uint32_t f = 0u; f < 18u; f++)
+    {
+        const RoiStats st = AnalyzeRoi(seq[f], kX0, kY0, kX1, kY1);
+        if (st.nonFiniteCount > 0u)
+        {
+            return Require(false, "Scenario 18 corner red slit ROI has zero non-finite pixels");
+        }
+        minCornerMeanR = std::min(minCornerMeanR, st.meanR);
+        maxCornerMeanR = std::max(maxCornerMeanR, st.meanR);
+
+        // Compare inner corner strip (172..200) vs adjacent outer strip (148..164) to catch hollow-core rings.
+        const RoiStats innerStrip = AnalyzeRoi(seq[f], 172u, 110u, 200u, 220u);
+        const RoiStats outerStrip = AnalyzeRoi(seq[f], 148u, 110u, 164u, 220u);
+        if (f > 0u)
+        {
+            const TemporalDiffStats td = AnalyzeTemporalDiffRoi(seq[f - 1u], seq[f], kX0, kY0, kX1, kY1);
+            if (f < 12u)
+            {
+                worstMeanDiff = std::max(worstMeanDiff, td.meanAbsLumDiff);
+                worstMaxDiff = std::max(worstMaxDiff, td.maxAbsLumDiff);
+            }
+            else
+            {
+                flickerWorstMaxDiff = std::max(flickerWorstMaxDiff, td.maxAbsLumDiff);
+            }
+            if (innerStrip.meanR < outerStrip.meanR * 0.65 && outerStrip.meanR > 0.08)
+            {
+                ringFlipFrames++;
+            }
+        }
+    }
+
+    const RoiStats finalCorner = AnalyzeRoi(seq[11], kX0, kY0, kX1, kY1);
+    std::printf("Scenario 18 (Corner Red Slit 12f+6f flicker across WRC TTL): meanR=[%.4f..%.4f] "
+                "rgb=(%.4f,%.4f,%.4f) worstDtMean=%.4f worstDtMax=%.4f flickerDtMax=%.4f ringFlips=%u vuidErrs=%u\n",
+                minCornerMeanR, maxCornerMeanR, finalCorner.meanR, finalCorner.meanG, finalCorner.meanB,
+                worstMeanDiff, worstMaxDiff, flickerWorstMaxDiff, ringFlipFrames, h.ValidationErrors());
+
+    return Require(finalCorner.meanLum > 0.008 && finalCorner.meanR > finalCorner.meanG * 1.15,
+                   "Scenario 18 static corner preserves warm red indirect GI bounce") &&
+           Require(worstMeanDiff < 0.015 && worstMaxDiff < 0.14 && flickerWorstMaxDiff < 0.16 &&
+                       (maxCornerMeanR - minCornerMeanR) < 0.05 && ringFlipFrames == 0u,
+                   "Scenario 18 static+flicker corner red slit shows zero growing/popping hollow rings across WRC TTL") &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 18 corner red slit zero Vulkan/NVRHI validation errors");
+}
+
+bool RunScenario18FinalGatherClayAndDebugStability(SmokeHarness &h)
+{
+    const QrDrawFrameIlluminationParams illumTex = MakeW36FullStackIllum(h, 1u);
+    QrDrawFrameIlluminationParams illumClay = illumTex;
+    illumClay.fixedAlbedo = 0.5f;
+    QrDrawFrameIlluminationParams illumDbgRef = illumTex;
+    illumDbgRef.finalGatherEnabled = 0u;
+
+    Rgba16fImage clayA, clayB, dbgA, dbgB, dbgRefPrev, dbgRefCur, texA, texB;
+    if (!CaptureScenario18Pair(h, illumClay, 0u, 14u, clayA, clayB) ||
+        !CaptureScenario18Pair(h, illumTex, QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT, 14u, dbgA, dbgB) ||
+        !CaptureScenario18Pair(h, illumDbgRef, QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT, 10u, dbgRefPrev, dbgRefCur) ||
+        !CaptureScenario18Pair(h, illumTex, 0u, 14u, texA, texB))
+    {
+        return false;
+    }
+
+    const RoiStats clayStats = AnalyzeRoi(clayB, 100u, 120u, 540u, 320u);
+    const TemporalDiffStats clayDiff = AnalyzeTemporalDiffRoi(clayA, clayB, 100u, 120u, 540u, 320u);
+    const RoiStats dbgStats = AnalyzeRoi(dbgB, 100u, 120u, 540u, 320u);
+    const TemporalDiffStats dbgDiff = AnalyzeTemporalDiffRoi(dbgA, dbgB, 100u, 120u, 540u, 320u);
+    const RoiStats dbgRefStats = AnalyzeRoi(dbgRefCur, 100u, 120u, 540u, 320u);
+    const RoiStats texStats = AnalyzeRoi(texB, 100u, 120u, 540u, 320u);
+    const TemporalDiffStats texDiff = AnalyzeTemporalDiffRoi(texA, texB, 100u, 120u, 540u, 320u);
+
+    std::printf("Scenario 18 (FG Clay & IndirectDebug Stability): "
+                "clay=(lum=%.4f dtMean=%.4f dtMax=%.4f) "
+                "indDbg=(lum=%.4f ref=%.4f dtMean=%.4f dtMax=%.4f) "
+                "tex=(lum=%.4f dtMean=%.4f dtMax=%.4f) vuidErrs=%u\n",
+                clayStats.meanLum, clayDiff.meanAbsLumDiff, clayDiff.maxAbsLumDiff,
+                dbgStats.meanLum, dbgRefStats.meanLum, dbgDiff.meanAbsLumDiff, dbgDiff.maxAbsLumDiff,
+                texStats.meanLum, texDiff.meanAbsLumDiff, texDiff.maxAbsLumDiff,
+                h.ValidationErrors());
+
+    return VerifyScenario18ModeStable(
+               "Scenario 18 clay mode stays temporally stable under flickering light",
+               clayStats, clayDiff, 0.05) &&
+           VerifyScenario18ModeStable(
+               "Scenario 18 indirect-only debug stays temporally stable under Final Gather",
+               dbgStats, dbgDiff, 0.02) &&
+           Require(dbgStats.meanLum < dbgRefStats.meanLum * 1.65 + 0.05,
+                   "Scenario 18 Tier-1 screen cache does not inflate indirect-only debug luminance") &&
+           VerifyScenario18ModeStable(
+               "Scenario 18 textured mode stays temporally stable under Final Gather",
+               texStats, texDiff, 0.05) &&
+           Require(h.ValidationErrors() == 0u, "Scenario 18 zero Vulkan/NVRHI validation errors") &&
+           VerifyScenario18GrazingEmissive(h, illumTex) &&
+           VerifyScenario18CornerRedSlitWrcStability(h, illumTex);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -4293,6 +4772,7 @@ int main(int argc, char **argv)
         RunScenario15W36AsyncSkySplitTimingsAndLazyVram,
         RunScenario16DirectRestirVisSpatialSun,
         RunScenario17LightMemStaticGridAndFallback,
+        RunScenario18FinalGatherClayAndDebugStability,
     };
 
     bool ok = true;

@@ -824,13 +824,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufQ2AtrousPongSpec_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2AtrousPongSpec_Sampler, uv, 0.0).x;
 
-    // framebufQ2AtrousPingMoments  rgba32f
+    // framebufQ2AtrousPingMoments  rgba16f
     framebufQ2AtrousPingMoments[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2AtrousPingMoments[pix].x);
     v += float(framebufQ2AtrousPingMoments_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2AtrousPingMoments_Sampler, uv, 0.0).x;
 
-    // framebufQ2AtrousPongMoments  rgba32f
+    // framebufQ2AtrousPongMoments  rgba16f
     framebufQ2AtrousPongMoments[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2AtrousPongMoments[pix].x);
     v += float(framebufQ2AtrousPongMoments_Sampled.Load(int3(pix, 0)).x);

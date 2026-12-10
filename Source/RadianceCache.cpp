@@ -42,6 +42,13 @@ float ComputeLuminance(const float rgb[3])
     return 0.2125f * rgb[0] + 0.7154f * rgb[1] + 0.0721f * rgb[2];
 }
 
+float ComputeCacheEnergy(const float rgb[3])
+{
+    const float lum = ComputeLuminance(rgb);
+    const float peak = std::max(rgb[0], std::max(rgb[1], rgb[2]));
+    return std::max(lum, peak * 0.5f);
+}
+
 bool TryClaimSlot(std::vector<uint32_t> &activeFrames, uint32_t slot, uint32_t frameTag)
 {
     if (activeFrames[slot] == frameTag)
@@ -164,22 +171,22 @@ void BlendCachedRadiance(const RadianceCacheEntry &previous, const float cleanRa
 
     if (prevSamples >= 2u)
     {
-        const float prevLum = ComputeLuminance(prevRad);
-        const float sampleLum = ComputeLuminance(cleanRad);
-        const float maxAllowed = std::max(prevLum, 0.5f) * 6.0f;
-        if (sampleLum > maxAllowed)
+        const float prevEnergy = ComputeCacheEnergy(prevRad);
+        const float sampleEnergy = ComputeCacheEnergy(cleanRad);
+        const float maxAllowed = std::max(prevEnergy, 0.5f) * 6.0f;
+        if (sampleEnergy > maxAllowed)
         {
-            const float scale = maxAllowed / sampleLum;
+            const float scale = maxAllowed / sampleEnergy;
             clampedSample[0] *= scale;
             clampedSample[1] *= scale;
             clampedSample[2] *= scale;
         }
-        if (prevLum > 0.05f && sampleLum < prevLum * 0.5f)
+        if (prevEnergy > 0.05f && sampleEnergy < prevEnergy * 0.5f)
         {
             samples = std::max(prevSamples / 2u, 2u);
             blend = std::max(1.0f / float(samples), 0.25f);
         }
-        else if (sampleLum > std::max(prevLum * 2.5f, prevLum + 0.25f))
+        else if (sampleEnergy > std::max(prevEnergy * 2.5f, prevEnergy + 0.25f))
         {
             samples = std::max(prevSamples / 2u, 2u);
             blend = 1.0f / float(samples);

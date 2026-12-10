@@ -210,6 +210,29 @@ void main(
         s_probeMeanDist = (validRays > 0u) ? (distSum / float(validRays)) : 0.0;
         s_probeMeanDistSq = (validRays > 0u) ? (distSqSum / float(validRays)) : 0.0;
         s_probeReject = (validRays == 0u || backHits * 10u > rayCount);
+
+        if (globalUniform.antiFireflyEnabled != 0u && validRays >= 4u)
+        {
+            float energySum = 0.0;
+            for (uint r = 0u; r < rayCount; r++)
+            {
+                if (s_rayKind[r] != 0u)
+                {
+                    energySum += q2RadianceCacheEnergy(s_rayRad[r]);
+                }
+            }
+            const float invPeers = 1.0 / float(validRays - 1u);
+            for (uint r = 0u; r < rayCount; r++)
+            {
+                if (s_rayKind[r] != 0u)
+                {
+                    const float eR = q2RadianceCacheEnergy(s_rayRad[r]);
+                    const float peerMean = max(energySum - eR, 0.0) * invPeers;
+                    s_rayRad[r] = q2RadianceCacheSoftClamp(
+                        s_rayRad[r], peerMean * 4.5 + 0.45, peerMean * 2.0 + 0.45);
+                }
+            }
+        }
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -255,7 +278,10 @@ void main(
             visWSum += visW;
         }
 
-        float3 curIrr = (cosSum > 1e-4) ? (Q2_LIGHT_VOLUME_PI * radAccum / cosSum) : (float3)0.0;
+        const float minCosDenom = float(rayCount) * 0.25;
+        float3 curIrr = (cosSum > 1e-4)
+            ? (Q2_LIGHT_VOLUME_PI * radAccum / max(cosSum, minCosDenom))
+            : (float3)0.0;
         float2 curVis = (visWSum > 1e-5)
             ? (visAccum / visWSum)
             : float2(s_probeMeanDist, s_probeMeanDistSq);
@@ -266,8 +292,8 @@ void main(
             const float2 prevVis = q2LightVolumeOctaVis[tileOrigin + innerCoord].xy;
             if (all(isfinite(prevIrr)))
             {
-                const float prevIrLum = getLuminance(prevIrr);
-                const float curIrLum = getLuminance(curIrr);
+                const float prevIrLum = q2RadianceCacheEnergy(prevIrr);
+                const float curIrLum = q2RadianceCacheEnergy(curIrr);
                 const float texelAlpha =
                     (blendAlpha > 0.5 && prevIrLum > 0.03 && curIrLum < prevIrLum * 0.25)
                     ? 1.0

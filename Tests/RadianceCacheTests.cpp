@@ -685,6 +685,37 @@ void TestRgb2BandShConservationAndColorSeparation()
           "2-band RGB SH must preserve independent red/blue directional lobes");
 }
 
+void TestSaturatedRedSlitMonteCarloStability()
+{
+    qray::RadianceCache cache;
+    const float camera[3] = { 0.0f, 0.0f, 0.0f };
+    const float pos[3] = { -3.1f, 6.5f, 1.5f };
+    const float normal[3] = { 1.0f, 0.0f, 0.0f };
+    const qray::RadianceCache::Lookup lookup =
+        qray::RadianceCache::MakeLookup(pos, normal, camera, 0.25f, 25.6f);
+
+    const float ambient[3] = { 0.05f, 0.05f, 0.05f };
+    const float redSlitSpike[3] = { 20.0f, 0.0f, 0.0f };
+    for (uint32_t f = 0u; f < qray::RadianceCache::kMaxSamples; f++)
+    {
+        cache.Put(lookup, f, ambient, 30u);
+    }
+
+    float maxRed = 0.0f;
+    float minRed = 100.0f;
+    for (uint32_t f = 16u; f < 80u; f++)
+    {
+        const bool slitHit = ((f % 16u) == 0u);
+        cache.Put(lookup, f, slitHit ? redSlitSpike : ambient, 30u);
+        float out[3] = {};
+        CHECK(cache.Get(lookup, f, 30u, out), "saturated red slit Monte Carlo cell stays live");
+        maxRed = std::max(maxRed, out[0]);
+        minRed = std::min(minRed, out[0]);
+    }
+    CHECK(maxRed < 1.05f && minRed > 0.04f,
+          "rare saturated red slit NEE draw must be clamped cleanly without ring/pop oscillation");
+}
+
 } // namespace
 
 int main()
@@ -707,6 +738,7 @@ int main()
     TestClampAndNonFiniteRejection();
     TestFireflyClampAndFastBrightening();
     TestRgb2BandShConservationAndColorSeparation();
+    TestSaturatedRedSlitMonteCarloStability();
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

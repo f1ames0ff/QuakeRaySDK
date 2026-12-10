@@ -99,12 +99,13 @@ constexpr GodRaysFramebufferBinding TRACE_FRAMEBUFFER_BINDINGS[TRACE_FRAMEBUFFER
 
 // CmGodRaysFilter set 2 (measured: `framebufGodRaysFiltered` UAV at raw 64 and the sampled views at
 // raw 187 (= 124 + 63) and 205 (= 124 + 81)).
-constexpr uint32_t FILTER_FRAMEBUFFER_BINDING_COUNT = 3;
+constexpr uint32_t FILTER_FRAMEBUFFER_BINDING_COUNT = 4;
 constexpr GodRaysFramebufferBinding FILTER_FRAMEBUFFER_BINDINGS[FILTER_FRAMEBUFFER_BINDING_COUNT] =
 {
     { RhiRtGodRaysPass::IMAGE_GOD_RAYS_FILTERED, true  }, // raw 64  framebufGodRaysFiltered (UAV)
     { RhiRtGodRaysPass::IMAGE_GOD_RAYS,          false }, // raw 187 framebufGodRays_Sampled
     { RhiRtGodRaysPass::IMAGE_Q2_VIEW_DEPTH,     false }, // raw 205 framebufQ2ViewDepth_Sampled
+    { RhiRtGodRaysPass::IMAGE_SURFACE_POSITION,  false }, // raw 143 framebufSurfacePosition_Sampled
 };
 
 constexpr uint32_t ACCUM_FRAMEBUFFER_BINDING_COUNT = 6;
@@ -710,6 +711,7 @@ bool RhiRtGodRaysPass::CreateLightShaftBlurResources()
                                    .setUnorderedAccessViewOffset(0));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(1));
+        desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)));
         lightShaftBlurLayout = device->createBindingLayout(desc);
     }
 
@@ -1059,10 +1061,23 @@ bool RhiRtGodRaysPass::CreateBlurTargets(uint32_t width, uint32_t height)
             nvrhi::TextureSubresourceSet(), nvrhi::TextureDimension::Texture2D));
         lightShaftBlurSets[i] = device->createBindingSet(blurSetDesc, lightShaftBlurLayout);
 
+        nvrhi::BindingSetDesc blurVSetDesc;
+        blurVSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, lightShaftBlurTextures[i]));
+        blurVSetDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+            1, lightShaftHistoryTextures[i], nvrhi::Format::RGBA16_FLOAT,
+            nvrhi::TextureSubresourceSet(), nvrhi::TextureDimension::Texture2D));
+        lightShaftBlurVSets[i] = device->createBindingSet(blurVSetDesc, lightShaftBlurLayout);
+
         nvrhi::BindingSetDesc filterSetDesc;
         filterSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, lightShaftBlurTextures[i]));
         lightShaftFilterSets[i] = device->createBindingSet(filterSetDesc, lightShaftFilterLayout);
-        if (lightShaftBlurSets[i] == nullptr || lightShaftFilterSets[i] == nullptr)
+
+        nvrhi::BindingSetDesc filterHalfSetDesc;
+        filterHalfSetDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, lightShaftHistoryTextures[i]));
+        lightShaftFilterHalfSets[i] = device->createBindingSet(filterHalfSetDesc, lightShaftFilterLayout);
+
+        if (lightShaftBlurSets[i] == nullptr || lightShaftBlurVSets[i] == nullptr ||
+            lightShaftFilterSets[i] == nullptr || lightShaftFilterHalfSets[i] == nullptr)
         {
             return false;
         }
@@ -1143,9 +1158,17 @@ void RhiRtGodRaysPass::ReleaseLightShaftHistory()
         {
             frameContext->Retire(lightShaftBlurSets[i]);
         }
+        if (frameContext != nullptr && lightShaftBlurVSets[i] != nullptr)
+        {
+            frameContext->Retire(lightShaftBlurVSets[i]);
+        }
         if (frameContext != nullptr && lightShaftFilterSets[i] != nullptr)
         {
             frameContext->Retire(lightShaftFilterSets[i]);
+        }
+        if (frameContext != nullptr && lightShaftFilterHalfSets[i] != nullptr)
+        {
+            frameContext->Retire(lightShaftFilterHalfSets[i]);
         }
         if (frameContext != nullptr && lightShaftHistoryTextures[i] != nullptr)
         {
@@ -1158,7 +1181,9 @@ void RhiRtGodRaysPass::ReleaseLightShaftHistory()
 
         lightShaftHistorySets[i] = nullptr;
         lightShaftBlurSets[i] = nullptr;
+        lightShaftBlurVSets[i] = nullptr;
         lightShaftFilterSets[i] = nullptr;
+        lightShaftFilterHalfSets[i] = nullptr;
         lightShaftHistoryTextures[i] = nullptr;
         lightShaftBlurTextures[i] = nullptr;
     }
@@ -1496,13 +1521,15 @@ void RhiRtGodRaysPass::RecordLightShaftBlur(nvrhi::ICommandList *pCommandList,
                                             const Target &target,
                                             uint32_t groupsX,
                                             uint32_t groupsY,
-                                            bool volumeActive)
+                                            bool volumeActive,
+                                            bool halfRes)
 {
     if (!volumeActive)
     {
         return;
     }
 
+    const uint32_t axisH = 0u;
     pCommandList->setTextureState(lightShaftHistoryTextures[frameIndex], nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::NonPixelShaderResource);
     pCommandList->setTextureState(lightShaftBlurTextures[frameIndex], nvrhi::AllSubresources,
@@ -1510,9 +1537,22 @@ void RhiRtGodRaysPass::RecordLightShaftBlur(nvrhi::ICommandList *pCommandList,
     RecordDispatch(pCommandList, blurPipeline,
                    { lightShaftBlurSets[frameIndex], paramsSets[frameIndex],
                      target.blurFramebufferSet, target.uniformSet },
-                   groupsX, groupsY, 1, nullptr);
+                   groupsX, groupsY, 1, &axisH);
     pCommandList->setTextureState(lightShaftBlurTextures[frameIndex], nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::NonPixelShaderResource);
+
+    if (halfRes)
+    {
+        const uint32_t axisV = 1u;
+        pCommandList->setTextureState(lightShaftHistoryTextures[frameIndex], nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::UnorderedAccess);
+        RecordDispatch(pCommandList, blurPipeline,
+                       { lightShaftBlurVSets[frameIndex], paramsSets[frameIndex],
+                         target.blurFramebufferSet, target.uniformSet },
+                       groupsX, groupsY, 1, &axisV);
+        pCommandList->setTextureState(lightShaftHistoryTextures[frameIndex], nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::NonPixelShaderResource);
+    }
 }
 
 bool RhiRtGodRaysPass::RenderInput(nvrhi::ICommandList *pCommandList,
@@ -1522,7 +1562,8 @@ bool RhiRtGodRaysPass::RenderInput(nvrhi::ICommandList *pCommandList,
                                    uint32_t height,
                                    nvrhi::IBuffer *pUniformBuffer,
                                    const Params &params,
-                                   bool traceReflections)
+                                   bool traceReflections,
+                                   bool debugShowGodRays)
 {
     if (!created || pCommandList == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
@@ -1539,15 +1580,6 @@ bool RhiRtGodRaysPass::RenderInput(nvrhi::ICommandList *pCommandList,
         return false;
     }
 
-    // The two static sets first: a missing shadow map or blue-noise texture skips the frame before
-    // any wrap work, and the blue-noise texture's first-use announcement happens inside, on this
-    // list. The shadow map is needed even on the clear path: every item of the trace's set 2 layout
-    // has to be filled, although the shader never samples it when `godRaysEnabled == 0`.
-    if (!PrepareShadowSet() || !PrepareBlueNoiseSet(pCommandList))
-    {
-        return false;
-    }
-
     Target *pTarget = PrepareFrame(frameIndex, pFramebuffers, width, height, pUniformBuffer);
     if (pTarget == nullptr)
     {
@@ -1556,77 +1588,107 @@ bool RhiRtGodRaysPass::RenderInput(nvrhi::ICommandList *pCommandList,
 
     Target &target = *pTarget;
 
+    const float sunLum = 0.2126f * params.sunColor[0] + 0.7152f * params.sunColor[1] + 0.0722f * params.sunColor[2];
+    const bool sunGodRaysActive = debugShowGodRays ||
+        (params.godRaysEnabled != 0u && params.godRaysIntensity > 0.0f && sunLum > 0.0f);
+    const bool volumeShaftsActive = (params.lightShaftCount > 0u || params.volumeActive != 0u);
+
+    // Idle fast-clear path: when neither volumetric sun shafts nor volumetric fog/light-shafts
+    // are active, clear GOD_RAYS_FILTERED directly instead of running clear + full-screen 5x5 filter.
+    if (!sunGodRaysActive && !volumeShaftsActive)
+    {
+        pCommandList->beginTrackingTextureState(target.engineTextures[IMAGE_GOD_RAYS_FILTERED],
+                                              nvrhi::AllSubresources,
+                                              nvrhi::ResourceStates::UnorderedAccess);
+        pCommandList->clearTextureFloat(target.engineTextures[IMAGE_GOD_RAYS_FILTERED],
+                                        nvrhi::AllSubresources,
+                                        nvrhi::Color(0.f, 0.f, 0.f, 0.f));
+        pCommandList->setTextureState(target.engineTextures[IMAGE_GOD_RAYS_FILTERED],
+                                      nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::UnorderedAccess);
+        pCommandList->commitBarriers();
+        return false;
+    }
+
+    // The two static sets first: a missing shadow map or blue-noise texture skips the frame before
+    // any wrap work, and the blue-noise texture's first-use announcement happens inside, on this
+    // list.
+    if (!PrepareShadowSet() || !PrepareBlueNoiseSet(pCommandList))
+    {
+        return false;
+    }
+
     if (!PrepareLightShaftVolumeSet(target, pCommandList))
     {
         return false;
     }
 
-    // The frame's params. The buffer is 6304 bytes (the shader's element stride) and matches the CPU
-    // mirror; the bytes are fully defined for the structured-buffer view.
-    // RenderReflections does not write the buffer again: one write per frame feeds both trace
-    // dispatches, the bytes the legacy's two `Trace` copies of the same host struct produce.
+    const bool halfRes =
+        volumeShaftsActive && (params.smokePuffCount == 0u) && (params.accumDebugMode == 0u);
+    target.halfResLightShafts = halfRes;
+
+    // The frame's params. The buffer is GOD_RAYS_PARAMS_STRIDE bytes (the shader's element stride)
+    // and matches the CPU mirror.
+    Params effectiveParams = params;
+    effectiveParams.accumPad0 = halfRes ? 1u : 0u;
     uint8_t paramsBytes[GOD_RAYS_PARAMS_STRIDE] = {};
-    std::memcpy(paramsBytes, &params, sizeof(params));
+    std::memcpy(paramsBytes, &effectiveParams, sizeof(effectiveParams));
     rhi::writeBuffer(pCommandList, paramsBuffers[frameIndex], paramsBytes, sizeof(paramsBytes));
 
     AnnounceFrameImages(pCommandList, target);
     ClearLightShaftScratch(pCommandList);
 
-    const uint32_t historyPrevious = (frameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
-    pCommandList->setTextureState(lightShaftHistoryTextures[frameIndex], nvrhi::AllSubresources,
-                                  nvrhi::ResourceStates::UnorderedAccess);
-    pCommandList->setTextureState(lightShaftHistoryTextures[historyPrevious], nvrhi::AllSubresources,
-                                  nvrhi::ResourceStates::NonPixelShaderResource);
+    if (volumeShaftsActive)
+    {
+        const uint32_t historyPrevious = (frameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
+        pCommandList->setTextureState(lightShaftHistoryTextures[frameIndex], nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::UnorderedAccess);
+        pCommandList->setTextureState(lightShaftHistoryTextures[historyPrevious], nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::NonPixelShaderResource);
 
-    // The legacy dispatch arithmetic (GodRays.cpp:268-275 and :305-306): the trace covers the
-    // shader's own half-resolution bound `((width + 1) / 2, (height + 1) / 2)`, the filter the full
-    // render size; `Utils::GetWorkGroupCount` is `1 + ceil(size / 16)`, one workgroup beyond the
-    // ceiling whose invocations the shaders' bounds checks discard.
-    const uint32_t halfWidth = (width + 1) / 2;
-    const uint32_t halfHeight = (height + 1) / 2;
-    const uint32_t traceGroupsX = Utils::GetWorkGroupCount(halfWidth, GOD_RAYS_GROUP_SIZE);
-    const uint32_t traceGroupsY = Utils::GetWorkGroupCount(halfHeight, GOD_RAYS_GROUP_SIZE);
+        const uint32_t accumWidth = halfRes ? ((width + 1u) / 2u) : width;
+        const uint32_t accumHeight = halfRes ? ((height + 1u) / 2u) : height;
+        const uint32_t accumGroupsX = Utils::GetWorkGroupCount(accumWidth, GOD_RAYS_GROUP_SIZE);
+        const uint32_t accumGroupsY = Utils::GetWorkGroupCount(accumHeight, GOD_RAYS_GROUP_SIZE);
+        RecordDispatch(pCommandList, accumPipeline,
+                       { target.lightShaftVolumeSet, lightShaftHistorySets[frameIndex],
+                         target.accumFramebufferSet, target.uniformSet, blueNoiseSet,
+                         paramsSets[frameIndex] },
+                       accumGroupsX, accumGroupsY, 1, nullptr);
+        RecordLightShaftBlur(pCommandList, frameIndex, target, accumGroupsX, accumGroupsY, true, halfRes);
+    }
 
-    const uint32_t accumGroupsX = Utils::GetWorkGroupCount(width, GOD_RAYS_GROUP_SIZE);
-    const uint32_t accumGroupsY = Utils::GetWorkGroupCount(height, GOD_RAYS_GROUP_SIZE);
-    RecordDispatch(pCommandList, accumPipeline,
-                   { target.lightShaftVolumeSet, lightShaftHistorySets[frameIndex],
-                     target.accumFramebufferSet, target.uniformSet, blueNoiseSet,
-                     paramsSets[frameIndex] },
-                   accumGroupsX, accumGroupsY, 1, nullptr);
-    RecordLightShaftBlur(pCommandList, frameIndex, target, accumGroupsX, accumGroupsY,
-                         params.lightShaftCount > 0u || params.volumeActive != 0u);
+    if (sunGodRaysActive)
+    {
+        // The primary march (passIndex 0).
+        const uint32_t halfWidth = (width + 1) / 2;
+        const uint32_t halfHeight = (height + 1) / 2;
+        const uint32_t traceGroupsX = Utils::GetWorkGroupCount(halfWidth, GOD_RAYS_GROUP_SIZE);
+        const uint32_t traceGroupsY = Utils::GetWorkGroupCount(halfHeight, GOD_RAYS_GROUP_SIZE);
 
-    // The primary march (passIndex 0). On the clear path the shader writes zeros to every
-    // half-resolution pixel and the filter then zeroes image 64 (the legacy shape,
-    // VulkanDevice.cpp:964-969).
-    const uint32_t passIndexPrimary = 0;
-    RecordDispatch(pCommandList, tracePipeline,
-                   { shadowSet, paramsSets[frameIndex], target.traceFramebufferSet,
-                     target.uniformSet, blueNoiseSet, cloudShadowBinding.GetSet() },
-                   traceGroupsX, traceGroupsY, 1, &passIndexPrimary);
+        const uint32_t passIndexPrimary = 0;
+        RecordDispatch(pCommandList, tracePipeline,
+                       { shadowSet, paramsSets[frameIndex], target.traceFramebufferSet,
+                         target.uniformSet, blueNoiseSet, cloudShadowBinding.GetSet() },
+                       traceGroupsX, traceGroupsY, 1, &passIndexPrimary);
+    }
 
     // The reflected-segment accumulation (passIndex 1) belongs after the host's reflect/refract
     // pass, which is what writes the negative Q2_VIEW_DEPTH and the segment lengths the
-    // accumulation reads (VulkanDevice.cpp:1011-1014 -> :1022-1028): this call stops after the
-    // primary march exactly when the host reports both that the shader is not on the clear path
-    // (there is something to scatter) and that the reflect/refract raygen runs (`traceReflections`,
-    // the legacy `reflectRefractMaxDepth > 0`). Every other frame is complete here, including the
-    // filter the legacy clear path records right next to the input trace (:964-969) and the
-    // reflections-disabled shape the pre-split Render recorded.
-    const bool reflectionsFollow = params.godRaysEnabled != 0 && traceReflections;
+    // accumulation reads. When sun shafts are inactive, no reflected sun march follows.
+    const bool reflectionsFollow = sunGodRaysActive && params.godRaysEnabled != 0 && traceReflections;
 
     if (!reflectionsFollow)
     {
         const uint32_t filterGroupsX = Utils::GetWorkGroupCount(width, GOD_RAYS_GROUP_SIZE);
         const uint32_t filterGroupsY = Utils::GetWorkGroupCount(height, GOD_RAYS_GROUP_SIZE);
+        nvrhi::IBindingSet *scatterSet =
+            halfRes ? lightShaftFilterHalfSets[frameIndex].Get() : lightShaftFilterSets[frameIndex].Get();
 
-        // The full-resolution bilateral upscale. The blob's params, framebuffer and uniform
-        // bindings live in engine sets 1, 2 and 3, so the leading placeholder position is filled
-        // with the empty set.
+        // The full-resolution bilateral upscale / vertical light-shaft blur.
         RecordDispatch(pCommandList, filterPipeline,
                        { emptySet, paramsSets[frameIndex], target.filterFramebufferSet,
-                         target.uniformSet, lightShaftFilterSets[frameIndex] },
+                         target.uniformSet, scatterSet },
                        filterGroupsX, filterGroupsY, 1, nullptr);
     }
 
@@ -1726,9 +1788,11 @@ void RhiRtGodRaysPass::RenderReflections(nvrhi::ICommandList *pCommandList,
     // the two leading placeholder positions are filled with the empty set.
     const uint32_t filterGroupsX = Utils::GetWorkGroupCount(width, GOD_RAYS_GROUP_SIZE);
     const uint32_t filterGroupsY = Utils::GetWorkGroupCount(height, GOD_RAYS_GROUP_SIZE);
+    nvrhi::IBindingSet *scatterSet =
+        target.halfResLightShafts ? lightShaftFilterHalfSets[frameIndex].Get() : lightShaftFilterSets[frameIndex].Get();
     RecordDispatch(pCommandList, filterPipeline,
                    { emptySet, paramsSets[frameIndex], target.filterFramebufferSet, target.uniformSet,
-                     lightShaftFilterSets[frameIndex] },
+                     scatterSet },
                    filterGroupsX, filterGroupsY, 1, nullptr);
 
     // The same restore as the input call: the sampled reads the filter left in a read-only layout go

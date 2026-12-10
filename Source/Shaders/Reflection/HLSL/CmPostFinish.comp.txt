@@ -165,6 +165,12 @@
 [8] offset 128 v4(float32)
 === builtin GlobalInvocationId
 v3(int32)
+=== builtin LocalInvocationId
+v3(int32)
+=== builtin LocalInvocationIndex
+int32
+=== builtin WorkgroupId
+v3(int32)
 === capability ImageQuery
 declared
 === capability Shader

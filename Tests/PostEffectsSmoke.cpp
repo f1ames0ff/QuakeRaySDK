@@ -895,9 +895,46 @@ void CheckFilmGrain(nvrhi::IDevice *device, const std::string &shaders)
 
     auto chroma = probe.Run(width, height, 0.5f, grainParams(0.8f, 2.5f, 0.4f), 1u);
     float maxChromaDiff = 0.0f;
+    double chromaMeanSum = 0.0;
     for (size_t i = 0; i < chroma.size(); i += 4)
+    {
+        Require(std::isfinite(chroma[i]) && std::isfinite(chroma[i + 1]) && std::isfinite(chroma[i + 2]),
+            "LDS film grain channels stay finite");
+        chromaMeanSum += 0.2126 * chroma[i] + 0.7152 * chroma[i + 1] + 0.0722 * chroma[i + 2];
         maxChromaDiff = std::max(maxChromaDiff, std::abs(chroma[i] - chroma[i + 1]));
+    }
     Require(maxChromaDiff > 0.001f, "chroma film emulsion varies across channels");
+    Require(std::abs(chromaMeanSum / double(chroma.size() / 4) - 0.5) < 0.015,
+        "LDS chroma film grain preserves mean luminance");
+
+    double boundaryDiffSum = 0.0;
+    double interiorDiffSum = 0.0;
+    size_t boundaryCount = 0;
+    size_t interiorCount = 0;
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        for (uint32_t bx : {16u, 32u, 48u})
+        {
+            if (bx < width)
+            {
+                const size_t iA = (size_t(y) * width + (bx - 1u)) * 4u;
+                const size_t iB = (size_t(y) * width + bx) * 4u;
+                boundaryDiffSum += std::abs(chroma[iB] - chroma[iA]);
+                boundaryCount++;
+            }
+            if (bx >= 2u)
+            {
+                const size_t iP = (size_t(y) * width + (bx - 2u)) * 4u;
+                const size_t iQ = (size_t(y) * width + (bx - 1u)) * 4u;
+                interiorDiffSum += std::abs(chroma[iQ] - chroma[iP]);
+                interiorCount++;
+            }
+        }
+    }
+    const double boundaryDiff = boundaryDiffSum / double(std::max<size_t>(boundaryCount, 1));
+    const double interiorDiff = interiorDiffSum / double(std::max<size_t>(interiorCount, 1));
+    Require(boundaryDiff < interiorDiff * 1.6 + 0.005,
+        "LDS film grain has no 16px workgroup-boundary seam");
 
     auto black = probe.Run(width, height, 0.0f, grainParams(1.0f, 1.0f, 0.4f), 1u);
     for (float v : black) Require(v == 0.0f, "film grain leaves black black");
@@ -989,6 +1026,30 @@ void CheckCasAndColorGrading(nvrhi::IDevice *device, const std::string &shaders)
     PostFinishProbe probe(device, shaders);
     CheckCasSharpen(probe);
     CheckColorGrading(probe);
+
+    const uint32_t width = 48, height = 48;
+    auto split = Image(width, height, 0.25f);
+    FillRect(split, width, width / 2u, width, 0u, height, 0.75f);
+    PostFinishTestParams fused{};
+    fused.casAndVignette = {0.8f, 0.5f, 0.45f, 1.0f};
+    fused.vignetteAndGrain = {0.35f, 0.6f, 2.0f, 0.3f};
+    fused.feedback0[3] = float(kPostFinishFlagCas | kPostFinishFlagVignette | kPostFinishFlagGrain);
+    auto fusedOut = probe.RunPixels(width, height, split, fused, 1u);
+    PostFinishTestParams fusedOff = fused;
+    fusedOff.casAndVignette[0] = 0.0f;
+    auto fusedOffOut = probe.RunPixels(width, height, split, fusedOff, 1u);
+    for (float v : fusedOut)
+    {
+        Require(std::isfinite(v), "fused CAS + Vignette + LDS grain stays finite");
+    }
+    const size_t leftEdge = (size_t(height / 2u) * width + (width / 2u - 1u)) * 4u;
+    const size_t rightEdge = (size_t(height / 2u) * width + (width / 2u)) * 4u;
+    const size_t corner = 0u;
+    Require(fusedOut[rightEdge] > fusedOffOut[rightEdge] + 0.02f &&
+            fusedOut[leftEdge] < fusedOffOut[leftEdge] - 0.01f,
+        "fused CAS + LDS grain preserves edge contrast boost");
+    Require(fusedOut[corner] < fusedOut[leftEdge] * 0.9f,
+        "fused vignette darkens corners relative to center");
 }
 
 void CheckBilinearEffects(nvrhi::IDevice *device, const std::string &shaders)

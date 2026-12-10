@@ -77,18 +77,28 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
     const ShPayload payload = makePayloadFromCompactHit(
         hitRecord.word0, hitRecord.word1, q2UnpackLightVolumeHitBary(hitRecord.packedBaryAndFlags));
     const Surface hit = hitInfoToSurface_Indirect(
-        getHitInfoBounce(payload, inv.probePosition, 1.0, 0.0), direction);
+        getHitInfoBounce(payload, inv.probePosition, 1.0, 32.0), direction);
     const float3 directRadiance = volumeHitDirectRadiance(hit, seed, salt + 1u);
     const float3 radiance = volumeHitMultiBounceRadiance(hit, directRadiance);
 
-    uint packedRad = encodeE5B9G9R9(clamp(radiance, (float3)0.0, (float3)28.0));
+    const float3 cleanRad = max(radiance, (float3)0.0);
+    const float3 wrcRad = (globalUniform.antiFireflyEnabled != 0u)
+        ? q2RadianceCacheSoftClamp(cleanRad, 2.5, 3.5)
+        : cleanRad;
+
+    uint packedRad = encodeE5B9G9R9(clamp(wrcRad, (float3)0.0, (float3)28.0));
     if (cell.cacheSlot < Q2_RADIANCE_CACHE_SIZE && globalUniform.radianceCacheParams.x > 0.0)
     {
         uint dummyIdx = 0u;
         uint key = 0u;
         uint key2 = 0u;
         q2RadianceCacheLookup(hit.position, hit.normalGeom, hit.cluster, dummyIdx, key, key2);
-        q2RadianceCacheCommitClaimed(cell.cacheSlot, key, key2, radiance);
+        uint hitMinFrame = 0u;
+        uint probeMinFrame = 0u;
+        q2LightVolumeGetDirtyMinFrame(hit.position, inv.cellSize, hitMinFrame);
+        q2LightVolumeGetDirtyMinFrame(inv.probePosition, inv.cellSize, probeMinFrame);
+        const uint dirtyMinFrame = max(hitMinFrame, probeMinFrame);
+        q2RadianceCacheCommitClaimedEx(cell.cacheSlot, key, key2, dirtyMinFrame, wrcRad);
         packedRad = radianceCache[cell.cacheSlot].packedRadiance;
     }
 

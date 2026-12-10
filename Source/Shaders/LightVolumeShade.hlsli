@@ -45,35 +45,17 @@ float3 volumeSkyRadiance(const float3 direction)
 float3 volumeHitLocalLights(const Surface hit, const uint seed, const uint salt)
 {
     const int gridCell = q2GetLightGridCell(hit.position);
-    const float3 rng = float3(
-        rnd24(seed, salt),
-        rnd24(seed, salt + 1u),
-        rnd24(seed, salt + 2u));
 
     uint lightIndex = LIGHT_INDEX_NONE;
-    uint lightSlot = 0u;
-    float lightPdf = 0.0;
-    bool gridCellPopulated = false;
+    float lightOneOverPdf = 0.0;
 
     if (gridCell >= 0 && gridCell < int(Q2_LIGHT_GRID_CELLS))
     {
-        uint tailIdx = 0u;
-        float tailBeta = 0.0;
-        float tailInvProb = 0.0;
-        gridCellPopulated =
-            (q2GetLightGridCount(gridCell) > 0u) ||
-            q2TryReadLightGridTail(uint(gridCell), tailIdx, tailBeta, tailInvProb);
-
-        if (gridCellPopulated)
-        {
-            float lightMass = 0.0;
-            q2SampleGridLights(gridCell, hit.position, hit.normal, hit.toViewerDir,
-                               1.0, 1.0, 0.0, rng,
-                               lightIndex, lightSlot, lightPdf, lightMass);
-        }
+        q2SampleGridLightsRisDiffuse(
+            gridCell, hit.position, hit.normal, seed, salt, lightIndex, lightOneOverPdf);
     }
 
-    if (lightIndex == LIGHT_INDEX_NONE || lightPdf <= 0.0)
+    if (lightIndex == LIGHT_INDEX_NONE || !(lightOneOverPdf > 0.0))
     {
         return (float3)0.0;
     }
@@ -109,7 +91,7 @@ float3 volumeHitLocalLights(const Surface hit, const uint seed, const uint salt)
     }
 
     float3 diffuse;
-    shadeDiffuse(hit, light, 1.0 / max(lightPdf * memberPdf, 1e-9), diffuse);
+    shadeDiffuse(hit, light, lightOneOverPdf / max(memberPdf, 1e-9), diffuse);
     return min(diffuse * visibility, (float3)20.0);
 }
 
@@ -169,7 +151,7 @@ float3 q2ShadeLightVolumeHitDirectAndBounce(
     const ShPayload payload, const float3 rayOrigin, const float3 direction, const uint seed, const uint salt)
 {
     const Surface hit = hitInfoToSurface_Indirect(
-        getHitInfoBounce(payload, rayOrigin, 1.0, 0.0), direction);
+        getHitInfoBounce(payload, rayOrigin, 1.0, 32.0), direction);
     const float3 directRadiance = volumeHitDirectRadiance(hit, seed, salt);
     return volumeHitMultiBounceRadiance(hit, directRadiance);
 }
@@ -259,7 +241,7 @@ void q2VolumeShadeAndAccumulateHit(
     if (!usedCache)
     {
         const Surface hit = hitInfoToSurface_Indirect(
-            getHitInfoBounce(payload, rayOrigin, 1.0, 0.0), direction);
+            getHitInfoBounce(payload, rayOrigin, 1.0, 32.0), direction);
         const float3 directRadiance = volumeHitDirectRadiance(hit, seed, salt);
         radiance = volumeHitMultiBounceRadiance(hit, directRadiance);
         q2RadianceCachePut(hit.position, hit.normalGeom, hit.cluster, radiance);

@@ -238,9 +238,14 @@ void FillVolumetricCameraUniform(ShGlobalUniform *gu,
                                  float aspect,
                                  bool volumetricSmokeRequested)
 {
-    const bool lightShaftsRequested = drawInfo.pSkyParams != nullptr &&
-                                      (drawInfo.pSkyParams->lightShaftsEnabled != 0 ||
-                                       drawInfo.pSkyParams->lightShaftsSun != 0);
+    const bool levelFogRequested = (gu->coreQ2RTX != 0u) &&
+                                   drawInfo.pLevelFogParams != nullptr &&
+                                   std::isfinite(drawInfo.pLevelFogParams->density) &&
+                                   drawInfo.pLevelFogParams->density > 0.0f;
+    const bool lightShaftsRequested = (drawInfo.pSkyParams != nullptr &&
+                                       (drawInfo.pSkyParams->lightShaftsEnabled != 0 ||
+                                        drawInfo.pSkyParams->lightShaftsSun != 0)) ||
+                                      levelFogRequested;
     gu->volumeCameraNear = std::max(drawInfo.cameraNear, 2.5e-5f);
 
     if (drawInfo.pVolumetricParams != nullptr)
@@ -461,7 +466,20 @@ void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
         : 0;
     const bool lightShaftsOn = lightShaftCount > 0;
 
-    out.enabled = sunShaftsOn || lightShaftsOn;
+    const bool levelFogOn = (globalUniform->coreQ2RTX != 0u) &&
+                            drawInfo.pLevelFogParams != nullptr &&
+                            std::isfinite(drawInfo.pLevelFogParams->density) &&
+                            drawInfo.pLevelFogParams->density > 0.0f;
+
+    out.enabled = sunShaftsOn || lightShaftsOn || levelFogOn;
+    out.levelFogActive = levelFogOn;
+    out.levelFogDensity = levelFogOn ? drawInfo.pLevelFogParams->density : 0.0f;
+    for (int k = 0; k < 3; k++)
+    {
+        out.levelFogColor[k] = levelFogOn
+            ? std::clamp(drawInfo.pLevelFogParams->color.data[k], 0.0f, 1.0f)
+            : 1.0f;
+    }
     out.intensity = kGodRaysRadianceScale * godRaysIntensity;
     out.eccentricity = 0.75f;
     const uint32_t quality = (drawInfo.pSkyParams != nullptr) ? std::min(drawInfo.pSkyParams->godRaysQuality, 4u) : 2u;
@@ -1999,10 +2017,18 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
     {
         QR_SET_VEC3_A( gu->levelFogColorDensity, drawInfo.pLevelFogParams->color.data );
         QR_MAX_VEC3( gu->levelFogColorDensity, 0.0f );
-        gu->levelFogColorDensity[ 3 ] = std::max( drawInfo.pLevelFogParams->density, 0.0f );
+        gu->levelFogColorDensity[ 3 ] = ( gu->coreQ2RTX != 0u )
+            ? 0.0f
+            : std::max( drawInfo.pLevelFogParams->density, 0.0f );
 
         QR_SET_VEC3( gu->levelFogSkyBlend, 0.0f, 0.0f, 0.0f );
         gu->levelFogSkyBlend[ 0 ] = std::clamp( drawInfo.pLevelFogParams->skyBlend, 0.0f, 1.0f );
+        gu->levelFogSkyBlend[ 1 ] = ( gu->coreQ2RTX != 0u &&
+                                      std::isfinite( drawInfo.pLevelFogParams->density ) &&
+                                      drawInfo.pLevelFogParams->density > 0.0f )
+            ? 1.0f
+            : 0.0f;
+        gu->levelFogSkyBlend[ 3 ] = 0.0f;
     }
     else
     {

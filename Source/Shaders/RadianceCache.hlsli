@@ -25,7 +25,7 @@
 
 #define Q2_RADIANCE_CACHE_SIZE 262144u
 #define Q2_RADIANCE_CACHE_MAX_AGE 600u
-#define Q2_RADIANCE_CACHE_MAX_SAMPLES 16u
+#define Q2_RADIANCE_CACHE_MAX_SAMPLES 32u
 #define Q2_RADIANCE_CACHE_PROBE_STEPS 4u
 #define Q2_WRC_MAX_ACTIVE_CELLS 65536u
 #define Q2_WRC_MAX_WARMUP_CELLS 8192u
@@ -183,6 +183,24 @@ void q2RadianceCacheLookup(
     index = key & (Q2_RADIANCE_CACHE_SIZE - 1u);
 }
 
+float q2RadianceCacheEnergy(const float3 rgb)
+{
+    const float3 pos = max(rgb, (float3)0.0);
+    return max(getLuminance(pos), max(pos.x, max(pos.y, pos.z)) * 0.5);
+}
+
+float3 q2RadianceCacheSoftClamp(const float3 cleanRad, const float shoulder, const float knee)
+{
+    const float energy = q2RadianceCacheEnergy(cleanRad);
+    if (!(energy > shoulder))
+    {
+        return cleanRad;
+    }
+    const float excess = energy - shoulder;
+    const float compressed = shoulder + excess / (1.0 + excess / max(knee, 1e-3));
+    return cleanRad * (compressed / energy);
+}
+
 bool q2RadianceCacheGetMinFrame(
     const float3 position, const float3 normal, const uint cluster,
     const uint minValidFrame, out float3 radiance)
@@ -256,17 +274,22 @@ bool q2RadianceCacheGet(const float3 position, const float3 normal, const uint c
 #define Q2_WRC_LOOKUP_DUP_CLAIMED 0u
 #define Q2_WRC_LOOKUP_HIT 1u
 #define Q2_WRC_LOOKUP_CLAIMED_NEW 2u
+#define Q2_WRC_LOOKUP_HIT_CLAIM_REFRESH 3u
+#define Q2_WRC_LOOKUP_STALE_HIT 4u
+#define Q2_WRC_LOOKUP_STALE_CLAIM_REFRESH 5u
 
 #if defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE)
-uint q2RadianceCacheGetOrClaimSlot(
+uint q2RadianceCacheGetOrClaimSlotImpl(
     const float3 position, const float3 normal, const uint cluster,
-    const bool allowRead, const uint minValidFrame,
-    out uint outSlot, out uint outKey, out uint outKey2, out float3 outRadiance)
+    const bool allowRead, const bool requestRefresh, const bool allowClaimNew,
+    const uint minValidFrame,
+    out uint outSlot, out uint outKey, out uint outKey2, out float3 outRadiance, out uint outSamples)
 {
     outSlot = 0xFFFFFFFFu;
     outKey = 0u;
     outKey2 = 0u;
     outRadiance = (float3)0.0;
+    outSamples = 0u;
 
     if (!(globalUniform.radianceCacheParams.x > 0.0))
     {
@@ -295,16 +318,55 @@ uint q2RadianceCacheGetOrClaimSlot(
 
         if (live && candidate.key == outKey && q2RadianceUnpackKey2(candidate.key2AndSamples) == expectedKey2)
         {
-            if ((allowRead || storedFrame == globalUniform.frameId) && storedFrame >= minValidFrame)
+            if (allowRead || storedFrame == globalUniform.frameId)
             {
                 const float3 rad = decodeE5B9G9R9(candidate.packedRadiance);
                 if (all(isfinite(rad)))
                 {
-                    outSlot = slot;
-                    outRadiance = rad;
-                    q2WrcRayStatsHit();
-                    return Q2_WRC_LOOKUP_HIT;
+                    const uint prevSamples = q2RadianceUnpackSamples(candidate.key2AndSamples);
+                    if (storedFrame >= minValidFrame)
+                    {
+                        outSlot = slot;
+                        outRadiance = rad;
+                        outSamples = prevSamples;
+                        q2WrcRayStatsHit();
+                        const uint age = globalUniform.frameId - storedFrame;
+                        const bool wantsRefresh =
+                            requestRefresh && (prevSamples < 8u || age * 2u >= maxAge);
+                        if (wantsRefresh)
+                        {
+                            uint previousTag = 0u;
+                            InterlockedExchange(radianceCacheActiveTags[slot], frameTag, previousTag);
+                            if (previousTag != frameTag)
+                            {
+                                return Q2_WRC_LOOKUP_HIT_CLAIM_REFRESH;
+                            }
+                        }
+                        return Q2_WRC_LOOKUP_HIT;
+                    }
+                    if (allowRead)
+                    {
+                        outSlot = slot;
+                        outRadiance = rad;
+                        outSamples = prevSamples;
+                        q2WrcRayStatsHit();
+                        if (requestRefresh)
+                        {
+                            uint previousTag = 0u;
+                            InterlockedExchange(radianceCacheActiveTags[slot], frameTag, previousTag);
+                            if (previousTag != frameTag)
+                            {
+                                return Q2_WRC_LOOKUP_STALE_CLAIM_REFRESH;
+                            }
+                        }
+                        return Q2_WRC_LOOKUP_STALE_HIT;
+                    }
                 }
+            }
+            if (!allowClaimNew)
+            {
+                q2WrcRayStatsMiss();
+                return Q2_WRC_LOOKUP_DUP_CLAIMED;
             }
             uint previousTag = 0u;
             InterlockedExchange(radianceCacheActiveTags[slot], frameTag, previousTag);
@@ -320,6 +382,10 @@ uint q2RadianceCacheGetOrClaimSlot(
     }
 
     q2WrcRayStatsMiss();
+    if (!allowClaimNew)
+    {
+        return Q2_WRC_LOOKUP_DUP_CLAIMED;
+    }
     for (uint step = 0u; step < Q2_RADIANCE_CACHE_PROBE_STEPS; step++)
     {
         if ((freeMask & (1u << step)) == 0u)
@@ -371,6 +437,27 @@ uint q2RadianceCacheGetOrClaimSlot(
     return Q2_WRC_LOOKUP_DUP_CLAIMED;
 }
 
+uint q2RadianceCacheGetOrClaimSlot(
+    const float3 position, const float3 normal, const uint cluster,
+    const bool allowRead, const uint minValidFrame,
+    out uint outSlot, out uint outKey, out uint outKey2, out float3 outRadiance)
+{
+    uint dummySamples = 0u;
+    return q2RadianceCacheGetOrClaimSlotImpl(
+        position, normal, cluster, allowRead, false, true, minValidFrame,
+        outSlot, outKey, outKey2, outRadiance, dummySamples);
+}
+
+uint q2RadianceCacheGetOrClaimSlotFg(
+    const float3 position, const float3 normal, const uint cluster,
+    const bool requestRefresh, const uint minValidFrame,
+    out uint outSlot, out uint outKey, out uint outKey2, out float3 outRadiance, out uint outSamples)
+{
+    return q2RadianceCacheGetOrClaimSlotImpl(
+        position, normal, cluster, true, requestRefresh, requestRefresh, minValidFrame,
+        outSlot, outKey, outKey2, outRadiance, outSamples);
+}
+
 bool q2RadianceCacheTryClaimSlot(const uint slot)
 {
     if (!(globalUniform.radianceCacheParams.x > 0.0) || slot >= Q2_RADIANCE_CACHE_SIZE)
@@ -386,7 +473,8 @@ bool q2RadianceCacheTryClaimSlot(const uint slot)
 #endif
 
 #if defined(QR_RADIANCE_CACHE_WRITEABLE)
-void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const uint key2, const float3 radiance)
+void q2RadianceCacheCommitClaimedEx(const uint chosenSlot, const uint key, const uint key2,
+                                    const uint minValidFrame, const float3 radiance)
 {
     if (!(globalUniform.radianceCacheParams.x > 0.0) || !all(isfinite(radiance)) ||
         chosenSlot >= Q2_RADIANCE_CACHE_SIZE)
@@ -404,15 +492,17 @@ void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const u
     const RadianceCacheEntry previous = radianceCache[chosenSlot];
     const uint prevSamples = q2RadianceUnpackSamples(previous.key2AndSamples);
     uint samples = 1u;
-    float3 value = cleanRad;
+    float3 value = (globalUniform.antiFireflyEnabled != 0u)
+        ? q2RadianceCacheSoftClamp(cleanRad, 0.45, 0.65)
+        : cleanRad;
     bool sameLiveKey = false;
 
     if (previous.key == key && q2RadianceUnpackKey2(previous.key2AndSamples) == expectedKey2 &&
         previous.frame != 0u && prevSamples > 0u)
     {
         const uint storedFrame = previous.frame - 1u;
-        if (globalUniform.frameId >= storedFrame &&
-            globalUniform.frameId - storedFrame <= maxAge)
+        if (storedFrame >= minValidFrame &&
+            globalUniform.frameId >= storedFrame)
         {
             const float3 prevRad = decodeE5B9G9R9(previous.packedRadiance);
             if (all(isfinite(prevRad)))
@@ -420,36 +510,13 @@ void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const u
                 sameLiveKey = true;
                 samples = min(prevSamples + 1u, Q2_RADIANCE_CACHE_MAX_SAMPLES);
                 float3 clampedSample = cleanRad;
-                float blend = 1.0 / float(samples);
-                if (prevSamples >= 2u)
+                const float blend = 1.0 / float(samples);
+                const float prevEnergy = q2RadianceCacheEnergy(prevRad);
+                const float sampleEnergy = q2RadianceCacheEnergy(cleanRad);
+                const float maxAllowed = max(prevEnergy, 0.10) * 3.0;
+                if (sampleEnergy > maxAllowed)
                 {
-                    const float prevLum = getLuminance(prevRad);
-                    const float sampleLum = getLuminance(cleanRad);
-                    const float maxAllowed = max(prevLum, 0.5) * 6.0;
-                    if (sampleLum > maxAllowed)
-                    {
-                        clampedSample *= maxAllowed / sampleLum;
-                    }
-                    if (prevLum > 0.03 && sampleLum < prevLum * 0.25)
-                    {
-                        samples = 1u;
-                        blend = 1.0;
-                    }
-                    else if (prevLum > 0.05 && sampleLum < prevLum * 0.5)
-                    {
-                        samples = max(prevSamples / 2u, 2u);
-                        blend = max(1.0 / float(samples), 0.25);
-                    }
-                    else if (sampleLum > max(prevLum * 3.0, prevLum + 0.25))
-                    {
-                        samples = 2u;
-                        blend = 0.75;
-                    }
-                    else if (sampleLum > max(prevLum * 2.5, prevLum + 0.25))
-                    {
-                        samples = max(prevSamples / 2u, 2u);
-                        blend = 1.0 / float(samples);
-                    }
+                    clampedSample *= maxAllowed / sampleEnergy;
                 }
                 value = lerp(prevRad, clampedSample, blend);
             }
@@ -476,6 +543,11 @@ void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const u
         DeviceMemoryBarrier();
         radianceCache[chosenSlot].frame = frameTag;
     }
+}
+
+void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const uint key2, const float3 radiance)
+{
+    q2RadianceCacheCommitClaimedEx(chosenSlot, key, key2, 0u, radiance);
 }
 
 #if defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE)

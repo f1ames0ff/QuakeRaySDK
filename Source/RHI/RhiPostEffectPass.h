@@ -71,6 +71,7 @@ public:
         nvrhi::IBuffer *pUniformBuffer = nullptr;
         QrDrawFramePostEffectsParams params = {};
         QrRenderSharpenTechnique sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+        bool allowPongOutput = false;
     };
 
     RhiPostEffectPass();
@@ -115,6 +116,9 @@ public:
                       uint32_t frameId);
 
     void ReleaseTargets();
+
+    void ResetLastOutput(uint32_t frameIndex);
+    nvrhi::ITexture *GetLastOutputTexture(uint32_t frameIndex) const;
 
 private:
     enum EffectId : uint32_t
@@ -381,6 +385,7 @@ private:
     static_assert(offsetof(WipePush, endTime) == 12);
 
     Target targets[MAX_FRAMES_IN_FLIGHT];
+    bool lastOutputIsPong[MAX_FRAMES_IN_FLIGHT] = {};
 
     bool warnedMissingFramebuffers = false;
     bool warnedMissingUniform = false;

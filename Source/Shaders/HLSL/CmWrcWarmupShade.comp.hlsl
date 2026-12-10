@@ -62,22 +62,33 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
         cell.word0, cell.word1, q2UnpackWrcWarmupBary(cell.packedBary));
     const float3 rayDir = safeNormalize(decodeNormal(cell.packedDir));
     const Surface hit = hitInfoToSurface_Indirect(
-        getHitInfoBounce(payload, cell.rayOrigin, 1.0, 0.0), rayDir);
+        getHitInfoBounce(payload, cell.rayOrigin, 1.0, 32.0), rayDir);
 
     const uint seed = getRandomSeed(
         int2(int(cell.cacheSlot & 0xFFFFu), int(cell.cacheSlot >> 16u)), globalUniform.frameId);
-    const float3 directRadiance = 0.5 * (
-        volumeHitDirectRadiance(hit, seed, 900u) +
-        volumeHitDirectRadiance(hit, seed, 917u));
+    float3 d0 = volumeHitDirectRadiance(hit, seed, 900u);
+    float3 d1 = volumeHitDirectRadiance(hit, seed, 917u);
+    float3 d2 = volumeHitDirectRadiance(hit, seed, 934u);
+    float3 d3 = volumeHitDirectRadiance(hit, seed, 951u);
+    if (globalUniform.antiFireflyEnabled != 0u)
+    {
+        d0 = q2RadianceCacheSoftClamp(max(d0, (float3)0.0), 1.35, 2.0);
+        d1 = q2RadianceCacheSoftClamp(max(d1, (float3)0.0), 1.35, 2.0);
+        d2 = q2RadianceCacheSoftClamp(max(d2, (float3)0.0), 1.35, 2.0);
+        d3 = q2RadianceCacheSoftClamp(max(d3, (float3)0.0), 1.35, 2.0);
+    }
+    const float3 directRadiance = 0.25 * (d0 + d1 + d2 + d3);
     const float3 radiance = volumeHitMultiBounceRadiance(hit, directRadiance);
     const float3 cleanRad = max(radiance, (float3)0.0);
     const float3 clampedRad = (globalUniform.antiFireflyEnabled != 0u)
-        ? (cleanRad / (1.0 + getLuminance(cleanRad) / 12.0))
+        ? q2RadianceCacheSoftClamp(cleanRad, 2.5, 3.5)
         : cleanRad;
 
     uint dummyIdx = 0u;
     uint key = 0u;
     uint key2 = 0u;
     q2RadianceCacheLookup(hit.position, hit.normalGeom, hit.cluster, dummyIdx, key, key2);
-    q2RadianceCacheCommitClaimed(cell.cacheSlot, key, key2, clampedRad);
+    uint dirtyMinFrame = 0u;
+    q2LightVolumeGetDirtyMinFrame(hit.position, 0.35, dirtyMinFrame);
+    q2RadianceCacheCommitClaimedEx(cell.cacheSlot, key, key2, dirtyMinFrame, clampedRad);
 }

@@ -75,6 +75,16 @@ float shaftPhase(float cosTheta, float asymmetry)
     return (1.0 - k * k) / (4.0 * PI * denominator * denominator);
 }
 
+float godRaysPhaseHG(float cosa, float g)
+{
+    const float gSqr = g * g;
+    const float num = 1.0 - abs(g);
+    const float denom = sqrt(max(1.0 - 2.0 * g * cosa + gSqr, 1e-6));
+    const float fracVal = num / denom;
+    const float scale = gSqr + (1.0 - gSqr) / (4.0 * PI);
+    return scale * (fracVal * fracVal * fracVal);
+}
+
 float shaftDistanceAttenuation(float distance, float reach, float falloff)
 {
     if (reach > 0.0 && distance >= reach)
@@ -853,7 +863,7 @@ void accumulateFroxelSun(const float3 position, inout float sh[4][3], out float3
     const LightSample sunSample = sampleDirectionalLight(sun, position, float2(0.5, 0.5));
     const float3 diff = sunSample.position - position;
     const float dist = length(diff);
-    if (dist > 1e-5 && sunSample.dw > 0.0)
+    if (dist > 1e-5 && sunSample.dw > 0.0 && (getLuminance(sunSample.color) * sunSample.dw) > 1e-6)
     {
         const float3 toSun = diff / dist;
         if (froxelShadowVisible(position, toSun, dist))
@@ -932,6 +942,10 @@ void accumulateFroxelGridLights(const float3 position, const bool singleSample, 
         last = pick;
         scale = lumSum / bestLum[pick];
     }
+    else if (!singleSample && bestLum[1] <= bestLum[0] * 0.05)
+    {
+        last = 0u;
+    }
 
     for (uint k = first; k <= last; k++)
     {
@@ -1004,11 +1018,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const int3 cell = int3(dispatchThreadID);
     const uint3 cellU = dispatchThreadID;
 
+    const bool froxelPrepopulated = params.prevCameraPosition.w > 0.5;
     const uint3 froxelDim = q2TransparencyFroxelDim();
     float3 inlineFroxelSh0 = (float3)0.0;
     float3 inlineFroxelSunSh0 = (float3)0.0;
     bool hasInlineFroxel = false;
-    if (globalUniform.transparencyFroxelParams.x != 0u &&
+    if (!froxelPrepopulated &&
+        globalUniform.transparencyFroxelParams.x != 0u &&
         froxelDim.x > 0u && froxelDim.y > 0u && froxelDim.z > 0u &&
         all(cellU < froxelDim))
     {
@@ -1030,6 +1046,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (params.debugMode == 99u)
     {
         rayCounter[0] = 0u;
+        lightShaftVolume[cell] = (float4)sunVisibility[0];
+        return;
     }
 
     if (params.debugMode == 0u && params.depthBoundsEnabled != 0u)
@@ -1055,6 +1073,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float fogScatteringSigma = 0.0;
     float fogExtinctionSigma = 0.0;
     shaftMediumSigma(center, fogScatteringSigma, fogExtinctionSigma);
+    const float shaftOnlySigma = max(params.mediumEmissive.w, 0.0) * shaftWorldMask(center);
+    const float beamScatterSigma = max(fogScatteringSigma, shaftOnlySigma);
 
     const uint clusterCount = params.lightListClusterCount;
     const uint clusterIndex = volumeClusterIndex(cell);
@@ -1253,11 +1273,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     if (params.debugMode == 1u)
     {
-        lightShaftVolume[cell] = float4(scatteringSigma, scatteringSigma, scatteringSigma, 1.0);
+        const float dbgSigma = max(scatteringSigma, shaftOnlySigma);
+        lightShaftVolume[cell] = float4(dbgSigma, dbgSigma, dbgSigma, 1.0);
         return;
     }
 
-    if (params.debugMode == 0u && scatteringSigma <= 1e-6 && extinctionSigma <= 1e-6)
+    if (params.debugMode == 0u &&
+        scatteringSigma <= 1e-6 && extinctionSigma <= 1e-6 &&
+        beamScatterSigma <= 1e-6 && params.sunEnabled != 2u)
     {
         lightShaftVolume[cell] = (float4)0;
         return;
@@ -1350,21 +1373,29 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         }
     }
 
+    float3 autoSunInScatter = (float3)0;
+    float sunClusterVis = 0.0;
+    float sunCloudTrans = 1.0;
     if (params.sunEnabled != 0u && dot(params.sunDirection.xyz, params.sunDirection.xyz) > 0.000001)
     {
         const float3 sunDirection = normalize(params.sunDirection.xyz);
-        float visibility = 0.0;
-        if (clusterCount > 0u && clusterIndex < clusterCount)
+        const float3 sunEvalPos = lerp(segStart, segEnd, jitter.z);
+        float visibility = lightShaftVisibility(sunEvalPos, sunEvalPos + sunDirection * MAX_RAY_LENGTH);
+
+        sunClusterVis = visibility;
+        sunCloudTrans = getCloudSunTransmittance(sunEvalPos, sunDirection, true);
+        visibility *= sunCloudTrans;
+        if (params.sunEnabled == 2u)
         {
-            visibility = sunVisibility[clusterIndex];
+            const float ecc = (params.sunColor.w > 0.0) ? clamp(params.sunColor.w, -0.95, 0.95) : 0.75;
+            const float cosa = -dot(toViewer, sunDirection);
+            autoSunInScatter = params.sunColor.rgb *
+                               (visibility * shaftWorldMask(sunEvalPos) * godRaysPhaseHG(cosa, ecc));
         }
         else
         {
-            visibility = lightShaftVisibility(center, center + sunDirection * MAX_RAY_LENGTH);
+            sunRadiance += params.sunColor.rgb * visibility * shaftPhase(dot(sunDirection, toViewer), 0.5);
         }
-
-        visibility *= getCloudSunTransmittance(center, sunDirection, true);
-        sunRadiance += params.sunColor.rgb * visibility * shaftPhase(dot(sunDirection, toViewer), 0.5);
     }
 
     // Froxel in-scatter of the fog (Light Volume indirect + the two brightest grid lights, plus
@@ -1375,31 +1406,67 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     // same E / PI the glass applies (GlassPaint.hlsli), and the same footing as sunRadiance
     // (sunColor * shaftPhase, a 1 / (4 PI)-normalized phase), so no extra gain is applied.
     float3 froxelIndirect = (float3)0.0;
-    if (globalUniform.transparencyFroxelParams.x == 1u && fogScatteringSigma > 1e-6)
+    const bool levelFogTintOn = globalUniform.levelFogSkyBlend.y > 0.5;
+    if (fogScatteringSigma > 1e-6 &&
+        (globalUniform.transparencyFroxelParams.x == 1u ||
+         (levelFogTintOn && globalUniform.lightVolumeParams.x > 0.5)))
     {
-        const bool fogSunActive = params.sunEnabled != 0u &&
+        const bool fogSunActive = params.sunEnabled == 1u &&
                                   dot(params.sunDirection.xyz, params.sunDirection.xyz) > 0.000001;
-        const float froxelBlendBase = saturate(globalUniform.transparencyFroxelBlendParams.x);
-        if (hasInlineFroxel &&
+        const float froxelBlendBase = (globalUniform.transparencyFroxelParams.x == 1u)
+            ? saturate(globalUniform.transparencyFroxelBlendParams.x)
+            : 1.0;
+        if (globalUniform.transparencyFroxelParams.x == 1u &&
+            hasInlineFroxel &&
             froxelDim.x == params.volumeSizeX &&
             froxelDim.y == params.volumeSizeY &&
             froxelDim.z == params.volumeSizeZ)
         {
-            const float3 uvw = (float3(cellU) + 0.5) / float3(froxelDim);
-            const float froxelFade = q2TransparencyFroxelEdgeFade(uvw);
             const float3 fogSh0 = fogSunActive ? max(inlineFroxelSh0 - inlineFroxelSunSh0, (float3)0.0)
                                                : inlineFroxelSh0;
-            froxelIndirect = fogSh0 * 0.282095 * (froxelBlendBase * froxelFade);
+            froxelIndirect = fogSh0 * 0.282095 * froxelBlendBase;
+        }
+        else if (globalUniform.transparencyFroxelParams.x == 1u && froxelPrepopulated)
+        {
+            const float nearPlane = shaftFroxelNear(globalUniform.volumeCameraNear);
+            float3 uvw;
+            bool hasUvw = false;
+            if (isfinite(globalUniform.volumeCameraFar) &&
+                globalUniform.volumeCameraFar > nearPlane + 0.1)
+            {
+                uvw = float3((float2(cell.xy) + 0.5) / float2((float)params.volumeSizeX, (float)params.volumeSizeY),
+                             ((float)cell.z + 0.5) / (float)params.volumeSizeZ);
+                hasUvw = true;
+            }
+            else
+            {
+                hasUvw = q2TransparencyFroxelWorldToUvw(center, uvw);
+            }
+
+            float3 fogSh0;
+            float unusedEdgeFade;
+            if (hasUvw && q2SampleTransparencyFroxelL0FromUvw(uvw, fogSh0, unusedEdgeFade))
+            {
+                fogSh0 = max(fogSh0, (float3)0.0);
+                if (fogSunActive && globalUniform.directionalLightExists != 0 && sunClusterVis > 0.0)
+                {
+                    const DirectionalLight sun =
+                        decodeAsDirectionalLight(lightSources[LIGHT_ARRAY_DIRECTIONAL_LIGHT_OFFSET]);
+                    const LightSample sunSample = sampleDirectionalLight(sun, center, float2(0.5, 0.5));
+                    const float3 sunSh0 = sunSample.color *
+                                          (sunSample.dw * sunClusterVis * sunCloudTrans * 0.282095);
+                    fogSh0 = max(fogSh0 - sunSh0, (float3)0.0);
+                }
+                froxelIndirect = fogSh0 * 0.282095 * froxelBlendBase;
+            }
         }
         else if (globalUniform.lightVolumeParams.x > 0.5)
         {
             // The froxel buffer is written by this very dispatch, so a fog volume of another size
-            // cannot read it: evaluate the same froxel lighting inline at the fog cell instead
-            // (one stochastic grid-light ray when the fog accumulates temporally).
-            float3 uvw;
+            // (or a frame with transparency froxels disabled) evaluates Light Volume irradiance
+            // inline at the fog cell instead.
             float lvSh[4][3];
-            if (q2TransparencyFroxelWorldToUvw(center, uvw) &&
-                q2SampleLightVolumeShChebyshev(center, lvSh) && isfinite(lvSh[0][0]))
+            if (q2SampleLightVolumeShChebyshev(center, lvSh) && isfinite(lvSh[0][0]))
             {
                 if (!fogSunActive)
                 {
@@ -1411,16 +1478,21 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                                                   104729u * (uint)cell.z + 31337u * globalUniform.frameId);
                 accumulateFroxelGridLights(center, singleSample, rngSeed, lvSh);
                 const float3 fogSh0 = max(float3(lvSh[0][0], lvSh[0][1], lvSh[0][2]), (float3)0.0);
-                const float froxelFade = q2TransparencyFroxelEdgeFade(uvw);
-                froxelIndirect = fogSh0 * 0.282095 * (froxelBlendBase * froxelFade);
+                froxelIndirect = fogSh0 * 0.282095 * froxelBlendBase;
             }
         }
     }
 
     const float shaftIntensity = max(params.lightShaftIntensity, 0.0);
-    const float3 albedo = (float3)max(params.mediumAlbedo, 0.0);
-    const float3 fogInScatter = (params.mediumEmissive.rgb + shaftOnlyRadiance + sunRadiance + froxelIndirect) *
-                                (shaftIntensity * albedo * fogScatteringSigma);
+    const float3 fogTint = levelFogTintOn
+        ? clamp(globalUniform.levelFogColorDensity.rgb, (float3)0.0, (float3)1.0)
+        : (float3)1.0;
+    const float3 albedo = (float3)max(params.mediumAlbedo, 0.0) * fogTint;
+    const float3 mediumFogInScatter = (params.mediumEmissive.rgb + froxelIndirect) *
+                                      (shaftIntensity * albedo * fogScatteringSigma);
+    const float3 beamInScatter = (shaftOnlyRadiance + sunRadiance) *
+                                 (shaftIntensity * albedo * beamScatterSigma);
+    const float3 fogInScatter = mediumFogInScatter + beamInScatter;
     const float smokeAlbedo = max(params.smokeScatterAlbedo, 0.05);
     float3 smokeInScatter = (float3)0.0;
     if (macroSmokeExtinct > 1e-6)
@@ -1433,7 +1505,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         smokeInScatter = compressedSourceRad * macroSmokeExtinct;
     }
 
-    float4 current = float4(fogInScatter + smokeInScatter, extinctionSigma);
+    float4 current = float4(fogInScatter + smokeInScatter + autoSunInScatter, extinctionSigma);
 
     if (params.debugMode == 2u)
     {
@@ -1462,7 +1534,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const float smokeWeight = min(fogWeight, 0.15);
             const float weight = lerp(fogWeight, smokeWeight, smokeFraction) * edgeFade;
             current.rgb = lerp(current.rgb, max(history.rgb, (float3)0.0), weight);
-            current.a = lerp(current.a, max(history.a, 0.0), weight);
+            current.a = (extinctionSigma > 1e-6) ? lerp(current.a, max(history.a, 0.0), weight) : 0.0;
         }
     }
 

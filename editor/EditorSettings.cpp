@@ -388,11 +388,12 @@ void BuildEditorFrameParams(const EditorRenderSettings &settings, const float su
 
     PopulateVolumetricParams(settings, sunDirection, sunIntensity, skyFlatColor, out.volume);
 
+    const bool fogActive = settings.fogEnabled && settings.fogDensity > 0.0f;
     out.fog.color = { { settings.fogColor[0], settings.fogColor[1], settings.fogColor[2] } };
     // The game divides the worldspawn density by the 64 the classic renderer
     // scaled it with, so a mid-range 0.05 fades the distance instead of everything.
-    out.fog.density = settings.fogDensity > 0.0f ? settings.fogDensity / 64.0f : 0.0f;
-    out.fog.skyBlend = settings.fogDensity > 0.0f ? settings.fogSkyBlend : 0.0f;
+    out.fog.density = fogActive ? settings.fogDensity / 64.0f : 0.0f;
+    out.fog.skyBlend = fogActive ? settings.fogSkyBlend : 0.0f;
 
     out.reflectRefract = {};
     // The panel authors the water look; the rest of the block is the game's own cvar

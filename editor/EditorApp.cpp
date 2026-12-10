@@ -2194,6 +2194,7 @@ bool EditorApp::OpenSceneNow(const std::string &path)
         ApplyEditorSkyScope(m_skyGlobals, false, m_settings, m_sun);
     }
 
+    m_settings.fogEnabled = false;
     m_settings.fogColor[0] = 1.0f;
     m_settings.fogColor[1] = 1.0f;
     m_settings.fogColor[2] = 1.0f;
@@ -7456,17 +7457,6 @@ void EditorApp::DrawGlobalSettings()
         LogRect("godrays rt_sky_godrays_sky_threshold");
     }
 
-    if (ImGui::CollapsingHeader("Volumetric fog", openGroup))
-    {
-        const char *volumeTypes[] = { "Off", "Depth based", "Full" };
-        ImGui::Combo("Volume type", &settings.volumeType, volumeTypes, IM_ARRAYSIZE(volumeTypes));
-        ImGui::SliderFloat("Scattering", &settings.volumeScatter, 0.0f, 1.0f, "%.3f");
-        ImGui::SliderFloat("Ambient", &settings.volumeAmbient, 0.0f, 8.0f, "%.2f");
-        ImGui::SliderFloat("Far", &settings.volumeFar, 0.0f, 4000.0f, "%.0f units");
-        ImGui::SliderFloat("Light intensity", &settings.volumeLightIntensity, 0.0f, 1000.0f, "%.0f");
-        ImGui::SliderFloat("Asymmetry", &settings.volumeAsymmetry, -0.99f, 0.99f, "%.2f");
-    }
-
     DrawLegacyTonemapAndHdrSection(settings, openGroup);
 
     if (ImGui::CollapsingHeader("Water / Acid", openGroup))
@@ -7489,9 +7479,18 @@ void EditorApp::DrawGlobalSettings()
 
     if (ImGui::CollapsingHeader("Level fog", openGroup))
     {
-        ImGui::ColorEdit3("Fog colour", settings.fogColor);
-        ImGui::SliderFloat("Density", &settings.fogDensity, 0.0f, 1.0f, "%.4f");
-        ImGui::SliderFloat("Sky blend", &settings.fogSkyBlend, 0.0f, 1.0f, "%.2f");
+        const bool wasFogEnabled = settings.fogEnabled;
+        ImGui::Checkbox("Fog##level", &settings.fogEnabled);
+        if (!wasFogEnabled && settings.fogEnabled && settings.fogDensity <= 0.0f)
+        {
+            settings.fogDensity = 0.08f;
+        }
+        if (settings.fogEnabled)
+        {
+            ImGui::ColorEdit3("Fog colour", settings.fogColor);
+            ImGui::SliderFloat("Density", &settings.fogDensity, 0.0f, 1.0f, "%.4f");
+            ImGui::SliderFloat("Sky blend", &settings.fogSkyBlend, 0.0f, 1.0f, "%.2f");
+        }
 
         // The game's button sits at the bottom of the same fog group, because regenerate is a
         // level-wide action of the tab the fog belongs to rather than a material edit.
@@ -9074,10 +9073,7 @@ EditorLevelFog EditorApp::LevelFog() const
     }
 
     fog.density = std::max(0.0f, m_settings.fogDensity);
-    // The panel has one density slider and no second switch, so a non-zero density is what shows
-    // the fog: a file that says `enabled: false` reads back as density 0 rather than as a value
-    // the level does not draw.
-    fog.enabled = fog.density > 0.0f;
+    fog.enabled = m_settings.fogEnabled && fog.density > 0.0f;
     return fog;
 }
 

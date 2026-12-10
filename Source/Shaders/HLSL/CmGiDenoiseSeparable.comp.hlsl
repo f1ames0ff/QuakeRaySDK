@@ -58,7 +58,8 @@ groupshared float s_depth[GI_DENOISE_TILE];
 
 float giDcLuma(const float4 shR, const float4 shG, const float4 shB)
 {
-    return getLuminance(max(float3(shR.x, shG.x, shB.x), (float3)0.0)) * 0.88622693;
+    const float3 dc = max(float3(shR.x, shG.x, shB.x), (float3)0.0) * 0.88622693;
+    return max(getLuminance(dc), max(dc.x, max(dc.y, dc.z)) * 0.5);
 }
 
 uint packHalf2(const float2 v)
@@ -185,14 +186,20 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
 
     const int2 cRegPix = q2FgSampleCoord(fgCoord, step, globalUniform.frameId, width, height);
     const int2 cCbPix = getCheckerboardPix(cRegPix);
-    const float3 cViewDir = safeNormalize(g_inViewDirection.Load(int3(cCbPix, 0)).xyz);
+    const float3 cViewDir = (cDepth > 0.0)
+        ? safeNormalize(getRayDir(getPixelUVWithJitter(cRegPix)))
+        : safeNormalize(g_inViewDirection.Load(int3(cCbPix, 0)).xyz);
     const float grazing = smoothstep(0.45, 0.10, abs(dot(cGeoNorm, cViewDir)));
     const float depthRelTol = max(
         abs(cDepth) * lerp((stride > 1) ? 0.08 : 0.06, (stride > 1) ? 0.32 : 0.28, grazing),
         (stride > 1) ? 0.08 : 0.05);
+    const float invDepthRelTol = 1.0 / depthRelTol;
 
     const float diffHitC = cMeta.x;
-    const float sigmaDiff = lerp(1.5, 3.0, saturate(diffHitC / 2.5));
+    const float sigmaDiff = (stride > 1)
+        ? lerp(2.2, 3.4, saturate(diffHitC / 2.0))
+        : lerp(2.1, 3.2, saturate(diffHitC / 2.0));
+    const float negInv2Sigma2 = -0.5 / (sigmaDiff * sigmaDiff);
     const float lumaC = giDcLuma(cShR, cShG, cShB);
 
     float4 neighShR = (float4)0.0;
@@ -237,17 +244,21 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         {
             continue;
         }
-        const float3 jGeoNorm = safeNormalize(jGeoTag.xyz);
+        const float3 jGeoNorm = jGeoTag.xyz;
         const float geoDot = saturate(dot(cGeoNorm, jGeoNorm));
         if (geoDot <= 0.45)
         {
             continue;
         }
 
-        const float wGeoNorm = pow(geoDot, 8.0);
-        const float wDepth = exp(-square((jDepth - cDepth) / depthRelTol));
-        const float wBaseDiffuse = wGeoNorm * wDepth;
-        if (wBaseDiffuse <= 1e-4)
+        const float g2 = geoDot * geoDot;
+        const float g4 = g2 * g2;
+        const float wGeoNorm = g4 * g4;
+        const float depthArg = square((jDepth - cDepth) * invDepthRelTol);
+        const float fr = float(r);
+        const float spatArg = (fr * fr) * (-negInv2Sigma2);
+        const float wBaseSpatial = wGeoNorm * exp(-(depthArg + spatArg));
+        if (wBaseSpatial <= 1e-4)
         {
             continue;
         }
@@ -259,13 +270,14 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
         const float4 jShR = unpackHalf4(s_shR[jSlot]);
         const float4 jShG = unpackHalf4(s_shG[jSlot]);
         const float4 jShB = unpackHalf4(s_shB[jSlot]);
-        const float fr = float(r);
-        const float wSpatDiff = exp(-0.5 * (fr * fr) / (sigmaDiff * sigmaDiff));
-        float wDiff = wBaseDiffuse * wSpatDiff * wHitDiff;
+        float wDiff = wBaseSpatial * wHitDiff;
         if (globalUniform.antiFireflyEnabled != 0u)
         {
             const float lumaJ = giDcLuma(jShR, jShG, jShB);
-            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * 3.0 - 0.12) * 1.5);
+            const float mult = (stride == 1) ? 3.0 : 2.4;
+            const float bias = (stride == 1) ? 0.16 : 0.12;
+            const float strength = (stride == 1) ? 0.90 : 1.15;
+            wDiff *= 1.0 / (1.0 + max(0.0, lumaJ - lumaC * mult - bias) * strength);
         }
 
         neighShR += jShR * wDiff;
@@ -278,11 +290,14 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID)
     float4 clampedCShR = cShR;
     float4 clampedCShG = cShG;
     float4 clampedCShB = cShB;
-    if (globalUniform.antiFireflyEnabled != 0u && neighW >= 0.65)
+    if (globalUniform.antiFireflyEnabled != 0u && neighW >= 0.45)
     {
         const float invNeighW = 1.0 / neighW;
         const float neighMeanLuma = giDcLuma(neighShR * invNeighW, neighShG * invNeighW, neighShB * invNeighW);
-        const float maxAllowed = neighMeanLuma * lerp(4.5, 3.5, saturate((neighW - 0.65) / 1.0)) + 0.06;
+        const float clampMult = (stride == 1)
+            ? lerp(3.4, 2.6, saturate((neighW - 0.45) / 1.2))
+            : lerp(2.8, 2.2, saturate((neighW - 0.45) / 1.2));
+        const float maxAllowed = neighMeanLuma * clampMult + ((stride == 1) ? 0.12 : 0.08);
         if (lumaC > maxAllowed)
         {
             const float scale = maxAllowed / max(lumaC, 1e-4);

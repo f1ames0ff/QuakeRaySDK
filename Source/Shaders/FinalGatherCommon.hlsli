@@ -85,18 +85,27 @@ void q2FgEncodeRgbSH(const float3 radiance, const float3 dir, const float hitDis
     outMeta = float4(clamp(hitDistance, 0.0, 64.0), 1.0, 0.0, 0.0);
 }
 
+float q2FgEvalChannelSH(const float4 sh, const float3 evalN)
+{
+    const float r0 = 0.88622693 * sh.x;
+    if (!(r0 > 1e-6))
+    {
+        return 0.0;
+    }
+    const float r1Dot = 1.0233267 * (sh.y * evalN.y + sh.z * evalN.z + sh.w * evalN.x);
+    if (r1Dot >= 0.0)
+    {
+        return r0 + r1Dot;
+    }
+    return (r0 * r0) / max(r0 - r1Dot, 1e-6);
+}
+
 float3 q2FgEvalRgbSH(const float4 shR, const float4 shG, const float4 shB, const float3 evalN)
 {
-    const float4 evalVec = float4(
-        0.88622693,
-        1.0233267 * evalN.y,
-        1.0233267 * evalN.z,
-        1.0233267 * evalN.x);
-
     const float3 rgb = float3(
-        dot(shR, evalVec),
-        dot(shG, evalVec),
-        dot(shB, evalVec));
+        q2FgEvalChannelSH(shR, evalN),
+        q2FgEvalChannelSH(shG, evalN),
+        q2FgEvalChannelSH(shB, evalN));
     return all(isfinite(rgb)) ? max(rgb, (float3)0.0) : (float3)0.0;
 }
 

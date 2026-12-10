@@ -254,24 +254,12 @@ void ComputeViewProjection(const float sunDirection[3],
 
 }
 
-// One collector's GeometryDrawInfos in the shape the shadow map consumes. The collector builds them
-// from its CPU-side transforms and its live geometry descriptors (VertexCollector.cpp:871-940), so
-// they are valid under `rhiframe`; the two VkBuffer fields of every entry are dropped because the
-// NVRHI handles of RhiShadowMapPass::GeometryBuffers are what the RHI pass binds instead.
-//
-// The definition sits outside the anonymous namespace: a member function has to be defined in a
-// namespace that encloses its class, and the helpers above deliberately keep file-local linkage.
-void RhiShadowMapPass::MakeDrawItems(const VertexCollector *pCollector, std::vector<DrawItem> &outItems)
+// Static depth cache + DrawItem layout check: Memcmp compares cached instanced draws cleanly.
+void RhiShadowMapPass::AppendDrawInfos(const std::vector<VertexCollector::GeometryDrawInfo> &infos,
+                                       std::vector<DrawItem> &outItems)
 {
-    outItems.clear();
-
-    if (pCollector == nullptr)
-    {
-        return;
-    }
-
-    const std::vector<VertexCollector::GeometryDrawInfo> infos = pCollector->GetGeometryDrawInfos();
-    outItems.reserve(infos.size());
+    static_assert(sizeof(DrawItem) == 80, "DrawItem must have no padding");
+    outItems.reserve(outItems.size() + infos.size());
 
     for (const VertexCollector::GeometryDrawInfo &info : infos)
     {
@@ -299,6 +287,8 @@ RhiShadowMapPass::~RhiShadowMapPass()
 
     // The pipeline references its shader and layout, so it goes first.
     pipeline = nullptr;
+    staticFramebuffer = nullptr;
+    staticDepthTexture = nullptr;
     framebuffer = nullptr;
     shadowSampler = nullptr;
     depthTexture = nullptr;
@@ -470,23 +460,49 @@ bool RhiShadowMapPass::Create(nvrhi::IDevice *pDevice,
     return true;
 }
 
-void RhiShadowMapPass::AppendInstancedDrawItems(const std::vector<VertexCollector::GeometryDrawInfo> *pInstancedDraws,
-                                                std::vector<DrawItem> &outItems)
+bool RhiShadowMapPass::EnsureStaticCacheResources()
 {
-    if (pInstancedDraws == nullptr)
+    if (staticDepthTexture != nullptr && staticFramebuffer != nullptr)
     {
-        return;
+        return true;
     }
-    for (const VertexCollector::GeometryDrawInfo &src : *pInstancedDraws)
+
+    if (device == nullptr)
     {
-        DrawItem item = {};
-        item.baseVertex = src.baseVertex;
-        item.firstIndex = src.firstIndex;
-        item.indexCount = src.indexCount;
-        item.vertexCount = src.vertexCount;
-        memcpy(item.model, src.model, sizeof(item.model));
-        outItems.push_back(item);
+        return false;
     }
+
+    nvrhi::TextureDesc staticDesc;
+    staticDesc.width = SHADOW_MAP_SIZE;
+    staticDesc.height = SHADOW_MAP_SIZE;
+    staticDesc.format = DEPTH_FORMAT;
+    staticDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    staticDesc.mipLevels = 1;
+    staticDesc.arraySize = 1;
+    staticDesc.sampleCount = 1;
+    staticDesc.isShaderResource = false;
+    staticDesc.isRenderTarget = true;
+    staticDesc.isUAV = false;
+    staticDesc.initialState = nvrhi::ResourceStates::CopySource;
+    staticDesc.keepInitialState = true;
+
+    staticDepthTexture = rhi::createTexture(device, staticDesc, "RhiShadowMap static cache 4096x4096 (D32)");
+    if (staticDepthTexture == nullptr)
+    {
+        return false;
+    }
+
+    nvrhi::FramebufferDesc fbDesc;
+    fbDesc.setDepthAttachment(staticDepthTexture);
+    staticFramebuffer = device->createFramebuffer(fbDesc);
+    if (staticFramebuffer == nullptr)
+    {
+        staticDepthTexture = nullptr;
+        return false;
+    }
+
+    staticDepthValid = false;
+    return true;
 }
 
 bool RhiShadowMapPass::Render(nvrhi::ICommandList *pCommandList,
@@ -505,25 +521,58 @@ bool RhiShadowMapPass::Render(nvrhi::ICommandList *pCommandList,
         return false;
     }
 
-    // The legacy computes the view-projection before it looks at the geometry and writes both
-    // outputs even when it draws nothing (ShadowMap.cpp:546-554); the god-rays params then carry
-    // them unchanged. The single image keeps a single pair of these values coherent.
     ComputeViewProjection(sunDirection, aabbMin, aabbMax, outViewProjection, outDepthScale);
     memcpy(lastViewProjection, outViewProjection, sizeof(lastViewProjection));
     lastDepthScale = *outDepthScale;
 
-    // The two lists of the legacy loops (ShadowMap.cpp:548-549). Both are host-side data - the
-    // collector builds them from its CPU-side transforms - so they are valid under `rhiframe`.
-    staticDraws.clear();
-    dynamicDraws.clear();
-    MakeDrawItems(pStaticCollector, staticDraws);
-    AppendInstancedDrawItems(pInstancedDraws, staticDraws);
-    MakeDrawItems(pDynamicCollector, dynamicDraws);
-
-    if (staticDraws.empty() && dynamicDraws.empty())
+    const uint64_t currentGen =
+        (pStaticCollector != nullptr) ? pStaticCollector->GetNonMovableGeneration() : UINT64_MAX;
+    const bool nonMovableUnchanged =
+        (pStaticCollector == cachedStaticCollector) && (currentGen == cachedNonMovableGen);
+    if (!nonMovableUnchanged)
     {
-        // Nothing to draw: the image keeps the previous frame's contents, exactly like the legacy,
-        // which returns before its barrier and render pass (ShadowMap.cpp:551-554).
+        nonMovableDraws.clear();
+        if (pStaticCollector != nullptr)
+        {
+            pStaticCollector->GetDrawInfosByFilterMask(
+                static_cast<VertexCollectorFilterTypeFlags>(
+                    VertexCollectorFilterTypeFlagBits::CF_STATIC_NON_MOVABLE),
+                scratchDrawInfos);
+            AppendDrawInfos(scratchDrawInfos, nonMovableDraws);
+        }
+        cachedStaticCollector = pStaticCollector;
+        cachedNonMovableGen = currentGen;
+        staticDepthValid = false;
+    }
+
+    movableStaticDraws.clear();
+    if (pStaticCollector != nullptr)
+    {
+        pStaticCollector->GetDrawInfosByFilterMask(
+            static_cast<VertexCollectorFilterTypeFlags>(
+                VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE),
+            scratchDrawInfos);
+        AppendDrawInfos(scratchDrawInfos, movableStaticDraws);
+    }
+
+    instancedDraws.clear();
+    if (pInstancedDraws != nullptr)
+    {
+        AppendDrawInfos(*pInstancedDraws, instancedDraws);
+    }
+
+    dynamicDraws.clear();
+    if (pDynamicCollector != nullptr)
+    {
+        pDynamicCollector->GetDrawInfosByFilterMask(
+            ~static_cast<VertexCollectorFilterTypeFlags>(0), scratchDrawInfos);
+        AppendDrawInfos(scratchDrawInfos, dynamicDraws);
+    }
+
+    const bool anyStaticDraws =
+        !nonMovableDraws.empty() || !movableStaticDraws.empty() || !instancedDraws.empty();
+    if (!anyStaticDraws && dynamicDraws.empty())
+    {
         return false;
     }
 
@@ -533,10 +582,7 @@ bool RhiShadowMapPass::Render(nvrhi::ICommandList *pCommandList,
         return false;
     }
 
-    // A draw list can only be recorded against the buffers that hold its frame data. The legacy
-    // binds the collector's own buffers unconditionally; the RHI pass needs the host's handles, so a
-    // missing pair is a wiring error and the frame is skipped rather than drawn with wrong data.
-    const bool staticReady = staticDraws.empty() ||
+    const bool staticReady = !anyStaticDraws ||
         (geometryBuffers.staticVertices != nullptr && geometryBuffers.staticIndices != nullptr);
     const bool dynamicReady = dynamicDraws.empty() ||
         (geometryBuffers.dynamicVertices != nullptr && geometryBuffers.dynamicIndices != nullptr);
@@ -554,11 +600,6 @@ bool RhiShadowMapPass::Render(nvrhi::ICommandList *pCommandList,
         return false;
     }
 
-    // The flags the NVRHI validation device checks on every vertex/index binding
-    // (validation-commandlist.cpp:595-614) and that the Vulkan usage VUIDs of the buffers themselves
-    // back (VUID-vkCmdBindVertexBuffers-pBuffers-00627 and VUID-vkCmdBindIndexBuffer-buffer-08784,
-    // both checked by the layer this project runs); a handle without them is a wiring error the
-    // module reports once (see the header).
     if (!warnedBufferFlags)
     {
         const auto lacksFlag = [](nvrhi::IBuffer *pBuffer, bool isVertex)
@@ -583,27 +624,76 @@ bool RhiShadowMapPass::Render(nvrhi::ICommandList *pCommandList,
         }
     }
 
-    // NVRHI's attachment loadOp is always LOAD (vulkan-graphics.cpp:80, :111), so the clear the
-    // legacy render pass does on its depth attachment (ShadowMap.cpp:590-591) is an explicit
-    // command. It runs once, before the first draw, and the backend places it through CopyDest
-    // (vulkan-texture.cpp:647-688), which is also the transition into the attachment use.
-    pCommandList->clearDepthStencilTexture(depthTexture, nvrhi::AllSubresources,
-                                           true, DEPTH_CLEAR_VALUE, false, 0);
+    const bool hasCacheableStatic = !nonMovableDraws.empty() || !instancedDraws.empty();
+    if (!hasCacheableStatic || !EnsureStaticCacheResources())
+    {
+        pCommandList->clearDepthStencilTexture(depthTexture, nvrhi::AllSubresources,
+                                               true, DEPTH_CLEAR_VALUE, false, 0);
+        RecordDrawList(pCommandList, framebuffer, nonMovableDraws,
+                       geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+        RecordDrawList(pCommandList, framebuffer, instancedDraws,
+                       geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+        RecordDrawList(pCommandList, framebuffer, movableStaticDraws,
+                       geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+        RecordDrawList(pCommandList, framebuffer, dynamicDraws,
+                       geometryBuffers.dynamicVertices, geometryBuffers.dynamicIndices);
+        depthMatchesStaticOnly = false;
+    }
+    else
+    {
+        const bool instancedSame =
+            instancedDraws.size() == cachedInstancedDraws.size() &&
+            (instancedDraws.empty() ||
+             memcmp(instancedDraws.data(), cachedInstancedDraws.data(),
+                    instancedDraws.size() * sizeof(DrawItem)) == 0);
+        const bool staticCacheHit =
+            staticDepthValid &&
+            memcmp(cachedStaticVP, outViewProjection, sizeof(cachedStaticVP)) == 0 &&
+            cachedStaticVertices == geometryBuffers.staticVertices &&
+            cachedStaticIndices == geometryBuffers.staticIndices &&
+            instancedSame;
 
-    // The legacy draw order: the static collector's list, then the dynamic collector's
-    // (ShadowMap.cpp:622-629).
-    RecordDrawList(pCommandList, staticDraws, geometryBuffers.staticVertices, geometryBuffers.staticIndices);
-    RecordDrawList(pCommandList, dynamicDraws, geometryBuffers.dynamicVertices, geometryBuffers.dynamicIndices);
+        if (!staticCacheHit)
+        {
+            pCommandList->clearDepthStencilTexture(staticDepthTexture, nvrhi::AllSubresources,
+                                                   true, DEPTH_CLEAR_VALUE, false, 0);
+            RecordDrawList(pCommandList, staticFramebuffer, nonMovableDraws,
+                           geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+            RecordDrawList(pCommandList, staticFramebuffer, instancedDraws,
+                           geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+            pCommandList->setTextureState(staticDepthTexture, nvrhi::AllSubresources,
+                                          nvrhi::ResourceStates::CopySource);
+            pCommandList->commitBarriers();
 
-    // The legacy ends the pass with a barrier that leaves the image readable by the god-rays compute
-    // (DEPTH_STENCIL_ATTACHMENT_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL, ShadowMap.cpp:633-661). The
-    // equivalent here is to require the sampled state on the image, which the god-rays binding set
-    // then finds already satisfied; because the image has keepInitialState, the list close returns it
-    // to DepthWrite for the next frame's attachment use. The mask is the exact state that pass's
-    // compute-visibility SRV binding requires: its layout has ShaderType::Compute visibility
-    // (RhiRtGodRaysPass.cpp:294-303), so the tracker asks for NonPixelShaderResource
-    // (state-tracking.cpp:455-464) and adds DepthRead for a depth format
-    // (vulkan-state-tracking.cpp:46-58).
+            memcpy(cachedStaticVP, outViewProjection, sizeof(cachedStaticVP));
+            cachedStaticVertices = geometryBuffers.staticVertices;
+            cachedStaticIndices = geometryBuffers.staticIndices;
+            cachedInstancedDraws = instancedDraws;
+            staticDepthValid = true;
+            depthMatchesStaticOnly = false;
+        }
+
+        if (movableStaticDraws.empty() && dynamicDraws.empty())
+        {
+            if (!depthMatchesStaticOnly)
+            {
+                pCommandList->copyTexture(depthTexture, nvrhi::TextureSlice(),
+                                          staticDepthTexture, nvrhi::TextureSlice());
+                depthMatchesStaticOnly = true;
+            }
+        }
+        else
+        {
+            pCommandList->copyTexture(depthTexture, nvrhi::TextureSlice(),
+                                      staticDepthTexture, nvrhi::TextureSlice());
+            RecordDrawList(pCommandList, framebuffer, movableStaticDraws,
+                           geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+            RecordDrawList(pCommandList, framebuffer, dynamicDraws,
+                           geometryBuffers.dynamicVertices, geometryBuffers.dynamicIndices);
+            depthMatchesStaticOnly = false;
+        }
+    }
+
     pCommandList->setTextureState(depthTexture, nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::NonPixelShaderResource | nvrhi::ResourceStates::DepthRead);
 
@@ -620,29 +710,24 @@ nvrhi::ISampler *RhiShadowMapPass::GetSampler() const
     return shadowSampler.Get();
 }
 
-void RhiShadowMapPass::RecordDrawList(nvrhi::ICommandList *pCommandList, const std::vector<DrawItem> &draws,
-                                      nvrhi::IBuffer *pVertexBuffer, nvrhi::IBuffer *pIndexBuffer)
+void RhiShadowMapPass::RecordDrawList(nvrhi::ICommandList *pCommandList,
+                                      nvrhi::IFramebuffer *pFramebuffer,
+                                      const std::vector<DrawItem> &draws,
+                                      nvrhi::IBuffer *pVertexBuffer,
+                                      nvrhi::IBuffer *pIndexBuffer)
 {
     if (draws.empty())
     {
         return;
     }
 
-    // The legacy viewport and scissor are one constant rect for every draw: (0, 0, 4096, 4096, 0, 1)
-    // (ShadowMap.cpp:604-618). NVRHI takes viewports in the D3D convention and the Vulkan backend
-    // converts them with VKViewportWithDXCoords, which negates the height
-    // (vulkan-graphics.cpp:528-531); passing the rectangle with minY = height and maxY = 0 therefore
-    // emits the legacy's own positive-height VkViewport and not a vertically mirrored one. The
-    // shadow map's Y orientation is part of its contract with the god-rays shader, whose GetShadow
-    // flips the y coordinate itself (CmGodRays.comp.hlsl:106-110), so the legacy viewport is what
-    // this pass must reproduce; RhiUiPass.cpp:217-226 uses the same inversion for the same reason.
     const float mapSize = float(SHADOW_MAP_SIZE);
     const nvrhi::Viewport viewport(0.0f, mapSize, mapSize, 0.0f, 0.0f, 1.0f);
     const nvrhi::Rect scissor(0, int(SHADOW_MAP_SIZE), 0, int(SHADOW_MAP_SIZE));
 
     nvrhi::GraphicsState state;
     state.pipeline = pipeline;
-    state.framebuffer = framebuffer;
+    state.framebuffer = pFramebuffer;
     state.viewport.addViewport(viewport);
     state.viewport.addScissorRect(scissor);
     // The draws bind the list's buffers at offset 0, the legacy's binding offsets

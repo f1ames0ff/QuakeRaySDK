@@ -810,8 +810,8 @@ struct ShPortalInstance
 [[vk::binding(106, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2AtrousPongHF;
 [[vk::binding(107, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2AtrousPingSpec;
 [[vk::binding(108, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2AtrousPongSpec;
-[[vk::binding(109, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufQ2AtrousPingMoments;
-[[vk::binding(110, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufQ2AtrousPongMoments;
+[[vk::binding(109, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2AtrousPingMoments;
+[[vk::binding(110, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2AtrousPongMoments;
 [[vk::binding(111, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2GradLFPing;
 [[vk::binding(112, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2GradLFPong;
 [[vk::binding(113, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2GradHFSpecPing;

@@ -272,6 +272,9 @@ public:
             float lightShaftHistoryWeight = 0.85f;
             bool lightShaftTemporal = true;
             bool lightShaftSun = false;
+            bool levelFogActive = false;
+            float levelFogDensity = 0.0f;
+            float levelFogColor[3] = { 1.0f, 1.0f, 1.0f };
             uint32_t lightShaftDebug = 0;
             uint32_t lightShaftRayBudget = 1048576;
             uint32_t lightShaftSteps = 8;

@@ -1183,7 +1183,8 @@ bool RhiLightShaftVolumePass::RenderVolume(const VolumeRenderInputs &inputs)
     ClearDepthBoundsIfNeeded(inputs.pCommandList);
 
     const bool hasDepthBounds = PrepareDepthBoundsSet(target, inputs.frameIndex, inputs.depthBounds);
-    const Params effectiveParams = FillEffectiveParams(params, hasDepthBounds);
+    Params effectiveParams = FillEffectiveParams(params, hasDepthBounds);
+    effectiveParams.prevCameraPosition[3] = inputs.froxelPrepopulated ? 1.0f : 0.0f;
 
     rhi::writeBuffer(inputs.pCommandList, target.paramsBuffer, &effectiveParams, sizeof(effectiveParams));
     inputs.pCommandList->clearBufferUInt(target.rayCounterBuffer, 0);
