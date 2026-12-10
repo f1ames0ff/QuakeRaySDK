@@ -22,6 +22,12 @@ Never mix engine-specific game code with SDK/editor core code across PRs or repo
 - Generic `Include/`, `Source/`, or shared `editor/` changes go into **QuakeRaySDK** PRs; host VFS callbacks, runtime dynamic entity uploads, and game-specific `EditorFormatAdapter` implementations live in the **host repository**.
 - **Merge order:** Always merge `QuakeRaySDK` PRs **before** updating host submodule SHAs (squash-merge creates a new commit hash and invalidates pre-merge refs).
 
+### User Acceptance Gate (Mandatory Before Commit / PR / Closing)
+- **Automated checks are pre-screening, never acceptance:** Unit/GPU tests, headless captures, logs, and agent-run benchmarks only establish that a change is ready to show the user — they never constitute task acceptance.
+- **No finalization before user verification:** Never declare an issue "fixed / resolved", mark a task complete, or run finalizing steps (`git commit`, `git push`, opening a PR, releasing, or closing out) until the user has verified the result themselves and explicitly accepted it.
+- **Honest status wording:** Until the user confirms acceptance, report every change as a *candidate fix* (what changed and what preliminary checks showed; ready for the user's check).
+- **Live check in the expected user profile:** For visual, rendering, gameplay, or UI changes, offer a live check in the expected user profile once preliminary verification passes and wait for the user's verdict.
+
 ---
 
 ## 2. Quick Integration Checklist (New Engine or Editor Adapter)

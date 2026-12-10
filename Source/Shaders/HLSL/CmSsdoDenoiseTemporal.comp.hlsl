@@ -130,6 +130,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
     const float4 surfPosEnc = g_ssdoSurfacePosition.Load(int3(cbPix, 0));
     const uint surfFlags = asuint(surfPosEnc.w);
     const bool isDynamic = (surfFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+    const bool isMovable = (surfFlags & SURFACE_FLAG_MOVABLE) != 0u;
+    const bool isMovingEntity = isDynamic || isMovable;
     const float centerPomEnc = s_pom_fp[cLy][cLx];
     const bool isFirstPerson = (centerPomEnc < 0.0);
     const float4 centerMotion = g_ssdoMotion.Load(int3(cbPix, 0));
@@ -245,18 +247,23 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
         float histLenAccum = 0.0;
         float wAccum = 0.0;
 
-        const float maxDistD = isDynamic ? 0.22 : 0.06;
-        const float minGeoDot = isDynamic ? 0.30 : 0.80;
-        const float maxPDist = isDynamic ? 0.12 : 0.035;
+        const float maxDistD = isMovingEntity ? 0.22 : 0.06;
+        const float minGeoDot = isMovingEntity ? 0.30 : 0.80;
+        const float maxPDist = isMovingEntity ? 0.08 : 0.035;
+        const float3 expectedPosPrev = (isMovingEntity && depthCurr > 1e-4 && (depthCurr + motionZ) > 1e-4)
+            ? getPrevWorldPosFromMotion(getPixelUVWithJitter(regPix) + motion.xy, depthCurr + motionZ)
+            : surfPos;
 
         const int2 pNear = clamp(int2(floor(posPrev)), int2(0, 0), int2(width - 1, height - 1));
         const float4 nearPosPrevEnc = g_ssdoSurfacePositionPrev.Load(int3(getCheckerboardPix(pNear), 0));
         const uint nearPrevFlags = asuint(nearPosPrevEnc.w);
         const bool nearPrevIsDynamic = (nearPrevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+        const bool nearPrevIsMovable = (nearPrevFlags & SURFACE_FLAG_MOVABLE) != 0u;
         const bool nearPrevIsFirstPerson = (nearPrevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
-        const float nearPDist = abs(dot(surfPos - nearPosPrevEnc.xyz, surfGeoNorm)) / max(depthCurr, 0.25);
+        const float nearPDist = abs(dot(expectedPosPrev - nearPosPrevEnc.xyz, surfGeoNorm)) / max(depthCurr, 0.25);
         const bool nearPlaneAndFlagsOk =
             (nearPrevIsDynamic == isDynamic) &&
+            (nearPrevIsMovable == isMovable) &&
             (nearPrevIsFirstPerson == isFirstPerson) &&
             (nearPDist < maxPDist);
 
@@ -290,9 +297,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID,
                 const float4 posPrevEnc = g_ssdoSurfacePositionPrev.Load(int3(pCb, 0));
                 const uint prevFlags = asuint(posPrevEnc.w);
                 const bool prevIsDynamic = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+                const bool prevIsMovable = (prevFlags & SURFACE_FLAG_MOVABLE) != 0u;
                 const bool prevIsFirstPerson = (prevFlags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
-                const float pDist = abs(dot(surfPos - posPrevEnc.xyz, surfGeoNorm)) / max(depthCurr, 0.25);
+                const float pDist = abs(dot(expectedPosPrev - posPrevEnc.xyz, surfGeoNorm)) / max(depthCurr, 0.25);
                 valid = (prevIsDynamic == isDynamic) &&
+                        (prevIsMovable == isMovable) &&
                         (prevIsFirstPerson == isFirstPerson) &&
                         (pDist < maxPDist);
             }

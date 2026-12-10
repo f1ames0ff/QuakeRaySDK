@@ -340,6 +340,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         const float3 surfPos = surfPosEnc.xyz;
         const uint instCustomIndexCurr = asuint(surfPosEnc.w);
         const bool isDynamicPrimary = validPrimarySurface && ((instCustomIndexCurr & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u);
+        const bool isMovablePrimary = validPrimarySurface && ((instCustomIndexCurr & SURFACE_FLAG_MOVABLE) != 0u);
+        const bool isMovingPrimary = isDynamicPrimary || isMovablePrimary;
         const bool isFirstPersonPrimary = validPrimarySurface && ((instCustomIndexCurr & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
         const float4 viewDirAndDist = framebufViewDirection_Sampled.Load(int3(ipos, 0));
 
@@ -481,6 +483,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         }
 
         const float motion_z = (depth_curr < 0.0) ? -motion.z : motion.z;
+        const float3 expectedPosPrev =
+            (isMovingPrimary && !is_checkerboarded_surface && depth_curr > 1e-4 && (depth_curr + motion_z) > 1e-4)
+                ? getPrevWorldPosFromMotion(getPixelUVWithJitter(q2CheckerToFlat(ipos, width)) + motion.xy, depth_curr + motion_z)
+                : surfPos;
         const float3 surf_view_dir = safeNormalize(viewDirAndDist.xyz);
         const float ndotv_geo = validPrimarySurface ? abs(dot(geo_normal_curr, surf_view_dir)) : 1.0;
         const float grazing_factor = validPrimarySurface ? smoothstep(0.45, 0.10, ndotv_geo) : 0.0;
@@ -538,10 +544,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 const uint prev_flags = asuint(surf_pos_prev_enc.w);
                 const bool is_first_person_prev = (prev_flags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
                 const bool is_dynamic_prev = (prev_flags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+                const bool is_movable_prev = (prev_flags & SURFACE_FLAG_MOVABLE) != 0u;
                 const bool prevValid =
                     (abs(depth_prev) <= globalUniform.rayLength) &&
                     ((depth_curr * depth_prev) > 0.0) &&
-                    (!validPrimarySurface || (is_first_person_prev == isFirstPersonPrimary && is_dynamic_prev == isDynamicPrimary));
+                    (!validPrimarySurface || (is_first_person_prev == isFirstPersonPrimary &&
+                                              is_dynamic_prev == isDynamicPrimary &&
+                                              is_movable_prev == isMovablePrimary));
                 if (!prevValid)
                     continue;
 
@@ -560,12 +569,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 const float dot_geo_normals = dot(geo_normal_curr, geo_normal_prev);
 
                 const float diff_plane_dist = validPrimarySurface
-                    ? (abs(dot(surfPos - surf_pos_prev, geo_normal_curr)) / max(abs(depth_curr), 0.25))
+                    ? (abs(dot(expectedPosPrev - surf_pos_prev, geo_normal_curr)) / max(abs(depth_curr), 0.25))
                     : 1.0;
-                const bool plane_ok = !validPrimarySurface || diff_plane_dist < (isDynamicPrimary ? 0.06 : 0.035);
+                const bool plane_ok = !validPrimarySurface || diff_plane_dist < (isMovingPrimary ? 0.08 : 0.035);
                 const bool depth_ok_diff = plane_ok && ((dist_depth < 0.1) ||
                     (validPrimarySurface && grazing_factor > 0.0 && dist_depth < grazing_depth_tol));
-                const bool acceptDiff = depth_ok_diff && (dot_geo_normals > (isDynamicPrimary ? 0.55 : 0.80));
+                const bool acceptDiff = depth_ok_diff && (dot_geo_normals > (isMovingPrimary ? 0.55 : 0.80));
 
                 bool acceptSpec = false;
                 float rough_prev_fused = 0.0;
@@ -576,7 +585,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     {
                         surfDepthDist *= 0.25;
                     }
-                    const float spec_grazing_dist = abs(dot(surf_pos_prev - surfPos, geo_normal_curr)) / max(abs(depth_curr), 0.25);
+                    const float spec_grazing_dist = abs(dot(surf_pos_prev - expectedPosPrev, geo_normal_curr)) / max(abs(depth_curr), 0.25);
                     const bool spec_grazing_ok = (validPrimarySurface && grazing_factor > 0.0 && spec_grazing_dist < 0.025);
                     const float spec_depth_limit = max(0.08, spec_grazing_ok ? grazing_depth_tol : 0.0);
                     if ((surfDepthDist < 0.08 || (spec_grazing_ok && surfDepthDist < grazing_depth_tol))
@@ -652,13 +661,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     const uint prevFlagsS = asuint(surfPosPrevEnc.w);
                     const bool isFirstPersonPrevS = (prevFlagsS & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
                     const bool isDynamicPrevS = (prevFlagsS & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
-                    if (validPrimarySurface && (isFirstPersonPrevS != isFirstPersonPrimary || isDynamicPrevS != isDynamicPrimary))
+                    const bool isMovablePrevS = (prevFlagsS & SURFACE_FLAG_MOVABLE) != 0u;
+                    if (validPrimarySurface && (isFirstPersonPrevS != isFirstPersonPrimary ||
+                                                isDynamicPrevS != isDynamicPrimary ||
+                                                isMovablePrevS != isMovablePrimary))
                         continue;
                     const float3 surfPosPrev = surfPosPrevEnc.xyz;
                     const float3 geo_normal_prev_s = texelFetchNormalGeometry_Prev(p_s);
                     const float rough_prev = framebufMetallicRoughness_Prev_Sampled.Load(int3(p_s, 0)).y;
 
-                    const float planeDist = abs(dot(surfPosPrev - surfPos, geo_normal_curr)) / max(abs(depth_curr), 1e-3);
+                    const float planeDist = abs(dot(surfPosPrev - expectedPosPrev, geo_normal_curr)) / max(abs(depth_curr), 1e-3);
                     float surfDepthDist = abs(depth_curr - depth_prev_s + motion_z) / max(abs(depth_curr), 1e-3);
                     if(depth_curr < 0.0)
                     {
@@ -667,7 +679,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     const float geomDist = lerp(planeDist, surfDepthDist, surface_blend);
                     const float parallaxUv = length(motion_spec_xy - motion.xy);
                     const float planeTol = lerp(0.015, 0.08, surface_blend);
-                    const float spec_grazing_dist = abs(dot(surfPosPrev - surfPos, geo_normal_curr)) / max(abs(depth_curr), 0.25);
+                    const float spec_grazing_dist = abs(dot(surfPosPrev - expectedPosPrev, geo_normal_curr)) / max(abs(depth_curr), 0.25);
                     const bool spec_grazing_ok = (validPrimarySurface && grazing_factor > 0.0 && spec_grazing_dist < 0.025);
                     const float spec_depth_limit = max(0.08 + 4.0 * parallaxUv, spec_grazing_ok ? grazing_depth_tol : 0.0);
 

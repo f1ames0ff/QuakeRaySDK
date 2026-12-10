@@ -201,7 +201,12 @@ namespace
         return light;
     }
 
-    ShLightEncoded EncodeAsDtalGroup(const QrDtalGroupUploadInfo &info, uint32_t textureIndex)
+    float ComputeDtalGroupNormalSpread(const QrDtalGroupUploadInfo &info,
+                                       const QrDtalMemberUpload *pMembers,
+                                       uint32_t memberCapacity);
+
+    ShLightEncoded EncodeAsDtalGroup(const QrDtalGroupUploadInfo &info, uint32_t textureIndex,
+                                     const QrDtalMemberUpload *pMembers, uint32_t memberCapacity)
     {
         ShLightEncoded light = {};
         light.lightType = LIGHT_TYPE_DTAL_GROUP;
@@ -228,7 +233,7 @@ namespace
 
         const bool projector = std::isfinite(info.projector) && info.projector > 0.5f;
         light.data_2[3] = projector ? 1.0f : 0.0f;
-        light.data_7[3] = 0.0f;
+        light.data_7[3] = ComputeDtalGroupNormalSpread(info, pMembers, memberCapacity);
         EncodeCone(light, info.angleInner, info.angleOuter, projector);
 
         return light;
@@ -1231,7 +1236,8 @@ bool qray::LightManager::AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUpl
             continue;
         }
 
-        const ShLightEncoded encoded = EncodeAsDtalGroup(info, pTextureIndices[i]);
+        const ShLightEncoded encoded =
+            EncodeAsDtalGroup(info, pTextureIndices[i], batch.pMembers, batch.memberCount);
         AddLightWithGrid(frameIndex, info.uniqueID, encoded, MakeDtalGridSource(info));
         published++;
         AddDtalGroupLightShafts(info, batch.pMembers, pTextureIndices[i]);
@@ -1835,6 +1841,73 @@ bool IsDtalMemberCoplanar(const ShDtalMember &member, const float origin[3], con
     return true;
 }
 
+ShDtalMember ToShDtalMember(const QrDtalMemberUpload &src)
+{
+    ShDtalMember dst = {};
+    for (int i = 0; i < 3; i++)
+    {
+        dst.A[i] = src.A.data[i];
+        dst.B[i] = src.B.data[i];
+        dst.C[i] = src.C.data[i];
+        dst.normal[i] = src.normal.data[i];
+    }
+    dst.numVerts = src.numVerts;
+    for (int v = 0; v < MAX_TEXTURED_AREA_LIGHT_VERTS; v++)
+    {
+        dst.uv[v][0] = src.uv[v].data[0];
+        dst.uv[v][1] = src.uv[v].data[1];
+    }
+    return dst;
+}
+
+float ComputeDtalGroupNormalSpread(const QrDtalGroupUploadInfo &info,
+                                   const QrDtalMemberUpload *pMembers,
+                                   uint32_t memberCapacity)
+{
+    if (pMembers == nullptr || info.memberCount == 0u ||
+        info.memberBase > memberCapacity || info.memberCount > memberCapacity - info.memberBase)
+    {
+        return 1.0f;
+    }
+
+    float groupDir[3] = {};
+    if (!TryNormalizeFloat3(info.normal.data, groupDir))
+    {
+        return 1.0f;
+    }
+
+    bool nonCoplanar = false;
+    float minCos = 1.0f;
+    for (uint32_t m = 0u; m < info.memberCount; m++)
+    {
+        const ShDtalMember member = ToShDtalMember(pMembers[info.memberBase + m]);
+        if (!IsDtalMemberCoplanar(member, info.center.data, groupDir))
+        {
+            nonCoplanar = true;
+        }
+
+        float memberDir[3] = {};
+        if (!TryNormalizeFloat3(member.normal, memberDir))
+        {
+            return 1.0f;
+        }
+        minCos = std::min(minCos, Utils::Dot(memberDir, groupDir));
+    }
+
+    if (minCos <= 0.0f)
+    {
+        return 1.0f;
+    }
+
+    float sinSpread = std::sqrt(std::max(0.0f, 1.0f - minCos * minCos));
+    if (nonCoplanar)
+    {
+        sinSpread = std::max(sinSpread, 0.35f);
+    }
+
+    return (sinSpread < 0.02f && !nonCoplanar) ? 0.0f : std::clamp(sinSpread, 0.0f, 1.0f);
+}
+
 bool IsDtalGroupCoplanar(const ShLightEncoded &encoded, const float origin[3], const float groupNormal[3],
                          const ShDtalMember *pMembers, uint32_t memberCapacity)
 {
@@ -2403,9 +2476,11 @@ bool DirtyAabbOverlaps(const float entryMin[4], const float entryMax[4],
     return true;
 }
 
-float ComputeDirtyLightHalfExtent(float reach)
+float ComputeDirtyLightHalfExtent(float reach, float power)
 {
-    return std::clamp(std::isfinite(reach) ? reach : 4.0f, 2.0f, 12.0f);
+    const float reachBound = std::clamp(std::isfinite(reach) ? reach : 4.0f, 2.0f, 12.0f);
+    const float powerBound = std::clamp(std::sqrt(std::max(power, 0.0f) * 4.5f), 1.35f, 12.0f);
+    return std::min(reachBound, powerBound);
 }
 
 } // namespace
@@ -2506,9 +2581,9 @@ void qray::LightManager::RecordDynamicLightDeltaAabb(const LightGridSource &cur,
         return;
     }
 
-    const float rCur = ComputeDirtyLightHalfExtent(cur.reach);
-    const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach),
-                                 ComputeDirtyLightHalfExtent(peak.peakReach));
+    const float rCur = ComputeDirtyLightHalfExtent(cur.reach, cur.power);
+    const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach, prev.power),
+                                 ComputeDirtyLightHalfExtent(peak.peakReach, peak.peakPower));
     float bmin[3] = {};
     float bmax[3] = {};
     for (int k = 0; k < 3; k++)
@@ -2568,7 +2643,7 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
         auto it = prevMap.find(cur.uid);
         if (it == prevMap.end())
         {
-            const float rCur = ComputeDirtyLightHalfExtent(cur.reach);
+            const float rCur = ComputeDirtyLightHalfExtent(cur.reach, cur.power);
             const float bmin[3] = { cur.origin[0] - rCur, cur.origin[1] - rCur, cur.origin[2] - rCur };
             const float bmax[3] = { cur.origin[0] + rCur, cur.origin[1] + rCur, cur.origin[2] + rCur };
             AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);
@@ -2589,8 +2664,9 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
         const LightGridSource &prev = kv.second.src;
         auto peakIt = peakGridSources.find(kv.first);
         const float peakReach = (peakIt != peakGridSources.end()) ? peakIt->second.peakReach : prev.reach;
-        const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach),
-                                     ComputeDirtyLightHalfExtent(peakReach));
+        const float peakPower = (peakIt != peakGridSources.end()) ? peakIt->second.peakPower : prev.power;
+        const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach, prev.power),
+                                     ComputeDirtyLightHalfExtent(peakReach, peakPower));
         const float bmin[3] = { prev.origin[0] - rPrev, prev.origin[1] - rPrev, prev.origin[2] - rPrev };
         const float bmax[3] = { prev.origin[0] + rPrev, prev.origin[1] + rPrev, prev.origin[2] + rPrev };
         AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);

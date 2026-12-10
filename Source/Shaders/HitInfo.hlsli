@@ -962,7 +962,9 @@ ShHitInfo getHitInfoBounce(
         ((tr.portalIndex & uint(PORTAL_FLAG_RECEIVE_DECALS)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DECALS) : 0u;
     const uint directDynamicFlag =
         ((uint(instCustomIndex) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) : 0u;
-    h.instCustomIndex = (uint(instCustomIndex) & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) | directDynamicFlag | decalCustomFlag;
+    const uint movableCustomFlag =
+        ((tr.geometryInstanceFlags & GEOM_INST_FLAG_IS_MOVABLE) != 0u) ? SURFACE_FLAG_MOVABLE : 0u;
+    h.instCustomIndex = (uint(instCustomIndex) & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) | directDynamicFlag | decalCustomFlag | movableCustomFlag;
     h.geometryInstanceFlags = tr.geometryInstanceFlags;
     h.portalIndex = tr.portalIndex & uint(PORTAL_INDEX_MASK);
 

@@ -254,7 +254,10 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
     float3 tier3 = max(irr * (1.0 / M_PI), (float3)0.0) * hit.albedo;
     if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0u)
     {
-        tier3 += min(hit.emission * hit.albedo, (float3)18.0);
+        const float emisCap = (globalUniform.antiFireflyEnabled != 0u)
+            ? 18.0
+            : lerp(4.5, 9.0, saturate(hitDistance / 1.5));
+        tier3 += min(hit.emission * hit.albedo, (float3)emisCap);
     }
     return fgSoftClampRadiance(tier3, fireflyShoulder);
 }

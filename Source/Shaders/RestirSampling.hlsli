@@ -218,11 +218,15 @@ bool q2RestirSurfaceMatches(const Surface previous, const Surface current, const
     const bool isDynamic =
         ((current.instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u) &&
         ((previous.instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u);
+    const bool isMovable =
+        ((current.instCustomIndex & SURFACE_FLAG_MOVABLE) != 0u) &&
+        ((previous.instCustomIndex & SURFACE_FLAG_MOVABLE) != 0u);
+    const bool isMoving = isDynamic || isMovable;
     const float3 delta = previous.position - current.position;
     const float distanceToCamera = length(current.position - globalUniform.cameraPosition.xyz);
     const float tolerance = isSplitSurface
         ? (0.35 + 0.05 * distanceToCamera)
-        : (isDynamic ? (0.08 + 0.005 * distanceToCamera) : (0.05 + 0.002 * distanceToCamera));
+        : (isMoving ? (0.08 + 0.005 * distanceToCamera) : (0.05 + 0.002 * distanceToCamera));
 
     if (!q2RestirIsFinite(tolerance) || dot(delta, delta) > tolerance * tolerance)
     {
@@ -239,7 +243,7 @@ bool q2RestirSurfaceMatches(const Surface previous, const Surface current, const
 
     const float3 prevGeomN = previous.normalGeom * rsqrt(previousLengthSq);
     const float3 curGeomN = current.normalGeom * rsqrt(currentLengthSq);
-    const float minGeomDot = (isSplitSurface || isDynamic) ? 0.75 : 0.9;
+    const float minGeomDot = (isSplitSurface || isMoving) ? 0.75 : 0.9;
     if (dot(prevGeomN, curGeomN) <= minGeomDot)
     {
         return false;
@@ -247,7 +251,7 @@ bool q2RestirSurfaceMatches(const Surface previous, const Surface current, const
 
     const float planeTolerance = isSplitSurface
         ? (0.06 + 0.01 * distanceToCamera)
-        : (isDynamic ? (0.04 + 0.004 * distanceToCamera) : (0.02 + 0.002 * distanceToCamera));
+        : (isMoving ? (0.04 + 0.004 * distanceToCamera) : (0.02 + 0.002 * distanceToCamera));
     if (abs(dot(delta, curGeomN)) > planeTolerance)
     {
         return false;
@@ -260,7 +264,7 @@ bool q2RestirSurfaceMatches(const Surface previous, const Surface current, const
         return false;
     }
 
-    const float minShadDot = (isSplitSurface || isDynamic) ? 0.70 : 0.9;
+    const float minShadDot = (isSplitSurface || isMoving) ? 0.70 : 0.9;
     return dot(previous.normal * rsqrt(prevShadLenSq),
                current.normal * rsqrt(curShadLenSq)) > minShadDot;
 }
@@ -425,10 +429,7 @@ float q2RestirMaxWeight(const int gridCell, const uint totalLightCount)
     if (gridCell >= 0)
     {
         const uint fastCount = q2GetLightGridCount(gridCell);
-        uint  tailIdx;
-        float tailBeta;
-        float tailInvProb;
-        if (q2TryReadLightGridTail(uint(gridCell), tailIdx, tailBeta, tailInvProb))
+        if (q2HasLightGridTail(uint(gridCell)))
         {
             return 1024.0;
         }
@@ -615,7 +616,23 @@ bool q2RestirFetchTemporalHistory(const int2 pix, const int2 regularPix, const S
 
     float prevMetallic = 0.0;
     const Surface previousSurface = q2RestirFetchPrevSurface(historyPacked, prevMetallic);
-    if (!q2RestirSurfaceMatches(previousSurface, surf, isSplitSurface))
+    if ((surf.instCustomIndex & SURFACE_FLAG_MOVABLE) != (previousSurface.instCustomIndex & SURFACE_FLAG_MOVABLE))
+    {
+        return false;
+    }
+    Surface matchSurf = surf;
+    if (!isSplitSurface &&
+        (surf.instCustomIndex & (uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) | SURFACE_FLAG_MOVABLE)) != 0u)
+    {
+        const float depthCurr = framebufQ2ViewDepth_Sampled.Load(int3(pix, 0)).r;
+        const float3 motion3 = framebufMotion_Sampled.Load(int3(pix, 0)).xyz;
+        if (all(isfinite(motion3)) && depthCurr > 1e-4 && (depthCurr + motion3.z) > 1e-4)
+        {
+            matchSurf.position = getPrevWorldPosFromMotion(
+                getPixelUVWithJitter(regularPix) + motion3.xy, depthCurr + motion3.z);
+        }
+    }
+    if (!q2RestirSurfaceMatches(previousSurface, matchSurf, isSplitSurface))
     {
         return false;
     }
@@ -834,7 +851,9 @@ uint q2ReplayGradientRestir(const int2 pix, const int gridCell, const Q2RestirSh
             const uint remappedOcc = q2RestirRemapPrevLight(occludedLight);
             if (remappedOcc != uint(LIGHT_INDEX_NONE))
             {
-                const float curTargetOcc = q2RestirTargetForIndex(remappedOcc, params);
+                const float curTargetOcc = q2RestirIsSun(remappedOcc)
+                    ? (q2RestirSunAvailable() ? q2RestirSunTarget(params) : 0.0)
+                    : q2RestirTargetForIndex(remappedOcc, params);
                 if (curTargetOcc > 0.0)
                 {
                     const float replayW = min(packedReplayW, maxWeight);
