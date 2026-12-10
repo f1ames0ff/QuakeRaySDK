@@ -289,9 +289,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     const bool hasValidTaps = (sumDiffW > 1e-4);
     const bool hasConsensusBounds = (validTapCount >= 3);
     const float effTaps = (sumDiffWSq > 1e-10) ? ((sumDiffW * sumDiffW) / sumDiffWSq) : 0.0;
-    const bool surfDirty = isMovingEntity
-        ? q2LightVolumeIsLightDirty(surfPos, 0.35)
-        : q2LightVolumeIsPointDirty(surfPos, 0.35);
+    float dirtyMode = 0.0;
+    const float dirtyWeight = isMovingEntity
+        ? q2LightVolumeLightDirtyWeight(surfPos, 0.15, 0.50, dirtyMode)
+        : q2LightVolumePointDirtyWeight(surfPos, 0.15, 0.50, dirtyMode);
+    const bool surfDirty = (dirtyWeight > 1e-3);
 
     float3 currDiff = (float3)0.0;
     if (hasValidTaps)
@@ -319,14 +321,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
         if (q2EvaluateLightVolumeIrradiance(surfPos, evalN, lvIrr))
         {
             const float3 lvDiff = max(lvIrr * (1.0 / M_PI), (float3)0.0);
-            if (!surfDirty)
+            if (dirtyWeight < 0.999)
             {
                 const bool afDyn = (globalUniform.antiFireflyEnabled != 0u);
                 const float3 lvCap = lvDiff * (afDyn ? 1.65 : 2.10) + (float3)(afDyn ? 0.015 : 0.025);
                 const float3 lvExcess = max(currDiff - lvCap, (float3)0.0);
-                currDiff = min(currDiff, lvCap) + lvExcess / (1.0 + lvExcess / max(lvCap, (float3)0.015));
+                const float3 lvClamped = min(currDiff, lvCap) + lvExcess / (1.0 + lvExcess / max(lvCap, (float3)0.015));
+                currDiff = lerp(lvClamped, currDiff, dirtyWeight);
             }
-            float dynDistT = smoothstep(3.0, 8.0, depthCurr) * (surfDirty ? 0.35 : 0.85);
+            float dynDistT = smoothstep(3.0, 8.0, depthCurr) * lerp(0.85, 0.35, dirtyWeight);
             const float currFgLum = getLuminance(currDiff);
             const float lvLum = getLuminance(lvDiff);
             if (lvLum > currFgLum * 2.0 + 0.02)
@@ -483,7 +486,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
 
             const float motionPx = length(motion.xy * float2(float(width), float(height)));
             const bool dynMoving = isDynamic && (motionPx > 0.75);
-            const bool activeChange = surfDirty || dynMoving;
+            const float activeWeight = dynMoving ? 1.0 : dirtyWeight;
+            const bool activeChange = (activeWeight > 1e-3);
             const bool af = (globalUniform.antiFireflyEnabled != 0u);
 
             if (!activeChange)
@@ -528,11 +532,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 const float tapTrust = hasValidTaps ? saturate((effTaps - 1.25) / 2.75) : 0.0;
                 const float rawCurrLum = currLum;
                 const float minTapLum = hasConsensusBounds ? getLuminance(diffMin) : min(prevFast, rawCurrLum);
-                const float riseConf = (surfDirty && !af && histLum < 0.025)
+                const float riseConf = (surfDirty && !af && histLum < 0.015)
                     ? rawCurrLum
                     : (hasConsensusBounds ? min(minTapLum, surfDirty ? rawCurrLum : min(prevFast, rawCurrLum)) : 0.0);
+                const float riseMult = af ? 1.25 : 1.22;
+                const float riseBias = af ? 0.004 : 0.006;
                 const bool riseTriggered = surfDirty
-                    ? (riseConf > histLum * (af ? 1.15 : 1.02) + (af ? 0.003 : 0.0))
+                    ? (riseConf > histLum * riseMult + riseBias)
                     : (riseConf > histLum * 1.15 + 0.006);
                 const float riseRatio = riseTriggered
                     ? saturate((riseConf - histLum) / max(riseConf, 0.04))
@@ -542,8 +548,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                 const float spikeBias = max(histLum * 0.15, af ? 0.0018 : 0.010);
                 const float histSpikeCap = histLum * spikeMult + spikeBias;
                 const float consensusCap = minTapLum * (af ? 1.60 : 1.85) + spikeBias;
-                const float spikeCap = surfDirty ? max(histSpikeCap, consensusCap) : histSpikeCap;
-                if (riseRatio < 0.35 && wAcc > 0.2 && histLenAcc >= 2.0)
+                const float spikeCap = lerp(histSpikeCap, max(histSpikeCap, consensusCap), dirtyWeight);
+                if ((riseRatio * dirtyWeight) < 0.40 && wAcc > 0.2 && histLenAcc >= 2.0)
                 {
                     if (currLum > spikeCap && currLum > 1e-6)
                     {
@@ -574,22 +580,33 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
                     max(smoothstep(0.24, 0.65, fastGrad), smoothstep(0.26, 0.68, riseRatio)));
                 const float dynDropCap = lerp(0.22, 0.85, smoothstep(0.25, 0.65, dropRatio));
                 const float nonDirtyCap = isSplitSurface ? 0.12 : (isDynamic ? dynDropCap : 0.90);
-                float antilag = min(rawAntilag * effectiveTapTrust * coherentNb, nonDirtyCap);
+                float antilag = min(rawAntilag * effectiveTapTrust * coherentNb, nonDirtyCap) * activeWeight;
                 if (surfDirty)
                 {
+                    const float dirtyDropRatio = (histLum > refCurrHi)
+                        ? saturate((histLum - refCurrHi) / max(histLum, af ? 0.010 : 0.004))
+                        : 0.0;
                     const float dropCap = af
                         ? lerp(0.18, 1.0, smoothstep(0.035, 0.22, histLum))
                         : lerp(0.35, 1.0, smoothstep(0.010, 0.045, histLum));
                     const float riseCap = af
                         ? lerp(0.12, 1.0, smoothstep(0.080, 0.32, minTapLum))
                         : 1.0;
-                    const float dirtyDrop = smoothstep(af ? 0.16 : 0.08, af ? 0.40 : 0.30, dropRatio) * dropCap;
-                    const float dirtyRise = smoothstep(af ? 0.20 : 0.08, af ? 0.45 : 0.30, riseRatio) * riseCap;
-                    antilag = max(antilag, max(dirtyDrop, dirtyRise) * (hasValidTaps ? 1.0 : 0.5));
+                    const float modeCap = (dirtyMode >= 0.5) ? 1.0 : 0.65;
+                    const float dirtyCoherence = max(
+                        coherentNb,
+                        smoothstep(0.62, 0.80, dirtyDropRatio) * (hasValidTaps ? 1.0 : 0.5));
+                    const float dirtyDrop =
+                        smoothstep(af ? 0.32 : 0.30, af ? 0.65 : 0.62, dirtyDropRatio) * dropCap * modeCap * dirtyCoherence;
+                    const float dirtyRise =
+                        smoothstep(af ? 0.38 : 0.35, af ? 0.72 : 0.68, riseRatio) * riseCap * modeCap * coherentNb * 0.75;
+                    antilag = max(antilag, max(dirtyDrop, dirtyRise) * dirtyWeight * (hasValidTaps ? 1.0 : 0.5));
                 }
 
-                const float maxHistLen = isSplitSurface ? 24.0 : 16.0;
-                if (!hasValidTaps && !surfDirty)
+                const float baseMaxHist = isSplitSurface ? 32.0 : (isMovingEntity ? 20.0 : (af ? 40.0 : 32.0));
+                const float dirtyMaxHist = isSplitSurface ? 24.0 : 16.0;
+                const float maxHistLen = lerp(baseMaxHist, dirtyMaxHist, activeWeight);
+                if (!hasValidTaps && dirtyWeight < 0.5)
                 {
                     const float clearDrop = (!isSplitSurface && histLum > currLum * 2.5 + 0.015)
                         ? smoothstep(0.35, 0.70, dropRatio)

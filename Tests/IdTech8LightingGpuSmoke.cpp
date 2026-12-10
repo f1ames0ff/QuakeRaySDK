@@ -4855,6 +4855,144 @@ bool RunScenario18dMovingMovableBrushCartStability(SmokeHarness &h)
                          "Scenario 18d zero Vulkan/NVRHI validation errors");
 }
 
+bool UploadScenario18eRoom(QrInstance instance,
+                           QrMaterial whiteMat,
+                           bool pulseOn,
+                           const float pulsePos[3],
+                           const float pulseColor[3])
+{
+    const float lampPos[3] = { 0.2f, 4.2f, 3.0f };
+    const float lampCol[3] = { 12.0f, 12.0f, 12.0f };
+    const QuadSpec redLavaWall = {
+        whiteMat, QR_NO_MATERIAL, 0x4000000000018501ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+        QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT | QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT,
+        { { -2.95f, 2.5f, 0.4f }, { -2.95f, 5.5f, 0.4f }, { -2.95f, 5.5f, 2.4f }, { -2.95f, 2.5f, 2.4f } },
+        { 1.0f, 0.0f, 0.0f }, { 1.0f, 0.12f, 0.04f }, 0.85f, 0.0f, 24.0f, 0.0f,
+        QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    const QuadSpec movableFloor = {
+        whiteMat, QR_NO_MATERIAL, 0x4000000000018502ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+        QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+        { { -3.1f, 2.0f, 0.02f }, { 3.1f, 2.0f, 0.02f }, { 3.1f, 7.2f, 0.02f }, { -3.1f, 7.2f, 0.02f } },
+        { 0.0f, 0.0f, 1.0f }, { 0.65f, 0.65f, 0.65f }, 0.85f, 0.0f, 0.0f, 0.0f,
+        QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    if (!UploadQuad(instance, redLavaWall) ||
+        !UploadQuad(instance, movableFloor) ||
+        !UploadSpherical(instance, 18551ull, lampPos, lampCol, 0.25f))
+    {
+        return false;
+    }
+    return !pulseOn || UploadSpherical(instance, 18552ull, pulsePos, pulseColor, 0.18f);
+}
+
+bool CheckScenario18eTinyBlinkingIndicator(SmokeHarness &h,
+                                           const float eye[3],
+                                           const QrDrawFrameIlluminationParams &illum)
+{
+    const float btnPos[3] = { -2.85f, 4.0f, 0.9f };
+    const float tinyCol[3] = { 0.20f, 0.05f, 0.03f };
+    auto uploadBlink = [&](uint32_t frameIdx) -> bool {
+        return UploadScenario18eRoom(h.Instance(), h.WhiteMat(), (frameIdx % 6u) < 3u, btnPos, tinyCol);
+    };
+
+    Rgba16fImage f0, f1, f2;
+    if (!h.RunFramesAndCapture(18u, eye, &illum, kWidth, kHeight, false, uploadBlink, f0) ||
+        !h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadBlink, f1) ||
+        !h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadBlink, f2))
+    {
+        return false;
+    }
+
+    const RoiStats inStats = AnalyzeRoi(f2, 120u, 260u, 240u, 320u);
+    const RoiStats outStats = AnalyzeRoi(f2, 480u, 260u, 560u, 320u);
+    const TemporalDiffStats inD01 = AnalyzeTemporalDiffRoi(f0, f1, 120u, 260u, 240u, 320u);
+    const TemporalDiffStats inD12 = AnalyzeTemporalDiffRoi(f1, f2, 120u, 260u, 240u, 320u);
+    const TemporalDiffStats outD01 = AnalyzeTemporalDiffRoi(f0, f1, 480u, 260u, 560u, 320u);
+    const TemporalDiffStats outD12 = AnalyzeTemporalDiffRoi(f1, f2, 480u, 260u, 560u, 320u);
+    std::printf(
+        "Scenario 18e-A (TinyBlink af=0 ind): inLum=%.4f imp=%.2f d01=(%.4f/%.4f) d12=(%.4f/%.4f) | "
+        "outLum=%.4f d01=(%.4f/%.4f) d12=(%.4f/%.4f)\n",
+        inStats.meanLum, inStats.maxImpulseRatio, inD01.meanAbsLumDiff, inD01.maxAbsLumDiff,
+        inD12.meanAbsLumDiff, inD12.maxAbsLumDiff,
+        outStats.meanLum, outD01.meanAbsLumDiff, outD01.maxAbsLumDiff,
+        outD12.meanAbsLumDiff, outD12.maxAbsLumDiff);
+
+    return Require(inStats.nonFiniteCount == 0u && outStats.nonFiniteCount == 0u &&
+                       inStats.meanLum > 0.02 && outStats.meanLum > 0.02 &&
+                       inStats.maxImpulseRatio < 1.85 && outStats.maxImpulseRatio < 1.85,
+                   "Scenario 18e-A indirect GI floor remains smooth around blinking low-power indicator") &&
+           Require(inD01.meanAbsLumDiff < 0.015 && inD12.meanAbsLumDiff < 0.015 &&
+                       inD01.maxAbsLumDiff < 0.08 && inD12.maxAbsLumDiff < 0.08,
+                   "Scenario 18e-A blinking indicator ROI stays temporally stable") &&
+           Require(inD01.meanAbsLumDiff <= outD01.meanAbsLumDiff * 1.5 + 0.005 &&
+                       inD12.meanAbsLumDiff <= outD12.meanAbsLumDiff * 1.5 + 0.005,
+                   "Scenario 18e-A blinking indicator adds no localized dirty-box instability vs outside floor");
+}
+
+bool CheckScenario18eActiveBrightDirtyBox(SmokeHarness &h,
+                                          const float eye[3],
+                                          const QrDrawFrameIlluminationParams &illum)
+{
+    // Place the toggled 3.86 light outside the opaque x=-3.2 wall so ground-truth GI stays constant
+    // while a live mode-2 DirtyLightAabb overlaps the high-contrast left floor ROI.
+    const float occludedPos[3] = { -3.60f, 4.0f, 1.5f };
+    const float brightCol[3] = { 4.2f, 3.8f, 3.5f };
+    auto uploadOccludedPulse = [&](uint32_t frameIdx) -> bool {
+        return UploadScenario18eRoom(h.Instance(), h.WhiteMat(), (frameIdx % 6u) < 3u, occludedPos, brightCol);
+    };
+
+    Rgba16fImage warmupImg, f0, f1, f2;
+    if (!h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, uploadOccludedPulse, warmupImg) ||
+        !h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadOccludedPulse, f0) ||
+        !h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadOccludedPulse, f1) ||
+        !h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadOccludedPulse, f2))
+    {
+        return false;
+    }
+
+    const RoiStats inStats = AnalyzeRoi(f2, 120u, 260u, 240u, 320u);
+    const TemporalDiffStats inD01 = AnalyzeTemporalDiffRoi(f0, f1, 120u, 260u, 240u, 320u);
+    const TemporalDiffStats inD12 = AnalyzeTemporalDiffRoi(f1, f2, 120u, 260u, 240u, 320u);
+    std::printf("Scenario 18e-B (ActiveMode2DirtyBox af=0 ind): lum=%.4f imp=%.2f d01=(%.4f/%.4f) d12=(%.4f/%.4f)\n",
+                inStats.meanLum, inStats.maxImpulseRatio,
+                inD01.meanAbsLumDiff, inD01.maxAbsLumDiff,
+                inD12.meanAbsLumDiff, inD12.maxAbsLumDiff);
+
+    return Require(inStats.nonFiniteCount == 0u && inStats.meanLum > 0.02 && inStats.maxImpulseRatio < 1.85,
+                   "Scenario 18e-B active bright DirtyLightAabb preserves clean indirect diffuse") &&
+           Require(inD01.meanAbsLumDiff < 0.015 && inD12.meanAbsLumDiff < 0.015 &&
+                       inD01.maxAbsLumDiff < 0.24 && inD12.maxAbsLumDiff < 0.24,
+                   "Scenario 18e-B active bright DirtyLightAabb avoids self-sustaining watercolor disco");
+}
+
+bool RunScenario18eBlinkingIndicatorAndActiveDirtyBoxStability(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.fixedAlbedo = 1.0f;
+
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetForceAntiFirefly(false);
+    h.SetAdaptedLuminance(0.10f);
+    h.SetEmissionParams(1.0f, 1.5f, 1.0f);
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT);
+
+    const bool ok =
+        CheckScenario18eTinyBlinkingIndicator(h, eye, illum) &&
+        CheckScenario18eActiveBrightDirtyBox(h, eye, illum);
+
+    h.SetDebugDrawFlags(0u);
+    h.SetEmissionParams(0.0f, 0.0f, 0.0f);
+    h.SetAdaptedLuminance(0.25f);
+    h.SetForceAntiFirefly(false);
+    h.SetSuppressAutoEyeJitter(false);
+    return ok && Require(h.ValidationErrors() == 0u,
+                         "Scenario 18e zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -4897,6 +5035,7 @@ int main(int argc, char **argv)
         RunScenario17LightMemStaticGridAndFallback,
         RunScenario18TailPoolDtalSpreadAndEmissiveStability,
         RunScenario18dMovingMovableBrushCartStability,
+        RunScenario18eBlinkingIndicatorAndActiveDirtyBoxStability,
     };
 
     bool ok = true;

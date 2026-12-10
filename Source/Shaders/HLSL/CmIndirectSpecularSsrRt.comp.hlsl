@@ -197,7 +197,11 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
         ? lerp(12.0, 1.8, smoothstep(0.02, 0.16, originRoughness))
         : 50.0;
-    const bool screenStale = q2LightVolumeIsScreenHistoryStale(hitPos, 0.25);
+    const bool debugIsolatesLighting = (globalUniform.debugShowFlags &
+        (DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE |
+         DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE |
+         DEBUG_SHOW_FLAG_ONLY_SPECULAR)) != 0u;
+    const bool screenStale = debugIsolatesLighting || q2LightVolumeIsScreenHistoryStale(hitPos, 0.25);
     uint dirtyMinFrame = 0u;
     q2LightVolumeGetDirtyMinFrame(hitPos, 0.25, dirtyMinFrame);
 
@@ -364,7 +368,11 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
     {
         return;
     }
-    if (q2LightVolumeIsScreenHistoryStale(hitSurfPos, 0.25))
+    const bool debugIsolatesLighting = (globalUniform.debugShowFlags &
+        (DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE |
+         DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE |
+         DEBUG_SHOW_FLAG_ONLY_SPECULAR)) != 0u;
+    if (debugIsolatesLighting || q2LightVolumeIsScreenHistoryStale(hitSurfPos, 0.25))
     {
         return;
     }

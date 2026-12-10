@@ -18,6 +18,7 @@
 // CPU replicas of the LightVolumeGpu.hlsli predicates and CmLightVolumeIntegrate /
 // CmGiUpscaleTemporal consumers that read q2LightVolumeDirtyAabbs.
 
+#include "DirtyLightPolicy.h"
 #include "MemoryTypeSelection.h"
 #include "RHI/DynamicDirtyAabb.h"
 
@@ -531,6 +532,84 @@ void TestMemoryTypeSelection()
           "unsatisfiable required flags returns false");
 }
 
+float EvalRoundedDirtyWeight(const float bmin[3], const float bmax[3], const float pos[3],
+                             float innerPad, float feather)
+{
+    float distSq = 0.0f;
+    for (int k = 0; k < 3; k++)
+    {
+        const float q = std::max(std::max((bmin[k] - innerPad) - pos[k], pos[k] - (bmax[k] + innerPad)), 0.0f);
+        distSq += q * q;
+    }
+    const float dist = std::sqrt(distSq);
+    if (feather <= 1e-4f)
+    {
+        return dist <= 0.0f ? 1.0f : 0.0f;
+    }
+    const float t = std::clamp(dist / feather, 0.0f, 1.0f);
+    return 1.0f - (t * t * (3.0f - 2.0f * t));
+}
+
+void TestDirtyLightPolicy()
+{
+    using qray::ClassifyDirtyLightChange;
+    using qray::ComputeDirtyLightHalfExtent;
+    using qray::DirtyLightDecision;
+
+    // 1. Negligible blinking or moving indicators (e.g. +0basebtn) are suppressed completely.
+    const DirtyLightDecision tinyBlink05 = ClassifyDirtyLightChange(0.05f, 0.05f, false);
+    const DirtyLightDecision tinyBlink15 = ClassifyDirtyLightChange(0.15f, 0.15f, false);
+    const DirtyLightDecision tinyMove = ClassifyDirtyLightChange(0.15f, 0.0f, true);
+    CHECK(!tinyBlink05.emit && !tinyBlink15.emit && !tinyMove.emit,
+          "blinking or moving tiny indicators (power <= 0.15) emit zero dirty AABBs");
+
+    // 2. Moderate local lights avoid probe flush and global cascade-0 lock.
+    const DirtyLightDecision modLight = ClassifyDirtyLightChange(0.35f, 0.35f, false);
+    const float modExtent = ComputeDirtyLightHalfExtent(10.0f, 0.35f);
+    CHECK(modLight.emit && modLight.screenStaleFrames == 0u && !modLight.probeStale &&
+              modExtent >= 0.75f && modExtent <= 1.50f,
+          "moderate local light (power=0.35) avoids probe flush & cascade-0 lock (r=%.2f)", double(modExtent));
+
+    // 3. Medium-bright local lights flush nearby probes without blocking cascade 0.
+    const DirtyLightDecision medLight = ClassifyDirtyLightChange(0.75f, 0.75f, false);
+    CHECK(medLight.emit && medLight.screenStaleFrames == 0u && medLight.probeStale &&
+              medLight.ttlFrames == qray::kDirtyLightTtlModerateFrames,
+          "medium-bright local light (power=0.75) flushes probes without cascade-0 lock");
+
+    // 4. Ramp-tail / bright muzzle flashes / explosions keep full screen-stale + probe flush invalidation.
+    const DirtyLightDecision rampTailToggle = ClassifyDirtyLightChange(1.68f, 1.68f, false);
+    const DirtyLightDecision flashToggle = ClassifyDirtyLightChange(28.0f, 28.0f, false);
+    const DirtyLightDecision flashMove = ClassifyDirtyLightChange(28.0f, 0.0f, true);
+    const float flashExtent = ComputeDirtyLightHalfExtent(30.0f, 28.0f);
+    CHECK(rampTailToggle.emit && rampTailToggle.screenStaleFrames == 2u && rampTailToggle.probeStale &&
+              rampTailToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames,
+          "muzzle-flash ramp tail (power=1.68) keeps mode-2 invalidation");
+    CHECK(flashToggle.emit && flashToggle.screenStaleFrames == 2u && flashToggle.probeStale &&
+              flashToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames && flashExtent >= 9.0f,
+          "bright flash toggle keeps mode-2 invalidation and full extent (r=%.2f)", double(flashExtent));
+    CHECK(flashMove.emit && flashMove.screenStaleFrames == 1u && !flashMove.probeStale &&
+              flashMove.ttlFrames == qray::kDirtyLightTtlMinorFrames,
+          "bright light move keeps mode-2 short screen-stale recovery");
+
+    // 5. Tiny deltas on bright steady lights and non-finite inputs emit nothing.
+    const DirtyLightDecision tinyDelta = ClassifyDirtyLightChange(5.0f, 0.10f, false);
+    const DirtyLightDecision nanInput = ClassifyDirtyLightChange(std::numeric_limits<float>::quiet_NaN(), 1.0f, false);
+    CHECK(!tinyDelta.emit && !nanInput.emit, "tiny deltas and NaN inputs are ignored");
+
+    // 6. Smooth rounded-box dirty weight transitions continuously from 1 inside core+pad to 0 outside feather.
+    const float bmin[3] = { -1.0f, -1.0f, -1.0f };
+    const float bmax[3] = { 1.0f, 1.0f, 1.0f };
+    const float pCore[3] = { 1.10f, 0.0f, 0.0f };
+    const float pMid[3] = { 1.40f, 0.0f, 0.0f };
+    const float pOut[3] = { 1.70f, 0.0f, 0.0f };
+    const float wCore = EvalRoundedDirtyWeight(bmin, bmax, pCore, 0.15f, 0.50f);
+    const float wMid = EvalRoundedDirtyWeight(bmin, bmax, pMid, 0.15f, 0.50f);
+    const float wOut = EvalRoundedDirtyWeight(bmin, bmax, pOut, 0.15f, 0.50f);
+    CHECK(std::fabs(wCore - 1.0f) < 1e-5f && wMid > 0.0f && wMid < 1.0f && wOut == 0.0f,
+          "rounded-box dirtyWeight smoothly feathers (core=%.2f mid=%.2f out=%.2f)",
+          double(wCore), double(wMid), double(wOut));
+}
+
 } // namespace
 
 int main()
@@ -544,6 +623,7 @@ int main()
     TestRobustnessAndPriority();
     TestCachedLocalBoundsParity();
     TestMemoryTypeSelection();
+    TestDirtyLightPolicy();
 
     std::printf("qray_dynamic_dirty_aabb_tests: %d/%d checks passed\n", g_checks - g_failures, g_checks);
     return g_failures == 0 ? 0 : 1;
