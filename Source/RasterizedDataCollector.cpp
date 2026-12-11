@@ -210,21 +210,14 @@ bool RasterizedDataCollector::AddGeometry(uint32_t frameIndex,
     assert(info.vertexCount > 0);
     assert(info.pVertices != nullptr);
 
+    constexpr QrRasterizedGeometryStateFlags kSwapchainForbiddenDepthBits =
+        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
+        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE |
+        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY;
+
     if (IsSwapchain(info.renderType))
     {
-        if (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST)
-        {
-            assert(0);
-            return false;
-        }
-
-        if (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE)
-        {
-            assert(0);
-            return false;
-        }
-
-        if (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY)
+        if ((info.pipelineState & kSwapchainForbiddenDepthBits) != 0)
         {
             assert(0);
             return false;

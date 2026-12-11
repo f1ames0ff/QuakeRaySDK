@@ -563,6 +563,7 @@ private:
                                   nvrhi::IBindingSet *pRayStatsSet);
     void InvokeCustomOverlay(nvrhi::ICommandList *pCommandList, const Target &target,
                              uint32_t width, uint32_t height, const float *defaultViewProj) const;
+    void RestoreOverlayTextureStates(nvrhi::ICommandList *pCommandList, const Target &target) const;
     void RestoreOptionalTextureStates(nvrhi::ICommandList *pCommandList, const Target &target) const;
     void ReleaseOptionalStorageTargets(Target &target) const;
 

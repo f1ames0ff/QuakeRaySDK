@@ -1257,6 +1257,16 @@ bool RhiRasterOverlayPass::HasCommonLitOverlayInputs(const Target &target,
            target.smokeTlasSet != nullptr;
 }
 
+static void BuildDefaultViewProj(const float *pView, const float *pProj, const float jitter[2],
+                                 uint32_t width, uint32_t height, float outViewProj[16])
+{
+    float jitteredProj[16];
+    memcpy(jitteredProj, pProj, sizeof(jitteredProj));
+    jitteredProj[2 * 4 + 0] += 2.0f * jitter[0] / float(width);
+    jitteredProj[2 * 4 + 1] += 2.0f * jitter[1] / float(height);
+    Matrix::Multiply(outViewProj, pView, jitteredProj);
+}
+
 static void ClassifyWorldDraws(const RasterizedDataCollector::DrawInfo *pDraws,
                                uint32_t drawCount,
                                bool &hasDepthOnlyDraws,
@@ -1348,7 +1358,6 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    const bool depthOnlyDrawable = hasDepthOnlyDraws;
     const bool worldDrawable = hasVisibleWorldDraws;
     const bool litCommonReady =
         HasCommonLitOverlayInputs(target, pSmokeTopLevel, pSmokeLightSet, pRayStatsSet);
@@ -1408,16 +1417,11 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
         // the jitter is added to the third row of the projection in pixels of the render resolution,
         // then the frame's plain view multiplies it. The world pass deliberately does not move the
         // viewer position (the sky's SetNewViewerPosition stays out of this path).
-        float jitteredProj[16];
-        memcpy(jitteredProj, pProj, sizeof(jitteredProj));
-        jitteredProj[2 * 4 + 0] += 2.0f * jitter[0] / float(width);
-        jitteredProj[2 * 4 + 1] += 2.0f * jitter[1] / float(height);
-
         float defaultViewProj[16];
-        Matrix::Multiply(defaultViewProj, pView, jitteredProj);
+        BuildDefaultViewProj(pView, pProj, jitter, width, height, defaultViewProj);
 
         WorldOverlayPassRequest worldRequest;
-        worldRequest.depthOnlyDrawable = depthOnlyDrawable;
+        worldRequest.depthOnlyDrawable = hasDepthOnlyDraws;
         worldRequest.worldDrawable = worldDrawable;
         worldRequest.worldOptions.width = width;
         worldRequest.worldOptions.height = height;
@@ -1449,16 +1453,7 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
         }
 
         // Restore overlay/smoke/particle targets back to GENERAL (UnorderedAccess) for compose continuation.
-        pCommandList->setTextureState(target.finalTexture, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::UnorderedAccess);
-        pCommandList->setTextureState(target.screenEmissionTexture, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::UnorderedAccess);
-        pCommandList->setTextureState(target.depthNdcTexture, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::UnorderedAccess);
-        pCommandList->setTextureState(target.storageTexture, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::UnorderedAccess);
-
-        RestoreOptionalTextureStates(pCommandList, target);
+        RestoreOverlayTextureStates(pCommandList, target);
     }
     else if (particleTimerQuery != nullptr)
     {
@@ -2580,6 +2575,20 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     target.width = 0;
     target.height = 0;
     target.valid = false;
+}
+
+void RhiRasterOverlayPass::RestoreOverlayTextureStates(nvrhi::ICommandList *pCommandList,
+                                                        const Target &target) const
+{
+    pCommandList->setTextureState(target.finalTexture, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(target.screenEmissionTexture, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(target.depthNdcTexture, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(target.storageTexture, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    RestoreOptionalTextureStates(pCommandList, target);
 }
 
 void RhiRasterOverlayPass::RestoreOptionalTextureStates(nvrhi::ICommandList *pCommandList,

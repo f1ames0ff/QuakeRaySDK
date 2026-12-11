@@ -462,95 +462,15 @@ public:
 
     bool RunCase(const OverlayUploadSpec &spec, FrameSample &outSample)
     {
-        QrDrawFrameRenderResolutionParams res = {};
-        res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
-        res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
-        res.resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
-        res.customRenderSize = { m_renderWidth, m_renderHeight };
-
-        QrDrawFrameSkyParams sky = {};
-        sky.skyType = QR_SKY_TYPE_COLOR;
-        sky.skyColorDefault = { 0.02f, 0.05f, 0.25f };
-        sky.skyColorMultiplier = 1.0f;
-        sky.skyColorSaturation = 1.0f;
-        sky.skyAmbientLod = 0.0f;
-        sky.skyLightMultiplier = 1.0f;
-
-        QrDrawFrameTonemappingParams tonemapping = {};
-        tonemapping.minLogLuminance = -8.0f;
-        tonemapping.maxLogLuminance = 4.0f;
-        tonemapping.luminanceWhitePoint = 4.0f;
-        tonemapping.exposureBias = 0.0f;
-        tonemapping.tonemapPower = 1.0f;
-        tonemapping.highlightDesaturation = 0.0f;
-        tonemapping.chromaPreservation = 0.8f;
-        tonemapping.exposureSpeedUp = 0.0f;
-        tonemapping.exposureSpeedDown = 0.0f;
-        tonemapping.exposureLowPercentile = 0.0f;
-        tonemapping.exposureHighPercentile = 100.0f;
-        tonemapping.minAdaptedLuminance = 0.18f;
-        tonemapping.maxAdaptedLuminance = 0.18f;
-        tonemapping.tonemapType = 0;
-
-        QrDrawFrameBloomParams bloom = {};
-        bloom.bloomIntensity = 0.0f;
-        bloom.inputThreshold = 1.0f;
-        bloom.bloomEmissionMultiplier = 0.0f;
-
-        QrDrawFrameTexturesParams textures = {};
-        textures.normalMapStrength = 1.0f;
-        textures.emissionMapBoost = 1.0f;
-        textures.emissionMaxScreenColor = 4.0f;
-        textures.emissionSharpMask = 1.0f;
-        textures.minRoughness = 0.02f;
-        textures.emissionBlendStrength = 1.0f;
-        std::fill(std::begin(textures.lightStyleScales), std::end(textures.lightStyleScales), 1.0f);
-
-        QrDrawFrameIlluminationParams illum = {};
-        illum.idTech8Configured = QR_TRUE;
-        illum.lightGridEnabled = 1u;
-        illum.cellWorldSize = 2.0f;
-        illum.giBounceRays = 0.0f;
-        illum.neeLightSamples = 1u;
-        illum.denoiserEnabled = QR_FALSE;
-        illum.q2DepthGradMode = 1u;
-
-        // Identity right-handed view: camera at (0,0,0), +X right, +Y up, looking along -Z.
-        const float identityView[16] = {
-            1.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 1.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 1.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 1.0f,
-        };
-
-        QrDrawFrameInfo draw = {};
-        std::memcpy(draw.view, identityView, sizeof(identityView));
-        draw.worldUpVector = { { 0.0f, 1.0f, 0.0f } };
-        draw.fovYRadians = 1.0471975512f;
-        draw.cameraNear = 0.1f;
-        draw.cameraFar = 100.0f;
-        draw.rayLength = 100.0f;
-        draw.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT | QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
-        draw.currentTime = 1.0;
-        draw.disableEyeAdaptation = QR_TRUE;
-        draw.forceAntiFirefly = QR_TRUE;
-        draw.pRenderResolutionParams = &res;
-        draw.pSkyParams = &sky;
-        draw.pTonemappingParams = &tonemapping;
-        draw.pBloomParams = &bloom;
-        draw.pTexturesParams = &textures;
-        draw.pIlluminationParams = &illum;
+        DrawFrameBundle bundle;
+        InitDrawFrameBundle(bundle);
 
         uint64_t requestId = 0;
         bool requested = false;
 
         for (uint32_t frame = 0; frame < 16; frame++)
         {
-            if (!BeginFrameWithFallback())
-            {
-                return false;
-            }
-            if (!Check(qrAcquireFrame(m_instance), "acquire frame"))
+            if (!BeginFrameWithFallback() || !Check(qrAcquireFrame(m_instance), "acquire frame"))
             {
                 return false;
             }
@@ -565,41 +485,17 @@ public:
                     return false;
                 }
                 m_readbackBuffer.resize(size_t(m_bufferSize));
-                res.customRenderSize = { m_renderWidth, m_renderHeight };
+                bundle.res.customRenderSize = { m_renderWidth, m_renderHeight };
                 m_sized = true;
             }
 
             // Pump 1 warmup frame before requesting readback so any previous frame's state is settled.
-            if (frame >= 1 && !requested)
-            {
-                QrFrameReadbackInfo rb = {};
-                rb.width = m_renderWidth;
-                rb.height = m_renderHeight;
-                rb.rowPitch = m_rowPitch;
-                rb.bufferSize = m_bufferSize;
-                rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
-                rb.includeUi = QR_TRUE;
-                rb.pDst = m_readbackBuffer.data();
-                rb.frameId = QR_FRAME_ID_LATEST;
-
-                const QrResult reqRes = qrRequestFrameReadback(m_instance, &rb, &requestId);
-                if (reqRes == QR_SUCCESS)
-                {
-                    requested = true;
-                    m_captureNextDepth = true;
-                }
-                else if (reqRes != QR_READBACK_BUSY)
-                {
-                    return Check(reqRes, "request readback");
-                }
-            }
-
-            if (!UploadFrameOverlays(spec))
+            if (frame >= 1 && !requested && !TryRequestReadback(requestId, requested))
             {
                 return false;
             }
 
-            if (!Check(qrDrawFrame(m_instance, &draw), "draw frame"))
+            if (!UploadFrameOverlays(spec) || !Check(qrDrawFrame(m_instance, &bundle.draw), "draw frame"))
             {
                 return false;
             }
@@ -748,6 +644,123 @@ public:
     }
 
 private:
+    struct DrawFrameBundle
+    {
+        DrawFrameBundle() = default;
+        DrawFrameBundle(const DrawFrameBundle &) = delete;
+        DrawFrameBundle &operator=(const DrawFrameBundle &) = delete;
+
+        QrDrawFrameRenderResolutionParams res = {};
+        QrDrawFrameSkyParams sky = {};
+        QrDrawFrameTonemappingParams tonemapping = {};
+        QrDrawFrameBloomParams bloom = {};
+        QrDrawFrameTexturesParams textures = {};
+        QrDrawFrameIlluminationParams illum = {};
+        QrDrawFrameInfo draw = {};
+    };
+
+    void InitDrawFrameBundle(DrawFrameBundle &bundle) const
+    {
+        bundle.res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
+        bundle.res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+        bundle.res.resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
+        bundle.res.customRenderSize = { m_renderWidth, m_renderHeight };
+
+        bundle.sky.skyType = QR_SKY_TYPE_COLOR;
+        bundle.sky.skyColorDefault = { 0.02f, 0.05f, 0.25f };
+        bundle.sky.skyColorMultiplier = 1.0f;
+        bundle.sky.skyColorSaturation = 1.0f;
+        bundle.sky.skyAmbientLod = 0.0f;
+        bundle.sky.skyLightMultiplier = 1.0f;
+
+        bundle.tonemapping.minLogLuminance = -8.0f;
+        bundle.tonemapping.maxLogLuminance = 4.0f;
+        bundle.tonemapping.luminanceWhitePoint = 4.0f;
+        bundle.tonemapping.exposureBias = 0.0f;
+        bundle.tonemapping.tonemapPower = 1.0f;
+        bundle.tonemapping.highlightDesaturation = 0.0f;
+        bundle.tonemapping.chromaPreservation = 0.8f;
+        bundle.tonemapping.exposureSpeedUp = 0.0f;
+        bundle.tonemapping.exposureSpeedDown = 0.0f;
+        bundle.tonemapping.exposureLowPercentile = 0.0f;
+        bundle.tonemapping.exposureHighPercentile = 100.0f;
+        bundle.tonemapping.minAdaptedLuminance = 0.18f;
+        bundle.tonemapping.maxAdaptedLuminance = 0.18f;
+        bundle.tonemapping.tonemapType = 0;
+
+        bundle.bloom.bloomIntensity = 0.0f;
+        bundle.bloom.inputThreshold = 1.0f;
+        bundle.bloom.bloomEmissionMultiplier = 0.0f;
+
+        bundle.textures.normalMapStrength = 1.0f;
+        bundle.textures.emissionMapBoost = 1.0f;
+        bundle.textures.emissionMaxScreenColor = 4.0f;
+        bundle.textures.emissionSharpMask = 1.0f;
+        bundle.textures.minRoughness = 0.02f;
+        bundle.textures.emissionBlendStrength = 1.0f;
+        std::fill(std::begin(bundle.textures.lightStyleScales),
+                  std::end(bundle.textures.lightStyleScales), 1.0f);
+
+        bundle.illum.idTech8Configured = QR_TRUE;
+        bundle.illum.lightGridEnabled = 1u;
+        bundle.illum.cellWorldSize = 2.0f;
+        bundle.illum.giBounceRays = 0.0f;
+        bundle.illum.neeLightSamples = 1u;
+        bundle.illum.denoiserEnabled = QR_FALSE;
+        bundle.illum.q2DepthGradMode = 1u;
+
+        // Identity right-handed view: camera at (0,0,0), +X right, +Y up, looking along -Z.
+        const float identityView[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+        };
+
+        std::memcpy(bundle.draw.view, identityView, sizeof(identityView));
+        bundle.draw.worldUpVector = { { 0.0f, 1.0f, 0.0f } };
+        bundle.draw.fovYRadians = 1.0471975512f;
+        bundle.draw.cameraNear = 0.1f;
+        bundle.draw.cameraFar = 100.0f;
+        bundle.draw.rayLength = 100.0f;
+        bundle.draw.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT | QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
+        bundle.draw.currentTime = 1.0;
+        bundle.draw.disableEyeAdaptation = QR_TRUE;
+        bundle.draw.forceAntiFirefly = QR_TRUE;
+        bundle.draw.pRenderResolutionParams = &bundle.res;
+        bundle.draw.pSkyParams = &bundle.sky;
+        bundle.draw.pTonemappingParams = &bundle.tonemapping;
+        bundle.draw.pBloomParams = &bundle.bloom;
+        bundle.draw.pTexturesParams = &bundle.textures;
+        bundle.draw.pIlluminationParams = &bundle.illum;
+    }
+
+    bool TryRequestReadback(uint64_t &requestId, bool &requested)
+    {
+        QrFrameReadbackInfo rb = {};
+        rb.width = m_renderWidth;
+        rb.height = m_renderHeight;
+        rb.rowPitch = m_rowPitch;
+        rb.bufferSize = m_bufferSize;
+        rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
+        rb.includeUi = QR_TRUE;
+        rb.pDst = m_readbackBuffer.data();
+        rb.frameId = QR_FRAME_ID_LATEST;
+
+        const QrResult reqRes = qrRequestFrameReadback(m_instance, &rb, &requestId);
+        if (reqRes == QR_SUCCESS)
+        {
+            requested = true;
+            m_captureNextDepth = true;
+            return true;
+        }
+        if (reqRes != QR_READBACK_BUSY)
+        {
+            return Check(reqRes, "request readback");
+        }
+        return true;
+    }
+
     static void OnPrint(const char *message, void *userData)
     {
         if (message == nullptr)
@@ -1105,10 +1118,11 @@ private:
 
         for (uint32_t y = cy - kRoiHalf; y < cy + kRoiHalf; y++)
         {
-            const auto *row = reinterpret_cast<const float *>(bytes + size_t(y) * rowPitch);
+            const uint8_t *rowBytes = bytes + size_t(y) * rowPitch;
             for (uint32_t x = cx - kRoiHalf; x < cx + kRoiHalf; x++)
             {
-                const float d = row[x];
+                float d = 0.0f;
+                std::memcpy(&d, rowBytes + size_t(x) * sizeof(float), sizeof(float));
                 sum += d;
                 minVal = std::min(minVal, d);
                 maxVal = std::max(maxVal, d);
@@ -1277,6 +1291,49 @@ bool VerifyMatchesSkyCase(SkyOccluderHarness &harness, const OverlayUploadSpec &
     return true;
 }
 
+struct SkyOccluderResults
+{
+    FrameSample pureSky = {};
+    FrameSample spriteRepro = {};
+    FrameSample particleRepro = {};
+    FrameSample occludedBehind = {};
+    FrameSample visibleInFront = {};
+    FrameSample backFacingSky = {};
+    FrameSample depthOnlyEmpty = {};
+};
+
+bool RunAllVerificationCases(SkyOccluderHarness &harness, SkyOccluderResults &results)
+{
+    return VerifyPureSkyBaseline(harness, results.pureSky) &&
+           VerifyVisibleRedCase(harness, { .uploadSpriteBehind = true }, results.pureSky,
+                                "Case 1A (sprite repro)", results.spriteRepro) &&
+           VerifyVisibleRedCase(harness, { .uploadParticleBehind = true }, results.pureSky,
+                                "Case 1B (particle repro)", results.particleRepro) &&
+           VerifyMatchesSkyCase(harness,
+                                { .uploadDepthOnlySky = true,
+                                  .backFacingSky = false,
+                                  .uploadSpriteBehind = true,
+                                  .uploadParticleBehind = true },
+                                results.pureSky, "Case 2 (occluded behind sky)",
+                                results.occludedBehind) &&
+           VerifyVisibleRedCase(harness,
+                                { .uploadDepthOnlySky = true,
+                                  .backFacingSky = false,
+                                  .uploadSpriteInFront = true },
+                                results.pureSky, "Case 3 (in front of sky)",
+                                results.visibleInFront) &&
+           VerifyVisibleRedCase(harness,
+                                { .uploadDepthOnlySky = true,
+                                  .backFacingSky = true,
+                                  .uploadSpriteBehind = true,
+                                  .uploadParticleBehind = true },
+                                results.pureSky, "Case 4 (back-facing sky)",
+                                results.backFacingSky) &&
+           VerifyMatchesSkyCase(harness, { .uploadDepthOnlySky = true }, results.pureSky,
+                                "Case 5 (depth-only empty overlay)", results.depthOnlyEmpty) &&
+           harness.VerifyApiRejections();
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1319,41 +1376,8 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    FrameSample pureSky = {};
-    FrameSample spriteRepro = {};
-    FrameSample particleRepro = {};
-    FrameSample occludedBehind = {};
-    FrameSample visibleInFront = {};
-    FrameSample backFacingSky = {};
-    FrameSample depthOnlyEmpty = {};
-
-    const bool ok =
-        VerifyPureSkyBaseline(harness, pureSky) &&
-        VerifyVisibleRedCase(harness, { .uploadSpriteBehind = true }, pureSky,
-                             "Case 1A (sprite repro)", spriteRepro) &&
-        VerifyVisibleRedCase(harness, { .uploadParticleBehind = true }, pureSky,
-                             "Case 1B (particle repro)", particleRepro) &&
-        VerifyMatchesSkyCase(harness,
-                             { .uploadDepthOnlySky = true,
-                               .backFacingSky = false,
-                               .uploadSpriteBehind = true,
-                               .uploadParticleBehind = true },
-                             pureSky, "Case 2 (occluded behind sky)", occludedBehind) &&
-        VerifyVisibleRedCase(harness,
-                             { .uploadDepthOnlySky = true,
-                               .backFacingSky = false,
-                               .uploadSpriteInFront = true },
-                             pureSky, "Case 3 (in front of sky)", visibleInFront) &&
-        VerifyVisibleRedCase(harness,
-                             { .uploadDepthOnlySky = true,
-                               .backFacingSky = true,
-                               .uploadSpriteBehind = true,
-                               .uploadParticleBehind = true },
-                             pureSky, "Case 4 (back-facing sky)", backFacingSky) &&
-        VerifyMatchesSkyCase(harness, { .uploadDepthOnlySky = true }, pureSky,
-                             "Case 5 (depth-only empty overlay)", depthOnlyEmpty) &&
-        harness.VerifyApiRejections();
-    if (!ok)
+    SkyOccluderResults results;
+    if (!RunAllVerificationCases(harness, results))
     {
         return 1;
     }
@@ -1367,11 +1391,14 @@ int main(int argc, char **argv)
     std::printf("SkyOccluderGpu passed: pureSky=(%.1f,%.1f,%.1f) repro=(%.1f,%.1f,%.1f) "
                 "occluded=(%.1f,%.1f,%.1f) front=(%.1f,%.1f,%.1f) backface=(%.1f,%.1f,%.1f) "
                 "depthNdc=%.6f validationErrors=0\n",
-                pureSky.centerMeanRgb[0], pureSky.centerMeanRgb[1], pureSky.centerMeanRgb[2],
-                spriteRepro.centerMeanRgb[0], spriteRepro.centerMeanRgb[1], spriteRepro.centerMeanRgb[2],
-                occludedBehind.centerMeanRgb[0], occludedBehind.centerMeanRgb[1], occludedBehind.centerMeanRgb[2],
-                visibleInFront.centerMeanRgb[0], visibleInFront.centerMeanRgb[1], visibleInFront.centerMeanRgb[2],
-                backFacingSky.centerMeanRgb[0], backFacingSky.centerMeanRgb[1], backFacingSky.centerMeanRgb[2],
-                occludedBehind.centerMeanDepthNdc);
+                results.pureSky.centerMeanRgb[0], results.pureSky.centerMeanRgb[1],
+                results.pureSky.centerMeanRgb[2], results.spriteRepro.centerMeanRgb[0],
+                results.spriteRepro.centerMeanRgb[1], results.spriteRepro.centerMeanRgb[2],
+                results.occludedBehind.centerMeanRgb[0], results.occludedBehind.centerMeanRgb[1],
+                results.occludedBehind.centerMeanRgb[2], results.visibleInFront.centerMeanRgb[0],
+                results.visibleInFront.centerMeanRgb[1], results.visibleInFront.centerMeanRgb[2],
+                results.backFacingSky.centerMeanRgb[0], results.backFacingSky.centerMeanRgb[1],
+                results.backFacingSky.centerMeanRgb[2],
+                results.occludedBehind.centerMeanDepthNdc);
     return 0;
 }
