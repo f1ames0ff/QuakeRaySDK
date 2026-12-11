@@ -673,16 +673,20 @@ typedef struct QrRect2D
    occludes later transparent draws. Alpha-tested cutouts that write depth
    are order-independent and belong to the opaque group.
 
-   The raster overlay records DEFAULT world entries first, then DEFAULT
-   entries carrying QR_RASTERIZED_GEOMETRY_STATE_PARTICLE, then the
-   qrUploadParticles points, then DEFAULT entries carrying
-   QR_RASTERIZED_GEOMETRY_STATE_SMOKE. QR_RASTERIZED_GEOMETRY_STATE_PARTICLE
-   selects the lit particle pipeline; QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE
-   alone does not move an unlit sprite out of the world list. If a dedicated
-   particle or smoke pass is unavailable, its entries stay in the world list
-   and keep their upload order. SWAPCHAIN and SKY are recorded by their own
-   passes. Blending is applied in this record order; interleaving uploads
-   across these categories does not survive.
+   The raster overlay records DEFAULT entries carrying
+   QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY first (immediately after the RT depth
+   copy and before all visible overlay draws), then ordinary DEFAULT world
+   entries, then DEFAULT entries carrying QR_RASTERIZED_GEOMETRY_STATE_PARTICLE,
+   then the qrUploadParticles points, then GPU particles, then DEFAULT entries
+   carrying QR_RASTERIZED_GEOMETRY_STATE_SMOKE. DEPTH_ONLY entries do not
+   trigger the raster overlay pass when no visible overlay draws exist in the
+   frame. QR_RASTERIZED_GEOMETRY_STATE_PARTICLE selects the lit particle
+   pipeline; QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE alone does not move an
+   unlit sprite out of the world list. If a dedicated particle or smoke pass is
+   unavailable, its entries stay in the world list and keep their upload order.
+   SWAPCHAIN and SKY are recorded by their own passes. Blending is applied in
+   this record order; interleaving uploads across these categories does not
+   survive.
 
    Supported blending is a source/destination pair from QrBlendFactor with
    an add operation. DST_ALPHA, ONE_MINUS_DST_ALPHA, subtract/min/max and
@@ -706,6 +710,14 @@ typedef enum QrRasterizedGeometryStateFlagBits
     // stand-ins of the classic sprites have to key on a flag the particle uploads always carry.
     QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE    = 128,
     QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM = 256,
+    /* Depth-only occluder pass for DEFAULT world raster geometry: writes to the
+       overlay depth buffer with color output disabled and backface culling
+       matching primary RT rays (QrInstanceCreateInfo::rayCullBackFacingTriangles),
+       recorded right after RT depth copy and before all visible overlay draws.
+       Does not trigger the overlay pass on frames with no visible overlay draws.
+       Valid only for DEFAULT and mutually exclusive with SMOKE and
+       PARTICLE/PARTICLE_SPRITE. */
+    QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY         = 512,
 } QrRasterizedGeometryStateFlagBits;
 typedef uint32_t QrRasterizedGeometryStateFlags;
 

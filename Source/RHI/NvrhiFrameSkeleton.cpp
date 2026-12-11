@@ -4703,13 +4703,35 @@ bool NvrhiFrameSkeleton::HasLegacySmokeDraws(uint32_t frameIndex, const SkyFrame
     return !useVolSmoke && sky.smokeDraws != nullptr && sky.smokeDrawCount > 0;
 }
 
+static bool HasVisibleWorldDraws(const RasterizedDataCollector::DrawInfo *pDraws,
+                                 uint32_t drawCount)
+{
+    if (pDraws == nullptr || drawCount == 0)
+    {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < drawCount; i++)
+    {
+        const RasterizedDataCollector::DrawInfo &draw = pDraws[i];
+        if ((draw.vertexCount == 0 && draw.indexCount == 0) ||
+            (draw.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0)
+        {
+            continue;
+        }
+        return true;
+    }
+
+    return false;
+}
+
 bool NvrhiFrameSkeleton::HasAnyRasterOverlayDraws(const SkyFrameInputs &sky, bool hasLegacySmoke) const
 {
     if (hasLegacySmoke)
     {
         return true;
     }
-    if (sky.worldDraws != nullptr && sky.worldDrawCount > 0)
+    if (HasVisibleWorldDraws(sky.worldDraws, sky.worldDrawCount))
     {
         return true;
     }

@@ -98,6 +98,11 @@ class RhiFrameContext;
 class RhiTextureTable;
 }
 
+namespace gpu
+{
+struct DepthNdcImageInfo;
+}
+
 class VulkanDevice
 {
 public:
@@ -230,6 +235,8 @@ public:
     void GetAdapterInfo(QrAdapterInfo *pInfo) const;
     QrResult GetGpuContext(QrayGpuContext *pContext) const;
     QrResult SetGpuFrameHooks(const QrayGpuFrameHooks *pHooks);
+    bool GetDepthNdcImageHandles(uint32_t frameIndex,
+                                 gpu::DepthNdcImageInfo &outInfo) const;
 
     void RequestScreenshot(const char *pFilePath);
 

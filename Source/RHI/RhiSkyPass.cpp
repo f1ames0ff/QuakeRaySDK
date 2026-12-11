@@ -860,23 +860,8 @@ void RhiSkyPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    if (vertexBuffer == nullptr || indexBuffer == nullptr)
+    if (!ValidateSkyInputs())
     {
-        if (!warnedMissingGeometry)
-        {
-            warnedMissingGeometry = true;
-            LogMessage(print, "Warning: RHI: the sky pass has no geometry buffers, the sky is skipped");
-        }
-        return;
-    }
-
-    if (!hasSkyCamera)
-    {
-        if (!warnedMissingCamera)
-        {
-            warnedMissingCamera = true;
-            LogMessage(print, "Warning: RHI: the sky pass got no camera, the sky is skipped");
-        }
         return;
     }
 
@@ -909,6 +894,10 @@ void RhiSkyPass::Render(nvrhi::ICommandList *pCommandList,
     for (uint32_t i = 0; i < drawCount; i++)
     {
         const RasterizedDataCollector::DrawInfo &info = pDraws[i];
+        if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0)
+        {
+            continue;
+        }
 
         const uint32_t stateFlags =
             ConvertToStateFlags(info.pipelineState, info.blendFuncSrc, info.blendFuncDst);
@@ -954,6 +943,31 @@ void RhiSkyPass::Render(nvrhi::ICommandList *pCommandList,
         // the block is rebuilt per draw exactly as Rasterizer::Draw does (Rasterizer.cpp:399-409).
         RecordSkyDrawCommand(pCommandList, info, defaultViewProj);
     }
+}
+
+bool RhiSkyPass::ValidateSkyInputs()
+{
+    if (vertexBuffer == nullptr || indexBuffer == nullptr)
+    {
+        if (!warnedMissingGeometry)
+        {
+            warnedMissingGeometry = true;
+            LogMessage(print, "Warning: RHI: the sky pass has no geometry buffers, the sky is skipped");
+        }
+        return false;
+    }
+
+    if (!hasSkyCamera)
+    {
+        if (!warnedMissingCamera)
+        {
+            warnedMissingCamera = true;
+            LogMessage(print, "Warning: RHI: the sky pass got no camera, the sky is skipped");
+        }
+        return false;
+    }
+
+    return true;
 }
 
 bool RhiSkyPass::ValidateWorldInputs(const Target &target)
@@ -1038,6 +1052,10 @@ void RhiSkyPass::RenderWorld(nvrhi::ICommandList *pCommandList,
     for (uint32_t i = 0; i < drawCount; i++)
     {
         const RasterizedDataCollector::DrawInfo &info = pDraws[i];
+        if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0)
+        {
+            continue;
+        }
 
         const uint32_t stateFlags =
             ConvertToStateFlags(info.pipelineState, info.blendFuncSrc, info.blendFuncDst);
