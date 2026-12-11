@@ -584,19 +584,12 @@ void main()
                 uint       lightSlot  = 0u;
                 float      lightPdf   = 0.0;
 
-                if ( gridCell >= 0 )
+                if ( gridCell >= 0 && q2IsLightGridCellPopulated( gridCell ) )
                 {
-                    uint  tmpTailIdx = LIGHT_INDEX_NONE;
-                    float tmpTailBeta = 0.0;
-                    float tmpTailInvProb = 0.0;
-                    if ( ( q2GetLightGridCount( gridCell ) > 0u ) ||
-                         q2TryReadLightGridTail( uint( gridCell ), tmpTailIdx, tmpTailBeta, tmpTailInvProb ) )
-                    {
-                        float lightMass = 0.0;
-                        q2SampleGridLights( gridCell, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
-                                            1.0, 1.0, 0.0, rng,
-                                            lightIndex, lightSlot, lightPdf, lightMass );
-                    }
+                    float lightMass = 0.0;
+                    q2SampleGridLights( gridCell, hitSurf.position, hitSurf.normal, hitSurf.toViewerDir,
+                                        1.0, 1.0, 0.0, rng,
+                                        lightIndex, lightSlot, lightPdf, lightMass );
                 }
 
                 if ( lightIndex != LIGHT_INDEX_NONE && lightPdf > 0.0 )

@@ -232,6 +232,41 @@ float q2EvalBrdfSelectionWeight(
         p, n, V, R, baseAlpha, lightCenter, lightRadius, phongExp, phongScale, phongWeight);
 }
 
+float q2AreaDiskSelectionMass(const float3 center, const float3 normal, const float area,
+                              const float radius, const float normalSpread, const float3 p)
+{
+    const float3 rel = p - center;
+    const float distCenter = length(rel);
+    const float effDist = max(distCenter - radius, max(0.35 * radius, 0.15));
+    const float nLenSq = dot(normal, normal);
+
+    float effCosNL = 0.0;
+    if (normalSpread >= 0.999 || !(nLenSq > 1e-6))
+    {
+        effCosNL = 1.0;
+    }
+    else
+    {
+        const float3 unitN = normal * rsqrt(nLenSq);
+        const float h = dot(rel, unitN);
+        const float rPerp = sqrt(max(dot(rel, rel) - h * h, 0.0));
+        const float dRim = max(rPerp - radius, 0.0);
+        const float hEff = h + radius * normalSpread;
+        const float cosDisk = (hEff > 0.0)
+            ? (hEff * rsqrt(max(hEff * hEff + dRim * dRim, 1e-12)))
+            : 0.0;
+        const float cosAlpha = sqrt(max(1.0 - normalSpread * normalSpread, 0.0));
+        const float c = (distCenter > 1e-6) ? (h / distCenter) : 1.0;
+        const float s = sqrt(max(1.0 - c * c, 0.0));
+        const float cosTilt = (normalSpread > 0.0)
+            ? ((c >= cosAlpha) ? 1.0 : max(0.0, c * cosAlpha + s * normalSpread))
+            : 0.0;
+        effCosNL = saturate(max(cosDisk, cosTilt));
+    }
+
+    return safeSolidAngle(area * effCosNL * safePositiveRcp(square(effDist)));
+}
+
 float q2LightSelectionMassPrecomp(const ShLightEncoded encoded, const float3 p, const float3 n, const float3 V,
                                   const float3 R, const float baseAlpha,
                                   const float phongExp, const float phongScale, const float phongWeight)
@@ -258,12 +293,13 @@ float q2LightSelectionMassPrecomp(const ShLightEncoded encoded, const float3 p, 
             return 0.0;
         }
 
-        const DirectionAndLength centerToSurf = calcDirectionAndLength(center, p);
-        const float cosNL = max(dot(l.normal, centerToSurf.dir), 0.0);
-        float mass = safeSolidAngle(l.area * getGeometryFactorClamped(l.normal, centerToSurf.dir, centerToSurf.len));
-
-        if (l.coneCosOuter > 0.0)
+        float mass = q2AreaDiskSelectionMass(center, l.normal, l.area, radius, 0.0, p);
+        if (l.coneCosOuter > 0.0 && mass > 0.0)
+        {
+            const DirectionAndLength centerToSurf = calcDirectionAndLength(center, p);
+            const float cosNL = max(dot(l.normal, centerToSurf.dir), 0.0);
             mass *= getSpotFactor(cosNL, l.coneCosInner, l.coneCosOuter);
+        }
 
         return mass * brdfW * max(l.meanEmiss, 1e-4);
     }
@@ -277,14 +313,16 @@ float q2LightSelectionMassPrecomp(const ShLightEncoded encoded, const float3 p, 
             return 0.0;
         }
 
-        const DirectionAndLength centerToSurf = calcDirectionAndLength(l.center, p);
-        const float cosNL = max(dot(l.normal, centerToSurf.dir), 0.0);
-        float mass = safeSolidAngle(l.area * getGeometryFactorClamped(l.normal, centerToSurf.dir, centerToSurf.len));
-
-        if (l.coneCosOuter > 0.0)
+        const float normalSpread = saturate(encoded.data_7.w);
+        float mass = q2AreaDiskSelectionMass(l.center, l.normal, l.area, radius, normalSpread, p);
+        if (normalSpread < 0.05 && l.coneCosOuter > 0.0 && mass > 0.0)
+        {
+            const DirectionAndLength centerToSurf = calcDirectionAndLength(l.center, p);
+            const float cosNL = max(dot(l.normal, centerToSurf.dir), 0.0);
             mass *= getSpotFactor(cosNL, l.coneCosInner, l.coneCosOuter);
+        }
 
-        return max(mass * max(l.meanEmiss, 1e-4), 1e-6) * brdfW;
+        return mass * max(l.meanEmiss, 1e-4) * brdfW;
     }
     else
     {
@@ -349,7 +387,7 @@ void q2SampleGridLights(
     uint  tailLight   = uint(LIGHT_INDEX_NONE);
     float tailBeta    = 0.0;
     float tailInvProb = 0.0;
-    bool  hasTail     = q2TryReadLightGridTail(cell, tailLight, tailBeta, tailInvProb);
+    bool  hasTail     = q2TryReadLightGridTailWithU(cell, rng.y, tailLight, tailBeta, tailInvProb);
 
     if (hasTail &&
         (tailLight < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
@@ -510,24 +548,32 @@ void q2SampleGridLights(
 
 struct Q2GridRestirCellInfo
 {
+    uint  cell;
     uint  fastCount;
     uint  base;
     uint  totalCdf;
     uint  tailLight;
     float tailBeta;
     float tailInvProb;
+    uint  tailPoolEncoded;
+    uint  tailCandidateCount;
+    bool  isTailPool;
     bool  hasTail;
 };
 
 Q2GridRestirCellInfo q2PrepareGridLightRestir(const int gridCell)
 {
     Q2GridRestirCellInfo info;
+    info.cell = 0u;
     info.fastCount = 0u;
     info.base = 0u;
     info.totalCdf = 0u;
     info.tailLight = uint(LIGHT_INDEX_NONE);
     info.tailBeta = 0.0;
     info.tailInvProb = 0.0;
+    info.tailPoolEncoded = 0u;
+    info.tailCandidateCount = 0u;
+    info.isTailPool = false;
     info.hasTail = false;
 
     if (gridCell < 0 || gridCell >= int(Q2_LIGHT_GRID_CELLS))
@@ -536,14 +582,45 @@ Q2GridRestirCellInfo q2PrepareGridLightRestir(const int gridCell)
     }
 
     const uint cell = uint(gridCell);
+    info.cell = cell;
     info.fastCount = min(q2LightGridCounts[cell], uint(Q2_LIGHT_GRID_MAX_IDS_PER_CELL));
 
-    info.hasTail = q2TryReadLightGridTail(cell, info.tailLight, info.tailBeta, info.tailInvProb);
-    if (info.hasTail &&
-        (info.tailLight < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) ||
-         info.tailLight >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount))
+    const ShLightGridTail tail = q2LightGridTail[cell];
+    const uint tailLi = tail.packedIndexAndBeta & 0xFFFFu;
+    const float tailBeta = float(tail.packedIndexAndBeta >> 16u) * (1.0 / 65535.0);
+    if (tailBeta > 0.0)
     {
-        info.hasTail = false;
+        if (tailLi == uint(Q2_LIGHT_GRID_TAIL_POOL_SENTINEL))
+        {
+            const uint encoded = asuint(tail.tailInvProb);
+            const uint poolBase = encoded & 0x3FFFFu;
+            const uint poolCount = ((encoded >> 18u) & 0xFFFu) + 1u;
+            if ((encoded & 0xC0000000u) == 0x40000000u &&
+                poolCount <= 3968u &&
+                poolBase + poolCount <= uint(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY))
+            {
+                const uint first = uint(Q2_LIGHT_GRID_TAIL_POOL_BASE) + 4u + 2u * poolBase;
+                const float total = asfloat(q2LightGridIds[first + 2u * (poolCount - 1u) + 1u]);
+                if (total > 0.0 && isfinite(total))
+                {
+                    info.isTailPool = true;
+                    info.hasTail = true;
+                    info.tailBeta = tailBeta;
+                    info.tailPoolEncoded = encoded;
+                    info.tailCandidateCount = poolCount;
+                }
+            }
+        }
+        else if (tailLi >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) &&
+                 tailLi < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount &&
+                 tail.tailInvProb > 0.0)
+        {
+            info.hasTail = true;
+            info.tailLight = tailLi;
+            info.tailBeta = tailBeta;
+            info.tailInvProb = tail.tailInvProb;
+            info.tailCandidateCount = 1u;
+        }
     }
 
     if (info.fastCount > 0u)
@@ -564,20 +641,28 @@ void q2ProposeGridLightRestirPrepared(
 
     const float effectiveBeta = info.hasTail ? info.tailBeta : 0.0;
 
-    if (info.fastCount == 0u)
+    if (info.fastCount == 0u || (info.hasTail && rng.x < effectiveBeta))
     {
-        if (info.hasTail)
+        if (!info.hasTail)
         {
-            outLightIndex = info.tailLight;
-            outSourcePdf = 1.0 / info.tailInvProb;
+            return;
         }
-        return;
-    }
 
-    if (info.hasTail && rng.x < effectiveBeta)
-    {
-        outLightIndex = info.tailLight;
-        outSourcePdf = effectiveBeta / info.tailInvProb;
+        uint chosenTailLight = info.tailLight;
+        float chosenTailInvProb = info.tailInvProb;
+        if (info.isTailPool &&
+            !q2ReadLightGridTailPoolWithU(info.cell, info.tailPoolEncoded, rng.y, chosenTailLight, chosenTailInvProb))
+        {
+            return;
+        }
+
+        if (chosenTailLight >= uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) &&
+            chosenTailLight < uint(LIGHT_ARRAY_REGULAR_LIGHTS_OFFSET) + globalUniform.lightCount &&
+            chosenTailInvProb > 0.0)
+        {
+            outLightIndex = chosenTailLight;
+            outSourcePdf = ((info.fastCount == 0u) ? 1.0 : effectiveBeta) / chosenTailInvProb;
+        }
         return;
     }
 
@@ -663,7 +748,7 @@ void q2SampleGridLightsRisDiffuse(
         return;
     }
 
-    const uint risCands = min(info.fastCount + (info.hasTail ? 1u : 0u), 4u);
+    const uint risCands = min(info.fastCount + info.tailCandidateCount, 4u);
     const uint risBase = 4096u + salt * 16u;
 
     uint selectedLi = LIGHT_INDEX_NONE;

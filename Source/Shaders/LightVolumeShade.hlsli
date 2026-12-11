@@ -128,7 +128,8 @@ float3 volumeHitDirectRadiance(const Surface hit, const uint seed, const uint sa
 
     if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0)
     {
-        radiance += min(hit.emission * hit.albedo, (float3)18.0);
+        const float emisCap = (globalUniform.antiFireflyEnabled != 0u) ? 18.0 : 6.0;
+        radiance += min(hit.emission * hit.albedo, (float3)emisCap);
     }
 
     return radiance;

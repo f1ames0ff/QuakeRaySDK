@@ -63,7 +63,7 @@ constexpr FramebufferImageIndex kGiInputImages[RhiIdTech8GiPass::FB_INPUT_COUNT]
 };
 
 constexpr uint32_t kSsdoSrvSlots[] = { 0u, 1u, 3u, 5u, 8u, 9u, 10u, 11u, 12u, 13u, 14u };
-constexpr uint32_t kSsdoExclusiveSrvSlots[] = { 8u, 10u, 14u };
+constexpr uint32_t kSsdoExclusiveSrvSlots[] = { 10u, 14u };
 
 void LogMessage(const RhiIdTech8GiPass::PrintFunction &print, const char *pMessage)
 {

@@ -197,7 +197,11 @@ float3 specResolveRtHit(const ShPayload payload, const float3 origin, const floa
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
         ? lerp(12.0, 1.8, smoothstep(0.02, 0.16, originRoughness))
         : 50.0;
-    const bool screenStale = q2LightVolumeIsScreenHistoryStale(hitPos, 0.25);
+    const bool debugIsolatesLighting = (globalUniform.debugShowFlags &
+        (DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE |
+         DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE |
+         DEBUG_SHOW_FLAG_ONLY_SPECULAR)) != 0u;
+    const bool screenStale = debugIsolatesLighting || q2LightVolumeIsScreenHistoryStale(hitPos, 0.25);
     uint dirtyMinFrame = 0u;
     q2LightVolumeGetDirtyMinFrame(hitPos, 0.25, dirtyMinFrame);
 
@@ -364,7 +368,11 @@ void specTraceHiZSsr(const float3 origin, const float3 rayDir, const float3 camP
     {
         return;
     }
-    if (q2LightVolumeIsScreenHistoryStale(hitSurfPos, 0.25))
+    const bool debugIsolatesLighting = (globalUniform.debugShowFlags &
+        (DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE |
+         DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE |
+         DEBUG_SHOW_FLAG_ONLY_SPECULAR)) != 0u;
+    if (debugIsolatesLighting || q2LightVolumeIsScreenHistoryStale(hitSurfPos, 0.25))
     {
         return;
     }
@@ -555,9 +563,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const uint hiZMipCount = max(g_specPush.specFlags & 0xFFu, 1u);
     const bool screenPrevValid = (g_specPush.specFlags & 0x100u) != 0u;
     const bool isOriginFirstPerson = (instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+    const bool isMovableDielectric = ((instCustomIndex & SURFACE_FLAG_MOVABLE) != 0u) && (metalRough.x < 0.5);
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
         ? lerp(12.0, 1.8, smoothstep(0.02, 0.16, surfRoughness))
-        : 50.0;
+        : (isMovableDielectric ? lerp(18.0, 3.5, smoothstep(0.05, 0.25, surfRoughness)) : 50.0);
 
     float3 ssrRad = (float3)0.0;
     float ssrHitDist = 0.0;
@@ -630,6 +639,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             lerp(4.0, 0.35, smoothstep(0.0, 0.22, surfRoughness)) * metalBoost;
         contrib = specSoftClampRadiance(contrib, screenSpecShoulder);
     }
+    else if (isMovableDielectric)
+    {
+        contrib = specSoftClampRadiance(contrib, lerp(6.0, 0.55, smoothstep(0.0, 0.22, surfRoughness)));
+    }
     const float3 rawDemod = demodulateSpecular(contrib, specColor);
     float3 demodSpec = (globalUniform.antiFireflyEnabled != 0u)
         ? q2RegularizeDemodulatedSpecular(rawDemod, surfRoughness)
@@ -637,6 +650,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (globalUniform.antiFireflyEnabled != 0u)
     {
         demodSpec = specSoftClampRadiance(demodSpec, 28.0);
+    }
+    else if (isMovableDielectric && surfRoughness > 0.10)
+    {
+        demodSpec = specSoftClampRadiance(demodSpec, lerp(40.0, 10.0, smoothstep(0.10, 0.30, surfRoughness)));
     }
 
     g_specOutRaw[specPix] = float4(all(isfinite(demodSpec)) ? max(demodSpec, (float3)0.0) : (float3)0.0, specHitDist);

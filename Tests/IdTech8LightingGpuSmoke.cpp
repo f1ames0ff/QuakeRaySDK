@@ -89,6 +89,7 @@ struct QuadSpec
     float metallic = 0.0f;
     float emission = 0.0f;
     float glassThickness = 0.0f;
+    QrGeometryType geomType = QR_GEOMETRY_TYPE_STATIC;
 };
 
 void PrintMessage(const char *message, void *userData)
@@ -538,7 +539,7 @@ bool UploadQuad(QrInstance instance, const QuadSpec &spec)
     QrGeometryUploadInfo geom = {};
     geom.uniqueID = spec.uniqueID;
     geom.flags = spec.flags;
-    geom.geomType = QR_GEOMETRY_TYPE_STATIC;
+    geom.geomType = spec.geomType;
     geom.passThroughType = spec.passThrough;
     geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
     geom.vertexCount = 4;
@@ -630,6 +631,17 @@ struct SmokeHarness
         return illum;
     }
 
+    void ComputeMovingEye(uint32_t frameOffset, const float eye[3], float outEye[3]) const
+    {
+        const float dyLinear = (m_eyeStepYLinear != 0.0f)
+            ? m_eyeStepYLinear * float(m_frameCounter - m_linearMotionAnchorFrame)
+            : 0.0f;
+        const bool autoJitter = !m_suppressAutoEyeJitter && m_eyeStepZ == 0.0f && m_eyeStepYLinear == 0.0f;
+        outEye[0] = eye[0] + (autoJitter ? 0.01f * float(frameOffset % 4u) : 0.0f);
+        outEye[1] = eye[1] + m_eyeStepY * float(frameOffset % 2u) + dyLinear;
+        outEye[2] = eye[2] + m_eyeStepZ * float(frameOffset);
+    }
+
     template <typename UploadLightsFn>
     bool RunFramesAndCapture(uint32_t frameCount, const float eye[3],
                              const QrDrawFrameIlluminationParams *pIllum,
@@ -665,11 +677,8 @@ struct SmokeHarness
                 return false;
             }
 
-            const float movingEye[3] = {
-                eye[0] + ((!m_suppressAutoEyeJitter && m_eyeStepZ == 0.0f) ? 0.01f * float(i % 4u) : 0.0f),
-                eye[1] + m_eyeStepY * float(i % 2u),
-                eye[2] + m_eyeStepZ * float(i),
-            };
+            float movingEye[3] = {};
+            ComputeMovingEye(i, eye, movingEye);
             if (!SubmitFrame(movingEye, pIllum, renderWidth, renderHeight))
             {
                 return false;
@@ -702,7 +711,26 @@ struct SmokeHarness
     uint32_t FrameCounter() const { return m_frameCounter; }
     void SetEyeStepY(float stepY) { m_eyeStepY = stepY; }
     void SetEyeStepZ(float stepZ) { m_eyeStepZ = stepZ; }
+    void StartLinearEyeMotionY(float stepY)
+    {
+        m_eyeStepYLinear = stepY;
+        m_linearMotionAnchorFrame = m_frameCounter;
+    }
+    void StopLinearEyeMotionY()
+    {
+        m_eyeStepYLinear = 0.0f;
+        m_linearMotionAnchorFrame = 0u;
+    }
+    uint32_t LinearMotionAnchorFrame() const { return m_linearMotionAnchorFrame; }
     void SetSuppressAutoEyeJitter(bool suppress) { m_suppressAutoEyeJitter = suppress; }
+    void SetForceAntiFirefly(bool enable) { m_forceAntiFirefly = enable ? QR_TRUE : QR_FALSE; }
+    void SetAdaptedLuminance(float lum) { m_adaptedLuminance = lum; }
+    void SetEmissionParams(float mapBoost, float maxScreenColor, float blendStrength)
+    {
+        m_emissionMapBoost = mapBoost;
+        m_emissionMaxScreenColor = maxScreenColor;
+        m_emissionBlendStrength = blendStrength;
+    }
     void SetDebugDrawFlags(uint32_t flags) { m_debugDrawFlags = flags; }
     void SetSkyType(QrSkyType type) { m_skyType = type; }
     void SetSkyAppearance(const float color[3], float colorMult, float lightMult)
@@ -874,7 +902,7 @@ private:
             return false;
         }
 
-        const std::array<QuadSpec, 7> quads = { {
+        const std::array<QuadSpec, 12> quads = { {
             { m_whiteMat, QR_NO_MATERIAL, 1ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
               QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
               { { -3.2f, -0.5f, 0.0f }, { 3.2f, -0.5f, 0.0f }, { 3.2f, 7.5f, 0.0f }, { -3.2f, 7.5f, 0.0f } },
@@ -903,9 +931,60 @@ private:
               QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
               { { 0.5f, 2.8f, 1.3f }, { 2.1f, 2.8f, 1.3f }, { 2.1f, 2.8f, 2.3f }, { 0.5f, 2.8f, 2.3f } },
               { 0.0f, -1.0f, 0.0f }, { 0.90f, 0.92f, 0.95f }, 0.08f, 0.0f, 0.0f, 0.02f },
+            // Isolated moving-brush minecart bay (Scenario 18d) outside static rooms [-3.2..3.2] and [18..30].
+            { m_whiteMat, QR_NO_MATERIAL, 18410ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -26.2f, -1.0f, 0.0f }, { -19.8f, -1.0f, 0.0f }, { -19.8f, 22.0f, 0.0f }, { -26.2f, 22.0f, 0.0f } },
+              { 0.0f, 0.0f, 1.0f }, { 0.30f, 0.25f, 0.25f }, 0.85f, 0.0f, 0.0f, 0.0f },
+            { m_whiteMat, QR_NO_MATERIAL, 18411ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -26.2f, 22.0f, 3.4f }, { -19.8f, 22.0f, 3.4f }, { -19.8f, -1.0f, 3.4f }, { -26.2f, -1.0f, 3.4f } },
+              { 0.0f, 0.0f, -1.0f }, { 0.30f, 0.25f, 0.25f }, 0.85f, 0.0f, 0.0f, 0.0f },
+            { m_whiteMat, QR_NO_MATERIAL, 18412ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -26.2f, -1.0f, 0.0f }, { -26.2f, 22.0f, 0.0f }, { -26.2f, 22.0f, 3.4f }, { -26.2f, -1.0f, 3.4f } },
+              { 1.0f, 0.0f, 0.0f }, { 0.35f, 0.20f, 0.18f }, 0.85f, 0.0f, 0.0f, 0.0f },
+            { m_whiteMat, QR_NO_MATERIAL, 18413ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -19.8f, 22.0f, 0.0f }, { -19.8f, -1.0f, 0.0f }, { -19.8f, -1.0f, 3.4f }, { -19.8f, 22.0f, 3.4f } },
+              { -1.0f, 0.0f, 0.0f }, { 0.35f, 0.20f, 0.18f }, 0.85f, 0.0f, 0.0f, 0.0f },
+            { m_whiteMat, QR_NO_MATERIAL, 18414ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -26.2f, 22.0f, 0.0f }, { -19.8f, 22.0f, 0.0f }, { -19.8f, 22.0f, 3.4f }, { -26.2f, 22.0f, 3.4f } },
+              { 0.0f, -1.0f, 0.0f }, { 0.30f, 0.25f, 0.25f }, 0.85f, 0.0f, 0.0f, 0.0f },
         } };
 
         for (const QuadSpec &spec : quads)
+        {
+            if (!UploadQuad(m_instance, spec))
+            {
+                return false;
+            }
+        }
+
+        const std::array<QuadSpec, 4> cartQuads = { {
+            { m_whiteMat, QR_NO_MATERIAL, 18401ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -23.85f, 1.8f, 1.05f }, { -23.85f, 4.5f, 1.05f }, { -23.85f, 4.5f, 1.55f }, { -23.85f, 1.8f, 1.55f } },
+              { 1.0f, 0.0f, 0.0f }, { 0.65f, 0.65f, 0.65f }, 0.55f, 0.0f, 0.0f, 0.0f,
+              QR_GEOMETRY_TYPE_STATIC_MOVABLE },
+            { m_whiteMat, QR_NO_MATERIAL, 18402ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -23.85f, 1.0f, 0.55f }, { -22.15f, 1.0f, 0.55f }, { -22.15f, 4.7f, 0.55f }, { -23.85f, 4.7f, 0.55f } },
+              { 0.0f, 0.0f, 1.0f }, { 0.60f, 0.60f, 0.60f }, 0.65f, 0.0f, 0.0f, 0.0f,
+              QR_GEOMETRY_TYPE_STATIC_MOVABLE },
+            { m_whiteMat, QR_NO_MATERIAL, 18403ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+              { { -23.65f, 4.5f, 0.55f }, { -22.35f, 4.5f, 0.55f }, { -22.35f, 4.5f, 2.25f }, { -23.65f, 4.5f, 2.25f } },
+              { 0.0f, -1.0f, 0.0f }, { 0.65f, 0.65f, 0.65f }, 0.55f, 0.0f, 0.0f, 0.0f,
+              QR_GEOMETRY_TYPE_STATIC_MOVABLE },
+            { m_whiteMat, QR_NO_MATERIAL, 18404ull, QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+              QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT | QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT,
+              { { -23.22f, 4.48f, 1.18f }, { -22.78f, 4.48f, 1.18f }, { -22.78f, 4.48f, 1.62f }, { -23.22f, 4.48f, 1.62f } },
+              { 0.0f, -1.0f, 0.0f }, { 0.80f, 1.00f, 0.15f }, 0.50f, 0.0f, 24.0f, 0.0f,
+              QR_GEOMETRY_TYPE_STATIC_MOVABLE },
+        } };
+        for (const QuadSpec &spec : cartQuads)
         {
             if (!UploadQuad(m_instance, spec))
             {
@@ -1021,6 +1100,9 @@ private:
         QrDrawFrameTexturesParams tex = {};
         tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
         tex.normalMapStrength = 1.0f;
+        tex.emissionMapBoost = m_emissionMapBoost;
+        tex.emissionMaxScreenColor = m_emissionMaxScreenColor;
+        tex.emissionBlendStrength = m_emissionBlendStrength;
         tex.minRoughness = 0.05f;
         std::fill(std::begin(tex.lightStyleScales), std::end(tex.lightStyleScales), 1.0f);
 
@@ -1036,8 +1118,8 @@ private:
         tm.luminanceWhitePoint = 8.0f;
         tm.tonemapPower = 1.0f;
         tm.chromaPreservation = 1.0f;
-        tm.minAdaptedLuminance = 0.25f;
-        tm.maxAdaptedLuminance = 0.25f;
+        tm.minAdaptedLuminance = m_adaptedLuminance;
+        tm.maxAdaptedLuminance = m_adaptedLuminance;
 
         QrDrawFrameInfo draw = {};
         LookAtRhZUp(eye, target, draw.view);
@@ -1051,6 +1133,7 @@ private:
         draw.pDebugParams = m_debugDrawFlags != 0u ? &dbg : nullptr;
         draw.currentTime = double(m_frameCounter) / 60.0;
         draw.disableEyeAdaptation = 1;
+        draw.forceAntiFirefly = m_forceAntiFirefly;
         draw.pRenderResolutionParams = &res;
         draw.pSkyParams = &sky;
         draw.pTexturesParams = &tex;
@@ -1075,8 +1158,15 @@ private:
     bool m_readbackActive = false;
     uint32_t m_debugDrawFlags = 0u;
     float m_eyeStepY = 0.0f;
+    float m_eyeStepYLinear = 0.0f;
     float m_eyeStepZ = 0.0f;
+    uint32_t m_linearMotionAnchorFrame = 0u;
     bool m_suppressAutoEyeJitter = false;
+    QrBool32 m_forceAntiFirefly = QR_FALSE;
+    float m_adaptedLuminance = 0.25f;
+    float m_emissionMapBoost = 0.0f;
+    float m_emissionMaxScreenColor = 0.0f;
+    float m_emissionBlendStrength = 0.0f;
     QrSkyType m_skyType = QR_SKY_TYPE_COLOR;
     float m_skyColorDefault[3] = { 0.0f, 0.0f, 0.0f };
     float m_skyColorMultiplier = 0.0f;
@@ -4288,6 +4378,674 @@ bool RunScenario17LightMemStaticGridAndFallback(SmokeHarness &h)
            Require(h.ValidationErrors() == 0u, "Scenario 17 zero Vulkan/NVRHI validation errors");
 }
 
+bool UploadEmissiveDynamicQuad(QrInstance instance, QrMaterial mat, uint64_t uniqueID,
+                               const float pts[4][3], const float normal[3],
+                               const float color[3], float emission)
+{
+    QrVertex verts[4] = {};
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(pts[i], 3, verts[i].position);
+        std::copy_n(normal, 3, verts[i].normal);
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = uniqueID;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { color[0], color[1], color[2], 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = mat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.defaultRoughness = 0.85f;
+    geom.defaultMetallicity = 0.0f;
+    geom.defaultEmission = emission;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload scenario 18 emissive dynamic quad");
+}
+
+QrDtalMemberUpload MakeScenario18DtalMember(const float p0[3], const float p1[3], const float p3[3],
+                                           const float normal[3], float prob, float marginalProb,
+                                           uint32_t aliasIndex)
+{
+    QrDtalMemberUpload m = {};
+    const float ax = p1[0] - p0[0];
+    const float ay = p1[1] - p0[1];
+    const float az = p1[2] - p0[2];
+    const float bx = p3[0] - p0[0];
+    const float by = p3[1] - p0[1];
+    const float bz = p3[2] - p0[2];
+    const float cx = ay * bz - az * by;
+    const float cy = az * bx - ax * bz;
+    const float cz = ax * by - ay * bx;
+    m.A = { { ax, ay, az } };
+    m.B = { { bx, by, bz } };
+    m.C = { { p0[0], p0[1], p0[2] } };
+    m.area = std::sqrt(cx * cx + cy * cy + cz * cz);
+    m.numVerts = 4.0f;
+    m.prob = prob;
+    m.marginalProb = marginalProb;
+    m.normal = { { normal[0], normal[1], normal[2] } };
+    m.uv[0] = { { 0.0f, 0.0f } };
+    m.uv[1] = { { 1.0f, 0.0f } };
+    m.uv[2] = { { 1.0f, 1.0f } };
+    m.uv[3] = { { 0.0f, 1.0f } };
+    m.aliasIndex = aliasIndex;
+    return m;
+}
+
+bool UploadScenario18BeveledDtalGroup(QrInstance instance)
+{
+    const float m0p0[3] = { 1.0f, 4.9f, 1.2f };
+    const float m0p1[3] = { 1.5f, 4.9f, 1.2f };
+    const float m0p3[3] = { 1.0f, 4.9f, 1.7f };
+    const float m0n[3] = { 0.0f, -1.0f, 0.0f };
+
+    const float m1p0[3] = { 1.5f, 4.9f, 1.2f };
+    const float m1p1[3] = { 1.5f, 4.4f, 1.2f };
+    const float m1p3[3] = { 1.5f, 4.9f, 1.7f };
+    const float m1n[3] = { -1.0f, 0.0f, 0.0f };
+
+    const std::array<QrDtalMemberUpload, 2> members = {
+        MakeScenario18DtalMember(m0p0, m0p1, m0p3, m0n, 0.5f, 0.5f, 0u),
+        MakeScenario18DtalMember(m1p0, m1p1, m1p3, m1n, 0.5f, 1.0f, 1u),
+    };
+
+    QrDtalGroupUploadInfo g = {};
+    g.uniqueID = 18001ull;
+    g.color = { { 10.0f, 8.0f, 6.0f } };
+    g.center = { { 1.25f, 4.65f, 1.45f } };
+    g.normal = { { 0.0f, -1.0f, 0.0f } };
+    g.boundsMin = { { 1.0f, 4.4f, 1.2f } };
+    g.boundsMax = { { 1.5f, 4.9f, 1.7f } };
+    g.material = QR_NO_MATERIAL;
+    g.area = members[0].area + members[1].area;
+    g.meanEmiss = 1.0f;
+    g.reach = 8.0f;
+    const float lum = 0.2126f * 10.0f + 0.7152f * 8.0f + 0.0722f * 6.0f;
+    g.estimatedPower = g.area * lum;
+    g.boundsRadius = 0.5f * std::sqrt(0.5f * 0.5f * 3.0f);
+    g.memberBase = 0u;
+    g.memberCount = 2u;
+
+    QrDtalGroupUploadBatch batch = {};
+    batch.groupCount = 1u;
+    batch.pGroups = &g;
+    batch.memberCount = uint32_t(members.size());
+    batch.pMembers = members.data();
+    return CheckQr(qrUploadDtalGroups(instance, &batch), "upload scenario 18 beveled DTAL group");
+}
+
+bool UploadScenario18Scene(QrInstance instance, QrMaterial whiteMat)
+{
+    const float sphCol[3] = { 0.14f, 0.13f, 0.12f };
+    for (uint32_t i = 0; i < 180u; i++)
+    {
+        const uint32_t ix = i % 9u;
+        const uint32_t iy = (i / 9u) % 5u;
+        const uint32_t iz = i / 45u;
+        const float pos[3] = {
+            -0.36f + 0.09f * float(ix),
+            3.2f + 0.15f * float(iy),
+            1.2f + 0.18f * float(iz),
+        };
+        if (!UploadSpherical(instance, 18100ull + i, pos, sphCol, 0.12f))
+        {
+            return false;
+        }
+    }
+
+    const float emissQuad[4][3] = {
+        { -2.95f, 3.4f, 0.9f },
+        { -2.95f, 4.3f, 0.9f },
+        { -2.95f, 4.3f, 1.8f },
+        { -2.95f, 3.4f, 1.8f },
+    };
+    const float emissNorm[3] = { 1.0f, 0.0f, 0.0f };
+    const float emissCol[3] = { 1.0f, 0.12f, 0.06f };
+    return UploadScenario18BeveledDtalGroup(instance) &&
+           UploadEmissiveDynamicQuad(instance, whiteMat, 0x4000000000018001ull,
+                                     emissQuad, emissNorm, emissCol, 14.0f);
+}
+
+bool UploadRoughDielectricPanel(QrInstance instance, QrMaterial mat, uint64_t uniqueID,
+                                const float pts[4][3], const float normal[3], float roughness)
+{
+    QrVertex verts[4] = {};
+    const float uvs[4][2] = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+    for (int i = 0; i < 4; i++)
+    {
+        std::copy_n(pts[i], 3, verts[i].position);
+        std::copy_n(normal, 3, verts[i].normal);
+        std::copy_n(uvs[i], 2, verts[i].texCoord);
+        verts[i].packedColor = 0xFFFFFFFFu;
+        verts[i].cluster = 1u;
+    }
+    const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+    QrGeometryUploadInfo geom = {};
+    geom.uniqueID = uniqueID;
+    geom.flags = QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT;
+    geom.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+    geom.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+    geom.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+    geom.vertexCount = 4;
+    geom.pVertices = verts;
+    geom.indexCount = 6;
+    geom.pIndices = indices;
+    geom.layerColors[0] = { 0.65f, 0.65f, 0.65f, 1.0f };
+    geom.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+    geom.geomMaterial.layerMaterials[0] = mat;
+    geom.geomMaterial.layerMaterials[1] = QR_NO_MATERIAL;
+    geom.defaultRoughness = roughness;
+    geom.defaultMetallicity = 0.0f;
+    geom.defaultEmission = 0.0f;
+    MakeIdentityTransform(geom.transform);
+    return CheckQr(qrUploadGeometry(instance, &geom), "upload scenario 18 semi-rough dielectric panel");
+}
+
+bool UploadScenario18bPureEmissiveGeometry(QrInstance instance, QrMaterial whiteMat)
+{
+    const float backPts[4][3] = {
+        { -2.96f, 3.4f, 0.9f },
+        { -2.96f, 4.3f, 0.9f },
+        { -2.96f, 4.3f, 1.8f },
+        { -2.96f, 3.4f, 1.8f },
+    };
+    const float slit0[4][3] = {
+        { -2.95f, 3.68f, 1.0f },
+        { -2.95f, 3.76f, 1.0f },
+        { -2.95f, 3.76f, 1.7f },
+        { -2.95f, 3.68f, 1.7f },
+    };
+    const float slit1[4][3] = {
+        { -2.95f, 3.84f, 1.0f },
+        { -2.95f, 3.92f, 1.0f },
+        { -2.95f, 3.92f, 1.7f },
+        { -2.95f, 3.84f, 1.7f },
+    };
+    const float emissNorm[3] = { 1.0f, 0.0f, 0.0f };
+    const float backCol[3] = { 0.08f, 0.08f, 0.08f };
+    const float emissCol[3] = { 1.0f, 0.10f, 0.05f };
+    const float panelPts[4][3] = {
+        { -2.4f, 6.8f, 0.4f },
+        { 0.2f, 6.8f, 0.4f },
+        { 0.2f, 6.8f, 2.9f },
+        { -2.4f, 6.8f, 2.9f },
+    };
+    const float panelNorm[3] = { 0.0f, -1.0f, 0.0f };
+    return UploadEmissiveDynamicQuad(instance, whiteMat, 0x4000000000018004ull,
+                                     backPts, emissNorm, backCol, 0.0f) &&
+           UploadEmissiveDynamicQuad(instance, whiteMat, 0x4000000000018002ull,
+                                     slit0, emissNorm, emissCol, 34.0f) &&
+           UploadEmissiveDynamicQuad(instance, whiteMat, 0x4000000000018005ull,
+                                     slit1, emissNorm, emissCol, 34.0f) &&
+           UploadRoughDielectricPanel(instance, whiteMat, 0x4000000000018003ull,
+                                      panelPts, panelNorm, 0.40f);
+}
+
+bool VerifyScenario18bPureEmissiveMetrics(const RoiStats &gStats,
+                                           const TemporalDiffStats &gDiff01,
+                                           const TemporalDiffStats &gDiff12,
+                                           const RoiStats &iStats,
+                                           const TemporalDiffStats &iDiff)
+{
+    std::printf(
+        "Scenario 18b (PureNonNEE+RoughSpec): greyLum=%.4f imp=%.2f d01=(%.4f/%.4f) d12=(%.4f/%.4f) | "
+        "indLum=%.4f d=(%.4f/%.4f)\n",
+        gStats.meanLum, gStats.maxImpulseRatio,
+        gDiff01.meanAbsLumDiff, gDiff01.maxAbsLumDiff,
+        gDiff12.meanAbsLumDiff, gDiff12.maxAbsLumDiff,
+        iStats.meanLum, iDiff.meanAbsLumDiff, iDiff.maxAbsLumDiff);
+
+    return Require(gStats.nonFiniteCount == 0u && gStats.meanLum > 0.008 && gStats.maxImpulseRatio < 1.85,
+                   "Scenario 18b pure non-NEE grey composite retains bounce without fireflies") &&
+           Require(gDiff01.meanAbsLumDiff < 0.012 && gDiff12.meanAbsLumDiff < 0.012 &&
+                       gDiff01.maxAbsLumDiff < 0.08 && gDiff12.maxAbsLumDiff < 0.08,
+                   "Scenario 18b grey composite stationary semi-rough spec + GI free of blotches") &&
+           Require(iStats.nonFiniteCount == 0u && iStats.meanLum > 0.006 &&
+                       iDiff.meanAbsLumDiff < 0.010 && iDiff.maxAbsLumDiff < 0.06,
+                   "Scenario 18b indirect non-NEE emissive bounce free of hollow-ring pops");
+}
+
+bool CheckScenario18PureEmissiveBounceAndRoughSpec(SmokeHarness &h, const float eye[3])
+{
+    QrDrawFrameIlluminationParams illumGrey = MakeW36FullStackIllum(h, 1u);
+    illumGrey.fixedAlbedo = 1.0f;
+
+    auto uploadEmissiveOnly = [&](uint32_t) -> bool {
+        return UploadScenario18bPureEmissiveGeometry(h.Instance(), h.WhiteMat());
+    };
+
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetForceAntiFirefly(true);
+    Rgba16fImage g0, g1, g2, i0, i1;
+    const bool greyOk =
+        h.RunFramesAndCapture(18u, eye, &illumGrey, kWidth, kHeight, false, uploadEmissiveOnly, g0) &&
+        h.RunFramesAndCapture(1u, eye, &illumGrey, kWidth, kHeight, false, uploadEmissiveOnly, g1) &&
+        h.RunFramesAndCapture(1u, eye, &illumGrey, kWidth, kHeight, false, uploadEmissiveOnly, g2);
+
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT);
+    const bool indOk =
+        greyOk &&
+        h.RunFramesAndCapture(8u, eye, &illumGrey, kWidth, kHeight, false, uploadEmissiveOnly, i0) &&
+        h.RunFramesAndCapture(1u, eye, &illumGrey, kWidth, kHeight, false, uploadEmissiveOnly, i1);
+    h.SetDebugDrawFlags(0u);
+    h.SetForceAntiFirefly(false);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!indOk)
+    {
+        return false;
+    }
+
+    const RoiStats gStats = AnalyzeRoi(g2, 160u, 150u, 325u, 310u);
+    const TemporalDiffStats gDiff01 = AnalyzeTemporalDiffRoi(g0, g1, 160u, 150u, 325u, 310u);
+    const TemporalDiffStats gDiff12 = AnalyzeTemporalDiffRoi(g1, g2, 160u, 150u, 325u, 310u);
+    const RoiStats iStats = AnalyzeRoi(i1, 160u, 150u, 325u, 310u);
+    const TemporalDiffStats iDiff = AnalyzeTemporalDiffRoi(i0, i1, 160u, 150u, 325u, 310u);
+    return VerifyScenario18bPureEmissiveMetrics(gStats, gDiff01, gDiff12, iStats, iDiff);
+}
+
+bool CheckScenario18DarkRoomStyledLightStability(SmokeHarness &h, const float eye[3])
+{
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.fixedAlbedo = 1.0f;
+
+    auto uploadDarkStyledScene = [&](uint32_t frameIdx) -> bool {
+        const float slitPts[4][3] = {
+            { -2.95f, 3.70f, 1.0f }, { -2.95f, 3.82f, 1.0f },
+            { -2.95f, 3.82f, 1.7f }, { -2.95f, 3.70f, 1.7f },
+        };
+        const float slitNorm[3] = { 1.0f, 0.0f, 0.0f };
+        const float slitCol[3] = { 1.0f, 0.10f, 0.05f };
+        const float styledPos[3] = { 2.6f, 3.8f, 2.2f };
+        const float s = (frameIdx % 6u < 3u) ? 0.16f : 0.03f;
+        const float styledCol[3] = { s, s * 0.9f, s * 0.4f };
+        return UploadEmissiveDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000018010ull,
+                                         slitPts, slitNorm, slitCol, 2.5f) &&
+               UploadSpherical(h.Instance(), 18250ull, styledPos, styledCol, 0.15f);
+    };
+
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetForceAntiFirefly(true);
+    h.SetAdaptedLuminance(0.02f);
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT);
+    Rgba16fImage d0, d1, d2;
+    const bool ok =
+        h.RunFramesAndCapture(20u, eye, &illum, kWidth, kHeight, false, uploadDarkStyledScene, d0) &&
+        h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadDarkStyledScene, d1) &&
+        h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadDarkStyledScene, d2);
+    h.SetDebugDrawFlags(0u);
+    h.SetAdaptedLuminance(0.25f);
+    h.SetForceAntiFirefly(false);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats s2 = AnalyzeRoi(d2, 160u, 150u, 325u, 310u);
+    const TemporalDiffStats diff01 = AnalyzeTemporalDiffRoi(d0, d1, 160u, 150u, 325u, 310u);
+    const TemporalDiffStats diff12 = AnalyzeTemporalDiffRoi(d1, d2, 160u, 150u, 325u, 310u);
+    std::printf(
+        "Scenario 18c (DarkRoom+StyledLight): indLum=%.4f imp=%.2f d01=(%.4f/%.4f) d12=(%.4f/%.4f)\n",
+        s2.meanLum, s2.maxImpulseRatio,
+        diff01.meanAbsLumDiff, diff01.maxAbsLumDiff,
+        diff12.meanAbsLumDiff, diff12.maxAbsLumDiff);
+
+    return Require(s2.nonFiniteCount == 0u && s2.meanLum > 0.004 && s2.maxImpulseRatio < 1.85,
+                   "Scenario 18c dark-room indirect bounce with styled light avoids impulse domes") &&
+           Require(diff01.meanAbsLumDiff < 0.018 && diff12.meanAbsLumDiff < 0.018 &&
+                       diff01.maxAbsLumDiff < 0.10 && diff12.maxAbsLumDiff < 0.10,
+                   "Scenario 18c dark-room non-NEE indirect bounce stays temporally smooth");
+}
+
+bool VerifyScenario18CompositeMetrics(const QrLightGridStats &gridStats,
+                                     const RoiStats &compStats,
+                                     const TemporalDiffStats &diffAB,
+                                     const TemporalDiffStats &diffBC)
+{
+    return Require(gridStats.cellsWithTail > 0u && gridStats.tailEntries >= 32u,
+                   "Scenario 18 single grid cell tail pool populated") &&
+           Require(compStats.nonFiniteCount == 0u && compStats.meanLum > 0.02 &&
+                       compStats.maxImpulseRatio < 2.20,
+                   "Scenario 18 composite floor finite and free of impulse spikes") &&
+           Require(diffAB.meanAbsLumDiff < 0.025 && diffBC.meanAbsLumDiff < 0.025 &&
+                       diffAB.maxAbsLumDiff < 0.22 && diffBC.maxAbsLumDiff < 0.22,
+                   "Scenario 18 composite floor temporally stable across frames");
+}
+
+bool VerifyScenario18IndirectMetrics(const RoiStats &indStats, const TemporalDiffStats &indDiff)
+{
+    return Require(indStats.nonFiniteCount == 0u && indStats.meanLum > 0.005 &&
+                       indStats.maxImpulseRatio < 1.80 &&
+                       indDiff.meanAbsLumDiff < 0.018 && indDiff.maxAbsLumDiff < 0.16,
+                   "Scenario 18 indirect emissive bounce smooth without bubble pops");
+}
+
+bool RunScenario18TailPoolDtalSpreadAndEmissiveStability(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    const QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    auto uploadScene = [&](uint32_t) -> bool {
+        return UploadScenario18Scene(h.Instance(), h.WhiteMat());
+    };
+
+    h.SetSuppressAutoEyeJitter(true);
+    Rgba16fImage imgA, imgB, imgC;
+    const bool compOk =
+        h.RunFramesAndCapture(14u, eye, &illum, kWidth, kHeight, false, uploadScene, imgA) &&
+        h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadScene, imgB) &&
+        h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadScene, imgC);
+
+    QrLightGridStats gridStats = {};
+    const bool gridOk = compOk &&
+                        CheckQr(qrGetLightGridStats(h.Instance(), &gridStats), "scenario 18 grid stats");
+
+    Rgba16fImage indA, indB;
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT);
+    const bool indOk =
+        gridOk &&
+        h.RunFramesAndCapture(10u, eye, &illum, kWidth, kHeight, false, uploadScene, indA) &&
+        h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadScene, indB);
+    h.SetDebugDrawFlags(0u);
+    h.SetSuppressAutoEyeJitter(false);
+    if (!indOk)
+    {
+        return false;
+    }
+
+    const RoiStats compStats = AnalyzeRoi(imgC, 180u, 185u, 480u, 330u);
+    const TemporalDiffStats diffAB = AnalyzeTemporalDiffRoi(imgA, imgB, 180u, 185u, 480u, 330u);
+    const TemporalDiffStats diffBC = AnalyzeTemporalDiffRoi(imgB, imgC, 180u, 185u, 480u, 330u);
+    const RoiStats indStats = AnalyzeRoi(indB, 180u, 185u, 480u, 330u);
+    const TemporalDiffStats indDiff = AnalyzeTemporalDiffRoi(indA, indB, 180u, 185u, 480u, 330u);
+
+    std::printf(
+        "Scenario 18 (TailPool+DTAL+Emissive): cellsWithTail=%u tailEntries=%u "
+        "compLum=%.4f imp=%.2f dAB=(%.4f/%.4f) dBC=(%.4f/%.4f) "
+        "indLum=%.4f indImp=%.2f indD=(%.4f/%.4f)\n",
+        gridStats.cellsWithTail, gridStats.tailEntries,
+        compStats.meanLum, compStats.maxImpulseRatio,
+        diffAB.meanAbsLumDiff, diffAB.maxAbsLumDiff,
+        diffBC.meanAbsLumDiff, diffBC.maxAbsLumDiff,
+        indStats.meanLum, indStats.maxImpulseRatio,
+        indDiff.meanAbsLumDiff, indDiff.maxAbsLumDiff);
+
+    return VerifyScenario18CompositeMetrics(gridStats, compStats, diffAB, diffBC) &&
+           VerifyScenario18IndirectMetrics(indStats, indDiff) &&
+           CheckScenario18PureEmissiveBounceAndRoughSpec(h, eye) &&
+           CheckScenario18DarkRoomStyledLightStability(h, eye) &&
+           Require(h.ValidationErrors() == 0u,
+                   "Scenario 18 zero Vulkan/NVRHI validation errors");
+}
+
+bool UpdateMovingCartTransforms(QrInstance instance, uint32_t frameIdx, uint32_t anchorFrame, float stepY)
+{
+    static constexpr uint64_t kCartIds[4] = { 18401ull, 18402ull, 18403ull, 18404ull };
+    const float dy = stepY * float(frameIdx - anchorFrame);
+    for (uint64_t id : kCartIds)
+    {
+        QrUpdateTransformInfo upd = {};
+        upd.movableStaticUniqueID = id;
+        MakeIdentityTransform(upd.transform);
+        upd.transform.matrix[1][3] = dy;
+        if (!CheckQr(qrUpdateGeometryTransform(instance, &upd), "update scenario 18d cart transform"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Scenario18dRoiLimits
+{
+    double      minLum;
+    double      maxMeanDiff;
+    const char *lumMsg;
+    const char *diffMsg;
+};
+
+bool VerifyScenario18dCartRoi(const RoiStats &stats,
+                              const TemporalDiffStats &d01,
+                              const TemporalDiffStats &d12,
+                              const Scenario18dRoiLimits &limits)
+{
+    return Require(stats.nonFiniteCount == 0u && stats.meanLum > limits.minLum && stats.maxImpulseRatio < 1.85,
+                   limits.lumMsg) &&
+           Require(d01.meanAbsLumDiff < limits.maxMeanDiff && d12.meanAbsLumDiff < limits.maxMeanDiff &&
+                       d01.maxAbsLumDiff < 0.09 && d12.maxAbsLumDiff < 0.09,
+                   limits.diffMsg);
+}
+
+bool CheckScenario18dCartPass(SmokeHarness &h, uint32_t debugFlags, const char *tag)
+{
+    const float cartEye[3] = { -23.0f, 1.0f, 1.4f };
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.fixedAlbedo = 0.65f;
+
+    h.StartLinearEyeMotionY(0.08f);
+
+    auto uploadCartMotion = [&](uint32_t frameIdx) -> bool {
+        const float sconceBackPos[3] = { -22.2f, 0.2f, 2.7f };
+        const float sconceFwdPos[3] = { -22.2f, 14.0f, 2.7f };
+        const float sconceCol[3] = { 4.5f, 1.8f, 1.4f };
+        return UpdateMovingCartTransforms(h.Instance(), frameIdx, h.LinearMotionAnchorFrame(), 0.08f) &&
+               UploadSpherical(h.Instance(), 18451ull, sconceBackPos, sconceCol, 0.25f) &&
+               UploadSpherical(h.Instance(), 18452ull, sconceFwdPos, sconceCol, 0.25f);
+    };
+
+    h.SetDebugDrawFlags(debugFlags);
+    Rgba16fImage img0, img1, img2;
+    const bool ok =
+        h.RunFramesAndCapture(16u, cartEye, &illum, kWidth, kHeight, false, uploadCartMotion, img0) &&
+        h.RunFramesAndCapture(1u, cartEye, &illum, kWidth, kHeight, false, uploadCartMotion, img1) &&
+        h.RunFramesAndCapture(1u, cartEye, &illum, kWidth, kHeight, false, uploadCartMotion, img2);
+    h.SetDebugDrawFlags(0u);
+    if (!ok)
+    {
+        return false;
+    }
+
+    const RoiStats rail = AnalyzeRoi(img2, 120u, 170u, 235u, 210u);
+    const RoiStats pillar = AnalyzeRoi(img2, 266u, 145u, 294u, 210u);
+    const TemporalDiffStats railD01 = AnalyzeTemporalDiffRoi(img0, img1, 120u, 170u, 235u, 210u);
+    const TemporalDiffStats railD12 = AnalyzeTemporalDiffRoi(img1, img2, 120u, 170u, 235u, 210u);
+    const TemporalDiffStats pillarD01 = AnalyzeTemporalDiffRoi(img0, img1, 266u, 145u, 294u, 210u);
+    const TemporalDiffStats pillarD12 = AnalyzeTemporalDiffRoi(img1, img2, 266u, 145u, 294u, 210u);
+
+    std::printf("Scenario 18d (%s): railLum=%.4f imp=%.2f d01=(%.4f/%.4f) d12=(%.4f/%.4f) | "
+                "pillarLum=%.4f imp=%.2f d01=(%.4f/%.4f) d12=(%.4f/%.4f)\n",
+                tag, rail.meanLum, rail.maxImpulseRatio,
+                railD01.meanAbsLumDiff, railD01.maxAbsLumDiff,
+                railD12.meanAbsLumDiff, railD12.maxAbsLumDiff,
+                pillar.meanLum, pillar.maxImpulseRatio,
+                pillarD01.meanAbsLumDiff, pillarD01.maxAbsLumDiff,
+                pillarD12.meanAbsLumDiff, pillarD12.maxAbsLumDiff);
+
+    static constexpr Scenario18dRoiLimits kRailLimits = {
+        0.015,
+        0.016,
+        "Scenario 18d moving cart railing retains bounce without raindrop blotches",
+        "Scenario 18d moving cart railing stays temporally smooth",
+    };
+    static constexpr Scenario18dRoiLimits kPillarLimits = {
+        0.012,
+        0.018,
+        "Scenario 18d front-facing moving pillar keeps smooth luminance without mottling",
+        "Scenario 18d front-facing moving pillar preserves temporal history along velocity",
+    };
+    return VerifyScenario18dCartRoi(rail, railD01, railD12, kRailLimits) &&
+           VerifyScenario18dCartRoi(pillar, pillarD01, pillarD12, kPillarLimits);
+}
+
+bool RunScenario18dMovingMovableBrushCartStability(SmokeHarness &h)
+{
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetForceAntiFirefly(false);
+    h.SetAdaptedLuminance(0.10f);
+    h.SetEmissionParams(1.0f, 1.5f, 1.0f);
+
+    const bool ok =
+        CheckScenario18dCartPass(h, 0u, "cart_comp_af0") &&
+        CheckScenario18dCartPass(h, QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT, "cart_indir_af0");
+
+    h.StopLinearEyeMotionY();
+    h.SetEmissionParams(0.0f, 0.0f, 0.0f);
+    h.SetAdaptedLuminance(0.25f);
+    h.SetForceAntiFirefly(false);
+    h.SetSuppressAutoEyeJitter(false);
+    return ok && Require(h.ValidationErrors() == 0u,
+                         "Scenario 18d zero Vulkan/NVRHI validation errors");
+}
+
+bool UploadScenario18eRoom(QrInstance instance,
+                           QrMaterial whiteMat,
+                           bool pulseOn,
+                           const float pulsePos[3],
+                           const float pulseColor[3])
+{
+    const float lampPos[3] = { 0.2f, 4.2f, 3.0f };
+    const float lampCol[3] = { 12.0f, 12.0f, 12.0f };
+    const QuadSpec redLavaWall = {
+        whiteMat, QR_NO_MATERIAL, 0x4000000000018501ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+        QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT | QR_GEOMETRY_UPLOAD_EMISSION_RAY_ONLY_BIT,
+        { { -2.95f, 2.5f, 0.4f }, { -2.95f, 5.5f, 0.4f }, { -2.95f, 5.5f, 2.4f }, { -2.95f, 2.5f, 2.4f } },
+        { 1.0f, 0.0f, 0.0f }, { 1.0f, 0.12f, 0.04f }, 0.85f, 0.0f, 24.0f, 0.0f,
+        QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    const QuadSpec movableFloor = {
+        whiteMat, QR_NO_MATERIAL, 0x4000000000018502ull,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+        QR_GEOMETRY_UPLOAD_EXACT_NORMALS_BIT,
+        { { -3.1f, 2.0f, 0.02f }, { 3.1f, 2.0f, 0.02f }, { 3.1f, 7.2f, 0.02f }, { -3.1f, 7.2f, 0.02f } },
+        { 0.0f, 0.0f, 1.0f }, { 0.65f, 0.65f, 0.65f }, 0.85f, 0.0f, 0.0f, 0.0f,
+        QR_GEOMETRY_TYPE_DYNAMIC,
+    };
+    if (!UploadQuad(instance, redLavaWall) ||
+        !UploadQuad(instance, movableFloor) ||
+        !UploadSpherical(instance, 18551ull, lampPos, lampCol, 0.25f))
+    {
+        return false;
+    }
+    return !pulseOn || UploadSpherical(instance, 18552ull, pulsePos, pulseColor, 0.18f);
+}
+
+bool CheckScenario18eTinyBlinkingIndicator(SmokeHarness &h,
+                                           const float eye[3],
+                                           const QrDrawFrameIlluminationParams &illum)
+{
+    const float btnPos[3] = { -2.85f, 4.0f, 0.9f };
+    const float tinyCol[3] = { 0.20f, 0.05f, 0.03f };
+    auto uploadBlink = [&](uint32_t frameIdx) -> bool {
+        return UploadScenario18eRoom(h.Instance(), h.WhiteMat(), (frameIdx % 6u) < 3u, btnPos, tinyCol);
+    };
+
+    Rgba16fImage f0, f1, f2;
+    if (!h.RunFramesAndCapture(18u, eye, &illum, kWidth, kHeight, false, uploadBlink, f0) ||
+        !h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadBlink, f1) ||
+        !h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadBlink, f2))
+    {
+        return false;
+    }
+
+    const RoiStats inStats = AnalyzeRoi(f2, 120u, 260u, 240u, 320u);
+    const RoiStats outStats = AnalyzeRoi(f2, 480u, 260u, 560u, 320u);
+    const TemporalDiffStats inD01 = AnalyzeTemporalDiffRoi(f0, f1, 120u, 260u, 240u, 320u);
+    const TemporalDiffStats inD12 = AnalyzeTemporalDiffRoi(f1, f2, 120u, 260u, 240u, 320u);
+    const TemporalDiffStats outD01 = AnalyzeTemporalDiffRoi(f0, f1, 480u, 260u, 560u, 320u);
+    const TemporalDiffStats outD12 = AnalyzeTemporalDiffRoi(f1, f2, 480u, 260u, 560u, 320u);
+    std::printf(
+        "Scenario 18e-A (TinyBlink af=0 ind): inLum=%.4f imp=%.2f d01=(%.4f/%.4f) d12=(%.4f/%.4f) | "
+        "outLum=%.4f d01=(%.4f/%.4f) d12=(%.4f/%.4f)\n",
+        inStats.meanLum, inStats.maxImpulseRatio, inD01.meanAbsLumDiff, inD01.maxAbsLumDiff,
+        inD12.meanAbsLumDiff, inD12.maxAbsLumDiff,
+        outStats.meanLum, outD01.meanAbsLumDiff, outD01.maxAbsLumDiff,
+        outD12.meanAbsLumDiff, outD12.maxAbsLumDiff);
+
+    return Require(inStats.nonFiniteCount == 0u && outStats.nonFiniteCount == 0u &&
+                       inStats.meanLum > 0.02 && outStats.meanLum > 0.02 &&
+                       inStats.maxImpulseRatio < 1.85 && outStats.maxImpulseRatio < 1.85,
+                   "Scenario 18e-A indirect GI floor remains smooth around blinking low-power indicator") &&
+           Require(inD01.meanAbsLumDiff < 0.015 && inD12.meanAbsLumDiff < 0.015 &&
+                       inD01.maxAbsLumDiff < 0.08 && inD12.maxAbsLumDiff < 0.08,
+                   "Scenario 18e-A blinking indicator ROI stays temporally stable") &&
+           Require(inD01.meanAbsLumDiff <= outD01.meanAbsLumDiff * 1.5 + 0.005 &&
+                       inD12.meanAbsLumDiff <= outD12.meanAbsLumDiff * 1.5 + 0.005,
+                   "Scenario 18e-A blinking indicator adds no localized dirty-box instability vs outside floor");
+}
+
+bool CheckScenario18eActiveBrightDirtyBox(SmokeHarness &h,
+                                          const float eye[3],
+                                          const QrDrawFrameIlluminationParams &illum)
+{
+    // Place the toggled 3.86 light outside the opaque x=-3.2 wall so ground-truth GI stays constant
+    // while a live mode-2 DirtyLightAabb overlaps the high-contrast left floor ROI.
+    const float occludedPos[3] = { -3.60f, 4.0f, 1.5f };
+    const float brightCol[3] = { 4.2f, 3.8f, 3.5f };
+    auto uploadOccludedPulse = [&](uint32_t frameIdx) -> bool {
+        return UploadScenario18eRoom(h.Instance(), h.WhiteMat(), (frameIdx % 6u) < 3u, occludedPos, brightCol);
+    };
+
+    Rgba16fImage warmupImg, f0, f1, f2;
+    if (!h.RunFramesAndCapture(12u, eye, &illum, kWidth, kHeight, false, uploadOccludedPulse, warmupImg) ||
+        !h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadOccludedPulse, f0) ||
+        !h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadOccludedPulse, f1) ||
+        !h.RunFramesAndCapture(1u, eye, &illum, kWidth, kHeight, false, uploadOccludedPulse, f2))
+    {
+        return false;
+    }
+
+    const RoiStats inStats = AnalyzeRoi(f2, 120u, 260u, 240u, 320u);
+    const TemporalDiffStats inD01 = AnalyzeTemporalDiffRoi(f0, f1, 120u, 260u, 240u, 320u);
+    const TemporalDiffStats inD12 = AnalyzeTemporalDiffRoi(f1, f2, 120u, 260u, 240u, 320u);
+    std::printf("Scenario 18e-B (ActiveMode2DirtyBox af=0 ind): lum=%.4f imp=%.2f d01=(%.4f/%.4f) d12=(%.4f/%.4f)\n",
+                inStats.meanLum, inStats.maxImpulseRatio,
+                inD01.meanAbsLumDiff, inD01.maxAbsLumDiff,
+                inD12.meanAbsLumDiff, inD12.maxAbsLumDiff);
+
+    return Require(inStats.nonFiniteCount == 0u && inStats.meanLum > 0.02 && inStats.maxImpulseRatio < 1.85,
+                   "Scenario 18e-B active bright DirtyLightAabb preserves clean indirect diffuse") &&
+           Require(inD01.meanAbsLumDiff < 0.015 && inD12.meanAbsLumDiff < 0.015 &&
+                       inD01.maxAbsLumDiff < 0.24 && inD12.maxAbsLumDiff < 0.24,
+                   "Scenario 18e-B active bright DirtyLightAabb avoids self-sustaining watercolor disco");
+}
+
+bool RunScenario18eBlinkingIndicatorAndActiveDirtyBoxStability(SmokeHarness &h)
+{
+    const float eye[3] = { 0.0f, 0.2f, 1.3f };
+    QrDrawFrameIlluminationParams illum = MakeW36FullStackIllum(h, 1u);
+    illum.fixedAlbedo = 1.0f;
+
+    h.SetSuppressAutoEyeJitter(true);
+    h.SetForceAntiFirefly(false);
+    h.SetAdaptedLuminance(0.10f);
+    h.SetEmissionParams(1.0f, 1.5f, 1.0f);
+    h.SetDebugDrawFlags(QR_DEBUG_DRAW_ONLY_DIFFUSE_INDIRECT_BIT);
+
+    const bool ok =
+        CheckScenario18eTinyBlinkingIndicator(h, eye, illum) &&
+        CheckScenario18eActiveBrightDirtyBox(h, eye, illum);
+
+    h.SetDebugDrawFlags(0u);
+    h.SetEmissionParams(0.0f, 0.0f, 0.0f);
+    h.SetAdaptedLuminance(0.25f);
+    h.SetForceAntiFirefly(false);
+    h.SetSuppressAutoEyeJitter(false);
+    return ok && Require(h.ValidationErrors() == 0u,
+                         "Scenario 18e zero Vulkan/NVRHI validation errors");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -4328,6 +5086,9 @@ int main(int argc, char **argv)
         RunScenario15W36AsyncSkySplitTimingsAndLazyVram,
         RunScenario16DirectRestirVisSpatialSun,
         RunScenario17LightMemStaticGridAndFallback,
+        RunScenario18TailPoolDtalSpreadAndEmissiveStability,
+        RunScenario18dMovingMovableBrushCartStability,
+        RunScenario18eBlinkingIndicatorAndActiveDirtyBoxStability,
     };
 
     bool ok = true;
