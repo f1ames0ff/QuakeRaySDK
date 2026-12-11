@@ -300,6 +300,7 @@ public:
 
     void SetParticleTimer(nvrhi::ITimerQuery *pParticleTimerQuery);
     void SetCustomOverlayCallback(CustomOverlayCallback callback);
+    void SetCullBackFaces(bool enable);
 
     // One call per frame, on the frame context's open command list of 'frameIndex', inside the
     // compose's window (see the class comment). It (re)resolves the engine images, (re)wraps them
@@ -518,12 +519,35 @@ private:
                                    nvrhi::IBindingSet *pSmokeLightSet,
                                    nvrhi::IBindingSet *pRayStatsSet) const;
 
+    struct WorldDrawPassOptions
+    {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        const float *defaultViewProj = nullptr;
+        bool applyVertexColorGamma = false;
+        bool depthOnlyPass = false;
+        bool skipSmokeEntries = false;
+        bool skipParticleEntries = false;
+    };
+
+    struct WorldOverlayPassRequest
+    {
+        bool depthOnlyDrawable = false;
+        bool worldDrawable = false;
+        WorldDrawPassOptions worldOptions;
+    };
+
+    static bool ShouldSkipWorldDraw(const RasterizedDataCollector::DrawInfo &info,
+                                    const WorldDrawPassOptions &options);
+
     void RecordDepthCopy(nvrhi::ICommandList *pCommandList, const Target &target,
                          uint32_t width, uint32_t height);
+    void RecordWorldOverlays(nvrhi::ICommandList *pCommandList, const Target &target,
+                             const RasterizedDataCollector::DrawInfo *pDraws, uint32_t drawCount,
+                             const WorldOverlayPassRequest &request);
     void RecordWorldDraws(nvrhi::ICommandList *pCommandList, const Target &target,
-                          uint32_t width, uint32_t height, const float *defaultViewProj,
                           const RasterizedDataCollector::DrawInfo *pDraws, uint32_t drawCount,
-                          bool applyVertexColorGamma, bool skipSmokeEntries, bool skipParticleEntries);
+                          const WorldDrawPassOptions &options);
     void RecordSmokeDraws(nvrhi::ICommandList *pCommandList, const Target &target,
                           uint32_t width, uint32_t height, const float *defaultViewProj,
                           const RasterizedDataCollector::DrawInfo *pDraws, uint32_t drawCount,
@@ -717,6 +741,7 @@ private:
     bool warnedMissingParticlePointInputs = false;
     bool warnedFailedParticlePointPipeline = false;
 
+    bool cullBackFaces = false;
     bool created = false;
 };
 

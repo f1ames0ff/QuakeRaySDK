@@ -110,7 +110,8 @@ namespace
             return EMPTY_TEXTURE_INDEX;
         }
 
-        if (!IsWorld(info.renderType))
+        if (!IsWorld(info.renderType) ||
+            (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0)
         {
             return EMPTY_TEXTURE_INDEX;
         }
@@ -218,6 +219,12 @@ bool RasterizedDataCollector::AddGeometry(uint32_t frameIndex,
         }
 
         if (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE)
+        {
+            assert(0);
+            return false;
+        }
+
+        if (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY)
         {
             assert(0);
             return false;

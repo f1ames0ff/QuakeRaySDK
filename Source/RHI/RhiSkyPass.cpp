@@ -909,6 +909,10 @@ void RhiSkyPass::Render(nvrhi::ICommandList *pCommandList,
     for (uint32_t i = 0; i < drawCount; i++)
     {
         const RasterizedDataCollector::DrawInfo &info = pDraws[i];
+        if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0)
+        {
+            continue;
+        }
 
         const uint32_t stateFlags =
             ConvertToStateFlags(info.pipelineState, info.blendFuncSrc, info.blendFuncDst);
@@ -1038,6 +1042,10 @@ void RhiSkyPass::RenderWorld(nvrhi::ICommandList *pCommandList,
     for (uint32_t i = 0; i < drawCount; i++)
     {
         const RasterizedDataCollector::DrawInfo &info = pDraws[i];
+        if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0)
+        {
+            continue;
+        }
 
         const uint32_t stateFlags =
             ConvertToStateFlags(info.pipelineState, info.blendFuncSrc, info.blendFuncDst);

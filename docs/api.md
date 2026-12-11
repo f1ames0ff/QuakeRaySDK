@@ -238,13 +238,19 @@ full-viewport orthographic matrix has `m[0] = 2/width`,
 in the column-major array.
 
 Raster entries preserve upload order only inside each emitted category. The
-overlay records ordinary `DEFAULT` world draws, lit particle geometry,
-point-particle batches and smoke in that fixed order; `SKY` and `SWAPCHAIN`
-remain separate ordered streams. The SDK does not sort opaque, alpha-tested or
-blended draws. Submit opaque/alpha-tested first, then blended far-to-near, and
-sort vertices/points inside a batch before upload when their overlap makes
-order observable. The full contract is in the public header and the host
-pattern is in
+overlay records `DEFAULT` entries carrying `QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY`
+first (immediately after the RT depth copy and before all visible overlay draws),
+then ordinary `DEFAULT` world draws, lit particle geometry, point-particle batches,
+GPU particles and smoke in that fixed order; `SKY` and `SWAPCHAIN` remain separate
+ordered streams. `QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY` writes to the overlay
+D32 depth buffer with color output disabled on both color targets and backface
+culling matching primary RT rays (`rayCullBackFacingTriangles`), leaving
+`framebufDepthNdc` unmodified for FSR/DLSS; it does not trigger the raster overlay
+pass when no visible overlay draws exist in the frame. The SDK does not sort
+opaque, alpha-tested or blended draws. Submit opaque/alpha-tested first, then
+blended far-to-near, and sort vertices/points inside a batch before upload when
+their overlap makes order observable. The full contract is in the public header
+and the host pattern is in
 [embedding.md](embedding.md#6-sprite-and-effect-adapter-pattern). Blend state is
 a source/destination pair from `QrBlendFactor` with an add operation;
 DST_ALPHA, subtract/min/max and separate alpha equations are not exposed.
@@ -252,10 +258,12 @@ Concurrent upload calls are made safe by the renderer lock, but their relative
 order is unspecified; a host must serialize calls itself when blending makes
 that order observable.
 
-`SMOKE` and particle state are valid only for `DEFAULT` geometry. `SMOKE` and
-`PARTICLE` are mutually exclusive. `qrUploadParticles` is a specialized
-point-sprite batch and always uses `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`; use
-`qrUploadRasterizedGeometry` when another blend equation is required.
+`DEPTH_ONLY`, `SMOKE` and particle state are valid only for `DEFAULT` geometry
+(`SWAPCHAIN` and `SKY` reject them with `QR_WRONG_ARGUMENT`). `DEPTH_ONLY`,
+`SMOKE` and `PARTICLE` / `PARTICLE_SPRITE` are mutually exclusive.
+`qrUploadParticles` is a specialized point-sprite batch and always uses
+`SRC_ALPHA / ONE_MINUS_SRC_ALPHA`; use `qrUploadRasterizedGeometry` when another
+blend equation is required.
 
 ### Materials and cubemaps
 

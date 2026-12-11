@@ -680,6 +680,10 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                     rhiRasterOverlayPass.reset();
                     Print("Warning: RHI: the raster overlay pass is unavailable, the frame is drawn without it");
                 }
+                else
+                {
+                    rhiRasterOverlayPass->SetCullBackFaces(rayCullBackFacingTriangles);
+                }
 
                 rhiRtPrimaryPass = std::make_shared<RhiRtPrimaryPass>();
                 if (!rhiRtPrimaryPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),

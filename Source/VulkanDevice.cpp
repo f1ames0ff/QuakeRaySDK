@@ -16,6 +16,7 @@
 //
 
 #include "VulkanDevice.h"
+#include "GpuContextInternal.h"
 
 #include <qray/effects_policy.h>
 
@@ -3140,6 +3141,27 @@ QrResult VulkanDevice::SetGpuFrameHooks(const QrayGpuFrameHooks *pHooks)
     return QR_SUCCESS;
 }
 
+bool VulkanDevice::GetDepthNdcImageHandles(uint32_t frameIndex,
+                                           gpu::DepthNdcImageInfo &outInfo) const
+{
+    outInfo = {};
+
+    if (framebuffers == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return false;
+    }
+
+    const std::tuple<VkImage, VkImageView, VkFormat> handles =
+        framebuffers->GetImageHandles(FB_IMAGE_INDEX_DEPTH_NDC, frameIndex);
+    outInfo.image = std::get<0>(handles);
+    outInfo.view = std::get<1>(handles);
+    outInfo.format = std::get<2>(handles);
+    outInfo.width = renderResolution.Width();
+    outInfo.height = renderResolution.Height();
+    return outInfo.image != VK_NULL_HANDLE && outInfo.view != VK_NULL_HANDLE &&
+           outInfo.format != VK_FORMAT_UNDEFINED && outInfo.width > 0 && outInfo.height > 0;
+}
+
 static uint64_t UploadNowNs()
 {
     return static_cast<uint64_t>(
@@ -3391,12 +3413,14 @@ void ValidateRasterizedPipelineStates(const QrRasterizedGeometryUploadInfo &info
 {
     const uint32_t particleFlags =
         QR_RASTERIZED_GEOMETRY_STATE_PARTICLE | QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+    const bool isDepthOnly = (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0;
 
     if (info.renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT &&
-        (info.pipelineState & (QR_RASTERIZED_GEOMETRY_STATE_SMOKE | particleFlags)) != 0)
+        (info.pipelineState &
+         (QR_RASTERIZED_GEOMETRY_STATE_SMOKE | particleFlags | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY)) != 0)
     {
         throw QrException(QR_WRONG_ARGUMENT,
-                          "Smoke and particle states are only valid for DEFAULT rasterized geometry");
+                          "Depth-only, smoke and particle states are only valid for DEFAULT rasterized geometry");
     }
 
     if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0 &&
@@ -3404,6 +3428,13 @@ void ValidateRasterizedPipelineStates(const QrRasterizedGeometryUploadInfo &info
     {
         throw QrException(QR_WRONG_ARGUMENT,
                           "SMOKE and PARTICLE raster states are mutually exclusive");
+    }
+
+    if (isDepthOnly &&
+        (info.pipelineState & (QR_RASTERIZED_GEOMETRY_STATE_SMOKE | particleFlags)) != 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT,
+                          "DEPTH_ONLY is mutually exclusive with SMOKE and PARTICLE raster states");
     }
 
     const uint32_t depthFlags =
@@ -3814,6 +3845,12 @@ QrResult VulkanDevice::UploadParticles(const QrParticleUploadInfo *pUploadInfo)
     if (pUploadInfo->pPoints == nullptr || pUploadInfo->count == 0)
     {
         throw QrException(QR_WRONG_ARGUMENT, "Particle point data / count is null");
+    }
+
+    if ((pUploadInfo->pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT,
+                          "DEPTH_ONLY is not valid for particle point uploads");
     }
 
     if (!currentFrameState.WasFrameStarted())
