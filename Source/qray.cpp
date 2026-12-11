@@ -16,6 +16,7 @@
 //
 
 #include "VulkanDevice.h"
+#include "GpuContextInternal.h"
 #include "LightBudget.h"
 #include "QrException.h"
 #include "LightVolume.h"
@@ -156,6 +157,21 @@ QrResult qray::qrSetGpuFrameHooks(QrInstance qrInstance,
     }
 }
 
+bool qray::gpu::GetInstanceDepthNdcImage(
+    QrInstance qrInstance, uint32_t frameIndex, DepthNdcImageInfo &outInfo)
+{
+    outInfo = {};
+
+    try
+    {
+        return GetDevice(qrInstance).GetDepthNdcImageHandles(frameIndex, outInfo);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 QrResult qrDestroyInstance(QrInstance qrInstance)
 {
     if (G_DEVICES.find(qrInstance) == G_DEVICES.end())
@@ -223,6 +239,10 @@ static auto Call(QrInstance qrInstance, Func f, Args&&... args)
     catch (QrException &e)
     {
         TryPrintError(qrInstance, e.what());
+        if constexpr (std::is_same_v<ReturnType, QrResult>)
+        {
+            return e.GetErrorCode();
+        }
     }
     return ReturnType{};
 }
