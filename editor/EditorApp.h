@@ -613,10 +613,22 @@ private:
     void DrawEffectsVolumesTab();
     void DrawEffectsVolumeToolbar(bool hasSelection);
     void DrawEffectsVolumeList();
+    void DrawMapSpriteMarkersPanel();
+    void DrawSpriteFilterPopup(EditorLevelEffect &fx);
+    void DrawSpriteEmitterInspector(EditorLevelEffect &fx, const EditorLevelEffect *base);
+    void DrawEffectGroupAndClipboardRow(EditorLevelEffect &fx);
+    void CopySelectedEffectSettings();
+    void PasteEffectSettingsToSelection();
+    size_t CountEffectGroupPeers(int32_t index) const;
+    bool IsEffectGroupPeer(size_t index) const;
+    void PropagateEffectGroupEdit(size_t index, const EditorLevelEffect &before);
     void DrawSelectedEffectInspector();
     void DrawEffectsEditorViewportExtras();
     void DrawSelectedEffectGizmo(ImDrawList *draw);
     void AddLevelEffect(EditorEffectShape shape, bool fromPickPoint);
+    int32_t CreateOrSelectReplacementEffect(const EditorSpriteMarker &marker);
+    int32_t PickMapSpriteMarker(const float rayOrigin[3], const float rayDir[3],
+                                float &outDistance) const;
     void CloneSelectedEffect();
     void CopySelectedEffect();
     void PasteCopiedEffect();
@@ -841,6 +853,14 @@ private:
     float m_effectGizmoStart[2] = {};
     float m_effectGizmoDirection[2] = {};
     float m_effectGizmoPixelsPerUnit = 0.0f;
+    EditorTransformGizmo m_effectTransformGizmo;
+    float m_effectGizmoStartDir[3] = { 0.0f, 0.0f, 1.0f };
+    bool m_showMapFxMarkers = true;
+    char m_spriteFilterSearch[128] = {};
+    bool m_effectGroupEdit = false;
+    int32_t m_effectGroupMode = 0; // qray::fx::LevelEffectGroupMode
+    EditorLevelEffect m_effectSettingsClipboard;
+    bool m_hasEffectSettingsClipboard = false;
     int32_t m_selectedLocalVolume = -1;
     int32_t m_hoverLocalVolume = -1;
     int32_t m_hoverLocalVolumeGizmoHandle = -1;

@@ -1339,6 +1339,7 @@ if(WIN32)
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
     install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
+        Include/qray/sprite_effects.h Include/qray/level_effects.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     install(DIRECTORY "${QR_FFX_SDK_ROOT}/ffx-api/include/ffx_api"
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
@@ -1354,6 +1355,7 @@ else()
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
     install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
+        Include/qray/sprite_effects.h Include/qray/level_effects.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     if(EXISTS "${QR_FFX_SDK_ROOT}/ffx-api/include/ffx_api")
         install(DIRECTORY "${QR_FFX_SDK_ROOT}/ffx-api/include/ffx_api"

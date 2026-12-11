@@ -2650,6 +2650,7 @@ void EditorApp::RenderSceneFrameContents(float deltaSeconds)
         UploadSun();
         UploadLights();
         UploadEmissiveLights();
+        m_runtime.StepAndUploadLevelEffects(m_instance, m_cameraPosition, deltaSeconds);
         m_runtime.UploadParticleSystems(
             m_instance, m_assets, false,
             [this](const char *msg) { PrintMessage(msg, this); });
@@ -3760,6 +3761,21 @@ void EditorApp::HandleCtrlShortcut(EditorKey key, bool shift)
         }
         break;
     default:
+        // Ctrl+Shift+C / Ctrl+Shift+V copy and paste the settings of an effect onto the
+        // selected one (Ctrl+C / Ctrl+V keep duplicating the whole effect).
+        if (shift && m_sceneLoaded && m_editorMode == EditorMode::Effects &&
+            (key == EditorKey::C || key == EditorKey::V))
+        {
+            if (key == EditorKey::C)
+            {
+                CopySelectedEffectSettings();
+            }
+            else
+            {
+                PasteEffectSettingsToSelection();
+            }
+            break;
+        }
         HandleModeCtrlShortcut(key);
         break;
     }
@@ -9352,6 +9368,17 @@ void EditorApp::LoadLightsSession()
 
     m_levelTouched = false;
     m_levelFingerprint = LevelFingerprint();
+
+    // Emitters created for map FX markers exist only in the session until the level is saved,
+    // so the level is marked changed and the Save button tells the user to write them.
+    if (applied.generatedMarkerEffects > 0)
+    {
+        m_levelTouched = true;
+        const std::string fxMsg = "effects: created " + std::to_string(applied.generatedMarkerEffects) +
+                                  " FX emitter(s) for map sprite entities - save to use them in game";
+        PrintMessage(fxMsg.c_str(), this);
+        Notify(fxMsg);
+    }
 
     const std::string message = "session: " + m_sessionPaths.lights +
                                 (m_levelDocument.Exists() ? " read, " : " absent, new file on apply, ") +

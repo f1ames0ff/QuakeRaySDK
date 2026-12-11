@@ -1136,6 +1136,10 @@ EditorLevelApplyResult EditorSceneRuntime::ApplyLevelDocument(const EditorLevelD
         levelEffects = GenerateLavaHeatEffectsFromScene(scene);
         hasSavedEffects = false;
     }
+    result.generatedMarkerEffects = AppendSpriteMarkerEmitters(scene, levelEffects);
+    syncedLevelEffects.clear();
+    levelEffectsRuntime.Reset();
+    particlesDirty = true;
 
     std::vector<EditorLocalLightVolume> parsedLocalVolumes;
     bool hasLocalBlock = false;
@@ -2388,7 +2392,7 @@ QrResult EditorSceneRuntime::UploadDistortions(
 
     for (const EditorLevelEffect &effect : levelEffects)
     {
-        if (effect.enabled && effect.strength > 0.0f)
+        if (qray::fx::LevelEffectHasDistortion(effect))
         {
             primitives.push_back(MakeDistortionPrimitiveFromEffect(effect, seedCounter++));
         }
@@ -2605,10 +2609,13 @@ void UploadSceneVectorFieldVolumes(QrInstance instance,
                                    const EditorAssetSource &assets,
                                    const std::vector<EditorVectorFieldDef> &vectorFields,
                                    std::unordered_map<std::string, QrVectorField> &cache,
+                                   const std::vector<QrVectorFieldVolume> *extraMeterVolumes,
                                    const EditorRuntimeLogFn &log)
 {
     std::vector<QrVectorFieldVolume> gpuVolumes;
-    gpuVolumes.reserve(std::min<size_t>(vectorFields.size(), QR_MAX_VECTOR_FIELD_VOLUMES));
+    const size_t extraCount = extraMeterVolumes ? extraMeterVolumes->size() : 0;
+    gpuVolumes.reserve(
+        std::min<size_t>(vectorFields.size() + extraCount, QR_MAX_VECTOR_FIELD_VOLUMES));
     for (const EditorVectorFieldDef &vf : vectorFields)
     {
         if (!vf.enabled || gpuVolumes.size() >= QR_MAX_VECTOR_FIELD_VOLUMES)
@@ -2629,6 +2636,17 @@ void UploadSceneVectorFieldVolumes(QrInstance instance,
         QrVectorFieldVolume vol = BuildEditorVectorFieldVolumeQuakeUnits(vf, handle);
         EditorMetersVectorFieldVolume(vol);
         gpuVolumes.push_back(vol);
+    }
+    if (extraMeterVolumes)
+    {
+        for (const QrVectorFieldVolume &vol : *extraMeterVolumes)
+        {
+            if (gpuVolumes.size() >= QR_MAX_VECTOR_FIELD_VOLUMES)
+            {
+                break;
+            }
+            gpuVolumes.push_back(vol);
+        }
     }
     qrSetVectorFieldVolumes(instance, static_cast<uint32_t>(gpuVolumes.size()),
                             gpuVolumes.empty() ? nullptr : gpuVolumes.data());
@@ -3555,7 +3573,87 @@ bool TryBuildGpuEmitterInfo(EditorSceneRuntime &rt,
     return true;
 }
 
+bool EditorPointInSolidMeters(const float posMeters[3], void *user)
+{
+    const auto *rt = static_cast<const EditorSceneRuntime *>(user);
+    if (!rt || !posMeters || rt->scene.nodes.empty())
+    {
+        return false;
+    }
+    const float pt[3] = {
+        posMeters[0] * kEditorUnitsPerMeter,
+        posMeters[1] * kEditorUnitsPerMeter,
+        posMeters[2] * kEditorUnitsPerMeter,
+    };
+    const int32_t leaf = FindEditorSceneLeafAtPoint(rt->scene, pt);
+    if (leaf < 0 || size_t(leaf) >= rt->scene.worldClusters.contents.size())
+    {
+        return false;
+    }
+    return rt->scene.worldClusters.contents[size_t(leaf)] == -2; // CONTENTS_SOLID
+}
+
+uint32_t EditorClusterAtMeters(const float posMeters[3], void *user)
+{
+    const auto *rt = static_cast<const EditorSceneRuntime *>(user);
+    if (!rt || !posMeters)
+    {
+        return 0u;
+    }
+    const float pt[3] = {
+        posMeters[0] * kEditorUnitsPerMeter,
+        posMeters[1] * kEditorUnitsPerMeter,
+        posMeters[2] * kEditorUnitsPerMeter,
+    };
+    const uint32_t cluster = ResolveEditorLightCluster(rt->scene, pt);
+    return cluster == QR_CLUSTER_NONE ? 0u : cluster;
+}
+
 } // namespace
+
+void EditorSceneRuntime::SyncLevelEffectsRuntime()
+{
+    if (!levelEffectsCallbacksBound)
+    {
+        qray::fx::HostCallbacks cb;
+        cb.pointInSolid = EditorPointInSolidMeters;
+        cb.clusterAt = EditorClusterAtMeters;
+        cb.user = this;
+        levelEffectsRuntime.SetHostCallbacks(cb);
+        levelEffectsRuntime.SetIgnoreSourceSync(true);
+        levelEffectsCallbacksBound = true;
+    }
+    if (levelEffects == syncedLevelEffects)
+    {
+        return;
+    }
+    std::vector<qray::fx::CustomEmitter> emitters;
+    std::vector<qray::fx::SuppressionZone> zones;
+    qray::fx::BuildRuntimeTablesFromLevelEffects(levelEffects, emitters, zones,
+                                                 EditorClusterAtMeters, this);
+    levelEffectsRuntime.SetCustomEmitters(std::move(emitters));
+    levelEffectsRuntime.SetTables({}, {}, std::move(zones));
+    syncedLevelEffects = levelEffects;
+    particlesDirty = true;
+}
+
+void EditorSceneRuntime::StepAndUploadLevelEffects(QrInstance instance, const float cameraUnits[3],
+                                                   float deltaSeconds)
+{
+    SyncLevelEffectsRuntime();
+    const float dt = std::clamp(deltaSeconds, 0.0f, 0.1f);
+    levelEffectsSimTime += double(dt);
+    const float camMeters[3] = {
+        cameraUnits ? cameraUnits[0] / kEditorUnitsPerMeter : 0.0f,
+        cameraUnits ? cameraUnits[1] / kEditorUnitsPerMeter : 0.0f,
+        cameraUnits ? cameraUnits[2] / kEditorUnitsPerMeter : 0.0f,
+    };
+    levelEffectsRuntime.Step(levelEffectsSimTime, dt, false, camMeters, nullptr, 0);
+    if (instance != nullptr)
+    {
+        levelEffectsRuntime.SubmitSmoke(instance);
+    }
+}
 
 void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const EditorAssetSource &assets,
                                                bool force, const EditorRuntimeLogFn &log)
@@ -3564,6 +3662,8 @@ void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const Editor
     {
         return;
     }
+
+    SyncLevelEffectsRuntime();
 
     if (force || mediumVolumesDirty)
     {
@@ -3585,10 +3685,24 @@ void EditorSceneRuntime::UploadParticleSystems(QrInstance instance, const Editor
             gpuEmitters.push_back(info);
         }
     }
+
+    std::vector<QrParticleEmitterInfo> fxEmitters;
+    std::vector<QrVectorFieldVolume> fxVolumes;
+    levelEffectsRuntime.CollectGpu(fxEmitters, fxVolumes);
+    for (const QrParticleEmitterInfo &e : fxEmitters)
+    {
+        if (gpuEmitters.size() >= qray::fx::kMaxGpuEmitters)
+        {
+            break;
+        }
+        gpuEmitters.push_back(e);
+    }
+
     qrUploadParticleEmitters(instance, static_cast<uint32_t>(gpuEmitters.size()),
                              gpuEmitters.empty() ? nullptr : gpuEmitters.data());
 
-    UploadSceneVectorFieldVolumes(instance, assets, vectorFields, vectorFieldCache, log);
+    UploadSceneVectorFieldVolumes(instance, assets, vectorFields, vectorFieldCache, &fxVolumes,
+                                  log);
     particlesDirty = false;
 }
 
@@ -3742,6 +3856,13 @@ void EditorSceneRuntime::DestroyGpuResources(QrInstance instance)
     generatedLightBases.clear();
     emitterLightOverrides.clear();
     customLights.clear();
+    levelEffects.clear();
+    syncedLevelEffects.clear();
+    hasSavedEffects = false;
+    levelEffectsSimTime = 0.0;
+    levelEffectsRuntime.SetCustomEmitters({});
+    levelEffectsRuntime.SetTables({}, {}, {});
+    levelEffectsRuntime.Reset();
     particleEmitters.clear();
     vectorFields.clear();
     particlesDirty = true;

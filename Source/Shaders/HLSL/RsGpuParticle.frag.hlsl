@@ -50,12 +50,12 @@ struct RsGpuParticleFragOutput
     [[vk::location(1)]] float4 outScreenEmission : SV_Target1;
 };
 
-void evalParticleHdrGains(const float emission, const float coreHotness, const float sceneExposure,
-                          out float outAdditiveGain, out float outSurfaceEmisGain)
+void evalParticleHdrGains(const float emission, const float coreHotness, const float coreWhiteness,
+                          const float sceneExposure, out float outAdditiveGain, out float outSurfaceEmisGain)
 {
     const float overbright = max(emission - 6.0, 0.0);
     const float haloCurve  = 0.55 + emission * 0.38 + overbright * overbright * 0.045;
-    const float coreBoost  = 1.0 + coreHotness * (0.55 + overbright * 0.24);
+    const float coreBoost  = 1.0 + coreHotness * coreWhiteness * (0.55 + overbright * 0.24);
     outAdditiveGain        = haloCurve * coreBoost * sceneExposure;
     outSurfaceEmisGain     = (emission * 0.38 + overbright * overbright * 0.045) * sceneExposure;
 }
@@ -237,6 +237,8 @@ RsGpuParticleFragOutput main(
     const uint textureIndex = uint(inMeta.y + 0.5);
     const float emission    = max(inMeta.z, 0.0);
     const bool selfLit      = inLit.z < 0.0;
+    const bool isGlowOrb    = inLiquidInfo.w >= 1.5;
+    const float coreWhiteness = saturate(isGlowOrb ? (inLiquidInfo.w - 2.0) : inLiquidInfo.w);
 
     const float adaptedLum = (isfinite(tonemapping[0].adaptedLuminance) && tonemapping[0].adaptedLuminance > 0.0)
         ? tonemapping[0].adaptedLuminance
@@ -261,14 +263,21 @@ RsGpuParticleFragOutput main(
         const float core = exp(-9.5 * perpDist * perpDist) * axialFade * headBias;
         const float halo = exp(-3.0 * (perpDist * perpDist + 0.35 * p.x * p.x)) * axialFade * perpFade;
         const float falloff = saturate(core * 0.86 + halo * 0.34);
-        const float3 incand = lerp(float3(1.0, 1.0, 1.0), float3(1.0, 0.97, 0.88), 0.25);
-        texSample = float4(lerp((float3)1.0, incand, saturate(core * 1.2)), falloff);
+        const float3 incand = lerp(float3(1.0, 1.0, 1.0), float3(1.0, 0.97, 0.88), 0.25 * coreWhiteness);
+        texSample = float4(lerp((float3)1.0, incand, saturate(core * 1.2) * coreWhiteness), falloff);
         coreHotness = saturate(core * 1.15);
     }
     else if (mode == GPU_PARTICLE_MODE_BILLBOARD)
     {
         const float r = length(inUv * 2.0 - 1.0);
-        if (isAdditive)
+        if (isGlowOrb)
+        {
+            const float body = smoothstep(0.72, 0.18, r);
+            const float aura = exp(-3.4 * r * r) * smoothstep(1.0, 0.05, r);
+            texSample = float4(1.0, 1.0, 1.0, saturate(body * 0.88 + aura * 0.45));
+            coreHotness = saturate(body * 0.95);
+        }
+        else if (isAdditive)
         {
             const float edgeFade = smoothstep(1.0, 0.02, r);
             const float core = exp(-7.5 * r * r) * edgeFade;
@@ -280,6 +289,14 @@ RsGpuParticleFragOutput main(
         {
             texSample = float4(1.0, 1.0, 1.0, pow(smoothstep(1.0, 0.05, r), 1.6));
         }
+    }
+    else if (mode == GPU_PARTICLE_MODE_LIQUID)
+    {
+        const float2 q = inUv * 2.0 - 1.0;
+        const float r = length(q);
+        const float edge = smoothstep(1.0, 0.42, r);
+        const float dome = 0.78 + 0.28 * saturate(1.0 - r * r) - 0.12 * q.y;
+        texSample = float4(dome, dome, dome, edge);
     }
     else if (mode == GPU_PARTICLE_MODE_DEBRIS_3D)
     {
@@ -385,13 +402,13 @@ RsGpuParticleFragOutput main(
 
     float additiveGain = 0.0;
     float surfaceEmisGain = 0.0;
-    evalParticleHdrGains(emission, coreHotness, sceneExposure, additiveGain, surfaceEmisGain);
+    evalParticleHdrGains(emission, coreHotness, coreWhiteness, sceneExposure, additiveGain, surfaceEmisGain);
 
     RsGpuParticleFragOutput o;
     o.outScreenEmission = float4(0.0, 0.0, 0.0, 0.0);
     if (isAdditive)
     {
-        const float3 hotRgb = lerp(baseRgb, lerp(baseRgb, float3(1.0, 0.97, 0.90), 0.50), coreHotness);
+        const float3 hotRgb = lerp(baseRgb, lerp(baseRgb, float3(1.0, 0.97, 0.90), 0.50), coreHotness * coreWhiteness);
         o.outColor = float4(min(hotRgb * (additiveGain * alpha), (float3)32000.0), 0.0);
     }
     else

@@ -16,6 +16,7 @@
 //
 
 #include <qray/sprite_effects.h>
+#include <qray/level_effects.h>
 
 #include <cmath>
 #include <cstdio>
@@ -388,10 +389,371 @@ void TestHoldNozzles()
     Check(!active, "the nozzle stops once the hold is released");
 }
 
+void TestSuppressionZonesAndBirthTracking()
+{
+    Runtime rt;
+    SuppressionZone zone;
+    zone.origin = {0.0f, 0.0f, 0.0f};
+    zone.radius = 1.5f;
+    zone.spriteFilter = "s_steam.spr";
+    zone.keepSpriteLight = false;
+    zone.enabled = true;
+    rt.SetSuppressionZones({zone});
+
+    bool keep = true;
+    const float pIn[3] = {0.4f, 0.0f, 0.0f};
+    const float pOut1[3] = {1.9f, 0.0f, 0.0f};
+    const float pOut2[3] = {3.2f, 0.0f, 0.0f};
+    const float pJump[3] = {20.0f, 0.0f, 0.0f};
+
+    Check(rt.ShouldHide("progs/s_steam.spr", 101u, pIn, &keep) && !keep,
+          "suppression zone hides matching sprite inside radius with keepLight=false");
+    Check(!rt.ShouldHide("progs/s_explod.spr", 102u, pIn, &keep),
+          "suppression zone sprite_filter ignores non-matching sprite");
+    Check(!rt.ShouldHide("progs/s_steam.spr", 103u, pOut2, &keep),
+          "sprite spawned outside zone is not hidden");
+
+    // Frame 1: observe puff 101u inside zone
+    const Observation f1 = Obs("progs/s_steam.spr", 101u, {0.4f, 0.0f, 0.0f}, {0.4f, 0.0f, 0.0f}, 0.0f);
+    rt.Step(1.0, 0.05f, false, kCam, &f1, 1);
+
+    // Frame 2: puff 101u flies outside radius (1.5m delta <= kRebornJumpMeters) -> stays hidden
+    keep = true;
+    Check(rt.ShouldHide("progs/s_steam.spr", 101u, pOut1, &keep) && !keep,
+          "born-hidden sprite stays hidden after flying outside suppression radius");
+    const Observation f2 = Obs("progs/s_steam.spr", 101u, {1.9f, 0.0f, 0.0f}, {0.4f, 0.0f, 0.0f}, 0.05f);
+    rt.Step(1.05, 0.05f, false, kCam, &f2, 1);
+
+    // Frame 3: flies even further -> continues hidden along entire flight trajectory
+    Check(rt.ShouldHide("progs/s_steam.spr", 101u, pOut2, &keep) && !keep,
+          "born-hidden sprite stays hidden on subsequent trajectory steps");
+
+    // Reused entity slot jumps > kRebornJumpMeters away -> not mistakenly hidden
+    Check(!rt.ShouldHide("progs/s_steam.spr", 101u, pJump, &keep),
+          "reused instanceId jumping beyond kRebornJumpMeters is not hidden");
+
+    // Clearing zones reveals sprites immediately
+    rt.SetSuppressionZones({});
+    Check(!rt.ShouldHide("progs/s_steam.spr", 101u, pIn, &keep),
+          "clearing suppression zones reveals sprites immediately");
+}
+
+void TestLevelEffectsYamlAndRuntimeTables()
+{
+    const char *yaml =
+        "ad_swamp:\n"
+        "  effects:\n"
+        "    - shape: heat_box\n"
+        "      name: pit_1\n"
+        "      origin: 80 0 -64\n"
+        "      size: 4 2 2.2\n"
+        "      edge_feather: 0.45\n"
+        "      strength: 0.75\n"
+        "      enabled: false\n"
+        "    - shape: sprite_emitter\n"
+        "      name: steam_vent\n"
+        "      origin: 40 80 120\n"
+        "      direction: 0 0 1\n"
+        "      gpu_spawn_rate: 77\n"
+        "      preset: sparks_shower\n"
+        "      hide_sprites: true\n"
+        "      suppress_radius: 1.75\n"
+        "      sprite_filter: progs/s_steam.spr\n"
+        "      keep_sprite_light: false\n"
+        "      heat_haze: true\n"
+        "      radius: 0.8\n"
+        "      height: 2.4\n"
+        "      strength: 0.55\n";
+
+    std::vector<LevelEffect> effects;
+    bool hasBlock = false;
+    Check(ParseLevelEffectsYaml(yaml, "maps/ad_swamp.bsp", effects, &hasBlock) && hasBlock,
+          "ParseLevelEffectsYaml finds ad_swamp effects block");
+    Check(effects.size() == 2, "parsed both HeatBox and SpriteEmitter entries");
+    if (effects.size() == 2)
+    {
+        Check(effects[0].shape == LevelEffectShape::HeatBox && !effects[0].enabled,
+              "HeatBox enabled/feather parsed cleanly");
+        const QrDistortionPrimitive hb = MakeDistortionPrimitiveMeters(effects[0], 1u);
+        Check(std::fabs(hb.axis.data[2] - 1.1f) < 1e-4f,
+              "HeatBox half-height hz equals 0.5 * size[2]");
+
+        const LevelEffect &se = effects[1];
+        Check(se.shape == LevelEffectShape::SpriteEmitter &&
+                  se.preset == PresetId::SparksShower && se.gpu.enabled &&
+                  std::fabs(se.gpu.spawnRate - 77.0f) < 1e-4f &&
+                  se.heatHaze && !se.keepSpriteLight,
+              "two-pass field apply lets gpu_spawn_rate override preset even when listed before preset");
+        Check(LevelEffectHasDistortion(se), "SpriteEmitter with heat_haze produces distortion");
+
+        // Round-trip through RenderLevelEffectEntry -> ParseLevelEffectsYaml
+        std::string dumped = "ad_swamp:\n  effects:\n";
+        for (const LevelEffect &e : effects)
+        {
+            dumped += RenderLevelEffectEntry(e, {}, 2u);
+        }
+        std::vector<LevelEffect> reloaded;
+        bool reloadedBlock = false;
+        Check(ParseLevelEffectsYaml(dumped, "ad_swamp", reloaded, &reloadedBlock) && reloadedBlock &&
+                  reloaded == effects,
+              "RenderLevelEffectEntry -> ParseLevelEffectsYaml lossless round-trip");
+
+        std::vector<CustomEmitter> ce;
+        std::vector<SuppressionZone> zones;
+        BuildRuntimeTablesFromLevelEffects(reloaded, ce, zones);
+        Check(ce.size() == 1 && zones.size() == 1 &&
+                  std::fabs(ce[0].origin.x - 1.0f) < 1e-4f &&
+                  std::fabs(zones[0].radius - 1.75f) < 1e-4f && !zones[0].keepSpriteLight,
+              "BuildRuntimeTablesFromLevelEffects converts Quake origin to meters and emits zone");
+    }
+}
+
+} // namespace
+
+namespace
+{
+
+void TestGroupEditDeltaAndSettingsClipboard()
+{
+    LevelEffect a = MakeDefaultSpriteEmitter(PresetId::SteamJet);
+    a.name = "vent_a";
+    a.origin[0] = 100.0f;
+    a.direction[0] = 1.0f; a.direction[2] = 0.0f;
+    a.spriteFilter = "progs/s_steam.spr";
+    LevelEffect b = MakeDefaultSpriteEmitter(PresetId::SteamJet);
+    b.name = "vent_b";
+    b.origin[0] = -300.0f;
+    b.spriteFilter = "PROGS\\S_Steam.spr";
+    b.smoke.alpha = 0.33f;          // a peer's own tweak that a group edit must keep
+    LevelEffect c = MakeDefaultSpriteEmitter(PresetId::SparksShower);
+    c.spriteFilter = "progs/s_spark.spr";
+
+    Check(LevelEffectsShareGroup(a, b, LevelEffectGroupMode::SameSprite) &&
+              LevelEffectsShareGroup(a, b, LevelEffectGroupMode::SameGroup),
+          "same sprite / same group match normalized sprite filters");
+    Check(!LevelEffectsShareGroup(a, c, LevelEffectGroupMode::SameSprite) &&
+              !LevelEffectsShareGroup(a, c, LevelEffectGroupMode::SameGroup) &&
+              !LevelEffectsShareGroup(a, c, LevelEffectGroupMode::SamePreset) &&
+              LevelEffectsShareGroup(a, c, LevelEffectGroupMode::SameShape),
+          "group modes: group / sprite / preset / shape");
+
+    // Empty group & empty sprite_filter must never group unrelated emitters together.
+    LevelEffect emptyA = MakeDefaultSpriteEmitter(PresetId::SteamJet);
+    LevelEffect emptyB = MakeDefaultSpriteEmitter(PresetId::SteamJet);
+    emptyA.spriteFilter.clear();
+    emptyB.spriteFilter.clear();
+    Check(!LevelEffectsShareGroup(emptyA, emptyB, LevelEffectGroupMode::SameGroup) &&
+              !LevelEffectsShareGroup(emptyA, emptyB, LevelEffectGroupMode::SameSprite) &&
+              LevelEffectsShareGroup(emptyA, emptyA, LevelEffectGroupMode::SameGroup),
+          "empty group and empty sprite_filter do not match peers but match self");
+
+    // Explicit group tag matching (case-insensitive), YAML round-trip, and per-instance delta isolation.
+    LevelEffect g1 = emptyA;
+    LevelEffect g2 = emptyB;
+    g1.group = "misc_particle:PORTAL";
+    g2.group = "misc_particle:portal";
+    LevelEffect g3 = emptyB;
+    g3.group = "misc_particle:ALTAR";
+    Check(LevelEffectsShareGroup(g1, g2, LevelEffectGroupMode::SameGroup) &&
+              !LevelEffectsShareGroup(g1, g3, LevelEffectGroupMode::SameGroup),
+          "explicit group tags match case-insensitively");
+
+    std::vector<LevelEffect> parsedGroup;
+    const std::string groupYaml = "start:\n  effects:\n" + RenderLevelEffectEntry(g1, {}, 2u);
+    Check(ParseLevelEffectsYaml(groupYaml, "start", parsedGroup) && parsedGroup.size() == 1u &&
+              parsedGroup[0].group == "misc_particle:PORTAL",
+          "group tag round-trips through YAML");
+
+    LevelEffect gBefore = g1;
+    g1.group = "misc_particle:JUMPPAD";
+    Check(ComputeLevelEffectDelta(gBefore, g1).empty(),
+          "editing group tag stays per-instance and does not propagate to peers");
+
+    // Edit the selected one: only the changed fields travel to the peer.
+    LevelEffect before = a;
+    a.gpu.enabled = true;
+    a.gpu.spawnRate = 64.0f;
+    a.heatHaze = true;
+    a.origin[1] = 55.0f;           // per-instance: never propagated
+    LevelEffectFieldDelta delta = ComputeLevelEffectDelta(before, a);
+    LevelEffect peer = b;
+    ApplyLevelEffectDelta(peer, delta);
+    Check(peer.gpu.enabled && std::fabs(peer.gpu.spawnRate - 64.0f) < 1e-4f && peer.heatHaze,
+          "group delta carries the edited fields");
+    Check(std::fabs(peer.smoke.alpha - 0.33f) < 1e-4f && std::fabs(peer.origin[0] + 300.0f) < 1e-4f &&
+              std::fabs(peer.origin[1]) < 1e-4f && peer.name == "vent_b" &&
+              peer.spriteFilter == "PROGS\\S_Steam.spr",
+          "group delta keeps the peer's own settings and per-instance fields");
+
+    // Turning a written-only-when-set key off must travel too.
+    before = a;
+    a.heatHaze = false;
+    a.enabled = false;
+    ApplyLevelEffectDelta(peer, ComputeLevelEffectDelta(before, a));
+    Check(!peer.heatHaze && !peer.enabled, "omitted-default keys (heat_haze, enabled) propagate when cleared");
+
+    // A preset change resets the layers first, then later refinements still apply.
+    before = a;
+    ApplyPresetToLevelEffect(a, PresetId::FireEmbers);
+    a.gpu.spawnRate = 7.0f;
+    ApplyLevelEffectDelta(peer, ComputeLevelEffectDelta(before, a));
+    Check(peer.preset == PresetId::FireEmbers && std::fabs(peer.gpu.spawnRate - 7.0f) < 1e-4f &&
+              peer.smoke.color[0] == a.smoke.color[0],
+          "preset delta applies before its refinements");
+
+    // Position-only edits produce no delta.
+    before = a;
+    a.origin[2] += 40.0f;
+    a.direction[1] = 1.0f;
+    Check(ComputeLevelEffectDelta(before, a).empty(), "moving or rotating an effect is not a group edit");
+
+    // Settings clipboard keeps the target's identity.
+    LevelEffect dst = c;
+    dst.name = "spark_1";
+    dst.group = "misc_spark";
+    dst.origin[0] = 9.0f;
+    dst.enabled = true;
+    CopyLevelEffectSettings(dst, a);
+    Check(dst.name == "spark_1" && dst.group == "misc_spark" &&
+              std::fabs(dst.origin[0] - 9.0f) < 1e-4f &&
+              dst.spriteFilter == "progs/s_spark.spr" && dst.enabled &&
+              dst.preset == a.preset && dst.gpu == a.gpu && dst.smoke == a.smoke,
+          "paste settings copies the layers and keeps name/group/position/filter/enabled");
+
+    // Glow Orb preset + coreWhiteness round-trip & group delta.
+    LevelEffect orb = MakeDefaultSpriteEmitter(PresetId::MagicOrbs);
+    const GpuLayer orbGpu = ToGpuLayer(orb.gpu);
+    Check(orb.gpu.renderMode == QR_GPU_PARTICLE_RENDER_GLOW_ORB &&
+              std::fabs(orb.gpu.coreWhiteness) < 1e-4f &&
+              std::fabs(orbGpu.burst.coreColorPreserve - 1.0f) < 1e-4f &&
+              std::fabs(FromGpuLayer(orbGpu).coreWhiteness) < 1e-4f,
+          "MagicOrbs preset uses Glow Orb and preserves pure core color");
+
+    std::vector<LevelEffect> parsedOrbs;
+    const std::string orbYaml = "start:\n  effects:\n" + RenderLevelEffectEntry(orb, {}, 2u);
+    Check(ParseLevelEffectsYaml(orbYaml, "start", parsedOrbs) && parsedOrbs.size() == 1u &&
+              parsedOrbs[0].preset == PresetId::MagicOrbs &&
+              parsedOrbs[0].gpu.renderMode == QR_GPU_PARTICLE_RENDER_GLOW_ORB &&
+              std::fabs(parsedOrbs[0].gpu.coreWhiteness) < 1e-4f,
+          "YAML round-trip preserves MagicOrbs preset, glow_orb mode, and gpu_core_whiteness");
+
+    LevelEffect orbPeer = orb;
+    LevelEffect orbBefore = orb;
+    orb.gpu.coreWhiteness = 1.0f;
+    ApplyLevelEffectDelta(orbPeer, ComputeLevelEffectDelta(orbBefore, orb));
+    Check(std::fabs(orbPeer.gpu.coreWhiteness - 1.0f) < 1e-4f,
+          "omitted-default gpu_core_whiteness=1 propagates in group edit");
+
+    // Multi-layer GPU emitter sharing one curl vector field + YAML round-trip.
+    LevelEffect layered = MakeDefaultSpriteEmitter(PresetId::MagicOrbs);
+    layered.syncToSource = true;
+    layered.gpu.curl = true;
+    GpuEmitterSpec layer2 = layered.gpu;
+    layer2.renderMode = QR_GPU_PARTICLE_RENDER_SPARK;
+    layer2.spawnRate = 25.0f;
+    layer2.curl = false;
+    layered.extraGpuLayers.push_back(layer2);
+    const std::string layeredYaml = "start:\n  effects:\n" + RenderLevelEffectEntry(layered, {}, 2u);
+    std::vector<LevelEffect> parsedLayered;
+    Check(ParseLevelEffectsYaml(layeredYaml, "start", parsedLayered) && parsedLayered.size() == 1u &&
+              parsedLayered[0].GpuLayerCount() == 2u &&
+              parsedLayered[0].extraGpuLayers[0].renderMode == QR_GPU_PARTICLE_RENDER_SPARK &&
+              std::fabs(parsedLayered[0].extraGpuLayers[0].spawnRate - 25.0f) < 1e-4f,
+          "multi-layer GPU emitter round-trips through YAML");
+
+    std::vector<CustomEmitter> ceList;
+    std::vector<SuppressionZone> zones;
+    BuildRuntimeTablesFromLevelEffects(parsedLayered, ceList, zones);
+    Runtime rtLayered;
+    rtLayered.SetCustomEmitters(ceList);
+    rtLayered.SetTables({}, {}, zones);
+    rtLayered.SetIgnoreSourceSync(true);
+    rtLayered.Step(1.0, 0.05f, false, kCam, nullptr, 0);
+    std::vector<QrParticleEmitterInfo> gpuEm;
+    std::vector<QrVectorFieldVolume> gpuFields;
+    rtLayered.CollectGpu(gpuEm, gpuFields);
+    Check(gpuEm.size() == 2u && gpuEm[0].uniqueID != gpuEm[1].uniqueID && gpuFields.size() == 1u,
+          "multi-layer emitter outputs 2 GPU emitters sharing 1 vector field");
+
+    // Source activation sync: dormant until ObserveClassicParticle fires inside suppressRadius.
+    Runtime rtSync;
+    rtSync.SetCustomEmitters(ceList);
+    rtSync.SetTables({}, {}, zones);
+    rtSync.Step(1.0, 0.05f, false, kCam, nullptr, 0);
+    rtSync.CollectGpu(gpuEm, gpuFields);
+    Check(gpuEm.empty() && gpuFields.empty(),
+          "syncToSource emitter stays dormant until source particle/sprite is active");
+
+    const float hitOrigin[3] = {0.1f, 0.0f, 0.0f};
+    Check(rtSync.ObserveClassicParticle(1.1, hitOrigin),
+          "ObserveClassicParticle suppresses classic particle inside suppressRadius");
+    rtSync.Step(1.1, 0.05f, false, kCam, nullptr, 0);
+    rtSync.CollectGpu(gpuEm, gpuFields);
+    Check(gpuEm.size() == 2u && gpuFields.size() == 1u,
+          "ObserveClassicParticle wakes syncToSource emitter");
+
+    rtSync.Step(2.5, 0.05f, false, kCam, nullptr, 0);
+    rtSync.CollectGpu(gpuEm, gpuFields);
+    Check(gpuEm.empty(),
+          "syncToSource emitter goes dormant again after sourceHoldSeconds");
+
+    // Muting Layer 0 while Layer 1 is active preserves shared curl field in YAML and CollectGpu.
+    LevelEffect mutedLayer0 = layered;
+    mutedLayer0.gpu.enabled = false;
+    const std::string mutedYaml = "start:\n  effects:\n" + RenderLevelEffectEntry(mutedLayer0, {}, 2u);
+    std::vector<LevelEffect> parsedMuted;
+    Check(ParseLevelEffectsYaml(mutedYaml, "start", parsedMuted) && parsedMuted.size() == 1u &&
+              !parsedMuted[0].gpu.enabled && parsedMuted[0].gpu.curl &&
+              parsedMuted[0].GpuLayerCount() == 2u && parsedMuted[0].extraGpuLayers[0].enabled,
+          "muting Layer 0 while Layer 1 is active preserves shared curl field through YAML");
+    BuildRuntimeTablesFromLevelEffects(parsedMuted, ceList, zones);
+    rtLayered.SetCustomEmitters(ceList);
+    rtLayered.SetTables({}, {}, zones);
+    rtLayered.Step(1.0, 0.05f, false, kCam, nullptr, 0);
+    rtLayered.CollectGpu(gpuEm, gpuFields);
+    Check(gpuEm.size() == 1u && gpuFields.size() == 1u,
+          "muted Layer 0 still emits Layer 1 and shared vector field");
+
+    // Resetting extraGpuLayers[0].coreWhiteness to 1.0 propagates in group edit.
+    LevelEffect layerResetPeer = layered;
+    LevelEffect layerResetBefore = layered;
+    layered.extraGpuLayers[0].coreWhiteness = 1.0f;
+    ApplyLevelEffectDelta(layerResetPeer, ComputeLevelEffectDelta(layerResetBefore, layered));
+    Check(std::fabs(layerResetPeer.extraGpuLayers[0].coreWhiteness - 1.0f) < 1e-4f,
+          "omitted-default gpu2_core_whiteness=1 propagates in group edit");
+
+    // Shared curl / vector_fields propagates to every extra GPU layer in BuildRuntimeTablesFromLevelEffects.
+    LevelEffect sharedVfFx = layered;
+    sharedVfFx.gpu.curl = true;
+    sharedVfFx.gpu.flags &= ~QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT;
+    sharedVfFx.extraGpuLayers[0].flags &= ~QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT;
+    BuildRuntimeTablesFromLevelEffects({sharedVfFx}, ceList, zones);
+    rtLayered.SetCustomEmitters(ceList);
+    rtLayered.SetTables({}, {}, zones);
+    rtLayered.Step(1.0, 0.05f, false, kCam, nullptr, 0);
+    rtLayered.CollectGpu(gpuEm, gpuFields);
+    Check(gpuEm.size() == 2u && gpuFields.size() == 1u &&
+              (gpuEm[0].burst.flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT) != 0u &&
+              (gpuEm[1].burst.flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT) != 0u,
+          "shared curl propagates vector_fields flag to every GPU layer");
+
+    sharedVfFx.gpu.curl = false;
+    BuildRuntimeTablesFromLevelEffects({sharedVfFx}, ceList, zones);
+    rtLayered.SetCustomEmitters(ceList);
+    rtLayered.SetTables({}, {}, zones);
+    rtLayered.Step(1.0, 0.05f, false, kCam, nullptr, 0);
+    rtLayered.CollectGpu(gpuEm, gpuFields);
+    Check(gpuEm.size() == 2u && gpuFields.empty() &&
+              (gpuEm[0].burst.flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT) == 0u &&
+              (gpuEm[1].burst.flags & QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT) == 0u,
+          "disabling shared curl clears vector_fields flag on every GPU layer");
+}
+
 } // namespace
 
 int main()
 {
+    TestGroupEditDeltaAndSettingsClipboard();
     TestRulesAndOverrides();
     TestPuffStreamNozzle();
     TestIdReuse();
@@ -401,6 +763,8 @@ int main()
     TestDirectionFallback();
     TestSmokeSimulation();
     TestGpuRouting();
+    TestSuppressionZonesAndBirthTracking();
+    TestLevelEffectsYamlAndRuntimeTables();
 
     if (g_failures != 0)
     {

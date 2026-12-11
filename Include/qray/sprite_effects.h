@@ -102,6 +102,7 @@ enum class PresetId : uint32_t
     WaterBubbles,
     MagicMist,
     SteamDroplets,
+    MagicOrbs,
     Count
 };
 
@@ -142,8 +143,9 @@ struct GpuLayer
 
 struct EffectPreset
 {
-    SmokeLayer smoke;
-    GpuLayer   gpu;
+    SmokeLayer            smoke;
+    GpuLayer              gpu;
+    std::vector<GpuLayer> extraGpu;
 };
 
 struct SpriteRule
@@ -170,6 +172,17 @@ struct SpriteOverride
     float      matchRadius = 0.5f;      // m
 };
 
+// A map-placed suppression zone (from Level Effects SpriteEmitter): hides matching
+// sprites inside `radius` and continues hiding those instances along their flight.
+struct SuppressionZone
+{
+    Vec3        origin = {};
+    float       radius = 1.5f;          // m
+    std::string spriteFilter;           // normalized path/substring; empty matches any sprite in radius
+    bool        keepSpriteLight = true;
+    bool        enabled = true;
+};
+
 struct CustomEmitter
 {
     uint64_t     uniqueID = 0;
@@ -177,6 +190,11 @@ struct CustomEmitter
     Vec3         direction = {0.0f, 0.0f, 1.0f};
     uint32_t     cluster = 0;
     bool         enabled = true;
+    bool         syncToSource = false;
+    float        sourceHoldSeconds = 0.75f;
+    float        suppressRadius = 0.0f; // m
+    std::string  spriteFilter;          // normalized path/substring; empty matches any sprite or classic particle
+    bool         hideClassicParticles = true;
     float        sizeScale = 1.0f;
     EffectPreset effect;
 };
@@ -325,6 +343,19 @@ inline EffectPreset BuiltInPreset(PresetId id)
         setColor(b.colorStart, 0.75f, 0.85f, 0.95f, 0.9f);
         setColor(b.colorEnd, 0.75f, 0.85f, 0.95f, 0.5f);
         break;
+    case PresetId::MagicOrbs:
+        p.gpu.enabled = true;
+        p.gpu.spawnRate = 14.0f;
+        p.gpu.curl = true;
+        b.coneHalfAngleRadians = 0.7f; b.originJitterRadius = 0.08f;
+        b.speedMin = 0.5f; b.speedMax = 1.8f; b.sizeStartMin = 0.032f; b.sizeStartMax = 0.055f; b.sizeEndScale = 0.25f;
+        b.lifetimeMin = 1.0f; b.lifetimeMax = 2.0f; b.gravityScale = -0.15f; b.drag = 0.8f; b.emission = 1.8f;
+        b.renderMode = QR_GPU_PARTICLE_RENDER_GLOW_ORB;
+        b.flags = QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT | QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT;
+        b.coreColorPreserve = 1.0f;
+        setColor(b.colorStart, 1.0f, 0.08f, 0.06f, 0.95f);
+        setColor(b.colorEnd, 0.75f, 0.02f, 0.02f, 0.0f);
+        break;
     default:
         break;
     }
@@ -338,56 +369,194 @@ public:
 
     void SetRules(std::vector<SpriteRule> rules, std::vector<SpriteOverride> overrides)
     {
-        auto table = std::make_unique<Table>();
-        for (SpriteRule &r : rules)
-        {
-            r.asset = Normalize(r.asset.c_str());
-            table->rules[r.asset] = r;
-        }
-        for (SpriteOverride &o : overrides)
-        {
-            o.settings.asset = Normalize(o.settings.asset.c_str());
-            table->overrides.push_back(o);
-        }
-        Publish(std::move(table));
+        const Table *cur = table_.load(std::memory_order_acquire);
+        PublishTable(std::move(rules), std::move(overrides), cur ? cur->zones : std::vector<SuppressionZone>{});
     }
 
-    void SetCustomEmitters(std::vector<CustomEmitter> emitters) { customs_ = std::move(emitters); }
+    void SetSuppressionZones(std::vector<SuppressionZone> zones)
+    {
+        std::vector<SpriteRule> rules;
+        std::vector<SpriteOverride> overrides;
+        if (const Table *cur = table_.load(std::memory_order_acquire))
+        {
+            rules.reserve(cur->rules.size());
+            for (const auto &kv : cur->rules)
+            {
+                rules.push_back(kv.second);
+            }
+            overrides = cur->overrides;
+        }
+        PublishTable(std::move(rules), std::move(overrides), std::move(zones));
+        ClearBornHidden();
+    }
+
+    void SetTables(std::vector<SpriteRule> rules, std::vector<SpriteOverride> overrides,
+                   std::vector<SuppressionZone> zones)
+    {
+        PublishTable(std::move(rules), std::move(overrides), std::move(zones));
+        ClearBornHidden();
+    }
+
+    void SetCustomEmitters(std::vector<CustomEmitter> emitters)
+    {
+        customs_ = std::move(emitters);
+        for (CustomEmitter &ce : customs_)
+        {
+            ce.spriteFilter = Normalize(ce.spriteFilter.c_str());
+        }
+    }
     void SetHostCallbacks(const HostCallbacks &cb) { host_ = cb; }
     // An editor that holds the game still keeps the puff streams it has found running: no
     // new puffs are born, so without this every nozzle would stop after the hold time.
     void SetHoldNozzles(bool hold) { holdNozzles_ = hold; }
+    // Editor previews have no live QuakeC server spawning map particles/sprites, so ignore syncToSource.
+    void SetIgnoreSourceSync(bool ignore) { ignoreSourceSync_ = ignore; }
+
+    // Called from host classic particle spawners (e.g. svc_particle / misc_particle) to wake
+    // matching syncToSource emitters and optionally suppress classic particles inside suppressRadius.
+    bool ObserveClassicParticle(double simTime, const float originMeters[3])
+    {
+        if (!originMeters)
+        {
+            return false;
+        }
+        const Vec3 pos = FromArray(originMeters);
+        bool hide = false;
+        for (const CustomEmitter &ce : customs_)
+        {
+            if (!ce.enabled || ce.suppressRadius <= 0.0f || !ce.spriteFilter.empty())
+            {
+                continue;
+            }
+            const Vec3 d = pos - ce.origin;
+            if (Dot(d, d) <= ce.suppressRadius * ce.suppressRadius)
+            {
+                customLastActivity_[ce.uniqueID] = simTime;
+                if (ce.hideClassicParticles)
+                {
+                    hide = true;
+                }
+            }
+        }
+        if (!hide)
+        {
+            if (const Table *t = table_.load(std::memory_order_acquire))
+            {
+                for (const SuppressionZone &z : t->zones)
+                {
+                    if (!z.enabled || z.radius <= 0.0f || !z.spriteFilter.empty())
+                    {
+                        continue;
+                    }
+                    const Vec3 d = pos - z.origin;
+                    if (Dot(d, d) <= z.radius * z.radius)
+                    {
+                        hide = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return hide;
+    }
 
     // ---- lock-free read, callable from the parallel entity draw tasks ----
 
-    bool ShouldHide(const char *asset, const float origin[3], bool *outKeepLight = nullptr) const
+    bool ShouldHide(const char *asset, uint64_t instanceId, const float origin[3],
+                    bool *outKeepLight = nullptr) const
     {
-        const Table *t = table_.load(std::memory_order_acquire);
         if (outKeepLight)
         {
             *outKeepLight = false;
         }
-        if (!t)
+        const Table *t = table_.load(std::memory_order_acquire);
+        if (!t || !origin)
         {
             return false;
         }
+        const std::string key = Normalize(asset);
+        const Vec3 pos = FromArray(origin);
         SpriteRule cfg;
-        if (!Resolve(*t, Normalize(asset), FromArray(origin), cfg) || !cfg.enabled || !cfg.hideSprite)
+        if (Resolve(*t, key, pos, cfg) && cfg.enabled && cfg.hideSprite)
         {
-            return false;
+            if (outKeepLight)
+            {
+                *outKeepLight = cfg.keepSpriteLight;
+            }
+            return true;
         }
-        if (outKeepLight)
+        bool zoneKeepLight = true;
+        if (MatchZone(*t, key, pos, zoneKeepLight) ||
+            (instanceId != 0 && FindBornHidden(instanceId, pos, zoneKeepLight)))
         {
-            *outKeepLight = cfg.keepSpriteLight;
+            if (outKeepLight)
+            {
+                *outKeepLight = zoneKeepLight;
+            }
+            return true;
         }
-        return true;
+        return false;
+    }
+
+    bool ShouldHide(const char *asset, const float origin[3], bool *outKeepLight = nullptr) const
+    {
+        return ShouldHide(asset, 0u, origin, outKeepLight);
     }
 
     bool HasRuleFor(const char *asset, const float origin[3]) const
     {
         const Table *t = table_.load(std::memory_order_acquire);
+        if (!t)
+        {
+            return false;
+        }
+        const std::string key = Normalize(asset);
+        const Vec3 pos = FromArray(origin);
         SpriteRule cfg;
-        return t && Resolve(*t, Normalize(asset), FromArray(origin), cfg) && cfg.enabled;
+        if (Resolve(*t, key, pos, cfg) && cfg.enabled)
+        {
+            return true;
+        }
+        for (const CustomEmitter &ce : customs_)
+        {
+            if (!ce.enabled || !ce.syncToSource || ce.suppressRadius <= 0.0f ||
+                !MatchesFilter(key, ce.spriteFilter))
+            {
+                continue;
+            }
+            const Vec3 d = pos - ce.origin;
+            if (Dot(d, d) <= ce.suppressRadius * ce.suppressRadius)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool HasActiveEffects() const
+    {
+        if (!puffs_.empty() || !nozzles_.empty() || !continuous_.empty())
+        {
+            return true;
+        }
+        for (const CustomEmitter &ce : customs_)
+        {
+            if (ce.enabled)
+            {
+                return true;
+            }
+        }
+        const Table *t = table_.load(std::memory_order_acquire);
+        if (!t)
+        {
+            return false;
+        }
+        if (!t->rules.empty() || !t->overrides.empty())
+        {
+            return true;
+        }
+        return std::any_of(t->zones.begin(), t->zones.end(),
+                           [](const SuppressionZone &z) { return z.enabled && z.radius > 0.0f; });
     }
 
     void Reset()
@@ -399,6 +568,8 @@ public:
         pendingBursts_.clear();
         sites_.clear();
         customAccum_.clear();
+        customLastActivity_.clear();
+        PublishBornHidden(std::vector<BornHiddenEntry>{});
     }
 
     // ---- one frame ----
@@ -429,6 +600,7 @@ public:
         EmitAll(simTime, dtc);
         AdvancePuffs(dtc);
         BuildSites(simTime);
+        RebuildBornHiddenSnapshot();
     }
 
     // ---- outputs ----
@@ -496,15 +668,44 @@ public:
         std::vector<Source> sources;
         GatherSources(sources);
         std::vector<Cand> cands;
+        auto hasAnyGpu = [](const EffectPreset &fx) {
+            if (fx.gpu.enabled || fx.gpu.curl)
+            {
+                return true;
+            }
+            for (const GpuLayer &g : fx.extraGpu)
+            {
+                if (g.enabled)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
         for (const Source &s : sources)
         {
-            if (s.effect.gpu.enabled || s.effect.gpu.curl)
+            if (hasAnyGpu(s.effect))
             {
                 const Vec3 d = s.origin - cam_;
                 cands.push_back({Dot(d, d), &s});
             }
         }
         std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.d2 < b.d2; });
+
+        auto hasEnabledGpuLayer = [](const EffectPreset &fx) {
+            if (fx.gpu.enabled && fx.gpu.spawnRate > 0.0f)
+            {
+                return true;
+            }
+            for (const GpuLayer &g : fx.extraGpu)
+            {
+                if (g.enabled && g.spawnRate > 0.0f)
+                {
+                    return true;
+                }
+            }
+            return false;
+        };
 
         for (const Cand &c : cands)
         {
@@ -515,10 +716,24 @@ public:
                 e.uniqueID = s.uniqueId;
                 e.spawnRate = s.effect.gpu.spawnRate;
                 e.lightStyleIndex = QR_PARTICLE_NO_LIGHT_STYLE;
-                e.burst = FillBurst(s, 1u);
+                e.burst = FillBurstFromLayer(s, s.effect.gpu, 1u);
                 emitters.push_back(e);
             }
-            if (s.effect.gpu.curl && fields.size() < QR_MAX_VECTOR_FIELD_VOLUMES)
+            for (size_t li = 0; li < s.effect.extraGpu.size() && emitters.size() < kMaxGpuEmitters; ++li)
+            {
+                const GpuLayer &g = s.effect.extraGpu[li];
+                if (!g.enabled || g.spawnRate <= 0.0f)
+                {
+                    continue;
+                }
+                QrParticleEmitterInfo e = {};
+                e.uniqueID = s.uniqueId | (static_cast<uint64_t>(li + 1u) << 32u);
+                e.spawnRate = g.spawnRate;
+                e.lightStyleIndex = QR_PARTICLE_NO_LIGHT_STYLE;
+                e.burst = FillBurstFromLayer(s, g, 1u);
+                emitters.push_back(e);
+            }
+            if (s.effect.gpu.curl && hasEnabledGpuLayer(s.effect) && fields.size() < QR_MAX_VECTOR_FIELD_VOLUMES)
             {
                 const GpuLayer &g = s.effect.gpu;
                 QrVectorFieldVolume v = {};
@@ -549,9 +764,9 @@ public:
     uint64_t DroppedPuffs() const { return dropped_; }
     void SeedRandom(uint32_t seed) { rng_ = seed ? seed : 1u; }
 
-    // Submits the frame to the instance through the public API: the smoke as
-    // rasterized geometry, then the emitters, the fields and the pending bursts.
-    QrResult Submit(QrInstance instance) const
+    // Submits only the volumetric smoke batches for the frame (useful when another
+    // layer owns particle emitters / vector fields upload and merges CollectGpu()).
+    QrResult SubmitSmoke(QrInstance instance) const
     {
         std::vector<SmokeBatch> batches;
         BuildSmokeBatches(batches);
@@ -579,11 +794,23 @@ public:
                 return r;
             }
         }
+        return QR_SUCCESS;
+    }
+
+    // Submits the frame to the instance through the public API: the smoke as
+    // rasterized geometry, then the emitters and the fields.
+    QrResult Submit(QrInstance instance) const
+    {
+        QrResult r = SubmitSmoke(instance);
+        if (r != QR_SUCCESS)
+        {
+            return r;
+        }
         std::vector<QrParticleEmitterInfo> emitters;
         std::vector<QrVectorFieldVolume> fields;
         CollectGpu(emitters, fields);
-        QrResult r = qrUploadParticleEmitters(instance, static_cast<uint32_t>(emitters.size()),
-                                              emitters.empty() ? nullptr : emitters.data());
+        r = qrUploadParticleEmitters(instance, static_cast<uint32_t>(emitters.size()),
+                                     emitters.empty() ? nullptr : emitters.data());
         if (r != QR_SUCCESS)
         {
             return r;
@@ -597,6 +824,7 @@ private:
     {
         std::unordered_map<std::string, SpriteRule> rules;
         std::vector<SpriteOverride>                 overrides;
+        std::vector<SuppressionZone>                zones;
     };
 
     struct Instance
@@ -609,6 +837,15 @@ private:
         bool     velocityKnown = false;
         bool     fed = false;          // fed a nozzle already
         bool     burstDone = false;
+        bool     bornHidden = false;
+        bool     bornKeepLight = true;
+    };
+
+    struct BornHiddenEntry
+    {
+        uint64_t instanceId = 0;
+        Vec3     lastOrigin = {};
+        bool     keepLight = true;
     };
 
     struct Nozzle
@@ -684,6 +921,80 @@ private:
         return true;
     }
 
+    static bool MatchesFilter(const std::string &assetNorm, const std::string &filterNorm)
+    {
+        return filterNorm.empty() || assetNorm.find(filterNorm) != std::string::npos;
+    }
+
+    static bool MatchZone(const Table &t, const std::string &key, Vec3 origin, bool &outKeepLight)
+    {
+        const SuppressionZone *best = nullptr;
+        float bestD2 = 0.0f;
+        for (const SuppressionZone &z : t.zones)
+        {
+            if (!z.enabled || z.radius <= 0.0f || !MatchesFilter(key, z.spriteFilter))
+            {
+                continue;
+            }
+            const Vec3 d = origin - z.origin;
+            const float d2 = Dot(d, d);
+            if (d2 <= z.radius * z.radius && (!best || d2 < bestD2))
+            {
+                best = &z;
+                bestD2 = d2;
+            }
+        }
+        if (!best)
+        {
+            return false;
+        }
+        outKeepLight = best->keepSpriteLight;
+        return true;
+    }
+
+    bool FindBornHidden(uint64_t instanceId, Vec3 origin, bool &outKeepLight) const
+    {
+        const std::vector<BornHiddenEntry> *entries = bornHidden_.load(std::memory_order_acquire);
+        if (!entries || entries->empty())
+        {
+            return false;
+        }
+        const auto it = std::lower_bound(entries->begin(), entries->end(), instanceId,
+                                         [](const BornHiddenEntry &e, uint64_t id) { return e.instanceId < id; });
+        if (it == entries->end() || it->instanceId != instanceId)
+        {
+            return false;
+        }
+        if (Length(origin - it->lastOrigin) > kRebornJumpMeters)
+        {
+            return false;
+        }
+        outKeepLight = it->keepLight;
+        return true;
+    }
+
+    void PublishTable(std::vector<SpriteRule> rules, std::vector<SpriteOverride> overrides,
+                      std::vector<SuppressionZone> zones)
+    {
+        auto table = std::make_unique<Table>();
+        for (SpriteRule &r : rules)
+        {
+            r.asset = Normalize(r.asset.c_str());
+            table->rules[r.asset] = r;
+        }
+        for (SpriteOverride &o : overrides)
+        {
+            o.settings.asset = Normalize(o.settings.asset.c_str());
+            table->overrides.push_back(o);
+        }
+        for (SuppressionZone &z : zones)
+        {
+            z.spriteFilter = Normalize(z.spriteFilter.c_str());
+            table->zones.push_back(std::move(z));
+        }
+        Publish(std::move(table));
+    }
+
     void Publish(std::unique_ptr<Table> table)
     {
         const Table *fresh = table.get();
@@ -696,6 +1007,42 @@ private:
         {
             retired_.erase(retired_.begin());
         }
+    }
+
+    void PublishBornHidden(std::vector<BornHiddenEntry> entries)
+    {
+        auto snapshot = std::make_unique<std::vector<BornHiddenEntry>>(std::move(entries));
+        const std::vector<BornHiddenEntry> *fresh = snapshot.get();
+        retiredBornHidden_.push_back(std::move(snapshot));
+        bornHidden_.store(fresh, std::memory_order_release);
+        if (retiredBornHidden_.size() > 3)
+        {
+            retiredBornHidden_.erase(retiredBornHidden_.begin());
+        }
+    }
+
+    void ClearBornHidden()
+    {
+        for (auto &kv : instances_)
+        {
+            kv.second.bornHidden = false;
+        }
+        PublishBornHidden(std::vector<BornHiddenEntry>{});
+    }
+
+    void RebuildBornHiddenSnapshot()
+    {
+        std::vector<BornHiddenEntry> entries;
+        for (const auto &kv : instances_)
+        {
+            if (kv.second.bornHidden && kv.second.lastStep == step_)
+            {
+                entries.push_back({kv.first, kv.second.lastOrigin, kv.second.bornKeepLight});
+            }
+        }
+        std::sort(entries.begin(), entries.end(),
+                  [](const BornHiddenEntry &a, const BornHiddenEntry &b) { return a.instanceId < b.instanceId; });
+        PublishBornHidden(std::move(entries));
     }
 
     // ---- frame stages ----
@@ -764,21 +1111,9 @@ private:
         return {0.0f, 0.0f, 1.0f};
     }
 
-    void Observe(const Table &t, double now, const Observation &o)
+    std::unordered_map<uint64_t, Instance>::iterator FindLiveInstance(uint64_t instanceId, Vec3 origin)
     {
-        if (!o.asset || o.alpha <= 0.0f)
-        {
-            return;
-        }
-        const std::string key = Normalize(o.asset);
-        const Vec3 origin = FromArray(o.origin);
-        SpriteRule cfg;
-        if (!Resolve(t, key, origin, cfg) || !cfg.enabled)
-        {
-            return;
-        }
-
-        auto it = instances_.find(o.instanceId);
+        auto it = instances_.find(instanceId);
         // A host may reuse an id for a different sprite (a freed entity slot taken by the
         // next puff): an id that was not seen last step, or that jumped, is a new sprite.
         if (it != instances_.end() &&
@@ -787,57 +1122,121 @@ private:
             instances_.erase(it);
             it = instances_.end();
         }
-        const bool born = it == instances_.end();
-        if (born)
+        return it;
+    }
+
+    Instance &TouchInstance(std::unordered_map<uint64_t, Instance>::iterator it, uint64_t instanceId, Vec3 origin,
+                            double now, const Observation &o, bool inZone, bool zoneKeepLight, bool &outBorn,
+                            bool &outWrapped)
+    {
+        outBorn = (it == instances_.end());
+        if (outBorn)
         {
             Instance fresh;
             fresh.firstOrigin = origin;
             fresh.lastOrigin = origin;
             fresh.lastTime = now;
             fresh.lastFrame = o.frame;
-            it = instances_.emplace(o.instanceId, fresh).first;
+            fresh.bornHidden = inZone;
+            fresh.bornKeepLight = zoneKeepLight;
+            it = instances_.emplace(instanceId, fresh).first;
         }
         Instance &inst = it->second;
-
-        const bool wrapped = !born && o.frame < inst.lastFrame;
+        outWrapped = !outBorn && o.frame < inst.lastFrame;
         ++inst.seen;
         const Vec3 hostVelocity = o.prevDt > 1e-3f ? (origin - FromArray(o.prevOrigin)) * (1.0f / o.prevDt) : Vec3{};
         // A host that copies the new origin into the previous one on a spawn (Quake does) reports
         // a zero velocity for a sprite that is merely new: that is "unknown", not "standing still".
-        if (o.prevDt > 1e-3f && !(born && Length(hostVelocity) < 1e-4f))
+        if (o.prevDt > 1e-3f && !(outBorn && Length(hostVelocity) < 1e-4f))
         {
             inst.velocity = hostVelocity;
             inst.velocityKnown = true;
         }
-        else if (!born && now > inst.lastTime + 1e-4)
+        else if (!outBorn && now > inst.lastTime + 1e-4)
         {
             inst.velocity = (origin - inst.lastOrigin) * static_cast<float>(1.0 / (now - inst.lastTime));
             inst.velocityKnown = true;
+        }
+        if (inZone && inst.bornHidden)
+        {
+            inst.bornKeepLight = zoneKeepLight;
         }
         inst.lastOrigin = origin;
         inst.lastTime = now;
         inst.lastStep = step_;
         inst.lastFrame = o.frame;
+        return inst;
+    }
 
-        Tracking mode = cfg.tracking;
-        if (mode == Tracking::Auto)
+    static Tracking ResolveTrackingMode(const SpriteRule &cfg, const Observation &o, const Instance &inst,
+                                        bool &outUndecided)
+    {
+        outUndecided = false;
+        if (cfg.tracking != Tracking::Auto)
         {
-            if (o.isStatic)
+            return cfg.tracking;
+        }
+        if (o.isStatic)
+        {
+            return Tracking::Continuous;
+        }
+        if (inst.velocityKnown)
+        {
+            return Length(inst.velocity) > kMovingSpeed ? Tracking::PuffStream : Tracking::Continuous;
+        }
+        if (inst.seen >= 3)
+        {
+            return Tracking::Continuous; // never seen moving (a frozen clock measures nothing)
+        }
+        outUndecided = true;
+        return Tracking::Auto;
+    }
+
+    void Observe(const Table &t, double now, const Observation &o)
+    {
+        if (!o.asset || o.alpha <= 0.0f)
+        {
+            return;
+        }
+        const std::string key = Normalize(o.asset);
+        const Vec3 origin = FromArray(o.origin);
+        for (const CustomEmitter &ce : customs_)
+        {
+            if (!ce.enabled || !ce.syncToSource || ce.suppressRadius <= 0.0f ||
+                !MatchesFilter(key, ce.spriteFilter))
             {
-                mode = Tracking::Continuous;
+                continue;
             }
-            else if (inst.velocityKnown)
+            const Vec3 d = origin - ce.origin;
+            if (Dot(d, d) <= ce.suppressRadius * ce.suppressRadius)
             {
-                mode = Length(inst.velocity) > kMovingSpeed ? Tracking::PuffStream : Tracking::Continuous;
+                customLastActivity_[ce.uniqueID] = now;
             }
-            else if (inst.seen >= 3)
-            {
-                mode = Tracking::Continuous; // never seen moving (a frozen clock measures nothing)
-            }
-            else
-            {
-                return; // undecided until the sprite has moved (or stayed) for a frame
-            }
+        }
+        SpriteRule cfg;
+        const bool hasRule = Resolve(t, key, origin, cfg) && cfg.enabled;
+        bool zoneKeepLight = true;
+        const bool inZone = MatchZone(t, key, origin, zoneKeepLight);
+        const auto it = FindLiveInstance(o.instanceId, origin);
+        const bool prevBornHidden = (it != instances_.end()) && it->second.bornHidden;
+        if (!hasRule && !inZone && !prevBornHidden)
+        {
+            return;
+        }
+
+        bool born = false;
+        bool wrapped = false;
+        Instance &inst = TouchInstance(it, o.instanceId, origin, now, o, inZone, zoneKeepLight, born, wrapped);
+        if (!hasRule)
+        {
+            return;
+        }
+
+        bool undecided = false;
+        const Tracking mode = ResolveTrackingMode(cfg, o, inst, undecided);
+        if (undecided)
+        {
+            return; // undecided until the sprite has moved (or stayed) for a frame
         }
 
         const Vec3 dir = ResolveDirection(cfg, o, inst);
@@ -928,10 +1327,14 @@ private:
         }
         for (const CustomEmitter &ce : customs_)
         {
-            if (ce.enabled)
+            if (IsCustomActive(ce, now))
             {
                 float &acc = customAccum_[ce.uniqueID];
                 EmitSmoke(ce.effect.smoke, ce.sizeScale, ce.origin, ce.direction, ce.cluster, acc, dt);
+            }
+            else
+            {
+                customAccum_[ce.uniqueID] = 0.0f;
             }
         }
     }
@@ -1070,9 +1473,9 @@ private:
         }
     }
 
-    static QrParticleBurstInfo FillBurst(const Source &s, uint32_t count)
+    static QrParticleBurstInfo FillBurstFromLayer(const Source &s, const GpuLayer &g, uint32_t count)
     {
-        QrParticleBurstInfo b = s.effect.gpu.burst;
+        QrParticleBurstInfo b = g.burst;
         b.origin.data[0] = s.origin.x; b.origin.data[1] = s.origin.y; b.origin.data[2] = s.origin.z;
         b.direction.data[0] = s.direction.x; b.direction.data[1] = s.direction.y; b.direction.data[2] = s.direction.z;
         b.cluster = s.cluster;
@@ -1080,6 +1483,26 @@ private:
         b.sizeStartMin *= s.sizeScale;
         b.sizeStartMax *= s.sizeScale;
         return b;
+    }
+
+    static QrParticleBurstInfo FillBurst(const Source &s, uint32_t count)
+    {
+        return FillBurstFromLayer(s, s.effect.gpu, count);
+    }
+
+    bool IsCustomActive(const CustomEmitter &ce, double now) const
+    {
+        if (!ce.enabled)
+        {
+            return false;
+        }
+        if (!ce.syncToSource || ignoreSourceSync_)
+        {
+            return true;
+        }
+        const auto it = customLastActivity_.find(ce.uniqueID);
+        return it != customLastActivity_.end() && it->second >= 0.0 &&
+               (now - it->second) <= static_cast<double>(std::max(0.05f, ce.sourceHoldSeconds));
     }
 
     void GatherSources(std::vector<Source> &out) const
@@ -1106,7 +1529,7 @@ private:
         }
         for (const CustomEmitter &ce : customs_)
         {
-            if (!ce.enabled)
+            if (!IsCustomActive(ce, lastNow_))
             {
                 continue;
             }
@@ -1140,7 +1563,7 @@ private:
         {
             Site s;
             s.kind = Site::Custom; s.id = ce.uniqueID; s.origin = ce.origin; s.direction = ce.direction;
-            s.active = ce.enabled;
+            s.active = IsCustomActive(ce, now);
             sites_.push_back(s);
         }
     }
@@ -1151,11 +1574,14 @@ private:
         return 0xFF000000u | (q(b) << 16) | (q(g) << 8) | q(r);
     }
 
-    std::atomic<const Table *>            table_{nullptr};
-    std::vector<std::unique_ptr<Table>>   retired_;
+    std::atomic<const Table *>                            table_{nullptr};
+    std::vector<std::unique_ptr<Table>>                   retired_;
+    std::atomic<const std::vector<BornHiddenEntry> *>     bornHidden_{nullptr};
+    std::vector<std::unique_ptr<std::vector<BornHiddenEntry>>> retiredBornHidden_;
     HostCallbacks                         host_;
     std::vector<CustomEmitter>            customs_;
     std::unordered_map<uint64_t, float>   customAccum_;
+    std::unordered_map<uint64_t, double>  customLastActivity_;
     std::unordered_map<uint64_t, Instance> instances_;
     std::vector<Nozzle>                   nozzles_;
     std::unordered_map<uint64_t, Continuous> continuous_;
@@ -1164,6 +1590,7 @@ private:
     std::vector<Site>                     sites_;
     Vec3                                  cam_;
     bool                                  holdNozzles_ = false;
+    bool                                  ignoreSourceSync_ = false;
     double                                lastNow_ = 0.0;
     uint64_t                              step_ = 0;
     uint64_t                              nozzleCounter_ = 0;

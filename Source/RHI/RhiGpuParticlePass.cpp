@@ -1468,6 +1468,9 @@ void RhiGpuParticlePass::BuildSpawnCommands(const SpawnSubmission *pSpawns, uint
         {
             sc2 |= (1u << 25u);
         }
+        const uint32_t corePreserveQuant =
+            static_cast<uint32_t>(std::lround(std::clamp(b.coreColorPreserve, 0.0f, 1.0f) * 31.0f)) & 0x1Fu;
+        sc2 = (sc2 & ~(0x1Fu << 26u)) | (corePreserveQuant << 26u);
         cmd.stainConfig[2] = std::bit_cast<float>(sc2);
         outTotalSpawn += count;
         remainingMaxLifetime = std::max(remainingMaxLifetime, cmd.lifeAndScale[1] + 0.1f);

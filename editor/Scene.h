@@ -298,6 +298,16 @@ struct EditorAliasInstance
     int32_t decorationIndex = -1;
 };
 
+struct EditorSpriteMarker
+{
+    std::string className;
+    std::string spriteModel; // normalized .spr path if known, else empty
+    std::string groupTag;    // logical source group derived from BSP fields / .spr asset
+    float origin[3] = {};    // Quake map units
+    float direction[3] = { 0.0f, 0.0f, 1.0f };
+    float suggestRadius = 1.5f;
+};
+
 // Radiance per unit of a map light's `light` key, matching RT_FIXUP_LIGHT_INTENSITY: the game
 // divides by rt_elight_normaliz (100), then multiplies by rt_globallight_mult (10), the
 // Quake-to-meter area fix (1 / 0.025^2 = 1600) and rt_brightness (1.0).
@@ -361,6 +371,7 @@ struct EditorScene
     bool bspLightsExtracted = false;
     bool bspLightsMultiplayer = false;
     std::vector<EditorAliasInstance> aliasInstances;
+    std::vector<EditorSpriteMarker> spriteMarkers;
     std::vector<EditorBspNode> nodes;
     EditorWorldClusters worldClusters;
     // The skyflatcolor of gl_sky.c: the average of the sky texture's opaque front-layer
