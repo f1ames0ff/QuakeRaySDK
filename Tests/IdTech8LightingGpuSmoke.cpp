@@ -631,6 +631,17 @@ struct SmokeHarness
         return illum;
     }
 
+    void ComputeMovingEye(uint32_t frameOffset, const float eye[3], float outEye[3]) const
+    {
+        const float dyLinear = (m_eyeStepYLinear != 0.0f)
+            ? m_eyeStepYLinear * float(m_frameCounter - m_linearMotionAnchorFrame)
+            : 0.0f;
+        const bool autoJitter = !m_suppressAutoEyeJitter && m_eyeStepZ == 0.0f && m_eyeStepYLinear == 0.0f;
+        outEye[0] = eye[0] + (autoJitter ? 0.01f * float(frameOffset % 4u) : 0.0f);
+        outEye[1] = eye[1] + m_eyeStepY * float(frameOffset % 2u) + dyLinear;
+        outEye[2] = eye[2] + m_eyeStepZ * float(frameOffset);
+    }
+
     template <typename UploadLightsFn>
     bool RunFramesAndCapture(uint32_t frameCount, const float eye[3],
                              const QrDrawFrameIlluminationParams *pIllum,
@@ -666,16 +677,8 @@ struct SmokeHarness
                 return false;
             }
 
-            const float dyLinear = (m_eyeStepYLinear != 0.0f)
-                ? m_eyeStepYLinear * float(m_frameCounter - m_linearMotionAnchorFrame)
-                : 0.0f;
-            const float movingEye[3] = {
-                eye[0] + ((!m_suppressAutoEyeJitter && m_eyeStepZ == 0.0f && m_eyeStepYLinear == 0.0f)
-                              ? 0.01f * float(i % 4u)
-                              : 0.0f),
-                eye[1] + m_eyeStepY * float(i % 2u) + dyLinear,
-                eye[2] + m_eyeStepZ * float(i),
-            };
+            float movingEye[3] = {};
+            ComputeMovingEye(i, eye, movingEye);
             if (!SubmitFrame(movingEye, pIllum, renderWidth, renderHeight))
             {
                 return false;
@@ -4550,48 +4553,77 @@ bool UploadRoughDielectricPanel(QrInstance instance, QrMaterial mat, uint64_t un
     return CheckQr(qrUploadGeometry(instance, &geom), "upload scenario 18 semi-rough dielectric panel");
 }
 
+bool UploadScenario18bPureEmissiveGeometry(QrInstance instance, QrMaterial whiteMat)
+{
+    const float backPts[4][3] = {
+        { -2.96f, 3.4f, 0.9f },
+        { -2.96f, 4.3f, 0.9f },
+        { -2.96f, 4.3f, 1.8f },
+        { -2.96f, 3.4f, 1.8f },
+    };
+    const float slit0[4][3] = {
+        { -2.95f, 3.68f, 1.0f },
+        { -2.95f, 3.76f, 1.0f },
+        { -2.95f, 3.76f, 1.7f },
+        { -2.95f, 3.68f, 1.7f },
+    };
+    const float slit1[4][3] = {
+        { -2.95f, 3.84f, 1.0f },
+        { -2.95f, 3.92f, 1.0f },
+        { -2.95f, 3.92f, 1.7f },
+        { -2.95f, 3.84f, 1.7f },
+    };
+    const float emissNorm[3] = { 1.0f, 0.0f, 0.0f };
+    const float backCol[3] = { 0.08f, 0.08f, 0.08f };
+    const float emissCol[3] = { 1.0f, 0.10f, 0.05f };
+    const float panelPts[4][3] = {
+        { -2.4f, 6.8f, 0.4f },
+        { 0.2f, 6.8f, 0.4f },
+        { 0.2f, 6.8f, 2.9f },
+        { -2.4f, 6.8f, 2.9f },
+    };
+    const float panelNorm[3] = { 0.0f, -1.0f, 0.0f };
+    return UploadEmissiveDynamicQuad(instance, whiteMat, 0x4000000000018004ull,
+                                     backPts, emissNorm, backCol, 0.0f) &&
+           UploadEmissiveDynamicQuad(instance, whiteMat, 0x4000000000018002ull,
+                                     slit0, emissNorm, emissCol, 34.0f) &&
+           UploadEmissiveDynamicQuad(instance, whiteMat, 0x4000000000018005ull,
+                                     slit1, emissNorm, emissCol, 34.0f) &&
+           UploadRoughDielectricPanel(instance, whiteMat, 0x4000000000018003ull,
+                                      panelPts, panelNorm, 0.40f);
+}
+
+bool VerifyScenario18bPureEmissiveMetrics(const RoiStats &gStats,
+                                           const TemporalDiffStats &gDiff01,
+                                           const TemporalDiffStats &gDiff12,
+                                           const RoiStats &iStats,
+                                           const TemporalDiffStats &iDiff)
+{
+    std::printf(
+        "Scenario 18b (PureNonNEE+RoughSpec): greyLum=%.4f imp=%.2f d01=(%.4f/%.4f) d12=(%.4f/%.4f) | "
+        "indLum=%.4f d=(%.4f/%.4f)\n",
+        gStats.meanLum, gStats.maxImpulseRatio,
+        gDiff01.meanAbsLumDiff, gDiff01.maxAbsLumDiff,
+        gDiff12.meanAbsLumDiff, gDiff12.maxAbsLumDiff,
+        iStats.meanLum, iDiff.meanAbsLumDiff, iDiff.maxAbsLumDiff);
+
+    return Require(gStats.nonFiniteCount == 0u && gStats.meanLum > 0.008 && gStats.maxImpulseRatio < 1.85,
+                   "Scenario 18b pure non-NEE grey composite retains bounce without fireflies") &&
+           Require(gDiff01.meanAbsLumDiff < 0.012 && gDiff12.meanAbsLumDiff < 0.012 &&
+                       gDiff01.maxAbsLumDiff < 0.08 && gDiff12.maxAbsLumDiff < 0.08,
+                   "Scenario 18b grey composite stationary semi-rough spec + GI free of blotches") &&
+           Require(iStats.nonFiniteCount == 0u && iStats.meanLum > 0.006 &&
+                       iDiff.meanAbsLumDiff < 0.010 && iDiff.maxAbsLumDiff < 0.06,
+                   "Scenario 18b indirect non-NEE emissive bounce free of hollow-ring pops");
+}
+
 bool CheckScenario18PureEmissiveBounceAndRoughSpec(SmokeHarness &h, const float eye[3])
 {
     QrDrawFrameIlluminationParams illumGrey = MakeW36FullStackIllum(h, 1u);
     illumGrey.fixedAlbedo = 1.0f;
 
     auto uploadEmissiveOnly = [&](uint32_t) -> bool {
-        const float backPts[4][3] = {
-            { -2.96f, 3.4f, 0.9f },
-            { -2.96f, 4.3f, 0.9f },
-            { -2.96f, 4.3f, 1.8f },
-            { -2.96f, 3.4f, 1.8f },
-        };
-        const float slit0[4][3] = {
-            { -2.95f, 3.68f, 1.0f },
-            { -2.95f, 3.76f, 1.0f },
-            { -2.95f, 3.76f, 1.7f },
-            { -2.95f, 3.68f, 1.7f },
-        };
-        const float slit1[4][3] = {
-            { -2.95f, 3.84f, 1.0f },
-            { -2.95f, 3.92f, 1.0f },
-            { -2.95f, 3.92f, 1.7f },
-            { -2.95f, 3.84f, 1.7f },
-        };
-        const float emissNorm[3] = { 1.0f, 0.0f, 0.0f };
-        const float backCol[3] = { 0.08f, 0.08f, 0.08f };
-        const float emissCol[3] = { 1.0f, 0.10f, 0.05f };
-        const float panelPts[4][3] = {
-            { -2.4f, 6.8f, 0.4f },
-            { 0.2f, 6.8f, 0.4f },
-            { 0.2f, 6.8f, 2.9f },
-            { -2.4f, 6.8f, 2.9f },
-        };
-        const float panelNorm[3] = { 0.0f, -1.0f, 0.0f };
-        return UploadEmissiveDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000018004ull,
-                                         backPts, emissNorm, backCol, 0.0f) &&
-               UploadEmissiveDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000018002ull,
-                                         slit0, emissNorm, emissCol, 34.0f) &&
-               UploadEmissiveDynamicQuad(h.Instance(), h.WhiteMat(), 0x4000000000018005ull,
-                                         slit1, emissNorm, emissCol, 34.0f) &&
-               UploadRoughDielectricPanel(h.Instance(), h.WhiteMat(), 0x4000000000018003ull,
-                                            panelPts, panelNorm, 0.40f);
+        return UploadScenario18bPureEmissiveGeometry(h.Instance(), h.WhiteMat());
     };
 
     h.SetSuppressAutoEyeJitter(true);
@@ -4620,23 +4652,7 @@ bool CheckScenario18PureEmissiveBounceAndRoughSpec(SmokeHarness &h, const float 
     const TemporalDiffStats gDiff12 = AnalyzeTemporalDiffRoi(g1, g2, 160u, 150u, 325u, 310u);
     const RoiStats iStats = AnalyzeRoi(i1, 160u, 150u, 325u, 310u);
     const TemporalDiffStats iDiff = AnalyzeTemporalDiffRoi(i0, i1, 160u, 150u, 325u, 310u);
-
-    std::printf(
-        "Scenario 18b (PureNonNEE+RoughSpec): greyLum=%.4f imp=%.2f d01=(%.4f/%.4f) d12=(%.4f/%.4f) | "
-        "indLum=%.4f d=(%.4f/%.4f)\n",
-        gStats.meanLum, gStats.maxImpulseRatio,
-        gDiff01.meanAbsLumDiff, gDiff01.maxAbsLumDiff,
-        gDiff12.meanAbsLumDiff, gDiff12.maxAbsLumDiff,
-        iStats.meanLum, iDiff.meanAbsLumDiff, iDiff.maxAbsLumDiff);
-
-    return Require(gStats.nonFiniteCount == 0u && gStats.meanLum > 0.008 && gStats.maxImpulseRatio < 1.85,
-                   "Scenario 18b pure non-NEE grey composite retains bounce without fireflies") &&
-           Require(gDiff01.meanAbsLumDiff < 0.012 && gDiff12.meanAbsLumDiff < 0.012 &&
-                       gDiff01.maxAbsLumDiff < 0.08 && gDiff12.maxAbsLumDiff < 0.08,
-                   "Scenario 18b grey composite stationary semi-rough spec + GI free of blotches") &&
-           Require(iStats.nonFiniteCount == 0u && iStats.meanLum > 0.006 &&
-                       iDiff.meanAbsLumDiff < 0.010 && iDiff.maxAbsLumDiff < 0.06,
-                   "Scenario 18b indirect non-NEE emissive bounce free of hollow-ring pops");
+    return VerifyScenario18bPureEmissiveMetrics(gStats, gDiff01, gDiff12, iStats, iDiff);
 }
 
 bool CheckScenario18DarkRoomStyledLightStability(SmokeHarness &h, const float eye[3])
@@ -4693,6 +4709,29 @@ bool CheckScenario18DarkRoomStyledLightStability(SmokeHarness &h, const float ey
                    "Scenario 18c dark-room non-NEE indirect bounce stays temporally smooth");
 }
 
+bool VerifyScenario18CompositeMetrics(const QrLightGridStats &gridStats,
+                                     const RoiStats &compStats,
+                                     const TemporalDiffStats &diffAB,
+                                     const TemporalDiffStats &diffBC)
+{
+    return Require(gridStats.cellsWithTail > 0u && gridStats.tailEntries >= 32u,
+                   "Scenario 18 single grid cell tail pool populated") &&
+           Require(compStats.nonFiniteCount == 0u && compStats.meanLum > 0.02 &&
+                       compStats.maxImpulseRatio < 2.20,
+                   "Scenario 18 composite floor finite and free of impulse spikes") &&
+           Require(diffAB.meanAbsLumDiff < 0.025 && diffBC.meanAbsLumDiff < 0.025 &&
+                       diffAB.maxAbsLumDiff < 0.22 && diffBC.maxAbsLumDiff < 0.22,
+                   "Scenario 18 composite floor temporally stable across frames");
+}
+
+bool VerifyScenario18IndirectMetrics(const RoiStats &indStats, const TemporalDiffStats &indDiff)
+{
+    return Require(indStats.nonFiniteCount == 0u && indStats.meanLum > 0.005 &&
+                       indStats.maxImpulseRatio < 1.80 &&
+                       indDiff.meanAbsLumDiff < 0.018 && indDiff.maxAbsLumDiff < 0.16,
+                   "Scenario 18 indirect emissive bounce smooth without bubble pops");
+}
+
 bool RunScenario18TailPoolDtalSpreadAndEmissiveStability(SmokeHarness &h)
 {
     const float eye[3] = { 0.0f, 0.2f, 1.3f };
@@ -4742,18 +4781,8 @@ bool RunScenario18TailPoolDtalSpreadAndEmissiveStability(SmokeHarness &h)
         indStats.meanLum, indStats.maxImpulseRatio,
         indDiff.meanAbsLumDiff, indDiff.maxAbsLumDiff);
 
-    return Require(gridStats.cellsWithTail > 0u && gridStats.tailEntries >= 32u,
-                   "Scenario 18 single grid cell tail pool populated") &&
-           Require(compStats.nonFiniteCount == 0u && compStats.meanLum > 0.02 &&
-                       compStats.maxImpulseRatio < 2.20,
-                   "Scenario 18 composite floor finite and free of impulse spikes") &&
-           Require(diffAB.meanAbsLumDiff < 0.025 && diffBC.meanAbsLumDiff < 0.025 &&
-                       diffAB.maxAbsLumDiff < 0.22 && diffBC.maxAbsLumDiff < 0.22,
-                   "Scenario 18 composite floor temporally stable across frames") &&
-           Require(indStats.nonFiniteCount == 0u && indStats.meanLum > 0.005 &&
-                       indStats.maxImpulseRatio < 1.80 &&
-                       indDiff.meanAbsLumDiff < 0.018 && indDiff.maxAbsLumDiff < 0.16,
-                   "Scenario 18 indirect emissive bounce smooth without bubble pops") &&
+    return VerifyScenario18CompositeMetrics(gridStats, compStats, diffAB, diffBC) &&
+           VerifyScenario18IndirectMetrics(indStats, indDiff) &&
            CheckScenario18PureEmissiveBounceAndRoughSpec(h, eye) &&
            CheckScenario18DarkRoomStyledLightStability(h, eye) &&
            Require(h.ValidationErrors() == 0u,
@@ -4776,6 +4805,26 @@ bool UpdateMovingCartTransforms(QrInstance instance, uint32_t frameIdx, uint32_t
         }
     }
     return true;
+}
+
+struct Scenario18dRoiLimits
+{
+    double      minLum;
+    double      maxMeanDiff;
+    const char *lumMsg;
+    const char *diffMsg;
+};
+
+bool VerifyScenario18dCartRoi(const RoiStats &stats,
+                              const TemporalDiffStats &d01,
+                              const TemporalDiffStats &d12,
+                              const Scenario18dRoiLimits &limits)
+{
+    return Require(stats.nonFiniteCount == 0u && stats.meanLum > limits.minLum && stats.maxImpulseRatio < 1.85,
+                   limits.lumMsg) &&
+           Require(d01.meanAbsLumDiff < limits.maxMeanDiff && d12.meanAbsLumDiff < limits.maxMeanDiff &&
+                       d01.maxAbsLumDiff < 0.09 && d12.maxAbsLumDiff < 0.09,
+                   limits.diffMsg);
 }
 
 bool CheckScenario18dCartPass(SmokeHarness &h, uint32_t debugFlags, const char *tag)
@@ -4823,16 +4872,20 @@ bool CheckScenario18dCartPass(SmokeHarness &h, uint32_t debugFlags, const char *
                 pillarD01.meanAbsLumDiff, pillarD01.maxAbsLumDiff,
                 pillarD12.meanAbsLumDiff, pillarD12.maxAbsLumDiff);
 
-    return Require(rail.nonFiniteCount == 0u && rail.meanLum > 0.015 && rail.maxImpulseRatio < 1.85,
-                   "Scenario 18d moving cart railing retains bounce without raindrop blotches") &&
-           Require(railD01.meanAbsLumDiff < 0.016 && railD12.meanAbsLumDiff < 0.016 &&
-                       railD01.maxAbsLumDiff < 0.09 && railD12.maxAbsLumDiff < 0.09,
-                   "Scenario 18d moving cart railing stays temporally smooth") &&
-           Require(pillar.nonFiniteCount == 0u && pillar.meanLum > 0.012 && pillar.maxImpulseRatio < 1.85,
-                   "Scenario 18d front-facing moving pillar keeps smooth luminance without mottling") &&
-           Require(pillarD01.meanAbsLumDiff < 0.018 && pillarD12.meanAbsLumDiff < 0.018 &&
-                       pillarD01.maxAbsLumDiff < 0.09 && pillarD12.maxAbsLumDiff < 0.09,
-                   "Scenario 18d front-facing moving pillar preserves temporal history along velocity");
+    static constexpr Scenario18dRoiLimits kRailLimits = {
+        0.015,
+        0.016,
+        "Scenario 18d moving cart railing retains bounce without raindrop blotches",
+        "Scenario 18d moving cart railing stays temporally smooth",
+    };
+    static constexpr Scenario18dRoiLimits kPillarLimits = {
+        0.012,
+        0.018,
+        "Scenario 18d front-facing moving pillar keeps smooth luminance without mottling",
+        "Scenario 18d front-facing moving pillar preserves temporal history along velocity",
+    };
+    return VerifyScenario18dCartRoi(rail, railD01, railD12, kRailLimits) &&
+           VerifyScenario18dCartRoi(pillar, pillarD01, pillarD12, kPillarLimits);
 }
 
 bool RunScenario18dMovingMovableBrushCartStability(SmokeHarness &h)

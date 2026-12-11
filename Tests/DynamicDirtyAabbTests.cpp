@@ -550,7 +550,7 @@ float EvalRoundedDirtyWeight(const float bmin[3], const float bmax[3], const flo
     return 1.0f - (t * t * (3.0f - 2.0f * t));
 }
 
-void TestDirtyLightPolicy()
+void TestDirtyLightPolicyTiers()
 {
     using qray::ClassifyDirtyLightChange;
     using qray::ComputeDirtyLightHalfExtent;
@@ -576,6 +576,18 @@ void TestDirtyLightPolicy()
               medLight.ttlFrames == qray::kDirtyLightTtlModerateFrames,
           "medium-bright local light (power=0.75) flushes probes without cascade-0 lock");
 
+    // 5. Tiny deltas on bright steady lights and non-finite inputs emit nothing.
+    const DirtyLightDecision tinyDelta = ClassifyDirtyLightChange(5.0f, 0.10f, false);
+    const DirtyLightDecision nanInput = ClassifyDirtyLightChange(std::numeric_limits<float>::quiet_NaN(), 1.0f, false);
+    CHECK(!tinyDelta.emit && !nanInput.emit, "tiny deltas and NaN inputs are ignored");
+}
+
+void TestDirtyLightPolicyFlashesAndWeight()
+{
+    using qray::ClassifyDirtyLightChange;
+    using qray::ComputeDirtyLightHalfExtent;
+    using qray::DirtyLightDecision;
+
     // 4. Ramp-tail / bright muzzle flashes / explosions keep full screen-stale + probe flush invalidation.
     const DirtyLightDecision rampTailToggle = ClassifyDirtyLightChange(1.68f, 1.68f, false);
     const DirtyLightDecision flashToggle = ClassifyDirtyLightChange(28.0f, 28.0f, false);
@@ -591,11 +603,6 @@ void TestDirtyLightPolicy()
               flashMove.ttlFrames == qray::kDirtyLightTtlMinorFrames,
           "bright light move keeps mode-2 short screen-stale recovery");
 
-    // 5. Tiny deltas on bright steady lights and non-finite inputs emit nothing.
-    const DirtyLightDecision tinyDelta = ClassifyDirtyLightChange(5.0f, 0.10f, false);
-    const DirtyLightDecision nanInput = ClassifyDirtyLightChange(std::numeric_limits<float>::quiet_NaN(), 1.0f, false);
-    CHECK(!tinyDelta.emit && !nanInput.emit, "tiny deltas and NaN inputs are ignored");
-
     // 6. Smooth rounded-box dirty weight transitions continuously from 1 inside core+pad to 0 outside feather.
     const float bmin[3] = { -1.0f, -1.0f, -1.0f };
     const float bmax[3] = { 1.0f, 1.0f, 1.0f };
@@ -608,6 +615,12 @@ void TestDirtyLightPolicy()
     CHECK(std::fabs(wCore - 1.0f) < 1e-5f && wMid > 0.0f && wMid < 1.0f && wOut == 0.0f,
           "rounded-box dirtyWeight smoothly feathers (core=%.2f mid=%.2f out=%.2f)",
           double(wCore), double(wMid), double(wOut));
+}
+
+void TestDirtyLightPolicy()
+{
+    TestDirtyLightPolicyTiers();
+    TestDirtyLightPolicyFlashesAndWeight();
 }
 
 } // namespace
