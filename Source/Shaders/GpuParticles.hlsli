@@ -24,7 +24,8 @@
 #define GPU_PARTICLE_MODE_DEBRIS_3D     3u
 #define GPU_PARTICLE_MODE_LIQUID        4u
 #define GPU_PARTICLE_MODE_NAIL_3D       5u
-#define GPU_PARTICLE_MODE_COUNT         6u
+#define GPU_PARTICLE_MODE_GLOW_ORB      6u
+#define GPU_PARTICLE_MODE_COUNT         7u
 
 #define GPU_PARTICLE_BUCKET_SPARK           0u
 #define GPU_PARTICLE_BUCKET_BILLBOARD_ALPHA 1u
@@ -359,7 +360,7 @@ uint gpuParticleSelectBucket(uint mode, uint flags)
     {
         return GPU_PARTICLE_BUCKET_SPARK;
     }
-    if (mode == GPU_PARTICLE_MODE_BILLBOARD)
+    if (mode == GPU_PARTICLE_MODE_BILLBOARD || mode == GPU_PARTICLE_MODE_GLOW_ORB)
     {
         return (flags & GPU_PARTICLE_FLAG_ADDITIVE) != 0u
             ? GPU_PARTICLE_BUCKET_BILLBOARD_ADD

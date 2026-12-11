@@ -330,6 +330,9 @@ void main(
 
     const float camDist = length(worldPos - globalUniform.cameraPosition.xyz);
     const float softRange = (flags & GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE) != 0u ? max(curSize * 0.85, 0.08) : 0.0;
+    const uint corePreserveBits = (asuint(p.stainConfig.z) >> 26u) & 0x1Fu;
+    const float coreWhiteness = 1.0 - float(corePreserveBits) / 31.0;
+    const bool isGlowOrb = (p.meta.x & 0xFFu) == GPU_PARTICLE_MODE_GLOW_ORB;
 
     outColor      = col;
     outUv         = uv;
@@ -338,6 +341,6 @@ void main(
     outMeta       = float4(float(liquidKind), float(p.meta.y), p.sizeAndStretch.w, float(p.meta.w & 0xFFFFu));
     outWorldPos   = worldPos;
     outSoftDepth  = float2(camDist, softRange);
-    outLiquidInfo = float4(isResting ? 1.0 : 0.0, lifeFrac, anchorCamDist, 0.0);
+    outLiquidInfo = float4(isResting ? 1.0 : 0.0, lifeFrac, anchorCamDist, coreWhiteness + (isGlowOrb ? 2.0 : 0.0));
     outPosition   = mul(drawPush.viewProj, float4(worldPos, 1.0));
 }

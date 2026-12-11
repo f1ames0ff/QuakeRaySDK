@@ -824,6 +824,7 @@ typedef enum QrGpuParticleRenderMode QR_ENUM_UINT32
     QR_GPU_PARTICLE_RENDER_DEBRIS_3D = 3,
     QR_GPU_PARTICLE_RENDER_LIQUID = 4,
     QR_GPU_PARTICLE_RENDER_NAIL_3D = 5,
+    QR_GPU_PARTICLE_RENDER_GLOW_ORB = 6,
 } QrGpuParticleRenderMode;
 
 typedef enum QrGpuParticleFlagBits
@@ -913,6 +914,7 @@ typedef struct QrParticleBurstInfo
     QrParticleMediumResponse    mediumResponse;
     QrFloat3D                   spawnBoxHalfExtents;    /* meters, axis-aligned half-extents (0 = point/sphere spawn) */
     QrParticleStainParams       stain;
+    float                       coreColorPreserve;      /* 0 = white-hot core (default), 1 = pure saturated core */
 } QrParticleBurstInfo;
 
 typedef struct QrSurfaceStainInfo

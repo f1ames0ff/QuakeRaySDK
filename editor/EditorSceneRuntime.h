@@ -25,6 +25,7 @@
 #include <vector>
 
 #include <qray/qray.h>
+#include <qray/sprite_effects.h>
 
 #include "Assets.h"
 #include "EditorDecorations.h"
@@ -57,6 +58,8 @@ struct EditorLevelApplyResult
     bool hasEffects = false;
     bool hasLocalVolumes = false;
     bool replacedStandardLights = false;
+    // Sprite emitters created on load for map FX markers that had none in the file.
+    size_t generatedMarkerEffects = 0;
     EditorLevelDocument::ReadResult read;
 };
 
@@ -99,6 +102,10 @@ public:
     std::vector<EditorLight> customLights;
     std::vector<EditorLevelEffect> levelEffects;
     bool hasSavedEffects = false;
+    qray::fx::Runtime levelEffectsRuntime;
+    double levelEffectsSimTime = 0.0;
+    std::vector<EditorLevelEffect> syncedLevelEffects;
+    bool levelEffectsCallbacksBound = false;
     std::vector<EditorLocalLightVolume> localLightVolumes;
     bool hasSavedLocalVolumes = false;
     std::vector<EditorEmissiveLight> emissiveLights;
@@ -200,6 +207,9 @@ public:
     QrResult UploadDistortions(QrInstance instance,
                                const std::vector<QrDistortionPrimitive> *extraPrimitives = nullptr) const;
 
+    void SyncLevelEffectsRuntime();
+    void StepAndUploadLevelEffects(QrInstance instance, const float cameraUnits[3],
+                                     float deltaSeconds);
     void UploadParticleSystems(QrInstance instance, const EditorAssetSource &assets,
                                bool force = false, const EditorRuntimeLogFn &log = {});
     void UploadMediumVolumes(QrInstance instance,

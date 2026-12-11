@@ -4480,6 +4480,103 @@ bool TestLevelEffectsYamlAndLavaClustering()
            VerifyLavaHeatEffectClusteringAndPick();
 }
 
+bool TestSpriteMarkerEmittersAutoInit()
+{
+    EditorScene scene;
+    auto addMarker = [&scene](const char *cls, const char *groupTag, float x, float y, float z) {
+        EditorSpriteMarker m;
+        m.className = cls;
+        m.groupTag = groupTag;
+        m.origin[0] = x;
+        m.origin[1] = y;
+        m.origin[2] = z;
+        m.suggestRadius = 0.45f;
+        scene.spriteMarkers.push_back(m);
+    };
+    addMarker("misc_particle", "misc_particle:SKILL/hardskill_particles", 144.0f, -160.0f, 144.0f);
+    addMarker("misc_particle", "misc_particle:SKILL/hardskill_particles", 160.0f, -144.0f, 144.0f); // 22 units from the first one
+    addMarker("misc_spark", "misc_spark", 1776.0f, -944.0f, 98.0f);
+
+    // A saved emitter already owns the spark marker; the two neighbours have nothing yet.
+    std::vector<EditorLevelEffect> effects;
+    EditorLevelEffect saved = qray::fx::MakeDefaultSpriteEmitter(qray::fx::PresetId::SparksShower);
+    saved.name = "saved_spark";
+    saved.origin[0] = 1780.0f;
+    saved.origin[1] = -944.0f;
+    saved.origin[2] = 98.0f;
+    effects.push_back(saved);
+
+    const size_t added = AppendSpriteMarkerEmitters(scene, effects);
+    if (!Check(added == 2 && effects.size() == 3,
+               "auto-init creates one emitter per marker without its own emitter"))
+    {
+        return false;
+    }
+    const std::vector<int32_t> owner = AssignSpriteMarkerEmitters(scene.spriteMarkers, effects);
+    const bool everyOwned = owner.size() == 3 && owner[0] == 1 && owner[1] == 2 && owner[2] == 0;
+    const bool distinctNames = effects[1].name != effects[2].name;
+    const bool sitsOnMarkers = std::fabs(effects[1].origin[0] - 144.0f) < 1e-4f &&
+                               std::fabs(effects[2].origin[0] - 160.0f) < 1e-4f;
+    if (!Check(everyOwned && distinctNames && sitsOnMarkers &&
+                   std::fabs(effects[1].suppressRadius - 0.45f) < 1e-4f &&
+                   effects[1].group == "misc_particle:SKILL/hardskill_particles" &&
+                   effects[2].group == "misc_particle:SKILL/hardskill_particles" &&
+                   effects[0].group == "misc_spark",
+               "adjacent markers each get their own emitter and group tags (including backfill)"))
+    {
+        return false;
+    }
+    return Check(AppendSpriteMarkerEmitters(scene, effects) == 0,
+                 "auto-init is idempotent once every marker has an emitter");
+}
+
+bool TestSpriteEmitterLevelEffectsAndMarkers()
+{
+    EditorLevelEffect fx = qray::fx::MakeDefaultSpriteEmitter(qray::fx::PresetId::FireEmbers);
+    fx.name = "boiler_embers";
+    fx.origin[0] = 160.0f;
+    fx.origin[1] = -80.0f;
+    fx.origin[2] = 48.0f;
+    fx.direction[0] = 0.0f;
+    fx.direction[1] = 1.0f;
+    fx.direction[2] = 0.0f;
+    fx.spriteFilter = "progs/s_dotsml_wht.spr";
+    fx.suppressRadius = 2.0f;
+    fx.keepSpriteLight = false;
+    fx.smoke.alpha = 0.42f;
+    fx.gpu.spawnRate = 33.0f;
+    fx.heatHaze = true;
+    fx.radius = 0.8f;
+    fx.height = 2.5f;
+
+    EditorLevelDocument doc;
+    doc.LoadFromText("ad_swamp:\n  fog:\n    density: 0.01\n");
+    const std::string written =
+        doc.WriteMerged("ad_swamp", EditorLevelSky{}, EditorLevelFog{}, {}, false, { fx }, false);
+    EditorLevelDocument reloaded;
+    reloaded.LoadFromText(written);
+    const EditorLevelDocument::ReadResult res = reloaded.ReadLevel("ad_swamp");
+    if (!Check(res.hasEffects && res.effects.size() == 1 && res.effects[0] == fx,
+               "EditorLevelDocument must round-trip SpriteEmitter cleanly"))
+    {
+        return false;
+    }
+
+    const std::string secondWrite =
+        reloaded.WriteMerged("ad_swamp", EditorLevelSky{}, EditorLevelFog{}, {}, false,
+                             res.effects, false);
+    if (!Check(written == secondWrite, "SpriteEmitter YAML serialization must be idempotent"))
+    {
+        return false;
+    }
+
+    const float rayOrg[3] = { 160.0f, -200.0f, 48.0f };
+    const float rayDir[3] = { 0.0f, 1.0f, 0.0f };
+    float pickDist = 0.0f;
+    return Check(PickEffectVolume(res.effects, rayOrg, rayDir, pickDist) == 0 && pickDist > 0.0f,
+                 "PickEffectVolume must pick SpriteEmitter volumes in viewport");
+}
+
 bool VerifyDisplayFitButtonsAndCombos()
 {
     const ImGuiStyle &style = ImGui::GetStyle();
@@ -9102,6 +9199,8 @@ int main()
         TestAiWorkerProtocolAndVramBudget,
         TestAiModelDownloadSpecsAndSha256,
         TestLevelEffectsYamlAndLavaClustering,
+        TestSpriteEmitterLevelEffectsAndMarkers,
+        TestSpriteMarkerEmittersAutoInit,
         TestRealPlksrUpscaleAdjustmentsAndLiveWorker,
         TestLotusDepthPrepAndDetrend,
         TestEditorGuiSpacingAndButtonFitConsistency,
