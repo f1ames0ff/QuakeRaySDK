@@ -598,34 +598,38 @@ inline const char *RenderModeKeyName(uint32_t mode)
 
 inline uint32_t RenderModeFromName(std::string_view value, uint32_t fallback)
 {
+    struct Alias
+    {
+        const char *name;
+        uint32_t    mode;
+    };
+    static constexpr Alias kAliases[] = {
+        { "spark", QR_GPU_PARTICLE_RENDER_SPARK },
+        { "0", QR_GPU_PARTICLE_RENDER_SPARK },
+        { "billboard", QR_GPU_PARTICLE_RENDER_BILLBOARD },
+        { "1", QR_GPU_PARTICLE_RENDER_BILLBOARD },
+        { "retro_square", QR_GPU_PARTICLE_RENDER_RETRO_SQUARE },
+        { "retro", QR_GPU_PARTICLE_RENDER_RETRO_SQUARE },
+        { "2", QR_GPU_PARTICLE_RENDER_RETRO_SQUARE },
+        { "debris_3d", QR_GPU_PARTICLE_RENDER_DEBRIS_3D },
+        { "debris", QR_GPU_PARTICLE_RENDER_DEBRIS_3D },
+        { "3", QR_GPU_PARTICLE_RENDER_DEBRIS_3D },
+        { "liquid", QR_GPU_PARTICLE_RENDER_LIQUID },
+        { "4", QR_GPU_PARTICLE_RENDER_LIQUID },
+        { "nail_3d", QR_GPU_PARTICLE_RENDER_NAIL_3D },
+        { "nail", QR_GPU_PARTICLE_RENDER_NAIL_3D },
+        { "5", QR_GPU_PARTICLE_RENDER_NAIL_3D },
+        { "glow_orb", QR_GPU_PARTICLE_RENDER_GLOW_ORB },
+        { "orb", QR_GPU_PARTICLE_RENDER_GLOW_ORB },
+        { "6", QR_GPU_PARTICLE_RENDER_GLOW_ORB },
+    };
     const std::string lower = detail::Lowercase(detail::TextOf(value));
-    if (lower == "spark" || lower == "0")
+    for (const Alias &a : kAliases)
     {
-        return QR_GPU_PARTICLE_RENDER_SPARK;
-    }
-    if (lower == "billboard" || lower == "1")
-    {
-        return QR_GPU_PARTICLE_RENDER_BILLBOARD;
-    }
-    if (lower == "retro_square" || lower == "retro" || lower == "2")
-    {
-        return QR_GPU_PARTICLE_RENDER_RETRO_SQUARE;
-    }
-    if (lower == "debris_3d" || lower == "debris" || lower == "3")
-    {
-        return QR_GPU_PARTICLE_RENDER_DEBRIS_3D;
-    }
-    if (lower == "liquid" || lower == "4")
-    {
-        return QR_GPU_PARTICLE_RENDER_LIQUID;
-    }
-    if (lower == "nail_3d" || lower == "nail" || lower == "5")
-    {
-        return QR_GPU_PARTICLE_RENDER_NAIL_3D;
-    }
-    if (lower == "glow_orb" || lower == "orb" || lower == "6")
-    {
-        return QR_GPU_PARTICLE_RENDER_GLOW_ORB;
+        if (lower == a.name)
+        {
+            return a.mode;
+        }
     }
     return fallback;
 }
@@ -1127,6 +1131,80 @@ inline bool ApplyLevelEffectBoolOrMetaField(std::string_view key, std::string_vi
     return false;
 }
 
+inline void RenderSmokeLayerFields(const SmokeEmitterSpec &sm, const std::string &field, bool writeBodyAlways,
+                                   std::string &text)
+{
+    text += field + "smoke_enabled: " + (sm.enabled ? "true\n" : "false\n");
+    if (!sm.enabled && !writeBodyAlways)
+    {
+        return;
+    }
+    text += field + "smoke_color: " + FormatVec3(sm.color) + "\n";
+    text += field + "smoke_alpha: " + FormatFloat(sm.alpha) + "\n";
+    text += field + "smoke_density: " + FormatFloat(sm.density) + "\n";
+    text += field + "smoke_size_start: " + FormatFloat(sm.sizeStart) + "\n";
+    text += field + "smoke_size_end: " + FormatFloat(sm.sizeEnd) + "\n";
+    text += field + "smoke_speed_min: " + FormatFloat(sm.speedMin) + "\n";
+    text += field + "smoke_speed_max: " + FormatFloat(sm.speedMax) + "\n";
+    text += field + "smoke_cone_half_angle: " + FormatFloat(sm.coneHalfAngle) + "\n";
+    text += field + "smoke_lifetime_min: " + FormatFloat(sm.lifetimeMin) + "\n";
+    text += field + "smoke_lifetime_max: " + FormatFloat(sm.lifetimeMax) + "\n";
+    text += field + "smoke_drag: " + FormatFloat(sm.drag) + "\n";
+    text += field + "smoke_buoyancy: " + FormatFloat(sm.buoyancy) + "\n";
+    text += field + "smoke_spawn_rate: " + FormatFloat(sm.spawnRate) + "\n";
+    text += field + "smoke_origin_jitter: " + FormatFloat(sm.originJitter) + "\n";
+    text += field + "smoke_noise: " + FormatVec4(sm.noise) + "\n";
+    text += field + "smoke_look: " + FormatVec4(sm.look) + "\n";
+}
+
+inline void RenderSingleGpuLayerFields(const GpuEmitterSpec &gpu, const std::string &prefix,
+                                       const std::string &field, bool writeBodyAlways, bool writeCurl,
+                                       std::string &text)
+{
+    text += field + prefix + "enabled: " + (gpu.enabled ? "true\n" : "false\n");
+    if (!gpu.enabled && !writeBodyAlways)
+    {
+        return;
+    }
+    text += field + prefix + "spawn_rate: " + FormatFloat(gpu.spawnRate) + "\n";
+    text += field + prefix + "render_mode: " + RenderModeKeyName(gpu.renderMode) + "\n";
+    text += field + prefix + "flags: " + std::to_string(gpu.flags) + "\n";
+    text += field + prefix + "color_start: " + FormatVec4(gpu.colorStart) + "\n";
+    text += field + prefix + "color_end: " + FormatVec4(gpu.colorEnd) + "\n";
+    text += field + prefix + "cone_half_angle: " + FormatFloat(gpu.coneHalfAngle) + "\n";
+    text += field + prefix + "origin_jitter: " + FormatFloat(gpu.originJitter) + "\n";
+    text += field + prefix + "speed_min: " + FormatFloat(gpu.speedMin) + "\n";
+    text += field + prefix + "speed_max: " + FormatFloat(gpu.speedMax) + "\n";
+    text += field + prefix + "size_start_min: " + FormatFloat(gpu.sizeStartMin) + "\n";
+    text += field + prefix + "size_start_max: " + FormatFloat(gpu.sizeStartMax) + "\n";
+    text += field + prefix + "size_end_scale: " + FormatFloat(gpu.sizeEndScale) + "\n";
+    text += field + prefix + "emission: " + FormatFloat(gpu.emission) + "\n";
+    if (std::fabs(gpu.coreWhiteness - 1.0f) > 1e-4f)
+    {
+        text += field + prefix + "core_whiteness: " + FormatFloat(gpu.coreWhiteness) + "\n";
+    }
+    text += field + prefix + "velocity_stretch: " + FormatFloat(gpu.velocityStretch) + "\n";
+    text += field + prefix + "lifetime_min: " + FormatFloat(gpu.lifetimeMin) + "\n";
+    text += field + prefix + "lifetime_max: " + FormatFloat(gpu.lifetimeMax) + "\n";
+    text += field + prefix + "gravity_scale: " + FormatFloat(gpu.gravityScale) + "\n";
+    text += field + prefix + "drag: " + FormatFloat(gpu.drag) + "\n";
+    text += field + prefix + "restitution: " + FormatFloat(gpu.restitution) + "\n";
+    text += field + prefix + "friction: " + FormatFloat(gpu.friction) + "\n";
+    if (!writeCurl)
+    {
+        return;
+    }
+    text += field + prefix + "curl: " + (gpu.curl ? "true\n" : "false\n");
+    if (gpu.curl)
+    {
+        text += field + prefix + "curl_intensity: " + FormatFloat(gpu.curlIntensity) + "\n";
+        text += field + prefix + "curl_max_speed: " + FormatFloat(gpu.curlMaxSpeed) + "\n";
+        text += field + prefix + "curl_frequency: " + FormatFloat(gpu.curlFrequency) + "\n";
+        text += field + prefix + "curl_scroll_speed: " + FormatFloat(gpu.curlScrollSpeed) + "\n";
+        text += field + prefix + "curl_radius: " + FormatFloat(gpu.curlRadius) + "\n";
+    }
+}
+
 inline void RenderSpriteEmitterFields(const LevelEffect &effect, const std::string &field, std::string &text)
 {
     text += field + "direction: " + FormatVec3(effect.direction) + "\n";
@@ -1154,80 +1232,17 @@ inline void RenderSpriteEmitterFields(const LevelEffect &effect, const std::stri
         text += field + "dispersion: " + FormatFloat(effect.dispersion) + "\n";
     }
 
-    const SmokeEmitterSpec &sm = effect.smoke;
-    text += field + "smoke_enabled: " + (sm.enabled ? "true\n" : "false\n");
-    if (sm.enabled || effect.preset == PresetId::None)
-    {
-        text += field + "smoke_color: " + FormatVec3(sm.color) + "\n";
-        text += field + "smoke_alpha: " + FormatFloat(sm.alpha) + "\n";
-        text += field + "smoke_density: " + FormatFloat(sm.density) + "\n";
-        text += field + "smoke_size_start: " + FormatFloat(sm.sizeStart) + "\n";
-        text += field + "smoke_size_end: " + FormatFloat(sm.sizeEnd) + "\n";
-        text += field + "smoke_speed_min: " + FormatFloat(sm.speedMin) + "\n";
-        text += field + "smoke_speed_max: " + FormatFloat(sm.speedMax) + "\n";
-        text += field + "smoke_cone_half_angle: " + FormatFloat(sm.coneHalfAngle) + "\n";
-        text += field + "smoke_lifetime_min: " + FormatFloat(sm.lifetimeMin) + "\n";
-        text += field + "smoke_lifetime_max: " + FormatFloat(sm.lifetimeMax) + "\n";
-        text += field + "smoke_drag: " + FormatFloat(sm.drag) + "\n";
-        text += field + "smoke_buoyancy: " + FormatFloat(sm.buoyancy) + "\n";
-        text += field + "smoke_spawn_rate: " + FormatFloat(sm.spawnRate) + "\n";
-        text += field + "smoke_origin_jitter: " + FormatFloat(sm.originJitter) + "\n";
-        text += field + "smoke_noise: " + FormatVec4(sm.noise) + "\n";
-        text += field + "smoke_look: " + FormatVec4(sm.look) + "\n";
-    }
-
-    auto renderGpuLayer = [&](const GpuEmitterSpec &gpu, const std::string &prefix, bool writeBodyAlways, bool writeCurl) {
-        text += field + prefix + "enabled: " + (gpu.enabled ? "true\n" : "false\n");
-        if (gpu.enabled || writeBodyAlways)
-        {
-            text += field + prefix + "spawn_rate: " + FormatFloat(gpu.spawnRate) + "\n";
-            text += field + prefix + "render_mode: " + RenderModeKeyName(gpu.renderMode) + "\n";
-            text += field + prefix + "flags: " + std::to_string(gpu.flags) + "\n";
-            text += field + prefix + "color_start: " + FormatVec4(gpu.colorStart) + "\n";
-            text += field + prefix + "color_end: " + FormatVec4(gpu.colorEnd) + "\n";
-            text += field + prefix + "cone_half_angle: " + FormatFloat(gpu.coneHalfAngle) + "\n";
-            text += field + prefix + "origin_jitter: " + FormatFloat(gpu.originJitter) + "\n";
-            text += field + prefix + "speed_min: " + FormatFloat(gpu.speedMin) + "\n";
-            text += field + prefix + "speed_max: " + FormatFloat(gpu.speedMax) + "\n";
-            text += field + prefix + "size_start_min: " + FormatFloat(gpu.sizeStartMin) + "\n";
-            text += field + prefix + "size_start_max: " + FormatFloat(gpu.sizeStartMax) + "\n";
-            text += field + prefix + "size_end_scale: " + FormatFloat(gpu.sizeEndScale) + "\n";
-            text += field + prefix + "emission: " + FormatFloat(gpu.emission) + "\n";
-            if (std::fabs(gpu.coreWhiteness - 1.0f) > 1e-4f)
-            {
-                text += field + prefix + "core_whiteness: " + FormatFloat(gpu.coreWhiteness) + "\n";
-            }
-            text += field + prefix + "velocity_stretch: " + FormatFloat(gpu.velocityStretch) + "\n";
-            text += field + prefix + "lifetime_min: " + FormatFloat(gpu.lifetimeMin) + "\n";
-            text += field + prefix + "lifetime_max: " + FormatFloat(gpu.lifetimeMax) + "\n";
-            text += field + prefix + "gravity_scale: " + FormatFloat(gpu.gravityScale) + "\n";
-            text += field + prefix + "drag: " + FormatFloat(gpu.drag) + "\n";
-            text += field + prefix + "restitution: " + FormatFloat(gpu.restitution) + "\n";
-            text += field + prefix + "friction: " + FormatFloat(gpu.friction) + "\n";
-            if (writeCurl)
-            {
-                text += field + prefix + "curl: " + (gpu.curl ? "true\n" : "false\n");
-                if (gpu.curl)
-                {
-                    text += field + prefix + "curl_intensity: " + FormatFloat(gpu.curlIntensity) + "\n";
-                    text += field + prefix + "curl_max_speed: " + FormatFloat(gpu.curlMaxSpeed) + "\n";
-                    text += field + prefix + "curl_frequency: " + FormatFloat(gpu.curlFrequency) + "\n";
-                    text += field + prefix + "curl_scroll_speed: " + FormatFloat(gpu.curlScrollSpeed) + "\n";
-                    text += field + prefix + "curl_radius: " + FormatFloat(gpu.curlRadius) + "\n";
-                }
-            }
-        }
-    };
-
+    const bool forceWriteGpu = (effect.preset == PresetId::None) || !effect.extraGpuLayers.empty();
+    RenderSmokeLayerFields(effect.smoke, field, effect.preset == PresetId::None, text);
     if (!effect.extraGpuLayers.empty())
     {
         text += field + "gpu_layer_count: " + std::to_string(effect.GpuLayerCount()) + "\n";
     }
-    renderGpuLayer(effect.gpu, "gpu_", effect.preset == PresetId::None || !effect.extraGpuLayers.empty(), true);
+    RenderSingleGpuLayerFields(effect.gpu, "gpu_", field, forceWriteGpu, true, text);
     for (size_t li = 0; li < effect.extraGpuLayers.size(); ++li)
     {
         const std::string prefix = "gpu" + std::to_string(li + 2u) + "_";
-        renderGpuLayer(effect.extraGpuLayers[li], prefix, true, false);
+        RenderSingleGpuLayerFields(effect.extraGpuLayers[li], prefix, field, true, false, text);
     }
 }
 
@@ -1660,6 +1675,48 @@ inline void SplitLines(std::string_view text, std::vector<std::string_view> &out
     }
 }
 
+inline size_t MinSectionChildIndent(const std::vector<std::string_view> &lines, size_t first, size_t secEnd)
+{
+    size_t childIndent = 0;
+    for (size_t k = first; k < secEnd; ++k)
+    {
+        if (KeyOf(lines[k]).empty())
+        {
+            continue;
+        }
+        const size_t ind = LeadingWhitespace(lines[k]);
+        if (childIndent == 0 || ind < childIndent)
+        {
+            childIndent = ind;
+        }
+    }
+    return childIndent == 0 ? 2 : childIndent;
+}
+
+inline bool FindEffectsSubBlock(const std::vector<std::string_view> &lines, size_t first, size_t secEnd,
+                                size_t childIndent, size_t &outFirst, size_t &outLast)
+{
+    for (size_t k = first; k < secEnd; ++k)
+    {
+        if (Lowercase(KeyOf(lines[k])) != "effects" || LeadingWhitespace(lines[k]) != childIndent)
+        {
+            continue;
+        }
+        outFirst = k + 1;
+        outLast = outFirst;
+        while (outLast < secEnd && IsBodyLine(lines[outLast]))
+        {
+            if (LeadingWhitespace(lines[outLast]) <= childIndent && !KeyOf(lines[outLast]).empty())
+            {
+                break;
+            }
+            ++outLast;
+        }
+        return true;
+    }
+    return false;
+}
+
 inline bool FindEffectsBlockRange(const std::vector<std::string_view> &lines, const std::string &targetLevel,
                                   size_t &outFirst, size_t &outLast)
 {
@@ -1675,37 +1732,9 @@ inline bool FindEffectsBlockRange(const std::vector<std::string_view> &lines, co
         {
             ++secEnd;
         }
-        size_t childIndent = 0;
-        for (size_t k = i + 1; k < secEnd; ++k)
+        const size_t childIndent = MinSectionChildIndent(lines, i + 1, secEnd);
+        if (FindEffectsSubBlock(lines, i + 1, secEnd, childIndent, outFirst, outLast))
         {
-            if (KeyOf(lines[k]).empty())
-            {
-                continue;
-            }
-            const size_t ind = LeadingWhitespace(lines[k]);
-            if (childIndent == 0 || ind < childIndent)
-            {
-                childIndent = ind;
-            }
-        }
-        childIndent = childIndent == 0 ? 2 : childIndent;
-        for (size_t k = i + 1; k < secEnd; ++k)
-        {
-            const std::string subKey = Lowercase(KeyOf(lines[k]));
-            if (subKey != "effects" || LeadingWhitespace(lines[k]) != childIndent)
-            {
-                continue;
-            }
-            outFirst = k + 1;
-            outLast = outFirst;
-            while (outLast < secEnd && IsBodyLine(lines[outLast]))
-            {
-                if (LeadingWhitespace(lines[outLast]) <= childIndent && !KeyOf(lines[outLast]).empty())
-                {
-                    break;
-                }
-                ++outLast;
-            }
             return true;
         }
     }

@@ -668,23 +668,9 @@ public:
         std::vector<Source> sources;
         GatherSources(sources);
         std::vector<Cand> cands;
-        auto hasAnyGpu = [](const EffectPreset &fx) {
-            if (fx.gpu.enabled || fx.gpu.curl)
-            {
-                return true;
-            }
-            for (const GpuLayer &g : fx.extraGpu)
-            {
-                if (g.enabled)
-                {
-                    return true;
-                }
-            }
-            return false;
-        };
         for (const Source &s : sources)
         {
-            if (hasAnyGpu(s.effect))
+            if (HasAnyGpuLayer(s.effect))
             {
                 const Vec3 d = s.origin - cam_;
                 cands.push_back({Dot(d, d), &s});
@@ -692,60 +678,13 @@ public:
         }
         std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.d2 < b.d2; });
 
-        auto hasEnabledGpuLayer = [](const EffectPreset &fx) {
-            if (fx.gpu.enabled && fx.gpu.spawnRate > 0.0f)
-            {
-                return true;
-            }
-            for (const GpuLayer &g : fx.extraGpu)
-            {
-                if (g.enabled && g.spawnRate > 0.0f)
-                {
-                    return true;
-                }
-            }
-            return false;
-        };
-
         for (const Cand &c : cands)
         {
             const Source &s = *c.s;
-            if (s.effect.gpu.enabled && s.effect.gpu.spawnRate > 0.0f && emitters.size() < kMaxGpuEmitters)
+            AppendSourceGpuEmitters(s, emitters);
+            if (s.effect.gpu.curl && HasActiveGpuLayer(s.effect) && fields.size() < QR_MAX_VECTOR_FIELD_VOLUMES)
             {
-                QrParticleEmitterInfo e = {};
-                e.uniqueID = s.uniqueId;
-                e.spawnRate = s.effect.gpu.spawnRate;
-                e.lightStyleIndex = QR_PARTICLE_NO_LIGHT_STYLE;
-                e.burst = FillBurstFromLayer(s, s.effect.gpu, 1u);
-                emitters.push_back(e);
-            }
-            for (size_t li = 0; li < s.effect.extraGpu.size() && emitters.size() < kMaxGpuEmitters; ++li)
-            {
-                const GpuLayer &g = s.effect.extraGpu[li];
-                if (!g.enabled || g.spawnRate <= 0.0f)
-                {
-                    continue;
-                }
-                QrParticleEmitterInfo e = {};
-                e.uniqueID = s.uniqueId | (static_cast<uint64_t>(li + 1u) << 32u);
-                e.spawnRate = g.spawnRate;
-                e.lightStyleIndex = QR_PARTICLE_NO_LIGHT_STYLE;
-                e.burst = FillBurstFromLayer(s, g, 1u);
-                emitters.push_back(e);
-            }
-            if (s.effect.gpu.curl && hasEnabledGpuLayer(s.effect) && fields.size() < QR_MAX_VECTOR_FIELD_VOLUMES)
-            {
-                const GpuLayer &g = s.effect.gpu;
-                QrVectorFieldVolume v = {};
-                v.kind = QR_VECTOR_FIELD_KIND_CURL_NOISE;
-                const Vec3 centre = s.origin + s.direction * (g.curlRadius * 0.5f);
-                const float r = g.curlRadius * s.sizeScale;
-                v.worldFromLocal.matrix[0][0] = r; v.worldFromLocal.matrix[1][1] = r; v.worldFromLocal.matrix[2][2] = r;
-                v.worldFromLocal.matrix[0][3] = centre.x; v.worldFromLocal.matrix[1][3] = centre.y;
-                v.worldFromLocal.matrix[2][3] = centre.z;
-                v.intensity = g.curlIntensity; v.maxSpeed = g.curlMaxSpeed; v.tightness = 0.0f; v.edgeFalloff = 0.4f;
-                v.curlFrequency = g.curlFrequency; v.curlScrollSpeed = g.curlScrollSpeed;
-                fields.push_back(v);
+                fields.push_back(BuildCurlFieldVolume(s));
             }
         }
     }
@@ -886,6 +825,61 @@ private:
         uint32_t     cluster = 0;
         EffectPreset effect;
     };
+
+    static bool HasAnyGpuLayer(const EffectPreset &fx)
+    {
+        if (fx.gpu.enabled || fx.gpu.curl)
+        {
+            return true;
+        }
+        return std::any_of(fx.extraGpu.begin(), fx.extraGpu.end(), [](const GpuLayer &g) { return g.enabled; });
+    }
+
+    static bool HasActiveGpuLayer(const EffectPreset &fx)
+    {
+        if (fx.gpu.enabled && fx.gpu.spawnRate > 0.0f)
+        {
+            return true;
+        }
+        return std::any_of(fx.extraGpu.begin(), fx.extraGpu.end(),
+                           [](const GpuLayer &g) { return g.enabled && g.spawnRate > 0.0f; });
+    }
+
+    static void AppendSourceGpuEmitters(const Source &s, std::vector<QrParticleEmitterInfo> &emitters)
+    {
+        auto pushLayer = [&](const GpuLayer &g, uint64_t layerId) {
+            if (!g.enabled || g.spawnRate <= 0.0f || emitters.size() >= kMaxGpuEmitters)
+            {
+                return;
+            }
+            QrParticleEmitterInfo e = {};
+            e.uniqueID = layerId;
+            e.spawnRate = g.spawnRate;
+            e.lightStyleIndex = QR_PARTICLE_NO_LIGHT_STYLE;
+            e.burst = FillBurstFromLayer(s, g, 1u);
+            emitters.push_back(e);
+        };
+        pushLayer(s.effect.gpu, s.uniqueId);
+        for (size_t li = 0; li < s.effect.extraGpu.size(); ++li)
+        {
+            pushLayer(s.effect.extraGpu[li], s.uniqueId | (static_cast<uint64_t>(li + 1u) << 32u));
+        }
+    }
+
+    static QrVectorFieldVolume BuildCurlFieldVolume(const Source &s)
+    {
+        const GpuLayer &g = s.effect.gpu;
+        QrVectorFieldVolume v = {};
+        v.kind = QR_VECTOR_FIELD_KIND_CURL_NOISE;
+        const Vec3 centre = s.origin + s.direction * (g.curlRadius * 0.5f);
+        const float r = g.curlRadius * s.sizeScale;
+        v.worldFromLocal.matrix[0][0] = r; v.worldFromLocal.matrix[1][1] = r; v.worldFromLocal.matrix[2][2] = r;
+        v.worldFromLocal.matrix[0][3] = centre.x; v.worldFromLocal.matrix[1][3] = centre.y;
+        v.worldFromLocal.matrix[2][3] = centre.z;
+        v.intensity = g.curlIntensity; v.maxSpeed = g.curlMaxSpeed; v.tightness = 0.0f; v.edgeFalloff = 0.4f;
+        v.curlFrequency = g.curlFrequency; v.curlScrollSpeed = g.curlScrollSpeed;
+        return v;
+    }
 
     // ---- rule resolution ----
 
@@ -1125,41 +1119,52 @@ private:
         return it;
     }
 
-    Instance &TouchInstance(std::unordered_map<uint64_t, Instance>::iterator it, uint64_t instanceId, Vec3 origin,
-                            double now, const Observation &o, bool inZone, bool zoneKeepLight, bool &outBorn,
-                            bool &outWrapped)
+    struct ZoneTouch
     {
-        outBorn = (it == instances_.end());
-        if (outBorn)
+        bool inZone = false;
+        bool keepLight = true;
+    };
+
+    struct TouchOutcome
+    {
+        bool born = false;
+        bool wrapped = false;
+    };
+
+    Instance &TouchInstance(std::unordered_map<uint64_t, Instance>::iterator it, Vec3 origin,
+                            double now, const Observation &o, ZoneTouch zone, TouchOutcome &outcome)
+    {
+        outcome.born = (it == instances_.end());
+        if (outcome.born)
         {
             Instance fresh;
             fresh.firstOrigin = origin;
             fresh.lastOrigin = origin;
             fresh.lastTime = now;
             fresh.lastFrame = o.frame;
-            fresh.bornHidden = inZone;
-            fresh.bornKeepLight = zoneKeepLight;
-            it = instances_.emplace(instanceId, fresh).first;
+            fresh.bornHidden = zone.inZone;
+            fresh.bornKeepLight = zone.keepLight;
+            it = instances_.emplace(o.instanceId, fresh).first;
         }
         Instance &inst = it->second;
-        outWrapped = !outBorn && o.frame < inst.lastFrame;
+        outcome.wrapped = !outcome.born && o.frame < inst.lastFrame;
         ++inst.seen;
         const Vec3 hostVelocity = o.prevDt > 1e-3f ? (origin - FromArray(o.prevOrigin)) * (1.0f / o.prevDt) : Vec3{};
         // A host that copies the new origin into the previous one on a spawn (Quake does) reports
         // a zero velocity for a sprite that is merely new: that is "unknown", not "standing still".
-        if (o.prevDt > 1e-3f && !(outBorn && Length(hostVelocity) < 1e-4f))
+        if (o.prevDt > 1e-3f && !(outcome.born && Length(hostVelocity) < 1e-4f))
         {
             inst.velocity = hostVelocity;
             inst.velocityKnown = true;
         }
-        else if (!outBorn && now > inst.lastTime + 1e-4)
+        else if (!outcome.born && now > inst.lastTime + 1e-4)
         {
             inst.velocity = (origin - inst.lastOrigin) * static_cast<float>(1.0 / (now - inst.lastTime));
             inst.velocityKnown = true;
         }
-        if (inZone && inst.bornHidden)
+        if (zone.inZone && inst.bornHidden)
         {
-            inst.bornKeepLight = zoneKeepLight;
+            inst.bornKeepLight = zone.keepLight;
         }
         inst.lastOrigin = origin;
         inst.lastTime = now;
@@ -1192,14 +1197,8 @@ private:
         return Tracking::Auto;
     }
 
-    void Observe(const Table &t, double now, const Observation &o)
+    void TouchCustomEmittersForSprite(const std::string &key, Vec3 origin, double now)
     {
-        if (!o.asset || o.alpha <= 0.0f)
-        {
-            return;
-        }
-        const std::string key = Normalize(o.asset);
-        const Vec3 origin = FromArray(o.origin);
         for (const CustomEmitter &ce : customs_)
         {
             if (!ce.enabled || !ce.syncToSource || ce.suppressRadius <= 0.0f ||
@@ -1213,25 +1212,11 @@ private:
                 customLastActivity_[ce.uniqueID] = now;
             }
         }
-        SpriteRule cfg;
-        const bool hasRule = Resolve(t, key, origin, cfg) && cfg.enabled;
-        bool zoneKeepLight = true;
-        const bool inZone = MatchZone(t, key, origin, zoneKeepLight);
-        const auto it = FindLiveInstance(o.instanceId, origin);
-        const bool prevBornHidden = (it != instances_.end()) && it->second.bornHidden;
-        if (!hasRule && !inZone && !prevBornHidden)
-        {
-            return;
-        }
+    }
 
-        bool born = false;
-        bool wrapped = false;
-        Instance &inst = TouchInstance(it, o.instanceId, origin, now, o, inZone, zoneKeepLight, born, wrapped);
-        if (!hasRule)
-        {
-            return;
-        }
-
+    void ApplyTrackedSprite(const std::string &key, const SpriteRule &cfg, const Observation &o,
+                            Instance &inst, double now, bool wrapped)
+    {
         bool undecided = false;
         const Tracking mode = ResolveTrackingMode(cfg, o, inst, undecided);
         if (undecided)
@@ -1239,6 +1224,7 @@ private:
             return; // undecided until the sprite has moved (or stayed) for a frame
         }
 
+        const Vec3 origin = FromArray(o.origin);
         const Vec3 dir = ResolveDirection(cfg, o, inst);
         switch (mode)
         {
@@ -1269,6 +1255,35 @@ private:
             break;
         case Tracking::Auto:
             break;
+        }
+    }
+
+    void Observe(const Table &t, double now, const Observation &o)
+    {
+        if (!o.asset || o.alpha <= 0.0f)
+        {
+            return;
+        }
+        const std::string key = Normalize(o.asset);
+        const Vec3 origin = FromArray(o.origin);
+        TouchCustomEmittersForSprite(key, origin, now);
+
+        SpriteRule cfg;
+        const bool hasRule = Resolve(t, key, origin, cfg) && cfg.enabled;
+        ZoneTouch zone;
+        zone.inZone = MatchZone(t, key, origin, zone.keepLight);
+        const auto it = FindLiveInstance(o.instanceId, origin);
+        const bool prevBornHidden = (it != instances_.end()) && it->second.bornHidden;
+        if (!hasRule && !zone.inZone && !prevBornHidden)
+        {
+            return;
+        }
+
+        TouchOutcome outcome;
+        Instance &inst = TouchInstance(it, origin, now, o, zone, outcome);
+        if (hasRule)
+        {
+            ApplyTrackedSprite(key, cfg, o, inst, now, outcome.wrapped);
         }
     }
 

@@ -893,11 +893,65 @@ void RemoveGpuLayerAt(EditorLevelEffect &fx, size_t idx)
     }
 }
 
-bool DrawSingleGpuLayerBody(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitterSpec *baseGpu)
+bool DrawGpuLayerRenderMode(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitterSpec *baseGpu)
 {
     static constexpr const char *kModes[] = {
         "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid", "Nail 3D", "Glow Orb",
     };
+    int32_t mode = std::clamp(int32_t(gpu.renderMode), 0, 6);
+    const int32_t baseMode = baseGpu ? std::clamp(int32_t(baseGpu->renderMode), 0, 6) : mode;
+    bool resetMode = false;
+    bool edited = false;
+    if (EditorGuiCombo("render_mode", &mode, kModes, 7,
+                       { baseGpu && mode != baseMode, true, "GPU particle shader mode.",
+                         nullptr, &resetMode }))
+    {
+        gpu.renderMode = uint32_t(mode);
+        edited = true;
+    }
+    if (resetMode && baseGpu)
+    {
+        gpu.renderMode = baseGpu->renderMode;
+        edited = true;
+    }
+    return edited;
+}
+
+bool DrawGpuLayerColors(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitterSpec *baseGpu)
+{
+    bool edited = false;
+    bool resetC0 = false;
+    edited |= EditorGuiColorHex("color_start", gpu.colorStart,
+                                { baseGpu && !FxVec4Eq(gpu.colorStart, baseGpu->colorStart),
+                                  true, nullptr, nullptr, &resetC0 });
+    if (resetC0 && baseGpu)
+    {
+        std::copy_n(baseGpu->colorStart, 4, gpu.colorStart);
+        edited = true;
+    }
+    bool resetC1 = false;
+    edited |= EditorGuiColorHex("color_end", gpu.colorEnd,
+                                { baseGpu && !FxVec4Eq(gpu.colorEnd, baseGpu->colorEnd), true,
+                                  nullptr, nullptr, &resetC1 });
+    if (resetC1 && baseGpu)
+    {
+        std::copy_n(baseGpu->colorEnd, 4, gpu.colorEnd);
+        edited = true;
+    }
+
+    const EffectSliderSpec a0Spec = { "alpha_start", 0.0f, 1.0f, nullptr, "%.2f" };
+    edited |= DrawEffectSliderWithReset(a0Spec, gpu.colorStart[3],
+                                        baseGpu ? baseGpu->colorStart[3] : gpu.colorStart[3],
+                                        baseGpu != nullptr);
+    const EffectSliderSpec a1Spec = { "alpha_end", 0.0f, 1.0f, nullptr, "%.2f" };
+    edited |= DrawEffectSliderWithReset(a1Spec, gpu.colorEnd[3],
+                                        baseGpu ? baseGpu->colorEnd[3] : gpu.colorEnd[3],
+                                        baseGpu != nullptr);
+    return edited;
+}
+
+bool DrawSingleGpuLayerBody(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitterSpec *baseGpu)
+{
     static constexpr qray::fx::PresetId kLayerPresetIds[] = {
         qray::fx::PresetId::None,         qray::fx::PresetId::MagicOrbs,
         qray::fx::PresetId::FireEmbers,   qray::fx::PresetId::SparksShower,
@@ -937,49 +991,8 @@ bool DrawSingleGpuLayerBody(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEm
         return edited;
     }
 
-    int32_t mode = std::clamp(int32_t(gpu.renderMode), 0, 6);
-    const int32_t baseMode = baseGpu ? std::clamp(int32_t(baseGpu->renderMode), 0, 6) : mode;
-    bool resetMode = false;
-    if (EditorGuiCombo("render_mode", &mode, kModes, 7,
-                       { baseGpu && mode != baseMode, true, "GPU particle shader mode.",
-                         nullptr, &resetMode }))
-    {
-        gpu.renderMode = uint32_t(mode);
-        edited = true;
-    }
-    if (resetMode && baseGpu)
-    {
-        gpu.renderMode = baseGpu->renderMode;
-        edited = true;
-    }
-
-    bool resetC0 = false;
-    edited |= EditorGuiColorHex("color_start", gpu.colorStart,
-                                { baseGpu && !FxVec4Eq(gpu.colorStart, baseGpu->colorStart),
-                                  true, nullptr, nullptr, &resetC0 });
-    if (resetC0 && baseGpu)
-    {
-        std::copy_n(baseGpu->colorStart, 4, gpu.colorStart);
-        edited = true;
-    }
-    bool resetC1 = false;
-    edited |= EditorGuiColorHex("color_end", gpu.colorEnd,
-                                { baseGpu && !FxVec4Eq(gpu.colorEnd, baseGpu->colorEnd), true,
-                                  nullptr, nullptr, &resetC1 });
-    if (resetC1 && baseGpu)
-    {
-        std::copy_n(baseGpu->colorEnd, 4, gpu.colorEnd);
-        edited = true;
-    }
-
-    const EffectSliderSpec a0Spec = { "alpha_start", 0.0f, 1.0f, nullptr, "%.2f" };
-    edited |= DrawEffectSliderWithReset(a0Spec, gpu.colorStart[3],
-                                        baseGpu ? baseGpu->colorStart[3] : gpu.colorStart[3],
-                                        baseGpu != nullptr);
-    const EffectSliderSpec a1Spec = { "alpha_end", 0.0f, 1.0f, nullptr, "%.2f" };
-    edited |= DrawEffectSliderWithReset(a1Spec, gpu.colorEnd[3],
-                                        baseGpu ? baseGpu->colorEnd[3] : gpu.colorEnd[3],
-                                        baseGpu != nullptr);
+    edited |= DrawGpuLayerRenderMode(gpu, baseGpu);
+    edited |= DrawGpuLayerColors(gpu, baseGpu);
 
     static constexpr MemberSliderRule<17, qray::fx::GpuEmitterSpec> kGpuSliders[17] = {
         { "gpu_spawn_rate", &qray::fx::GpuEmitterSpec::spawnRate, 0.0f, 500.0f, "%.1f /s" },
@@ -1005,31 +1018,19 @@ bool DrawSingleGpuLayerBody(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEm
     return edited;
 }
 
-bool DrawGpuLayerControls(EditorLevelEffect &fx, const EditorLevelEffect *base)
+void AppendSyncedGpuLayer(EditorLevelEffect &fx, qray::fx::GpuEmitterSpec layerSpec,
+                          int32_t &forceOpenLayer)
 {
-    static constexpr const char *kModes[] = {
-        "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid", "Nail 3D", "Glow Orb",
-    };
-    static qray::fx::GpuEmitterSpec s_layerClipboard;
-    static bool s_hasLayerClipboard = false;
-    static int32_t s_forceOpenLayer = -1;
+    layerSpec.flags = fx.gpu.curl
+        ? (layerSpec.flags | QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT)
+        : (layerSpec.flags & ~QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT);
+    fx.extraGpuLayers.push_back(layerSpec);
+    forceOpenLayer = int32_t(fx.GpuLayerCount() - 1u);
+}
 
-    char hdrTitle[64] = {};
-    std::snprintf(hdrTitle, sizeof(hdrTitle), "Layers (%zu)", fx.GpuLayerCount());
-    EditorGuiSectionHeader(hdrTitle,
-                           "Particle layers for this emitter. Shared vector field controls live in the Vector Field section above.");
+bool DrawAddGpuLayerBar(EditorLevelEffect &fx, int32_t &forceOpenLayer)
+{
     bool edited = false;
-
-    const bool sharedVfEnabled = fx.gpu.curl;
-    auto appendLayerSynced = [&](qray::fx::GpuEmitterSpec layerSpec) {
-        layerSpec.flags = sharedVfEnabled
-            ? (layerSpec.flags | QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT)
-            : (layerSpec.flags & ~QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT);
-        fx.extraGpuLayers.push_back(layerSpec);
-        s_forceOpenLayer = int32_t(fx.GpuLayerCount() - 1u);
-        edited = true;
-    };
-
     const char *addBtns[2] = { "+ Add Layer", "+ Add From Preset..." };
     const bool addEn[2] = { fx.GpuLayerCount() < 16u, fx.GpuLayerCount() < 16u };
     const int32_t addClick = EditorGuiButtonRow(addBtns, addEn, 2);
@@ -1038,7 +1039,8 @@ bool DrawGpuLayerControls(EditorLevelEffect &fx, const EditorLevelEffect *base)
         const qray::fx::PresetId defPreset =
             (fx.gpu.renderMode == QR_GPU_PARTICLE_RENDER_GLOW_ORB) ? qray::fx::PresetId::FireEmbers
                                                                    : qray::fx::PresetId::MagicOrbs;
-        appendLayerSynced(MakeGpuLayerFromPreset(defPreset));
+        AppendSyncedGpuLayer(fx, MakeGpuLayerFromPreset(defPreset), forceOpenLayer);
+        edited = true;
     }
     else if (addClick == 1)
     {
@@ -1063,87 +1065,121 @@ bool DrawGpuLayerControls(EditorLevelEffect &fx, const EditorLevelEffect *base)
         {
             if (ImGui::MenuItem(p.label))
             {
-                appendLayerSynced(MakeGpuLayerFromPreset(p.id));
+                AppendSyncedGpuLayer(fx, MakeGpuLayerFromPreset(p.id), forceOpenLayer);
+                edited = true;
             }
         }
         ImGui::EndPopup();
     }
+    return edited;
+}
+
+bool DrawGpuLayerCardActions(EditorLevelEffect &fx, qray::fx::GpuEmitterSpec &layer, size_t li,
+                             int32_t &duplicateIdx, int32_t &deleteIdx)
+{
+    static qray::fx::GpuEmitterSpec s_layerClipboard;
+    static bool s_hasLayerClipboard = false;
+
+    const char *actBtns[4] = { "Duplicate", "Copy", "Paste", "Delete" };
+    const bool actEn[4] = {
+        fx.GpuLayerCount() < 16u,
+        true,
+        s_hasLayerClipboard,
+        fx.GpuLayerCount() > 1u,
+    };
+    const int32_t act = EditorGuiButtonRow(actBtns, actEn, 4);
+    if (act == 0)
+    {
+        duplicateIdx = int32_t(li);
+    }
+    else if (act == 1)
+    {
+        s_layerClipboard = layer;
+        s_hasLayerClipboard = true;
+    }
+    else if (act == 2 && s_hasLayerClipboard)
+    {
+        CopyGpuLayerBody(layer, s_layerClipboard);
+        return true;
+    }
+    else if (act == 3)
+    {
+        deleteIdx = int32_t(li);
+    }
+    return false;
+}
+
+bool DrawGpuLayerCard(EditorLevelEffect &fx, const EditorLevelEffect *base, size_t li,
+                      int32_t &forceOpenLayer, int32_t &duplicateIdx, int32_t &deleteIdx)
+{
+    static constexpr const char *kModes[] = {
+        "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid", "Nail 3D", "Glow Orb",
+    };
+    qray::fx::GpuEmitterSpec &layer = fx.GpuLayerAt(li);
+    const qray::fx::GpuEmitterSpec *baseLayer =
+        (base && li < base->GpuLayerCount()) ? &base->GpuLayerAt(li) : nullptr;
+    const int32_t mIdx = std::clamp(int32_t(layer.renderMode), 0, 6);
+
+    ImGui::PushID(int(li) + 1000);
+    if (forceOpenLayer == int32_t(li))
+    {
+        ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+        forceOpenLayer = -1;
+    }
+    char cardHeader[160] = {};
+    std::snprintf(cardHeader, sizeof(cardHeader), "%sLayer %zu — %s (%.0f/s)###gpu_layer_card",
+                  layer.enabled ? "" : "[OFF] ", li + 1u, kModes[mIdx], layer.spawnRate);
+
+    const ImVec4 hdrTint(
+        std::clamp(0.16f + 0.28f * layer.colorStart[0], 0.14f, 0.50f),
+        std::clamp(0.18f + 0.28f * layer.colorStart[1], 0.16f, 0.50f),
+        std::clamp(0.24f + 0.28f * layer.colorStart[2], 0.20f, 0.55f),
+        layer.enabled ? 0.85f : 0.40f);
+    ImGui::PushStyleColor(ImGuiCol_Header, hdrTint);
+    ImGui::PushStyleColor(ImGuiCol_HeaderHovered,
+                          ImVec4(hdrTint.x + 0.08f, hdrTint.y + 0.08f, hdrTint.z + 0.08f, 0.95f));
+    const ImGuiTreeNodeFlags flags =
+        (li == 0u ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None);
+    const bool open = ImGui::CollapsingHeader(cardHeader, flags);
+    ImGui::PopStyleColor(2);
+
+    bool edited = false;
+    if (open)
+    {
+        const float indentPx = 8.0f * EditorGuiScale();
+        ImGui::Indent(indentPx);
+        edited |= DrawGpuLayerCardActions(fx, layer, li, duplicateIdx, deleteIdx);
+        edited |= DrawSingleGpuLayerBody(layer, baseLayer);
+        ImGui::Unindent(indentPx);
+        ImGui::Spacing();
+    }
+    ImGui::PopID();
+    return edited;
+}
+
+bool DrawGpuLayerControls(EditorLevelEffect &fx, const EditorLevelEffect *base)
+{
+    static int32_t s_forceOpenLayer = -1;
+
+    char hdrTitle[64] = {};
+    std::snprintf(hdrTitle, sizeof(hdrTitle), "Layers (%zu)", fx.GpuLayerCount());
+    EditorGuiSectionHeader(hdrTitle,
+                           "Particle layers for this emitter. Shared vector field controls live in the Vector Field section above.");
+    bool edited = DrawAddGpuLayerBar(fx, s_forceOpenLayer);
 
     int32_t deleteIdx = -1;
     int32_t duplicateIdx = -1;
-    const float indentPx = 8.0f * EditorGuiScale();
     for (size_t li = 0; li < fx.GpuLayerCount(); ++li)
     {
-        qray::fx::GpuEmitterSpec &layer = fx.GpuLayerAt(li);
-        const qray::fx::GpuEmitterSpec *baseLayer =
-            (base && li < base->GpuLayerCount()) ? &base->GpuLayerAt(li) : nullptr;
-        const int32_t mIdx = std::clamp(int32_t(layer.renderMode), 0, 6);
-
-        ImGui::PushID(int(li) + 1000);
-        if (s_forceOpenLayer == int32_t(li))
-        {
-            ImGui::SetNextItemOpen(true, ImGuiCond_Always);
-            s_forceOpenLayer = -1;
-        }
-        char cardHeader[160] = {};
-        std::snprintf(cardHeader, sizeof(cardHeader), "%sLayer %zu — %s (%.0f/s)###gpu_layer_card",
-                      layer.enabled ? "" : "[OFF] ", li + 1u, kModes[mIdx], layer.spawnRate);
-
-        const ImVec4 hdrTint(
-            std::clamp(0.16f + 0.28f * layer.colorStart[0], 0.14f, 0.50f),
-            std::clamp(0.18f + 0.28f * layer.colorStart[1], 0.16f, 0.50f),
-            std::clamp(0.24f + 0.28f * layer.colorStart[2], 0.20f, 0.55f),
-            layer.enabled ? 0.85f : 0.40f);
-        ImGui::PushStyleColor(ImGuiCol_Header, hdrTint);
-        ImGui::PushStyleColor(ImGuiCol_HeaderHovered,
-                              ImVec4(hdrTint.x + 0.08f, hdrTint.y + 0.08f, hdrTint.z + 0.08f, 0.95f));
-        const ImGuiTreeNodeFlags flags =
-            (li == 0u ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None);
-        const bool open = ImGui::CollapsingHeader(cardHeader, flags);
-        ImGui::PopStyleColor(2);
-
-        if (open)
-        {
-            ImGui::Indent(indentPx);
-            const char *actBtns[4] = { "Duplicate", "Copy", "Paste", "Delete" };
-            const bool actEn[4] = {
-                fx.GpuLayerCount() < 16u,
-                true,
-                s_hasLayerClipboard,
-                fx.GpuLayerCount() > 1u,
-            };
-            const int32_t act = EditorGuiButtonRow(actBtns, actEn, 4);
-            if (act == 0)
-            {
-                duplicateIdx = int32_t(li);
-            }
-            else if (act == 1)
-            {
-                s_layerClipboard = layer;
-                s_hasLayerClipboard = true;
-            }
-            else if (act == 2 && s_hasLayerClipboard)
-            {
-                CopyGpuLayerBody(layer, s_layerClipboard);
-                edited = true;
-            }
-            else if (act == 3)
-            {
-                deleteIdx = int32_t(li);
-            }
-
-            edited |= DrawSingleGpuLayerBody(layer, baseLayer);
-            ImGui::Unindent(indentPx);
-            ImGui::Spacing();
-        }
-        ImGui::PopID();
+        edited |= DrawGpuLayerCard(fx, base, li, s_forceOpenLayer, duplicateIdx, deleteIdx);
     }
 
     if (duplicateIdx >= 0 && fx.GpuLayerCount() < 16u)
     {
         qray::fx::GpuEmitterSpec dup = fx.GpuLayerAt(size_t(duplicateIdx));
         dup.curl = false;
-        appendLayerSynced(dup);
+        AppendSyncedGpuLayer(fx, dup, s_forceOpenLayer);
+        edited = true;
     }
     else if (deleteIdx >= 0 && fx.GpuLayerCount() > 1u)
     {
@@ -1151,6 +1187,146 @@ bool DrawGpuLayerControls(EditorLevelEffect &fx, const EditorLevelEffect *base)
         edited = true;
     }
     return edited;
+}
+
+bool DrawEffectBoolWithReset(const char *label, bool &value, bool baseValue, bool hasBase,
+                             const char *tooltip)
+{
+    bool reset = false;
+    bool edited = EditorGuiCheckbox(label, &value,
+                                    { hasBase && value != baseValue, true, tooltip, nullptr, &reset });
+    if (reset && hasBase)
+    {
+        value = baseValue;
+        edited = true;
+    }
+    return edited;
+}
+
+bool DrawSpritePresetControls(EditorLevelEffect &fx, const EditorLevelEffect *base)
+{
+    static constexpr qray::fx::PresetId kPresetIds[] = {
+        qray::fx::PresetId::None,         qray::fx::PresetId::SteamJet,
+        qray::fx::PresetId::SmokePlume,   qray::fx::PresetId::FireEmbers,
+        qray::fx::PresetId::SparksShower, qray::fx::PresetId::WaterBubbles,
+        qray::fx::PresetId::MagicMist,    qray::fx::PresetId::SteamDroplets,
+        qray::fx::PresetId::MagicOrbs,
+    };
+    static constexpr const char *kPresetLabels[] = {
+        "Custom",        "Steam Jet",     "Smoke Plume",      "Fire & Embers",
+        "Sparks Shower", "Water Bubbles", "Magic Mist",       "Steam & Droplets",
+        "Magic Orbs",
+    };
+    int32_t presetIdx = 0;
+    for (int32_t k = 0; k < 9; k++)
+    {
+        if (kPresetIds[k] == fx.preset)
+        {
+            presetIdx = k;
+            break;
+        }
+    }
+    const int32_t basePreset = base ? int32_t(base->preset) : int32_t(fx.preset);
+    bool resetPreset = false;
+    bool edited = false;
+    if (EditorGuiCombo("preset", &presetIdx, kPresetLabels, 9,
+                       { base && int32_t(fx.preset) != basePreset, true,
+                         "Built-in volumetric smoke / GPU particle preset.", nullptr, &resetPreset }))
+    {
+        qray::fx::ApplyPresetToLevelEffect(fx, kPresetIds[std::clamp(presetIdx, 0, 8)]);
+        edited = true;
+    }
+    if (resetPreset && base)
+    {
+        fx.preset = base->preset;
+        fx.smoke = base->smoke;
+        fx.gpu = base->gpu;
+        fx.extraGpuLayers = base->extraGpuLayers;
+        edited = true;
+    }
+    return edited;
+}
+
+bool DrawSpriteSuppressionFields(EditorLevelEffect &fx, const EditorLevelEffect *base,
+                                 bool &outOpenPicker)
+{
+    EditorGuiSectionHeader("Sprite Suppression", "Hide nearby map sprites inside suppress_radius.");
+    bool edited = DrawEffectBoolWithReset("hide_sprites", fx.hideSprites,
+                                          base ? base->hideSprites : true, base != nullptr,
+                                          "Suppress matching sprites spawned inside radius.");
+    edited |= DrawEffectBoolWithReset(
+        "sync_to_source", fx.syncToSource, base ? base->syncToSource : fx.syncToSource,
+        base != nullptr,
+        "Only emit in-game while the original map sprite or misc_particle is active inside suppress_radius.");
+
+    const EffectSliderSpec supSpec = {
+        "suppress_radius", 0.0f, 20.0f, "Suppression radius in meters around origin.", "%.2f m"
+    };
+    edited |= DrawEffectSliderWithReset(supSpec, fx.suppressRadius,
+                                        base ? base->suppressRadius : 1.5f, base != nullptr);
+
+    char filterBuf[128] = {};
+    std::snprintf(filterBuf, sizeof(filterBuf), "%s", fx.spriteFilter.c_str());
+    const float scale = EditorGuiScale();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted("sprite_filter");
+    ImGui::SameLine(kEditorGuiLabelWidth * scale);
+    ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - 86.0f * scale));
+    if (ImGui::InputTextWithHint("##sprite_filter", "any .spr in radius", filterBuf, sizeof(filterBuf)))
+    {
+        fx.spriteFilter = filterBuf;
+        edited = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Pick .spr"))
+    {
+        outOpenPicker = true;
+    }
+
+    edited |= DrawEffectBoolWithReset("keep_sprite_light", fx.keepSpriteLight,
+                                      base ? base->keepSpriteLight : true, base != nullptr,
+                                      "Keep original RT light of hidden sprite.");
+    return edited;
+}
+
+bool DrawHeatShimmerControls(EditorLevelEffect &fx, const EditorLevelEffect *base)
+{
+    EditorGuiSectionHeader("Heat Shimmer (Optional)");
+    bool edited = DrawEffectBoolWithReset("heat_haze", fx.heatHaze,
+                                          base ? base->heatHaze : false, base != nullptr,
+                                          "Add optical refraction plume above emitter.");
+    if (fx.heatHaze)
+    {
+        edited |= DrawHeatCylinderDimensions(fx, base);
+        edited |= DrawEffectPhysicsSliders(fx, base);
+    }
+    return edited;
+}
+
+void DrawEffectWireframe(ImDrawList *draw, const EditorCameraBasis &cam, const EditorLevelEffect &fx,
+                       bool isSel, bool isHov, bool isPeer)
+{
+    ImU32 idleColor = fx.enabled ? IM_COL32(255, 148, 48, 210) : IM_COL32(128, 128, 128, 130);
+    if (isPeer)
+    {
+        idleColor = IM_COL32(96, 176, 255, 235);
+    }
+    const ImU32 color =
+        isHov ? IM_COL32(255, 214, 64, 255) : (isSel ? IM_COL32(255, 255, 255, 255) : idleColor);
+    const float thick = (isSel || isHov || isPeer) ? 2.4f : 1.75f;
+
+    if (fx.shape == EditorEffectShape::HeatCylinder)
+    {
+        DrawWireHeatCylinder(draw, cam, fx, color, thick);
+    }
+    else if (fx.shape == EditorEffectShape::SpriteEmitter)
+    {
+        DrawWireSpriteEmitter(draw, cam, fx, isSel, color, thick);
+    }
+    else
+    {
+        DrawWireHeatBox(draw, cam, fx, color, thick);
+    }
 }
 
 } // namespace
@@ -1568,132 +1744,25 @@ void EditorApp::DrawSpriteFilterPopup(EditorLevelEffect &fx)
 
 void EditorApp::DrawSpriteEmitterInspector(EditorLevelEffect &fx, const EditorLevelEffect *base)
 {
-    bool edited = false;
-
-    static constexpr qray::fx::PresetId kPresetIds[] = {
-        qray::fx::PresetId::None,         qray::fx::PresetId::SteamJet,
-        qray::fx::PresetId::SmokePlume,   qray::fx::PresetId::FireEmbers,
-        qray::fx::PresetId::SparksShower, qray::fx::PresetId::WaterBubbles,
-        qray::fx::PresetId::MagicMist,    qray::fx::PresetId::SteamDroplets,
-        qray::fx::PresetId::MagicOrbs,
-    };
-    static constexpr const char *kPresetLabels[] = {
-        "Custom",        "Steam Jet",     "Smoke Plume",      "Fire & Embers",
-        "Sparks Shower", "Water Bubbles", "Magic Mist",       "Steam & Droplets",
-        "Magic Orbs",
-    };
-    int32_t presetIdx = 0;
-    for (int32_t k = 0; k < 9; k++)
-    {
-        if (kPresetIds[k] == fx.preset)
-        {
-            presetIdx = k;
-            break;
-        }
-    }
-    const int32_t basePreset = base ? int32_t(base->preset) : int32_t(fx.preset);
-    bool resetPreset = false;
-    if (EditorGuiCombo("preset", &presetIdx, kPresetLabels, 9,
-                       { base && int32_t(fx.preset) != basePreset, true,
-                         "Built-in volumetric smoke / GPU particle preset.", nullptr, &resetPreset }))
-    {
-        qray::fx::ApplyPresetToLevelEffect(fx, kPresetIds[std::clamp(presetIdx, 0, 8)]);
-        edited = true;
-    }
-    if (resetPreset && base)
-    {
-        fx.preset = base->preset;
-        fx.smoke = base->smoke;
-        fx.gpu = base->gpu;
-        fx.extraGpuLayers = base->extraGpuLayers;
-        edited = true;
-    }
-
+    bool edited = DrawSpritePresetControls(fx, base);
     edited |= DrawEffectOriginRow(fx, base);
     edited |= DrawEffectDirectionRow(fx, base);
     const EffectSliderSpec scaleSpec = { "size_scale", 0.1f, 4.0f, "Overall smoke scale.", "%.2f" };
     edited |= DrawEffectSliderWithReset(scaleSpec, fx.sizeScale, base ? base->sizeScale : 1.0f,
                                         base != nullptr);
 
-    EditorGuiSectionHeader("Sprite Suppression", "Hide nearby map sprites inside suppress_radius.");
-    bool resetHide = false;
-    const bool baseHide = base ? base->hideSprites : true;
-    edited |= EditorGuiCheckbox("hide_sprites", &fx.hideSprites,
-                                { base && fx.hideSprites != baseHide, true,
-                                  "Suppress matching sprites spawned inside radius.", nullptr,
-                                  &resetHide });
-    if (resetHide && base)
-    {
-        fx.hideSprites = baseHide;
-    }
-
-    bool resetSync = false;
-    const bool baseSync = base ? base->syncToSource : fx.syncToSource;
-    edited |= EditorGuiCheckbox("sync_to_source", &fx.syncToSource,
-                                { base && fx.syncToSource != baseSync, true,
-                                  "Only emit in-game while the original map sprite or misc_particle is active inside suppress_radius.",
-                                  nullptr, &resetSync });
-    if (resetSync && base)
-    {
-        fx.syncToSource = baseSync;
-        edited = true;
-    }
-
-    const EffectSliderSpec supSpec = {
-        "suppress_radius", 0.0f, 20.0f, "Suppression radius in meters around origin.", "%.2f m"
-    };
-    edited |= DrawEffectSliderWithReset(supSpec, fx.suppressRadius,
-                                        base ? base->suppressRadius : 1.5f, base != nullptr);
-
-    char filterBuf[128] = {};
-    std::snprintf(filterBuf, sizeof(filterBuf), "%s", fx.spriteFilter.c_str());
-    const float scale = EditorGuiScale();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("sprite_filter");
-    ImGui::SameLine(kEditorGuiLabelWidth * scale);
-    ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - 86.0f * scale));
-    if (ImGui::InputTextWithHint("##sprite_filter", "any .spr in radius", filterBuf, sizeof(filterBuf)))
-    {
-        fx.spriteFilter = filterBuf;
-        edited = true;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Pick .spr"))
+    bool openSpritePicker = false;
+    edited |= DrawSpriteSuppressionFields(fx, base, openSpritePicker);
+    if (openSpritePicker)
     {
         ImGui::OpenPopup("##SpriteFilterPicker");
     }
     DrawSpriteFilterPopup(fx);
 
-    bool resetKeep = false;
-    const bool baseKeep = base ? base->keepSpriteLight : true;
-    edited |= EditorGuiCheckbox("keep_sprite_light", &fx.keepSpriteLight,
-                                { base && fx.keepSpriteLight != baseKeep, true,
-                                  "Keep original RT light of hidden sprite.", nullptr, &resetKeep });
-    if (resetKeep && base)
-    {
-        fx.keepSpriteLight = baseKeep;
-    }
-
     edited |= DrawSharedVectorFieldControls(fx, base);
     edited |= DrawSmokeLayerControls(fx, base);
     edited |= DrawGpuLayerControls(fx, base);
-
-    EditorGuiSectionHeader("Heat Shimmer (Optional)");
-    bool resetHaze = false;
-    const bool baseHaze = base ? base->heatHaze : false;
-    edited |= EditorGuiCheckbox("heat_haze", &fx.heatHaze,
-                                { base && fx.heatHaze != baseHaze, true,
-                                  "Add optical refraction plume above emitter.", nullptr,
-                                  &resetHaze });
-    if (resetHaze && base)
-    {
-        fx.heatHaze = baseHaze;
-    }
-    if (fx.heatHaze)
-    {
-        edited |= DrawHeatCylinderDimensions(fx, base);
-        edited |= DrawEffectPhysicsSliders(fx, base);
-    }
+    edited |= DrawHeatShimmerControls(fx, base);
 
     if (edited)
     {
@@ -2055,31 +2124,8 @@ void EditorApp::DrawEffectsEditorViewportExtras()
 
     for (size_t i = 0; i < m_levelEffects.size(); i++)
     {
-        const EditorLevelEffect &fx = m_levelEffects[i];
-        const bool isSel = (m_selectedEffect == int32_t(i));
-        const bool isHov = (m_hoverEffect == int32_t(i));
-        const bool isPeer = IsEffectGroupPeer(i);
-        ImU32 idleColor = fx.enabled ? IM_COL32(255, 148, 48, 210) : IM_COL32(128, 128, 128, 130);
-        if (isPeer)
-        {
-            idleColor = IM_COL32(96, 176, 255, 235);
-        }
-        const ImU32 color =
-            isHov ? IM_COL32(255, 214, 64, 255) : (isSel ? IM_COL32(255, 255, 255, 255) : idleColor);
-        const float thick = (isSel || isHov || isPeer) ? 2.4f : 1.75f;
-
-        if (fx.shape == EditorEffectShape::HeatCylinder)
-        {
-            DrawWireHeatCylinder(draw, cam, fx, color, thick);
-        }
-        else if (fx.shape == EditorEffectShape::SpriteEmitter)
-        {
-            DrawWireSpriteEmitter(draw, cam, fx, isSel, color, thick);
-        }
-        else
-        {
-            DrawWireHeatBox(draw, cam, fx, color, thick);
-        }
+        DrawEffectWireframe(draw, cam, m_levelEffects[i], m_selectedEffect == int32_t(i),
+                            m_hoverEffect == int32_t(i), IsEffectGroupPeer(i));
     }
 
     DrawSelectedEffectGizmo(draw);
