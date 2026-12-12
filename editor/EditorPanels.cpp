@@ -2582,12 +2582,107 @@ void DrawGlobalTimeAndNightSection(EditorRenderSettings &s, const EditorRenderSe
     DrawFloatSettingRows(moonRows, std::size(moonRows));
 }
 
+void DrawGlobalCosmicPresetSection(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    static constexpr const char *kCosmicPresets[] = {
+        "Custom",
+        "Milky Way Night",
+        "Twin-Planet Nebula",
+        "Ringed Gas Giant",
+        "Eldritch Alien Void",
+        "Deep Space Galaxies",
+    };
+    DrawComboSettingRow("rt_sky_cosmic_preset", &s.cosmicPreset, b.cosmicPreset,
+                        kCosmicPresets, 6,
+                        "One-click cosmic backdrop & planet system preset (Custom uses manual controls).");
+
+    if (s.cosmicPreset > 0)
+    {
+        ImGui::TextDisabled("Preset controls backdrop, space blend & preset planets.");
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                             std::round(kEditorGuiLabelWidth * EditorGuiScale()));
+        if (ImGui::Button("Copy preset to Custom",
+                          ImVec2(EditorGuiFitButtonWidth("Copy preset to Custom"), 0.0f)))
+        {
+            ApplyEditorCosmicPresetToCustom(s.cosmicPreset, s);
+        }
+        return;
+    }
+
+    static constexpr const char *kCosmicStyles[] = {
+        "None", "Milky Way", "Nebula Rift", "Alien Void", "Deep Galaxies"
+    };
+    DrawComboSettingRow("rt_sky_cosmic_style", &s.cosmicStyle, b.cosmicStyle, kCosmicStyles, 5,
+                        "Deep-space cosmic sky backdrop style.");
+    const FloatSettingRow cosmicRows[] = {
+        { "rt_sky_cosmic_intensity", &s.cosmicIntensity, b.cosmicIntensity, 0.0f, 4.0f, "%.2f",
+          "Brightness multiplier for cosmic backdrop." },
+        { "rt_sky_cosmic_seed", &s.cosmicSeed, b.cosmicSeed, 0.0f, 100.0f, "%.2f",
+          "Procedural seed for backdrop and planet noise." },
+        { "rt_sky_cosmic_scale", &s.cosmicScale, b.cosmicScale, 0.15f, 4.0f, "%.2f",
+          "Pattern scale factor for cosmic backdrop." },
+        { "rt_sky_space_factor", &s.spaceFactor, b.spaceFactor, 0.0f, 1.0f, "%.2f",
+          "Atmosphere blend (0 Earth sky, 1 vacuum space)." },
+    };
+    DrawFloatSettingRows(cosmicRows, std::size(cosmicRows));
+    DrawColorSettingRow("rt_sky_cosmic_color1", s.cosmicColor1, b.cosmicColor1,
+                        "Primary cosmic nebula/galaxy tint.");
+    DrawColorSettingRow("rt_sky_cosmic_color2", s.cosmicColor2, b.cosmicColor2,
+                        "Secondary cosmic nebula/galaxy tint.");
+}
+
+void DrawGlobalPlanetSection(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    DrawBoolSettingRow("rt_sky_planet", &s.planetEnabled, b.planetEnabled,
+                       "Enable custom 4K planet (overrides slot 0 even when a preset is active).");
+    if (!s.planetEnabled)
+    {
+        return;
+    }
+
+    static constexpr const char *kPlanetTypes[] = { "Rocky", "Gas Giant", "Volcanic" };
+    DrawComboSettingRow("rt_sky_planet_type", &s.planetType, b.planetType, kPlanetTypes, 3,
+                        "Analytic planet surface archetype.");
+    const FloatSettingRow planetRows[] = {
+        { "rt_sky_planet_size", &s.planetSize, b.planetSize, 0.2f, 3.0f, "%.2f",
+          "Planet disc angular size multiplier." },
+        { "rt_sky_planet_pitch", &s.planetPitch, b.planetPitch, -89.0f, 89.0f, "%.1f",
+          "Planet vertical pitch in degrees (negative = above horizon)." },
+        { "rt_sky_planet_yaw", &s.planetYaw, b.planetYaw, 0.0f, 360.0f, "%.1f",
+          "Planet compass yaw in degrees." },
+    };
+    DrawFloatSettingRows(planetRows, std::size(planetRows));
+    DrawBoolSettingRow("rt_sky_planet_rings", &s.planetRings, b.planetRings,
+                       "Render tilted planetary ring system with shadow casting.");
+    if (s.planetRings)
+    {
+        const FloatSettingRow ringRows[] = {
+            { "rt_sky_planet_ring_tilt", &s.planetRingTilt, b.planetRingTilt, 0.0f, 85.0f, "%.1f",
+              "Ring plane inclination in degrees." },
+        };
+        DrawFloatSettingRows(ringRows, std::size(ringRows));
+    }
+}
+
+void DrawGlobalCosmicAndPlanetsSection(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    if (s.skyType != QR_SKY_TYPE_PROCEDURAL)
+    {
+        return;
+    }
+
+    EditorGuiSectionHeader("Cosmic Sky & Planets");
+    DrawGlobalCosmicPresetSection(s, b);
+    DrawGlobalPlanetSection(s, b);
+}
+
 void DrawGlobalLightingAndSky(EditorApp &app, EditorRenderSettings &s, const EditorRenderSettings &b,
                               EditorSunState &sun, const EditorSunState &bsun, bool &outPlaceSun)
 {
     DrawGlobalLightingSection(s, b);
     DrawGlobalSkySection(s, b);
     DrawGlobalTimeAndNightSection(s, b);
+    DrawGlobalCosmicAndPlanetsSection(s, b);
 
     DrawBoolSettingRow("rt_physical_sun", &sun.enabled, bsun.enabled, nullptr);
 
@@ -2632,8 +2727,10 @@ void DrawGlobalCloudsControls(EditorRenderSettings &s, const EditorRenderSetting
 
     const FloatSettingRow rowsA[] = {
         { "rt_sky_clouds_alpha", &s.cloudsAlpha, b.cloudsAlpha, 0.0f, 1.0f, "%.2f", "Cloud layer opacity." },
-        { "rt_sky_clouds_coverage", &s.cloudsCoverage, b.cloudsCoverage, 0.0f, 1.0f, "%.2f", "Fraction of sky covered by clouds." },
-        { "rt_sky_clouds_density", &s.cloudsDensity, b.cloudsDensity, 0.0f, 10.0f, "%.2f", "Optical density of the cloud layer." },
+        { "rt_sky_clouds_coverage", &s.cloudsCoverage, b.cloudsCoverage, 0.0f, 1.0f, "%.2f",
+          "Fraction of sky covered by clouds (0 clear, 1 overcast)." },
+        { "rt_sky_clouds_density", &s.cloudsDensity, b.cloudsDensity, 0.0f, 10.0f, "%.2f",
+          "Optical density of the cloud layer." },
         { "rt_sky_clouds_speed", &s.cloudsSpeed, b.cloudsSpeed, 0.0f, 4.0f, "%.2f", "Cloud drift speed." },
     };
     DrawFloatSettingRows(rowsA, std::size(rowsA));
@@ -2643,10 +2740,80 @@ void DrawGlobalCloudsControls(EditorRenderSettings &s, const EditorRenderSetting
                         "Volumetric cloud sampling quality.");
 
     const FloatSettingRow rowsB[] = {
-        { "rt_sky_clouds_height", &s.cloudsHeight, b.cloudsHeight, 1.0f, 300000.0f, "%.0f", "Cloud altitude in world units." },
-        { "rt_sky_clouds_thickness", &s.cloudsThickness, b.cloudsThickness, 1.0f, 300000.0f, "%.0f", "Cloud layer thickness in world units." },
+        { "rt_sky_clouds_height", &s.cloudsHeight, b.cloudsHeight, 1.0f, 300000.0f, "%.0f",
+          "Cloud altitude in world units." },
+        { "rt_sky_clouds_thickness", &s.cloudsThickness, b.cloudsThickness, 1.0f, 300000.0f, "%.0f",
+          "Cloud layer thickness in world units." },
+        { "rt_sky_clouds_scale", &s.cloudsScale, b.cloudsScale, 0.25f, 4.0f, "%.2f",
+          "Horizontal size of cloud formations, independent of thickness." },
+        { "rt_sky_clouds_type", &s.cloudsType, b.cloudsType, 0.0f, 1.0f, "%.2f",
+          "Cloud profile: 0 flat stratus, 0.5 cumulus, 1 towering domes." },
+        { "rt_sky_clouds_detail", &s.cloudsDetail, b.cloudsDetail, 0.0f, 1.0f, "%.2f",
+          "Cauliflower billow detail along cloud edges." },
+        { "rt_sky_clouds_softness", &s.cloudsSoftness, b.cloudsSoftness, 0.0f, 1.0f, "%.2f",
+          "Edge crispness (0 sculptural) vs softness (1 velvety)." },
+        { "rt_sky_clouds_silver_lining", &s.cloudsSilverLining, b.cloudsSilverLining, 0.0f, 2.0f, "%.2f",
+          "Forward-scatter rim glow around sun and moon." },
     };
     DrawFloatSettingRows(rowsB, std::size(rowsB));
+
+    struct CloudWeatherPreset
+    {
+        float coverage;
+        float scale;
+        float type;
+        float detail;
+        float softness;
+        float density;
+        float silverLining;
+    };
+    static constexpr CloudWeatherPreset kCloudPresets[] = {
+        { 0.00f, 1.00f, 0.55f, 0.45f, 0.45f, 0.80f, 1.00f },
+        { 0.30f, 1.45f, 0.65f, 0.45f, 0.40f, 1.10f, 1.25f },
+        { 0.48f, 1.15f, 0.55f, 0.45f, 0.45f, 0.95f, 1.00f },
+        { 0.78f, 1.35f, 0.80f, 0.55f, 0.42f, 1.35f, 1.15f },
+        { 0.96f, 1.20f, 0.25f, 0.35f, 0.55f, 1.20f, 0.60f },
+    };
+    static constexpr const char *kCloudPresetLabels[] = {
+        "Clear", "Isolated", "Scattered", "Heavy", "Overcast",
+    };
+    ImGui::Spacing();
+    const int32_t presetClicked = EditorGuiButtonRow(kCloudPresetLabels, nullptr, 5);
+    if (presetClicked >= 0 && size_t(presetClicked) < std::size(kCloudPresets))
+    {
+        const CloudWeatherPreset &p = kCloudPresets[size_t(presetClicked)];
+        s.clouds = true;
+        s.cloudsCoverage = p.coverage;
+        s.cloudsScale = p.scale;
+        s.cloudsType = p.type;
+        s.cloudsDetail = p.detail;
+        s.cloudsSoftness = p.softness;
+        s.cloudsDensity = p.density;
+        s.cloudsSilverLining = p.silverLining;
+    }
+    ImGui::Spacing();
+}
+
+void DrawGlobalCirrusControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    DrawBoolSettingRow("rt_sky_cirrus", &s.cirrusEnabled, b.cirrusEnabled,
+                       "High-altitude ice-crystal cirrus cloud layer.");
+    if (!s.cirrusEnabled)
+    {
+        return;
+    }
+
+    const FloatSettingRow cirrusRows[] = {
+        { "rt_sky_cirrus_coverage", &s.cirrusCoverage, b.cirrusCoverage, 0.0f, 0.99f, "%.2f",
+          "Cirrus threshold (lower = fuller cover, higher = sparser wisps)." },
+        { "rt_sky_cirrus_density", &s.cirrusDensity, b.cirrusDensity, 0.0f, 4.0f, "%.2f",
+          "Optical density of the high-altitude cirrus wisps." },
+        { "rt_sky_cirrus_height", &s.cirrusHeight, b.cirrusHeight, 100.0f, 600000.0f, "%.0f",
+          "Cirrus layer altitude in world units." },
+        { "rt_sky_cirrus_speed", &s.cirrusSpeed, b.cirrusSpeed, 0.0f, 8.0f, "%.2f",
+          "Cirrus wind speed multiplier." },
+    };
+    DrawFloatSettingRows(cirrusRows, std::size(cirrusRows));
 }
 
 void DrawGlobalTonemapSection(EditorRenderSettings &s, const EditorRenderSettings &b)
@@ -2692,6 +2859,7 @@ void DrawGlobalAtmosphereSection(EditorRenderSettings &s, const EditorRenderSett
     if (s.skyType == QR_SKY_TYPE_PROCEDURAL)
     {
         DrawGlobalCloudsControls(s, b);
+        DrawGlobalCirrusControls(s, b);
     }
 
     DrawBoolSettingRow("rt_sky_godrays", &s.godRays, b.godRays, nullptr);

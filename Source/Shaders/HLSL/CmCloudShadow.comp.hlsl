@@ -21,6 +21,7 @@ struct CmCloudShadowParams_BT
     float4 cloudLayer;
     float4 cloudMarch;
     float4 mapProjection;
+    float4 cloudShape;
 };
 
 [[vk::binding(0, 0), vk::image_format("r16f")]] RWTexture3D<float> cloudShadowOut;
@@ -28,6 +29,7 @@ struct CmCloudShadowParams_BT
 [[vk::binding(2, 0)]] Texture3D<float4> cloudShapeNoiseTex;
 [[vk::binding(3, 0)]] Texture3D<float4> cloudDetailNoiseTex;
 [[vk::binding(4, 0)]] SamplerState cloudNoiseSampler;
+[[vk::binding(5, 0)]] Texture2D<float4> cloudWeatherTex;
 
 #include "CloudLayer.hlsli"
 
@@ -42,15 +44,28 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
+    uint sizeX, sizeY, slices;
+    cloudShadowOut.GetDimensions(sizeX, sizeY, slices);
+
     CloudLayer layer;
     layer.altitude  = params.sunDirection.w;
     layer.thickness = max(params.cloudLayer.x, 0.025);
-    layer.coverage  = clamp(params.cloudLayer.y, 0.0, 0.99);
+    layer.coverage  = clamp(params.cloudLayer.y, 0.0, 1.0);
     layer.density   = max(params.cloudLayer.z, 0.0);
-    layer.detail    = clamp(params.cloudLayer.w, 0.0, 0.9);
+    layer.detail    = clamp(params.cloudLayer.w, 0.0, 1.0);
     layer.time      = params.cloudMarch.x;
     layer.speed     = params.cloudMarch.y;
+    cloudApplyShapeParams(layer, params.cloudShape);
     cloudPrepareLayer(layer);
+
+    if (layer.coverage <= 1.0e-3 || layer.density <= 0.0)
+    {
+        for (int k = 0; k < (int)slices; k++)
+        {
+            cloudShadowOut[int3(ipos, k)] = 0.0;
+        }
+        return;
+    }
 
     int steps = CLOUD_SHADOW_STEPS;
 
@@ -66,9 +81,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 bitangent;
     float sampleStep;
     cloudSunSampleBasis(sunDir, dt, tangent, bitangent, sampleStep);
-
-    uint sizeX, sizeY, slices;
-    cloudShadowOut.GetDimensions(sizeX, sizeY, slices);
 
     int k = (int)slices - 1;
     const float invSliceSpan = 1.0 / (float)max((int)slices - 1, 1);
@@ -90,9 +102,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     for (int i = steps - 1; i >= 0; i--)
     {
         const float at = ((float)i + 0.5) * dt;
+        const float3 samplePos = cloudSunSample(origin, sunDir, at, tangent, bitangent, sampleStep, i);
+        const float h = (samplePos.z - layer.altitude) / layer.thickness;
         const float col = cloudDensity3D(
-            layer, cloudSunSample(origin, sunDir, at, tangent, bitangent, sampleStep, i),
-            false, cloudShapeNoiseTex, cloudDetailNoiseTex, cloudNoiseSampler) * dt;
+            layer, samplePos, h, false,
+            cloudShapeNoiseTex, cloudDetailNoiseTex, cloudWeatherTex, cloudNoiseSampler) * dt;
 
         while (k >= 0)
         {

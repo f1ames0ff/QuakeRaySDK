@@ -351,7 +351,7 @@ void CheckAaaCloudEclipse(nvrhi::IDevice *device,
     aaa.cloudColor[0] = aaa.cloudColor[1] = aaa.cloudColor[2] = 1.0f;
     aaa.cloudAnchor[0] = 1600.0f;
     aaa.cloudAnchor[1] = 3200.0f;
-    aaa.cloudParams[0] = 0.0f;
+    aaa.cloudParams[0] = 1.0f;
     aaa.cloudParams[1] = 8.0f;
     aaa.cloudParams[2] = 0.0f;
     aaa.cloudParams[3] = 1.0f;
@@ -844,6 +844,72 @@ void CheckProceduralSkyPerformance(nvrhi::IDevice *device,
             "staggered partial-face AAA procedural sky exceeded 0.35 ms GPU budget: " + std::to_string(bestPartialMedian));
 }
 
+void CheckCloudWeather2DLutStats(nvrhi::IDevice *device, qray::RhiCloudsPass &clouds)
+{
+    auto *weatherTex = clouds.GetWeatherTexture();
+    Require(weatherTex != nullptr, "cloud 2D weather map texture missing");
+    const auto wDesc = weatherTex->getDesc();
+    Require(wDesc.width == 512 && wDesc.height == 512, "weather map must be 512x512");
+
+    nvrhi::TextureDesc stDesc;
+    stDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    stDesc.format = nvrhi::Format::RGBA8_UNORM;
+    stDesc.width = 512;
+    stDesc.height = 512;
+    stDesc.mipLevels = 1;
+    stDesc.isUAV = false;
+    stDesc.isRenderTarget = false;
+    stDesc.keepInitialState = false;
+    auto st = device->createStagingTexture(stDesc, nvrhi::CpuAccessMode::Read);
+    Require(st != nullptr, "create weather readback");
+
+    auto cmd = device->createCommandList();
+    cmd->open();
+    cmd->copyTexture(st, nvrhi::TextureSlice(), weatherTex, nvrhi::TextureSlice().setSize(512u, 512u, 1u));
+    cmd->close();
+    device->executeCommandList(cmd);
+    device->waitForIdle();
+
+    size_t pitch = 0;
+    const auto *p = static_cast<const uint8_t *>(
+        device->mapStagingTexture(st, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    Require(p != nullptr, "map weather readback");
+
+    double sumR = 0.0, sumSqR = 0.0, seamX = 0.0, seamY = 0.0;
+    double minR = 1.0, maxR = 0.0;
+    for (uint32_t y = 0; y < 512; ++y)
+    {
+        for (uint32_t x = 0; x < 512; ++x)
+        {
+            const double r = double(p[y * pitch + x * 4 + 0]) / 255.0;
+            sumR += r;
+            sumSqR += r * r;
+            minR = std::min(minR, r);
+            maxR = std::max(maxR, r);
+        }
+        const double rLeft = double(p[y * pitch + 0]) / 255.0;
+        const double rRight = double(p[y * pitch + 511 * 4]) / 255.0;
+        seamX += std::abs(rLeft - rRight);
+    }
+    for (uint32_t x = 0; x < 512; ++x)
+    {
+        const double rTop = double(p[0 * pitch + x * 4]) / 255.0;
+        const double rBot = double(p[511 * pitch + x * 4]) / 255.0;
+        seamY += std::abs(rTop - rBot);
+    }
+    device->unmapStagingTexture(st);
+
+    const double n = 512.0 * 512.0;
+    const double meanR = sumR / n;
+    const double stdR = std::sqrt(std::max(sumSqR / n - meanR * meanR, 0.0));
+    seamX /= 512.0;
+    seamY /= 512.0;
+    std::cout << "2D cloud weather LUT stats: mean=" << meanR << ", std=" << stdR
+              << ", range=[" << minR << ", " << maxR << "], seam=(" << seamX << ", " << seamY << ")\n";
+    Require(stdR > 0.10 && minR < 0.15 && maxR > 0.85, "weather map lacks macro island contrast");
+    Require(seamX < 0.05 && seamY < 0.05, "weather map has non-periodic wrap seam");
+}
+
 void CheckCloudNoise3DLutStats(nvrhi::IDevice *device, qray::RhiCloudsPass &clouds)
 {
     Require(clouds.GetNoiseBakeCount() == 1u, "3D cloud noise must bake exactly once at init");
@@ -855,8 +921,9 @@ void CheckCloudNoise3DLutStats(nvrhi::IDevice *device, qray::RhiCloudsPass &clou
     const auto detailDesc = detailTex->getDesc();
     Require(shapeDesc.width == 128 && shapeDesc.height == 128 && shapeDesc.depth == 128,
             "shape noise must be 128^3");
-    Require(detailDesc.width == 32 && detailDesc.height == 32 && detailDesc.depth == 32,
-            "detail noise must be 32^3");
+    Require(detailDesc.width == 64 && detailDesc.height == 64 && detailDesc.depth == 64,
+            "detail noise must be 64^3");
+    CheckCloudWeather2DLutStats(device, clouds);
 
     nvrhi::TextureDesc stDesc;
     stDesc.dimension = nvrhi::TextureDimension::Texture2D;
@@ -1225,12 +1292,805 @@ void CheckAnalyticPlanetsAndRingsProbe(nvrhi::IDevice *device,
             "Cassini ring division contrast failed");
 }
 
+struct CloudCoverageMetrics
+{
+    double coveredFraction = 0.0;
+    double coherence = 0.0;
+    size_t coveredCount = 0;
+};
+
+float CubemapTexelDirZ(uint32_t f, uint32_t x, uint32_t y, uint32_t side, const float faceBasis[18][4])
+{
+    const float ndcX = (float(x) + 0.5f) / float(side) * 2.0f - 1.0f;
+    const float ndcY = (float(y) + 0.5f) / float(side) * 2.0f - 1.0f;
+    const float *right = faceBasis[f * 3u + 0u];
+    const float *up = faceBasis[f * 3u + 1u];
+    const float *fwd = faceBasis[f * 3u + 2u];
+    const float dx = ndcX * right[0] + (-ndcY) * up[0] + fwd[0];
+    const float dy = ndcX * right[1] + (-ndcY) * up[1] + fwd[1];
+    const float dz = ndcX * right[2] + (-ndcY) * up[2] + fwd[2];
+    const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    return len > 1e-6f ? (dz / len) : 0.0f;
+}
+
+bool IsUpperInteriorTexel(const std::vector<uint8_t> &upperMask, uint32_t x, uint32_t y, uint32_t side)
+{
+    if (x == 0u || x + 1u >= side || y == 0u || y + 1u >= side)
+    {
+        return false;
+    }
+    return upperMask[size_t(y) * side + (x - 1u)] != 0u &&
+           upperMask[size_t(y) * side + (x + 1u)] != 0u &&
+           upperMask[size_t(y - 1u) * side + x] != 0u &&
+           upperMask[size_t(y + 1u) * side + x] != 0u;
+}
+
+size_t CountCoveredNeighbors(const std::vector<float> &cube, size_t row, uint32_t x, uint32_t side)
+{
+    const size_t offsets[4] = {
+        row + size_t(x - 1u) * 4u + 3u,
+        row + size_t(x + 1u) * 4u + 3u,
+        row - size_t(side) * 4u + size_t(x) * 4u + 3u,
+        row + size_t(side) * 4u + size_t(x) * 4u + 3u,
+    };
+    size_t matches = 0u;
+    for (size_t off : offsets)
+    {
+        if (cube[off] < 0.95f)
+        {
+            ++matches;
+        }
+    }
+    return matches;
+}
+
+CloudCoverageMetrics MeasureUpperCloudMetrics(const std::vector<float> &cube, uint32_t side,
+                                              const float faceBasis[18][4])
+{
+    const size_t faceStride = size_t(side) * side * 4u;
+    size_t totalTexels = 0;
+    size_t covered = 0;
+    size_t interiorCovered = 0;
+    size_t neighborMatches = 0;
+    std::vector<uint8_t> upperMask(size_t(side) * side, 0u);
+
+    for (uint32_t f = 0; f < 6u; ++f)
+    {
+        for (uint32_t y = 0; y < side; ++y)
+        {
+            for (uint32_t x = 0; x < side; ++x)
+            {
+                upperMask[size_t(y) * side + x] =
+                    CubemapTexelDirZ(f, x, y, side, faceBasis) > 0.05f ? 1u : 0u;
+            }
+        }
+
+        for (uint32_t y = 0; y < side; ++y)
+        {
+            for (uint32_t x = 0; x < side; ++x)
+            {
+                if (upperMask[size_t(y) * side + x] == 0u)
+                {
+                    continue;
+                }
+                ++totalTexels;
+                const size_t idx = f * faceStride + (size_t(y) * side + x) * 4u + 3u;
+                if (cube[idx] < 0.90f)
+                {
+                    ++covered;
+                    if (IsUpperInteriorTexel(upperMask, x, y, side))
+                    {
+                        ++interiorCovered;
+                        const size_t row = f * faceStride + size_t(y) * side * 4u;
+                        neighborMatches += CountCoveredNeighbors(cube, row, x, side);
+                    }
+                }
+            }
+        }
+    }
+
+    CloudCoverageMetrics out;
+    out.coveredCount = covered;
+    out.coveredFraction = double(covered) / double(std::max<size_t>(totalTexels, 1u));
+    out.coherence = interiorCovered > 0u
+        ? double(neighborMatches) / (4.0 * double(interiorCovered))
+        : 1.0;
+    return out;
+}
+
+double MeasureCloudSilhouetteGradient(const std::vector<float> &cube, uint32_t side,
+                                      const float faceBasis[18][4])
+{
+    const size_t faceStride = size_t(side) * side * 4u;
+    double gradSum = 0.0;
+    size_t edgeSamples = 0;
+    for (uint32_t f = 0; f < 6u; ++f)
+    {
+        for (uint32_t y = 1u; y + 1u < side; ++y)
+        {
+            for (uint32_t x = 1u; x + 1u < side; ++x)
+            {
+                const float dirZ = CubemapTexelDirZ(f, x, y, side, faceBasis);
+                if (dirZ <= 0.08f || dirZ >= 0.75f)
+                {
+                    continue;
+                }
+                const size_t idx = f * faceStride + (size_t(y) * side + x) * 4u + 3u;
+                const float a = cube[idx];
+                if (a > 0.05f && a < 0.95f)
+                {
+                    const float dx = std::abs(cube[idx + 4u] - a);
+                    const float dy = std::abs(cube[idx + size_t(side) * 4u] - a);
+                    gradSum += 0.5 * double(dx + dy);
+                    ++edgeSamples;
+                }
+            }
+        }
+    }
+    return edgeSamples > 0u ? (gradSum / double(edgeSamples)) : 0.0;
+}
+
+void DumpScenarioCapture(nvrhi::IDevice *device,
+                         qray::RhiProceduralSkyPass &sky,
+                         const std::string &captureDir,
+                         const std::string &fileName)
+{
+    if (captureDir.empty())
+    {
+        return;
+    }
+    std::filesystem::create_directories(captureDir);
+    const auto image = ReadCube(device, sky.GetCubemapTexture());
+    std::ofstream out(captureDir + "/" + fileName, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(image.data()), image.size() * sizeof(float));
+    Require(bool(out), "write scenario sky capture " + fileName);
+}
+
+void CheckCoverageCoherenceScaleAndThickness(nvrhi::IDevice *device,
+                                             qray::rhi::RhiFrameContext &frames,
+                                             qray::RhiCloudsPass &clouds,
+                                             qray::RhiProceduralSkyPass &sky,
+                                             const std::string &captureDir)
+{
+    qray::RhiProceduralSkyPass::Params base = MakeAaaBaseParams();
+    base.sunDirection[0] = 0.55f;
+    base.sunDirection[1] = 0.25f;
+    base.sunDirection[2] = 0.79687f;
+    base.sunDirection[3] = 1.0f;
+    base.cloudColor[0] = base.cloudColor[1] = base.cloudColor[2] = 1.0f;
+    base.cloudParams[1] = 0.95f;
+    base.cloudParams[2] = 0.0f;
+    base.cloudParams[3] = 1.0f;
+    base.cloudAnchor[0] = 420.0f;
+    base.cloudAnchor[1] = -810.0f;
+    base.cloudAnchor[2] = 2.0f;
+    base.cloudAnchor[3] = 0.45f;
+    base.cloudShape[0] = 1.15f;
+    base.cloudShape[1] = 0.55f;
+    base.cloudShape[2] = 1.00f;
+    base.cloudShape[3] = 0.35f;
+
+    auto renderCase = [&](uint32_t slot, float cov, float thickness, float scale, float timeSec = 0.0f) {
+        base.cloudParams[0] = cov;
+        base.cloudLayer[1] = thickness;
+        base.cloudShape[0] = scale;
+        base.cloudColor[3] = timeSec;
+        qray::RhiCloudsPass::LayerParams layer{};
+        std::memcpy(&layer, &base, sizeof(base));
+        layer.cloudMarch[0] = float(qray::RhiCloudsPass::GetViewSteps(2));
+        layer.cloudMarch[2] = base.cloudAnchor[3];
+        layer.cloudMarch[3] = 0.72f;
+        qray::RhiCloudsPass::ShadowParams shadow{};
+        std::memcpy(shadow.sunDirection, base.sunDirection, sizeof(shadow.sunDirection));
+        shadow.sunDirection[3] = base.cloudLayer[0];
+        shadow.cloudLayer[0] = base.cloudLayer[1];
+        shadow.cloudLayer[1] = base.cloudParams[0];
+        shadow.cloudLayer[2] = base.cloudParams[1];
+        shadow.cloudLayer[3] = layer.cloudMarch[2];
+        shadow.cloudMarch[0] = base.cloudColor[3];
+        shadow.cloudMarch[1] = base.cloudParams[2];
+        std::memcpy(shadow.cloudShape, base.cloudShape, sizeof(shadow.cloudShape));
+
+        frames.BeginSlot(slot);
+        const bool updated = clouds.Render(frames.GetCommandList(slot), slot, layer, shadow, 2);
+        Require(sky.SetCloudLayer(clouds.GetLayerTexture(), clouds.GetLayerSampler()), "rebind cloud layer");
+        sky.Render(frames.GetCommandList(slot), slot, base, updated,
+                   clouds.GetLastUpdatedFaceOffset(), clouds.GetLastUpdatedFaceCount());
+        frames.EndSlot(slot);
+        return ReadCube(device, clouds.GetLayerTexture());
+    };
+
+    const auto c0 = renderCase(0, 0.0f, 2250.0f, 1.15f);
+    const auto m0 = MeasureUpperCloudMetrics(c0, 1024u, base.faceBasis);
+    Require(m0.coveredCount == 0u, "coverage = 0.0 must render completely clear sky");
+
+    const auto c32 = renderCase(1, 0.32f, 2250.0f, 1.25f);
+    const auto m32 = MeasureUpperCloudMetrics(c32, 1024u, base.faceBasis);
+    DumpScenarioCapture(device, sky, captureDir, "isolated_day.bin");
+
+    const auto c60 = renderCase(0, 0.60f, 2250.0f, 1.25f);
+    const auto m60 = MeasureUpperCloudMetrics(c60, 1024u, base.faceBasis);
+
+    const auto c100 = renderCase(1, 1.00f, 2250.0f, 1.25f);
+    const auto m100 = MeasureUpperCloudMetrics(c100, 1024u, base.faceBasis);
+
+    std::cout << "Cloud upper-hemisphere coverage/coherence: "
+              << "m0=" << m0.coveredFraction << " (cnt=" << m0.coveredCount << "), "
+              << "m32=" << m32.coveredFraction << " (coh=" << m32.coherence << "), "
+              << "m60=" << m60.coveredFraction << " (coh=" << m60.coherence << "), "
+              << "m100=" << m100.coveredFraction << " (coh=" << m100.coherence << ")"
+              << std::endl;
+
+    Require(m32.coveredFraction > 0.05 && m32.coveredFraction < 0.65,
+            "coverage = 0.32 produced unexpected covered fraction: " + std::to_string(m32.coveredFraction));
+    Require(m32.coherence > 0.88,
+            "coverage = 0.32 fragmented into tiny pieces (coherence=" + std::to_string(m32.coherence) + ")");
+    Require(m60.coveredCount > m32.coveredCount, "higher coverage must cover strictly more sky");
+    Require(m100.coveredFraction > 0.95,
+            "coverage = 1.0 must produce overcast sky (fraction=" + std::to_string(m100.coveredFraction) + ")");
+
+    const auto t1500 = renderCase(0, 0.45f, 1500.0f, 1.00f);
+    DumpScenarioCapture(device, sky, captureDir, "thick_1500.bin");
+    const auto t4500 = renderCase(1, 0.45f, 4500.0f, 1.00f);
+    DumpScenarioCapture(device, sky, captureDir, "thick_4500.bin");
+    const double grad1500 = MeasureCloudSilhouetteGradient(t1500, 1024u, base.faceBasis);
+    const double grad4500 = MeasureCloudSilhouetteGradient(t4500, 1024u, base.faceBasis);
+    std::cout << "Cloud thickness silhouette gradient: grad1500=" << grad1500
+              << ", grad4500=" << grad4500 << std::endl;
+    Require(grad1500 > 1e-4 && grad4500 > grad1500 * 0.60,
+            "increasing thickness stretched cloud noise instead of preserving detail");
+
+    const auto sSmall = renderCase(0, 0.45f, 2250.0f, 0.60f);
+    const auto sLarge = renderCase(1, 0.45f, 2250.0f, 2.00f);
+    double scaleDiffSq = 0.0;
+    for (size_t i = 3; i < sSmall.size() * 5u / 6u; i += 4)
+    {
+        const double d = double(sSmall[i]) - double(sLarge[i]);
+        scaleDiffSq += d * d;
+    }
+    const double scaleRms = std::sqrt(scaleDiffSq / double(5u * 1024u * 1024u));
+    Require(scaleRms > 0.05, "scale parameter had negligible effect on cloud structure");
+
+    // Optional visual inspection captures: golden sunset + animated drift pair.
+    if (!captureDir.empty())
+    {
+        base.sunDirection[0] = 0.94f;
+        base.sunDirection[1] = 0.30f;
+        base.sunDirection[2] = 0.16f;
+        base.cloudParams[2] = qray::RhiCloudsPass::GetWindSpeed(1.0f, 3500.0f);
+        renderCase(0, 0.50f, 2400.0f, 1.20f, 1.0f);
+        DumpScenarioCapture(device, sky, captureDir, "scattered_sunset.bin");
+        renderCase(1, 0.50f, 2400.0f, 1.20f, 1.0f);
+        DumpScenarioCapture(device, sky, captureDir, "drift_t0.bin");
+        renderCase(0, 0.50f, 2400.0f, 1.20f, 3.0f);
+        DumpScenarioCapture(device, sky, captureDir, "drift_t1.bin");
+    }
+
+    std::cout << "Cloud shaping passed: cov0=" << m0.coveredCount
+              << ", cov0.32=" << m32.coveredFraction << " (coherence=" << m32.coherence << ")"
+              << ", cov0.60=" << m60.coveredFraction
+              << ", cov1.00=" << m100.coveredFraction
+              << ", thickGradRatio=" << (grad4500 / std::max(grad1500, 1e-6))
+              << ", scaleRms=" << scaleRms << '\n';
+}
+
+void CheckMoonAuraSmoothness(nvrhi::IDevice *device,
+                             qray::rhi::RhiFrameContext &frames,
+                             qray::RhiProceduralSkyPass &sky)
+{
+    qray::RhiProceduralSkyPass::Params clearNight = MakeAaaBaseParams();
+    clearNight.sunDirection[0] = 0.0f;
+    clearNight.sunDirection[1] = 0.0f;
+    clearNight.sunDirection[2] = -0.8f;
+    clearNight.sunDirection[3] = 0.0f;
+    clearNight.moonDirection[0] = 0.0f;
+    clearNight.moonDirection[1] = 0.0f;
+    clearNight.moonDirection[2] = 1.0f;
+    clearNight.moonParams[0] = 0.80f;
+    clearNight.moonParams[1] = 0.85f;
+    clearNight.moonParams[2] = 1.00f;
+    clearNight.moonParams[3] = 0.90f;
+    clearNight.cloudParams[3] = 0.0f;
+    clearNight.starParams[0] = 0.0f;
+
+    qray::ShGlobalUniform uniform{};
+    for (float moonSize : { 3.5f, 10.0f })
+    {
+        clearNight.moonDirection[3] = 0.022f * moonSize;
+        qray::PopulateProceduralSkyCelestialUniform(clearNight, SKY_TYPE_PROCEDURAL, false, &uniform);
+        const float boundAng = std::acos(std::clamp(uniform.proceduralSkyAtmoExtinction[3], -1.0f, 1.0f));
+        Require(boundAng >= clearNight.moonDirection[3] * 3.5f,
+                "moon aura bound did not scale proportionally with large moon size");
+    }
+
+    clearNight.moonDirection[3] = 0.022f * 4.0f;
+    frames.BeginSlot(1);
+    sky.Render(frames.GetCommandList(1), 1, clearNight);
+    frames.EndSlot(1);
+
+    const auto cube = ReadCube(device, sky.GetCubemapTexture(), 0);
+    const uint32_t side = 1024u;
+    const size_t rowBase = (size_t(4) * side + 512u) * side * 4u;
+    auto lumaAt = [&](uint32_t x) -> double {
+        const size_t idx = rowBase + size_t(x) * 4u;
+        return 0.2126 * double(cube[idx]) + 0.7152 * double(cube[idx + 1u]) + 0.0722 * double(cube[idx + 2u]);
+    };
+
+    const uint32_t startX = 512u + 56u;
+    const uint32_t endX = 512u + 220u;
+    double prev = lumaAt(startX);
+    const double innerGlow = prev;
+    double maxAbsStep = 0.0;
+    double maxRise = 0.0;
+    for (uint32_t x = startX + 1u; x <= endX; ++x)
+    {
+        const double cur = lumaAt(x);
+        const double diff = cur - prev;
+        maxAbsStep = std::max(maxAbsStep, std::abs(diff));
+        maxRise = std::max(maxRise, diff);
+        prev = cur;
+    }
+    const double outerFloor = prev;
+    std::cout << "Moon aura radial check: innerGlow=" << innerGlow
+              << ", outerFloor=" << outerFloor
+              << ", maxAbsStep=" << maxAbsStep
+              << ", maxRise=" << maxRise << '\n';
+    Require(std::isfinite(innerGlow) && std::isfinite(outerFloor), "moon aura sky produced non-finite luma");
+    Require(maxAbsStep < 5.0e-4, "sharp circular halo discontinuity detected around enlarged moon");
+    Require(maxRise < 2.0e-4, "moon aura increased radially outside the lunar disc");
+    Require(innerGlow > outerFloor + 0.001, "moon lost its soft natural limb glow");
+}
+
+void CheckMoonlightAndSilverLining(nvrhi::IDevice *device,
+                                   qray::rhi::RhiFrameContext &frames,
+                                   qray::RhiCloudsPass &clouds,
+                                   qray::RhiProceduralSkyPass &sky,
+                                   const std::string &captureDir)
+{
+    qray::RhiProceduralSkyPass::Params night = MakeAaaBaseParams();
+    night.sunDirection[0] = 0.0f;
+    night.sunDirection[1] = 0.0f;
+    night.sunDirection[2] = -0.8f;
+    night.sunDirection[3] = 0.0f;
+    night.moonDirection[0] = 0.82f;
+    night.moonDirection[1] = 0.0f;
+    night.moonDirection[2] = std::sqrt(1.0f - 0.82f * 0.82f);
+    night.moonDirection[3] = 0.022f * 3.5f;
+    night.moonParams[0] = 0.80f;
+    night.moonParams[1] = 0.85f;
+    night.moonParams[2] = 1.00f;
+    night.moonParams[3] = 0.90f;
+    night.starParams[0] = 1.0f;
+    night.starParams[1] = 1.8f;
+    night.starParams[2] = 1.4f;
+    night.cloudColor[0] = night.cloudColor[1] = night.cloudColor[2] = 1.0f;
+    night.cloudParams[0] = 0.45f;
+    night.cloudParams[1] = 1.05f;
+    night.cloudParams[2] = 0.0f;
+    night.cloudParams[3] = 1.0f;
+    night.cloudAnchor[0] = 150.0f;
+    night.cloudAnchor[1] = 60.0f;
+    night.cloudAnchor[2] = 2.0f;
+    night.cloudAnchor[3] = 0.45f;
+    night.cloudShape[0] = 1.25f;
+    night.cloudShape[1] = 0.60f;
+    night.cloudShape[2] = 1.35f;
+    night.cloudShape[3] = 0.32f;
+
+    qray::RhiCloudsPass::LayerParams layer{};
+    std::memcpy(&layer, &night, sizeof(night));
+    layer.cloudMarch[0] = float(qray::RhiCloudsPass::GetViewSteps(2));
+    layer.cloudMarch[2] = night.cloudAnchor[3];
+    layer.cloudMarch[3] = 0.72f;
+    qray::RhiCloudsPass::ShadowParams shadow{};
+    std::memcpy(shadow.sunDirection, night.sunDirection, sizeof(shadow.sunDirection));
+    shadow.sunDirection[3] = night.cloudLayer[0];
+    shadow.cloudLayer[0] = night.cloudLayer[1];
+    shadow.cloudLayer[1] = night.cloudParams[0];
+    shadow.cloudLayer[2] = night.cloudParams[1];
+    shadow.cloudLayer[3] = layer.cloudMarch[2];
+    std::memcpy(shadow.cloudShape, night.cloudShape, sizeof(shadow.cloudShape));
+
+    frames.BeginSlot(0);
+    const bool updated = clouds.Render(frames.GetCommandList(0), 0, layer, shadow, 2);
+    Require(sky.SetCloudLayer(clouds.GetLayerTexture(), clouds.GetLayerSampler()), "rebind moon layer");
+    sky.Render(frames.GetCommandList(0), 0, night, updated,
+               clouds.GetLastUpdatedFaceOffset(), clouds.GetLastUpdatedFaceCount());
+    frames.EndSlot(0);
+    DumpScenarioCapture(device, sky, captureDir, "night_moon.bin");
+
+    const auto cloudCube = ReadCube(device, clouds.GetLayerTexture());
+    const uint32_t side = 1024u;
+    const size_t faceStride = size_t(side) * side * 4u;
+    double peakNearMoon = 0.0;
+    double awaySum = 0.0;
+    size_t awayCount = 0;
+
+    for (uint32_t f = 0; f < 5u; ++f)
+    {
+        const float rx = night.faceBasis[f * 3 + 0][0], ry = night.faceBasis[f * 3 + 0][1], rz = night.faceBasis[f * 3 + 0][2];
+        const float ux = night.faceBasis[f * 3 + 1][0], uy = night.faceBasis[f * 3 + 1][1], uz = night.faceBasis[f * 3 + 1][2];
+        const float fx = night.faceBasis[f * 3 + 2][0], fy = night.faceBasis[f * 3 + 2][1], fz = night.faceBasis[f * 3 + 2][2];
+
+        for (uint32_t y = 0; y < side; y += 2u)
+        {
+            const float ndcY = (float(y) + 0.5f) / float(side) * 2.0f - 1.0f;
+            for (uint32_t x = 0; x < side; x += 2u)
+            {
+                const size_t idx = f * faceStride + (size_t(y) * side + x) * 4u;
+                if (cloudCube[idx + 3] >= 0.92f)
+                {
+                    continue;
+                }
+                const float ndcX = (float(x) + 0.5f) / float(side) * 2.0f - 1.0f;
+                const float dx = ndcX * rx + (-ndcY) * ux + fx;
+                const float dy = ndcX * ry + (-ndcY) * uy + fy;
+                const float dz = ndcX * rz + (-ndcY) * uz + fz;
+                const float invLen = 1.0f / std::sqrt(dx * dx + dy * dy + dz * dz);
+                const float mu = (dx * night.moonDirection[0] + dy * night.moonDirection[1] + dz * night.moonDirection[2]) * invLen;
+                const double luma = 0.2126 * cloudCube[idx] + 0.7152 * cloudCube[idx + 1] + 0.0722 * cloudCube[idx + 2];
+                if (mu > 0.85f)
+                {
+                    peakNearMoon = std::max(peakNearMoon, luma);
+                }
+                else if (mu < 0.0f)
+                {
+                    awaySum += luma;
+                    ++awayCount;
+                }
+            }
+        }
+    }
+
+    const double meanAway = awayCount > 0u ? (awaySum / double(awayCount)) : 0.0;
+    std::cout << "Moonlight silver-lining check: peakNearMoon=" << peakNearMoon
+              << ", meanAway=" << meanAway << '\n';
+    Require(peakNearMoon > 0.02, "moonlit clouds lacked bright forward-scatter rim near moon");
+    Require(peakNearMoon > meanAway * 2.5, "moonlit clouds lacked silver-lining contrast relative to shaded backs");
+    CheckMoonAuraSmoothness(device, frames, sky);
+}
+
+double MeasureSkyHighFreqRipple(const std::vector<float> &cube, uint32_t side,
+                                const float faceBasis[18][4], const float sunDir[3])
+{
+    const size_t faceStride = size_t(side) * side * 4u;
+    double rippleSum = 0.0;
+    size_t sampleCount = 0u;
+    auto lumaAt = [&](size_t idx) -> double {
+        return 0.2126 * double(cube[idx]) + 0.7152 * double(cube[idx + 1u]) + 0.0722 * double(cube[idx + 2u]);
+    };
+
+    for (uint32_t f = 0; f < 5u; ++f)
+    {
+        const float *r = faceBasis[f * 3u + 0u];
+        const float *u = faceBasis[f * 3u + 1u];
+        const float *fwd = faceBasis[f * 3u + 2u];
+        for (uint32_t y = 2u; y + 2u < side; y += 2u)
+        {
+            const float ndcY = (float(y) + 0.5f) / float(side) * 2.0f - 1.0f;
+            for (uint32_t x = 2u; x + 2u < side; x += 2u)
+            {
+                const float ndcX = (float(x) + 0.5f) / float(side) * 2.0f - 1.0f;
+                const float dx = ndcX * r[0] + (-ndcY) * u[0] + fwd[0];
+                const float dy = ndcX * r[1] + (-ndcY) * u[1] + fwd[1];
+                const float dz = ndcX * r[2] + (-ndcY) * u[2] + fwd[2];
+                const float invLen = 1.0f / std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1e-6f);
+                const float dirZ = dz * invLen;
+                const float dotSun = (dx * sunDir[0] + dy * sunDir[1] + dz * sunDir[2]) * invLen;
+                if (dirZ <= 0.08f || dirZ >= 0.65f || dotSun > 0.992f)
+                {
+                    continue;
+                }
+                const size_t idx = f * faceStride + (size_t(y) * side + x) * 4u;
+                const double c = lumaAt(idx);
+                const double avg = 0.25 * (lumaAt(idx - 4u) + lumaAt(idx + 4u) +
+                                           lumaAt(idx - size_t(side) * 4u) + lumaAt(idx + size_t(side) * 4u));
+                rippleSum += std::abs(c - avg) / std::max(c, 0.25);
+                ++sampleCount;
+            }
+        }
+    }
+    return sampleCount > 0u ? (rippleSum / double(sampleCount)) : 0.0;
+}
+
+void CheckLowQualitySoftnessAndLowAltThick(nvrhi::IDevice *device,
+                                           qray::rhi::RhiFrameContext &frames,
+                                           qray::RhiCloudsPass &clouds,
+                                           qray::RhiProceduralSkyPass &sky,
+                                           const std::string &captureDir)
+{
+    qray::RhiProceduralSkyPass::Params base = MakeAaaBaseParams();
+    base.sunDirection[0] = 0.391f;
+    base.sunDirection[1] = -0.547f;
+    base.sunDirection[2] = 0.740f;
+    base.sunDirection[3] = 1.0f;
+    base.cloudColor[0] = base.cloudColor[1] = base.cloudColor[2] = 1.0f;
+    base.cloudParams[0] = 0.55f;
+    base.cloudParams[1] = 1.11f;
+    base.cloudParams[2] = 0.0f;
+    base.cloudParams[3] = 1.0f;
+    base.cloudAnchor[0] = 420.0f;
+    base.cloudAnchor[1] = -810.0f;
+    base.cloudAnchor[2] = 2.0f;
+    base.cloudAnchor[3] = 0.45f;
+    base.cloudShape[0] = 1.00f;
+    base.cloudShape[1] = 0.55f;
+    base.cloudShape[2] = 1.00f;
+    base.cloudShape[3] = 0.45f;
+
+    auto renderAtQuality = [&](uint32_t slot, uint32_t quality, float altMeters, float thickMeters,
+                               float cov, float speedSetting, float timeSec) {
+        base.cloudLayer[0] = altMeters;
+        base.cloudLayer[1] = thickMeters;
+        base.cloudParams[0] = cov;
+        base.cloudParams[2] = qray::RhiCloudsPass::GetWindSpeed(speedSetting, altMeters);
+        base.cloudColor[3] = timeSec;
+
+        qray::RhiCloudsPass::LayerParams layer{};
+        std::memcpy(&layer, &base, sizeof(base));
+        layer.cloudMarch[0] = float(qray::RhiCloudsPass::GetViewSteps(quality));
+        layer.cloudMarch[2] = base.cloudAnchor[3];
+        layer.cloudMarch[3] = 0.72f;
+
+        qray::RhiCloudsPass::ShadowParams shadow{};
+        std::memcpy(shadow.sunDirection, base.sunDirection, sizeof(shadow.sunDirection));
+        shadow.sunDirection[3] = altMeters;
+        shadow.cloudLayer[0] = thickMeters;
+        shadow.cloudLayer[1] = cov;
+        shadow.cloudLayer[2] = base.cloudParams[1];
+        shadow.cloudLayer[3] = layer.cloudMarch[2];
+        shadow.cloudMarch[0] = timeSec;
+        shadow.cloudMarch[1] = base.cloudParams[2];
+        std::memcpy(shadow.cloudShape, base.cloudShape, sizeof(shadow.cloudShape));
+
+        frames.BeginSlot(slot);
+        const bool updated = clouds.Render(frames.GetCommandList(slot), slot, layer, shadow, quality);
+        Require(sky.SetCloudLayer(clouds.GetLayerTexture(), clouds.GetLayerSampler()), "bind quality cloud layer");
+        sky.Render(frames.GetCommandList(slot), slot, base, updated,
+                   clouds.GetLastUpdatedFaceOffset(), clouds.GetLastUpdatedFaceCount());
+        frames.EndSlot(slot);
+        return updated;
+    };
+
+    renderAtQuality(0, 0u, 3500.0f, 2250.0f, 0.55f, 0.0f, 0.0f);
+    DumpScenarioCapture(device, sky, captureDir, "low_quality.bin");
+    const auto skyLow = ReadCube(device, sky.GetCubemapTexture(), 0);
+    const double lowRipple = MeasureSkyHighFreqRipple(skyLow, 1024u, base.faceBasis, base.sunDirection);
+
+    renderAtQuality(1, 1u, 3500.0f, 2250.0f, 0.55f, 0.0f, 0.0f);
+    DumpScenarioCapture(device, sky, captureDir, "medium_quality.bin");
+    const auto skyMed = ReadCube(device, sky.GetCubemapTexture(), 0);
+    const double medRipple = MeasureSkyHighFreqRipple(skyMed, 1024u, base.faceBasis, base.sunDirection);
+
+    renderAtQuality(0, 1u, 105.525f, 2250.0f, 0.52f, 3.0f, 1.0f);
+    DumpScenarioCapture(device, sky, captureDir, "low_alt_thick.bin");
+    const auto cloudLowAlt = ReadCube(device, clouds.GetLayerTexture());
+    const uint32_t medSide = clouds.GetLayerTexture()->getDesc().width;
+    const auto lowAltMetrics = MeasureUpperCloudMetrics(cloudLowAlt, medSide, base.faceBasis);
+
+    renderAtQuality(1, 3u, 3500.0f, 2250.0f, 0.55f, 3.0f, 0.0f);
+    uint32_t maxDriftFaces = 0u;
+    for (uint32_t f = 1u; f <= 5u; ++f)
+    {
+        const bool updated = renderAtQuality(f % 2u, 3u, 3500.0f, 2250.0f, 0.55f, 3.0f, 0.016f * float(f));
+        Require(updated, "animated ultra clouds must update");
+        maxDriftFaces = std::max(maxDriftFaces, clouds.GetLastUpdatedFaceCount());
+    }
+
+    std::cout << "Low/medium/low-alt/ultra check: lowRipple=" << lowRipple
+              << ", medRipple=" << medRipple
+              << ", lowAltCov=" << lowAltMetrics.coveredFraction
+              << " (coh=" << lowAltMetrics.coherence << ")"
+              << ", ultraMaxDriftFaces=" << maxDriftFaces << '\n';
+
+    Require(lowRipple < 0.020, "low quality cloud sky shows slicing/dithering ripple: " + std::to_string(lowRipple));
+    Require(medRipple < 0.015, "medium quality cloud sky shows slicing/dithering ripple: " + std::to_string(medRipple));
+    Require(lowAltMetrics.coveredFraction > 0.08 && lowAltMetrics.coveredFraction < 0.85,
+            "low-altitude thick cloud layer collapsed or flooded sky: " + std::to_string(lowAltMetrics.coveredFraction));
+    Require(lowAltMetrics.coherence > 0.88,
+            "low-altitude thick cloud layer stretched into fragmented streaks: " + std::to_string(lowAltMetrics.coherence));
+    Require(maxDriftFaces >= 1u && maxDriftFaces <= 2u,
+            "ultra quality rebuilt all faces every animated frame instead of staggering: " + std::to_string(maxDriftFaces));
+}
+
+struct TodCloudStats
+{
+    double meanLuma = 0.0;
+    double sunwardRB = 1.0;
+    double peakNearMoon = 0.0;
+    double meanAwayMoon = 0.0;
+    size_t count = 0u;
+};
+
+void ComputeTodDirections(float hour, float latDeg, float outSun[3], float outMoon[3], float &outCelestialRot)
+{
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kDegToRad = kPi / 180.0f;
+    const float hourAngle = (hour - 12.0f) * (kPi / 12.0f);
+    const float lat = latDeg * kDegToRad;
+    auto arcDir = [](float hAngle, float latRad, float outVec[3]) {
+        outVec[0] = -std::sin(hAngle);
+        outVec[1] = -std::cos(hAngle) * std::sin(latRad);
+        outVec[2] = std::cos(hAngle) * std::cos(latRad);
+    };
+    arcDir(hourAngle, lat, outSun);
+    const float moonLat = (latDeg + (latDeg >= 0.0f ? 15.0f : -15.0f)) * kDegToRad;
+    arcDir(hourAngle + kPi + 0.30f, moonLat, outMoon);
+    outCelestialRot = hourAngle;
+}
+
+TodCloudStats MeasureCloudPresetLighting(const std::vector<float> &cloudCube, uint32_t side,
+                                         const float faceBasis[18][4], const float sunDir[3],
+                                         const float moonDir[3])
+{
+    const size_t faceStride = size_t(side) * side * 4u;
+    double lumaSum = 0.0;
+    double sunRSum = 0.0;
+    double sunBSum = 0.0;
+    size_t sunCount = 0u;
+    double awaySum = 0.0;
+    size_t awayCount = 0u;
+    TodCloudStats out;
+
+    for (uint32_t f = 0; f < 5u; ++f)
+    {
+        const float *r = faceBasis[f * 3u + 0u];
+        const float *u = faceBasis[f * 3u + 1u];
+        const float *fwd = faceBasis[f * 3u + 2u];
+        for (uint32_t y = 0; y < side; y += 2u)
+        {
+            const float ndcY = (float(y) + 0.5f) / float(side) * 2.0f - 1.0f;
+            for (uint32_t x = 0; x < side; x += 2u)
+            {
+                const size_t idx = f * faceStride + (size_t(y) * side + x) * 4u;
+                if (cloudCube[idx + 3u] >= 0.85f)
+                {
+                    continue;
+                }
+                const float ndcX = (float(x) + 0.5f) / float(side) * 2.0f - 1.0f;
+                const float dx = ndcX * r[0] + (-ndcY) * u[0] + fwd[0];
+                const float dy = ndcX * r[1] + (-ndcY) * u[1] + fwd[1];
+                const float dz = ndcX * r[2] + (-ndcY) * u[2] + fwd[2];
+                const float invLen = 1.0f / std::max(std::sqrt(dx * dx + dy * dy + dz * dz), 1e-6f);
+                const float muSun = (dx * sunDir[0] + dy * sunDir[1] + dz * sunDir[2]) * invLen;
+                const float muMoon = (dx * moonDir[0] + dy * moonDir[1] + dz * moonDir[2]) * invLen;
+                const double luma = 0.2126 * double(cloudCube[idx]) +
+                                    0.7152 * double(cloudCube[idx + 1u]) +
+                                    0.0722 * double(cloudCube[idx + 2u]);
+                lumaSum += luma;
+                ++out.count;
+                if (muSun > 0.70f)
+                {
+                    sunRSum += double(cloudCube[idx]);
+                    sunBSum += double(cloudCube[idx + 2u]);
+                    ++sunCount;
+                }
+                if (muMoon > 0.85f)
+                {
+                    out.peakNearMoon = std::max(out.peakNearMoon, luma);
+                }
+                else if (muMoon < 0.0f)
+                {
+                    awaySum += luma;
+                    ++awayCount;
+                }
+            }
+        }
+    }
+
+    out.meanLuma = out.count > 0u ? (lumaSum / double(out.count)) : 0.0;
+    out.sunwardRB = (sunCount > 0u && sunBSum > 1e-9) ? (sunRSum / sunBSum) : 1.0;
+    out.meanAwayMoon = awayCount > 0u ? (awaySum / double(awayCount)) : 0.0;
+    return out;
+}
+
+void CheckTimeOfDayPresets(nvrhi::IDevice *device,
+                           qray::rhi::RhiFrameContext &frames,
+                           qray::RhiCloudsPass &clouds,
+                           qray::RhiProceduralSkyPass &sky,
+                           const std::string &captureDir)
+{
+    auto runTod = [&](uint32_t slot, float hour, bool moonEnabled, const char *capName) {
+        qray::RhiProceduralSkyPass::Params p = MakeAaaBaseParams();
+        float sunDir[3] = {};
+        float moonDir[3] = {};
+        float celRot = 0.0f;
+        ComputeTodDirections(hour, 35.0f, sunDir, moonDir, celRot);
+        std::memcpy(p.sunDirection, sunDir, 12);
+        p.sunDirection[3] = 1.0f;
+        std::memcpy(p.moonDirection, moonDir, 12);
+        p.moonDirection[3] = 0.022f;
+        p.moonParams[0] = moonEnabled ? (190.0f / 255.0f) : 0.0f;
+        p.moonParams[1] = moonEnabled ? (210.0f / 255.0f) : 0.0f;
+        p.moonParams[2] = moonEnabled ? 1.0f : 0.0f;
+        p.moonParams[3] = 0.85f;
+        p.atmosphereParams[3] = celRot;
+        p.starParams[0] = 1.0f;
+        p.starParams[1] = 1.0f;
+        p.starParams[2] = 1.0f;
+        p.cloudColor[0] = p.cloudColor[1] = p.cloudColor[2] = 1.0f;
+        p.cloudParams[0] = 0.48f;
+        p.cloudParams[1] = 0.95f;
+        p.cloudParams[2] = 0.0f;
+        p.cloudParams[3] = 1.0f;
+        p.cloudAnchor[0] = 420.0f;
+        p.cloudAnchor[1] = -810.0f;
+        p.cloudAnchor[2] = 2.0f;
+        p.cloudAnchor[3] = 0.45f;
+        p.cloudShape[0] = 1.15f;
+        p.cloudShape[1] = 0.55f;
+        p.cloudShape[2] = 1.00f;
+        p.cloudShape[3] = 0.45f;
+
+        qray::RhiCloudsPass::LayerParams layer{};
+        std::memcpy(&layer, &p, sizeof(p));
+        layer.cloudMarch[0] = float(qray::RhiCloudsPass::GetViewSteps(2));
+        layer.cloudMarch[2] = p.cloudAnchor[3];
+        layer.cloudMarch[3] = 0.72f;
+        qray::RhiCloudsPass::ShadowParams shadow{};
+        std::memcpy(shadow.sunDirection, p.sunDirection, sizeof(shadow.sunDirection));
+        shadow.sunDirection[3] = p.cloudLayer[0];
+        shadow.cloudLayer[0] = p.cloudLayer[1];
+        shadow.cloudLayer[1] = p.cloudParams[0];
+        shadow.cloudLayer[2] = p.cloudParams[1];
+        shadow.cloudLayer[3] = layer.cloudMarch[2];
+        std::memcpy(shadow.cloudShape, p.cloudShape, sizeof(shadow.cloudShape));
+
+        frames.BeginSlot(slot);
+        const bool updated = clouds.Render(frames.GetCommandList(slot), slot, layer, shadow, 2u);
+        Require(sky.SetCloudLayer(clouds.GetLayerTexture(), clouds.GetLayerSampler()), "bind TOD cloud layer");
+        sky.Render(frames.GetCommandList(slot), slot, p, updated,
+                   clouds.GetLastUpdatedFaceOffset(), clouds.GetLastUpdatedFaceCount());
+        frames.EndSlot(slot);
+        if (capName != nullptr)
+        {
+            DumpScenarioCapture(device, sky, captureDir, capName);
+        }
+        const auto cloudCube = ReadCube(device, clouds.GetLayerTexture());
+        return MeasureCloudPresetLighting(cloudCube, 1024u, p.faceBasis, sunDir, moonDir);
+    };
+
+    const auto dawn = runTod(0, 6.15f, true, "tod_dawn.bin");
+    const auto noon = runTod(1, 12.0f, true, "tod_noon.bin");
+    const auto sunset = runTod(0, 17.85f, true, "tod_sunset.bin");
+    const auto twilight = runTod(1, 18.25f, true, "tod_twilight.bin");
+    const auto night = runTod(0, 0.0f, true, "tod_night.bin");
+    const auto moonless = runTod(1, 0.0f, false, nullptr);
+
+    std::cout << "Time-of-day cloud luma: dawn=" << dawn.meanLuma << " (R/B=" << dawn.sunwardRB << ")"
+              << ", noon=" << noon.meanLuma
+              << ", sunset=" << sunset.meanLuma << " (R/B=" << sunset.sunwardRB << ")"
+              << ", twilight=" << twilight.meanLuma
+              << ", night=" << night.meanLuma << " (moonNear=" << night.peakNearMoon
+              << ", away=" << night.meanAwayMoon << ")"
+              << ", moonlessNight=" << moonless.meanLuma << '\n';
+
+    Require(dawn.count > 1000u && noon.count > 1000u && night.count > 1000u, "TOD cloud coverage missing");
+    Require(noon.meanLuma > dawn.meanLuma && noon.meanLuma > sunset.meanLuma,
+            "noon clouds must be brighter than dawn/sunset");
+    Require(dawn.meanLuma > twilight.meanLuma && sunset.meanLuma > twilight.meanLuma,
+            "dawn/sunset clouds must be brighter than twilight");
+    Require(twilight.meanLuma > night.meanLuma,
+            "twilight clouds must be brighter than night");
+    Require(night.meanLuma < noon.meanLuma * 0.05,
+            "night clouds must be much darker than daytime noon clouds");
+    Require(night.meanLuma > moonless.meanLuma * 1.8,
+            "moonlight must visibly illuminate night clouds compared to moonless night");
+    Require(night.peakNearMoon > night.meanAwayMoon * 3.5 && night.peakNearMoon < 0.45,
+            "night moonlit silver lining outside expected contrast/brightness range");
+    Require(dawn.sunwardRB > 1.15 && sunset.sunwardRB > 1.15,
+            "dawn and sunset sunward clouds lacked warm scattering tint");
+}
+
 void RunAaaAndCosmicSkyProbes(nvrhi::IDevice *device,
                               qray::rhi::RhiFrameContext &frames,
                               qray::RhiCloudsPass &clouds,
                               qray::RhiProceduralSkyPass &sky,
-                              const std::string &probePath)
+                              const std::string &probePath,
+                              int argc,
+                              char **argv)
 {
+    const std::string captureDir = argc > 3 ? std::string(argv[3]) : std::string();
     const double starsOnPeak = CheckAaaZenithAndStars(device, frames, sky);
     CheckAaaCloudEclipse(device, frames, clouds, sky, starsOnPeak);
     CheckAaaSunsetAsymmetryAndNightMoon(device, frames, sky);
@@ -1238,7 +2098,11 @@ void RunAaaAndCosmicSkyProbes(nvrhi::IDevice *device,
     CheckTwilightHorizonStarFade(device, frames, clouds, sky, probePath);
     CheckProceduralSkyPerformance(device, frames, sky);
     CheckCloudNoise3DLutAndPerf(device, frames, clouds);
+    CheckCoverageCoherenceScaleAndThickness(device, frames, clouds, sky, captureDir);
+    CheckMoonlightAndSilverLining(device, frames, clouds, sky, captureDir);
     CheckCirrusLayer(device, frames, sky);
+    CheckLowQualitySoftnessAndLowAltThick(device, frames, clouds, sky, captureDir);
+    CheckTimeOfDayPresets(device, frames, clouds, sky, captureDir);
     CheckCosmicBackdropCacheAndGi(device, frames, sky);
     CheckAnalyticPlanetsAndRingsProbe(device, frames, clouds, sky, probePath);
 }
@@ -1260,7 +2124,9 @@ int main(int argc, char **argv)
             Require(clouds.Create(device, &frames, shaders.c_str(), print), "create cloud passes");
             qray::RhiProceduralSkyPass sky;
             Require(sky.Create(device, &frames, shaders.c_str(), clouds.GetLayerTexture(), clouds.GetLayerSampler(), print), "create sky pass");
-            Require(sky.SetCloudNoise(clouds.GetShapeNoiseTexture(), clouds.GetDetailNoiseTexture(), clouds.GetNoiseSampler()), "bind 3D cloud noise");
+            Require(sky.SetCloudNoise(clouds.GetShapeNoiseTexture(), clouds.GetDetailNoiseTexture(),
+                                      clouds.GetNoiseSampler(), clouds.GetWeatherTexture()),
+                    "bind 3D cloud noise and weather map");
             auto captureSky = [&](const std::string &name)
             {
                 if (argc <= 3) return;
@@ -1368,6 +2234,7 @@ int main(int argc, char **argv)
             std::memcpy(uniform.cloudShadowPlacement, placement.data(), 16);
             qray::RhiCloudsPass::LayerParams tinyLayer = layer;
             tinyLayer.cloudLayer[0] = 0.0f;
+            tinyLayer.cloudLayer[1] = 0.0f;
             tinyLayer.sunDirection[2] = tinyLayer.sunDirection[3] = 1.0f;
             const auto tinyPlacement = qray::RhiCloudsPass::MakeShadowPlacement(tinyLayer);
             Require(std::abs(tinyPlacement[3] - 0.025f) < 1e-6f,
@@ -1466,7 +2333,7 @@ int main(int argc, char **argv)
 
             layer.cloudLayer[0] = shadow.sunDirection[3] = 250;
             layer.cloudLayer[1] = shadow.cloudLayer[0] = 125;
-            p.cloudParams[0] = layer.cloudParams[0] = shadow.cloudLayer[1] = 0;
+            p.cloudParams[0] = layer.cloudParams[0] = shadow.cloudLayer[1] = 1;
             p.cloudParams[1] = layer.cloudParams[1] = shadow.cloudLayer[2] = 8;
             uniform.cloudLayerMotion[1] = 250;
             uniform.cloudLayerMotion[2] = 125;
@@ -1603,7 +2470,7 @@ int main(int argc, char **argv)
             Require(!render(2, 0), "disabled clouds recorded a volume march");
             CheckClear(ReadCube(device, sky.GetEnvironmentTexture(), 0, 16), p.skyTint);
 
-            RunAaaAndCosmicSkyProbes(device, frames, clouds, sky, probes + "CloudsProbe.comp.spv");
+            RunAaaAndCosmicSkyProbes(device, frames, clouds, sky, probes + "CloudsProbe.comp.spv", argc, argv);
 
             frames.WaitForIdle();
         }

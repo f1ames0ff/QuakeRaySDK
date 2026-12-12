@@ -73,14 +73,15 @@ must send meters directly.
 | Cloud input | Range / meaning |
 |---|---|
 | Color | Linear RGB. |
-| Coverage | `0..1`; `0` removes coverage. |
+| Coverage | `0..1`; `0` is clear sky (no clouds), `1` is full overcast. |
 | Density | Positive density scalar; QuakeRay UI exposes up to `10`. |
 | Speed | Non-negative cloud-layer motion rate. |
 | Enabled | `0` or `1`; the cloud block is ignored unless the sky is procedural. |
 | Height | Base altitude in meters. |
-| Thickness | Layer thickness in meters. |
+| Thickness | Vertical cloud-tower height in meters (horizontal and detail frequencies stay decoupled so thicker layers grow taller formations rather than stretching noise). |
 | Opacity | Passed through `skyColorSaturation`, `0..1`. |
 | Quality | `0` low, `1` medium, `2` high, `3` ultra; maximum is `QR_SKY_CLOUDS_MAX_QUALITY`. All levels use the volumetric cloud path. |
+| Shape extensions | Set `proceduralCloudsShapeConfigured = QR_TRUE` to override defaults (`proceduralCloudsScale` `0.25..4.0` default `1.0`, `proceduralCloudsType` `0..1` stratus-to-cumulus default `0.55`, `proceduralCloudsDetail` `0..1` default `0.45`, `proceduralCloudsSoftness` `0..1` default `0.45`, `proceduralCloudsSilverLining` `0..2` default `1.0`). |
 
 Clouds need a supplied sun/global light for their expected sun lighting and
 god rays. Register the directional light through `qrUploadDirectionalLight`;

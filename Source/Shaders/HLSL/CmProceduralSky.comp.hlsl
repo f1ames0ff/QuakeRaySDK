@@ -37,6 +37,7 @@ struct Params_BT
     float4 starParams;          // x = stars enabled, y = stars density, z = stars intensity, w = clock (s)
     float4 cloudLayer;          // x = altitude (m), y = thickness (m), z = sun scale, w = sky scale
     float4 cloudAnchor;         // xyz = viewer position (m), w = cloud detail factor
+    float4 cloudShape;          // x = scale, y = cloudType, z = silverLining, w = softness
 };
 
 struct ProceduralSkyPush_BT
@@ -58,12 +59,13 @@ struct ProceduralSkyPush_BT
 [[vk::binding(9, 0)]] Texture3D<float4> cloudShapeNoiseTex;
 [[vk::binding(10, 0)]] Texture3D<float4> cloudDetailNoiseTex;
 [[vk::binding(11, 0)]] SamplerState cloudNoiseSampler;
+[[vk::binding(12, 0)]] Texture2D<float4> cloudWeatherTex;
 
 #include "CloudLayer.hlsli"
 #include "AtmosphereCommon.hlsli"
 #include "ProceduralCelestial.hlsli"
 
-static const float CLOUD_READ_SPREAD = 1.0;
+static const float CLOUD_READ_SPREAD = 1.85;
 static const float SUN_DISC_CLOUD_HIDE = 4.0;
 
 [numthreads(16, 16, 1)]
@@ -129,8 +131,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float3 moonAtmoColor = max(params.moonParams.xyz, (float3)0.0) * moonPhaseScale;
     bool moonActive = moonAngRad > 0.0 && max(moonAtmoColor.r, max(moonAtmoColor.g, moonAtmoColor.b)) > 1.0e-5;
 
-    float nearSunCos = cos(min(max(sunAngRad * 3.0, 0.06), 0.35));
-    float nearMoonCos = cos(min(moonAngRad + 0.05, 1.2));
+    float nearSunAng = min(max(sunAngRad * 3.0, 0.06), 0.35);
+    float nearSunCos = cos(nearSunAng);
+    float nearMoonAng = min(moonAngRad + 0.035, 1.2);
+    float nearMoonCos = cos(nearMoonAng);
     bool nearSun = sunAmount > 0.0 && sunAngRad > 0.0 && dot(dir, sunDir) > nearSunCos;
     bool nearMoon = moonActive && moonDir.z > -0.10 && dot(dir, moonDir) > nearMoonCos;
 
@@ -146,16 +150,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
                 CloudLayer layer;
                 layer.altitude  = max(params.cloudLayer.x, 0.025);
                 layer.thickness = max(params.cloudLayer.y, 0.025);
-                layer.coverage  = clamp(params.cloudParams.x, 0.0, 0.99);
+                layer.coverage  = clamp(params.cloudParams.x, 0.0, 1.0);
                 layer.density   = max(params.cloudParams.y, 0.0);
-                layer.detail    = clamp(params.cloudAnchor.w, 0.0, 0.9);
+                layer.detail    = clamp(params.cloudAnchor.w, 0.0, 1.0);
                 layer.speed     = params.cloudParams.z;
                 layer.time      = params.cloudColor.w;
+                cloudApplyShapeParams(layer, params.cloudShape);
                 cloudPrepareLayer(layer);
 
                 float exactT = cloudLineOfSightTransmittance3D(
                     layer, params.cloudAnchor.xyz, dir,
-                    cloudShapeNoiseTex, cloudDetailNoiseTex, cloudNoiseSampler);
+                    cloudShapeNoiseTex, cloudDetailNoiseTex, cloudWeatherTex, cloudNoiseSampler);
                 discTransmittance = lerp(1.0, exactT, cloudOpacity);
             }
             else
@@ -247,7 +252,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     float3 moonRadiance = (float3)0.0;
     float moonMask = 0.0;
-    float cosMoonBound = cos(min(moonAngRad + 0.05, 1.2));
+    float cosMoonBound = cos(min(max(moonAngRad * 3.8, moonAngRad + 0.06), 1.25));
     if (moonActive && moonDir.z > -0.10 && dot(dir, moonDir) >= cosMoonBound)
     {
         float3 moonTrans = lerp((float3)1.0, evalSunTransmittanceAtAltitude(10.0, moonDir, atmo), atmoScale);
@@ -296,7 +301,20 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 
     // Keep sharp stars, sun disc, moon disc and planets out of the blurred IBL cubemap to avoid
     // GI fireflies while preserving cosmic backdrop & cirrus glow for colored bounce lighting.
-    float envAlpha = (cloudsOn || cirrusOn) ? ((nearSun || nearMoon) ? totalDiscTrans : totalCloudTrans) : 1.0;
+    float discTransBlend = 0.0;
+    if (nearSun)
+    {
+        float sunInner = cos(min(sunAngRad + 0.006, nearSunAng * 0.9));
+        float sunOuter = cos(min(sunAngRad + 0.025, nearSunAng));
+        discTransBlend = max(discTransBlend, smoothstep(sunOuter, sunInner, dot(dir, sunDir)));
+    }
+    if (nearMoon)
+    {
+        float moonInner = cos(min(moonAngRad + 0.006, nearMoonAng * 0.9));
+        float moonOuter = cos(min(moonAngRad + 0.030, nearMoonAng));
+        discTransBlend = max(discTransBlend, smoothstep(moonOuter, moonInner, dot(dir, moonDir)));
+    }
+    float envAlpha = (cloudsOn || cirrusOn) ? lerp(totalCloudTrans, totalDiscTrans, discTransBlend) : 1.0;
     float3 env = (skyAtmo + cosmicRgb * viewTrans) * totalCloudTrans + totalCloudRadiance;
     envCubemapOut[outPos] = float4(max(env, (float3)0.0) * multiplier, envAlpha);
 }
