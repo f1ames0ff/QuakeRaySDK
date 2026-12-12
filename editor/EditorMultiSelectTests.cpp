@@ -9428,36 +9428,24 @@ bool CheckDefaultFieldCatalogInvariants()
     return true;
 }
 
-bool CheckFieldLocaleRegistrationAndFallback()
+bool CheckInvalidLocaleRejections()
 {
-    const FieldLocaleResetGuard localeGuard("en");
-    if (!Check(EditorActiveFieldLocale() == "en", "initial field locale must be en"))
-    {
-        return false;
-    }
-
     static constexpr EditorFieldSpec kBogus[] = {
         { "fog", "Bogus Fog", "Should be rejected." },
     };
     const EditorFieldLocaleTable emptyCode{ "", "Empty", kBogus, 1u };
     const EditorFieldLocaleTable enOverride{ "en", "English Override", kBogus, 1u };
     const EditorFieldLocaleTable nullEntries{ "xx", "Null Entries", nullptr, 1u };
-    if (!Check(!EditorRegisterFieldLocale(emptyCode) && !EditorRegisterFieldLocale(enOverride) &&
-                   !EditorRegisterFieldLocale(nullEntries) && !EditorSetActiveFieldLocale("zz_missing"),
-               "invalid locale operations must return false"))
-    {
-        return false;
-    }
+    const bool rejectedEmpty = !EditorRegisterFieldLocale(emptyCode);
+    const bool rejectedEn = !EditorRegisterFieldLocale(enOverride);
+    const bool rejectedNull = !EditorRegisterFieldLocale(nullEntries);
+    const bool rejectedMissing = !EditorSetActiveFieldLocale("zz_missing");
+    return Check(rejectedEmpty && rejectedEn && rejectedNull && rejectedMissing,
+                 "invalid locale operations must return false");
+}
 
-    const char *enFogDesc = EditorFieldDescription("fog");
-    const char *enBloomDesc = EditorFieldDescription("rt_bloom");
-    if (!Check(enFogDesc != nullptr && enBloomDesc != nullptr &&
-                   std::string_view(enFogDesc).find("fog_") == std::string_view::npos,
-               "English fog description must exist and omit raw cvar names"))
-    {
-        return false;
-    }
-
+bool CheckRussianLocaleOverridesAndFallback(std::string_view enBloomDesc)
+{
     static constexpr EditorFieldSpec kRuEntries[] = {
         { "fog", "Объемный туман", "Включить объемный туман на уровне." },
         { "rt_bloom", "Свечение", nullptr },
@@ -9472,15 +9460,42 @@ bool CheckFieldLocaleRegistrationAndFallback()
 
     const std::string_view ruFogName(EditorFieldDisplayName("fog"));
     const char *ruFogDesc = EditorFieldDescription("fog");
+    const bool fogMatches =
+        ruFogName == "Объемный туман" && ruFogDesc != nullptr &&
+        std::string_view(ruFogDesc) == "Включить объемный туман на уровне.";
+
     const std::string_view ruBloomName(EditorFieldDisplayName("rt_bloom"));
     const char *ruBloomDesc = EditorFieldDescription("rt_bloom");
-    const std::string_view fallbackGiName(EditorFieldDisplayName("rt_gi_level"));
-    const bool ruOk =
-        ruFogName == "Объемный туман" && ruFogDesc != nullptr &&
-        std::string_view(ruFogDesc) == "Включить объемный туман на уровне." &&
+    const bool partialFallbackOk =
         ruBloomName == "Свечение" && ruBloomDesc != nullptr &&
-        std::string_view(ruBloomDesc) == enBloomDesc && fallbackGiName == "GI Quality";
-    if (!Check(ruOk, "localized lookup or partial/untranslated fallback to English failed"))
+        std::string_view(ruBloomDesc) == enBloomDesc;
+
+    const bool untranslatedOk =
+        std::string_view(EditorFieldDisplayName("rt_gi_level")) == "GI Quality";
+
+    return Check(fogMatches && partialFallbackOk && untranslatedOk,
+                 "localized lookup or partial/untranslated fallback to English failed");
+}
+
+bool CheckFieldLocaleRegistrationAndFallback()
+{
+    const FieldLocaleResetGuard localeGuard("en");
+    if (!Check(EditorActiveFieldLocale() == "en", "initial field locale must be en") ||
+        !CheckInvalidLocaleRejections())
+    {
+        return false;
+    }
+
+    const char *enFogDesc = EditorFieldDescription("fog");
+    const char *enBloomDesc = EditorFieldDescription("rt_bloom");
+    if (!Check(enFogDesc != nullptr && enBloomDesc != nullptr &&
+                   std::string_view(enFogDesc).find("fog_") == std::string_view::npos,
+               "English fog description must exist and omit raw cvar names"))
+    {
+        return false;
+    }
+
+    if (!CheckRussianLocaleOverridesAndFallback(enBloomDesc))
     {
         return false;
     }
