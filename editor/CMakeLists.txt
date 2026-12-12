@@ -38,6 +38,7 @@ set(QR_EDITOR_COMMON_SOURCES
     EditorDecorations.cpp
     EditorDtalPipeline.cpp
     EditorDismember.cpp
+    EditorFieldCatalog.cpp
     EditorGui.cpp
     EditorOverlayPipeline.cpp
     EditorEffectsPanel.cpp
@@ -174,6 +175,7 @@ if(QR_BUILD_TESTS)
         EditorDecorations.cpp
         EditorDtalPipeline.cpp
         EditorDismember.cpp
+        EditorFieldCatalog.cpp
         EditorGizmo.cpp
         EditorGui.cpp
         EditorLightSelection.cpp

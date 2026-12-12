@@ -24,6 +24,7 @@
 #include "EditorAiWorkerProtocol.h"
 #include "EditorDecorations.h"
 #include "EditorDtalPipeline.h"
+#include "EditorFieldCatalog.h"
 #include "EditorGui.h"
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
@@ -50,6 +51,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -9347,6 +9349,245 @@ bool TestEditorCosmicCirrusAndPlanetSettings()
     return VerifyCosmicSkyYamlAndConfigRoundTrip() && VerifyCosmicPresetsAndPlanetOverrides();
 }
 
+class FieldLocaleResetGuard
+{
+  public:
+    explicit FieldLocaleResetGuard(std::string_view restoreTo = "en") : m_restore(restoreTo) {}
+    ~FieldLocaleResetGuard() { EditorSetActiveFieldLocale(m_restore); }
+    FieldLocaleResetGuard(const FieldLocaleResetGuard &) = delete;
+    FieldLocaleResetGuard &operator=(const FieldLocaleResetGuard &) = delete;
+
+  private:
+    std::string m_restore;
+};
+
+bool IsValidFieldDisplayName(std::string_view name)
+{
+    if (name.empty())
+    {
+        return false;
+    }
+    const unsigned char first = static_cast<unsigned char>(name.front());
+    if (first < 'A' || first > 'Z')
+    {
+        return false;
+    }
+    return name.find('_') == std::string_view::npos &&
+           name.find("##") == std::string_view::npos &&
+           name.find("rt_") == std::string_view::npos;
+}
+
+bool IsValidFieldDescription(std::string_view desc)
+{
+    if (desc.empty())
+    {
+        return false;
+    }
+    return desc.find('_') == std::string_view::npos &&
+           desc.find("##") == std::string_view::npos &&
+           desc.find("rt_") == std::string_view::npos &&
+           desc.find("fog_") == std::string_view::npos;
+}
+
+bool CheckDefaultFieldCatalogInvariants()
+{
+    size_t count = 0;
+    const EditorFieldSpec *specs = EditorDefaultFieldSpecs(count);
+    if (!Check(specs != nullptr && count > 0u, "default field catalog must not be empty"))
+    {
+        return false;
+    }
+
+    std::unordered_set<std::string> seenIds;
+    seenIds.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        const EditorFieldSpec &spec = specs[i];
+        const bool nonNull = spec.id != nullptr && spec.name != nullptr && spec.description != nullptr;
+        if (!Check(nonNull, "catalog entry pointers must be non-null"))
+        {
+            return false;
+        }
+        const std::string_view id(spec.id);
+        if (!Check(!id.empty() && seenIds.insert(std::string(id)).second,
+                   (std::string("duplicate or empty catalog id: ") + spec.id).c_str()))
+        {
+            return false;
+        }
+        if (!Check(IsValidFieldDisplayName(spec.name),
+                   (std::string("invalid field display name for ") + spec.id).c_str()))
+        {
+            return false;
+        }
+        if (!Check(IsValidFieldDescription(spec.description),
+                   (std::string("invalid field description for ") + spec.id).c_str()))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CheckInvalidLocaleRejections()
+{
+    static constexpr EditorFieldSpec kBogus[] = {
+        { "fog", "Bogus Fog", "Should be rejected." },
+    };
+    const EditorFieldLocaleTable emptyCode{ "", "Empty", kBogus, 1u };
+    const EditorFieldLocaleTable enOverride{ "en", "English Override", kBogus, 1u };
+    const EditorFieldLocaleTable nullEntries{ "xx", "Null Entries", nullptr, 1u };
+    const bool rejectedEmpty = !EditorRegisterFieldLocale(emptyCode);
+    const bool rejectedEn = !EditorRegisterFieldLocale(enOverride);
+    const bool rejectedNull = !EditorRegisterFieldLocale(nullEntries);
+    const bool rejectedMissing = !EditorSetActiveFieldLocale("zz_missing");
+    return Check(rejectedEmpty && rejectedEn && rejectedNull && rejectedMissing,
+                 "invalid locale operations must return false");
+}
+
+bool CheckRussianLocaleOverridesAndFallback(std::string_view enBloomDesc)
+{
+    static constexpr EditorFieldSpec kRuEntries[] = {
+        { "fog", "Объемный туман", "Включить объемный туман на уровне." },
+        { "rt_bloom", "Свечение", nullptr },
+    };
+    const EditorFieldLocaleTable ruTable{ "ru", "Russian", kRuEntries, std::size(kRuEntries) };
+    if (!Check(EditorRegisterFieldLocale(ruTable) && EditorSetActiveFieldLocale("ru") &&
+                   EditorActiveFieldLocale() == "ru",
+               "failed to register and activate Russian locale"))
+    {
+        return false;
+    }
+
+    const std::string_view ruFogName(EditorFieldDisplayName("fog"));
+    const char *ruFogDesc = EditorFieldDescription("fog");
+    const bool fogMatches =
+        ruFogName == "Объемный туман" && ruFogDesc != nullptr &&
+        std::string_view(ruFogDesc) == "Включить объемный туман на уровне.";
+
+    const std::string_view ruBloomName(EditorFieldDisplayName("rt_bloom"));
+    const char *ruBloomDesc = EditorFieldDescription("rt_bloom");
+    const bool partialFallbackOk =
+        ruBloomName == "Свечение" && ruBloomDesc != nullptr &&
+        std::string_view(ruBloomDesc) == enBloomDesc;
+
+    const bool untranslatedOk =
+        std::string_view(EditorFieldDisplayName("rt_gi_level")) == "GI Quality";
+
+    return Check(fogMatches && partialFallbackOk && untranslatedOk,
+                 "localized lookup or partial/untranslated fallback to English failed");
+}
+
+bool CheckFieldLocaleRegistrationAndFallback()
+{
+    const FieldLocaleResetGuard localeGuard("en");
+    if (!Check(EditorActiveFieldLocale() == "en", "initial field locale must be en") ||
+        !CheckInvalidLocaleRejections())
+    {
+        return false;
+    }
+
+    const char *enFogDesc = EditorFieldDescription("fog");
+    const char *enBloomDesc = EditorFieldDescription("rt_bloom");
+    if (!Check(enFogDesc != nullptr && enBloomDesc != nullptr &&
+                   std::string_view(enFogDesc).find("fog_") == std::string_view::npos,
+               "English fog description must exist and omit raw cvar names"))
+    {
+        return false;
+    }
+
+    if (!CheckRussianLocaleOverridesAndFallback(enBloomDesc))
+    {
+        return false;
+    }
+
+    return Check(EditorSetActiveFieldLocale("en") &&
+                     std::string_view(EditorFieldDisplayName("fog")) == "Volumetric Fog",
+                 "restoring English locale must return Volumetric Fog");
+}
+
+bool VerifyCatalogWidgetsForResolution(float displayW, float displayH)
+{
+    if (!Check(EditorGuiBeginPanel("FIELD CATALOG TEST", displayW, displayH),
+               "failed to open catalog test panel"))
+    {
+        EditorGuiEndPanel();
+        return false;
+    }
+
+    EditorGuiBeginScroll("##CatalogWidgetScroll");
+    const float contentMaxX = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    bool matEnabled = true;
+    bool matRst = false;
+    bool vfieldEnabled = false;
+    bool vfieldRst = false;
+    bool bloomEnabled = true;
+    float fogVal = 0.5f;
+    bool txtRst = false;
+    bool fogReset = false;
+    std::string effectName = "TorchHaze";
+
+    EditorGuiCheckbox("material.enabled", &matEnabled, { true, true, nullptr, nullptr, &matRst });
+    const ImGuiID matId = ImGui::GetItemID();
+    const float rstX1 = ImGui::GetItemRectMin().x;
+    EditorGuiCheckbox("vfield.enabled", &vfieldEnabled, { true, true, nullptr, nullptr, &vfieldRst });
+    const ImGuiID vfId = ImGui::GetItemID();
+    const float rstX2 = ImGui::GetItemRectMin().x;
+    EditorGuiCheckbox("rt_bloom", &bloomEnabled, { false, true });
+    EditorGuiTextInput("effect.name", effectName, 64u, { true, true, nullptr, nullptr, &txtRst });
+    const ImVec2 txtRstMin = ImGui::GetItemRectMin();
+    const ImVec2 txtRstMax = ImGui::GetItemRectMax();
+    EditorGuiSliderFloat("fog_density", &fogVal, 0.0f, 1.0f,
+                         { true, true, nullptr, "%.2f", &fogReset });
+    const ImVec2 slRstMin = ImGui::GetItemRectMin();
+
+    EditorGuiEndScroll();
+    EditorGuiEndPanel();
+
+    return Check(matId != 0u && vfId != 0u && matId != vfId && Near(rstX1, rstX2, 1.0f) &&
+                     Near(txtRstMin.x, slRstMin.x, 1.0f) && txtRstMax.x <= contentMaxX + 1.0f,
+                 "distinct shared-label widget IDs or TextInput alignment check failed");
+}
+
+bool CheckFieldWidgetsHeadlessImGui()
+{
+    IMGUI_CHECKVERSION();
+    ImGuiTestContextGuard ctxGuard(ImGui::CreateContext());
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DeltaTime = 1.0f / 60.0f;
+
+    unsigned char *pixels = nullptr;
+    int texW = 0;
+    int texH = 0;
+    io.Fonts->AddFontDefault();
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+    io.Fonts->SetTexID(ImTextureID(uintptr_t(1)));
+
+    static constexpr float kCases[][2] = {
+        { 1920.0f, 1080.0f },
+        { 3840.0f, 2160.0f },
+    };
+    for (const auto &dc : kCases)
+    {
+        io.DisplaySize = ImVec2(dc[0], dc[1]);
+        EditorGuiApplyStyle(dc[0], dc[1]);
+        ImGui::NewFrame();
+        const bool ok = VerifyCatalogWidgetsForResolution(dc[0], dc[1]);
+        ImGui::Render();
+        if (!ok)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TestEditorFieldCatalogAndLocalization()
+{
+    return CheckDefaultFieldCatalogInvariants() && CheckFieldLocaleRegistrationAndFallback() &&
+           CheckFieldWidgetsHeadlessImGui();
+}
+
 } // namespace
 
 int main()
@@ -9421,6 +9662,7 @@ int main()
         TestCutPlaneEuler3AxisAndBackwardCompat,
         TestRootBodyHangingArmCutKeepsLargerTorso,
         TestDismemberPresetAndCutClipboard,
+        TestEditorFieldCatalogAndLocalization,
     };
 
     for (TestFn test : kTests)

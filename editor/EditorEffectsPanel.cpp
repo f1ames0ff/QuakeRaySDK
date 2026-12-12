@@ -16,6 +16,7 @@
 //
 
 #include "EditorApp.h"
+#include "EditorFieldCatalog.h"
 #include "EditorGui.h"
 #include "EditorSession.h"
 #include "EditorViewport.h"
@@ -406,28 +407,14 @@ const EditorLevelEffect *BaselineEffectAt(int32_t index,
 
 bool DrawEffectNameRow(EditorLevelEffect &fx, const EditorLevelEffect *base)
 {
-    const float scale = EditorGuiScale();
-    const float labelW = kEditorGuiLabelWidth * scale;
-    const float resetW = (kEditorGuiResetSize + 8.0f) * scale;
-    char buf[64] = {};
-    std::snprintf(buf, sizeof(buf), "%s", fx.name.c_str());
-
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("name");
-    ImGui::SameLine(labelW);
-    ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - resetW));
-    const bool edited = ImGui::InputText("##effect_name", buf, sizeof(buf));
-    if (edited)
-    {
-        fx.name = buf;
-    }
-
+    bool resetName = false;
     const bool changed = base != nullptr && fx.name != base->name;
-    ImGui::SameLine();
-    if (EditorGuiResetButton("##reset_effect_name", changed) && base != nullptr)
+    bool edited = EditorGuiTextInput("effect.name", fx.name, 64u,
+                                     { changed, true, nullptr, nullptr, &resetName });
+    if (resetName && base != nullptr)
     {
         fx.name = base->name;
-        return true;
+        edited = true;
     }
     return edited;
 }
@@ -444,10 +431,13 @@ bool DrawEffectGroupRow(EditorLevelEffect &fx, const EditorLevelEffect *base,
     std::snprintf(buf, sizeof(buf), "%s", fx.group.c_str());
 
     ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("group");
+    ImGui::TextUnformatted(EditorFieldDisplayName("effect.group"));
     if (ImGui::IsItemHovered())
     {
-        ImGui::SetTooltip("Logical group tag for group_edit (e.g. misc_particle:PORTAL).");
+        if (const char *tip = EditorFieldDescription("effect.group"))
+        {
+            ImGui::SetTooltip("%s", tip);
+        }
     }
     ImGui::SameLine(labelW);
     ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - pickW - resetW - spacingX));
@@ -514,9 +504,8 @@ bool DrawEffectShapeRow(EditorLevelEffect &fx, const EditorLevelEffect *base)
     };
     bool resetShape = false;
     const bool changed = base != nullptr && shapeIdx != baseShapeIdx;
-    bool edited = EditorGuiCombo("shape", &shapeIdx, kShapes, 3,
-                                 { changed, true, "Effect shape or sprite replacement FX.", nullptr,
-                                   &resetShape });
+    bool edited = EditorGuiCombo("effect.shape", &shapeIdx, kShapes, 3,
+                                 { changed, true, nullptr, nullptr, &resetShape });
     if (edited)
     {
         fx.shape = static_cast<EditorEffectShape>(std::clamp(shapeIdx, 0, 2));
@@ -541,9 +530,8 @@ bool DrawEffectOriginRow(EditorLevelEffect &fx, const EditorLevelEffect *base)
 {
     bool resetOrigin = false;
     const bool originChanged = base != nullptr && !FxVec3Eq(fx.origin, base->origin);
-    bool edited = EditorGuiVec3Input("origin", fx.origin, 1.0f,
-                                     { originChanged, true, "Origin in map Quake units.", "%.0f",
-                                       &resetOrigin });
+    bool edited = EditorGuiVec3Input("effect.origin", fx.origin, 1.0f,
+                                     { originChanged, true, nullptr, "%.0f", &resetOrigin });
     if (resetOrigin && base != nullptr)
     {
         std::copy_n(base->origin, 3, fx.origin);
@@ -556,9 +544,8 @@ bool DrawEffectDirectionRow(EditorLevelEffect &fx, const EditorLevelEffect *base
 {
     bool resetDir = false;
     const bool changed = base != nullptr && !FxVec3Eq(fx.direction, base->direction);
-    bool edited = EditorGuiVec3Input("direction", fx.direction, 0.05f,
-                                     { changed, true, "Emission direction vector.", "%.2f",
-                                       &resetDir });
+    bool edited = EditorGuiVec3Input("effect.direction", fx.direction, 0.05f,
+                                     { changed, true, nullptr, "%.2f", &resetDir });
     if (resetDir && base != nullptr)
     {
         std::copy_n(base->direction, 3, fx.direction);
@@ -607,10 +594,9 @@ void DrawEffectPresetButtons(EditorLevelEffect &fx)
 
 struct EffectSliderSpec
 {
-    const char *label;
+    const char *fieldId;
     float minVal;
     float maxVal;
-    const char *tip;
     const char *fmt;
 };
 
@@ -618,9 +604,9 @@ bool DrawEffectSliderWithReset(const EffectSliderSpec &spec, float &value, float
                                bool hasBase)
 {
     bool reset = false;
-    bool edited = EditorGuiSliderFloat(spec.label, &value, spec.minVal, spec.maxVal,
+    bool edited = EditorGuiSliderFloat(spec.fieldId, &value, spec.minVal, spec.maxVal,
                                        { hasBase && !FxAlmostEq(value, defaultValue), true,
-                                         spec.tip, spec.fmt, &reset });
+                                         nullptr, spec.fmt, &reset });
     if (reset)
     {
         value = defaultValue;
@@ -632,7 +618,7 @@ bool DrawEffectSliderWithReset(const EffectSliderSpec &spec, float &value, float
 template <size_t N, typename StructT>
 struct MemberSliderRule
 {
-    const char *label;
+    const char *fieldId;
     float StructT::*member;
     float minVal;
     float maxVal;
@@ -648,7 +634,7 @@ bool DrawMemberSliderTable(StructT &target, const StructT *baseTarget,
     {
         float &val = target.*(rules[i].member);
         const float defVal = baseTarget ? ((*baseTarget).*(rules[i].member)) : val;
-        const EffectSliderSpec spec = { rules[i].label, rules[i].minVal, rules[i].maxVal, nullptr,
+        const EffectSliderSpec spec = { rules[i].fieldId, rules[i].minVal, rules[i].maxVal,
                                         rules[i].fmt };
         edited |= DrawEffectSliderWithReset(spec, val, defVal, baseTarget != nullptr);
     }
@@ -658,22 +644,18 @@ bool DrawMemberSliderTable(StructT &target, const StructT *baseTarget,
 bool DrawHeatBoxDimensions(EditorLevelEffect &fx, const EditorLevelEffect *base)
 {
     bool edited = false;
-    static constexpr const char *kSizeNames[3] = { "size_x", "size_y", "size_z" };
+    static constexpr const char *kSizeIds[3] = { "effect.size_x", "effect.size_y", "effect.size_z" };
     static constexpr float kSizeMax[3] = { 40.0f, 40.0f, 12.0f };
     for (int axis = 0; axis < 3; axis++)
     {
         const float defVal = base != nullptr ? base->size[axis] : fx.size[axis];
-        const EffectSliderSpec spec = { kSizeNames[axis], 0.2f, kSizeMax[axis],
-                                        "Volume extent along this axis in meters.", "%.2f m" };
+        const EffectSliderSpec spec = { kSizeIds[axis], 0.2f, kSizeMax[axis], "%.2f m" };
         edited |= DrawEffectSliderWithReset(spec, fx.size[axis], defVal, base != nullptr);
     }
 
     const float defFeather = base != nullptr ? base->radius : 0.0f;
     const char *featherFmt = fx.radius <= 0.0f ? "auto" : "%.2f m";
-    const EffectSliderSpec featherSpec = {
-        "edge_feather", 0.0f, 4.0f, "Horizontal edge fade width in meters (0 = automatic).",
-        featherFmt
-    };
+    const EffectSliderSpec featherSpec = { "effect.edge_feather", 0.0f, 4.0f, featherFmt };
     edited |= DrawEffectSliderWithReset(featherSpec, fx.radius, defFeather, base != nullptr);
     return edited;
 }
@@ -682,15 +664,11 @@ bool DrawHeatCylinderDimensions(EditorLevelEffect &fx, const EditorLevelEffect *
 {
     bool edited = false;
     const float defRadius = base != nullptr ? base->radius : 0.48f;
-    const EffectSliderSpec radSpec = {
-        "radius", 0.1f, 10.0f, "Heat plume cylinder radius in meters.", "%.2f m"
-    };
+    const EffectSliderSpec radSpec = { "effect.radius", 0.1f, 10.0f, "%.2f m" };
     edited |= DrawEffectSliderWithReset(radSpec, fx.radius, defRadius, base != nullptr);
 
     const float defHeight = base != nullptr ? base->height : 1.5f;
-    const EffectSliderSpec heightSpec = {
-        "height", 0.1f, 12.0f, "Heat plume cylinder height in meters.", "%.2f m"
-    };
+    const EffectSliderSpec heightSpec = { "effect.height", 0.1f, 12.0f, "%.2f m" };
     edited |= DrawEffectSliderWithReset(heightSpec, fx.height, defHeight, base != nullptr);
     return edited;
 }
@@ -698,10 +676,10 @@ bool DrawHeatCylinderDimensions(EditorLevelEffect &fx, const EditorLevelEffect *
 bool DrawEffectPhysicsSliders(EditorLevelEffect &fx, const EditorLevelEffect *base)
 {
     static constexpr MemberSliderRule<4, EditorLevelEffect> kFields[4] = {
-        { "strength", &EditorLevelEffect::strength, 0.0f, 4.0f, "%.2f" },
-        { "frequency", &EditorLevelEffect::frequency, 0.2f, 6.0f, "%.2f" },
-        { "speed", &EditorLevelEffect::speed, 0.0f, 5.0f, "%.2f" },
-        { "dispersion", &EditorLevelEffect::dispersion, 0.0f, 1.0f, "%.2f" },
+        { "effect.strength", &EditorLevelEffect::strength, 0.0f, 4.0f, "%.2f" },
+        { "effect.frequency", &EditorLevelEffect::frequency, 0.2f, 6.0f, "%.2f" },
+        { "effect.speed", &EditorLevelEffect::speed, 0.0f, 5.0f, "%.2f" },
+        { "effect.dispersion", &EditorLevelEffect::dispersion, 0.0f, 1.0f, "%.2f" },
     };
     return DrawMemberSliderTable(fx, base, kFields);
 }
@@ -713,9 +691,8 @@ bool DrawSmokeLayerControls(EditorLevelEffect &fx, const EditorLevelEffect *base
     bool edited = false;
     bool resetEn = false;
     const bool baseEn = baseSmoke ? baseSmoke->enabled : fx.smoke.enabled;
-    edited |= EditorGuiCheckbox("smoke_enabled", &fx.smoke.enabled,
-                                { baseSmoke && fx.smoke.enabled != baseEn, true,
-                                  "Emit volumetric smoke puffs along emitter direction.", nullptr,
+    edited |= EditorGuiCheckbox("effect.smoke_enabled", &fx.smoke.enabled,
+                                { baseSmoke && fx.smoke.enabled != baseEn, true, nullptr, nullptr,
                                   &resetEn });
     if (resetEn && baseSmoke)
     {
@@ -728,8 +705,8 @@ bool DrawSmokeLayerControls(EditorLevelEffect &fx, const EditorLevelEffect *base
 
     bool resetCol = false;
     const bool colChanged = baseSmoke && !FxVec3Eq(fx.smoke.color, baseSmoke->color);
-    edited |= EditorGuiColorHex("smoke_color", fx.smoke.color,
-                                { colChanged, true, "Smoke albedo tint.", nullptr, &resetCol });
+    edited |= EditorGuiColorHex("effect.smoke_color", fx.smoke.color,
+                                { colChanged, true, nullptr, nullptr, &resetCol });
     if (resetCol && baseSmoke)
     {
         std::copy_n(baseSmoke->color, 3, fx.smoke.color);
@@ -737,19 +714,19 @@ bool DrawSmokeLayerControls(EditorLevelEffect &fx, const EditorLevelEffect *base
     }
 
     static constexpr MemberSliderRule<13, qray::fx::SmokeEmitterSpec> kSmokeRules[13] = {
-        { "smoke_alpha", &qray::fx::SmokeEmitterSpec::alpha, 0.0f, 2.0f, "%.2f" },
-        { "smoke_density", &qray::fx::SmokeEmitterSpec::density, 0.0f, 8.0f, "%.2f" },
-        { "smoke_spawn_rate", &qray::fx::SmokeEmitterSpec::spawnRate, 0.0f, 120.0f, "%.1f /s" },
-        { "smoke_size_start", &qray::fx::SmokeEmitterSpec::sizeStart, 0.02f, 4.0f, "%.2f m" },
-        { "smoke_size_end", &qray::fx::SmokeEmitterSpec::sizeEnd, 0.05f, 8.0f, "%.2f m" },
-        { "smoke_speed_min", &qray::fx::SmokeEmitterSpec::speedMin, 0.0f, 20.0f, "%.2f m/s" },
-        { "smoke_speed_max", &qray::fx::SmokeEmitterSpec::speedMax, 0.0f, 20.0f, "%.2f m/s" },
-        { "smoke_cone_angle", &qray::fx::SmokeEmitterSpec::coneHalfAngle, 0.0f, 3.14f, "%.2f rad" },
-        { "smoke_life_min", &qray::fx::SmokeEmitterSpec::lifetimeMin, 0.05f, 12.0f, "%.2f s" },
-        { "smoke_life_max", &qray::fx::SmokeEmitterSpec::lifetimeMax, 0.05f, 12.0f, "%.2f s" },
-        { "smoke_drag", &qray::fx::SmokeEmitterSpec::drag, 0.0f, 10.0f, "%.2f" },
-        { "smoke_buoyancy", &qray::fx::SmokeEmitterSpec::buoyancy, -10.0f, 10.0f, "%.2f" },
-        { "smoke_jitter", &qray::fx::SmokeEmitterSpec::originJitter, 0.0f, 2.0f, "%.2f m" },
+        { "effect.smoke_alpha", &qray::fx::SmokeEmitterSpec::alpha, 0.0f, 2.0f, "%.2f" },
+        { "effect.smoke_density", &qray::fx::SmokeEmitterSpec::density, 0.0f, 8.0f, "%.2f" },
+        { "effect.smoke_spawn_rate", &qray::fx::SmokeEmitterSpec::spawnRate, 0.0f, 120.0f, "%.1f /s" },
+        { "effect.smoke_size_start", &qray::fx::SmokeEmitterSpec::sizeStart, 0.02f, 4.0f, "%.2f m" },
+        { "effect.smoke_size_end", &qray::fx::SmokeEmitterSpec::sizeEnd, 0.05f, 8.0f, "%.2f m" },
+        { "effect.smoke_speed_min", &qray::fx::SmokeEmitterSpec::speedMin, 0.0f, 20.0f, "%.2f m/s" },
+        { "effect.smoke_speed_max", &qray::fx::SmokeEmitterSpec::speedMax, 0.0f, 20.0f, "%.2f m/s" },
+        { "effect.smoke_cone_angle", &qray::fx::SmokeEmitterSpec::coneHalfAngle, 0.0f, 3.14f, "%.2f rad" },
+        { "effect.smoke_life_min", &qray::fx::SmokeEmitterSpec::lifetimeMin, 0.05f, 12.0f, "%.2f s" },
+        { "effect.smoke_life_max", &qray::fx::SmokeEmitterSpec::lifetimeMax, 0.05f, 12.0f, "%.2f s" },
+        { "effect.smoke_drag", &qray::fx::SmokeEmitterSpec::drag, 0.0f, 10.0f, "%.2f" },
+        { "effect.smoke_buoyancy", &qray::fx::SmokeEmitterSpec::buoyancy, -10.0f, 10.0f, "%.2f" },
+        { "effect.smoke_jitter", &qray::fx::SmokeEmitterSpec::originJitter, 0.0f, 2.0f, "%.2f m" },
     };
     edited |= DrawMemberSliderTable(fx.smoke, baseSmoke, kSmokeRules);
     if (ImGui::TreeNode("Noise & Look Styling"))
@@ -769,10 +746,10 @@ bool DrawGpuFlagToggles(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitte
         uint32_t    bit;
     };
     static constexpr FlagSpec kFlags[] = {
-        { "collide_world", QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT },
-        { "self_lit", QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT },
-        { "additive_blend", QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT },
-        { "rest_on_floor", QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT },
+        { "effect.collide_world", QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT },
+        { "effect.self_lit", QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT },
+        { "effect.additive_blend", QR_GPU_PARTICLE_FLAG_ADDITIVE_BLEND_BIT },
+        { "effect.rest_on_floor", QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT },
     };
     bool edited = false;
     for (const FlagSpec &f : kFlags)
@@ -801,9 +778,8 @@ bool DrawGpuCurlControls(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitt
     bool edited = false;
     bool resetCurl = false;
     const bool baseCurl = baseGpu ? baseGpu->curl : gpu.curl;
-    edited |= EditorGuiCheckbox("gpu_curl_noise", &gpu.curl,
-                                { baseGpu && gpu.curl != baseCurl, true,
-                                  "Attach a local curl-noise vector field volume.", nullptr,
+    edited |= EditorGuiCheckbox("effect.gpu_curl_noise", &gpu.curl,
+                                { baseGpu && gpu.curl != baseCurl, true, nullptr, nullptr,
                                   &resetCurl });
     if (resetCurl && baseGpu)
     {
@@ -815,11 +791,11 @@ bool DrawGpuCurlControls(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitt
     }
 
     static constexpr MemberSliderRule<5, qray::fx::GpuEmitterSpec> kCurlRules[5] = {
-        { "curl_intensity", &qray::fx::GpuEmitterSpec::curlIntensity, 0.0f, 20.0f, "%.2f" },
-        { "curl_max_speed", &qray::fx::GpuEmitterSpec::curlMaxSpeed, 0.0f, 25.0f, "%.2f m/s" },
-        { "curl_frequency", &qray::fx::GpuEmitterSpec::curlFrequency, 0.05f, 10.0f, "%.2f" },
-        { "curl_scroll_speed", &qray::fx::GpuEmitterSpec::curlScrollSpeed, 0.0f, 10.0f, "%.2f" },
-        { "curl_radius", &qray::fx::GpuEmitterSpec::curlRadius, 0.1f, 12.0f, "%.2f m" },
+        { "effect.curl_intensity", &qray::fx::GpuEmitterSpec::curlIntensity, 0.0f, 20.0f, "%.2f" },
+        { "effect.curl_max_speed", &qray::fx::GpuEmitterSpec::curlMaxSpeed, 0.0f, 25.0f, "%.2f m/s" },
+        { "effect.curl_frequency", &qray::fx::GpuEmitterSpec::curlFrequency, 0.05f, 10.0f, "%.2f" },
+        { "effect.curl_scroll_speed", &qray::fx::GpuEmitterSpec::curlScrollSpeed, 0.0f, 10.0f, "%.2f" },
+        { "effect.curl_radius", &qray::fx::GpuEmitterSpec::curlRadius, 0.1f, 12.0f, "%.2f m" },
     };
     edited |= DrawMemberSliderTable(gpu, baseGpu, kCurlRules);
     return edited;
@@ -902,9 +878,8 @@ bool DrawGpuLayerRenderMode(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEm
     const int32_t baseMode = baseGpu ? std::clamp(int32_t(baseGpu->renderMode), 0, 6) : mode;
     bool resetMode = false;
     bool edited = false;
-    if (EditorGuiCombo("render_mode", &mode, kModes, 7,
-                       { baseGpu && mode != baseMode, true, "GPU particle shader mode.",
-                         nullptr, &resetMode }))
+    if (EditorGuiCombo("effect.render_mode", &mode, kModes, 7,
+                       { baseGpu && mode != baseMode, true, nullptr, nullptr, &resetMode }))
     {
         gpu.renderMode = uint32_t(mode);
         edited = true;
@@ -921,7 +896,7 @@ bool DrawGpuLayerColors(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitte
 {
     bool edited = false;
     bool resetC0 = false;
-    edited |= EditorGuiColorHex("color_start", gpu.colorStart,
+    edited |= EditorGuiColorHex("effect.color_start", gpu.colorStart,
                                 { baseGpu && !FxVec4Eq(gpu.colorStart, baseGpu->colorStart),
                                   true, nullptr, nullptr, &resetC0 });
     if (resetC0 && baseGpu)
@@ -930,7 +905,7 @@ bool DrawGpuLayerColors(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitte
         edited = true;
     }
     bool resetC1 = false;
-    edited |= EditorGuiColorHex("color_end", gpu.colorEnd,
+    edited |= EditorGuiColorHex("effect.color_end", gpu.colorEnd,
                                 { baseGpu && !FxVec4Eq(gpu.colorEnd, baseGpu->colorEnd), true,
                                   nullptr, nullptr, &resetC1 });
     if (resetC1 && baseGpu)
@@ -939,11 +914,11 @@ bool DrawGpuLayerColors(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEmitte
         edited = true;
     }
 
-    const EffectSliderSpec a0Spec = { "alpha_start", 0.0f, 1.0f, nullptr, "%.2f" };
+    const EffectSliderSpec a0Spec = { "effect.alpha_start", 0.0f, 1.0f, "%.2f" };
     edited |= DrawEffectSliderWithReset(a0Spec, gpu.colorStart[3],
                                         baseGpu ? baseGpu->colorStart[3] : gpu.colorStart[3],
                                         baseGpu != nullptr);
-    const EffectSliderSpec a1Spec = { "alpha_end", 0.0f, 1.0f, nullptr, "%.2f" };
+    const EffectSliderSpec a1Spec = { "effect.alpha_end", 0.0f, 1.0f, "%.2f" };
     edited |= DrawEffectSliderWithReset(a1Spec, gpu.colorEnd[3],
                                         baseGpu ? baseGpu->colorEnd[3] : gpu.colorEnd[3],
                                         baseGpu != nullptr);
@@ -966,9 +941,9 @@ bool DrawSingleGpuLayerBody(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEm
     bool edited = false;
     bool resetEn = false;
     const bool baseEn = baseGpu ? baseGpu->enabled : gpu.enabled;
-    edited |= EditorGuiCheckbox("layer_enabled", &gpu.enabled,
-                                { baseGpu && gpu.enabled != baseEn, true,
-                                  "Enable or mute this particle layer.", nullptr, &resetEn });
+    edited |= EditorGuiCheckbox("effect.layer_enabled", &gpu.enabled,
+                                { baseGpu && gpu.enabled != baseEn, true, nullptr, nullptr,
+                                  &resetEn });
     if (resetEn && baseGpu)
     {
         gpu.enabled = baseEn;
@@ -976,9 +951,8 @@ bool DrawSingleGpuLayerBody(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEm
     }
 
     int32_t presetChoice = 0;
-    if (EditorGuiCombo("layer_preset", &presetChoice, kLayerPresetLabels, 7,
-                       { false, true, "Fill this layer from a built-in GPU particle preset.",
-                         nullptr, nullptr }) &&
+    if (EditorGuiCombo("effect.layer_preset", &presetChoice, kLayerPresetLabels, 7,
+                       { false, true }) &&
         presetChoice > 0)
     {
         CopyGpuLayerBody(gpu, MakeGpuLayerFromPreset(kLayerPresetIds[std::clamp(presetChoice, 1, 6)]));
@@ -995,23 +969,23 @@ bool DrawSingleGpuLayerBody(qray::fx::GpuEmitterSpec &gpu, const qray::fx::GpuEm
     edited |= DrawGpuLayerColors(gpu, baseGpu);
 
     static constexpr MemberSliderRule<17, qray::fx::GpuEmitterSpec> kGpuSliders[17] = {
-        { "gpu_spawn_rate", &qray::fx::GpuEmitterSpec::spawnRate, 0.0f, 500.0f, "%.1f /s" },
-        { "gpu_cone_angle", &qray::fx::GpuEmitterSpec::coneHalfAngle, 0.0f, 3.14f, "%.2f rad" },
-        { "gpu_jitter", &qray::fx::GpuEmitterSpec::originJitter, 0.0f, 2.0f, "%.2f m" },
-        { "gpu_speed_min", &qray::fx::GpuEmitterSpec::speedMin, 0.0f, 30.0f, "%.2f m/s" },
-        { "gpu_speed_max", &qray::fx::GpuEmitterSpec::speedMax, 0.0f, 30.0f, "%.2f m/s" },
-        { "size_start_min", &qray::fx::GpuEmitterSpec::sizeStartMin, 0.002f, 0.5f, "%.3f m" },
-        { "size_start_max", &qray::fx::GpuEmitterSpec::sizeStartMax, 0.002f, 0.5f, "%.3f m" },
-        { "size_end_scale", &qray::fx::GpuEmitterSpec::sizeEndScale, 0.0f, 4.0f, "%.2f" },
-        { "hdr_emission", &qray::fx::GpuEmitterSpec::emission, 0.0f, 50.0f, "%.2f" },
-        { "core_whiteness", &qray::fx::GpuEmitterSpec::coreWhiteness, 0.0f, 1.0f, "%.2f" },
-        { "velocity_stretch", &qray::fx::GpuEmitterSpec::velocityStretch, 0.0f, 0.5f, "%.3f" },
-        { "gpu_life_min", &qray::fx::GpuEmitterSpec::lifetimeMin, 0.02f, 12.0f, "%.2f s" },
-        { "gpu_life_max", &qray::fx::GpuEmitterSpec::lifetimeMax, 0.02f, 12.0f, "%.2f s" },
-        { "gravity_scale", &qray::fx::GpuEmitterSpec::gravityScale, -4.0f, 4.0f, "%.2f" },
-        { "gpu_drag", &qray::fx::GpuEmitterSpec::drag, 0.0f, 10.0f, "%.2f" },
-        { "restitution", &qray::fx::GpuEmitterSpec::restitution, 0.0f, 1.0f, "%.2f" },
-        { "friction", &qray::fx::GpuEmitterSpec::friction, 0.0f, 2.0f, "%.2f" },
+        { "effect.gpu_spawn_rate", &qray::fx::GpuEmitterSpec::spawnRate, 0.0f, 500.0f, "%.1f /s" },
+        { "effect.gpu_cone_angle", &qray::fx::GpuEmitterSpec::coneHalfAngle, 0.0f, 3.14f, "%.2f rad" },
+        { "effect.gpu_jitter", &qray::fx::GpuEmitterSpec::originJitter, 0.0f, 2.0f, "%.2f m" },
+        { "effect.gpu_speed_min", &qray::fx::GpuEmitterSpec::speedMin, 0.0f, 30.0f, "%.2f m/s" },
+        { "effect.gpu_speed_max", &qray::fx::GpuEmitterSpec::speedMax, 0.0f, 30.0f, "%.2f m/s" },
+        { "effect.size_start_min", &qray::fx::GpuEmitterSpec::sizeStartMin, 0.002f, 0.5f, "%.3f m" },
+        { "effect.size_start_max", &qray::fx::GpuEmitterSpec::sizeStartMax, 0.002f, 0.5f, "%.3f m" },
+        { "effect.size_end_scale", &qray::fx::GpuEmitterSpec::sizeEndScale, 0.0f, 4.0f, "%.2f" },
+        { "effect.hdr_emission", &qray::fx::GpuEmitterSpec::emission, 0.0f, 50.0f, "%.2f" },
+        { "effect.core_whiteness", &qray::fx::GpuEmitterSpec::coreWhiteness, 0.0f, 1.0f, "%.2f" },
+        { "effect.velocity_stretch", &qray::fx::GpuEmitterSpec::velocityStretch, 0.0f, 0.5f, "%.3f" },
+        { "effect.gpu_life_min", &qray::fx::GpuEmitterSpec::lifetimeMin, 0.02f, 12.0f, "%.2f s" },
+        { "effect.gpu_life_max", &qray::fx::GpuEmitterSpec::lifetimeMax, 0.02f, 12.0f, "%.2f s" },
+        { "effect.gravity_scale", &qray::fx::GpuEmitterSpec::gravityScale, -4.0f, 4.0f, "%.2f" },
+        { "effect.gpu_drag", &qray::fx::GpuEmitterSpec::drag, 0.0f, 10.0f, "%.2f" },
+        { "effect.restitution", &qray::fx::GpuEmitterSpec::restitution, 0.0f, 1.0f, "%.2f" },
+        { "effect.friction", &qray::fx::GpuEmitterSpec::friction, 0.0f, 2.0f, "%.2f" },
     };
     edited |= DrawMemberSliderTable(gpu, baseGpu, kGpuSliders);
     edited |= DrawGpuFlagToggles(gpu, baseGpu);
@@ -1189,12 +1163,11 @@ bool DrawGpuLayerControls(EditorLevelEffect &fx, const EditorLevelEffect *base)
     return edited;
 }
 
-bool DrawEffectBoolWithReset(const char *label, bool &value, bool baseValue, bool hasBase,
-                             const char *tooltip)
+bool DrawEffectBoolWithReset(const char *fieldId, bool &value, bool baseValue, bool hasBase)
 {
     bool reset = false;
-    bool edited = EditorGuiCheckbox(label, &value,
-                                    { hasBase && value != baseValue, true, tooltip, nullptr, &reset });
+    bool edited = EditorGuiCheckbox(fieldId, &value,
+                                    { hasBase && value != baseValue, true, nullptr, nullptr, &reset });
     if (reset && hasBase)
     {
         value = baseValue;
@@ -1229,9 +1202,9 @@ bool DrawSpritePresetControls(EditorLevelEffect &fx, const EditorLevelEffect *ba
     const int32_t basePreset = base ? int32_t(base->preset) : int32_t(fx.preset);
     bool resetPreset = false;
     bool edited = false;
-    if (EditorGuiCombo("preset", &presetIdx, kPresetLabels, 9,
-                       { base && int32_t(fx.preset) != basePreset, true,
-                         "Built-in volumetric smoke / GPU particle preset.", nullptr, &resetPreset }))
+    if (EditorGuiCombo("effect.preset", &presetIdx, kPresetLabels, 9,
+                       { base && int32_t(fx.preset) != basePreset, true, nullptr, nullptr,
+                         &resetPreset }))
     {
         qray::fx::ApplyPresetToLevelEffect(fx, kPresetIds[std::clamp(presetIdx, 0, 8)]);
         edited = true;
@@ -1251,17 +1224,13 @@ bool DrawSpriteSuppressionFields(EditorLevelEffect &fx, const EditorLevelEffect 
                                  bool &outOpenPicker)
 {
     EditorGuiSectionHeader("Sprite Suppression", "Hide nearby map sprites inside suppress_radius.");
-    bool edited = DrawEffectBoolWithReset("hide_sprites", fx.hideSprites,
-                                          base ? base->hideSprites : true, base != nullptr,
-                                          "Suppress matching sprites spawned inside radius.");
+    bool edited = DrawEffectBoolWithReset("effect.hide_sprites", fx.hideSprites,
+                                          base ? base->hideSprites : true, base != nullptr);
     edited |= DrawEffectBoolWithReset(
-        "sync_to_source", fx.syncToSource, base ? base->syncToSource : fx.syncToSource,
-        base != nullptr,
-        "Only emit in-game while the original map sprite or misc_particle is active inside suppress_radius.");
+        "effect.sync_to_source", fx.syncToSource, base ? base->syncToSource : fx.syncToSource,
+        base != nullptr);
 
-    const EffectSliderSpec supSpec = {
-        "suppress_radius", 0.0f, 20.0f, "Suppression radius in meters around origin.", "%.2f m"
-    };
+    const EffectSliderSpec supSpec = { "effect.suppress_radius", 0.0f, 20.0f, "%.2f m" };
     edited |= DrawEffectSliderWithReset(supSpec, fx.suppressRadius,
                                         base ? base->suppressRadius : 1.5f, base != nullptr);
 
@@ -1283,18 +1252,16 @@ bool DrawSpriteSuppressionFields(EditorLevelEffect &fx, const EditorLevelEffect 
         outOpenPicker = true;
     }
 
-    edited |= DrawEffectBoolWithReset("keep_sprite_light", fx.keepSpriteLight,
-                                      base ? base->keepSpriteLight : true, base != nullptr,
-                                      "Keep original RT light of hidden sprite.");
+    edited |= DrawEffectBoolWithReset("effect.keep_sprite_light", fx.keepSpriteLight,
+                                      base ? base->keepSpriteLight : true, base != nullptr);
     return edited;
 }
 
 bool DrawHeatShimmerControls(EditorLevelEffect &fx, const EditorLevelEffect *base)
 {
     EditorGuiSectionHeader("Heat Shimmer (Optional)");
-    bool edited = DrawEffectBoolWithReset("heat_haze", fx.heatHaze,
-                                          base ? base->heatHaze : false, base != nullptr,
-                                          "Add optical refraction plume above emitter.");
+    bool edited = DrawEffectBoolWithReset("effect.heat_haze", fx.heatHaze,
+                                          base ? base->heatHaze : false, base != nullptr);
     if (fx.heatHaze)
     {
         edited |= DrawHeatCylinderDimensions(fx, base);
@@ -1747,7 +1714,7 @@ void EditorApp::DrawSpriteEmitterInspector(EditorLevelEffect &fx, const EditorLe
     bool edited = DrawSpritePresetControls(fx, base);
     edited |= DrawEffectOriginRow(fx, base);
     edited |= DrawEffectDirectionRow(fx, base);
-    const EffectSliderSpec scaleSpec = { "size_scale", 0.1f, 4.0f, "Overall smoke scale.", "%.2f" };
+    const EffectSliderSpec scaleSpec = { "effect.size_scale", 0.1f, 4.0f, "%.2f" };
     edited |= DrawEffectSliderWithReset(scaleSpec, fx.sizeScale, base ? base->sizeScale : 1.0f,
                                         base != nullptr);
 
@@ -1786,9 +1753,9 @@ void EditorApp::DrawSelectedEffectInspector()
 
     const bool baseEn = base != nullptr ? base->enabled : true;
     bool resetEn = false;
-    bool edited = EditorGuiCheckbox("enabled", &fx.enabled,
-                                    { base != nullptr && fx.enabled != baseEn, true,
-                                      "Enable or disable this level effect.", nullptr, &resetEn });
+    bool edited = EditorGuiCheckbox("effect.enabled", &fx.enabled,
+                                    { base != nullptr && fx.enabled != baseEn, true, nullptr,
+                                      nullptr, &resetEn });
     if (resetEn)
     {
         fx.enabled = baseEn;
@@ -1918,10 +1885,7 @@ void EditorApp::PasteEffectSettingsToSelection()
 
 void EditorApp::DrawEffectGroupAndClipboardRow(EditorLevelEffect &fx)
 {
-    EditorGuiCheckbox("group_edit", &m_effectGroupEdit,
-                      { false, true,
-                        "Edit every effect of the group at once; position, direction and sprite "
-                        "filter stay per-instance. Uncheck for instance-only edits." });
+    EditorGuiCheckbox("effect.group_edit", &m_effectGroupEdit, { false, true });
     if (m_effectGroupEdit)
     {
         if (fx.shape == EditorEffectShape::SpriteEmitter)
@@ -1929,9 +1893,7 @@ void EditorApp::DrawEffectGroupAndClipboardRow(EditorLevelEffect &fx)
             static constexpr const char *kModes[] = {
                 "same group", "same sprite", "same preset", "all FX emitters"
             };
-            EditorGuiCombo("group_by", &m_effectGroupMode, kModes, 4,
-                           { false, true, "Which emitters belong to the group of the selected one.",
-                             nullptr, nullptr });
+            EditorGuiCombo("effect.group_by", &m_effectGroupMode, kModes, 4, { false, true });
         }
         const size_t peerCount = CountEffectGroupPeers(m_selectedEffect);
         if (fx.shape == EditorEffectShape::SpriteEmitter && m_effectGroupMode == 0)

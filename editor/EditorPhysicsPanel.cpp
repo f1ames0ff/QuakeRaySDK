@@ -1531,7 +1531,7 @@ void EditorApp::DrawPhysicsPresetPreviewSection()
 
     static constexpr const char *kTierNames[] = { "Auto", "Normal", "Large (1 limb)", "No Gib" };
     int32_t tierIdx = int32_t(m_physics.workingPreset.tier);
-    if (EditorGuiCombo("Gib Tier", &tierIdx, kTierNames, 4))
+    if (EditorGuiCombo("physics.gib_tier", &tierIdx, kTierNames, 4))
     {
         m_physics.workingPreset.tier = static_cast<EditorDismemberTier>(tierIdx);
         MarkPhysicsPresetEdited();
@@ -1539,13 +1539,11 @@ void EditorApp::DrawPhysicsPresetPreviewSection()
 
     if (maxFrame > 0)
     {
-        if (EditorGuiSliderInt("Ref Frame", &m_physics.workingPreset.refFrame, 0, maxFrame,
-                               { false, true, "Static calm pose where cut cards are anchored." }))
+        if (EditorGuiSliderInt("physics.ref_frame", &m_physics.workingPreset.refFrame, 0, maxFrame))
         {
             MarkPhysicsPresetEdited();
         }
-        if (EditorGuiSliderInt("Anim Frame", &m_previewModelFrame, 0, maxFrame,
-                               { false, true, "Inspect slices across walk/attack/death poses." }))
+        if (EditorGuiSliderInt("physics.anim_frame", &m_previewModelFrame, 0, maxFrame))
         {
             m_physics.evalDirty = true;
         }
@@ -1560,21 +1558,19 @@ void EditorApp::DrawPhysicsPresetPreviewSection()
 
     static constexpr const char *kPreviewZones[] = { "All Cuts", "Upper Hit", "Lower Hit", "Full Gib" };
     int32_t pz = int32_t(m_physics.previewZone);
-    if (EditorGuiCombo("Preview Zone", &pz, kPreviewZones, 4))
+    if (EditorGuiCombo("physics.preview_zone", &pz, kPreviewZones, 4))
     {
         m_physics.previewZone = static_cast<EditorDismemberPreviewZone>(pz);
         m_physics.evalDirty = true;
     }
-    if (EditorGuiSliderFloat("Explode (QU)", &m_physics.explodeAmount, 0.0f, 48.0f,
-                             { false, true, "Separate severed pieces in the 3D preview.", "%.1f QU" }))
+    if (EditorGuiSliderFloat("physics.explode_amount", &m_physics.explodeAmount, 0.0f, 48.0f,
+                             { false, true, nullptr, "%.1f QU" }))
     {
         m_physics.evalDirty = true;
         m_physics.simActive = false;
     }
-    EditorGuiCheckbox("Grey Lighting", &m_physics.greyLighting,
-                      { false, true, "Neutral matte grey clay shader to inspect cut seams & caps." });
-    EditorGuiCheckbox("Highlight Selected Piece", &m_physics.highlightSelected,
-                      { false, true, "Warm-tint the piece detached by the selected cut." });
+    EditorGuiCheckbox("physics.grey_lighting", &m_physics.greyLighting);
+    EditorGuiCheckbox("physics.highlight_selected", &m_physics.highlightSelected);
 
     const float halfW = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
     if (ImGui::Button("Test Drop / Burst", ImVec2(halfW, 0.0f)))
@@ -1711,7 +1707,7 @@ bool EditorApp::DrawSelectedCutParentCombo(EditorCutPlaneDef &cut)
         parentPtrs.push_back(pl.c_str());
     }
     cut.parentPiece = std::clamp(cut.parentPiece, 0, int32_t(parentPtrs.size()) - 1);
-    return EditorGuiCombo("Parent Piece", &cut.parentPiece, parentPtrs.data(),
+    return EditorGuiCombo("physics.cut_parent", &cut.parentPiece, parentPtrs.data(),
                           int32_t(parentPtrs.size()));
 }
 
@@ -1729,7 +1725,7 @@ void EditorApp::DrawSelectedPhysicsCutInspector()
 
     static constexpr const char *kKinds[] = { "Limb", "Weapon", "Torso" };
     int32_t kindIdx = int32_t(cut.kind);
-    if (EditorGuiCombo("Kind", &kindIdx, kKinds, 3))
+    if (EditorGuiCombo("physics.cut_kind", &kindIdx, kKinds, 3))
     {
         cut.kind = static_cast<EditorCutKind>(kindIdx);
         edited = true;
@@ -1737,37 +1733,36 @@ void EditorApp::DrawSelectedPhysicsCutInspector()
 
     static constexpr const char *kZones[] = { "Auto", "Upper Hit", "Lower Hit", "Full Only" };
     int32_t zoneIdx = int32_t(cut.zone);
-    if (EditorGuiCombo("Zone Rule", &zoneIdx, kZones, 4))
+    if (EditorGuiCombo("physics.cut_zone", &zoneIdx, kZones, 4))
     {
         cut.zone = static_cast<EditorCutZone>(zoneIdx);
         edited = true;
     }
 
     edited |= DrawSelectedCutParentCombo(cut);
-    edited |= EditorGuiVec3Input("Pos (QU)", cut.pos, 0.25f);
-    if (EditorGuiVec3Input("Rot (deg)", cut.rotDeg, 0.5f,
-                           { false, true, "Absolute cut plane rotation X/Y/Z in degrees (0..360)." }))
+    edited |= EditorGuiVec3Input("physics.cut_pos", cut.pos, 0.25f);
+    if (EditorGuiVec3Input("physics.cut_rot", cut.rotDeg, 0.5f))
     {
         SyncCutNormalFromRot(cut);
         edited = true;
     }
     static constexpr const char *kGizmoSpaces[] = { "Local (Plane)", "Model (XYZ)" };
     int32_t spaceIdx = m_physics.gizmoLocalSpace ? 0 : 1;
-    if (EditorGuiCombo("Gizmo Space", &spaceIdx, kGizmoSpaces, 2))
+    if (EditorGuiCombo("physics.gizmo_space", &spaceIdx, kGizmoSpaces, 2))
     {
         m_physics.gizmoLocalSpace = (spaceIdx == 0);
     }
 
     float fullW = cut.halfSize[0] * 2.0f;
     float fullH = cut.halfSize[1] * 2.0f;
-    if (EditorGuiSliderFloat("Card Width", &fullW, 4.0f, 128.0f,
-                             { false, true, "Lateral card width in QU.", "%.1f" }))
+    if (EditorGuiSliderFloat("physics.card_width", &fullW, 4.0f, 128.0f,
+                             { false, true, nullptr, "%.1f" }))
     {
         cut.halfSize[0] = 0.5f * fullW;
         edited = true;
     }
-    if (EditorGuiSliderFloat("Card Height", &fullH, 4.0f, 128.0f,
-                             { false, true, "Lateral card height in QU.", "%.1f" }))
+    if (EditorGuiSliderFloat("physics.card_height", &fullH, 4.0f, 128.0f,
+                             { false, true, nullptr, "%.1f" }))
     {
         cut.halfSize[1] = 0.5f * fullH;
         edited = true;
