@@ -1,0 +1,1099 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+
+#include "EditorFieldCatalog.h"
+
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace
+{
+
+constexpr const char kDefaultLocaleCode[] = "en";
+
+constexpr EditorFieldSpec kDefaultEnglishFields[] = {
+    // -------------------------------------------------------------------------
+    // Shared Editor Controls
+    // -------------------------------------------------------------------------
+    { "editor.torch_mode", "Torch Mode",
+      "Attach a camera headlight while exploring dark areas." },
+    { "editor.level_sky_overrides", "Level Sky Overrides",
+      "Save sky settings specifically for this level instead of using global defaults." },
+    { "editor.preview_heat_haze", "Preview Heat Haze",
+      "Place a preview heat haze emitter 3 m in front of the camera." },
+
+    // -------------------------------------------------------------------------
+    // Material Editor: Selector, Textures, UV & Parallax
+    // -------------------------------------------------------------------------
+    { "material.selector", "Material", "Pick material to inspect or edit." },
+    { "material.anim_frame", "Texture Frame",
+      "Select which frame of an animated texture is edited and previewed." },
+    { "material.enabled", "Enabled",
+      "Render and trace this material in the scene (uncheck to hide completely)." },
+    { "material.texture_base", "Base Texture", "Override base albedo texture." },
+    { "material.texture_normals", "Normal Map", "Override normal or bump map texture." },
+    { "material.texture_height", "Height Map",
+      "Height or depth map for parallax occlusion mapping." },
+    { "material.texture_emissive", "Emissive Map",
+      "Override explicit emissive mask texture (disables procedural color emissive blocks)." },
+    { "material.texture_overlay", "Overlay Map", "Alpha-stamped overlay decal." },
+    { "material.texture_gloss", "Gloss Map", "Gloss or smoothness map texture." },
+    { "material.texture_sss", "Subsurface Map",
+      "Greyscale luminance subsurface scattering mask texture." },
+    { "material.texture_scale_u", "UV Scale U", "Horizontal UV tiling multiplier." },
+    { "material.texture_scale_v", "UV Scale V", "Vertical UV tiling multiplier." },
+    { "material.texture_offset_u", "UV Offset U", "Horizontal UV shift." },
+    { "material.texture_offset_v", "UV Offset V", "Vertical UV shift." },
+    { "material.bump_scale", "Bump Scale", "Normal map strength multiplier." },
+    { "material.parallax_scale", "Parallax Scale",
+      "Parallax occlusion depth scale (requires a Height Map)." },
+    { "material.stage_frame", "Stage Frame",
+      "Inspect individual animation frames of the selected shader stage." },
+
+    // -------------------------------------------------------------------------
+    // Material Editor: Surface, Glass & Model
+    // -------------------------------------------------------------------------
+    { "material.base_factor", "Base Factor",
+      "Base albedo tint and brightness multiplier." },
+    { "material.mirror", "Mirror", "Mirror-smooth specular reflection." },
+    { "material.type", "Material Type",
+      "Surface optical model (standard opaque, glass, or water)." },
+    { "material.transparency", "Transparency",
+      "Light transmission fraction through glass surfaces." },
+    { "material.glass_ior", "Glass IOR",
+      "Refractive index of glass (0 uses the default 1.52)." },
+    { "material.glass_thickness", "Glass Thickness",
+      "Virtual glass slab thickness for refraction and absorption." },
+    { "material.glass_color", "Glass Tint",
+      "Transmission tint color of the glass material." },
+    { "material.exact_normals", "Exact Normals",
+      "Use geometric face normals instead of smoothed vertex normals on models." },
+    { "material.force_rasterize", "Force Rasterize",
+      "Draw models using this material in the rasterized path instead of ray-tracing "
+      "(prevents self-shadowing from attached lights)." },
+
+    // -------------------------------------------------------------------------
+    // Material Editor: Water Optics, Flow & Foam
+    // -------------------------------------------------------------------------
+    { "material.water_mode", "Water Mode",
+      "Auto: vertical surfaces render as thin waterfalls; horizontal surfaces stay volumetric." },
+    { "material.water_color", "Water Color",
+      "Override per-material water transmittance and tint color." },
+    { "material.water_transparency", "Water Transparency",
+      "Clarity and light transmission through the water." },
+    { "material.water_ior", "Water IOR",
+      "Per-material index of refraction (0 inherits frame water IOR)." },
+    { "material.water_thickness", "Water Thickness",
+      "Thin-sheet waterfall refraction slab thickness in meters." },
+    { "material.water_reflection", "Water Reflection",
+      "Fresnel surface reflection multiplier." },
+    { "material.water_wave_speed", "Wave Speed",
+      "Animation speed of procedural water ripples." },
+    { "material.water_wave_strength", "Wave Strength",
+      "Normal perturbation amplitude of water waves." },
+    { "material.water_wave_scale", "Wave Scale",
+      "Spatial tiling scale of procedural water waves." },
+    { "material.water_flow_stretch", "Flow Stretch",
+      "Stretches ripples along falling flow direction." },
+    { "material.water_texture_blend", "Texture Blend",
+      "Scene-lit blend of the surface's animated base texture." },
+    { "material.water_scroll_u", "Scroll Speed U",
+      "Horizontal texture scroll speed for flowing water." },
+    { "material.water_scroll_v", "Scroll Speed V",
+      "Vertical texture scroll speed for flowing water." },
+    { "material.water_keep_overlays", "Keep Overlays",
+      "Keep original multi-stage overlay passes drawn above traced water." },
+    { "material.water_foam_intensity", "Foam Intensity",
+      "Shoreline, edge, and waterfall-impact foam intensity." },
+    { "material.water_foam_width", "Foam Width",
+      "Distance from solid walls and edges where foam forms (meters)." },
+    { "material.water_foam_scale", "Foam Scale",
+      "Procedural foam cellular pattern scale." },
+    { "material.water_foam_color", "Foam Color",
+      "Tint color of shoreline and waterfall foam." },
+
+    // -------------------------------------------------------------------------
+    // Material Editor: Particle Medium
+    // -------------------------------------------------------------------------
+    { "material.particle_medium", "Particle Medium",
+      "Physical liquid or medium behavior for particles inside this pool material." },
+    { "material.medium_density", "Medium Density",
+      "Fluid relative density for buoyancy (0 uses medium kind default)." },
+    { "material.medium_viscosity", "Medium Viscosity",
+      "Fluid velocity damping / drag (-0.1 disables, 0 uses kind default)." },
+    { "material.medium_gravity", "Medium Gravity",
+      "Ambient gravity multiplier inside this volume (0 uses kind default)." },
+    { "material.medium_turbulence", "Medium Turbulence",
+      "Curl noise turbulence acceleration in m/s^2 (-0.1 disables, 0 uses default)." },
+    { "material.medium_turb_freq", "Turbulence Freq",
+      "Turbulence spatial frequency in 1/m (0 uses kind default)." },
+    { "material.medium_quench", "Medium Quench",
+      "Cooling strength applied to heat and fire particles (-0.1 disables, 0 uses default)." },
+    { "material.medium_hazard", "Medium Hazard",
+      "Corrosive or thermal hazard decay strength (-0.1 disables, 0 uses default)." },
+    { "material.medium_depth", "Medium Depth",
+      "Volume depth below the surface in meters (0 uses automatic BSP leaf or floor trace)." },
+    { "material.medium_flow", "Medium Flow",
+      "Current and convection drift velocity in m/s." },
+    { "material.surface_entry", "Surface Entry",
+      "Whether particles pierce opaque surface polygons into the pool "
+      "(auto enables pass-through for opaque lava and custom pools)." },
+
+    // -------------------------------------------------------------------------
+    // Material Editor: Area Light, Heat Haze, Emissive, Gloss, SSS & Brushes
+    // -------------------------------------------------------------------------
+    { "material.is_light", "Cast Area Light",
+      "Treat surfaces using this material as ray-traced area light sources." },
+    { "material.light_color", "Light Color", "Override emitted area-light tint." },
+    { "material.light_brightness", "Light Brightness",
+      "Emitted area-light radiance multiplier." },
+    { "material.light_min_area", "Min Light Area",
+      "Merge nearby detail light polygons of this material below this area "
+      "(clamped to DTAL Min Area)." },
+    { "material.light_focus", "Light Focus",
+      "Focus cone angle in degrees (defaults to 45 for projector mode)." },
+    { "material.light_focus_soft", "Focus Softness",
+      "Soft falloff margin in degrees around the focus cone." },
+    { "material.light_styles", "Light Styles",
+      "Allow animated map light styles to modulate this material's emission." },
+    { "material.light_projector", "Light Projector",
+      "Gobo light projector mode using the surface texture." },
+    { "material.light_shafts", "Light Shafts",
+      "Enable volumetric light shafts from this material." },
+    { "material.light_shafts_power", "Shafts Power",
+      "Strength of volumetric shafts for this light material." },
+    { "material.light_shafts_distance", "Shafts Distance",
+      "How far the volumetric shafts reach in meters (0.5..25; 0 is automatic)." },
+    { "material.light_shafts_falloff", "Shafts Falloff",
+      "How quickly the shafts fade with distance (0 = steady until end fade, "
+      "1 = smooth default, higher = steeper near-lamp decay)." },
+    { "material.heat_haze", "Heat Haze",
+      "Emit refractive rising heat haze distortion above surfaces with this material." },
+    { "material.heat_haze_strength", "Heat Haze Strength",
+      "Strength multiplier of the heat haze distortion." },
+    { "material.heat_haze_radius", "Heat Haze Radius",
+      "Plume radius in meters (0 derives automatically from surface bounds)." },
+    { "material.heat_haze_height", "Heat Haze Height",
+      "Height of the rising heat plume in meters." },
+    { "material.emissive", "Emissive",
+      "Enable emissive texture, glow controls, and color or UV emissive masks." },
+    { "material.emissive_factor", "Emissive Factor",
+      "Emission brightness multiplier for this material or mask block." },
+    { "material.luma_blend", "Emissive Blend",
+      "How emissive glow composites onto the base albedo texture." },
+    { "material.luma_blocks", "Colors & Masks",
+      "Select which emissive color, polygon mask, or painted brush block to edit." },
+    { "material.luma_color", "Target Color",
+      "The texture color this emissive block matches within the threshold distance." },
+    { "material.luma_threshold", "Emissive Threshold",
+      "Color cube distance within which pixels emit light." },
+    { "material.luma_feather", "Emissive Feather",
+      "Outward mask edge blur radius in pixels." },
+    { "material.gloss", "Gloss",
+      "Enable roughness, metalness, gloss texture, and procedural gloss masks." },
+    { "material.roughness_override", "Roughness Override",
+      "Override surface roughness (-0.02 resets to default)." },
+    { "material.metalness_factor", "Metalness Factor",
+      "Uniform surface metalness multiplier (0 = dielectric, 1 = metal)." },
+    { "material.metalness_from_normal_alpha", "Normal Alpha Metal",
+      "Read per-texel metalness from the alpha channel of the normal map." },
+    { "material.gloss_blocks", "Colors & Masks",
+      "Select which gloss color, polygon mask, or painted brush block to edit." },
+    { "material.gloss_color", "Target Color",
+      "The texture color this gloss block matches within the threshold distance." },
+    { "material.gloss_threshold", "Gloss Threshold",
+      "Color cube distance within which pixels receive gloss." },
+    { "material.gloss_feather", "Gloss Feather",
+      "Outward mask edge blur radius in pixels." },
+    { "material.gloss_roughness", "Roughness",
+      "Target roughness for matched pixels (0 = mirror, 1 = matte)." },
+    { "material.gloss_metalness", "Metalness",
+      "Target metalness for matched pixels (0 = dielectric, 1 = metal)." },
+    { "material.sss", "Subsurface",
+      "Enable subsurface scattering texture, controls, and mask blocks." },
+    { "material.sss_strength", "Subsurface Power",
+      "Global subsurface scattering intensity (0 disables)." },
+    { "material.sss_radius", "Subsurface Radius",
+      "Subsurface scatter blur radius in meters." },
+    { "material.sss_color", "Subsurface Tint", "Subsurface scattering tint color." },
+    { "material.sss_threshold", "Default Threshold",
+      "Default color distance threshold for new subsurface blocks." },
+    { "material.sss_feather", "Default Feather",
+      "Default edge feathering for new subsurface blocks." },
+    { "material.sss_blocks", "Colors & Masks",
+      "Select which subsurface color, polygon mask, or painted brush block to edit." },
+    { "material.sss_block_color", "Target Color",
+      "The texture color this subsurface block matches within the threshold distance." },
+    { "material.sss_block_threshold", "Scatter Threshold",
+      "Color cube distance within which pixels receive subsurface scattering." },
+    { "material.sss_block_feather", "Scatter Feather",
+      "Outward mask edge blur radius in pixels." },
+    { "material.sss_block_factor", "Scatter Factor",
+      "Subsurface mask multiplier for this block." },
+    { "material.brush_size", "Brush Size", "Brush radius in texels." },
+    { "material.brush_hardness", "Brush Hardness",
+      "Solid inner core fraction before smooth falloff." },
+    { "material.brush_opacity", "Brush Opacity",
+      "Maximum stroke opacity applied per drag." },
+    { "material.brush_erase", "Erase Mode",
+      "Erase painted mask strokes (right mouse button always erases)." },
+
+    // -------------------------------------------------------------------------
+    // Material Editor: Model Preview
+    // -------------------------------------------------------------------------
+    { "model_preview.model", "Model", "Pick model to preview and edit." },
+    { "model_preview.skin", "Skin", "Select model skin preset or skin slot." },
+    { "model_preview.surface", "Surface", "Select which surface material to edit." },
+    { "model_preview.pose", "Pose", "Preview animation frame index." },
+    { "model_preview.light", "Preview Light",
+      "Illuminate the previewed model with a front key light." },
+    { "model_preview.auto_rotate", "Auto Rotate",
+      "Slowly spin the previewed model on the turntable." },
+
+    // -------------------------------------------------------------------------
+    // Light Editor: Map Entity & Custom Lights
+    // -------------------------------------------------------------------------
+    { "light.selector", "Light",
+      "The lights generated in this frame; pick one to inspect or edit." },
+    { "light.custom_selector", "Custom Light",
+      "Select an authored custom light to inspect or edit." },
+    { "light.group_edit", "Group Edit",
+      "Edit all map lights sharing this class name at once; uncheck for instance-only edits." },
+    { "light.enabled", "Enabled",
+      "Include selected light(s) in scene rendering and clusters." },
+    { "light.origin", "Origin", "World position of the light source in map units." },
+    { "light.has_offset", "Use Offset",
+      "Apply an additional position offset relative to the entity origin." },
+    { "light.offset", "Offset", "Relative offset from the base origin in map units." },
+    { "light.radius", "Radius (m)",
+      "Spherical emitter radius in meters for soft shadows." },
+    { "light.intensity", "Intensity", "Radiant intensity of the custom light." },
+    { "light.power", "Light Power", "Map entity light intensity value." },
+    { "light.color", "Color",
+      "Emitted light tint in Kelvin color temperature or RGB." },
+    { "light.style", "Light Style",
+      "Animation or flicker pattern applied to this light." },
+    { "light.spot", "Spotlight", "Convert light into a directional cone spotlight." },
+    { "light.direction", "Direction", "Normalized spotlight emission direction vector." },
+    { "light.angle_inner", "Inner Angle",
+      "Inner full-brightness spotlight cone half-angle in degrees." },
+    { "light.angle_outer", "Outer Angle",
+      "Outer spotlight cone cutoff half-angle in degrees." },
+    { "light.shafts", "Light Shafts",
+      "Enable volumetric light shafts for this custom spotlight." },
+    { "light.shafts_power", "Shafts Power",
+      "Volumetric shaft brightness multiplier for this spotlight." },
+    { "light.shafts_distance", "Shafts Distance",
+      "How far the volumetric shafts reach in meters (0.5..25; 0 is automatic)." },
+    { "light.shafts_falloff", "Shafts Falloff",
+      "How quickly the shafts fade with distance (0 = steady until end fade, "
+      "1 = smooth default, higher = steeper near-lamp decay)." },
+    { "light.heat_haze", "Heat Haze",
+      "Emit a refractive rising heat haze plume from this light." },
+    { "light.heat_haze_strength", "Heat Haze Strength",
+      "Strength multiplier of the heat haze distortion." },
+    { "light.heat_haze_radius", "Heat Haze Radius",
+      "Radius of the heat haze plume in meters." },
+    { "light.heat_haze_height", "Heat Haze Height",
+      "Height of the rising heat haze plume in meters." },
+    { "light.force_rasterize", "Force Rasterize",
+      "Draw attached model in the rasterized path so this light does not cast shadows from it." },
+
+    // -------------------------------------------------------------------------
+    // Light Editor: Emitter Light Overrides
+    // -------------------------------------------------------------------------
+    { "emitter_light.group_edit", "Group Edit",
+      "Edit all lights sharing this emitter model at once; uncheck for instance-only edits." },
+    { "emitter_light.enabled", "Enabled",
+      "Include generated emitter light(s) in rendering." },
+    { "emitter_light.light_radius", "Light Radius",
+      "Size fraction of the model's size, or absolute meters for a proxy." },
+    { "emitter_light.light_intensity", "Light Intensity",
+      "Brightness multiplier of the emitter light." },
+    { "emitter_light.light_offset", "Light Offset",
+      "Offset from the emitter's pivot in map units." },
+    { "emitter_light.light_color", "Light Color",
+      "Explicit color for the emitter light." },
+    { "emitter_light.light_style", "Light Style",
+      "Animation or flicker style override for the emitter light." },
+    { "emitter_light.spot", "Spotlight",
+      "Convert the emitter to a directional cone spotlight." },
+    { "emitter_light.dir", "Direction",
+      "Normalized spotlight direction vector for this emitter instance." },
+    { "emitter_light.angle_inner", "Inner Angle",
+      "Inner full-brightness spotlight cone half-angle in degrees." },
+    { "emitter_light.angle_outer", "Outer Angle",
+      "Outer spotlight cone cutoff half-angle in degrees." },
+    { "emitter_light.force_rasterize", "Force Rasterize",
+      "Draw the emitter model in the rasterized path so this light does not cast shadows from it." },
+
+    // -------------------------------------------------------------------------
+    // Light Editor: Local GI Volumes
+    // -------------------------------------------------------------------------
+    { "local_volume.enabled", "Enabled",
+      "Enable this local irradiance volume box for indoor global illumination sampling." },
+    { "local_volume.origin", "Origin (u)", "Volume bounding box center in map units." },
+    { "local_volume.half_extents", "Half Extents (u)",
+      "Half-size along X, Y, and Z in map units (40 u = 1 m)." },
+
+    // -------------------------------------------------------------------------
+    // Global Lighting, Sky, Sun, Atmosphere, Fog, Tonemap & HDR (cvars)
+    // -------------------------------------------------------------------------
+    { "rt_truelight", "Lighting Mode",
+      "Select lighting source mode: entity lights, emissive materials, or combined." },
+    { "rt_model_lights", "DTAL Models",
+      "Light dynamic character models from nearby emissive area geometry." },
+    { "rt_level_lights", "DTAL Level Lights",
+      "Light static level props and torches from emissive area geometry." },
+    { "rt_light_grid", "Light Grid",
+      "Cascaded GPU light grid for direct and indirect sampling." },
+    { "rt_restir", "Direct ReSTIR",
+      "Temporal and spatial direct-light ReSTIR resampling." },
+    { "rt_brightness", "Global Brightness",
+      "Overall world illumination brightness multiplier." },
+    { "rt_globallight_mult", "Global Light Mult",
+      "Global multiplier applied to map entity light intensities." },
+    { "rt_emis_mapboost", "Emissive Boost",
+      "Global radiance boost applied to emissive surface textures." },
+    { "rt_emis_light_intensity", "Emissive Intensity",
+      "Multiplier for area light intensity emitted by emissive surfaces." },
+    { "rt_restir_candidates", "ReSTIR Candidates",
+      "Initial candidate sample count for direct ReSTIR." },
+    { "rt_physical_sky", "Sky Mode",
+      "Select sky rendering: classic sky texture, 6-sided skybox, or procedural sky." },
+    { "rt_sky", "Sky Intensity",
+      "Overall sky intensity multiplier (visible sky and emitted sky light)." },
+    { "rt_sky_brightness", "Sky Brightness",
+      "Visible brightness of the sky, skybox, or procedural sky." },
+    { "rt_sky_light_mult", "Sky Light Mult",
+      "How much light the sky casts on the level, separate from visible sky brightness." },
+    { "rt_sky_color", "Sky Tint", "Ambient tint color used for sky illumination." },
+    { "rt_sky_atmosphere_density", "Atmosphere Density",
+      "Rayleigh and ozone atmosphere optical thickness (0 = space void)." },
+    { "rt_sky_mie", "Aerosol Haze (Mie)",
+      "Aerosol haze and solar aureole scattering strength." },
+    { "rt_sky_ozone", "Ozone Absorption",
+      "Chappuis ozone band separating twilight crimson-orange from blue zenith." },
+    { "rt_sky_ambient_lod", "Sky Ambient LOD",
+      "Mip level used when sampling the sky environment for diffuse ambient light." },
+    { "rt_sky_nee", "Sky NEE",
+      "Enable explicit next-event sampling of sky illumination." },
+    { "rt_sky_time_enable", "Time of Day",
+      "Compute sun, moon, and star positions from 24-hour time and enable automatic sky sunlight." },
+    { "rt_sky_time", "Hour of Day",
+      "Time of day in hours (0 midnight, 6 dawn, 12 noon, 18 sunset)." },
+    { "rt_sky_time_speed", "Time Speed",
+      "Time-of-day speed in hours per real minute (0 = paused)." },
+    { "rt_sky_latitude", "Sky Latitude",
+      "Observer latitude in degrees (tilts the solar arc)." },
+    { "rt_sky_azimuth", "Sky Azimuth",
+      "Compass azimuth offset for sunrise and sunset direction in degrees." },
+    { "rt_sky_stars_enable", "Night Stars",
+      "Render the procedural 3-tier night starfield." },
+    { "rt_sky_stars_density", "Star Density",
+      "Count and spatial density of stars across all three magnitude tiers." },
+    { "rt_sky_stars", "Star Brightness",
+      "Overall star brightness and bright-star glow." },
+    { "rt_sky_moon", "Moon Brightness",
+      "Moon disc brightness and night cloud illumination." },
+    { "rt_sky_moon_color", "Moon Tint", "Tint color of the moon and moonlight." },
+    { "rt_sky_moon_size", "Moon Size", "Moon disc angular size multiplier." },
+    { "rt_sky_moon_phase", "Moon Phase",
+      "Lunar illumination phase (0 new, 0.5 half, 1 full, < 0 auto from sun)." },
+    { "rt_physical_sun", "Physical Sun",
+      "Enable directional sunlight and sun shadows." },
+    { "rt_sky_sun", "Sun Intensity", "Directional sunlight intensity multiplier." },
+    { "rt_sky_sun_disc", "Sun Disc Boost",
+      "Visual brightness multiplier of the sun disc in the sky." },
+    { "rt_sky_sun_color", "Sun Color",
+      "Tint color of direct sunlight and the sun disc." },
+    { "rt_sky_sun_size", "Sun Disc Size",
+      "Visual angular size multiplier of the sun disc." },
+    { "rt_sky_sun_pitch", "Sun Pitch", "Sun elevation pitch angle in degrees." },
+    { "rt_sky_sun_yaw", "Sun Yaw", "Sun compass yaw angle in degrees." },
+    { "rt_sky_clouds", "Volumetric Clouds",
+      "Draw volumetric clouds in the procedural sky." },
+    { "rt_sky_clouds_color", "Cloud Tint", "Tint color of the volumetric clouds." },
+    { "rt_sky_clouds_alpha", "Cloud Opacity", "Cloud layer opacity." },
+    { "rt_sky_clouds_coverage", "Cloud Coverage",
+      "Fraction of sky covered by clouds." },
+    { "rt_sky_clouds_density", "Cloud Density",
+      "Optical density of the cloud layer." },
+    { "rt_sky_clouds_speed", "Cloud Drift Speed",
+      "Cloud wind drift speed multiplier." },
+    { "rt_sky_clouds_quality", "Cloud Quality",
+      "Volumetric cloud raymarching quality." },
+    { "rt_sky_clouds_height", "Cloud Altitude",
+      "Cloud layer altitude in world units." },
+    { "rt_sky_clouds_thickness", "Cloud Thickness",
+      "Cloud layer vertical thickness in world units." },
+    { "rt_sky_godrays", "God Rays",
+      "Enable screen-space volumetric sun god rays." },
+    { "rt_sky_godrays_intensity", "God Rays Strength",
+      "Brightness multiplier for god-ray scattering." },
+    { "rt_sky_godrays_sky_threshold", "God Rays Threshold",
+      "Sky brightness threshold used to extract ray-casting regions." },
+    { "rt_sky_godrays_quality", "God Rays Quality",
+      "Sampling quality tier for sun god rays." },
+    { "rt_volume_type", "Volumetric Fog",
+      "Select fog rendering mode: off, simple distance fog, or 3D volumetric scattering." },
+    { "rt_volume_scatter", "Fog Scattering",
+      "In-scattering strength of volumetric atmosphere and lights." },
+    { "rt_volume_ambient", "Fog Ambient",
+      "Ambient illumination multiplier inside volumetric fog." },
+    { "rt_volume_far", "Fog Range",
+      "Maximum distance of volumetric fog integration in map units." },
+    { "fog_color", "Level Fog Color", "Tint color of level-wide atmospheric fog." },
+    { "fog_density", "Level Fog Density",
+      "Density of level-wide atmospheric fog (0 disables)." },
+    { "rt_tonemap", "Tonemapper", "HDR-to-display tone mapping curve." },
+    { "rt_auto_exposure", "Auto Exposure",
+      "Enable soft automatic eye adaptation." },
+    { "rt_exposure_bias", "Exposure Bias", "Manual exposure offset in stops (EV)." },
+    { "rt_tonemap_white", "Tonemap White",
+      "Reference white luminance level for tone mapping." },
+    { "rt_tonemap_chroma", "Tonemap Chroma",
+      "Chroma preservation strength in bright highlights." },
+    { "rt_tonemap_desat", "Highlight Desat",
+      "Desaturation rate as highlights approach white." },
+    { "rt_tonemap_max_log", "Max Log Luma",
+      "Upper luminance adaptation bound (log2 EV)." },
+    { "rt_tonemap_min_log", "Min Log Luma",
+      "Lower luminance adaptation bound (log2 EV)." },
+    { "rt_hdr_mode", "HDR Output Mode", "Native HDR monitor output format." },
+    { "rt_hdr_peak_nits", "HDR Peak Nits",
+      "Peak display luminance capability in nits." },
+    { "rt_hdr_paper_white", "HDR Paper White",
+      "Diffuse SDR white reference brightness in nits for HDR output." },
+
+    // -------------------------------------------------------------------------
+    // System, DTAL, GI & Rendering (cvars)
+    // -------------------------------------------------------------------------
+    { "rt_pause_world", "Pause World",
+      "Freeze animated world timers, entities, and particles for inspection." },
+    { "rt_dtal_debug", "DTAL Debug View",
+      "Visualize direct triangular area lights for world or models." },
+    { "rt_dtal_proxy", "DTAL Light Proxies",
+      "Build proxy area lights for far or small emissive surfaces." },
+    { "rt_dtal_clearance", "DTAL Clearance",
+      "Minimum normal offset clearance for emitted area light triangles." },
+    { "rt_dtal_minarea", "DTAL Min Area",
+      "Minimum triangle area before nearby world emissive faces are merged." },
+    { "rt_dtal_proxy_minarea", "World Proxy Min Area",
+      "Minimum surface area for generating world area light proxies." },
+    { "rt_dtal_proxy_model_minarea", "Model Proxy Min Area",
+      "Minimum surface area for generating dynamic model light proxies." },
+    { "rt_dtal_spacing", "DTAL Grid Spacing",
+      "Spatial clustering distance for grouping nearby emissive triangles." },
+    { "rt_dtal_model_minarea", "Model Min Area",
+      "Minimum emissive triangle area on dynamic models before merging." },
+    { "rt_dtal_maxpolys", "DTAL Max Polys",
+      "Maximum emissive polygons allowed per world area light group." },
+    { "rt_dtal_groups", "DTAL Grouping Mode",
+      "Grouping strategy used to cluster world emissive polygons." },
+    { "rt_dtal_maxgroups", "DTAL Max Groups",
+      "Maximum number of world area light groups built per level." },
+    { "rt_level_light_maxpolys", "Level Light Polys",
+      "Maximum polygons retained for level flame and torch emitter lights." },
+    { "rt_dtal_model_maxpolys", "Model Max Polys",
+      "Maximum emissive polygons retained per dynamic model." },
+    { "rt_dtal_model_budget", "Model Light Budget",
+      "Total emissive triangle budget reserved across all dynamic models." },
+    { "rt_gi_level", "GI Quality",
+      "Global illumination bounce count and spatial resolution." },
+    { "rt_sky_sun_bounce_range", "Sun Bounce Range",
+      "Maximum ray distance for indirect sunlight bounces." },
+    { "rt_sky_sun_bounce_scale", "Sun Bounce Scale",
+      "Intensity multiplier for indirect sunlight bounces." },
+    { "rt_antifirefly", "Anti-Firefly Clamp",
+      "Clamp isolated high-energy indirect GI fireflies." },
+    { "rt_emissive_nee", "Emissive NEE",
+      "Automatically sample emissive materials and animated shaders as direct and 1-bounce area lights." },
+    { "rt_sensit_indir", "GI Sensitivity",
+      "Temporal gradient sensitivity for indirect GI (lower gives smoother indirect lighting in dark areas)." },
+    { "rt_restir_gi", "ReSTIR GI",
+      "Temporal and spatial ReSTIR resampling of 1-bounce indirect GI." },
+    { "rt_light_volume", "Light Volume",
+      "Cascaded SH4 irradiance volume for diffuse bounce fallback." },
+    { "rt_light_volume_rays", "Volume Probe Rays",
+      "Probe update ray budget per volume update." },
+    { "rt_radiance_cache", "Radiance Cache",
+      "World-space hash radiance cache queried by volume probes." },
+    { "rt_radiance_cache_split", "Split Cache Passes",
+      "Split volume probe updates into visibility and deferred shading passes." },
+    { "rt_transparency_froxel", "Transparency Froxel",
+      "Frustum-aligned SH4 froxel volume for glass paint, particles, and light shafts." },
+    { "rt_transparency_froxel_quality", "Froxel Quality",
+      "Transparency froxel grid resolution tier." },
+    { "rt_final_gather", "Final Gather",
+      "Zero-shading 3-tier Final Gather (screen cache -> radiance cache -> octahedral light volume)." },
+    { "rt_final_gather_quality", "Final Gather Quality",
+      "Final Gather dispatch resolution divisor." },
+    { "rt_ssdo", "Horizon SSDO",
+      "Horizon screen-space directional micro-occlusion and bent-normal specular occlusion." },
+    { "rt_async_compute", "Async Compute",
+      "Overlap Light Volume and Frustum Froxels on the compute queue with primary rays and decals." },
+    { "rt_light_volume_weight", "Light Volume Weight",
+      "Blend weight of the cascaded irradiance volume in diffuse indirect lighting." },
+    { "rt_radiance_cache_cell_size", "Cache Cell Size",
+      "World radiance cache cell size in map units (40 u = 1 m)." },
+    { "rt_radiance_cache_lod_distance", "Cache LOD Distance",
+      "World radiance cache LOD transition distance in map units (40 u = 1 m)." },
+    { "rt_radiance_cache_age", "Cache Entry Age",
+      "Radiance cache entry lifetime in frames." },
+    { "rt_transparency_froxel_blend", "Froxel Blend",
+      "Opacity blend factor for the volumetric transparency froxel volume." },
+    { "rt_ssdo_strength", "SSDO Strength",
+      "Screen-space ambient and specular occlusion crevice strength." },
+    { "rt_ssdo_radius", "SSDO Radius",
+      "Screen-space micro-occlusion search radius in map units (40 u = 1 m)." },
+    { "rt_light_shafts", "Volumetric Shafts",
+      "Enable volumetric light shafts across the scene." },
+    { "rt_light_shafts_intensity", "Shafts Intensity",
+      "Global brightness multiplier for volumetric light shafts." },
+    { "rt_light_shafts_resolution", "Shafts Resolution",
+      "Raymarching resolution tier for volumetric light shafts." },
+    { "rt_upscale_fsr31", "FSR 3.1 Upscaler",
+      "FidelityFX Super Resolution 3.1 temporal upscaling mode." },
+    { "rt_sharpen", "Sharpening Mode",
+      "Select output sharpening filter: off, simple, or AMD CAS." },
+    { "rt_renderscale", "Render Scale",
+      "Internal ray-tracing resolution percentage." },
+    { "rt_denoiser", "Denoiser",
+      "Enable spatiotemporal SVGF and ASVGF denoising." },
+    { "rt_shadowrays", "Shadow Rays",
+      "Shadow rays cast per pixel for direct light evaluation." },
+    { "rt_nee_samples", "NEE Samples",
+      "Next-event estimation light samples per pixel." },
+    { "sensitivity", "Mouse Sensitivity",
+      "Camera look speed multiplier in editor fly mode." },
+    { "rt_normalmap_stren", "Normal Strength",
+      "Global normal-map and bump strength multiplier." },
+
+    // -------------------------------------------------------------------------
+    // Post-Processing (cvars)
+    // -------------------------------------------------------------------------
+    { "rt_bloom", "Bloom", "Enable screen-space HDR bloom." },
+    { "rt_bloom_intensity", "Bloom Intensity",
+      "Screen-space HDR bloom halo strength (0 disables bloom)." },
+    { "rt_bloom_threshold", "Bloom Threshold",
+      "Exposure-normalized HDR luminance threshold where bright elements begin blooming." },
+    { "rt_bloom_knee", "Bloom Knee",
+      "Soft threshold transition width before full bloom response." },
+    { "rt_bloom_scatter", "Bloom Scatter",
+      "Mip spread and diffusion falloff across bloom layers." },
+    { "rt_bloom_radius", "Bloom Radius",
+      "Spatial blur radius of the bloom filter." },
+    { "rt_bloom_emis_mult", "Bloom Emissive Mult",
+      "Additional bloom boost for emissive surfaces." },
+    { "rt_bloom_quality", "Bloom Quality",
+      "Sampling quality tier for screen-space bloom." },
+    { "rt_lens_flare", "Sun Lens Flare",
+      "Sun-only optical corona, peripheral lens-rim arcs, and anti-reflective glass ghosts." },
+    { "rt_lens_flare_intensity", "Flare Intensity",
+      "Overall brightness of sun lens flare artifacts." },
+    { "rt_lens_flare_threshold", "Flare Threshold",
+      "Minimum sun luminance required to trigger lens flare." },
+    { "rt_lens_flare_knee", "Flare Knee",
+      "Soft threshold knee for lens flare onset." },
+    { "rt_lens_flare_center_exclusion", "Center Exclusion",
+      "Screen-center deadzone keeping the crosshair completely clean." },
+    { "rt_lens_flare_edge_fade", "Edge Fade", "Fade falloff near screen borders." },
+    { "rt_lens_flare_ghost_count", "Ghost Count",
+      "Number of internal lens reflection ghosts." },
+    { "rt_lens_flare_ghost_dispersal", "Ghost Dispersal",
+      "Radial spacing between reflected lens ghosts." },
+    { "rt_lens_flare_arc_intensity", "Rim Arc Intensity",
+      "Brightness of peripheral lens-rim diffraction arcs." },
+    { "rt_lens_flare_arc_radius", "Rim Arc Radius",
+      "Normalized screen radius where rim arcs appear." },
+    { "rt_lens_flare_arc_width", "Rim Arc Width",
+      "Thickness of peripheral lens-rim arcs." },
+    { "rt_lens_flare_veiling", "Veiling Glare",
+      "Broad optical haze surrounding the sun glare." },
+    { "rt_lens_flare_chromatic", "Flare Chromatic",
+      "Spectral RGB dispersion across flare ghosts and arcs." },
+    { "rt_lens_flare_anamorphic", "Anamorphic Streak",
+      "Horizontal anamorphic flare streak strength." },
+    { "rt_lens_flare_quality", "Flare Quality",
+      "Resolution tier for lens flare rendering." },
+    { "rt_distortion", "Screen Distortion",
+      "3D heat haze plumes, shockwaves, vortices, and underwater waves." },
+    { "rt_distortion_heathaze", "Heat Haze Scale",
+      "Refraction multiplier for rising thermal heat haze plumes." },
+    { "rt_distortion_shockwave", "Shockwave Scale",
+      "Refraction multiplier for radial explosion shockwaves." },
+    { "rt_distortion_vortex", "Vortex Scale",
+      "Refraction multiplier for swirling vortex fields." },
+    { "rt_distortion_chromatic", "Chromatic Spread",
+      "Chromatic RGB split inside distortion refraction." },
+    { "rt_distortion_max_offset", "Max Offset",
+      "Maximum screen-space pixel displacement caused by distortion." },
+    { "rt_motionblur", "Motion Blur",
+      "Depth-aware velocity blur isolated to moving objects." },
+    { "rt_motionblur_intensity", "Blur Intensity",
+      "Velocity blur shutter strength." },
+    { "rt_motionblur_camera_scale", "Camera Motion Scale",
+      "Blend of camera turn blur on top of per-object motion (0 = per-object only)." },
+    { "rt_motionblur_max_radius", "Max Blur Radius",
+      "Maximum motion blur trail length in pixels." },
+    { "rt_motionblur_samples", "Blur Samples",
+      "Sample taps evaluated along each motion vector." },
+    { "rt_motionblur_weapon", "Blur Weapon",
+      "Include the first-person weapon viewmodel in motion blur." },
+    { "rt_waterdrops", "Water Droplets",
+      "Procedural trickling screen water droplets when surfacing from liquid." },
+    { "rt_waterdrops_intensity", "Droplet Intensity",
+      "Refractive distortion strength of screen water droplets." },
+    { "rt_waterdrops_duration", "Drying Duration",
+      "Time in seconds before droplets evaporate from the lens." },
+    { "rt_waterdrops_density", "Droplet Density",
+      "Number and coverage density of droplets on the screen." },
+    { "rt_color_grading", "Color Grading",
+      "Filmic white balance, log contrast, vibrance, and lift/gamma/gain." },
+    { "rt_grade_temperature", "Temperature", "Warm/cool white balance shift." },
+    { "rt_grade_tint", "Tint", "Green/magenta white balance tint shift." },
+    { "rt_grade_contrast", "Contrast", "Log-space midtone contrast multiplier." },
+    { "rt_grade_contrast_pivot", "Contrast Pivot",
+      "Luminance pivot point for log contrast scaling." },
+    { "rt_grade_saturation", "Saturation", "Uniform color saturation multiplier." },
+    { "rt_grade_vibrance", "Vibrance",
+      "Selective saturation boost favoring muted colors." },
+    { "rt_grade_lift", "Lift (Shadows)", "RGB shadow offset adjustment." },
+    { "rt_grade_gamma", "Gamma (Midtones)", "RGB midtone power adjustment." },
+    { "rt_grade_gain", "Gain (Highlights)", "RGB highlight multiplier adjustment." },
+    { "rt_chromatic_aberration", "Chromatic Aberr.",
+      "Optical lateral chromatic aberration at screen edges." },
+    { "rt_local_exposure", "Local Exposure",
+      "Edge-preserving bilateral local exposure boost." },
+    { "rt_vignette", "Vignette Strength",
+      "Peripheral screen edge darkening intensity." },
+    { "rt_vignette_start", "Vignette Start",
+      "Normalized radius where vignette falloff begins." },
+    { "rt_vignette_end", "Vignette End",
+      "Normalized radius where vignette reaches full darkening." },
+    { "rt_vignette_roundness", "Vignette Roundness",
+      "Shape transition between rectangular edges and circular vignette." },
+    { "rt_filmgrain", "Film Grain",
+      "Photographic perceptual film grain intensity." },
+    { "rt_filmgrain_size", "Grain Size",
+      "Spatial texel scale of film grain noise." },
+    { "rt_sharpen_strength", "Sharpen Strength",
+      "Perceptual contrast-adaptive sharpening strength." },
+
+    // -------------------------------------------------------------------------
+    // Effects Editor: Heat Haze Volumes
+    // -------------------------------------------------------------------------
+    { "effect.enabled", "Enabled", "Enable or disable this effect volume." },
+    { "effect.name", "Volume Name", "Identifier name of this effect volume." },
+    { "effect.shape", "Volume Shape", "3D bounds shape for heat refraction." },
+    { "effect.origin", "Origin", "Volume base center in map units." },
+    { "effect.size_x", "Size X", "Volume extent along the X axis in meters." },
+    { "effect.size_y", "Size Y", "Volume extent along the Y axis in meters." },
+    { "effect.size_z", "Size Z", "Volume extent along the Z axis in meters." },
+    { "effect.edge_feather", "Edge Feather",
+      "Horizontal edge fade width in meters (0 = automatic)." },
+    { "effect.radius", "Radius", "Heat plume cylinder radius in meters." },
+    { "effect.height", "Height", "Heat plume cylinder height in meters." },
+    { "effect.strength", "Strength", "Optical refraction intensity." },
+    { "effect.frequency", "Frequency", "Turbulence wave spatial frequency." },
+    { "effect.speed", "Speed", "Rising convection speed." },
+    { "effect.dispersion", "Dispersion", "Chromatic shimmer spread." },
+
+    // -------------------------------------------------------------------------
+    // Particles & VFX Editor: Burst Tester & Emitters
+    // -------------------------------------------------------------------------
+    { "particle.gizmo_tool", "Gizmo Tool",
+      "Viewport gizmo manipulation mode for emitters and vector fields." },
+    { "particle.click_to_burst", "Click to Burst",
+      "Trigger the selected burst preset when picking a surface in the viewport." },
+    { "particle.burst_preset", "Burst Preset",
+      "Preset effect spawned by surface burst tests." },
+    { "particle.burst_scale", "Burst Scale",
+      "Overall scale multiplier applied to the test burst." },
+    { "particle.impact_energy", "Impact Energy",
+      "Multiplies splash speed and crown energy." },
+    { "particle.hdr_brightness", "HDR Brightness",
+      "Scales burst HDR emission into optical Bloom and tonemapping." },
+    { "particle.name", "Emitter Name", "Unique display name for this particle emitter." },
+    { "particle.apply_preset", "Apply Preset",
+      "Overwrite emitter parameters with a built-in particle preset." },
+    { "particle.enabled", "Enabled",
+      "Enable continuous spawning and bursts from this emitter." },
+    { "particle.origin", "Origin",
+      "World-space emitter spawn position in map units." },
+    { "particle.direction", "Direction", "Primary emission direction vector." },
+    { "particle.cone_half_angle", "Cone Half Angle",
+      "Emission cone half-angle spread in degrees." },
+    { "particle.spawn_rate", "Spawn Rate", "Continuous particles spawned per second." },
+    { "particle.burst_count", "Burst Count",
+      "Number of particles emitted per instant burst." },
+    { "particle.origin_jitter", "Origin Jitter",
+      "Random spherical position offset around the origin in map units." },
+    { "particle.spawn_box_half_extents", "Spawn Box Extents",
+      "Half-extents of the spawn volume box in map units." },
+    { "particle.speed_min", "Min Speed",
+      "Minimum initial particle launch speed in map units/s." },
+    { "particle.speed_max", "Max Speed",
+      "Maximum initial particle launch speed in map units/s." },
+    { "particle.render_mode", "Render Mode",
+      "Geometric representation used to draw spawned particles." },
+    { "particle.size_min", "Min Size",
+      "Minimum initial particle radius in map units." },
+    { "particle.size_max", "Max Size",
+      "Maximum initial particle radius in map units." },
+    { "particle.size_end_scale", "End Size Scale",
+      "Final size multiplier reached at the end of particle lifetime." },
+    { "particle.velocity_stretch", "Velocity Stretch",
+      "Streak elongation factor proportional to particle velocity." },
+    { "particle.lifetime_min", "Min Lifetime",
+      "Minimum particle lifetime in seconds." },
+    { "particle.lifetime_max", "Max Lifetime",
+      "Maximum particle lifetime in seconds." },
+    { "particle.gravity_scale", "Gravity Scale",
+      "Multiplier applied to world gravity for this emitter's particles." },
+    { "particle.drag", "Air Drag", "Aerodynamic velocity damping coefficient." },
+    { "particle.restitution", "Restitution",
+      "Bounce elasticity when particles collide with world surfaces." },
+    { "particle.friction", "Surface Friction",
+      "Tangential sliding friction applied on world contact." },
+    { "particle.color_start", "Start Color", "Initial particle albedo tint at spawn." },
+    { "particle.color_end", "End Color",
+      "Target particle tint faded toward at end of life." },
+    { "particle.hdr_emission", "HDR Emission",
+      "Linear HDR self-emission strength (values above ~10 trigger optical HDR Bloom halos)." },
+    { "particle.spin_speed", "Spin Speed",
+      "Angular rotation speed around particle axis in rad/s." },
+    { "particle.collide_world", "Collide World",
+      "Enable GPU depth and world collision testing for spawned particles." },
+    { "particle.rest_on_floor", "Rest on Floor",
+      "Let settled particles come to rest on horizontal surfaces." },
+    { "particle.kill_on_collision", "Kill on Impact",
+      "Destroy particles immediately on first world collision." },
+    { "particle.kill_on_liquid_entry", "Kill on Liquid",
+      "Destroy particles when entering water, slime, or lava." },
+    { "particle.shatter_on_collision", "Shatter on Impact",
+      "Split particles into secondary fragments upon world impact." },
+    { "particle.soft_depth_fade", "Soft Depth Fade",
+      "Fade particle edges smoothly against nearby solid geometry." },
+    { "particle.affected_by_fields", "Use Vector Fields",
+      "Apply forces from 3D vector fields to these particles." },
+    { "particle.self_lit", "Self Lit",
+      "Bypass scene lighting and shade particles from their own color and emission." },
+    { "particle.additive_blend", "Additive Blend",
+      "Composite particles additively instead of alpha-blending." },
+    { "particle.affected_by_media", "Medium Physics",
+      "Enable buoyancy, drag, quench, and turbulence inside liquid media." },
+    { "particle.extinguish_in_liquid", "Extinguish Liquid",
+      "Suppress glowing sparks and embers upon entering liquid." },
+    { "particle.pop_on_liquid_exit", "Pop on Exit",
+      "Apply upward pop impulse when buoyant particles break the surface." },
+    { "particle.float_on_surface", "Float on Surface",
+      "Hold buoyant particles near the liquid free surface." },
+    { "particle.no_floor_rest_in_liquid", "No Rest in Liquid",
+      "Prevent particles from freezing at rest while submerged." },
+    { "particle.buoyancy", "Buoyancy",
+      "Upward buoyancy multiplier relative to medium density." },
+    { "particle.medium_drag_scale", "Medium Drag Scale",
+      "Multiplier on liquid viscosity drag acting on particles." },
+    { "particle.quench_rate", "Quench Rate",
+      "Rate at which submerged particles cool and lose emission." },
+    { "particle.hazard_decay_rate", "Hazard Decay Rate",
+      "Rate at which corrosive or thermal hazards erode particle life." },
+    { "particle.entry_speed_retention", "Entry Speed Keep",
+      "Fraction of velocity retained upon crossing a liquid surface." },
+    { "particle.medium_turbulence_scale", "Medium Turbulence",
+      "Multiplier on underwater curl turbulence acting on particles." },
+    { "particle.leave_surface_stain", "Surface Stains",
+      "Leave persistent wet, pigmented, or hot stains where particles hit static geometry." },
+    { "particle.stain_kind", "Stain Kind",
+      "Physical stain preset (blood, acid, water, lava, scorch, or custom)." },
+    { "particle.stain_radius", "Stain Radius",
+      "Stain decal radius in map units (0 derives from particle size)." },
+    { "particle.stain_opacity", "Stain Opacity",
+      "Visibility strength of deposited surface stains." },
+    { "particle.stain_wetness", "Stain Wetness",
+      "Surface wetness and glossiness added by the stain." },
+    { "particle.stain_heat", "Stain Heat",
+      "Thermal glow intensity stored in hot stains." },
+    { "particle.stain_color", "Stain Color",
+      "Custom pigment tint for surface stains." },
+    { "particle.light_style_mode", "Light Style Mode",
+      "Synchronization mode driving particle bursts or rate from animated light styles." },
+    { "particle.auto_nearest_light", "Auto Nearest Light",
+      "Automatically follow the nearest animated light on the map (<= 256 u)." },
+    { "particle.style_preset", "Style Preset",
+      "Animated light style pattern preset to synchronize with." },
+    { "particle.style_index", "Style Index",
+      "Light style slot index (0..63; 12..63 are custom switchable styles)." },
+    { "particle.style_threshold", "Style Threshold",
+      "Brightness delta or cutoff threshold controlling light-synced emission or bursts." },
+    { "particle.style_cooldown", "Style Cooldown",
+      "Minimum seconds between short-circuit spark bursts." },
+    { "particle.preview_light_styles", "Preview Styles",
+      "Animate light styles in real time inside the editor viewport." },
+
+    // -------------------------------------------------------------------------
+    // Particles & VFX Editor: 3D Vector Fields
+    // -------------------------------------------------------------------------
+    { "vfield.name", "Field Name", "Identifier name of this 3D vector field." },
+    { "vfield.enabled", "Enabled",
+      "Enable or disable forces from this vector field." },
+    { "vfield.kind", "Field Kind",
+      "Force evaluation model (3D LUT, curl noise, vortex, point force, or directional)." },
+    { "vfield.fga_path", "FGA File Path",
+      "Asset path to the 3D fluid grid (.fga) velocity table." },
+    { "vfield.center", "Center",
+      "World-space center of the vector field volume in map units." },
+    { "vfield.half_extents", "Half Extents",
+      "Volume half-extents along X, Y, and Z in map units." },
+    { "vfield.angles_deg", "Rotation Angles",
+      "Local volume orientation angles (pitch, yaw, roll) in degrees." },
+    { "vfield.axis", "Force Axis", "Local directional or vortex axis vector." },
+    { "vfield.intensity", "Field Intensity",
+      "Acceleration strength applied to particles inside the volume." },
+    { "vfield.max_speed", "Max Speed",
+      "Maximum particle speed limit induced by this vector field in map units/s." },
+    { "vfield.tightness", "Tightness",
+      "Velocity alignment damping pulling particles toward the field flow." },
+    { "vfield.edge_falloff", "Edge Falloff",
+      "Normalized boundary falloff width smoothing force near volume edges." },
+    { "vfield.curl_frequency", "Curl Frequency",
+      "Spatial noise frequency for procedural curl turbulence (1/u)." },
+    { "vfield.curl_scroll_speed", "Curl Scroll Speed",
+      "Scroll speed of procedural curl turbulence in map units/s." },
+};
+
+struct TransparentStringHash
+{
+    using is_transparent = void;
+
+    size_t operator()(std::string_view sv) const noexcept
+    {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
+
+using SpecLookupMap =
+    std::unordered_map<std::string, EditorFieldSpec, TransparentStringHash, std::equal_to<>>;
+
+struct RegisteredLocale
+{
+    std::string code;
+    std::string displayName;
+    std::vector<EditorFieldSpec> entries;
+};
+
+struct FieldCatalogState
+{
+    bool initialized = false;
+    std::string activeCode = kDefaultLocaleCode;
+    SpecLookupMap defaultMap;
+    SpecLookupMap activeMap;
+    std::vector<RegisteredLocale> locales;
+};
+
+FieldCatalogState &CatalogState()
+{
+    static FieldCatalogState s_state;
+    return s_state;
+}
+
+void BuildLookupMap(const EditorFieldSpec *entries, size_t count, SpecLookupMap &outMap)
+{
+    outMap.clear();
+    if (entries == nullptr || count == 0u)
+    {
+        return;
+    }
+
+    outMap.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        const EditorFieldSpec &spec = entries[i];
+        if (spec.id != nullptr && spec.id[0] != '\0')
+        {
+            outMap.insert_or_assign(std::string(spec.id), spec);
+        }
+    }
+}
+
+void EnsureCatalogInitialized()
+{
+    FieldCatalogState &state = CatalogState();
+    if (state.initialized)
+    {
+        return;
+    }
+
+    BuildLookupMap(kDefaultEnglishFields, std::size(kDefaultEnglishFields), state.defaultMap);
+    state.initialized = true;
+}
+
+const EditorFieldSpec *FindDefaultFieldSpec(std::string_view id)
+{
+    EnsureCatalogInitialized();
+    const FieldCatalogState &state = CatalogState();
+    const auto defaultIt = state.defaultMap.find(id);
+    return defaultIt != state.defaultMap.end() ? &defaultIt->second : nullptr;
+}
+
+RegisteredLocale *FindLocaleMutable(std::string_view code)
+{
+    FieldCatalogState &state = CatalogState();
+    for (RegisteredLocale &loc : state.locales)
+    {
+        if (loc.code == code)
+        {
+            return &loc;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+const EditorFieldSpec *EditorFindFieldSpec(std::string_view id)
+{
+    if (id.empty())
+    {
+        return nullptr;
+    }
+
+    EnsureCatalogInitialized();
+    const FieldCatalogState &state = CatalogState();
+    if (state.activeCode != kDefaultLocaleCode)
+    {
+        const auto activeIt = state.activeMap.find(id);
+        if (activeIt != state.activeMap.end())
+        {
+            return &activeIt->second;
+        }
+    }
+
+    return FindDefaultFieldSpec(id);
+}
+
+const char *EditorFieldDisplayName(const char *id)
+{
+    if (id == nullptr)
+    {
+        return "";
+    }
+
+    const EditorFieldSpec *spec = EditorFindFieldSpec(id);
+    if (spec != nullptr && spec->name != nullptr && spec->name[0] != '\0')
+    {
+        return spec->name;
+    }
+
+    const EditorFieldSpec *fallbackSpec = FindDefaultFieldSpec(id);
+    if (fallbackSpec != nullptr && fallbackSpec->name != nullptr && fallbackSpec->name[0] != '\0')
+    {
+        return fallbackSpec->name;
+    }
+    return id;
+}
+
+const char *EditorFieldDescription(const char *id, const char *overrideTooltip)
+{
+    if (overrideTooltip != nullptr && overrideTooltip[0] != '\0')
+    {
+        return overrideTooltip;
+    }
+
+    if (id == nullptr || id[0] == '\0')
+    {
+        return nullptr;
+    }
+
+    const EditorFieldSpec *spec = EditorFindFieldSpec(id);
+    if (spec != nullptr && spec->description != nullptr && spec->description[0] != '\0')
+    {
+        return spec->description;
+    }
+
+    const EditorFieldSpec *fallbackSpec = FindDefaultFieldSpec(id);
+    if (fallbackSpec != nullptr && fallbackSpec->description != nullptr &&
+        fallbackSpec->description[0] != '\0')
+    {
+        return fallbackSpec->description;
+    }
+    return nullptr;
+}
+
+bool EditorRegisterFieldLocale(const EditorFieldLocaleTable &table)
+{
+    EnsureCatalogInitialized();
+    if (table.localeCode == nullptr || table.localeCode[0] == '\0' ||
+        std::string_view(table.localeCode) == kDefaultLocaleCode ||
+        (table.count > 0u && table.entries == nullptr))
+    {
+        return false;
+    }
+
+    FieldCatalogState &state = CatalogState();
+    RegisteredLocale *existing = FindLocaleMutable(table.localeCode);
+    RegisteredLocale &dst =
+        existing != nullptr ? *existing : state.locales.emplace_back();
+    dst.code = table.localeCode;
+    dst.displayName = table.displayName != nullptr ? table.displayName : table.localeCode;
+    dst.entries.assign(table.entries, table.entries + table.count);
+
+    if (state.activeCode == dst.code)
+    {
+        BuildLookupMap(dst.entries.data(), dst.entries.size(), state.activeMap);
+    }
+    return true;
+}
+
+bool EditorSetActiveFieldLocale(std::string_view localeCode)
+{
+    EnsureCatalogInitialized();
+    FieldCatalogState &state = CatalogState();
+
+    if (localeCode == kDefaultLocaleCode)
+    {
+        state.activeCode = kDefaultLocaleCode;
+        state.activeMap.clear();
+        return true;
+    }
+
+    const RegisteredLocale *found = FindLocaleMutable(localeCode);
+    if (found == nullptr)
+    {
+        return false;
+    }
+
+    state.activeCode = found->code;
+    BuildLookupMap(found->entries.data(), found->entries.size(), state.activeMap);
+    return true;
+}
+
+std::string_view EditorActiveFieldLocale()
+{
+    EnsureCatalogInitialized();
+    return CatalogState().activeCode;
+}
+
+const EditorFieldSpec *EditorDefaultFieldSpecs(size_t &outCount)
+{
+    outCount = std::size(kDefaultEnglishFields);
+    return kDefaultEnglishFields;
+}

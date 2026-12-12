@@ -35,6 +35,7 @@ set(QR_EDITOR_COMMON_SOURCES
     EditorAiWorkerClient.cpp
     EditorAiWorkerProtocol.cpp
     EditorDtalPipeline.cpp
+    EditorFieldCatalog.cpp
     EditorGui.cpp
     EditorOverlayPipeline.cpp
     EditorEffectsPanel.cpp
@@ -165,6 +166,7 @@ if(QR_BUILD_TESTS)
         EditorAiWorkerClient.cpp
         EditorAiWorkerProtocol.cpp
         EditorDtalPipeline.cpp
+        EditorFieldCatalog.cpp
         EditorGui.cpp
         EditorLightSelection.cpp
         EditorMaterial.cpp

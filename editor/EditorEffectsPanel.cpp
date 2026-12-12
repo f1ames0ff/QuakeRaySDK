@@ -204,28 +204,15 @@ const EditorLevelEffect *BaselineEffectAt(int32_t index,
 
 bool DrawEffectNameRow(EditorLevelEffect &fx, const EditorLevelEffect *base)
 {
-    const float scale = EditorGuiScale();
-    const float labelW = kEditorGuiLabelWidth * scale;
-    const float resetW = (kEditorGuiResetSize + 8.0f) * scale;
-    char buf[64] = {};
-    std::snprintf(buf, sizeof(buf), "%s", fx.name.c_str());
-
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("name");
-    ImGui::SameLine(labelW);
-    ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - resetW));
-    const bool edited = ImGui::InputText("##effect_name", buf, sizeof(buf));
-    if (edited)
-    {
-        fx.name = buf;
-    }
-
+    bool resetName = false;
     const bool changed = base != nullptr && fx.name != base->name;
-    ImGui::SameLine();
-    if (EditorGuiResetButton("##reset_effect_name", changed) && base != nullptr)
+    bool edited = EditorGuiTextInput(
+        "effect.name", fx.name, 64u,
+        { changed, true, nullptr, nullptr, base != nullptr ? &resetName : nullptr });
+    if (resetName && base != nullptr)
     {
         fx.name = base->name;
-        return true;
+        edited = true;
     }
     return edited;
 }
@@ -238,8 +225,8 @@ void DrawEffectShapeRow(EditorLevelEffect &fx, const EditorLevelEffect *base)
     static constexpr const char *kShapes[] = { "Heat Box (Lava / Zone)", "Heat Cylinder (Plume)" };
     bool resetShape = false;
     const bool changed = base != nullptr && shapeIdx != baseShapeIdx;
-    if (EditorGuiCombo("shape", &shapeIdx, kShapes, 2,
-                       { changed, true, "3D bounds shape for heat refraction.", nullptr, &resetShape }))
+    if (EditorGuiCombo("effect.shape", &shapeIdx, kShapes, 2,
+                       { changed, true, nullptr, nullptr, &resetShape }))
     {
         fx.shape = (shapeIdx == 1) ? EditorEffectShape::HeatCylinder : EditorEffectShape::HeatBox;
     }
@@ -253,9 +240,8 @@ void DrawEffectOriginRow(EditorLevelEffect &fx, const EditorLevelEffect *base)
 {
     bool resetOrigin = false;
     const bool originChanged = base != nullptr && !FxVec3Eq(fx.origin, base->origin);
-    EditorGuiVec3Input("origin", fx.origin, 1.0f,
-                       { originChanged, true, "Volume base center in map Quake units.", "%.0f",
-                         &resetOrigin });
+    EditorGuiVec3Input("effect.origin", fx.origin, 1.0f,
+                       { originChanged, true, nullptr, "%.0f", &resetOrigin });
     if (resetOrigin && base != nullptr)
     {
         std::copy_n(base->origin, 3, fx.origin);
@@ -278,10 +264,9 @@ void DrawEffectPresetButtons(EditorLevelEffect &fx)
 
 struct EffectSliderSpec
 {
-    const char *label;
+    const char *fieldId;
     float minVal;
     float maxVal;
-    const char *tip;
     const char *fmt;
 };
 
@@ -289,8 +274,8 @@ void DrawEffectSliderWithReset(const EffectSliderSpec &spec, float &value, float
                                bool hasBase)
 {
     bool reset = false;
-    EditorGuiSliderFloat(spec.label, &value, spec.minVal, spec.maxVal,
-                         { hasBase && !FxAlmostEq(value, defaultValue), true, spec.tip,
+    EditorGuiSliderFloat(spec.fieldId, &value, spec.minVal, spec.maxVal,
+                         { hasBase && !FxAlmostEq(value, defaultValue), true, nullptr,
                            spec.fmt, &reset });
     if (reset)
     {
@@ -300,37 +285,29 @@ void DrawEffectSliderWithReset(const EffectSliderSpec &spec, float &value, float
 
 void DrawHeatBoxDimensions(EditorLevelEffect &fx, const EditorLevelEffect *base)
 {
-    static constexpr const char *kSizeNames[3] = { "size_x", "size_y", "size_z" };
+    static constexpr const char *kSizeIds[3] = { "effect.size_x", "effect.size_y", "effect.size_z" };
     static constexpr float kSizeMax[3] = { 40.0f, 40.0f, 12.0f };
     for (int axis = 0; axis < 3; axis++)
     {
         const float defVal = base != nullptr ? base->size[axis] : fx.size[axis];
-        const EffectSliderSpec spec = { kSizeNames[axis], 0.2f, kSizeMax[axis],
-                                        "Volume extent along this axis in meters.", "%.2f m" };
+        const EffectSliderSpec spec = { kSizeIds[axis], 0.2f, kSizeMax[axis], "%.2f m" };
         DrawEffectSliderWithReset(spec, fx.size[axis], defVal, base != nullptr);
     }
 
     const float defFeather = base != nullptr ? base->radius : 0.0f;
     const char *featherFmt = fx.radius <= 0.0f ? "auto" : "%.2f m";
-    const EffectSliderSpec featherSpec = {
-        "edge_feather", 0.0f, 4.0f, "Horizontal edge fade width in meters (0 = automatic).",
-        featherFmt
-    };
+    const EffectSliderSpec featherSpec = { "effect.edge_feather", 0.0f, 4.0f, featherFmt };
     DrawEffectSliderWithReset(featherSpec, fx.radius, defFeather, base != nullptr);
 }
 
 void DrawHeatCylinderDimensions(EditorLevelEffect &fx, const EditorLevelEffect *base)
 {
     const float defRadius = base != nullptr ? base->radius : 0.48f;
-    const EffectSliderSpec radSpec = {
-        "radius", 0.1f, 10.0f, "Heat plume cylinder radius in meters.", "%.2f m"
-    };
+    const EffectSliderSpec radSpec = { "effect.radius", 0.1f, 10.0f, "%.2f m" };
     DrawEffectSliderWithReset(radSpec, fx.radius, defRadius, base != nullptr);
 
     const float defHeight = base != nullptr ? base->height : 1.5f;
-    const EffectSliderSpec heightSpec = {
-        "height", 0.1f, 12.0f, "Heat plume cylinder height in meters.", "%.2f m"
-    };
+    const EffectSliderSpec heightSpec = { "effect.height", 0.1f, 12.0f, "%.2f m" };
     DrawEffectSliderWithReset(heightSpec, fx.height, defHeight, base != nullptr);
 }
 
@@ -348,17 +325,16 @@ void DrawEffectPhysicsSliders(EditorLevelEffect &fx, const EditorLevelEffect *ba
 {
     struct FieldSpec
     {
-        const char *label;
+        const char *fieldId;
         float EditorLevelEffect::*member;
         float minVal;
         float maxVal;
-        const char *tip;
     };
     static constexpr FieldSpec kFields[] = {
-        { "strength", &EditorLevelEffect::strength, 0.0f, 4.0f, "Optical refraction intensity." },
-        { "frequency", &EditorLevelEffect::frequency, 0.2f, 6.0f, "Turbulence wave spatial frequency." },
-        { "speed", &EditorLevelEffect::speed, 0.0f, 5.0f, "Rising convection speed." },
-        { "dispersion", &EditorLevelEffect::dispersion, 0.0f, 1.0f, "Chromatic shimmer spread." },
+        { "effect.strength", &EditorLevelEffect::strength, 0.0f, 4.0f },
+        { "effect.frequency", &EditorLevelEffect::frequency, 0.2f, 6.0f },
+        { "effect.speed", &EditorLevelEffect::speed, 0.0f, 5.0f },
+        { "effect.dispersion", &EditorLevelEffect::dispersion, 0.0f, 1.0f },
     };
 
     for (const FieldSpec &field : kFields)
@@ -366,8 +342,8 @@ void DrawEffectPhysicsSliders(EditorLevelEffect &fx, const EditorLevelEffect *ba
         float &val = fx.*(field.member);
         const float defVal = base != nullptr ? ((*base).*(field.member)) : val;
         bool reset = false;
-        EditorGuiSliderFloat(field.label, &val, field.minVal, field.maxVal,
-                             { base != nullptr && !FxAlmostEq(val, defVal), true, field.tip,
+        EditorGuiSliderFloat(field.fieldId, &val, field.minVal, field.maxVal,
+                             { base != nullptr && !FxAlmostEq(val, defVal), true, nullptr,
                                "%.2f", &reset });
         if (reset)
         {
@@ -610,9 +586,8 @@ void EditorApp::DrawSelectedEffectInspector()
     EditorGuiSectionHeader("Selected Volume");
     const bool baseEn = base != nullptr ? base->enabled : true;
     bool resetEn = false;
-    EditorGuiCheckbox("enabled", &fx.enabled,
-                      { base != nullptr && fx.enabled != baseEn, true,
-                        "Enable or disable this effect volume.", nullptr, &resetEn });
+    EditorGuiCheckbox("effect.enabled", &fx.enabled,
+                      { base != nullptr && fx.enabled != baseEn, true, nullptr, nullptr, &resetEn });
     if (resetEn)
     {
         fx.enabled = baseEn;
