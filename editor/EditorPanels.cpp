@@ -2462,12 +2462,92 @@ void DrawGlobalTimeAndNightSection(EditorRenderSettings &s, const EditorRenderSe
     DrawFloatSettingRows(moonRows, std::size(moonRows));
 }
 
+void DrawGlobalCosmicPresetSection(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    static constexpr const char *kCosmicPresets[] = {
+        "Custom",
+        "Milky Way Night",
+        "Twin-Planet Nebula",
+        "Ringed Gas Giant",
+        "Eldritch Alien Void",
+        "Deep Space Galaxies",
+    };
+    DrawComboSettingRow("rt_sky_cosmic_preset", &s.cosmicPreset, b.cosmicPreset,
+                        kCosmicPresets, 6);
+
+    if (s.cosmicPreset > 0)
+    {
+        ImGui::TextDisabled("Preset controls backdrop, space blend & preset planets.");
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() +
+                             std::round(kEditorGuiLabelWidth * EditorGuiScale()));
+        if (ImGui::Button("Copy preset to Custom",
+                          ImVec2(EditorGuiFitButtonWidth("Copy preset to Custom"), 0.0f)))
+        {
+            ApplyEditorCosmicPresetToCustom(s.cosmicPreset, s);
+        }
+        return;
+    }
+
+    static constexpr const char *kCosmicStyles[] = {
+        "None", "Milky Way", "Nebula Rift", "Alien Void", "Deep Galaxies"
+    };
+    DrawComboSettingRow("rt_sky_cosmic_style", &s.cosmicStyle, b.cosmicStyle, kCosmicStyles, 5);
+    const FloatSettingRow cosmicRows[] = {
+        { "rt_sky_cosmic_intensity", &s.cosmicIntensity, b.cosmicIntensity, 0.0f, 4.0f, "%.2f" },
+        { "rt_sky_cosmic_seed", &s.cosmicSeed, b.cosmicSeed, 0.0f, 100.0f, "%.2f" },
+        { "rt_sky_cosmic_scale", &s.cosmicScale, b.cosmicScale, 0.15f, 4.0f, "%.2f" },
+        { "rt_sky_space_factor", &s.spaceFactor, b.spaceFactor, 0.0f, 1.0f, "%.2f" },
+    };
+    DrawFloatSettingRows(cosmicRows, std::size(cosmicRows));
+    DrawColorSettingRow("rt_sky_cosmic_color1", s.cosmicColor1, b.cosmicColor1);
+    DrawColorSettingRow("rt_sky_cosmic_color2", s.cosmicColor2, b.cosmicColor2);
+}
+
+void DrawGlobalPlanetSection(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    DrawBoolSettingRow("rt_sky_planet", &s.planetEnabled, b.planetEnabled);
+    if (!s.planetEnabled)
+    {
+        return;
+    }
+
+    static constexpr const char *kPlanetTypes[] = { "Rocky", "Gas Giant", "Volcanic" };
+    DrawComboSettingRow("rt_sky_planet_type", &s.planetType, b.planetType, kPlanetTypes, 3);
+    const FloatSettingRow planetRows[] = {
+        { "rt_sky_planet_size", &s.planetSize, b.planetSize, 0.2f, 3.0f, "%.2f" },
+        { "rt_sky_planet_pitch", &s.planetPitch, b.planetPitch, -89.0f, 89.0f, "%.1f" },
+        { "rt_sky_planet_yaw", &s.planetYaw, b.planetYaw, 0.0f, 360.0f, "%.1f" },
+    };
+    DrawFloatSettingRows(planetRows, std::size(planetRows));
+    DrawBoolSettingRow("rt_sky_planet_rings", &s.planetRings, b.planetRings);
+    if (s.planetRings)
+    {
+        const FloatSettingRow ringRows[] = {
+            { "rt_sky_planet_ring_tilt", &s.planetRingTilt, b.planetRingTilt, 0.0f, 85.0f, "%.1f" },
+        };
+        DrawFloatSettingRows(ringRows, std::size(ringRows));
+    }
+}
+
+void DrawGlobalCosmicAndPlanetsSection(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    if (s.skyType != QR_SKY_TYPE_PROCEDURAL)
+    {
+        return;
+    }
+
+    EditorGuiSectionHeader("Cosmic Sky & Planets");
+    DrawGlobalCosmicPresetSection(s, b);
+    DrawGlobalPlanetSection(s, b);
+}
+
 void DrawGlobalLightingAndSky(EditorApp &app, EditorRenderSettings &s, const EditorRenderSettings &b,
                               EditorSunState &sun, const EditorSunState &bsun, bool &outPlaceSun)
 {
     DrawGlobalLightingSection(s, b);
     DrawGlobalSkySection(s, b);
     DrawGlobalTimeAndNightSection(s, b);
+    DrawGlobalCosmicAndPlanetsSection(s, b);
 
     DrawBoolSettingRow("rt_physical_sun", &sun.enabled, bsun.enabled);
 
@@ -2525,8 +2605,66 @@ void DrawGlobalCloudsControls(EditorRenderSettings &s, const EditorRenderSetting
     const FloatSettingRow rowsB[] = {
         { "rt_sky_clouds_height", &s.cloudsHeight, b.cloudsHeight, 1.0f, 300000.0f, "%.0f" },
         { "rt_sky_clouds_thickness", &s.cloudsThickness, b.cloudsThickness, 1.0f, 300000.0f, "%.0f" },
+        { "rt_sky_clouds_scale", &s.cloudsScale, b.cloudsScale, 0.25f, 4.0f, "%.2f" },
+        { "rt_sky_clouds_type", &s.cloudsType, b.cloudsType, 0.0f, 1.0f, "%.2f" },
+        { "rt_sky_clouds_detail", &s.cloudsDetail, b.cloudsDetail, 0.0f, 1.0f, "%.2f" },
+        { "rt_sky_clouds_softness", &s.cloudsSoftness, b.cloudsSoftness, 0.0f, 1.0f, "%.2f" },
+        { "rt_sky_clouds_silver_lining", &s.cloudsSilverLining, b.cloudsSilverLining, 0.0f, 2.0f, "%.2f" },
     };
     DrawFloatSettingRows(rowsB, std::size(rowsB));
+
+    struct CloudWeatherPreset
+    {
+        float coverage;
+        float scale;
+        float type;
+        float detail;
+        float softness;
+        float density;
+        float silverLining;
+    };
+    static constexpr CloudWeatherPreset kCloudPresets[] = {
+        { 0.00f, 1.00f, 0.55f, 0.45f, 0.45f, 0.80f, 1.00f },
+        { 0.30f, 1.45f, 0.65f, 0.45f, 0.40f, 1.10f, 1.25f },
+        { 0.48f, 1.15f, 0.55f, 0.45f, 0.45f, 0.95f, 1.00f },
+        { 0.78f, 1.35f, 0.80f, 0.55f, 0.42f, 1.35f, 1.15f },
+        { 0.96f, 1.20f, 0.25f, 0.35f, 0.55f, 1.20f, 0.60f },
+    };
+    static constexpr const char *kCloudPresetLabels[] = {
+        "Clear", "Isolated", "Scattered", "Heavy", "Overcast",
+    };
+    ImGui::Spacing();
+    const int32_t presetClicked = EditorGuiButtonRow(kCloudPresetLabels, nullptr, 5);
+    if (presetClicked >= 0 && size_t(presetClicked) < std::size(kCloudPresets))
+    {
+        const CloudWeatherPreset &p = kCloudPresets[size_t(presetClicked)];
+        s.clouds = true;
+        s.cloudsCoverage = p.coverage;
+        s.cloudsScale = p.scale;
+        s.cloudsType = p.type;
+        s.cloudsDetail = p.detail;
+        s.cloudsSoftness = p.softness;
+        s.cloudsDensity = p.density;
+        s.cloudsSilverLining = p.silverLining;
+    }
+    ImGui::Spacing();
+}
+
+void DrawGlobalCirrusControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    DrawBoolSettingRow("rt_sky_cirrus", &s.cirrusEnabled, b.cirrusEnabled);
+    if (!s.cirrusEnabled)
+    {
+        return;
+    }
+
+    const FloatSettingRow cirrusRows[] = {
+        { "rt_sky_cirrus_coverage", &s.cirrusCoverage, b.cirrusCoverage, 0.0f, 0.99f, "%.2f" },
+        { "rt_sky_cirrus_density", &s.cirrusDensity, b.cirrusDensity, 0.0f, 4.0f, "%.2f" },
+        { "rt_sky_cirrus_height", &s.cirrusHeight, b.cirrusHeight, 100.0f, 600000.0f, "%.0f" },
+        { "rt_sky_cirrus_speed", &s.cirrusSpeed, b.cirrusSpeed, 0.0f, 8.0f, "%.2f" },
+    };
+    DrawFloatSettingRows(cirrusRows, std::size(cirrusRows));
 }
 
 void DrawGlobalTonemapSection(EditorRenderSettings &s, const EditorRenderSettings &b)
@@ -2570,6 +2708,7 @@ void DrawGlobalAtmosphereSection(EditorRenderSettings &s, const EditorRenderSett
     if (s.skyType == QR_SKY_TYPE_PROCEDURAL)
     {
         DrawGlobalCloudsControls(s, b);
+        DrawGlobalCirrusControls(s, b);
     }
 
     DrawBoolSettingRow("rt_sky_godrays", &s.godRays, b.godRays);

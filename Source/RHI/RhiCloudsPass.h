@@ -44,11 +44,12 @@ public:
     static constexpr uint32_t LAYER_CUBEMAP_FACE_COUNT = 6;
 
     static constexpr uint32_t SHADOW_VOLUME_SIZE = 1024;
-    static constexpr uint32_t SHADOW_VOLUME_SLICES = 8;
+    static constexpr uint32_t SHADOW_VOLUME_SLICES = 16;
     static constexpr float SHADOW_VOLUME_EXTENT_PER_ALTITUDE = 12.0f;
 
     static constexpr uint32_t SHAPE_NOISE_SIZE = 128;
-    static constexpr uint32_t DETAIL_NOISE_SIZE = 32;
+    static constexpr uint32_t DETAIL_NOISE_SIZE = 64;
+    static constexpr uint32_t WEATHER_MAP_SIZE = 512;
 
     static constexpr uint32_t LAYER_UAV_SLOT = 3;
     static constexpr uint32_t LAYER_PARAMS_CB_SLOT = 1;
@@ -57,12 +58,14 @@ public:
     static constexpr uint32_t LAYER_SHAPE_NOISE_SRV_SLOT = 7;
     static constexpr uint32_t LAYER_DETAIL_NOISE_SRV_SLOT = 8;
     static constexpr uint32_t LAYER_NOISE_SAMPLER_SLOT = 9;
+    static constexpr uint32_t LAYER_WEATHER_SRV_SLOT = 10;
 
     static constexpr uint32_t SHADOW_UAV_SLOT = 0;
     static constexpr uint32_t SHADOW_PARAMS_CB_SLOT = 1;
     static constexpr uint32_t SHADOW_SHAPE_NOISE_SRV_SLOT = 2;
     static constexpr uint32_t SHADOW_DETAIL_NOISE_SRV_SLOT = 3;
     static constexpr uint32_t SHADOW_NOISE_SAMPLER_SLOT = 4;
+    static constexpr uint32_t SHADOW_WEATHER_SRV_SLOT = 5;
 
     static constexpr uint32_t NOISE_UAV_SLOT = 0;
     static constexpr uint32_t NOISE_PARAMS_CB_SLOT = 1;
@@ -83,6 +86,7 @@ public:
         float starParams[4];
         float cloudLayer[4];
         float cloudAnchor[4];
+        float cloudShape[4];
         float cloudMarch[4];
         float cloudShadowPlacement[4];
     };
@@ -93,6 +97,7 @@ public:
         float cloudLayer[4];
         float cloudMarch[4];
         float mapProjection[4];
+        float cloudShape[4];
     };
 
     static uint32_t GetViewSteps(uint32_t quality);
@@ -130,6 +135,7 @@ public:
     nvrhi::ISampler *GetShadowSampler() const { return shadowSampler.Get(); }
     nvrhi::ITexture *GetShapeNoiseTexture() const { return shapeNoiseTexture.Get(); }
     nvrhi::ITexture *GetDetailNoiseTexture() const { return detailNoiseTexture.Get(); }
+    nvrhi::ITexture *GetWeatherTexture() const { return weatherMapTexture.Get(); }
     nvrhi::ISampler *GetNoiseSampler() const { return noiseSampler.Get(); }
     uint32_t GetNoiseBakeCount() const { return noiseBakeCount; }
     const float *GetShadowPlacement() const { return shadowPlacement; }
@@ -161,6 +167,7 @@ private:
     nvrhi::SamplerHandle shadowSampler;
     nvrhi::TextureHandle shapeNoiseTexture;
     nvrhi::TextureHandle detailNoiseTexture;
+    nvrhi::TextureHandle weatherMapTexture;
     nvrhi::SamplerHandle noiseSampler;
     uint32_t noiseBakeCount = 0;
 
@@ -184,8 +191,8 @@ private:
     uint32_t lastUpdatedFaceCount = 0;
 };
 
-static_assert(sizeof(RhiCloudsPass::LayerParams) == 528,
-              "CmSkyCloudsParams_BT is 33 float4");
+static_assert(sizeof(RhiCloudsPass::LayerParams) == 544,
+              "CmSkyCloudsParams_BT is 34 float4");
 static_assert(offsetof(RhiCloudsPass::LayerParams, faceBasis) == 0, "measured member offset");
 static_assert(offsetof(RhiCloudsPass::LayerParams, sunDirection) == 288, "measured member offset");
 static_assert(offsetof(RhiCloudsPass::LayerParams, skyColor) == 304, "measured member offset");
@@ -200,10 +207,11 @@ static_assert(offsetof(RhiCloudsPass::LayerParams, atmosphereParams) == 432, "me
 static_assert(offsetof(RhiCloudsPass::LayerParams, starParams) == 448, "measured member offset");
 static_assert(offsetof(RhiCloudsPass::LayerParams, cloudLayer) == 464, "measured member offset");
 static_assert(offsetof(RhiCloudsPass::LayerParams, cloudAnchor) == 480, "measured member offset");
-static_assert(offsetof(RhiCloudsPass::LayerParams, cloudMarch) == 496, "measured member offset");
-static_assert(offsetof(RhiCloudsPass::LayerParams, cloudShadowPlacement) == 512, "measured member offset");
+static_assert(offsetof(RhiCloudsPass::LayerParams, cloudShape) == 496, "measured member offset");
+static_assert(offsetof(RhiCloudsPass::LayerParams, cloudMarch) == 512, "measured member offset");
+static_assert(offsetof(RhiCloudsPass::LayerParams, cloudShadowPlacement) == 528, "measured member offset");
 
-static_assert(sizeof(RhiCloudsPass::ShadowParams) == 64,
-              "CmCloudShadowParams_BT is 4 float4");
+static_assert(sizeof(RhiCloudsPass::ShadowParams) == 80,
+              "CmCloudShadowParams_BT is 5 float4");
 
 }
