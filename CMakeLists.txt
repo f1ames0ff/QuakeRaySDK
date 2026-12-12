@@ -14,19 +14,27 @@ endif()
 
 include(GNUInstallDirs)
 
-# FidelityFX 1.1.4 is built from source on both platforms. The SDK sources are
-# vendored under Source/FidelityFX_SDK_1.1.4/src; set QR_FFX_SDK_ROOT to use an
-# external checkout instead. The provider itself is produced by
-# Source/FidelityFX_SDK_1.1.4/{linux,windows}/build_provider.* and the engine
-# consumes that output, never a checked-in binary.
+# FidelityFX SDK 2.4 headers (MIT-licensed open-source subset) are vendored under
+# Source/FidelityFX_SDK_2.4/Kits/FidelityFX so the SDK compiles without any
+# proprietary blobs or hard FFX library linkage. At runtime, FfxApiLoader loads
+# the side-by-side signed AMD loader (FSR 4.x / FG 4.x) or the open-source
+# provider built by Source/FidelityFX_SDK_1.1.4/{linux,windows}/build_provider.*.
 if(NOT DEFINED QR_FFX_SDK_ROOT OR QR_FFX_SDK_ROOT STREQUAL "")
-    set(QR_FFX_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/Source/FidelityFX_SDK_1.1.4/src"
-        CACHE PATH "FidelityFX SDK 1.1.4 source root (contains sdk/ and ffx-api/)")
+    set(QR_FFX_SDK_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/Source/FidelityFX_SDK_2.4/Kits/FidelityFX"
+        CACHE PATH "FidelityFX SDK 2.4 source root (contains api/, upscalers/, framegeneration/)")
 endif()
 file(TO_CMAKE_PATH "${QR_FFX_SDK_ROOT}" QR_FFX_SDK_ROOT)
 
-set(QR_FFX_INCLUDE_DIR "${QR_FFX_SDK_ROOT}/ffx-api/include"
-    CACHE PATH "FidelityFX ffx-api include directory")
+set(QR_FFX_HEADERS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/Source/FidelityFX_SDK_2.4/Kits/FidelityFX")
+if(EXISTS "${QR_FFX_SDK_ROOT}/api/include/ffx_api.h")
+    set(QR_FFX_HEADERS_ROOT "${QR_FFX_SDK_ROOT}")
+endif()
+
+set(QR_FFX_INCLUDE_DIR "${QR_FFX_HEADERS_ROOT}/api/include")
+set(QR_FFX_INCLUDE_DIRS
+    "${QR_FFX_HEADERS_ROOT}/api/include"
+    "${QR_FFX_HEADERS_ROOT}/upscalers/include"
+    "${QR_FFX_HEADERS_ROOT}/framegeneration/include")
 
 if(WIN32)
     set(QR_FFX_VK_LIBRARY "${CMAKE_BINARY_DIR}/ffx/amd_fidelityfx_vk.lib"
@@ -98,6 +106,9 @@ set(renderer_SOURCES
     Source/UserFunction.cpp
     Source/QrException.cpp
     Source/DLSS.cpp
+    Source/FfxApiLoader.cpp
+    Source/FrameGeneration.cpp
+    Source/MlDeviceFeatures.cpp
     Source/HaltonSequence.cpp
     Source/DecalManager.cpp
     Source/Stb/stb_image.cpp
@@ -297,6 +308,13 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_gpu_context_tests COMMAND qray_gpu_context_tests)
     set_tests_properties(qray_gpu_context_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_ffx_loader_tests Tests/FfxLoaderAndQueuesTests.cpp Source/FfxApiLoader.cpp)
+    target_compile_features(qray_ffx_loader_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_ffx_loader_tests SYSTEM PRIVATE ${QR_FFX_INCLUDE_DIRS})
+    target_include_directories(qray_ffx_loader_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
+    add_test(NAME qray_ffx_loader_tests COMMAND qray_ffx_loader_tests)
+    set_tests_properties(qray_ffx_loader_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_readback_api_tests Tests/ReadbackApiTests.cpp)
     target_compile_features(qray_readback_api_tests PRIVATE cxx_std_20)
     target_include_directories(qray_readback_api_tests PRIVATE Include)
@@ -472,20 +490,24 @@ if(QR_BUILD_TESTS)
     if(WIN32)
         target_compile_definitions(qray_spatial_twin_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
         target_link_libraries(qray_spatial_twin_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
-        add_custom_command(TARGET qray_spatial_twin_gpu POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:qray_spatial_twin_gpu>/amd_fidelityfx_vk.dll"
-            VERBATIM)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_spatial_twin_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_spatial_twin_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
     else()
         find_package(X11 REQUIRED)
         target_compile_definitions(qray_spatial_twin_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
         target_link_libraries(qray_spatial_twin_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
-        add_custom_command(TARGET qray_spatial_twin_gpu POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_SO}"
-                "$<TARGET_FILE_DIR:qray_spatial_twin_gpu>/libamd_fidelityfx_vk.so"
-            VERBATIM)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_spatial_twin_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_spatial_twin_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
     endif()
     if(DEFINED QR_EDITOR_TEXTURE_DIR AND EXISTS "${QR_EDITOR_TEXTURE_DIR}/BlueNoise_LDR_RGBA_128.png")
         set(QR_TEST_TEXTURE_DIR "${QR_EDITOR_TEXTURE_DIR}")
@@ -505,20 +527,24 @@ if(QR_BUILD_TESTS)
     if(WIN32)
         target_compile_definitions(qray_sky_occluder_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
         target_link_libraries(qray_sky_occluder_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
-        add_custom_command(TARGET qray_sky_occluder_gpu POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:qray_sky_occluder_gpu>/amd_fidelityfx_vk.dll"
-            VERBATIM)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_sky_occluder_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_sky_occluder_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
     else()
         find_package(X11 REQUIRED)
         target_compile_definitions(qray_sky_occluder_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
         target_link_libraries(qray_sky_occluder_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
-        add_custom_command(TARGET qray_sky_occluder_gpu POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_SO}"
-                "$<TARGET_FILE_DIR:qray_sky_occluder_gpu>/libamd_fidelityfx_vk.so"
-            VERBATIM)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_sky_occluder_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_sky_occluder_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
     endif()
     add_test(NAME qray_sky_occluder_gpu COMMAND qray_sky_occluder_gpu
         "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
@@ -531,20 +557,24 @@ if(QR_BUILD_TESTS)
     if(WIN32)
         target_compile_definitions(qray_emissive_denoiser_benchmark PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
         target_link_libraries(qray_emissive_denoiser_benchmark PRIVATE renderer nvrhi_vk nvrhi user32)
-        add_custom_command(TARGET qray_emissive_denoiser_benchmark POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:qray_emissive_denoiser_benchmark>/amd_fidelityfx_vk.dll"
-            VERBATIM)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_emissive_denoiser_benchmark POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_emissive_denoiser_benchmark>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
     else()
         find_package(X11 REQUIRED)
         target_compile_definitions(qray_emissive_denoiser_benchmark PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
         target_link_libraries(qray_emissive_denoiser_benchmark PRIVATE renderer nvrhi_vk nvrhi X11::X11)
-        add_custom_command(TARGET qray_emissive_denoiser_benchmark POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_SO}"
-                "$<TARGET_FILE_DIR:qray_emissive_denoiser_benchmark>/libamd_fidelityfx_vk.so"
-            VERBATIM)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_emissive_denoiser_benchmark POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_emissive_denoiser_benchmark>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
     endif()
     add_test(NAME qray_emissive_denoiser_gpu COMMAND qray_emissive_denoiser_benchmark
         "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
@@ -557,20 +587,24 @@ if(QR_BUILD_TESTS)
     if(WIN32)
         target_compile_definitions(qray_idtech8_lighting_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
         target_link_libraries(qray_idtech8_lighting_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
-        add_custom_command(TARGET qray_idtech8_lighting_gpu POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:qray_idtech8_lighting_gpu>/amd_fidelityfx_vk.dll"
-            VERBATIM)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_idtech8_lighting_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_idtech8_lighting_gpu>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
     else()
         find_package(X11 REQUIRED)
         target_compile_definitions(qray_idtech8_lighting_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
         target_link_libraries(qray_idtech8_lighting_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
-        add_custom_command(TARGET qray_idtech8_lighting_gpu POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_SO}"
-                "$<TARGET_FILE_DIR:qray_idtech8_lighting_gpu>/libamd_fidelityfx_vk.so"
-            VERBATIM)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_idtech8_lighting_gpu POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_idtech8_lighting_gpu>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
     endif()
     add_test(NAME qray_idtech8_lighting_gpu COMMAND qray_idtech8_lighting_gpu
         "${CMAKE_CURRENT_SOURCE_DIR}/Build")
@@ -850,20 +884,24 @@ if(QR_BUILD_TESTS)
     if(WIN32)
         target_compile_definitions(qray_gpu_particles_tests PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
         target_link_libraries(qray_gpu_particles_tests PRIVATE renderer nvrhi_vk nvrhi user32)
-        add_custom_command(TARGET qray_gpu_particles_tests POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:qray_gpu_particles_tests>/amd_fidelityfx_vk.dll"
-            VERBATIM)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_gpu_particles_tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_gpu_particles_tests>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
     else()
         find_package(X11 REQUIRED)
         target_compile_definitions(qray_gpu_particles_tests PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
         target_link_libraries(qray_gpu_particles_tests PRIVATE renderer nvrhi_vk nvrhi X11::X11)
-        add_custom_command(TARGET qray_gpu_particles_tests POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_SO}"
-                "$<TARGET_FILE_DIR:qray_gpu_particles_tests>/libamd_fidelityfx_vk.so"
-            VERBATIM)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_gpu_particles_tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_gpu_particles_tests>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
     endif()
     add_test(NAME qray_gpu_particles_tests COMMAND qray_gpu_particles_tests)
     set_tests_properties(qray_gpu_particles_tests PROPERTIES TIMEOUT 60)
@@ -874,20 +912,24 @@ if(QR_BUILD_TESTS)
     if(WIN32)
         target_compile_definitions(qray_gpu_particles_smoke PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
         target_link_libraries(qray_gpu_particles_smoke PRIVATE renderer nvrhi_vk nvrhi user32)
-        add_custom_command(TARGET qray_gpu_particles_smoke POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:qray_gpu_particles_smoke>/amd_fidelityfx_vk.dll"
-            VERBATIM)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_gpu_particles_smoke POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_gpu_particles_smoke>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
     else()
         find_package(X11 REQUIRED)
         target_compile_definitions(qray_gpu_particles_smoke PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
         target_link_libraries(qray_gpu_particles_smoke PRIVATE renderer nvrhi_vk nvrhi X11::X11)
-        add_custom_command(TARGET qray_gpu_particles_smoke POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_SO}"
-                "$<TARGET_FILE_DIR:qray_gpu_particles_smoke>/libamd_fidelityfx_vk.so"
-            VERBATIM)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_gpu_particles_smoke POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_gpu_particles_smoke>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
     endif()
     add_test(NAME qray_gpu_particles_smoke COMMAND qray_gpu_particles_smoke
         "${CMAKE_CURRENT_SOURCE_DIR}/Build")
@@ -900,20 +942,24 @@ if(QR_BUILD_TESTS)
     if(WIN32)
         target_compile_definitions(qray_accel_struct_spike_tests PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
         target_link_libraries(qray_accel_struct_spike_tests PRIVATE renderer nvrhi_vk nvrhi user32)
-        add_custom_command(TARGET qray_accel_struct_spike_tests POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:qray_accel_struct_spike_tests>/amd_fidelityfx_vk.dll"
-            VERBATIM)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_accel_struct_spike_tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_accel_struct_spike_tests>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
     else()
         find_package(X11 REQUIRED)
         target_compile_definitions(qray_accel_struct_spike_tests PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
         target_link_libraries(qray_accel_struct_spike_tests PRIVATE renderer nvrhi_vk nvrhi X11::X11)
-        add_custom_command(TARGET qray_accel_struct_spike_tests POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_SO}"
-                "$<TARGET_FILE_DIR:qray_accel_struct_spike_tests>/libamd_fidelityfx_vk.so"
-            VERBATIM)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_accel_struct_spike_tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_accel_struct_spike_tests>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
     endif()
     add_test(NAME qray_accel_struct_spike_tests COMMAND qray_accel_struct_spike_tests
         "${CMAKE_CURRENT_SOURCE_DIR}/Build")
@@ -941,20 +987,24 @@ if(QR_BUILD_TESTS)
     if(WIN32)
         target_compile_definitions(qray_surface_stains_smoke PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
         target_link_libraries(qray_surface_stains_smoke PRIVATE renderer nvrhi_vk nvrhi user32)
-        add_custom_command(TARGET qray_surface_stains_smoke POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:qray_surface_stains_smoke>/amd_fidelityfx_vk.dll"
-            VERBATIM)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_surface_stains_smoke POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_surface_stains_smoke>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
     else()
         find_package(X11 REQUIRED)
         target_compile_definitions(qray_surface_stains_smoke PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
         target_link_libraries(qray_surface_stains_smoke PRIVATE renderer nvrhi_vk nvrhi X11::X11)
-        add_custom_command(TARGET qray_surface_stains_smoke POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_SO}"
-                "$<TARGET_FILE_DIR:qray_surface_stains_smoke>/libamd_fidelityfx_vk.so"
-            VERBATIM)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_surface_stains_smoke POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_surface_stains_smoke>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
     endif()
     add_test(NAME qray_surface_stains_smoke COMMAND qray_surface_stains_smoke
         "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_PROBE_DIR}")
@@ -967,20 +1017,24 @@ if(QR_BUILD_TESTS)
     if(WIN32)
         target_compile_definitions(qray_liquid_wave_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
         target_link_libraries(qray_liquid_wave_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi user32)
-        add_custom_command(TARGET qray_liquid_wave_gpu_smoke POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:qray_liquid_wave_gpu_smoke>/amd_fidelityfx_vk.dll"
-            VERBATIM)
+        if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+            add_custom_command(TARGET qray_liquid_wave_gpu_smoke POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:qray_liquid_wave_gpu_smoke>/amd_fidelityfx_vk.dll"
+                VERBATIM)
+        endif()
     else()
         find_package(X11 REQUIRED)
         target_compile_definitions(qray_liquid_wave_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
         target_link_libraries(qray_liquid_wave_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi X11::X11)
-        add_custom_command(TARGET qray_liquid_wave_gpu_smoke POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_SO}"
-                "$<TARGET_FILE_DIR:qray_liquid_wave_gpu_smoke>/libamd_fidelityfx_vk.so"
-            VERBATIM)
+        if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
+            add_custom_command(TARGET qray_liquid_wave_gpu_smoke POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${QR_FFX_VK_SO}"
+                    "$<TARGET_FILE_DIR:qray_liquid_wave_gpu_smoke>/libamd_fidelityfx_vk.so"
+                VERBATIM)
+        endif()
     endif()
     add_test(NAME qray_liquid_wave_gpu_smoke COMMAND qray_liquid_wave_gpu_smoke
         "${CMAKE_CURRENT_SOURCE_DIR}/Build")
@@ -1044,55 +1098,20 @@ target_link_libraries(renderer PUBLIC Vulkan::Vulkan)
 target_link_libraries(renderer PRIVATE $<BUILD_INTERFACE:nvrhi_vk>)
 target_link_libraries(renderer PUBLIC $<BUILD_INTERFACE:nvrhi>)
 
-if(NOT EXISTS "${QR_FFX_INCLUDE_DIR}/ffx_api/ffx_api.h")
-    message(FATAL_ERROR "FidelityFX headers were not found at ${QR_FFX_INCLUDE_DIR}")
+if(NOT EXISTS "${QR_FFX_INCLUDE_DIR}/ffx_api.h")
+    message(FATAL_ERROR "FidelityFX 2.4 headers were not found at ${QR_FFX_INCLUDE_DIR}")
 endif()
 
-if(WIN32)
-    if(NOT EXISTS "${QR_FFX_VK_LIBRARY}")
-        message(FATAL_ERROR
-            "The source-built FidelityFX Vulkan provider was not found at "
-            "${QR_FFX_VK_LIBRARY}. Run build_win.ps1, or run "
-            "renderer/Source/FidelityFX_SDK_1.1.4/windows/build_provider.ps1 "
-            "and pass -DQR_FFX_VK_LIBRARY=<path>.")
-    endif()
-    if(NOT EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
-        message(FATAL_ERROR
-            "The source-built FidelityFX Vulkan runtime DLL was not found at "
-            "${QR_FFX_VK_RUNTIME_DLL}. Set QR_FFX_VK_RUNTIME_DLL to the DLL "
-            "produced by build_provider.ps1.")
-    endif()
+add_library(qray_ffx INTERFACE)
+target_include_directories(qray_ffx SYSTEM INTERFACE
+    $<BUILD_INTERFACE:${QR_FFX_HEADERS_ROOT}/api/include>
+    $<BUILD_INTERFACE:${QR_FFX_HEADERS_ROOT}/upscalers/include>
+    $<BUILD_INTERFACE:${QR_FFX_HEADERS_ROOT}/framegeneration/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/ffx>
+)
 
-    add_library(qray_ffx INTERFACE)
-    target_include_directories(qray_ffx INTERFACE
-        $<BUILD_INTERFACE:${QR_FFX_INCLUDE_DIR}>
-        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/ffx>
-    )
-    target_link_libraries(qray_ffx INTERFACE
-        $<BUILD_INTERFACE:${QR_FFX_VK_LIBRARY}>
-        $<INSTALL_INTERFACE:${CMAKE_INSTALL_LIBDIR}/amd_fidelityfx_vk.lib>
-    )
-
-    target_sources(renderer PRIVATE "Source/FSR.cpp")
-    target_link_libraries(renderer PRIVATE $<BUILD_INTERFACE:qray_ffx>)
-else()
-    if(NOT EXISTS "${QR_FFX_VK_SO}")
-        message(FATAL_ERROR
-            "The source-built FidelityFX Vulkan provider was not found at "
-            "${QR_FFX_VK_SO}. Build it with "
-            "renderer/Source/FidelityFX_SDK_1.1.4/linux/build_provider.sh, or pass "
-            "-DQR_FFX_VK_SO=<path to libamd_fidelityfx_vk.so>.")
-    endif()
-
-    add_library(qray_ffx SHARED IMPORTED)
-    set_target_properties(qray_ffx PROPERTIES
-        IMPORTED_LOCATION "${QR_FFX_VK_SO}"
-        INTERFACE_INCLUDE_DIRECTORIES "${QR_FFX_INCLUDE_DIR}"
-    )
-
-    target_sources(renderer PRIVATE "Source/FSR.cpp")
-    target_link_libraries(renderer PRIVATE qray_ffx)
-endif()
+target_sources(renderer PRIVATE "Source/FSR.cpp")
+target_link_libraries(renderer PRIVATE $<BUILD_INTERFACE:qray_ffx>)
 
 if(QR_BUILD_AUDIO)
     if(NOT TARGET OpenAL::OpenAL)
@@ -1367,12 +1386,16 @@ if(WIN32)
     install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
         Include/qray/sprite_effects.h Include/qray/level_effects.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
-    install(DIRECTORY "${QR_FFX_SDK_ROOT}/ffx-api/include/ffx_api"
+    install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/api/include/"
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
-    install(FILES "${QR_FFX_VK_LIBRARY}"
-        DESTINATION ${CMAKE_INSTALL_LIBDIR})
-    install(FILES "${QR_FFX_VK_RUNTIME_DLL}"
-        DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/upscalers/include/"
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
+    install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/framegeneration/include/"
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
+    if(QR_FFX_VK_RUNTIME_DLL AND EXISTS "${QR_FFX_VK_RUNTIME_DLL}")
+        install(FILES "${QR_FFX_VK_RUNTIME_DLL}"
+            DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
 else()
     install(TARGETS renderer
         EXPORT qray_rendererTargets
@@ -1383,11 +1406,15 @@ else()
     install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
         Include/qray/sprite_effects.h Include/qray/level_effects.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
-    if(EXISTS "${QR_FFX_SDK_ROOT}/ffx-api/include/ffx_api")
-        install(DIRECTORY "${QR_FFX_SDK_ROOT}/ffx-api/include/ffx_api"
+    if(EXISTS "${QR_FFX_HEADERS_ROOT}/api/include")
+        install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/api/include/"
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
+        install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/upscalers/include/"
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
+        install(DIRECTORY "${QR_FFX_HEADERS_ROOT}/framegeneration/include/"
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
     endif()
-    if(EXISTS "${QR_FFX_VK_SO}")
+    if(QR_FFX_VK_SO AND EXISTS "${QR_FFX_VK_SO}")
         install(PROGRAMS "${QR_FFX_VK_SO}"
             DESTINATION ${CMAKE_INSTALL_LIBDIR})
     endif()

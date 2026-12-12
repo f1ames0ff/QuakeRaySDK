@@ -30,6 +30,7 @@
 #include "CommandBufferManager.h"
 #include "ISwapchainDependency.h"
 #include "SwapchainPolicy.h"
+#include "FrameGeneration.h"
 
 #ifndef VK_USE_PLATFORM_WIN32_KHR
 typedef VkResult(VKAPI_PTR *PFN_vkAcquireFullScreenExclusiveModeEXT)(VkDevice device, VkSwapchainKHR swapchain);
@@ -114,6 +115,10 @@ public:
     bool HasValidExtent() const;
     const char *GetPresentModeName() const;
 
+    void SetFrameGeneration(std::shared_ptr<FidelityFX::FrameGeneration> fg);
+    bool IsFrameGenerationActive() const { return fgSwapchainActive; }
+    VkSwapchainKHR GetHandle() const { return swapchain; }
+
 private:
     VkExtent2D GetOptimalExtent() const;
     VkResult GetSurfaceCapabilities(VkSurfaceCapabilitiesKHR *outCaps) const;
@@ -126,6 +131,9 @@ private:
     bool TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, bool force = false);
 
     void Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode, VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
+    bool TryCreateFrameGenerationSwapchain(VkSwapchainCreateInfoKHR &swapchainInfo,
+                                           VkSwapchainKHR &oldSwapchain,
+                                           VkResult &outResult);
     void Destroy();
     VkSwapchainKHR DestroyWithoutSwapchain();
 
@@ -188,6 +196,7 @@ private:
     std::vector<VkImageView> swapchainViews;
     std::vector<VkSemaphore> renderFinishedSemaphores;
 
+    bool presentFencesSupported;
     bool usePresentFences;
     std::vector<VkFence> presentFences;
     std::vector<uint8_t> presentFencePending;
@@ -213,6 +222,11 @@ private:
     mutable VkResult cachedSurfaceCapsResult;
     mutable bool cachedSurfaceCapsValid;
     mutable bool cachedIsExtentOptimal;
+
+    std::shared_ptr<FidelityFX::FrameGeneration> frameGeneration;
+    FidelityFX::FrameGenerationSwapchainFunctions fgFunctions;
+    bool fgSwapchainActive = false;
+    bool fgRequested = false;
 };
 
 }

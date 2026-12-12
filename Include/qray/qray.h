@@ -2460,8 +2460,10 @@ typedef enum QrRenderUpscaleTechnique
 {
     QR_RENDER_UPSCALE_TECHNIQUE_LINEAR,
     QR_RENDER_UPSCALE_TECHNIQUE_NEAREST,
-    QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3,
+    QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3,           /* AMD FSR 3.x analytical upscaler only */
     QR_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS,
+    QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4,           /* AMD FSR 4.x ML upscaler; falls back to 3.x where the
+                                                       GPU / installed FFX binaries offer no ML provider */
 } QrRenderUpscaleTechnique;
 
 typedef enum QrRenderSharpenTechnique
@@ -2571,6 +2573,51 @@ QRAPI QrResult QRCONV qrGetScreenLiquidsStatus(
 QRAPI QrBool32 QRCONV qrIsRenderUpscaleTechniqueAvailable(
     QrInstance                          qrInstance,
     QrRenderUpscaleTechnique            technique);
+
+/* AMD FSR frame generation (FidelityFX API, Vulkan frame-generation swapchain). The FFX binaries
+ * are loaded at run time from the directory of the executable (or of the renderer module, or
+ * $QRAY_FFX_DIR): the signed AMD loader (FSR 4.x / FG 4.x add-on pack) is preferred, the open
+ * source FSR 3.1 / FG 3.1 provider is the fallback. Without either, frame generation is
+ * unavailable and the native swapchain is kept. */
+typedef enum QrFrameGenerationMode QR_ENUM_UINT32
+{
+    QR_FRAME_GENERATION_MODE_OFF  = 0,
+    QR_FRAME_GENERATION_MODE_AUTO = 1, /* newest provider: FG 4.x (ML) when available, else 3.x */
+    QR_FRAME_GENERATION_MODE_FSR3 = 2, /* analytical FG 3.x only */
+} QrFrameGenerationMode;
+
+typedef struct QrFrameGenerationInfo
+{
+    QrFrameGenerationMode mode;
+    QrBool32              allowAsyncCompute;     /* run the interpolation on the async-compute queue */
+    QrBool32              drawDebugPacingLines;
+    QrBool32              drawDebugTearLines;
+} QrFrameGenerationInfo;
+
+typedef struct QrFrameGenerationStatus
+{
+    QrBool32              available;             /* an FG provider and the required queues exist */
+    QrBool32              active;                /* the FG swapchain is live and interpolating */
+    QrFrameGenerationMode mode;                  /* requested mode */
+    const char           *pFrameGenerationProvider; /* e.g. "4.0.2", "3.1.6"; "" when inactive */
+    const char           *pSwapchainProvider;    /* e.g. "4.0.0", "3.1.7"; "" when inactive */
+    const char           *pUpscaleProvider;      /* provider of the FSR upscale context, "" when none */
+    uint32_t              presentedFpsX10;       /* presented frames per second x10 incl. generated */
+} QrFrameGenerationStatus;
+
+QRAPI QrBool32 QRCONV qrIsFrameGenerationAvailable(
+    QrInstance                          qrInstance,
+    QrFrameGenerationMode               mode);
+
+/* Takes effect at the next frame; enabling/disabling recreates the swapchain. The strings of
+ * QrFrameGenerationStatus stay valid until the next qrSetFrameGeneration or qrDestroyInstance. */
+QRAPI QrResult QRCONV qrSetFrameGeneration(
+    QrInstance                          qrInstance,
+    const QrFrameGenerationInfo        *pInfo);
+
+QRAPI QrResult QRCONV qrGetFrameGenerationStatus(
+    QrInstance                          qrInstance,
+    QrFrameGenerationStatus            *pStatus);
 
 QRAPI QrBool32 QRCONV qrIsSuspended(
     QrInstance                          qrInstance);

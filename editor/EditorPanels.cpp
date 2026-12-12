@@ -2005,6 +2005,38 @@ void DrawSystemSurfaceAndPostControls(EditorRenderSettings &s, const EditorRende
     ResetIfClicked(s.normalMapStrength, b.normalMapStrength, &nmReset);
 }
 
+void DrawFrameGenerationControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    static constexpr const char *kFsrItems[] = { "off", "native", "quality", "balanced", "performance", "ultra perf" };
+    int32_t fsr4Mode = std::clamp(s.upscaleFsr4, 0, 5);
+    bool fsr4Reset = false;
+    if (EditorGuiCombo("rt_upscale_fsr4", &fsr4Mode, kFsrItems, 6,
+                       { fsr4Mode != std::clamp(b.upscaleFsr4, 0, 5), true, nullptr, nullptr, &fsr4Reset }))
+    {
+        s.upscaleFsr4 = fsr4Mode;
+        if (s.upscaleFsr4 > 0)
+        {
+            s.upscaleFsr31 = 0;
+        }
+    }
+    ResetIfClicked(s.upscaleFsr4, b.upscaleFsr4, &fsr4Reset);
+
+    static constexpr const char *kFgItems[] = { "off", "auto (FG4/FG3)", "FSR 3.1" };
+    int32_t fgMode = std::clamp(s.frameGenMode, 0, 2);
+    bool fgReset = false;
+    if (EditorGuiCombo("rt_framegen", &fgMode, kFgItems, 3,
+                       { fgMode != std::clamp(b.frameGenMode, 0, 2), true, nullptr, nullptr, &fgReset }))
+    {
+        s.frameGenMode = fgMode;
+    }
+    ResetIfClicked(s.frameGenMode, b.frameGenMode, &fgReset);
+
+    bool fgAsyncReset = false;
+    EditorGuiCheckbox("rt_framegen_async", &s.frameGenAsync,
+                      { s.frameGenAsync != b.frameGenAsync, true, nullptr, nullptr, &fgAsyncReset });
+    ResetIfClicked(s.frameGenAsync, b.frameGenAsync, &fgAsyncReset);
+}
+
 void DrawSystemRenderSection(EditorRenderSettings &s, const EditorRenderSettings &b)
 {
     DrawSystemIndirectGiSection(s, b);
@@ -2029,9 +2061,15 @@ void DrawSystemRenderSection(EditorRenderSettings &s, const EditorRenderSettings
 
     static constexpr const char *kFsrItems[] = { "off", "native", "quality", "balanced", "performance", "ultra perf" };
     bool fsrReset = false;
-    EditorGuiCombo("rt_upscale_fsr31", &s.upscaleFsr31, kFsrItems, 6,
-                   { s.upscaleFsr31 != b.upscaleFsr31, true, nullptr, nullptr, &fsrReset });
+    if (EditorGuiCombo("rt_upscale_fsr31", &s.upscaleFsr31, kFsrItems, 6,
+                       { s.upscaleFsr31 != b.upscaleFsr31, true, nullptr, nullptr, &fsrReset }) &&
+        s.upscaleFsr31 > 0)
+    {
+        s.upscaleFsr4 = 0;
+    }
     ResetIfClicked(s.upscaleFsr31, b.upscaleFsr31, &fsrReset);
+
+    DrawFrameGenerationControls(s, b);
 
     static constexpr const char *kSharpenItems[] = { "off", "naive", "AMD CAS" };
     bool shReset = false;

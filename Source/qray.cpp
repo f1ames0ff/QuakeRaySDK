@@ -724,6 +724,21 @@ QrBool32 qrIsRenderUpscaleTechniqueAvailable(QrInstance qrInstance, QrRenderUpsc
     return Call(qrInstance, &VulkanDevice::IsRenderUpscaleTechniqueAvailable, technique);
 }
 
+QrBool32 qrIsFrameGenerationAvailable(QrInstance qrInstance, QrFrameGenerationMode mode)
+{
+    return Call(qrInstance, &VulkanDevice::IsFrameGenerationAvailable, mode);
+}
+
+QrResult qrSetFrameGeneration(QrInstance qrInstance, const QrFrameGenerationInfo *pInfo)
+{
+    return Call(qrInstance, &VulkanDevice::SetFrameGeneration, pInfo);
+}
+
+QrResult qrGetFrameGenerationStatus(QrInstance qrInstance, QrFrameGenerationStatus *pStatus)
+{
+    return Call(qrInstance, &VulkanDevice::GetFrameGenerationStatus, pStatus);
+}
+
 QrBool32 qrIsSuspended(QrInstance qrInstance)
 {
     try

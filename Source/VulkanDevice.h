@@ -50,6 +50,7 @@
 #include "RenderResolutionHelper.h"
 #include "DecalManager.h"
 #include "FSR.h"
+#include "FrameGeneration.h"
 #include "FrameAcquireGate.h"
 #include "FrameState.h"
 #include "LibraryConfig.h"
@@ -195,6 +196,9 @@ public:
     bool IsSuspended() const;
     bool IsSurfaceUnavailable() const;
     bool IsRenderUpscaleTechniqueAvailable(QrRenderUpscaleTechnique technique) const;
+    bool IsFrameGenerationAvailable(QrFrameGenerationMode mode) const;
+    QrResult SetFrameGeneration(const QrFrameGenerationInfo *pInfo);
+    QrResult GetFrameGenerationStatus(QrFrameGenerationStatus *pStatus) const;
 
     void GetFrameStats(uint32_t *pRays, uint32_t *pFpsX10) const;
 
@@ -369,7 +373,8 @@ private:
     std::shared_ptr<PortalList>             portalList;
     std::shared_ptr<Tonemapping>            tonemapping;
     std::shared_ptr<RayStats>               rayStats;
-    std::shared_ptr<FidelityFX::FSR>        amdFsr;
+    std::shared_ptr<FidelityFX::FSR>             amdFsr;
+    std::shared_ptr<FidelityFX::FrameGeneration> amdFrameGeneration;
     std::shared_ptr<DLSS>                   nvDlss;
 
     std::shared_ptr<SamplerManager>         worldSamplerManager;
@@ -474,6 +479,8 @@ private:
                                      uint32_t upscaledHeight,
                                      QrDrawFramePostEffectsParams &outPostEffectParams,
                                      ScreenLiquids::FrameOutput &outStorage);
+    void SyncFrameGenerationBeforeRender();
+    void ConfigureFrameGenerationAfterRender(const QrDrawFrameInfo &drawInfo);
 
     mutable std::mutex                      screenLiquidsMutex;
     ScreenLiquids                           screenLiquids;

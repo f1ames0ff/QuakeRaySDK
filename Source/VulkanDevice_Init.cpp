@@ -53,6 +53,7 @@
 #include "GpuContextInternal.h"
 #include "Generated/ShaderCommonC.h"
 #include "LibraryConfig.h"
+#include "MlDeviceFeatures.h"
 #include "SamplerFilterPolicy.h"
 #include "SwapchainPolicy.h"
 #include "RHI/NvrhiContext.h"
@@ -609,6 +610,13 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
         device,
         physDevice->Get(),
         userPrint.get());
+
+    amdFrameGeneration  = std::make_shared<FidelityFX::FrameGeneration>(
+        device,
+        physDevice->Get(),
+        queues,
+        userPrint.get());
+    swapchain->SetFrameGeneration(amdFrameGeneration);
 
     nvDlss              = std::make_shared<DLSS>(
         instance,
@@ -1496,6 +1504,13 @@ void VulkanDevice::CreateDevice(const QrayGpuRequirements &gpuRequirements)
             deviceExtensions.push_back(required);
         }
     }
+
+    // FSR 4 / FG 4 (ML) optional features: enabled whenever supported, the FFX providers can only
+    // use what the VkDevice was created with.
+    MlDeviceFeatures mlFeatures;
+    EnableMlDeviceFeatures(physDevice->Get(), supportedDeviceExtensions, vulkan12Features, vulkan13Features,
+                           &physicalDeviceFeatures2.pNext, deviceExtensions, mlFeatures);
+    Print(DescribeMlDeviceFeatures(mlFeatures).c_str());
 
     enabledDeviceExtensions.clear();
     for (const char *n : deviceExtensions)

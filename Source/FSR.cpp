@@ -17,10 +17,11 @@
 
 #include "FSR.h"
 
-#include <ffx_api/ffx_api.h>
-#include <ffx_api/ffx_upscale.h>
-#include <ffx_api/vk/ffx_api_vk.h>
+#include <ffx_api.h>
+#include <ffx_upscale.h>
+#include <vk/ffx_api_vk.h>
 
+#include "FfxApiLoader.h"
 #include "RenderResolutionHelper.h"
 #include "QrException.h"
 
@@ -234,12 +235,53 @@ namespace
     }
 }
 
+struct qray::FidelityFX::FSR::FfxState
+{
+    VkDeviceContext                     deviceContext = {};
+    ffxCreateBackendVKDesc              backendDesc = {};
+    ffxCreateBackendVKDesc_DEPRECATED   legacyBackendDesc = {};
+    ffxOverrideVersion                  overrideDesc = {};
+    ffxCreateContextDescUpscaleVersion  versionDesc = {};
+    ffxCreateContextDescUpscale         upscaleDesc = {};
+};
+
+namespace
+{
+    const qray::FidelityFX::FfxApiFunctions *Ffx()
+    {
+        return qray::FidelityFX::FfxApiLoader::Instance().Get();
+    }
+
+    void LogFfxSearchOnce(qray::UserPrint *pUserPrint)
+    {
+        static bool logged = false;
+        if (logged)
+        {
+            return;
+        }
+        logged = true;
+        for (const std::string &line : qray::FidelityFX::FfxApiLoader::Instance().GetSearchLog())
+        {
+            OutputDebugStringA((line + "\n").c_str());
+            if (pUserPrint)
+            {
+                pUserPrint->Print(line.c_str());
+            }
+        }
+    }
+}
+
+bool qray::FidelityFX::FSR::IsFsrTechnique(QrRenderUpscaleTechnique technique)
+{
+    return technique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3 || technique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4;
+}
+
 qray::FidelityFX::FSR::FSR(VkDevice _device, VkPhysicalDevice _physDevice, UserPrint* pUserPrint)
     : m_device(_device)
     , m_physDevice(_physDevice)
     , m_pUserPrint(pUserPrint)
     , m_context(nullptr)
-    , m_requestedTechnique(QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3)
+    , m_requestedTechnique(QR_RENDER_UPSCALE_TECHNIQUE_LINEAR)
     , m_renderWidth(0)
     , m_renderHeight(0)
     , m_displayWidth(0)
@@ -247,12 +289,29 @@ qray::FidelityFX::FSR::FSR(VkDevice _device, VkPhysicalDevice _physDevice, UserP
     , m_hasSize(false)
     , m_loggedFirstDispatch(false)
     , m_hdrDisplayActive(false)
+    , m_historyResetPending(true)
+    , m_contextGeneration(0)
+    , m_ffx(std::make_unique<FfxState>())
 {
+    m_ffx->deviceContext.vkDevice = m_device;
+    m_ffx->deviceContext.vkPhysicalDevice = m_physDevice;
+    m_ffx->deviceContext.vkDeviceProcAddr = vkGetDeviceProcAddr;
+    LogFfxSearchOnce(m_pUserPrint);
 }
 
 qray::FidelityFX::FSR::~FSR()
 {
-    DestroyContext();
+    DestroyContext(true);
+}
+
+void qray::FidelityFX::FSR::Log(const char *message) const
+{
+    OutputDebugStringA(message);
+    OutputDebugStringA("\n");
+    if (m_pUserPrint)
+    {
+        m_pUserPrint->Print(message);
+    }
 }
 
 void qray::FidelityFX::FSR::SetHdrDisplayActive(bool active)
@@ -261,41 +320,20 @@ void qray::FidelityFX::FSR::SetHdrDisplayActive(bool active)
     {
         return;
     }
-
     m_hdrDisplayActive = active;
-    if (m_requestedTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3 && m_context)
-    {
-        vkDeviceWaitIdle(m_device);
-        RecreateContext();
-    }
+    EnsureContext();
 }
 
 void qray::FidelityFX::FSR::SetUpscaleVersion(QrRenderUpscaleTechnique technique)
 {
-    const bool isFsrRequested = technique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3;
-
-    if (!isFsrRequested)
+    if (technique != m_requestedTechnique)
     {
+        // A different technique may resolve to the same provider (e.g. FSR 4 requested on hardware
+        // that only offers 3.x); EnsureContext compares the resolved provider, not the enum.
         m_requestedTechnique = technique;
-
-        if (m_context)
-        {
-            vkDeviceWaitIdle(m_device);
-            DestroyContext();
-        }
-
-        return;
+        m_failedKey = {};
     }
-
-    if (technique == m_requestedTechnique && m_context)
-    {
-        return;
-    }
-
-    vkDeviceWaitIdle(m_device);
-
-    m_requestedTechnique = technique;
-    RecreateContext();
+    EnsureContext();
 }
 
 void qray::FidelityFX::FSR::OnFramebuffersSizeChange(const ResolutionState& resolutionState)
@@ -305,29 +343,40 @@ void qray::FidelityFX::FSR::OnFramebuffersSizeChange(const ResolutionState& reso
     m_displayWidth  = resolutionState.upscaledWidth;
     m_displayHeight = resolutionState.upscaledHeight;
     m_hasSize = true;
-
-    if (m_requestedTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3)
-    {
-        RecreateContext();
-    }
-    else
-    {
-        DestroyContext();
-    }
+    EnsureContext();
 }
 
-uint64_t qray::FidelityFX::FSR::FindVersionId()
+std::vector<qray::FidelityFX::FfxProviderVersion> qray::FidelityFX::FSR::QueryVersions() const
 {
-    ffxQueryDescGetVersions q = {};
-    q.header.type       = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
-    q.createDescType    = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    q.device            = nullptr;
-    uint64_t count      = 0;
-    q.outputCount       = &count;
-
-    if (ffxQuery(nullptr, &q.header) != FFX_API_RETURN_OK || count == 0)
+    // The provider set of a process does not change at run time (the library is loaded once), so
+    // the query result is cached: availability checks may run every frame.
+    if (m_versionsQueried)
     {
-        return 0;
+        return m_versionCache;
+    }
+
+    std::vector<FfxProviderVersion> result;
+    const FfxApiFunctions *ffx = Ffx();
+    if (ffx == nullptr)
+    {
+        m_versionsQueried = true;
+        return result;
+    }
+
+    // The device context lets the AMD loader (and driver-side providers) filter the providers by
+    // what this GPU supports: an ML provider is only listed where it can run.
+    VkDeviceContext deviceContext = m_ffx->deviceContext;
+
+    ffxQueryDescGetVersions q = {};
+    q.header.type    = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+    q.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    q.device         = &deviceContext;
+    uint64_t count   = 0;
+    q.outputCount    = &count;
+
+    if (ffx->query(nullptr, &q.header) != FFX_API_RETURN_OK || count == 0)
+    {
+        return result;
     }
 
     std::vector<uint64_t> ids(count);
@@ -335,109 +384,237 @@ uint64_t qray::FidelityFX::FSR::FindVersionId()
     q.versionIds   = ids.data();
     q.versionNames = names.data();
 
-    if (ffxQuery(nullptr, &q.header) != FFX_API_RETURN_OK)
+    if (ffx->query(nullptr, &q.header) != FFX_API_RETURN_OK)
     {
-        return 0;
+        return result;
     }
 
     for (uint64_t i = 0; i < count; i++)
     {
-        const char* name = names[i] ? names[i] : "";
+        result.push_back({ ids[i], names[i] != nullptr ? names[i] : "" });
+    }
 
-        if (name[0] == '3')
+    std::string list = "FSR: upscale providers:";
+    for (const FfxProviderVersion &v : result)
+    {
+        list += " \"" + v.name + "\"";
+    }
+    Log(list.c_str());
+
+    m_versionCache = result;
+    m_versionsQueried = true;
+    return result;
+}
+
+int qray::FidelityFX::FSR::SelectVersionIndex(const std::vector<FfxProviderVersion> &versions) const
+{
+    if (!IsFsrTechnique(m_requestedTechnique))
+    {
+        return -1;
+    }
+    return SelectFfxProvider(versions, m_requestedTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4);
+}
+
+bool qray::FidelityFX::FSR::IsUpscaleVersionAvailable(QrRenderUpscaleTechnique technique) const
+{
+    if (!IsFsrTechnique(technique))
+    {
+        return false;
+    }
+    // Both FSR techniques are available as soon as any 3.x/4.x provider exists: FSR 4 falls back
+    // to the newest 3.x provider on hardware without ML support.
+    return SelectFfxProvider(QueryVersions(), true) >= 0;
+}
+
+void qray::FidelityFX::FSR::EnsureContext()
+{
+    if (!IsFsrTechnique(m_requestedTechnique) || !m_hasSize || Ffx() == nullptr)
+    {
+        if (m_context)
         {
-            return ids[i];
+            DestroyContext(true);
         }
-    }
-
-    return 0;
-}
-
-bool qray::FidelityFX::FSR::IsUpscaleVersionAvailable(QrRenderUpscaleTechnique technique)
-{
-    switch (technique)
-    {
-        case QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3:
-            return FindVersionId() != 0;
-        default:
-            return false;
-    }
-}
-
-void qray::FidelityFX::FSR::RecreateContext()
-{
-    DestroyContext();
-
-    if (!m_hasSize)
-    {
         return;
     }
 
-    uint64_t versionId = FindVersionId();
-
-    if (versionId == 0)
+    const std::vector<FfxProviderVersion> versions = QueryVersions();
+    const int index = SelectVersionIndex(versions);
+    if (index < 0)
     {
-        const char* msg = "Warning: FSR: no FSR provider found in the FidelityFX DLL";
-        OutputDebugStringA(msg);
-        if (m_pUserPrint)
+        if (m_context)
         {
-            m_pUserPrint->Print(msg);
+            DestroyContext(true);
+        }
+        static bool warned = false;
+        if (!warned)
+        {
+            warned = true;
+            Log("Warning: FSR: no FSR 3.x/4.x upscale provider found in the FidelityFX library");
         }
         return;
     }
 
-    ffxOverrideVersion overrideDesc = {};
-    overrideDesc.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
-    overrideDesc.versionId   = versionId;
+    FsrContextKey key;
+    key.versionId     = versions[index].id;
+    key.renderWidth   = m_renderWidth;
+    key.renderHeight  = m_renderHeight;
+    key.displayWidth  = m_displayWidth;
+    key.displayHeight = m_displayHeight;
+    key.hdr           = m_hdrDisplayActive;
 
-    ffxCreateBackendVKDesc backendDesc = {};
-    backendDesc.header.type      = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
-    backendDesc.vkDevice         = m_device;
-    backendDesc.vkPhysicalDevice = m_physDevice;
-    backendDesc.vkDeviceProcAddr = vkGetDeviceProcAddr;
-
-    ffxCreateContextDescUpscale upscaleDesc = {};
-    upscaleDesc.header.type   = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    upscaleDesc.header.pNext  = &overrideDesc.header;
-    overrideDesc.header.pNext = &backendDesc.header;
-    upscaleDesc.flags         = m_hdrDisplayActive ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : 0u;
-    upscaleDesc.maxRenderSize  = { m_renderWidth, m_renderHeight };
-    upscaleDesc.maxUpscaleSize = { m_displayWidth, m_displayHeight };
-    upscaleDesc.fpMessage      = FsrMessageCallback;
-
-    ffxReturnCode_t r = ffxCreateContext(&m_context, &upscaleDesc.header, nullptr);
-    if (r != FFX_API_RETURN_OK)
+    if (m_context && key == m_activeKey)
     {
-        m_context = nullptr;
-        throw QrException(QR_GRAPHICS_API_ERROR, "Failed to create FSR context");
+        return;
+    }
+    if (!m_context && key == m_failedKey)
+    {
+        // Creation already failed for exactly this configuration; do not retry every frame.
+        return;
     }
 
-    s_contextForJitter = m_context;
+    RecreateContext(key, versions);
+}
+
+void qray::FidelityFX::FSR::RecreateContext(const FsrContextKey &key, const std::vector<FfxProviderVersion> &versions)
+{
+    const std::string previousProvider = m_activeProviderName;
+
+    // The old context may still be referenced by command buffers in flight: wait for the device
+    // before it is destroyed. This is mandatory when the provider family changes (ML <-> analytical),
+    // and harmless otherwise because recreation only happens on configuration changes.
+    DestroyContext(true);
+
+    bool created = TryCreateContext(key.versionId);
+    FsrContextKey createdKey = key;
+
+    if (!created)
+    {
+        // An ML provider may be listed but refuse this device/driver: fall back to the newest 3.x.
+        const int fallback = SelectFfxAnalyticalFallback(versions);
+        if (fallback >= 0 && versions[fallback].id != key.versionId)
+        {
+            char buf[256];
+            snprintf(buf, sizeof(buf), "Warning: FSR: provider id=0x%llx failed, falling back to \"%s\"",
+                     (unsigned long long)key.versionId, versions[fallback].name.c_str());
+            Log(buf);
+            createdKey.versionId = versions[fallback].id;
+            created = TryCreateContext(createdKey.versionId);
+        }
+    }
+
+    if (!created)
+    {
+        m_failedKey = key;
+        Log("Warning: FSR: failed to create the FSR context, the TAAU upscaler is used instead");
+        return;
+    }
+
+    m_activeKey = createdKey;
+    m_failedKey = {};
+    m_historyResetPending = true;
     m_loggedFirstDispatch = false;
+    m_contextGeneration++;
+    s_contextForJitter = m_context;
 
     ffxQueryGetProviderVersion pv = {};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-    ffxQuery(&m_context, &pv.header);
+    Ffx()->query(&m_context, &pv.header);
+    m_activeProviderName = pv.versionName ? pv.versionName : "";
 
     char buf[256];
-    snprintf(buf, sizeof(buf), "FSR: requested FSR 3.1, provider \"%s\" (id=0x%llx)",
-        pv.versionName ? pv.versionName : "unknown",
-        (unsigned long long)pv.versionId);
-    OutputDebugStringA(buf);
-    if (m_pUserPrint)
-    {
-        m_pUserPrint->Print(buf);
-    }
+    snprintf(buf, sizeof(buf), "FSR: %s context created, provider \"%s\" (id=0x%llx) %ux%u -> %ux%u%s%s%s",
+             m_requestedTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4 ? "FSR 4" : "FSR 3.1",
+             m_activeProviderName.c_str(), (unsigned long long)pv.versionId,
+             m_renderWidth, m_renderHeight, m_displayWidth, m_displayHeight,
+             m_hdrDisplayActive ? ", HDR" : "",
+             previousProvider.empty() ? "" : ", replaced provider ",
+             previousProvider.c_str());
+    Log(buf);
 }
 
-void qray::FidelityFX::FSR::DestroyContext()
+bool qray::FidelityFX::FSR::TryCreateContext(uint64_t versionId)
+{
+    const FfxApiFunctions *ffx = Ffx();
+    if (ffx == nullptr)
+    {
+        return false;
+    }
+
+    FfxState &s = *m_ffx;
+
+    s.overrideDesc = {};
+    s.overrideDesc.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+    s.overrideDesc.versionId   = versionId;
+
+    s.versionDesc = {};
+    s.versionDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+    s.versionDesc.version     = FFX_UPSCALER_VERSION;
+
+    s.backendDesc = {};
+    s.backendDesc.header.type   = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
+    s.backendDesc.deviceContext = s.deviceContext;
+
+    s.upscaleDesc = {};
+    s.upscaleDesc.header.type    = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    s.upscaleDesc.flags          = m_hdrDisplayActive ? FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE : 0u;
+    s.upscaleDesc.maxRenderSize  = { m_renderWidth, m_renderHeight };
+    s.upscaleDesc.maxUpscaleSize = { m_displayWidth, m_displayHeight };
+    s.upscaleDesc.fpMessage      = FsrMessageCallback;
+
+    // upscale -> version -> override -> backend
+    s.upscaleDesc.header.pNext  = &s.versionDesc.header;
+    s.versionDesc.header.pNext  = &s.overrideDesc.header;
+    s.overrideDesc.header.pNext = &s.backendDesc.header;
+    s.backendDesc.header.pNext  = nullptr;
+
+    ffxReturnCode_t r = ffx->createContext(&m_context, &s.upscaleDesc.header, nullptr);
+    if (r == FFX_API_RETURN_OK && m_context != nullptr)
+    {
+        return true;
+    }
+
+    // FidelityFX SDK 1.x providers (the legacy source-built FSR 3.1.4 library) only know the old
+    // Vulkan backend descriptor (type 3); SDK 2.x providers ignore that one. Retry with it so an
+    // engine updated to SDK 2.4 headers keeps working with an older provider next to it.
+    m_context = nullptr;
+    s.legacyBackendDesc = {};
+    s.legacyBackendDesc.header.type      = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK_DEPRECATED;
+    s.legacyBackendDesc.vkDevice         = s.deviceContext.vkDevice;
+    s.legacyBackendDesc.vkPhysicalDevice = s.deviceContext.vkPhysicalDevice;
+    s.legacyBackendDesc.vkDeviceProcAddr = s.deviceContext.vkDeviceProcAddr;
+    s.overrideDesc.header.pNext = &s.legacyBackendDesc.header;
+
+    r = ffx->createContext(&m_context, &s.upscaleDesc.header, nullptr);
+    if (r == FFX_API_RETURN_OK && m_context != nullptr)
+    {
+        return true;
+    }
+
+    m_context = nullptr;
+    char buf[160];
+    snprintf(buf, sizeof(buf), "Warning: FSR: ffxCreateContext failed for provider id=0x%llx (r=%u)",
+             (unsigned long long)versionId, (unsigned)r);
+    Log(buf);
+    return false;
+}
+
+void qray::FidelityFX::FSR::DestroyContext(bool waitIdle)
 {
     if (m_context)
     {
-        ffxDestroyContext(&m_context, nullptr);
+        if (waitIdle && m_device != VK_NULL_HANDLE)
+        {
+            vkDeviceWaitIdle(m_device);
+        }
+        if (const FfxApiFunctions *ffx = Ffx())
+        {
+            ffx->destroyContext(&m_context, nullptr);
+        }
         m_context = nullptr;
     }
 
+    m_activeKey = {};
+    m_activeProviderName.clear();
     s_contextForJitter = nullptr;
 }
 
@@ -463,11 +640,13 @@ qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(const FsrApplyParams& p
 
     const bool hasReactiveMask = IsValidReactiveMask(params.pReactiveMask);
     const VkImage reactiveImage = hasReactiveMask ? params.pReactiveMask->image : VK_NULL_HANDLE;
-    bool barriersInserted = false;
     InsertFsrBarriers(params.cmd, params.frameIndex, *params.pFramebuffers, reactiveImage, false);
-    barriersInserted = true;
 
     const qray::ResolutionState& resolutionState = params.pRenderResolution->GetResolutionState();
+
+    // The first dispatch of a new context always starts a fresh accumulation: the history the
+    // engine thinks it has belongs to the previous provider.
+    const bool reset = params.resetAccumulation || m_historyResetPending;
 
     ffxDispatchDescUpscale info = {};
     info.header.type       = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
@@ -491,25 +670,24 @@ qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(const FsrApplyParams& p
     info.sharpness         = 0.0f;
     info.frameTimeDelta    = params.timeDelta * 1000.0f;
     info.preExposure       = 1.0f;
-    info.reset             = params.resetAccumulation;
+    info.reset             = reset;
     info.cameraNear        = params.nearPlane;
     info.cameraFar         = params.farPlane;
     info.cameraFovAngleVertical = params.fovVerticalRad;
     info.viewSpaceToMetersFactor = 1.0f;
     info.flags             = 0;
 
-    ffxReturnCode_t r = ffxDispatch(&m_context, &info.header);
+    ffxReturnCode_t r = Ffx()->dispatch(&m_context, &info.header);
     if (r != FFX_API_RETURN_OK)
     {
         char buf[128];
         snprintf(buf, sizeof(buf), "[FSR] ffxDispatch FAILED: r=%u\n", (unsigned)r);
         OutputDebugStringA(buf);
-        if (barriersInserted)
-        {
-            InsertFsrBarriers(params.cmd, params.frameIndex, *params.pFramebuffers, reactiveImage, true);
-        }
+        InsertFsrBarriers(params.cmd, params.frameIndex, *params.pFramebuffers, reactiveImage, true);
         return FB_IMAGE_INDEX_FINAL;
     }
+
+    m_historyResetPending = false;
 
     InsertFsrBarriers(params.cmd, params.frameIndex, *params.pFramebuffers, reactiveImage, true);
     LogFirstDispatchIfNeeded(
@@ -543,7 +721,8 @@ qray::FramebufferImageIndex qray::FidelityFX::FSR::Apply(
 
 QrFloat2D qray::FidelityFX::FSR::GetJitter(const ResolutionState& resolutionState, uint32_t frameId)
 {
-    if (!s_contextForJitter)
+    const FfxApiFunctions *ffx = Ffx();
+    if (!s_contextForJitter || ffx == nullptr)
     {
         static bool logged = false;
         if (!logged)
@@ -554,13 +733,15 @@ QrFloat2D qray::FidelityFX::FSR::GetJitter(const ResolutionState& resolutionStat
         return { 0, 0 };
     }
 
+    // The phase count is provider-specific (the ML upscaler may use another sequence than 3.x),
+    // so it is always queried from the live context rather than cached across recreations.
     ffxQueryDescUpscaleGetJitterPhaseCount phaseCountDesc = {};
     phaseCountDesc.header.type     = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT;
     phaseCountDesc.renderWidth     = resolutionState.renderWidth;
     phaseCountDesc.displayWidth    = resolutionState.upscaledWidth;
     int32_t phaseCount = 0;
     phaseCountDesc.pOutPhaseCount  = &phaseCount;
-    ffxQuery(&s_contextForJitter, &phaseCountDesc.header);
+    ffx->query(&s_contextForJitter, &phaseCountDesc.header);
 
     if (phaseCount <= 0)
     {
@@ -574,7 +755,7 @@ QrFloat2D qray::FidelityFX::FSR::GetJitter(const ResolutionState& resolutionStat
     offsetDesc.phaseCount   = phaseCount;
     offsetDesc.pOutX        = &jitter.data[0];
     offsetDesc.pOutY        = &jitter.data[1];
-    ffxQuery(&s_contextForJitter, &offsetDesc.header);
+    ffx->query(&s_contextForJitter, &offsetDesc.header);
 
     return jitter;
 }

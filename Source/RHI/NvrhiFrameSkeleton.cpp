@@ -62,6 +62,7 @@
 #include "../GlobalUniform.h"
 #include "../RenderResolutionHelper.h"
 #include "../Swapchain.h"
+#include "../FrameGeneration.h"
 #include "../Tonemapping.h"
 
 using namespace qray;
@@ -3615,6 +3616,97 @@ void NvrhiFrameSkeleton::RecordProceduralSkyPasses(nvrhi::ICommandList *pCommand
     EndGpuPass(pCommandList, frameIndex, GPU_PASS_SKY);
 }
 
+void NvrhiFrameSkeleton::PrepareFrameGenerationInputs(nvrhi::ICommandList *commandList,
+                                                      uint32_t frameIndex,
+                                                      const SkyFrameInputs &sky,
+                                                      bool resetHistory)
+{
+    if (frameGeneration == nullptr || !frameGeneration->IsActive() ||
+        sky.uniform == nullptr || sky.renderResolution == nullptr)
+    {
+        return;
+    }
+
+    const VkCommandBuffer nativeCmd = static_cast<VkCommandBuffer>(
+        commandList->getNativeObject(nvrhi::ObjectTypes::VK_CommandBuffer).pointer);
+    if (nativeCmd == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    const ShGlobalUniform *uniform = sky.uniform->GetData();
+    FidelityFX::FrameGenerationPrepareParams fgPrep;
+    fgPrep.cmd = nativeCmd;
+    fgPrep.frameIndex = frameIndex;
+    fgPrep.pFramebuffers = sky.framebuffers;
+    fgPrep.pRenderResolution = sky.renderResolution;
+    fgPrep.jitterOffset = QrFloat2D{ sky.jitter[0], sky.jitter[1] };
+    fgPrep.timeDelta = uniform->timeDelta;
+    fgPrep.nearPlane = sky.cameraNear;
+    fgPrep.farPlane = sky.cameraFar;
+    fgPrep.fovVerticalRad = sky.fovYRadians;
+    fgPrep.resetAccumulation = resetHistory;
+    // invView is column-major 4x4: col 0 = right, col 1 = up, col 2 = -forward, col 3 = position
+    fgPrep.cameraRight[0]    = uniform->invView[0];
+    fgPrep.cameraRight[1]    = uniform->invView[1];
+    fgPrep.cameraRight[2]    = uniform->invView[2];
+    fgPrep.cameraUp[0]       = uniform->invView[4];
+    fgPrep.cameraUp[1]       = uniform->invView[5];
+    fgPrep.cameraUp[2]       = uniform->invView[6];
+    fgPrep.cameraForward[0]  = -uniform->invView[8];
+    fgPrep.cameraForward[1]  = -uniform->invView[9];
+    fgPrep.cameraForward[2]  = -uniform->invView[10];
+    fgPrep.cameraPosition[0] = uniform->invView[12];
+    fgPrep.cameraPosition[1] = uniform->invView[13];
+    fgPrep.cameraPosition[2] = uniform->invView[14];
+    frameGeneration->PrepareFrame(fgPrep);
+}
+
+void NvrhiFrameSkeleton::CaptureFrameGenerationHudless(nvrhi::ICommandList *commandList,
+                                                       uint32_t frameIndex,
+                                                       const SkyFrameInputs &sky,
+                                                       nvrhi::ITexture *hudlessAlbedo)
+{
+    if (frameGeneration == nullptr || !frameGeneration->IsActive() || sky.renderUiOnly ||
+        fgHudlessFramebuffers[fgHudlessSlot] == nullptr || hudlessAlbedo == nullptr)
+    {
+        return;
+    }
+
+    nvrhi::ITexture *hudlessTarget = fgHudlessTextures[fgHudlessSlot].Get();
+    if (hudlessTarget == nullptr ||
+        !PreparePresentBindingSet(frameIndex, hudlessAlbedo, presentDirectDummyTexture.Get()))
+    {
+        return;
+    }
+
+    RhiPresentParams presentParams = PRESENT_PARAMS;
+    FillPresentHdrParams(pipelineColorFormat, true, false, true, sky.hdrPaperWhiteNits, presentParams);
+    rhi::writeBuffer(commandList, presentParamsBuffer, &presentParams, sizeof(presentParams));
+    if (commandList->getTextureSubresourceState(hudlessAlbedo, 0, 0) == nvrhi::ResourceStates::Unknown)
+    {
+        commandList->beginTrackingTextureState(hudlessAlbedo, nvrhi::AllSubresources,
+                                               nvrhi::ResourceStates::UnorderedAccess);
+    }
+    commandList->setTextureState(hudlessTarget, nvrhi::AllSubresources,
+                                 nvrhi::ResourceStates::RenderTarget);
+    nvrhi::GraphicsState state;
+    state.pipeline = pipeline;
+    state.framebuffer = fgHudlessFramebuffers[fgHudlessSlot];
+    state.viewport.addViewportAndScissorRect(nvrhi::Viewport(
+        float(hudlessTarget->getDesc().width), float(hudlessTarget->getDesc().height)));
+    state.addBindingSet(presentBindingSets[frameIndex]);
+    commandList->setGraphicsState(state);
+    nvrhi::DrawArguments args;
+    args.vertexCount = 3;
+    commandList->draw(args);
+    commandList->setTextureState(hudlessTarget, nvrhi::AllSubresources,
+                                 nvrhi::ResourceStates::ShaderResource);
+    commandList->setTextureState(hudlessAlbedo, nvrhi::AllSubresources,
+                                 nvrhi::ResourceStates::UnorderedAccess);
+    commandList->commitBarriers();
+}
+
 void NvrhiFrameSkeleton::RecordComposeAndPost(nvrhi::ICommandList *commandList,
                                               uint32_t frameIndex,
                                               const SkyFrameInputs &sky,
@@ -3623,10 +3715,13 @@ void NvrhiFrameSkeleton::RecordComposeAndPost(nvrhi::ICommandList *commandList,
 {
     RecordComposePass(commandList, frameIndex, sky, filterEnabled);
     RecordUpscale(commandList, frameIndex, sky, resetHistory);
+    PrepareFrameGenerationInputs(commandList, frameIndex, sky, resetHistory);
     ResetPostEffectLastOutput(postEffectPass, frameIndex);
     RecordPostEffects(commandList, frameIndex, sky);
-    RenderUi(commandList, frameIndex, sky,
-             ResolvePostOrComposeTexture(postEffectPass, rtComposePass, frameIndex));
+    nvrhi::ITexture *const composeOrPostTexture =
+        ResolvePostOrComposeTexture(postEffectPass, rtComposePass, frameIndex);
+    CaptureFrameGenerationHudless(commandList, frameIndex, sky, composeOrPostTexture);
+    RenderUi(commandList, frameIndex, sky, composeOrPostTexture);
     RenderPostUi(commandList, frameIndex, sky);
 }
 
@@ -3713,7 +3808,7 @@ void NvrhiFrameSkeleton::RecordUpscale(nvrhi::ICommandList *commandList,
     bool upscaledByFsr = false;
 
     if (fsrPass != nullptr && fsrPass->IsCreated() && sky.renderResolution != nullptr &&
-        uniform != nullptr && sky.renderResolution->IsAmdFsr3Enabled())
+        uniform != nullptr && sky.renderResolution->IsAmdFsrEnabled())
     {
         RhiFsrPass::RenderParams fsrParams;
         fsrParams.pCommandList = commandList;
@@ -4200,6 +4295,38 @@ bool NvrhiFrameSkeleton::CreatePipeline(nvrhi::Format colorFormat)
     return true;
 }
 
+void NvrhiFrameSkeleton::CreateFrameGenerationHudlessResources(const Swapchain *pSwapchain)
+{
+    fgHudlessVkFormat = pSwapchain->GetSurfaceFormat();
+    if (!pSwapchain->IsFrameGenerationActive())
+    {
+        return;
+    }
+
+    nvrhi::TextureDesc hudlessDesc;
+    hudlessDesc.width = pSwapchain->GetWidth();
+    hudlessDesc.height = pSwapchain->GetHeight();
+    hudlessDesc.format = pipelineColorFormat;
+    hudlessDesc.isRenderTarget = true;
+    hudlessDesc.isUAV = false;
+    hudlessDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+    hudlessDesc.keepInitialState = true;
+    hudlessDesc.debugName = "FG HUDLessColor";
+    for (uint32_t slot = 0; slot < 4; slot++)
+    {
+        fgHudlessTextures[slot] = device->createTexture(hudlessDesc);
+        if (fgHudlessTextures[slot] != nullptr)
+        {
+            fgHudlessVkImages[slot] = static_cast<VkImage>(
+                fgHudlessTextures[slot]->getNativeObject(nvrhi::ObjectTypes::VK_Image).pointer);
+            nvrhi::FramebufferDesc fbDesc;
+            fbDesc.addColorAttachment(fgHudlessTextures[slot]);
+            fgHudlessFramebuffers[slot] = device->createFramebuffer(fbDesc);
+        }
+    }
+    fgHudlessSlot = 0;
+}
+
 bool NvrhiFrameSkeleton::CreateSwapchainResources(const Swapchain *pSwapchain)
 {
     nvrhi::TextureDesc textureDesc;
@@ -4212,6 +4339,8 @@ bool NvrhiFrameSkeleton::CreateSwapchainResources(const Swapchain *pSwapchain)
     textureDesc.sampleCount = 1;
     textureDesc.isRenderTarget = true;
     textureDesc.debugName = "Swapchain image (RHI frame skeleton)";
+
+    CreateFrameGenerationHudlessResources(pSwapchain);
 
     for (uint32_t i = 0; i < pSwapchain->GetImageCount(); i++)
     {
@@ -4375,6 +4504,13 @@ void NvrhiFrameSkeleton::ReleaseOverlayAndParticleTargets()
 
 void NvrhiFrameSkeleton::DestroySwapchainResources()
 {
+    for (uint32_t slot = 0; slot < 4; slot++)
+    {
+        fgHudlessFramebuffers[slot] = nullptr;
+        fgHudlessTextures[slot] = nullptr;
+        fgHudlessVkImages[slot] = VK_NULL_HANDLE;
+    }
+    fgHudlessVkFormat = VK_FORMAT_UNDEFINED;
     DestroyFrameReadback();
 
     swapchainFramebuffers.clear();

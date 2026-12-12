@@ -141,24 +141,59 @@ Queues::Queues(VkPhysicalDevice physDevice, VkSurfaceKHR surface,
     computeQueueCount = requirements.queues.computeQueueCount;
     transferQueueCount = requirements.queues.transferQueueCount;
 
-    const auto appendFamily = [this](uint32_t index, uint32_t count)
-    {
-        const auto existing = std::find_if(queueFamilyRequests.begin(), queueFamilyRequests.end(),
-            [index](const QueueFamilyRequest &request) { return request.index == index; });
-        if (existing == queueFamilyRequests.end())
-            queueFamilyRequests.push_back({ index, count });
-        else
-            existing->count = std::max(existing->count, count);
-    };
-
-    appendFamily(indexGraphics, graphicsQueueCount);
-    appendFamily(indexCompute, computeQueueCount);
-    appendFamily(indexTransfer, transferQueueCount);
+    MergeQueueFamilyRequest(indexGraphics, graphicsQueueCount);
+    MergeQueueFamilyRequest(indexCompute, computeQueueCount);
+    MergeQueueFamilyRequest(indexTransfer, transferQueueCount);
+    ReserveFrameGenerationQueues(physDevice, surface);
 
     uint32_t maximumQueueCount = 1;
     for (const QueueFamilyRequest &request : queueFamilyRequests)
         maximumQueueCount = std::max(maximumQueueCount, request.count);
     queuePriorities.assign(maximumQueueCount, 1.0f);
+}
+
+void Queues::MergeQueueFamilyRequest(uint32_t index, uint32_t count)
+{
+    const auto existing = std::find_if(queueFamilyRequests.begin(), queueFamilyRequests.end(),
+        [index](const QueueFamilyRequest &request) { return request.index == index; });
+    if (existing == queueFamilyRequests.end())
+        queueFamilyRequests.push_back({ index, count });
+    else
+        existing->count = std::max(existing->count, count);
+}
+
+void Queues::ReserveFrameGenerationQueues(VkPhysicalDevice physDevice, VkSurfaceKHR surface)
+{
+    // Frame generation: three more queue slots that neither the engine nor the host requirements
+    // use. Every slot the engine may touch (index 0..count-1 of its three families) is reserved.
+    std::vector<QueueFamilyCaps> caps(queueFamilyProperties.size());
+    for (uint32_t i = 0; i < static_cast<uint32_t>(queueFamilyProperties.size()); i++)
+    {
+        VkBool32 presentSupported = VK_FALSE;
+        vkGetPhysicalDeviceSurfaceSupportKHR(physDevice, i, surface, &presentSupported);
+        caps[i].flags = queueFamilyProperties[i].queueFlags;
+        caps[i].count = queueFamilyProperties[i].queueCount;
+        caps[i].present = presentSupported == VK_TRUE;
+    }
+
+    std::vector<QueueSlot> reserved;
+    for (const QueueFamilyRequest &request : queueFamilyRequests)
+    {
+        for (uint32_t q = 0; q < request.count; q++)
+        {
+            reserved.push_back({ request.index, q });
+        }
+    }
+
+    frameGenerationPlan = PlanFrameGenerationQueues(caps, reserved);
+    if (frameGenerationPlan.IsValid())
+    {
+        for (const QueueSlot &slot : { frameGenerationPlan.present, frameGenerationPlan.asyncCompute,
+                                       frameGenerationPlan.imageAcquire })
+        {
+            MergeQueueFamilyRequest(slot.family, slot.index + 1);
+        }
+    }
 }
 
 Queues::~Queues()
@@ -169,6 +204,15 @@ void Queues::SetDevice(VkDevice device)
     vkGetDeviceQueue(device, indexGraphics, 0, &graphics);
     vkGetDeviceQueue(device, indexCompute, 0, &compute);
     vkGetDeviceQueue(device, indexTransfer, 0, &transfer);
+
+    if (frameGenerationPlan.IsValid())
+    {
+        vkGetDeviceQueue(device, frameGenerationPlan.present.family, frameGenerationPlan.present.index, &fgPresent);
+        vkGetDeviceQueue(device, frameGenerationPlan.asyncCompute.family, frameGenerationPlan.asyncCompute.index,
+                         &fgAsyncCompute);
+        vkGetDeviceQueue(device, frameGenerationPlan.imageAcquire.family, frameGenerationPlan.imageAcquire.index,
+                         &fgImageAcquire);
+    }
 }
 
 void Queues::GetDeviceQueueCreateInfos(std::vector<VkDeviceQueueCreateInfo> &outInfos) const

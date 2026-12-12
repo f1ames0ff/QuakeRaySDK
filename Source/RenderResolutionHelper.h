@@ -70,7 +70,7 @@ public:
         ValidateSharpenTechnique( sharpenTechnique );
         ValidateResolutionMode( resolutionMode );
 
-        if (upscaleTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3)
+        if (IsAmdFsrEnabled())
         {
             SetupAmdFsr( pParams, windowWidth, windowHeight );
         }
@@ -96,18 +96,20 @@ public:
     uint32_t UpscaledWidth()    const { return upscaledWidth; }
     uint32_t UpscaledHeight()   const { return upscaledHeight; }
 
-    bool IsAmdFsr3Enabled()     const { return upscaleTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3; }
+    // FSR 3.x or FSR 4.x (the resolved provider is the FSR object's business).
+    bool IsAmdFsrEnabled()      const { return upscaleTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3 ||
+                                               upscaleTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4; }
     bool IsNvDlssEnabled()      const { return upscaleTechnique == QR_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS; }
     bool IsNvDlssActive()       const { return IsNvDlssEnabled() && dlssActive; }
-    bool IsUpscaleEnabled()     const { return IsAmdFsr3Enabled() || IsNvDlssEnabled(); }
-    bool IsActiveUpscaleEnabled() const { return IsAmdFsr3Enabled() || IsNvDlssActive(); }
+    bool IsUpscaleEnabled()     const { return IsAmdFsrEnabled() || IsNvDlssEnabled(); }
+    bool IsActiveUpscaleEnabled() const { return IsAmdFsrEnabled() || IsNvDlssActive(); }
 
     QrRenderUpscaleTechnique GetUpscaleTechnique() const { return upscaleTechnique; }
 
     float GetAmdFsrSharpness()  const { return 1.0f; }
     float GetNvDlssSharpness()  const { return dlssSharpness; }
 
-    bool IsCASInsideFSR3()      const { return upscaleTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3 && sharpenTechnique == QR_RENDER_SHARPEN_TECHNIQUE_AMD_CAS; }
+    bool IsCASInsideFSR3()      const { return IsAmdFsrEnabled() && sharpenTechnique == QR_RENDER_SHARPEN_TECHNIQUE_AMD_CAS; }
 
     bool IsDedicatedSharpeningEnabled() const
     {
@@ -134,6 +136,7 @@ private:
             case QR_RENDER_UPSCALE_TECHNIQUE_NEAREST:
             case QR_RENDER_UPSCALE_TECHNIQUE_LINEAR:
             case QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3:
+            case QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4:
             case QR_RENDER_UPSCALE_TECHNIQUE_NVIDIA_DLSS:
                 return;
             default:
