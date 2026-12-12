@@ -66,6 +66,117 @@ float getMaterialAmbient(const float3 albedo)
         1.0 - square((l - AO_ALBEDO_THRESHOLD) / AO_ALBEDO_THRESHOLD);
 }
 
+// Smoothly bounds pre-albedo irradiance toward a linear SDR ceiling while acting as
+// an exact 1:1 identity below knee = 0.65 * ceiling, preserving light hue and albedo color.
+float3 sdrBoundIrradiance(const float3 irr, const float ceiling)
+{
+    const float safeCeiling = max(ceiling, 1e-4);
+    const float3 clean = (any(isnan(irr)) || any(isinf(irr))) ? (float3)0.0 : max(irr, (float3)0.0);
+    const float lum = getLuminance(clean);
+    const float knee = safeCeiling * 0.65;
+    if (lum <= knee || lum <= 1e-6)
+    {
+        return clean;
+    }
+    const float headroom = safeCeiling - knee;
+    const float excess = lum - knee;
+    const float boundedLum = knee + (excess * headroom) / (excess + headroom);
+    return clean * (boundedLum / lum);
+}
+
+// Neutral grey-card albedo in Native SDR grey lighting mode under brighter physical lighting.
+float sdrGreyModeAlbedo(const float fixedAlbedoX)
+{
+    return min(fixedAlbedoX * 0.14, 0.28);
+}
+
+// Smoothly bounds post-albedo surface radiance toward a linear SDR ceiling while preserving
+// exact 1:1 linear midtones below 0.72 * ceiling and preserving chromaticity above the knee.
+float3 sdrBoundSurfaceRadiance(const float3 radiance, const float ceiling)
+{
+    const float safeCeiling = max(ceiling, 1e-4);
+    const float3 clean = (any(isnan(radiance)) || any(isinf(radiance))) ? (float3)0.0 : max(radiance, (float3)0.0);
+    const float peak = max(clean.r, max(clean.g, clean.b));
+    const float knee = safeCeiling * 0.72;
+    if (peak <= knee || peak <= 1e-6)
+    {
+        return clean;
+    }
+    const float headroom = safeCeiling - knee;
+    const float excess = peak - knee;
+    const float boundedPeak = knee + (excess * headroom) / (excess + headroom);
+    return clean * (boundedPeak / peak);
+}
+
+// Shared surface compositing used by both filtered (CmQ2Atrous) and unfiltered (CmQ2Adapter) paths.
+float3 q2ComposeIlluminatedSurface(
+    const float3 albedo,
+    const float3 diffuseIrr,
+    const float3 indirectIrr,
+    const float3 specularIrr,
+    const float3 ro_d_in,
+    const float3 ro_s,
+    float roughness,
+    float sssMask,
+    float fixedAlbedoX,
+    bool sdrActive,
+    float sdrIrrCeiling,
+    float sdrAmbientFloor,
+    const float3 sdrAmbientAo,
+    bool onlyDirectDiffuse,
+    bool onlySpecular,
+    bool onlyIndirectDiffuse,
+    out float3 outSssDiffuse)
+{
+    float3 ro_d = ro_d_in;
+    if (fixedAlbedoX != 0.0)
+    {
+        ro_d = sdrActive ? (float3)sdrGreyModeAlbedo(fixedAlbedoX) : (float3)fixedAlbedoX;
+    }
+
+    const float3 baseIndirect = sdrActive
+        ? (indirectIrr + (float3)sdrAmbientFloor * sdrAmbientAo)
+        : indirectIrr;
+    float3 totalDiffuseIrr = diffuseIrr + baseIndirect;
+    float3 effectiveDiffuseIrr = diffuseIrr;
+    float3 effectiveIndirectIrr = baseIndirect;
+    float3 effectiveSpecularIrr = specularIrr;
+    if (sdrActive)
+    {
+        totalDiffuseIrr = sdrBoundIrradiance(totalDiffuseIrr, sdrIrrCeiling);
+        effectiveDiffuseIrr = sdrBoundIrradiance(diffuseIrr, sdrIrrCeiling);
+        effectiveIndirectIrr = sdrBoundIrradiance(baseIndirect, sdrIrrCeiling);
+        effectiveSpecularIrr = sdrBoundIrradiance(specularIrr, sdrIrrCeiling);
+    }
+
+    const float matAmbient = sdrActive ? 1.0 : getMaterialAmbient(albedo);
+    const float specAmbient = lerp(1.0, matAmbient, smoothstep(0.02, 0.25, roughness));
+    float3 illuminated =
+        totalDiffuseIrr * ((1.0 - sssMask) * ro_d) * matAmbient +
+        effectiveSpecularIrr * ro_s * specAmbient;
+    outSssDiffuse = (sssMask > 0.0) ? max(totalDiffuseIrr, (float3)0.0) : (float3)0.0;
+
+    if (onlyDirectDiffuse)
+    {
+        illuminated = effectiveDiffuseIrr * ((fixedAlbedoX != 0.0 && sdrActive) ? ro_d : albedo) * matAmbient;
+    }
+    else if (onlySpecular)
+    {
+        illuminated = effectiveSpecularIrr * ro_s * specAmbient;
+    }
+    else if (onlyIndirectDiffuse)
+    {
+        illuminated = effectiveIndirectIrr * matAmbient;
+    }
+
+    if (sdrActive && !onlyIndirectDiffuse)
+    {
+        illuminated = sdrBoundSurfaceRadiance(illuminated, 1.0);
+    }
+
+    return illuminated;
+}
+
 float3 demodulateSpecular(const float3 contrib, const float3 surfSpecularColor)
 {
     return contrib / max((float3)0.01, surfSpecularColor);

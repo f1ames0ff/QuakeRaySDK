@@ -23,11 +23,12 @@
 
 struct StainProbeParams
 {
-    float4 posAndLod;
-    float4 normalAndCustomIdx;
-    float4 albedoAndMetallic;
-    float4 roughnessAndGeomFlags;
-    float4 shadingNormalAndPad;
+    float4   posAndLod;
+    float4   normalAndCustomIdx;
+    float4   albedoAndMetallic;
+    float4   roughnessAndGeomFlags;
+    float4   shadingNormalAndPad;
+    float4x4 model;
 };
 
 [[vk::binding(0, 1)]] ConstantBuffer<StainProbeParams> probeParams;
@@ -49,21 +50,62 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float roughness = probeParams.roughnessAndGeomFlags.x;
     const uint instCustomIdx = asuint(probeParams.normalAndCustomIdx.w);
     const uint geomFlags = asuint(probeParams.roughnessAndGeomFlags.y);
+    const uint portalIndexField = asuint(probeParams.roughnessAndGeomFlags.z);
     float3 emis = (float3)0.0;
     float4 subsurface = (float4)0.0;
 
-    applySurfaceStain(
-        probeParams.posAndLod.xyz,
-        probeParams.normalAndCustomIdx.xyz,
-        instCustomIdx,
-        geomFlags,
-        probeParams.posAndLod.w,
-        shadingNormal,
-        albedo,
-        metallic,
-        roughness,
-        subsurface,
-        emis);
+    const bool enableWetReflections = (probeParams.shadingNormalAndPad.w > 0.5);
+
+    if (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] != 0u &&
+        surfaceStainCanReceive(instCustomIdx, geomFlags, portalIndexField))
+    {
+        const uint stainObjectId = surfaceStainUnpackObjectId(portalIndexField);
+        if (stainObjectId != 0u)
+        {
+            float3 localPos;
+            float3 localNormal;
+            float3 unusedVel;
+            if (surfaceStainWorldToLocal(
+                    probeParams.model,
+                    probeParams.posAndLod.xyz,
+                    probeParams.normalAndCustomIdx.xyz,
+                    (float3)0.0,
+                    localPos,
+                    localNormal,
+                    unusedVel))
+            {
+                applySurfaceStainSpace(
+                    localPos,
+                    localNormal,
+                    probeParams.normalAndCustomIdx.xyz,
+                    stainObjectId,
+                    probeParams.posAndLod.w,
+                    enableWetReflections,
+                    shadingNormal,
+                    albedo,
+                    metallic,
+                    roughness,
+                    subsurface,
+                    emis);
+            }
+        }
+        else
+        {
+            applySurfaceStainSpace(
+                probeParams.posAndLod.xyz,
+                probeParams.normalAndCustomIdx.xyz,
+                probeParams.normalAndCustomIdx.xyz,
+                0u,
+                probeParams.posAndLod.w,
+                enableWetReflections,
+                shadingNormal,
+                albedo,
+                metallic,
+                roughness,
+                subsurface,
+                emis);
+        }
+    }
 
     probeOut[0] = float4(albedo, metallic);
     probeOut[1] = float4(roughness, emis);

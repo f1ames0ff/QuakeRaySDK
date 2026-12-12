@@ -17,6 +17,8 @@
 
 #include "EditorApp.h"
 #include "EditorGui.h"
+
+#include <qray/effects_policy.h>
 #include "EditorLightSelection.h"
 #include "EditorSession.h"
 #include "EditorSpatial.h"
@@ -2530,10 +2532,8 @@ void DrawGlobalCloudsControls(EditorRenderSettings &s, const EditorRenderSetting
 void DrawGlobalTonemapSection(EditorRenderSettings &s, const EditorRenderSettings &b)
 {
     EditorGuiSectionHeader("Tonemap & Exposure");
-    static constexpr const char *kTonemapModes[] = {
-        "Linear (Off)", "Filmic Reinhard", "Reinhard RGB", "ACES Filmic", "AgX"
-    };
-    DrawComboSettingRow("rt_tonemap", &s.tonemapType, b.tonemapType, kTonemapModes, 5);
+    const char *const *tonemapModes = qrGetTonemapEngineLabels();
+    DrawComboSettingRow("rt_tonemap", &s.tonemapType, b.tonemapType, tonemapModes, QR_TONEMAP_MENU_COUNT);
     DrawBoolSettingRow("rt_auto_exposure", &s.autoExposure, b.autoExposure);
     const FloatSettingRow rows[] = {
         { "rt_exposure_bias", &s.exposureBias, b.exposureBias, -4.0f, 4.0f, "%.2f" },
@@ -2583,21 +2583,20 @@ void DrawGlobalAtmosphereSection(EditorRenderSettings &s, const EditorRenderSett
     DrawComboSettingRow("rt_sky_godrays_quality", &s.godRaysQuality, b.godRaysQuality,
                         kGodrayQuality, 5);
 
-    static constexpr const char *kVolItems[] = { "off", "simple", "volumetric" };
-    DrawComboSettingRow("rt_volume_type", &s.volumeType, b.volumeType, kVolItems, 3);
-
-    const FloatSettingRow volRows[] = {
-        { "rt_volume_scatter", &s.volumeScatter, b.volumeScatter, 0.0f, 2.0f, "%.2f" },
-        { "rt_volume_ambient", &s.volumeAmbient, b.volumeAmbient, 0.0f, 8.0f, "%.2f" },
-        { "rt_volume_far", &s.volumeFar, b.volumeFar, 0.0f, 4000.0f, "%.0f" },
-    };
-    DrawFloatSettingRows(volRows, std::size(volRows));
-
-    DrawColorSettingRow("fog_color", s.fogColor, b.fogColor);
-    const FloatSettingRow fogRows[] = {
-        { "fog_density", &s.fogDensity, b.fogDensity, 0.0f, 4.0f, "%.3f" },
-    };
-    DrawFloatSettingRows(fogRows, std::size(fogRows));
+    const bool wasFogEnabled = s.fogEnabled;
+    DrawBoolSettingRow("fog", &s.fogEnabled, b.fogEnabled);
+    if (!wasFogEnabled && s.fogEnabled && s.fogDensity <= 0.0f)
+    {
+        s.fogDensity = 0.08f;
+    }
+    if (s.fogEnabled)
+    {
+        DrawColorSettingRow("fog_color", s.fogColor, b.fogColor);
+        const FloatSettingRow fogRows[] = {
+            { "fog_density", &s.fogDensity, b.fogDensity, 0.0f, 1.0f, "%.3f" },
+        };
+        DrawFloatSettingRows(fogRows, std::size(fogRows));
+    }
 
     DrawGlobalTonemapSection(s, b);
 }
@@ -2631,14 +2630,17 @@ void EditorApp::ApplyBaselineCapture()
     m_baselineEmitterOverrides = m_emitterLightOverrides;
     m_baselineParticleEmitters = m_runtime.particleEmitters;
     m_baselineVectorFields = m_runtime.vectorFields;
+    m_physics.baselinePresets = m_physics.activePresets;
+    m_baselineDecorations = m_runtime.decorations;
 }
 
 bool EditorApp::HasUnsavedEditorChanges() const
 {
     return m_sceneLoaded &&
            (m_sessionDirty || !m_touchedMaterials.empty() || m_levelTouched ||
-            HasUnsavedSystemSettings() ||
-            (!m_levelFingerprint.empty() && LevelFingerprint() != m_levelFingerprint));
+            m_modelsTouched || HasUnsavedSystemSettings() || HasUnsavedDismemberChanges() ||
+            (!m_levelFingerprint.empty() && LevelFingerprint() != m_levelFingerprint) ||
+            (!m_modelsFingerprint.empty() && ModelsFingerprint() != m_modelsFingerprint));
 }
 
 void EditorApp::InitEditorSessionMode()
@@ -2673,6 +2675,11 @@ void EditorApp::InitEditorSessionMode()
         { "Render", EditorMode::Material, 3 },
         { "Particles", EditorMode::Particles, 0 },
         { "VFX", EditorMode::Particles, 0 },
+        { "Physics", EditorMode::Physics, 0 },
+        { "Dismember", EditorMode::Physics, 0 },
+        { "Decorations", EditorMode::Decorations, 0 },
+        { "Props", EditorMode::Decorations, 0 },
+        { "ModelsLayer", EditorMode::Decorations, 0 },
     };
 
     m_choosingMode = false;
@@ -2697,7 +2704,11 @@ void EditorApp::InitEditorSessionMode()
         {
             m_particleTab = spec.tabIndex;
         }
-        else
+        else if (spec.mode == EditorMode::Physics)
+        {
+            EnsurePhysicsPreviewReady();
+        }
+        else if (spec.mode == EditorMode::Material)
         {
             m_materialTab = spec.tabIndex;
         }
@@ -2714,8 +2725,26 @@ void EditorApp::StartEditorMode(EditorMode mode)
     m_customCloning = -1;
     m_placingSun = false;
     m_effectPlacing = false;
+    m_physics.clickToCutMode = false;
+    m_decorPlacing = false;
     FinishEffectGizmoDrag(false);
+    FinishPhysicsGizmoDrag(false);
     FinishLocalVolumeGizmoDrag(false);
+    if (mode == EditorMode::Physics)
+    {
+        EnsurePhysicsPreviewReady();
+    }
+    FinishDecorationGizmoDrag(false);
+    FinishDecorationGrab(false);
+    if (m_sceneLoaded && m_decorationsChanged)
+    {
+        m_decorationsChanged = false;
+        const uint8_t *pal = m_palette.size() >= 768 ? m_palette.data() : nullptr;
+        m_runtime.RebuildDecorationSceneGeometry(m_instance, m_assets, pal, &m_materialsDocument,
+                                                 &m_baseMaterialsDocument);
+        SyncNewDecorationMaterialsToBaseline();
+        m_materialsChanged = true;
+    }
     if (m_sceneLoaded && m_materialsChanged)
     {
         m_materialsChanged = false;
@@ -2737,8 +2766,11 @@ void EditorApp::BackToChooser()
     m_customCloning = -1;
     m_placingSun = false;
     m_effectPlacing = false;
+    m_decorPlacing = false;
     FinishEffectGizmoDrag(false);
     FinishLocalVolumeGizmoDrag(false);
+    FinishDecorationGizmoDrag(false);
+    FinishDecorationGrab(false);
     m_choosingMode = true;
     SetCursorMode(true);
 }
@@ -2747,6 +2779,11 @@ bool EditorApp::CancelActivePlacementOrDialog()
 {
     if (CancelAiTextureGeneratorDialog())
     {
+        return true;
+    }
+    if (m_decorBrowseOpen)
+    {
+        m_decorBrowseOpen = false;
         return true;
     }
     if (m_openLevelDialog)
@@ -2764,7 +2801,8 @@ bool EditorApp::CancelActivePlacementOrDialog()
         RequestEditorExit();
         return true;
     }
-    if (m_placingSun || m_customPlacing || m_customCloning >= 0 || m_effectPlacing)
+    if (m_placingSun || m_customPlacing || m_customCloning >= 0 || m_effectPlacing ||
+        m_physics.clickToCutMode || m_decorPlacing)
     {
         if (m_placingSun)
         {
@@ -2774,6 +2812,8 @@ bool EditorApp::CancelActivePlacementOrDialog()
         m_customPlacing = false;
         m_customCloning = -1;
         m_effectPlacing = false;
+        m_physics.clickToCutMode = false;
+        m_decorPlacing = false;
         SetCursorMode(true);
         return true;
     }
@@ -2793,13 +2833,17 @@ bool EditorApp::HandleEditorModeKeyDown(int key)
         return true;
     }
     if (m_gizmoDragging || m_grabDragging || m_effectGizmoDragging ||
-        m_localVolumeGizmoDragging || m_particleGizmo.dragging)
+        m_localVolumeGizmoDragging || m_particleGizmo.dragging || m_physics.gizmo.IsDragging() ||
+        m_decorGizmoDragging || m_decorGrabDragging)
     {
         FinishGizmoDrag(false);
         FinishLightGrab(false);
         FinishEffectGizmoDrag(false);
         FinishLocalVolumeGizmoDrag(false);
         FinishParticleGizmoDrag(false);
+        FinishPhysicsGizmoDrag(false);
+        FinishDecorationGizmoDrag(false);
+        FinishDecorationGrab(false);
     }
     else if (!m_textureBrowserMaterial.empty())
     {
@@ -3170,7 +3214,8 @@ void EditorApp::DrawLightEditorViewportExtras()
                           { cam, m_selectedLight, &m_selectedLights, hoverMap, m_hoverLight,
                             false, project, false });
     const bool centerActive =
-        !HasMultiLightSelection() && (m_hoverGizmoPart == GizmoPart::Center || m_grabDragging);
+        !HasMultiLightSelection() &&
+        (m_hoverGizmoPart == GizmoPart::Center || m_grabDragging);
     DrawViewportLightList(draw, m_customLights,
                           { cam, m_selectedCustomLight, &m_selectedCustomLights, hoverCustom,
                             m_hoverCustomLight, true, project, centerActive });
@@ -3444,6 +3489,39 @@ void EditorApp::DrawFileMenu()
     ImGui::EndMenu();
 }
 
+void EditorApp::DrawEditMenu()
+{
+    if (!ImGui::BeginMenu("Edit"))
+    {
+        return;
+    }
+
+    const bool canUndo = m_sceneLoaded && m_undoHistory.CanUndo();
+    const bool canRedo = m_sceneLoaded && m_undoHistory.CanRedo();
+    const std::string &undoWhat = m_undoHistory.NextUndoLabel();
+    const std::string &redoWhat = m_undoHistory.NextRedoLabel();
+
+    const std::string undoLabel =
+        canUndo ? ("Undo " + (undoWhat.empty() ? std::string("Step") : undoWhat) + " (" +
+                   std::to_string(m_undoHistory.UndoCount()) + ")")
+                : std::string("Undo");
+    if (ImGui::MenuItem(undoLabel.c_str(), "Ctrl+Z", false, canUndo))
+    {
+        RequestUndo();
+    }
+
+    const std::string redoLabel =
+        canRedo ? ("Redo " + (redoWhat.empty() ? std::string("Step") : redoWhat) + " (" +
+                   std::to_string(m_undoHistory.RedoCount()) + ")")
+                : std::string("Redo");
+    if (ImGui::MenuItem(redoLabel.c_str(), "Ctrl+Shift+Z", false, canRedo))
+    {
+        RequestRedo();
+    }
+
+    ImGui::EndMenu();
+}
+
 void EditorApp::DrawModeMenu()
 {
     if (!ImGui::BeginMenu("Mode"))
@@ -3461,6 +3539,8 @@ void EditorApp::DrawModeMenu()
         { "Light Editor", EditorMode::Light },
         { "Effects Editor", EditorMode::Effects },
         { "Particles & VFX", EditorMode::Particles },
+        { "Physics Editor", EditorMode::Physics },
+        { "Models Editor", EditorMode::Decorations },
     };
     for (const ModeMenuEntry &entry : kEntries)
     {
@@ -3553,6 +3633,7 @@ void EditorApp::DrawMainMenuBar()
 
     m_menuBarBottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
     DrawFileMenu();
+    DrawEditMenu();
     DrawModeMenu();
     DrawViewMenu();
     DrawMenuBarStatus();
@@ -3985,6 +4066,14 @@ void EditorApp::DrawEditorOverlay(float deltaSeconds)
         {
             DrawEffectsEditorPanel();
         }
+        else if (m_editorMode == EditorMode::Physics)
+        {
+            DrawPhysicsEditorPanel();
+        }
+        else if (m_editorMode == EditorMode::Decorations)
+        {
+            DrawDecorationsEditorPanel();
+        }
         else
         {
             DrawParticleEditorPanel();
@@ -3997,24 +4086,28 @@ void EditorApp::DrawEditorOverlay(float deltaSeconds)
 
     DrawTextureBrowser();
     DrawAiTextureGeneratorDialog();
+    DrawDecorationBrowseDialog();
 }
 
 void EditorApp::DrawModeChooser()
 {
     EditorGuiBackdrop(float(m_clientWidth), float(m_clientHeight), 0.52f);
     static constexpr const char *kButtons[] = {
-        "Material Editor", "Light Editor", "Effects Editor", "Particles & VFX", "Exit",
+        "Material Editor", "Light Editor", "Effects Editor", "Particles & VFX",
+        "Physics Editor",  "Models Editor", "Exit",
     };
     static constexpr const char *kDescs[] = {
         "Edit texture overrides, PBR parameters, is_light emission and DTAL system cvars.",
         "Inspect entity lights, place custom spotlights/lights and adjust sky & sun.",
         "Author 3D heat haze boxes (lava pools), plumes, and screen post-processing effects.",
         "Author GPU physics particles, surface burst presets, and 3D vector fields.",
+        "Author bounded dismemberment cut planes and preview ragdoll piece separation.",
+        "Place custom 3D models & props, animate natively, and link lights (qray.models.yaml).",
         "Quit QuakeRay Editor (prompts if there are unsaved session changes).",
     };
     const int32_t choice = EditorGuiDialogVertical(
         "##ModeChooser", "QuakeRay Editor", "Choose the editor to run on this level (Esc closes).",
-        kButtons, kDescs, 5);
+        kButtons, kDescs, 7);
     if (choice == 0)
     {
         StartEditorMode(EditorMode::Material);
@@ -4033,6 +4126,14 @@ void EditorApp::DrawModeChooser()
     }
     else if (choice == 4)
     {
+        StartEditorMode(EditorMode::Physics);
+    }
+    else if (choice == 5)
+    {
+        StartEditorMode(EditorMode::Decorations);
+    }
+    else if (choice == 6)
+    {
         RequestEditorExit();
     }
 }
@@ -4043,6 +4144,11 @@ void EditorApp::DrawPanelActionBar(bool isLightEditor)
     if (!m_levelTouched && LevelFingerprint() != m_levelFingerprint)
     {
         m_levelTouched = true;
+        m_sessionDirty = true;
+    }
+    if (!m_modelsTouched && ModelsFingerprint() != m_modelsFingerprint)
+    {
+        m_modelsTouched = true;
         m_sessionDirty = true;
     }
 

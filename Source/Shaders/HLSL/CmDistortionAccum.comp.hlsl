@@ -63,6 +63,69 @@ float distAccumReadMaxNonWeaponDepth(const int2 fieldPix, const int2 renderSize)
     return maxWeapon >= 0.0 ? maxWeapon : (globalUniform.rayLength * 2.0);
 }
 
+bool distPrimitiveMayHitRay(const ShDistortionPrimitive p, const float3 rayOrigin, const float3 rayDir)
+{
+    const uint pType = uint(p.params1.x + 0.5);
+    if (pType == DISTORTION_TYPE_HEAT_HAZE)
+    {
+        const float3 worldUp = distSafeNormalize(globalUniform.worldUpVector.xyz, float3(0.0, 0.0, 1.0));
+        const float3 upAxis = distSafeNormalize(p.axisHeight.xyz, worldUp);
+        const float radius = max(p.posRadius.w, 1e-3);
+        const float halfHeight = 0.5 * max(p.axisHeight.w, 0.0);
+        const float3 center = p.posRadius.xyz + upAxis * halfHeight;
+        const float boundR = radius + halfHeight;
+        const float3 oc = rayOrigin - center;
+        const float b = dot(oc, rayDir);
+        const float c = dot(oc, oc) - boundR * boundR;
+        const float disc = b * b - c;
+        return (disc > 0.0) && ((-b + sqrt(disc)) > 0.02);
+    }
+    if (pType == DISTORTION_TYPE_HEAT_BOX)
+    {
+        const float3 boxCenter = p.posRadius.xyz;
+        const float3 halfExtents = max(p.axisHeight.xyz, (float3)1e-3);
+        const float3 invDir = float3(
+            abs(rayDir.x) > 1e-6 ? (1.0 / rayDir.x) : 1e6,
+            abs(rayDir.y) > 1e-6 ? (1.0 / rayDir.y) : 1e6,
+            abs(rayDir.z) > 1e-6 ? (1.0 / rayDir.z) : 1e6);
+        const float3 t0 = ((boxCenter - halfExtents) - rayOrigin) * invDir;
+        const float3 t1 = ((boxCenter + halfExtents) - rayOrigin) * invDir;
+        const float3 tMin = min(t0, t1);
+        const float3 tMax = max(t0, t1);
+        const float tBoxEnter = max(max(tMin.x, tMin.y), tMin.z);
+        const float tBoxExit = min(min(tMax.x, tMax.y), tMax.z);
+        return tBoxExit > max(tBoxEnter, 0.02);
+    }
+    if (pType == DISTORTION_TYPE_SHOCKWAVE)
+    {
+        const float radius = max(p.posRadius.w, 1e-3);
+        const float thickness = p.axisHeight.w > 1e-4 ? p.axisHeight.w : max(radius * 0.25, 0.15);
+        const float rOuter = radius + 0.5 * thickness;
+        const float3 oc = rayOrigin - p.posRadius.xyz;
+        const float ocSq = dot(oc, oc);
+        const float rInside = rOuter * 1.15;
+        if (ocSq < rInside * rInside)
+        {
+            return true;
+        }
+        const float b = dot(oc, rayDir);
+        const float disc = b * b - (ocSq - rOuter * rOuter);
+        return (disc > 0.0) && ((-b + sqrt(disc)) > 0.0);
+    }
+    if (pType == DISTORTION_TYPE_VORTEX)
+    {
+        const float radius = max(p.posRadius.w, 1e-3);
+        const float height = max(p.axisHeight.w, 0.0);
+        const float halfH = height > 1e-4 ? 0.5 * height : radius;
+        const float boundR = height > 1e-4 ? length(float2(radius, halfH)) : radius;
+        const float3 oc = rayOrigin - p.posRadius.xyz;
+        const float b = dot(oc, rayDir);
+        const float disc = b * b - (dot(oc, oc) - boundR * boundR);
+        return (disc > 0.0) && ((-b + sqrt(disc)) > 0.0);
+    }
+    return true;
+}
+
 [numthreads(16, 16, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
@@ -80,10 +143,32 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         max((int)distortionParams.screenInfo.x, max((int)globalUniform.renderWidth, 1)),
         max((int)distortionParams.screenInfo.y, max((int)globalUniform.renderHeight, 1)));
     const float2 uv = (float2(fieldPix) + 0.5) / float2(fieldWidth, fieldHeight);
-    const float sceneDepth = distAccumReadMaxNonWeaponDepth(fieldPix, renderSize);
-
     const float3 rayOrigin = globalUniform.cameraPosition.xyz;
     const float3 rayDir = distSafeNormalize(getRayDir(uv), float3(0.0, 0.0, -1.0));
+    const uint count = min(distortionParams.counts.x, DISTORTION_MAX_PRIMITIVES);
+    const uint quality = distortionParams.counts.y;
+
+    bool anyHit = (distortionParams.waves0.x * distortionParams.waves0.w > 0.0);
+    if (!anyHit)
+    {
+        for (uint i = 0u; i < count; ++i)
+        {
+            if (distPrimitiveMayHitRay(distortionPrimitives[i], rayOrigin, rayDir))
+            {
+                anyHit = true;
+                break;
+            }
+        }
+    }
+
+    if (!anyHit)
+    {
+        distortionFieldOut[fieldPix] = (float4)0.0;
+        return;
+    }
+
+    const float sceneDepth = distAccumReadMaxNonWeaponDepth(fieldPix, renderSize);
+
     const float3 camRight = distSafeNormalize(getColumn(globalUniform.invView, 0).xyz, float3(1.0, 0.0, 0.0));
     const float3 camUp = distSafeNormalize(getColumn(globalUniform.invView, 1).xyz, float3(0.0, 1.0, 0.0));
     const float aspect = float(renderSize.x) / float(max(renderSize.y, 1));
@@ -91,9 +176,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     float2 uvOffset = (float2)0.0;
     float dispersion = 0.0;
     float rimHighlight = 0.0;
-
-    const uint count = min(distortionParams.counts.x, DISTORTION_MAX_PRIMITIVES);
-    const uint quality = distortionParams.counts.y;
 
     for (uint i = 0u; i < count; ++i)
     {

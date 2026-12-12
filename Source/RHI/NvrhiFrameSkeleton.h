@@ -25,6 +25,7 @@
 
 #include <nvrhi/vulkan.h>
 
+#include <qray/effects_policy.h>
 #include <qray/qray.h>
 #include <qray/gpu_context.h>
 
@@ -35,6 +36,7 @@
 #include "../VolumetricSmoke.h"
 #include "RhiCloudsPass.h"
 #include "RhiGpuParticlePass.h"
+#include "RhiLightShaftVolumePass.h"
 #include "RhiProceduralSkyPass.h"
 #include "RhiRtGodRaysPass.h"
 #include "RhiRtPrimaryPass.h"
@@ -52,13 +54,13 @@ class RhiDecalPass;
 class RhiDistortionPass;
 class RhiFsrPass;
 class RhiLensFlarePass;
+class RhiLiquidWavePass;
 class RhiMotionBlurPass;
 class RhiPostEffectPass;
 class RhiRasterOverlayPass;
 class RhiRasterSkyPass;
 class RhiRtComposePass;
 class RhiRtDirectPass;
-class RhiLightShaftVolumePass;
 class RhiVolumetricSmokePass;
 class RhiRtGodRaysPass;
 class RhiRtIndirectPass;
@@ -215,6 +217,17 @@ public:
             float dt = 0.0f;
         } surfaceStains;
 
+        struct LiquidWaves
+        {
+            const QrLiquidWaveImpulseInfo *pCpuImpulses = nullptr;
+            uint32_t cpuImpulseCount = 0u;
+            float sceneUp[3] = { 0.0f, 0.0f, 1.0f };
+            float cameraPos[3] = {};
+            bool hasCameraPos = false;
+            float dt = 0.0f;
+            float simTime = 0.0f;
+        } liquidWaves;
+
         // -- rasterized geometry buffers (sky, world overlay, particle points, UI) --
         const RasterizedDataCollector::DrawInfo *swapchainDraws = nullptr;
         uint32_t swapchainDrawCount = 0;
@@ -272,6 +285,9 @@ public:
             float lightShaftHistoryWeight = 0.85f;
             bool lightShaftTemporal = true;
             bool lightShaftSun = false;
+            bool levelFogActive = false;
+            float levelFogDensity = 0.0f;
+            float levelFogColor[3] = { 1.0f, 1.0f, 1.0f };
             uint32_t lightShaftDebug = 0;
             uint32_t lightShaftRayBudget = 1048576;
             uint32_t lightShaftSteps = 8;
@@ -360,20 +376,21 @@ public:
         // copies them (VulkanDevice.cpp:1051-1059): the bias is authoritative (the game clamps it),
         // the contrast is clamped in the engine. They feed the traced mode's host-only
         // exposure-parameter write; the raster mode's neutral stand-in does not use them.
-        float exposureBias = 0.0f;
-        float tonemapPower = 1.0f;
-        uint32_t tonemapType = 1;
+        float exposureBias = QR_DEFAULT_EXPOSURE_BIAS;
+        float tonemapPower = QR_DEFAULT_TONEMAP_POWER;
+        uint32_t tonemapType = QR_TONEMAP_MODE_SDR;
         QrDrawFrameTonemappingParams exposureParams = {
-            -12.0f, 8.0f, 20.0f,
-            0.0f, 1.0f, 0.35f, 0.35f,
-            1.0f, 0.5f, 25.0f, 85.0f,
-            0.05f, 16.0f,
-            1
+            -12.0f, 8.0f, QR_DEFAULT_TONEMAP_WHITE_POINT,
+            QR_DEFAULT_EXPOSURE_BIAS, QR_DEFAULT_TONEMAP_POWER,
+            QR_DEFAULT_TONEMAP_DESAT, QR_DEFAULT_TONEMAP_CHROMA,
+            1.0f, 0.5f, QR_DEFAULT_EXPOSURE_LOW_PERCENTILE, QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE,
+            QR_DEFAULT_EXPOSURE_MIN_LUMINANCE, QR_DEFAULT_EXPOSURE_MAX_LUMINANCE,
+            QR_TONEMAP_MODE_SDR
         };
         bool disableEyeAdaptation = false;
         QrHdrDisplayMode hdrDisplayMode = QR_HDR_DISPLAY_MODE_OFF;
-        float hdrPeakBrightnessNits = 1000.0f;
-        float hdrPaperWhiteNits = 200.0f;
+        float hdrPeakBrightnessNits = QR_DEFAULT_HDR_PEAK_NITS;
+        float hdrPaperWhiteNits = QR_DEFAULT_HDR_PAPER_WHITE;
 
         // -- the acceleration-structure stream --
 
@@ -507,6 +524,7 @@ public:
     void SetVolumetricSmokePass(RhiVolumetricSmokePass *pPass) { volumetricSmokePass = pPass; }
     void SetGpuParticlePass(RhiGpuParticlePass *pPass) { gpuParticlePass = pPass; }
     void SetSurfaceStainPass(RhiSurfaceStainPass *pPass) { surfaceStainPass = pPass; }
+    void SetLiquidWavePass(RhiLiquidWavePass *pPass) { liquidWavePass = pPass; }
     void SetDistortionPass(RhiDistortionPass *pPass) { distortionPass = pPass; }
     void SetLensFlarePass(RhiLensFlarePass *pPass) { lensFlarePass = pPass; }
     void SetMotionBlurPass(RhiMotionBlurPass *pPass) { motionBlurPass = pPass; }
@@ -567,6 +585,7 @@ public:
     bool GetGpuTimings(float *pFrameMs, float *pPassMs) const;
     bool GetInternalIdTech8GpuTimings(float *pLightGridMs, float *pLightVolumeMs, float *pFroxelsMs) const;
     void FillIdTech8GpuTimings(QrIdTech8GpuTimings &outTimings) const;
+    void FillComposePostGpuTimings(QrComposePostGpuTimings &outTimings) const;
 
 private:
     static nvrhi::Format ConvertSurfaceFormat(VkFormat format);
@@ -617,6 +636,7 @@ private:
 
     bool UpdateLightShaftHistoryValid(const ShGlobalUniform *pUniform, bool temporalEnabled, float outPrevCamera[4]);
     bool TryRenderGodRaysShadowMap(nvrhi::ICommandList *pCommandList,
+                                   uint32_t frameIndex,
                                    const SkyFrameInputs::GodRays &godRays,
                                    const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
                                    float shadowMapVP[16],
@@ -814,6 +834,8 @@ private:
     RhiVolumetricSmokePass *volumetricSmokePass = nullptr;
     RhiGpuParticlePass *gpuParticlePass = nullptr;
     RhiSurfaceStainPass *surfaceStainPass = nullptr;
+    RhiLiquidWavePass *liquidWavePass = nullptr;
+    std::vector<LiquidWakeMoverBounds> wakeMoversScratch;
 
     bool UseVolumetricSmoke(const SkyFrameInputs &sky) const;
     void AssignSmokeToAccelStructs(const SkyFrameInputs &sky);
@@ -827,6 +849,8 @@ private:
                                         const ShGlobalUniform *pUniform);
     void RecordGpuParticleSimulation(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                      const SkyFrameInputs &sky, bool tracedFrame);
+    void RecordLiquidWaveUpdate(nvrhi::ICommandList *commandList, uint32_t frameIndex,
+                                const SkyFrameInputs &sky, bool tracedFrame);
     void RecordSurfaceStainUpdate(nvrhi::ICommandList *commandList, uint32_t frameIndex,
                                   const SkyFrameInputs &sky, bool tracedFrame);
     void RecordTracedPreprocessAndStains(nvrhi::ICommandList *commandList, uint32_t frameIndex,
@@ -866,6 +890,8 @@ private:
     bool previousFrameUiOnly = true;
     bool pendingHistoryReset = true;
     bool previousFilterEnabled = false;
+    bool previousSdrLightingActive = false;
+    bool hasTrackedSdrLighting = false;
 
     // The frame mode of the whole run: which chain Render records into ALBEDO. The host hard-wires
     // it to Traced (VulkanDevice_Init.cpp) and it does not change while the skeleton lives.
@@ -974,6 +1000,13 @@ private:
         INTERNAL_GPU_PASS_SSDO_TRACE = rhi::IDTECH8_TIMER_SSDO_TRACE,
         INTERNAL_GPU_PASS_SSDO_DENOISE = rhi::IDTECH8_TIMER_SSDO_DENOISE,
         INTERNAL_GPU_PASS_FROXELS = rhi::IDTECH8_TIMER_FROXELS,
+        INTERNAL_GPU_PASS_COMPOSE_TEMPORAL = rhi::IDTECH8_TIMER_COMPOSE_TEMPORAL,
+        INTERNAL_GPU_PASS_COMPOSE_ATROUS = rhi::IDTECH8_TIMER_COMPOSE_ATROUS,
+        INTERNAL_GPU_PASS_COMPOSE_OVERLAY = rhi::IDTECH8_TIMER_COMPOSE_OVERLAY,
+        INTERNAL_GPU_PASS_COMPOSE_OPTICAL = rhi::IDTECH8_TIMER_COMPOSE_OPTICAL,
+        INTERNAL_GPU_PASS_COMPOSE_FLARE = rhi::IDTECH8_TIMER_COMPOSE_FLARE,
+        INTERNAL_GPU_PASS_POST_FINISH = rhi::IDTECH8_TIMER_POST_FINISH,
+        INTERNAL_GPU_PASS_POST_COPY = rhi::IDTECH8_TIMER_POST_COPY,
         INTERNAL_GPU_PASS_COUNT = rhi::IDTECH8_TIMER_COUNT
     };
 
@@ -992,7 +1025,8 @@ private:
     void ResetPublicGpuTimers(uint32_t frameIndex, nvrhi::ITimerQuery *frameQuery, uint32_t recordedPasses);
     void ReadAndResetInternalGpuTimers(uint32_t frameIndex, bool complete);
     bool ShouldResetHistory(const SkyFrameInputs &sky, bool &outFilterEnabled, bool &outResetWorldCaches) const;
-    void UpdateHistoryTracking(bool renderUiOnly, bool filterEnabledNow);
+    void UpdateHistoryTracking(const SkyFrameInputs &sky, bool filterEnabledNow);
+    void MaybeInvalidateProceduralSkyForSdrChange(const ShGlobalUniform *pUniform);
     static QrCpuPassIndex CpuPassForGpuPass(uint32_t pass);
     void ReadGpuTimings(uint32_t frameIndex);
     void BeginGpuPass(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, uint32_t pass);
@@ -1036,6 +1070,14 @@ private:
                                           const SkyFrameInputs &sky, const ShGlobalUniform *pUniform,
                                           bool filterEnabled);
     void ReleaseLightShaftTargetsIfIdle(bool active, bool forceRelease);
+    void ResetIdleLightShaftVolume(RhiRtGodRaysPass::Params &godRaysParams);
+    void DispatchLightShaftFroxelVolume(nvrhi::ICommandList *pCommandList,
+                                        uint32_t frameIndex,
+                                        const ShGlobalUniform *pUniform,
+                                        const RhiLightShaftVolumePass::VolumeRenderInputs &volumeInputs,
+                                        bool froxelsMatchVolume,
+                                        bool &outFroxelsDispatched,
+                                        bool &outRendered);
     void RecordProceduralSkyPasses(nvrhi::ICommandList *pCommandList,
                                    uint32_t frameIndex,
                                    const ShGlobalUniform *pUniform,

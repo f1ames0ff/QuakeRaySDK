@@ -17,12 +17,16 @@
 
 #include "ASManager.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 
 #include "Utils.h"
 #include "Generated/ShaderCommonC.h"
 #include "CmdLabel.h"
+#include "Matrix.h"
+#include "WaterSmoothing.h"
 
 using namespace qray;
 
@@ -40,6 +44,8 @@ ASManager::ASManager(
     cmdManager(std::move(_cmdManager)),
     textureMgr(std::move(_textureManager)),
     geomInfoMgr(std::move(_geomInfoManager)),
+    instancedVertexFloor(MAX_STATIC_VERTEX_COUNT),
+    instancedIndexFloor(MAX_INDEXED_PRIMITIVE_COUNT * 3),
     descPool(VK_NULL_HANDLE),
     buffersDescSetLayout(VK_NULL_HANDLE),
     asDescSetLayout(VK_NULL_HANDLE)
@@ -65,6 +71,7 @@ ASManager::ASManager(
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         tlas[i] = std::make_unique<TLASComponent>(device, "TLAS main");
+        instancedFrameDraws[i].reserve(MAX_INSTANCED_GEOMETRIES_COUNT);
     }
 
     const uint32_t scratchOffsetAlignment = physDevice->GetASProperties().minAccelerationStructureScratchOffsetAlignment;
@@ -340,18 +347,21 @@ bool ASManager::SetupBLAS(BLASComponent &blas, const std::shared_ptr<VertexColle
     return true;
 }
 
+std::array<MaterialTextures, 3> ASManager::ResolveLayerMaterials(const QrLayeredMaterial &geomMaterial) const
+{
+    return {
+        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[0]),
+        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[1]),
+        textureMgr->GetMaterialTextures(geomMaterial.layerMaterials[2]),
+    };
+}
+
 uint32_t ASManager::AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
                                       bool waterNormalsPreSmoothed)
 {
     if (info.geomType == QR_GEOMETRY_TYPE_STATIC || info.geomType == QR_GEOMETRY_TYPE_STATIC_MOVABLE)
     {
-        MaterialTextures materials[] =
-        {
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[0]),
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[1]),
-            textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[2]),
-        };
-
+        const std::array<MaterialTextures, 3> materials = ResolveLayerMaterials(info.geomMaterial);
         return collectorStatic->AddGeometry(frameIndex, info, materials, waterNormalsPreSmoothed);
     }
 
@@ -359,10 +369,10 @@ uint32_t ASManager::AddStaticGeometry(uint32_t frameIndex, const QrGeometryUploa
     return UINT32_MAX;
 }
 
-uint32_t ASManager::AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
-                                       bool waterNormalsPreSmoothed)
+uint32_t ASManager::AddStaticLiquidGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                            LiquidWaveGeomSlotMeta &outSlotMeta)
 {
-    if (info.geomType == QR_GEOMETRY_TYPE_DYNAMIC)
+    if (info.geomType == QR_GEOMETRY_TYPE_STATIC)
     {
         MaterialTextures materials[] =
         {
@@ -371,6 +381,29 @@ uint32_t ASManager::AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUplo
             textureMgr->GetMaterialTextures(info.geomMaterial.layerMaterials[2]),
         };
 
+        return collectorStatic->AddStaticLiquidGeometry(frameIndex, info, materials, outSlotMeta);
+    }
+
+    assert(0);
+    return UINT32_MAX;
+}
+
+void ASManager::SetLiquidWaveBuildResult(LiquidWaveBuildResult &&result)
+{
+    collectorStatic->SetLiquidWaveBuildResult(std::move(result));
+}
+
+const LiquidWaveBuildResult &ASManager::GetLiquidWaveBuildResult() const
+{
+    return collectorStatic->GetLiquidWaveBuildResult();
+}
+
+uint32_t ASManager::AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                       bool waterNormalsPreSmoothed)
+{
+    if (info.geomType == QR_GEOMETRY_TYPE_DYNAMIC)
+    {
+        const std::array<MaterialTextures, 3> materials = ResolveLayerMaterials(info.geomMaterial);
         return collectorDynamic[frameIndex]->AddGeometry(frameIndex, info, materials, waterNormalsPreSmoothed);
     }
 
@@ -378,16 +411,46 @@ uint32_t ASManager::AddDynamicGeometry(uint32_t frameIndex, const QrGeometryUplo
     return UINT32_MAX;
 }
 
+bool ASManager::TryReserveDynamicGeometry(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &info,
+    const rhi::DynamicDirtyLocalBounds *precomputedBounds,
+    DynamicGeometryReservation &outReservation)
+{
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT && info.geomType == QR_GEOMETRY_TYPE_DYNAMIC)
+    {
+        return collectorDynamic[frameIndex]->TryReserveDynamicGeometry(
+            frameIndex, info, precomputedBounds, outReservation);
+    }
+
+    assert(0);
+    return false;
+}
+
+void ASManager::PopulateDynamicGeometry(
+    uint32_t frameIndex,
+    const QrGeometryUploadInfo &info,
+    std::span<const MaterialTextures, 3> materials,
+    const DynamicGeometryReservation &reservation,
+    bool waterNormalsPreSmoothed)
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    collectorDynamic[frameIndex]->PopulateDynamicGeometry(
+        frameIndex, info, materials, reservation, waterNormalsPreSmoothed);
+}
+
 void ASManager::ResetStaticGeometry()
 {
     collectorStatic->Reset();
     geomInfoMgr->ResetWithStatic();
+    ResetInstancedMeshes();
 }
 
 void ASManager::BeginStaticGeometry()
 {
     collectorStatic->Reset();
     geomInfoMgr->ResetWithStatic();
+    ResetInstancedMeshes();
 
     collectorStatic->BeginCollecting(true);
 }
@@ -450,6 +513,7 @@ void ASManager::BeginDynamicGeometry(VkCommandBuffer cmd, uint32_t frameIndex)
 
     collectorDynamic[frameIndex]->Reset();
     collectorDynamic[frameIndex]->BeginCollecting(false);
+    instancedFrameDraws[frameIndex].clear();
 }
 
 void ASManager::UpdateStaticMovableTransform(uint32_t simpleIndex, const QrUpdateTransformInfo &updateInfo)
@@ -840,4 +904,306 @@ VkDeviceSize ASManager::GetInstanceBufferSize() const
 uint32_t ASManager::GetStaticGeneration() const
 {
     return staticGeneration;
+}
+
+namespace
+{
+    uint32_t AlignInstancedUpBy3(uint32_t x)
+    {
+        return ((x + 2u) / 3u) * 3u;
+    }
+
+    void ComputeFlatInstancedNormals(const QrGeometryUploadInfo &info,
+                                     bool useIndices,
+                                     ASManager::PendingInstancedMeshUpload &upload)
+    {
+        const float normalSign =
+            (info.flags & QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT) != 0 ? -1.0f : 1.0f;
+        const uint32_t triCount = useIndices ? (info.indexCount / 3u) : (info.vertexCount / 3u);
+
+        for (uint32_t tri = 0; tri < triCount; tri++)
+        {
+            const uint32_t i0 = useIndices ? upload.indices[tri * 3u + 0u] : (tri * 3u + 0u);
+            const uint32_t i1 = useIndices ? upload.indices[tri * 3u + 1u] : (tri * 3u + 1u);
+            const uint32_t i2 = useIndices ? upload.indices[tri * 3u + 2u] : (tri * 3u + 2u);
+            if (i0 >= upload.vertices.size() || i1 >= upload.vertices.size() || i2 >= upload.vertices.size())
+            {
+                continue;
+            }
+
+            const float *p0 = upload.vertices[i0].position;
+            const float *p1 = upload.vertices[i1].position;
+            const float *p2 = upload.vertices[i2].position;
+            const float e1[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+            const float e2[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+            const float raw[3] = {
+                e1[1] * e2[2] - e1[2] * e2[1],
+                e1[2] * e2[0] - e1[0] * e2[2],
+                e1[0] * e2[1] - e1[1] * e2[0],
+            };
+            const float maxComp = std::max({ std::fabs(raw[0]), std::fabs(raw[1]), std::fabs(raw[2]) });
+            float n[3] = { 0.0f, 0.0f, 1.0f };
+            if (std::isfinite(raw[0]) && std::isfinite(raw[1]) && std::isfinite(raw[2]) && maxComp > 1.0e-20f)
+            {
+                const float s[3] = { raw[0] / maxComp, raw[1] / maxComp, raw[2] / maxComp };
+                const float invLen = 1.0f / std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+                n[0] = s[0] * invLen;
+                n[1] = s[1] * invLen;
+                n[2] = s[2] * invLen;
+            }
+            n[0] *= normalSign;
+            n[1] *= normalSign;
+            n[2] *= normalSign;
+
+            for (uint32_t vi : { i0, i1, i2 })
+            {
+                std::memcpy(upload.vertices[vi].normal, n, sizeof(n));
+            }
+        }
+    }
+}
+
+void ASManager::ResetInstancedMeshes()
+{
+    instancedMeshes.clear();
+    pendingInstancedUploads.clear();
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        instancedFrameDraws[i].clear();
+    }
+    instancedVertexFloor = MAX_STATIC_VERTEX_COUNT;
+    instancedIndexFloor = MAX_INDEXED_PRIMITIVE_COUNT * 3;
+    uint32_t nextGen = instancedGeneration.load(std::memory_order_relaxed) + 1;
+    if (nextGen == 0)
+    {
+        nextGen = 1;
+    }
+    instancedGeneration.store(nextGen, std::memory_order_release);
+    geomInfoMgr->ResetInstanced();
+}
+
+bool ASManager::CacheNewInstancedMesh(const QrGeometryUploadInfo &info, const InstancedMeshRecord **outRecord)
+{
+    const bool useIndices = info.indexCount != 0 && info.pIndices != nullptr;
+    const uint32_t alignVerts = AlignInstancedUpBy3(info.vertexCount);
+    const uint32_t alignInds = useIndices ? AlignInstancedUpBy3(info.indexCount) : 0u;
+
+    if (alignVerts > instancedVertexFloor ||
+        instancedVertexFloor - alignVerts < collectorStatic->GetCurrentVertexCount())
+    {
+        return false;
+    }
+    if (useIndices &&
+        (alignInds > instancedIndexFloor ||
+         instancedIndexFloor - alignInds < collectorStatic->GetCurrentIndexCount()))
+    {
+        return false;
+    }
+
+    instancedVertexFloor -= alignVerts;
+    instancedIndexFloor -= alignInds;
+
+    const VertexCollectorFilterTypeFlags geomFlags = VertexCollectorFilterTypeFlags_GetForGeometry(info);
+    const uint32_t generation = instancedGeneration.load(std::memory_order_relaxed);
+
+    PendingInstancedMeshUpload upload;
+    upload.meshKey = info.instancedMeshKey;
+    upload.baseVertex = instancedVertexFloor;
+    upload.baseIndex = useIndices ? instancedIndexFloor : UINT32_MAX;
+    upload.opaque = (geomFlags & VertexCollectorFilterTypeFlagBits::PT_OPAQUE) != 0;
+    upload.generation = generation;
+    upload.vertices.resize(info.vertexCount);
+    std::memcpy(upload.vertices.data(), info.pVertices, info.vertexCount * sizeof(ShVertex));
+    if (useIndices)
+    {
+        upload.indices.assign(info.pIndices, info.pIndices + info.indexCount);
+    }
+
+    if ((info.flags & (QR_GEOMETRY_UPLOAD_GENERATE_NORMALS_BIT |
+                       QR_GEOMETRY_UPLOAD_GENERATE_INVERTED_NORMALS_BIT)) != 0)
+    {
+        ComputeFlatInstancedNormals(info, useIndices, upload);
+    }
+
+    InstancedMeshRecord record;
+    record.meshKey = info.instancedMeshKey;
+    record.baseVertex = upload.baseVertex;
+    record.vertexCount = info.vertexCount;
+    record.baseIndex = upload.baseIndex;
+    record.indexCount = useIndices ? info.indexCount : UINT32_MAX;
+    record.opaque = upload.opaque;
+    record.generation = generation;
+    record.localMin[0] = upload.vertices[0].position[0];
+    record.localMin[1] = upload.vertices[0].position[1];
+    record.localMin[2] = upload.vertices[0].position[2];
+    record.localMax[0] = record.localMin[0];
+    record.localMax[1] = record.localMin[1];
+    record.localMax[2] = record.localMin[2];
+    for (const ShVertex &v : upload.vertices)
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            record.localMin[axis] = std::min(record.localMin[axis], v.position[axis]);
+            record.localMax[axis] = std::max(record.localMax[axis], v.position[axis]);
+        }
+    }
+
+    auto inserted = instancedMeshes.emplace(info.instancedMeshKey, record).first;
+    pendingInstancedUploads.push_back(std::move(upload));
+    *outRecord = &inserted->second;
+    return true;
+}
+
+bool ASManager::TryReserveInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                            bool allowCacheMiss,
+                                            InstancedGeometryReservation &outReservation)
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT ||
+        info.instancedMeshKey == 0 ||
+        info.geomType != QR_GEOMETRY_TYPE_DYNAMIC ||
+        (info.flags & QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT) != 0 ||
+        ShouldSmoothWaterGeometry(info) ||
+        info.vertexCount == 0 ||
+        instancedFrameDraws[frameIndex].size() >= MAX_INSTANCED_GEOMETRIES_COUNT)
+    {
+        return false;
+    }
+
+    const InstancedMeshRecord *pRecord = nullptr;
+    auto it = instancedMeshes.find(info.instancedMeshKey);
+    if (it != instancedMeshes.end())
+    {
+        pRecord = &it->second;
+    }
+    else if (!allowCacheMiss || !CacheNewInstancedMesh(info, &pRecord))
+    {
+        return false;
+    }
+
+    const InstancedMeshRecord &record = *pRecord;
+    const VertexCollectorFilterTypeFlags geomFlags = VertexCollectorFilterTypeFlags_GetForGeometry(info);
+    const uint32_t slotIndex = static_cast<uint32_t>(instancedFrameDraws[frameIndex].size());
+
+    if (!geomInfoMgr->TryReserveInstancedGeomInfo(frameIndex, info.uniqueID, slotIndex))
+    {
+        return false;
+    }
+
+    InstancedFrameDraw draw;
+    draw.meshKey = record.meshKey;
+    draw.slotIndex = slotIndex;
+    draw.filterFlags = geomFlags;
+    draw.transform = info.transform;
+    draw.baseVertex = record.baseVertex;
+    draw.baseIndex = record.baseIndex;
+    draw.vertexCount = record.vertexCount;
+    draw.indexCount = (record.baseIndex != UINT32_MAX) ? record.indexCount : 0u;
+    std::memcpy(draw.localMin, record.localMin, sizeof(draw.localMin));
+    std::memcpy(draw.localMax, record.localMax, sizeof(draw.localMax));
+    instancedFrameDraws[frameIndex].push_back(draw);
+
+    outReservation = {};
+    outReservation.instancedSlotIndex = slotIndex;
+    outReservation.geomFlags = geomFlags;
+    outReservation.baseVertex = record.baseVertex;
+    outReservation.baseIndex = record.baseIndex;
+    outReservation.vertexCount = record.vertexCount;
+    outReservation.indexCount = record.indexCount;
+    std::memcpy(outReservation.localMin, record.localMin, sizeof(record.localMin));
+    std::memcpy(outReservation.localMax, record.localMax, sizeof(record.localMax));
+    return true;
+}
+
+void ASManager::PopulateInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                          std::span<const MaterialTextures, 3> materials,
+                                          const InstancedGeometryReservation &reservation)
+{
+    ShGeometryInstance geomInfo = VertexCollector::BuildGeometryInstance(
+        info,
+        reservation.geomFlags,
+        materials,
+        reservation.baseVertex,
+        reservation.baseIndex,
+        reservation.vertexCount,
+        reservation.indexCount);
+    geomInfo.flags &= ~(GEOM_INST_FLAG_GENERATE_NORMALS | GEOM_INST_FLAG_INVERTED_NORMALS);
+    geomInfo.flags |= GEOM_INST_FLAG_IS_MOVABLE;
+
+    geomInfoMgr->PopulateInstancedGeomInfo(
+        frameIndex, info.uniqueID, reservation.instancedSlotIndex, geomInfo);
+}
+
+bool ASManager::TryAddInstancedGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                        bool allowCacheMiss,
+                                        float outLocalMin[3], float outLocalMax[3])
+{
+    InstancedGeometryReservation reservation = {};
+    if (!TryReserveInstancedGeometry(frameIndex, info, allowCacheMiss, reservation))
+    {
+        return false;
+    }
+
+    std::memcpy(outLocalMin, reservation.localMin, sizeof(reservation.localMin));
+    std::memcpy(outLocalMax, reservation.localMax, sizeof(reservation.localMax));
+
+    const std::array<MaterialTextures, 3> materials = ResolveLayerMaterials(info.geomMaterial);
+    PopulateInstancedGeometry(frameIndex, info, materials, reservation);
+    return true;
+}
+
+void ASManager::ConsumePendingInstancedMeshUploads(std::vector<PendingInstancedMeshUpload> &outUploads)
+{
+    outUploads.clear();
+    outUploads.swap(pendingInstancedUploads);
+}
+
+const std::vector<ASManager::InstancedFrameDraw> &ASManager::GetInstancedFrameDraws(uint32_t frameIndex) const
+{
+    static const std::vector<InstancedFrameDraw> emptyDraws;
+    return frameIndex < MAX_FRAMES_IN_FLIGHT ? instancedFrameDraws[frameIndex] : emptyDraws;
+}
+
+void ASManager::AppendInstancedShadowDrawInfos(
+    uint32_t frameIndex,
+    std::vector<VertexCollector::GeometryDrawInfo> &out) const
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT || collectorStatic == nullptr)
+    {
+        return;
+    }
+
+    const VkBuffer vertBuf = collectorStatic->GetVertexBuffer();
+    const VkBuffer idxBuf = collectorStatic->GetIndexBuffer();
+    if (vertBuf == VK_NULL_HANDLE || idxBuf == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    for (const InstancedFrameDraw &draw : instancedFrameDraws[frameIndex])
+    {
+        if ((draw.filterFlags & (VertexCollectorFilterTypeFlags)VertexCollectorFilterTypeFlagBits::PV_WORLD_2) != 0)
+        {
+            continue;
+        }
+
+        VertexCollector::GeometryDrawInfo info = {};
+        info.vertexBuffer = vertBuf;
+        info.indexBuffer = idxBuf;
+        info.baseVertex = draw.baseVertex;
+        info.firstIndex = (draw.baseIndex != UINT32_MAX) ? draw.baseIndex : 0u;
+        info.indexCount = (draw.baseIndex != UINT32_MAX) ? draw.indexCount : 0u;
+        info.vertexCount = draw.vertexCount;
+        Matrix::ToMat4Transposed(info.model, draw.transform);
+        out.push_back(info);
+    }
+}
+
+uint32_t ASManager::GetInstancedMeshCount() const
+{
+    return static_cast<uint32_t>(instancedMeshes.size());
+}
+
+uint32_t ASManager::GetInstancedGeneration() const
+{
+    return instancedGeneration.load(std::memory_order_acquire);
 }

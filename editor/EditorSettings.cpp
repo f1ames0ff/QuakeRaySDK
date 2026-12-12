@@ -375,24 +375,25 @@ void BuildEditorFrameParams(const EditorRenderSettings &settings, const float su
     out.tonemap.maxLogLuminance = settings.tonemapMaxLog;
     out.tonemap.luminanceWhitePoint = settings.tonemapWhite;
     out.tonemap.exposureBias = Clamp(settings.exposureBias, -8.0f, 8.0f);
-    out.tonemap.tonemapPower = 1.0f;
+    out.tonemap.tonemapPower = QR_DEFAULT_TONEMAP_POWER;
     out.tonemap.highlightDesaturation = settings.tonemapDesat;
     out.tonemap.chromaPreservation = settings.tonemapChroma;
     out.tonemap.exposureSpeedUp = 1.0f;
     out.tonemap.exposureSpeedDown = 0.5f;
-    out.tonemap.exposureLowPercentile = 25.0f;
-    out.tonemap.exposureHighPercentile = 85.0f;
-    out.tonemap.minAdaptedLuminance = 0.05f;
-    out.tonemap.maxAdaptedLuminance = 16.0f;
+    out.tonemap.exposureLowPercentile = QR_DEFAULT_EXPOSURE_LOW_PERCENTILE;
+    out.tonemap.exposureHighPercentile = QR_DEFAULT_EXPOSURE_HIGH_PERCENTILE;
+    out.tonemap.minAdaptedLuminance = QR_DEFAULT_EXPOSURE_MIN_LUMINANCE;
+    out.tonemap.maxAdaptedLuminance = QR_DEFAULT_EXPOSURE_MAX_LUMINANCE;
     out.tonemap.tonemapType = uint32_t(settings.tonemapType);
 
     PopulateVolumetricParams(settings, sunDirection, sunIntensity, skyFlatColor, out.volume);
 
+    const bool fogActive = settings.fogEnabled && settings.fogDensity > 0.0f;
     out.fog.color = { { settings.fogColor[0], settings.fogColor[1], settings.fogColor[2] } };
     // The game divides the worldspawn density by the 64 the classic renderer
     // scaled it with, so a mid-range 0.05 fades the distance instead of everything.
-    out.fog.density = settings.fogDensity > 0.0f ? settings.fogDensity / 64.0f : 0.0f;
-    out.fog.skyBlend = settings.fogDensity > 0.0f ? settings.fogSkyBlend : 0.0f;
+    out.fog.density = fogActive ? settings.fogDensity / 64.0f : 0.0f;
+    out.fog.skyBlend = fogActive ? settings.fogSkyBlend : 0.0f;
 
     out.reflectRefract = {};
     // The panel authors the water look; the rest of the block is the game's own cvar
@@ -1027,8 +1028,9 @@ bool ApplyClampedIntSetting(const std::string &name, int32_t integer,
         { "rt_lens_flare_quality", &EditorRenderSettings::lensFlareQuality, 0, 1 },
         { "rt_distortion_quality", &EditorRenderSettings::distortionQuality, 0, 2 },
         { "rt_motionblur_samples", &EditorRenderSettings::motionBlurSamples, 4, 16 },
-        { "rt_tonemap", &EditorRenderSettings::tonemapType, 0, 4 },
-        { "rt_hdr_mode", &EditorRenderSettings::hdrDisplayMode, 0, 3 },
+        { "rt_tonemap", &EditorRenderSettings::tonemapType, 0, int32_t(QR_TONEMAP_MODE_MAX) },
+        { "rt_hdr_mode", &EditorRenderSettings::hdrDisplayMode, int32_t(QR_HDR_DISPLAY_MODE_OFF),
+          int32_t(QR_HDR_DISPLAY_MODE_AUTO) },
         { "rt_volume_type", &EditorRenderSettings::volumeType, 0, 2 },
         { "rt_q2_depthgrad", &EditorRenderSettings::q2DepthGrad, -1000, 1000 },
         { "rt_light_shafts_resolution", &EditorRenderSettings::lightShaftsResolution, 0, 2 },

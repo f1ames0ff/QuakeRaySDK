@@ -26,8 +26,10 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <numeric>
 
@@ -214,8 +216,30 @@ public:
             "create exposure probe resources");
     }
 
+    struct ExposureRunConfig
+    {
+        bool reset = true;
+        float dt = 1.0f / 60.0f;
+        float low = 0.0f;
+        float high = 100.0f;
+        float minLuminance = 0.0001f;
+        float maxLuminance = 64.0f;
+        uint32_t tonemapType = 0u;
+    };
+
     ShTonemapping Run(uint32_t width, uint32_t height, std::vector<float> &pixels,
         bool reset, float dt, float low = 0.0f, float high = 100.0f)
+    {
+        ExposureRunConfig cfg{};
+        cfg.reset = reset;
+        cfg.dt = dt;
+        cfg.low = low;
+        cfg.high = high;
+        return RunWithConfig(width, height, pixels, cfg);
+    }
+
+    ShTonemapping RunWithConfig(uint32_t width, uint32_t height, const std::vector<float> &pixels,
+        const ExposureRunConfig &cfg)
     {
         nvrhi::TextureDesc desc;
         desc.width = width;
@@ -235,16 +259,17 @@ public:
         ShTonemapping settings{};
         settings.tmExposureSpeedUp = 3.0f;
         settings.tmExposureSpeedDown = 1.0f;
-        settings.tmLowPercentile = low;
-        settings.tmHighPercentile = high;
-        settings.tmMinLuminance = 0.0001f;
-        settings.tmMaxLuminance = 64.0f;
+        settings.tmLowPercentile = cfg.low;
+        settings.tmHighPercentile = cfg.high;
+        settings.tmMinLuminance = cfg.minLuminance;
+        settings.tmMaxLuminance = cfg.maxLuminance;
         settings.tmNoiseStops = -12.0f;
         settings.tmDynRangeStops = 7.0f;
         settings.tmNoiseBlend = 0.5f;
         settings.tmSlopeBlurSigma = 12.0f;
-        settings.frameTime = dt;
-        settings.resetCurve = reset ? 1u : 0u;
+        settings.frameTime = cfg.dt;
+        settings.resetCurve = cfg.reset ? 1u : 0u;
+        settings.tonemapType = cfg.tonemapType;
 
         const uint32_t slot = serial % uint32_t(exposure.size());
         const uint32_t previous = (serial + uint32_t(exposure.size()) - 1) % uint32_t(exposure.size());
@@ -252,7 +277,7 @@ public:
         cmd->open();
         cmd->writeTexture(input, 0, 0, pixels.data(), size_t(width) * sizeof(float) * 4);
         cmd->writeBuffer(uniform, &frame, sizeof(frame));
-        if (reset || serial == 0)
+        if (cfg.reset || serial == 0)
             cmd->writeBuffer(exposure[slot], &settings, sizeof(settings));
         else
         {
@@ -705,8 +730,35 @@ public:
     std::vector<float> Run(nvrhi::IComputePipeline *pipeline, uint32_t width, uint32_t height,
         const std::vector<float> &rgba, const void *push, uint32_t pushSize)
     {
-        auto ping = CreateTexture2D(device, width, height, nvrhi::Format::RGBA16_FLOAT, true);
-        auto pong = CreateTexture2D(device, width, height, nvrhi::Format::RGBA16_FLOAT, false);
+        const ProbeDispatchSpec spec{pipeline, nullptr, nullptr, 0u, push, pushSize, width, height};
+        return DispatchProbe(spec, rgba);
+    }
+
+    std::vector<float> RunWithUniform(nvrhi::IComputePipeline *pipeline, nvrhi::IBindingLayout *paramsLayout,
+        const void *paramsData, uint32_t paramsSize, uint32_t width, uint32_t height,
+        const std::vector<float> &rgba)
+    {
+        const ProbeDispatchSpec spec{pipeline, paramsLayout, paramsData, paramsSize, nullptr, 0u, width, height};
+        return DispatchProbe(spec, rgba);
+    }
+
+private:
+    struct ProbeDispatchSpec
+    {
+        nvrhi::IComputePipeline *pipeline;
+        nvrhi::IBindingLayout *paramsLayout;
+        const void *paramsData;
+        uint32_t paramsSize;
+        const void *push;
+        uint32_t pushSize;
+        uint32_t width;
+        uint32_t height;
+    };
+
+    std::vector<float> DispatchProbe(const ProbeDispatchSpec &spec, const std::vector<float> &rgba)
+    {
+        auto ping = CreateTexture2D(device, spec.width, spec.height, nvrhi::Format::RGBA16_FLOAT, true);
+        auto pong = CreateTexture2D(device, spec.width, spec.height, nvrhi::Format::RGBA16_FLOAT, false);
         auto imageSet = device->createBindingSet(nvrhi::BindingSetDesc()
             .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PING), ping))
             .addItem(nvrhi::BindingSetItem::Texture_UAV(UavBinding(FB_IMAGE_INDEX_UPSCALED_PONG), dummyUav))
@@ -716,22 +768,43 @@ public:
             imagesLayout);
         Require(imageSet != nullptr, "create bilinear effect image set");
 
+        nvrhi::BufferHandle paramBuf;
+        nvrhi::BindingSetHandle paramSet;
+        if (spec.paramsLayout != nullptr && spec.paramsData != nullptr && spec.paramsSize > 0u)
+        {
+            nvrhi::BufferDesc pd;
+            pd.byteSize = spec.paramsSize;
+            pd.isConstantBuffer = true;
+            pd.initialState = nvrhi::ResourceStates::ConstantBuffer;
+            pd.keepInitialState = true;
+            paramBuf = device->createBuffer(pd);
+            paramSet = device->createBindingSet(nvrhi::BindingSetDesc().addItem(
+                nvrhi::BindingSetItem::ConstantBuffer(0, paramBuf)), spec.paramsLayout);
+            Require(paramBuf != nullptr && paramSet != nullptr, "create effect param UBO set");
+        }
+
         const auto packed = PackRGBA16F(rgba);
         auto cmd = device->createCommandList();
         cmd->open();
-        cmd->writeTexture(pong, 0, 0, packed.data(), size_t(width) * 4u * sizeof(uint16_t));
+        cmd->writeTexture(pong, 0, 0, packed.data(), size_t(spec.width) * 4u * sizeof(uint16_t));
         ShGlobalUniform frame{};
-        frame.renderWidth = width;
-        frame.renderHeight = height;
+        frame.renderWidth = spec.width;
+        frame.renderHeight = spec.height;
         frame.time = 0.25f;
         frame.frameId = 1u;
         cmd->writeBuffer(uniform, &frame, sizeof(frame));
+        if (paramBuf != nullptr)
+            cmd->writeBuffer(paramBuf, spec.paramsData, spec.paramsSize);
+
         nvrhi::ComputeState state;
-        state.pipeline = pipeline;
+        state.pipeline = spec.pipeline;
         state.addBindingSet(imageSet).addBindingSet(uniformSet);
+        if (paramSet != nullptr)
+            state.addBindingSet(paramSet);
         cmd->setComputeState(state);
-        cmd->setPushConstants(push, pushSize);
-        cmd->dispatch((width + 15) / 16, (height + 15) / 16);
+        if (spec.push != nullptr && spec.pushSize > 0u)
+            cmd->setPushConstants(spec.push, spec.pushSize);
+        cmd->dispatch((spec.width + 15) / 16, (spec.height + 15) / 16);
         cmd->close();
         device->executeCommandList(cmd);
 
@@ -740,7 +813,6 @@ public:
         return values;
     }
 
-private:
     nvrhi::IDevice *device;
     nvrhi::BindingLayoutHandle imagesLayout, uniformLayout;
     nvrhi::SamplerHandle linearSampler;
@@ -804,6 +876,56 @@ void CheckGameplayColor(nvrhi::IDevice *device, const std::string &shaders)
     Require(at(values, 0, 0, 0) == 0.0f, "legacy tint cannot lift black");
 }
 
+void CheckLdsChromaFilmGrain(PostFinishProbe &probe, uint32_t width, uint32_t height)
+{
+    PostFinishTestParams chromaParams{};
+    chromaParams.vignetteAndGrain = {0.35f, 0.8f, 2.5f, 0.4f};
+    chromaParams.feedback0 = {0.0f, 0.0f, 0.14f, float(kPostFinishFlagGrain)};
+    auto chroma = probe.Run(width, height, 0.5f, chromaParams, 1u);
+    float maxChromaDiff = 0.0f;
+    double chromaMeanSum = 0.0;
+    for (size_t i = 0; i < chroma.size(); i += 4)
+    {
+        Require(std::isfinite(chroma[i]) && std::isfinite(chroma[i + 1]) && std::isfinite(chroma[i + 2]),
+            "LDS film grain channels stay finite");
+        chromaMeanSum += 0.2126 * chroma[i] + 0.7152 * chroma[i + 1] + 0.0722 * chroma[i + 2];
+        maxChromaDiff = std::max(maxChromaDiff, std::abs(chroma[i] - chroma[i + 1]));
+    }
+    Require(maxChromaDiff > 0.001f, "chroma film emulsion varies across channels");
+    const double pixelCount = double(chroma.size()) / 4.0;
+    Require(std::abs(chromaMeanSum / pixelCount - 0.5) < 0.015,
+        "LDS chroma film grain preserves mean luminance");
+
+    double boundaryDiffSum = 0.0;
+    double interiorDiffSum = 0.0;
+    size_t boundaryCount = 0;
+    size_t interiorCount = 0;
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        for (uint32_t bx : {16u, 32u, 48u})
+        {
+            if (bx < width)
+            {
+                const size_t iA = (size_t(y) * width + (bx - 1u)) * 4u;
+                const size_t iB = (size_t(y) * width + bx) * 4u;
+                boundaryDiffSum += std::abs(chroma[iB] - chroma[iA]);
+                boundaryCount++;
+            }
+            if (bx >= 2u)
+            {
+                const size_t iP = (size_t(y) * width + (bx - 2u)) * 4u;
+                const size_t iQ = (size_t(y) * width + (bx - 1u)) * 4u;
+                interiorDiffSum += std::abs(chroma[iQ] - chroma[iP]);
+                interiorCount++;
+            }
+        }
+    }
+    const double boundaryDiff = boundaryDiffSum / double(std::max<size_t>(boundaryCount, 1));
+    const double interiorDiff = interiorDiffSum / double(std::max<size_t>(interiorCount, 1));
+    Require(boundaryDiff < interiorDiff * 1.6 + 0.005,
+        "LDS film grain has no 16px workgroup-boundary seam");
+}
+
 void CheckFilmGrain(nvrhi::IDevice *device, const std::string &shaders)
 {
     PostFinishProbe probe(device, shaders);
@@ -844,11 +966,7 @@ void CheckFilmGrain(nvrhi::IDevice *device, const std::string &shaders)
         strongDelta = std::max(strongDelta, std::abs(strong[i] - 0.5f));
     Require(strongDelta > maxDelta, "film grain scales with its strength");
 
-    auto chroma = probe.Run(width, height, 0.5f, grainParams(0.8f, 2.5f, 0.4f), 1u);
-    float maxChromaDiff = 0.0f;
-    for (size_t i = 0; i < chroma.size(); i += 4)
-        maxChromaDiff = std::max(maxChromaDiff, std::abs(chroma[i] - chroma[i + 1]));
-    Require(maxChromaDiff > 0.001f, "chroma film emulsion varies across channels");
+    CheckLdsChromaFilmGrain(probe, width, height);
 
     auto black = probe.Run(width, height, 0.0f, grainParams(1.0f, 1.0f, 0.4f), 1u);
     for (float v : black) Require(v == 0.0f, "film grain leaves black black");
@@ -940,6 +1058,30 @@ void CheckCasAndColorGrading(nvrhi::IDevice *device, const std::string &shaders)
     PostFinishProbe probe(device, shaders);
     CheckCasSharpen(probe);
     CheckColorGrading(probe);
+
+    const uint32_t width = 48, height = 48;
+    auto split = Image(width, height, 0.25f);
+    FillRect(split, width, width / 2u, width, 0u, height, 0.75f);
+    PostFinishTestParams fused{};
+    fused.casAndVignette = {0.8f, 0.5f, 0.45f, 1.0f};
+    fused.vignetteAndGrain = {0.35f, 0.6f, 2.0f, 0.3f};
+    fused.feedback0[3] = float(kPostFinishFlagCas | kPostFinishFlagVignette | kPostFinishFlagGrain);
+    auto fusedOut = probe.RunPixels(width, height, split, fused, 1u);
+    PostFinishTestParams fusedOff = fused;
+    fusedOff.casAndVignette[0] = 0.0f;
+    auto fusedOffOut = probe.RunPixels(width, height, split, fusedOff, 1u);
+    for (float v : fusedOut)
+    {
+        Require(std::isfinite(v), "fused CAS + Vignette + LDS grain stays finite");
+    }
+    const size_t leftEdge = (size_t(height / 2u) * width + (width / 2u - 1u)) * 4u;
+    const size_t rightEdge = (size_t(height / 2u) * width + (width / 2u)) * 4u;
+    const size_t corner = 0u;
+    Require(fusedOut[rightEdge] > fusedOffOut[rightEdge] + 0.02f &&
+            fusedOut[leftEdge] < fusedOffOut[leftEdge] - 0.01f,
+        "fused CAS + LDS grain preserves edge contrast boost");
+    Require(fusedOut[corner] < fusedOut[leftEdge] * 0.9f,
+        "fused vignette darkens corners relative to center");
 }
 
 void CheckBilinearEffects(nvrhi::IDevice *device, const std::string &shaders)
@@ -1035,58 +1177,448 @@ float MaxRgbAbsDiff(const std::vector<float> &a, const std::vector<float> &b, ui
     return maxDiff;
 }
 
-void CheckWaterDrops(nvrhi::IDevice *device, const std::string &shaders)
+static void DumpLiquidPreviewIfRequested(
+    const char *name, uint32_t w, uint32_t h, const std::vector<float> &rgba)
 {
-    BilinearEffectProbe probe(device);
-    auto pushLayout = Layout(device, {nvrhi::BindingLayoutItem::PushConstants(0, 32)});
-    auto pipeline = probe.Load(shaders + "/EfWaterDrops.comp.spv", pushLayout);
-
-    struct WaterDropsPush
-    {
-        float wetness;
-        float elapsed;
-        float intensity;
-        float density;
-        float flowSpeed;
-        float tintR;
-        float tintG;
-        float tintB;
+    const char *dir = std::getenv("QR_DUMP_LIQUID_PREVIEW_DIR");
+    if (dir == nullptr || dir[0] == '\0')
+        return;
+    std::filesystem::create_directories(dir);
+    std::ofstream f(std::filesystem::path(dir) / (std::string(name) + ".ppm"), std::ios::binary);
+    if (!f)
+        return;
+    f << "P6\n" << w << ' ' << h << "\n255\n";
+    auto toSrgbByte = [](float c) -> uint8_t {
+        const float clamped = std::clamp(std::isfinite(c) ? c : 0.0f, 0.0f, 1.0f);
+        const float srgb = clamped <= 0.0031308f
+            ? (12.92f * clamped)
+            : (1.055f * std::pow(clamped, 1.0f / 2.4f) - 0.055f);
+        return static_cast<uint8_t>(std::clamp(std::lround(srgb * 255.0f), 0l, 255l));
     };
-    static_assert(sizeof(WaterDropsPush) == 32);
+    for (uint32_t i = 0; i < w * h; ++i)
+    {
+        const uint8_t rgb[3] = {
+            toSrgbByte(rgba[i * 4u + 0u]),
+            toSrgbByte(rgba[i * 4u + 1u]),
+            toSrgbByte(rgba[i * 4u + 2u]),
+        };
+        f.write(reinterpret_cast<const char *>(rgb), 3);
+    }
+}
 
+struct LiquidLayerUniform
+{
+    float pack0[4]; // { activeFlag, elapsed, intensity, density }
+    float pack1[4]; // { flowSpeed, tintR, tintG, tintB }
+};
+
+struct ScreenDropUniform
+{
+    float posAndRadius[4]; // { x, y, radius, trailLength }
+    float params[4];       // { seed, surge, kindFloat, wiggleAmp }
+};
+
+struct WaterDropsUniform
+{
+    LiquidLayerUniform water;
+    LiquidLayerUniform acidEmerge;
+    float bloodMeta[4];
+    float acidSplashMeta[4];
+    uint32_t counts[4];
+    float gravityMeta[4];
+    ScreenDropUniform drops[64];
+};
+
+static_assert(sizeof(LiquidLayerUniform) == 32);
+static_assert(sizeof(ScreenDropUniform) == 32);
+static_assert(sizeof(WaterDropsUniform) == 128 + 64 * 32);
+
+struct LiquidProbeCtx
+{
+    BilinearEffectProbe &probe;
+    nvrhi::IComputePipeline *pipeline;
+    nvrhi::IBindingLayout *uboLayout;
+    uint32_t width;
+    uint32_t height;
+    std::vector<float> darkImg;
+    std::vector<float> brightImg;
+    std::vector<float> stripes;
+};
+
+ScreenDropUniform MakeScreenDrop(float x, float y, float r, float trail, float seed, float kind)
+{
+    return {{x, y, r, trail}, {seed, 0.45f, kind, 0.18f}};
+}
+
+void InitBloodMeta(WaterDropsUniform &ubo)
+{
+    ubo.bloodMeta[0] = 1.0f;
+    ubo.bloodMeta[1] = 0.85f;
+    ubo.bloodMeta[2] = 0.032f;
+    ubo.bloodMeta[3] = 0.018f;
+}
+
+void InitAcidSplashMeta(WaterDropsUniform &ubo)
+{
+    ubo.acidSplashMeta[0] = 1.0f;
+    ubo.acidSplashMeta[1] = 0.1946f;
+    ubo.acidSplashMeta[2] = 0.2747f;
+    ubo.acidSplashMeta[3] = 0.0075f;
+}
+
+float CenterStripMaxDiff(
+    const std::vector<float> &img,
+    const std::vector<float> &base,
+    uint32_t width,
+    uint32_t height)
+{
+    float maxDiff = 0.0f;
+    for (uint32_t y = 0; y < height; ++y)
+    {
+        for (uint32_t x = 0; x < width; ++x)
+        {
+            const float uvx = (float(x) + 0.5f) / float(width);
+            if (std::fabs(uvx - 0.5f) >= 0.14f)
+                continue;
+            const size_t idx = (size_t(y) * width + x) * 4u;
+            for (uint32_t c = 0; c < 3u; ++c)
+                maxDiff = std::max(maxDiff, std::fabs(img[idx + c] - base[idx + c]));
+        }
+    }
+    return maxDiff;
+}
+
+uint32_t CountRedPixels(
+    const std::vector<float> &img,
+    const std::vector<float> &base,
+    uint32_t pixelCount,
+    uint32_t &changedPx)
+{
+    uint32_t redPx = 0u;
+    changedPx = 0u;
+    for (uint32_t i = 0; i < pixelCount; ++i)
+    {
+        const float r = img[i * 4u + 0u], g = img[i * 4u + 1u], b = img[i * 4u + 2u];
+        const float br = base[i * 4u + 0u], bg = base[i * 4u + 1u], bb = base[i * 4u + 2u];
+        if (std::fabs(r - br) + std::fabs(g - bg) + std::fabs(b - bb) > 0.02f)
+            ++changedPx;
+        if (r > g * 2.5f && r > b * 2.5f && r > 0.02f)
+            ++redPx;
+    }
+    return redPx;
+}
+
+WaterDropsUniform BuildBlood6Uniform()
+{
+    WaterDropsUniform ubo{};
+    InitBloodMeta(ubo);
+    ubo.counts[0] = 6u;
+    for (uint32_t i = 0; i < 6u; ++i)
+    {
+        const float side = (i % 2u == 0u) ? 1.0f : -1.0f;
+        const float bx = side * (0.24f + 0.10f * float(i >> 1u));
+        const float by = -0.35f + 0.18f * (i % 3u) + ((i % 2u) ? 0.05f : -0.03f);
+        ubo.drops[i] = MakeScreenDrop(bx, by, 0.025f, 0.45f + 0.16f * (i % 3u), 11.0f + i * 7.0f, 0.0f);
+    }
+    return ubo;
+}
+
+void CheckWaterAndAcidEmerge(LiquidProbeCtx &ctx, const std::vector<float> &flatPattern)
+{
     const uint32_t flatW = 64u, flatH = 64u;
-    const std::vector<float> pattern = BuildWaterDropsChecker(flatW, flatH);
-
-    const WaterDropsPush dryPush{0.0f, 0.25f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-    const auto dryOut = probe.Run(pipeline, flatW, flatH, pattern, &dryPush, sizeof(dryPush));
-    Require(MaxRgbAbsDiff(dryOut, pattern, flatW * flatH) < 2e-3f,
-            "water drops zero wetness preserves source image");
+    WaterDropsUniform dryUbo{};
+    dryUbo.water = {{0.0f, 0.25f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}};
+    const auto dryOut = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &dryUbo, sizeof(dryUbo), flatW, flatH, flatPattern);
+    Require(MaxRgbAbsDiff(dryOut, flatPattern, flatW * flatH) < 2e-3f,
+            "water drops inactive flag preserves source image");
 
     const std::vector<float> zeroImg = Image(flatW, flatH, 0.0f);
-    const WaterDropsPush blackPush{1.0f, 0.75f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
-    const auto blackOut = probe.Run(pipeline, flatW, flatH, zeroImg, &blackPush, sizeof(blackPush));
+    WaterDropsUniform blackUbo{};
+    blackUbo.water = {{1.0f, 0.75f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}};
+    const auto blackOut = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &blackUbo, sizeof(blackUbo), flatW, flatH, zeroImg);
     Require(MaxRgbAbsDiff(blackOut, zeroImg, flatW * flatH) == 0.0f,
             "water drops black input preserves black");
 
+    WaterDropsUniform dryStripesUbo{}, waterUboT0{}, waterUboT1{}, waterUboT2{}, waterUboDrained{};
+    dryStripesUbo.water = {{0.0f, 0.0f, 1.2f, 1.2f}, {1.0f, 1.0f, 1.0f, 1.0f}};
+    waterUboT0.water = {{1.0f, 0.5f, 1.2f, 1.2f}, {1.0f, 1.0f, 1.0f, 1.0f}};
+    waterUboT1.water = {{1.0f, 1.7f, 1.2f, 1.2f}, {1.0f, 1.0f, 1.0f, 1.0f}};
+    waterUboT2.water = {{1.0f, 2.5f, 1.2f, 1.2f}, {1.0f, 1.0f, 1.0f, 1.0f}};
+    waterUboDrained.water = {{1.0f, 4.6f, 1.2f, 1.2f}, {1.0f, 1.0f, 1.0f, 1.0f}};
+    const auto dryStripesOut = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &dryStripesUbo, sizeof(dryStripesUbo), ctx.width, ctx.height, ctx.stripes);
+    const auto outT0 = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &waterUboT0, sizeof(waterUboT0), ctx.width, ctx.height, ctx.stripes);
+    const auto outT1 = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &waterUboT1, sizeof(waterUboT1), ctx.width, ctx.height, ctx.stripes);
+    const auto outT2 = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &waterUboT2, sizeof(waterUboT2), ctx.width, ctx.height, ctx.stripes);
+    const auto outDrained = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &waterUboDrained, sizeof(waterUboDrained), ctx.width, ctx.height, ctx.stripes);
+
+    const uint32_t pxCount = ctx.width * ctx.height;
+    Require(MaxRgbAbsDiff(outT0, dryStripesOut, pxCount) > 0.02f, "water drops produce visible optical refraction");
+    Require(MaxRgbAbsDiff(outT0, outT1, pxCount) > 0.02f, "water drops trickle downward over elapsed time");
+    Require(MaxRgbAbsDiff(outDrained, dryStripesOut, pxCount) < 1e-4f, "water drops drain off bottom edge cleanly without opacity fade");
+
+    uint32_t waterChangedPx = 0u;
+    for (uint32_t i = 0; i < pxCount; ++i)
+    {
+        const float dr = std::fabs(outT0[i * 4u + 0u] - dryStripesOut[i * 4u + 0u]);
+        const float dg = std::fabs(outT0[i * 4u + 1u] - dryStripesOut[i * 4u + 1u]);
+        const float db = std::fabs(outT0[i * 4u + 2u] - dryStripesOut[i * 4u + 2u]);
+        if (dr + dg + db > 0.015f)
+            ++waterChangedPx;
+    }
+    Require(waterChangedPx > pxCount / 4u, "water emergence condensation fog and micro-droplets cover glass broadly before draining");
+
+    WaterDropsUniform acidEmergeT0{}, acidEmergeT1{}, acidEmergeTex{}, acidEmergeDrained{};
+    acidEmergeT0.acidEmerge = {{1.0f, 0.4f, 1.0f, 1.0f}, {1.0f, 0.1946f, 0.2747f, 0.0075f}};
+    acidEmergeT1.acidEmerge = {{1.0f, 1.7f, 1.0f, 1.0f}, {1.0f, 0.1946f, 0.2747f, 0.0075f}};
+    acidEmergeTex.acidEmerge = {{1.0f, 0.5f, 1.0f, 1.0f}, {1.0f, 0.1946f, 0.2747f, 0.0075f}};
+    acidEmergeDrained.acidEmerge = {{1.0f, 4.6f, 1.0f, 1.0f}, {1.0f, 0.1946f, 0.2747f, 0.0075f}};
+    const auto acidEmergeOut0 = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &acidEmergeT0, sizeof(acidEmergeT0), ctx.width, ctx.height, ctx.brightImg);
+    const auto acidEmergeOut1 = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &acidEmergeT1, sizeof(acidEmergeT1), ctx.width, ctx.height, ctx.brightImg);
+    const auto acidEmergeTextured = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &acidEmergeTex, sizeof(acidEmergeTex), ctx.width, ctx.height, ctx.stripes);
+    const auto acidEmergeOutEnd = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &acidEmergeDrained, sizeof(acidEmergeDrained), ctx.width, ctx.height, ctx.brightImg);
+
+    uint32_t acidChangedPx = 0u;
+    for (uint32_t i = 0; i < pxCount; ++i)
+    {
+        const float dr = std::fabs(acidEmergeOut0[i * 4u + 0u] - ctx.brightImg[i * 4u + 0u]);
+        const float dg = std::fabs(acidEmergeOut0[i * 4u + 1u] - ctx.brightImg[i * 4u + 1u]);
+        const float db = std::fabs(acidEmergeOut0[i * 4u + 2u] - ctx.brightImg[i * 4u + 2u]);
+        if (dr + dg + db > 0.015f)
+            ++acidChangedPx;
+    }
+    Require(acidChangedPx > pxCount / 4u,
+            "acid emerge condensation fog and micro-droplets cover glass broadly before draining");
+    Require(MaxRgbAbsDiff(acidEmergeOut0, acidEmergeOut1, pxCount) > 0.02f &&
+            MaxRgbAbsDiff(acidEmergeOutEnd, ctx.brightImg, pxCount) < 1e-4f,
+            "acid emerge drains completely off bottom edge without opacity fade");
+
+    DumpLiquidPreviewIfRequested("water_t0", ctx.width, ctx.height, outT0);
+    DumpLiquidPreviewIfRequested("water_t1", ctx.width, ctx.height, outT1);
+    DumpLiquidPreviewIfRequested("water_t2", ctx.width, ctx.height, outT2);
+    DumpLiquidPreviewIfRequested("water_drained", ctx.width, ctx.height, outDrained);
+    DumpLiquidPreviewIfRequested("acid_emerge_t0", ctx.width, ctx.height, acidEmergeOut0);
+    DumpLiquidPreviewIfRequested("acid_emerge_t1", ctx.width, ctx.height, acidEmergeOut1);
+    DumpLiquidPreviewIfRequested("acid_emerge_textured", ctx.width, ctx.height, acidEmergeTextured);
+    DumpLiquidPreviewIfRequested("acid_emerge_drained", ctx.width, ctx.height, acidEmergeOutEnd);
+}
+
+std::vector<float> CheckBloodDiscreteDrops(LiquidProbeCtx &ctx, const WaterDropsUniform &blood6Ubo)
+{
+    WaterDropsUniform blood1Ubo{}, blood32UboT0{}, blood32UboT1{}, bloodExitedUbo{};
+    InitBloodMeta(blood1Ubo);
+    InitBloodMeta(blood32UboT0);
+    InitBloodMeta(blood32UboT1);
+    InitBloodMeta(bloodExitedUbo);
+    blood1Ubo.counts[0] = 1u;
+    blood1Ubo.drops[0] = MakeScreenDrop(0.41f, -0.18f, 0.024f, 0.42f, 17.3f, 0.0f);
+
+    blood32UboT0.counts[0] = 32u;
+    blood32UboT1.counts[0] = 32u;
+    for (uint32_t i = 0; i < 32u; ++i)
+    {
+        const float h0 = std::fmod(std::sin(float(i + 1u) * 12.9898f) * 43758.5453f, 1.0f);
+        const float u0 = (h0 < 0.0f) ? (h0 + 1.0f) : h0;
+        const float h1 = std::fmod(std::sin(float(i + 1u) * 78.233f) * 24634.6345f, 1.0f);
+        const float u1 = (h1 < 0.0f) ? (h1 + 1.0f) : h1;
+        const float side = (i % 2u == 0u) ? -1.0f : 1.0f;
+        const float lane = float(i >> 1u) / 15.0f;
+        const float gx = side * std::clamp(0.23f + 0.23f * lane + (u0 - 0.5f) * 0.04f, 0.22f, 0.47f);
+        const float gy = -0.32f + 0.54f * u1;
+        const float r = 0.022f + 0.011f * u0;
+        const float tr = 0.55f + 0.45f * u1;
+        blood32UboT0.drops[i] = MakeScreenDrop(gx, gy, r, tr, 5.0f + i * 13.0f, 0.0f);
+        blood32UboT1.drops[i] = MakeScreenDrop(gx, gy + 0.22f, r, std::min(tr + 0.10f, 1.00f), 5.0f + i * 13.0f, 0.0f);
+    }
+
+    bloodExitedUbo.counts[0] = 1u;
+    bloodExitedUbo.drops[0] = MakeScreenDrop(0.0f, 1.70f, 0.025f, 1.00f, 17.3f, 0.0f);
+
+    const auto blood1Bright = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &blood1Ubo, sizeof(blood1Ubo), ctx.width, ctx.height, ctx.brightImg);
+    const auto blood1Dark = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &blood1Ubo, sizeof(blood1Ubo), ctx.width, ctx.height, ctx.darkImg);
+    const auto blood6Bright = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &blood6Ubo, sizeof(blood6Ubo), ctx.width, ctx.height, ctx.brightImg);
+    const auto blood32BrightT0 = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &blood32UboT0, sizeof(blood32UboT0), ctx.width, ctx.height, ctx.brightImg);
+    const auto blood32BrightT1 = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &blood32UboT1, sizeof(blood32UboT1), ctx.width, ctx.height, ctx.brightImg);
+    const auto bloodTextured = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &blood32UboT0, sizeof(blood32UboT0), ctx.width, ctx.height, ctx.stripes);
+    const auto bloodExitedOut = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &bloodExitedUbo, sizeof(bloodExitedUbo), ctx.width, ctx.height, ctx.brightImg);
+
+    const uint32_t pxCount = ctx.width * ctx.height;
+    uint32_t changed1 = 0u, changed1Dark = 0u, changed32 = 0u;
+    const uint32_t red1Bright = CountRedPixels(blood1Bright, ctx.brightImg, pxCount, changed1);
+    const uint32_t red1Dark = CountRedPixels(blood1Dark, ctx.darkImg, pxCount, changed1Dark);
+    const uint32_t red32Bright = CountRedPixels(blood32BrightT0, ctx.brightImg, pxCount, changed32);
+
+    Require(red1Bright > 3u && red1Dark > 3u && changed1 < pxCount / 15u,
+            "single light blood hit renders literally one small localized red droplet");
+    Require(CenterStripMaxDiff(blood6Bright, ctx.brightImg, ctx.width, ctx.height) < 2e-3f &&
+            CenterStripMaxDiff(blood32BrightT0, ctx.brightImg, ctx.width, ctx.height) < 2e-3f,
+            "blood droplets keep screen aiming center clear");
+    Require(changed32 > changed1 * 5u && red32Bright > red1Bright * 5u,
+            "progressive blood droplets scale screen coverage monotonically");
+    Require(MaxRgbAbsDiff(blood32BrightT0, blood32BrightT1, pxCount) > 0.05f,
+            "discrete blood droplets trickle downward cleanly");
+    Require(MaxRgbAbsDiff(bloodExitedOut, ctx.brightImg, pxCount) < 2e-3f,
+            "blood droplets vanish cleanly once past bottom edge");
+
+    DumpLiquidPreviewIfRequested("blood_1drop_bright", ctx.width, ctx.height, blood1Bright);
+    DumpLiquidPreviewIfRequested("blood_1drop_dark", ctx.width, ctx.height, blood1Dark);
+    DumpLiquidPreviewIfRequested("blood_6drops", ctx.width, ctx.height, blood6Bright);
+    DumpLiquidPreviewIfRequested("blood_32drops_t0", ctx.width, ctx.height, blood32BrightT0);
+    DumpLiquidPreviewIfRequested("blood_32drops_t1", ctx.width, ctx.height, blood32BrightT1);
+    DumpLiquidPreviewIfRequested("blood_textured", ctx.width, ctx.height, bloodTextured);
+    return blood6Bright;
+}
+
+void CheckTiltedDeadBloodDrops(LiquidProbeCtx &ctx)
+{
+    WaterDropsUniform bloodTiltedUboT0{}, bloodTiltedUboT1{};
+    InitBloodMeta(bloodTiltedUboT0);
+    InitBloodMeta(bloodTiltedUboT1);
+    bloodTiltedUboT0.gravityMeta[0] = bloodTiltedUboT1.gravityMeta[0] = 0.98480775f;
+    bloodTiltedUboT0.gravityMeta[1] = bloodTiltedUboT1.gravityMeta[1] = 0.17364818f;
+
+    const float tiltedStep = 0.22f;
+    bloodTiltedUboT0.counts[0] = 6u;
+    bloodTiltedUboT1.counts[0] = 6u;
+    for (uint32_t i = 0; i < 6u; ++i)
+    {
+        const float tx = -0.34f + 0.08f * float(i % 3u);
+        const float ty = (i < 3u) ? (-0.42f + 0.05f * float(i)) : (0.34f + 0.05f * float(i - 3u));
+        bloodTiltedUboT0.drops[i] = MakeScreenDrop(tx, ty, 0.025f, 0.48f, 33.0f + i * 7.0f, 0.0f);
+        bloodTiltedUboT1.drops[i] = MakeScreenDrop(
+            tx + (0.98480775f / (float(ctx.width) / float(ctx.height))) * tiltedStep,
+            ty + 0.17364818f * tiltedStep,
+            0.025f, 0.62f, 33.0f + i * 7.0f, 0.0f);
+    }
+    const auto out0 = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &bloodTiltedUboT0, sizeof(bloodTiltedUboT0), ctx.width, ctx.height, ctx.brightImg);
+    const auto out1 = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &bloodTiltedUboT1, sizeof(bloodTiltedUboT1), ctx.width, ctx.height, ctx.brightImg);
+    uint32_t changedTilt = 0u;
+    Require(CountRedPixels(out0, ctx.brightImg, ctx.width * ctx.height, changedTilt) > 8u &&
+            MaxRgbAbsDiff(out0, out1, ctx.width * ctx.height) > 0.05f,
+            "tilted dead camera droplets render and trickle sideways toward floor");
+    DumpLiquidPreviewIfRequested("blood_dead_tilted", ctx.width, ctx.height, out1);
+}
+
+void BuildWizardAcidUniforms(WaterDropsUniform &acidWizUboT0, WaterDropsUniform &acidWizUboT1)
+{
+    InitAcidSplashMeta(acidWizUboT0);
+    InitAcidSplashMeta(acidWizUboT1);
+    acidWizUboT0.counts[0] = 12u;
+    acidWizUboT1.counts[0] = 12u;
+    for (uint32_t i = 0; i < 12u; ++i)
+    {
+        const float side = (i % 2u == 0u) ? -1.0f : 1.0f;
+        const float lane = float(i >> 1u) / 5.0f;
+        const float gx = side * (0.23f + 0.23f * lane);
+        const float gy = -0.34f + 0.15f * float(i % 3u);
+        acidWizUboT0.drops[i] = MakeScreenDrop(gx, gy, 0.026f, 0.45f, 41.0f + float(i) * 9.0f, 1.0f);
+        acidWizUboT1.drops[i] = MakeScreenDrop(gx, gy + 0.24f, 0.028f, 0.62f, 41.0f + float(i) * 9.0f, 1.0f);
+    }
+}
+
+bool CheckWizardAcidPixelFlags(
+    const std::vector<float> &acid1Bright,
+    const std::vector<float> &acidWizDark,
+    const std::vector<float> &acidWizBright0,
+    uint32_t pxCount)
+{
+    bool sawAcid1 = false, sawAcidDark = false, sawAcidBright = false, sawAcidTransparent = false;
+    for (uint32_t i = 0; i < pxCount; ++i)
+    {
+        const float r1 = acid1Bright[i * 4u + 0u], g1 = acid1Bright[i * 4u + 1u], b1 = acid1Bright[i * 4u + 2u];
+        if (g1 > 0.25f && g1 > r1 && g1 > b1 * 2.0f) sawAcid1 = true;
+        const float dr = acidWizDark[i * 4u + 0u], dg = acidWizDark[i * 4u + 1u], db = acidWizDark[i * 4u + 2u];
+        if (dg > 0.016f && dg > dr && dg > db * 2.5f) sawAcidDark = true;
+        const float br = acidWizBright0[i * 4u + 0u], bg = acidWizBright0[i * 4u + 1u], bb = acidWizBright0[i * 4u + 2u];
+        if (bg > 0.25f && bg > br && bg > bb * 2.5f)
+        {
+            sawAcidBright = true;
+            if (br > 0.18f) sawAcidTransparent = true;
+        }
+    }
+    return sawAcid1 && sawAcidDark && sawAcidBright && sawAcidTransparent;
+}
+
+void CheckAcidAndCombinedDrops(
+    LiquidProbeCtx &ctx,
+    const WaterDropsUniform &blood6Ubo,
+    const std::vector<float> &blood6Bright)
+{
+    WaterDropsUniform acid1Ubo{}, acidWizUboT0{}, acidWizUboT1{}, combinedUbo{};
+    InitAcidSplashMeta(acid1Ubo);
+    InitAcidSplashMeta(combinedUbo);
+    acid1Ubo.counts[0] = 1u;
+    acid1Ubo.drops[0] = MakeScreenDrop(-0.41f, -0.18f, 0.025f, 0.45f, 41.0f, 1.0f);
+    BuildWizardAcidUniforms(acidWizUboT0, acidWizUboT1);
+
+    const auto acid1Bright = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &acid1Ubo, sizeof(acid1Ubo), ctx.width, ctx.height, ctx.brightImg);
+    const auto acidWizDark = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &acidWizUboT0, sizeof(acidWizUboT0), ctx.width, ctx.height, ctx.darkImg);
+    const auto acidWizBright0 = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &acidWizUboT0, sizeof(acidWizUboT0), ctx.width, ctx.height, ctx.brightImg);
+    const auto acidWizBright1 = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &acidWizUboT1, sizeof(acidWizUboT1), ctx.width, ctx.height, ctx.brightImg);
+    const auto acidTextured = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &acidWizUboT0, sizeof(acidWizUboT0), ctx.width, ctx.height, ctx.stripes);
+
+    const uint32_t pxCount = ctx.width * ctx.height;
+    Require(CheckWizardAcidPixelFlags(acid1Bright, acidWizDark, acidWizBright0, pxCount),
+            "wizard acid droplets render in Quake acid color in dark and bright scenes");
+    Require(CenterStripMaxDiff(acid1Bright, ctx.brightImg, ctx.width, ctx.height) < 2e-3f &&
+            CenterStripMaxDiff(acidWizBright0, ctx.brightImg, ctx.width, ctx.height) < 2e-3f,
+            "acid droplets keep screen aiming center clear");
+    Require(MaxRgbAbsDiff(acidWizBright0, acidWizBright1, pxCount) > 0.05f,
+            "wizard acid droplets trickle downward over elapsed time");
+
+    InitBloodMeta(combinedUbo);
+    combinedUbo.counts[0] = 12u;
+    for (uint32_t i = 0; i < 6u; ++i)
+    {
+        combinedUbo.drops[i * 2u + 0u] = blood6Ubo.drops[i];
+        combinedUbo.drops[i * 2u + 1u] = acidWizUboT0.drops[i];
+    }
+    const auto combinedOut = ctx.probe.RunWithUniform(ctx.pipeline, ctx.uboLayout, &combinedUbo, sizeof(combinedUbo), ctx.width, ctx.height, ctx.brightImg);
+    Require(MaxRgbAbsDiff(combinedOut, blood6Bright, pxCount) > 0.02f &&
+            MaxRgbAbsDiff(combinedOut, acidWizBright0, pxCount) > 0.02f,
+            "combined blood and acid discrete drops compose cleanly");
+
+    DumpLiquidPreviewIfRequested("acid_1drop", ctx.width, ctx.height, acid1Bright);
+    DumpLiquidPreviewIfRequested("acid_wizard_t0", ctx.width, ctx.height, acidWizBright0);
+    DumpLiquidPreviewIfRequested("acid_wizard_textured", ctx.width, ctx.height, acidTextured);
+    DumpLiquidPreviewIfRequested("combined_blood_acid", ctx.width, ctx.height, combinedOut);
+}
+
+void CheckWaterDrops(nvrhi::IDevice *device, const std::string &shaders)
+{
+    BilinearEffectProbe probe(device);
+    auto uboLayout = Layout(device, {nvrhi::BindingLayoutItem::ConstantBuffer(0)});
+    auto pipeline = probe.Load(shaders + "/EfWaterDrops.comp.spv", uboLayout);
+
     const uint32_t width = 128u, height = 72u;
-    const std::vector<float> stripes = BuildWaterDropsStripes(width, height);
+    LiquidProbeCtx ctx{
+        probe,
+        pipeline,
+        uboLayout,
+        width,
+        height,
+        Image(width, height, 0.01f),
+        Image(width, height, 0.50f),
+        BuildWaterDropsStripes(width, height),
+    };
 
-    const WaterDropsPush pushT0{1.0f, 0.5f, 1.2f, 1.2f, 1.0f, 1.0f, 1.0f, 1.0f};
-    const WaterDropsPush pushT1{1.0f, 1.7f, 1.2f, 1.2f, 1.0f, 1.0f, 1.0f, 1.0f};
-    const auto outT0 = probe.Run(pipeline, width, height, stripes, &pushT0, sizeof(pushT0));
-    const auto outT1 = probe.Run(pipeline, width, height, stripes, &pushT1, sizeof(pushT1));
+    const std::vector<float> flatPattern = BuildWaterDropsChecker(64u, 64u);
+    CheckWaterAndAcidEmerge(ctx, flatPattern);
 
-    Require(MaxRgbAbsDiff(outT0, stripes, width * height) > 0.02f,
-            "water drops produce visible optical refraction");
-    Require(MaxRgbAbsDiff(outT0, outT1, width * height) > 0.02f,
-            "water drops trickle downward over elapsed time");
+    const WaterDropsUniform blood6Ubo = BuildBlood6Uniform();
+    const std::vector<float> blood6Bright = CheckBloodDiscreteDrops(ctx, blood6Ubo);
+    CheckTiltedDeadBloodDrops(ctx);
+    CheckAcidAndCombinedDrops(ctx, blood6Ubo, blood6Bright);
 
     const float nanVal = std::numeric_limits<float>::quiet_NaN();
     const float infVal = std::numeric_limits<float>::infinity();
-    const WaterDropsPush nanPush{nanVal, infVal, nanVal, nanVal, infVal, nanVal, infVal, -nanVal};
-    const auto nanOut = probe.Run(pipeline, flatW, flatH, pattern, &nanPush, sizeof(nanPush));
+    WaterDropsUniform nanUbo{};
+    nanUbo.water = {{nanVal, infVal, nanVal, nanVal}, {infVal, nanVal, infVal, -nanVal}};
+    nanUbo.bloodMeta[0] = nanVal;
+    nanUbo.counts[0] = 999u;
+    nanUbo.drops[0] = {{nanVal, infVal, nanVal, infVal}, {nanVal, infVal, nanVal, infVal}};
+    const auto nanOut = probe.RunWithUniform(pipeline, uboLayout, &nanUbo, sizeof(nanUbo), 64u, 64u, flatPattern);
     for (float v : nanOut)
-        Require(std::isfinite(v) && v >= 0.0f, "water drops sanitize non-finite push constants");
+        Require(std::isfinite(v) && v >= 0.0f, "water drops sanitize non-finite UBO inputs");
 }
 
 void CheckNearDof(nvrhi::IDevice *device, const std::string &probes)
@@ -2282,6 +2814,44 @@ void CheckHdrDistortionAndReactiveMask(nvrhi::IDevice *device, const std::string
         Require(blackBoxHdr[i] <= 1e-5f && blackBoxHdr[i + 1] <= 1e-5f && blackBoxHdr[i + 2] <= 1e-5f,
             "HeatBox preserves pure black background");
     }
+
+    const std::vector<GpuDistortionPrimitiveTest> vmPrims = {
+        { {0.11f, -0.06f, -0.22f, 0.084f}, {0.0f, 1.0f, 0.0f, 0.136f}, {5.0f, 14.0f, 0.32f, 0.06f}, {0.0f, 0.0f, 1.0f, 17.3f} },
+    };
+    const DistortionParamsTest vmParams{
+        {64.0f, 64.0f, 32.0f, 32.0f},
+        {18.0f, 1.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {1u, 1u, 0u, 0u},
+    };
+    probe.Run(gu, vmParams, vmPrims, depths, surfaces, hdr);
+    const auto vmOutHdr = ReadTextureRGBA(device, probe.outHdrTex);
+    const auto vmReactive = ReadTextureR8(device, probe.reactiveTex);
+    float maxVmReactive = 0.0f;
+    float maxVmDelta = 0.0f;
+    for (uint32_t y = 0; y < DistortionProbe::H; y++)
+    {
+        for (uint32_t x = 0; x < DistortionProbe::W; x++)
+        {
+            const size_t idx = size_t(y) * DistortionProbe::W + x;
+            const size_t p = idx * 4u;
+            Require(std::isfinite(vmOutHdr[p]) && vmOutHdr[p] >= 0.0f, "viewmodel haze finite HDR");
+            if (InRect(x, y, 4u, 16u, 48u, 60u))
+            {
+                Require(vmReactive[idx] == 0.0f, "viewmodel weapon has zero reactive mask for viewmodel haze");
+                Require(std::abs(vmOutHdr[p + 1] - 1.0f) < 0.02f && vmOutHdr[p] < 0.02f,
+                    "viewmodel weapon stays undistorted under viewmodel haze");
+            }
+            else if (!InRect(x, y, 26u, 34u, 24u, 38u))
+            {
+                maxVmReactive = std::max(maxVmReactive, vmReactive[idx]);
+                maxVmDelta = std::max(maxVmDelta,
+                    std::max(std::abs(vmOutHdr[p] - hdr[p]), std::abs(vmOutHdr[p + 1] - hdr[p + 1])));
+            }
+        }
+    }
+    Require(maxVmReactive > 0.05f, "viewmodel-scale heat haze produces visible reactive mask");
+    Require(maxVmDelta > 0.002f, "viewmodel-scale heat haze refracts HDR scene");
 }
 
 struct MotionBlurExtraInputs
@@ -2659,9 +3229,8 @@ public:
                            const PrepareFinalPush &push,
                            const ShTonemapping &tmOverride)
     {
-        const uint32_t cbW = W / 2u;
-        std::vector<float> depths(size_t(cbW) * H, 10.0f);
-        std::vector<float> surfPos(size_t(cbW) * H * 4u, 1.0f);
+        std::vector<float> depths(size_t(W) * H, 10.0f);
+        std::vector<float> surfPos(size_t(W) * H * 4u, 1.0f);
         const auto packedIn = PackRGBA16F(bloomInputRgba);
 
         ShGlobalUniform gu{};
@@ -2679,8 +3248,8 @@ public:
         cmd->open();
         cmd->writeTexture(bloomInputTex, 0, 0, packedIn.data(), size_t(W) * 4u * sizeof(uint16_t));
         cmd->writeTexture(bloomTex, 0, 0, bloomResultRgba.data(), size_t(W) * sizeof(float) * 4u);
-        cmd->writeTexture(depthWorldTex, 0, 0, depths.data(), size_t(cbW) * sizeof(float));
-        cmd->writeTexture(surfPosTex, 0, 0, surfPos.data(), size_t(cbW) * sizeof(float) * 4u);
+        cmd->writeTexture(depthWorldTex, 0, 0, depths.data(), size_t(W) * sizeof(float));
+        cmd->writeTexture(surfPosTex, 0, 0, surfPos.data(), size_t(W) * sizeof(float) * 4u);
         cmd->writeBuffer(guBuf, &gu, sizeof(gu));
         cmd->writeBuffer(tmBuf, &tm, sizeof(tm));
 
@@ -2787,8 +3356,7 @@ private:
 
         for (const Entry &e : kEntries)
         {
-            const uint32_t w = (e.idx == FB_IMAGE_INDEX_DEPTH_WORLD || e.idx == FB_IMAGE_INDEX_SURFACE_POSITION) ? W / 2u : W;
-            auto tex = MakeFbTex(e.idx, w, H);
+            auto tex = MakeFbTex(e.idx, W, H);
             fbTextures.push_back(tex);
             if (e.idx == FB_IMAGE_INDEX_FINAL) finalTex = tex;
             if (e.idx == FB_IMAGE_INDEX_BLOOM_INPUT) bloomInputTex = tex;
@@ -2864,6 +3432,11 @@ ShTonemapping MakeLinearNeutralTonemapping()
     tm.highlightDesaturation = 0.35f;
     tm.chromaPreservation = 0.35f;
     tm.tmKneeStart = 0.6f;
+    const float kneeW = (tm.tmKneeStart * (tm.tmKneeStart - 2.0f) + tm.tmWhitePoint) /
+                        std::max(tm.tmWhitePoint - 1.0f, 1e-4f);
+    tm.kneeW = kneeW;
+    tm.kneeA = -tm.tmKneeStart * tm.tmKneeStart;
+    tm.kneeB = kneeW - 2.0f * tm.tmKneeStart;
     for (float &v : tm.curve) v = -2.0f;
     return tm;
 }
@@ -2908,7 +3481,7 @@ void CheckTonemapPathToWhiteAndLinearBloom(nvrhi::IDevice *device, const std::st
     };
 
     const ShTonemapping tmBase = MakeLinearNeutralTonemapping();
-    for (uint32_t type = 0u; type <= 4u; ++type)
+    for (uint32_t type = 0u; type <= 5u; ++type)
     {
         const auto out = probe.Run(type, input, bloom, push, tmBase);
         const auto mid = atCol(out, 1);
@@ -2930,6 +3503,348 @@ void CheckTonemapPathToWhiteAndLinearBloom(nvrhi::IDevice *device, const std::st
     const auto linCore = atCol(linOut, 9);
     Require(linCore[0] > 0.99f && linCore[1] > 0.99f && linCore[2] > 0.99f,
         "linear mode must compress super-bright core to white without flat muddy orange clamp");
+}
+
+struct TonemapPowerTestContext
+{
+    PrepareFinalProbe *probe = nullptr;
+    const std::vector<float> *input = nullptr;
+    const std::vector<float> *zeroBloom = nullptr;
+    const ShTonemapping *tmBase = nullptr;
+};
+
+std::array<float, 3> SampleFinalColumn(const std::vector<float> &out, uint32_t x)
+{
+    const size_t i = size_t(x) * 4u;
+    return {out[i], out[i + 1], out[i + 2]};
+}
+
+double ColumnL1Distance(const std::vector<float> &a, const std::vector<float> &b)
+{
+    double dist = 0.0;
+    for (uint32_t x : {4u, 8u, 11u, 14u})
+    {
+        const auto ca = SampleFinalColumn(a, x);
+        const auto cb = SampleFinalColumn(b, x);
+        for (size_t c = 0; c < 3; ++c)
+        {
+            dist += std::abs(double(ca[c]) - double(cb[c]));
+        }
+    }
+    return dist;
+}
+
+void VerifyFinalOutputBoundedAndBlackPreserved(const std::vector<float> &out, float displayPeak)
+{
+    for (size_t i = 0; i < out.size(); i += 4)
+    {
+        for (size_t c = 0; c < 3; ++c)
+        {
+            const float v = out[i + c];
+            Require(std::isfinite(v) && v >= 0.0f && v <= displayPeak + 0.01f,
+                "tonemap power output stays finite and bounded by display peak");
+        }
+    }
+    const auto black = SampleFinalColumn(out, 1u);
+    for (size_t c = 0; c < 3; ++c)
+    {
+        Require(black[c] <= 1e-4f, "tonemap power preserves pure black");
+    }
+}
+
+void VerifySingleTonemapPowerMode(const TonemapPowerTestContext &ctx,
+                                  const PrepareFinalPush &push,
+                                  const std::vector<float> &offOut,
+                                  uint32_t type,
+                                  float displayPeak)
+{
+    const std::array<uint32_t, 5> sampleCols = {1u, 4u, 8u, 11u, 14u};
+    const std::array<float, 5> powers = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+    std::array<std::vector<float>, 5> outputs;
+    for (size_t p = 0; p < powers.size(); ++p)
+    {
+        ShTonemapping tm = *ctx.tmBase;
+        tm.tonemapPower = powers[p];
+        outputs[p] = ctx.probe->Run(type, *ctx.input, *ctx.zeroBloom, push, tm);
+        VerifyFinalOutputBoundedAndBlackPreserved(outputs[p], displayPeak);
+    }
+
+    float maxDiffFromOff = 0.0f;
+    for (uint32_t x : sampleCols)
+    {
+        const auto offCol = SampleFinalColumn(offOut, x);
+        const auto p0Col = SampleFinalColumn(outputs[0], x);
+        const auto p50Col = SampleFinalColumn(outputs[2], x);
+        const auto p100Col = SampleFinalColumn(outputs[4], x);
+        for (size_t c = 0; c < 3; ++c)
+        {
+            Require(std::abs(p0Col[c] - offCol[c]) < 0.01f * std::max(1.0f, offCol[c]),
+                "tonemap power 0% matches Off tonemap mode");
+            const float expectedMid = 0.5f * (p0Col[c] + p100Col[c]);
+            Require(std::abs(p50Col[c] - expectedMid) < 0.02f * std::max(1.0f, expectedMid),
+                "tonemap power 50% blends linearly between 0% and 100%");
+            if (x >= 4u)
+            {
+                maxDiffFromOff = std::max(maxDiffFromOff, std::abs(p100Col[c] - offCol[c]));
+            }
+        }
+    }
+    Require(maxDiffFromOff > 0.05f, "tonemap power 100% differs visibly from Off");
+
+    double prevDist = ColumnL1Distance(outputs[0], outputs[4]);
+    for (size_t p = 1; p < powers.size(); ++p)
+    {
+        const double dist = ColumnL1Distance(outputs[p], outputs[4]);
+        Require(dist + 1e-3 < prevDist,
+            "increasing tonemap power moves output monotonically toward full tonemapping");
+        prevDist = dist;
+    }
+
+    if (displayPeak > 1.5f)
+    {
+        const auto p50Hi = SampleFinalColumn(outputs[2], 14u);
+        const auto p0Hi = SampleFinalColumn(outputs[0], 14u);
+        const auto p100Hi = SampleFinalColumn(outputs[4], 14u);
+        Require(p100Hi[0] > 1.5f, "HDR tonemap power 100% preserves HDR display headroom");
+        Require(p50Hi[0] >= std::min(p0Hi[0], p100Hi[0]) - 0.02f &&
+            p50Hi[0] <= std::max(p0Hi[0], p100Hi[0]) + 0.02f,
+            "HDR tonemap power 50% stays between 0% and 100%");
+    }
+}
+
+void VerifyQ2RtxZeroPowerBypass(const TonemapPowerTestContext &ctx, const PrepareFinalPush &sdrPush)
+{
+    ShTonemapping tmQ2Off = *ctx.tmBase;
+    tmQ2Off.chromaPreservation = 0.8f;
+    for (float &v : tmQ2Off.curve) v = -1.5f;
+    const auto q2ExpectedOff = ctx.probe->Run(0u, *ctx.input, *ctx.zeroBloom, sdrPush, tmQ2Off);
+    tmQ2Off.tonemapPower = 0.0f;
+    const auto q2Power0 = ctx.probe->Run(1u, *ctx.input, *ctx.zeroBloom, sdrPush, tmQ2Off);
+    for (uint32_t x : {1u, 4u, 8u, 11u, 14u})
+    {
+        const auto ref = SampleFinalColumn(q2ExpectedOff, x);
+        const auto actual = SampleFinalColumn(q2Power0, x);
+        for (size_t c = 0; c < 3; ++c)
+        {
+            Require(std::abs(actual[c] - ref[c]) < 1e-3f,
+                "Q2RTX 0% power must bypass curve and chroma preservation identically to Off");
+        }
+    }
+}
+
+std::vector<float> BuildIndoorSkyHistogramImage()
+{
+    auto roomHist = Image(128, 64, 0.0f);
+    FillColoredRect(roomHist, 128, 0, 128, 0, 64, {0.00060f, 0.00035f, 0.00015f});
+    FillColoredRect(roomHist, 128, 0, 26, 0, 64, {0.15f, 0.15f, 0.14f});
+    FillColoredRect(roomHist, 128, 26, 58, 0, 64, {0.00005f, 0.00003f, 0.00001f});
+    return roomHist;
+}
+
+ShTonemapping VerifyCalibratedIndoorMetering(const TonemapPowerTestContext &ctx,
+                                           ExposureProbe &exposureProbe,
+                                           const std::vector<float> &roomHist,
+                                           const PrepareFinalPush &sdrPush)
+{
+    ExposureProbe::ExposureRunConfig cfg{};
+    cfg.low = 25.0f;
+    cfg.high = 85.0f;
+    cfg.minLuminance = 0.0035f;
+    cfg.maxLuminance = 16.0f;
+    ShTonemapping metered = exposureProbe.RunWithConfig(128, 64, roomHist, cfg);
+    metered.tmWhitePoint = 20.0f;
+    metered.chromaPreservation = 0.8f;
+    metered.highlightDesaturation = 0.0f;
+    metered.tmKneeStart = 0.6f;
+    metered.kneeW = (metered.tmKneeStart * (metered.tmKneeStart - 2.0f) + metered.tmWhitePoint) /
+                    std::max(metered.tmWhitePoint - 1.0f, 1e-4f);
+    metered.kneeA = -metered.tmKneeStart * metered.tmKneeStart;
+    metered.kneeB = metered.kneeW - 2.0f * metered.tmKneeStart;
+
+    auto roomSample = Image(PrepareFinalProbe::W, PrepareFinalProbe::H, 0.0f);
+    FillColoredRect(roomSample, PrepareFinalProbe::W, 0, 4, 0, PrepareFinalProbe::H, {0.00005f, 0.00003f, 0.00001f});
+    FillColoredRect(roomSample, PrepareFinalProbe::W, 4, 12, 0, PrepareFinalProbe::H, {0.00060f, 0.00035f, 0.00015f});
+    FillColoredRect(roomSample, PrepareFinalProbe::W, 12, 16, 0, PrepareFinalProbe::H, {0.15f, 0.15f, 0.14f});
+
+    const auto meteredOff = ctx.probe->Run(0u, roomSample, *ctx.zeroBloom, sdrPush, metered);
+    Require(SampleFinalColumn(meteredOff, 6u)[0] >= 0.011f,
+        "calibrated min adapted luminance keeps indoor walls visible without black crush in Off mode");
+    for (uint32_t type : {1u, 2u, 3u, 4u})
+    {
+        for (float power : {0.0f, 1.0f})
+        {
+            ShTonemapping tmMode = metered;
+            tmMode.tonemapPower = power;
+            const auto out = ctx.probe->Run(type, roomSample, *ctx.zeroBloom, sdrPush, tmMode);
+            Require(SampleFinalColumn(out, 6u)[0] >= 0.011f,
+                "calibrated exposure keeps indoor walls visible across every tonemapper");
+            if (power == 0.0f)
+            {
+                for (uint32_t col : {6u, 14u})
+                {
+                    const auto ref = SampleFinalColumn(meteredOff, col);
+                    const auto actual = SampleFinalColumn(out, col);
+                    for (size_t c = 0; c < 3; ++c)
+                    {
+                        Require(std::abs(actual[c] - ref[c]) < 1e-3f,
+                            "0% tonemap power matches Off under calibrated indoor+sky exposure");
+                    }
+                }
+            }
+        }
+    }
+    return metered;
+}
+
+void VerifyNativeSdrFixedExposure(ExposureProbe &exposureProbe,
+                                  const std::vector<float> &roomHist,
+                                  const ShTonemapping &hdrDarkMetered)
+{
+    auto brightRoomHist = Image(128, 64, 0.0f);
+    FillColoredRect(brightRoomHist, 128, 0, 128, 0, 64, {0.04f, 0.035f, 0.025f});
+    FillColoredRect(brightRoomHist, 128, 0, 48, 0, 64, {0.02f, 0.018f, 0.014f});
+    FillColoredRect(brightRoomHist, 128, 48, 108, 0, 64, {0.08f, 0.07f, 0.05f});
+    FillColoredRect(brightRoomHist, 128, 108, 128, 0, 64, {0.8f, 0.75f, 0.7f});
+
+    ExposureProbe::ExposureRunConfig cfg{};
+    cfg.low = 25.0f;
+    cfg.high = 85.0f;
+    cfg.minLuminance = 0.0035f;
+    cfg.maxLuminance = 16.0f;
+    const ShTonemapping brightMetered = exposureProbe.RunWithConfig(128, 64, brightRoomHist, cfg);
+    Require(brightMetered.adaptedLuminance > hdrDarkMetered.adaptedLuminance * 2.0f,
+        "HDR auto-exposure still adapts dynamically across dark and bright scenes");
+
+    cfg.tonemapType = 5u;
+    const ShTonemapping sdrDarkExp = exposureProbe.RunWithConfig(128, 64, roomHist, cfg);
+    const ShTonemapping sdrBrightExp = exposureProbe.RunWithConfig(128, 64, brightRoomHist, cfg);
+    Require(std::abs(sdrDarkExp.adaptedLuminance - 0.25f) < 1e-4f &&
+            std::abs(sdrDarkExp.avgLuminance - 0.25f) < 1e-4f &&
+            std::abs(sdrBrightExp.adaptedLuminance - 0.25f) < 1e-4f &&
+            std::abs(sdrBrightExp.avgLuminance - 0.25f) < 1e-4f,
+        "Native SDR locks adapted and average luminance to fixed 0.25 without auto-exposure pumping");
+}
+
+void VerifyNativeSdrLinearRampAndBias(const TonemapPowerTestContext &ctx, const PrepareFinalPush &sdrPush)
+{
+    constexpr uint32_t W = PrepareFinalProbe::W;
+    constexpr uint32_t H = PrepareFinalProbe::H;
+    const std::array<float, 16> sdrLinearRamp = {
+        0.005f, 0.01f, 0.02f, 0.04f, 0.08f, 0.12f, 0.18f, 0.25f,
+        0.35f,  0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.92f, 1.0f
+    };
+    auto sdrRampImg = Image(W, H, 0.0f);
+    for (uint32_t x = 0; x < W; ++x)
+    {
+        const float v = sdrLinearRamp[x];
+        FillColoredRect(sdrRampImg, W, x, x + 1u, 0, H, {v, v, v});
+    }
+    for (float power : {1.0f, 0.0f})
+    {
+        ShTonemapping tmSdr = *ctx.tmBase;
+        tmSdr.adaptedLuminance = 0.25f;
+        tmSdr.tmExposureBias = 0.0f;
+        tmSdr.tonemapPower = power;
+        const auto sdrRampOut = ctx.probe->Run(5u, sdrRampImg, *ctx.zeroBloom, sdrPush, tmSdr);
+        float prevLuma = -1.0f;
+        for (uint32_t x = 0; x < W; ++x)
+        {
+            const auto c = SampleFinalColumn(sdrRampOut, x);
+            for (size_t ch = 0; ch < 3; ++ch)
+            {
+                Require(std::abs(c[ch] - sdrLinearRamp[x]) < 2e-3f,
+                    "Native SDR outputs exact 1:1 linear values across [0, 1] without a tonemap curve");
+            }
+            const float l = 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2];
+            Require(l > prevLuma, "Native SDR output must be strictly monotonic");
+            prevLuma = l;
+        }
+    }
+
+    auto biasImg = Image(W, H, 0.0f);
+    FillColoredRect(biasImg, W, 0, W, 0, H, {0.2f, 0.2f, 0.2f});
+    ShTonemapping tmBias = *ctx.tmBase;
+    tmBias.adaptedLuminance = 0.25f;
+    tmBias.tmExposureBias = 1.0f;
+    const auto plus1 = SampleFinalColumn(ctx.probe->Run(5u, biasImg, *ctx.zeroBloom, sdrPush, tmBias), 0u);
+    tmBias.tmExposureBias = -1.0f;
+    const auto minus1 = SampleFinalColumn(ctx.probe->Run(5u, biasImg, *ctx.zeroBloom, sdrPush, tmBias), 0u);
+    for (size_t ch = 0; ch < 3; ++ch)
+    {
+        Require(std::abs(plus1[ch] - 0.4f) < 2e-3f, "Native SDR +1 EV scales linear midtone by 2x");
+        Require(std::abs(minus1[ch] - 0.1f) < 2e-3f, "Native SDR -1 EV scales linear midtone by 0.5x");
+    }
+}
+
+void VerifyNativeSdrSpikeHeadroom(const TonemapPowerTestContext &ctx, const PrepareFinalPush &sdrPush)
+{
+    constexpr uint32_t W = PrepareFinalProbe::W;
+    constexpr uint32_t H = PrepareFinalProbe::H;
+    auto spikeImg = Image(W, H, 0.0f);
+    FillColoredRect(spikeImg, W, 0, 5, 0, H, {2.0f, 2.0f, 2.0f});
+    FillColoredRect(spikeImg, W, 5, 10, 0, H, {4.0f, 4.0f, 4.0f});
+    FillColoredRect(spikeImg, W, 10, 16, 0, H, {2.5f, 0.3f, 0.1f});
+
+    ShTonemapping tmSpike = *ctx.tmBase;
+    tmSpike.adaptedLuminance = 0.25f;
+    tmSpike.tmExposureBias = 0.0f;
+
+    PrepareFinalPush hdrPush{};
+    hdrPush.opticalCaControl[1] = 5.0f;
+    for (const auto &pushCfg : {sdrPush, hdrPush})
+    {
+        const auto spikeOut = ctx.probe->Run(5u, spikeImg, *ctx.zeroBloom, pushCfg, tmSpike);
+        for (uint32_t col : {2u, 7u, 13u})
+        {
+            const auto c = SampleFinalColumn(spikeOut, col);
+            for (size_t ch = 0; ch < 3; ++ch)
+            {
+                Require(std::isfinite(c[ch]) && c[ch] >= 0.0f && c[ch] <= 1.005f,
+                    "Native SDR caps super-1.0 spikes within [0, 1] even on an HDR display");
+            }
+        }
+        const auto redSpike = SampleFinalColumn(spikeOut, 13u);
+        Require(redSpike[0] > redSpike[1] && redSpike[1] >= redSpike[2],
+            "Native SDR preserves dominant channel ordering on saturated super-1.0 spikes");
+    }
+}
+
+void CheckTonemapPowerAllModes(nvrhi::IDevice *device, const std::string &shaders, ExposureProbe &exposureProbe)
+{
+    PrepareFinalProbe probe(device, shaders);
+    constexpr uint32_t W = PrepareFinalProbe::W;
+    constexpr uint32_t H = PrepareFinalProbe::H;
+
+    auto input = Image(W, H, 0.0f);
+    FillColoredRect(input, W, 3, 6, 0, H, {0.05f, 0.03f, 0.02f});
+    FillColoredRect(input, W, 6, 10, 0, H, {0.6f, 0.25f, 0.10f});
+    FillColoredRect(input, W, 10, 13, 0, H, {4.0f, 1.5f, 0.4f});
+    FillColoredRect(input, W, 13, 16, 0, H, {12.0f, 3.6f, 0.6f});
+
+    const auto zeroBloom = Image(W, H, 0.0f);
+    const ShTonemapping tmBase = MakeLinearNeutralTonemapping();
+    const TonemapPowerTestContext ctx{&probe, &input, &zeroBloom, &tmBase};
+
+    for (float displayPeak : {1.0f, 5.0f})
+    {
+        PrepareFinalPush push{};
+        push.opticalCaControl[1] = displayPeak;
+        const auto offOut = probe.Run(0u, input, zeroBloom, push, tmBase);
+        for (uint32_t type : {1u, 2u, 3u, 4u})
+        {
+            VerifySingleTonemapPowerMode(ctx, push, offOut, type, displayPeak);
+        }
+    }
+
+    PrepareFinalPush sdrPush{};
+    sdrPush.opticalCaControl[1] = 1.0f;
+    VerifyQ2RtxZeroPowerBypass(ctx, sdrPush);
+
+    const std::vector<float> roomHist = BuildIndoorSkyHistogramImage();
+    const ShTonemapping metered = VerifyCalibratedIndoorMetering(ctx, exposureProbe, roomHist, sdrPush);
+    VerifyNativeSdrFixedExposure(exposureProbe, roomHist, metered);
+    VerifyNativeSdrLinearRampAndBias(ctx, sdrPush);
+    VerifyNativeSdrSpikeHeadroom(ctx, sdrPush);
 }
 
 class BloomChainProbe
@@ -3336,6 +4251,7 @@ int main(int argc, char **argv)
             CheckCasAndColorGrading(device, argv[1]);
             CheckColorCompositing(device, argv[2]);
             CheckTonemapPathToWhiteAndLinearBloom(device, argv[1]);
+            CheckTonemapPowerAllModes(device, argv[1], probe);
             CheckHdrPresentOutput(device, argv[1]);
             CheckGameplayColor(device, argv[1]);
             CheckBilinearEffects(device, argv[1]);

@@ -48,6 +48,10 @@ public:
     uint32_t PushGeometry(VertexCollectorFilterTypeFlags type, const VkAccelerationStructureGeometryKHR& geom);
     void PushPrimitiveCount(VertexCollectorFilterTypeFlags type, uint32_t primCount);
     void PushRangeInfo(VertexCollectorFilterTypeFlags type, const VkAccelerationStructureBuildRangeInfoKHR &rangeInfo);
+    uint32_t ReserveSlot(
+        const VkAccelerationStructureGeometryKHR &geom,
+        const VkAccelerationStructureBuildRangeInfoKHR &rangeInfo,
+        uint32_t primCount);
 
     VertexCollectorFilterTypeFlags GetFilter() const;
     uint32_t GetGeometryCount() const;

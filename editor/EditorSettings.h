@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <string>
 
+#include <qray/effects_policy.h>
 #include <qray/qray.h>
 
 struct EditorLevelSky;
@@ -112,17 +113,17 @@ struct EditorRenderSettings
     float volumeAsymmetry = 0.0f;
 
     // Tonemap
-    float tonemapWhite = 20.0f;
-    float tonemapChroma = 0.35f;
-    float tonemapDesat = 0.35f;
+    float tonemapWhite = QR_DEFAULT_TONEMAP_WHITE_POINT;
+    float tonemapChroma = QR_DEFAULT_TONEMAP_CHROMA;
+    float tonemapDesat = QR_DEFAULT_TONEMAP_DESAT;
     float tonemapMaxLog = 0.0f;
     float tonemapMinLog = -8.0f;
-    int32_t tonemapType = 1;
+    int32_t tonemapType = int32_t(QR_TONEMAP_MODE_SDR);
     bool autoExposure = true;               // rt_auto_exposure
-    float exposureBias = 0.0f;              // rt_exposure_bias
-    int32_t hdrDisplayMode = 0;             // rt_hdr_mode (0=Off, 1=HDR10 PQ, 2=scRGB, 3=Auto)
-    float hdrPeakNits = 1000.0f;            // rt_hdr_peak_nits
-    float hdrPaperWhiteNits = 200.0f;       // rt_hdr_paper_white
+    float exposureBias = QR_DEFAULT_EXPOSURE_BIAS; // rt_exposure_bias
+    int32_t hdrDisplayMode = int32_t(QR_HDR_DISPLAY_MODE_OFF); // rt_hdr_mode (0=Off, 1=HDR10 PQ, 2=scRGB, 3=Auto)
+    float hdrPeakNits = QR_DEFAULT_HDR_PEAK_NITS;              // rt_hdr_peak_nits
+    float hdrPaperWhiteNits = QR_DEFAULT_HDR_PAPER_WHITE;      // rt_hdr_paper_white
     bool hdrDisplaySupported = false;       // transient runtime status
     bool hdrDisplayActive = false;          // transient runtime status
     int32_t hdrDisplayActiveMode = 0;       // transient runtime status
@@ -158,31 +159,31 @@ struct EditorRenderSettings
     // strength of zero because the game does the same -- its halos come from the post effect --
     // and a host that leaves QrDrawFrameInfo::pBloomParams null instead gets the SDK's default
     // strength of one with an emission multiplier of 64, which blooms the whole frame.
-    bool bloomEnabled = true;              // rt_bloom
-    float bloomEmissionMultiplier = 50.0f; // rt_bloom_emis_mult
-    float bloomIntensity = 0.16f;          // rt_bloom_intensity, post effect
-    float bloomThreshold = 1.15f;          // rt_bloom_threshold
-    float bloomKnee = 0.70f;               // rt_bloom_knee
-    float bloomScatter = 0.84f;            // rt_bloom_scatter
-    float bloomRadius = 0.085f;            // rt_bloom_radius
-    int32_t bloomQuality = 2;              // rt_bloom_quality
+    bool bloomEnabled = QR_DEFAULT_BLOOM != 0.0f;              // rt_bloom
+    float bloomEmissionMultiplier = 50.0f;                     // rt_bloom_emis_mult
+    float bloomIntensity = QR_DEFAULT_BLOOM_INTENSITY;         // rt_bloom_intensity, post effect
+    float bloomThreshold = 1.15f;                              // rt_bloom_threshold
+    float bloomKnee = 0.70f;                                   // rt_bloom_knee
+    float bloomScatter = 0.84f;                                // rt_bloom_scatter
+    float bloomRadius = 0.085f;                                // rt_bloom_radius
+    int32_t bloomQuality = int32_t(QR_DEFAULT_BLOOM_QUALITY);  // rt_bloom_quality
 
     // Screen post effects. gl_vidsdl.c builds these from rt_vignette, rt_filmgrain,
     // rt_sharpen_strength, rt_local_exposure, lens flare, distortion, motion blur, color
     // grading and chromatic aberration on every frame.
-    float vignetteIntensity = 0.5f;    // rt_vignette
-    float vignetteStart = 0.45f;       // rt_vignette_start
-    float vignetteEnd = 1.0f;          // rt_vignette_end
-    float vignetteRoundness = 0.35f;   // rt_vignette_roundness
-    float filmGrainIntensity = 0.5f;   // rt_filmgrain
-    float filmGrainSize = 1.0f;        // rt_filmgrain_size
-    float sharpenStrength = 0.5f;      // rt_sharpen_strength
-    float localExposure = 0.1f;        // rt_local_exposure
-    float chromaticAberration = 0.0f;  // rt_chromatic_aberration
+    float vignetteIntensity = QR_DEFAULT_VIGNETTE;             // rt_vignette
+    float vignetteStart = 0.45f;                               // rt_vignette_start
+    float vignetteEnd = 1.0f;                                  // rt_vignette_end
+    float vignetteRoundness = 0.35f;                           // rt_vignette_roundness
+    float filmGrainIntensity = QR_DEFAULT_FILMGRAIN;           // rt_filmgrain
+    float filmGrainSize = 1.0f;                                // rt_filmgrain_size
+    float sharpenStrength = QR_DEFAULT_SHARPEN_STRENGTH;       // rt_sharpen_strength
+    float localExposure = QR_DEFAULT_LOCAL_EXPOSURE;           // rt_local_exposure
+    float chromaticAberration = QR_DEFAULT_CHROMATIC_ABERRATION; // rt_chromatic_aberration
 
     // Spherical Lens Flare
-    bool lensFlareEnabled = true;           // rt_lens_flare
-    float lensFlareIntensity = 0.22f;       // rt_lens_flare_intensity
+    bool lensFlareEnabled = QR_DEFAULT_LENS_FLARE != 0.0f;         // rt_lens_flare
+    float lensFlareIntensity = QR_DEFAULT_LENS_FLARE_INTENSITY;    // rt_lens_flare_intensity
     float lensFlareThreshold = 4.5f;        // rt_lens_flare_threshold
     float lensFlareKnee = 0.30f;            // rt_lens_flare_knee
     float lensFlareCenterExclusion = 0.35f; // rt_lens_flare_center_exclusion
@@ -198,7 +199,7 @@ struct EditorRenderSettings
     int32_t lensFlareQuality = 0;           // rt_lens_flare_quality
 
     // Screen Distortion (heat haze / shockwaves / vortex)
-    bool distortionEnabled = true;          // rt_distortion
+    bool distortionEnabled = QR_DEFAULT_DISTORTION != 0.0f;        // rt_distortion
     float heatHazeScale = 1.0f;             // rt_distortion_heathaze
     float shockwaveScale = 1.0f;            // rt_distortion_shockwave
     float vortexScale = 1.0f;               // rt_distortion_vortex
@@ -207,16 +208,16 @@ struct EditorRenderSettings
     int32_t distortionQuality = 1;          // rt_distortion_quality
 
     // Per-Object Motion Blur
-    bool motionBlurEnabled = false;         // rt_motionblur
-    float motionBlurIntensity = 0.5f;       // rt_motionblur_intensity
+    bool motionBlurEnabled = QR_DEFAULT_MOTIONBLUR != 0.0f;        // rt_motionblur
+    float motionBlurIntensity = QR_DEFAULT_MOTIONBLUR_INTENSITY;   // rt_motionblur_intensity
     float motionBlurCameraScale = 0.0f;     // rt_motionblur_camera_scale
     float motionBlurMaxRadius = 24.0f;      // rt_motionblur_max_radius
     int32_t motionBlurSamples = 8;          // rt_motionblur_samples
     bool motionBlurWeapon = false;          // rt_motionblur_weapon
 
     // Screen Water Droplets (post-submersion emergence)
-    bool waterDropsEnabled = true;          // rt_waterdrops
-    float waterDropsIntensity = 1.0f;       // rt_waterdrops_intensity
+    bool waterDropsEnabled = QR_DEFAULT_WATERDROPS != 0.0f;        // rt_waterdrops
+    float waterDropsIntensity = QR_DEFAULT_WATERDROPS_INTENSITY;   // rt_waterdrops_intensity
     float waterDropsDuration = 4.5f;        // rt_waterdrops_duration
     float waterDropsDensity = 1.0f;         // rt_waterdrops_density
 
@@ -288,7 +289,7 @@ struct EditorRenderSettings
     float renderScale = 100.0f;         // rt_renderscale (<= 0 means 100%)
     int32_t upscaleFsr31 = 0;           // rt_upscale_fsr31
     int32_t upscaleDlss = 0;            // rt_upscale_dlss
-    int32_t sharpenMode = 0;            // rt_sharpen
+    int32_t sharpenMode = int32_t(QR_DEFAULT_SHARPEN); // rt_sharpen
 
     // Camera / mouse-look matching Quake's sensitivity, m_yaw and m_pitch.
     float mouseSensitivity = 3.0f;
@@ -299,6 +300,7 @@ struct EditorRenderSettings
     // key gets. The colour starts white because that is the engine's own default
     // for a level whose file carries no `color:` key, so the preview of such a
     // level is the fog the game shows rather than a black one.
+    bool fogEnabled = false;
     float fogColor[3] = { 1.0f, 1.0f, 1.0f };
     float fogDensity = 0.0f;
     float fogSkyBlend = 0.0f;

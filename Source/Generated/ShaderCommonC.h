@@ -78,6 +78,12 @@ namespace qray
 #define INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER (1 << 2)
 #define INSTANCE_CUSTOM_INDEX_FLAG_SKY (1 << 3)
 #define INSTANCE_CUSTOM_INDEX_FLAG_DECALS (1 << 4)
+#define INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM (1 << 5)
+#define INSTANCE_CUSTOM_INDEX_FLAGS_MASK (0x1F)
+#define INSTANCE_CUSTOM_INDEX_GEOM_SHIFT (6)
+#define INSTANCE_CUSTOM_INDEX_GEOM_MASK (0x1FFF)
+#define MAX_INSTANCED_GEOMETRIES_COUNT (8192)
+#define INSTANCED_GEOM_OFFSET (153600)
 #define INSTANCE_MASK_WORLD_0 (1)
 #define INSTANCE_MASK_WORLD_1 (2)
 #define INSTANCE_MASK_WORLD_2 (4)
@@ -340,7 +346,7 @@ struct ShGlobalUniform
     uint32_t coreQ2RTX;
     uint32_t q2DepthGradMode;
     float skyNee;
-    uint32_t __padLightStats;
+    uint32_t surfaceStainWetReflections;
     uint32_t reflRefrEarlyOut;
     uint32_t neeLightSamples;
     float turbWarpStrength;
@@ -368,10 +374,7 @@ struct ShGlobalUniform
     uint32_t glassDenoise;
     uint32_t glassParticles;
     float sceneUnitsPerHostUnit;
-    uint32_t __pad7;
-    uint32_t __pad8;
-    uint32_t __pad9;
-    uint32_t __pad10;
+    float sdrLightingParams[4];
     float lightVolumeParams[4];
     float lightVolumeLocalParams[32];
     float radianceCacheParams[4];

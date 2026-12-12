@@ -219,6 +219,21 @@ float getGeometryFactorClamped(const float3 lightNormal, const float3 lightToSur
     return max(0.0, dot(lightNormal, lightToSurface)) * safePositiveRcp(square(surfaceToLightDistance));
 }
 
+bool isSdrLightingMode()
+{
+    return globalUniform.sdrLightingParams.x > 0.0;
+}
+
+float sdrEffectiveDistanceSq(float dist)
+{
+    return max(globalUniform.sdrLightingParams.y, 0.25) + 0.85 * max(dist, 0.0);
+}
+
+float sdrEffectiveDistance(float dist)
+{
+    return sqrt(sdrEffectiveDistanceSq(dist));
+}
+
 float safeSolidAngle(float a)
 {
     return a > 0.0 && !isnan(a) && !isinf(a) ? clamp(a, 0.0, 4.0 * M_PI) : 0.0;
@@ -226,7 +241,10 @@ float safeSolidAngle(float a)
 
 float calcSolidAngleForSphere(float sphereRadius, float distanceToSphereCenter)
 {
-    float sinTheta = sphereRadius / max(sphereRadius, distanceToSphereCenter);
+    const float effDist = isSdrLightingMode()
+        ? sdrEffectiveDistance(distanceToSphereCenter)
+        : distanceToSphereCenter;
+    float sinTheta = sphereRadius / max(sphereRadius, effDist);
     float cosTheta = sqrt(1.0 - sinTheta * sinTheta);
     return safeSolidAngle(2 * M_PI * (1.0 - cosTheta));
 }
@@ -238,7 +256,10 @@ float calcSolidAngleForArea(float area, const float3 areaPosition, const float3 
     const DirectionAndLength areaLightToSurf = calcDirectionAndLength(areaPosition, surfPosition);
     const float areaReg = max(area * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
     const float cosNL = abs(dot(areaNormal, areaLightToSurf.dir));
-    return safeSolidAngle(area * cosNL * safePositiveRcp(square(areaLightToSurf.len) + areaReg));
+    const float distSq = isSdrLightingMode()
+        ? sdrEffectiveDistanceSq(areaLightToSurf.len)
+        : square(areaLightToSurf.len);
+    return safeSolidAngle(area * cosNL * safePositiveRcp(distSq + areaReg));
 }
 
 float getTexturedAreaLightDw(float area, const float3 lightNormal, const float3 lightToSurf, float distance)
@@ -246,7 +267,8 @@ float getTexturedAreaLightDw(float area, const float3 lightNormal, const float3 
     const float cosNL = max(dot(lightNormal, lightToSurf), 0.0);
     const float dist = max(distance, DTAL_MIN_DISTANCE);
     const float areaReg = max(area * (0.5 / M_PI), square(DTAL_MIN_DISTANCE));
-    const float dw = area * cosNL * safePositiveRcp(square(dist) + areaReg);
+    const float distSq = isSdrLightingMode() ? sdrEffectiveDistanceSq(dist) : square(dist);
+    const float dw = area * cosNL * safePositiveRcp(distSq + areaReg);
 
     return (isnan(dw) || isinf(dw) || dw < 0.0) ? 0.0 : dw;
 }
@@ -411,7 +433,7 @@ LightSample sampleDirectionalLight(const DirectionalLight l, const float3 surfPo
 
     LightSample r;
     r.position = surfPosition - lightNormal * MAX_RAY_LENGTH;
-    r.color = l.color;
+    r.color = isSdrLightingMode() ? (l.color * 0.42) : l.color;
     r.dw = 1.0;
 
     return r;
@@ -426,7 +448,7 @@ LightSample sampleSphereLight(const SphereLight l, const float3 surfPosition, co
 
     LightSample r;
     r.position = l.center + lightNormal * l.radius;
-    r.color = l.color;
+    r.color = isSdrLightingMode() ? (l.color * globalUniform.sdrLightingParams.x) : l.color;
     r.dw = calcSolidAngleForSphere(l.radius, toLightCenter.len);
 
     return r;
@@ -437,6 +459,10 @@ LightSample sampleTriangleLight(const TriangleLight l, const float3 surfPosition
     LightSample r;
     r.position = sampleTriangle(l.position[0], l.position[1], l.position[2], pointRnd.x, pointRnd.y);
     r.color = l.color * getPolySpotFactor(l.normal, normalize(surfPosition - r.position));
+    if (isSdrLightingMode())
+    {
+        r.color *= globalUniform.sdrLightingParams.x;
+    }
     r.dw = calcSolidAngleForArea(l.area, r.position, l.normal, surfPosition);
 
     return r;
@@ -593,8 +619,9 @@ LightSample sampleProjectedAreaLight(const TexturedAreaLight l, const float3 sur
     const float cosNL_surf = max(0.0, dot(l.normal, lightToSurf.dir));
 
     r.position = pos;
-    r.color = l.color * mask * spotlight;
-    r.dw = safeSolidAngle(emiss * l.area * cosNL_surf * safePositiveRcp(square(lightToSurf.len) + areaReg));
+    r.color = l.color * mask * spotlight * (isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0);
+    const float distSq = isSdrLightingMode() ? sdrEffectiveDistanceSq(lightToSurf.len) : square(lightToSurf.len);
+    r.dw = safeSolidAngle(emiss * l.area * cosNL_surf * safePositiveRcp(distSq + areaReg));
 
     return r;
 }
@@ -628,7 +655,7 @@ LightSample sampleTexturedAreaLight(const TexturedAreaLight l, const float3 surf
     const float cosNL = max(dot(l.normal, lightToSurf.dir), 0.0);
     const float spotlight = (l.coneCosOuter > 0.0) ? getSpotFactor(cosNL, l.coneCosInner, l.coneCosOuter) : sqrt(cosNL);
 
-    r.color = l.color * mask * spotlight;
+    r.color = l.color * mask * spotlight * (isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0);
     r.dw = emiss * getTexturedAreaLightDw(l.area, l.normal, lightToSurf.dir, lightToSurf.len);
 
     return r;
@@ -727,7 +754,7 @@ LightSample sampleSpotLight(const SpotLight l, const float3 surfPosition, const 
         l.center, l.direction, l.radius, l.cosAngleInner, l.cosAngleOuter, surfPosition);
     const DirectionAndLength toLightCenter = calcDirectionAndLength(surfPosition, l.center);
 
-    r.color = l.color * spotlight;
+    r.color = l.color * spotlight * (isSdrLightingMode() ? globalUniform.sdrLightingParams.x : 1.0);
     r.dw = calcSolidAngleForSphere(l.radius, toLightCenter.len);
 
     return r;

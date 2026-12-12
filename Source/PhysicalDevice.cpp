@@ -18,6 +18,7 @@
 #include "PhysicalDevice.h"
 
 #include "GpuContextInternal.h"
+#include "MemoryTypeSelection.h"
 #include "RHI/NvrhiRequirements.h"
 
 #include <algorithm>
@@ -146,7 +147,9 @@ const VkPhysicalDeviceDriverProperties &PhysicalDevice::GetDriverProperties() co
     return driverProperties;
 }
 
-uint32_t PhysicalDevice::GetMemoryTypeIndex(uint32_t memoryTypeBits, VkFlags requirementsMask) const
+uint32_t PhysicalDevice::GetMemoryTypeIndex(uint32_t memoryTypeBits,
+                                            VkFlags requirementsMask,
+                                            VkFlags preferredFlags) const
 {
     const bool wantsDeviceLocal = (requirementsMask & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
     const bool wantsHostVisible = (requirementsMask & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
@@ -161,29 +164,26 @@ uint32_t PhysicalDevice::GetMemoryTypeIndex(uint32_t memoryTypeBits, VkFlags req
         avoidedFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     }
 
-    for (uint32_t pass = 0; pass < 2; pass++)
+    uint32_t flags[VK_MAX_MEMORY_TYPES] = {};
+    const uint32_t typeCount = std::min<uint32_t>(memoryProperties.memoryTypeCount, VK_MAX_MEMORY_TYPES);
+    for (uint32_t i = 0; i < typeCount; i++)
     {
-        uint32_t bits = memoryTypeBits;
-        const VkMemoryPropertyFlags disallowed = (pass == 0) ? avoidedFlags : 0;
+        flags[i] = memoryProperties.memoryTypes[i].propertyFlags;
+    }
 
-        for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; i++)
-        {
-            if ((bits & 1u) != 0)
-            {
-                const VkMemoryPropertyFlags flags = memoryProperties.memoryTypes[i].propertyFlags;
-                if ((flags & requirementsMask) == requirementsMask && (flags & disallowed) == 0)
-                {
-                    return i;
-                }
-            }
+    const MemoryTypeSelectionQuery query = {
+        flags,
+        typeCount,
+        memoryTypeBits,
+        requirementsMask,
+        preferredFlags,
+        avoidedFlags,
+    };
 
-            bits >>= 1u;
-        }
-
-        if (disallowed == 0)
-        {
-            break;
-        }
+    uint32_t selectedIndex = 0u;
+    if (SelectMemoryTypeIndex(query, selectedIndex))
+    {
+        return selectedIndex;
     }
 
     throw QrException(QR_GRAPHICS_API_ERROR, "Can't find memory type for given memory property flags (" + std::to_string(requirementsMask) + ")");

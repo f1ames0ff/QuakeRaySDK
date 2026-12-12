@@ -57,7 +57,7 @@ struct LightShaftParams_BT
     float smokeCurlStrength;
     float smokeDetailScale;
     float smokeWindSpeed;
-    uint accumPad0;
+    uint accumPad0; // 1 = half-res accum + H/V blur + 2x2 bilateral upscale; 0 = full-res
     uint accumPad1;
     uint accumPad2;
 };
@@ -85,6 +85,7 @@ struct LightShaftVolumeParams_BT
     float4 sunDirection;
     float4 sunColor;
     float4 mediumEmissive;
+    // .xyz: previous frame camera position; .w > 0.5 indicates transparencyFroxels were pre-populated.
     float4 prevCameraPosition;
     uint historyValid;
     uint sunEnabled;

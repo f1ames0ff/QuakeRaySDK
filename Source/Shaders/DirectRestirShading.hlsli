@@ -153,12 +153,6 @@ float traceScreenContactShadow(
         return 1.0;
     }
 
-    const int2 originRegPix = getRegularPixFromCheckerboardPix(cbPix);
-    const float3 camPos = globalUniform.cameraPosition.xyz;
-    const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(originRegPix)));
-    const float3 toCam = -primaryRayDir;
-    const float3 pomOrigin = camPos + primaryRayDir * depthCurr;
-
     const float maxContactLen = clamp(globalUniform.ssdoParams.z * 0.30, 0.03, 0.16);
     const float marchLen = min(maxContactLen, lightDist * 0.85);
     if (marchLen <= 0.004)
@@ -167,6 +161,17 @@ float traceScreenContactShadow(
     }
 
     const float pixelAngle = max(globalUniform.cameraRayConeSpreadAngle, 5e-4);
+    if (marchLen < depthCurr * pixelAngle * 1.25)
+    {
+        return 1.0;
+    }
+
+    const int2 originRegPix = getRegularPixFromCheckerboardPix(cbPix);
+    const float3 camPos = globalUniform.cameraPosition.xyz;
+    const float3 primaryRayDir = safeNormalize(getRayDir(getPixelUVWithJitter(originRegPix)));
+    const float3 toCam = -primaryRayDir;
+    const float3 pomOrigin = camPos + primaryRayDir * depthCurr;
+
     const float cosView = max(abs(dot(currGeoNorm, toCam)), 0.12);
     const float maxThickness = max(marchLen * 0.85, 0.035);
     const float occStrength = saturate(globalUniform.ssdoParams.y * 0.75);
@@ -216,18 +221,14 @@ float traceScreenContactShadow(
                 const float depthDiff = sampleDepth - sceneDepth;
                 if (depthDiff > depthBias && depthDiff < maxThickness)
                 {
-                    if (framebufIsSky_Sampled.Load(int3(tapCb, 0)).r == 0u &&
-                        framebufThroughput_Sampled.Load(int3(tapCb, 0)).a <= 0.5)
+                    const float tNorm = (float(step) + 0.5) * 0.2;
+                    const float stepOcc =
+                        saturate((depthDiff - depthBias) / max(0.005, depthBias * 0.5)) *
+                        saturate(1.0 - tNorm * 0.30);
+                    contactVis = min(contactVis, 1.0 - stepOcc * occStrength);
+                    if (contactVis <= minContactVis)
                     {
-                        const float tNorm = (float(step) + 0.5) * 0.2;
-                        const float stepOcc =
-                            saturate((depthDiff - depthBias) / max(0.005, depthBias * 0.5)) *
-                            saturate(1.0 - tNorm * 0.30);
-                        contactVis = min(contactVis, 1.0 - stepOcc * occStrength);
-                        if (contactVis <= minContactVis)
-                        {
-                            break;
-                        }
+                        break;
                     }
                 }
             }

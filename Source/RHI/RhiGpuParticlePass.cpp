@@ -49,6 +49,7 @@ constexpr const char *FLUID_RESOLVE_FRAG_SHADER_NAME = "RsGpuFluidResolve.frag.s
 constexpr uint32_t FLUID_BUCKET_INDEX = 6u;
 constexpr uint32_t SIM_FLAG_ENABLE_COLLISION = 1u << 0;
 constexpr uint32_t SIM_FLAG_INVALIDATE_STATIC_ATTACH = 1u << 1;
+constexpr uint32_t SIM_FLAG_LIQUID_WAVES = 1u << 2;
 
 constexpr uint32_t kInitialIndirectArgs[RhiGpuParticlePass::DRAW_BUCKET_COUNT * 4u] = {
     6u,  0u, 0u, 0u,
@@ -459,8 +460,8 @@ struct StainKindDefaults
 };
 
 constexpr StainKindDefaults kStainKindDefaults[] = {
-    // The dark venous tone absorbs green/blue instead of repeating the bright sprite colour.
-    { QR_SURFACE_STAIN_BLOOD, 0.55f, 0.85f, 0.0f, { 0.045f, 0.0015f, 0.0012f } },
+    // The pure red tone absorbs green/blue instead of repeating the sprite colour.
+    { QR_SURFACE_STAIN_BLOOD, 0.55f, 0.85f, 0.0f, { 0.045f, 0.0f, 0.0f } },
     // Dark olive acid; the bright chartreuse belongs to the live spray only.
     { QR_SURFACE_STAIN_ACID, 0.45f, 0.80f, 0.0f, { 0.009f, 0.0375f, 0.0025f } },
     { QR_SURFACE_STAIN_LAVA, 0.42f, 0.0f, 0.95f, { 0.065f, 0.058f, 0.052f } },
@@ -479,11 +480,69 @@ const StainKindDefaults *FindStainKindDefaults(QrSurfaceStainKind kind)
     return nullptr;
 }
 
+void ResolveStainSurfaceParams(const QrParticleBurstInfo &b,
+                               uint32_t &kind,
+                               float &opacity,
+                               float &wetness,
+                               float &heat,
+                               float color[3])
+{
+    const bool allSurfaceZero = opacity <= 0.0f && wetness <= 0.0f && heat <= 0.0f;
+    const bool colorZero = color[0] <= 0.0f && color[1] <= 0.0f && color[2] <= 0.0f;
+    const StainKindDefaults *defaults = FindStainKindDefaults(b.stain.kind);
+
+    if (b.stain.kind == QR_SURFACE_STAIN_WATER)
+    {
+        opacity = 0.0f;
+        if (wetness <= 0.0f)
+        {
+            wetness = 0.75f;
+        }
+        return;
+    }
+
+    if (defaults != nullptr)
+    {
+        if (allSurfaceZero)
+        {
+            opacity = defaults->opacity;
+            wetness = defaults->wetness;
+            heat = defaults->heat;
+        }
+        if (colorZero)
+        {
+            std::copy_n(defaults->color, 3, color);
+        }
+        return;
+    }
+
+    if (kind == QR_SURFACE_STAIN_NONE)
+    {
+        kind = QR_SURFACE_STAIN_CUSTOM;
+    }
+    if (allSurfaceZero)
+    {
+        opacity = 0.70f;
+        wetness = 0.45f;
+        heat = 0.0f;
+    }
+    if (colorZero)
+    {
+        color[0] = b.colorStart.data[0];
+        color[1] = b.colorStart.data[1];
+        color[2] = b.colorStart.data[2];
+    }
+}
+
 void PackParticleStainConfig(const QrParticleBurstInfo &b, float outConfig[4])
 {
     std::fill_n(outConfig, 4, 0.0f);
     if ((b.flags & QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT) == 0u)
     {
+        if (b.stain.kind != QR_SURFACE_STAIN_NONE)
+        {
+            outConfig[2] = std::bit_cast<float>((static_cast<uint32_t>(b.stain.kind) & 0xFFu) << 16u);
+        }
         return;
     }
 
@@ -496,51 +555,7 @@ void PackParticleStainConfig(const QrParticleBurstInfo &b, float outConfig[4])
         b.stain.color.data[1],
         b.stain.color.data[2],
     };
-
-    const bool allSurfaceZero = opacity <= 0.0f && wetness <= 0.0f && heat <= 0.0f;
-    const bool colorZero = color[0] <= 0.0f && color[1] <= 0.0f && color[2] <= 0.0f;
-    const StainKindDefaults *defaults = FindStainKindDefaults(b.stain.kind);
-
-    if (b.stain.kind == QR_SURFACE_STAIN_WATER)
-    {
-        opacity = 0.0f;
-        if (wetness <= 0.0f)
-        {
-            wetness = 0.75f;
-        }
-    }
-    else if (defaults != nullptr)
-    {
-        if (allSurfaceZero)
-        {
-            opacity = defaults->opacity;
-            wetness = defaults->wetness;
-            heat = defaults->heat;
-        }
-        if (colorZero)
-        {
-            std::copy_n(defaults->color, 3, color);
-        }
-    }
-    else
-    {
-        if (kind == QR_SURFACE_STAIN_NONE)
-        {
-            kind = QR_SURFACE_STAIN_CUSTOM;
-        }
-        if (allSurfaceZero)
-        {
-            opacity = 0.70f;
-            wetness = 0.45f;
-            heat = 0.0f;
-        }
-        if (colorZero)
-        {
-            color[0] = b.colorStart.data[0];
-            color[1] = b.colorStart.data[1];
-            color[2] = b.colorStart.data[2];
-        }
-    }
+    ResolveStainSurfaceParams(b, kind, opacity, wetness, heat, color);
 
     const float radius = b.stain.radius > 0.0f ? std::clamp(b.stain.radius, 0.015f, 0.45f) : 0.0f;
     const uint32_t c1 = PackUnorm16(opacity) | (PackUnorm16(wetness) << 16u);
@@ -806,6 +821,7 @@ bool RhiGpuParticlePass::CreateDrawLayouts()
         d.setBindingOffsets(zeroOffsets);
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0u));
         d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(1u));
+        d.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2u));
         drawGiLayout = device->createBindingLayout(d);
     }
 
@@ -847,6 +863,9 @@ bool RhiGpuParticlePass::CreateLayouts()
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(8));
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(9));
         d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(10));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(11));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(12));
+        d.addItem(nvrhi::BindingLayoutItem::StructuredBuffer_UAV(13));
         simLayout = device->createBindingLayout(d);
     }
     {
@@ -987,6 +1006,12 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
     dummyStainEventBuffer = CreateStructuredBuffer(
         device, 80u, 80u, true, false,
         nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle dummyStainEvents");
+    dummyWaveImpulseCounterBuffer = CreateStructuredBuffer(
+        device, 16u, sizeof(uint32_t), true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle dummyWaveCounters");
+    dummyWaveImpulseBuffer = CreateStructuredBuffer(
+        device, 48u, 48u, true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle dummyWaveImpulses");
 
     atlasCpu.assign(size_t(VECTOR_FIELD_BRICK_RES) * VECTOR_FIELD_BRICK_RES * VECTOR_FIELD_ATLAS_DEPTH * 4u, 0u);
     atlasDirty = true;
@@ -998,7 +1023,8 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
            dummyZeroTexture != nullptr && dummyZeroUintTexture != nullptr &&
            dummyZeroCubeTexture != nullptr &&
            dummySampler != nullptr && dummyTonemappingBuffer != nullptr &&
-           dummyStainCountersBuffer != nullptr && dummyStainEventBuffer != nullptr;
+           dummyStainCountersBuffer != nullptr && dummyStainEventBuffer != nullptr &&
+           dummyWaveImpulseCounterBuffer != nullptr && dummyWaveImpulseBuffer != nullptr;
 }
 
 uint32_t RhiGpuParticlePass::AllocateVectorFieldSlot(const std::vector<uint16_t> &brickHalfRgba)
@@ -1041,6 +1067,9 @@ void RhiGpuParticlePass::RequestReset()
     remainingShatterLifetime = 0.0f;
     remainingStainLifetime = 0.0f;
     ranStainSimThisFrame = false;
+    screenHitResetEpoch.fetch_add(1u, std::memory_order_release);
+    pendingBloodHits.store(0u, std::memory_order_relaxed);
+    pendingAcidHits.store(0u, std::memory_order_relaxed);
 }
 
 void RhiGpuParticlePass::NotifyStaticGeometryChanged()
@@ -1049,6 +1078,12 @@ void RhiGpuParticlePass::NotifyStaticGeometryChanged()
     {
         pendingStaticAttachInvalidate = true;
     }
+}
+
+void RhiGpuParticlePass::ConsumeScreenHits(uint32_t &outBloodHits, uint32_t &outAcidHits)
+{
+    outBloodHits = pendingBloodHits.exchange(0u, std::memory_order_relaxed);
+    outAcidHits = pendingAcidHits.exchange(0u, std::memory_order_relaxed);
 }
 
 bool RhiGpuParticlePass::AllocateSlotBuffers(FrameResources &slot, uint32_t frameIndex)
@@ -1074,11 +1109,22 @@ bool RhiGpuParticlePass::AllocateSlotBuffers(FrameResources &slot, uint32_t fram
         device, uint64_t(MAX_SHATTER_EVENTS) * sizeof(ShParticleShatterEvent),
         sizeof(ShParticleShatterEvent), true, false, nvrhi::ResourceStates::UnorderedAccess,
         "RhiGpuParticle shatterEvents" + tag);
+    slot.screenHitCounterBuffer = CreateStructuredBuffer(
+        device, sizeof(uint32_t) * 2u, sizeof(uint32_t), true, false,
+        nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle screenHitCounters" + tag);
+    {
+        nvrhi::BufferDesc readbackDesc;
+        readbackDesc.byteSize = sizeof(uint32_t) * 2u;
+        readbackDesc.cpuAccess = nvrhi::CpuAccessMode::Read;
+        readbackDesc.debugName = "RhiGpuParticle screenHitReadback" + tag;
+        slot.screenHitReadbackBuffer = rhi::createBuffer(device, readbackDesc, readbackDesc.debugName);
+    }
 
     return slot.spawnParamsBuffer != nullptr && slot.spawnCmdBuffer != nullptr &&
            slot.simParamsBuffer != nullptr && slot.indirectArgsBuffer != nullptr &&
            slot.renderIndicesBuffer != nullptr && slot.mediumVolumesBuffer != nullptr &&
-           slot.shatterParamsBuffer != nullptr && slot.shatterEventsBuffer != nullptr;
+           slot.shatterParamsBuffer != nullptr && slot.shatterEventsBuffer != nullptr &&
+           slot.screenHitCounterBuffer != nullptr && slot.screenHitReadbackBuffer != nullptr;
 }
 
 bool RhiGpuParticlePass::CreateSlotBindingSets(FrameResources &slot)
@@ -1127,8 +1173,17 @@ bool RhiGpuParticlePass::EnsureSimMainSet(FrameResources &slot, const SimInputs 
         inputs.pStainCountersBuffer != nullptr ? inputs.pStainCountersBuffer : dummyStainCountersBuffer.Get();
     nvrhi::IBuffer *stainEventsBuf =
         inputs.pStainEventBuffer != nullptr ? inputs.pStainEventBuffer : dummyStainEventBuffer.Get();
+    nvrhi::IBuffer *waveCountersBuf =
+        inputs.pWaveImpulseCounterBuffer != nullptr
+            ? inputs.pWaveImpulseCounterBuffer
+            : dummyWaveImpulseCounterBuffer.Get();
+    nvrhi::IBuffer *waveImpulsesBuf =
+        inputs.pWaveImpulseBuffer != nullptr
+            ? inputs.pWaveImpulseBuffer
+            : dummyWaveImpulseBuffer.Get();
     if (slot.simSet == nullptr || slot.simStainCountersRef != stainCountersBuf ||
-        slot.simStainEventRef != stainEventsBuf)
+        slot.simStainEventRef != stainEventsBuf || slot.simWaveCountersRef != waveCountersBuf ||
+        slot.simWaveImpulsesRef != waveImpulsesBuf)
     {
         if (slot.simSet != nullptr && frameContext != nullptr)
         {
@@ -1146,9 +1201,14 @@ bool RhiGpuParticlePass::EnsureSimMainSet(FrameResources &slot, const SimInputs 
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(8, shatterCountersBuffer));
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(9, stainCountersBuf));
         d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(10, stainEventsBuf));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(11, slot.screenHitCounterBuffer));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(12, waveCountersBuf));
+        d.addItem(nvrhi::BindingSetItem::StructuredBuffer_UAV(13, waveImpulsesBuf));
         slot.simSet = device->createBindingSet(d, simLayout);
         slot.simStainCountersRef = stainCountersBuf;
         slot.simStainEventRef = stainEventsBuf;
+        slot.simWaveCountersRef = waveCountersBuf;
+        slot.simWaveImpulsesRef = waveImpulsesBuf;
     }
     return slot.simSet != nullptr;
 }
@@ -1313,7 +1373,9 @@ bool RhiGpuParticlePass::EnsureDrawGiSet(FrameResources &slot, const RenderInput
 {
     nvrhi::ITexture *giDiffTex = SelectOrFallback(inputs.pGiDiffuseTexture, dummyZeroUintTexture.Get());
     nvrhi::ITexture *ssdoTex = SelectOrFallback(inputs.pSsdoTexture, dummyZeroTexture.Get());
-    if (slot.drawGiSet != nullptr && slot.drawGiDiffuseRef == giDiffTex && slot.drawSsdoRef == ssdoTex)
+    nvrhi::ITexture *preFinalTex = SelectOrFallback(inputs.pPreFinalTexture, dummyZeroTexture.Get());
+    if (slot.drawGiSet != nullptr && slot.drawGiDiffuseRef == giDiffTex &&
+        slot.drawSsdoRef == ssdoTex && slot.drawPreFinalRef == preFinalTex)
     {
         return true;
     }
@@ -1322,9 +1384,11 @@ bool RhiGpuParticlePass::EnsureDrawGiSet(FrameResources &slot, const RenderInput
     nvrhi::BindingSetDesc d;
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(0u, giDiffTex));
     d.addItem(nvrhi::BindingSetItem::Texture_SRV(1u, ssdoTex));
+    d.addItem(nvrhi::BindingSetItem::Texture_SRV(2u, preFinalTex));
     slot.drawGiSet = device->createBindingSet(d, drawGiLayout);
     slot.drawGiDiffuseRef = giDiffTex;
     slot.drawSsdoRef = ssdoTex;
+    slot.drawPreFinalRef = preFinalTex;
     return slot.drawGiSet != nullptr;
 }
 
@@ -1395,6 +1459,19 @@ void RhiGpuParticlePass::BuildSpawnCommands(const SpawnSubmission *pSpawns, uint
         cmd.spawnBoxAndPad[2] = std::max(b.spawnBoxHalfExtents.data[2], 0.0f);
         cmd.spawnBoxAndPad[3] = 0.0f;
         PackParticleStainConfig(b, cmd.stainConfig);
+        uint32_t sc2 = std::bit_cast<uint32_t>(cmd.stainConfig[2]);
+        if ((b.flags & QR_GPU_PARTICLE_FLAG_SCREEN_BLOOD_BIT) != 0u)
+        {
+            sc2 |= (1u << 24u);
+        }
+        if ((b.flags & QR_GPU_PARTICLE_FLAG_SCREEN_ACID_BIT) != 0u)
+        {
+            sc2 |= (1u << 25u);
+        }
+        const uint32_t corePreserveQuant =
+            static_cast<uint32_t>(std::lround(std::clamp(b.coreColorPreserve, 0.0f, 1.0f) * 31.0f)) & 0x1Fu;
+        sc2 = (sc2 & ~(0x1Fu << 26u)) | (corePreserveQuant << 26u);
+        cmd.stainConfig[2] = std::bit_cast<float>(sc2);
         outTotalSpawn += count;
         remainingMaxLifetime = std::max(remainingMaxLifetime, cmd.lifeAndScale[1] + 0.1f);
         if (b.renderMode == QR_GPU_PARTICLE_RENDER_LIQUID)
@@ -1444,6 +1521,10 @@ void RhiGpuParticlePass::BuildSimParams(const SimInputs &inputs, uint32_t active
     if (pendingStaticAttachInvalidate)
     {
         simFlags |= SIM_FLAG_INVALIDATE_STATIC_ATTACH;
+    }
+    if (inputs.pWaveImpulseCounterBuffer != nullptr && inputs.pWaveImpulseBuffer != nullptr)
+    {
+        simFlags |= SIM_FLAG_LIQUID_WAVES;
     }
     outParams.counts[3] = simFlags;
 
@@ -1646,6 +1727,9 @@ void RhiGpuParticlePass::DispatchSimulation(nvrhi::ICommandList *pCommandList, F
         pCommandList->writeBuffer(shatterCountersBuffer, &zeroCount, sizeof(zeroCount), 0u);
     }
 
+    const uint32_t kZeroScreenHits[2] = { 0u, 0u };
+    pCommandList->writeBuffer(slot.screenHitCounterBuffer, kZeroScreenHits, sizeof(kZeroScreenHits), 0u);
+
     SimParams simParams = {};
     BuildSimParams(inputs, activeSlotLimit, simParams);
     pCommandList->writeBuffer(slot.simParamsBuffer, &simParams, sizeof(simParams));
@@ -1659,6 +1743,11 @@ void RhiGpuParticlePass::DispatchSimulation(nvrhi::ICommandList *pCommandList, F
     pCommandList->setComputeState(cs);
     pCommandList->dispatch((simParams.shatterInfo[3] + 63u) / 64u, 1u, 1u);
     pendingStaticAttachInvalidate = false;
+
+    pCommandList->copyBuffer(slot.screenHitReadbackBuffer, 0u, slot.screenHitCounterBuffer, 0u,
+                             sizeof(uint32_t) * 2u);
+    slot.screenHitReadbackValid = true;
+    slot.screenHitEpoch = screenHitResetEpoch.load(std::memory_order_acquire);
 
     if (shatterActive && shatterPipeline != nullptr)
     {
@@ -1680,6 +1769,29 @@ void RhiGpuParticlePass::DispatchSimulation(nvrhi::ICommandList *pCommandList, F
     }
 }
 
+void RhiGpuParticlePass::ConsumePendingScreenHitReadback(FrameResources &slot)
+{
+    if (!slot.screenHitReadbackValid)
+    {
+        return;
+    }
+
+    if (slot.screenHitEpoch == screenHitResetEpoch.load(std::memory_order_acquire) &&
+        slot.screenHitReadbackBuffer != nullptr)
+    {
+        const void *mapped = device->mapBuffer(slot.screenHitReadbackBuffer, nvrhi::CpuAccessMode::Read);
+        if (mapped != nullptr)
+        {
+            uint32_t hits[2] = {};
+            std::memcpy(hits, mapped, sizeof(hits));
+            device->unmapBuffer(slot.screenHitReadbackBuffer);
+            pendingBloodHits.fetch_add(hits[0], std::memory_order_relaxed);
+            pendingAcidHits.fetch_add(hits[1], std::memory_order_relaxed);
+        }
+    }
+    slot.screenHitReadbackValid = false;
+}
+
 bool RhiGpuParticlePass::Simulate(nvrhi::ICommandList *pCommandList, const SimInputs &inputs)
 {
     ranStainSimThisFrame = false;
@@ -1696,7 +1808,9 @@ bool RhiGpuParticlePass::Simulate(nvrhi::ICommandList *pCommandList, const SimIn
         return false;
     }
 
+    ConsumePendingScreenHitReadback(slot);
     ResetPoolIfPending(pCommandList);
+
     UploadDirtyAtlas(pCommandList);
 
     std::vector<ShParticleBurstCmd> cmds;
@@ -2176,6 +2290,7 @@ void RhiGpuParticlePass::ReleaseScreenTargets()
         slot.depthWorldRef = nullptr;
         slot.drawGiDiffuseRef = nullptr;
         slot.drawSsdoRef = nullptr;
+        slot.drawPreFinalRef = nullptr;
     }
 }
 
@@ -2208,6 +2323,10 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.mediumVolumesBuffer = nullptr;
     slot.shatterParamsBuffer = nullptr;
     slot.shatterEventsBuffer = nullptr;
+    slot.screenHitCounterBuffer = nullptr;
+    slot.screenHitReadbackBuffer = nullptr;
+    slot.screenHitReadbackValid = false;
+    slot.screenHitEpoch = 0u;
     slot.simUniformRef = nullptr;
     slot.simTlasRef = nullptr;
     std::fill(std::begin(slot.vertexDataRefs), std::end(slot.vertexDataRefs), nullptr);
@@ -2223,6 +2342,7 @@ void RhiGpuParticlePass::RetireFrameResources(FrameResources &slot)
     slot.pongHfRef = nullptr;
     slot.drawGiDiffuseRef = nullptr;
     slot.drawSsdoRef = nullptr;
+    slot.drawPreFinalRef = nullptr;
     slot.fluidDepthRef = nullptr;
     slot.fluidDepthWorldRef = nullptr;
     slot.fluidPreFinalRef = nullptr;
@@ -2269,6 +2389,8 @@ void RhiGpuParticlePass::ReleaseTargets()
     dummyTonemappingBuffer = nullptr;
     dummyStainCountersBuffer = nullptr;
     dummyStainEventBuffer = nullptr;
+    dummyWaveImpulseCounterBuffer = nullptr;
+    dummyWaveImpulseBuffer = nullptr;
     spawnShader = nullptr;
     simShader = nullptr;
     shatterShader = nullptr;

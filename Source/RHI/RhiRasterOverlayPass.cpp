@@ -168,6 +168,13 @@ constexpr uint32_t PIPELINE_STATE_MASK_BLEND_DST                      = 15 << PS
 // while this pass is told the value per Render call. The legacy key uses bits 0..12, so bit 13 is
 // free and the flag joins the key instead of forcing a cache flush when it changes.
 constexpr uint32_t PIPELINE_STATE_VALUE_VERTEX_COLOR_GAMMA = 1 << 13;
+constexpr uint32_t PIPELINE_STATE_MASK_DEPTH_ONLY         = 1 << 14;
+constexpr uint32_t PIPELINE_STATE_VALUE_CULL_BACK_FACES   = 1 << 15;
+
+bool IsDepthOnlyDraw(const RasterizedDataCollector::DrawInfo &info)
+{
+    return (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0;
+}
 
 // The mirror of RasterizerPipelines::ConvertToStateFlags (RasterizerPipelines.cpp:57-113), byte for
 // byte, including the quirk that an unknown blend factor zeroes the whole key.
@@ -226,6 +233,23 @@ uint32_t ConvertToStateFlags(QrRasterizedGeometryStateFlags pipelineState, QrBle
         r |= PIPELINE_STATE_MASK_IS_ALPHA_TEST;
     }
 
+    return r;
+}
+
+uint32_t ResolveWorldStateFlags(const RasterizedDataCollector::DrawInfo &info)
+{
+    if (!IsDepthOnlyDraw(info))
+    {
+        return ConvertToStateFlags(info.pipelineState, info.blendFuncSrc, info.blendFuncDst);
+    }
+
+    uint32_t r = PIPELINE_STATE_MASK_DEPTH_ONLY |
+                 PIPELINE_STATE_MASK_DEPTH_TEST_ENABLE |
+                 PIPELINE_STATE_MASK_DEPTH_WRITE_ENABLE;
+    if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_FORCE_LINE_LIST) != 0)
+    {
+        r |= PIPELINE_STATE_MASK_IS_LINES;
+    }
     return r;
 }
 
@@ -314,12 +338,13 @@ struct OverlayPushConstants
             Matrix::Multiply(vp, model, defaultViewProj);
         }
 
+        const bool depthOnly = (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0;
         memcpy(c, info.color.Get(), 4 * sizeof(float));
         t = info.textureIndex;
-        e = info.emissionTextureIndex;
-        blendFlags = ComputeOverlayBlendFlags(info);
+        e = depthOnly ? EMPTY_TEXTURE_INDEX : info.emissionTextureIndex;
+        blendFlags = depthOnly ? 0u : ComputeOverlayBlendFlags(info);
         memset(unused, 0, sizeof(unused));
-        particleProxy = info.particleProxy ? 1u : 0u;
+        particleProxy = (!depthOnly && info.particleProxy) ? 1u : 0u;
     }
 };
 
@@ -1133,6 +1158,11 @@ void RhiRasterOverlayPass::SetCustomOverlayCallback(CustomOverlayCallback callba
     customOverlayCallback = std::move(callback);
 }
 
+void RhiRasterOverlayPass::SetCullBackFaces(bool enable)
+{
+    cullBackFaces = enable;
+}
+
 void RhiRasterOverlayPass::InvokeCustomOverlay(nvrhi::ICommandList *pCommandList,
                                                const Target &target,
                                                uint32_t width,
@@ -1227,6 +1257,50 @@ bool RhiRasterOverlayPass::HasCommonLitOverlayInputs(const Target &target,
            target.smokeTlasSet != nullptr;
 }
 
+static void BuildDefaultViewProj(const float *pView, const float *pProj, const float jitter[2],
+                                 uint32_t width, uint32_t height, float outViewProj[16])
+{
+    float jitteredProj[16];
+    memcpy(jitteredProj, pProj, sizeof(jitteredProj));
+    jitteredProj[2 * 4 + 0] += 2.0f * jitter[0] / float(width);
+    jitteredProj[2 * 4 + 1] += 2.0f * jitter[1] / float(height);
+    Matrix::Multiply(outViewProj, pView, jitteredProj);
+}
+
+static void ClassifyWorldDraws(const RasterizedDataCollector::DrawInfo *pDraws,
+                               uint32_t drawCount,
+                               bool &hasDepthOnlyDraws,
+                               bool &hasVisibleWorldDraws)
+{
+    hasDepthOnlyDraws = false;
+    hasVisibleWorldDraws = false;
+    if (pDraws == nullptr)
+    {
+        return;
+    }
+
+    for (uint32_t i = 0; i < drawCount; i++)
+    {
+        const RasterizedDataCollector::DrawInfo &info = pDraws[i];
+        if (info.vertexCount == 0 && info.indexCount == 0)
+        {
+            continue;
+        }
+        if (IsDepthOnlyDraw(info))
+        {
+            hasDepthOnlyDraws = true;
+        }
+        else
+        {
+            hasVisibleWorldDraws = true;
+        }
+        if (hasDepthOnlyDraws && hasVisibleWorldDraws)
+        {
+            return;
+        }
+    }
+}
+
 void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
                                   uint32_t frameIndex,
                                   const Framebuffers *pFramebuffers,
@@ -1260,13 +1334,17 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    const bool hasAnyRequestedDraws =
-        (pDraws != nullptr && drawCount > 0) ||
+    bool hasDepthOnlyDraws = false;
+    bool hasVisibleWorldDraws = false;
+    ClassifyWorldDraws(pDraws, drawCount, hasDepthOnlyDraws, hasVisibleWorldDraws);
+
+    const bool hasAnyVisibleRequestedDraws =
+        hasVisibleWorldDraws ||
         (pSmokeDraws != nullptr && smokeDrawCount > 0) ||
         (pParticleDraws != nullptr && particleDrawCount > 0) ||
         (pParticlePointDraws != nullptr && particlePointDrawCount > 0) ||
         static_cast<bool>(customOverlayCallback);
-    if (!hasAnyRequestedDraws)
+    if (!hasAnyVisibleRequestedDraws)
     {
         RecordEmptyOverlayTimer(pCommandList);
         return;
@@ -1280,7 +1358,7 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
         return;
     }
 
-    const bool worldDrawable = pDraws != nullptr && drawCount > 0;
+    const bool worldDrawable = hasVisibleWorldDraws;
     const bool litCommonReady =
         HasCommonLitOverlayInputs(target, pSmokeTopLevel, pSmokeLightSet, pRayStatsSet);
 
@@ -1339,22 +1417,19 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
         // the jitter is added to the third row of the projection in pixels of the render resolution,
         // then the frame's plain view multiplies it. The world pass deliberately does not move the
         // viewer position (the sky's SetNewViewerPosition stays out of this path).
-        float jitteredProj[16];
-        memcpy(jitteredProj, pProj, sizeof(jitteredProj));
-        jitteredProj[2 * 4 + 0] += 2.0f * jitter[0] / float(width);
-        jitteredProj[2 * 4 + 1] += 2.0f * jitter[1] / float(height);
-
         float defaultViewProj[16];
-        Matrix::Multiply(defaultViewProj, pView, jitteredProj);
+        BuildDefaultViewProj(pView, pProj, jitter, width, height, defaultViewProj);
 
-        if (worldDrawable)
-        {
-            // When a lit half will draw its entries, the world loop skips them so that no entry is
-            // recorded twice; without the half the loop keeps them, which is what this pass did
-            // before the half existed.
-            RecordWorldDraws(pCommandList, target, width, height, defaultViewProj,
-                             pDraws, drawCount, applyVertexColorGamma, smokeDrawable, particleDrawable);
-        }
+        WorldOverlayPassRequest worldRequest;
+        worldRequest.depthOnlyDrawable = hasDepthOnlyDraws;
+        worldRequest.worldDrawable = worldDrawable;
+        worldRequest.worldOptions.width = width;
+        worldRequest.worldOptions.height = height;
+        worldRequest.worldOptions.defaultViewProj = defaultViewProj;
+        worldRequest.worldOptions.applyVertexColorGamma = applyVertexColorGamma;
+        worldRequest.worldOptions.skipSmokeEntries = smokeDrawable;
+        worldRequest.worldOptions.skipParticleEntries = particleDrawable;
+        RecordWorldOverlays(pCommandList, target, pDraws, drawCount, worldRequest);
 
         ParticleOverlayParams overlayParams;
         overlayParams.width = width;
@@ -1378,16 +1453,7 @@ void RhiRasterOverlayPass::Render(nvrhi::ICommandList *pCommandList,
         }
 
         // Restore overlay/smoke/particle targets back to GENERAL (UnorderedAccess) for compose continuation.
-        pCommandList->setTextureState(target.finalTexture, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::UnorderedAccess);
-        pCommandList->setTextureState(target.screenEmissionTexture, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::UnorderedAccess);
-        pCommandList->setTextureState(target.depthNdcTexture, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::UnorderedAccess);
-        pCommandList->setTextureState(target.storageTexture, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::UnorderedAccess);
-
-        RestoreOptionalTextureStates(pCommandList, target);
+        RestoreOverlayTextureStates(pCommandList, target);
     }
     else if (particleTimerQuery != nullptr)
     {
@@ -1975,36 +2041,73 @@ void RhiRasterOverlayPass::RecordDepthCopy(nvrhi::ICommandList *pCommandList, co
     pCommandList->draw(args);
 }
 
-static bool ShouldSkipWorldDraw(const RasterizedDataCollector::DrawInfo &info,
-                                bool skipSmokeEntries,
-                                bool skipParticleEntries)
+bool RhiRasterOverlayPass::ShouldSkipWorldDraw(const RasterizedDataCollector::DrawInfo &info,
+                                               const WorldDrawPassOptions &options)
 {
     if (info.vertexCount == 0 && info.indexCount == 0)
     {
         return true;
     }
 
-    if (skipSmokeEntries && (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0)
+    const bool isDepthOnly = IsDepthOnlyDraw(info);
+    if (options.depthOnlyPass)
+    {
+        return !isDepthOnly;
+    }
+
+    if (isDepthOnly)
     {
         return true;
     }
 
-    return skipParticleEntries && (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_PARTICLE) != 0;
+    if (options.skipSmokeEntries && (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0)
+    {
+        return true;
+    }
+
+    return options.skipParticleEntries && (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_PARTICLE) != 0;
+}
+
+void RhiRasterOverlayPass::RecordWorldOverlays(nvrhi::ICommandList *pCommandList, const Target &target,
+                                               const RasterizedDataCollector::DrawInfo *pDraws,
+                                               uint32_t drawCount,
+                                               const WorldOverlayPassRequest &request)
+{
+    if (request.depthOnlyDrawable)
+    {
+        WorldDrawPassOptions depthOnlyOptions = request.worldOptions;
+        depthOnlyOptions.depthOnlyPass = true;
+        depthOnlyOptions.skipSmokeEntries = false;
+        depthOnlyOptions.skipParticleEntries = false;
+        RecordWorldDraws(pCommandList, target, pDraws, drawCount, depthOnlyOptions);
+    }
+
+    if (request.worldDrawable)
+    {
+        // When a lit half will draw its entries, the world loop skips them so that no entry is
+        // recorded twice; without the half the loop keeps them, which is what this pass did
+        // before the half existed.
+        WorldDrawPassOptions worldOptions = request.worldOptions;
+        worldOptions.depthOnlyPass = false;
+        RecordWorldDraws(pCommandList, target, pDraws, drawCount, worldOptions);
+    }
 }
 
 void RhiRasterOverlayPass::RecordWorldDraws(nvrhi::ICommandList *pCommandList, const Target &target,
-                                            uint32_t width, uint32_t height, const float *defaultViewProj,
                                             const RasterizedDataCollector::DrawInfo *pDraws,
-                                            uint32_t drawCount, bool applyVertexColorGamma,
-                                            bool skipSmokeEntries, bool skipParticleEntries)
+                                            uint32_t drawCount,
+                                            const WorldDrawPassOptions &options)
 {
     // The legacy loop keeps the scissor at the whole render area unless the draw carries one of
     // its own, and switches the viewport per draw (Rasterizer.cpp:356-357, :389-396, :414-419).
-    const nvrhi::Rect fullTarget = nvrhi::Rect(0, static_cast<int>(width), 0, static_cast<int>(height));
+    const nvrhi::Rect fullTarget =
+        nvrhi::Rect(0, static_cast<int>(options.width), 0, static_cast<int>(options.height));
 
     // The legacy default viewport: {0, 0, width, height, 0, 1}, through the same conversion as the
     // per-draw viewports.
-    const VkViewport legacyDefaultViewport = { 0.0f, 0.0f, float(width), float(height), 0.0f, 1.0f };
+    const VkViewport legacyDefaultViewport = {
+        0.0f, 0.0f, float(options.width), float(options.height), 0.0f, 1.0f
+    };
     const nvrhi::Viewport defaultViewport = ToLegacyViewport(legacyDefaultViewport);
     nvrhi::IGraphicsPipeline *lastPipeline = nullptr;
     nvrhi::Viewport lastViewport;
@@ -2013,15 +2116,14 @@ void RhiRasterOverlayPass::RecordWorldDraws(nvrhi::ICommandList *pCommandList, c
     for (uint32_t i = 0; i < drawCount; i++)
     {
         const RasterizedDataCollector::DrawInfo &info = pDraws[i];
-        if (ShouldSkipWorldDraw(info, skipSmokeEntries, skipParticleEntries))
+        if (ShouldSkipWorldDraw(info, options))
         {
             continue;
         }
 
-        const uint32_t stateFlags =
-            ConvertToStateFlags(info.pipelineState, info.blendFuncSrc, info.blendFuncDst);
+        const uint32_t stateFlags = ResolveWorldStateFlags(info);
 
-        nvrhi::IGraphicsPipeline *pipeline = GetWorldPipeline(stateFlags, applyVertexColorGamma);
+        nvrhi::IGraphicsPipeline *pipeline = GetWorldPipeline(stateFlags, options.applyVertexColorGamma);
         if (pipeline == nullptr)
         {
             // A permanent failure (a shader specialization or the pipeline itself); drawing the
@@ -2068,7 +2170,7 @@ void RhiRasterOverlayPass::RecordWorldDraws(nvrhi::ICommandList *pCommandList, c
 
         // After the state: changing the state invalidates push constants (nvrhi.h:3430-3432), and
         // the block is rebuilt per draw exactly as Rasterizer::Draw does (Rasterizer.cpp:399-409).
-        const OverlayPushConstants push(info, defaultViewProj);
+        const OverlayPushConstants push(info, options.defaultViewProj);
         pCommandList->setPushConstants(&push, sizeof(push));
 
         nvrhi::DrawArguments args;
@@ -2475,6 +2577,20 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     target.valid = false;
 }
 
+void RhiRasterOverlayPass::RestoreOverlayTextureStates(nvrhi::ICommandList *pCommandList,
+                                                        const Target &target) const
+{
+    pCommandList->setTextureState(target.finalTexture, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(target.screenEmissionTexture, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(target.depthNdcTexture, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    pCommandList->setTextureState(target.storageTexture, nvrhi::AllSubresources,
+                                  nvrhi::ResourceStates::UnorderedAccess);
+    RestoreOptionalTextureStates(pCommandList, target);
+}
+
 void RhiRasterOverlayPass::RestoreOptionalTextureStates(nvrhi::ICommandList *pCommandList,
                                                         const Target &target) const
 {
@@ -2575,7 +2691,12 @@ nvrhi::IGraphicsPipeline *RhiRasterOverlayPass::GetWorldPipeline(uint32_t stateF
     assert(pipelineColor0Format != nvrhi::Format::UNKNOWN);
     assert(pipelineColor1Format != nvrhi::Format::UNKNOWN);
 
-    const uint32_t key = stateFlags | (applyVertexColorGamma ? PIPELINE_STATE_VALUE_VERTEX_COLOR_GAMMA : 0);
+    const bool depthOnly = (stateFlags & PIPELINE_STATE_MASK_DEPTH_ONLY) != 0;
+    const uint32_t pipelineFlags =
+        stateFlags |
+        ((depthOnly && cullBackFaces) ? PIPELINE_STATE_VALUE_CULL_BACK_FACES : 0u);
+    const uint32_t key =
+        pipelineFlags | (applyVertexColorGamma ? PIPELINE_STATE_VALUE_VERTEX_COLOR_GAMMA : 0u);
 
     const auto found = worldPipelines.find(key);
     if (found != worldPipelines.end())
@@ -2586,7 +2707,7 @@ nvrhi::IGraphicsPipeline *RhiRasterOverlayPass::GetWorldPipeline(uint32_t stateF
     // NVRHI creates a new pipeline object on every call and deduplicates nothing, so this map is the
     // cache and it is keyed the way RasterizerPipelines::pipelines is (RasterizerPipelines.cpp:
     // 278-296).
-    nvrhi::GraphicsPipelineHandle pipeline = CreateWorldPipeline(stateFlags, applyVertexColorGamma);
+    nvrhi::GraphicsPipelineHandle pipeline = CreateWorldPipeline(pipelineFlags, applyVertexColorGamma);
     if (pipeline == nullptr)
     {
         return nullptr;
@@ -2598,10 +2719,12 @@ nvrhi::IGraphicsPipeline *RhiRasterOverlayPass::GetWorldPipeline(uint32_t stateF
 
 nvrhi::GraphicsPipelineHandle RhiRasterOverlayPass::CreateWorldPipeline(uint32_t stateFlags, bool applyVertexColorGamma)
 {
+    const bool depthOnly   = (stateFlags & PIPELINE_STATE_MASK_DEPTH_ONLY) != 0;
+    const bool cullBack    = (stateFlags & PIPELINE_STATE_VALUE_CULL_BACK_FACES) != 0;
     const bool alphaTest   = (stateFlags & PIPELINE_STATE_MASK_IS_ALPHA_TEST) != 0;
-    const bool blendEnable = (stateFlags & PIPELINE_STATE_MASK_BLEND_ENABLE) != 0;
-    const bool depthTest   = (stateFlags & PIPELINE_STATE_MASK_DEPTH_TEST_ENABLE) != 0;
-    const bool depthWrite  = (stateFlags & PIPELINE_STATE_MASK_DEPTH_WRITE_ENABLE) != 0;
+    const bool blendEnable = !depthOnly && (stateFlags & PIPELINE_STATE_MASK_BLEND_ENABLE) != 0;
+    const bool depthTest   = depthOnly || (stateFlags & PIPELINE_STATE_MASK_DEPTH_TEST_ENABLE) != 0;
+    const bool depthWrite  = depthOnly || (stateFlags & PIPELINE_STATE_MASK_DEPTH_WRITE_ENABLE) != 0;
     const bool isLines     = (stateFlags & PIPELINE_STATE_MASK_IS_LINES) != 0;
 
     // One spec constant per stage, both SpecId 0 and 4 bytes (RasterizerPipelines.cpp:315-343):
@@ -2635,18 +2758,18 @@ nvrhi::GraphicsPipelineHandle RhiRasterOverlayPass::CreateWorldPipeline(uint32_t
                .setSrcBlendAlpha(DecodeBlendFactor(stateFlags, PS_SRC_OFFSET))
                .setDestBlendAlpha(DecodeBlendFactor(stateFlags, PS_DST_OFFSET))
                .setBlendOpAlpha(nvrhi::BlendOp::Add)
-               .setColorWriteMask(nvrhi::ColorMask::All);
+               .setColorWriteMask(depthOnly ? static_cast<nvrhi::ColorMask>(0) : nvrhi::ColorMask::All);
 
     nvrhi::GraphicsPipelineDesc desc;
     desc.setVertexShader(specializedVertexShader);
     desc.setPixelShader(specializedPixelShader);
     desc.inputLayout = inputLayout;
     desc.primType = isLines ? nvrhi::PrimitiveType::LineList : nvrhi::PrimitiveType::TriangleList;
-    // Front face counter-clockwise, fill, no culling and depth clipping on, which is the legacy
-    // rasterization state (RasterizerPipelines.cpp:382-390; depthClampEnable = FALSE there means
-    // clipping stays enabled).
+    // Front face counter-clockwise, fill, depth clipping on; normal overlay draws leave culling off,
+    // while depth-only sky occluders match RT primary-ray culling when rayCullBackFacingTriangles is
+    // active (NVRHI maps frontCounterClockwise=true -> VK_FRONT_FACE_COUNTER_CLOCKWISE).
     desc.renderState.rasterState.setFillSolid();
-    desc.renderState.rasterState.setCullMode(nvrhi::RasterCullMode::None);
+    desc.renderState.rasterState.setCullMode(cullBack ? nvrhi::RasterCullMode::Back : nvrhi::RasterCullMode::None);
     desc.renderState.rasterState.setFrontCounterClockwise(true);
     desc.renderState.rasterState.setDepthClipEnable(true);
     // LESS_OR_EQUAL with the test forced on whenever the depth is written, stencil off
