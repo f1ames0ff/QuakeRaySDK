@@ -45,6 +45,7 @@ EXCLUDE_PREFIXES = (
     "third_party/",
     "Vendor/",
     "Source/FidelityFX_SDK_1.1.4/",
+    "Source/FidelityFX_SDK_2.4/",
     "Source/KTX/",
     "Source/Stb/",
     "Source/Vma/",

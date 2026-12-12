@@ -9715,6 +9715,9 @@ void CollectRenderAndGlobalConfigEntries(const EditorRenderSettings &s, ConfigEn
     out.emplace_back("rt_emissive_nee", s.emissiveNee ? "1" : "0");
     out.emplace_back("rt_light_shafts_resolution", std::to_string(s.lightShaftsResolution));
     out.emplace_back("rt_upscale_fsr31", std::to_string(s.upscaleFsr31));
+    out.emplace_back("rt_upscale_fsr4", std::to_string(s.upscaleFsr4));
+    out.emplace_back("rt_framegen", std::to_string(s.frameGenMode));
+    out.emplace_back("rt_framegen_async", s.frameGenAsync ? "1" : "0");
     out.emplace_back("rt_sharpen", std::to_string(s.sharpenMode));
     out.emplace_back("rt_shadowrays", std::to_string(s.shadowRays));
     out.emplace_back("rt_model_lights", s.modelLights ? "1" : "0");

@@ -53,6 +53,7 @@ class RhiBloomPass;
 class RhiDecalPass;
 class RhiDistortionPass;
 class RhiFsrPass;
+namespace FidelityFX { class FrameGeneration; }
 class RhiLensFlarePass;
 class RhiLiquidWavePass;
 class RhiMotionBlurPass;
@@ -113,6 +114,10 @@ struct FrameSubmissionSynchronization
 class NvrhiFrameSkeleton final : public ISwapchainDependency
 {
 public:
+    void SetFrameGeneration(FidelityFX::FrameGeneration *pFg) { frameGeneration = pFg; }
+    VkImage GetCurrentFgHudlessImage() const { return fgHudlessVkImages[fgHudlessSlot]; }
+    VkFormat GetFgHudlessFormat() const { return fgHudlessVkFormat; }
+    void AdvanceFgHudlessSlot() { fgHudlessSlot = (fgHudlessSlot + 1) & 3u; }
     using PrintFunction = std::function<void(const char *)>;
 
     // The per-frame inputs of the rasterized sky, filled by the host from the same values the
@@ -1082,6 +1087,15 @@ private:
                                    uint32_t frameIndex,
                                    const ShGlobalUniform *pUniform,
                                    const SkyFrameInputs &sky);
+    void PrepareFrameGenerationInputs(nvrhi::ICommandList *commandList,
+                                      uint32_t frameIndex,
+                                      const SkyFrameInputs &sky,
+                                      bool resetHistory);
+    void CaptureFrameGenerationHudless(nvrhi::ICommandList *commandList,
+                                       uint32_t frameIndex,
+                                       const SkyFrameInputs &sky,
+                                       nvrhi::ITexture *hudlessAlbedo);
+    void CreateFrameGenerationHudlessResources(const Swapchain *pSwapchain);
 
     // One timer query pair per frame slot and measured section, plus one for the whole frame. The
     // queries are per slot because a query cannot be reset and re-used while the submission that
@@ -1123,6 +1137,13 @@ private:
 
     // One entry per swapchain image, indexed by the acquired image index.
     std::vector<nvrhi::TextureHandle> swapchainTextures;
+
+    FidelityFX::FrameGeneration *frameGeneration = nullptr;
+    nvrhi::TextureHandle fgHudlessTextures[4];
+    nvrhi::FramebufferHandle fgHudlessFramebuffers[4];
+    VkImage fgHudlessVkImages[4] = {};
+    VkFormat fgHudlessVkFormat = VK_FORMAT_UNDEFINED;
+    uint32_t fgHudlessSlot = 0;
     std::vector<nvrhi::FramebufferHandle> swapchainFramebuffers;
 
     // Set when the pass cannot be used at all: the caller then has to keep the

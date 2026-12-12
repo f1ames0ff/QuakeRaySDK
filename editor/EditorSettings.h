@@ -316,7 +316,10 @@ struct EditorRenderSettings
     int32_t q2DepthGrad = 1;            // rt_q2_depthgrad
     bool reflRefrEarlyOut = true;       // rt_reflrefr_earlyout
     float renderScale = 100.0f;         // rt_renderscale (<= 0 means 100%)
-    int32_t upscaleFsr31 = 0;           // rt_upscale_fsr31
+    int32_t upscaleFsr31 = 0;           // rt_upscale_fsr31 (0=off, 1..6=quality)
+    int32_t upscaleFsr4 = 0;            // rt_upscale_fsr4 (0=off, 1..6=quality ML 4.x)
+    int32_t frameGenMode = 0;           // rt_framegen (0=off, 1=auto 4.x->3.x, 2=FSR3)
+    bool frameGenAsync = false;         // rt_framegen_async
     int32_t upscaleDlss = 0;            // rt_upscale_dlss
     int32_t sharpenMode = int32_t(QR_DEFAULT_SHARPEN); // rt_sharpen
 

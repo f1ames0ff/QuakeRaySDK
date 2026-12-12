@@ -149,7 +149,7 @@ class RhiFrameContext;
 //    upscaled output was produced, and the host records the A4.5 `RhiRtComposePass::RenderTaaU`
 //    path for that frame instead (the legacy `else` branch, VulkanDevice.cpp:1132-1136). The
 //    technique selection itself is the host's, exactly the legacy shape
-//    (`renderResolution.IsAmdFsr3Enabled()`); this module reads no cvars;
+//    (`renderResolution.IsAmdFsrEnabled()`); this module reads no cvars;
 //  - the legacy `BlitForEffects` copy that followed the upscale (VulkanDevice.cpp:1144) has no RHI
 //    counterpart in this cut (no bloom/sharpen chain), and the engine's image shapes allow either
 //    of two wirings:

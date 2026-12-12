@@ -1237,6 +1237,8 @@ bool ApplyClampedIntSetting(const std::string &name, int32_t integer,
         { "rt_q2_depthgrad", &EditorRenderSettings::q2DepthGrad, -1000, 1000 },
         { "rt_light_shafts_resolution", &EditorRenderSettings::lightShaftsResolution, 0, 2 },
         { "rt_upscale_fsr31", &EditorRenderSettings::upscaleFsr31, 0, 6 },
+        { "rt_upscale_fsr4", &EditorRenderSettings::upscaleFsr4, 0, 6 },
+        { "rt_framegen", &EditorRenderSettings::frameGenMode, 0, 2 },
         { "rt_upscale_dlss", &EditorRenderSettings::upscaleDlss, 0, 5 },
         { "rt_sharpen", &EditorRenderSettings::sharpenMode, 0, 2 },
     };
@@ -1277,6 +1279,7 @@ bool ApplyGlobalBoolOrIntSetting(const std::string &name, float value, int32_t i
         { "rt_final_gather", &EditorRenderSettings::finalGather },
         { "rt_ssdo", &EditorRenderSettings::ssdo },
         { "rt_async_compute", &EditorRenderSettings::asyncCompute },
+        { "rt_framegen_async", &EditorRenderSettings::frameGenAsync },
         { "rt_auto_exposure", &EditorRenderSettings::autoExposure },
     };
     for (const auto &entry : kBoolBindings)

@@ -308,6 +308,33 @@ QrBool32 QRCONV qrIsRenderUpscaleTechniqueAvailable(QrInstance qrInstance,
     return 0;
 }
 
+QrBool32 QRCONV qrIsFrameGenerationAvailable(QrInstance qrInstance,
+                                             QrFrameGenerationMode mode)
+{
+    (void)qrInstance;
+    (void)mode;
+    return 0;
+}
+
+QrResult QRCONV qrSetFrameGeneration(QrInstance qrInstance,
+                                     const QrFrameGenerationInfo *pInfo)
+{
+    (void)qrInstance;
+    (void)pInfo;
+    return QR_SUCCESS;
+}
+
+QrResult QRCONV qrGetFrameGenerationStatus(QrInstance qrInstance,
+                                           QrFrameGenerationStatus *pStatus)
+{
+    (void)qrInstance;
+    if (pStatus != nullptr)
+    {
+        *pStatus = {};
+    }
+    return QR_SUCCESS;
+}
+
 QrResult QRCONV qrUploadRasterizedGeometry(QrInstance qrInstance,
                                            const QrRasterizedGeometryUploadInfo *pUploadInfo,
                                            const float *pViewProjection,

@@ -48,6 +48,7 @@ class CheckQualityTests(unittest.TestCase):
 
     def test_exclusions_skip_vendored_and_generated(self) -> None:
         self.assertTrue(cq.is_excluded("Source/FidelityFX_SDK_1.1.4/src/foo.cpp"))
+        self.assertTrue(cq.is_excluded("Source/FidelityFX_SDK_2.4/Kits/FidelityFX/api/include/ffx_api.h"))
         self.assertTrue(cq.is_excluded("Source/Shaders/Reflection/HLSL/CmFoo.txt"))
         self.assertFalse(cq.is_excluded("Source/VulkanDevice.cpp"))
         self.assertFalse(cq.is_excluded("Tests/VertexTransformProbe.cpp"))
