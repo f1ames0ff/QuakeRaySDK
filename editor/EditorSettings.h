@@ -58,12 +58,17 @@ struct EditorRenderSettings
     bool clouds = true;
     float cloudsColor[3] = { 1.0f, 1.0f, 1.0f };
     float cloudsAlpha = 1.0f;
-    float cloudsCoverage = 0.2f;
+    float cloudsCoverage = 0.45f;
     float cloudsDensity = 0.8f;
     float cloudsSpeed = 0.3f;
     int32_t cloudsQuality = 2;
     float cloudsHeight = 140000.0f;
     float cloudsThickness = 90000.0f;
+    float cloudsScale = 1.0f;
+    float cloudsDetail = 0.45f;
+    float cloudsType = 0.55f;
+    float cloudsSilverLining = 1.0f;
+    float cloudsSoftness = 0.45f;
 
     // Sun. The disc and the shafts are the same sun as the directional light the
     // editor uploads; `sunDiscScale` only sizes how bright the disc is painted.
@@ -89,6 +94,30 @@ struct EditorRenderSettings
     float moonColor[3] = { 190.0f / 255.0f, 210.0f / 255.0f, 1.0f }; // rt_sky_moon_color
     float moonSize = 1.0f;                  // rt_sky_moon_size (0..10)
     float moonPhase = 0.85f;                // rt_sky_moon_phase (0..1, <0 auto)
+
+    // Phase 2: high-altitude cirrus, cosmic backdrop & analytic 4K planets.
+    bool cirrusEnabled = false;             // rt_sky_cirrus
+    float cirrusCoverage = 0.45f;           // rt_sky_cirrus_coverage (0..0.99)
+    float cirrusDensity = 0.55f;            // rt_sky_cirrus_density (0..4)
+    float cirrusHeight = 280000.0f;         // rt_sky_cirrus_height (world units)
+    float cirrusSpeed = 0.6f;               // rt_sky_cirrus_speed (0..8)
+
+    int32_t cosmicPreset = 0;               // rt_sky_cosmic_preset (0=Custom, 1..5)
+    int32_t cosmicStyle = 0;                // rt_sky_cosmic_style (0..4)
+    float cosmicIntensity = 1.0f;           // rt_sky_cosmic_intensity (0..4)
+    float cosmicSeed = 1.0f;                // rt_sky_cosmic_seed (0..100)
+    float cosmicScale = 1.0f;               // rt_sky_cosmic_scale (0.15..4)
+    float cosmicColor1[3] = { 46.0f / 255.0f, 199.0f / 255.0f, 242.0f / 255.0f }; // rt_sky_cosmic_color1
+    float cosmicColor2[3] = { 235.0f / 255.0f, 61.0f / 255.0f, 148.0f / 255.0f }; // rt_sky_cosmic_color2
+    float spaceFactor = 0.0f;               // rt_sky_space_factor (0..1)
+
+    bool planetEnabled = false;             // rt_sky_planet
+    int32_t planetType = 1;                 // rt_sky_planet_type (0..2)
+    float planetSize = 1.0f;                // rt_sky_planet_size (0.2..3)
+    float planetPitch = -44.0f;             // rt_sky_planet_pitch (-89..89 deg)
+    float planetYaw = 116.0f;               // rt_sky_planet_yaw (0..360 deg)
+    bool planetRings = true;                // rt_sky_planet_rings
+    float planetRingTilt = 24.0f;           // rt_sky_planet_ring_tilt (0..85 deg)
 
     // God rays
     bool godRays = true;
@@ -457,3 +486,6 @@ void EditorSunDirectionToSun(const EditorSunState &sun, float outDir[3]);
 
 // Evaluates Quake's 12 standard light style strings (0..11) at `timeSeconds` (10 Hz).
 float EvaluateEditorLightStyle(int32_t styleIndex, double timeSeconds);
+
+// Copies one built-in cosmic preset (`1..5`) into Custom settings fields and resets `cosmicPreset` to 0.
+void ApplyEditorCosmicPresetToCustom(int32_t presetIndex, EditorRenderSettings &settings);

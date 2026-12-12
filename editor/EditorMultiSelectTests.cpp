@@ -26,6 +26,8 @@
 #include "EditorMaterial.h"
 #include "EditorSceneRuntime.h"
 #include "EditorSession.h"
+#include "EditorSettings.h"
+#include "EditorSpatial.h"
 #include "EditorUi.h"
 #include "EditorViewport.h"
 #include "Scene.h"
@@ -55,6 +57,7 @@ std::vector<uint8_t> g_lastBakedNormal;
 uint32_t g_lastBakedWidth = 0;
 uint32_t g_lastBakedHeight = 0;
 uint32_t g_testBakeCreateCount = 0;
+QrDrawFrameSkyParams g_lastDrawSkyParams = {};
 
 struct RecordedTracedUpload
 {
@@ -353,7 +356,10 @@ QrResult QRCONV qrUploadTexturedAreaLights(QrInstance qrInstance,
 QrResult QRCONV qrDrawFrame(QrInstance qrInstance, const QrDrawFrameInfo *pDrawInfo)
 {
     (void)qrInstance;
-    (void)pDrawInfo;
+    if (pDrawInfo != nullptr && pDrawInfo->pSkyParams != nullptr)
+    {
+        g_lastDrawSkyParams = *pDrawInfo->pSkyParams;
+    }
     return QR_SUCCESS;
 }
 
@@ -6888,6 +6894,173 @@ bool TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync()
     return clearedOk;
 }
 
+bool VerifyCosmicSkyYamlAndConfigRoundTrip()
+{
+    static constexpr const char *kNewKeys[20] = {
+        "rt_sky_cirrus", "rt_sky_cirrus_coverage", "rt_sky_cirrus_density",
+        "rt_sky_cirrus_height", "rt_sky_cirrus_speed", "rt_sky_cosmic_preset",
+        "rt_sky_cosmic_style", "rt_sky_cosmic_intensity", "rt_sky_cosmic_seed",
+        "rt_sky_cosmic_scale", "rt_sky_cosmic_color1", "rt_sky_cosmic_color2",
+        "rt_sky_space_factor", "rt_sky_planet", "rt_sky_planet_type",
+        "rt_sky_planet_size", "rt_sky_planet_pitch", "rt_sky_planet_yaw",
+        "rt_sky_planet_rings", "rt_sky_planet_ring_tilt",
+    };
+    if (!Check(kEditorSkyKeyCount == 65, "expected 65 managed sky keys") ||
+        !Check(std::string(kEditorSkyKeyNames[64]) == "rt_sky_planet_ring_tilt",
+               "unexpected final sky key name"))
+    {
+        return false;
+    }
+
+    EditorLevelSky sky;
+    static constexpr const char *kTestVals[20] = {
+        "1", "0.35", "1.2", "320000", "1.5", "0", "2", "1.75", "9.5", "1.4",
+        "51 153 255", "204 51 102", "0.85", "1", "2", "1.5", "-35", "125", "1", "32",
+    };
+    std::string cfgText;
+    for (int i = 0; i < 20; ++i)
+    {
+        const int32_t idx = EditorSkyKeyIndex(kNewKeys[i]);
+        if (!Check(idx >= 45 && idx < kEditorSkyKeyCount, "missing new sky key index"))
+        {
+            return false;
+        }
+        sky.values[idx] = kTestVals[i];
+        sky.set[idx] = true;
+        cfgText += std::string(kNewKeys[i]) + " \"" + kTestVals[i] + "\"\n";
+    }
+
+    EditorRenderSettings cfgSettings;
+    EditorSunState cfgSun;
+    if (!Check(ApplyEditorConfigText(cfgText, cfgSettings, cfgSun) == 20,
+               "ApplyEditorConfigText did not apply all 20 cosmic/cirrus/planet cvars"))
+    {
+        return false;
+    }
+
+    const std::filesystem::path tmpPath =
+        std::filesystem::temp_directory_path() / "qray_cosmic_sky_roundtrip.lights.yaml";
+    const std::string yaml = EditorLevelDocument{}.WriteMerged("start", sky, EditorLevelFog{}, {});
+    std::string ioErr;
+    if (!Check(WriteEditorFile(tmpPath.string(), yaml, ioErr), "write cosmic lights.yaml"))
+    {
+        return false;
+    }
+    EditorLevelDocument doc;
+    const bool loaded = doc.Load(tmpPath.string(), ioErr);
+    std::error_code ec;
+    std::filesystem::remove(tmpPath, ec);
+    if (!Check(loaded, "load cosmic lights.yaml"))
+    {
+        return false;
+    }
+
+    const auto read = doc.ReadLevel("start");
+    EditorRenderSettings yamlSettings;
+    EditorSunState yamlSun;
+    ApplyEditorSkyScope(read.sky, true, yamlSettings, yamlSun);
+    return Check(read.hasSky && yamlSettings == cfgSettings,
+                 "cosmic/cirrus/planet YAML round-trip differs from config.cfg parse") &&
+           Check(yamlSettings.cirrusEnabled && Near(yamlSettings.cirrusHeight, 320000.0f) &&
+                     yamlSettings.cosmicStyle == 2 && Near(yamlSettings.spaceFactor, 0.85f) &&
+                     Near(yamlSettings.cosmicColor1[0], 51.0f / 255.0f, 1e-4f) &&
+                     yamlSettings.planetEnabled && yamlSettings.planetType == 2 &&
+                     Near(yamlSettings.planetSize, 1.5f) && yamlSettings.planetRings &&
+                     Near(yamlSettings.planetRingTilt, 32.0f),
+                 "parsed cosmic/cirrus/planet setting values mismatch");
+}
+
+bool VerifyCosmicPresetsAndPlanetOverrides()
+{
+    EditorRenderSettings s;
+    s.cirrusEnabled = true;
+    s.cirrusCoverage = 0.40f;
+    s.cirrusDensity = 0.70f;
+    s.cirrusHeight = 280000.0f;
+    s.cirrusSpeed = 0.8f;
+    s.cosmicPreset = 0;
+    s.cosmicStyle = 2;
+    s.cosmicIntensity = 1.6f;
+    s.cosmicSeed = 5.0f;
+    s.cosmicScale = 1.25f;
+    s.spaceFactor = 0.90f;
+    s.planetEnabled = true;
+    s.planetType = 1;
+    s.planetSize = 1.25f;
+    s.planetPitch = -44.0f;
+    s.planetYaw = 116.0f;
+    s.planetRings = true;
+    s.planetRingTilt = 26.0f;
+
+    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
+    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float viewer[3] = { 0.0f, 0.0f, 2.0f };
+    EditorFrameParams fp;
+    BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 16.0f, viewer, nullptr, fp);
+    if (!Check(fp.sky.proceduralCirrusEnabled == 1 &&
+                   Near(fp.sky.proceduralCirrusHeightMeters, 280000.0f) &&
+                   fp.sky.proceduralCosmicStyle == QR_COSMIC_SKY_STYLE_NEBULA_RIFT &&
+                   Near(fp.sky.proceduralSpaceFactor, 0.90f) &&
+                   fp.sky.proceduralPlanets[0].enabled == 1 &&
+                   Near(fp.sky.proceduralPlanets[0].angularRadius, 0.20f) &&
+                   fp.sky.proceduralPlanets[0].direction.data[2] > 0.65f &&
+                   fp.sky.proceduralPlanets[0].ringsEnabled == 1,
+               "custom cosmic/cirrus/planet frame params mismatch"))
+    {
+        return false;
+    }
+
+    QrDrawFrameInfo drawInfo = {};
+    drawInfo.pSkyParams = &fp.sky;
+    g_lastDrawSkyParams = {};
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1));
+    EditorDrawFrame(dummyInstance, &drawInfo);
+    if (!Check(Near(EditorMetersLength(280000.0f), 7000.0f) &&
+                   Near(g_lastDrawSkyParams.proceduralCirrusHeightMeters, 7000.0f),
+               "EditorDrawFrame failed to convert cirrus height to meters"))
+    {
+        return false;
+    }
+
+    s.cosmicPreset = 3;
+    s.planetEnabled = false;
+    BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 16.0f, viewer, nullptr, fp);
+    if (!Check(fp.sky.proceduralCosmicStyle == QR_COSMIC_SKY_STYLE_NEBULA_RIFT &&
+                   Near(fp.sky.proceduralSpaceFactor, 0.95f) &&
+                   fp.sky.proceduralPlanets[0].enabled == 1 &&
+                   fp.sky.proceduralPlanets[0].surfaceType == QR_SKY_PLANET_SURFACE_GAS_GIANT &&
+                   fp.sky.proceduralPlanets[1].enabled == 1 &&
+                   fp.sky.proceduralPlanets[1].surfaceType == QR_SKY_PLANET_SURFACE_VOLCANIC,
+               "cosmic preset 3 did not populate sky and both planets"))
+    {
+        return false;
+    }
+
+    s.planetEnabled = true;
+    s.planetType = 0;
+    BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 16.0f, viewer, nullptr, fp);
+    if (!Check(fp.sky.proceduralPlanets[0].surfaceType == QR_SKY_PLANET_SURFACE_ROCKY &&
+                   fp.sky.proceduralPlanets[1].enabled == 1 &&
+                   fp.sky.proceduralPlanets[1].surfaceType == QR_SKY_PLANET_SURFACE_VOLCANIC,
+               "manual planet failed to override preset slot 0 while keeping slot 1"))
+    {
+        return false;
+    }
+
+    EditorRenderSettings copied;
+    ApplyEditorCosmicPresetToCustom(3, copied);
+    return Check(copied.cosmicPreset == 0 && copied.cosmicStyle == 2 &&
+                     Near(copied.spaceFactor, 0.95f) && copied.planetEnabled &&
+                     copied.planetType == 1 && copied.planetRings &&
+                     Near(copied.planetRingTilt, 26.0f),
+                 "ApplyEditorCosmicPresetToCustom mismatch");
+}
+
+bool TestEditorCosmicCirrusAndPlanetSettings()
+{
+    return VerifyCosmicSkyYamlAndConfigRoundTrip() && VerifyCosmicPresetsAndPlanetOverrides();
+}
+
 } // namespace
 
 int main()
@@ -6947,6 +7120,7 @@ int main()
         TestMaterialParticleMediumYamlRoundTrip,
         TestSceneMaterialMediumVolumesBspLeaves,
         TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync,
+        TestEditorCosmicCirrusAndPlanetSettings,
     };
 
     for (TestFn test : kTests)

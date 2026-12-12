@@ -42,6 +42,166 @@ float Luminance(const float color[3])
     return 0.2125f * color[0] + 0.7154f * color[1] + 0.0721f * color[2];
 }
 
+void ForwardFromPitchYaw(float pitchDeg, float yawDeg, float outDir[3])
+{
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float yawRad = yawDeg * kDegToRad;
+    const float pitchRad = pitchDeg * kDegToRad;
+    const float cp = std::cos(pitchRad);
+    outDir[0] = cp * std::cos(yawRad);
+    outDir[1] = cp * std::sin(yawRad);
+    outDir[2] = -std::sin(pitchRad);
+}
+
+struct EditorPlanetSpec
+{
+    bool enabled = false;
+    float pitch = 0.0f;
+    float yaw = 0.0f;
+    float angularRadius = 0.16f;
+    float albedo[3] = { 0.88f, 0.74f, 0.56f };
+    QrSkyPlanetSurfaceType surfaceType = QR_SKY_PLANET_SURFACE_GAS_GIANT;
+    float atmoColor[3] = { 0.55f, 0.78f, 1.0f };
+    float atmoDensity = 1.1f;
+    bool rings = false;
+    float ringTilt = 24.0f;
+    float ringInner = 1.32f;
+    float ringOuter = 2.28f;
+    float ringColor[3] = { 0.86f, 0.78f, 0.66f };
+    float seed = 1.0f;
+};
+
+struct EditorCosmicPreset
+{
+    QrCosmicSkyStyle style;
+    float intensity;
+    float seed;
+    float scale;
+    float spaceFactor;
+    float primary[3];
+    float secondary[3];
+    EditorPlanetSpec planets[2];
+};
+
+const EditorCosmicPreset *GetCosmicPreset(int32_t presetIndex)
+{
+    static constexpr EditorCosmicPreset kPresets[5] = {
+        { QR_COSMIC_SKY_STYLE_MILKY_WAY, 1.25f, 1.0f, 1.0f, 0.15f,
+          { 0.85f, 0.74f, 0.62f }, { 0.38f, 0.52f, 0.85f }, { {}, {} } },
+        { QR_COSMIC_SKY_STYLE_NEBULA_RIFT, 1.35f, 2.5f, 1.1f, 0.90f,
+          { 0.18f, 0.78f, 0.95f }, { 0.92f, 0.24f, 0.58f },
+          { { true, -44.0f, 114.0f, 0.17f, { 0.38f, 0.66f, 0.88f }, QR_SKY_PLANET_SURFACE_GAS_GIANT,
+              { 0.35f, 0.78f, 1.0f }, 1.2f, false, 0.0f, 1.32f, 2.28f, { 0.86f, 0.78f, 0.66f }, 3.1f },
+            { true, -54.0f, 142.0f, 0.065f, { 0.78f, 0.74f, 0.68f }, QR_SKY_PLANET_SURFACE_ROCKY,
+              { 0.65f, 0.75f, 0.90f }, 0.25f, false, 0.0f, 1.32f, 2.28f, { 0.86f, 0.78f, 0.66f }, 7.4f } } },
+        { QR_COSMIC_SKY_STYLE_NEBULA_RIFT, 1.30f, 4.2f, 1.0f, 0.95f,
+          { 0.20f, 0.72f, 0.96f }, { 0.88f, 0.28f, 0.66f },
+          { { true, -44.0f, 116.0f, 0.19f, { 0.92f, 0.76f, 0.54f }, QR_SKY_PLANET_SURFACE_GAS_GIANT,
+              { 0.95f, 0.78f, 0.48f }, 1.15f, true, 26.0f, 1.32f, 2.28f, { 0.88f, 0.78f, 0.64f }, 5.5f },
+            { true, -35.0f, 144.0f, 0.060f, { 0.52f, 0.44f, 0.40f }, QR_SKY_PLANET_SURFACE_VOLCANIC,
+              { 0.95f, 0.35f, 0.10f }, 0.30f, false, 0.0f, 1.32f, 2.28f, { 0.86f, 0.78f, 0.66f }, 9.2f } } },
+        { QR_COSMIC_SKY_STYLE_ALIEN_VOID, 1.40f, 6.7f, 1.15f, 1.0f,
+          { 0.57f, 0.20f, 0.92f }, { 0.18f, 0.86f, 0.57f },
+          { { true, -42.0f, 115.0f, 0.18f, { 0.42f, 0.30f, 0.28f }, QR_SKY_PLANET_SURFACE_VOLCANIC,
+              { 1.0f, 0.32f, 0.12f }, 1.10f, false, 0.0f, 1.32f, 2.28f, { 0.86f, 0.78f, 0.66f }, 11.3f },
+            { true, -53.0f, 143.0f, 0.072f, { 0.58f, 0.62f, 0.76f }, QR_SKY_PLANET_SURFACE_ROCKY,
+              { 0.45f, 0.85f, 0.70f }, 0.45f, true, 32.0f, 1.38f, 2.05f, { 0.48f, 0.82f, 0.72f }, 14.0f } } },
+        { QR_COSMIC_SKY_STYLE_DEEP_GALAXIES, 1.35f, 8.4f, 1.0f, 1.0f,
+          { 0.95f, 0.76f, 0.52f }, { 0.42f, 0.62f, 0.98f },
+          { { true, -44.0f, 120.0f, 0.16f, { 0.56f, 0.68f, 0.82f }, QR_SKY_PLANET_SURFACE_ROCKY,
+              { 0.45f, 0.72f, 1.0f }, 1.25f, true, 22.0f, 1.35f, 2.15f, { 0.76f, 0.84f, 0.96f }, 2.1f },
+            {} } },
+    };
+    return (presetIndex >= 1 && presetIndex <= 5) ? &kPresets[presetIndex - 1] : nullptr;
+}
+
+void ApplyPlanetSpec(const EditorPlanetSpec &spec, QrSkyPlanet &dst)
+{
+    if (!spec.enabled)
+    {
+        dst = {};
+        return;
+    }
+
+    ForwardFromPitchYaw(spec.pitch, spec.yaw, dst.direction.data);
+    const float tiltClamped = Clamp(spec.ringTilt, 0.0f, 85.0f);
+    ForwardFromPitchYaw(-90.0f + tiltClamped, spec.yaw + 145.0f, dst.ringNormal.data);
+    dst.enabled = 1;
+    dst.angularRadius = Clamp(spec.angularRadius, 0.01f, 0.50f);
+    std::memcpy(dst.albedoTint.data, spec.albedo, sizeof(dst.albedoTint.data));
+    dst.surfaceType = spec.surfaceType;
+    std::memcpy(dst.atmosphereColor.data, spec.atmoColor, sizeof(dst.atmosphereColor.data));
+    dst.atmosphereDensity = std::max(0.0f, spec.atmoDensity);
+    dst.ringsEnabled = spec.rings ? 1 : 0;
+    dst.ringInnerRadius = spec.ringInner > 1.0f ? spec.ringInner : 1.32f;
+    dst.ringOuterRadius = spec.ringOuter > dst.ringInnerRadius ? spec.ringOuter : 2.28f;
+    std::memcpy(dst.ringColor.data, spec.ringColor, sizeof(dst.ringColor.data));
+    dst.seed = spec.seed;
+}
+
+void ApplyManualPlanetSettings(const EditorRenderSettings &settings, QrSkyPlanet &dst)
+{
+    if (!settings.planetEnabled)
+    {
+        return;
+    }
+
+    const EditorPlanetSpec manualSpec = {
+        true,
+        settings.planetPitch,
+        settings.planetYaw,
+        0.16f * Clamp(settings.planetSize, 0.2f, 3.0f),
+        { 0.88f, 0.74f, 0.56f },
+        static_cast<QrSkyPlanetSurfaceType>(std::clamp(settings.planetType, 0, 2)),
+        { 0.55f, 0.78f, 1.0f },
+        1.1f,
+        settings.planetRings,
+        settings.planetRingTilt,
+        1.32f,
+        2.25f,
+        { 0.86f, 0.78f, 0.66f },
+        settings.cosmicSeed,
+    };
+    ApplyPlanetSpec(manualSpec, dst);
+}
+
+void PopulateCosmicAndCirrusParams(const EditorRenderSettings &settings, QrDrawFrameSkyParams &sky)
+{
+    sky.proceduralCirrusEnabled = settings.cirrusEnabled ? 1 : 0;
+    sky.proceduralCirrusCoverage = Clamp(settings.cirrusCoverage, 0.0f, 0.99f);
+    sky.proceduralCirrusDensity = Clamp(settings.cirrusDensity, 0.0f, 4.0f);
+    sky.proceduralCirrusHeightMeters = std::max(100.0f, settings.cirrusHeight);
+    sky.proceduralCirrusWindScale = Clamp(settings.cirrusSpeed, 0.0f, 8.0f);
+
+    if (const EditorCosmicPreset *preset = GetCosmicPreset(settings.cosmicPreset))
+    {
+        sky.proceduralCosmicStyle = preset->style;
+        sky.proceduralCosmicIntensity = preset->intensity;
+        sky.proceduralCosmicSeed = preset->seed;
+        sky.proceduralCosmicScale = preset->scale;
+        std::memcpy(sky.proceduralCosmicPrimaryColor.data, preset->primary, sizeof(preset->primary));
+        std::memcpy(sky.proceduralCosmicSecondaryColor.data, preset->secondary, sizeof(preset->secondary));
+        sky.proceduralSpaceFactor = preset->spaceFactor;
+        ApplyPlanetSpec(preset->planets[0], sky.proceduralPlanets[0]);
+        ApplyPlanetSpec(preset->planets[1], sky.proceduralPlanets[1]);
+        ApplyManualPlanetSettings(settings, sky.proceduralPlanets[0]);
+        return;
+    }
+
+    sky.proceduralCosmicStyle = static_cast<QrCosmicSkyStyle>(std::clamp(settings.cosmicStyle, 0, 4));
+    sky.proceduralCosmicIntensity = Clamp(settings.cosmicIntensity, 0.0f, 4.0f);
+    sky.proceduralCosmicSeed = settings.cosmicSeed;
+    sky.proceduralCosmicScale = Clamp(settings.cosmicScale, 0.15f, 4.0f);
+    sky.proceduralCosmicPrimaryColor = { { settings.cosmicColor1[0],
+                                           settings.cosmicColor1[1],
+                                           settings.cosmicColor1[2] } };
+    sky.proceduralCosmicSecondaryColor = { { settings.cosmicColor2[0],
+                                             settings.cosmicColor2[1],
+                                             settings.cosmicColor2[2] } };
+    sky.proceduralSpaceFactor = Clamp(settings.spaceFactor, 0.0f, 1.0f);
+    ApplyManualPlanetSettings(settings, sky.proceduralPlanets[0]);
+}
+
 void PopulateSkyLightShaftParams(const EditorRenderSettings &settings, QrDrawFrameSkyParams &sky)
 {
     sky.lightShaftsEnabled = settings.lightShafts ? 1 : 0;
@@ -138,6 +298,13 @@ void PopulateSkyParams(const EditorRenderSettings &settings, const float sunDire
         clouds[7] = settings.cloudsHeight;
         clouds[8] = settings.cloudsThickness;
 
+        sky.proceduralCloudsShapeConfigured = 1;
+        sky.proceduralCloudsScale = settings.cloudsScale;
+        sky.proceduralCloudsDetail = settings.cloudsDetail;
+        sky.proceduralCloudsType = settings.cloudsType;
+        sky.proceduralCloudsSilverLining = settings.cloudsSilverLining;
+        sky.proceduralCloudsSoftness = settings.cloudsSoftness;
+
         sky.proceduralAtmosphereConfigured = 1;
         sky.proceduralSunEnabled =
             (sunIntensity > 0.0f || settings.timeOfDayEnable || settings.sunDiscScale > 0.0f) ? 1 : 0;
@@ -160,6 +327,7 @@ void PopulateSkyParams(const EditorRenderSettings &settings, const float sunDire
         sky.atmosphereDensity = Clamp(settings.atmosphereDensity, 0.0f, 4.0f);
         sky.atmosphereMie = Clamp(settings.atmosphereMie, 0.0f, 4.0f);
         sky.atmosphereOzone = Clamp(settings.atmosphereOzone, 0.0f, 4.0f);
+        PopulateCosmicAndCirrusParams(settings, sky);
     }
     else
     {
@@ -645,8 +813,8 @@ void EvalEditorSunGroundTransmittance(const EditorRenderSettings &settings,
 namespace
 {
 
-template <typename FieldPtr>
-bool ApplyNamedFloat(const std::string &name, float value, const std::pair<const char *, FieldPtr> *table,
+template <typename Value, typename FieldPtr>
+bool ApplyNamedValue(const std::string &name, Value value, const std::pair<const char *, FieldPtr> *table,
                      size_t count, EditorRenderSettings &settings)
 {
     for (size_t i = 0; i < count; i++)
@@ -660,11 +828,34 @@ bool ApplyNamedFloat(const std::string &name, float value, const std::pair<const
     return false;
 }
 
+template <typename FieldPtr>
+bool ApplyNamedFloat(const std::string &name, float value, const std::pair<const char *, FieldPtr> *table,
+                     size_t count, EditorRenderSettings &settings)
+{
+    return ApplyNamedValue(name, value, table, count, settings);
+}
+
 bool ApplySkyColorText(const std::string &name, const std::string &text,
                        EditorRenderSettings &settings)
 {
-    if (name != "rt_sky_color" && name != "rt_sky_clouds_color" &&
-        name != "rt_sky_sun_color" && name != "rt_sky_moon_color")
+    static constexpr std::pair<const char *, float (EditorRenderSettings::*)[3]> kSkyColors[] = {
+        { "rt_sky_color", &EditorRenderSettings::skyColor },
+        { "rt_sky_clouds_color", &EditorRenderSettings::cloudsColor },
+        { "rt_sky_sun_color", &EditorRenderSettings::sunColor },
+        { "rt_sky_moon_color", &EditorRenderSettings::moonColor },
+        { "rt_sky_cosmic_color1", &EditorRenderSettings::cosmicColor1 },
+        { "rt_sky_cosmic_color2", &EditorRenderSettings::cosmicColor2 },
+    };
+    float (EditorRenderSettings::*targetField)[3] = nullptr;
+    for (const auto &entry : kSkyColors)
+    {
+        if (name == entry.first)
+        {
+            targetField = entry.second;
+            break;
+        }
+    }
+    if (targetField == nullptr)
     {
         return false;
     }
@@ -677,10 +868,7 @@ bool ApplySkyColorText(const std::string &name, const std::string &text,
 
     const float scale =
         (color[0] > 1.0f || color[1] > 1.0f || color[2] > 1.0f) ? (1.0f / 255.0f) : 1.0f;
-    float *target = name == "rt_sky_color"        ? settings.skyColor
-                    : name == "rt_sky_clouds_color" ? settings.cloudsColor
-                    : name == "rt_sky_sun_color"    ? settings.sunColor
-                                                    : settings.moonColor;
+    float *target = settings.*targetField;
     for (int axis = 0; axis < 3; axis++)
     {
         target[axis] = color[axis] * scale;
@@ -701,6 +889,11 @@ bool ApplySkyFloatSetting(const std::string &name, float value, EditorRenderSett
         { "rt_sky_clouds_speed", &EditorRenderSettings::cloudsSpeed },
         { "rt_sky_clouds_height", &EditorRenderSettings::cloudsHeight },
         { "rt_sky_clouds_thickness", &EditorRenderSettings::cloudsThickness },
+        { "rt_sky_clouds_scale", &EditorRenderSettings::cloudsScale },
+        { "rt_sky_clouds_detail", &EditorRenderSettings::cloudsDetail },
+        { "rt_sky_clouds_type", &EditorRenderSettings::cloudsType },
+        { "rt_sky_clouds_silver_lining", &EditorRenderSettings::cloudsSilverLining },
+        { "rt_sky_clouds_softness", &EditorRenderSettings::cloudsSoftness },
         { "rt_sky_sun_size", &EditorRenderSettings::sunDiscSize },
         { "rt_sky_godrays_intensity", &EditorRenderSettings::godRaysIntensity },
         { "rt_sky_godrays_sky_threshold", &EditorRenderSettings::godRaysSkyThreshold },
@@ -716,6 +909,18 @@ bool ApplySkyFloatSetting(const std::string &name, float value, EditorRenderSett
         { "rt_sky_moon", &EditorRenderSettings::moonIntensity },
         { "rt_sky_moon_size", &EditorRenderSettings::moonSize },
         { "rt_sky_moon_phase", &EditorRenderSettings::moonPhase },
+        { "rt_sky_cirrus_coverage", &EditorRenderSettings::cirrusCoverage },
+        { "rt_sky_cirrus_density", &EditorRenderSettings::cirrusDensity },
+        { "rt_sky_cirrus_height", &EditorRenderSettings::cirrusHeight },
+        { "rt_sky_cirrus_speed", &EditorRenderSettings::cirrusSpeed },
+        { "rt_sky_cosmic_intensity", &EditorRenderSettings::cosmicIntensity },
+        { "rt_sky_cosmic_seed", &EditorRenderSettings::cosmicSeed },
+        { "rt_sky_cosmic_scale", &EditorRenderSettings::cosmicScale },
+        { "rt_sky_space_factor", &EditorRenderSettings::spaceFactor },
+        { "rt_sky_planet_size", &EditorRenderSettings::planetSize },
+        { "rt_sky_planet_pitch", &EditorRenderSettings::planetPitch },
+        { "rt_sky_planet_yaw", &EditorRenderSettings::planetYaw },
+        { "rt_sky_planet_ring_tilt", &EditorRenderSettings::planetRingTilt },
     };
     if (ApplyNamedFloat(name, value, kSkyFloats, sizeof(kSkyFloats) / sizeof(kSkyFloats[0]),
                         settings))
@@ -747,15 +952,32 @@ void ApplySkyScalarSetting(const std::string &name, float value, int32_t integer
     {
         return;
     }
-    if (name == "rt_sky_ambient_lod")
+    static constexpr std::pair<const char *, bool EditorRenderSettings::*> kSkyBools[] = {
+        { "rt_sky_nee", &EditorRenderSettings::skyNee },
+        { "rt_sky_clouds", &EditorRenderSettings::clouds },
+        { "rt_sky_godrays", &EditorRenderSettings::godRays },
+        { "rt_sky_time_enable", &EditorRenderSettings::timeOfDayEnable },
+        { "rt_sky_stars_enable", &EditorRenderSettings::starsEnabled },
+        { "rt_sky_cirrus", &EditorRenderSettings::cirrusEnabled },
+        { "rt_sky_planet", &EditorRenderSettings::planetEnabled },
+        { "rt_sky_planet_rings", &EditorRenderSettings::planetRings },
+    };
+    if (ApplyNamedValue(name, integer != 0, kSkyBools, std::size(kSkyBools), settings))
     {
-        settings.skyAmbientLod = integer;
+        return;
     }
-    else if (name == "rt_sky_nee")
+    static constexpr std::pair<const char *, int32_t EditorRenderSettings::*> kSkyInts[] = {
+        { "rt_sky_ambient_lod", &EditorRenderSettings::skyAmbientLod },
+        { "rt_sky_clouds_quality", &EditorRenderSettings::cloudsQuality },
+        { "rt_sky_cosmic_preset", &EditorRenderSettings::cosmicPreset },
+        { "rt_sky_cosmic_style", &EditorRenderSettings::cosmicStyle },
+        { "rt_sky_planet_type", &EditorRenderSettings::planetType },
+    };
+    if (ApplyNamedValue(name, integer, kSkyInts, std::size(kSkyInts), settings))
     {
-        settings.skyNee = integer != 0;
+        return;
     }
-    else if (name == "rt_physical_sky")
+    if (name == "rt_physical_sky")
     {
         if (integer != 0)
         {
@@ -766,29 +988,9 @@ void ApplySkyScalarSetting(const std::string &name, float value, int32_t integer
             settings.skyType = QR_SKY_TYPE_RASTERIZED_GEOMETRY;
         }
     }
-    else if (name == "rt_sky_clouds")
-    {
-        settings.clouds = integer != 0;
-    }
-    else if (name == "rt_sky_clouds_quality")
-    {
-        settings.cloudsQuality = integer;
-    }
     else if (name == "rt_physical_sun")
     {
         sun.enabled = integer != 0;
-    }
-    else if (name == "rt_sky_godrays")
-    {
-        settings.godRays = integer != 0;
-    }
-    else if (name == "rt_sky_time_enable")
-    {
-        settings.timeOfDayEnable = integer != 0;
-    }
-    else if (name == "rt_sky_stars_enable")
-    {
-        settings.starsEnabled = integer != 0;
     }
 }
 
@@ -1296,4 +1498,37 @@ float EvaluateEditorLightStyle(int32_t styleIndex, double timeSeconds)
     const int frame = std::max(0, static_cast<int>(std::floor(std::max(0.0, timeSeconds) * 10.0)));
     const char ch = pattern[static_cast<size_t>(frame) % len];
     return std::max(0.0f, static_cast<float>(ch - 'a') / 12.0f);
+}
+
+void ApplyEditorCosmicPresetToCustom(int32_t presetIndex, EditorRenderSettings &settings)
+{
+    const EditorCosmicPreset *preset = GetCosmicPreset(presetIndex);
+    if (preset == nullptr)
+    {
+        return;
+    }
+
+    settings.cosmicPreset = 0;
+    settings.cosmicStyle = int32_t(preset->style);
+    settings.cosmicIntensity = preset->intensity;
+    settings.cosmicSeed = preset->seed;
+    settings.cosmicScale = preset->scale;
+    settings.spaceFactor = preset->spaceFactor;
+    std::memcpy(settings.cosmicColor1, preset->primary, sizeof(preset->primary));
+    std::memcpy(settings.cosmicColor2, preset->secondary, sizeof(preset->secondary));
+
+    const EditorPlanetSpec &p0 = preset->planets[0];
+    settings.planetEnabled = p0.enabled;
+    if (p0.enabled)
+    {
+        settings.planetType = int32_t(p0.surfaceType);
+        settings.planetSize = Clamp(p0.angularRadius / 0.16f, 0.2f, 3.0f);
+        settings.planetPitch = p0.pitch;
+        settings.planetYaw = p0.yaw;
+        settings.planetRings = p0.rings;
+        if (p0.rings)
+        {
+            settings.planetRingTilt = p0.ringTilt;
+        }
+    }
 }

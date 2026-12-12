@@ -153,7 +153,8 @@ void InitRhiSkyPasses(const RhiSkyInitContext &initCtx,
     {
         proceduralSkyPass->SetCloudNoise(cloudsPass->GetShapeNoiseTexture(),
                                          cloudsPass->GetDetailNoiseTexture(),
-                                         cloudsPass->GetNoiseSampler());
+                                         cloudsPass->GetNoiseSampler(),
+                                         cloudsPass->GetWeatherTexture());
     }
 
     rasterSkyPass = std::make_shared<RhiRasterSkyPass>();

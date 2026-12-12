@@ -329,7 +329,8 @@ inline void PopulateAaaCelestialUniform(const RhiProceduralSkyPass::Params &p,
     const Vec3 moonRaw = MaxVec({ p.moonParams[0], p.moonParams[1], p.moonParams[2] }, 0.0f);
     const Vec3 moonAtmo = moonRaw * moonPhaseScale;
     const bool moonActive = moonAngRad > 0.0f && MaxComp(moonAtmo) > 1.0e-5f;
-    const float cosMoonBound = std::cos(std::min(moonAngRad + 0.05f, 1.2f));
+    const float moonAuraOuterAng = std::min(std::max(moonAngRad * 3.8f, moonAngRad + 0.06f), 1.25f);
+    const float cosMoonBound = std::cos(moonAuraOuterAng);
 
     if (moonActive && moonDir.z > -0.10f)
     {

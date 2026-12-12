@@ -15,19 +15,10 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //
 
-static const float CLOUD_VERTICAL_STRETCH = 2.0;
-static const float CLOUD_FREQUENCY = 2.0;
-static const int   CLOUD_OCTAVES = 3;
-static const int   CLOUD_DETAIL_OCTAVES = 2;
-static const float CLOUD_DETAIL_FREQUENCY = 4.5;
-static const float CLOUD_NOISE_MEAN = 0.5;
-static const float CLOUD_NOISE_SIGMA = 0.12;
-static const float CLOUD_SHAPE_POWER = 1.6;
-static const float CLOUD_BASE_RAKE = 0.15;
-static const float CLOUD_EXTINCTION = 8.0;
+static const float CLOUD_EXTINCTION = 9.5;
 static const float CLOUD_LIGHT_CONE = 0.15;
 static const int   CLOUD_SUN_STEPS_MAX = 64;
-static const int   CLOUD_SHADOW_STEPS = 16;
+static const int   CLOUD_SHADOW_STEPS = 24;
 static const float CLOUD_SEQUENCE_STEP = 0.6180339887;
 static const float2 CLOUD_SUN_SAMPLE_PHASES[CLOUD_SUN_STEPS_MAX] =
 {
@@ -99,21 +90,58 @@ static const float2 CLOUD_SUN_SAMPLE_PHASES[CLOUD_SUN_STEPS_MAX] =
 
 struct CloudLayer
 {
-    float altitude;
-    float thickness;
-    float coverage;
-    float density;
-    float detail;
-    float time;
-    float speed;
+    float  altitude;
+    float  thickness;
+    float  coverage;       // 0 = clear sky, 1 = full overcast
+    float  density;
+    float  detail;
+    float  time;
+    float  speed;
+    float  scale;          // horizontal macro scale (default 1.0)
+    float  cloudType;      // 0 stratus .. 0.5 cumulus .. 1 towering (default 0.55)
+    float  silverLining;   // sun/moon rim forward scatter (default 1.0)
+    float  softness;       // 0 crisp sculptural .. 1 velvety soft (default 0.35)
     float2 wind;
-    float frequency;
+    float  refScale;
+    float  weatherInvScale;
+    float  shapeFreqXY;
+    float  shapeFreqZ;
+    float  detailFreq;
+    float  planetRadius;
 };
+
+void cloudApplyShapeParams(inout CloudLayer layer, float4 cloudShape)
+{
+    if (cloudShape.x > 0.0)
+    {
+        layer.scale = clamp(cloudShape.x, 0.20, 5.0);
+        layer.cloudType = clamp(cloudShape.y, 0.0, 1.0);
+        layer.silverLining = clamp(cloudShape.z, 0.0, 2.5);
+        layer.softness = clamp(cloudShape.w, 0.0, 1.0);
+    }
+    else
+    {
+        layer.scale = 1.0;
+        layer.cloudType = 0.55;
+        layer.silverLining = 1.0;
+        layer.softness = 0.45;
+    }
+}
 
 void cloudPrepareLayer(inout CloudLayer layer)
 {
     layer.wind = float2(layer.time * layer.speed * 0.75, layer.time * layer.speed * 0.30);
-    layer.frequency = CLOUD_FREQUENCY / layer.thickness;
+    // Keep horizontal cloud scales anchored to the thicker of altitude and 0.75 * thickness
+    // so low-altitude thick layers do not collapse into narrow vertical streaks.
+    layer.refScale = max(max(layer.altitude, layer.thickness * 0.75), 0.025);
+    float sc = max(layer.scale, 0.20);
+    layer.weatherInvScale = 1.0 / (layer.refScale * 7.5 * sc);
+    // Keep 3D shape and detail frequencies decoupled from thickness so increasing thickness grows
+    // taller cumulus towers with crisp edge clubs rather than stretching a zoomed noise texture.
+    layer.shapeFreqXY = 1.0 / (layer.refScale * 1.25 * sc);
+    layer.shapeFreqZ = layer.shapeFreqXY * 1.25;
+    layer.detailFreq = 1.0 / (layer.refScale * 0.24 * pow(sc, 0.45));
+    layer.planetRadius = layer.refScale * 1000.0;
 }
 
 void cloudSunSampleBasis(float3 sunDir, float stepSize,
@@ -145,104 +173,175 @@ float3 cloudSunSample(float3 p, float3 sunDir, float dist,
     return p + sunDir * dist + (phase.x * tangent + phase.y * bitangent) * radius;
 }
 
-float hash13(float3 p)
-{
-    p = frac(p * 0.1031);
-    p += dot(p, p.zyx + 31.32);
-    return frac((p.x + p.y) * p.z);
-}
-
 float cloudMarchSeed(int2 texel, int face)
 {
-    return hash13(float3(float2(texel), float(face)));
+    float2 p = float2(texel) + float2(float(face) * 17.0, float(face) * 31.0);
+    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
 }
 
-float valueNoise3(float3 p)
+float cloudBayer2x2(int2 texel)
 {
-    float3 i = floor(p);
-    float3 f = frac(p);
-    f = f * f * (3.0 - 2.0 * f);
-
-    float n000 = hash13(i);
-    float n100 = hash13(i + float3(1.0, 0.0, 0.0));
-    float n010 = hash13(i + float3(0.0, 1.0, 0.0));
-    float n110 = hash13(i + float3(1.0, 1.0, 0.0));
-    float n001 = hash13(i + float3(0.0, 0.0, 1.0));
-    float n101 = hash13(i + float3(1.0, 0.0, 1.0));
-    float n011 = hash13(i + float3(0.0, 1.0, 1.0));
-    float n111 = hash13(i + float3(1.0, 1.0, 1.0));
-
-    return lerp(
-        lerp(lerp(n000, n100, f.x), lerp(n010, n110, f.x), f.y),
-        lerp(lerp(n001, n101, f.x), lerp(n011, n111, f.x), f.y),
-        f.z);
+    static const float OFFSETS[4] = { 0.125, 0.625, 0.875, 0.375 };
+    return OFFSETS[(texel.x & 1) + ((texel.y & 1) << 1)];
 }
 
-float cloudNoise(float3 p, int octaves)
+float cloudRemap(float val, float low, float high, float newLow, float newHigh)
 {
-    float v = 0.0;
-    float amp = 0.5;
-    float norm = 0.0;
+    return newLow + saturate((val - low) / max(high - low, 1.0e-4)) * (newHigh - newLow);
+}
 
-    for (int i = 0; i < octaves; i++)
+void cloudShellInterval(CloudLayer layer, float3 dir, out float tIn, out float tOut)
+{
+    float R = layer.planetRadius;
+    float b = R * max(dir.z, 0.0);
+    float kBot = layer.altitude * (2.0 * R + layer.altitude);
+    float kTop = (layer.altitude + layer.thickness) * (2.0 * R + layer.altitude + layer.thickness);
+
+    tIn = kBot / max(b + sqrt(b * b + kBot), 1.0e-5);
+    float tTop = kTop / max(b + sqrt(b * b + kTop), 1.0e-5);
+    tOut = min(tTop, tIn + max(layer.thickness * 8.5, layer.refScale * 9.0));
+}
+
+void cloudShellHeightAndAlt(CloudLayer layer, float3 pLocal, out float outH, out float outAlt)
+{
+    float R = layer.planetRadius;
+    float r = length(float3(pLocal.x, pLocal.y, R + pLocal.z));
+    outAlt = (dot(pLocal, pLocal) + 2.0 * R * pLocal.z) / max(r + R, 1.0e-4);
+    outH = (outAlt - layer.altitude) / max(layer.thickness, 0.025);
+}
+
+void cloudSampleWeather(CloudLayer layer, float2 posXY,
+                        Texture2D<float4> weatherTex, SamplerState noiseSampler,
+                        out float outLocalCov, out float outLocalType, out float2 outCurl)
+{
+    if (layer.coverage <= 1.0e-3)
     {
-        v += amp * valueNoise3(p);
-        norm += amp;
-        p = p * 2.03 + float3(1.7, 9.2, 3.9);
-        amp *= 0.5;
+        outLocalCov = 0.0;
+        outLocalType = layer.cloudType;
+        outCurl = float2(0.0, 0.0);
+        return;
     }
 
-    return v / norm;
+    float2 wPos = (posXY + layer.wind) * layer.weatherInvScale;
+    float2 wRot = float2(wPos.x * 0.96 + wPos.y * 0.28, wPos.y * 0.96 - wPos.x * 0.28);
+    float4 w = weatherTex.SampleLevel(noiseSampler, wRot, 0.0);
+
+    float macroSignal = saturate(w.r * 0.78 + w.g * 0.22);
+    float threshLow = lerp(0.95, 0.00, clamp(layer.coverage, 0.0, 1.0));
+    float transW = lerp(0.18, 0.36, layer.coverage);
+    float plateau = smoothstep(threshLow, min(threshLow + transW, 1.04), macroSignal);
+    outLocalCov = saturate(lerp(plateau, 1.0, smoothstep(0.84, 1.0, layer.coverage)));
+    outLocalType = saturate(lerp(w.g, layer.cloudType, 0.65));
+    outCurl = w.ba * 2.0 - 1.0;
 }
 
-float cloudShape(float3 p, int octaves)
+float cloudHeightGradient(float h, float localType, float softness)
 {
-    float n = cloudNoise(p, octaves);
-    float z = (n - CLOUD_NOISE_MEAN) / CLOUD_NOISE_SIGMA;
-    return clamp(0.5 + 0.5 * z / sqrt(1.0 + z * z), 0.0, 1.0);
+    float baseGrad = smoothstep(0.0, lerp(0.06, 0.14, softness), h);
+    float topStart = lerp(0.22, 0.64, localType);
+    float topEnd = lerp(0.45, 0.98, localType);
+    return baseGrad * (1.0 - smoothstep(topStart, topEnd, h));
 }
 
-float cloudHeightProfile(float h)
+float cloudFinalizeDensity(float shapedD, float h, float softness)
 {
-    const float base = 0.12;
-    const float top = 0.55;
-    return smoothstep(0.0, base, h) * (1.0 - smoothstep(top, 1.0, h));
+    if (shapedD <= 1.0e-4)
+    {
+        return 0.0;
+    }
+    float softExp = lerp(0.85, 2.10, softness);
+    float vertDensity = lerp(0.48, 1.15, smoothstep(0.0, 0.42, h));
+    return pow(saturate(shapedD), softExp) * vertDensity;
 }
 
-float cloudDensity(CloudLayer layer, float3 p, bool detail)
+void cloudDensityCoarseParts3D(CloudLayer layer, float3 pSample, float h,
+                               Texture3D<float4> shapeTex, Texture2D<float4> weatherTex,
+                               SamplerState noiseSampler,
+                               out float outBaseD, out float outLocalType, out float2 outCurl)
 {
-    float h = (p.z - layer.altitude) / layer.thickness;
-    if (h <= 0.0 || h >= 1.0)
+    outBaseD = 0.0;
+    outLocalType = layer.cloudType;
+    outCurl = float2(0.0, 0.0);
+
+    if (h <= 0.0 || h >= 1.0 || layer.coverage <= 1.0e-3)
+    {
+        return;
+    }
+
+    float localCov = 0.0;
+    cloudSampleWeather(layer, pSample.xy, weatherTex, noiseSampler, localCov, outLocalType, outCurl);
+    if (localCov <= 1.0e-4)
+    {
+        return;
+    }
+
+    float heightGrad = cloudHeightGradient(h, outLocalType, layer.softness);
+    if (heightGrad <= 1.0e-4)
+    {
+        return;
+    }
+
+    const float2 windDir = float2(0.9284767, 0.3713907);
+    float2 horiz = pSample.xy + layer.wind +
+                   outCurl * (h * layer.refScale * 0.24) +
+                   windDir * (h * min(layer.thickness, layer.refScale * 1.5) * 0.14);
+    // Rotate horizontally by (0.8, 0.6) so periodic LUT seams never align with cardinal axes.
+    float2 rotXY = float2(horiz.x * 0.8 + horiz.y * 0.6, horiz.y * 0.8 - horiz.x * 0.6);
+    float3 shapeUVW = float3(rotXY * layer.shapeFreqXY, (pSample.z - layer.altitude) * layer.shapeFreqZ);
+
+    float4 sn = shapeTex.SampleLevel(noiseSampler, shapeUVW, 0.0);
+    float lowFreqWorley = dot(sn.gba, float3(0.55, 0.30, 0.15));
+    float perlinWorley = cloudRemap(sn.r, 0.10, 0.78, 0.0, 1.0);
+    float baseShape = saturate(lerp(perlinWorley, lowFreqWorley, 0.38));
+
+    float towerShape = cloudRemap(baseShape * (0.55 + 0.45 * localCov), 0.18, 0.90, 0.0, 1.0);
+    float shaped = heightGrad * towerShape;
+    float overcastFill = smoothstep(0.84, 1.0, layer.coverage);
+    shaped = lerp(shaped, max(shaped, heightGrad * 0.78), overcastFill);
+    float perimeterErode = (1.0 - localCov) * 0.56;
+    outBaseD = cloudRemap(shaped, perimeterErode, 1.0, 0.0, 1.0) * smoothstep(0.0, 0.24, localCov);
+}
+
+float cloudApplyDetail3D(CloudLayer layer, float3 pSample, float h, float baseD, float2 curl,
+                         Texture3D<float4> detailTex, SamplerState noiseSampler)
+{
+    if (baseD <= 1.0e-4 || h <= 0.0 || h >= 1.0)
     {
         return 0.0;
     }
 
-    float shape = cloudShape(
-        float3(p.xy + layer.wind, p.z / CLOUD_VERTICAL_STRETCH) * layer.frequency,
-        CLOUD_OCTAVES);
+    float2 detXY = pSample.xy + layer.wind + curl * (h * layer.refScale * 0.36);
+    float3 detUVW = float3(detXY * layer.detailFreq, (pSample.z - layer.altitude) * layer.detailFreq * 1.15);
+    float detailFbm = detailTex.SampleLevel(noiseSampler, detUVW, 0.0).a;
+    float billow = 1.0 - detailFbm;
+    float wispy = lerp(detailFbm, billow, smoothstep(0.05, 0.25, h));
 
-    float profile = cloudHeightProfile(h + shape * CLOUD_BASE_RAKE);
-    if (profile <= 0.0)
-    {
-        return 0.0;
-    }
+    float coreProtect = lerp(1.0, 0.32, saturate(baseD * 1.25));
+    float erosion = wispy * layer.detail * 0.62 * coreProtect;
+    float eroded = cloudRemap(baseD, erosion, 1.0, 0.0, 1.0);
+    float puffCrease = lerp(0.84, 1.16, smoothstep(0.15, 0.85, billow) * saturate(layer.detail * 1.5));
+    return cloudFinalizeDensity(eroded * puffCrease, h, layer.softness);
+}
 
-    float d = (shape - layer.coverage) / max(1.0 - layer.coverage, 1.0e-3);
-    d = pow(clamp(d, 0.0, 1.0), CLOUD_SHAPE_POWER);
-    if (d <= 0.0)
+float cloudDensity3D(CloudLayer layer, float3 pSample, float h, bool detail,
+                     Texture3D<float4> shapeTex, Texture3D<float4> detailTex,
+                     Texture2D<float4> weatherTex, SamplerState noiseSampler)
+{
+    float baseD;
+    float localType;
+    float2 curl;
+    cloudDensityCoarseParts3D(layer, pSample, h, shapeTex, weatherTex, noiseSampler, baseD, localType, curl);
+    if (baseD <= 1.0e-4)
     {
         return 0.0;
     }
 
     if (detail)
     {
-        float3 q = float3(p.xy + layer.wind, p.z * 0.75 / CLOUD_VERTICAL_STRETCH) *
-                   layer.frequency * CLOUD_DETAIL_FREQUENCY;
-        float erosion = layer.detail * cloudShape(q, CLOUD_DETAIL_OCTAVES);
-        d = clamp((d - erosion) / max(1.0 - erosion, 1.0e-3), 0.0, 1.0);
+        return cloudApplyDetail3D(layer, pSample, h, baseD, curl, detailTex, noiseSampler);
     }
 
-    return d * profile;
+    return cloudFinalizeDensity(baseD, h, layer.softness);
 }
 
 float cloudOpticalDepth(CloudLayer layer, float column)
@@ -250,271 +349,18 @@ float cloudOpticalDepth(CloudLayer layer, float column)
     return column * layer.density * CLOUD_EXTINCTION / layer.thickness;
 }
 
-float cloudSunDepth(CloudLayer layer, float3 p, float3 sunDir, int steps, int slices)
-{
-    steps = clamp(steps, 1, CLOUD_SUN_STEPS_MAX);
-    slices = max(slices, 2);
-
-    if (sunDir.z < -0.055)
-    {
-        return 0.0;
-    }
-
-    if (sunDir.z < 0.12)
-    {
-        int grazingSteps = min(steps, 16);
-        float maxLen = sunDir.z > 0.02
-            ? min((layer.altitude + layer.thickness - p.z) / sunDir.z, layer.thickness * 4.5)
-            : layer.thickness * 4.5;
-        maxLen = max(maxLen, 0.0);
-        float dt = maxLen / (float)grazingSteps;
-        float3 tangent;
-        float3 bitangent;
-        float sampleStep;
-        cloudSunSampleBasis(sunDir, dt, tangent, bitangent, sampleStep);
-
-        float column = 0.0;
-        for (int i = 0; i < grazingSteps; i++)
-        {
-            float3 samplePos = cloudSunSample(p, sunDir, ((float)i + 0.5) * dt,
-                                              tangent, bitangent, sampleStep, i);
-            if (samplePos.z <= layer.altitude || samplePos.z >= layer.altitude + layer.thickness)
-            {
-                continue;
-            }
-            column += cloudDensity(layer, samplePos, false) * dt;
-        }
-        return cloudOpticalDepth(layer, column);
-    }
-
-    float height = clamp((p.z - layer.altitude) / layer.thickness, 0.0, 1.0);
-
-    float dt = layer.thickness / max(sunDir.z, 1.0e-3) / (float)steps;
-    float3 base = p + sunDir * ((layer.altitude - p.z) / max(sunDir.z, 1.0e-3));
-    float3 tangent;
-    float3 bitangent;
-    float sampleStep;
-    cloudSunSampleBasis(sunDir, dt, tangent, bitangent, sampleStep);
-
-    float slice = height * (float)(slices - 1);
-    float low = floor(slice) / (float)(slices - 1);
-    float high = min(low + 1.0 / (float)(slices - 1), 1.0);
-    float through = slice - floor(slice);
-
-    float columnLow = 0.0;
-    float columnHigh = 0.0;
-
-    for (int i = 0; i < steps; i++)
-    {
-        float column = cloudDensity(
-            layer, cloudSunSample(base, sunDir, ((float)i + 0.5) * dt,
-                                  tangent, bitangent, sampleStep, i),
-            false) * dt;
-        float step = (float)(i + 1);
-        columnLow  += column * clamp(step - low * (float)steps, 0.0, 1.0);
-        columnHigh += column * clamp(step - high * (float)steps, 0.0, 1.0);
-    }
-
-    return cloudOpticalDepth(layer, lerp(columnLow, columnHigh, through));
-}
-
-float cloudLineOfSightTransmittance(CloudLayer layer, float3 origin, float3 dir)
-{
-    if (dir.z <= 0.0 || layer.coverage >= 1.0 || layer.density <= 0.0)
-    {
-        return 1.0;
-    }
-
-    float tIn = layer.altitude / dir.z;
-    float tOut = min((layer.altitude + layer.thickness) / dir.z, tIn + layer.thickness * 12.0);
-    const int DISC_STEPS = 28;
-    const float GROWTH = 1.045;
-    float span = (pow(GROWTH, (float)DISC_STEPS) - 1.0) / (GROWTH - 1.0);
-    float step = (tOut - tIn) / span;
-    float t = tIn;
-    float tau = 0.0;
-
-    for (int i = 0; i < DISC_STEPS; i++)
-    {
-        float ts = t + step * 0.5;
-        float3 p = float3(dir.x * ts + origin.x, dir.y * ts + origin.y, dir.z * ts);
-        float d = cloudDensity(layer, p, true);
-        if (d > 1.0e-3)
-        {
-            tau += cloudOpticalDepth(layer, d) * step;
-            if (tau > 10.0)
-            {
-                return 0.0;
-            }
-        }
-        t += step;
-        step *= GROWTH;
-    }
-
-    return exp(-tau);
-}
-
-float cloudShapeSample3D(float3 p, CloudLayer layer,
-                         Texture3D<float4> shapeTex, SamplerState noiseSampler)
-{
-    float3 q = float3(p.xy + layer.wind, p.z / CLOUD_VERTICAL_STRETCH) * layer.frequency;
-    // Rotate horizontally by (0.8, 0.6) so periodic LUT seams never align with cardinal axes.
-    float2 qRot = float2(q.x * 0.8 + q.y * 0.6, q.y * 0.8 - q.x * 0.6);
-    float3 uvw = float3(qRot * 0.105, q.z * 0.125);
-
-    float4 baseSample = shapeTex.SampleLevel(noiseSampler, uvw, 0.0);
-    float fbmHigh = dot(baseSample.gba, float3(0.625, 0.25, 0.125));
-    float rawShape = saturate(lerp(baseSample.r, baseSample.r * 0.55 + fbmHigh * 0.45, 0.55));
-    float z = (rawShape - CLOUD_NOISE_MEAN) / CLOUD_NOISE_SIGMA;
-    return clamp(0.5 + 0.5 * z / sqrt(1.0 + z * z), 0.0, 1.0);
-}
-
-void cloudDensityCoarseParts3D(CloudLayer layer, float3 p,
-                               Texture3D<float4> shapeTex, SamplerState noiseSampler,
-                               out float outBaseD, out float outProfile)
-{
-    outBaseD = 0.0;
-    outProfile = 0.0;
-    float h = (p.z - layer.altitude) / layer.thickness;
-    if (h <= 0.0 || h >= 1.0)
-    {
-        return;
-    }
-
-    float shape = cloudShapeSample3D(p, layer, shapeTex, noiseSampler);
-    float profile = cloudHeightProfile(h + shape * CLOUD_BASE_RAKE);
-    if (profile <= 0.0)
-    {
-        return;
-    }
-
-    float d = (shape - layer.coverage) / max(1.0 - layer.coverage, 1.0e-3);
-    d = pow(clamp(d, 0.0, 1.0), CLOUD_SHAPE_POWER);
-    outBaseD = d;
-    outProfile = profile;
-}
-
-float cloudApplyDetail3D(CloudLayer layer, float3 p, float baseD, float profile,
-                         Texture3D<float4> detailTex, SamplerState noiseSampler)
-{
-    if (baseD <= 0.0 || profile <= 0.0)
-    {
-        return 0.0;
-    }
-
-    float3 qDet = float3(p.xy + layer.wind, p.z * 0.75 / CLOUD_VERTICAL_STRETCH) *
-                  layer.frequency * CLOUD_DETAIL_FREQUENCY;
-    float3 detUvw = float3(qDet.xy * 0.25, qDet.z * 0.25);
-    float4 detailSample = detailTex.SampleLevel(noiseSampler, detUvw, 0.0);
-    float zDet = (detailSample.a - CLOUD_NOISE_MEAN) / 0.14;
-    float detailShape = clamp(0.5 + 0.5 * zDet / sqrt(1.0 + zDet * zDet), 0.0, 1.0);
-    float edgeWeight = lerp(detailShape, 1.0 - detailShape, clamp(baseD * 1.5, 0.0, 1.0));
-    float erosion = layer.detail * edgeWeight;
-    float d = clamp((baseD - erosion) / max(1.0 - erosion, 1.0e-3), 0.0, 1.0);
-    return d * profile;
-}
-
-float cloudDensity3D(CloudLayer layer, float3 p, bool detail,
-                     Texture3D<float4> shapeTex, Texture3D<float4> detailTex,
-                     SamplerState noiseSampler)
-{
-    float baseD;
-    float profile;
-    cloudDensityCoarseParts3D(layer, p, shapeTex, noiseSampler, baseD, profile);
-    if (baseD <= 0.0 || profile <= 0.0)
-    {
-        return 0.0;
-    }
-
-    if (detail)
-    {
-        return cloudApplyDetail3D(layer, p, baseD, profile, detailTex, noiseSampler);
-    }
-
-    return baseD * profile;
-}
-
-float cloudSunDepth3D(CloudLayer layer, float3 p, float3 sunDir, int steps, int slices,
-                      Texture3D<float4> shapeTex, Texture3D<float4> detailTex,
-                      SamplerState noiseSampler)
-{
-    steps = clamp(steps, 1, CLOUD_SUN_STEPS_MAX);
-    slices = max(slices, 2);
-
-    if (sunDir.z < -0.055)
-    {
-        return 0.0;
-    }
-
-    if (sunDir.z < 0.12)
-    {
-        int grazingSteps = min(steps, 16);
-        float maxLen = sunDir.z > 0.02
-            ? min((layer.altitude + layer.thickness - p.z) / sunDir.z, layer.thickness * 4.5)
-            : layer.thickness * 4.5;
-        maxLen = max(maxLen, 0.0);
-        float dt = maxLen / (float)grazingSteps;
-        float3 tangent;
-        float3 bitangent;
-        float sampleStep;
-        cloudSunSampleBasis(sunDir, dt, tangent, bitangent, sampleStep);
-
-        float column = 0.0;
-        for (int i = 0; i < grazingSteps; i++)
-        {
-            float3 samplePos = cloudSunSample(p, sunDir, ((float)i + 0.5) * dt,
-                                              tangent, bitangent, sampleStep, i);
-            if (samplePos.z <= layer.altitude || samplePos.z >= layer.altitude + layer.thickness)
-            {
-                continue;
-            }
-            column += cloudDensity3D(layer, samplePos, false, shapeTex, detailTex, noiseSampler) * dt;
-        }
-        return cloudOpticalDepth(layer, column);
-    }
-
-    float height = clamp((p.z - layer.altitude) / layer.thickness, 0.0, 1.0);
-
-    float dt = layer.thickness / max(sunDir.z, 1.0e-3) / (float)steps;
-    float3 base = p + sunDir * ((layer.altitude - p.z) / max(sunDir.z, 1.0e-3));
-    float3 tangent;
-    float3 bitangent;
-    float sampleStep;
-    cloudSunSampleBasis(sunDir, dt, tangent, bitangent, sampleStep);
-
-    float slice = height * (float)(slices - 1);
-    float low = floor(slice) / (float)(slices - 1);
-    float high = min(low + 1.0 / (float)(slices - 1), 1.0);
-    float through = slice - floor(slice);
-
-    float columnLow = 0.0;
-    float columnHigh = 0.0;
-
-    for (int i = 0; i < steps; i++)
-    {
-        float column = cloudDensity3D(
-            layer, cloudSunSample(base, sunDir, ((float)i + 0.5) * dt,
-                                  tangent, bitangent, sampleStep, i),
-            false, shapeTex, detailTex, noiseSampler) * dt;
-        float step = (float)(i + 1);
-        columnLow  += column * clamp(step - low * (float)steps, 0.0, 1.0);
-        columnHigh += column * clamp(step - high * (float)steps, 0.0, 1.0);
-    }
-
-    return cloudOpticalDepth(layer, lerp(columnLow, columnHigh, through));
-}
-
 float cloudLineOfSightTransmittance3D(CloudLayer layer, float3 origin, float3 dir,
                                       Texture3D<float4> shapeTex, Texture3D<float4> detailTex,
-                                      SamplerState noiseSampler)
+                                      Texture2D<float4> weatherTex, SamplerState noiseSampler)
 {
-    if (dir.z <= 0.0 || layer.coverage >= 1.0 || layer.density <= 0.0)
+    if (dir.z <= 1.5e-3 || layer.coverage <= 1.0e-3 || layer.density <= 0.0)
     {
         return 1.0;
     }
 
-    float tIn = layer.altitude / dir.z;
-    float tOut = min((layer.altitude + layer.thickness) / dir.z, tIn + layer.thickness * 12.0);
+    float tIn;
+    float tOut;
+    cloudShellInterval(layer, dir, tIn, tOut);
     const int DISC_STEPS = 28;
     const float GROWTH = 1.045;
     float span = (pow(GROWTH, (float)DISC_STEPS) - 1.0) / (GROWTH - 1.0);
@@ -525,8 +371,12 @@ float cloudLineOfSightTransmittance3D(CloudLayer layer, float3 origin, float3 di
     for (int i = 0; i < DISC_STEPS; i++)
     {
         float ts = t + step * 0.5;
-        float3 p = float3(dir.x * ts + origin.x, dir.y * ts + origin.y, dir.z * ts);
-        float d = cloudDensity3D(layer, p, true, shapeTex, detailTex, noiseSampler);
+        float3 pLocal = dir * ts;
+        float h;
+        float sampleAlt;
+        cloudShellHeightAndAlt(layer, pLocal, h, sampleAlt);
+        float3 pSample = float3(pLocal.x + origin.x, pLocal.y + origin.y, sampleAlt);
+        float d = cloudDensity3D(layer, pSample, h, true, shapeTex, detailTex, weatherTex, noiseSampler);
         if (d > 1.0e-3)
         {
             tau += cloudOpticalDepth(layer, d) * step;
@@ -585,8 +435,9 @@ float4 evalCirrusCloudLayer(float3 dir,
     float streak3 = shapeTex.SampleLevel(noiseSampler, float3(along * 1.05 + 0.41, hookedAcross * 5.20 - streak2 * 0.18, 0.83), 0.0).r;
 
     float wisp = streak1 * 0.50 + streak2 * 0.32 + streak3 * 0.18;
-    float patchMask = smoothstep(0.28, 0.68, macroPatch);
-    float wispField = saturate(wisp * (0.48 + 0.62 * patchMask));
+    float wispNorm = saturate((wisp - 0.12) / 0.52);
+    float patchMask = smoothstep(0.16, 0.52, macroPatch);
+    float wispField = saturate(wispNorm * (0.45 + 0.60 * patchMask));
 
     float thresh = lerp(0.22, 0.74, clamp(coverage, 0.0, 0.99));
     float alphaBase = smoothstep(thresh, min(thresh + 0.24, 0.995), wispField);

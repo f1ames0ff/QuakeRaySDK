@@ -900,6 +900,15 @@ void PopulateProceduralSkyFrameInputs(const QrDrawFrameInfo &drawInfo,
         cloudThickness = c[8] > 0.0f ? c[8] : cloudThickness;
     }
 
+    const bool shapeCfg = drawInfo.pSkyParams != nullptr &&
+                          drawInfo.pSkyParams->proceduralCloudsShapeConfigured != 0;
+    const float cloudScale = shapeCfg ? std::clamp(drawInfo.pSkyParams->proceduralCloudsScale, 0.20f, 5.0f) : 1.0f;
+    const float cloudDetail = shapeCfg ? std::clamp(drawInfo.pSkyParams->proceduralCloudsDetail, 0.0f, 1.0f) : 0.45f;
+    const float cloudType = shapeCfg ? std::clamp(drawInfo.pSkyParams->proceduralCloudsType, 0.0f, 1.0f) : 0.55f;
+    const float cloudSilverLining =
+        shapeCfg ? std::clamp(drawInfo.pSkyParams->proceduralCloudsSilverLining, 0.0f, 2.5f) : 1.0f;
+    const float cloudSoftness = shapeCfg ? std::clamp(drawInfo.pSkyParams->proceduralCloudsSoftness, 0.0f, 1.0f) : 0.45f;
+
     const float wind = RhiCloudsPass::GetWindSpeed(p.cloudParams[2], cloudAltitude);
     p.cloudParams[2] = wind;
     p.cloudLayer[0] = cloudAltitude;
@@ -909,7 +918,11 @@ void PopulateProceduralSkyFrameInputs(const QrDrawFrameInfo &drawInfo,
     p.cloudAnchor[0] = globalUniform->cameraPosition[0];
     p.cloudAnchor[1] = globalUniform->cameraPosition[1];
     p.cloudAnchor[2] = globalUniform->cameraPosition[2];
-    p.cloudAnchor[3] = 0.35f;
+    p.cloudAnchor[3] = cloudDetail;
+    p.cloudShape[0] = cloudScale;
+    p.cloudShape[1] = cloudType;
+    p.cloudShape[2] = cloudSilverLining;
+    p.cloudShape[3] = cloudSoftness;
     FillProceduralCubemapFaceBasis(p.faceBasis);
 
     RhiCloudsPass::LayerParams clouds = {};
@@ -924,8 +937,8 @@ void PopulateProceduralSkyFrameInputs(const QrDrawFrameInfo &drawInfo,
     }
     clouds.cloudParams[2] = wind;
     clouds.cloudMarch[0] = float(RhiCloudsPass::GetViewSteps(cloudsQuality));
-    clouds.cloudMarch[2] = 0.35f;
-    clouds.cloudMarch[3] = 0.75f;
+    clouds.cloudMarch[2] = cloudDetail;
+    clouds.cloudMarch[3] = 0.72f;
     sky.cloudsParams = clouds;
 
     RhiCloudsPass::ShadowParams cloudsShadow = {};
@@ -939,6 +952,7 @@ void PopulateProceduralSkyFrameInputs(const QrDrawFrameInfo &drawInfo,
     cloudsShadow.cloudLayer[3] = clouds.cloudMarch[2];
     cloudsShadow.cloudMarch[0] = p.cloudColor[3];
     cloudsShadow.cloudMarch[1] = wind;
+    std::memcpy(cloudsShadow.cloudShape, p.cloudShape, sizeof(cloudsShadow.cloudShape));
     sky.cloudsShadowParams = cloudsShadow;
     sky.cloudsLayer = p.cloudParams[3] > 0.5f && p.skyParams[1] > 0.0f;
     sky.cloudsQuality = cloudsQuality;
