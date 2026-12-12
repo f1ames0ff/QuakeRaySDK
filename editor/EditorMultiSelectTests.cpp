@@ -9160,6 +9160,23 @@ bool TestDismemberPresetAndCutClipboard()
            CheckSingleCutPaste(cut1);
 }
 
+bool CheckParsedCosmicSettings(const EditorRenderSettings &yamlSettings,
+                               const EditorRenderSettings &cfgSettings,
+                               bool hasSky)
+{
+    return Check(hasSky && yamlSettings == cfgSettings,
+                 "cosmic/cirrus/planet YAML round-trip differs from config.cfg parse") &&
+           Check(yamlSettings.cirrusEnabled, "parsed cirrusEnabled mismatch") &&
+           Check(Near(yamlSettings.cirrusHeight, 320000.0f), "parsed cirrusHeight mismatch") &&
+           Check(yamlSettings.cosmicStyle == 2, "parsed cosmicStyle mismatch") &&
+           Check(Near(yamlSettings.spaceFactor, 0.85f), "parsed spaceFactor mismatch") &&
+           Check(Near(yamlSettings.cosmicColor1[0], 51.0f / 255.0f, 1e-4f), "parsed cosmicColor1 mismatch") &&
+           Check(yamlSettings.planetEnabled && yamlSettings.planetType == 2, "parsed planet type mismatch") &&
+           Check(Near(yamlSettings.planetSize, 1.5f), "parsed planetSize mismatch") &&
+           Check(yamlSettings.planetRings && Near(yamlSettings.planetRingTilt, 32.0f),
+                 "parsed planet rings mismatch");
+}
+
 bool VerifyCosmicSkyYamlAndConfigRoundTrip()
 {
     static constexpr const char *kNewKeys[20] = {
@@ -9225,15 +9242,78 @@ bool VerifyCosmicSkyYamlAndConfigRoundTrip()
     EditorRenderSettings yamlSettings;
     EditorSunState yamlSun;
     ApplyEditorSkyScope(read.sky, true, yamlSettings, yamlSun);
-    return Check(read.hasSky && yamlSettings == cfgSettings,
-                 "cosmic/cirrus/planet YAML round-trip differs from config.cfg parse") &&
-           Check(yamlSettings.cirrusEnabled && Near(yamlSettings.cirrusHeight, 320000.0f) &&
-                     yamlSettings.cosmicStyle == 2 && Near(yamlSettings.spaceFactor, 0.85f) &&
-                     Near(yamlSettings.cosmicColor1[0], 51.0f / 255.0f, 1e-4f) &&
-                     yamlSettings.planetEnabled && yamlSettings.planetType == 2 &&
-                     Near(yamlSettings.planetSize, 1.5f) && yamlSettings.planetRings &&
-                     Near(yamlSettings.planetRingTilt, 32.0f),
-                 "parsed cosmic/cirrus/planet setting values mismatch");
+    return CheckParsedCosmicSettings(yamlSettings, cfgSettings, read.hasSky);
+}
+
+bool VerifyCustomCosmicFrameParams(const EditorRenderSettings &s)
+{
+    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
+    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float viewer[3] = { 0.0f, 0.0f, 2.0f };
+    EditorFrameParams fp;
+    BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 16.0f, viewer, nullptr, fp);
+    if (!Check(fp.sky.proceduralCirrusEnabled == 1, "cirrus enabled mismatch") ||
+        !Check(Near(fp.sky.proceduralCirrusHeightMeters, 280000.0f), "cirrus height mismatch") ||
+        !Check(fp.sky.proceduralCosmicStyle == QR_COSMIC_SKY_STYLE_NEBULA_RIFT, "cosmic style mismatch") ||
+        !Check(Near(fp.sky.proceduralSpaceFactor, 0.90f), "space factor mismatch") ||
+        !Check(fp.sky.proceduralPlanets[0].enabled == 1, "planet 0 enabled mismatch") ||
+        !Check(Near(fp.sky.proceduralPlanets[0].angularRadius, 0.20f), "planet 0 radius mismatch") ||
+        !Check(fp.sky.proceduralPlanets[0].direction.data[2] > 0.65f, "planet 0 elevation mismatch") ||
+        !Check(fp.sky.proceduralPlanets[0].ringsEnabled == 1, "planet 0 rings mismatch"))
+    {
+        return false;
+    }
+
+    QrDrawFrameInfo drawInfo = {};
+    drawInfo.pSkyParams = &fp.sky;
+    g_lastDrawSkyParams = {};
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1));
+    EditorDrawFrame(dummyInstance, &drawInfo);
+    return Check(Near(EditorMetersLength(280000.0f), 7000.0f), "cirrus meter conversion mismatch") &&
+           Check(Near(g_lastDrawSkyParams.proceduralCirrusHeightMeters, 7000.0f),
+                 "EditorDrawFrame failed to convert cirrus height to meters");
+}
+
+bool VerifyCosmicPresetAndSlot0Override(EditorRenderSettings s)
+{
+    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
+    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float viewer[3] = { 0.0f, 0.0f, 2.0f };
+    EditorFrameParams fp;
+
+    s.cosmicPreset = 3;
+    s.planetEnabled = false;
+    BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 16.0f, viewer, nullptr, fp);
+    if (!Check(fp.sky.proceduralCosmicStyle == QR_COSMIC_SKY_STYLE_NEBULA_RIFT, "preset 3 style mismatch") ||
+        !Check(Near(fp.sky.proceduralSpaceFactor, 0.95f), "preset 3 space factor mismatch") ||
+        !Check(fp.sky.proceduralPlanets[0].enabled == 1 &&
+                   fp.sky.proceduralPlanets[0].surfaceType == QR_SKY_PLANET_SURFACE_GAS_GIANT,
+               "preset 3 planet 0 mismatch") ||
+        !Check(fp.sky.proceduralPlanets[1].enabled == 1 &&
+                   fp.sky.proceduralPlanets[1].surfaceType == QR_SKY_PLANET_SURFACE_VOLCANIC,
+               "preset 3 planet 1 mismatch"))
+    {
+        return false;
+    }
+
+    s.planetEnabled = true;
+    s.planetType = 0;
+    BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 16.0f, viewer, nullptr, fp);
+    return Check(fp.sky.proceduralPlanets[0].surfaceType == QR_SKY_PLANET_SURFACE_ROCKY,
+                 "manual planet failed to override preset slot 0") &&
+           Check(fp.sky.proceduralPlanets[1].enabled == 1 &&
+                     fp.sky.proceduralPlanets[1].surfaceType == QR_SKY_PLANET_SURFACE_VOLCANIC,
+                 "manual planet clobbered preset slot 1");
+}
+
+bool VerifyCosmicPresetCopyToCustom()
+{
+    EditorRenderSettings copied;
+    ApplyEditorCosmicPresetToCustom(3, copied);
+    return Check(copied.cosmicPreset == 0 && copied.cosmicStyle == 2, "copied preset style mismatch") &&
+           Check(Near(copied.spaceFactor, 0.95f), "copied preset space factor mismatch") &&
+           Check(copied.planetEnabled && copied.planetType == 1, "copied preset planet mismatch") &&
+           Check(copied.planetRings && Near(copied.planetRingTilt, 26.0f), "copied preset rings mismatch");
 }
 
 bool VerifyCosmicPresetsAndPlanetOverrides()
@@ -9257,69 +9337,9 @@ bool VerifyCosmicPresetsAndPlanetOverrides()
     s.planetYaw = 116.0f;
     s.planetRings = true;
     s.planetRingTilt = 26.0f;
-
-    const float sunDir[3] = { 0.0f, 0.0f, 1.0f };
-    const float moonDir[3] = { 0.0f, 0.0f, -1.0f };
-    const float viewer[3] = { 0.0f, 0.0f, 2.0f };
-    EditorFrameParams fp;
-    BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 16.0f, viewer, nullptr, fp);
-    if (!Check(fp.sky.proceduralCirrusEnabled == 1 &&
-                   Near(fp.sky.proceduralCirrusHeightMeters, 280000.0f) &&
-                   fp.sky.proceduralCosmicStyle == QR_COSMIC_SKY_STYLE_NEBULA_RIFT &&
-                   Near(fp.sky.proceduralSpaceFactor, 0.90f) &&
-                   fp.sky.proceduralPlanets[0].enabled == 1 &&
-                   Near(fp.sky.proceduralPlanets[0].angularRadius, 0.20f) &&
-                   fp.sky.proceduralPlanets[0].direction.data[2] > 0.65f &&
-                   fp.sky.proceduralPlanets[0].ringsEnabled == 1,
-               "custom cosmic/cirrus/planet frame params mismatch"))
-    {
-        return false;
-    }
-
-    QrDrawFrameInfo drawInfo = {};
-    drawInfo.pSkyParams = &fp.sky;
-    g_lastDrawSkyParams = {};
-    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(0x1));
-    EditorDrawFrame(dummyInstance, &drawInfo);
-    if (!Check(Near(EditorMetersLength(280000.0f), 7000.0f) &&
-                   Near(g_lastDrawSkyParams.proceduralCirrusHeightMeters, 7000.0f),
-               "EditorDrawFrame failed to convert cirrus height to meters"))
-    {
-        return false;
-    }
-
-    s.cosmicPreset = 3;
-    s.planetEnabled = false;
-    BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 16.0f, viewer, nullptr, fp);
-    if (!Check(fp.sky.proceduralCosmicStyle == QR_COSMIC_SKY_STYLE_NEBULA_RIFT &&
-                   Near(fp.sky.proceduralSpaceFactor, 0.95f) &&
-                   fp.sky.proceduralPlanets[0].enabled == 1 &&
-                   fp.sky.proceduralPlanets[0].surfaceType == QR_SKY_PLANET_SURFACE_GAS_GIANT &&
-                   fp.sky.proceduralPlanets[1].enabled == 1 &&
-                   fp.sky.proceduralPlanets[1].surfaceType == QR_SKY_PLANET_SURFACE_VOLCANIC,
-               "cosmic preset 3 did not populate sky and both planets"))
-    {
-        return false;
-    }
-
-    s.planetEnabled = true;
-    s.planetType = 0;
-    BuildEditorFrameParams(s, sunDir, moonDir, 0.0f, 16.0f, viewer, nullptr, fp);
-    if (!Check(fp.sky.proceduralPlanets[0].surfaceType == QR_SKY_PLANET_SURFACE_ROCKY &&
-                   fp.sky.proceduralPlanets[1].enabled == 1 &&
-                   fp.sky.proceduralPlanets[1].surfaceType == QR_SKY_PLANET_SURFACE_VOLCANIC,
-               "manual planet failed to override preset slot 0 while keeping slot 1"))
-    {
-        return false;
-    }
-
-    EditorRenderSettings copied;
-    ApplyEditorCosmicPresetToCustom(3, copied);
-    return Check(copied.cosmicPreset == 0 && copied.cosmicStyle == 2 &&
-                     Near(copied.spaceFactor, 0.95f) && copied.planetEnabled &&
-                     copied.planetType == 1 && copied.planetRings &&
-                     Near(copied.planetRingTilt, 26.0f),
-                 "ApplyEditorCosmicPresetToCustom mismatch");
+    return VerifyCustomCosmicFrameParams(s) &&
+           VerifyCosmicPresetAndSlot0Override(s) &&
+           VerifyCosmicPresetCopyToCustom();
 }
 
 bool TestEditorCosmicCirrusAndPlanetSettings()

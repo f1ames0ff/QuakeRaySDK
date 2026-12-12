@@ -426,6 +426,72 @@ bool RhiCloudsPass::CreateSlotResources()
     return true;
 }
 
+namespace
+{
+
+void RecordNoiseBakeDispatch(nvrhi::ICommandList *cmd,
+                             nvrhi::IComputePipeline *pipeline,
+                             nvrhi::IBindingSet *bindingSet,
+                             nvrhi::ITexture *target,
+                             uint32_t size,
+                             uint32_t zSize)
+{
+    nvrhi::ComputeState state;
+    state.pipeline = pipeline;
+    state.addBindingSet(bindingSet);
+    cmd->setComputeState(state);
+    const uint32_t gx = Utils::GetWorkGroupCount(size, 8u);
+    const uint32_t gz = zSize > 1u ? Utils::GetWorkGroupCount(zSize, 4u) : 1u;
+    cmd->dispatch(gx, gx, gz);
+    cmd->setTextureState(target, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+}
+
+struct NoiseComputeResources
+{
+    nvrhi::BindingLayoutHandle layout;
+    nvrhi::ComputePipelineHandle noisePipeline;
+    nvrhi::ComputePipelineHandle weatherPipeline;
+};
+
+bool CreateNoiseComputeResources(nvrhi::IDevice *device,
+                                 const std::string &shaderFolder,
+                                 const char *noiseFile,
+                                 const char *weatherFile,
+                                 NoiseComputeResources &out)
+{
+    auto noiseShader = rhi::loadShader(device, shaderFolder + noiseFile, nvrhi::ShaderType::Compute, noiseFile);
+    auto weatherShader = rhi::loadShader(device, shaderFolder + weatherFile, nvrhi::ShaderType::Compute, weatherFile);
+    if (noiseShader == nullptr || weatherShader == nullptr)
+    {
+        return false;
+    }
+
+    nvrhi::BindingLayoutDesc layoutDesc;
+    layoutDesc.visibility = nvrhi::ShaderType::Compute;
+    layoutDesc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
+                                     .setShaderResourceOffset(0)
+                                     .setUnorderedAccessViewOffset(0)
+                                     .setConstantBufferOffset(0)
+                                     .setSamplerOffset(0));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(0));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(1));
+    out.layout = device->createBindingLayout(layoutDesc);
+    if (out.layout == nullptr)
+    {
+        return false;
+    }
+
+    nvrhi::ComputePipelineDesc pipeDesc;
+    pipeDesc.CS = noiseShader;
+    pipeDesc.bindingLayouts.push_back(out.layout);
+    out.noisePipeline = rhi::createComputePipeline(device, pipeDesc, "RhiCloudsPass noise bake compute");
+    pipeDesc.CS = weatherShader;
+    out.weatherPipeline = rhi::createComputePipeline(device, pipeDesc, "RhiCloudsPass weather bake compute");
+    return out.noisePipeline != nullptr && out.weatherPipeline != nullptr;
+}
+
+} // namespace
+
 bool RhiCloudsPass::BakeNoiseTextures()
 {
     shapeNoiseTexture = CreateNoiseTexture(device, "RhiCloudsPass shape noise (RGBA8 128^3)", SHAPE_NOISE_SIZE);
@@ -439,39 +505,10 @@ bool RhiCloudsPass::BakeNoiseTextures()
         return false;
     }
 
-    auto noiseShader = rhi::loadShader(device, shaderFolderPath + NOISE_SHADER_FILE_NAME,
-                                       nvrhi::ShaderType::Compute, NOISE_SHADER_FILE_NAME);
-    auto weatherShader = rhi::loadShader(device, shaderFolderPath + WEATHER_SHADER_FILE_NAME,
-                                         nvrhi::ShaderType::Compute, WEATHER_SHADER_FILE_NAME);
-    if (noiseShader == nullptr || weatherShader == nullptr)
+    NoiseComputeResources compute;
+    if (!CreateNoiseComputeResources(device, shaderFolderPath, NOISE_SHADER_FILE_NAME, WEATHER_SHADER_FILE_NAME, compute))
     {
-        LogMessage(print, "Warning: RHI: failed to load the cloud noise or weather bake shader");
-        return false;
-    }
-
-    nvrhi::BindingLayoutDesc layoutDesc;
-    layoutDesc.visibility = nvrhi::ShaderType::Compute;
-    layoutDesc.setBindingOffsets(nvrhi::VulkanBindingOffsets()
-                                     .setShaderResourceOffset(0)
-                                     .setUnorderedAccessViewOffset(0)
-                                     .setConstantBufferOffset(0)
-                                     .setSamplerOffset(0));
-    layoutDesc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(NOISE_UAV_SLOT));
-    layoutDesc.addItem(nvrhi::BindingLayoutItem::ConstantBuffer(NOISE_PARAMS_CB_SLOT));
-    auto noiseLayout = device->createBindingLayout(layoutDesc);
-    if (noiseLayout == nullptr)
-    {
-        return false;
-    }
-
-    nvrhi::ComputePipelineDesc pipeDesc;
-    pipeDesc.CS = noiseShader;
-    pipeDesc.bindingLayouts.push_back(noiseLayout);
-    auto noisePipeline = rhi::createComputePipeline(device, pipeDesc, "RhiCloudsPass noise bake compute");
-    pipeDesc.CS = weatherShader;
-    auto weatherPipeline = rhi::createComputePipeline(device, pipeDesc, "RhiCloudsPass weather bake compute");
-    if (noisePipeline == nullptr || weatherPipeline == nullptr)
-    {
+        LogMessage(print, "Warning: RHI: failed to create the cloud noise or weather bake pipeline");
         return false;
     }
 
@@ -480,48 +517,47 @@ bool RhiCloudsPass::BakeNoiseTextures()
     cbDesc.isConstantBuffer = true;
     cbDesc.initialState = nvrhi::ResourceStates::CopyDest;
     cbDesc.keepInitialState = true;
-    auto shapeCb = rhi::createBuffer(device, cbDesc, "RhiCloudsPass shape noise params");
-    auto detailCb = rhi::createBuffer(device, cbDesc, "RhiCloudsPass detail noise params");
-    auto weatherCb = rhi::createBuffer(device, cbDesc, "RhiCloudsPass weather map params");
-    auto shapeSet = CreateNoiseBakeSet(device, noiseLayout, shapeNoiseTexture, shapeCb, nvrhi::TextureDimension::Texture3D);
-    auto detailSet = CreateNoiseBakeSet(device, noiseLayout, detailNoiseTexture, detailCb, nvrhi::TextureDimension::Texture3D);
-    auto weatherSet = CreateNoiseBakeSet(device, noiseLayout, weatherMapTexture, weatherCb, nvrhi::TextureDimension::Texture2D);
+
+    struct NoiseBakeJob
+    {
+        nvrhi::ITexture *texture;
+        nvrhi::ComputePipelineHandle pipeline;
+        nvrhi::TextureDimension dimension;
+        NoiseBakeConfig cfg;
+        uint32_t zSize;
+        const char *cbName;
+        nvrhi::BufferHandle cb;
+        nvrhi::BindingSetHandle set;
+    };
+    NoiseBakeJob jobs[3] = {
+        { shapeNoiseTexture.Get(), compute.noisePipeline, nvrhi::TextureDimension::Texture3D,
+          { { SHAPE_NOISE_SIZE, 0u, 1337u, 0u } }, SHAPE_NOISE_SIZE, "RhiCloudsPass shape noise params", {}, {} },
+        { detailNoiseTexture.Get(), compute.noisePipeline, nvrhi::TextureDimension::Texture3D,
+          { { DETAIL_NOISE_SIZE, 1u, 2741u, 0u } }, DETAIL_NOISE_SIZE, "RhiCloudsPass detail noise params", {}, {} },
+        { weatherMapTexture.Get(), compute.weatherPipeline, nvrhi::TextureDimension::Texture2D,
+          { { WEATHER_MAP_SIZE, 0u, 4099u, 0u } }, 1u, "RhiCloudsPass weather map params", {}, {} },
+    };
+
     auto cmd = device->createCommandList();
-    if (shapeCb == nullptr || detailCb == nullptr || weatherCb == nullptr ||
-        shapeSet == nullptr || detailSet == nullptr || weatherSet == nullptr || cmd == nullptr)
+    if (cmd == nullptr)
     {
         return false;
     }
-
-    const NoiseBakeConfig shapeCfg = { { SHAPE_NOISE_SIZE, 0u, 1337u, 0u } };
-    const NoiseBakeConfig detailCfg = { { DETAIL_NOISE_SIZE, 1u, 2741u, 0u } };
-    const NoiseBakeConfig weatherCfg = { { WEATHER_MAP_SIZE, 0u, 4099u, 0u } };
-    cmd->open();
-    rhi::writeBuffer(cmd, shapeCb, &shapeCfg, sizeof(shapeCfg));
-    rhi::writeBuffer(cmd, detailCb, &detailCfg, sizeof(detailCfg));
-    rhi::writeBuffer(cmd, weatherCb, &weatherCfg, sizeof(weatherCfg));
-
-    const auto dispatchVol = [&](nvrhi::IBindingSet *pSet, nvrhi::ITexture *pTex, uint32_t size) {
-        nvrhi::ComputeState state;
-        state.pipeline = noisePipeline;
-        state.addBindingSet(pSet);
-        cmd->setComputeState(state);
-        const uint32_t gx = Utils::GetWorkGroupCount(size, NOISE_GROUP_XY);
-        const uint32_t gz = Utils::GetWorkGroupCount(size, NOISE_GROUP_Z);
-        cmd->dispatch(gx, gx, gz);
-        cmd->setTextureState(pTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
-    };
-    dispatchVol(shapeSet, shapeNoiseTexture, SHAPE_NOISE_SIZE);
-    dispatchVol(detailSet, detailNoiseTexture, DETAIL_NOISE_SIZE);
-
+    for (NoiseBakeJob &job : jobs)
     {
-        nvrhi::ComputeState state;
-        state.pipeline = weatherPipeline;
-        state.addBindingSet(weatherSet);
-        cmd->setComputeState(state);
-        const uint32_t gx = Utils::GetWorkGroupCount(WEATHER_MAP_SIZE, NOISE_GROUP_XY);
-        cmd->dispatch(gx, gx, 1);
-        cmd->setTextureState(weatherMapTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
+        job.cb = rhi::createBuffer(device, cbDesc, job.cbName);
+        job.set = job.cb != nullptr ? CreateNoiseBakeSet(device, compute.layout, job.texture, job.cb, job.dimension) : nullptr;
+        if (job.set == nullptr)
+        {
+            return false;
+        }
+    }
+
+    cmd->open();
+    for (const NoiseBakeJob &job : jobs)
+    {
+        rhi::writeBuffer(cmd, job.cb, &job.cfg, sizeof(job.cfg));
+        RecordNoiseBakeDispatch(cmd, job.pipeline, job.set, job.texture, job.cfg.texConfig[0], job.zSize);
     }
     cmd->close();
 

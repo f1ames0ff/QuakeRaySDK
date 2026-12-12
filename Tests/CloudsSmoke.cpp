@@ -1313,6 +1313,37 @@ float CubemapTexelDirZ(uint32_t f, uint32_t x, uint32_t y, uint32_t side, const 
     return len > 1e-6f ? (dz / len) : 0.0f;
 }
 
+bool IsUpperInteriorTexel(const std::vector<uint8_t> &upperMask, uint32_t x, uint32_t y, uint32_t side)
+{
+    if (x == 0u || x + 1u >= side || y == 0u || y + 1u >= side)
+    {
+        return false;
+    }
+    return upperMask[size_t(y) * side + (x - 1u)] != 0u &&
+           upperMask[size_t(y) * side + (x + 1u)] != 0u &&
+           upperMask[size_t(y - 1u) * side + x] != 0u &&
+           upperMask[size_t(y + 1u) * side + x] != 0u;
+}
+
+size_t CountCoveredNeighbors(const std::vector<float> &cube, size_t row, uint32_t x, uint32_t side)
+{
+    const size_t offsets[4] = {
+        row + size_t(x - 1u) * 4u + 3u,
+        row + size_t(x + 1u) * 4u + 3u,
+        row - size_t(side) * 4u + size_t(x) * 4u + 3u,
+        row + size_t(side) * 4u + size_t(x) * 4u + 3u,
+    };
+    size_t matches = 0u;
+    for (size_t off : offsets)
+    {
+        if (cube[off] < 0.95f)
+        {
+            ++matches;
+        }
+    }
+    return matches;
+}
+
 CloudCoverageMetrics MeasureUpperCloudMetrics(const std::vector<float> &cube, uint32_t side,
                                               const float faceBasis[18][4])
 {
@@ -1347,18 +1378,11 @@ CloudCoverageMetrics MeasureUpperCloudMetrics(const std::vector<float> &cube, ui
                 if (cube[idx] < 0.90f)
                 {
                     ++covered;
-                    if (x > 0u && x + 1u < side && y > 0u && y + 1u < side &&
-                        upperMask[size_t(y) * side + (x - 1u)] != 0u &&
-                        upperMask[size_t(y) * side + (x + 1u)] != 0u &&
-                        upperMask[size_t(y - 1u) * side + x] != 0u &&
-                        upperMask[size_t(y + 1u) * side + x] != 0u)
+                    if (IsUpperInteriorTexel(upperMask, x, y, side))
                     {
                         ++interiorCovered;
                         const size_t row = f * faceStride + size_t(y) * side * 4u;
-                        neighborMatches += (cube[row + size_t(x - 1u) * 4u + 3u] < 0.95f) ? 1u : 0u;
-                        neighborMatches += (cube[row + size_t(x + 1u) * 4u + 3u] < 0.95f) ? 1u : 0u;
-                        neighborMatches += (cube[row - size_t(side) * 4u + size_t(x) * 4u + 3u] < 0.95f) ? 1u : 0u;
-                        neighborMatches += (cube[row + size_t(side) * 4u + size_t(x) * 4u + 3u] < 0.95f) ? 1u : 0u;
+                        neighborMatches += CountCoveredNeighbors(cube, row, x, side);
                     }
                 }
             }
@@ -2063,8 +2087,10 @@ void RunAaaAndCosmicSkyProbes(nvrhi::IDevice *device,
                               qray::RhiCloudsPass &clouds,
                               qray::RhiProceduralSkyPass &sky,
                               const std::string &probePath,
-                              const std::string &captureDir)
+                              int argc,
+                              char **argv)
 {
+    const std::string captureDir = argc > 3 ? std::string(argv[3]) : std::string();
     const double starsOnPeak = CheckAaaZenithAndStars(device, frames, sky);
     CheckAaaCloudEclipse(device, frames, clouds, sky, starsOnPeak);
     CheckAaaSunsetAsymmetryAndNightMoon(device, frames, sky);
@@ -2444,8 +2470,7 @@ int main(int argc, char **argv)
             Require(!render(2, 0), "disabled clouds recorded a volume march");
             CheckClear(ReadCube(device, sky.GetEnvironmentTexture(), 0, 16), p.skyTint);
 
-            RunAaaAndCosmicSkyProbes(device, frames, clouds, sky, probes + "CloudsProbe.comp.spv",
-                                     argc > 3 ? std::string(argv[3]) : std::string());
+            RunAaaAndCosmicSkyProbes(device, frames, clouds, sky, probes + "CloudsProbe.comp.spv", argc, argv);
 
             frames.WaitForIdle();
         }
