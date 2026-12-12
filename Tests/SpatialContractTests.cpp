@@ -465,11 +465,28 @@ bool TestConvertDrawFrameSkyAndWater(const qray::SpatialFrame &upY)
                  "planet or cirrus spatial conversion failed");
 }
 
+bool TestRasterizedWindingContracts()
+{
+    return Check(!qray::ShouldReverseRasterizedWinding(
+                     true, QR_RASTERIZED_GEOMETRY_STATE_FORCE_LINE_LIST),
+                 "line-list topology was treated as triangle winding") &&
+           Check(qray::ShouldReverseRasterizedWinding(
+                     true, QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY),
+                 "depth-only triangle winding was not reversed") &&
+           Check(!qray::ShouldReverseRasterizedWinding(
+                     false, QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY),
+                 "unflipped depth-only triangle winding was reversed") &&
+           Check(qray::ShouldReverseRasterizedWinding(true, 0),
+                 "mirrored triangle winding was not reversed") &&
+           Check(!qray::ShouldReverseRasterizedWinding(false, 0),
+                 "unflipped triangle winding was reversed");
+}
+
 }
 
 int main()
 {
-    if (!Check(std::strcmp(QR_API_VERSION, "1.09.0000") == 0, "unexpected QR_API_VERSION") ||
+    if (!Check(std::strcmp(QR_API_VERSION, "1.10.0000") == 0, "unexpected QR_API_VERSION") ||
         !Check(sizeof(QrSpatialConvention) == 44, "unexpected QrSpatialConvention size") ||
         !Check(offsetof(QrSpatialConvention, reserved0) == 24, "unexpected QrSpatialConvention layout"))
     {
@@ -765,13 +782,7 @@ int main()
         return 1;
     }
 
-    if (!Check(!qray::ShouldReverseRasterizedWinding(
-                   true, QR_RASTERIZED_GEOMETRY_STATE_FORCE_LINE_LIST),
-               "line-list topology was treated as triangle winding") ||
-        !Check(qray::ShouldReverseRasterizedWinding(true, 0),
-               "mirrored triangle winding was not reversed") ||
-        !Check(!qray::ShouldReverseRasterizedWinding(false, 0),
-               "unflipped triangle winding was reversed"))
+    if (!TestRasterizedWindingContracts())
     {
         return 1;
     }

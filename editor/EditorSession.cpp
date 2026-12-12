@@ -2327,73 +2327,6 @@ struct EffectEntryBlock
     std::vector<std::string> extra;
 };
 
-bool ApplyEffectFloatField(std::string_view key, std::string_view value, EditorLevelEffect &effect)
-{
-    struct FloatFieldRule
-    {
-        const char *key;
-        float EditorLevelEffect::*member;
-        float minVal;
-        float maxVal;
-    };
-    static constexpr FloatFieldRule kRules[] = {
-        { "edge_feather", &EditorLevelEffect::radius, 0.0f, 25.0f },
-        { "radius", &EditorLevelEffect::radius, 0.0f, 25.0f },
-        { "height", &EditorLevelEffect::height, 0.05f, 25.0f },
-        { "strength", &EditorLevelEffect::strength, 0.0f, 8.0f },
-        { "frequency", &EditorLevelEffect::frequency, 0.05f, 20.0f },
-        { "speed", &EditorLevelEffect::speed, 0.0f, 20.0f },
-        { "dispersion", &EditorLevelEffect::dispersion, 0.0f, 4.0f },
-    };
-
-    for (const FloatFieldRule &rule : kRules)
-    {
-        if (key == rule.key)
-        {
-            float &field = effect.*(rule.member);
-            field = std::clamp(FloatOf(value, field), rule.minVal, rule.maxVal);
-            return true;
-        }
-    }
-    return false;
-}
-
-void ApplyEffectEntryField(std::string_view key, std::string_view value, std::string_view line,
-                           EditorLevelEffect &effect, std::vector<std::string> &extra)
-{
-    if (key == "shape")
-    {
-        const std::string lowered = Lowercase(TextOf(value));
-        effect.shape = (lowered == "heat_cylinder" || lowered == "cylinder")
-                           ? EditorEffectShape::HeatCylinder
-                           : EditorEffectShape::HeatBox;
-    }
-    else if (key == "name")
-    {
-        effect.name = TextOf(value);
-    }
-    else if (key == "origin")
-    {
-        ParseVector(value, effect.origin);
-    }
-    else if (key == "size")
-    {
-        ParseVector(value, effect.size);
-        for (float &extent : effect.size)
-        {
-            extent = std::clamp(extent, 0.05f, 100.0f);
-        }
-    }
-    else if (key == "enabled")
-    {
-        effect.enabled = BoolOf(value, effect.enabled);
-    }
-    else if (!ApplyEffectFloatField(key, value, effect))
-    {
-        extra.push_back(TrimmedLine(line));
-    }
-}
-
 std::vector<EffectEntryBlock> ParseEffectEntries(const std::vector<TextLine> &lines,
                                                  const std::string &text, const SubBlock &block)
 {
@@ -2410,8 +2343,8 @@ std::vector<EffectEntryBlock> ParseEffectEntries(const std::vector<TextLine> &li
             continue;
         }
 
-        EffectEntryBlock entry;
-        ApplyEffectEntryField(firstKey, ValueOf(headLine), headLine, entry.effect, entry.extra);
+        std::vector<qray::fx::ParsedEffectField> fields;
+        fields.push_back({ firstKey, ValueOf(headLine), headLine });
         const size_t indent = LeadingWhitespace(headLine);
         i++;
 
@@ -2429,11 +2362,13 @@ std::vector<EffectEntryBlock> ParseEffectEntries(const std::vector<TextLine> &li
             const std::string key = Lowercase(KeyOf(line));
             if (!key.empty())
             {
-                ApplyEffectEntryField(key, ValueOf(line), line, entry.effect, entry.extra);
+                fields.push_back({ key, ValueOf(line), line });
             }
             i++;
         }
 
+        EffectEntryBlock entry;
+        qray::fx::ApplyParsedEffectFields(fields, entry.effect, &entry.extra);
         entries.push_back(std::move(entry));
     }
 
@@ -3055,44 +2990,7 @@ std::string RenderLightEntry(const EditorLevelLight &light, const std::vector<st
 std::string RenderEffectEntry(const EditorLevelEffect &effect,
                               const std::vector<std::string> &extra, size_t childIndent)
 {
-    const std::string head(childIndent + 2, ' ');
-    const std::string field(childIndent + 4, ' ');
-    const char *shapeName =
-        (effect.shape == EditorEffectShape::HeatCylinder) ? "heat_cylinder" : "heat_box";
-    std::string text;
-
-    text += head + "- shape: " + shapeName + "\n";
-    if (!effect.name.empty())
-    {
-        text += field + "name: " + effect.name + "\n";
-    }
-    text += field + "origin: " + FormatVector(effect.origin) + "\n";
-    if (effect.shape == EditorEffectShape::HeatBox)
-    {
-        text += field + "size: " + FormatVector(effect.size) + "\n";
-        if (effect.radius > 0.0f)
-        {
-            text += field + "edge_feather: " + FormatFloat(effect.radius) + "\n";
-        }
-    }
-    else
-    {
-        text += field + "radius: " + FormatFloat(effect.radius) + "\n";
-        text += field + "height: " + FormatFloat(effect.height) + "\n";
-    }
-    text += field + "strength: " + FormatFloat(effect.strength) + "\n";
-    text += field + "frequency: " + FormatFloat(effect.frequency) + "\n";
-    text += field + "speed: " + FormatFloat(effect.speed) + "\n";
-    text += field + "dispersion: " + FormatFloat(effect.dispersion) + "\n";
-    if (!effect.enabled)
-    {
-        text += field + "enabled: false\n";
-    }
-    for (const std::string &line : extra)
-    {
-        text += line + "\n";
-    }
-    return text;
+    return qray::fx::RenderLevelEffectEntry(effect, extra, childIndent);
 }
 
 void ApplyEmitterConeField(std::string_view key, std::string_view value,
@@ -3500,7 +3398,8 @@ bool ReadFileText(const std::string &path, std::string &text)
 
 EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
                                            const std::string &lightsOverride,
-                                           const std::string &scenePath)
+                                           const std::string &scenePath,
+                                           const std::string &modelsOverride)
 {
     EditorSessionPaths paths;
     const std::string sceneDirectory = EditorDirectoryOf(scenePath);
@@ -3525,13 +3424,31 @@ EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
                                               : sceneDirectory + "/qray.lights.yaml";
     }
 
+    if (!modelsOverride.empty())
+    {
+        paths.models = modelsOverride;
+    }
+    else
+    {
+        paths.models = sceneDirectory.empty() ? "qray.models.yaml"
+                                              : sceneDirectory + "/qray.models.yaml";
+    }
+
     const std::string materialsDirectory = EditorDirectoryOf(paths.materials);
     paths.materialsBackup = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
                             "/qray.backup_materials.yaml";
+    paths.dismember = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
+                      "/qray.dismember.yaml";
+    paths.dismemberBackup = (materialsDirectory.empty() ? std::string(".") : materialsDirectory) +
+                            "/qray.backup_dismember.yaml";
 
     const std::string lightsDirectory = EditorDirectoryOf(paths.lights);
     paths.lightsBackup = (lightsDirectory.empty() ? std::string(".") : lightsDirectory) +
                          "/qray.backup_lights.yaml";
+
+    const std::string modelsDirectory = EditorDirectoryOf(paths.models);
+    paths.modelsBackup = (modelsDirectory.empty() ? std::string(".") : modelsDirectory) +
+                         "/qray.backup_models.yaml";
 
     paths.level = LevelKeyOf(scenePath);
     return paths;
@@ -4827,6 +4744,143 @@ std::vector<EditorLevelEffect> GenerateLavaHeatEffectsFromScene(const EditorScen
     return effects;
 }
 
+namespace
+{
+
+// An emitter closer than this to a marker is that marker's own (Quake units).
+constexpr float kSpriteMarkerOwnRadiusUnits = 24.0f;
+
+qray::fx::PresetId SuggestSpriteMarkerPreset(const EditorSpriteMarker &marker)
+{
+    const std::string hay = Lowercase(marker.className + " " + marker.spriteModel);
+    struct Rule
+    {
+        const char *needle;
+        qray::fx::PresetId preset;
+    };
+    static constexpr Rule kRules[] = {
+        { "spark", qray::fx::PresetId::SparksShower },  { "drip", qray::fx::PresetId::SteamDroplets },
+        { "drop", qray::fx::PresetId::SteamDroplets },  { "bubble", qray::fx::PresetId::WaterBubbles },
+        { "fire", qray::fx::PresetId::FireEmbers },     { "flame", qray::fx::PresetId::FireEmbers },
+        { "ember", qray::fx::PresetId::FireEmbers },    { "magic", qray::fx::PresetId::MagicMist },
+        { "tele", qray::fx::PresetId::MagicMist },      { "smoke", qray::fx::PresetId::SmokePlume },
+    };
+    for (const Rule &rule : kRules)
+    {
+        if (hay.find(rule.needle) != std::string::npos)
+        {
+            return rule.preset;
+        }
+    }
+    return qray::fx::PresetId::SteamJet;
+}
+
+std::string UniqueMarkerEffectName(const std::vector<EditorLevelEffect> &existing, const std::string &prefix)
+{
+    for (int idx = 1; idx < 100000; idx++)
+    {
+        const std::string candidate = prefix + "_" + std::to_string(idx);
+        const bool taken = std::any_of(existing.begin(), existing.end(),
+                                       [&candidate](const EditorLevelEffect &fx) { return fx.name == candidate; });
+        if (!taken)
+        {
+            return candidate;
+        }
+    }
+    return prefix;
+}
+
+} // namespace
+
+std::vector<int32_t> AssignSpriteMarkerEmitters(const std::vector<EditorSpriteMarker> &markers,
+                                                const std::vector<EditorLevelEffect> &effects)
+{
+    struct Pair
+    {
+        float d2;
+        size_t marker;
+        size_t effect;
+    };
+    std::vector<Pair> pairs;
+    const float r2 = kSpriteMarkerOwnRadiusUnits * kSpriteMarkerOwnRadiusUnits;
+    for (size_t m = 0; m < markers.size(); m++)
+    {
+        for (size_t e = 0; e < effects.size(); e++)
+        {
+            if (effects[e].shape != EditorEffectShape::SpriteEmitter)
+            {
+                continue;
+            }
+            const float dx = effects[e].origin[0] - markers[m].origin[0];
+            const float dy = effects[e].origin[1] - markers[m].origin[1];
+            const float dz = effects[e].origin[2] - markers[m].origin[2];
+            const float d2 = dx * dx + dy * dy + dz * dz;
+            if (d2 <= r2)
+            {
+                pairs.push_back({ d2, m, e });
+            }
+        }
+    }
+    // Closest pairs first: an emitter sitting on one marker is never handed to its neighbour.
+    std::stable_sort(pairs.begin(), pairs.end(), [](const Pair &a, const Pair &b) { return a.d2 < b.d2; });
+    std::vector<int32_t> owner(markers.size(), -1);
+    std::vector<bool> effectUsed(effects.size(), false);
+    for (const Pair &p : pairs)
+    {
+        if (owner[p.marker] < 0 && !effectUsed[p.effect])
+        {
+            owner[p.marker] = int32_t(p.effect);
+            effectUsed[p.effect] = true;
+        }
+    }
+    return owner;
+}
+
+EditorLevelEffect MakeSpriteMarkerEmitter(const EditorSpriteMarker &marker,
+                                          const std::vector<EditorLevelEffect> &existing)
+{
+    EditorLevelEffect fx = qray::fx::MakeDefaultSpriteEmitter(SuggestSpriteMarkerPreset(marker));
+    std::copy_n(marker.origin, 3, fx.origin);
+    const float len = std::sqrt(marker.direction[0] * marker.direction[0] +
+                                marker.direction[1] * marker.direction[1] +
+                                marker.direction[2] * marker.direction[2]);
+    for (int axis = 0; axis < 3; axis++)
+    {
+        fx.direction[axis] = len > 1e-5f ? marker.direction[axis] / len : (axis == 2 ? 1.0f : 0.0f);
+    }
+    fx.suppressRadius = marker.suggestRadius;
+    fx.spriteFilter = marker.spriteModel;
+    fx.hideSprites = true;
+    fx.syncToSource = true;
+    fx.keepSpriteLight = true;
+    fx.group = marker.groupTag;
+    fx.name = UniqueMarkerEffectName(existing, marker.className.empty() ? "fx_emitter" : marker.className);
+    return fx;
+}
+
+size_t AppendSpriteMarkerEmitters(const EditorScene &scene, std::vector<EditorLevelEffect> &effects)
+{
+    const std::vector<int32_t> owner = AssignSpriteMarkerEmitters(scene.spriteMarkers, effects);
+    size_t added = 0;
+    for (size_t m = 0; m < scene.spriteMarkers.size(); m++)
+    {
+        if (owner[m] >= 0)
+        {
+            EditorLevelEffect &existing = effects[size_t(owner[m])];
+            if (existing.group.empty() && !scene.spriteMarkers[m].groupTag.empty())
+            {
+                existing.group = scene.spriteMarkers[m].groupTag;
+            }
+        }
+        else
+        {
+            effects.push_back(MakeSpriteMarkerEmitter(scene.spriteMarkers[m], effects));
+            added++;
+        }
+    }
+    return added;
+}
+
 void ComputeEffectBoundsUnits(const EditorLevelEffect &effect, float outMin[3], float outMax[3])
 {
     if (effect.shape == EditorEffectShape::HeatBox)
@@ -4840,6 +4894,20 @@ void ComputeEffectBoundsUnits(const EditorLevelEffect &effect, float outMin[3], 
         outMax[0] = effect.origin[0] + hxUnits;
         outMax[1] = effect.origin[1] + hyUnits;
         outMax[2] = effect.origin[2] + hzUnits;
+        return;
+    }
+
+    if (effect.shape == EditorEffectShape::SpriteEmitter)
+    {
+        const float reach =
+            std::clamp(std::max(0.45f, effect.suppressRadius * 0.5f) * kEditorUnitsPerMeter,
+                       18.0f, 80.0f);
+        outMin[0] = effect.origin[0] - reach;
+        outMin[1] = effect.origin[1] - reach;
+        outMin[2] = effect.origin[2] - reach;
+        outMax[0] = effect.origin[0] + reach;
+        outMax[1] = effect.origin[1] + reach;
+        outMax[2] = effect.origin[2] + reach;
         return;
     }
 
@@ -4899,39 +4967,7 @@ int32_t PickEffectVolume(const std::vector<EditorLevelEffect> &effects, const fl
 QrDistortionPrimitive MakeDistortionPrimitiveFromEffect(const EditorLevelEffect &effect,
                                                       uint32_t seedIndex)
 {
-    QrDistortionPrimitive prim = {};
-    prim.strength = std::max(0.0f, effect.strength);
-    prim.frequency = std::max(0.05f, effect.frequency);
-    prim.speed = std::max(0.0f, effect.speed);
-    prim.dispersion = std::max(0.0f, effect.dispersion);
-    prim.rimHighlight = 0.0f;
-    prim.fade = 1.0f;
-    prim.seed = float(seedIndex) * 0.67f;
-
-    const float ox = effect.origin[0] / kEditorUnitsPerMeter;
-    const float oy = effect.origin[1] / kEditorUnitsPerMeter;
-    const float oz = effect.origin[2] / kEditorUnitsPerMeter;
-
-    if (effect.shape == EditorEffectShape::HeatBox)
-    {
-        const float hx = std::max(0.05f, 0.5f * effect.size[0]);
-        const float hy = std::max(0.05f, 0.5f * effect.size[1]);
-        const float hz = std::max(0.05f, 0.5f * effect.size[2]);
-        const float surfaceDip = std::min(0.12f, hz * 0.25f);
-        prim.type = QR_DISTORTION_TYPE_HEAT_BOX;
-        prim.position = { { ox, oy, oz + hz - surfaceDip } };
-        prim.axis = { { hx, hy, hz } };
-        prim.radius = std::max(0.0f, effect.radius);
-        prim.height = 2.0f * hz;
-        return prim;
-    }
-
-    prim.type = QR_DISTORTION_TYPE_HEAT_HAZE;
-    prim.position = { { ox, oy, oz } };
-    prim.axis = { { 0.0f, 0.0f, 0.0f } };
-    prim.radius = std::max(0.05f, effect.radius);
-    prim.height = std::max(0.05f, effect.height);
-    return prim;
+    return qray::fx::MakeDistortionPrimitiveMeters(effect, seedIndex);
 }
 
 namespace

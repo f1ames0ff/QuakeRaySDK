@@ -23,6 +23,12 @@
 #include "LightShafts.hlsli"
 #include "LightShaftBlur.hlsli"
 
+struct LightShaftBlurPush_BT
+{
+    uint axis;
+};
+
+[[vk::push_constant]] ConstantBuffer<LightShaftBlurPush_BT> blurPush;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_BLUR)]] Texture2D<float4> lightShaftScatterIn;
 [[vk::binding(1, DESC_SET_LIGHT_SHAFT_BLUR), vk::image_format("rgba16f")]] RWTexture2D<float4> lightShaftScatterOut;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_PARAMS)]] StructuredBuffer<LightShaftParams_BT> lightShaftParams;
@@ -32,8 +38,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
     const int2 pixelPos = int2(dispatchThreadID.xy);
     const int2 renderSize = int2(globalUniform.renderWidth, globalUniform.renderHeight);
+    const bool halfRes = (lightShaftParams[0].accumPad0 != 0u);
+    const int2 targetSize = halfRes ? ((renderSize + 1) >> 1) : renderSize;
 
-    if (any(pixelPos >= renderSize))
+    if (any(pixelPos >= targetSize))
     {
         return;
     }
@@ -50,14 +58,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    float froxelPxX = clamp(
-        (float)renderSize.x / max((float)lightShaftParams[0].accumVolumeSizeX, 1.0), 1.0, 12.0);
+    const int2 axis = (blurPush.axis != 0u) ? int2(0, 1) : int2(1, 0);
+    const float volAxis = (blurPush.axis != 0u)
+        ? (float)lightShaftParams[0].accumVolumeSizeY
+        : (float)lightShaftParams[0].accumVolumeSizeX;
+    const float targetAxis = (blurPush.axis != 0u) ? (float)targetSize.y : (float)targetSize.x;
+    float froxelPx = clamp(targetAxis / max(volAxis, 1.0), 1.0, halfRes ? 6.0 : 12.0);
     if (lightShaftParams[0].smokePuffCount > 0u)
     {
         const float centerT = saturate(lightShaftScatterIn.Load(int3(pixelPos, 0)).a);
-        froxelPxX *= lerp(1.0, 0.35, saturate((1.0 - centerT) * 2.5));
+        froxelPx *= lerp(1.0, 0.35, saturate((1.0 - centerT) * 2.5));
     }
-    lightShaftScatterOut[pixelPos] = filterLightShaft1D(
-        lightShaftScatterIn, framebufQ2ViewDepth_Sampled, pixelPos, renderSize,
-        int2(1, 0), froxelPxX);
+    lightShaftScatterOut[pixelPos] = filterLightShaft1DStride(
+        lightShaftScatterIn, framebufQ2ViewDepth_Sampled, pixelPos, targetSize, renderSize,
+        axis, halfRes ? 2 : 1, froxelPx);
 }

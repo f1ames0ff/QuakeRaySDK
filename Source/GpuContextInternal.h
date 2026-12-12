@@ -44,4 +44,17 @@ QrResult AppendVulkanFeatureChain(VkPhysicalDevice physicalDevice,
                                   const QrayGpuRequirements &requirements,
                                   std::string *pError);
 
+struct DepthNdcImageInfo
+{
+    VkImage image = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+bool GetInstanceDepthNdcImage(QrInstance qrInstance,
+                              uint32_t frameIndex,
+                              DepthNdcImageInfo &outInfo);
+
 } // namespace qray::gpu

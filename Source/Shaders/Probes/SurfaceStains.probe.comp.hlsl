@@ -48,7 +48,7 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
     float roughness = 0.8;
     float3 emis = (float3)0.0;
     float4 subsurface = (float4)0.0;
-    applySurfaceStain(p, n, 0u, 0u, 1.0, shadingNormal, albedo, metallic, roughness, subsurface, emis);
+    applySurfaceStain(p, n, 0u, 0u, 1.0, true, shadingNormal, albedo, metallic, roughness, subsurface, emis);
 
     ShStainHashEntry he;
     he.keyLo = key.x;

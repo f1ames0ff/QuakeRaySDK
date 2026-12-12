@@ -43,6 +43,7 @@ public:
 
     QrFloat3D Point(const QrFloat3D &value) const;
     QrFloat3D Direction(const QrFloat3D &value) const;
+    QrFloat3D SceneUpInHost() const;
     float Length(float value) const;
     float Area(float value) const;
     float Transmittance(float value) const;
@@ -53,6 +54,7 @@ public:
     QrParticleBurstInfo ParticleBurst(const QrParticleBurstInfo &value) const;
     QrParticleEmitterInfo ParticleEmitter(const QrParticleEmitterInfo &value) const;
     QrSurfaceStainInfo SurfaceStain(const QrSurfaceStainInfo &value) const;
+    QrLiquidWaveImpulseInfo LiquidWaveImpulse(const QrLiquidWaveImpulseInfo &value) const;
     QrVectorFieldVolume VectorFieldVolume(const QrVectorFieldVolume &value) const;
     QrMediumVolume MediumVolume(const QrMediumVolume &value) const;
     void VectorFieldVelocity(const float src[3], float dst[3]) const;

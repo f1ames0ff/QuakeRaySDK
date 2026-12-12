@@ -2185,6 +2185,7 @@ struct ParsedAliasModel
     float scaleOrigin[3] = {};
     uint32_t skinWidth = 0;
     uint32_t skinHeight = 0;
+    int32_t synctype = 0;
     int32_t flags = 0;
     std::vector<int32_t> skinTextures;
     std::vector<EditorTexture> previewSkins;
@@ -2192,6 +2193,9 @@ struct ParsedAliasModel
     std::vector<AliasTriangle> triangles;
     std::vector<std::vector<AliasPoseVertex>> framePoses;
     std::vector<std::string> frameNames;
+    std::vector<std::vector<std::vector<AliasPoseVertex>>> frameGroupPoses;
+    std::vector<std::vector<float>> frameGroupIntervals;
+    std::vector<std::vector<std::string>> frameGroupNames;
 };
 
 struct ParsedExternalBspModel
@@ -2523,12 +2527,61 @@ std::string ReadAliasFrameName(const std::vector<uint8_t> &bytes, size_t nameOff
     return std::string(raw, len);
 }
 
+std::vector<float> DecodeAliasGroupDurations(const std::vector<float> &rawIntervals)
+{
+    std::vector<float> durations(rawIntervals.size(), 0.1f);
+    if (rawIntervals.empty())
+    {
+        return durations;
+    }
+
+    bool strictlyIncreasing = rawIntervals.size() > 1;
+    for (size_t g = 1; g < rawIntervals.size(); g++)
+    {
+        if (!std::isfinite(rawIntervals[g - 1]) || !std::isfinite(rawIntervals[g]) ||
+            rawIntervals[g - 1] <= 0.0f || rawIntervals[g] <= rawIntervals[g - 1])
+        {
+            strictlyIncreasing = false;
+            break;
+        }
+    }
+
+    for (size_t g = 0; g < rawIntervals.size(); g++)
+    {
+        float dur = rawIntervals[g];
+        if (strictlyIncreasing && g > 0)
+        {
+            dur = rawIntervals[g] - rawIntervals[g - 1];
+        }
+        durations[g] = (std::isfinite(dur) && dur > 1.0e-4f) ? dur : 0.1f;
+    }
+    return durations;
+}
+
+void ReadAliasPoseVertices(const std::vector<uint8_t> &bytes, size_t poseOffset, int32_t numVerts,
+                           std::vector<AliasPoseVertex> &outPose)
+{
+    outPose.resize(size_t(numVerts));
+    const size_t vertsOffset = poseOffset + 24;
+    for (int32_t v = 0; v < numVerts; v++)
+    {
+        const uint8_t *src = bytes.data() + vertsOffset + size_t(v) * 4;
+        outPose[size_t(v)].v[0] = src[0];
+        outPose[size_t(v)].v[1] = src[1];
+        outPose[size_t(v)].v[2] = src[2];
+        outPose[size_t(v)].lightnormalindex = src[3] < 162 ? src[3] : 0;
+    }
+}
+
 bool ParseAliasFrames(const std::vector<uint8_t> &bytes, int32_t numVerts, int32_t numFrames,
                       size_t &cursor, ParsedAliasModel &mdl)
 {
     const size_t poseDataBytes = 24 + size_t(numVerts) * 4;
     mdl.framePoses.resize(size_t(numFrames));
     mdl.frameNames.resize(size_t(numFrames));
+    mdl.frameGroupPoses.resize(size_t(numFrames));
+    mdl.frameGroupIntervals.resize(size_t(numFrames));
+    mdl.frameGroupNames.resize(size_t(numFrames));
 
     for (int32_t f = 0; f < numFrames; f++)
     {
@@ -2540,6 +2593,7 @@ bool ParseAliasFrames(const std::vector<uint8_t> &bytes, int32_t numVerts, int32
         const int32_t frameType = ReadLittleEndian<int32_t>(bytes, cursor);
         cursor += 4;
         size_t groupFrames = 1;
+        std::vector<float> durations;
 
         if (frameType != 0)
         {
@@ -2558,6 +2612,12 @@ bool ParseAliasFrames(const std::vector<uint8_t> &bytes, int32_t numVerts, int32
             }
 
             groupFrames = size_t(rawGroup);
+            std::vector<float> rawIntervals(groupFrames, 0.1f);
+            for (size_t g = 0; g < groupFrames; g++)
+            {
+                rawIntervals[g] = ReadLittleEndian<float>(bytes, cursor + g * 4);
+            }
+            durations = DecodeAliasGroupDurations(rawIntervals);
             cursor += groupFrames * 4;
         }
 
@@ -2567,17 +2627,20 @@ bool ParseAliasFrames(const std::vector<uint8_t> &bytes, int32_t numVerts, int32
         }
 
         mdl.frameNames[size_t(f)] = ReadAliasFrameName(bytes, cursor + 8);
-        std::vector<AliasPoseVertex> &pose = mdl.framePoses[size_t(f)];
-        pose.resize(size_t(numVerts));
-        const size_t vertsOffset = cursor + 24;
+        ReadAliasPoseVertices(bytes, cursor, numVerts, mdl.framePoses[size_t(f)]);
 
-        for (int32_t v = 0; v < numVerts; v++)
+        if (groupFrames > 1)
         {
-            const uint8_t *src = bytes.data() + vertsOffset + size_t(v) * 4;
-            pose[size_t(v)].v[0] = src[0];
-            pose[size_t(v)].v[1] = src[1];
-            pose[size_t(v)].v[2] = src[2];
-            pose[size_t(v)].lightnormalindex = src[3] < 162 ? src[3] : 0;
+            mdl.frameGroupIntervals[size_t(f)] = std::move(durations);
+            mdl.frameGroupPoses[size_t(f)].resize(groupFrames);
+            mdl.frameGroupNames[size_t(f)].resize(groupFrames);
+            for (size_t g = 0; g < groupFrames; g++)
+            {
+                const size_t poseOffset = cursor + g * poseDataBytes;
+                mdl.frameGroupNames[size_t(f)][g] = ReadAliasFrameName(bytes, poseOffset + 8);
+                ReadAliasPoseVertices(bytes, poseOffset, numVerts,
+                                      mdl.frameGroupPoses[size_t(f)][g]);
+            }
         }
 
         cursor += groupFrames * poseDataBytes;
@@ -2623,6 +2686,7 @@ bool ValidateAliasHeader(const std::vector<uint8_t> &bytes, ParsedAliasModel &md
     counts.numVerts = ReadLittleEndian<int32_t>(bytes, 60);
     counts.numTris = ReadLittleEndian<int32_t>(bytes, 64);
     counts.numFrames = ReadLittleEndian<int32_t>(bytes, 68);
+    mdl.synctype = ReadLittleEndian<int32_t>(bytes, 72);
     mdl.flags = ReadLittleEndian<int32_t>(bytes, 76);
 
     if (!InClosedRange(counts.numSkins, 1, 256) || !InClosedRange(skinWidth, 1, 4096) ||
@@ -3493,6 +3557,193 @@ void AppendBspEntityModels(const std::vector<BspEntity> &entities,
     }
 }
 
+bool HasSprExtension(const std::string &path)
+{
+    return path.size() >= 4 && Lowercase(path.substr(path.size() - 4)) == ".spr";
+}
+
+bool IsFxSpawnerClass(const std::string &lowerClass)
+{
+    static const char *const kClasses[] = {
+        "misc_smoke",   "misc_spark",           "misc_drip",   "misc_particle",
+        "misc_particletemplate", "air_bubbles", "misc_bubbles", "env_sprite",
+        "env_steam",    "env_spark",            "func_smoke",  "target_steam",
+    };
+    for (const char *name : kClasses)
+    {
+        if (lowerClass == name)
+        {
+            return true;
+        }
+    }
+    return lowerClass.rfind("misc_steam", 0) == 0 || lowerClass.rfind("misc_flame", 0) == 0 ||
+           lowerClass.rfind("fx_", 0) == 0;
+}
+
+std::string FindEntitySpriteAsset(const BspEntity &entity)
+{
+    static const char *const kKeys[] = { "model", "mdl", "spr_name1", "spr_name2" };
+    for (const char *key : kKeys)
+    {
+        std::string val = entity.Value(key);
+        if (HasSprExtension(val))
+        {
+            for (char &c : val)
+            {
+                if (c == '\\')
+                {
+                    c = '/';
+                }
+            }
+            return Lowercase(val);
+        }
+    }
+    return {};
+}
+
+std::string TrimMarkerField(std::string s)
+{
+    const auto isWs = [](unsigned char c) { return std::isspace(c) != 0; };
+    while (!s.empty() && isWs(static_cast<unsigned char>(s.front())))
+    {
+        s.erase(s.begin());
+    }
+    while (!s.empty() && isWs(static_cast<unsigned char>(s.back())))
+    {
+        s.pop_back();
+    }
+    return s;
+}
+
+std::string BuildSpriteMarkerGroupTag(const BspEntity &entity, const std::string &className,
+                                      const std::string &spriteModel)
+{
+    const std::string msg = TrimMarkerField(entity.Value("message"));
+    const std::string tname = TrimMarkerField(entity.Value("targetname"));
+    std::string tag = Lowercase(TrimMarkerField(className));
+    if (tag.empty())
+    {
+        return spriteModel;
+    }
+    if (!msg.empty())
+    {
+        tag += ":" + msg;
+    }
+    if (!tname.empty())
+    {
+        tag += (msg.empty() ? ":" : "/") + tname;
+    }
+    else if (msg.empty() && !spriteModel.empty())
+    {
+        const size_t slash = spriteModel.find_last_of('/');
+        tag += ":" + (slash == std::string::npos ? spriteModel : spriteModel.substr(slash + 1));
+    }
+    return tag;
+}
+
+void ResolveSpriteMarkerDirection(const BspEntity &entity, float outDir[3])
+{
+    outDir[0] = 0.0f;
+    outDir[1] = 0.0f;
+    outDir[2] = 1.0f;
+    float vec[3] = {};
+    if (ParseVec3Text(entity.Value("movedir"), vec))
+    {
+        const float len = std::sqrt(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]);
+        if (len > 1e-4f)
+        {
+            outDir[0] = vec[0] / len;
+            outDir[1] = vec[1] / len;
+            outDir[2] = vec[2] / len;
+            return;
+        }
+    }
+    constexpr float kDegToRad = 3.14159265f / 180.0f;
+    if (ParseVec3Text(entity.Value("angles"), vec))
+    {
+        const float pitch = vec[0] * kDegToRad;
+        const float yaw = vec[1] * kDegToRad;
+        const float cp = std::cos(pitch);
+        outDir[0] = cp * std::cos(yaw);
+        outDir[1] = cp * std::sin(yaw);
+        outDir[2] = -std::sin(pitch);
+        return;
+    }
+    const std::string &angleText = entity.Value("angle");
+    if (!angleText.empty())
+    {
+        const float a = float(std::atof(angleText.c_str()));
+        if (std::fabs(a + 1.0f) < 0.01f)
+        {
+            return;
+        }
+        if (std::fabs(a + 2.0f) < 0.01f)
+        {
+            outDir[2] = -1.0f;
+            return;
+        }
+        const float yaw = a * kDegToRad;
+        outDir[0] = std::cos(yaw);
+        outDir[1] = std::sin(yaw);
+        outDir[2] = 0.0f;
+    }
+}
+
+void AppendBspSpriteMarkers(const std::vector<BspEntity> &entities, bool multiplayer,
+                            EditorScene &scene)
+{
+    scene.spriteMarkers.clear();
+    for (const BspEntity &entity : entities)
+    {
+        if (IsBspEntityInhibited(entity, multiplayer))
+        {
+            continue;
+        }
+        float origin[3] = {};
+        if (!ParseVec3Text(entity.Value("origin"), origin))
+        {
+            continue;
+        }
+        const std::string &className = entity.Value("classname");
+        const std::string lowerClass = Lowercase(className);
+        const std::string spriteModel = FindEntitySpriteAsset(entity);
+        if (spriteModel.empty() && !IsFxSpawnerClass(lowerClass))
+        {
+            continue;
+        }
+        EditorSpriteMarker marker;
+        marker.className = className;
+        marker.spriteModel = spriteModel;
+        marker.groupTag = BuildSpriteMarkerGroupTag(entity, className, spriteModel);
+        marker.origin[0] = origin[0];
+        marker.origin[1] = origin[1];
+        marker.origin[2] = origin[2];
+        ResolveSpriteMarkerDirection(entity, marker.direction);
+        scene.spriteMarkers.push_back(std::move(marker));
+    }
+
+    // Each marker gets its own emitter, so its suppression zone must not reach into a neighbour:
+    // keep it under half the distance to the nearest other marker (1.5 m at most, 0.3 m at least).
+    std::vector<EditorSpriteMarker> &markers = scene.spriteMarkers;
+    for (size_t i = 0; i < markers.size(); i++)
+    {
+        float nearest2 = 1e30f;
+        for (size_t j = 0; j < markers.size(); j++)
+        {
+            if (i == j)
+            {
+                continue;
+            }
+            const float dx = markers[i].origin[0] - markers[j].origin[0];
+            const float dy = markers[i].origin[1] - markers[j].origin[1];
+            const float dz = markers[i].origin[2] - markers[j].origin[2];
+            nearest2 = std::min(nearest2, dx * dx + dy * dy + dz * dz);
+        }
+        const float nearestMeters = std::sqrt(nearest2) / kEditorUnitsPerMeter;
+        markers[i].suggestRadius = std::clamp(0.45f * nearestMeters, 0.3f, 1.5f);
+    }
+}
+
 void AppendBspFacePolygon(EditorSurface &surface, const BspTexInfo *texInfo,
                           const float faceNormal[3], const std::vector<float> &polygon,
                           int32_t textureIndex, EditorScene &scene)
@@ -3833,6 +4084,7 @@ bool BuildBspSurfaces(const BspSurfaceBuildInputs &inputs, EditorScene &scene, s
     AppendInlineBspSubmodels(inputs, scene, surfaceByTexture, surfaces);
     AppendBspEntityModels(inputs.entities, inputs.options, inputs.palette768, scene,
                           surfaceByTexture, surfaces);
+    AppendBspSpriteMarkers(inputs.entities, inputs.options.multiplayer, scene);
     AttachAnimationFrameTextures(scene, surfaceByTexture, surfaces);
 
     if (surfaces.empty())
@@ -3856,17 +4108,12 @@ bool BuildBspSurfaces(const BspSurfaceBuildInputs &inputs, EditorScene &scene, s
     return true;
 }
 
-void BuildPreviewModelFrame(const ParsedAliasModel &mdl, size_t frameIndex,
-                            EditorPreviewModelFrame &outFrame)
+void BuildPreviewPoseMesh(const ParsedAliasModel &mdl, const std::vector<AliasPoseVertex> &pose,
+                          std::vector<QrVertex> &outVerts, std::vector<uint32_t> &outIndices,
+                          float outCenter[3], float &outRadius)
 {
-    const std::vector<AliasPoseVertex> &pose = mdl.framePoses[frameIndex];
-    if (frameIndex < mdl.frameNames.size())
-    {
-        outFrame.name = mdl.frameNames[frameIndex];
-    }
-
-    outFrame.vertices.reserve(mdl.triangles.size() * 3);
-    outFrame.indices.reserve(mdl.triangles.size() * 3);
+    outVerts.reserve(mdl.triangles.size() * 3);
+    outIndices.reserve(mdl.triangles.size() * 3);
 
     float minP[3] = { 1e30f, 1e30f, 1e30f };
     float maxP[3] = { -1e30f, -1e30f, -1e30f };
@@ -3881,26 +4128,26 @@ void BuildPreviewModelFrame(const ParsedAliasModel &mdl, size_t frameIndex,
                 minP[axis] = std::min(minP[axis], v.position[axis]);
                 maxP[axis] = std::max(maxP[axis], v.position[axis]);
             }
-            outFrame.indices.push_back(uint32_t(outFrame.vertices.size()));
-            outFrame.vertices.push_back(v);
+            outIndices.push_back(uint32_t(outVerts.size()));
+            outVerts.push_back(v);
         }
     }
 
-    if (outFrame.vertices.empty())
+    if (outVerts.empty())
     {
         return;
     }
 
     for (int axis = 0; axis < 3; axis++)
     {
-        outFrame.center[axis] = 0.5f * (minP[axis] + maxP[axis]);
+        outCenter[axis] = 0.5f * (minP[axis] + maxP[axis]);
     }
 
-    for (QrVertex &v : outFrame.vertices)
+    for (QrVertex &v : outVerts)
     {
         for (int axis = 0; axis < 3; axis++)
         {
-            v.position[axis] -= outFrame.center[axis];
+            v.position[axis] -= outCenter[axis];
         }
     }
 
@@ -3908,7 +4155,36 @@ void BuildPreviewModelFrame(const ParsedAliasModel &mdl, size_t frameIndex,
     const float dy = maxP[1] - minP[1];
     const float dz = maxP[2] - minP[2];
     const float diag = std::sqrt(dx * dx + dy * dy + dz * dz);
-    outFrame.radius = std::max(0.5f * diag, 1.0f);
+    outRadius = std::max(0.5f * diag, 1.0f);
+}
+
+void BuildPreviewModelFrame(const ParsedAliasModel &mdl, size_t frameIndex,
+                            EditorPreviewModelFrame &outFrame)
+{
+    const std::vector<AliasPoseVertex> &pose = mdl.framePoses[frameIndex];
+    if (frameIndex < mdl.frameNames.size())
+    {
+        outFrame.name = mdl.frameNames[frameIndex];
+    }
+
+    BuildPreviewPoseMesh(mdl, pose, outFrame.vertices, outFrame.indices, outFrame.center,
+                         outFrame.radius);
+
+    if (frameIndex < mdl.frameGroupPoses.size() && mdl.frameGroupPoses[frameIndex].size() > 1)
+    {
+        const auto &groupPoses = mdl.frameGroupPoses[frameIndex];
+        const auto &groupIntervals = mdl.frameGroupIntervals[frameIndex];
+        const auto &groupNames = mdl.frameGroupNames[frameIndex];
+        outFrame.groupPoses.resize(groupPoses.size());
+        for (size_t g = 0; g < groupPoses.size(); g++)
+        {
+            EditorPreviewModelGroupPose &dst = outFrame.groupPoses[g];
+            dst.name = g < groupNames.size() ? groupNames[g] : std::string();
+            dst.intervalSeconds = g < groupIntervals.size() ? groupIntervals[g] : 0.1f;
+            BuildPreviewPoseMesh(mdl, groupPoses[g], dst.vertices, dst.indices, dst.center,
+                                 dst.radius);
+        }
+    }
 }
 
 }
@@ -4516,6 +4792,8 @@ bool LoadEditorAliasModel(const std::string &modelPath, const EditorAssetSource 
 
     outModel.path = Lowercase(modelPath);
     outModel.holey = (mdl.flags & 0x4000) != 0;
+    outModel.defaultAnimationFps = 10.0f;
+    outModel.randomSync = mdl.synctype != 0;
     outModel.skins = std::move(mdl.previewSkins);
     outModel.frames.resize(mdl.framePoses.size());
 

@@ -80,13 +80,14 @@ constexpr uint32_t SET_PORTALS = 9;
 constexpr uint32_t SET_VOLUMETRIC = 10;
 constexpr uint32_t SET_RAY_STATS = 11;
 constexpr uint32_t SET_SURFACE_STAINS = 12;
-constexpr uint32_t PIPELINE_SET_COUNT = 13;
+constexpr uint32_t SET_LIQUID_WAVES = 13;
+constexpr uint32_t PIPELINE_SET_COUNT = 14;
 
 static_assert(SET_TLAS == 0 && SET_FRAMEBUFFERS == 1 && SET_GLOBAL_UNIFORM == 2 &&
               SET_VERTEX_DATA == 3 && SET_TEXTURES == 4 && SET_RANDOM == 5 &&
               SET_LIGHT_SOURCES == 6 && SET_CUBEMAPS == 7 && SET_RENDER_CUBEMAP == 8 &&
               SET_PORTALS == 9 && SET_VOLUMETRIC == 10 && SET_RAY_STATS == 11 &&
-              SET_SURFACE_STAINS == 12 && PIPELINE_SET_COUNT == 13,
+              SET_SURFACE_STAINS == 12 && SET_LIQUID_WAVES == 13 && PIPELINE_SET_COUNT == 14,
               "the RT set order is frozen by the engine's RT shaders");
 
 // The 26 storage images `RtRaygenPrimary.rgen` writes, by the engine's image indices (measured with
@@ -860,6 +861,7 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
     // and 10 are the same empty set: the shaders declare nothing there, but the automatic-barrier
     // pass dereferences every entry, so a real empty set has to fill each position.
     surfaceStainBinding.EnsureFallbackInitialized(pCommandList);
+    liquidWaveBinding.EnsureFallbackInitialized(pCommandList);
 
     nvrhi::rt::State state;
     state.setShaderTable(shaderTable);
@@ -876,6 +878,7 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(holeSet);                 // 10
     state.addBindingSet(GetRayStatsSet(frameIndex)); // 11
     state.addBindingSet(surfaceStainBinding.GetSet()); // 12
+    state.addBindingSet(liquidWaveBinding.GetSet(liquidWaveActiveAtlas)); // 13
 
     pCommandList->setRayTracingState(state);
 
@@ -1338,6 +1341,11 @@ bool RhiRtPrimaryPass::CreateRtPipeline()
         LogMessage(print, "Warning: RHI: failed to create the primary RT pass surface-stain binding");
         return false;
     }
+    if (!liquidWaveBinding.Create(device, frameContext, nvrhi::ShaderType::AllRayTracing))
+    {
+        LogMessage(print, "Warning: RHI: failed to create the primary RT pass liquid-wave binding");
+        return false;
+    }
 
     nvrhi::rt::PipelineDesc desc;
     desc.addShader(nvrhi::rt::PipelineShaderDesc()
@@ -1370,6 +1378,7 @@ bool RhiRtPrimaryPass::CreateRtPipeline()
     desc.addBindingLayout(holeLayout);                      // 10
     desc.addBindingLayout(rayStatsLayout);                  // 11
     desc.addBindingLayout(surfaceStainBinding.GetLayout()); // 12
+    desc.addBindingLayout(liquidWaveBinding.GetLayout());   // 13
 
     desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
     desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);

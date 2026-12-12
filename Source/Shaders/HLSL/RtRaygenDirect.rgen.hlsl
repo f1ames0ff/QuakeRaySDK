@@ -155,7 +155,10 @@ void shadeMirrorDirectSpecular(inout DirectAccum acc, const Surface surf, const 
             const float3 P_hit = surf.position + mirrorR * hitAlong;
             const float3 specVis = traceVisibility(surf, P_hit, li);
             rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
-            const float3 specContrib = getFresnelSchlick(ndotv, surf.specularColor) * boostChroma(spColor) * hitMask * specVis;
+            const float3 effectiveSpColor = isSdrLightingMode()
+                ? sdrBoundIrradiance(spColor * globalUniform.sdrLightingParams.x, 4.0)
+                : spColor;
+            const float3 specContrib = getFresnelSchlick(ndotv, surf.specularColor) * boostChroma(effectiveSpColor) * hitMask * specVis;
             acc.specular += specContrib;
             const float specLum = getLuminance(specContrib);
             acc.specHitDistSum += min(hitAlong, Q2_MAX_VIEW_DIR_HIT_DIST) * specLum;
@@ -187,7 +190,8 @@ void shadeMirrorDirectSpecular(inout DirectAccum acc, const Surface surf, const 
             {
                 rayStatsAdd(RAY_STATS_CATEGORY_SHADOW_DIRECT, 1);
             }
-            const float3 sunRadiance = sun.color / (M_PI * sunAngRad * sunAngRad);
+            const float3 rawSunRadiance = sun.color / (M_PI * sunAngRad * sunAngRad);
+            const float3 sunRadiance = isSdrLightingMode() ? (rawSunRadiance * 0.42) : rawSunRadiance;
             const float3 sunSpec = getFresnelSchlick(ndotv, surf.specularColor) * boostChroma(sunRadiance) * sunMask * mirrorSunVis;
             acc.specular += sunSpec;
             const float sunSpecLum = getLuminance(sunSpec);

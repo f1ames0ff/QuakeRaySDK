@@ -29,10 +29,10 @@
 
 #include <nvrhi/nvrhi.h>
 
+#include "../VertexCollector.h"
+
 namespace qray
 {
-
-class VertexCollector;
 
 // The RHI port of the engine's ShadowMap (ShadowMap.h/.cpp, itself a port of Q2RTX's shadow_map.c):
 // a depth-only raster pass that draws the frame's static and dynamic world geometry from the sun's
@@ -223,7 +223,8 @@ public:
                 const VertexCollector *pStaticCollector,
                 const VertexCollector *pDynamicCollector,
                 const GeometryBuffers &geometryBuffers,
-                float outViewProjection[16], float *outDepthScale);
+                float outViewProjection[16], float *outDepthScale,
+                const std::vector<VertexCollector::GeometryDrawInfo> *pInstancedDraws = nullptr);
 
     // The shadow map image as the wrapped RHI texture, or null before Create. Borrowed: the pass
     // owns it and it lives until the pass is destroyed. The image is shared by every frame slot, so a
@@ -257,16 +258,26 @@ private:
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderHandle &result);
+    bool EnsureStaticCacheResources();
+    void UpdateDrawLists(const VertexCollector *pStaticCollector,
+                         const VertexCollector *pDynamicCollector,
+                         const std::vector<VertexCollector::GeometryDrawInfo> *pInstancedDraws);
+    bool ValidateGeometryBuffers(const GeometryBuffers &geometryBuffers, bool anyStaticDraws);
+    void RenderDirectUncached(nvrhi::ICommandList *pCommandList, const GeometryBuffers &geometryBuffers);
+    void RenderUsingStaticCache(nvrhi::ICommandList *pCommandList,
+                                const GeometryBuffers &geometryBuffers,
+                                const float viewProjection[16]);
 
-    // Converts one collector's GeometryDrawInfos into the module's DrawItems (the VkBuffer fields are
-    // deliberately dropped, see the class comment). A null collector gives an empty list.
-    static void MakeDrawItems(const VertexCollector *pCollector, std::vector<DrawItem> &outItems);
+    static void AppendDrawInfos(const std::vector<VertexCollector::GeometryDrawInfo> &infos,
+                                std::vector<DrawItem> &outItems);
 
-    // Records one draw list against one buffer pair: the per-draw push constant with the model
-    // matrix, the graphics state and the indexed/non-indexed draw, in the legacy's order. An empty
-    // list records nothing.
-    void RecordDrawList(nvrhi::ICommandList *pCommandList, const std::vector<DrawItem> &draws,
-                        nvrhi::IBuffer *pVertexBuffer, nvrhi::IBuffer *pIndexBuffer);
+    // Records one draw list against one framebuffer and buffer pair: per-draw push constant with
+    // the model matrix, graphics state, and indexed/non-indexed draws. An empty list records nothing.
+    void RecordDrawList(nvrhi::ICommandList *pCommandList,
+                        nvrhi::IFramebuffer *pFramebuffer,
+                        const std::vector<DrawItem> &draws,
+                        nvrhi::IBuffer *pVertexBuffer,
+                        nvrhi::IBuffer *pIndexBuffer);
 
     nvrhi::IDevice *device = nullptr;
     PrintFunction print;
@@ -280,8 +291,10 @@ private:
     nvrhi::BindingLayoutHandle pushConstantLayout;
 
     nvrhi::TextureHandle depthTexture;
+    nvrhi::TextureHandle staticDepthTexture;
     nvrhi::SamplerHandle shadowSampler;
     nvrhi::FramebufferHandle framebuffer;
+    nvrhi::FramebufferHandle staticFramebuffer;
     nvrhi::GraphicsPipelineHandle pipeline;
 
     // The view-projection and depth scale of the last Render, exposed through GetViewProjection() /
@@ -289,7 +302,19 @@ private:
     float lastViewProjection[16] = {};
     float lastDepthScale = 0.0f;
 
-    std::vector<DrawItem> staticDraws;
+    float cachedStaticVP[16] = {};
+    const VertexCollector *cachedStaticCollector = nullptr;
+    uint64_t cachedNonMovableGen = UINT64_MAX;
+    nvrhi::IBuffer *cachedStaticVertices = nullptr;
+    nvrhi::IBuffer *cachedStaticIndices = nullptr;
+    bool staticDepthValid = false;
+    bool depthMatchesStaticOnly = false;
+
+    std::vector<VertexCollector::GeometryDrawInfo> scratchDrawInfos;
+    std::vector<DrawItem> nonMovableDraws;
+    std::vector<DrawItem> movableStaticDraws;
+    std::vector<DrawItem> instancedDraws;
+    std::vector<DrawItem> cachedInstancedDraws;
     std::vector<DrawItem> dynamicDraws;
 
     bool warnedMissingGeometryBuffers = false;

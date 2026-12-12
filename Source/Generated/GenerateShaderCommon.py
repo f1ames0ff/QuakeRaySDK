@@ -283,6 +283,12 @@ CONST = {
     "INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER"    : "1 << 2",
     "INSTANCE_CUSTOM_INDEX_FLAG_SKY"                    : "1 << 3",
     "INSTANCE_CUSTOM_INDEX_FLAG_DECALS"                 : "1 << 4",
+    "INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM"            : "1 << 5",
+    "INSTANCE_CUSTOM_INDEX_FLAGS_MASK"                  : "0x1F",
+    "INSTANCE_CUSTOM_INDEX_GEOM_SHIFT"                  : 6,
+    "INSTANCE_CUSTOM_INDEX_GEOM_MASK"                   : "0x1FFF",
+    "MAX_INSTANCED_GEOMETRIES_COUNT"                    : 8192,
+    "INSTANCED_GEOM_OFFSET"                             : 153600,
 
     "INSTANCE_MASK_WORLD_0"                 : 1 << 0,
     "INSTANCE_MASK_WORLD_1"                 : 1 << 1,
@@ -627,7 +633,7 @@ GLOBAL_UNIFORM_MEMBERS = [
     (UINT32, 1, "q2DepthGradMode",                1),
     (FLOAT32, 1, "skyNee",                        1),
 
-    (UINT32, 1, "__padLightStats",                1),
+    (UINT32, 1, "surfaceStainWetReflections",     1),
     (UINT32, 1, "reflRefrEarlyOut",               1),
     (UINT32, 1, "neeLightSamples",                1),
     (FLOAT32, 1, "turbWarpStrength",              1),
@@ -678,10 +684,9 @@ GLOBAL_UNIFORM_MEMBERS = [
     # the following float4 constants off their 16-byte boundary, and the compiler then
     # realigned them, shifting every later member in the shader's view of the block.
     (FLOAT32, 1, "sceneUnitsPerHostUnit",         1),
-    (UINT32, 1, "__pad7",                         1),
-    (UINT32, 1, "__pad8",                         1),
-    (UINT32, 1, "__pad9",                         1),
-    (UINT32, 1, "__pad10",                        1),
+    # Native SDR lighting budget parameters (.x = gain / enable flag > 0, .y = falloff core d0^2 m^2,
+    # .z = pre-albedo irradiance ceiling, .w = AO-modulated ambient irradiance floor).
+    (FLOAT32, 4, "sdrLightingParams",             1),
 
     # id Tech 8 lighting uniforms appended at tail (16-byte aligned vec4/uvec4 members).
     (FLOAT32, 4, "lightVolumeParams",             1),
@@ -973,7 +978,7 @@ FRAMEBUFFERS = {
     "ScreenEmisRT"                      : (PACKED_E5, CHANNELS_RGB,  0),
     "ScreenEmission"                    : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_IS_ATTACHMENT),
     "GodRays"                           : (PACKED_E5, CHANNELS_RGB,  FRAMEBUF_FLAGS_FORCE_SIZE_1_2),
-    "GodRaysFiltered"                   : (FLOAT16,   CHANNELS_RGBA, 0),
+    "GodRaysFiltered"                   : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_USAGE_TRANSFER),
     "BloomInput"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_USAGE_TRANSFER),
     "Bloom_Mip1"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_2  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
     "Bloom_Mip2"                        : (FLOAT16,   CHANNELS_RGBA, FRAMEBUF_FLAGS_FORCE_SIZE_1_4  | FRAMEBUF_FLAGS_BILINEAR_SAMPLER),
@@ -1025,8 +1030,8 @@ if Q2_CORE_ENABLED:
         "Q2AtrousPongHF"                : (UINT32,    CHANNELS_R,    0),
         "Q2AtrousPingSpec"              : (UINT32,    CHANNELS_R,    0),
         "Q2AtrousPongSpec"              : (UINT32,    CHANNELS_R,    0),
-        "Q2AtrousPingMoments"           : (FLOAT32,   CHANNELS_RGBA, 0),
-        "Q2AtrousPongMoments"           : (FLOAT32,   CHANNELS_RGBA, 0),
+        "Q2AtrousPingMoments"           : (FLOAT16,   CHANNELS_RGBA, 0),
+        "Q2AtrousPongMoments"           : (FLOAT16,   CHANNELS_RGBA, 0),
 
         "Q2GradLFPing"                  : (FLOAT16,   CHANNELS_RG,   FRAMEBUF_FLAGS_FORCE_SIZE_1_3),
         "Q2GradLFPong"                  : (FLOAT16,   CHANNELS_RG,   FRAMEBUF_FLAGS_FORCE_SIZE_1_3),

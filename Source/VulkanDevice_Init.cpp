@@ -74,6 +74,7 @@
 #include "RHI/RhiPipeline.h"
 #include "RHI/RhiRtDirectPass.h"
 #include "RHI/RhiGpuParticlePass.h"
+#include "RHI/RhiLiquidWavePass.h"
 #include "RHI/RhiLightShaftVolumePass.h"
 #include "RHI/RhiVolumetricSmokePass.h"
 #include "RHI/RhiRtGodRaysPass.h"
@@ -226,6 +227,29 @@ void VulkanDevice::WireSurfaceStainPassToRtPasses()
     }
 }
 
+void VulkanDevice::WireLiquidWavePassToRtPasses()
+{
+    if (rhiLiquidWavePass == nullptr || !rhiLiquidWavePass->IsCreated())
+    {
+        return;
+    }
+
+    nvrhi::IBuffer *pCounters = rhiLiquidWavePass->GetCountersBuffer();
+    nvrhi::IBuffer *pHash = rhiLiquidWavePass->GetHashTableBuffer();
+    nvrhi::IBuffer *pTileMeta = rhiLiquidWavePass->GetTileMetaBuffer();
+    nvrhi::ITexture *pAtlas0 = rhiLiquidWavePass->GetAtlasTexture(0u);
+    nvrhi::ITexture *pAtlas1 = rhiLiquidWavePass->GetAtlasTexture(1u);
+    nvrhi::ISampler *pSampler = rhiLiquidWavePass->GetSampler();
+    if (rhiRtPrimaryPass != nullptr)
+    {
+        rhiRtPrimaryPass->SetLiquidWaves(pCounters, pHash, pTileMeta, pAtlas0, pAtlas1, pSampler);
+    }
+    if (rhiRtReflRefrPass != nullptr)
+    {
+        rhiRtReflRefrPass->SetLiquidWaves(pCounters, pHash, pTileMeta, pAtlas0, pAtlas1, pSampler);
+    }
+}
+
 void VulkanDevice::InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo *info)
 {
     if (rhiRasterOverlayPass != nullptr && rhiRtPrimaryPass != nullptr)
@@ -269,6 +293,18 @@ void VulkanDevice::InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo 
     {
         rhiSurfaceStainPass.reset();
         Print("Warning: RHI: the surface stain pass is unavailable, persistent surface stains are skipped");
+    }
+
+    rhiLiquidWavePass = std::make_shared<RhiLiquidWavePass>();
+    RhiLiquidWavePass::CreateInfo waveCreateInfo = {};
+    waveCreateInfo.pDevice = nvrhi->GetDevice();
+    waveCreateInfo.pFrameContext = rhiFrameContext.get();
+    waveCreateInfo.pShaderFolderPath = info->pShaderFolderPath;
+    waveCreateInfo.pfnPrint = [this](const char *pMessage) { Print(pMessage); };
+    if (!rhiLiquidWavePass->Create(waveCreateInfo))
+    {
+        rhiLiquidWavePass.reset();
+        Print("Warning: RHI: the liquid wave pass is unavailable, volumetric liquid waves are skipped");
     }
 }
 
@@ -645,6 +681,10 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                     rhiRasterOverlayPass.reset();
                     Print("Warning: RHI: the raster overlay pass is unavailable, the frame is drawn without it");
                 }
+                else
+                {
+                    rhiRasterOverlayPass->SetCullBackFaces(rayCullBackFacingTriangles);
+                }
 
                 rhiRtPrimaryPass = std::make_shared<RhiRtPrimaryPass>();
                 if (!rhiRtPrimaryPass->Create(nvrhi->GetDevice(), rhiFrameContext.get(),
@@ -755,6 +795,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                 }
 
                 WireSurfaceStainPassToRtPasses();
+                WireLiquidWavePassToRtPasses();
                 InitIdTech8GiAndComposePasses(info);
 
                 InitOpticalAndPostPasses(info);
@@ -803,6 +844,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
             WireOpticalPassesToSkeleton();
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
             nvrhiFrameSkeleton->SetSurfaceStainPass(rhiSurfaceStainPass.get());
+            nvrhiFrameSkeleton->SetLiquidWavePass(rhiLiquidWavePass.get());
             swapchain->Subscribe(nvrhiFrameSkeleton);
 
             if (RhiSkyPass *skyPass = nvrhiFrameSkeleton->GetSkyPass())
@@ -896,6 +938,7 @@ void VulkanDevice::Destroy() noexcept
     rhiProceduralSkyPass.reset();
     rhiCloudsPass.reset();
     rhiSurfaceStainPass.reset();
+    rhiLiquidWavePass.reset();
     rhiAccelStructs.reset();
 
     rhiTextureTable.reset();

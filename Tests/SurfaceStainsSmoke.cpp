@@ -357,6 +357,7 @@ struct alignas(16) ProbeParams
     float albedoAndMetallic[4];
     float roughnessAndGeomFlags[4];
     float shadingNormalAndPad[4];
+    float model[16];
 };
 
 struct ProbeResult
@@ -382,6 +383,8 @@ struct SmokeScene
     nvrhi::rt::AccelStructHandle blasFloor;
     nvrhi::rt::AccelStructHandle blasWater;
     nvrhi::rt::AccelStructHandle blasDynamic;
+    nvrhi::rt::AccelStructHandle blasMovable;
+    nvrhi::rt::AccelStructHandle blasDynBrush;
     nvrhi::rt::AccelStructHandle tlas;
 
     qray::rhi::RhiSurfaceStainBinding stainBinding;
@@ -393,6 +396,20 @@ struct SmokeScene
     nvrhi::BufferHandle probeReadbackBuf;
     nvrhi::BindingSetHandle probeSet;
 };
+
+QrTransform MakeRotZTranslation(float cosZ, float sinZ, float tx, float ty, float tz)
+{
+    QrTransform t = {};
+    t.matrix[0][0] = cosZ;
+    t.matrix[0][1] = -sinZ;
+    t.matrix[0][3] = tx;
+    t.matrix[1][0] = sinZ;
+    t.matrix[1][1] = cosZ;
+    t.matrix[1][3] = ty;
+    t.matrix[2][2] = 1.0f;
+    t.matrix[2][3] = tz;
+    return t;
+}
 
 nvrhi::BufferHandle MakeStructBuf(nvrhi::IDevice *dev, uint64_t bytes, uint32_t stride,
                                   nvrhi::ResourceStates state, const char *name,
@@ -429,11 +446,13 @@ void FillQuadVerts(std::array<ShVertex, 4> &verts, float x0, float x1, float y0,
 
 struct SceneMeshInputs
 {
-    std::array<ShVertex, 8> staticVerts = {};
-    std::array<uint32_t, 12> staticIndices = {};
-    std::array<ShVertex, 4> dynVerts = {};
-    std::array<uint32_t, 6> dynIndices = {};
-    std::array<ShGeometryInstance, 3> gis = {};
+    std::array<ShVertex, 12> staticVerts = {};
+    std::array<uint32_t, 18> staticIndices = {};
+    std::array<ShVertex, 8> dynVerts = {};
+    std::array<uint32_t, 12> dynIndices = {};
+    std::array<ShGeometryInstance, 5> gis = {};
+    QrTransform movableInitTransform = {};
+    QrTransform dynBrushInitTransform = {};
     ShGlobalUniform gu = {};
 };
 
@@ -459,17 +478,23 @@ void BuildSceneAccelStructs(nvrhi::IDevice *dev, const SceneMeshInputs &in, Smok
         return std::make_pair(dev->createAccelStruct(bd), gd);
     };
 
-    auto [bf, gdf] = makeBlas(s.staticVerts, 8u, s.staticIndices, 0u);
-    auto [bw, gdw] = makeBlas(s.staticVerts, 8u, s.staticIndices, 6u);
-    auto [bdDyn, gdd] = makeBlas(s.dynamicVerts, 4u, s.dynamicIndices, 0u);
+    auto [bf, gdf] = makeBlas(s.staticVerts, 12u, s.staticIndices, 0u);
+    auto [bw, gdw] = makeBlas(s.staticVerts, 12u, s.staticIndices, 6u);
+    auto [bdDyn, gdd] = makeBlas(s.dynamicVerts, 8u, s.dynamicIndices, 0u);
+    auto [bm, gdm] = makeBlas(s.staticVerts, 12u, s.staticIndices, 12u);
+    auto [bdb, gddb] = makeBlas(s.dynamicVerts, 8u, s.dynamicIndices, 6u);
     s.blasFloor = bf;
     s.blasWater = bw;
     s.blasDynamic = bdDyn;
-    Require(s.blasFloor != nullptr && s.blasWater != nullptr && s.blasDynamic != nullptr, "create BLAS");
+    s.blasMovable = bm;
+    s.blasDynBrush = bdb;
+    Require(s.blasFloor != nullptr && s.blasWater != nullptr && s.blasDynamic != nullptr &&
+                s.blasMovable != nullptr && s.blasDynBrush != nullptr,
+            "create BLAS");
 
     nvrhi::rt::AccelStructDesc tlasDesc;
     tlasDesc.isTopLevel = true;
-    tlasDesc.topLevelMaxInstances = 3;
+    tlasDesc.topLevelMaxInstances = 5;
     s.tlas = dev->createAccelStruct(tlasDesc);
     Require(s.tlas != nullptr, "create TLAS");
 
@@ -484,9 +509,11 @@ void BuildSceneAccelStructs(nvrhi::IDevice *dev, const SceneMeshInputs &in, Smok
     cmd->buildBottomLevelAccelStruct(s.blasFloor, &gdf, 1);
     cmd->buildBottomLevelAccelStruct(s.blasWater, &gdw, 1);
     cmd->buildBottomLevelAccelStruct(s.blasDynamic, &gdd, 1);
+    cmd->buildBottomLevelAccelStruct(s.blasMovable, &gdm, 1);
+    cmd->buildBottomLevelAccelStruct(s.blasDynBrush, &gddb, 1);
 
-    std::array<nvrhi::rt::InstanceDesc, 3> insts = {};
-    for (int i = 0; i < 3; i++)
+    std::array<nvrhi::rt::InstanceDesc, 5> insts = {};
+    for (int i = 0; i < 5; i++)
     {
         std::memcpy(insts[size_t(i)].transform, nvrhi::rt::c_IdentityTransform, sizeof(insts[0].transform));
         insts[size_t(i)].instanceMask = INSTANCE_MASK_WORLD_0;
@@ -498,7 +525,13 @@ void BuildSceneAccelStructs(nvrhi::IDevice *dev, const SceneMeshInputs &in, Smok
     insts[1].setBLAS(s.blasWater);
     insts[2].instanceID = INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
     insts[2].setBLAS(s.blasDynamic);
-    cmd->buildTopLevelAccelStruct(s.tlas, insts.data(), 3);
+    insts[3].instanceID = 0u;
+    insts[3].setBLAS(s.blasMovable);
+    std::memcpy(insts[3].transform, &in.movableInitTransform, sizeof(insts[3].transform));
+    insts[4].instanceID = INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
+    insts[4].setBLAS(s.blasDynBrush);
+    std::memcpy(insts[4].transform, &in.dynBrushInitTransform, sizeof(insts[4].transform));
+    cmd->buildTopLevelAccelStruct(s.tlas, insts.data(), 5);
     cmd->close();
     dev->executeCommandList(cmd);
     dev->waitForIdle();
@@ -555,28 +588,57 @@ void BuildScene(nvrhi::IDevice *dev, qray::rhi::RhiFrameContext &frameCtx,
     SceneMeshInputs in;
     std::array<ShVertex, 4> floorV = {};
     std::array<ShVertex, 4> waterV = {};
+    std::array<ShVertex, 4> movableV = {};
     FillQuadVerts(floorV, -5.0f, 5.0f, -5.0f, 5.0f, 0.0f);
     FillQuadVerts(waterV, -4.0f, -2.0f, -1.0f, 1.0f, 1.0f);
+    FillQuadVerts(movableV, -1.0f, 1.0f, -1.0f, 1.0f, 0.0f);
     std::copy_n(floorV.data(), 4, in.staticVerts.data() + 0);
     std::copy_n(waterV.data(), 4, in.staticVerts.data() + 4);
-    in.staticIndices = { 0u, 1u, 2u, 0u, 2u, 3u, 4u, 5u, 6u, 4u, 6u, 7u };
+    std::copy_n(movableV.data(), 4, in.staticVerts.data() + 8);
+    in.staticIndices = {
+        0u, 1u, 2u, 0u, 2u, 3u,
+        4u, 5u, 6u, 4u, 6u, 7u,
+        8u, 9u, 10u, 8u, 10u, 11u,
+    };
 
-    FillQuadVerts(in.dynVerts, 2.0f, 4.0f, -1.0f, 1.0f, 1.0f);
-    in.dynIndices = { 0u, 1u, 2u, 0u, 2u, 3u };
+    std::array<ShVertex, 4> dynRejectV = {};
+    std::array<ShVertex, 4> dynBrushV = {};
+    FillQuadVerts(dynRejectV, 2.0f, 4.0f, -1.0f, 1.0f, 1.0f);
+    FillQuadVerts(dynBrushV, -1.0f, 1.0f, -1.0f, 1.0f, 0.0f);
+    std::copy_n(dynRejectV.data(), 4, in.dynVerts.data() + 0);
+    std::copy_n(dynBrushV.data(), 4, in.dynVerts.data() + 4);
+    in.dynIndices = {
+        0u, 1u, 2u, 0u, 2u, 3u,
+        4u, 5u, 6u, 4u, 6u, 7u,
+    };
 
-    for (int i = 0; i < 3; i++)
+    in.movableInitTransform = MakeRotZTranslation(0.0f, 1.0f, 0.0f, -3.5f, 1.0f);
+    in.dynBrushInitTransform = MakeRotZTranslation(0.0f, 1.0f, 3.0f, -3.5f, 1.0f);
+
+    for (size_t i = 0; i < in.gis.size(); i++)
     {
-        in.gis[size_t(i)].model[0] = in.gis[size_t(i)].model[5] =
-            in.gis[size_t(i)].model[10] = in.gis[size_t(i)].model[15] = 1.0f;
-        in.gis[size_t(i)].prevModel[0] = in.gis[size_t(i)].prevModel[5] =
-            in.gis[size_t(i)].prevModel[10] = in.gis[size_t(i)].prevModel[15] = 1.0f;
-        in.gis[size_t(i)].prevBaseVertexIndex = UINT32_MAX;
-        in.gis[size_t(i)].clusterOverride = 2u;
-        in.gis[size_t(i)].materialColors[0][0] = in.gis[size_t(i)].materialColors[0][1] =
-            in.gis[size_t(i)].materialColors[0][2] = in.gis[size_t(i)].materialColors[0][3] = 1.0f;
+        in.gis[i].model[0] = in.gis[i].model[5] =
+            in.gis[i].model[10] = in.gis[i].model[15] = 1.0f;
+        in.gis[i].prevModel[0] = in.gis[i].prevModel[5] =
+            in.gis[i].prevModel[10] = in.gis[i].prevModel[15] = 1.0f;
+        in.gis[i].prevBaseVertexIndex = UINT32_MAX;
+        in.gis[i].clusterOverride = 2u;
+        in.gis[i].materialColors[0][0] = in.gis[i].materialColors[0][1] =
+            in.gis[i].materialColors[0][2] = in.gis[i].materialColors[0][3] = 1.0f;
     }
     in.gis[1].baseIndexIndex = 6u;
     in.gis[1].flags = GEOM_INST_FLAG_MEDIA_TYPE_WATER;
+
+    in.gis[3].baseIndexIndex = 12u;
+    in.gis[3].flags = GEOM_INST_FLAG_IS_MOVABLE;
+    in.gis[3].portalIndex = uint32_t(PORTAL_FLAG_RECEIVE_DECALS) | (17u << 16u);
+    qray::Matrix::ToMat4Transposed(in.gis[3].model, in.movableInitTransform);
+    std::memcpy(in.gis[3].prevModel, in.gis[3].model, sizeof(in.gis[3].prevModel));
+
+    in.gis[4].baseIndexIndex = 6u;
+    in.gis[4].portalIndex = uint32_t(PORTAL_FLAG_RECEIVE_DECALS) | (29u << 16u);
+    qray::Matrix::ToMat4Transposed(in.gis[4].model, in.dynBrushInitTransform);
+    std::memcpy(in.gis[4].prevModel, in.gis[4].model, sizeof(in.gis[4].prevModel));
 
     s.staticVerts = MakeStructBuf(dev, sizeof(in.staticVerts), sizeof(ShVertex),
                                   nvrhi::ResourceStates::ShaderResource, "stainStaticVerts", false, true);
@@ -607,9 +669,11 @@ void BuildScene(nvrhi::IDevice *dev, qray::rhi::RhiFrameContext &frameCtx,
     in.gu.renderWidth = in.gu.renderHeight = in.gu.upscaledRenderWidth = in.gu.upscaledRenderHeight = 64.0f;
     in.gu.rayCullMaskWorld = INSTANCE_MASK_WORLD_0;
     in.gu.worldUpVector[2] = 1.0f;
-    in.gu.instanceGeomInfoOffset[1] = 1;
-    in.gu.instanceGeomInfoOffset[2] = 2;
-    in.gu.instanceGeomCount[0] = in.gu.instanceGeomCount[1] = in.gu.instanceGeomCount[2] = 1;
+    for (int i = 0; i < 5; i++)
+    {
+        in.gu.instanceGeomInfoOffset[i] = i;
+        in.gu.instanceGeomCount[i] = 1;
+    }
 
     BuildSceneAccelStructs(dev, in, s);
     BuildSceneProbe(dev, frameCtx, probeSpvPath, s);
@@ -625,6 +689,10 @@ struct ProbeQuery
     uint32_t geomFlags = 0u;
     float baseAlbedoRgb = 0.5f;
     const float *shadingNormal = nullptr;
+    const float *geomNormal = nullptr;
+    uint32_t portalIndex = 0u;
+    const QrTransform *model = nullptr;
+    bool enableWetReflections = true;
 };
 
 ProbeResult RunProbeEx(nvrhi::IDevice *dev, SmokeScene &s, const ProbeQuery &q)
@@ -634,7 +702,16 @@ ProbeResult RunProbeEx(nvrhi::IDevice *dev, SmokeScene &s, const ProbeQuery &q)
     p.posAndLod[1] = q.y;
     p.posAndLod[2] = q.z;
     p.posAndLod[3] = q.lod;
-    p.normalAndCustomIdx[2] = 1.0f;
+    if (q.geomNormal != nullptr)
+    {
+        p.normalAndCustomIdx[0] = q.geomNormal[0];
+        p.normalAndCustomIdx[1] = q.geomNormal[1];
+        p.normalAndCustomIdx[2] = q.geomNormal[2];
+    }
+    else
+    {
+        p.normalAndCustomIdx[2] = 1.0f;
+    }
     p.normalAndCustomIdx[3] = std::bit_cast<float>(q.instCustomIdx);
     p.albedoAndMetallic[0] = q.baseAlbedoRgb;
     p.albedoAndMetallic[1] = q.baseAlbedoRgb;
@@ -642,12 +719,16 @@ ProbeResult RunProbeEx(nvrhi::IDevice *dev, SmokeScene &s, const ProbeQuery &q)
     p.albedoAndMetallic[3] = 0.2f;
     p.roughnessAndGeomFlags[0] = 0.8f;
     p.roughnessAndGeomFlags[1] = std::bit_cast<float>(q.geomFlags);
+    p.roughnessAndGeomFlags[2] = std::bit_cast<float>(q.portalIndex);
     if (q.shadingNormal != nullptr)
     {
         p.shadingNormalAndPad[0] = q.shadingNormal[0];
         p.shadingNormalAndPad[1] = q.shadingNormal[1];
         p.shadingNormalAndPad[2] = q.shadingNormal[2];
     }
+    p.shadingNormalAndPad[3] = q.enableWetReflections ? 1.0f : 0.0f;
+    const QrTransform identityT = MakeRotZTranslation(1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    qray::Matrix::ToMat4Transposed(p.model, q.model != nullptr ? *q.model : identityT);
 
     auto cmd = dev->createCommandList();
     cmd->open();
@@ -757,6 +838,8 @@ struct StepInputs
     uint32_t spawnCount = 0u;
     const QrSurfaceStainInfo *cpuStains = nullptr;
     uint32_t cpuStainCount = 0u;
+    const QrMediumVolume *mediumVolumes = nullptr;
+    uint32_t mediumVolumeCount = 0u;
 };
 
 void StepFrame(SmokeRunner &r, const StepInputs &in = {})
@@ -791,6 +874,8 @@ void StepFrame(SmokeRunner &r, const StepInputs &in = {})
     si.time = float(r.step) * si.dt;
     si.worldUp[2] = 1.0f;
     si.enableCollision = true;
+    si.pMediumVolumes = in.mediumVolumes;
+    si.mediumVolumeCount = in.mediumVolumeCount;
     Require(r.partPass->Simulate(cmd, si), "RhiGpuParticlePass::Simulate");
 
     qray::RhiSurfaceStainPass::UpdateInputs su = {};
@@ -858,8 +943,9 @@ void RunScenario1_BloodParticles(SmokeRunner &r)
     Require(r.stainPass->GetStats().activeTiles >= 1u, "GetStats activeTiles must reflect live stains");
 
     const ProbeResult pr = RunProbe(r.dev, *r.scene, 0.5f, 0.5f);
-    Require(pr.albedo[0] > pr.albedo[1] * 2.5f && pr.roughness < 0.45f,
-            "Persistent blood stain did not darken/redden/wetten probed floor");
+    // Blood reflections are temporarily disabled, so wet blood stays matte dielectric.
+    Require(pr.albedo[0] > pr.albedo[1] * 2.5f && pr.roughness >= 0.85f && pr.metallic < 0.01f,
+            "Persistent blood stain did not darken/redden/stay matte on probed floor");
 }
 
 void RunScenario2_WaterDecay(SmokeRunner &r)
@@ -1113,8 +1199,8 @@ void RunScenario8_TranslucentPbrAndSeamDecay(SmokeRunner &r)
     const ProbeResult brickPr = RunProbeEx(r.dev, *r.scene, { 0.98f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.14f, tiltedStoneNormal });
     Require(mortarPr.albedo[0] < brickPr.albedo[0] * 0.70f && brickPr.albedo[0] < 0.08f,
             "Translucent blood stain must preserve dark mortar contrast and stay deep venous red");
-    Require(brickPr.roughness >= 0.005f && brickPr.roughness <= 0.012f && brickPr.shadingNormal[2] > 0.999f,
-            "Wet blood puddle must be mirror-smooth (<= 0.012) and optically flat over stone relief");
+    Require(brickPr.roughness >= 0.85f && brickPr.metallic < 0.01f,
+            "Wet blood stain with reflections temporarily disabled must stay matte dielectric");
     Require(brickPr.subsurface[3] > 0.02f && brickPr.subsurface[0] > brickPr.subsurface[1] * 4.0f,
             "Wet blood stain must inject a red subsurface mean free path");
 
@@ -1188,21 +1274,24 @@ void RunScenario9_LegacyZeroColorFallback(SmokeRunner &r)
             "Acid stain must inject a green subsurface mean free path");
 }
 
-void VerifyDropletTransect(SmokeRunner &r, float cx, float cy, float lod, const float normal[3])
+void VerifyDropletTransect(SmokeRunner &r, float cx, float cy, float lod, const float normal[3],
+                           bool expectFlatMirror = true)
 {
     int mirrorCount = 0;
     int dryCount = 0;
+    const float maxWetRough = expectFlatMirror ? 0.012f : 0.025f;
+    const float minFlatZ = expectFlatMirror ? 0.999f : 0.96f;
     for (int i = 0; i < 25; i++)
     {
         const float offset = float(i) * 0.0125f;
         const ProbeResult pr = RunProbeEx(r.dev, *r.scene, { cx + offset, cy, 0.0f, lod, 0u, 0u, 0.35f, normal });
-        const bool isMirror = (pr.roughness <= 0.012f);
+        const bool isMirror = (pr.roughness <= maxWetRough);
         const bool isDry = (pr.roughness >= 0.78f);
         Require(isMirror || isDry, "Intermediate grey-rim roughness detected across droplet transect");
         if (isMirror)
         {
-            Require(pr.metallic < 0.01f && pr.shadingNormal[2] > 0.999f,
-                    "Mirror-wet liquid sample must be dielectric and optically flat");
+            Require(pr.metallic < 0.01f && pr.shadingNormal[2] >= minFlatZ,
+                    "Wet liquid sample must stay dielectric and within mirror/glossy normal bounds");
             mirrorCount++;
         }
         else
@@ -1241,8 +1330,15 @@ void RunScenario10_BinaryRoughnessAndCoalescence(SmokeRunner &r)
     const float tiltedStoneNormal[3] = { 0.45f, 0.0f, 0.893f };
     for (const float lod : { 0.0f, 1.0f })
     {
-        VerifyDropletTransect(r, 0.5f, 0.5f, lod, tiltedStoneNormal);
-        VerifyDropletTransect(r, 2.5f, 2.5f, lod, tiltedStoneNormal);
+        VerifyDropletTransect(r, 0.5f, 0.5f, lod, tiltedStoneNormal, true);
+        for (int i = 0; i < 25; i++)
+        {
+            const float offset = float(i) * 0.0125f;
+            const ProbeResult bp = RunProbeEx(
+                r.dev, *r.scene, { 2.5f + offset, 2.5f, 0.0f, lod, 0u, 0u, 0.35f, tiltedStoneNormal });
+            Require(bp.roughness >= 0.78f && bp.metallic < 0.21f,
+                    "Matte blood droplet transect must avoid intermediate grey-rim roughness");
+        }
     }
 
     ClearAndSettle(r);
@@ -1253,8 +1349,8 @@ void RunScenario10_BinaryRoughnessAndCoalescence(SmokeRunner &r)
     r.dev->waitForIdle();
 
     const ProbeResult midPool = RunProbeEx(r.dev, *r.scene, { 0.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.35f, tiltedStoneNormal });
-    Require(midPool.roughness <= 0.012f && midPool.shadingNormal[2] > 0.999f,
-            "Overlapping blood droplets must coalesce into a continuous mirror-wet puddle");
+    Require(midPool.roughness >= 0.85f && midPool.metallic < 0.01f,
+            "Overlapping blood droplets with reflections temporarily disabled must stay matte dielectric");
 
     QrSurfaceStainInfo skirtDrop = water;
     skirtDrop.wetness = 0.35f;
@@ -1351,8 +1447,8 @@ void RunScenario11_MonotonicDryingAndPooling(SmokeRunner &r)
     const ProbeResult wetBrick = RunProbeEx(r.dev, *r.scene, { 0.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.14f, tiltedStoneNormal });
     Require(wetBrick.albedo[0] / std::max(wetMortar.albedo[0], 1e-6f) > 5.0f,
             "Heavily pooled wet blood must preserve underlying brick/mortar Multiply contrast");
-    Require(wetBrick.roughness <= 0.012f && wetBrick.shadingNormal[2] > 0.999f,
-            "Wet pooled blood must be razor-flat mirror smooth");
+    Require(wetBrick.roughness >= 0.85f && wetBrick.metallic < 0.01f,
+            "Wet pooled blood with reflections temporarily disabled must stay matte dielectric");
 
     StepIdleFrames(r, 120, 0.6f);
     const ProbeResult dryMortar = RunProbeEx(r.dev, *r.scene, { 0.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.02f, tiltedStoneNormal });
@@ -1360,6 +1456,359 @@ void RunScenario11_MonotonicDryingAndPooling(SmokeRunner &r)
     Require(dryBrick.albedo[0] / std::max(dryMortar.albedo[0], 1e-6f) > 5.0f &&
                 dryBrick.albedo[0] < wetBrick.albedo[0] * 0.35f,
             "Heavily pooled dried blood must keep Multiply texture detail and be much darker than wet blood");
+}
+
+void RunScenario12_MatteWetWithoutReflections(SmokeRunner &r)
+{
+    ClearAndSettle(r);
+
+    QrSurfaceStainInfo water = {};
+    water.position = { { 0.5f, 0.5f, 0.0f } };
+    water.normal = { { 0.0f, 0.0f, 1.0f } };
+    water.radius = 0.24f;
+    water.opacity = 0.0f;
+    water.wetness = 0.90f;
+    water.kind = QR_SURFACE_STAIN_WATER;
+
+    QrSurfaceStainInfo acid = {};
+    acid.position = { { 2.5f, 0.5f, 0.0f } };
+    acid.normal = { { 0.0f, 0.0f, 1.0f } };
+    acid.radius = 0.24f;
+    acid.color = { { 0.009f, 0.0375f, 0.0025f } };
+    acid.opacity = 0.45f;
+    acid.wetness = 0.85f;
+    acid.kind = QR_SURFACE_STAIN_ACID;
+
+    QrSurfaceStainInfo blood = {};
+    blood.position = { { 0.5f, 2.5f, 0.0f } };
+    blood.normal = { { 0.0f, 0.0f, 1.0f } };
+    blood.radius = 0.24f;
+    blood.color = { { 0.045f, 0.0015f, 0.0012f } };
+    blood.opacity = 0.55f;
+    blood.wetness = 0.90f;
+    blood.kind = QR_SURFACE_STAIN_BLOOD;
+
+    const std::array<QrSurfaceStainInfo, 3> batch = { water, acid, blood };
+    StepFrame(r, { 0.016f, nullptr, 0u, batch.data(), uint32_t(batch.size()) });
+    r.dev->waitForIdle();
+
+    const float tiltedStoneNormal[3] = { 0.45f, 0.0f, 0.893f };
+    const ProbeResult wetWater = RunProbeEx(
+        r.dev, *r.scene, { 0.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, nullptr, 0u, nullptr, false });
+    const ProbeResult wetAcid = RunProbeEx(
+        r.dev, *r.scene, { 2.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, nullptr, 0u, nullptr, false });
+    const ProbeResult wetBlood = RunProbeEx(
+        r.dev, *r.scene, { 0.5f, 2.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, nullptr, 0u, nullptr, false });
+
+    Require(wetWater.albedo[0] < 0.40f &&
+                std::abs(wetWater.roughness - 0.8f) < 1e-3f &&
+                std::abs(wetWater.shadingNormal[0] - 0.45f) < 1e-3f &&
+                std::abs(wetWater.shadingNormal[2] - 0.893f) < 1e-3f,
+            "Matte wet water must darken albedo without mirror roughness or normal flattening");
+    Require(wetAcid.albedo[1] > wetAcid.albedo[0] * 1.5f && wetAcid.albedo[1] < 0.35f &&
+                std::abs(wetAcid.roughness - 0.8f) < 1e-3f &&
+                std::abs(wetAcid.shadingNormal[0] - 0.45f) < 1e-3f,
+            "Matte wet acid must darken/tint stone without mirror roughness or normal flattening");
+    Require(wetBlood.albedo[0] > wetBlood.albedo[1] * 2.5f && wetBlood.albedo[0] < 0.35f &&
+                wetBlood.roughness >= 0.85f &&
+                std::abs(wetBlood.shadingNormal[0] - 0.45f) < 1e-3f,
+            "Matte wet blood must darken/tint stone without mirror roughness or normal flattening");
+
+    StepIdleFrames(r, 110, 0.6f);
+
+    const ProbeResult dryWater = RunProbeEx(
+        r.dev, *r.scene, { 0.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, nullptr, 0u, nullptr, false });
+    const ProbeResult dryAcid = RunProbeEx(
+        r.dev, *r.scene, { 2.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, nullptr, 0u, nullptr, false });
+    const ProbeResult dryBlood = RunProbeEx(
+        r.dev, *r.scene, { 0.5f, 2.5f, 0.0f, 0.0f, 0u, 0u, 0.5f, tiltedStoneNormal, nullptr, 0u, nullptr, false });
+
+    Require(std::abs(dryWater.albedo[0] - 0.5f) < 1e-3f && std::abs(dryWater.roughness - 0.8f) < 1e-3f,
+            "Clear water in matte mode must still evaporate back to unstained albedo/roughness");
+    Require(dryAcid.albedo[1] < wetAcid.albedo[1] * 0.5f && dryAcid.roughness >= 0.85f,
+            "Dried acid in matte mode must darken into matte crust");
+    Require(dryBlood.albedo[0] < wetBlood.albedo[0] * 0.5f && dryBlood.roughness >= 0.85f,
+            "Dried blood in matte mode must darken into matte crust");
+}
+
+float VerifyScenario12WetPhase(SmokeRunner &r, const float floorNormal[3], const float wallNormal[3])
+{
+    const ProbeResult floorPr = RunProbeEx(r.dev, *r.scene, { 0.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.20f, nullptr, floorNormal });
+    const ProbeResult wallPr = RunProbeEx(r.dev, *r.scene, { 0.0f, 2.5f, 2.5f, 0.0f, 0u, 0u, 0.20f, nullptr, wallNormal });
+
+    Require(floorPr.albedo[0] > 0.08f && floorPr.albedo[1] < 1e-4f && floorPr.albedo[2] < 1e-4f,
+            "Pure-R wet floor blood stain must eliminate G/B bleed while keeping red albedo");
+    Require(wallPr.albedo[0] > 0.08f && wallPr.albedo[1] < 1e-4f && wallPr.albedo[2] < 1e-4f,
+            "Pure-R wet wall blood stain must eliminate G/B bleed while keeping red albedo");
+    Require(floorPr.subsurface[3] > 0.02f && floorPr.subsurface[0] > 0.01f &&
+                floorPr.subsurface[1] < 1e-6f && floorPr.subsurface[2] < 1e-6f,
+            "Wet blood subsurface must inject pure R without G/B contamination");
+
+    const float wallRatio = wallPr.albedo[0] / std::max(floorPr.albedo[0], 1e-6f);
+    Require(wallRatio > 1.08f && wallRatio < 1.18f,
+            "Vertical wall blood stain must be ~5% perceptually brighter (~12% linear) than floor stain");
+    Require(floorPr.roughness >= 0.85f && floorPr.metallic < 0.01f &&
+                wallPr.roughness >= 0.85f && wallPr.metallic < 0.01f,
+            "Wet blood floor and wall stains must stay matte dielectric while reflections are disabled");
+    return floorPr.albedo[0];
+}
+
+void RunScenario12_PureRedBloodAndWallLift(SmokeRunner &r)
+{
+    ClearAndSettle(r);
+
+    QrSurfaceStainInfo floorBlood = {};
+    floorBlood.position = { { 0.5f, 0.5f, 0.0f } };
+    floorBlood.normal = { { 0.0f, 0.0f, 1.0f } };
+    floorBlood.radius = 0.24f;
+    floorBlood.color = { { 0.068f, 0.0f, 0.0f } };
+    floorBlood.opacity = 0.68f;
+    floorBlood.wetness = 0.92f;
+    floorBlood.kind = QR_SURFACE_STAIN_BLOOD;
+
+    QrSurfaceStainInfo wallBlood = floorBlood;
+    wallBlood.position = { { 0.0f, 2.5f, 2.5f } };
+    wallBlood.normal = { { 1.0f, 0.0f, 0.0f } };
+
+    const std::array<QrSurfaceStainInfo, 2> stains = { floorBlood, wallBlood };
+    StepFrame(r, { 0.016f, nullptr, 0u, stains.data(), uint32_t(stains.size()) });
+    r.dev->waitForIdle();
+
+    const float floorNormal[3] = { 0.0f, 0.0f, 1.0f };
+    const float wallNormal[3] = { 1.0f, 0.0f, 0.0f };
+    const float wetFloorRed = VerifyScenario12WetPhase(r, floorNormal, wallNormal);
+
+    StepIdleFrames(r, 120, 0.6f);
+    const ProbeResult dryFloorPr = RunProbeEx(r.dev, *r.scene, { 0.5f, 0.5f, 0.0f, 0.0f, 0u, 0u, 0.20f, nullptr, floorNormal });
+    const ProbeResult dryWallPr = RunProbeEx(r.dev, *r.scene, { 0.0f, 2.5f, 2.5f, 0.0f, 0u, 0u, 0.20f, nullptr, wallNormal });
+
+    Require(dryFloorPr.albedo[0] > 0.005f && dryFloorPr.albedo[0] < wetFloorRed * 0.35f &&
+                dryFloorPr.albedo[1] < 1e-5f && dryFloorPr.albedo[2] < 1e-5f,
+            "Dried floor blood must darken to pure R crimson without brownish G/B tint");
+    Require(dryWallPr.albedo[0] > dryFloorPr.albedo[0] * 1.08f &&
+                dryWallPr.albedo[1] < 1e-5f && dryWallPr.albedo[2] < 1e-5f,
+            "Dried wall blood must keep pure R tint and remain brighter than floor blood");
+}
+
+void RunScenario13_SubmergedBloodNoStain(SmokeRunner &r)
+{
+    ClearAndSettle(r);
+
+    QrMediumVolume waterVol = {};
+    waterVol.worldFromLocal.matrix[0][0] = 1.0f;
+    waterVol.worldFromLocal.matrix[1][1] = 1.0f;
+    waterVol.worldFromLocal.matrix[2][2] = 0.5f;
+    waterVol.worldFromLocal.matrix[0][3] = 1.0f;
+    waterVol.worldFromLocal.matrix[1][3] = 1.0f;
+    waterVol.worldFromLocal.matrix[2][3] = 0.5f;
+    waterVol.kind = QR_PARTICLE_MEDIUM_WATER;
+    waterVol.flags = QR_MEDIUM_VOLUME_PASS_THROUGH_SURFACE_BIT;
+
+    auto makeMediaBurst = [](float x, float y, float z) {
+        qray::RhiGpuParticlePass::SpawnSubmission sub = {};
+        sub.burst.origin = { { x, y, z } };
+        sub.burst.direction = { { 0.0f, 0.0f, -1.0f } };
+        sub.burst.coneHalfAngleRadians = 0.05f;
+        sub.burst.count = 16u;
+        sub.burst.speedMin = 3.0f;
+        sub.burst.speedMax = 4.0f;
+        sub.burst.sizeStartMin = sub.burst.sizeStartMax = 0.08f;
+        sub.burst.sizeEndScale = 1.0f;
+        sub.burst.lifetimeMin = sub.burst.lifetimeMax = 1.5f;
+        sub.burst.gravityScale = 1.0f;
+        sub.burst.restitution = 0.1f;
+        sub.burst.friction = 0.8f;
+        sub.burst.colorStart = { { 0.6f, 0.0f, 0.0f, 1.0f } };
+        sub.burst.colorEnd = { { 0.3f, 0.0f, 0.0f, 1.0f } };
+        sub.burst.renderMode = QR_GPU_PARTICLE_RENDER_RETRO_SQUARE;
+        sub.burst.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                          QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT |
+                          QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+                          QR_GPU_PARTICLE_FLAG_NO_FLOOR_REST_IN_LIQUID_BIT;
+        sub.burst.mediumResponse = { 0.2f, 1.0f, 0.0f, 0.0f, 0.5f, 0.0f };
+        sub.burst.stain.kind = QR_SURFACE_STAIN_BLOOD;
+        sub.burst.stain.radius = 0.22f;
+        sub.burst.stain.opacity = 0.85f;
+        sub.burst.stain.wetness = 0.90f;
+        sub.burst.stain.color = { { 0.068f, 0.0f, 0.0f } };
+        return sub;
+    };
+
+    const qray::RhiGpuParticlePass::SpawnSubmission wetBurst = makeMediaBurst(1.0f, 1.0f, 0.35f);
+    StepFrame(r, { 0.03f, &wetBurst, 1u, nullptr, 0u, &waterVol, 1u });
+    for (int i = 0; i < 16; i++)
+    {
+        StepFrame(r, { 0.03f, nullptr, 0u, nullptr, 0u, &waterVol, 1u });
+    }
+    r.dev->waitForIdle();
+
+    const auto wetCounters = ReadbackStructBuffer<uint32_t>(r.dev, r.stainPass->GetCountersBuffer(), 16u);
+    Require(wetCounters[4] == 0u && wetCounters[5] == 0u,
+            "Submerged blood hits inside a water volume must not stamp surface stains");
+
+    const qray::RhiGpuParticlePass::SpawnSubmission dryBurst = makeMediaBurst(3.5f, 3.5f, 0.35f);
+    StepFrame(r, { 0.03f, &dryBurst, 1u, nullptr, 0u, &waterVol, 1u });
+    for (int i = 0; i < 16; i++)
+    {
+        StepFrame(r, { 0.03f, nullptr, 0u, nullptr, 0u, &waterVol, 1u });
+    }
+    r.dev->waitForIdle();
+
+    const auto dryCounters = ReadbackStructBuffer<uint32_t>(r.dev, r.stainPass->GetCountersBuffer(), 16u);
+    Require(dryCounters[4] >= 1u && dryCounters[5] == 1u,
+            "Dry blood hits outside the water volume must still stamp surface stains");
+}
+
+void RunScenario14_ImpactStainKillAndClear(SmokeRunner &r)
+{
+    ClearAndSettle(r);
+
+    qray::RhiGpuParticlePass::SpawnSubmission blood = {};
+    blood.burst.origin = { { 0.5f, 0.5f, 0.25f } };
+    blood.burst.direction = { { 0.0f, 0.0f, -1.0f } };
+    blood.burst.coneHalfAngleRadians = 0.05f;
+    blood.burst.count = 16u;
+    blood.burst.speedMin = 4.0f;
+    blood.burst.speedMax = 5.0f;
+    blood.burst.sizeStartMin = blood.burst.sizeStartMax = 0.08f;
+    blood.burst.sizeEndScale = 1.0f;
+    blood.burst.lifetimeMin = 1.6f;
+    blood.burst.lifetimeMax = 2.8f;
+    blood.burst.gravityScale = 1.0f;
+    blood.burst.colorStart = { { 0.068f, 0.0f, 0.0f, 1.0f } };
+    blood.burst.colorEnd = { { 0.022f, 0.0f, 0.0f, 1.0f } };
+    blood.burst.renderMode = QR_GPU_PARTICLE_RENDER_RETRO_SQUARE;
+    blood.burst.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                        QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT |
+                        QR_GPU_PARTICLE_FLAG_KILL_ON_COLLISION_BIT;
+    blood.burst.stain.kind = QR_SURFACE_STAIN_BLOOD;
+    blood.burst.stain.radius = 0.20f;
+    blood.burst.stain.opacity = 0.85f;
+    blood.burst.stain.wetness = 0.90f;
+    blood.burst.stain.color = { { 0.068f, 0.0f, 0.0f } };
+
+    StepFrame(r, { 0.03f, &blood, 1u, nullptr, 0u });
+    StepIdleFrames(r, 12, 0.03f);
+
+    const auto counters = ReadbackStructBuffer<uint32_t>(r.dev, r.stainPass->GetCountersBuffer(), 16u);
+    Require(counters[4] >= 1u && counters[5] == 1u,
+            "Impact-kill blood particles must emit persistent surface stain");
+    const ProbeResult floorRes = RunProbe(r.dev, *r.scene, 0.5f, 0.5f);
+    Require(floorRes.albedo[0] > floorRes.albedo[1] * 2.5f && floorRes.albedo[0] > floorRes.albedo[2] * 2.5f,
+            "Impact-kill blood stain must darken floor with red blood pigment");
+
+    const auto pool = ReadbackStructBuffer<qray::RhiGpuParticlePass::ShGpuParticle>(
+        r.dev, r.partPass->GetParticlePoolBuffer(), 16u);
+    for (uint32_t i = 0u; i < 16u; i++)
+    {
+        Require(pool[i].velAndLife[3] == 0.0f && pool[i].posAndAge[3] == 0.0f &&
+                    pool[i].posAndAge[0] == 0.0f && pool[i].colorStart[0] == 0.0f,
+                "Impact-kill blood particle slot must clear immediately on surface contact");
+    }
+}
+
+void RunScenario15_MovingBrushStains(SmokeRunner &r)
+{
+    ClearAndSettle(r);
+
+    auto makeImpactBlood = [](float x, float y, float z) {
+        qray::RhiGpuParticlePass::SpawnSubmission sub = {};
+        sub.burst.origin = { { x, y, z } };
+        sub.burst.direction = { { 0.0f, 0.0f, -1.0f } };
+        sub.burst.coneHalfAngleRadians = 0.04f;
+        sub.burst.count = 8u;
+        sub.burst.speedMin = 4.0f;
+        sub.burst.speedMax = 5.0f;
+        sub.burst.sizeStartMin = sub.burst.sizeStartMax = 0.08f;
+        sub.burst.sizeEndScale = 1.0f;
+        sub.burst.lifetimeMin = 1.6f;
+        sub.burst.lifetimeMax = 2.8f;
+        sub.burst.gravityScale = 1.0f;
+        sub.burst.colorStart = { { 0.068f, 0.0f, 0.0f, 1.0f } };
+        sub.burst.colorEnd = { { 0.022f, 0.0f, 0.0f, 1.0f } };
+        sub.burst.renderMode = QR_GPU_PARTICLE_RENDER_RETRO_SQUARE;
+        sub.burst.flags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                          QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT |
+                          QR_GPU_PARTICLE_FLAG_KILL_ON_COLLISION_BIT;
+        sub.burst.stain.kind = QR_SURFACE_STAIN_BLOOD;
+        sub.burst.stain.radius = 0.22f;
+        sub.burst.stain.opacity = 0.85f;
+        sub.burst.stain.wetness = 0.90f;
+        sub.burst.stain.color = { { 0.068f, 0.0f, 0.0f } };
+        return sub;
+    };
+
+    const std::array<qray::RhiGpuParticlePass::SpawnSubmission, 2> bursts = {
+        makeImpactBlood(0.30f, -3.25f, 1.25f),
+        makeImpactBlood(3.30f, -3.25f, 1.25f),
+    };
+    StepFrame(r, { 0.03f, bursts.data(), uint32_t(bursts.size()), nullptr, 0u });
+    StepIdleFrames(r, 12, 0.03f);
+
+    const auto pool = ReadbackStructBuffer<qray::RhiGpuParticlePass::ShGpuParticle>(
+        r.dev, r.partPass->GetParticlePoolBuffer(), 16u);
+    for (uint32_t i = 0u; i < 16u; i++)
+    {
+        Require(pool[i].velAndLife[3] == 0.0f && pool[i].posAndAge[3] == 0.0f &&
+                    pool[i].posAndAge[0] == 0.0f && pool[i].colorStart[0] == 0.0f,
+                "Impact-kill blood on moving brushes must clear pool slots immediately");
+    }
+
+    const auto counters = ReadbackStructBuffer<uint32_t>(r.dev, r.stainPass->GetCountersBuffer(), 16u);
+    Require(counters[4] >= 2u && counters[5] == 1u,
+            "Moving movable and decal-receiving dynamic brushes must allocate surface stain tiles");
+
+    const QrTransform T0Mov = MakeRotZTranslation(0.0f, 1.0f, 0.0f, -3.5f, 1.0f);
+    const QrTransform T0Dyn = MakeRotZTranslation(0.0f, 1.0f, 3.0f, -3.5f, 1.0f);
+    const QrTransform T1 = MakeRotZTranslation(1.0f, 0.0f, 2.0f, 1.0f, 4.5f);
+
+    const uint32_t movPortal = uint32_t(PORTAL_FLAG_RECEIVE_DECALS) | (17u << 16u);
+    const uint32_t dynPortal = uint32_t(PORTAL_FLAG_RECEIVE_DECALS) | (29u << 16u);
+
+    const uint32_t movFlags = uint32_t(GEOM_INST_FLAG_IS_MOVABLE);
+    const uint32_t movWaterFlags = uint32_t(GEOM_INST_FLAG_IS_MOVABLE) | uint32_t(GEOM_INST_FLAG_MEDIA_TYPE_WATER);
+
+    const ProbeResult movAtT0 = RunProbeEx(r.dev, *r.scene,
+        { 0.30f, -3.25f, 1.0f, 0.0f, 0u, movFlags, 0.5f, nullptr, nullptr, movPortal, &T0Mov });
+    const ProbeResult movAtT1 = RunProbeEx(r.dev, *r.scene,
+        { 2.25f, 0.70f, 4.5f, 0.0f, 0u, movFlags, 0.5f, nullptr, nullptr, movPortal, &T1 });
+    Require(movAtT0.albedo[0] > movAtT0.albedo[1] * 2.5f && movAtT0.roughness >= 0.85f &&
+                movAtT1.albedo[0] > movAtT1.albedo[1] * 2.5f && movAtT1.roughness >= 0.85f &&
+                std::abs(movAtT0.albedo[0] - movAtT1.albedo[0]) < 0.03f,
+            "Movable brush blood stain must stay attached after translation and rotation");
+
+    const ProbeResult dynAtT0 = RunProbeEx(r.dev, *r.scene,
+        { 3.30f, -3.25f, 1.0f, 0.0f, INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC, 0u, 0.5f, nullptr, nullptr, dynPortal, &T0Dyn });
+    const ProbeResult dynAtT1 = RunProbeEx(r.dev, *r.scene,
+        { 2.25f, 0.70f, 4.5f, 0.0f, INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC, 0u, 0.5f, nullptr, nullptr, dynPortal, &T1 });
+    Require(dynAtT0.albedo[0] > dynAtT0.albedo[1] * 2.5f && dynAtT0.roughness >= 0.85f &&
+                dynAtT1.albedo[0] > dynAtT1.albedo[1] * 2.5f && dynAtT1.roughness >= 0.85f &&
+                std::abs(dynAtT0.albedo[0] - dynAtT1.albedo[0]) < 0.03f,
+            "Decal-receiving dynamic brush blood stain must stay attached after translation and rotation");
+
+    const ProbeResult movVacated = RunProbeEx(r.dev, *r.scene,
+        { 0.30f, -3.25f, 1.0f, 0.0f, 0u, movFlags, 0.5f, nullptr, nullptr, movPortal, &T1 });
+    Require(std::abs(movVacated.albedo[0] - 0.5f) < 1e-3f,
+            "Moved brush must not carry stains at the vacated world coordinates");
+
+    const ProbeResult worldFloor = RunProbeEx(r.dev, *r.scene, { 0.30f, -3.25f, 0.0f, 0.0f, 0u, 0u, 0.5f });
+    Require(std::abs(worldFloor.albedo[0] - 0.5f) < 1e-3f,
+            "Static floor beneath movable brush must stay completely unstained");
+
+    const uint32_t wrongObjPortal = uint32_t(PORTAL_FLAG_RECEIVE_DECALS) | (18u << 16u);
+    const ProbeResult wrongObj = RunProbeEx(r.dev, *r.scene,
+        { 2.25f, 0.70f, 4.5f, 0.0f, 0u, movFlags, 0.5f, nullptr, nullptr, wrongObjPortal, &T1 });
+    Require(std::abs(wrongObj.albedo[0] - 0.5f) < 1e-3f,
+            "Other movable object ID must not share stain tiles");
+
+    const ProbeResult dynMonsterReject = RunProbeEx(r.dev, *r.scene,
+        { 2.25f, 0.70f, 4.5f, 0.0f, INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC, 0u, 0.5f, nullptr, nullptr, 0u, &T1 });
+    const ProbeResult movableWaterReject = RunProbeEx(r.dev, *r.scene,
+        { 2.25f, 0.70f, 4.5f, 0.0f, 0u, movWaterFlags, 0.5f,
+          nullptr, nullptr, movPortal, &T1 });
+    Require(std::abs(dynMonsterReject.albedo[0] - 0.5f) < 1e-3f &&
+                std::abs(movableWaterReject.albedo[0] - 0.5f) < 1e-3f,
+            "Non-decal dynamic entities and movable water must still reject stains");
 }
 
 } // namespace
@@ -1425,6 +1874,11 @@ int main(int argc, char **argv)
         RunScenario9_LegacyZeroColorFallback(r);
         RunScenario10_BinaryRoughnessAndCoalescence(r);
         RunScenario11_MonotonicDryingAndPooling(r);
+        RunScenario12_MatteWetWithoutReflections(r);
+        RunScenario12_PureRedBloodAndWallLift(r);
+        RunScenario13_SubmergedBloodNoStain(r);
+        RunScenario14_ImpactStainKillAndClear(r);
+        RunScenario15_MovingBrushStains(r);
 
         stainPass.ReleaseTargets();
         partPass.ReleaseTargets();
@@ -1433,7 +1887,7 @@ int main(int argc, char **argv)
         frameCtx.WaitForIdle();
 
         Require(ctx.errors == 0u, "Vulkan validation reported errors during surface stain smoke test");
-        std::cout << "qray_surface_stains_smoke: all 11 scenarios passed with 0 validation errors\n";
+        std::cout << "qray_surface_stains_smoke: all 16 scenarios passed with 0 validation errors\n";
         return 0;
     }
     catch (const std::exception &ex)

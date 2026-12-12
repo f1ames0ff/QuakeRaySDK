@@ -85,9 +85,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          float(globalUniform.antiFireflyEnabled) + globalUniform.volumeAmbient.x +
          globalUniform.volumeSourceColor.x + globalUniform.volumeDirToSource.x +
          globalUniform.volumeSourceAsymmetry + float(globalUniform.coreQ2RTX) +
-         float(globalUniform.q2DepthGradMode) + globalUniform.skyNee + float(globalUniform.__padLightStats) +
-         float(globalUniform.reflRefrEarlyOut) + float(globalUniform.neeLightSamples) +
-         globalUniform.turbWarpStrength + float(globalUniform.instanceGeomInfoOffset[0].x) +
+         float(globalUniform.q2DepthGradMode) + globalUniform.skyNee +
+         float(globalUniform.surfaceStainWetReflections) + float(globalUniform.reflRefrEarlyOut) +
+         float(globalUniform.neeLightSamples) + globalUniform.turbWarpStrength +
+         float(globalUniform.instanceGeomInfoOffset[0].x) +
          float(globalUniform.instanceGeomInfoOffsetPrev[0].x) + float(globalUniform.instanceGeomCount[0].x) +
          globalUniform.viewProjCubemap[0][0][0] + globalUniform.skyCubemapRotationTransform[0][0] +
          globalUniform.fogMins[0].x + float(globalUniform.fogIsActive[0]) + globalUniform.fogMaxs[0].x +
@@ -98,8 +99,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
          globalUniform.cloudShadowPlacement.x + globalUniform.cloudLayerMotion.x +
          float(globalUniform.glassBlur) + float(globalUniform.glassDenoise) +
          float(globalUniform.glassParticles) + globalUniform.sceneUnitsPerHostUnit +
-         float(globalUniform.__pad7) + float(globalUniform.__pad8) + float(globalUniform.__pad9) +
-         float(globalUniform.__pad10) + globalUniform.lightVolumeParams.x +
+         globalUniform.sdrLightingParams.x + globalUniform.lightVolumeParams.x +
          globalUniform.lightVolumeLocalParams[0].x + globalUniform.radianceCacheParams.x +
          float(globalUniform.giReservoirParams.x) + float(globalUniform.radianceSplitParams.x) +
          float(globalUniform.transparencyFroxelParams.x) + globalUniform.transparencyFroxelBlendParams.x +
@@ -824,13 +824,13 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     v += float(framebufQ2AtrousPongSpec_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2AtrousPongSpec_Sampler, uv, 0.0).x;
 
-    // framebufQ2AtrousPingMoments  rgba32f
+    // framebufQ2AtrousPingMoments  rgba16f
     framebufQ2AtrousPingMoments[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2AtrousPingMoments[pix].x);
     v += float(framebufQ2AtrousPingMoments_Sampled.Load(int3(pix, 0)).x);
     v += framebufAlbedo_Sampled.SampleLevel(framebufQ2AtrousPingMoments_Sampler, uv, 0.0).x;
 
-    // framebufQ2AtrousPongMoments  rgba32f
+    // framebufQ2AtrousPongMoments  rgba16f
     framebufQ2AtrousPongMoments[pix] = float4(1.0, 1.0, 1.0, 1.0);
     v += float(framebufQ2AtrousPongMoments[pix].x);
     v += float(framebufQ2AtrousPongMoments_Sampled.Load(int3(pix, 0)).x);

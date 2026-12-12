@@ -61,7 +61,8 @@ AutoBuffer::~AutoBuffer()
     Destroy();
 }
 
-void AutoBuffer::Create(VkDeviceSize size, VkBufferUsageFlags usage, const std::string &debugName, uint32_t frameCount)
+void AutoBuffer::Create(VkDeviceSize size, VkBufferUsageFlags usage, const std::string &debugName,
+                        uint32_t frameCount, bool hostCached)
 {
     assert(frameCount > 0 && frameCount <= MAX_FRAMES_IN_FLIGHT);
     activeFrameCount = frameCount;
@@ -71,6 +72,8 @@ void AutoBuffer::Create(VkDeviceSize size, VkBufferUsageFlags usage, const std::
         (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) |
         (usage & (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT));
 
+    const VkMemoryPropertyFlags stagingPreferred =
+        hostCached ? VK_MEMORY_PROPERTY_HOST_CACHED_BIT : 0u;
     const std::string stagingDebugName = debugName + " - staging";
 
     for (uint32_t i = 0; i < frameCount; i++)
@@ -80,7 +83,8 @@ void AutoBuffer::Create(VkDeviceSize size, VkBufferUsageFlags usage, const std::
         staging[i].Init(
             allocator, size, stagingUsage,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            stagingDebugName.c_str());
+            stagingDebugName.c_str(),
+            stagingPreferred);
 
         mapped[i] = staging[i].Map();
     }

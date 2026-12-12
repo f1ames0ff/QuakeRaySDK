@@ -44,6 +44,11 @@
 #define SURFACE_STAIN_KIND_SCORCH           5u
 #define SURFACE_STAIN_KIND_CUSTOM           6u
 
+#define SURFACE_STAIN_OBJECT_ID_MASK        0xFFFu
+#define SURFACE_STAIN_KEY_OBJ_SHIFT         19u
+#define SURFACE_STAIN_EVENT_OBJ_SHIFT       8u
+#define SURFACE_STAIN_PORTAL_OBJ_SHIFT      16u
+
 #define SURFACE_STAIN_BRUSH_BLOOD           0u
 #define SURFACE_STAIN_BRUSH_WATER           1u
 #define SURFACE_STAIN_BRUSH_STREAK          2u
@@ -149,12 +154,59 @@ float2 surfaceStainProjectVec2(const float3 v, uint axis)
     return float2(v.x, v.y);
 }
 
-uint2 surfaceStainMakeKey(int cellU, int cellV, int cellN, uint axis)
+uint2 surfaceStainMakeKey(int cellU, int cellV, int cellN, uint axis, uint objectId)
 {
     uint2 key;
     key.x = (uint(cellU + 32768) & 0xFFFFu) | ((uint(cellV + 32768) & 0xFFFFu) << 16u);
-    key.y = (uint(cellN + 32768) & 0xFFFFu) | ((axis & 7u) << 16u) | (1u << 31u);
+    key.y = (uint(cellN + 32768) & 0xFFFFu)
+          | ((axis & 7u) << 16u)
+          | ((objectId & SURFACE_STAIN_OBJECT_ID_MASK) << SURFACE_STAIN_KEY_OBJ_SHIFT)
+          | (1u << 31u);
     return key;
+}
+
+uint2 surfaceStainMakeKey(int cellU, int cellV, int cellN, uint axis)
+{
+    return surfaceStainMakeKey(cellU, cellV, cellN, axis, 0u);
+}
+
+uint surfaceStainUnpackObjectId(const uint portalIndexField)
+{
+    return (portalIndexField >> SURFACE_STAIN_PORTAL_OBJ_SHIFT) & SURFACE_STAIN_OBJECT_ID_MASK;
+}
+
+bool surfaceStainWorldToLocal(
+    const float4x4 model,
+    const float3 worldPos,
+    const float3 worldNormal,
+    const float3 worldVel,
+    out float3 outLocalPos,
+    out float3 outLocalNormal,
+    out float3 outLocalVel)
+{
+    const float4x4 mt = transpose(model);
+    const float3 c0 = mt[0].xyz;
+    const float3 c1 = mt[1].xyz;
+    const float3 c2 = mt[2].xyz;
+    const float3 t  = mt[3].xyz;
+    const float lenSq0 = dot(c0, c0);
+    const float lenSq1 = dot(c1, c1);
+    const float lenSq2 = dot(c2, c2);
+    if (lenSq0 < 1e-10 || lenSq1 < 1e-10 || lenSq2 < 1e-10)
+    {
+        outLocalPos = worldPos;
+        outLocalNormal = worldNormal;
+        outLocalVel = worldVel;
+        return false;
+    }
+    const float3 r0 = c0 * rsqrt(lenSq0);
+    const float3 r1 = c1 * rsqrt(lenSq1);
+    const float3 r2 = c2 * rsqrt(lenSq2);
+    const float3 rel = worldPos - t;
+    outLocalPos    = float3(dot(rel, r0), dot(rel, r1), dot(rel, r2));
+    outLocalNormal = safeNormalize(float3(dot(worldNormal, r0), dot(worldNormal, r1), dot(worldNormal, r2)));
+    outLocalVel    = float3(dot(worldVel, r0), dot(worldVel, r1), dot(worldVel, r2));
+    return true;
 }
 
 uint surfaceStainHashKey(const uint2 key)
@@ -169,20 +221,40 @@ uint surfaceStainHashKey(const uint2 key)
 }
 
 #if defined(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)
-bool surfaceStainCanReceive(uint instCustomIndex, uint geometryInstanceFlags)
+bool surfaceStainCanReceive(uint instCustomIndex, uint geometryInstanceFlags, uint portalIndexField)
 {
-    if ((instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)
-    {
-        return false;
-    }
     const uint rejectMask =
-        GEOM_INST_FLAG_IS_MOVABLE |
         GEOM_INST_FLAG_MEDIA_TYPE_WATER |
         GEOM_INST_FLAG_MEDIA_TYPE_ACID |
         GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
         GEOM_INST_FLAG_TURB_WARP |
         GEOM_INST_FLAG_PORTAL;
-    return (geometryInstanceFlags & rejectMask) == 0u;
+    if ((geometryInstanceFlags & rejectMask) != 0u)
+    {
+        return false;
+    }
+
+    uint dynamicMask = uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC);
+#if defined(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM)
+    dynamicMask |= uint(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM);
+#endif
+    if ((instCustomIndex & dynamicMask) != 0u)
+    {
+        return ((portalIndexField & uint(PORTAL_FLAG_RECEIVE_DECALS)) != 0u) ||
+               ((instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DECALS) != 0u);
+    }
+
+    if ((geometryInstanceFlags & GEOM_INST_FLAG_IS_MOVABLE) != 0u)
+    {
+        return surfaceStainUnpackObjectId(portalIndexField) != 0u;
+    }
+
+    return true;
+}
+
+bool surfaceStainCanReceive(uint instCustomIndex, uint geometryInstanceFlags)
+{
+    return surfaceStainCanReceive(instCustomIndex, geometryInstanceFlags, 0u);
 }
 #endif
 
@@ -214,12 +286,13 @@ uint surfaceStainLookupTile(const uint2 key)
     return SURFACE_STAIN_INVALID_INDEX;
 }
 
-void applySurfaceStain(
-    const float3 worldPos,
-    const float3 normalGeom,
-    const uint instCustomIndex,
-    const uint geometryInstanceFlags,
+void applySurfaceStainSpace(
+    const float3 stainPos,
+    const float3 stainNormal,
+    const float3 worldNormalGeom,
+    const uint stainObjectId,
     const float mipLod,
+    const bool enableWetReflections,
     inout float3 shadingNormal,
     inout float3 albedo,
     inout float metallic,
@@ -234,13 +307,9 @@ void applySurfaceStain(
         return;
     }
 
-    if (!surfaceStainCanReceive(instCustomIndex, geometryInstanceFlags))
-    {
-        return;
-    }
-
-    const float3 N = safeNormalize(normalGeom);
-    const float3 biasedPos = worldPos + N * 0.002;
+    const float3 N = safeNormalize(stainNormal);
+    const float3 worldN = safeNormalize(worldNormalGeom);
+    const float3 biasedPos = stainPos + N * 0.002;
 
     uint axis = 0u;
     float3 uvn = (float3)0.0;
@@ -250,7 +319,7 @@ void applySurfaceStain(
     const int cellV = int(floor(uvn.y / SURFACE_STAIN_TILE_WORLD_SIZE));
     const int cellN = int(floor(uvn.z / SURFACE_STAIN_NORMAL_SLICE_SIZE));
 
-    const uint2 key = surfaceStainMakeKey(cellU, cellV, cellN, axis);
+    const uint2 key = surfaceStainMakeKey(cellU, cellV, cellN, axis, stainObjectId);
     const uint tileIndex = surfaceStainLookupTile(key);
     if (tileIndex >= SURFACE_STAIN_MAX_TILES)
     {
@@ -292,17 +361,31 @@ void applySurfaceStain(
         // Pure translucent Photoshop Multiply / Beer-Lambert filter: separate neutral
         // attenuation from chromatic absorption so pooled wet blood and acid stay
         // translucent over dark Quake stone while keeping rich pigment saturation.
-        const float3 sigma = -log(max(pigment, float3(0.001, 0.001, 0.001)));
+#if defined(DESC_SET_GLOBAL_UNIFORM)
+        const float3 stainWorldUp = (dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25)
+            ? safeNormalize(globalUniform.worldUpVector.xyz)
+            : float3(0.0, 0.0, 1.0);
+#else
+        const float3 stainWorldUp = float3(0.0, 0.0, 1.0);
+#endif
+        const float wallFactor = 1.0 - smoothstep(0.35, 0.70, abs(dot(worldN, stainWorldUp)));
+
+        const float3 pigmentFloor = bloodLike
+            ? float3(0.001, 0.00001, 0.00001)
+            : float3(0.001, 0.001, 0.001);
+        const float3 sigma = -log(max(pigment, pigmentFloor));
         const float sigmaMin = min(sigma.r, min(sigma.g, sigma.b));
         const float poolT = 1.0 - exp(-density * 2.2);
-        const float neutralScale = (bloodLike || acidLike) ? 0.30 : 0.45;
-        const float chromaScale = acidLike ? 1.45 : 1.10;
+        const float neutralScale = bloodLike
+            ? lerp(0.30, 0.245, wallFactor)
+            : (acidLike ? 0.30 : 0.45);
+        const float chromaScale = bloodLike ? 2.60 : (acidLike ? 1.45 : 1.10);
         const float3 transmittance = exp(
             -sigmaMin * (poolT * neutralScale) -
             (sigma - sigmaMin) * (poolT * chromaScale));
 
         // Shift heavily covered base hues toward max-channel neutral so Blood stays rich
-        // crimson on dark bricks and Acid stays visibly dark olive-green even under
+        // scarlet-crimson on dark bricks and Acid stays visibly dark olive-green even under
         // orange torchlight, while keeping 100% of brick-to-mortar luminance contrast ratio.
         float3 multiplyBase = albedo;
         if (bloodLike || acidLike)
@@ -312,13 +395,13 @@ void applySurfaceStain(
         }
 
         // Monotonic oxidation/coagulation darkening as moisture evaporates:
-        // coagulated blood dries toward almost-black crimson-brown; dried acid toward
+        // coagulated blood dries toward almost-black pure dark red; dried acid toward
         // almost-black scorched olive. Purely multiplicative so stone texture survives.
         const float dryStrength = drynessColor * (1.0 - exp(-density * 2.8));
         float3 dryMult = (float3)1.0;
         if (bloodLike)
         {
-            dryMult = lerp((float3)1.0, float3(0.14, 0.09, 0.08), dryStrength);
+            dryMult = lerp((float3)1.0, float3(0.14, 0.0, 0.0), dryStrength);
         }
         else if (acidLike)
         {
@@ -336,13 +419,19 @@ void applySurfaceStain(
         metallic = min(metallic, 0.02);
     }
 
-    if (isWetLiquid)
+    if (enableWetReflections && isWetLiquid && !bloodLike)
     {
         // Calm, razor-sharp mirror dielectric liquid pool with exact optically flat normal.
         metallic = 0.0;
         const float liquidRoughness = lerp(0.006, 0.009, saturate(density));
         roughness = min(roughness, liquidRoughness);
-        shadingNormal = N;
+        shadingNormal = worldN;
+    }
+    else if (bloodLike && density > 0.002)
+    {
+        // Blood reflections temporarily disabled (matte dielectric).
+        metallic = 0.0;
+        roughness = max(roughness, 0.88);
     }
     else if (drynessRough > 0.001 && density > 0.002)
     {
@@ -360,7 +449,7 @@ void applySurfaceStain(
         if (sssMask > 0.001)
         {
             const float3 sssMfp = bloodLike
-                ? float3(0.045, 0.003, 0.002) * (0.5 + 0.8 * density)
+                ? float3(0.045, 0.0, 0.0) * (0.5 + 0.8 * density)
                 : float3(0.004, 0.035, 0.002) * (0.5 + 0.8 * density);
             if (subsurface.a <= 0.0)
             {
@@ -377,7 +466,7 @@ void applySurfaceStain(
 
     if (heat > 0.004)
     {
-        const float3 wp = worldPos * 10.0;
+        const float3 wp = stainPos * 10.0;
         const float crustWave = 0.5 + 0.5 * (
             0.55 * sin(wp.x * 1.3 + wp.y * 1.7 + sin(wp.z * 2.1)) +
             0.45 * cos(wp.y * 2.9 - wp.z * 1.9 + sin(wp.x * 2.4)));
@@ -385,6 +474,110 @@ void applySurfaceStain(
         outStainEmission = liquidLavaScreenEmission(effectiveHeat);
     }
 }
+
+void applySurfaceStain(
+    const float3 worldPos,
+    const float3 normalGeom,
+    const uint instCustomIndex,
+    const uint geometryInstanceFlags,
+    const float mipLod,
+    const bool enableWetReflections,
+    inout float3 shadingNormal,
+    inout float3 albedo,
+    inout float metallic,
+    inout float roughness,
+    inout float4 subsurface,
+    out float3 outStainEmission)
+{
+    outStainEmission = (float3)0.0;
+
+    if (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] == 0u)
+    {
+        return;
+    }
+
+    if (!surfaceStainCanReceive(instCustomIndex, geometryInstanceFlags, 0u))
+    {
+        return;
+    }
+
+    applySurfaceStainSpace(
+        worldPos, normalGeom, normalGeom, 0u, mipLod, enableWetReflections,
+        shadingNormal, albedo, metallic, roughness, subsurface, outStainEmission);
+}
+
+#if defined(DESC_SET_VERTEX_DATA)
+void applySurfaceStainForPayload(
+    const ShPayload payload,
+    const float3 worldPos,
+    const float3 normalGeom,
+    const uint instCustomIndex,
+    const uint geometryInstanceFlags,
+    const float mipLod,
+    const bool enableWetReflections,
+    inout float3 shadingNormal,
+    inout float3 albedo,
+    inout float metallic,
+    inout float roughness,
+    inout float4 subsurface,
+    out float3 outStainEmission)
+{
+    outStainEmission = (float3)0.0;
+
+    if (stainReadCounters[SURFACE_STAIN_CNT_HAS_ANY_STAINS] == 0u)
+    {
+        return;
+    }
+
+    const bool isDynamic = (instCustomIndex & INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) == INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC;
+    const bool isMovable = (geometryInstanceFlags & GEOM_INST_FLAG_IS_MOVABLE) != 0u;
+    if (!isDynamic && !isMovable)
+    {
+        if (!surfaceStainCanReceive(instCustomIndex, geometryInstanceFlags, 0u))
+        {
+            return;
+        }
+        applySurfaceStainSpace(
+            worldPos, normalGeom, normalGeom, 0u, mipLod, enableWetReflections,
+            shadingNormal, albedo, metallic, roughness, subsurface, outStainEmission);
+        return;
+    }
+
+    int instanceId, rawCustomIndex;
+    int geomIndex, primIndex;
+    unpackInstanceIdAndCustomIndex(payload.instIdAndIndex, instanceId, rawCustomIndex);
+    unpackGeometryAndPrimitiveIndex(payload.geomAndPrimIndex, geomIndex, primIndex);
+    const int globalGeomIdx = getGeometryIndex(instanceId, rawCustomIndex, geomIndex);
+    const ShGeometryInstance inst = geometryInstances[globalGeomIdx];
+
+    if (!surfaceStainCanReceive(instCustomIndex, geometryInstanceFlags, inst.portalIndex))
+    {
+        return;
+    }
+
+    const uint stainObjectId = surfaceStainUnpackObjectId(inst.portalIndex);
+    if (stainObjectId == 0u)
+    {
+        applySurfaceStainSpace(
+            worldPos, normalGeom, normalGeom, 0u, mipLod, enableWetReflections,
+            shadingNormal, albedo, metallic, roughness, subsurface, outStainEmission);
+        return;
+    }
+
+    float3 localPos;
+    float3 localNormal;
+    float3 unusedVel;
+    if (!surfaceStainWorldToLocal(
+            inst.model, worldPos, normalGeom, (float3)0.0, localPos, localNormal, unusedVel))
+    {
+        return;
+    }
+
+    applySurfaceStainSpace(
+        localPos, localNormal, normalGeom, stainObjectId, mipLod, enableWetReflections,
+        shadingNormal, albedo, metallic, roughness, subsurface, outStainEmission);
+}
+#endif
 
 #endif // DESC_SET_SURFACE_STAINS
 

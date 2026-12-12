@@ -1043,7 +1043,7 @@ void ScanDirectoryMaps(const std::string &directory, std::unordered_set<std::str
 void ScanDirectoryModels(const std::string &directory, std::unordered_set<std::string> &seen,
                          std::vector<EditorAssetCatalogEntry> &out)
 {
-    static constexpr const char *kModelFolders[] = { "progs", "models" };
+    static constexpr const char *kModelFolders[] = { "progs", "models", "decorations" };
 
     const std::filesystem::path root(directory);
     std::error_code ec;

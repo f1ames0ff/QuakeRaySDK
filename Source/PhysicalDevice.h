@@ -43,7 +43,9 @@ public:
     const VkPhysicalDeviceRayTracingPipelinePropertiesKHR &GetRTPipelineProperties() const;
     const VkPhysicalDeviceAccelerationStructurePropertiesKHR &GetASProperties() const;
 
-    uint32_t GetMemoryTypeIndex(uint32_t memoryTypeBits, VkFlags requirementsMask) const;
+    uint32_t GetMemoryTypeIndex(uint32_t memoryTypeBits,
+                                VkFlags requirementsMask,
+                                VkFlags preferredFlags = 0) const;
 
 private:
     VkPhysicalDevice physDevice;

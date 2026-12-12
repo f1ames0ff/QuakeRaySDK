@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include <qray/level_effects.h>
+
 #include "EditorMaterial.h"
 
 struct EditorScene;
@@ -38,6 +40,10 @@ struct EditorSessionPaths
     std::string materialsBackup;
     std::string lights;
     std::string lightsBackup;
+    std::string dismember;
+    std::string dismemberBackup;
+    std::string models;
+    std::string modelsBackup;
     // The level section the lights file is keyed by: the map's base name without its extension,
     // lower case, exactly as RT_CustomLights_LevelKey derives it.
     std::string level;
@@ -45,7 +51,8 @@ struct EditorSessionPaths
 
 EditorSessionPaths BuildEditorSessionPaths(const std::string &materialsOverride,
                                            const std::string &lightsOverride,
-                                           const std::string &scenePath);
+                                           const std::string &scenePath,
+                                           const std::string &modelsOverride = {});
 
 // The level section of qray.lights.yaml, in the units the file uses: `origin` is a map-space
 // position, `radius` is metres (a Quake unit is 0.025 m, so RT_CUSTOM_RADIUS_DEFAULT's 0.4 is
@@ -123,6 +130,7 @@ struct EditorLevelSky
     std::vector<std::string> extra;
 
     bool Empty() const;
+    bool operator==(const EditorLevelSky &) const = default;
 };
 
 // Per-emitter dynamic light override from the `qray_lights:` section of `qray.lights.yaml`.
@@ -160,29 +168,11 @@ struct EditorEmitterLightOverride
 constexpr int32_t kEditorStyleCount = 12;
 extern const char *const kEditorStyleNames[kEditorStyleCount];
 
-// Authorable 3D volume effects saved per level in `qray.lights.yaml` under `<level>: effects:`.
-enum class EditorEffectShape : uint8_t
-{
-    HeatBox = 0,
-    HeatCylinder = 1,
-};
-
-struct EditorLevelEffect
-{
-    EditorEffectShape shape = EditorEffectShape::HeatBox;
-    std::string name;
-    float origin[3] = {};                 // Map-space Quake units (bottom-center on floor/lava)
-    float size[3] = { 3.2f, 3.2f, 2.0f }; // Meters (width X, depth Y, height Z) for HeatBox
-    float radius = 0.0f;                  // Meters: plume radius (HeatCylinder) or edge feather 0=auto (HeatBox)
-    float height = 1.5f;                  // Meters: plume height (HeatCylinder)
-    float strength = 0.65f;
-    float frequency = 1.15f;
-    float speed = 0.75f;
-    float dispersion = 0.14f;
-    bool enabled = true;
-
-    bool operator==(const EditorLevelEffect &) const = default;
-};
+// Authorable 3D volume / sprite-replacement effects saved per level in `qray.lights.yaml` under `<level>: effects:`.
+using EditorEffectShape = qray::fx::LevelEffectShape;
+using EditorSmokeEmitterSpec = qray::fx::SmokeEmitterSpec;
+using EditorGpuEmitterSpec = qray::fx::GpuEmitterSpec;
+using EditorLevelEffect = qray::fx::LevelEffect;
 
 // The section as the editor writes it: `<level>:` with a `sky:` block, a `fog:` block, a `lights:`
 // block, and an `effects:` block -- the order QR_CustomWriteLevel / EditorSession writes them.
@@ -194,6 +184,18 @@ std::string RenderEditorLevelSection(const std::string &level, const EditorLevel
                                      bool includeEmptyEffects = false);
 
 std::vector<EditorLevelEffect> GenerateLavaHeatEffectsFromScene(const EditorScene &scene);
+
+// Map sprite / FX spawner entities (misc_particle, misc_smoke, .spr models...) get one sprite
+// emitter each. Markers and emitters are paired one-to-one (closest pairs first, within a few
+// units), so two markers side by side are never served by a single neighbour's emitter.
+struct EditorSpriteMarker;
+// For every marker, the index of the sprite emitter it owns in `effects`, or -1.
+std::vector<int32_t> AssignSpriteMarkerEmitters(const std::vector<EditorSpriteMarker> &markers,
+                                                const std::vector<EditorLevelEffect> &effects);
+EditorLevelEffect MakeSpriteMarkerEmitter(const EditorSpriteMarker &marker,
+                                          const std::vector<EditorLevelEffect> &existing);
+// Appends an emitter for every marker of the scene that has none yet; returns how many.
+size_t AppendSpriteMarkerEmitters(const EditorScene &scene, std::vector<EditorLevelEffect> &effects);
 void ComputeEffectBoundsUnits(const EditorLevelEffect &effect, float outMin[3], float outMax[3]);
 int32_t PickEffectVolume(const std::vector<EditorLevelEffect> &effects, const float rayOrigin[3],
                          const float rayDir[3], float &outDistance);

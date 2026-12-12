@@ -16,6 +16,9 @@
 //
 
 #include "VulkanDevice.h"
+#include "GpuContextInternal.h"
+
+#include <qray/effects_policy.h>
 
 #include <algorithm>
 #include <chrono>
@@ -45,8 +48,48 @@
 #include "RHI/RhiIdTech8GiPass.h"
 #include "RHI/RhiRtDirectPass.h"
 #include "RHI/RhiGpuParticlePass.h"
+#include "RHI/RhiLiquidWavePass.h"
 
 using namespace qray;
+
+namespace
+{
+
+// Calibrated SDK Native SDR lighting budget constants (applied only when tonemapType == QR_TONEMAP_MODE_SDR).
+constexpr float kSdrLightGain = 22.0f;
+constexpr float kSdrFalloffCoreSq = 0.90f;
+constexpr float kSdrIrradianceCeiling = 6.0f;
+constexpr float kSdrAmbientFloor = 0.22f;
+constexpr float kSdrSkyColorScale = 1.50f;
+constexpr float kSdrSkyLightScale = 4.8f;
+constexpr float kSdrEmissionMaxScreenColor = 1.30f;
+constexpr float kSdrEmissionMapBoostMax = 8.5f;
+constexpr float kSdrSunDiscIntensity = 3.0f;
+
+bool IsSdrLightingActive(const QrDrawFrameInfo &drawInfo)
+{
+    const uint32_t resolvedTonemapType = (drawInfo.pTonemappingParams != nullptr)
+        ? std::min(drawInfo.pTonemappingParams->tonemapType, uint32_t(QR_TONEMAP_MODE_MAX))
+        : uint32_t(QR_TONEMAP_MODE_SDR);
+    return resolvedTonemapType == uint32_t(QR_TONEMAP_MODE_SDR);
+}
+
+void ApplySdrLightingUniforms(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo)
+{
+    if (IsSdrLightingActive(drawInfo))
+    {
+        gu->sdrLightingParams[0] = kSdrLightGain;
+        gu->sdrLightingParams[1] = kSdrFalloffCoreSq;
+        gu->sdrLightingParams[2] = kSdrIrradianceCeiling;
+        gu->sdrLightingParams[3] = kSdrAmbientFloor;
+        gu->emissionMaxScreenColor = std::min(gu->emissionMaxScreenColor, kSdrEmissionMaxScreenColor);
+        gu->emissionMapBoost       = std::min(gu->emissionMapBoost, kSdrEmissionMapBoostMax);
+        return;
+    }
+    std::fill_n(gu->sdrLightingParams, 4, 0.0f);
+}
+
+} // namespace
 
 namespace
 {
@@ -233,42 +276,18 @@ QrPortalUploadInfo SpatialPortal(const SpatialFrame &frame, const QrPortalUpload
     ( dst )[ 1 ] = std::max( ( dst )[ 1 ], ( m ) );  \
     ( dst )[ 2 ] = std::max( ( dst )[ 2 ], ( m ) )
 
-void FillVolumetricCameraUniform(ShGlobalUniform *gu,
-                                 const QrDrawFrameInfo &drawInfo,
-                                 float aspect,
-                                 bool volumetricSmokeRequested)
+bool IsLevelFogActive(const ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo)
 {
-    const bool lightShaftsRequested = drawInfo.pSkyParams != nullptr &&
-                                      (drawInfo.pSkyParams->lightShaftsEnabled != 0 ||
-                                       drawInfo.pSkyParams->lightShaftsSun != 0);
-    gu->volumeCameraNear = std::max(drawInfo.cameraNear, 2.5e-5f);
+    return gu != nullptr &&
+           (gu->coreQ2RTX != 0u) &&
+           drawInfo.pLevelFogParams != nullptr &&
+           std::isfinite(drawInfo.pLevelFogParams->density) &&
+           drawInfo.pLevelFogParams->density > 0.0f;
+}
 
-    if (drawInfo.pVolumetricParams != nullptr)
-    {
-        if (drawInfo.pVolumetricParams->enable != 0)
-        {
-            gu->volumeEnableType = drawInfo.pVolumetricParams->useSimpleDepthBased
-                                       ? VOLUME_ENABLE_SIMPLE
-                                       : VOLUME_ENABLE_VOLUMETRIC;
-        }
-        else
-        {
-            gu->volumeEnableType = VOLUME_ENABLE_NONE;
-        }
-        gu->volumeScattering = drawInfo.pVolumetricParams->scaterring;
-        gu->volumeSourceAsymmetry = std::clamp(drawInfo.pVolumetricParams->sourceAssymetry, -1.0f, 1.0f);
-
-        QR_SET_VEC3_A(gu->volumeAmbient, drawInfo.pVolumetricParams->ambientColor.data);
-        QR_MAX_VEC3(gu->volumeAmbient, 0.0f);
-
-        QR_SET_VEC3_A(gu->volumeSourceColor, drawInfo.pVolumetricParams->sourceColor.data);
-        QR_MAX_VEC3(gu->volumeSourceColor, 0.0f);
-
-        QR_SET_VEC3_A(gu->volumeDirToSource, drawInfo.pVolumetricParams->sourceDirection.data);
-        Utils::Negate(gu->volumeDirToSource);
-        Utils::Normalize(gu->volumeDirToSource);
-    }
-    else
+void ApplyVolumetricParams(ShGlobalUniform *gu, const QrDrawFrameVolumetricParams *pParams)
+{
+    if (pParams == nullptr)
     {
         gu->volumeEnableType = VOLUME_ENABLE_VOLUMETRIC;
         gu->volumeScattering = 0.2f;
@@ -276,7 +295,39 @@ void FillVolumetricCameraUniform(ShGlobalUniform *gu,
         QR_SET_VEC3(gu->volumeAmbient, 0.8f, 0.85f, 1.0f);
         QR_SET_VEC3(gu->volumeSourceColor, 0, 0, 0);
         QR_SET_VEC3(gu->volumeDirToSource, 0, 1, 0);
+        return;
     }
+
+    gu->volumeEnableType = (pParams->enable == 0)
+        ? VOLUME_ENABLE_NONE
+        : (pParams->useSimpleDepthBased ? VOLUME_ENABLE_SIMPLE : VOLUME_ENABLE_VOLUMETRIC);
+    gu->volumeScattering = pParams->scaterring;
+    gu->volumeSourceAsymmetry = std::clamp(pParams->sourceAssymetry, -1.0f, 1.0f);
+
+    QR_SET_VEC3_A(gu->volumeAmbient, pParams->ambientColor.data);
+    QR_MAX_VEC3(gu->volumeAmbient, 0.0f);
+
+    QR_SET_VEC3_A(gu->volumeSourceColor, pParams->sourceColor.data);
+    QR_MAX_VEC3(gu->volumeSourceColor, 0.0f);
+
+    QR_SET_VEC3_A(gu->volumeDirToSource, pParams->sourceDirection.data);
+    Utils::Negate(gu->volumeDirToSource);
+    Utils::Normalize(gu->volumeDirToSource);
+}
+
+void FillVolumetricCameraUniform(ShGlobalUniform *gu,
+                                 const QrDrawFrameInfo &drawInfo,
+                                 float aspect,
+                                 bool volumetricSmokeRequested)
+{
+    const bool levelFogRequested = IsLevelFogActive(gu, drawInfo);
+    const bool skyShaftsRequested = drawInfo.pSkyParams != nullptr &&
+                                    (drawInfo.pSkyParams->lightShaftsEnabled != 0 ||
+                                     drawInfo.pSkyParams->lightShaftsSun != 0);
+    const bool lightShaftsRequested = skyShaftsRequested || levelFogRequested;
+    gu->volumeCameraNear = std::max(drawInfo.cameraNear, 2.5e-5f);
+
+    ApplyVolumetricParams(gu, drawInfo.pVolumetricParams);
 
     const bool froxelsRequested =
         drawInfo.pIlluminationParams == nullptr ||
@@ -429,6 +480,46 @@ void PopulateFallbackShaftDirection(const LightManager::LightShaft &firstShaft,
     }
 }
 
+void ApplyLevelFogToGodRays(const ShGlobalUniform *globalUniform,
+                            const QrDrawFrameInfo &drawInfo,
+                            bool sunShaftsOn,
+                            bool lightShaftsOn,
+                            NvrhiFrameSkeleton::SkyFrameInputs::GodRays &out)
+{
+    const bool levelFogOn = IsLevelFogActive(globalUniform, drawInfo);
+    out.enabled = sunShaftsOn || lightShaftsOn || levelFogOn;
+    out.levelFogActive = levelFogOn;
+    out.levelFogDensity = levelFogOn ? drawInfo.pLevelFogParams->density : 0.0f;
+    for (int k = 0; k < 3; k++)
+    {
+        out.levelFogColor[k] = levelFogOn
+            ? std::clamp(drawInfo.pLevelFogParams->color.data[k], 0.0f, 1.0f)
+            : 1.0f;
+    }
+}
+
+void FillLevelFogUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo)
+{
+    if (drawInfo.pLevelFogParams == nullptr)
+    {
+        QR_SET_VEC3(gu->levelFogColorDensity, 0.0f, 0.0f, 0.0f);
+        gu->levelFogColorDensity[3] = 0.0f;
+        QR_SET_VEC3(gu->levelFogSkyBlend, 0.0f, 0.0f, 0.0f);
+        return;
+    }
+
+    QR_SET_VEC3_A(gu->levelFogColorDensity, drawInfo.pLevelFogParams->color.data);
+    QR_MAX_VEC3(gu->levelFogColorDensity, 0.0f);
+    gu->levelFogColorDensity[3] = (gu->coreQ2RTX != 0u)
+        ? 0.0f
+        : std::max(drawInfo.pLevelFogParams->density, 0.0f);
+
+    QR_SET_VEC3(gu->levelFogSkyBlend, 0.0f, 0.0f, 0.0f);
+    gu->levelFogSkyBlend[0] = std::clamp(drawInfo.pLevelFogParams->skyBlend, 0.0f, 1.0f);
+    gu->levelFogSkyBlend[1] = IsLevelFogActive(gu, drawInfo) ? 1.0f : 0.0f;
+    gu->levelFogSkyBlend[3] = 0.0f;
+}
+
 void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
                            uint32_t frameIndex,
                            const ShGlobalUniform *globalUniform,
@@ -461,7 +552,7 @@ void PopulateGodRaysInputs(const QrDrawFrameInfo &drawInfo,
         : 0;
     const bool lightShaftsOn = lightShaftCount > 0;
 
-    out.enabled = sunShaftsOn || lightShaftsOn;
+    ApplyLevelFogToGodRays(globalUniform, drawInfo, sunShaftsOn, lightShaftsOn, out);
     out.intensity = kGodRaysRadianceScale * godRaysIntensity;
     out.eccentricity = 0.75f;
     const uint32_t quality = (drawInfo.pSkyParams != nullptr) ? std::min(drawInfo.pSkyParams->godRaysQuality, 4u) : 2u;
@@ -670,7 +761,7 @@ bool ConfigureProceduralSkySunAndTint(const QrDrawFrameSkyParams *pSkyParams,
 
     p.skyParams[0] = globalUniform->skyColorMultiplier;
     p.skyParams[1] = globalUniform->skyColorSaturation;
-    p.skyParams[2] = 30.0f;
+    p.skyParams[2] = (globalUniform->sdrLightingParams[0] > 0.0f) ? kSdrSunDiscIntensity : 30.0f;
     float sunDiscSize = pSkyParams != nullptr ? pSkyParams->sunDiscSize : 1.0f;
     sunDiscSize = std::isfinite(sunDiscSize) ? std::clamp(sunDiscSize, 0.0f, 10.0f) : 1.0f;
     p.skyParams[3] = 0.025f * sunDiscSize;
@@ -1064,7 +1155,10 @@ void VulkanDevice::GetSmokeRenderMode(QrSmokeRenderMode *pMode) const
 
 void VulkanDevice::LockSpatialFrame()
 {
-    spatialFrameLocked.store(true, std::memory_order_release);
+    if (!spatialFrameLocked.load(std::memory_order_relaxed))
+    {
+        spatialFrameLocked.store(true, std::memory_order_release);
+    }
 }
 
 VkCommandBuffer VulkanDevice::BeginFrame(const QrStartFrameInfo &startInfo)
@@ -1356,6 +1450,12 @@ static void FillUniformTonemappingAndSky(ShGlobalUniform *gu,
         gu->skyCubemapIndex = QR_EMPTY_CUBEMAP;
     }
 
+    if (IsSdrLightingActive(drawInfo))
+    {
+        gu->skyColorMultiplier *= kSdrSkyColorScale;
+        gu->skyLightMultiplier *= kSdrSkyLightScale;
+    }
+
     QrFloat3D skyViewerPosition = drawInfo.pSkyParams ? drawInfo.pSkyParams->skyViewerPosition : QrFloat3D{ 0, 0, 0 };
 
     for (uint32_t i = 0; i < 6; i++)
@@ -1604,6 +1704,43 @@ static void FillUniformBaseIllumination(ShGlobalUniform *gu,
     gu->sunBounce[1]               = 1.0f;
 }
 
+static void FillUniformTextures(ShGlobalUniform *gu, const QrDrawFrameTexturesParams *texturesParams)
+{
+    if (texturesParams != nullptr)
+    {
+        gu->normalMapStrength          = texturesParams->normalMapStrength;
+        gu->emissionMapBoost           = std::max(texturesParams->emissionMapBoost, 0.0f);
+        gu->emissionMaxScreenColor     = std::max(texturesParams->emissionMaxScreenColor, 0.0f);
+        gu->emissionSharpMask          = std::max(texturesParams->emissionSharpMask, 0.0f);
+        gu->talSelfLitOffset           = std::max(texturesParams->talSelfLitOffset, 0.0f);
+        gu->squareInputRoughness       = !!texturesParams->squareInputRoughness;
+        gu->minRoughness               = std::clamp(texturesParams->minRoughness, 0.0f, 1.0f);
+        gu->emissionBlendMode          = texturesParams->emissionBlendMode;
+        gu->emissionBlendStrength      = std::clamp(texturesParams->emissionBlendStrength, 0.0f, 1.0f);
+        gu->surfaceStainWetReflections = (texturesParams->surfaceStainWetReflections != QR_FALSE) ? 1u : 0u;
+        for (uint32_t i = 0; i < QR_LIGHT_STYLE_COUNT; i++)
+        {
+            gu->lightStyleScales[i] = texturesParams->lightStyleScales[i];
+        }
+        return;
+    }
+
+    gu->normalMapStrength          = 1.0f;
+    gu->emissionMapBoost           = 100.0f;
+    gu->emissionMaxScreenColor     = 1.5f;
+    gu->emissionSharpMask          = true;
+    gu->talSelfLitOffset           = 0.0f;
+    gu->squareInputRoughness       = 1;
+    gu->minRoughness               = 0.0f;
+    gu->emissionBlendMode          = 0u;
+    gu->emissionBlendStrength      = 1.0f;
+    gu->surfaceStainWetReflections = 0u;
+    for (uint32_t i = 0; i < QR_LIGHT_STYLE_COUNT; i++)
+    {
+        gu->lightStyleScales[i] = 1.0f;
+    }
+}
+
 void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const
 {
     const float IdentityMat4x4[16] =
@@ -1735,38 +1872,9 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
 
     gu->coreQ2RTX = 1u;
 
-    if( drawInfo.pTexturesParams != nullptr )
-    {
-        gu->normalMapStrength      = drawInfo.pTexturesParams->normalMapStrength;
-        gu->emissionMapBoost       = std::max( drawInfo.pTexturesParams->emissionMapBoost, 0.0f );
-        gu->emissionMaxScreenColor = std::max( drawInfo.pTexturesParams->emissionMaxScreenColor, 0.0f );
-        gu->emissionSharpMask      = std::max( drawInfo.pTexturesParams->emissionSharpMask, 0.0f );
-        gu->talSelfLitOffset       = std::max( drawInfo.pTexturesParams->talSelfLitOffset, 0.0f );
-        gu->squareInputRoughness   = !!drawInfo.pTexturesParams->squareInputRoughness;
-        gu->minRoughness           = std::clamp( drawInfo.pTexturesParams->minRoughness, 0.0f, 1.0f );
-        gu->emissionBlendMode      = drawInfo.pTexturesParams->emissionBlendMode;
-        gu->emissionBlendStrength  = std::clamp( drawInfo.pTexturesParams->emissionBlendStrength, 0.0f, 1.0f );
-        for( uint32_t i = 0; i < QR_LIGHT_STYLE_COUNT; i++ )
-        {
-            gu->lightStyleScales[ i ] = drawInfo.pTexturesParams->lightStyleScales[ i ];
-        }
-    }
-    else
-    {
-        gu->normalMapStrength      = 1.0f;
-        gu->emissionMapBoost       = 100.0f;
-        gu->emissionMaxScreenColor = 1.5f;
-        gu->emissionSharpMask      = true;
-        gu->talSelfLitOffset       = 0.0f;
-        gu->squareInputRoughness   = 1;
-        gu->minRoughness           = 0.0f;
-        gu->emissionBlendMode      = 0u;
-        gu->emissionBlendStrength  = 1.0f;
-        for( uint32_t i = 0; i < QR_LIGHT_STYLE_COUNT; i++ )
-        {
-            gu->lightStyleScales[ i ] = 1.0f;
-        }
-    }
+    FillUniformTextures(gu, drawInfo.pTexturesParams);
+
+    ApplySdrLightingUniforms(gu, drawInfo);
 
     const bool externalUpscaler = (nvrhiFrameSkeleton != nullptr)
         ? renderResolution.IsAmdFsr3Enabled()
@@ -2009,22 +2117,7 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
 
     gu->antiFireflyEnabled = !!drawInfo.forceAntiFirefly;
 
-    if( drawInfo.pLevelFogParams != nullptr )
-    {
-        QR_SET_VEC3_A( gu->levelFogColorDensity, drawInfo.pLevelFogParams->color.data );
-        QR_MAX_VEC3( gu->levelFogColorDensity, 0.0f );
-        gu->levelFogColorDensity[ 3 ] = std::max( drawInfo.pLevelFogParams->density, 0.0f );
-
-        QR_SET_VEC3( gu->levelFogSkyBlend, 0.0f, 0.0f, 0.0f );
-        gu->levelFogSkyBlend[ 0 ] = std::clamp( drawInfo.pLevelFogParams->skyBlend, 0.0f, 1.0f );
-    }
-    else
-    {
-        QR_SET_VEC3( gu->levelFogColorDensity, 0.0f, 0.0f, 0.0f );
-        gu->levelFogColorDensity[ 3 ] = 0.0f;
-
-        QR_SET_VEC3( gu->levelFogSkyBlend, 0.0f, 0.0f, 0.0f );
-    }
+    FillLevelFogUniform( gu, drawInfo );
 
     {
         for (uint32_t i = 0; i < MAX_FOG_VOLUMES; i++)
@@ -2192,7 +2285,9 @@ struct GpuParticleFrameBuilder
         std::vector<RhiGpuParticlePass::VolumeSubmission> volumes;
         std::vector<QrMediumVolume> mediumVolumes;
         std::vector<QrSurfaceStainInfo> cpuStains;
+        std::vector<QrLiquidWaveImpulseInfo> cpuWaveImpulses;
         NvrhiFrameSkeleton::SkyFrameInputs::SurfaceStains stains = {};
+        NvrhiFrameSkeleton::SkyFrameInputs::LiquidWaves liquidWaves = {};
         NvrhiFrameSkeleton::SkyFrameInputs::GpuParticles inputs = {};
     };
 
@@ -2206,12 +2301,18 @@ struct GpuParticleFrameBuilder
         out.volumes.clear();
         out.mediumVolumes.clear();
         out.cpuStains.clear();
+        out.cpuWaveImpulses.clear();
         out.stains = {};
+        out.liquidWaves = {};
         out.inputs = {};
         if (renderUiOnly)
         {
             return;
         }
+
+        // ResolveSceneUp locks gpuParticleMutex internally, so resolve before acquiring lock.
+        float sceneUp[3] = { 0.0f, 0.0f, 1.0f };
+        dev.ResolveSceneUp(sceneUp);
 
         const float dt = globalUniform != nullptr ? std::clamp(globalUniform->timeDelta, 0.0f, 0.1f) : 0.0f;
         std::lock_guard<std::mutex> lock(dev.gpuParticleMutex);
@@ -2229,6 +2330,20 @@ struct GpuParticleFrameBuilder
         out.stains.pCpuStains = out.cpuStains.empty() ? nullptr : out.cpuStains.data();
         out.stains.cpuStainCount = static_cast<uint32_t>(out.cpuStains.size());
         out.stains.dt = dt;
+
+        out.cpuWaveImpulses.swap(dev.pendingLiquidWaveImpulses);
+        out.liquidWaves.pCpuImpulses = out.cpuWaveImpulses.empty() ? nullptr : out.cpuWaveImpulses.data();
+        out.liquidWaves.cpuImpulseCount = static_cast<uint32_t>(out.cpuWaveImpulses.size());
+        std::memcpy(out.liquidWaves.sceneUp, sceneUp, sizeof(out.liquidWaves.sceneUp));
+        if (globalUniform != nullptr)
+        {
+            out.liquidWaves.cameraPos[0] = globalUniform->cameraPosition[0];
+            out.liquidWaves.cameraPos[1] = globalUniform->cameraPosition[1];
+            out.liquidWaves.cameraPos[2] = globalUniform->cameraPosition[2];
+            out.liquidWaves.hasCameraPos = true;
+        }
+        out.liquidWaves.dt = dt;
+        out.liquidWaves.simTime = dev.gpuParticleSimTime;
 
         if (dt > 0.0f)
         {
@@ -2407,7 +2522,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     {
         sky.exposureBias = drawInfo.pTonemappingParams->exposureBias;
         sky.tonemapPower = std::clamp(drawInfo.pTonemappingParams->tonemapPower, 0.0f, 1.0f);
-        sky.tonemapType = std::min(drawInfo.pTonemappingParams->tonemapType, 4u);
+        sky.tonemapType = std::min(drawInfo.pTonemappingParams->tonemapType, uint32_t(QR_TONEMAP_MODE_MAX));
         sky.exposureParams = *drawInfo.pTonemappingParams;
     }
     SyncFrameHdrDisplayState(swapchain.get(), amdFsr.get(), sky);
@@ -2438,6 +2553,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     GpuParticleFrameBuilder::Build(*this, globalUniform, drawInfo.renderUiOnly != 0,
                                    !drawInfo.disableRayTracedGeometry, particleFrame);
     sky.surfaceStains = particleFrame.stains;
+    sky.liquidWaves = particleFrame.liquidWaves;
     sky.gpuParticles = particleFrame.inputs;
 
     sky.renderResolution = &renderResolution;
@@ -2445,8 +2561,11 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     sky.cameraFar = drawInfo.cameraFar;
     sky.fovYRadians = drawInfo.fovYRadians;
 
+    ScreenLiquids::FrameOutput managedScreenLiquids = {};
     sky.postEffectParams = drawInfo.postEffectParams;
     sky.postEffectFrameId = frameId;
+    ResolveManagedScreenLiquids(drawInfo, globalUniform, sky.upscaledWidth, sky.upscaledHeight,
+                                sky.postEffectParams, managedScreenLiquids);
     PopulateDistortionAndOpticalInputs(distortionUploadMutex, frameDistortions,
                                        convertedDistortions, *globalUniform, sky);
 
@@ -2672,6 +2791,16 @@ void VulkanDevice::UpdateFrameStatsAndResolution(const QrDrawFrameInfo &drawInfo
     }
 }
 
+void VulkanDevice::RecordHostWorldUp(const QrFloat3D &worldUp)
+{
+    if (!Utils::IsAlmostZero(worldUp))
+    {
+        std::lock_guard<std::mutex> lock(gpuParticleMutex);
+        std::copy_n(worldUp.data, 3, lastHostWorldUp);
+        hasHostWorldUp = true;
+    }
+}
+
 void VulkanDevice::DrawFrame(const QrDrawFrameInfo *drawInfo)
 {
     if (!currentFrameState.WasFrameStarted())
@@ -2685,6 +2814,8 @@ void VulkanDevice::DrawFrame(const QrDrawFrameInfo *drawInfo)
     }
 
     LockSpatialFrame();
+
+    RecordHostWorldUp(drawInfo->worldUpVector);
 
     SpatialFrameDrawStorage storage;
 
@@ -2890,6 +3021,9 @@ void VulkanDevice::GetFrameStatsEx(QrFrameStats *pStats) const
     {
         rhiAccelStructs->GetDynamicFrameCounters(&pStats->dynamicBlasBuilds, &pStats->dynamicBlasRecreations,
                                                  &pStats->dynamicBlasCreateMs);
+        rhiAccelStructs->GetStaticFrameCounters(&pStats->staticWorldRebuilds, &pStats->staticMovableRebuilds,
+                                                &pStats->staticMovableRefits, &pStats->instancedMeshCount,
+                                                &pStats->instancedInstanceCount, &pStats->tlasRecreations);
 
         uint32_t filterCount = 0;
         const rhi::RhiAccelStructs::DynamicFilterCounters *filters =
@@ -3021,6 +3155,27 @@ QrResult VulkanDevice::SetGpuFrameHooks(const QrayGpuFrameHooks *pHooks)
     return QR_SUCCESS;
 }
 
+bool VulkanDevice::GetDepthNdcImageHandles(uint32_t frameIndex,
+                                           gpu::DepthNdcImageInfo &outInfo) const
+{
+    outInfo = {};
+
+    if (framebuffers == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return false;
+    }
+
+    const std::tuple<VkImage, VkImageView, VkFormat> handles =
+        framebuffers->GetImageHandles(FB_IMAGE_INDEX_DEPTH_NDC, frameIndex);
+    outInfo.image = std::get<0>(handles);
+    outInfo.view = std::get<1>(handles);
+    outInfo.format = std::get<2>(handles);
+    outInfo.width = renderResolution.Width();
+    outInfo.height = renderResolution.Height();
+    return outInfo.image != VK_NULL_HANDLE && outInfo.view != VK_NULL_HANDLE &&
+           outInfo.format != VK_FORMAT_UNDEFINED && outInfo.width > 0 && outInfo.height > 0;
+}
+
 static uint64_t UploadNowNs()
 {
     return static_cast<uint64_t>(
@@ -3110,6 +3265,23 @@ void VulkanDevice::SetDynamicShapeRefit(bool enable)
     if (rhiAccelStructs != nullptr)
     {
         rhiAccelStructs->SetShapeRefit(enable);
+    }
+}
+
+void VulkanDevice::SetMovableBlasRefit(bool enable)
+{
+    if (rhiAccelStructs != nullptr)
+    {
+        rhiAccelStructs->SetStaticMovableRefit(enable);
+    }
+}
+
+void VulkanDevice::ResetInstancedMeshes()
+{
+    std::lock_guard<std::mutex> geometryLock(geometryUploadMutex);
+    if (scene != nullptr)
+    {
+        scene->ResetInstancedMeshes();
     }
 }
 
@@ -3221,12 +3393,11 @@ static void ValidateGeometryFlagsAndPortal(const QrGeometryUploadInfo &info, boo
     }
 }
 
-void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
+namespace
 {
-    statsApiCallsGeometry.fetch_add(1, std::memory_order_relaxed);
 
-    using namespace std::string_literals;
-
+void ValidateGeometryUploadArgs(const QrGeometryUploadInfo *uploadInfo, bool allowGeometryWithSkyFlag)
+{
     if (uploadInfo == nullptr)
     {
         throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
@@ -3237,8 +3408,7 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
         throw QrException(QR_WRONG_ARGUMENT, "Incorrect vertex data");
     }
 
-    if ((uploadInfo->pIndices == nullptr && uploadInfo->indexCount != 0) ||
-        (uploadInfo->pIndices != nullptr && uploadInfo->indexCount == 0))
+    if ((uploadInfo->pIndices == nullptr) != (uploadInfo->indexCount == 0))
     {
         throw QrException(QR_WRONG_ARGUMENT, "Incorrect index data");
     }
@@ -3251,6 +3421,191 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
     }
 
     ValidateGeometryFlagsAndPortal(*uploadInfo, allowGeometryWithSkyFlag);
+}
+
+void ValidateRasterizedPipelineStates(const QrRasterizedGeometryUploadInfo &info)
+{
+    const uint32_t particleFlags =
+        QR_RASTERIZED_GEOMETRY_STATE_PARTICLE | QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+    const bool isDepthOnly = (info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0;
+
+    if (info.renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT &&
+        (info.pipelineState &
+         (QR_RASTERIZED_GEOMETRY_STATE_SMOKE | particleFlags | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY)) != 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT,
+                          "Depth-only, smoke and particle states are only valid for DEFAULT rasterized geometry");
+    }
+
+    if ((info.pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0 &&
+        (info.pipelineState & particleFlags) != 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT,
+                          "SMOKE and PARTICLE raster states are mutually exclusive");
+    }
+
+    if (isDepthOnly &&
+        (info.pipelineState & (QR_RASTERIZED_GEOMETRY_STATE_SMOKE | particleFlags)) != 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT,
+                          "DEPTH_ONLY is mutually exclusive with SMOKE and PARTICLE raster states");
+    }
+
+    const uint32_t depthFlags =
+        QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE;
+    if (info.renderType == QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN &&
+        (info.pipelineState & depthFlags) != 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "SWAPCHAIN rasterized geometry cannot use depth state");
+    }
+}
+
+void ValidateRasterizedUploadArgs(const QrRasterizedGeometryUploadInfo *pUploadInfo)
+{
+    if (pUploadInfo == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    if (pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT &&
+        pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN &&
+        pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SKY)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Incorrect render type of rasterized geometry");
+    }
+
+    if (pUploadInfo->pVertices == nullptr || pUploadInfo->vertexCount == 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Vertex data / count is null");
+    }
+
+    const bool hasIndices = pUploadInfo->pIndices != nullptr;
+    const bool hasIndexCount = pUploadInfo->indexCount != 0;
+    if (hasIndices != hasIndexCount)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Index data / count must be both not null or null");
+    }
+
+    ValidateRasterizedPipelineStates(*pUploadInfo);
+}
+
+} // namespace
+
+bool VulkanDevice::TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding)
+{
+    using namespace std::string_literals;
+
+    if (uploadInfo.instancedMeshKey == 0 ||
+        uploadInfo.geomType != QR_GEOMETRY_TYPE_DYNAMIC ||
+        (uploadInfo.flags & QR_GEOMETRY_UPLOAD_TEXCOORD_TRANSFORM_BIT) != 0 ||
+        reversesWinding ||
+        ShouldSmoothWaterGeometry(uploadInfo))
+    {
+        return false;
+    }
+
+    const uint32_t frameIndex = currentFrameState.GetFrameIndex();
+    const std::array<MaterialTextures, 3> layerMaterials =
+        scene->GetASManager()->ResolveLayerMaterials(uploadInfo.geomMaterial);
+
+    QrGeometryUploadInfo hitInfo = uploadInfo;
+    if (!spatialFrame.IsIdentity())
+    {
+        hitInfo.transform = SpatialTransform(spatialFrame, uploadInfo.transform);
+    }
+
+    ASManager::InstancedGeometryReservation reservation = {};
+    const QrGeometryUploadInfo *resolvedInfo = &hitInfo;
+    QrGeometryUploadInfo missInfo = {};
+
+    {
+        UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
+
+        if (scene->DoesUniqueIDExist(uploadInfo.uniqueID))
+        {
+            if (scene->DoesDynamicUniqueIDExist(uploadInfo.uniqueID))
+            {
+                return true;
+            }
+            throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(uploadInfo.uniqueID) + " already exists");
+        }
+
+        LockSpatialFrame();
+
+        if (!scene->TryReserveInstancedUpload(frameIndex, hitInfo, false, reservation))
+        {
+            missInfo = !spatialFrame.IsIdentity() ? spatialFrame.Geometry(uploadInfo) : uploadInfo;
+            if (!scene->TryReserveInstancedUpload(frameIndex, missInfo, true, reservation))
+            {
+                return false;
+            }
+            resolvedInfo = &missInfo;
+        }
+    }
+
+    scene->PopulateInstancedUpload(frameIndex, *resolvedInfo, layerMaterials, reservation);
+    return true;
+}
+
+void VulkanDevice::UploadDynamicGeometryPrepared(const QrGeometryUploadInfo &info,
+                                                 const float localMin[3],
+                                                 const float localMax[3],
+                                                 bool localInit,
+                                                 bool waterNormalsPreSmoothed)
+{
+    using namespace std::string_literals;
+
+    Scene::DynamicUploadBounds dynamicBounds = {};
+    dynamicBounds.localInit = localInit;
+    std::memcpy(dynamicBounds.localMin, localMin, sizeof(dynamicBounds.localMin));
+    std::memcpy(dynamicBounds.localMax, localMax, sizeof(dynamicBounds.localMax));
+
+    const VertexCollectorFilterTypeFlags geomFlags = VertexCollectorFilterTypeFlags_GetForGeometry(info);
+    if (VertexCollector::ShouldTrackLocalBounds(geomFlags) && info.vertexCount != 0u)
+    {
+        dynamicBounds.localDirtyBounds = rhi::ComputeDynamicDirtyLocalBounds(info.pVertices, info.vertexCount);
+    }
+
+    const std::array<MaterialTextures, 3> layerMaterials =
+        scene->GetASManager()->ResolveLayerMaterials(info.geomMaterial);
+    const uint32_t frameIndex = currentFrameState.GetFrameIndex();
+
+    DynamicGeometryReservation reservation = {};
+    {
+        UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
+
+        if (scene->DoesUniqueIDExist(info.uniqueID))
+        {
+            if (scene->DoesDynamicUniqueIDExist(info.uniqueID))
+            {
+                return;
+            }
+            throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(info.uniqueID) + " already exists");
+        }
+
+        LockSpatialFrame();
+
+        if (!scene->TryReserveDynamicUpload(frameIndex, info, dynamicBounds, reservation))
+        {
+            return;
+        }
+    }
+
+    scene->PopulateDynamicUpload(frameIndex, info, layerMaterials, reservation, waterNormalsPreSmoothed);
+}
+
+void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
+{
+    statsApiCallsGeometry.fetch_add(1, std::memory_order_relaxed);
+    ValidateGeometryUploadArgs(uploadInfo, allowGeometryWithSkyFlag);
+
+    using namespace std::string_literals;
+
+    const bool reversesWinding = spatialFrame.ReversesWinding(uploadInfo->transform);
+    if (TryUploadInstancedGeometry(*uploadInfo, reversesWinding))
+    {
+        return;
+    }
 
     QrGeometryUploadInfo converted = *uploadInfo;
     thread_local std::vector<uint32_t> convertedIndices;
@@ -3260,8 +3615,6 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
     {
         converted = spatialFrame.Geometry(*uploadInfo);
     }
-
-    const bool reversesWinding = spatialFrame.ReversesWinding(uploadInfo->transform);
 
     if (reversesWinding)
     {
@@ -3305,15 +3658,16 @@ void VulkanDevice::UploadGeometry(const QrGeometryUploadInfo *uploadInfo)
 
     const bool waterNormalsPreSmoothed = PreparePreLockWaterSmoothing(uploadInfo, converted, convertedVertices);
 
+    if (uploadInfo->geomType == QR_GEOMETRY_TYPE_DYNAMIC)
+    {
+        UploadDynamicGeometryPrepared(*uploadInfo, localMin, localMax, localInit, waterNormalsPreSmoothed);
+        return;
+    }
+
     UploadLockScope geometryLock(*this, geometryUploadMutex, g_uploadLane);
 
     if (scene->DoesUniqueIDExist(uploadInfo->uniqueID))
     {
-        if (uploadInfo->geomType == QR_GEOMETRY_TYPE_DYNAMIC && scene->DoesDynamicUniqueIDExist(uploadInfo->uniqueID))
-        {
-            return;
-        }
-
         throw QrException(QR_WRONG_ARGUMENT, "Geometry with ID="s + std::to_string(uploadInfo->uniqueID) + " already exists");
     }
 
@@ -3370,56 +3724,8 @@ void VulkanDevice::UpdateGeometryTexCoords(const QrUpdateTexCoordsInfo *updateIn
 void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo *pUploadInfo,
                                                 const float *pViewProjection, const QrViewport *pViewport)
 {
-    UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
     statsApiCallsRasterized.fetch_add(1, std::memory_order_relaxed);
-
-    if (pUploadInfo == nullptr)
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
-    }
-
-    if (pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT &&
-        pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN &&
-        pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SKY)
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "Incorrect render type of rasterized geometry");
-    }
-
-    if (pUploadInfo->pVertices == nullptr || pUploadInfo->vertexCount == 0)
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "Vertex data / count is null");
-    }
-
-    if ((pUploadInfo->pIndices == nullptr && pUploadInfo->indexCount != 0) ||
-        (pUploadInfo->pIndices != nullptr && pUploadInfo->indexCount == 0))
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "Index data / count must be both not null or null");
-    }
-
-    const uint32_t particleFlags =
-        QR_RASTERIZED_GEOMETRY_STATE_PARTICLE | QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
-
-    if (pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT &&
-        (pUploadInfo->pipelineState &
-         (QR_RASTERIZED_GEOMETRY_STATE_SMOKE | particleFlags)) != 0)
-    {
-        throw QrException(QR_WRONG_ARGUMENT,
-                          "Smoke and particle states are only valid for DEFAULT rasterized geometry");
-    }
-
-    if ((pUploadInfo->pipelineState & QR_RASTERIZED_GEOMETRY_STATE_SMOKE) != 0 &&
-        (pUploadInfo->pipelineState & particleFlags) != 0)
-    {
-        throw QrException(QR_WRONG_ARGUMENT,
-                          "SMOKE and PARTICLE raster states are mutually exclusive");
-    }
-
-    if (pUploadInfo->renderType == QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN &&
-        (pUploadInfo->pipelineState &
-         (QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE)) != 0)
-    {
-        throw QrException(QR_WRONG_ARGUMENT, "SWAPCHAIN rasterized geometry cannot use depth state");
-    }
+    ValidateRasterizedUploadArgs(pUploadInfo);
 
     // An upload outside a started frame cannot be drawn -- the collector is
     // reset when the next frame starts -- so it is dropped here instead of
@@ -3427,12 +3733,16 @@ void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo
     // and with it any draw producing uploads, running).
     if (!currentFrameState.WasFrameStarted())
     {
-        if (!printedRasterUploadWithoutFrame)
+        UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
+        if (!currentFrameState.WasFrameStarted())
         {
-            printedRasterUploadWithoutFrame = true;
-            Print("RHI: rasterized geometry uploaded outside a frame was dropped; the renderer is not drawing (minimized?)");
+            if (!printedRasterUploadWithoutFrame)
+            {
+                printedRasterUploadWithoutFrame = true;
+                Print("RHI: rasterized geometry uploaded outside a frame was dropped; the renderer is not drawing (minimized?)");
+            }
+            return;
         }
-        return;
     }
 
     if (pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN)
@@ -3444,6 +3754,8 @@ void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo
     float convertedViewProjection[16] = {};
     thread_local std::vector<QrVertex> convertedVertices;
     thread_local std::vector<uint32_t> convertedIndices;
+    convertedVertices.clear();
+    convertedIndices.clear();
 
     const bool spatialRenderType =
         pUploadInfo->renderType != QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SWAPCHAIN;
@@ -3519,6 +3831,12 @@ void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo
         pUploadInfo = &converted;
     }
 
+    UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
+    if (!currentFrameState.WasFrameStarted())
+    {
+        return;
+    }
+
     if (!rasterizedDataCollector->AddGeometry(currentFrameState.GetFrameIndex(), *pUploadInfo, pViewProjection, pViewport))
     {
         if (!printedRasterOverflow)
@@ -3531,8 +3849,7 @@ void VulkanDevice::UploadRasterizedGeometry(const QrRasterizedGeometryUploadInfo
 
 QrResult VulkanDevice::UploadParticles(const QrParticleUploadInfo *pUploadInfo)
 {
-    UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
-    statsApiCallsRasterized++;
+    statsApiCallsRasterized.fetch_add(1, std::memory_order_relaxed);
 
     if (pUploadInfo == nullptr)
     {
@@ -3544,20 +3861,31 @@ QrResult VulkanDevice::UploadParticles(const QrParticleUploadInfo *pUploadInfo)
         throw QrException(QR_WRONG_ARGUMENT, "Particle point data / count is null");
     }
 
+    if ((pUploadInfo->pipelineState & QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY) != 0)
+    {
+        throw QrException(QR_WRONG_ARGUMENT,
+                          "DEPTH_ONLY is not valid for particle point uploads");
+    }
+
     if (!currentFrameState.WasFrameStarted())
     {
-        if (!printedRasterUploadWithoutFrame)
+        UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
+        if (!currentFrameState.WasFrameStarted())
         {
-            printedRasterUploadWithoutFrame = true;
-            Print("RHI: particle points uploaded outside a frame were dropped; the renderer is not drawing (minimized?)");
+            if (!printedRasterUploadWithoutFrame)
+            {
+                printedRasterUploadWithoutFrame = true;
+                Print("RHI: particle points uploaded outside a frame were dropped; the renderer is not drawing (minimized?)");
+            }
+            return QR_SUCCESS;
         }
-        return QR_SUCCESS;
     }
 
     LockSpatialFrame();
 
     QrParticleUploadInfo converted = *pUploadInfo;
     thread_local std::vector<QrParticlePoint> convertedPoints;
+    convertedPoints.clear();
 
     if (!spatialFrame.IsIdentity())
     {
@@ -3572,6 +3900,12 @@ QrResult VulkanDevice::UploadParticles(const QrParticleUploadInfo *pUploadInfo)
         converted.viewRight = SpatialDirection(spatialFrame, pUploadInfo->viewRight);
         converted.viewUp = SpatialDirection(spatialFrame, pUploadInfo->viewUp);
         pUploadInfo = &converted;
+    }
+
+    UploadLockScope rasterLock(*this, rasterUploadMutex, g_uploadLane);
+    if (!currentFrameState.WasFrameStarted())
+    {
+        return QR_SUCCESS;
     }
 
     if (!rasterizedDataCollector->AddParticles(currentFrameState.GetFrameIndex(), *pUploadInfo))
@@ -3629,10 +3963,38 @@ void VulkanDevice::UploadPortal(const QrPortalUploadInfo *pUploadInfo)
     portalList->Upload(currentFrameState.GetFrameIndex(), *pUploadInfo);
 }
 
+void VulkanDevice::ResolveSceneUp(float outUp[3])
+{
+    LockSpatialFrame();
+    if (!spatialFrame.IsIdentity())
+    {
+        outUp[0] = 0.0f;
+        outUp[1] = 0.0f;
+        outUp[2] = 1.0f;
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    if (hasHostWorldUp)
+    {
+        outUp[0] = lastHostWorldUp[0];
+        outUp[1] = lastHostWorldUp[1];
+        outUp[2] = lastHostWorldUp[2];
+    }
+    else
+    {
+        outUp[0] = 0.0f;
+        outUp[1] = 0.0f;
+        outUp[2] = 1.0f;
+    }
+}
+
 void VulkanDevice::SubmitStaticGeometries()
 {
+    float sceneUp[3] = { 0.0f, 0.0f, 1.0f };
+    ResolveSceneUp(sceneUp);
     std::lock_guard<std::mutex> geometryLock(geometryUploadMutex);
-    scene->SubmitStatic();
+    scene->SubmitStatic(sceneUp);
 }
 
 void VulkanDevice::StartNewStaticScene()
@@ -3642,6 +4004,14 @@ void VulkanDevice::StartNewStaticScene()
     scene->StartNewStatic();
     NotifyGpuParticlesStaticSceneChanged();
     ClearSurfaceStains();
+    {
+        std::lock_guard<std::mutex> lock(gpuParticleMutex);
+        pendingLiquidWaveImpulses.clear();
+    }
+    if (rhiLiquidWavePass != nullptr)
+    {
+        rhiLiquidWavePass->RequestClear();
+    }
 }
 
 void VulkanDevice::UploadDirectionalLight(const QrDirectionalLightUploadInfo *pLightInfo)
@@ -3912,6 +4282,20 @@ void VulkanDevice::GetIdTech8GpuTimings(QrIdTech8GpuTimings *pTimings) const
     }
 }
 
+void VulkanDevice::GetComposePostGpuTimings(QrComposePostGpuTimings *pTimings) const
+{
+    if (pTimings == nullptr)
+    {
+        throw QrException(QR_WRONG_ARGUMENT, "Argument is null");
+    }
+
+    *pTimings = {};
+    if (nvrhiFrameSkeleton != nullptr)
+    {
+        nvrhiFrameSkeleton->FillComposePostGpuTimings(*pTimings);
+    }
+}
+
 void VulkanDevice::GetLightMemoryDiagnostics(LightMemoryDiagnostics &outDiagnostics) const
 {
     outDiagnostics = {};
@@ -4023,6 +4407,103 @@ QrResult VulkanDevice::SpawnParticleBurst(const QrParticleBurstInfo *pBurstInfo)
     return QR_SUCCESS;
 }
 
+QrResult VulkanDevice::SpawnLiquidSplash(const QrLiquidSplashInfo *pSplashInfo)
+{
+    if (pSplashInfo == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    if (pSplashInfo->medium != QR_PARTICLE_MEDIUM_WATER &&
+        pSplashInfo->medium != QR_PARTICLE_MEDIUM_SLIME &&
+        pSplashInfo->medium != QR_PARTICLE_MEDIUM_LAVA)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    LockSpatialFrame();
+    QrFloat3D hostUp = spatialFrame.SceneUpInHost();
+    {
+        std::lock_guard<std::mutex> lock(gpuParticleMutex);
+        if (hasHostWorldUp)
+        {
+            std::copy_n(lastHostWorldUp, 3, hostUp.data);
+        }
+    }
+
+    QrParticleBurstInfo bursts[4] = {};
+    const uint32_t burstCount = qrBuildLiquidSplashBursts(pSplashInfo, &hostUp, 4u, bursts);
+    if (burstCount == 0u)
+    {
+        return QR_SUCCESS;
+    }
+
+    const uint32_t clampedCount = std::min(burstCount, 4u);
+    for (uint32_t i = 0; i < clampedCount; i++)
+    {
+        bursts[i] = spatialFrame.ParticleBurst(bursts[i]);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(gpuParticleMutex);
+        for (uint32_t i = 0; i < clampedCount; i++)
+        {
+            pendingParticleBursts.push_back(bursts[i]);
+            pendingParticleBurstTextureIndices.push_back(0u);
+        }
+    }
+
+    if ((pSplashInfo->flags & QR_LIQUID_SPLASH_DISABLE_WAVES_BIT) == 0u)
+    {
+        const float sizeScale =
+            pSplashInfo->sizeScale > 0.0f ? std::clamp(pSplashInfo->sizeScale, 0.2f, 4.0f) : 1.0f;
+        const float energy =
+            pSplashInfo->impactEnergy > 0.0f ? std::clamp(pSplashInfo->impactEnergy, 0.1f, 8.0f) : 1.0f;
+
+        QrLiquidWaveImpulseInfo wave = {};
+        wave.position = spatialFrame.Point(pSplashInfo->origin);
+        wave.velocity = spatialFrame.Point(pSplashInfo->velocity);
+        const bool isLava = (pSplashInfo->medium == QR_PARTICLE_MEDIUM_LAVA);
+        if (isLava)
+        {
+            wave.radius = std::clamp(0.65f * std::max(sizeScale, 0.85f), 0.52f, 1.85f);
+            wave.strength = std::clamp(
+                2.20f * std::sqrt(energy) * std::pow(std::max(sizeScale, 0.70f), 0.25f), 1.35f, 3.60f);
+        }
+        else
+        {
+            wave.radius = std::clamp(0.36f * sizeScale, 0.24f, 1.40f);
+            wave.strength = std::clamp(0.90f * std::sqrt(energy) * std::pow(sizeScale, 0.35f), 0.30f, 2.50f);
+        }
+        wave.medium = pSplashInfo->medium;
+        wave.flags = QR_LIQUID_WAVE_IMPULSE_RING_BIT;
+
+        std::lock_guard<std::mutex> lock(gpuParticleMutex);
+        if (pendingLiquidWaveImpulses.size() < 128u)
+        {
+            pendingLiquidWaveImpulses.push_back(wave);
+        }
+    }
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::AddLiquidWaveImpulse(const QrLiquidWaveImpulseInfo *pImpulseInfo)
+{
+    if (pImpulseInfo == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    LockSpatialFrame();
+    const QrLiquidWaveImpulseInfo converted = spatialFrame.LiquidWaveImpulse(*pImpulseInfo);
+
+    std::lock_guard<std::mutex> lock(gpuParticleMutex);
+    if (pendingLiquidWaveImpulses.size() < 128u)
+    {
+        pendingLiquidWaveImpulses.push_back(converted);
+    }
+    return QR_SUCCESS;
+}
+
 QrResult VulkanDevice::UploadParticleEmitters(uint32_t count, const QrParticleEmitterInfo *pEmitters)
 {
     if (count > 0u && pEmitters == nullptr)
@@ -4090,6 +4571,21 @@ QrResult VulkanDevice::ResetGpuParticles()
     if (rhiGpuParticlePass != nullptr)
     {
         rhiGpuParticlePass->RequestReset();
+    }
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::ConsumeGpuParticleScreenHits(QrGpuParticleScreenHits *pOutHits)
+{
+    if (pOutHits == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    pOutHits->bloodHits = 0u;
+    pOutHits->acidHits = 0u;
+    if (rhiGpuParticlePass != nullptr)
+    {
+        rhiGpuParticlePass->ConsumeScreenHits(pOutHits->bloodHits, pOutHits->acidHits);
     }
     return QR_SUCCESS;
 }
@@ -4298,6 +4794,107 @@ void VulkanDevice::UploadDistortions(uint32_t count, const QrDistortionPrimitive
     {
         frameDistortions.push_back(SpatialDistortionPrimitive(spatialFrame, pPrimitives[i]));
     }
+}
+
+void VulkanDevice::ResolveManagedScreenLiquids(const QrDrawFrameInfo &drawInfo,
+                                               const ShGlobalUniform *globalUniform,
+                                               uint32_t upscaledWidth,
+                                               uint32_t upscaledHeight,
+                                               QrDrawFramePostEffectsParams &outPostEffectParams,
+                                               ScreenLiquids::FrameOutput &outStorage)
+{
+    if (drawInfo.renderUiOnly != 0 || drawInfo.postEffectParams.pScreenLiquids == nullptr)
+    {
+        return;
+    }
+
+    ScreenLiquids::FrameInput in{};
+    in.config = *drawInfo.postEffectParams.pScreenLiquids;
+    in.cameraMedia = (drawInfo.pReflectRefractParams != nullptr)
+                         ? drawInfo.pReflectRefractParams->typeOfMediaAroundCamera
+                         : QR_MEDIA_TYPE_VACUUM;
+    if (globalUniform != nullptr)
+    {
+        ScreenLiquids::ComputeScreenGravityFromInvView(
+            globalUniform->invView, globalUniform->worldUpVector, in.gravX, in.gravY);
+    }
+    in.aspect = (upscaledHeight > 0u)
+                    ? (static_cast<float>(upscaledWidth) / static_cast<float>(upscaledHeight))
+                    : (16.0f / 9.0f);
+    in.currentTime = drawInfo.currentTime;
+
+    if ((in.config.flags & QR_SCREEN_LIQUIDS_DISABLE_GPU_PARTICLE_HITS_BIT) == 0u &&
+        rhiGpuParticlePass != nullptr)
+    {
+        rhiGpuParticlePass->ConsumeScreenHits(in.gpuBloodHits, in.gpuAcidHits);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(screenLiquidsMutex);
+        screenLiquids.StepFrame(in, outStorage);
+    }
+
+    if (outPostEffectParams.pWaterDrops == nullptr && outStorage.water.isActive != 0)
+    {
+        outPostEffectParams.pWaterDrops = &outStorage.water;
+    }
+    if (outPostEffectParams.pAcidDrops == nullptr && outStorage.acidEmerge.isActive != 0)
+    {
+        outPostEffectParams.pAcidDrops = &outStorage.acidEmerge;
+    }
+    if (outPostEffectParams.pScreenDrops == nullptr && outStorage.screenDrops.isActive != 0)
+    {
+        outPostEffectParams.pScreenDrops = &outStorage.screenDrops;
+    }
+}
+
+QrResult VulkanDevice::AddScreenLiquidSplash(const QrScreenLiquidSplashInfo *pSplashInfo)
+{
+    if (pSplashInfo == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+    if (pSplashInfo->kind != QR_SCREEN_LIQUID_DROP_BLOOD &&
+        pSplashInfo->kind != QR_SCREEN_LIQUID_DROP_ACID)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    std::lock_guard<std::mutex> lock(screenLiquidsMutex);
+    screenLiquids.QueueSplash(*pSplashInfo);
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::TriggerScreenLiquidEmerge(QrScreenLiquidEmergeKind kind)
+{
+    if (kind != QR_SCREEN_LIQUID_EMERGE_WATER &&
+        kind != QR_SCREEN_LIQUID_EMERGE_ACID)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    std::lock_guard<std::mutex> lock(screenLiquidsMutex);
+    screenLiquids.QueueEmerge(kind);
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::ResetScreenLiquids()
+{
+    std::lock_guard<std::mutex> lock(screenLiquidsMutex);
+    screenLiquids.Reset();
+    return QR_SUCCESS;
+}
+
+QrResult VulkanDevice::GetScreenLiquidsStatus(QrScreenLiquidsStatus *pOutStatus) const
+{
+    if (pOutStatus == nullptr)
+    {
+        return QR_WRONG_ARGUMENT;
+    }
+
+    std::lock_guard<std::mutex> lock(screenLiquidsMutex);
+    *pOutStatus = screenLiquids.GetStatus();
+    return QR_SUCCESS;
 }
 
 void VulkanDevice::CreateMaterial(const QrMaterialCreateInfo *createInfo, QrMaterial *result)

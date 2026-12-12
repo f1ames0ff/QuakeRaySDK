@@ -325,6 +325,96 @@ bool q2SampleTransparencyFroxelSh(const float3 position,
     return true;
 }
 
+// Fast L0-only trilinear froxel lookup for isotropic fog in-scatter (reads 3 floats per corner
+// instead of all 12 L0+L1 SH coefficients), preserving the invalid-probe renormalization contract.
+bool q2SampleTransparencyFroxelL0FromUvw(const float3 uvw,
+                                         out float3 outSh0, out float outEdgeFade)
+{
+    outSh0 = (float3)0.0;
+    outEdgeFade = 0.0;
+
+    if (!(globalUniform.lightVolumeParams.x > 0.5))
+    {
+        return false;
+    }
+
+    const uint3 dim = q2TransparencyFroxelDim();
+    if (any(dim < uint3(2u, 2u, 2u)))
+    {
+        return false;
+    }
+
+    if (any(!isfinite(uvw)) || any(uvw < 0.0) || any(uvw > 1.0))
+    {
+        return false;
+    }
+
+    const float3 index = uvw * float3(dim) - float3(0.5, 0.5, 0.5);
+    int3 base;
+    float3 frac;
+
+    for (uint axis = 0u; axis < 3u; axis++)
+    {
+        const float value = floor(index[axis]);
+        base[axis] = clamp(int(value), 0, int(dim[axis]) - 2);
+        frac[axis] = clamp(index[axis] - float(base[axis]), 0.0, 1.0);
+    }
+
+    float validWeight = 0.0;
+    const uint strideZ = dim.y * dim.x;
+    const uint baseIdx = uint(base.z) * strideZ + uint(base.y) * dim.x + uint(base.x);
+
+    for (uint dz = 0u; dz < 2u; dz++)
+    {
+        const float wz = dz ? frac.z : (1.0 - frac.z);
+        for (uint dy = 0u; dy < 2u; dy++)
+        {
+            const float wyz = wz * (dy ? frac.y : (1.0 - frac.y));
+            const uint rowIdx = baseIdx + dz * strideZ + dy * dim.x;
+            for (uint dx = 0u; dx < 2u; dx++)
+            {
+                const float w = wyz * (dx ? frac.x : (1.0 - frac.x));
+                const uint probeIndex = rowIdx + dx;
+                const float3 sh0 = float3(transparencyFroxels[probeIndex].sh[0][0],
+                                          transparencyFroxels[probeIndex].sh[0][1],
+                                          transparencyFroxels[probeIndex].sh[0][2]);
+
+                if (!isfinite(sh0.x) || sh0.x < 0.0)
+                {
+                    continue;
+                }
+
+                validWeight += w;
+                outSh0 += sh0 * w;
+            }
+        }
+    }
+
+    if (!(validWeight > 1e-6))
+    {
+        return false;
+    }
+
+    outSh0 *= (1.0 / validWeight);
+    outEdgeFade = q2TransparencyFroxelEdgeFade(uvw);
+    return true;
+}
+
+bool q2SampleTransparencyFroxelL0(const float3 position,
+                                  out float3 outSh0, out float outEdgeFade)
+{
+    outSh0 = (float3)0.0;
+    outEdgeFade = 0.0;
+
+    float3 uvw;
+    if (!q2TransparencyFroxelWorldToUvw(position, uvw))
+    {
+        return false;
+    }
+
+    return q2SampleTransparencyFroxelL0FromUvw(uvw, outSh0, outEdgeFade);
+}
+
 bool q2SampleTransparencyFroxel(const float3 position, const float3 normal,
                                 out float3 outRgb, out float outEdgeFade)
 {

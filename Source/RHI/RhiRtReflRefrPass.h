@@ -27,6 +27,7 @@
 #include "../VolumetricSmoke.h"
 
 #include "RhiRtPrimaryPass.h"
+#include "RhiLiquidWaveBinding.h"
 #include "RhiSurfaceStainBinding.h"
 
 namespace qray
@@ -312,6 +313,18 @@ public:
         surfaceStainBinding.SetResources(pCounters, pHashTable, pAlbedo, pSurface, pSampler);
     }
 
+    void SetLiquidWaves(nvrhi::IBuffer *pCounters,
+                        nvrhi::IBuffer *pHashTable,
+                        nvrhi::IBuffer *pTileMeta,
+                        nvrhi::ITexture *pAtlas0,
+                        nvrhi::ITexture *pAtlas1,
+                        nvrhi::ISampler *pSampler)
+    {
+        liquidWaveBinding.SetResources(pCounters, pHashTable, pTileMeta, pAtlas0, pAtlas1, pSampler);
+    }
+
+    void SetLiquidWaveActiveAtlas(uint32_t idx) { liquidWaveActiveAtlas = idx & 1u; }
+
     // One call per frame, on the frame context's open command list of 'frameIndex', after
     // RhiRtPrimaryPass::Render and the input side of the god rays, before the reflected-segment
     // god-rays dispatch and the compose chain's gradient reproject. The caller applies the legacy
@@ -385,6 +398,8 @@ public:
 
 private:
     rhi::RhiSurfaceStainBinding surfaceStainBinding;
+    rhi::RhiLiquidWaveBinding liquidWaveBinding;
+    uint32_t liquidWaveActiveAtlas = 0u;
 
     // One entry per engine frame slot: every framebuffer image is a per-slot (swapped) image and
     // the vertex-data buffers are the slot's RHI copies, so neither the sets over them can be

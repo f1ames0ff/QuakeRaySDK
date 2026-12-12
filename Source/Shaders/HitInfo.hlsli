@@ -848,7 +848,10 @@ ShHitInfo getHitInfoBounce(
         const float4 vc1 = unpackLittleEndianUintColor(tr.vertexColors[1]);
         const float4 vc2 = unpackLittleEndianUintColor(tr.vertexColors[2]);
         const float4 vc  = vc0 * baryCoords.x + vc1 * baryCoords.y + vc2 * baryCoords.z;
-        h.vertexEmission = (vc.rgb * vc.rgb) * vc.a;
+        const float  w   = smoothstep(0.48f, 1.0f, vc.a);
+        const float  w2  = w * w;
+        const float3 coolTint = float3(1.0f, w2, w2 * w);
+        h.vertexEmission = (vc.rgb * vc.rgb) * (w2 * coolTint);
     }
 
 
@@ -957,7 +960,11 @@ ShHitInfo getHitInfoBounce(
 
     const uint decalCustomFlag =
         ((tr.portalIndex & uint(PORTAL_FLAG_RECEIVE_DECALS)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DECALS) : 0u;
-    h.instCustomIndex = uint(instCustomIndex) | decalCustomFlag;
+    const uint directDynamicFlag =
+        ((uint(instCustomIndex) & uint(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) : 0u;
+    const uint movableCustomFlag =
+        ((tr.geometryInstanceFlags & GEOM_INST_FLAG_IS_MOVABLE) != 0u) ? SURFACE_FLAG_MOVABLE : 0u;
+    h.instCustomIndex = (uint(instCustomIndex) & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) | directDynamicFlag | decalCustomFlag | movableCustomFlag;
     h.geometryInstanceFlags = tr.geometryInstanceFlags;
     h.portalIndex = tr.portalIndex & uint(PORTAL_INDEX_MASK);
 
@@ -984,7 +991,7 @@ void getPayloadWorldPosAndNormalWithFacingCluster(
     unpackInstanceIdAndCustomIndex(pl.instIdAndIndex, instanceId, instCustomIndex);
     unpackGeometryAndPrimitiveIndex(pl.geomAndPrimIndex, geomIndex, primIndex);
 
-    const int globalGeometryIndex = getGeometryIndex(instanceId, geomIndex);
+    const int globalGeometryIndex = getGeometryIndex(instanceId, instCustomIndex, geomIndex);
     const ShGeometryInstance inst = geometryInstances[globalGeometryIndex];
     const float3x3 positions = getOnlyCurPositions(globalGeometryIndex, instCustomIndex, primIndex);
 

@@ -42,7 +42,7 @@
     #define QR_ENUM_UINT32
 #endif
 
-#define QR_API_VERSION "1.09.0000"
+#define QR_API_VERSION "1.10.0000"
 
 #define QR_SPATIAL_CONVENTION_VERSION 2
 
@@ -496,6 +496,14 @@ typedef struct QrGeometryUploadInfo
     /* Per-material water parameters when QR_GEOMETRY_UPLOAD_WATER_PARAMS_BIT
        is set on water pass-through geometry. */
     QrWaterMaterialParams           waterParams;
+    /* Optional stable non-zero object ID grouping batches of a moving rigid
+       brush/entity for local-space surface stains (0 = static world space or
+       renderer-derived fallback for QR_GEOMETRY_TYPE_STATIC_MOVABLE). */
+    uint32_t                        stainObjectId;
+    /* Optional rigid-mesh cache key (0 = standard per-upload geometry). When
+       non-zero on QR_GEOMETRY_TYPE_DYNAMIC, the renderer caches the mesh into a
+       resident BLAS on first sight and instances it via TLAS transform updates. */
+    uint64_t                        instancedMeshKey;
 } QrGeometryUploadInfo;
 
 typedef struct QrUpdateTransformInfo
@@ -579,6 +587,13 @@ QRAPI QrResult QRCONV qrSetDynamicShapeRefit(
     QrInstance                          qrInstance,
     QrBool32                            enable);
 
+QRAPI QrResult QRCONV qrSetMovableBlasRefit(
+    QrInstance                          qrInstance,
+    QrBool32                            enable);
+
+QRAPI QrResult QRCONV qrResetInstancedMeshes(
+    QrInstance                          qrInstance);
+
 QRAPI QrResult QRCONV qrUploadLockStatsReset(
     QrInstance                          qrInstance);
 
@@ -658,16 +673,20 @@ typedef struct QrRect2D
    occludes later transparent draws. Alpha-tested cutouts that write depth
    are order-independent and belong to the opaque group.
 
-   The raster overlay records DEFAULT world entries first, then DEFAULT
-   entries carrying QR_RASTERIZED_GEOMETRY_STATE_PARTICLE, then the
-   qrUploadParticles points, then DEFAULT entries carrying
-   QR_RASTERIZED_GEOMETRY_STATE_SMOKE. QR_RASTERIZED_GEOMETRY_STATE_PARTICLE
-   selects the lit particle pipeline; QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE
-   alone does not move an unlit sprite out of the world list. If a dedicated
-   particle or smoke pass is unavailable, its entries stay in the world list
-   and keep their upload order. SWAPCHAIN and SKY are recorded by their own
-   passes. Blending is applied in this record order; interleaving uploads
-   across these categories does not survive.
+   The raster overlay records DEFAULT entries carrying
+   QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY first (immediately after the RT depth
+   copy and before all visible overlay draws), then ordinary DEFAULT world
+   entries, then DEFAULT entries carrying QR_RASTERIZED_GEOMETRY_STATE_PARTICLE,
+   then the qrUploadParticles points, then GPU particles, then DEFAULT entries
+   carrying QR_RASTERIZED_GEOMETRY_STATE_SMOKE. DEPTH_ONLY entries do not
+   trigger the raster overlay pass when no visible overlay draws exist in the
+   frame. QR_RASTERIZED_GEOMETRY_STATE_PARTICLE selects the lit particle
+   pipeline; QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE alone does not move an
+   unlit sprite out of the world list. If a dedicated particle or smoke pass is
+   unavailable, its entries stay in the world list and keep their upload order.
+   SWAPCHAIN and SKY are recorded by their own passes. Blending is applied in
+   this record order; interleaving uploads across these categories does not
+   survive.
 
    Supported blending is a source/destination pair from QrBlendFactor with
    an add operation. DST_ALPHA, ONE_MINUS_DST_ALPHA, subtract/min/max and
@@ -691,6 +710,14 @@ typedef enum QrRasterizedGeometryStateFlagBits
     // stand-ins of the classic sprites have to key on a flag the particle uploads always carry.
     QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE    = 128,
     QR_RASTERIZED_GEOMETRY_STATE_TEXCOORD_TRANSFORM = 256,
+    /* Depth-only occluder pass for DEFAULT world raster geometry: writes to the
+       overlay depth buffer with color output disabled and backface culling
+       matching primary RT rays (QrInstanceCreateInfo::rayCullBackFacingTriangles),
+       recorded right after RT depth copy and before all visible overlay draws.
+       Does not trigger the overlay pass on frames with no visible overlay draws.
+       Valid only for DEFAULT and mutually exclusive with SMOKE and
+       PARTICLE/PARTICLE_SPRITE. */
+    QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY         = 512,
 } QrRasterizedGeometryStateFlagBits;
 typedef uint32_t QrRasterizedGeometryStateFlags;
 
@@ -797,6 +824,7 @@ typedef enum QrGpuParticleRenderMode QR_ENUM_UINT32
     QR_GPU_PARTICLE_RENDER_DEBRIS_3D = 3,
     QR_GPU_PARTICLE_RENDER_LIQUID = 4,
     QR_GPU_PARTICLE_RENDER_NAIL_3D = 5,
+    QR_GPU_PARTICLE_RENDER_GLOW_ORB = 6,
 } QrGpuParticleRenderMode;
 
 typedef enum QrGpuParticleFlagBits
@@ -819,6 +847,8 @@ typedef enum QrGpuParticleFlagBits
     QR_GPU_PARTICLE_FLAG_SHATTER_ON_COLLISION_BIT = 1u << 17,
     QR_GPU_PARTICLE_FLAG_SOFT_DEPTH_FADE_BIT = 1u << 18,
     QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT = 1u << 19,
+    QR_GPU_PARTICLE_FLAG_SCREEN_BLOOD_BIT = 1u << 20,
+    QR_GPU_PARTICLE_FLAG_SCREEN_ACID_BIT = 1u << 21,
 } QrGpuParticleFlagBits;
 typedef QrFlags QrGpuParticleFlags;
 
@@ -884,6 +914,7 @@ typedef struct QrParticleBurstInfo
     QrParticleMediumResponse    mediumResponse;
     QrFloat3D                   spawnBoxHalfExtents;    /* meters, axis-aligned half-extents (0 = point/sphere spawn) */
     QrParticleStainParams       stain;
+    float                       coreColorPreserve;      /* 0 = white-hot core (default), 1 = pure saturated core */
 } QrParticleBurstInfo;
 
 typedef struct QrSurfaceStainInfo
@@ -975,6 +1006,16 @@ QRAPI QrResult QRCONV qrUploadParticleEmitters(
 QRAPI QrResult QRCONV qrResetGpuParticles(
     QrInstance                              qrInstance);
 
+typedef struct QrGpuParticleScreenHits
+{
+    uint32_t                                bloodHits;
+    uint32_t                                acidHits;
+} QrGpuParticleScreenHits;
+
+QRAPI QrResult QRCONV qrConsumeGpuParticleScreenHits(
+    QrInstance                              qrInstance,
+    QrGpuParticleScreenHits                 *pOutHits);
+
 QRAPI QrResult QRCONV qrCreateVectorField(
     QrInstance                              qrInstance,
     const QrVectorFieldCreateInfo           *pCreateInfo,
@@ -1041,16 +1082,81 @@ QRAPI QrResult QRCONV qrSetMediumVolumes(
     uint32_t                                count,
     const QrMediumVolume                    *pVolumes);
 
+typedef enum QrLiquidSplashFlagBits
+{
+    QR_LIQUID_SPLASH_DISABLE_MIST_BIT     = 1u << 0,
+    QR_LIQUID_SPLASH_DISABLE_BUBBLES_BIT  = 1u << 1,
+    QR_LIQUID_SPLASH_DISABLE_STAIN_BIT    = 1u << 2,
+    QR_LIQUID_SPLASH_SCREEN_DROPS_BIT     = 1u << 3,
+    QR_LIQUID_SPLASH_DISABLE_WAVES_BIT    = 1u << 4,
+} QrLiquidSplashFlagBits;
+typedef QrFlags QrLiquidSplashFlags;
+
+typedef struct QrLiquidSplashInfo
+{
+    QrParticleMediumKind    medium;         /* QR_PARTICLE_MEDIUM_WATER, _SLIME, or _LAVA */
+    QrFloat3D               origin;         /* meters, on liquid surface */
+    QrFloat3D               normal;         /* unit surface normal; zero -> worldUp */
+    QrFloat3D               velocity;       /* optional entity/impact velocity in m/s */
+    uint32_t                cluster;        /* shifted PVS cluster or 0 */
+    float                   sizeScale;      /* 1.0 = human-sized splash; <= 0 -> 1.0 */
+    float                   impactEnergy;   /* 1.0 = standard drop; <= 0 -> 1.0 */
+    float                   emissionScale;  /* lava emission scale; <= 0 -> 1.0 */
+    QrBool32                useCustomColor; /* QR_TRUE uses customColor; QR_FALSE uses linear defaults */
+    QrFloat3D               customColor;    /* linear RGB liquid tint */
+    QrLiquidSplashFlags     flags;
+} QrLiquidSplashInfo;
+
+QRAPI QrResult QRCONV qrSpawnLiquidSplash(
+    QrInstance                              qrInstance,
+    const QrLiquidSplashInfo                *pSplashInfo);
+
+QRAPI uint32_t QRCONV qrBuildLiquidSplashBursts(
+    const QrLiquidSplashInfo                *pSplashInfo,
+    const QrFloat3D                         *pWorldUp,
+    uint32_t                                maxBursts,
+    QrParticleBurstInfo                     *pOutBursts);
+
+typedef enum QrDecalUploadFlagBits
+{
+    /* Project strictly onto dynamic non-brush meshes (monsters, ragdoll corpses, alias models)
+       instead of static world or decal-receiving brush surfaces. */
+    QR_DECAL_UPLOAD_DYNAMIC_ONLY_BIT = 1u << 0,
+} QrDecalUploadFlagBits;
+typedef QrFlags QrDecalUploadFlags;
+
+typedef enum QrLiquidWaveImpulseFlagBits
+{
+    QR_LIQUID_WAVE_IMPULSE_RING_BIT = 1u << 0, /* radial plunge / splash ring */
+    QR_LIQUID_WAVE_IMPULSE_WAKE_BIT = 1u << 1, /* directional moving wake */
+} QrLiquidWaveImpulseFlagBits;
+typedef QrFlags QrLiquidWaveImpulseFlags;
+
+typedef struct QrLiquidWaveImpulseInfo
+{
+    QrFloat3D                               position;   /* meters, world position on or near liquid surface */
+    QrFloat3D                               velocity;   /* m/s, velocity vector driving wake direction/amplitude */
+    float                                   radius;     /* meters, impulse footprint radius (> 0) */
+    float                                   strength;   /* dimensionless wave impulse strength (1.0 nominal) */
+    QrParticleMediumKind                    medium;     /* target medium kind or QR_PARTICLE_MEDIUM_AIR for any */
+    QrLiquidWaveImpulseFlags                flags;      /* QrLiquidWaveImpulseFlagBits */
+} QrLiquidWaveImpulseInfo;
+
+QRAPI QrResult QRCONV qrAddLiquidWaveImpulse(
+    QrInstance                              qrInstance,
+    const QrLiquidWaveImpulseInfo           *pImpulseInfo);
+
 typedef struct QrDecalUploadInfo
 {
-    QrTransform     transform;
-    QrMaterial      material;
+    QrTransform         transform;
+    QrMaterial          material;
     /* 0.0f means default full opacity (1.0f) for zero-initialized structs;
        positive values scale decal alpha in (0, 1]. */
-    float           opacity;
+    float               opacity;
     /* Optional molten/incandescent emission heat in [0, 1]; 0.0f disables
        emission writes. */
-    float           emissiveHeat;
+    float               emissiveHeat;
+    QrDecalUploadFlags  flags;
 } QrDecalUploadInfo;
 
 QRAPI QrResult QRCONV qrUploadDecal(
@@ -1159,6 +1265,10 @@ QRAPI QrResult QRCONV qrUploadSpotLight(
     QrInstance                          qrInstance,
     const QrSpotLightUploadInfo         *pUploadInfo);
 
+#define QR_MAX_DEFERRED_LIGHT_UPLOAD_SLOTS 64
+
+/* Valid slot indices are [0, QR_MAX_DEFERRED_LIGHT_UPLOAD_SLOTS - 1]. Each active slot is owned
+   by at most one thread concurrently until qrEndDeferredLightUploads or qrFlushDeferredLightUploads. */
 QRAPI QrResult QRCONV qrBeginDeferredLightUploads(
     QrInstance                          qrInstance,
     uint32_t                            slot);
@@ -1512,6 +1622,19 @@ typedef enum QrSkyType
     QR_SKY_TYPE_PROCEDURAL
 } QrSkyType;
 
+typedef enum QrTonemapMode QR_ENUM_UINT32
+{
+    QR_TONEMAP_MODE_OFF      = 0,
+    QR_TONEMAP_MODE_Q2RTX    = 1,
+    QR_TONEMAP_MODE_REINHARD = 2,
+    QR_TONEMAP_MODE_ACES     = 3,
+    QR_TONEMAP_MODE_AGX      = 4,
+    QR_TONEMAP_MODE_SDR      = 5,
+} QrTonemapMode;
+
+#define QR_TONEMAP_MODE_COUNT 6u
+#define QR_TONEMAP_MODE_MAX   5u
+
 typedef struct QrDrawFrameTonemappingParams
 {
     float       minLogLuminance;
@@ -1530,7 +1653,7 @@ typedef struct QrDrawFrameTonemappingParams
     float       minAdaptedLuminance;
     float       maxAdaptedLuminance;
 
-    uint32_t    tonemapType;
+    uint32_t    tonemapType; /* QrTonemapMode (0 = Off, 1 = Q2RTX, 2 = Reinhard, 3 = ACES, 4 = AgX, 5 = Classic SDR) */
 } QrDrawFrameTonemappingParams;
 
 #define QR_SKY_CLOUDS_MAX_QUALITY 3
@@ -1718,6 +1841,12 @@ typedef struct QrDrawFrameTexturesParams
        1 = off (isotropic),
        2 / 4 / 8 / 16 = 2x / 4x / 8x / 16x anisotropy. */
     uint32_t            samplerAnisotropy;
+
+    /* Enable mirror-smooth specular/reflection film on wet surface stains and resting
+       water/acid fluid droplets:
+       0 (QR_FALSE, default) = matte wet darkening only (for diffuse-only assets without PBR/normal maps),
+       non-zero (QR_TRUE)    = optically flat glossy/mirror wet film for PBR normal-mapped materials. */
+    QrBool32            surfaceStainWetReflections;
 } QrDrawFrameTexturesParams;
 
 typedef enum QrDebugDrawFlagBits
@@ -2129,6 +2258,109 @@ typedef struct QrPostEffectsWaterDropsParams
     QrFloat3D   tint;           /* linear refraction/meniscus tint ({1,1,1} for water) */
 } QrPostEffectsWaterDropsParams;
 
+#define QR_MAX_SCREEN_LIQUID_DROPS 64
+
+typedef enum QrScreenLiquidDropKind QR_ENUM_UINT32
+{
+    QR_SCREEN_LIQUID_DROP_BLOOD = 0,
+    QR_SCREEN_LIQUID_DROP_ACID  = 1,
+} QrScreenLiquidDropKind;
+
+typedef struct QrScreenLiquidDrop
+{
+    float                   x;           /* normalized screen X in [-0.5..0.5], centered at 0 (scaled by aspect in shader) */
+    float                   y;           /* normalized screen Y (-0.5 top .. +0.5 bottom, +Y downward; may exceed +0.5 while trail drains) */
+    float                   radius;      /* base droplet half-width in screen-height units */
+    float                   trailLength; /* trailing wet-streak length in screen-height units */
+    float                   seed;        /* deterministic path variation seed */
+    float                   surge;       /* [0..1] stick-slip vertical tear stretch factor */
+    QrScreenLiquidDropKind  kind;
+    float                   wiggleAmp;   /* lateral meandering scale */
+} QrScreenLiquidDrop;
+
+typedef struct QrPostEffectsScreenDropsParams
+{
+    QrBool32            isActive;
+    float               bloodIntensity; /* [0..2] optical refraction/absorption multiplier */
+    float               acidIntensity;  /* [0..2] optical refraction/absorption multiplier */
+    QrFloat3D           bloodTint;      /* linear arterial blood tint */
+    QrFloat3D           acidTint;       /* linear Quake acid tint */
+    float               gravityDirX;    /* unit 2D screen-space gravity direction; {0,0} falls back to invView/worldUp */
+    float               gravityDirY;
+    uint32_t            dropCount;      /* active count clamped to QR_MAX_SCREEN_LIQUID_DROPS */
+    QrScreenLiquidDrop  drops[QR_MAX_SCREEN_LIQUID_DROPS];
+} QrPostEffectsScreenDropsParams;
+
+typedef enum QrScreenLiquidEmergeKind QR_ENUM_UINT32
+{
+    QR_SCREEN_LIQUID_EMERGE_WATER = 0,
+    QR_SCREEN_LIQUID_EMERGE_ACID  = 1,
+} QrScreenLiquidEmergeKind;
+
+typedef enum QrScreenLiquidsFlagBits
+{
+    /* Pause timers and droplet motion while keeping existing drops/condensation visible. */
+    QR_SCREEN_LIQUIDS_FROZEN_BIT                    = 1u << 0,
+    /* Treat camera as dry for automatic emerge detection (e.g. lava-mapped-to-water or menu preview). */
+    QR_SCREEN_LIQUIDS_IGNORE_CAMERA_MEDIA_BIT       = 1u << 1,
+    /* Opt out of automatic GPU-particle screen-hit consumption so the host can poll qrConsumeGpuParticleScreenHits manually. */
+    QR_SCREEN_LIQUIDS_DISABLE_GPU_PARTICLE_HITS_BIT = 1u << 2,
+} QrScreenLiquidsFlagBits;
+typedef QrFlags QrScreenLiquidsFlags;
+
+typedef enum QrScreenLiquidSplashFlagBits
+{
+    /* Treat `count` as the minimum active count of `kind` rather than an additive splash count. */
+    QR_SCREEN_LIQUID_SPLASH_ENSURE_MIN_COUNT_BIT = 1u << 0,
+    /* Snap 2D screen gravity to the current camera tilt before computing edge spawn positions. */
+    QR_SCREEN_LIQUID_SPLASH_SNAP_GRAVITY_BIT     = 1u << 1,
+} QrScreenLiquidSplashFlagBits;
+typedef QrFlags QrScreenLiquidSplashFlags;
+
+typedef struct QrScreenLiquidSplashInfo
+{
+    QrScreenLiquidDropKind      kind;
+    uint32_t                    count;
+    float                       sizeScale;
+    float                       cooldownSec;
+    QrScreenLiquidSplashFlags   flags;
+} QrScreenLiquidSplashInfo;
+
+typedef struct QrScreenLiquidsStatus
+{
+    QrBool32    waterEmergeActive;
+    QrBool32    acidEmergeActive;
+    uint32_t    activeBloodDropCount;
+    uint32_t    activeAcidDropCount;
+    QrBool32    acidSuppressingBlood;
+} QrScreenLiquidsStatus;
+
+typedef struct QrPostEffectsScreenLiquidsParams
+{
+    /* Durations/densities <= 0 and all-zero tints select canonical SDK defaults;
+       intensities are kept verbatim (clamped to [0..2]) so 0 disables visible output. */
+    QrBool32                waterEnabled;
+    float                   waterIntensity;
+    float                   waterDuration;
+    float                   waterDensity;
+    QrFloat3D               waterTint;
+
+    QrBool32                bloodEnabled;
+    float                   bloodIntensity;
+    float                   bloodDuration;
+    float                   bloodDensity;
+    QrFloat3D               bloodTint;
+
+    QrBool32                acidEnabled;
+    float                   acidIntensity;
+    float                   acidDuration;
+    float                   acidHitDuration;
+    float                   acidDensity;
+    QrFloat3D               acidTint;
+
+    QrScreenLiquidsFlags    flags;
+} QrPostEffectsScreenLiquidsParams;
+
 typedef enum QrDistortionType QR_ENUM_UINT32
 {
     QR_DISTORTION_TYPE_HEAT_HAZE = 0,
@@ -2177,6 +2409,10 @@ typedef struct QrDrawFramePostEffectsParams
     const QrPostEffectsDistortionParams     *pDistortion;
     const QrPostEffectsMotionBlurParams     *pMotionBlur;
     const QrPostEffectsWaterDropsParams     *pWaterDrops;
+    const QrPostEffectsWaterDropsParams     *pBloodDrops;
+    const QrPostEffectsWaterDropsParams     *pAcidDrops;
+    const QrPostEffectsScreenDropsParams    *pScreenDrops;
+    const QrPostEffectsScreenLiquidsParams  *pScreenLiquids;
 } QrDrawFramePostEffectsParams;
 
 typedef enum QrMediaType
@@ -2317,6 +2553,21 @@ QRAPI QrResult QRCONV qrUploadDistortions(
     uint32_t                            count,
     const QrDistortionPrimitive         *pPrimitives);
 
+QRAPI QrResult QRCONV qrAddScreenLiquidSplash(
+    QrInstance                          qrInstance,
+    const QrScreenLiquidSplashInfo      *pSplashInfo);
+
+QRAPI QrResult QRCONV qrTriggerScreenLiquidEmerge(
+    QrInstance                          qrInstance,
+    QrScreenLiquidEmergeKind            kind);
+
+QRAPI QrResult QRCONV qrResetScreenLiquids(
+    QrInstance                          qrInstance);
+
+QRAPI QrResult QRCONV qrGetScreenLiquidsStatus(
+    QrInstance                          qrInstance,
+    QrScreenLiquidsStatus               *pOutStatus);
+
 QRAPI QrBool32 QRCONV qrIsRenderUpscaleTechniqueAvailable(
     QrInstance                          qrInstance,
     QrRenderUpscaleTechnique            technique);
@@ -2404,6 +2655,12 @@ typedef struct QrFrameStats
     float       dynamicBlasCreateMs;
     uint32_t    dynamicFilterCount;
     QrDynamicBlasFilterCounters dynamicFilters[QR_DYNAMIC_BLAS_FILTER_MAX];
+    uint32_t    staticWorldRebuilds;
+    uint32_t    staticMovableRebuilds;
+    uint32_t    staticMovableRefits;
+    uint32_t    instancedMeshCount;
+    uint32_t    instancedInstanceCount;
+    uint32_t    tlasRecreations;
 } QrFrameStats;
 
 QRAPI QrResult QRCONV qrGetFrameStatsEx(
@@ -2506,6 +2763,22 @@ QRAPI QrResult QRCONV qrGetIdTech8GpuTimings(
     QrInstance                          qrInstance,
     QrIdTech8GpuTimings                *pTimings);
 
+typedef struct QrComposePostGpuTimings
+{
+    QrBool32                valid;
+    float                   composeTemporalMs;
+    float                   composeAtrousMs;
+    float                   composeOverlayMs;
+    float                   composeOpticalMs;
+    float                   composeFlareMs;
+    float                   postFinishMs;
+    float                   postCopyMs;
+} QrComposePostGpuTimings;
+
+QRAPI QrResult QRCONV qrGetComposePostGpuTimings(
+    QrInstance                          qrInstance,
+    QrComposePostGpuTimings            *pTimings);
+
 QRAPI const char* QRCONV qrGetGpuPassName(
     uint32_t                            passIndex);
 
@@ -2539,6 +2812,8 @@ QRAPI QrResult QRCONV qrSetHdrDisplay(
     QrInstance                          qrInstance,
     const QrHdrDisplayInfo             *pInfo);
 
+/* Thread-safe, lock-free snapshot query: safe to call concurrently from UI or worker threads
+ * regardless of device suspension state while frame rendering runs on another thread. */
 QRAPI QrResult QRCONV qrGetHdrDisplayStatus(
     QrInstance                          qrInstance,
     QrHdrDisplayStatus                 *pStatus);
