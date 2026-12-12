@@ -2409,6 +2409,8 @@ void EditorApp::UnloadSceneResources()
     m_effectPlacing = false;
     m_levelEffects.clear();
     m_runtime.hasSavedEffects = false;
+    m_selectedParticleEmitter = -1;
+    m_selectedVectorField = -1;
     m_selectedLocalVolume = -1;
     m_hoverLocalVolume = -1;
     m_hoverLocalVolumeGizmoHandle = -1;
@@ -2859,7 +2861,7 @@ bool ShouldAnimateEditorLightStyles(EditorApp::EditorMode mode, bool previewLigh
     {
         return false;
     }
-    if (mode == EditorApp::EditorMode::Particles)
+    if (mode == EditorApp::EditorMode::Effects)
     {
         return true;
     }
@@ -3362,7 +3364,19 @@ bool EditorApp::TryBeginModeViewportManipulator(bool additive)
     }
     if (m_editorMode == EditorMode::Effects)
     {
-        return BeginEffectGizmoDrag(m_ui.MouseX(), m_ui.MouseY());
+        if (IsEditorEffectsVolumeTab(m_effectsTab))
+        {
+            return !m_effectPlacing && BeginEffectGizmoDrag(m_ui.MouseX(), m_ui.MouseY());
+        }
+        if (IsEditorEffectsParticleTab(m_effectsTab))
+        {
+            if (BeginParticleGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
+            {
+                return true;
+            }
+            return TryPickParticleViewportItem(m_ui.MouseX(), m_ui.MouseY());
+        }
+        return false;
     }
     if (m_editorMode == EditorMode::Light)
     {
@@ -3379,14 +3393,6 @@ bool EditorApp::TryBeginModeViewportManipulator(bool additive)
             return true;
         }
         return BeginLightGrab();
-    }
-    if (m_editorMode == EditorMode::Particles)
-    {
-        if (BeginParticleGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
-        {
-            return true;
-        }
-        return TryPickParticleViewportItem(m_ui.MouseX(), m_ui.MouseY());
     }
     return false;
 }
@@ -3482,6 +3488,33 @@ void EditorApp::HandleMouseButtonEvent(const EditorEvent &event)
     }
 }
 
+void EditorApp::HandleClipboardShortcut(bool copy)
+{
+    if (m_editorMode == EditorMode::Light)
+    {
+        if (copy)
+        {
+            CopySelectedLights();
+        }
+        else
+        {
+            PasteCopiedLights();
+        }
+        return;
+    }
+    if (m_editorMode == EditorMode::Effects && IsEditorEffectsVolumeTab(m_effectsTab))
+    {
+        if (copy)
+        {
+            CopySelectedEffect();
+        }
+        else
+        {
+            PasteCopiedEffect();
+        }
+    }
+}
+
 void EditorApp::HandleModeCtrlShortcut(EditorKey key)
 {
     if (!m_sceneLoaded)
@@ -3497,21 +3530,9 @@ void EditorApp::HandleModeCtrlShortcut(EditorKey key)
     {
         RequestPlayLevel();
     }
-    else if (key == EditorKey::C && m_editorMode == EditorMode::Light)
+    else if (key == EditorKey::C || key == EditorKey::V)
     {
-        CopySelectedLights();
-    }
-    else if (key == EditorKey::V && m_editorMode == EditorMode::Light)
-    {
-        PasteCopiedLights();
-    }
-    else if (key == EditorKey::C && m_editorMode == EditorMode::Effects)
-    {
-        CopySelectedEffect();
-    }
-    else if (key == EditorKey::V && m_editorMode == EditorMode::Effects)
-    {
-        PasteCopiedEffect();
+        HandleClipboardShortcut(key == EditorKey::C);
     }
 }
 
@@ -3557,7 +3578,18 @@ void EditorApp::HandleUnmodifiedEditorKey(EditorKey key)
     }
     else if (key == EditorKey::Delete && m_editorMode == EditorMode::Effects)
     {
-        RemoveSelectedEffect();
+        if (IsEditorEffectsVolumeTab(m_effectsTab))
+        {
+            RemoveSelectedEffect();
+        }
+        else if (m_effectsTab == static_cast<int32_t>(EditorEffectsTab::Emitters))
+        {
+            RemoveSelectedParticleEmitter();
+        }
+        else if (m_effectsTab == static_cast<int32_t>(EditorEffectsTab::Fields))
+        {
+            RemoveSelectedVectorField();
+        }
     }
 }
 
@@ -5281,7 +5313,14 @@ bool EditorApp::DispatchModeSpecificHover()
 {
     if (m_editorMode == EditorMode::Effects)
     {
-        UpdateEffectsHover();
+        if (IsEditorEffectsVolumeTab(m_effectsTab))
+        {
+            UpdateEffectsHover();
+        }
+        else if (m_showPanel && IsEditorEffectsParticleTab(m_effectsTab))
+        {
+            UpdateParticleGizmoHover(m_ui.MouseX(), m_ui.MouseY(), m_ui.WantsMouse());
+        }
         return true;
     }
     if (m_editorMode == EditorMode::Light && m_lightTab == 4)
@@ -5313,6 +5352,8 @@ void EditorApp::UpdateHoverPick()
     m_hoverEffectGizmoAxis = -1;
     m_hoverLocalVolume = -1;
     m_hoverLocalVolumeGizmoHandle = -1;
+    m_particleGizmo.hoverHandle = ParticleGizmoHandle::None;
+    m_particleGizmo.hoverAxis = -1;
 
     if (ShouldSkipSceneHoverPick(m_choosingMode, HasModalOpen(), IsModelPreviewActive()) ||
         DispatchModeSpecificHover())
@@ -5328,7 +5369,6 @@ void EditorApp::UpdateHoverPick()
             ImVec2(m_ui.MouseX(), m_ui.MouseY()),
         };
         ResolvePanelGizmoHover(CameraBasis(), m_customLights, q, m_hoverGizmoPart, m_hoverGizmoAxis);
-        UpdateParticleGizmoHover(m_ui.MouseX(), m_ui.MouseY(), m_ui.WantsMouse());
         return;
     }
 
@@ -5370,13 +5410,14 @@ bool EditorApp::TryHandleModeSpecificPick(const EditorFacePick &facePick, const 
 {
     if (m_editorMode == EditorMode::Effects)
     {
-        HandleEffectsModePick(direction, facePick.distance, facePick.surface >= 0, facePick);
-        return true;
-    }
-
-    if (m_editorMode == EditorMode::Particles)
-    {
-        HandleParticleModePick(facePick);
+        if (IsEditorEffectsVolumeTab(m_effectsTab) || m_effectPlacing)
+        {
+            HandleEffectsModePick(direction, facePick.distance, facePick.surface >= 0, facePick);
+        }
+        else if (IsEditorEffectsParticleTab(m_effectsTab))
+        {
+            HandleParticleModePick(facePick);
+        }
         return true;
     }
 
@@ -9843,6 +9884,7 @@ void EditorApp::DiscardSession()
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    FinishParticleGizmoDrag(false);
     m_selectedLocalVolume = -1;
     m_hoverLocalVolume = -1;
     m_hoverLocalVolumeGizmoHandle = -1;
@@ -9936,6 +9978,8 @@ void EditorApp::ResetSession()
     m_selectedLight = -1;
     m_selectedLights.clear();
     m_selectedCustomLights.clear();
+    m_selectedParticleEmitter = -1;
+    m_selectedVectorField = -1;
     m_hoverLight = -1;
     m_hoverCustomLight = -1;
     m_selectedEffect = -1;
@@ -9943,6 +9987,7 @@ void EditorApp::ResetSession()
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    FinishParticleGizmoDrag(false);
     m_selectedLocalVolume = -1;
     m_hoverLocalVolume = -1;
     m_hoverLocalVolumeGizmoHandle = -1;

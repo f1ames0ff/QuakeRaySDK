@@ -1,0 +1,136 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+
+#pragma once
+
+#include <cctype>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+
+// Top-level standalone editor workspace modes.
+enum class EditorWorkspaceMode : uint8_t
+{
+    Material = 0,
+    Light = 1,
+    Effects = 2,
+};
+
+// Unified tab indices inside the Effects & VFX workspace mode.
+enum class EditorEffectsTab : int32_t
+{
+    Volumes = 0,
+    Emitters = 1,
+    Fields = 2,
+    Bursts = 3,
+    PostFx = 4,
+    Count = 5,
+};
+
+inline constexpr const char *kEditorEffectsTabLabels[static_cast<size_t>(EditorEffectsTab::Count)] = {
+    "Volumes",
+    "Emitters",
+    "Fields",
+    "Bursts",
+    "Post-FX",
+};
+
+constexpr bool IsEditorEffectsVolumeTab(int32_t tab)
+{
+    return tab == static_cast<int32_t>(EditorEffectsTab::Volumes);
+}
+
+constexpr bool IsEditorEffectsParticleTab(int32_t tab)
+{
+    return tab == static_cast<int32_t>(EditorEffectsTab::Emitters) ||
+           tab == static_cast<int32_t>(EditorEffectsTab::Fields) ||
+           tab == static_cast<int32_t>(EditorEffectsTab::Bursts);
+}
+
+constexpr bool HasEditorEffectsViewportOverlays(int32_t tab)
+{
+    return IsEditorEffectsVolumeTab(tab) || IsEditorEffectsParticleTab(tab);
+}
+
+// Target mode and tab resolved from the CLI `--tab` argument.
+struct EditorInitialTabResolution
+{
+    EditorWorkspaceMode mode = EditorWorkspaceMode::Material;
+    int32_t tabIndex = 0;
+    bool matched = false;
+};
+
+inline bool EditorAsciiEqualsIgnoreCase(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+    {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i)
+    {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (std::tolower(ca) != std::tolower(cb))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline EditorInitialTabResolution ResolveEditorInitialTab(std::string_view tabName)
+{
+    struct InitialTabSpec
+    {
+        std::string_view name;
+        EditorWorkspaceMode mode;
+        int32_t tabIndex;
+    };
+    static constexpr InitialTabSpec kSpecs[] = {
+        { "Entity", EditorWorkspaceMode::Light, 0 },
+        { "Custom", EditorWorkspaceMode::Light, 1 },
+        { "Global", EditorWorkspaceMode::Light, 2 },
+        { "LocalGI", EditorWorkspaceMode::Light, 4 },
+        { "LocalVolumes", EditorWorkspaceMode::Light, 4 },
+        { "Models", EditorWorkspaceMode::Material, 1 },
+        { "MDL", EditorWorkspaceMode::Material, 1 },
+        { "Entities", EditorWorkspaceMode::Material, 2 },
+        { "System", EditorWorkspaceMode::Material, 3 },
+        { "Render", EditorWorkspaceMode::Material, 3 },
+        { "Effects", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Volumes) },
+        { "Volumes", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Volumes) },
+        { "Emitters", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Emitters) },
+        { "Fields", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Fields) },
+        { "VectorFields", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Fields) },
+        { "Bursts", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Bursts) },
+        { "BurstTester", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Bursts) },
+        { "Particles", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Bursts) },
+        { "VFX", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::Bursts) },
+        { "EffectsGlobal", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::PostFx) },
+        { "PostFX", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::PostFx) },
+        { "Post-FX", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::PostFx) },
+    };
+
+    for (const InitialTabSpec &spec : kSpecs)
+    {
+        if (EditorAsciiEqualsIgnoreCase(tabName, spec.name))
+        {
+            return EditorInitialTabResolution{ spec.mode, spec.tabIndex, true };
+        }
+    }
+    return EditorInitialTabResolution{};
+}
