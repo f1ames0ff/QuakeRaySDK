@@ -169,6 +169,30 @@ void Swapchain::ResetSurfaceCapabilitiesCache() const
     cachedSurfaceCapsValid = false;
 }
 
+bool Swapchain::TryGetOptimalExtent(VkExtent2D &outExtent) const
+{
+    VkSurfaceCapabilitiesKHR surfCapabilities;
+    const VkResult r = GetSurfaceCapabilities(&surfCapabilities);
+    if (r != VK_SUCCESS)
+    {
+        return false;
+    }
+
+    if (IsNullExtent(surfCapabilities.maxImageExtent) || IsNullExtent(surfCapabilities.currentExtent))
+    {
+        return false;
+    }
+
+    if (surfCapabilities.currentExtent.width == UINT32_MAX || surfCapabilities.currentExtent.height == UINT32_MAX)
+    {
+        outExtent = surfCapabilities.maxImageExtent;
+        return true;
+    }
+
+    outExtent = surfCapabilities.currentExtent;
+    return true;
+}
+
 VkExtent2D Swapchain::GetOptimalExtent() const
 {
     VkSurfaceCapabilitiesKHR surfCapabilities;
@@ -448,11 +472,17 @@ bool Swapchain::RecreateIfNeeded(bool allowRecreate)
 {
     ResetSurfaceCapabilitiesCache();
 
-    const VkExtent2D requestedExtent = GetOptimalExtent();
+    VkExtent2D requestedExtent = {};
+    if (!TryGetOptimalExtent(requestedExtent))
+    {
+        recreatePending = true;
+        return false;
+    }
 
     const bool wantPresentWait2 =
         surfacePresentWait2Supported && maxFrameLatency > 0 && IsWaitablePresentMode(requestedPresentMode);
     const bool parametersChanged =
+        swapchain == VK_NULL_HANDLE ||
         !AreExtentsEqual(requestedExtent, surfaceExtent) || requestedPresentMode != isPresentMode ||
         usePresentWait2 != wantPresentWait2 || WantFullscreenExclusive() != createdExclusive ||
         hdrRecreatePending;
@@ -509,7 +539,14 @@ bool Swapchain::WaitForPresentWait2IfNeeded(bool allowRecreate, SwapchainAcquire
         }
 
         ResetSurfaceCapabilitiesCache();
-        TryRecreate(GetOptimalExtent(), requestedPresentMode, true);
+        VkExtent2D optimalExtent = {};
+        if (!TryGetOptimalExtent(optimalExtent) ||
+            !TryRecreate(optimalExtent, requestedPresentMode, true) ||
+            swapchain == VK_NULL_HANDLE)
+        {
+            recreatePending = true;
+            return false;
+        }
     }
 
     return true;
@@ -550,8 +587,13 @@ SwapchainAcquireTimings Swapchain::AcquireImage(VkSemaphore imageAvailableSemaph
     SwapchainAcquireTimings timings;
 
     RecreateIfNeeded(allowRecreate);
-    if (!allowRecreate && recreatePending)
+    if (recreatePending)
     {
+        return timings;
+    }
+    if (swapchain == VK_NULL_HANDLE || IsNullExtent(surfaceExtent))
+    {
+        recreatePending = true;
         return timings;
     }
 
@@ -571,6 +613,12 @@ SwapchainAcquireTimings Swapchain::AcquireImage(VkSemaphore imageAvailableSemaph
     constexpr uint32_t MAX_ACQUIRE_ATTEMPTS = 8;
     for (uint32_t attempt = 0; attempt < MAX_ACQUIRE_ATTEMPTS; attempt++)
     {
+        if (swapchain == VK_NULL_HANDLE || IsNullExtent(surfaceExtent))
+        {
+            recreatePending = true;
+            return timings;
+        }
+
         const Clock::time_point acquireStart = Clock::now();
         const VkResult r = vkAcquireNextImageKHR(
             device, swapchain, UINT64_MAX,
@@ -596,14 +644,14 @@ SwapchainAcquireTimings Swapchain::AcquireImage(VkSemaphore imageAvailableSemaph
             }
 
             ResetSurfaceCapabilitiesCache();
-            const VkExtent2D optimalExtent = GetOptimalExtent();
-            if (IsNullExtent(optimalExtent))
+            VkExtent2D optimalExtent = {};
+            if (!TryGetOptimalExtent(optimalExtent) ||
+                !TryRecreate(optimalExtent, requestedPresentMode, true) ||
+                swapchain == VK_NULL_HANDLE)
             {
                 recreatePending = true;
                 return timings;
             }
-
-            TryRecreate(optimalExtent, requestedPresentMode, true);
             continue;
         }
 
@@ -611,14 +659,15 @@ SwapchainAcquireTimings Swapchain::AcquireImage(VkSemaphore imageAvailableSemaph
         {
             ResetSurfaceCapabilitiesCache();
             recreatePending = true;
-            throw QrException(QR_GRAPHICS_API_ERROR, "Vulkan surface lost during swapchain acquire");
+            return timings;
         }
 
         VK_CHECKERROR(r);
         throw QrException(QR_GRAPHICS_API_ERROR, "Unexpected vkAcquireNextImageKHR result: " + std::to_string(r));
     }
 
-    throw QrException(QR_GRAPHICS_API_ERROR, "Failed to acquire swapchain image after repeated recreation attempts");
+    recreatePending = true;
+    return timings;
 }
 
 SwapchainPresentTimings Swapchain::Present(const std::shared_ptr<Queues> &queues, VkSemaphore renderFinishedSemaphore)
@@ -626,6 +675,11 @@ SwapchainPresentTimings Swapchain::Present(const std::shared_ptr<Queues> &queues
     using Clock = std::chrono::steady_clock;
 
     SwapchainPresentTimings timings;
+    if (swapchain == VK_NULL_HANDLE || renderFinishedSemaphore == VK_NULL_HANDLE)
+    {
+        recreatePending = true;
+        return timings;
+    }
 
     VkPresentInfoKHR presentInfo{};
     presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -693,7 +747,15 @@ SwapchainPresentTimings Swapchain::Present(const std::shared_ptr<Queues> &queues
     if (r == VK_ERROR_OUT_OF_DATE_KHR)
     {
         ResetSurfaceCapabilitiesCache();
-        TryRecreate(GetOptimalExtent(), requestedPresentMode, true);
+        VkExtent2D optimalExtent = {};
+        if (TryGetOptimalExtent(optimalExtent))
+        {
+            TryRecreate(optimalExtent, requestedPresentMode, true);
+        }
+        else
+        {
+            recreatePending = true;
+        }
     }
 
     return timings;
@@ -756,10 +818,17 @@ void Swapchain::ObservePresentCompletion()
 
 bool Swapchain::TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, bool force)
 {
+    if (IsNullExtent(newExtent))
+    {
+        recreatePending = true;
+        return false;
+    }
+
     const bool wantPresentWait2 =
         surfacePresentWait2Supported && maxFrameLatency > 0 && IsWaitablePresentMode(mode);
 
-    if (!force && AreExtentsEqual(surfaceExtent, newExtent) && isPresentMode == mode &&
+    if (!force && swapchain != VK_NULL_HANDLE &&
+        AreExtentsEqual(surfaceExtent, newExtent) && isPresentMode == mode &&
         usePresentWait2 == wantPresentWait2 && WantFullscreenExclusive() == createdExclusive &&
         !hdrRecreatePending)
     {
@@ -771,13 +840,11 @@ bool Swapchain::TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, boo
     const VkSwapchainKHR oldSwapchain = DestroyWithoutSwapchain();
     Create(newExtent.width, newExtent.height, mode, oldSwapchain);
 
-    return true;
+    return swapchain != VK_NULL_HANDLE;
 }
 
 void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode, VkSwapchainKHR oldSwapchain)
 {
-    RefreshSurfaceFormats();
-    SelectActiveSurfaceFormat();
     isPresentMode = mode;
     surfaceExtent = { newWidth, newHeight };
     currentPresentId = 0;
@@ -787,33 +854,26 @@ void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode
     presentFpsX10.store(0, std::memory_order_release);
     exclusiveAcquired = false;
 
-    ResetSurfaceCapabilitiesCache();
-
-    VkSurfaceCapabilitiesKHR surfCapabilities;
-    VkResult r = GetSurfaceCapabilities(&surfCapabilities);
-    VK_CHECKERROR(r);
-
-    if (surfCapabilities.currentExtent.width != UINT32_MAX && surfCapabilities.currentExtent.height != UINT32_MAX)
+    const auto abortCreate = [this, &oldSwapchain]()
     {
-        assert(AreExtentsEqual(surfaceExtent, surfCapabilities.currentExtent));
-    }
-    else
-    {
-        assert(surfCapabilities.minImageExtent.width <= surfaceExtent.width && surfaceExtent.width <= surfCapabilities.maxImageExtent.width);
-        assert(surfCapabilities.minImageExtent.height <= surfaceExtent.height && surfaceExtent.height <= surfCapabilities.maxImageExtent.height);
-    }
+        if (oldSwapchain != VK_NULL_HANDLE)
+        {
+            vkDestroySwapchainKHR(device, oldSwapchain, nullptr);
+            oldSwapchain = VK_NULL_HANDLE;
+        }
+        swapchain = VK_NULL_HANDLE;
+        surfaceExtent = { 0u, 0u };
+        recreatePending = true;
+    };
+
+    RefreshSurfaceFormats();
+    SelectActiveSurfaceFormat();
 
     assert(swapchain == VK_NULL_HANDLE);
     assert(swapchainImages.empty());
     assert(swapchainViews.empty());
     assert(renderFinishedSemaphores.empty());
     assert(presentFences.empty());
-
-    uint32_t imageCount = std::max(3u, surfCapabilities.minImageCount);
-    if (surfCapabilities.maxImageCount > 0)
-    {
-        imageCount = std::min(imageCount, surfCapabilities.maxImageCount);
-    }
 
     surfacePresentWait2Supported = false;
     if (presentWait2Supported && sVkGetPhysicalDeviceSurfaceCapabilities2KHR != nullptr)
@@ -851,6 +911,40 @@ void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode
             std::string("RHI: present wait 2 is ") + (surfacePresentWait2Supported ? "supported" : "unsupported") +
             " for " + GetPresentModeName();
         print(message.c_str());
+    }
+
+    ResetSurfaceCapabilitiesCache();
+
+    VkSurfaceCapabilitiesKHR surfCapabilities = {};
+    VkResult r = GetSurfaceCapabilities(&surfCapabilities);
+    if (r != VK_SUCCESS || IsNullExtent(surfCapabilities.maxImageExtent) || IsNullExtent(surfCapabilities.currentExtent))
+    {
+        abortCreate();
+        return;
+    }
+
+    if (surfCapabilities.currentExtent.width != UINT32_MAX && surfCapabilities.currentExtent.height != UINT32_MAX)
+    {
+        surfaceExtent = surfCapabilities.currentExtent;
+    }
+    else
+    {
+        surfaceExtent.width = std::clamp(
+            surfaceExtent.width, surfCapabilities.minImageExtent.width, surfCapabilities.maxImageExtent.width);
+        surfaceExtent.height = std::clamp(
+            surfaceExtent.height, surfCapabilities.minImageExtent.height, surfCapabilities.maxImageExtent.height);
+    }
+
+    if (IsNullExtent(surfaceExtent))
+    {
+        abortCreate();
+        return;
+    }
+
+    uint32_t imageCount = std::max(3u, surfCapabilities.minImageCount);
+    if (surfCapabilities.maxImageCount > 0)
+    {
+        imageCount = std::min(imageCount, surfCapabilities.maxImageCount);
     }
 
     VkSwapchainCreateInfoKHR swapchainInfo{};
@@ -911,6 +1005,12 @@ void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode
                 print("Warning: RHI: the driver refused a full screen exclusive swap chain, continuing without it");
             }
         }
+    }
+
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR)
+    {
+        abortCreate();
+        return;
     }
 
     VK_CHECKERROR(r);
@@ -1000,7 +1100,10 @@ void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode
 void Swapchain::Destroy()
 {
     const VkSwapchainKHR oldSwapchain = DestroyWithoutSwapchain();
-    vkDestroySwapchainKHR(device, oldSwapchain, nullptr);
+    if (oldSwapchain != VK_NULL_HANDLE)
+    {
+        vkDestroySwapchainKHR(device, oldSwapchain, nullptr);
+    }
 }
 
 VkSwapchainKHR Swapchain::DestroyWithoutSwapchain()
@@ -1160,6 +1263,9 @@ const VkImageView *Swapchain::GetImageViews() const
 
 VkSemaphore Swapchain::GetRenderFinishedSemaphore(uint32_t imageIndex) const
 {
-    assert(imageIndex < renderFinishedSemaphores.size());
+    if (imageIndex >= renderFinishedSemaphores.size())
+    {
+        return VK_NULL_HANDLE;
+    }
     return renderFinishedSemaphores[imageIndex];
 }

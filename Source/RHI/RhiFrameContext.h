@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <vector>
 
 namespace qray
@@ -141,6 +142,20 @@ public:
 
     // Waits until every submission finished and releases all retire queues. For teardown, not for the
     // frame loop.
+    static constexpr uint32_t kMaxAuxGraphicsLists = 12u;
+
+    nvrhi::ICommandList *GetAuxGraphicsCommandList(uint32_t slotIndex, uint32_t auxIndex);
+    nvrhi::ICommandList *GetAsyncComputeCommandList(uint32_t slotIndex);
+    uint64_t SubmitGraphicsBatch(uint32_t slotIndex, nvrhi::ICommandList *const *lists, uint32_t count);
+    void SubmitAsyncComputeList(uint32_t slotIndex, uint64_t waitGraphicsInstance);
+    void QueueGraphicsWaitOnAsyncCompute(uint32_t slotIndex);
+    void EndSlotBatch(uint32_t slotIndex,
+                      nvrhi::ICommandList *const *lists,
+                      uint32_t count,
+                      VkSemaphore semaphoreToWait = VK_NULL_HANDLE,
+                      VkSemaphore semaphoreToSignal = VK_NULL_HANDLE,
+                      nvrhi::CommandQueue queue = nvrhi::CommandQueue::Graphics);
+
     void WaitForIdle();
 
 private:
@@ -149,6 +164,7 @@ private:
     struct Slot
     {
         nvrhi::CommandListHandle commandList;
+        nvrhi::CommandListHandle auxCommandLists[kMaxAuxGraphicsLists];
         nvrhi::EventQueryHandle frameDoneQuery;
         bool hasSubmission = false;
         bool isOpen = false;
@@ -159,6 +175,7 @@ private:
         bool computeIsOpen = false;
         uint64_t computeWaitGraphicsInstance = 0;
         uint64_t lastComputeInstance = 0;
+        uint64_t lastGraphicsInstance = 0;
 
         std::vector<std::function<void()>> retireQueue;
     };
@@ -168,6 +185,7 @@ private:
     uint32_t currentSlot = 0;
     bool hasAsyncCompute = false;
     bool computeTimestampsSupported = false;
+    mutable std::mutex retireMutex;
 };
 
 }

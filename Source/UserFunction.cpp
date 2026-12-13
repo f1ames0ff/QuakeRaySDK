@@ -27,6 +27,7 @@ void qray::UserPrint::Print(const char *pMessage) const
 {
     if (printFunc != nullptr)
     {
+        std::lock_guard<std::mutex> lock(printMutex);
         printFunc(pMessage, pUserData);
     }
 }

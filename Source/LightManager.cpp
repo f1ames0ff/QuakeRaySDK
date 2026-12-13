@@ -1249,14 +1249,17 @@ bool qray::LightManager::AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUpl
         return false;
     }
 
-    for (uint32_t f = 0; f < MAX_FRAMES_IN_FLIGHT; f++)
     {
-        auto *pDst = static_cast<ShDtalMember *>(dtalMembersBuffer->GetMapped(f));
-        memcpy(pDst, batch.pMembers, sizeof(ShDtalMember) * batch.memberCount);
-        dtalMembersCopyPending[f] = true;
-    }
+        std::lock_guard<std::mutex> registryLock(registryMutex);
+        for (uint32_t f = 0; f < MAX_FRAMES_IN_FLIGHT; f++)
+        {
+            auto *pDst = static_cast<ShDtalMember *>(dtalMembersBuffer->GetMapped(f));
+            memcpy(pDst, batch.pMembers, sizeof(ShDtalMember) * batch.memberCount);
+            dtalMembersCopyPending[f] = true;
+        }
 
-    dtalMemberCount = batch.memberCount;
+        dtalMemberCount = batch.memberCount;
+    }
 
     return true;
 }
@@ -1328,6 +1331,8 @@ void qray::LightManager::AddDirectionalLight(uint32_t frameIndex, const QrDirect
 bool qray::LightManager::GetLastDirectionalLight(float outColor[3], float outDirection[3],
                                                  float *outAngularRadius) const
 {
+    std::lock_guard<std::mutex> registryLock(registryMutex);
+
     if (dirLightCount == 0)
     {
         return false;
@@ -2749,10 +2754,13 @@ void qray::LightManager::SetClusterSkyVisibility(const uint8_t *pBits, uint32_t 
         }
     }
 
-    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
-        memcpy(clusterSkyVis->GetMapped(i), words, sizeof(words));
-        clusterSkyVisCopyPending[i] = true;
+        std::lock_guard<std::mutex> registryLock(registryMutex);
+        for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+        {
+            memcpy(clusterSkyVis->GetMapped(i), words, sizeof(words));
+            clusterSkyVisCopyPending[i] = true;
+        }
     }
 }
 

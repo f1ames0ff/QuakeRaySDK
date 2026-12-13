@@ -56,7 +56,6 @@ void qray::DecalManager::Upload(uint32_t frameIndex, const QrDecalUploadInfo &up
 {
     if (decalCount >= DECAL_MAX_COUNT)
     {
-        assert(0);
         return;
     }
 

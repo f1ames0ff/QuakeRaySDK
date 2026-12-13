@@ -296,6 +296,9 @@ private:
     bool UpdateWorldSamplers(uint32_t frameIndex, const QrDrawFrameTexturesParams *pTexturesParams);
 
     VkCommandBuffer BeginFrame(const QrStartFrameInfo &startInfo);
+    void FlushPendingPreFrameCmdLocked(uint32_t targetSlot);
+    void SubmitInFrameMaterialCmdLocked(uint32_t frameIndex);
+    void FinishFrameAndEndState(uint32_t frameIndex);
     void AcquireFrameImage(bool allowRecreate);
     void CompleteAcquireForPresent();
     bool RenderThroughRhi(const QrDrawFrameInfo &drawInfo);
@@ -350,6 +353,7 @@ private:
     bool                                    printedRasterOverflow = false;
     bool                                    printedParticlePointOverflow = false;
     uint32_t                                lastParticlePointOverflowWarnFrameId = 0;
+    std::mutex                              screenshotMutex;
     std::string                             pendingScreenshotPath;
 
     std::shared_ptr<MemoryAllocator>        memAllocator;
@@ -490,6 +494,7 @@ private:
     double                                  previousFrameTime;
     double                                  currentFrameTime;
 
+    mutable std::mutex                      frameStatsMutex;
     uint32_t                                statsRays = 0;
     uint32_t                                statsRaysPerCategory[RAY_STATS_CATEGORY_COUNT] = {};
     uint32_t                                statsFpsX10 = 0;
@@ -497,11 +502,14 @@ private:
     bool                                    statsGpuTimingValid = false;
     float                                   statsGpuFrameMs = 0.0f;
     float                                   statsGpuPassMs[QR_GPU_PASS_COUNT] = {};
+    std::array<float, QR_CPU_PASS_COUNT>    statsCpuPassMs{};
     std::mutex                              geometryUploadMutex;
     std::mutex                              rasterUploadMutex;
     std::mutex                              decalUploadMutex;
     std::mutex                              portalUploadMutex;
     std::mutex                              distortionUploadMutex;
+    mutable std::mutex                      fogAndSmokeMutex;
+    mutable std::mutex                      materialUploadMutex;
     std::atomic<uint64_t>                   uploadLockWaitSumNs[QR_UPLOAD_LANE_COUNT]{};
     std::atomic<uint64_t>                   uploadLockWaitMaxNs[QR_UPLOAD_LANE_COUNT]{};
     std::atomic<uint64_t>                   uploadLockHoldSumNs[QR_UPLOAD_LANE_COUNT]{};

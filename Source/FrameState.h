@@ -23,6 +23,7 @@
 #include <qray/qray.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 
@@ -42,16 +43,14 @@ private:
         VkPipelineStageFlags semaphoreWaitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
         VkCommandBuffer      preFrameCmd = VK_NULL_HANDLE;
         VkCommandBuffer      inFrameMaterialCmd = VK_NULL_HANDLE;
-        bool                 frameStarted = false;
+        std::atomic<bool>    frameStarted{ false };
     };
 
-    uint32_t                 frameIndex;
+    std::atomic<uint32_t>    frameIndex{ MAX_FRAMES_IN_FLIGHT - 1 };
     std::array<Slot, MAX_FRAMES_IN_FLIGHT> slots;
 
 public:
-    FrameState() :
-        frameIndex(MAX_FRAMES_IN_FLIGHT - 1)
-    {}
+    FrameState() = default;
 
     FrameState(const FrameState &other) = delete;
     FrameState(FrameState &&other) noexcept = delete;
@@ -60,14 +59,21 @@ public:
 
     uint32_t IncrementFrameIndexAndGet()
     {
-        frameIndex = (frameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
-        return frameIndex;
+        const uint32_t next = (frameIndex.load(std::memory_order_acquire) + 1u) % MAX_FRAMES_IN_FLIGHT;
+        frameIndex.store(next, std::memory_order_release);
+        return next;
+    }
+
+    uint32_t PeekNextFrameIndex() const
+    {
+        return (GetFrameIndex() + 1u) % MAX_FRAMES_IN_FLIGHT;
     }
 
     uint32_t GetFrameIndex() const
     {
-        assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
-        return frameIndex;
+        const uint32_t idx = frameIndex.load(std::memory_order_acquire);
+        assert(idx < MAX_FRAMES_IN_FLIGHT);
+        return idx;
     }
 
     static uint32_t GetPrevFrameIndex(uint32_t frameIndex)
@@ -80,20 +86,20 @@ public:
     {
         Slot &slot = GetSlot();
 
-        assert(!slot.frameStarted);
+        assert(!slot.frameStarted.load(std::memory_order_acquire));
         assert(slot.frameCmd == VK_NULL_HANDLE);
-        slot.frameStarted = true;
         slot.frameCmd = cmd;
+        slot.frameStarted.store(true, std::memory_order_release);
     }
 
     void OnEndFrame()
     {
         Slot &slot = GetSlot();
 
-        assert(slot.frameStarted);
+        assert(slot.frameStarted.load(std::memory_order_acquire));
         assert(slot.preFrameCmd == VK_NULL_HANDLE);
         assert(slot.inFrameMaterialCmd == VK_NULL_HANDLE);
-        slot.frameStarted = false;
+        slot.frameStarted.store(false, std::memory_order_release);
         slot.frameCmd = VK_NULL_HANDLE;
     }
 
@@ -109,7 +115,7 @@ public:
     {
         Slot &slot = GetSlot();
 
-        if (WasFrameStarted())
+        if (slot.frameStarted.load(std::memory_order_acquire))
         {
             if (slot.frameCmd != VK_NULL_HANDLE)
             {
@@ -153,7 +159,7 @@ public:
 
     bool WasFrameStarted() const
     {
-        return GetSlot().frameStarted;
+        return GetSlot().frameStarted.load(std::memory_order_acquire);
     }
 
     void SetSemaphore(VkSemaphore s, VkPipelineStageFlags waitStage)
@@ -162,6 +168,11 @@ public:
 
         slot.semaphoreToWait = s;
         slot.semaphoreWaitStage = waitStage;
+    }
+
+    bool HasSemaphoreToWait() const
+    {
+        return GetSlot().semaphoreToWait != VK_NULL_HANDLE;
     }
 
     VkSemaphore GetSemaphoreForWaitAndRemove(VkPipelineStageFlags *outWaitStage)
@@ -175,17 +186,28 @@ public:
         return s;
     }
 
+    void ResetForDestroy() noexcept
+    {
+        for (Slot &slot : slots)
+        {
+            slot.frameStarted.store(false, std::memory_order_release);
+            slot.frameCmd = VK_NULL_HANDLE;
+            slot.preFrameCmd = VK_NULL_HANDLE;
+            slot.inFrameMaterialCmd = VK_NULL_HANDLE;
+            slot.semaphoreToWait = VK_NULL_HANDLE;
+            slot.semaphoreWaitStage = 0;
+        }
+    }
+
 private:
     Slot &GetSlot()
     {
-        assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
-        return slots[frameIndex];
+        return slots[GetFrameIndex()];
     }
 
     const Slot &GetSlot() const
     {
-        assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
-        return slots[frameIndex];
+        return slots[GetFrameIndex()];
     }
 };
 

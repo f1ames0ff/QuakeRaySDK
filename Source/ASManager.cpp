@@ -484,7 +484,7 @@ void ASManager::SubmitStaticGeometry()
         return;
     }
 
-    VkCommandBuffer cmd = cmdManager->StartGraphicsCmd();
+    VkCommandBuffer cmd = cmdManager->StartMaintenanceCmd();
 
     collectorStatic->CopyFromStaging(cmd);
 
@@ -500,7 +500,7 @@ void ASManager::SubmitStaticGeometry()
 
     geomInfoMgr->CopyFromStaging(cmd, 0, false);
 
-    cmdManager->Submit(cmd, staticCopyFence);
+    cmdManager->SubmitMaintenance(cmd, staticCopyFence);
     Utils::WaitAndResetFence(device, staticCopyFence);
 
     staticGeneration++;

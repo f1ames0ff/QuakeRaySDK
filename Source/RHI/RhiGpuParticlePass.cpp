@@ -1013,10 +1013,13 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
         device, 48u, 48u, true, false,
         nvrhi::ResourceStates::UnorderedAccess, "RhiGpuParticle dummyWaveImpulses");
 
-    atlasCpu.assign(size_t(VECTOR_FIELD_BRICK_RES) * VECTOR_FIELD_BRICK_RES * VECTOR_FIELD_ATLAS_DEPTH * 4u, 0u);
-    atlasDirty = true;
+    {
+        std::lock_guard<std::mutex> vfLock(vectorFieldMutex);
+        atlasCpu.assign(size_t(VECTOR_FIELD_BRICK_RES) * VECTOR_FIELD_BRICK_RES * VECTOR_FIELD_ATLAS_DEPTH * 4u, 0u);
+        atlasDirty = true;
+        slotInUse.fill(false);
+    }
     pendingPoolReset = true;
-    slotInUse.fill(false);
 
     return particlePoolBuffer != nullptr && shatterCountersBuffer != nullptr &&
            vectorFieldAtlas != nullptr && vectorFieldSampler != nullptr &&
@@ -1029,6 +1032,7 @@ bool RhiGpuParticlePass::CreateSharedBuffers()
 
 uint32_t RhiGpuParticlePass::AllocateVectorFieldSlot(const std::vector<uint16_t> &brickHalfRgba)
 {
+    std::lock_guard<std::mutex> vfLock(vectorFieldMutex);
     const size_t expected = size_t(VECTOR_FIELD_BRICK_RES) * VECTOR_FIELD_BRICK_RES * VECTOR_FIELD_BRICK_RES * 4u;
     if (brickHalfRgba.size() != expected || atlasCpu.size() < expected * MAX_VECTOR_FIELD_SLOTS)
     {
@@ -1050,6 +1054,7 @@ uint32_t RhiGpuParticlePass::AllocateVectorFieldSlot(const std::vector<uint16_t>
 
 void RhiGpuParticlePass::FreeVectorFieldSlot(uint32_t slot)
 {
+    std::lock_guard<std::mutex> vfLock(vectorFieldMutex);
     if (slot < MAX_VECTOR_FIELD_SLOTS)
     {
         slotInUse[slot] = false;
@@ -1630,6 +1635,7 @@ void RhiGpuParticlePass::BuildMediumVolumes(const QrMediumVolume *pVolumes, uint
 
 void RhiGpuParticlePass::UploadDirtyAtlas(nvrhi::ICommandList *pCommandList)
 {
+    std::lock_guard<std::mutex> vfLock(vectorFieldMutex);
     if (!atlasDirty || vectorFieldAtlas == nullptr || atlasCpu.empty())
     {
         return;
@@ -2382,6 +2388,12 @@ void RhiGpuParticlePass::ReleaseTargets()
     shatterCountersBuffer = nullptr;
     vectorFieldAtlas = nullptr;
     vectorFieldSampler = nullptr;
+    {
+        std::lock_guard<std::mutex> vfLock(vectorFieldMutex);
+        atlasCpu.clear();
+        slotInUse.fill(false);
+        atlasDirty = false;
+    }
     dummyZeroTexture = nullptr;
     dummyZeroUintTexture = nullptr;
     dummyZeroCubeTexture = nullptr;

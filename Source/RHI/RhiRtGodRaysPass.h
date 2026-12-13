@@ -357,6 +357,7 @@ public:
                 PrintFunction pfnPrint);
 
     bool IsCreated() const { return created; }
+    bool IsReadyForParallel(uint32_t frameIndex, uint32_t width, uint32_t height) const;
 
     void SetCloudShadow(nvrhi::ITexture *texture, nvrhi::ISampler *sampler)
     {

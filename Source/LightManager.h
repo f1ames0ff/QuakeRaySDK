@@ -195,7 +195,7 @@ private:
     VkDevice device;
     VkBuffer talCdf;
 
-    std::mutex registryMutex;
+    mutable std::mutex registryMutex;
 
     std::shared_ptr<AutoBuffer> lightsBuffer;
     Buffer lightsBuffer_Prev;

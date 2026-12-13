@@ -152,6 +152,11 @@ bool qray::Scene::TryReserveInstancedUpload(
         throw QrException(QR_WRONG_FUNCTION_CALL, "Dynamic geometry must not be uploaded between qrStartNewScene and qrSubmitStaticGeometries calls");
     }
 
+    if (dynamicUniqueIDToSimpleIndex.Size() + 1u >= kDynamicUniqueIdTableCapacity)
+    {
+        return false;
+    }
+
     if (!asManager->TryReserveInstancedGeometry(frameIndex, uploadInfo, allowCacheMiss, outReservation))
     {
         return false;
@@ -162,10 +167,8 @@ bool qray::Scene::TryReserveInstancedUpload(
     bool insertedNew = false;
     const bool inserted = dynamicUniqueIDToSimpleIndex.TryInsertOrAssign(
         uploadInfo.uniqueID, UINT32_MAX, &insertedNew);
-    assert(inserted && insertedNew);
-    (void)inserted;
     (void)insertedNew;
-    return true;
+    return inserted;
 }
 
 void qray::Scene::PopulateInstancedUpload(
@@ -217,6 +220,11 @@ bool qray::Scene::TryReserveDynamicUpload(
         throw QrException(QR_WRONG_FUNCTION_CALL, "Dynamic geometry must not be uploaded between qrStartNewScene and qrSubmitStaticGeometries calls");
     }
 
+    if (dynamicUniqueIDToSimpleIndex.Size() + 1u >= kDynamicUniqueIdTableCapacity)
+    {
+        return false;
+    }
+
     if (bounds.localInit)
     {
         MergeWorldBounds(bounds.localMin, bounds.localMax);
@@ -232,10 +240,8 @@ bool qray::Scene::TryReserveDynamicUpload(
     bool insertedNew = false;
     const bool inserted = dynamicUniqueIDToSimpleIndex.TryInsertOrAssign(
         uploadInfo.uniqueID, outReservation.simpleIndex, &insertedNew);
-    assert(inserted && insertedNew);
-    (void)inserted;
     (void)insertedNew;
-    return true;
+    return inserted;
 }
 
 void qray::Scene::PopulateDynamicUpload(
@@ -292,6 +298,11 @@ bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadIn
             throw QrException(QR_WRONG_FUNCTION_CALL, "Dynamic geometry must not be uploaded between qrStartNewScene and qrSubmitStaticGeometries calls");
         }
 
+        if (dynamicUniqueIDToSimpleIndex.Size() + 1u >= kDynamicUniqueIdTableCapacity)
+        {
+            return false;
+        }
+
         if (localInit)
         {
             MergeWorldBounds(localMin, localMax);
@@ -304,10 +315,8 @@ bool qray::Scene::UploadWithBounds(uint32_t frameIndex, const QrGeometryUploadIn
             bool insertedNew = false;
             const bool inserted = dynamicUniqueIDToSimpleIndex.TryInsertOrAssign(
                 uploadInfo.uniqueID, simpleIndex, &insertedNew);
-            assert(inserted && insertedNew);
-            (void)inserted;
             (void)insertedNew;
-            return true;
+            return inserted;
         }
     }
     else

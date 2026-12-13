@@ -267,6 +267,15 @@ public:
                                  uint32_t upscaledHeight,
                                  nvrhi::IBuffer *pUniformBuffer);
 
+    bool PrepareTargetsForFrame(nvrhi::ICommandList *pCommandList,
+                                uint32_t frameIndex,
+                                const Framebuffers *pFramebuffers,
+                                uint32_t width,
+                                uint32_t height,
+                                uint32_t upscaledWidth,
+                                uint32_t upscaledHeight,
+                                nvrhi::IBuffer *pUniformBuffer);
+
     // One call per frame, on the frame context's open command list of 'frameIndex', after the
     // frame's ray-tracing passes (RhiRtDirectPass::Render and RhiRtIndirectPass::Render) of the
     // same slot. 'pFramebuffers' is the engine's framebuffer registry, 'width'/'height' the render

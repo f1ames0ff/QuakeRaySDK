@@ -115,7 +115,7 @@ namespace
                 static_cast<uint32_t>(postClearBarriers.size()), postClearBarriers.data());
         }
 
-        cmdManager->Submit(cmd);
+        cmdManager->SubmitMaintenance(cmd);
         cmdManager->WaitGraphicsIdle();
     }
 }
@@ -227,7 +227,7 @@ bool Framebuffers::EnsureLegacyAllocated(bool needLegacyGi, bool needGradient, b
         vkDeviceWaitIdle(device);
     }
 
-    VkCommandBuffer cmd = cmdManager->StartGraphicsCmd();
+    VkCommandBuffer cmd = cmdManager->StartMaintenanceCmd();
     std::vector<VkImageMemoryBarrier> barriers;
     std::vector<VkImage> zeroClearImages;
 
@@ -349,8 +349,7 @@ void Framebuffers::CreateSingleImage(uint32_t i,
         VK_IMAGE_USAGE_SAMPLED_BIT;
     imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    if ((flags & FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_IS_ATTACHMENT) != 0 ||
-        i == FB_IMAGE_INDEX_SCREEN_EMIS_R_T)
+    if ((flags & FB_IMAGE_FLAGS_FRAMEBUF_FLAGS_IS_ATTACHMENT) != 0)
     {
         imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
@@ -404,7 +403,7 @@ void Framebuffers::CreateSingleImage(uint32_t i,
 
 void Framebuffers::CreateImages(ResolutionState resolutionState)
 {
-    VkCommandBuffer cmd = cmdManager->StartGraphicsCmd();
+    VkCommandBuffer cmd = cmdManager->StartMaintenanceCmd();
 
     std::vector<VkImageMemoryBarrier> barriers;
     std::vector<VkImage> zeroClearImages;

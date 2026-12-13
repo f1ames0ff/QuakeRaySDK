@@ -16,6 +16,8 @@
 //
 
 #include "RhiFrameContext.h"
+
+#include <array>
 #include "../CpuFrameProfiler.h"
 
 #include <utility>
@@ -166,10 +168,15 @@ void RhiFrameContext::WaitForSlot(uint32_t slot, CpuFrameProfiler *cpuProfiler)
         drainedAny = true;
     }
 
-    if (drainedAny)
+    std::vector<std::function<void()>> toDrop;
+    {
+        std::lock_guard<std::mutex> lock(retireMutex);
+        toDrop.swap(s.retireQueue);
+    }
+    if (drainedAny || !toDrop.empty())
     {
         CpuProfileScope collect(cpuProfiler, QR_CPU_PASS_SLOT_GC);
-        s.retireQueue.clear();
+        toDrop.clear();
         device->runGarbageCollection();
     }
 
@@ -275,6 +282,11 @@ void RhiFrameContext::AbortSlot(uint32_t slot, nvrhi::CommandQueue queue)
     if (slots[slot].isOpen)
     {
         EndSlot(slot, VK_NULL_HANDLE, VK_NULL_HANDLE, queue);
+    }
+    else if (slots[slot].hasSubmission && slots[slot].frameDoneQuery != nullptr)
+    {
+        device->resetEventQuery(slots[slot].frameDoneQuery);
+        device->setEventQuery(slots[slot].frameDoneQuery, queue);
     }
 }
 
@@ -531,6 +543,7 @@ void RhiFrameContext::RetireRelease(std::function<void()> release)
     // Without slots there is no submission of this context that could still reference the resource,
     // so nothing can be deferred behind: release at once instead of writing out of bounds. Before the
     // first BeginSlot everything lands in slot 0, which the header calls safe - nothing is in flight.
+    std::lock_guard<std::mutex> lock(retireMutex);
     if (slots.empty())
     {
         release();
@@ -538,6 +551,177 @@ void RhiFrameContext::RetireRelease(std::function<void()> release)
     }
 
     slots[currentSlot].retireQueue.push_back(std::move(release));
+}
+
+nvrhi::ICommandList *RhiFrameContext::GetAuxGraphicsCommandList(uint32_t slotIndex, uint32_t auxIndex)
+{
+    if (device == nullptr || slotIndex >= slots.size() || auxIndex >= kMaxAuxGraphicsLists)
+    {
+        return nullptr;
+    }
+
+    Slot &s = slots[slotIndex];
+    if (s.auxCommandLists[auxIndex] == nullptr)
+    {
+        nvrhi::CommandListParameters params;
+        params.queueType = nvrhi::CommandQueue::Graphics;
+        s.auxCommandLists[auxIndex] = device->createCommandList(params);
+    }
+    return s.auxCommandLists[auxIndex].Get();
+}
+
+nvrhi::ICommandList *RhiFrameContext::GetAsyncComputeCommandList(uint32_t slotIndex)
+{
+    if (!hasAsyncCompute || device == nullptr || slotIndex >= slots.size())
+    {
+        return nullptr;
+    }
+
+    Slot &s = slots[slotIndex];
+    if (s.computeCommandList == nullptr)
+    {
+        nvrhi::CommandListParameters params;
+        params.queueType = nvrhi::CommandQueue::Compute;
+        s.computeCommandList = device->createCommandList(params);
+    }
+    return s.computeCommandList.Get();
+}
+
+uint64_t RhiFrameContext::SubmitGraphicsBatch(uint32_t slotIndex,
+                                              nvrhi::ICommandList *const *lists,
+                                              uint32_t count)
+{
+    if (device == nullptr || slotIndex >= slots.size() || lists == nullptr || count == 0u)
+    {
+        return 0u;
+    }
+
+    std::array<nvrhi::ICommandList *, kMaxAuxGraphicsLists + 4u> compact = {};
+    uint32_t validCount = 0u;
+    for (uint32_t i = 0u; i < count && validCount < compact.size(); ++i)
+    {
+        if (lists[i] != nullptr)
+        {
+            compact[validCount++] = lists[i];
+        }
+    }
+    if (validCount == 0u)
+    {
+        return 0u;
+    }
+
+    const uint64_t inst = device->executeCommandLists(
+        compact.data(), validCount, nvrhi::CommandQueue::Graphics);
+    Slot &s = slots[slotIndex];
+    s.lastGraphicsInstance = inst;
+    s.computeWaitGraphicsInstance = inst;
+    s.hasSubmission = true;
+    return inst;
+}
+
+void RhiFrameContext::SubmitAsyncComputeList(uint32_t slotIndex, uint64_t waitGraphicsInstance)
+{
+    if (!hasAsyncCompute || device == nullptr || slotIndex >= slots.size())
+    {
+        return;
+    }
+
+    Slot &s = slots[slotIndex];
+    if (s.computeCommandList == nullptr)
+    {
+        return;
+    }
+
+    if (s.lastComputeInstance != 0u)
+    {
+        device->queueWaitForCommandList(
+            nvrhi::CommandQueue::Compute, nvrhi::CommandQueue::Compute, s.lastComputeInstance);
+    }
+
+    if (waitGraphicsInstance != 0u)
+    {
+        device->queueWaitForCommandList(
+            nvrhi::CommandQueue::Compute, nvrhi::CommandQueue::Graphics, waitGraphicsInstance);
+    }
+
+    s.lastComputeInstance = device->executeCommandList(
+        s.computeCommandList.Get(), nvrhi::CommandQueue::Compute);
+    s.computeIsOpen = false;
+    s.hasComputeSubmission = true;
+    if (s.computeDoneQuery != nullptr)
+    {
+        device->resetEventQuery(s.computeDoneQuery);
+        device->setEventQuery(s.computeDoneQuery, nvrhi::CommandQueue::Compute);
+    }
+}
+
+void RhiFrameContext::QueueGraphicsWaitOnAsyncCompute(uint32_t slotIndex)
+{
+    if (!hasAsyncCompute || device == nullptr || slotIndex >= slots.size())
+    {
+        return;
+    }
+
+    Slot &s = slots[slotIndex];
+    if (s.hasComputeSubmission && s.lastComputeInstance != 0u)
+    {
+        device->queueWaitForCommandList(
+            nvrhi::CommandQueue::Graphics, nvrhi::CommandQueue::Compute, s.lastComputeInstance);
+    }
+}
+
+void RhiFrameContext::EndSlotBatch(uint32_t slotIndex,
+                                   nvrhi::ICommandList *const *lists,
+                                   uint32_t count,
+                                   VkSemaphore semaphoreToWait,
+                                   VkSemaphore semaphoreToSignal,
+                                   nvrhi::CommandQueue queue)
+{
+    if (device == nullptr || slotIndex >= slots.size())
+    {
+        return;
+    }
+
+    Slot &s = slots[slotIndex];
+    if (semaphoreToWait != VK_NULL_HANDLE)
+    {
+        device->queueWaitForSemaphore(queue, semaphoreToWait, 0);
+    }
+    if (semaphoreToSignal != VK_NULL_HANDLE)
+    {
+        device->queueSignalSemaphore(queue, semaphoreToSignal, 0);
+    }
+
+    if (s.isOpen && s.commandList != nullptr)
+    {
+        s.commandList->close();
+        s.isOpen = false;
+    }
+
+    if (lists != nullptr && count > 0u)
+    {
+        std::array<nvrhi::ICommandList *, kMaxAuxGraphicsLists + 4u> compact = {};
+        uint32_t validCount = 0u;
+        for (uint32_t i = 0u; i < count && validCount < compact.size(); ++i)
+        {
+            if (lists[i] != nullptr)
+            {
+                compact[validCount++] = lists[i];
+            }
+        }
+        if (validCount > 0u)
+        {
+            s.lastGraphicsInstance = device->executeCommandLists(
+                compact.data(), validCount, queue);
+            s.hasSubmission = true;
+        }
+    }
+
+    if (s.frameDoneQuery != nullptr)
+    {
+        device->resetEventQuery(s.frameDoneQuery);
+        device->setEventQuery(s.frameDoneQuery, queue);
+    }
 }
 
 void RhiFrameContext::WaitForIdle()
@@ -551,11 +735,15 @@ void RhiFrameContext::WaitForIdle()
     // slots themselves stay; IsCreated() turns false only at the destructor.
     for (Slot &s : slots)
     {
-        s.retireQueue.clear();
+        {
+            std::lock_guard<std::mutex> lock(retireMutex);
+            s.retireQueue.clear();
+        }
         s.hasComputeSubmission = false;
         s.computeIsOpen = false;
         s.computeWaitGraphicsInstance = 0;
         s.lastComputeInstance = 0;
+        s.lastGraphicsInstance = 0;
         if (device != nullptr && s.computeDoneQuery != nullptr)
         {
             device->resetEventQuery(s.computeDoneQuery);
@@ -571,6 +759,10 @@ void RhiFrameContext::WaitForIdle()
         }
         s.frameDoneQuery = nullptr;
         s.commandList = nullptr;
+        for (nvrhi::CommandListHandle &aux : s.auxCommandLists)
+        {
+            aux = nullptr;
+        }
     }
     hasAsyncCompute = false;
 }

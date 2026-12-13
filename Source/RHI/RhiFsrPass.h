@@ -280,6 +280,9 @@ public:
     // own wrap claims; the caller's copy or sample has to follow the state steps of the class
     // comment and leave the image in UnorderedAccess for the next frame.
     nvrhi::ITexture *GetOutputTexture(uint32_t frameIndex) const;
+    bool IsSteadyStateForFrame(uint32_t frameIndex,
+                               const Framebuffers *pFramebuffers,
+                               const RenderResolutionHelper &renderResolution) const;
 
     // Drops every slot's four image wraps and retires them through the frame context's queue. The
     // caller has to call it before the engine destroys its framebuffer images (the

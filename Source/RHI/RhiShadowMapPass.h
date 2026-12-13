@@ -242,6 +242,13 @@ public:
     // they describe the image that is currently in the shadow map.
     const float *GetViewProjection() const { return lastViewProjection; }
     float GetDepthScale() const { return lastDepthScale; }
+    bool IsReadyForParallel() const { return created && renderedOnce; }
+
+    static void ComputeShadowViewProjection(const float sunDirection[3],
+                                            const float aabbMin[3],
+                                            const float aabbMax[3],
+                                            float outViewProjection[16],
+                                            float *outDepthScale);
 
 private:
     // One draw of one list, with only the fields the shadow map consumes: the model matrix the
@@ -319,6 +326,7 @@ private:
 
     bool warnedMissingGeometryBuffers = false;
     bool warnedBufferFlags = false;
+    bool renderedOnce = false;
 
     bool created = false;
 };

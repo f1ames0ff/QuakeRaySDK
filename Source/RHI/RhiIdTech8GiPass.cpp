@@ -1788,6 +1788,79 @@ void RhiIdTech8GiPass::Render(nvrhi::ICommandList *pCommandList, uint32_t frameI
     DispatchFinalGatherAndUpscale(pCommandList, frameIndex, inputs);
 }
 
+bool RhiIdTech8GiPass::BeginParallelFrame(nvrhi::ICommandList *pSetupCmd,
+                                          uint32_t frameIndex,
+                                          const RenderInputs &inputs)
+{
+    if (!created || pSetupCmd == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return false;
+    }
+
+    if (inputs.width == 0 || inputs.height == 0 || inputs.framebuffers == nullptr ||
+        !ValidateUniformWrap(inputs.uniformBuffer))
+    {
+        return false;
+    }
+
+    if (inputs.finalGatherEnabled &&
+        (inputs.topLevel == nullptr || !ValidateVertexBuffers(inputs.vertexData)))
+    {
+        return false;
+    }
+
+    if (inputs.ssdoEnabled)
+    {
+        UpdateSsdoEnableTransition(true);
+    }
+    if (inputs.finalGatherEnabled)
+    {
+        UpdateFgEnableTransition(true);
+    }
+
+    const uint32_t fgStep = (inputs.finalGatherQuality != 0u) ? 4u : 2u;
+    if (!EnsureRenderTargets(inputs.width, inputs.height, fgStep, inputs.finalGatherEnabled, inputs.ssdoEnabled))
+    {
+        return false;
+    }
+
+    ClearPendingTextures(pSetupCmd);
+
+    FrameTarget &target = targets[frameIndex];
+    if (!EnsureFramebufferWraps(target, frameIndex, inputs) ||
+        !PrepareUniformSet(target, inputs.uniformBuffer))
+    {
+        return false;
+    }
+
+    if (inputs.ssdoEnabled)
+    {
+        const uint32_t ssdoSlot = ssdoTemporalSeq & 1u;
+        if (!EnsureSsdoSets(frameIndex, target, ssdoSlot))
+        {
+            return false;
+        }
+    }
+
+    if (inputs.finalGatherEnabled)
+    {
+        const uint32_t giSlot = giTemporalSeq & 1u;
+        nvrhi::ITexture *const pScreenPrev = (screenCaptureCount > 0)
+            ? screenRadianceHistory[(screenCaptureCount - 1u) & 1u].Get()
+            : fallbackBlackTex.Get();
+        if (!PrepareSharedSets(target, inputs) ||
+            !EnsureFinalGatherSet(target, pScreenPrev) ||
+            !EnsureDenoiseSets(frameIndex, target) ||
+            !EnsureUpscaleSet(frameIndex, target, giSlot, inputs.ssdoEnabled))
+        {
+            return false;
+        }
+    }
+
+    RefreshComposeSets(frameIndex, inputs.finalGatherEnabled, inputs.ssdoEnabled);
+    return true;
+}
+
 void RhiIdTech8GiPass::CaptureScreenRadiance(nvrhi::ICommandList *pCommandList,
                                              nvrhi::ITexture *pBloomInputTexture,
                                              uint32_t width,

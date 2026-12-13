@@ -107,6 +107,7 @@ public:
     void DispatchSsdo(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
     void DispatchFinalGatherAndUpscale(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
     void Render(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const RenderInputs &inputs);
+    bool BeginParallelFrame(nvrhi::ICommandList *pSetupCmd, uint32_t frameIndex, const RenderInputs &inputs);
 
     void CaptureScreenRadiance(nvrhi::ICommandList *pCommandList,
                                nvrhi::ITexture *pBloomInputTexture,

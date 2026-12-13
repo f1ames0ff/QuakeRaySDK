@@ -188,6 +188,7 @@ public:
     // set 11 can never be null.
     nvrhi::BindingSetHandle GetRayStatsSet(uint32_t frameIndex) const;
     nvrhi::BindingSetHandle GetAsyncRayStatsSet(uint32_t frameIndex) const;
+    bool PrepareRayStatsSet(uint32_t frameIndex);
     bool PrepareAsyncRayStatsSet(uint32_t frameIndex) const;
 
     // Set 8's real content: the coordinator's render cubemap and its sampler - stream S1's
@@ -360,7 +361,6 @@ private:
     // stand-in fallback and the caller still records its dispatch - the ray statistics are
     // diagnostics and must never stop the trace.
     bool InitRayStatsResources();
-    bool PrepareRayStatsSet(uint32_t frameIndex);
     bool PrepareRayStatsSlot(uint32_t frameIndex,
                              VkBuffer rawBuffer,
                              const char *debugPrefix,

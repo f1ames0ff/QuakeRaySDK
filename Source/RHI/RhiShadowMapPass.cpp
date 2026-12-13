@@ -762,8 +762,24 @@ bool RhiShadowMapPass::Render(nvrhi::ICommandList *pCommandList,
 
     pCommandList->setTextureState(depthTexture, nvrhi::AllSubresources,
                                   nvrhi::ResourceStates::NonPixelShaderResource | nvrhi::ResourceStates::DepthRead);
+    renderedOnce = true;
 
     return true;
+}
+
+void RhiShadowMapPass::ComputeShadowViewProjection(const float sunDirection[3],
+                                                   const float aabbMin[3],
+                                                   const float aabbMax[3],
+                                                   float outViewProjection[16],
+                                                   float *outDepthScale)
+{
+    if (sunDirection == nullptr || aabbMin == nullptr || aabbMax == nullptr ||
+        outViewProjection == nullptr || outDepthScale == nullptr)
+    {
+        return;
+    }
+
+    ComputeViewProjection(sunDirection, aabbMin, aabbMax, outViewProjection, outDepthScale);
 }
 
 nvrhi::ITexture *RhiShadowMapPass::GetTexture() const

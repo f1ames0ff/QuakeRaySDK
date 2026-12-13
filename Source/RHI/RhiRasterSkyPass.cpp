@@ -459,6 +459,31 @@ bool RhiRasterSkyPass::Create(nvrhi::IDevice *pDevice,
     return true;
 }
 
+bool RhiRasterSkyPass::IsReadyForParallel(const RasterizedDataCollector::DrawInfo *pDraws,
+                                          uint32_t drawCount,
+                                          bool applyVertexColorGamma) const
+{
+    if (!created || pDraws == nullptr || drawCount == 0u)
+    {
+        return true;
+    }
+    if (depthTexture == nullptr)
+    {
+        return false;
+    }
+    for (uint32_t i = 0u; i < drawCount; i++)
+    {
+        const uint32_t stateFlags = ConvertToStateFlags(
+            pDraws[i].pipelineState, pDraws[i].blendFuncSrc, pDraws[i].blendFuncDst);
+        const uint32_t key = stateFlags | (applyVertexColorGamma ? PIPELINE_STATE_VALUE_VERTEX_COLOR_GAMMA : 0u);
+        if (pipelines.find(key) == pipelines.end())
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 void RhiRasterSkyPass::SetGeometryBuffers(nvrhi::IBuffer *pVertexBuffer, nvrhi::IBuffer *pIndexBuffer)
 {
     vertexBuffer = pVertexBuffer;

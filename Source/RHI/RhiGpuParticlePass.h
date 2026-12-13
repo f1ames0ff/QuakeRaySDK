@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -434,6 +435,7 @@ private:
     nvrhi::BufferHandle dummyWaveImpulseCounterBuffer;
     nvrhi::BufferHandle dummyWaveImpulseBuffer;
 
+    mutable std::mutex vectorFieldMutex;
     std::array<bool, MAX_VECTOR_FIELD_SLOTS> slotInUse = {};
     std::vector<uint16_t> atlasCpu;
     bool atlasDirty = true;

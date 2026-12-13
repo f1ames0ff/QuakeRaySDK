@@ -706,6 +706,7 @@ NvrhiFrameSkeleton::NvrhiFrameSkeleton(nvrhi::IDevice *pDevice,
     }
 
     OnSwapchainCreate(pSwapchain);
+    parallelWarmFramesRemaining = MAX_FRAMES_IN_FLIGHT;
 }
 
 NvrhiFrameSkeleton::~NvrhiFrameSkeleton()
@@ -717,6 +718,7 @@ NvrhiFrameSkeleton::~NvrhiFrameSkeleton()
     }
 
     ReleaseFramebufferTargets();
+    commandRecorder.Shutdown();
     DestroySwapchainResources();
 
     // The pass wraps engine images and owns the pipelines and the target of the sky; it goes after
@@ -784,10 +786,17 @@ bool NvrhiFrameSkeleton::IsUnavailable() const
     return unavailable;
 }
 
+bool NvrhiFrameSkeleton::HasPendingScreenshot() const
+{
+    std::lock_guard<std::mutex> lock(readbackMutex);
+    return screenshotPending || !screenshotPath.empty();
+}
+
 void NvrhiFrameSkeleton::RequestScreenshot(const std::string &path)
 {
     if (!path.empty())
     {
+        std::lock_guard<std::mutex> lock(readbackMutex);
         screenshotPath = path;
     }
 }
@@ -954,12 +963,15 @@ QrResult NvrhiFrameSkeleton::GetFrameReadbackRequirements(QrFrameReadbackFormat 
         return QR_FEATURE_UNAVAILABLE;
     }
 
-    if (swapchainTextures.empty())
+    nvrhi::TextureDesc desc;
     {
-        return QR_FRAME_NOT_READY;
+        std::lock_guard<std::mutex> lock(readbackMutex);
+        if (swapchainTextures.empty())
+        {
+            return QR_FRAME_NOT_READY;
+        }
+        desc = swapchainTextures.front()->getDesc();
     }
-
-    const nvrhi::TextureDesc &desc = swapchainTextures.front()->getDesc();
 
     if (desc.width == 0 || desc.height == 0 || !IsReadbackSourceFormat(desc.format))
     {
@@ -977,7 +989,7 @@ QrResult NvrhiFrameSkeleton::RequestFrameReadback(uint32_t frameIndex,
                                                    const QrFrameReadbackInfo &info,
                                                    uint64_t &requestId)
 {
-    if (frameIndex >= readbackSlots.size() || info.pDst == nullptr)
+    if (info.pDst == nullptr)
     {
         return QR_WRONG_ARGUMENT;
     }
@@ -986,6 +998,12 @@ QrResult NvrhiFrameSkeleton::RequestFrameReadback(uint32_t frameIndex,
         !IsReadbackFormatSupported(info.format))
     {
         return QR_FEATURE_UNAVAILABLE;
+    }
+
+    std::lock_guard<std::mutex> lock(readbackMutex);
+    if (frameIndex >= readbackSlots.size())
+    {
+        return QR_WRONG_ARGUMENT;
     }
 
     ReadbackSlot &slot = readbackSlots[frameIndex];
@@ -1039,6 +1057,7 @@ QrResult NvrhiFrameSkeleton::GetFrameReadbackStatus(uint64_t requestId, QrBool32
         return QR_READBACK_INVALID;
     }
 
+    std::lock_guard<std::mutex> lock(readbackMutex);
     for (const ReadbackSlot &slot : readbackSlots)
     {
         if (slot.requestId != requestId)
@@ -1060,61 +1079,74 @@ QrResult NvrhiFrameSkeleton::GetFrameReadbackStatus(uint64_t requestId, QrBool32
 
 void NvrhiFrameSkeleton::CompleteFrameReadback(uint32_t frameIndex)
 {
-    if (frameIndex >= readbackSlots.size())
+    nvrhi::StagingTextureHandle localStaging;
+    QrFrameReadbackInfo localInfo = {};
+    uint64_t localRequestId = 0;
+    float paperWhiteNits = 200.0f;
     {
-        return;
-    }
+        std::lock_guard<std::mutex> lock(readbackMutex);
+        if (frameIndex >= readbackSlots.size())
+        {
+            return;
+        }
 
-    ReadbackSlot &slot = readbackSlots[frameIndex];
+        ReadbackSlot &slot = readbackSlots[frameIndex];
 
-    if (!slot.pending)
-    {
-        return;
-    }
+        if (!slot.pending)
+        {
+            return;
+        }
 
-    slot.pending = false;
+        slot.pending = false;
+        localStaging = slot.staging;
+        localInfo = slot.info;
+        localRequestId = slot.requestId;
+        paperWhiteNits = lastHdrPaperWhiteNits;
 
-    if (slot.staging == nullptr || slot.info.pDst == nullptr)
-    {
-        slot.failed = true;
-        return;
+        if (localStaging == nullptr || localInfo.pDst == nullptr)
+        {
+            slot.failed = true;
+            return;
+        }
     }
 
     size_t sourceRowPitch = 0;
-    void *data = device->mapStagingTexture(slot.staging, nvrhi::TextureSlice(),
+    void *data = device->mapStagingTexture(localStaging, nvrhi::TextureSlice(),
                                            nvrhi::CpuAccessMode::Read, &sourceRowPitch);
-
-    if (data == nullptr)
+    bool ok = false;
+    if (data != nullptr)
     {
-        slot.failed = true;
-        return;
+        const nvrhi::TextureDesc &desc = localStaging->getDesc();
+        const bool targetBgra = localInfo.format == QR_FRAME_READBACK_FORMAT_BGRA8_UNORM;
+        const uint32_t bpp = ReadbackSourceBytesPerPixel(desc.format);
+
+        if (sourceRowPitch >= size_t(desc.width) * bpp &&
+            localInfo.bufferSize >= uint64_t(localInfo.rowPitch) * desc.height)
+        {
+            for (uint32_t y = 0; y < desc.height; y++)
+            {
+                const uint8_t *src = static_cast<const uint8_t *>(data) + size_t(y) * sourceRowPitch;
+                uint8_t *dst = static_cast<uint8_t *>(localInfo.pDst) + size_t(y) * localInfo.rowPitch;
+                ConvertSwapchainRowToSdr8(desc.format, desc.width, paperWhiteNits, targetBgra, src, dst);
+            }
+            ok = true;
+        }
+
+        device->unmapStagingTexture(localStaging);
     }
 
-    const nvrhi::TextureDesc &desc = slot.staging->getDesc();
-    const bool targetBgra = slot.info.format == QR_FRAME_READBACK_FORMAT_BGRA8_UNORM;
-    const uint32_t bpp = ReadbackSourceBytesPerPixel(desc.format);
-
-    if (sourceRowPitch < size_t(desc.width) * bpp ||
-        slot.info.bufferSize < uint64_t(slot.info.rowPitch) * desc.height)
+    std::lock_guard<std::mutex> lock(readbackMutex);
+    ReadbackSlot &slot = readbackSlots[frameIndex];
+    if (slot.requestId == localRequestId && !slot.failed)
     {
-        device->unmapStagingTexture(slot.staging);
-        slot.failed = true;
-        return;
+        slot.ready = ok;
+        slot.failed = !ok;
     }
-
-    for (uint32_t y = 0; y < desc.height; y++)
-    {
-        const uint8_t *src = static_cast<const uint8_t *>(data) + size_t(y) * sourceRowPitch;
-        uint8_t *dst = static_cast<uint8_t *>(slot.info.pDst) + size_t(y) * slot.info.rowPitch;
-        ConvertSwapchainRowToSdr8(desc.format, desc.width, lastHdrPaperWhiteNits, targetBgra, src, dst);
-    }
-
-    device->unmapStagingTexture(slot.staging);
-    slot.ready = true;
 }
 
 void NvrhiFrameSkeleton::DestroyFrameReadback()
 {
+    std::lock_guard<std::mutex> lock(readbackMutex);
     for (ReadbackSlot &slot : readbackSlots)
     {
         if (slot.queued || slot.pending || slot.ready)
@@ -1933,12 +1965,13 @@ void NvrhiFrameSkeleton::RecordDirectAndIndirectPasses(nvrhi::ICommandList *pCom
                                                        const SkyFrameInputs &sky,
                                                        const ShGlobalUniform *pUniform,
                                                        const RhiRtPrimaryPass::VertexData &passVertexData,
-                                                       bool filterEnabled)
+                                                       bool filterEnabled,
+                                                       bool allowAsyncSsdo)
 {
     const bool giReady = idTech8GiPass != nullptr && idTech8GiPass->IsCreated() && pUniform != nullptr;
     const bool ssdoActive = giReady && pUniform->ssdoParams[0] > 0.5f;
     const bool gradientOff = !filterEnabled || (pUniform != nullptr && pUniform->fltEnable[1] >= 0.5f);
-    const bool wantAsyncSsdo = ssdoActive && gradientOff && pUniform->finalGatherParams[3] != 0u;
+    const bool wantAsyncSsdo = allowAsyncSsdo && ssdoActive && gradientOff && pUniform->finalGatherParams[3] != 0u;
 
     const uint64_t asyncSsdoInstance = wantAsyncSsdo
         ? TryLaunchAsyncSsdoOverlap(pCommandList, frameIndex, sky, pUniform, passVertexData)
@@ -2468,6 +2501,1250 @@ static nvrhi::ITexture *ResolvePostOrComposeTexture(const RhiPostEffectPass *pos
     return rtComposePass != nullptr ? rtComposePass->GetUpscaledTexture(frameIndex) : nullptr;
 }
 
+bool NvrhiFrameSkeleton::EnsureWorldTonemappingBuffers(const SkyFrameInputs &sky)
+{
+    if (sky.tonemapping == nullptr)
+    {
+        return false;
+    }
+    if (worldTonemappingBuffers[0] != nullptr)
+    {
+        return true;
+    }
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        nvrhi::BufferDesc tonemappingDesc;
+        tonemappingDesc.byteSize = sky.tonemapping->GetElementSize();
+        tonemappingDesc.structStride = sky.tonemapping->GetElementSize();
+        tonemappingDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+        tonemappingDesc.keepInitialState = true;
+        tonemappingDesc.debugName = "RHI world tonemapping wrap " + std::to_string(i);
+
+        worldTonemappingBuffers[i] = device->createHandleForNativeBuffer(
+            nvrhi::ObjectTypes::VK_Buffer,
+            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
+                sky.tonemapping->GetBuffer(i)))),
+            tonemappingDesc);
+    }
+
+    return worldTonemappingBuffers[0] != nullptr;
+}
+
+bool NvrhiFrameSkeleton::EnsureDecalBuffers(nvrhi::ICommandList *pCommandList,
+                                            uint32_t frameIndex,
+                                            const SkyFrameInputs &sky,
+                                            bool recordCopy)
+{
+    if (decalPass == nullptr || !decalPass->IsCreated() || sky.decalCount == 0 ||
+        sky.decalStaging == 0 || sky.decalDevice == 0 || sky.decalBufferSize == 0)
+    {
+        return false;
+    }
+
+    if (decalStagingWraps[frameIndex] == nullptr ||
+        decalStagingHandles[frameIndex] != sky.decalStaging)
+    {
+        if (decalStagingWraps[frameIndex] != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(decalStagingWraps[frameIndex]);
+        }
+
+        nvrhi::BufferDesc desc;
+        desc.byteSize = sky.decalBufferSize;
+        desc.initialState = nvrhi::ResourceStates::CopySource;
+        desc.keepInitialState = true;
+        desc.debugName = "RHI decal staging (copy source)";
+
+        decalStagingWraps[frameIndex] = device->createHandleForNativeBuffer(
+            nvrhi::ObjectTypes::VK_Buffer,
+            nvrhi::Object(static_cast<uint64_t>(sky.decalStaging)),
+            desc);
+        decalStagingHandles[frameIndex] =
+            decalStagingWraps[frameIndex] != nullptr ? sky.decalStaging : 0;
+    }
+
+    if (decalDeviceWrap == nullptr || decalDeviceHandle != sky.decalDevice)
+    {
+        if (decalDeviceWrap != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(decalDeviceWrap);
+        }
+
+        nvrhi::BufferDesc desc;
+        desc.byteSize = sky.decalBufferSize;
+        desc.structStride = sizeof(ShDecalInstance);
+        desc.canHaveUAVs = true;
+        desc.initialState = nvrhi::ResourceStates::CopyDest;
+        desc.keepInitialState = true;
+        desc.debugName = "RHI decal instances (set 3)";
+
+        decalDeviceWrap = device->createHandleForNativeBuffer(
+            nvrhi::ObjectTypes::VK_Buffer,
+            nvrhi::Object(static_cast<uint64_t>(sky.decalDevice)),
+            desc);
+        decalDeviceHandle = decalDeviceWrap != nullptr ? sky.decalDevice : 0;
+
+        decalPass->SetInstanceBuffer(decalDeviceWrap.Get());
+    }
+
+    if (recordCopy && pCommandList != nullptr &&
+        decalStagingWraps[frameIndex] != nullptr && decalDeviceWrap != nullptr &&
+        sky.decalCopySize > 0)
+    {
+        pCommandList->copyBuffer(decalDeviceWrap.Get(), 0,
+                                 decalStagingWraps[frameIndex].Get(), 0, sky.decalCopySize);
+    }
+
+    return decalStagingWraps[frameIndex] != nullptr && decalDeviceWrap != nullptr;
+}
+
+void NvrhiFrameSkeleton::RecordDecalPass(nvrhi::ICommandList *pCommandList,
+                                         uint32_t frameIndex,
+                                         const SkyFrameInputs &sky)
+{
+    if (!EnsureDecalBuffers(pCommandList, frameIndex, sky, true))
+    {
+        return;
+    }
+
+    BeginGpuPass(pCommandList, frameIndex, GPU_PASS_DECALS);
+    decalPass->Render(pCommandList, frameIndex, sky.framebuffers, sky.width, sky.height,
+                      worldUniformBuffer.Get(), sky.decalCount);
+    EndGpuPass(pCommandList, frameIndex, GPU_PASS_DECALS);
+}
+
+bool NvrhiFrameSkeleton::EnsurePortalBuffers(nvrhi::ICommandList *pCommandList,
+                                             uint32_t frameIndex,
+                                             const SkyFrameInputs &sky,
+                                             bool recordCopy)
+{
+    if (reflRefrPass == nullptr || !reflRefrPass->IsCreated() ||
+        sky.portalStaging == 0 || sky.portalDevice == 0 || sky.portalSize == 0)
+    {
+        return false;
+    }
+
+    if (portalStagingWraps[frameIndex] == nullptr ||
+        portalStagingHandles[frameIndex] != sky.portalStaging)
+    {
+        if (portalStagingWraps[frameIndex] != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(portalStagingWraps[frameIndex]);
+        }
+
+        nvrhi::BufferDesc desc;
+        desc.byteSize = sky.portalSize;
+        desc.initialState = nvrhi::ResourceStates::CopySource;
+        desc.keepInitialState = true;
+        desc.debugName = "RHI portal staging (copy source)";
+
+        portalStagingWraps[frameIndex] = device->createHandleForNativeBuffer(
+            nvrhi::ObjectTypes::VK_Buffer,
+            nvrhi::Object(static_cast<uint64_t>(sky.portalStaging)), desc);
+        portalStagingHandles[frameIndex] =
+            portalStagingWraps[frameIndex] != nullptr ? sky.portalStaging : 0;
+    }
+
+    if (portalDeviceWrap == nullptr || portalDeviceHandle != sky.portalDevice)
+    {
+        if (portalDeviceWrap != nullptr && frameContext != nullptr)
+        {
+            frameContext->Retire(portalDeviceWrap);
+        }
+
+        nvrhi::BufferDesc desc;
+        desc.byteSize = sky.portalSize;
+        desc.isConstantBuffer = true;
+        desc.initialState = nvrhi::ResourceStates::ConstantBuffer;
+        desc.keepInitialState = true;
+        desc.debugName = "RHI portal device-local (set 9)";
+
+        portalDeviceWrap = device->createHandleForNativeBuffer(
+            nvrhi::ObjectTypes::VK_Buffer,
+            nvrhi::Object(static_cast<uint64_t>(sky.portalDevice)), desc);
+        portalDeviceHandle = portalDeviceWrap != nullptr ? sky.portalDevice : 0;
+
+        reflRefrPass->SetPortalBuffer(portalDeviceWrap.Get());
+    }
+
+    if (recordCopy && pCommandList != nullptr &&
+        portalStagingWraps[frameIndex] != nullptr && portalDeviceWrap != nullptr)
+    {
+        pCommandList->copyBuffer(portalDeviceWrap.Get(), 0,
+                                 portalStagingWraps[frameIndex].Get(), 0, sky.portalSize);
+    }
+
+    return true;
+}
+
+void NvrhiFrameSkeleton::RecordReflRefrPass(nvrhi::ICommandList *pCommandList,
+                                            uint32_t frameIndex,
+                                            const SkyFrameInputs &sky,
+                                            const ShGlobalUniform *pUniform,
+                                            const RhiRtPrimaryPass::VertexData &passVertexData)
+{
+    if (reflRefrPass == nullptr || !reflRefrPass->IsCreated())
+    {
+        return;
+    }
+
+    EnsurePortalBuffers(pCommandList, frameIndex, sky, true);
+
+    if (pUniform == nullptr || pUniform->reflectRefractMaxDepth <= 0)
+    {
+        return;
+    }
+
+    BeginGpuPass(pCommandList, frameIndex, GPU_PASS_REFLREFR);
+    const nvrhi::BindingSetHandle lightSet =
+        rtDirectPass != nullptr
+            ? rtDirectPass->GetLightSet(frameIndex, rhi::LightSetConsumer::ReflRefr)
+            : nullptr;
+
+    EnsureWorldTonemappingBuffers(sky);
+
+    reflRefrPass->Render(pCommandList, frameIndex,
+                         accelStructs != nullptr
+                             ? accelStructs->GetParticleProxyBuffer(frameIndex)
+                             : nullptr,
+                         worldTonemappingBuffers[frameIndex].Get(),
+                         lightSet,
+                         accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
+                         worldUniformBuffer.Get(), passVertexData, sky.framebuffers,
+                         sky.width, sky.height);
+    EndGpuPass(pCommandList, frameIndex, GPU_PASS_REFLREFR);
+}
+
+void NvrhiFrameSkeleton::ConfigureRasterOverlayBuffers(const SkyFrameInputs &sky)
+{
+    if (rasterOverlayPass == nullptr || !rasterOverlayPass->IsCreated() ||
+        sky.tonemapping == nullptr || sky.disableRasterization ||
+        sky.swapchainVertexStaging == 0 || sky.swapchainIndexStaging == 0)
+    {
+        return;
+    }
+
+    EnsureWorldTonemappingBuffers(sky);
+
+    nvrhi::IBuffer *tonemappingBuffers[MAX_FRAMES_IN_FLIGHT];
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        tonemappingBuffers[i] = worldTonemappingBuffers[i].Get();
+    }
+    rasterOverlayPass->SetTonemappingBuffers(tonemappingBuffers);
+
+    if (rasterVertexDeviceWrap != nullptr && rasterIndexDeviceWrap != nullptr)
+    {
+        rasterOverlayPass->SetGeometryBuffers(rasterVertexDeviceWrap, rasterIndexDeviceWrap);
+    }
+
+    if (rasterParticlePointDeviceWrap != nullptr)
+    {
+        rasterOverlayPass->SetParticlePointBuffer(rasterParticlePointDeviceWrap);
+    }
+}
+
+namespace
+{
+bool AreLightShaftsReadyForParallel(const RhiLightShaftVolumePass *lightShaftVolumePass,
+                                    const RhiRtGodRaysPass *godRaysPass,
+                                    uint32_t frameIndex,
+                                    const NvrhiFrameSkeleton::SkyFrameInputs &sky,
+                                    const ShGlobalUniform *rawUniform,
+                                    bool smokeActive)
+{
+    if (lightShaftVolumePass == nullptr || !lightShaftVolumePass->IsCreated())
+    {
+        return true;
+    }
+
+    const GodRaysFrameModes modes =
+        EvaluateGodRaysFrameModes(sky.godRays, rawUniform, smokeActive ? sky.volumetricSmokePuffCount : 0u);
+    const bool wetVolumeWanted =
+        godRaysPass != nullptr && godRaysPass->IsCreated() &&
+        (sky.godRays.hasAabb || modes.froxelSmokeActive) &&
+        (modes.lightShaftsActive || modes.froxelSmokeActive);
+    if (wetVolumeWanted)
+    {
+        const uint32_t baseQuality = std::max(1u, std::min(sky.godRays.lightShaftSamples, 3u)) - 1u;
+        const uint32_t quality = smokeActive ? std::max(baseQuality, 1u) : baseQuality;
+        const uint32_t (&dims)[3] = kLightShaftVolumeSizes[quality];
+        return lightShaftVolumePass->IsReadyForParallel(
+            frameIndex, dims[0], dims[1], dims[2], sky.width, sky.height);
+    }
+
+    return rawUniform->transparencyFroxelParams[0] == 0u ||
+           lightShaftVolumePass->IsDryReadyForParallel();
+}
+} // namespace
+
+bool NvrhiFrameSkeleton::AreOptionalPassesReadyForParallel(uint32_t frameIndex,
+                                                           const SkyFrameInputs &sky,
+                                                           const ShGlobalUniform *rawUniform) const
+{
+    if (sky.decalCount > 0u && decalPass != nullptr && decalPass->IsCreated() &&
+        !decalPass->IsReadyForParallel(frameIndex, sky.width, sky.height))
+    {
+        return false;
+    }
+
+    const bool smokeActive = UseVolumetricSmoke(sky) &&
+                             sky.volumetricSmokePuffs != nullptr &&
+                             sky.volumetricSmokePuffCount > 0u;
+    if (smokeActive && !volumetricSmokePass->IsReadyForParallel(frameIndex))
+    {
+        return false;
+    }
+
+    if (rawUniform->skyType == SKY_TYPE_PROCEDURAL && sky.cloudsLayer &&
+        cloudsPass != nullptr && cloudsPass->IsCreated() &&
+        !cloudsPass->IsReadyForParallel(sky.cloudsQuality))
+    {
+        return false;
+    }
+
+    if (!sky.disableRasterization && rawUniform->skyType == SKY_TYPE_RASTERIZED_GEOMETRY &&
+        sky.drawCount > 0u && rasterSkyPass != nullptr && rasterSkyPass->IsCreated() &&
+        !rasterSkyPass->IsReadyForParallel(sky.draws, sky.drawCount, sky.applyVertexColorGamma))
+    {
+        return false;
+    }
+
+    const uint32_t smokePuffs = smokeActive ? sky.volumetricSmokePuffCount : 0u;
+    if (godRaysPass != nullptr && godRaysPass->IsCreated() &&
+        (sky.godRays.hasAabb || smokePuffs > 0u) &&
+        !godRaysPass->IsReadyForParallel(frameIndex, sky.width, sky.height))
+    {
+        return false;
+    }
+
+    if (!AreLightShaftsReadyForParallel(
+            lightShaftVolumePass, godRaysPass, frameIndex, sky, rawUniform, smokeActive))
+    {
+        return false;
+    }
+
+    return !(sky.godRays.enabled && sky.godRays.hasAabb &&
+             shadowMapPass != nullptr && shadowMapPass->IsCreated() &&
+             !shadowMapPass->IsReadyForParallel());
+}
+
+bool NvrhiFrameSkeleton::CanRecordTracedFrameParallel(uint32_t frameIndex,
+                                                      const SkyFrameInputs &sky,
+                                                      bool tracedFrame,
+                                                      bool resetHistory,
+                                                      bool resetWorldCaches) const
+{
+    if (!commandRecorder.IsEnabled() || frameContext == nullptr ||
+        !tracedFrame || frameMode != FrameMode::Traced || sky.renderUiOnly ||
+        sky.gpuFrameCallback || resetHistory || resetWorldCaches ||
+        parallelWarmFramesRemaining > 0u ||
+        accelStructs == nullptr || !accelStructs->IsStaticBuiltAndGenerationCurrent() ||
+        rtPrimaryPass == nullptr || rtDirectPass == nullptr ||
+        rtIndirectPass == nullptr || rtComposePass == nullptr ||
+        sky.framebuffers == nullptr || sky.uniform == nullptr ||
+        worldUniformBuffer == nullptr ||
+        HasPendingScreenshot())
+    {
+        return false;
+    }
+
+    const ShGlobalUniform *rawUniform = sky.uniform->GetData();
+    if (rawUniform == nullptr)
+    {
+        return false;
+    }
+
+    return AreOptionalPassesReadyForParallel(frameIndex, sky, rawUniform);
+}
+
+void NvrhiFrameSkeleton::EnsureParallelSharedWraps(uint32_t frameIndex, const SkyFrameInputs &sky)
+{
+    EnsureWorldTonemappingBuffers(sky);
+    EnsureDecalBuffers(nullptr, frameIndex, sky, false);
+    EnsurePortalBuffers(nullptr, frameIndex, sky, false);
+}
+
+bool NvrhiFrameSkeleton::RecordParallelSetupWave(uint32_t frameIndex,
+                                                 const SkyFrameInputs &sky,
+                                                 ParallelFrameState &state,
+                                                 bool &gpuFrameTimerStarted,
+                                                 nvrhi::ITimerQuery *&outFrameQuery)
+{
+    nvrhi::ICommandList *cmdPrefix = frameContext->GetAuxGraphicsCommandList(frameIndex, 0u);
+    nvrhi::ICommandList *cmdStatic = frameContext->GetAuxGraphicsCommandList(frameIndex, 1u);
+    nvrhi::ICommandList *cmdDynamic = frameContext->GetAuxGraphicsCommandList(frameIndex, 2u);
+    nvrhi::ICommandList *cmdLiquid = frameContext->GetAuxGraphicsCommandList(frameIndex, 3u);
+    const ShGlobalUniform *rawUniform = sky.uniform != nullptr ? sky.uniform->GetData() : nullptr;
+    state.proceduralSkyInWave1 =
+        proceduralSkyPass != nullptr && proceduralSkyPass->IsCreated() &&
+        rawUniform != nullptr && rawUniform->skyType == SKY_TYPE_PROCEDURAL;
+    nvrhi::ICommandList *cmdProcSky =
+        state.proceduralSkyInWave1 ? frameContext->GetAuxGraphicsCommandList(frameIndex, 4u) : nullptr;
+    if (cmdPrefix == nullptr || cmdStatic == nullptr || cmdDynamic == nullptr || cmdLiquid == nullptr ||
+        (state.proceduralSkyInWave1 && cmdProcSky == nullptr))
+    {
+        return false;
+    }
+
+    cmdPrefix->open();
+    if (gpuTimersReady)
+    {
+        outFrameQuery = gpuFrameQueries[frameIndex].Get();
+        cmdPrefix->beginTimerQuery(outFrameQuery);
+        gpuFrameTimerStarted = true;
+    }
+    BeginGpuPass(cmdPrefix, frameIndex, GPU_PASS_SETUP);
+    textureTable->TrackPendingTextures(cmdPrefix);
+
+    if (PrepareAndCopyRasterGeometry(cmdPrefix, frameIndex, sky))
+    {
+        if (skyPass != nullptr)
+        {
+            skyPass->SetGeometryBuffers(rasterVertexDeviceWrap.Get(), rasterIndexDeviceWrap.Get());
+        }
+        if (rasterSkyPass != nullptr)
+        {
+            rasterSkyPass->SetGeometryBuffers(rasterVertexDeviceWrap.Get(), rasterIndexDeviceWrap.Get());
+        }
+    }
+
+    if (skyPass != nullptr && sky.framebuffers != nullptr)
+    {
+        skyPass->Prepare(cmdPrefix, frameIndex, *sky.framebuffers, sky.width, sky.height);
+    }
+
+    EnsureParallelSharedWraps(frameIndex, sky);
+    cmdPrefix->close();
+    state.pendingLists[state.pendingCount++] = cmdPrefix;
+
+    state.smokePuffsActive = UseVolumetricSmoke(sky) &&
+                             sky.volumetricSmokePuffs != nullptr &&
+                             sky.volumetricSmokePuffCount > 0u;
+
+    rhi::RhiAccelStructs::TopLevelDynamicInputs dynInputs = {};
+    dynInputs.frameIndex = frameIndex;
+    dynInputs.rayCullMaskWorld = sky.rayCullMaskWorld;
+    dynInputs.allowGeometryWithSkyFlag = sky.allowGeometryWithSkyFlag;
+    dynInputs.disableRayTracedGeometry = sky.disableRayTracedGeometry;
+    dynInputs.disableDynCollector = false;
+    dynInputs.pParticleProxies = sky.particleProxies;
+    dynInputs.particleProxyCount = sky.particleProxyCount;
+    dynInputs.pSmokePuffs = state.smokePuffsActive ? sky.volumetricSmokePuffs : nullptr;
+    dynInputs.smokePuffCount = state.smokePuffsActive ? sky.volumetricSmokePuffCount : 0u;
+
+    auto taskStatic = [&]()
+    {
+        cmdStatic->open();
+        BeginGpuPass(cmdStatic, frameIndex, GPU_PASS_SETUP_BLAS);
+        accelStructs->BuildStatic(cmdStatic, frameIndex);
+        EndGpuPass(cmdStatic, frameIndex, GPU_PASS_SETUP_BLAS);
+        cmdStatic->close();
+    };
+    auto taskDynamic = [&]()
+    {
+        cmdDynamic->open();
+        accelStructs->PrepareDynamicTopLevelStage(cmdDynamic, dynInputs);
+        cmdDynamic->close();
+    };
+    auto taskLiquid = [&]()
+    {
+        cmdLiquid->open();
+        RecordLiquidWaveUpdate(cmdLiquid, frameIndex, sky, true);
+        cmdLiquid->close();
+    };
+    auto taskProcSky = [&]()
+    {
+        cmdProcSky->open();
+        RecordProceduralSkyPasses(cmdProcSky, frameIndex, rawUniform, sky);
+        cmdProcSky->close();
+    };
+
+    std::array<rhi::RhiCommandRecorder::Task, 4> wave1Tasks = {
+        rhi::RhiCommandRecorder::MakeTask(taskStatic),
+        rhi::RhiCommandRecorder::MakeTask(taskDynamic),
+        rhi::RhiCommandRecorder::MakeTask(taskLiquid),
+        rhi::RhiCommandRecorder::MakeTask(taskProcSky),
+    };
+    const uint32_t wave1Count = state.proceduralSkyInWave1 ? 4u : 3u;
+    commandRecorder.Dispatch(wave1Tasks.data(), wave1Count);
+
+    state.pendingLists[state.pendingCount++] = cmdStatic;
+    state.pendingLists[state.pendingCount++] = cmdDynamic;
+    state.pendingLists[state.pendingCount++] = cmdLiquid;
+    if (cmdProcSky != nullptr)
+    {
+        state.pendingLists[state.pendingCount++] = cmdProcSky;
+    }
+    return true;
+}
+
+void NvrhiFrameSkeleton::PrepareParallelGiAndShadowState(nvrhi::ICommandList *cmdBridge,
+                                                           uint32_t frameIndex,
+                                                           const SkyFrameInputs &sky,
+                                                           ParallelFrameState &state)
+{
+    rtPrimaryPass->PrepareRayStatsSet(frameIndex);
+    rtPrimaryPass->PrepareAsyncRayStatsSet(frameIndex);
+
+    rtComposePass->PrepareTargetsForFrame(
+        cmdBridge, frameIndex, sky.framebuffers, sky.width, sky.height,
+        sky.upscaledWidth, sky.upscaledHeight, worldUniformBuffer.Get());
+
+    if (idTech8GiPass != nullptr && idTech8GiPass->IsCreated() && state.pUniform != nullptr)
+    {
+        const bool fgOn = state.pUniform->finalGatherParams[0] != 0u;
+        const bool ssdoOn = state.pUniform->ssdoParams[0] > 0.5f;
+        if (fgOn || ssdoOn)
+        {
+            RhiIdTech8GiPass::RenderInputs giInputs;
+            giInputs.topLevel = accelStructs->GetTopLevel(frameIndex);
+            giInputs.uniformBuffer = worldUniformBuffer.Get();
+            giInputs.vertexData = state.passVertexData;
+            giInputs.framebuffers = sky.framebuffers;
+            giInputs.width = sky.width;
+            giInputs.height = sky.height;
+            giInputs.finalGatherEnabled = fgOn;
+            giInputs.finalGatherQuality = state.pUniform->finalGatherParams[1];
+            giInputs.ssdoEnabled = ssdoOn;
+            idTech8GiPass->BeginParallelFrame(cmdBridge, frameIndex, giInputs);
+        }
+    }
+
+    if (rtIndirectPass != nullptr)
+    {
+        rtIndirectPass->PrepareCubemapSets(cmdBridge);
+        rtIndirectPass->EnsureBlueNoiseSet(cmdBridge);
+    }
+
+    state.shadowOverride.usePrecomputed = true;
+    const uint32_t activeSmokeCount = state.smokePuffsActive ? sky.volumetricSmokePuffCount : 0u;
+    const GodRaysFrameModes godRaysModes =
+        EvaluateGodRaysFrameModes(sky.godRays, state.pUniform, activeSmokeCount);
+    state.shadowOverride.shadowRendered =
+        ShouldRenderGodRaysShadow(sky.godRays, godRaysModes.sunShadowMapNeeded) &&
+        WillRenderGodRaysShadow(frameIndex, sky.godRays);
+    if (state.shadowOverride.shadowRendered && shadowMapPass != nullptr && shadowMapPass->IsCreated())
+    {
+        RhiShadowMapPass::ComputeShadowViewProjection(
+            sky.godRays.shadowLightDirection, sky.godRays.aabbMin, sky.godRays.aabbMax,
+            state.shadowOverride.viewProjection, &state.shadowOverride.depthScale);
+    }
+}
+
+void NvrhiFrameSkeleton::LaunchParallelAsyncPhase1(uint32_t frameIndex,
+                                                   const SkyFrameInputs &sky,
+                                                   ParallelFrameState &state,
+                                                   uint64_t setupInst)
+{
+    nvrhi::ICommandList *computeCmd = frameContext->BeginAsyncCompute(frameIndex, setupInst);
+    if (computeCmd != nullptr)
+    {
+        rtDirectPass->SetSubpassTimerSink(MakeSubpassTimerSink(frameIndex, true));
+        rtDirectPass->DispatchLightGridIfDirty(computeCmd, frameIndex, state.pUniform->frameId);
+        state.asyncPrepass.lightGridDispatched = true;
+
+        nvrhi::rt::IAccelStruct *pTopLevel = accelStructs->GetTopLevel(frameIndex);
+        if (state.pUniform->lightVolumeParams[0] != 0.0f)
+        {
+            state.asyncPrepass.volumeTraceDispatched = rtDirectPass->DispatchLightVolumeTrace(
+                computeCmd, frameIndex, pTopLevel, worldUniformBuffer.Get(), state.passVertexData);
+            if (state.asyncPrepass.volumeTraceDispatched &&
+                state.pUniform->skyType != SKY_TYPE_RASTERIZED_GEOMETRY)
+            {
+                rtDirectPass->DispatchLightVolumeShadeAndIntegrate(
+                    computeCmd, frameIndex, pTopLevel, worldUniformBuffer.Get(), state.passVertexData);
+                state.asyncPrepass.volumeTraceDispatched = false;
+            }
+        }
+        state.asyncPrepass.asyncInstance = frameContext->EndAsyncCompute(frameIndex);
+        if (state.asyncPrepass.asyncInstance != 0)
+        {
+            slotUsedAsyncCompute[frameIndex] = true;
+            state.asyncComputeWaitPending = true;
+        }
+        rtDirectPass->SetSubpassTimerSink(MakeSubpassTimerSink(frameIndex, false));
+        return;
+    }
+
+    state.useAsyncCompute = false;
+    nvrhi::ICommandList *cmdFallbackPrepass = frameContext->GetAuxGraphicsCommandList(frameIndex, 11u);
+    if (cmdFallbackPrepass != nullptr)
+    {
+        cmdFallbackPrepass->open();
+        FinishIdTech8Prepass(cmdFallbackPrepass, frameIndex, state.pUniform, state.passVertexData, state.asyncPrepass);
+        if (state.smokePuffsActive)
+        {
+            PrepareVolumetricSmokeForFrame(cmdFallbackPrepass, frameIndex, sky, state.pUniform);
+        }
+        cmdFallbackPrepass->close();
+        state.pendingLists[state.pendingCount++] = cmdFallbackPrepass;
+    }
+}
+
+bool NvrhiFrameSkeleton::RecordParallelBridgeAndPrepass(uint32_t frameIndex,
+                                                        const SkyFrameInputs &sky,
+                                                        ParallelFrameState &state)
+{
+    nvrhi::ICommandList *cmdBridge = frameContext->GetAuxGraphicsCommandList(frameIndex, 5u);
+    if (cmdBridge == nullptr)
+    {
+        return false;
+    }
+
+    rhi::RhiAccelStructs::TopLevelDynamicInputs dynInputs = {};
+    dynInputs.frameIndex = frameIndex;
+    dynInputs.rayCullMaskWorld = sky.rayCullMaskWorld;
+    dynInputs.allowGeometryWithSkyFlag = sky.allowGeometryWithSkyFlag;
+    dynInputs.disableRayTracedGeometry = sky.disableRayTracedGeometry;
+    dynInputs.disableDynCollector = false;
+    dynInputs.pParticleProxies = sky.particleProxies;
+    dynInputs.particleProxyCount = sky.particleProxyCount;
+    dynInputs.pSmokePuffs = state.smokePuffsActive ? sky.volumetricSmokePuffs : nullptr;
+    dynInputs.smokePuffCount = state.smokePuffsActive ? sky.volumetricSmokePuffCount : 0u;
+
+    cmdBridge->open();
+    BeginGpuPass(cmdBridge, frameIndex, GPU_PASS_SETUP_TLAS);
+    accelStructs->BuildTopLevelFromPreparedDynamic(cmdBridge, dynInputs, worldUniformBuffer.Get());
+    EndGpuPass(cmdBridge, frameIndex, GPU_PASS_SETUP_TLAS);
+
+    PatchUniformBeforeUpload(sky.uniform->GetData(), accelStructs, rtDirectPass, frameIndex, true, false);
+    rhi::writeBuffer(cmdBridge, worldUniformBuffer, sky.uniform->GetData(), sizeof(ShGlobalUniform));
+    RecordTracedPreprocessAndStains(cmdBridge, frameIndex, sky, true);
+    EndGpuPass(cmdBridge, frameIndex, GPU_PASS_SETUP);
+
+    const rhi::RhiAccelStructs::VertexDataBuffers vertexData = accelStructs->GetVertexDataBuffers(frameIndex);
+    state.passVertexData.staticVertices = vertexData.staticVertices;
+    state.passVertexData.dynamicVertices = vertexData.dynamicVertices;
+    state.passVertexData.staticIndices = vertexData.staticIndices;
+    state.passVertexData.dynamicIndices = vertexData.dynamicIndices;
+    state.passVertexData.geometryInstances = vertexData.geometryInstances;
+    state.passVertexData.dynamicVerticesPrev = vertexData.previousDynamicVertices;
+    state.passVertexData.prevDynamicIndices = vertexData.previousDynamicIndices;
+
+    state.shadowGeometry.staticVertices = vertexData.staticVertices;
+    state.shadowGeometry.staticIndices = vertexData.staticIndices;
+    state.shadowGeometry.dynamicVertices = vertexData.dynamicVertices;
+    state.shadowGeometry.dynamicIndices = vertexData.dynamicIndices;
+
+    state.pUniform =
+        PrepareTracedFrameUniform(sky.uniform.get(), rtDirectPass, rtIndirectPass, sky.width, sky.height);
+    state.filterEnabled = state.pUniform != nullptr && state.pUniform->fltEnable[0] >= 0.5f;
+
+    PrepareParallelGiAndShadowState(cmdBridge, frameIndex, sky, state);
+
+    state.useAsyncCompute =
+        state.pUniform != nullptr && state.pUniform->finalGatherParams[3] != 0u &&
+        frameContext->HasAsyncCompute() && rtDirectPass != nullptr &&
+        rtDirectPass->PrepareLightBuffersForFrame(
+            cmdBridge, frameIndex, state.pUniform->frameId, worldUniformBuffer.Get());
+
+    if (!state.useAsyncCompute)
+    {
+        state.lightSetReady = PrepareIdTech8LightSet(cmdBridge, frameIndex, state.pUniform);
+        if (state.lightSetReady)
+        {
+            RecordIdTech8VolumeAndFroxels(cmdBridge, frameIndex, state.pUniform);
+        }
+        PrepareVolumetricSmokeForFrame(cmdBridge, frameIndex, sky, state.pUniform);
+        cmdBridge->close();
+        state.pendingLists[state.pendingCount++] = cmdBridge;
+        return true;
+    }
+
+    state.lightSetReady = true;
+    state.asyncPrepass.lightBuffersPrepared = true;
+    if (!state.smokePuffsActive)
+    {
+        PrepareVolumetricSmokeForFrame(cmdBridge, frameIndex, sky, state.pUniform);
+    }
+    cmdBridge->close();
+    state.pendingLists[state.pendingCount++] = cmdBridge;
+
+    const uint64_t setupInst =
+        frameContext->SubmitGraphicsBatch(frameIndex, state.pendingLists.data(), state.pendingCount);
+    state.pendingCount = 0u;
+    LaunchParallelAsyncPhase1(frameIndex, sky, state, setupInst);
+    return true;
+}
+
+void NvrhiFrameSkeleton::RecordParallelSceneWaveSync(uint32_t frameIndex,
+                                                     const SkyFrameInputs &sky,
+                                                     ParallelFrameState &state)
+{
+    nvrhi::ICommandList *cmdPrimary = frameContext->GetAuxGraphicsCommandList(frameIndex, 6u);
+    nvrhi::ICommandList *cmdShadow = frameContext->GetAuxGraphicsCommandList(frameIndex, 7u);
+    nvrhi::ICommandList *cmdVolumes = frameContext->GetAuxGraphicsCommandList(frameIndex, 8u);
+    nvrhi::ICommandList *cmdRefl = frameContext->GetAuxGraphicsCommandList(frameIndex, 9u);
+    nvrhi::ICommandList *cmdDirect = frameContext->GetAuxGraphicsCommandList(frameIndex, 10u);
+
+    auto taskPrimary = [&]()
+    {
+        cmdPrimary->open();
+        RecordTracedRasterSky(cmdPrimary, frameIndex, sky, state.pUniform);
+        BeginGpuPass(cmdPrimary, frameIndex, GPU_PASS_PRIMARY);
+        rtPrimaryPass->Render(
+            cmdPrimary, frameIndex, accelStructs->GetTopLevel(frameIndex),
+            worldUniformBuffer.Get(), state.passVertexData, sky.framebuffers, sky.width, sky.height);
+        EndGpuPass(cmdPrimary, frameIndex, GPU_PASS_PRIMARY);
+        RecordDecalPass(cmdPrimary, frameIndex, sky);
+        cmdPrimary->close();
+    };
+    auto taskShadow = [&]()
+    {
+        cmdShadow->open();
+        if (state.shadowOverride.shadowRendered)
+        {
+            float vp[16] = {};
+            float depthScale = 0.0f;
+            TryRenderGodRaysShadowMap(cmdShadow, frameIndex, sky.godRays, state.shadowGeometry, vp, depthScale);
+        }
+        cmdShadow->close();
+    };
+    auto taskVolumes = [&]()
+    {
+        cmdVolumes->open();
+        state.godRaysReflectionsPending = RecordGodRaysAndLightShaftsWithOverride(
+            cmdVolumes, frameIndex, sky, state.pUniform, state.godRaysParams,
+            state.froxelsDispatched, state.shadowOverride);
+        if (!state.froxelsDispatched && state.lightSetReady && state.pUniform != nullptr &&
+            state.pUniform->transparencyFroxelParams[0] != 0u)
+        {
+            RecordDryTransparencyFroxels(cmdVolumes, frameIndex, state.pUniform);
+        }
+        cmdVolumes->close();
+    };
+    auto taskRefl = [&]()
+    {
+        cmdRefl->open();
+        RecordReflRefrPass(cmdRefl, frameIndex, sky, state.pUniform, state.passVertexData);
+        cmdRefl->close();
+    };
+    auto taskDirect = [&]()
+    {
+        cmdDirect->open();
+        RecordGradientReprojectIfEnabled(cmdDirect, frameIndex, sky, state.pUniform, state.filterEnabled);
+        if (state.lightSetReady)
+        {
+            RecordDirectAndIndirectPasses(
+                cmdDirect, frameIndex, sky, state.pUniform, state.passVertexData, state.filterEnabled, false);
+        }
+        cmdDirect->close();
+    };
+
+    std::array<rhi::RhiCommandRecorder::Task, 5> wave2Tasks = {
+        rhi::RhiCommandRecorder::MakeTask(taskPrimary),
+        rhi::RhiCommandRecorder::MakeTask(taskShadow),
+        rhi::RhiCommandRecorder::MakeTask(taskVolumes),
+        rhi::RhiCommandRecorder::MakeTask(taskRefl),
+        rhi::RhiCommandRecorder::MakeTask(taskDirect),
+    };
+    commandRecorder.Dispatch(wave2Tasks.data(), 5u);
+
+    state.pendingLists[state.pendingCount++] = cmdShadow;
+    state.pendingLists[state.pendingCount++] = cmdPrimary;
+    state.pendingLists[state.pendingCount++] = cmdVolumes;
+    state.pendingLists[state.pendingCount++] = cmdRefl;
+    state.pendingLists[state.pendingCount++] = cmdDirect;
+}
+
+void NvrhiFrameSkeleton::LaunchParallelAsyncPhase1b(uint32_t frameIndex,
+                                                    ParallelFrameState &state,
+                                                    uint64_t wave2aInst)
+{
+    if (state.pUniform == nullptr ||
+        state.pUniform->skyType != SKY_TYPE_RASTERIZED_GEOMETRY ||
+        !state.asyncPrepass.volumeTraceDispatched)
+    {
+        return;
+    }
+
+    nvrhi::ICommandList *computeCmd = frameContext->BeginAsyncCompute(frameIndex, wave2aInst);
+    if (computeCmd == nullptr)
+    {
+        return;
+    }
+
+    rtDirectPass->SetSubpassTimerSink(MakeSubpassTimerSink(frameIndex, true));
+    rtDirectPass->DispatchLightVolumeShadeAndIntegrate(
+        computeCmd, frameIndex, accelStructs->GetTopLevel(frameIndex),
+        worldUniformBuffer.Get(), state.passVertexData);
+    const uint64_t phase1bInst = frameContext->EndAsyncCompute(frameIndex);
+    if (phase1bInst != 0)
+    {
+        state.asyncPrepass.asyncInstance = phase1bInst;
+        state.asyncComputeWaitPending = true;
+    }
+    rtDirectPass->SetSubpassTimerSink(MakeSubpassTimerSink(frameIndex, false));
+}
+
+void NvrhiFrameSkeleton::RecordParallelSceneWaveAsync(nvrhi::ICommandList *commandList,
+                                                      uint32_t frameIndex,
+                                                      const SkyFrameInputs &sky,
+                                                      ParallelFrameState &state)
+{
+    nvrhi::ICommandList *cmdPrimary = frameContext->GetAuxGraphicsCommandList(frameIndex, 6u);
+    nvrhi::ICommandList *cmdShadow = frameContext->GetAuxGraphicsCommandList(frameIndex, 7u);
+    nvrhi::ICommandList *cmdVolumes = frameContext->GetAuxGraphicsCommandList(frameIndex, 8u);
+    nvrhi::ICommandList *cmdRefl = frameContext->GetAuxGraphicsCommandList(frameIndex, 9u);
+    nvrhi::ICommandList *cmdDirect = frameContext->GetAuxGraphicsCommandList(frameIndex, 10u);
+
+    auto taskPrimary = [&]()
+    {
+        cmdPrimary->open();
+        RecordTracedRasterSky(cmdPrimary, frameIndex, sky, state.pUniform);
+        BeginGpuPass(cmdPrimary, frameIndex, GPU_PASS_PRIMARY);
+        rtPrimaryPass->Render(
+            cmdPrimary, frameIndex, accelStructs->GetTopLevel(frameIndex),
+            worldUniformBuffer.Get(), state.passVertexData, sky.framebuffers, sky.width, sky.height);
+        EndGpuPass(cmdPrimary, frameIndex, GPU_PASS_PRIMARY);
+        RecordDecalPass(cmdPrimary, frameIndex, sky);
+        cmdPrimary->close();
+    };
+    auto taskShadow = [&]()
+    {
+        cmdShadow->open();
+        if (state.shadowOverride.shadowRendered)
+        {
+            float vp[16] = {};
+            float depthScale = 0.0f;
+            TryRenderGodRaysShadowMap(cmdShadow, frameIndex, sky.godRays, state.shadowGeometry, vp, depthScale);
+        }
+        cmdShadow->close();
+    };
+    std::array<rhi::RhiCommandRecorder::Task, 2> wave2aTasks = {
+        rhi::RhiCommandRecorder::MakeTask(taskShadow),
+        rhi::RhiCommandRecorder::MakeTask(taskPrimary),
+    };
+    commandRecorder.Dispatch(wave2aTasks.data(), 2u);
+
+    std::array<nvrhi::ICommandList *, 2> wave2aBatch = { cmdShadow, cmdPrimary };
+    const uint64_t wave2aInst =
+        frameContext->SubmitGraphicsBatch(frameIndex, wave2aBatch.data(), 2u);
+    LaunchParallelAsyncPhase1b(frameIndex, state, wave2aInst);
+
+    if (state.smokePuffsActive)
+    {
+        nvrhi::ICommandList *cmdSmoke = frameContext->GetAuxGraphicsCommandList(frameIndex, 11u);
+        cmdSmoke->open();
+        PrepareVolumetricSmokeForFrame(cmdSmoke, frameIndex, sky, state.pUniform);
+        cmdSmoke->close();
+        state.pendingLists[state.pendingCount++] = cmdSmoke;
+    }
+
+    const bool giReady = idTech8GiPass != nullptr && idTech8GiPass->IsCreated() && state.pUniform != nullptr;
+    const bool ssdoActive = giReady && state.pUniform->ssdoParams[0] > 0.5f;
+    const bool gradientOff = !state.filterEnabled || (state.pUniform != nullptr && state.pUniform->fltEnable[1] >= 0.5f);
+    state.wantAsyncSsdo = ssdoActive && gradientOff && state.pUniform->finalGatherParams[3] != 0u;
+
+    auto taskVolumes = [&]()
+    {
+        cmdVolumes->open();
+        state.godRaysReflectionsPending = RecordGodRaysAndLightShaftsWithOverride(
+            cmdVolumes, frameIndex, sky, state.pUniform, state.godRaysParams,
+            state.froxelsDispatched, state.shadowOverride);
+        if (!state.froxelsDispatched && state.lightSetReady && state.pUniform != nullptr &&
+            state.pUniform->transparencyFroxelParams[0] != 0u)
+        {
+            RecordDryTransparencyFroxels(cmdVolumes, frameIndex, state.pUniform);
+        }
+        cmdVolumes->close();
+    };
+    auto taskRefl = [&]()
+    {
+        cmdRefl->open();
+        RecordReflRefrPass(cmdRefl, frameIndex, sky, state.pUniform, state.passVertexData);
+        cmdRefl->close();
+    };
+    auto taskDirect = [&]()
+    {
+        cmdDirect->open();
+        RecordGradientReprojectIfEnabled(cmdDirect, frameIndex, sky, state.pUniform, state.filterEnabled);
+        if (state.lightSetReady)
+        {
+            RecordDirectAndIndirectPasses(
+                cmdDirect, frameIndex, sky, state.pUniform, state.passVertexData, state.filterEnabled, false);
+        }
+        cmdDirect->close();
+    };
+
+    std::array<rhi::RhiCommandRecorder::Task, 3> wave2bTasks = {
+        rhi::RhiCommandRecorder::MakeTask(taskVolumes),
+        rhi::RhiCommandRecorder::MakeTask(taskRefl),
+        rhi::RhiCommandRecorder::MakeTask(taskDirect),
+    };
+    commandRecorder.Dispatch(wave2bTasks.data(), state.wantAsyncSsdo ? 2u : 3u);
+
+    state.pendingLists[state.pendingCount++] = cmdVolumes;
+    state.pendingLists[state.pendingCount++] = cmdRefl;
+
+    if (state.wantAsyncSsdo)
+    {
+        if (state.asyncComputeWaitPending)
+        {
+            frameContext->QueueGraphicsWaitOnAsyncCompute(frameIndex);
+            state.asyncComputeWaitPending = false;
+        }
+        frameContext->SubmitGraphicsBatch(frameIndex, state.pendingLists.data(), state.pendingCount);
+        state.pendingCount = 0u;
+
+        if (state.godRaysReflectionsPending && godRaysPass != nullptr && godRaysPass->IsCreated())
+        {
+            BeginGpuPass(commandList, frameIndex, GPU_PASS_REFLGODR);
+            godRaysPass->RenderReflections(commandList, frameIndex, sky.framebuffers, sky.width, sky.height,
+                                           worldUniformBuffer.Get(), state.godRaysParams);
+            EndGpuPass(commandList, frameIndex, GPU_PASS_REFLGODR);
+        }
+        RecordGradientReprojectIfEnabled(commandList, frameIndex, sky, state.pUniform, state.filterEnabled);
+        if (state.lightSetReady)
+        {
+            RecordDirectAndIndirectPasses(
+                commandList, frameIndex, sky, state.pUniform, state.passVertexData, state.filterEnabled, true);
+        }
+    }
+    else
+    {
+        state.pendingLists[state.pendingCount++] = cmdDirect;
+    }
+}
+
+bool NvrhiFrameSkeleton::AreParallelAuxListsReady(uint32_t frameIndex) const
+{
+    if (frameContext == nullptr)
+    {
+        return false;
+    }
+    for (uint32_t i = 0u; i < rhi::RhiFrameContext::kMaxAuxGraphicsLists; ++i)
+    {
+        if (frameContext->GetAuxGraphicsCommandList(frameIndex, i) == nullptr)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool NvrhiFrameSkeleton::RecordParallelTracedFrame(const Swapchain *pSwapchain,
+                                                   nvrhi::ICommandList *commandList,
+                                                   uint32_t frameIndex,
+                                                   const SkyFrameInputs &sky,
+                                                   FrameSubmissionSynchronization &submission,
+                                                   ParallelPresentContext &presentCtx)
+{
+    if (!AreParallelAuxListsReady(frameIndex))
+    {
+        return false;
+    }
+
+    ParallelFrameState state;
+    nvrhi::ITimerQuery *frameQuery = nullptr;
+    if (!RecordParallelSetupWave(frameIndex, sky, state, presentCtx.gpuFrameTimerStarted, frameQuery))
+    {
+        return false;
+    }
+
+    if (!RecordParallelBridgeAndPrepass(frameIndex, sky, state))
+    {
+        if (state.pendingCount > 0u || state.asyncComputeWaitPending || presentCtx.gpuFrameTimerStarted)
+        {
+            return HandleParallelAcquireFailure(commandList, frameIndex, state, presentCtx);
+        }
+        return false;
+    }
+
+    ResetPostEffectLastOutput(postEffectPass, frameIndex);
+
+    CpuProfileScope sceneRecording(cpuProfiler, QR_CPU_PASS_SCENE);
+    if (state.useAsyncCompute)
+    {
+        RecordParallelSceneWaveAsync(commandList, frameIndex, sky, state);
+    }
+    else
+    {
+        RecordParallelSceneWaveSync(frameIndex, sky, state);
+    }
+
+    if (!state.wantAsyncSsdo && state.godRaysReflectionsPending &&
+        godRaysPass != nullptr && godRaysPass->IsCreated())
+    {
+        BeginGpuPass(commandList, frameIndex, GPU_PASS_REFLGODR);
+        godRaysPass->RenderReflections(commandList, frameIndex, sky.framebuffers, sky.width, sky.height,
+                                       worldUniformBuffer.Get(), state.godRaysParams);
+        EndGpuPass(commandList, frameIndex, GPU_PASS_REFLGODR);
+    }
+
+    if (rtComposePass != nullptr && sky.tonemapping != nullptr && sky.uniform != nullptr)
+    {
+        sky.tonemapping->PrepareExposureParams(frameIndex, sky.uniform, sky.exposureBias, sky.tonemapPower,
+                                               sky.tonemapType, sky.exposureParams, sky.disableEyeAdaptation);
+    }
+
+    ConfigureRasterOverlayBuffers(sky);
+    sceneRecording.Finish();
+
+    if (rtComposePass != nullptr)
+    {
+        RecordComposeAndPost(commandList, frameIndex, sky, presentCtx.filterEnabledNow, presentCtx.resetHistory);
+    }
+
+    return RecordParallelComposeAndPresent(
+        pSwapchain, commandList, frameIndex, sky, state, submission, presentCtx);
+}
+
+bool NvrhiFrameSkeleton::HandleParallelAcquireFailure(nvrhi::ICommandList *commandList,
+                                                      uint32_t frameIndex,
+                                                      ParallelFrameState &state,
+                                                      ParallelPresentContext &presentCtx)
+{
+    if (state.asyncComputeWaitPending)
+    {
+        frameContext->QueueGraphicsWaitOnAsyncCompute(frameIndex);
+        state.asyncComputeWaitPending = false;
+    }
+    if (gpuTimersReady && presentCtx.gpuFrameTimerStarted)
+    {
+        commandList->endTimerQuery(gpuFrameQueries[frameIndex].Get());
+        presentCtx.gpuFrameTimerStarted = false;
+    }
+    if (frameIndex < readbackSlots.size())
+    {
+        std::lock_guard<std::mutex> lock(readbackMutex);
+        if (readbackSlots[frameIndex].queued)
+        {
+            readbackSlots[frameIndex].failed = true;
+            readbackSlots[frameIndex].queued = false;
+        }
+    }
+    state.pendingLists[state.pendingCount++] = commandList;
+    presentCtx.slotCommitted = true;
+    frameContext->EndSlotBatch(
+        frameIndex, state.pendingLists.data(), state.pendingCount, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    return false;
+}
+
+static bool CopyBackBufferToStaging(nvrhi::IDevice *device,
+                                    nvrhi::ICommandList *commandList,
+                                    nvrhi::ITexture *backBuffer,
+                                    nvrhi::StagingTextureHandle &staging,
+                                    const char *debugName)
+{
+    const nvrhi::TextureDesc &backBufferDesc = backBuffer->getDesc();
+    if (staging == nullptr ||
+        staging->getDesc().width != backBufferDesc.width ||
+        staging->getDesc().height != backBufferDesc.height ||
+        staging->getDesc().format != backBufferDesc.format)
+    {
+        nvrhi::TextureDesc stagingDesc = backBufferDesc;
+        stagingDesc.debugName = debugName;
+        stagingDesc.isRenderTarget = false;
+        stagingDesc.isUAV = false;
+        staging = device->createStagingTexture(stagingDesc, nvrhi::CpuAccessMode::Read);
+    }
+    if (staging == nullptr)
+    {
+        return false;
+    }
+    commandList->copyTexture(staging, nvrhi::TextureSlice(), backBuffer, nvrhi::TextureSlice());
+    return true;
+}
+
+void NvrhiFrameSkeleton::RecordPresentPassAndReadback(nvrhi::ICommandList *commandList,
+                                                      uint32_t frameIndex,
+                                                      const SkyFrameInputs &sky,
+                                                      const PresentPassInputs &inputs)
+{
+    const bool needsDirectTexture = inputs.traced && !inputs.compose;
+    nvrhi::ITexture *directTexture = nullptr;
+    if (inputs.albedo != nullptr)
+    {
+        directTexture = needsDirectTexture ? ResolvePresentDirectTexture(frameIndex, sky)
+                                           : presentDirectDummyTexture.Get();
+    }
+
+    if (inputs.albedo == nullptr)
+    {
+        if (!warnedMissingAlbedo)
+        {
+            warnedMissingAlbedo = true;
+            print("Warning: RHI: the present has no ALBEDO target, the swapchain image is left untouched");
+        }
+        std::lock_guard<std::mutex> lock(readbackMutex);
+        ReadbackSlot &readback = readbackSlots[frameIndex];
+        if (readback.queued)
+        {
+            readback.failed = true;
+            readback.queued = false;
+        }
+        return;
+    }
+
+    if (directTexture == nullptr || !PreparePresentBindingSet(frameIndex, inputs.albedo, directTexture))
+    {
+        std::lock_guard<std::mutex> lock(readbackMutex);
+        ReadbackSlot &readback = readbackSlots[frameIndex];
+        if (readback.queued)
+        {
+            readback.failed = true;
+            readback.queued = false;
+        }
+        return;
+    }
+
+    BeginGpuPass(commandList, frameIndex, GPU_PASS_PRESENT);
+    RhiPresentParams presentParams = PRESENT_PARAMS;
+    const float framePaperWhiteNits = FillPresentHdrParams(
+        pipelineColorFormat, inputs.traced, needsDirectTexture, inputs.compose,
+        sky.hdrPaperWhiteNits, presentParams);
+    rhi::writeBuffer(commandList, presentParamsBuffer, &presentParams, sizeof(presentParams));
+
+    if (commandList->getTextureSubresourceState(inputs.albedo, 0, 0) == nvrhi::ResourceStates::Unknown)
+    {
+        commandList->beginTrackingTextureState(inputs.albedo, nvrhi::AllSubresources,
+                                               nvrhi::ResourceStates::UnorderedAccess);
+    }
+    if (needsDirectTexture)
+    {
+        commandList->beginTrackingTextureState(directTexture, nvrhi::AllSubresources,
+                                               nvrhi::ResourceStates::UnorderedAccess);
+    }
+    else if (!presentDirectDummyCleared)
+    {
+        commandList->clearTextureUInt(presentDirectDummyTexture, nvrhi::AllSubresources, 0u);
+        commandList->setTextureState(presentDirectDummyTexture, nvrhi::AllSubresources,
+                                     nvrhi::ResourceStates::UnorderedAccess);
+        presentDirectDummyCleared = true;
+    }
+
+    commandList->beginTrackingTextureState(inputs.backBuffer, nvrhi::AllSubresources,
+                                           nvrhi::ResourceStates::Present);
+    commandList->setTextureState(inputs.backBuffer, nvrhi::AllSubresources,
+                                 nvrhi::ResourceStates::RenderTarget);
+
+    nvrhi::GraphicsState gfxState;
+    gfxState.pipeline = pipeline;
+    gfxState.framebuffer = inputs.framebuffer;
+    gfxState.viewport.addViewportAndScissorRect(nvrhi::Viewport(
+        float(inputs.backBuffer->getDesc().width), float(inputs.backBuffer->getDesc().height)));
+    gfxState.addBindingSet(presentBindingSets[frameIndex]);
+    commandList->setGraphicsState(gfxState);
+
+    nvrhi::DrawArguments args;
+    args.vertexCount = 3;
+    commandList->draw(args);
+
+    bool warnScreenshotStaging = false;
+    {
+        std::lock_guard<std::mutex> lock(readbackMutex);
+        lastHdrPaperWhiteNits = framePaperWhiteNits;
+        ReadbackSlot &readback = readbackSlots[frameIndex];
+        if (readback.queued)
+        {
+            const bool copied = CopyBackBufferToStaging(
+                device, commandList, inputs.backBuffer, readback.staging, "Frame readback staging");
+            readback.pending = copied;
+            readback.failed = !copied;
+            readback.queued = false;
+        }
+
+        if (inputs.allowScreenshot && !screenshotPath.empty())
+        {
+            if (CopyBackBufferToStaging(
+                    device, commandList, inputs.backBuffer, screenshotStaging, "Screenshot staging"))
+            {
+                screenshotPending = true;
+            }
+            else
+            {
+                warnScreenshotStaging = true;
+                screenshotPath.clear();
+            }
+        }
+    }
+    if (warnScreenshotStaging)
+    {
+        print("Warning: RHI: failed to create the screenshot staging texture");
+    }
+
+    if (needsDirectTexture)
+    {
+        commandList->setTextureState(directTexture, nvrhi::AllSubresources,
+                                     nvrhi::ResourceStates::UnorderedAccess);
+    }
+    commandList->setTextureState(inputs.albedo, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
+    commandList->setTextureState(inputs.backBuffer, nvrhi::AllSubresources, nvrhi::ResourceStates::Present);
+    EndGpuPass(commandList, frameIndex, GPU_PASS_PRESENT);
+}
+
+bool NvrhiFrameSkeleton::RecordParallelComposeAndPresent(const Swapchain *pSwapchain,
+                                                         nvrhi::ICommandList *commandList,
+                                                         uint32_t frameIndex,
+                                                         const SkyFrameInputs &sky,
+                                                         ParallelFrameState &state,
+                                                         FrameSubmissionSynchronization &submission,
+                                                         ParallelPresentContext &presentCtx)
+{
+    if (!presentCtx.swapchainReady)
+    {
+        if (!sky.acquireSwapchainForPresent())
+        {
+            return HandleParallelAcquireFailure(commandList, frameIndex, state, presentCtx);
+        }
+
+        const uint32_t imageIndex = pSwapchain->GetCurrentImageIndex();
+        if (imageIndex >= swapchainFramebuffers.size())
+        {
+            return HandleParallelAcquireFailure(commandList, frameIndex, state, presentCtx);
+        }
+
+        presentCtx.backBuffer = swapchainTextures[imageIndex];
+        presentCtx.framebuffer = swapchainFramebuffers[imageIndex];
+        presentCtx.swapchainReady = true;
+    }
+
+    PresentPassInputs presentInputs;
+    if (rtComposePass != nullptr)
+    {
+        presentInputs.albedo = ResolvePostOrComposeTexture(postEffectPass, rtComposePass, frameIndex);
+    }
+    else if (skyPass != nullptr)
+    {
+        presentInputs.albedo = skyPass->GetAlbedoTexture(frameIndex);
+    }
+    presentInputs.backBuffer = presentCtx.backBuffer;
+    presentInputs.framebuffer = presentCtx.framebuffer;
+    presentInputs.traced = true;
+    presentInputs.compose = (rtComposePass != nullptr);
+    presentInputs.allowScreenshot = false;
+    RecordPresentPassAndReadback(commandList, frameIndex, sky, presentInputs);
+
+    if (gpuTimersReady && presentCtx.gpuFrameTimerStarted)
+    {
+        commandList->endTimerQuery(gpuFrameQueries[frameIndex].Get());
+        presentCtx.gpuFrameTimerStarted = false;
+    }
+
+    {
+        CpuProfileScope submit(cpuProfiler, QR_CPU_PASS_RHI_SUBMIT);
+        assert(submission.semaphoreToWait != VK_NULL_HANDLE);
+        assert(submission.semaphoreToSignal != VK_NULL_HANDLE);
+        if (state.asyncComputeWaitPending)
+        {
+            frameContext->QueueGraphicsWaitOnAsyncCompute(frameIndex);
+            state.asyncComputeWaitPending = false;
+        }
+        state.pendingLists[state.pendingCount++] = commandList;
+        presentCtx.slotCommitted = true;
+        frameContext->EndSlotBatch(
+            frameIndex, state.pendingLists.data(), state.pendingCount,
+            submission.semaphoreToWait, submission.semaphoreToSignal);
+    }
+
+    UpdateHistoryTracking(sky, presentCtx.filterEnabledNow);
+    LogFallbackSlotsIfNeeded();
+    return true;
+}
+
 bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex, const SkyFrameInputs &sky,
                                 FrameSubmissionSynchronization &submission)
 {
@@ -2521,6 +3798,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         uint32_t slot;
         bool *timerStarted;
         bool *committed;
+        bool timerOnMainCommandList;
 
         ~SlotAbortGuard()
         {
@@ -2530,7 +3808,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
             }
             try
             {
-                if (*timerStarted && cmd != nullptr && frameQuery != nullptr)
+                if (*timerStarted && timerOnMainCommandList && cmd != nullptr && frameQuery != nullptr)
                 {
                     cmd->endTimerQuery(frameQuery);
                     *timerStarted = false;
@@ -2549,7 +3827,8 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         nullptr,
         frameIndex,
         &gpuFrameTimerStarted,
-        &slotCommitted
+        &slotCommitted,
+        false
     };
 
     CompleteFrameReadback(frameIndex);
@@ -2569,8 +3848,40 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
     if (gpuTimersReady)
     {
         slotAbortGuard.frameQuery = gpuFrameQueries[frameIndex].Get();
+    }
+
+    const bool tracedFrame = !sky.renderUiOnly && frameMode != FrameMode::Rasterized;
+    if (resetHistory || resetWorldCaches)
+    {
+        parallelWarmFramesRemaining = MAX_FRAMES_IN_FLIGHT;
+    }
+
+    if (!sky.gpuFrameCallback &&
+        CanRecordTracedFrameParallel(frameIndex, sky, tracedFrame, resetHistory, resetWorldCaches))
+    {
+        ParallelPresentContext presentCtx;
+        presentCtx.filterEnabledNow = filterEnabledNow;
+        presentCtx.resetHistory = resetHistory;
+        presentCtx.swapchainReady = swapchainReady;
+        presentCtx.backBuffer = backBuffer;
+        presentCtx.framebuffer = framebuffer;
+        presentCtx.gpuFrameTimerStarted = gpuFrameTimerStarted;
+        presentCtx.slotCommitted = slotCommitted;
+        const bool ok = RecordParallelTracedFrame(
+            pSwapchain, commandList, frameIndex, sky, submission, presentCtx);
+        swapchainReady = presentCtx.swapchainReady;
+        backBuffer = presentCtx.backBuffer;
+        framebuffer = presentCtx.framebuffer;
+        gpuFrameTimerStarted = presentCtx.gpuFrameTimerStarted;
+        slotCommitted = presentCtx.slotCommitted;
+        return ok;
+    }
+
+    if (gpuTimersReady)
+    {
         commandList->beginTimerQuery(slotAbortGuard.frameQuery);
         gpuFrameTimerStarted = true;
+        slotAbortGuard.timerOnMainCommandList = true;
     }
     BeginGpuPass(commandList, frameIndex, GPU_PASS_SETUP);
 
@@ -2604,17 +3915,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         skyPass->Prepare(commandList, frameIndex, *sky.framebuffers, sky.width, sky.height);
     }
 
-    // The engine's GlobalUniform::Upload runs only from Scene::SubmitForFrame (Scene.cpp:112), which
-    // the RHI path does not call, so the device-local uniform would hold stale or zero data. Every
-    // mode reads it - the world shader takes renderWidth from it (member 11, byte 644) for its
-    // checkerboard remap, and the traced raygens take the camera, the jitter, the ray limits and the
-    // cull masks - so this write is a common step of the frame. It is a static wrap of the engine's
-    // buffer, and on the RHI path nothing else touches that buffer.
-    // The world's wrap of the engine uniform is what the write below targets, and the traced mode
-    // never runs PrepareWorld, so the wrap is created here, lazily, for both modes. The wrap's desc
-    // mirrors the one PrepareWorld uses: isConstantBuffer (the validation device refuses a
-    // ConstantBuffer binding on a desc without it, validation-device.cpp:1717-1723), not volatile,
-    // resting in the state the engine buffer really is in.
+    // The frame's uniform wrap (created lazily for both modes).
     if (worldUniformBuffer == nullptr && sky.uniform != nullptr)
     {
         nvrhi::BufferDesc uniformDesc;
@@ -2629,8 +3930,6 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
             nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sky.uniform->GetBuffer()))),
             uniformDesc);
     }
-
-    const bool tracedFrame = !sky.renderUiOnly && frameMode != FrameMode::Rasterized;
 
     // The acceleration-structure stream of the frame, recorded in every mode and before anything
     // reads it: BuildStatic keeps the static BLAS in sync with the engine's components (it rebuilds
@@ -2763,70 +4062,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         // wrapped here (the device-local once, the staging per slot) and the frame's live range is
         // copied on this list; the engine uploads no decals in this game, so the count is zero and
         // both the copy and the draw are skipped, exactly like the legacy early-outs.
-        if (decalPass != nullptr && decalPass->IsCreated() && sky.decalCount > 0 &&
-            sky.decalStaging != 0 && sky.decalDevice != 0 && sky.decalBufferSize != 0)
-        {
-            if (decalStagingWraps[frameIndex] == nullptr ||
-                decalStagingHandles[frameIndex] != sky.decalStaging)
-            {
-                if (decalStagingWraps[frameIndex] != nullptr && frameContext != nullptr)
-                {
-                    frameContext->Retire(decalStagingWraps[frameIndex]);
-                }
-
-                nvrhi::BufferDesc desc;
-                desc.byteSize = sky.decalBufferSize;
-                desc.initialState = nvrhi::ResourceStates::CopySource;
-                desc.keepInitialState = true;
-                desc.debugName = "RHI decal staging (copy source)";
-
-                decalStagingWraps[frameIndex] = device->createHandleForNativeBuffer(
-                    nvrhi::ObjectTypes::VK_Buffer,
-                    nvrhi::Object(static_cast<uint64_t>(sky.decalStaging)),
-                    desc);
-                decalStagingHandles[frameIndex] =
-                    decalStagingWraps[frameIndex] != nullptr ? sky.decalStaging : 0;
-            }
-
-            if (decalDeviceWrap == nullptr || decalDeviceHandle != sky.decalDevice)
-            {
-                if (decalDeviceWrap != nullptr && frameContext != nullptr)
-                {
-                    frameContext->Retire(decalDeviceWrap);
-                }
-
-                nvrhi::BufferDesc desc;
-                desc.byteSize = sky.decalBufferSize;
-                desc.structStride = sizeof(ShDecalInstance);
-                desc.canHaveUAVs = true;
-                desc.initialState = nvrhi::ResourceStates::CopyDest;
-                desc.keepInitialState = true;
-                desc.debugName = "RHI decal instances (set 3)";
-
-                decalDeviceWrap = device->createHandleForNativeBuffer(
-                    nvrhi::ObjectTypes::VK_Buffer,
-                    nvrhi::Object(static_cast<uint64_t>(sky.decalDevice)),
-                    desc);
-                decalDeviceHandle = decalDeviceWrap != nullptr ? sky.decalDevice : 0;
-
-                decalPass->SetInstanceBuffer(decalDeviceWrap.Get());
-            }
-
-            if (decalStagingWraps[frameIndex] != nullptr && decalDeviceWrap != nullptr &&
-                sky.decalCopySize > 0)
-            {
-                commandList->copyBuffer(decalDeviceWrap.Get(), 0,
-                                        decalStagingWraps[frameIndex].Get(), 0, sky.decalCopySize);
-            }
-
-            if (decalStagingWraps[frameIndex] != nullptr && decalDeviceWrap != nullptr)
-            {
-                BeginGpuPass(commandList, frameIndex, GPU_PASS_DECALS);
-                decalPass->Render(commandList, frameIndex, sky.framebuffers, sky.width, sky.height,
-                                  worldUniformBuffer.Get(), sky.decalCount);
-                EndGpuPass(commandList, frameIndex, GPU_PASS_DECALS);
-            }
-        }
+        RecordDecalPass(commandList, frameIndex, sky);
 
         // Hoisted id Tech 8 prepass: prepare Set 6 + GPU Light Grid, update Irradiance Volumes
         // (+ commit pass), and fill Transparency Froxels BEFORE LightShaftVolumePass and
@@ -2867,112 +4103,8 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
             RecordDryTransparencyFroxels(commandList, frameIndex, uniform);
         }
 
-        // The Q2 reflect/refract pass (A5.3), on the same list after the primary and the god-rays
-        // input trace and before the reproject - the legacy order (VulkanDevice.cpp:901 -> :909-1028
-        // -> :1011-1014 -> :1022-1028 -> :1032). The portal buffers are wrapped here once (the
-        // staging per slot as a copy source, the device-local array as a static constant buffer the
-        // pass's set 9 binds) and the engine's per-frame teleport copy is recorded unconditionally,
-        // the job PortalList::SubmitForFrame does in the legacy frame; the dispatch itself runs only
-        // while the uniform's reflect-refract depth is positive.
-        if (reflRefrPass != nullptr && reflRefrPass->IsCreated())
-        {
-            if (sky.portalStaging != 0 && sky.portalDevice != 0 && sky.portalSize != 0)
-            {
-                if (portalStagingWraps[frameIndex] == nullptr ||
-                    portalStagingHandles[frameIndex] != sky.portalStaging)
-                {
-                    if (portalStagingWraps[frameIndex] != nullptr && frameContext != nullptr)
-                    {
-                        frameContext->Retire(portalStagingWraps[frameIndex]);
-                    }
-
-                    nvrhi::BufferDesc desc;
-                    desc.byteSize = sky.portalSize;
-                    desc.initialState = nvrhi::ResourceStates::CopySource;
-                    desc.keepInitialState = true;
-                    desc.debugName = "RHI portal staging (copy source)";
-
-                    portalStagingWraps[frameIndex] = device->createHandleForNativeBuffer(
-                        nvrhi::ObjectTypes::VK_Buffer,
-                        nvrhi::Object(static_cast<uint64_t>(sky.portalStaging)), desc);
-                    portalStagingHandles[frameIndex] =
-                        portalStagingWraps[frameIndex] != nullptr ? sky.portalStaging : 0;
-                }
-
-                if (portalDeviceWrap == nullptr || portalDeviceHandle != sky.portalDevice)
-                {
-                    if (portalDeviceWrap != nullptr && frameContext != nullptr)
-                    {
-                        frameContext->Retire(portalDeviceWrap);
-                    }
-
-                    nvrhi::BufferDesc desc;
-                    desc.byteSize = sky.portalSize;
-                    desc.isConstantBuffer = true;
-                    desc.initialState = nvrhi::ResourceStates::ConstantBuffer;
-                    desc.keepInitialState = true;
-                    desc.debugName = "RHI portal device-local (set 9)";
-
-                    portalDeviceWrap = device->createHandleForNativeBuffer(
-                        nvrhi::ObjectTypes::VK_Buffer,
-                        nvrhi::Object(static_cast<uint64_t>(sky.portalDevice)), desc);
-                    portalDeviceHandle = portalDeviceWrap != nullptr ? sky.portalDevice : 0;
-
-                    reflRefrPass->SetPortalBuffer(portalDeviceWrap.Get());
-                }
-
-                if (portalStagingWraps[frameIndex] != nullptr && portalDeviceWrap != nullptr)
-                {
-                    commandList->copyBuffer(portalDeviceWrap.Get(), 0,
-                                            portalStagingWraps[frameIndex].Get(), 0, sky.portalSize);
-                }
-            }
-
-            if (uniform != nullptr && uniform->reflectRefractMaxDepth > 0)
-            {
-                BeginGpuPass(commandList, frameIndex, GPU_PASS_REFLREFR);
-
-                // Set 6 (including GPU Light Grid, Irradiance Volumes, and Transparency Froxels)
-                // was already prepared by RecordIdTech8LightingPrepass above.
-                const nvrhi::BindingSetHandle lightSet =
-                    rtDirectPass != nullptr
-                        ? rtDirectPass->GetLightSet(frameIndex, rhi::LightSetConsumer::ReflRefr)
-                        : nullptr;
-
-                // The unlit traced particle stand-ins reproduce the world fragment's exposure
-                // factor, which reads the engine's tonemapping array - the wraps the overlay/UI
-                // block builds later in the frame are ensured here so the raygen has them.
-                if (sky.tonemapping != nullptr && worldTonemappingBuffers[0] == nullptr)
-                {
-                    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-                    {
-                        nvrhi::BufferDesc tonemappingDesc;
-                        tonemappingDesc.byteSize = sky.tonemapping->GetElementSize();
-                        tonemappingDesc.structStride = sky.tonemapping->GetElementSize();
-                        tonemappingDesc.initialState = nvrhi::ResourceStates::ShaderResource;
-                        tonemappingDesc.keepInitialState = true;
-                        tonemappingDesc.debugName = "RHI world tonemapping wrap (refl/refr) " + std::to_string(i);
-
-                        worldTonemappingBuffers[i] = device->createHandleForNativeBuffer(
-                            nvrhi::ObjectTypes::VK_Buffer,
-                            nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
-                                sky.tonemapping->GetBuffer(i)))),
-                            tonemappingDesc);
-                    }
-                }
-
-                reflRefrPass->Render(commandList, frameIndex,
-                                     accelStructs != nullptr
-                                         ? accelStructs->GetParticleProxyBuffer(frameIndex)
-                                         : nullptr,
-                                     worldTonemappingBuffers[frameIndex].Get(),
-                                     lightSet,
-                                     accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr,
-                                     worldUniformBuffer.Get(), passVertexData, sky.framebuffers,
-                                     sky.width, sky.height);
-                EndGpuPass(commandList, frameIndex, GPU_PASS_REFLREFR);
-            }
-        }
+        // The Q2 reflect/refract pass (A5.3)
+        RecordReflRefrPass(commandList, frameIndex, sky, uniform, passVertexData);
 
         // The god rays' reflected half (A5.8): trace(1) + filter right after the reflect/refract
         // block, so the reflected segments' negative view depths are this frame's - the legacy order
@@ -3000,59 +4132,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
                                                    sky.tonemapType, sky.exposureParams, sky.disableEyeAdaptation);
         }
 
-        // The raster overlay (A5.5) draws the DEFAULT list inside the compose chain's window, from
-        // the same per-slot staging geometry the UI uses - the engine's device copy is recorded on
-        // the legacy command buffer, submitted after this list - and the tonemapping wraps the
-        // raster world sub-pass builds in PrepareWorld, which the traced mode never reaches, so they
-        // are built here once. The wrap creation below is the UI block's (whichever module exists
-        // runs it first in a frame); both take the same handles. The overlay's pass-owned depth, its
-        // engine-image wraps and the callback's state contract live in RhiRasterOverlayPass.h.
-        // The same callback now carries the smoke half's per-frame inputs: the host-filtered smoke
-        // list, the slot's TLAS (the shared accel-struct object the traced passes bind) and this
-        // frame's set-6 light set of the direct pass (its layout was installed once in
-        // VulkanDevice_Init). A null light set - the direct pass skipped the slot - leaves the half
-        // skipped inside the overlay.
-        if (rasterOverlayPass != nullptr && rasterOverlayPass->IsCreated() &&
-            sky.tonemapping != nullptr && !sky.disableRasterization &&
-            sky.swapchainVertexStaging != 0 && sky.swapchainIndexStaging != 0)
-        {
-            if (worldTonemappingBuffers[0] == nullptr)
-            {
-                for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-                {
-                    nvrhi::BufferDesc tonemappingDesc;
-                    tonemappingDesc.byteSize = sky.tonemapping->GetElementSize();
-                    tonemappingDesc.structStride = sky.tonemapping->GetElementSize();
-                    tonemappingDesc.initialState = nvrhi::ResourceStates::ShaderResource;
-                    tonemappingDesc.keepInitialState = true;
-                    tonemappingDesc.debugName = "RHI world tonemapping wrap " + std::to_string(i);
-
-                    worldTonemappingBuffers[i] = device->createHandleForNativeBuffer(
-                        nvrhi::ObjectTypes::VK_Buffer,
-                        nvrhi::Object(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(
-                            sky.tonemapping->GetBuffer(i)))),
-                        tonemappingDesc);
-                }
-            }
-
-            nvrhi::IBuffer *tonemappingBuffers[MAX_FRAMES_IN_FLIGHT];
-            for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
-            {
-                tonemappingBuffers[i] = worldTonemappingBuffers[i].Get();
-            }
-            rasterOverlayPass->SetTonemappingBuffers(tonemappingBuffers);
-
-            if (rasterVertexDeviceWrap != nullptr && rasterIndexDeviceWrap != nullptr)
-            {
-                rasterOverlayPass->SetGeometryBuffers(rasterVertexDeviceWrap,
-                                                      rasterIndexDeviceWrap);
-            }
-
-            if (rasterParticlePointDeviceWrap != nullptr)
-            {
-                rasterOverlayPass->SetParticlePointBuffer(rasterParticlePointDeviceWrap);
-            }
-        }
+        ConfigureRasterOverlayBuffers(sky);
 
         // The compose pass: the real chain over the G-buffer and the direct and indirect buffers,
         // ending in the display-referred FINAL. With `filterEnabled` its internal order is the
@@ -3116,167 +4196,18 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
 
     const bool traced = frameMode == FrameMode::Traced;
     const bool compose = sky.renderUiOnly || rtComposePass != nullptr;
-    const bool needsDirectTexture = traced && !compose;
 
-    nvrhi::ITexture *directTexture = nullptr;
-    if (albedo != nullptr)
-    {
-        directTexture = needsDirectTexture ? ResolvePresentDirectTexture(frameIndex, sky)
-                                           : presentDirectDummyTexture.Get();
-    }
     if (sky.gpuFrameCallback)
         sky.gpuFrameCallback(QrayGpuFramePhase::BeforePresent, commandList, albedo, backBuffer, frameIndex);
 
-    if (albedo == nullptr)
-    {
-        // No target means Prepare did not succeed for this slot (no framebuffers yet, or a failed
-        // wrap). The frame is still submitted and presented; the swapchain image keeps its previous
-        // content.
-        if (!warnedMissingAlbedo)
-        {
-            warnedMissingAlbedo = true;
-            print("Warning: RHI: the present has no ALBEDO target, the swapchain image is left untouched");
-        }
-
-        ReadbackSlot &readback = readbackSlots[frameIndex];
-        if (readback.queued)
-        {
-            readback.failed = true;
-            readback.queued = false;
-        }
-    }
-    else if (directTexture != nullptr && PreparePresentBindingSet(frameIndex, albedo, directTexture))
-    {
-        BeginGpuPass(commandList, frameIndex, GPU_PASS_PRESENT);
-
-        // The exposure of the present: the write takes the next version of the volatile buffer and,
-        // as every volatile-buffer write, has to follow the list's open(), which BeginSlot did.
-        // exposure.y is the mirror flag of the frame's mode: the engine-convention traced frames
-        // need the present to flip the sample coordinate (RhiPresent.frag.hlsl:64-76), the raster
-        // and debug-trace frames do not (the debug raygen flips its own store,
-        // RhiDebugTrace.rgen.hlsl:107-114). exposure.z enables the direct-lighting term of the
-        // diagnostic present - the compose pass feeds display-referred FINAL, which already carries
-        // the light and the tone curve, so the term and the curve stay off (exposure.w).
-        RhiPresentParams presentParams = PRESENT_PARAMS;
-        lastHdrPaperWhiteNits = FillPresentHdrParams(
-            pipelineColorFormat, traced, needsDirectTexture, compose,
-            sky.hdrPaperWhiteNits, presentParams);
-        rhi::writeBuffer(commandList, presentParamsBuffer, &presentParams, sizeof(presentParams));
-
-        if (commandList->getTextureSubresourceState(albedo, 0, 0) == nvrhi::ResourceStates::Unknown)
-        {
-            commandList->beginTrackingTextureState(albedo, nvrhi::AllSubresources,
-                                                   nvrhi::ResourceStates::UnorderedAccess);
-        }
-
-        if (needsDirectTexture)
-        {
-            commandList->beginTrackingTextureState(directTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-        }
-        else if (!presentDirectDummyCleared)
-        {
-            commandList->clearTextureUInt(presentDirectDummyTexture, nvrhi::AllSubresources, 0u);
-            commandList->setTextureState(presentDirectDummyTexture, nvrhi::AllSubresources,
-                                          nvrhi::ResourceStates::UnorderedAccess);
-            presentDirectDummyCleared = true;
-        }
-
-        commandList->beginTrackingTextureState(backBuffer, nvrhi::AllSubresources, nvrhi::ResourceStates::Present);
-        commandList->setTextureState(backBuffer, nvrhi::AllSubresources, nvrhi::ResourceStates::RenderTarget);
-
-        nvrhi::GraphicsState state;
-        state.pipeline = pipeline;
-        state.framebuffer = framebuffer;
-        state.viewport.addViewportAndScissorRect(nvrhi::Viewport(
-            float(backBuffer->getDesc().width), float(backBuffer->getDesc().height)));
-        state.addBindingSet(presentBindingSets[frameIndex]);
-
-        commandList->setGraphicsState(state);
-
-        nvrhi::DrawArguments args;
-        args.vertexCount = 3;
-        commandList->draw(args);
-
-        ReadbackSlot &readback = readbackSlots[frameIndex];
-
-        if (readback.queued)
-        {
-            const nvrhi::TextureDesc &backBufferDesc = backBuffer->getDesc();
-
-            if (readback.staging == nullptr ||
-                readback.staging->getDesc().width != backBufferDesc.width ||
-                readback.staging->getDesc().height != backBufferDesc.height ||
-                readback.staging->getDesc().format != backBufferDesc.format)
-            {
-                nvrhi::TextureDesc stagingDesc = backBufferDesc;
-                stagingDesc.debugName = "Frame readback staging";
-                stagingDesc.isRenderTarget = false;
-                stagingDesc.isUAV = false;
-                readback.staging = device->createStagingTexture(stagingDesc, nvrhi::CpuAccessMode::Read);
-            }
-
-            if (readback.staging != nullptr)
-            {
-                commandList->copyTexture(readback.staging, nvrhi::TextureSlice(),
-                                         backBuffer, nvrhi::TextureSlice());
-                readback.pending = true;
-            }
-            else
-            {
-                readback.failed = true;
-            }
-
-            readback.queued = false;
-        }
-
-        if (!screenshotPath.empty())
-        {
-            const nvrhi::TextureDesc &backBufferDesc = backBuffer->getDesc();
-
-            if (screenshotStaging == nullptr ||
-                screenshotStaging->getDesc().width != backBufferDesc.width ||
-                screenshotStaging->getDesc().height != backBufferDesc.height ||
-                screenshotStaging->getDesc().format != backBufferDesc.format)
-            {
-                nvrhi::TextureDesc stagingDesc = backBufferDesc;
-                stagingDesc.debugName = "Screenshot staging";
-                stagingDesc.isRenderTarget = false;
-                stagingDesc.isUAV = false;
-                screenshotStaging = device->createStagingTexture(stagingDesc, nvrhi::CpuAccessMode::Read);
-            }
-
-            if (screenshotStaging != nullptr)
-            {
-                commandList->copyTexture(screenshotStaging, nvrhi::TextureSlice(),
-                                         backBuffer, nvrhi::TextureSlice());
-                screenshotPending = true;
-            }
-            else
-            {
-                print("Warning: RHI: failed to create the screenshot staging texture");
-                screenshotPath.clear();
-            }
-        }
-
-        if (needsDirectTexture)
-        {
-            commandList->setTextureState(directTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-        }
-        commandList->setTextureState(albedo, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
-
-        commandList->setTextureState(backBuffer, nvrhi::AllSubresources, nvrhi::ResourceStates::Present);
-
-        EndGpuPass(commandList, frameIndex, GPU_PASS_PRESENT);
-    }
-    else
-    {
-        ReadbackSlot &readback = readbackSlots[frameIndex];
-        if (readback.queued)
-        {
-            readback.failed = true;
-            readback.queued = false;
-        }
-    }
+    PresentPassInputs presentInputs;
+    presentInputs.albedo = albedo;
+    presentInputs.backBuffer = backBuffer;
+    presentInputs.framebuffer = framebuffer;
+    presentInputs.traced = traced;
+    presentInputs.compose = compose;
+    presentInputs.allowScreenshot = true;
+    RecordPresentPassAndReadback(commandList, frameIndex, sky, presentInputs);
 
     if (gpuTimersReady)
     {
@@ -3296,26 +4227,45 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         frameContext->EndSlot(frameIndex, submission.semaphoreToWait, submission.semaphoreToSignal);
     }
     UpdateHistoryTracking(sky, filterEnabledNow);
-
-    if (screenshotPending)
+    if (tracedFrame && !sky.renderUiOnly && parallelWarmFramesRemaining > 0u)
     {
-        screenshotPending = false;
+        parallelWarmFramesRemaining--;
+    }
 
+    std::string localScreenshotPath;
+    nvrhi::StagingTextureHandle localScreenshotStaging;
+    float paperWhiteNits = 200.0f;
+    bool takeScreenshot = false;
+    {
+        std::lock_guard<std::mutex> lock(readbackMutex);
+        if (screenshotPending)
+        {
+            screenshotPending = false;
+            localScreenshotPath = std::move(screenshotPath);
+            screenshotPath.clear();
+            localScreenshotStaging = screenshotStaging;
+            paperWhiteNits = lastHdrPaperWhiteNits;
+            takeScreenshot = !localScreenshotPath.empty() && localScreenshotStaging != nullptr;
+        }
+    }
+
+    if (takeScreenshot)
+    {
         if (device->waitForIdle())
         {
             size_t rowPitch = 0;
-            void *data = device->mapStagingTexture(screenshotStaging, nvrhi::TextureSlice(),
+            void *data = device->mapStagingTexture(localScreenshotStaging, nvrhi::TextureSlice(),
                                                    nvrhi::CpuAccessMode::Read, &rowPitch);
 
             if (data != nullptr)
             {
-                const bool written = WriteScreenshotPng(screenshotPath, screenshotStaging->getDesc(),
-                                                        data, rowPitch, lastHdrPaperWhiteNits);
-                device->unmapStagingTexture(screenshotStaging);
+                const bool written = WriteScreenshotPng(localScreenshotPath, localScreenshotStaging->getDesc(),
+                                                        data, rowPitch, paperWhiteNits);
+                device->unmapStagingTexture(localScreenshotStaging);
 
                 const std::string message = written
-                    ? ("RHI: screenshot saved: " + screenshotPath)
-                    : ("Warning: RHI: failed to write the screenshot " + screenshotPath);
+                    ? ("RHI: screenshot saved: " + localScreenshotPath)
+                    : ("Warning: RHI: failed to write the screenshot " + localScreenshotPath);
                 print(message.c_str());
             }
             else
@@ -3323,8 +4273,6 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
                 print("Warning: RHI: failed to map the screenshot staging texture");
             }
         }
-
-        screenshotPath.clear();
     }
 
     // The fidelity gap (unwrappable formats or swizzles fall back to the white texture) is reported
@@ -4213,7 +5161,13 @@ bool NvrhiFrameSkeleton::CreateSwapchainResources(const Swapchain *pSwapchain)
     textureDesc.isRenderTarget = true;
     textureDesc.debugName = "Swapchain image (RHI frame skeleton)";
 
-    for (uint32_t i = 0; i < pSwapchain->GetImageCount(); i++)
+    std::vector<nvrhi::TextureHandle> newTextures;
+    std::vector<nvrhi::FramebufferHandle> newFramebuffers;
+    const uint32_t imageCount = pSwapchain->GetImageCount();
+    newTextures.reserve(imageCount);
+    newFramebuffers.reserve(imageCount);
+
+    for (uint32_t i = 0; i < imageCount; i++)
     {
         const VkImage image = pSwapchain->GetImage(i);
 
@@ -4239,8 +5193,14 @@ bool NvrhiFrameSkeleton::CreateSwapchainResources(const Swapchain *pSwapchain)
             return false;
         }
 
-        swapchainTextures.push_back(std::move(texture));
-        swapchainFramebuffers.push_back(std::move(framebuffer));
+        newTextures.push_back(std::move(texture));
+        newFramebuffers.push_back(std::move(framebuffer));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(readbackMutex);
+        swapchainTextures = std::move(newTextures);
+        swapchainFramebuffers = std::move(newFramebuffers);
     }
 
     return true;
@@ -4255,6 +5215,7 @@ void NvrhiFrameSkeleton::ReleaseFramebufferTargets()
         device->waitForIdle();
     }
     pendingHistoryReset = true;
+    parallelWarmFramesRemaining = MAX_FRAMES_IN_FLIGHT;
 
     // The sky pass wraps the engine's ALBEDO images and keeps one wrapped target per frame slot.
     // Dropping them here is what lets the engine destroy and re-create its framebuffers, and the
@@ -4377,6 +5338,7 @@ void NvrhiFrameSkeleton::DestroySwapchainResources()
 {
     DestroyFrameReadback();
 
+    std::lock_guard<std::mutex> lock(readbackMutex);
     swapchainFramebuffers.clear();
     swapchainTextures.clear();
 }
@@ -4551,6 +5513,29 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
     return false;
 }
 
+bool NvrhiFrameSkeleton::WillRenderGodRaysShadow(uint32_t frameIndex,
+                                                 const SkyFrameInputs::GodRays &godRays) const
+{
+    if (shadowMapPass == nullptr || !shadowMapPass->IsCreated() ||
+        !godRays.enabled || !godRays.hasAabb)
+    {
+        return false;
+    }
+
+    if (godRays.staticCollector != nullptr &&
+        !godRays.staticCollector->AreGeometriesEmpty(~static_cast<VertexCollectorFilterTypeFlags>(0)))
+    {
+        return true;
+    }
+    if (godRays.dynamicCollector != nullptr &&
+        !godRays.dynamicCollector->AreGeometriesEmpty(~static_cast<VertexCollectorFilterTypeFlags>(0)))
+    {
+        return true;
+    }
+    const ASManager *asMgr = accelStructs != nullptr ? accelStructs->GetASManager() : nullptr;
+    return asMgr != nullptr && !asMgr->GetInstancedFrameDraws(frameIndex).empty();
+}
+
 bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pCommandList,
                                                       uint32_t frameIndex,
                                                       const SkyFrameInputs &sky,
@@ -4558,6 +5543,22 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
                                                       const RhiShadowMapPass::GeometryBuffers &shadowGeometry,
                                                       RhiRtGodRaysPass::Params &godRaysParams,
                                                       bool &outFroxelsDispatched)
+{
+    (void)shadowGeometry;
+    const GodRaysShadowOverride noOverride = {};
+    return RecordGodRaysAndLightShaftsWithOverride(
+        pCommandList, frameIndex, sky, pUniform, godRaysParams, outFroxelsDispatched,
+        noOverride);
+}
+
+bool NvrhiFrameSkeleton::RecordGodRaysAndLightShaftsWithOverride(
+    nvrhi::ICommandList *pCommandList,
+    uint32_t frameIndex,
+    const SkyFrameInputs &sky,
+    const ShGlobalUniform *pUniform,
+    RhiRtGodRaysPass::Params &godRaysParams,
+    bool &outFroxelsDispatched,
+    const GodRaysShadowOverride &shadowOverride)
 {
     outFroxelsDispatched = false;
     uint32_t activeSmokeCount = 0u;
@@ -4583,9 +5584,29 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
 
     float shadowMapVP[16] = {};
     float shadowMapDepthScale = 0.0f;
-    const bool shadowRendered = ShouldRenderGodRaysShadow(sky.godRays, modes.sunShadowMapNeeded) &&
-                                TryRenderGodRaysShadowMap(pCommandList, frameIndex, sky.godRays, shadowGeometry,
-                                                          shadowMapVP, shadowMapDepthScale);
+    bool shadowRendered = false;
+    if (shadowOverride.usePrecomputed)
+    {
+        shadowRendered = ShouldRenderGodRaysShadow(sky.godRays, modes.sunShadowMapNeeded) &&
+                         shadowOverride.shadowRendered;
+        std::memcpy(shadowMapVP, shadowOverride.viewProjection, sizeof(shadowMapVP));
+        shadowMapDepthScale = shadowOverride.depthScale;
+    }
+    else
+    {
+        RhiShadowMapPass::GeometryBuffers shadowGeometry = {};
+        if (accelStructs != nullptr)
+        {
+            const rhi::RhiAccelStructs::VertexDataBuffers vd = accelStructs->GetVertexDataBuffers(frameIndex);
+            shadowGeometry.staticVertices = vd.staticVertices;
+            shadowGeometry.staticIndices = vd.staticIndices;
+            shadowGeometry.dynamicVertices = vd.dynamicVertices;
+            shadowGeometry.dynamicIndices = vd.dynamicIndices;
+        }
+        shadowRendered = ShouldRenderGodRaysShadow(sky.godRays, modes.sunShadowMapNeeded) &&
+                         TryRenderGodRaysShadowMap(pCommandList, frameIndex, sky.godRays, shadowGeometry,
+                                                   shadowMapVP, shadowMapDepthScale);
+    }
 
     bool reflectionsPending = false;
     const bool debugGodRays =

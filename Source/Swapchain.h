@@ -115,6 +115,7 @@ public:
     const char *GetPresentModeName() const;
 
 private:
+    bool TryGetOptimalExtent(VkExtent2D &outExtent) const;
     VkExtent2D GetOptimalExtent() const;
     VkResult GetSurfaceCapabilities(VkSurfaceCapabilitiesKHR *outCaps) const;
     void ResetSurfaceCapabilitiesCache() const;

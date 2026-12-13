@@ -1208,8 +1208,10 @@ bool RhiRtDirectPass::PrepareVertexDataSet(Target &target, const RhiRtPrimaryPas
     return true;
 }
 
-bool RhiRtDirectPass::PrepareLightBuffersForFrame(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
-                                                  uint32_t frameId, nvrhi::IBuffer *pUniformBuffer)
+bool RhiRtDirectPass::PrepareLightBuffersForFrameUnlocked(nvrhi::ICommandList *pCommandList,
+                                                          uint32_t frameIndex,
+                                                          uint32_t frameId,
+                                                          nvrhi::IBuffer *pUniformBuffer)
 {
     if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
@@ -1245,6 +1247,13 @@ bool RhiRtDirectPass::PrepareLightBuffersForFrame(nvrhi::ICommandList *pCommandL
 
     textureTable->TrackPendingTextures(pCommandList);
     return true;
+}
+
+bool RhiRtDirectPass::PrepareLightBuffersForFrame(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
+                                                  uint32_t frameId, nvrhi::IBuffer *pUniformBuffer)
+{
+    std::lock_guard<std::mutex> lock(lightSetMutex);
+    return PrepareLightBuffersForFrameUnlocked(pCommandList, frameIndex, frameId, pUniformBuffer);
 }
 
 void RhiRtDirectPass::DispatchLightGridIfDirty(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
@@ -1285,6 +1294,7 @@ void RhiRtDirectPass::DispatchLightGridIfDirty(nvrhi::ICommandList *pCommandList
 bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t frameIndex,
                                      uint32_t frameId, nvrhi::IBuffer *pUniformBuffer)
 {
+    std::lock_guard<std::mutex> lock(lightSetMutex);
     if (frameIndex >= MAX_FRAMES_IN_FLIGHT)
     {
         return false;
@@ -1295,7 +1305,7 @@ bool RhiRtDirectPass::EnsureLightSet(nvrhi::ICommandList *pCommandList, uint32_t
         return true;
     }
 
-    if (!PrepareLightBuffersForFrame(pCommandList, frameIndex, frameId, pUniformBuffer))
+    if (!PrepareLightBuffersForFrameUnlocked(pCommandList, frameIndex, frameId, pUniformBuffer))
     {
         return false;
     }

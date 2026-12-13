@@ -17,9 +17,11 @@
 
 #include "TextureManager.h"
 
-#include <numeric>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <mutex>
+#include <numeric>
 
 #include "Const.h"
 #include "Utils.h"
@@ -367,6 +369,7 @@ TextureManager::~TextureManager()
     };
 
     destroyTextures(textures);
+    destroyTextures(pendingDestroyTextures);
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
@@ -487,6 +490,13 @@ void TextureManager::SubmitDescriptors(uint32_t frameIndex,
     {
         textureDesc->FlushDescWrites();
     }
+
+    if (!pendingDestroyTextures.empty())
+    {
+        auto &slotDestroy = texturesToDestroy[frameIndex];
+        slotDestroy.insert(slotDestroy.end(), pendingDestroyTextures.begin(), pendingDestroyTextures.end());
+        pendingDestroyTextures.clear();
+    }
 }
 
 uint32_t TextureManager::CreateMaterial( VkCommandBuffer             cmd,
@@ -579,6 +589,7 @@ uint32_t TextureManager::CreateMaterial( VkCommandBuffer             cmd,
 
 bool TextureManager::CanUpdateMaterialContents(uint32_t materialIndex, QrExtent2D size) const
 {
+    std::shared_lock<std::shared_mutex> lock(materialsMutex);
     const auto it = materials.find(materialIndex);
 
     if (it == materials.end() || !it->second.isUpdateable)
@@ -632,18 +643,31 @@ bool TextureManager::CanUpdateMaterialContents(uint32_t materialIndex, QrExtent2
 
 bool TextureManager::UpdateMaterial(VkCommandBuffer cmd, uint32_t frameIndex, const QrMaterialUpdateInfo &updateInfo)
 {
-    const auto materialIt = materials.find(updateInfo.target);
-
-    if (materialIt == materials.end())
+    std::array<uint32_t, TEXTURES_PER_MATERIAL_COUNT> textureIndices = {};
+    std::array<VkImage, TEXTURES_PER_MATERIAL_COUNT> images = {};
     {
-        throw QrException(QR_CANT_UPDATE_MATERIAL,
-            "Material with ID=" + std::to_string(updateInfo.target) + " was not created");
-    }
+        std::shared_lock<std::shared_mutex> lock(materialsMutex);
+        const auto materialIt = materials.find(updateInfo.target);
 
-    if (!materialIt->second.isUpdateable)
-    {
-        throw QrException(QR_CANT_UPDATE_MATERIAL,
-            "Material with ID=" + std::to_string(updateInfo.target) + " was not marked as updateable");
+        if (materialIt == materials.end())
+        {
+            throw QrException(QR_CANT_UPDATE_MATERIAL,
+                "Material with ID=" + std::to_string(updateInfo.target) + " was not created");
+        }
+
+        if (!materialIt->second.isUpdateable)
+        {
+            throw QrException(QR_CANT_UPDATE_MATERIAL,
+                "Material with ID=" + std::to_string(updateInfo.target) + " was not marked as updateable");
+        }
+
+        static_assert(sizeof(materialIt->second.textures.indices) / sizeof(materialIt->second.textures.indices[0]) == TEXTURES_PER_MATERIAL_COUNT);
+        for (uint32_t i = 0; i < TEXTURES_PER_MATERIAL_COUNT; i++)
+        {
+            const uint32_t textureIndex = materialIt->second.textures.indices[i];
+            textureIndices[i] = textureIndex;
+            images[i] = (textureIndex != EMPTY_TEXTURE_INDEX) ? textures[textureIndex].image : VK_NULL_HANDLE;
+        }
     }
 
     const void *updateData[TEXTURES_PER_MATERIAL_COUNT] =
@@ -652,9 +676,6 @@ bool TextureManager::UpdateMaterial(VkCommandBuffer cmd, uint32_t frameIndex, co
         updateInfo.textures.pDataRoughnessMetallicEmission,
         updateInfo.textures.pDataNormal,
     };
-
-    auto &textureIndices = materialIt->second.textures.indices;
-    static_assert(sizeof(textureIndices) / sizeof(textureIndices[0]) == TEXTURES_PER_MATERIAL_COUNT);
 
     bool wasUpdated = false;
 
@@ -667,7 +688,7 @@ bool TextureManager::UpdateMaterial(VkCommandBuffer cmd, uint32_t frameIndex, co
             continue;
         }
 
-        const VkImage image = textures[textureIndex].image;
+        const VkImage image = images[i];
 
         if (image == VK_NULL_HANDLE || updateData[i] == nullptr)
         {
@@ -824,40 +845,49 @@ uint32_t TextureManager::CreateAnimatedMaterial(VkCommandBuffer cmd, uint32_t fr
 
 bool TextureManager::ChangeAnimatedMaterialFrame(uint32_t animMaterial, uint32_t materialFrame)
 {
-    const auto animIt = animatedMaterials.find(animMaterial);
-
-    if (animIt == animatedMaterials.end())
+    MaterialTextures frameTextures = EmptyMaterialTextures;
+    bool hasFrameTextures = false;
     {
-        throw QrException(QR_CANT_UPDATE_ANIMATED_MATERIAL, "Material with ID=" + std::to_string(animMaterial) + " is not animated");
-    }
+        std::unique_lock<std::shared_mutex> lock(materialsMutex);
+        const auto animIt = animatedMaterials.find(animMaterial);
 
-    AnimatedMaterial &anim = animIt->second;
-
-    {
-        const auto maxFrameCount = static_cast<uint32_t>(anim.materialIndices.size());
-
-        if (materialFrame >= maxFrameCount)
+        if (animIt == animatedMaterials.end())
         {
-            throw QrException(QR_CANT_UPDATE_ANIMATED_MATERIAL,
-                "Animated material with ID=" + std::to_string(animMaterial) + " has only " +
-                std::to_string(maxFrameCount) + " frames, but frame with index "
-                + std::to_string(materialFrame) + " was requested");
+            throw QrException(QR_CANT_UPDATE_ANIMATED_MATERIAL, "Material with ID=" + std::to_string(animMaterial) + " is not animated");
+        }
+
+        AnimatedMaterial &anim = animIt->second;
+
+        {
+            const auto maxFrameCount = static_cast<uint32_t>(anim.materialIndices.size());
+
+            if (materialFrame >= maxFrameCount)
+            {
+                throw QrException(QR_CANT_UPDATE_ANIMATED_MATERIAL,
+                    "Animated material with ID=" + std::to_string(animMaterial) + " has only " +
+                    std::to_string(maxFrameCount) + " frames, but frame with index "
+                    + std::to_string(materialFrame) + " was requested");
+            }
+        }
+
+        anim.currentFrame = materialFrame;
+
+        const uint32_t frameMatIndex = anim.materialIndices[anim.currentFrame];
+        const auto materialIt = materials.find(frameMatIndex);
+        if (materialIt != materials.end())
+        {
+            frameTextures = materialIt->second.textures;
+            hasFrameTextures = true;
         }
     }
 
-    anim.currentFrame = materialFrame;
-
-    for (auto &weakSubscriber : subscribers)
+    if (hasFrameTextures)
     {
-        if (auto subscriber = weakSubscriber.lock())
+        for (auto &weakSubscriber : subscribers)
         {
-            const uint32_t frameMatIndex = anim.materialIndices[anim.currentFrame];
-
-            const auto materialIt = materials.find(frameMatIndex);
-
-            if (materialIt != materials.end())
+            if (auto subscriber = weakSubscriber.lock())
             {
-                subscriber->OnMaterialChange(animMaterial, materialIt->second.textures);
+                subscriber->OnMaterialChange(animMaterial, frameTextures);
             }
         }
     }
@@ -869,7 +899,7 @@ uint32_t TextureManager::GenerateMaterialIndex(const MaterialTextures &materialT
 {
     uint32_t materialIndex = std::accumulate(materialTextures.indices, materialTextures.indices + TEXTURES_PER_MATERIAL_COUNT, 0u);
 
-    while (materials.count(materialIndex) != 0)
+    while (materialIndex == QR_NO_MATERIAL || materials.count(materialIndex) != 0 || animatedMaterials.count(materialIndex) != 0)
     {
         materialIndex++;
     }
@@ -881,7 +911,7 @@ uint32_t TextureManager::GenerateMaterialIndex(const std::vector<uint32_t> &mate
 {
     uint32_t materialIndex = std::accumulate(materialIndices.begin(), materialIndices.end(), 0u);
 
-    while (materials.count(materialIndex) != 0)
+    while (materialIndex == QR_NO_MATERIAL || materials.count(materialIndex) != 0 || animatedMaterials.count(materialIndex) != 0)
     {
         materialIndex++;
     }
@@ -899,6 +929,7 @@ uint32_t TextureManager::InsertMaterial(const MaterialTextures &materialTextures
         return QR_NO_MATERIAL;
     }
 
+    std::unique_lock<std::shared_mutex> lock(materialsMutex);
     const uint32_t materialIndex = GenerateMaterialIndex(materialTextures);
 
     materials[materialIndex] = Material
@@ -920,6 +951,7 @@ uint32_t TextureManager::InsertAnimatedMaterial(std::vector<uint32_t> &materialI
         return QR_NO_MATERIAL;
     }
 
+    std::unique_lock<std::shared_mutex> lock(materialsMutex);
     const uint32_t animMaterialIndex = GenerateMaterialIndex(materialIndices);
 
     animatedMaterials[animMaterialIndex] = AnimatedMaterial
@@ -976,27 +1008,31 @@ void TextureManager::DestroyMaterial(uint32_t currentFrameIndex, uint32_t materi
         return;
     }
 
-    const auto animIt = animatedMaterials.find(materialIndex);
-
-    if (animIt != animatedMaterials.end())
     {
-        AnimatedMaterial &anim = animIt->second;
+        std::unique_lock<std::shared_mutex> lock(materialsMutex);
+        const auto animIt = animatedMaterials.find(materialIndex);
 
-        for (auto &material : anim.materialIndices)
+        if (animIt != animatedMaterials.end())
         {
-            DestroyMaterialTextures(currentFrameIndex, material);
+            AnimatedMaterial &anim = animIt->second;
+
+            for (auto &material : anim.materialIndices)
+            {
+                DestroyMaterialTextures(currentFrameIndex, material);
+                materials.erase(material);
+            }
+
+            animatedMaterials.erase(animIt);
         }
-
-        animatedMaterials.erase(animIt);
-    }
-    else
-    {
-        const auto materialIt = materials.find(materialIndex);
-
-        if (materialIt != materials.end())
+        else
         {
-            DestroyMaterialTextures(currentFrameIndex, materialIt->second);
-            materials.erase(materialIt);
+            const auto materialIt = materials.find(materialIndex);
+
+            if (materialIt != materials.end())
+            {
+                DestroyMaterialTextures(currentFrameIndex, materialIt->second);
+                materials.erase(materialIt);
+            }
         }
     }
 
@@ -1091,12 +1127,13 @@ void TextureManager::DestroyTexture(const Texture &texture)
 
 void TextureManager::AddToBeDestroyed(uint32_t frameIndex, const Texture &texture)
 {
+    (void)frameIndex;
     assert(texture.image != VK_NULL_HANDLE && texture.view != VK_NULL_HANDLE);
 
-    texturesToDestroy[frameIndex].push_back(texture);
+    pendingDestroyTextures.push_back(texture);
 }
 
-MaterialTextures TextureManager::GetMaterialTextures(uint32_t materialIndex) const
+MaterialTextures TextureManager::GetMaterialTexturesUnlocked(uint32_t materialIndex) const
 {
     if (materialIndex == QR_NO_MATERIAL)
     {
@@ -1109,7 +1146,7 @@ MaterialTextures TextureManager::GetMaterialTextures(uint32_t materialIndex) con
     {
         const AnimatedMaterial &anim = animIt->second;
 
-        return GetMaterialTextures(anim.materialIndices[anim.currentFrame]);
+        return GetMaterialTexturesUnlocked(anim.materialIndices[anim.currentFrame]);
     }
 
     const auto materialIt = materials.find(materialIndex);
@@ -1120,6 +1157,17 @@ MaterialTextures TextureManager::GetMaterialTextures(uint32_t materialIndex) con
     }
 
     return materialIt->second.textures;
+}
+
+MaterialTextures TextureManager::GetMaterialTextures(uint32_t materialIndex) const
+{
+    if (materialIndex == QR_NO_MATERIAL)
+    {
+        return EmptyMaterialTextures;
+    }
+
+    std::shared_lock<std::shared_mutex> lock(materialsMutex);
+    return GetMaterialTexturesUnlocked(materialIndex);
 }
 
 VkBuffer TextureManager::GetTalCdfBuffer() const
