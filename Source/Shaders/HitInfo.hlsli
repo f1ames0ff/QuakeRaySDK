@@ -319,27 +319,43 @@ void computeParallaxOcclusionPrimary(
     }
 
     const float2 baseUV = uv;
-    const int numLayers = (int)round(lerp(24.0, 8.0, saturate(viewTS.z)));
+    const float hitDist = length(rayOrigin - hitPosition);
+    const float nearFactor = 1.0 - smoothstep(1.5, 8.0, hitDist);
+    const float farLayers = lerp(24.0, 8.0, saturate(viewTS.z));
+    const float nearLayers = lerp(48.0, 20.0, saturate(viewTS.z));
+    const int numLayers = (int)round(lerp(farLayers, nearLayers, nearFactor));
+
+    const float2 texSize = max((float2)getTextureSize(nrmTex, 0), (float2)1.0);
+    const float2 pxDx = dTdx0 * texSize;
+    const float2 pxDy = dTdy0 * texSize;
+    const float footPx = sqrt(max(dot(pxDx, pxDx), dot(pxDy, pxDy)));
+    const float pomGradScale = (footPx > 1e-5) ? max(1.0, 1.35 / footPx) : 1.0;
+    const float2 pomDx = dTdx0 * pomGradScale;
+    const float2 pomDy = dTdy0 * pomGradScale;
+
     float2 prevUV = baseUV;
     float prevDepth = 0.0;
     float2 curUV = baseUV;
     float curDepth = 0.0;
-    float hVal = getTextureSampleGrad(nrmTex, baseUV, dTdx0, dTdy0).a;
+    float hVal = getTextureSampleGrad(nrmTex, baseUV, pomDx, pomDy).a;
+    float prevSurfDepth = 1.0 - hVal;
+    float curSurfDepth = prevSurfDepth;
     int hitStep = -1;
 
     for (int i = 0; i <= numLayers; i++)
     {
         curDepth = (i == numLayers) ? 1.0 : ((float)i / (float)numLayers);
         curUV = baseUV + maxDeltaUV * curDepth;
-        hVal = getTextureSampleGrad(nrmTex, curUV, dTdx0, dTdy0).a;
-        const float surfDepth = 1.0 - hVal;
-        if (curDepth >= surfDepth)
+        hVal = getTextureSampleGrad(nrmTex, curUV, pomDx, pomDy).a;
+        curSurfDepth = 1.0 - hVal;
+        if (curDepth >= curSurfDepth)
         {
             hitStep = i;
             break;
         }
         prevUV = curUV;
         prevDepth = curDepth;
+        prevSurfDepth = curSurfDepth;
     }
 
     float hitDepth = curDepth;
@@ -349,26 +365,34 @@ void computeParallaxOcclusionPrimary(
         float2 hiUV = curUV;
         float loD = prevDepth;
         float hiD = curDepth;
+        float loSurfD = prevSurfDepth;
+        float hiSurfD = curSurfDepth;
         [unroll]
         for (int b = 0; b < 5; b++)
         {
             const float2 midUV = 0.5 * (loUV + hiUV);
             const float midD = 0.5 * (loD + hiD);
-            const float midH = getTextureSampleGrad(nrmTex, midUV, dTdx0, dTdy0).a;
-            if (midD >= (1.0 - midH))
+            const float midH = getTextureSampleGrad(nrmTex, midUV, pomDx, pomDy).a;
+            const float midSurfD = 1.0 - midH;
+            if (midD >= midSurfD)
             {
                 hiUV = midUV;
                 hiD = midD;
+                hiSurfD = midSurfD;
             }
             else
             {
                 loUV = midUV;
                 loD = midD;
+                loSurfD = midSurfD;
             }
         }
-        uv = 0.5 * (loUV + hiUV);
-        hitDepth = 0.5 * (loD + hiD);
-        outHitHeight = getTextureSampleGrad(nrmTex, uv, dTdx0, dTdy0).a;
+        const float loGap = max(0.0, loSurfD - loD);
+        const float hiGap = max(0.0, hiD - hiSurfD);
+        const float interpW = saturate(loGap / max(loGap + hiGap, 1e-5));
+        uv = lerp(loUV, hiUV, interpW);
+        hitDepth = lerp(loD, hiD, interpW);
+        outHitHeight = getTextureSampleGrad(nrmTex, uv, pomDx, pomDy).a;
     }
     else if (hitStep == 0)
     {
@@ -400,20 +424,28 @@ float computeParallaxCavityAO(
         return 1.0;
     }
 
-    const float2 texel = 1.0 / max((float2)getTextureSize(nrmTex, 0), (float2)1.0);
+    const float2 texSize = max((float2)getTextureSize(nrmTex, 0), (float2)1.0);
+    const float2 texel = 1.0 / texSize;
+    const float2 pxDx = dTdx0 * texSize;
+    const float2 pxDy = dTdy0 * texSize;
+    const float footPx = sqrt(max(dot(pxDx, pxDx), dot(pxDy, pxDy)));
+    const float aoGradScale = (footPx > 1e-5) ? max(1.0, 2.5 / footPx) : 1.0;
+    const float2 aoDx = dTdx0 * aoGradScale;
+    const float2 aoDy = dTdy0 * aoGradScale;
+    const float centerH = lerp(hitHeight, getTextureSampleGrad(nrmTex, uv, aoDx, aoDy).a, 0.75);
     static const float2 kOffsets[8] = {
-        float2( 1.5,  0.0), float2(-1.5,  0.0), float2( 0.0,  1.5), float2( 0.0, -1.5),
-        float2( 2.5,  2.5), float2(-2.5,  2.5), float2( 2.5, -2.5), float2(-2.5, -2.5)
+        float2( 2.5,  0.0), float2(-2.5,  0.0), float2( 0.0,  2.5), float2( 0.0, -2.5),
+        float2( 4.5,  4.5), float2(-4.5,  4.5), float2( 4.5, -4.5), float2(-4.5, -4.5)
     };
     float occ = 0.0;
     [unroll]
     for (int k = 0; k < 8; k++)
     {
-        const float nh = getTextureSampleGrad(nrmTex, uv + kOffsets[k] * texel, dTdx0, dTdy0).a;
-        occ += max(0.0, nh - hitHeight);
+        const float nh = getTextureSampleGrad(nrmTex, uv + kOffsets[k] * texel, aoDx, aoDy).a;
+        occ += max(0.0, (nh - centerH) - 0.045);
     }
     occ *= 0.125;
-    return clamp(1.0 - occ * saturate(effScale * 18.0) * 1.35, 0.35, 1.0);
+    return clamp(1.0 - occ * saturate(effScale * 14.0) * 1.10, 0.45, 1.0);
 }
 #endif
 
