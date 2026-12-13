@@ -872,6 +872,21 @@ ForceRasterSplitResult SplitSurfaceForceRasterized(
     return out;
 }
 
+void ApplyEditorFrameGeneration(QrInstance instance, const EditorRenderSettings &settings)
+{
+    QrFrameGenerationInfo fgInfo = {};
+    fgInfo.mode = (settings.frameGenMode >= 0 && settings.frameGenMode <= 2)
+        ? static_cast<QrFrameGenerationMode>(settings.frameGenMode)
+        : QR_FRAME_GENERATION_MODE_OFF;
+    if (fgInfo.mode != QR_FRAME_GENERATION_MODE_OFF &&
+        !qrIsFrameGenerationAvailable(instance, fgInfo.mode))
+    {
+        fgInfo.mode = QR_FRAME_GENERATION_MODE_OFF;
+    }
+    fgInfo.allowAsyncCompute = settings.frameGenAsync ? QR_TRUE : QR_FALSE;
+    qrSetFrameGeneration(instance, &fgInfo);
+}
+
 } // namespace
 
 void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings &settings,
@@ -927,17 +942,7 @@ void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings
         out.resolutionMode = kFsrResModes[settings.upscaleFsr4 - 1];
     }
 
-    QrFrameGenerationInfo fgInfo = {};
-    fgInfo.mode = (settings.frameGenMode >= 0 && settings.frameGenMode <= 2)
-        ? static_cast<QrFrameGenerationMode>(settings.frameGenMode)
-        : QR_FRAME_GENERATION_MODE_OFF;
-    if (fgInfo.mode != QR_FRAME_GENERATION_MODE_OFF &&
-        !qrIsFrameGenerationAvailable(instance, fgInfo.mode))
-    {
-        fgInfo.mode = QR_FRAME_GENERATION_MODE_OFF;
-    }
-    fgInfo.allowAsyncCompute = settings.frameGenAsync ? QR_TRUE : QR_FALSE;
-    qrSetFrameGeneration(instance, &fgInfo);
+    ApplyEditorFrameGeneration(instance, settings);
 }
 
 bool EditorSceneRuntime::LoadBspSceneMemory(const std::vector<uint8_t> &bytes,

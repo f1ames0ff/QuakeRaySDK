@@ -19,8 +19,10 @@
 #include "FfxProviderSelection.h"
 #include "FrameGenerationQueuePlan.h"
 
+#include <algorithm>
 #include <cassert>
 #include <iostream>
+#include <string>
 #include <vector>
 
 using namespace qray;
@@ -28,6 +30,12 @@ using namespace qray::FidelityFX;
 
 namespace
 {
+
+std::string NormalizeTestPath(std::string path)
+{
+    std::replace(path.begin(), path.end(), '\\', '/');
+    return path;
+}
 
 void TestLoaderCandidateOrder()
 {
@@ -51,10 +59,10 @@ void TestLoaderCandidateOrder()
     assert(candidates[2].isSignedLoader);
     assert(candidates[3].origin == FfxLibraryOrigin::ExecutableDirectory);
     assert(candidates[3].isSignedLoader);
-    assert(candidates[3].path == "/app/bin/ffx/amd_fidelityfx_loader_vk.dll");
+    assert(NormalizeTestPath(candidates[3].path) == "/app/bin/ffx/amd_fidelityfx_loader_vk.dll");
     assert(candidates[4].origin == FfxLibraryOrigin::ExecutableDirectory);
     assert(!candidates[4].isSignedLoader);
-    assert(candidates[4].path == "/app/bin/amd_fidelityfx_vk.dll");
+    assert(NormalizeTestPath(candidates[4].path) == "/app/bin/amd_fidelityfx_vk.dll");
     assert(candidates.back().origin == FfxLibraryOrigin::SystemSearch);
 }
 
