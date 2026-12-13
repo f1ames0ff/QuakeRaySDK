@@ -6033,6 +6033,7 @@ void EditorApp::DrawPostProcessingSection()
 
 void EditorApp::DrawSystemTab()
 {
+    DrawSystemAiProvidersSection();
     DrawSystemDtalSection(m_settings, m_baselineSettings);
     DrawSystemRenderSection(m_settings, m_baselineSettings);
     DrawPostProcessingSection();

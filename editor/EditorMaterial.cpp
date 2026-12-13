@@ -1886,6 +1886,12 @@ float ComputeGlossMapRoughness(const BakeRoughnessInputs &inputs, float glossVal
                              : (rMap + (1.0f - rMap) * ((rTarget - 0.5f) * 2.0f));
 }
 
+float ComputeGlossMapMetalnessMask(float glossVal)
+{
+    const float t = std::clamp((glossVal - 0.12f) / (0.65f - 0.12f), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
 void SampleBakeRoughnessMetallic(const BakeRoughnessInputs &inputs, uint32_t x, uint32_t y,
                                  float &roughness, float &metallic)
 {
@@ -1906,7 +1912,12 @@ void SampleBakeRoughnessMetallic(const BakeRoughnessInputs &inputs, uint32_t x, 
         uint8_t glossPixel[4] = {};
         SampleSourceBilinear(inputs.gloss, x, y, inputs.targetWidth, inputs.targetHeight,
                              glossPixel);
-        roughness = ComputeGlossMapRoughness(inputs, glossPixel[0] / 255.0f);
+        const float glossVal = glossPixel[0] / 255.0f;
+        roughness = ComputeGlossMapRoughness(inputs, glossVal);
+        if (!inputs.metalFromNormalAlpha)
+        {
+            metallic *= ComputeGlossMapMetalnessMask(glossVal);
+        }
         return;
     }
 
