@@ -131,6 +131,15 @@ private:
     bool TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, bool force = false);
 
     void Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode, VkSwapchainKHR oldSwapchain = VK_NULL_HANDLE);
+    bool QueryPresentWait2Support(QrPresentMode mode) const;
+    bool ShouldUseFrameGenerationSwapchain() const;
+    void ApplyFrameGenerationSwapchainUsage(VkSwapchainCreateInfoKHR &swapchainInfo,
+                                            const VkSurfaceCapabilitiesKHR &surfCapabilities,
+                                            bool useFgSwapchain) const;
+    VkResult CreateNativeOrFrameGenerationSwapchain(VkSwapchainCreateInfoKHR &swapchainInfo,
+                                                    VkSwapchainKHR &oldSwapchain,
+                                                    bool useFgSwapchain);
+    PFN_vkGetSwapchainImagesKHR ResolveGetSwapchainImagesFn() const;
     bool TryCreateFrameGenerationSwapchain(VkSwapchainCreateInfoKHR &swapchainInfo,
                                            VkSwapchainKHR &oldSwapchain,
                                            VkResult &outResult);

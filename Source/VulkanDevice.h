@@ -276,6 +276,7 @@ private:
     void ConnectVolumetricSmokeEnvironment();
     void InitOpticalAndPostPasses(const QrInstanceCreateInfo *info);
     void WireOpticalPassesToSkeleton();
+    void InitUpscalersAndFrameGeneration(const QrInstanceCreateInfo *info);
     void CreateSyncPrimitives();
     static VkSurfaceKHR GetSurfaceFromUser(VkInstance instance, const QrInstanceCreateInfo &info);
     void ValidateCreateInfo(const QrInstanceCreateInfo *pInfo);

@@ -432,6 +432,16 @@ void VulkanDevice::WireOpticalPassesToSkeleton()
     nvrhiFrameSkeleton->SetMotionBlurPass(rhiMotionBlurPass.get());
 }
 
+void VulkanDevice::InitUpscalersAndFrameGeneration(const QrInstanceCreateInfo *info)
+{
+    amdFsr = std::make_shared<FidelityFX::FSR>(device, physDevice->Get(), userPrint.get());
+    amdFrameGeneration = std::make_shared<FidelityFX::FrameGeneration>(
+        device, physDevice->Get(), queues, userPrint.get());
+    swapchain->SetFrameGeneration(amdFrameGeneration);
+    nvDlss = std::make_shared<DLSS>(
+        instance, device, physDevice->Get(), info->pAppGUID, libconfig.dlssValidation);
+}
+
 VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
                             const QrayGpuRequirements* pGpuRequirements )
     : instance( VK_NULL_HANDLE )
@@ -606,24 +616,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
 
     rayStats            = std::make_shared<RayStats>(device, memAllocator);
 
-    amdFsr              = std::make_shared<FidelityFX::FSR>(
-        device,
-        physDevice->Get(),
-        userPrint.get());
-
-    amdFrameGeneration  = std::make_shared<FidelityFX::FrameGeneration>(
-        device,
-        physDevice->Get(),
-        queues,
-        userPrint.get());
-    swapchain->SetFrameGeneration(amdFrameGeneration);
-
-    nvDlss              = std::make_shared<DLSS>(
-        instance,
-        device,
-        physDevice->Get(),
-        info->pAppGUID,
-        libconfig.dlssValidation);
+    InitUpscalersAndFrameGeneration(info);
 
     shaderManager->Subscribe(decalManager);
     shaderManager->Subscribe(tonemapping);
