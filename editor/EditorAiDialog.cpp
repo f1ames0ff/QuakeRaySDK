@@ -3727,7 +3727,7 @@ struct AiRefLookupCtx
 };
 
 void LoadAiTexSlotBuffer(const AiRefLookupCtx &ctx, const std::string &texPath,
-                         const std::string &fallbackName, AiSlotBufferOut out)
+                         const std::string &fallbackName, const AiSlotBufferOut &out)
 {
     int32_t idx = !texPath.empty() ? ctx.resolveTex(texPath) : -1;
     if (idx < 0 && !fallbackName.empty())

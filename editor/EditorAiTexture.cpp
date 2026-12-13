@@ -978,14 +978,14 @@ struct ScalarFieldView
 
 struct SeamCornerQuery
 {
-    bool hasCorner = false;
-    float corner = 0.0f;
-    bool hasV = false;
     const std::vector<float> *vSide = nullptr;
     size_t vIdx = 0u;
-    bool hasH = false;
     const std::vector<float> *hSide = nullptr;
     size_t hIdx = 0u;
+    float corner = 0.0f;
+    bool hasCorner = false;
+    bool hasV = false;
+    bool hasH = false;
 };
 
 bool TrySampleSeamCornerQuery(const SeamCornerQuery &q, float &outVal)
@@ -1013,13 +1013,13 @@ float SampleSeamCornerOrClamp(const ScalarFieldView &view, int x, int y)
     {
         const size_t cornerIdx = size_t(x >= w ? 1 : 0) + size_t(y >= h ? 2 : 0);
         const SeamCornerQuery kCorners[4] = {
-            { sb.hasCornerTL, sb.cornerTL, sb.hasLeft, &sb.left, 0u, sb.hasTop, &sb.top, 0u },
-            { sb.hasCornerTR, sb.cornerTR, sb.hasRight, &sb.right, 0u, sb.hasTop, &sb.top,
-              size_t(w - 1) },
-            { sb.hasCornerBL, sb.cornerBL, sb.hasLeft, &sb.left, size_t(h - 1), sb.hasBottom,
-              &sb.bottom, 0u },
-            { sb.hasCornerBR, sb.cornerBR, sb.hasRight, &sb.right, size_t(h - 1), sb.hasBottom,
-              &sb.bottom, size_t(w - 1) },
+            { &sb.left, 0u, &sb.top, 0u, sb.cornerTL, sb.hasCornerTL, sb.hasLeft, sb.hasTop },
+            { &sb.right, 0u, &sb.top, size_t(w - 1), sb.cornerTR, sb.hasCornerTR, sb.hasRight,
+              sb.hasTop },
+            { &sb.left, size_t(h - 1), &sb.bottom, 0u, sb.cornerBL, sb.hasCornerBL, sb.hasLeft,
+              sb.hasBottom },
+            { &sb.right, size_t(h - 1), &sb.bottom, size_t(w - 1), sb.cornerBR, sb.hasCornerBR,
+              sb.hasRight, sb.hasBottom },
         };
         float cornerVal = 0.0f;
         if (TrySampleSeamCornerQuery(kCorners[cornerIdx], cornerVal))
