@@ -6,7 +6,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    project(qray_renderer VERSION 0.70.0 LANGUAGES C CXX)
+    project(qray_renderer VERSION 0.74.0 LANGUAGES C CXX)
     set(QR_RENDERER_STANDALONE ON)
 else()
     set(QR_RENDERER_STANDALONE OFF)
@@ -39,6 +39,11 @@ else()
 endif()
 
 set(renderer_CXX_STANDARD 20)
+
+option(QR_BUILD_AUDIO "Build the QuakeRaySDK OpenAL Soft acoustics/HRTF library" ON)
+option(QR_BUILD_DISMEMBER "Build QuakeRaySDK rig, dismemberment preset, mesh cutter and rig baker library" ON)
+option(QR_BUILD_PHYSICS "Build QuakeRaySDK optional Jolt physics/ragdoll/chunks library" ON)
+set(QR_JOLT_SOURCE_DIR "" CACHE PATH "Optional path to JoltPhysics source tree (containing Build/CMakeLists.txt)")
 
 # The renderer source + public headers + shaders live in this folder.
 set(renderer_PUBLIC_HEADERS
@@ -100,6 +105,7 @@ set(renderer_SOURCES
     Source/PortalList.cpp
     Source/TextureObserver.cpp
     Source/RayStats.cpp
+    Source/ScreenLiquids.cpp
     Source/VolumetricSmoke.cpp
     Source/RHI/NvrhiContext.cpp
     Source/RHI/NvrhiFrameSkeleton.cpp
@@ -126,6 +132,10 @@ set(renderer_SOURCES
     Source/RHI/RhiLightShaftVolumePass.cpp
     Source/RHI/RhiVolumetricSmokePass.cpp
     Source/RHI/RhiGpuParticlePass.cpp
+    Source/LiquidSplash.cpp
+    Source/LiquidWaveMesh.cpp
+    Source/RHI/RhiLiquidWaveBinding.cpp
+    Source/RHI/RhiLiquidWavePass.cpp
     Source/RHI/RhiSurfaceStainBinding.cpp
     Source/RHI/RhiSurfaceStainPass.cpp
     Source/RHI/RhiRtIndirectPass.cpp
@@ -299,6 +309,13 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_swapchain_policy COMMAND qray_swapchain_policy)
     set_tests_properties(qray_swapchain_policy PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_effects_policy Tests/EffectsPolicyTests.cpp)
+    target_compile_features(qray_effects_policy PRIVATE cxx_std_20)
+    target_compile_definitions(qray_effects_policy PRIVATE QR_STATIC)
+    target_include_directories(qray_effects_policy PRIVATE Include)
+    add_test(NAME qray_effects_policy COMMAND qray_effects_policy)
+    set_tests_properties(qray_effects_policy PROPERTIES TIMEOUT 30)
+
     add_executable(qray_sampler_filter_tests Tests/SamplerFilterTests.cpp)
     target_compile_features(qray_sampler_filter_tests PRIVATE cxx_std_20)
     target_include_directories(qray_sampler_filter_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
@@ -318,6 +335,28 @@ if(QR_BUILD_TESTS)
     target_include_directories(qray_distortion_tests PRIVATE Include Source)
     add_test(NAME qray_distortion_tests COMMAND qray_distortion_tests)
     set_tests_properties(qray_distortion_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_screen_liquids_tests Tests/ScreenLiquidsTests.cpp Source/ScreenLiquids.cpp)
+    target_compile_features(qray_screen_liquids_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_screen_liquids_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_screen_liquids_tests PRIVATE Include Source)
+    add_test(NAME qray_screen_liquids_tests COMMAND qray_screen_liquids_tests)
+    set_tests_properties(qray_screen_liquids_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_liquid_wave_tests Tests/LiquidWaveTests.cpp
+        Source/LiquidWaveMesh.cpp Source/SpatialFrame.cpp)
+    target_compile_features(qray_liquid_wave_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_liquid_wave_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_liquid_wave_tests PRIVATE Include Source)
+    add_test(NAME qray_liquid_wave_tests COMMAND qray_liquid_wave_tests)
+    set_tests_properties(qray_liquid_wave_tests PROPERTIES TIMEOUT 30)
+
+    add_executable(qray_sprite_effects_tests Tests/SpriteEffectsTests.cpp)
+    target_compile_features(qray_sprite_effects_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_sprite_effects_tests PRIVATE QR_STATIC)
+    target_include_directories(qray_sprite_effects_tests PRIVATE Include)
+    add_test(NAME qray_sprite_effects_tests COMMAND qray_sprite_effects_tests)
+    set_tests_properties(qray_sprite_effects_tests PROPERTIES TIMEOUT 30)
 
     add_executable(qray_subsurface_tests Tests/SubsurfaceTests.cpp editor/EditorMaterial.cpp
         editor/Assets.cpp editor/Scene.cpp Source/Stb/stb_image.cpp)
@@ -379,6 +418,34 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_dynamic_dirty_aabb_tests COMMAND qray_dynamic_dirty_aabb_tests)
     set_tests_properties(qray_dynamic_dirty_aabb_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_multithreading_upload_tests
+        Tests/MultithreadingUploadTests.cpp
+        Source/GeomInfoManager.cpp
+        Source/VertexCollector.cpp
+        Source/VertexCollectorFilter.cpp
+        Source/VertexCollectorFilterType.cpp
+        Source/Matrix.cpp
+        Source/QrException.cpp
+        Source/Buffer.cpp
+        Source/AutoBuffer.cpp
+        Source/MemoryAllocator.cpp
+        Source/Vma/vk_mem_alloc_imp.cpp
+        Source/PhysicalDevice.cpp
+        Source/RHI/NvrhiRequirements.cpp
+        Source/GpuContext.cpp
+        Source/Common.cpp)
+    target_compile_features(qray_multithreading_upload_tests PRIVATE cxx_std_20)
+    target_compile_definitions(qray_multithreading_upload_tests PRIVATE QR_STATIC)
+    if(WIN32)
+        target_compile_definitions(qray_multithreading_upload_tests PRIVATE QR_USE_SURFACE_WIN32 NOMINMAX)
+    else()
+        target_compile_definitions(qray_multithreading_upload_tests PRIVATE QR_USE_SURFACE_XLIB)
+    endif()
+    target_include_directories(qray_multithreading_upload_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})
+    target_link_libraries(qray_multithreading_upload_tests PRIVATE Vulkan::Vulkan nvrhi)
+    add_test(NAME qray_multithreading_upload_tests COMMAND qray_multithreading_upload_tests)
+    set_tests_properties(qray_multithreading_upload_tests PROPERTIES TIMEOUT 60)
+
     add_executable(qray_restir_gi_reservoir_tests Tests/RestirGiReservoirTests.cpp)
     target_compile_features(qray_restir_gi_reservoir_tests PRIVATE cxx_std_20)
     target_include_directories(qray_restir_gi_reservoir_tests PRIVATE Include Source)
@@ -430,6 +497,32 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_spatial_twin_gpu COMMAND qray_spatial_twin_gpu
         "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
     set_tests_properties(qray_spatial_twin_gpu PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_sky_occluder_gpu Tests/SkyOccluderGpu.cpp)
+    target_compile_features(qray_sky_occluder_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_sky_occluder_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_sky_occluder_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_sky_occluder_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_sky_occluder_gpu POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_sky_occluder_gpu>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_sky_occluder_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_sky_occluder_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_sky_occluder_gpu POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_sky_occluder_gpu>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_sky_occluder_gpu COMMAND qray_sky_occluder_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_TEST_TEXTURE_DIR}")
+    set_tests_properties(qray_sky_occluder_gpu PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
     add_executable(qray_emissive_denoiser_benchmark Tests/EmissiveDenoiserBenchmark.cpp)
@@ -801,6 +894,32 @@ if(QR_BUILD_TESTS)
     set_tests_properties(qray_gpu_particles_smoke PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
+    add_executable(qray_accel_struct_spike_tests Tests/AccelStructSpikeTests.cpp)
+    target_compile_features(qray_accel_struct_spike_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_accel_struct_spike_tests PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_accel_struct_spike_tests PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_accel_struct_spike_tests PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_accel_struct_spike_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_accel_struct_spike_tests>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_accel_struct_spike_tests PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_accel_struct_spike_tests PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_accel_struct_spike_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_accel_struct_spike_tests>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_accel_struct_spike_tests COMMAND qray_accel_struct_spike_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_accel_struct_spike_tests PROPERTIES TIMEOUT 120
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
     set(QR_STAIN_PROBE_SPV "${QR_PROBE_DIR}/SurfaceStainsProbe.comp.spv")
     add_custom_command(OUTPUT "${QR_STAIN_PROBE_SPV}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${QR_PROBE_DIR}"
@@ -840,6 +959,32 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_surface_stains_smoke COMMAND qray_surface_stains_smoke
         "${CMAKE_CURRENT_SOURCE_DIR}/Build" "${QR_PROBE_DIR}")
     set_tests_properties(qray_surface_stains_smoke PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    add_executable(qray_liquid_wave_gpu_smoke Tests/LiquidWaveGpuSmoke.cpp)
+    target_compile_features(qray_liquid_wave_gpu_smoke PRIVATE cxx_std_20)
+    target_include_directories(qray_liquid_wave_gpu_smoke PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_liquid_wave_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_liquid_wave_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_liquid_wave_gpu_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_liquid_wave_gpu_smoke>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_liquid_wave_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_liquid_wave_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_liquid_wave_gpu_smoke POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_liquid_wave_gpu_smoke>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_liquid_wave_gpu_smoke COMMAND qray_liquid_wave_gpu_smoke
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_liquid_wave_gpu_smoke PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 endif()
 
@@ -949,10 +1094,268 @@ else()
     target_link_libraries(renderer PRIVATE qray_ffx)
 endif()
 
+if(QR_BUILD_AUDIO)
+    if(NOT TARGET OpenAL::OpenAL)
+        find_package(OpenAL QUIET)
+    endif()
+    if(TARGET OpenAL::OpenAL)
+        set(QRAY_AUDIO_PUBLIC_HEADERS
+            Include/qray/audio_acoustics.h
+            Include/qray/audio_device.h
+            Include/qray/audio_efx.h)
+        set(QRAY_AUDIO_SOURCES
+            Source/Audio/AudioAcoustics.c
+            Source/Audio/AudioDevice.c
+            Source/Audio/AudioEfx.c)
+        add_library(qray_audio STATIC
+            ${QRAY_AUDIO_SOURCES}
+            ${QRAY_AUDIO_PUBLIC_HEADERS})
+        add_library(qray::audio ALIAS qray_audio)
+        target_compile_features(qray_audio PUBLIC c_std_11)
+        target_include_directories(qray_audio PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+        target_link_libraries(qray_audio
+            PUBLIC $<BUILD_INTERFACE:OpenAL::OpenAL>
+            PRIVATE $<$<NOT:$<BOOL:${WIN32}>>:m>)
+        if(MSVC)
+            target_compile_options(qray_audio PRIVATE /W4)
+        else()
+            target_compile_options(qray_audio PRIVATE -Wall -Wextra)
+        endif()
+
+        if(QR_BUILD_TESTS)
+            add_executable(qray_audio_tests Tests/AudioTests.c)
+            target_compile_features(qray_audio_tests PRIVATE c_std_11)
+            target_link_libraries(qray_audio_tests PRIVATE
+                qray_audio
+                $<$<NOT:$<BOOL:${WIN32}>>:m>)
+            if(MSVC)
+                target_compile_options(qray_audio_tests PRIVATE /W4)
+            else()
+                target_compile_options(qray_audio_tests PRIVATE -Wall -Wextra)
+            endif()
+            add_custom_command(TARGET qray_audio_tests POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory
+                    "$<TARGET_FILE_DIR:qray_audio_tests>/hrtf"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${CMAKE_CURRENT_SOURCE_DIR}/Assets/audio/quakeray-neutral.mhr"
+                    "$<TARGET_FILE_DIR:qray_audio_tests>/hrtf/quakeray-neutral.mhr")
+            if(WIN32 AND TARGET OpenAL)
+                add_custom_command(TARGET qray_audio_tests POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "$<TARGET_FILE:OpenAL>"
+                        "$<TARGET_FILE_DIR:qray_audio_tests>")
+            endif()
+            add_test(NAME qray_audio_tests COMMAND qray_audio_tests)
+            set_tests_properties(qray_audio_tests PROPERTIES
+                TIMEOUT 60
+                ENVIRONMENT "ALSOFT_DRIVERS=null")
+        endif()
+    else()
+        message(STATUS "QuakeRaySDK: OpenAL::OpenAL not found; skipping qray_audio")
+    endif()
+endif()
+
+if(QR_BUILD_DISMEMBER)
+    set(QRAY_DISMEMBER_PUBLIC_HEADERS
+        Include/qray/rig.h
+        Include/qray/dismember_preset.h
+        Include/qray/mesh_cut.h
+        Include/qray/rig_baker.h)
+    set(QRAY_DISMEMBER_SOURCES
+        Source/Physics/Rig.c
+        Source/Physics/DismemberPreset.cpp
+        Source/Physics/MeshCut.cpp
+        Source/Physics/RigBaker.cpp)
+    add_library(qray_dismember STATIC
+        ${QRAY_DISMEMBER_SOURCES}
+        ${QRAY_DISMEMBER_PUBLIC_HEADERS})
+    add_library(qray::dismember ALIAS qray_dismember)
+    set_target_properties(qray_dismember PROPERTIES EXPORT_NAME dismember)
+    target_compile_features(qray_dismember PUBLIC c_std_11)
+    target_compile_features(qray_dismember PRIVATE cxx_std_20)
+    target_include_directories(qray_dismember PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+    target_compile_definitions(qray_dismember PUBLIC
+        QR_STATIC
+        $<$<AND:$<BOOL:${WIN32}>,$<COMPILE_LANGUAGE:CXX>>:NOMINMAX>)
+    target_link_libraries(qray_dismember PRIVATE $<$<NOT:$<BOOL:${WIN32}>>:m>)
+    if(MSVC)
+        target_compile_options(qray_dismember PRIVATE /W4 $<$<COMPILE_LANGUAGE:CXX>:/EHsc>)
+    else()
+        target_compile_options(qray_dismember PRIVATE -Wall -Wextra)
+    endif()
+
+    if(QR_BUILD_TESTS)
+        add_executable(qray_dismember_tests Tests/DismemberCoreTests.cpp)
+        target_compile_features(qray_dismember_tests PRIVATE cxx_std_20)
+        target_link_libraries(qray_dismember_tests PRIVATE qray_dismember $<$<NOT:$<BOOL:${WIN32}>>:m>)
+        if(MSVC)
+            target_compile_options(qray_dismember_tests PRIVATE /W4 /EHsc)
+        else()
+            target_compile_options(qray_dismember_tests PRIVATE -Wall -Wextra)
+        endif()
+        add_test(NAME qray_dismember_tests COMMAND qray_dismember_tests)
+        set_tests_properties(qray_dismember_tests PROPERTIES TIMEOUT 30)
+    endif()
+endif()
+
+if(QR_BUILD_PHYSICS AND TARGET qray_dismember)
+    set(QR_JOLT_TARGET "")
+    if(TARGET Jolt)
+        set(QR_JOLT_TARGET Jolt)
+    elseif(TARGET Jolt::Jolt)
+        set(QR_JOLT_TARGET Jolt::Jolt)
+    else()
+        set(QR_RESOLVED_JOLT_DIR "${QR_JOLT_SOURCE_DIR}")
+        if(QR_RESOLVED_JOLT_DIR STREQUAL "" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/JoltPhysics/Build/CMakeLists.txt")
+            set(QR_RESOLVED_JOLT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/JoltPhysics")
+        endif()
+        file(TO_CMAKE_PATH "${QR_RESOLVED_JOLT_DIR}" QR_RESOLVED_JOLT_DIR)
+        if(NOT QR_RESOLVED_JOLT_DIR STREQUAL "" AND EXISTS "${QR_RESOLVED_JOLT_DIR}/Build/CMakeLists.txt")
+            set(TARGET_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+            set(TARGET_HELLO_WORLD OFF CACHE BOOL "" FORCE)
+            set(TARGET_PERFORMANCE_TEST OFF CACHE BOOL "" FORCE)
+            set(TARGET_SAMPLES OFF CACHE BOOL "" FORCE)
+            set(TARGET_VIEWER OFF CACHE BOOL "" FORCE)
+            set(DOUBLE_PRECISION OFF CACHE BOOL "" FORCE)
+            set(GENERATE_DEBUG_SYMBOLS OFF CACHE BOOL "" FORCE)
+            set(OVERRIDE_CXX_FLAGS OFF CACHE BOOL "" FORCE)
+            set(CROSS_PLATFORM_DETERMINISTIC OFF CACHE BOOL "" FORCE)
+            set(INTERPROCEDURAL_OPTIMIZATION OFF CACHE BOOL "" FORCE)
+            set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
+            set(CPP_EXCEPTIONS_ENABLED ON CACHE BOOL "" FORCE)
+            set(CPP_RTTI_ENABLED ON CACHE BOOL "" FORCE)
+            set(ENABLE_ALL_WARNINGS OFF CACHE BOOL "" FORCE)
+            set(ENABLE_OBJECT_STREAM OFF CACHE BOOL "" FORCE)
+            set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+            set(DEBUG_RENDERER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+            set(PROFILER_IN_DEBUG_AND_RELEASE OFF CACHE BOOL "" FORCE)
+            set(USE_STATIC_MSVC_RUNTIME_LIBRARY OFF CACHE BOOL "" FORCE)
+            set(USE_AVX OFF CACHE BOOL "" FORCE)
+            set(USE_AVX2 OFF CACHE BOOL "" FORCE)
+            set(USE_LZCNT OFF CACHE BOOL "" FORCE)
+            set(USE_TZCNT OFF CACHE BOOL "" FORCE)
+            set(USE_F16C OFF CACHE BOOL "" FORCE)
+            set(USE_FMADD OFF CACHE BOOL "" FORCE)
+            if(QR_ENABLE_SANITIZERS AND NOT MSVC)
+                set(DISABLE_CUSTOM_ALLOCATOR ON CACHE BOOL "" FORCE)
+            else()
+                set(DISABLE_CUSTOM_ALLOCATOR OFF CACHE BOOL "" FORCE)
+            endif()
+            add_subdirectory("${QR_RESOLVED_JOLT_DIR}/Build" "${CMAKE_CURRENT_BINARY_DIR}/jolt" EXCLUDE_FROM_ALL)
+            if(MSVC)
+                target_compile_options(Jolt PRIVATE /W0 /WX-)
+            else()
+                target_compile_options(Jolt PRIVATE -w)
+            endif()
+            set(QR_JOLT_TARGET Jolt)
+        else()
+            find_package(Jolt CONFIG QUIET)
+            if(TARGET Jolt::Jolt)
+                set(QR_JOLT_TARGET Jolt::Jolt)
+            elseif(TARGET Jolt)
+                set(QR_JOLT_TARGET Jolt)
+            endif()
+        endif()
+    endif()
+
+    if(QR_JOLT_TARGET)
+        set(QRAY_PHYSICS_PUBLIC_HEADERS Include/qray/physics.h)
+        set(QRAY_PHYSICS_SOURCES
+            Source/Physics/PhysicsInternal.hpp
+            Source/Physics/PhysicsWorld.cpp
+            Source/Physics/Ragdoll.cpp
+            Source/Physics/Chunks.cpp)
+        add_library(qray_physics STATIC
+            ${QRAY_PHYSICS_SOURCES}
+            ${QRAY_PHYSICS_PUBLIC_HEADERS})
+        add_library(qray::physics ALIAS qray_physics)
+        set_target_properties(qray_physics PROPERTIES EXPORT_NAME physics)
+        target_compile_features(qray_physics PRIVATE cxx_std_20)
+        target_include_directories(qray_physics PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/Include>
+            $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+        target_compile_definitions(qray_physics PRIVATE
+            $<$<CONFIG:Debug>:_DEBUG>
+            $<$<CONFIG:Release>:NDEBUG>)
+        target_link_libraries(qray_physics
+            PUBLIC qray_dismember
+            PRIVATE $<BUILD_INTERFACE:${QR_JOLT_TARGET}> $<$<NOT:$<BOOL:${WIN32}>>:m>)
+        if(MSVC)
+            target_compile_options(qray_physics PRIVATE /W4 /EHsc)
+        else()
+            target_compile_options(qray_physics PRIVATE -Wall -Wextra)
+        endif()
+
+        if(QR_BUILD_TESTS)
+            add_executable(qray_physics_world_tests Tests/PhysicsWorldTests.cpp)
+            target_compile_features(qray_physics_world_tests PRIVATE cxx_std_20)
+            target_link_libraries(qray_physics_world_tests PRIVATE qray_physics $<$<NOT:$<BOOL:${WIN32}>>:m>)
+            add_test(NAME qray_physics_world_tests COMMAND qray_physics_world_tests)
+            set_tests_properties(qray_physics_world_tests PROPERTIES TIMEOUT 30)
+
+            add_executable(qray_ragdoll_runtime_tests Tests/RagdollRuntimeTests.cpp)
+            target_compile_features(qray_ragdoll_runtime_tests PRIVATE cxx_std_20)
+            target_link_libraries(qray_ragdoll_runtime_tests PRIVATE qray_physics $<$<NOT:$<BOOL:${WIN32}>>:m>)
+            add_test(NAME qray_ragdoll_runtime_tests COMMAND qray_ragdoll_runtime_tests)
+            set_tests_properties(qray_ragdoll_runtime_tests PROPERTIES TIMEOUT 30)
+        endif()
+    else()
+        message(STATUS "QuakeRaySDK: Jolt not found; skipping qray_physics")
+    endif()
+endif()
+
 include(CMakePackageConfigHelpers)
 
 set(QRAY_RENDERER_CONFIG_INSTALL_DIR "${CMAKE_INSTALL_LIBDIR}/cmake/qray_renderer")
-set(QRAY_RENDERER_VERSION "0.70.0")
+set(QRAY_RENDERER_VERSION "0.74.0")
+
+if(TARGET qray_dismember)
+    install(TARGETS qray_dismember
+        EXPORT qray_rendererTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    install(FILES
+        Include/qray/rig.h
+        Include/qray/dismember_preset.h
+        Include/qray/mesh_cut.h
+        Include/qray/rig_baker.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
+endif()
+
+if(TARGET qray_physics)
+    install(TARGETS qray_physics
+        EXPORT qray_rendererTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    install(FILES Include/qray/physics.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
+endif()
+
+if(TARGET qray_audio)
+    install(TARGETS qray_audio
+        EXPORT qray_rendererTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+    )
+    install(FILES
+        Include/qray/audio_acoustics.h
+        Include/qray/audio_device.h
+        Include/qray/audio_efx.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
+    if(DEFINED CMAKE_INSTALL_DATADIR)
+        install(FILES Assets/audio/quakeray-neutral.mhr
+            DESTINATION ${CMAKE_INSTALL_DATADIR}/quakeray/hrtf)
+    endif()
+endif()
 
 if(WIN32)
     install(TARGETS renderer
@@ -962,6 +1365,7 @@ if(WIN32)
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
     install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
+        Include/qray/sprite_effects.h Include/qray/level_effects.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     install(DIRECTORY "${QR_FFX_SDK_ROOT}/ffx-api/include/ffx_api"
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ffx)
@@ -977,6 +1381,7 @@ else()
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
     install(FILES Include/qray/qray.h Include/qray/host_contract.h Include/qray/gpu_context.h
+        Include/qray/sprite_effects.h Include/qray/level_effects.h
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qray)
     if(EXISTS "${QR_FFX_SDK_ROOT}/ffx-api/include/ffx_api")
         install(DIRECTORY "${QR_FFX_SDK_ROOT}/ffx-api/include/ffx_api"

@@ -27,6 +27,7 @@
 #include "../Common.h"
 #include "../Generated/ShaderCommonCFramebuf.h"
 #include "../UserFunction.h"
+#include "RhiSubpassTimers.h"
 
 namespace qray
 {
@@ -336,6 +337,7 @@ public:
         float cameraFar = 0.0f;
         float hdrDisplayPeakRatio = 1.0f;
         std::function<void(nvrhi::ICommandList *)> pfnRasterOverlay = {};
+        rhi::SubpassTimerSink timerSink = {};
     };
 
     struct TaauRenderInputs
@@ -561,7 +563,8 @@ private:
     void RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
                              Target &target,
                              const ComposeDispatchDims &dims,
-                             nvrhi::IBindingSet *pGiComposeSet);
+                             nvrhi::IBindingSet *pGiComposeSet,
+                             const rhi::SubpassTimerSink &timerSink);
     void RecordGradientDenoisePasses(nvrhi::ICommandList *pCommandList,
                                      Target &target,
                                      const ComposeDispatchDims &dims);

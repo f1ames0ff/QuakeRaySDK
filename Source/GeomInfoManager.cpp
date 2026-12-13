@@ -18,6 +18,7 @@
 #include "GeomInfoManager.h"
 
 #include <algorithm>
+#include <cstring>
 
 #include "Matrix.h"
 #include "VertexCollectorFilterType.h"
@@ -25,6 +26,21 @@
 #include "CmdLabel.h"
 
 static_assert(sizeof(qray::ShGeometryInstance) % 16 == 0, "Std430 structs must be aligned by 16 bytes");
+
+void qray::GeomInfoManager::InitFrameTables()
+{
+    const uint32_t maxGeoms = VertexCollectorFilterTypeFlags_GetAllBottomLevelGeomsCount();
+    geomType.reserve(maxGeoms);
+    simpleToLocalIndex.reserve(maxGeoms);
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        copyRegionLowerBounds[i].resize(MAX_TOP_LEVEL_INSTANCE_COUNT, UINT32_MAX);
+        copyRegionUpperBounds[i].resize(MAX_TOP_LEVEL_INSTANCE_COUNT, 0);
+        dynamicFrameValues[i] = std::make_unique<GeomFrameInfo[]>(kDynamicFrameInfoCapacity);
+        instancedFrameValues[i] = std::make_unique<GeomFrameInfo[]>(kInstancedFrameInfoCapacity);
+    }
+}
 
 qray::GeomInfoManager::GeomInfoManager(VkDevice _device, std::shared_ptr<MemoryAllocator> &_allocator) :
     device(_device),
@@ -35,24 +51,49 @@ qray::GeomInfoManager::GeomInfoManager(VkDevice _device, std::shared_ptr<MemoryA
     matchPrev = std::make_shared<AutoBuffer>(device, _allocator);
 
     const uint32_t allBottomLevelGeomsCount = VertexCollectorFilterTypeFlags_GetAllBottomLevelGeomsCount();
+    const uint32_t totalGeomsCount = allBottomLevelGeomsCount + MAX_INSTANCED_GEOMETRIES_COUNT;
 
     buffer->Create(
-        allBottomLevelGeomsCount * sizeof(qray::ShGeometryInstance),
+        totalGeomsCount * sizeof(qray::ShGeometryInstance),
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-        "Geometry info buffer");
+        "Geometry info buffer",
+        MAX_FRAMES_IN_FLIGHT,
+        true);
 
     matchPrev->Create(
-        allBottomLevelGeomsCount * sizeof(int32_t),
+        totalGeomsCount * sizeof(int32_t),
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         "Match previous Geometry infos buffer");
 
-    matchPrevShadow = std::make_unique<int32_t[]>(allBottomLevelGeomsCount);
+    matchPrevShadow = std::make_unique<int32_t[]>(totalGeomsCount);
+    memset(matchPrevShadow.get() + allBottomLevelGeomsCount, 0xFF, MAX_INSTANCED_GEOMETRIES_COUNT * sizeof(int32_t));
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
-        copyRegionLowerBounds[i].resize(MAX_TOP_LEVEL_INSTANCE_COUNT, UINT32_MAX);
-        copyRegionUpperBounds[i].resize(MAX_TOP_LEVEL_INSTANCE_COUNT, 0);
+        mappedGeomStaging[i] = static_cast<ShGeometryInstance *>(buffer->GetMapped(i));
     }
+
+    InitFrameTables();
+}
+
+qray::GeomInfoManager::GeomInfoManager(HostMemoryTestTag) :
+    device(VK_NULL_HANDLE),
+    staticGeomCount(0),
+    dynamicGeomCount(0)
+{
+    const uint32_t allBottomLevelGeomsCount = VertexCollectorFilterTypeFlags_GetAllBottomLevelGeomsCount();
+    const uint32_t totalGeomsCount = allBottomLevelGeomsCount + MAX_INSTANCED_GEOMETRIES_COUNT;
+
+    matchPrevShadow = std::make_unique<int32_t[]>(totalGeomsCount);
+    std::memset(matchPrevShadow.get() + allBottomLevelGeomsCount, 0xFF, MAX_INSTANCED_GEOMETRIES_COUNT * sizeof(int32_t));
+
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        hostStaging[i] = std::make_unique<ShGeometryInstance[]>(totalGeomsCount);
+        mappedGeomStaging[i] = hostStaging[i].get();
+    }
+
+    InitFrameTables();
 }
 
 qray::GeomInfoManager::~GeomInfoManager()
@@ -265,7 +306,23 @@ void qray::GeomInfoManager::ResetWithStatic()
 
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
+        dynamicFrameKeys[i].ResetForNextGeneration();
         ResetOnlyDynamic(i);
+    }
+
+    ResetInstanced();
+}
+
+void qray::GeomInfoManager::ResetInstanced()
+{
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
+    {
+        instancedFrameKeys[i].ResetForNextGeneration();
+        instancedGeomCount[i] = 0;
+    }
+    if (maxInstancedMatchPrevCount > 0)
+    {
+        memset(matchPrevShadow.get() + INSTANCED_GEOM_OFFSET, 0xFF, maxInstancedMatchPrevCount * sizeof(int32_t));
     }
 }
 
@@ -277,9 +334,8 @@ uint32_t qray::GeomInfoManager::GetGlobalGeomIndex(uint32_t localGeomIndex, Vert
 qray::ShGeometryInstance *qray::GeomInfoManager::GetGeomInfoAddressByGlobalIndex(
     uint32_t frameIndex, uint32_t globalGeomIndex)
 {
-    auto *mapped = (ShGeometryInstance *)buffer->GetMapped(frameIndex);
-
-    return &mapped[globalGeomIndex];
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    return &mappedGeomStaging[frameIndex][globalGeomIndex];
 }
 
 uint32_t qray::GeomInfoManager::ConvertSimpleIndexToGlobal(uint32_t simpleIndex) const
@@ -298,8 +354,15 @@ void qray::GeomInfoManager::PrepareForFrame(uint32_t frameIndex)
     matchPrevCopyInfo.maxDynamicGeomCount = dynamicGeomCount;
     matchPrevCopyInfo.maxStaticGeomCount = staticGeomCount;
 
-    dynamicIDToGeomFrameInfo[frameIndex].clear();
+    dynamicFrameKeys[frameIndex].ResetForNextGeneration();
     ResetOnlyDynamic(frameIndex);
+
+    instancedFrameKeys[frameIndex].ResetForNextGeneration();
+    instancedGeomCount[frameIndex] = 0;
+    if (maxInstancedMatchPrevCount > 0)
+    {
+        memset(matchPrevShadow.get() + INSTANCED_GEOM_OFFSET, 0xFF, maxInstancedMatchPrevCount * sizeof(int32_t));
+    }
 
     for (const auto &entry : movableIDToGeomFrameInfo)
     {
@@ -322,6 +385,18 @@ uint32_t qray::GeomInfoManager::WriteGeomInfo(
     assert(src.baseVertexIndex % 3 == 0);
     assert(src.baseIndexIndex % 3 == 0);
 
+    if (flags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC)
+    {
+        DynamicGeometryReservation reservation = {};
+        const bool reserved = TryReserveDynamicGeomInfo(
+            frameIndex, geomUniqueID, localGeomIndex, flags, reservation);
+        assert(reserved);
+        (void)reserved;
+
+        PopulateDynamicGeomInfo(frameIndex, geomUniqueID, reservation, src);
+        return reservation.simpleIndex;
+    }
+
     const uint32_t simpleIndex = GetCount();
 
     assert(simpleIndex == geomType.size());
@@ -330,33 +405,16 @@ uint32_t qray::GeomInfoManager::WriteGeomInfo(
     geomType.push_back(flags);
     simpleToLocalIndex.push_back(localGeomIndex);
 
-    const bool isStatic = !(flags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC);
-
-    uint32_t frameBegin = frameIndex;
-    uint32_t frameEnd = frameIndex + 1;
-
-    if (isStatic)
-    {
-        assert(dynamicGeomCount == 0);
-        assert(staticGeomCount == simpleIndex);
-        staticGeomCount++;
-        staticContentRevision++;
-        staticMatchPrevRevision++;
-
-        frameBegin = 0;
-        frameEnd = MAX_FRAMES_IN_FLIGHT;
-    }
-    else
-    {
-        assert(staticGeomCount <= simpleIndex);
-        assert(dynamicGeomCount == simpleIndex - staticGeomCount);
-        dynamicGeomCount++;
-    }
+    assert(dynamicGeomCount == 0);
+    assert(staticGeomCount == simpleIndex);
+    staticGeomCount++;
+    staticContentRevision++;
+    staticMatchPrevRevision++;
 
     const uint32_t globalGeomIndex = GetGlobalGeomIndex(localGeomIndex, flags);
     const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID(flags);
 
-    for (uint32_t i = frameBegin; i < frameEnd; i++)
+    for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
         FillWithPrevFrameData(flags, geomUniqueID, globalGeomIndex, src, i);
 
@@ -371,6 +429,106 @@ uint32_t qray::GeomInfoManager::WriteGeomInfo(
     return simpleIndex;
 }
 
+bool qray::GeomInfoManager::CanReserveDynamicGeomInfo(uint32_t frameIndex) const noexcept
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT &&
+           GetCount() + 1u <= MAX_BOTTOM_LEVEL_GEOMETRIES_COUNT &&
+           dynamicFrameKeys[frameIndex].Size() + 1u < kDynamicFrameInfoCapacity;
+}
+
+bool qray::GeomInfoManager::TryReserveDynamicGeomInfo(
+    uint32_t frameIndex,
+    uint64_t geomUniqueID,
+    uint32_t localGeomIndex,
+    VertexCollectorFilterTypeFlags flags,
+    DynamicGeometryReservation &outReservation)
+{
+    if (!CanReserveDynamicGeomInfo(frameIndex) ||
+        !(flags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC))
+    {
+        return false;
+    }
+
+    const uint32_t simpleIndex = GetCount();
+    assert(simpleIndex == geomType.size());
+    assert(geomType.size() == simpleToLocalIndex.size());
+    assert(staticGeomCount <= simpleIndex);
+    assert(dynamicGeomCount == simpleIndex - staticGeomCount);
+
+    const uint32_t frameInfoSlot = dynamicFrameKeys[frameIndex].Size();
+    bool insertedNew = false;
+    if (!dynamicFrameKeys[frameIndex].TryInsertOrAssign(geomUniqueID, frameInfoSlot, &insertedNew))
+    {
+        return false;
+    }
+    assert(insertedNew);
+    (void)insertedNew;
+
+    geomType.push_back(flags);
+    simpleToLocalIndex.push_back(localGeomIndex);
+    dynamicGeomCount++;
+
+    const uint32_t globalGeomIndex = GetGlobalGeomIndex(localGeomIndex, flags);
+    const uint32_t flagsId = VertexCollectorFilterTypeFlags_GetID(flags);
+    MarkGeomInfoIndexToCopy(frameIndex, localGeomIndex, flagsId);
+
+    outReservation.geomFlags = flags;
+    outReservation.simpleIndex = simpleIndex;
+    outReservation.localGeomIndex = localGeomIndex;
+    outReservation.globalGeomIndex = globalGeomIndex;
+    outReservation.frameInfoSlot = frameInfoSlot;
+    return true;
+}
+
+void qray::GeomInfoManager::PopulateDynamicGeomInfo(
+    uint32_t frameIndex,
+    uint64_t geomUniqueID,
+    const DynamicGeometryReservation &reservation,
+    ShGeometryInstance &src)
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    assert(src.baseVertexIndex % 3 == 0);
+    assert(src.baseIndexIndex % 3 == 0);
+    assert(reservation.frameInfoSlot < kDynamicFrameInfoCapacity);
+
+    static_assert(MAX_FRAMES_IN_FLIGHT == 2, "Assuming MAX_FRAMES_IN_FLIGHT==2");
+    const uint32_t prevFrame = (frameIndex + 1u) % MAX_FRAMES_IN_FLIGHT;
+    uint32_t prevSlot = 0;
+
+    if (dynamicFrameKeys[prevFrame].Find(geomUniqueID, &prevSlot))
+    {
+        const GeomFrameInfo &prevInfo = dynamicFrameValues[prevFrame][prevSlot];
+        if (prevInfo.vertexCount == src.vertexCount &&
+            prevInfo.indexCount == src.indexCount)
+        {
+            src.prevBaseVertexIndex = prevInfo.baseVertexIndex;
+            src.prevBaseIndexIndex = prevInfo.baseIndexIndex;
+            std::memcpy(src.prevModel, prevInfo.model, sizeof(float) * 16);
+            matchPrevShadow[prevInfo.prevGlobalGeomIndex] =
+                static_cast<int32_t>(reservation.globalGeomIndex);
+        }
+        else
+        {
+            MarkNoPrevInfo(src);
+        }
+    }
+    else
+    {
+        MarkNoPrevInfo(src);
+    }
+
+    ShGeometryInstance *dst = GetGeomInfoAddressByGlobalIndex(frameIndex, reservation.globalGeomIndex);
+    std::memcpy(dst, &src, sizeof(ShGeometryInstance));
+
+    GeomFrameInfo &nextInfo = dynamicFrameValues[frameIndex][reservation.frameInfoSlot];
+    std::memcpy(nextInfo.model, src.model, sizeof(float) * 16);
+    nextInfo.baseVertexIndex = src.baseVertexIndex;
+    nextInfo.baseIndexIndex = src.baseIndexIndex;
+    nextInfo.vertexCount = src.vertexCount;
+    nextInfo.indexCount = src.indexCount;
+    nextInfo.prevGlobalGeomIndex = reservation.globalGeomIndex;
+}
+
 void qray::GeomInfoManager::MarkGeomInfoIndexToCopy(uint32_t frameIndex, uint32_t localGeomIndex, uint32_t flagsId)
 {
     assert(flagsId < MAX_TOP_LEVEL_INSTANCE_COUNT);
@@ -383,38 +541,23 @@ void qray::GeomInfoManager::FillWithPrevFrameData(
     VertexCollectorFilterTypeFlags flags, uint64_t geomUniqueID,
     uint32_t currentGlobalGeomIndex, ShGeometryInstance &dst, int32_t frameIndex)
 {
+    (void)frameIndex;
     int32_t *prevIndexToCurIndex = matchPrevShadow.get();
 
-    const rgl::unordered_map<uint64_t, GeomFrameInfo> *prevIdToInfo = nullptr;
-
+    assert(!(flags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC));
     const bool isMovable = flags & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE;
-    const bool isDynamic = flags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC;
 
-    if (isDynamic)
+    prevIndexToCurIndex[currentGlobalGeomIndex] = (int32_t)currentGlobalGeomIndex;
+
+    if (!isMovable)
     {
-        static_assert(MAX_FRAMES_IN_FLIGHT == 2, "Assuming MAX_FRAMES_IN_FLIGHT==2");
-        const uint32_t prevFrame = (frameIndex + 1) % MAX_FRAMES_IN_FLIGHT;
-
-        prevIdToInfo = &dynamicIDToGeomFrameInfo[prevFrame];
-    }
-    else
-    {
-        prevIndexToCurIndex[currentGlobalGeomIndex] = (int32_t)currentGlobalGeomIndex;
-
-        if (isMovable)
-        {
-            prevIdToInfo = &movableIDToGeomFrameInfo;
-        }
-        else
-        {
-            MarkNoPrevInfo(dst);
-            return;
-        }
+        MarkNoPrevInfo(dst);
+        return;
     }
 
-    const auto prev = prevIdToInfo->find(geomUniqueID);
+    const auto prev = movableIDToGeomFrameInfo.find(geomUniqueID);
 
-    if (prev == prevIdToInfo->end())
+    if (prev == movableIDToGeomFrameInfo.end())
     {
         MarkNoPrevInfo(dst);
         return;
@@ -430,11 +573,6 @@ void qray::GeomInfoManager::FillWithPrevFrameData(
     dst.prevBaseVertexIndex = prev->second.baseVertexIndex;
     dst.prevBaseIndexIndex = prev->second.baseIndexIndex;
     memcpy(dst.prevModel, prev->second.model, sizeof(float) * 16);
-
-    if (isDynamic)
-    {
-        prevIndexToCurIndex[prev->second.prevGlobalGeomIndex] = currentGlobalGeomIndex;
-    }
 }
 
 void qray::GeomInfoManager::MarkNoPrevInfo(ShGeometryInstance &dst)
@@ -451,20 +589,10 @@ void qray::GeomInfoManager::WriteInfoForNextUsage(
     VertexCollectorFilterTypeFlags flags, uint64_t geomUniqueID,
     uint32_t currentGlobalGeomIndex, const ShGeometryInstance &src, int32_t frameIndex)
 {
-    const bool isMovable = flags & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE;
-    const bool isDynamic = flags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC;
+    (void)frameIndex;
+    assert(!(flags & VertexCollectorFilterTypeFlagBits::CF_DYNAMIC));
 
-    rgl::unordered_map<uint64_t, GeomFrameInfo> *idToInfo = nullptr;
-
-    if (isDynamic)
-    {
-        idToInfo = &dynamicIDToGeomFrameInfo[frameIndex];
-    }
-    else if (isMovable)
-    {
-        idToInfo = &movableIDToGeomFrameInfo;
-    }
-    else
+    if (!(flags & VertexCollectorFilterTypeFlagBits::CF_STATIC_MOVABLE))
     {
         return;
     }
@@ -477,7 +605,7 @@ void qray::GeomInfoManager::WriteInfoForNextUsage(
     frameInfo.indexCount = src.indexCount;
     frameInfo.prevGlobalGeomIndex = currentGlobalGeomIndex;
 
-    const auto inserted = idToInfo->insert_or_assign(geomUniqueID, frameInfo);
+    const auto inserted = movableIDToGeomFrameInfo.insert_or_assign(geomUniqueID, frameInfo);
     assert(inserted.second);
     (void)inserted;
 }
@@ -572,6 +700,100 @@ uint32_t qray::GeomInfoManager::GetDynamicCount() const
     return dynamicGeomCount;
 }
 
+uint32_t qray::GeomInfoManager::GetInstancedCount(uint32_t frameIndex) const
+{
+    return frameIndex < MAX_FRAMES_IN_FLIGHT ? instancedGeomCount[frameIndex] : 0;
+}
+
+uint32_t qray::GeomInfoManager::GetInstancedMatchPrevBound() const
+{
+    return maxInstancedMatchPrevCount;
+}
+
+bool qray::GeomInfoManager::TryReserveInstancedGeomInfo(
+    uint32_t frameIndex,
+    uint64_t geomUniqueID,
+    uint32_t instancedSlotIndex)
+{
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT || instancedSlotIndex >= MAX_INSTANCED_GEOMETRIES_COUNT)
+    {
+        return false;
+    }
+
+    bool insertedNew = false;
+    if (!instancedFrameKeys[frameIndex].TryInsertOrAssign(geomUniqueID, instancedSlotIndex, &insertedNew))
+    {
+        return false;
+    }
+    assert(insertedNew);
+    (void)insertedNew;
+
+    instancedGeomCount[frameIndex] = std::max(instancedGeomCount[frameIndex], instancedSlotIndex + 1u);
+    maxInstancedMatchPrevCount = std::max(maxInstancedMatchPrevCount, instancedSlotIndex + 1u);
+    return true;
+}
+
+void qray::GeomInfoManager::PopulateInstancedGeomInfo(
+    uint32_t frameIndex,
+    uint64_t geomUniqueID,
+    uint32_t instancedSlotIndex,
+    ShGeometryInstance &src)
+{
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    assert(instancedSlotIndex < MAX_INSTANCED_GEOMETRIES_COUNT);
+
+    const uint32_t globalGeomIndex = INSTANCED_GEOM_OFFSET + instancedSlotIndex;
+    static_assert(MAX_FRAMES_IN_FLIGHT == 2, "Assuming MAX_FRAMES_IN_FLIGHT==2");
+    const uint32_t prevFrame = (frameIndex + 1u) % MAX_FRAMES_IN_FLIGHT;
+    uint32_t prevSlot = 0;
+
+    if (instancedFrameKeys[prevFrame].Find(geomUniqueID, &prevSlot))
+    {
+        const GeomFrameInfo &prevInfo = instancedFrameValues[prevFrame][prevSlot];
+        if (prevInfo.baseVertexIndex == src.baseVertexIndex &&
+            prevInfo.baseIndexIndex == src.baseIndexIndex &&
+            prevInfo.vertexCount == src.vertexCount &&
+            prevInfo.indexCount == src.indexCount)
+        {
+            src.prevBaseVertexIndex = prevInfo.baseVertexIndex;
+            src.prevBaseIndexIndex = prevInfo.baseIndexIndex;
+            std::memcpy(src.prevModel, prevInfo.model, sizeof(float) * 16);
+            matchPrevShadow[prevInfo.prevGlobalGeomIndex] = static_cast<int32_t>(globalGeomIndex);
+        }
+        else
+        {
+            MarkNoPrevInfo(src);
+        }
+    }
+    else
+    {
+        MarkNoPrevInfo(src);
+    }
+
+    ShGeometryInstance *dst = GetGeomInfoAddressByGlobalIndex(frameIndex, globalGeomIndex);
+    std::memcpy(dst, &src, sizeof(ShGeometryInstance));
+
+    GeomFrameInfo &nextInfo = instancedFrameValues[frameIndex][instancedSlotIndex];
+    std::memcpy(nextInfo.model, src.model, sizeof(float) * 16);
+    nextInfo.baseVertexIndex = src.baseVertexIndex;
+    nextInfo.baseIndexIndex = src.baseIndexIndex;
+    nextInfo.vertexCount = src.vertexCount;
+    nextInfo.indexCount = src.indexCount;
+    nextInfo.prevGlobalGeomIndex = globalGeomIndex;
+}
+
+void qray::GeomInfoManager::WriteInstancedGeomInfo(
+    uint32_t frameIndex,
+    uint64_t geomUniqueID,
+    uint32_t instancedSlotIndex,
+    ShGeometryInstance &src)
+{
+    const bool reserved = TryReserveInstancedGeomInfo(frameIndex, geomUniqueID, instancedSlotIndex);
+    assert(reserved);
+    (void)reserved;
+    PopulateInstancedGeomInfo(frameIndex, geomUniqueID, instancedSlotIndex, src);
+}
+
 VkBuffer qray::GeomInfoManager::GetBuffer() const
 {
     return buffer->GetDeviceLocal();
@@ -589,7 +811,8 @@ VkBuffer qray::GeomInfoManager::GetStagingBuffer(uint32_t frameIndex)
 
 const qray::ShGeometryInstance *qray::GeomInfoManager::GetStagingData(uint32_t frameIndex)
 {
-    return (const ShGeometryInstance *)buffer->GetMapped(frameIndex);
+    assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
+    return mappedGeomStaging[frameIndex];
 }
 
 VkDeviceSize qray::GeomInfoManager::GetBufferSize() const

@@ -36,7 +36,8 @@ Buffer::~Buffer()
 void Buffer::Init(
     const std::shared_ptr<MemoryAllocator> &allocator,
     VkDeviceSize newSize, VkBufferUsageFlags usage,
-    VkMemoryPropertyFlags properties, const char *debugName)
+    VkMemoryPropertyFlags properties, const char *debugName,
+    VkMemoryPropertyFlags preferredProperties)
 {
     if (newSize == 0)
     {
@@ -67,7 +68,7 @@ void Buffer::Init(
     VkMemoryRequirements memRequirements{};
     vkGetBufferMemoryRequirements(device, buffer, &memRequirements);
 
-    memory = allocator->AllocDedicated(memRequirements, properties, MemoryAllocator::AllocType::WITH_ADDRESS_QUERY, debugName);
+    memory = allocator->AllocDedicated(memRequirements, properties, MemoryAllocator::AllocType::WITH_ADDRESS_QUERY, debugName, preferredProperties);
 
     VK_CHECKERROR(vkBindBufferMemory(device, buffer, memory, 0));
 

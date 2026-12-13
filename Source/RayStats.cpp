@@ -64,7 +64,8 @@ void RayStats::CreateBuffers(std::shared_ptr<MemoryAllocator> &allocator)
         buf.Init(allocator, size,
                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                 name);
+                 name,
+                 VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         mapPtr = buf.Map();
         if (mapPtr != nullptr)
         {

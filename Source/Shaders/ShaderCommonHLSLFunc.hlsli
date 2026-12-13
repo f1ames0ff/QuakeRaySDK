@@ -29,6 +29,7 @@
 
 #define SHIPPING_HACK 1
 #define ILLUMINATION_VOLUME 0
+#define SURFACE_FLAG_MOVABLE (1u << 6)
 
 
 
@@ -66,7 +67,10 @@ int2 getTextureSize(uint textureIndex, uint mipLevel)
 
 uint packInstanceIdAndCustomIndex(int instanceID, int instanceCustomIndexEXT)
 {
-    return (instanceID << 24) | instanceCustomIndexEXT;
+    const uint packedInst = ((instanceCustomIndexEXT & INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM) != 0)
+        ? 1u
+        : uint(instanceID);
+    return (packedInst << 24) | (uint(instanceCustomIndexEXT) & 0x00FFFFFFu);
 }
 
 int2 unpackInstanceIdAndCustomIndex(uint instanceIdAndIndex)
@@ -505,6 +509,25 @@ float3 getRayDirAY( float2 inUV )
 {
     const float AY = 1.0 / globalUniform.renderHeight;
     return getRayDir( inUV + float2( 0, AY ) );
+}
+
+float3 getPrevWorldPosFromMotion(const float2 prevUV, const float expectedDepthPrev)
+{
+    const float2 ndcPrev = prevUV * 2.0 - 1.0;
+    const float p00 = getColumn(globalUniform.projectionPrev, 0).x;
+    const float p11 = getColumn(globalUniform.projectionPrev, 1).y;
+    const float3 viewDirPrev = safeNormalize(float3(
+        ndcPrev.x / ((abs(p00) > 1e-6) ? p00 : 1.0),
+        ndcPrev.y / ((abs(p11) > 1e-6) ? p11 : -1.0),
+        -1.0));
+    const float3 vc0 = getColumn(globalUniform.viewPrev, 0).xyz;
+    const float3 vc1 = getColumn(globalUniform.viewPrev, 1).xyz;
+    const float3 vc2 = getColumn(globalUniform.viewPrev, 2).xyz;
+    const float3 worldDirPrev = safeNormalize(float3(
+        dot(vc0, viewDirPrev),
+        dot(vc1, viewDirPrev),
+        dot(vc2, viewDirPrev)));
+    return globalUniform.cameraPositionPrev.xyz + worldDirPrev * expectedDepthPrev;
 }
 #endif
 

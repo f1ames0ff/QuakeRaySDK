@@ -75,6 +75,8 @@ struct Q2RestirShadeParams
     float3 position;
     float3 normal;
     float3 toViewerDir;
+    float3 reflectDir;
+    float  baseAlpha;
     float  phongExp;
     float  phongScale;
     float  phongWeight;
@@ -216,11 +218,15 @@ bool q2RestirSurfaceMatches(const Surface previous, const Surface current, const
     const bool isDynamic =
         ((current.instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u) &&
         ((previous.instCustomIndex & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u);
+    const bool isMovable =
+        ((current.instCustomIndex & SURFACE_FLAG_MOVABLE) != 0u) &&
+        ((previous.instCustomIndex & SURFACE_FLAG_MOVABLE) != 0u);
+    const bool isMoving = isDynamic || isMovable;
     const float3 delta = previous.position - current.position;
     const float distanceToCamera = length(current.position - globalUniform.cameraPosition.xyz);
     const float tolerance = isSplitSurface
         ? (0.35 + 0.05 * distanceToCamera)
-        : (isDynamic ? (0.08 + 0.005 * distanceToCamera) : (0.05 + 0.002 * distanceToCamera));
+        : (isMoving ? (0.08 + 0.005 * distanceToCamera) : (0.05 + 0.002 * distanceToCamera));
 
     if (!q2RestirIsFinite(tolerance) || dot(delta, delta) > tolerance * tolerance)
     {
@@ -237,7 +243,7 @@ bool q2RestirSurfaceMatches(const Surface previous, const Surface current, const
 
     const float3 prevGeomN = previous.normalGeom * rsqrt(previousLengthSq);
     const float3 curGeomN = current.normalGeom * rsqrt(currentLengthSq);
-    const float minGeomDot = (isSplitSurface || isDynamic) ? 0.75 : 0.9;
+    const float minGeomDot = (isSplitSurface || isMoving) ? 0.75 : 0.9;
     if (dot(prevGeomN, curGeomN) <= minGeomDot)
     {
         return false;
@@ -245,7 +251,7 @@ bool q2RestirSurfaceMatches(const Surface previous, const Surface current, const
 
     const float planeTolerance = isSplitSurface
         ? (0.06 + 0.01 * distanceToCamera)
-        : (isDynamic ? (0.04 + 0.004 * distanceToCamera) : (0.02 + 0.002 * distanceToCamera));
+        : (isMoving ? (0.04 + 0.004 * distanceToCamera) : (0.02 + 0.002 * distanceToCamera));
     if (abs(dot(delta, curGeomN)) > planeTolerance)
     {
         return false;
@@ -258,7 +264,7 @@ bool q2RestirSurfaceMatches(const Surface previous, const Surface current, const
         return false;
     }
 
-    const float minShadDot = (isSplitSurface || isDynamic) ? 0.70 : 0.9;
+    const float minShadDot = (isSplitSurface || isMoving) ? 0.70 : 0.9;
     return dot(previous.normal * rsqrt(prevShadLenSq),
                current.normal * rsqrt(curShadLenSq)) > minShadDot;
 }
@@ -282,6 +288,25 @@ float q2RestirTarget(const ShLightEncoded encoded, const float3 p, const float3 
     return mass * max(getLuminance(encoded.color), 0.0);
 }
 
+float q2RestirTargetPrecomp(const ShLightEncoded encoded, const Q2RestirShadeParams params)
+{
+    if (encoded.lightType == LIGHT_TYPE_DIRECTIONAL)
+    {
+        return 0.0;
+    }
+
+    const float mass = min(q2LightSelectionMassPrecomp(
+        encoded, params.position, params.normal, params.toViewerDir,
+        params.reflectDir, params.baseAlpha,
+        params.phongExp, params.phongScale, params.phongWeight), 2.0 * M_PI);
+    if (!(mass > 0.0))
+    {
+        return 0.0;
+    }
+
+    return mass * max(getLuminance(encoded.color), 0.0);
+}
+
 // The selection-lobe parameters of a surface, from the same formulas for the current pixel, a
 // reprojected previous-frame surface and a current-frame spatial neighbour.
 Q2RestirShadeParams q2MakeRestirShadeParams(const Surface surf, const float metallic,
@@ -291,14 +316,18 @@ Q2RestirShadeParams q2MakeRestirShadeParams(const Surface surf, const float meta
     params.position = surf.position;
     params.normal = surf.normal;
     params.toViewerDir = toViewerDir;
+    params.reflectDir = reflect(-toViewerDir, surf.normal);
     params.cluster = cluster;
 
     const float ndotv = max(dot(params.normal, params.toViewerDir), 0.0);
     const float f0Lum = lerp(BRDF_MIN_SPECULAR_COLOR, 0.85, metallic);
-    const float fresnelLum = f0Lum + (1.0 - f0Lum) * pow(1.0 - ndotv, 5.0);
+    const float om = 1.0 - ndotv;
+    const float om2 = om * om;
+    const float fresnelLum = f0Lum + (1.0 - f0Lum) * (om2 * om2 * om);
     const float diffLum = (1.0 - metallic) * 0.5;
     const float alpha = square(surf.roughness);
     params.phongExp = min(q2RoughnessSquareToSpecPower(alpha), 256.0);
+    params.baseAlpha = sqrt(2.0 / (max(params.phongExp, 0.0) + 2.0));
     params.phongScale = min(100.0, 1.0 / (M_PI * max(alpha * alpha, 1e-4)));
     params.phongWeight = clamp(fresnelLum / max(fresnelLum + diffLum, 1e-4), 0.05, 0.92);
     return params;
@@ -342,8 +371,8 @@ float q2RestirSunTarget(const Q2RestirShadeParams params)
 
     const float3 toSun = safeNormalize(-sun.direction);
     const float proxyRadius = Q2_RESTIR_SUN_PROXY_DISTANCE * sin(max(0.01, sun.angularRadius));
-    const float brdfW = q2EvalBrdfSelectionWeight(
-        params.position, params.normal, params.toViewerDir,
+    const float brdfW = q2EvalBrdfSelectionWeightPrecomp(
+        params.position, params.normal, params.toViewerDir, params.reflectDir, params.baseAlpha,
         params.position + toSun * Q2_RESTIR_SUN_PROXY_DISTANCE, proxyRadius,
         params.phongExp, params.phongScale, params.phongWeight);
     return (brdfW > 0.0) ? brdfW * lum : 0.0;
@@ -361,9 +390,7 @@ float q2RestirTargetForIndex(const uint lightIndex, const Q2RestirShadeParams pa
         return 0.0;
     }
 
-    return q2RestirTarget(lightSources[lightIndex], params.position, params.normal,
-                          params.toViewerDir, params.phongExp, params.phongScale,
-                          params.phongWeight);
+    return q2RestirTargetPrecomp(lightSources[lightIndex], params);
 }
 
 // Previous-frame light index -> current-frame index, or LIGHT_INDEX_NONE when the light is gone.
@@ -402,10 +429,7 @@ float q2RestirMaxWeight(const int gridCell, const uint totalLightCount)
     if (gridCell >= 0)
     {
         const uint fastCount = q2GetLightGridCount(gridCell);
-        uint  tailIdx;
-        float tailBeta;
-        float tailInvProb;
-        if (q2TryReadLightGridTail(uint(gridCell), tailIdx, tailBeta, tailInvProb))
+        if (q2HasLightGridTail(uint(gridCell)))
         {
             return 1024.0;
         }
@@ -444,10 +468,11 @@ void q2RestirMergeSource(inout ShRestirReservoir reservoir, ShRestirReservoir so
         return;
     }
 
+    const bool sameLight = q2RestirIsUsable(source) && q2RestirIsUsable(reservoir) &&
+                           (reservoir.lightIndex == source.lightIndex);
     float targetAtCur = 0.0;
     if (q2RestirIsUsable(source))
     {
-        const bool sameLight = q2RestirIsUsable(reservoir) && (reservoir.lightIndex == source.lightIndex);
         targetAtCur = sameLight
             ? reservoir.selectedTarget
             : q2RestirTargetForIndex(source.lightIndex, curParams);
@@ -467,7 +492,9 @@ void q2RestirMergeSource(inout ShRestirReservoir reservoir, ShRestirReservoir so
     q2RestirClampSamples(source, effMaxSamples);
 
     const float canonicalTargetAtSource = q2RestirIsUsable(reservoir)
-        ? q2RestirTargetForIndex(reservoir.lightIndex, srcParams)
+        ? ((!clampPartitionDrop && sameLight)
+               ? source.selectedTarget
+               : q2RestirTargetForIndex(reservoir.lightIndex, srcParams))
         : 0.0;
 
     q2RestirMerge(reservoir, source, targetAtCur, canonicalTargetAtSource, u);
@@ -476,6 +503,20 @@ void q2RestirMergeSource(inout ShRestirReservoir reservoir, ShRestirReservoir so
 #define Q2_RESTIR_SUN_HINT_NONE    0u
 #define Q2_RESTIR_SUN_HINT_VISIBLE 1u
 #define Q2_RESTIR_SUN_HINT_OTHER   2u
+
+Surface q2RestirFetchPrevSurface(const int2 pix, out float outMetallic)
+{
+    Surface s = (Surface)0;
+    const float4 posEnc = framebufSurfacePosition_Prev_Sampled.Load(int3(pix, 0));
+    s.position = posEnc.xyz;
+    s.instCustomIndex = asuint(posEnc.a);
+    const float2 mr = framebufMetallicRoughness_Prev_Sampled.Load(int3(pix, 0)).xy;
+    outMetallic = mr.x;
+    s.roughness = mr.y;
+    s.normalGeom = texelFetchNormalGeometry_Prev(pix);
+    s.normal = texelFetchNormal_Prev(pix);
+    return s;
+}
 
 // Pass 1: reproject and load the previous frame's final reservoir once, so its sun/local status
 // can guide the unbiased canonical sun mixture probability before temporal merge.
@@ -551,12 +592,6 @@ bool q2RestirFetchTemporalHistory(const int2 pix, const int2 regularPix, const S
         return false;
     }
 
-    const Surface previousSurface = fetchGbufferSurface_NoAlbedoViewDir_Prev(historyPacked);
-    if (!q2RestirSurfaceMatches(previousSurface, surf, isSplitSurface))
-    {
-        return false;
-    }
-
     ShRestirReservoir history = restirReservoirs[q2RestirSlotIndex(Q2_RESTIR_SLOT_FINAL, historyPacked, resolution)];
     if (!q2RestirHasValidHistory(history))
     {
@@ -579,7 +614,29 @@ bool q2RestirFetchTemporalHistory(const int2 pix, const int2 regularPix, const S
         outSunHint = Q2_RESTIR_SUN_HINT_OTHER;
     }
 
-    const float prevMetallic = framebufMetallicRoughness_Prev_Sampled.Load(int3(historyPacked, 0)).x;
+    float prevMetallic = 0.0;
+    const Surface previousSurface = q2RestirFetchPrevSurface(historyPacked, prevMetallic);
+    if ((surf.instCustomIndex & SURFACE_FLAG_MOVABLE) != (previousSurface.instCustomIndex & SURFACE_FLAG_MOVABLE))
+    {
+        return false;
+    }
+    Surface matchSurf = surf;
+    if (!isSplitSurface &&
+        (surf.instCustomIndex & (uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) | SURFACE_FLAG_MOVABLE)) != 0u)
+    {
+        const float depthCurr = framebufQ2ViewDepth_Sampled.Load(int3(pix, 0)).r;
+        const float3 motion3 = framebufMotion_Sampled.Load(int3(pix, 0)).xyz;
+        if (all(isfinite(motion3)) && depthCurr > 1e-4 && (depthCurr + motion3.z) > 1e-4)
+        {
+            matchSurf.position = getPrevWorldPosFromMotion(
+                getPixelUVWithJitter(regularPix) + motion3.xy, depthCurr + motion3.z);
+        }
+    }
+    if (!q2RestirSurfaceMatches(previousSurface, matchSurf, isSplitSurface))
+    {
+        return false;
+    }
+
     const float3 prevViewDir = isSplitSurface
         ? surf.toViewerDir
         : safeNormalize(globalUniform.cameraPositionPrev.xyz - previousSurface.position);
@@ -602,6 +659,8 @@ ShRestirReservoir q2RestirSampleCanonical(const uint seed, const uint cluster, c
         ? min(min(max(globalUniform.restirParams.y, 1u), count), Q2_RESTIR_MAX_CANDIDATES)
         : 0u;
 
+    const Q2GridRestirCellInfo gridInfo = q2PrepareGridLightRestir(gridCell);
+
     for (uint j = 0u; j < candidates; j++)
     {
         const uint salt = (uint)Q2_RNG_RESTIR_BASE + j * 4u;
@@ -612,7 +671,7 @@ ShRestirReservoir q2RestirSampleCanonical(const uint seed, const uint cluster, c
 
         if (gridCell >= 0)
         {
-            q2ProposeGridLightRestir(gridCell, propRng, lightIndex, lightPdf);
+            q2ProposeGridLightRestirPrepared(gridInfo, propRng, lightIndex, lightPdf);
         }
 
         if (lightIndex == uint(LIGHT_INDEX_NONE) || !(lightPdf > 0.0))
@@ -622,9 +681,9 @@ ShRestirReservoir q2RestirSampleCanonical(const uint seed, const uint cluster, c
             lightPdf = 1.0 / float(count);
         }
 
-        const float target = q2RestirTarget(lightSources[lightIndex], params.position,
-                                            params.normal, params.toViewerDir,
-                                            params.phongExp, params.phongScale, params.phongWeight);
+        const float target = (q2RestirIsUsable(reservoir) && lightIndex == reservoir.lightIndex)
+            ? reservoir.selectedTarget
+            : q2RestirTargetPrecomp(lightSources[lightIndex], params);
         const float weight = (lightPdf > 0.0 && target > 0.0)
             ? min(target / lightPdf, target * 1024.0)
             : 0.0;
@@ -729,17 +788,17 @@ void q2RestirSpatialReuse(inout ShRestirReservoir reservoir, const uint seed, co
             continue;
         }
 
-        float tapMetallic = 0.0;
-        const Surface tapSurface = q2RestirFetchTapSurface(tapPacked, tapMetallic);
-        if (!q2RestirSurfaceMatches(tapSurface, surf, isSplitSurface))
+        uint tapFlags;
+        uint tapCanonical;
+        const ShRestirReservoir source = q2RestirLoadIntermediate(tapPacked, tapFlags, tapCanonical);
+        if ((tapFlags & Q2_RESTIR_FLAG_NO_SPATIAL) != 0u || !q2RestirHasValidHistory(source))
         {
             continue;
         }
 
-        uint tapFlags;
-        uint tapCanonical;
-        const ShRestirReservoir source = q2RestirLoadIntermediate(tapPacked, tapFlags, tapCanonical);
-        if ((tapFlags & Q2_RESTIR_FLAG_NO_SPATIAL) != 0u)
+        float tapMetallic = 0.0;
+        const Surface tapSurface = q2RestirFetchTapSurface(tapPacked, tapMetallic);
+        if (!q2RestirSurfaceMatches(tapSurface, surf, isSplitSurface))
         {
             continue;
         }
@@ -792,7 +851,9 @@ uint q2ReplayGradientRestir(const int2 pix, const int gridCell, const Q2RestirSh
             const uint remappedOcc = q2RestirRemapPrevLight(occludedLight);
             if (remappedOcc != uint(LIGHT_INDEX_NONE))
             {
-                const float curTargetOcc = q2RestirTargetForIndex(remappedOcc, params);
+                const float curTargetOcc = q2RestirIsSun(remappedOcc)
+                    ? (q2RestirSunAvailable() ? q2RestirSunTarget(params) : 0.0)
+                    : q2RestirTargetForIndex(remappedOcc, params);
                 if (curTargetOcc > 0.0)
                 {
                     const float replayW = min(packedReplayW, maxWeight);

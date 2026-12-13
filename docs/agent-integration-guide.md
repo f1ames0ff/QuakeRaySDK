@@ -42,6 +42,7 @@ Crucially, **both `quakerayeditor` and the host game runtime renderer (`renderer
 |      EditorSceneRuntime.{h,cpp}  | EditorDtalPipeline.{h,cpp}           |
 |      EditorOverlayPipeline.{h,cpp} | EditorSession.{h,cpp}              |
 |      EditorMaterial.{h,cpp}      | EditorSettings.{h,cpp}               |
+|      EditorDecorations.{h,cpp}   | EditorParticles.{h,cpp}              |
 |      EditorSpatial.{h,cpp}       | EditorLightSelection.{h,cpp}         |
 |      Scene.{h,cpp}               | Assets.{h,cpp} (+ EditorAssetVfsCallbacks)|
 |  - editor/ UI Shell: EditorApp, EditorPanels, EditorGui, EditorViewport |
@@ -55,7 +56,7 @@ Crucially, **both `quakerayeditor` and the host game runtime renderer (`renderer
 | Change Description | Target Repository | Why |
 |---|---|---|
 | Ray-tracing pipeline, denoiser, NVRHI pass, public `qray.h` C ABI | **QuakeRaySDK** (`Source/`, `Include/`) | Core SDK responsibility. |
-| Static world upload, material overrides/bakes, DTAL clipping/building, light cluster uploads, world overlays, sky/sun upload, `qray.materials.yaml`/`qray.lights.yaml` semantics, meter conversion (`EditorDrawFrame`), generic `quakerayeditor` UI/gizmos | **QuakeRaySDK** (`editor/` shared runtime or UI shell) | Shared once by BOTH `quakerayeditor` and the runtime host renderer so visual output is 1-to-1 by construction. |
+| Static world upload, material overrides/bakes, DTAL clipping/building, light cluster uploads, world overlays, sky/sun upload, `qray.materials.yaml`/`qray.lights.yaml`/`qray.models.yaml` semantics, meter conversion (`EditorDrawFrame`), generic `quakerayeditor` UI/gizmos | **QuakeRaySDK** (`editor/` shared runtime or UI shell) | Shared once by BOTH `quakerayeditor` and the runtime host renderer so visual output is 1-to-1 by construction. |
 | Game-specific BSP/portal/shader/material/model/archive parsing (`IBSP` v38/v46/v47, `BSP30`, `.proc`, `.shader`, `.wal`, `.wad`, `.md2`/`.md3`/`.mdl`/`.mdc`/`.mds`/`.md5mesh`, `.skin`, `.pk3`/`.kpf`), plus `EditorFormatAdapter` registration | **Host Engine Repo** (single adapter) | Game format knowledge never leaks into `QuakeRaySDK`, and sharing one adapter prevents editor/runtime drift. |
 | Host VFS callbacks (`SetVfsCallbacks`), live entity/model transforms, moving brush submodels (`*1..*N`), weapon/explosion `dlights`, particles, decals, 2D HUD | **Host Engine Repo** (`qray_host.cpp`) | Specific to runtime game simulation and client frames. |
 | Parallel host-side static BSP/material/DTAL/light/sky pipeline duplicating `EditorSceneRuntime`, or hardcoded game filters (`flame.mdl flame2.mdl`) in `QuakeRaySDK/editor/` | **Rejected everywhere** | Causes silent visual divergence between editor and game and doubles maintenance cost. |
@@ -72,6 +73,7 @@ In the host CMake, compile the UI-free shared modules from `QuakeRaySDK/editor/`
 2. Your runtime renderer target (`renderer_qray`) and parity test target (`qray_authored_tests`):
    - `<Game>EditorAdapter.cpp`, `<Game>Bsp.cpp`, `<Game>Model.cpp`, `<Game>Shader.cpp` (host adapter)
    - `EditorSession.cpp`, `EditorMaterial.cpp`, `EditorSettings.cpp`, `EditorSpatial.cpp`
+   - `EditorDecorations.cpp`, `EditorParticles.cpp`
    - `EditorOverlayPipeline.cpp`, `EditorDtalPipeline.cpp`, `EditorSceneRuntime.cpp`
    - `EditorLightSelection.cpp`, `Scene.cpp`, `Assets.cpp`
 
@@ -102,8 +104,10 @@ sceneRuntime.settings = EditorRenderSettings{};
 sceneRuntime.sun = EditorSunState{};
 sceneRuntime.ApplySceneRenderDefaults();
 
-// Authored qray.materials.yaml / *.cfg / qray.lights.yaml overrides:
+// Authored qray.materials.yaml / qray.models.yaml / *.cfg / qray.lights.yaml overrides:
 sceneRuntime.ApplyMaterialsDocuments(activeMaterialsDoc, &baseMaterialsDoc);
+sceneRuntime.ApplyDecorationsDocument(modelsDoc, levelKey, gameAssets, palette768,
+                                      &activeMaterialsDoc, &baseMaterialsDoc, nullptr, logFn);
 sceneRuntime.ApplyConfigText(cfgText);
 sceneRuntime.ApplyLevelDocument(activeLevelDoc, levelKey);
 
@@ -124,6 +128,8 @@ sceneRuntime.AdvanceCelestialClock(deltaSeconds);
 sceneRuntime.UploadSun(qrayInstance, logFn);
 sceneRuntime.UploadLights(qrayInstance, timeSeconds, /*animateLightStyles=*/true, logFn);
 sceneRuntime.UploadEmissiveLights(qrayInstance, timeSecondsF, &frameDynamicEmissiveLights, logFn);
+sceneRuntime.UploadDynamicDecorations(qrayInstance, gameAssets, cameraBasis, timeSecondsF,
+                                      fallbackMaterial, logFn, palette768);
 
 EditorClusterLightUploadExtras extras;
 extras.extraQuakeUnitSources = &dynamicDlightClusterSources;
@@ -344,6 +350,7 @@ Zero-initializing structs or passing `nullptr` for optional sub-parameter blocks
     | `1 .. N` | Static world surfaces (`surfaceIndex + 1`) |
     | `0x100000000ull + surfaceIndex + 1` | Cutout backing surfaces (`EditorSceneRuntime`) |
     | `0x50000000ull + (overlaySurfaceIndex << 8) + (stageIndex & 0xFF)` | Dynamic emissive overlays (`EditorOverlayPipeline`) |
+    | `0x60000000ull + (decorationIndex << 8) + (section & 0xFF)` / `0x61000000ull+` | Animated or dragged model decorations & cutout backings (`EditorSceneRuntime::UploadDynamicDecorations`) |
     | `2` | Sun directional light (`EditorSceneRuntime::UploadSun`) |
     | `0xFFFFull + i` (`kEditorFirstLightUniqueID`) | Map point/spot lights |
     | `0x1FFFFull + i` (`kEditorFirstCustomLightUniqueID`) | Custom authored lights |
@@ -352,6 +359,7 @@ Zero-initializing structs or passing `nullptr` for optional sub-parameter blocks
     | `0x70000000ull+` / `0x71000000ull+` | Editor preview model & preview backing |
     | `(1ull << 60) \| ((surfaceIndex + 1) << 32) \| faceIndex` | DTAL proxy point lights (`EditorDtalPipeline.cpp`) |
     | `(2ull << 60) \| entityId` | Static BSP alias instances (`Scene.cpp`) |
+    | `(3ull << 60) \| (decorationIndex + 1)` | Placed decorative model instances (`EditorSceneRuntime`) |
 
   - **Host rule:** Allocate all runtime dynamic geometry, dynamic submodels, dynamic dlights, and dynamic mesh DTAL emitters in disjoint upper ranges (for example `>= 0x4000000000000000ull`).
 - **Archived config cvar shadowing (`q3config.cfg` / `config.cfg`):** Engine cvars marked `CVAR_ARCHIVE` persist stale values in user configs, silently overriding updated code defaults (e.g. `restir`, `skyboxRadius`, `envShellScale`) and stomping editor-authored `config.cfg` on map load! Load authored map configs **first**, clear the `modified` flags on RT cvars immediately after map load, and per frame apply engine cvars with `onlyModified = true` so only explicit live user changes override authored scenes. For authored/custom UI testing and unbiased headless benchmarks, pass `+set sv_pure 0`, `+set fs_homepath <build_dir>`, and `+set com_maxfpsUnfocused 0`.
@@ -920,6 +928,13 @@ Every item below happened in real integration and debugging sessions. Treat each
 ### GPU Physics Particles & 3D Vector Fields (Shared Editor/Runtime)
 - Static level `particle_emitters:` and `vector_fields:` blocks inside `qray.lights.yaml`, `.fga` grid loading (`ParseEditorFgaMemory` / `LoadEditorFgaFile`), Quake-to-meter scaling (`EditorSpatial`), and all 8 burst presets (`ExplosionSparks`, `MetalStrikeSparks`, `LightningConcreteHit`, `FireEmbers`, `WindDust`, `QuakeRetroShotgun`, `QuakeRetroBlood`, `ElectricShortCircuit`) live in `QuakeRaySDK/editor/EditorParticles.{h,cpp}` and `EditorSceneRuntime::{UploadParticleSystems, SpawnPresetBurst}`.
 - Runtime hosts feed dynamic gameplay impacts (weapons, gibs, blood, sparks, concrete debris) by calling `qrSpawnParticleBurst` with world-meter coordinates (e.g., `QR_GPU_PARTICLE_RENDER_RETRO_SQUARE` + `QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT` for physical Quake 1 pixel blood and wall chips) while `EditorSceneRuntime::UploadParticleSystems` keeps level emitters and active 3D vector fields synchronized 1-to-1 with `quakerayeditor`.
+
+---
+
+### Host-Independent Rigging, Dismemberment & Jolt Physics (`qray::dismember` / `qray::physics`)
+- Character rig loading (`qray/rig.h`), generic vertex-animation SSDR rig baking (`qray/rig_baker.h`), authored cut-preset YAML parsing/formatting (`qray/dismember_preset.h`), and bounded-plane capped mesh slicing (`qray/mesh_cut.h`) live in `qray::dismember` (`Source/Physics/{Rig.c,DismemberPreset.cpp,MeshCut.cpp,RigBaker.cpp}`) with **zero** third-party dependencies.
+- Both `quakerayeditor` (`editor/EditorDismember.cpp`) and `qray::physics` call `qray::dismember` directly — do not re-implement cut slicing or YAML preset parsers in the editor or host.
+- Optional Jolt rigid-body, ragdoll, chunk, and wall-pinning runtime simulation lives in `qray::physics` (`qray/physics.h`, `Source/Physics/{PhysicsWorld.cpp,Ragdoll.cpp,Chunks.cpp}`). Hosts provide unit scale (`meters_per_unit`) and game-specific weapon/sever/hit rules exclusively through `qr_physics_config_t` callbacks in `QR_PhysicsCore_InitEx`, and handle host-only entity sync, asset loaders, and format-specific offline bakers in host code.
 
 ---
 

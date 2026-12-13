@@ -16,6 +16,7 @@
 //
 
 #include "VulkanDevice.h"
+#include "GpuContextInternal.h"
 #include "LightBudget.h"
 #include "QrException.h"
 #include "LightVolume.h"
@@ -156,6 +157,21 @@ QrResult qray::qrSetGpuFrameHooks(QrInstance qrInstance,
     }
 }
 
+bool qray::gpu::GetInstanceDepthNdcImage(
+    QrInstance qrInstance, uint32_t frameIndex, DepthNdcImageInfo &outInfo)
+{
+    outInfo = {};
+
+    try
+    {
+        return GetDevice(qrInstance).GetDepthNdcImageHandles(frameIndex, outInfo);
+    }
+    catch (...)
+    {
+        return false;
+    }
+}
+
 QrResult qrDestroyInstance(QrInstance qrInstance)
 {
     if (G_DEVICES.find(qrInstance) == G_DEVICES.end())
@@ -223,11 +239,17 @@ static auto Call(QrInstance qrInstance, Func f, Args&&... args)
     catch (QrException &e)
     {
         TryPrintError(qrInstance, e.what());
+        if constexpr (std::is_same_v<ReturnType, QrResult>)
+        {
+            return e.GetErrorCode();
+        }
     }
     return ReturnType{};
 }
 
-template<typename Func, typename... Args>
+template<typename Func, typename... Args> requires (
+    std::is_same_v< std::invoke_result_t<Func, VulkanDevice, Args...>, void>
+    )
 static QrResult CallAlways(QrInstance qrInstance, Func f, Args&&... args)
 {
     try
@@ -243,6 +265,25 @@ static QrResult CallAlways(QrInstance qrInstance, Func f, Args&&... args)
         return e.GetErrorCode();
     }
     return QR_SUCCESS;
+}
+
+template<typename Func, typename... Args> requires (
+    std::is_same_v< std::invoke_result_t<Func, VulkanDevice, Args...>, QrResult>
+    )
+static QrResult CallAlways(QrInstance qrInstance, Func f, Args&&... args)
+{
+    try
+    {
+        VulkanDevice &dev = GetDevice(qrInstance);
+
+        G_EntryPointCalls.fetch_add(1, std::memory_order_relaxed);
+        return (dev.*f)(std::forward<Args>(args)...);
+    }
+    catch (QrException &e)
+    {
+        TryPrintError(qrInstance, e.what());
+        return e.GetErrorCode();
+    }
 }
 
 QrResult qrSetSpatialConvention(QrInstance qrInstance, const QrSpatialConvention *pConvention)
@@ -324,6 +365,16 @@ QrResult qrSetDynamicShapeHeadroom(QrInstance qrInstance, uint32_t percent)
 QrResult qrSetDynamicShapeRefit(QrInstance qrInstance, QrBool32 enable)
 {
     return Call(qrInstance, &VulkanDevice::SetDynamicShapeRefit, enable != 0);
+}
+
+QrResult qrSetMovableBlasRefit(QrInstance qrInstance, QrBool32 enable)
+{
+    return Call(qrInstance, &VulkanDevice::SetMovableBlasRefit, enable != 0);
+}
+
+QrResult qrResetInstancedMeshes(QrInstance qrInstance)
+{
+    return Call(qrInstance, &VulkanDevice::ResetInstancedMeshes);
 }
 
 QrResult qrUploadLockStatsReset(QrInstance qrInstance)
@@ -425,6 +476,11 @@ QrResult qrGetLightGridStats(QrInstance qrInstance, QrLightGridStats *pStats)
 QrResult qrGetIdTech8GpuTimings(QrInstance qrInstance, QrIdTech8GpuTimings *pTimings)
 {
     return Call(qrInstance, &VulkanDevice::GetIdTech8GpuTimings, pTimings);
+}
+
+QrResult qrGetComposePostGpuTimings(QrInstance qrInstance, QrComposePostGpuTimings *pTimings)
+{
+    return Call(qrInstance, &VulkanDevice::GetComposePostGpuTimings, pTimings);
 }
 
 QrResult qrGetLightGridList(QrInstance qrInstance, uint32_t cell, uint64_t *pLightUniqueIds, uint32_t maxCount,
@@ -552,7 +608,7 @@ QrResult qrSetFogVolumes(QrInstance qrInstance, uint32_t count, const QrFogVolum
 }
 
 template<typename Func, typename... Args>
-static QrResult CallParticleApi(QrInstance qrInstance, Func f, Args&&... args)
+static QrResult CallDirectResult(QrInstance qrInstance, Func f, Args&&... args)
 {
     try
     {
@@ -565,6 +621,12 @@ static QrResult CallParticleApi(QrInstance qrInstance, Func f, Args&&... args)
         TryPrintError(qrInstance, e.what());
         return e.GetErrorCode();
     }
+}
+
+template<typename Func, typename... Args>
+static QrResult CallParticleApi(QrInstance qrInstance, Func f, Args&&... args)
+{
+    return CallDirectResult(qrInstance, f, std::forward<Args>(args)...);
 }
 
 QrResult qrSpawnParticleBurst(QrInstance qrInstance, const QrParticleBurstInfo *pBurstInfo)
@@ -580,6 +642,11 @@ QrResult qrUploadParticleEmitters(QrInstance qrInstance, uint32_t count, const Q
 QrResult qrResetGpuParticles(QrInstance qrInstance)
 {
     return CallParticleApi(qrInstance, &VulkanDevice::ResetGpuParticles);
+}
+
+QrResult qrConsumeGpuParticleScreenHits(QrInstance qrInstance, QrGpuParticleScreenHits *pOutHits)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::ConsumeGpuParticleScreenHits, pOutHits);
 }
 
 QrResult qrCreateVectorField(QrInstance qrInstance, const QrVectorFieldCreateInfo *pCreateInfo, QrVectorField *pResult)
@@ -617,9 +684,39 @@ QrResult qrSetMediumVolumes(QrInstance qrInstance, uint32_t count, const QrMediu
     return CallParticleApi(qrInstance, &VulkanDevice::SetMediumVolumes, count, pVolumes);
 }
 
+QrResult qrSpawnLiquidSplash(QrInstance qrInstance, const QrLiquidSplashInfo *pSplashInfo)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::SpawnLiquidSplash, pSplashInfo);
+}
+
+QrResult qrAddLiquidWaveImpulse(QrInstance qrInstance, const QrLiquidWaveImpulseInfo *pImpulseInfo)
+{
+    return CallParticleApi(qrInstance, &VulkanDevice::AddLiquidWaveImpulse, pImpulseInfo);
+}
+
 QrResult qrUploadDistortions(QrInstance qrInstance, uint32_t count, const QrDistortionPrimitive *pPrimitives)
 {
     return Call(qrInstance, &VulkanDevice::UploadDistortions, count, pPrimitives);
+}
+
+QrResult qrAddScreenLiquidSplash(QrInstance qrInstance, const QrScreenLiquidSplashInfo *pSplashInfo)
+{
+    return CallDirectResult(qrInstance, &VulkanDevice::AddScreenLiquidSplash, pSplashInfo);
+}
+
+QrResult qrTriggerScreenLiquidEmerge(QrInstance qrInstance, QrScreenLiquidEmergeKind kind)
+{
+    return CallDirectResult(qrInstance, &VulkanDevice::TriggerScreenLiquidEmerge, kind);
+}
+
+QrResult qrResetScreenLiquids(QrInstance qrInstance)
+{
+    return CallDirectResult(qrInstance, &VulkanDevice::ResetScreenLiquids);
+}
+
+QrResult qrGetScreenLiquidsStatus(QrInstance qrInstance, QrScreenLiquidsStatus *pOutStatus)
+{
+    return CallDirectResult(qrInstance, &VulkanDevice::GetScreenLiquidsStatus, pOutStatus);
 }
 
 QrBool32 qrIsRenderUpscaleTechniqueAvailable(QrInstance qrInstance, QrRenderUpscaleTechnique technique)
@@ -694,7 +791,7 @@ QrResult qrSetHdrDisplay(QrInstance qrInstance, const QrHdrDisplayInfo *pInfo)
 
 QrResult qrGetHdrDisplayStatus(QrInstance qrInstance, QrHdrDisplayStatus *pStatus)
 {
-    return Call(qrInstance, &VulkanDevice::GetHdrDisplayStatus, pStatus);
+    return CallAlways(qrInstance, &VulkanDevice::GetHdrDisplayStatus, pStatus);
 }
 
 const char *qrGetCpuPassName(uint32_t passIndex)

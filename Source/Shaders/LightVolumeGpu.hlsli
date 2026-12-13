@@ -850,6 +850,46 @@ bool q2LightVolumeIsLightDirty(const float3 position, const float expandMargin)
     return false;
 }
 
+float q2LightVolumeDirtyWeightImpl(const float3 position, const float innerPad, const float feather,
+                                   const bool lightsOnly, out float outMaxMode)
+{
+    float maxW = 0.0;
+    outMaxMode = 0.0;
+    const uint dirtyCount = min(globalUniform.finalGatherParams.z, Q2_LIGHT_VOLUME_MAX_DIRTY_AABBS);
+    for (uint i = 0u; i < dirtyCount; i++)
+    {
+        const float4 bmaxW = q2LightVolumeDirtyAabbs[i * 2u + 1u];
+        if (lightsOnly && asuint(bmaxW.w) == 0u)
+        {
+            continue;
+        }
+        const float4 bminW = q2LightVolumeDirtyAabbs[i * 2u];
+        const float3 bmin = bminW.xyz - innerPad;
+        const float3 bmax = bmaxW.xyz + innerPad;
+        const float3 q = max(max(bmin - position, position - bmax), (float3)0.0);
+        const float dist = length(q);
+        const float w = (feather > 1e-4) ? smoothstep(feather, 0.0, dist) : ((dist <= 0.0) ? 1.0 : 0.0);
+        if (w > 0.0)
+        {
+            maxW = max(maxW, w);
+            outMaxMode = max(outMaxMode, bminW.w);
+        }
+    }
+    return maxW;
+}
+
+float q2LightVolumePointDirtyWeight(const float3 position, const float innerPad, const float feather,
+                                    out float outMaxMode)
+{
+    return q2LightVolumeDirtyWeightImpl(position, innerPad, feather, false, outMaxMode);
+}
+
+float q2LightVolumeLightDirtyWeight(const float3 position, const float innerPad, const float feather,
+                                    out float outMaxMode)
+{
+    return q2LightVolumeDirtyWeightImpl(position, innerPad, feather, true, outMaxMode);
+}
+
 bool q2LightVolumeGetDirtyMinFrame(const float3 position, const float expandMargin, out uint outMinFrame)
 {
     outMinFrame = 0u;

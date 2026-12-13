@@ -164,21 +164,28 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float4 q2Transparent = framebufQ2Transparent_Sampled.Load(int3(cbPix, 0));
     const float4 fogAccum = framebufQ2FogAccum_Sampled.Load(int3(cbPix, 0));
 
+    const bool sdrActive = globalUniform.sdrLightingParams.x > 0.0;
     float3 ro_d = albedo * (1.0 - metallic);
     if (globalUniform.fixedAlbedo.x != 0.0)
     {
-        ro_d = (float3)globalUniform.fixedAlbedo.x;
+        ro_d = sdrActive ? (float3)sdrGreyModeAlbedo(globalUniform.fixedAlbedo.x) : (float3)globalUniform.fixedAlbedo.x;
     }
 
+    const float matAmbient = sdrActive ? 1.0 : getMaterialAmbient(albedo);
     const float3 sssContribution =
         blurred *
         ro_d *
-        getMaterialAmbient(albedo) *
+        matAmbient *
         throughput *
         (1.0 - q2Transparent.a) *
         (1.0 - fogAccum.a) *
         centerMask;
 
     const float3 baseColor = framebufPreFinal.Load(pix).rgb;
-    framebufPreFinal[pix] = float4(max(baseColor + sssContribution, (float3)0.0), 0.0);
+    float3 finalColor = max(baseColor + sssContribution, (float3)0.0);
+    if (sdrActive)
+    {
+        finalColor = sdrBoundSurfaceRadiance(finalColor, 1.0);
+    }
+    framebufPreFinal[pix] = float4(finalColor, 0.0);
 }

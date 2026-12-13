@@ -34,10 +34,14 @@
 #include "RHI/NvrhiContext.h"
 #include "RHI/RhiFrameContext.h"
 #include "RHI/RhiLightShaftVolumePass.h"
+#include "RHI/RhiPipeline.h"
+#include "RHI/RhiRtGodRaysPass.h"
+#include "RHI/RhiShadowMapPass.h"
 #include "RHI/RhiTextureTable.h"
 #include "RHI/RhiVolumetricSmokePass.h"
 #include "VolumetricSmoke.h"
 #include "Generated/ShaderCommonC.h"
+#include "Generated/ShaderCommonCFramebuf.h"
 
 namespace
 {
@@ -1596,6 +1600,113 @@ struct FogCaseSpec
     uint32_t voxel[3];
 };
 
+qray::RhiLightShaftVolumePass::Params BuildFogNormalizationVolumeParams(const uint32_t vol[3])
+{
+    qray::RhiLightShaftVolumePass::Params fp = BuildSmokeFroxelParams();
+    fp.volumeSizeX = vol[0];
+    fp.volumeSizeY = vol[1];
+    fp.volumeSizeZ = vol[2];
+    fp.tilesX = (vol[0] + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+                qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+    fp.tilesY = (vol[1] + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+                qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+    fp.lightListClusterCount = fp.tilesX * fp.tilesY * fp.zBins;
+    fp.mediumSigma = 0.5f;
+    fp.mediumAlbedo = 1.0f;
+    fp.lightShaftIntensity = 1.0f;
+    fp.sunEnabled = 0u;
+    fp.temporalEnabled = 0u;
+    return fp;
+}
+
+std::array<float, 4> RunFogCaseAndSample(const SmokeTestEnv &baseEnv,
+                                         qray::RhiLightShaftVolumePass &fogPass,
+                                         const FogCaseSpec &spec)
+{
+    const auto probes = BuildUniformCascade0Probes(spec.sh0[0], spec.sh0[1], spec.sh0[2]);
+    auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 1u, 1.0f, true);
+    u.transparencyFroxelParams[1] = spec.frox[0];
+    u.transparencyFroxelParams[2] = spec.frox[1];
+    u.transparencyFroxelParams[3] = spec.frox[2];
+    const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+    const qray::RhiLightShaftVolumePass::Params fp = BuildFogNormalizationVolumeParams(spec.vol);
+
+    auto cmd = baseEnv.dev->createCommandList();
+    cmd->open();
+    cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(),
+                     probes.size() * sizeof(CpuLvProbeUniform), 0);
+    cmd->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
+    baseEnv.tt->TrackPendingTextures(cmd);
+    Require(fogPass.Render(cmd, 0u, uBuf.Get(), baseEnv.tlas, baseEnv.ls->set.Get(), fp),
+            "fog froxel render failed");
+    cmd->close();
+    baseEnv.dev->executeCommandList(cmd);
+    baseEnv.dev->waitForIdle();
+    return ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u),
+                              spec.voxel[0], spec.voxel[1], spec.voxel[2]);
+}
+
+void RunDecoupledPrepopulatedFogCase(const SmokeTestEnv &baseEnv,
+                                     qray::RhiLightShaftVolumePass &fogPass,
+                                     float expectedSunOnlyR)
+{
+    const auto zeroProbes = BuildUniformCascade0Probes(0.0f, 0.0f, 0.0f);
+    auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 1u, 1.0f, true);
+    u.transparencyFroxelParams[1] = 16u;
+    u.transparencyFroxelParams[2] = 12u;
+    u.transparencyFroxelParams[3] = 8u;
+    const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+    const uint32_t dryDims[3] = { 16u, 12u, 8u };
+    const qray::RhiLightShaftVolumePass::Params dryParams{};
+    qray::RhiLightShaftVolumePass::VolumeRenderInputs dryInputs{};
+    dryInputs.pUniformBuffer = uBuf.Get();
+    dryInputs.pTopLevel = baseEnv.tlas;
+    dryInputs.pLightSet = baseEnv.ls->set.Get();
+    dryInputs.pParams = &dryParams;
+    dryInputs.mediumActive = false;
+    dryInputs.froxelDims = dryDims;
+
+    const uint32_t volDims[3] = { 32u, 32u, 16u };
+    const qray::RhiLightShaftVolumePass::Params fp = BuildFogNormalizationVolumeParams(volDims);
+    qray::RhiLightShaftVolumePass::VolumeRenderInputs volInputs{};
+    volInputs.pUniformBuffer = uBuf.Get();
+    volInputs.pTopLevel = baseEnv.tlas;
+    volInputs.pLightSet = baseEnv.ls->set.Get();
+    volInputs.pParams = &fp;
+    volInputs.mediumActive = true;
+    volInputs.froxelDims = nullptr;
+    volInputs.froxelPrepopulated = true;
+
+    auto cmd = baseEnv.dev->createCommandList();
+    cmd->open();
+    cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, zeroProbes.data(),
+                     zeroProbes.size() * sizeof(CpuLvProbeUniform), 0);
+    cmd->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
+    baseEnv.tt->TrackPendingTextures(cmd);
+
+    dryInputs.pCommandList = cmd;
+    dryInputs.frameIndex = 0u;
+    Require(fogPass.RenderVolume(dryInputs), "decoupled dry froxel prefill failed");
+
+    cmd->setBufferState(baseEnv.ls->transparencyFroxels, nvrhi::ResourceStates::UnorderedAccess);
+    cmd->commitBarriers();
+
+    volInputs.pCommandList = cmd;
+    volInputs.frameIndex = 0u;
+    Require(fogPass.RenderVolume(volInputs), "decoupled prepopulated fog volume failed");
+    cmd->close();
+    baseEnv.dev->executeCommandList(cmd);
+    baseEnv.dev->waitForIdle();
+
+    const auto prepop = ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u), 16u, 16u, 8u);
+    const float prepopRadR = prepop[0] / std::max(prepop[3], 1e-5f);
+    std::cout << "Fog froxel prepopulated L0: prepopRadR=" << prepopRadR
+              << " expected=" << expectedSunOnlyR << '\n';
+    Require(std::fabs(prepopRadR - expectedSunOnlyR) < expectedSunOnlyR * 0.12f,
+            "Decoupled prepopulated L0 froxel lookup must match sun radiance");
+}
+
 void TestFogFroxelNormalizationAndSizeMismatch(const SmokeTestEnv &baseEnv, const char *pShaderDir)
 {
     qray::RhiLightShaftVolumePass fogPass;
@@ -1603,57 +1714,19 @@ void TestFogFroxelNormalizationAndSizeMismatch(const SmokeTestEnv &baseEnv, cons
             "create fog normalization pass");
     fogPass.SetSmokeInput({});
 
-    auto runFog = [&](const FogCaseSpec &spec) {
-        const auto probes = BuildUniformCascade0Probes(spec.sh0[0], spec.sh0[1], spec.sh0[2]);
-        auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 1u, 1.0f, true);
-        u.transparencyFroxelParams[1] = spec.frox[0];
-        u.transparencyFroxelParams[2] = spec.frox[1];
-        u.transparencyFroxelParams[3] = spec.frox[2];
-        const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
-
-        qray::RhiLightShaftVolumePass::Params fp = BuildSmokeFroxelParams();
-        fp.volumeSizeX = spec.vol[0];
-        fp.volumeSizeY = spec.vol[1];
-        fp.volumeSizeZ = spec.vol[2];
-        fp.tilesX = (spec.vol[0] + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
-                    qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
-        fp.tilesY = (spec.vol[1] + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
-                    qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
-        fp.lightListClusterCount = fp.tilesX * fp.tilesY * fp.zBins;
-        fp.mediumSigma = 0.5f;
-        fp.mediumAlbedo = 1.0f;
-        fp.lightShaftIntensity = 1.0f;
-        fp.sunEnabled = 0u;
-        fp.temporalEnabled = 0u;
-
-        auto cmd = baseEnv.dev->createCommandList();
-        cmd->open();
-        cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(),
-                         probes.size() * sizeof(CpuLvProbeUniform), 0);
-        cmd->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
-        baseEnv.tt->TrackPendingTextures(cmd);
-        Require(fogPass.Render(cmd, 0u, uBuf.Get(), baseEnv.tlas, baseEnv.ls->set.Get(), fp),
-                "fog froxel render failed");
-        cmd->close();
-        baseEnv.dev->executeCommandList(cmd);
-        baseEnv.dev->waitForIdle();
-        return ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u),
-                                  spec.voxel[0], spec.voxel[1], spec.voxel[2]);
-    };
-
     // Case 1: matched froxelDim == volumeSize == 32x32x16 with LV sh0=(2.4,1.6,1.0) + sun=(6,5.5,5).
     // Expected in-scatter / sigma = (LV_sh0 * Y00) + (sunE / 4PI) = froxelIrr / PI.
     constexpr float kY00 = 0.282095f;
     constexpr float kInv4Pi = 1.0f / (4.0f * 3.1415926535f);
     const FogCaseSpec matchedSpec = { { 32u, 32u, 16u }, { 32u, 32u, 16u }, { 2.4f, 1.6f, 1.0f }, { 16u, 16u, 8u } };
-    const auto matched = runFog(matchedSpec);
+    const auto matched = RunFogCaseAndSample(baseEnv, fogPass, matchedSpec);
     const float matchedRadR = matched[0] / std::max(matched[3], 1e-5f);
     const float expectedMatchedR = 2.4f * kY00 + 6.0f * kInv4Pi;
 
     // Case 2: mismatched froxelDim (16x12x8) != volumeSize (32x32x16) with zero LV sh0 so all
     // energy comes from the direct sun. The fallback must NOT silently drop direct sun/grid light.
     const FogCaseSpec mismatchedSpec = { { 16u, 12u, 8u }, { 32u, 32u, 16u }, { 0.0f, 0.0f, 0.0f }, { 16u, 16u, 8u } };
-    const auto mismatched = runFog(mismatchedSpec);
+    const auto mismatched = RunFogCaseAndSample(baseEnv, fogPass, mismatchedSpec);
     const float mismatchedRadR = mismatched[0] / std::max(mismatched[3], 1e-5f);
     const float expectedSunOnlyR = 6.0f * kInv4Pi;
 
@@ -1666,6 +1739,750 @@ void TestFogFroxelNormalizationAndSizeMismatch(const SmokeTestEnv &baseEnv, cons
             "Fog froxel normalization must equal froxelIrr/PI (not divided by 4*PI)");
     Require(std::fabs(mismatchedRadR - expectedSunOnlyR) < expectedSunOnlyR * 0.12f,
             "Fog froxelDim != volumeSize fallback must preserve direct sun/grid light");
+
+    // Case 3: decoupled two-pass froxelPrepopulated path (RenderDryFroxelsOnly at 16x12x8
+    // followed by UAV barrier and RenderVolume at 32x32x16 reading L0 trilinearly).
+    RunDecoupledPrepopulatedFogCase(baseEnv, fogPass, expectedSunOnlyR);
+}
+
+float ReadShadowDepthTexel(nvrhi::IDevice *dev, nvrhi::ITexture *depthTex, uint32_t x, uint32_t y)
+{
+    nvrhi::TextureDesc stageDesc;
+    stageDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    stageDesc.format = nvrhi::Format::D32;
+    stageDesc.width = 4u;
+    stageDesc.height = 4u;
+    stageDesc.mipLevels = 1u;
+    stageDesc.arraySize = 1u;
+    stageDesc.sampleCount = 1u;
+    stageDesc.keepInitialState = false;
+    auto staging = dev->createStagingTexture(stageDesc, nvrhi::CpuAccessMode::Read);
+    Require(staging != nullptr, "create D32 staging texture");
+
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    const auto dstSlice = nvrhi::TextureSlice().setOrigin(0u, 0u, 0u).setWidth(4u).setHeight(4u).setDepth(1u);
+    const auto srcSlice = nvrhi::TextureSlice().setOrigin(x, y, 0u).setWidth(4u).setHeight(4u).setDepth(1u);
+    cmd->copyTexture(staging, dstSlice, depthTex, srcSlice);
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+
+    size_t pitch = 0u;
+    const auto *mapped = static_cast<const float *>(
+        dev->mapStagingTexture(staging, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    Require(mapped != nullptr, "map D32 staging texture");
+    const float value = mapped[0];
+    dev->unmapStagingTexture(staging);
+    return value;
+}
+
+void TestShadowMapStaticCache(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    std::string engineShaderDir = pShaderDir;
+    const auto shaderBlobPath = std::filesystem::path(engineShaderDir) / "ShadowMap.vert.spv";
+    Require(std::filesystem::exists(shaderBlobPath),
+            "missing ShadowMap.vert.spv at " + shaderBlobPath.string());
+
+    qray::RhiShadowMapPass shadowPass;
+    Require(shadowPass.Create(baseEnv.dev, engineShaderDir.c_str(), nullptr), "create RhiShadowMapPass");
+
+    // Two opposite-winding triangles at z = 0 around origin so front-face culling keeps one at ~0.5 depth.
+    std::array<QrVertex, 6> verts{};
+    const float coords[6][3] = {
+        { -5.0f, -5.0f, 0.0f }, {  6.0f, -5.0f, 0.0f }, { -5.0f,  6.0f, 0.0f },
+        { -5.0f, -5.0f, 0.0f }, { -5.0f,  6.0f, 0.0f }, {  6.0f, -5.0f, 0.0f },
+    };
+    for (size_t i = 0; i < 6; i++)
+    {
+        verts[i].position[0] = coords[i][0];
+        verts[i].position[1] = coords[i][1];
+        verts[i].position[2] = coords[i][2];
+    }
+    const std::array<uint32_t, 6> indices = { 0u, 1u, 2u, 3u, 4u, 5u };
+
+    nvrhi::BufferDesc vbDesc;
+    vbDesc.byteSize = uint64_t(verts.size() * sizeof(QrVertex));
+    vbDesc.isVertexBuffer = true;
+    vbDesc.initialState = nvrhi::ResourceStates::CopyDest;
+    vbDesc.keepInitialState = true;
+    vbDesc.debugName = "ShadowMap test VB";
+    auto vb = baseEnv.dev->createBuffer(vbDesc);
+
+    nvrhi::BufferDesc ibDesc;
+    ibDesc.byteSize = uint64_t(indices.size() * sizeof(uint32_t));
+    ibDesc.isIndexBuffer = true;
+    ibDesc.initialState = nvrhi::ResourceStates::CopyDest;
+    ibDesc.keepInitialState = true;
+    ibDesc.debugName = "ShadowMap test IB";
+    auto ib = baseEnv.dev->createBuffer(ibDesc);
+    Require(vb != nullptr && ib != nullptr, "create ShadowMap test geometry buffers");
+
+    auto upCmd = baseEnv.dev->createCommandList();
+    upCmd->open();
+    upCmd->writeBuffer(vb, verts.data(), vbDesc.byteSize, 0u);
+    upCmd->writeBuffer(ib, indices.data(), ibDesc.byteSize, 0u);
+    upCmd->close();
+    baseEnv.dev->executeCommandList(upCmd);
+    baseEnv.dev->waitForIdle();
+
+    qray::RhiShadowMapPass::GeometryBuffers geomBufs{};
+    geomBufs.staticVertices = vb;
+    geomBufs.staticIndices = ib;
+
+    qray::VertexCollector::GeometryDrawInfo instDraw{};
+    instDraw.baseVertex = 0u;
+    instDraw.firstIndex = 0u;
+    instDraw.indexCount = 6u;
+    instDraw.vertexCount = 6u;
+    instDraw.model[0] = 1.0f;
+    instDraw.model[5] = 1.0f;
+    instDraw.model[10] = 1.0f;
+    instDraw.model[15] = 1.0f;
+    std::vector<qray::VertexCollector::GeometryDrawInfo> instancedDraws = { instDraw };
+
+    const float sunDir[3] = { 0.0f, 0.0f, -1.0f };
+    const float aabbMin[3] = { -10.0f, -10.0f, -10.0f };
+    const float aabbMax[3] = {  10.0f,  10.0f,  10.0f };
+    float vp[16] = {};
+    float depthScale = 0.0f;
+
+    auto renderOnce = [&]() {
+        auto cmd = baseEnv.dev->createCommandList();
+        cmd->open();
+        Require(shadowPass.Render(cmd, sunDir, aabbMin, aabbMax, nullptr, nullptr,
+                                  geomBufs, vp, &depthScale, &instancedDraws),
+                "ShadowMap Render failed");
+        cmd->close();
+        baseEnv.dev->executeCommandList(cmd);
+        baseEnv.dev->waitForIdle();
+    };
+
+    // Frame 1: cache miss (populates staticDepthTexture and copies to depthTexture)
+    renderOnce();
+    const float depth1 = ReadShadowDepthTexel(baseEnv.dev, shadowPass.GetTexture(), 2048u, 2048u);
+    const float corner1 = ReadShadowDepthTexel(baseEnv.dev, shadowPass.GetTexture(), 4u, 4u);
+    Require(depth1 > 0.25f && depth1 < 0.75f, "Frame 1 center shadow depth must hit ~0.5");
+    Require(std::fabs(corner1 - 1.0f) < 1e-4f, "Frame 1 corner shadow depth must stay clear at 1.0");
+
+    // Frame 2: cache hit (identical VP & instanced draws)
+    renderOnce();
+    const float depth2 = ReadShadowDepthTexel(baseEnv.dev, shadowPass.GetTexture(), 2048u, 2048u);
+    Require(std::fabs(depth2 - depth1) < 1e-5f, "Frame 2 cached shadow depth must match Frame 1");
+
+    // Frame 3: cache invalidation via instanced model translation in +Z (+4 units -> shallower depth)
+    instancedDraws[0].model[14] = 4.0f;
+    renderOnce();
+    const float depth3 = ReadShadowDepthTexel(baseEnv.dev, shadowPass.GetTexture(), 2048u, 2048u);
+    std::cout << "ShadowMap static cache: d1=" << depth1 << " d2=" << depth2
+              << " d3=" << depth3 << " corner=" << corner1 << '\n';
+    Require(depth3 < depth1 - 0.1f, "Frame 3 invalidated static cache must update depth");
+}
+
+void TestVolumetricLevelFogTint(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    qray::RhiLightShaftVolumePass fogPass;
+    Require(fogPass.Create(baseEnv.dev, baseEnv.fc, baseEnv.tt, baseEnv.ls->layout.Get(), pShaderDir, nullptr),
+            "create volumetric level fog test pass");
+    fogPass.SetSmokeInput({});
+
+    const auto probes = BuildUniformCascade0Probes(2.0f, 2.0f, 2.0f);
+    qray::RhiLightShaftVolumePass::Params fp = BuildSmokeFroxelParams();
+    fp.volumeSizeX = 32u;
+    fp.volumeSizeY = 32u;
+    fp.volumeSizeZ = 16u;
+    fp.tilesX = (fp.volumeSizeX + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+                qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+    fp.tilesY = (fp.volumeSizeY + qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE - 1u) /
+                qray::RhiLightShaftVolumePass::LIGHT_LIST_TILE;
+    fp.lightListClusterCount = fp.tilesX * fp.tilesY * fp.zBins;
+    fp.mediumSigma = 0.5f;
+    fp.mediumAlbedo = 1.0f;
+    fp.lightShaftIntensity = 1.0f;
+    fp.sunEnabled = 0u;
+    fp.temporalEnabled = 0u;
+
+    auto runCase = [&](bool tintOn) {
+        auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 1u, 1.0f, true);
+        u.transparencyFroxelParams[1] = 32u;
+        u.transparencyFroxelParams[2] = 32u;
+        u.transparencyFroxelParams[3] = 16u;
+        u.levelFogColorDensity[0] = 0.8f;
+        u.levelFogColorDensity[1] = 0.4f;
+        u.levelFogColorDensity[2] = 0.2f;
+        u.levelFogColorDensity[3] = 0.0f;
+        u.levelFogSkyBlend[1] = tintOn ? 1.0f : 0.0f;
+        const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+        auto cmd = baseEnv.dev->createCommandList();
+        cmd->open();
+        cmd->writeBuffer(baseEnv.ls->lightVolumeProbes, probes.data(),
+                         probes.size() * sizeof(CpuLvProbeUniform), 0);
+        cmd->clearBufferUInt(baseEnv.ls->transparencyFroxels, 0u);
+        baseEnv.tt->TrackPendingTextures(cmd);
+        Require(fogPass.Render(cmd, 0u, uBuf.Get(), baseEnv.tlas, baseEnv.ls->set.Get(), fp),
+                "volumetric level fog render failed");
+        cmd->close();
+        baseEnv.dev->executeCommandList(cmd);
+        baseEnv.dev->waitForIdle();
+        return std::pair{
+            ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u), 16u, 16u, 8u),
+            ReadIntegratedSlice(baseEnv.dev, fogPass.GetTexture(0u), 8u)[size_t(16u) * 32u + 16u],
+        };
+    };
+
+    const auto [baseVox, baseInteg] = runCase(false);
+    const auto [tintVox, tintInteg] = runCase(true);
+    const auto edgeVox = ReadInjectionVoxel(baseEnv.dev, fogPass.GetInjectionTexture(0u), 0u, 16u, 8u);
+    const float gainR = tintVox[0] / std::max(baseVox[0], 1e-6f);
+    const float gainG = tintVox[1] / std::max(baseVox[1], 1e-6f);
+    const float gainB = tintVox[2] / std::max(baseVox[2], 1e-6f);
+    std::cout << "Volumetric level fog tint: gains=(" << gainR << "," << gainG << "," << gainB
+              << ") baseT=" << baseInteg[3] << " tintT=" << tintInteg[3]
+              << " edgeR=" << edgeVox[0] << '\n';
+    Require(tintVox[0] > 0.05f && baseVox[0] > 0.05f && edgeVox[0] > 0.05f,
+            "Volumetric level fog must produce positive scattering at center and screen edges");
+    Require(std::fabs(gainR - 0.8f) < 0.03f &&
+            std::fabs(gainG - 0.4f) < 0.03f &&
+            std::fabs(gainB - 0.2f) < 0.03f,
+            "Volumetric level fog must apply exact RGB tint relative to untinted baseline");
+    Require(tintInteg[3] < 0.99f && tintInteg[0] > 0.05f,
+            "Volumetric level fog must produce <1.0 transmittance and integrated scatter");
+}
+
+void TestVolumetricAutoFroxelSunPerFroxelAndScale(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    std::vector<float> roofVerts;
+    std::vector<uint32_t> roofInds;
+    AppendRoomQuad(roofVerts, roofInds,
+                   { { { 0.55f, 2.0f, 1.0f }, { 50.0f, 2.0f, 1.0f }, { 50.0f, 2.0f, -50.0f }, { 0.55f, 2.0f, -50.0f } } });
+    const auto roofBlas = BuildMeshBlas(baseEnv.dev, roofVerts, roofInds);
+
+    nvrhi::rt::AccelStructDesc tlasDesc;
+    tlasDesc.setTopLevelMaxInstances(1);
+    auto roofTlas = baseEnv.dev->createAccelStruct(tlasDesc);
+    const nvrhi::rt::AffineTransform identity = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 };
+    nvrhi::rt::InstanceDesc inst;
+    inst.setBLAS(roofBlas.Get()).setInstanceMask(INSTANCE_MASK_WORLD_0).setInstanceID(0u);
+    inst.setTransform(identity);
+
+    auto buildCmd = baseEnv.dev->createCommandList();
+    buildCmd->open();
+    buildCmd->buildTopLevelAccelStruct(roofTlas.Get(), &inst, 1);
+    buildCmd->close();
+    baseEnv.dev->executeCommandList(buildCmd);
+    baseEnv.dev->waitForIdle();
+
+    qray::RhiLightShaftVolumePass sunPass;
+    Require(sunPass.Create(baseEnv.dev, baseEnv.fc, baseEnv.tt, baseEnv.ls->layout.Get(), pShaderDir, nullptr),
+            "create auto-froxel sun test pass");
+    sunPass.SetSmokeInput({});
+
+    auto u = BuildFroxelParityUniform(baseEnv.width, baseEnv.height, 0u, 1.0f, false);
+    u.rayCullMaskWorld = INSTANCE_MASK_WORLD_0;
+    u.rayCullMaskWorld_Shadow = INSTANCE_MASK_WORLD_0;
+    const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+    qray::RhiLightShaftVolumePass::Params fp = BuildSmokeFroxelParams();
+    fp.volumeSizeX = 32u;
+    fp.volumeSizeY = 32u;
+    fp.volumeSizeZ = 16u;
+    fp.tilesX = 4u;
+    fp.tilesY = 4u;
+    fp.zBins = 8u;
+    fp.lightListClusterCount = fp.tilesX * fp.tilesY * fp.zBins;
+    fp.mediumSigma = 0.0f;
+    fp.sunEnabled = 2u;
+    fp.temporalEnabled = 0u;
+    fp.worldHalfSizeInv[0] = 0.02f;
+    fp.worldHalfSizeInv[1] = 0.02f;
+    fp.worldHalfSizeInv[2] = 0.02f;
+    fp.sunDirection[0] = 0.0f;
+    fp.sunDirection[1] = 1.0f;
+    fp.sunDirection[2] = 0.0f;
+    fp.sunColor[0] = 8.0f * 0.0001f;
+    fp.sunColor[1] = 8.0f * 0.0001f;
+    fp.sunColor[2] = 8.0f * 0.0001f;
+    fp.sunColor[3] = 0.75f;
+
+    auto cmd = baseEnv.dev->createCommandList();
+    cmd->open();
+    baseEnv.tt->TrackPendingTextures(cmd);
+    Require(sunPass.Render(cmd, 0u, uBuf.Get(), roofTlas.Get(), baseEnv.ls->set.Get(), fp),
+            "auto-froxel sun render failed");
+    cmd->close();
+    baseEnv.dev->executeCommandList(cmd);
+    baseEnv.dev->waitForIdle();
+
+    // Cells (17, 16, 8) and (22, 16, 8) share cluster tile (2, 2, 4).
+    const auto litVox = ReadInjectionVoxel(baseEnv.dev, sunPass.GetInjectionTexture(0u), 17u, 16u, 8u);
+    const auto shdVox = ReadInjectionVoxel(baseEnv.dev, sunPass.GetInjectionTexture(0u), 22u, 16u, 8u);
+    std::cout << "Auto-froxel sun per-froxel check: litR=" << litVox[0] << " shdR=" << shdVox[0] << '\n';
+    Require(litVox[0] > 1e-6f && litVox[0] < 0.05f,
+            "Auto-froxel sun must emit bounded CmGodRays-scaled scatter in lit froxel");
+    Require(shdVox[0] < 1e-6f,
+            "Auto-froxel sun must evaluate visibility per froxel within the same 8x8 tile");
+}
+
+struct HalfResUpscaleRig
+{
+    static constexpr uint32_t kW = 128u;
+    static constexpr uint32_t kH = 72u;
+    static constexpr uint32_t kHalfW = (kW + 1u) / 2u;
+    static constexpr uint32_t kHalfH = (kH + 1u) / 2u;
+
+    nvrhi::BindingLayoutHandle volLayout;
+    nvrhi::BindingLayoutHandle histLayout;
+    nvrhi::BindingLayoutHandle accumFbLayout;
+    nvrhi::BindingLayoutHandle blurFbLayout;
+    nvrhi::BindingLayoutHandle filterFbLayout;
+    nvrhi::BindingLayoutHandle uniformLayout;
+    nvrhi::BindingLayoutHandle bnLayout;
+    nvrhi::BindingLayoutHandle paramsLayout;
+    nvrhi::BindingLayoutHandle blurLayout;
+    nvrhi::BindingLayoutHandle scatterLayout;
+    nvrhi::BindingLayoutHandle emptyLayout;
+
+    nvrhi::ComputePipelineHandle accumPso;
+    nvrhi::ComputePipelineHandle blurPso;
+    nvrhi::ComputePipelineHandle filterPso;
+
+    nvrhi::TextureHandle historyTex;
+    nvrhi::TextureHandle historyPrevTex;
+    nvrhi::TextureHandle blurTex;
+    nvrhi::TextureHandle filteredTex;
+    nvrhi::TextureHandle halfGodRaysTex;
+    nvrhi::TextureHandle depthWorldTex;
+    nvrhi::TextureHandle q2DepthTex;
+    nvrhi::TextureHandle surfPosTex;
+    nvrhi::TextureHandle dummyFbTex;
+    nvrhi::TextureHandle volTex;
+    nvrhi::TextureHandle noiseTex;
+    nvrhi::TextureHandle bnTex;
+    nvrhi::SamplerHandle linearClamp;
+    nvrhi::BufferHandle gpBuf;
+
+    nvrhi::BindingSetHandle volSet;
+    nvrhi::BindingSetHandle histSet;
+    nvrhi::BindingSetHandle accumFbSet;
+    nvrhi::BindingSetHandle blurFbSet;
+    nvrhi::BindingSetHandle filterFbSet;
+    nvrhi::BindingSetHandle uniformSet;
+    nvrhi::BindingSetHandle bnSet;
+    nvrhi::BindingSetHandle paramsSet;
+    nvrhi::BindingSetHandle blurHSet;
+    nvrhi::BindingSetHandle blurVSet;
+    nvrhi::BindingSetHandle scatterSet;
+    nvrhi::BindingSetHandle emptySet;
+};
+
+nvrhi::BindingLayoutHandle CreateTestComputeLayout(
+    nvrhi::IDevice *dev,
+    std::initializer_list<nvrhi::BindingLayoutItem> items,
+    const nvrhi::VulkanBindingOffsets *pOffsets = nullptr)
+{
+    nvrhi::BindingLayoutDesc d;
+    d.visibility = nvrhi::ShaderType::Compute;
+    const nvrhi::VulkanBindingOffsets zeroOffsets = nvrhi::VulkanBindingOffsets()
+                                                         .setShaderResourceOffset(0)
+                                                         .setUnorderedAccessViewOffset(0)
+                                                         .setSamplerOffset(0)
+                                                         .setConstantBufferOffset(0);
+    d.setBindingOffsets(pOffsets != nullptr ? *pOffsets : zeroOffsets);
+    for (const auto &it : items)
+    {
+        d.addItem(it);
+    }
+    return dev->createBindingLayout(d);
+}
+
+nvrhi::TextureHandle CreateTestTex2D(nvrhi::IDevice *dev,
+                                     uint32_t w,
+                                     uint32_t h,
+                                     nvrhi::Format fmt,
+                                     bool uav,
+                                     nvrhi::ResourceStates state)
+{
+    nvrhi::TextureDesc d;
+    d.dimension = nvrhi::TextureDimension::Texture2D;
+    d.format = fmt;
+    d.width = w;
+    d.height = h;
+    d.mipLevels = 1;
+    d.isUAV = uav;
+    d.initialState = state;
+    d.keepInitialState = true;
+    return dev->createTexture(d);
+}
+
+uint32_t FbSrvBinding(qray::FramebufferImageIndex idx)
+{
+    return qray::ShFramebuffers_Sampled_Bindings[idx] - qray::ShFramebuffers_Count;
+}
+
+uint32_t FbUavBinding(qray::FramebufferImageIndex idx)
+{
+    return qray::ShFramebuffers_Bindings[idx];
+}
+
+void CreateHalfResUpscaleLayoutsAndPipelines(const SmokeTestEnv &baseEnv,
+                                             const std::string &shaderDir,
+                                             HalfResUpscaleRig &rig)
+{
+    const auto fbOffsets = nvrhi::VulkanBindingOffsets()
+                               .setShaderResourceOffset(qray::ShFramebuffers_Count)
+                               .setUnorderedAccessViewOffset(0);
+
+    rig.volLayout = CreateTestComputeLayout(baseEnv.dev, {
+        nvrhi::BindingLayoutItem::Texture_SRV(0),
+        nvrhi::BindingLayoutItem::Sampler(1),
+        nvrhi::BindingLayoutItem::Texture_SRV(2),
+        nvrhi::BindingLayoutItem::Texture_SRV(3),
+        nvrhi::BindingLayoutItem::Sampler(4),
+    });
+    rig.histLayout = CreateTestComputeLayout(baseEnv.dev, {
+        nvrhi::BindingLayoutItem::Texture_SRV(0),
+        nvrhi::BindingLayoutItem::Texture_UAV(1),
+        nvrhi::BindingLayoutItem::Sampler(2),
+    });
+    rig.accumFbLayout = CreateTestComputeLayout(baseEnv.dev, {
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_DEPTH_WORLD)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_SURFACE_POSITION)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_NORMAL)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_NORMAL_PREV)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_DEPTH_WORLD_PREV)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_MOTION)),
+    }, &fbOffsets);
+    rig.blurFbLayout = CreateTestComputeLayout(baseEnv.dev, {
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_Q2_VIEW_DEPTH)),
+    }, &fbOffsets);
+    rig.filterFbLayout = CreateTestComputeLayout(baseEnv.dev, {
+        nvrhi::BindingLayoutItem::Texture_UAV(FbUavBinding(qray::FB_IMAGE_INDEX_GOD_RAYS_FILTERED)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_GOD_RAYS)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_Q2_VIEW_DEPTH)),
+        nvrhi::BindingLayoutItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_SURFACE_POSITION)),
+    }, &fbOffsets);
+    rig.uniformLayout = CreateTestComputeLayout(
+        baseEnv.dev, { nvrhi::BindingLayoutItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM) });
+    rig.bnLayout = CreateTestComputeLayout(
+        baseEnv.dev, { nvrhi::BindingLayoutItem::Texture_SRV(BINDING_BLUE_NOISE) });
+    rig.paramsLayout = CreateTestComputeLayout(
+        baseEnv.dev, { nvrhi::BindingLayoutItem::StructuredBuffer_SRV(0) });
+    rig.blurLayout = CreateTestComputeLayout(baseEnv.dev, {
+        nvrhi::BindingLayoutItem::Texture_SRV(0),
+        nvrhi::BindingLayoutItem::Texture_UAV(1),
+        nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)),
+    });
+    rig.scatterLayout = CreateTestComputeLayout(baseEnv.dev, { nvrhi::BindingLayoutItem::Texture_SRV(0) });
+    rig.emptyLayout = CreateTestComputeLayout(baseEnv.dev, {});
+
+    auto accumShader = qray::rhi::loadShader(
+        baseEnv.dev, shaderDir + "CmLightShaftAccum.comp.spv", nvrhi::ShaderType::Compute, "test accum");
+    auto blurShader = qray::rhi::loadShader(
+        baseEnv.dev, shaderDir + "CmLightShaftBlur.comp.spv", nvrhi::ShaderType::Compute, "test blur");
+    auto filterShader = qray::rhi::loadShader(
+        baseEnv.dev, shaderDir + "CmGodRaysFilter.comp.spv", nvrhi::ShaderType::Compute, "test filter");
+    Require(accumShader != nullptr && blurShader != nullptr && filterShader != nullptr, "load half-res shaders");
+
+    nvrhi::ComputePipelineDesc accumDesc;
+    accumDesc.setComputeShader(accumShader);
+    accumDesc.addBindingLayout(rig.volLayout).addBindingLayout(rig.histLayout)
+             .addBindingLayout(rig.accumFbLayout).addBindingLayout(rig.uniformLayout)
+             .addBindingLayout(rig.bnLayout).addBindingLayout(rig.paramsLayout);
+    rig.accumPso = qray::rhi::createComputePipeline(baseEnv.dev, accumDesc, "test accum pso");
+
+    nvrhi::ComputePipelineDesc blurDesc;
+    blurDesc.setComputeShader(blurShader);
+    blurDesc.addBindingLayout(rig.blurLayout).addBindingLayout(rig.paramsLayout)
+            .addBindingLayout(rig.blurFbLayout).addBindingLayout(rig.uniformLayout);
+    rig.blurPso = qray::rhi::createComputePipeline(baseEnv.dev, blurDesc, "test blur pso");
+
+    nvrhi::ComputePipelineDesc filterDesc;
+    filterDesc.setComputeShader(filterShader);
+    filterDesc.addBindingLayout(rig.emptyLayout).addBindingLayout(rig.paramsLayout)
+              .addBindingLayout(rig.filterFbLayout).addBindingLayout(rig.uniformLayout)
+              .addBindingLayout(rig.scatterLayout);
+    rig.filterPso = qray::rhi::createComputePipeline(baseEnv.dev, filterDesc, "test filter pso");
+    Require(rig.accumPso != nullptr && rig.blurPso != nullptr && rig.filterPso != nullptr,
+            "create half-res PSOs");
+}
+
+void CreateHalfResUpscaleTextures(const SmokeTestEnv &baseEnv, HalfResUpscaleRig &rig)
+{
+    constexpr uint32_t kW = HalfResUpscaleRig::kW;
+    constexpr uint32_t kH = HalfResUpscaleRig::kH;
+    constexpr uint32_t kHalfW = HalfResUpscaleRig::kHalfW;
+    constexpr uint32_t kHalfH = HalfResUpscaleRig::kHalfH;
+
+    rig.historyTex = CreateTestTex2D(
+        baseEnv.dev, kW, kH, nvrhi::Format::RGBA16_FLOAT, true, nvrhi::ResourceStates::UnorderedAccess);
+    rig.historyPrevTex = CreateTestTex2D(
+        baseEnv.dev, kW, kH, nvrhi::Format::RGBA16_FLOAT, true, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.blurTex = CreateTestTex2D(
+        baseEnv.dev, kW, kH, nvrhi::Format::RGBA16_FLOAT, true, nvrhi::ResourceStates::UnorderedAccess);
+    rig.filteredTex = CreateTestTex2D(
+        baseEnv.dev, kW, kH, nvrhi::Format::RGBA16_FLOAT, true, nvrhi::ResourceStates::UnorderedAccess);
+    rig.halfGodRaysTex = CreateTestTex2D(
+        baseEnv.dev, kHalfW, kHalfH, nvrhi::Format::R32_UINT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.depthWorldTex = CreateTestTex2D(
+        baseEnv.dev, kW, kH, nvrhi::Format::R32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.q2DepthTex = CreateTestTex2D(
+        baseEnv.dev, kW, kH, nvrhi::Format::R32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.surfPosTex = CreateTestTex2D(
+        baseEnv.dev, kW, kH, nvrhi::Format::RGBA32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.dummyFbTex = CreateTestTex2D(
+        baseEnv.dev, kW, kH, nvrhi::Format::RGBA16_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+
+    nvrhi::TextureDesc volDesc;
+    volDesc.dimension = nvrhi::TextureDimension::Texture3D;
+    volDesc.format = nvrhi::Format::RGBA16_FLOAT;
+    volDesc.width = 16u;
+    volDesc.height = 16u;
+    volDesc.depth = 8u;
+    volDesc.mipLevels = 1u;
+    volDesc.isUAV = true;
+    volDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    volDesc.keepInitialState = true;
+    rig.volTex = baseEnv.dev->createTexture(volDesc);
+
+    nvrhi::TextureDesc noiseDesc;
+    noiseDesc.dimension = nvrhi::TextureDimension::Texture3D;
+    noiseDesc.format = nvrhi::Format::RGBA8_UNORM;
+    noiseDesc.width = 1u;
+    noiseDesc.height = 1u;
+    noiseDesc.depth = 1u;
+    noiseDesc.isShaderResource = true;
+    noiseDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    noiseDesc.keepInitialState = true;
+    rig.noiseTex = baseEnv.dev->createTexture(noiseDesc);
+
+    nvrhi::TextureDesc bnDesc;
+    bnDesc.dimension = nvrhi::TextureDimension::Texture2DArray;
+    bnDesc.format = nvrhi::Format::RGBA8_UNORM;
+    bnDesc.width = 1u;
+    bnDesc.height = 1u;
+    bnDesc.arraySize = 1u;
+    bnDesc.isShaderResource = true;
+    bnDesc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    bnDesc.keepInitialState = true;
+    rig.bnTex = baseEnv.dev->createTexture(bnDesc);
+
+    rig.linearClamp = baseEnv.dev->createSampler(
+        nvrhi::SamplerDesc().setMinFilter(true).setMagFilter(true).setMipFilter(false)
+            .setAllAddressModes(nvrhi::SamplerAddressMode::Clamp));
+
+    nvrhi::BufferDesc gpDesc;
+    gpDesc.byteSize = qray::RhiRtGodRaysPass::GOD_RAYS_PARAMS_STRIDE;
+    gpDesc.structStride = qray::RhiRtGodRaysPass::GOD_RAYS_PARAMS_STRIDE;
+    gpDesc.initialState = nvrhi::ResourceStates::CopyDest;
+    gpDesc.keepInitialState = true;
+    rig.gpBuf = baseEnv.dev->createBuffer(gpDesc);
+}
+
+void BuildHalfResBindingSets(const SmokeTestEnv &baseEnv,
+                             nvrhi::IBuffer *uBuf,
+                             HalfResUpscaleRig &rig)
+{
+    rig.volSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.volTex))
+            .addItem(nvrhi::BindingSetItem::Sampler(1, rig.linearClamp))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(2, rig.volTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(3, rig.noiseTex))
+            .addItem(nvrhi::BindingSetItem::Sampler(4, rig.linearClamp)),
+        rig.volLayout);
+    rig.histSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.historyPrevTex))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, rig.historyTex))
+            .addItem(nvrhi::BindingSetItem::Sampler(2, rig.linearClamp)),
+        rig.histLayout);
+    rig.accumFbSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_DEPTH_WORLD), rig.depthWorldTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_SURFACE_POSITION), rig.surfPosTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_NORMAL), rig.dummyFbTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_NORMAL_PREV), rig.dummyFbTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_DEPTH_WORLD_PREV), rig.depthWorldTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_MOTION), rig.dummyFbTex)),
+        rig.accumFbLayout);
+    rig.blurFbSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_Q2_VIEW_DEPTH), rig.q2DepthTex)),
+        rig.blurFbLayout);
+    rig.filterFbSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(FbUavBinding(qray::FB_IMAGE_INDEX_GOD_RAYS_FILTERED), rig.filteredTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_GOD_RAYS), rig.halfGodRaysTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_Q2_VIEW_DEPTH), rig.q2DepthTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(FbSrvBinding(qray::FB_IMAGE_INDEX_SURFACE_POSITION), rig.surfPosTex)),
+        rig.filterFbLayout);
+    rig.uniformSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc().addItem(nvrhi::BindingSetItem::ConstantBuffer(BINDING_GLOBAL_UNIFORM, uBuf)),
+        rig.uniformLayout);
+    rig.bnSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc().addItem(nvrhi::BindingSetItem::Texture_SRV(BINDING_BLUE_NOISE, rig.bnTex)),
+        rig.bnLayout);
+    rig.paramsSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc().addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(0, rig.gpBuf)),
+        rig.paramsLayout);
+    rig.blurHSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.historyTex))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, rig.blurTex)),
+        rig.blurLayout);
+    rig.blurVSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.blurTex))
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, rig.historyTex)),
+        rig.blurLayout);
+    rig.scatterSet = baseEnv.dev->createBindingSet(
+        nvrhi::BindingSetDesc().addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.historyTex)),
+        rig.scatterLayout);
+    rig.emptySet = baseEnv.dev->createBindingSet(nvrhi::BindingSetDesc(), rig.emptyLayout);
+}
+
+void BuildHalfResDepthAndSurfBuffers(std::vector<float> &depthBuf, std::vector<float> &surfBuf)
+{
+    constexpr uint32_t kW = HalfResUpscaleRig::kW;
+    constexpr uint32_t kH = HalfResUpscaleRig::kH;
+    constexpr uint32_t kWeaponX0 = 80u;
+    constexpr uint32_t kWeaponX1 = 96u;
+    constexpr uint32_t kWeaponY0 = 24u;
+    constexpr uint32_t kWeaponY1 = 40u;
+
+    depthBuf.assign(size_t(kW) * kH, 8.0f);
+    surfBuf.assign(size_t(kW) * kH * 4u, 0.0f);
+    for (uint32_t y = 0u; y < kH; y++)
+    {
+        for (uint32_t x = 0u; x < kW; x++)
+        {
+            const uint32_t isOdd = (x + (y % 2u)) % 2u;
+            const uint32_t cbX = isOdd * (kW / 2u) + (x / 2u);
+            const size_t cbIdx = size_t(y) * kW + cbX;
+            const bool isWeapon = (x >= kWeaponX0 && x < kWeaponX1 && y >= kWeaponY0 && y < kWeaponY1);
+            const float zVal = isWeapon ? 0.25f : 8.0f;
+            depthBuf[cbIdx] = zVal;
+            surfBuf[cbIdx * 4u + 2u] = -zVal;
+            surfBuf[cbIdx * 4u + 3u] = isWeapon
+                ? std::bit_cast<float>(uint32_t(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON))
+                : 0.0f;
+        }
+    }
+}
+
+void DispatchHalfResUpscaleAndVerify(const SmokeTestEnv &baseEnv,
+                                     const HalfResUpscaleRig &rig,
+                                     const std::vector<float> &depthBuf,
+                                     const std::vector<float> &surfBuf)
+{
+    constexpr uint32_t kW = HalfResUpscaleRig::kW;
+    constexpr uint32_t kH = HalfResUpscaleRig::kH;
+    constexpr uint32_t kHalfW = HalfResUpscaleRig::kHalfW;
+    constexpr uint32_t kHalfH = HalfResUpscaleRig::kHalfH;
+
+    qray::RhiRtGodRaysPass::Params gp{};
+    gp.accumVolumeSizeX = 16u;
+    gp.accumVolumeSizeY = 16u;
+    gp.accumVolumeSizeZ = 8u;
+    gp.volumeActive = 1u;
+    gp.accumPad0 = 1u;
+
+    auto cmd = baseEnv.dev->createCommandList();
+    cmd->open();
+    cmd->writeBuffer(rig.gpBuf, &gp, sizeof(gp));
+    cmd->clearTextureFloat(rig.volTex, nvrhi::AllSubresources, nvrhi::Color(0.3f, 0.2f, 0.1f, 0.6f));
+    cmd->clearTextureFloat(rig.historyPrevTex, nvrhi::AllSubresources, nvrhi::Color(0.0f, 0.0f, 0.0f, 1.0f));
+    cmd->clearTextureUInt(rig.halfGodRaysTex, nvrhi::AllSubresources, 0u);
+    cmd->clearTextureFloat(rig.dummyFbTex, nvrhi::AllSubresources, nvrhi::Color(0.0f, 0.0f, 0.0f, 0.0f));
+    cmd->clearTextureFloat(rig.noiseTex, nvrhi::AllSubresources, nvrhi::Color(0.5f, 0.5f, 0.5f, 0.5f));
+    cmd->clearTextureFloat(rig.bnTex, nvrhi::AllSubresources, nvrhi::Color(0.5f, 0.5f, 0.5f, 0.5f));
+    cmd->writeTexture(rig.depthWorldTex, 0u, 0u, depthBuf.data(), size_t(kW) * sizeof(float));
+    cmd->writeTexture(rig.q2DepthTex, 0u, 0u, depthBuf.data(), size_t(kW) * sizeof(float));
+    cmd->writeTexture(rig.surfPosTex, 0u, 0u, surfBuf.data(), size_t(kW) * 4u * sizeof(float));
+
+    const uint32_t halfGx = (kHalfW + 15u) / 16u;
+    const uint32_t halfGy = (kHalfH + 15u) / 16u;
+    const uint32_t fullGx = (kW + 15u) / 16u;
+    const uint32_t fullGy = (kH + 15u) / 16u;
+
+    nvrhi::ComputeState cs;
+    cs.setPipeline(rig.accumPso);
+    cs.addBindingSet(rig.volSet).addBindingSet(rig.histSet).addBindingSet(rig.accumFbSet)
+      .addBindingSet(rig.uniformSet).addBindingSet(rig.bnSet).addBindingSet(rig.paramsSet);
+    cmd->setComputeState(cs);
+    cmd->dispatch(halfGx, halfGy, 1u);
+
+    const uint32_t axisH = 0u;
+    cs = nvrhi::ComputeState();
+    cs.setPipeline(rig.blurPso);
+    cs.addBindingSet(rig.blurHSet).addBindingSet(rig.paramsSet)
+      .addBindingSet(rig.blurFbSet).addBindingSet(rig.uniformSet);
+    cmd->setComputeState(cs);
+    cmd->setPushConstants(&axisH, sizeof(axisH));
+    cmd->dispatch(halfGx, halfGy, 1u);
+
+    const uint32_t axisV = 1u;
+    cs = nvrhi::ComputeState();
+    cs.setPipeline(rig.blurPso);
+    cs.addBindingSet(rig.blurVSet).addBindingSet(rig.paramsSet)
+      .addBindingSet(rig.blurFbSet).addBindingSet(rig.uniformSet);
+    cmd->setComputeState(cs);
+    cmd->setPushConstants(&axisV, sizeof(axisV));
+    cmd->dispatch(halfGx, halfGy, 1u);
+
+    cs = nvrhi::ComputeState();
+    cs.setPipeline(rig.filterPso);
+    cs.addBindingSet(rig.emptySet).addBindingSet(rig.paramsSet).addBindingSet(rig.filterFbSet)
+      .addBindingSet(rig.uniformSet).addBindingSet(rig.scatterSet);
+    cmd->setComputeState(cs);
+    cmd->dispatch(fullGx, fullGy, 1u);
+    cmd->close();
+    baseEnv.dev->executeCommandList(cmd);
+    baseEnv.dev->waitForIdle();
+
+    const auto outPixels = ReadIntegratedSlice(baseEnv.dev, rig.filteredTex, 0u);
+    const auto &worldPx = outPixels[size_t(32u) * kW + 32u];
+    const auto &weaponPx = outPixels[size_t(32u) * kW + 88u];
+    const auto &nearEdgeWorldPx = outPixels[size_t(32u) * kW + 78u];
+    std::cout << "Half-res godrays upscale: world=(" << worldPx[0] << "," << worldPx[1] << "," << worldPx[2]
+              << ",ext=" << worldPx[3] << ") weapon=(" << weaponPx[0] << "," << weaponPx[1] << ","
+              << weaponPx[2] << ",ext=" << weaponPx[3] << ") edgeWorld=(" << nearEdgeWorldPx[0]
+              << ",ext=" << nearEdgeWorldPx[3] << ")\n";
+    Require(worldPx[0] > 0.25f && worldPx[0] < 0.35f &&
+            worldPx[3] > 0.35f && worldPx[3] < 0.45f,
+            "Half-res upscale must preserve world scatter and extinction");
+    Require(std::fabs(weaponPx[0]) < 1e-5f && std::fabs(weaponPx[1]) < 1e-5f &&
+            std::fabs(weaponPx[2]) < 1e-5f && std::fabs(weaponPx[3]) < 1e-5f,
+            "First-person weapon pixels must stay exactly zero after bilateral upscale");
+    Require(nearEdgeWorldPx[0] > 0.25f && nearEdgeWorldPx[3] > 0.35f,
+            "World pixels adjacent to first-person weapon must not bleed weapon zeroes");
+}
+
+void TestGodRaysHalfResUpscale(const SmokeTestEnv &baseEnv, const char *pShaderDir)
+{
+    const std::string shaderDir = pShaderDir;
+    qray::RhiRtGodRaysPass godRaysPass;
+    Require(godRaysPass.Create(baseEnv.dev, baseEnv.fc, shaderDir.c_str(), nullptr),
+            "create RhiRtGodRaysPass");
+
+    HalfResUpscaleRig rig;
+    CreateHalfResUpscaleLayoutsAndPipelines(baseEnv, shaderDir, rig);
+    CreateHalfResUpscaleTextures(baseEnv, rig);
+
+    std::vector<float> depthBuf;
+    std::vector<float> surfBuf;
+    BuildHalfResDepthAndSurfBuffers(depthBuf, surfBuf);
+
+    qray::ShGlobalUniform u = BuildFroxelParityUniform(
+        HalfResUpscaleRig::kW, HalfResUpscaleRig::kH, 0u, 1.0f, false);
+    u.rayLength = 100.0f;
+    u.volumeCameraNear = 0.05f;
+    u.volumeCameraFar = 64.0f;
+    const auto uBuf = UploadTestUniformCopy(baseEnv.dev, u);
+
+    BuildHalfResBindingSets(baseEnv, uBuf.Get(), rig);
+    DispatchHalfResUpscaleAndVerify(baseEnv, rig, depthBuf, surfBuf);
 }
 
 int RunAllSmokeGpuTests(const char *pShaderPath)
@@ -1744,6 +2561,10 @@ int RunAllSmokeGpuTests(const char *pShaderPath)
     TestDryUnifiedFroxels(env, shaderDir.c_str());
     TestCmSmokeLightFroxelParity(env);
     TestFogFroxelNormalizationAndSizeMismatch(env, shaderDir.c_str());
+    TestShadowMapStaticCache(env, shaderDir.c_str());
+    TestVolumetricLevelFogTint(env, shaderDir.c_str());
+    TestVolumetricAutoFroxelSunPerFroxelAndScale(env, shaderDir.c_str());
+    TestGodRaysHalfResUpscale(env, shaderDir.c_str());
 
     dev->waitForIdle();
     Require(vk.errors == 0u, "Vulkan validation errors observed");

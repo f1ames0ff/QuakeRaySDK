@@ -17,11 +17,18 @@
 
 struct CmCloudNoiseParams_BT
 {
-    uint4 texConfig; // x = size, y = mode (0 = 128^3 shape, 1 = 32^3 detail), z = seed, w = unused
+    uint4 texConfig; // x = size, y = mode (0 = 128^3 shape, 1 = 64^3 detail), z = seed, w = unused
 };
 
 [[vk::binding(0, 0), vk::image_format("rgba8")]] RWTexture3D<float4> noiseOut;
 [[vk::binding(1, 0)]] ConstantBuffer<CmCloudNoiseParams_BT> params;
+
+static const float3 CLOUD_GRAD3[12] =
+{
+    float3( 1.0,  1.0,  0.0), float3(-1.0,  1.0,  0.0), float3( 1.0, -1.0,  0.0), float3(-1.0, -1.0,  0.0),
+    float3( 1.0,  0.0,  1.0), float3(-1.0,  0.0,  1.0), float3( 1.0,  0.0, -1.0), float3(-1.0,  0.0, -1.0),
+    float3( 0.0,  1.0,  1.0), float3( 0.0, -1.0,  1.0), float3( 0.0,  1.0, -1.0), float3( 0.0, -1.0, -1.0),
+};
 
 uint3 cloudNoiseWrapCell(const int3 cell, const int period)
 {
@@ -50,7 +57,7 @@ float3 cloudNoiseHash3(const uint3 p, const uint seed)
         float(h2 & 0xFFFFu) / 65535.0);
 }
 
-float cloudPeriodicValue3D(const float3 uvw, const int period, const uint seed)
+float cloudPeriodicPerlin3D(const float3 uvw, const int period, const uint seed)
 {
     const float3 p = uvw * float(period);
     const int3 baseCell = int3(floor(p));
@@ -71,12 +78,13 @@ float cloudPeriodicValue3D(const float3 uvw, const int period, const uint seed)
             {
                 const float wx = dx == 0 ? (1.0 - u.x) : u.x;
                 const uint3 cell = cloudNoiseWrapCell(baseCell + int3(dx, dy, dz), period);
-                const float v = float(cloudNoiseHashU3(cell, seed) & 0xFFFFu) / 65535.0;
-                accum += v * (wx * wy * wz);
+                const float3 grad = CLOUD_GRAD3[cloudNoiseHashU3(cell, seed) % 12u];
+                const float3 rel = f - float3(dx, dy, dz);
+                accum += dot(grad, rel) * (wx * wy * wz);
             }
         }
     }
-    return accum;
+    return saturate(accum * 0.72 + 0.5);
 }
 
 float cloudPeriodicWorley3D(const float3 uvw, const int period, const uint seed)
@@ -100,7 +108,8 @@ float cloudPeriodicWorley3D(const float3 uvw, const int period, const uint seed)
         }
     }
 
-    return saturate(1.0 - sqrt(minDist2) * 1.05);
+    const float dist = sqrt(minDist2);
+    return saturate(lerp(1.0 - dist * 1.05, 1.0 - dist * dist * 1.15, 0.5));
 }
 
 float cloudNoiseRemap(const float val, const float low, const float high, const float newLow, const float newHigh)
@@ -125,22 +134,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (params.texConfig.y == 0u)
     {
         const float perlinRaw =
-            0.50 * cloudPeriodicValue3D(uvw, 8, seed + 11u) +
-            0.28 * cloudPeriodicValue3D(uvw, 16, seed + 37u) +
-            0.14 * cloudPeriodicValue3D(uvw, 32, seed + 73u) +
-            0.08 * cloudPeriodicValue3D(uvw, 64, seed + 131u);
-        const float perlin = saturate(0.5 + (perlinRaw - 0.5) * 1.45);
+            0.55 * cloudPeriodicPerlin3D(uvw, 4, seed + 11u) +
+            0.30 * cloudPeriodicPerlin3D(uvw, 8, seed + 37u) +
+            0.15 * cloudPeriodicPerlin3D(uvw, 16, seed + 73u);
 
-        const float w0 = cloudPeriodicWorley3D(uvw, 8, seed + 101u);
-        const float w1 = cloudPeriodicWorley3D(uvw, 16, seed + 211u);
-        const float w2 = cloudPeriodicWorley3D(uvw, 32, seed + 307u);
-        const float w3 = cloudPeriodicWorley3D(uvw, 64, seed + 409u);
+        const float w0 = cloudPeriodicWorley3D(uvw, 4, seed + 101u);
+        const float w1 = cloudPeriodicWorley3D(uvw, 8, seed + 211u);
+        const float w2 = cloudPeriodicWorley3D(uvw, 16, seed + 307u);
+        const float w3 = cloudPeriodicWorley3D(uvw, 32, seed + 409u);
 
         const float worleyMacro = saturate(w0 * 0.55 + w1 * 0.28 + w2 * 0.12 + w3 * 0.05);
-        const float pw = saturate(lerp(
-            perlin,
-            cloudNoiseRemap(perlin, (1.0 - worleyMacro) * 0.30, 0.90, 0.0, 1.0),
-            0.55));
+        const float pw = saturate(cloudNoiseRemap(perlinRaw, (1.0 - worleyMacro) * 0.45, 1.0, 0.0, 1.0));
 
         noiseOut[dispatchThreadID] = float4(pw, w1, w2, w3);
     }

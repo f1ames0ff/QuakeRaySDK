@@ -74,16 +74,13 @@ float distReadFieldTileDepth(const int2 fieldPix, const int2 depthSize)
     return maxWeapon >= 0.0 ? maxWeapon : (globalUniform.rayLength * 2.0);
 }
 
-float4 distSampleFieldBilateral(const float2 uv, const int2 depthSize, const float centerDepth)
+float4 distSampleFieldBilateral(const float4 taps[4],
+                                const int2 fBase,
+                                const float2 fFrac,
+                                const int2 fieldSize,
+                                const int2 depthSize,
+                                const float centerDepth)
 {
-    uint fw = 0u;
-    uint fh = 0u;
-    distortionField.GetDimensions(fw, fh);
-    const int2 fieldSize = int2(max((int)fw, 1), max((int)fh, 1));
-    const float2 fieldCoord = uv * float2(fieldSize) - 0.5;
-    const int2 fBase = int2(floor(fieldCoord));
-    const float2 fFrac = frac(fieldCoord);
-
     float4 accum = (float4)0.0;
     float4 bilinearAccum = (float4)0.0;
     float wSum = 0.0;
@@ -98,7 +95,7 @@ float4 distSampleFieldBilateral(const float2 uv, const int2 depthSize, const flo
             const float wx = (dx == 0) ? (1.0 - fFrac.x) : fFrac.x;
             const float wb = wx * wy;
             const int2 fPix = clamp(fBase + int2(dx, dy), int2(0, 0), fieldSize - 1);
-            const float4 tap = distortionField.Load(int3(fPix, 0));
+            const float4 tap = taps[dy * 2 + dx];
             bilinearAccum += tap * wb;
 
             const float tileDepth = distReadFieldTileDepth(fPix, depthSize);
@@ -195,6 +192,42 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     }
 
     const int2 renderSize = int2(max((int)width, 1), max((int)height, 1));
+    const float2 texelSize = 1.0 / float2(renderSize);
+    const float2 uv = (float2(pix) + 0.5) * texelSize;
+
+    uint fw = 0u;
+    uint fh = 0u;
+    distortionField.GetDimensions(fw, fh);
+    const int2 fieldSize = int2(max((int)fw, 1), max((int)fh, 1));
+    const float2 fieldCoord = uv * float2(fieldSize) - 0.5;
+    const int2 fBase = int2(floor(fieldCoord));
+    const float2 fFrac = frac(fieldCoord);
+
+    float4 taps[4];
+    bool allFinite = true;
+    float4 maxAbsTap = (float4)0.0;
+    [unroll]
+    for (int dy = 0; dy < 2; ++dy)
+    {
+        [unroll]
+        for (int dx = 0; dx < 2; ++dx)
+        {
+            const int2 fPix = clamp(fBase + int2(dx, dy), int2(0, 0), fieldSize - 1);
+            const float4 tap = distortionField.Load(int3(fPix, 0));
+            taps[dy * 2 + dx] = tap;
+            allFinite = allFinite && all(isfinite(tap));
+            maxAbsTap = max(maxAbsTap, float4(abs(tap.xy), max(tap.z, 0.0), max(tap.w, 0.0)));
+        }
+    }
+
+    if (allFinite && dot(maxAbsTap.xy, maxAbsTap.xy) <= 1e-12 &&
+        maxAbsTap.z <= 1e-4 && maxAbsTap.w <= 1e-4)
+    {
+        distortedHdrOut[pix] = float4(distSanitizeHdr(hdrSource.Load(int3(pix, 0)).rgb), 0.0);
+        reactiveMaskOut[pix] = 0.0;
+        return;
+    }
+
     const int2 depthSize = int2(
         max((int)distortionParams.screenInfo.x, max((int)globalUniform.renderWidth, renderSize.x)),
         max((int)distortionParams.screenInfo.y, max((int)globalUniform.renderHeight, renderSize.y)));
@@ -210,11 +243,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    const float2 texelSize = 1.0 / float2(renderSize);
-    const float2 uv = (float2(pix) + 0.5) * texelSize;
     const float2 margin = 0.5 * texelSize;
-
-    const float4 field = distSampleFieldBilateral(uv, depthSize, sceneDepth);
+    const float4 field = distSampleFieldBilateral(taps, fBase, fFrac, fieldSize, depthSize, sceneDepth);
     float2 offset = all(isfinite(field.xy)) ? field.xy : (float2)0.0;
     float dispersion = (isfinite(field.z) && field.z > 0.0) ? field.z : 0.0;
     const float rimHighlight = (isfinite(field.w) && field.w > 0.0) ? clamp(field.w, 0.0, 4.0) : 0.0;

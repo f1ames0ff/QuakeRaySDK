@@ -57,9 +57,10 @@ panel authors in meters is stated in units by its builder first - the same
 `METRIC_TO_QUAKEUNIT` the game wraps its metric cvars in - so the boundary
 stays the only place the two spaces meet.
 
-The panel has four tabs: `Scene` (frame stats, the selection and the light
+The panel has five tabs: `Scene` (frame stats, the selection and the light
 authoring above), `Entities` (the map and custom light lists), `Render` (the
-global settings above) and `Materials`. The
+global settings above), `Materials`, and `Physics` (dismemberment cut-plane
+authoring via `qray::dismember` and `qray.dismember.yaml`). The
 `Scene` body scrolls, because the selection and sun blocks are taller than a
 720p window once the panel is fixed at 660 px; the key hints stay pinned below
 the scroll area. The light fields log their screen rectangle to `editor.log`
@@ -320,6 +321,7 @@ layout:
     --scene C:\path\to\e1m1.bsp `
     --materials C:\path\to\qray.materials.yaml `
     --lights C:\path\to\qray.lights.yaml `
+    --models C:\path\to\qray.models.yaml `
     --tab Entities `
     --max-frames 10
 ```
@@ -328,7 +330,9 @@ layout:
 on `Apply`; without it the editor targets `qray.materials.yaml` next to the
 scene. `--lights` names the level document the same way, defaulting to
 `qray.lights.yaml` next to the scene, and its previous generation is copied to
-`qray.backup_lights.yaml` before a write. Both paths are logged on startup -
+`qray.backup_lights.yaml` before a write. `--models` overrides the placed
+decorative models document (`qray.models.yaml` / `qray.backup_models.yaml` with
+`models:` per level). Both paths are logged on startup -
 `session: <path> read, <n> entries` and
 `session: <path> read, <n> lights for <level>` - which is also how a scripted
 session tells what the files already carried.
@@ -359,9 +363,24 @@ Relief POM, `luma`/`gloss`/`sss` colour-key/polygon/brush blocks, non-destructiv
 `*_enabled` toggles, `force_rasterize`, and `light_*` / `light_shafts*` DTAL
 controls), light authoring (colour, position, spot cone, aim-and-drop placement,
 axis gizmo, marker drag), archive mounting (`.pak`/`.pk3`/`.pkz`/`.zip`), local
-Vulkan AI PBR generation, and the session lifecycle (`qray.materials.yaml`,
-`qray.lights.yaml` with explicit `lights: []` empty persistence, `sky:`/`fog:`
-blocks, and scope switching) are implemented.
+Vulkan AI PBR generation, bounded 100-step two-stack Undo/Redo history
+(`Ctrl+Z` / `Ctrl+Shift+Z` and the **Edit** menu, backed by `EditorUndoHistory`),
+and the session lifecycle (`qray.materials.yaml`, `qray.lights.yaml` with explicit
+`lights: []` empty persistence, `sky:`/`fog:` blocks, and scope switching, plus
+`qray.models.yaml` with per-level `models:` placed decorative models) are
+implemented.
+
+## Physics dismemberment authoring & 3D gizmo (`0.74.0`)
+
+- **Physics tab (`EditorPhysicsPanel` / `EditorDismember`)**: opens monster
+  `.mdl` / `.qrig` assets directly in the editor viewport, edits bounded cut
+  planes (origin, normal, Euler angles, box bounds, part assignments), previews
+  live capped mesh slices using `qray::dismember` (`QR_MeshCut_SliceByBoundedPlaneEx`),
+  supports copy/paste of cut-plane presets between models, and persists entries into
+  `qray.dismember.yaml`.
+- **Shared 3D translate/rotate gizmo (`EditorGizmo`)**: unified arrow-axis
+  translation and arc-axis rotation gizmo shared between placed lights/entities
+  and dismemberment cut planes.
 
 The current loader uses Quake units and Z-up (`kEditorUnitsPerMeter = 40.0f`).
 `QR_API_VERSION 1.07.0000` accepts the Z-up orientation via

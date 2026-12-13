@@ -48,22 +48,24 @@ float casAmplitude(float mn, float mx)
     return sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-5)));
 }
 
-float3 loadPerceptualCasTap(int2 pix, int2 offset)
+groupshared float3 s_casPerceptual[18][18];
+groupshared float4 s_grainCells[14][14];
+
+float3 loadPerceptualCasTap(uint3 groupThreadID, int2 offset)
 {
-    return sqrt(saturate(sanitizeFinishColor(effect_loadFromSource(pix + offset))));
+    return s_casPerceptual[groupThreadID.y + 1u + uint(offset.y)][groupThreadID.x + 1u + uint(offset.x)];
 }
 
-float3 applyPerceptualCas(int2 pix, float3 centerLinear, float strength)
+float3 applyPerceptualCas(uint3 groupThreadID, float3 centerLinear, float3 center, float strength)
 {
-    const float3 center = sqrt(saturate(centerLinear));
-    const float3 up = loadPerceptualCasTap(pix, int2(0, -1));
-    const float3 left = loadPerceptualCasTap(pix, int2(-1, 0));
-    const float3 right = loadPerceptualCasTap(pix, int2(1, 0));
-    const float3 down = loadPerceptualCasTap(pix, int2(0, 1));
-    const float3 upLeft = loadPerceptualCasTap(pix, int2(-1, -1));
-    const float3 upRight = loadPerceptualCasTap(pix, int2(1, -1));
-    const float3 downLeft = loadPerceptualCasTap(pix, int2(-1, 1));
-    const float3 downRight = loadPerceptualCasTap(pix, int2(1, 1));
+    const float3 up = loadPerceptualCasTap(groupThreadID, int2(0, -1));
+    const float3 left = loadPerceptualCasTap(groupThreadID, int2(-1, 0));
+    const float3 right = loadPerceptualCasTap(groupThreadID, int2(1, 0));
+    const float3 down = loadPerceptualCasTap(groupThreadID, int2(0, 1));
+    const float3 upLeft = loadPerceptualCasTap(groupThreadID, int2(-1, -1));
+    const float3 upRight = loadPerceptualCasTap(groupThreadID, int2(1, -1));
+    const float3 downLeft = loadPerceptualCasTap(groupThreadID, int2(-1, 1));
+    const float3 downRight = loadPerceptualCasTap(groupThreadID, int2(1, 1));
 
     const float3 mnCross = min(min(left, center), min(right, min(up, down)));
     const float3 mxCross = max(max(left, center), max(right, max(up, down)));
@@ -186,7 +188,8 @@ float3 applyVignette(int2 pix, float3 color)
         vignetteTriangularFromUint(h.x),
         vignetteTriangularFromUint(h.y),
         vignetteTriangularFromUint(h.z));
-    const float3 stepSize = exp2(floor(log2(max(vignetted, (float3)1e-5)))) * float3(1.0 / 64.0, 1.0 / 64.0, 1.0 / 32.0);
+    const float3 stepSize = asfloat(asuint(max(vignetted, (float3)1e-5)) & 0x7F800000u) *
+                            float3(1.0 / 64.0, 1.0 / 64.0, 1.0 / 32.0);
     const float3 dither = tpdf * (0.5 * stepSize * smoothstep(0.0, 0.02, intensity * fade));
     return clamp(vignetted + dither, (float3)0.0, color);
 }
@@ -256,36 +259,55 @@ float4 sampleEmulsionCell(uint2 cell, uint frameId)
     return float4(luma, chroma);
 }
 
-float4 sampleFilmEmulsion(int2 pix, float effectiveSize)
+float4 sampleFilmEmulsion(int2 pix, float effectiveSize, bool useGrainLds, int2 grainBaseCell)
 {
     const uint2 pixelCell = uint2(pix);
-    const float4 fine = sampleEmulsionCell(pixelCell, globalUniform.frameId);
     if (effectiveSize <= 1.0)
     {
-        return fine;
+        return sampleEmulsionCell(pixelCell, globalUniform.frameId);
     }
 
     const float2 coord = (float2(pix) + 0.5) / effectiveSize - 0.5;
     const int2 cellBase = int2(floor(coord));
     const float2 f = frac(coord);
     const float2 u = f * f * (3.0 - 2.0 * f);
-    const uint2 c00 = uint2(cellBase);
 
-    const float4 n00 = sampleEmulsionCell(c00, globalUniform.frameId);
-    const float4 n10 = sampleEmulsionCell(c00 + uint2(1u, 0u), globalUniform.frameId);
-    const float4 n01 = sampleEmulsionCell(c00 + uint2(0u, 1u), globalUniform.frameId);
-    const float4 n11 = sampleEmulsionCell(c00 + uint2(1u, 1u), globalUniform.frameId);
+    float4 n00;
+    float4 n10;
+    float4 n01;
+    float4 n11;
+    if (useGrainLds)
+    {
+        const int2 localCell = cellBase - grainBaseCell;
+        n00 = s_grainCells[localCell.y][localCell.x];
+        n10 = s_grainCells[localCell.y][localCell.x + 1];
+        n01 = s_grainCells[localCell.y + 1][localCell.x];
+        n11 = s_grainCells[localCell.y + 1][localCell.x + 1];
+    }
+    else
+    {
+        const uint2 c00 = uint2(cellBase);
+        n00 = sampleEmulsionCell(c00, globalUniform.frameId);
+        n10 = sampleEmulsionCell(c00 + uint2(1u, 0u), globalUniform.frameId);
+        n01 = sampleEmulsionCell(c00 + uint2(0u, 1u), globalUniform.frameId);
+        n11 = sampleEmulsionCell(c00 + uint2(1u, 1u), globalUniform.frameId);
+    }
 
     const float4 blended = lerp(lerp(n00, n10, u.x), lerp(n01, n11, u.x), u.y);
     const float varNorm = rsqrt(max(((1.0 - u.x) * (1.0 - u.x) + u.x * u.x) *
                                     ((1.0 - u.y) * (1.0 - u.y) + u.y * u.y), 0.25));
     const float4 micro = sampleEmulsionCell(pixelCell, globalUniform.frameId ^ 0x9e3779b9u);
     const float4 coarse = blended * varNorm * 0.80 + micro * 0.20;
+    if (effectiveSize >= 1.5)
+    {
+        return coarse;
+    }
 
+    const float4 fine = sampleEmulsionCell(pixelCell, globalUniform.frameId);
     return lerp(fine, coarse, smoothstep(1.0, 1.5, effectiveSize));
 }
 
-float3 applyFilmGrain(int2 pix, float3 color)
+float3 applyFilmGrain(int2 pix, float3 color, float effectiveSize, bool useGrainLds, int2 grainBaseCell)
 {
     const float intensity = saturate(finishParams.vignetteAndGrain.y);
     if (intensity <= 0.0 || all(color <= (float3)0.0))
@@ -293,11 +315,8 @@ float3 applyFilmGrain(int2 pix, float3 color)
         return max(color, (float3)0.0);
     }
 
-    const int2 frameSize = effect_getFramebufSize();
-    const float size = clamp(finishParams.vignetteAndGrain.z, 0.25, 8.0);
-    const float effectiveSize = max(1.0, size * (frameSize.y >= 256 ? float(frameSize.y) / 1080.0 : 1.0));
     const float grainChroma = saturate(finishParams.vignetteAndGrain.w);
-    const float4 emulsion = sampleFilmEmulsion(pix, effectiveSize);
+    const float4 emulsion = sampleFilmEmulsion(pix, effectiveSize, useGrainLds, grainBaseCell);
     const float3 grain = (float3)emulsion.x + emulsion.yzw * grainChroma;
 
     const float lum = getLuminance(color);
@@ -314,21 +333,85 @@ float3 applyFilmGrain(int2 pix, float3 color)
 }
 
 [numthreads(COMPUTE_EFFECT_GROUP_SIZE_X, COMPUTE_EFFECT_GROUP_SIZE_Y, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID)
+void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV_GroupThreadID,
+          uint groupIndex : SV_GroupIndex, uint3 groupID : SV_GroupID)
 {
     const int2 pix = int2(dispatchThreadID.x, dispatchThreadID.y);
+    const uint flags = (uint)round(max(finishParams.feedback0.w, 0.0));
+    const bool casActive = ((flags & 1u) != 0u && finishParams.casAndVignette.x > 0.0);
+    const bool grainActive = ((flags & 16u) != 0u && finishParams.vignetteAndGrain.y > 0.0);
+
+    const int2 frameSize = effect_getFramebufSize();
+    const float grainSize = clamp(finishParams.vignetteAndGrain.z, 0.25, 8.0);
+    const float grainEffectiveSize = max(1.0, grainSize * (frameSize.y >= 256 ? float(frameSize.y) / 1080.0 : 1.0));
+    const int2 grainBaseCell = int2(floor((float2(int2(groupID.xy) * 16) + 0.5) / grainEffectiveSize - 0.5));
+    const int2 grainMaxCell = int2(floor((float2(int2(groupID.xy) * 16 + int2(15, 15)) + 0.5) / grainEffectiveSize - 0.5)) + int2(1, 1);
+    const int2 grainSpan = grainMaxCell - grainBaseCell + int2(1, 1);
+    const bool useGrainLds = grainActive && (grainEffectiveSize >= 1.35) &&
+                             (grainSpan.x > 0 && grainSpan.y > 0 && grainSpan.x <= 14 && grainSpan.y <= 14);
+
+    const float3 centerLinear = sanitizeFinishColor(effect_loadFromSource(pix));
+    float3 centerPerceptual = (float3)0.0;
+    if (casActive)
+    {
+        centerPerceptual = sqrt(saturate(centerLinear));
+        s_casPerceptual[groupThreadID.y + 1u][groupThreadID.x + 1u] = centerPerceptual;
+        if (groupIndex < 68u)
+        {
+            uint lx;
+            uint ly;
+            if (groupIndex < 18u)
+            {
+                lx = groupIndex;
+                ly = 0u;
+            }
+            else if (groupIndex < 36u)
+            {
+                lx = groupIndex - 18u;
+                ly = 17u;
+            }
+            else if (groupIndex < 52u)
+            {
+                lx = 0u;
+                ly = (groupIndex - 36u) + 1u;
+            }
+            else
+            {
+                lx = 17u;
+                ly = (groupIndex - 52u) + 1u;
+            }
+            const int2 groupBase = int2(groupID.xy) * 16 - int2(1, 1);
+            s_casPerceptual[ly][lx] = sqrt(saturate(sanitizeFinishColor(
+                effect_loadFromSource(groupBase + int2(int(lx), int(ly))))));
+        }
+    }
+
+    if (useGrainLds)
+    {
+        const uint totalCells = uint(grainSpan.x * grainSpan.y);
+        if (groupIndex < totalCells)
+        {
+            const uint cx = groupIndex % uint(grainSpan.x);
+            const uint cy = groupIndex / uint(grainSpan.x);
+            s_grainCells[cy][cx] = sampleEmulsionCell(
+                uint2(grainBaseCell + int2(int(cx), int(cy))), globalUniform.frameId);
+        }
+    }
+
+    if (casActive || useGrainLds)
+    {
+        GroupMemoryBarrierWithGroupSync();
+    }
 
     if (!effect_isPixValid(pix))
     {
         return;
     }
 
-    float3 color = sanitizeFinishColor(effect_loadFromSource(pix));
-    const uint flags = (uint)round(max(finishParams.feedback0.w, 0.0));
-
-    if ((flags & 1u) != 0u && finishParams.casAndVignette.x > 0.0)
+    float3 color = centerLinear;
+    if (casActive)
     {
-        color = applyPerceptualCas(pix, color, finishParams.casAndVignette.x);
+        color = applyPerceptualCas(groupThreadID, centerLinear, centerPerceptual, finishParams.casAndVignette.x);
     }
 
     if ((flags & 2u) != 0u)
@@ -346,9 +429,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         color = applyGameplayFeedback(pix, color);
     }
 
-    if ((flags & 16u) != 0u && finishParams.vignetteAndGrain.y > 0.0)
+    if (grainActive)
     {
-        color = applyFilmGrain(pix, color);
+        color = applyFilmGrain(pix, color, grainEffectiveSize, useGrainLds, grainBaseCell);
     }
 
     effect_storeToTarget(sanitizeFinishColor(color), pix);

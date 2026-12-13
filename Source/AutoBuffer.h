@@ -39,7 +39,8 @@ public:
 
     void Create(VkDeviceSize size, VkBufferUsageFlags usage,
                 const std::string &debugName,
-                uint32_t frameCount = MAX_FRAMES_IN_FLIGHT);
+                uint32_t frameCount = MAX_FRAMES_IN_FLIGHT,
+                bool hostCached = false);
     void Destroy();
 
     void CopyFromStaging(VkCommandBuffer cmd, uint32_t frameIndex, VkDeviceSize size = VK_WHOLE_SIZE, VkDeviceSize offset = 0);

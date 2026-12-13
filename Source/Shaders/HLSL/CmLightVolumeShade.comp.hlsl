@@ -88,7 +88,7 @@ void main(uint3 globalInvocationID : SV_DispatchThreadID)
         uint key = 0u;
         uint key2 = 0u;
         q2RadianceCacheLookup(hit.position, hit.normalGeom, hit.cluster, dummyIdx, key, key2);
-        q2RadianceCacheCommitClaimed(cell.cacheSlot, key, key2, radiance);
+        q2RadianceCacheCommitClaimedEx(cell.cacheSlot, key, key2, radiance, q2LightVolumeIsPointDirty(hit.position, 0.25));
         packedRad = radianceCache[cell.cacheSlot].packedRadiance;
     }
 

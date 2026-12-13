@@ -31,7 +31,8 @@ public:
 
     void Init(const std::shared_ptr<MemoryAllocator> &allocator,
               VkDeviceSize size, VkBufferUsageFlags usage,
-              VkMemoryPropertyFlags properties, const char *debugName = nullptr);
+              VkMemoryPropertyFlags properties, const char *debugName = nullptr,
+              VkMemoryPropertyFlags preferredProperties = 0);
     void Destroy();
 
     void *Map();

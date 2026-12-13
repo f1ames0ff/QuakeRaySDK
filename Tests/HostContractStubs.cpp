@@ -277,6 +277,24 @@ QrResult qrSetMediumVolumes(QrInstance, uint32_t, const QrMediumVolume *)
     return QR_SUCCESS;
 }
 
+QrResult qrSpawnLiquidSplash(QrInstance, const QrLiquidSplashInfo *)
+{
+    return QR_SUCCESS;
+}
+
+QrResult qrAddLiquidWaveImpulse(QrInstance, const QrLiquidWaveImpulseInfo *)
+{
+    return QR_SUCCESS;
+}
+
+uint32_t qrBuildLiquidSplashBursts(const QrLiquidSplashInfo *,
+                                   const QrFloat3D *,
+                                   uint32_t,
+                                   QrParticleBurstInfo *)
+{
+    return 0u;
+}
+
 QrResult qrSetHdrDisplay(QrInstance, const QrHdrDisplayInfo *pInfo)
 {
     return pInfo == nullptr ? QR_WRONG_ARGUMENT : QR_SUCCESS;

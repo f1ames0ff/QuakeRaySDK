@@ -186,6 +186,11 @@ QrFloat3D SpatialFrame::Point(const QrFloat3D &value) const
     } };
 }
 
+QrFloat3D SpatialFrame::SceneUpInHost() const
+{
+    return { { sceneToHost[0][1], sceneToHost[1][1], sceneToHost[2][1] } };
+}
+
 QrFloat3D SpatialFrame::Direction(const QrFloat3D &value) const
 {
     return { {
@@ -331,6 +336,15 @@ QrSurfaceStainInfo SpatialFrame::SurfaceStain(const QrSurfaceStainInfo &value) c
     QrSurfaceStainInfo result = value;
     result.position = Point(value.position);
     result.normal = Direction(value.normal);
+    result.velocity = Point(value.velocity);
+    result.radius = Length(value.radius);
+    return result;
+}
+
+QrLiquidWaveImpulseInfo SpatialFrame::LiquidWaveImpulse(const QrLiquidWaveImpulseInfo &value) const
+{
+    QrLiquidWaveImpulseInfo result = value;
+    result.position = Point(value.position);
     result.velocity = Point(value.velocity);
     result.radius = Length(value.radius);
     return result;

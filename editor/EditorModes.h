@@ -28,6 +28,8 @@ enum class EditorWorkspaceMode : uint8_t
     Material = 0,
     Light = 1,
     Effects = 2,
+    Physics = 3,
+    Decorations = 4,
 };
 
 // Unified tab indices inside the Effects & VFX workspace mode.
@@ -123,6 +125,11 @@ inline EditorInitialTabResolution ResolveEditorInitialTab(std::string_view tabNa
         { "EffectsGlobal", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::PostFx) },
         { "PostFX", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::PostFx) },
         { "Post-FX", EditorWorkspaceMode::Effects, static_cast<int32_t>(EditorEffectsTab::PostFx) },
+        { "Physics", EditorWorkspaceMode::Physics, 0 },
+        { "Dismember", EditorWorkspaceMode::Physics, 0 },
+        { "Decorations", EditorWorkspaceMode::Decorations, 0 },
+        { "Props", EditorWorkspaceMode::Decorations, 0 },
+        { "ModelsLayer", EditorWorkspaceMode::Decorations, 0 },
     };
 
     for (const InitialTabSpec &spec : kSpecs)

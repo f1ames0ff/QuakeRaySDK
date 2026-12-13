@@ -16,6 +16,7 @@ concurrency:
 
 env:
   NVRHI_COMMIT: d0c8e30d5f8d58c3b838b06aa1d8d0a912bea076
+  JOLT_COMMIT: a63aa3b8e24cf95f3fab2613f9a3015b164ef62c
   VULKAN_HEADERS_TAG: vulkan-sdk-1.4.328.0
   QR_DXC_VERSION: v1.9.2609
   QR_DXC_ASSET: linux_dxc_2026_09_28.x86_x64.tar.gz
@@ -54,19 +55,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build clang clang-tidy cppcheck ccache \
-            glslang-tools libvulkan-dev libx11-dev \
+            glslang-tools libvulkan-dev libx11-dev libopenal-dev \
             python3 python3-pip curl unzip tar ca-certificates
           python3 -m pip install --break-system-packages --only-binary :all: \
             ruff==0.17.6 lizard==1.26.1 pygments==2.21.0 pathspec==1.1.1
 
-      - name: Cache pinned Vulkan headers, NVRHI, and Linux DXC
+      - name: Cache pinned Vulkan headers, NVRHI, JoltPhysics, and Linux DXC
         id: sdk-deps-cache
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/sdk-deps
-          key: sdk-deps-linux-${{ env.VULKAN_HEADERS_TAG }}-${{ env.NVRHI_COMMIT }}-${{ env.QR_DXC_VERSION }}
+          key: sdk-deps-linux-${{ env.VULKAN_HEADERS_TAG }}-${{ env.NVRHI_COMMIT }}-${{ env.JOLT_COMMIT }}-${{ env.QR_DXC_VERSION }}
 
-      - name: Install pinned Vulkan headers, NVRHI, and Linux DXC
+      - name: Install pinned Vulkan headers, NVRHI, JoltPhysics, and Linux DXC
         shell: bash
         run: |
           set -euo pipefail
@@ -76,9 +77,10 @@ jobs:
           if [ "${{ steps.sdk-deps-cache.outputs.cache-hit }}" != "true" ] || \
              [ ! -x "$dxc_bin" ] || \
              [ ! -f "$deps/nvrhi/CMakeLists.txt" ] || \
+             [ ! -f "$deps/jolt/Build/CMakeLists.txt" ] || \
              [ ! -f "$deps/vulkan-headers/include/vulkan/vulkan.hpp" ]; then
             rm -rf "$deps"
-            mkdir -p "$deps/vulkan-headers" "$deps/nvrhi" "$deps/dxc"
+            mkdir -p "$deps/vulkan-headers" "$deps/nvrhi" "$deps/jolt" "$deps/dxc"
 
             curl --proto '=https' --tlsv1.2 --location --fail --silent --show-error --retry 3 \
               "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/${VULKAN_HEADERS_TAG}.tar.gz" \
@@ -90,6 +92,11 @@ jobs:
             git -C "$deps/nvrhi" fetch --depth=1 origin "$NVRHI_COMMIT"
             git -C "$deps/nvrhi" checkout --force FETCH_HEAD
             git -C "$deps/nvrhi" apply "$GITHUB_WORKSPACE/cmake/nvrhi-max-binding-layouts.patch"
+
+            git init -q "$deps/jolt"
+            git -C "$deps/jolt" remote add origin https://github.com/jrouwe/JoltPhysics.git
+            git -C "$deps/jolt" fetch --depth=1 origin "$JOLT_COMMIT"
+            git -C "$deps/jolt" checkout --force FETCH_HEAD
 
             curl --proto '=https' --tlsv1.2 --location --fail --silent --show-error --retry 3 \
               "https://github.com/microsoft/DirectXShaderCompiler/releases/download/${QR_DXC_VERSION}/${QR_DXC_ASSET}" \
@@ -107,6 +114,7 @@ jobs:
 
           echo "VULKAN_HEADERS_DIR=$deps/vulkan-headers/include" >> "$GITHUB_ENV"
           echo "QR_NVRHI_DIR=$deps/nvrhi" >> "$GITHUB_ENV"
+          echo "QR_JOLT_DIR=$deps/jolt" >> "$GITHUB_ENV"
           echo "QR_DXC=$dxc_bin" >> "$GITHUB_ENV"
           echo "$deps/dxc/bin" >> "$GITHUB_PATH"
 
@@ -154,8 +162,13 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DVulkan_INCLUDE_DIR="$VULKAN_HEADERS_DIR" \
             -DQR_NVRHI_SOURCE_DIR="$QR_NVRHI_DIR" \
+            -DQR_JOLT_SOURCE_DIR="$QR_JOLT_DIR" \
             -DQR_FFX_VK_SO="$PWD/build/quality/ffx/libamd_fidelityfx_vk.so" \
             -DQR_DXC="$QR_DXC" \
+            -DQR_BUILD_AUDIO=ON \
+            -DQR_BUILD_DISMEMBER=ON \
+            -DQR_BUILD_PHYSICS=ON \
+            -DQR_BUILD_EDITOR=ON \
             -DQR_BUILD_TESTS=ON \
             -DQR_ENABLE_SANITIZERS=ON
           cmake --build build/quality --parallel 4

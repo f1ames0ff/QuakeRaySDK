@@ -1,0 +1,204 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+
+#ifndef QR_PHYSICS_INTERNAL_HPP
+#define QR_PHYSICS_INTERNAL_HPP
+
+#include <qray/physics.h>
+
+#include <Jolt/Jolt.h>
+#include <Jolt/Core/Factory.h>
+#include <Jolt/Core/JobSystemThreadPool.h>
+#include <Jolt/Core/TempAllocator.h>
+#include <Jolt/Geometry/AABox.h>
+#include <Jolt/Physics/Body/BodyActivationListener.h>
+#include <Jolt/Physics/Body/BodyCreationSettings.h>
+#include <Jolt/Physics/Body/BodyInterface.h>
+#include <Jolt/Physics/Collision/BroadPhase/BroadPhaseLayer.h>
+#include <Jolt/Physics/Collision/ObjectLayer.h>
+#include <Jolt/Physics/PhysicsSettings.h>
+#include <Jolt/Physics/PhysicsSystem.h>
+
+#include <algorithm>
+#include <memory>
+
+namespace qr_phys
+{
+
+namespace Tuning
+{
+/* Game-feel tuning for ragdolls and dismembered chunks. */
+constexpr float kExplosionImpulseScale = 2.0f;
+constexpr float kHitAngularImpulseScale = 2.0f;
+constexpr float kJointFrictionScale = 0.071875f;
+constexpr float kJointAngleScale = 2.0f;
+constexpr float kRagdollLinearDamping = 0.25f;
+constexpr float kRagdollAngularDamping = 1.0f;
+} // namespace Tuning
+
+namespace Layers
+{
+static constexpr JPH::ObjectLayer NON_MOVING = 0;
+static constexpr JPH::ObjectLayer KINEMATIC_BRUSH = 1;
+static constexpr JPH::ObjectLayer RAGDOLL = 2;
+static constexpr JPH::ObjectLayer CHUNKS = 3; /* Phase 2 dismembered chunk layer */
+static constexpr JPH::ObjectLayer NUM_LAYERS = 4;
+} // namespace Layers
+
+namespace BroadPhaseLayers
+{
+static constexpr JPH::BroadPhaseLayer NON_MOVING (0);
+static constexpr JPH::BroadPhaseLayer MOVING (1);
+static constexpr JPH::uint NUM_LAYERS = 2;
+} // namespace BroadPhaseLayers
+
+struct PhysicsWorldState
+{
+	bool                               initialized = false;
+	qr_physics_config_t                config {};
+	float                              meters_per_unit = QR_PHYSICS_DEFAULT_METERS_PER_UNIT;
+	float                              units_per_meter = 1.0f / QR_PHYSICS_DEFAULT_METERS_PER_UNIT;
+	std::unique_ptr<JPH::TempAllocatorImpl> temp_allocator;
+	std::unique_ptr<JPH::JobSystemThreadPool> job_system;
+	std::unique_ptr<JPH::PhysicsSystem> physics_system;
+	JPH::BodyID                        world_body_id;
+	double                             time_accum = 0.0;
+};
+
+struct RagdollEnvContact
+{
+	int      entnum = -1;
+	uint32_t rag_body_raw = 0u;
+	uint32_t other_body_raw = 0u;
+	float    normal_into_rag[3] {};
+	float    penetration_m = 0.0f;
+	bool     other_is_kinematic = false;
+	bool     other_is_moving = false;
+};
+
+PhysicsWorldState &GetWorldState ();
+
+inline float MetersPerUnit ()
+{
+	return GetWorldState ().meters_per_unit;
+}
+
+inline float UnitsPerMeter ()
+{
+	return GetWorldState ().units_per_meter;
+}
+
+inline float EvalWeaponImpulseScale (int weapon_class)
+{
+	const qr_physics_config_t &cfg = GetWorldState ().config;
+	return cfg.weapon_impulse_scale ? cfg.weapon_impulse_scale (weapon_class, cfg.user_data) : 1.0f;
+}
+
+inline int EvalSeverCount (int weapon_class, float damage, uint32_t cut_seed, int is_large, int has_quad,
+                           int remaining_parts)
+{
+	const qr_physics_config_t &cfg = GetWorldState ().config;
+	if (cfg.compute_sever_count)
+	{
+		return cfg.compute_sever_count (weapon_class, damage, cut_seed, is_large, has_quad, remaining_parts,
+		                                cfg.user_data);
+	}
+	(void)weapon_class;
+	(void)cut_seed;
+	if (remaining_parts <= 0)
+		return 0;
+	if (is_large)
+		return (damage >= 20.0f) ? 1 : 0;
+	const float eff = damage * (has_quad ? 2.0f : 1.0f);
+	if (eff >= 90.0f)
+		return std::min (remaining_parts, 3);
+	if (eff >= 45.0f)
+		return std::min (remaining_parts, 2);
+	return 1;
+}
+
+inline uint32_t EvalHitFlags (int weapon_class, float damage, int has_quad)
+{
+	const qr_physics_config_t &cfg = GetWorldState ().config;
+	if (cfg.classify_hit)
+		return cfg.classify_hit (weapon_class, damage, has_quad, cfg.user_data);
+	uint32_t flags = QR_PHYSICS_HIT_WALL_PIN;
+	if ((has_quad != 0 && damage >= 20.0f) || damage >= 35.0f)
+		flags |= QR_PHYSICS_HIT_HEAVY_SEVER;
+	return flags;
+}
+bool               WorldInternal_BoxTouchesKinematicBrush (const JPH::AABox &box);
+void               RagdollInternal_ClearAll ();
+void               RagdollInternal_WakeInBox (const JPH::AABox &box);
+void               RagdollInternal_AdvanceAges (float dt);
+void               RagdollInternal_ApplyLiquidForces (float dt);
+uint32_t           RagdollInternal_CountActive (uint32_t *out_awake, uint32_t *out_sleeping);
+void               RagdollInternal_BeginSubstepContacts ();
+void               RagdollInternal_RecordEnvContact (const RagdollEnvContact &c);
+void               RagdollInternal_EvaluateCrushes ();
+void               RagdollInternal_PreStepWallPins (float dt);
+void               RagdollInternal_PostStepWallPins ();
+void               RagdollInternal_ApplyBlast (const qr_physics_explosion_desc_t *desc,
+                                               qr_physics_explosion_out_t *out, int *io_retired_count);
+int                RagdollInternal_Raycast (const float start_qu[3], const float end_qu[3], int *out_entnum,
+                                            float out_hit_pos_qu[3]);
+int                RagdollInternal_Sweep (const float start_qu[3], const float end_qu[3], float radius_qu,
+                                          int ignore_entnum, int *out_entnum, float out_hit_pos_qu[3],
+                                          float out_hit_normal[3], float *out_fraction);
+int                RagdollInternal_ApplyHitRay (const qr_physics_hit_ray_desc_t *desc,
+                                                qr_physics_hit_ray_out_t *out);
+void               RagdollInternal_EvalPoseSkinMats (const qr_rig_t &rig, int p1, int p2, float blend,
+                                                     const float ent_mat12[12], float *out_world_mats,
+                                                     float *out_skin_mats);
+
+struct ChunkSpawnReq
+{
+	const qr_cut_piece_t       *piece = nullptr;
+	const float                *skin_mats12 = nullptr;
+	uint32_t                    num_bones = 0u;
+	const void                 *model_key = nullptr;
+	int                         skinnum = 0;
+	float                       mass_kg = 5.0f;
+	const float                *base_vel_qu = nullptr;
+	const qr_ragdoll_impulse_t *imp = nullptr;
+	float                       impulse_scale = 1.0f;
+	bool                        is_weapon_prop = false;
+	bool                        is_heavy_remnant = false;
+	bool                        wall_pinned = false;
+};
+
+struct ChunkRawImpact
+{
+	uint32_t body_raw = 0u;
+	float    pos_qu[3] {};
+	float    speed_m_s = 0.0f;
+};
+
+void               ChunksInternal_ClearAll ();
+void               ChunksInternal_WakeInBox (const JPH::AABox &box, uint64_t wake_gen);
+void               ChunksInternal_BeginSubstepContacts ();
+void               ChunksInternal_RecordImpact (const ChunkRawImpact &c);
+void               ChunksInternal_EvaluateImpacts ();
+void               ChunksInternal_ApplyLiquidForces (float dt);
+uint32_t           ChunksInternal_CountDynamic ();
+uint32_t           ChunksInternal_CountActive (uint32_t *out_sleeping);
+void               ChunksInternal_ApplyBlast (const float pos_qu[3], float radius_qu, float damage);
+int                ChunksInternal_SpawnPiece (const ChunkSpawnReq &req);
+
+} // namespace qr_phys
+
+#endif // QR_PHYSICS_INTERNAL_HPP

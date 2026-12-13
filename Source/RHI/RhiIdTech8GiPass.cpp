@@ -63,7 +63,7 @@ constexpr FramebufferImageIndex kGiInputImages[RhiIdTech8GiPass::FB_INPUT_COUNT]
 };
 
 constexpr uint32_t kSsdoSrvSlots[] = { 0u, 1u, 3u, 5u, 8u, 9u, 10u, 11u, 12u, 13u, 14u };
-constexpr uint32_t kSsdoExclusiveSrvSlots[] = { 8u, 10u, 14u };
+constexpr uint32_t kSsdoExclusiveSrvSlots[] = { 10u, 14u };
 
 void LogMessage(const RhiIdTech8GiPass::PrintFunction &print, const char *pMessage)
 {
@@ -874,7 +874,8 @@ bool RhiIdTech8GiPass::EnsureSsdoTargets(uint32_t width, uint32_t height)
         return true;
     }
 
-    ssdoRaw = CreateOwnedTexture(width, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 ssdo raw");
+    const uint32_t ssdoRawW = std::max((width + 1u) / 2u, 1u);
+    ssdoRaw = CreateOwnedTexture(ssdoRawW, height, 1u, nvrhi::Format::RGBA16_FLOAT, "IdTech8 ssdo raw");
     for (uint32_t p = 0; p < 2; p++)
     {
         ssdoHistory[p] = CreateOwnedTexture(
@@ -1458,6 +1459,8 @@ void RhiIdTech8GiPass::DispatchSsdoPasses(nvrhi::ICommandList *pCommandList, uin
         return;
     }
 
+    const uint32_t traceW = (width + 1u) / 2u;
+    const uint32_t gxTrace = (traceW + 7u) / 8u;
     const uint32_t gx = (width + 7u) / 8u;
     const uint32_t gy = (height + 7u) / 8u;
 
@@ -1468,7 +1471,7 @@ void RhiIdTech8GiPass::DispatchSsdoPasses(nvrhi::ICommandList *pCommandList, uin
         state.addBindingSet(ssdoTraceSet[frameIndex]);
         state.addBindingSet(target.uniformSet);
         pCommandList->setComputeState(state);
-        pCommandList->dispatch(gx, gy, 1u);
+        pCommandList->dispatch(gxTrace, gy, 1u);
     }
     timers.End(pCommandList, rhi::IDTECH8_TIMER_SSDO_TRACE);
 

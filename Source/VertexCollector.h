@@ -17,13 +17,17 @@
 
 #pragma once
 
+#include <array>
+#include <memory>
 #include <span>
 #include <vector>
 
 #include "Buffer.h"
 #include "Common.h"
+#include "Generated/ShaderCommonC.h"
 #include "GeomInfoManager.h"
 #include "IMaterialDependency.h"
+#include "LiquidWaveMesh.h"
 #include "Material.h"
 #include "RHI/DynamicDirtyAabb.h"
 #include "VertexCollectorFilter.h"
@@ -49,6 +53,13 @@ public:
         const std::shared_ptr<const VertexCollector> &src,
         const std::shared_ptr<MemoryAllocator> &allocator);
 
+    explicit VertexCollector(
+        HostMemoryTestTag,
+        VertexCollectorFilterTypeFlags filters,
+        std::shared_ptr<GeomInfoManager> geomInfoManager,
+        uint32_t maxVertexCount = 262144,
+        uint32_t maxIndexCount = 262144);
+
     ~VertexCollector() override;
 
     VertexCollector(const VertexCollector& other) = delete;
@@ -58,9 +69,37 @@ public:
 
 
     void BeginCollecting(bool isStatic);
+    static ShGeometryInstance BuildGeometryInstance(
+        const QrGeometryUploadInfo &info,
+        VertexCollectorFilterTypeFlags geomFlags,
+        std::span<const MaterialTextures, 3> materials,
+        uint32_t baseVertexIndex,
+        uint32_t baseIndexIndex,
+        uint32_t vertexCount,
+        uint32_t indexCount);
     uint32_t AddGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
-                         std::span<MaterialTextures, 3> materials,
+                         std::span<const MaterialTextures, 3> materials,
                          bool waterNormalsPreSmoothed = false);
+    static bool ShouldTrackLocalBounds(VertexCollectorFilterTypeFlags geomFlags) noexcept;
+    bool TryReserveDynamicGeometry(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        const rhi::DynamicDirtyLocalBounds *precomputedBounds,
+        DynamicGeometryReservation &outReservation);
+    void PopulateDynamicGeometry(
+        uint32_t frameIndex,
+        const QrGeometryUploadInfo &info,
+        std::span<const MaterialTextures, 3> materials,
+        const DynamicGeometryReservation &reservation,
+        bool waterNormalsPreSmoothed = false);
+    uint32_t AddStaticLiquidGeometry(uint32_t frameIndex, const QrGeometryUploadInfo &info,
+                                     std::span<const MaterialTextures, 3> materials,
+                                     LiquidWaveGeomSlotMeta &outSlotMeta);
+    void SetLiquidWaveBuildResult(LiquidWaveBuildResult &&result);
+    const LiquidWaveBuildResult &GetLiquidWaveBuildResult() const { return liquidWaveBuildResult; }
+    bool TryGetLiquidWaveGeomSlot(VertexCollectorFilterTypeFlags filter,
+                                  uint32_t filterGeomIndex,
+                                  LiquidWaveGeomSlotMeta &outMeta) const;
     void EndCollecting();
 
 
@@ -111,6 +150,9 @@ public:
         float model[16];
     };
     std::vector<GeometryDrawInfo> GetGeometryDrawInfos() const;
+    void GetDrawInfosByFilterMask(VertexCollectorFilterTypeFlags filterMask,
+                                  std::vector<GeometryDrawInfo> &outResult) const;
+    uint64_t GetNonMovableGeneration() const { return nonMovableGeneration; }
 
 
     const std::vector<uint32_t> &GetPrimitiveCounts(VertexCollectorFilterTypeFlags filter) const;
@@ -130,6 +172,22 @@ public:
 private:
     void InitStagingBuffers(const std::shared_ptr<MemoryAllocator> &allocator);
 
+    uint32_t FinalizeStaticGeometryUpload(uint32_t frameIndex,
+                                          const QrGeometryUploadInfo &info,
+                                          std::span<const MaterialTextures, 3> materials,
+                                          bool waterNormalsPreSmoothed,
+                                          uint32_t ringCount,
+                                          LiquidWaveGeomSlotMeta *outSlotMeta);
+    void RegisterLiquidWaveGeomSlot(VertexCollectorFilterTypeFlags geomFlags,
+                                    uint32_t localIndex,
+                                    uint32_t vertIndex,
+                                    uint32_t ringStride,
+                                    LiquidWaveGeomSlotMeta *outSlotMeta);
+    uint32_t GetLiquidWaveRingStride(uint32_t globalVertIndex, uint32_t &outRingCount) const;
+    void UpdateTexCoordRing(uint32_t dstVertIndex,
+                            const QrUpdateTexCoordsInfo &texCoordsInfo,
+                            uint32_t geomFlags);
+
     void CopyDataToStaging(const QrGeometryUploadInfo &info, uint32_t vertIndex, bool waterNormalsPreSmoothed = false);
     void RecordLocalBounds(VertexCollectorFilterTypeFlags geomFlags, const QrGeometryUploadInfo &info, uint32_t vertIndex);
 
@@ -138,10 +196,36 @@ private:
     bool CopyTransformsFromStaging(VkCommandBuffer cmd);
 
     void AddMaterialDependency(uint32_t simpleIndex, uint32_t layer, uint32_t materialIndex);
+    void TrackStaticMaterialDependencies(uint32_t simpleIndex,
+                                         const QrGeometryUploadInfo &info,
+                                         std::span<const MaterialTextures, 3> materials,
+                                         uint32_t transformIndex);
 
     void InitFilters(VertexCollectorFilterTypeFlags flags);
 
     void AddFilter(VertexCollectorFilterTypeFlags filterGroup);
+    VertexCollectorFilter *GetFilterByFlags(VertexCollectorFilterTypeFlags type) const noexcept;
+    struct PreparedReservationSlice
+    {
+        DynamicGeometryReservation reservation = {};
+        uint32_t nextVertexCount = 0;
+        uint32_t nextIndexCount = 0;
+        uint32_t primitiveCount = 0;
+        uint32_t ringStride = 0;
+    };
+    bool TryPrepareGeometrySlice(
+        const VertexCollectorFilter *filter,
+        VertexCollectorFilterTypeFlags geomFlags,
+        const QrGeometryUploadInfo &info,
+        PreparedReservationSlice &outSlice,
+        uint32_t ringCount = 1u) const noexcept;
+    void CommitPreparedGeometrySlice(const PreparedReservationSlice &slice) noexcept;
+    void BuildAsGeometryDescriptor(
+        VertexCollectorFilterTypeFlags geomFlags,
+        const QrGeometryUploadInfo &info,
+        const DynamicGeometryReservation &reservation,
+        VkAccelerationStructureGeometryKHR &outGeom,
+        VkAccelerationStructureBuildRangeInfoKHR &outRange) const noexcept;
     uint32_t PushGeometry(VertexCollectorFilterTypeFlags type, const VkAccelerationStructureGeometryKHR &geom);
     void PushPrimitiveCount(VertexCollectorFilterTypeFlags type, uint32_t primCount);
     void PushRangeInfo(VertexCollectorFilterTypeFlags type, const VkAccelerationStructureBuildRangeInfoKHR &rangeInfo);
@@ -180,8 +264,19 @@ private:
     uint32_t *mappedIndexData;
     VkTransformMatrixKHR *mappedTransformData;
 
+    VkDeviceSize vertexBufferByteSize = 0;
+    VkDeviceSize indexBufferByteSize = 0;
+    VkDeviceAddress vertexBufferBaseAddress = 0;
+    VkDeviceAddress indexBufferBaseAddress = 0;
+    VkDeviceAddress transformsBufferBaseAddress = 0;
+
+    std::unique_ptr<ShVertex[]> hostVertices;
+    std::unique_ptr<uint32_t[]> hostIndices;
+    std::unique_ptr<VkTransformMatrixKHR[]> hostTransforms;
+
     rgl::unordered_map<uint32_t, std::vector<MaterialRef>> materialDependencies;
     rgl::unordered_map<VertexCollectorFilterTypeFlags, std::shared_ptr<VertexCollectorFilter>> filters;
+    std::array<VertexCollectorFilter *, MAX_TOP_LEVEL_INSTANCE_COUNT> filtersById{};
 
     struct LocalBoundsEntry
     {
@@ -193,6 +288,10 @@ private:
     rgl::unordered_map<uint32_t, uint32_t> simpleIndexToTransformIndex;
     std::vector<TexCoordUpdateRange> pendingTexCoordUpdates;
     std::vector<LocalBoundsEntry> localBounds;
+    LiquidWaveBuildResult liquidWaveBuildResult;
+    rgl::unordered_map<uint64_t, LiquidWaveGeomSlotMeta> liquidWaveGeomSlots;
+    rgl::unordered_map<uint32_t, uint32_t> liquidWaveBaseToStride;
+    uint64_t nonMovableGeneration = 0;
 };
 
 }

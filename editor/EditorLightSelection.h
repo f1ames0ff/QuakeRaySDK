@@ -287,6 +287,8 @@ std::string EditorLightModelBaseName(std::string_view name);
 std::vector<std::string> DefaultEditorLightModels();
 std::vector<std::string> ParseEditorLightModelList(std::string_view text);
 std::string FormatEditorLightModelList(const std::vector<std::string> &models);
+bool EditorModelPathMatchesLightModelList(std::string_view modelPath,
+                                          const std::vector<std::string> &models);
 bool EditorAliasMatchesLightModelList(const EditorAliasInstance &inst,
                                       const std::vector<std::string> &models);
 const EditorAliasInstance *FindAttachedAliasInstanceForLight(const EditorScene &scene,

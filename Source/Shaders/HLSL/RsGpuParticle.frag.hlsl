@@ -24,6 +24,7 @@
 #include "ShaderCommonHLSLFunc.hlsli"
 #include "Exposure.hlsli"
 #include "Q2Asvgf.hlsli"
+#include "LiquidOptics.hlsli"
 #include "Smoke.hlsli"
 #include "LightVolumeGpu.hlsli"
 #include "TransparencyFroxels.hlsli"
@@ -31,6 +32,7 @@
 
 [[vk::binding(0, 8)]] Texture2D<uint4>  giDiffuseTex;
 [[vk::binding(1, 8)]] Texture2D<float4> ssdoTex;
+[[vk::binding(2, 8)]] Texture2D<float4> preFinalTex;
 
 struct GpuParticleDrawPush_BT
 {
@@ -48,24 +50,185 @@ struct RsGpuParticleFragOutput
     [[vk::location(1)]] float4 outScreenEmission : SV_Target1;
 };
 
-void evalParticleHdrGains(const float emission, const float coreHotness, const float sceneExposure,
-                          out float outAdditiveGain, out float outSurfaceEmisGain)
+void evalParticleHdrGains(const float emission, const float coreHotness, const float coreWhiteness,
+                          const float sceneExposure, out float outAdditiveGain, out float outSurfaceEmisGain)
 {
     const float overbright = max(emission - 6.0, 0.0);
     const float haloCurve  = 0.55 + emission * 0.38 + overbright * overbright * 0.045;
-    const float coreBoost  = 1.0 + coreHotness * (0.55 + overbright * 0.24);
+    const float coreBoost  = 1.0 + coreHotness * coreWhiteness * (0.55 + overbright * 0.24);
     outAdditiveGain        = haloCurve * coreBoost * sceneExposure;
     outSurfaceEmisGain     = (emission * 0.38 + overbright * overbright * 0.045) * sceneExposure;
 }
 
+float3 evalParticleFallbackAmbient(const float3 worldPos, const float3 shNormal,
+                                   const float2 fragXY, const float ambientScale)
+{
+    if (globalUniform.lightVolumeParams.x > 0.5)
+    {
+        float lvSh[4][3];
+        if (q2SampleLightVolumeShChebyshev(worldPos, lvSh))
+        {
+            return (q2EvalLightVolumeShIrradiance(lvSh, shNormal) / M_PI) * ambientScale;
+        }
+    }
+    else if (globalUniform.finalGatherParams.x == 0u)
+    {
+        const int2 cbPix = getCheckerboardPix(int2(fragXY));
+        const int2 lfMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - 1, (int2)0);
+        const int2 lfPix = clamp(cbPix / Q2_GRAD_DWN, (int2)0, lfMax);
+
+        Q2SH lf;
+        lf.shY  = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
+        lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
+        return q2SHToIrradiance(lf, shNormal) * ambientScale;
+    }
+    return (float3)0.0;
+}
+
+void sampleParticleSurfaceIrradiance(const int2 pix, const float3 fallbackAmbient,
+                                     const float refDist, const float fadeStart, const float maxDistErr,
+                                     out float outSurfW, out float3 outSurfDirect, out float3 outSurfIndirect)
+{
+    outSurfW = 0.0;
+    outSurfDirect = (float3)0.0;
+    outSurfIndirect = fallbackAmbient;
+
+    uint dwW = 0u, dwH = 0u;
+    framebufDepthWorld_Sampled.GetDimensions(dwW, dwH);
+    if (dwW <= 1u || dwH <= 1u)
+    {
+        return;
+    }
+
+    const int2 cbPix = getCheckerboardPix(pix);
+    const float sceneDistHere = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r);
+    const float surfDistErr = abs(sceneDistHere - refDist);
+    if (sceneDistHere > globalUniform.rayLength || surfDistErr >= maxDistErr)
+    {
+        return;
+    }
+
+    outSurfW = 1.0 - smoothstep(fadeStart, maxDistErr, surfDistErr);
+    outSurfDirect = q2UnpackRGBE(framebufQ2AtrousPongHF_Sampled.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
+
+    uint giW = 0u, giH = 0u;
+    giDiffuseTex.GetDimensions(giW, giH);
+    if (giW > 1u && giH > 1u && globalUniform.finalGatherParams.x != 0u)
+    {
+        outSurfIndirect = max(decodeE5B9G9R9(giDiffuseTex.Load(int3(pix, 0)).r), (float3)0.0);
+    }
+    uint ssdoW = 0u, ssdoH = 0u;
+    ssdoTex.GetDimensions(ssdoW, ssdoH);
+    if (ssdoW > 1u && ssdoH > 1u && globalUniform.ssdoParams.x > 0.5)
+    {
+        const float effVis = lerp(1.0, saturate(ssdoTex.Load(int3(pix, 0)).w), saturate(globalUniform.ssdoParams.y));
+        outSurfIndirect *= effVis;
+    }
+}
+
+float3 evalLiquidBloodMaterial(
+    const float3 baseRgb, const float2 inUv, const float3 inLit, const float3 inNormal,
+    const float3 inWorldPos, const float4 inLiquidInfo, const float2 fragXY)
+{
+    const float2 q = inUv * 2.0 - 1.0;
+    const float r2 = saturate(dot(q, q));
+    const float domeHeight = saturate(1.0 - 0.40 * r2);
+    const float3 V = safeNormalize(globalUniform.cameraPosition.xyz - inWorldPos);
+    const float3 camRight = getColumn(globalUniform.invView, 0).xyz;
+    const float3 camUp = getColumn(globalUniform.invView, 1).xyz;
+    const bool isResting = inLiquidInfo.x > 0.5;
+    const float lifeFrac = saturate(inLiquidInfo.y);
+    const float anchorCamDist = inLiquidInfo.z;
+
+    float3 N_drop;
+    if (isResting)
+    {
+        const float3 surfN = safeNormalize(inNormal);
+        N_drop = safeNormalize(surfN + (camRight * q.x + camUp * q.y) * 0.34);
+    }
+    else
+    {
+        const float2 domeXY = clamp(q * 0.72, -0.78, 0.78);
+        const float domeZ = sqrt(max(1.0 - dot(domeXY, domeXY), 0.14));
+        N_drop = safeNormalize(V * domeZ + camRight * domeXY.x + camUp * domeXY.y);
+    }
+    N_drop = safeNormalize(N_drop + V * max(0.0, 0.05 - dot(N_drop, V)));
+
+    const float3 fallbackAmbient = max(evalParticleFallbackAmbient(inWorldPos, N_drop, fragXY, 0.35), (float3)0.0);
+    const float3 worldUp = dot(globalUniform.worldUpVector.xyz, globalUniform.worldUpVector.xyz) > 0.25
+        ? safeNormalize(globalUniform.worldUpVector.xyz)
+        : float3(0.0, 0.0, 1.0);
+    const float hemiShade = isResting ? 1.0 : lerp(0.60, 1.15, 0.5 + 0.5 * dot(N_drop, worldUp));
+    float3 airIrr = max(inLit * hemiShade + fallbackAmbient, (float3)0.0);
+
+    if (globalUniform.transparencyFroxelParams.x != 0u)
+    {
+        float3 froxelIrr;
+        float froxelFade;
+        if (q2SampleTransparencyFroxel(inWorldPos, N_drop, froxelIrr, froxelFade))
+        {
+            if (globalUniform.transparencyFroxelParams.x == 2u)
+            {
+                airIrr = max(airIrr + float3(0.0, 10.0, 0.0), (float3)0.0);
+            }
+            else
+            {
+                const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
+                const float3 froxelLit = max((froxelIrr / M_PI) * 0.45, (float3)0.0);
+                airIrr = max(lerp(airIrr, froxelLit, froxelBlend), (float3)0.0);
+            }
+        }
+    }
+
+    const int2 pix = int2(fragXY);
+    float3 totalIrr = airIrr;
+    if (globalUniform.transparencyFroxelParams.x != 2u)
+    {
+        float surfW = 0.0;
+        float3 surfDirect = (float3)0.0;
+        float3 surfIndirect = fallbackAmbient;
+        const float refDist = isResting ? anchorCamDist : length(inWorldPos - globalUniform.cameraPosition.xyz);
+        sampleParticleSurfaceIrradiance(
+            pix, fallbackAmbient, refDist,
+            isResting ? 0.18 : 0.06,
+            isResting ? 0.45 : 0.16,
+            surfW, surfDirect, surfIndirect);
+        if (surfW > 0.0)
+        {
+            const float3 surfIrr = max(surfDirect + surfIndirect, (float3)0.0);
+            totalIrr = max(lerp(airIrr, surfIrr, surfW), (float3)0.0);
+        }
+    }
+
+    float3 bgRgb = (float3)0.0;
+    uint pfW = 0u, pfH = 0u;
+    preFinalTex.GetDimensions(pfW, pfH);
+    if (pfW > 1u && pfH > 1u)
+    {
+        const int2 pfPix = clamp(pix, (int2)0, int2(int(pfW) - 1, int(pfH) - 1));
+        bgRgb = max(preFinalTex.Load(int3(pfPix, 0)).rgb, (float3)0.0);
+    }
+
+    const float3 sigma = liquidSigmaForKind(LIQUID_KIND_BLOOD);
+    const float opticalDepth = isResting
+        ? lerp(0.55, 1.05, domeHeight)
+        : lerp(0.45, 0.90, domeHeight);
+    const float3 transmittance = exp(-sigma * opticalDepth);
+    const float dryDarken = isResting ? lerp(1.0, 0.35, smoothstep(0.15, 0.90, lifeFrac)) : 1.0;
+    const float scatterWeight = (isResting ? 0.42 : 0.50) * dryDarken;
+    const float3 scatterRgb = baseRgb * totalIrr * (scatterWeight * (1.0 - transmittance.r));
+    return bgRgb * transmittance + scatterRgb;
+}
+
 RsGpuParticleFragOutput main(
-    [[vk::location(0)]] float4 inColor     : COLOR0,
-    [[vk::location(1)]] float2 inUv        : TEXCOORD0,
-    [[vk::location(2)]] float3 inLit       : TEXCOORD1,
-    [[vk::location(3)]] float3 inNormal    : TEXCOORD2,
-    [[vk::location(4)]] float4 inMeta      : TEXCOORD3,
-    [[vk::location(5)]] float3 inWorldPos  : TEXCOORD4,
-    [[vk::location(6)]] float2 inSoftDepth : TEXCOORD5,
+    [[vk::location(0)]] float4 inColor      : COLOR0,
+    [[vk::location(1)]] float2 inUv         : TEXCOORD0,
+    [[vk::location(2)]] float3 inLit        : TEXCOORD1,
+    [[vk::location(3)]] float3 inNormal     : TEXCOORD2,
+    [[vk::location(4)]] float4 inMeta       : TEXCOORD3,
+    [[vk::location(5)]] float3 inWorldPos   : TEXCOORD4,
+    [[vk::location(6)]] float2 inSoftDepth  : TEXCOORD5,
+    [[vk::location(7)]] float4 inLiquidInfo : TEXCOORD6,
     float4 fragCoord : SV_Position)
 {
     const uint bucket       = drawPush.mode;
@@ -74,6 +237,8 @@ RsGpuParticleFragOutput main(
     const uint textureIndex = uint(inMeta.y + 0.5);
     const float emission    = max(inMeta.z, 0.0);
     const bool selfLit      = inLit.z < 0.0;
+    const bool isGlowOrb    = inLiquidInfo.w >= 1.5;
+    const float coreWhiteness = saturate(isGlowOrb ? (inLiquidInfo.w - 2.0) : inLiquidInfo.w);
 
     const float adaptedLum = (isfinite(tonemapping[0].adaptedLuminance) && tonemapping[0].adaptedLuminance > 0.0)
         ? tonemapping[0].adaptedLuminance
@@ -98,14 +263,21 @@ RsGpuParticleFragOutput main(
         const float core = exp(-9.5 * perpDist * perpDist) * axialFade * headBias;
         const float halo = exp(-3.0 * (perpDist * perpDist + 0.35 * p.x * p.x)) * axialFade * perpFade;
         const float falloff = saturate(core * 0.86 + halo * 0.34);
-        const float3 incand = lerp(float3(1.0, 1.0, 1.0), float3(1.0, 0.97, 0.88), 0.25);
-        texSample = float4(lerp((float3)1.0, incand, saturate(core * 1.2)), falloff);
+        const float3 incand = lerp(float3(1.0, 1.0, 1.0), float3(1.0, 0.97, 0.88), 0.25 * coreWhiteness);
+        texSample = float4(lerp((float3)1.0, incand, saturate(core * 1.2) * coreWhiteness), falloff);
         coreHotness = saturate(core * 1.15);
     }
     else if (mode == GPU_PARTICLE_MODE_BILLBOARD)
     {
         const float r = length(inUv * 2.0 - 1.0);
-        if (isAdditive)
+        if (isGlowOrb)
+        {
+            const float body = smoothstep(0.72, 0.18, r);
+            const float aura = exp(-3.4 * r * r) * smoothstep(1.0, 0.05, r);
+            texSample = float4(1.0, 1.0, 1.0, saturate(body * 0.88 + aura * 0.45));
+            coreHotness = saturate(body * 0.95);
+        }
+        else if (isAdditive)
         {
             const float edgeFade = smoothstep(1.0, 0.02, r);
             const float core = exp(-7.5 * r * r) * edgeFade;
@@ -117,6 +289,14 @@ RsGpuParticleFragOutput main(
         {
             texSample = float4(1.0, 1.0, 1.0, pow(smoothstep(1.0, 0.05, r), 1.6));
         }
+    }
+    else if (mode == GPU_PARTICLE_MODE_LIQUID)
+    {
+        const float2 q = inUv * 2.0 - 1.0;
+        const float r = length(q);
+        const float edge = smoothstep(1.0, 0.42, r);
+        const float dome = 0.78 + 0.28 * saturate(1.0 - r * r) - 0.12 * q.y;
+        texSample = float4(dome, dome, dome, edge);
     }
     else if (mode == GPU_PARTICLE_MODE_DEBRIS_3D)
     {
@@ -148,6 +328,24 @@ RsGpuParticleFragOutput main(
         discard;
     }
 
+    const uint liquidKind = uint(inMeta.x + 0.5);
+    const bool isLiquidBlood =
+        !selfLit && !isAdditive &&
+        mode == GPU_PARTICLE_MODE_RETRO_SQUARE &&
+        textureIndex == MATERIAL_NO_TEXTURE &&
+        liquidKind == LIQUID_KIND_BLOOD;
+
+    const float3 baseRgb = inColor.rgb * texSample.rgb;
+    if (isLiquidBlood)
+    {
+        const float3 finalRgb = evalLiquidBloodMaterial(
+            baseRgb, inUv, inLit, inNormal, inWorldPos, inLiquidInfo, fragCoord.xy);
+        RsGpuParticleFragOutput o;
+        o.outColor          = float4(min(finalRgb, (float3)32000.0), alpha);
+        o.outScreenEmission = float4(0.0, 0.0, 0.0, 0.0);
+        return o;
+    }
+
     float3 lightFactor = (float3)1.0;
     if (!selfLit)
     {
@@ -159,26 +357,7 @@ RsGpuParticleFragOutput main(
             (mode == GPU_PARTICLE_MODE_NAIL_3D && textureIndex != MATERIAL_NO_TEXTURE)
                 ? 0.85
                 : 0.25;
-        float3 fallbackAmbient = (float3)0.0;
-        if (globalUniform.lightVolumeParams.x > 0.5)
-        {
-            float lvSh[4][3];
-            if (q2SampleLightVolumeShChebyshev(inWorldPos, lvSh))
-            {
-                fallbackAmbient = (q2EvalLightVolumeShIrradiance(lvSh, shNormal) / M_PI) * ambientScale;
-            }
-        }
-        else if (globalUniform.finalGatherParams.x == 0u)
-        {
-            const int2 cbPix = getCheckerboardPix(int2(fragCoord.xy));
-            const int2 lfMax = max(int2(globalUniform.renderWidth, globalUniform.renderHeight) / Q2_GRAD_DWN - 1, (int2)0);
-            const int2 lfPix = clamp(cbPix / Q2_GRAD_DWN, (int2)0, lfMax);
-
-            Q2SH lf;
-            lf.shY  = framebufQ2AtrousPingLF_SH_Sampled.Load(int3(lfPix, 0)) / Q2_STORAGE_SCALE_LF;
-            lf.CoCg = framebufQ2AtrousPingLF_COCG_Sampled.Load(int3(lfPix, 0)).xy / Q2_STORAGE_SCALE_LF;
-            fallbackAmbient = q2SHToIrradiance(lf, shNormal) * ambientScale;
-        }
+        const float3 fallbackAmbient = evalParticleFallbackAmbient(inWorldPos, shNormal, fragCoord.xy, ambientScale);
 
         const float3 baseLight = inLit + fallbackAmbient;
         lightFactor = max(baseLight, (float3)0.015);
@@ -205,52 +384,31 @@ RsGpuParticleFragOutput main(
 
         if (globalUniform.transparencyFroxelParams.x != 2u)
         {
-            uint dwW = 0u, dwH = 0u;
-            framebufDepthWorld_Sampled.GetDimensions(dwW, dwH);
-            if (dwW > 1u && dwH > 1u)
+            float surfW = 0.0;
+            float3 surfDirect = (float3)0.0;
+            float3 surfIndirect = fallbackAmbient;
+            const float partDist = length(inWorldPos - globalUniform.cameraPosition.xyz);
+            sampleParticleSurfaceIrradiance(
+                int2(fragCoord.xy), fallbackAmbient, partDist, 0.06, 0.16,
+                surfW, surfDirect, surfIndirect);
+            if (surfW > 0.0)
             {
-                const int2 pix = int2(fragCoord.xy);
-                const int2 cbPix = getCheckerboardPix(pix);
-                const float sceneDistHere = abs(framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).r);
-                const float partDist = length(inWorldPos - globalUniform.cameraPosition.xyz);
-                const float surfDistErr = abs(sceneDistHere - partDist);
-                if (sceneDistHere <= globalUniform.rayLength && surfDistErr < 0.16)
-                {
-                    const float surfW = 1.0 - smoothstep(0.06, 0.16, surfDistErr);
-                    const float3 surfDirect =
-                        q2UnpackRGBE(framebufQ2AtrousPongHF_Sampled.Load(int3(cbPix, 0)).x) / Q2_STORAGE_SCALE_HF;
-                    float3 surfIndirect = fallbackAmbient;
-                    uint giW = 0u, giH = 0u;
-                    giDiffuseTex.GetDimensions(giW, giH);
-                    if (giW > 1u && giH > 1u && globalUniform.finalGatherParams.x != 0u)
-                    {
-                        surfIndirect = max(decodeE5B9G9R9(giDiffuseTex.Load(int3(pix, 0)).r), (float3)0.0);
-                    }
-                    uint ssdoW = 0u, ssdoH = 0u;
-                    ssdoTex.GetDimensions(ssdoW, ssdoH);
-                    if (ssdoW > 1u && ssdoH > 1u && globalUniform.ssdoParams.x > 0.5)
-                    {
-                        const float effVis = lerp(1.0, saturate(ssdoTex.Load(int3(pix, 0)).w), saturate(globalUniform.ssdoParams.y));
-                        surfIndirect *= effVis;
-                    }
-                    const float surfGain = (mode == GPU_PARTICLE_MODE_DEBRIS_3D) ? 0.55 : 0.45;
-                    const float3 surfLight = max((surfDirect + surfIndirect) * surfGain, (float3)0.015);
-                    lightFactor = lerp(lightFactor, surfLight, surfW);
-                }
+                const float surfGain = (mode == GPU_PARTICLE_MODE_DEBRIS_3D) ? 0.55 : 0.45;
+                const float3 surfLight = max((surfDirect + surfIndirect) * surfGain, (float3)0.015);
+                lightFactor = lerp(lightFactor, surfLight, surfW);
             }
         }
     }
 
-    const float3 baseRgb = inColor.rgb * texSample.rgb;
     float additiveGain = 0.0;
     float surfaceEmisGain = 0.0;
-    evalParticleHdrGains(emission, coreHotness, sceneExposure, additiveGain, surfaceEmisGain);
+    evalParticleHdrGains(emission, coreHotness, coreWhiteness, sceneExposure, additiveGain, surfaceEmisGain);
 
     RsGpuParticleFragOutput o;
     o.outScreenEmission = float4(0.0, 0.0, 0.0, 0.0);
     if (isAdditive)
     {
-        const float3 hotRgb = lerp(baseRgb, lerp(baseRgb, float3(1.0, 0.97, 0.90), 0.50), coreHotness);
+        const float3 hotRgb = lerp(baseRgb, lerp(baseRgb, float3(1.0, 0.97, 0.90), 0.50), coreHotness * coreWhiteness);
         o.outColor = float4(min(hotRgb * (additiveGain * alpha), (float3)32000.0), 0.0);
     }
     else

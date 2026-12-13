@@ -11,7 +11,7 @@ with [embedding.md](embedding.md) for a walkthrough and use
 The [host feature matrix](host-feature-matrix.md) links the focused guides for
 sun/god rays, lights/DTAL/NEE, GI/ReSTIR/denoiser and other frame blocks.
 
-Current API version: `QR_API_VERSION 1.09.0000`.
+Current API version: `QR_API_VERSION 1.10.0000`.
 
 The package is source-level: rebuild the host and SDK together when updating.
 `QR_API_VERSION`, `QR_SPATIAL_CONVENTION_VERSION` and the in/out
@@ -208,7 +208,7 @@ texture override conventions, color spaces and optional feature budgets. See
 | Function | Purpose |
 |---|---|
 | `qrBeginStaticGeometries` | Open a static world submission window. |
-| `qrUploadGeometry` | Upload static, static-movable or dynamic triangle geometry described by `QrGeometryUploadInfo`. |
+| `qrUploadGeometry` | Upload static, static-movable or dynamic triangle geometry described by `QrGeometryUploadInfo` (including optional `stainObjectId` for moving-brush local-space surface stains). |
 | `qrSubmitStaticGeometries` | Close the static window and build/update the static acceleration structures. |
 | `qrUpdateGeometryTransform` | Change the transform of stable static-movable or dynamic geometry. |
 | `qrUpdateGeometryTexCoords` | Patch one or more UV layers without re-uploading the mesh. |
@@ -223,7 +223,7 @@ lights and renderer-side matching remain coherent.
 |---|---|
 | `qrUploadRasterizedGeometry` | Upload `DEFAULT`, `SKY` or `SWAPCHAIN` raster geometry using the pipeline state in the payload. |
 | `qrUploadParticles` | Upload per-frame camera-facing or smoke particle points. |
-| `qrUploadDecal` | Upload a decal transform and material. |
+| `qrUploadDecal` | Upload a decal transform, material and optional `QrDecalUploadFlags` (including `QR_DECAL_UPLOAD_DYNAMIC_ONLY_BIT` to project strictly onto dynamic non-brush meshes). |
 | `qrUploadPortal` | Upload the two-sided transform data for a portal. |
 | `qrSetParticleProxyGate` | Control traced particle proxies behind reflection/refraction surfaces. `gate`: `0` force open, `1` automatic, `2` force closed; `glassParticles` enables proxy capture for the frame. |
 
@@ -238,13 +238,19 @@ full-viewport orthographic matrix has `m[0] = 2/width`,
 in the column-major array.
 
 Raster entries preserve upload order only inside each emitted category. The
-overlay records ordinary `DEFAULT` world draws, lit particle geometry,
-point-particle batches and smoke in that fixed order; `SKY` and `SWAPCHAIN`
-remain separate ordered streams. The SDK does not sort opaque, alpha-tested or
-blended draws. Submit opaque/alpha-tested first, then blended far-to-near, and
-sort vertices/points inside a batch before upload when their overlap makes
-order observable. The full contract is in the public header and the host
-pattern is in
+overlay records `DEFAULT` entries carrying `QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY`
+first (immediately after the RT depth copy and before all visible overlay draws),
+then ordinary `DEFAULT` world draws, lit particle geometry, point-particle batches,
+GPU particles and smoke in that fixed order; `SKY` and `SWAPCHAIN` remain separate
+ordered streams. `QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY` writes to the overlay
+D32 depth buffer with color output disabled on both color targets and backface
+culling matching primary RT rays (`rayCullBackFacingTriangles`), leaving
+`framebufDepthNdc` unmodified for FSR/DLSS; it does not trigger the raster overlay
+pass when no visible overlay draws exist in the frame. The SDK does not sort
+opaque, alpha-tested or blended draws. Submit opaque/alpha-tested first, then
+blended far-to-near, and sort vertices/points inside a batch before upload when
+their overlap makes order observable. The full contract is in the public header
+and the host pattern is in
 [embedding.md](embedding.md#6-sprite-and-effect-adapter-pattern). Blend state is
 a source/destination pair from `QrBlendFactor` with an add operation;
 DST_ALPHA, subtract/min/max and separate alpha equations are not exposed.
@@ -252,10 +258,12 @@ Concurrent upload calls are made safe by the renderer lock, but their relative
 order is unspecified; a host must serialize calls itself when blending makes
 that order observable.
 
-`SMOKE` and particle state are valid only for `DEFAULT` geometry. `SMOKE` and
-`PARTICLE` are mutually exclusive. `qrUploadParticles` is a specialized
-point-sprite batch and always uses `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`; use
-`qrUploadRasterizedGeometry` when another blend equation is required.
+`DEPTH_ONLY`, `SMOKE` and particle state are valid only for `DEFAULT` geometry
+(`SWAPCHAIN` and `SKY` reject them with `QR_WRONG_ARGUMENT`). `DEPTH_ONLY`,
+`SMOKE` and `PARTICLE` / `PARTICLE_SPRITE` are mutually exclusive.
+`qrUploadParticles` is a specialized point-sprite batch and always uses
+`SRC_ALPHA / ONE_MINUS_SRC_ALPHA`; use `qrUploadRasterizedGeometry` when another
+blend equation is required.
 
 ### Materials and cubemaps
 
@@ -420,7 +428,7 @@ retain these pointers after `qrDrawFrame`.
 |---|---|
 | `qrSpawnParticleBurst` | Queue a one-shot GPU particle burst (`QrParticleBurstInfo`) with world-collision (`RayQuery`) and optional vector-field flags (`SPARK`, `BILLBOARD`, `RETRO_SQUARE`, `DEBRIS_3D`, `LIQUID`). |
 | `qrUploadParticleEmitters` | Replace persistent GPU particle emitters (`QrParticleEmitterInfo`: continuous `spawnRate`, optional `lightStyleIndex` + `QrParticleLightStyleMode` sync `MODULATE`/`FLICKER_BURST`/`ON_LOW`/`ON_HIGH` driven by `lightStyleScales[]`). |
-| `qrResetGpuParticles` | Clear all active GPU particles and reset continuous emitter/light-style state accumulators. Call explicitly on map/scene transitions (`qrBeginStaticGeometries` preserves active particles and re-validates resting attachments against the updated static scene). |
+| `qrResetGpuParticles` | Clear all active GPU particles and reset continuous emitter/light-style state accumulators. Call explicitly on map/scene transitions (`qrBeginStaticGeometries` preserves active particles and surface stains and re-validates resting attachments against the updated static scene). |
 | `qrCreateVectorField` | Upload a 3D velocity LUT (`QrVectorFieldCreateInfo`, meters per second) into the GPU 3D atlas (up to 16 active `QrVectorField` handles). |
 | `qrDestroyVectorField` | Free a `QrVectorField` slot allocated by `qrCreateVectorField`. |
 | `qrSetVectorFieldVolumes` | Set up to `QR_MAX_VECTOR_FIELD_VOLUMES` (16) active oriented 3D vector field boxes (`LUT_3D`, `CURL_NOISE`, `VORTEX`, `POINT_FORCE`, `DIRECTIONAL`). |
@@ -509,3 +517,26 @@ non-uniform vertex transforms. A new host adapter should preserve the API
 contract rather than reproducing QuakeRay's native units or coordinate frame.
 The adapter-side feature mapping and unsupported legacy effects are in
 [host-contract.md](host-contract.md).
+
+## Optional Rig, Dismemberment & Jolt Physics Modules
+
+In addition to `qray::renderer` and `qray::audio`, the SDK provides two optional
+host-independent CPU libraries for character dismemberment and physics simulation:
+
+- **`qray::dismember`** (`QR_BUILD_DISMEMBER=ON`, zero external dependencies):
+  - `qray/rig.h` — Skeletal/SSDR `.qrig` binary loader, FK pose evaluator, and
+    default part rules (`QR_Rig_ApplyDefaultPartRules`).
+  - `qray/rig_baker.h` — Host-agnostic procedural rig & SSDR weight baker
+    (`QR_RigBaker_Bake`) supporting any vertex-animated mesh or optional reference
+    skeleton transfer without Quake asset formats.
+  - `qray/dismember_preset.h` — Dependency-free YAML parser/formatter for authored
+    cut presets (`qray.dismember.yaml`) plus Euler/plane-basis math shared between
+    runtime and `quakerayeditor`.
+  - `qray/mesh_cut.h` — Capped bounded-plane mesh slicing (`QR_MeshCut_*`), also
+    shared directly by `quakerayeditor` via `QR_MeshCut_SliceByBoundedPlaneEx`.
+- **`qray::physics`** (`QR_BUILD_PHYSICS=ON`, requires Jolt Physics):
+  - `qray/physics.h` — Jolt Physics simulation world, articulated ragdolls,
+    dismembered chunk dynamics, and wall-pinning (`QR_PhysicsCore_*`).
+  - Configure spatial scale and optional game-specific hit/sever/impulse policies
+    at initialization via `QR_PhysicsCore_InitEx(&qr_physics_config_t)` without
+    coupling the SDK to host game rules.

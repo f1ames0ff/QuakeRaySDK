@@ -57,6 +57,7 @@
 #include "SpatialFrame.h"
 #include "RayStats.h"
 #include "CpuFrameProfiler.h"
+#include "ScreenLiquids.h"
 #include "RHI/RhiGpuParticlePass.h"
 #include "RHI/RhiSurfaceStainPass.h"
 
@@ -69,6 +70,7 @@ class RhiDecalPass;
 class RhiDistortionPass;
 class RhiFsrPass;
 class RhiLensFlarePass;
+class RhiLiquidWavePass;
 class RhiMotionBlurPass;
 class RhiPostEffectPass;
 class RhiProceduralSkyPass;
@@ -94,6 +96,11 @@ namespace rhi
 class RhiAccelStructs;
 class RhiFrameContext;
 class RhiTextureTable;
+}
+
+namespace gpu
+{
+struct DepthNdcImageInfo;
 }
 
 class VulkanDevice
@@ -152,10 +159,17 @@ public:
 
     void SetFogVolumes(uint32_t count, const QrFogVolume *pVolumes);
     void UploadDistortions(uint32_t count, const QrDistortionPrimitive *pPrimitives);
+    QrResult AddScreenLiquidSplash(const QrScreenLiquidSplashInfo *pSplashInfo);
+    QrResult TriggerScreenLiquidEmerge(QrScreenLiquidEmergeKind kind);
+    QrResult ResetScreenLiquids();
+    QrResult GetScreenLiquidsStatus(QrScreenLiquidsStatus *pOutStatus) const;
 
     QrResult SpawnParticleBurst(const QrParticleBurstInfo *pBurstInfo);
+    QrResult SpawnLiquidSplash(const QrLiquidSplashInfo *pSplashInfo);
+    QrResult AddLiquidWaveImpulse(const QrLiquidWaveImpulseInfo *pImpulseInfo);
     QrResult UploadParticleEmitters(uint32_t count, const QrParticleEmitterInfo *pEmitters);
     QrResult ResetGpuParticles();
+    QrResult ConsumeGpuParticleScreenHits(QrGpuParticleScreenHits *pOutHits);
     QrResult CreateVectorField(const QrVectorFieldCreateInfo *pCreateInfo, QrVectorField *pResult);
     QrResult DestroyVectorField(QrVectorField vectorField);
     QrResult SetVectorFieldVolumes(uint32_t count, const QrVectorFieldVolume *pVolumes);
@@ -187,6 +201,7 @@ public:
     void GetFrameStatsEx(QrFrameStats *pStats) const;
 
     void GetIdTech8GpuTimings(QrIdTech8GpuTimings *pTimings) const;
+    void GetComposePostGpuTimings(QrComposePostGpuTimings *pTimings) const;
     void GetLightMemoryDiagnostics(struct LightMemoryDiagnostics &outDiagnostics) const;
 
     void UploadLanePush(uint32_t lane);
@@ -195,6 +210,8 @@ public:
     void SetDynamicShapeSortedReuse(bool enable);
     void SetDynamicShapeHeadroom(uint32_t percent);
     void SetDynamicShapeRefit(bool enable);
+    void SetMovableBlasRefit(bool enable);
+    void ResetInstancedMeshes();
     void ResetUploadLockStats();
     void GetUploadLockStats(QrUploadLockStats *pStats) const;
 
@@ -218,6 +235,8 @@ public:
     void GetAdapterInfo(QrAdapterInfo *pInfo) const;
     QrResult GetGpuContext(QrayGpuContext *pContext) const;
     QrResult SetGpuFrameHooks(const QrayGpuFrameHooks *pHooks);
+    bool GetDepthNdcImageHandles(uint32_t frameIndex,
+                                 gpu::DepthNdcImageInfo &outInfo) const;
 
     void RequestScreenshot(const char *pFilePath);
 
@@ -246,6 +265,7 @@ private:
     void CreateNvrhiDevice(const QrayGpuRequirements &gpuRequirements);
     void InitOverlayLayoutsAndGpuParticles(const QrInstanceCreateInfo *info);
     void WireSurfaceStainPassToRtPasses();
+    void WireLiquidWavePassToRtPasses();
     void InitGodRaysAndLightShaftPasses(const QrInstanceCreateInfo *info);
     void InitIdTech8GiAndComposePasses(const QrInstanceCreateInfo *info);
     void InitVolumetricSmokePass(const QrInstanceCreateInfo *info, nvrhi::ITexture *blueNoiseTexture);
@@ -262,6 +282,13 @@ private:
     void Destroy() noexcept;
 
     void LockSpatialFrame();
+    void RecordHostWorldUp(const QrFloat3D &worldUp);
+    bool TryUploadInstancedGeometry(const QrGeometryUploadInfo &uploadInfo, bool reversesWinding);
+    void UploadDynamicGeometryPrepared(const QrGeometryUploadInfo &info,
+                                       const float localMin[3],
+                                       const float localMax[3],
+                                       bool localInit,
+                                       bool waterNormalsPreSmoothed);
     void NotifyGpuParticlesStaticSceneChanged();
     void FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const;
     void PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);
@@ -384,8 +411,11 @@ private:
     std::shared_ptr<RhiRtGodRaysPass>       rhiRtGodRaysPass;
     std::shared_ptr<RhiLightShaftVolumePass> rhiLightShaftVolumePass;
     std::shared_ptr<RhiVolumetricSmokePass> rhiVolumetricSmokePass;
+    void ResolveSceneUp(float outUp[3]);
+
     std::shared_ptr<RhiGpuParticlePass>     rhiGpuParticlePass;
     std::shared_ptr<RhiSurfaceStainPass>    rhiSurfaceStainPass;
+    std::shared_ptr<RhiLiquidWavePass>      rhiLiquidWavePass;
 
     friend struct GpuParticleFrameBuilder;
     uint32_t ResolveParticleMaterialTexture(QrMaterial material) const;
@@ -403,6 +433,9 @@ private:
     std::vector<QrParticleBurstInfo>        pendingParticleBursts;
     std::vector<uint32_t>                   pendingParticleBurstTextureIndices;
     std::vector<QrSurfaceStainInfo>         pendingSurfaceStains;
+    std::vector<QrLiquidWaveImpulseInfo>    pendingLiquidWaveImpulses;
+    float                                   lastHostWorldUp[3] = { 0.0f, 1.0f, 0.0f };
+    bool                                    hasHostWorldUp = false;
     float                                   gpuParticleSimTime = 0.0f;
 
     std::shared_ptr<RhiRtReflRefrPass>      rhiRtReflRefrPass;
@@ -434,6 +467,16 @@ private:
     static constexpr size_t                     kMaxFrameDistortionPrimitives = 256;
     std::vector<QrDistortionPrimitive>          frameDistortions;
     std::vector<DistortionPrimitive>            convertedDistortions;
+
+    void ResolveManagedScreenLiquids(const QrDrawFrameInfo &drawInfo,
+                                     const ShGlobalUniform *globalUniform,
+                                     uint32_t upscaledWidth,
+                                     uint32_t upscaledHeight,
+                                     QrDrawFramePostEffectsParams &outPostEffectParams,
+                                     ScreenLiquids::FrameOutput &outStorage);
+
+    mutable std::mutex                      screenLiquidsMutex;
+    ScreenLiquids                           screenLiquids;
 
     bool                                    rayCullBackFacingTriangles;
     bool                                    allowGeometryWithSkyFlag;
