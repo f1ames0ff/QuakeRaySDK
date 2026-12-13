@@ -22,6 +22,7 @@
 #include <list>
 #include <vector>
 
+#include <qray/effects_policy.h>
 #include <qray/qray.h>
 
 #include "Common.h"
@@ -137,8 +138,10 @@ private:
     bool WaitForPresentWait2IfNeeded(bool allowRecreate, SwapchainAcquireTimings &timings);
     void UpdateFullscreenExclusiveState();
     void RefreshSurfaceFormats();
+    bool RefreshHdrDisplayFormatSelection();
     void SelectActiveSurfaceFormat();
     void ApplyHdrMetadata();
+    void PublishHdrDisplayStatus() noexcept;
 
 private:
     VkDevice device;
@@ -151,11 +154,18 @@ private:
     std::vector<VkPresentModeKHR> supportedPresentModes;
 
     PFN_vkSetHdrMetadataEXT setHdrMetadata = nullptr;
-    QrHdrDisplayInfo requestedHdr = { QR_HDR_DISPLAY_MODE_OFF, 1000.0f, 200.0f };
+    QrHdrDisplayInfo requestedHdr = {
+        QR_HDR_DISPLAY_MODE_OFF,
+        QR_DEFAULT_HDR_PEAK_NITS,
+        QR_DEFAULT_HDR_PAPER_WHITE
+    };
     QrHdrDisplayMode activeHdrMode = QR_HDR_DISPLAY_MODE_OFF;
     bool surfaceHdrSupported = false;
     bool hdrRecreatePending = false;
     bool hdrMetadataDirty = false;
+    std::atomic<uint32_t> publishedHdrFlags{ 0 };
+    std::atomic<uint32_t> publishedHdrPeakBits{ 0 };
+    std::atomic<uint32_t> publishedHdrPaperWhiteBits{ 0 };
 
     bool fullScreenExclusiveSupported = false;
     void *exclusiveWin32Hwnd = nullptr;

@@ -1,0 +1,84 @@
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
+
+#pragma once
+
+// Pure (GPU-free) classification helpers that turn a light-grid source appear, disappear,
+// move, or power change into a tiered DirtyLightAabb decision and spatial half-extent.
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace qray
+{
+
+constexpr float kDirtyLightMinPower = 0.25f;
+constexpr float kDirtyLightMinDeltaPower = 0.20f;
+constexpr float kDirtyLightProbeFlushPower = 0.50f;
+constexpr float kDirtyLightScreenStalePower = 1.0f;
+constexpr uint32_t kDirtyLightTtlMajorFrames = 8u;
+constexpr uint32_t kDirtyLightTtlModerateFrames = 5u;
+constexpr uint32_t kDirtyLightTtlMinorFrames = 4u;
+
+struct DirtyLightDecision
+{
+    bool     emit = false;
+    uint32_t screenStaleFrames = 0u;
+    bool     probeStale = false;
+    uint32_t ttlFrames = 0u;
+};
+
+// Bounds the dirty AABB half-extent in metres from light reach and luminous power.
+inline float ComputeDirtyLightHalfExtent(float reach, float power)
+{
+    const float reachBound = std::clamp(std::isfinite(reach) ? reach : 4.0f, 1.5f, 12.0f);
+    const float powerBound = std::clamp(std::sqrt(std::max(power, 0.0f) * 3.5f), 0.75f, 12.0f);
+    return std::min(reachBound, powerBound);
+}
+
+// Classifies a light-grid change into suppress / geometry-only / probe-flush / screen-stale tiers.
+inline DirtyLightDecision ClassifyDirtyLightChange(float effectivePower, float deltaPower, bool movedOnly)
+{
+    if (!std::isfinite(effectivePower) || !std::isfinite(deltaPower) || effectivePower < kDirtyLightMinPower)
+    {
+        return {};
+    }
+    if (movedOnly)
+    {
+        if (effectivePower >= kDirtyLightScreenStalePower)
+        {
+            return { true, 1u, false, kDirtyLightTtlMinorFrames };
+        }
+        return { true, 0u, false, kDirtyLightTtlMinorFrames };
+    }
+    if (deltaPower < kDirtyLightMinDeltaPower)
+    {
+        return {};
+    }
+    if (effectivePower >= kDirtyLightScreenStalePower)
+    {
+        return { true, 2u, true, kDirtyLightTtlMajorFrames };
+    }
+    if (effectivePower >= kDirtyLightProbeFlushPower)
+    {
+        return { true, 0u, true, kDirtyLightTtlModerateFrames };
+    }
+    return { true, 0u, false, kDirtyLightTtlMinorFrames };
+}
+
+} // namespace qray

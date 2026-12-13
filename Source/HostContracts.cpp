@@ -115,7 +115,10 @@ void ResetGpuParticlesIfSceneChanged(QrInstance instance, bool bound,
                                      const QrayStableKey &nextKey) noexcept
 {
     if (bound && !(prevKey == nextKey))
+    {
         qrResetGpuParticles(instance);
+        qrClearSurfaceStains(instance);
+    }
 }
 
 QrResult Fail(QrayContractDiagnostic *pDiagnostic, QrResult result, uint32_t code,
@@ -1061,6 +1064,8 @@ QrResult QraySceneBinding::Bind(QrInstance instance, const QraySceneAsset &asset
             qrDestroyMaterial(instance, created);
         return result;
     }
+
+    ResetGpuParticlesIfSceneChanged(instance, m_impl->bound, m_impl->sceneKey, asset.sceneKey);
 
     for (uint32_t i = 0; i < asset.geometry.count; ++i)
     {

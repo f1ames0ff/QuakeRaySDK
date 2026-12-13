@@ -30,6 +30,7 @@ struct Params_BT
     float4 starParams;          // x = stars enabled, y = stars density, z = stars intensity, w = clock (s)
     float4 cloudLayer;          // x = altitude (m), y = thickness (m), z = sun scale, w = sky scale
     float4 cloudAnchor;         // xyz = viewer position (m), w = cloud detail factor
+    float4 cloudShape;          // x = scale, y = cloudType, z = silverLining, w = softness
 };
 
 [[vk::binding(1, 0)]] ConstantBuffer<Params_BT> params;

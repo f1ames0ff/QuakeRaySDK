@@ -196,7 +196,7 @@ bool EditorUi::Initialize(EditorWindow *window, QrInstance instance, const std::
     if (!fontPath.empty())
     {
         font = io.Fonts->AddFontFromFileTTF(fontPath.c_str(), 17.0f, nullptr,
-                                             io.Fonts->GetGlyphRangesCyrillic());
+                                            io.Fonts->GetGlyphRangesCyrillic());
     }
 
     if (font == nullptr)

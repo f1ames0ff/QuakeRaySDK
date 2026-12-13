@@ -113,6 +113,8 @@ struct EditorParticleEmitterDef
     float stainWetness = 0.0f;
     float stainHeat = 0.0f;
     float stainColor[3] = { 0.0f, 0.0f, 0.0f };
+
+    bool operator==(const EditorParticleEmitterDef &) const = default;
 };
 
 struct EditorVectorFieldDef
@@ -131,6 +133,8 @@ struct EditorVectorFieldDef
     float edgeFalloff = 0.20f;
     float curlFrequencyPerUnit = 0.025f;
     float curlScrollUnitsPerSec = 40.0f;
+
+    bool operator==(const EditorVectorFieldDef &) const = default;
 };
 
 struct EditorFgaGrid

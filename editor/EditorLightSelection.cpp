@@ -1327,14 +1327,15 @@ bool MapLightInsideAliasBounds(const EditorLight &light, const EditorAliasInstan
     {
         return false;
     }
+    const float eps = inst.isDecoration ? 0.5f : 0.0f;
     const float offX = light.hasOffset ? light.offset[0] : 0.0f;
     const float offY = light.hasOffset ? light.offset[1] : 0.0f;
     const float offZ = light.hasOffset ? light.offset[2] : 0.0f;
     const float eff[3] = { light.position[0] + offX, light.position[1] + offY,
                            light.position[2] + offZ };
-    return eff[0] >= inst.boundsMin[0] && eff[0] <= inst.boundsMax[0] &&
-           eff[1] >= inst.boundsMin[1] && eff[1] <= inst.boundsMax[1] &&
-           eff[2] >= inst.boundsMin[2] && eff[2] <= inst.boundsMax[2];
+    return eff[0] >= inst.boundsMin[0] - eps && eff[0] <= inst.boundsMax[0] + eps &&
+           eff[1] >= inst.boundsMin[1] - eps && eff[1] <= inst.boundsMax[1] + eps &&
+           eff[2] >= inst.boundsMin[2] - eps && eff[2] <= inst.boundsMax[2] + eps;
 }
 
 } // namespace
@@ -1443,6 +1444,29 @@ std::string FormatEditorLightModelList(const std::vector<std::string> &models)
     return out;
 }
 
+bool EditorModelPathMatchesLightModelList(std::string_view modelPath,
+                                          const std::vector<std::string> &models)
+{
+    if (models.empty() || modelPath.empty())
+    {
+        return false;
+    }
+    const std::string modelBase = EditorLightModelBaseName(modelPath);
+    if (modelBase.empty())
+    {
+        return false;
+    }
+    for (const std::string &entry : models)
+    {
+        const std::string entryBase = EditorLightModelBaseName(entry);
+        if (!entryBase.empty() && modelBase == entryBase)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool EditorAliasMatchesLightModelList(const EditorAliasInstance &inst,
                                       const std::vector<std::string> &models)
 {
@@ -1450,22 +1474,11 @@ bool EditorAliasMatchesLightModelList(const EditorAliasInstance &inst,
     {
         return false;
     }
-    const std::string modelBase = EditorLightModelBaseName(inst.modelName);
-    const std::string texBase = EditorLightModelBaseName(inst.textureName);
-    for (const std::string &entry : models)
+    if (EditorModelPathMatchesLightModelList(inst.modelName, models))
     {
-        const std::string entryBase = EditorLightModelBaseName(entry);
-        if (entryBase.empty())
-        {
-            continue;
-        }
-        if ((!modelBase.empty() && modelBase == entryBase) ||
-            (!texBase.empty() && texBase == entryBase))
-        {
-            return true;
-        }
+        return true;
     }
-    return false;
+    return EditorModelPathMatchesLightModelList(inst.textureName, models);
 }
 
 const EditorAliasInstance *FindAttachedAliasInstanceForLight(const EditorScene &scene,
@@ -1535,13 +1548,26 @@ EditorLight BuildFallbackLightForAliasInstance(const EditorScene &scene,
                                                const EditorAliasInstance &inst)
 {
     EditorLight light;
-    std::copy_n(inst.origin, 3, light.position);
-    if (IsStaticTorchOrFlameClass(inst.className))
+    if (inst.isDecoration && inst.hasBounds)
     {
-        light.position[2] += 0.75f * kEditorUnitsPerMeter;
+        light.position[0] = 0.5f * (inst.boundsMin[0] + inst.boundsMax[0]);
+        light.position[1] = 0.5f * (inst.boundsMin[1] + inst.boundsMax[1]);
+        const float height = inst.boundsMax[2] - inst.boundsMin[2];
+        const float zFrac = height > 0.0f ? 0.65f : 0.5f;
+        light.position[2] = inst.boundsMin[2] + zFrac * height;
+    }
+    else
+    {
+        std::copy_n(inst.origin, 3, light.position);
+        if (IsStaticTorchOrFlameClass(inst.className))
+        {
+            light.position[2] += 0.75f * kEditorUnitsPerMeter;
+        }
     }
     light.radius = 0.4f * kEditorUnitsPerMeter;
-    light.className = !inst.className.empty() ? inst.className : std::string("light");
+    light.className = inst.isDecoration
+                          ? std::string("light_decoration")
+                          : (!inst.className.empty() ? inst.className : std::string("light"));
     light.enabled = true;
     static constexpr float kWhite[3] = { 1.0f, 1.0f, 1.0f };
     SetEditorLightTint(light, kWhite);
@@ -1587,7 +1613,8 @@ ModelLightRestoreResult RestoreLightsForAliasInstances(
             continue;
         }
 
-        const int32_t bspIdx = FindBestMatchingBspLight(bspLights, usedBsp, *inst);
+        const int32_t bspIdx =
+            inst->isDecoration ? -1 : FindBestMatchingBspLight(bspLights, usedBsp, *inst);
         EditorLight restored;
         if (bspIdx >= 0)
         {

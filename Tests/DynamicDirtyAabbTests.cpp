@@ -18,6 +18,8 @@
 // CPU replicas of the LightVolumeGpu.hlsli predicates and CmLightVolumeIntegrate /
 // CmGiUpscaleTemporal consumers that read q2LightVolumeDirtyAabbs.
 
+#include "DirtyLightPolicy.h"
+#include "MemoryTypeSelection.h"
 #include "RHI/DynamicDirtyAabb.h"
 
 #include <array>
@@ -456,6 +458,171 @@ void TestCachedLocalBoundsParity()
           "cached local bounds classify >=1 m jump as screen-stale");
 }
 
+void TestMemoryTypeSelection()
+{
+    constexpr uint32_t kDeviceLocal = 0x00000001u;
+    constexpr uint32_t kHostVisible = 0x00000002u;
+    constexpr uint32_t kHostCoherent = 0x00000004u;
+    constexpr uint32_t kHostCached = 0x00000008u;
+
+    // RADV layout:
+    //   0: DEVICE_LOCAL
+    //   2: HOST_VISIBLE | HOST_COHERENT (write-combined GTT)
+    //   3: DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (ReBAR)
+    //   5: HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (cached system RAM)
+    const uint32_t radvTypes[6] = {
+        kDeviceLocal,
+        kDeviceLocal,
+        kHostVisible | kHostCoherent,
+        kDeviceLocal | kHostVisible | kHostCoherent,
+        kDeviceLocal | kHostVisible | kHostCoherent,
+        kHostVisible | kHostCoherent | kHostCached,
+    };
+
+    uint32_t idx = 99u;
+    qray::MemoryTypeSelectionQuery wcQuery = {
+        radvTypes, 6u, 0x3Fu, kHostVisible | kHostCoherent, 0u, kDeviceLocal
+    };
+    CHECK(qray::SelectMemoryTypeIndex(wcQuery, idx) && idx == 2u,
+          "RADV default streaming query keeps write-combined index 2");
+
+    qray::MemoryTypeSelectionQuery cachedQuery = {
+        radvTypes, 6u, 0x3Fu, kHostVisible | kHostCoherent, kHostCached, kDeviceLocal
+    };
+    CHECK(qray::SelectMemoryTypeIndex(cachedQuery, idx) && idx == 5u,
+          "RADV host-cached staging query picks cached index 5 over WC and ReBAR");
+
+    qray::MemoryTypeSelectionQuery devQuery = {
+        radvTypes, 6u, 0x3Fu, kDeviceLocal, 0u, kHostVisible
+    };
+    CHECK(qray::SelectMemoryTypeIndex(devQuery, idx) && idx == 0u,
+          "RADV device-local query picks index 0 avoiding host-visible");
+
+    // Driver without HOST_CACHED gracefully falls back to WC index 2.
+    const uint32_t noCachedTypes[4] = {
+        kDeviceLocal,
+        kDeviceLocal,
+        kHostVisible | kHostCoherent,
+        kDeviceLocal | kHostVisible | kHostCoherent,
+    };
+    qray::MemoryTypeSelectionQuery fallbackQuery = {
+        noCachedTypes, 4u, 0x0Fu, kHostVisible | kHostCoherent, kHostCached, kDeviceLocal
+    };
+    CHECK(qray::SelectMemoryTypeIndex(fallbackQuery, idx) && idx == 2u,
+          "fallback without HOST_CACHED selects WC index 2");
+
+    // Driver where only a DEVICE_LOCAL heap has HOST_CACHED still prefers HOST_CACHED over WC.
+    const uint32_t cachedDevTypes[4] = {
+        kDeviceLocal,
+        kHostVisible | kHostCoherent,
+        kDeviceLocal | kHostVisible | kHostCoherent | kHostCached,
+        kDeviceLocal,
+    };
+    qray::MemoryTypeSelectionQuery devCachedQuery = {
+        cachedDevTypes, 4u, 0x0Fu, kHostVisible | kHostCoherent, kHostCached, kDeviceLocal
+    };
+    CHECK(qray::SelectMemoryTypeIndex(devCachedQuery, idx) && idx == 2u,
+          "prefers HOST_CACHED even when paired with DEVICE_LOCAL over uncached WC");
+
+    // Unsatisfiable requirements return false.
+    qray::MemoryTypeSelectionQuery missingQuery = {
+        noCachedTypes, 4u, 0x0Fu, kHostVisible | kHostCoherent | kHostCached, 0u, kDeviceLocal
+    };
+    CHECK(!qray::SelectMemoryTypeIndex(missingQuery, idx),
+          "unsatisfiable required flags returns false");
+}
+
+float EvalRoundedDirtyWeight(const float bmin[3], const float bmax[3], const float pos[3],
+                             float innerPad, float feather)
+{
+    float distSq = 0.0f;
+    for (int k = 0; k < 3; k++)
+    {
+        const float q = std::max(std::max((bmin[k] - innerPad) - pos[k], pos[k] - (bmax[k] + innerPad)), 0.0f);
+        distSq += q * q;
+    }
+    const float dist = std::sqrt(distSq);
+    if (feather <= 1e-4f)
+    {
+        return dist <= 0.0f ? 1.0f : 0.0f;
+    }
+    const float t = std::clamp(dist / feather, 0.0f, 1.0f);
+    return 1.0f - (t * t * (3.0f - 2.0f * t));
+}
+
+void TestDirtyLightPolicyTiers()
+{
+    using qray::ClassifyDirtyLightChange;
+    using qray::ComputeDirtyLightHalfExtent;
+    using qray::DirtyLightDecision;
+
+    // 1. Negligible blinking or moving indicators (e.g. +0basebtn) are suppressed completely.
+    const DirtyLightDecision tinyBlink05 = ClassifyDirtyLightChange(0.05f, 0.05f, false);
+    const DirtyLightDecision tinyBlink15 = ClassifyDirtyLightChange(0.15f, 0.15f, false);
+    const DirtyLightDecision tinyMove = ClassifyDirtyLightChange(0.15f, 0.0f, true);
+    CHECK(!tinyBlink05.emit && !tinyBlink15.emit && !tinyMove.emit,
+          "blinking or moving tiny indicators (power <= 0.15) emit zero dirty AABBs");
+
+    // 2. Moderate local lights avoid probe flush and global cascade-0 lock.
+    const DirtyLightDecision modLight = ClassifyDirtyLightChange(0.35f, 0.35f, false);
+    const float modExtent = ComputeDirtyLightHalfExtent(10.0f, 0.35f);
+    CHECK(modLight.emit && modLight.screenStaleFrames == 0u && !modLight.probeStale &&
+              modExtent >= 0.75f && modExtent <= 1.50f,
+          "moderate local light (power=0.35) avoids probe flush & cascade-0 lock (r=%.2f)", double(modExtent));
+
+    // 3. Medium-bright local lights flush nearby probes without blocking cascade 0.
+    const DirtyLightDecision medLight = ClassifyDirtyLightChange(0.75f, 0.75f, false);
+    CHECK(medLight.emit && medLight.screenStaleFrames == 0u && medLight.probeStale &&
+              medLight.ttlFrames == qray::kDirtyLightTtlModerateFrames,
+          "medium-bright local light (power=0.75) flushes probes without cascade-0 lock");
+
+    // 5. Tiny deltas on bright steady lights and non-finite inputs emit nothing.
+    const DirtyLightDecision tinyDelta = ClassifyDirtyLightChange(5.0f, 0.10f, false);
+    const DirtyLightDecision nanInput = ClassifyDirtyLightChange(std::numeric_limits<float>::quiet_NaN(), 1.0f, false);
+    CHECK(!tinyDelta.emit && !nanInput.emit, "tiny deltas and NaN inputs are ignored");
+}
+
+void TestDirtyLightPolicyFlashesAndWeight()
+{
+    using qray::ClassifyDirtyLightChange;
+    using qray::ComputeDirtyLightHalfExtent;
+    using qray::DirtyLightDecision;
+
+    // 4. Ramp-tail / bright muzzle flashes / explosions keep full screen-stale + probe flush invalidation.
+    const DirtyLightDecision rampTailToggle = ClassifyDirtyLightChange(1.68f, 1.68f, false);
+    const DirtyLightDecision flashToggle = ClassifyDirtyLightChange(28.0f, 28.0f, false);
+    const DirtyLightDecision flashMove = ClassifyDirtyLightChange(28.0f, 0.0f, true);
+    const float flashExtent = ComputeDirtyLightHalfExtent(30.0f, 28.0f);
+    CHECK(rampTailToggle.emit && rampTailToggle.screenStaleFrames == 2u && rampTailToggle.probeStale &&
+              rampTailToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames,
+          "muzzle-flash ramp tail (power=1.68) keeps mode-2 invalidation");
+    CHECK(flashToggle.emit && flashToggle.screenStaleFrames == 2u && flashToggle.probeStale &&
+              flashToggle.ttlFrames == qray::kDirtyLightTtlMajorFrames && flashExtent >= 9.0f,
+          "bright flash toggle keeps mode-2 invalidation and full extent (r=%.2f)", double(flashExtent));
+    CHECK(flashMove.emit && flashMove.screenStaleFrames == 1u && !flashMove.probeStale &&
+              flashMove.ttlFrames == qray::kDirtyLightTtlMinorFrames,
+          "bright light move keeps mode-2 short screen-stale recovery");
+
+    // 6. Smooth rounded-box dirty weight transitions continuously from 1 inside core+pad to 0 outside feather.
+    const float bmin[3] = { -1.0f, -1.0f, -1.0f };
+    const float bmax[3] = { 1.0f, 1.0f, 1.0f };
+    const float pCore[3] = { 1.10f, 0.0f, 0.0f };
+    const float pMid[3] = { 1.40f, 0.0f, 0.0f };
+    const float pOut[3] = { 1.70f, 0.0f, 0.0f };
+    const float wCore = EvalRoundedDirtyWeight(bmin, bmax, pCore, 0.15f, 0.50f);
+    const float wMid = EvalRoundedDirtyWeight(bmin, bmax, pMid, 0.15f, 0.50f);
+    const float wOut = EvalRoundedDirtyWeight(bmin, bmax, pOut, 0.15f, 0.50f);
+    CHECK(std::fabs(wCore - 1.0f) < 1e-5f && wMid > 0.0f && wMid < 1.0f && wOut == 0.0f,
+          "rounded-box dirtyWeight smoothly feathers (core=%.2f mid=%.2f out=%.2f)",
+          double(wCore), double(wMid), double(wOut));
+}
+
+void TestDirtyLightPolicy()
+{
+    TestDirtyLightPolicyTiers();
+    TestDirtyLightPolicyFlashesAndWeight();
+}
+
 } // namespace
 
 int main()
@@ -468,6 +635,8 @@ int main()
     TestBrushMovers();
     TestRobustnessAndPriority();
     TestCachedLocalBoundsParity();
+    TestMemoryTypeSelection();
+    TestDirtyLightPolicy();
 
     std::printf("qray_dynamic_dirty_aabb_tests: %d/%d checks passed\n", g_checks - g_failures, g_checks);
     return g_failures == 0 ? 0 : 1;

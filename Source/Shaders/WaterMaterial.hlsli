@@ -553,9 +553,15 @@ float4 shadeWaterSurfaceLayer(
     const float3 trueTriN,
     const float3 waterN,
     const bool isWaterfall,
+    const float dynamicWaveFoam,
+    const bool useEnhancedWater,
+    const bool isSlime,
     const int2 pix)
 {
-    if (wp.textureBlend <= 1e-4 && wp.foamIntensity <= 1e-4)
+    const float effectiveDynFoam = (globalUniform.fixedAlbedo.x == 0.0) ? saturate(dynamicWaveFoam) : 0.0;
+    const bool wantTex = useEnhancedWater && wp.textureBlend > 1e-4;
+    const bool wantEdgeFoam = useEnhancedWater && wp.foamIntensity > 1e-4;
+    if (!wantTex && !wantEdgeFoam && effectiveDynFoam <= 0.01)
     {
         return (float4)0.0;
     }
@@ -568,7 +574,7 @@ float4 shadeWaterSurfaceLayer(
     float3 texColor = (float3)0.0;
     float texCov = 0.0;
     const uint texId = tr.materials[0][MATERIAL_ALBEDO_ALPHA_INDEX];
-    if (wp.textureBlend > 1e-4 && texId != MATERIAL_NO_TEXTURE)
+    if (wantTex && texId != MATERIAL_NO_TEXTURE)
     {
         const float3 weights = float3(1.0 - bary.x - bary.y, bary);
         float2 uv = getSurfaceTexCoord(tr.geometryInstanceFlags, mul(tr.layerTexCoord[0], weights));
@@ -588,16 +594,28 @@ float4 shadeWaterSurfaceLayer(
     }
 
     float foamCov = 0.0;
-    if (wp.foamIntensity > 1e-4)
+    const float edgeMask = wantEdgeFoam
+        ? computeWaterEdgeProximity(surfHit.hitPosition, orientedGeomN, trueTriN, flowRight, flowDir, isWaterfall, wp.foamWidth)
+        : 0.0;
+    const float dynMask = (effectiveDynFoam > 0.04) ? saturate(effectiveDynFoam * 0.70) : 0.0;
+    const float foamMask = max(edgeMask, dynMask);
+    if (foamMask > 1e-3)
     {
-        const float edgeMask = computeWaterEdgeProximity(
-            surfHit.hitPosition, orientedGeomN, trueTriN, flowRight, flowDir, isWaterfall, wp.foamWidth);
+        const float rawWaveSpeed = useEnhancedWater ? (globalUniform.waterWaveSpeed * wp.waveSpeed) : globalUniform.waterWaveSpeed;
+        const float flowTime = globalUniform.time * max(rawWaveSpeed, 0.25);
+        const float patternScale = (useEnhancedWater && wp.foamScale > 0.0) ? wp.foamScale : 1.8;
+        const float foamNoise = sampleWaterFoamPattern(
+            surfHit.hitPosition, orientedGeomN, flowTime, patternScale, foamMask, isWaterfall);
         if (edgeMask > 1e-3)
         {
-            const float flowTime = globalUniform.time * max(globalUniform.waterWaveSpeed * wp.waveSpeed, 0.1);
-            const float foamNoise = sampleWaterFoamPattern(
-                surfHit.hitPosition, orientedGeomN, flowTime, wp.foamScale, edgeMask, isWaterfall);
-            foamCov = saturate(foamNoise * wp.foamIntensity);
+            const float edgeAtten = saturate(edgeMask / foamMask);
+            foamCov = saturate(foamNoise * edgeAtten * wp.foamIntensity);
+        }
+        if (dynMask > 1e-3)
+        {
+            const float dynAtten = saturate(dynMask / foamMask);
+            const float dynCov = saturate(foamNoise * dynAtten * (useEnhancedWater ? 0.65 : 0.52));
+            foamCov = saturate(foamCov + dynCov * (1.0 - foamCov));
         }
     }
 
@@ -612,7 +630,10 @@ float4 shadeWaterSurfaceLayer(
         return float4((float3)combinedCov, 1.0);
     }
 
-    const float3 surfAlbedo = (wp.foamColor * foamCov + texColor * texCov * (1.0 - foamCov)) / combinedCov;
+    const float3 foamColor = useEnhancedWater
+        ? wp.foamColor
+        : (isSlime ? float3(0.45, 0.78, 0.24) : float3(0.82, 0.88, 0.92));
+    const float3 surfAlbedo = (foamColor * foamCov + texColor * texCov * (1.0 - foamCov)) / combinedCov;
     const float3 lit = shadeWaterSurfaceLighting(surfHit, orientedGeomN, trueTriN, surfAlbedo, pix);
     return float4(lit * combinedCov, combinedCov);
 }

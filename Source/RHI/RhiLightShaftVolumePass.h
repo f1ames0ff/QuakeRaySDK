@@ -108,6 +108,7 @@ public:
         float sunDirection[4];
         float sunColor[4];
         float mediumEmissive[4];
+        // [0..2]: previous camera position; [3] > 0.5f: transparencyFroxels already pre-populated.
         float prevCameraPosition[4];
         uint32_t historyValid;
         uint32_t sunEnabled;
@@ -165,6 +166,7 @@ public:
         DepthBoundsInput depthBounds = {};
         bool mediumActive = true;
         const uint32_t *froxelDims = nullptr;
+        bool froxelPrepopulated = false;
     };
 
     bool RenderVolume(const VolumeRenderInputs &inputs);
@@ -261,7 +263,7 @@ private:
                                const DepthBoundsInput &depthBounds);
     void ClearDepthBoundsIfNeeded(nvrhi::ICommandList *pCommandList);
     bool CreateSmokeLayouts();
-    Params FillEffectiveParams(const Params &params, bool hasDepthBounds) const;
+    Params FillEffectiveParams(const Params &params, bool hasDepthBounds, bool froxelPrepopulated) const;
     struct ResolvedSmokeBindings
     {
         nvrhi::IBuffer *puffs = nullptr;

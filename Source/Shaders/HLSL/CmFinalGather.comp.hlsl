@@ -200,7 +200,11 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
     const float fireflyShoulder = (globalUniform.antiFireflyEnabled != 0u)
         ? lerp(3.5, 8.0, saturate(hitDistance / 1.5))
         : 16.0;
-    const bool screenStale = q2LightVolumeIsScreenHistoryStale(hitPos, 0.25);
+    const bool debugIsolatesLighting = (globalUniform.debugShowFlags &
+        (DEBUG_SHOW_FLAG_ONLY_DIRECT_DIFFUSE |
+         DEBUG_SHOW_FLAG_ONLY_INDIRECT_DIFFUSE |
+         DEBUG_SHOW_FLAG_ONLY_SPECULAR)) != 0u;
+    const bool screenStale = debugIsolatesLighting || q2LightVolumeIsScreenHistoryStale(hitPos, 0.25);
     uint dirtyMinFrame = 0u;
     const bool hitDirty = q2LightVolumeGetDirtyMinFrame(hitPos, 0.25, dirtyMinFrame);
 
@@ -254,7 +258,10 @@ float3 fgResolveHitRadiance(const ShPayload payload, const float3 origin, const 
     float3 tier3 = max(irr * (1.0 / M_PI), (float3)0.0) * hit.albedo;
     if ((hit.geometryInstanceFlags & GEOM_INST_FLAG_EMISSION_RAY_ONLY) != 0u)
     {
-        tier3 += min(hit.emission * hit.albedo, (float3)18.0);
+        const float emisCap = (globalUniform.antiFireflyEnabled != 0u)
+            ? 18.0
+            : lerp(4.5, 9.0, saturate(hitDistance / 1.5));
+        tier3 += min(hit.emission * hit.albedo, (float3)emisCap);
     }
     return fgSoftClampRadiance(tier3, fireflyShoulder);
 }

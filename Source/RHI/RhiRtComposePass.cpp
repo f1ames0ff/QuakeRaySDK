@@ -2658,7 +2658,9 @@ nvrhi::ITexture *RhiRtComposePass::DispatchLensFlarePass(const RenderInputs &inp
     flareInputs.height = inputs.height;
     flareInputs.cameraAngle = inputs.cameraAngle;
 
+    inputs.timerSink.Begin(inputs.pCommandList, rhi::IDTECH8_TIMER_COMPOSE_FLARE);
     lensFlarePass->Render(flareInputs, BuildLensFlareSettings(*pFlare));
+    inputs.timerSink.End(inputs.pCommandList, rhi::IDTECH8_TIMER_COMPOSE_FLARE);
     return lensFlarePass->GetResultTexture(inputs.frameIndex);
 }
 
@@ -2740,12 +2742,18 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
     // ASVGF channel images the chain below filters (Q2Denoiser.cpp:410-426).
     nvrhi::IBindingSet *const giComposeSet = GetGiComposeSetForFrame(inputs.frameIndex);
 
+    inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_TEMPORAL);
     RecordDispatch(pCommandList, adapterPipeline, { target.adapterSet, target.uniformSet, giComposeSet },
                    groupsX, groupsY, 1);
 
     if (inputs.filterEnabled)
     {
-        RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSet);
+        RecordAsvgfDenoiser(pCommandList, target, dims, giComposeSet, inputs.timerSink);
+    }
+    else
+    {
+        inputs.timerSink.End(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_TEMPORAL);
+        inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_ATROUS);
     }
 
     RecordDispatch(pCommandList, interleavePipeline, { target.interleaveSet, target.uniformSet },
@@ -2757,17 +2765,21 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
 
     RecordDispatch(pCommandList, checkerboardPipeline, { target.checkerboardSet, target.uniformSet },
                    groupsX, groupsY, 1);
+    inputs.timerSink.End(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_ATROUS);
 
     if (inputs.pfnRasterOverlay)
     {
+        inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_OVERLAY);
         for (uint32_t i = 0; i < RASTER_OVERLAY_HANDOFF_COUNT; i++)
         {
             RequireImageUnorderedAccess(pCommandList, target, RASTER_OVERLAY_HANDOFF_IMAGES[i]);
         }
 
         inputs.pfnRasterOverlay(pCommandList);
+        inputs.timerSink.End(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_OVERLAY);
     }
 
+    inputs.timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_OPTICAL);
     RecordDispatch(pCommandList, prepareHdrPipeline, { target.prepareHdrSet, target.uniformSet },
                    groupsX, groupsY, 1);
 
@@ -2790,6 +2802,7 @@ void RhiRtComposePass::Render(const RenderInputs &inputs)
 
     RunDistortionPass(inputs, target);
     RunOpticalAndPrepareFinal(inputs, target, groupsX, groupsY);
+    inputs.timerSink.End(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_OPTICAL);
 
     if (inputs.filterEnabled)
     {
@@ -2912,12 +2925,15 @@ void RhiRtComposePass::RecordAtrousHfPasses(nvrhi::ICommandList *pCommandList,
 void RhiRtComposePass::RecordAsvgfDenoiser(nvrhi::ICommandList *pCommandList,
                                            Target &target,
                                            const ComposeDispatchDims &dims,
-                                           nvrhi::IBindingSet *pGiComposeSet)
+                                           nvrhi::IBindingSet *pGiComposeSet,
+                                           const rhi::SubpassTimerSink &timerSink)
 {
     RecordGradientDenoisePasses(pCommandList, target, dims);
 
     RecordDispatch(pCommandList, temporalPipeline, { target.temporalSet, target.uniformSet },
                    dims.temporalGroupsX, dims.temporalGroupsY, 1);
+    timerSink.End(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_TEMPORAL);
+    timerSink.Begin(pCommandList, rhi::IDTECH8_TIMER_COMPOSE_ATROUS);
 
     if (!finalGatherActive)
     {

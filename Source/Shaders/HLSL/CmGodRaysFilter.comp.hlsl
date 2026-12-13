@@ -75,50 +75,59 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
         return;
 
     float4 result = (float4)0.0;
-    float4 fallbackResult = (float4)0.0;
-    float weightSum = 0.0;
+    const bool debugGodRays = (globalUniform.debugShowFlags & DEBUG_SHOW_FLAG_GOD_RAYS) != 0u;
+    const bool sunGodRaysActive = debugGodRays ||
+        (lightShaftParams[0].godRaysEnabled != 0u &&
+         lightShaftParams[0].godRaysIntensity > 0.0 &&
+         getLuminance(lightShaftParams[0].sunColor.rgb) > 0.0);
 
-    // Q2RTX uses TEX_PT_VIEW_DEPTH_A (positive primary view depth). The
-    // reflection pass stores a negative view depth there, so take abs().
-    const float referenceViewDepth = abs(framebufQ2ViewDepth_Sampled.Load(int3(getCheckerboardPix(iPosition), 0)).r);
-    const int2 lowResOrigin = iPosition >> 1;
-
-    const int2 lowResSize = int2((globalUniform.renderWidth + 1) / 2, (globalUniform.renderHeight + 1) / 2);
-
-    for (int dy = -2; dy <= 2; dy++)
+    if (sunGodRaysActive)
     {
-        for (int dx = -2; dx <= 2; dx++)
+        float4 fallbackResult = (float4)0.0;
+        float weightSum = 0.0;
+
+        // Q2RTX uses TEX_PT_VIEW_DEPTH_A (positive primary view depth). The
+        // reflection pass stores a negative view depth there, so take abs().
+        const float referenceViewDepth = abs(framebufQ2ViewDepth_Sampled.Load(int3(getCheckerboardPix(iPosition), 0)).r);
+        const int2 lowResOrigin = iPosition >> 1;
+
+        const int2 lowResSize = int2((globalUniform.renderWidth + 1) / 2, (globalUniform.renderHeight + 1) / 2);
+
+        for (int dy = -2; dy <= 2; dy++)
         {
-            const int2 lowResPos = lowResOrigin + int2(dx, dy);
-            if (any(lowResPos < (int2)0) || any(lowResPos >= lowResSize))
-                continue;
+            for (int dx = -2; dx <= 2; dx++)
+            {
+                const int2 lowResPos = lowResOrigin + int2(dx, dy);
+                if (any(lowResPos < (int2)0) || any(lowResPos >= lowResSize))
+                    continue;
 
-            const int2 highResPos = lowResPos * 2 + int2(lowResPos.y & 1, 1 - (lowResPos.x & 1));
-            if (any(highResPos >= int2(globalUniform.renderWidth, globalUniform.renderHeight)))
-                continue;
+                const int2 highResPos = lowResPos * 2 + int2(lowResPos.y & 1, 1 - (lowResPos.x & 1));
+                if (any(highResPos >= int2(globalUniform.renderWidth, globalUniform.renderHeight)))
+                    continue;
 
-            const float4 color = float4(texelFetchGodRays(lowResPos), 0.0);
-            const float viewDepth = abs(framebufQ2ViewDepth_Sampled.Load(int3(getCheckerboardPix(highResPos), 0)).r);
+                const float4 color = float4(texelFetchGodRays(lowResPos), 0.0);
+                const float viewDepth = abs(framebufQ2ViewDepth_Sampled.Load(int3(getCheckerboardPix(highResPos), 0)).r);
 
-            // depth-aware (bilateral) and spatial weights, exactly as Q2RTX
-            float weight = clamp(1.0 - 10.0 * abs(viewDepth - referenceViewDepth) / max(abs(referenceViewDepth), 1e-6), 0.0, 1.0);
-            weight *= clamp(5.0 - length((float2)(highResPos - iPosition)), 0.0, 1.0);
+                // depth-aware (bilateral) and spatial weights, exactly as Q2RTX
+                float weight = clamp(1.0 - 10.0 * abs(viewDepth - referenceViewDepth) / max(abs(referenceViewDepth), 1e-6), 0.0, 1.0);
+                weight *= clamp(5.0 - length((float2)(highResPos - iPosition)), 0.0, 1.0);
 
-            result.rgba += color.rgba * weight;
-            fallbackResult.rgba += color.rgba;
-            weightSum += weight;
+                result.rgba += color.rgba * weight;
+                fallbackResult.rgba += color.rgba;
+                weightSum += weight;
+            }
         }
-    }
 
-    if (weightSum > 0.0)
-    {
-        // some relevant low-res pixels found - bilateral average
-        result.rgba = result.rgba / weightSum;
-    }
-    else
-    {
-        // none found - plain (non-bilateral) spatial blur, as Q2RTX
-        result.rgba = fallbackResult.rgba / 16.0;
+        if (weightSum > 0.0)
+        {
+            // some relevant low-res pixels found - bilateral average
+            result.rgba = result.rgba / weightSum;
+        }
+        else
+        {
+            // none found - plain (non-bilateral) spatial blur, as Q2RTX
+            result.rgba = fallbackResult.rgba / 16.0;
+        }
     }
 
     float3 lightShafts = (float3)0.0;
@@ -126,14 +135,62 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
 
     if (lightShaftParams[0].lightShaftCount > 0u || lightShaftParams[0].volumeActive != 0u)
     {
-        float4 filteredShaft;
+        const int2 renderSize = int2(globalUniform.renderWidth, globalUniform.renderHeight);
+        float4 filteredShaft = float4(0.0, 0.0, 0.0, 1.0);
         if (lightShaftParams[0].accumDebugMode != 0u)
         {
             filteredShaft = lightShaftScatter.Load(int3(iPosition, 0));
         }
+        else if (lightShaftParams[0].accumPad0 != 0u)
+        {
+            const int2 cbPix = getCheckerboardPix(iPosition);
+            const uint surfaceFlags = asuint(framebufSurfacePosition_Sampled.Load(int3(cbPix, 0)).w);
+            if ((surfaceFlags & (INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON |
+                                 INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER)) == 0u)
+            {
+                const int2 halfSize = (renderSize + 1) >> 1;
+                const int2 baseLo = iPosition >> 1;
+                const float2 fracLo = float2(iPosition & 1) * 0.5;
+                const float refDepth = abs(framebufQ2ViewDepth_Sampled.Load(int3(cbPix, 0)).r);
+
+                float4 sum = (float4)0.0;
+                float weightSum = 0.0;
+                float4 bestSample = float4(0.0, 0.0, 0.0, 1.0);
+                float bestDiff = 1e30;
+
+                [unroll]
+                for (int dy = 0; dy <= 1; dy++)
+                {
+                    [unroll]
+                    for (int dx = 0; dx <= 1; dx++)
+                    {
+                        const int2 loPos = min(baseLo + int2(dx, dy), halfSize - 1);
+                        const int2 hiPos = min(loPos * 2, renderSize - 1);
+                        const float4 tap = lightShaftScatter.Load(int3(loPos, 0));
+                        const float tapDepth = abs(framebufQ2ViewDepth_Sampled.Load(int3(getCheckerboardPix(hiPos), 0)).r);
+                        const float relDiff = abs(tapDepth - refDepth) / max(refDepth, 1e-4);
+                        const float norm = relDiff / 0.06;
+                        const float depthW = 1.0 / (1.0 + norm * norm);
+                        const float bilinearW =
+                            ((dx == 0) ? (1.0 - fracLo.x) : fracLo.x) *
+                            ((dy == 0) ? (1.0 - fracLo.y) : fracLo.y);
+                        const float w = bilinearW * depthW;
+
+                        sum += tap * w;
+                        weightSum += w;
+                        if (relDiff < bestDiff)
+                        {
+                            bestDiff = relDiff;
+                            bestSample = tap;
+                        }
+                    }
+                }
+
+                filteredShaft = (weightSum > 1e-4) ? (sum / weightSum) : bestSample;
+            }
+        }
         else
         {
-            const int2 renderSize = int2(globalUniform.renderWidth, globalUniform.renderHeight);
             float froxelPxY = clamp(
                 (float)renderSize.y / max((float)lightShaftParams[0].accumVolumeSizeY, 1.0), 1.0, 12.0);
             if (lightShaftParams[0].smokePuffCount > 0u)

@@ -386,7 +386,8 @@ bool q2RadianceCacheTryClaimSlot(const uint slot)
 #endif
 
 #if defined(QR_RADIANCE_CACHE_WRITEABLE)
-void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const uint key2, const float3 radiance)
+void q2RadianceCacheCommitClaimedEx(const uint chosenSlot, const uint key, const uint key2,
+                                    const float3 radiance, const bool allowFastReset)
 {
     if (!(globalUniform.radianceCacheParams.x > 0.0) || !all(isfinite(radiance)) ||
         chosenSlot >= Q2_RADIANCE_CACHE_SIZE)
@@ -430,25 +431,28 @@ void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const u
                     {
                         clampedSample *= maxAllowed / sampleLum;
                     }
-                    if (prevLum > 0.03 && sampleLum < prevLum * 0.25)
+                    if (allowFastReset)
                     {
-                        samples = 1u;
-                        blend = 1.0;
-                    }
-                    else if (prevLum > 0.05 && sampleLum < prevLum * 0.5)
-                    {
-                        samples = max(prevSamples / 2u, 2u);
-                        blend = max(1.0 / float(samples), 0.25);
-                    }
-                    else if (sampleLum > max(prevLum * 3.0, prevLum + 0.25))
-                    {
-                        samples = 2u;
-                        blend = 0.75;
-                    }
-                    else if (sampleLum > max(prevLum * 2.5, prevLum + 0.25))
-                    {
-                        samples = max(prevSamples / 2u, 2u);
-                        blend = 1.0 / float(samples);
+                        if (prevLum > 0.03 && sampleLum < prevLum * 0.25)
+                        {
+                            samples = 1u;
+                            blend = 1.0;
+                        }
+                        else if (prevLum > 0.05 && sampleLum < prevLum * 0.5)
+                        {
+                            samples = max(prevSamples / 2u, 2u);
+                            blend = max(1.0 / float(samples), 0.25);
+                        }
+                        else if (sampleLum > max(prevLum * 3.0, prevLum + 0.25))
+                        {
+                            samples = 2u;
+                            blend = 0.75;
+                        }
+                        else if (sampleLum > max(prevLum * 2.5, prevLum + 0.25))
+                        {
+                            samples = max(prevSamples / 2u, 2u);
+                            blend = 1.0 / float(samples);
+                        }
                     }
                 }
                 value = lerp(prevRad, clampedSample, blend);
@@ -476,6 +480,11 @@ void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const u
         DeviceMemoryBarrier();
         radianceCache[chosenSlot].frame = frameTag;
     }
+}
+
+void q2RadianceCacheCommitClaimed(const uint chosenSlot, const uint key, const uint key2, const float3 radiance)
+{
+    q2RadianceCacheCommitClaimedEx(chosenSlot, key, key2, radiance, false);
 }
 
 #if defined(QR_RADIANCE_CACHE_ACTIVE_WRITEABLE)
@@ -590,7 +599,7 @@ void q2RadianceCachePut(const float3 position, const float3 normal, const uint c
         return;
     }
 
-    q2RadianceCacheCommitClaimed(chosenSlot, key, key2, radiance);
+    q2RadianceCacheCommitClaimedEx(chosenSlot, key, key2, radiance, q2LightVolumeIsPointDirty(position, 0.25));
 }
 #endif
 #endif

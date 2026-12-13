@@ -135,7 +135,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint localInvocationInde
 
     if (linear_idx == 0)
     {
-        const float adapted_luminance = exp2(log_target_lum);
+        const float adapted_luminance = (tonemapping[0].tonemapType == 5u) ? 0.25 : exp2(log_target_lum);
         tonemapping[0].adaptedLuminance = adapted_luminance;
         tonemapping[0].avgLuminance = adapted_luminance;
     }

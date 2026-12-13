@@ -50,8 +50,8 @@ public:
     void SetSharedQueueFamilies(uint32_t graphicsFamily, uint32_t computeFamily);
     bool GetSharedQueueFamilies(uint32_t (&outFamilies)[2]) const;
 
-    VkDeviceMemory AllocDedicated(const VkMemoryRequirements &memReqs, VkMemoryPropertyFlags properties, AllocType allocType, const char *pDebugName = nullptr) const;
-    VkDeviceMemory AllocDedicated(const VkMemoryRequirements2 &memReqs2, VkMemoryPropertyFlags properties, AllocType allocType, const char *pDebugName = nullptr) const;
+    VkDeviceMemory AllocDedicated(const VkMemoryRequirements &memReqs, VkMemoryPropertyFlags properties, AllocType allocType, const char *pDebugName = nullptr, VkMemoryPropertyFlags preferredProperties = 0) const;
+    VkDeviceMemory AllocDedicated(const VkMemoryRequirements2 &memReqs2, VkMemoryPropertyFlags properties, AllocType allocType, const char *pDebugName = nullptr, VkMemoryPropertyFlags preferredProperties = 0) const;
     static void FreeDedicated(VkDevice device, VkDeviceMemory memory);
 
     VkBuffer CreateStagingSrcTextureBuffer(

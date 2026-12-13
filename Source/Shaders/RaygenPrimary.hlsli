@@ -49,6 +49,7 @@
 
 #ifndef RAYGEN_PRIMARY_ENTRY_ATTR
     #define RAYGEN_PRIMARY_ENTRY_ATTR [shader("raygeneration")]
+    #define DESC_SET_LIQUID_WAVES 13
 #endif
 
 #include "ShaderCommonHLSLFunc.hlsli"
@@ -59,6 +60,85 @@
 #include "ParticleProxies.hlsli"
 #include "GlassPaint.hlsli"
 #include "SurfaceStains.hlsli"
+#include "LiquidWaves.hlsli"
+
+#if defined(DESC_SET_LIQUID_WAVES)
+void applyLavaLiquidWaves(inout ShHitInfo h, const float footprint)
+{
+    const uint mediaMask = GEOM_INST_FLAG_MEDIA_TYPE_WATER |
+                           GEOM_INST_FLAG_MEDIA_TYPE_ACID |
+                           GEOM_INST_FLAG_MEDIA_TYPE_GLASS |
+                           GEOM_INST_FLAG_PORTAL;
+    if ((h.geometryInstanceFlags & GEOM_INST_FLAG_TURB_WARP) == 0u ||
+        (h.geometryInstanceFlags & mediaMask) != 0u)
+    {
+        return;
+    }
+
+    const float3 toCam = safeNormalize(globalUniform.cameraPosition.xyz - h.hitPosition);
+    if (dot(h.normalGeom, toCam) < -0.15)
+    {
+        h.normalGeom = -h.normalGeom;
+        h.normal = -h.normal;
+    }
+
+    const float3 lwUp = safeNormalize(globalUniform.worldUpVector.xyz);
+    const float upDot = dot(h.normalGeom, lwUp);
+    if (abs(upDot) < 0.55)
+    {
+        return;
+    }
+
+    float lwH;
+    float2 lwGrad;
+    float2 lwHighGrad;
+    float lwFoam;
+    float lwCrest;
+    uint lwMed;
+    if (!sampleLiquidWaveField(h.hitPosition, lwUp, max(footprint, 0.02),
+                               lwH, lwGrad, lwHighGrad, lwFoam, lwCrest, lwMed))
+    {
+        return;
+    }
+
+    float3 lwAx;
+    float3 lwAy;
+    buildLiquidWaveBasis(lwUp, lwAx, lwAy);
+    const float upSign = (upDot >= 0.0) ? 1.0 : -1.0;
+    const float2 clampedHi = clamp(lwHighGrad, (float2)(-1.8), (float2)(1.8));
+    const float2 clampedMacro = clamp(lwGrad, (float2)(-1.8), (float2)(1.8));
+    const float2 combinedGrad = clampedHi * 0.95 + clampedMacro * 0.45;
+    const float3 perturbed = safeNormalize(h.normal - upSign * (lwAx * combinedGrad.x + lwAy * combinedGrad.y));
+    if (dot(perturbed, h.normalGeom) > 0.1)
+    {
+        h.normal = perturbed;
+    }
+
+    const float nDotV = dot(h.normal, toCam);
+    if (nDotV < 0.05)
+    {
+        h.normal = safeNormalize(h.normal + toCam * (0.05 - nDotV));
+    }
+
+    if (globalUniform.fixedAlbedo.x == 0.0)
+    {
+        const float2 camHoriz = float2(dot(toCam, lwAx), dot(toCam, lwAy));
+        const float camHorizLen = length(camHoriz);
+        const float2 camDir2 = (camHorizLen > 1e-4) ? (camHoriz / camHorizLen) : float2(0.0, 0.0);
+        const float slopeDir = dot(clampedMacro, camDir2);
+        const float heightNorm = clamp(lwH / 0.14, -1.5, 1.5);
+        const float waveSignal = slopeDir * 0.90 + heightNorm * 0.85;
+        const float waveShade = (waveSignal < 0.0)
+            ? max(exp(waveSignal * 1.45), 0.22)
+            : min(1.0 + waveSignal * 0.22, 1.22);
+        h.albedo *= waveShade;
+        const float waveActivity = saturate(abs(lwH) / 0.08 + length(clampedMacro) * 0.85);
+        h.roughness = lerp(h.roughness, min(h.roughness, 0.22), waveActivity * 0.85);
+        const float ridge = smoothstep(0.28, 0.92, lwCrest);
+        h.vertexEmission += float3(0.42, 0.085, 0.008) * (ridge * ridge);
+    }
+}
+#endif
 
 #if defined(Q2_REFL_REFR_SHADER)
 
@@ -245,14 +325,22 @@ uint getNewRayMedia(int i, uint prevMedia, uint geometryInstanceFlags)
 
 float3 getWaterNormal(const RayCone rayCone, const float3 rayDir, const float3 normalGeom, const float3 position, bool wasPortal)
 {
+    const float3 worldUp = safeNormalize(globalUniform.worldUpVector.xyz);
     const float3x3 basis = getONB(normalGeom);
-    const float2 baseUV = float2(dot(position, getColumn(basis, 0)), dot(position, getColumn(basis, 1)));
+    float verticality = 1.0 - abs(dot(normalGeom, worldUp));
+    float2 baseUV;
+    if (verticality < 0.35)
+    {
+        const float3x3 horizBasis = getONB(worldUp);
+        baseUV = float2(dot(position, getColumn(horizBasis, 0)), dot(position, getColumn(horizBasis, 1)));
+    }
+    else
+    {
+        baseUV = float2(dot(position, getColumn(basis, 0)), dot(position, getColumn(basis, 1)));
+    }
 
-
-    float verticality = 1.0 - abs(dot(normalGeom, globalUniform.worldUpVector.xyz));
-
-    float2 flowSpeedVertical = 10 * float2(dot(getColumn(basis, 0), globalUniform.worldUpVector.xyz),
-                                           dot(getColumn(basis, 1), globalUniform.worldUpVector.xyz));
+    float2 flowSpeedVertical = 10 * float2(dot(getColumn(basis, 0), worldUp),
+                                           dot(getColumn(basis, 1), worldUp));
 
     float2 flowSpeedHorizontal = (float2)1.0;
 
@@ -433,9 +521,12 @@ void main()
     {
         const float stainLod = clamp(log2(max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
         float3 stainEmis;
-        applySurfaceStain(h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
+        applySurfaceStainForPayload(primaryPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
         h.vertexEmission += stainEmis;
     }
+#if defined(DESC_SET_LIQUID_WAVES)
+    applyLavaLiquidWaves(h, max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 0.02));
+#endif
     if (globalUniform.glassBlur == 0u && 
         globalUniform.reflectRefractMaxDepth > 0u &&
         (h.geometryInstanceFlags & (GEOM_INST_FLAG_MEDIA_TYPE_GLASS | GEOM_INST_FLAG_MEDIA_TYPE_WATER)) != 0u &&
@@ -575,7 +666,7 @@ void main()
 
     for (int i = 0; i < globalUniform.reflectRefractMaxDepth; i++)
     {
-        const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
+        const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK);
 
 
         bool isPixOdd = isCheckerboardPixOdd(pix) != 0;
@@ -731,7 +822,7 @@ void main()
         {
             const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
             float3 stainEmis;
-            applySurfaceStain(h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
+            applySurfaceStainForPayload(currentPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
             h.vertexEmission += stainEmis;
         }
 
@@ -878,16 +969,22 @@ void main()
 
     propagateRayCone(rayCone, firstHitDepthLinear);
     h.cluster = framebufQ2Cluster[pix].r;
-    h.instCustomIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
+    const uint rawCustomIdx = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
+    const uint directDynamicFlag =
+        ((rawCustomIdx & uint(INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM)) != 0u) ? uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC) : 0u;
+    const uint movableCustomFlag =
+        ((h.geometryInstanceFlags & GEOM_INST_FLAG_IS_MOVABLE) != 0u) ? SURFACE_FLAG_MOVABLE : 0u;
+    h.instCustomIndex = (rawCustomIdx & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK)) | directDynamicFlag | movableCustomFlag;
     h.emission = 0.0;
     const float4 panePaint = shadeGlassPaint(h, rayCone, rayDir, pix) * float4(throughput, 1.0);
     float4 surfaceOverlay = panePaint;
     float3 activeWaterColor = globalUniform.waterColorAndDensity.rgb;
     float activeWaterDensity = 1.0;
+    uint liquidBounceCount = 0u;
 
     for (int i = 0; i < globalUniform.reflectRefractMaxDepth; i++)
     {
-        const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y;
+        const uint instIndex = unpackInstanceIdAndCustomIndex(currentPayload.instIdAndIndex).y & uint(INSTANCE_CUSTOM_INDEX_FLAGS_MASK);
         bool isPixOdd = isCheckerboardPixOdd(pix) != 0;
 
         uint newRayMedia = getNewRayMedia(i, currentRayMedia, h.geometryInstanceFlags);
@@ -916,6 +1013,12 @@ void main()
         float3 trueTriN = orientedGeomN;
         float3 orientedSmoothN = orientedGeomN;
         float3 waterSurfaceN = orientedGeomN;
+        bool hasDynamicWave = false;
+        float3 wavePerturb = (float3)0.0;
+        float dynamicWaveFoam = 0.0;
+        const float3 loopWorldUp = safeNormalize(globalUniform.worldUpVector.xyz);
+        float3 macroLiquidUp = loopWorldUp;
+        bool isHorizontalLiquid = false;
         if ((primaryIsWater || primaryIsSlime) && !isPortal)
         {
             int wInstId, wCustomIdx, wGeomIdx, wPrimIdx;
@@ -949,24 +1052,53 @@ void main()
             {
                 orientedSmoothN = safeNormalize(orientedSmoothN - inDir * (smoothIn + 0.02));
             }
+            const float upDotSmooth = dot(orientedSmoothN, loopWorldUp);
+            macroLiquidUp = (upDotSmooth >= 0.0) ? loopWorldUp : -loopWorldUp;
+#if defined(DESC_SET_LIQUID_WAVES)
+            if (i == 0 && abs(upDotSmooth) >= 0.55)
+            {
+                float lwH;
+                float2 lwGrad;
+                float2 lwHighGrad;
+                float lwFoam;
+                float lwCrest;
+                uint lwMed;
+                hasDynamicWave = sampleLiquidWaveField(
+                    h.hitPosition, loopWorldUp, max(rayCone.width, 0.02),
+                    lwH, lwGrad, lwHighGrad, lwFoam, lwCrest, lwMed);
+                if (hasDynamicWave)
+                {
+                    float3 lwAx;
+                    float3 lwAy;
+                    buildLiquidWaveBasis(loopWorldUp, lwAx, lwAy);
+                    const float upSign = (upDotSmooth >= 0.0) ? 1.0 : -1.0;
+                    const float2 clampedHi = clamp(lwHighGrad, (float2)(-1.5), (float2)(1.5));
+                    wavePerturb = -upSign * (lwAx * clampedHi.x + lwAy * clampedHi.y) *
+                                  (primaryIsSlime ? 0.50 : 0.70);
+                    dynamicWaveFoam = saturate(lwFoam);
+                }
+            }
+#endif
             if (primaryIsWater)
             {
                 wp = unpackWaterParams(trWater);
                 if (wp.valid)
                 {
-                    const float3 worldUp = safeNormalize(globalUniform.worldUpVector.xyz);
-                    const float verticality = 1.0 - abs(dot(orientedSmoothN, worldUp));
+                    const float verticality = 1.0 - abs(upDotSmooth);
                     wpWaterfall = isWaterThinSheet(wp, verticality);
                     waterSurfaceN = getWaterNormalEnhanced(
                         rayCone, inDir, orientedSmoothN, h.hitPosition, wasPortal, wp, wpWaterfall);
-                    if (i == 0 && (wp.textureBlend > 1e-4 || wp.foamIntensity > 1e-4))
+                    if (hasDynamicWave)
                     {
-                        surfaceOverlay = shadeWaterSurfaceLayer(
-                            h, trWater, wBary, wp, rayCone, inDir, orientedSmoothN, trueTriN,
-                            waterSurfaceN, wpWaterfall, pix) * float4(throughput, 1.0);
+                        const float3 candidateWaterN = safeNormalize(waterSurfaceN + wavePerturb);
+                        if (dot(candidateWaterN, orientedSmoothN) > 0.1)
+                        {
+                            waterSurfaceN = candidateWaterN;
+                        }
                     }
                 }
             }
+            isHorizontalLiquid = !wpWaterfall && (abs(upDotSmooth) >= 0.55);
         }
 
         const bool useLegacyWaterNormal =
@@ -974,11 +1106,45 @@ void main()
             ((primaryIsWater && !wp.valid) ||
              (!primaryIsWater && (newRayMedia == MEDIA_TYPE_WATER || currentRayMedia == MEDIA_TYPE_WATER ||
                                   newRayMedia == MEDIA_TYPE_ACID || currentRayMedia == MEDIA_TYPE_ACID)));
-        const float3 normal = (primaryIsWater && wp.valid)
+        float3 normal = (primaryIsWater && wp.valid)
             ? waterSurfaceN
             : getNormal(h.hitPosition, h.normal,
                         (primaryIsWater || primaryIsSlime) ? orientedSmoothN : h.normalGeom,
                         rayCone, inDir, useLegacyWaterNormal, wasPortal);
+        if ((primaryIsWater || primaryIsSlime) && !isPortal && !(primaryIsWater && wp.valid) && hasDynamicWave)
+        {
+            const float3 candidateN = safeNormalize(normal + wavePerturb);
+            if (dot(candidateN, orientedSmoothN) > 0.1)
+            {
+                normal = candidateN;
+            }
+        }
+        {
+            const bool useEnhancedWater = (primaryIsWater && wp.valid);
+            const bool wantWaterOverlay =
+                i == 0 && !isPortal &&
+                ((useEnhancedWater && (wp.textureBlend > 1e-4 || wp.foamIntensity > 1e-4 || dynamicWaveFoam > 0.04)) ||
+                 ((primaryIsWater || primaryIsSlime) && !useEnhancedWater && dynamicWaveFoam > 0.04));
+            if (wantWaterOverlay)
+            {
+                ShTriangle trOverlay = (ShTriangle)0;
+                float2 overlayBary = (float2)0.0;
+                if (useEnhancedWater)
+                {
+                    int oInstId, oCustomIdx, oGeomIdx, oPrimIdx;
+                    unpackVisibilityBuffer(framebufVisibilityBuffer.Load(pix), oInstId, oCustomIdx,
+                                           oGeomIdx, oPrimIdx, overlayBary);
+                    trOverlay = getTriangle(oInstId, oCustomIdx, oGeomIdx, oPrimIdx);
+                }
+                const float4 layerOverlay = shadeWaterSurfaceLayer(
+                    h, trOverlay, overlayBary, wp, rayCone, inDir, orientedSmoothN, trueTriN,
+                    useEnhancedWater ? waterSurfaceN : normal, wpWaterfall, dynamicWaveFoam,
+                    useEnhancedWater, primaryIsSlime, pix) * float4(throughput, 1.0);
+                surfaceOverlay = float4(
+                    layerOverlay.rgb + surfaceOverlay.rgb * (1.0 - layerOverlay.a),
+                    saturate(layerOverlay.a + surfaceOverlay.a * (1.0 - layerOverlay.a)));
+            }
+        }
 
         float3 rayOrigin = h.hitPosition;
         bool doSplit = !wasSplit && !shaderGlassReflection;
@@ -1022,6 +1188,14 @@ void main()
             if (reflDotTri < 0.015)
             {
                 reflected = safeNormalize(reflected + trueTriN * (0.015 - reflDotTri));
+            }
+            if (isHorizontalLiquid)
+            {
+                const float reflDotMacro = dot(reflected, macroLiquidUp);
+                if (reflDotMacro < 0.03)
+                {
+                    reflected = safeNormalize(reflected + macroLiquidUp * (0.03 - reflDotMacro));
+                }
             }
             const float nDotV = abs(dot(inDir, waterN));
             const float f0 = square((ior - 1.0) / (ior + 1.0));
@@ -1110,6 +1284,14 @@ void main()
                     if (doRefraction)
                     {
                         rayDir = refracted;
+                        if (isHorizontalLiquid)
+                        {
+                            const float exitDotMacro = dot(rayDir, -macroLiquidUp);
+                            if (exitDotMacro < 0.03)
+                            {
+                                rayDir = safeNormalize(rayDir + (-macroLiquidUp) * (0.03 - exitDotMacro));
+                            }
+                        }
                         throughput *= (1.0 - f);
                         currentRayMedia = MEDIA_TYPE_VACUUM;
                         correctMotionVector = 2;
@@ -1170,6 +1352,14 @@ void main()
             {
                 reflected = safeNormalize(reflected + trueTriN * (0.015 - reflDotTri));
             }
+            if (isHorizontalLiquid)
+            {
+                const float reflDotMacro = dot(reflected, macroLiquidUp);
+                if (reflDotMacro < 0.03)
+                {
+                    reflected = safeNormalize(reflected + macroLiquidUp * (0.03 - reflDotMacro));
+                }
+            }
             const float nDotV = abs(dot(inDir, waterN));
 
             if (currentRayMedia == MEDIA_TYPE_WATER || currentRayMedia == MEDIA_TYPE_ACID)
@@ -1192,6 +1382,14 @@ void main()
                     if (doRefraction)
                     {
                         rayDir = refracted;
+                        if (isHorizontalLiquid)
+                        {
+                            const float exitDotMacro = dot(rayDir, -macroLiquidUp);
+                            if (exitDotMacro < 0.03)
+                            {
+                                rayDir = safeNormalize(rayDir + (-macroLiquidUp) * (0.03 - exitDotMacro));
+                            }
+                        }
                         throughput *= (1.0 - f);
                         currentRayMedia = MEDIA_TYPE_VACUUM;
                         correctMotionVector = 2;
@@ -1355,6 +1553,16 @@ void main()
         }
 
         uint launchMask = getReflectionRefractionCullMask(instIndex, h.geometryInstanceFlags, doRefraction);
+        if (isHorizontalLiquid)
+        {
+            const bool enteringLiquid = doRefraction &&
+                (currentRayMedia == MEDIA_TYPE_WATER || currentRayMedia == MEDIA_TYPE_ACID);
+            if (enteringLiquid || liquidBounceCount >= 1u)
+            {
+                launchMask &= (~INSTANCE_MASK_REFRACT);
+            }
+            liquidBounceCount++;
+        }
         float launchTMin = 2.5e-5 * globalUniform.sceneUnitsPerHostUnit;
 
         if (!isPortal && !skipSeamSafeLaunch &&
@@ -1433,7 +1641,7 @@ void main()
         {
             const float stainLod = clamp(log2(max(rayCone.width + rayCone.spreadAngle * rayLen, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
             float3 stainEmis;
-            applySurfaceStain(h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
+            applySurfaceStainForPayload(currentPayload, h.hitPosition, h.normalGeom, h.instCustomIndex, h.geometryInstanceFlags, stainLod, (globalUniform.surfaceStainWetReflections != 0u), h.normal, h.albedo, h.metallic, h.roughness, h.subsurface, stainEmis);
             h.vertexEmission += stainEmis;
         }
 

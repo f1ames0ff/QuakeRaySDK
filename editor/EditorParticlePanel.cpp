@@ -27,10 +27,66 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstring>
+
+struct EditorParticleBridge
+{
+    struct GizmoContext
+    {
+        EditorSceneRuntime &runtime;
+        int32_t &selectedEmitter;
+        int32_t &selectedField;
+        int32_t effectsTab;
+        bool hasPick;
+        float *pickPoint;
+        float *pickNormal;
+        EditorApp::ParticleGizmoState &gizmo;
+    };
+
+    struct UiContext
+    {
+        EditorSceneRuntime &runtime;
+        const EditorRenderSettings &baselineSettings;
+        QrInstance instance = nullptr;
+        const float *cameraPos = nullptr;
+        float viewForward[3] = {};
+        bool hasPick = false;
+        const float *pickPoint = nullptr;
+        const float *pickNormal = nullptr;
+        EditorApp::ParticleGizmoState &gizmo;
+        bool &previewLightStyles;
+    };
+
+    static GizmoContext MakeGizmoContext(EditorApp &app)
+    {
+        return GizmoContext{
+            app.m_runtime,   app.m_selectedParticleEmitter, app.m_selectedVectorField,
+            app.m_effectsTab, app.m_hasPickPoint,            app.m_pickPoint,
+            app.m_pickNormal, app.m_particleGizmo,
+        };
+    }
+
+    static UiContext MakeUiContext(EditorApp &app)
+    {
+        float side[3] = {};
+        float up[3] = {};
+        float fwd[3] = {};
+        app.ViewBasis(side, up, fwd);
+        UiContext ctx{
+            app.m_runtime,       app.m_baselineSettings, app.m_instance,
+            app.m_cameraPosition, {},                    app.m_hasPickPoint,
+            app.m_pickPoint,     app.m_pickNormal,       app.m_particleGizmo,
+            app.m_previewLightStyles,
+        };
+        std::copy_n(fwd, 3, ctx.viewForward);
+        return ctx;
+    }
+};
 
 namespace
 {
+
+using ParticleGizmoContext = EditorParticleBridge::GizmoContext;
+using ParticleUiContext = EditorParticleBridge::UiContext;
 
 constexpr float kGizmoDegToRad = 3.14159265358979323846f / 180.0f;
 
@@ -166,18 +222,6 @@ constexpr int kGizmoRingSegs = 36;
 constexpr float kGizmoGrabRadiusPx = 11.0f;
 constexpr float kGizmoPickRadiusPx = 14.0f;
 
-struct ParticleGizmoContext
-{
-    EditorSceneRuntime &runtime;
-    int32_t &selectedEmitter;
-    int32_t &selectedField;
-    int32_t particleTab;
-    bool hasPick;
-    float *pickPoint;
-    float *pickNormal;
-    EditorApp::ParticleGizmoState &gizmo;
-};
-
 struct ParticleGizmoBasis
 {
     bool valid = false;
@@ -261,17 +305,21 @@ void ClampParticleSelections(ParticleGizmoContext &ctx)
 EditorApp::ParticleGizmoTarget ResolveTabDefaultTarget(const ParticleGizmoContext &ctx,
                                                        bool emValid, bool vfValid)
 {
-    if (ctx.particleTab == 1)
+    if (ctx.effectsTab == static_cast<int32_t>(EditorEffectsTab::Emitters))
     {
         return emValid ? EditorApp::ParticleGizmoTarget::Emitter
                        : (vfValid ? EditorApp::ParticleGizmoTarget::VectorField
                                   : EditorApp::ParticleGizmoTarget::None);
     }
-    if (ctx.particleTab == 2)
+    if (ctx.effectsTab == static_cast<int32_t>(EditorEffectsTab::Fields))
     {
         return vfValid ? EditorApp::ParticleGizmoTarget::VectorField
                        : (emValid ? EditorApp::ParticleGizmoTarget::Emitter
                                   : EditorApp::ParticleGizmoTarget::None);
+    }
+    if (ctx.effectsTab != static_cast<int32_t>(EditorEffectsTab::Bursts))
+    {
+        return EditorApp::ParticleGizmoTarget::None;
     }
     if (ctx.hasPick)
     {
@@ -288,6 +336,11 @@ EditorApp::ParticleGizmoTarget ResolveTabDefaultTarget(const ParticleGizmoContex
 void SyncActiveParticleGizmoTarget(ParticleGizmoContext &ctx)
 {
     ClampParticleSelections(ctx);
+    if (!IsEditorEffectsParticleTab(ctx.effectsTab))
+    {
+        ctx.gizmo.activeTarget = EditorApp::ParticleGizmoTarget::None;
+        return;
+    }
     if (ctx.gizmo.dragging)
     {
         return;
@@ -298,7 +351,7 @@ void SyncActiveParticleGizmoTarget(ParticleGizmoContext &ctx)
     const bool emValid = ctx.selectedEmitter >= 0 && ctx.selectedEmitter < emCount;
     const bool vfValid = ctx.selectedField >= 0 && ctx.selectedField < vfCount;
 
-    if (ctx.particleTab == 0)
+    if (ctx.effectsTab == static_cast<int32_t>(EditorEffectsTab::Bursts))
     {
         const bool keepEm = ctx.gizmo.activeTarget == EditorApp::ParticleGizmoTarget::Emitter && emValid;
         const bool keepVf = ctx.gizmo.activeTarget == EditorApp::ParticleGizmoTarget::VectorField && vfValid;
@@ -813,7 +866,7 @@ void DrawParticleGizmoToolbar(ParticleGizmoContext &ctx)
     SyncActiveParticleGizmoTarget(ctx);
     static constexpr const char *kToolNames[3] = { "Move + Rotate", "Rotate", "Move" };
     int32_t toolIdx = static_cast<int32_t>(ctx.gizmo.tool);
-    if (EditorGuiCombo("gizmo_tool", &toolIdx, kToolNames, 3))
+    if (EditorGuiCombo("particle.gizmo_tool", &toolIdx, kToolNames, 3))
     {
         ctx.gizmo.tool = static_cast<EditorApp::ParticleGizmoTool>(toolIdx);
     }
@@ -825,33 +878,6 @@ void DrawParticleGizmoToolbar(ParticleGizmoContext &ctx)
     }
 }
 
-bool EditStringInput(const char *label, std::string &value)
-{
-    std::array<char, 256> buf = {};
-    const size_t copyLen = std::min(value.size(), buf.size() - 1u);
-    std::memcpy(buf.data(), value.data(), copyLen);
-    if (ImGui::InputText(label, buf.data(), buf.size()))
-    {
-        value = buf.data();
-        return true;
-    }
-    return false;
-}
-
-struct ParticleUiContext
-{
-    EditorSceneRuntime &runtime;
-    const EditorRenderSettings &baselineSettings;
-    QrInstance instance = nullptr;
-    const float *cameraPos = nullptr;
-    const float *viewForward = nullptr;
-    bool hasPick = false;
-    const float *pickPoint = nullptr;
-    const float *pickNormal = nullptr;
-    EditorApp::ParticleGizmoState &gizmo;
-    bool &previewLightStyles;
-};
-
 void DrawParticleHdrBloomSection(EditorRenderSettings &settings,
                                  const EditorRenderSettings &baseline)
 {
@@ -859,9 +885,8 @@ void DrawParticleHdrBloomSection(EditorRenderSettings &settings,
                            "Optical post-effect Bloom reacting to HDR particle and scene radiance.");
     bool resetInt = false;
     EditorGuiSliderFloat(
-        "bloom_intensity", &settings.bloomIntensity, 0.0f, 0.12f,
-        { std::abs(settings.bloomIntensity - baseline.bloomIntensity) > 1e-5f, true,
-          "Post-effect optical HDR Bloom halo strength around bright particles and lights.",
+        "rt_bloom_intensity", &settings.bloomIntensity, 0.0f, 0.12f,
+        { std::abs(settings.bloomIntensity - baseline.bloomIntensity) > 1e-5f, true, nullptr,
           "%.3f", &resetInt });
     if (resetInt)
     {
@@ -870,9 +895,8 @@ void DrawParticleHdrBloomSection(EditorRenderSettings &settings,
 
     bool resetThr = false;
     EditorGuiSliderFloat(
-        "bloom_threshold", &settings.bloomThreshold, 0.5f, 20.0f,
-        { std::abs(settings.bloomThreshold - baseline.bloomThreshold) > 1e-4f, true,
-          "Exposure-normalized HDR luminance threshold where particles begin to cast Bloom glow.",
+        "rt_bloom_threshold", &settings.bloomThreshold, 0.5f, 20.0f,
+        { std::abs(settings.bloomThreshold - baseline.bloomThreshold) > 1e-4f, true, nullptr,
           "%.2f", &resetThr });
     if (resetThr)
     {
@@ -903,8 +927,7 @@ void DrawBurstTesterTab(const ParticleUiContext &ctx, bool &clickArmed,
 {
     EditorGuiSectionHeader("Interactive Surface Burst Tester",
                            "Click 3D geometry in the viewport or fire a preset burst immediately.");
-    EditorGuiCheckbox("click surface to burst", &clickArmed,
-                      { clickArmed, true, "Trigger selected burst preset on LMB viewport pick." });
+    EditorGuiCheckbox("particle.click_to_burst", &clickArmed, { clickArmed, true });
 
     static constexpr int32_t kPresetCount = int32_t(EditorParticlePreset::Count) - 1;
     std::array<const char *, size_t(kPresetCount)> presetNames = {};
@@ -913,13 +936,14 @@ void DrawBurstTesterTab(const ParticleUiContext &ctx, bool &clickArmed,
         presetNames[size_t(i)] = EditorParticlePresetLabel(static_cast<EditorParticlePreset>(i + 1));
     }
     int32_t presetIdx = std::clamp(int32_t(preset) - 1, 0, kPresetCount - 1);
-    if (EditorGuiCombo("burst_preset", &presetIdx, presetNames.data(), kPresetCount))
+    if (EditorGuiCombo("particle.burst_preset", &presetIdx, presetNames.data(), kPresetCount))
     {
         preset = static_cast<EditorParticlePreset>(presetIdx + 1);
     }
-    EditorGuiSliderFloat("burst_scale", &scale, 0.25f, 4.0f, { false, true, nullptr, "%.2f" });
-    EditorGuiSliderFloat("impact_energy", &impactEnergy, 0.25f, 3.0f,
-                         { false, true, "Multiplies splash speed and crown energy.", "%.2fx" });
+    EditorGuiSliderFloat("particle.burst_scale", &scale, 0.25f, 4.0f,
+                         { false, true, nullptr, "%.2f" });
+    EditorGuiSliderFloat("particle.impact_energy", &impactEnergy, 0.25f, 3.0f,
+                         { false, true, nullptr, "%.2fx" });
     if (ImGui::SmallButton("Bullet (0.3x)"))
     {
         scale = 0.30f;
@@ -937,10 +961,8 @@ void DrawBurstTesterTab(const ParticleUiContext &ctx, bool &clickArmed,
         scale = 2.80f;
         impactEnergy = 1.60f;
     }
-    EditorGuiSliderFloat("hdr_brightness", &emissionScale, 0.0f, 5.0f,
-                         { false, true,
-                           "Scales burst HDR emission into optical Bloom and tonemapping.",
-                           "%.2fx" });
+    EditorGuiSliderFloat("particle.hdr_brightness", &emissionScale, 0.0f, 5.0f,
+                         { false, true, nullptr, "%.2fx" });
 
     ImGui::BeginDisabled(!ctx.hasPick || ctx.instance == nullptr);
     if (ImGui::Button("Fire at Pick Point", ImVec2(-1.0f, 0.0f)))
@@ -985,91 +1007,88 @@ void DrawBurstTesterTab(const ParticleUiContext &ctx, bool &clickArmed,
 void DrawEmitterTransformAndRates(EditorParticleEmitterDef &em, bool &dirty)
 {
     EditorGuiSectionHeader("Transform & Emission");
-    dirty |= EditorGuiCheckbox("enabled", &em.enabled);
-    dirty |= EditorGuiVec3Input("origin", em.origin, 2.0f);
-    dirty |= EditorGuiVec3Input("direction", em.direction, 0.05f);
-    dirty |= EditorGuiSliderFloat("cone_half_angle", &em.coneHalfAngleDeg, 0.0f, 180.0f,
+    dirty |= EditorGuiCheckbox("particle.enabled", &em.enabled);
+    dirty |= EditorGuiVec3Input("particle.origin", em.origin, 2.0f);
+    dirty |= EditorGuiVec3Input("particle.direction", em.direction, 0.05f);
+    dirty |= EditorGuiSliderFloat("particle.cone_half_angle", &em.coneHalfAngleDeg, 0.0f, 180.0f,
                                   { false, true, nullptr, "%.1f deg" });
-    dirty |= EditorGuiSliderFloat("spawn_rate", &em.spawnRate, 0.0f, 500.0f,
+    dirty |= EditorGuiSliderFloat("particle.spawn_rate", &em.spawnRate, 0.0f, 500.0f,
                                   { false, true, nullptr, "%.1f /s" });
     int32_t burstCount = static_cast<int32_t>(em.burstCount);
-    if (EditorGuiSliderInt("burst_count", &burstCount, 1, 2048))
+    if (EditorGuiSliderInt("particle.burst_count", &burstCount, 1, 2048))
     {
         em.burstCount = static_cast<uint32_t>(burstCount);
         dirty = true;
     }
-    dirty |= EditorGuiSliderFloat("origin_jitter", &em.originJitterUnits, 0.0f, 64.0f,
+    dirty |= EditorGuiSliderFloat("particle.origin_jitter", &em.originJitterUnits, 0.0f, 64.0f,
                                   { false, true, nullptr, "%.1f u" });
-    dirty |= EditorGuiVec3Input("spawn_box_half_extents", em.spawnBoxHalfExtents, 4.0f);
-    dirty |= EditorGuiSliderFloat("speed_min", &em.speedMinUnits, 0.0f, 1000.0f,
+    dirty |= EditorGuiVec3Input("particle.spawn_box_half_extents", em.spawnBoxHalfExtents, 4.0f);
+    dirty |= EditorGuiSliderFloat("particle.speed_min", &em.speedMinUnits, 0.0f, 1000.0f,
                                   { false, true, nullptr, "%.1f u/s" });
-    dirty |= EditorGuiSliderFloat("speed_max", &em.speedMaxUnits, 0.0f, 1200.0f,
+    dirty |= EditorGuiSliderFloat("particle.speed_max", &em.speedMaxUnits, 0.0f, 1200.0f,
                                   { false, true, nullptr, "%.1f u/s" });
 }
 
 void DrawEmitterAppearanceAndPhysics(EditorParticleEmitterDef &em, bool &dirty)
 {
-    static constexpr const char *kModeNames[6] = {
-        "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid", "Nail 3D"
+    static constexpr const char *kModeNames[7] = {
+        "Spark", "Billboard", "Retro Square", "Debris 3D", "Liquid", "Nail 3D", "Glow Orb"
     };
     EditorGuiSectionHeader("Rendering & Physics");
     int32_t modeIdx = static_cast<int32_t>(em.renderMode);
-    if (EditorGuiCombo("render_mode", &modeIdx, kModeNames, 6))
+    if (EditorGuiCombo("particle.render_mode", &modeIdx, kModeNames, 7))
     {
         em.renderMode = static_cast<QrGpuParticleRenderMode>(modeIdx);
         dirty = true;
     }
-    dirty |= EditorGuiSliderFloat("size_min", &em.sizeStartMinUnits, 0.5f, 32.0f,
+    dirty |= EditorGuiSliderFloat("particle.size_min", &em.sizeStartMinUnits, 0.5f, 32.0f,
                                   { false, true, nullptr, "%.2f u" });
-    dirty |= EditorGuiSliderFloat("size_max", &em.sizeStartMaxUnits, 0.5f, 48.0f,
+    dirty |= EditorGuiSliderFloat("particle.size_max", &em.sizeStartMaxUnits, 0.5f, 48.0f,
                                   { false, true, nullptr, "%.2f u" });
-    dirty |= EditorGuiSliderFloat("size_end_scale", &em.sizeEndScale, 0.0f, 4.0f);
-    dirty |= EditorGuiSliderFloat("velocity_stretch", &em.velocityStretch, 0.0f, 0.15f,
+    dirty |= EditorGuiSliderFloat("particle.size_end_scale", &em.sizeEndScale, 0.0f, 4.0f);
+    dirty |= EditorGuiSliderFloat("particle.velocity_stretch", &em.velocityStretch, 0.0f, 0.15f,
                                   { false, true, nullptr, "%.3f s" });
-    dirty |= EditorGuiSliderFloat("lifetime_min", &em.lifetimeMin, 0.05f, 12.0f);
-    dirty |= EditorGuiSliderFloat("lifetime_max", &em.lifetimeMax, 0.05f, 15.0f);
-    dirty |= EditorGuiSliderFloat("gravity_scale", &em.gravityScale, -2.0f, 3.0f);
-    dirty |= EditorGuiSliderFloat("drag", &em.drag, 0.0f, 8.0f);
-    dirty |= EditorGuiSliderFloat("restitution", &em.restitution, 0.0f, 1.0f);
-    dirty |= EditorGuiSliderFloat("friction", &em.friction, 0.0f, 1.0f);
-    dirty |= EditorGuiColorHex("color_start", em.colorStart);
-    dirty |= EditorGuiColorHex("color_end", em.colorEnd);
-    dirty |= EditorGuiSliderFloat(
-        "hdr_emission", &em.emission, 0.0f, 150.0f,
-        { false, true,
-          "Linear HDR self-emission strength (values above ~10 trigger optical HDR Bloom halos).",
-          "%.1f" });
-    dirty |= EditorGuiSliderFloat("spin_speed", &em.spinSpeed, -20.0f, 20.0f);
-    dirty |= EditorGuiCheckbox("collide_world", &em.collideWorld);
-    dirty |= EditorGuiCheckbox("rest_on_floor", &em.restOnFloor);
-    dirty |= EditorGuiCheckbox("kill_on_collision", &em.killOnCollision);
-    dirty |= EditorGuiCheckbox("kill_on_liquid_entry", &em.killOnLiquidEntry);
-    dirty |= EditorGuiCheckbox("shatter_on_collision", &em.shatterOnCollision);
-    dirty |= EditorGuiCheckbox("soft_depth_fade", &em.softDepthFade);
-    dirty |= EditorGuiCheckbox("affected_by_fields", &em.affectedByVectorFields);
-    dirty |= EditorGuiCheckbox("self_lit", &em.selfLit);
-    dirty |= EditorGuiCheckbox("additive_blend", &em.additiveBlend);
+    dirty |= EditorGuiSliderFloat("particle.lifetime_min", &em.lifetimeMin, 0.05f, 12.0f);
+    dirty |= EditorGuiSliderFloat("particle.lifetime_max", &em.lifetimeMax, 0.05f, 15.0f);
+    dirty |= EditorGuiSliderFloat("particle.gravity_scale", &em.gravityScale, -2.0f, 3.0f);
+    dirty |= EditorGuiSliderFloat("particle.drag", &em.drag, 0.0f, 8.0f);
+    dirty |= EditorGuiSliderFloat("particle.restitution", &em.restitution, 0.0f, 1.0f);
+    dirty |= EditorGuiSliderFloat("particle.friction", &em.friction, 0.0f, 1.0f);
+    dirty |= EditorGuiColorHex("particle.color_start", em.colorStart);
+    dirty |= EditorGuiColorHex("particle.color_end", em.colorEnd);
+    dirty |= EditorGuiSliderFloat("particle.hdr_emission", &em.emission, 0.0f, 150.0f,
+                                  { false, true, nullptr, "%.1f" });
+    dirty |= EditorGuiSliderFloat("particle.spin_speed", &em.spinSpeed, -20.0f, 20.0f);
+    dirty |= EditorGuiCheckbox("particle.collide_world", &em.collideWorld);
+    dirty |= EditorGuiCheckbox("particle.rest_on_floor", &em.restOnFloor);
+    dirty |= EditorGuiCheckbox("particle.kill_on_collision", &em.killOnCollision);
+    dirty |= EditorGuiCheckbox("particle.kill_on_liquid_entry", &em.killOnLiquidEntry);
+    dirty |= EditorGuiCheckbox("particle.shatter_on_collision", &em.shatterOnCollision);
+    dirty |= EditorGuiCheckbox("particle.soft_depth_fade", &em.softDepthFade);
+    dirty |= EditorGuiCheckbox("particle.affected_by_fields", &em.affectedByVectorFields);
+    dirty |= EditorGuiCheckbox("particle.self_lit", &em.selfLit);
+    dirty |= EditorGuiCheckbox("particle.additive_blend", &em.additiveBlend);
 }
 
 void DrawEmitterMediumSection(EditorParticleEmitterDef &em, bool &dirty)
 {
     EditorGuiSectionHeader("Medium Interaction (Water / Slime / Lava)",
                            "Controls how particles react when entering or moving inside host medium volumes.");
-    dirty |= EditorGuiCheckbox("affected_by_media", &em.affectedByMedia);
+    dirty |= EditorGuiCheckbox("particle.affected_by_media", &em.affectedByMedia);
     if (!em.affectedByMedia)
     {
         return;
     }
-    dirty |= EditorGuiCheckbox("extinguish_in_liquid", &em.extinguishInLiquid);
-    dirty |= EditorGuiCheckbox("pop_on_liquid_exit", &em.popOnLiquidExit);
-    dirty |= EditorGuiCheckbox("float_on_surface", &em.floatOnSurface);
-    dirty |= EditorGuiCheckbox("no_floor_rest_in_liquid", &em.noFloorRestInLiquid);
-    dirty |= EditorGuiSliderFloat("buoyancy", &em.buoyancy, -1.0f, 3.0f);
-    dirty |= EditorGuiSliderFloat("medium_drag_scale", &em.mediumDragScale, 0.0f, 5.0f);
-    dirty |= EditorGuiSliderFloat("quench_rate", &em.quenchRate, 0.0f, 30.0f);
-    dirty |= EditorGuiSliderFloat("hazard_decay_rate", &em.hazardDecayRate, 0.0f, 20.0f);
-    dirty |= EditorGuiSliderFloat("entry_speed_retention", &em.entrySpeedRetention, 0.02f, 1.0f);
-    dirty |= EditorGuiSliderFloat("medium_turbulence_scale", &em.mediumTurbulenceScale, 0.0f, 3.0f);
+    dirty |= EditorGuiCheckbox("particle.extinguish_in_liquid", &em.extinguishInLiquid);
+    dirty |= EditorGuiCheckbox("particle.pop_on_liquid_exit", &em.popOnLiquidExit);
+    dirty |= EditorGuiCheckbox("particle.float_on_surface", &em.floatOnSurface);
+    dirty |= EditorGuiCheckbox("particle.no_floor_rest_in_liquid", &em.noFloorRestInLiquid);
+    dirty |= EditorGuiSliderFloat("particle.buoyancy", &em.buoyancy, -1.0f, 3.0f);
+    dirty |= EditorGuiSliderFloat("particle.medium_drag_scale", &em.mediumDragScale, 0.0f, 5.0f);
+    dirty |= EditorGuiSliderFloat("particle.quench_rate", &em.quenchRate, 0.0f, 30.0f);
+    dirty |= EditorGuiSliderFloat("particle.hazard_decay_rate", &em.hazardDecayRate, 0.0f, 20.0f);
+    dirty |= EditorGuiSliderFloat("particle.entry_speed_retention", &em.entrySpeedRetention, 0.02f, 1.0f);
+    dirty |= EditorGuiSliderFloat("particle.medium_turbulence_scale", &em.mediumTurbulenceScale, 0.0f, 3.0f);
 }
 
 void DrawEmitterLightStyleStatus(const ParticleUiContext &ctx, const EditorParticleEmitterDef &em)
@@ -1091,7 +1110,7 @@ void DrawEmitterSurfaceStainsSection(EditorParticleEmitterDef &em, bool &dirty)
 {
     EditorGuiSectionHeader("Surface Stains (Persistent PBR)",
                            "Leave persistent wet/pigmented/hot stains where particles hit static geometry.");
-    dirty |= EditorGuiCheckbox("leave_surface_stain", &em.leaveStain);
+    dirty |= EditorGuiCheckbox("particle.leave_surface_stain", &em.leaveStain);
     if (!em.leaveStain)
     {
         return;
@@ -1101,21 +1120,20 @@ void DrawEmitterSurfaceStainsSection(EditorParticleEmitterDef &em, bool &dirty)
         "None", "Blood", "Acid", "Water", "Lava", "Scorch", "Custom"
     };
     int32_t kindIdx = std::clamp(int32_t(em.stainKind), 0, 6);
-    if (EditorGuiCombo("stain_kind", &kindIdx, kStainKinds, 7))
+    if (EditorGuiCombo("particle.stain_kind", &kindIdx, kStainKinds, 7))
     {
         em.stainKind = static_cast<QrSurfaceStainKind>(kindIdx);
         dirty = true;
     }
-    dirty |= EditorGuiSliderFloat("stain_radius", &em.stainRadiusUnits, 0.0f, 20.0f,
-                                  { false, true, "Radius in Quake units (0 = derive from particle size).",
-                                    "%.1f u" });
-    dirty |= EditorGuiSliderFloat("stain_opacity", &em.stainOpacity, 0.0f, 1.0f,
+    dirty |= EditorGuiSliderFloat("particle.stain_radius", &em.stainRadiusUnits, 0.0f, 20.0f,
+                                  { false, true, nullptr, "%.1f u" });
+    dirty |= EditorGuiSliderFloat("particle.stain_opacity", &em.stainOpacity, 0.0f, 1.0f,
                                   { false, true, nullptr, "%.2f" });
-    dirty |= EditorGuiSliderFloat("stain_wetness", &em.stainWetness, 0.0f, 1.0f,
+    dirty |= EditorGuiSliderFloat("particle.stain_wetness", &em.stainWetness, 0.0f, 1.0f,
                                   { false, true, nullptr, "%.2f" });
-    dirty |= EditorGuiSliderFloat("stain_heat", &em.stainHeat, 0.0f, 1.0f,
+    dirty |= EditorGuiSliderFloat("particle.stain_heat", &em.stainHeat, 0.0f, 1.0f,
                                   { false, true, nullptr, "%.2f" });
-    if (EditorGuiColorHex("stain_color", em.stainColor))
+    if (EditorGuiColorHex("particle.stain_color", em.stainColor))
     {
         if (em.preset == EditorParticlePreset::AcidSplash)
         {
@@ -1134,7 +1152,7 @@ void DrawEmitterLightStyleSection(const ParticleUiContext &ctx, EditorParticleEm
         "None", "Modulate", "Flicker Burst (Short-Circuit)", "On Low", "On High"
     };
     int32_t modeIdx = std::clamp(int32_t(em.lightStyleMode), 0, 4);
-    if (EditorGuiCombo("light_style_mode", &modeIdx, kStyleModes, 5))
+    if (EditorGuiCombo("particle.light_style_mode", &modeIdx, kStyleModes, 5))
     {
         em.lightStyleMode = static_cast<QrParticleLightStyleMode>(modeIdx);
         dirty = true;
@@ -1144,8 +1162,7 @@ void DrawEmitterLightStyleSection(const ParticleUiContext &ctx, EditorParticleEm
         return;
     }
 
-    dirty |= EditorGuiCheckbox("auto_nearest_light", &em.lightStyleAuto,
-                               { false, true, "Follow nearest animated light on map (<= 256 u)." });
+    dirty |= EditorGuiCheckbox("particle.auto_nearest_light", &em.lightStyleAuto);
     if (em.lightStyleAuto)
     {
         DrawEmitterLightStyleStatus(ctx, em);
@@ -1153,29 +1170,24 @@ void DrawEmitterLightStyleSection(const ParticleUiContext &ctx, EditorParticleEm
     else
     {
         int32_t presetStyle = std::clamp(em.lightStyleIndex, 0, kEditorStyleCount - 1);
-        if (EditorGuiCombo("style_preset", &presetStyle, kEditorStyleNames, kEditorStyleCount))
+        if (EditorGuiCombo("particle.style_preset", &presetStyle, kEditorStyleNames,
+                           kEditorStyleCount))
         {
             em.lightStyleIndex = presetStyle;
             dirty = true;
         }
-        dirty |= EditorGuiSliderInt("style_index", &em.lightStyleIndex, 0,
-                                    int32_t(QR_LIGHT_STYLE_COUNT) - 1,
-                                    { false, true, "0..63 style index (12..63 = custom switchable)." });
+        dirty |= EditorGuiSliderInt("particle.style_index", &em.lightStyleIndex, 0,
+                                    int32_t(QR_LIGHT_STYLE_COUNT) - 1);
     }
 
-    const char *thrTip = em.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST
-                             ? "Minimum style brightness delta between frames to trigger a spark burst."
-                             : "Brightness cutoff for active emission.";
-    dirty |= EditorGuiSliderFloat("style_threshold", &em.lightStyleThreshold, 0.02f, 1.50f,
-                                  { false, true, thrTip, "%.2f" });
+    dirty |= EditorGuiSliderFloat("particle.style_threshold", &em.lightStyleThreshold, 0.02f, 1.50f,
+                                  { false, true, nullptr, "%.2f" });
     if (em.lightStyleMode == QR_PARTICLE_LIGHT_STYLE_FLICKER_BURST)
     {
-        dirty |= EditorGuiSliderFloat("style_cooldown", &em.lightStyleCooldown, 0.0f, 1.0f,
-                                      { false, true, "Minimum seconds between short-circuit bursts.",
-                                        "%.2f s" });
+        dirty |= EditorGuiSliderFloat("particle.style_cooldown", &em.lightStyleCooldown, 0.0f, 1.0f,
+                                      { false, true, nullptr, "%.2f s" });
     }
-    EditorGuiCheckbox("preview_light_styles", &ctx.previewLightStyles,
-                      { false, true, "Animate light styles in real time inside editor viewport." });
+    EditorGuiCheckbox("particle.preview_light_styles", &ctx.previewLightStyles);
 }
 
 void SpawnEmitterItem(const ParticleUiContext &ctx, int32_t &selectedIdx, const float pos[3])
@@ -1221,7 +1233,7 @@ void DrawEmitterList(const ParticleUiContext &ctx, int32_t &selectedIdx)
 void DrawSelectedEmitterInspector(const ParticleUiContext &ctx, int32_t selectedIdx, uint32_t pickCluster)
 {
     EditorParticleEmitterDef &em = ctx.runtime.particleEmitters[size_t(selectedIdx)];
-    bool dirty = EditStringInput("Name##EmName", em.name);
+    bool dirty = EditorGuiTextInput("particle.name", em.name);
     int32_t presetIdx = static_cast<int32_t>(em.preset);
     static constexpr int32_t kAllPresetCount = int32_t(EditorParticlePreset::Count);
     std::array<const char *, size_t(kAllPresetCount)> kPresets = {};
@@ -1229,7 +1241,7 @@ void DrawSelectedEmitterInspector(const ParticleUiContext &ctx, int32_t selected
     {
         kPresets[size_t(i)] = EditorParticlePresetLabel(static_cast<EditorParticlePreset>(i));
     }
-    if (EditorGuiCombo("apply_preset", &presetIdx, kPresets.data(), kAllPresetCount))
+    if (EditorGuiCombo("particle.apply_preset", &presetIdx, kPresets.data(), kAllPresetCount))
     {
         ApplyEditorParticlePreset(static_cast<EditorParticlePreset>(presetIdx), em);
         dirty = true;
@@ -1253,6 +1265,15 @@ void DrawSelectedEmitterInspector(const ParticleUiContext &ctx, int32_t selected
     }
 }
 
+void ResetParticleGizmoDragState(EditorApp::ParticleGizmoState &gizmo)
+{
+    gizmo.dragging = false;
+    gizmo.dragHandle = EditorApp::ParticleGizmoHandle::None;
+    gizmo.dragAxis = -1;
+    gizmo.hoverHandle = EditorApp::ParticleGizmoHandle::None;
+    gizmo.hoverAxis = -1;
+}
+
 void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_t pickCluster)
 {
     const float placePos[3] = {
@@ -1270,6 +1291,7 @@ void DrawEmittersTab(const ParticleUiContext &ctx, int32_t &selectedIdx, uint32_
     ImGui::BeginDisabled(!validIdx);
     if (ImGui::Button("Delete Emitter"))
     {
+        ResetParticleGizmoDragState(ctx.gizmo);
         ctx.runtime.particleEmitters.erase(ctx.runtime.particleEmitters.begin() + selectedIdx);
         selectedIdx = std::min(selectedIdx, static_cast<int32_t>(ctx.runtime.particleEmitters.size()) - 1);
         ctx.runtime.particlesDirty = true;
@@ -1295,14 +1317,14 @@ void DrawVectorFieldInspector(const ParticleUiContext &ctx, int32_t selectedIdx)
     bool dirty = false;
 
     EditorGuiSectionHeader("Vector Field Properties");
-    dirty |= EditStringInput("Name##VFieldName", vf.name);
-    dirty |= EditorGuiCheckbox("enabled##VField", &vf.enabled);
+    dirty |= EditorGuiTextInput("vfield.name", vf.name);
+    dirty |= EditorGuiCheckbox("vfield.enabled", &vf.enabled);
 
     static constexpr const char *kKindNames[5] = {
         "LUT 3D (.fga)", "Curl Noise", "Vortex", "Point Force", "Directional"
     };
     int32_t kindIdx = static_cast<int32_t>(vf.kind);
-    if (EditorGuiCombo("kind", &kindIdx, kKindNames, 5))
+    if (EditorGuiCombo("vfield.kind", &kindIdx, kKindNames, 5))
     {
         vf.kind = static_cast<QrVectorFieldKind>(kindIdx);
         dirty = true;
@@ -1310,7 +1332,7 @@ void DrawVectorFieldInspector(const ParticleUiContext &ctx, int32_t selectedIdx)
 
     if (vf.kind == QR_VECTOR_FIELD_KIND_LUT_3D)
     {
-        dirty |= EditStringInput(".fga file path", vf.fgaPath);
+        dirty |= EditorGuiTextInput("vfield.fga_path", vf.fgaPath);
         if (ImGui::Button("Reload .fga Cache"))
         {
             ctx.runtime.vectorFieldCache.erase(vf.fgaPath);
@@ -1318,24 +1340,24 @@ void DrawVectorFieldInspector(const ParticleUiContext &ctx, int32_t selectedIdx)
         }
     }
 
-    dirty |= EditorGuiVec3Input("center", vf.center, 4.0f);
+    dirty |= EditorGuiVec3Input("vfield.center", vf.center, 4.0f);
     if (ctx.hasPick && ImGui::Button("Move Box to Pick Point"))
     {
         std::copy_n(ctx.pickPoint, 3, vf.center);
         dirty = true;
     }
-    dirty |= EditorGuiVec3Input("half_extents", vf.halfExtents, 4.0f);
-    dirty |= EditorGuiVec3Input("angles_deg", vf.anglesDeg, 1.0f);
-    dirty |= EditorGuiVec3Input("axis", vf.axis, 0.05f);
-    dirty |= EditorGuiSliderFloat("intensity", &vf.intensityUnits, 0.0f, 1600.0f,
+    dirty |= EditorGuiVec3Input("vfield.half_extents", vf.halfExtents, 4.0f);
+    dirty |= EditorGuiVec3Input("vfield.angles_deg", vf.anglesDeg, 1.0f);
+    dirty |= EditorGuiVec3Input("vfield.axis", vf.axis, 0.05f);
+    dirty |= EditorGuiSliderFloat("vfield.intensity", &vf.intensityUnits, 0.0f, 1600.0f,
                                   { false, true, nullptr, "%.1f" });
-    dirty |= EditorGuiSliderFloat("max_speed", &vf.maxSpeedUnits, 10.0f, 1600.0f,
+    dirty |= EditorGuiSliderFloat("vfield.max_speed", &vf.maxSpeedUnits, 10.0f, 1600.0f,
                                   { false, true, nullptr, "%.1f u/s" });
-    dirty |= EditorGuiSliderFloat("tightness", &vf.tightness, 0.0f, 1.0f);
-    dirty |= EditorGuiSliderFloat("edge_falloff", &vf.edgeFalloff, 0.0f, 1.0f);
-    dirty |= EditorGuiSliderFloat("curl_frequency", &vf.curlFrequencyPerUnit, 0.001f, 0.25f,
+    dirty |= EditorGuiSliderFloat("vfield.tightness", &vf.tightness, 0.0f, 1.0f);
+    dirty |= EditorGuiSliderFloat("vfield.edge_falloff", &vf.edgeFalloff, 0.0f, 1.0f);
+    dirty |= EditorGuiSliderFloat("vfield.curl_frequency", &vf.curlFrequencyPerUnit, 0.001f, 0.25f,
                                   { false, true, nullptr, "%.3f /u" });
-    dirty |= EditorGuiSliderFloat("curl_scroll_speed", &vf.curlScrollUnitsPerSec, -400.0f, 400.0f,
+    dirty |= EditorGuiSliderFloat("vfield.curl_scroll_speed", &vf.curlScrollUnitsPerSec, -400.0f, 400.0f,
                                   { false, true, nullptr, "%.1f u/s" });
     if (dirty)
     {
@@ -1365,6 +1387,7 @@ void DrawVectorFieldsTab(const ParticleUiContext &ctx, int32_t &selectedIdx)
     ImGui::BeginDisabled(!validIdx);
     if (ImGui::Button("Delete Vector Field"))
     {
+        ResetParticleGizmoDragState(ctx.gizmo);
         ctx.runtime.vectorFields.erase(ctx.runtime.vectorFields.begin() + selectedIdx);
         selectedIdx = std::min(selectedIdx, static_cast<int32_t>(ctx.runtime.vectorFields.size()) - 1);
         ctx.runtime.particlesDirty = true;
@@ -1413,6 +1436,34 @@ void DrawSubtleParticleMediumVolumes(ImDrawList *drawList, const EditorCameraBas
     }
 }
 
+struct ParticleBadgePickState
+{
+    float cursorX = 0.0f;
+    float cursorY = 0.0f;
+    float bestDist = kGizmoPickRadiusPx;
+    EditorApp::ParticleGizmoTarget bestTarget = EditorApp::ParticleGizmoTarget::None;
+    int32_t bestIdx = -1;
+};
+
+void ConsiderParticleBadgePoint(const EditorCameraBasis &cam, const float worldPos[3],
+                                EditorApp::ParticleGizmoTarget target, int32_t index,
+                                ParticleBadgePickState &pick)
+{
+    float sx = 0.0f;
+    float sy = 0.0f;
+    if (!ProjectCamPoint(cam, worldPos, sx, sy))
+    {
+        return;
+    }
+    const float d = std::hypot(pick.cursorX - sx, pick.cursorY - sy);
+    if (d <= pick.bestDist)
+    {
+        pick.bestDist = d;
+        pick.bestTarget = target;
+        pick.bestIdx = index;
+    }
+}
+
 } // namespace
 
 void EditorApp::HandleParticleModePick(const EditorFacePick &facePick)
@@ -1439,12 +1490,13 @@ void EditorApp::HandleParticleModePick(const EditorFacePick &facePick)
     m_hasPickPoint = true;
     m_pickCluster = facePick.cluster;
     std::copy_n(facePick.point, 3, m_pickPoint);
-    if (m_particleTab == 0)
+    const bool onBurstsTab = (m_effectsTab == static_cast<int32_t>(EditorEffectsTab::Bursts));
+    if (onBurstsTab)
     {
         m_particleGizmo.activeTarget = ParticleGizmoTarget::BurstAim;
     }
 
-    if (m_burstTestClickArmed && m_particleTab == 0 && m_instance != nullptr)
+    if (m_burstTestClickArmed && onBurstsTab && m_instance != nullptr)
     {
         SpawnInteractiveBurstAt(m_runtime, m_instance, m_burstTestPreset, facePick.point,
                                 m_pickNormal, m_burstTestScale, m_burstTestEmissionScale,
@@ -1456,7 +1508,8 @@ void EditorApp::UpdateParticleGizmoHover(float cursorX, float cursorY, bool uiWa
 {
     m_particleGizmo.hoverHandle = ParticleGizmoHandle::None;
     m_particleGizmo.hoverAxis = -1;
-    if (m_editorMode != EditorMode::Particles || !m_showPanel)
+    if (m_editorMode != EditorMode::Effects || !IsEditorEffectsParticleTab(m_effectsTab) ||
+        !m_showPanel)
     {
         return;
     }
@@ -1471,10 +1524,7 @@ void EditorApp::UpdateParticleGizmoHover(float cursorX, float cursorY, bool uiWa
         return;
     }
 
-    ParticleGizmoContext gCtx{
-        m_runtime, m_selectedParticleEmitter, m_selectedVectorField, m_particleTab,
-        m_hasPickPoint, m_pickPoint, m_pickNormal, m_particleGizmo
-    };
+    ParticleGizmoContext gCtx = EditorParticleBridge::MakeGizmoContext(*this);
     const EditorCameraBasis cam = CameraBasis();
     const ParticleGizmoBasis basis = BuildParticleGizmoBasis(gCtx, cam);
     const ParticleGizmoHit hit = HitTestParticleGizmo(cam, basis, m_particleGizmo, ImVec2(cursorX, cursorY));
@@ -1484,14 +1534,12 @@ void EditorApp::UpdateParticleGizmoHover(float cursorX, float cursorY, bool uiWa
 
 bool EditorApp::BeginParticleGizmoDrag(float cursorX, float cursorY)
 {
-    if (m_editorMode != EditorMode::Particles || !m_showPanel)
+    if (m_editorMode != EditorMode::Effects || !IsEditorEffectsParticleTab(m_effectsTab) ||
+        !m_showPanel)
     {
         return false;
     }
-    ParticleGizmoContext gCtx{
-        m_runtime, m_selectedParticleEmitter, m_selectedVectorField, m_particleTab,
-        m_hasPickPoint, m_pickPoint, m_pickNormal, m_particleGizmo
-    };
+    ParticleGizmoContext gCtx = EditorParticleBridge::MakeGizmoContext(*this);
     const EditorCameraBasis cam = CameraBasis();
     const ParticleGizmoBasis basis = BuildParticleGizmoBasis(gCtx, cam);
     const ParticleGizmoHit hit = HitTestParticleGizmo(cam, basis, m_particleGizmo, ImVec2(cursorX, cursorY));
@@ -1515,7 +1563,8 @@ bool EditorApp::BeginParticleGizmoDrag(float cursorX, float cursorY)
 
 void EditorApp::UpdateParticleGizmoDrag(float cursorX, float cursorY)
 {
-    if (!m_particleGizmo.dragging || m_editorMode != EditorMode::Particles)
+    if (!m_particleGizmo.dragging || m_editorMode != EditorMode::Effects ||
+        !IsEditorEffectsParticleTab(m_effectsTab))
     {
         return;
     }
@@ -1527,10 +1576,7 @@ void EditorApp::UpdateParticleGizmoDrag(float cursorX, float cursorY)
         m_particleGizmo.pixelsPerUnit > 1e-4f ? std::round(travelled / m_particleGizmo.pixelsPerUnit) : 0.0f;
     const float deltaDeg = travelled * 0.65f;
 
-    ParticleGizmoContext gCtx{
-        m_runtime, m_selectedParticleEmitter, m_selectedVectorField, m_particleTab,
-        m_hasPickPoint, m_pickPoint, m_pickNormal, m_particleGizmo
-    };
+    ParticleGizmoContext gCtx = EditorParticleBridge::MakeGizmoContext(*this);
     ApplyParticleGizmoDragDelta(gCtx, deltaUnits, deltaDeg);
 }
 
@@ -1542,10 +1588,7 @@ void EditorApp::FinishParticleGizmoDrag(bool kept)
     }
     if (!kept)
     {
-        ParticleGizmoContext gCtx{
-            m_runtime, m_selectedParticleEmitter, m_selectedVectorField, m_particleTab,
-            m_hasPickPoint, m_pickPoint, m_pickNormal, m_particleGizmo
-        };
+        ParticleGizmoContext gCtx = EditorParticleBridge::MakeGizmoContext(*this);
         BackupOrRestoreGizmoTarget(gCtx, true);
     }
     m_particleGizmo.dragging = false;
@@ -1555,57 +1598,45 @@ void EditorApp::FinishParticleGizmoDrag(bool kept)
 
 bool EditorApp::TryPickParticleViewportItem(float cursorX, float cursorY)
 {
-    if (m_editorMode != EditorMode::Particles || !m_showPanel)
+    if (m_editorMode != EditorMode::Effects || !IsEditorEffectsParticleTab(m_effectsTab) ||
+        !m_showPanel)
     {
         return false;
     }
 
     const EditorCameraBasis cam = CameraBasis();
-    float bestDist = kGizmoPickRadiusPx;
-    ParticleGizmoTarget bestTarget = ParticleGizmoTarget::None;
-    int32_t bestIdx = -1;
-
+    ParticleBadgePickState pick{ cursorX, cursorY };
     for (size_t i = 0; i < m_runtime.particleEmitters.size(); i++)
     {
-        float sx = 0.0f, sy = 0.0f;
-        if (ProjectCamPoint(cam, m_runtime.particleEmitters[i].origin, sx, sy))
-        {
-            const float d = std::hypot(cursorX - sx, cursorY - sy);
-            if (d <= bestDist)
-            {
-                bestDist = d;
-                bestTarget = ParticleGizmoTarget::Emitter;
-                bestIdx = static_cast<int32_t>(i);
-            }
-        }
+        ConsiderParticleBadgePoint(cam, m_runtime.particleEmitters[i].origin,
+                                   ParticleGizmoTarget::Emitter, static_cast<int32_t>(i), pick);
     }
     for (size_t i = 0; i < m_runtime.vectorFields.size(); i++)
     {
-        float sx = 0.0f, sy = 0.0f;
-        if (ProjectCamPoint(cam, m_runtime.vectorFields[i].center, sx, sy))
-        {
-            const float d = std::hypot(cursorX - sx, cursorY - sy);
-            if (d <= bestDist)
-            {
-                bestDist = d;
-                bestTarget = ParticleGizmoTarget::VectorField;
-                bestIdx = static_cast<int32_t>(i);
-            }
-        }
+        ConsiderParticleBadgePoint(cam, m_runtime.vectorFields[i].center,
+                                   ParticleGizmoTarget::VectorField, static_cast<int32_t>(i), pick);
     }
 
-    if (bestIdx < 0)
+    if (pick.bestIdx < 0)
     {
         return false;
     }
-    m_particleGizmo.activeTarget = bestTarget;
-    if (bestTarget == ParticleGizmoTarget::Emitter)
+    m_particleGizmo.activeTarget = pick.bestTarget;
+    if (pick.bestTarget == ParticleGizmoTarget::Emitter)
     {
-        m_selectedParticleEmitter = bestIdx;
+        m_selectedParticleEmitter = pick.bestIdx;
+        if (m_effectsTab == static_cast<int32_t>(EditorEffectsTab::Fields))
+        {
+            m_effectsTab = static_cast<int32_t>(EditorEffectsTab::Emitters);
+        }
     }
-    else if (bestTarget == ParticleGizmoTarget::VectorField)
+    else if (pick.bestTarget == ParticleGizmoTarget::VectorField)
     {
-        m_selectedVectorField = bestIdx;
+        m_selectedVectorField = pick.bestIdx;
+        if (m_effectsTab == static_cast<int32_t>(EditorEffectsTab::Emitters))
+        {
+            m_effectsTab = static_cast<int32_t>(EditorEffectsTab::Fields);
+        }
     }
     return true;
 }
@@ -1613,87 +1644,92 @@ bool EditorApp::TryPickParticleViewportItem(float cursorX, float cursorY)
 void EditorApp::DrawParticleEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam,
                                                  bool showWorldExtras)
 {
-    if (!showWorldExtras || m_editorMode != EditorMode::Particles || drawList == nullptr)
+    if (!showWorldExtras || m_editorMode != EditorMode::Effects ||
+        !HasEditorEffectsViewportOverlays(m_effectsTab) || drawList == nullptr)
     {
         return;
     }
 
+    const bool activeParticleTab = IsEditorEffectsParticleTab(m_effectsTab);
     for (size_t i = 0; i < m_runtime.particleEmitters.size(); i++)
     {
-        const bool selected =
-            m_particleGizmo.activeTarget == ParticleGizmoTarget::Emitter &&
-            int32_t(i) == m_selectedParticleEmitter;
+        const bool selected = activeParticleTab &&
+                              m_particleGizmo.activeTarget == ParticleGizmoTarget::Emitter &&
+                              int32_t(i) == m_selectedParticleEmitter;
         DrawEmitterGizmo(drawList, cam, m_runtime.particleEmitters[i], selected);
     }
 
     for (size_t i = 0; i < m_runtime.vectorFields.size(); i++)
     {
-        const bool selected =
-            m_particleGizmo.activeTarget == ParticleGizmoTarget::VectorField &&
-            int32_t(i) == m_selectedVectorField;
+        const bool selected = activeParticleTab &&
+                              m_particleGizmo.activeTarget == ParticleGizmoTarget::VectorField &&
+                              int32_t(i) == m_selectedVectorField;
         DrawVectorFieldGizmo(drawList, cam, m_runtime.vectorFields[i], selected);
     }
     DrawSubtleParticleMediumVolumes(drawList, cam, m_runtime.resolvedMediumVolumes);
 
-    ParticleGizmoContext gCtx{
-        m_runtime, m_selectedParticleEmitter, m_selectedVectorField, m_particleTab,
-        m_hasPickPoint, m_pickPoint, m_pickNormal, m_particleGizmo
-    };
+    if (!activeParticleTab)
+    {
+        return;
+    }
+
+    ParticleGizmoContext gCtx = EditorParticleBridge::MakeGizmoContext(*this);
     const ParticleGizmoBasis basis = BuildParticleGizmoBasis(gCtx, cam);
     DrawParticleSelectableBadges(drawList, cam, gCtx);
     DrawParticleGizmoManipulator(drawList, cam, basis, m_particleGizmo);
 }
 
-void EditorApp::DrawParticleEditorPanel()
+void EditorApp::RemoveSelectedParticleEmitter()
 {
-    if (!EditorGuiBeginPanel("PARTICLES & VFX", float(m_clientWidth), float(m_clientHeight)))
+    if (m_selectedParticleEmitter < 0 ||
+        size_t(m_selectedParticleEmitter) >= m_runtime.particleEmitters.size())
     {
-        EditorGuiEndPanel();
         return;
     }
-    m_panelVisible = true;
-    m_panelLeft = ImGui::GetWindowPos().x;
+    FinishParticleGizmoDrag(false);
+    m_runtime.particleEmitters.erase(m_runtime.particleEmitters.begin() +
+                                     std::ptrdiff_t(m_selectedParticleEmitter));
+    m_selectedParticleEmitter = std::min(
+        m_selectedParticleEmitter, static_cast<int32_t>(m_runtime.particleEmitters.size()) - 1);
+    m_runtime.particlesDirty = true;
+}
 
-    DrawPanelActionBar(false);
-    static constexpr const char *kTabs[] = { "Burst Tester", "Emitters", "Vector Fields" };
-    bool resetClicked = false;
-    EditorGuiTabs(kTabs, 3, &m_particleTab, true, &resetClicked,
-                  "Restore particle emitters & vector fields to session baseline");
-    if (resetClicked)
+void EditorApp::RemoveSelectedVectorField()
+{
+    if (m_selectedVectorField < 0 ||
+        size_t(m_selectedVectorField) >= m_runtime.vectorFields.size())
     {
-        m_runtime.particleEmitters = m_baselineParticleEmitters;
-        m_runtime.vectorFields = m_baselineVectorFields;
-        m_selectedParticleEmitter = -1;
-        m_selectedVectorField = -1;
-        m_runtime.particlesDirty = true;
+        return;
     }
+    FinishParticleGizmoDrag(false);
+    m_runtime.vectorFields.erase(m_runtime.vectorFields.begin() +
+                                 std::ptrdiff_t(m_selectedVectorField));
+    m_selectedVectorField = std::min(
+        m_selectedVectorField, static_cast<int32_t>(m_runtime.vectorFields.size()) - 1);
+    m_runtime.particlesDirty = true;
+}
 
-    float side[3] = {}, up[3] = {}, fwd[3] = {};
-    ViewBasis(side, up, fwd);
-    const ParticleUiContext ctx{
-        m_runtime, m_baselineSettings, m_instance, m_cameraPosition, fwd, m_hasPickPoint,
-        m_pickPoint, m_pickNormal, m_particleGizmo, m_previewLightStyles
-    };
-    ParticleGizmoContext gCtx{
-        m_runtime, m_selectedParticleEmitter, m_selectedVectorField, m_particleTab,
-        m_hasPickPoint, m_pickPoint, m_pickNormal, m_particleGizmo
-    };
+void EditorApp::DrawParticleGizmoToolbarBar()
+{
+    ParticleGizmoContext gCtx = EditorParticleBridge::MakeGizmoContext(*this);
     DrawParticleGizmoToolbar(gCtx);
+}
 
-    EditorGuiBeginScroll("##ParticleScroll");
-    if (m_particleTab == 0)
-    {
-        DrawBurstTesterTab(ctx, m_burstTestClickArmed, m_burstTestPreset, m_burstTestScale,
-                           m_burstTestImpactEnergy, m_burstTestEmissionScale);
-    }
-    else if (m_particleTab == 1)
-    {
-        DrawEmittersTab(ctx, m_selectedParticleEmitter, m_pickCluster);
-    }
-    else
-    {
-        DrawVectorFieldsTab(ctx, m_selectedVectorField);
-    }
-    EditorGuiEndScroll();
-    EditorGuiEndPanel();
+void EditorApp::DrawParticleBurstsTab()
+{
+    const ParticleUiContext ctx = EditorParticleBridge::MakeUiContext(*this);
+    DrawBurstTesterTab(ctx, m_burstTestClickArmed, m_burstTestPreset, m_burstTestScale,
+                       m_burstTestImpactEnergy, m_burstTestEmissionScale);
+}
+
+void EditorApp::DrawParticleEmittersTab()
+{
+    const ParticleUiContext ctx = EditorParticleBridge::MakeUiContext(*this);
+    DrawEmittersTab(ctx, m_selectedParticleEmitter, m_pickCluster);
+}
+
+void EditorApp::DrawParticleVectorFieldsTab()
+{
+    const ParticleUiContext ctx = EditorParticleBridge::MakeUiContext(*this);
+    DrawVectorFieldsTab(ctx, m_selectedVectorField);
 }

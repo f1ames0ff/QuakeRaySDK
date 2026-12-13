@@ -269,7 +269,7 @@ void distEvalHeatHaze(const ShDistortionPrimitive p,
         return;
     }
 
-    const float chordThickness = saturate((tExit - tEnter) / max(radius * 1.25, 0.25));
+    const float chordThickness = saturate((tExit - tEnter) / max(radius * 1.25, 0.04));
     const float invSteps = 1.0 / float(stepCount);
     const float fade = p.params1.z;
     const float effStrength = p.params0.x * fade;

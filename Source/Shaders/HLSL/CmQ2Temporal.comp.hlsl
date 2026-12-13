@@ -116,6 +116,7 @@
 groupshared uint2 s_normal_lum[SHARED_SIZE_Y][SHARED_SIZE_X];
 groupshared float s_depth[SHARED_SIZE_Y][SHARED_SIZE_X];
 groupshared float2 s_spec_lum_rough[SHARED_SIZE_Y][SHARED_SIZE_X];
+groupshared uint s_geo_normal[SHARED_SIZE_Y][SHARED_SIZE_X];
 groupshared float4 s_lf_shy[GROUP_SIZE_Y][GROUP_SIZE_X];
 groupshared float2 s_lf_cocg[GROUP_SIZE_Y][GROUP_SIZE_X];
 groupshared float s_depth_width[LOWRES_SIZE_Y][LOWRES_SIZE_X];
@@ -181,18 +182,22 @@ preload(const uint3 groupID, const uint linearIdx)
         float depth = framebufQ2ViewDepth_Sampled.Load(int3(ipos, 0)).r;
         float3 normal = texelFetchNormal(ipos);
         float3 color_hf = q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(ipos, 0)).r);
-        float3 color_spec = q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r);
         float rough = saturate(framebufMetallicRoughness_Sampled.Load(int3(ipos, 0)).y);
+        const float lumSpec = getLuminance(q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(ipos, 0)).r));
+        const float4 surfPosLoad = framebufSurfacePosition_Sampled.Load(int3(ipos, 0));
+        const uint encGeoNorm = texelFetchEncNormalGeometry(ipos);
+
         const bool isGrad = (ipos.x >= 0 && ipos.y >= 0 && ipos.x < width && ipos.y < height)
                           && q2IsCurrGradientSample(ipos, width, height);
-        const bool isFp = (asuint(framebufSurfacePosition_Sampled.Load(int3(ipos, 0)).w) &
+        const bool isFp = (asuint(surfPosLoad.w) &
                            uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
 
-        s_normal_lum[yy][xx] = uint2(packHalf2x16(normal.xy), packHalf2x16(float2(normal.z, getLuminance(color_hf))));
         s_depth[yy][xx] = depth;
+        s_normal_lum[yy][xx] = uint2(packHalf2x16(normal.xy), packHalf2x16(float2(normal.z, getLuminance(color_hf))));
         s_spec_lum_rough[yy][xx] = float2(
-            getLuminance(color_spec),
+            lumSpec,
             rough + (isGrad ? 2.0 : 0.0) + (isFp ? 4.0 : 0.0));
+        s_geo_normal[yy][xx] = encGeoNorm;
     }
 }
 
@@ -207,6 +212,13 @@ get_shared_data(const uint3 groupThreadID, int2 offset, out float depth, out flo
 
     normal = float3(unpackHalf2x16(normal_lum.x), unpackHalf2x16(normal_lum.y).x);
     lum_hf = unpackHalf2x16(normal_lum.y).y;
+}
+
+float3
+get_shared_geo_normal(const uint3 groupThreadID, int2 offset)
+{
+    int2 addr = int2(groupThreadID.xy) + (int2)PRELOAD_RADIUS + offset;
+    return decodeNormal(s_geo_normal[addr.y][addr.x]);
 }
 
 void
@@ -328,122 +340,136 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         const float3 surfPos = surfPosEnc.xyz;
         const uint instCustomIndexCurr = asuint(surfPosEnc.w);
         const bool isDynamicPrimary = validPrimarySurface && ((instCustomIndexCurr & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u);
+        const bool isMovablePrimary = validPrimarySurface && ((instCustomIndexCurr & SURFACE_FLAG_MOVABLE) != 0u);
+        const bool isMovingPrimary = isDynamicPrimary || isMovablePrimary;
         const bool isFirstPersonPrimary = validPrimarySurface && ((instCustomIndexCurr & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u);
         const float4 viewDirAndDist = framebufViewDirection_Sampled.Load(int3(ipos, 0));
-        float hitDist = (viewDirAndDist.w >= 0.0) ? min(viewDirAndDist.w, Q2_MAX_VIEW_DIR_HIT_DIST) : -1.0;
-        float3 viewDirCurr = safeNormalize(viewDirAndDist.xyz);
-        if (validPrimarySurface && hitDist < 0.0)
+
+        const float roughBlend = smoothstep(0.06, 0.38, metal_rough.y);
+        float curvatureBlend = 1.0;
+        if (validPrimarySurface && roughBlend < 0.999)
         {
-            float minValidDist = Q2_MAX_VIEW_DIR_HIT_DIST + 1.0;
+            float normalVar = 0.0;
+            const int2 cardOffsets[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
             [unroll]
-            for (int dy = -1; dy <= 1; dy += 2)
+            for (int ci = 0; ci < 4; ci++)
             {
-                const int ny = ipos.y + dy;
-                if (ny >= 0 && ny < height)
+                const int2 cp = ipos + cardOffsets[ci];
+                if (cp.x < cb_left || cp.x >= cb_right || cp.y < 0 || cp.y >= height)
                 {
-                    const int2 np = int2(ipos.x, ny);
-                    const float nDepth = framebufQ2ViewDepth_Sampled.Load(int3(np, 0)).r;
-                    if (abs(nDepth) <= globalUniform.rayLength && (depth_curr * nDepth) > 0.0
-                        && abs(depth_curr - nDepth) / max(abs(depth_curr), 1e-3) < 0.05
-                        && dot(normal_curr, texelFetchNormal(np)) > 0.95)
+                    continue;
+                }
+                float dCard;
+                float3 nCard;
+                float lumCard;
+                get_shared_data(groupThreadID, cardOffsets[ci], dCard, nCard, lumCard);
+                if (abs(dCard) <= globalUniform.rayLength && (depth_curr * dCard) > 0.0
+                    && abs(depth_curr - dCard) / max(abs(depth_curr), 1e-3) < 0.05)
+                {
+                    normalVar = max(normalVar, 1.0 - dot(normal_curr, nCard));
+                }
+            }
+            const float curvMetric = normalVar * square(max(globalUniform.renderHeight / 1080.0, 0.25));
+            curvatureBlend = smoothstep(0.0008, 0.015, curvMetric);
+        }
+
+        float dynamicObjBlend = 1.0;
+        if (validPrimarySurface && roughBlend < 0.999 && curvatureBlend < 0.999)
+        {
+            float2 staticSurfMotion;
+            if (q2ProjectStaticMotion(surfPos, staticSurfMotion))
+            {
+                const float objMotionPx = length((motion.xy - staticSurfMotion) * float2(width, height));
+                dynamicObjBlend = saturate((objMotionPx - 0.5) / 2.0);
+            }
+        }
+
+        const float surface_blend_pre = max(roughBlend, max(curvatureBlend, dynamicObjBlend));
+        float surface_blend = 1.0;
+        float spec_virtual_weight = 0.0;
+        float2 motion_spec_xy = motion.xy;
+        if (validPrimarySurface && surface_blend_pre < 0.999)
+        {
+            float hitDist = (viewDirAndDist.w >= 0.0) ? min(viewDirAndDist.w, Q2_MAX_VIEW_DIR_HIT_DIST) : -1.0;
+            float3 viewDirCurr = safeNormalize(viewDirAndDist.xyz);
+            if (hitDist < 0.0)
+            {
+                float minValidDist = Q2_MAX_VIEW_DIR_HIT_DIST + 1.0;
+                [unroll]
+                for (int dy = -1; dy <= 1; dy += 2)
+                {
+                    const int ny = ipos.y + dy;
+                    if (ny >= 0 && ny < height)
                     {
-                        const float4 nView = framebufViewDirection_Sampled.Load(int3(np, 0));
-                        if (nView.w >= 0.0)
+                        const int2 np = int2(ipos.x, ny);
+                        const float nDepth = framebufQ2ViewDepth_Sampled.Load(int3(np, 0)).r;
+                        if (abs(nDepth) <= globalUniform.rayLength && (depth_curr * nDepth) > 0.0
+                            && abs(depth_curr - nDepth) / max(abs(depth_curr), 1e-3) < 0.05
+                            && dot(normal_curr, texelFetchNormal(np)) > 0.95)
                         {
-                            minValidDist = min(minValidDist, min(nView.w, Q2_MAX_VIEW_DIR_HIT_DIST));
-                            if (dot(viewDirAndDist.xyz, viewDirAndDist.xyz) < 1e-6)
+                            const float4 nView = framebufViewDirection_Sampled.Load(int3(np, 0));
+                            if (nView.w >= 0.0)
                             {
-                                viewDirCurr = safeNormalize(nView.xyz);
+                                minValidDist = min(minValidDist, min(nView.w, Q2_MAX_VIEW_DIR_HIT_DIST));
+                                if (dot(viewDirAndDist.xyz, viewDirAndDist.xyz) < 1e-6)
+                                {
+                                    viewDirCurr = safeNormalize(nView.xyz);
+                                }
                             }
                         }
                     }
                 }
+                hitDist = (minValidDist <= Q2_MAX_VIEW_DIR_HIT_DIST) ? minValidDist : -1.0;
             }
-            hitDist = (minValidDist <= Q2_MAX_VIEW_DIR_HIT_DIST) ? minValidDist : -1.0;
-        }
 
-        if (validPrimarySurface && metal_rough.y > 0.06)
-        {
-            float sumHD = (hitDist >= 0.0) ? hitDist : 0.0;
-            float sumHDW = (hitDist >= 0.0) ? 1.0 : 0.0;
-            [unroll]
-            for (int yyH = -1; yyH <= 1; yyH++)
+            if (metal_rough.y > 0.06)
             {
+                float sumHD = (hitDist >= 0.0) ? hitDist : 0.0;
+                float sumHDW = (hitDist >= 0.0) ? 1.0 : 0.0;
                 [unroll]
-                for (int xxH = -1; xxH <= 1; xxH++)
+                for (int yyH = -1; yyH <= 1; yyH++)
                 {
-                    if (xxH == 0 && yyH == 0)
-                        continue;
-                    const int2 hp = ipos + int2(xxH, yyH);
-                    if (hp.x < cb_left || hp.x >= cb_right || hp.y < 0 || hp.y >= height)
-                        continue;
-                    const float d_n = framebufQ2ViewDepth_Sampled.Load(int3(hp, 0)).r;
-                    if (abs(d_n) > globalUniform.rayLength || (depth_curr * d_n) <= 0.0
-                        || abs(depth_curr - d_n) / max(abs(depth_curr), 1e-3) >= 0.05)
-                        continue;
-                    if (dot(geo_normal_curr, texelFetchNormalGeometry(hp)) <= 0.90)
-                        continue;
-                    const float rough_n = framebufMetallicRoughness_Sampled.Load(int3(hp, 0)).y;
-                    if (abs(rough_n - metal_rough.y) > 0.15)
-                        continue;
-                    const float4 nViewH = framebufViewDirection_Sampled.Load(int3(hp, 0));
-                    if (nViewH.w >= 0.0)
+                    [unroll]
+                    for (int xxH = -1; xxH <= 1; xxH++)
                     {
-                        sumHD += min(nViewH.w, Q2_MAX_VIEW_DIR_HIT_DIST);
-                        sumHDW += 1.0;
+                        if (xxH == 0 && yyH == 0)
+                            continue;
+                        const int2 hp = ipos + int2(xxH, yyH);
+                        if (hp.x < cb_left || hp.x >= cb_right || hp.y < 0 || hp.y >= height)
+                            continue;
+                        const float d_n = framebufQ2ViewDepth_Sampled.Load(int3(hp, 0)).r;
+                        if (abs(d_n) > globalUniform.rayLength || (depth_curr * d_n) <= 0.0
+                            || abs(depth_curr - d_n) / max(abs(depth_curr), 1e-3) >= 0.05)
+                            continue;
+                        if (dot(geo_normal_curr, get_shared_geo_normal(groupThreadID, int2(xxH, yyH))) <= 0.90)
+                            continue;
+                        const float rough_n = framebufMetallicRoughness_Sampled.Load(int3(hp, 0)).y;
+                        if (abs(rough_n - metal_rough.y) > 0.15)
+                            continue;
+                        const float4 nViewH = framebufViewDirection_Sampled.Load(int3(hp, 0));
+                        if (nViewH.w >= 0.0)
+                        {
+                            sumHD += min(nViewH.w, Q2_MAX_VIEW_DIR_HIT_DIST);
+                            sumHDW += 1.0;
+                        }
                     }
                 }
+                if (sumHDW > 0.0)
+                {
+                    const float avgHD = sumHD / sumHDW;
+                    const float hdBlend = smoothstep(0.06, 0.22, metal_rough.y);
+                    hitDist = (hitDist >= 0.0) ? lerp(hitDist, avgHD, hdBlend) : avgHD;
+                }
             }
-            if (sumHDW > 0.0)
-            {
-                const float avgHD = sumHD / sumHDW;
-                const float hdBlend = smoothstep(0.06, 0.22, metal_rough.y);
-                hitDist = (hitDist >= 0.0) ? lerp(hitDist, avgHD, hdBlend) : avgHD;
-            }
-        }
 
-        float normalVar = 0.0;
-        const int2 cardOffsets[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
-        [unroll]
-        for (int ci = 0; ci < 4; ci++)
-        {
-            const int2 cp = ipos + cardOffsets[ci];
-            if (cp.x < cb_left || cp.x >= cb_right || cp.y < 0 || cp.y >= height)
+            float2 virtualMotion;
+            if (hitDist > 0.0
+                && q2ProjectStaticMotion(surfPos + viewDirCurr * hitDist, virtualMotion))
             {
-                continue;
+                surface_blend = surface_blend_pre;
+                spec_virtual_weight = 1.0 - surface_blend;
+                motion_spec_xy = lerp(virtualMotion, motion.xy, surface_blend);
             }
-            float dCard;
-            float3 nCard;
-            float lumCard;
-            get_shared_data(groupThreadID, cardOffsets[ci], dCard, nCard, lumCard);
-            if (validPrimarySurface && abs(dCard) <= globalUniform.rayLength && (depth_curr * dCard) > 0.0
-                && abs(depth_curr - dCard) / max(abs(depth_curr), 1e-3) < 0.05)
-            {
-                normalVar = max(normalVar, 1.0 - dot(normal_curr, nCard));
-            }
-        }
-        const float curvMetric = normalVar * square(max(globalUniform.renderHeight / 1080.0, 0.25));
-        const float curvatureBlend = smoothstep(0.0008, 0.015, curvMetric);
-
-        float dynamicObjBlend = 1.0;
-        float2 staticSurfMotion;
-        if (validPrimarySurface && q2ProjectStaticMotion(surfPos, staticSurfMotion))
-        {
-            const float objMotionPx = length((motion.xy - staticSurfMotion) * float2(width, height));
-            dynamicObjBlend = saturate((objMotionPx - 0.5) / 2.0);
-        }
-
-        const float roughBlend = smoothstep(0.06, 0.38, metal_rough.y);
-        float surface_blend = 1.0;
-        float spec_virtual_weight = 0.0;
-        float2 motion_spec_xy = motion.xy;
-        float2 virtualMotion;
-        if (validPrimarySurface && hitDist > 0.0
-            && q2ProjectStaticMotion(surfPos + viewDirCurr * hitDist, virtualMotion))
-        {
-            surface_blend = max(roughBlend, max(curvatureBlend, dynamicObjBlend));
-            spec_virtual_weight = 1.0 - surface_blend;
-            motion_spec_xy = lerp(virtualMotion, motion.xy, surface_blend);
         }
 
         float2 pos_prev_spec;
@@ -457,13 +483,19 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         }
 
         const float motion_z = (depth_curr < 0.0) ? -motion.z : motion.z;
+        const float3 expectedPosPrev =
+            (isMovingPrimary && !is_checkerboarded_surface && depth_curr > 1e-4 && (depth_curr + motion_z) > 1e-4)
+                ? getPrevWorldPosFromMotion(getPixelUVWithJitter(q2CheckerToFlat(ipos, width)) + motion.xy, depth_curr + motion_z)
+                : surfPos;
         const float3 surf_view_dir = safeNormalize(viewDirAndDist.xyz);
         const float ndotv_geo = validPrimarySurface ? abs(dot(geo_normal_curr, surf_view_dir)) : 1.0;
         const float grazing_factor = validPrimarySurface ? smoothstep(0.45, 0.10, ndotv_geo) : 0.0;
         // Cap grazing depth tolerance strictly below 0.50 so genuine coplanar depth discontinuities (e.g. 2.4x step) stay rejected.
         const float grazing_depth_tol = lerp(0.10, 0.35, grazing_factor);
+        const bool specDiscarded = (globalUniform.finalGatherParams.x != 0u)
+            && (metal_rough.y >= (FAKE_ROUGH_SPECULAR_THRESHOLD + FAKE_ROUGH_SPECULAR_LENGTH));
 
-        if (globalUniform.restirParams.z == 0u)
+        if (globalUniform.restirParams.z == 0u && abs(depth_curr) <= globalUniform.rayLength)
         {
             float temporal_sum_w_diff = 0.0;
             float temporal_sum_w_spec = 0.0;
@@ -479,7 +511,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                 field_right = width;
             }
 
-            // Bilinear/bilateral filter (diffuse channels at surface motion)
+            // Bilinear/bilateral filter (diffuse channels at surface motion; fused with specular when spec_virtual_weight <= 0)
+            const bool fusedSpecReproj = (spec_virtual_weight <= 0.0);
             const int2 off[4] = { { 0, 0 }, { 1, 0 }, { 0, 1 }, { 1, 1 } };
             float w[4] = {
                 (1.0 - subpix.x) * (1.0 - subpix.y),
@@ -489,6 +522,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
             };
             for(int i = 0; i < 4; i++)
             {
+                if (w[i] <= 1e-4)
+                    continue;
+
                 int2 p = int2(pos_ld) + off[i];
 
                 if(p.x < field_left || p.x >= field_right || p.y >= height || p.y < 0)
@@ -500,28 +536,28 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     p = q2FlatToChecker(p, width);
                 }
 
-                float depth_prev = framebufQ2ViewDepth_Prev_Sampled.Load(int3(p, 0)).r;
-                if (abs(depth_curr) > globalUniform.rayLength || abs(depth_prev) > globalUniform.rayLength ||
-                    (depth_curr * depth_prev) <= 0.0)
-                    continue;
-
-                float3  normal_prev = texelFetchNormal_Prev(p);
-                float3  geo_normal_prev = texelFetchNormalGeometry_Prev(p);
+                // Issue the 3 validation G-buffer loads in a single flat VMEM clause.
+                const float depth_prev = framebufQ2ViewDepth_Prev_Sampled.Load(int3(p, 0)).r;
                 const float4 surf_pos_prev_enc = framebufSurfacePosition_Prev_Sampled.Load(int3(p, 0));
+                const float3 geo_normal_prev = texelFetchNormalGeometry_Prev(p);
+
                 const uint prev_flags = asuint(surf_pos_prev_enc.w);
                 const bool is_first_person_prev = (prev_flags & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
                 const bool is_dynamic_prev = (prev_flags & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
-                if (validPrimarySurface && (is_first_person_prev != isFirstPersonPrimary || is_dynamic_prev != isDynamicPrimary))
+                const bool is_movable_prev = (prev_flags & SURFACE_FLAG_MOVABLE) != 0u;
+                const bool prevValid =
+                    (abs(depth_prev) <= globalUniform.rayLength) &&
+                    ((depth_curr * depth_prev) > 0.0) &&
+                    (!validPrimarySurface || (is_first_person_prev == isFirstPersonPrimary &&
+                                              is_dynamic_prev == isDynamicPrimary &&
+                                              is_movable_prev == isMovablePrimary));
+                if (!prevValid)
                     continue;
-                float3  surf_pos_prev = surf_pos_prev_enc.xyz;
 
                 // Q2ViewDepth is negative for reflection/refraction surfaces, and the
                 // stored motion depth delta (motion.z) is in the positive primary
                 // space - flip its sign so the motion-compensated match stays exact.
                 float dist_depth = abs(depth_curr - depth_prev + motion_z) / max(abs(depth_curr), 1e-4);
-                float dot_normals = dot(normal_curr, normal_prev);
-                float dot_geo_normals = dot(geo_normal_curr, geo_normal_prev);
-
                 if(depth_curr < 0)
                 {
                     // Reduce the filter sensitivity to depth for secondary surfaces,
@@ -529,92 +565,140 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     dist_depth *= 0.25;
                 }
 
+                const float3 surf_pos_prev = surf_pos_prev_enc.xyz;
+                const float dot_geo_normals = dot(geo_normal_curr, geo_normal_prev);
+
                 const float diff_plane_dist = validPrimarySurface
-                    ? (abs(dot(surfPos - surf_pos_prev, geo_normal_curr)) / max(abs(depth_curr), 0.25))
+                    ? (abs(dot(expectedPosPrev - surf_pos_prev, geo_normal_curr)) / max(abs(depth_curr), 0.25))
                     : 1.0;
-                const bool plane_ok = !validPrimarySurface || diff_plane_dist < (isDynamicPrimary ? 0.06 : 0.035);
+                const bool plane_ok = !validPrimarySurface || diff_plane_dist < (isMovingPrimary ? 0.08 : 0.035);
                 const bool depth_ok_diff = plane_ok && ((dist_depth < 0.1) ||
                     (validPrimarySurface && grazing_factor > 0.0 && dist_depth < grazing_depth_tol));
+                const bool acceptDiff = depth_ok_diff && (dot_geo_normals > (isMovingPrimary ? 0.55 : 0.80));
 
-                if(depth_ok_diff && dot_geo_normals > (isDynamicPrimary ? 0.55 : 0.80))
+                bool acceptSpec = false;
+                float rough_prev_fused = 0.0;
+                if (fusedSpecReproj && !specDiscarded && dot_geo_normals > 0.75)
                 {
-                    float w_diff = w[i] * max(dot_normals, 0);
-
-                    if (globalUniform.finalGatherParams.x == 0u)
+                    float surfDepthDist = abs(depth_curr - depth_prev + motion_z) / max(abs(depth_curr), 1e-3);
+                    if (depth_curr < 0.0)
                     {
-                        Q2SH hist_color_lf = q2LoadSH(framebufQ2HistColorLF_SH_Prev_Sampled, framebufQ2HistColorLF_COCG_Prev_Sampled, p);
-                        q2AccumulateSH(temporal_color_lf, hist_color_lf, w_diff);
+                        surfDepthDist *= 0.25;
+                    }
+                    const float spec_grazing_dist = abs(dot(surf_pos_prev - expectedPosPrev, geo_normal_curr)) / max(abs(depth_curr), 0.25);
+                    const bool spec_grazing_ok = (validPrimarySurface && grazing_factor > 0.0 && spec_grazing_dist < 0.025);
+                    const float spec_depth_limit = max(0.08, spec_grazing_ok ? grazing_depth_tol : 0.0);
+                    if ((surfDepthDist < 0.08 || (spec_grazing_ok && surfDepthDist < grazing_depth_tol))
+                        && surfDepthDist < spec_depth_limit)
+                    {
+                        rough_prev_fused = framebufMetallicRoughness_Prev_Sampled.Load(int3(p, 0)).y;
+                        acceptSpec = (abs(rough_prev_fused - metal_rough.y) <= 0.25);
+                    }
+                }
+
+                if (acceptDiff || acceptSpec)
+                {
+                    float3 normal_prev = texelFetchNormal_Prev(p);
+                    float dot_normals = dot(normal_curr, normal_prev);
+
+                    if (acceptDiff)
+                    {
+                        float w_diff = w[i] * max(dot_normals, 0);
+
+                        if (globalUniform.finalGatherParams.x == 0u)
+                        {
+                            Q2SH hist_color_lf = q2LoadSH(framebufQ2HistColorLF_SH_Prev_Sampled, framebufQ2HistColorLF_COCG_Prev_Sampled, p);
+                            q2AccumulateSH(temporal_color_lf, hist_color_lf, w_diff);
+                        }
+
+                        temporal_color_hf           += q2UnpackRGBE(framebufQ2HistColorHF_Prev_Sampled.Load(int3(p, 0)).r) * w_diff;
+                        temporal_moments_histlen_hf += framebufQ2HistMomentsHF_Prev_Sampled.Load(int3(p, 0)).rgba * w_diff;
+                        temporal_sum_w_diff         += w_diff;
                     }
 
-                    temporal_color_hf           += q2UnpackRGBE(framebufQ2HistColorHF_Prev_Sampled.Load(int3(p, 0)).r) * w_diff;
-                    temporal_moments_histlen_hf += framebufQ2HistMomentsHF_Prev_Sampled.Load(int3(p, 0)).rgba * w_diff;
-                    temporal_sum_w_diff         += w_diff;
+                    if (acceptSpec)
+                    {
+                        const float w_rough = exp(-abs(rough_prev_fused - metal_rough.y) * 10.0);
+                        const float w_n_reproj = max(
+                            q2SafePow(max(dot_normals, 0.0), reproj_shininess),
+                            0.15 * max(dot_geo_normals, 0.0));
+                        const float w_spec = w[i] * w_n_reproj * w_rough;
+
+                        temporal_color_histlen_spec += framebufQ2FilteredSpec_Prev_Sampled.Load(int3(p, 0)) * w_spec;
+                        temporal_moments_spec       += framebufQ2HistMomentsSpec_Prev_Sampled.Load(int3(p, 0)).xy * w_spec;
+                        temporal_sum_w_spec         += w_spec;
+                    }
                 }
             }
 
-            // Dedicated specular 2x2 bilinear history fetch at virtual-parallax reprojection coords
-            const float2 pos_ld_spec = floor(pos_prev_spec - (float2)0.5);
-            const float2 subpix_spec = frac(pos_prev_spec - (float2)0.5 - pos_ld_spec);
-            const float w_s[4] = {
-                (1.0 - subpix_spec.x) * (1.0 - subpix_spec.y),
-                (subpix_spec.x      ) * (1.0 - subpix_spec.y),
-                (1.0 - subpix_spec.x) * (subpix_spec.y      ),
-                (subpix_spec.x      ) * (subpix_spec.y      )
-            };
-            for(int j = 0; j < 4; j++)
+            if (!fusedSpecReproj && !specDiscarded)
             {
-                int2 p_s = int2(pos_ld_spec) + off[j];
-                if(p_s.x < field_left || p_s.x >= field_right || p_s.y >= height || p_s.y < 0)
-                    continue;
-
-                if (sample_across_fields)
+                // Dedicated specular 2x2 bilinear history fetch at virtual-parallax reprojection coords
+                const float2 pos_ld_spec = floor(pos_prev_spec - (float2)0.5);
+                const float2 subpix_spec = frac(pos_prev_spec - (float2)0.5 - pos_ld_spec);
+                const float w_s[4] = {
+                    (1.0 - subpix_spec.x) * (1.0 - subpix_spec.y),
+                    (subpix_spec.x      ) * (1.0 - subpix_spec.y),
+                    (1.0 - subpix_spec.x) * (subpix_spec.y      ),
+                    (subpix_spec.x      ) * (subpix_spec.y      )
+                };
+                for(int j = 0; j < 4; j++)
                 {
-                    p_s = q2FlatToChecker(p_s, width);
-                }
+                    int2 p_s = int2(pos_ld_spec) + off[j];
+                    if(p_s.x < field_left || p_s.x >= field_right || p_s.y >= height || p_s.y < 0)
+                        continue;
 
-                const float depth_prev_s = framebufQ2ViewDepth_Prev_Sampled.Load(int3(p_s, 0)).r;
-                if (abs(depth_curr) > globalUniform.rayLength || abs(depth_prev_s) > globalUniform.rayLength ||
-                    (depth_curr * depth_prev_s) <= 0.0)
-                    continue;
+                    if (sample_across_fields)
+                    {
+                        p_s = q2FlatToChecker(p_s, width);
+                    }
 
-                const float4 surfPosPrevEnc = framebufSurfacePosition_Prev_Sampled.Load(int3(p_s, 0));
-                const uint prevFlagsS = asuint(surfPosPrevEnc.w);
-                const bool isFirstPersonPrevS = (prevFlagsS & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
-                const bool isDynamicPrevS = (prevFlagsS & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
-                if (validPrimarySurface && (isFirstPersonPrevS != isFirstPersonPrimary || isDynamicPrevS != isDynamicPrimary))
-                    continue;
-                const float3 surfPosPrev = surfPosPrevEnc.xyz;
-                const float3 geo_normal_prev_s = texelFetchNormalGeometry_Prev(p_s);
-                const float rough_prev = framebufMetallicRoughness_Prev_Sampled.Load(int3(p_s, 0)).y;
+                    const float depth_prev_s = framebufQ2ViewDepth_Prev_Sampled.Load(int3(p_s, 0)).r;
+                    if (abs(depth_prev_s) > globalUniform.rayLength || (depth_curr * depth_prev_s) <= 0.0)
+                        continue;
 
-                const float planeDist = abs(dot(surfPosPrev - surfPos, geo_normal_curr)) / max(abs(depth_curr), 1e-3);
-                float surfDepthDist = abs(depth_curr - depth_prev_s + motion_z) / max(abs(depth_curr), 1e-3);
-                if(depth_curr < 0.0)
-                {
-                    surfDepthDist *= 0.25;
-                }
-                const float geomDist = lerp(planeDist, surfDepthDist, surface_blend);
-                const float parallaxUv = length(motion_spec_xy - motion.xy);
-                const float planeTol = lerp(0.015, 0.08, surface_blend);
-                const float spec_grazing_dist = abs(dot(surfPosPrev - surfPos, geo_normal_curr)) / max(abs(depth_curr), 0.25);
-                const bool spec_grazing_ok = (validPrimarySurface && grazing_factor > 0.0 && spec_grazing_dist < 0.025);
-                const float spec_depth_limit = max(0.08 + 4.0 * parallaxUv, spec_grazing_ok ? grazing_depth_tol : 0.0);
+                    const float4 surfPosPrevEnc = framebufSurfacePosition_Prev_Sampled.Load(int3(p_s, 0));
+                    const uint prevFlagsS = asuint(surfPosPrevEnc.w);
+                    const bool isFirstPersonPrevS = (prevFlagsS & uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                    const bool isDynamicPrevS = (prevFlagsS & uint(INSTANCE_CUSTOM_INDEX_FLAG_DYNAMIC)) != 0u;
+                    const bool isMovablePrevS = (prevFlagsS & SURFACE_FLAG_MOVABLE) != 0u;
+                    if (validPrimarySurface && (isFirstPersonPrevS != isFirstPersonPrimary ||
+                                                isDynamicPrevS != isDynamicPrimary ||
+                                                isMovablePrevS != isMovablePrimary))
+                        continue;
+                    const float3 surfPosPrev = surfPosPrevEnc.xyz;
+                    const float3 geo_normal_prev_s = texelFetchNormalGeometry_Prev(p_s);
+                    const float rough_prev = framebufMetallicRoughness_Prev_Sampled.Load(int3(p_s, 0)).y;
 
-                if(dot(geo_normal_curr, geo_normal_prev_s) > 0.75
-                    && (geomDist < planeTol || (spec_grazing_ok && surfDepthDist < grazing_depth_tol))
-                    && surfDepthDist < spec_depth_limit
-                    && abs(rough_prev - metal_rough.y) <= 0.25)
-                {
-                    const float3 normal_prev_s = texelFetchNormal_Prev(p_s);
-                    const float w_rough = exp(-abs(rough_prev - metal_rough.y) * 10.0);
-                    const float w_n_reproj = max(
-                        q2SafePow(max(dot(normal_curr, normal_prev_s), 0.0), reproj_shininess),
-                        0.15 * max(dot(geo_normal_curr, geo_normal_prev_s), 0.0));
-                    const float w_spec = w_s[j] * w_n_reproj * w_rough;
+                    const float planeDist = abs(dot(surfPosPrev - expectedPosPrev, geo_normal_curr)) / max(abs(depth_curr), 1e-3);
+                    float surfDepthDist = abs(depth_curr - depth_prev_s + motion_z) / max(abs(depth_curr), 1e-3);
+                    if(depth_curr < 0.0)
+                    {
+                        surfDepthDist *= 0.25;
+                    }
+                    const float geomDist = lerp(planeDist, surfDepthDist, surface_blend);
+                    const float parallaxUv = length(motion_spec_xy - motion.xy);
+                    const float planeTol = lerp(0.015, 0.08, surface_blend);
+                    const float spec_grazing_dist = abs(dot(surfPosPrev - expectedPosPrev, geo_normal_curr)) / max(abs(depth_curr), 0.25);
+                    const bool spec_grazing_ok = (validPrimarySurface && grazing_factor > 0.0 && spec_grazing_dist < 0.025);
+                    const float spec_depth_limit = max(0.08 + 4.0 * parallaxUv, spec_grazing_ok ? grazing_depth_tol : 0.0);
 
-                    temporal_color_histlen_spec += framebufQ2FilteredSpec_Prev_Sampled.Load(int3(p_s, 0)) * w_spec;
-                    temporal_moments_spec       += framebufQ2HistMomentsSpec_Prev_Sampled.Load(int3(p_s, 0)).xy * w_spec;
-                    temporal_sum_w_spec         += w_spec;
+                    if(dot(geo_normal_curr, geo_normal_prev_s) > 0.75
+                        && (geomDist < planeTol || (spec_grazing_ok && surfDepthDist < grazing_depth_tol))
+                        && surfDepthDist < spec_depth_limit
+                        && abs(rough_prev - metal_rough.y) <= 0.25)
+                    {
+                        const float3 normal_prev_s = texelFetchNormal_Prev(p_s);
+                        const float w_rough = exp(-abs(rough_prev - metal_rough.y) * 10.0);
+                        const float w_n_reproj = max(
+                            q2SafePow(max(dot(normal_curr, normal_prev_s), 0.0), reproj_shininess),
+                            0.15 * max(dot(geo_normal_curr, geo_normal_prev_s), 0.0));
+                        const float w_spec = w_s[j] * w_n_reproj * w_rough;
+
+                        temporal_color_histlen_spec += framebufQ2FilteredSpec_Prev_Sampled.Load(int3(p_s, 0)) * w_spec;
+                        temporal_moments_spec       += framebufQ2HistMomentsSpec_Prev_Sampled.Load(int3(p_s, 0)).xy * w_spec;
+                        temporal_sum_w_spec         += w_spec;
+                    }
                 }
             }
 
@@ -679,7 +763,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     const float spatial_depth_tol = lerp(2.0, 3.5, grazing_factor);
                     if(dist_z < spatial_depth_tol)
                     {
-                        float w_hf = pow(max(0.0, dot(normal, normal_curr)), 128.0);
+                        const float nh1 = max(0.0, dot(normal, normal_curr));
+                        const float nh2 = nh1 * nh1;
+                        const float nh4 = nh2 * nh2;
+                        const float nh8 = nh4 * nh4;
+                        const float nh16 = nh8 * nh8;
+                        const float nh32 = nh16 * nh16;
+                        const float nh64 = nh32 * nh32;
+                        float w_hf = nh64 * nh64;
 
                         spatial_moments_hf += float2(lum_p_hf * w_hf, lum_p_hf * lum_p_hf * w_hf);
                         spatial_sum_w_hf  += w_hf;
@@ -701,172 +792,176 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
 
         // Unified post-gradient 3x3 same-surface neighborhood pass for SPEC:
         // rank-2 neighbor ceiling, gradient infill, RCRS firefly clamp, and NRD-ReBLUR spatial pre-filter.
-        const float spatial_depth_tol_s = lerp(2.0, 3.5, grazing_factor);
-        const float roughT = smoothstep(0.04, 0.35, metal_rough.y);
-        const float prefilt_n_exp = lerp(16.0, 2.0, roughT);
-
-        const bool afEnabled = (globalUniform.antiFireflyEnabled != 0u);
-        const float minSeedMax2 = (afEnabled ? 1.5 : 2.5) * Q2_STORAGE_SCALE_SPEC;
-        float surfMax1 = minSeedMax2;
-        float surfMax2 = minSeedMax2;
-        int surfCount = 0;
-
-        for (int yyS = -FILTER_RADIUS; yyS <= FILTER_RADIUS && abs(depth_curr) <= globalUniform.rayLength; yyS++)
+        float2 spatial_moments_spec = float2(lum_curr_spec, lum_curr_spec * lum_curr_spec);
+        if (is_grad_curr || !specDiscarded)
         {
-            for (int xxS = -FILTER_RADIUS; xxS <= FILTER_RADIUS; xxS++)
+            const float spatial_depth_tol_s = lerp(2.0, 3.5, grazing_factor);
+            const float roughT = smoothstep(0.04, 0.35, metal_rough.y);
+            const float prefilt_n_exp = lerp(16.0, 2.0, roughT);
+
+            const bool afEnabled = (globalUniform.antiFireflyEnabled != 0u);
+            const float minSeedMax2 = (afEnabled ? 1.5 : 2.5) * Q2_STORAGE_SCALE_SPEC;
+            float surfMax1 = minSeedMax2;
+            float surfMax2 = minSeedMax2;
+            int surfCount = 0;
+
+            for (int yyS = -FILTER_RADIUS; yyS <= FILTER_RADIUS && abs(depth_curr) <= globalUniform.rayLength; yyS++)
             {
-                if (xxS == 0 && yyS == 0)
-                    continue;
-                const int2 np = ipos + int2(xxS, yyS);
-                if (np.x < cb_left || np.x >= cb_right || np.y < 0 || np.y >= height)
-                    continue;
-
-                float d_n;
-                float3 n_n;
-                float lum_hf_n;
-                get_shared_data(groupThreadID, int2(xxS, yyS), d_n, n_n, lum_hf_n);
-                if (abs(d_n) > globalUniform.rayLength || (depth_curr * d_n) <= 0.0)
-                    continue;
-                if (abs(depth_curr - d_n) * gradDepth >= spatial_depth_tol_s)
-                    continue;
-
-                float lum_spec_n;
-                float rough_n;
-                bool is_grad_n = false;
-                bool is_fp_n = false;
-                get_shared_spec_data(groupThreadID, int2(xxS, yyS), lum_spec_n, rough_n, is_grad_n, is_fp_n);
-                if ((validPrimarySurface && (is_fp_n != isFirstPersonPrimary)) || is_grad_n || abs(rough_n - metal_rough.y) > 0.20)
-                    continue;
-
-                if (validPrimarySurface && dot(geo_normal_curr, texelFetchNormalGeometry(np)) <= 0.85)
-                    continue;
-
-                surfCount++;
-                if (lum_spec_n > surfMax1)
+                for (int xxS = -FILTER_RADIUS; xxS <= FILTER_RADIUS; xxS++)
                 {
-                    surfMax2 = surfMax1;
-                    surfMax1 = lum_spec_n;
-                }
-                else if (lum_spec_n > surfMax2)
-                {
-                    surfMax2 = lum_spec_n;
-                }
-            }
-        }
+                    if (xxS == 0 && yyS == 0)
+                        continue;
+                    const int2 np = ipos + int2(xxS, yyS);
+                    if (np.x < cb_left || np.x >= cb_right || np.y < 0 || np.y >= height)
+                        continue;
 
-        const float floorLumS = (afEnabled ? lerp(3.0, 2.0, roughT) : 3.0) * Q2_STORAGE_SCALE_SPEC;
-        const float rankFactor = afEnabled
-            ? lerp(8.0, 4.0, roughT)
-            : lerp(12.0, 6.0, roughT);
-        const float nbClampMax = (surfCount >= 2)
-            ? max(floorLumS * rankFactor * 0.5, surfMax2 * rankFactor)
-            : 1e20;
+                    float d_n;
+                    float3 n_n;
+                    float lum_hf_n;
+                    get_shared_data(groupThreadID, int2(xxS, yyS), d_n, n_n, lum_hf_n);
+                    if (abs(d_n) > globalUniform.rayLength || (depth_curr * d_n) <= 0.0)
+                        continue;
+                    if (abs(depth_curr - d_n) * gradDepth >= spatial_depth_tol_s)
+                        continue;
 
-        float3 prefilt_sum = (float3)0.0;
-        float prefilt_w = 0.0;
-        const float centerLumMom = (surfCount >= 2 && lum_curr_spec > nbClampMax && lum_curr_spec > floorLumS)
-            ? nbClampMax
-            : lum_curr_spec;
-        float sp_m1 = is_grad_curr ? 0.0 : centerLumMom;
-        float sp_m2 = is_grad_curr ? 0.0 : (centerLumMom * centerLumMom);
-        float sp_w = is_grad_curr ? 0.0 : 1.0;
+                    float lum_spec_n;
+                    float rough_n;
+                    bool is_grad_n = false;
+                    bool is_fp_n = false;
+                    get_shared_spec_data(groupThreadID, int2(xxS, yyS), lum_spec_n, rough_n, is_grad_n, is_fp_n);
+                    if ((validPrimarySurface && (is_fp_n != isFirstPersonPrimary)) || is_grad_n || abs(rough_n - metal_rough.y) > 0.20)
+                        continue;
 
-        const bool needSpecNbColors = is_grad_curr || (metal_rough.y > 0.045);
-        for (int yyP = -FILTER_RADIUS; yyP <= FILTER_RADIUS && abs(depth_curr) <= globalUniform.rayLength; yyP++)
-        {
-            for (int xxP = -FILTER_RADIUS; xxP <= FILTER_RADIUS; xxP++)
-            {
-                if (xxP == 0 && yyP == 0)
-                    continue;
-                const int2 np = ipos + int2(xxP, yyP);
-                if (np.x < cb_left || np.x >= cb_right || np.y < 0 || np.y >= height)
-                    continue;
+                    if (validPrimarySurface && dot(geo_normal_curr, get_shared_geo_normal(groupThreadID, int2(xxS, yyS))) <= 0.85)
+                        continue;
 
-                float d_n;
-                float3 n_n;
-                float lum_hf_n;
-                get_shared_data(groupThreadID, int2(xxP, yyP), d_n, n_n, lum_hf_n);
-                if (abs(d_n) > globalUniform.rayLength || (depth_curr * d_n) <= 0.0)
-                    continue;
-                if (abs(depth_curr - d_n) * gradDepth >= spatial_depth_tol_s)
-                    continue;
-
-                float lum_spec_n;
-                float rough_n;
-                bool is_grad_n = false;
-                bool is_fp_n = false;
-                get_shared_spec_data(groupThreadID, int2(xxP, yyP), lum_spec_n, rough_n, is_grad_n, is_fp_n);
-                if ((validPrimarySurface && (is_fp_n != isFirstPersonPrimary)) || is_grad_n || abs(rough_n - metal_rough.y) > 0.20)
-                    continue;
-
-                if (validPrimarySurface && dot(geo_normal_curr, texelFetchNormalGeometry(np)) <= 0.85)
-                    continue;
-
-                const float lumUse = (surfCount >= 2 && lum_spec_n > nbClampMax && lum_spec_n > floorLumS)
-                    ? nbClampMax
-                    : lum_spec_n;
-                const float w_s_mom = q2SafePow(max(0.0, dot(n_n, normal_curr)), prefilt_n_exp)
-                                    * exp(-abs(rough_n - metal_rough.y) * 24.0);
-                sp_m1 += lumUse * w_s_mom;
-                sp_m2 += lumUse * lumUse * w_s_mom;
-                sp_w  += w_s_mom;
-
-                if (needSpecNbColors)
-                {
-                    const float kern = (xxP == 0 || yyP == 0) ? 1.0 : 0.5;
-                    const float w_c = kern * w_s_mom;
-                    float3 c_n = q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(np, 0)).r);
-                    if (lum_spec_n > lumUse && lum_spec_n > 1e-6)
+                    surfCount++;
+                    if (lum_spec_n > surfMax1)
                     {
-                        c_n *= (lumUse / lum_spec_n);
+                        surfMax2 = surfMax1;
+                        surfMax1 = lum_spec_n;
                     }
-                    prefilt_sum += c_n * w_c;
-                    prefilt_w   += w_c;
+                    else if (lum_spec_n > surfMax2)
+                    {
+                        surfMax2 = lum_spec_n;
+                    }
                 }
             }
-        }
 
-        if (is_grad_curr && prefilt_w > 1e-5)
-        {
-            color_curr_spec = prefilt_sum / prefilt_w;
-            lum_curr_spec = getLuminance(color_curr_spec);
-        }
+            const float floorLumS = (afEnabled ? lerp(3.0, 2.0, roughT) : 3.0) * Q2_STORAGE_SCALE_SPEC;
+            const float rankFactor = afEnabled
+                ? lerp(8.0, 4.0, roughT)
+                : lerp(12.0, 6.0, roughT);
+            const float nbClampMax = (surfCount >= 2)
+                ? max(floorLumS * rankFactor * 0.5, surfMax2 * rankFactor)
+                : 1e20;
 
-        const float spMean = (sp_w > 1e-6) ? (sp_m1 / sp_w) : lum_curr_spec;
-        const float spVar = (sp_w > 1e-6) ? max(0.0, sp_m2 / sp_w - spMean * spMean) : 0.0;
-        float2 spatial_moments_spec = float2(spMean, max(sp_m2 / max(sp_w, 1e-6), spMean * spMean));
+            float3 prefilt_sum = (float3)0.0;
+            float prefilt_w = 0.0;
+            const float centerLumMom = (surfCount >= 2 && lum_curr_spec > nbClampMax && lum_curr_spec > floorLumS)
+                ? nbClampMax
+                : lum_curr_spec;
+            float sp_m1 = is_grad_curr ? 0.0 : centerLumMom;
+            float sp_m2 = is_grad_curr ? 0.0 : (centerLumMom * centerLumMom);
+            float sp_w = is_grad_curr ? 0.0 : 1.0;
 
-        if (surfCount >= 2)
-        {
-            float specCap = nbClampMax;
-            if (afEnabled && roughT > 0.0)
+            const bool needSpecNbColors = is_grad_curr || (!specDiscarded && metal_rough.y > 0.045);
+            for (int yyP = -FILTER_RADIUS; yyP <= FILTER_RADIUS && abs(depth_curr) <= globalUniform.rayLength; yyP++)
             {
-                const float spStd = sqrt(spVar);
-                const float momLimit = max(floorLumS * rankFactor * 0.5, spMean + lerp(6.0, 3.5, roughT) * max(spStd, 0.25 * spMean + 0.5 * Q2_STORAGE_SCALE_SPEC));
-                specCap = min(nbClampMax, momLimit);
-            }
-            if (lum_curr_spec > specCap && lum_curr_spec > floorLumS)
-            {
-                color_curr_spec *= (specCap / lum_curr_spec);
-                lum_curr_spec = specCap;
-            }
-        }
+                for (int xxP = -FILTER_RADIUS; xxP <= FILTER_RADIUS; xxP++)
+                {
+                    if (xxP == 0 && yyP == 0)
+                        continue;
+                    const int2 np = ipos + int2(xxP, yyP);
+                    if (np.x < cb_left || np.x >= cb_right || np.y < 0 || np.y >= height)
+                        continue;
 
-        if (metal_rough.y > 0.045 && prefilt_w > 1e-5)
-        {
-            const float3 prefilt_color = (color_curr_spec + prefilt_sum) / (1.0 + prefilt_w);
-            const float sp_rel_var = spVar / max(spMean * spMean, 1e-4);
-            const float hist_prev_spec = temporal_sample_valid_spec ? temporal_color_histlen_spec.a : 1.0;
-            const float short_hist_t = saturate((8.0 - hist_prev_spec) / 7.0);
-            const float noise_prefilt_t = smoothstep(0.06, 0.50, sp_rel_var);
-            const float prefilt_blend = smoothstep(0.045, 0.20, metal_rough.y)
-                                      * lerp(0.30, 0.80, max(short_hist_t, noise_prefilt_t));
-            color_curr_spec = lerp(color_curr_spec, prefilt_color, prefilt_blend);
-            lum_curr_spec = getLuminance(color_curr_spec);
-            spatial_moments_spec = lerp(
-                spatial_moments_spec,
-                float2(lum_curr_spec, lum_curr_spec * lum_curr_spec + 0.25 * spVar),
-                prefilt_blend * 0.5);
+                    float d_n;
+                    float3 n_n;
+                    float lum_hf_n;
+                    get_shared_data(groupThreadID, int2(xxP, yyP), d_n, n_n, lum_hf_n);
+                    if (abs(d_n) > globalUniform.rayLength || (depth_curr * d_n) <= 0.0)
+                        continue;
+                    if (abs(depth_curr - d_n) * gradDepth >= spatial_depth_tol_s)
+                        continue;
+
+                    float lum_spec_n;
+                    float rough_n;
+                    bool is_grad_n = false;
+                    bool is_fp_n = false;
+                    get_shared_spec_data(groupThreadID, int2(xxP, yyP), lum_spec_n, rough_n, is_grad_n, is_fp_n);
+                    if ((validPrimarySurface && (is_fp_n != isFirstPersonPrimary)) || is_grad_n || abs(rough_n - metal_rough.y) > 0.20)
+                        continue;
+
+                    if (validPrimarySurface && dot(geo_normal_curr, get_shared_geo_normal(groupThreadID, int2(xxP, yyP))) <= 0.85)
+                        continue;
+
+                    const float lumUse = (surfCount >= 2 && lum_spec_n > nbClampMax && lum_spec_n > floorLumS)
+                        ? nbClampMax
+                        : lum_spec_n;
+                    const float w_s_mom = q2SafePow(max(0.0, dot(n_n, normal_curr)), prefilt_n_exp)
+                                        * exp(-abs(rough_n - metal_rough.y) * 24.0);
+                    sp_m1 += lumUse * w_s_mom;
+                    sp_m2 += lumUse * lumUse * w_s_mom;
+                    sp_w  += w_s_mom;
+
+                    if (needSpecNbColors)
+                    {
+                        const float kern = (xxP == 0 || yyP == 0) ? 1.0 : 0.5;
+                        const float w_c = kern * w_s_mom;
+                        float3 c_n = q2UnpackRGBE(framebufQ2ColorSpec_Sampled.Load(int3(np, 0)).r);
+                        if (lum_spec_n > lumUse && lum_spec_n > 1e-6)
+                        {
+                            c_n *= (lumUse / lum_spec_n);
+                        }
+                        prefilt_sum += c_n * w_c;
+                        prefilt_w   += w_c;
+                    }
+                }
+            }
+
+            if (is_grad_curr && prefilt_w > 1e-5)
+            {
+                color_curr_spec = prefilt_sum / prefilt_w;
+                lum_curr_spec = getLuminance(color_curr_spec);
+            }
+
+            const float spMean = (sp_w > 1e-6) ? (sp_m1 / sp_w) : lum_curr_spec;
+            const float spVar = (sp_w > 1e-6) ? max(0.0, sp_m2 / sp_w - spMean * spMean) : 0.0;
+            spatial_moments_spec = float2(spMean, max(sp_m2 / max(sp_w, 1e-6), spMean * spMean));
+
+            if (surfCount >= 2)
+            {
+                float specCap = nbClampMax;
+                if (afEnabled && roughT > 0.0)
+                {
+                    const float spStd = sqrt(spVar);
+                    const float momLimit = max(floorLumS * rankFactor * 0.5, spMean + lerp(6.0, 3.5, roughT) * max(spStd, 0.25 * spMean + 0.5 * Q2_STORAGE_SCALE_SPEC));
+                    specCap = min(nbClampMax, momLimit);
+                }
+                if (lum_curr_spec > specCap && lum_curr_spec > floorLumS)
+                {
+                    color_curr_spec *= (specCap / lum_curr_spec);
+                    lum_curr_spec = specCap;
+                }
+            }
+
+            if (metal_rough.y > 0.045 && prefilt_w > 1e-5)
+            {
+                const float3 prefilt_color = (color_curr_spec + prefilt_sum) / (1.0 + prefilt_w);
+                const float sp_rel_var = spVar / max(spMean * spMean, 1e-4);
+                const float hist_prev_spec = temporal_sample_valid_spec ? temporal_color_histlen_spec.a : 1.0;
+                const float short_hist_t = saturate((8.0 - hist_prev_spec) / 7.0);
+                const float noise_prefilt_t = smoothstep(0.06, 0.50, sp_rel_var);
+                const float prefilt_blend = smoothstep(0.045, 0.20, metal_rough.y)
+                                          * lerp(0.30, 0.80, max(short_hist_t, noise_prefilt_t));
+                color_curr_spec = lerp(color_curr_spec, prefilt_color, prefilt_blend);
+                lum_curr_spec = getLuminance(color_curr_spec);
+                spatial_moments_spec = lerp(
+                    spatial_moments_spec,
+                    float2(lum_curr_spec, lum_curr_spec * lum_curr_spec + 0.25 * spVar),
+                    prefilt_blend * 0.5);
+            }
         }
 
 
@@ -928,7 +1023,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                         if (rel_depth_a < 0.12)
                         {
                             obj_hf_max = max(obj_hf_max, lum_hf_a);
-                            if (!is_grad_a)
+                            if (temporal_sample_valid_spec && !is_grad_a)
                             {
                                 obj_sp_max = max(obj_sp_max, lum_sp_a);
                             }
@@ -948,7 +1043,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                             hf5_n  += (w_a > 0.25) ? 1.0 : 0.0;
                         }
 
-                        if (nd_a > 0.55 && !is_grad_a && abs(rough_a - metal_rough.y) <= 0.20)
+                        if (temporal_sample_valid_spec && nd_a > 0.55 && !is_grad_a && abs(rough_a - metal_rough.y) <= 0.20)
                         {
                             const float w_sa = saturate((nd_a - 0.55) / 0.45);
                             sp5_m1 += lum_sp_a * w_sa;
@@ -1130,20 +1225,28 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
                     const int2 mp5 = ipos + int2(xx5, yy5);
                     if (mp5.x < cb_left || mp5.x >= cb_right || mp5.y < 0 || mp5.y >= height)
                         continue;
-                    const float d5 = framebufQ2ViewDepth_Sampled.Load(int3(mp5, 0)).r;
+                    float d5;
+                    float3 n5;
+                    float l5;
+                    get_shared_data(groupThreadID, int2(xx5, yy5), d5, n5, l5);
                     if (abs(d5) > globalUniform.rayLength || (depth_curr * d5) <= 0.0)
                         continue;
-                    const bool isFp5 = (asuint(framebufSurfacePosition_Sampled.Load(int3(mp5, 0)).w) &
-                                        uint(INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON)) != 0u;
+                    float lumSpec5;
+                    float rough5;
+                    bool isGrad5 = false;
+                    bool isFp5 = false;
+                    get_shared_spec_data(groupThreadID, int2(xx5, yy5), lumSpec5, rough5, isGrad5, isFp5);
                     if (isFp5 != isFirstPersonPrimary)
                         continue;
-                    const float3 n5 = texelFetchNormal(mp5);
                     const float dz5 = abs(depth_curr - d5) * gradDepth;
                     const float nd5 = max(0.0, dot(normal_curr, n5));
                     if (dz5 < sp5_depth_tol && nd5 > 0.7)
                     {
-                        const float w5 = pow(nd5, 32.0);
-                        const float l5 = getLuminance(q2UnpackRGBE(framebufQ2ColorHF_Sampled.Load(int3(mp5, 0)).r));
+                        const float nd2 = nd5 * nd5;
+                        const float nd4 = nd2 * nd2;
+                        const float nd8 = nd4 * nd4;
+                        const float nd16 = nd8 * nd8;
+                        const float w5 = nd16 * nd16;
                         sum_mom5 += float2(l5, l5 * l5) * w5;
                         sum_w5 += w5;
                     }
@@ -1163,7 +1266,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupThreadID : SV
         }
         framebufQ2AtrousPingHF[ipos] = (uint4)q2PackRGBE(out_color_hf);
         framebufQ2AtrousPingSpec[ipos] = (uint4)q2PackRGBE(out_color_histlen_spec.rgb);
-        framebufQ2AtrousPingMoments[ipos] = float4(atrous_moments_hf, atrous_moments_spec);
+        const float hfStd = sqrt(max(1e-8, atrous_moments_hf.y - atrous_moments_hf.x * atrous_moments_hf.x));
+        const float specStd = sqrt(max(1e-8, atrous_moments_spec.y - atrous_moments_spec.x * atrous_moments_spec.x));
+        framebufQ2AtrousPingMoments[ipos] = clamp(
+            float4(atrous_moments_hf.x, hfStd, atrous_moments_spec.x, specStd),
+            (float4)0.0, (float4)65000.0);
         framebufQ2FilteredSpec[ipos] = out_color_histlen_spec;
     }
 

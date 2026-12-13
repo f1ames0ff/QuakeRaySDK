@@ -53,6 +53,7 @@ constexpr uint32_t SKY_COSMIC_SRV_SLOT = 8;
 constexpr uint32_t SKY_SHAPE_NOISE_SRV_SLOT = 9;
 constexpr uint32_t SKY_DETAIL_NOISE_SRV_SLOT = 10;
 constexpr uint32_t SKY_NOISE_SAMPLER_SLOT = 11;
+constexpr uint32_t SKY_WEATHER_SRV_SLOT = 12;
 
 // Set 0 raw bindings of CmAtmosphereLut.comp.hlsl.
 constexpr uint32_t ATMO_SKY_UAV_SLOT = 0;
@@ -77,6 +78,7 @@ struct SkySetInputs
     nvrhi::ITexture *shapeNoise = nullptr;
     nvrhi::ITexture *detailNoise = nullptr;
     nvrhi::ISampler *noiseSampler = nullptr;
+    nvrhi::ITexture *weatherMap = nullptr;
 };
 
 nvrhi::VulkanBindingOffsets ZeroBindingOffsets()
@@ -132,10 +134,12 @@ nvrhi::TextureHandle CreatePlaceholderCloudLayer(nvrhi::IDevice *device)
     return rhi::createTexture(device, desc, "RhiProceduralSkyPass placeholder cloud layer (RGBA16F 1)");
 }
 
-nvrhi::TextureHandle CreatePlaceholderNoise3D(nvrhi::IDevice *device)
+nvrhi::TextureHandle CreatePlaceholderNoiseTexture(nvrhi::IDevice *device,
+                                                   nvrhi::TextureDimension dimension,
+                                                   const char *pDebugName)
 {
     nvrhi::TextureDesc desc;
-    desc.dimension = nvrhi::TextureDimension::Texture3D;
+    desc.dimension = dimension;
     desc.format = nvrhi::Format::RGBA8_UNORM;
     desc.width = 1;
     desc.height = 1;
@@ -146,8 +150,7 @@ nvrhi::TextureHandle CreatePlaceholderNoise3D(nvrhi::IDevice *device)
     desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
     desc.keepInitialState = true;
 
-    nvrhi::TextureHandle tex = rhi::createTexture(
-        device, desc, "RhiProceduralSkyPass placeholder 3D noise (RGBA8 1^3)");
+    nvrhi::TextureHandle tex = rhi::createTexture(device, desc, pDebugName);
     if (tex == nullptr)
     {
         return nullptr;
@@ -235,6 +238,7 @@ nvrhi::BindingSetHandle CreateSkySet(nvrhi::IDevice *device,
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_SHAPE_NOISE_SRV_SLOT, inputs.shapeNoise));
     setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_DETAIL_NOISE_SRV_SLOT, inputs.detailNoise));
     setDesc.addItem(nvrhi::BindingSetItem::Sampler(SKY_NOISE_SAMPLER_SLOT, inputs.noiseSampler));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(SKY_WEATHER_SRV_SLOT, inputs.weatherMap));
 
     return device->createBindingSet(setDesc, pLayout);
 }
@@ -325,7 +329,9 @@ RhiProceduralSkyPass::~RhiProceduralSkyPass()
     cosmicShader = nullptr;
     atmoShader = nullptr;
     skyShader = nullptr;
+    placeholderWeather2D = nullptr;
     placeholderNoise3D = nullptr;
+    cloudWeatherTexture = nullptr;
     cloudShapeNoiseTexture = nullptr;
     cloudDetailNoiseTexture = nullptr;
     cloudNoiseSampler = nullptr;
@@ -382,6 +388,7 @@ bool RhiProceduralSkyPass::CreateShadersAndLayouts()
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_SHAPE_NOISE_SRV_SLOT));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_DETAIL_NOISE_SRV_SLOT));
         desc.addItem(nvrhi::BindingLayoutItem::Sampler(SKY_NOISE_SAMPLER_SLOT));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(SKY_WEATHER_SRV_SLOT));
         desc.addItem(nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)));
         skyLayout = device->createBindingLayout(desc);
     }
@@ -445,14 +452,18 @@ bool RhiProceduralSkyPass::CreateTexturesAndSampler(nvrhi::ITexture *pCloudLayer
         return false;
     }
 
-    placeholderNoise3D = CreatePlaceholderNoise3D(device);
-    if (placeholderNoise3D == nullptr)
+    placeholderNoise3D = CreatePlaceholderNoiseTexture(
+        device, nvrhi::TextureDimension::Texture3D, "RhiProceduralSkyPass placeholder 3D noise (RGBA8 1^3)");
+    placeholderWeather2D = CreatePlaceholderNoiseTexture(
+        device, nvrhi::TextureDimension::Texture2D, "RhiProceduralSkyPass placeholder 2D weather (RGBA8 1^2)");
+    if (placeholderNoise3D == nullptr || placeholderWeather2D == nullptr)
     {
-        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass 3D noise placeholder");
+        LogMessage(print, "Warning: RHI: failed to create the procedural-sky pass noise placeholders");
         return false;
     }
     cloudShapeNoiseTexture = nullptr;
     cloudDetailNoiseTexture = nullptr;
+    cloudWeatherTexture = nullptr;
     cloudNoiseSampler = skySampler.Get();
     cloudNoiseReal = false;
 
@@ -600,6 +611,8 @@ bool RhiProceduralSkyPass::RebuildSkySets()
         (cloudNoiseReal && cloudDetailNoiseTexture != nullptr) ? cloudDetailNoiseTexture : placeholderNoise3D.Get();
     nvrhi::ISampler *const effectiveNoiseSampler =
         cloudNoiseSampler != nullptr ? cloudNoiseSampler : skySampler.Get();
+    nvrhi::ITexture *const effectiveWeather =
+        (cloudNoiseReal && cloudWeatherTexture != nullptr) ? cloudWeatherTexture : placeholderWeather2D.Get();
 
     nvrhi::BindingSetHandle nextSets[MAX_FRAMES_IN_FLIGHT];
     for (uint32_t frame = 0; frame < MAX_FRAMES_IN_FLIGHT; frame++)
@@ -617,6 +630,7 @@ bool RhiProceduralSkyPass::RebuildSkySets()
             effectiveShape,
             effectiveDetail,
             effectiveNoiseSampler,
+            effectiveWeather,
         };
         nextSets[frame] = CreateSkySet(device, skyLayout, setInputs);
         if (nextSets[frame] == nullptr)
@@ -662,21 +676,25 @@ bool RhiProceduralSkyPass::SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISamp
 
 bool RhiProceduralSkyPass::SetCloudNoise(nvrhi::ITexture *pShapeTexture,
                                          nvrhi::ITexture *pDetailTexture,
-                                         nvrhi::ISampler *pNoiseSampler)
+                                         nvrhi::ISampler *pNoiseSampler,
+                                         nvrhi::ITexture *pWeatherTexture)
 {
     if (!created || pShapeTexture == nullptr || pDetailTexture == nullptr || pNoiseSampler == nullptr)
     {
         return false;
     }
     if (cloudNoiseReal && cloudShapeNoiseTexture == pShapeTexture &&
-        cloudDetailNoiseTexture == pDetailTexture && cloudNoiseSampler == pNoiseSampler)
+        cloudDetailNoiseTexture == pDetailTexture && cloudNoiseSampler == pNoiseSampler &&
+        cloudWeatherTexture == pWeatherTexture)
     {
         return true;
     }
     const bool textureChanged = cloudShapeNoiseTexture != pShapeTexture ||
-                                cloudDetailNoiseTexture != pDetailTexture;
+                                cloudDetailNoiseTexture != pDetailTexture ||
+                                cloudWeatherTexture != pWeatherTexture;
     cloudShapeNoiseTexture = pShapeTexture;
     cloudDetailNoiseTexture = pDetailTexture;
+    cloudWeatherTexture = pWeatherTexture;
     cloudNoiseSampler = pNoiseSampler;
     cloudNoiseReal = true;
     if (!RebuildSkySets())
@@ -790,17 +808,17 @@ bool SkyParamsEqual(const RhiProceduralSkyPass::Params &a, const RhiProceduralSk
     {
         return false;
     }
-    const float *const lhs[13] = {
+    const float *const lhs[14] = {
         a.sunDirection, a.skyTint, a.skyParams, a.cloudColor, a.cloudParams,
         a.sunDiscColor, a.sunTint, a.moonDirection, a.moonParams,
-        a.atmosphereParams, a.starParams, a.cloudLayer, a.cloudAnchor,
+        a.atmosphereParams, a.starParams, a.cloudLayer, a.cloudAnchor, a.cloudShape,
     };
-    const float *const rhs[13] = {
+    const float *const rhs[14] = {
         b.sunDirection, b.skyTint, b.skyParams, b.cloudColor, b.cloudParams,
         b.sunDiscColor, b.sunTint, b.moonDirection, b.moonParams,
-        b.atmosphereParams, b.starParams, b.cloudLayer, b.cloudAnchor,
+        b.atmosphereParams, b.starParams, b.cloudLayer, b.cloudAnchor, b.cloudShape,
     };
-    for (size_t i = 0; i < 13; ++i)
+    for (size_t i = 0; i < 14; ++i)
     {
         if (!std::equal(lhs[i], lhs[i] + 4, rhs[i]))
         {
@@ -866,6 +884,10 @@ bool NormalizeSkyParams(RhiProceduralSkyPass::Params &params, bool cloudLayerRea
         params.cloudAnchor[1] = 0.0f;
         params.cloudAnchor[2] = 0.0f;
         params.cloudAnchor[3] = 0.0f;
+        params.cloudShape[0] = 0.0f;
+        params.cloudShape[1] = 0.0f;
+        params.cloudShape[2] = 0.0f;
+        params.cloudShape[3] = 0.0f;
     }
     else if (params.cloudParams[2] == 0.0f)
     {

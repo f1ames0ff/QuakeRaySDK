@@ -105,12 +105,38 @@ uint q2LightGridTailHash(uint v)
     return v;
 }
 
-// Tail-pool cell (CmBuildLightGrid q2WriteGridTailPool): draws one tail light per (cell, frame)
-// from the stored score prefix sums. Every caller of the frame sees the same light for the cell and
-// the draw changes every frame, which is the decorrelation the per-frame grid rebuild used to buy.
-// The selection probability is (P[i] - P[i-1]) / P[n-1] of the stored prefixes, so the returned
-// inverse probability matches the draw exactly.
-bool q2ReadLightGridTailPool(const uint cell, const uint encoded, out uint outLightIndex, out float outTailInvProb)
+bool q2HasLightGridTail(const uint cell)
+{
+    const ShLightGridTail tail = q2LightGridTail[cell];
+    const uint li = tail.packedIndexAndBeta & 0xFFFFu;
+    const float beta = float(tail.packedIndexAndBeta >> 16u) * (1.0 / 65535.0);
+    if (!(beta > 0.0))
+    {
+        return false;
+    }
+
+    if (li == uint(Q2_LIGHT_GRID_TAIL_POOL_SENTINEL))
+    {
+        const uint encoded = asuint(tail.tailInvProb);
+        if ((encoded & 0xC0000000u) != 0x40000000u)
+        {
+            return false;
+        }
+
+        const uint poolBase = encoded & 0x3FFFFu;
+        const uint count = ((encoded >> 18u) & 0xFFFu) + 1u;
+        return count <= 3968u && poolBase + count <= uint(Q2_LIGHT_GRID_TAIL_POOL_CAPACITY);
+    }
+
+    return li < uint(LIGHT_INDEX_NONE) && tail.tailInvProb > 0.0;
+}
+
+// Tail-pool cell (CmBuildLightGrid q2WriteGridTailPool): draws one tail light from the stored
+// score prefix sums using caller-provided random `uTail` in [0, 1). Because `uTail` varies per
+// pixel and per candidate, adjacent pixels in a >64-light cell decorrelate cleanly instead of
+// switching in frame-wide voxel lockstep.
+bool q2ReadLightGridTailPoolWithU(const uint cell, const uint encoded, const float uTail,
+                                  out uint outLightIndex, out float outTailInvProb)
 {
     outLightIndex = uint(LIGHT_INDEX_NONE);
     outTailInvProb = 0.0;
@@ -134,8 +160,7 @@ bool q2ReadLightGridTailPool(const uint cell, const uint encoded, out uint outLi
         return false;
     }
 
-    const uint h = q2LightGridTailHash(cell ^ (globalUniform.frameId * 0x9e3779b9u) ^ 0x6a09e667u);
-    const float target = float(h >> 8u) * (1.0 / 16777216.0) * total;
+    const float target = clamp(uTail, 0.0, 0.999999) * total;
 
     uint lo = 0u;
     uint hi = count - 1u;
@@ -166,14 +191,22 @@ bool q2ReadLightGridTailPool(const uint cell, const uint encoded, out uint outLi
     return true;
 }
 
-bool q2TryReadLightGridTail(const uint cell, out uint outLightIndex, out float outBeta, out float outTailInvProb)
+bool q2ReadLightGridTailPool(const uint cell, const uint encoded, out uint outLightIndex, out float outTailInvProb)
+{
+    const uint h = q2LightGridTailHash(cell ^ (globalUniform.frameId * 0x9e3779b9u) ^ 0x6a09e667u);
+    const float uHash = float(h >> 8u) * (1.0 / 16777216.0);
+    return q2ReadLightGridTailPoolWithU(cell, encoded, uHash, outLightIndex, outTailInvProb);
+}
+
+bool q2TryReadLightGridTailWithU(const uint cell, const float uTail,
+                                 out uint outLightIndex, out float outBeta, out float outTailInvProb)
 {
     const ShLightGridTail tail = q2LightGridTail[cell];
     const uint li = tail.packedIndexAndBeta & 0xFFFFu;
     const float beta = float(tail.packedIndexAndBeta >> 16u) * (1.0 / 65535.0);
 
     if (li == uint(Q2_LIGHT_GRID_TAIL_POOL_SENTINEL) && beta > 0.0 &&
-        q2ReadLightGridTailPool(cell, asuint(tail.tailInvProb), outLightIndex, outTailInvProb))
+        q2ReadLightGridTailPoolWithU(cell, asuint(tail.tailInvProb), uTail, outLightIndex, outTailInvProb))
     {
         outBeta = beta;
         return true;
@@ -193,6 +226,13 @@ bool q2TryReadLightGridTail(const uint cell, out uint outLightIndex, out float o
     return true;
 }
 
+bool q2TryReadLightGridTail(const uint cell, out uint outLightIndex, out float outBeta, out float outTailInvProb)
+{
+    const uint h = q2LightGridTailHash(cell ^ (globalUniform.frameId * 0x9e3779b9u) ^ 0x6a09e667u);
+    const float uHash = float(h >> 8u) * (1.0 / 16777216.0);
+    return q2TryReadLightGridTailWithU(cell, uHash, outLightIndex, outBeta, outTailInvProb);
+}
+
 bool q2IsLightGridCellPopulated(const int gridCell)
 {
     if (gridCell < 0 || gridCell >= int(Q2_LIGHT_GRID_CELLS))
@@ -205,10 +245,7 @@ bool q2IsLightGridCellPopulated(const int gridCell)
         return true;
     }
 
-    uint  tailLight;
-    float tailBeta;
-    float tailInvProb;
-    return q2TryReadLightGridTail(uint(gridCell), tailLight, tailBeta, tailInvProb);
+    return q2HasLightGridTail(uint(gridCell));
 }
 
 #endif

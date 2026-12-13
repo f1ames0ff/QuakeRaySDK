@@ -340,54 +340,110 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    float3 currentPos = originalPos + direction * offset;
-    float density = getDensity(currentPos);
+    const float3 worldCenter = godRaysParams[0].worldCenter.xyz;
+    const float3 worldHalfSizeInv = godRaysParams[0].worldHalfSizeInv.xyz;
+    const float stepScale = clamp(godRaysParams[0].sunStepScale, 0.25, 4.0);
+    const float3 relOrigin = (originalPos - worldCenter) * worldHalfSizeInv;
+    const float3 relDir = direction * worldHalfSizeInv;
 
-    // extinction factors along the segment (Q2RTX get_extinction_factors)
-    float3 extinctionFactors = (float3)0.0001;
-    if (medium == MEDIA_TYPE_WATER)
-    {
-        extinctionFactors = -log(max(globalUniform.waterColorAndDensity.rgb, (float3)1e-6));
-    }
-    else if (medium == MEDIA_TYPE_ACID)
-    {
-        extinctionFactors = -log(max(globalUniform.acidColorAndDensity.rgb, (float3)1e-6));
-        extinctionFactors *= max(1.0, sqrt(globalUniform.acidColorAndDensity.a));
-    }
-    // MEDIA_TYPE_GLASS: transparent, keep the vacuum extinction
-
-    float3 through = throughput;
-    float3 inscatter = (float3)0;
+    const float3 currentPosInit = originalPos + direction * offset;
+    float3 relPos = (currentPosInit - worldCenter) * worldHalfSizeInv;
+    float density = getDensity(currentPosInit);
 
     // randomize the first step to break banding
     const uint seed = getRandomSeed(pixelPos, globalUniform.frameId);
     const float rnd = rndBlueNoise8(seed, 0).x;
-    offset += getStep(offset, density) * (rnd - 1.0);
+    offset += max(1.0, lerp(20.0, 5.0, density) * stepScale) * Q2_UNIT_IN_METERS * (rnd - 1.0);
 
-    for (uint stepIdx = 0u; stepIdx < 1024u; stepIdx++)
+    // Q2RTX: shift the sample 20 world units away from the sun (deeper into
+    // the shadow map) so occluders are effectively thickened and the shafts
+    // don't leak through thin walls or at grazing angles. Since shadowMapVP is
+    // orthographic (w == 1), pre-project ray origin+bias and direction once.
+    const float3 shadowBias = -godRaysParams[0].sunDirection.xyz * (20.0 * Q2_UNIT_IN_METERS);
+    const float4 smOrigin4 = mul(godRaysParams[0].shadowMapVP, float4(originalPos + shadowBias, 1.0));
+    const float4 smDir4 = mul(godRaysParams[0].shadowMapVP, float4(direction, 0.0));
+    const float3 smOrigin = float3(smOrigin4.x * 0.5 + 0.5, 0.5 - 0.5 * smOrigin4.y, smOrigin4.z);
+    const float3 smDir = float3(smDir4.x * 0.5, -0.5 * smDir4.y, smDir4.z);
+    const bool hasCloudShadow =
+        (globalUniform.skyType == SKY_TYPE_PROCEDURAL && globalUniform.cloudShadowPlacement.x > 0.5);
+
+    float3 inscatter = (float3)0;
+
+    if (medium == MEDIA_TYPE_VACUUM)
     {
-        density = getDensity(currentPos);
-        float stepLength = getStep(offset, density);
+        float scalarInscatter = 0.0;
+        float scalarThrough = 1.0;
 
-        offset += stepLength;
+        for (uint stepIdx = 0u; stepIdx < 1024u; stepIdx++)
+        {
+            const float3 bounds = clamp(3.0 - 2.0 * abs(relPos), (float3)0, (float3)1);
+            density = bounds.x * bounds.y * bounds.z;
+            const float stepLength = max(1.0, lerp(20.0, 5.0, density) * stepScale) * Q2_UNIT_IN_METERS;
 
-        if (offset >= rayDistance)
-            break;
+            offset += stepLength;
+            if (offset >= rayDistance)
+                break;
 
-        currentPos = originalPos + direction * offset;
+            relPos = relOrigin + relDir * offset;
 
-        // Q2RTX: shift the sample 20 world units away from the sun (deeper into
-        // the shadow map) so occluders are effectively thickened and the shafts
-        // don't leak through thin walls or at grazing angles. The final step
-        // before the surface is not sampled (Q2RTX breaks here), which keeps
-        // the surface-facing samples from being pushed behind the geometry.
-        const float3 shadowBias = -godRaysParams[0].sunDirection.xyz * 20.0 * Q2_UNIT_IN_METERS;
-        const float shadow = GetShadow(currentPos + shadowBias) *
-            getCloudSunTransmittance(currentPos, godRaysParams[0].sunDirection.xyz, true);
+            const float3 uvz = smOrigin + smDir * offset;
+            float shadow = texShadowMap.SampleLevel(texShadowMap_Sampler, uvz.xy, 0).x > uvz.z ? 1.0 : 0.0;
+            if (hasCloudShadow && shadow > 0.0)
+            {
+                const float3 currentPos = originalPos + direction * offset;
+                shadow *= getCloudSunTransmittance(currentPos, godRaysParams[0].sunDirection.xyz, true);
+            }
 
-        const float3 differentialInscatter = (shadow * phase * stepLength * density) * through;
-        inscatter += differentialInscatter;
-        through *= exp(-(stepLength * density) * extinctionFactors);
+            const float stepTau = stepLength * density;
+            scalarInscatter += (shadow * stepTau) * scalarThrough;
+            scalarThrough *= max(1.0 - stepTau * 0.0001, 0.0);
+        }
+
+        inscatter = throughput * (scalarInscatter * phase);
+    }
+    else
+    {
+        // extinction factors along the segment (Q2RTX get_extinction_factors)
+        float3 extinctionFactors = (float3)0.0001;
+        if (medium == MEDIA_TYPE_WATER)
+        {
+            extinctionFactors = -log(max(globalUniform.waterColorAndDensity.rgb, (float3)1e-6));
+        }
+        else if (medium == MEDIA_TYPE_ACID)
+        {
+            extinctionFactors = -log(max(globalUniform.acidColorAndDensity.rgb, (float3)1e-6));
+            extinctionFactors *= max(1.0, sqrt(globalUniform.acidColorAndDensity.a));
+        }
+
+        float3 through = (float3)1.0;
+        float3 mediumInscatter = (float3)0.0;
+
+        for (uint stepIdx = 0u; stepIdx < 1024u; stepIdx++)
+        {
+            const float3 bounds = clamp(3.0 - 2.0 * abs(relPos), (float3)0, (float3)1);
+            density = bounds.x * bounds.y * bounds.z;
+            const float stepLength = max(1.0, lerp(20.0, 5.0, density) * stepScale) * Q2_UNIT_IN_METERS;
+
+            offset += stepLength;
+            if (offset >= rayDistance)
+                break;
+
+            relPos = relOrigin + relDir * offset;
+
+            const float3 uvz = smOrigin + smDir * offset;
+            float shadow = texShadowMap.SampleLevel(texShadowMap_Sampler, uvz.xy, 0).x > uvz.z ? 1.0 : 0.0;
+            if (hasCloudShadow && shadow > 0.0)
+            {
+                const float3 currentPos = originalPos + direction * offset;
+                shadow *= getCloudSunTransmittance(currentPos, godRaysParams[0].sunDirection.xyz, true);
+            }
+
+            const float stepTau = stepLength * density;
+            mediumInscatter += (shadow * stepTau) * through;
+            through *= exp(-stepTau * extinctionFactors);
+        }
+
+        inscatter = (mediumInscatter * throughput) * phase;
     }
 
     float3 inscatterColor = inscatter * godRaysParams[0].sunColor.rgb * godRaysParams[0].godRaysIntensity * 0.0001;

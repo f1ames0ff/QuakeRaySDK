@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "DirtyLightPolicy.h"
 #include "Generated/ShaderCommonC.h"
 #include "LightBudget.h"
 #include "LightShaftMath.h"
@@ -201,7 +202,12 @@ namespace
         return light;
     }
 
-    ShLightEncoded EncodeAsDtalGroup(const QrDtalGroupUploadInfo &info, uint32_t textureIndex)
+    float ComputeDtalGroupNormalSpread(const QrDtalGroupUploadInfo &info,
+                                       const QrDtalMemberUpload *pMembers,
+                                       uint32_t memberCapacity);
+
+    ShLightEncoded EncodeAsDtalGroup(const QrDtalGroupUploadInfo &info, uint32_t textureIndex,
+                                     const QrDtalMemberUpload *pMembers, uint32_t memberCapacity)
     {
         ShLightEncoded light = {};
         light.lightType = LIGHT_TYPE_DTAL_GROUP;
@@ -228,7 +234,7 @@ namespace
 
         const bool projector = std::isfinite(info.projector) && info.projector > 0.5f;
         light.data_2[3] = projector ? 1.0f : 0.0f;
-        light.data_7[3] = 0.0f;
+        light.data_7[3] = ComputeDtalGroupNormalSpread(info, pMembers, memberCapacity);
         EncodeCone(light, info.angleInner, info.angleOuter, projector);
 
         return light;
@@ -759,7 +765,9 @@ qray::LightManager::LightManager(
     lightsBuffer->Create(sizeof(ShLightEncoded) * kLightArrayMaxSize,
                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                              VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                         "Lights buffer");
+                         "Lights buffer",
+                         MAX_FRAMES_IN_FLIGHT,
+                         true);
 
     clusterSkyVis = std::make_shared<AutoBuffer>(device, _allocator);
     clusterSkyVis->Create(sizeof(uint32_t) * CLUSTER_SKY_VIS_WORD_COUNT,
@@ -777,7 +785,9 @@ qray::LightManager::LightManager(
     dtalMembersBuffer->Create(sizeof(ShDtalMember) * DTAL_MEMBER_CAPACITY,
                               VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                              "DTAL group members");
+                              "DTAL group members",
+                              MAX_FRAMES_IN_FLIGHT,
+                              true);
 
     CreateLightGridBuffers(_allocator);
 }
@@ -854,6 +864,7 @@ void qray::LightManager::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameInde
 {
     (void)cmd;
     std::lock_guard<std::mutex> registryLock(registryMutex);
+    deferredQueue.ClearAll();
     regLightCount_Prev = regLightCount;
     dirLightCount_Prev = dirLightCount;
 
@@ -885,6 +896,7 @@ void qray::LightManager::PrepareForFrame(VkCommandBuffer cmd, uint32_t frameInde
 void qray::LightManager::Reset()
 {
     std::lock_guard<std::mutex> registryLock(registryMutex);
+    deferredQueue.ClearAll();
     lightShafts.clear();
     for (uint32_t i = 0; i < MAX_FRAMES_IN_FLIGHT; i++)
     {
@@ -1051,96 +1063,53 @@ void qray::LightManager::AddLightWithGrid(uint32_t frameIndex, uint64_t uniqueId
     nativeGridSources.push_back(gridSource);
 }
 
-static thread_local int activeDeferredSlot = -1;
-
-bool qray::LightManager::TryDeferUpload(uint32_t frameIndex, DeferredUploadKind kind, const void *pPayload,
+bool qray::LightManager::TryDeferUpload(uint32_t frameIndex, DeferredLightKind kind, const void *pPayload,
                                         size_t payloadSize, uint32_t textureIndex)
 {
-    if (activeDeferredSlot < 0)
-    {
-        return false;
-    }
-
-    std::vector<DeferredUpload> &queue = deferredUploads[activeDeferredSlot];
-
-    if (queue.size() >= kDeferredUploadCapacity)
-    {
-        deferredUploadsDropped++;
-
-        if (deferredUploadsDropped == 1)
-        {
-            fprintf(stderr, "qray: more than %u deferred light uploads in one slot; the extra lights are dropped\n",
-                    kDeferredUploadCapacity);
-        }
-
-        return true;
-    }
-
-    DeferredUpload entry = {};
-    entry.frameIndex = frameIndex;
-    entry.kind = kind;
-    entry.textureIndex = textureIndex;
-    memcpy(&entry.payload, pPayload, payloadSize);
-    queue.push_back(entry);
-
-    return true;
+    return deferredQueue.TryDefer(frameIndex, kind, pPayload, payloadSize, textureIndex);
 }
 
 void qray::LightManager::BeginDeferredUploads(uint32_t slot)
 {
-    assert(slot < kDeferredUploadSlots);
-    activeDeferredSlot = int(slot);
+    deferredQueue.BeginSlot(slot);
 }
 
 void qray::LightManager::EndDeferredUploads()
 {
-    activeDeferredSlot = -1;
+    DeferredLightUploadQueue::EndSlot();
 }
 
 void qray::LightManager::FlushDeferredUploads()
 {
-    const int previous = activeDeferredSlot;
-    activeDeferredSlot = -1;
-
-    for (uint32_t slot = 0; slot < kDeferredUploadSlots; slot++)
-    {
-        std::vector<DeferredUpload> &queue = deferredUploads[slot];
-
-        for (const DeferredUpload &entry : queue)
+    deferredQueue.Flush([this](const DeferredLightEntry &entry) {
+        switch (entry.kind)
         {
-            switch (entry.kind)
-            {
-            case kDeferredDirectional:
-                AddDirectionalLight(entry.frameIndex, entry.payload.dir);
-                break;
+        case DeferredLightKind::Directional:
+            AddDirectionalLight(entry.frameIndex, entry.payload.dir);
+            break;
 
-            case kDeferredSpherical:
-                AddSphericalLight(entry.frameIndex, entry.payload.sph);
-                break;
+        case DeferredLightKind::Spherical:
+            AddSphericalLight(entry.frameIndex, entry.payload.sph);
+            break;
 
-            case kDeferredPolygonal:
-                AddPolygonalLight(entry.frameIndex, entry.payload.poly);
-                break;
+        case DeferredLightKind::Polygonal:
+            AddPolygonalLight(entry.frameIndex, entry.payload.poly);
+            break;
 
-            case kDeferredTexturedArea:
-                AddTexturedAreaLight(entry.frameIndex, entry.payload.area, entry.textureIndex);
-                break;
+        case DeferredLightKind::TexturedArea:
+            AddTexturedAreaLight(entry.frameIndex, entry.payload.area, entry.textureIndex);
+            break;
 
-            case kDeferredSpot:
-                AddSpotlight(entry.frameIndex, entry.payload.spot);
-                break;
-            }
+        case DeferredLightKind::Spot:
+            AddSpotlight(entry.frameIndex, entry.payload.spot);
+            break;
         }
-
-        queue.clear();
-    }
-
-    activeDeferredSlot = previous;
+    });
 }
 
 void qray::LightManager::AddSphericalLight(uint32_t frameIndex, const QrSphericalLightUploadInfo &info)
 {
-    if (TryDeferUpload(frameIndex, kDeferredSpherical, &info, sizeof(info), 0))
+    if (TryDeferUpload(frameIndex, DeferredLightKind::Spherical, &info, sizeof(info), 0))
     {
         return;
     }
@@ -1166,7 +1135,7 @@ void qray::LightManager::AddSphericalLight(uint32_t frameIndex, const QrSpherica
 
 void qray::LightManager::AddPolygonalLight(uint32_t frameIndex, const QrPolygonalLightUploadInfo &info)
 {
-    if (TryDeferUpload(frameIndex, kDeferredPolygonal, &info, sizeof(info), 0))
+    if (TryDeferUpload(frameIndex, DeferredLightKind::Polygonal, &info, sizeof(info), 0))
     {
         return;
     }
@@ -1190,7 +1159,7 @@ void qray::LightManager::AddPolygonalLight(uint32_t frameIndex, const QrPolygona
 void qray::LightManager::AddTexturedAreaLight(uint32_t frameIndex, const QrTexturedAreaLightUploadInfo &info,
                                               uint32_t textureIndex)
 {
-    if (TryDeferUpload(frameIndex, kDeferredTexturedArea, &info, sizeof(info), textureIndex))
+    if (TryDeferUpload(frameIndex, DeferredLightKind::TexturedArea, &info, sizeof(info), textureIndex))
     {
         return;
     }
@@ -1268,7 +1237,8 @@ bool qray::LightManager::AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUpl
             continue;
         }
 
-        const ShLightEncoded encoded = EncodeAsDtalGroup(info, pTextureIndices[i]);
+        const ShLightEncoded encoded =
+            EncodeAsDtalGroup(info, pTextureIndices[i], batch.pMembers, batch.memberCount);
         AddLightWithGrid(frameIndex, info.uniqueID, encoded, MakeDtalGridSource(info));
         published++;
         AddDtalGroupLightShafts(info, batch.pMembers, pTextureIndices[i]);
@@ -1293,7 +1263,7 @@ bool qray::LightManager::AddDtalGroups(uint32_t frameIndex, const QrDtalGroupUpl
 
 void qray::LightManager::AddSpotlight(uint32_t frameIndex, const QrSpotLightUploadInfo &info)
 {
-    if (TryDeferUpload(frameIndex, kDeferredSpot, &info, sizeof(info), 0))
+    if (TryDeferUpload(frameIndex, DeferredLightKind::Spot, &info, sizeof(info), 0))
     {
         return;
     }
@@ -1320,7 +1290,7 @@ void qray::LightManager::AddSpotlight(uint32_t frameIndex, const QrSpotLightUplo
 
 void qray::LightManager::AddDirectionalLight(uint32_t frameIndex, const QrDirectionalLightUploadInfo &info)
 {
-    if (TryDeferUpload(frameIndex, kDeferredDirectional, &info, sizeof(info), 0))
+    if (TryDeferUpload(frameIndex, DeferredLightKind::Directional, &info, sizeof(info), 0))
     {
         return;
     }
@@ -1559,19 +1529,25 @@ void qray::LightManager::CreateLightGridBuffers(const std::shared_ptr<MemoryAllo
     lightGridHeader->Create(sizeof(uint32_t) * Q2_LIGHT_GRID_HEADER_WORDS,
                             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                            "Q2 light grid header");
+                            "Q2 light grid header",
+                            MAX_FRAMES_IN_FLIGHT,
+                            true);
 
     lightGridSources = std::make_shared<AutoBuffer>(device, allocator);
     lightGridSources->Create(sizeof(ShLightGridSource) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
                              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                             "Q2 light grid sources");
+                             "Q2 light grid sources",
+                             MAX_FRAMES_IN_FLIGHT,
+                             true);
 
     lightGridObbs = std::make_shared<AutoBuffer>(device, allocator);
     lightGridObbs->Create(sizeof(ShLightGridObb) * Q2_LIGHT_GRID_SOURCE_CAPACITY,
                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-                          "Q2 light grid OBBs");
+                          "Q2 light grid OBBs",
+                          MAX_FRAMES_IN_FLIGHT,
+                          true);
 
     lightGridCounts.Init(allocator, sizeof(uint32_t) * Q2_LIGHT_GRID_CELLS,
                          kGpuGridUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "Q2 light grid counts");
@@ -1864,6 +1840,73 @@ bool IsDtalMemberCoplanar(const ShDtalMember &member, const float origin[3], con
     }
 
     return true;
+}
+
+ShDtalMember ToShDtalMember(const QrDtalMemberUpload &src)
+{
+    ShDtalMember dst = {};
+    for (int i = 0; i < 3; i++)
+    {
+        dst.A[i] = src.A.data[i];
+        dst.B[i] = src.B.data[i];
+        dst.C[i] = src.C.data[i];
+        dst.normal[i] = src.normal.data[i];
+    }
+    dst.numVerts = src.numVerts;
+    for (int v = 0; v < MAX_TEXTURED_AREA_LIGHT_VERTS; v++)
+    {
+        dst.uv[v][0] = src.uv[v].data[0];
+        dst.uv[v][1] = src.uv[v].data[1];
+    }
+    return dst;
+}
+
+float ComputeDtalGroupNormalSpread(const QrDtalGroupUploadInfo &info,
+                                   const QrDtalMemberUpload *pMembers,
+                                   uint32_t memberCapacity)
+{
+    if (pMembers == nullptr || info.memberCount == 0u ||
+        info.memberBase > memberCapacity || info.memberCount > memberCapacity - info.memberBase)
+    {
+        return 1.0f;
+    }
+
+    float groupDir[3] = {};
+    if (!TryNormalizeFloat3(info.normal.data, groupDir))
+    {
+        return 1.0f;
+    }
+
+    bool nonCoplanar = false;
+    float minCos = 1.0f;
+    for (uint32_t m = 0u; m < info.memberCount; m++)
+    {
+        const ShDtalMember member = ToShDtalMember(pMembers[info.memberBase + m]);
+        if (!IsDtalMemberCoplanar(member, info.center.data, groupDir))
+        {
+            nonCoplanar = true;
+        }
+
+        float memberDir[3] = {};
+        if (!TryNormalizeFloat3(member.normal, memberDir))
+        {
+            return 1.0f;
+        }
+        minCos = std::min(minCos, Utils::Dot(memberDir, groupDir));
+    }
+
+    if (minCos <= 0.0f)
+    {
+        return 1.0f;
+    }
+
+    float sinSpread = std::sqrt(std::max(0.0f, 1.0f - minCos * minCos));
+    if (nonCoplanar)
+    {
+        sinSpread = std::max(sinSpread, 0.35f);
+    }
+
+    return (sinSpread < 0.02f && !nonCoplanar) ? 0.0f : std::clamp(sinSpread, 0.0f, 1.0f);
 }
 
 bool IsDtalGroupCoplanar(const ShLightEncoded &encoded, const float origin[3], const float groupNormal[3],
@@ -2434,11 +2477,6 @@ bool DirtyAabbOverlaps(const float entryMin[4], const float entryMax[4],
     return true;
 }
 
-float ComputeDirtyLightHalfExtent(float reach)
-{
-    return std::clamp(std::isfinite(reach) ? reach : 4.0f, 2.0f, 12.0f);
-}
-
 } // namespace
 
 void qray::LightManager::AddOrMergeDirtyLightAabb(const float bmin[3], const float bmax[3],
@@ -2537,24 +2575,28 @@ void qray::LightManager::RecordDynamicLightDeltaAabb(const LightGridSource &cur,
         return;
     }
 
-    const float rCur = ComputeDirtyLightHalfExtent(cur.reach);
-    const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach),
-                                 ComputeDirtyLightHalfExtent(peak.peakReach));
-    float bmin[3] = {};
-    float bmax[3] = {};
-    for (int k = 0; k < 3; k++)
+    const float effectivePower = powerJumped ? std::max(hiP, peak.peakPower) : std::max(cur.power, prev.power);
+    const float deltaPower = powerJumped
+        ? (gradualDrop ? std::fabs(peak.peakPower - cur.power) : std::fabs(cur.power - prev.power))
+        : 0.0f;
+    const DirtyLightDecision dec = ClassifyDirtyLightChange(effectivePower, deltaPower, !powerJumped);
+    if (dec.emit)
     {
-        bmin[k] = std::min(prev.origin[k] - rPrev, cur.origin[k] - rCur);
-        bmax[k] = std::max(prev.origin[k] + rPrev, cur.origin[k] + rCur);
+        const float rCur = ComputeDirtyLightHalfExtent(cur.reach, cur.power);
+        const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach, prev.power),
+                                     ComputeDirtyLightHalfExtent(peak.peakReach, peak.peakPower));
+        float bmin[3] = {};
+        float bmax[3] = {};
+        for (int k = 0; k < 3; k++)
+        {
+            bmin[k] = std::min(prev.origin[k] - rPrev, cur.origin[k] - rCur);
+            bmax[k] = std::max(prev.origin[k] + rPrev, cur.origin[k] + rCur);
+        }
+        AddOrMergeDirtyLightAabb(bmin, bmax, frameId, dec.screenStaleFrames, dec.probeStale, dec.ttlFrames);
     }
     if (powerJumped)
     {
-        AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);
         peak = { cur.power, cur.reach };
-    }
-    else
-    {
-        AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 1u, false, 4u);
     }
 }
 
@@ -2599,10 +2641,14 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
         auto it = prevMap.find(cur.uid);
         if (it == prevMap.end())
         {
-            const float rCur = ComputeDirtyLightHalfExtent(cur.reach);
-            const float bmin[3] = { cur.origin[0] - rCur, cur.origin[1] - rCur, cur.origin[2] - rCur };
-            const float bmax[3] = { cur.origin[0] + rCur, cur.origin[1] + rCur, cur.origin[2] + rCur };
-            AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);
+            const DirtyLightDecision dec = ClassifyDirtyLightChange(cur.power, cur.power, false);
+            if (dec.emit)
+            {
+                const float rCur = ComputeDirtyLightHalfExtent(cur.reach, cur.power);
+                const float bmin[3] = { cur.origin[0] - rCur, cur.origin[1] - rCur, cur.origin[2] - rCur };
+                const float bmax[3] = { cur.origin[0] + rCur, cur.origin[1] + rCur, cur.origin[2] + rCur };
+                AddOrMergeDirtyLightAabb(bmin, bmax, frameId, dec.screenStaleFrames, dec.probeStale, dec.ttlFrames);
+            }
             peakGridSources[cur.uid] = { cur.power, cur.reach };
             continue;
         }
@@ -2620,11 +2666,17 @@ void qray::LightManager::UpdateDirtyLightAabbs(uint32_t frameId)
         const LightGridSource &prev = kv.second.src;
         auto peakIt = peakGridSources.find(kv.first);
         const float peakReach = (peakIt != peakGridSources.end()) ? peakIt->second.peakReach : prev.reach;
-        const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach),
-                                     ComputeDirtyLightHalfExtent(peakReach));
-        const float bmin[3] = { prev.origin[0] - rPrev, prev.origin[1] - rPrev, prev.origin[2] - rPrev };
-        const float bmax[3] = { prev.origin[0] + rPrev, prev.origin[1] + rPrev, prev.origin[2] + rPrev };
-        AddOrMergeDirtyLightAabb(bmin, bmax, frameId, 2u, true, kDirtyLightTtlFrames);
+        const float peakPower = (peakIt != peakGridSources.end()) ? peakIt->second.peakPower : prev.power;
+        const float effectivePower = std::max(prev.power, peakPower);
+        const DirtyLightDecision dec = ClassifyDirtyLightChange(effectivePower, effectivePower, false);
+        if (dec.emit)
+        {
+            const float rPrev = std::max(ComputeDirtyLightHalfExtent(prev.reach, prev.power),
+                                         ComputeDirtyLightHalfExtent(peakReach, peakPower));
+            const float bmin[3] = { prev.origin[0] - rPrev, prev.origin[1] - rPrev, prev.origin[2] - rPrev };
+            const float bmax[3] = { prev.origin[0] + rPrev, prev.origin[1] + rPrev, prev.origin[2] + rPrev };
+            AddOrMergeDirtyLightAabb(bmin, bmax, frameId, dec.screenStaleFrames, dec.probeStale, dec.ttlFrames);
+        }
         if (peakIt != peakGridSources.end())
         {
             peakGridSources.erase(peakIt);

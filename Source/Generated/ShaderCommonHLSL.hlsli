@@ -73,6 +73,12 @@
 #define INSTANCE_CUSTOM_INDEX_FLAG_FIRST_PERSON_VIEWER (1 << 2)
 #define INSTANCE_CUSTOM_INDEX_FLAG_SKY (1 << 3)
 #define INSTANCE_CUSTOM_INDEX_FLAG_DECALS (1 << 4)
+#define INSTANCE_CUSTOM_INDEX_FLAG_DIRECT_GEOM (1 << 5)
+#define INSTANCE_CUSTOM_INDEX_FLAGS_MASK (0x1F)
+#define INSTANCE_CUSTOM_INDEX_GEOM_SHIFT (6)
+#define INSTANCE_CUSTOM_INDEX_GEOM_MASK (0x1FFF)
+#define MAX_INSTANCED_GEOMETRIES_COUNT (8192)
+#define INSTANCED_GEOM_OFFSET (153600)
 #define INSTANCE_MASK_WORLD_0 (1)
 #define INSTANCE_MASK_WORLD_1 (2)
 #define INSTANCE_MASK_WORLD_2 (4)
@@ -337,7 +343,7 @@ struct ShGlobalUniform
     uint coreQ2RTX;
     uint q2DepthGradMode;
     float skyNee;
-    uint __padLightStats;
+    uint surfaceStainWetReflections;
     uint reflRefrEarlyOut;
     uint neeLightSamples;
     float turbWarpStrength;
@@ -365,10 +371,7 @@ struct ShGlobalUniform
     uint glassDenoise;
     uint glassParticles;
     float sceneUnitsPerHostUnit;
-    uint __pad7;
-    uint __pad8;
-    uint __pad9;
-    uint __pad10;
+    float4 sdrLightingParams;
     float4 lightVolumeParams;
     float4 lightVolumeLocalParams[8];
     float4 radianceCacheParams;
@@ -804,8 +807,8 @@ struct ShPortalInstance
 [[vk::binding(106, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2AtrousPongHF;
 [[vk::binding(107, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2AtrousPingSpec;
 [[vk::binding(108, DESC_SET_FRAMEBUFFERS), vk::image_format("r32ui")]] RWTexture2D<uint4> framebufQ2AtrousPongSpec;
-[[vk::binding(109, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufQ2AtrousPingMoments;
-[[vk::binding(110, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba32f")]] RWTexture2D<float4> framebufQ2AtrousPongMoments;
+[[vk::binding(109, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2AtrousPingMoments;
+[[vk::binding(110, DESC_SET_FRAMEBUFFERS), vk::image_format("rgba16f")]] RWTexture2D<float4> framebufQ2AtrousPongMoments;
 [[vk::binding(111, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2GradLFPing;
 [[vk::binding(112, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2GradLFPong;
 [[vk::binding(113, DESC_SET_FRAMEBUFFERS), vk::image_format("rg16f")]] RWTexture2D<float4> framebufQ2GradHFSpecPing;

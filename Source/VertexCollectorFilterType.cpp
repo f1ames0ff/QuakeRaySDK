@@ -152,6 +152,8 @@ void qray::VertexCollectorFilterTypeFlags_Init()
             }
         }
     }
+
+    assert(AllBottomLevelGeomsCount == INSTANCED_GEOM_OFFSET);
 }
 
 uint32_t qray::VertexCollectorFilterTypeFlags_GetID(VertexCollectorFilterTypeFlags flags)

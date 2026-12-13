@@ -66,8 +66,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
 {
     const int2 pixelPos = int2(dispatchThreadID.xy);
     const int2 renderSize = int2(globalUniform.renderWidth, globalUniform.renderHeight);
+    const bool halfRes = (lightShaftParams[0].accumPad0 != 0u);
+    const int2 targetSize = halfRes ? ((renderSize + 1) >> 1) : renderSize;
 
-    if (any(pixelPos >= renderSize))
+    if (any(pixelPos >= targetSize))
     {
         return;
     }
@@ -79,10 +81,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
         return;
     }
 
-    const int2 cbPix = getCheckerboardPix(pixelPos);
+    const int2 fullPos = halfRes ? min(pixelPos * 2, renderSize - 1) : pixelPos;
+    const int2 cbPix = getCheckerboardPix(fullPos);
     const float rayDistance = framebufDepthWorld_Sampled.Load(int3(cbPix, 0)).x;
     const bool sky = rayDistance <= 0.0 || rayDistance > globalUniform.rayLength;
-    float3 uvw = float3((float2(pixelPos) + 0.5) / float2(renderSize), 1.0);
+    float3 uvw = float3((float2(fullPos) + 0.5) / float2(renderSize), 1.0);
     float maxDepthDist = globalUniform.volumeCameraFar;
 
     if (!sky)
