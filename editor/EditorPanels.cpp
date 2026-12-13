@@ -979,7 +979,8 @@ bool DrawMaterialHeatHazeControls(EditorMaterialParams &params, const EditorMate
 }
 
 bool DrawMaterialLightSection(const std::string &matName, EditorMaterialParams &params,
-                              const EditorMaterialParams &base, float globalMinArea)
+                              const EditorMaterialParams &base, float globalMinArea,
+                              bool autoEmissiveActive)
 {
     EditorGuiSectionHeader("Light", "Area light emission parameters when surface casts light.");
     bool edited = false;
@@ -1031,9 +1032,20 @@ bool DrawMaterialLightSection(const std::string &matName, EditorMaterialParams &
             edited |= DrawMaterialLightShaftSliders(params, base);
         }
     }
+    else if (autoEmissiveActive)
+    {
+        ImGui::TextDisabled("Emissive NEE is on: emissive texture still casts automatic fill light.");
+    }
 
-    edited |= DrawMaterialHeatHazeControls(params, base);
     return edited;
+}
+
+bool DrawMaterialHeatHazeSection(EditorMaterialParams &params, const EditorMaterialParams &base)
+{
+    EditorGuiSectionHeader(
+        "Heat Haze",
+        "Refractive rising heat distortion above hot surfaces (works without Cast Area Light).");
+    return DrawMaterialHeatHazeControls(params, base);
 }
 
 static constexpr const char *kLumaBlendLabels[] = {
@@ -1649,6 +1661,7 @@ bool DrawLightCommonFields(EditorLight &light, const EditorLight *baseLight, boo
     if (baseLight != nullptr && clrReset)
     {
         SetEditorLightTint(light, baseLight->tint);
+        light.hasColor = baseLight->hasColor;
         edited = true;
     }
 
@@ -5624,9 +5637,13 @@ void EditorApp::DrawMaterialEditorBody(int32_t materialIndex, bool showFaceHeade
     edited |= DrawMaterialParticleMediumSection(
         params, base, CountMaterialMediumVolumes(m_runtime.resolvedMediumVolumes, matName));
     const bool wasLight = params.luma;
-    edited |= DrawMaterialLightSection(matName, params, base, m_settings.dtalMinArea);
+    const bool autoEmissiveActive = m_settings.truelight > 0.0f && m_settings.emissiveNee &&
+                                    EditorTextureHasAutoEmissiveSource(matTex, params);
+    edited |= DrawMaterialLightSection(matName, params, base, m_settings.dtalMinArea,
+                                       autoEmissiveActive);
     edited |= MaybeBindSelectedStageOnLightEnable(wasLight, matTex, m_selectedShaderStage,
                                                   m_selectedStageAnimFrame, params);
+    edited |= DrawMaterialHeatHazeSection(params, base);
     if (showFaceHeader)
     {
         DrawSelectedModelLightAction(&matName);
@@ -7059,6 +7076,62 @@ bool EditorApp::DrawMultiLightSpotAndShaftFields(const MultiLightAggregate &agg,
     return DrawCustomLightShaftFields(agg, targets.customLightPtrs);
 }
 
+namespace
+{
+
+bool DrawMultiLightHeatHazeFields(const MultiLightAggregate &agg,
+                                  const std::vector<EditorLight *> &directLightPtrs)
+{
+    if (directLightPtrs.empty())
+    {
+        return false;
+    }
+
+    bool hhVal = agg.heatHaze;
+    if (EditorGuiCheckbox("light.heat_haze", &hhVal,
+                          { false, true, nullptr, nullptr, nullptr, {}, nullptr, false,
+                            agg.mixedHeatHaze }))
+    {
+        ApplyBatchLightHeatHaze(directLightPtrs, hhVal);
+        return true;
+    }
+    if (!agg.anyHeatHaze)
+    {
+        return false;
+    }
+
+    float hsVal = agg.heatHazeStrength;
+    if (EditorGuiSliderFloat("light.heat_haze_strength", &hsVal, 0.0f, 8.0f,
+                             { false, true, nullptr, "%.2f", nullptr, {}, nullptr, false,
+                               agg.mixedHeatHazeStrength }))
+    {
+        ApplyBatchLightHeatHazeStrength(directLightPtrs, hsVal);
+        return true;
+    }
+
+    float hrVal = agg.heatHazeRadius;
+    if (EditorGuiSliderFloat("light.heat_haze_radius", &hrVal, 0.05f, 10.0f,
+                             { false, true, nullptr, "%.2f m", nullptr, {}, nullptr, false,
+                               agg.mixedHeatHazeRadius }))
+    {
+        ApplyBatchLightHeatHazeRadius(directLightPtrs, hrVal);
+        return true;
+    }
+
+    float hhtVal = agg.heatHazeHeight;
+    if (EditorGuiSliderFloat("light.heat_haze_height", &hhtVal, 0.1f, 10.0f,
+                             { false, true, nullptr, "%.2f m", nullptr, {}, nullptr, false,
+                               agg.mixedHeatHazeHeight }))
+    {
+        ApplyBatchLightHeatHazeHeight(directLightPtrs, hhtVal);
+        return true;
+    }
+
+    return false;
+}
+
+} // namespace
+
 void EditorApp::DrawMultiSelectedLightsInspector()
 {
     SyncPrimaryLightSelection();
@@ -7126,7 +7199,8 @@ void EditorApp::DrawMultiSelectedLightsInspector()
         return;
     }
 
-    if (DrawMultiLightSpotAndShaftFields(agg, targets))
+    if (DrawMultiLightSpotAndShaftFields(agg, targets) ||
+        DrawMultiLightHeatHazeFields(agg, targets.directLightPtrs))
     {
         return;
     }

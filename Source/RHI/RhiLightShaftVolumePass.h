@@ -107,6 +107,7 @@ public:
         float worldHalfSizeInv[4];
         float sunDirection[4];
         float sunColor[4];
+        // [0..2]: ambient fog self-emission RGB; [3]: local light-shaft scatter density (1/m).
         float mediumEmissive[4];
         // [0..2]: previous camera position; [3] > 0.5f: transparencyFroxels already pre-populated.
         float prevCameraPosition[4];
@@ -180,6 +181,7 @@ public:
 
     nvrhi::ITexture *GetTexture(uint32_t frameIndex) const;
     nvrhi::ITexture *GetInjectionTexture(uint32_t frameIndex) const;
+    nvrhi::ITexture *GetDepthBoundsTexture(uint32_t frameIndex) const;
     nvrhi::ISampler *GetSampler() const { return sampler; }
     bool ConsumeHistoryReset();
     void SetCloudShadow(nvrhi::ITexture *pTexture, nvrhi::ISampler *pSampler)

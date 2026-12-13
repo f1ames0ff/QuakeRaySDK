@@ -376,7 +376,7 @@ public:
     void SetBlueNoiseTexture(nvrhi::ITexture *pBlueNoise);
 
     void SetLightShaftVolume(nvrhi::ITexture *pVolume, nvrhi::ITexture *pInjection,
-                             nvrhi::ISampler *pVolumeSampler);
+                             nvrhi::ISampler *pVolumeSampler, nvrhi::ITexture *pDepthBounds = nullptr);
     void SetSmokeNoise(nvrhi::ITexture *pNoise3D, nvrhi::ISampler *pNoiseSampler);
 
     // The input half of the frame's god-rays block (the legacy :964-1006, with the trace(0) at
@@ -476,6 +476,7 @@ private:
         nvrhi::ISampler *lightShaftVolumeSampler = nullptr;
         nvrhi::ITexture *smokeNoiseTexture = nullptr;
         nvrhi::ISampler *smokeNoiseSampler = nullptr;
+        nvrhi::ITexture *lightShaftDepthBoundsTexture = nullptr;
 
         // The frame-scoped hand-off of the split entry points: set by RenderInput on the path that
         // defers the reflected half (the same path that returns true) and checked and consumed by
@@ -649,9 +650,12 @@ private:
     nvrhi::TextureHandle lightShaftVolumeFallback;
     nvrhi::SamplerHandle lightShaftVolumeFallbackSampler;
     bool lightShaftVolumeFallbackCleared = false;
+    nvrhi::TextureHandle lightShaftDepthBoundsFallback;
+    bool lightShaftDepthBoundsFallbackCleared = false;
     nvrhi::ITexture *lightShaftVolumeTexture = nullptr;
     nvrhi::ITexture *lightShaftInjectionTexture = nullptr;
     nvrhi::ISampler *lightShaftVolumeSampler = nullptr;
+    nvrhi::ITexture *lightShaftDepthBoundsTexture = nullptr;
     nvrhi::TextureHandle smokeNoiseFallback;
     nvrhi::SamplerHandle smokeNoiseFallbackSampler;
     bool smokeNoiseFallbackCleared = false;

@@ -21,7 +21,7 @@
 #include "LightShafts.hlsli"
 
 [[vk::binding(0, DESC_SET_DEPTH_BOUNDS)]] Texture2D<float4> depthWorldTex;
-[[vk::binding(1, DESC_SET_DEPTH_BOUNDS), vk::image_format("r32f")]] RWTexture2D<float> depthBoundsOut;
+[[vk::binding(1, DESC_SET_DEPTH_BOUNDS), vk::image_format("rg32f")]] RWTexture2D<float2> depthBoundsOut;
 
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID)
@@ -41,7 +41,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const float farPlane = shaftFroxelFar(globalUniform.volumeCameraNear, globalUniform.volumeCameraFar);
     if (renderSize.x <= 0 || renderSize.y <= 0 || volW == 0u || volH == 0u)
     {
-        depthBoundsOut[cell] = farPlane;
+        depthBoundsOut[cell] = float2(farPlane, farPlane);
         return;
     }
 
@@ -50,6 +50,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     const int py0 = (cell.y * renderSize.y) / (int)volH;
     const int py1 = min(renderSize.y, max(py0 + 1, ((cell.y + 1) * renderSize.y + (int)volH - 1) / (int)volH));
 
+    float minDepth = farPlane;
     float maxDepth = 0.0;
     for (int py = py0; py < py1; py++)
     {
@@ -58,15 +59,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
             const int2 cbPix = getCheckerboardPix(int2(px, py));
             const float d = depthWorldTex.Load(int3(cbPix, 0)).x;
             const bool isSky = !(d > 0.0) || d > globalUniform.rayLength;
-            const float sampleDepth = isSky ? farPlane : min(d, farPlane);
+            const float sampleDepth = isSky ? farPlane : clamp(d, nearPlane, farPlane);
+            minDepth = min(minDepth, sampleDepth);
             maxDepth = max(maxDepth, sampleDepth);
-            if (maxDepth >= farPlane)
-            {
-                depthBoundsOut[cell] = farPlane;
-                return;
-            }
         }
     }
 
-    depthBoundsOut[cell] = maxDepth;
+    depthBoundsOut[cell] = float2(minDepth, maxDepth > 0.0 ? maxDepth : farPlane);
 }

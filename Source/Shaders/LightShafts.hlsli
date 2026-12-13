@@ -84,6 +84,7 @@ struct LightShaftVolumeParams_BT
     float4 worldHalfSizeInv;
     float4 sunDirection;
     float4 sunColor;
+    // .rgb: ambient fog self-emission; .w: local light-shaft scatter density (1/m).
     float4 mediumEmissive;
     // .xyz: previous frame camera position; .w > 0.5 indicates transparencyFroxels were pre-populated.
     float4 prevCameraPosition;
@@ -163,7 +164,7 @@ float shaftFroxelDistanceToSlice(float dist, float nearPlane, float farPlane)
     return saturate(log(dist / n) / log(f / n));
 }
 
-int computeColumnMaxActiveSlice(Texture2D<float> boundsTex,
+int computeColumnMaxActiveSlice(Texture2D<float2> boundsTex,
                                 int2 column,
                                 uint3 volumeSize,
                                 float nearPlane,
@@ -179,7 +180,7 @@ int computeColumnMaxActiveSlice(Texture2D<float> boundsTex,
         for (int dx = -1; dx <= 1; dx++)
         {
             const int2 c = clamp(column + int2(dx, dy), int2(0, 0), maxCoord);
-            colMaxDepth = max(colMaxDepth, boundsTex.Load(int3(c, 0)));
+            colMaxDepth = max(colMaxDepth, boundsTex.Load(int3(c, 0)).y);
         }
     }
 

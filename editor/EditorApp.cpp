@@ -7958,8 +7958,9 @@ void EditorApp::DrawMaterials()
             // from the geometry of the surface itself. Shown, not edited: a slider here would
             // write the file but change nothing on screen, and "Regenerate from map" is what
             // fills the values in.
-            if (material.hasLightColor || material.lightBrightness != 1.0f || material.lightStyles ||
-                material.lightFocus > 0.0f || material.lightProjector)
+            if (material.luma &&
+                (material.hasLightColor || material.lightBrightness != 1.0f ||
+                 material.lightStyles || material.lightFocus > 0.0f || material.lightProjector))
             {
                 char cast[160];
 

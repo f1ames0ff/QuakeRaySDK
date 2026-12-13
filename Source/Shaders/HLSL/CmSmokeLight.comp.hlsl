@@ -122,6 +122,214 @@ float3 smokeSafeTapOrigin(const float3 center, const float3 offset)
         : center;
 }
 
+bool smokeSampleLightVolumeShVisibilityAwareBox(
+    const bool isCascade,
+    const uint volumeIndex,
+    const uint volumeTagId,
+    const float3 boxOrigin,
+    const float3 halfExtents,
+    const float3 position,
+    out float outSh[4][3])
+{
+    for (uint band = 0u; band < 4u; band++)
+    {
+        for (uint channel = 0u; channel < 3u; channel++)
+        {
+            outSh[band][channel] = 0.0;
+        }
+    }
+
+    const uint dim = isCascade ? Q2_LIGHT_VOLUME_DIM : Q2_LIGHT_VOLUME_LOCAL_DIM;
+    const float3 cellSize3 = (halfExtents * 2.0) / float(dim);
+    const float minCellSize = min(cellSize3.x, min(cellSize3.y, cellSize3.z));
+    const float3 index = (position - boxOrigin) / cellSize3 + float(dim) * 0.5;
+
+    int3 base;
+    float3 frac;
+    for (uint axis = 0u; axis < 3u; axis++)
+    {
+        const float baseValue = floor(index[axis] - 0.5);
+        base[axis] = clamp(int(baseValue), 0, int(dim) - 2);
+        frac[axis] = clamp(index[axis] - 0.5 - float(base[axis]), 0.0, 1.0);
+    }
+
+    const int3 gridBase = isCascade ? q2LightVolumeCascadeBaseCell(volumeIndex) : int3(0, 0, 0);
+    const uint localVolumeStart = Q2_LIGHT_VOLUME_CASCADE_PROBE_COUNT +
+        volumeIndex * Q2_LIGHT_VOLUME_PROBES_PER_LOCAL;
+
+    const uint maxAtlasProbes = globalUniform.lightVolumeAtlasParams.w;
+    const bool atlasReady = (globalUniform.lightVolumeAtlasParams.x > 0u && maxAtlasProbes > 0u);
+    float weightSum = 0.0;
+
+    for (uint dz = 0u; dz < 2u; dz++)
+    {
+        const float wz = dz != 0u ? frac.z : (1.0 - frac.z);
+        for (uint dy = 0u; dy < 2u; dy++)
+        {
+            const float wy = dy != 0u ? frac.y : (1.0 - frac.y);
+            for (uint dx = 0u; dx < 2u; dx++)
+            {
+                const float wx = dx != 0u ? frac.x : (1.0 - frac.x);
+                const int3 cellCoord = gridBase + base + int3(int(dx), int(dy), int(dz));
+                const uint probeIdx = isCascade
+                    ? q2LightVolumeCascadeToroidalIndex(volumeIndex, cellCoord)
+                    : (localVolumeStart + uint((cellCoord.z * int(dim) + cellCoord.y) * int(dim) + cellCoord.x));
+                if (probeIdx >= Q2_LIGHT_VOLUME_TOTAL_PROBES)
+                {
+                    continue;
+                }
+
+                const ShLightVolumeProbe probe = lightVolumeProbes[probeIdx];
+                const uint expectedTag = q2LightVolumePackCellTag(volumeTagId, cellCoord);
+                const float validity = probe.meta.x;
+                if (asuint(probe.meta.w) != expectedTag || !isfinite(validity) || !(validity > 0.0))
+                {
+                    continue;
+                }
+
+                const float3 probePos = isCascade
+                    ? ((float3(cellCoord) + 0.5) * cellSize3.x)
+                    : (boxOrigin - halfExtents + (float3(cellCoord) + 0.5) * cellSize3);
+
+                float w = wx * wy * wz * min(validity, 1.0);
+                const float3 toProbe = probePos - position;
+                const float dist = length(toProbe);
+
+                float dirMeanDist = probe.meta.y;
+                float dirMeanDistSq = probe.meta.z;
+                if (atlasReady && probeIdx < maxAtlasProbes && dist > 1e-4)
+                {
+                    const int2 tileOrigin = q2ProbeAtlasOrigin(probeIdx);
+                    const float2 visUv = q2OctaEncode(-toProbe / dist);
+                    const float2 visMoments = q2SampleOctaVisTile4Tap(tileOrigin, visUv);
+                    if (isfinite(visMoments.x) && visMoments.x > 0.0)
+                    {
+                        dirMeanDist = visMoments.x;
+                        dirMeanDistSq = isfinite(visMoments.y) ? visMoments.y : probe.meta.z;
+                    }
+                }
+
+                if (isfinite(dirMeanDist) && dirMeanDist > 0.0 && dist > dirMeanDist)
+                {
+                    const float safeMeanSq = isfinite(dirMeanDistSq) ? dirMeanDistSq : (dirMeanDist * dirMeanDist);
+                    const float minVar = (minCellSize * 0.05) * (minCellSize * 0.05);
+                    const float variance = max(abs(safeMeanSq - dirMeanDist * dirMeanDist), minVar);
+                    const float diff = dist - dirMeanDist;
+                    const float chebyshev = variance / (variance + diff * diff);
+                    w *= chebyshev * chebyshev * chebyshev;
+                }
+
+                if (w <= 0.015)
+                {
+                    continue;
+                }
+
+                if (dist > VOL_SMOKE_SHADOW_EPS * 2.0 &&
+                    !smokeVolVisible(position, toProbe / dist, dist))
+                {
+                    continue;
+                }
+
+                for (uint band = 0u; band < 4u; band++)
+                {
+                    for (uint channel = 0u; channel < 3u; channel++)
+                    {
+                        outSh[band][channel] += probe.sh[band][channel] * w;
+                    }
+                }
+                weightSum += w;
+            }
+        }
+    }
+
+    if (!(weightSum > 1e-4))
+    {
+        return false;
+    }
+
+    const float invWeight = 1.0 / max(weightSum, 0.25);
+    for (uint band = 0u; band < 4u; band++)
+    {
+        for (uint channel = 0u; channel < 3u; channel++)
+        {
+            outSh[band][channel] *= invWeight;
+        }
+    }
+
+    return true;
+}
+
+bool smokeSampleLightVolumeShVisibilityAware(const float3 position, out float outSh[4][3])
+{
+    for (uint band = 0u; band < 4u; band++)
+    {
+        for (uint channel = 0u; channel < 3u; channel++)
+        {
+            outSh[band][channel] = 0.0;
+        }
+    }
+
+    if (!(globalUniform.lightVolumeParams.x > 0.0))
+    {
+        return false;
+    }
+
+    float warmupWeight = 0.0;
+    bool hasLocal = false;
+    float localSh[4][3];
+    const int local = q2LightVolumeFindLocalEx(position, warmupWeight);
+    if (local >= 0)
+    {
+        const uint slot = uint(local);
+        const float4 row0 = q2LightVolumeLocal[1u + slot * 2u];
+        const float4 row1 = q2LightVolumeLocal[1u + slot * 2u + 1u];
+        const uint tagId = q2LightVolumeLocalTagId(slot, row1.w);
+        if (smokeSampleLightVolumeShVisibilityAwareBox(false, slot, tagId, row0.xyz, row1.xyz,
+                                                        position, localSh))
+        {
+            if (warmupWeight >= 0.999)
+            {
+                outSh = localSh;
+                return true;
+            }
+            hasLocal = true;
+        }
+    }
+
+    const int firstCascade = q2LightVolumeFindCascade(position);
+    if (firstCascade >= 0)
+    {
+        for (uint cascade = uint(firstCascade); cascade < Q2_LIGHT_VOLUME_CASCADES; cascade++)
+        {
+            const float half = q2LightVolumeBounds(cascade) * 0.5;
+            const float3 origin = q2LightVolumeCascadeOrigin(cascade);
+            if (smokeSampleLightVolumeShVisibilityAwareBox(true, cascade, cascade, origin, (float3)half,
+                                                            position, outSh))
+            {
+                if (hasLocal)
+                {
+                    for (uint b = 0u; b < 4u; b++)
+                    {
+                        for (uint c = 0u; c < 3u; c++)
+                        {
+                            outSh[b][c] = lerp(outSh[b][c], localSh[b][c], warmupWeight);
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+    }
+
+    if (hasLocal)
+    {
+        outSh = localSh;
+        return true;
+    }
+
+    return false;
+}
+
 float3 smokeVolLightCenter(const ShLightEncoded e, out float outRadius)
 {
     outRadius = 0.025;
@@ -422,7 +630,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID)
     if (globalUniform.transparencyFroxelParams.x != 0u && globalUniform.lightVolumeParams.x > 0.5)
     {
         float lvSh[4][3];
-        if (q2SampleLightVolumeShChebyshev(center, lvSh) && isfinite(lvSh[0][0]) && lvSh[0][0] >= 0.0)
+        if (smokeSampleLightVolumeShVisibilityAware(center, lvSh) && isfinite(lvSh[0][0]) && lvSh[0][0] >= 0.0)
         {
             if (globalUniform.transparencyFroxelParams.x == 2u)
             {

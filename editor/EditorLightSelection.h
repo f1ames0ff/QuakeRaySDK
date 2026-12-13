@@ -105,6 +105,7 @@ struct MultiLightAggregate
     bool anyHasOffset = false;
     bool anySpot = false;
     bool anyLightShafts = false;
+    bool anyHeatHaze = false;
 
     bool enabled = false;
     bool mixedEnabled = false;
@@ -155,6 +156,18 @@ struct MultiLightAggregate
     float lightShaftsFalloff = 1.0f;
     bool mixedLightShaftsFalloff = false;
 
+    bool heatHaze = false;
+    bool mixedHeatHaze = false;
+
+    float heatHazeStrength = 1.0f;
+    bool mixedHeatHazeStrength = false;
+
+    float heatHazeRadius = 0.75f;
+    bool mixedHeatHazeRadius = false;
+
+    float heatHazeHeight = 1.5f;
+    bool mixedHeatHazeHeight = false;
+
     bool forceRasterize = false;
     bool mixedForceRasterize = false;
 };
@@ -184,6 +197,10 @@ void ApplyBatchLightShafts(const std::vector<EditorLight *> &lights, bool enable
 void ApplyBatchLightShaftsPower(const std::vector<EditorLight *> &lights, float power);
 void ApplyBatchLightShaftsDistance(const std::vector<EditorLight *> &lights, float distance);
 void ApplyBatchLightShaftsFalloff(const std::vector<EditorLight *> &lights, float falloff);
+void ApplyBatchLightHeatHaze(const std::vector<EditorLight *> &lights, bool enabled);
+void ApplyBatchLightHeatHazeStrength(const std::vector<EditorLight *> &lights, float strength);
+void ApplyBatchLightHeatHazeRadius(const std::vector<EditorLight *> &lights, float radius);
+void ApplyBatchLightHeatHazeHeight(const std::vector<EditorLight *> &lights, float height);
 void ApplyBatchLightForceRasterize(const std::vector<EditorLight *> &lights, bool forceRasterize);
 
 // Applies axis-masked direction edits or camera aim to an emitter override, preserving `groupEdit`

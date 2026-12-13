@@ -32,6 +32,17 @@ namespace
 
 constexpr int kMaxEmissivePolysPerFace = 64;
 constexpr float kDtalPi = 3.14159265358979323846f;
+constexpr float kDirectionalMaxOuterAngle = 0.5f * kDtalPi + 1.0e-4f;
+constexpr float kCompoundNormalPairMinDot = -0.8660254f;
+constexpr float kCompoundNormalSumMinRatio = 0.15f;
+constexpr float kCompoundMemberMinDot = 1.0e-4f;
+constexpr float kCompoundGlowWeldUnits = 2.0f;
+constexpr float kCompoundFaceTouchUnits = 1.0f;
+constexpr float kCompoundGlowBridgeUnits = 12.0f;
+constexpr float kCompoundAngledDotThreshold = 0.996f;
+constexpr float kCompoundNonPlanarSpanEps = 0.05f;
+constexpr float kCompoundFrontClearanceUnits = 0.25f;
+constexpr float kCompoundUvSingleTileMaxSpan = 1.05f;
 
 std::string LowerAscii(const std::string &text)
 {
@@ -476,6 +487,7 @@ struct AliasPieceCandidate
 {
     EditorEmissiveLight light;
     uint8_t kind = 0;
+    EditorMaterialEmission emission;
 };
 
 struct AliasInstanceGroup
@@ -634,7 +646,7 @@ void CollectAliasFacePieces(const SurfaceEmissiveSpec &spec, size_t surfaceIndex
     const uint8_t kind = faceCounts.glowClipped > 0 ? 1 : (faceCounts.squared > 0 ? 2 : 0);
     for (const EditorEmissiveLight &piece : scratch)
     {
-        outPieces.push_back({ piece, kind });
+        outPieces.push_back({ piece, kind, spec.emission });
     }
 }
 
@@ -732,6 +744,21 @@ void AppendProxyLightForFace(const SurfaceEmissiveSpec &spec, const ProxyLightIn
     outProxies.push_back(std::move(proxy));
 }
 
+struct ClusterFaceContribution
+{
+    float normal[3] = {};
+    float area = 0.0f;
+    size_t faceIndex = 0;
+};
+
+struct ClusterPolyLoop
+{
+    std::vector<QrFloat3D> pts;
+    float normal[3] = {};
+    float boundsMin[3] = {};
+    float boundsMax[3] = {};
+};
+
 struct BrushDtalCluster
 {
     EditorEmissiveLight light;
@@ -741,9 +768,34 @@ struct BrushDtalCluster
     float boundsMax[3] = {};
     float uvMin[2] = {};
     float uvMax[2] = {};
+    float dominantUvMin[2] = {};
+    float dominantUvMax[2] = {};
+    float dominantArea = 0.0f;
+    float centroidSum[3] = {};
+    bool hasAngledFaces = false;
+    std::vector<ClusterFaceContribution> members;
+    std::vector<ClusterPolyLoop> loops;
     std::vector<QrFloat3D> worldCorners;
     bool active = true;
 };
+
+bool IsDirectionalConeLight(const QrTexturedAreaLightUploadInfo &info)
+{
+    return info.projector > 0.5f ||
+           (info.angleOuter > 0.0f && info.angleOuter <= kDirectionalMaxOuterAngle);
+}
+
+void ComputePointsBounds(const std::vector<QrFloat3D> &pts, float outMin[3], float outMax[3])
+{
+    for (size_t i = 0; i < pts.size(); i++)
+    {
+        for (int axis = 0; axis < 3; axis++)
+        {
+            outMin[axis] = i == 0 ? pts[i].data[axis] : std::min(outMin[axis], pts[i].data[axis]);
+            outMax[axis] = i == 0 ? pts[i].data[axis] : std::max(outMax[axis], pts[i].data[axis]);
+        }
+    }
+}
 
 void InitBrushDtalCluster(const EditorEmissiveLight &piece, uint8_t kind, size_t faceIndex,
                           BrushDtalCluster &out)
@@ -776,6 +828,335 @@ void InitBrushDtalCluster(const EditorEmissiveLight &piece, uint8_t kind, size_t
         out.uvMax[1] = k == 0 ? v : std::max(out.uvMax[1], v);
         out.worldCorners.push_back(p);
     }
+
+    std::copy_n(out.uvMin, 2, out.dominantUvMin);
+    std::copy_n(out.uvMax, 2, out.dominantUvMax);
+    out.dominantArea = piece.info.area;
+    for (int axis = 0; axis < 3; axis++)
+    {
+        out.centroidSum[axis] = piece.center[axis] * piece.info.area;
+    }
+
+    ClusterFaceContribution member;
+    std::copy_n(piece.info.normal.data, 3, member.normal);
+    Normalize3(member.normal);
+    member.area = piece.info.area;
+    member.faceIndex = faceIndex;
+    out.members.push_back(member);
+
+    if (out.worldCorners.size() >= 3)
+    {
+        ClusterPolyLoop loop;
+        loop.pts = out.worldCorners;
+        std::copy_n(member.normal, 3, loop.normal);
+        std::copy_n(out.boundsMin, 3, loop.boundsMin);
+        std::copy_n(out.boundsMax, 3, loop.boundsMax);
+        out.loops.push_back(std::move(loop));
+    }
+}
+
+bool AabbBoundsWithinGap(const float minA[3], const float maxA[3], const float minB[3],
+                         const float maxB[3], float maxGap)
+{
+    for (int axis = 0; axis < 3; axis++)
+    {
+        if (minA[axis] > maxB[axis] + maxGap || minB[axis] > maxA[axis] + maxGap)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+float SegmentToSegmentDistSq3D(const float a0[3], const float a1[3],
+                               const float b0[3], const float b1[3])
+{
+    const float d1[3] = { a1[0] - a0[0], a1[1] - a0[1], a1[2] - a0[2] };
+    const float d2[3] = { b1[0] - b0[0], b1[1] - b0[1], b1[2] - b0[2] };
+    const float r[3] = { a0[0] - b0[0], a0[1] - b0[1], a0[2] - b0[2] };
+    const float a = Dot3(d1, d1);
+    const float e = Dot3(d2, d2);
+    const float f = Dot3(d2, r);
+    float s = 0.0f;
+    float t = 0.0f;
+    if (a <= 1.0e-8f && e <= 1.0e-8f)
+    {
+        return Dot3(r, r);
+    }
+    if (a <= 1.0e-8f)
+    {
+        t = std::clamp(f / e, 0.0f, 1.0f);
+    }
+    else
+    {
+        const float c = Dot3(d1, r);
+        if (e <= 1.0e-8f)
+        {
+            s = std::clamp(-c / a, 0.0f, 1.0f);
+        }
+        else
+        {
+            const float b = Dot3(d1, d2);
+            const float denom = a * e - b * b;
+            s = (denom > 1.0e-8f) ? std::clamp((b * f - c * e) / denom, 0.0f, 1.0f) : 0.0f;
+            t = (b * s + f) / e;
+            if (t < 0.0f)
+            {
+                t = 0.0f;
+                s = std::clamp(-c / a, 0.0f, 1.0f);
+            }
+            else if (t > 1.0f)
+            {
+                t = 1.0f;
+                s = std::clamp((b - c) / a, 0.0f, 1.0f);
+            }
+        }
+    }
+    const float diff[3] = {
+        (a0[0] + d1[0] * s) - (b0[0] + d2[0] * t),
+        (a0[1] + d1[1] * s) - (b0[1] + d2[1] * t),
+        (a0[2] + d1[2] * s) - (b0[2] + d2[2] * t),
+    };
+    return Dot3(diff, diff);
+}
+
+bool IsPointInsideLoopPlane(const float p[3], const std::vector<QrFloat3D> &loop,
+                            const float normal[3])
+{
+    const size_t n = loop.size();
+    if (n < 3)
+    {
+        return false;
+    }
+    int pos = 0;
+    int neg = 0;
+    for (size_t i = 0; i < n; i++)
+    {
+        const float *a = loop[i].data;
+        const float *b = loop[(i + 1) % n].data;
+        const float edge[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+        const float toP[3] = { p[0] - a[0], p[1] - a[1], p[2] - a[2] };
+        float inward[3] = {};
+        Cross3(normal, edge, inward);
+        const float d = Dot3(inward, toP);
+        if (d > 1.0e-4f)
+        {
+            pos++;
+        }
+        else if (d < -1.0e-4f)
+        {
+            neg++;
+        }
+        if (pos > 0 && neg > 0)
+        {
+            return false;
+        }
+    }
+    return pos > 0 || neg > 0;
+}
+
+bool EdgeLoopsWithinDistSq(const std::vector<QrFloat3D> &a, const std::vector<QrFloat3D> &b,
+                           float maxDistSq)
+{
+    const size_t na = a.size();
+    const size_t nb = b.size();
+    if (na < 2 || nb < 2)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < na; i++)
+    {
+        const float *a0 = a[i].data;
+        const float *a1 = a[(i + 1) % na].data;
+        for (size_t j = 0; j < nb; j++)
+        {
+            if (SegmentToSegmentDistSq3D(a0, a1, b[j].data, b[(j + 1) % nb].data) <= maxDistSq)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool VerticesInsideLoopWithinDistSq(const std::vector<QrFloat3D> &pts,
+                                    const std::vector<QrFloat3D> &loop, const float loopNormal[3],
+                                    float maxDistSq)
+{
+    if (loop.size() < 3)
+    {
+        return false;
+    }
+    for (const QrFloat3D &p : pts)
+    {
+        const float rel[3] = {
+            p.data[0] - loop[0].data[0],
+            p.data[1] - loop[0].data[1],
+            p.data[2] - loop[0].data[2],
+        };
+        const float h = Dot3(rel, loopNormal);
+        if (h * h <= maxDistSq && IsPointInsideLoopPlane(p.data, loop, loopNormal))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool LoopPairWithinDistSq(const std::vector<QrFloat3D> &a, const float normalA[3],
+                          const std::vector<QrFloat3D> &b, const float normalB[3],
+                          float maxDistSq)
+{
+    if (EdgeLoopsWithinDistSq(a, b, maxDistSq))
+    {
+        return true;
+    }
+    if (VerticesInsideLoopWithinDistSq(a, b, normalB, maxDistSq))
+    {
+        return true;
+    }
+    return VerticesInsideLoopWithinDistSq(b, a, normalA, maxDistSq);
+}
+
+bool ClusterLoopsWithinDist(const std::vector<ClusterPolyLoop> &loopsA,
+                            const std::vector<ClusterPolyLoop> &loopsB, float maxDist)
+{
+    const float maxDistSq = maxDist * maxDist;
+    for (const ClusterPolyLoop &la : loopsA)
+    {
+        for (const ClusterPolyLoop &lb : loopsB)
+        {
+            if (!AabbBoundsWithinGap(la.boundsMin, la.boundsMax, lb.boundsMin, lb.boundsMax,
+                                     maxDist))
+            {
+                continue;
+            }
+            if (LoopPairWithinDistSq(la.pts, la.normal, lb.pts, lb.normal, maxDistSq))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool BrushFacesShareSeam(const BrushDtalCluster &a, const BrushDtalCluster &b,
+                         const std::vector<EditorSurfaceFace> &surfaceFaces)
+{
+    const float touchDistSq = kCompoundFaceTouchUnits * kCompoundFaceTouchUnits;
+    for (const ClusterFaceContribution &ma : a.members)
+    {
+        if (ma.faceIndex >= surfaceFaces.size())
+        {
+            continue;
+        }
+        const EditorSurfaceFace &fa = surfaceFaces[ma.faceIndex];
+        float minA[3] = {};
+        float maxA[3] = {};
+        ComputePointsBounds(fa.positions, minA, maxA);
+        for (const ClusterFaceContribution &mb : b.members)
+        {
+            if (ma.faceIndex == mb.faceIndex || mb.faceIndex >= surfaceFaces.size())
+            {
+                continue;
+            }
+            const EditorSurfaceFace &fb = surfaceFaces[mb.faceIndex];
+            float minB[3] = {};
+            float maxB[3] = {};
+            ComputePointsBounds(fb.positions, minB, maxB);
+            if (!AabbBoundsWithinGap(minA, maxA, minB, maxB, kCompoundFaceTouchUnits))
+            {
+                continue;
+            }
+            if (LoopPairWithinDistSq(fa.positions, fa.normal, fb.positions, fb.normal, touchDistSq))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool AreBrushClustersAdjacentForDirectionalMerge(
+    const BrushDtalCluster &a, const BrushDtalCluster &b,
+    const std::vector<EditorSurfaceFace> *surfaceFaces)
+{
+    if (!AabbBoundsWithinGap(a.boundsMin, a.boundsMax, b.boundsMin, b.boundsMax,
+                             kCompoundGlowBridgeUnits))
+    {
+        return false;
+    }
+    if (ClusterLoopsWithinDist(a.loops, b.loops, kCompoundGlowWeldUnits))
+    {
+        return true;
+    }
+    if (surfaceFaces != nullptr &&
+        ClusterLoopsWithinDist(a.loops, b.loops, kCompoundGlowBridgeUnits) &&
+        BrushFacesShareSeam(a, b, *surfaceFaces))
+    {
+        return true;
+    }
+    return false;
+}
+
+bool ComputeCombinedDirectionalNormal(const BrushDtalCluster &a, const BrushDtalCluster &b,
+                                      float outNormal[3])
+{
+    float sum[3] = {};
+    float areaSum = 0.0f;
+    for (const ClusterFaceContribution &m : a.members)
+    {
+        sum[0] += m.normal[0] * m.area;
+        sum[1] += m.normal[1] * m.area;
+        sum[2] += m.normal[2] * m.area;
+        areaSum += m.area;
+    }
+    for (const ClusterFaceContribution &m : b.members)
+    {
+        sum[0] += m.normal[0] * m.area;
+        sum[1] += m.normal[1] * m.area;
+        sum[2] += m.normal[2] * m.area;
+        areaSum += m.area;
+    }
+    const float len = Length3(sum);
+    if (!(areaSum > 0.0f) || !(len > kCompoundNormalSumMinRatio * areaSum))
+    {
+        return false;
+    }
+    outNormal[0] = sum[0] / len;
+    outNormal[1] = sum[1] / len;
+    outNormal[2] = sum[2] / len;
+    for (const ClusterFaceContribution &m : a.members)
+    {
+        if (Dot3(m.normal, outNormal) <= kCompoundMemberMinDot)
+        {
+            return false;
+        }
+    }
+    for (const ClusterFaceContribution &m : b.members)
+    {
+        if (Dot3(m.normal, outNormal) <= kCompoundMemberMinDot)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CanMergeDirectionalClusters(const BrushDtalCluster &a, const BrushDtalCluster &b,
+                                 const std::vector<EditorSurfaceFace> *surfaceFaces)
+{
+    if (!a.active || !b.active ||
+        Dot3(a.light.info.normal.data, b.light.info.normal.data) < kCompoundNormalPairMinDot)
+    {
+        return false;
+    }
+    if (!AreBrushClustersAdjacentForDirectionalMerge(a, b, surfaceFaces))
+    {
+        return false;
+    }
+    float combined[3] = {};
+    return ComputeCombinedDirectionalNormal(a, b, combined);
 }
 
 bool CanMergeBrushDtalClusters(const BrushDtalCluster &a, const BrushDtalCluster &b, float maxGap)
@@ -784,15 +1165,7 @@ bool CanMergeBrushDtalClusters(const BrushDtalCluster &a, const BrushDtalCluster
     {
         return false;
     }
-    for (int axis = 0; axis < 3; axis++)
-    {
-        if (a.boundsMin[axis] > b.boundsMax[axis] + maxGap ||
-            b.boundsMin[axis] > a.boundsMax[axis] + maxGap)
-        {
-            return false;
-        }
-    }
-    return true;
+    return AabbBoundsWithinGap(a.boundsMin, a.boundsMax, b.boundsMin, b.boundsMax, maxGap);
 }
 
 void BuildTangentBasisFromNormal(const float normal[3], const float hintA[3], float outU[3],
@@ -865,7 +1238,21 @@ void SelectClusterUvRect(const EditorMaterialEmission &emission, const BrushDtal
         outUv[3] = emission.glowUvMax[1];
         return;
     }
-    if ((dst.uvMax[0] - dst.uvMin[0]) > 1.0e-4f && (dst.uvMax[1] - dst.uvMin[1]) > 1.0e-4f)
+    const float spanU = dst.uvMax[0] - dst.uvMin[0];
+    const float spanV = dst.uvMax[1] - dst.uvMin[1];
+    const float domSpanU = dst.dominantUvMax[0] - dst.dominantUvMin[0];
+    const float domSpanV = dst.dominantUvMax[1] - dst.dominantUvMin[1];
+    if (dst.hasAngledFaces &&
+        (spanU > kCompoundUvSingleTileMaxSpan || spanV > kCompoundUvSingleTileMaxSpan) &&
+        domSpanU > 1.0e-4f && domSpanV > 1.0e-4f)
+    {
+        outUv[0] = dst.dominantUvMin[0];
+        outUv[1] = dst.dominantUvMax[0];
+        outUv[2] = dst.dominantUvMin[1];
+        outUv[3] = dst.dominantUvMax[1];
+        return;
+    }
+    if (spanU > 1.0e-4f && spanV > 1.0e-4f)
     {
         outUv[0] = dst.uvMin[0];
         outUv[1] = dst.uvMax[0];
@@ -879,12 +1266,57 @@ void SelectClusterUvRect(const EditorMaterialEmission &emission, const BrushDtal
     outUv[3] = 1.0f;
 }
 
-void RebuildMergedClusterQuad(const EditorMaterialEmission &emission, BrushDtalCluster &dst)
+void ResolveMergedPlaneCenterAndCluster(const EditorScene *scene, BrushDtalCluster &dst)
+{
+    const float areaSum = std::max(dst.light.info.area, 1.0e-4f);
+    const float avgCenter[3] = {
+        dst.centroidSum[0] / areaSum,
+        dst.centroidSum[1] / areaSum,
+        dst.centroidSum[2] / areaSum,
+    };
+
+    float hMin = 0.0f;
+    float hMax = 0.0f;
+    const float *normal = dst.light.info.normal.data;
+    for (size_t i = 0; i < dst.worldCorners.size(); i++)
+    {
+        const float rel[3] = {
+            dst.worldCorners[i].data[0] - avgCenter[0],
+            dst.worldCorners[i].data[1] - avgCenter[1],
+            dst.worldCorners[i].data[2] - avgCenter[2],
+        };
+        const float h = Dot3(rel, normal);
+        hMin = i == 0 ? h : std::min(hMin, h);
+        hMax = i == 0 ? h : std::max(hMax, h);
+    }
+
+    const float shift = (hMax - hMin > kCompoundNonPlanarSpanEps)
+                            ? (hMax + kCompoundFrontClearanceUnits)
+                            : 0.0f;
+    for (int k = 0; k < 3; k++)
+    {
+        dst.light.center[k] = avgCenter[k] + normal[k] * shift;
+    }
+
+    if (scene != nullptr && scene->worldClusters.numLeafs > 0)
+    {
+        const uint32_t shiftedCluster = ResolveEditorLightCluster(*scene, dst.light.center);
+        if (shiftedCluster != 0u && shiftedCluster != QR_CLUSTER_NONE)
+        {
+            dst.light.cluster = shiftedCluster;
+        }
+    }
+}
+
+void RebuildMergedClusterQuad(const EditorMaterialEmission &emission, const EditorScene *scene,
+                              BrushDtalCluster &dst)
 {
     if (dst.worldCorners.empty())
     {
         return;
     }
+    ResolveMergedPlaneCenterAndCluster(scene, dst);
+
     float uAxis[3] = {};
     float vAxis[3] = {};
     BuildTangentBasisFromNormal(dst.light.info.normal.data, dst.light.info.A.data, uAxis, vAxis);
@@ -917,24 +1349,37 @@ void RebuildMergedClusterQuad(const EditorMaterialEmission &emission, BrushDtalC
     dst.light.info.fit = 1;
 }
 
-void MergeTwoBrushDtalClusters(const EditorMaterialEmission &emission, BrushDtalCluster &dst,
-                               const BrushDtalCluster &src)
+void MergeTwoBrushDtalClusters(const EditorMaterialEmission &emission, const EditorScene *scene,
+                               BrushDtalCluster &dst, const BrushDtalCluster &src)
 {
-    const float areaA = dst.light.info.area;
-    const float areaB = src.light.info.area;
-    const float areaSum = std::max(areaA + areaB, 1.0e-4f);
+    const float areaSum = std::max(dst.light.info.area + src.light.info.area, 1.0e-4f);
+    if (Dot3(dst.light.info.normal.data, src.light.info.normal.data) < kCompoundAngledDotThreshold)
+    {
+        dst.hasAngledFaces = true;
+    }
+    dst.hasAngledFaces = dst.hasAngledFaces || src.hasAngledFaces;
 
-    float combinedNormal[3] = {};
     for (int axis = 0; axis < 3; axis++)
     {
-        dst.light.center[axis] =
-            (dst.light.center[axis] * areaA + src.light.center[axis] * areaB) / areaSum;
-        combinedNormal[axis] =
-            dst.light.info.normal.data[axis] * areaA + src.light.info.normal.data[axis] * areaB;
+        dst.centroidSum[axis] += src.centroidSum[axis];
         dst.boundsMin[axis] = std::min(dst.boundsMin[axis], src.boundsMin[axis]);
         dst.boundsMax[axis] = std::max(dst.boundsMax[axis], src.boundsMax[axis]);
     }
-    if (Normalize3(combinedNormal))
+
+    if (src.dominantArea > dst.dominantArea)
+    {
+        std::copy_n(src.dominantUvMin, 2, dst.dominantUvMin);
+        std::copy_n(src.dominantUvMax, 2, dst.dominantUvMax);
+        dst.dominantArea = src.dominantArea;
+    }
+
+    dst.members.insert(dst.members.end(), src.members.begin(), src.members.end());
+    dst.loops.insert(dst.loops.end(), src.loops.begin(), src.loops.end());
+    dst.worldCorners.insert(dst.worldCorners.end(), src.worldCorners.begin(),
+                            src.worldCorners.end());
+
+    float combinedNormal[3] = {};
+    if (ComputeCombinedDirectionalNormal(dst, BrushDtalCluster{}, combinedNormal))
     {
         std::copy_n(combinedNormal, 3, dst.light.info.normal.data);
     }
@@ -943,8 +1388,6 @@ void MergeTwoBrushDtalClusters(const EditorMaterialEmission &emission, BrushDtal
     dst.uvMin[1] = std::min(dst.uvMin[1], src.uvMin[1]);
     dst.uvMax[0] = std::max(dst.uvMax[0], src.uvMax[0]);
     dst.uvMax[1] = std::max(dst.uvMax[1], src.uvMax[1]);
-    dst.worldCorners.insert(dst.worldCorners.end(), src.worldCorners.begin(),
-                            src.worldCorners.end());
 
     dst.light.info.area = areaSum;
     dst.light.power += src.light.power;
@@ -952,7 +1395,55 @@ void MergeTwoBrushDtalClusters(const EditorMaterialEmission &emission, BrushDtal
     {
         dst.light.cluster = src.light.cluster;
     }
-    RebuildMergedClusterQuad(emission, dst);
+    RebuildMergedClusterQuad(emission, scene, dst);
+}
+
+bool FindBestDirectionalMergePair(const std::vector<BrushDtalCluster> &clusters,
+                                  const std::vector<EditorSurfaceFace> *surfaceFaces, size_t &outA,
+                                  size_t &outB)
+{
+    outA = size_t(-1);
+    outB = size_t(-1);
+    float bestDot = -2.0f;
+    float bestAreaSum = -1.0f;
+    for (size_t i = 0; i < clusters.size(); i++)
+    {
+        if (!clusters[i].active)
+        {
+            continue;
+        }
+        for (size_t j = i + 1; j < clusters.size(); j++)
+        {
+            if (!CanMergeDirectionalClusters(clusters[i], clusters[j], surfaceFaces))
+            {
+                continue;
+            }
+            const float d = Dot3(clusters[i].light.info.normal.data,
+                                 clusters[j].light.info.normal.data);
+            const float areaSum = clusters[i].light.info.area + clusters[j].light.info.area;
+            if (d > bestDot + 1.0e-4f || (std::fabs(d - bestDot) <= 1.0e-4f && areaSum > bestAreaSum))
+            {
+                bestDot = d;
+                bestAreaSum = areaSum;
+                outA = i;
+                outB = j;
+            }
+        }
+    }
+    return outA != size_t(-1) && outB != size_t(-1);
+}
+
+void MergeDirectionalBrushClusters(const EditorMaterialEmission &emission, const EditorScene *scene,
+                                   const std::vector<EditorSurfaceFace> *surfaceFaces,
+                                   std::vector<BrushDtalCluster> &clusters)
+{
+    size_t idxA = 0;
+    size_t idxB = 0;
+    while (FindBestDirectionalMergePair(clusters, surfaceFaces, idxA, idxB))
+    {
+        MergeTwoBrushDtalClusters(emission, scene, clusters[idxA], clusters[idxB]);
+        clusters[idxB].active = false;
+    }
 }
 
 size_t FindNearestMergePartner(const std::vector<BrushDtalCluster> &clusters, size_t idx,
@@ -1006,8 +1497,16 @@ bool FindBestDtalMergePair(const std::vector<BrushDtalCluster> &clusters, float 
 }
 
 void EmitSurfaceBrushDtalClusters(const SurfaceEmissiveSpec &spec, size_t surfaceIndex,
+                                  const EditorSurface &surface,
                                   std::vector<BrushDtalCluster> &clusters, DtalCollectState &state)
 {
+    const bool directionalMode =
+        spec.projector || (spec.angleOuter > 0.0f && spec.angleOuter <= kDirectionalMaxOuterAngle);
+    if (directionalMode)
+    {
+        MergeDirectionalBrushClusters(spec.emission, &state.scene, &surface.faces, clusters);
+    }
+
     const float targetArea = std::max(spec.dtalMinArea, spec.materialMinArea);
     const bool groupAll = spec.dtalGroups > 0;
     const float maxGap =
@@ -1021,7 +1520,7 @@ void EmitSurfaceBrushDtalClusters(const SurfaceEmissiveSpec &spec, size_t surfac
         size_t idxB = 0;
         while (FindBestDtalMergePair(clusters, targetArea, groupAll, maxGap, idxA, idxB))
         {
-            MergeTwoBrushDtalClusters(spec.emission, clusters[idxA], clusters[idxB]);
+            MergeTwoBrushDtalClusters(spec.emission, &state.scene, clusters[idxA], clusters[idxB]);
             clusters[idxB].active = false;
         }
     }
@@ -1097,8 +1596,59 @@ void AppendSurfaceEmissiveFaces(const SurfaceEmissiveSpec &spec, size_t surfaceI
 
     if (!brushClusters.empty())
     {
-        EmitSurfaceBrushDtalClusters(spec, surfaceIndex, brushClusters, state);
+        EmitSurfaceBrushDtalClusters(spec, surfaceIndex, surface, brushClusters, state);
     }
+}
+
+bool SameAliasBucketKey(const AliasPieceCandidate &a, const AliasPieceCandidate &b)
+{
+    const QrTexturedAreaLightUploadInfo &la = a.light.info;
+    const QrTexturedAreaLightUploadInfo &lb = b.light.info;
+    return la.material == lb.material && (la.projector > 0.5f) == (lb.projector > 0.5f) &&
+           std::fabs(la.angleOuter - lb.angleOuter) <= 1.0e-4f &&
+           la.lightShafts == lb.lightShafts && a.emission.hasGlow == b.emission.hasGlow;
+}
+
+void MergeAliasDirectionalGroup(std::vector<AliasPieceCandidate> &pieces)
+{
+    std::vector<AliasPieceCandidate> merged;
+    merged.reserve(pieces.size());
+    std::vector<bool> consumed(pieces.size(), false);
+
+    for (size_t i = 0; i < pieces.size(); i++)
+    {
+        if (consumed[i])
+        {
+            continue;
+        }
+        if (!IsDirectionalConeLight(pieces[i].light.info))
+        {
+            consumed[i] = true;
+            merged.push_back(std::move(pieces[i]));
+            continue;
+        }
+
+        std::vector<BrushDtalCluster> bucket;
+        for (size_t j = i; j < pieces.size(); j++)
+        {
+            if (!consumed[j] && SameAliasBucketKey(pieces[i], pieces[j]))
+            {
+                consumed[j] = true;
+                BrushDtalCluster c;
+                InitBrushDtalCluster(pieces[j].light, pieces[j].kind, j, c);
+                bucket.push_back(std::move(c));
+            }
+        }
+        MergeDirectionalBrushClusters(pieces[i].emission, nullptr, nullptr, bucket);
+        for (BrushDtalCluster &c : bucket)
+        {
+            if (c.active)
+            {
+                merged.push_back({ std::move(c.light), c.kind, pieces[i].emission });
+            }
+        }
+    }
+    pieces = std::move(merged);
 }
 
 void AppendCappedAliasInstanceLights(std::vector<AliasInstanceGroup> &aliasGroups,
@@ -1114,6 +1664,7 @@ void AppendCappedAliasInstanceLights(std::vector<AliasInstanceGroup> &aliasGroup
         {
             continue;
         }
+        MergeAliasDirectionalGroup(group.pieces);
         std::stable_sort(group.pieces.begin(), group.pieces.end(),
                          [](const AliasPieceCandidate &a, const AliasPieceCandidate &b) {
                              return a.light.info.area > b.light.info.area;
@@ -1631,8 +2182,11 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
 
     float angleInner = 0.0f;
     float angleOuter = 0.0f;
-    EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, angleInner,
-                 angleOuter);
+    if (explicitDtal)
+    {
+        EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, angleInner,
+                     angleOuter);
+    }
 
     SurfaceEmissiveSpec spec{
         emission,
@@ -1644,11 +2198,11 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
         mode.masked ? emission.mean : 1.0f,
         angleInner,
         angleOuter,
-        params.lightProjector,
-        params.lightShafts,
-        params.lightShaftsPower,
-        params.lightShaftsDistance,
-        params.lightShaftsFalloff,
+        explicitDtal && params.lightProjector,
+        explicitDtal && params.lightShafts,
+        explicitDtal ? params.lightShaftsPower : 1.0f,
+        explicitDtal ? params.lightShaftsDistance : 0.0f,
+        explicitDtal ? params.lightShaftsFalloff : 1.0f,
         mode.masked,
         explicitDtal,
         AliasModelMaxPolys(ctx.settings, surface.textureName),
@@ -1657,7 +2211,7 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
         surface.isOverlayOnly,
         mode.minArea,
         ctx.settings.dtalProxyMinArea,
-        params.lightMinArea,
+        explicitDtal ? params.lightMinArea : 0.0f,
         ctx.settings.dtalGroups,
         ctx.settings.dtalSpacing,
         mode.proxy,
@@ -1887,13 +2441,70 @@ void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &reques
     EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, emit.innerRad,
                  emit.outerRad);
 
-    const int32_t take = std::min<int32_t>(int32_t(ranked.size()), std::min(maxPolys, budget));
+    const bool directionalMode =
+        params.lightProjector || (emit.outerRad > 0.0f && emit.outerRad <= kDirectionalMaxOuterAngle);
     std::vector<QrFloat3D> triPos(3);
     std::vector<QrFloat2D> triUv(3);
-    for (int32_t t = 0; t < take; t++)
+
+    if (!directionalMode)
     {
-        if (AppendDynamicMeshTriangleLight(emit, ranked[size_t(t)], triPos, triUv, outLights))
+        const int32_t take = std::min<int32_t>(int32_t(ranked.size()), std::min(maxPolys, budget));
+        for (int32_t t = 0; t < take; t++)
         {
+            if (AppendDynamicMeshTriangleLight(emit, ranked[size_t(t)], triPos, triUv, outLights))
+            {
+                budget--;
+            }
+        }
+    }
+    else
+    {
+        const size_t scanCount = std::min<size_t>(ranked.size(), 128u);
+        std::vector<EditorEmissiveLight> rawTris;
+        rawTris.reserve(scanCount);
+        EditorDynamicMeshDtalRequest scratchReq = request;
+        scratchReq.nextUniqueId = nullptr;
+        for (size_t t = 0; t < scanCount; t++)
+        {
+            const DynamicTriEmitParams localEmit{
+                scratchReq,     emit.colorPtr, emit.gain, emit.masked,
+                emit.innerRad,  emit.outerRad,
+            };
+            AppendDynamicMeshTriangleLight(localEmit, ranked[t], triPos, triUv, rawTris);
+        }
+
+        std::vector<BrushDtalCluster> clusters;
+        clusters.reserve(rawTris.size());
+        for (size_t i = 0; i < rawTris.size(); i++)
+        {
+            BrushDtalCluster c;
+            InitBrushDtalCluster(rawTris[i], 0, i, c);
+            clusters.push_back(std::move(c));
+        }
+        MergeDirectionalBrushClusters(request.emission, nullptr, nullptr, clusters);
+
+        std::vector<EditorEmissiveLight> mergedLights;
+        for (BrushDtalCluster &c : clusters)
+        {
+            if (c.active)
+            {
+                mergedLights.push_back(std::move(c.light));
+            }
+        }
+        std::stable_sort(mergedLights.begin(), mergedLights.end(),
+                         [](const EditorEmissiveLight &a, const EditorEmissiveLight &b) {
+                             return a.info.area > b.info.area;
+                         });
+
+        const int32_t take =
+            std::min<int32_t>(int32_t(mergedLights.size()), std::min(maxPolys, budget));
+        for (int32_t t = 0; t < take; t++)
+        {
+            EditorEmissiveLight &item = mergedLights[size_t(t)];
+            item.info.uniqueID = request.nextUniqueId != nullptr
+                                     ? ((*request.nextUniqueId)++)
+                                     : (kEditorFirstEmissiveLightUniqueID + outLights.size());
+            outLights.push_back(std::move(item));
             budget--;
         }
     }

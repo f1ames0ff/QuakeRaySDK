@@ -267,6 +267,106 @@ inline bool ProjectorFrustumAt(float axialHeight, float radialDistance, float ma
     return true;
 }
 
+inline float EvaluateProjectedPolygonSoftness(const float (*poly2D)[2],
+                                            int verts,
+                                            float px,
+                                            float py,
+                                            float softRatio)
+{
+    if (poly2D == nullptr || verts < 3)
+    {
+        return 0.0f;
+    }
+
+    float minApothem = 1.0e30f;
+    float d1 = 1.0e30f;
+    float d2 = 1.0e30f;
+    float n1x = 0.0f;
+    float n1y = 0.0f;
+    float n2x = 0.0f;
+    float n2y = 0.0f;
+
+    for (int i = 0; i < verts; i++)
+    {
+        const float vax = poly2D[i][0];
+        const float vay = poly2D[i][1];
+        const int next = (i + 1 < verts) ? (i + 1) : 0;
+        const float ex = poly2D[next][0] - vax;
+        const float ey = poly2D[next][1] - vay;
+        const float edgeLen2 = ex * ex + ey * ey;
+        if (!(edgeLen2 > 1.0e-12f))
+        {
+            continue;
+        }
+
+        const float invLen = 1.0f / std::sqrt(edgeLen2);
+        const float c0 = ex * (-vay) - ey * (-vax);
+        const float cP = ex * (py - vay) - ey * (px - vax);
+        const float orient = (c0 >= 0.0f) ? 1.0f : -1.0f;
+        const float dist = (cP * orient) * invLen;
+        if (!(dist > 0.0f))
+        {
+            return 0.0f;
+        }
+
+        minApothem = std::min(minApothem, std::fabs(c0) * invLen);
+        const float nx = -ey * (orient * invLen);
+        const float ny = ex * (orient * invLen);
+
+        if (dist < d1)
+        {
+            d2 = d1;
+            n2x = n1x;
+            n2y = n1y;
+            d1 = dist;
+            n1x = nx;
+            n1y = ny;
+        }
+        else if (dist < d2)
+        {
+            d2 = dist;
+            n2x = nx;
+            n2y = ny;
+        }
+    }
+
+    if (!(minApothem < 1.0e20f))
+    {
+        return 0.0f;
+    }
+
+    const float featherWidth = std::clamp(softRatio, 0.0f, 1.0f) * minApothem;
+    if (!(featherWidth > 1.0e-6f))
+    {
+        return 1.0f;
+    }
+
+    float borderPenetration = std::max(featherWidth - d1, 0.0f);
+    if (d1 < featherWidth && d2 < featherWidth)
+    {
+        const float u1 = featherWidth - d1;
+        const float u2 = featherWidth - d2;
+        const float c = std::clamp(n1x * n2x + n1y * n2y, -0.99f, 0.99f);
+        if (u2 - c * u1 <= 0.0f)
+        {
+            borderPenetration = u1;
+        }
+        else if (u1 - c * u2 <= 0.0f)
+        {
+            borderPenetration = u2;
+        }
+        else
+        {
+            const float num = std::max(u1 * u1 + u2 * u2 - 2.0f * c * u1 * u2, 0.0f);
+            borderPenetration = std::sqrt(num / std::max(1.0f - c * c, 1.0e-4f));
+        }
+    }
+
+    const float t = std::clamp(1.0f - borderPenetration / featherWidth, 0.0f, 1.0f);
+    const float smooth = t * t * (3.0f - 2.0f * t);
+    return smooth * smooth;
+}
+
 inline bool EncodeLightShaftCone(float angleInner, float angleOuter, bool isProjector, bool isSpot, float outCone[2])
 {
     if (outCone == nullptr)

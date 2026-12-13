@@ -358,6 +358,51 @@ void TestDiskDistanceAttenuation()
           "larger emitter radius dilutes near-field peak while remaining monotonic with distance");
 }
 
+void TestProjectedPolygonSoftness()
+{
+    const float rect[4][2] = {
+        { -2.0f, -0.5f },
+        {  2.0f, -0.5f },
+        {  2.0f,  0.5f },
+        { -2.0f,  0.5f },
+    };
+
+    CHECK(NearlyEqual(qray::EvaluateProjectedPolygonSoftness(rect, 4, 0.0f, 0.49f, 0.0f), 1.0f),
+          "hard-edge projector keeps unit brightness right up to long edge");
+    CHECK(NearlyEqual(qray::EvaluateProjectedPolygonSoftness(rect, 4, 1.99f, 0.0f, 0.0f), 1.0f),
+          "hard-edge projector keeps unit brightness right up to short edge");
+    CHECK(qray::EvaluateProjectedPolygonSoftness(rect, 4, 0.0f, 0.51f, 0.0f) == 0.0f &&
+              qray::EvaluateProjectedPolygonSoftness(rect, 4, 2.01f, 0.0f, 0.0f) == 0.0f,
+          "hard-edge projector cuts cleanly outside all edges");
+
+    const float longMid = qray::EvaluateProjectedPolygonSoftness(rect, 4, 0.0f, 0.40f, 0.5f);
+    const float shortMid = qray::EvaluateProjectedPolygonSoftness(rect, 4, 1.90f, 0.0f, 0.5f);
+    CHECK(longMid > 0.0f && longMid < 1.0f && NearlyEqual(longMid, shortMid, 1e-5f),
+          "rectangular projector applies identical softness width along long and short edges");
+
+    CHECK(NearlyEqual(qray::EvaluateProjectedPolygonSoftness(rect, 4, 0.0f, 0.20f, 0.5f), 1.0f) &&
+              NearlyEqual(qray::EvaluateProjectedPolygonSoftness(rect, 4, 1.50f, 0.0f, 0.5f), 1.0f),
+          "rectangular inner core beyond featherWidth stays at full brightness");
+
+    const float cornerCut = qray::EvaluateProjectedPolygonSoftness(rect, 4, 1.95f, 0.45f, 0.5f);
+    const float edgeSameX = qray::EvaluateProjectedPolygonSoftness(rect, 4, 1.95f, 0.0f, 0.5f);
+    const float cornerSoft = qray::EvaluateProjectedPolygonSoftness(rect, 4, 1.90f, 0.35f, 0.5f);
+    CHECK(cornerCut == 0.0f && edgeSameX > 0.0f && cornerSoft > 0.0f && cornerSoft < shortMid,
+          "rectangular projector smoothly rounds corners instead of sharp 90-deg intersection");
+
+    const float square[4][2] = {
+        { -1.0f, -1.0f },
+        {  1.0f, -1.0f },
+        {  1.0f,  1.0f },
+        { -1.0f,  1.0f },
+    };
+    const float sqX = qray::EvaluateProjectedPolygonSoftness(square, 4, 0.5f, 0.0f, 1.0f);
+    const float sqY = qray::EvaluateProjectedPolygonSoftness(square, 4, 0.0f, 0.5f, 1.0f);
+    const float sqDiag = qray::EvaluateProjectedPolygonSoftness(square, 4, 0.5f, 0.5f, 1.0f);
+    CHECK(NearlyEqual(sqX, sqY, 1e-5f) && sqDiag < sqX && sqDiag > 0.0f,
+          "square projector maintains 4-way edge symmetry and diagonal corner falloff");
+}
+
 }
 
 int main()
@@ -372,6 +417,7 @@ int main()
     TestRectAreaFrustum();
     TestProjectorFrustum();
     TestDiskDistanceAttenuation();
+    TestProjectedPolygonSoftness();
 
     std::printf("LightShaftTests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
