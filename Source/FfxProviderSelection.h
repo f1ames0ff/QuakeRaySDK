@@ -139,13 +139,6 @@ inline int SelectFfxProvider(const std::vector<FfxProviderVersion> &versions, bo
     return best;
 }
 
-// Index of the newest analytical (3.x) provider, used as the fallback when an ML context could not
-// be created (e.g. the ML provider is listed but the driver rejects the device).
-inline int SelectFfxAnalyticalFallback(const std::vector<FfxProviderVersion> &versions)
-{
-    return SelectFfxProvider(versions, false);
-}
-
 // Returns true if `versions` contains at least one machine-learning (4.x+) provider.
 inline bool HasFfxMlProvider(const std::vector<FfxProviderVersion> &versions)
 {
@@ -157,6 +150,17 @@ inline bool HasFfxMlProvider(const std::vector<FfxProviderVersion> &versions)
         }
     }
     return false;
+}
+
+// Index of the newest machine-learning (4.x+) provider, or -1 if none is available
+// (no analytical 3.x fallback).
+inline int SelectFfxMlProviderOnly(const std::vector<FfxProviderVersion> &versions)
+{
+    if (!HasFfxMlProvider(versions))
+    {
+        return -1;
+    }
+    return SelectFfxProvider(versions, true);
 }
 
 }

@@ -2582,7 +2582,7 @@ QRAPI QrBool32 QRCONV qrIsRenderUpscaleTechniqueAvailable(
 typedef enum QrFrameGenerationMode QR_ENUM_UINT32
 {
     QR_FRAME_GENERATION_MODE_OFF  = 0,
-    QR_FRAME_GENERATION_MODE_AUTO = 1, /* newest provider: FG 4.x (ML) when available, else 3.x */
+    QR_FRAME_GENERATION_MODE_FSR4 = 1, /* machine-learning FG 4.x+ only (no 3.x fallback) */
     QR_FRAME_GENERATION_MODE_FSR3 = 2, /* analytical FG 3.x only */
 } QrFrameGenerationMode;
 

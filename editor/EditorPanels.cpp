@@ -2005,21 +2005,20 @@ void DrawSystemSurfaceAndPostControls(EditorRenderSettings &s, const EditorRende
     ResetIfClicked(s.normalMapStrength, b.normalMapStrength, &nmReset);
 }
 
-void DrawFrameGenerationControls(EditorRenderSettings &s, const EditorRenderSettings &b)
+#ifdef _WIN32
+void DrawFsr4UpscaleControl(QrInstance instance, EditorRenderSettings &s, const EditorRenderSettings &b)
 {
-#ifndef _WIN32
-    (void)s;
-    (void)b;
-    static constexpr const char *kLinuxUnsupported[] = { "Not supported on Linux" };
-    int32_t unsupportedIdx = 0;
-    bool unsupportedAsync = false;
-    EditorGuiCombo("rt_upscale_fsr4", &unsupportedIdx, kLinuxUnsupported, 1,
-                   { false, false, "Not supported on Linux", nullptr, nullptr });
-    EditorGuiCombo("rt_framegen", &unsupportedIdx, kLinuxUnsupported, 1,
-                   { false, false, "Not supported on Linux", nullptr, nullptr });
-    EditorGuiCheckbox("rt_framegen_async", &unsupportedAsync,
-                      { false, false, "Not supported on Linux", nullptr, nullptr });
-#else
+    const bool fsr4Avail = instance != nullptr &&
+                           qrIsRenderUpscaleTechniqueAvailable(instance, QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4) == QR_TRUE;
+    if (!fsr4Avail)
+    {
+        static constexpr const char *kUnavailable[] = { "Not available" };
+        int32_t unavailableIdx = 0;
+        EditorGuiCombo("rt_upscale_fsr4", &unavailableIdx, kUnavailable, 1,
+                       { false, false, "AMD FSR 4 is not available", nullptr, nullptr });
+        return;
+    }
+
     static constexpr const char *kFsrItems[] = { "off", "native", "quality", "balanced", "performance", "ultra perf" };
     int32_t fsr4Mode = std::clamp(s.upscaleFsr4, 0, 5);
     bool fsr4Reset = false;
@@ -2033,14 +2032,41 @@ void DrawFrameGenerationControls(EditorRenderSettings &s, const EditorRenderSett
         }
     }
     ResetIfClicked(s.upscaleFsr4, b.upscaleFsr4, &fsr4Reset);
+}
 
-    static constexpr const char *kFgItems[] = { "off", "auto (FG4/FG3)", "FSR 3.1" };
+void DrawFrameGenModeControls(QrInstance instance, EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+    const bool fg4Avail = instance != nullptr &&
+                          qrIsFrameGenerationAvailable(instance, QR_FRAME_GENERATION_MODE_FSR4) == QR_TRUE;
+    const bool fg3Avail = instance != nullptr &&
+                          qrIsFrameGenerationAvailable(instance, QR_FRAME_GENERATION_MODE_FSR3) == QR_TRUE;
+    if (!fg4Avail && !fg3Avail)
+    {
+        static constexpr const char *kUnavailable[] = { "Not available" };
+        int32_t unavailableIdx = 0;
+        bool unavailableAsync = false;
+        EditorGuiCombo("rt_framegen", &unavailableIdx, kUnavailable, 1,
+                       { false, false, "AMD Frame Generation is not available", nullptr, nullptr });
+        EditorGuiCheckbox("rt_framegen_async", &unavailableAsync,
+                          { false, false, "AMD Frame Generation is not available", nullptr, nullptr });
+        return;
+    }
+
+    const char *kFgItems[3] = {
+        "off",
+        fg4Avail ? "AMD FSR 4" : "AMD FSR 4 (Not available)",
+        fg3Avail ? "AMD FSR 3" : "AMD FSR 3 (Not available)",
+    };
     int32_t fgMode = std::clamp(s.frameGenMode, 0, 2);
     bool fgReset = false;
     if (EditorGuiCombo("rt_framegen", &fgMode, kFgItems, 3,
                        { fgMode != std::clamp(b.frameGenMode, 0, 2), true, nullptr, nullptr, &fgReset }))
     {
-        s.frameGenMode = fgMode;
+        const bool chosenAvail = (fgMode == 0) || (fgMode == 1 && fg4Avail) || (fgMode == 2 && fg3Avail);
+        if (chosenAvail)
+        {
+            s.frameGenMode = fgMode;
+        }
     }
     ResetIfClicked(s.frameGenMode, b.frameGenMode, &fgReset);
 
@@ -2048,10 +2074,31 @@ void DrawFrameGenerationControls(EditorRenderSettings &s, const EditorRenderSett
     EditorGuiCheckbox("rt_framegen_async", &s.frameGenAsync,
                       { s.frameGenAsync != b.frameGenAsync, true, nullptr, nullptr, &fgAsyncReset });
     ResetIfClicked(s.frameGenAsync, b.frameGenAsync, &fgAsyncReset);
+}
+#endif
+
+void DrawFrameGenerationControls(QrInstance instance, EditorRenderSettings &s, const EditorRenderSettings &b)
+{
+#ifndef _WIN32
+    (void)instance;
+    (void)s;
+    (void)b;
+    static constexpr const char *kLinuxUnavailable[] = { "Not available on Linux" };
+    int32_t unavailableIdx = 0;
+    bool unavailableAsync = false;
+    EditorGuiCombo("rt_upscale_fsr4", &unavailableIdx, kLinuxUnavailable, 1,
+                   { false, false, "Not available on Linux", nullptr, nullptr });
+    EditorGuiCombo("rt_framegen", &unavailableIdx, kLinuxUnavailable, 1,
+                   { false, false, "Not available on Linux", nullptr, nullptr });
+    EditorGuiCheckbox("rt_framegen_async", &unavailableAsync,
+                      { false, false, "Not available on Linux", nullptr, nullptr });
+#else
+    DrawFsr4UpscaleControl(instance, s, b);
+    DrawFrameGenModeControls(instance, s, b);
 #endif
 }
 
-void DrawSystemRenderSection(EditorRenderSettings &s, const EditorRenderSettings &b)
+void DrawSystemRenderSection(QrInstance instance, EditorRenderSettings &s, const EditorRenderSettings &b)
 {
     DrawSystemIndirectGiSection(s, b);
 
@@ -2083,7 +2130,7 @@ void DrawSystemRenderSection(EditorRenderSettings &s, const EditorRenderSettings
     }
     ResetIfClicked(s.upscaleFsr31, b.upscaleFsr31, &fsrReset);
 
-    DrawFrameGenerationControls(s, b);
+    DrawFrameGenerationControls(instance, s, b);
 
     static constexpr const char *kSharpenItems[] = { "off", "naive", "AMD CAS" };
     bool shReset = false;
@@ -6069,7 +6116,7 @@ void EditorApp::DrawPostProcessingSection()
 void EditorApp::DrawSystemTab()
 {
     DrawSystemDtalSection(m_settings, m_baselineSettings);
-    DrawSystemRenderSection(m_settings, m_baselineSettings);
+    DrawSystemRenderSection(m_instance, m_settings, m_baselineSettings);
     DrawPostProcessingSection();
 }
 

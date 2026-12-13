@@ -3029,7 +3029,11 @@ QrResult VulkanDevice::GetFrameGenerationStatus(QrFrameGenerationStatus *pStatus
     {
         const QrFrameGenerationInfo &cfg = amdFrameGeneration->GetRequestedConfig();
         pStatus->mode      = cfg.mode;
-        pStatus->available = amdFrameGeneration->IsAvailable(QR_FRAME_GENERATION_MODE_AUTO) ? QR_TRUE : QR_FALSE;
+        pStatus->available =
+            (amdFrameGeneration->IsAvailable(QR_FRAME_GENERATION_MODE_FSR4) ||
+             amdFrameGeneration->IsAvailable(QR_FRAME_GENERATION_MODE_FSR3))
+                ? QR_TRUE
+                : QR_FALSE;
         pStatus->active    = amdFrameGeneration->IsActive() ? QR_TRUE : QR_FALSE;
         pStatus->pFrameGenerationProvider = amdFrameGeneration->GetActiveFgProviderName().c_str();
         pStatus->pSwapchainProvider       = amdFrameGeneration->GetActiveSwapchainProviderName().c_str();

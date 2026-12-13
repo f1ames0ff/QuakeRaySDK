@@ -412,15 +412,15 @@ int qray::FidelityFX::FSR::SelectVersionIndex(const std::vector<FfxProviderVersi
     {
         return -1;
     }
-#ifdef _WIN32
-    return SelectFfxProvider(versions, m_requestedTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4);
-#else
     if (m_requestedTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4)
     {
+#ifdef _WIN32
+        return SelectFfxMlProviderOnly(versions);
+#else
         return -1;
+#endif
     }
     return SelectFfxProvider(versions, false);
-#endif
 }
 
 bool qray::FidelityFX::FSR::IsUpscaleVersionAvailable(QrRenderUpscaleTechnique technique) const
@@ -432,7 +432,7 @@ bool qray::FidelityFX::FSR::IsUpscaleVersionAvailable(QrRenderUpscaleTechnique t
     if (technique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4)
     {
 #ifdef _WIN32
-        return HasFfxMlProvider(QueryVersions());
+        return SelectFfxMlProviderOnly(QueryVersions()) >= 0;
 #else
         return false;
 #endif
@@ -498,28 +498,18 @@ void qray::FidelityFX::FSR::RecreateContext(const FsrContextKey &key, const std:
     // and harmless otherwise because recreation only happens on configuration changes.
     DestroyContext(true);
 
-    bool created = TryCreateContext(key.versionId);
-    FsrContextKey createdKey = key;
-
-    if (!created)
-    {
-        // An ML provider may be listed but refuse this device/driver: fall back to the newest 3.x.
-        const int fallback = SelectFfxAnalyticalFallback(versions);
-        if (fallback >= 0 && versions[fallback].id != key.versionId)
-        {
-            char buf[256];
-            snprintf(buf, sizeof(buf), "Warning: FSR: provider id=0x%llx failed, falling back to \"%s\"",
-                     (unsigned long long)key.versionId, versions[fallback].name.c_str());
-            Log(buf);
-            createdKey.versionId = versions[fallback].id;
-            created = TryCreateContext(createdKey.versionId);
-        }
-    }
+    const bool created = TryCreateContext(key.versionId);
+    const FsrContextKey createdKey = key;
 
     if (!created)
     {
         m_failedKey = key;
-        Log("Warning: FSR: failed to create the FSR context, the TAAU upscaler is used instead");
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "Warning: FSR: failed to create %s context (provider id=0x%llx); using TAAU instead",
+                 m_requestedTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4 ? "FSR 4" : "FSR 3.1",
+                 (unsigned long long)key.versionId);
+        Log(buf);
         return;
     }
 

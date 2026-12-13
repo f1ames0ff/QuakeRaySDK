@@ -89,12 +89,22 @@ void TestProviderSelection()
         { 0x316, "3.1.6" },
     };
     assert(SelectFfxProvider(onlyFsr3, true) == 1);
-    assert(SelectFfxAnalyticalFallback(onlyFsr3) == 1);
+    assert(SelectFfxProvider(onlyFsr3, false) == 1);
+    assert(SelectFfxMlProviderOnly(onlyFsr3) == -1);
+    assert(SelectFfxMlProviderOnly(both) == 1);
+
+    const std::vector<FfxProviderVersion> onlyFsr4 = {
+        { 0x402, "4.0.2" },
+        { 0x412, "4.1.2" },
+    };
+    assert(SelectFfxMlProviderOnly(onlyFsr4) == 1);
+    assert(SelectFfxProvider(onlyFsr4, false) == -1);
 
     assert(HasFfxMlProvider(both));
     assert(!HasFfxMlProvider(onlyFsr3));
     const std::vector<FfxProviderVersion> zeroIdMl = { { 0, "4.1.2" } };
     assert(!HasFfxMlProvider(zeroIdMl));
+    assert(SelectFfxMlProviderOnly(zeroIdMl) == -1);
 }
 
 void TestQueuePlanning()

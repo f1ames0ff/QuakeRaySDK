@@ -285,6 +285,10 @@ bool FrameGeneration::IsAvailable(QrFrameGenerationMode mode) const
     {
         return true;
     }
+    if (mode != QR_FRAME_GENERATION_MODE_FSR4 && mode != QR_FRAME_GENERATION_MODE_FSR3)
+    {
+        return false;
+    }
 #ifndef _WIN32
     return false;
 #else
@@ -293,10 +297,11 @@ bool FrameGeneration::IsAvailable(QrFrameGenerationMode mode) const
         return false;
     }
 
-    const bool preferMl = (mode == QR_FRAME_GENERATION_MODE_AUTO);
+    const bool wantMl = (mode == QR_FRAME_GENERATION_MODE_FSR4);
     const auto fgVersions = QueryVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION);
     const auto scVersions = QueryVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK);
-    return SelectFfxProvider(fgVersions, preferMl) >= 0 && SelectFfxProvider(scVersions, preferMl) >= 0;
+    const int fgIdx = wantMl ? SelectFfxMlProviderOnly(fgVersions) : SelectFfxProvider(fgVersions, false);
+    return fgIdx >= 0 && SelectFfxProvider(scVersions, wantMl) >= 0;
 #endif
 }
 
@@ -321,7 +326,7 @@ bool FrameGeneration::CreateSwapchainContext(const VkSwapchainCreateInfoKHR &cre
 
     DestroySwapchainContext(true);
 
-    const bool preferMl = (m_requestedInfo.mode == QR_FRAME_GENERATION_MODE_AUTO);
+    const bool preferMl = (m_requestedInfo.mode == QR_FRAME_GENERATION_MODE_FSR4);
     const auto scVersions = QueryVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK);
     const int idx = SelectFfxProvider(scVersions, preferMl);
     if (idx < 0)
@@ -490,29 +495,19 @@ bool FrameGeneration::EnsureFrameGenerationContext(const FrameGenerationContextC
 
     DestroyFrameGenerationContext(true);
 
-    const bool preferMl = (m_requestedInfo.mode == QR_FRAME_GENERATION_MODE_AUTO);
+    const bool wantMl = (m_requestedInfo.mode == QR_FRAME_GENERATION_MODE_FSR4);
     const auto fgVersions = QueryVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION);
-    const int idx = SelectFfxProvider(fgVersions, preferMl);
+    const int idx = wantMl ? SelectFfxMlProviderOnly(fgVersions) : SelectFfxProvider(fgVersions, false);
     if (idx < 0)
     {
+        if (wantMl)
+        {
+            Log("Warning: FSR FG: FSR 4 frame generation provider is unavailable (no fallback)");
+        }
         return false;
     }
 
-    if (CreateFrameGenerationContext(config, fgVersions[idx].id, fgVersions[idx].name))
-    {
-        return true;
-    }
-
-    if (preferMl)
-    {
-        const int fallbackIdx = SelectFfxAnalyticalFallback(fgVersions);
-        if (fallbackIdx >= 0 && fallbackIdx != idx)
-        {
-            Log("Warning: FSR FG: ML frame generation failed, falling back to analytical provider");
-            return CreateFrameGenerationContext(config, fgVersions[fallbackIdx].id, fgVersions[fallbackIdx].name);
-        }
-    }
-    return false;
+    return CreateFrameGenerationContext(config, fgVersions[idx].id, fgVersions[idx].name);
 }
 
 void FrameGeneration::PrepareFrame(const FrameGenerationPrepareParams &params)

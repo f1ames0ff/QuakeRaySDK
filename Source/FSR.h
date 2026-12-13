@@ -89,7 +89,7 @@ namespace qray
             FSR& operator=(const FSR& other) = delete;
             FSR& operator=(FSR&& other) noexcept = delete;
 
-            // QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4 (ML, falls back to 3.x) or _AMD_FSR3 (3.x only);
+            // QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4 (ML 4.x+ only) or _AMD_FSR3 (3.x only);
             // any other technique destroys the context. A change of the resolved provider recreates
             // the context (after a device idle) and resets the accumulation on the next dispatch.
             void SetUpscaleVersion(QrRenderUpscaleTechnique technique);

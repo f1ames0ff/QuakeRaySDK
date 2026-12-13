@@ -242,11 +242,18 @@ void Swapchain::SetHdrMetadataFunction(PFN_vkSetHdrMetadataEXT pfnSetHdrMetadata
 
 void Swapchain::SetFrameGeneration(std::shared_ptr<FidelityFX::FrameGeneration> fg)
 {
+    const bool instanceChanged = (fg.get() != frameGeneration.get());
     frameGeneration = std::move(fg);
-    fgSwapchainFallbackFailed = false;
-    fgFallbackFailedMode = QR_FRAME_GENERATION_MODE_OFF;
+    const QrFrameGenerationMode requestedMode =
+        frameGeneration != nullptr ? frameGeneration->GetRequestedConfig().mode : QR_FRAME_GENERATION_MODE_OFF;
+    if (instanceChanged || requestedMode != fgFallbackFailedMode)
+    {
+        fgSwapchainFallbackFailed = false;
+        fgFallbackFailedMode = QR_FRAME_GENERATION_MODE_OFF;
+    }
     const bool wantFg = frameGeneration != nullptr && frameGeneration->WantsEnabled() &&
-                        frameGeneration->IsAvailable(frameGeneration->GetRequestedConfig().mode);
+                        frameGeneration->IsAvailable(requestedMode) &&
+                        !(fgSwapchainFallbackFailed && requestedMode == fgFallbackFailedMode);
     if (wantFg != fgRequested)
     {
         fgRequested = wantFg;
