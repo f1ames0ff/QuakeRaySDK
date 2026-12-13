@@ -953,26 +953,93 @@ struct ScalarFieldView
     const std::vector<float> &field;
     uint32_t width = 0;
     uint32_t height = 0;
-    bool seamless = true;
+    bool wrapX = true;
+    bool wrapY = true;
+    const EditorAiSeamBorders *seamBorders = nullptr;
 };
 
-void ComputeScharrSlopeAt(const ScalarFieldView &view, int x, int y, float &outDhDx, float &outDhDy)
+float SampleSeamCornerOrClamp(const ScalarFieldView &view, int x, int y)
+{
+    const EditorAiSeamBorders &sb = *view.seamBorders;
+    const int w = int(view.width);
+    const int h = int(view.height);
+    if (x < 0 && y < 0)
+    {
+        if (sb.hasCornerTL)
+            return sb.cornerTL;
+        if (sb.hasLeft && sb.hasTop && !sb.left.empty() && !sb.top.empty())
+            return 0.5f * (sb.left[0] + sb.top[0]);
+    }
+    if (x >= w && y < 0)
+    {
+        if (sb.hasCornerTR)
+            return sb.cornerTR;
+        if (sb.hasRight && sb.hasTop && !sb.right.empty() && sb.top.size() == view.width)
+            return 0.5f * (sb.right[0] + sb.top[size_t(w - 1)]);
+    }
+    if (x < 0 && y >= h)
+    {
+        if (sb.hasCornerBL)
+            return sb.cornerBL;
+        if (sb.hasLeft && sb.hasBottom && sb.left.size() == view.height && !sb.bottom.empty())
+            return 0.5f * (sb.left[size_t(h - 1)] + sb.bottom[0]);
+    }
+    if (x >= w && y >= h)
+    {
+        if (sb.hasCornerBR)
+            return sb.cornerBR;
+        if (sb.hasRight && sb.hasBottom && sb.right.size() == view.height &&
+            sb.bottom.size() == view.width)
+            return 0.5f * (sb.right[size_t(h - 1)] + sb.bottom[size_t(w - 1)]);
+    }
+    const int sx = WrapOrClampCoord(x, w, view.wrapX);
+    const int sy = WrapOrClampCoord(y, h, view.wrapY);
+    return view.field[size_t(sy) * view.width + size_t(sx)];
+}
+
+float SampleScalarViewWithSeam(const ScalarFieldView &view, int x, int y)
 {
     const int w = int(view.width);
     const int h = int(view.height);
-    const int xm = WrapOrClampCoord(x - 1, w, view.seamless);
-    const int xp = WrapOrClampCoord(x + 1, w, view.seamless);
-    const int ym = WrapOrClampCoord(y - 1, h, view.seamless);
-    const int yp = WrapOrClampCoord(y + 1, h, view.seamless);
+    const EditorAiSeamBorders *sb = view.seamBorders;
+    if (sb != nullptr)
+    {
+        const bool hitL = (x < 0 && sb->hasLeft && sb->left.size() == view.height);
+        const bool hitR = (x >= w && sb->hasRight && sb->right.size() == view.height);
+        const bool hitT = (y < 0 && sb->hasTop && sb->top.size() == view.width);
+        const bool hitB = (y >= h && sb->hasBottom && sb->bottom.size() == view.width);
+        if ((hitL || hitR) && (y < 0 || y >= h))
+        {
+            return SampleSeamCornerOrClamp(view, x, y);
+        }
+        if ((hitT || hitB) && (x < 0 || x >= w))
+        {
+            return SampleSeamCornerOrClamp(view, x, y);
+        }
+        if (hitL)
+            return sb->left[size_t(WrapOrClampCoord(y, h, view.wrapY))];
+        if (hitR)
+            return sb->right[size_t(WrapOrClampCoord(y, h, view.wrapY))];
+        if (hitT)
+            return sb->top[size_t(WrapOrClampCoord(x, w, view.wrapX))];
+        if (hitB)
+            return sb->bottom[size_t(WrapOrClampCoord(x, w, view.wrapX))];
+    }
+    const int sx = WrapOrClampCoord(x, w, view.wrapX);
+    const int sy = WrapOrClampCoord(y, h, view.wrapY);
+    return view.field[size_t(sy) * view.width + size_t(sx)];
+}
 
-    const float h00 = view.field[size_t(ym) * view.width + size_t(xm)];
-    const float h10 = view.field[size_t(ym) * view.width + size_t(x)];
-    const float h20 = view.field[size_t(ym) * view.width + size_t(xp)];
-    const float h01 = view.field[size_t(y) * view.width + size_t(xm)];
-    const float h21 = view.field[size_t(y) * view.width + size_t(xp)];
-    const float h02 = view.field[size_t(yp) * view.width + size_t(xm)];
-    const float h12 = view.field[size_t(yp) * view.width + size_t(x)];
-    const float h22 = view.field[size_t(yp) * view.width + size_t(xp)];
+void ComputeScharrSlopeAt(const ScalarFieldView &view, int x, int y, float &outDhDx, float &outDhDy)
+{
+    const float h00 = SampleScalarViewWithSeam(view, x - 1, y - 1);
+    const float h10 = SampleScalarViewWithSeam(view, x, y - 1);
+    const float h20 = SampleScalarViewWithSeam(view, x + 1, y - 1);
+    const float h01 = SampleScalarViewWithSeam(view, x - 1, y);
+    const float h21 = SampleScalarViewWithSeam(view, x + 1, y);
+    const float h02 = SampleScalarViewWithSeam(view, x - 1, y + 1);
+    const float h12 = SampleScalarViewWithSeam(view, x, y + 1);
+    const float h22 = SampleScalarViewWithSeam(view, x + 1, y + 1);
 
     outDhDx =
         ((3.0f * h20 + 10.0f * h21 + 3.0f * h22) - (3.0f * h00 + 10.0f * h01 + 3.0f * h02)) /
@@ -1096,13 +1163,13 @@ void BoxBlurScalarHoriz(const ScalarFieldView &view, int radius, std::vector<flo
         float sum = 0.0f;
         for (int k = -radius; k <= radius; k++)
         {
-            sum += row[WrapOrClampCoord(k, w, view.seamless)];
+            sum += row[WrapOrClampCoord(k, w, view.wrapX)];
         }
         outRow[0] = sum * invSpan;
         for (int x = 1; x < w; x++)
         {
-            const int xOut = WrapOrClampCoord(x - 1 - radius, w, view.seamless);
-            const int xIn = WrapOrClampCoord(x + radius, w, view.seamless);
+            const int xOut = WrapOrClampCoord(x - 1 - radius, w, view.wrapX);
+            const int xIn = WrapOrClampCoord(x + radius, w, view.wrapX);
             sum = std::max(0.0f, sum + row[xIn] - row[xOut]);
             outRow[x] = sum * invSpan;
         }
@@ -1119,13 +1186,13 @@ void BoxBlurScalarVert(const ScalarFieldView &view, int radius, std::vector<floa
         float sum = 0.0f;
         for (int k = -radius; k <= radius; k++)
         {
-            sum += view.field[size_t(WrapOrClampCoord(k, h, view.seamless)) * view.width + x];
+            sum += view.field[size_t(WrapOrClampCoord(k, h, view.wrapY)) * view.width + x];
         }
         dst[x] = sum * invSpan;
         for (int y = 1; y < h; y++)
         {
-            const int yOut = WrapOrClampCoord(y - 1 - radius, h, view.seamless);
-            const int yIn = WrapOrClampCoord(y + radius, h, view.seamless);
+            const int yOut = WrapOrClampCoord(y - 1 - radius, h, view.wrapY);
+            const int yIn = WrapOrClampCoord(y + radius, h, view.wrapY);
             sum = std::max(0.0f, sum + view.field[size_t(yIn) * view.width + x] -
                                          view.field[size_t(yOut) * view.width + x]);
             dst[size_t(y) * view.width + x] = sum * invSpan;
@@ -1133,12 +1200,18 @@ void BoxBlurScalarVert(const ScalarFieldView &view, int radius, std::vector<floa
     }
 }
 
+void BoxBlurScalarPassAxes(const std::vector<float> &src, uint32_t w, uint32_t h, int radius,
+                           bool wrapX, bool wrapY, std::vector<float> &dst)
+{
+    std::vector<float> horiz;
+    BoxBlurScalarHoriz(ScalarFieldView{ src, w, h, wrapX, wrapY }, radius, horiz);
+    BoxBlurScalarVert(ScalarFieldView{ horiz, w, h, wrapX, wrapY }, radius, dst);
+}
+
 void BoxBlurScalarPass(const std::vector<float> &src, uint32_t w, uint32_t h, int radius,
                        bool seamless, std::vector<float> &dst)
 {
-    std::vector<float> horiz;
-    BoxBlurScalarHoriz(ScalarFieldView{ src, w, h, seamless }, radius, horiz);
-    BoxBlurScalarVert(ScalarFieldView{ horiz, w, h, seamless }, radius, dst);
+    BoxBlurScalarPassAxes(src, w, h, radius, seamless, seamless, dst);
 }
 
 void AddDiffuseMicroDetailField(uint32_t width, uint32_t height,
@@ -1158,8 +1231,11 @@ void AddDiffuseMicroDetailField(uint32_t width, uint32_t height,
                                  (*diffuseRgba)[i * 4u + 2u]);
     }
 
+    bool wrapX = params.seamless;
+    bool wrapY = params.seamless;
+    ResolveEditorAiSeamlessAxes(params.seamless, params.referenceEdge, wrapX, wrapY);
     std::vector<float> blurred;
-    BoxBlurScalarPass(luma, width, height, 2, params.seamless, blurred);
+    BoxBlurScalarPassAxes(luma, width, height, 2, wrapX, wrapY, blurred);
     for (size_t i = 0; i < pixels; i++)
     {
         const float highPass = luma[i] - blurred[i];
@@ -1255,18 +1331,12 @@ float SampleGridBilinear(const std::vector<float> &grid, uint32_t w, uint32_t h,
     return top + (bot - top) * ty;
 }
 
-void SynthesizeGlossFromDiffuseAndHeight(const std::vector<uint8_t> &diffuseRgba,
-                                         const std::vector<float> &height, uint32_t width,
-                                         uint32_t heightPx, std::vector<uint8_t> &outGlossRgba)
+void ComputeRawGlossValues(const std::vector<uint8_t> &diffuseRgba,
+                           const std::vector<float> &height, uint32_t width, uint32_t heightPx,
+                           std::vector<float> &outRaw)
 {
     const size_t pixels = size_t(width) * size_t(heightPx);
-    if (pixels == 0 || diffuseRgba.size() < pixels * 4u)
-    {
-        outGlossRgba.clear();
-        return;
-    }
-
-    std::vector<float> raw(pixels);
+    outRaw.resize(pixels);
     for (size_t i = 0; i < pixels; i++)
     {
         const uint8_t r = diffuseRgba[i * 4u + 0u];
@@ -1278,16 +1348,26 @@ void SynthesizeGlossFromDiffuseAndHeight(const std::vector<uint8_t> &diffuseRgba
         const float sat = cmax > 1e-4f ? ((cmax - cmin) / cmax) : 0.0f;
         const float metallicCue = lum * (1.0f - 0.55f * sat);
         const float hVal = i < height.size() ? height[i] : 0.5f;
-        raw[i] = 0.55f * metallicCue + 0.45f * hVal;
+        outRaw[i] = 0.55f * metallicCue + 0.45f * hVal;
     }
+}
 
-    std::vector<float> sorted = raw;
+void ComputeGlossRangeStats(const std::vector<float> &combinedRaw, float &outLo, float &outSpan,
+                            float &outNormStrength)
+{
+    std::vector<float> sorted = combinedRaw;
     std::sort(sorted.begin(), sorted.end());
-    const float pLo = sorted[((pixels - 1u) * 2u) / 100u];
-    const float pHi = sorted[((pixels - 1u) * 98u) / 100u];
-    const float span = pHi - pLo;
-    const float normStrength = std::clamp((span - 0.03f) / 0.12f, 0.0f, 1.0f);
+    const size_t n = sorted.size();
+    outLo = sorted[((n - 1u) * 2u) / 100u];
+    const float pHi = sorted[((n - 1u) * 98u) / 100u];
+    outSpan = pHi - outLo;
+    outNormStrength = std::clamp((outSpan - 0.03f) / 0.12f, 0.0f, 1.0f);
+}
 
+void EncodeGlossRgbaFromRaw(const std::vector<float> &raw, float pLo, float span,
+                            float normStrength, std::vector<uint8_t> &outGlossRgba)
+{
+    const size_t pixels = raw.size();
     outGlossRgba.resize(pixels * 4u);
     for (size_t i = 0; i < pixels; i++)
     {
@@ -1300,6 +1380,26 @@ void SynthesizeGlossFromDiffuseAndHeight(const std::vector<uint8_t> &diffuseRgba
         outGlossRgba[i * 4u + 2u] = gv;
         outGlossRgba[i * 4u + 3u] = 255u;
     }
+}
+
+void SynthesizeGlossFromDiffuseAndHeight(const std::vector<uint8_t> &diffuseRgba,
+                                         const std::vector<float> &height, uint32_t width,
+                                         uint32_t heightPx, std::vector<uint8_t> &outGlossRgba)
+{
+    const size_t pixels = size_t(width) * size_t(heightPx);
+    if (pixels == 0 || diffuseRgba.size() < pixels * 4u)
+    {
+        outGlossRgba.clear();
+        return;
+    }
+
+    std::vector<float> raw;
+    ComputeRawGlossValues(diffuseRgba, height, width, heightPx, raw);
+    float pLo = 0.0f;
+    float span = 0.0f;
+    float normStrength = 0.0f;
+    ComputeGlossRangeStats(raw, pLo, span, normStrength);
+    EncodeGlossRgbaFromRaw(raw, pLo, span, normStrength, outGlossRgba);
 }
 
 void BuildLocalEmissiveMap(const std::vector<uint8_t> &diffuseRgba, uint32_t width, uint32_t height,
@@ -1386,6 +1486,168 @@ bool RunDiffusionWorkerAndDownsample(const EditorAiInferenceRequest &req,
     return true;
 }
 
+void ExtractPbrFusionHeightUnnormalized(const EditorAiTensorNchw &pred, const EditorAiLotusPrep &prep,
+                                        uint32_t dstW, uint32_t dstH,
+                                        std::vector<float> &outHeight);
+
+bool HasAnyCardinalNeighborDiffuse(const std::array<EditorAiRefTextureBuffers, 9> &grid)
+{
+    return grid[kEditorAiGridLeft].HasDiffuse() || grid[kEditorAiGridRight].HasDiffuse() ||
+           grid[kEditorAiGridTop].HasDiffuse() || grid[kEditorAiGridBottom].HasDiffuse();
+}
+
+uint32_t ComputeGridStripLen(const EditorAiRefTextureBuffers &buf, uint32_t targetW,
+                             uint32_t targetH, bool horiz, uint32_t denom, uint32_t maxCap)
+{
+    if (!buf.HasDiffuse())
+    {
+        return 0u;
+    }
+    const uint32_t scaledAxis =
+        horiz ? std::max(16u, uint32_t(std::lround(double(buf.diffuseWidth) * double(targetH) /
+                                                   double(buf.diffuseHeight))))
+              : std::max(16u, uint32_t(std::lround(double(buf.diffuseHeight) * double(targetW) /
+                                                   double(buf.diffuseWidth))));
+    const uint32_t targetAxis = horiz ? targetW : targetH;
+    const uint32_t cap = std::min(scaledAxis, maxCap);
+    return std::clamp(targetAxis / std::max(1u, denom), std::min(16u, cap), cap);
+}
+
+void MirrorFirstActiveStripToLegacyResult(EditorAiInferenceResult &out)
+{
+    for (const EditorAiStripOutput &s : out.refStrips)
+    {
+        if (!s.present)
+        {
+            continue;
+        }
+        out.referenceEdge = s.edge;
+        out.refStripWidth = s.width;
+        out.refStripHeight = s.height;
+        out.refCropU0 = s.cropU0;
+        out.refCropV0 = s.cropV0;
+        out.refCropU1 = s.cropU1;
+        out.refCropV1 = s.cropV1;
+        out.refStripHeightField = s.heightField;
+        out.refStripColorRgba = s.colorRgba;
+        return;
+    }
+}
+
+void CropScalarSubRect(const std::vector<float> &src, uint32_t srcW, const EditorAiSubRect &rect,
+                       std::vector<float> &dst)
+{
+    dst.resize(size_t(rect.w) * size_t(rect.h));
+    for (uint32_t y = 0u; y < rect.h; y++)
+    {
+        const size_t srcRow = size_t(rect.y + y) * srcW + rect.x;
+        const size_t dstRow = size_t(y) * rect.w;
+        std::copy_n(src.data() + srcRow, rect.w, dst.data() + dstRow);
+    }
+}
+
+bool RunPbrFusionStitchedPass(const EditorAiInferenceRequest &req,
+                              const std::filesystem::path &workerExe,
+                              const std::filesystem::path &modelPath,
+                              const std::atomic<bool> *cancelRequested,
+                              EditorAiInferenceResult &out)
+{
+    const bool hasL = req.neighborGrid[kEditorAiGridLeft].HasDiffuse();
+    const bool hasR = req.neighborGrid[kEditorAiGridRight].HasDiffuse();
+    const bool hasT = req.neighborGrid[kEditorAiGridTop].HasDiffuse();
+    const bool hasB = req.neighborGrid[kEditorAiGridBottom].HasDiffuse();
+    const uint32_t denomX = (hasL && hasR) ? 4u : 2u;
+    const uint32_t denomY = (hasT && hasB) ? 4u : 2u;
+    const uint32_t cap = std::max(req.width, req.height) * 2u;
+
+    const EditorAiGridStitchInput stitchIn{
+        req.diffuseRgba,
+        req.width,
+        req.height,
+        req.neighborGrid,
+        ComputeGridStripLen(req.neighborGrid[kEditorAiGridLeft], req.width, req.height, true, denomX, cap),
+        ComputeGridStripLen(req.neighborGrid[kEditorAiGridRight], req.width, req.height, true, denomX, cap),
+        ComputeGridStripLen(req.neighborGrid[kEditorAiGridTop], req.width, req.height, false, denomY, cap),
+        ComputeGridStripLen(req.neighborGrid[kEditorAiGridBottom], req.width, req.height, false, denomY, cap),
+        false,
+        false,
+    };
+    std::vector<uint8_t> stitchedRgba;
+    EditorAiGridSeamLayout layout;
+    if (!BuildEditorGridStitchedSeamRgba(stitchIn, stitchedRgba, layout))
+    {
+        return false;
+    }
+
+    EditorAiLotusPrep prep;
+    PrepareEditorLotusInputNchw(stitchedRgba, layout.canvasW, layout.canvasH, req.processingRes,
+                                false, prep);
+
+    EditorAiWorkerInvokeRequest workerReq;
+    workerReq.workerExecutable = workerExe;
+    workerReq.modelPath = modelPath;
+    workerReq.arch = "lotus";
+    workerReq.input = std::move(prep.tensor);
+    workerReq.cancelRequested = cancelRequested;
+    workerReq.onProgress = req.progressCb;
+
+    EditorAiWorkerInvokeResult workerRes;
+    if (!RunEditorAiWorkerProcess(workerReq, workerRes))
+    {
+        out.cancelled = workerRes.cancelled;
+        out.errorMessage = workerRes.errorMessage;
+        return false;
+    }
+    out.providerLabel = workerRes.provider;
+
+    if (req.progressCb)
+    {
+        req.progressCb(99, "Extracting & normalizing stitched height");
+    }
+    std::vector<float> fullHeight;
+    ExtractPbrFusionHeightUnnormalized(workerRes.output, prep, layout.canvasW, layout.canvasH,
+                                       fullHeight);
+    if (fullHeight.size() != size_t(layout.canvasW) * size_t(layout.canvasH))
+    {
+        out.errorMessage = "PBRFusion4 GGUF height output dimensions mismatch.";
+        return false;
+    }
+
+    CropScalarSubRect(fullHeight, layout.canvasW, layout.targetRect, out.rawHeight);
+    std::vector<std::vector<float> *> stripFields;
+    for (size_t k = 0; k < 4u; k++)
+    {
+        const EditorAiGridStripMeta &m = layout.cardinalStrips[k];
+        if (!m.present)
+        {
+            continue;
+        }
+        EditorAiStripOutput &dst = out.refStrips[k];
+        dst.present = true;
+        dst.edge = m.edge;
+        dst.gridCell = m.gridCell;
+        dst.width = m.rect.w;
+        dst.height = m.rect.h;
+        dst.cropU0 = m.srcU0;
+        dst.cropV0 = m.srcV0;
+        dst.cropU1 = m.srcU1;
+        dst.cropV1 = m.srcV1;
+        CropScalarSubRect(fullHeight, layout.canvasW, m.rect, dst.heightField);
+        stripFields.push_back(&dst.heightField);
+    }
+    if (req.seamless)
+    {
+        bool wrapX = false;
+        bool wrapY = false;
+        ResolveEditorAiSeamlessAxesMask(req.seamless, layout.activeCardinalMask, wrapX, wrapY);
+        HealEditorHeightPeriodicSeamsAxes(out.rawHeight, req.width, req.height, wrapX, wrapY);
+    }
+    NormalizeEditorHeightGroupPercentile01(out.rawHeight, stripFields);
+    out.activeCardinalMask = layout.activeCardinalMask;
+    MirrorFirstActiveStripToLegacyResult(out);
+    return out.rawHeight.size() == size_t(req.width) * size_t(req.height);
+}
+
 bool RunPbrFusionPredictionPipeline(const EditorAiInferenceRequest &req,
                                     const std::filesystem::path &workerExe,
                                     const std::filesystem::path &modelPath,
@@ -1396,6 +1658,11 @@ bool RunPbrFusionPredictionPipeline(const EditorAiInferenceRequest &req,
     {
         req.progressCb(1, "Preparing PBRFusion4 input");
     }
+    if (HasAnyCardinalNeighborDiffuse(req.neighborGrid))
+    {
+        return RunPbrFusionStitchedPass(req, workerExe, modelPath, cancelRequested, out);
+    }
+
     EditorAiLotusPrep prep;
     PrepareEditorLotusInputNchw(req.diffuseRgba, req.width, req.height, req.processingRes, false,
                                 prep);
@@ -1481,6 +1748,38 @@ void ExtractRgbaRgbNchw(const std::vector<uint8_t> &rgba, uint32_t width, uint32
     }
 }
 
+void ConvertRealPlksrNchwToRgba8(const EditorAiTensorNchw &tensor, uint32_t outW, uint32_t outH,
+                                 std::vector<uint8_t> &outRgba)
+{
+    const size_t pixels = size_t(outW) * size_t(outH);
+    outRgba.resize(pixels * 4u);
+    for (size_t i = 0; i < pixels; i++)
+    {
+        outRgba[i * 4u + 0u] = FloatToByte(tensor.data[0u * pixels + i]);
+        outRgba[i * 4u + 1u] = FloatToByte(tensor.data[1u * pixels + i]);
+        outRgba[i * 4u + 2u] = FloatToByte(tensor.data[2u * pixels + i]);
+        outRgba[i * 4u + 3u] = 255u;
+    }
+}
+
+void ApplySourceAlphaToUpscaledRgba(const std::vector<uint8_t> &srcRgba, uint32_t srcW,
+                                    uint32_t srcH, bool seamless, uint32_t outW, uint32_t outH,
+                                    std::vector<uint8_t> &outRgba)
+{
+    for (uint32_t y = 0; y < outH; y++)
+    {
+        const float v = (float(y) + 0.5f) / float(outH);
+        for (uint32_t x = 0; x < outW; x++)
+        {
+            const float u = (float(x) + 0.5f) / float(outW);
+            float sample[4] = {};
+            SampleRgbaBilinearWrapped(srcRgba.data(), srcW, srcH, u, v, seamless, sample);
+            outRgba[(size_t(y) * outW + x) * 4u + 3u] =
+                uint8_t(std::clamp(std::lround(sample[3]), 0l, 255l));
+        }
+    }
+}
+
 bool RunRealPlksrUpscalePipeline(const EditorAiInferenceRequest &req,
                                  const std::filesystem::path &workerExe,
                                  const std::filesystem::path &modelPath,
@@ -1491,13 +1790,43 @@ bool RunRealPlksrUpscalePipeline(const EditorAiInferenceRequest &req,
     {
         req.progressCb(1, "Preparing RealPLKSR input");
     }
+
+    const std::vector<uint8_t> *srcRgbaPtr = &req.diffuseRgba;
+    uint32_t inW = req.width;
+    uint32_t inH = req.height;
+    std::vector<uint8_t> stitchedRgba;
+    EditorAiGridSeamLayout layout;
+    bool useStitched = false;
+    if (HasAnyCardinalNeighborDiffuse(req.neighborGrid))
+    {
+        const EditorAiGridStitchInput stitchIn{
+            req.diffuseRgba,
+            req.width,
+            req.height,
+            req.neighborGrid,
+            ComputeGridStripLen(req.neighborGrid[kEditorAiGridLeft], req.width, req.height, true, 4u, 64u),
+            ComputeGridStripLen(req.neighborGrid[kEditorAiGridRight], req.width, req.height, true, 4u, 64u),
+            ComputeGridStripLen(req.neighborGrid[kEditorAiGridTop], req.width, req.height, false, 4u, 64u),
+            ComputeGridStripLen(req.neighborGrid[kEditorAiGridBottom], req.width, req.height, false, 4u, 64u),
+            false,
+            false,
+        };
+        if (BuildEditorGridStitchedSeamRgba(stitchIn, stitchedRgba, layout))
+        {
+            srcRgbaPtr = &stitchedRgba;
+            inW = layout.canvasW;
+            inH = layout.canvasH;
+            useStitched = true;
+        }
+    }
+
     EditorAiWorkerInvokeRequest workerReq;
     workerReq.workerExecutable = workerExe;
     workerReq.modelPath = modelPath;
     workerReq.arch = "realplksr";
-    workerReq.clampEdge = !req.seamless;
+    workerReq.clampEdge = !req.seamless || useStitched;
     bool allOpaque = true;
-    ExtractRgbaRgbNchw(req.diffuseRgba, req.width, req.height, workerReq.input, allOpaque);
+    ExtractRgbaRgbNchw(*srcRgbaPtr, inW, inH, workerReq.input, allOpaque);
     workerReq.cancelRequested = cancelRequested;
     workerReq.onProgress = req.progressCb;
 
@@ -1510,11 +1839,11 @@ bool RunRealPlksrUpscalePipeline(const EditorAiInferenceRequest &req,
     }
     out.providerLabel = workerRes.provider;
 
-    const uint32_t outW = req.width * 4u;
-    const uint32_t outH = req.height * 4u;
-    const size_t outPixels = size_t(outW) * size_t(outH);
-    if (workerRes.output.channels != 3u || workerRes.output.width != outW ||
-        workerRes.output.height != outH || workerRes.output.data.size() != outPixels * 3u)
+    const uint32_t rawOutW = inW * 4u;
+    const uint32_t rawOutH = inH * 4u;
+    const size_t rawOutPixels = size_t(rawOutW) * size_t(rawOutH);
+    if (workerRes.output.channels != 3u || workerRes.output.width != rawOutW ||
+        workerRes.output.height != rawOutH || workerRes.output.data.size() != rawOutPixels * 3u)
     {
         out.errorMessage = "RealPLKSR GGUF output dimensions mismatch.";
         return false;
@@ -1524,32 +1853,26 @@ bool RunRealPlksrUpscalePipeline(const EditorAiInferenceRequest &req,
     {
         req.progressCb(99, "Finalizing upscaled diffuse");
     }
+    const uint32_t outW = req.width * 4u;
+    const uint32_t outH = req.height * 4u;
     out.outputWidth = outW;
     out.outputHeight = outH;
-    out.rawColorRgba.resize(outPixels * 4u);
-    for (uint32_t y = 0; y < outH; y++)
+    if (useStitched)
     {
-        const float v = (float(y) + 0.5f) / float(outH);
-        for (uint32_t x = 0; x < outW; x++)
-        {
-            const size_t i = size_t(y) * outW + x;
-            out.rawColorRgba[i * 4u + 0u] = FloatToByte(workerRes.output.data[0u * outPixels + i]);
-            out.rawColorRgba[i * 4u + 1u] = FloatToByte(workerRes.output.data[1u * outPixels + i]);
-            out.rawColorRgba[i * 4u + 2u] = FloatToByte(workerRes.output.data[2u * outPixels + i]);
-            if (allOpaque)
-            {
-                out.rawColorRgba[i * 4u + 3u] = 255u;
-            }
-            else
-            {
-                const float u = (float(x) + 0.5f) / float(outW);
-                float sample[4] = {};
-                SampleRgbaBilinearWrapped(req.diffuseRgba.data(), req.width, req.height, u, v,
-                                          req.seamless, sample);
-                out.rawColorRgba[i * 4u + 3u] =
-                    uint8_t(std::clamp(std::lround(sample[3]), 0l, 255l));
-            }
-        }
+        std::vector<uint8_t> fullRgba;
+        ConvertRealPlksrNchwToRgba8(workerRes.output, rawOutW, rawOutH, fullRgba);
+        CropEditorRgbaSubRect(
+            fullRgba, rawOutW, rawOutH,
+            { layout.targetRect.x * 4u, layout.targetRect.y * 4u, outW, outH }, out.rawColorRgba);
+    }
+    else
+    {
+        ConvertRealPlksrNchwToRgba8(workerRes.output, outW, outH, out.rawColorRgba);
+    }
+    if (!allOpaque)
+    {
+        ApplySourceAlphaToUpscaledRgba(req.diffuseRgba, req.width, req.height, req.seamless, outW,
+                                       outH, out.rawColorRgba);
     }
     return true;
 }
@@ -1652,6 +1975,1044 @@ void AppendEscapedEditorJsonString(std::string &out, std::string_view text)
 void NormalizeEditorHeightPercentile01(std::vector<float> &vals)
 {
     NormalizePercentile01(vals);
+}
+
+void NormalizeEditorHeightPairPercentile01(std::vector<float> &primary,
+                                           std::vector<float> &secondary)
+{
+    if (secondary.empty())
+    {
+        NormalizePercentile01(primary);
+        return;
+    }
+    std::vector<std::vector<float> *> strips = { &secondary };
+    NormalizeEditorHeightGroupPercentile01(primary, strips);
+}
+
+void NormalizeEditorHeightGroupPercentile01(std::vector<float> &primary,
+                                            std::vector<std::vector<float> *> &strips)
+{
+    size_t total = primary.size();
+    for (const std::vector<float> *s : strips)
+    {
+        if (s != nullptr)
+        {
+            total += s->size();
+        }
+    }
+    if (total == 0u)
+    {
+        return;
+    }
+    std::vector<float> combined;
+    combined.reserve(total);
+    combined.insert(combined.end(), primary.begin(), primary.end());
+    for (const std::vector<float> *s : strips)
+    {
+        if (s != nullptr && !s->empty())
+        {
+            combined.insert(combined.end(), s->begin(), s->end());
+        }
+    }
+    std::sort(combined.begin(), combined.end());
+    const size_t idxLo = (combined.size() - 1u) / 100u;
+    const size_t idxHi = ((combined.size() - 1u) * 99u) / 100u;
+    const float lo = combined[idxLo];
+    const float span = std::max(1e-5f, combined[idxHi] - lo);
+    for (float &v : primary)
+    {
+        v = std::clamp((v - lo) / span, 0.0f, 1.0f);
+    }
+    for (std::vector<float> *s : strips)
+    {
+        if (s == nullptr)
+        {
+            continue;
+        }
+        for (float &v : *s)
+        {
+            v = std::clamp((v - lo) / span, 0.0f, 1.0f);
+        }
+    }
+}
+
+const char *EditorAiReferenceEdgeId(EditorAiReferenceEdge edge)
+{
+    switch (edge)
+    {
+    case EditorAiReferenceEdge::Left:
+        return "left";
+    case EditorAiReferenceEdge::Right:
+        return "right";
+    case EditorAiReferenceEdge::Top:
+        return "top";
+    case EditorAiReferenceEdge::Bottom:
+        return "bottom";
+    case EditorAiReferenceEdge::None:
+    default:
+        return "none";
+    }
+}
+
+const char *EditorAiReferenceEdgeLabel(EditorAiReferenceEdge edge)
+{
+    switch (edge)
+    {
+    case EditorAiReferenceEdge::Left:
+        return "Ref on Left";
+    case EditorAiReferenceEdge::Right:
+        return "Ref on Right";
+    case EditorAiReferenceEdge::Top:
+        return "Ref on Top";
+    case EditorAiReferenceEdge::Bottom:
+        return "Ref on Bottom";
+    case EditorAiReferenceEdge::None:
+    default:
+        return "Style Only";
+    }
+}
+
+EditorAiReferenceEdge ParseEditorAiReferenceEdge(std::string_view text)
+{
+    const std::string low = LowerAscii(TrimWhitespace(text));
+    if (low == "left")
+        return EditorAiReferenceEdge::Left;
+    if (low == "right")
+        return EditorAiReferenceEdge::Right;
+    if (low == "top")
+        return EditorAiReferenceEdge::Top;
+    if (low == "bottom")
+        return EditorAiReferenceEdge::Bottom;
+    return EditorAiReferenceEdge::None;
+}
+
+void ResolveEditorAiSeamlessAxes(bool seamless, EditorAiReferenceEdge edge, bool &outWrapX,
+                                 bool &outWrapY)
+{
+    outWrapX = seamless && (edge != EditorAiReferenceEdge::Left &&
+                            edge != EditorAiReferenceEdge::Right);
+    outWrapY = seamless && (edge != EditorAiReferenceEdge::Top &&
+                            edge != EditorAiReferenceEdge::Bottom);
+}
+
+void ResolveEditorAiSeamlessAxesMask(bool seamless, uint8_t cardinalMask, bool &outWrapX,
+                                     bool &outWrapY)
+{
+    outWrapX =
+        seamless && ((cardinalMask & (kEditorAiCardinalLeft | kEditorAiCardinalRight)) == 0u);
+    outWrapY =
+        seamless && ((cardinalMask & (kEditorAiCardinalTop | kEditorAiCardinalBottom)) == 0u);
+}
+
+int EditorAiNumpadDigitForCell(int cell)
+{
+    static constexpr int kDigits[9] = { 7, 8, 9, 4, 5, 6, 1, 2, 3 };
+    return (cell >= 0 && cell < 9) ? kDigits[size_t(cell)] : 0;
+}
+
+const char *EditorAiCellShortLabel(int cell)
+{
+    static constexpr const char *kLabels[9] = {
+        "7 TL", "8 T", "9 TR", "4 L", "5", "6 R", "1 BL", "2 B", "3 BR",
+    };
+    return (cell >= 0 && cell < 9) ? kLabels[size_t(cell)] : "";
+}
+
+EditorAiReferenceEdge EditorAiCardinalEdgeForCell(int cell)
+{
+    switch (cell)
+    {
+    case kEditorAiGridLeft:
+        return EditorAiReferenceEdge::Left;
+    case kEditorAiGridRight:
+        return EditorAiReferenceEdge::Right;
+    case kEditorAiGridTop:
+        return EditorAiReferenceEdge::Top;
+    case kEditorAiGridBottom:
+        return EditorAiReferenceEdge::Bottom;
+    default:
+        return EditorAiReferenceEdge::None;
+    }
+}
+
+int EditorAiGridCellForCardinalEdge(EditorAiReferenceEdge edge)
+{
+    switch (edge)
+    {
+    case EditorAiReferenceEdge::Left:
+        return kEditorAiGridLeft;
+    case EditorAiReferenceEdge::Right:
+        return kEditorAiGridRight;
+    case EditorAiReferenceEdge::Top:
+        return kEditorAiGridTop;
+    case EditorAiReferenceEdge::Bottom:
+        return kEditorAiGridBottom;
+    case EditorAiReferenceEdge::None:
+    default:
+        return -1;
+    }
+}
+
+int EditorAiCardinalIndexForEdge(EditorAiReferenceEdge edge)
+{
+    switch (edge)
+    {
+    case EditorAiReferenceEdge::Left:
+        return 0;
+    case EditorAiReferenceEdge::Right:
+        return 1;
+    case EditorAiReferenceEdge::Top:
+        return 2;
+    case EditorAiReferenceEdge::Bottom:
+        return 3;
+    case EditorAiReferenceEdge::None:
+    default:
+        return -1;
+    }
+}
+
+void PopulateEditorAiLegacyRefIntoGrid(EditorAiInferenceRequest &req)
+{
+    for (int cell = 0; cell < 9; cell++)
+    {
+        if (cell != kEditorAiGridCenter && req.neighborGrid[size_t(cell)].HasDiffuse())
+        {
+            return;
+        }
+    }
+    const size_t expDiffuse = size_t(req.refDiffuseWidth) * size_t(req.refDiffuseHeight) * 4u;
+    if (req.refDiffuseWidth == 0u || req.refDiffuseHeight == 0u ||
+        req.refDiffuseRgba.size() != expDiffuse)
+    {
+        return;
+    }
+    EditorAiRefTextureBuffers buf;
+    buf.diffuseWidth = req.refDiffuseWidth;
+    buf.diffuseHeight = req.refDiffuseHeight;
+    buf.diffuseRgba = req.refDiffuseRgba;
+    if (req.refHeightWidth > 0u && req.refHeightHeight > 0u &&
+        req.refHeightRgba.size() == size_t(req.refHeightWidth) * size_t(req.refHeightHeight) * 4u)
+    {
+        buf.heightWidth = req.refHeightWidth;
+        buf.heightHeight = req.refHeightHeight;
+        buf.heightRgba = req.refHeightRgba;
+    }
+    if (req.refGlossWidth > 0u && req.refGlossHeight > 0u &&
+        req.refGlossRgba.size() == size_t(req.refGlossWidth) * size_t(req.refGlossHeight) * 4u)
+    {
+        buf.glossWidth = req.refGlossWidth;
+        buf.glossHeight = req.refGlossHeight;
+        buf.glossRgba = req.refGlossRgba;
+    }
+    const int dstCell = EditorAiGridCellForCardinalEdge(req.referenceEdge);
+    if (dstCell >= 0)
+    {
+        req.neighborGrid[size_t(dstCell)] = std::move(buf);
+    }
+    else if (req.styleRefs.empty())
+    {
+        req.styleRefs.push_back(std::move(buf));
+    }
+}
+
+namespace
+{
+void SampleRgbaForSeam(const uint8_t *src, uint32_t srcW, uint32_t srcH, float u, float v,
+                       bool nearest, float out[4])
+{
+    if (nearest)
+    {
+        const uint32_t sx = std::min(srcW - 1u, uint32_t(std::max(0.0f, u * float(srcW))));
+        const uint32_t sy = std::min(srcH - 1u, uint32_t(std::max(0.0f, v * float(srcH))));
+        const uint8_t *p = src + (size_t(sy) * srcW + sx) * 4u;
+        for (int c = 0; c < 4; c++)
+        {
+            out[c] = float(p[c]);
+        }
+        return;
+    }
+    SampleRgbaBilinear(src, srcW, srcH, u, v, out);
+}
+
+EditorAiSeamCanvasLayout ComputeSeamCanvasLayout(const EditorAiSeamStitchInput &in)
+{
+    EditorAiSeamCanvasLayout l;
+    l.edge = in.edge;
+    l.targetW = in.targetW;
+    l.targetH = in.targetH;
+    const bool horiz =
+        (in.edge == EditorAiReferenceEdge::Left || in.edge == EditorAiReferenceEdge::Right);
+    if (horiz)
+    {
+        const uint32_t scaledW = std::max(
+            16u, uint32_t(std::lround(double(in.refW) * double(in.targetH) / double(in.refH))));
+        const uint32_t strip = std::clamp(
+            in.stripPx > 0u ? in.stripPx : std::max(16u, in.targetW / 2u), 1u, scaledW);
+        l.canvasW = in.targetW + strip;
+        l.canvasH = in.targetH;
+        l.refW = strip;
+        l.refH = in.targetH;
+        l.refX = (in.edge == EditorAiReferenceEdge::Left) ? 0u : in.targetW;
+        l.targetX = (in.edge == EditorAiReferenceEdge::Left) ? strip : 0u;
+        l.refU0 = (in.edge == EditorAiReferenceEdge::Left) ? (1.0f - float(strip) / float(scaledW)) : 0.0f;
+        l.refU1 = (in.edge == EditorAiReferenceEdge::Left) ? 1.0f : (float(strip) / float(scaledW));
+        return l;
+    }
+    const uint32_t scaledH = std::max(
+        16u, uint32_t(std::lround(double(in.refH) * double(in.targetW) / double(in.refW))));
+    const uint32_t strip =
+        std::clamp(in.stripPx > 0u ? in.stripPx : std::max(16u, in.targetH / 2u), 1u, scaledH);
+    l.canvasW = in.targetW;
+    l.canvasH = in.targetH + strip;
+    l.refW = in.targetW;
+    l.refH = strip;
+    l.refY = (in.edge == EditorAiReferenceEdge::Top) ? 0u : in.targetH;
+    l.targetY = (in.edge == EditorAiReferenceEdge::Top) ? strip : 0u;
+    l.refV0 = (in.edge == EditorAiReferenceEdge::Top) ? (1.0f - float(strip) / float(scaledH)) : 0.0f;
+    l.refV1 = (in.edge == EditorAiReferenceEdge::Top) ? 1.0f : (float(strip) / float(scaledH));
+    return l;
+}
+
+void ComputeFieldMeanAndStd(const std::vector<float> &vals, float &outMean, float &outStd)
+{
+    double sum = 0.0;
+    for (float v : vals)
+    {
+        sum += double(v);
+    }
+    const double mean = sum / double(vals.size());
+    double varSum = 0.0;
+    for (float v : vals)
+    {
+        const double d = double(v) - mean;
+        varSum += d * d;
+    }
+    outMean = float(mean);
+    outStd = float(std::sqrt(varSum / double(vals.size())));
+}
+
+float ComputeSeamBandResidual(const std::vector<float> &predField, const std::vector<float> &refField,
+                              uint32_t width, uint32_t height, EditorAiReferenceEdge seamEdge,
+                              float gain, float bias)
+{
+    uint32_t x0 = 0u;
+    uint32_t x1 = width;
+    uint32_t y0 = 0u;
+    uint32_t y1 = height;
+    if (seamEdge == EditorAiReferenceEdge::Left)
+        x0 = (width > 2u) ? (width - 2u) : 0u;
+    else if (seamEdge == EditorAiReferenceEdge::Right)
+        x1 = std::min(width, 2u);
+    else if (seamEdge == EditorAiReferenceEdge::Top)
+        y0 = (height > 2u) ? (height - 2u) : 0u;
+    else if (seamEdge == EditorAiReferenceEdge::Bottom)
+        y1 = std::min(height, 2u);
+
+    double sumDiff = 0.0;
+    uint64_t count = 0u;
+    for (uint32_t y = y0; y < y1; y++)
+    {
+        for (uint32_t x = x0; x < x1; x++)
+        {
+            const size_t idx = size_t(y) * width + x;
+            sumDiff += double(refField[idx]) - (double(gain) * double(predField[idx]) + double(bias));
+            count++;
+        }
+    }
+    return count > 0u ? float(sumDiff / double(count)) : 0.0f;
+}
+void BlitUvSubRectToCanvas(const std::vector<uint8_t> &srcRgba, uint32_t srcW, uint32_t srcH,
+                           const EditorAiSubRect &dstRect, const float uv[4], bool nearest,
+                           uint32_t canvasW, std::vector<uint8_t> &outCanvas)
+{
+    for (uint32_t ly = 0u; ly < dstRect.h; ly++)
+    {
+        const float v = uv[1] + (float(ly) + 0.5f) / float(dstRect.h) * (uv[3] - uv[1]);
+        for (uint32_t lx = 0u; lx < dstRect.w; lx++)
+        {
+            const float u = uv[0] + (float(lx) + 0.5f) / float(dstRect.w) * (uv[2] - uv[0]);
+            float sample[4] = {};
+            SampleRgbaForSeam(srcRgba.data(), srcW, srcH, u, v, nearest, sample);
+            uint8_t *dst = outCanvas.data() +
+                           (size_t(dstRect.y + ly) * canvasW + dstRect.x + lx) * 4u;
+            for (int c = 0; c < 4; c++)
+            {
+                dst[c] = uint8_t(std::clamp(std::lround(sample[c]), 0l, 255l));
+            }
+        }
+    }
+}
+
+struct GridCornerPatchSpec
+{
+    int cornerCell = 0;
+    EditorAiSubRect rect{};
+    int horizCardinalIdx = 0;
+    int vertCardinalIdx = 0;
+    bool isLeft = true;
+    bool isTop = true;
+    uint32_t anchorX = 0;
+    uint32_t anchorY = 0;
+};
+
+void FillGridCornerPatch(const EditorAiGridStitchInput &in, const EditorAiGridSeamLayout &layout,
+                         const GridCornerPatchSpec &cSpec, std::vector<uint8_t> &outCanvas)
+{
+    if (cSpec.rect.w == 0u || cSpec.rect.h == 0u)
+    {
+        return;
+    }
+    const EditorAiRefTextureBuffers &cornerBuf = in.neighborGrid[size_t(cSpec.cornerCell)];
+    if (cornerBuf.HasDiffuse())
+    {
+        const EditorAiGridStripMeta &hStrip = layout.cardinalStrips[size_t(cSpec.horizCardinalIdx)];
+        const EditorAiGridStripMeta &vStrip = layout.cardinalStrips[size_t(cSpec.vertCardinalIdx)];
+        const float uv[4] = { hStrip.srcU0, vStrip.srcV0, hStrip.srcU1, vStrip.srcV1 };
+        BlitUvSubRectToCanvas(cornerBuf.diffuseRgba, cornerBuf.diffuseWidth,
+                              cornerBuf.diffuseHeight, cSpec.rect, uv, in.nearestNeighbor,
+                              layout.canvasW, outCanvas);
+        return;
+    }
+    for (uint32_t ly = 0u; ly < cSpec.rect.h; ly++)
+    {
+        const uint32_t py = cSpec.rect.y + ly;
+        const uint32_t dy = cSpec.isTop ? (cSpec.rect.h - ly) : (ly + 1u);
+        const float wV = 1.0f / float(std::max(1u, dy));
+        for (uint32_t lx = 0u; lx < cSpec.rect.w; lx++)
+        {
+            const uint32_t px = cSpec.rect.x + lx;
+            const uint32_t dx = cSpec.isLeft ? (cSpec.rect.w - lx) : (lx + 1u);
+            const float wH = 1.0f / float(std::max(1u, dx));
+            const float invW = 1.0f / (wV + wH);
+            const uint8_t *pV =
+                outCanvas.data() + (size_t(cSpec.anchorY) * layout.canvasW + px) * 4u;
+            const uint8_t *pH =
+                outCanvas.data() + (size_t(py) * layout.canvasW + cSpec.anchorX) * 4u;
+            uint8_t *dst = outCanvas.data() + (size_t(py) * layout.canvasW + px) * 4u;
+            for (int c = 0; c < 4; c++)
+            {
+                const float val = (float(pV[c]) * wV + float(pH[c]) * wH) * invW;
+                dst[c] = uint8_t(std::clamp(std::lround(val), 0l, 255l));
+            }
+        }
+    }
+}
+
+void FillDarkCheckerSubRect(uint32_t canvasW, const EditorAiSubRect &rect, bool missingMapTint,
+                            std::vector<uint8_t> &outCanvas)
+{
+    const uint8_t c0 = missingMapTint ? 38u : 24u;
+    const uint8_t c1 = missingMapTint ? 52u : 34u;
+    for (uint32_t ly = 0u; ly < rect.h; ly++)
+    {
+        for (uint32_t lx = 0u; lx < rect.w; lx++)
+        {
+            const bool alt = (((lx / 16u) + (ly / 16u)) & 1u) != 0u;
+            const uint8_t v = alt ? c1 : c0;
+            uint8_t *dst =
+                outCanvas.data() + (size_t(rect.y + ly) * canvasW + rect.x + lx) * 4u;
+            dst[0] = v;
+            dst[1] = v;
+            dst[2] = uint8_t(v + (missingMapTint ? 8u : 4u));
+            dst[3] = 255u;
+        }
+    }
+}
+
+const std::vector<uint8_t> *SelectNeighborMapForPreview(const EditorAiRefTextureBuffers &nb,
+                                                        EditorAiMapKind kind, uint32_t &outW,
+                                                        uint32_t &outH)
+{
+    outW = 0u;
+    outH = 0u;
+    if (kind == EditorAiMapKind::Height && nb.HasHeight())
+    {
+        outW = nb.heightWidth;
+        outH = nb.heightHeight;
+        return &nb.heightRgba;
+    }
+    if (kind == EditorAiMapKind::Normals && nb.HasNormal())
+    {
+        outW = nb.normalWidth;
+        outH = nb.normalHeight;
+        return &nb.normalRgba;
+    }
+    if (kind == EditorAiMapKind::Gloss && nb.HasGloss())
+    {
+        outW = nb.glossWidth;
+        outH = nb.glossHeight;
+        return &nb.glossRgba;
+    }
+    if ((kind == EditorAiMapKind::Upscale || kind == EditorAiMapKind::Delight ||
+         kind == EditorAiMapKind::Emissive) &&
+        nb.HasDiffuse())
+    {
+        outW = nb.diffuseWidth;
+        outH = nb.diffuseHeight;
+        return &nb.diffuseRgba;
+    }
+    return nullptr;
+}
+
+void Draw3x3OuterMarginTicks(uint32_t canvasW, uint32_t canvasH, const EditorAiSubRect &center,
+                             std::vector<uint8_t> &rgba)
+{
+    auto setTick = [&](uint32_t x, uint32_t y) {
+        if (x >= canvasW || y >= canvasH)
+            return;
+        uint8_t *p = rgba.data() + (size_t(y) * canvasW + x) * 4u;
+        p[0] = 235u;
+        p[1] = 195u;
+        p[2] = 95u;
+        p[3] = 255u;
+    };
+    const uint32_t tickLen = std::min(6u, std::min(canvasW, canvasH));
+    for (uint32_t d = 0u; d < tickLen; d++)
+    {
+        if (center.x > 0u)
+        {
+            setTick(center.x, d);
+            setTick(center.x, canvasH - 1u - d);
+        }
+        if (center.x + center.w < canvasW)
+        {
+            setTick(center.x + center.w - 1u, d);
+            setTick(center.x + center.w - 1u, canvasH - 1u - d);
+        }
+        if (center.y > 0u)
+        {
+            setTick(d, center.y);
+            setTick(canvasW - 1u - d, center.y);
+        }
+        if (center.y + center.h < canvasH)
+        {
+            setTick(d, center.y + center.h - 1u);
+            setTick(canvasW - 1u - d, center.y + center.h - 1u);
+        }
+    }
+}
+} // namespace
+
+bool BuildEditorStitchedSeamRgba(const EditorAiSeamStitchInput &in, std::vector<uint8_t> &outRgba,
+                                 EditorAiSeamCanvasLayout &outLayout)
+{
+    outRgba.clear();
+    outLayout = EditorAiSeamCanvasLayout{};
+    if (in.edge == EditorAiReferenceEdge::None || in.targetW == 0u || in.targetH == 0u ||
+        in.refW == 0u || in.refH == 0u ||
+        in.targetRgba.size() != size_t(in.targetW) * size_t(in.targetH) * 4u ||
+        in.refRgba.size() != size_t(in.refW) * size_t(in.refH) * 4u)
+    {
+        return false;
+    }
+
+    outLayout = ComputeSeamCanvasLayout(in);
+    outRgba.assign(size_t(outLayout.canvasW) * size_t(outLayout.canvasH) * 4u, 255u);
+
+    for (uint32_t y = 0u; y < in.targetH; y++)
+    {
+        const uint8_t *srcRow = in.targetRgba.data() + size_t(y) * in.targetW * 4u;
+        uint8_t *dstRow =
+            outRgba.data() + (size_t(outLayout.targetY + y) * outLayout.canvasW + outLayout.targetX) * 4u;
+        std::memcpy(dstRow, srcRow, size_t(in.targetW) * 4u);
+    }
+
+    for (uint32_t ly = 0u; ly < outLayout.refH; ly++)
+    {
+        const float v =
+            outLayout.refV0 + (float(ly) + 0.5f) / float(outLayout.refH) * (outLayout.refV1 - outLayout.refV0);
+        for (uint32_t lx = 0u; lx < outLayout.refW; lx++)
+        {
+            const float u =
+                outLayout.refU0 + (float(lx) + 0.5f) / float(outLayout.refW) * (outLayout.refU1 - outLayout.refU0);
+            float sample[4] = {};
+            SampleRgbaForSeam(in.refRgba.data(), in.refW, in.refH, u, v, in.nearestNeighbor, sample);
+            uint8_t *dst =
+                outRgba.data() +
+                (size_t(outLayout.refY + ly) * outLayout.canvasW + outLayout.refX + lx) * 4u;
+            for (int c = 0; c < 4; c++)
+            {
+                dst[c] = uint8_t(std::clamp(std::lround(sample[c]), 0l, 255l));
+            }
+        }
+    }
+    return true;
+}
+
+namespace
+{
+bool ResolveGridStitchedLayout(const EditorAiGridStitchInput &in, EditorAiGridSeamLayout &outLayout)
+{
+    static constexpr int kCardCells[4] = { kEditorAiGridLeft, kEditorAiGridRight,
+                                           kEditorAiGridTop, kEditorAiGridBottom };
+    static constexpr EditorAiReferenceEdge kCardEdges[4] = {
+        EditorAiReferenceEdge::Left, EditorAiReferenceEdge::Right,
+        EditorAiReferenceEdge::Top, EditorAiReferenceEdge::Bottom
+    };
+    static constexpr uint8_t kCardBits[4] = { kEditorAiCardinalLeft, kEditorAiCardinalRight,
+                                              kEditorAiCardinalTop, kEditorAiCardinalBottom };
+    const uint32_t reqStrips[4] = { in.stripL, in.stripR, in.stripT, in.stripB };
+    uint32_t strips[4] = {};
+
+    for (size_t k = 0; k < 4u; k++)
+    {
+        const EditorAiRefTextureBuffers &buf = in.neighborGrid[size_t(kCardCells[k])];
+        if (reqStrips[k] == 0u || !buf.HasDiffuse())
+        {
+            continue;
+        }
+        const bool horiz = (k < 2u);
+        const uint32_t scaledMax =
+            horiz ? std::max(16u, uint32_t(std::lround(double(buf.diffuseWidth) * double(in.targetH) /
+                                                       double(buf.diffuseHeight))))
+                  : std::max(16u, uint32_t(std::lround(double(buf.diffuseHeight) * double(in.targetW) /
+                                                       double(buf.diffuseWidth))));
+        const uint32_t sLen = std::clamp(reqStrips[k], 1u, scaledMax);
+        strips[k] = sLen;
+        EditorAiGridStripMeta &m = outLayout.cardinalStrips[k];
+        m.present = true;
+        m.edge = kCardEdges[k];
+        m.gridCell = kCardCells[k];
+        const float frac = float(sLen) / float(scaledMax);
+        if (k == 0u)
+        {
+            m.srcU0 = 1.0f - frac;
+            m.srcU1 = 1.0f;
+        }
+        else if (k == 1u)
+        {
+            m.srcU0 = 0.0f;
+            m.srcU1 = frac;
+        }
+        else if (k == 2u)
+        {
+            m.srcV0 = 1.0f - frac;
+            m.srcV1 = 1.0f;
+        }
+        else
+        {
+            m.srcV0 = 0.0f;
+            m.srcV1 = frac;
+        }
+        outLayout.activeCardinalMask |= kCardBits[k];
+    }
+
+    if (!outLayout.HasAnyStrip())
+    {
+        return false;
+    }
+    outLayout.stripL = strips[0];
+    outLayout.stripR = strips[1];
+    outLayout.stripT = strips[2];
+    outLayout.stripB = strips[3];
+    outLayout.canvasW = outLayout.stripL + in.targetW + outLayout.stripR;
+    outLayout.canvasH = outLayout.stripT + in.targetH + outLayout.stripB;
+    outLayout.targetRect = { outLayout.stripL, outLayout.stripT, in.targetW, in.targetH };
+    outLayout.cardinalStrips[0].rect = { 0u, outLayout.stripT, outLayout.stripL, in.targetH };
+    outLayout.cardinalStrips[1].rect = { outLayout.stripL + in.targetW, outLayout.stripT,
+                                         outLayout.stripR, in.targetH };
+    outLayout.cardinalStrips[2].rect = { outLayout.stripL, 0u, in.targetW, outLayout.stripT };
+    outLayout.cardinalStrips[3].rect = { outLayout.stripL, outLayout.stripT + in.targetH,
+                                         in.targetW, outLayout.stripB };
+    return true;
+}
+} // namespace
+
+bool BuildEditorGridStitchedSeamRgba(const EditorAiGridStitchInput &in,
+                                     std::vector<uint8_t> &outRgba,
+                                     EditorAiGridSeamLayout &outLayout)
+{
+    outRgba.clear();
+    outLayout = EditorAiGridSeamLayout{};
+    if (in.targetW == 0u || in.targetH == 0u ||
+        in.targetRgba.size() != size_t(in.targetW) * size_t(in.targetH) * 4u ||
+        !ResolveGridStitchedLayout(in, outLayout))
+    {
+        return false;
+    }
+
+    outRgba.assign(size_t(outLayout.canvasW) * size_t(outLayout.canvasH) * 4u, 255u);
+    for (uint32_t y = 0u; y < in.targetH; y++)
+    {
+        uint8_t *dst =
+            outRgba.data() +
+            (size_t(outLayout.stripT + y) * outLayout.canvasW + outLayout.stripL) * 4u;
+        if (in.maskCenterForBridge)
+        {
+            for (uint32_t x = 0u; x < in.targetW; x++)
+            {
+                dst[x * 4u + 0u] = 128u;
+                dst[x * 4u + 1u] = 128u;
+                dst[x * 4u + 2u] = 128u;
+                dst[x * 4u + 3u] = 255u;
+            }
+        }
+        else
+        {
+            std::memcpy(dst, in.targetRgba.data() + size_t(y) * in.targetW * 4u,
+                        size_t(in.targetW) * 4u);
+        }
+    }
+
+    for (size_t k = 0; k < 4u; k++)
+    {
+        const EditorAiGridStripMeta &m = outLayout.cardinalStrips[k];
+        if (!m.present)
+        {
+            continue;
+        }
+        const EditorAiRefTextureBuffers &nb = in.neighborGrid[size_t(m.gridCell)];
+        const float uv[4] = { m.srcU0, m.srcV0, m.srcU1, m.srcV1 };
+        BlitUvSubRectToCanvas(nb.diffuseRgba, nb.diffuseWidth, nb.diffuseHeight, m.rect, uv,
+                              in.nearestNeighbor, outLayout.canvasW, outRgba);
+    }
+
+    const GridCornerPatchSpec corners[4] = {
+        { kEditorAiGridTopLeft, { 0u, 0u, outLayout.stripL, outLayout.stripT }, 0, 2, true, true,
+          outLayout.stripL, outLayout.stripT },
+        { kEditorAiGridTopRight,
+          { outLayout.stripL + in.targetW, 0u, outLayout.stripR, outLayout.stripT }, 1, 2, false,
+          true, outLayout.stripL + in.targetW - 1u, outLayout.stripT },
+        { kEditorAiGridBottomLeft,
+          { 0u, outLayout.stripT + in.targetH, outLayout.stripL, outLayout.stripB }, 0, 3, true,
+          false, outLayout.stripL, outLayout.stripT + in.targetH - 1u },
+        { kEditorAiGridBottomRight,
+          { outLayout.stripL + in.targetW, outLayout.stripT + in.targetH, outLayout.stripR,
+            outLayout.stripB },
+          1, 3, false, false, outLayout.stripL + in.targetW - 1u,
+          outLayout.stripT + in.targetH - 1u },
+    };
+    for (const GridCornerPatchSpec &cs : corners)
+    {
+        FillGridCornerPatch(in, outLayout, cs, outRgba);
+    }
+    return true;
+}
+
+namespace
+{
+bool HasAnyCellDiffuse3(const std::array<EditorAiRefTextureBuffers, 9> &g, int c0, int c1, int c2)
+{
+    return g[size_t(c0)].HasDiffuse() || g[size_t(c1)].HasDiffuse() ||
+           g[size_t(c2)].HasDiffuse();
+}
+} // namespace
+
+bool BuildEditor3x3SeamPreviewRgba(const EditorAi3x3PreviewInput &in, std::vector<uint8_t> &outRgba,
+                                   uint32_t &outW, uint32_t &outH)
+{
+    outRgba.clear();
+    outW = 0u;
+    outH = 0u;
+    if (in.centerW == 0u || in.centerH == 0u ||
+        in.centerRgba.size() != size_t(in.centerW) * size_t(in.centerH) * 4u)
+    {
+        return false;
+    }
+    const auto &g = in.neighborGrid;
+    const bool hasL = HasAnyCellDiffuse3(g, 0, 3, 6);
+    const bool hasR = HasAnyCellDiffuse3(g, 2, 5, 8);
+    const bool hasT = HasAnyCellDiffuse3(g, 0, 1, 2);
+    const bool hasB = HasAnyCellDiffuse3(g, 6, 7, 8);
+    if (!hasL && !hasR && !hasT && !hasB)
+    {
+        return false;
+    }
+
+    const uint32_t dispX = std::max(16u, (in.centerW * 35u) / 100u);
+    const uint32_t dispY = std::max(16u, (in.centerH * 35u) / 100u);
+    const uint32_t sL = hasL ? dispX : 0u;
+    const uint32_t sR = hasR ? dispX : 0u;
+    const uint32_t sT = hasT ? dispY : 0u;
+    const uint32_t sB = hasB ? dispY : 0u;
+    outW = sL + in.centerW + sR;
+    outH = sT + in.centerH + sB;
+    outRgba.assign(size_t(outW) * size_t(outH) * 4u, 255u);
+
+    const uint32_t colX[3] = { 0u, sL, sL + in.centerW };
+    const uint32_t colW[3] = { sL, in.centerW, sR };
+    const uint32_t rowY[3] = { 0u, sT, sT + in.centerH };
+    const uint32_t rowH[3] = { sT, in.centerH, sB };
+    const float u0s[3] = { 1.0f - float(sL) / float(in.centerW), 0.0f, 0.0f };
+    const float u1s[3] = { 1.0f, 1.0f, float(sR) / float(in.centerW) };
+    const float v0s[3] = { 1.0f - float(sT) / float(in.centerH), 0.0f, 0.0f };
+    const float v1s[3] = { 1.0f, 1.0f, float(sB) / float(in.centerH) };
+
+    for (int ry = 0; ry < 3; ry++)
+    {
+        for (int cx = 0; cx < 3; cx++)
+        {
+            const EditorAiSubRect rect{ colX[cx], rowY[ry], colW[cx], rowH[ry] };
+            if (rect.w == 0u || rect.h == 0u)
+                continue;
+            const int cell = ry * 3 + cx;
+            if (cell == kEditorAiGridCenter)
+            {
+                for (uint32_t y = 0u; y < in.centerH; y++)
+                {
+                    std::memcpy(
+                        outRgba.data() + (size_t(rect.y + y) * outW + rect.x) * 4u,
+                        in.centerRgba.data() + size_t(y) * in.centerW * 4u, size_t(in.centerW) * 4u);
+                }
+                continue;
+            }
+            uint32_t mapW = 0u;
+            uint32_t mapH = 0u;
+            const std::vector<uint8_t> *mapPtr =
+                SelectNeighborMapForPreview(g[size_t(cell)], in.mapKind, mapW, mapH);
+            if (mapPtr != nullptr)
+            {
+                const float uv[4] = { u0s[cx], v0s[ry], u1s[cx], v1s[ry] };
+                BlitUvSubRectToCanvas(*mapPtr, mapW, mapH, rect, uv, false, outW, outRgba);
+            }
+            else
+            {
+                FillDarkCheckerSubRect(outW, rect, g[size_t(cell)].HasDiffuse(), outRgba);
+            }
+        }
+    }
+    Draw3x3OuterMarginTicks(outW, outH, { sL, sT, in.centerW, in.centerH }, outRgba);
+    return true;
+}
+
+bool CropEditorRgbaSubRect(const std::vector<uint8_t> &srcRgba, uint32_t srcW, uint32_t srcH,
+                           const EditorAiSubRect &rect, std::vector<uint8_t> &outRgba)
+{
+    outRgba.clear();
+    if (srcW == 0u || srcH == 0u || rect.w == 0u || rect.h == 0u ||
+        rect.x + rect.w > srcW || rect.y + rect.h > srcH ||
+        srcRgba.size() != size_t(srcW) * size_t(srcH) * 4u)
+    {
+        return false;
+    }
+    outRgba.resize(size_t(rect.w) * size_t(rect.h) * 4u);
+    for (uint32_t y = 0u; y < rect.h; y++)
+    {
+        const uint8_t *srcRow = srcRgba.data() + (size_t(rect.y + y) * srcW + rect.x) * 4u;
+        uint8_t *dstRow = outRgba.data() + size_t(y) * rect.w * 4u;
+        std::memcpy(dstRow, srcRow, size_t(rect.w) * 4u);
+    }
+    return true;
+}
+
+void ExtractEditorSubRectHeight01(const std::vector<uint8_t> &rgba, uint32_t srcW, uint32_t srcH,
+                                  const float uvRect[4], uint32_t dstW, uint32_t dstH,
+                                  std::vector<float> &outField)
+{
+    outField.clear();
+    if (srcW == 0u || srcH == 0u || dstW == 0u || dstH == 0u || uvRect == nullptr ||
+        rgba.size() != size_t(srcW) * size_t(srcH) * 4u)
+    {
+        return;
+    }
+    outField.resize(size_t(dstW) * size_t(dstH));
+    for (uint32_t y = 0u; y < dstH; y++)
+    {
+        const float v = uvRect[1] + (float(y) + 0.5f) / float(dstH) * (uvRect[3] - uvRect[1]);
+        for (uint32_t x = 0u; x < dstW; x++)
+        {
+            const float u = uvRect[0] + (float(x) + 0.5f) / float(dstW) * (uvRect[2] - uvRect[0]);
+            float sample[4] = {};
+            SampleRgbaBilinear(rgba.data(), srcW, srcH, u, v, sample);
+            outField[size_t(y) * dstW + x] =
+                (0.2126f * sample[0] + 0.7152f * sample[1] + 0.0722f * sample[2]) / 255.0f;
+        }
+    }
+}
+
+void ExtractEditorSubRectRgba(const std::vector<uint8_t> &rgba, uint32_t srcW, uint32_t srcH,
+                              const float uvRect[4], uint32_t dstW, uint32_t dstH,
+                              std::vector<uint8_t> &outRgba)
+{
+    outRgba.clear();
+    if (srcW == 0u || srcH == 0u || dstW == 0u || dstH == 0u || uvRect == nullptr ||
+        rgba.size() != size_t(srcW) * size_t(srcH) * 4u)
+    {
+        return;
+    }
+    outRgba.resize(size_t(dstW) * size_t(dstH) * 4u);
+    for (uint32_t y = 0u; y < dstH; y++)
+    {
+        const float v = uvRect[1] + (float(y) + 0.5f) / float(dstH) * (uvRect[3] - uvRect[1]);
+        for (uint32_t x = 0u; x < dstW; x++)
+        {
+            const float u = uvRect[0] + (float(x) + 0.5f) / float(dstW) * (uvRect[2] - uvRect[0]);
+            float sample[4] = {};
+            SampleRgbaBilinear(rgba.data(), srcW, srcH, u, v, sample);
+            uint8_t *dst = outRgba.data() + (size_t(y) * dstW + x) * 4u;
+            for (int c = 0; c < 4; c++)
+            {
+                dst[c] = uint8_t(std::clamp(std::lround(sample[c]), 0l, 255l));
+            }
+        }
+    }
+}
+
+void ExtractEditorRefSeamBorderHeight(const std::vector<uint8_t> &refHeightRgba, uint32_t refW,
+                                      uint32_t refH, EditorAiReferenceEdge edge,
+                                      uint32_t targetBorderLen, std::vector<float> &outBorder)
+{
+    outBorder.clear();
+    if (edge == EditorAiReferenceEdge::None || refW == 0u || refH == 0u || targetBorderLen == 0u ||
+        refHeightRgba.size() != size_t(refW) * size_t(refH) * 4u)
+    {
+        return;
+    }
+    outBorder.resize(targetBorderLen);
+    for (uint32_t i = 0u; i < targetBorderLen; i++)
+    {
+        const float t = (float(i) + 0.5f) / float(targetBorderLen);
+        float u = t;
+        float v = t;
+        if (edge == EditorAiReferenceEdge::Left)
+            u = (float(refW) - 0.5f) / float(refW);
+        else if (edge == EditorAiReferenceEdge::Right)
+            u = 0.5f / float(refW);
+        else if (edge == EditorAiReferenceEdge::Top)
+            v = (float(refH) - 0.5f) / float(refH);
+        else
+            v = 0.5f / float(refH);
+        float sample[4] = {};
+        SampleRgbaBilinear(refHeightRgba.data(), refW, refH, u, v, sample);
+        outBorder[i] =
+            (0.2126f * sample[0] + 0.7152f * sample[1] + 0.0722f * sample[2]) / 255.0f;
+    }
+}
+
+void ExtractEditorRefStripSeamBorderHeight(const std::vector<float> &refStripField, uint32_t stripW,
+                                           uint32_t stripH, EditorAiReferenceEdge edge,
+                                           std::vector<float> &outBorder)
+{
+    outBorder.clear();
+    if (edge == EditorAiReferenceEdge::None || stripW == 0u || stripH == 0u ||
+        refStripField.size() != size_t(stripW) * size_t(stripH))
+    {
+        return;
+    }
+    if (edge == EditorAiReferenceEdge::Left || edge == EditorAiReferenceEdge::Right)
+    {
+        const uint32_t sx = (edge == EditorAiReferenceEdge::Left) ? (stripW - 1u) : 0u;
+        outBorder.resize(stripH);
+        for (uint32_t y = 0u; y < stripH; y++)
+        {
+            outBorder[y] = refStripField[size_t(y) * stripW + sx];
+        }
+        return;
+    }
+    const uint32_t sy = (edge == EditorAiReferenceEdge::Top) ? (stripH - 1u) : 0u;
+    outBorder.assign(refStripField.data() + size_t(sy) * stripW,
+                     refStripField.data() + size_t(sy) * stripW + stripW);
+}
+
+EditorAiToneCalibration FitEditorScalarCalibration(const std::vector<float> &predField,
+                                                   const std::vector<float> &refField,
+                                                   uint32_t width, uint32_t height,
+                                                   EditorAiReferenceEdge seamEdge)
+{
+    EditorAiToneCalibration calib;
+    if (predField.empty() || refField.empty())
+    {
+        return calib;
+    }
+    float meanPred = 0.0f;
+    float stdPred = 0.0f;
+    float meanRef = 0.0f;
+    float stdRef = 0.0f;
+    ComputeFieldMeanAndStd(predField, meanPred, stdPred);
+    ComputeFieldMeanAndStd(refField, meanRef, stdRef);
+
+    calib.gain =
+        (stdPred > 0.015f && stdRef > 0.015f) ? std::clamp(stdRef / stdPred, 0.35f, 2.8f) : 1.0f;
+    calib.bias = meanRef - calib.gain * meanPred;
+    if (seamEdge != EditorAiReferenceEdge::None && width > 0u && height > 0u &&
+        predField.size() == size_t(width) * size_t(height) &&
+        refField.size() == size_t(width) * size_t(height))
+    {
+        const float residual =
+            ComputeSeamBandResidual(predField, refField, width, height, seamEdge, calib.gain, calib.bias);
+        calib.bias += std::clamp(residual, -0.15f, 0.15f);
+    }
+    calib.valid = true;
+    return calib;
+}
+
+EditorAiToneCalibration FitEditorMultiStripCalibration(
+    const std::vector<EditorAiCalibrationSamplePair> &pairs)
+{
+    EditorAiToneCalibration calib;
+    size_t totalPixels = 0u;
+    for (const EditorAiCalibrationSamplePair &p : pairs)
+    {
+        if (p.predField != nullptr && p.refField != nullptr && !p.predField->empty() &&
+            p.predField->size() == p.refField->size())
+        {
+            totalPixels += p.predField->size();
+        }
+    }
+    if (totalPixels == 0u)
+    {
+        return calib;
+    }
+
+    std::vector<float> pooledPred;
+    std::vector<float> pooledRef;
+    pooledPred.reserve(totalPixels);
+    pooledRef.reserve(totalPixels);
+    for (const EditorAiCalibrationSamplePair &p : pairs)
+    {
+        if (p.predField != nullptr && p.refField != nullptr && !p.predField->empty() &&
+            p.predField->size() == p.refField->size())
+        {
+            pooledPred.insert(pooledPred.end(), p.predField->begin(), p.predField->end());
+            pooledRef.insert(pooledRef.end(), p.refField->begin(), p.refField->end());
+        }
+    }
+
+    float meanPred = 0.0f;
+    float stdPred = 0.0f;
+    float meanRef = 0.0f;
+    float stdRef = 0.0f;
+    ComputeFieldMeanAndStd(pooledPred, meanPred, stdPred);
+    ComputeFieldMeanAndStd(pooledRef, meanRef, stdRef);
+
+    calib.gain =
+        (stdPred > 0.015f && stdRef > 0.015f) ? std::clamp(stdRef / stdPred, 0.35f, 2.8f) : 1.0f;
+    calib.bias = meanRef - calib.gain * meanPred;
+
+    double seamResidualSum = 0.0;
+    size_t seamResidualCount = 0u;
+    for (const EditorAiCalibrationSamplePair &p : pairs)
+    {
+        if (p.seamEdge == EditorAiReferenceEdge::None || p.predField == nullptr ||
+            p.refField == nullptr || p.width == 0u || p.height == 0u ||
+            p.predField->size() != size_t(p.width) * size_t(p.height) ||
+            p.refField->size() != size_t(p.width) * size_t(p.height))
+        {
+            continue;
+        }
+        seamResidualSum += double(ComputeSeamBandResidual(
+            *p.predField, *p.refField, p.width, p.height, p.seamEdge, calib.gain, calib.bias));
+        seamResidualCount++;
+    }
+    if (seamResidualCount > 0u)
+    {
+        const float avgRes = float(seamResidualSum / double(seamResidualCount));
+        calib.bias += std::clamp(avgRes, -0.15f, 0.15f);
+    }
+    calib.valid = true;
+    return calib;
+}
+
+void ApplyEditorToneCalibrationToField(const EditorAiToneCalibration &calib, std::vector<float> &field)
+{
+    if (!calib.valid)
+    {
+        return;
+    }
+    for (float &v : field)
+    {
+        v = std::clamp(calib.gain * v + calib.bias, 0.0f, 1.0f);
+    }
 }
 
 const char *EditorAiProviderId(EditorAiProvider provider)
@@ -2327,13 +3688,15 @@ void HealVerticalSeamBand(std::vector<float> &heightMap, uint32_t width, uint32_
     }
 }
 
-void HealEditorHeightPeriodicSeams(std::vector<float> &heightMap, uint32_t width, uint32_t height)
+void HealEditorHeightPeriodicSeamsAxes(std::vector<float> &heightMap, uint32_t width,
+                                       uint32_t height, bool wrapX, bool wrapY)
 {
-    if (width < 2u || height < 2u || heightMap.size() != size_t(width) * size_t(height))
+    if ((!wrapX && !wrapY) || width < 2u || height < 2u ||
+        heightMap.size() != size_t(width) * size_t(height))
     {
         return;
     }
-    if (width > 8u)
+    if (wrapX && width > 8u)
     {
         for (uint32_t y = 0u; y < height; y++)
         {
@@ -2344,7 +3707,7 @@ void HealEditorHeightPeriodicSeams(std::vector<float> &heightMap, uint32_t width
             row[width - 2u] = 0.5f * (row[width - 3u] + row[width - 4u]);
         }
     }
-    if (height > 8u)
+    if (wrapY && height > 8u)
     {
         for (uint32_t x = 0u; x < width; x++)
         {
@@ -2359,20 +3722,34 @@ void HealEditorHeightPeriodicSeams(std::vector<float> &heightMap, uint32_t width
         }
     }
 
-    const uint32_t rx = std::min(width / 2u, std::max(2u, uint32_t(std::lround(double(width) * 0.05))));
-    const uint32_t ry =
-        std::min(height / 2u, std::max(2u, uint32_t(std::lround(double(height) * 0.05))));
-    HealHorizontalSeamBand(heightMap, width, height, rx);
-    HealVerticalSeamBand(heightMap, width, height, ry);
+    if (wrapX)
+    {
+        const uint32_t rx =
+            std::min(width / 2u, std::max(2u, uint32_t(std::lround(double(width) * 0.05))));
+        HealHorizontalSeamBand(heightMap, width, height, rx);
+    }
+    if (wrapY)
+    {
+        const uint32_t ry =
+            std::min(height / 2u, std::max(2u, uint32_t(std::lround(double(height) * 0.05))));
+        HealVerticalSeamBand(heightMap, width, height, ry);
+    }
     for (float &v : heightMap)
     {
         v = std::clamp(v, 0.0f, 1.0f);
     }
 }
 
-void ExtractEditorPbrFusionHeight(const EditorAiTensorNchw &pred, const EditorAiLotusPrep &prep,
-                                  uint32_t dstW, uint32_t dstH, std::vector<float> &outHeight,
-                                  bool healSeamless)
+void HealEditorHeightPeriodicSeams(std::vector<float> &heightMap, uint32_t width, uint32_t height)
+{
+    HealEditorHeightPeriodicSeamsAxes(heightMap, width, height, true, true);
+}
+
+namespace
+{
+void ExtractPbrFusionHeightCore(const EditorAiTensorNchw &pred, const EditorAiLotusPrep &prep,
+                                uint32_t dstW, uint32_t dstH, bool healSeamless,
+                                std::vector<float> &outHeight)
 {
     outHeight.clear();
     if (pred.channels < 3 || pred.height <= 0 || pred.width <= 0 || prep.fitW == 0u ||
@@ -2416,12 +3793,27 @@ void ExtractEditorPbrFusionHeight(const EditorAiTensorNchw &pred, const EditorAi
         ResampleHeightBilinear(cropped, prep.fitW, prep.fitH, dstW, dstH,
                                prep.halo > 0u || healed, outHeight);
     }
+}
+
+void ExtractPbrFusionHeightUnnormalized(const EditorAiTensorNchw &pred, const EditorAiLotusPrep &prep,
+                                        uint32_t dstW, uint32_t dstH,
+                                        std::vector<float> &outHeight)
+{
+    ExtractPbrFusionHeightCore(pred, prep, dstW, dstH, false, outHeight);
+}
+} // namespace
+
+void ExtractEditorPbrFusionHeight(const EditorAiTensorNchw &pred, const EditorAiLotusPrep &prep,
+                                  uint32_t dstW, uint32_t dstH, std::vector<float> &outHeight,
+                                  bool healSeamless)
+{
+    ExtractPbrFusionHeightCore(pred, prep, dstW, dstH, healSeamless, outHeight);
     NormalizePercentile01(outHeight);
 }
 
-void ApplyEditorHeightBilateralSmooth(const std::vector<float> &srcHeight, uint32_t width,
-                                      uint32_t height, float smoothStrength, bool seamless,
-                                      std::vector<float> &outHeight)
+void ApplyEditorHeightBilateralSmoothAxes(const std::vector<float> &srcHeight, uint32_t width,
+                                          uint32_t height, float smoothStrength, bool wrapX,
+                                          bool wrapY, std::vector<float> &outHeight)
 {
     const size_t pixels = size_t(width) * size_t(height);
     if (width == 0u || height == 0u || srcHeight.size() != pixels)
@@ -2437,8 +3829,8 @@ void ApplyEditorHeightBilateralSmooth(const std::vector<float> &srcHeight, uint3
     }
 
     const BilateralKernelTables tbl = BuildBilateralKernel(clamped);
-    const std::vector<uint32_t> xMap = BuildBilateralCoordMap(width, tbl.radius, seamless);
-    const std::vector<uint32_t> yMap = BuildBilateralCoordMap(height, tbl.radius, seamless);
+    const std::vector<uint32_t> xMap = BuildBilateralCoordMap(width, tbl.radius, wrapX);
+    const std::vector<uint32_t> yMap = BuildBilateralCoordMap(height, tbl.radius, wrapY);
 
     outHeight.resize(pixels);
     for (uint32_t y = 0u; y < height; y++)
@@ -2451,9 +3843,17 @@ void ApplyEditorHeightBilateralSmooth(const std::vector<float> &srcHeight, uint3
     }
 }
 
-void ComputeMacroDiffuseLuminance(const std::vector<uint8_t> &diffuseRgba, uint32_t width,
-                                  uint32_t height, bool seamless,
-                                  std::vector<float> &outMacroLuma)
+void ApplyEditorHeightBilateralSmooth(const std::vector<float> &srcHeight, uint32_t width,
+                                      uint32_t height, float smoothStrength, bool seamless,
+                                      std::vector<float> &outHeight)
+{
+    ApplyEditorHeightBilateralSmoothAxes(srcHeight, width, height, smoothStrength, seamless,
+                                         seamless, outHeight);
+}
+
+void ComputeMacroDiffuseLuminanceAxes(const std::vector<uint8_t> &diffuseRgba, uint32_t width,
+                                      uint32_t height, bool wrapX, bool wrapY,
+                                      std::vector<float> &outMacroLuma)
 {
     const size_t pixels = size_t(width) * size_t(height);
     std::vector<float> rawLuma(pixels);
@@ -2466,14 +3866,15 @@ void ComputeMacroDiffuseLuminance(const std::vector<uint8_t> &diffuseRgba, uint3
     const int blurRadius =
         std::clamp(int(std::lround(double(std::min(width, height)) / 48.0)), 2, 16);
     std::vector<float> pass1;
-    BoxBlurScalarPass(rawLuma, width, height, blurRadius, seamless, pass1);
-    BoxBlurScalarPass(pass1, width, height, blurRadius, seamless, outMacroLuma);
+    BoxBlurScalarPassAxes(rawLuma, width, height, blurRadius, wrapX, wrapY, pass1);
+    BoxBlurScalarPassAxes(pass1, width, height, blurRadius, wrapX, wrapY, outMacroLuma);
 }
 
-void ApplyEditorHeightIntensityBlend(const std::vector<float> &heightMap,
-                                     const std::vector<uint8_t> &diffuseRgba, uint32_t width,
-                                     uint32_t height, float intensityBlend,
-                                     std::vector<float> &outHeight, bool seamless)
+void ApplyEditorHeightIntensityBlendConfigured(const std::vector<float> &heightMap,
+                                               const std::vector<uint8_t> &diffuseRgba,
+                                               uint32_t width, uint32_t height,
+                                               const EditorAiIntensityBlendParams &params,
+                                               std::vector<float> &outHeight)
 {
     const size_t pixels = size_t(width) * size_t(height);
     if (width == 0u || height == 0u || heightMap.size() != pixels ||
@@ -2483,7 +3884,7 @@ void ApplyEditorHeightIntensityBlend(const std::vector<float> &heightMap,
         return;
     }
 
-    const float blend = std::clamp(intensityBlend, 0.0f, 0.6f);
+    const float blend = std::clamp(params.intensityBlend, 0.0f, 0.6f);
     if (!(blend > 1e-4f))
     {
         outHeight = heightMap;
@@ -2491,7 +3892,8 @@ void ApplyEditorHeightIntensityBlend(const std::vector<float> &heightMap,
     }
 
     std::vector<float> macroLuma;
-    ComputeMacroDiffuseLuminance(diffuseRgba, width, height, seamless, macroLuma);
+    ComputeMacroDiffuseLuminanceAxes(diffuseRgba, width, height, params.wrapX, params.wrapY,
+                                     macroLuma);
 
     std::vector<float> sorted = macroLuma;
     std::sort(sorted.begin(), sorted.end());
@@ -2512,9 +3914,22 @@ void ApplyEditorHeightIntensityBlend(const std::vector<float> &heightMap,
     {
         const float baseH = std::clamp(heightMap[i], 0.0f, 1.0f);
         const float macroNorm = std::clamp((macroLuma[i] - lo) * invSpan, 0.0f, 1.0f);
-        outHeight[i] = (1.0f - effBlend) * baseH + effBlend * macroNorm;
+        outHeight[i] = std::clamp((1.0f - effBlend) * baseH + effBlend * macroNorm, 0.0f, 1.0f);
     }
-    NormalizePercentile01(outHeight);
+    if (!params.preserveScale)
+    {
+        NormalizePercentile01(outHeight);
+    }
+}
+
+void ApplyEditorHeightIntensityBlend(const std::vector<float> &heightMap,
+                                     const std::vector<uint8_t> &diffuseRgba, uint32_t width,
+                                     uint32_t height, float intensityBlend,
+                                     std::vector<float> &outHeight, bool seamless)
+{
+    const EditorAiIntensityBlendParams cfg{ intensityBlend, seamless, seamless, false };
+    ApplyEditorHeightIntensityBlendConfigured(heightMap, diffuseRgba, width, height, cfg,
+                                              outHeight);
 }
 
 void BuildEditorAdjustedHeightFieldAndRgba(const std::vector<float> &smoothedHeight,
@@ -2568,6 +3983,58 @@ bool DispatchAiPredictionBackend(const EditorAiInferenceRequest &activeReq,
 }
 } // namespace
 
+namespace
+{
+void SynthesizeGlossForInferenceResult(const EditorAiInferenceRequest &normReq,
+                                       EditorAiInferenceResult &res)
+{
+    std::vector<std::vector<uint8_t>> stripDiffuses;
+    std::vector<size_t> stripCardinalIndices;
+    for (size_t k = 0; k < 4u; k++)
+    {
+        const EditorAiStripOutput &st = res.refStrips[k];
+        if (!st.present || st.width == 0u || st.height == 0u ||
+            st.heightField.size() != size_t(st.width) * size_t(st.height) || st.gridCell < 0 ||
+            st.gridCell >= 9 || !normReq.neighborGrid[size_t(st.gridCell)].HasDiffuse())
+        {
+            continue;
+        }
+        const EditorAiRefTextureBuffers &nb = normReq.neighborGrid[size_t(st.gridCell)];
+        const float uvRect[4] = { st.cropU0, st.cropV0, st.cropU1, st.cropV1 };
+        stripDiffuses.emplace_back();
+        ExtractEditorSubRectRgba(nb.diffuseRgba, nb.diffuseWidth, nb.diffuseHeight, uvRect,
+                                 st.width, st.height, stripDiffuses.back());
+        stripCardinalIndices.push_back(k);
+    }
+
+    if (stripCardinalIndices.empty())
+    {
+        SynthesizeEditorGlossFromDiffuseAndHeight(normReq.diffuseRgba, res.rawHeight, normReq.width,
+                                                  normReq.height, res.rawColorRgba);
+        return;
+    }
+
+    std::vector<EditorAiGlossStripSlice> stripSlices;
+    stripSlices.reserve(stripCardinalIndices.size());
+    for (size_t idx = 0; idx < stripCardinalIndices.size(); idx++)
+    {
+        const EditorAiStripOutput &st = res.refStrips[stripCardinalIndices[idx]];
+        stripSlices.push_back({ &stripDiffuses[idx], &st.heightField, st.width, st.height });
+    }
+    const EditorAiGlossStripSlice targetSlice{
+        &normReq.diffuseRgba, &res.rawHeight, normReq.width, normReq.height
+    };
+    std::vector<std::vector<uint8_t>> stripGlosses;
+    SynthesizeEditorGlossGroupFromDiffuseAndHeight(targetSlice, stripSlices, res.rawColorRgba,
+                                                   stripGlosses);
+    for (size_t idx = 0; idx < stripCardinalIndices.size() && idx < stripGlosses.size(); idx++)
+    {
+        res.refStrips[stripCardinalIndices[idx]].colorRgba = std::move(stripGlosses[idx]);
+    }
+    MirrorFirstActiveStripToLegacyResult(res);
+}
+} // namespace
+
 EditorAiInferenceResult RunEditorAiTextureInference(const EditorAiInferenceRequest &req,
                                                     const std::atomic<bool> *cancelRequested)
 {
@@ -2589,12 +4056,15 @@ EditorAiInferenceResult RunEditorAiTextureInference(const EditorAiInferenceReque
         return res;
     }
 
-    if (req.provider == EditorAiProvider::GeminiApi && req.mapKind != EditorAiMapKind::Delight)
+    EditorAiInferenceRequest normReq = req;
+    PopulateEditorAiLegacyRefIntoGrid(normReq);
+
+    if (normReq.provider == EditorAiProvider::GeminiApi && normReq.mapKind != EditorAiMapKind::Delight)
     {
-        return RunEditorAiGeminiInference(req, cancelRequested);
+        return RunEditorAiGeminiInference(normReq, cancelRequested);
     }
 
-    const std::filesystem::path workerExe = FindEditorAiWorkerExecutable(req.exeDir);
+    const std::filesystem::path workerExe = FindEditorAiWorkerExecutable(normReq.exeDir);
     if (workerExe.empty())
     {
         res.errorMessage = "AI inference worker missing (expected quakeray_ai_worker next to "
@@ -2603,22 +4073,22 @@ EditorAiInferenceResult RunEditorAiTextureInference(const EditorAiInferenceReque
     }
 
     const std::filesystem::path modelPath =
-        ResolveEditorAiModelPath(req.backend, req.exeDir, req.modelsDir);
+        ResolveEditorAiModelPath(normReq.backend, normReq.exeDir, normReq.modelsDir);
     if (modelPath.empty())
     {
         res.errorMessage = std::string("Missing GGUF model: ") +
-                           EditorAiBackendModelFilename(req.backend) + " in " +
+                           EditorAiBackendModelFilename(normReq.backend) + " in " +
                            DefaultEditorAiModelsDir().string();
         return res;
     }
 
     EditorAiInferenceRequest preparedStorage;
     const bool skipPrep =
-        req.backend == EditorAiBackend::StableDelight ||
-        req.backend == EditorAiBackend::RealPlksrPbrify ||
-        req.mapKind == EditorAiMapKind::Delight || req.mapKind == EditorAiMapKind::Upscale;
+        normReq.backend == EditorAiBackend::StableDelight ||
+        normReq.backend == EditorAiBackend::RealPlksrPbrify ||
+        normReq.mapKind == EditorAiMapKind::Delight || normReq.mapKind == EditorAiMapKind::Upscale;
     const EditorAiInferenceRequest &activeReq =
-        skipPrep ? req : SelectPreparedAiRequest(req, preparedStorage);
+        skipPrep ? normReq : SelectPreparedAiRequest(normReq, preparedStorage);
 
     res.ok =
         DispatchAiPredictionBackend(activeReq, workerExe, modelPath, cancelRequested, res);
@@ -2626,17 +4096,14 @@ EditorAiInferenceResult RunEditorAiTextureInference(const EditorAiInferenceReque
     {
         return res;
     }
-
     if (res.outputWidth == 0u || res.outputHeight == 0u)
     {
-        res.outputWidth = req.width;
-        res.outputHeight = req.height;
+        res.outputWidth = normReq.width;
+        res.outputHeight = normReq.height;
     }
-
-    if (req.mapKind == EditorAiMapKind::Gloss)
+    if (normReq.mapKind == EditorAiMapKind::Gloss)
     {
-        SynthesizeEditorGlossFromDiffuseAndHeight(req.diffuseRgba, res.rawHeight, req.width,
-                                                  req.height, res.rawColorRgba);
+        SynthesizeGlossForInferenceResult(normReq, res);
     }
     return res;
 }
@@ -2713,6 +4180,54 @@ void ResizeEditorRgbaBilinear(const std::vector<uint8_t> &srcRgba, uint32_t srcW
     }
 }
 
+namespace
+{
+void ResolveEffectiveNormalBorders(const EditorAiNormalParams &params, uint32_t width,
+                                 uint32_t height, EditorAiSeamBorders &outBorders,
+                                 uint8_t &outCardinalMask)
+{
+    outBorders = params.seamBorders;
+    if (!outBorders.hasLeft && !outBorders.hasRight && !outBorders.hasTop &&
+        !outBorders.hasBottom && params.referenceEdge != EditorAiReferenceEdge::None &&
+        !params.refSeamBorderHeight.empty())
+    {
+        if (params.referenceEdge == EditorAiReferenceEdge::Left &&
+            params.refSeamBorderHeight.size() == height)
+        {
+            outBorders.hasLeft = true;
+            outBorders.left = params.refSeamBorderHeight;
+        }
+        else if (params.referenceEdge == EditorAiReferenceEdge::Right &&
+                 params.refSeamBorderHeight.size() == height)
+        {
+            outBorders.hasRight = true;
+            outBorders.right = params.refSeamBorderHeight;
+        }
+        else if (params.referenceEdge == EditorAiReferenceEdge::Top &&
+                 params.refSeamBorderHeight.size() == width)
+        {
+            outBorders.hasTop = true;
+            outBorders.top = params.refSeamBorderHeight;
+        }
+        else if (params.referenceEdge == EditorAiReferenceEdge::Bottom &&
+                 params.refSeamBorderHeight.size() == width)
+        {
+            outBorders.hasBottom = true;
+            outBorders.bottom = params.refSeamBorderHeight;
+        }
+    }
+    outCardinalMask = 0u;
+    if (outBorders.hasLeft || params.referenceEdge == EditorAiReferenceEdge::Left)
+        outCardinalMask |= kEditorAiCardinalLeft;
+    if (outBorders.hasRight || params.referenceEdge == EditorAiReferenceEdge::Right)
+        outCardinalMask |= kEditorAiCardinalRight;
+    if (outBorders.hasTop || params.referenceEdge == EditorAiReferenceEdge::Top)
+        outCardinalMask |= kEditorAiCardinalTop;
+    if (outBorders.hasBottom || params.referenceEdge == EditorAiReferenceEdge::Bottom)
+        outCardinalMask |= kEditorAiCardinalBottom;
+}
+} // namespace
+
 void BuildEditorNormalMapFromHeight(const std::vector<float> &heightMap, uint32_t width,
                                     uint32_t height, const std::vector<uint8_t> *diffuseRgba,
                                     const EditorAiNormalParams &params,
@@ -2734,9 +4249,16 @@ void BuildEditorNormalMapFromHeight(const std::vector<float> &heightMap, uint32_
     AddDiffuseMicroDetailField(width, height, diffuseRgba, params, field);
     outNormalRgba.resize(pixels * 4u);
 
+    EditorAiSeamBorders effectiveBorders;
+    uint8_t cardinalMask = 0u;
+    ResolveEffectiveNormalBorders(params, width, height, effectiveBorders, cardinalMask);
+    bool wrapX = params.seamless;
+    bool wrapY = params.seamless;
+    ResolveEditorAiSeamlessAxesMask(params.seamless, cardinalMask, wrapX, wrapY);
+
     const float scale = 4.0f * std::clamp(params.strength, 0.05f, 6.0f);
     const float ySign = params.invertY ? 1.0f : -1.0f;
-    const ScalarFieldView fieldView{ field, width, height, params.seamless };
+    const ScalarFieldView fieldView{ field, width, height, wrapX, wrapY, &effectiveBorders };
     for (int y = 0; y < int(height); y++)
     {
         for (int x = 0; x < int(width); x++)
@@ -2828,6 +4350,92 @@ void SynthesizeEditorGlossFromDiffuseAndHeight(const std::vector<uint8_t> &diffu
     SynthesizeGlossFromDiffuseAndHeight(diffuseRgba, height, width, heightPx, outGlossRgba);
 }
 
+void SynthesizeEditorGlossPairFromDiffuseAndHeight(const EditorAiGlossPairInput &in,
+                                                   std::vector<uint8_t> &outTargetGlossRgba,
+                                                   std::vector<uint8_t> &outRefGlossRgba)
+{
+    outTargetGlossRgba.clear();
+    outRefGlossRgba.clear();
+    const size_t targetPx = size_t(in.targetW) * size_t(in.targetH);
+    const size_t refPx = size_t(in.refW) * size_t(in.refH);
+    if (targetPx == 0u || in.targetDiffuseRgba.size() < targetPx * 4u)
+    {
+        return;
+    }
+    if (refPx == 0u || in.refStripDiffuseRgba.size() < refPx * 4u)
+    {
+        SynthesizeGlossFromDiffuseAndHeight(in.targetDiffuseRgba, in.targetHeight, in.targetW,
+                                            in.targetH, outTargetGlossRgba);
+        return;
+    }
+
+    std::vector<float> rawTarget;
+    std::vector<float> rawRef;
+    ComputeRawGlossValues(in.targetDiffuseRgba, in.targetHeight, in.targetW, in.targetH, rawTarget);
+    ComputeRawGlossValues(in.refStripDiffuseRgba, in.refStripHeight, in.refW, in.refH, rawRef);
+
+    std::vector<float> combined;
+    combined.reserve(rawTarget.size() + rawRef.size());
+    combined.insert(combined.end(), rawTarget.begin(), rawTarget.end());
+    combined.insert(combined.end(), rawRef.begin(), rawRef.end());
+
+    float pLo = 0.0f;
+    float span = 0.0f;
+    float normStrength = 0.0f;
+    ComputeGlossRangeStats(combined, pLo, span, normStrength);
+    EncodeGlossRgbaFromRaw(rawTarget, pLo, span, normStrength, outTargetGlossRgba);
+    EncodeGlossRgbaFromRaw(rawRef, pLo, span, normStrength, outRefGlossRgba);
+}
+
+void SynthesizeEditorGlossGroupFromDiffuseAndHeight(const EditorAiGlossStripSlice &target,
+                                                    const std::vector<EditorAiGlossStripSlice> &strips,
+                                                    std::vector<uint8_t> &outTargetGloss,
+                                                    std::vector<std::vector<uint8_t>> &outStripGlosses)
+{
+    outTargetGloss.clear();
+    outStripGlosses.clear();
+    const size_t targetPx = size_t(target.width) * size_t(target.heightPx);
+    if (targetPx == 0u || target.diffuseRgba == nullptr || target.height == nullptr ||
+        target.diffuseRgba->size() < targetPx * 4u)
+    {
+        return;
+    }
+
+    std::vector<float> rawTarget;
+    ComputeRawGlossValues(*target.diffuseRgba, *target.height, target.width, target.heightPx,
+                          rawTarget);
+    std::vector<float> combined = rawTarget;
+
+    std::vector<std::vector<float>> rawStrips(strips.size());
+    for (size_t k = 0; k < strips.size(); k++)
+    {
+        const EditorAiGlossStripSlice &s = strips[k];
+        const size_t spx = size_t(s.width) * size_t(s.heightPx);
+        if (spx == 0u || s.diffuseRgba == nullptr || s.height == nullptr ||
+            s.diffuseRgba->size() < spx * 4u)
+        {
+            continue;
+        }
+        ComputeRawGlossValues(*s.diffuseRgba, *s.height, s.width, s.heightPx, rawStrips[k]);
+        combined.insert(combined.end(), rawStrips[k].begin(), rawStrips[k].end());
+    }
+
+    float pLo = 0.0f;
+    float span = 0.0f;
+    float normStrength = 0.0f;
+    ComputeGlossRangeStats(combined, pLo, span, normStrength);
+    EncodeGlossRgbaFromRaw(rawTarget, pLo, span, normStrength, outTargetGloss);
+
+    outStripGlosses.resize(strips.size());
+    for (size_t k = 0; k < strips.size(); k++)
+    {
+        if (!rawStrips[k].empty())
+        {
+            EncodeGlossRgbaFromRaw(rawStrips[k], pLo, span, normStrength, outStripGlosses[k]);
+        }
+    }
+}
+
 void ApplyEditorGlossAdjustments(const std::vector<uint8_t> &rawRgba, uint32_t width,
                                  uint32_t height, const EditorAiToneParams &tone,
                                  std::vector<uint8_t> &outGlossRgba)
@@ -2837,10 +4445,10 @@ void ApplyEditorGlossAdjustments(const std::vector<uint8_t> &rawRgba, uint32_t w
     ApplyEditorGlossPostProcess(rawRgba, width, height, true, params, outGlossRgba);
 }
 
-void ApplyEditorGlossPostProcess(const std::vector<uint8_t> &rawRgba, uint32_t width,
-                                 uint32_t height, bool seamless,
-                                 const EditorAiPbrGlossParams &params,
-                                 std::vector<uint8_t> &outGlossRgba)
+void ApplyEditorGlossPostProcessAxes(const std::vector<uint8_t> &rawRgba, uint32_t width,
+                                     uint32_t height, bool wrapX, bool wrapY,
+                                     const EditorAiPbrGlossParams &params,
+                                     std::vector<uint8_t> &outGlossRgba)
 {
     const size_t pixels = size_t(width) * size_t(height);
     if (width == 0 || height == 0 || rawRgba.size() != pixels * 4u)
@@ -2857,7 +4465,8 @@ void ApplyEditorGlossPostProcess(const std::vector<uint8_t> &rawRgba, uint32_t w
     if (params.smooth > 1e-4f)
     {
         std::vector<float> smoothed;
-        ApplyEditorHeightBilateralSmooth(field, width, height, params.smooth, seamless, smoothed);
+        ApplyEditorHeightBilateralSmoothAxes(field, width, height, params.smooth, wrapX, wrapY,
+                                             smoothed);
         field = std::move(smoothed);
     }
 
@@ -2873,6 +4482,15 @@ void ApplyEditorGlossPostProcess(const std::vector<uint8_t> &rawRgba, uint32_t w
         outGlossRgba[i * 4u + 2u] = v;
         outGlossRgba[i * 4u + 3u] = 255u;
     }
+}
+
+void ApplyEditorGlossPostProcess(const std::vector<uint8_t> &rawRgba, uint32_t width,
+                                 uint32_t height, bool seamless,
+                                 const EditorAiPbrGlossParams &params,
+                                 std::vector<uint8_t> &outGlossRgba)
+{
+    ApplyEditorGlossPostProcessAxes(rawRgba, width, height, seamless, seamless, params,
+                                    outGlossRgba);
 }
 
 void BuildEditorGlossSpecularPreviewRgba(const std::vector<uint8_t> &diffuseRgba,

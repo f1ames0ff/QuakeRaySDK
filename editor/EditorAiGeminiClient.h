@@ -60,6 +60,24 @@ const std::vector<EditorAiPromptPreset> &GetEditorAiPromptPresets();
 const std::vector<std::string> &GetEditorAiGeminiModelPresets();
 std::string SanitizeGeminiModelId(std::string_view modelId);
 std::string SelectGeminiAspectRatio(uint32_t width, uint32_t height);
+struct EditorAiGridStripRequest
+{
+    uint32_t workW = 0;
+    uint32_t workH = 0;
+    bool hasLeft = false;
+    bool hasRight = false;
+    bool hasTop = false;
+    bool hasBottom = false;
+    uint32_t maxLeft = 0;
+    uint32_t maxRight = 0;
+    uint32_t maxTop = 0;
+    uint32_t maxBottom = 0;
+};
+
+uint32_t SelectGeminiStitchedStripSize(uint32_t workW, uint32_t workH, uint32_t refScaledW,
+                                       uint32_t refScaledH, EditorAiReferenceEdge edge);
+void SelectGeminiGridStripSizes(const EditorAiGridStripRequest &in, uint32_t &outStripL,
+                                uint32_t &outStripR, uint32_t &outStripT, uint32_t &outStripB);
 
 bool EncodeEditorRgbPng(uint32_t width, uint32_t height, const std::vector<uint8_t> &rgba,
                         std::vector<uint8_t> &outPng);
@@ -70,6 +88,10 @@ std::string BuildGeminiPbrPrompt(const EditorAiInferenceRequest &req);
 std::string BuildGeminiGenerateContentJson(const std::string &prompt, const std::string &pngBase64,
                                            const std::string &aspectRatio,
                                            const std::string &imageSize);
+std::string BuildGeminiGenerateContentJsonWithImages(const std::string &prompt,
+                                                     const std::vector<std::string> &pngBase64Images,
+                                                     const std::string &aspectRatio,
+                                                     const std::string &imageSize);
 bool ParseGeminiGenerateContentResponse(const std::string &responseJson,
                                         ParsedGeminiImageResponse &out);
 

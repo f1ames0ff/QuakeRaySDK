@@ -747,6 +747,8 @@ private:
     void OpenTextureBrowserForSlot(const std::string &materialName, EditorTextureSlot slot);
     void ApplyTextureBrowserSelection();
     void OpenAiTextureGeneratorDialog(int32_t materialIndex, EditorTextureSlot slot);
+    void RefreshAiReferenceMaterialBuffers(EditorAiDialogState &state);
+    QrMaterial ResolveAiCandidatePreviewMat(const std::string &matName, int32_t &loadsBudget);
     void DrawAiTextureGeneratorDialog();
     void ApplyGeneratedAiTextureToMaterial(EditorAiDialogState &state);
     void ApplyGeneratedAiAllPbrMapsToMaterial(EditorAiDialogState &state);
@@ -996,6 +998,9 @@ private:
     std::vector<TextureBrowserItem> m_textureBrowserCatalog;
     std::vector<TextureBrowserFolder> m_textureBrowserFolders;
     std::unique_ptr<EditorAiDialogState, EditorAiDialogDeleter> m_aiDialog;
+    std::vector<std::string> m_recentAiAppliedMaterials;
+    std::vector<std::string> m_sessionAiStyleRefs;
+    std::string m_sessionAiRefFilter;
     bool m_aiProviderConfigLoaded = false;
     char m_sysGeminiApiKeyBuf[256] = {};
     bool m_sysShowGeminiApiKey = false;

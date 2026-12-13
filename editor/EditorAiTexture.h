@@ -20,6 +20,7 @@
 #include "EditorAiWorkerProtocol.h"
 #include "EditorMaterial.h"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
@@ -32,6 +33,84 @@ enum class EditorAiProvider
 {
     LocalGguf = 0,
     GeminiApi = 1,
+};
+
+enum class EditorAiReferenceEdge : uint8_t
+{
+    None = 0,
+    Left = 1,
+    Right = 2,
+    Top = 3,
+    Bottom = 4,
+};
+
+inline constexpr int kEditorAiGridTopLeft = 0;
+inline constexpr int kEditorAiGridTop = 1;
+inline constexpr int kEditorAiGridTopRight = 2;
+inline constexpr int kEditorAiGridLeft = 3;
+inline constexpr int kEditorAiGridCenter = 4;
+inline constexpr int kEditorAiGridRight = 5;
+inline constexpr int kEditorAiGridBottomLeft = 6;
+inline constexpr int kEditorAiGridBottom = 7;
+inline constexpr int kEditorAiGridBottomRight = 8;
+
+inline constexpr uint8_t kEditorAiCardinalLeft = 1u << 0;
+inline constexpr uint8_t kEditorAiCardinalRight = 1u << 1;
+inline constexpr uint8_t kEditorAiCardinalTop = 1u << 2;
+inline constexpr uint8_t kEditorAiCardinalBottom = 1u << 3;
+
+struct EditorAiSubRect
+{
+    uint32_t x = 0;
+    uint32_t y = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
+};
+
+struct EditorAiSeamBorders
+{
+    bool hasLeft = false;
+    bool hasRight = false;
+    bool hasTop = false;
+    bool hasBottom = false;
+    std::vector<float> left;
+    std::vector<float> right;
+    std::vector<float> top;
+    std::vector<float> bottom;
+    bool hasCornerTL = false;
+    bool hasCornerTR = false;
+    bool hasCornerBL = false;
+    bool hasCornerBR = false;
+    float cornerTL = 0.0f;
+    float cornerTR = 0.0f;
+    float cornerBL = 0.0f;
+    float cornerBR = 0.0f;
+};
+
+struct EditorAiToneCalibration
+{
+    bool valid = false;
+    float gain = 1.0f;
+    float bias = 0.0f;
+};
+
+struct EditorAiSeamCanvasLayout
+{
+    uint32_t canvasW = 0;
+    uint32_t canvasH = 0;
+    uint32_t targetX = 0;
+    uint32_t targetY = 0;
+    uint32_t targetW = 0;
+    uint32_t targetH = 0;
+    uint32_t refX = 0;
+    uint32_t refY = 0;
+    uint32_t refW = 0;
+    uint32_t refH = 0;
+    float refU0 = 0.0f;
+    float refV0 = 0.0f;
+    float refU1 = 1.0f;
+    float refV1 = 1.0f;
+    EditorAiReferenceEdge edge = EditorAiReferenceEdge::None;
 };
 
 enum class EditorAiTextureStyle
@@ -144,6 +223,153 @@ struct EditorAiNormalParams
     bool invertHeight = false;
     bool invertY = false;
     bool seamless = true;
+    EditorAiReferenceEdge referenceEdge = EditorAiReferenceEdge::None;
+    std::vector<float> refSeamBorderHeight;
+    EditorAiSeamBorders seamBorders;
+};
+
+struct EditorAiIntensityBlendParams
+{
+    float intensityBlend = 0.0f;
+    bool wrapX = true;
+    bool wrapY = true;
+    bool preserveScale = false;
+};
+
+struct EditorAiSeamStitchInput
+{
+    const std::vector<uint8_t> &targetRgba;
+    uint32_t targetW = 0;
+    uint32_t targetH = 0;
+    const std::vector<uint8_t> &refRgba;
+    uint32_t refW = 0;
+    uint32_t refH = 0;
+    EditorAiReferenceEdge edge = EditorAiReferenceEdge::None;
+    uint32_t stripPx = 0;
+    bool nearestNeighbor = false;
+};
+
+struct EditorAiRefTextureBuffers
+{
+    std::string materialName;
+    uint32_t diffuseWidth = 0;
+    uint32_t diffuseHeight = 0;
+    std::vector<uint8_t> diffuseRgba;
+    uint32_t heightWidth = 0;
+    uint32_t heightHeight = 0;
+    std::vector<uint8_t> heightRgba;
+    uint32_t normalWidth = 0;
+    uint32_t normalHeight = 0;
+    std::vector<uint8_t> normalRgba;
+    uint32_t glossWidth = 0;
+    uint32_t glossHeight = 0;
+    std::vector<uint8_t> glossRgba;
+
+    bool HasDiffuse() const
+    {
+        return diffuseWidth > 0u && diffuseHeight > 0u &&
+               diffuseRgba.size() == size_t(diffuseWidth) * size_t(diffuseHeight) * 4u;
+    }
+    bool HasHeight() const
+    {
+        return heightWidth > 0u && heightHeight > 0u &&
+               heightRgba.size() == size_t(heightWidth) * size_t(heightHeight) * 4u;
+    }
+    bool HasNormal() const
+    {
+        return normalWidth > 0u && normalHeight > 0u &&
+               normalRgba.size() == size_t(normalWidth) * size_t(normalHeight) * 4u;
+    }
+    bool HasGloss() const
+    {
+        return glossWidth > 0u && glossHeight > 0u &&
+               glossRgba.size() == size_t(glossWidth) * size_t(glossHeight) * 4u;
+    }
+};
+
+struct EditorAiGridStripMeta
+{
+    bool present = false;
+    EditorAiSubRect rect{};
+    float srcU0 = 0.0f;
+    float srcV0 = 0.0f;
+    float srcU1 = 1.0f;
+    float srcV1 = 1.0f;
+    EditorAiReferenceEdge edge = EditorAiReferenceEdge::None;
+    int gridCell = -1;
+};
+
+struct EditorAiGridSeamLayout
+{
+    uint32_t canvasW = 0;
+    uint32_t canvasH = 0;
+    EditorAiSubRect targetRect{};
+    uint32_t stripL = 0;
+    uint32_t stripR = 0;
+    uint32_t stripT = 0;
+    uint32_t stripB = 0;
+    std::array<EditorAiGridStripMeta, 4> cardinalStrips{};
+    uint8_t activeCardinalMask = 0;
+
+    bool HasAnyStrip() const
+    {
+        return activeCardinalMask != 0u;
+    }
+};
+
+struct EditorAiGridStitchInput
+{
+    const std::vector<uint8_t> &targetRgba;
+    uint32_t targetW = 0;
+    uint32_t targetH = 0;
+    const std::array<EditorAiRefTextureBuffers, 9> &neighborGrid;
+    uint32_t stripL = 0;
+    uint32_t stripR = 0;
+    uint32_t stripT = 0;
+    uint32_t stripB = 0;
+    bool nearestNeighbor = false;
+    bool maskCenterForBridge = false;
+};
+
+struct EditorAiStripOutput
+{
+    bool present = false;
+    EditorAiReferenceEdge edge = EditorAiReferenceEdge::None;
+    int gridCell = -1;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    float cropU0 = 0.0f;
+    float cropV0 = 0.0f;
+    float cropU1 = 1.0f;
+    float cropV1 = 1.0f;
+    std::vector<float> heightField;
+    std::vector<uint8_t> colorRgba;
+};
+
+struct EditorAiCalibrationSamplePair
+{
+    const std::vector<float> *predField = nullptr;
+    const std::vector<float> *refField = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    EditorAiReferenceEdge seamEdge = EditorAiReferenceEdge::None;
+};
+
+struct EditorAiGlossStripSlice
+{
+    const std::vector<uint8_t> *diffuseRgba = nullptr;
+    const std::vector<float> *height = nullptr;
+    uint32_t width = 0;
+    uint32_t heightPx = 0;
+};
+
+struct EditorAi3x3PreviewInput
+{
+    const std::vector<uint8_t> &centerRgba;
+    uint32_t centerW = 0;
+    uint32_t centerH = 0;
+    const std::array<EditorAiRefTextureBuffers, 9> &neighborGrid;
+    EditorAiMapKind mapKind = EditorAiMapKind::Upscale;
 };
 
 struct EditorAiUpscaleInput
@@ -194,6 +420,19 @@ struct EditorAiInferenceRequest
     bool preservePixelArt = false;
     int32_t upscaleScale = 4;
     std::vector<uint8_t> diffuseRgba;
+    EditorAiReferenceEdge referenceEdge = EditorAiReferenceEdge::None;
+    uint32_t refDiffuseWidth = 0;
+    uint32_t refDiffuseHeight = 0;
+    std::vector<uint8_t> refDiffuseRgba;
+    uint32_t refHeightWidth = 0;
+    uint32_t refHeightHeight = 0;
+    std::vector<uint8_t> refHeightRgba;
+    uint32_t refGlossWidth = 0;
+    uint32_t refGlossHeight = 0;
+    std::vector<uint8_t> refGlossRgba;
+    std::array<EditorAiRefTextureBuffers, 9> neighborGrid;
+    std::vector<EditorAiRefTextureBuffers> styleRefs;
+    bool bridgeCenterFromNeighbors = false;
     EditorAiProgressCallback progressCb;
 };
 
@@ -207,6 +446,17 @@ struct EditorAiInferenceResult
     std::string errorMessage;
     std::vector<float> rawHeight;
     std::vector<uint8_t> rawColorRgba;
+    EditorAiReferenceEdge referenceEdge = EditorAiReferenceEdge::None;
+    uint32_t refStripWidth = 0;
+    uint32_t refStripHeight = 0;
+    float refCropU0 = 0.0f;
+    float refCropV0 = 0.0f;
+    float refCropU1 = 1.0f;
+    float refCropV1 = 1.0f;
+    std::vector<float> refStripHeightField;
+    std::vector<uint8_t> refStripColorRgba;
+    uint8_t activeCardinalMask = 0;
+    std::array<EditorAiStripOutput, 4> refStrips;
 };
 
 // User-scoped local config path (~/.config/quakeray/ai_local.json on Linux,
@@ -217,6 +467,19 @@ std::filesystem::path DefaultEditorAiModelsDir();
 // Returns identifiers, display labels, GGUF filenames, provider keys, and disk lookup.
 const char *EditorAiProviderId(EditorAiProvider provider);
 EditorAiProvider ParseEditorAiProvider(std::string_view text);
+const char *EditorAiReferenceEdgeId(EditorAiReferenceEdge edge);
+const char *EditorAiReferenceEdgeLabel(EditorAiReferenceEdge edge);
+EditorAiReferenceEdge ParseEditorAiReferenceEdge(std::string_view text);
+void ResolveEditorAiSeamlessAxes(bool seamless, EditorAiReferenceEdge edge, bool &outWrapX,
+                                 bool &outWrapY);
+void ResolveEditorAiSeamlessAxesMask(bool seamless, uint8_t cardinalMask, bool &outWrapX,
+                                     bool &outWrapY);
+int EditorAiNumpadDigitForCell(int cell);
+const char *EditorAiCellShortLabel(int cell);
+EditorAiReferenceEdge EditorAiCardinalEdgeForCell(int cell);
+int EditorAiGridCellForCardinalEdge(EditorAiReferenceEdge edge);
+int EditorAiCardinalIndexForEdge(EditorAiReferenceEdge edge);
+void PopulateEditorAiLegacyRefIntoGrid(EditorAiInferenceRequest &req);
 const char *EditorAiTextureStyleId(EditorAiTextureStyle style);
 const char *EditorAiTextureStyleLabel(EditorAiTextureStyle style);
 EditorAiTextureStyle ParseEditorAiTextureStyle(
@@ -231,10 +494,45 @@ const char *EditorAiMapKindId(EditorAiMapKind kind);
 std::filesystem::path ResolveEditorAiModelPath(EditorAiBackend backend, const std::string &exeDir = "",
                                                const std::string &modelsDir = "");
 
-// Shared JSON string escaping, seam healing, and percentile normalization helpers.
+// Shared JSON string escaping, seam healing, stitching, calibration, and percentile normalization.
 void AppendEscapedEditorJsonString(std::string &out, std::string_view text);
 void NormalizeEditorHeightPercentile01(std::vector<float> &vals);
+void NormalizeEditorHeightPairPercentile01(std::vector<float> &primary,
+                                           std::vector<float> &secondary);
+void NormalizeEditorHeightGroupPercentile01(std::vector<float> &primary,
+                                            std::vector<std::vector<float> *> &strips);
 void HealEditorHeightPeriodicSeams(std::vector<float> &heightMap, uint32_t width, uint32_t height);
+void HealEditorHeightPeriodicSeamsAxes(std::vector<float> &heightMap, uint32_t width,
+                                       uint32_t height, bool wrapX, bool wrapY);
+bool BuildEditorStitchedSeamRgba(const EditorAiSeamStitchInput &in, std::vector<uint8_t> &outRgba,
+                                 EditorAiSeamCanvasLayout &outLayout);
+bool BuildEditorGridStitchedSeamRgba(const EditorAiGridStitchInput &in,
+                                     std::vector<uint8_t> &outRgba,
+                                     EditorAiGridSeamLayout &outLayout);
+bool BuildEditor3x3SeamPreviewRgba(const EditorAi3x3PreviewInput &in, std::vector<uint8_t> &outRgba,
+                                   uint32_t &outW, uint32_t &outH);
+bool CropEditorRgbaSubRect(const std::vector<uint8_t> &srcRgba, uint32_t srcW, uint32_t srcH,
+                           const EditorAiSubRect &rect, std::vector<uint8_t> &outRgba);
+void ExtractEditorSubRectHeight01(const std::vector<uint8_t> &rgba, uint32_t srcW, uint32_t srcH,
+                                  const float uvRect[4], uint32_t dstW, uint32_t dstH,
+                                  std::vector<float> &outField);
+void ExtractEditorSubRectRgba(const std::vector<uint8_t> &rgba, uint32_t srcW, uint32_t srcH,
+                              const float uvRect[4], uint32_t dstW, uint32_t dstH,
+                              std::vector<uint8_t> &outRgba);
+void ExtractEditorRefSeamBorderHeight(const std::vector<uint8_t> &refHeightRgba, uint32_t refW,
+                                      uint32_t refH, EditorAiReferenceEdge edge,
+                                      uint32_t targetBorderLen, std::vector<float> &outBorder);
+void ExtractEditorRefStripSeamBorderHeight(const std::vector<float> &refStripField, uint32_t stripW,
+                                           uint32_t stripH, EditorAiReferenceEdge edge,
+                                           std::vector<float> &outBorder);
+EditorAiToneCalibration FitEditorScalarCalibration(const std::vector<float> &predField,
+                                                   const std::vector<float> &refField,
+                                                   uint32_t width, uint32_t height,
+                                                   EditorAiReferenceEdge seamEdge);
+EditorAiToneCalibration FitEditorMultiStripCalibration(
+    const std::vector<EditorAiCalibrationSamplePair> &pairs);
+void ApplyEditorToneCalibrationToField(const EditorAiToneCalibration &calib,
+                                       std::vector<float> &field);
 
 // Loads/saves local AI preferences (active GGUF model, longest-side resolution, models dir).
 bool LoadEditorAiLocalConfig(const std::filesystem::path &path, EditorAiLocalConfig &outConfig,
@@ -265,12 +563,20 @@ void ExtractEditorPbrFusionHeight(const EditorAiTensorNchw &pred, const EditorAi
 void ApplyEditorHeightBilateralSmooth(const std::vector<float> &srcHeight, uint32_t width,
                                       uint32_t height, float smoothStrength, bool seamless,
                                       std::vector<float> &outHeight);
+void ApplyEditorHeightBilateralSmoothAxes(const std::vector<float> &srcHeight, uint32_t width,
+                                          uint32_t height, float smoothStrength, bool wrapX,
+                                          bool wrapY, std::vector<float> &outHeight);
 
 // Blends heavily low-pass blurred macro diffuse luminance (without per-pixel grain) into smoothed [0, 1] height.
 void ApplyEditorHeightIntensityBlend(const std::vector<float> &heightMap,
                                      const std::vector<uint8_t> &diffuseRgba, uint32_t width,
                                      uint32_t height, float intensityBlend,
                                      std::vector<float> &outHeight, bool seamless = true);
+void ApplyEditorHeightIntensityBlendConfigured(const std::vector<float> &heightMap,
+                                               const std::vector<uint8_t> &diffuseRgba,
+                                               uint32_t width, uint32_t height,
+                                               const EditorAiIntensityBlendParams &params,
+                                               std::vector<float> &outHeight);
 
 // Applies invertHeight, contrastGain, and biasThreshold to produce final [0, 1] height + RGBA8 map.
 void BuildEditorAdjustedHeightFieldAndRgba(const std::vector<float> &smoothedHeight,
@@ -320,12 +626,37 @@ void ApplyEditorGlossPostProcess(const std::vector<uint8_t> &rawRgba, uint32_t w
                                  uint32_t height, bool seamless,
                                  const EditorAiPbrGlossParams &params,
                                  std::vector<uint8_t> &outGlossRgba);
+void ApplyEditorGlossPostProcessAxes(const std::vector<uint8_t> &rawRgba, uint32_t width,
+                                     uint32_t height, bool wrapX, bool wrapY,
+                                     const EditorAiPbrGlossParams &params,
+                                     std::vector<uint8_t> &outGlossRgba);
 
 // Synthesizes a normalized base gloss RGBA8 map from diffuse RGB and integrated height.
 void SynthesizeEditorGlossFromDiffuseAndHeight(const std::vector<uint8_t> &diffuseRgba,
                                                const std::vector<float> &height, uint32_t width,
                                                uint32_t heightPx,
                                                std::vector<uint8_t> &outGlossRgba);
+
+struct EditorAiGlossPairInput
+{
+    const std::vector<uint8_t> &targetDiffuseRgba;
+    const std::vector<float> &targetHeight;
+    uint32_t targetW = 0;
+    uint32_t targetH = 0;
+    const std::vector<uint8_t> &refStripDiffuseRgba;
+    const std::vector<float> &refStripHeight;
+    uint32_t refW = 0;
+    uint32_t refH = 0;
+};
+
+// Jointly synthesizes normalized base gloss RGBA8 maps for target + reference strip using shared percentiles.
+void SynthesizeEditorGlossPairFromDiffuseAndHeight(const EditorAiGlossPairInput &in,
+                                                   std::vector<uint8_t> &outTargetGlossRgba,
+                                                   std::vector<uint8_t> &outRefGlossRgba);
+void SynthesizeEditorGlossGroupFromDiffuseAndHeight(const EditorAiGlossStripSlice &target,
+                                                    const std::vector<EditorAiGlossStripSlice> &strips,
+                                                    std::vector<uint8_t> &outTargetGloss,
+                                                    std::vector<std::vector<uint8_t>> &outStripGlosses);
 
 // Renders a quick 2D specular reflection preview from diffuse + adjusted gloss RGBA8.
 void BuildEditorGlossSpecularPreviewRgba(const std::vector<uint8_t> &diffuseRgba,

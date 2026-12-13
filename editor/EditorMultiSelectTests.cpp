@@ -7421,6 +7421,8 @@ bool VerifyGeminiConfigRoundTrip()
                  "Gemini Cloud config round-trip, defaults, or POSIX 0600 permissions failed");
 }
 
+bool IsValidStrictJson(const std::string &s);
+
 bool VerifyGeminiPngBase64AndProtocol()
 {
     std::vector<uint8_t> rgba(16u * 4u, 255u);
@@ -7483,9 +7485,15 @@ bool VerifyGeminiPngBase64AndProtocol()
         cartoonPrompt.find("cartoon/comic") != std::string::npos;
 
     const std::string reqJson = BuildGeminiGenerateContentJson(prompt, b64, "1:1", "1K");
+    const std::string req2Json =
+        BuildGeminiGenerateContentJsonWithImages(prompt, { "AAAA", "BBBB" }, "3:2", "1K");
+    const std::string req5Json =
+        BuildGeminiGenerateContentJsonWithImages(prompt, { "A", "B", "C", "D", "E" }, "1:1", "");
     const bool reqOk = reqJson.find("\"responseModalities\":[\"IMAGE\",\"TEXT\"]") != std::string::npos &&
                        reqJson.find("\"aspectRatio\":\"1:1\"") != std::string::npos &&
-                       reqJson.find("ржавчина вогнутая") != std::string::npos;
+                       reqJson.find("ржавчина вогнутая") != std::string::npos &&
+                       IsValidStrictJson(reqJson) && IsValidStrictJson(req2Json) &&
+                       IsValidStrictJson(req5Json);
 
     ParsedGeminiImageResponse pCamel;
     const std::string camelResp =
@@ -7733,10 +7741,819 @@ bool VerifyGeminiMockInferenceAndSeamless()
            Check(glossPostOk, "Gemini mock Cloud Gloss post-process verification failed");
 }
 
+size_t CountSubstringOccurrences(const std::string &haystack, const std::string &needle)
+{
+    size_t count = 0u;
+    size_t pos = 0u;
+    while ((pos = haystack.find(needle, pos)) != std::string::npos)
+    {
+        count++;
+        pos += needle.size();
+    }
+    return count;
+}
+
+bool VerifyOneEdgeStitchedCanvasAndCrop(EditorAiReferenceEdge edge)
+{
+    constexpr uint32_t kSize = 16u;
+    constexpr uint32_t kStrip = 8u;
+    std::vector<uint8_t> target(size_t(kSize) * kSize * 4u, 255u);
+    std::vector<uint8_t> ref(size_t(kSize) * kSize * 4u, 255u);
+    for (uint32_t y = 0u; y < kSize; y++)
+    {
+        for (uint32_t x = 0u; x < kSize; x++)
+        {
+            const size_t idx = (size_t(y) * kSize + x) * 4u;
+            target[idx + 0u] = uint8_t(20u + x);
+            target[idx + 1u] = uint8_t(40u + y);
+            target[idx + 2u] = 90u;
+            ref[idx + 0u] = uint8_t(160u + x);
+            ref[idx + 1u] = uint8_t(120u + y);
+            ref[idx + 2u] = 220u;
+        }
+    }
+
+    EditorAiSeamStitchInput in{ target, kSize, kSize, ref, kSize, kSize, edge, kStrip, true };
+    std::vector<uint8_t> stitched;
+    EditorAiSeamCanvasLayout layout;
+    if (!BuildEditorStitchedSeamRgba(in, stitched, layout))
+    {
+        return false;
+    }
+
+    const bool horiz =
+        (edge == EditorAiReferenceEdge::Left || edge == EditorAiReferenceEdge::Right);
+    const uint32_t expW = horiz ? (kSize + kStrip) : kSize;
+    const uint32_t expH = horiz ? kSize : (kSize + kStrip);
+    if (layout.canvasW != expW || layout.canvasH != expH ||
+        stitched.size() != size_t(expW) * expH * 4u || layout.edge != edge)
+    {
+        return false;
+    }
+
+    std::vector<uint8_t> croppedTarget;
+    std::vector<uint8_t> croppedStrip;
+    if (!CropEditorRgbaSubRect(stitched, layout.canvasW, layout.canvasH,
+                               { layout.targetX, layout.targetY, layout.targetW, layout.targetH },
+                               croppedTarget) ||
+        !CropEditorRgbaSubRect(stitched, layout.canvasW, layout.canvasH,
+                               { layout.refX, layout.refY, layout.refW, layout.refH },
+                               croppedStrip) ||
+        croppedTarget != target)
+    {
+        return false;
+    }
+
+    uint32_t expRefStartX = 0u;
+    uint32_t expRefStartY = 0u;
+    if (edge == EditorAiReferenceEdge::Left)
+    {
+        expRefStartX = kSize - kStrip;
+    }
+    else if (edge == EditorAiReferenceEdge::Top)
+    {
+        expRefStartY = kSize - kStrip;
+    }
+    const size_t checkIdx = (size_t(5u) * layout.refW + 3u) * 4u;
+    const size_t refIdx =
+        (size_t(5u + expRefStartY) * kSize + (3u + expRefStartX)) * 4u;
+    return croppedStrip.size() == size_t(layout.refW) * layout.refH * 4u &&
+           croppedStrip[checkIdx + 0u] == ref[refIdx + 0u] &&
+           croppedStrip[checkIdx + 1u] == ref[refIdx + 1u];
+}
+
+bool ValidateJsonValue(const std::string &s, size_t &i, int depth);
+
+void SkipJsonWsTest(const std::string &s, size_t &i)
+{
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r'))
+    {
+        i++;
+    }
+}
+
+bool ValidateJsonStringTest(const std::string &s, size_t &i)
+{
+    if (i >= s.size() || s[i] != '"')
+        return false;
+    i++;
+    while (i < s.size())
+    {
+        const unsigned char c = static_cast<unsigned char>(s[i++]);
+        if (c == '"')
+            return true;
+        if (c == '\\')
+        {
+            if (i >= s.size())
+                return false;
+            i++;
+        }
+        else if (c < 0x20u)
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
+bool ValidateJsonContainer(const std::string &s, size_t &i, int depth, bool isObject)
+{
+    const char openCh = isObject ? '{' : '[';
+    const char closeCh = isObject ? '}' : ']';
+    if (i >= s.size() || s[i] != openCh)
+        return false;
+    i++;
+    SkipJsonWsTest(s, i);
+    if (i < s.size() && s[i] == closeCh)
+    {
+        i++;
+        return true;
+    }
+    while (i < s.size())
+    {
+        if (isObject)
+        {
+            if (!ValidateJsonStringTest(s, i))
+                return false;
+            SkipJsonWsTest(s, i);
+            if (i >= s.size() || s[i] != ':')
+                return false;
+            i++;
+            SkipJsonWsTest(s, i);
+        }
+        if (!ValidateJsonValue(s, i, depth + 1))
+            return false;
+        SkipJsonWsTest(s, i);
+        if (i < s.size() && s[i] == ',')
+        {
+            i++;
+            SkipJsonWsTest(s, i);
+            continue;
+        }
+        if (i < s.size() && s[i] == closeCh)
+        {
+            i++;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool ValidateJsonValue(const std::string &s, size_t &i, int depth)
+{
+    if (depth > 32)
+        return false;
+    SkipJsonWsTest(s, i);
+    if (i >= s.size())
+        return false;
+    if (s[i] == '{' || s[i] == '[')
+        return ValidateJsonContainer(s, i, depth, s[i] == '{');
+    if (s[i] == '"')
+        return ValidateJsonStringTest(s, i);
+    for (const char *kw : { "true", "false", "null" })
+    {
+        const size_t len = std::strlen(kw);
+        if (s.compare(i, len, kw) == 0)
+        {
+            i += len;
+            return true;
+        }
+    }
+    const size_t start = i;
+    if (s[i] == '-')
+        i++;
+    while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) || s[i] == '.' ||
+                            s[i] == 'e' || s[i] == 'E' || s[i] == '+' || s[i] == '-'))
+    {
+        i++;
+    }
+    return i > start;
+}
+
+bool IsValidStrictJson(const std::string &s)
+{
+    size_t i = 0u;
+    if (!ValidateJsonValue(s, i, 0))
+        return false;
+    SkipJsonWsTest(s, i);
+    return i == s.size();
+}
+
+bool VerifyGeminiStitchedStripSelectionAndFourEdges()
+{
+    const uint32_t s512 = SelectGeminiStitchedStripSize(512u, 512u, 512u, 512u,
+                                                        EditorAiReferenceEdge::Left);
+    const uint32_t s256h = SelectGeminiStitchedStripSize(256u, 512u, 512u, 512u,
+                                                         EditorAiReferenceEdge::Left);
+    const uint32_t s128r = SelectGeminiStitchedStripSize(512u, 512u, 128u, 512u,
+                                                         EditorAiReferenceEdge::Left);
+    const bool sizesOk = (s512 == 256u) && (s256h == 256u) && (s128r == 128u) &&
+                         (SelectGeminiAspectRatio(512u + s512, 512u) == "3:2") &&
+                         (SelectGeminiAspectRatio(256u + s256h, 512u) == "1:1") &&
+                         (SelectGeminiAspectRatio(512u + s128r, 512u) == "5:4");
+
+    const bool edgesOk = VerifyOneEdgeStitchedCanvasAndCrop(EditorAiReferenceEdge::Left) &&
+                         VerifyOneEdgeStitchedCanvasAndCrop(EditorAiReferenceEdge::Right) &&
+                         VerifyOneEdgeStitchedCanvasAndCrop(EditorAiReferenceEdge::Top) &&
+                         VerifyOneEdgeStitchedCanvasAndCrop(EditorAiReferenceEdge::Bottom);
+    return Check(sizesOk, "Gemini stitched strip selection & aspect ratio check failed") &&
+           Check(edgesOk, "4-edge stitched seam canvas & crop verification failed");
+}
+
+std::string MakeSplitGeminiResponseJson(uint32_t w, uint32_t h, uint32_t splitX, int mode,
+                                        uint8_t leftVal, uint8_t rightVal)
+{
+    std::vector<uint8_t> rgba(size_t(w) * h * 4u, 255u);
+    for (uint32_t y = 0u; y < h; y++)
+    {
+        for (uint32_t x = 0u; x < w; x++)
+        {
+            const size_t i = (size_t(y) * w + x) * 4u;
+            if (mode == 1)
+            {
+                const uint8_t v =
+                    (x < splitX)
+                        ? uint8_t(40u + (x * 40u) / std::max(1u, splitX - 1u))
+                        : uint8_t(80u + ((x - splitX) * 140u) / std::max(1u, w - splitX - 1u));
+                rgba[i + 0u] = v;
+                rgba[i + 1u] = v;
+                rgba[i + 2u] = v;
+            }
+            else if (mode == 2)
+            {
+                const uint8_t v = (x < splitX) ? leftVal : rightVal;
+                rgba[i + 0u] = v;
+                rgba[i + 1u] = v;
+                rgba[i + 2u] = v;
+            }
+            else if (x < splitX)
+            {
+                rgba[i + 0u] = leftVal;
+                rgba[i + 1u] = 20u;
+                rgba[i + 2u] = leftVal;
+            }
+            else
+            {
+                rgba[i + 0u] = 20u;
+                rgba[i + 1u] = rightVal;
+                rgba[i + 2u] = rightVal;
+            }
+        }
+    }
+    std::vector<uint8_t> png;
+    EncodeEditorRgbPng(w, h, rgba, png);
+    return "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":"
+           "\"image/png\",\"data\":\"" +
+           EncodeBase64(png.data(), png.size()) + "\"}}]}}]}";
+}
+
+bool VerifyGeminiMultimodalUpscaleMock()
+{
+    const std::string respJson = MakeSplitGeminiResponseJson(768u, 512u, 256u, 0, 240u, 220u);
+    size_t capturedImageCount = 0u;
+    bool saw32Aspect = false;
+    bool sawOrthoPrompt = false;
+    const EditorAiGeminiTransportFn mockTransport =
+        [&](const std::string &, const std::string &, const std::string &body,
+            const std::atomic<bool> *, EditorAiGeminiHttpResponse &resp) {
+            capturedImageCount = CountSubstringOccurrences(body, "\"data\":\"");
+            saw32Aspect = body.find("\"aspectRatio\":\"3:2\"") != std::string::npos;
+            sawOrthoPrompt =
+                body.find("do NOT wrap horizontally across the joined edge") != std::string::npos;
+            resp.statusCode = 200;
+            resp.body = respJson;
+            return true;
+        };
+
+    EditorAiInferenceRequest req;
+    req.provider = EditorAiProvider::GeminiApi;
+    req.mapKind = EditorAiMapKind::Upscale;
+    req.width = 64u;
+    req.height = 64u;
+    req.upscaleScale = 4;
+    req.seamless = true;
+    req.geminiApiKey = "test-secret-key";
+    req.geminiModel = "gemini-nano-banana-3";
+    req.diffuseRgba.assign(64u * 64u * 4u, 90u);
+    req.referenceEdge = EditorAiReferenceEdge::Left;
+    req.refDiffuseWidth = 64u;
+    req.refDiffuseHeight = 64u;
+    req.refDiffuseRgba.assign(64u * 64u * 4u, 200u);
+
+    const EditorAiInferenceResult res = RunEditorAiGeminiInferenceWithTransport(req, mockTransport);
+    const size_t center = (size_t(128u) * 256u + 128u) * 4u;
+    const bool ok = res.ok && capturedImageCount == 2u && saw32Aspect && sawOrthoPrompt &&
+                    res.outputWidth == 256u && res.outputHeight == 256u &&
+                    res.rawColorRgba.size() == 256u * 256u * 4u &&
+                    res.rawColorRgba[center + 0u] < 40u && res.rawColorRgba[center + 1u] > 190u;
+    return Check(ok, "Gemini multimodal stitched Upscale mock verification failed");
+}
+
+bool VerifyGeminiStitchedPbrMocks()
+{
+    const std::string heightResp = MakeSplitGeminiResponseJson(768u, 512u, 256u, 1, 0u, 0u);
+    const std::string glossResp = MakeSplitGeminiResponseJson(768u, 512u, 256u, 2, 60u, 190u);
+    bool useGlossResp = false;
+    size_t pbrImgCount = 0u;
+    bool pbrAspectOk = false;
+    const EditorAiGeminiTransportFn transport =
+        [&](const std::string &, const std::string &, const std::string &body,
+            const std::atomic<bool> *, EditorAiGeminiHttpResponse &resp) {
+            pbrImgCount = CountSubstringOccurrences(body, "\"data\":\"");
+            pbrAspectOk = body.find("\"aspectRatio\":\"3:2\"") != std::string::npos;
+            resp.statusCode = 200;
+            resp.body = useGlossResp ? glossResp : heightResp;
+            return true;
+        };
+
+    EditorAiInferenceRequest hReq;
+    hReq.provider = EditorAiProvider::GeminiApi;
+    hReq.mapKind = EditorAiMapKind::Height;
+    hReq.width = 64u;
+    hReq.height = 64u;
+    hReq.seamless = true;
+    hReq.geminiApiKey = "test-secret-key";
+    hReq.geminiModel = "gemini-nano-banana-3";
+    hReq.diffuseRgba.assign(64u * 64u * 4u, 128u);
+    hReq.referenceEdge = EditorAiReferenceEdge::Left;
+    hReq.refDiffuseWidth = 64u;
+    hReq.refDiffuseHeight = 64u;
+    hReq.refDiffuseRgba.assign(64u * 64u * 4u, 160u);
+
+    const EditorAiInferenceResult hRes = RunEditorAiGeminiInferenceWithTransport(hReq, transport);
+    const bool hOk = hRes.ok && pbrImgCount == 1u && pbrAspectOk && hRes.outputWidth == 64u &&
+                     hRes.outputHeight == 64u && hRes.refStripWidth == 32u &&
+                     hRes.refStripHeight == 64u && std::abs(hRes.refCropU0 - 0.5f) < 0.01f &&
+                     hRes.rawHeight.size() == 64u * 64u &&
+                     hRes.refStripHeightField.size() == 32u * 64u &&
+                     hRes.rawHeight[size_t(32u) * 64u + 63u] - hRes.rawHeight[size_t(32u) * 64u] >
+                         0.35f;
+
+    useGlossResp = true;
+    EditorAiInferenceRequest gReq = hReq;
+    gReq.mapKind = EditorAiMapKind::Gloss;
+    const EditorAiInferenceResult gRes = RunEditorAiGeminiInferenceWithTransport(gReq, transport);
+    const bool gOk = gRes.ok && pbrImgCount == 1u && pbrAspectOk &&
+                     gRes.rawColorRgba.size() == 64u * 64u * 4u &&
+                     gRes.refStripColorRgba.size() == 32u * 64u * 4u &&
+                     gRes.rawColorRgba[0u] >= 180u && gRes.rawColorRgba[0u] <= 200u &&
+                     gRes.refStripColorRgba[0u] >= 50u && gRes.refStripColorRgba[0u] <= 70u;
+    return Check(hOk, "Gemini stitched PBR Height mock verification failed") &&
+           Check(gOk, "Gemini stitched PBR Gloss mock verification failed");
+}
+
+bool VerifyRosettaStoneCalibrationAndSeamNormals()
+{
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kStripW = 32u;
+    std::vector<float> trueRef(size_t(kW) * kW, 0.0f);
+    std::vector<float> refSavedStrip(size_t(kStripW) * kW, 0.0f);
+    std::vector<float> predRefStrip(size_t(kStripW) * kW, 0.0f);
+    std::vector<float> trueTarget(size_t(kW) * kW, 0.0f);
+    std::vector<float> predTarget(size_t(kW) * kW, 0.0f);
+    for (uint32_t y = 0u; y < kW; y++)
+    {
+        for (uint32_t x = 0u; x < kW; x++)
+        {
+            const float tv = 0.5f + 0.25f * std::sin(float(y) * 0.15f + float(x) * 0.08f);
+            trueRef[size_t(y) * kW + x] = tv;
+            const float tgtTrue =
+                0.5f + 0.25f * std::sin(float(y) * 0.15f + float(x + kW) * 0.08f);
+            trueTarget[size_t(y) * kW + x] = tgtTrue;
+            predTarget[size_t(y) * kW + x] = 0.7f * tgtTrue + 0.18f;
+            if (x >= kStripW)
+            {
+                const size_t si = size_t(y) * kStripW + (x - kStripW);
+                refSavedStrip[si] = tv;
+                predRefStrip[si] = 0.7f * tv + 0.18f;
+            }
+        }
+    }
+
+    const EditorAiToneCalibration stitchedCalib = FitEditorScalarCalibration(
+        predRefStrip, refSavedStrip, kStripW, kW, EditorAiReferenceEdge::Left);
+    std::vector<float> calibrated = predTarget;
+    ApplyEditorToneCalibrationToField(stitchedCalib, calibrated);
+    float maxErr = 0.0f;
+    float maxSeamJump = 0.0f;
+    for (uint32_t y = 0u; y < kW; y++)
+    {
+        maxSeamJump = std::max(maxSeamJump,
+                               std::abs(trueRef[size_t(y) * kW + (kW - 1u)] -
+                                        calibrated[size_t(y) * kW]) -
+                                   std::abs(trueRef[size_t(y) * kW + (kW - 1u)] -
+                                            trueTarget[size_t(y) * kW]));
+        for (uint32_t x = 0u; x < kW; x++)
+        {
+            const size_t i = size_t(y) * kW + x;
+            maxErr = std::max(maxErr, std::abs(calibrated[i] - trueTarget[i]));
+        }
+    }
+
+    std::vector<float> stylePred(size_t(kW) * kW, 0.0f);
+    for (size_t i = 0u; i < stylePred.size(); i++)
+    {
+        stylePred[i] = 0.7f * trueRef[i] + 0.18f;
+    }
+    const EditorAiToneCalibration styleCalib = FitEditorScalarCalibration(
+        stylePred, trueRef, 0u, 0u, EditorAiReferenceEdge::None);
+    ApplyEditorToneCalibrationToField(styleCalib, stylePred);
+    double sumRef = 0.0;
+    double sumStyled = 0.0;
+    for (size_t i = 0u; i < stylePred.size(); i++)
+    {
+        sumRef += trueRef[i];
+        sumStyled += stylePred[i];
+    }
+    const double meanDiff = std::abs(sumRef - sumStyled) / double(stylePred.size());
+
+    std::vector<float> rampHeight(size_t(kW) * kW, 0.0f);
+    for (uint32_t y = 0u; y < kW; y++)
+    {
+        for (uint32_t x = 0u; x < kW; x++)
+        {
+            rampHeight[size_t(y) * kW + x] = 0.208f + float(x) * 0.008f;
+        }
+    }
+    EditorAiNormalParams seamParams;
+    seamParams.seamless = true;
+    seamParams.referenceEdge = EditorAiReferenceEdge::Left;
+    seamParams.refSeamBorderHeight.assign(kW, 0.200f);
+    std::vector<uint8_t> normSeam;
+    BuildEditorNormalMapFromHeight(rampHeight, kW, kW, nullptr, seamParams, normSeam);
+
+    EditorAiNormalParams naiveParams;
+    naiveParams.seamless = true;
+    naiveParams.referenceEdge = EditorAiReferenceEdge::None;
+    std::vector<uint8_t> normNaive;
+    BuildEditorNormalMapFromHeight(rampHeight, kW, kW, nullptr, naiveParams, normNaive);
+
+    const size_t px0 = (size_t(32u) * kW + 0u) * 4u;
+    const size_t px1 = (size_t(32u) * kW + 1u) * 4u;
+    const int seamDiffR = std::abs(int(normSeam[px0]) - int(normSeam[px1]));
+    const int naiveDiffR = std::abs(int(normNaive[px0]) - int(normNaive[px1]));
+
+    return Check(stitchedCalib.valid && maxErr < 0.02f && maxSeamJump < 0.02f,
+                 "Rosetta-stone stitched scalar calibration check failed") &&
+           Check(styleCalib.valid && meanDiff < 0.03,
+                 "Style-only scalar distribution calibration check failed") &&
+           Check(seamDiffR <= 2 && naiveDiffR > 40,
+                 "Seam-aware normal gradient continuity check failed");
+}
+
+bool VerifyGridStripAspectSolverAndCornerStitching()
+{
+    uint32_t sL = 0u;
+    uint32_t sR = 0u;
+    uint32_t sT = 0u;
+    uint32_t sB = 0u;
+
+    SelectGeminiGridStripSizes({ 512u, 512u, true, false, false, false, 512u, 0u, 0u, 0u }, sL,
+                               sR, sT, sB);
+    const bool singleOk = (sL == 256u && sR == 0u && sT == 0u && sB == 0u &&
+                           SelectGeminiAspectRatio(512u + sL, 512u) == "3:2");
+
+    SelectGeminiGridStripSizes({ 512u, 512u, true, true, false, false, 512u, 512u, 0u, 0u }, sL,
+                               sR, sT, sB);
+    const bool bridgeOk = (sL == 128u && sR == 128u && sT == 0u && sB == 0u &&
+                           SelectGeminiAspectRatio(512u + sL + sR, 512u) == "3:2");
+
+    SelectGeminiGridStripSizes({ 512u, 512u, true, false, true, false, 512u, 0u, 512u, 0u }, sL,
+                               sR, sT, sB);
+    const bool lCornerOk = (sL == 128u && sT == 128u && sR == 0u && sB == 0u &&
+                            SelectGeminiAspectRatio(512u + sL, 512u + sT) == "1:1");
+
+    SelectGeminiGridStripSizes({ 512u, 512u, true, true, true, false, 512u, 512u, 512u, 0u }, sL,
+                               sR, sT, sB);
+    const double r3 = double(512u + sL + sR) / double(512u + sT);
+    const std::string lbl3 = SelectGeminiAspectRatio(512u + sL + sR, 512u + sT);
+    const double targetR3 = (lbl3 == "5:4") ? 1.25 : ((lbl3 == "4:3") ? (4.0 / 3.0) : 1.0);
+    const bool threeSideOk =
+        (sL >= 32u && sR == sL && sT >= 32u && std::abs(std::log(r3 / targetR3)) < 0.015);
+
+    SelectGeminiGridStripSizes({ 512u, 512u, true, true, true, true, 512u, 512u, 512u, 512u }, sL,
+                               sR, sT, sB);
+    const bool ringOk = (sL == 128u && sR == 128u && sT == 128u && sB == 128u &&
+                         SelectGeminiAspectRatio(512u + sL + sR, 512u + sT + sB) == "1:1");
+
+    auto makeSolid = [](uint8_t r, uint8_t g, uint8_t b, uint32_t w, uint32_t h) {
+        std::vector<uint8_t> out(size_t(w) * h * 4u, 255u);
+        for (size_t i = 0u; i < size_t(w) * h; i++)
+        {
+            out[i * 4u + 0u] = r;
+            out[i * 4u + 1u] = g;
+            out[i * 4u + 2u] = b;
+        }
+        return out;
+    };
+
+    const std::vector<uint8_t> target = makeSolid(50u, 90u, 130u, 16u, 16u);
+    std::array<EditorAiRefTextureBuffers, 9> grid{};
+    grid[kEditorAiGridLeft].diffuseWidth = 16u;
+    grid[kEditorAiGridLeft].diffuseHeight = 16u;
+    grid[kEditorAiGridLeft].diffuseRgba = makeSolid(200u, 40u, 40u, 16u, 16u);
+    grid[kEditorAiGridRight].diffuseWidth = 16u;
+    grid[kEditorAiGridRight].diffuseHeight = 16u;
+    grid[kEditorAiGridRight].diffuseRgba = makeSolid(40u, 200u, 40u, 16u, 16u);
+
+    std::vector<uint8_t> stitched;
+    EditorAiGridSeamLayout layout;
+    const bool bridgeStitchOk =
+        BuildEditorGridStitchedSeamRgba({ target, 16u, 16u, grid, 8u, 8u, 0u, 0u, true, false },
+                                        stitched, layout) &&
+        layout.canvasW == 32u && layout.canvasH == 16u && stitched[0u] == 200u &&
+        stitched[size_t(8u) * 4u] == 50u && stitched[size_t(24u) * 4u + 1u] == 200u;
+
+    grid[kEditorAiGridRight] = {};
+    grid[kEditorAiGridTop].diffuseWidth = 16u;
+    grid[kEditorAiGridTop].diffuseHeight = 16u;
+    grid[kEditorAiGridTop].diffuseRgba = makeSolid(40u, 80u, 220u, 16u, 16u);
+    std::vector<uint8_t> blendCornerRgba;
+    EditorAiGridSeamLayout blendLayout;
+    const bool cornerBlendOk =
+        BuildEditorGridStitchedSeamRgba(
+            { target, 16u, 16u, grid, 8u, 0u, 8u, 0u, true, false }, blendCornerRgba, blendLayout) &&
+        blendLayout.canvasW == 24u && blendLayout.canvasH == 24u && blendCornerRgba[0u] > 40u;
+
+    grid[kEditorAiGridTopLeft].diffuseWidth = 16u;
+    grid[kEditorAiGridTopLeft].diffuseHeight = 16u;
+    grid[kEditorAiGridTopLeft].diffuseRgba = makeSolid(220u, 210u, 30u, 16u, 16u);
+    std::vector<uint8_t> explicitCornerRgba;
+    EditorAiGridSeamLayout explicitLayout;
+    const bool explicitCornerOk =
+        BuildEditorGridStitchedSeamRgba(
+            { target, 16u, 16u, grid, 8u, 0u, 8u, 0u, true, true }, explicitCornerRgba,
+            explicitLayout) &&
+        explicitCornerRgba[0u] == 220u && explicitCornerRgba[1u] == 210u &&
+        explicitCornerRgba[(size_t(12u) * 24u + 12u) * 4u] == 128u;
+
+    return Check(singleOk && bridgeOk && lCornerOk && threeSideOk && ringOk,
+                 "Gemini multi-side 2D aspect strip solver verification failed") &&
+           Check(bridgeStitchOk && cornerBlendOk && explicitCornerOk,
+                 "Multi-side grid stitching, corner patch, and bridge mask check failed");
+}
+
+std::string MakeBridgeGeminiResponseJson(int mode)
+{
+    constexpr uint32_t kW = 768u;
+    constexpr uint32_t kH = 512u;
+    std::vector<uint8_t> rgba(size_t(kW) * kH * 4u, 255u);
+    for (uint32_t y = 0u; y < kH; y++)
+    {
+        for (uint32_t x = 0u; x < kW; x++)
+        {
+            const size_t i = (size_t(y) * kW + x) * 4u;
+            if (mode == 1)
+            {
+                const uint8_t v = uint8_t(30u + (x * 190u) / (kW - 1u));
+                rgba[i + 0u] = v;
+                rgba[i + 1u] = v;
+                rgba[i + 2u] = v;
+            }
+            else if (mode == 2)
+            {
+                const uint8_t v = (x < 128u) ? 60u : ((x < 640u) ? 150u : 210u);
+                rgba[i + 0u] = v;
+                rgba[i + 1u] = v;
+                rgba[i + 2u] = v;
+            }
+            else if (x < 128u)
+            {
+                rgba[i + 0u] = 240u;
+                rgba[i + 1u] = 20u;
+                rgba[i + 2u] = 20u;
+            }
+            else if (x < 640u)
+            {
+                rgba[i + 0u] = 20u;
+                rgba[i + 1u] = 220u;
+                rgba[i + 2u] = 40u;
+            }
+            else
+            {
+                rgba[i + 0u] = 20u;
+                rgba[i + 1u] = 40u;
+                rgba[i + 2u] = 240u;
+            }
+        }
+    }
+    std::vector<uint8_t> png;
+    EncodeEditorRgbPng(kW, kH, rgba, png);
+    return "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":"
+           "\"image/png\",\"data\":\"" +
+           EncodeBase64(png.data(), png.size()) + "\"}}]}}]}";
+}
+
+bool VerifyMultiNeighborGeminiUpscaleAndPbrMocks()
+{
+    const std::string upJson = MakeBridgeGeminiResponseJson(0);
+    const std::string hJson = MakeBridgeGeminiResponseJson(1);
+    const std::string gJson = MakeBridgeGeminiResponseJson(2);
+    size_t capturedCount = 0u;
+    bool saw32Aspect = false;
+    bool sawLeftAndRight = false;
+    bool sawOrthoVertOnly = false;
+    bool allPayloadsValidJson = true;
+    std::string activeResp = upJson;
+
+    const EditorAiGeminiTransportFn transport =
+        [&](const std::string &, const std::string &, const std::string &body,
+            const std::atomic<bool> *, EditorAiGeminiHttpResponse &resp) {
+            allPayloadsValidJson &= IsValidStrictJson(body);
+            capturedCount = CountSubstringOccurrences(body, "\"data\":\"");
+            saw32Aspect = body.find("\"aspectRatio\":\"3:2\"") != std::string::npos;
+            sawLeftAndRight = body.find("left and right") != std::string::npos;
+            sawOrthoVertOnly =
+                body.find("do NOT wrap horizontally across the joined edge") != std::string::npos;
+            resp.statusCode = 200;
+            resp.body = activeResp;
+            return true;
+        };
+
+    auto makeNamedBuf = [](const char *name, uint8_t v) {
+        EditorAiRefTextureBuffers b;
+        b.materialName = name;
+        b.diffuseWidth = 64u;
+        b.diffuseHeight = 64u;
+        b.diffuseRgba.assign(64u * 64u * 4u, v);
+        return b;
+    };
+
+    EditorAiInferenceRequest upReq;
+    upReq.provider = EditorAiProvider::GeminiApi;
+    upReq.mapKind = EditorAiMapKind::Upscale;
+    upReq.width = 64u;
+    upReq.height = 64u;
+    upReq.upscaleScale = 4;
+    upReq.seamless = true;
+    upReq.geminiApiKey = "test-secret-key";
+    upReq.geminiModel = "gemini-nano-banana-3";
+    upReq.diffuseRgba.assign(64u * 64u * 4u, 90u);
+    upReq.neighborGrid[kEditorAiGridLeft] = makeNamedBuf("left_mat", 180u);
+    upReq.neighborGrid[kEditorAiGridRight] = makeNamedBuf("right_mat", 200u);
+    upReq.styleRefs.push_back(makeNamedBuf("style_a", 140u));
+    upReq.styleRefs.push_back(makeNamedBuf("style_b", 160u));
+
+    const EditorAiInferenceResult upRes = RunEditorAiGeminiInferenceWithTransport(upReq, transport);
+    const size_t center = (size_t(128u) * 256u + 128u) * 4u;
+    const bool nbUpOk = upRes.ok && capturedCount == 5u && saw32Aspect && sawLeftAndRight &&
+                        sawOrthoVertOnly && upRes.outputWidth == 256u &&
+                        upRes.rawColorRgba[center + 0u] < 40u &&
+                        upRes.rawColorRgba[center + 1u] > 190u;
+
+    EditorAiInferenceRequest flashReq = upReq;
+    flashReq.geminiModel = "gemini-2.5-flash-image";
+    const EditorAiInferenceResult flashRes =
+        RunEditorAiGeminiInferenceWithTransport(flashReq, transport);
+    const bool flashCapOk = flashRes.ok && capturedCount <= 3u;
+
+    activeResp = hJson;
+    EditorAiInferenceRequest hReq = upReq;
+    hReq.mapKind = EditorAiMapKind::Height;
+    const EditorAiInferenceResult hRes = RunEditorAiGeminiInferenceWithTransport(hReq, transport);
+    const bool bridgeHeightOk =
+        hRes.ok && capturedCount == 1u && saw32Aspect &&
+        hRes.activeCardinalMask == (kEditorAiCardinalLeft | kEditorAiCardinalRight) &&
+        hRes.refStrips[0].present && hRes.refStrips[1].present && !hRes.refStrips[2].present &&
+        hRes.rawHeight[size_t(32u) * 64u + 63u] - hRes.rawHeight[size_t(32u) * 64u] > 0.45f;
+
+    activeResp = gJson;
+    EditorAiInferenceRequest gReq = upReq;
+    gReq.mapKind = EditorAiMapKind::Gloss;
+    const EditorAiInferenceResult gRes = RunEditorAiGeminiInferenceWithTransport(gReq, transport);
+    const bool bridgeGlossOk =
+        gRes.ok && capturedCount == 1u && gRes.refStrips[0].present &&
+        gRes.refStrips[1].present && gRes.rawColorRgba[0u] >= 140u &&
+        gRes.rawColorRgba[0u] <= 160u && gRes.refStrips[0].colorRgba[0u] >= 50u &&
+        gRes.refStrips[0].colorRgba[0u] <= 70u && gRes.refStrips[1].colorRgba[0u] >= 200u &&
+        gRes.refStrips[1].colorRgba[0u] <= 220u;
+
+    return Check(nbUpOk && flashCapOk && allPayloadsValidJson,
+                 "Multi-neighbor + styleRefs Gemini Upscale & Flash limit check failed") &&
+           Check(bridgeHeightOk && bridgeGlossOk && allPayloadsValidJson,
+                 "Multi-strip 4+6 Gemini PBR Height & Gloss verification failed");
+}
+
+bool VerifyMultiStripCalibrationAndFourCornerNormals()
+{
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kStripW = 16u;
+    std::vector<float> trueL(size_t(kStripW) * kW);
+    std::vector<float> predL(size_t(kStripW) * kW);
+    std::vector<float> trueR(size_t(kStripW) * kW);
+    std::vector<float> predR(size_t(kStripW) * kW);
+    std::vector<float> trueTarget(size_t(kW) * kW);
+    std::vector<float> predTarget(size_t(kW) * kW);
+
+    for (uint32_t y = 0u; y < kW; y++)
+    {
+        for (uint32_t x = 0u; x < kStripW; x++)
+        {
+            const float vl = 0.5f + 0.25f * std::sin(float(y) * 0.14f + float(x) * 0.12f);
+            trueL[size_t(y) * kStripW + x] = vl;
+            predL[size_t(y) * kStripW + x] = 0.7f * vl + 0.18f;
+            const float vr = 0.5f + 0.25f * std::cos(float(y) * 0.11f + float(x) * 0.10f);
+            trueR[size_t(y) * kStripW + x] = vr;
+            predR[size_t(y) * kStripW + x] = 0.7f * vr + 0.18f;
+        }
+        for (uint32_t x = 0u; x < kW; x++)
+        {
+            const float vt = 0.5f + 0.25f * std::sin(float(y) * 0.13f + float(x + kStripW) * 0.09f);
+            trueTarget[size_t(y) * kW + x] = vt;
+            predTarget[size_t(y) * kW + x] = 0.7f * vt + 0.18f;
+        }
+    }
+
+    const std::vector<EditorAiCalibrationSamplePair> pairs = {
+        { &predL, &trueL, kStripW, kW, EditorAiReferenceEdge::Left },
+        { &predR, &trueR, kStripW, kW, EditorAiReferenceEdge::Right },
+    };
+    const EditorAiToneCalibration multiCalib = FitEditorMultiStripCalibration(pairs);
+    ApplyEditorToneCalibrationToField(multiCalib, predTarget);
+    float maxCalibErr = 0.0f;
+    for (size_t i = 0u; i < predTarget.size(); i++)
+    {
+        maxCalibErr = std::max(maxCalibErr, std::abs(predTarget[i] - trueTarget[i]));
+    }
+
+    std::vector<float> ramp2d(size_t(kW) * kW);
+    for (uint32_t y = 0u; y < kW; y++)
+    {
+        for (uint32_t x = 0u; x < kW; x++)
+        {
+            ramp2d[size_t(y) * kW + x] = 0.205f + 0.005f * float(x + 1u) + 0.005f * float(y + 1u);
+        }
+    }
+    EditorAiNormalParams seamParams;
+    seamParams.seamless = true;
+    seamParams.seamBorders.hasLeft = true;
+    seamParams.seamBorders.hasTop = true;
+    seamParams.seamBorders.hasCornerTL = true;
+    seamParams.seamBorders.cornerTL = 0.205f;
+    seamParams.seamBorders.left.resize(kW);
+    seamParams.seamBorders.top.resize(kW);
+    for (uint32_t i = 0u; i < kW; i++)
+    {
+        seamParams.seamBorders.left[i] = 0.205f + 0.005f * float(i + 1u);
+        seamParams.seamBorders.top[i] = 0.205f + 0.005f * float(i + 1u);
+    }
+    std::vector<uint8_t> normSeam;
+    BuildEditorNormalMapFromHeight(ramp2d, kW, kW, nullptr, seamParams, normSeam);
+
+    EditorAiNormalParams naiveParams;
+    naiveParams.seamless = true;
+    std::vector<uint8_t> normNaive;
+    BuildEditorNormalMapFromHeight(ramp2d, kW, kW, nullptr, naiveParams, normNaive);
+
+    const size_t p00 = 0u;
+    const size_t p11 = (size_t(1u) * kW + 1u) * 4u;
+    const int cornerDiff =
+        std::max(std::abs(int(normSeam[p00]) - int(normSeam[p11])),
+                 std::abs(int(normSeam[p00 + 1u]) - int(normSeam[p11 + 1u])));
+    const int naiveCornerDiff = std::abs(int(normNaive[p00]) - int(normNaive[p11]));
+
+    std::vector<uint8_t> centerRgba(64u * 64u * 4u, 255u);
+    for (size_t i = 0u; i < 64u * 64u; i++)
+    {
+        centerRgba[i * 4u + 0u] = 33u;
+        centerRgba[i * 4u + 1u] = 177u;
+        centerRgba[i * 4u + 2u] = 99u;
+    }
+    std::array<EditorAiRefTextureBuffers, 9> prevGrid{};
+    prevGrid[kEditorAiGridLeft].diffuseWidth = 64u;
+    prevGrid[kEditorAiGridLeft].diffuseHeight = 64u;
+    prevGrid[kEditorAiGridLeft].diffuseRgba.assign(64u * 64u * 4u, 111u);
+    prevGrid[kEditorAiGridRight] = prevGrid[kEditorAiGridLeft];
+    std::vector<uint8_t> prevRgba;
+    uint32_t prevW = 0u;
+    uint32_t prevH = 0u;
+    const bool prevOk =
+        BuildEditor3x3SeamPreviewRgba(
+            { centerRgba, 64u, 64u, prevGrid, EditorAiMapKind::Upscale }, prevRgba, prevW, prevH) &&
+        prevW > 64u && prevH == 64u;
+    const uint32_t sL = (prevW - 64u) / 2u;
+    const bool centerPreserved =
+        prevOk && prevRgba[(size_t(10u) * prevW + sL + 10u) * 4u + 1u] == 177u &&
+        centerRgba[0u] == 33u;
+
+    return Check(multiCalib.valid && maxCalibErr < 0.02f,
+                 "Multi-strip Rosetta-stone calibration verification failed") &&
+           Check(cornerDiff <= 2 && naiveCornerDiff > 40,
+                 "Four-border + four-corner Scharr normal continuity check failed") &&
+           Check(centerPreserved, "Live 3x3 seam preview compositor check failed");
+}
+
 bool TestAiGeminiCloudClientAndConfig()
 {
     return VerifyGeminiConfigRoundTrip() && VerifyGeminiPngBase64AndProtocol() &&
-           VerifyGeminiMockInferenceAndSeamless();
+           VerifyGeminiMockInferenceAndSeamless() &&
+           VerifyGeminiStitchedStripSelectionAndFourEdges() &&
+           VerifyGeminiMultimodalUpscaleMock() && VerifyGeminiStitchedPbrMocks() &&
+           VerifyRosettaStoneCalibrationAndSeamNormals() &&
+           VerifyGridStripAspectSolverAndCornerStitching() &&
+           VerifyMultiNeighborGeminiUpscaleAndPbrMocks() &&
+           VerifyMultiStripCalibrationAndFourCornerNormals();
 }
 
 bool VerifyInitialTabRoutingCases()

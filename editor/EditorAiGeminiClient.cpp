@@ -842,14 +842,99 @@ bool PostHttpsLibCurl(const std::string &url, const std::string &apiKey,
 }
 #endif
 
+struct GeminiAspectRatioEntry
+{
+    const char *label;
+    double ratio;
+};
+
+constexpr std::array<GeminiAspectRatioEntry, 14> kGeminiAspectRatios = { {
+    { "1:1", 1.0 },
+    { "2:3", 2.0 / 3.0 },
+    { "3:2", 3.0 / 2.0 },
+    { "3:4", 3.0 / 4.0 },
+    { "4:3", 4.0 / 3.0 },
+    { "4:5", 4.0 / 5.0 },
+    { "5:4", 5.0 / 4.0 },
+    { "9:16", 9.0 / 16.0 },
+    { "16:9", 16.0 / 9.0 },
+    { "21:9", 21.0 / 9.0 },
+    { "1:4", 1.0 / 4.0 },
+    { "4:1", 4.0 },
+    { "1:8", 1.0 / 8.0 },
+    { "8:1", 8.0 },
+} };
+
+bool HasValidGeminiRefDiffuse(const EditorAiInferenceRequest &req)
+{
+    return req.refDiffuseWidth > 0u && req.refDiffuseHeight > 0u &&
+           req.refDiffuseRgba.size() ==
+               size_t(req.refDiffuseWidth) * size_t(req.refDiffuseHeight) * 4u;
+}
+
 struct PreparedGeminiCanvas
 {
     uint32_t tileCols = 1u;
     uint32_t tileRows = 1u;
     uint32_t canvasW = 0u;
     uint32_t canvasH = 0u;
+    EditorAiGridSeamLayout gridLayout;
     std::vector<uint8_t> rgba;
 };
+
+void ClampBorderPairToCanvas(uint32_t newTotal, uint32_t origTotal, uint32_t &sA, uint32_t &sB)
+{
+    sA = (sA > 0u) ? std::max(1u, uint32_t(std::lround(double(sA) * double(newTotal) /
+                                                        double(std::max(1u, origTotal)))))
+                   : 0u;
+    sB = (sB > 0u) ? std::max(1u, uint32_t(std::lround(double(sB) * double(newTotal) /
+                                                        double(std::max(1u, origTotal)))))
+                   : 0u;
+    if (sA + sB + 2u > newTotal)
+    {
+        const uint32_t maxSum = (newTotal > 2u) ? (newTotal - 2u) : 0u;
+        const uint32_t curSum = sA + sB;
+        if (curSum > maxSum && curSum > 0u)
+        {
+            sA = (sA > 0u) ? std::max(1u, (sA * maxSum) / curSum) : 0u;
+            sB = (sB > 0u) ? std::max(1u, maxSum - sA) : 0u;
+        }
+    }
+}
+
+void RecomputeGridRectsFromBorders(uint32_t w, uint32_t h, uint32_t sL, uint32_t sR, uint32_t sT,
+                                   uint32_t sB, EditorAiGridSeamLayout &l)
+{
+    l.canvasW = w;
+    l.canvasH = h;
+    l.stripL = sL;
+    l.stripR = sR;
+    l.stripT = sT;
+    l.stripB = sB;
+    const uint32_t tW = w - sL - sR;
+    const uint32_t tH = h - sT - sB;
+    l.targetRect = { sL, sT, tW, tH };
+    l.cardinalStrips[0].rect = { 0u, sT, sL, tH };
+    l.cardinalStrips[1].rect = { sL + tW, sT, sR, tH };
+    l.cardinalStrips[2].rect = { sL, 0u, tW, sT };
+    l.cardinalStrips[3].rect = { sL, sT + tH, tW, sB };
+}
+
+uint32_t ScaledRefAxisForTarget(const EditorAiRefTextureBuffers &nb, uint32_t workW, uint32_t workH,
+                                bool horiz)
+{
+    if (!nb.HasDiffuse())
+    {
+        return 0u;
+    }
+    if (horiz)
+    {
+        return std::max(16u, uint32_t(std::lround(double(nb.diffuseWidth) * double(workH) /
+                                                   double(nb.diffuseHeight))));
+    }
+    return std::max(16u, uint32_t(std::lround(double(nb.diffuseHeight) * double(workW) /
+                                               double(nb.diffuseWidth))));
+}
 
 EditorAiTextureStyle ResolveEffectiveGeminiTextureStyle(const EditorAiInferenceRequest &req)
 {
@@ -860,9 +945,121 @@ EditorAiTextureStyle ResolveEffectiveGeminiTextureStyle(const EditorAiInferenceR
     return req.textureStyle;
 }
 
+void ScaleRgbaForGeminiCanvas(const std::vector<uint8_t> &srcRgba, uint32_t srcW, uint32_t srcH,
+                              bool pixelArt, std::vector<uint8_t> &outRgba, uint32_t &outW,
+                              uint32_t &outH)
+{
+    const uint32_t maxDim = std::max(srcW, srcH);
+    if (maxDim < kGeminiMinCanvasDim)
+    {
+        const uint32_t scale = (kGeminiMinCanvasDim + maxDim - 1u) / maxDim;
+        outW = srcW * scale;
+        outH = srcH * scale;
+        if (pixelArt)
+        {
+            outRgba.resize(size_t(outW) * size_t(outH) * 4u);
+            for (uint32_t y = 0; y < outH; y++)
+            {
+                const uint32_t sy = y / scale;
+                for (uint32_t x = 0; x < outW; x++)
+                {
+                    const uint32_t sx = x / scale;
+                    std::memcpy(&outRgba[(size_t(y) * outW + x) * 4u],
+                                &srcRgba[(size_t(sy) * srcW + sx) * 4u], 4u);
+                }
+            }
+            return;
+        }
+        ResizeEditorRgbaBilinear(srcRgba, srcW, srcH, outW, outH, outRgba);
+        return;
+    }
+    if (maxDim > kGeminiMaxCanvasDim)
+    {
+        const double factor = double(kGeminiMaxCanvasDim) / double(maxDim);
+        outW = std::max(1u, uint32_t(std::lround(double(srcW) * factor)));
+        outH = std::max(1u, uint32_t(std::lround(double(srcH) * factor)));
+        ResizeEditorRgbaBilinear(srcRgba, srcW, srcH, outW, outH, outRgba);
+        return;
+    }
+    outW = srcW;
+    outH = srcH;
+    outRgba = srcRgba;
+}
+
+void CapStitchedGeminiCanvasIfNeeded(PreparedGeminiCanvas &canvas)
+{
+    constexpr uint32_t kMaxStitchedCanvasDim = 1280u;
+    const uint32_t maxDim = std::max(canvas.canvasW, canvas.canvasH);
+    if (maxDim <= kMaxStitchedCanvasDim)
+    {
+        return;
+    }
+    const double factor = double(kGeminiMaxCanvasDim) / double(maxDim);
+    const uint32_t newW = std::max(4u, uint32_t(std::lround(double(canvas.canvasW) * factor)));
+    const uint32_t newH = std::max(4u, uint32_t(std::lround(double(canvas.canvasH) * factor)));
+    std::vector<uint8_t> resized;
+    ResizeEditorRgbaBilinear(canvas.rgba, canvas.canvasW, canvas.canvasH, newW, newH, resized);
+    canvas.rgba = std::move(resized);
+
+    EditorAiGridSeamLayout &l = canvas.gridLayout;
+    uint32_t sL = l.stripL;
+    uint32_t sR = l.stripR;
+    uint32_t sT = l.stripT;
+    uint32_t sB = l.stripB;
+    ClampBorderPairToCanvas(newW, l.canvasW, sL, sR);
+    ClampBorderPairToCanvas(newH, l.canvasH, sT, sB);
+    RecomputeGridRectsFromBorders(newW, newH, sL, sR, sT, sB, l);
+    canvas.canvasW = newW;
+    canvas.canvasH = newH;
+}
+
 PreparedGeminiCanvas PrepareGeminiInputCanvas(const EditorAiInferenceRequest &req)
 {
     PreparedGeminiCanvas out;
+    const bool pixelArt = (ResolveEffectiveGeminiTextureStyle(req) == EditorAiTextureStyle::PixelArt);
+    const auto &g = req.neighborGrid;
+    const bool hasL = g[kEditorAiGridLeft].HasDiffuse();
+    const bool hasR = g[kEditorAiGridRight].HasDiffuse();
+    const bool hasT = g[kEditorAiGridTop].HasDiffuse();
+    const bool hasB = g[kEditorAiGridBottom].HasDiffuse();
+    if (hasL || hasR || hasT || hasB)
+    {
+        std::vector<uint8_t> targetWorkRgba;
+        uint32_t workW = 0u;
+        uint32_t workH = 0u;
+        ScaleRgbaForGeminiCanvas(req.diffuseRgba, req.width, req.height, pixelArt, targetWorkRgba,
+                                 workW, workH);
+        const EditorAiGridStripRequest stripReq{
+            workW,
+            workH,
+            hasL,
+            hasR,
+            hasT,
+            hasB,
+            ScaledRefAxisForTarget(g[kEditorAiGridLeft], workW, workH, true),
+            ScaledRefAxisForTarget(g[kEditorAiGridRight], workW, workH, true),
+            ScaledRefAxisForTarget(g[kEditorAiGridTop], workW, workH, false),
+            ScaledRefAxisForTarget(g[kEditorAiGridBottom], workW, workH, false),
+        };
+        uint32_t sL = 0u;
+        uint32_t sR = 0u;
+        uint32_t sT = 0u;
+        uint32_t sB = 0u;
+        SelectGeminiGridStripSizes(stripReq, sL, sR, sT, sB);
+        const bool maskCenter =
+            (req.mapKind == EditorAiMapKind::Upscale && req.bridgeCenterFromNeighbors);
+        const EditorAiGridStitchInput stitchIn{
+            targetWorkRgba, workW, workH, g, sL, sR, sT, sB, pixelArt, maskCenter,
+        };
+        if (BuildEditorGridStitchedSeamRgba(stitchIn, out.rgba, out.gridLayout))
+        {
+            out.canvasW = out.gridLayout.canvasW;
+            out.canvasH = out.gridLayout.canvasH;
+            CapStitchedGeminiCanvasIfNeeded(out);
+            return out;
+        }
+    }
+
     if (req.seamless && req.width == req.height * 2u)
     {
         out.tileRows = 2u;
@@ -885,45 +1082,7 @@ PreparedGeminiCanvas PrepareGeminiInputCanvas(const EditorAiInferenceRequest &re
                         &req.diffuseRgba[(size_t(sy) * req.width + sx) * 4u], 4u);
         }
     }
-
-    const uint32_t maxDim = std::max(baseW, baseH);
-    if (maxDim < kGeminiMinCanvasDim)
-    {
-        const uint32_t scale = (kGeminiMinCanvasDim + maxDim - 1u) / maxDim;
-        out.canvasW = baseW * scale;
-        out.canvasH = baseH * scale;
-        if (ResolveEffectiveGeminiTextureStyle(req) == EditorAiTextureStyle::PixelArt)
-        {
-            out.rgba.resize(size_t(out.canvasW) * size_t(out.canvasH) * 4u);
-            for (uint32_t y = 0; y < out.canvasH; y++)
-            {
-                const uint32_t sy = y / scale;
-                for (uint32_t x = 0; x < out.canvasW; x++)
-                {
-                    const uint32_t sx = x / scale;
-                    std::memcpy(&out.rgba[(size_t(y) * out.canvasW + x) * 4u],
-                                &tiled[(size_t(sy) * baseW + sx) * 4u], 4u);
-                }
-            }
-        }
-        else
-        {
-            ResizeEditorRgbaBilinear(tiled, baseW, baseH, out.canvasW, out.canvasH, out.rgba);
-        }
-    }
-    else if (maxDim > kGeminiMaxCanvasDim)
-    {
-        const double factor = double(kGeminiMaxCanvasDim) / double(maxDim);
-        out.canvasW = std::max(1u, uint32_t(std::lround(double(baseW) * factor)));
-        out.canvasH = std::max(1u, uint32_t(std::lround(double(baseH) * factor)));
-        ResizeEditorRgbaBilinear(tiled, baseW, baseH, out.canvasW, out.canvasH, out.rgba);
-    }
-    else
-    {
-        out.canvasW = baseW;
-        out.canvasH = baseH;
-        out.rgba = std::move(tiled);
-    }
+    ScaleRgbaForGeminiCanvas(tiled, baseW, baseH, pixelArt, out.rgba, out.canvasW, out.canvasH);
     return out;
 }
 
@@ -963,6 +1122,71 @@ std::string FormatGeminiError(const EditorAiGeminiHttpResponse &httpResp,
         return "Gemini returned text without an image: " + parsed.textMessage;
     }
     return "Gemini response did not contain a valid image payload.";
+}
+
+void EncodeScalarFieldToGrayRgba8(const std::vector<float> &field, std::vector<uint8_t> &outRgba)
+{
+    outRgba.resize(field.size() * 4u);
+    for (size_t i = 0; i < field.size(); i++)
+    {
+        const uint8_t v = uint8_t(
+            std::clamp(std::lround(std::clamp(field[i], 0.0f, 1.0f) * 255.0f), 0l, 255l));
+        outRgba[i * 4u + 0u] = v;
+        outRgba[i * 4u + 1u] = v;
+        outRgba[i * 4u + 2u] = v;
+        outRgba[i * 4u + 3u] = 255u;
+    }
+}
+
+struct SplitGeminiGridImages
+{
+    uint32_t targetW = 0u;
+    uint32_t targetH = 0u;
+    std::vector<uint8_t> targetRgba;
+    std::array<uint32_t, 4> stripW{};
+    std::array<uint32_t, 4> stripH{};
+    std::array<std::vector<uint8_t>, 4> stripRgbas;
+};
+
+bool SplitDecodedGridStitchedGeminiImages(const std::vector<uint8_t> &decRgba, uint32_t decW,
+                                          uint32_t decH, const EditorAiGridSeamLayout &layout,
+                                          SplitGeminiGridImages &out)
+{
+    if (!layout.HasAnyStrip() || decW < 4u || decH < 4u || layout.canvasW == 0u ||
+        layout.canvasH == 0u)
+    {
+        return false;
+    }
+    EditorAiGridSeamLayout decLayout = layout;
+    uint32_t sL = layout.stripL;
+    uint32_t sR = layout.stripR;
+    uint32_t sT = layout.stripT;
+    uint32_t sB = layout.stripB;
+    ClampBorderPairToCanvas(decW, layout.canvasW, sL, sR);
+    ClampBorderPairToCanvas(decH, layout.canvasH, sT, sB);
+    RecomputeGridRectsFromBorders(decW, decH, sL, sR, sT, sB, decLayout);
+
+    out.targetW = decLayout.targetRect.w;
+    out.targetH = decLayout.targetRect.h;
+    if (!CropEditorRgbaSubRect(decRgba, decW, decH, decLayout.targetRect, out.targetRgba))
+    {
+        return false;
+    }
+    for (size_t k = 0; k < 4u; k++)
+    {
+        if (!decLayout.cardinalStrips[k].present)
+        {
+            continue;
+        }
+        const EditorAiSubRect &r = decLayout.cardinalStrips[k].rect;
+        out.stripW[k] = r.w;
+        out.stripH[k] = r.h;
+        if (!CropEditorRgbaSubRect(decRgba, decW, decH, r, out.stripRgbas[k]))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 void FinalizeGeminiInferenceOutput(const EditorAiInferenceRequest &req,
@@ -1012,16 +1236,7 @@ void FinalizeGeminiInferenceOutput(const EditorAiInferenceRequest &req,
         {
             HealEditorHeightPeriodicSeams(glossField, outW, outH);
         }
-        res.rawColorRgba.resize(size_t(outW) * size_t(outH) * 4u);
-        for (size_t i = 0; i < glossField.size(); i++)
-        {
-            const uint8_t v = uint8_t(
-                std::clamp(std::lround(std::clamp(glossField[i], 0.0f, 1.0f) * 255.0f), 0l, 255l));
-            res.rawColorRgba[i * 4u + 0u] = v;
-            res.rawColorRgba[i * 4u + 1u] = v;
-            res.rawColorRgba[i * 4u + 2u] = v;
-            res.rawColorRgba[i * 4u + 3u] = 255u;
-        }
+        EncodeScalarFieldToGrayRgba8(glossField, res.rawColorRgba);
         return;
     }
 
@@ -1030,6 +1245,114 @@ void FinalizeGeminiInferenceOutput(const EditorAiInferenceRequest &req,
     {
         res.rawColorRgba[i] = 255u;
     }
+}
+
+void MirrorFirstActiveGeminiStripToLegacy(EditorAiInferenceResult &res)
+{
+    for (const EditorAiStripOutput &s : res.refStrips)
+    {
+        if (!s.present)
+        {
+            continue;
+        }
+        res.referenceEdge = s.edge;
+        res.refStripWidth = s.width;
+        res.refStripHeight = s.height;
+        res.refCropU0 = s.cropU0;
+        res.refCropV0 = s.cropV0;
+        res.refCropU1 = s.cropU1;
+        res.refCropV1 = s.cropV1;
+        res.refStripHeightField = s.heightField;
+        res.refStripColorRgba = s.colorRgba;
+        return;
+    }
+}
+
+void FinalizeStitchedGridGeminiPbrOutput(const EditorAiInferenceRequest &req,
+                                         const EditorAiGridSeamLayout &layout,
+                                         const SplitGeminiGridImages &split,
+                                         EditorAiInferenceResult &res)
+{
+    const uint32_t outW = req.width;
+    const uint32_t outH = req.height;
+    bool wrapX = false;
+    bool wrapY = false;
+    ResolveEditorAiSeamlessAxesMask(req.seamless, layout.activeCardinalMask, wrapX, wrapY);
+
+    res.outputWidth = outW;
+    res.outputHeight = outH;
+    res.activeCardinalMask = layout.activeCardinalMask;
+
+    const bool isHeight =
+        (req.mapKind == EditorAiMapKind::Height || req.mapKind == EditorAiMapKind::Normals);
+    if (isHeight)
+    {
+        ExtractEditorHeightFromRgba(split.targetRgba, split.targetW, split.targetH, outW, outH,
+                                    res.rawHeight);
+        if (req.seamless)
+        {
+            HealEditorHeightPeriodicSeamsAxes(res.rawHeight, outW, outH, wrapX, wrapY);
+        }
+    }
+    else
+    {
+        std::vector<float> targetGloss;
+        ExtractEditorHeightFromRgba(split.targetRgba, split.targetW, split.targetH, outW, outH,
+                                    targetGloss);
+        if (req.seamless)
+        {
+            HealEditorHeightPeriodicSeamsAxes(targetGloss, outW, outH, wrapX, wrapY);
+        }
+        EncodeScalarFieldToGrayRgba8(targetGloss, res.rawColorRgba);
+    }
+
+    std::vector<std::vector<float> *> heightStripPtrs;
+    for (size_t k = 0; k < 4u; k++)
+    {
+        const EditorAiGridStripMeta &m = layout.cardinalStrips[k];
+        if (!m.present || split.stripRgbas[k].empty())
+        {
+            continue;
+        }
+        const bool horiz = (k < 2u);
+        const uint32_t refOutW =
+            horiz ? std::max(8u, uint32_t(std::lround(double(outW) * double(split.stripW[k]) /
+                                                      double(split.targetW))))
+                  : outW;
+        const uint32_t refOutH =
+            horiz ? outH
+                  : std::max(8u, uint32_t(std::lround(double(outH) * double(split.stripH[k]) /
+                                                      double(split.targetH))));
+
+        EditorAiStripOutput &dst = res.refStrips[k];
+        dst.present = true;
+        dst.edge = m.edge;
+        dst.gridCell = m.gridCell;
+        dst.width = refOutW;
+        dst.height = refOutH;
+        dst.cropU0 = m.srcU0;
+        dst.cropV0 = m.srcV0;
+        dst.cropU1 = m.srcU1;
+        dst.cropV1 = m.srcV1;
+        if (isHeight)
+        {
+            ExtractEditorHeightFromRgba(split.stripRgbas[k], split.stripW[k], split.stripH[k],
+                                        refOutW, refOutH, dst.heightField);
+            heightStripPtrs.push_back(&dst.heightField);
+        }
+        else
+        {
+            std::vector<float> stripGloss;
+            ExtractEditorHeightFromRgba(split.stripRgbas[k], split.stripW[k], split.stripH[k],
+                                        refOutW, refOutH, stripGloss);
+            EncodeScalarFieldToGrayRgba8(stripGloss, dst.colorRgba);
+        }
+    }
+    if (isHeight)
+    {
+        NormalizeEditorHeightGroupPercentile01(res.rawHeight, heightStripPtrs);
+    }
+    MirrorFirstActiveGeminiStripToLegacy(res);
 }
 
 } // namespace
@@ -1092,31 +1415,10 @@ std::string SelectGeminiAspectRatio(uint32_t width, uint32_t height)
     {
         return "1:1";
     }
-    struct RatioEntry
-    {
-        const char *label;
-        double ratio;
-    };
-    static constexpr std::array<RatioEntry, 14> kRatios = { {
-        { "1:1", 1.0 },
-        { "2:3", 2.0 / 3.0 },
-        { "3:2", 3.0 / 2.0 },
-        { "3:4", 3.0 / 4.0 },
-        { "4:3", 4.0 / 3.0 },
-        { "4:5", 4.0 / 5.0 },
-        { "5:4", 5.0 / 4.0 },
-        { "9:16", 9.0 / 16.0 },
-        { "16:9", 16.0 / 9.0 },
-        { "21:9", 21.0 / 9.0 },
-        { "1:4", 1.0 / 4.0 },
-        { "4:1", 4.0 },
-        { "1:8", 1.0 / 8.0 },
-        { "8:1", 8.0 },
-    } };
     const double target = double(width) / double(height);
     const char *best = "1:1";
     double bestDist = 1e9;
-    for (const RatioEntry &entry : kRatios)
+    for (const GeminiAspectRatioEntry &entry : kGeminiAspectRatios)
     {
         const double dist = std::abs(std::log(target / entry.ratio));
         if (dist < bestDist)
@@ -1126,6 +1428,188 @@ std::string SelectGeminiAspectRatio(uint32_t width, uint32_t height)
         }
     }
     return best;
+}
+
+uint32_t SelectGeminiStitchedStripSize(uint32_t workW, uint32_t workH, uint32_t refScaledW,
+                                       uint32_t refScaledH, EditorAiReferenceEdge edge)
+{
+    if (edge == EditorAiReferenceEdge::None || workW == 0u || workH == 0u || refScaledW == 0u ||
+        refScaledH == 0u)
+    {
+        return 0u;
+    }
+    const bool horiz = (edge == EditorAiReferenceEdge::Left || edge == EditorAiReferenceEdge::Right);
+    const uint32_t targetAxis = horiz ? workW : workH;
+    const uint32_t otherAxis = horiz ? workH : workW;
+    const uint32_t maxRefAxis = horiz ? refScaledW : refScaledH;
+    const uint32_t minStrip =
+        std::min(maxRefAxis, std::max(32u, std::min(targetAxis, otherAxis) / 4u));
+    const uint32_t maxStrip = std::min(maxRefAxis, targetAxis);
+    const uint32_t idealStrip =
+        std::clamp(std::max(targetAxis, otherAxis) / 2u, minStrip, maxStrip);
+
+    uint32_t bestStrip = idealStrip;
+    long bestDiff = 1L << 30;
+    double bestErr = 1e9;
+    for (const GeminiAspectRatioEntry &entry : kGeminiAspectRatios)
+    {
+        const long candRaw = horiz ? (std::lround(double(otherAxis) * entry.ratio) - long(targetAxis))
+                                   : (std::lround(double(otherAxis) / entry.ratio) - long(targetAxis));
+        if (candRaw < long(minStrip) || candRaw > long(maxStrip))
+        {
+            continue;
+        }
+        const uint32_t cand = uint32_t(candRaw);
+        const double actualRatio = horiz ? (double(targetAxis + cand) / double(otherAxis))
+                                         : (double(otherAxis) / double(targetAxis + cand));
+        const double err = std::abs(std::log(actualRatio / entry.ratio));
+        if (err >= 0.015)
+        {
+            continue;
+        }
+        const long diff = std::abs(candRaw - long(idealStrip));
+        if (diff < bestDiff || (diff == bestDiff && err < bestErr))
+        {
+            bestDiff = diff;
+            bestErr = err;
+            bestStrip = cand;
+        }
+    }
+    return bestStrip;
+}
+
+namespace
+{
+void AppendStripSizeCandidates(uint32_t minVal, uint32_t idealVal, uint32_t maxVal,
+                               std::vector<uint32_t> &out)
+{
+    out.clear();
+    if (maxVal == 0u)
+    {
+        out.push_back(0u);
+        return;
+    }
+    out.push_back(minVal);
+    out.push_back(idealVal);
+    out.push_back(maxVal);
+    for (uint32_t v = ((minVal + 15u) / 16u) * 16u; v <= maxVal; v += 16u)
+    {
+        out.push_back(v);
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+}
+
+bool HandleSingleCardinalStripSelection(const EditorAiGridStripRequest &in, uint32_t &outStripL,
+                                        uint32_t &outStripR, uint32_t &outStripT,
+                                        uint32_t &outStripB)
+{
+    const int activeCount =
+        (in.hasLeft ? 1 : 0) + (in.hasRight ? 1 : 0) + (in.hasTop ? 1 : 0) + (in.hasBottom ? 1 : 0);
+    if (activeCount != 1)
+    {
+        return activeCount == 0;
+    }
+    if (in.hasLeft)
+    {
+        outStripL = SelectGeminiStitchedStripSize(in.workW, in.workH, in.maxLeft, in.workH,
+                                                  EditorAiReferenceEdge::Left);
+    }
+    else if (in.hasRight)
+    {
+        outStripR = SelectGeminiStitchedStripSize(in.workW, in.workH, in.maxRight, in.workH,
+                                                  EditorAiReferenceEdge::Right);
+    }
+    else if (in.hasTop)
+    {
+        outStripT = SelectGeminiStitchedStripSize(in.workW, in.workH, in.workW, in.maxTop,
+                                                  EditorAiReferenceEdge::Top);
+    }
+    else
+    {
+        outStripB = SelectGeminiStitchedStripSize(in.workW, in.workH, in.workW, in.maxBottom,
+                                                  EditorAiReferenceEdge::Bottom);
+    }
+    return true;
+}
+uint32_t BuildAxisStripCandidates(bool hasA, bool hasB, uint32_t maxA, uint32_t maxB,
+                                  uint32_t axisLen, uint32_t minSide, std::vector<uint32_t> &out)
+{
+    if (!hasA && !hasB)
+    {
+        out = { 0u };
+        return 0u;
+    }
+    const uint32_t cap = (hasA && hasB) ? std::min(maxA, maxB) : (hasA ? maxA : maxB);
+    const uint32_t minVal = std::min(cap, minSide);
+    const uint32_t maxVal = std::min(cap, std::max(minVal, axisLen / 2u));
+    const uint32_t idealVal = std::clamp(axisLen / 4u, minVal, maxVal);
+    AppendStripSizeCandidates(minVal, idealVal, maxVal, out);
+    return idealVal;
+}
+
+double MinGeminiStandardAspectError(double ratio)
+{
+    double minErr = 1e9;
+    for (size_t r = 0; r < 9u; r++)
+    {
+        minErr = std::min(minErr, std::abs(std::log(ratio / kGeminiAspectRatios[r].ratio)));
+    }
+    return minErr;
+}
+} // namespace
+
+void SelectGeminiGridStripSizes(const EditorAiGridStripRequest &in, uint32_t &outStripL,
+                                uint32_t &outStripR, uint32_t &outStripT, uint32_t &outStripB)
+{
+    outStripL = 0u;
+    outStripR = 0u;
+    outStripT = 0u;
+    outStripB = 0u;
+    if (in.workW == 0u || in.workH == 0u ||
+        HandleSingleCardinalStripSelection(in, outStripL, outStripR, outStripT, outStripB))
+    {
+        return;
+    }
+
+    const uint32_t cx = (in.hasLeft ? 1u : 0u) + (in.hasRight ? 1u : 0u);
+    const uint32_t cy = (in.hasTop ? 1u : 0u) + (in.hasBottom ? 1u : 0u);
+    const uint32_t minSide = std::max(32u, std::min(in.workW, in.workH) / 6u);
+
+    std::vector<uint32_t> candX;
+    std::vector<uint32_t> candY;
+    const uint32_t idealX =
+        BuildAxisStripCandidates(in.hasLeft, in.hasRight, in.maxLeft, in.maxRight, in.workW,
+                                 minSide, candX);
+    const uint32_t idealY =
+        BuildAxisStripCandidates(in.hasTop, in.hasBottom, in.maxTop, in.maxBottom, in.workH,
+                                 minSide, candY);
+
+    uint32_t bestSx = idealX;
+    uint32_t bestSy = idealY;
+    double bestScore = 1e9;
+    for (uint32_t sx : candX)
+    {
+        for (uint32_t sy : candY)
+        {
+            const double w = double(in.workW + cx * sx);
+            const double h = double(in.workH + cy * sy);
+            const double minErr = MinGeminiStandardAspectError(w / std::max(1.0, h));
+            const double dev = double(std::abs(long(sx) - long(idealX))) / double(in.workW) +
+                               double(std::abs(long(sy) - long(idealY))) / double(in.workH);
+            const double score = minErr * 12.0 + dev;
+            if (score < bestScore)
+            {
+                bestScore = score;
+                bestSx = sx;
+                bestSy = sy;
+            }
+        }
+    }
+    outStripL = in.hasLeft ? bestSx : 0u;
+    outStripR = in.hasRight ? bestSx : 0u;
+    outStripT = in.hasTop ? bestSy : 0u;
+    outStripB = in.hasBottom ? bestSy : 0u;
 }
 
 bool EncodeEditorRgbPng(uint32_t width, uint32_t height, const std::vector<uint8_t> &rgba,
@@ -1302,6 +1786,261 @@ void AppendTextureStyleAlignmentPrompt(EditorAiMapKind kind, EditorAiTextureStyl
                    "structure without blocky pixel-art stair-stepping.";
     }
 }
+bool AreRefDiffuseBuffersSame(const EditorAiRefTextureBuffers &a,
+                              const EditorAiRefTextureBuffers &b)
+{
+    if (!a.materialName.empty() && !b.materialName.empty())
+    {
+        return a.materialName == b.materialName;
+    }
+    return a.diffuseWidth == b.diffuseWidth && a.diffuseHeight == b.diffuseHeight &&
+           a.diffuseRgba == b.diffuseRgba;
+}
+
+uint32_t MaxExtraGeminiRefImagesForModel(std::string_view model)
+{
+    return (model.find("2.5-flash") != std::string_view::npos) ? 2u : 5u;
+}
+
+std::vector<const EditorAiRefTextureBuffers *> CollectUniqueExtraRefTiles(
+    const EditorAiInferenceRequest &req, uint32_t maxExtra)
+{
+    static constexpr int kPriorityOrder[8] = {
+        kEditorAiGridLeft,    kEditorAiGridRight,    kEditorAiGridTop,      kEditorAiGridBottom,
+        kEditorAiGridTopLeft, kEditorAiGridTopRight, kEditorAiGridBottomLeft, kEditorAiGridBottomRight,
+    };
+    std::vector<const EditorAiRefTextureBuffers *> out;
+    auto tryAdd = [&](const EditorAiRefTextureBuffers &buf) {
+        if (out.size() >= maxExtra || !buf.HasDiffuse())
+        {
+            return;
+        }
+        for (const EditorAiRefTextureBuffers *existing : out)
+        {
+            if (AreRefDiffuseBuffersSame(*existing, buf))
+            {
+                return;
+            }
+        }
+        out.push_back(&buf);
+    };
+    for (int cell : kPriorityOrder)
+    {
+        tryAdd(req.neighborGrid[size_t(cell)]);
+    }
+    for (const EditorAiRefTextureBuffers &s : req.styleRefs)
+    {
+        tryAdd(s);
+    }
+    return out;
+}
+
+struct PromptRefSummary
+{
+    uint8_t cardinalMask = 0u;
+    bool hasAnyRef = false;
+    size_t extraRefCount = 0u;
+};
+
+PromptRefSummary SummarizePromptRefs(const EditorAiInferenceRequest &req)
+{
+    PromptRefSummary out;
+    bool anyGrid = false;
+    for (int cell = 0; cell < 9; cell++)
+    {
+        if (cell != kEditorAiGridCenter && req.neighborGrid[size_t(cell)].HasDiffuse())
+        {
+            anyGrid = true;
+            break;
+        }
+    }
+    if (anyGrid || !req.styleRefs.empty())
+    {
+        out.hasAnyRef = true;
+        if (req.neighborGrid[kEditorAiGridLeft].HasDiffuse())
+            out.cardinalMask |= kEditorAiCardinalLeft;
+        if (req.neighborGrid[kEditorAiGridRight].HasDiffuse())
+            out.cardinalMask |= kEditorAiCardinalRight;
+        if (req.neighborGrid[kEditorAiGridTop].HasDiffuse())
+            out.cardinalMask |= kEditorAiCardinalTop;
+        if (req.neighborGrid[kEditorAiGridBottom].HasDiffuse())
+            out.cardinalMask |= kEditorAiCardinalBottom;
+        out.extraRefCount =
+            CollectUniqueExtraRefTiles(req, MaxExtraGeminiRefImagesForModel(req.geminiModel)).size();
+        return out;
+    }
+    if (HasValidGeminiRefDiffuse(req))
+    {
+        out.hasAnyRef = true;
+        const int idx = EditorAiCardinalIndexForEdge(req.referenceEdge);
+        if (idx >= 0)
+        {
+            out.cardinalMask = uint8_t(1u << unsigned(idx));
+        }
+        out.extraRefCount = 1u;
+    }
+    return out;
+}
+
+std::string DescribeActiveCardinalSides(uint8_t mask)
+{
+    if (mask == (kEditorAiCardinalLeft | kEditorAiCardinalRight | kEditorAiCardinalTop |
+                 kEditorAiCardinalBottom))
+    {
+        return "all four surrounding";
+    }
+    std::vector<const char *> names;
+    if ((mask & kEditorAiCardinalLeft) != 0u)
+        names.push_back("left");
+    if ((mask & kEditorAiCardinalRight) != 0u)
+        names.push_back("right");
+    if ((mask & kEditorAiCardinalTop) != 0u)
+        names.push_back("top");
+    if ((mask & kEditorAiCardinalBottom) != 0u)
+        names.push_back("bottom");
+    if (names.empty())
+        return "adjacent";
+    if (names.size() == 1u)
+        return names[0];
+    if (names.size() == 2u)
+        return std::string(names[0]) + " and " + names[1];
+    return std::string(names[0]) + ", " + names[1] + ", and " + names[2];
+}
+
+void AppendReferencePromptInstructions(const EditorAiInferenceRequest &req,
+                                       const PromptRefSummary &refSummary, std::string &outTask)
+{
+    if (!refSummary.hasAnyRef)
+    {
+        return;
+    }
+    const std::string sides = DescribeActiveCardinalSides(refSummary.cardinalMask);
+    const std::string extraImagesDesc =
+        (refSummary.extraRefCount <= 1u)
+            ? std::string("Image 2 is a full finished reference tile for global palette and "
+                          "finish consistency.")
+            : ("Images 2.." + std::to_string(1u + refSummary.extraRefCount) +
+               " are finished neighbor and style reference tiles for global palette, lighting "
+               "tone, and material finish consistency.");
+
+    if (req.mapKind == EditorAiMapKind::Upscale)
+    {
+        if (refSummary.cardinalMask != 0u)
+        {
+            if (req.bridgeCenterFromNeighbors)
+            {
+                outTask +=
+                    " You are given multiple images. Image 1 is a stitched canvas whose " + sides +
+                    " strip(s) show finished adjacent neighbor tiles around a neutral gray center "
+                    "gap. " +
+                    extraImagesDesc +
+                    " Preserve the finished " + sides +
+                    " strip(s) verbatim and synthesize a seamless new center panel bridging all "
+                    "horizontal and vertical rails, moldings, trim, bolts, paint hues, and "
+                    "surface wear across EVERY joined boundary with ZERO pixel offset and ZERO "
+                    "step. Strictly preserve Image 1's exact canvas proportions.";
+                return;
+            }
+            outTask +=
+                " You are given multiple images. Image 1 is a stitched canvas whose " + sides +
+                " strip(s) contain finished adjacent neighbor edges around the center target "
+                "tile. " +
+                extraImagesDesc +
+                " Preserve all finished " + sides +
+                " strip(s) and continue all rails, moldings, trim, bolts, seams, paint hues, and "
+                "surface wear seamlessly across EVERY boundary with ZERO pixel offset, ZERO "
+                "height step, and ZERO color shift while keeping center macro layout 1:1.";
+            return;
+        }
+        outTask += " You are given " + extraImagesDesc +
+                   " Image 1 is the target diffuse texture whose exact macro layout and geometry "
+                   "you must upscale and output 1:1 while matching the reference tiles' exact "
+                   "paint hue, surface finish, lighting tone, and texture fidelity without "
+                   "copying their layout.";
+        return;
+    }
+
+    if (refSummary.cardinalMask != 0u &&
+        (req.mapKind == EditorAiMapKind::Height || req.mapKind == EditorAiMapKind::Normals ||
+         req.mapKind == EditorAiMapKind::Gloss))
+    {
+        outTask += " The input image is a stitched canvas combining finished adjacent " + sides +
+                   " strip(s) around the center target panel. Produce one globally consistent "
+                   "monochrome map across the ENTIRE stitched canvas with uniform depth/value "
+                   "calibration, contrast, and zero brightness or height discontinuity across "
+                   "every boundary between the strips and the center panel.";
+    }
+}
+
+void AppendSeamlessPromptRule(const EditorAiInferenceRequest &req,
+                              const PromptRefSummary &refSummary, std::string &outTask)
+{
+    if (!req.seamless)
+    {
+        return;
+    }
+    bool wrapX = true;
+    bool wrapY = true;
+    ResolveEditorAiSeamlessAxesMask(req.seamless, refSummary.cardinalMask, wrapX, wrapY);
+    if (wrapX && wrapY)
+    {
+        outTask += " Keep seamless periodic tileability across top/bottom and left/right borders.";
+    }
+    else if (!wrapX && wrapY)
+    {
+        outTask += " Keep seamless vertical tileability across top/bottom borders only; do NOT "
+                   "wrap horizontally across the joined edge.";
+    }
+    else if (wrapX && !wrapY)
+    {
+        outTask += " Keep seamless horizontal tileability across left/right borders only; do NOT "
+                   "wrap vertically across the joined edge.";
+    }
+    else
+    {
+        outTask += " Do NOT wrap opposite outer edges onto each other; align every border "
+                   "continuously to its adjacent reference strip.";
+    }
+}
+
+bool EncodeGeminiInputImages(const EditorAiInferenceRequest &req,
+                             const PreparedGeminiCanvas &canvas,
+                             std::vector<std::string> &outB64Images, std::string &outError)
+{
+    outB64Images.clear();
+    std::vector<uint8_t> pngBytes;
+    if (!EncodeEditorRgbPng(canvas.canvasW, canvas.canvasH, canvas.rgba, pngBytes))
+    {
+        outError = "Failed encoding input PNG for Gemini API.";
+        return false;
+    }
+    outB64Images.push_back(EncodeBase64(pngBytes.data(), pngBytes.size()));
+
+    if (req.mapKind == EditorAiMapKind::Upscale)
+    {
+        const bool pixelArt =
+            (ResolveEffectiveGeminiTextureStyle(req) == EditorAiTextureStyle::PixelArt);
+        const uint32_t maxExtra = MaxExtraGeminiRefImagesForModel(req.geminiModel);
+        const std::vector<const EditorAiRefTextureBuffers *> refs =
+            CollectUniqueExtraRefTiles(req, maxExtra);
+        for (const EditorAiRefTextureBuffers *rb : refs)
+        {
+            std::vector<uint8_t> refWork;
+            uint32_t refW = 0u;
+            uint32_t refH = 0u;
+            ScaleRgbaForGeminiCanvas(rb->diffuseRgba, rb->diffuseWidth, rb->diffuseHeight, pixelArt,
+                                     refWork, refW, refH);
+            std::vector<uint8_t> refPng;
+            if (!EncodeEditorRgbPng(refW, refH, refWork, refPng))
+            {
+                outError = "Failed encoding reference PNG for Gemini API.";
+                return false;
+            }
+            outB64Images.push_back(EncodeBase64(refPng.data(), refPng.size()));
+        }
+    }
+    return true;
+}
 } // namespace
 
 std::string BuildGeminiPbrPrompt(const EditorAiInferenceRequest &req)
@@ -1337,11 +2076,10 @@ std::string BuildGeminiPbrPrompt(const EditorAiInferenceRequest &req)
         break;
     }
 
+    const PromptRefSummary refSummary = SummarizePromptRefs(req);
     AppendTextureStyleAlignmentPrompt(req.mapKind, style, task);
-    if (req.seamless)
-    {
-        task += " Keep seamless periodic tileability across top/bottom and left/right borders.";
-    }
+    AppendSeamlessPromptRule(req, refSummary, task);
+    AppendReferencePromptInstructions(req, refSummary, task);
     const std::string extra = TrimString(req.userPrompt);
     if (!extra.empty())
     {
@@ -1351,17 +2089,32 @@ std::string BuildGeminiPbrPrompt(const EditorAiInferenceRequest &req)
     return task;
 }
 
-std::string BuildGeminiGenerateContentJson(const std::string &prompt, const std::string &pngBase64,
-                                           const std::string &aspectRatio,
-                                           const std::string &imageSize)
+std::string BuildGeminiGenerateContentJsonWithImages(const std::string &prompt,
+                                                     const std::vector<std::string> &pngBase64Images,
+                                                     const std::string &aspectRatio,
+                                                     const std::string &imageSize)
 {
+    size_t extraCap = 320u;
+    for (const std::string &b64 : pngBase64Images)
+    {
+        extraCap += b64.size() + 64u;
+    }
     std::string json;
-    json.reserve(prompt.size() + pngBase64.size() + 320u);
+    json.reserve(prompt.size() + extraCap);
     json += "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":";
     AppendEscapedEditorJsonString(json, prompt);
-    json += "},{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":";
-    AppendEscapedEditorJsonString(json, pngBase64);
-    json += "}}]}],\"generationConfig\":{\"responseModalities\":[\"IMAGE\",\"TEXT\"],"
+    json += "}";
+    for (const std::string &b64 : pngBase64Images)
+    {
+        if (b64.empty())
+        {
+            continue;
+        }
+        json += ",{\"inlineData\":{\"mimeType\":\"image/png\",\"data\":";
+        AppendEscapedEditorJsonString(json, b64);
+        json += "}}";
+    }
+    json += "]}],\"generationConfig\":{\"responseModalities\":[\"IMAGE\",\"TEXT\"],"
             "\"imageConfig\":{\"aspectRatio\":";
     AppendEscapedEditorJsonString(json, aspectRatio);
     if (!imageSize.empty())
@@ -1371,6 +2124,13 @@ std::string BuildGeminiGenerateContentJson(const std::string &prompt, const std:
     }
     json += "}}}";
     return json;
+}
+
+std::string BuildGeminiGenerateContentJson(const std::string &prompt, const std::string &pngBase64,
+                                           const std::string &aspectRatio,
+                                           const std::string &imageSize)
+{
+    return BuildGeminiGenerateContentJsonWithImages(prompt, { pngBase64 }, aspectRatio, imageSize);
 }
 
 bool ParseGeminiGenerateContentResponse(const std::string &responseJson,
@@ -1438,24 +2198,26 @@ EditorAiInferenceResult RunEditorAiGeminiInferenceWithTransport(
         return res;
     }
 
-    ReportProgress(req.progressCb, 10, "Preparing image for Gemini API...");
-    const PreparedGeminiCanvas canvas = PrepareGeminiInputCanvas(req);
-    std::vector<uint8_t> pngBytes;
-    if (!EncodeEditorRgbPng(canvas.canvasW, canvas.canvasH, canvas.rgba, pngBytes))
+    EditorAiInferenceRequest normReq = req;
+    PopulateEditorAiLegacyRefIntoGrid(normReq);
+
+    ReportProgress(normReq.progressCb, 10, "Preparing image for Gemini API...");
+    const PreparedGeminiCanvas canvas = PrepareGeminiInputCanvas(normReq);
+    std::vector<std::string> b64Images;
+    if (!EncodeGeminiInputImages(normReq, canvas, b64Images, res.errorMessage))
     {
-        res.errorMessage = "Failed encoding input PNG for Gemini API.";
         return res;
     }
 
-    const std::string model = SanitizeGeminiModelId(req.geminiModel);
-    const std::string prompt = BuildGeminiPbrPrompt(req);
+    const std::string model = SanitizeGeminiModelId(normReq.geminiModel);
+    const std::string prompt = BuildGeminiPbrPrompt(normReq);
     const std::string aspect = SelectGeminiAspectRatio(canvas.canvasW, canvas.canvasH);
-    const std::string sizeOpt = TrimString(req.geminiImageSize);
-    const std::string payload = BuildGeminiGenerateContentJson(
-        prompt, EncodeBase64(pngBytes.data(), pngBytes.size()), aspect, sizeOpt);
+    const std::string sizeOpt = TrimString(normReq.geminiImageSize);
+    const std::string payload =
+        BuildGeminiGenerateContentJsonWithImages(prompt, b64Images, aspect, sizeOpt);
     const std::string url = std::string(kGeminiApiBase) + model + ":generateContent";
 
-    ReportProgress(req.progressCb, 30, "Waiting for Gemini API response...");
+    ReportProgress(normReq.progressCb, 30, "Waiting for Gemini API response...");
     EditorAiGeminiHttpResponse httpResp;
     if (!transport(url, apiKey, payload, cancelRequested, httpResp))
     {
@@ -1470,7 +2232,7 @@ EditorAiInferenceResult RunEditorAiGeminiInferenceWithTransport(
         return res;
     }
 
-    ReportProgress(req.progressCb, 80, "Decoding Gemini image output...");
+    ReportProgress(normReq.progressCb, 80, "Decoding Gemini image output...");
     ParsedGeminiImageResponse parsed;
     ParseGeminiGenerateContentResponse(httpResp.body, parsed);
     if (httpResp.statusCode != 200 || !parsed.hasImage)
@@ -1488,11 +2250,32 @@ EditorAiInferenceResult RunEditorAiGeminiInferenceWithTransport(
         return res;
     }
 
-    CropTiledImageIfNeeded(decRgba, decW, decH, canvas.tileCols, canvas.tileRows);
-    FinalizeGeminiInferenceOutput(req, decRgba, decW, decH, res);
+    if (canvas.gridLayout.HasAnyStrip())
+    {
+        SplitGeminiGridImages split;
+        if (!SplitDecodedGridStitchedGeminiImages(decRgba, decW, decH, canvas.gridLayout, split))
+        {
+            res.errorMessage = "Failed splitting stitched Gemini output.";
+            return res;
+        }
+        if (normReq.mapKind == EditorAiMapKind::Upscale)
+        {
+            FinalizeGeminiInferenceOutput(normReq, split.targetRgba, split.targetW, split.targetH,
+                                          res);
+        }
+        else
+        {
+            FinalizeStitchedGridGeminiPbrOutput(normReq, canvas.gridLayout, split, res);
+        }
+    }
+    else
+    {
+        CropTiledImageIfNeeded(decRgba, decW, decH, canvas.tileCols, canvas.tileRows);
+        FinalizeGeminiInferenceOutput(normReq, decRgba, decW, decH, res);
+    }
     res.providerLabel = "Gemini API (" + model + ")";
     res.ok = true;
-    ReportProgress(req.progressCb, 100, "Done");
+    ReportProgress(normReq.progressCb, 100, "Done");
     return res;
 }
 
