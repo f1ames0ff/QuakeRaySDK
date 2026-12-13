@@ -466,6 +466,30 @@ if(QR_BUILD_TESTS)
         COMMAND qray_light_set_access_tests "${CMAKE_CURRENT_SOURCE_DIR}/Source/Shaders/Reflection/HLSL")
     set_tests_properties(qray_light_set_access_tests PROPERTIES TIMEOUT 30)
 
+    add_executable(qray_core_cleanroom_tests Tests/CoreCleanroomTests.cpp)
+    target_compile_features(qray_core_cleanroom_tests PRIVATE cxx_std_20)
+    target_include_directories(qray_core_cleanroom_tests PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_core_cleanroom_tests PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_core_cleanroom_tests PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_core_cleanroom_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_core_cleanroom_tests>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_core_cleanroom_tests PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_core_cleanroom_tests PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_core_cleanroom_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_core_cleanroom_tests>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_core_cleanroom_tests COMMAND qray_core_cleanroom_tests)
+    set_tests_properties(qray_core_cleanroom_tests PROPERTIES TIMEOUT 30)
+
     add_executable(qray_spatial_twin_gpu Tests/SpatialTwinGpu.cpp)
     target_compile_features(qray_spatial_twin_gpu PRIVATE cxx_std_20)
     target_include_directories(qray_spatial_twin_gpu PRIVATE Include Source)
@@ -961,30 +985,42 @@ if(QR_BUILD_TESTS)
     set_tests_properties(qray_surface_stains_smoke PROPERTIES TIMEOUT 180
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
-    add_executable(qray_liquid_wave_gpu_smoke Tests/LiquidWaveGpuSmoke.cpp)
-    target_compile_features(qray_liquid_wave_gpu_smoke PRIVATE cxx_std_20)
-    target_include_directories(qray_liquid_wave_gpu_smoke PRIVATE Include Source)
-    if(WIN32)
-        target_compile_definitions(qray_liquid_wave_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
-        target_link_libraries(qray_liquid_wave_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi user32)
-        add_custom_command(TARGET qray_liquid_wave_gpu_smoke POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_RUNTIME_DLL}"
-                "$<TARGET_FILE_DIR:qray_liquid_wave_gpu_smoke>/amd_fidelityfx_vk.dll"
-            VERBATIM)
-    else()
-        find_package(X11 REQUIRED)
-        target_compile_definitions(qray_liquid_wave_gpu_smoke PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
-        target_link_libraries(qray_liquid_wave_gpu_smoke PRIVATE renderer nvrhi_vk nvrhi X11::X11)
-        add_custom_command(TARGET qray_liquid_wave_gpu_smoke POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${QR_FFX_VK_SO}"
-                "$<TARGET_FILE_DIR:qray_liquid_wave_gpu_smoke>/libamd_fidelityfx_vk.so"
-            VERBATIM)
-    endif()
     add_test(NAME qray_liquid_wave_gpu_smoke COMMAND qray_liquid_wave_gpu_smoke
         "${CMAKE_CURRENT_SOURCE_DIR}/Build")
     set_tests_properties(qray_liquid_wave_gpu_smoke PROPERTIES TIMEOUT 180
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
+    set(QR_SHADOW_MAP_SPV "${QR_PROBE_DIR}/ShadowMap.vert.spv")
+    add_custom_command(OUTPUT "${QR_SHADOW_MAP_SPV}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${QR_PROBE_DIR}"
+        COMMAND "${QR_DXC}" -spirv -fspv-target-env=vulkan1.2 -T vs_6_2 -E main
+            "${CMAKE_CURRENT_SOURCE_DIR}/Source/Shaders/HLSL/ShadowMap.vert.hlsl"
+            -Fo "${QR_SHADOW_MAP_SPV}"
+        DEPENDS Source/Shaders/HLSL/ShadowMap.vert.hlsl
+        VERBATIM)
+    add_executable(qray_shadow_map_pass_gpu Tests/ShadowMapPassGpu.cpp "${QR_SHADOW_MAP_SPV}")
+    target_compile_features(qray_shadow_map_pass_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_shadow_map_pass_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_shadow_map_pass_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_shadow_map_pass_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_shadow_map_pass_gpu POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_shadow_map_pass_gpu>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_shadow_map_pass_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_shadow_map_pass_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_shadow_map_pass_gpu POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_shadow_map_pass_gpu>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_shadow_map_pass_gpu COMMAND qray_shadow_map_pass_gpu "${QR_PROBE_DIR}")
+    set_tests_properties(qray_shadow_map_pass_gpu PROPERTIES TIMEOUT 120
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 endif()
 
