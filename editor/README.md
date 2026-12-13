@@ -57,10 +57,13 @@ panel authors in meters is stated in units by its builder first - the same
 `METRIC_TO_QUAKEUNIT` the game wraps its metric cvars in - so the boundary
 stays the only place the two spaces meet.
 
-The panel has five tabs: `Scene` (frame stats, the selection and the light
+The panel exposes tabs for `Scene` (frame stats, the selection, and the light
 authoring above), `Entities` (the map and custom light lists), `Render` (the
-global settings above), `Materials`, and `Physics` (dismemberment cut-plane
-authoring via `qray::dismember` and `qray.dismember.yaml`). The
+global settings above plus cosmic/cirrus/planet sky controls), `Materials`,
+`Effects & VFX` (unified level effects and particle emitter authoring),
+`Decorations` (`qray.models.yaml` prop placement), and `Physics` (dismemberment
+cut-plane authoring via `qray::dismember` and `qray.dismember.yaml`), backed by
+centralized localized inspector field names and tooltips (`EditorFieldCatalog`). The
 `Scene` body scrolls, because the selection and sun blocks are taller than a
 720p window once the panel is fixed at 660 px; the key hints stay pinned below
 the scroll area. The light fields log their screen rectangle to `editor.log`
@@ -315,6 +318,17 @@ Applied `texture_height` maps and the `parallax_scale` slider drive Relief Paral
 Occlusion Mapping (linear ray march + binary search + cavity micro-AO) in primary
 and reflection rays by packing height into the baked normal map alpha channel when
 subsurface scattering and glass transparency are inactive.
+
+For seamless multi-tile architecture and trim sets, the generator provides a
+**3x3 numpad Seam Grid** (`7..9 / 4..6 / 1..3`) around target cell `5` with neighbor
+edge/corner stitching and Cloud **Bridge center from neighbors**, persistent
+**Style Refs** (up to 4 non-adjacent room textures), multi-strip **Height** /
+**Gloss** calibration across borders, 4-border + 4-corner Scharr normal
+estimation, a live **3x3 Preview** toggle, and automatic base diffuse / preview /
+cell `5` refresh immediately on `Upscale` / `De-lighting` **Apply**. Clicking a
+grid cell or `+ Add` opens a virtualized **64x64 GPU thumbnail material picker**
+with `Rec` / `PBR` badges, a `Recent` strip, and a persistent search filter + `x`
+clear button shared across cells and dialog reopens.
 
 ## Run
 
