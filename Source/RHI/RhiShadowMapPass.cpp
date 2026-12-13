@@ -1,24 +1,19 @@
-/*
-* Copyright (c) 2026 Sultim Tsyrendashiev
-*
-* Permission is hereby granted, free of charge, to any person obtaining a copy
-* of this software and associated documentation files (the "Software"), to deal
-* in the Software without restriction, including without limitation the rights
-* to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-* copies of the Software, and to permit persons to whom the Software is
-* furnished to do so, subject to the following conditions:
-*
-* The above copyright notice and this permission notice shall be included in all
-* copies or substantial portions of the Software.
-*
-* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-* IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-* FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-* AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-* LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-* OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-* SOFTWARE.
-*/
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
 
 #include "RhiShadowMapPass.h"
 
@@ -26,57 +21,56 @@
 #include "RhiResources.h"
 
 #include "../Generated/ShaderCommonC.h"
-#include "../VertexCollector.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
-#include <cfloat>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <iterator>
+#include <utility>
 
-using namespace qray;
+namespace qray
+{
 
 namespace
 {
 
-// The engine blob, by the name ShaderManager knows it: "ShadowMap" is ShadowMap.vert.spv
-// (ShaderManager.cpp:57) - the only stage the legacy shadow map pipeline has (ShadowMap.cpp:313-409).
-const char *const VERTEX_SHADER_FILE_NAME = "ShadowMap.vert.spv";
+constexpr const char *VERTEX_SHADER_FILE_NAME = "ShadowMap.vert.spv";
+constexpr nvrhi::Format DEPTH_FORMAT = nvrhi::Format::D32;
+constexpr float DEPTH_CLEAR_VALUE = 1.0f;
+constexpr float MIN_ORTHO_EXTENT = 1e-6f;
+constexpr float MIN_SUN_LENGTH = 0.01f;
 
-// The legacy push-constant range is 32 floats (ShadowMap.cpp:296-305): the view-projection at offset
-// 0, written once per Render, and the model matrix at offset 64, written per draw. The HLSL push
-// block declares the same two float4x4 members at the same offsets (measured: ShadowMap.vert.hlsl
-// members 0/1 at offsets 0/64 with MatrixStride 16, RowMajor), so the bytes below are the block the
-// shader reads.
-struct ShadowMapPushConstants
+struct ShadowMapPushBlock
 {
     float viewProjection[16];
     float model[16];
 };
 
-static_assert(offsetof(ShadowMapPushConstants, viewProjection) == 0);
-static_assert(offsetof(ShadowMapPushConstants, model) == 64);
-static_assert(sizeof(ShadowMapPushConstants) == 128);
+static_assert(offsetof(ShadowMapPushBlock, viewProjection) == 0);
+static_assert(offsetof(ShadowMapPushBlock, model) == 64);
+static_assert(sizeof(ShadowMapPushBlock) == 128);
 
-// The numbers the input layout is built from, taken from the two structs the geometry actually uses:
-// the legacy pipeline binds QrVertex (ShadowMap.cpp:325, :332) while the collector stores the
-// byte-identical ShVertex (VertexCollector.cpp:296 sets vertexStride = sizeof(ShVertex), and
-// ShaderCommonC.h:203-216 declares it). Asserting both shapes keeps the RHI pipeline and the data
-// from drifting: position first, 80-byte stride.
 static_assert(offsetof(QrVertex, position) == 0);
 static_assert(sizeof(QrVertex) == 80);
 static_assert(offsetof(ShVertex, position) == 0);
 static_assert(sizeof(ShVertex) == sizeof(QrVertex));
+static_assert(sizeof(RhiShadowMapPass::DrawBatch) == 80);
 
-// The legacy depth image: VK_FORMAT_D32_SFLOAT, 4096x4096, one mip, one layer, one sample
-// (ShadowMap.cpp:161-203). NVRHI calls the format D32 (vulkan-constants.cpp:93) and the legacy
-// clear value is 1.0 (ShadowMap.cpp:590-591).
-constexpr nvrhi::Format DEPTH_FORMAT = nvrhi::Format::D32;
-constexpr float DEPTH_CLEAR_VALUE = 1.0f;
+struct SunBasis
+{
+    float left[3];
+    float up[3];
+    float look[3];
+};
 
-constexpr uint32_t PUSH_CONSTANT_SIZE = uint32_t(sizeof(ShadowMapPushConstants));
+struct AxisBounds
+{
+    float lo;
+    float hi;
+};
 
 void LogMessage(const RhiShadowMapPass::PrintFunction &print, const std::string &message)
 {
@@ -86,192 +80,220 @@ void LogMessage(const RhiShadowMapPass::PrintFunction &print, const std::string 
     }
 }
 
-// The vector helpers of the legacy helper (qray::Utils::Normalize, Utils.cpp:216-231, and
-// qray::Utils::Cross, Utils.cpp:248-253), reimplemented here so that this translation unit does not
-// pull in Utils.h and its Vulkan declarations. The arithmetic is the same, including the 0.01 length
-// threshold and the "a degenerate direction becomes zero" fallback of the legacy Normalize.
-float Dot3(const float a[3], const float b[3])
+void Normalize3(float vec[3])
 {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-
-float Length3(const float v[3])
-{
-    return std::sqrt(Dot3(v, v));
-}
-
-void Normalize3(float inout[3])
-{
-    const float len = Length3(inout);
-
-    if (len > 0.01f)
+    const float len = std::sqrt(vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]);
+    if (len > MIN_SUN_LENGTH)
     {
-        inout[0] /= len;
-        inout[1] /= len;
-        inout[2] /= len;
-    }
-    else
-    {
-        assert(0);
-        inout[0] = inout[1] = inout[2] = 0.0f;
-    }
-}
-
-void Cross3(const float a[3], const float b[3], float r[3])
-{
-    r[0] = a[1] * b[2] - a[2] * b[1];
-    r[1] = a[2] * b[0] - a[0] * b[2];
-    r[2] = a[0] * b[1] - a[1] * b[0];
-}
-
-// The 4x4 product of the engine's Matrix::Multiply (Matrix.cpp:210-223), reimplemented with the same
-// index arithmetic and the same summation order. For the column-major storage both matrices use,
-// `result[i * 4 + j] = sum_k a[i * 4 + k] * b[k * 4 + j]` computes result = b * a, which is why the
-// legacy calls Multiply(out, viewMatrix, projectionMatrix) to get Proj * View (ShadowMap.cpp:
-// 131-136).
-void Multiply4x4(float *result, const float *a, const float *b)
-{
-    for (int i = 0; i < 4; i++)
-    {
-        for (int j = 0; j < 4; j++)
-        {
-            result[i * 4 + j] =
-                a[i * 4 + 0] * b[0 * 4 + j] +
-                a[i * 4 + 1] * b[1 * 4 + j] +
-                a[i * 4 + 2] * b[2 * 4 + j] +
-                a[i * 4 + 3] * b[3 * 4 + j];
-        }
-    }
-}
-
-// The faithful reimplementation of the legacy file-local ComputeViewProjection (ShadowMap.cpp:
-// 36-139). Every step is the same: the world-up basis with the z-axis special case, the
-// from-sun look direction used as-is (the legacy comment at ShadowMap.cpp:48-54 explains why the
-// direction must NOT be negated - the camera looks FROM the sun), the view matrix whose rows are
-// left/up/look, the world AABB fitted into view space, the squared XY footprint, the [0,1]
-// orthographic projection, the `Proj * View` product and the returned depth extent.
-//
-// 'sunDirection' is the from-sun direction the host's shadowLightDir carries (VulkanDevice.cpp:
-// 945-951). 'aabbMin'/'aabbMax' are the world bounds (VulkanDevice.cpp:953-956). Both outputs are
-// always written, exactly like the legacy helper, which Render calls before it checks whether there
-// is anything to draw.
-void ComputeViewProjection(const float sunDirection[3],
-                           const float aabbMin[3], const float aabbMax[3],
-                           float outViewProjection[16], float *outDepthScale)
-{
-    float upDir[3] = {0, 0, 1};
-    // handle both sun straight up (z=+1) and straight down / zenith (z=-1);
-    // in both cases lookDir is parallel to world up and the cross product would be zero
-    if (std::fabs(sunDirection[2]) >= 0.99f)
-    {
-        upDir[0] = 1.0f; upDir[1] = 0.0f; upDir[2] = 0.0f;
+        const float invLen = 1.0f / len;
+        vec[0] *= invLen;
+        vec[1] *= invLen;
+        vec[2] *= invLen;
+        return;
     }
 
-    // The caller passes the FROM-sun light direction, so the shadow camera looks from the sun down
-    // at the scene; see the reference above.
-    float lookDir[3] = {sunDirection[0], sunDirection[1], sunDirection[2]};
-    Normalize3(lookDir);
+    assert(0);
+    vec[0] = 0.0f;
+    vec[1] = 0.0f;
+    vec[2] = 0.0f;
+}
 
-    float leftDir[3];
-    Cross3(upDir, lookDir, leftDir);
-    Normalize3(leftDir);
+void Cross3(const float a[3], const float b[3], float out[3])
+{
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
 
-    Cross3(lookDir, leftDir, upDir);
-    Normalize3(upDir);
+SunBasis BuildSunBasis(const float sunDirection[3])
+{
+    SunBasis basis = {};
+    basis.look[0] = sunDirection[0];
+    basis.look[1] = sunDirection[1];
+    basis.look[2] = sunDirection[2];
+    Normalize3(basis.look);
 
-    // view matrix (column-major); rows are left/up/look
-    float viewMatrix[16] = {
-        leftDir[0], upDir[0], lookDir[0], 0.0f,
-        leftDir[1], upDir[1], lookDir[1], 0.0f,
-        leftDir[2], upDir[2], lookDir[2], 0.0f,
-        0.0f, 0.0f, 0.0f, 1.0f,
+    // Avoid a degenerate cross product when the sun shines straight along +Z or -Z.
+    const bool nearVertical = std::fabs(basis.look[2]) >= 0.99f;
+    const float refUp[3] = {nearVertical ? 1.0f : 0.0f, 0.0f, nearVertical ? 0.0f : 1.0f};
+
+    Cross3(refUp, basis.look, basis.left);
+    Normalize3(basis.left);
+
+    Cross3(basis.look, basis.left, basis.up);
+    Normalize3(basis.up);
+    return basis;
+}
+
+AxisBounds ProjectAabbOntoAxis(const float axis[3],
+                               const float aabbMin[3],
+                               const float aabbMax[3])
+{
+    AxisBounds range = {0.0f, 0.0f};
+    for (int i = 0; i < 3; ++i)
+    {
+        const float coeff = axis[i];
+        range.lo += coeff * (coeff >= 0.0f ? aabbMin[i] : aabbMax[i]);
+        range.hi += coeff * (coeff >= 0.0f ? aabbMax[i] : aabbMin[i]);
+    }
+    return range;
+}
+
+void ComputeSunViewProjection(const float sunDirection[3],
+                              const float aabbMin[3],
+                              const float aabbMax[3],
+                              float outViewProjection[16],
+                              float *outDepthScale)
+{
+    const SunBasis basis = BuildSunBasis(sunDirection);
+    AxisBounds boundsX = ProjectAabbOntoAxis(basis.left, aabbMin, aabbMax);
+    AxisBounds boundsY = ProjectAabbOntoAxis(basis.up, aabbMin, aabbMax);
+    const AxisBounds boundsZ = ProjectAabbOntoAxis(basis.look, aabbMin, aabbMax);
+
+    const float extentX = boundsX.hi - boundsX.lo;
+    const float extentY = boundsY.hi - boundsY.lo;
+    const float squareSpan = std::max(extentX, extentY);
+    const float padX = 0.5f * (squareSpan - extentX);
+    const float padY = 0.5f * (squareSpan - extentY);
+    boundsX.lo -= padX;
+    boundsX.hi += padX;
+    boundsY.lo -= padY;
+    boundsY.hi += padY;
+
+    const float rawWidth = boundsX.hi - boundsX.lo;
+    const float rawHeight = boundsY.hi - boundsY.lo;
+    const float rawDepth = boundsZ.hi - boundsZ.lo;
+    const float safeW = rawWidth > MIN_ORTHO_EXTENT ? rawWidth : 1.0f;
+    const float safeH = rawHeight > MIN_ORTHO_EXTENT ? rawHeight : 1.0f;
+    const float safeD = rawDepth > MIN_ORTHO_EXTENT ? rawDepth : 1.0f;
+
+    const float sx = 2.0f / safeW;
+    const float sy = 2.0f / safeH;
+    const float sz = 1.0f / safeD;
+    const float tx = -(boundsX.hi + boundsX.lo) / safeW;
+    const float ty = -(boundsY.hi + boundsY.lo) / safeH;
+    const float tz = -boundsZ.lo / safeD;
+
+    // Column-major product Proj * View so mul(viewProjection, float4(pos, 1)) in HLSL
+    // maps world AABB corners to [-1, 1] x [-1, 1] x [0, 1].
+    const std::array<float, 16> matrix = {
+        sx * basis.left[0], sy * basis.up[0], sz * basis.look[0], 0.0f,
+        sx * basis.left[1], sy * basis.up[1], sz * basis.look[1], 0.0f,
+        sx * basis.left[2], sy * basis.up[2], sz * basis.look[2], 0.0f,
+        tx,                 ty,               tz,                 1.0f,
     };
 
-    // fit world AABB into view space
-    float viewMin[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
-    float viewMax[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+    std::memcpy(outViewProjection, matrix.data(), sizeof(matrix));
+    *outDepthScale = rawDepth;
+}
 
-    for (int i = 0; i < 8; i++)
+std::string BuildShaderFilePath(const std::string &folder, const char *fileName)
+{
+    if (folder.empty())
     {
-        const float corner[4] = {
-            (i & 1) ? aabbMax[0] : aabbMin[0],
-            (i & 2) ? aabbMax[1] : aabbMin[1],
-            (i & 4) ? aabbMax[2] : aabbMin[2],
-            1.0f,
-        };
+        return fileName;
+    }
 
-        for (int k = 0; k < 4; k++)
+    const char tail = folder.back();
+    if (tail == '/' || tail == '\\')
+    {
+        return folder + fileName;
+    }
+
+    return folder + '/' + fileName;
+}
+
+bool HasIndexedBatch(std::span<const RhiShadowMapPass::DrawBatch> batches)
+{
+    return std::any_of(batches.begin(), batches.end(),
+                       [](const RhiShadowMapPass::DrawBatch &batch) { return batch.indexCount > 0u; });
+}
+
+bool BatchListHasBuffers(std::span<const RhiShadowMapPass::DrawBatch> batches,
+                         nvrhi::IBuffer *pVertexBuffer,
+                         nvrhi::IBuffer *pIndexBuffer)
+{
+    if (batches.empty())
+    {
+        return true;
+    }
+    if (pVertexBuffer == nullptr)
+    {
+        return false;
+    }
+    return !HasIndexedBatch(batches) || pIndexBuffer != nullptr;
+}
+
+bool BufferLacksUsageFlag(nvrhi::IBuffer *pBuffer, bool expectVertex)
+{
+    if (pBuffer == nullptr)
+    {
+        return false;
+    }
+    const nvrhi::BufferDesc &desc = pBuffer->getDesc();
+    return expectVertex ? !desc.isVertexBuffer : !desc.isIndexBuffer;
+}
+
+bool AreMatricesEqual(const float a[16], const float b[16])
+{
+    for (int i = 0; i < 16; ++i)
+    {
+        if (a[i] != b[i])
         {
-            const float v =
-                viewMatrix[0 * 4 + k] * corner[0] +
-                viewMatrix[1 * 4 + k] * corner[1] +
-                viewMatrix[2 * 4 + k] * corner[2] +
-                viewMatrix[3 * 4 + k] * corner[3];
-
-            if (k < 3)
-            {
-                viewMin[k] = std::min(viewMin[k], v);
-                viewMax[k] = std::max(viewMax[k], v);
-            }
+            return false;
         }
     }
-
-    float diagonal[3];
-    for (int k = 0; k < 3; k++)
-    {
-        diagonal[k] = viewMax[k] - viewMin[k];
-    }
-
-    const float maxXY = std::max(diagonal[0], diagonal[1]);
-
-    // make the XY footprint square
-    viewMin[0] -= (maxXY - diagonal[0]) * 0.5f;
-    viewMin[1] -= (maxXY - diagonal[1]) * 0.5f;
-    viewMax[0] += (maxXY - diagonal[0]) * 0.5f;
-    viewMax[1] += (maxXY - diagonal[1]) * 0.5f;
-
-    // orthographic projection (column-major)
-    const float width  = viewMax[0] - viewMin[0];
-    const float height = viewMax[1] - viewMin[1];
-    const float depth  = viewMax[2] - viewMin[2];
-
-    float projectionMatrix[16] = {
-        2.0f / width, 0.0f, 0.0f, 0.0f,
-        0.0f, 2.0f / height, 0.0f, 0.0f,
-        0.0f, 0.0f, 1.0f / depth, 0.0f,
-        -(viewMax[0] + viewMin[0]) / width,
-        -(viewMax[1] + viewMin[1]) / height,
-        -viewMin[2] / depth,
-        1.0f,
-    };
-
-    // Proj * View = world -> view -> clip, the convention every other engine matrix uses; see the
-    // Multiply4x4 comment for the operand order.
-    Multiply4x4(outViewProjection, viewMatrix, projectionMatrix);
-
-    *outDepthScale = depth;
+    return true;
 }
 
-}
-
-// Static depth cache + DrawItem layout check: Memcmp compares cached instanced draws cleanly.
-void RhiShadowMapPass::AppendDrawInfos(const std::vector<VertexCollector::GeometryDrawInfo> &infos,
-                                       std::vector<DrawItem> &outItems)
+bool AreDrawBatchesEqual(const std::vector<RhiShadowMapPass::DrawBatch> &a,
+                         const std::vector<RhiShadowMapPass::DrawBatch> &b)
 {
-    static_assert(sizeof(DrawItem) == 80, "DrawItem must have no padding");
-    outItems.reserve(outItems.size() + infos.size());
-
-    for (const VertexCollector::GeometryDrawInfo &info : infos)
+    if (a.size() != b.size())
     {
-        DrawItem item = {};
-        memcpy(item.model, info.model, sizeof(item.model));
-        item.baseVertex = info.baseVertex;
-        item.firstIndex = info.firstIndex;
-        item.indexCount = info.indexCount;
-        item.vertexCount = info.vertexCount;
-        outItems.push_back(item);
+        return false;
     }
+    for (size_t i = 0; i < a.size(); ++i)
+    {
+        const bool indicesMatch =
+            a[i].baseVertex == b[i].baseVertex &&
+            a[i].firstIndex == b[i].firstIndex &&
+            a[i].indexCount == b[i].indexCount &&
+            a[i].vertexCount == b[i].vertexCount;
+        if (!indicesMatch || !AreMatricesEqual(a[i].model, b[i].model))
+        {
+            return false;
+        }
+    }
+    return true;
 }
+
+bool HasRequiredRenderPointers(const float *sunDirection,
+                               const float *aabbMin,
+                               const float *aabbMax,
+                               const float *outViewProjection,
+                               const float *outDepthScale)
+{
+    return sunDirection != nullptr &&
+           aabbMin != nullptr &&
+           aabbMax != nullptr &&
+           outViewProjection != nullptr &&
+           outDepthScale != nullptr;
+}
+
+std::span<const RhiShadowMapPass::DrawBatch> FirstNonEmptySpan(
+    std::span<const RhiShadowMapPass::DrawBatch> a,
+    std::span<const RhiShadowMapPass::DrawBatch> b,
+    std::span<const RhiShadowMapPass::DrawBatch> c)
+{
+    if (!a.empty())
+    {
+        return a;
+    }
+    return !b.empty() ? b : c;
+}
+
+} // namespace
 
 RhiShadowMapPass::RhiShadowMapPass() = default;
 
@@ -279,13 +301,13 @@ RhiShadowMapPass::~RhiShadowMapPass()
 {
     if (device != nullptr)
     {
-        // The pipeline, the framebuffer and the two textures reference the device and the shader
-        // module; the host destroys the pass while it can still idle the device (VulkanDevice does
-        // that before the skeleton as well), so nothing has to go through a retire queue here.
         device->waitForIdle();
     }
+    ReleaseResources();
+}
 
-    // The pipeline references its shader and layout, so it goes first.
+void RhiShadowMapPass::ReleaseResources()
+{
     pipeline = nullptr;
     staticFramebuffer = nullptr;
     staticDepthTexture = nullptr;
@@ -295,6 +317,9 @@ RhiShadowMapPass::~RhiShadowMapPass()
     pushConstantLayout = nullptr;
     inputLayout = nullptr;
     vertexShader = nullptr;
+    staticDepthValid = false;
+    depthMatchesStaticOnly = false;
+    created = false;
 }
 
 bool RhiShadowMapPass::Create(nvrhi::IDevice *pDevice,
@@ -316,58 +341,18 @@ bool RhiShadowMapPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    if (!LoadShader(VERTEX_SHADER_FILE_NAME, vertexShader))
+    if (!CreateDepthResources() || !CreatePipelineResources())
     {
+        ReleaseResources();
         return false;
     }
 
-    // The vertex input of the legacy pipeline (ShadowMap.cpp:323-339): one binding at slot 0 with the
-    // QrVertex stride and one attribute, the position at offset 0 as RGB32_FLOAT (the shader's
-    // location 0 reads .xyz of the vec4 input, the same as the legacy). The stride assertion above
-    // pins the value to the collector's ShVertex.
-    const uint32_t vertexStride = uint32_t(sizeof(QrVertex));
+    created = true;
+    return true;
+}
 
-    const nvrhi::VertexAttributeDesc vertexAttributes[] =
-    {
-        nvrhi::VertexAttributeDesc()
-            .setName("POSITION")
-            .setFormat(nvrhi::Format::RGB32_FLOAT)
-            .setBufferIndex(0)
-            .setOffset(offsetof(QrVertex, position))
-            .setElementStride(vertexStride),
-    };
-
-    // The vertex shader argument is ignored by the Vulkan backend (vulkan-shader.cpp:136-138) and
-    // passed for the D3D backends NVRHI supports.
-    inputLayout = device->createInputLayout(vertexAttributes, uint32_t(std::size(vertexAttributes)), vertexShader);
-    if (inputLayout == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the shadow map input layout");
-        return false;
-    }
-
-    // The pipeline's only layout: the 128-byte push-constant block of the legacy pipeline
-    // (ShadowMap.cpp:296-311). It declares no descriptors, so the pass creates and binds no binding
-    // set. The helper gives the layout ShaderType::All visibility, which is a superset of the
-    // legacy's VK_SHADER_STAGE_VERTEX_BIT and is what every RHI pass in this layer uses
-    // (RhiPipeline.h documents the helper).
-    const nvrhi::BindingLayoutItem layoutItems[] =
-    {
-        nvrhi::BindingLayoutItem::PushConstants(0, PUSH_CONSTANT_SIZE),
-    };
-
-    pushConstantLayout = rhi::createBindingLayout(device, layoutItems, "RhiShadowMap push constants");
-    if (pushConstantLayout == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: failed to create the shadow map push-constant layout");
-        return false;
-    }
-
-    // The depth image (ShadowMap.cpp:161-203): 4096x4096, D32, one mip, one layer, one sample, both
-    // sampled and an attachment. keepInitialState = DepthWrite makes the attachment state the state
-    // every command list starts from and returns to (the class comment has the contract); the clear
-    // of each Render makes the contents of the previous frame irrelevant, exactly like the legacy
-    // render pass's VK_ATTACHMENT_LOAD_OP_CLEAR over an UNDEFINED-sourced transition.
+bool RhiShadowMapPass::CreateDepthResources()
+{
     nvrhi::TextureDesc depthDesc;
     depthDesc.width = SHADOW_MAP_SIZE;
     depthDesc.height = SHADOW_MAP_SIZE;
@@ -389,15 +374,6 @@ bool RhiShadowMapPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The sampler of ShadowMap.cpp:210-228 as an nvrhi::SamplerDesc: linear minification and
-    // magnification (minFilter/magFilter = true mean vk::Filter::eLinear), nearest mip mode
-    // (mipFilter = false), clamp-to-border on all three axes, the opaque-white border
-    // (VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE; NVRHI's pickSamplerBorderColor maps exactly the three
-    // special colors - transparent black, opaque black and opaque white, vulkan-texture.cpp:824-849
-    // - and opaque white is the legacy's) and reduction MIN (VK_SAMPLER_REDUCTION_MODE_MIN; NVRHI
-    // attaches the VkSamplerReductionModeCreateInfoEXT itself, vulkan-texture.cpp:874-882). The
-    // god-rays shader samples with SampleLevel(..., 0), so the mip mode is a shape detail, but it is
-    // the legacy's and is kept.
     const nvrhi::SamplerDesc samplerDesc = nvrhi::SamplerDesc()
         .setMinFilter(true)
         .setMagFilter(true)
@@ -413,11 +389,8 @@ bool RhiShadowMapPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The framebuffer of the legacy pass (ShadowMap.cpp:277-289): the depth image as the only
-    // attachment, no colour attachments.
     nvrhi::FramebufferDesc framebufferDesc;
     framebufferDesc.setDepthAttachment(depthTexture);
-
     framebuffer = device->createFramebuffer(framebufferDesc);
     if (framebuffer == nullptr)
     {
@@ -425,12 +398,47 @@ bool RhiShadowMapPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The depth-only pipeline: the vertex shader alone (no fragment stage, like the legacy pipeline
-    // that sets no VkPipelineShaderStageCreateInfo for one), triangle list, front-face culling with
-    // the clockwise front face, fill solid with depth clipping on, LESS with depth test and write
-    // on, stencil off, no blend targets (ShadowMap.cpp:341-400). The raster/viewport/scissor states
-    // are dynamic (the backend always makes viewport and scissor dynamic,
-    // vulkan-graphics.cpp:390-393), so only the viewport and scissor are set per Render.
+    return true;
+}
+
+bool RhiShadowMapPass::CreatePipelineResources()
+{
+    const std::string shaderPath = BuildShaderFilePath(shaderFolderPath, VERTEX_SHADER_FILE_NAME);
+    vertexShader = rhi::loadShader(device, shaderPath, nvrhi::ShaderType::Vertex, VERTEX_SHADER_FILE_NAME);
+    if (vertexShader == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: cannot load the shadow map shader \"" + shaderPath + "\"");
+        return false;
+    }
+
+    const nvrhi::VertexAttributeDesc vertexAttributes[] = {
+        nvrhi::VertexAttributeDesc()
+            .setName("POSITION")
+            .setFormat(nvrhi::Format::RGB32_FLOAT)
+            .setBufferIndex(0)
+            .setOffset(offsetof(QrVertex, position))
+            .setElementStride(static_cast<uint32_t>(sizeof(QrVertex))),
+    };
+
+    inputLayout = device->createInputLayout(
+        vertexAttributes, static_cast<uint32_t>(std::size(vertexAttributes)), vertexShader);
+    if (inputLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the shadow map input layout");
+        return false;
+    }
+
+    const nvrhi::BindingLayoutItem layoutItems[] = {
+        nvrhi::BindingLayoutItem::PushConstants(0, static_cast<uint32_t>(sizeof(ShadowMapPushBlock))),
+    };
+
+    pushConstantLayout = rhi::createBindingLayout(device, layoutItems, "RhiShadowMap push constants");
+    if (pushConstantLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the shadow map push-constant layout");
+        return false;
+    }
+
     nvrhi::GraphicsPipelineDesc pipelineDesc;
     pipelineDesc.setVertexShader(vertexShader);
     pipelineDesc.inputLayout = inputLayout;
@@ -456,7 +464,6 @@ bool RhiShadowMapPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    created = true;
     return true;
 }
 
@@ -503,6 +510,23 @@ bool RhiShadowMapPass::EnsureStaticCacheResources()
 
     staticDepthValid = false;
     return true;
+}
+
+void RhiShadowMapPass::AppendDrawInfos(const std::vector<VertexCollector::GeometryDrawInfo> &infos,
+                                       std::vector<DrawBatch> &outBatches)
+{
+    outBatches.reserve(outBatches.size() + infos.size());
+
+    for (const VertexCollector::GeometryDrawInfo &info : infos)
+    {
+        DrawBatch batch = {};
+        std::memcpy(batch.model, info.model, sizeof(batch.model));
+        batch.baseVertex = info.baseVertex;
+        batch.firstIndex = info.firstIndex;
+        batch.indexCount = info.indexCount;
+        batch.vertexCount = info.vertexCount;
+        outBatches.push_back(batch);
+    }
 }
 
 void RhiShadowMapPass::UpdateDrawLists(
@@ -553,28 +577,45 @@ void RhiShadowMapPass::UpdateDrawLists(
     }
 }
 
-static void WarnIfMissingShadowBufferFlags(const RhiShadowMapPass::PrintFunction &print,
-                                            bool &warnedBufferFlags,
-                                            const RhiShadowMapPass::GeometryBuffers &geometryBuffers)
+bool RhiShadowMapPass::ValidateGeometryBuffers(std::span<const DrawBatch> staticBatches,
+                                               std::span<const DrawBatch> dynamicBatches,
+                                               const GeometryBuffers &geometryBuffers)
+{
+    const bool staticReady = BatchListHasBuffers(
+        staticBatches, geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+    const bool dynamicReady = BatchListHasBuffers(
+        dynamicBatches, geometryBuffers.dynamicVertices, geometryBuffers.dynamicIndices);
+
+    if (staticReady && dynamicReady)
+    {
+        return true;
+    }
+
+    if (!warnedMissingGeometryBuffers)
+    {
+        warnedMissingGeometryBuffers = true;
+        const char *which = (!staticReady && !dynamicReady) ? "the static and the dynamic"
+                            : (!staticReady ? "the static" : "the dynamic");
+        LogMessage(print, std::string("Warning: RHI: the shadow map got no geometry buffers for ") +
+                              which + " draw list, the shadow map is skipped");
+    }
+    return false;
+}
+
+void RhiShadowMapPass::WarnMissingBufferUsageFlags(const GeometryBuffers &geometryBuffers)
 {
     if (warnedBufferFlags)
     {
         return;
     }
 
-    const auto lacksFlag = [](nvrhi::IBuffer *pBuffer, bool isVertex)
-    {
-        if (pBuffer == nullptr)
-        {
-            return false;
-        }
-        const nvrhi::BufferDesc &desc = pBuffer->getDesc();
-        return isVertex ? !desc.isVertexBuffer : !desc.isIndexBuffer;
-    };
-    if (lacksFlag(geometryBuffers.staticVertices, true) ||
-        lacksFlag(geometryBuffers.staticIndices, false) ||
-        lacksFlag(geometryBuffers.dynamicVertices, true) ||
-        lacksFlag(geometryBuffers.dynamicIndices, false))
+    const bool badFlags =
+        BufferLacksUsageFlag(geometryBuffers.staticVertices, true) ||
+        BufferLacksUsageFlag(geometryBuffers.staticIndices, false) ||
+        BufferLacksUsageFlag(geometryBuffers.dynamicVertices, true) ||
+        BufferLacksUsageFlag(geometryBuffers.dynamicIndices, false);
+
+    if (badFlags)
     {
         warnedBufferFlags = true;
         LogMessage(print, "Warning: RHI: a shadow map geometry buffer lacks the "
@@ -583,106 +624,47 @@ static void WarnIfMissingShadowBufferFlags(const RhiShadowMapPass::PrintFunction
     }
 }
 
-bool RhiShadowMapPass::ValidateGeometryBuffers(const GeometryBuffers &geometryBuffers, bool anyStaticDraws)
-{
-    const bool staticReady = !anyStaticDraws ||
-        (geometryBuffers.staticVertices != nullptr && geometryBuffers.staticIndices != nullptr);
-    const bool dynamicReady = dynamicDraws.empty() ||
-        (geometryBuffers.dynamicVertices != nullptr && geometryBuffers.dynamicIndices != nullptr);
-
-    if (!staticReady || !dynamicReady)
-    {
-        if (!warnedMissingGeometryBuffers)
-        {
-            warnedMissingGeometryBuffers = true;
-            const char *which = (!staticReady && !dynamicReady) ? "the static and the dynamic"
-                              : !staticReady                    ? "the static"
-                                                                : "the dynamic";
-            LogMessage(print, std::string("Warning: RHI: the shadow map got no geometry buffers for ") +
-                               which + " draw list, the shadow map is skipped");
-        }
-        return false;
-    }
-
-    WarnIfMissingShadowBufferFlags(print, warnedBufferFlags, geometryBuffers);
-    return true;
-}
-
 void RhiShadowMapPass::RenderDirectUncached(nvrhi::ICommandList *pCommandList,
                                             const GeometryBuffers &geometryBuffers)
 {
-    pCommandList->clearDepthStencilTexture(depthTexture, nvrhi::AllSubresources,
-                                           true, DEPTH_CLEAR_VALUE, false, 0);
-    RecordDrawList(pCommandList, framebuffer, nonMovableDraws,
-                   geometryBuffers.staticVertices, geometryBuffers.staticIndices);
-    RecordDrawList(pCommandList, framebuffer, instancedDraws,
-                   geometryBuffers.staticVertices, geometryBuffers.staticIndices);
-    RecordDrawList(pCommandList, framebuffer, movableStaticDraws,
-                   geometryBuffers.staticVertices, geometryBuffers.staticIndices);
-    RecordDrawList(pCommandList, framebuffer, dynamicDraws,
-                   geometryBuffers.dynamicVertices, geometryBuffers.dynamicIndices);
+    pCommandList->clearDepthStencilTexture(
+        depthTexture, nvrhi::AllSubresources, true, DEPTH_CLEAR_VALUE, false, 0);
+    RecordBatchList(pCommandList, framebuffer, nonMovableDraws,
+                    geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+    RecordBatchList(pCommandList, framebuffer, instancedDraws,
+                    geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+    RecordBatchList(pCommandList, framebuffer, movableStaticDraws,
+                    geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+    RecordBatchList(pCommandList, framebuffer, dynamicDraws,
+                    geometryBuffers.dynamicVertices, geometryBuffers.dynamicIndices);
     depthMatchesStaticOnly = false;
-}
-
-static bool AreFloatMatricesEqual(const float a[16], const float b[16])
-{
-    for (int i = 0; i < 16; ++i)
-    {
-        if (a[i] != b[i])
-        {
-            return false;
-        }
-    }
-    return true;
-}
-
-template <typename DrawItemT>
-static bool AreShadowDrawListsEqual(const std::vector<DrawItemT> &a, const std::vector<DrawItemT> &b)
-{
-    if (a.size() != b.size())
-    {
-        return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i)
-    {
-        const bool indicesMatch =
-            a[i].baseVertex == b[i].baseVertex &&
-            a[i].firstIndex == b[i].firstIndex &&
-            a[i].indexCount == b[i].indexCount &&
-            a[i].vertexCount == b[i].vertexCount;
-        if (!indicesMatch || !AreFloatMatricesEqual(a[i].model, b[i].model))
-        {
-            return false;
-        }
-    }
-    return true;
 }
 
 void RhiShadowMapPass::RenderUsingStaticCache(nvrhi::ICommandList *pCommandList,
                                               const GeometryBuffers &geometryBuffers,
                                               const float viewProjection[16])
 {
-    const bool instancedSame = AreShadowDrawListsEqual(instancedDraws, cachedInstancedDraws);
+    const bool instancedSame = AreDrawBatchesEqual(instancedDraws, cachedInstancedDraws);
     const bool staticCacheHit =
         staticDepthValid &&
-        AreFloatMatricesEqual(cachedStaticVP, viewProjection) &&
+        AreMatricesEqual(cachedStaticVP.data(), viewProjection) &&
         cachedStaticVertices == geometryBuffers.staticVertices &&
         cachedStaticIndices == geometryBuffers.staticIndices &&
         instancedSame;
 
     if (!staticCacheHit)
     {
-        pCommandList->clearDepthStencilTexture(staticDepthTexture, nvrhi::AllSubresources,
-                                               true, DEPTH_CLEAR_VALUE, false, 0);
-        RecordDrawList(pCommandList, staticFramebuffer, nonMovableDraws,
-                       geometryBuffers.staticVertices, geometryBuffers.staticIndices);
-        RecordDrawList(pCommandList, staticFramebuffer, instancedDraws,
-                       geometryBuffers.staticVertices, geometryBuffers.staticIndices);
-        pCommandList->setTextureState(staticDepthTexture, nvrhi::AllSubresources,
-                                      nvrhi::ResourceStates::CopySource);
+        pCommandList->clearDepthStencilTexture(
+            staticDepthTexture, nvrhi::AllSubresources, true, DEPTH_CLEAR_VALUE, false, 0);
+        RecordBatchList(pCommandList, staticFramebuffer, nonMovableDraws,
+                        geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+        RecordBatchList(pCommandList, staticFramebuffer, instancedDraws,
+                        geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+        pCommandList->setTextureState(
+            staticDepthTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::CopySource);
         pCommandList->commitBarriers();
 
-        memcpy(cachedStaticVP, viewProjection, sizeof(cachedStaticVP));
+        std::memcpy(cachedStaticVP.data(), viewProjection, sizeof(cachedStaticVP));
         cachedStaticVertices = geometryBuffers.staticVertices;
         cachedStaticIndices = geometryBuffers.staticIndices;
         cachedInstancedDraws = instancedDraws;
@@ -703,38 +685,35 @@ void RhiShadowMapPass::RenderUsingStaticCache(nvrhi::ICommandList *pCommandList,
 
     pCommandList->copyTexture(depthTexture, nvrhi::TextureSlice(),
                               staticDepthTexture, nvrhi::TextureSlice());
-    RecordDrawList(pCommandList, framebuffer, movableStaticDraws,
-                   geometryBuffers.staticVertices, geometryBuffers.staticIndices);
-    RecordDrawList(pCommandList, framebuffer, dynamicDraws,
-                   geometryBuffers.dynamicVertices, geometryBuffers.dynamicIndices);
+    RecordBatchList(pCommandList, framebuffer, movableStaticDraws,
+                    geometryBuffers.staticVertices, geometryBuffers.staticIndices);
+    RecordBatchList(pCommandList, framebuffer, dynamicDraws,
+                    geometryBuffers.dynamicVertices, geometryBuffers.dynamicIndices);
     depthMatchesStaticOnly = false;
 }
 
 bool RhiShadowMapPass::Render(nvrhi::ICommandList *pCommandList,
-                              const float sunDirection[3],
-                              const float aabbMin[3], const float aabbMax[3],
-                              const VertexCollector *pStaticCollector,
-                              const VertexCollector *pDynamicCollector,
-                              const GeometryBuffers &geometryBuffers,
-                              float outViewProjection[16], float *outDepthScale,
-                              const std::vector<VertexCollector::GeometryDrawInfo> *pInstancedDraws)
+                              const RenderInputs &inputs,
+                              float outViewProjection[16],
+                              float *outDepthScale)
 {
-    if (sunDirection == nullptr || aabbMin == nullptr || aabbMax == nullptr ||
-        outViewProjection == nullptr || outDepthScale == nullptr)
+    if (!HasRequiredRenderPointers(inputs.sunDirection, inputs.aabbMin, inputs.aabbMax,
+                                   outViewProjection, outDepthScale))
     {
         assert(0);
         return false;
     }
 
-    ComputeViewProjection(sunDirection, aabbMin, aabbMax, outViewProjection, outDepthScale);
-    memcpy(lastViewProjection, outViewProjection, sizeof(lastViewProjection));
+    ComputeSunViewProjection(inputs.sunDirection, inputs.aabbMin, inputs.aabbMax,
+                             outViewProjection, outDepthScale);
+    std::memcpy(lastViewProjection.data(), outViewProjection, sizeof(lastViewProjection));
     lastDepthScale = *outDepthScale;
 
-    UpdateDrawLists(pStaticCollector, pDynamicCollector, pInstancedDraws);
+    UpdateDrawLists(inputs.staticCollector, inputs.dynamicCollector, inputs.instancedDraws);
 
-    const bool anyStaticDraws =
-        !nonMovableDraws.empty() || !movableStaticDraws.empty() || !instancedDraws.empty();
-    if (!anyStaticDraws && dynamicDraws.empty())
+    const std::span<const DrawBatch> staticCheckSpan =
+        FirstNonEmptySpan(nonMovableDraws, instancedDraws, movableStaticDraws);
+    if (staticCheckSpan.empty() && dynamicDraws.empty())
     {
         return false;
     }
@@ -745,23 +724,25 @@ bool RhiShadowMapPass::Render(nvrhi::ICommandList *pCommandList,
         return false;
     }
 
-    if (!ValidateGeometryBuffers(geometryBuffers, anyStaticDraws))
+    if (!ValidateGeometryBuffers(staticCheckSpan, dynamicDraws, inputs.geometryBuffers))
     {
         return false;
     }
 
-    const bool hasCacheableStatic = !nonMovableDraws.empty() || !instancedDraws.empty();
-    if (!hasCacheableStatic || !EnsureStaticCacheResources())
+    WarnMissingBufferUsageFlags(inputs.geometryBuffers);
+
+    if ((nonMovableDraws.empty() && instancedDraws.empty()) || !EnsureStaticCacheResources())
     {
-        RenderDirectUncached(pCommandList, geometryBuffers);
+        RenderDirectUncached(pCommandList, inputs.geometryBuffers);
     }
     else
     {
-        RenderUsingStaticCache(pCommandList, geometryBuffers, outViewProjection);
+        RenderUsingStaticCache(pCommandList, inputs.geometryBuffers, outViewProjection);
     }
 
-    pCommandList->setTextureState(depthTexture, nvrhi::AllSubresources,
-                                  nvrhi::ResourceStates::NonPixelShaderResource | nvrhi::ResourceStates::DepthRead);
+    pCommandList->setTextureState(
+        depthTexture, nvrhi::AllSubresources,
+        nvrhi::ResourceStates::NonPixelShaderResource | nvrhi::ResourceStates::DepthRead);
     renderedOnce = true;
 
     return true;
@@ -779,7 +760,117 @@ void RhiShadowMapPass::ComputeShadowViewProjection(const float sunDirection[3],
         return;
     }
 
-    ComputeViewProjection(sunDirection, aabbMin, aabbMax, outViewProjection, outDepthScale);
+    ComputeSunViewProjection(sunDirection, aabbMin, aabbMax, outViewProjection, outDepthScale);
+}
+
+bool RhiShadowMapPass::RenderBatches(nvrhi::ICommandList *pCommandList,
+                                     const BatchRenderInputs &inputs,
+                                     float outViewProjection[16],
+                                     float *outDepthScale)
+{
+    if (inputs.sunDirection == nullptr || inputs.aabbMin == nullptr || inputs.aabbMax == nullptr ||
+        outViewProjection == nullptr || outDepthScale == nullptr)
+    {
+        assert(0);
+        return false;
+    }
+
+    ComputeSunViewProjection(inputs.sunDirection, inputs.aabbMin, inputs.aabbMax,
+                             outViewProjection, outDepthScale);
+    std::memcpy(lastViewProjection.data(), outViewProjection, sizeof(lastViewProjection));
+    lastDepthScale = *outDepthScale;
+
+    if (inputs.staticBatches.empty() && inputs.dynamicBatches.empty())
+    {
+        return false;
+    }
+
+    if (!created || pCommandList == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: the shadow map pass is not created, the shadow map is skipped");
+        return false;
+    }
+
+    if (!ValidateGeometryBuffers(inputs.staticBatches, inputs.dynamicBatches, inputs.geometryBuffers))
+    {
+        return false;
+    }
+
+    WarnMissingBufferUsageFlags(inputs.geometryBuffers);
+
+    pCommandList->clearDepthStencilTexture(
+        depthTexture, nvrhi::AllSubresources, true, DEPTH_CLEAR_VALUE, false, 0);
+
+    RecordBatchList(pCommandList, framebuffer, inputs.staticBatches,
+                    inputs.geometryBuffers.staticVertices, inputs.geometryBuffers.staticIndices);
+    RecordBatchList(pCommandList, framebuffer, inputs.dynamicBatches,
+                    inputs.geometryBuffers.dynamicVertices, inputs.geometryBuffers.dynamicIndices);
+    depthMatchesStaticOnly = false;
+
+    pCommandList->setTextureState(
+        depthTexture, nvrhi::AllSubresources,
+        nvrhi::ResourceStates::NonPixelShaderResource | nvrhi::ResourceStates::DepthRead);
+    renderedOnce = true;
+
+    return true;
+}
+
+void RhiShadowMapPass::RecordBatchList(nvrhi::ICommandList *pCommandList,
+                                       nvrhi::IFramebuffer *pFramebuffer,
+                                       std::span<const DrawBatch> batches,
+                                       nvrhi::IBuffer *pVertexBuffer,
+                                       nvrhi::IBuffer *pIndexBuffer)
+{
+    if (batches.empty())
+    {
+        return;
+    }
+
+    // Invert Y in NVRHI's D3D-style viewport so the Vulkan backend emits positive height (+4096),
+    // matching the explicit Y negation in ShadowMap.vert.hlsl and UV mapping in CmGodRays.comp.hlsl.
+    const float mapSize = static_cast<float>(SHADOW_MAP_SIZE);
+    const nvrhi::Viewport viewport(0.0f, mapSize, mapSize, 0.0f, 0.0f, 1.0f);
+    const nvrhi::Rect scissor(0, static_cast<int>(SHADOW_MAP_SIZE), 0, static_cast<int>(SHADOW_MAP_SIZE));
+
+    nvrhi::GraphicsState state;
+    state.pipeline = pipeline;
+    state.framebuffer = pFramebuffer;
+    state.viewport.addViewport(viewport);
+    state.viewport.addScissorRect(scissor);
+    state.addVertexBuffer(nvrhi::VertexBufferBinding().setBuffer(pVertexBuffer).setSlot(0).setOffset(0));
+    if (pIndexBuffer != nullptr)
+    {
+        state.setIndexBuffer(nvrhi::IndexBufferBinding()
+                                 .setBuffer(pIndexBuffer)
+                                 .setFormat(nvrhi::Format::R32_UINT)
+                                 .setOffset(0));
+    }
+
+    pCommandList->setGraphicsState(state);
+
+    ShadowMapPushBlock push = {};
+    std::memcpy(push.viewProjection, lastViewProjection.data(), sizeof(push.viewProjection));
+
+    for (const DrawBatch &batch : batches)
+    {
+        std::memcpy(push.model, batch.model, sizeof(push.model));
+        pCommandList->setPushConstants(&push, sizeof(push));
+
+        nvrhi::DrawArguments args;
+        if (batch.indexCount > 0u)
+        {
+            args.vertexCount = batch.indexCount;
+            args.startIndexLocation = batch.firstIndex;
+            args.startVertexLocation = batch.baseVertex;
+            pCommandList->drawIndexed(args);
+        }
+        else
+        {
+            args.vertexCount = batch.vertexCount;
+            args.startVertexLocation = batch.baseVertex;
+            pCommandList->draw(args);
+        }
+    }
 }
 
 nvrhi::ITexture *RhiShadowMapPass::GetTexture() const
@@ -792,80 +883,4 @@ nvrhi::ISampler *RhiShadowMapPass::GetSampler() const
     return shadowSampler.Get();
 }
 
-void RhiShadowMapPass::RecordDrawList(nvrhi::ICommandList *pCommandList,
-                                      nvrhi::IFramebuffer *pFramebuffer,
-                                      const std::vector<DrawItem> &draws,
-                                      nvrhi::IBuffer *pVertexBuffer,
-                                      nvrhi::IBuffer *pIndexBuffer)
-{
-    if (draws.empty())
-    {
-        return;
-    }
-
-    const float mapSize = float(SHADOW_MAP_SIZE);
-    const nvrhi::Viewport viewport(0.0f, mapSize, mapSize, 0.0f, 0.0f, 1.0f);
-    const nvrhi::Rect scissor(0, int(SHADOW_MAP_SIZE), 0, int(SHADOW_MAP_SIZE));
-
-    nvrhi::GraphicsState state;
-    state.pipeline = pipeline;
-    state.framebuffer = pFramebuffer;
-    state.viewport.addViewport(viewport);
-    state.viewport.addScissorRect(scissor);
-    // The draws bind the list's buffers at offset 0, the legacy's binding offsets
-    // (ShadowMap.cpp:671-676): all of a list's GeometryDrawInfos address that list's own buffers,
-    // and their baseVertex/firstIndex are absolute into them.
-    state.addVertexBuffer(nvrhi::VertexBufferBinding().setBuffer(pVertexBuffer).setSlot(0).setOffset(0));
-    state.setIndexBuffer(nvrhi::IndexBufferBinding()
-                             .setBuffer(pIndexBuffer)
-                             .setFormat(nvrhi::Format::R32_UINT)
-                             .setOffset(0));
-
-    pCommandList->setGraphicsState(state);
-
-    ShadowMapPushConstants push = {};
-    memcpy(push.viewProjection, lastViewProjection, sizeof(push.viewProjection));
-
-    for (const DrawItem &draw : draws)
-    {
-        memcpy(push.model, draw.model, sizeof(push.model));
-        pCommandList->setPushConstants(&push, sizeof(push));
-
-        nvrhi::DrawArguments args;
-        if (draw.indexCount > 0)
-        {
-            // NVRHI carries the index count in 'vertexCount' for an indexed draw and maps the count,
-            // the first index and the base vertex onto vkCmdDrawIndexed's indexCount, firstIndex and
-            // vertexOffset (vulkan-graphics.cpp:689-700), which is the legacy call
-            // (ShadowMap.cpp:677).
-            args.vertexCount = draw.indexCount;
-            args.startIndexLocation = draw.firstIndex;
-            args.startVertexLocation = draw.baseVertex;
-            pCommandList->drawIndexed(args);
-        }
-        else
-        {
-            // The legacy's non-indexed branch (ShadowMap.cpp:681), which draws the geometry's vertex
-            // count (indexCount is zero there) starting at its base vertex.
-            args.vertexCount = draw.vertexCount;
-            args.startVertexLocation = draw.baseVertex;
-            pCommandList->draw(args);
-        }
-    }
-}
-
-bool RhiShadowMapPass::LoadShader(const char *pFileName, nvrhi::ShaderHandle &result)
-{
-    const std::string path = shaderFolderPath + pFileName;
-
-    // The helper stays silent about a missing or unreadable blob, so that this class keeps its own
-    // warning and its 'created == false' path (RhiPipeline.h).
-    result = rhi::loadShader(device, path, nvrhi::ShaderType::Vertex, pFileName);
-    if (result == nullptr)
-    {
-        LogMessage(print, "Warning: RHI: cannot load the shadow map shader \"" + path + "\"");
-        return false;
-    }
-
-    return true;
-}
+} // namespace qray

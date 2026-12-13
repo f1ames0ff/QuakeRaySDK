@@ -121,28 +121,32 @@ uint32_t EditorGuiBlockActions(const char *id, bool canCopy, bool canPaste, bool
 // buttons on the current line. Returns 0 (Color), 1 (Polygon), 2 (Brush), or -1 if none clicked.
 int32_t EditorGuiMaskAddButtons(const char *id, bool canAdd);
 
-// Draws a two-column checkbox row with optional reset icon on the right.
-bool EditorGuiCheckbox(const char *label, bool *value, const EditorGuiRowOpts &opts = {});
+// Draws a two-column checkbox row keyed by field catalog ID, with optional reset icon on the right.
+bool EditorGuiCheckbox(const char *id, bool *value, const EditorGuiRowOpts &opts = {});
 
-// Draws a two-column float slider row with optional reset icon on the right.
-bool EditorGuiSliderFloat(const char *label, float *value, float minVal, float maxVal,
+// Draws a two-column float slider row keyed by field catalog ID, with optional reset icon on the right.
+bool EditorGuiSliderFloat(const char *id, float *value, float minVal, float maxVal,
                           const EditorGuiRowOpts &opts = {});
 
-// Draws a two-column integer slider row with optional reset icon on the right.
-bool EditorGuiSliderInt(const char *label, int32_t *value, int32_t minVal, int32_t maxVal,
+// Draws a two-column integer slider row keyed by field catalog ID, with optional reset icon on the right.
+bool EditorGuiSliderInt(const char *id, int32_t *value, int32_t minVal, int32_t maxVal,
                         const EditorGuiRowOpts &opts = {});
 
-// Draws a two-column fixed combo box row with optional reset icon on the right.
-bool EditorGuiCombo(const char *label, int32_t *selected, const char *const *items,
+// Draws a two-column fixed combo box row keyed by field catalog ID, with optional reset icon on the right.
+bool EditorGuiCombo(const char *id, int32_t *selected, const char *const *items,
                     int32_t itemCount, const EditorGuiRowOpts &opts = {});
 
-// Draws a two-column searchable combo popup row backed by `model`.
-bool EditorGuiComboFiltered(const char *label, int32_t *selected, const EditorGuiComboModel &model,
+// Draws a two-column searchable combo popup row keyed by field catalog ID, backed by `model`.
+bool EditorGuiComboFiltered(const char *id, int32_t *selected, const EditorGuiComboModel &model,
                             const EditorGuiRowOpts &opts = {});
 
-// Draws a two-column texture path box with `[...]` browse, optional `Generate with AI` action, and
-// optional reset icon.
-bool EditorGuiTexturePath(const char *label, std::string &path, bool *browseClicked,
+// Draws a two-column single-line text input row keyed by field catalog ID, with optional reset icon.
+bool EditorGuiTextInput(const char *id, std::string &text, size_t maxLength = 256,
+                        const EditorGuiRowOpts &opts = {});
+
+// Draws a two-column texture path box keyed by field catalog ID, with `[...]` browse, optional
+// `Generate with AI` action, and optional reset icon.
+bool EditorGuiTexturePath(const char *id, std::string &path, bool *browseClicked,
                           const EditorGuiRowOpts &opts = {}, bool *generateAiClicked = nullptr);
 
 // Display mode for light color controls (color temperature in Kelvin vs raw RGB hex).
@@ -165,18 +169,18 @@ float EditorRgbToKelvin(const float rgb[3]);
 // Returns true when `rgb` lies close to the Kelvin blackbody tint curve (so Kelvin mode opens cleanly).
 bool EditorIsNearKelvinColor(const float rgb[3]);
 
-// Draws a two-column RGB swatch + `#RRGGBB` hex picker row with optional reset icon.
-bool EditorGuiColorHex(const char *label, float rgb[3], const EditorGuiRowOpts &opts = {});
+// Draws a two-column RGB swatch + `#RRGGBB` hex picker row keyed by field catalog ID.
+bool EditorGuiColorHex(const char *id, float rgb[3], const EditorGuiRowOpts &opts = {});
 
 // Draws a two-column light color control defaulting to Kelvin temperature with a K/RGB toggle.
-bool EditorGuiLightColor(const char *label, float rgb[3], EditorLightColorMode *mode = nullptr,
+bool EditorGuiLightColor(const char *id, float rgb[3], EditorLightColorMode *mode = nullptr,
                          const EditorGuiRowOpts &opts = {});
 
-// Draws an inline compact RGB swatch + `#RRGGBB` hex editor (used by luma block rows).
+// Draws an inline compact RGB swatch + `#RRGGBB` hex editor (used by luma/gloss/SSS block rows).
 bool EditorGuiColorRow(const char *id, float rgb[3], const EditorGuiRowOpts &opts = {});
 
-// Draws a two-column X/Y/Z vector drag row with colored axis tags and optional reset icon.
-bool EditorGuiVec3Input(const char *label, float vec[3], float step,
+// Draws a two-column X/Y/Z vector drag row keyed by field catalog ID, with colored axis tags.
+bool EditorGuiVec3Input(const char *id, float vec[3], float step,
                         const EditorGuiRowOpts &opts = {});
 
 // Draws a fullscreen dimmed modal backdrop behind centered dialogs.

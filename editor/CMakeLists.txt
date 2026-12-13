@@ -30,6 +30,7 @@ set(QR_EDITOR_COMMON_SOURCES
     Main.cpp
     EditorApp.cpp
     EditorAiDialog.cpp
+    EditorAiGeminiClient.cpp
     EditorAiModelDownload.cpp
     EditorAiTexture.cpp
     EditorAiWorkerClient.cpp
@@ -38,6 +39,7 @@ set(QR_EDITOR_COMMON_SOURCES
     EditorDecorations.cpp
     EditorDtalPipeline.cpp
     EditorDismember.cpp
+    EditorFieldCatalog.cpp
     EditorGui.cpp
     EditorOverlayPipeline.cpp
     EditorEffectsPanel.cpp
@@ -123,7 +125,6 @@ if(QR_GGML_SOURCE_DIR AND EXISTS "${QR_GGML_SOURCE_DIR}/CMakeLists.txt")
         ai_worker/AiWorkerVram.cpp
         ai_worker/GgufLoader.cpp
         ai_worker/GgmlOps.cpp
-        ai_worker/DeepBumpPipeline.cpp
         ai_worker/LotusPipeline.cpp
         ai_worker/RealPlksrPipeline.cpp
         EditorAiWorkerProtocol.cpp)
@@ -167,6 +168,7 @@ endif()
 if(QR_BUILD_TESTS)
     add_executable(qray_editor_multiselect_tests
         EditorMultiSelectTests.cpp
+        EditorAiGeminiClient.cpp
         EditorAiModelDownload.cpp
         EditorAiTexture.cpp
         EditorAiWorkerClient.cpp
@@ -174,6 +176,7 @@ if(QR_BUILD_TESTS)
         EditorDecorations.cpp
         EditorDtalPipeline.cpp
         EditorDismember.cpp
+        EditorFieldCatalog.cpp
         EditorGizmo.cpp
         EditorGui.cpp
         EditorLightSelection.cpp

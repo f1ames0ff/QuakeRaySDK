@@ -139,7 +139,11 @@ void evalProceduralMoon(float3 dir, float3 moonDir, float moonRadius, float cosM
     float sinAng = length(cross(dir, moonDir));
     float angDist = atan2(sinAng, max(mu, 1.0e-5));
 
-    float aura = exp(-angDist * angDist / max(moonRadius * moonRadius * 1.8, 1.0e-6)) * 0.025;
+    float boundAng = acos(clamp(cosMoonBound, -1.0, 1.0));
+    float auraInner = min(moonRadius * 1.05, boundAng * 0.65);
+    float auraFade = 1.0 - smoothstep(auraInner, max(boundAng, auraInner + 1.0e-4), angDist);
+    auraFade *= auraFade;
+    float aura = exp(-angDist * angDist / max(moonRadius * moonRadius * 1.45, 1.0e-6)) * 0.022 * auraFade;
     moonRadiance += moonLitScale * (aura * moonAbove);
 
     if (angDist > moonRadius + edgeW)

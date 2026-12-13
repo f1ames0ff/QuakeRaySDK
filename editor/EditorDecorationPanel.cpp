@@ -982,9 +982,8 @@ bool EditDecorationModelPath(EditorModelDecoration &dec, const EditorModelDecora
     bool resetModel = false;
     std::string editedModel = dec.model;
     const bool edited = EditorGuiTexturePath(
-        "model", editedModel, &outBrowseClicked,
-        { base != nullptr && dec.model != base->model, true,
-          "Relative model path inside mod/game.", nullptr, &resetModel });
+        "decoration.model", editedModel, &outBrowseClicked,
+        { base != nullptr && dec.model != base->model, true, nullptr, nullptr, &resetModel });
     if (edited)
     {
         dec.model = NormalizeEditorAssetPath(editedModel);
@@ -1452,11 +1451,9 @@ void EditorApp::DrawDecorationCatalogSection()
         AddDecorationModel(m_modelCatalog[size_t(m_decorCatalogSelected)].path, spawn, zeroAngles);
     }
 
-    EditorGuiCheckbox("Align yaw to wall normal", &m_decorPlaceAlignToNormal,
-                      { false, true, "Rotate placed model to face out from angled walls." });
-    EditorGuiSliderFloat("Normal offset (u)", &m_decorPlaceNormalOffset, -16.0f, 32.0f,
-                         { false, true, "Offset along surface normal when placing on click.",
-                           "%.1f" });
+    EditorGuiCheckbox("decoration.align_to_normal", &m_decorPlaceAlignToNormal, { false, true });
+    EditorGuiSliderFloat("decoration.normal_offset", &m_decorPlaceNormalOffset, -16.0f, 32.0f,
+                         { false, true, nullptr, "%.1f" });
 }
 
 void EditorApp::DrawPlacedDecorationsListSection()
@@ -1529,9 +1526,9 @@ bool EditorApp::DrawSelectedDecorationIdentityFields(EditorModelDecoration &dec,
 {
     bool needsRebuild = false;
     bool resetEn = false;
-    if (EditorGuiCheckbox("enabled", &dec.enabled,
-                          { base != nullptr && dec.enabled != base->enabled, true,
-                            "Show or hide this placed model.", nullptr, &resetEn }))
+    if (EditorGuiCheckbox("decoration.enabled", &dec.enabled,
+                          { base != nullptr && dec.enabled != base->enabled, true, nullptr, nullptr,
+                            &resetEn }))
     {
         needsRebuild = true;
     }
@@ -1541,24 +1538,15 @@ bool EditorApp::DrawSelectedDecorationIdentityFields(EditorModelDecoration &dec,
         needsRebuild = true;
     }
 
-    const float scale = EditorGuiScale();
-    const float labelW = kEditorGuiLabelWidth * scale;
-    const float resetW = (kEditorGuiResetSize + 8.0f) * scale;
-    char nameBuf[96] = {};
-    std::snprintf(nameBuf, sizeof(nameBuf), "%s", dec.name.c_str());
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("name");
-    ImGui::SameLine(labelW);
-    ImGui::SetNextItemWidth(std::max(40.0f, ImGui::GetContentRegionAvail().x - resetW));
-    if (ImGui::InputText("##dec_name", nameBuf, sizeof(nameBuf)))
+    bool resetName = false;
+    if (EditorGuiTextInput("decoration.name", dec.name, 96u,
+                           { base != nullptr && dec.name != base->name, true, nullptr, nullptr,
+                             &resetName }))
     {
-        dec.name = nameBuf;
         m_modelsTouched = true;
         m_sessionDirty = true;
     }
-    ImGui::SameLine();
-    if (EditorGuiResetButton("##reset_dec_name", base != nullptr && dec.name != base->name) &&
-        base != nullptr)
+    if (resetName && base != nullptr)
     {
         dec.name = base->name;
         m_modelsTouched = true;
@@ -1589,8 +1577,8 @@ bool EditorApp::DrawSelectedDecorationTransformFields(EditorModelDecoration &dec
     bool resetOrigin = false;
     const bool originChanged = base != nullptr && DecorationVec3Differs(dec.origin, base->origin);
     const bool originEdited = EditorGuiVec3Input(
-        "origin", dec.origin, 1.0f,
-        { originChanged, true, "World position in Quake units.", "%.1f", &resetOrigin });
+        "decoration.origin", dec.origin, 1.0f,
+        { originChanged, true, nullptr, "%.1f", &resetOrigin });
     if (resetOrigin && base != nullptr)
     {
         std::copy_n(base->origin, 3, dec.origin);
@@ -1607,8 +1595,8 @@ bool EditorApp::DrawSelectedDecorationTransformFields(EditorModelDecoration &dec
     bool resetAngles = false;
     const bool anglesChanged = base != nullptr && DecorationVec3Differs(dec.angles, base->angles);
     const bool anglesEdited = EditorGuiVec3Input(
-        "angles", dec.angles, 1.0f,
-        { anglesChanged, true, "Pitch / Yaw / Roll in degrees.", "%.1f", &resetAngles });
+        "decoration.angles", dec.angles, 1.0f,
+        { anglesChanged, true, nullptr, "%.1f", &resetAngles });
     if (resetAngles && base != nullptr)
     {
         std::copy_n(base->angles, 3, dec.angles);
@@ -1664,9 +1652,8 @@ bool EditorApp::DrawSelectedDecorationVariantFields(EditorModelDecoration &dec,
     const float prevScale = ClampEditorDecorationScale(dec.scale);
     bool resetScale = false;
     const bool scaleEdited = EditorGuiSliderFloat(
-        "scale", &dec.scale, 0.05f, 10.0f,
-        { base != nullptr && dec.scale != base->scale, true,
-          "Uniform scale multiplier.", "%.2f", &resetScale });
+        "decoration.scale", &dec.scale, 0.05f, 10.0f,
+        { base != nullptr && dec.scale != base->scale, true, nullptr, "%.2f", &resetScale });
     if (resetScale && base != nullptr)
     {
         dec.scale = base->scale;
@@ -1681,9 +1668,9 @@ bool EditorApp::DrawSelectedDecorationVariantFields(EditorModelDecoration &dec,
     }
 
     bool resetSkin = false;
-    if (EditorGuiSliderInt("skin", &dec.skin, 0, ResolveMaxDecorationSkin(model),
-                           { base != nullptr && dec.skin != base->skin, true,
-                             "Model skin index.", nullptr, &resetSkin }))
+    if (EditorGuiSliderInt("decoration.skin", &dec.skin, 0, ResolveMaxDecorationSkin(model),
+                           { base != nullptr && dec.skin != base->skin, true, nullptr, nullptr,
+                             &resetSkin }))
     {
         needsRebuild = true;
     }
@@ -1694,9 +1681,9 @@ bool EditorApp::DrawSelectedDecorationVariantFields(EditorModelDecoration &dec,
     }
 
     bool resetFrame = false;
-    if (EditorGuiSliderInt("frame", &dec.frame, 0, ResolveMaxDecorationFrame(model),
-                           { base != nullptr && dec.frame != base->frame, true,
-                             "Pose or frame-group index.", nullptr, &resetFrame }))
+    if (EditorGuiSliderInt("decoration.frame", &dec.frame, 0, ResolveMaxDecorationFrame(model),
+                           { base != nullptr && dec.frame != base->frame, true, nullptr, nullptr,
+                             &resetFrame }))
     {
         needsRebuild = true;
     }
@@ -1717,9 +1704,8 @@ bool EditorApp::DrawSelectedDecorationAnimationFields(EditorModelDecoration &dec
     const bool canAnim = model != nullptr && EditorDecorationModelCanAnimate(*model, dec.frame);
 
     bool resetAnim = false;
-    if (EditorGuiCheckbox("animate", &dec.animate,
-                          { base != nullptr && dec.animate != base->animate, canAnim,
-                            "Animate pose sequence using native timings or FPS override.",
+    if (EditorGuiCheckbox("decoration.animate", &dec.animate,
+                          { base != nullptr && dec.animate != base->animate, canAnim, nullptr,
                             nullptr, &resetAnim }))
     {
         needsRebuild = true;
@@ -1731,10 +1717,9 @@ bool EditorApp::DrawSelectedDecorationAnimationFields(EditorModelDecoration &dec
     }
 
     bool resetFps = false;
-    if (EditorGuiSliderFloat("fps (0=Native)", &dec.fps, 0.0f, 60.0f,
+    if (EditorGuiSliderFloat("decoration.fps", &dec.fps, 0.0f, 60.0f,
                              { base != nullptr && dec.fps != base->fps, dec.animate && canAnim,
-                               "0 uses the model's native MDL intervals/fps.", "%.1f",
-                               &resetFps }))
+                               nullptr, "%.1f", &resetFps }))
     {
         dec.fps = std::max(0.0f, dec.fps);
         m_modelsTouched = true;

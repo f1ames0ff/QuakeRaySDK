@@ -291,6 +291,7 @@ QrResult EditorDrawFrame(QrInstance instance, const QrDrawFrameInfo *drawInfo)
             float *clouds = &sky.skyCubemapRotationTransform.matrix[0][0];
             clouds[7] = EditorMetersLength(clouds[7]);
             clouds[8] = EditorMetersLength(clouds[8]);
+            sky.proceduralCirrusHeightMeters = EditorMetersLength(sky.proceduralCirrusHeightMeters);
         }
 
         converted.pSkyParams = &sky;

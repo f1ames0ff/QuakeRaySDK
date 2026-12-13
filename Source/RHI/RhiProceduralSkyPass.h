@@ -244,8 +244,11 @@ public:
         // Offset 464. x = cloud altitude (m), y = thickness (m), z = sun scale, w = sky fill scale.
         float cloudLayer[4];
 
-        // Offset 480. xyz = viewer world anchor (m), w = cloud detail factor (0..0.9).
+        // Offset 480. xyz = viewer world anchor (m), w = cloud detail factor (0..1).
         float cloudAnchor[4];
+
+        // Offset 496. x = scale, y = cloudType, z = silverLining, w = softness.
+        float cloudShape[4];
     };
 
     // Secondary uniform block mirroring `CosmicSkyParams_BT` in CosmicSkyCommon.hlsli:
@@ -284,7 +287,8 @@ public:
     bool IsCreated() const { return created; }
 
     bool SetCloudLayer(nvrhi::ITexture *pTexture, nvrhi::ISampler *pSampler);
-    bool SetCloudNoise(nvrhi::ITexture *pShapeTexture, nvrhi::ITexture *pDetailTexture, nvrhi::ISampler *pNoiseSampler);
+    bool SetCloudNoise(nvrhi::ITexture *pShapeTexture, nvrhi::ITexture *pDetailTexture,
+                       nvrhi::ISampler *pNoiseSampler, nvrhi::ITexture *pWeatherTexture = nullptr);
     void SetCosmicParams(const CosmicParams &params);
     void Invalidate();
 
@@ -391,8 +395,10 @@ private:
 
     nvrhi::ITexture *cloudShapeNoiseTexture = nullptr;
     nvrhi::ITexture *cloudDetailNoiseTexture = nullptr;
+    nvrhi::ITexture *cloudWeatherTexture = nullptr;
     nvrhi::ISampler *cloudNoiseSampler = nullptr;
     nvrhi::TextureHandle placeholderNoise3D;
+    nvrhi::TextureHandle placeholderWeather2D;
     bool cloudNoiseReal = false;
 
     // The per-slot `Params_BT` and `CosmicSkyParams_BT` constant buffers and binding sets.
@@ -425,9 +431,9 @@ private:
 };
 
 // The CPU mirror has to match the member layout of the shader's `Params_BT` member by member:
-// 31 float4 vectors, 496 bytes.
-static_assert(sizeof(RhiProceduralSkyPass::Params) == 496,
-              "Params_BT is 31 float4; the constant buffer is created with sizeof(Params)");
+// 32 float4 vectors, 512 bytes.
+static_assert(sizeof(RhiProceduralSkyPass::Params) == 512,
+              "Params_BT is 32 float4; the constant buffer is created with sizeof(Params)");
 static_assert(offsetof(RhiProceduralSkyPass::Params, faceBasis) == 0, "measured member offset");
 static_assert(offsetof(RhiProceduralSkyPass::Params, sunDirection) == 288, "measured member offset");
 static_assert(offsetof(RhiProceduralSkyPass::Params, skyTint) == 304, "measured member offset");
@@ -442,6 +448,7 @@ static_assert(offsetof(RhiProceduralSkyPass::Params, atmosphereParams) == 432, "
 static_assert(offsetof(RhiProceduralSkyPass::Params, starParams) == 448, "measured member offset");
 static_assert(offsetof(RhiProceduralSkyPass::Params, cloudLayer) == 464, "measured member offset");
 static_assert(offsetof(RhiProceduralSkyPass::Params, cloudAnchor) == 480, "measured member offset");
+static_assert(offsetof(RhiProceduralSkyPass::Params, cloudShape) == 496, "measured member offset");
 
 static_assert(sizeof(RhiProceduralSkyPass::CosmicParams) == 752,
               "CosmicSkyParams_BT is 47 float4");

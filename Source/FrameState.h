@@ -1,55 +1,42 @@
-// Copyright (c) 2020-2021 Sultim Tsyrendashiev
-// 
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-// 
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-// 
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
 
 #pragma once
 
-#include <qray/qray.h>
-
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <cstdint>
 #include <memory>
+#include <utility>
 
-#include "Common.h"
 #include "CommandBufferManager.h"
+#include "Common.h"
 
 namespace qray
 {
 
+// Tracks per-slot command buffers, swapchain wait semaphores, and active frame lifecycle
+// across the MAX_FRAMES_IN_FLIGHT ring.
 struct FrameState
 {
-private:
-    struct Slot
-    {
-        VkCommandBuffer      frameCmd = VK_NULL_HANDLE;
-        VkSemaphore          semaphoreToWait = VK_NULL_HANDLE;
-        VkPipelineStageFlags semaphoreWaitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        VkCommandBuffer      preFrameCmd = VK_NULL_HANDLE;
-        VkCommandBuffer      inFrameMaterialCmd = VK_NULL_HANDLE;
-        std::atomic<bool>    frameStarted{ false };
-    };
-
-    std::atomic<uint32_t>    frameIndex{ MAX_FRAMES_IN_FLIGHT - 1 };
-    std::array<Slot, MAX_FRAMES_IN_FLIGHT> slots;
-
 public:
+    // Start on the last slot so pre-frame material commands recorded prior to the very first
+    // StartFrame() sit in `previousFrameIndex` when BeginFrame() advances to slot 0.
     FrameState() = default;
 
     FrameState(const FrameState &other) = delete;
@@ -59,8 +46,8 @@ public:
 
     uint32_t IncrementFrameIndexAndGet()
     {
-        const uint32_t next = (frameIndex.load(std::memory_order_acquire) + 1u) % MAX_FRAMES_IN_FLIGHT;
-        frameIndex.store(next, std::memory_order_release);
+        const uint32_t next = (activeSlot.load(std::memory_order_acquire) + 1u) % MAX_FRAMES_IN_FLIGHT;
+        activeSlot.store(next, std::memory_order_release);
         return next;
     }
 
@@ -71,7 +58,7 @@ public:
 
     uint32_t GetFrameIndex() const
     {
-        const uint32_t idx = frameIndex.load(std::memory_order_acquire);
+        const uint32_t idx = activeSlot.load(std::memory_order_acquire);
         assert(idx < MAX_FRAMES_IN_FLIGHT);
         return idx;
     }
@@ -79,136 +66,134 @@ public:
     static uint32_t GetPrevFrameIndex(uint32_t frameIndex)
     {
         assert(frameIndex < MAX_FRAMES_IN_FLIGHT);
-        return (frameIndex + (MAX_FRAMES_IN_FLIGHT - 1)) % MAX_FRAMES_IN_FLIGHT;
+        return (frameIndex + (MAX_FRAMES_IN_FLIGHT - 1u)) % MAX_FRAMES_IN_FLIGHT;
     }
 
     void OnBeginFrame(VkCommandBuffer cmd)
     {
-        Slot &slot = GetSlot();
-
-        assert(!slot.frameStarted.load(std::memory_order_acquire));
-        assert(slot.frameCmd == VK_NULL_HANDLE);
-        slot.frameCmd = cmd;
-        slot.frameStarted.store(true, std::memory_order_release);
+        FrameSlot &slot = CurrentSlot();
+        assert(!slot.active.load(std::memory_order_acquire));
+        assert(slot.primaryCmd == VK_NULL_HANDLE);
+        slot.primaryCmd = cmd;
+        slot.active.store(true, std::memory_order_release);
     }
 
     void OnEndFrame()
     {
-        Slot &slot = GetSlot();
-
-        assert(slot.frameStarted.load(std::memory_order_acquire));
-        assert(slot.preFrameCmd == VK_NULL_HANDLE);
+        FrameSlot &slot = CurrentSlot();
+        assert(slot.active.load(std::memory_order_acquire));
+        assert(slot.preFrameMaterialCmd == VK_NULL_HANDLE);
         assert(slot.inFrameMaterialCmd == VK_NULL_HANDLE);
-        slot.frameStarted.store(false, std::memory_order_release);
-        slot.frameCmd = VK_NULL_HANDLE;
+        slot.active.store(false, std::memory_order_release);
+        slot.primaryCmd = VK_NULL_HANDLE;
     }
 
     VkCommandBuffer GetCmdBuffer() const
     {
-        const Slot &slot = GetSlot();
-
-        assert(WasFrameStarted());
-        return slot.frameCmd;
+        const FrameSlot &slot = CurrentSlot();
+        assert(slot.active.load(std::memory_order_acquire));
+        return slot.primaryCmd;
     }
 
     VkCommandBuffer GetCmdBufferForMaterials(const std::shared_ptr<CommandBufferManager> &cmdManager)
     {
-        Slot &slot = GetSlot();
-
-        if (slot.frameStarted.load(std::memory_order_acquire))
+        FrameSlot &slot = CurrentSlot();
+        if (slot.active.load(std::memory_order_acquire))
         {
-            if (slot.frameCmd != VK_NULL_HANDLE)
+            if (slot.primaryCmd != VK_NULL_HANDLE)
             {
-                return slot.frameCmd;
+                return slot.primaryCmd;
             }
-
-            if (slot.inFrameMaterialCmd == VK_NULL_HANDLE)
-            {
-                slot.inFrameMaterialCmd = cmdManager->StartGraphicsCmd();
-            }
-
-            return slot.inFrameMaterialCmd;
+            return AcquireOrReuseGraphicsCmd(slot.inFrameMaterialCmd, cmdManager);
         }
-
-        if (slot.preFrameCmd == VK_NULL_HANDLE)
-        {
-            slot.preFrameCmd = cmdManager->StartGraphicsCmd();
-        }
-
-        return slot.preFrameCmd;
+        return AcquireOrReuseGraphicsCmd(slot.preFrameMaterialCmd, cmdManager);
     }
 
     VkCommandBuffer GetPreFrameCmdAndRemove(uint32_t slotIndex)
     {
         assert(slotIndex < MAX_FRAMES_IN_FLIGHT);
-        Slot &slot = slots[slotIndex];
-        VkCommandBuffer c = slot.preFrameCmd;
-
-        slot.preFrameCmd = VK_NULL_HANDLE;
-        return c;
+        return std::exchange(ring[slotIndex].preFrameMaterialCmd, VK_NULL_HANDLE);
     }
 
     VkCommandBuffer GetInFrameMaterialCmdAndRemove()
     {
-        Slot &slot = GetSlot();
-        VkCommandBuffer c = slot.inFrameMaterialCmd;
-
-        slot.inFrameMaterialCmd = VK_NULL_HANDLE;
-        return c;
+        return std::exchange(CurrentSlot().inFrameMaterialCmd, VK_NULL_HANDLE);
     }
 
     bool WasFrameStarted() const
     {
-        return GetSlot().frameStarted.load(std::memory_order_acquire);
+        return CurrentSlot().active.load(std::memory_order_acquire);
     }
 
-    void SetSemaphore(VkSemaphore s, VkPipelineStageFlags waitStage)
+    void SetSemaphore(VkSemaphore semaphore, VkPipelineStageFlags stage)
     {
-        Slot &slot = GetSlot();
-
-        slot.semaphoreToWait = s;
-        slot.semaphoreWaitStage = waitStage;
+        FrameSlot &slot = CurrentSlot();
+        slot.waitSemaphore = semaphore;
+        slot.waitStage = stage;
     }
 
     bool HasSemaphoreToWait() const
     {
-        return GetSlot().semaphoreToWait != VK_NULL_HANDLE;
+        return CurrentSlot().waitSemaphore != VK_NULL_HANDLE;
     }
 
     VkSemaphore GetSemaphoreForWaitAndRemove(VkPipelineStageFlags *outWaitStage)
     {
-        Slot &slot = GetSlot();
-        VkSemaphore s = slot.semaphoreToWait;
-
-        slot.semaphoreToWait = VK_NULL_HANDLE;
-        *outWaitStage = slot.semaphoreWaitStage;
-
-        return s;
+        FrameSlot &slot = CurrentSlot();
+        if (outWaitStage != nullptr)
+        {
+            *outWaitStage = slot.waitStage;
+        }
+        return std::exchange(slot.waitSemaphore, VK_NULL_HANDLE);
     }
 
     void ResetForDestroy() noexcept
     {
-        for (Slot &slot : slots)
+        for (FrameSlot &slot : ring)
         {
-            slot.frameStarted.store(false, std::memory_order_release);
-            slot.frameCmd = VK_NULL_HANDLE;
-            slot.preFrameCmd = VK_NULL_HANDLE;
+            slot.active.store(false, std::memory_order_release);
+            slot.primaryCmd = VK_NULL_HANDLE;
+            slot.preFrameMaterialCmd = VK_NULL_HANDLE;
             slot.inFrameMaterialCmd = VK_NULL_HANDLE;
-            slot.semaphoreToWait = VK_NULL_HANDLE;
-            slot.semaphoreWaitStage = 0;
+            slot.waitSemaphore = VK_NULL_HANDLE;
+            slot.waitStage = 0;
         }
     }
 
 private:
-    Slot &GetSlot()
+    struct FrameSlot
     {
-        return slots[GetFrameIndex()];
+        VkCommandBuffer      primaryCmd = VK_NULL_HANDLE;
+        VkCommandBuffer      preFrameMaterialCmd = VK_NULL_HANDLE;
+        VkCommandBuffer      inFrameMaterialCmd = VK_NULL_HANDLE;
+        VkSemaphore          waitSemaphore = VK_NULL_HANDLE;
+        VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        std::atomic<bool>    active{ false };
+    };
+
+    static VkCommandBuffer AcquireOrReuseGraphicsCmd(
+        VkCommandBuffer &slotCmd,
+        const std::shared_ptr<CommandBufferManager> &cmdManager)
+    {
+        if (slotCmd == VK_NULL_HANDLE && cmdManager != nullptr)
+        {
+            slotCmd = cmdManager->StartGraphicsCmd();
+        }
+        return slotCmd;
     }
 
-    const Slot &GetSlot() const
+    FrameSlot &CurrentSlot()
     {
-        return slots[GetFrameIndex()];
+        return ring[GetFrameIndex()];
     }
+
+    const FrameSlot &CurrentSlot() const
+    {
+        return ring[GetFrameIndex()];
+    }
+
+    std::atomic<uint32_t> activeSlot{ MAX_FRAMES_IN_FLIGHT - 1u };
+    std::array<FrameSlot, MAX_FRAMES_IN_FLIGHT> ring{};
 };
 
-}
+} // namespace qray

@@ -448,6 +448,10 @@ void ASManager::ResetStaticGeometry()
 
 void ASManager::BeginStaticGeometry()
 {
+    // Wait for any in-flight GPU work to finish before resetting static staging/vertex/geom buffers
+    // so previous frames' async copyBuffer/TLAS commands cannot read overwritten static staging data.
+    vkDeviceWaitIdle(device);
+
     collectorStatic->Reset();
     geomInfoMgr->ResetWithStatic();
     ResetInstancedMeshes();

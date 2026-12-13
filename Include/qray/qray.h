@@ -1721,7 +1721,7 @@ typedef struct QrDrawFrameSkyParams
     // block, six floats starting at matrix[0][0], in this order:
     //
     //     [0][0..2]  cloud colour, linear RGB
-    //     [1][0]     coverage, 0..1
+    //     [1][0]     coverage, 0..1 (0 = clear sky, 1 = full overcast)
     //     [1][1]     density
     //     [1][2]     wind speed
     //     [2][0]     1 when the cloud layer is drawn, 0 when it is not
@@ -1799,6 +1799,17 @@ typedef struct QrDrawFrameSkyParams
     /* Phase 2: analytic 4K planets and tilted rings (ring radii are multiples
        of each planet's radius). */
     QrSkyPlanet      proceduralPlanets[QR_MAX_SKY_PLANETS];
+
+    /* Volumetric cloud shaping & lighting extensions (active when
+       proceduralCloudsShapeConfigured != 0; zero-initialized callers receive
+       SDK defaults: scale=1.0, detail=0.45, type=0.55, silverLining=1.0,
+       softness=0.45). */
+    QrBool32         proceduralCloudsShapeConfigured;
+    float            proceduralCloudsScale;
+    float            proceduralCloudsDetail;
+    float            proceduralCloudsType;
+    float            proceduralCloudsSilverLining;
+    float            proceduralCloudsSoftness;
 } QrDrawFrameSkyParams;
 
 #define QR_LIGHT_STYLE_COUNT 64

@@ -33,6 +33,7 @@
 #include "EditorGizmo.h"
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
+#include "EditorModes.h"
 #include "EditorPlatform.h"
 #include "EditorSceneRuntime.h"
 #include "EditorSession.h"
@@ -61,15 +62,7 @@ public:
 
     int Run(const std::vector<std::string> &args, int showCommand = 0);
 
-    enum class EditorMode
-    {
-        Material,
-        Light,
-        Effects,
-        Particles,
-        Physics,
-        Decorations,
-    };
+    using EditorMode = EditorWorkspaceMode;
 
     enum class EditorTextureSlot
     {
@@ -167,6 +160,8 @@ public:
     };
 
 private:
+    friend struct EditorParticleBridge;
+
     static void PrintMessage(const char *message, void *userData);
     // Logs the last ImGui item's screen rectangle as "panel rect: <name> x0,y0 x1,y1" whenever it
     // moves, which is how the scripted GUI checks find a control.
@@ -544,6 +539,7 @@ private:
     void DrawMaterialEditorEntitiesTab();
     void DrawMaterialEditorSystemTab();
     void DrawSystemTab();
+    void DrawSystemAiProvidersSection();
     void DrawPostProcessingSection();
     void TriggerTestShockwave();
     void TriggerTestWaterDrops();
@@ -610,6 +606,7 @@ private:
     void DrawLightEditorCustomTab();
     void DrawLightEditorGlobalTab();
     void DrawEffectsEditorPanel();
+    void ResetActiveEffectsTab();
     void DrawEffectsVolumesTab();
     void DrawEffectsVolumeToolbar(bool hasSelection);
     void DrawEffectsVolumeList();
@@ -643,7 +640,12 @@ private:
     bool BeginEffectGizmoDrag(float cursorX, float cursorY);
     void UpdateEffectGizmoDrag(float cursorX, float cursorY);
     void FinishEffectGizmoDrag(bool kept);
-    void DrawParticleEditorPanel();
+    void DrawParticleGizmoToolbarBar();
+    void DrawParticleBurstsTab();
+    void DrawParticleEmittersTab();
+    void DrawParticleVectorFieldsTab();
+    void RemoveSelectedParticleEmitter();
+    void RemoveSelectedVectorField();
     void DrawParticleEditorViewportExtras(ImDrawList *drawList, const EditorCameraBasis &cam,
                                           bool showWorldExtras);
     void HandleParticleModePick(const EditorFacePick &facePick);
@@ -745,11 +747,16 @@ private:
     void OpenTextureBrowserForSlot(const std::string &materialName, EditorTextureSlot slot);
     void ApplyTextureBrowserSelection();
     void OpenAiTextureGeneratorDialog(int32_t materialIndex, EditorTextureSlot slot);
+    void RefreshAiReferenceMaterialBuffers(EditorAiDialogState &state);
+    QrMaterial ResolveAiCandidatePreviewMat(const std::string &matName, int32_t &loadsBudget);
     void DrawAiTextureGeneratorDialog();
     void ApplyGeneratedAiTextureToMaterial(EditorAiDialogState &state);
+    void ApplyGeneratedAiAllPbrMapsToMaterial(EditorAiDialogState &state);
     bool IsAiTextureDialogOpen() const;
     bool CancelAiTextureGeneratorDialog();
     void ShutdownAiTextureGeneratorDialog();
+    void DeferDestroyMaterial(QrMaterial &mat);
+    void FlushDeferredDestroyMaterials();
     int32_t RegisterOrUpdateGeneratedTexture(const std::string &relPath, uint32_t width,
                                              uint32_t height, const std::vector<uint8_t> &rgba);
     void MarkMaterialsEdited();
@@ -826,7 +833,6 @@ private:
     int32_t m_materialTab = 0;
     int32_t m_lightTab = 0;
     int32_t m_effectsTab = 0;
-    int32_t m_particleTab = 0;
     int32_t m_selectedParticleEmitter = -1;
     int32_t m_selectedVectorField = -1;
     bool m_burstTestClickArmed = true;
@@ -992,6 +998,15 @@ private:
     std::vector<TextureBrowserItem> m_textureBrowserCatalog;
     std::vector<TextureBrowserFolder> m_textureBrowserFolders;
     std::unique_ptr<EditorAiDialogState, EditorAiDialogDeleter> m_aiDialog;
+    std::vector<std::string> m_recentAiAppliedMaterials;
+    std::vector<std::string> m_sessionAiStyleRefs;
+    std::string m_sessionAiRefFilter;
+    bool m_aiProviderConfigLoaded = false;
+    char m_sysGeminiApiKeyBuf[256] = {};
+    bool m_sysShowGeminiApiKey = false;
+    std::string m_sysGeminiApiKeySaved;
+    std::string m_sysAiProviderNotice;
+    std::string m_sysAiProviderError;
     // Set by an edit, cleared once the scene has been re-uploaded with the new values. The
     // rebuild waits for the pointer to leave the control so a drag does not rebuild per frame.
     bool m_materialsChanged = false;
@@ -1123,6 +1138,7 @@ private:
     float m_grabStart[2] = {};
     float m_grabLoggedPosition[3] = {};
     ParticleGizmoState m_particleGizmo;
+    std::vector<QrMaterial> m_deferredDestroyMaterials;
 
     struct PhysicsPreviewPose
     {

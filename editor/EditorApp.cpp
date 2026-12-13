@@ -557,6 +557,30 @@ bool AnySceneSurfaceUsesTexture(const EditorScene &scene, int32_t textureIndex)
 
 } // namespace
 
+void EditorApp::DeferDestroyMaterial(QrMaterial &mat)
+{
+    if (mat != QR_NO_MATERIAL)
+    {
+        m_deferredDestroyMaterials.push_back(mat);
+        mat = QR_NO_MATERIAL;
+    }
+}
+
+void EditorApp::FlushDeferredDestroyMaterials()
+{
+    if (m_instance != nullptr)
+    {
+        for (QrMaterial mat : m_deferredDestroyMaterials)
+        {
+            if (mat != QR_NO_MATERIAL)
+            {
+                qrDestroyMaterial(m_instance, mat);
+            }
+        }
+    }
+    m_deferredDestroyMaterials.clear();
+}
+
 int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, uint32_t width,
                                                     uint32_t height,
                                                     const std::vector<uint8_t> &rgba)
@@ -583,11 +607,7 @@ int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, 
 
         if (m_instance != nullptr && size_t(existing) < m_textureMaterials.size())
         {
-            if (m_textureMaterials[size_t(existing)] != QR_NO_MATERIAL)
-            {
-                qrDestroyMaterial(m_instance, m_textureMaterials[size_t(existing)]);
-                m_textureMaterials[size_t(existing)] = QR_NO_MATERIAL;
-            }
+            DeferDestroyMaterial(m_textureMaterials[size_t(existing)]);
             EditorMaterialEmission emission;
             EditorSceneRuntime::CreatePoolMaterial(m_instance, tex,
                                                    m_textureMaterials[size_t(existing)], emission);
@@ -595,13 +615,10 @@ int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, 
             {
                 m_textureEmissions[size_t(existing)] = emission;
             }
-            if (m_materialBakes.InvalidateTexture(m_instance, existing) ||
-                AnySceneSurfaceUsesTexture(m_scene, existing))
-            {
-                m_materialsChanged = true;
-            }
+            m_materialBakes.InvalidateTexture(m_instance, existing);
             m_previewMaterialBakes.InvalidateTexture(m_instance, existing);
             m_runtime.dynamicMaterialBakes.InvalidateTexture(m_instance, existing);
+            m_materialsChanged = true;
         }
         return existing;
     }
@@ -627,9 +644,19 @@ int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, 
     m_textureEmissions.push_back(emission);
     m_textureIndexByName.emplace(key, newIndex);
     static constexpr const char kPrefix[] = "textures/";
-    if (key.rfind(kPrefix, 0) == 0)
+    const bool hasTexPrefix = (key.rfind(kPrefix, 0) == 0);
+    if (hasTexPrefix)
     {
         m_textureIndexByName.emplace(key.substr(sizeof(kPrefix) - 1), newIndex);
+    }
+    const std::string stem = StripEditorImageExtension(key);
+    if (!stem.empty())
+    {
+        m_textureIndexByName.emplace(stem, newIndex);
+        if (hasTexPrefix)
+        {
+            m_textureIndexByName.emplace(stem.substr(sizeof(kPrefix) - 1), newIndex);
+        }
     }
     return newIndex;
 }
@@ -2122,6 +2149,8 @@ void EditorApp::UnloadSceneResources()
     m_decorationsChanged = false;
     m_levelEffects.clear();
     m_runtime.hasSavedEffects = false;
+    m_selectedParticleEmitter = -1;
+    m_selectedVectorField = -1;
     m_selectedLocalVolume = -1;
     m_hoverLocalVolume = -1;
     m_hoverLocalVolumeGizmoHandle = -1;
@@ -2139,6 +2168,7 @@ void EditorApp::UnloadSceneResources()
     m_textureBrowserSelection = -1;
     m_textureBrowserRequested = false;
     ShutdownAiTextureGeneratorDialog();
+    FlushDeferredDestroyMaterials();
     m_materialsChanged = false;
     m_previewModelDragging = false;
     m_previewModelLoaded = false;
@@ -2582,7 +2612,7 @@ bool ShouldAnimateEditorLightStyles(EditorApp::EditorMode mode, bool previewLigh
     {
         return false;
     }
-    if (mode == EditorApp::EditorMode::Particles)
+    if (mode == EditorApp::EditorMode::Effects)
     {
         return true;
     }
@@ -3133,6 +3163,7 @@ void EditorApp::Frame()
 
     m_frameTimeMs = deltaSeconds * 1000.0f;
 
+    FlushDeferredDestroyMaterials();
     ProcessPendingUndoRedo();
     FlushPendingSceneUpdates();
     if (m_undoResetPending && m_sceneLoaded && !m_materialsChanged && !m_decorationsChanged &&
@@ -3508,7 +3539,19 @@ bool EditorApp::TryBeginModeViewportManipulator(bool additive)
     }
     if (m_editorMode == EditorMode::Effects)
     {
-        return BeginEffectGizmoDrag(m_ui.MouseX(), m_ui.MouseY());
+        if (IsEditorEffectsVolumeTab(m_effectsTab))
+        {
+            return !m_effectPlacing && BeginEffectGizmoDrag(m_ui.MouseX(), m_ui.MouseY());
+        }
+        if (IsEditorEffectsParticleTab(m_effectsTab))
+        {
+            if (BeginParticleGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
+            {
+                return true;
+            }
+            return TryPickParticleViewportItem(m_ui.MouseX(), m_ui.MouseY());
+        }
+        return false;
     }
     if (m_editorMode == EditorMode::Decorations)
     {
@@ -3533,14 +3576,6 @@ bool EditorApp::TryBeginModeViewportManipulator(bool additive)
             return true;
         }
         return BeginLightGrab();
-    }
-    if (m_editorMode == EditorMode::Particles)
-    {
-        if (BeginParticleGizmoDrag(m_ui.MouseX(), m_ui.MouseY()))
-        {
-            return true;
-        }
-        return TryPickParticleViewportItem(m_ui.MouseX(), m_ui.MouseY());
     }
     return false;
 }
@@ -3644,7 +3679,7 @@ void EditorApp::HandleModeCopyShortcut()
     {
         CopySelectedLights();
     }
-    else if (m_editorMode == EditorMode::Effects)
+    else if (m_editorMode == EditorMode::Effects && IsEditorEffectsVolumeTab(m_effectsTab))
     {
         CopySelectedEffect();
     }
@@ -3664,7 +3699,7 @@ void EditorApp::HandleModePasteShortcut()
     {
         PasteCopiedLights();
     }
-    else if (m_editorMode == EditorMode::Effects)
+    else if (m_editorMode == EditorMode::Effects && IsEditorEffectsVolumeTab(m_effectsTab))
     {
         PasteCopiedEffect();
     }
@@ -3764,6 +3799,7 @@ void EditorApp::HandleCtrlShortcut(EditorKey key, bool shift)
         // Ctrl+Shift+C / Ctrl+Shift+V copy and paste the settings of an effect onto the
         // selected one (Ctrl+C / Ctrl+V keep duplicating the whole effect).
         if (shift && m_sceneLoaded && m_editorMode == EditorMode::Effects &&
+            IsEditorEffectsVolumeTab(m_effectsTab) &&
             (key == EditorKey::C || key == EditorKey::V))
         {
             if (key == EditorKey::C)
@@ -3795,7 +3831,18 @@ void EditorApp::HandleUnmodifiedEditorKey(EditorKey key)
     }
     else if (key == EditorKey::Delete && m_editorMode == EditorMode::Effects)
     {
-        RemoveSelectedEffect();
+        if (IsEditorEffectsVolumeTab(m_effectsTab))
+        {
+            RemoveSelectedEffect();
+        }
+        else if (m_effectsTab == static_cast<int32_t>(EditorEffectsTab::Emitters))
+        {
+            RemoveSelectedParticleEmitter();
+        }
+        else if (m_effectsTab == static_cast<int32_t>(EditorEffectsTab::Fields))
+        {
+            RemoveSelectedVectorField();
+        }
     }
     else if (key == EditorKey::Delete && m_editorMode == EditorMode::Decorations)
     {
@@ -5540,7 +5587,14 @@ bool EditorApp::DispatchModeSpecificHover()
 {
     if (m_editorMode == EditorMode::Effects)
     {
-        UpdateEffectsHover();
+        if (IsEditorEffectsVolumeTab(m_effectsTab))
+        {
+            UpdateEffectsHover();
+        }
+        else if (m_showPanel && IsEditorEffectsParticleTab(m_effectsTab))
+        {
+            UpdateParticleGizmoHover(m_ui.MouseX(), m_ui.MouseY(), m_ui.WantsMouse());
+        }
         return true;
     }
     if (m_editorMode == EditorMode::Light && m_lightTab == 4)
@@ -5577,6 +5631,8 @@ void EditorApp::UpdateHoverPick()
     m_hoverEffectGizmoAxis = -1;
     m_hoverLocalVolume = -1;
     m_hoverLocalVolumeGizmoHandle = -1;
+    m_particleGizmo.hoverHandle = ParticleGizmoHandle::None;
+    m_particleGizmo.hoverAxis = -1;
     m_hoverDecoration = -1;
     m_hoverDecorGizmoPart = EditorGizmoPart::None;
     m_hoverDecorGizmoAxis = -1;
@@ -5597,7 +5653,6 @@ void EditorApp::UpdateHoverPick()
             ImVec2(m_ui.MouseX(), m_ui.MouseY()),
         };
         ResolvePanelGizmoHover(CameraBasis(), m_customLights, q, m_hoverGizmoPart, m_hoverGizmoAxis);
-        UpdateParticleGizmoHover(m_ui.MouseX(), m_ui.MouseY(), m_ui.WantsMouse());
         return;
     }
 
@@ -5639,19 +5694,20 @@ bool EditorApp::TryHandleModeSpecificPick(const EditorFacePick &facePick, const 
 {
     if (m_editorMode == EditorMode::Effects)
     {
-        HandleEffectsModePick(direction, facePick.distance, facePick.surface >= 0, facePick);
+        if (IsEditorEffectsVolumeTab(m_effectsTab) || m_effectPlacing)
+        {
+            HandleEffectsModePick(direction, facePick.distance, facePick.surface >= 0, facePick);
+        }
+        else if (IsEditorEffectsParticleTab(m_effectsTab))
+        {
+            HandleParticleModePick(facePick);
+        }
         return true;
     }
 
     if (m_editorMode == EditorMode::Decorations)
     {
         HandleDecorationsModePick(facePick, direction);
-        return true;
-    }
-
-    if (m_editorMode == EditorMode::Particles)
-    {
-        HandleParticleModePick(facePick);
         return true;
     }
 
@@ -7414,6 +7470,68 @@ void DrawLegacyTonemapAndHdrSection(EditorRenderSettings &settings, ImGuiTreeNod
     ImGui::SliderFloat("HDR paper white", &settings.hdrPaperWhiteNits, 80.0f, 500.0f, "%.0f");
 }
 
+void DrawLegacyCirrusControls(EditorRenderSettings &settings)
+{
+    ImGui::Separator();
+    ImGui::Checkbox("Cirrus clouds", &settings.cirrusEnabled);
+    if (!settings.cirrusEnabled)
+    {
+        return;
+    }
+    ImGui::SliderFloat("Cirrus coverage", &settings.cirrusCoverage, 0.0f, 0.99f, "%.2f");
+    ImGui::SliderFloat("Cirrus density", &settings.cirrusDensity, 0.0f, 4.0f, "%.2f");
+    ImGui::SliderFloat("Cirrus height", &settings.cirrusHeight, 100.0f, 600000.0f, "%.0f units");
+    ImGui::SliderFloat("Cirrus speed", &settings.cirrusSpeed, 0.0f, 8.0f, "%.2f");
+}
+
+void DrawLegacyCosmicAndPlanetsSection(EditorRenderSettings &settings, ImGuiTreeNodeFlags openGroup)
+{
+    if (!ImGui::CollapsingHeader("Cosmic & Planets", openGroup))
+    {
+        return;
+    }
+
+    static constexpr const char *kCosmicPresets[] = {
+        "Custom", "Milky Way Night", "Twin-Planet Nebula",
+        "Ringed Gas Giant", "Eldritch Alien Void", "Deep Space Galaxies"
+    };
+    ImGui::Combo("Cosmic preset", &settings.cosmicPreset, kCosmicPresets, IM_ARRAYSIZE(kCosmicPresets));
+    if (settings.cosmicPreset == 0)
+    {
+        static constexpr const char *kCosmicStyles[] = {
+            "None", "Milky Way", "Nebula Rift", "Alien Void", "Deep Galaxies"
+        };
+        ImGui::Combo("Cosmic style", &settings.cosmicStyle, kCosmicStyles, IM_ARRAYSIZE(kCosmicStyles));
+        ImGui::SliderFloat("Cosmic intensity", &settings.cosmicIntensity, 0.0f, 4.0f, "%.2f");
+        ImGui::SliderFloat("Cosmic seed", &settings.cosmicSeed, 0.0f, 100.0f, "%.2f");
+        ImGui::SliderFloat("Cosmic scale", &settings.cosmicScale, 0.15f, 4.0f, "%.2f");
+        ImGui::SliderFloat("Space factor", &settings.spaceFactor, 0.0f, 1.0f, "%.2f");
+        ImGui::ColorEdit3("Cosmic color 1", settings.cosmicColor1);
+        ImGui::ColorEdit3("Cosmic color 2", settings.cosmicColor2);
+    }
+    else if (ImGui::Button("Copy preset to Custom"))
+    {
+        ApplyEditorCosmicPresetToCustom(settings.cosmicPreset, settings);
+    }
+
+    ImGui::Separator();
+    ImGui::Checkbox("Custom planet", &settings.planetEnabled);
+    if (!settings.planetEnabled)
+    {
+        return;
+    }
+    static constexpr const char *kPlanetTypes[] = { "Rocky", "Gas Giant", "Volcanic" };
+    ImGui::Combo("Planet type", &settings.planetType, kPlanetTypes, IM_ARRAYSIZE(kPlanetTypes));
+    ImGui::SliderFloat("Planet size", &settings.planetSize, 0.2f, 3.0f, "%.2f");
+    ImGui::SliderFloat("Planet pitch", &settings.planetPitch, -89.0f, 89.0f, "%.1f");
+    ImGui::SliderFloat("Planet yaw", &settings.planetYaw, 0.0f, 360.0f, "%.1f");
+    ImGui::Checkbox("Planet rings", &settings.planetRings);
+    if (settings.planetRings)
+    {
+        ImGui::SliderFloat("Ring tilt", &settings.planetRingTilt, 0.0f, 85.0f, "%.1f");
+    }
+}
+
 bool DrawLevelFogSection(EditorRenderSettings &settings,
                          ImGuiTreeNodeFlags openGroup,
                          const std::function<void(const char *)> &logRect)
@@ -7524,7 +7642,15 @@ void EditorApp::DrawGlobalSettings()
         ImGui::SliderInt("Quality", &settings.cloudsQuality, 0, QR_SKY_CLOUDS_MAX_QUALITY);
         ImGui::SliderFloat("Height", &settings.cloudsHeight, 1.0f, 300000.0f, "%.0f units");
         ImGui::SliderFloat("Thickness", &settings.cloudsThickness, 1.0f, 300000.0f, "%.0f units");
+        ImGui::SliderFloat("Scale", &settings.cloudsScale, 0.25f, 4.0f, "%.2f");
+        ImGui::SliderFloat("Type", &settings.cloudsType, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Detail", &settings.cloudsDetail, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Softness", &settings.cloudsSoftness, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Silver lining", &settings.cloudsSilverLining, 0.0f, 2.0f, "%.2f");
+        DrawLegacyCirrusControls(settings);
     }
+
+    DrawLegacyCosmicAndPlanetsSection(settings, openGroup);
 
     if (ImGui::CollapsingHeader("Sun", openGroup))
     {
@@ -9007,6 +9133,12 @@ struct SkyBoolBinding
     bool EditorRenderSettings::*field;
 };
 
+struct SkyIntBinding
+{
+    const char *name;
+    int32_t EditorRenderSettings::*field;
+};
+
 struct SkyColorBinding
 {
     const char *name;
@@ -9023,6 +9155,11 @@ constexpr SkyFloatBinding kSkyFloatBindings[] = {
     { "rt_sky_clouds_speed", &EditorRenderSettings::cloudsSpeed },
     { "rt_sky_clouds_height", &EditorRenderSettings::cloudsHeight },
     { "rt_sky_clouds_thickness", &EditorRenderSettings::cloudsThickness },
+    { "rt_sky_clouds_scale", &EditorRenderSettings::cloudsScale },
+    { "rt_sky_clouds_detail", &EditorRenderSettings::cloudsDetail },
+    { "rt_sky_clouds_type", &EditorRenderSettings::cloudsType },
+    { "rt_sky_clouds_silver_lining", &EditorRenderSettings::cloudsSilverLining },
+    { "rt_sky_clouds_softness", &EditorRenderSettings::cloudsSoftness },
     { "rt_sky_sun_size", &EditorRenderSettings::sunDiscSize },
     { "rt_sky_godrays_intensity", &EditorRenderSettings::godRaysIntensity },
     { "rt_sky_godrays_sky_threshold", &EditorRenderSettings::godRaysSkyThreshold },
@@ -9038,6 +9175,18 @@ constexpr SkyFloatBinding kSkyFloatBindings[] = {
     { "rt_sky_moon", &EditorRenderSettings::moonIntensity },
     { "rt_sky_moon_size", &EditorRenderSettings::moonSize },
     { "rt_sky_moon_phase", &EditorRenderSettings::moonPhase },
+    { "rt_sky_cirrus_coverage", &EditorRenderSettings::cirrusCoverage },
+    { "rt_sky_cirrus_density", &EditorRenderSettings::cirrusDensity },
+    { "rt_sky_cirrus_height", &EditorRenderSettings::cirrusHeight },
+    { "rt_sky_cirrus_speed", &EditorRenderSettings::cirrusSpeed },
+    { "rt_sky_cosmic_intensity", &EditorRenderSettings::cosmicIntensity },
+    { "rt_sky_cosmic_seed", &EditorRenderSettings::cosmicSeed },
+    { "rt_sky_cosmic_scale", &EditorRenderSettings::cosmicScale },
+    { "rt_sky_space_factor", &EditorRenderSettings::spaceFactor },
+    { "rt_sky_planet_size", &EditorRenderSettings::planetSize },
+    { "rt_sky_planet_pitch", &EditorRenderSettings::planetPitch },
+    { "rt_sky_planet_yaw", &EditorRenderSettings::planetYaw },
+    { "rt_sky_planet_ring_tilt", &EditorRenderSettings::planetRingTilt },
 };
 
 constexpr SkyBoolBinding kSkyBoolBindings[] = {
@@ -9046,6 +9195,17 @@ constexpr SkyBoolBinding kSkyBoolBindings[] = {
     { "rt_sky_godrays", &EditorRenderSettings::godRays },
     { "rt_sky_time_enable", &EditorRenderSettings::timeOfDayEnable },
     { "rt_sky_stars_enable", &EditorRenderSettings::starsEnabled },
+    { "rt_sky_cirrus", &EditorRenderSettings::cirrusEnabled },
+    { "rt_sky_planet", &EditorRenderSettings::planetEnabled },
+    { "rt_sky_planet_rings", &EditorRenderSettings::planetRings },
+};
+
+constexpr SkyIntBinding kSkyIntBindings[] = {
+    { "rt_sky_ambient_lod", &EditorRenderSettings::skyAmbientLod },
+    { "rt_sky_clouds_quality", &EditorRenderSettings::cloudsQuality },
+    { "rt_sky_cosmic_preset", &EditorRenderSettings::cosmicPreset },
+    { "rt_sky_cosmic_style", &EditorRenderSettings::cosmicStyle },
+    { "rt_sky_planet_type", &EditorRenderSettings::planetType },
 };
 
 constexpr SkyColorBinding kSkyColorBindings[] = {
@@ -9053,6 +9213,8 @@ constexpr SkyColorBinding kSkyColorBindings[] = {
     { "rt_sky_clouds_color", &EditorRenderSettings::cloudsColor },
     { "rt_sky_sun_color", &EditorRenderSettings::sunColor },
     { "rt_sky_moon_color", &EditorRenderSettings::moonColor },
+    { "rt_sky_cosmic_color1", &EditorRenderSettings::cosmicColor1 },
+    { "rt_sky_cosmic_color2", &EditorRenderSettings::cosmicColor2 },
 };
 
 void FormatSkyBoundText(const EditorRenderSettings &settings, const std::string &name,
@@ -9068,6 +9230,15 @@ void FormatSkyBoundText(const EditorRenderSettings &settings, const std::string 
     }
 
     for (const SkyBoolBinding &binding : kSkyBoolBindings)
+    {
+        if (name == binding.name)
+        {
+            text = FormatSkyText(settings.*(binding.field));
+            return;
+        }
+    }
+
+    for (const SkyIntBinding &binding : kSkyIntBindings)
     {
         if (name == binding.name)
         {
@@ -9092,18 +9263,10 @@ void FormatSkyBoundText(const EditorRenderSettings &settings, const std::string 
 void SkyTextOf(const EditorRenderSettings &settings, const EditorSunState &sun,
                const std::string &name, std::string &text)
 {
-    if (name == "rt_sky_ambient_lod")
-    {
-        text = FormatSkyText(settings.skyAmbientLod);
-    }
-    else if (name == "rt_physical_sky")
+    if (name == "rt_physical_sky")
     {
         // The block carries the one sky type it can express: r_fastsky's colour sky has no key.
         text = FormatSkyText(settings.skyType == QR_SKY_TYPE_PROCEDURAL);
-    }
-    else if (name == "rt_sky_clouds_quality")
-    {
-        text = FormatSkyText(settings.cloudsQuality);
     }
     else if (name == "rt_physical_sun")
     {
@@ -10333,6 +10496,7 @@ void EditorApp::DiscardSession()
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    FinishParticleGizmoDrag(false);
     m_selectedLocalVolume = -1;
     m_hoverLocalVolume = -1;
     m_hoverLocalVolumeGizmoHandle = -1;
@@ -10439,6 +10603,8 @@ void EditorApp::ResetSession()
     m_selectedLight = -1;
     m_selectedLights.clear();
     m_selectedCustomLights.clear();
+    m_selectedParticleEmitter = -1;
+    m_selectedVectorField = -1;
     m_hoverLight = -1;
     m_hoverCustomLight = -1;
     m_selectedEffect = -1;
@@ -10446,6 +10612,7 @@ void EditorApp::ResetSession()
     m_hoverEffectGizmoAxis = -1;
     m_effectPlacing = false;
     FinishEffectGizmoDrag(false);
+    FinishParticleGizmoDrag(false);
     m_selectedLocalVolume = -1;
     m_hoverLocalVolume = -1;
     m_hoverLocalVolumeGizmoHandle = -1;
@@ -12106,6 +12273,7 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
 void EditorApp::Shutdown()
 {
     ShutdownAiTextureGeneratorDialog();
+    FlushDeferredDestroyMaterials();
     EditorDetachProcess(m_playProcess);
     m_window.SetMouseCapture(false);
     m_ui.SetCursorVisible(true);

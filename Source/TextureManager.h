@@ -111,11 +111,18 @@ private:
         uint32_t   mipLevels = 1;
     };
 
+    struct PendingTextureDestroy
+    {
+        uint32_t slot = UINT32_MAX;
+        Texture texture = {};
+        uint32_t framesRemaining = MAX_FRAMES_IN_FLIGHT;
+    };
+
     uint32_t InsertTexture(uint32_t frameIndex, VkImage image, VkImageView view,
                            SamplerManager::Handle samplerHandle, const TextureImageSpec &spec,
                            std::optional<QrTextureSwizzling> swizzling = std::nullopt);
     void DestroyTexture(const Texture &texture);
-    void AddToBeDestroyed(uint32_t frameIndex, const Texture &texture);
+    void RetirePendingTexture(const PendingTextureDestroy &entry);
 
     void MarkDescDirty(uint32_t textureIndex);
     void MarkAllDescDirty();
@@ -159,8 +166,8 @@ private:
     std::vector<Texture> textures;
     uint32_t freeTextureSearchCursor = 0;
     rhi::RhiTextureTable *rhiTextureTable = nullptr;
-    std::vector<Texture> pendingDestroyTextures;
-    std::vector<Texture> texturesToDestroy[MAX_FRAMES_IN_FLIGHT];
+    std::vector<PendingTextureDestroy> pendingTextureDestroys;
+    std::vector<uint8_t> slotPendingDestroy;
 
     std::vector<uint32_t> texturesToUpdateDesc[MAX_FRAMES_IN_FLIGHT];
 

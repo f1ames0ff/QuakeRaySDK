@@ -5391,12 +5391,16 @@ bool NvrhiFrameSkeleton::TryRenderGodRaysShadowMap(nvrhi::ICommandList *pCommand
         asMgr->AppendInstancedShadowDrawInfos(frameIndex, instancedShadowDraws);
     }
 
-    return shadowMapPass->Render(
-        pCommandList, godRays.shadowLightDirection,
-        godRays.aabbMin, godRays.aabbMax,
-        godRays.staticCollector, godRays.dynamicCollector,
-        shadowGeometry, shadowMapVP, &shadowMapDepthScale,
-        instancedShadowDraws.empty() ? nullptr : &instancedShadowDraws);
+    RhiShadowMapPass::RenderInputs inputs = {};
+    inputs.sunDirection = godRays.shadowLightDirection;
+    inputs.aabbMin = godRays.aabbMin;
+    inputs.aabbMax = godRays.aabbMax;
+    inputs.staticCollector = godRays.staticCollector;
+    inputs.dynamicCollector = godRays.dynamicCollector;
+    inputs.geometryBuffers = shadowGeometry;
+    inputs.instancedDraws = instancedShadowDraws.empty() ? nullptr : &instancedShadowDraws;
+
+    return shadowMapPass->Render(pCommandList, inputs, shadowMapVP, &shadowMapDepthScale);
 }
 
 static bool DoFroxelsMatchVolumeSize(const uint32_t *froxelDims,

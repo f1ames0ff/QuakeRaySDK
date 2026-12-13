@@ -17,6 +17,8 @@
 
 #include "EditorGui.h"
 
+#include "EditorFieldCatalog.h"
+
 #include <imgui.h>
 #include <imgui_internal.h>
 
@@ -111,7 +113,14 @@ struct TwoColumnRowLayout
     float resetSize = 0.0f;
 };
 
-TwoColumnRowLayout BeginTwoColumnRow(const char *label, const EditorGuiRowOpts &opts,
+EditorGuiRowOpts ResolveRowOpts(const char *id, const EditorGuiRowOpts &opts)
+{
+    EditorGuiRowOpts resolved = opts;
+    resolved.tooltip = EditorFieldDescription(id, opts.tooltip);
+    return resolved;
+}
+
+TwoColumnRowLayout BeginTwoColumnRow(const char *id, const EditorGuiRowOpts &opts,
                                      float rightReserve)
 {
     const float startX = ImGui::GetCursorPosX();
@@ -133,9 +142,11 @@ TwoColumnRowLayout BeginTwoColumnRow(const char *label, const EditorGuiRowOpts &
         ImGui::PushStyleColor(ImGuiCol_Text, ColorU8(232, 200, 118));
     }
 
+    const char *displayName = EditorFieldDisplayName(id);
+    const char *description = EditorFieldDescription(id, opts.tooltip);
     const float maxLabelW = std::max(Scaled(24.0f), labelWidth - spacingX);
-    const std::string shownLabel = EditorGuiEllipsize(label, maxLabelW);
-    const bool labelTruncated = (label != nullptr && shownLabel != label);
+    const std::string shownLabel = EditorGuiEllipsize(displayName, maxLabelW);
+    const bool labelTruncated = (displayName[0] != '\0' && shownLabel != displayName);
     ImGui::TextUnformatted(shownLabel.c_str());
     if (!opts.enabled || opts.changed)
     {
@@ -143,17 +154,17 @@ TwoColumnRowLayout BeginTwoColumnRow(const char *label, const EditorGuiRowOpts &
     }
     if (labelTruncated)
     {
-        std::string tip = label;
-        if (opts.tooltip != nullptr && opts.tooltip[0] != '\0')
+        std::string tip = displayName;
+        if (description != nullptr && description[0] != '\0')
         {
             tip += "\n";
-            tip += opts.tooltip;
+            tip += description;
         }
         ShowTooltip(tip.c_str(), true);
     }
     else
     {
-        ShowTooltip(opts.tooltip);
+        ShowTooltip(description, true);
     }
 
     ImGui::SameLine(startX + labelWidth);
@@ -164,7 +175,7 @@ TwoColumnRowLayout BeginTwoColumnRow(const char *label, const EditorGuiRowOpts &
 void EndTwoColumnRow(const char *id, const EditorGuiRowOpts &opts, const TwoColumnRowLayout &layout)
 {
     ReportItemRect(opts);
-    ShowTooltip(opts.tooltip);
+    ShowTooltip(opts.tooltip, true);
 
     ImGui::SameLine(layout.resetX);
     if (opts.resetClicked != nullptr)
@@ -404,7 +415,7 @@ bool DrawKelvinLightControls(float rgb[3], float controlWidth, const EditorGuiRo
         EditorKelvinToRgb(editVal, rgb);
     }
     ReportItemRect(opts);
-    ShowTooltip(opts.tooltip);
+    ShowTooltip(opts.tooltip, true);
     return edited;
 }
 
@@ -947,14 +958,15 @@ int32_t EditorGuiMaskAddButtons(const char *id, bool canAdd)
     return clicked;
 }
 
-bool EditorGuiCheckbox(const char *label, bool *value, const EditorGuiRowOpts &opts)
+bool EditorGuiCheckbox(const char *id, bool *value, const EditorGuiRowOpts &opts)
 {
-    ImGui::PushID(label);
-    const TwoColumnRowLayout layout = BeginTwoColumnRow(label, opts, 0.0f);
-    ImGui::BeginDisabled(!opts.enabled);
-    bool editVal = opts.mixed ? false : *value;
+    ImGui::PushID(id);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
+    const TwoColumnRowLayout layout = BeginTwoColumnRow(id, resolved, 0.0f);
+    ImGui::BeginDisabled(!resolved.enabled);
+    bool editVal = resolved.mixed ? false : *value;
     const bool edited = ImGui::Checkbox("##chk", &editVal);
-    if (opts.mixed && !edited)
+    if (resolved.mixed && !edited)
     {
         const ImVec2 rMin = ImGui::GetItemRectMin();
         const ImVec2 rMax = ImGui::GetItemRectMax();
@@ -969,20 +981,21 @@ bool EditorGuiCheckbox(const char *label, bool *value, const EditorGuiRowOpts &o
         *value = editVal;
     }
     ImGui::EndDisabled();
-    EndTwoColumnRow("##rst_chk", opts, layout);
+    EndTwoColumnRow("##rst_chk", resolved, layout);
     ImGui::PopID();
     return edited;
 }
 
-bool EditorGuiSliderFloat(const char *label, float *value, float minVal, float maxVal,
+bool EditorGuiSliderFloat(const char *id, float *value, float minVal, float maxVal,
                           const EditorGuiRowOpts &opts)
 {
-    ImGui::PushID(label);
-    const TwoColumnRowLayout layout = BeginTwoColumnRow(label, opts, 0.0f);
-    ImGui::BeginDisabled(!opts.enabled);
-    const char *fmt = opts.mixed ? "?" : (opts.format != nullptr ? opts.format : "%.3g");
+    ImGui::PushID(id);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
+    const TwoColumnRowLayout layout = BeginTwoColumnRow(id, resolved, 0.0f);
+    ImGui::BeginDisabled(!resolved.enabled);
+    const char *fmt = resolved.mixed ? "?" : (resolved.format != nullptr ? resolved.format : "%.3g");
     float editVal = *value;
-    if (opts.mixed)
+    if (resolved.mixed)
     {
         const float span = std::max(1.0f, std::fabs(maxVal - minVal));
         editVal = minVal - span * 0.01f;
@@ -991,7 +1004,7 @@ bool EditorGuiSliderFloat(const char *label, float *value, float minVal, float m
         ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ColorU8(120, 130, 145, 220));
     }
     const bool edited = ImGui::SliderFloat("##slf", &editVal, minVal, maxVal, fmt);
-    if (opts.mixed)
+    if (resolved.mixed)
     {
         ImGui::PopStyleColor(3);
     }
@@ -1000,29 +1013,30 @@ bool EditorGuiSliderFloat(const char *label, float *value, float minVal, float m
         *value = editVal;
     }
     ImGui::EndDisabled();
-    EndTwoColumnRow("##rst_slf", opts, layout);
+    EndTwoColumnRow("##rst_slf", resolved, layout);
     ImGui::PopID();
     return edited;
 }
 
-bool EditorGuiSliderInt(const char *label, int32_t *value, int32_t minVal, int32_t maxVal,
+bool EditorGuiSliderInt(const char *id, int32_t *value, int32_t minVal, int32_t maxVal,
                         const EditorGuiRowOpts &opts)
 {
-    ImGui::PushID(label);
-    const TwoColumnRowLayout layout = BeginTwoColumnRow(label, opts, 0.0f);
-    ImGui::BeginDisabled(!opts.enabled);
-    const char *fmt = opts.mixed ? "?" : (opts.format != nullptr ? opts.format : "%d");
+    ImGui::PushID(id);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
+    const TwoColumnRowLayout layout = BeginTwoColumnRow(id, resolved, 0.0f);
+    ImGui::BeginDisabled(!resolved.enabled);
+    const char *fmt = resolved.mixed ? "?" : (resolved.format != nullptr ? resolved.format : "%d");
     const int32_t sentinel =
         (minVal > (std::numeric_limits<int32_t>::min)() / 2) ? (minVal - 1) : (maxVal + 1);
-    int32_t editVal = opts.mixed ? sentinel : *value;
-    if (opts.mixed)
+    int32_t editVal = resolved.mixed ? sentinel : *value;
+    if (resolved.mixed)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ColorU8(148, 156, 168));
         ImGui::PushStyleColor(ImGuiCol_SliderGrab, ColorU8(96, 104, 116, 180));
         ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ColorU8(120, 130, 145, 220));
     }
     const bool edited = ImGui::SliderInt("##sli", &editVal, minVal, maxVal, fmt);
-    if (opts.mixed)
+    if (resolved.mixed)
     {
         ImGui::PopStyleColor(3);
     }
@@ -1031,27 +1045,28 @@ bool EditorGuiSliderInt(const char *label, int32_t *value, int32_t minVal, int32
         *value = editVal;
     }
     ImGui::EndDisabled();
-    EndTwoColumnRow("##rst_sli", opts, layout);
+    EndTwoColumnRow("##rst_sli", resolved, layout);
     ImGui::PopID();
     return edited;
 }
 
-bool EditorGuiCombo(const char *label, int32_t *selected, const char *const *items,
+bool EditorGuiCombo(const char *id, int32_t *selected, const char *const *items,
                     int32_t itemCount, const EditorGuiRowOpts &opts)
 {
-    ImGui::PushID(label);
-    const TwoColumnRowLayout layout = BeginTwoColumnRow(label, opts, 0.0f);
-    ImGui::BeginDisabled(!opts.enabled);
+    ImGui::PushID(id);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
+    const TwoColumnRowLayout layout = BeginTwoColumnRow(id, resolved, 0.0f);
+    ImGui::BeginDisabled(!resolved.enabled);
     const int32_t cur = (*selected >= 0 && *selected < itemCount) ? *selected : 0;
-    const char *preview = opts.mixed ? "?" : (itemCount > 0 ? items[cur] : "");
+    const char *preview = resolved.mixed ? "?" : (itemCount > 0 ? items[cur] : "");
     bool edited = false;
 
-    if (opts.mixed)
+    if (resolved.mixed)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ColorU8(148, 156, 168));
     }
     const bool opened = ImGui::BeginCombo("##cmb", preview);
-    if (opts.mixed)
+    if (resolved.mixed)
     {
         ImGui::PopStyleColor();
     }
@@ -1060,7 +1075,7 @@ bool EditorGuiCombo(const char *label, int32_t *selected, const char *const *ite
     {
         for (int32_t i = 0; i < itemCount; ++i)
         {
-            const bool isSelected = !opts.mixed && (*selected == i);
+            const bool isSelected = !resolved.mixed && (*selected == i);
             if (ImGui::Selectable(items[i], isSelected))
             {
                 *selected = i;
@@ -1075,17 +1090,18 @@ bool EditorGuiCombo(const char *label, int32_t *selected, const char *const *ite
     }
 
     ImGui::EndDisabled();
-    EndTwoColumnRow("##rst_cmb", opts, layout);
+    EndTwoColumnRow("##rst_cmb", resolved, layout);
     ImGui::PopID();
     return edited;
 }
 
-bool EditorGuiComboFiltered(const char *label, int32_t *selected, const EditorGuiComboModel &model,
+bool EditorGuiComboFiltered(const char *id, int32_t *selected, const EditorGuiComboModel &model,
                             const EditorGuiRowOpts &opts)
 {
-    ImGui::PushID(label);
-    const TwoColumnRowLayout layout = BeginTwoColumnRow(label, opts, 0.0f);
-    ImGui::BeginDisabled(!opts.enabled);
+    ImGui::PushID(id);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
+    const TwoColumnRowLayout layout = BeginTwoColumnRow(id, resolved, 0.0f);
+    ImGui::BeginDisabled(!resolved.enabled);
     const char *preview = (*selected >= 0 && *selected < model.count && model.labelAt)
                               ? model.labelAt(*selected)
                               : "<none>";
@@ -1128,7 +1144,35 @@ bool EditorGuiComboFiltered(const char *label, int32_t *selected, const EditorGu
     }
 
     ImGui::EndDisabled();
-    EndTwoColumnRow("##rst_fcmb", opts, layout);
+    EndTwoColumnRow("##rst_fcmb", resolved, layout);
+    ImGui::PopID();
+    return edited;
+}
+
+bool EditorGuiTextInput(const char *id, std::string &text, size_t maxLength,
+                        const EditorGuiRowOpts &opts)
+{
+    ImGui::PushID(id);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
+    const TwoColumnRowLayout layout = BeginTwoColumnRow(id, resolved, 0.0f);
+
+    const size_t cap = std::clamp<size_t>(maxLength, 16u, 1024u);
+    std::vector<char> buffer(cap, '\0');
+    std::snprintf(buffer.data(), buffer.size(), "%s", text.c_str());
+
+    ImGui::BeginDisabled(!resolved.enabled);
+    const bool hasHint = resolved.format != nullptr && resolved.format[0] != '\0';
+    const bool edited = hasHint
+                            ? ImGui::InputTextWithHint("##txt", resolved.format, buffer.data(),
+                                                       buffer.size())
+                            : ImGui::InputText("##txt", buffer.data(), buffer.size());
+    if (edited)
+    {
+        text = buffer.data();
+    }
+    ImGui::EndDisabled();
+
+    EndTwoColumnRow("##rst_txt", resolved, layout);
     ImGui::PopID();
     return edited;
 }
@@ -1193,7 +1237,7 @@ bool DrawOptionalAiGenerateButton(bool enabled, float aiW, bool *generateAiClick
 
 } // namespace
 
-bool EditorGuiTexturePath(const char *label, std::string &path, bool *browseClicked,
+bool EditorGuiTexturePath(const char *id, std::string &path, bool *browseClicked,
                           const EditorGuiRowOpts &opts, bool *generateAiClicked)
 {
     if (browseClicked != nullptr)
@@ -1205,31 +1249,32 @@ bool EditorGuiTexturePath(const char *label, std::string &path, bool *browseClic
         *generateAiClicked = false;
     }
 
-    ImGui::PushID(label);
+    ImGui::PushID(id);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
     const float spacingX = ImGui::GetStyle().ItemSpacing.x;
     const float browseW = EditorGuiIconButtonSize();
     const float aiW = generateAiClicked != nullptr ? browseW : 0.0f;
     const float extraReserve = (generateAiClicked != nullptr) ? (aiW + spacingX) : 0.0f;
     const TwoColumnRowLayout layout =
-        BeginTwoColumnRow(label, opts, browseW + spacingX + extraReserve);
+        BeginTwoColumnRow(id, resolved, browseW + spacingX + extraReserve);
 
     char buffer[260] = {};
     std::snprintf(buffer, sizeof(buffer), "%s", path.c_str());
 
     const char *hint =
-        (opts.format != nullptr && opts.format[0] != '\0') ? opts.format : "NONE";
+        (resolved.format != nullptr && resolved.format[0] != '\0') ? resolved.format : "NONE";
 
-    ImGui::BeginDisabled(!opts.enabled);
-    if (opts.dimValue)
+    ImGui::BeginDisabled(!resolved.enabled);
+    if (resolved.dimValue)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     }
     const bool edited = ImGui::InputTextWithHint("##texpath", hint, buffer, sizeof(buffer));
-    if (opts.dimValue)
+    if (resolved.dimValue)
     {
         ImGui::PopStyleColor();
     }
-    ShowTooltip(path.c_str());
+    ShowTooltip(!path.empty() ? path.c_str() : resolved.tooltip, true);
     if (edited)
     {
         path = buffer;
@@ -1246,47 +1291,53 @@ bool EditorGuiTexturePath(const char *label, std::string &path, bool *browseClic
     ShowTooltip("Browse texture assets");
     ImGui::EndDisabled();
 
-    if (DrawOptionalAiGenerateButton(opts.enabled, aiW, generateAiClicked))
+    if (DrawOptionalAiGenerateButton(resolved.enabled, aiW, generateAiClicked))
     {
         *generateAiClicked = true;
     }
 
-    EndTwoColumnRow("##rst_tex", opts, layout);
+    EditorGuiRowOpts endOpts = resolved;
+    endOpts.tooltip = nullptr;
+    EndTwoColumnRow("##rst_tex", endOpts, layout);
     ImGui::PopID();
     return edited;
 }
 
-bool EditorGuiColorHex(const char *label, float rgb[3], const EditorGuiRowOpts &opts)
+bool EditorGuiColorHex(const char *id, float rgb[3], const EditorGuiRowOpts &opts)
 {
-    ImGui::PushID(label);
-    const TwoColumnRowLayout layout = BeginTwoColumnRow(label, opts, 0.0f);
-    const bool edited = EditorGuiColorRow("##clrrow", rgb, opts);
-    EndTwoColumnRow("##rst_clr", opts, layout);
+    ImGui::PushID(id);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
+    const TwoColumnRowLayout layout = BeginTwoColumnRow(id, resolved, 0.0f);
+    const bool edited = EditorGuiColorRow("##clrrow", rgb, resolved);
+    EditorGuiRowOpts endOpts = resolved;
+    endOpts.tooltip = nullptr;
+    EndTwoColumnRow("##rst_clr", endOpts, layout);
     ImGui::PopID();
     return edited;
 }
 
-bool EditorGuiLightColor(const char *label, float rgb[3], EditorLightColorMode *mode,
+bool EditorGuiLightColor(const char *id, float rgb[3], EditorLightColorMode *mode,
                          const EditorGuiRowOpts &opts)
 {
-    ImGui::PushID(label);
+    ImGui::PushID(id);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
     const float spacingX = ImGui::GetStyle().ItemSpacing.x;
     const float toggleW = EditorGuiFitButtonWidth("RGB", 40.0f);
-    const TwoColumnRowLayout layout = BeginTwoColumnRow(label, opts, toggleW + spacingX);
+    const TwoColumnRowLayout layout = BeginTwoColumnRow(id, resolved, toggleW + spacingX);
     const ImGuiID modeKey = ImGui::GetID("##clrmode_state");
-    const EditorLightColorMode activeMode = ResolveLightColorMode(modeKey, rgb, opts.mixed, mode);
+    const EditorLightColorMode activeMode =
+        ResolveLightColorMode(modeKey, rgb, resolved.mixed, mode);
 
-    ImGui::BeginDisabled(!opts.enabled);
+    ImGui::BeginDisabled(!resolved.enabled);
     bool edited = false;
     if (activeMode == EditorLightColorMode::Kelvin)
     {
-        edited = DrawKelvinLightControls(rgb, layout.controlWidth, opts);
+        edited = DrawKelvinLightControls(rgb, layout.controlWidth, resolved);
     }
     else
     {
-        edited = EditorGuiColorRow("##clrrow", rgb, opts);
-        ReportItemRect(opts);
-        ShowTooltip(opts.tooltip);
+        edited = EditorGuiColorRow("##clrrow", rgb, resolved);
+        ReportItemRect(resolved);
     }
 
     if (DrawLightColorModeButton(activeMode, layout.resetX - spacingX - toggleW, toggleW))
@@ -1305,7 +1356,7 @@ bool EditorGuiLightColor(const char *label, float rgb[3], EditorLightColorMode *
     }
     ImGui::EndDisabled();
 
-    EditorGuiRowOpts endOpts = opts;
+    EditorGuiRowOpts endOpts = resolved;
     endOpts.tooltip = nullptr;
     endOpts.logRect = nullptr;
     EndTwoColumnRow("##rst_lclr", endOpts, layout);
@@ -1316,9 +1367,10 @@ bool EditorGuiLightColor(const char *label, float rgb[3], EditorLightColorMode *
 bool EditorGuiColorRow(const char *id, float rgb[3], const EditorGuiRowOpts &opts)
 {
     ImGui::PushID(id);
-    ImGui::BeginDisabled(!opts.enabled);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
+    ImGui::BeginDisabled(!resolved.enabled);
     float swatchRgb[3] = { rgb[0], rgb[1], rgb[2] };
-    if (opts.mixed)
+    if (resolved.mixed)
     {
         swatchRgb[0] = 0.24f;
         swatchRgb[1] = 0.26f;
@@ -1326,7 +1378,7 @@ bool EditorGuiColorRow(const char *id, float rgb[3], const EditorGuiRowOpts &opt
     }
     bool edited = ImGui::ColorEdit3("##swatch", swatchRgb,
                                     ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_Float);
-    if (opts.mixed && !edited)
+    if (resolved.mixed && !edited)
     {
         const ImVec2 rMin = ImGui::GetItemRectMin();
         const ImVec2 rMax = ImGui::GetItemRectMax();
@@ -1336,6 +1388,7 @@ bool EditorGuiColorRow(const char *id, float rgb[3], const EditorGuiRowOpts &opt
                    std::round(0.5f * (rMin.y + rMax.y - qSz.y))),
             ColorImU32(170, 178, 190, 255), "?");
     }
+    ShowTooltip(resolved.tooltip, true);
     if (edited)
     {
         rgb[0] = swatchRgb[0];
@@ -1344,7 +1397,7 @@ bool EditorGuiColorRow(const char *id, float rgb[3], const EditorGuiRowOpts &opt
     }
 
     char hex[8] = {};
-    if (!opts.mixed)
+    if (!resolved.mixed)
     {
         ColorToHex(rgb, hex);
     }
@@ -1354,7 +1407,7 @@ bool EditorGuiColorRow(const char *id, float rgb[3], const EditorGuiRowOpts &opt
     ImGui::SameLine();
     ImGui::SetNextItemWidth(hexW);
     bool hexEdited = false;
-    if (opts.mixed)
+    if (resolved.mixed)
     {
         ImGui::PushStyleColor(ImGuiCol_TextDisabled, ColorU8(148, 156, 168));
         hexEdited = ImGui::InputTextWithHint(
@@ -1370,6 +1423,7 @@ bool EditorGuiColorRow(const char *id, float rgb[3], const EditorGuiRowOpts &opt
                                          ImGuiInputTextFlags_CharsUppercase |
                                          ImGuiInputTextFlags_EnterReturnsTrue);
     }
+    ShowTooltip(resolved.tooltip, true);
     if (hexEdited)
     {
         float parsed[3] = {};
@@ -1446,6 +1500,7 @@ bool DrawVec3AxisInput(int axis, float &value, float step, float itemW,
         ImGui::PopStyleColor();
     }
     UpdateMixedAxisTempCommit(dragId, axisMixed, s_mixedTempDragId, axisEdited);
+    ShowTooltip(opts.tooltip, true);
     if (axisEdited)
     {
         value = editVal;
@@ -1460,15 +1515,16 @@ bool DrawVec3AxisInput(int axis, float &value, float step, float itemW,
 
 } // namespace
 
-bool EditorGuiVec3Input(const char *label, float vec[3], float step, const EditorGuiRowOpts &opts)
+bool EditorGuiVec3Input(const char *id, float vec[3], float step, const EditorGuiRowOpts &opts)
 {
     if (opts.editedAxisMask != nullptr)
     {
         *opts.editedAxisMask = 0;
     }
 
-    ImGui::PushID(label);
-    const TwoColumnRowLayout layout = BeginTwoColumnRow(label, opts, 0.0f);
+    ImGui::PushID(id);
+    const EditorGuiRowOpts resolved = ResolveRowOpts(id, opts);
+    const TwoColumnRowLayout layout = BeginTwoColumnRow(id, resolved, 0.0f);
     const float axisW =
         ImGui::CalcTextSize("X").x + ImGui::CalcTextSize("Y").x + ImGui::CalcTextSize("Z").x;
     const float overhead =
@@ -1476,18 +1532,20 @@ bool EditorGuiVec3Input(const char *label, float vec[3], float step, const Edito
     const float itemW = std::max(Scaled(32.0f), (layout.controlWidth - overhead) / 3.0f);
     bool edited = false;
 
-    ImGui::BeginDisabled(!opts.enabled);
+    ImGui::BeginDisabled(!resolved.enabled);
     for (int axis = 0; axis < 3; ++axis)
     {
         if (axis > 0)
         {
             ImGui::SameLine();
         }
-        edited |= DrawVec3AxisInput(axis, vec[axis], step, itemW, opts);
+        edited |= DrawVec3AxisInput(axis, vec[axis], step, itemW, resolved);
     }
     ImGui::EndDisabled();
 
-    EndTwoColumnRow("##rst_v3", opts, layout);
+    EditorGuiRowOpts endOpts = resolved;
+    endOpts.tooltip = nullptr;
+    EndTwoColumnRow("##rst_v3", endOpts, layout);
     ImGui::PopID();
     return edited;
 }
