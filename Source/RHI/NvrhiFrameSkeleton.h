@@ -669,8 +669,20 @@ private:
         float depthScale = 0.0f;
     };
 
+    struct ResolvedGodRaysShadow
+    {
+        float viewProjection[16] = {};
+        float depthScale = 0.0f;
+        bool rendered = false;
+    };
+
     bool WillRenderGodRaysShadow(uint32_t frameIndex, const SkyFrameInputs::GodRays &godRays) const;
 
+    ResolvedGodRaysShadow ResolveGodRaysShadowForFrame(nvrhi::ICommandList *pCommandList,
+                                                       uint32_t frameIndex,
+                                                       const SkyFrameInputs &sky,
+                                                       bool sunShadowMapNeeded,
+                                                       const GodRaysShadowOverride &shadowOverride);
     bool RecordGodRaysAndLightShafts(nvrhi::ICommandList *pCommandList,
                                      uint32_t frameIndex,
                                      const SkyFrameInputs &sky,
@@ -1108,6 +1120,12 @@ private:
                                    uint32_t frameIndex,
                                    const ShGlobalUniform *pUniform,
                                    const SkyFrameInputs &sky);
+    nvrhi::ITexture *GetPrimaryOccluderDepth(uint32_t frameIndex) const;
+    void RecordGodRaysReflectionsIfPending(nvrhi::ICommandList *pCommandList,
+                                           uint32_t frameIndex,
+                                           const SkyFrameInputs &sky,
+                                           const RhiRtGodRaysPass::Params &godRaysParams,
+                                           bool pending);
 
     struct ParallelFrameState
     {
@@ -1151,6 +1169,12 @@ private:
         bool allowScreenshot = false;
     };
 
+    void FailQueuedReadback(uint32_t frameIndex);
+    void ProcessPresentReadbackAndScreenshot(nvrhi::ICommandList *commandList,
+                                             uint32_t frameIndex,
+                                             nvrhi::ITexture *backBuffer,
+                                             float framePaperWhiteNits,
+                                             bool allowScreenshot);
     void RecordPresentPassAndReadback(nvrhi::ICommandList *commandList,
                                       uint32_t frameIndex,
                                       const SkyFrameInputs &sky,
@@ -1161,11 +1185,18 @@ private:
                             bool recordCopy);
     bool EnsurePortalBuffers(nvrhi::ICommandList *pCommandList, uint32_t frameIndex, const SkyFrameInputs &sky,
                              bool recordCopy);
+    bool AreCoreParallelDependenciesReady(const SkyFrameInputs &sky) const;
     bool CanRecordTracedFrameParallel(uint32_t frameIndex,
                                       const SkyFrameInputs &sky,
                                       bool tracedFrame,
                                       bool resetHistory,
                                       bool resetWorldCaches) const;
+    bool AreDecalAndSmokeReadyForParallel(uint32_t frameIndex, const SkyFrameInputs &sky, bool smokeActive) const;
+    bool AreSkyPassesReadyForParallel(const SkyFrameInputs &sky, const ShGlobalUniform *rawUniform) const;
+    bool AreGodRaysOptionalPassesReadyForParallel(uint32_t frameIndex,
+                                                  const SkyFrameInputs &sky,
+                                                  const ShGlobalUniform *rawUniform,
+                                                  bool smokeActive) const;
     bool AreOptionalPassesReadyForParallel(uint32_t frameIndex,
                                            const SkyFrameInputs &sky,
                                            const ShGlobalUniform *rawUniform) const;
@@ -1195,6 +1226,15 @@ private:
     bool PrepareParallelBridgeAndPrepassTargets(uint32_t frameIndex,
                                                 const SkyFrameInputs &sky,
                                                 ParallelFrameState &state);
+    bool AcquireParallelSetupCommandLists(uint32_t frameIndex,
+                                            const ShGlobalUniform *rawUniform,
+                                            ParallelFrameState &state,
+                                            nvrhi::ICommandList *(&outLists)[5]) const;
+    void RecordParallelSetupPrefix(nvrhi::ICommandList *cmdPrefix,
+                                   uint32_t frameIndex,
+                                   const SkyFrameInputs &sky,
+                                   bool &gpuFrameTimerStarted,
+                                   nvrhi::ITimerQuery *&outFrameQuery);
     bool RecordParallelSetupWave(uint32_t frameIndex,
                                  const SkyFrameInputs &sky,
                                  ParallelFrameState &state,
@@ -1203,6 +1243,11 @@ private:
     bool RecordParallelBridgeAndPrepass(uint32_t frameIndex,
                                         const SkyFrameInputs &sky,
                                         ParallelFrameState &state);
+    bool ComputeWantAsyncSsdo(const ParallelFrameState &state) const;
+    void SubmitParallelSceneMainGraphics(nvrhi::ICommandList *commandList,
+                                         uint32_t frameIndex,
+                                         const SkyFrameInputs &sky,
+                                         ParallelFrameState &state);
     void RecordParallelSceneWaveSync(uint32_t frameIndex,
                                      const SkyFrameInputs &sky,
                                      ParallelFrameState &state);

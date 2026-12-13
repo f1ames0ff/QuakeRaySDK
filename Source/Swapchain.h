@@ -143,6 +143,11 @@ private:
     void SelectActiveSurfaceFormat();
     void ApplyHdrMetadata();
     void PublishHdrDisplayStatus() noexcept;
+    bool ShouldAbortAcquire() const;
+    bool TryHandleAcquireOutOfDate(VkResult r, bool allowRecreate);
+    void QueryPresentWait2Support(QrPresentMode mode);
+    void AbortSwapchainCreate(VkSwapchainKHR &oldSwapchain);
+    VkExtent2D ResolveSwapchainExtent(const VkSurfaceCapabilitiesKHR &caps, uint32_t newWidth, uint32_t newHeight) const;
 
 private:
     VkDevice device;

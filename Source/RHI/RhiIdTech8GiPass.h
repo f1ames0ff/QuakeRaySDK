@@ -163,6 +163,8 @@ private:
     bool ValidateCreateDependencies() const;
     bool ValidateSsdoInputs(uint32_t frameIndex, const RenderInputs &inputs);
     bool ValidateFinalGatherInputs(uint32_t frameIndex, const RenderInputs &inputs);
+    bool ValidateParallelFrameInputs(uint32_t frameIndex, const RenderInputs &inputs);
+    bool PrepareParallelFinalGatherSets(uint32_t frameIndex, FrameTarget &target, const RenderInputs &inputs);
     void UpdateFgEnableTransition(bool finalGatherEnabled);
     void UpdateSsdoEnableTransition(bool ssdoEnabled);
     bool CreateLayouts();

@@ -616,15 +616,15 @@ QrTransform MakeScaleTranslateTransform(float sx, float sy, float sz, float tx, 
     return t;
 }
 
-QrVertex MakeVertex(float x, float y, float z, float nx, float ny, float nz, float u, float v)
+QrVertex MakeVertex(const std::array<float, 3> &pos, const std::array<float, 3> &normal, float u, float v)
 {
     QrVertex vert = {};
-    vert.position[0] = x;
-    vert.position[1] = y;
-    vert.position[2] = z;
-    vert.normal[0] = nx;
-    vert.normal[1] = ny;
-    vert.normal[2] = nz;
+    vert.position[0] = pos[0];
+    vert.position[1] = pos[1];
+    vert.position[2] = pos[2];
+    vert.normal[0] = normal[0];
+    vert.normal[1] = normal[1];
+    vert.normal[2] = normal[2];
     vert.texCoord[0] = u;
     vert.texCoord[1] = v;
     vert.packedColor = 0xFFFFFFFFu;
@@ -633,9 +633,10 @@ QrVertex MakeVertex(float x, float y, float z, float nx, float ny, float nz, flo
 
 void MakeTriangleMesh(std::array<QrVertex, 3> &verts, std::array<uint32_t, 3> &indices, float scale)
 {
-    verts[0] = MakeVertex(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-    verts[1] = MakeVertex(scale, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f);
-    verts[2] = MakeVertex(0.0f, scale, 0.25f * scale, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+    const std::array<float, 3> n = { 0.0f, 0.0f, 1.0f };
+    verts[0] = MakeVertex({ 0.0f, 0.0f, 0.0f }, n, 0.0f, 0.0f);
+    verts[1] = MakeVertex({ scale, 0.0f, 0.0f }, n, 1.0f, 0.0f);
+    verts[2] = MakeVertex({ 0.0f, scale, 0.25f * scale }, n, 0.0f, 1.0f);
     indices = { 0u, 1u, 2u };
 }
 
@@ -645,14 +646,16 @@ void MakeMultiTriangleMesh(uint32_t triCount, float scale,
     const uint32_t count = std::max(1u, triCount);
     verts.resize(size_t(count) * 3u);
     indices.resize(size_t(count) * 3u);
+    const std::array<float, 3> n = { 0.0f, 0.0f, 1.0f };
     for (uint32_t t = 0u; t < count; ++t)
     {
+        const uint32_t row = t / 4u;
         const float ox = float(t % 4u) * scale * 0.4f;
-        const float oz = float(t / 4u) * scale * 0.4f;
+        const float oz = float(row) * scale * 0.4f;
         const uint32_t base = t * 3u;
-        verts[base + 0u] = MakeVertex(ox, 0.0f, oz, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        verts[base + 1u] = MakeVertex(ox + scale, 0.0f, oz, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f);
-        verts[base + 2u] = MakeVertex(ox, scale, oz + 0.25f * scale, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+        verts[base + 0u] = MakeVertex({ ox, 0.0f, oz }, n, 0.0f, 0.0f);
+        verts[base + 1u] = MakeVertex({ ox + scale, 0.0f, oz }, n, 1.0f, 0.0f);
+        verts[base + 2u] = MakeVertex({ ox, scale, oz + 0.25f * scale }, n, 0.0f, 1.0f);
         indices[base + 0u] = base + 0u;
         indices[base + 1u] = base + 1u;
         indices[base + 2u] = base + 2u;
@@ -788,41 +791,8 @@ public:
         return DrawFrameRaw(frameIdx, cfg) == QR_SUCCESS;
     }
 
-    QrResult DrawFrameRaw(uint32_t frameIdx, const FrameToggleState &cfg)
+    static QrDrawFrameSkyParams BuildChaosSkyParams(const FrameToggleState &cfg)
     {
-        if (qrIsSuspended(m_instance) == QR_TRUE)
-        {
-            return QR_SUCCESS;
-        }
-        const float t = float(frameIdx) * 0.08f;
-        const float eye[3] = {
-            -1.8f + cfg.cameraTeleportOffset + std::sin(t * 0.3f) * 0.4f,
-            -0.8f + std::cos(t * 0.5f) * 0.4f,
-            2.0f
-        };
-        const float target[3] = { 5.0f + cfg.cameraTeleportOffset, 0.2f + std::sin(t * 0.7f) * 0.4f, 1.2f };
-        float view[16] = {};
-        LookAtRhZUp(eye, target, view);
-
-        const uint32_t w = (m_window.width % 2u == 0u) ? m_window.width : (m_window.width - 1u);
-        const uint32_t h = std::max(64u, m_window.height);
-
-        if (cfg.distCount > 0u)
-        {
-            const QrResult dr = qrUploadDistortions(m_instance, cfg.distCount, cfg.distPrims.data());
-            if (dr != QR_SUCCESS)
-            {
-                CheckQr(dr, "qrUploadDistortions");
-                return dr;
-            }
-        }
-
-        QrDrawFrameRenderResolutionParams res = {};
-        res.upscaleTechnique = cfg.fsr3 ? QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3 : QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
-        res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
-        res.resolutionMode = cfg.resolutionMode;
-        res.customRenderSize = { std::max(2u, w), h };
-
         QrDrawFrameSkyParams sky = {};
         sky.skyType = cfg.skyType;
         sky.skyColorDefault = { 0.25f, 0.45f, 0.75f };
@@ -856,7 +826,11 @@ public:
         sky.lightShaftsLocalFogScale = 1.0f;
         sky.lightShaftsTemporal = QR_TRUE;
         sky.lightShaftsSun = QR_TRUE;
+        return sky;
+    }
 
+    static QrDrawFrameTexturesParams BuildChaosTexturesParams(const FrameToggleState &cfg)
+    {
         QrDrawFrameTexturesParams tex = {};
         tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
         tex.normalMapStrength = 1.0f;
@@ -867,7 +841,11 @@ public:
         {
             s = cfg.lightStyleScale;
         }
+        return tex;
+    }
 
+    static QrDrawFrameTonemappingParams BuildChaosTonemapParams()
+    {
         QrDrawFrameTonemappingParams tm = {};
         tm.minLogLuminance = -8.0f;
         tm.maxLogLuminance = 4.0f;
@@ -881,23 +859,11 @@ public:
         tm.minAdaptedLuminance = 0.18f;
         tm.maxAdaptedLuminance = 0.18f;
         tm.tonemapType = QR_TONEMAP_MODE_AGX;
+        return tm;
+    }
 
-        QrDrawFrameBloomParams bloom = {};
-        bloom.bloomIntensity = 0.0f;
-        bloom.inputThreshold = 1.0f;
-        bloom.bloomEmissionMultiplier = 1.0f;
-
-        QrDrawFrameReflectRefractParams refl = {};
-        refl.maxReflectRefractDepth = 1u;
-        refl.indexOfRefractionGlass = 1.5f;
-        refl.indexOfRefractionWater = 1.33f;
-        refl.waterWaveSpeed = 0.6f;
-        refl.waterWaveNormalStrength = 1.0f;
-        refl.waterWaveTextureDerivativesMultiplier = 1.0f;
-        refl.waterTextureAreaScale = 2.0f;
-        refl.waterColor = { 0.4f, 0.7f, 0.8f };
-        refl.acidColor = { 0.2f, 0.8f, 0.2f };
-
+    static QrDrawFrameIlluminationParams BuildChaosIllumParams(const FrameToggleState &cfg)
+    {
         QrDrawFrameIlluminationParams illum = {};
         illum.idTech8Configured = QR_TRUE;
         illum.maxBounceShadows = 1u;
@@ -935,13 +901,11 @@ public:
         illum.ssdoStrength = 1.0f;
         illum.ssdoRadius = 0.45f;
         illum.asyncComputeEnabled = cfg.asyncCompute ? 1u : 0u;
+        return illum;
+    }
 
-        QrDrawFrameDebugParams debugParams = {};
-        if (cfg.albedoWhite)
-        {
-            debugParams.drawFlags = QR_DEBUG_DRAW_ALBEDO_WHITE_BIT;
-        }
-
+    static QrPostEffectsScreenDropsParams BuildChaosScreenDropsParams(const FrameToggleState &cfg)
+    {
         QrPostEffectsScreenDropsParams drops = {};
         if (cfg.screenDropCount > 0u)
         {
@@ -956,6 +920,70 @@ public:
                 drops.drops[i] = cfg.screenDrops[i];
             }
         }
+        return drops;
+    }
+
+    QrResult DrawFrameRaw(uint32_t frameIdx, const FrameToggleState &cfg)
+    {
+        if (qrIsSuspended(m_instance) == QR_TRUE)
+        {
+            return QR_SUCCESS;
+        }
+        const float t = float(frameIdx) * 0.08f;
+        const float eye[3] = {
+            -1.8f + cfg.cameraTeleportOffset + std::sin(t * 0.3f) * 0.4f,
+            -0.8f + std::cos(t * 0.5f) * 0.4f,
+            2.0f
+        };
+        const float target[3] = { 5.0f + cfg.cameraTeleportOffset, 0.2f + std::sin(t * 0.7f) * 0.4f, 1.2f };
+        float view[16] = {};
+        LookAtRhZUp(eye, target, view);
+
+        if (cfg.distCount > 0u)
+        {
+            const QrResult dr = qrUploadDistortions(m_instance, cfg.distCount, cfg.distPrims.data());
+            if (dr != QR_SUCCESS)
+            {
+                CheckQr(dr, "qrUploadDistortions");
+                return dr;
+            }
+        }
+
+        const uint32_t w = (m_window.width % 2u == 0u) ? m_window.width : (m_window.width - 1u);
+        const uint32_t h = std::max(64u, m_window.height);
+
+        QrDrawFrameRenderResolutionParams res = {};
+        res.upscaleTechnique = cfg.fsr3 ? QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3 : QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
+        res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+        res.resolutionMode = cfg.resolutionMode;
+        res.customRenderSize = { std::max(2u, w), h };
+
+        QrDrawFrameSkyParams sky = BuildChaosSkyParams(cfg);
+        QrDrawFrameTexturesParams tex = BuildChaosTexturesParams(cfg);
+        QrDrawFrameTonemappingParams tm = BuildChaosTonemapParams();
+        QrDrawFrameBloomParams bloom = {};
+        bloom.bloomIntensity = 0.0f;
+        bloom.inputThreshold = 1.0f;
+        bloom.bloomEmissionMultiplier = 1.0f;
+
+        QrDrawFrameReflectRefractParams refl = {};
+        refl.maxReflectRefractDepth = 1u;
+        refl.indexOfRefractionGlass = 1.5f;
+        refl.indexOfRefractionWater = 1.33f;
+        refl.waterWaveSpeed = 0.6f;
+        refl.waterWaveNormalStrength = 1.0f;
+        refl.waterWaveTextureDerivativesMultiplier = 1.0f;
+        refl.waterTextureAreaScale = 2.0f;
+        refl.waterColor = { 0.4f, 0.7f, 0.8f };
+        refl.acidColor = { 0.2f, 0.8f, 0.2f };
+
+        QrDrawFrameIlluminationParams illum = BuildChaosIllumParams(cfg);
+        QrDrawFrameDebugParams debugParams = {};
+        if (cfg.albedoWhite)
+        {
+            debugParams.drawFlags = QR_DEBUG_DRAW_ALBEDO_WHITE_BIT;
+        }
+        QrPostEffectsScreenDropsParams drops = BuildChaosScreenDropsParams(cfg);
 
         QrDrawFrameInfo draw = {};
         std::memcpy(draw.view, view, sizeof(view));
@@ -1172,11 +1200,12 @@ public:
                     const float p0[3], const float p1[3], const float p2[3], const float p3[3],
                     const float normal[3], QrMaterial mat, const QrTransform &xform)
     {
+        const std::array<float, 3> nArr = { normal[0], normal[1], normal[2] };
         const QrVertex verts[4] = {
-            MakeVertex(p0[0], p0[1], p0[2], normal[0], normal[1], normal[2], 0.0f, 0.0f),
-            MakeVertex(p1[0], p1[1], p1[2], normal[0], normal[1], normal[2], 2.0f, 0.0f),
-            MakeVertex(p2[0], p2[1], p2[2], normal[0], normal[1], normal[2], 2.0f, 2.0f),
-            MakeVertex(p3[0], p3[1], p3[2], normal[0], normal[1], normal[2], 0.0f, 2.0f),
+            MakeVertex({ p0[0], p0[1], p0[2] }, nArr, 0.0f, 0.0f),
+            MakeVertex({ p1[0], p1[1], p1[2] }, nArr, 2.0f, 0.0f),
+            MakeVertex({ p2[0], p2[1], p2[2] }, nArr, 2.0f, 2.0f),
+            MakeVertex({ p3[0], p3[1], p3[2] }, nArr, 0.0f, 2.0f),
         };
         const uint32_t indices[6] = { 0u, 1u, 2u, 0u, 2u, 3u };
 
@@ -1364,10 +1393,11 @@ void BuildSmokeQuadUpload(QrMaterial mat, uint32_t w, uint32_t h, float age01,
                           std::array<QrVertex, 4> &verts, std::array<uint32_t, 6> &indices,
                           QrRasterizedGeometryUploadInfo &info, float viewProj[16])
 {
-    verts[0] = MakeVertex(3.2f, -0.5f, 1.0f, age01, 0.8f, 0.0f, 0.0f, 0.0f);
-    verts[1] = MakeVertex(3.2f, 0.5f, 1.0f, age01, 0.8f, 0.0f, 1.0f, 0.0f);
-    verts[2] = MakeVertex(3.2f, 0.5f, 2.0f, age01, 0.8f, 0.0f, 1.0f, 1.0f);
-    verts[3] = MakeVertex(3.2f, -0.5f, 2.0f, age01, 0.8f, 0.0f, 0.0f, 1.0f);
+    const std::array<float, 3> smokeN = { age01, 0.8f, 0.0f };
+    verts[0] = MakeVertex({ 3.2f, -0.5f, 1.0f }, smokeN, 0.0f, 0.0f);
+    verts[1] = MakeVertex({ 3.2f, 0.5f, 1.0f }, smokeN, 1.0f, 0.0f);
+    verts[2] = MakeVertex({ 3.2f, 0.5f, 2.0f }, smokeN, 1.0f, 1.0f);
+    verts[3] = MakeVertex({ 3.2f, -0.5f, 2.0f }, smokeN, 0.0f, 1.0f);
     for (QrVertex &v : verts)
     {
         v.texCoordLayer1[0] = 0.7f;
@@ -1461,10 +1491,11 @@ bool UploadRasterSkyQuad(ChaosGpuRunner &runner)
 {
     std::array<QrVertex, 4> sv = {};
     std::array<uint32_t, 6> si = { 0u, 1u, 2u, 0u, 2u, 3u };
-    sv[0] = MakeVertex(-1.0f, -1.0f, 0.5f, 0.0f, 0.0f, -1.0f, 0.0f, 0.0f);
-    sv[1] = MakeVertex(1.0f, -1.0f, 0.5f, 0.0f, 0.0f, -1.0f, 1.0f, 0.0f);
-    sv[2] = MakeVertex(1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -1.0f, 1.0f, 1.0f);
-    sv[3] = MakeVertex(-1.0f, 1.0f, 0.5f, 0.0f, 0.0f, -1.0f, 0.0f, 1.0f);
+    const std::array<float, 3> skyN = { 0.0f, 0.0f, -1.0f };
+    sv[0] = MakeVertex({ -1.0f, -1.0f, 0.5f }, skyN, 0.0f, 0.0f);
+    sv[1] = MakeVertex({ 1.0f, -1.0f, 0.5f }, skyN, 1.0f, 0.0f);
+    sv[2] = MakeVertex({ 1.0f, 1.0f, 0.5f }, skyN, 1.0f, 1.0f);
+    sv[3] = MakeVertex({ -1.0f, 1.0f, 0.5f }, skyN, 0.0f, 1.0f);
     QrRasterizedGeometryUploadInfo skyQuad = {};
     skyQuad.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_SKY;
     skyQuad.vertexCount = 4u;
@@ -1535,6 +1566,64 @@ void ConfigureLazyWakeFrame(FrameToggleState &cfg, uint32_t phase, bool fsrAvail
     }
 }
 
+bool UploadLazyFrameSceneObjects(ChaosGpuRunner &runner, const FrameToggleState &cfg, uint32_t frameIdx)
+{
+    if (!runner.UploadDefaultSun() || !runner.UploadDefaultPointLight(cfg.lightShafts))
+    {
+        return false;
+    }
+    if (cfg.skyType == QR_SKY_TYPE_RASTERIZED_GEOMETRY && !UploadRasterSkyQuad(runner))
+    {
+        return false;
+    }
+    if (cfg.smoke && !UploadSmokeOverlay(runner, 0.25f))
+    {
+        return false;
+    }
+    if (cfg.gpuParticles)
+    {
+        const float pos[3] = { 4.2f, -1.0f, 1.5f };
+        const QrParticleBurstInfo burst = MakeBurstInfo(
+            QR_GPU_PARTICLE_RENDER_LIQUID, 64u, pos,
+            QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT |
+                QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT,
+            QR_NO_MATERIAL);
+        if (!CheckQr(qrSpawnParticleBurst(runner.Instance(), &burst), "qrSpawnParticleBurst lazy"))
+        {
+            return false;
+        }
+    }
+    if (cfg.decals)
+    {
+        QrDecalUploadInfo decal = {};
+        decal.transform = MakeScaleTranslateTransform(0.6f, 0.6f, 0.6f, 4.0f, 0.0f, 0.1f);
+        decal.material = runner.AccentMat();
+        decal.opacity = 0.8f;
+        if (!CheckQr(qrUploadDecal(runner.Instance(), &decal), "qrUploadDecal lazy"))
+        {
+            return false;
+        }
+        QrPortalUploadInfo pInfo = {};
+        pInfo.portalIndex = 0u;
+        pInfo.inPosition = { 3.0f, -2.0f, 1.0f };
+        pInfo.outPosition = { 5.0f, 0.0f, 2.0f };
+        pInfo.outDirection = { -1.0f, 0.0f, 0.0f };
+        pInfo.outUp = { 0.0f, 0.0f, 1.0f };
+        qrUploadPortal(runner.Instance(), &pInfo);
+    }
+    for (uint32_t d = 0u; d < 8u; ++d)
+    {
+        QrUpdateTransformInfo up = {};
+        up.movableStaticUniqueID = 20u + d;
+        up.transform = MakeTranslationTransform(2.0f + float(d) * 0.6f, 2.5f + std::sin(float(frameIdx) * 0.2f + float(d)) * 0.5f, 0.0f);
+        if (!CheckQr(qrUpdateGeometryTransform(runner.Instance(), &up), "qrUpdateGeometryTransform lazy"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool RunLazyTrapPass(ChaosGpuRunner &runner, const CliOptions &opts, bool asyncMode, uint32_t frameOffset)
 {
     const bool fsrAvail =
@@ -1551,60 +1640,7 @@ bool RunLazyTrapPass(ChaosGpuRunner &runner, const CliOptions &opts, bool asyncM
         FrameToggleState cfg = {};
         ConfigureLazyWakeFrame(cfg, phase, fsrAvail, asyncMode);
 
-        if (!runner.UploadDefaultSun() || !runner.UploadDefaultPointLight(cfg.lightShafts))
-        {
-            return false;
-        }
-        if (cfg.skyType == QR_SKY_TYPE_RASTERIZED_GEOMETRY && !UploadRasterSkyQuad(runner))
-        {
-            return false;
-        }
-        if (cfg.smoke && !UploadSmokeOverlay(runner, 0.25f))
-        {
-            return false;
-        }
-        if (cfg.gpuParticles)
-        {
-            const float pos[3] = { 4.2f, -1.0f, 1.5f };
-            const QrParticleBurstInfo burst = MakeBurstInfo(
-                QR_GPU_PARTICLE_RENDER_LIQUID, 64u, pos,
-                QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT |
-                    QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT,
-                QR_NO_MATERIAL);
-            if (!CheckQr(qrSpawnParticleBurst(runner.Instance(), &burst), "qrSpawnParticleBurst lazy"))
-            {
-                return false;
-            }
-        }
-        if (cfg.decals)
-        {
-            QrDecalUploadInfo decal = {};
-            decal.transform = MakeScaleTranslateTransform(0.6f, 0.6f, 0.6f, 4.0f, 0.0f, 0.1f);
-            decal.material = runner.AccentMat();
-            decal.opacity = 0.8f;
-            if (!CheckQr(qrUploadDecal(runner.Instance(), &decal), "qrUploadDecal lazy"))
-            {
-                return false;
-            }
-            QrPortalUploadInfo pInfo = {};
-            pInfo.portalIndex = 0u;
-            pInfo.inPosition = { 3.0f, -2.0f, 1.0f };
-            pInfo.outPosition = { 5.0f, 0.0f, 2.0f };
-            pInfo.outDirection = { -1.0f, 0.0f, 0.0f };
-            pInfo.outUp = { 0.0f, 0.0f, 1.0f };
-            qrUploadPortal(runner.Instance(), &pInfo);
-        }
-        for (uint32_t d = 0u; d < 8u; ++d)
-        {
-            QrUpdateTransformInfo up = {};
-            up.movableStaticUniqueID = 20u + d;
-            up.transform = MakeTranslationTransform(2.0f + float(d) * 0.6f, 2.5f + std::sin(float(f) * 0.2f + float(d)) * 0.5f, 0.0f);
-            if (!CheckQr(qrUpdateGeometryTransform(runner.Instance(), &up), "qrUpdateGeometryTransform lazy"))
-            {
-                return false;
-            }
-        }
-        if (!runner.DrawFrame(frameOffset + f, cfg))
+        if (!UploadLazyFrameSceneObjects(runner, cfg, f) || !runner.DrawFrame(frameOffset + f, cfg))
         {
             return false;
         }
@@ -1662,13 +1698,105 @@ void UploadDuplicateCollisionProbe(ChaosGpuRunner &runner, uint32_t worker, uint
     qrUploadGeometry(runner.Instance(), &g2);
 }
 
+struct ChaosMeshVariants
+{
+    std::array<std::vector<QrVertex>, 4> verts;
+    std::array<std::vector<uint32_t>, 4> indices;
+};
+
+void UploadThousandModelsWorkerBatch(ChaosGpuRunner &runner,
+                                     const ChaosMeshVariants &meshes,
+                                     uint32_t w,
+                                     uint32_t workerCount,
+                                     uint32_t f,
+                                     uint32_t totalModels,
+                                     std::atomic<bool> &failed)
+{
+    static constexpr QrGeometryPassThroughType kPt[4] = {
+        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT,
+        QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT,
+    };
+
+    const uint32_t shape = (f + w) % 4u;
+    UploadDuplicateCollisionProbe(runner, w, f, meshes.verts[shape], meshes.indices[shape]);
+    for (uint32_t idx = w; idx < totalModels; idx += workerCount)
+    {
+        const uint32_t triVariant = (f + idx) % 4u;
+        const uint32_t gridRow = (idx / 20u) % 20u;
+        QrGeometryUploadInfo g = {};
+        g.uniqueID = kDynamicUidBase + uint64_t(idx) + 1u;
+        g.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+        g.passThroughType = kPt[idx % 4u];
+        g.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+        g.vertexCount = uint32_t(meshes.verts[triVariant].size());
+        g.pVertices = meshes.verts[triVariant].data();
+        g.indexCount = uint32_t(meshes.indices[triVariant].size());
+        g.pIndices = meshes.indices[triVariant].data();
+        g.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        g.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+        g.texCoordScale[0] = 1.0f;
+        g.texCoordScale[1] = 1.0f;
+        g.geomMaterial.layerMaterials[0] = (idx & 1u) ? runner.AccentMat() : runner.CheckerMat();
+        g.defaultRoughness = 0.5f;
+        g.transform = MakeTranslationTransform(
+            float(idx % 20u) * 0.35f, -3.0f + float(gridRow) * 0.35f, 0.5f + float(f % 5u) * 0.2f);
+        if (idx % 2u == 0u)
+        {
+            g.instancedMeshKey = 0x100u + uint64_t(idx % 16u);
+        }
+        if (qrUploadGeometry(runner.Instance(), &g) != QR_SUCCESS)
+        {
+            failed.store(true, std::memory_order_release);
+            break;
+        }
+        if ((idx & 7u) == 0u)
+        {
+            QrDecalUploadInfo dInfo = {};
+            dInfo.transform = MakeScaleTranslateTransform(0.4f, 0.4f, 0.4f, float(idx % 8u) * 0.7f, -2.0f, 0.1f);
+            dInfo.material = runner.AccentMat();
+            dInfo.opacity = 0.9f;
+            qrUploadDecal(runner.Instance(), &dInfo);
+        }
+    }
+    for (uint32_t d = w; d < 8u; d += workerCount)
+    {
+        QrUpdateTransformInfo up = {};
+        up.movableStaticUniqueID = 20u + d;
+        up.transform = MakeTranslationTransform(2.0f + float(d) * 0.6f, 2.5f + std::cos(float(f + d)) * 0.4f, 0.0f);
+        qrUpdateGeometryTransform(runner.Instance(), &up);
+    }
+}
+
+void UploadThousandModelsPostObjects(ChaosGpuRunner &runner)
+{
+    QrLiquidWaveImpulseInfo wave = {};
+    wave.position = { 4.8f, -1.5f, 0.25f };
+    wave.velocity = { 0.8f, 0.4f, -1.2f };
+    wave.radius = 0.9f;
+    wave.strength = 1.4f;
+    wave.medium = QR_PARTICLE_MEDIUM_WATER;
+    wave.flags = QR_LIQUID_WAVE_IMPULSE_RING_BIT;
+    qrAddLiquidWaveImpulse(runner.Instance(), &wave);
+    for (uint8_t p = 0u; p < 4u; ++p)
+    {
+        QrPortalUploadInfo pInfo = {};
+        pInfo.portalIndex = p;
+        pInfo.inPosition = { 2.0f + float(p), -4.0f, 1.0f };
+        pInfo.outPosition = { 5.0f, float(p), 2.0f };
+        pInfo.outDirection = { -1.0f, 0.0f, 0.0f };
+        pInfo.outUp = { 0.0f, 0.0f, 1.0f };
+        qrUploadPortal(runner.Instance(), &pInfo);
+    }
+}
+
 bool RunScenarioThousandModels(ChaosGpuRunner &runner, const CliOptions &opts)
 {
-    std::array<std::vector<QrVertex>, 4> meshVerts;
-    std::array<std::vector<uint32_t>, 4> meshIndices;
+    ChaosMeshVariants meshes;
     for (uint32_t v = 0u; v < 4u; ++v)
     {
-        MakeMultiTriangleMesh(v + 1u, 0.22f, meshVerts[v], meshIndices[v]);
+        MakeMultiTriangleMesh(v + 1u, 0.22f, meshes.verts[v], meshes.indices[v]);
     }
     std::mt19937 rng(opts.seed);
     const auto t0 = std::chrono::steady_clock::now();
@@ -1700,59 +1828,7 @@ bool RunScenarioThousandModels(ChaosGpuRunner &runner, const CliOptions &opts)
         for (uint32_t w = 0u; w < workerCount; ++w)
         {
             threads.emplace_back([&, w]() {
-                const uint32_t shape = (f + w) % 4u;
-                UploadDuplicateCollisionProbe(runner, w, f, meshVerts[shape], meshIndices[shape]);
-                for (uint32_t idx = w; idx < totalModels; idx += workerCount)
-                {
-                    const uint32_t triVariant = (f + idx) % 4u;
-                    QrGeometryUploadInfo g = {};
-                    g.uniqueID = kDynamicUidBase + uint64_t(idx) + 1u;
-                    g.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
-                    static constexpr QrGeometryPassThroughType kPt[4] = {
-                        QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE,
-                        QR_GEOMETRY_PASS_THROUGH_TYPE_ALPHA_TESTED,
-                        QR_GEOMETRY_PASS_THROUGH_TYPE_WATER_REFLECT_REFRACT,
-                        QR_GEOMETRY_PASS_THROUGH_TYPE_GLASS_REFLECT_REFRACT,
-                    };
-                    g.passThroughType = kPt[idx % 4u];
-                    g.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-                    g.vertexCount = uint32_t(meshVerts[triVariant].size());
-                    g.pVertices = meshVerts[triVariant].data();
-                    g.indexCount = uint32_t(meshIndices[triVariant].size());
-                    g.pIndices = meshIndices[triVariant].data();
-                    g.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
-                    g.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-                    g.texCoordScale[0] = 1.0f;
-                    g.texCoordScale[1] = 1.0f;
-                    g.geomMaterial.layerMaterials[0] = (idx & 1u) ? runner.AccentMat() : runner.CheckerMat();
-                    g.defaultRoughness = 0.5f;
-                    g.transform = MakeTranslationTransform(
-                        float(idx % 20u) * 0.35f, -3.0f + float((idx / 20u) % 20u) * 0.35f, 0.5f + float(f % 5u) * 0.2f);
-                    if (idx % 2u == 0u)
-                    {
-                        g.instancedMeshKey = 0x100u + uint64_t(idx % 16u);
-                    }
-                    if (qrUploadGeometry(runner.Instance(), &g) != QR_SUCCESS)
-                    {
-                        failed.store(true, std::memory_order_release);
-                        break;
-                    }
-                    if ((idx & 7u) == 0u)
-                    {
-                        QrDecalUploadInfo dInfo = {};
-                        dInfo.transform = MakeScaleTranslateTransform(0.4f, 0.4f, 0.4f, float(idx % 8u) * 0.7f, -2.0f, 0.1f);
-                        dInfo.material = runner.AccentMat();
-                        dInfo.opacity = 0.9f;
-                        qrUploadDecal(runner.Instance(), &dInfo);
-                    }
-                }
-                for (uint32_t d = w; d < 8u; d += workerCount)
-                {
-                    QrUpdateTransformInfo up = {};
-                    up.movableStaticUniqueID = 20u + d;
-                    up.transform = MakeTranslationTransform(2.0f + float(d) * 0.6f, 2.5f + std::cos(float(f + d)) * 0.4f, 0.0f);
-                    qrUpdateGeometryTransform(runner.Instance(), &up);
-                }
+                UploadThousandModelsWorkerBatch(runner, meshes, w, workerCount, f, totalModels, failed);
             });
         }
         for (std::thread &th : threads)
@@ -1765,24 +1841,7 @@ bool RunScenarioThousandModels(ChaosGpuRunner &runner, const CliOptions &opts)
         {
             return false;
         }
-        QrLiquidWaveImpulseInfo wave = {};
-        wave.position = { 4.8f, -1.5f, 0.25f };
-        wave.velocity = { 0.8f, 0.4f, -1.2f };
-        wave.radius = 0.9f;
-        wave.strength = 1.4f;
-        wave.medium = QR_PARTICLE_MEDIUM_WATER;
-        wave.flags = QR_LIQUID_WAVE_IMPULSE_RING_BIT;
-        qrAddLiquidWaveImpulse(runner.Instance(), &wave);
-        for (uint8_t p = 0u; p < 4u; ++p)
-        {
-            QrPortalUploadInfo pInfo = {};
-            pInfo.portalIndex = p;
-            pInfo.inPosition = { 2.0f + float(p), -4.0f, 1.0f };
-            pInfo.outPosition = { 5.0f, float(p), 2.0f };
-            pInfo.outDirection = { -1.0f, 0.0f, 0.0f };
-            pInfo.outUp = { 0.0f, 0.0f, 1.0f };
-            qrUploadPortal(runner.Instance(), &pInfo);
-        }
+        UploadThousandModelsPostObjects(runner);
 
         FrameToggleState cfg = {};
         cfg.restir = true;
@@ -1802,7 +1861,7 @@ bool RunScenarioThousandModels(ChaosGpuRunner &runner, const CliOptions &opts)
     return runner.RunReadbackPump(rf, rbCfg);
 }
 
-bool RunScenarioGpuParticleFlood(ChaosGpuRunner &runner, const CliOptions &opts)
+bool SetupParticleFloodVolumes(ChaosGpuRunner &runner)
 {
     std::vector<float> vfVecs(8u * 8u * 8u * 3u, 0.5f);
     QrVectorFieldCreateInfo vfInfo = { 8u, 8u, 8u, vfVecs.data() };
@@ -1834,8 +1893,153 @@ bool RunScenarioGpuParticleFlood(ChaosGpuRunner &runner, const CliOptions &opts)
         medVols[i].kind = QrParticleMediumKind(1u + (i % 3u));
         medVols[i].priority = int32_t(i % 4u);
     }
-    if (!CheckQr(qrSetVectorFieldVolumes(runner.Instance(), QR_MAX_VECTOR_FIELD_VOLUMES, vfVols.data()), "qrSetVectorFieldVolumes") ||
-        !CheckQr(qrSetMediumVolumes(runner.Instance(), 64u, medVols.data()), "qrSetMediumVolumes"))
+    return CheckQr(qrSetVectorFieldVolumes(runner.Instance(), QR_MAX_VECTOR_FIELD_VOLUMES, vfVols.data()),
+                   "qrSetVectorFieldVolumes") &&
+           CheckQr(qrSetMediumVolumes(runner.Instance(), 64u, medVols.data()), "qrSetMediumVolumes");
+}
+
+void UploadParticleFloodEmitters(ChaosGpuRunner &runner)
+{
+    std::array<QrParticleEmitterInfo, 16> emitters = {};
+    for (uint32_t e = 0u; e < 16u; ++e)
+    {
+        const uint32_t row = e / 4u;
+        const float pos[3] = { 2.5f + float(e % 4u), -2.5f + float(row), 1.5f };
+        emitters[e].uniqueID = kDynamicUidBase + 90000u + e;
+        emitters[e].spawnRate = 120.0f;
+        emitters[e].burst = MakeBurstInfo(
+            QrGpuParticleRenderMode(e % 7u), 16u, pos,
+            QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT |
+                QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT | QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT,
+            QR_NO_MATERIAL);
+        emitters[e].lightStyleIndex = e;
+        emitters[e].lightStyleMode = QR_PARTICLE_LIGHT_STYLE_MODULATE;
+    }
+    qrUploadParticleEmitters(runner.Instance(), 16u, emitters.data());
+}
+
+void RunParticleVfMatChurnThread(ChaosGpuRunner &runner, std::atomic<bool> &stopVfChurn)
+{
+    const uint8_t tmpPx[16] = { 200u, 100u, 50u, 255u, 50u, 200u, 100u, 255u, 100u, 50u, 200u, 255u, 255u, 255u, 255u, 255u };
+    std::vector<float> tmpVecs(4u * 4u * 4u * 3u, 0.35f);
+    uint32_t matCreated = 0u;
+    while (!stopVfChurn.load(std::memory_order_acquire))
+    {
+        QrVectorField tmpVf = QR_EMPTY_VECTOR_FIELD;
+        const QrVectorFieldCreateInfo tmpVfInfo = { 4u, 4u, 4u, tmpVecs.data() };
+        if (qrCreateVectorField(runner.Instance(), &tmpVfInfo, &tmpVf) == QR_SUCCESS)
+        {
+            qrDestroyVectorField(runner.Instance(), tmpVf);
+        }
+        if (matCreated < 64u)
+        {
+            QrMaterial tmpMat = QR_NO_MATERIAL;
+            QrMaterialCreateInfo mci = {};
+            mci.size = { 2u, 2u };
+            mci.textures.pDataAlbedoAlpha = tmpPx;
+            if (qrCreateMaterial(runner.Instance(), &mci, &tmpMat) == QR_SUCCESS)
+            {
+                qrDestroyMaterial(runner.Instance(), tmpMat);
+                matCreated++;
+            }
+        }
+    }
+}
+
+void SpawnParticleFloodWorkerBatch(ChaosGpuRunner &runner, uint32_t w, uint32_t f)
+{
+    const float pos[3] = { 3.0f + float(w) * 0.5f, -1.0f, 1.4f };
+    for (uint32_t m = 0u; m < 7u; ++m)
+    {
+        const QrGpuParticleFlags flags =
+            QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT |
+            QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT | QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
+            QR_GPU_PARTICLE_FLAG_SCREEN_BLOOD_BIT | QR_GPU_PARTICLE_FLAG_SCREEN_ACID_BIT;
+        const QrParticleBurstInfo b = MakeBurstInfo(QrGpuParticleRenderMode(m), 4096u, pos, flags, runner.CheckerMat());
+        qrSpawnParticleBurst(runner.Instance(), &b);
+    }
+    QrLiquidSplashInfo splash = {};
+    splash.medium = QR_PARTICLE_MEDIUM_WATER;
+    splash.origin = { 4.5f, -1.5f, 0.3f };
+    splash.normal = { 0.0f, 0.0f, 1.0f };
+    splash.sizeScale = 1.2f;
+    splash.impactEnergy = 1.5f;
+    splash.flags = QR_LIQUID_SPLASH_SCREEN_DROPS_BIT;
+    qrSpawnLiquidSplash(runner.Instance(), &splash);
+
+    QrLiquidWaveImpulseInfo wave = {};
+    wave.position = { 4.5f, -1.5f, 0.25f };
+    wave.velocity = { 1.0f, 0.0f, -1.0f };
+    wave.radius = 0.8f;
+    wave.strength = 1.2f;
+    wave.medium = QR_PARTICLE_MEDIUM_WATER;
+    wave.flags = QR_LIQUID_WAVE_IMPULSE_RING_BIT;
+    qrAddLiquidWaveImpulse(runner.Instance(), &wave);
+
+    QrSurfaceStainInfo stain = {};
+    stain.position = { 4.0f, float(w) - 1.5f, 0.01f };
+    stain.normal = { 0.0f, 0.0f, 1.0f };
+    stain.radius = 0.35f;
+    stain.color = { 0.6f, 0.05f, 0.05f };
+    stain.opacity = 0.85f;
+    stain.wetness = 0.9f;
+    stain.kind = QR_SURFACE_STAIN_BLOOD;
+    stain.seed = f * 17u + w;
+    qrStampSurfaceStain(runner.Instance(), &stain);
+
+    std::array<QrParticlePoint, 64> localPts = {};
+    for (uint32_t i = 0u; i < 64u; ++i)
+    {
+        const uint32_t row = i / 8u;
+        localPts[i].position[0] = 2.5f + float(w) * 0.5f + float(i % 8u) * 0.15f;
+        localPts[i].position[1] = -2.0f + float(row) * 0.2f;
+        localPts[i].position[2] = 0.8f + float(f % 4u) * 0.2f;
+        localPts[i].packedColor = 0xCC80FF40u;
+        localPts[i].size = 0.15f;
+    }
+    QrParticleUploadInfo lpInfo = {};
+    lpInfo.pPoints = localPts.data();
+    lpInfo.count = 64u;
+    lpInfo.material = runner.AccentMat();
+    lpInfo.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
+                           QR_RASTERIZED_GEOMETRY_STATE_PARTICLE | QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+    lpInfo.viewRight = { 0.0f, 1.0f, 0.0f };
+    lpInfo.viewUp = { 0.0f, 0.0f, 1.0f };
+    qrUploadParticles(runner.Instance(), &lpInfo);
+}
+
+bool DrawParticleFloodFrame(ChaosGpuRunner &runner, uint32_t frameIdx)
+{
+    UploadSmokeOverlay(runner, 0.3f);
+
+    QrGpuParticleScreenHits hits = {};
+    QrSurfaceStainStats stainStats = {};
+    qrConsumeGpuParticleScreenHits(runner.Instance(), &hits);
+    qrGetSurfaceStainStats(runner.Instance(), &stainStats);
+
+    FrameToggleState cfg = {};
+    cfg.gpuParticles = true;
+    cfg.smoke = true;
+    cfg.froxels = true;
+    cfg.lightGrid = true;
+    cfg.finalGather = true;
+    cfg.distCount = 4u;
+    for (uint32_t i = 0u; i < 4u; ++i)
+    {
+        cfg.distPrims[i].type = QrDistortionType(i);
+        cfg.distPrims[i].position = { 3.5f + float(i), 0.0f, 1.0f };
+        cfg.distPrims[i].axis = { 0.0f, 0.0f, 1.0f };
+        cfg.distPrims[i].radius = 0.8f;
+        cfg.distPrims[i].height = 1.2f;
+        cfg.distPrims[i].strength = 0.2f;
+        cfg.distPrims[i].fade = 1.0f;
+    }
+    return runner.UploadDefaultSun() && runner.UploadDefaultPointLight() && runner.DrawFrame(frameIdx, cfg);
+}
+
+bool RunScenarioGpuParticleFlood(ChaosGpuRunner &runner, const CliOptions &opts)
+{
+    if (!SetupParticleFloodVolumes(runner))
     {
         return false;
     }
@@ -1853,146 +2057,26 @@ bool RunScenarioGpuParticleFlood(ChaosGpuRunner &runner, const CliOptions &opts)
         {
             return false;
         }
-
-        std::array<QrParticleEmitterInfo, 16> emitters = {};
-        for (uint32_t e = 0u; e < 16u; ++e)
-        {
-            const float pos[3] = { 2.5f + float(e % 4u), -2.5f + float(e / 4u), 1.5f };
-            emitters[e].uniqueID = kDynamicUidBase + 90000u + e;
-            emitters[e].spawnRate = 120.0f;
-            emitters[e].burst = MakeBurstInfo(
-                QrGpuParticleRenderMode(e % 7u), 16u, pos,
-                QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT |
-                    QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT | QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT,
-                QR_NO_MATERIAL);
-            emitters[e].lightStyleIndex = e;
-            emitters[e].lightStyleMode = QR_PARTICLE_LIGHT_STYLE_MODULATE;
-        }
-        qrUploadParticleEmitters(runner.Instance(), 16u, emitters.data());
+        UploadParticleFloodEmitters(runner);
 
         const uint32_t workerCount = runner.Workers();
         BarrierGate burstGate(workerCount);
         std::atomic<bool> stopVfChurn{ false };
-        std::thread vfMatChurnThread([&]() {
-            const uint8_t tmpPx[16] = { 200u, 100u, 50u, 255u, 50u, 200u, 100u, 255u, 100u, 50u, 200u, 255u, 255u, 255u, 255u, 255u };
-            std::vector<float> tmpVecs(4u * 4u * 4u * 3u, 0.35f);
-            uint32_t matCreated = 0u;
-            while (!stopVfChurn.load(std::memory_order_acquire))
-            {
-                QrVectorField tmpVf = QR_EMPTY_VECTOR_FIELD;
-                const QrVectorFieldCreateInfo tmpVfInfo = { 4u, 4u, 4u, tmpVecs.data() };
-                if (qrCreateVectorField(runner.Instance(), &tmpVfInfo, &tmpVf) == QR_SUCCESS)
-                {
-                    qrDestroyVectorField(runner.Instance(), tmpVf);
-                }
-                if (matCreated < 64u)
-                {
-                    QrMaterial tmpMat = QR_NO_MATERIAL;
-                    QrMaterialCreateInfo mci = {};
-                    mci.size = { 2u, 2u };
-                    mci.textures.pDataAlbedoAlpha = tmpPx;
-                    if (qrCreateMaterial(runner.Instance(), &mci, &tmpMat) == QR_SUCCESS)
-                    {
-                        qrDestroyMaterial(runner.Instance(), tmpMat);
-                        matCreated++;
-                    }
-                }
-            }
-        });
+        std::thread vfMatChurnThread([&]() { RunParticleVfMatChurnThread(runner, stopVfChurn); });
         std::vector<std::thread> threads;
         threads.reserve(workerCount);
         for (uint32_t w = 0u; w < workerCount; ++w)
         {
             threads.emplace_back([&, w]() {
                 burstGate.Wait();
-                const float pos[3] = { 3.0f + float(w) * 0.5f, -1.0f, 1.4f };
-                for (uint32_t m = 0u; m < 7u; ++m)
-                {
-                    const QrGpuParticleFlags flags =
-                        QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT | QR_GPU_PARTICLE_FLAG_LEAVE_STAIN_BIT |
-                        QR_GPU_PARTICLE_FLAG_AFFECTED_BY_VECTOR_FIELDS_BIT | QR_GPU_PARTICLE_FLAG_AFFECTED_BY_MEDIA_BIT |
-                        QR_GPU_PARTICLE_FLAG_SCREEN_BLOOD_BIT | QR_GPU_PARTICLE_FLAG_SCREEN_ACID_BIT;
-                    const QrParticleBurstInfo b = MakeBurstInfo(QrGpuParticleRenderMode(m), 4096u, pos, flags, runner.CheckerMat());
-                    qrSpawnParticleBurst(runner.Instance(), &b);
-                }
-                QrLiquidSplashInfo splash = {};
-                splash.medium = QR_PARTICLE_MEDIUM_WATER;
-                splash.origin = { 4.5f, -1.5f, 0.3f };
-                splash.normal = { 0.0f, 0.0f, 1.0f };
-                splash.sizeScale = 1.2f;
-                splash.impactEnergy = 1.5f;
-                splash.flags = QR_LIQUID_SPLASH_SCREEN_DROPS_BIT;
-                qrSpawnLiquidSplash(runner.Instance(), &splash);
-
-                QrLiquidWaveImpulseInfo wave = {};
-                wave.position = { 4.5f, -1.5f, 0.25f };
-                wave.velocity = { 1.0f, 0.0f, -1.0f };
-                wave.radius = 0.8f;
-                wave.strength = 1.2f;
-                wave.medium = QR_PARTICLE_MEDIUM_WATER;
-                wave.flags = QR_LIQUID_WAVE_IMPULSE_RING_BIT;
-                qrAddLiquidWaveImpulse(runner.Instance(), &wave);
-
-                QrSurfaceStainInfo stain = {};
-                stain.position = { 4.0f, float(w) - 1.5f, 0.01f };
-                stain.normal = { 0.0f, 0.0f, 1.0f };
-                stain.radius = 0.35f;
-                stain.color = { 0.6f, 0.05f, 0.05f };
-                stain.opacity = 0.85f;
-                stain.wetness = 0.9f;
-                stain.kind = QR_SURFACE_STAIN_BLOOD;
-                stain.seed = f * 17u + w;
-                qrStampSurfaceStain(runner.Instance(), &stain);
-
-                std::array<QrParticlePoint, 64> localPts = {};
-                for (uint32_t i = 0u; i < 64u; ++i)
-                {
-                    localPts[i].position[0] = 2.5f + float(w) * 0.5f + float(i % 8u) * 0.15f;
-                    localPts[i].position[1] = -2.0f + float(i / 8u) * 0.2f;
-                    localPts[i].position[2] = 0.8f + float(f % 4u) * 0.2f;
-                    localPts[i].packedColor = 0xCC80FF40u;
-                    localPts[i].size = 0.15f;
-                }
-                QrParticleUploadInfo lpInfo = {};
-                lpInfo.pPoints = localPts.data();
-                lpInfo.count = 64u;
-                lpInfo.material = runner.AccentMat();
-                lpInfo.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE | QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
-                                       QR_RASTERIZED_GEOMETRY_STATE_PARTICLE | QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
-                lpInfo.viewRight = { 0.0f, 1.0f, 0.0f };
-                lpInfo.viewUp = { 0.0f, 0.0f, 1.0f };
-                qrUploadParticles(runner.Instance(), &lpInfo);
+                SpawnParticleFloodWorkerBatch(runner, w, f);
             });
         }
         for (std::thread &th : threads)
         {
             th.join();
         }
-        UploadSmokeOverlay(runner, 0.3f);
-
-        QrGpuParticleScreenHits hits = {};
-        QrSurfaceStainStats stainStats = {};
-        qrConsumeGpuParticleScreenHits(runner.Instance(), &hits);
-        qrGetSurfaceStainStats(runner.Instance(), &stainStats);
-
-        FrameToggleState cfg = {};
-        cfg.gpuParticles = true;
-        cfg.smoke = true;
-        cfg.froxels = true;
-        cfg.lightGrid = true;
-        cfg.finalGather = true;
-        cfg.distCount = 4u;
-        for (uint32_t i = 0u; i < 4u; ++i)
-        {
-            cfg.distPrims[i].type = QrDistortionType(i);
-            cfg.distPrims[i].position = { 3.5f + float(i), 0.0f, 1.0f };
-            cfg.distPrims[i].axis = { 0.0f, 0.0f, 1.0f };
-            cfg.distPrims[i].radius = 0.8f;
-            cfg.distPrims[i].height = 1.2f;
-            cfg.distPrims[i].strength = 0.2f;
-            cfg.distPrims[i].fade = 1.0f;
-        }
-        const bool drawn = runner.UploadDefaultSun() && runner.UploadDefaultPointLight() && runner.DrawFrame(f, cfg);
+        const bool drawn = DrawParticleFloodFrame(runner, f);
         stopVfChurn.store(true, std::memory_order_release);
         vfMatChurnThread.join();
         if (!drawn)
@@ -2039,7 +2123,7 @@ bool UploadPolyAndAreaLights(ChaosGpuRunner &runner, uint32_t frame)
     return CheckQr(qrUploadTexturedAreaLight(runner.Instance(), &area), "qrUploadTexturedAreaLight");
 }
 
-bool RunScenarioLightingChaos(ChaosGpuRunner &runner, const CliOptions &opts)
+bool CreateChaosLightingCubemap(ChaosGpuRunner &runner, QrCubemap &outCubemap)
 {
     std::array<uint8_t, 32 * 32 * 4> facePixels;
     facePixels.fill(160u);
@@ -2050,12 +2134,156 @@ bool RunScenarioLightingChaos(ChaosGpuRunner &runner, const CliOptions &opts)
     }
     cmInfo.sideSize = 32u;
     cmInfo.filter = QR_SAMPLER_FILTER_LINEAR;
-    QrCubemap cubemap = QR_EMPTY_CUBEMAP;
-    if (!CheckQr(qrCreateCubemap(runner.Instance(), &cmInfo, &cubemap), "qrCreateCubemap"))
+    outCubemap = QR_EMPTY_CUBEMAP;
+    if (!CheckQr(qrCreateCubemap(runner.Instance(), &cmInfo, &outCubemap), "qrCreateCubemap"))
     {
         return false;
     }
-    runner.TrackOwnedCubemap(cubemap);
+    runner.TrackOwnedCubemap(outCubemap);
+    return true;
+}
+
+void UploadLightingChaosWorkerLights(ChaosGpuRunner &runner,
+                                     uint32_t w,
+                                     uint32_t workerCount,
+                                     uint32_t nLights,
+                                     uint32_t f,
+                                     std::atomic<bool> &failed)
+{
+    if (qrBeginDeferredLightUploads(runner.Instance(), w) != QR_SUCCESS)
+    {
+        failed.store(true, std::memory_order_release);
+        return;
+    }
+    for (uint32_t i = w; i < nLights; i += workerCount)
+    {
+        const uint32_t row = (i / 20u) % 20u;
+        const float px = -2.0f + float(i % 20u) * 0.45f;
+        const float py = -4.0f + float(row) * 0.4f;
+        if ((i & 3u) == 0u)
+        {
+            QrSpotLightUploadInfo spot = {};
+            spot.uniqueID = 20000u + i;
+            spot.color = { { 12.0f, 8.0f, 6.0f } };
+            spot.position = { px, py, 3.6f };
+            spot.direction = { 0.0f, 0.0f, -1.0f };
+            spot.radius = 0.2f;
+            spot.angleOuter = 0.6f;
+            spot.angleInner = 0.25f;
+            spot.lightShafts = (f & 1u) ? QR_TRUE : QR_FALSE;
+            spot.lightShaftsPower = 1.0f;
+            spot.lightShaftsDistance = 12.0f;
+            spot.lightShaftsFalloff = 1.0f;
+            qrUploadSpotLight(runner.Instance(), &spot);
+        }
+        else
+        {
+            QrSphericalLightUploadInfo sph = {};
+            sph.uniqueID = 20000u + i;
+            sph.color = { { 8.0f, 9.0f, 11.0f } };
+            sph.position = { px, py, 2.2f + float(i % 3u) * 0.5f };
+            sph.radius = 0.18f;
+            sph.lightShafts = ((i < 4u) && (f & 1u)) ? QR_TRUE : QR_FALSE;
+            sph.lightShaftsPower = 1.2f;
+            sph.lightShaftsDistance = 10.0f;
+            sph.lightShaftsFalloff = 1.0f;
+            qrUploadSphericalLight(runner.Instance(), &sph);
+        }
+    }
+    if (qrEndDeferredLightUploads(runner.Instance()) != QR_SUCCESS)
+    {
+        failed.store(true, std::memory_order_release);
+    }
+}
+
+void UploadLightingChaosFog(ChaosGpuRunner &runner, uint32_t f)
+{
+    QrFogVolume fogs[QR_MAX_FOG_VOLUMES] = {};
+    for (uint32_t i = 0u; i < QR_MAX_FOG_VOLUMES; ++i)
+    {
+        fogs[i].pointA = { float(i), -3.0f, 0.2f };
+        fogs[i].pointB = { float(i) + 1.0f, 3.0f, 2.5f };
+        fogs[i].color = { 0.4f, 0.5f, 0.6f };
+        fogs[i].halfExtinctionDistance = 12.0f;
+    }
+    qrSetFogVolumes(runner.Instance(), (f % 3u == 0u) ? 0u : QR_MAX_FOG_VOLUMES, fogs);
+}
+
+void UploadLightingChaosDtal(ChaosGpuRunner &runner)
+{
+    std::array<QrDtalMemberUpload, 4> members = {};
+    for (uint32_t m = 0u; m < 4u; ++m)
+    {
+        members[m].A = { 2.0f + float(m), 1.0f, 4.0f };
+        members[m].B = { 2.5f + float(m), 1.0f, 4.0f };
+        members[m].C = { 2.0f + float(m), 1.5f, 4.0f };
+        members[m].area = 0.125f;
+        members[m].numVerts = 3.0f;
+        members[m].prob = 0.25f;
+        members[m].marginalProb = float(m + 1u) * 0.25f;
+        members[m].normal = { 0.0f, 0.0f, -1.0f };
+    }
+    QrDtalGroupUploadInfo grp = {};
+    grp.uniqueID = 40000u;
+    grp.color = { { 12.0f, 10.0f, 6.0f } };
+    grp.center = { 3.5f, 1.2f, 4.0f };
+    grp.normal = { 0.0f, 0.0f, -1.0f };
+    grp.boundsMin = { 1.9f, 0.9f, 3.9f };
+    grp.boundsMax = { 6.0f, 1.6f, 4.1f };
+    grp.material = runner.AccentMat();
+    grp.area = 0.5f;
+    grp.meanEmiss = 1.0f;
+    grp.angleOuter = 1.2f;
+    grp.reach = 16.0f;
+    grp.estimatedPower = 50.0f;
+    grp.boundsRadius = 2.5f;
+    grp.memberBase = 0u;
+    grp.memberCount = 4u;
+    grp.lightShafts = QR_TRUE;
+    grp.lightShaftsPower = 1.5f;
+    grp.lightShaftsDistance = 12.0f;
+    grp.lightShaftsFalloff = 1.0f;
+    QrDtalGroupUploadBatch batch = { 1u, &grp, 4u, members.data() };
+    qrUploadDtalGroups(runner.Instance(), &batch);
+}
+
+FrameToggleState BuildLightingChaosConfig(uint32_t f, QrCubemap cubemap, uint32_t nLights)
+{
+    static constexpr QrSkyType kSkyTypes[4] = {
+        QR_SKY_TYPE_COLOR,
+        QR_SKY_TYPE_PROCEDURAL,
+        QR_SKY_TYPE_CUBEMAP,
+        QR_SKY_TYPE_RASTERIZED_GEOMETRY,
+    };
+    FrameToggleState cfg = {};
+    cfg.skyType = kSkyTypes[f % 4u];
+    cfg.skyCubemap = cubemap;
+    cfg.lightShafts = (f % 3u) != 0u;
+    cfg.lightShaftsResolution = (f % 3u);
+    cfg.cloudsQuality = f % 4u;
+    cfg.restir = (f % 2u) == 1u;
+    cfg.froxels = (f % 3u) == 1u;
+    cfg.finalGather = (f % 2u) == 0u;
+    cfg.finalGatherQuality = (f % 3u == 0u) ? 1u : 0u;
+    cfg.ssdo = (f % 4u) != 0u;
+    cfg.denoiserEnabled = (f % 5u) != 0u;
+    cfg.albedoWhite = (f % 6u) == 5u;
+    cfg.lightGrid = (nLights > 0u);
+    cfg.lightVolume = (f % 5u) != 0u;
+    FillLocalLightVolumes(cfg, (f % 4u == 1u) ? 32u : ((f % 4u == 2u) ? 16u : 0u));
+    cfg.radianceCache = (f % 2u) == 1u;
+    cfg.asyncCompute = (f % 2u) == 0u;
+    cfg.lightStyleScale = (f & 1u) ? 1.4f : 0.4f;
+    return cfg;
+}
+
+bool RunScenarioLightingChaos(ChaosGpuRunner &runner, const CliOptions &opts)
+{
+    QrCubemap cubemap = QR_EMPTY_CUBEMAP;
+    if (!CreateChaosLightingCubemap(runner, cubemap))
+    {
+        return false;
+    }
 
     const std::array<uint32_t, 6> counts = { 0u, 512u, 0u, 3000u, 1u, 4090u };
     const auto t0 = std::chrono::steady_clock::now();
@@ -2074,98 +2302,11 @@ bool RunScenarioLightingChaos(ChaosGpuRunner &runner, const CliOptions &opts)
         for (uint32_t w = 0u; w < workerCount; ++w)
         {
             threads.emplace_back([&, w]() {
-                if (qrBeginDeferredLightUploads(runner.Instance(), w) != QR_SUCCESS)
-                {
-                    failed.store(true, std::memory_order_release);
-                    return;
-                }
-                for (uint32_t i = w; i < nLights; i += workerCount)
-                {
-                    const float px = -2.0f + float(i % 20u) * 0.45f;
-                    const float py = -4.0f + float((i / 20u) % 20u) * 0.4f;
-                    if ((i & 3u) == 0u)
-                    {
-                        QrSpotLightUploadInfo spot = {};
-                        spot.uniqueID = 20000u + i;
-                        spot.color = { { 12.0f, 8.0f, 6.0f } };
-                        spot.position = { px, py, 3.6f };
-                        spot.direction = { 0.0f, 0.0f, -1.0f };
-                        spot.radius = 0.2f;
-                        spot.angleOuter = 0.6f;
-                        spot.angleInner = 0.25f;
-                        spot.lightShafts = (f & 1u) ? QR_TRUE : QR_FALSE;
-                        spot.lightShaftsPower = 1.0f;
-                        spot.lightShaftsDistance = 12.0f;
-                        spot.lightShaftsFalloff = 1.0f;
-                        qrUploadSpotLight(runner.Instance(), &spot);
-                    }
-                    else
-                    {
-                        QrSphericalLightUploadInfo sph = {};
-                        sph.uniqueID = 20000u + i;
-                        sph.color = { { 8.0f, 9.0f, 11.0f } };
-                        sph.position = { px, py, 2.2f + float(i % 3u) * 0.5f };
-                        sph.radius = 0.18f;
-                        sph.lightShafts = ((i < 4u) && (f & 1u)) ? QR_TRUE : QR_FALSE;
-                        sph.lightShaftsPower = 1.2f;
-                        sph.lightShaftsDistance = 10.0f;
-                        sph.lightShaftsFalloff = 1.0f;
-                        qrUploadSphericalLight(runner.Instance(), &sph);
-                    }
-                }
-                if (qrEndDeferredLightUploads(runner.Instance()) != QR_SUCCESS)
-                {
-                    failed.store(true, std::memory_order_release);
-                }
+                UploadLightingChaosWorkerLights(runner, w, workerCount, nLights, f, failed);
             });
         }
-        threads.emplace_back([&]() {
-            QrFogVolume fogs[QR_MAX_FOG_VOLUMES] = {};
-            for (uint32_t i = 0u; i < QR_MAX_FOG_VOLUMES; ++i)
-            {
-                fogs[i].pointA = { float(i), -3.0f, 0.2f };
-                fogs[i].pointB = { float(i) + 1.0f, 3.0f, 2.5f };
-                fogs[i].color = { 0.4f, 0.5f, 0.6f };
-                fogs[i].halfExtinctionDistance = 12.0f;
-            }
-            qrSetFogVolumes(runner.Instance(), (f % 3u == 0u) ? 0u : QR_MAX_FOG_VOLUMES, fogs);
-        });
-        threads.emplace_back([&]() {
-            std::array<QrDtalMemberUpload, 4> members = {};
-            for (uint32_t m = 0u; m < 4u; ++m)
-            {
-                members[m].A = { 2.0f + float(m), 1.0f, 4.0f };
-                members[m].B = { 2.5f + float(m), 1.0f, 4.0f };
-                members[m].C = { 2.0f + float(m), 1.5f, 4.0f };
-                members[m].area = 0.125f;
-                members[m].numVerts = 3.0f;
-                members[m].prob = 0.25f;
-                members[m].marginalProb = float(m + 1u) * 0.25f;
-                members[m].normal = { 0.0f, 0.0f, -1.0f };
-            }
-            QrDtalGroupUploadInfo grp = {};
-            grp.uniqueID = 40000u;
-            grp.color = { { 12.0f, 10.0f, 6.0f } };
-            grp.center = { 3.5f, 1.2f, 4.0f };
-            grp.normal = { 0.0f, 0.0f, -1.0f };
-            grp.boundsMin = { 1.9f, 0.9f, 3.9f };
-            grp.boundsMax = { 6.0f, 1.6f, 4.1f };
-            grp.material = runner.AccentMat();
-            grp.area = 0.5f;
-            grp.meanEmiss = 1.0f;
-            grp.angleOuter = 1.2f;
-            grp.reach = 16.0f;
-            grp.estimatedPower = 50.0f;
-            grp.boundsRadius = 2.5f;
-            grp.memberBase = 0u;
-            grp.memberCount = 4u;
-            grp.lightShafts = QR_TRUE;
-            grp.lightShaftsPower = 1.5f;
-            grp.lightShaftsDistance = 12.0f;
-            grp.lightShaftsFalloff = 1.0f;
-            QrDtalGroupUploadBatch batch = { 1u, &grp, 4u, members.data() };
-            qrUploadDtalGroups(runner.Instance(), &batch);
-        });
+        threads.emplace_back([&]() { UploadLightingChaosFog(runner, f); });
+        threads.emplace_back([&]() { UploadLightingChaosDtal(runner); });
         for (std::thread &th : threads)
         {
             th.join();
@@ -2181,37 +2322,11 @@ bool RunScenarioLightingChaos(ChaosGpuRunner &runner, const CliOptions &opts)
             runner.UploadDefaultSun();
         }
 
-        FrameToggleState cfg = {};
-        static constexpr QrSkyType kSkyTypes[4] = {
-            QR_SKY_TYPE_COLOR,
-            QR_SKY_TYPE_PROCEDURAL,
-            QR_SKY_TYPE_CUBEMAP,
-            QR_SKY_TYPE_RASTERIZED_GEOMETRY,
-        };
-        cfg.skyType = kSkyTypes[f % 4u];
-        cfg.skyCubemap = cubemap;
-        cfg.lightShafts = (f % 3u) != 0u;
-        cfg.lightShaftsResolution = (f % 3u);
-        cfg.cloudsQuality = f % 4u;
-        cfg.restir = (f % 2u) == 1u;
-        cfg.froxels = (f % 3u) == 1u;
-        cfg.finalGather = (f % 2u) == 0u;
-        cfg.finalGatherQuality = (f % 3u == 0u) ? 1u : 0u;
-        cfg.ssdo = (f % 4u) != 0u;
-        cfg.denoiserEnabled = (f % 5u) != 0u;
-        cfg.albedoWhite = (f % 6u) == 5u;
-        cfg.lightGrid = (nLights > 0u);
-        cfg.lightVolume = (f % 5u) != 0u;
-        FillLocalLightVolumes(cfg, (f % 4u == 1u) ? 32u : ((f % 4u == 2u) ? 16u : 0u));
-        cfg.radianceCache = (f % 2u) == 1u;
-        cfg.asyncCompute = (f % 2u) == 0u;
-        cfg.lightStyleScale = (f & 1u) ? 1.4f : 0.4f;
-
+        const FrameToggleState cfg = BuildLightingChaosConfig(f, cubemap, nLights);
         if (cfg.skyType == QR_SKY_TYPE_RASTERIZED_GEOMETRY && !UploadRasterSkyQuad(runner))
         {
             return false;
         }
-
         if (!runner.DrawFrame(f, cfg))
         {
             return false;
@@ -2220,36 +2335,39 @@ bool RunScenarioLightingChaos(ChaosGpuRunner &runner, const CliOptions &opts)
     return true;
 }
 
-bool RunScenarioMaterialRace(ChaosGpuRunner &runner, const CliOptions &opts)
+struct MaterialRacePools
 {
     std::array<uint8_t, 16> pxA = { 255u, 40u, 40u, 255u, 40u, 255u, 40u, 255u, 40u, 40u, 255u, 255u, 255u, 255u, 255u, 255u };
     std::array<uint8_t, 16> pxB = { 40u, 200u, 255u, 255u, 255u, 200u, 40u, 255u, 200u, 40u, 255u, 255u, 20u, 20u, 20u, 255u };
+    std::vector<QrMaterial> stable = std::vector<QrMaterial>(32u, QR_NO_MATERIAL);
+    std::vector<QrMaterial> updatable = std::vector<QrMaterial>(16u, QR_NO_MATERIAL);
+    std::vector<QrMaterial> anim = std::vector<QrMaterial>(8u, QR_NO_MATERIAL);
+};
 
-    std::vector<QrMaterial> stablePool(32u, QR_NO_MATERIAL);
-    std::vector<QrMaterial> updatablePool(16u, QR_NO_MATERIAL);
-    std::vector<QrMaterial> animPool(8u, QR_NO_MATERIAL);
+bool InitMaterialRacePools(ChaosGpuRunner &runner, MaterialRacePools &pools)
+{
     for (uint32_t i = 0u; i < 32u; ++i)
     {
         QrMaterialCreateInfo ci = {};
         ci.size = { 2u, 2u };
-        ci.textures.pDataAlbedoAlpha = (i & 1u) ? pxA.data() : pxB.data();
-        if (!CheckQr(qrCreateMaterial(runner.Instance(), &ci, &stablePool[i]), "stablePool"))
+        ci.textures.pDataAlbedoAlpha = (i & 1u) ? pools.pxA.data() : pools.pxB.data();
+        if (!CheckQr(qrCreateMaterial(runner.Instance(), &ci, &pools.stable[i]), "stablePool"))
         {
             return false;
         }
-        runner.TrackOwnedMaterial(stablePool[i]);
+        runner.TrackOwnedMaterial(pools.stable[i]);
     }
     for (uint32_t i = 0u; i < 16u; ++i)
     {
         QrMaterialCreateInfo ci = {};
         ci.flags = QR_MATERIAL_CREATE_UPDATEABLE_BIT;
         ci.size = { 2u, 2u };
-        ci.textures.pDataAlbedoAlpha = pxA.data();
-        if (!CheckQr(qrCreateMaterial(runner.Instance(), &ci, &updatablePool[i]), "updatablePool"))
+        ci.textures.pDataAlbedoAlpha = pools.pxA.data();
+        if (!CheckQr(qrCreateMaterial(runner.Instance(), &ci, &pools.updatable[i]), "updatablePool"))
         {
             return false;
         }
-        runner.TrackOwnedMaterial(updatablePool[i]);
+        runner.TrackOwnedMaterial(pools.updatable[i]);
     }
     for (uint32_t i = 0u; i < 8u; ++i)
     {
@@ -2257,14 +2375,86 @@ bool RunScenarioMaterialRace(ChaosGpuRunner &runner, const CliOptions &opts)
         for (uint32_t k = 0u; k < 4u; ++k)
         {
             frames[k].size = { 2u, 2u };
-            frames[k].textures.pDataAlbedoAlpha = (k & 1u) ? pxA.data() : pxB.data();
+            frames[k].textures.pDataAlbedoAlpha = (k & 1u) ? pools.pxA.data() : pools.pxB.data();
         }
         QrAnimatedMaterialCreateInfo aci = { 4u, frames };
-        if (!CheckQr(qrCreateAnimatedMaterial(runner.Instance(), &aci, &animPool[i]), "animPool"))
+        if (!CheckQr(qrCreateAnimatedMaterial(runner.Instance(), &aci, &pools.anim[i]), "animPool"))
         {
             return false;
         }
-        runner.TrackOwnedMaterial(animPool[i]);
+        runner.TrackOwnedMaterial(pools.anim[i]);
+    }
+    return true;
+}
+
+void RunMaterialRaceDrawWorker(ChaosGpuRunner &runner,
+                               const MaterialRacePools &pools,
+                               const std::array<QrVertex, 3> &verts,
+                               const std::array<uint32_t, 3> &indices,
+                               uint32_t r,
+                               uint32_t f)
+{
+    for (uint32_t idx = 0u; idx < 96u; ++idx)
+    {
+        QrGeometryUploadInfo g = {};
+        g.uniqueID = kDynamicUidBase + 30000u + uint64_t(r) * 1000u + idx;
+        g.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+        g.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        g.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+        g.vertexCount = 3u;
+        g.pVertices = verts.data();
+        g.indexCount = 3u;
+        g.pIndices = indices.data();
+        g.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        g.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+        g.texCoordScale[0] = 1.0f;
+        g.texCoordScale[1] = 1.0f;
+        const uint32_t slot = (idx + f) % 56u;
+        g.geomMaterial.layerMaterials[0] = (slot < 32u) ? pools.stable[slot]
+                                                        : (slot < 48u ? pools.updatable[slot - 32u] : pools.anim[slot - 48u]);
+        g.transform = MakeTranslationTransform(float(idx % 12u) * 0.4f, float(r) - 1.5f, 0.7f);
+        qrUploadGeometry(runner.Instance(), &g);
+    }
+}
+
+void RunMaterialRaceChurnWorker(ChaosGpuRunner &runner, const MaterialRacePools &pools, uint32_t c, uint32_t f)
+{
+    std::vector<QrMaterial> created;
+    created.reserve(24u);
+    for (uint32_t k = 0u; k < 24u; ++k)
+    {
+        QrMaterialCreateInfo ci = {};
+        ci.size = { 2u, 2u };
+        ci.textures.pDataAlbedoAlpha = ((k + c) & 1u) ? pools.pxA.data() : pools.pxB.data();
+        QrMaterial m = QR_NO_MATERIAL;
+        if (qrCreateMaterial(runner.Instance(), &ci, &m) == QR_SUCCESS)
+        {
+            created.push_back(m);
+        }
+    }
+    for (uint32_t a = 0u; a < 8u; ++a)
+    {
+        qrChangeAnimatedMaterialFrame(runner.Instance(), pools.anim[a], (f + a + c) % 4u);
+    }
+    for (uint32_t u = 0u; u < 16u; ++u)
+    {
+        QrMaterialUpdateInfo mui = {};
+        mui.target = pools.updatable[u];
+        mui.textures.pDataAlbedoAlpha = ((f + u + c) & 1u) ? pools.pxB.data() : pools.pxA.data();
+        qrUpdateMaterialContents(runner.Instance(), &mui);
+    }
+    for (QrMaterial m : created)
+    {
+        qrDestroyMaterial(runner.Instance(), m);
+    }
+}
+
+bool RunScenarioMaterialRace(ChaosGpuRunner &runner, const CliOptions &opts)
+{
+    MaterialRacePools pools;
+    if (!InitMaterialRacePools(runner, pools))
+    {
+        return false;
     }
 
     std::array<QrVertex, 3> verts = {};
@@ -2282,64 +2472,19 @@ bool RunScenarioMaterialRace(ChaosGpuRunner &runner, const CliOptions &opts)
         std::atomic<bool> stopHdr{ false };
         BarrierGate startGate(4u);
         std::vector<std::thread> workers;
+        workers.reserve(4u);
         for (uint32_t r = 0u; r < 2u; ++r)
         {
             workers.emplace_back([&, r]() {
                 startGate.Wait();
-                for (uint32_t idx = 0u; idx < 96u; ++idx)
-                {
-                    QrGeometryUploadInfo g = {};
-                    g.uniqueID = kDynamicUidBase + 30000u + uint64_t(r) * 1000u + idx;
-                    g.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
-                    g.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-                    g.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-                    g.vertexCount = 3u;
-                    g.pVertices = verts.data();
-                    g.indexCount = 3u;
-                    g.pIndices = indices.data();
-                    g.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
-                    g.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-                    g.texCoordScale[0] = 1.0f;
-                    g.texCoordScale[1] = 1.0f;
-                    const uint32_t slot = (idx + f) % 56u;
-                    g.geomMaterial.layerMaterials[0] = (slot < 32u) ? stablePool[slot]
-                                                                    : (slot < 48u ? updatablePool[slot - 32u] : animPool[slot - 48u]);
-                    g.transform = MakeTranslationTransform(float(idx % 12u) * 0.4f, float(r) - 1.5f, 0.7f);
-                    qrUploadGeometry(runner.Instance(), &g);
-                }
+                RunMaterialRaceDrawWorker(runner, pools, verts, indices, r, f);
             });
         }
         for (uint32_t c = 0u; c < 2u; ++c)
         {
             workers.emplace_back([&, c]() {
                 startGate.Wait();
-                std::vector<QrMaterial> created;
-                for (uint32_t k = 0u; k < 24u; ++k)
-                {
-                    QrMaterialCreateInfo ci = {};
-                    ci.size = { 2u, 2u };
-                    ci.textures.pDataAlbedoAlpha = ((k + c) & 1u) ? pxA.data() : pxB.data();
-                    QrMaterial m = QR_NO_MATERIAL;
-                    if (qrCreateMaterial(runner.Instance(), &ci, &m) == QR_SUCCESS)
-                    {
-                        created.push_back(m);
-                    }
-                }
-                for (uint32_t a = 0u; a < 8u; ++a)
-                {
-                    qrChangeAnimatedMaterialFrame(runner.Instance(), animPool[a], (f + a + c) % 4u);
-                }
-                for (uint32_t u = 0u; u < 16u; ++u)
-                {
-                    QrMaterialUpdateInfo mui = {};
-                    mui.target = updatablePool[u];
-                    mui.textures.pDataAlbedoAlpha = ((f + u + c) & 1u) ? pxB.data() : pxA.data();
-                    qrUpdateMaterialContents(runner.Instance(), &mui);
-                }
-                for (QrMaterial m : created)
-                {
-                    qrDestroyMaterial(runner.Instance(), m);
-                }
+                RunMaterialRaceChurnWorker(runner, pools, c, f);
             });
         }
         for (std::thread &th : workers)
@@ -2369,10 +2514,70 @@ bool RunScenarioMaterialRace(ChaosGpuRunner &runner, const CliOptions &opts)
     return true;
 }
 
-bool RunScenarioLifecycleResizeReload(ChaosGpuRunner &runner, const CliOptions &opts)
+bool PrepareLifecycleWindowAndShot(ChaosGpuRunner &runner, uint32_t f, const std::string &shotPath)
 {
     static constexpr uint32_t kWidths[5] = { 480u, 640u, 320u, 800u, 480u };
     static constexpr uint32_t kHeights[5] = { 270u, 360u, 180u, 450u, 270u };
+    if ((f == 15u || f == 35u) && !runner.UploadBaseStaticWorld(true))
+    {
+        return false;
+    }
+    if ((f % 4u) == 0u)
+    {
+        const uint32_t idx = (f / 4u) % 5u;
+        runner.WindowRef().Resize(kWidths[idx], kHeights[idx]);
+    }
+    if (!runner.BeginFrame())
+    {
+        return false;
+    }
+    if ((f % 4u) == 2u)
+    {
+        const uint32_t midIdx = (f / 2u + 1u) % 5u;
+        runner.WindowRef().Resize(kWidths[midIdx], kHeights[midIdx]);
+    }
+    if (f == 18u || f == 40u)
+    {
+        qrRequestScreenshot(runner.Instance(), shotPath.c_str());
+    }
+    return true;
+}
+
+bool ExecuteLifecycleDrawAndReadback(ChaosGpuRunner &runner, uint32_t f, bool fsrAvail)
+{
+    FrameToggleState cfg = {};
+    cfg.asyncCompute = true;
+    cfg.ssdo = true;
+    cfg.finalGather = true;
+    cfg.restir = true;
+    cfg.lightGrid = true;
+    cfg.renderUiOnly = (f % 7u) == 3u;
+    cfg.fsr3 = fsrAvail && ((f % 6u) >= 3u);
+    cfg.resolutionMode = ((f % 5u) == 4u) ? QR_RENDER_RESOLUTION_MODE_QUALITY : QR_RENDER_RESOLUTION_MODE_CUSTOM;
+    if (f == 10u || f == 11u)
+    {
+        cfg.cameraTeleportOffset = 3.2f;
+    }
+    else if (f == 30u || f == 31u)
+    {
+        cfg.cameraTeleportOffset = 135.0f;
+    }
+    if (!runner.UploadDefaultSun() || !runner.UploadDefaultPointLight() || !runner.DrawFrame(f, cfg))
+    {
+        return false;
+    }
+    if (f == 22u || f == 45u)
+    {
+        uint32_t rf = f + 1u;
+        FrameToggleState rbCfg = cfg;
+        rbCfg.renderUiOnly = false;
+        return runner.RunReadbackPump(rf, rbCfg);
+    }
+    return true;
+}
+
+bool RunScenarioLifecycleResizeReload(ChaosGpuRunner &runner, const CliOptions &opts)
+{
     const bool fsrAvail = (qrIsRenderUpscaleTechniqueAvailable(runner.Instance(), QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR3) == QR_TRUE);
     const std::string shotPath = "/tmp/qray_chaos_lifecycle_shot.png";
     std::error_code ec;
@@ -2381,62 +2586,10 @@ bool RunScenarioLifecycleResizeReload(ChaosGpuRunner &runner, const CliOptions &
 
     for (uint32_t f = 0u; ShouldKeepGoing(f, 50u, opts.soakSeconds, t0); ++f)
     {
-        if (f == 15u || f == 35u)
-        {
-            if (!runner.UploadBaseStaticWorld(true))
-            {
-                return false;
-            }
-        }
-        if ((f % 4u) == 0u)
-        {
-            const uint32_t idx = (f / 4u) % 5u;
-            runner.WindowRef().Resize(kWidths[idx], kHeights[idx]);
-        }
-        if (!runner.BeginFrame())
+        if (!PrepareLifecycleWindowAndShot(runner, f, shotPath) ||
+            !ExecuteLifecycleDrawAndReadback(runner, f, fsrAvail))
         {
             return false;
-        }
-        if ((f % 4u) == 2u)
-        {
-            const uint32_t midIdx = (f / 2u + 1u) % 5u;
-            runner.WindowRef().Resize(kWidths[midIdx], kHeights[midIdx]);
-        }
-        if (f == 18u || f == 40u)
-        {
-            qrRequestScreenshot(runner.Instance(), shotPath.c_str());
-        }
-
-        FrameToggleState cfg = {};
-        cfg.asyncCompute = true;
-        cfg.ssdo = true;
-        cfg.finalGather = true;
-        cfg.restir = true;
-        cfg.lightGrid = true;
-        cfg.renderUiOnly = (f % 7u) == 3u;
-        cfg.fsr3 = fsrAvail && ((f % 6u) >= 3u);
-        cfg.resolutionMode = ((f % 5u) == 4u) ? QR_RENDER_RESOLUTION_MODE_QUALITY : QR_RENDER_RESOLUTION_MODE_CUSTOM;
-        if (f == 10u || f == 11u)
-        {
-            cfg.cameraTeleportOffset = 3.2f;
-        }
-        else if (f == 30u || f == 31u)
-        {
-            cfg.cameraTeleportOffset = 135.0f;
-        }
-        if (!runner.UploadDefaultSun() || !runner.UploadDefaultPointLight() || !runner.DrawFrame(f, cfg))
-        {
-            return false;
-        }
-        if (f == 22u || f == 45u)
-        {
-            uint32_t rf = f + 1u;
-            FrameToggleState rbCfg = cfg;
-            rbCfg.renderUiOnly = false;
-            if (!runner.RunReadbackPump(rf, rbCfg))
-            {
-                return false;
-            }
         }
     }
     std::filesystem::remove(shotPath, ec);
@@ -2450,10 +2603,11 @@ void UploadRasterSaturationBatch(ChaosGpuRunner &runner)
     for (uint32_t q = 0u; q < 150u; ++q)
     {
         const uint32_t vb = q * 4u;
-        verts[vb + 0u] = MakeVertex(2.0f + float(q % 10u) * 0.1f, -0.5f, 1.0f, 0.2f, 0.5f, 0.0f, 0.0f, 0.0f);
-        verts[vb + 1u] = MakeVertex(2.05f + float(q % 10u) * 0.1f, -0.5f, 1.0f, 0.2f, 0.5f, 0.0f, 1.0f, 0.0f);
-        verts[vb + 2u] = MakeVertex(2.05f + float(q % 10u) * 0.1f, -0.45f, 1.05f, 0.2f, 0.5f, 0.0f, 1.0f, 1.0f);
-        verts[vb + 3u] = MakeVertex(2.0f + float(q % 10u) * 0.1f, -0.45f, 1.05f, 0.2f, 0.5f, 0.0f, 0.0f, 1.0f);
+        const std::array<float, 3> satN = { 0.2f, 0.5f, 0.0f };
+        verts[vb + 0u] = MakeVertex({ 2.0f + float(q % 10u) * 0.1f, -0.5f, 1.0f }, satN, 0.0f, 0.0f);
+        verts[vb + 1u] = MakeVertex({ 2.05f + float(q % 10u) * 0.1f, -0.5f, 1.0f }, satN, 1.0f, 0.0f);
+        verts[vb + 2u] = MakeVertex({ 2.05f + float(q % 10u) * 0.1f, -0.45f, 1.05f }, satN, 1.0f, 1.0f);
+        verts[vb + 3u] = MakeVertex({ 2.0f + float(q % 10u) * 0.1f, -0.45f, 1.05f }, satN, 0.0f, 1.0f);
         for (uint32_t k = 0u; k < 4u; ++k)
         {
             verts[vb + k].texCoordLayer1[0] = 0.7f;
@@ -2558,7 +2712,7 @@ void UploadDtalSaturationBatch(ChaosGpuRunner &runner)
     qrUploadDtalGroups(runner.Instance(), &batch);
 }
 
-bool RunScenarioCapacitySaturation(ChaosGpuRunner &runner, const CliOptions &opts)
+bool SetupSaturationVolumes(ChaosGpuRunner &runner)
 {
     std::vector<float> vfVecs(8u * 8u * 8u * 3u, 0.25f);
     QrVectorFieldCreateInfo vfInfo = { 8u, 8u, 8u, vfVecs.data() };
@@ -2586,6 +2740,127 @@ bool RunScenarioCapacitySaturation(ChaosGpuRunner &runner, const CliOptions &opt
     }
     qrSetVectorFieldVolumes(runner.Instance(), QR_MAX_VECTOR_FIELD_VOLUMES, vfVols.data());
     qrSetMediumVolumes(runner.Instance(), QR_MAX_MEDIUM_VOLUMES, medVols.data());
+    return true;
+}
+
+void UploadSaturationLightsAndEntities(ChaosGpuRunner &runner, uint32_t f)
+{
+    const uint32_t sphCount = (f >= 4u) ? (QR_MAX_REGISTERED_LIGHTS + 2u) : (QR_MAX_REGISTERED_LIGHTS - 1u);
+    for (uint32_t i = 0u; i < sphCount; ++i)
+    {
+        const uint32_t row = (i / 20u) % 20u;
+        QrSphericalLightUploadInfo s = {};
+        s.uniqueID = 50000u + i;
+        s.color = { { 1.5f, 1.2f, 0.9f } };
+        s.position = { -2.0f + float(i % 20u) * 0.4f, -3.0f + float(row) * 0.3f, 2.5f };
+        s.radius = 0.12f;
+        qrUploadSphericalLight(runner.Instance(), &s);
+    }
+
+    const uint32_t decalTarget = (f == 3u) ? 4097u : ((f >= 1u) ? 4096u : 512u);
+    for (uint32_t d = 0u; d < decalTarget; ++d)
+    {
+        QrDecalUploadInfo dec = {};
+        dec.transform = MakeScaleTranslateTransform(0.15f, 0.15f, 0.15f, 3.0f, -1.0f, 0.05f);
+        dec.material = runner.AccentMat();
+        dec.opacity = 0.75f;
+        qrUploadDecal(runner.Instance(), &dec);
+    }
+    for (uint8_t p = 0u; p < 63u; ++p)
+    {
+        QrPortalUploadInfo pInfo = {};
+        pInfo.portalIndex = p;
+        pInfo.inPosition = { 3.0f, -2.0f + float(p) * 0.05f, 1.0f };
+        pInfo.outPosition = { 5.0f, 0.0f, 2.0f };
+        pInfo.outDirection = { -1.0f, 0.0f, 0.0f };
+        pInfo.outUp = { 0.0f, 0.0f, 1.0f };
+        qrUploadPortal(runner.Instance(), &pInfo);
+    }
+}
+
+void UploadSaturationDynWorker(ChaosGpuRunner &runner,
+                               const std::array<QrVertex, 3> &triVerts,
+                               const std::array<uint32_t, 3> &triIndices,
+                               uint32_t w,
+                               uint32_t workerCount)
+{
+    for (uint32_t i = w; i < 12000u; i += workerCount)
+    {
+        const uint32_t row = (i / 20u) % 20u;
+        QrGeometryUploadInfo g = {};
+        g.uniqueID = kDynamicUidBase + 60000u + i;
+        g.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
+        g.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
+        g.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
+        g.vertexCount = 3u;
+        g.pVertices = triVerts.data();
+        g.indexCount = 3u;
+        g.pIndices = triIndices.data();
+        g.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        g.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
+        g.texCoordScale[0] = 1.0f;
+        g.texCoordScale[1] = 1.0f;
+        g.geomMaterial.layerMaterials[0] = runner.CheckerMat();
+        g.transform = MakeTranslationTransform(float(i % 20u) * 0.25f, float(row) * 0.2f - 2.0f, 0.5f);
+        if (i >= 3500u)
+        {
+            g.instancedMeshKey = 0x2000u + uint64_t(i & 3u);
+        }
+        qrUploadGeometry(runner.Instance(), &g);
+    }
+}
+
+bool DrawSaturationFrame(ChaosGpuRunner &runner, uint32_t f)
+{
+    QrFogVolume fogs[QR_MAX_FOG_VOLUMES] = {};
+    for (uint32_t i = 0u; i < QR_MAX_FOG_VOLUMES; ++i)
+    {
+        fogs[i].pointA = { 1.0f, -2.0f, 0.2f };
+        fogs[i].pointB = { 5.0f, 2.0f, 2.2f };
+        fogs[i].color = { 0.5f, 0.5f, 0.5f };
+        fogs[i].halfExtinctionDistance = 8.0f;
+    }
+    qrSetFogVolumes(runner.Instance(), QR_MAX_FOG_VOLUMES, fogs);
+
+    FrameToggleState cfg = {};
+    cfg.smoke = true;
+    cfg.restir = true;
+    cfg.froxels = true;
+    cfg.finalGather = true;
+    cfg.ssdo = true;
+    cfg.lightGrid = true;
+    cfg.decals = true;
+    cfg.distCount = QR_MAX_DISTORTION_PRIMITIVES;
+    for (uint32_t i = 0u; i < QR_MAX_DISTORTION_PRIMITIVES; ++i)
+    {
+        cfg.distPrims[i].type = QR_DISTORTION_TYPE_HEAT_HAZE;
+        cfg.distPrims[i].position = { 3.5f, 0.0f, 1.0f };
+        cfg.distPrims[i].axis = { 0.0f, 0.0f, 1.0f };
+        cfg.distPrims[i].radius = 0.5f;
+        cfg.distPrims[i].height = 0.8f;
+        cfg.distPrims[i].strength = 0.1f;
+        cfg.distPrims[i].fade = 1.0f;
+    }
+    cfg.screenDropCount = QR_MAX_SCREEN_LIQUID_DROPS;
+    for (uint32_t i = 0u; i < QR_MAX_SCREEN_LIQUID_DROPS; ++i)
+    {
+        const uint32_t dropRow = i / 16u;
+        cfg.screenDrops[i].x = -0.45f + float(i % 16u) * 0.06f;
+        cfg.screenDrops[i].y = -0.3f + float(dropRow) * 0.2f;
+        cfg.screenDrops[i].radius = 0.02f;
+        cfg.screenDrops[i].trailLength = 0.05f;
+        cfg.screenDrops[i].seed = float(i);
+        cfg.screenDrops[i].kind = (i & 1u) ? QR_SCREEN_LIQUID_DROP_BLOOD : QR_SCREEN_LIQUID_DROP_ACID;
+    }
+    return runner.DrawFrame(f, cfg);
+}
+
+bool RunScenarioCapacitySaturation(ChaosGpuRunner &runner, const CliOptions &opts)
+{
+    if (!SetupSaturationVolumes(runner))
+    {
+        return false;
+    }
 
     std::array<QrVertex, 3> triVerts = {};
     std::array<uint32_t, 3> triIndices = {};
@@ -2600,65 +2875,15 @@ bool RunScenarioCapacitySaturation(ChaosGpuRunner &runner, const CliOptions &opt
         }
         runner.UploadDefaultSun();
         UploadDtalSaturationBatch(runner);
-        const uint32_t sphCount = (f >= 4u) ? (QR_MAX_REGISTERED_LIGHTS + 2u) : (QR_MAX_REGISTERED_LIGHTS - 1u);
-        for (uint32_t i = 0u; i < sphCount; ++i)
-        {
-            QrSphericalLightUploadInfo s = {};
-            s.uniqueID = 50000u + i;
-            s.color = { { 1.5f, 1.2f, 0.9f } };
-            s.position = { -2.0f + float(i % 20u) * 0.4f, -3.0f + float((i / 20u) % 20u) * 0.3f, 2.5f };
-            s.radius = 0.12f;
-            qrUploadSphericalLight(runner.Instance(), &s);
-        }
-
-        const uint32_t decalTarget = (f == 3u) ? 4097u : ((f >= 1u) ? 4096u : 512u);
-        for (uint32_t d = 0u; d < decalTarget; ++d)
-        {
-            QrDecalUploadInfo dec = {};
-            dec.transform = MakeScaleTranslateTransform(0.15f, 0.15f, 0.15f, 3.0f, -1.0f, 0.05f);
-            dec.material = runner.AccentMat();
-            dec.opacity = 0.75f;
-            qrUploadDecal(runner.Instance(), &dec);
-        }
-        for (uint8_t p = 0u; p < 63u; ++p)
-        {
-            QrPortalUploadInfo pInfo = {};
-            pInfo.portalIndex = p;
-            pInfo.inPosition = { 3.0f, -2.0f + float(p) * 0.05f, 1.0f };
-            pInfo.outPosition = { 5.0f, 0.0f, 2.0f };
-            pInfo.outDirection = { -1.0f, 0.0f, 0.0f };
-            pInfo.outUp = { 0.0f, 0.0f, 1.0f };
-            qrUploadPortal(runner.Instance(), &pInfo);
-        }
+        UploadSaturationLightsAndEntities(runner, f);
 
         const uint32_t workerCount = runner.Workers();
         std::vector<std::thread> threads;
+        threads.reserve(workerCount);
         for (uint32_t w = 0u; w < workerCount; ++w)
         {
             threads.emplace_back([&, w]() {
-                for (uint32_t i = w; i < 12000u; i += workerCount)
-                {
-                    QrGeometryUploadInfo g = {};
-                    g.uniqueID = kDynamicUidBase + 60000u + i;
-                    g.geomType = QR_GEOMETRY_TYPE_DYNAMIC;
-                    g.passThroughType = QR_GEOMETRY_PASS_THROUGH_TYPE_OPAQUE;
-                    g.visibilityType = QR_GEOMETRY_VISIBILITY_TYPE_WORLD_0;
-                    g.vertexCount = 3u;
-                    g.pVertices = triVerts.data();
-                    g.indexCount = 3u;
-                    g.pIndices = triIndices.data();
-                    g.layerColors[0] = { 1.0f, 1.0f, 1.0f, 1.0f };
-                    g.layerBlendingTypes[0] = QR_GEOMETRY_MATERIAL_BLEND_TYPE_OPAQUE;
-                    g.texCoordScale[0] = 1.0f;
-                    g.texCoordScale[1] = 1.0f;
-                    g.geomMaterial.layerMaterials[0] = runner.CheckerMat();
-                    g.transform = MakeTranslationTransform(float(i % 20u) * 0.25f, float((i / 20u) % 20u) * 0.2f - 2.0f, 0.5f);
-                    if (i >= 3500u)
-                    {
-                        g.instancedMeshKey = 0x2000u + uint64_t(i & 3u);
-                    }
-                    qrUploadGeometry(runner.Instance(), &g);
-                }
+                UploadSaturationDynWorker(runner, triVerts, triIndices, w, workerCount);
             });
         }
         for (std::thread &th : threads)
@@ -2667,46 +2892,7 @@ bool RunScenarioCapacitySaturation(ChaosGpuRunner &runner, const CliOptions &opt
         }
         UploadRasterSaturationBatch(runner);
 
-        QrFogVolume fogs[QR_MAX_FOG_VOLUMES] = {};
-        for (uint32_t i = 0u; i < QR_MAX_FOG_VOLUMES; ++i)
-        {
-            fogs[i].pointA = { 1.0f, -2.0f, 0.2f };
-            fogs[i].pointB = { 5.0f, 2.0f, 2.2f };
-            fogs[i].color = { 0.5f, 0.5f, 0.5f };
-            fogs[i].halfExtinctionDistance = 8.0f;
-        }
-        qrSetFogVolumes(runner.Instance(), QR_MAX_FOG_VOLUMES, fogs);
-
-        FrameToggleState cfg = {};
-        cfg.smoke = true;
-        cfg.restir = true;
-        cfg.froxels = true;
-        cfg.finalGather = true;
-        cfg.ssdo = true;
-        cfg.lightGrid = true;
-        cfg.decals = true;
-        cfg.distCount = QR_MAX_DISTORTION_PRIMITIVES;
-        for (uint32_t i = 0u; i < QR_MAX_DISTORTION_PRIMITIVES; ++i)
-        {
-            cfg.distPrims[i].type = QR_DISTORTION_TYPE_HEAT_HAZE;
-            cfg.distPrims[i].position = { 3.5f, 0.0f, 1.0f };
-            cfg.distPrims[i].axis = { 0.0f, 0.0f, 1.0f };
-            cfg.distPrims[i].radius = 0.5f;
-            cfg.distPrims[i].height = 0.8f;
-            cfg.distPrims[i].strength = 0.1f;
-            cfg.distPrims[i].fade = 1.0f;
-        }
-        cfg.screenDropCount = QR_MAX_SCREEN_LIQUID_DROPS;
-        for (uint32_t i = 0u; i < QR_MAX_SCREEN_LIQUID_DROPS; ++i)
-        {
-            cfg.screenDrops[i].x = -0.45f + float(i % 16u) * 0.06f;
-            cfg.screenDrops[i].y = -0.3f + float(i / 16u) * 0.2f;
-            cfg.screenDrops[i].radius = 0.02f;
-            cfg.screenDrops[i].trailLength = 0.05f;
-            cfg.screenDrops[i].seed = float(i);
-            cfg.screenDrops[i].kind = (i & 1u) ? QR_SCREEN_LIQUID_DROP_BLOOD : QR_SCREEN_LIQUID_DROP_ACID;
-        }
-        if (!runner.DrawFrame(f, cfg))
+        if (!DrawSaturationFrame(runner, f))
         {
             return false;
         }
@@ -2831,6 +3017,169 @@ bool UploadStaticWithTrackedWall(ChaosGpuRunner &runner, QrMaterial wallMat, boo
     return CheckQr(qrSubmitStaticGeometries(runner.Instance()), "qrSubmitStaticGeometries wall");
 }
 
+void RunBgMatChurnThread(ChaosGpuRunner &runner,
+                           QrMaterial staticWallMat,
+                           const std::array<uint8_t, 16> &pxA,
+                           const std::array<uint8_t, 16> &pxB,
+                           std::atomic<bool> &stop,
+                           std::atomic<uint32_t> &frameCounter)
+{
+    uint32_t iter = 0u;
+    uint32_t lastFrame = 0u;
+    uint32_t createdThisFrame = 0u;
+    while (!stop.load(std::memory_order_acquire))
+    {
+        QrMaterialUpdateInfo mui = {};
+        mui.target = staticWallMat;
+        mui.textures.pDataAlbedoAlpha = (iter & 1u) ? pxB.data() : pxA.data();
+        qrUpdateMaterialContents(runner.Instance(), &mui);
+
+        const uint32_t curFrame = frameCounter.load(std::memory_order_acquire);
+        if (curFrame != lastFrame)
+        {
+            lastFrame = curFrame;
+            createdThisFrame = 0u;
+        }
+        if (createdThisFrame < 64u)
+        {
+            QrMaterialCreateInfo tmpCi = {};
+            tmpCi.size = { 2u, 2u };
+            tmpCi.textures.pDataAlbedoAlpha = (iter & 1u) ? pxA.data() : pxB.data();
+            QrMaterial tmp = QR_NO_MATERIAL;
+            if (qrCreateMaterial(runner.Instance(), &tmpCi, &tmp) == QR_SUCCESS)
+            {
+                qrDestroyMaterial(runner.Instance(), tmp);
+                createdThisFrame++;
+            }
+        }
+        iter++;
+    }
+}
+
+void UploadBgEnvDtal(ChaosGpuRunner &runner)
+{
+    std::array<QrDtalMemberUpload, 2> members = {};
+    members[0].A = { 2.0f, 1.0f, 4.0f };
+    members[0].B = { 2.5f, 1.0f, 4.0f };
+    members[0].C = { 2.0f, 1.5f, 4.0f };
+    members[0].area = 0.125f;
+    members[0].numVerts = 3.0f;
+    members[0].prob = 0.5f;
+    members[0].marginalProb = 0.5f;
+    members[0].normal = { 0.0f, 0.0f, -1.0f };
+    members[1] = members[0];
+    members[1].marginalProb = 1.0f;
+    QrDtalGroupUploadInfo grp = {};
+    grp.uniqueID = 41000u;
+    grp.color = { { 8.0f, 7.0f, 5.0f } };
+    grp.center = { 3.5f, 1.2f, 4.0f };
+    grp.normal = { 0.0f, 0.0f, -1.0f };
+    grp.boundsMin = { 1.9f, 0.9f, 3.9f };
+    grp.boundsMax = { 5.0f, 1.6f, 4.1f };
+    grp.material = runner.AccentMat();
+    grp.area = 0.25f;
+    grp.meanEmiss = 1.0f;
+    grp.angleOuter = 1.2f;
+    grp.reach = 14.0f;
+    grp.estimatedPower = 30.0f;
+    grp.boundsRadius = 2.0f;
+    grp.memberBase = 0u;
+    grp.memberCount = 2u;
+    QrDtalGroupUploadBatch batch = { 1u, &grp, 2u, members.data() };
+    qrUploadDtalGroups(runner.Instance(), &batch);
+}
+
+void RunBgEnvChurnThread(ChaosGpuRunner &runner, std::atomic<bool> &stop)
+{
+    uint32_t iter = 0u;
+    while (!stop.load(std::memory_order_acquire))
+    {
+        QrFogVolume fogs[2] = {};
+        fogs[0].pointA = { 1.0f, -3.0f, 0.2f };
+        fogs[0].pointB = { 5.0f, 3.0f, 2.2f };
+        fogs[0].color = { 0.4f, 0.5f, 0.6f };
+        fogs[0].halfExtinctionDistance = 10.0f;
+        fogs[1] = fogs[0];
+        qrSetFogVolumes(runner.Instance(), (iter & 1u) ? 2u : 0u, fogs);
+
+        const QrFloat3D wind = { float(iter & 3u) * 0.25f, 0.5f, 0.1f };
+        qrSetSmokeWindDirection(runner.Instance(), &wind);
+        qrSetSmokeRenderMode(runner.Instance(), (iter & 1u) ? QR_SMOKE_RENDER_MODE_VOLUMETRIC : QR_SMOKE_RENDER_MODE_LEGACY);
+        UploadBgEnvDtal(runner);
+
+        QrScreenLiquidSplashInfo splash = {};
+        splash.kind = (iter & 1u) ? QR_SCREEN_LIQUID_DROP_BLOOD : QR_SCREEN_LIQUID_DROP_ACID;
+        splash.count = 4u;
+        splash.sizeScale = 1.0f;
+        qrAddScreenLiquidSplash(runner.Instance(), &splash);
+        if ((iter % 16u) == 0u)
+        {
+            qrTriggerScreenLiquidEmerge(runner.Instance(), QR_SCREEN_LIQUID_EMERGE_WATER);
+        }
+        QrScreenLiquidsStatus liqStatus = {};
+        qrGetScreenLiquidsStatus(runner.Instance(), &liqStatus);
+        iter++;
+    }
+}
+
+void RunBgQueryThread(ChaosGpuRunner &runner,
+                      const std::string &shotPath,
+                      std::atomic<bool> &stop,
+                      std::atomic<uint64_t> &activeRequestId)
+{
+    uint32_t iter = 0u;
+    while (!stop.load(std::memory_order_acquire))
+    {
+        const uint64_t req = activeRequestId.load(std::memory_order_acquire);
+        if (req != 0u)
+        {
+            QrBool32 done = QR_FALSE;
+            qrGetFrameReadbackStatus(runner.Instance(), req, &done);
+        }
+        if ((iter % 250u) == 0u)
+        {
+            qrRequestScreenshot(runner.Instance(), shotPath.c_str());
+        }
+        QrFrameStats stats = {};
+        qrGetFrameStatsEx(runner.Instance(), &stats);
+        QrHdrDisplayStatus hdr = {};
+        qrGetHdrDisplayStatus(runner.Instance(), &hdr);
+        iter++;
+    }
+}
+
+void MaybeRequestBgReadback(ChaosGpuRunner &runner,
+                            uint32_t f,
+                            std::vector<uint8_t> &dummyRb,
+                            std::atomic<uint64_t> &activeRequestId)
+{
+    if ((f % 10u) != 1u)
+    {
+        return;
+    }
+    uint32_t rw = 0u, rh = 0u, rp = 0u;
+    uint64_t rsz = 0u;
+    if (qrGetFrameReadbackRequirements(runner.Instance(), QR_FRAME_READBACK_FORMAT_RGBA8_UNORM, QR_TRUE, &rw, &rh, &rp, &rsz) != QR_SUCCESS)
+    {
+        return;
+    }
+    dummyRb.resize(size_t(rsz));
+    QrFrameReadbackInfo rb = {};
+    rb.width = rw;
+    rb.height = rh;
+    rb.rowPitch = rp;
+    rb.bufferSize = rsz;
+    rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
+    rb.includeUi = QR_TRUE;
+    rb.pDst = dummyRb.data();
+    rb.frameId = QR_FRAME_ID_LATEST;
+    uint64_t reqId = 0u;
+    if (qrRequestFrameReadback(runner.Instance(), &rb, &reqId) == QR_SUCCESS)
+    {
+        activeRequestId.store(reqId, std::memory_order_release);
+    }
+}
+
 bool RunScenarioBackgroundDrawRace(ChaosGpuRunner &runner, const CliOptions &opts)
 {
     const std::array<uint8_t, 16> pxA = { 240u, 80u, 40u, 255u, 40u, 240u, 80u, 255u, 80u, 40u, 240u, 255u, 255u, 255u, 255u, 255u };
@@ -2859,164 +3208,22 @@ bool RunScenarioBackgroundDrawRace(ChaosGpuRunner &runner, const CliOptions &opt
     std::atomic<uint64_t> activeRequestId{ 0u };
     std::atomic<uint32_t> frameCounter{ 0u };
 
-    std::thread matThread([&]() {
-        uint32_t iter = 0u;
-        uint32_t lastFrame = 0u;
-        uint32_t createdThisFrame = 0u;
-        while (!stop.load(std::memory_order_acquire))
-        {
-            QrMaterialUpdateInfo mui = {};
-            mui.target = staticWallMat;
-            mui.textures.pDataAlbedoAlpha = (iter & 1u) ? pxB.data() : pxA.data();
-            qrUpdateMaterialContents(runner.Instance(), &mui);
-
-            const uint32_t curFrame = frameCounter.load(std::memory_order_acquire);
-            if (curFrame != lastFrame)
-            {
-                lastFrame = curFrame;
-                createdThisFrame = 0u;
-            }
-            if (createdThisFrame < 64u)
-            {
-                QrMaterialCreateInfo tmpCi = {};
-                tmpCi.size = { 2u, 2u };
-                tmpCi.textures.pDataAlbedoAlpha = (iter & 1u) ? pxA.data() : pxB.data();
-                QrMaterial tmp = QR_NO_MATERIAL;
-                if (qrCreateMaterial(runner.Instance(), &tmpCi, &tmp) == QR_SUCCESS)
-                {
-                    qrDestroyMaterial(runner.Instance(), tmp);
-                    createdThisFrame++;
-                }
-            }
-            iter++;
-        }
-    });
-
-    std::thread envThread([&]() {
-        uint32_t iter = 0u;
-        while (!stop.load(std::memory_order_acquire))
-        {
-            QrFogVolume fogs[2] = {};
-            fogs[0].pointA = { 1.0f, -3.0f, 0.2f };
-            fogs[0].pointB = { 5.0f, 3.0f, 2.2f };
-            fogs[0].color = { 0.4f, 0.5f, 0.6f };
-            fogs[0].halfExtinctionDistance = 10.0f;
-            fogs[1] = fogs[0];
-            qrSetFogVolumes(runner.Instance(), (iter & 1u) ? 2u : 0u, fogs);
-
-            const QrFloat3D wind = { float(iter & 3u) * 0.25f, 0.5f, 0.1f };
-            qrSetSmokeWindDirection(runner.Instance(), &wind);
-            qrSetSmokeRenderMode(runner.Instance(), (iter & 1u) ? QR_SMOKE_RENDER_MODE_VOLUMETRIC : QR_SMOKE_RENDER_MODE_LEGACY);
-
-            std::array<QrDtalMemberUpload, 2> members = {};
-            members[0].A = { 2.0f, 1.0f, 4.0f };
-            members[0].B = { 2.5f, 1.0f, 4.0f };
-            members[0].C = { 2.0f, 1.5f, 4.0f };
-            members[0].area = 0.125f;
-            members[0].numVerts = 3.0f;
-            members[0].prob = 0.5f;
-            members[0].marginalProb = 0.5f;
-            members[0].normal = { 0.0f, 0.0f, -1.0f };
-            members[1] = members[0];
-            members[1].marginalProb = 1.0f;
-            QrDtalGroupUploadInfo grp = {};
-            grp.uniqueID = 41000u;
-            grp.color = { { 8.0f, 7.0f, 5.0f } };
-            grp.center = { 3.5f, 1.2f, 4.0f };
-            grp.normal = { 0.0f, 0.0f, -1.0f };
-            grp.boundsMin = { 1.9f, 0.9f, 3.9f };
-            grp.boundsMax = { 5.0f, 1.6f, 4.1f };
-            grp.material = runner.AccentMat();
-            grp.area = 0.25f;
-            grp.meanEmiss = 1.0f;
-            grp.angleOuter = 1.2f;
-            grp.reach = 14.0f;
-            grp.estimatedPower = 30.0f;
-            grp.boundsRadius = 2.0f;
-            grp.memberBase = 0u;
-            grp.memberCount = 2u;
-            QrDtalGroupUploadBatch batch = { 1u, &grp, 2u, members.data() };
-            qrUploadDtalGroups(runner.Instance(), &batch);
-
-            QrScreenLiquidSplashInfo splash = {};
-            splash.kind = (iter & 1u) ? QR_SCREEN_LIQUID_DROP_BLOOD : QR_SCREEN_LIQUID_DROP_ACID;
-            splash.count = 4u;
-            splash.sizeScale = 1.0f;
-            qrAddScreenLiquidSplash(runner.Instance(), &splash);
-            if ((iter % 16u) == 0u)
-            {
-                qrTriggerScreenLiquidEmerge(runner.Instance(), QR_SCREEN_LIQUID_EMERGE_WATER);
-            }
-            QrScreenLiquidsStatus liqStatus = {};
-            qrGetScreenLiquidsStatus(runner.Instance(), &liqStatus);
-            iter++;
-        }
-    });
-
-    std::thread queryThread([&]() {
-        uint32_t iter = 0u;
-        while (!stop.load(std::memory_order_acquire))
-        {
-            const uint64_t req = activeRequestId.load(std::memory_order_acquire);
-            if (req != 0u)
-            {
-                QrBool32 done = QR_FALSE;
-                qrGetFrameReadbackStatus(runner.Instance(), req, &done);
-            }
-            if ((iter % 250u) == 0u)
-            {
-                qrRequestScreenshot(runner.Instance(), shotPath.c_str());
-            }
-            QrFrameStats stats = {};
-            qrGetFrameStatsEx(runner.Instance(), &stats);
-            QrHdrDisplayStatus hdr = {};
-            qrGetHdrDisplayStatus(runner.Instance(), &hdr);
-            iter++;
-        }
-    });
+    std::thread matThread([&]() { RunBgMatChurnThread(runner, staticWallMat, pxA, pxB, stop, frameCounter); });
+    std::thread envThread([&]() { RunBgEnvChurnThread(runner, stop); });
+    std::thread queryThread([&]() { RunBgQueryThread(runner, shotPath, stop, activeRequestId); });
 
     bool loopOk = true;
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint8_t> dummyRb;
     for (uint32_t f = 0u; ShouldKeepGoing(f, 40u, opts.soakSeconds, t0); ++f)
     {
-        if (f == 18u)
-        {
-            if (!UploadStaticWithTrackedWall(runner, staticWallMat, true))
-            {
-                loopOk = false;
-                break;
-            }
-        }
-        if (!runner.BeginFrame())
+        if ((f == 18u && !UploadStaticWithTrackedWall(runner, staticWallMat, true)) || !runner.BeginFrame())
         {
             loopOk = false;
             break;
         }
         frameCounter.fetch_add(1u, std::memory_order_release);
-        if ((f % 10u) == 1u)
-        {
-            uint32_t rw = 0u, rh = 0u, rp = 0u;
-            uint64_t rsz = 0u;
-            if (qrGetFrameReadbackRequirements(runner.Instance(), QR_FRAME_READBACK_FORMAT_RGBA8_UNORM, QR_TRUE, &rw, &rh, &rp, &rsz) == QR_SUCCESS)
-            {
-                dummyRb.resize(size_t(rsz));
-                QrFrameReadbackInfo rb = {};
-                rb.width = rw;
-                rb.height = rh;
-                rb.rowPitch = rp;
-                rb.bufferSize = rsz;
-                rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
-                rb.includeUi = QR_TRUE;
-                rb.pDst = dummyRb.data();
-                rb.frameId = QR_FRAME_ID_LATEST;
-                uint64_t reqId = 0u;
-                if (qrRequestFrameReadback(runner.Instance(), &rb, &reqId) == QR_SUCCESS)
-                {
-                    activeRequestId.store(reqId, std::memory_order_release);
-                }
-            }
-        }
+        MaybeRequestBgReadback(runner, f, dummyRb, activeRequestId);
 
         FrameToggleState cfg = {};
         cfg.restir = true;
@@ -3046,6 +3253,38 @@ bool RunScenarioBackgroundDrawRace(ChaosGpuRunner &runner, const CliOptions &opt
     return runner.RunReadbackPump(recoveryFrame, cleanCfg);
 }
 
+bool RunMinimizeCycle(ChaosGpuRunner &runner, uint32_t cycle, const FrameToggleState &cfg)
+{
+    if (!runner.StartFrameOnly())
+    {
+        return false;
+    }
+    // Trigger recreatePending during AcquireFrameOnly without renderUiOnly.
+    runner.WindowRef().Resize(320u + cycle * 16u, 180u);
+    if (!runner.AcquireFrameOnly())
+    {
+        return false;
+    }
+    // Unmap/iconify mid-frame before DrawFrame so CompleteAcquireForPresent / AcquireImage(true) sees hidden/0-extent surface.
+    runner.WindowRef().SetMapped(false);
+    runner.WindowRef().Iconify();
+    if (cycle == 1u)
+    {
+        runner.WindowRef().ResizeRaw(1u, 1u);
+    }
+
+    if (!runner.UploadDefaultSun() || !runner.UploadDefaultPointLight())
+    {
+        return false;
+    }
+    // Acceptable outcomes: QR_SUCCESS or graceful non-aborting error (e.g. QR_WRONG_FUNCTION_CALL), never crash/assert/VUID.
+    (void)runner.DrawFrameRaw(10u + cycle, cfg);
+
+    runner.WindowRef().SetMapped(true);
+    runner.WindowRef().Resize(kDefaultWidth, kDefaultHeight);
+    return true;
+}
+
 bool RunScenarioMinimizeAsyncAbort(ChaosGpuRunner &runner, const CliOptions &)
 {
     FrameToggleState cfg = {};
@@ -3066,33 +3305,10 @@ bool RunScenarioMinimizeAsyncAbort(ChaosGpuRunner &runner, const CliOptions &)
 
     for (uint32_t cycle = 0u; cycle < 3u; ++cycle)
     {
-        if (!runner.StartFrameOnly())
+        if (!RunMinimizeCycle(runner, cycle, cfg))
         {
             return false;
         }
-        // Trigger recreatePending during AcquireFrameOnly without renderUiOnly.
-        runner.WindowRef().Resize(320u + cycle * 16u, 180u);
-        if (!runner.AcquireFrameOnly())
-        {
-            return false;
-        }
-        // Unmap/iconify mid-frame before DrawFrame so CompleteAcquireForPresent / AcquireImage(true) sees hidden/0-extent surface.
-        runner.WindowRef().SetMapped(false);
-        runner.WindowRef().Iconify();
-        if (cycle == 1u)
-        {
-            runner.WindowRef().ResizeRaw(1u, 1u);
-        }
-
-        if (!runner.UploadDefaultSun() || !runner.UploadDefaultPointLight())
-        {
-            return false;
-        }
-        // Acceptable outcomes: QR_SUCCESS or graceful non-aborting error (e.g. QR_WRONG_FUNCTION_CALL), never crash/assert/VUID.
-        (void)runner.DrawFrameRaw(10u + cycle, cfg);
-
-        runner.WindowRef().SetMapped(true);
-        runner.WindowRef().Resize(kDefaultWidth, kDefaultHeight);
     }
 
     for (uint32_t r = 0u; r < 16u; ++r)

@@ -290,6 +290,9 @@ private:
                                        bool localInit,
                                        bool waterNormalsPreSmoothed);
     void NotifyGpuParticlesStaticSceneChanged();
+    QrSmokeRenderMode CopyFogAndSmokeSnapshot(ShGlobalUniform *gu,
+                                              std::array<QrFogVolume, QR_MAX_FOG_VOLUMES> &outFogVolumes,
+                                              uint32_t &outFogVolumeCount) const;
     void FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawInfo) const;
     void PrepareLightGridForFrame(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);
     void UpdateFrameStatsAndResolution(const QrDrawFrameInfo &drawInfo, uint32_t frameIndex);
@@ -301,6 +304,21 @@ private:
     void FinishFrameAndEndState(uint32_t frameIndex);
     void AcquireFrameImage(bool allowRecreate);
     void CompleteAcquireForPresent();
+    bool TryAcquireFrameForSubmission(struct FrameSubmissionSynchronization &submission,
+                                      class CpuFrameProfiler *cpuProfiler);
+    void InvokeGpuFrameCallback(QrayGpuFramePhase phase,
+                                nvrhi::ICommandList *pCommandList,
+                                nvrhi::ITexture *pOutputColor,
+                                nvrhi::ITexture *pBackBuffer,
+                                uint32_t frameIndex);
+    void RunDrawFrameHotReload(uint32_t frameIndex, class CpuFrameProfiler *cpuProfiler);
+    void PrepareDrawFrameRenderInputs(const QrDrawFrameInfo &drawInfo,
+                                      uint32_t frameIndex,
+                                      class CpuFrameProfiler *cpuProfiler,
+                                      VkCommandBuffer cmd,
+                                      bool rhiActive);
+    void RecordDrawFrameCpuStats();
+    void RecordDrawFrameGpuStats();
     bool RenderThroughRhi(const QrDrawFrameInfo &drawInfo);
     void EndFrame(VkCommandBuffer cmd);
 

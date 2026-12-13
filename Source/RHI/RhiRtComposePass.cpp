@@ -2506,6 +2506,7 @@ void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &tar
     dInputs.frameIndex = inputs.frameIndex;
     dInputs.pFramebuffers = inputs.pFramebuffers;
     dInputs.pHdrSource = target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get();
+    dInputs.pOccluderDepth = inputs.pOccluderDepth;
     dInputs.width = inputs.width;
     dInputs.height = inputs.height;
     dInputs.pUniformBuffer = inputs.pUniformBuffer;
@@ -2664,28 +2665,21 @@ nvrhi::ITexture *RhiRtComposePass::DispatchLensFlarePass(const RenderInputs &inp
     return lensFlarePass->GetResultTexture(inputs.frameIndex);
 }
 
-bool RhiRtComposePass::PrepareTargetsForFrame(nvrhi::ICommandList *pCommandList,
-                                              uint32_t frameIndex,
-                                              const Framebuffers *pFramebuffers,
-                                              uint32_t width,
-                                              uint32_t height,
-                                              uint32_t upscaledWidth,
-                                              uint32_t upscaledHeight,
-                                              nvrhi::IBuffer *pUniformBuffer)
+bool RhiRtComposePass::PrepareTargetsForFrame(const PrepareTargetsInputs &inputs)
 {
-    if (!created || pCommandList == nullptr)
+    if (!created || inputs.pCommandList == nullptr)
     {
         return false;
     }
 
-    Target *pTarget = PrepareFrame(pCommandList, frameIndex, pFramebuffers, width, height,
-                                   upscaledWidth, upscaledHeight, pUniformBuffer);
+    Target *pTarget = PrepareFrame(inputs.pCommandList, inputs.frameIndex, inputs.pFramebuffers, inputs.width,
+                                   inputs.height, inputs.upscaledWidth, inputs.upscaledHeight, inputs.pUniformBuffer);
     if (pTarget == nullptr)
     {
         return false;
     }
 
-    EnsureDummyTexturesCleared(pCommandList);
+    EnsureDummyTexturesCleared(inputs.pCommandList);
     return true;
 }
 

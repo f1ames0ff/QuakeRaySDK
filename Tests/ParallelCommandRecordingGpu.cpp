@@ -538,8 +538,8 @@ bool RecordSuiteAParallelFrame(nvrhi::IDevice *device,
     {
         mainCmd->copyBuffer(res.readback, 0u, res.deviceBuf[0], 0u, 256u);
     }
-    lists[kSuiteLanes] = mainCmd;
-    frameCtx.EndSlotBatch(slot, lists.data(), kSuiteLanes + 1u);
+    lists.back() = mainCmd;
+    frameCtx.EndSlotBatch(slot, lists.data(), uint32_t(lists.size()));
     return true;
 }
 
@@ -771,64 +771,134 @@ public:
         return CreateMaterials() && UploadStaticScene();
     }
 
+    bool BeginAndEnsureReadbackSize(bool &sized, uint32_t &w, uint32_t &h, uint32_t &pitch,
+                                    uint64_t &bufSize, ScenarioCapture &out)
+    {
+        QrStartFrameInfo start = {};
+        start.presentMode = QR_PRESENT_MODE_IMMEDIATE;
+        start.maxFrameLatency = 0u;
+        start.hasFocus = QR_TRUE;
+        if (!CheckQr(qrStartFrame(m_instance, &start), "qrStartFrame") ||
+            !CheckQr(qrAcquireFrame(m_instance), "qrAcquireFrame"))
+        {
+            return false;
+        }
+        if (sized)
+        {
+            return true;
+        }
+        if (!CheckQr(qrGetFrameReadbackRequirements(
+                         m_instance, QR_FRAME_READBACK_FORMAT_RGBA8_UNORM, QR_TRUE, &w, &h, &pitch, &bufSize),
+                     "qrGetFrameReadbackRequirements"))
+        {
+            return false;
+        }
+        out.width = w;
+        out.height = h;
+        out.rowPitch = pitch;
+        out.pixels.resize(size_t(bufSize));
+        sized = true;
+        return true;
+    }
+
+    bool MaybeRequestScenarioReadback(uint32_t w, uint32_t h, uint32_t pitch, uint64_t bufSize,
+                                      ScenarioCapture &out, uint64_t &requestId, bool &requested)
+    {
+        QrFrameReadbackInfo rb = {};
+        rb.width = w;
+        rb.height = h;
+        rb.rowPitch = pitch;
+        rb.bufferSize = bufSize;
+        rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
+        rb.includeUi = QR_TRUE;
+        rb.pDst = out.pixels.data();
+        rb.frameId = QR_FRAME_ID_LATEST;
+        if (!CheckQr(qrRequestFrameReadback(m_instance, &rb, &requestId), "qrRequestFrameReadback"))
+        {
+            return false;
+        }
+        requested = true;
+        return true;
+    }
+
+    void AccumulateScenarioStats(double &sumSetup, double &sumScene, double &sumSubmit,
+                                 double &sumGpu, uint32_t &statSamples)
+    {
+        QrFrameStats stats = {};
+        if (qrGetFrameStatsEx(m_instance, &stats) == QR_SUCCESS && stats.cpuTimingValid)
+        {
+            sumSetup += stats.cpuPassMs[QR_CPU_PASS_RHI_SETUP];
+            sumScene += stats.cpuPassMs[QR_CPU_PASS_SCENE];
+            sumSubmit += stats.cpuPassMs[QR_CPU_PASS_RHI_SUBMIT];
+            if (stats.gpuTimingValid)
+            {
+                sumGpu += stats.gpuFrameMs;
+            }
+            statSamples++;
+        }
+    }
+
+    bool PollScenarioReadbackDone(uint64_t requestId, bool requested, bool &readbackDone)
+    {
+        if (!requested || readbackDone)
+        {
+            return true;
+        }
+        QrBool32 done = QR_FALSE;
+        if (!CheckQr(qrGetFrameReadbackStatus(m_instance, requestId, &done), "qrGetFrameReadbackStatus"))
+        {
+            return false;
+        }
+        readbackDone = (done == QR_TRUE);
+        return true;
+    }
+
+    bool FinalizeScenarioCapture(const char *name,
+                                 bool readbackDone,
+                                 uint32_t statSamples,
+                                 const double (&sums)[4],
+                                 double sumWall,
+                                 ScenarioCapture &out) const
+    {
+        if (!readbackDone)
+        {
+            std::fprintf(stderr, "FAIL: readback never completed for %s\n", name);
+            return false;
+        }
+        if (statSamples > 0u)
+        {
+            out.avgSetupMs = sums[0] / double(statSamples);
+            out.avgSceneMs = sums[1] / double(statSamples);
+            out.avgSubmitMs = sums[2] / double(statSamples);
+            out.avgDrawWallMs = sumWall / double(statSamples);
+            out.avgGpuMs = sums[3] / double(statSamples);
+        }
+        return s_validationErrors.load(std::memory_order_acquire) == 0u;
+    }
+
     bool RunScenario(const ScenarioConfig &cfg, uint32_t measureFrames, ScenarioCapture &out)
     {
         uint32_t w = 0u, h = 0u, pitch = 0u;
-        uint64_t bufSize = 0u;
-        bool sized = false;
-        bool requested = false;
-        uint64_t requestId = 0u;
+        uint64_t bufSize = 0u, requestId = 0u;
+        bool sized = false, requested = false;
         const uint32_t warmupFrames = 14u;
-        const uint32_t captureFrame = warmupFrames;
         const uint32_t totalFrames = (measureFrames > 0u) ? (warmupFrames + measureFrames) : (warmupFrames + 8u);
 
-        double sumSetup = 0.0, sumScene = 0.0, sumSubmit = 0.0, sumWall = 0.0, sumGpu = 0.0;
+        double sums[4] = {};
+        double sumWall = 0.0;
         uint32_t statSamples = 0u;
         bool readbackDone = (measureFrames > 0u);
 
         for (uint32_t frame = 0u; frame < totalFrames; ++frame)
         {
-            QrStartFrameInfo start = {};
-            start.presentMode = QR_PRESENT_MODE_IMMEDIATE;
-            start.maxFrameLatency = 0u;
-            start.hasFocus = QR_TRUE;
-            if (!CheckQr(qrStartFrame(m_instance, &start), "qrStartFrame") ||
-                !CheckQr(qrAcquireFrame(m_instance), "qrAcquireFrame"))
+            if (!BeginAndEnsureReadbackSize(sized, w, h, pitch, bufSize, out))
             {
                 return false;
             }
-
-            if (!sized)
+            const bool needReadbackNow = (measureFrames == 0u) && !requested && (frame == warmupFrames);
+            if (needReadbackNow && !MaybeRequestScenarioReadback(w, h, pitch, bufSize, out, requestId, requested))
             {
-                if (!CheckQr(qrGetFrameReadbackRequirements(
-                                 m_instance, QR_FRAME_READBACK_FORMAT_RGBA8_UNORM, QR_TRUE, &w, &h, &pitch, &bufSize),
-                             "qrGetFrameReadbackRequirements"))
-                {
-                    return false;
-                }
-                out.width = w;
-                out.height = h;
-                out.rowPitch = pitch;
-                out.pixels.resize(size_t(bufSize));
-                sized = true;
-            }
-
-            if (measureFrames == 0u && !requested && frame == captureFrame)
-            {
-                QrFrameReadbackInfo rb = {};
-                rb.width = w;
-                rb.height = h;
-                rb.rowPitch = pitch;
-                rb.bufferSize = bufSize;
-                rb.format = QR_FRAME_READBACK_FORMAT_RGBA8_UNORM;
-                rb.includeUi = QR_TRUE;
-                rb.pDst = out.pixels.data();
-                rb.frameId = QR_FRAME_ID_LATEST;
-                if (!CheckQr(qrRequestFrameReadback(m_instance, &rb, &requestId), "qrRequestFrameReadback"))
-                {
-                    return false;
-                }
-                requested = true;
+                return false;
             }
 
             const uint32_t motionStep = cfg.movingCamera ? frame : 0u;
@@ -836,52 +906,21 @@ public:
             {
                 return false;
             }
-
             if (frame >= warmupFrames)
             {
-                QrFrameStats stats = {};
-                if (qrGetFrameStatsEx(m_instance, &stats) == QR_SUCCESS && stats.cpuTimingValid)
-                {
-                    sumSetup += stats.cpuPassMs[QR_CPU_PASS_RHI_SETUP];
-                    sumScene += stats.cpuPassMs[QR_CPU_PASS_SCENE];
-                    sumSubmit += stats.cpuPassMs[QR_CPU_PASS_RHI_SUBMIT];
-                    if (stats.gpuTimingValid)
-                    {
-                        sumGpu += stats.gpuFrameMs;
-                    }
-                    statSamples++;
-                }
+                AccumulateScenarioStats(sums[0], sums[1], sums[2], sums[3], statSamples);
             }
-
-            if (requested && !readbackDone)
+            if (!PollScenarioReadbackDone(requestId, requested, readbackDone))
             {
-                QrBool32 done = QR_FALSE;
-                if (!CheckQr(qrGetFrameReadbackStatus(m_instance, requestId, &done), "qrGetFrameReadbackStatus"))
-                {
-                    return false;
-                }
-                readbackDone = (done == QR_TRUE);
-                if (measureFrames == 0u && readbackDone)
-                {
-                    break;
-                }
+                return false;
+            }
+            if (measureFrames == 0u && readbackDone)
+            {
+                break;
             }
         }
 
-        if (!readbackDone)
-        {
-            std::fprintf(stderr, "FAIL: readback never completed for %s\n", cfg.name);
-            return false;
-        }
-        if (statSamples > 0u)
-        {
-            out.avgSetupMs = sumSetup / double(statSamples);
-            out.avgSceneMs = sumScene / double(statSamples);
-            out.avgSubmitMs = sumSubmit / double(statSamples);
-            out.avgDrawWallMs = sumWall / double(statSamples);
-            out.avgGpuMs = sumGpu / double(statSamples);
-        }
-        return s_validationErrors.load(std::memory_order_acquire) == 0u;
+        return FinalizeScenarioCapture(cfg.name, readbackDone, statSamples, sums, sumWall, out);
     }
 
     uint32_t GetValidationErrors() const { return s_validationErrors.load(std::memory_order_acquire); }
@@ -1051,6 +1090,112 @@ private:
                           p4, p5, p6, p7, nTop, m_checkerMat, xform);
     }
 
+    struct FrameDrawParams
+    {
+        QrDrawFrameRenderResolutionParams res = {};
+        QrDrawFrameSkyParams sky = {};
+        QrDrawFrameTexturesParams tex = {};
+        QrDrawFrameTonemappingParams tm = {};
+        QrDrawFrameBloomParams bloom = {};
+        QrDrawFrameReflectRefractParams refl = {};
+        QrDrawFrameIlluminationParams illum = {};
+    };
+
+    static void PopulateFrameDrawParams(const ScenarioConfig &cfg, uint32_t w, uint32_t h, FrameDrawParams &p)
+    {
+        p.res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
+        p.res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
+        p.res.resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
+        p.res.customRenderSize = { w, h };
+
+        p.sky.skyType = QR_SKY_TYPE_PROCEDURAL;
+        p.sky.skyColorDefault = { 0.25f, 0.45f, 0.75f };
+        p.sky.skyColorMultiplier = 1.0f;
+        p.sky.skyColorSaturation = 1.0f;
+        p.sky.sunDiscColor = { 1.0f, 0.92f, 0.8f };
+        p.sky.sunDiscSize = 0.8f;
+        p.sky.skyLightMultiplier = 1.0f;
+        p.sky.skyNee = QR_TRUE;
+        p.sky.godRaysEnabled = QR_TRUE;
+        p.sky.godRaysIntensity = 0.6f;
+        p.sky.godRaysQuality = 1u;
+        float *clouds = &p.sky.skyCubemapRotationTransform.matrix[0][0];
+        clouds[0] = 1.0f; clouds[1] = 1.0f; clouds[2] = 1.0f;
+        clouds[3] = 0.55f; clouds[4] = 0.6f; clouds[5] = 0.02f;
+        clouds[6] = 1.0f; clouds[7] = 1200.0f; clouds[8] = 400.0f;
+        p.sky.skyCloudsQuality = 1u;
+
+        p.tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
+        p.tex.normalMapStrength = 1.0f;
+        p.tex.emissionMapBoost = 1.0f;
+        p.tex.emissionMaxScreenColor = 4.0f;
+        p.tex.minRoughness = 0.05f;
+        for (float &scale : p.tex.lightStyleScales)
+        {
+            scale = 1.0f;
+        }
+
+        p.tm.minLogLuminance = -8.0f;
+        p.tm.maxLogLuminance = 4.0f;
+        p.tm.luminanceWhitePoint = 4.0f;
+        p.tm.tonemapPower = 1.0f;
+        p.tm.highlightDesaturation = 0.1f;
+        p.tm.chromaPreservation = 0.8f;
+        p.tm.exposureSpeedUp = 1.0f;
+        p.tm.exposureSpeedDown = 1.0f;
+        p.tm.exposureHighPercentile = 100.0f;
+        p.tm.minAdaptedLuminance = 0.18f;
+        p.tm.maxAdaptedLuminance = 0.18f;
+        p.tm.tonemapType = QR_TONEMAP_MODE_AGX;
+
+        p.bloom.bloomIntensity = 0.0f;
+        p.bloom.inputThreshold = 1.0f;
+        p.bloom.bloomEmissionMultiplier = 1.0f;
+
+        p.refl.maxReflectRefractDepth = 1u;
+        p.refl.indexOfRefractionGlass = 1.5f;
+        p.refl.indexOfRefractionWater = 1.33f;
+        p.refl.waterWaveSpeed = 0.6f;
+        p.refl.waterWaveNormalStrength = 1.0f;
+        p.refl.waterWaveTextureDerivativesMultiplier = 1.0f;
+        p.refl.waterTextureAreaScale = 2.0f;
+        p.refl.waterColor = { 0.4f, 0.7f, 0.8f };
+        p.refl.acidColor = { 0.2f, 0.8f, 0.2f };
+
+        p.illum.idTech8Configured = QR_TRUE;
+        p.illum.maxBounceShadows = 1u;
+        p.illum.enableSecondBounceForIndirect = QR_TRUE;
+        p.illum.cellWorldSize = 2.0f;
+        p.illum.directDiffuseSensitivityToChange = 0.5f;
+        p.illum.indirectDiffuseSensitivityToChange = 0.5f;
+        p.illum.specularSensitivityToChange = 0.5f;
+        p.illum.q2DepthGradMode = 1u;
+        p.illum.neeLightSamples = 1u;
+        p.illum.restirEnabled = 0u;
+        p.illum.restirCandidates = 8u;
+        p.illum.giBounceRays = 1.0f;
+        p.illum.denoiserEnabled = QR_TRUE;
+        p.illum.fixedAlbedo = cfg.fixedAlbedo;
+        p.illum.lightGridEnabled = 1u;
+        p.illum.lightVolumeEnabled = 1u;
+        p.illum.lightVolumeWeight = 0.25f;
+        p.illum.lightVolumeRays = 16u;
+        p.illum.radianceCacheEnabled = 1u;
+        p.illum.radianceCacheCellSize = 0.25f;
+        p.illum.radianceCacheLodDistance = 25.6f;
+        p.illum.radianceCacheAge = 30.0f;
+        p.illum.radianceCacheSplitEnabled = 1u;
+        p.illum.transparencyFroxelEnabled = 1u;
+        p.illum.transparencyFroxelQuality = 1u;
+        p.illum.transparencyFroxelBlend = 1.0f;
+        p.illum.finalGatherEnabled = 1u;
+        p.illum.finalGatherQuality = 0u;
+        p.illum.ssdoEnabled = 1u;
+        p.illum.ssdoStrength = 1.0f;
+        p.illum.ssdoRadius = 0.45f;
+        p.illum.asyncComputeEnabled = cfg.asyncCompute ? 1u : 0u;
+    }
+
     bool DrawSingleFrame(const ScenarioConfig &cfg, uint32_t motionStep, uint32_t w, uint32_t h,
                          double &sumWallMs, bool accumulateWall)
     {
@@ -1060,104 +1205,8 @@ private:
         float view[16] = {};
         LookAtRhZUp(eye, target, view);
 
-        QrDrawFrameRenderResolutionParams res = {};
-        res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
-        res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
-        res.resolutionMode = QR_RENDER_RESOLUTION_MODE_CUSTOM;
-        res.customRenderSize = { w, h };
-
-        QrDrawFrameSkyParams sky = {};
-        sky.skyType = QR_SKY_TYPE_PROCEDURAL;
-        sky.skyColorDefault = { 0.25f, 0.45f, 0.75f };
-        sky.skyColorMultiplier = 1.0f;
-        sky.skyColorSaturation = 1.0f;
-        sky.sunDiscColor = { 1.0f, 0.92f, 0.8f };
-        sky.sunDiscSize = 0.8f;
-        sky.skyLightMultiplier = 1.0f;
-        sky.skyNee = QR_TRUE;
-        sky.godRaysEnabled = QR_TRUE;
-        sky.godRaysIntensity = 0.6f;
-        sky.godRaysQuality = 1u;
-        float *clouds = &sky.skyCubemapRotationTransform.matrix[0][0];
-        clouds[0] = 1.0f; clouds[1] = 1.0f; clouds[2] = 1.0f;
-        clouds[3] = 0.55f; clouds[4] = 0.6f; clouds[5] = 0.02f;
-        clouds[6] = 1.0f; clouds[7] = 1200.0f; clouds[8] = 400.0f;
-        sky.skyCloudsQuality = 1u;
-
-        QrDrawFrameTexturesParams tex = {};
-        tex.dynamicSamplerFilter = QR_SAMPLER_FILTER_LINEAR;
-        tex.normalMapStrength = 1.0f;
-        tex.emissionMapBoost = 1.0f;
-        tex.emissionMaxScreenColor = 4.0f;
-        tex.minRoughness = 0.05f;
-        for (float &scale : tex.lightStyleScales)
-        {
-            scale = 1.0f;
-        }
-
-        QrDrawFrameTonemappingParams tm = {};
-        tm.minLogLuminance = -8.0f;
-        tm.maxLogLuminance = 4.0f;
-        tm.luminanceWhitePoint = 4.0f;
-        tm.tonemapPower = 1.0f;
-        tm.highlightDesaturation = 0.1f;
-        tm.chromaPreservation = 0.8f;
-        tm.exposureSpeedUp = 1.0f;
-        tm.exposureSpeedDown = 1.0f;
-        tm.exposureHighPercentile = 100.0f;
-        tm.minAdaptedLuminance = 0.18f;
-        tm.maxAdaptedLuminance = 0.18f;
-        tm.tonemapType = QR_TONEMAP_MODE_AGX;
-
-        QrDrawFrameBloomParams bloom = {};
-        bloom.bloomIntensity = 0.0f;
-        bloom.inputThreshold = 1.0f;
-        bloom.bloomEmissionMultiplier = 1.0f;
-
-        QrDrawFrameReflectRefractParams refl = {};
-        refl.maxReflectRefractDepth = 1u;
-        refl.indexOfRefractionGlass = 1.5f;
-        refl.indexOfRefractionWater = 1.33f;
-        refl.waterWaveSpeed = 0.6f;
-        refl.waterWaveNormalStrength = 1.0f;
-        refl.waterWaveTextureDerivativesMultiplier = 1.0f;
-        refl.waterTextureAreaScale = 2.0f;
-        refl.waterColor = { 0.4f, 0.7f, 0.8f };
-        refl.acidColor = { 0.2f, 0.8f, 0.2f };
-
-        QrDrawFrameIlluminationParams illum = {};
-        illum.idTech8Configured = QR_TRUE;
-        illum.maxBounceShadows = 1u;
-        illum.enableSecondBounceForIndirect = QR_TRUE;
-        illum.cellWorldSize = 2.0f;
-        illum.directDiffuseSensitivityToChange = 0.5f;
-        illum.indirectDiffuseSensitivityToChange = 0.5f;
-        illum.specularSensitivityToChange = 0.5f;
-        illum.q2DepthGradMode = 1u;
-        illum.neeLightSamples = 1u;
-        illum.restirEnabled = 0u;
-        illum.restirCandidates = 8u;
-        illum.giBounceRays = 1.0f;
-        illum.denoiserEnabled = QR_TRUE;
-        illum.fixedAlbedo = cfg.fixedAlbedo;
-        illum.lightGridEnabled = 1u;
-        illum.lightVolumeEnabled = 1u;
-        illum.lightVolumeWeight = 0.25f;
-        illum.lightVolumeRays = 16u;
-        illum.radianceCacheEnabled = 1u;
-        illum.radianceCacheCellSize = 0.25f;
-        illum.radianceCacheLodDistance = 25.6f;
-        illum.radianceCacheAge = 30.0f;
-        illum.radianceCacheSplitEnabled = 1u;
-        illum.transparencyFroxelEnabled = 1u;
-        illum.transparencyFroxelQuality = 1u;
-        illum.transparencyFroxelBlend = 1.0f;
-        illum.finalGatherEnabled = 1u;
-        illum.finalGatherQuality = 0u;
-        illum.ssdoEnabled = 1u;
-        illum.ssdoStrength = 1.0f;
-        illum.ssdoRadius = 0.45f;
-        illum.asyncComputeEnabled = cfg.asyncCompute ? 1u : 0u;
+        FrameDrawParams params = {};
+        PopulateFrameDrawParams(cfg, w, h, params);
 
         QrDrawFrameInfo draw = {};
         std::memcpy(draw.view, view, sizeof(view));
@@ -1169,13 +1218,13 @@ private:
         draw.rayCullMaskWorld = QR_DRAW_FRAME_RAY_CULL_WORLD_0_BIT | QR_DRAW_FRAME_RAY_CULL_SKY_BIT;
         draw.currentTime = 1.0 + double(motionStep) * 0.016;
         draw.disableEyeAdaptation = QR_TRUE;
-        draw.pRenderResolutionParams = &res;
-        draw.pSkyParams = &sky;
-        draw.pTexturesParams = &tex;
-        draw.pTonemappingParams = &tm;
-        draw.pBloomParams = &bloom;
-        draw.pReflectRefractParams = &refl;
-        draw.pIlluminationParams = &illum;
+        draw.pRenderResolutionParams = &params.res;
+        draw.pSkyParams = &params.sky;
+        draw.pTexturesParams = &params.tex;
+        draw.pTonemappingParams = &params.tm;
+        draw.pBloomParams = &params.bloom;
+        draw.pReflectRefractParams = &params.refl;
+        draw.pIlluminationParams = &params.illum;
         draw.enableCpuProfiling = QR_TRUE;
 
         const auto t0 = std::chrono::steady_clock::now();
@@ -1329,37 +1378,45 @@ bool RunBenchSuite(const std::string &shaderDir, uint32_t benchFrames)
 
 int main(int argc, char **argv)
 {
-    if (argc < 2)
+    try
     {
-        std::fprintf(stderr, "usage: %s <shader-dir> [--bench N]\n", argv[0]);
-        return 2;
-    }
-
-    const std::string shaderDir = argv[1];
-    uint32_t benchFrames = 0u;
-    for (int i = 2; i + 1 < argc; ++i)
-    {
-        if (std::strcmp(argv[i], "--bench") == 0)
+        if (argc < 2)
         {
-            benchFrames = uint32_t(std::max(0, std::atoi(argv[i + 1])));
+            std::fprintf(stderr, "usage: %s <shader-dir> [--bench N]\n", argv[0]);
+            return 2;
         }
+
+        const std::string shaderDir = argv[1];
+        uint32_t benchFrames = 0u;
+        for (int i = 2; i + 1 < argc; ++i)
+        {
+            if (std::strcmp(argv[i], "--bench") == 0)
+            {
+                benchFrames = uint32_t(std::max(0, std::atoi(argv[i + 1])));
+            }
+        }
+
+        if (benchFrames > 0u)
+        {
+            return RunBenchSuite(shaderDir, benchFrames) ? 0 : 1;
+        }
+
+        qray::test::ScopedVulkanValidationConfig validation("parallel_cmd_rec");
+
+        if (!RunSuiteAFrameContextAndRecorder())
+        {
+            return 1;
+        }
+        if (!RunParitySuite(shaderDir, validation.ConfigPath()))
+        {
+            return 1;
+        }
+        std::printf("PASS: ParallelCommandRecordingGpu\n");
+        return 0;
     }
-
-    if (benchFrames > 0u)
+    catch (const std::exception &ex)
     {
-        return RunBenchSuite(shaderDir, benchFrames) ? 0 : 1;
-    }
-
-    qray::test::ScopedVulkanValidationConfig validation("parallel_cmd_rec");
-
-    if (!RunSuiteAFrameContextAndRecorder())
-    {
+        std::fprintf(stderr, "FAIL: unhandled exception: %s\n", ex.what());
         return 1;
     }
-    if (!RunParitySuite(shaderDir, validation.ConfigPath()))
-    {
-        return 1;
-    }
-    std::printf("PASS: ParallelCommandRecordingGpu\n");
-    return 0;
 }

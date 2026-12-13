@@ -2577,6 +2577,7 @@ public:
             nvrhi::BindingLayoutItem::ConstantBuffer(0),
             nvrhi::BindingLayoutItem::StructuredBuffer_SRV(1),
             nvrhi::BindingLayoutItem::Texture_UAV(2),
+            nvrhi::BindingLayoutItem::Texture_SRV(3),
         });
         auto applyPassLayout = Layout(device, {
             nvrhi::BindingLayoutItem::ConstantBuffer(0),
@@ -2585,6 +2586,7 @@ public:
             nvrhi::BindingLayoutItem::Sampler(3),
             nvrhi::BindingLayoutItem::Texture_UAV(4),
             nvrhi::BindingLayoutItem::Texture_UAV(5),
+            nvrhi::BindingLayoutItem::Texture_SRV(6),
         });
         accumPipe = Pipeline(device, shaders + "/CmDistortionAccum.comp.spv",
             {accumFbLayout, guLayout, accumPassLayout});
@@ -2594,6 +2596,7 @@ public:
         depthTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
         surfTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
         hdrSrcTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA32_FLOAT, false);
+        occTex = CreateTexture2D(device, 1, 1, nvrhi::Format::R32_FLOAT, false);
         fieldTex = CreateTexture2D(device, FW, FH, nvrhi::Format::RGBA16_FLOAT, true);
         outHdrTex = CreateTexture2D(device, W, H, nvrhi::Format::RGBA16_FLOAT, true);
         reactiveTex = CreateTexture2D(device, W, H, nvrhi::Format::R8_UNORM, true);
@@ -2627,14 +2630,16 @@ public:
         accumPassSet = device->createBindingSet(nvrhi::BindingSetDesc()
             .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, paramsBuf))
             .addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, primBuf))
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(2, fieldTex)), accumPassLayout);
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(2, fieldTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(3, occTex)), accumPassLayout);
         applyPassSet = device->createBindingSet(nvrhi::BindingSetDesc()
             .addItem(nvrhi::BindingSetItem::ConstantBuffer(0, paramsBuf))
             .addItem(nvrhi::BindingSetItem::Texture_SRV(1, hdrSrcTex))
             .addItem(nvrhi::BindingSetItem::Texture_SRV(2, fieldTex))
             .addItem(nvrhi::BindingSetItem::Sampler(3, sampler))
             .addItem(nvrhi::BindingSetItem::Texture_UAV(4, outHdrTex))
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(5, reactiveTex)), applyPassLayout);
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(5, reactiveTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(6, occTex)), applyPassLayout);
         Require(accumFbSet && applyFbSet && guSet && accumPassSet && applyPassSet,
             "create distortion probe binding sets");
     }
@@ -2652,6 +2657,9 @@ public:
         cmd->writeTexture(depthTex, 0, 0, depths.data(), size_t(W) * sizeof(float) * 4);
         cmd->writeTexture(surfTex, 0, 0, surfaces.data(), size_t(W) * sizeof(float) * 4);
         cmd->writeTexture(hdrSrcTex, 0, 0, hdrPixels.data(), size_t(W) * sizeof(float) * 4);
+        const float zeroOcc = 0.0f;
+        cmd->writeTexture(occTex, 0, 0, &zeroOcc, sizeof(zeroOcc));
+        cmd->setTextureState(occTex, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
 
         nvrhi::ComputeState s0;
         s0.pipeline = accumPipe;
@@ -2671,7 +2679,7 @@ public:
 
     nvrhi::IDevice *device;
     nvrhi::ComputePipelineHandle accumPipe, applyPipe;
-    nvrhi::TextureHandle depthTex, surfTex, hdrSrcTex, fieldTex, outHdrTex, reactiveTex;
+    nvrhi::TextureHandle depthTex, surfTex, hdrSrcTex, occTex, fieldTex, outHdrTex, reactiveTex;
     nvrhi::BufferHandle guBuf, paramsBuf, primBuf;
     nvrhi::BindingSetHandle accumFbSet, applyFbSet, guSet, accumPassSet, applyPassSet;
 };

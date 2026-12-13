@@ -2233,7 +2233,14 @@ bool RhiAccelStructs::RecreateDynamicBlasHandle(DynamicBlas &blas, const std::ve
     }
 
     blas.handle = std::move(handle);
-    blas.shape = headroomShape.empty() ? shape : std::move(headroomShape);
+    if (headroomShape.empty())
+    {
+        blas.shape = shape;
+    }
+    else
+    {
+        blas.shape = std::move(headroomShape);
+    }
     BuildSortedShapeCounts(blas.shape, blas.sortedEnvelopeCounts);
 
     dynamicFrameCreateMs +=
@@ -2245,6 +2252,124 @@ bool RhiAccelStructs::RecreateDynamicBlasHandle(DynamicBlas &blas, const std::ve
         FilterCountersFor(blas.filter).recreates++;
     }
     return true;
+}
+
+RhiAccelStructs::DynamicBlas *RhiAccelStructs::FindOrCreateDynamicBlas(
+    uint32_t frameIndex, uint32_t filter)
+{
+    const auto filterFlags = static_cast<VertexCollectorFilterTypeFlags>(filter);
+    for (DynamicBlas &candidate : dynamicBlas[frameIndex])
+    {
+        if (candidate.filter == filterFlags)
+        {
+            return &candidate;
+        }
+    }
+
+    dynamicBlas[frameIndex].push_back(DynamicBlas{});
+    DynamicBlas &createdBlas = dynamicBlas[frameIndex].back();
+    createdBlas.filter = filterFlags;
+    createdBlas.debugName = MakeBlasDebugName(filterFlags);
+    return &createdBlas;
+}
+
+uint32_t RhiAccelStructs::PopulateDynamicBlasGeometry(
+    DynamicBlas &blas,
+    const std::vector<VkAccelerationStructureGeometryKHR> &geoms,
+    const std::vector<VkAccelerationStructureBuildRangeInfoKHR> &ranges,
+    const DynamicFilterBuildContext &ctx)
+{
+    std::vector<nvrhi::rt::GeometryDesc> &geometries = blas.geometries;
+    geometries.clear();
+    geometries.reserve(geoms.size());
+
+    std::vector<uint32_t> &shape = blas.shapeScratch;
+    shape.clear();
+    shape.reserve(geoms.size() * 5);
+
+    uint32_t listPrimitives = 0;
+    for (size_t i = 0; i < geoms.size(); i++)
+    {
+        geometries.push_back(MakeGeometryDesc(geoms[i], ranges[i], ctx.vertexBufferAddress,
+                                              ctx.indexBufferAddress, ctx.transformsBufferAddress,
+                                              ctx.transforms, ctx.copies.vertex.Get(), ctx.copies.index.Get()));
+
+        const VkAccelerationStructureGeometryTrianglesDataKHR &triangles = geoms[i].geometry.triangles;
+        shape.push_back(ranges[i].primitiveCount);
+        shape.push_back(triangles.maxVertex);
+        shape.push_back(triangles.vertexStride);
+        shape.push_back(triangles.indexType == VK_INDEX_TYPE_UINT32 ? 1u : 0u);
+        shape.push_back(triangles.transformData.deviceAddress != 0 ? 1u : 0u);
+        listPrimitives += ranges[i].primitiveCount;
+    }
+
+    std::vector<uint64_t> &buildId = blas.buildIdScratch;
+    buildId.clear();
+    if (shapeRefit)
+    {
+        buildId.reserve(geoms.size() * 12);
+        for (size_t i = 0; i < geoms.size(); i++)
+        {
+            AppendGeometryIdentity(buildId, geoms[i], ranges[i], ctx.vertexBufferAddress,
+                                   ctx.indexBufferAddress, ctx.copies.vertex.Get(), ctx.copies.index.Get());
+        }
+    }
+    return listPrimitives;
+}
+
+bool RhiAccelStructs::EnsureDynamicBlasReady(DynamicBlas &blas,
+                                             const std::vector<uint32_t> &shape,
+                                             uint32_t listPrimitives,
+                                             bool &createdThisFrame)
+{
+    const bool replacingHandle = blas.handle != nullptr;
+    const bool shapeFits =
+        replacingHandle && (sortedShapeReuse
+                                ? DynamicShapeSortedFitsCached(blas.sortedEnvelopeCounts, shape, sortedShapeScratch)
+                                : DynamicShapeFits(blas.shape, shape));
+
+    DynamicFilterCounters &predecessor = FilterCountersFor(blas.filter);
+    predecessor.envelopeCount = uint32_t(blas.shape.size() / 5);
+    predecessor.envelopePrimitives = 0;
+    for (size_t k = 0; k + 4 < blas.shape.size(); k += 5)
+    {
+        predecessor.envelopePrimitives += blas.shape[k];
+    }
+    predecessor.listPrimitives = listPrimitives;
+
+    if (replacingHandle && !shapeFits)
+    {
+        RecordDynamicShapeFailure(blas, shape);
+    }
+
+    createdThisFrame = false;
+    if (blas.handle == nullptr || !shapeFits)
+    {
+        createdThisFrame = true;
+        if (!RecreateDynamicBlasHandle(blas, shape))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void RhiAccelStructs::RecordDynamicBlasBuiltStats(
+    DynamicBlas &blas,
+    const std::vector<VkAccelerationStructureGeometryKHR> &geoms,
+    const std::vector<VkAccelerationStructureBuildRangeInfoKHR> &ranges)
+{
+    dynamicFrameBuilds++;
+    DynamicFilterCounters &builtCounters = FilterCountersFor(blas.filter);
+    builtCounters.builds++;
+    builtCounters.geometryCount = uint32_t(blas.geometries.size());
+    dynamicBlasCount++;
+    dynamicGeometryCount += uint32_t(blas.geometries.size());
+    for (size_t i = 0; i < geoms.size(); i++)
+    {
+        dynamicVertexCount += geoms[i].geometry.triangles.maxVertex;
+        dynamicPrimitiveCount += ranges[i].primitiveCount;
+    }
 }
 
 void RhiAccelStructs::BuildOrUpdateDynamicFilterBlas(nvrhi::ICommandList *pCommandList,
@@ -2270,96 +2395,21 @@ void RhiAccelStructs::BuildOrUpdateDynamicFilterBlas(nvrhi::ICommandList *pComma
     }
 
     dynamicActiveFilterCount++;
-
-    DynamicBlas *blas = nullptr;
-    for (DynamicBlas &candidate : dynamicBlas[frameIndex])
-    {
-        if (candidate.filter == filter)
-        {
-            blas = &candidate;
-            break;
-        }
-    }
-
-    if (blas == nullptr)
-    {
-        dynamicBlas[frameIndex].push_back(DynamicBlas{});
-        blas = &dynamicBlas[frameIndex].back();
-        blas->filter = filter;
-        blas->debugName = MakeBlasDebugName(filter);
-    }
-
-    std::vector<nvrhi::rt::GeometryDesc> &geometries = blas->geometries;
-    geometries.clear();
-    geometries.reserve(geoms.size());
-
-    std::vector<uint32_t> &shape = blas->shapeScratch;
-    shape.clear();
-    shape.reserve(geoms.size() * 5);
-
-    uint32_t listPrimitives = 0;
-    for (size_t i = 0; i < geoms.size(); i++)
-    {
-        geometries.push_back(MakeGeometryDesc(geoms[i], ranges[i], ctx.vertexBufferAddress,
-                                              ctx.indexBufferAddress, ctx.transformsBufferAddress,
-                                              ctx.transforms, ctx.copies.vertex.Get(), ctx.copies.index.Get()));
-
-        const VkAccelerationStructureGeometryTrianglesDataKHR &triangles = geoms[i].geometry.triangles;
-        shape.push_back(ranges[i].primitiveCount);
-        shape.push_back(triangles.maxVertex);
-        shape.push_back(triangles.vertexStride);
-        shape.push_back(triangles.indexType == VK_INDEX_TYPE_UINT32 ? 1u : 0u);
-        shape.push_back(triangles.transformData.deviceAddress != 0 ? 1u : 0u);
-        listPrimitives += ranges[i].primitiveCount;
-    }
-
-    std::vector<uint64_t> &buildId = blas->buildIdScratch;
-    buildId.clear();
-    if (shapeRefit)
-    {
-        buildId.reserve(geoms.size() * 12);
-        for (size_t i = 0; i < geoms.size(); i++)
-        {
-            AppendGeometryIdentity(buildId, geoms[i], ranges[i], ctx.vertexBufferAddress,
-                                   ctx.indexBufferAddress, ctx.copies.vertex.Get(), ctx.copies.index.Get());
-        }
-    }
-
-    const bool replacingHandle = blas->handle != nullptr;
-    const bool shapeFits =
-        replacingHandle && (sortedShapeReuse
-                                ? DynamicShapeSortedFitsCached(blas->sortedEnvelopeCounts, shape, sortedShapeScratch)
-                                : DynamicShapeFits(blas->shape, shape));
-
-    DynamicFilterCounters &predecessor = FilterCountersFor(blas->filter);
-    predecessor.envelopeCount = uint32_t(blas->shape.size() / 5);
-    predecessor.envelopePrimitives = 0;
-    for (size_t k = 0; k + 4 < blas->shape.size(); k += 5)
-    {
-        predecessor.envelopePrimitives += blas->shape[k];
-    }
-    predecessor.listPrimitives = listPrimitives;
-
-    if (replacingHandle && !shapeFits)
-    {
-        RecordDynamicShapeFailure(*blas, shape);
-    }
+    DynamicBlas *blas = FindOrCreateDynamicBlas(frameIndex, filter);
+    const uint32_t listPrimitives = PopulateDynamicBlasGeometry(*blas, geoms, ranges, ctx);
 
     bool createdThisFrame = false;
-    if (blas->handle == nullptr || !shapeFits)
+    if (!EnsureDynamicBlasReady(*blas, blas->shapeScratch, listPrimitives, createdThisFrame))
     {
-        createdThisFrame = true;
-        if (!RecreateDynamicBlasHandle(*blas, shape))
-        {
-            return;
-        }
+        return;
     }
 
     blas->active = true;
 
     nvrhi::rt::AccelStructBuildFlags buildFlags = DYNAMIC_BLAS_BUILD_FLAGS;
-    if (shapeRefit && !createdThisFrame && !blas->lastBuildId.empty() &&
-        blas->lastBuildId == blas->buildIdScratch)
+    const bool canUpdate =
+        shapeRefit && !createdThisFrame && !blas->lastBuildId.empty() && blas->lastBuildId == blas->buildIdScratch;
+    if (canUpdate)
     {
         buildFlags = buildFlags | nvrhi::rt::AccelStructBuildFlags::PerformUpdate;
     }
@@ -2376,17 +2426,7 @@ void RhiAccelStructs::BuildOrUpdateDynamicFilterBlas(nvrhi::ICommandList *pComma
         blas->lastBuildId.clear();
     }
 
-    dynamicFrameBuilds++;
-    DynamicFilterCounters &builtCounters = FilterCountersFor(blas->filter);
-    builtCounters.builds++;
-    builtCounters.geometryCount = uint32_t(blas->geometries.size());
-    dynamicBlasCount++;
-    dynamicGeometryCount += uint32_t(blas->geometries.size());
-    for (size_t i = 0; i < geoms.size(); i++)
-    {
-        dynamicVertexCount += geoms[i].geometry.triangles.maxVertex;
-        dynamicPrimitiveCount += ranges[i].primitiveCount;
-    }
+    RecordDynamicBlasBuiltStats(*blas, geoms, ranges);
 }
 
 void RhiAccelStructs::AppendPreparedDynamicInstances(uint32_t frameIndex,

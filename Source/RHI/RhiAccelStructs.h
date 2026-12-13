@@ -713,6 +713,18 @@ private:
     };
 
     void PrepareDynamicSlotBlas(nvrhi::ICommandList *pCommandList, const TopLevelDynamicInputs &inputs);
+    DynamicBlas *FindOrCreateDynamicBlas(uint32_t frameIndex, uint32_t filter);
+    uint32_t PopulateDynamicBlasGeometry(DynamicBlas &blas,
+                                         const std::vector<VkAccelerationStructureGeometryKHR> &geoms,
+                                         const std::vector<VkAccelerationStructureBuildRangeInfoKHR> &ranges,
+                                         const DynamicFilterBuildContext &ctx);
+    bool EnsureDynamicBlasReady(DynamicBlas &blas,
+                                const std::vector<uint32_t> &shape,
+                                uint32_t listPrimitives,
+                                bool &createdThisFrame);
+    void RecordDynamicBlasBuiltStats(DynamicBlas &blas,
+                                     const std::vector<VkAccelerationStructureGeometryKHR> &geoms,
+                                     const std::vector<VkAccelerationStructureBuildRangeInfoKHR> &ranges);
     void BuildOrUpdateDynamicFilterBlas(nvrhi::ICommandList *pCommandList,
                                         uint32_t frameIndex,
                                         uint32_t filter,

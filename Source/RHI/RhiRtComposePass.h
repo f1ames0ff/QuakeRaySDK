@@ -267,14 +267,19 @@ public:
                                  uint32_t upscaledHeight,
                                  nvrhi::IBuffer *pUniformBuffer);
 
-    bool PrepareTargetsForFrame(nvrhi::ICommandList *pCommandList,
-                                uint32_t frameIndex,
-                                const Framebuffers *pFramebuffers,
-                                uint32_t width,
-                                uint32_t height,
-                                uint32_t upscaledWidth,
-                                uint32_t upscaledHeight,
-                                nvrhi::IBuffer *pUniformBuffer);
+    struct PrepareTargetsInputs
+    {
+        nvrhi::ICommandList *pCommandList = nullptr;
+        uint32_t frameIndex = 0;
+        const Framebuffers *pFramebuffers = nullptr;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t upscaledWidth = 0;
+        uint32_t upscaledHeight = 0;
+        nvrhi::IBuffer *pUniformBuffer = nullptr;
+    };
+
+    bool PrepareTargetsForFrame(const PrepareTargetsInputs &inputs);
 
     // One call per frame, on the frame context's open command list of 'frameIndex', after the
     // frame's ray-tracing passes (RhiRtDirectPass::Render and RhiRtIndirectPass::Render) of the
@@ -327,6 +332,7 @@ public:
         nvrhi::ICommandList *pCommandList = nullptr;
         uint32_t frameIndex = 0;
         const Framebuffers *pFramebuffers = nullptr;
+        nvrhi::ITexture *pOccluderDepth = nullptr;
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t upscaledWidth = 0;

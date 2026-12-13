@@ -1788,23 +1788,42 @@ void RhiIdTech8GiPass::Render(nvrhi::ICommandList *pCommandList, uint32_t frameI
     DispatchFinalGatherAndUpscale(pCommandList, frameIndex, inputs);
 }
 
-bool RhiIdTech8GiPass::BeginParallelFrame(nvrhi::ICommandList *pSetupCmd,
-                                          uint32_t frameIndex,
-                                          const RenderInputs &inputs)
+bool RhiIdTech8GiPass::ValidateParallelFrameInputs(uint32_t frameIndex, const RenderInputs &inputs)
 {
-    if (!created || pSetupCmd == nullptr || frameIndex >= MAX_FRAMES_IN_FLIGHT)
-    {
-        return false;
-    }
-
-    if (inputs.width == 0 || inputs.height == 0 || inputs.framebuffers == nullptr ||
-        !ValidateUniformWrap(inputs.uniformBuffer))
+    if (frameIndex >= MAX_FRAMES_IN_FLIGHT || inputs.width == 0 || inputs.height == 0 ||
+        inputs.framebuffers == nullptr || !ValidateUniformWrap(inputs.uniformBuffer))
     {
         return false;
     }
 
     if (inputs.finalGatherEnabled &&
         (inputs.topLevel == nullptr || !ValidateVertexBuffers(inputs.vertexData)))
+    {
+        return false;
+    }
+
+    return true;
+}
+
+bool RhiIdTech8GiPass::PrepareParallelFinalGatherSets(uint32_t frameIndex,
+                                                      FrameTarget &target,
+                                                      const RenderInputs &inputs)
+{
+    const uint32_t giSlot = giTemporalSeq & 1u;
+    nvrhi::ITexture *const pScreenPrev = (screenCaptureCount > 0)
+        ? screenRadianceHistory[(screenCaptureCount - 1u) & 1u].Get()
+        : fallbackBlackTex.Get();
+    return PrepareSharedSets(target, inputs) &&
+           EnsureFinalGatherSet(target, pScreenPrev) &&
+           EnsureDenoiseSets(frameIndex, target) &&
+           EnsureUpscaleSet(frameIndex, target, giSlot, inputs.ssdoEnabled);
+}
+
+bool RhiIdTech8GiPass::BeginParallelFrame(nvrhi::ICommandList *pSetupCmd,
+                                          uint32_t frameIndex,
+                                          const RenderInputs &inputs)
+{
+    if (!created || pSetupCmd == nullptr || !ValidateParallelFrameInputs(frameIndex, inputs))
     {
         return false;
     }
@@ -1833,28 +1852,14 @@ bool RhiIdTech8GiPass::BeginParallelFrame(nvrhi::ICommandList *pSetupCmd,
         return false;
     }
 
-    if (inputs.ssdoEnabled)
+    if (inputs.ssdoEnabled && !EnsureSsdoSets(frameIndex, target, ssdoTemporalSeq & 1u))
     {
-        const uint32_t ssdoSlot = ssdoTemporalSeq & 1u;
-        if (!EnsureSsdoSets(frameIndex, target, ssdoSlot))
-        {
-            return false;
-        }
+        return false;
     }
 
-    if (inputs.finalGatherEnabled)
+    if (inputs.finalGatherEnabled && !PrepareParallelFinalGatherSets(frameIndex, target, inputs))
     {
-        const uint32_t giSlot = giTemporalSeq & 1u;
-        nvrhi::ITexture *const pScreenPrev = (screenCaptureCount > 0)
-            ? screenRadianceHistory[(screenCaptureCount - 1u) & 1u].Get()
-            : fallbackBlackTex.Get();
-        if (!PrepareSharedSets(target, inputs) ||
-            !EnsureFinalGatherSet(target, pScreenPrev) ||
-            !EnsureDenoiseSets(frameIndex, target) ||
-            !EnsureUpscaleSet(frameIndex, target, giSlot, inputs.ssdoEnabled))
-        {
-            return false;
-        }
+        return false;
     }
 
     RefreshComposeSets(frameIndex, inputs.finalGatherEnabled, inputs.ssdoEnabled);

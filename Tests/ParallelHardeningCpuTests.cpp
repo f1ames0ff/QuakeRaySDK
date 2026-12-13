@@ -553,6 +553,34 @@ bool CaseCommandRecorderHammer()
     return true;
 }
 
+bool RunSelectedHardeningCases(const std::string &selected, int &ranCount)
+{
+    struct CaseEntry
+    {
+        const char *name;
+        bool (*fn)();
+    };
+    const std::array<CaseEntry, 4> kCases = {{
+        { "user_print_race", CaseUserPrintRace },
+        { "flat_uid_saturation", CaseFlatUidSaturation },
+        { "command_recorder_hammer", CaseCommandRecorderHammer },
+        { "deferred_64slot_overflow", CaseDeferred64SlotOverflow },
+    }};
+
+    const bool runAll = (selected == "all");
+    bool allPassed = true;
+    ranCount = 0;
+    for (const CaseEntry &entry : kCases)
+    {
+        if (runAll || selected == entry.name)
+        {
+            ranCount++;
+            allPassed = entry.fn() && allPassed;
+        }
+    }
+    return allPassed;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -566,31 +594,8 @@ int main(int argc, char **argv)
         }
     }
 
-    const bool runAll = (selected == "all");
-    bool allPassed = true;
     int ranCount = 0;
-
-    if (runAll || selected == "user_print_race")
-    {
-        ranCount++;
-        allPassed = CaseUserPrintRace() && allPassed;
-    }
-    if (runAll || selected == "flat_uid_saturation")
-    {
-        ranCount++;
-        allPassed = CaseFlatUidSaturation() && allPassed;
-    }
-    if (runAll || selected == "command_recorder_hammer")
-    {
-        ranCount++;
-        allPassed = CaseCommandRecorderHammer() && allPassed;
-    }
-    if (runAll || selected == "deferred_64slot_overflow")
-    {
-        ranCount++;
-        allPassed = CaseDeferred64SlotOverflow() && allPassed;
-    }
-
+    const bool allPassed = RunSelectedHardeningCases(selected, ranCount);
     if (ranCount == 0)
     {
         std::fprintf(stderr,

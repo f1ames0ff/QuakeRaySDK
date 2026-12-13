@@ -1255,17 +1255,18 @@ VkCommandBuffer VulkanDevice::BeginFrame(const QrStartFrameInfo &startInfo)
     swapchain->SetFullscreenExclusive(startInfo.wantFullscreenExclusive != 0, startInfo.hasFocus != 0);
     swapchain->PrepareForFrame();
 
-    uint32_t frameIndex = nextFrameIndex;
+    const uint32_t frameIndex = nextFrameIndex;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     {
         std::lock_guard<std::mutex> materialLock(materialUploadMutex);
 
-        FlushPendingPreFrameCmdLocked(nextFrameIndex);
+        FlushPendingPreFrameCmdLocked(frameIndex);
         pendingPreFrameCmd = currentFrameState.GetPreFrameCmdAndRemove(previousFrameIndex);
         pendingPreFrameCmdFrameIndex = previousFrameIndex;
 
-        frameIndex = currentFrameState.IncrementFrameIndexAndGet();
-        assert(frameIndex == nextFrameIndex);
+        const uint32_t incrementedFrameIndex = currentFrameState.IncrementFrameIndexAndGet();
+        assert(incrementedFrameIndex == frameIndex);
+        (void)incrementedFrameIndex;
 
         if (VkCommandBuffer stalePreFrame = currentFrameState.GetPreFrameCmdAndRemove(frameIndex);
             stalePreFrame != VK_NULL_HANDLE)
@@ -2078,48 +2079,10 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
     gu->rayLength         = clamp( drawInfo.rayLength, 0.0025f, ( float )MAX_RAY_LENGTH );
     gu->primaryRayMinDist = clamp( drawInfo.cameraNear, 2.5e-5f, gu->rayLength );
 
-    bool localSmokeWindDirectionSet = false;
-    QrFloat3D localSmokeWindDirection = {};
-    QrSmokeRenderMode localSmokeRenderMode = QR_SMOKE_RENDER_MODE_VOLUMETRIC;
     std::array<QrFogVolume, QR_MAX_FOG_VOLUMES> localFogVolumes{};
     uint32_t localFogVolumeCount = 0;
-    {
-        std::lock_guard<std::mutex> lock(fogAndSmokeMutex);
-        localSmokeWindDirectionSet = smokeWindDirectionSet;
-        localSmokeWindDirection = smokeWindDirection;
-        localSmokeRenderMode = smokeRenderMode;
-        localFogVolumes = fogVolumes;
-        localFogVolumeCount = fogVolumeCount;
-    }
-
-    {
-        if( !localSmokeWindDirectionSet )
-        {
-            gu->smokeWindX = 0.45f;
-            gu->smokeWindY = 0.20f;
-            gu->smokeWindZ = 0.87f;
-        }
-        else
-        {
-            const QrFloat3D wind = spatialFrame.Direction( localSmokeWindDirection );
-            const float windLength = std::sqrt( wind.data[ 0 ] * wind.data[ 0 ] +
-                                                wind.data[ 1 ] * wind.data[ 1 ] +
-                                                wind.data[ 2 ] * wind.data[ 2 ] );
-
-            if( windLength > 0.000001f )
-            {
-                gu->smokeWindX = wind.data[ 0 ] / windLength;
-                gu->smokeWindY = wind.data[ 1 ] / windLength;
-                gu->smokeWindZ = wind.data[ 2 ] / windLength;
-            }
-            else
-            {
-                gu->smokeWindX = 0.45f;
-                gu->smokeWindY = 0.20f;
-                gu->smokeWindZ = 0.87f;
-            }
-        }
-    }
+    const QrSmokeRenderMode localSmokeRenderMode =
+        CopyFogAndSmokeSnapshot(gu, localFogVolumes, localFogVolumeCount);
 
     {
         gu->rayCullMaskWorld = 0;
@@ -2259,6 +2222,42 @@ void VulkanDevice::FillUniform(ShGlobalUniform *gu, const QrDrawFrameInfo &drawI
             gu->fogIsActive[i * 4] = 1;
         }
     }
+}
+
+QrSmokeRenderMode VulkanDevice::CopyFogAndSmokeSnapshot(
+    ShGlobalUniform *gu,
+    std::array<QrFogVolume, QR_MAX_FOG_VOLUMES> &outFogVolumes,
+    uint32_t &outFogVolumeCount) const
+{
+    bool localSmokeWindDirectionSet = false;
+    QrFloat3D localSmokeWindDirection = {};
+    QrSmokeRenderMode localSmokeRenderMode = QR_SMOKE_RENDER_MODE_VOLUMETRIC;
+    {
+        std::lock_guard<std::mutex> lock(fogAndSmokeMutex);
+        localSmokeWindDirectionSet = smokeWindDirectionSet;
+        localSmokeWindDirection = smokeWindDirection;
+        localSmokeRenderMode = smokeRenderMode;
+        outFogVolumes = fogVolumes;
+        outFogVolumeCount = fogVolumeCount;
+    }
+
+    gu->smokeWindX = 0.45f;
+    gu->smokeWindY = 0.20f;
+    gu->smokeWindZ = 0.87f;
+    if (localSmokeWindDirectionSet)
+    {
+        const QrFloat3D wind = spatialFrame.Direction(localSmokeWindDirection);
+        const float windLength = std::sqrt(wind.data[0] * wind.data[0] +
+                                           wind.data[1] * wind.data[1] +
+                                           wind.data[2] * wind.data[2]);
+        if (windLength > 0.000001f)
+        {
+            gu->smokeWindX = wind.data[0] / windLength;
+            gu->smokeWindY = wind.data[1] / windLength;
+            gu->smokeWindZ = wind.data[2] / windLength;
+        }
+    }
+    return localSmokeRenderMode;
 }
 
 void VulkanDevice::RequestScreenshot(const char *pFilePath)
@@ -2669,99 +2668,33 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         PopulateProceduralSkyCosmicUniform({}, {}, SKY_TYPE_COLOR, true, uniform->GetData());
     }
 
-    std::string requestedScreenshot;
     {
         std::lock_guard<std::mutex> lock(screenshotMutex);
         if (!pendingScreenshotPath.empty())
         {
-            requestedScreenshot.swap(pendingScreenshotPath);
+            nvrhiFrameSkeleton->RequestScreenshot(pendingScreenshotPath);
+            pendingScreenshotPath.clear();
         }
-    }
-    if (!requestedScreenshot.empty())
-    {
-        nvrhiFrameSkeleton->RequestScreenshot(requestedScreenshot);
     }
 
     FrameSubmissionSynchronization submission;
-    const auto acquireForSubmission = [&]() -> bool {
-        try
-        {
-            AcquireFrame();
-            CompleteAcquireForPresent();
-        }
-        catch (const QrException &)
-        {
-            return false;
-        }
-
-        submission.semaphoreWaitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        submission.semaphoreToWait =
-            currentFrameState.GetSemaphoreForWaitAndRemove(&submission.semaphoreWaitStage);
-        submission.semaphoreToSignal =
-            swapchain->GetRenderFinishedSemaphore(swapchain->GetCurrentImageIndex());
-
-        if (submission.semaphoreToWait == VK_NULL_HANDLE ||
-            submission.semaphoreToSignal == VK_NULL_HANDLE)
-        {
-            if (submission.semaphoreToWait != VK_NULL_HANDLE)
-            {
-                currentFrameState.SetSemaphore(submission.semaphoreToWait, submission.semaphoreWaitStage);
-                submission.semaphoreToWait = VK_NULL_HANDLE;
-            }
-            submission.semaphoreToSignal = VK_NULL_HANDLE;
-            return false;
-        }
-
-        if (cpuProfiler != nullptr)
-        {
-            cpuProfiler->Add(QR_CPU_PASS_FRAME_FENCE_WAIT, pendingBeginFrameCpuTimings.frameFenceWaitMs);
-            cpuProfiler->Add(QR_CPU_PASS_PRESENT_WAIT, pendingBeginFrameCpuTimings.presentWaitMs);
-            cpuProfiler->Add(QR_CPU_PASS_IMAGE_ACQUIRE, pendingBeginFrameCpuTimings.imageAcquireMs);
-            cpuProfiler->Add(QR_CPU_PASS_BEGIN_OTHER, pendingBeginFrameCpuTimings.beginOtherMs);
-        }
-        return true;
-    };
-
     fillInputs.Finish();
     if (gpuFrameHooks.pfnCallback != nullptr)
     {
-        if (!acquireForSubmission())
+        if (!TryAcquireFrameForSubmission(submission, cpuProfiler))
         {
             return false;
         }
         sky.gpuFrameCallback = [this](QrayGpuFramePhase phase, nvrhi::ICommandList *pCommandList,
                                       nvrhi::ITexture *pOutputColor, nvrhi::ITexture *pBackBuffer,
-                                      uint32_t frameIndex) {
-            if (inGpuFrameCallback)
-            {
-                Print("GPU frame callback re-entry is not allowed\n");
-                return;
-            }
-
-            QrayGpuFrameCallbackInfo info = {};
-            info.header = { sizeof(QrayGpuFrameCallbackInfo), kGpuContextContractVersion };
-            info.phase = phase;
-            info.frameIndex = frameIndex;
-            info.pCommandList = pCommandList;
-            info.pOutputColor = pOutputColor;
-            info.pBackBuffer = pBackBuffer;
-
-            inGpuFrameCallback = true;
-            try
-            {
-                gpuFrameHooks.pfnCallback(&info, gpuFrameHooks.pUserData);
-            }
-            catch (...)
-            {
-                Print("GPU frame callback threw an exception; the frame continues after the recorded host commands\n");
-            }
-            inGpuFrameCallback = false;
+                                      uint32_t frameIdx) {
+            InvokeGpuFrameCallback(phase, pCommandList, pOutputColor, pBackBuffer, frameIdx);
         };
     }
     else
     {
-        sky.acquireSwapchainForPresent = [&acquireForSubmission] {
-            return acquireForSubmission();
+        sky.acquireSwapchainForPresent = [this, &submission, cpuProfiler] {
+            return TryAcquireFrameForSubmission(submission, cpuProfiler);
         };
     }
 
@@ -2794,6 +2727,80 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     return true;
 }
 
+bool VulkanDevice::TryAcquireFrameForSubmission(FrameSubmissionSynchronization &submission,
+                                                CpuFrameProfiler *cpuProfiler)
+{
+    try
+    {
+        AcquireFrame();
+        CompleteAcquireForPresent();
+    }
+    catch (const QrException &ex)
+    {
+        (void)ex;
+        return false;
+    }
+
+    submission.semaphoreWaitStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    submission.semaphoreToWait =
+        currentFrameState.GetSemaphoreForWaitAndRemove(&submission.semaphoreWaitStage);
+    submission.semaphoreToSignal =
+        swapchain->GetRenderFinishedSemaphore(swapchain->GetCurrentImageIndex());
+
+    if (submission.semaphoreToWait == VK_NULL_HANDLE ||
+        submission.semaphoreToSignal == VK_NULL_HANDLE)
+    {
+        if (submission.semaphoreToWait != VK_NULL_HANDLE)
+        {
+            currentFrameState.SetSemaphore(submission.semaphoreToWait, submission.semaphoreWaitStage);
+            submission.semaphoreToWait = VK_NULL_HANDLE;
+        }
+        submission.semaphoreToSignal = VK_NULL_HANDLE;
+        return false;
+    }
+
+    if (cpuProfiler != nullptr)
+    {
+        cpuProfiler->Add(QR_CPU_PASS_FRAME_FENCE_WAIT, pendingBeginFrameCpuTimings.frameFenceWaitMs);
+        cpuProfiler->Add(QR_CPU_PASS_PRESENT_WAIT, pendingBeginFrameCpuTimings.presentWaitMs);
+        cpuProfiler->Add(QR_CPU_PASS_IMAGE_ACQUIRE, pendingBeginFrameCpuTimings.imageAcquireMs);
+        cpuProfiler->Add(QR_CPU_PASS_BEGIN_OTHER, pendingBeginFrameCpuTimings.beginOtherMs);
+    }
+    return true;
+}
+
+void VulkanDevice::InvokeGpuFrameCallback(QrayGpuFramePhase phase,
+                                          nvrhi::ICommandList *pCommandList,
+                                          nvrhi::ITexture *pOutputColor,
+                                          nvrhi::ITexture *pBackBuffer,
+                                          uint32_t frameIdx)
+{
+    if (inGpuFrameCallback)
+    {
+        Print("GPU frame callback re-entry is not allowed\n");
+        return;
+    }
+
+    QrayGpuFrameCallbackInfo info = {};
+    info.header = { sizeof(QrayGpuFrameCallbackInfo), kGpuContextContractVersion };
+    info.phase = phase;
+    info.frameIndex = frameIdx;
+    info.pCommandList = pCommandList;
+    info.pOutputColor = pOutputColor;
+    info.pBackBuffer = pBackBuffer;
+
+    inGpuFrameCallback = true;
+    try
+    {
+        gpuFrameHooks.pfnCallback(&info, gpuFrameHooks.pUserData);
+    }
+    catch (...)
+    {
+        Print("GPU frame callback threw an exception; the frame continues after the recorded host commands\n");
+    }
+    inGpuFrameCallback = false;
+}
+
 void VulkanDevice::EndFrame(VkCommandBuffer cmd)
 {
     try
@@ -2801,8 +2808,9 @@ void VulkanDevice::EndFrame(VkCommandBuffer cmd)
         AcquireFrame();
         CompleteAcquireForPresent();
     }
-    catch (const QrException &)
+    catch (const QrException &ex)
     {
+        (void)ex;
     }
 
     CpuFrameProfiler *cpuProfiler = cpuFrameProfiler.IsEnabled() ? &cpuFrameProfiler : nullptr;
@@ -2990,74 +2998,21 @@ void VulkanDevice::DrawFrame(const QrDrawFrameInfo *drawInfo)
     UpdateFrameStatsAndResolution(*drawInfo, frameIndex);
 
     prepare.Finish();
-    {
-        std::lock_guard<std::mutex> materialLock(materialUploadMutex);
-        {
-            CpuProfileScope hotReload(cpuProfiler, QR_CPU_PASS_HOT_RELOAD);
-            textureManager->CheckForHotReload(
-                [this]() { return currentFrameState.GetCmdBufferForMaterials(cmdManager); },
-                frameIndex);
-        }
-        FlushPendingPreFrameCmdLocked(frameIndex);
-        SubmitInFrameMaterialCmdLocked(frameIndex);
-    }
+    RunDrawFrameHotReload(frameIndex, cpuProfiler);
 
     const bool canRender = renderResolution.Width() > 0 && renderResolution.Height() > 0;
     const bool rhiActive = nvrhiFrameSkeleton != nullptr && !nvrhiFrameSkeleton->IsUnavailable() &&
                            rhiFrameContext != nullptr && rhiFrameContext->IsCreated();
-    const auto finishCpuStats = [this]() {
-        std::lock_guard<std::mutex> statsLock(frameStatsMutex);
-        statsCpuTimingValid = cpuFrameProfiler.IsEnabled();
-        if (statsCpuTimingValid)
-        {
-            statsCpuPassMs = cpuFrameProfiler.GetMilliseconds();
-        }
-        else
-        {
-            statsCpuPassMs.fill(0.0f);
-        }
-    };
 
     if (canRender)
     {
-        PrepareFramebuffersForResolution(renderResolution, framebuffers.get(),
-                                         nvrhiFrameSkeleton.get());
-
-        {
-            CpuProfileScope fillUniform(cpuProfiler, QR_CPU_PASS_PREPARE);
-            FillUniform(uniform->GetData(), *drawInfo);
-            PrepareLightGridForFrame(*drawInfo, frameIndex);
-        }
-
-        {
-            std::lock_guard<std::mutex> materialLock(materialUploadMutex);
-            CpuProfileScope descriptors(cpuProfiler, QR_CPU_PASS_DESCRIPTORS);
-            const bool samplersUpdated = UpdateWorldSamplers(frameIndex, drawInfo->pTexturesParams);
-            textureManager->SubmitDescriptors(frameIndex, drawInfo->pTexturesParams, samplersUpdated);
-        }
-
-        if (!rhiActive && !drawInfo->renderUiOnly && cmd != VK_NULL_HANDLE)
-        {
-            CpuProfileScope staging(cpuProfiler, QR_CPU_PASS_STAGING);
-            rasterizedDataCollector->CopyFromStaging(cmd, frameIndex);
-        }
+        PrepareDrawFrameRenderInputs(*drawInfo, frameIndex, cpuProfiler, cmd, rhiActive);
 
         if (RenderThroughRhi(*drawInfo))
         {
-            if (nvrhiFrameSkeleton != nullptr)
-            {
-                float frameMs = 0.0f;
-                float passMs[QR_GPU_PASS_COUNT] = {};
-                const bool gpuValid = nvrhiFrameSkeleton->GetGpuTimings(&frameMs, passMs);
-
-                std::lock_guard<std::mutex> statsLock(frameStatsMutex);
-                statsGpuTimingValid = gpuValid;
-                statsGpuFrameMs = frameMs;
-                std::copy_n(passMs, QR_GPU_PASS_COUNT, statsGpuPassMs);
-            }
-
+            RecordDrawFrameGpuStats();
             FinishFrameAndEndState(frameIndex);
-            finishCpuStats();
+            RecordDrawFrameCpuStats();
             return;
         }
 
@@ -3073,7 +3028,80 @@ void VulkanDevice::DrawFrame(const QrDrawFrameInfo *drawInfo)
         EndFrame(cmd);
     }
     FinishFrameAndEndState(frameIndex);
-    finishCpuStats();
+    RecordDrawFrameCpuStats();
+}
+
+void VulkanDevice::PrepareDrawFrameRenderInputs(const QrDrawFrameInfo &drawInfo,
+                                                uint32_t frameIndex,
+                                                CpuFrameProfiler *cpuProfiler,
+                                                VkCommandBuffer cmd,
+                                                bool rhiActive)
+{
+    PrepareFramebuffersForResolution(renderResolution, framebuffers.get(),
+                                     nvrhiFrameSkeleton.get());
+
+    {
+        CpuProfileScope fillUniform(cpuProfiler, QR_CPU_PASS_PREPARE);
+        FillUniform(uniform->GetData(), drawInfo);
+        PrepareLightGridForFrame(drawInfo, frameIndex);
+    }
+
+    {
+        std::lock_guard<std::mutex> materialLock(materialUploadMutex);
+        CpuProfileScope descriptors(cpuProfiler, QR_CPU_PASS_DESCRIPTORS);
+        const bool samplersUpdated = UpdateWorldSamplers(frameIndex, drawInfo.pTexturesParams);
+        textureManager->SubmitDescriptors(frameIndex, drawInfo.pTexturesParams, samplersUpdated);
+    }
+
+    if (!rhiActive && !drawInfo.renderUiOnly && cmd != VK_NULL_HANDLE)
+    {
+        CpuProfileScope staging(cpuProfiler, QR_CPU_PASS_STAGING);
+        rasterizedDataCollector->CopyFromStaging(cmd, frameIndex);
+    }
+}
+
+void VulkanDevice::RunDrawFrameHotReload(uint32_t frameIndex, CpuFrameProfiler *cpuProfiler)
+{
+    std::lock_guard<std::mutex> materialLock(materialUploadMutex);
+    {
+        CpuProfileScope hotReload(cpuProfiler, QR_CPU_PASS_HOT_RELOAD);
+        textureManager->CheckForHotReload(
+            [this]() { return currentFrameState.GetCmdBufferForMaterials(cmdManager); },
+            frameIndex);
+    }
+    FlushPendingPreFrameCmdLocked(frameIndex);
+    SubmitInFrameMaterialCmdLocked(frameIndex);
+}
+
+void VulkanDevice::RecordDrawFrameCpuStats()
+{
+    std::lock_guard<std::mutex> statsLock(frameStatsMutex);
+    statsCpuTimingValid = cpuFrameProfiler.IsEnabled();
+    if (statsCpuTimingValid)
+    {
+        statsCpuPassMs = cpuFrameProfiler.GetMilliseconds();
+    }
+    else
+    {
+        statsCpuPassMs.fill(0.0f);
+    }
+}
+
+void VulkanDevice::RecordDrawFrameGpuStats()
+{
+    if (nvrhiFrameSkeleton == nullptr)
+    {
+        return;
+    }
+
+    float frameMs = 0.0f;
+    float passMs[QR_GPU_PASS_COUNT] = {};
+    const bool gpuValid = nvrhiFrameSkeleton->GetGpuTimings(&frameMs, passMs);
+
+    std::lock_guard<std::mutex> statsLock(frameStatsMutex);
+    statsGpuTimingValid = gpuValid;
+    statsGpuFrameMs = frameMs;
+    std::copy_n(passMs, QR_GPU_PASS_COUNT, statsGpuPassMs);
 }
 
 bool VulkanDevice::UpdateWorldSamplers(uint32_t frameIndex, const QrDrawFrameTexturesParams *pTexturesParams)
