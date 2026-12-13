@@ -857,6 +857,44 @@ void AppendOwnedTextureAndBumpValues(
     }
 }
 
+void AppendOwnedMaterialLightValues(const EditorMaterialParams &params,
+                                    std::vector<std::pair<const char *, std::string>> &values)
+{
+    if (!params.luma)
+    {
+        return;
+    }
+
+    auto append = [&values](const char *key, const std::string &value) {
+        values.emplace_back(key, value);
+    };
+
+    if (params.lightStyles)
+    {
+        append("light_styles", "true");
+    }
+    if (params.hasLightColor)
+    {
+        append("light_color", FormatColor(params.lightColor));
+    }
+    if (params.lightBrightness != 1.0f)
+    {
+        append("light_brightness", FormatFloat(params.lightBrightness));
+    }
+    if (params.lightFocus > 0.0f)
+    {
+        append("light_focus", FormatFloat(params.lightFocus));
+    }
+    if (params.lightFocusSoft >= 0.0f)
+    {
+        append("light_focus_soft", FormatFloat(params.lightFocusSoft));
+    }
+    if (params.lightProjector)
+    {
+        append("light_projector", "true");
+    }
+}
+
 // The owned keys of `params`, in canonical order, as `key`/`value` pairs. A key at its file
 // default is left out, which is what keeps a save from growing the file by eleven dead lines.
 std::vector<std::pair<const char *, std::string>> OwnedValues(const EditorMaterialParams &params)
@@ -961,38 +999,7 @@ std::vector<std::pair<const char *, std::string>> OwnedValues(const EditorMateri
     }
 
     // QRE_WriteMaterial writes the light group's own keys, in this order, after the blocks.
-    if (params.luma)
-    {
-        if (params.lightStyles)
-        {
-            append("light_styles", "true");
-        }
-
-        if (params.hasLightColor)
-        {
-            append("light_color", FormatColor(params.lightColor));
-        }
-
-        if (params.lightBrightness != 1.0f)
-        {
-            append("light_brightness", FormatFloat(params.lightBrightness));
-        }
-
-        if (params.lightFocus > 0.0f)
-        {
-            append("light_focus", FormatFloat(params.lightFocus));
-        }
-
-        if (params.lightFocusSoft >= 0.0f)
-        {
-            append("light_focus_soft", FormatFloat(params.lightFocusSoft));
-        }
-
-        if (params.lightProjector)
-        {
-            append("light_projector", "true");
-        }
-    }
+    AppendOwnedMaterialLightValues(params, values);
 
     AppendOwnedTailValues(params, values);
     return values;

@@ -811,10 +811,21 @@ struct MapLightClassDiff
 
     bool any() const
     {
-        return enabled || hasOffset || offset || radius || intensity || color || style || spot ||
-               direction || angleInner || angleOuter || lightShafts || lightShaftsPower ||
-               lightShaftsDistance || lightShaftsFalloff || heatHaze || heatHazeStrength ||
-               heatHazeRadius || heatHazeHeight || forceRasterize;
+        const bool flags[] = {
+            enabled,         hasOffset,         offset,       radius,
+            intensity,       color,             style,        spot,
+            direction,       angleInner,        angleOuter,   lightShafts,
+            lightShaftsPower, lightShaftsDistance, lightShaftsFalloff, heatHaze,
+            heatHazeStrength, heatHazeRadius,   heatHazeHeight, forceRasterize,
+        };
+        for (bool flag : flags)
+        {
+            if (flag)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 };
 

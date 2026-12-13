@@ -1496,6 +1496,40 @@ bool FindBestDtalMergePair(const std::vector<BrushDtalCluster> &clusters, float 
     return outA != size_t(-1) && outB != size_t(-1);
 }
 
+void AppendBrushClusterOrProxy(const SurfaceEmissiveSpec &spec, size_t surfaceIndex,
+                               BrushDtalCluster &cluster, DtalCollectState &state)
+{
+    if (!cluster.active)
+    {
+        return;
+    }
+
+    const float area = cluster.light.info.area;
+    if (spec.dtalMinArea > 0.0f && area < spec.dtalMinArea)
+    {
+        const float proxyFloor = std::min(spec.dtalMinArea, spec.dtalProxyMinArea);
+        if (spec.dtalProxy && area > 0.0f && area >= proxyFloor)
+        {
+            const float weightedCenter[3] = {
+                cluster.light.center[0] * area,
+                cluster.light.center[1] * area,
+                cluster.light.center[2] * area,
+            };
+            const ProxyLightInput proxyIn{
+                surfaceIndex,
+                cluster.firstFaceIndex,
+                cluster.light.info.normal.data,
+                weightedCenter,
+                area,
+            };
+            AppendProxyLightForFace(spec, proxyIn, state.scene, state.proxies);
+        }
+        return;
+    }
+
+    RecordEmissiveLightPiece(cluster.light, cluster.kind, state.lights, state.counts);
+}
+
 void EmitSurfaceBrushDtalClusters(const SurfaceEmissiveSpec &spec, size_t surfaceIndex,
                                   const EditorSurface &surface,
                                   std::vector<BrushDtalCluster> &clusters, DtalCollectState &state)
@@ -1527,33 +1561,7 @@ void EmitSurfaceBrushDtalClusters(const SurfaceEmissiveSpec &spec, size_t surfac
 
     for (BrushDtalCluster &cluster : clusters)
     {
-        if (!cluster.active)
-        {
-            continue;
-        }
-        const float area = cluster.light.info.area;
-        if (spec.dtalMinArea > 0.0f && area < spec.dtalMinArea)
-        {
-            const float proxyFloor = std::min(spec.dtalMinArea, spec.dtalProxyMinArea);
-            if (spec.dtalProxy && area > 0.0f && area >= proxyFloor)
-            {
-                const float weightedCenter[3] = {
-                    cluster.light.center[0] * area,
-                    cluster.light.center[1] * area,
-                    cluster.light.center[2] * area,
-                };
-                const ProxyLightInput proxyIn{
-                    surfaceIndex,
-                    cluster.firstFaceIndex,
-                    cluster.light.info.normal.data,
-                    weightedCenter,
-                    area,
-                };
-                AppendProxyLightForFace(spec, proxyIn, state.scene, state.proxies);
-            }
-            continue;
-        }
-        RecordEmissiveLightPiece(cluster.light, cluster.kind, state.lights, state.counts);
+        AppendBrushClusterOrProxy(spec, surfaceIndex, cluster, state);
     }
 }
 
@@ -1624,7 +1632,7 @@ void MergeAliasDirectionalGroup(std::vector<AliasPieceCandidate> &pieces)
         if (!IsDirectionalConeLight(pieces[i].light.info))
         {
             consumed[i] = true;
-            merged.push_back(std::move(pieces[i]));
+            merged.push_back(pieces[i]);
             continue;
         }
 
@@ -1640,11 +1648,11 @@ void MergeAliasDirectionalGroup(std::vector<AliasPieceCandidate> &pieces)
             }
         }
         MergeDirectionalBrushClusters(pieces[i].emission, nullptr, nullptr, bucket);
-        for (BrushDtalCluster &c : bucket)
+        for (const BrushDtalCluster &c : bucket)
         {
             if (c.active)
             {
-                merged.push_back({ std::move(c.light), c.kind, pieces[i].emission });
+                merged.push_back({ c.light, c.kind, pieces[i].emission });
             }
         }
     }
@@ -2154,6 +2162,74 @@ struct SurfaceBuildContext
     std::vector<EditorGeneratedLightBase> &proxyBases;
 };
 
+SurfaceEmissiveSpec BuildSurfaceEmissiveSpec(const SurfaceBuildContext &ctx,
+                                             const EditorSurface &surface,
+                                             const EditorMaterialParams &params,
+                                             QrMaterial material,
+                                             EditorMaterialEmission &emission,
+                                             bool explicitDtal)
+{
+    const SurfaceLightModeParams mode =
+        ResolveSurfaceLightModeParams(ctx.scene, surface, params, ctx.settings, explicitDtal,
+                                      emission);
+
+    float angleInner = 0.0f;
+    float angleOuter = 0.0f;
+    bool projector = false;
+    bool lightShafts = false;
+    float shaftsPower = 1.0f;
+    float shaftsDistance = 0.0f;
+    float shaftsFalloff = 1.0f;
+    float materialMinArea = 0.0f;
+    if (explicitDtal)
+    {
+        EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, angleInner,
+                     angleOuter);
+        projector = params.lightProjector;
+        lightShafts = params.lightShafts;
+        shaftsPower = params.lightShaftsPower;
+        shaftsDistance = params.lightShaftsDistance;
+        shaftsFalloff = params.lightShaftsFalloff;
+        materialMinArea = params.lightMinArea;
+    }
+
+    const QrMaterial maskMat = mode.masked ? material : QR_NO_MATERIAL;
+    const float meanEmiss = mode.masked ? emission.mean : 1.0f;
+    const bool allowModelDtal =
+        IsLevelLightModelTexture(surface.textureName) ? ctx.settings.levelLights
+                                                      : ctx.settings.modelLights;
+
+    return SurfaceEmissiveSpec{
+        emission,
+        maskMat,
+        { mode.color[0], mode.color[1], mode.color[2] },
+        { mode.color[0], mode.color[1], mode.color[2] },
+        mode.brightness * ctx.intensityScale,
+        mode.brightness * ctx.settings.emissionLightIntensity,
+        meanEmiss,
+        angleInner,
+        angleOuter,
+        projector,
+        lightShafts,
+        shaftsPower,
+        shaftsDistance,
+        shaftsFalloff,
+        mode.masked,
+        explicitDtal,
+        AliasModelMaxPolys(ctx.settings, surface.textureName),
+        allowModelDtal,
+        surface.isOverlayOnly,
+        mode.minArea,
+        ctx.settings.dtalProxyMinArea,
+        materialMinArea,
+        ctx.settings.dtalGroups,
+        ctx.settings.dtalSpacing,
+        mode.proxy,
+        mode.normalOffset,
+        surface.textureName,
+    };
+}
+
 void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t surfaceIndex)
 {
     const EditorSurface &surface = ctx.scene.surfaces[surfaceIndex];
@@ -2176,48 +2252,9 @@ void CollectSurfaceForSceneEmissiveLights(const SurfaceBuildContext &ctx, size_t
         ctx.lookup.surfaceMaterial ? ctx.lookup.surfaceMaterial(surface, params) : QR_NO_MATERIAL;
     EditorMaterialEmission emission =
         ctx.lookup.materialEmission ? ctx.lookup.materialEmission(material) : EditorMaterialEmission{};
-    const SurfaceLightModeParams mode =
-        ResolveSurfaceLightModeParams(ctx.scene, surface, params, ctx.settings, explicitDtal,
-                                      emission);
+    const SurfaceEmissiveSpec spec =
+        BuildSurfaceEmissiveSpec(ctx, surface, params, material, emission, explicitDtal);
 
-    float angleInner = 0.0f;
-    float angleOuter = 0.0f;
-    if (explicitDtal)
-    {
-        EmissiveCone(params.lightFocus, params.lightFocusSoft, params.lightProjector, angleInner,
-                     angleOuter);
-    }
-
-    SurfaceEmissiveSpec spec{
-        emission,
-        mode.masked ? material : QR_NO_MATERIAL,
-        { mode.color[0], mode.color[1], mode.color[2] },
-        { mode.color[0], mode.color[1], mode.color[2] },
-        mode.brightness * ctx.intensityScale,
-        mode.brightness * ctx.settings.emissionLightIntensity,
-        mode.masked ? emission.mean : 1.0f,
-        angleInner,
-        angleOuter,
-        explicitDtal && params.lightProjector,
-        explicitDtal && params.lightShafts,
-        explicitDtal ? params.lightShaftsPower : 1.0f,
-        explicitDtal ? params.lightShaftsDistance : 0.0f,
-        explicitDtal ? params.lightShaftsFalloff : 1.0f,
-        mode.masked,
-        explicitDtal,
-        AliasModelMaxPolys(ctx.settings, surface.textureName),
-        IsLevelLightModelTexture(surface.textureName) ? ctx.settings.levelLights
-                                                      : ctx.settings.modelLights,
-        surface.isOverlayOnly,
-        mode.minArea,
-        ctx.settings.dtalProxyMinArea,
-        explicitDtal ? params.lightMinArea : 0.0f,
-        ctx.settings.dtalGroups,
-        ctx.settings.dtalSpacing,
-        mode.proxy,
-        mode.normalOffset,
-        surface.textureName,
-    };
     DtalCollectState collectState{
         ctx.scene, ctx.out.emissiveLights, ctx.proxyBases, ctx.out.counts, ctx.aliasGroups,
         ctx.aliasGroupIndex,
@@ -2407,6 +2444,65 @@ QrResult UploadEditorEmissiveLights(QrInstance instance, const EditorScene &scen
     return qrUploadTexturedAreaLights(instance, infos.data(), uint32_t(infos.size()));
 }
 
+void BuildMergedDirectionalDynamicLights(const DynamicTriEmitParams &emit,
+                                           const std::vector<ModelTriRank> &ranked,
+                                           int32_t maxPolys,
+                                           int32_t &budget,
+                                           std::vector<EditorEmissiveLight> &outLights)
+{
+    const EditorDynamicMeshDtalRequest &request = emit.request;
+    const size_t scanCount = std::min<size_t>(ranked.size(), 128u);
+    std::vector<EditorEmissiveLight> rawTris;
+    rawTris.reserve(scanCount);
+    std::vector<QrFloat3D> triPos(3);
+    std::vector<QrFloat2D> triUv(3);
+
+    EditorDynamicMeshDtalRequest scratchReq = request;
+    scratchReq.nextUniqueId = nullptr;
+    for (size_t t = 0; t < scanCount; t++)
+    {
+        const DynamicTriEmitParams localEmit{
+            scratchReq, emit.colorPtr, emit.gain, emit.masked, emit.innerRad, emit.outerRad,
+        };
+        AppendDynamicMeshTriangleLight(localEmit, ranked[t], triPos, triUv, rawTris);
+    }
+
+    std::vector<BrushDtalCluster> clusters;
+    clusters.reserve(rawTris.size());
+    for (size_t i = 0; i < rawTris.size(); i++)
+    {
+        BrushDtalCluster c;
+        InitBrushDtalCluster(rawTris[i], 0, i, c);
+        clusters.push_back(std::move(c));
+    }
+    MergeDirectionalBrushClusters(request.emission, nullptr, nullptr, clusters);
+
+    std::vector<EditorEmissiveLight> mergedLights;
+    for (const BrushDtalCluster &c : clusters)
+    {
+        if (c.active)
+        {
+            mergedLights.push_back(c.light);
+        }
+    }
+    std::stable_sort(mergedLights.begin(), mergedLights.end(),
+                     [](const EditorEmissiveLight &a, const EditorEmissiveLight &b) {
+                         return a.info.area > b.info.area;
+                     });
+
+    const int32_t take =
+        std::min<int32_t>(int32_t(mergedLights.size()), std::min(maxPolys, budget));
+    for (int32_t t = 0; t < take; t++)
+    {
+        EditorEmissiveLight item = mergedLights[size_t(t)];
+        item.info.uniqueID = request.nextUniqueId != nullptr
+                                 ? ((*request.nextUniqueId)++)
+                                 : (kEditorFirstEmissiveLightUniqueID + outLights.size());
+        outLights.push_back(item);
+        budget--;
+    }
+}
+
 void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &request,
                                       std::vector<EditorEmissiveLight> &outLights)
 {
@@ -2443,11 +2539,10 @@ void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &reques
 
     const bool directionalMode =
         params.lightProjector || (emit.outerRad > 0.0f && emit.outerRad <= kDirectionalMaxOuterAngle);
-    std::vector<QrFloat3D> triPos(3);
-    std::vector<QrFloat2D> triUv(3);
-
     if (!directionalMode)
     {
+        std::vector<QrFloat3D> triPos(3);
+        std::vector<QrFloat2D> triUv(3);
         const int32_t take = std::min<int32_t>(int32_t(ranked.size()), std::min(maxPolys, budget));
         for (int32_t t = 0; t < take; t++)
         {
@@ -2459,54 +2554,7 @@ void BuildEditorDynamicMeshAreaLights(const EditorDynamicMeshDtalRequest &reques
     }
     else
     {
-        const size_t scanCount = std::min<size_t>(ranked.size(), 128u);
-        std::vector<EditorEmissiveLight> rawTris;
-        rawTris.reserve(scanCount);
-        EditorDynamicMeshDtalRequest scratchReq = request;
-        scratchReq.nextUniqueId = nullptr;
-        for (size_t t = 0; t < scanCount; t++)
-        {
-            const DynamicTriEmitParams localEmit{
-                scratchReq,     emit.colorPtr, emit.gain, emit.masked,
-                emit.innerRad,  emit.outerRad,
-            };
-            AppendDynamicMeshTriangleLight(localEmit, ranked[t], triPos, triUv, rawTris);
-        }
-
-        std::vector<BrushDtalCluster> clusters;
-        clusters.reserve(rawTris.size());
-        for (size_t i = 0; i < rawTris.size(); i++)
-        {
-            BrushDtalCluster c;
-            InitBrushDtalCluster(rawTris[i], 0, i, c);
-            clusters.push_back(std::move(c));
-        }
-        MergeDirectionalBrushClusters(request.emission, nullptr, nullptr, clusters);
-
-        std::vector<EditorEmissiveLight> mergedLights;
-        for (BrushDtalCluster &c : clusters)
-        {
-            if (c.active)
-            {
-                mergedLights.push_back(std::move(c.light));
-            }
-        }
-        std::stable_sort(mergedLights.begin(), mergedLights.end(),
-                         [](const EditorEmissiveLight &a, const EditorEmissiveLight &b) {
-                             return a.info.area > b.info.area;
-                         });
-
-        const int32_t take =
-            std::min<int32_t>(int32_t(mergedLights.size()), std::min(maxPolys, budget));
-        for (int32_t t = 0; t < take; t++)
-        {
-            EditorEmissiveLight &item = mergedLights[size_t(t)];
-            item.info.uniqueID = request.nextUniqueId != nullptr
-                                     ? ((*request.nextUniqueId)++)
-                                     : (kEditorFirstEmissiveLightUniqueID + outLights.size());
-            outLights.push_back(std::move(item));
-            budget--;
-        }
+        BuildMergedDirectionalDynamicLights(emit, ranked, maxPolys, budget, outLights);
     }
 
     if (request.budgetRemaining != nullptr)

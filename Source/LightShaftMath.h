@@ -267,6 +267,46 @@ inline bool ProjectorFrustumAt(float axialHeight, float radialDistance, float ma
     return true;
 }
 
+inline float EvaluateCornerMiterDistance(float u1, float u2, float n1n2Dot)
+{
+    const float c = std::clamp(n1n2Dot, -0.99f, 0.99f);
+    if (u2 - c * u1 <= 0.0f)
+    {
+        return u1;
+    }
+    if (u1 - c * u2 <= 0.0f)
+    {
+        return u2;
+    }
+    const float num = std::max(u1 * u1 + u2 * u2 - 2.0f * c * u1 * u2, 0.0f);
+    return std::sqrt(num / std::max(1.0f - c * c, 1.0e-4f));
+}
+
+inline void TrackNearestTwoPolygonEdges(float dist,
+                                        float nx,
+                                        float ny,
+                                        float &d1,
+                                        float &d2,
+                                        float n1[2],
+                                        float n2[2])
+{
+    if (dist < d1)
+    {
+        d2 = d1;
+        n2[0] = n1[0];
+        n2[1] = n1[1];
+        d1 = dist;
+        n1[0] = nx;
+        n1[1] = ny;
+    }
+    else if (dist < d2)
+    {
+        d2 = dist;
+        n2[0] = nx;
+        n2[1] = ny;
+    }
+}
+
 inline float EvaluateProjectedPolygonSoftness(const float (*poly2D)[2],
                                             int verts,
                                             float px,
@@ -281,10 +321,8 @@ inline float EvaluateProjectedPolygonSoftness(const float (*poly2D)[2],
     float minApothem = 1.0e30f;
     float d1 = 1.0e30f;
     float d2 = 1.0e30f;
-    float n1x = 0.0f;
-    float n1y = 0.0f;
-    float n2x = 0.0f;
-    float n2y = 0.0f;
+    float n1[2] = {};
+    float n2[2] = {};
 
     for (int i = 0; i < verts; i++)
     {
@@ -310,24 +348,8 @@ inline float EvaluateProjectedPolygonSoftness(const float (*poly2D)[2],
         }
 
         minApothem = std::min(minApothem, std::fabs(c0) * invLen);
-        const float nx = -ey * (orient * invLen);
-        const float ny = ex * (orient * invLen);
-
-        if (dist < d1)
-        {
-            d2 = d1;
-            n2x = n1x;
-            n2y = n1y;
-            d1 = dist;
-            n1x = nx;
-            n1y = ny;
-        }
-        else if (dist < d2)
-        {
-            d2 = dist;
-            n2x = nx;
-            n2y = ny;
-        }
+        TrackNearestTwoPolygonEdges(dist, -ey * (orient * invLen), ex * (orient * invLen),
+                                    d1, d2, n1, n2);
     }
 
     if (!(minApothem < 1.0e20f))
@@ -344,22 +366,8 @@ inline float EvaluateProjectedPolygonSoftness(const float (*poly2D)[2],
     float borderPenetration = std::max(featherWidth - d1, 0.0f);
     if (d1 < featherWidth && d2 < featherWidth)
     {
-        const float u1 = featherWidth - d1;
-        const float u2 = featherWidth - d2;
-        const float c = std::clamp(n1x * n2x + n1y * n2y, -0.99f, 0.99f);
-        if (u2 - c * u1 <= 0.0f)
-        {
-            borderPenetration = u1;
-        }
-        else if (u1 - c * u2 <= 0.0f)
-        {
-            borderPenetration = u2;
-        }
-        else
-        {
-            const float num = std::max(u1 * u1 + u2 * u2 - 2.0f * c * u1 * u2, 0.0f);
-            borderPenetration = std::sqrt(num / std::max(1.0f - c * c, 1.0e-4f));
-        }
+        borderPenetration = EvaluateCornerMiterDistance(
+            featherWidth - d1, featherWidth - d2, n1[0] * n2[0] + n1[1] * n2[1]);
     }
 
     const float t = std::clamp(1.0f - borderPenetration / featherWidth, 0.0f, 1.0f);

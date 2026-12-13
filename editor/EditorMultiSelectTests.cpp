@@ -11529,6 +11529,253 @@ void BuildCompoundDtalScene(const std::vector<EditorSurfaceFace> &faces, EditorS
     *outParams = &params;
 }
 
+bool VerifyCompoundCaseAConcave(const EditorRenderSettings &settings,
+                              const EditorDtalMaterialLookup &lookup,
+                              const std::array<QrFloat2D, 4> &unitUvs)
+{
+    const float nWall[3] = { 1.0f, 0.0f, 0.0f };
+    const float nCeil[3] = { 0.0f, 0.0f, -1.0f };
+    const EditorSurfaceFace fWall = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 8.0f } }, QrFloat3D{ { 0.0f, 4.0f, 8.0f } },
+          QrFloat3D{ { 0.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 0.0f, 10.0f } } },
+        unitUvs, nWall);
+    const EditorSurfaceFace fCeil = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 10.0f } }, QrFloat3D{ { 2.0f, 0.0f, 10.0f } },
+          QrFloat3D{ { 2.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 4.0f, 10.0f } } },
+        unitUvs, nCeil);
+
+    EditorScene scene;
+    EditorMaterialTable mats;
+    EditorMaterialParams *params = nullptr;
+    BuildCompoundDtalScene({ fWall, fCeil }, scene, mats, &params);
+    params->lightProjector = true;
+    params->lightFocus = 45.0f;
+
+    EditorDtalBuildResult out;
+    BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, out);
+    if (!Check(out.emissiveLights.size() == 1u,
+               "Case A: 90-deg concave corner in projector mode must merge into 1 light"))
+    {
+        return false;
+    }
+    const QrTexturedAreaLightUploadInfo &info = out.emissiveLights[0].info;
+    const float invSqrt2 = 1.0f / std::sqrt(2.0f);
+    if (!Check(Near(info.normal.data[0], invSqrt2, 1e-4f) &&
+                   Near(info.normal.data[1], 0.0f, 1e-4f) &&
+                   Near(info.normal.data[2], -invSqrt2, 1e-4f) &&
+                   Near(info.area, 16.0f, 1e-3f),
+               "Case A: merged corner must use 45-deg normal and combined area"))
+    {
+        return false;
+    }
+    for (int k = 0; k < info.numVerts; k++)
+    {
+        const float u = info.uvVerts[k].data[0];
+        const float v = info.uvVerts[k].data[1];
+        const float px = info.C.data[0] + info.A.data[0] * u + info.B.data[0] * v;
+        const float pz = info.C.data[2] + info.A.data[2] * u + info.B.data[2] * v;
+        if (!Check(px > 0.0f && pz < 10.0f,
+                   "Case A: concave merged emitter plane must stay inside room without wall/ceiling penetration"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyCompoundCaseBAndC(const EditorRenderSettings &settings,
+                             const EditorDtalMaterialLookup &lookup,
+                             const std::array<QrFloat2D, 4> &unitUvs)
+{
+    const float nSide[3] = { 1.0f, 0.0f, 0.0f };
+    const float nBottom[3] = { 0.0f, 0.0f, -1.0f };
+    const EditorSurfaceFace fBottom = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 8.0f } }, QrFloat3D{ { 2.0f, 0.0f, 8.0f } },
+          QrFloat3D{ { 2.0f, 4.0f, 8.0f } }, QrFloat3D{ { 0.0f, 4.0f, 8.0f } } },
+        unitUvs, nBottom);
+    const EditorSurfaceFace fSide = MakeRectDtalFace(
+        { QrFloat3D{ { 2.0f, 0.0f, 8.0f } }, QrFloat3D{ { 2.0f, 4.0f, 8.0f } },
+          QrFloat3D{ { 2.0f, 4.0f, 10.0f } }, QrFloat3D{ { 2.0f, 0.0f, 10.0f } } },
+        unitUvs, nSide);
+
+    EditorScene sceneB;
+    EditorMaterialTable matsB;
+    EditorMaterialParams *paramsB = nullptr;
+    BuildCompoundDtalScene({ fBottom, fSide }, sceneB, matsB, &paramsB);
+    paramsB->lightProjector = false;
+    paramsB->lightFocus = 45.0f;
+
+    EditorDtalBuildResult outB;
+    BuildEditorSceneEmissiveLights(sceneB, matsB, settings, lookup, outB);
+    if (!Check(outB.emissiveLights.size() == 1u,
+               "Case B: 90-deg convex corner with light_focus>0 must merge into 1 light"))
+    {
+        return false;
+    }
+    const QrTexturedAreaLightUploadInfo &infoB = outB.emissiveLights[0].info;
+    for (int k = 0; k < infoB.numVerts; k++)
+    {
+        const float u = infoB.uvVerts[k].data[0];
+        const float v = infoB.uvVerts[k].data[1];
+        const float px = infoB.C.data[0] + infoB.A.data[0] * u + infoB.B.data[0] * v;
+        const float pz = infoB.C.data[2] + infoB.A.data[2] * u + infoB.B.data[2] * v;
+        if (!Check(px - pz > -6.0f,
+                   "Case B: convex merged emitter plane must sit strictly in front of outer ridge"))
+        {
+            return false;
+        }
+    }
+
+    const float nZ[3] = { 0.0f, 0.0f, 1.0f };
+    const float nY[3] = { 0.0f, 1.0f, 0.0f };
+    const EditorSurfaceFace fLargeZ = MakeRectDtalFace(
+        { QrFloat3D{ { -8.0f, 0.0f, 0.0f } }, QrFloat3D{ { 0.0f, 0.0f, 0.0f } },
+          QrFloat3D{ { 0.0f, 8.0f, 0.0f } }, QrFloat3D{ { -8.0f, 8.0f, 0.0f } } },
+        unitUvs, nZ);
+    const EditorSurfaceFace fLargeX = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, -8.0f } }, QrFloat3D{ { 0.0f, 8.0f, -8.0f } },
+          QrFloat3D{ { 0.0f, 8.0f, 0.0f } }, QrFloat3D{ { 0.0f, 0.0f, 0.0f } } },
+        unitUvs, nSide);
+    const EditorSurfaceFace fSmallY = MakeRectDtalFace(
+        { QrFloat3D{ { -4.0f, 8.0f, -4.0f } }, QrFloat3D{ { 0.0f, 8.0f, -4.0f } },
+          QrFloat3D{ { 0.0f, 8.0f, 0.0f } }, QrFloat3D{ { -4.0f, 8.0f, 0.0f } } },
+        unitUvs, nY);
+
+    EditorScene sceneC;
+    EditorMaterialTable matsC;
+    EditorMaterialParams *paramsC = nullptr;
+    BuildCompoundDtalScene({ fLargeZ, fLargeX, fSmallY }, sceneC, matsC, &paramsC);
+    paramsC->lightProjector = true;
+
+    EditorDtalBuildResult outC;
+    BuildEditorSceneEmissiveLights(sceneC, matsC, settings, lookup, outC);
+    const float sumLen = std::sqrt(64.0f * 64.0f + 16.0f * 16.0f + 64.0f * 64.0f);
+    const bool okCount = outC.emissiveLights.size() == 1u;
+    const QrFloat3D n = okCount ? outC.emissiveLights[0].info.normal : QrFloat3D{};
+    return Check(okCount && Near(n.data[0], 64.0f / sumLen, 1e-4f) &&
+                     Near(n.data[1], 16.0f / sumLen, 1e-4f) &&
+                     Near(n.data[2], 64.0f / sumLen, 1e-4f),
+                 "Case C: area-weighted merged normal must weight large faces more than small face");
+}
+
+bool VerifyCompoundSplitsAndNonDir(const EditorRenderSettings &settings,
+                                   const EditorDtalMaterialLookup &lookup,
+                                   const std::array<QrFloat2D, 4> &unitUvs)
+{
+    const float nPosX[3] = { 1.0f, 0.0f, 0.0f };
+    const float nNegX[3] = { -1.0f, 0.0f, 0.0f };
+    const EditorSurfaceFace fA = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 0.0f } }, QrFloat3D{ { 0.0f, 4.0f, 0.0f } },
+          QrFloat3D{ { 0.0f, 4.0f, 4.0f } }, QrFloat3D{ { 0.0f, 0.0f, 4.0f } } },
+        unitUvs, nPosX);
+    const EditorSurfaceFace fB = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 0.0f } }, QrFloat3D{ { 0.0f, 0.0f, 4.0f } },
+          QrFloat3D{ { 0.0f, 4.0f, 4.0f } }, QrFloat3D{ { 0.0f, 4.0f, 0.0f } } },
+        unitUvs, nNegX);
+
+    EditorScene sceneD;
+    EditorMaterialTable matsD;
+    EditorMaterialParams *paramsD = nullptr;
+    BuildCompoundDtalScene({ fA, fB }, sceneD, matsD, &paramsD);
+    paramsD->lightProjector = true;
+    EditorDtalBuildResult outD;
+    BuildEditorSceneEmissiveLights(sceneD, matsD, settings, lookup, outD);
+    if (!Check(outD.emissiveLights.size() == 2u, "Case D: opposing 180-deg faces must stay separate"))
+    {
+        return false;
+    }
+
+    const float nUp[3] = { 0.0f, 0.0f, 1.0f };
+    const EditorSurfaceFace f1 = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 0.0f } }, QrFloat3D{ { 4.0f, 0.0f, 0.0f } },
+          QrFloat3D{ { 4.0f, 4.0f, 0.0f } }, QrFloat3D{ { 0.0f, 4.0f, 0.0f } } },
+        unitUvs, nUp);
+    const EditorSurfaceFace f2 = MakeRectDtalFace(
+        { QrFloat3D{ { 68.0f, 0.0f, 0.0f } }, QrFloat3D{ { 72.0f, 0.0f, 0.0f } },
+          QrFloat3D{ { 72.0f, 4.0f, 0.0f } }, QrFloat3D{ { 68.0f, 4.0f, 0.0f } } },
+        unitUvs, nUp);
+
+    EditorScene sceneE;
+    EditorMaterialTable matsE;
+    EditorMaterialParams *paramsE = nullptr;
+    BuildCompoundDtalScene({ f1, f2 }, sceneE, matsE, &paramsE);
+    paramsE->lightProjector = true;
+    EditorDtalBuildResult outE;
+    BuildEditorSceneEmissiveLights(sceneE, matsE, settings, lookup, outE);
+    if (!Check(outE.emissiveLights.size() == 2u, "Case E: separated coplanar fixtures must stay distinct"))
+    {
+        return false;
+    }
+
+    const float nCeil[3] = { 0.0f, 0.0f, -1.0f };
+    const EditorSurfaceFace fWall = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 8.0f } }, QrFloat3D{ { 0.0f, 4.0f, 8.0f } },
+          QrFloat3D{ { 0.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 0.0f, 10.0f } } },
+        unitUvs, nPosX);
+    const EditorSurfaceFace fCeil = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 10.0f } }, QrFloat3D{ { 2.0f, 0.0f, 10.0f } },
+          QrFloat3D{ { 2.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 4.0f, 10.0f } } },
+        unitUvs, nCeil);
+
+    EditorScene sceneF;
+    EditorMaterialTable matsF;
+    EditorMaterialParams *paramsF = nullptr;
+    BuildCompoundDtalScene({ fWall, fCeil }, sceneF, matsF, &paramsF);
+    EditorDtalBuildResult outF;
+    BuildEditorSceneEmissiveLights(sceneF, matsF, settings, lookup, outF);
+    return Check(outF.emissiveLights.size() == 2u,
+                 "Case F: non-directional DTAL must not forcibly merge 90-deg corner");
+}
+
+bool VerifyCompoundTiledUv(const EditorRenderSettings &settings,
+                           const EditorDtalMaterialLookup &lookup,
+                           const std::array<QrFloat2D, 4> &unitUvs)
+{
+    const float nWall[3] = { 1.0f, 0.0f, 0.0f };
+    const float nCeil[3] = { 0.0f, 0.0f, -1.0f };
+    const std::array<QrFloat2D, 4> uvsTile2 = {
+        QrFloat2D{ { 1.0f, 0.0f } },
+        QrFloat2D{ { 2.0f, 0.0f } },
+        QrFloat2D{ { 2.0f, 1.0f } },
+        QrFloat2D{ { 1.0f, 1.0f } },
+    };
+    const EditorSurfaceFace fWall = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 8.0f } }, QrFloat3D{ { 0.0f, 4.0f, 8.0f } },
+          QrFloat3D{ { 0.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 0.0f, 10.0f } } },
+        unitUvs, nWall);
+    const EditorSurfaceFace fCeil = MakeRectDtalFace(
+        { QrFloat3D{ { 0.0f, 0.0f, 10.0f } }, QrFloat3D{ { 2.0f, 0.0f, 10.0f } },
+          QrFloat3D{ { 2.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 4.0f, 10.0f } } },
+        uvsTile2, nCeil);
+
+    EditorScene scene;
+    EditorMaterialTable mats;
+    EditorMaterialParams *params = nullptr;
+    BuildCompoundDtalScene({ fWall, fCeil }, scene, mats, &params);
+    params->lightProjector = true;
+
+    EditorDtalBuildResult out;
+    BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, out);
+    if (!Check(out.emissiveLights.size() == 1u, "Case G: tiled angled corner must merge into 1 light"))
+    {
+        return false;
+    }
+    const QrTexturedAreaLightUploadInfo &info = out.emissiveLights[0].info;
+    float uMin = info.uvVerts[0].data[0];
+    float uMax = info.uvVerts[0].data[0];
+    float vMin = info.uvVerts[0].data[1];
+    float vMax = info.uvVerts[0].data[1];
+    for (int k = 1; k < info.numVerts; k++)
+    {
+        uMin = std::min(uMin, info.uvVerts[k].data[0]);
+        uMax = std::max(uMax, info.uvVerts[k].data[0]);
+        vMin = std::min(vMin, info.uvVerts[k].data[1]);
+        vMax = std::max(vMax, info.uvVerts[k].data[1]);
+    }
+    return Check((uMax - uMin) <= 1.05f && (vMax - vMin) <= 1.05f,
+                 "Case G: angled tiled UVs must normalize to single-tile span (<= 1.05)");
+}
+
 bool TestCompoundDtalDirectionalMerge()
 {
     EditorRenderSettings settings;
@@ -11542,271 +11789,10 @@ bool TestCompoundDtalDirectionalMerge()
         QrFloat2D{ { 0.0f, 1.0f } },
     };
 
-    // Case A: 90-deg concave corner in projector mode -> 1 light, 45-deg normal, zero wall penetration.
-    {
-        const float nWall[3] = { 1.0f, 0.0f, 0.0f };
-        const float nCeil[3] = { 0.0f, 0.0f, -1.0f };
-        const EditorSurfaceFace fWall = MakeRectDtalFace(
-            { QrFloat3D{ { 0.0f, 0.0f, 8.0f } }, QrFloat3D{ { 0.0f, 4.0f, 8.0f } },
-              QrFloat3D{ { 0.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 0.0f, 10.0f } } },
-            unitUvs, nWall);
-        const EditorSurfaceFace fCeil = MakeRectDtalFace(
-            { QrFloat3D{ { 0.0f, 0.0f, 10.0f } }, QrFloat3D{ { 2.0f, 0.0f, 10.0f } },
-              QrFloat3D{ { 2.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 4.0f, 10.0f } } },
-            unitUvs, nCeil);
-
-        EditorScene scene;
-        EditorMaterialTable mats;
-        EditorMaterialParams *params = nullptr;
-        BuildCompoundDtalScene({ fWall, fCeil }, scene, mats, &params);
-        params->lightProjector = true;
-        params->lightFocus = 45.0f;
-
-        EditorDtalBuildResult out;
-        BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, out);
-        if (!Check(out.emissiveLights.size() == 1u,
-                   "Case A: 90-deg concave corner in projector mode must merge into 1 light"))
-        {
-            return false;
-        }
-        const QrTexturedAreaLightUploadInfo &info = out.emissiveLights[0].info;
-        const float invSqrt2 = 1.0f / std::sqrt(2.0f);
-        if (!Check(Near(info.normal.data[0], invSqrt2, 1e-4f) &&
-                       Near(info.normal.data[1], 0.0f, 1e-4f) &&
-                       Near(info.normal.data[2], -invSqrt2, 1e-4f) &&
-                       Near(info.area, 16.0f, 1e-3f),
-                   "Case A: merged corner must use 45-deg normal and combined area"))
-        {
-            return false;
-        }
-        for (int k = 0; k < info.numVerts; k++)
-        {
-            const float u = info.uvVerts[k].data[0];
-            const float v = info.uvVerts[k].data[1];
-            const float px = info.C.data[0] + info.A.data[0] * u + info.B.data[0] * v;
-            const float pz = info.C.data[2] + info.A.data[2] * u + info.B.data[2] * v;
-            if (!Check(px > 0.0f && pz < 10.0f,
-                       "Case A: concave merged emitter plane must stay inside room without wall/ceiling penetration"))
-            {
-                return false;
-            }
-        }
-    }
-
-    // Case B: 90-deg convex protruding box with light_focus=45, light_projector=false -> 1 light in front of outer ridge.
-    {
-        const float nSide[3] = { 1.0f, 0.0f, 0.0f };
-        const float nBottom[3] = { 0.0f, 0.0f, -1.0f };
-        const EditorSurfaceFace fBottom = MakeRectDtalFace(
-            { QrFloat3D{ { 0.0f, 0.0f, 8.0f } }, QrFloat3D{ { 2.0f, 0.0f, 8.0f } },
-              QrFloat3D{ { 2.0f, 4.0f, 8.0f } }, QrFloat3D{ { 0.0f, 4.0f, 8.0f } } },
-            unitUvs, nBottom);
-        const EditorSurfaceFace fSide = MakeRectDtalFace(
-            { QrFloat3D{ { 2.0f, 0.0f, 8.0f } }, QrFloat3D{ { 2.0f, 4.0f, 8.0f } },
-              QrFloat3D{ { 2.0f, 4.0f, 10.0f } }, QrFloat3D{ { 2.0f, 0.0f, 10.0f } } },
-            unitUvs, nSide);
-
-        EditorScene scene;
-        EditorMaterialTable mats;
-        EditorMaterialParams *params = nullptr;
-        BuildCompoundDtalScene({ fBottom, fSide }, scene, mats, &params);
-        params->lightProjector = false;
-        params->lightFocus = 45.0f;
-
-        EditorDtalBuildResult out;
-        BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, out);
-        if (!Check(out.emissiveLights.size() == 1u,
-                   "Case B: 90-deg convex corner with light_focus>0 must merge into 1 light"))
-        {
-            return false;
-        }
-        const QrTexturedAreaLightUploadInfo &info = out.emissiveLights[0].info;
-        for (int k = 0; k < info.numVerts; k++)
-        {
-            const float u = info.uvVerts[k].data[0];
-            const float v = info.uvVerts[k].data[1];
-            const float px = info.C.data[0] + info.A.data[0] * u + info.B.data[0] * v;
-            const float pz = info.C.data[2] + info.A.data[2] * u + info.B.data[2] * v;
-            if (!Check(px - pz > -6.0f,
-                       "Case B: convex merged emitter plane must sit strictly in front of outer ridge"))
-            {
-                return false;
-            }
-        }
-    }
-
-    // Case C: Area-weighted normal across 2 large (area 64 each) + 1 small (area 16) adjacent faces.
-    {
-        const float nZ[3] = { 0.0f, 0.0f, 1.0f };
-        const float nX[3] = { 1.0f, 0.0f, 0.0f };
-        const float nY[3] = { 0.0f, 1.0f, 0.0f };
-        const EditorSurfaceFace fLargeZ = MakeRectDtalFace(
-            { QrFloat3D{ { -8.0f, 0.0f, 0.0f } }, QrFloat3D{ { 0.0f, 0.0f, 0.0f } },
-              QrFloat3D{ { 0.0f, 8.0f, 0.0f } }, QrFloat3D{ { -8.0f, 8.0f, 0.0f } } },
-            unitUvs, nZ);
-        const EditorSurfaceFace fLargeX = MakeRectDtalFace(
-            { QrFloat3D{ { 0.0f, 0.0f, -8.0f } }, QrFloat3D{ { 0.0f, 8.0f, -8.0f } },
-              QrFloat3D{ { 0.0f, 8.0f, 0.0f } }, QrFloat3D{ { 0.0f, 0.0f, 0.0f } } },
-            unitUvs, nX);
-        const EditorSurfaceFace fSmallY = MakeRectDtalFace(
-            { QrFloat3D{ { -4.0f, 8.0f, -4.0f } }, QrFloat3D{ { 0.0f, 8.0f, -4.0f } },
-              QrFloat3D{ { 0.0f, 8.0f, 0.0f } }, QrFloat3D{ { -4.0f, 8.0f, 0.0f } } },
-            unitUvs, nY);
-
-        EditorScene scene;
-        EditorMaterialTable mats;
-        EditorMaterialParams *params = nullptr;
-        BuildCompoundDtalScene({ fLargeZ, fLargeX, fSmallY }, scene, mats, &params);
-        params->lightProjector = true;
-
-        EditorDtalBuildResult out;
-        BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, out);
-        const float sumLen = std::sqrt(64.0f * 64.0f + 16.0f * 16.0f + 64.0f * 64.0f);
-        const bool okCount = out.emissiveLights.size() == 1u;
-        const QrFloat3D n = okCount ? out.emissiveLights[0].info.normal : QrFloat3D{};
-        if (!Check(okCount && Near(n.data[0], 64.0f / sumLen, 1e-4f) &&
-                       Near(n.data[1], 16.0f / sumLen, 1e-4f) &&
-                       Near(n.data[2], 64.0f / sumLen, 1e-4f),
-                   "Case C: area-weighted merged normal must weight large faces more than small face"))
-        {
-            return false;
-        }
-    }
-
-    // Case D: Opposing 180-deg faces stay split (2 lights).
-    {
-        const float nPosX[3] = { 1.0f, 0.0f, 0.0f };
-        const float nNegX[3] = { -1.0f, 0.0f, 0.0f };
-        const EditorSurfaceFace fA = MakeRectDtalFace(
-            { QrFloat3D{ { 0.0f, 0.0f, 0.0f } }, QrFloat3D{ { 0.0f, 4.0f, 0.0f } },
-              QrFloat3D{ { 0.0f, 4.0f, 4.0f } }, QrFloat3D{ { 0.0f, 0.0f, 4.0f } } },
-            unitUvs, nPosX);
-        const EditorSurfaceFace fB = MakeRectDtalFace(
-            { QrFloat3D{ { 0.0f, 0.0f, 0.0f } }, QrFloat3D{ { 0.0f, 0.0f, 4.0f } },
-              QrFloat3D{ { 0.0f, 4.0f, 4.0f } }, QrFloat3D{ { 0.0f, 4.0f, 0.0f } } },
-            unitUvs, nNegX);
-
-        EditorScene scene;
-        EditorMaterialTable mats;
-        EditorMaterialParams *params = nullptr;
-        BuildCompoundDtalScene({ fA, fB }, scene, mats, &params);
-        params->lightProjector = true;
-
-        EditorDtalBuildResult out;
-        BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, out);
-        if (!Check(out.emissiveLights.size() == 2u,
-                   "Case D: opposing 180-deg faces must stay separate"))
-        {
-            return false;
-        }
-    }
-
-    // Case E: Non-adjacent coplanar lamps 64 units apart stay split (2 lights).
-    {
-        const float nUp[3] = { 0.0f, 0.0f, 1.0f };
-        const EditorSurfaceFace f1 = MakeRectDtalFace(
-            { QrFloat3D{ { 0.0f, 0.0f, 0.0f } }, QrFloat3D{ { 4.0f, 0.0f, 0.0f } },
-              QrFloat3D{ { 4.0f, 4.0f, 0.0f } }, QrFloat3D{ { 0.0f, 4.0f, 0.0f } } },
-            unitUvs, nUp);
-        const EditorSurfaceFace f2 = MakeRectDtalFace(
-            { QrFloat3D{ { 68.0f, 0.0f, 0.0f } }, QrFloat3D{ { 72.0f, 0.0f, 0.0f } },
-              QrFloat3D{ { 72.0f, 4.0f, 0.0f } }, QrFloat3D{ { 68.0f, 4.0f, 0.0f } } },
-            unitUvs, nUp);
-
-        EditorScene scene;
-        EditorMaterialTable mats;
-        EditorMaterialParams *params = nullptr;
-        BuildCompoundDtalScene({ f1, f2 }, scene, mats, &params);
-        params->lightProjector = true;
-
-        EditorDtalBuildResult out;
-        BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, out);
-        if (!Check(out.emissiveLights.size() == 2u,
-                   "Case E: separated coplanar fixtures must stay distinct"))
-        {
-            return false;
-        }
-    }
-
-    // Case F: Non-directional mode (lightProjector=false, lightFocus=-1) keeps 90-deg corner split.
-    {
-        const float nWall[3] = { 1.0f, 0.0f, 0.0f };
-        const float nCeil[3] = { 0.0f, 0.0f, -1.0f };
-        const EditorSurfaceFace fWall = MakeRectDtalFace(
-            { QrFloat3D{ { 0.0f, 0.0f, 8.0f } }, QrFloat3D{ { 0.0f, 4.0f, 8.0f } },
-              QrFloat3D{ { 0.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 0.0f, 10.0f } } },
-            unitUvs, nWall);
-        const EditorSurfaceFace fCeil = MakeRectDtalFace(
-            { QrFloat3D{ { 0.0f, 0.0f, 10.0f } }, QrFloat3D{ { 2.0f, 0.0f, 10.0f } },
-              QrFloat3D{ { 2.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 4.0f, 10.0f } } },
-            unitUvs, nCeil);
-
-        EditorScene scene;
-        EditorMaterialTable mats;
-        EditorMaterialParams *params = nullptr;
-        BuildCompoundDtalScene({ fWall, fCeil }, scene, mats, &params);
-
-        EditorDtalBuildResult out;
-        BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, out);
-        if (!Check(out.emissiveLights.size() == 2u,
-                   "Case F: non-directional DTAL must not forcibly merge 90-deg corner"))
-        {
-            return false;
-        }
-    }
-
-    // Case G: Angled faces with tiled UVs [0,1] + [1,2] and no hasGlow normalize to single-tile UV span.
-    {
-        const float nWall[3] = { 1.0f, 0.0f, 0.0f };
-        const float nCeil[3] = { 0.0f, 0.0f, -1.0f };
-        const std::array<QrFloat2D, 4> uvsTile2 = {
-            QrFloat2D{ { 1.0f, 0.0f } },
-            QrFloat2D{ { 2.0f, 0.0f } },
-            QrFloat2D{ { 2.0f, 1.0f } },
-            QrFloat2D{ { 1.0f, 1.0f } },
-        };
-        const EditorSurfaceFace fWall = MakeRectDtalFace(
-            { QrFloat3D{ { 0.0f, 0.0f, 8.0f } }, QrFloat3D{ { 0.0f, 4.0f, 8.0f } },
-              QrFloat3D{ { 0.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 0.0f, 10.0f } } },
-            unitUvs, nWall);
-        const EditorSurfaceFace fCeil = MakeRectDtalFace(
-            { QrFloat3D{ { 0.0f, 0.0f, 10.0f } }, QrFloat3D{ { 2.0f, 0.0f, 10.0f } },
-              QrFloat3D{ { 2.0f, 4.0f, 10.0f } }, QrFloat3D{ { 0.0f, 4.0f, 10.0f } } },
-            uvsTile2, nCeil);
-
-        EditorScene scene;
-        EditorMaterialTable mats;
-        EditorMaterialParams *params = nullptr;
-        BuildCompoundDtalScene({ fWall, fCeil }, scene, mats, &params);
-        params->lightProjector = true;
-
-        EditorDtalBuildResult out;
-        BuildEditorSceneEmissiveLights(scene, mats, settings, lookup, out);
-        if (!Check(out.emissiveLights.size() == 1u,
-                   "Case G: tiled angled corner must merge into 1 light"))
-        {
-            return false;
-        }
-        const QrTexturedAreaLightUploadInfo &info = out.emissiveLights[0].info;
-        float uMin = info.uvVerts[0].data[0];
-        float uMax = info.uvVerts[0].data[0];
-        float vMin = info.uvVerts[0].data[1];
-        float vMax = info.uvVerts[0].data[1];
-        for (int k = 1; k < info.numVerts; k++)
-        {
-            uMin = std::min(uMin, info.uvVerts[k].data[0]);
-            uMax = std::max(uMax, info.uvVerts[k].data[0]);
-            vMin = std::min(vMin, info.uvVerts[k].data[1]);
-            vMax = std::max(vMax, info.uvVerts[k].data[1]);
-        }
-        if (!Check((uMax - uMin) <= 1.05f && (vMax - vMin) <= 1.05f,
-                   "Case G: angled tiled UVs must normalize to single-tile span (<= 1.05)"))
-        {
-            return false;
-        }
-    }
-
-    return true;
+    return VerifyCompoundCaseAConcave(settings, lookup, unitUvs) &&
+           VerifyCompoundCaseBAndC(settings, lookup, unitUvs) &&
+           VerifyCompoundSplitsAndNonDir(settings, lookup, unitUvs) &&
+           VerifyCompoundTiledUv(settings, lookup, unitUvs);
 }
 
 EditorSurface MakeEmissiveQuadSurface(const char *texName)
@@ -11929,6 +11915,29 @@ bool CheckMultiLightHeatHazeBatch(EditorLight &lightA, EditorLight &lightB)
                  "ApplyBatchLightHeatHaze* must update every selected light");
 }
 
+bool CheckPropagatedPeerProperties(const EditorLight &peer, const EditorLight &untouched)
+{
+    if (!peer.heatHaze || !peer.lightShafts || !peer.spot || peer.style != 4)
+    {
+        return false;
+    }
+    if (!Near(peer.heatHazeStrength, 2.25f, 1e-4f) ||
+        !Near(peer.heatHazeRadius, 1.35f, 1e-4f) ||
+        !Near(peer.heatHazeHeight, 3.1f, 1e-4f))
+    {
+        return false;
+    }
+    if (!Near(peer.lightShaftsPower, 4.0f, 1e-4f) ||
+        !Near(peer.lightShaftsDistance, 12.0f, 1e-4f) ||
+        !Near(peer.lightShaftsFalloff, 1.75f, 1e-4f) ||
+        !Near(peer.angleInner, 15.0f, 1e-4f) ||
+        !Near(peer.position[0], 128.0f, 1e-4f))
+    {
+        return false;
+    }
+    return !untouched.heatHaze && !untouched.lightShafts && !untouched.spot;
+}
+
 bool TestMapLightGroupEditAllProperties()
 {
     EditorScene scene;
@@ -11953,16 +11962,7 @@ bool TestMapLightGroupEditAllProperties()
     lights[0].style = 4;
 
     const size_t updated = PropagateMapLightClassEdit(scene, lights, 0u, before);
-    const bool peerOk = lights[1].heatHaze && Near(lights[1].heatHazeStrength, 2.25f, 1e-4f) &&
-                        Near(lights[1].heatHazeRadius, 1.35f, 1e-4f) &&
-                        Near(lights[1].heatHazeHeight, 3.1f, 1e-4f) &&
-                        lights[1].lightShafts && Near(lights[1].lightShaftsPower, 4.0f, 1e-4f) &&
-                        Near(lights[1].lightShaftsDistance, 12.0f, 1e-4f) &&
-                        Near(lights[1].lightShaftsFalloff, 1.75f, 1e-4f) &&
-                        lights[1].spot && Near(lights[1].angleInner, 15.0f, 1e-4f) &&
-                        lights[1].style == 4 && Near(lights[1].position[0], 128.0f, 1e-4f);
-    const bool otherUntouched = !lights[2].heatHaze && !lights[2].lightShafts && !lights[2].spot;
-    return Check(updated == 1u && peerOk && otherUntouched,
+    return Check(updated == 1u && CheckPropagatedPeerProperties(lights[1], lights[2]),
                  "PropagateMapLightClassEdit must propagate Heat Haze and Light Shafts to peers") &&
            CheckMultiLightHeatHazeBatch(lights[0], lights[2]);
 }

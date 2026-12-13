@@ -275,9 +275,7 @@ void EnsureVolumeFallbacksCleared(nvrhi::ICommandList *pCommandList,
                                   nvrhi::ITexture *volumeFallback,
                                   bool &volumeFallbackCleared,
                                   nvrhi::ITexture *noiseFallback,
-                                  bool &noiseFallbackCleared,
-                                  nvrhi::ITexture *depthBoundsFallback,
-                                  bool &depthBoundsFallbackCleared)
+                                  bool &noiseFallbackCleared)
 {
     if ((b.texture == volumeFallback || b.injection == volumeFallback) && !volumeFallbackCleared)
     {
@@ -296,7 +294,13 @@ void EnsureVolumeFallbacksCleared(nvrhi::ICommandList *pCommandList,
                                       nvrhi::ResourceStates::NonPixelShaderResource);
         noiseFallbackCleared = true;
     }
+}
 
+void EnsureDepthBoundsFallbackCleared(nvrhi::ICommandList *pCommandList,
+                                       const LightShaftVolumeBindings &b,
+                                       nvrhi::ITexture *depthBoundsFallback,
+                                       bool &depthBoundsFallbackCleared)
+{
     if (b.depthBounds == depthBoundsFallback && !depthBoundsFallbackCleared)
     {
         const float defaultBounds[2] = { 0.0f, 1e6f };
@@ -945,8 +949,9 @@ bool RhiRtGodRaysPass::PrepareLightShaftVolumeSet(Target &target, nvrhi::IComman
 
     EnsureVolumeFallbacksCleared(pCommandList, b,
                                  lightShaftVolumeFallback.Get(), lightShaftVolumeFallbackCleared,
-                                 smokeNoiseFallback.Get(), smokeNoiseFallbackCleared,
-                                 lightShaftDepthBoundsFallback.Get(), lightShaftDepthBoundsFallbackCleared);
+                                 smokeNoiseFallback.Get(), smokeNoiseFallbackCleared);
+    EnsureDepthBoundsFallbackCleared(pCommandList, b,
+                                     lightShaftDepthBoundsFallback.Get(), lightShaftDepthBoundsFallbackCleared);
 
     if (target.lightShaftVolumeSet != nullptr)
     {
