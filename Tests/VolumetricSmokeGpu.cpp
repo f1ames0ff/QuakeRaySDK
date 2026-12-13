@@ -1848,10 +1848,16 @@ void TestShadowMapStaticCache(const SmokeTestEnv &baseEnv, const char *pShaderDi
     float depthScale = 0.0f;
 
     auto renderOnce = [&]() {
+        qray::RhiShadowMapPass::RenderInputs inputs = {};
+        inputs.sunDirection = sunDir;
+        inputs.aabbMin = aabbMin;
+        inputs.aabbMax = aabbMax;
+        inputs.geometryBuffers = geomBufs;
+        inputs.instancedDraws = &instancedDraws;
+
         auto cmd = baseEnv.dev->createCommandList();
         cmd->open();
-        Require(shadowPass.Render(cmd, sunDir, aabbMin, aabbMax, nullptr, nullptr,
-                                  geomBufs, vp, &depthScale, &instancedDraws),
+        Require(shadowPass.Render(cmd, inputs, vp, &depthScale),
                 "ShadowMap Render failed");
         cmd->close();
         baseEnv.dev->executeCommandList(cmd);
