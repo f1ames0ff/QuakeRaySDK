@@ -846,6 +846,7 @@ VulkanDevice::VulkanDevice( const QrInstanceCreateInfo* info,
             nvrhiFrameSkeleton->SetGpuParticlePass(rhiGpuParticlePass.get());
             nvrhiFrameSkeleton->SetSurfaceStainPass(rhiSurfaceStainPass.get());
             nvrhiFrameSkeleton->SetLiquidWavePass(rhiLiquidWavePass.get());
+            nvrhiFrameSkeleton->SetFrameGeneration(amdFrameGeneration.get());
             swapchain->Subscribe(nvrhiFrameSkeleton);
 
             if (RhiSkyPass *skyPass = nvrhiFrameSkeleton->GetSkyPass())
@@ -906,6 +907,16 @@ VulkanDevice::~VulkanDevice()
     Destroy();
 }
 
+void VulkanDevice::DestroySwapchainAndFrameGeneration() noexcept
+{
+    if (amdFrameGeneration != nullptr)
+    {
+        amdFrameGeneration->DestroyFrameGenerationContext(false);
+    }
+    swapchain.reset();
+    amdFrameGeneration.reset();
+}
+
 void VulkanDevice::Destroy() noexcept
 {
     if (device != VK_NULL_HANDLE)
@@ -948,9 +959,9 @@ void VulkanDevice::Destroy() noexcept
 
     nvrhi.reset();
 
+    DestroySwapchainAndFrameGeneration();
     physDevice.reset();
     queues.reset();
-    swapchain.reset();
     cmdManager.reset();
     framebuffers.reset();
     tonemapping.reset();

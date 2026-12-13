@@ -2508,6 +2508,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
     bool resetWorldCaches = false;
     const bool resetHistory = ShouldResetHistory(sky, filterEnabledNow, resetWorldCaches);
     frameContext->BeginSlot(frameIndex, cpuProfiler);
+    BeginFrameGenerationFrame();
 
     nvrhi::ICommandList *commandList = frameContext->GetCommandList(frameIndex);
     assert(commandList != nullptr);
@@ -3065,7 +3066,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         if (rtComposePass != nullptr)
         {
             sceneRecording.Finish();
-            RecordComposeAndPost(commandList, frameIndex, sky, filterEnabled, resetHistory);
+            RecordComposeAndPost(commandList, pSwapchain, frameIndex, sky, filterEnabled, resetHistory);
         }
     }
 
@@ -3294,6 +3295,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         assert(submission.semaphoreToWait != VK_NULL_HANDLE);
         assert(submission.semaphoreToSignal != VK_NULL_HANDLE);
         slotCommitted = true;
+        EnsureFrameGenerationConfiguredForFrame(pSwapchain);
         frameContext->EndSlot(frameIndex, submission.semaphoreToWait, submission.semaphoreToSignal);
     }
     UpdateHistoryTracking(sky, filterEnabledNow);
@@ -3616,6 +3618,49 @@ void NvrhiFrameSkeleton::RecordProceduralSkyPasses(nvrhi::ICommandList *pCommand
     EndGpuPass(pCommandList, frameIndex, GPU_PASS_SKY);
 }
 
+void NvrhiFrameSkeleton::BeginFrameGenerationFrame()
+{
+    fgHudlessCapturedThisFrame = false;
+    fgConfiguredThisFrame = false;
+}
+
+void NvrhiFrameSkeleton::ConfigureFrameGenerationForFrame(const Swapchain *pSwapchain,
+                                                          bool interpolate,
+                                                          bool resetHistory)
+{
+    fgConfiguredThisFrame = true;
+    if (frameGeneration == nullptr || !frameGeneration->IsActive() ||
+        pSwapchain == nullptr || !pSwapchain->IsFrameGenerationActive())
+    {
+        return;
+    }
+
+    const bool willCaptureHudless =
+        interpolate && fgHudlessFramebuffers[fgHudlessSlot] != nullptr;
+    const QrHdrDisplayStatus hdrStatus = pSwapchain->GetHdrDisplayStatus();
+    FidelityFX::FrameGenerationConfigureParams fgCfg;
+    fgCfg.swapchain     = pSwapchain->GetHandle();
+    fgCfg.hudlessImage  = willCaptureHudless ? GetCurrentFgHudlessImage() : VK_NULL_HANDLE;
+    fgCfg.hudlessFormat = GetFgHudlessFormat();
+    fgCfg.width         = pSwapchain->GetWidth();
+    fgCfg.height        = pSwapchain->GetHeight();
+    fgCfg.interpolate   = interpolate;
+    fgCfg.reset         = resetHistory;
+    fgCfg.hdrActive     = hdrStatus.hdrActive != 0;
+    fgCfg.hdrScRgb      = (hdrStatus.activeMode == QR_HDR_DISPLAY_MODE_SCRGB);
+    fgCfg.minLuminance  = 0.0f;
+    fgCfg.maxLuminance  = hdrStatus.peakBrightnessNits;
+    frameGeneration->ConfigureForPresent(fgCfg);
+}
+
+void NvrhiFrameSkeleton::EnsureFrameGenerationConfiguredForFrame(const Swapchain *pSwapchain)
+{
+    if (!fgConfiguredThisFrame)
+    {
+        ConfigureFrameGenerationForFrame(pSwapchain, false, true);
+    }
+}
+
 void NvrhiFrameSkeleton::PrepareFrameGenerationInputs(nvrhi::ICommandList *commandList,
                                                       uint32_t frameIndex,
                                                       const SkyFrameInputs &sky,
@@ -3659,6 +3704,7 @@ void NvrhiFrameSkeleton::PrepareFrameGenerationInputs(nvrhi::ICommandList *comma
     fgPrep.cameraPosition[0] = uniform->invView[12];
     fgPrep.cameraPosition[1] = uniform->invView[13];
     fgPrep.cameraPosition[2] = uniform->invView[14];
+    commandList->commitBarriers();
     frameGeneration->PrepareFrame(fgPrep);
 }
 
@@ -3668,7 +3714,8 @@ void NvrhiFrameSkeleton::CaptureFrameGenerationHudless(nvrhi::ICommandList *comm
                                                        nvrhi::ITexture *hudlessAlbedo)
 {
     if (frameGeneration == nullptr || !frameGeneration->IsActive() || sky.renderUiOnly ||
-        fgHudlessFramebuffers[fgHudlessSlot] == nullptr || hudlessAlbedo == nullptr)
+        sky.disableFrameGeneration || fgHudlessFramebuffers[fgHudlessSlot] == nullptr ||
+        hudlessAlbedo == nullptr)
     {
         return;
     }
@@ -3700,6 +3747,7 @@ void NvrhiFrameSkeleton::CaptureFrameGenerationHudless(nvrhi::ICommandList *comm
     nvrhi::DrawArguments args;
     args.vertexCount = 3;
     commandList->draw(args);
+    fgHudlessCapturedThisFrame = true;
     commandList->setTextureState(hudlessTarget, nvrhi::AllSubresources,
                                  nvrhi::ResourceStates::ShaderResource);
     commandList->setTextureState(hudlessAlbedo, nvrhi::AllSubresources,
@@ -3708,6 +3756,7 @@ void NvrhiFrameSkeleton::CaptureFrameGenerationHudless(nvrhi::ICommandList *comm
 }
 
 void NvrhiFrameSkeleton::RecordComposeAndPost(nvrhi::ICommandList *commandList,
+                                              const Swapchain *pSwapchain,
                                               uint32_t frameIndex,
                                               const SkyFrameInputs &sky,
                                               bool filterEnabled,
@@ -3715,12 +3764,20 @@ void NvrhiFrameSkeleton::RecordComposeAndPost(nvrhi::ICommandList *commandList,
 {
     RecordComposePass(commandList, frameIndex, sky, filterEnabled);
     RecordUpscale(commandList, frameIndex, sky, resetHistory);
-    PrepareFrameGenerationInputs(commandList, frameIndex, sky, resetHistory);
+    const bool interpolateFg = !sky.renderUiOnly && !sky.disableFrameGeneration;
+    ConfigureFrameGenerationForFrame(pSwapchain, interpolateFg, resetHistory);
+    if (interpolateFg)
+    {
+        PrepareFrameGenerationInputs(commandList, frameIndex, sky, resetHistory);
+    }
     ResetPostEffectLastOutput(postEffectPass, frameIndex);
     RecordPostEffects(commandList, frameIndex, sky);
     nvrhi::ITexture *const composeOrPostTexture =
         ResolvePostOrComposeTexture(postEffectPass, rtComposePass, frameIndex);
-    CaptureFrameGenerationHudless(commandList, frameIndex, sky, composeOrPostTexture);
+    if (interpolateFg)
+    {
+        CaptureFrameGenerationHudless(commandList, frameIndex, sky, composeOrPostTexture);
+    }
     RenderUi(commandList, frameIndex, sky, composeOrPostTexture);
     RenderPostUi(commandList, frameIndex, sky);
 }

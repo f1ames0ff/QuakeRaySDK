@@ -23,12 +23,13 @@
 #include <vk/ffx_api_framegeneration_vk.h>
 
 #include "FfxApiLoader.h"
+#include "FfxSpirvLegalize.h"
 #include "Queues.h"
 #include "RenderResolutionHelper.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <mutex>
 
 #ifndef _WIN32
 static void OutputDebugStringA(const char *text)
@@ -50,40 +51,53 @@ const FfxApiFunctions *Ffx()
     return FfxApiLoader::Instance().Get();
 }
 
-// Per-queue mutexes for FFX worker threads (presenter / interpolation) so concurrent
-// vkQueueSubmit calls on the same VkQueue are externally synchronized per Vulkan spec.
-std::mutex g_gameQueueMutex;
-std::mutex g_presentQueueMutex;
-std::mutex g_asyncComputeQueueMutex;
-std::mutex g_imageAcquireQueueMutex;
-
-VkQueue g_gameQueueHandle = VK_NULL_HANDLE;
-VkQueue g_presentQueueHandle = VK_NULL_HANDLE;
-VkQueue g_asyncComputeQueueHandle = VK_NULL_HANDLE;
-VkQueue g_imageAcquireQueueHandle = VK_NULL_HANDLE;
-
-VkResult SubmitGameQueue(uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence)
+bool QueryIsMesaRadv(VkPhysicalDevice physDevice)
 {
-    std::lock_guard<std::mutex> lock(g_gameQueueMutex);
-    return vkQueueSubmit(g_gameQueueHandle, submitCount, pSubmits, fence);
+    if (physDevice == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
+    VkPhysicalDeviceProperties2 props2 = {};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    vkGetPhysicalDeviceProperties2(physDevice, &props2);
+    if (props2.properties.apiVersion < VK_API_VERSION_1_2)
+    {
+        return false;
+    }
+
+    VkPhysicalDeviceDriverProperties driverProps = {};
+    driverProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    props2.pNext = &driverProps;
+    vkGetPhysicalDeviceProperties2(physDevice, &props2);
+    return driverProps.driverID == VK_DRIVER_ID_MESA_RADV;
 }
 
-VkResult SubmitPresentQueue(uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence)
+VKAPI_ATTR VkResult VKAPI_CALL FfxRadvCreateShaderModule(VkDevice device,
+                                                         const VkShaderModuleCreateInfo *pCreateInfo,
+                                                         const VkAllocationCallbacks *pAllocator,
+                                                         VkShaderModule *pShaderModule)
 {
-    std::lock_guard<std::mutex> lock(g_presentQueueMutex);
-    return vkQueueSubmit(g_presentQueueHandle, submitCount, pSubmits, fence);
+    std::vector<uint32_t> patched;
+    if (pCreateInfo != nullptr && pCreateInfo->pCode != nullptr &&
+        (pCreateInfo->codeSize % sizeof(uint32_t)) == 0 &&
+        LegalizeHalfSampledImageSpirv(pCreateInfo->pCode, pCreateInfo->codeSize / sizeof(uint32_t), patched))
+    {
+        VkShaderModuleCreateInfo patchedInfo = *pCreateInfo;
+        patchedInfo.codeSize = patched.size() * sizeof(uint32_t);
+        patchedInfo.pCode = patched.data();
+        return vkCreateShaderModule(device, &patchedInfo, pAllocator, pShaderModule);
+    }
+    return vkCreateShaderModule(device, pCreateInfo, pAllocator, pShaderModule);
 }
 
-VkResult SubmitAsyncComputeQueue(uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence)
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FfxRadvDeviceProcAddr(VkDevice device, const char *pName)
 {
-    std::lock_guard<std::mutex> lock(g_asyncComputeQueueMutex);
-    return vkQueueSubmit(g_asyncComputeQueueHandle, submitCount, pSubmits, fence);
-}
-
-VkResult SubmitImageAcquireQueue(uint32_t submitCount, const VkSubmitInfo *pSubmits, VkFence fence)
-{
-    std::lock_guard<std::mutex> lock(g_imageAcquireQueueMutex);
-    return vkQueueSubmit(g_imageAcquireQueueHandle, submitCount, pSubmits, fence);
+    if (pName != nullptr && std::strcmp(pName, "vkCreateShaderModule") == 0)
+    {
+        return reinterpret_cast<PFN_vkVoidFunction>(&FfxRadvCreateShaderModule);
+    }
+    return vkGetDeviceProcAddr(device, pName);
 }
 
 FfxApiSurfaceFormat MapVkFormat(VkFormat fmt)
@@ -193,11 +207,12 @@ FrameGeneration::FrameGeneration(VkDevice device,
     , m_physDevice(physDevice)
     , m_queues(std::move(queues))
     , m_pUserPrint(pUserPrint)
+    , m_isMesaRadv(QueryIsMesaRadv(physDevice))
     , m_ffx(std::make_unique<FfxState>())
 {
     m_ffx->deviceContext.vkDevice = m_device;
     m_ffx->deviceContext.vkPhysicalDevice = m_physDevice;
-    m_ffx->deviceContext.vkDeviceProcAddr = vkGetDeviceProcAddr;
+    m_ffx->deviceContext.vkDeviceProcAddr = m_isMesaRadv ? FfxRadvDeviceProcAddr : vkGetDeviceProcAddr;
 }
 
 FrameGeneration::~FrameGeneration()
@@ -315,10 +330,6 @@ bool FrameGeneration::CreateSwapchainContext(const VkSwapchainCreateInfoKHR &cre
     }
 
     const FrameGenerationQueuePlan &plan = m_queues->GetFrameGenerationPlan();
-    g_gameQueueHandle         = m_queues->GetGraphics();
-    g_presentQueueHandle      = m_queues->GetFrameGenerationPresent();
-    g_asyncComputeQueueHandle = m_queues->GetFrameGenerationAsyncCompute();
-    g_imageAcquireQueueHandle = m_queues->GetFrameGenerationImageAcquire();
 
     FfxState &s = *m_ffx;
     s.scOverrideDesc = {};
@@ -341,10 +352,10 @@ bool FrameGeneration::CreateSwapchainContext(const VkSwapchainCreateInfoKHR &cre
     s.scDesc.allocator      = nullptr;
     s.scDesc.createInfo     = createInfo;
 
-    s.scDesc.gameQueue         = { g_gameQueueHandle, m_queues->GetIndexGraphics(), SubmitGameQueue };
-    s.scDesc.presentQueue      = { g_presentQueueHandle, plan.present.family, SubmitPresentQueue };
-    s.scDesc.asyncComputeQueue = { g_asyncComputeQueueHandle, plan.asyncCompute.family, SubmitAsyncComputeQueue };
-    s.scDesc.imageAcquireQueue = { g_imageAcquireQueueHandle, plan.imageAcquire.family, SubmitImageAcquireQueue };
+    s.scDesc.gameQueue         = { m_queues->GetGraphics(), m_queues->GetIndexGraphics(), nullptr };
+    s.scDesc.presentQueue      = { m_queues->GetFrameGenerationPresent(), plan.present.family, nullptr };
+    s.scDesc.asyncComputeQueue = { m_queues->GetFrameGenerationAsyncCompute(), plan.asyncCompute.family, nullptr };
+    s.scDesc.imageAcquireQueue = { m_queues->GetFrameGenerationImageAcquire(), plan.imageAcquire.family, nullptr };
 
     s.scDesc.header.pNext        = &s.scVersionDesc.header;
     s.scVersionDesc.header.pNext = &s.scOverrideDesc.header;
@@ -439,8 +450,14 @@ bool FrameGeneration::CreateFrameGenerationContext(const FrameGenerationContextC
         return false;
     }
 
-    m_activeContextConfig = config;
-    m_activeMode          = m_requestedInfo.mode;
+    m_activeContextConfig   = config;
+    m_activeMode            = m_requestedInfo.mode;
+    m_historyResetPending   = true;
+    m_lastFrameInterpolated = false;
+    m_activeDispatchFlags   = 0;
+    m_loggedConfigureError  = false;
+    m_loggedPrepareError    = false;
+    m_loggedDispatchError   = false;
 
     ffxQueryGetProviderVersion pv = {};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
@@ -481,7 +498,21 @@ bool FrameGeneration::EnsureFrameGenerationContext(const FrameGenerationContextC
         return false;
     }
 
-    return CreateFrameGenerationContext(config, fgVersions[idx].id, fgVersions[idx].name);
+    if (CreateFrameGenerationContext(config, fgVersions[idx].id, fgVersions[idx].name))
+    {
+        return true;
+    }
+
+    if (preferMl)
+    {
+        const int fallbackIdx = SelectFfxAnalyticalFallback(fgVersions);
+        if (fallbackIdx >= 0 && fallbackIdx != idx)
+        {
+            Log("Warning: FSR FG: ML frame generation failed, falling back to analytical provider");
+            return CreateFrameGenerationContext(config, fgVersions[fallbackIdx].id, fgVersions[fallbackIdx].name);
+        }
+    }
+    return false;
 }
 
 void FrameGeneration::PrepareFrame(const FrameGenerationPrepareParams &params)
@@ -493,6 +524,10 @@ void FrameGeneration::PrepareFrame(const FrameGenerationPrepareParams &params)
     }
 
     const ResolutionState &res = params.pRenderResolution->GetResolutionState();
+    if (res.renderWidth == 0 || res.renderHeight == 0)
+    {
+        return;
+    }
     InsertPrepareBarriers(params.cmd, params.frameIndex, *params.pFramebuffers, false);
 
     const auto [depthImg, depthView, depthFmt, depthSz] =
@@ -505,13 +540,15 @@ void FrameGeneration::PrepareFrame(const FrameGenerationPrepareParams &params)
     ffxDispatchDescFrameGenerationPrepareV2 prep = {};
     prep.header.type             = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
     prep.frameID                 = m_frameId;
-    prep.flags                   = 0;
+    prep.flags                   = m_activeDispatchFlags;
     prep.commandList             = params.cmd;
     prep.renderSize              = { res.renderWidth, res.renderHeight };
     prep.jitterOffset            = { -params.jitterOffset.data[0], -params.jitterOffset.data[1] };
     prep.motionVectorScale       = { static_cast<float>(res.renderWidth), static_cast<float>(res.renderHeight) };
-    prep.frameTimeDelta          = params.timeDelta * 1000.0f;
-    prep.reset                   = params.resetAccumulation;
+    prep.frameTimeDelta          = (std::isfinite(params.timeDelta) && params.timeDelta > 0.0f)
+        ? (params.timeDelta * 1000.0f)
+        : 16.667f;
+    prep.reset                   = params.resetAccumulation || m_historyResetPending;
     prep.cameraNear              = params.nearPlane;
     prep.cameraFar               = params.farPlane;
     prep.cameraFovAngleVertical  = params.fovVerticalRad;
@@ -524,7 +561,14 @@ void FrameGeneration::PrepareFrame(const FrameGenerationPrepareParams &params)
     std::memcpy(prep.cameraRight,    params.cameraRight,    sizeof(prep.cameraRight));
     std::memcpy(prep.cameraForward,  params.cameraForward,  sizeof(prep.cameraForward));
 
-    Ffx()->dispatch(&m_fgContext, &prep.header);
+    const ffxReturnCode_t r = Ffx()->dispatch(&m_fgContext, &prep.header);
+    if (r != FFX_API_RETURN_OK && !m_loggedPrepareError)
+    {
+        m_loggedPrepareError = true;
+        char buf[128];
+        snprintf(buf, sizeof(buf), "Warning: FSR FG: prepare dispatch failed (r=%u)", (unsigned)r);
+        Log(buf);
+    }
 
     InsertPrepareBarriers(params.cmd, params.frameIndex, *params.pFramebuffers, true);
 }
@@ -538,7 +582,7 @@ uint32_t FrameGeneration::FfxDispatchCallback(void *paramsVoid, void *userCtx)
         return FFX_API_RETURN_ERROR_PARAMETER;
     }
 
-    desc->reset = self->m_pendingReset;
+    desc->reset = desc->reset || self->m_pendingReset;
     if (self->m_activeContextConfig.hdrActive)
     {
         desc->backbufferTransferFunction = self->m_pendingHdrScRgb
@@ -554,7 +598,15 @@ uint32_t FrameGeneration::FfxDispatchCallback(void *paramsVoid, void *userCtx)
         desc->minMaxLuminance[1] = 100.0f;
     }
 
-    return Ffx()->dispatch(&self->m_fgContext, &desc->header);
+    const ffxReturnCode_t r = Ffx()->dispatch(&self->m_fgContext, &desc->header);
+    if (r != FFX_API_RETURN_OK && !self->m_loggedDispatchError)
+    {
+        self->m_loggedDispatchError = true;
+        char buf[128];
+        snprintf(buf, sizeof(buf), "Warning: FSR FG: frame generation dispatch failed (r=%u)", (unsigned)r);
+        self->Log(buf);
+    }
+    return r;
 }
 
 uint32_t FrameGeneration::FfxPresentCallback(void *paramsVoid, void *userCtx)
@@ -571,7 +623,8 @@ void FrameGeneration::ConfigureForPresent(const FrameGenerationConfigureParams &
         return;
     }
 
-    m_pendingReset        = params.reset;
+    const bool effectiveReset = params.reset || m_historyResetPending;
+    m_pendingReset        = effectiveReset;
     m_pendingHdrScRgb     = params.hdrScRgb;
     m_pendingMinLuminance = params.minLuminance;
     m_pendingMaxLuminance = params.maxLuminance;
@@ -585,6 +638,7 @@ void FrameGeneration::ConfigureForPresent(const FrameGenerationConfigureParams &
     {
         flags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES;
     }
+    m_activeDispatchFlags = flags;
 
     ffxConfigureDescFrameGeneration cfg = {};
     cfg.header.type                        = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
@@ -603,7 +657,24 @@ void FrameGeneration::ConfigureForPresent(const FrameGenerationConfigureParams &
     cfg.generationRect                     = { 0, 0, static_cast<int32_t>(params.width), static_cast<int32_t>(params.height) };
     cfg.frameID                            = m_frameId;
 
-    Ffx()->configure(&m_fgContext, &cfg.header);
+    m_lastFrameInterpolated = cfg.frameGenerationEnabled;
+    const ffxReturnCode_t r = Ffx()->configure(&m_fgContext, &cfg.header);
+    if (r != FFX_API_RETURN_OK && !m_loggedConfigureError)
+    {
+        m_loggedConfigureError = true;
+        char buf[128];
+        snprintf(buf, sizeof(buf), "Warning: FSR FG: configure failed (r=%u)", (unsigned)r);
+        Log(buf);
+    }
+}
+
+void FrameGeneration::AdvanceFrameId()
+{
+    if (!IsActive())
+    {
+        return;
+    }
+    m_historyResetPending = !m_lastFrameInterpolated;
     m_frameId++;
 }
 
@@ -635,6 +706,9 @@ void FrameGeneration::DestroyFrameGenerationContext(bool waitIdle)
     m_activeFgProviderName.clear();
     m_activeContextConfig = {};
     m_activeMode = QR_FRAME_GENERATION_MODE_OFF;
+    m_historyResetPending = true;
+    m_lastFrameInterpolated = false;
+    m_activeDispatchFlags = 0;
 }
 
 void FrameGeneration::DestroySwapchainContext(bool waitIdle)

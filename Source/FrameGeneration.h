@@ -143,6 +143,7 @@ public:
 
     void PrepareFrame(const FrameGenerationPrepareParams &params);
     void ConfigureForPresent(const FrameGenerationConfigureParams &params);
+    void AdvanceFrameId();
 
     void WaitForPresents();
     void DestroyFrameGenerationContext(bool waitIdle);
@@ -175,7 +176,14 @@ private:
     FrameGenerationContextConfig m_activeContextConfig;
     QrFrameGenerationMode   m_activeMode = QR_FRAME_GENERATION_MODE_OFF;
 
+    bool                    m_isMesaRadv = false;
     bool                    m_pendingReset = false;
+    bool                    m_historyResetPending = true;
+    bool                    m_lastFrameInterpolated = false;
+    uint32_t                m_activeDispatchFlags = 0;
+    bool                    m_loggedConfigureError = false;
+    bool                    m_loggedPrepareError = false;
+    bool                    m_loggedDispatchError = false;
     bool                    m_pendingHdrScRgb = false;
     float                   m_pendingMinLuminance = 0.0f;
     float                   m_pendingMaxLuminance = 1000.0f;

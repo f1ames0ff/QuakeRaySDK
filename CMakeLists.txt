@@ -107,6 +107,7 @@ set(renderer_SOURCES
     Source/QrException.cpp
     Source/DLSS.cpp
     Source/FfxApiLoader.cpp
+    Source/FfxSpirvLegalize.cpp
     Source/FrameGeneration.cpp
     Source/MlDeviceFeatures.cpp
     Source/HaltonSequence.cpp
@@ -308,7 +309,7 @@ if(QR_BUILD_TESTS)
     add_test(NAME qray_gpu_context_tests COMMAND qray_gpu_context_tests)
     set_tests_properties(qray_gpu_context_tests PROPERTIES TIMEOUT 30)
 
-    add_executable(qray_ffx_loader_tests Tests/FfxLoaderAndQueuesTests.cpp Source/FfxApiLoader.cpp)
+    add_executable(qray_ffx_loader_tests Tests/FfxLoaderAndQueuesTests.cpp Source/FfxApiLoader.cpp Source/FfxSpirvLegalize.cpp)
     target_compile_features(qray_ffx_loader_tests PRIVATE cxx_std_20)
     target_include_directories(qray_ffx_loader_tests SYSTEM PRIVATE ${QR_FFX_INCLUDE_DIRS})
     target_include_directories(qray_ffx_loader_tests PRIVATE Include Source ${Vulkan_INCLUDE_DIRS})

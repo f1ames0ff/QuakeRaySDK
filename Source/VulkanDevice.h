@@ -22,6 +22,7 @@
 
 #include <array>
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -481,7 +482,10 @@ private:
                                      QrDrawFramePostEffectsParams &outPostEffectParams,
                                      ScreenLiquids::FrameOutput &outStorage);
     void SyncFrameGenerationBeforeRender();
-    void ConfigureFrameGenerationAfterRender(const QrDrawFrameInfo &drawInfo);
+    bool PrepareScreenshotAndFgDisableFlag(const QrDrawFrameInfo &drawInfo);
+    std::function<bool()> ConfigureSwapchainAcquireForFrame(std::function<void()> acquireForSubmission);
+    void FinishFrameGenerationAfterPresent();
+    void DestroySwapchainAndFrameGeneration() noexcept;
 
     mutable std::mutex                      screenLiquidsMutex;
     ScreenLiquids                           screenLiquids;

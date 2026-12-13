@@ -17,10 +17,12 @@
 
 #include "FfxApiLoader.h"
 #include "FfxProviderSelection.h"
+#include "FfxSpirvLegalize.h"
 #include "FrameGenerationQueuePlan.h"
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -123,6 +125,201 @@ void TestQueuePlanning()
     }
 }
 
+void PushInst(std::vector<uint32_t> &words, uint16_t op, std::initializer_list<uint32_t> operands)
+{
+    const uint32_t wc = static_cast<uint32_t>(1u + operands.size());
+    words.push_back((wc << 16) | op);
+    words.insert(words.end(), operands.begin(), operands.end());
+}
+
+std::vector<std::vector<uint32_t>> DecodeInstructions(const std::vector<uint32_t> &words)
+{
+    std::vector<std::vector<uint32_t>> insts;
+    size_t i = 5u;
+    while (i < words.size())
+    {
+        const uint32_t wc = words[i] >> 16;
+        assert(wc > 0u && i + wc <= words.size());
+        insts.emplace_back(words.begin() + i, words.begin() + i + wc);
+        i += wc;
+    }
+    assert(i == words.size());
+    return insts;
+}
+
+std::vector<uint32_t> BuildPass151StyleSpirv()
+{
+    std::vector<uint32_t> spv = { 0x07230203u, 0x00010500u, 0u, 15u, 0u };
+    // IDs: 1=void, 2=fnTy, 3=half, 4=v4half, 5=imgHalf, 6=ptrImgHalf,
+    //      7=varImg, 8=fn, 9=lbl, 10=imgVal, 11=coord, 12=texelHalf,
+    //      13=ptrCoord, 14=varCoord
+    PushInst(spv, 19u, { 1u });
+    PushInst(spv, 33u, { 2u, 1u });
+    PushInst(spv, 22u, { 3u, 16u });
+    PushInst(spv, 23u, { 4u, 3u, 4u });
+    PushInst(spv, 25u, { 5u, 3u, 1u, 0u, 0u, 0u, 2u, 2u });
+    PushInst(spv, 32u, { 6u, 0u, 5u });
+    PushInst(spv, 59u, { 6u, 7u, 0u });
+    PushInst(spv, 54u, { 1u, 8u, 0u, 2u });
+    PushInst(spv, 248u, { 9u });
+    PushInst(spv, 61u, { 5u, 10u, 7u });
+    PushInst(spv, 1u, { 4u, 11u });
+    PushInst(spv, 1u, { 4u, 12u });
+    PushInst(spv, 99u, { 10u, 11u, 12u });
+    PushInst(spv, 253u, {});
+    PushInst(spv, 56u, {});
+    return spv;
+}
+
+std::vector<uint32_t> BuildPass152StyleSpirv()
+{
+    std::vector<uint32_t> spv = { 0x07230203u, 0x00010500u, 0u, 30u, 0u };
+    // Colliding %float (id=2) and %half (id=3) sampled images + sampledImg + ptr
+    PushInst(spv, 5u, { 12u, 0x74736574u });
+    PushInst(spv, 71u, { 14u, 34u, 0u });
+    PushInst(spv, 19u, { 1u });
+    PushInst(spv, 33u, { 20u, 1u });
+    PushInst(spv, 22u, { 2u, 32u });
+    PushInst(spv, 22u, { 3u, 16u });
+    PushInst(spv, 23u, { 4u, 2u, 4u });
+    PushInst(spv, 23u, { 5u, 3u, 4u });
+    PushInst(spv, 25u, { 10u, 2u, 1u, 0u, 0u, 0u, 1u, 0u });
+    PushInst(spv, 27u, { 11u, 10u });
+    PushInst(spv, 25u, { 12u, 3u, 1u, 0u, 0u, 0u, 1u, 0u });
+    PushInst(spv, 27u, { 13u, 12u });
+    PushInst(spv, 32u, { 14u, 0u, 13u });
+    PushInst(spv, 59u, { 14u, 15u, 0u });
+    PushInst(spv, 32u, { 16u, 0u, 11u });
+    PushInst(spv, 54u, { 1u, 21u, 0u, 20u });
+    PushInst(spv, 248u, { 22u });
+    PushInst(spv, 61u, { 13u, 23u, 15u });
+    PushInst(spv, 1u, { 4u, 24u });
+    PushInst(spv, 1u, { 2u, 25u });
+    PushInst(spv, 88u, { 5u, 26u, 23u, 24u, 2u, 25u });
+    PushInst(spv, 253u, {});
+    PushInst(spv, 56u, {});
+    return spv;
+}
+
+void TestSpirvHalfImageLegalizerInvalidAndNoOp()
+{
+    std::vector<uint32_t> out;
+    assert(!LegalizeHalfSampledImageSpirv(nullptr, 0u, out));
+    const std::vector<uint32_t> shortInput = { 0x07230203u, 0u, 0u };
+    assert(!LegalizeHalfSampledImageSpirv(shortInput.data(), shortInput.size(), out));
+    const std::vector<uint32_t> badMagic = { 0xDEADBEEFu, 0u, 0u, 5u, 0u };
+    assert(!LegalizeHalfSampledImageSpirv(badMagic.data(), badMagic.size(), out));
+
+    std::vector<uint32_t> floatOnly = { 0x07230203u, 0x00010500u, 0u, 4u, 0u };
+    PushInst(floatOnly, 22u, { 1u, 32u });
+    PushInst(floatOnly, 25u, { 2u, 1u, 1u, 0u, 0u, 0u, 2u, 2u });
+    assert(!LegalizeHalfSampledImageSpirv(floatOnly.data(), floatOnly.size(), out));
+}
+
+void TestSpirvHalfImageLegalizerStorageWrite()
+{
+    const std::vector<uint32_t> spv = BuildPass151StyleSpirv();
+    std::vector<uint32_t> out;
+    assert(LegalizeHalfSampledImageSpirv(spv.data(), spv.size(), out));
+    assert(out[3] > spv[3]);
+
+    const auto insts = DecodeInstructions(out);
+    uint32_t floatId = 0u;
+    uint32_t v4floatId = 0u;
+    uint32_t patchedImgSampledTy = 0u;
+    uint32_t fconvertDstId = 0u;
+    uint32_t imageWriteTexel = 0u;
+
+    for (const auto &inst : insts)
+    {
+        const uint16_t op = static_cast<uint16_t>(inst[0] & 0xFFFFu);
+        if (op == 22u && inst[2] == 32u)
+        {
+            floatId = inst[1];
+        }
+        else if (op == 23u && inst[2] == floatId && inst[3] == 4u)
+        {
+            v4floatId = inst[1];
+        }
+        else if (op == 25u && inst[1] == 5u)
+        {
+            patchedImgSampledTy = inst[2];
+        }
+        else if (op == 115u)
+        {
+            assert(inst[3] == 12u);
+            fconvertDstId = inst[2];
+        }
+        else if (op == 99u)
+        {
+            imageWriteTexel = inst[3];
+        }
+    }
+    assert(floatId >= 15u);
+    assert(v4floatId >= 15u);
+    assert(patchedImgSampledTy == floatId);
+    assert(fconvertDstId >= 15u);
+    assert(imageWriteTexel == fconvertDstId);
+}
+
+bool MatchesOpcodeAndOperands(const std::vector<uint32_t> &inst, uint16_t op, uint32_t w1, uint32_t w2)
+{
+    return (inst[0] & 0xFFFFu) == op && inst.size() >= 3u && inst[1] == w1 && inst[2] == w2;
+}
+
+void AssertRemovedIdsDropped(const std::vector<uint32_t> &inst)
+{
+    assert(!MatchesOpcodeAndOperands(inst, 5u, 12u, inst.size() >= 3u ? inst[2] : 0u));
+    assert(!MatchesOpcodeAndOperands(inst, 71u, 14u, inst.size() >= 3u ? inst[2] : 0u));
+    assert(!MatchesOpcodeAndOperands(inst, 25u, 12u, inst.size() >= 3u ? inst[2] : 0u));
+    assert(!MatchesOpcodeAndOperands(inst, 27u, 13u, inst.size() >= 3u ? inst[2] : 0u));
+    assert(!MatchesOpcodeAndOperands(inst, 32u, 14u, inst.size() >= 3u ? inst[2] : 0u));
+}
+
+void TestSpirvHalfImageLegalizerSampleDedup()
+{
+    const std::vector<uint32_t> spv = BuildPass152StyleSpirv();
+    std::vector<uint32_t> out;
+    assert(LegalizeHalfSampledImageSpirv(spv.data(), spv.size(), out));
+    assert(out[3] == spv[3] + 1u);
+
+    const auto insts = DecodeInstructions(out);
+    bool hasVar14WithPtr16 = false;
+    bool hasLoadWithSampled11 = false;
+    uint32_t sampleIdx = 0u;
+    uint32_t sampleDstId = 0u;
+    uint32_t fconvertIdx = 0u;
+    uint32_t idx = 0u;
+
+    for (const auto &inst : insts)
+    {
+        AssertRemovedIdsDropped(inst);
+        const uint16_t op = static_cast<uint16_t>(inst[0] & 0xFFFFu);
+        hasVar14WithPtr16 = hasVar14WithPtr16 || MatchesOpcodeAndOperands(inst, 59u, 16u, 15u);
+        hasLoadWithSampled11 = hasLoadWithSampled11 || MatchesOpcodeAndOperands(inst, 61u, 11u, 23u);
+        if (op == 88u)
+        {
+            assert(inst[1] == 4u && inst[2] != 26u);
+            sampleIdx = idx;
+            sampleDstId = inst[2];
+        }
+        else if (op == 115u)
+        {
+            assert(inst[1] == 5u && inst[2] == 26u && inst[3] == sampleDstId);
+            fconvertIdx = idx;
+        }
+        idx++;
+    }
+    assert(hasVar14WithPtr16 && hasLoadWithSampled11 && fconvertIdx == sampleIdx + 1u);
+}
+
+void TestSpirvHalfImageLegalizer()
+{
+    TestSpirvHalfImageLegalizerInvalidAndNoOp();
+    TestSpirvHalfImageLegalizerStorageWrite();
+    TestSpirvHalfImageLegalizerSampleDedup();
+}
+
 }
 
 int main()
@@ -130,6 +327,7 @@ int main()
     TestLoaderCandidateOrder();
     TestProviderSelection();
     TestQueuePlanning();
+    TestSpirvHalfImageLegalizer();
     std::cout << "qray_ffx_loader_tests: PASS\n";
     return 0;
 }

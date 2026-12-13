@@ -2431,28 +2431,44 @@ void VulkanDevice::SyncFrameGenerationBeforeRender()
     amdFrameGeneration->EnsureFrameGenerationContext(fgConfig);
 }
 
-void VulkanDevice::ConfigureFrameGenerationAfterRender(const QrDrawFrameInfo &drawInfo)
+bool VulkanDevice::PrepareScreenshotAndFgDisableFlag(const QrDrawFrameInfo &drawInfo)
+{
+    const bool hasPendingScreenshot = !pendingScreenshotPath.empty();
+    if (hasPendingScreenshot)
+    {
+        nvrhiFrameSkeleton->RequestScreenshot(pendingScreenshotPath);
+        pendingScreenshotPath.clear();
+    }
+    return (drawInfo.renderUiOnly != 0) || hasPendingScreenshot;
+}
+
+std::function<bool()> VulkanDevice::ConfigureSwapchainAcquireForFrame(std::function<void()> acquireForSubmission)
+{
+    const bool eagerForFg =
+        (swapchain != nullptr && swapchain->IsFrameGenerationActive()) ||
+        (amdFrameGeneration != nullptr && amdFrameGeneration->WantsEnabled());
+    if (eagerForFg)
+    {
+        acquireForSubmission();
+        return {};
+    }
+    return [acquire = std::move(acquireForSubmission)] {
+        acquire();
+        return true;
+    };
+}
+
+void VulkanDevice::FinishFrameGenerationAfterPresent()
 {
     if (amdFrameGeneration == nullptr || swapchain == nullptr || !swapchain->IsFrameGenerationActive())
     {
         return;
     }
-
-    const QrHdrDisplayStatus hdrStatus = swapchain->GetHdrDisplayStatus();
-    FidelityFX::FrameGenerationConfigureParams fgCfg;
-    fgCfg.swapchain     = swapchain->GetHandle();
-    fgCfg.hudlessImage  = nvrhiFrameSkeleton->GetCurrentFgHudlessImage();
-    fgCfg.hudlessFormat = nvrhiFrameSkeleton->GetFgHudlessFormat();
-    fgCfg.width         = swapchain->GetWidth();
-    fgCfg.height        = swapchain->GetHeight();
-    fgCfg.interpolate   = !drawInfo.renderUiOnly && pendingScreenshotPath.empty();
-    fgCfg.reset         = false;
-    fgCfg.hdrActive     = hdrStatus.hdrActive != 0;
-    fgCfg.hdrScRgb      = (hdrStatus.activeMode == QR_HDR_DISPLAY_MODE_SCRGB);
-    fgCfg.minLuminance  = 0.0f;
-    fgCfg.maxLuminance  = hdrStatus.peakBrightnessNits;
-    amdFrameGeneration->ConfigureForPresent(fgCfg);
-    nvrhiFrameSkeleton->AdvanceFgHudlessSlot();
+    amdFrameGeneration->AdvanceFrameId();
+    if (nvrhiFrameSkeleton != nullptr && nvrhiFrameSkeleton->DidCaptureFgHudless())
+    {
+        nvrhiFrameSkeleton->AdvanceFgHudlessSlot();
+    }
 }
 
 bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
@@ -2624,11 +2640,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         PopulateProceduralSkyCosmicUniform({}, {}, SKY_TYPE_COLOR, true, uniform->GetData());
     }
 
-    if (!pendingScreenshotPath.empty())
-    {
-        nvrhiFrameSkeleton->RequestScreenshot(pendingScreenshotPath);
-        pendingScreenshotPath.clear();
-    }
+    sky.disableFrameGeneration = PrepareScreenshotAndFgDisableFlag(drawInfo);
 
     FrameSubmissionSynchronization submission;
     const auto acquireForSubmission = [&] {
@@ -2688,10 +2700,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     }
     else
     {
-        sky.acquireSwapchainForPresent = [&acquireForSubmission] {
-            acquireForSubmission();
-            return true;
-        };
+        sky.acquireSwapchainForPresent = ConfigureSwapchainAcquireForFrame(acquireForSubmission);
     }
 
     SyncFrameGenerationBeforeRender();
@@ -2711,8 +2720,6 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         scene->ConsumeStaticSubmittedFlag();
     }
 
-    ConfigureFrameGenerationAfterRender(drawInfo);
-
     {
         CpuProfileScope present(cpuProfiler, QR_CPU_PASS_PRESENT);
         const SwapchainPresentTimings presentTimings =
@@ -2723,6 +2730,7 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
         }
     }
 
+    FinishFrameGenerationAfterPresent();
     frameId++;
     return true;
 }

@@ -117,6 +117,7 @@ public:
     void SetFrameGeneration(FidelityFX::FrameGeneration *pFg) { frameGeneration = pFg; }
     VkImage GetCurrentFgHudlessImage() const { return fgHudlessVkImages[fgHudlessSlot]; }
     VkFormat GetFgHudlessFormat() const { return fgHudlessVkFormat; }
+    bool DidCaptureFgHudless() const { return fgHudlessCapturedThisFrame; }
     void AdvanceFgHudlessSlot() { fgHudlessSlot = (fgHudlessSlot + 1) & 3u; }
     using PrintFunction = std::function<void(const char *)>;
 
@@ -249,6 +250,7 @@ public:
         uint64_t rasterParticlePointCopyBytes = 0;
         bool disableRasterization = false;
         bool renderUiOnly = false;
+        bool disableFrameGeneration = false;
         CpuFrameProfiler *cpuProfiler = nullptr;
         std::function<bool()> acquireSwapchainForPresent;
         std::function<void(QrayGpuFramePhase, nvrhi::ICommandList *, nvrhi::ITexture *,
@@ -673,6 +675,7 @@ private:
     void InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverlayList, uint32_t frameIndex,
                                     const SkyFrameInputs &sky, bool hasLegacySmoke);
     void RecordComposeAndPost(nvrhi::ICommandList *commandList,
+                              const Swapchain *pSwapchain,
                               uint32_t frameIndex,
                               const SkyFrameInputs &sky,
                               bool filterEnabled,
@@ -1087,6 +1090,11 @@ private:
                                    uint32_t frameIndex,
                                    const ShGlobalUniform *pUniform,
                                    const SkyFrameInputs &sky);
+    void BeginFrameGenerationFrame();
+    void ConfigureFrameGenerationForFrame(const Swapchain *pSwapchain,
+                                          bool interpolate,
+                                          bool resetHistory);
+    void EnsureFrameGenerationConfiguredForFrame(const Swapchain *pSwapchain);
     void PrepareFrameGenerationInputs(nvrhi::ICommandList *commandList,
                                       uint32_t frameIndex,
                                       const SkyFrameInputs &sky,
@@ -1144,6 +1152,8 @@ private:
     VkImage fgHudlessVkImages[4] = {};
     VkFormat fgHudlessVkFormat = VK_FORMAT_UNDEFINED;
     uint32_t fgHudlessSlot = 0;
+    bool fgHudlessCapturedThisFrame = false;
+    bool fgConfiguredThisFrame = false;
     std::vector<nvrhi::FramebufferHandle> swapchainFramebuffers;
 
     // Set when the pass cannot be used at all: the caller then has to keep the
