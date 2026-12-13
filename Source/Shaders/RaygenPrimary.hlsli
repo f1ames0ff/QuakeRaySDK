@@ -50,6 +50,7 @@
 #ifndef RAYGEN_PRIMARY_ENTRY_ATTR
     #define RAYGEN_PRIMARY_ENTRY_ATTR [shader("raygeneration")]
     #define DESC_SET_LIQUID_WAVES 13
+    #define DESC_SET_OCCLUDER_DEPTH 14
 #endif
 
 #include "ShaderCommonHLSLFunc.hlsli"
@@ -61,6 +62,24 @@
 #include "GlassPaint.hlsli"
 #include "SurfaceStains.hlsli"
 #include "LiquidWaves.hlsli"
+
+#if defined(DESC_SET_OCCLUDER_DEPTH)
+[[vk::binding(0, DESC_SET_OCCLUDER_DEPTH), vk::image_format("r32f")]] RWTexture2D<float> g_occluderDepth;
+#endif
+
+float q2ComputePayloadHitDistance(const ShPayload pl, const float3 rayOrigin)
+{
+    int instanceId, instCustomIndex;
+    int geomIndex, primIndex;
+    unpackInstanceIdAndCustomIndex(pl.instIdAndIndex, instanceId, instCustomIndex);
+    unpackGeometryAndPrimitiveIndex(pl.geomAndPrimIndex, geomIndex, primIndex);
+
+    const int globalGeometryIndex = getGeometryIndex(instanceId, instCustomIndex, geomIndex);
+    const float3x3 positions = getOnlyCurPositions(globalGeometryIndex, instCustomIndex, primIndex);
+    const float3 baryCoords = float3(1.0f - pl.baryCoords.x - pl.baryCoords.y, pl.baryCoords.x, pl.baryCoords.y);
+    const float3 hitPos = mul(positions, baryCoords);
+    return length(hitPos - rayOrigin);
+}
 
 #if defined(DESC_SET_LIQUID_WAVES)
 void applyLavaLiquidWaves(inout ShHitInfo h, const float footprint)
@@ -500,6 +519,12 @@ void main()
         }
 
         storeSky(pix, cameraRayDir, globalUniform.skyType != SKY_TYPE_RASTERIZED_GEOMETRY, throughput, globalUniform.rayLength * 2.0, q2FogAccum);
+#if defined(DESC_SET_OCCLUDER_DEPTH)
+        const float occDist = (q2ClassifyPayloadHit(primaryPayload) == 2u)
+            ? q2ComputePayloadHitDistance(primaryPayload, cameraOrigin)
+            : (globalUniform.rayLength * 2.0);
+        g_occluderDepth[regularPix] = occDist;
+#endif
         if (primaryPayload.glassFilter.z != 0.0)
         {
             framebufQ2GlassFilter[pix] = float4(primaryPayload.glassTint, 1.0 + primaryPayload.glassFilter.x);
@@ -518,6 +543,9 @@ void main()
     uint emissionBlendCode;
     float pomRayDist = 0.0;
     ShHitInfo h = getHitInfoPrimaryRay(primaryPayload, cameraOrigin, cameraRayDirAX, cameraRayDirAY, motionCurToPrev, motionDepthLinearCurToPrev, gradDepth, firstHitDepthNDC, firstHitDepthLinear, screenEmission, emissionBlendCode, pomRayDist);
+#if defined(DESC_SET_OCCLUDER_DEPTH)
+    g_occluderDepth[regularPix] = firstHitDepthLinear;
+#endif
     {
         const float stainLod = clamp(log2(max(firstHitDepthLinear * globalUniform.cameraRayConeSpreadAngle, 1e-4) * float(SURFACE_STAIN_TILE_INTERIOR)), 0.0, 2.0);
         float3 stainEmis;
@@ -1587,18 +1615,22 @@ void main()
 
         if (!doesPayloadContainHitInfo(currentPayload))
         {
+            const bool hitSkyBrush = (q2ClassifyPayloadHit(currentPayload) == 2u);
+            const float skySegDist = hitSkyBrush
+                ? q2ComputePayloadHitDistance(currentPayload, rayOrigin)
+                : (globalUniform.rayLength * 2.0);
             const float skyLod = primaryIsGlass && globalUniform.glassBlur == 0u ? 0.0 : h.roughness * (SKY_MIP_COUNT - 1.0);
             const float3 env = getSkyVisibleFiltered(rayDir, skyLod);
             const bool smokeUseParticleLayer =
                 globalUniform.glassParticles != 0u && globalUniform.glassBlur == 0u &&
                 (primaryIsGlass || primaryIsWater);
-            q2BlendVolumetricSmoke(rayOrigin, rayDir, globalUniform.rayLength * 2.0, throughput,
+            q2BlendVolumetricSmoke(rayOrigin, rayDir, skySegDist, throughput,
                                    smokeUseParticleLayer, q2Transparent, pix);
             q2Transparent = q2AlphaBlendPremultiplied(float4(env * throughput, 1.0), q2Transparent);
 
             /* The segment leaves the pane and reaches the sky: the frame's particle stand-ins
                are the only thing between the two. */
-            q2BlendParticleProxies(rayOrigin, rayDir, globalUniform.rayLength * 2.0, throughput, pix);
+            q2BlendParticleProxies(rayOrigin, rayDir, skySegDist, throughput, pix);
 
             uint4 q2SegFog1, q2SegFog2;
             q2FindFogVolumes(rayOrigin, rayDir, 0.0, 25000.0, q2SegFog1, q2SegFog2);
@@ -1610,6 +1642,13 @@ void main()
                 const int2 pairPix = int2(refrPix.x + (refrPix.x % 2 == 0 ? 1 : -1), refrPix.y);
                 framebufDepthNdc[refrPix] = (float4)1.0;
                 framebufDepthNdc[pairPix] = (float4)1.0;
+#if defined(DESC_SET_OCCLUDER_DEPTH)
+                const float occDist = hitSkyBrush
+                    ? (fullPathLength + skySegDist)
+                    : (globalUniform.rayLength * 2.0);
+                g_occluderDepth[refrPix] = occDist;
+                g_occluderDepth[pairPix] = occDist;
+#endif
             }
 
             storeSky(pix, rayDir, true, throughput, wasSplit, q2FogAccum, false);
@@ -1710,6 +1749,10 @@ void main()
         const int2 pairPix = int2(refrPix.x + (refrPix.x % 2 == 0 ? 1 : -1), refrPix.y);
         framebufDepthNdc[refrPix] = (float4)refrDepthNdc;
         framebufDepthNdc[pairPix] = (float4)refrDepthNdc;
+#if defined(DESC_SET_OCCLUDER_DEPTH)
+        g_occluderDepth[refrPix] = fullPathLength;
+        g_occluderDepth[pairPix] = fullPathLength;
+#endif
     }
     framebufMotion[pix]                     = float4(motionCurToPrev, motionDepthLinearCurToPrev, 0.0);
     /* The upscaler reprojects what the pixel shows, and for a pane that is the refracted hit,

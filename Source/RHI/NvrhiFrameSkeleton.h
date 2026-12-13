@@ -1082,6 +1082,12 @@ private:
                                    uint32_t frameIndex,
                                    const ShGlobalUniform *pUniform,
                                    const SkyFrameInputs &sky);
+    nvrhi::ITexture *GetPrimaryOccluderDepth(uint32_t frameIndex) const;
+    void RecordGodRaysReflectionsIfPending(nvrhi::ICommandList *pCommandList,
+                                           uint32_t frameIndex,
+                                           const SkyFrameInputs &sky,
+                                           const RhiRtGodRaysPass::Params &godRaysParams,
+                                           bool pending);
 
     // One timer query pair per frame slot and measured section, plus one for the whole frame. The
     // queries are per slot because a query cannot be reset and re-used while the submission that

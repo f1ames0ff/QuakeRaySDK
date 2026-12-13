@@ -66,6 +66,7 @@
 
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_PARAMS)]] StructuredBuffer<LightShaftParams_BT> lightShaftParams;
 [[vk::binding(0, DESC_SET_LIGHT_SHAFT_SCATTER)]] Texture2D<float4> lightShaftScatter;
+[[vk::binding(1, DESC_SET_LIGHT_SHAFT_SCATTER)]] Texture2D<float> occluderDepthTex;
 
 [numthreads(16, 16, 1)]
 void main( uint3 dispatchThreadID : SV_DispatchThreadID )
@@ -151,7 +152,8 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
                 const int2 halfSize = (renderSize + 1) >> 1;
                 const int2 baseLo = iPosition >> 1;
                 const float2 fracLo = float2(iPosition & 1) * 0.5;
-                const float refDepth = abs(framebufQ2ViewDepth_Sampled.Load(int3(cbPix, 0)).r);
+                const float refDepth = loadShaftBilateralDepth(
+                    framebufQ2ViewDepth_Sampled, occluderDepthTex, iPosition, renderSize);
 
                 float4 sum = (float4)0.0;
                 float weightSum = 0.0;
@@ -167,7 +169,8 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
                         const int2 loPos = min(baseLo + int2(dx, dy), halfSize - 1);
                         const int2 hiPos = min(loPos * 2, renderSize - 1);
                         const float4 tap = lightShaftScatter.Load(int3(loPos, 0));
-                        const float tapDepth = abs(framebufQ2ViewDepth_Sampled.Load(int3(getCheckerboardPix(hiPos), 0)).r);
+                        const float tapDepth = loadShaftBilateralDepth(
+                            framebufQ2ViewDepth_Sampled, occluderDepthTex, hiPos, renderSize);
                         const float relDiff = abs(tapDepth - refDepth) / max(refDepth, 1e-4);
                         const float norm = relDiff / 0.06;
                         const float depthW = 1.0 / (1.0 + norm * norm);
@@ -199,7 +202,7 @@ void main( uint3 dispatchThreadID : SV_DispatchThreadID )
                 froxelPxY *= lerp(1.0, 0.35, saturate((1.0 - centerT) * 2.5));
             }
             filteredShaft = filterLightShaft1D(
-                lightShaftScatter, framebufQ2ViewDepth_Sampled, iPosition, renderSize,
+                lightShaftScatter, framebufQ2ViewDepth_Sampled, occluderDepthTex, iPosition, renderSize,
                 int2(0, 1), froxelPxY);
         }
 

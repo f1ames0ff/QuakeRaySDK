@@ -2506,6 +2506,7 @@ void RhiRtComposePass::RunDistortionPass(const RenderInputs &inputs, Target &tar
     dInputs.frameIndex = inputs.frameIndex;
     dInputs.pFramebuffers = inputs.pFramebuffers;
     dInputs.pHdrSource = target.engineTextures[BLOOM_INPUT_IMAGE_SLOT].Get();
+    dInputs.pOccluderDepth = inputs.pOccluderDepth;
     dInputs.width = inputs.width;
     dInputs.height = inputs.height;
     dInputs.pUniformBuffer = inputs.pUniformBuffer;

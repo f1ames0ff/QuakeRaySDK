@@ -25,8 +25,32 @@ float shaftBilateralDepthWeight(float tapDepth, float refDepth, float depthSlope
     return exp(-0.5 * normalized * normalized);
 }
 
+float loadShaftBilateralDepth(Texture2D<float4> viewDepthTex,
+                              Texture2D<float> occluderDepthTex,
+                              int2 fullPos,
+                              int2 renderSize)
+{
+    const float d = abs(viewDepthTex.Load(int3(getCheckerboardPix(fullPos), 0)).r);
+    if (!(d > 0.0) || d > globalUniform.rayLength)
+    {
+        uint occW = 0u;
+        uint occH = 0u;
+        occluderDepthTex.GetDimensions(occW, occH);
+        if (occW == uint(renderSize.x) && occH == uint(renderSize.y))
+        {
+            const float occDist = occluderDepthTex.Load(int3(fullPos, 0));
+            if (occDist > 0.0 && occDist < globalUniform.rayLength)
+            {
+                return occDist;
+            }
+        }
+    }
+    return d;
+}
+
 float4 filterLightShaft1DStride(Texture2D<float4> scatterTex,
                                 Texture2D<float4> viewDepthTex,
+                                Texture2D<float> occluderDepthTex,
                                 int2 pixelPos,
                                 int2 targetSize,
                                 int2 renderSize,
@@ -35,11 +59,11 @@ float4 filterLightShaft1DStride(Texture2D<float4> scatterTex,
                                 float froxelPixels)
 {
     const int2 centerFullPos = min(pixelPos * depthStride, renderSize - 1);
-    const float refDepth = abs(viewDepthTex.Load(int3(getCheckerboardPix(centerFullPos), 0)).r);
+    const float refDepth = loadShaftBilateralDepth(viewDepthTex, occluderDepthTex, centerFullPos, renderSize);
     const int2 prevPos = min(clamp(pixelPos - axis, (int2)0, targetSize - 1) * depthStride, renderSize - 1);
     const int2 nextPos = min(clamp(pixelPos + axis, (int2)0, targetSize - 1) * depthStride, renderSize - 1);
-    const float dPrev = abs(viewDepthTex.Load(int3(getCheckerboardPix(prevPos), 0)).r);
-    const float dNext = abs(viewDepthTex.Load(int3(getCheckerboardPix(nextPos), 0)).r);
+    const float dPrev = loadShaftBilateralDepth(viewDepthTex, occluderDepthTex, prevPos, renderSize);
+    const float dNext = loadShaftBilateralDepth(viewDepthTex, occluderDepthTex, nextPos, renderSize);
     const float sBack = refDepth - dPrev;
     const float sFwd = dNext - refDepth;
     float depthSlope = abs(sBack) < abs(sFwd) ? sBack : sFwd;
@@ -104,7 +128,7 @@ float4 filterLightShaft1DStride(Texture2D<float4> scatterTex,
             }
 
             const int2 tapFullPos = min(tapPos * depthStride, renderSize - 1);
-            const float tapDepth = abs(viewDepthTex.Load(int3(getCheckerboardPix(tapFullPos), 0)).r);
+            const float tapDepth = loadShaftBilateralDepth(viewDepthTex, occluderDepthTex, tapFullPos, renderSize);
             const float w = baseW * shaftBilateralDepthWeight(tapDepth, refDepth, depthSlope, (float)signedOff);
             accum += scatterTex.Load(int3(tapPos, 0)) * w;
             weightSum += w;
@@ -116,13 +140,14 @@ float4 filterLightShaft1DStride(Texture2D<float4> scatterTex,
 
 float4 filterLightShaft1D(Texture2D<float4> scatterTex,
                           Texture2D<float4> viewDepthTex,
+                          Texture2D<float> occluderDepthTex,
                           int2 pixelPos,
                           int2 renderSize,
                           int2 axis,
                           float froxelPixels)
 {
     return filterLightShaft1DStride(
-        scatterTex, viewDepthTex, pixelPos, renderSize, renderSize, axis, 1, froxelPixels);
+        scatterTex, viewDepthTex, occluderDepthTex, pixelPos, renderSize, renderSize, axis, 1, froxelPixels);
 }
 
 #endif
