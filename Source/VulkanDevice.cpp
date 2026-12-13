@@ -1158,6 +1158,30 @@ void VulkanDevice::AcquireFrame()
     });
 }
 
+void VulkanDevice::SubmitPendingPreFrameCmd()
+{
+    if (pendingPreFrameCmd == VK_NULL_HANDLE)
+    {
+        return;
+    }
+
+    const uint32_t preFrameSlot = pendingPreFrameCmdFrameIndex;
+    if (waitForOutOfFrameFence[preFrameSlot])
+    {
+        Utils::WaitAndResetFence(device, outOfFrameFences[preFrameSlot]);
+        waitForOutOfFrameFence[preFrameSlot] = false;
+    }
+
+    cmdManager->SubmitForFrame(preFrameSlot,
+                               pendingPreFrameCmd,
+                               VK_NULL_HANDLE, 0,
+                               VK_NULL_HANDLE,
+                               outOfFrameFences[preFrameSlot]);
+
+    pendingPreFrameCmd = VK_NULL_HANDLE;
+    waitForOutOfFrameFence[preFrameSlot] = true;
+}
+
 void VulkanDevice::AcquireFrameImage(bool allowRecreate)
 {
     const uint32_t frameIndex = currentFrameState.GetFrameIndex();
@@ -2696,6 +2720,8 @@ void VulkanDevice::DrawFrame(const QrDrawFrameInfo *drawInfo)
             [this]() { return currentFrameState.GetCmdBufferForMaterials(cmdManager); },
             frameIndex);
     }
+
+    SubmitPendingPreFrameCmd();
 
     if (VkCommandBuffer materialCmd = currentFrameState.GetInFrameMaterialCmdAndRemove();
         materialCmd != VK_NULL_HANDLE)

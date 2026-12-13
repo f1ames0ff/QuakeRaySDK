@@ -4679,8 +4679,9 @@ bool DrawMaterialGlossSection(EditorMaterialParams &params, const EditorMaterial
         bool metalReset = false;
         edited |= EditorGuiSliderFloat(
             "metalness_factor", &params.metalnessFactor, 0.0f, 1.0f,
-            { !AlmostEq(params.metalnessFactor, base.metalnessFactor), true, nullptr, "%.2f",
-              &metalReset });
+            { !AlmostEq(params.metalnessFactor, base.metalnessFactor), true,
+              "Surface metalness (0 = dielectric, 1 = metal). Masked by texture_gloss when bound.",
+              "%.2f", &metalReset });
         edited |= ResetIfClicked(params.metalnessFactor, base.metalnessFactor, &metalReset);
     }
 
@@ -5962,6 +5963,7 @@ void EditorApp::DrawPostProcessingSection()
 
 void EditorApp::DrawSystemTab()
 {
+    DrawSystemAiProvidersSection();
     DrawSystemDtalSection(m_settings, m_baselineSettings);
     DrawSystemRenderSection(m_settings, m_baselineSettings);
     DrawPostProcessingSection();

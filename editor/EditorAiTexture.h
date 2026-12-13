@@ -25,22 +25,114 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
+
+enum class EditorAiProvider
+{
+    LocalGguf = 0,
+    GeminiApi = 1,
+};
+
+enum class EditorAiTextureStyle
+{
+    RetroGame = 0,
+    PixelArt = 1,
+    CartoonComic = 2,
+    Realism = 3,
+};
 
 enum class EditorAiBackend
 {
-    LotusNormalD = 0,    // lotus-normal-d-v1-1-fp16.gguf
-    LotusDepthD = 1,     // lotus-depth-d-v2-0-disparity-fp16.gguf
-    DeepBump = 2,        // deepbump256-fp16.gguf
-    StableDelight = 3,   // yoso-delight-v0-4-base-fp16.gguf
-    RealPlksrPbrify = 4, // 4x-pbrify-rplksrd-v3-fp16.gguf
+    PbrFusion4 = 0,      // pbrfusion4-fp16.gguf
+    StableDelight = 1,   // yoso-delight-v0-4-base-fp16.gguf
+    RealPlksrPbrify = 2, // 4x-pbrify-rplksrd-v3-fp16.gguf
+};
+
+struct EditorAiToneParams
+{
+    float contrastGain = 1.0f;
+    float biasThreshold = 0.0f;
+    bool operator==(const EditorAiToneParams &) const = default;
+};
+
+struct EditorAiDelightParams
+{
+    float strength = 1.0f;       // 0..1: blend from original diffuse to de-lit diffuse
+    float detailPreserve = 0.0f; // 0..1: high-frequency detail transfer from original diffuse
+    bool seamless = true;
+    bool operator==(const EditorAiDelightParams &) const = default;
+};
+
+struct EditorAiUpscaleParams
+{
+    int32_t outputScale = 4; // 4 (native 4x) or 2 (2x box-downsampled)
+    float strength = 1.0f;   // 0..1: blend between bilinear original and AI upscaled output
+    float sharpen = 0.0f;    // 0..1: mild unsharp detail boost
+    bool seamless = true;
+    bool operator==(const EditorAiUpscaleParams &) const = default;
+};
+
+struct EditorAiPbrHeightParams
+{
+    bool invert = false;
+    float preSmooth = 0.0f;
+    float smooth = 0.35f;
+    float intensityBlend = 0.25f;
+    EditorAiToneParams tone{ 1.0f, 0.0f };
+    bool operator==(const EditorAiPbrHeightParams &) const = default;
+};
+
+struct EditorAiPbrNormalParams
+{
+    bool invert = false;
+    bool invertY = false;
+    float preSmooth = 0.0f;
+    float smooth = 0.35f;
+    float intensityBlend = 0.25f;
+    EditorAiToneParams tone{ 1.0f, 0.0f };
+    float strength = 1.0f;
+    float microDetail = 0.20f;
+    bool operator==(const EditorAiPbrNormalParams &) const = default;
+};
+
+struct EditorAiPbrGlossParams
+{
+    bool invert = false;
+    float preSmooth = 0.0f;
+    float smooth = 0.0f;
+    EditorAiToneParams tone{ 1.0f, 0.0f };
+    bool operator==(const EditorAiPbrGlossParams &) const = default;
+};
+
+struct EditorAiDialogSavedParams
+{
+    std::string prompt;
+    std::string presetId = "auto";
+    EditorAiTextureStyle textureStyle = EditorAiTextureStyle::Realism;
+    EditorAiUpscaleParams upscale;
+    EditorAiDelightParams delight;
+    bool delightUseUpscaled = true;
+    bool pbrSeamless = true;
+    bool pbrUseUpscaled = true;
+    bool pbrUseDelit = true;
+    EditorAiPbrHeightParams pbrHeight;
+    EditorAiPbrNormalParams pbrNormal;
+    EditorAiPbrGlossParams pbrGloss;
+    EditorAiToneParams emissiveTone;
+    bool operator==(const EditorAiDialogSavedParams &) const = default;
 };
 
 struct EditorAiLocalConfig
 {
-    EditorAiBackend activeBackend = EditorAiBackend::DeepBump;
-    uint32_t processingRes = 768; // Fit-by-longest-side before Lotus GGUF (>= 512)
+    EditorAiProvider provider = EditorAiProvider::LocalGguf;
+    EditorAiBackend activeBackend = EditorAiBackend::PbrFusion4;
+    uint32_t processingRes = 768; // Fit-by-longest-side before Lotus/Delight GGUF (>= 512)
     std::string modelsDir;
+    std::string geminiApiKey;
+    std::string geminiModel = "gemini-nano-banana-3";
+    std::string geminiImageSize = "1K";
+    EditorAiDialogSavedParams dialogParams;
 
     bool operator==(const EditorAiLocalConfig &) const = default;
 };
@@ -54,19 +146,6 @@ struct EditorAiNormalParams
     bool seamless = true;
 };
 
-struct EditorAiToneParams
-{
-    float contrastGain = 1.0f;
-    float biasThreshold = 0.0f;
-};
-
-struct EditorAiDelightParams
-{
-    float strength = 1.0f;       // 0..1: blend from original diffuse to de-lit diffuse
-    float detailPreserve = 0.0f; // 0..1: high-frequency detail transfer from original diffuse
-    bool seamless = true;
-};
-
 struct EditorAiUpscaleInput
 {
     const std::vector<uint8_t> &origDiffuseRgba;
@@ -75,22 +154,6 @@ struct EditorAiUpscaleInput
     const std::vector<uint8_t> &rawUpscaledRgba;
     uint32_t rawW = 0;
     uint32_t rawH = 0;
-};
-
-struct EditorAiLotusDepthDims
-{
-    uint32_t fitW = 0;
-    uint32_t fitH = 0;
-    uint32_t haloX = 0;
-    uint32_t haloY = 0;
-};
-
-struct EditorAiUpscaleParams
-{
-    int32_t outputScale = 4; // 4 (native 4x) or 2 (2x box-downsampled)
-    float strength = 1.0f;   // 0..1: blend between bilinear original and AI upscaled output
-    float sharpen = 0.0f;    // 0..1: mild unsharp detail boost
-    bool seamless = true;
 };
 
 struct EditorAiDiffusePrepParams
@@ -105,9 +168,6 @@ struct EditorAiLotusPrep
     uint32_t fitW = 0;
     uint32_t fitH = 0;
     uint32_t halo = 0;
-    uint32_t haloX = 0;
-    uint32_t haloY = 0;
-    bool mirrorPad = false;
     EditorAiTensorNchw tensor;
 };
 
@@ -115,8 +175,9 @@ using EditorAiProgressCallback = std::function<void(int32_t percent, const std::
 
 struct EditorAiInferenceRequest
 {
-    EditorAiBackend backend = EditorAiBackend::DeepBump;
-    EditorAiMapKind mapKind = EditorAiMapKind::Normals;
+    EditorAiProvider provider = EditorAiProvider::LocalGguf;
+    EditorAiBackend backend = EditorAiBackend::PbrFusion4;
+    EditorAiMapKind mapKind = EditorAiMapKind::Height;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t processingRes = 768;
@@ -125,6 +186,13 @@ struct EditorAiInferenceRequest
     float preSmooth = 0.0f;
     std::string modelsDir;
     std::string exeDir;
+    std::string geminiApiKey;
+    std::string geminiModel;
+    std::string geminiImageSize = "1K";
+    std::string userPrompt;
+    EditorAiTextureStyle textureStyle = EditorAiTextureStyle::Realism;
+    bool preservePixelArt = false;
+    int32_t upscaleScale = 4;
     std::vector<uint8_t> diffuseRgba;
     EditorAiProgressCallback progressCb;
 };
@@ -137,7 +205,6 @@ struct EditorAiInferenceResult
     uint32_t outputHeight = 0;
     std::string providerLabel;
     std::string errorMessage;
-    std::vector<uint8_t> rawNormalRgba;
     std::vector<float> rawHeight;
     std::vector<uint8_t> rawColorRgba;
 };
@@ -147,7 +214,14 @@ struct EditorAiInferenceResult
 std::filesystem::path DefaultEditorAiLocalConfigPath();
 std::filesystem::path DefaultEditorAiModelsDir();
 
-// Returns identifiers, display labels, GGUF filenames, and disk lookup for AI backends.
+// Returns identifiers, display labels, GGUF filenames, provider keys, and disk lookup.
+const char *EditorAiProviderId(EditorAiProvider provider);
+EditorAiProvider ParseEditorAiProvider(std::string_view text);
+const char *EditorAiTextureStyleId(EditorAiTextureStyle style);
+const char *EditorAiTextureStyleLabel(EditorAiTextureStyle style);
+EditorAiTextureStyle ParseEditorAiTextureStyle(
+    std::string_view text, EditorAiTextureStyle fallback = EditorAiTextureStyle::Realism);
+std::string ResolveEffectiveGeminiApiKey(const EditorAiLocalConfig &config);
 const char *EditorAiBackendId(EditorAiBackend backend);
 const char *EditorAiBackendDisplayName(EditorAiBackend backend);
 const char *EditorAiBackendModelFilename(EditorAiBackend backend);
@@ -156,6 +230,11 @@ bool IsEditorAiDiffusionBackend(EditorAiBackend backend);
 const char *EditorAiMapKindId(EditorAiMapKind kind);
 std::filesystem::path ResolveEditorAiModelPath(EditorAiBackend backend, const std::string &exeDir = "",
                                                const std::string &modelsDir = "");
+
+// Shared JSON string escaping, seam healing, and percentile normalization helpers.
+void AppendEscapedEditorJsonString(std::string &out, std::string_view text);
+void NormalizeEditorHeightPercentile01(std::vector<float> &vals);
+void HealEditorHeightPeriodicSeams(std::vector<float> &heightMap, uint32_t width, uint32_t height);
 
 // Loads/saves local AI preferences (active GGUF model, longest-side resolution, models dir).
 bool LoadEditorAiLocalConfig(const std::filesystem::path &path, EditorAiLocalConfig &outConfig,
@@ -167,39 +246,40 @@ bool SaveEditorAiLocalConfig(const std::filesystem::path &path, const EditorAiLo
 void ComputeEditorAiUpscaleFitDimensions(uint32_t srcW, uint32_t srcH, uint32_t targetMaxSide,
                                          uint32_t &outFitW, uint32_t &outFitH);
 
-// Computes fit + wrap/mirror halo dimensions for Lotus Depth v2 aligned to 64-pixel multiples.
-void ComputeEditorAiLotusDepthDimensions(uint32_t srcW, uint32_t srcH, uint32_t targetMaxSide,
-                                         bool seamless, EditorAiLotusDepthDims &outDims);
-
-// Prepares [1, 3, H, W] float32 [0, 1] NCHW tensor for Lotus with seamless halo padding.
+// Prepares [1, 3, H, W] float32 [0, 1] NCHW tensor for Lotus/Delight with optional 64 px wrap halo.
 void PrepareEditorLotusInputNchw(const std::vector<uint8_t> &diffuseRgba, uint32_t srcW,
                                  uint32_t srcH, uint32_t processingRes, bool seamless,
                                  EditorAiLotusPrep &outPrep);
-
-// Prepares [1, 3, H, W] float32 [0, 1] NCHW tensor for Lotus Depth v2 with wide wrap/mirror halo.
-void PrepareEditorLotusDepthInputNchw(const std::vector<uint8_t> &diffuseRgba, uint32_t srcW,
-                                      uint32_t srcH, uint32_t processingRes, bool seamless,
-                                      EditorAiLotusPrep &outPrep);
 
 // Crops halo and area/bilinear-downsamples [1, C, H, W] prediction to dstW x dstH HWC [0, 1].
 void DownsampleEditorLotusOutputNchw(const EditorAiTensorNchw &pred, const EditorAiLotusPrep &prep,
                                      uint32_t dstW, uint32_t dstH, std::vector<float> &outHwc01);
 
-// Removes monocular perspective bias using halo overlaps, box-downsamples, and percentile-normalizes.
-void ExtractDetrendedEditorLotusDepthHeight(const EditorAiTensorNchw &pred,
-                                            const EditorAiLotusPrep &prep, uint32_t dstW,
-                                            uint32_t dstH, std::vector<float> &outHeight);
+// Extracts normalized [0, 1] height from PBRFusion4 RGB output (wrap-halo detrend when halo >= 32,
+// or periodic border seam healing when healSeamless && prep.halo == 0).
+void ExtractEditorPbrFusionHeight(const EditorAiTensorNchw &pred, const EditorAiLotusPrep &prep,
+                                  uint32_t dstW, uint32_t dstH, std::vector<float> &outHeight,
+                                  bool healSeamless = false);
 
-// Converts [0, 1] HWC predicted normals into QuakeRay tangent-space RGBA8 (+T=+U, +B=+V, +N=+Z).
-void ConvertEditorNormals01ToQuakeRayRgba(const std::vector<float> &hwc01, uint32_t width,
-                                          uint32_t height, bool xIsLeft, bool yIsUp,
-                                          std::vector<uint8_t> &outRgba);
+// Applies pure-C++ edge-preserving 2D bilateral smoothing to a [0, 1] height field.
+void ApplyEditorHeightBilateralSmooth(const std::vector<float> &srcHeight, uint32_t width,
+                                      uint32_t height, float smoothStrength, bool seamless,
+                                      std::vector<float> &outHeight);
 
-// Reconstructs normalized [0, 1] height field from QuakeRay tangent-space normals via multigrid Poisson.
-void IntegrateEditorNormalMapHeight(const std::vector<uint8_t> &baseNormalRgba, uint32_t width,
-                                    uint32_t height, bool seamless, std::vector<float> &outHeight);
+// Blends heavily low-pass blurred macro diffuse luminance (without per-pixel grain) into smoothed [0, 1] height.
+void ApplyEditorHeightIntensityBlend(const std::vector<float> &heightMap,
+                                     const std::vector<uint8_t> &diffuseRgba, uint32_t width,
+                                     uint32_t height, float intensityBlend,
+                                     std::vector<float> &outHeight, bool seamless = true);
 
-// Executes end-to-end native C++ AI inference (Lotus/DeepBump GGUF worker, or local emissive).
+// Applies invertHeight, contrastGain, and biasThreshold to produce final [0, 1] height + RGBA8 map.
+void BuildEditorAdjustedHeightFieldAndRgba(const std::vector<float> &smoothedHeight,
+                                           uint32_t width, uint32_t height, bool invertHeight,
+                                           const EditorAiToneParams &tone,
+                                           std::vector<float> &outAdjHeight,
+                                           std::vector<uint8_t> &outRgba);
+
+// Executes end-to-end native C++ AI inference (PBRFusion4/Delight/RealPLKSR GGUF worker, or local emissive).
 EditorAiInferenceResult RunEditorAiTextureInference(
     const EditorAiInferenceRequest &req, const std::atomic<bool> *cancelRequested = nullptr);
 
@@ -219,13 +299,6 @@ void BuildEditorNormalMapFromHeight(const std::vector<float> &heightMap, uint32_
                                     const EditorAiNormalParams &params,
                                     std::vector<uint8_t> &outNormalRgba);
 
-// Applies strength, invertHeight, invertY, and optional diffuse micro-detail directly to a base
-// tangent-space normal map predicted by Lotus Normal or DeepBump without blurring the prediction.
-void AdjustEditorNormalMap(const std::vector<uint8_t> &rawNormalRgba, uint32_t width,
-                           uint32_t height, const std::vector<uint8_t> *diffuseRgba,
-                           const EditorAiNormalParams &params,
-                           std::vector<uint8_t> &outNormalRgba);
-
 // Renders grayscale height map visualization (respecting invertHeight) into RGBA8.
 void BuildEditorHeightPreviewRgba(const std::vector<float> &heightMap, uint32_t width,
                                   uint32_t height, bool invertHeight,
@@ -240,6 +313,12 @@ void BuildEditorNormalLitPreviewRgba(const std::vector<uint8_t> &diffuseRgba,
 // Applies instant contrast/gain and bias adjustments to a raw gloss RGBA8 buffer.
 void ApplyEditorGlossAdjustments(const std::vector<uint8_t> &rawRgba, uint32_t width,
                                  uint32_t height, const EditorAiToneParams &tone,
+                                 std::vector<uint8_t> &outGlossRgba);
+
+// Applies optional bilateral smoothing, inversion, contrast/gain, and bias to gloss RGBA8.
+void ApplyEditorGlossPostProcess(const std::vector<uint8_t> &rawRgba, uint32_t width,
+                                 uint32_t height, bool seamless,
+                                 const EditorAiPbrGlossParams &params,
                                  std::vector<uint8_t> &outGlossRgba);
 
 // Synthesizes a normalized base gloss RGBA8 map from diffuse RGB and integrated height.
@@ -303,10 +382,6 @@ void PreprocessEditorAiDiffuse(const std::vector<uint8_t> &diffuseRgba, uint32_t
 bool WriteEditorRgbaTga(const std::filesystem::path &path, uint32_t width, uint32_t height,
                         const std::vector<uint8_t> &rgba);
 
-// Builds relative output path under textures/ai_generated/<material>_<kind>.tga.
+// Builds deterministic relative output path under textures/<kind_dir>/<material>_<kind>.tga
+// (normal_map, height_map, gloss_map, emissive_map, upscaled, delit).
 std::string BuildGeneratedTextureRelativePath(const std::string &materialName, EditorAiMapKind kind);
-
-// Returns a non-colliding relative path under textures/ai_generated/ (appending _2, _3, ... if taken).
-std::string BuildUniqueGeneratedTextureRelativePath(
-    const std::filesystem::path &outRoot, const std::string &materialName, EditorAiMapKind kind,
-    const std::function<bool(const std::string &)> &extraExists = {});

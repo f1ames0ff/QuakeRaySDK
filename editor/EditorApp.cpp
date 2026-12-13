@@ -888,6 +888,30 @@ bool AnySceneSurfaceUsesTexture(const EditorScene &scene, int32_t textureIndex)
 
 } // namespace
 
+void EditorApp::DeferDestroyMaterial(QrMaterial &mat)
+{
+    if (mat != QR_NO_MATERIAL)
+    {
+        m_deferredDestroyMaterials.push_back(mat);
+        mat = QR_NO_MATERIAL;
+    }
+}
+
+void EditorApp::FlushDeferredDestroyMaterials()
+{
+    if (m_instance != nullptr)
+    {
+        for (QrMaterial mat : m_deferredDestroyMaterials)
+        {
+            if (mat != QR_NO_MATERIAL)
+            {
+                qrDestroyMaterial(m_instance, mat);
+            }
+        }
+    }
+    m_deferredDestroyMaterials.clear();
+}
+
 int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, uint32_t width,
                                                     uint32_t height,
                                                     const std::vector<uint8_t> &rgba)
@@ -914,11 +938,7 @@ int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, 
 
         if (m_instance != nullptr && size_t(existing) < m_textureMaterials.size())
         {
-            if (m_textureMaterials[size_t(existing)] != QR_NO_MATERIAL)
-            {
-                qrDestroyMaterial(m_instance, m_textureMaterials[size_t(existing)]);
-                m_textureMaterials[size_t(existing)] = QR_NO_MATERIAL;
-            }
+            DeferDestroyMaterial(m_textureMaterials[size_t(existing)]);
             EditorMaterialEmission emission;
             EditorSceneRuntime::CreatePoolMaterial(m_instance, tex,
                                                    m_textureMaterials[size_t(existing)], emission);
@@ -926,12 +946,9 @@ int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, 
             {
                 m_textureEmissions[size_t(existing)] = emission;
             }
-            if (m_materialBakes.InvalidateTexture(m_instance, existing) ||
-                AnySceneSurfaceUsesTexture(m_scene, existing))
-            {
-                m_materialsChanged = true;
-            }
+            m_materialBakes.InvalidateTexture(m_instance, existing);
             m_previewMaterialBakes.InvalidateTexture(m_instance, existing);
+            m_materialsChanged = true;
         }
         return existing;
     }
@@ -957,9 +974,19 @@ int32_t EditorApp::RegisterOrUpdateGeneratedTexture(const std::string &relPath, 
     m_textureEmissions.push_back(emission);
     m_textureIndexByName.emplace(key, newIndex);
     static constexpr const char kPrefix[] = "textures/";
-    if (key.rfind(kPrefix, 0) == 0)
+    const bool hasTexPrefix = (key.rfind(kPrefix, 0) == 0);
+    if (hasTexPrefix)
     {
         m_textureIndexByName.emplace(key.substr(sizeof(kPrefix) - 1), newIndex);
+    }
+    const std::string stem = StripEditorImageExtension(key);
+    if (!stem.empty())
+    {
+        m_textureIndexByName.emplace(stem, newIndex);
+        if (hasTexPrefix)
+        {
+            m_textureIndexByName.emplace(stem.substr(sizeof(kPrefix) - 1), newIndex);
+        }
     }
     return newIndex;
 }
@@ -2426,6 +2453,7 @@ void EditorApp::UnloadSceneResources()
     m_textureBrowserSelection = -1;
     m_textureBrowserRequested = false;
     ShutdownAiTextureGeneratorDialog();
+    FlushDeferredDestroyMaterials();
     m_materialsChanged = false;
     m_previewModelDragging = false;
     m_previewModelLoaded = false;
@@ -3025,6 +3053,7 @@ void EditorApp::Frame()
 
     m_frameTimeMs = deltaSeconds * 1000.0f;
 
+    FlushDeferredDestroyMaterials();
     FlushPendingSceneUpdates();
     MaintainFlyLookCapture();
 
@@ -11503,6 +11532,7 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
 void EditorApp::Shutdown()
 {
     ShutdownAiTextureGeneratorDialog();
+    FlushDeferredDestroyMaterials();
     EditorDetachProcess(m_playProcess);
     m_window.SetMouseCapture(false);
     m_ui.SetCursorVisible(true);

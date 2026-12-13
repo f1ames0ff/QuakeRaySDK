@@ -16,6 +16,7 @@
 //
 
 #include "EditorAiTexture.h"
+#include "EditorAiGeminiClient.h"
 #include "EditorAiWorkerClient.h"
 
 #include <algorithm>
@@ -26,7 +27,13 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <locale>
+#include <sstream>
 #include <string_view>
+
+#if !defined(_WIN32)
+#    include <sys/stat.h>
+#endif
 
 namespace
 {
@@ -35,6 +42,7 @@ constexpr uint32_t kMinProcessingRes = 512u;
 constexpr uint32_t kMaxProcessingRes = 2048u;
 constexpr uint32_t kDefaultProcessingRes = 768u;
 constexpr uint32_t kSeamlessHaloMaxPx = 64u;
+constexpr uint32_t kMinDetrendHaloPx = 32u;
 
 std::string GetEnvString(const char *name)
 {
@@ -112,14 +120,18 @@ EditorAiBackend ParseBackendName(const std::string &raw, EditorAiBackend fallbac
         EditorAiBackend backend;
     };
     static constexpr BackendAlias kAliases[] = {
-        { "lotus_normal_d", EditorAiBackend::LotusNormalD },
-        { "lotus_normal", EditorAiBackend::LotusNormalD },
-        { "lotus", EditorAiBackend::LotusNormalD },
-        { "lotus_normal_g", EditorAiBackend::LotusNormalD },
-        { "lotus_depth_d", EditorAiBackend::LotusDepthD },
-        { "lotus_depth", EditorAiBackend::LotusDepthD },
-        { "deepbump", EditorAiBackend::DeepBump },
-        { "local", EditorAiBackend::DeepBump },
+        { "pbrfusion4", EditorAiBackend::PbrFusion4 },
+        { "pbrfusion", EditorAiBackend::PbrFusion4 },
+        { "pbr_fusion4", EditorAiBackend::PbrFusion4 },
+        { "pbr_fusion", EditorAiBackend::PbrFusion4 },
+        { "lotus_normal_d", EditorAiBackend::PbrFusion4 },
+        { "lotus_normal", EditorAiBackend::PbrFusion4 },
+        { "lotus", EditorAiBackend::PbrFusion4 },
+        { "lotus_normal_g", EditorAiBackend::PbrFusion4 },
+        { "lotus_depth_d", EditorAiBackend::PbrFusion4 },
+        { "lotus_depth", EditorAiBackend::PbrFusion4 },
+        { "deepbump", EditorAiBackend::PbrFusion4 },
+        { "local", EditorAiBackend::PbrFusion4 },
         { "stable_delight", EditorAiBackend::StableDelight },
         { "delight", EditorAiBackend::StableDelight },
         { "yoso_delight", EditorAiBackend::StableDelight },
@@ -305,8 +317,329 @@ bool SkipJsonValue(JsonCursor &c, int depth)
     return c.pos > start;
 }
 
+bool ParseJsonScalarToken(JsonCursor &c, std::string &outToken)
+{
+    c.SkipWs();
+    const size_t start = c.pos;
+    while (c.pos < c.src.size() && c.src[c.pos] != ',' && c.src[c.pos] != '}' &&
+           c.src[c.pos] != ']' && std::isspace(static_cast<unsigned char>(c.src[c.pos])) == 0)
+    {
+        c.pos++;
+    }
+    if (c.pos == start)
+    {
+        return false;
+    }
+    outToken = c.src.substr(start, c.pos - start);
+    return true;
+}
+
+bool ParseJsonBool(JsonCursor &c, bool &outVal)
+{
+    std::string tok;
+    if (!ParseJsonScalarToken(c, tok))
+    {
+        return false;
+    }
+    if (tok == "true")
+    {
+        outVal = true;
+        return true;
+    }
+    if (tok == "false")
+    {
+        outVal = false;
+        return true;
+    }
+    return false;
+}
+
+bool ParseJsonInt(JsonCursor &c, int32_t &outVal)
+{
+    std::string tok;
+    if (!ParseJsonScalarToken(c, tok))
+    {
+        return false;
+    }
+    std::istringstream iss(tok);
+    iss.imbue(std::locale::classic());
+    int32_t v = 0;
+    if (!(iss >> v) || !(iss >> std::ws).eof())
+    {
+        return false;
+    }
+    outVal = v;
+    return true;
+}
+
+bool ParseJsonFloat(JsonCursor &c, float &outVal)
+{
+    std::string tok;
+    if (!ParseJsonScalarToken(c, tok))
+    {
+        return false;
+    }
+    std::istringstream iss(tok);
+    iss.imbue(std::locale::classic());
+    float v = 0.0f;
+    if (!(iss >> v) || !(iss >> std::ws).eof() || !std::isfinite(v))
+    {
+        return false;
+    }
+    outVal = v;
+    return true;
+}
+
+template <typename Fn>
+bool ParseJsonObjectFields(JsonCursor &c, const Fn &onField)
+{
+    if (!c.Consume('{'))
+    {
+        return false;
+    }
+    if (c.Consume('}'))
+    {
+        return true;
+    }
+    while (c.pos < c.src.size())
+    {
+        std::string key;
+        if (!ParseJsonString(c, key) || !c.Consume(':'))
+        {
+            return false;
+        }
+        if (!onField(key))
+        {
+            return false;
+        }
+        if (c.Consume(','))
+        {
+            continue;
+        }
+        return c.Consume('}');
+    }
+    return false;
+}
+
+bool ParseToneParamsField(const std::string &key, JsonCursor &c, EditorAiToneParams &tone)
+{
+    if (key == "contrast_gain" && ParseJsonFloat(c, tone.contrastGain))
+    {
+        tone.contrastGain = std::clamp(tone.contrastGain, 0.1f, 4.0f);
+        return true;
+    }
+    if (key == "bias_threshold" && ParseJsonFloat(c, tone.biasThreshold))
+    {
+        tone.biasThreshold = std::clamp(tone.biasThreshold, -1.0f, 1.0f);
+        return true;
+    }
+    return false;
+}
+
+bool ParseUpscaleParamsObj(JsonCursor &c, EditorAiUpscaleParams &out)
+{
+    return ParseJsonObjectFields(c, [&](const std::string &k) {
+        if (k == "output_scale")
+        {
+            int32_t s = out.outputScale;
+            if (!ParseJsonInt(c, s))
+                return false;
+            out.outputScale = (s == 2) ? 2 : 4;
+            return true;
+        }
+        if (k == "strength" && ParseJsonFloat(c, out.strength))
+        {
+            out.strength = std::clamp(out.strength, 0.0f, 1.0f);
+            return true;
+        }
+        if (k == "sharpen" && ParseJsonFloat(c, out.sharpen))
+        {
+            out.sharpen = std::clamp(out.sharpen, 0.0f, 1.0f);
+            return true;
+        }
+        if (k == "seamless")
+        {
+            return ParseJsonBool(c, out.seamless);
+        }
+        return SkipJsonValue(c);
+    });
+}
+
+bool ParseDelightParamsObj(JsonCursor &c, EditorAiDelightParams &out)
+{
+    return ParseJsonObjectFields(c, [&](const std::string &k) {
+        if (k == "strength" && ParseJsonFloat(c, out.strength))
+        {
+            out.strength = std::clamp(out.strength, 0.0f, 1.0f);
+            return true;
+        }
+        if (k == "detail_preserve" && ParseJsonFloat(c, out.detailPreserve))
+        {
+            out.detailPreserve = std::clamp(out.detailPreserve, 0.0f, 1.0f);
+            return true;
+        }
+        if (k == "seamless")
+        {
+            return ParseJsonBool(c, out.seamless);
+        }
+        return SkipJsonValue(c);
+    });
+}
+
+bool ParsePbrHeightParamsObj(JsonCursor &c, EditorAiPbrHeightParams &out)
+{
+    return ParseJsonObjectFields(c, [&](const std::string &k) {
+        if (k == "invert")
+            return ParseJsonBool(c, out.invert);
+        if (k == "pre_smooth" && ParseJsonFloat(c, out.preSmooth))
+        {
+            out.preSmooth = std::clamp(out.preSmooth, 0.0f, 1.0f);
+            return true;
+        }
+        if (k == "smooth" && ParseJsonFloat(c, out.smooth))
+        {
+            out.smooth = std::clamp(out.smooth, 0.0f, 1.0f);
+            return true;
+        }
+        if (k == "intensity_blend" && ParseJsonFloat(c, out.intensityBlend))
+        {
+            out.intensityBlend = std::clamp(out.intensityBlend, 0.0f, 0.6f);
+            return true;
+        }
+        if (ParseToneParamsField(k, c, out.tone))
+            return true;
+        return SkipJsonValue(c);
+    });
+}
+
+bool ParsePbrNormalParamsObj(JsonCursor &c, EditorAiPbrNormalParams &out)
+{
+    return ParseJsonObjectFields(c, [&](const std::string &k) {
+        if (k == "invert")
+            return ParseJsonBool(c, out.invert);
+        if (k == "invert_y")
+            return ParseJsonBool(c, out.invertY);
+        if (k == "pre_smooth" && ParseJsonFloat(c, out.preSmooth))
+        {
+            out.preSmooth = std::clamp(out.preSmooth, 0.0f, 1.0f);
+            return true;
+        }
+        if (k == "smooth" && ParseJsonFloat(c, out.smooth))
+        {
+            out.smooth = std::clamp(out.smooth, 0.0f, 1.0f);
+            return true;
+        }
+        if (k == "intensity_blend" && ParseJsonFloat(c, out.intensityBlend))
+        {
+            out.intensityBlend = std::clamp(out.intensityBlend, 0.0f, 0.6f);
+            return true;
+        }
+        if (k == "strength" && ParseJsonFloat(c, out.strength))
+        {
+            out.strength = std::clamp(out.strength, 0.2f, 3.0f);
+            return true;
+        }
+        if (k == "micro_detail" && ParseJsonFloat(c, out.microDetail))
+        {
+            out.microDetail = std::clamp(out.microDetail, 0.0f, 0.5f);
+            return true;
+        }
+        if (ParseToneParamsField(k, c, out.tone))
+            return true;
+        return SkipJsonValue(c);
+    });
+}
+
+bool ParsePbrGlossParamsObj(JsonCursor &c, EditorAiPbrGlossParams &out)
+{
+    return ParseJsonObjectFields(c, [&](const std::string &k) {
+        if (k == "invert")
+            return ParseJsonBool(c, out.invert);
+        if (k == "pre_smooth" && ParseJsonFloat(c, out.preSmooth))
+        {
+            out.preSmooth = std::clamp(out.preSmooth, 0.0f, 1.0f);
+            return true;
+        }
+        if (k == "smooth" && ParseJsonFloat(c, out.smooth))
+        {
+            out.smooth = std::clamp(out.smooth, 0.0f, 1.0f);
+            return true;
+        }
+        if (ParseToneParamsField(k, c, out.tone))
+            return true;
+        return SkipJsonValue(c);
+    });
+}
+
+bool ParseToneParamsObj(JsonCursor &c, EditorAiToneParams &out)
+{
+    return ParseJsonObjectFields(c, [&](const std::string &k) {
+        if (ParseToneParamsField(k, c, out))
+            return true;
+        return SkipJsonValue(c);
+    });
+}
+
+bool ParseDialogParamsObj(JsonCursor &c, EditorAiDialogSavedParams &out)
+{
+    return ParseJsonObjectFields(c, [&](const std::string &k) {
+        if (k == "prompt")
+            return ParseJsonString(c, out.prompt);
+        if (k == "preset_id")
+            return ParseJsonString(c, out.presetId);
+        if (k == "texture_style")
+        {
+            std::string val;
+            if (!ParseJsonString(c, val))
+                return false;
+            out.textureStyle = ParseEditorAiTextureStyle(val, out.textureStyle);
+            return true;
+        }
+        if (k == "preserve_pixel_art")
+        {
+            bool px = false;
+            if (!ParseJsonBool(c, px))
+                return false;
+            if (px)
+                out.textureStyle = EditorAiTextureStyle::PixelArt;
+            return true;
+        }
+        if (k == "delight_use_upscaled")
+            return ParseJsonBool(c, out.delightUseUpscaled);
+        if (k == "pbr_seamless")
+            return ParseJsonBool(c, out.pbrSeamless);
+        if (k == "pbr_use_upscaled")
+            return ParseJsonBool(c, out.pbrUseUpscaled);
+        if (k == "pbr_use_delit")
+            return ParseJsonBool(c, out.pbrUseDelit);
+        if (k == "upscale")
+            return ParseUpscaleParamsObj(c, out.upscale);
+        if (k == "delight")
+            return ParseDelightParamsObj(c, out.delight);
+        if (k == "pbr_height")
+            return ParsePbrHeightParamsObj(c, out.pbrHeight);
+        if (k == "pbr_normal")
+            return ParsePbrNormalParamsObj(c, out.pbrNormal);
+        if (k == "pbr_gloss")
+            return ParsePbrGlossParamsObj(c, out.pbrGloss);
+        if (k == "emissive_tone")
+            return ParseToneParamsObj(c, out.emissiveTone);
+        return SkipJsonValue(c);
+    });
+}
+
 bool ParseLocalConfigField(const std::string &key, JsonCursor &c, EditorAiLocalConfig &outConfig)
 {
+    if (key == "provider")
+    {
+        std::string val;
+        if (!ParseJsonString(c, val))
+        {
+            return false;
+        }
+        outConfig.provider = ParseEditorAiProvider(val);
+        return true;
+    }
     if (key == "active_backend")
     {
         std::string val;
@@ -330,6 +663,22 @@ bool ParseLocalConfigField(const std::string &key, JsonCursor &c, EditorAiLocalC
     if (key == "models_dir")
     {
         return ParseJsonString(c, outConfig.modelsDir);
+    }
+    if (key == "gemini_api_key")
+    {
+        return ParseJsonString(c, outConfig.geminiApiKey);
+    }
+    if (key == "gemini_model")
+    {
+        return ParseJsonString(c, outConfig.geminiModel);
+    }
+    if (key == "gemini_image_size")
+    {
+        return ParseJsonString(c, outConfig.geminiImageSize);
+    }
+    if (key == "dialog_params")
+    {
+        return ParseDialogParamsObj(c, outConfig.dialogParams);
     }
     return SkipJsonValue(c);
 }
@@ -364,34 +713,96 @@ bool ParseLocalConfigObject(JsonCursor &c, EditorAiLocalConfig &outConfig)
     return false;
 }
 
-void AppendEscapedJsonString(std::string &out, std::string_view text)
+void AppendJsonFloat(std::string &out, float value)
 {
-    out.push_back('"');
-    for (char ch : text)
-    {
-        switch (ch)
-        {
-        case '"':
-            out += "\\\"";
-            break;
-        case '\\':
-            out += "\\\\";
-            break;
-        case '\n':
-            out += "\\n";
-            break;
-        case '\r':
-            out += "\\r";
-            break;
-        case '\t':
-            out += "\\t";
-            break;
-        default:
-            out.push_back(ch);
-            break;
-        }
-    }
-    out.push_back('"');
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss.setf(std::ios::fixed);
+    oss.precision(4);
+    oss << (std::isfinite(value) ? value : 0.0f);
+    out += oss.str();
+}
+
+void AppendJsonBool(std::string &out, bool value)
+{
+    out += value ? "true" : "false";
+}
+
+void AppendToneFields(std::string &json, const EditorAiToneParams &t)
+{
+    json += "\"contrast_gain\": ";
+    AppendJsonFloat(json, t.contrastGain);
+    json += ", \"bias_threshold\": ";
+    AppendJsonFloat(json, t.biasThreshold);
+}
+
+void AppendDialogParamsJson(std::string &json, const EditorAiDialogSavedParams &dp)
+{
+    json += "  \"dialog_params\": {\n";
+    json += "    \"prompt\": ";
+    AppendEscapedEditorJsonString(json, dp.prompt);
+    json += ",\n    \"preset_id\": ";
+    AppendEscapedEditorJsonString(json, dp.presetId);
+    json += ",\n    \"texture_style\": ";
+    AppendEscapedEditorJsonString(json, EditorAiTextureStyleId(dp.textureStyle));
+    json += ",\n    \"delight_use_upscaled\": ";
+    AppendJsonBool(json, dp.delightUseUpscaled);
+    json += ",\n    \"pbr_seamless\": ";
+    AppendJsonBool(json, dp.pbrSeamless);
+    json += ",\n    \"pbr_use_upscaled\": ";
+    AppendJsonBool(json, dp.pbrUseUpscaled);
+    json += ",\n    \"pbr_use_delit\": ";
+    AppendJsonBool(json, dp.pbrUseDelit);
+    json += ",\n    \"upscale\": { \"output_scale\": " + std::to_string(dp.upscale.outputScale) +
+            ", \"strength\": ";
+    AppendJsonFloat(json, dp.upscale.strength);
+    json += ", \"sharpen\": ";
+    AppendJsonFloat(json, dp.upscale.sharpen);
+    json += ", \"seamless\": ";
+    AppendJsonBool(json, dp.upscale.seamless);
+    json += " },\n    \"delight\": { \"strength\": ";
+    AppendJsonFloat(json, dp.delight.strength);
+    json += ", \"detail_preserve\": ";
+    AppendJsonFloat(json, dp.delight.detailPreserve);
+    json += ", \"seamless\": ";
+    AppendJsonBool(json, dp.delight.seamless);
+    json += " },\n    \"pbr_height\": { \"invert\": ";
+    AppendJsonBool(json, dp.pbrHeight.invert);
+    json += ", \"pre_smooth\": ";
+    AppendJsonFloat(json, dp.pbrHeight.preSmooth);
+    json += ", \"smooth\": ";
+    AppendJsonFloat(json, dp.pbrHeight.smooth);
+    json += ", \"intensity_blend\": ";
+    AppendJsonFloat(json, dp.pbrHeight.intensityBlend);
+    json += ", ";
+    AppendToneFields(json, dp.pbrHeight.tone);
+    json += " },\n    \"pbr_normal\": { \"invert\": ";
+    AppendJsonBool(json, dp.pbrNormal.invert);
+    json += ", \"invert_y\": ";
+    AppendJsonBool(json, dp.pbrNormal.invertY);
+    json += ", \"pre_smooth\": ";
+    AppendJsonFloat(json, dp.pbrNormal.preSmooth);
+    json += ", \"smooth\": ";
+    AppendJsonFloat(json, dp.pbrNormal.smooth);
+    json += ", \"intensity_blend\": ";
+    AppendJsonFloat(json, dp.pbrNormal.intensityBlend);
+    json += ", \"strength\": ";
+    AppendJsonFloat(json, dp.pbrNormal.strength);
+    json += ", \"micro_detail\": ";
+    AppendJsonFloat(json, dp.pbrNormal.microDetail);
+    json += ", ";
+    AppendToneFields(json, dp.pbrNormal.tone);
+    json += " },\n    \"pbr_gloss\": { \"invert\": ";
+    AppendJsonBool(json, dp.pbrGloss.invert);
+    json += ", \"pre_smooth\": ";
+    AppendJsonFloat(json, dp.pbrGloss.preSmooth);
+    json += ", \"smooth\": ";
+    AppendJsonFloat(json, dp.pbrGloss.smooth);
+    json += ", ";
+    AppendToneFields(json, dp.pbrGloss.tone);
+    json += " },\n    \"emissive_tone\": { ";
+    AppendToneFields(json, dp.emissiveTone);
+    json += " }\n  }";
 }
 
 std::string SerializeLocalConfigJson(const EditorAiLocalConfig &config)
@@ -399,12 +810,22 @@ std::string SerializeLocalConfigJson(const EditorAiLocalConfig &config)
     const uint32_t clampedRes =
         std::clamp(config.processingRes, kMinProcessingRes, kMaxProcessingRes);
     std::string json;
-    json.reserve(192);
-    json += "{\n  \"active_backend\": ";
-    AppendEscapedJsonString(json, EditorAiBackendId(config.activeBackend));
+    json.reserve(1024);
+    json += "{\n  \"provider\": ";
+    AppendEscapedEditorJsonString(json, EditorAiProviderId(config.provider));
+    json += ",\n  \"active_backend\": ";
+    AppendEscapedEditorJsonString(json, EditorAiBackendId(config.activeBackend));
     json += ",\n  \"processing_res\": " + std::to_string(clampedRes);
     json += ",\n  \"models_dir\": ";
-    AppendEscapedJsonString(json, config.modelsDir);
+    AppendEscapedEditorJsonString(json, config.modelsDir);
+    json += ",\n  \"gemini_api_key\": ";
+    AppendEscapedEditorJsonString(json, config.geminiApiKey);
+    json += ",\n  \"gemini_model\": ";
+    AppendEscapedEditorJsonString(json, config.geminiModel);
+    json += ",\n  \"gemini_image_size\": ";
+    AppendEscapedEditorJsonString(json, config.geminiImageSize);
+    json += ",\n";
+    AppendDialogParamsJson(json, config.dialogParams);
     json += "\n}\n";
     return json;
 }
@@ -440,6 +861,9 @@ bool WriteTextFileAtomic(const std::filesystem::path &path, const std::string &c
         }
     }
 
+#if !defined(_WIN32)
+    ::chmod(tmpPath.c_str(), S_IRUSR | S_IWUSR);
+#endif
     std::filesystem::rename(tmpPath, path, ec);
     if (ec)
     {
@@ -475,56 +899,22 @@ uint8_t FloatToByte(float v)
     return uint8_t(std::clamp(std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f), 0l, 255l));
 }
 
-enum class EdgeSampleMode
-{
-    Clamp = 0,
-    Wrap = 1,
-    Mirror = 2,
-};
-
-int MirrorCoord(int coord, int limit)
-{
-    if (limit <= 1)
-    {
-        return 0;
-    }
-    const int period = 2 * limit;
-    int m = coord % period;
-    if (m < 0)
-    {
-        m += period;
-    }
-    return m >= limit ? (period - 1 - m) : m;
-}
-
-int ApplyEdgeSampleMode(int coord, int limit, EdgeSampleMode mode)
+int WrapOrClampCoord(int coord, int limit, bool seamless)
 {
     if (limit <= 0)
     {
         return 0;
     }
-    switch (mode)
-    {
-    case EdgeSampleMode::Wrap:
+    if (seamless)
     {
         const int rem = coord % limit;
         return rem < 0 ? rem + limit : rem;
     }
-    case EdgeSampleMode::Mirror:
-        return MirrorCoord(coord, limit);
-    case EdgeSampleMode::Clamp:
-    default:
-        return std::clamp(coord, 0, limit - 1);
-    }
+    return std::clamp(coord, 0, limit - 1);
 }
 
-int WrapOrClampCoord(int coord, int limit, bool seamless)
-{
-    return ApplyEdgeSampleMode(coord, limit, seamless ? EdgeSampleMode::Wrap : EdgeSampleMode::Clamp);
-}
-
-void SampleRgbaBilinearWithMode(const uint8_t *src, uint32_t srcW, uint32_t srcH, float u, float v,
-                                EdgeSampleMode mode, float out[4])
+void SampleRgbaBilinearWrapped(const uint8_t *src, uint32_t srcW, uint32_t srcH, float u, float v,
+                               bool seamless, float out[4])
 {
     const float rawFx = u * float(srcW) - 0.5f;
     const float rawFy = v * float(srcH) - 0.5f;
@@ -533,10 +923,10 @@ void SampleRgbaBilinearWithMode(const uint8_t *src, uint32_t srcW, uint32_t srcH
     const float tx = rawFx - float(xBase);
     const float ty = rawFy - float(yBase);
 
-    const int x0 = ApplyEdgeSampleMode(xBase, int(srcW), mode);
-    const int y0 = ApplyEdgeSampleMode(yBase, int(srcH), mode);
-    const int x1 = ApplyEdgeSampleMode(xBase + 1, int(srcW), mode);
-    const int y1 = ApplyEdgeSampleMode(yBase + 1, int(srcH), mode);
+    const int x0 = WrapOrClampCoord(xBase, int(srcW), seamless);
+    const int y0 = WrapOrClampCoord(yBase, int(srcH), seamless);
+    const int x1 = WrapOrClampCoord(xBase + 1, int(srcW), seamless);
+    const int y1 = WrapOrClampCoord(yBase + 1, int(srcH), seamless);
 
     const uint8_t *p00 = src + (size_t(y0) * srcW + size_t(x0)) * 4u;
     const uint8_t *p10 = src + (size_t(y0) * srcW + size_t(x1)) * 4u;
@@ -551,58 +941,11 @@ void SampleRgbaBilinearWithMode(const uint8_t *src, uint32_t srcW, uint32_t srcH
     }
 }
 
-void SampleRgbaBilinearWrapped(const uint8_t *src, uint32_t srcW, uint32_t srcH, float u, float v,
-                               bool seamless, float out[4])
-{
-    SampleRgbaBilinearWithMode(
-        src, srcW, srcH, u, v, seamless ? EdgeSampleMode::Wrap : EdgeSampleMode::Clamp, out);
-}
-
 void SampleRgbaBilinear(const uint8_t *src, uint32_t srcW, uint32_t srcH, float u, float v,
                         float out[4])
 {
     SampleRgbaBilinearWrapped(src, srcW, srcH, std::clamp(u, 0.0f, 1.0f), std::clamp(v, 0.0f, 1.0f),
                               false, out);
-}
-
-void AddDiffuseMicroDetailField(uint32_t width, uint32_t height,
-                                const std::vector<uint8_t> *diffuseRgba,
-                                const EditorAiNormalParams &params, std::vector<float> &field)
-{
-    const size_t pixels = size_t(width) * size_t(height);
-    if (diffuseRgba == nullptr || diffuseRgba->size() != pixels * 4u || !(params.microDetail > 0.0f))
-    {
-        return;
-    }
-
-    std::vector<float> luma(pixels);
-    for (size_t i = 0; i < pixels; i++)
-    {
-        luma[i] = RgbLuminance01((*diffuseRgba)[i * 4u + 0u], (*diffuseRgba)[i * 4u + 1u],
-                                 (*diffuseRgba)[i * 4u + 2u]);
-    }
-
-    const int w = int(width);
-    const int h = int(height);
-    for (int y = 0; y < h; y++)
-    {
-        for (int x = 0; x < w; x++)
-        {
-            float sum = 0.0f;
-            for (int dy = -1; dy <= 1; dy++)
-            {
-                const int sy = WrapOrClampCoord(y + dy, h, params.seamless);
-                for (int dx = -1; dx <= 1; dx++)
-                {
-                    const int sx = WrapOrClampCoord(x + dx, w, params.seamless);
-                    sum += luma[size_t(sy) * width + size_t(sx)];
-                }
-            }
-            const size_t idx = size_t(y) * width + size_t(x);
-            const float highPass = luma[idx] - sum * (1.0f / 9.0f);
-            field[idx] = std::clamp(field[idx] + params.microDetail * highPass, -0.5f, 1.5f);
-        }
-    }
 }
 
 struct ScalarFieldView
@@ -798,6 +1141,32 @@ void BoxBlurScalarPass(const std::vector<float> &src, uint32_t w, uint32_t h, in
     BoxBlurScalarVert(ScalarFieldView{ horiz, w, h, seamless }, radius, dst);
 }
 
+void AddDiffuseMicroDetailField(uint32_t width, uint32_t height,
+                                const std::vector<uint8_t> *diffuseRgba,
+                                const EditorAiNormalParams &params, std::vector<float> &field)
+{
+    const size_t pixels = size_t(width) * size_t(height);
+    if (diffuseRgba == nullptr || diffuseRgba->size() != pixels * 4u || !(params.microDetail > 0.0f))
+    {
+        return;
+    }
+
+    std::vector<float> luma(pixels);
+    for (size_t i = 0; i < pixels; i++)
+    {
+        luma[i] = RgbLuminance01((*diffuseRgba)[i * 4u + 0u], (*diffuseRgba)[i * 4u + 1u],
+                                 (*diffuseRgba)[i * 4u + 2u]);
+    }
+
+    std::vector<float> blurred;
+    BoxBlurScalarPass(luma, width, height, 2, params.seamless, blurred);
+    for (size_t i = 0; i < pixels; i++)
+    {
+        const float highPass = luma[i] - blurred[i];
+        field[i] = std::clamp(field[i] + params.microDetail * highPass, -0.5f, 1.5f);
+    }
+}
+
 void BlendRgbBuffers(const std::vector<float> &a, const std::vector<float> &b, float alpha,
                      std::vector<float> &out)
 {
@@ -864,32 +1233,6 @@ void ApplyFlattenLightingRgb(uint32_t w, uint32_t h, const EditorAiDiffusePrepPa
     }
 }
 
-void SubtractZeroMean(std::vector<float> &vals)
-{
-    if (vals.empty())
-    {
-        return;
-    }
-    double sum = 0.0;
-    for (float v : vals)
-    {
-        sum += double(v);
-    }
-    const float mean = float(sum / double(vals.size()));
-    for (float &v : vals)
-    {
-        v -= mean;
-    }
-}
-
-struct PoissonGridLevel
-{
-    uint32_t w = 0;
-    uint32_t h = 0;
-    std::vector<float> hVal;
-    std::vector<float> rhs;
-};
-
 float SampleGridBilinear(const std::vector<float> &grid, uint32_t w, uint32_t h, float u, float v,
                          bool seamless)
 {
@@ -910,94 +1253,6 @@ float SampleGridBilinear(const std::vector<float> &grid, uint32_t w, uint32_t h,
     const float top = a + (b - a) * tx;
     const float bot = c + (d - c) * tx;
     return top + (bot - top) * ty;
-}
-
-PoissonGridLevel CoarsenPoissonLevel(const PoissonGridLevel &fine, bool seamless)
-{
-    PoissonGridLevel coarse;
-    coarse.w = std::max(1u, fine.w / 2u);
-    coarse.h = std::max(1u, fine.h / 2u);
-    coarse.hVal.assign(size_t(coarse.w) * size_t(coarse.h), 0.0f);
-    coarse.rhs.resize(size_t(coarse.w) * size_t(coarse.h), 0.0f);
-    for (uint32_t y = 0; y < coarse.h; y++)
-    {
-        const float v = (float(y) + 0.5f) / float(coarse.h);
-        for (uint32_t x = 0; x < coarse.w; x++)
-        {
-            const float u = (float(x) + 0.5f) / float(coarse.w);
-            // Restriction scales RHS by 4x because coarse step size dx = 2 * fine_dx.
-            coarse.rhs[size_t(y) * coarse.w + x] =
-                4.0f * SampleGridBilinear(fine.rhs, fine.w, fine.h, u, v, seamless);
-        }
-    }
-    return coarse;
-}
-
-void RelaxPoissonRedBlack(PoissonGridLevel &lvl, bool seamless, int iterations)
-{
-    constexpr float kOmega = 1.65f;
-    const int w = int(lvl.w);
-    const int h = int(lvl.h);
-    for (int iter = 0; iter < iterations; iter++)
-    {
-        for (int parity = 0; parity < 2; parity++)
-        {
-            for (int y = 0; y < h; y++)
-            {
-                const int ym = seamless ? ((y - 1 + h) % h) : std::max(0, y - 1);
-                const int yp = seamless ? ((y + 1) % h) : std::min(h - 1, y + 1);
-                for (int x = (y + parity) & 1; x < w; x += 2)
-                {
-                    const int xm = seamless ? ((x - 1 + w) % w) : std::max(0, x - 1);
-                    const int xp = seamless ? ((x + 1) % w) : std::min(w - 1, x + 1);
-                    const size_t idx = size_t(y) * lvl.w + size_t(x);
-                    const float sumN = lvl.hVal[size_t(y) * lvl.w + size_t(xm)] +
-                                       lvl.hVal[size_t(y) * lvl.w + size_t(xp)] +
-                                       lvl.hVal[size_t(ym) * lvl.w + size_t(x)] +
-                                       lvl.hVal[size_t(yp) * lvl.w + size_t(x)];
-                    const float target = 0.25f * (sumN - lvl.rhs[idx]);
-                    lvl.hVal[idx] += kOmega * (target - lvl.hVal[idx]);
-                }
-            }
-        }
-        SubtractZeroMean(lvl.hVal);
-    }
-}
-
-void BuildPoissonDivergence(const std::vector<uint8_t> &baseNormalRgba, uint32_t width,
-                            uint32_t height, bool seamless, std::vector<float> &outRhs)
-{
-    const size_t pixels = size_t(width) * size_t(height);
-    std::vector<float> gx(pixels);
-    std::vector<float> gy(pixels);
-    for (size_t i = 0; i < pixels; i++)
-    {
-        const float nx = (float(baseNormalRgba[i * 4u + 0u]) - 128.0f) / 127.0f;
-        const float ny = (float(baseNormalRgba[i * 4u + 1u]) - 128.0f) / 127.0f;
-        const float nz = std::max(0.1f, (float(baseNormalRgba[i * 4u + 2u]) - 128.0f) / 127.0f);
-        gx[i] = -nx / nz;
-        gy[i] = -ny / nz;
-    }
-
-    outRhs.assign(pixels, 0.0f);
-    const int w = int(width);
-    const int h = int(height);
-    for (int y = 0; y < h; y++)
-    {
-        const int ym = WrapOrClampCoord(y - 1, h, seamless);
-        const int yp = WrapOrClampCoord(y + 1, h, seamless);
-        for (int x = 0; x < w; x++)
-        {
-            const int xm = WrapOrClampCoord(x - 1, w, seamless);
-            const int xp = WrapOrClampCoord(x + 1, w, seamless);
-            const float dGx = 0.5f * (gx[size_t(y) * width + size_t(xp)] -
-                                      gx[size_t(y) * width + size_t(xm)]);
-            const float dGy = 0.5f * (gy[size_t(yp) * width + size_t(x)] -
-                                      gy[size_t(ym) * width + size_t(x)]);
-            outRhs[size_t(y) * width + size_t(x)] = dGx + dGy;
-        }
-    }
-    SubtractZeroMean(outRhs);
 }
 
 void SynthesizeGlossFromDiffuseAndHeight(const std::vector<uint8_t> &diffuseRgba,
@@ -1079,44 +1334,6 @@ void BuildLocalEmissiveMap(const std::vector<uint8_t> &diffuseRgba, uint32_t wid
     }
 }
 
-void ExtractRgbaLumaNchw(const std::vector<uint8_t> &rgba, uint32_t width, uint32_t height,
-                         EditorAiTensorNchw &outLuma)
-{
-    const size_t pixels = size_t(width) * size_t(height);
-    outLuma.channels = 1u;
-    outLuma.width = width;
-    outLuma.height = height;
-    outLuma.data.resize(pixels);
-    for (size_t i = 0; i < pixels; i++)
-    {
-        const float r = float(rgba[i * 4u + 0u]) / 255.0f;
-        const float g = float(rgba[i * 4u + 1u]) / 255.0f;
-        const float b = float(rgba[i * 4u + 2u]) / 255.0f;
-        outLuma.data[i] = 0.299f * r + 0.587f * g + 0.114f * b;
-    }
-}
-
-void FinalizeLotusHwcResult(const EditorAiInferenceRequest &req, const std::vector<float> &hwc01,
-                            EditorAiInferenceResult &out)
-{
-    const size_t pixels = size_t(req.width) * size_t(req.height);
-    if (req.backend == EditorAiBackend::LotusDepthD)
-    {
-        out.rawHeight.resize(pixels);
-        for (size_t i = 0; i < pixels; i++)
-        {
-            out.rawHeight[i] =
-                (hwc01[i * 3u + 0u] + hwc01[i * 3u + 1u] + hwc01[i * 3u + 2u]) * (1.0f / 3.0f);
-        }
-        NormalizePercentile01(out.rawHeight);
-        return;
-    }
-    ConvertEditorNormals01ToQuakeRayRgba(hwc01, req.width, req.height, true, true,
-                                         out.rawNormalRgba);
-    IntegrateEditorNormalMapHeight(out.rawNormalRgba, req.width, req.height, req.seamless,
-                                   out.rawHeight);
-}
-
 struct DiffusionWorkerStageSpec
 {
     const std::filesystem::path &workerExe;
@@ -1169,19 +1386,19 @@ bool RunDiffusionWorkerAndDownsample(const EditorAiInferenceRequest &req,
     return true;
 }
 
-bool RunLotusDepthPipeline(const EditorAiInferenceRequest &req,
-                          const std::filesystem::path &workerExe,
-                          const std::filesystem::path &modelPath,
-                          const std::atomic<bool> *cancelRequested,
-                          EditorAiInferenceResult &out)
+bool RunPbrFusionPredictionPipeline(const EditorAiInferenceRequest &req,
+                                    const std::filesystem::path &workerExe,
+                                    const std::filesystem::path &modelPath,
+                                    const std::atomic<bool> *cancelRequested,
+                                    EditorAiInferenceResult &out)
 {
     if (req.progressCb)
     {
-        req.progressCb(1, "Preparing Lotus Depth input");
+        req.progressCb(1, "Preparing PBRFusion4 input");
     }
     EditorAiLotusPrep prep;
-    PrepareEditorLotusDepthInputNchw(req.diffuseRgba, req.width, req.height, req.processingRes,
-                                     req.seamless, prep);
+    PrepareEditorLotusInputNchw(req.diffuseRgba, req.width, req.height, req.processingRes, false,
+                                prep);
 
     EditorAiWorkerInvokeRequest workerReq;
     workerReq.workerExecutable = workerExe;
@@ -1202,40 +1419,15 @@ bool RunLotusDepthPipeline(const EditorAiInferenceRequest &req,
 
     if (req.progressCb)
     {
-        req.progressCb(99, "Detrending & normalizing depth");
+        req.progressCb(99, "Extracting & normalizing height");
     }
-    ExtractDetrendedEditorLotusDepthHeight(workerRes.output, prep, req.width, req.height,
-                                           out.rawHeight);
+    ExtractEditorPbrFusionHeight(workerRes.output, prep, req.width, req.height, out.rawHeight,
+                                 req.seamless);
     if (out.rawHeight.size() != size_t(req.width) * size_t(req.height))
     {
-        out.errorMessage = "lotus GGUF depth output dimensions mismatch.";
+        out.errorMessage = "PBRFusion4 GGUF height output dimensions mismatch.";
         return false;
     }
-    return true;
-}
-
-bool RunLotusPredictionPipeline(const EditorAiInferenceRequest &req,
-                                const std::filesystem::path &workerExe,
-                                const std::filesystem::path &modelPath,
-                                const std::atomic<bool> *cancelRequested,
-                                EditorAiInferenceResult &out)
-{
-    if (req.backend == EditorAiBackend::LotusDepthD)
-    {
-        return RunLotusDepthPipeline(req, workerExe, modelPath, cancelRequested, out);
-    }
-    std::vector<float> hwc01;
-    const DiffusionWorkerStageSpec spec{ workerExe,
-                                         modelPath,
-                                         "lotus",
-                                         "Preparing Lotus input",
-                                         "Post-processing normal map",
-                                         cancelRequested };
-    if (!RunDiffusionWorkerAndDownsample(req, spec, hwc01, out))
-    {
-        return false;
-    }
-    FinalizeLotusHwcResult(req, hwc01, out);
     return true;
 }
 
@@ -1265,60 +1457,6 @@ bool RunDelightPredictionPipeline(const EditorAiInferenceRequest &req,
         out.rawColorRgba[i * 4u + 2u] = FloatToByte(hwc01[i * 3u + 2u]);
         out.rawColorRgba[i * 4u + 3u] = req.diffuseRgba[i * 4u + 3u];
     }
-    return true;
-}
-
-bool RunDeepBumpPredictionPipeline(const EditorAiInferenceRequest &req,
-                                   const std::filesystem::path &workerExe,
-                                   const std::filesystem::path &modelPath,
-                                   const std::atomic<bool> *cancelRequested,
-                                   EditorAiInferenceResult &out)
-{
-    if (req.progressCb)
-    {
-        req.progressCb(1, "Preparing DeepBump input");
-    }
-    EditorAiWorkerInvokeRequest workerReq;
-    workerReq.workerExecutable = workerExe;
-    workerReq.modelPath = modelPath;
-    workerReq.arch = "deepbump";
-    workerReq.clampEdge = !req.seamless;
-    ExtractRgbaLumaNchw(req.diffuseRgba, req.width, req.height, workerReq.input);
-    workerReq.cancelRequested = cancelRequested;
-    workerReq.onProgress = req.progressCb;
-
-    EditorAiWorkerInvokeResult workerRes;
-    if (!RunEditorAiWorkerProcess(workerReq, workerRes))
-    {
-        out.cancelled = workerRes.cancelled;
-        out.errorMessage = workerRes.errorMessage;
-        return false;
-    }
-    out.providerLabel = workerRes.provider;
-    const size_t pixels = size_t(req.width) * size_t(req.height);
-    if (workerRes.output.channels != 3u || workerRes.output.width != req.width ||
-        workerRes.output.height != req.height || workerRes.output.data.size() != pixels * 3u)
-    {
-        out.errorMessage = "DeepBump GGUF output dimensions mismatch.";
-        return false;
-    }
-
-    if (req.progressCb)
-    {
-        req.progressCb(99, "Integrating height map");
-    }
-    std::vector<float> hwc01(pixels * 3u);
-    for (size_t i = 0; i < pixels; i++)
-    {
-        hwc01[i * 3u + 0u] = workerRes.output.data[0u * pixels + i];
-        hwc01[i * 3u + 1u] = workerRes.output.data[1u * pixels + i];
-        hwc01[i * 3u + 2u] = workerRes.output.data[2u * pixels + i];
-    }
-
-    ConvertEditorNormals01ToQuakeRayRgba(hwc01, req.width, req.height, false, true,
-                                         out.rawNormalRgba);
-    IntegrateEditorNormalMapHeight(out.rawNormalRgba, req.width, req.height, req.seamless,
-                                   out.rawHeight);
     return true;
 }
 
@@ -1470,63 +1608,176 @@ std::filesystem::path DefaultEditorAiModelsDir()
     return UserAiCacheBaseDir() / "models";
 }
 
+void AppendEscapedEditorJsonString(std::string &out, std::string_view text)
+{
+    static constexpr char kHex[] = "0123456789abcdef";
+    out.push_back('"');
+    for (char ch : text)
+    {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        switch (ch)
+        {
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            if (byte < 0x20u)
+            {
+                out += "\\u00";
+                out.push_back(kHex[(byte >> 4u) & 0x0Fu]);
+                out.push_back(kHex[byte & 0x0Fu]);
+            }
+            else
+            {
+                out.push_back(ch);
+            }
+            break;
+        }
+    }
+    out.push_back('"');
+}
+
+void NormalizeEditorHeightPercentile01(std::vector<float> &vals)
+{
+    NormalizePercentile01(vals);
+}
+
+const char *EditorAiProviderId(EditorAiProvider provider)
+{
+    return (provider == EditorAiProvider::GeminiApi) ? "gemini_api" : "local_gguf";
+}
+
+EditorAiProvider ParseEditorAiProvider(std::string_view text)
+{
+    const std::string low = LowerAscii(TrimWhitespace(text));
+    if (low == "gemini_api" || low == "gemini" || low == "cloud")
+    {
+        return EditorAiProvider::GeminiApi;
+    }
+    return EditorAiProvider::LocalGguf;
+}
+
+const char *EditorAiTextureStyleId(EditorAiTextureStyle style)
+{
+    switch (style)
+    {
+    case EditorAiTextureStyle::RetroGame:
+        return "retro_game";
+    case EditorAiTextureStyle::PixelArt:
+        return "pixel_art";
+    case EditorAiTextureStyle::CartoonComic:
+        return "cartoon_comic";
+    case EditorAiTextureStyle::Realism:
+    default:
+        return "realism";
+    }
+}
+
+const char *EditorAiTextureStyleLabel(EditorAiTextureStyle style)
+{
+    switch (style)
+    {
+    case EditorAiTextureStyle::RetroGame:
+        return "Retro Game";
+    case EditorAiTextureStyle::PixelArt:
+        return "Pixel Art";
+    case EditorAiTextureStyle::CartoonComic:
+        return "Cartoon / Comic";
+    case EditorAiTextureStyle::Realism:
+    default:
+        return "Realism";
+    }
+}
+
+EditorAiTextureStyle ParseEditorAiTextureStyle(std::string_view text, EditorAiTextureStyle fallback)
+{
+    const std::string low = LowerAscii(TrimWhitespace(text));
+    if (low == "retro_game" || low == "retro" || low == "vintage")
+    {
+        return EditorAiTextureStyle::RetroGame;
+    }
+    if (low == "pixel_art" || low == "pixelart" || low == "pixel")
+    {
+        return EditorAiTextureStyle::PixelArt;
+    }
+    if (low == "cartoon_comic" || low == "cartoon" || low == "comic")
+    {
+        return EditorAiTextureStyle::CartoonComic;
+    }
+    if (low == "realism" || low == "realistic" || low == "pbr")
+    {
+        return EditorAiTextureStyle::Realism;
+    }
+    return fallback;
+}
+
+std::string ResolveEffectiveGeminiApiKey(const EditorAiLocalConfig &config)
+{
+    const std::string saved = TrimWhitespace(config.geminiApiKey);
+    if (!saved.empty())
+    {
+        return saved;
+    }
+    return TrimWhitespace(GetEnvString("GEMINI_API_KEY"));
+}
+
 const char *EditorAiBackendId(EditorAiBackend backend)
 {
     switch (backend)
     {
-    case EditorAiBackend::LotusNormalD:
-        return "lotus_normal_d";
-    case EditorAiBackend::LotusDepthD:
-        return "lotus_depth_d";
-    case EditorAiBackend::DeepBump:
-        return "deepbump";
+    case EditorAiBackend::PbrFusion4:
+        return "pbrfusion4";
     case EditorAiBackend::StableDelight:
         return "stable_delight";
     case EditorAiBackend::RealPlksrPbrify:
         return "realplksr_pbrify";
     }
-    return "lotus_normal_d";
+    return "pbrfusion4";
 }
 
 const char *EditorAiBackendDisplayName(EditorAiBackend backend)
 {
     switch (backend)
     {
-    case EditorAiBackend::LotusNormalD:
-        return "Lotus Normal (GGUF)";
-    case EditorAiBackend::LotusDepthD:
-        return "Lotus Depth (GGUF)";
-    case EditorAiBackend::DeepBump:
-        return "DeepBump (Fast GGUF)";
+    case EditorAiBackend::PbrFusion4:
+        return "PBRFusion4 (GGUF)";
     case EditorAiBackend::StableDelight:
         return "StableDelight (GGUF)";
     case EditorAiBackend::RealPlksrPbrify:
         return "4x-PBRify RealPLKSR (GGUF)";
     }
-    return "Lotus Normal (GGUF)";
+    return "PBRFusion4 (GGUF)";
 }
 
 const char *EditorAiBackendModelFilename(EditorAiBackend backend)
 {
     switch (backend)
     {
-    case EditorAiBackend::LotusNormalD:
-        return "lotus-normal-d-v1-1-fp16.gguf";
-    case EditorAiBackend::LotusDepthD:
-        return "lotus-depth-d-v2-0-disparity-fp16.gguf";
-    case EditorAiBackend::DeepBump:
-        return "deepbump256-fp16.gguf";
+    case EditorAiBackend::PbrFusion4:
+        return "pbrfusion4-fp16.gguf";
     case EditorAiBackend::StableDelight:
         return "yoso-delight-v0-4-base-fp16.gguf";
     case EditorAiBackend::RealPlksrPbrify:
         return "4x-pbrify-rplksrd-v3-fp16.gguf";
     }
-    return "lotus-normal-d-v1-1-fp16.gguf";
+    return "pbrfusion4-fp16.gguf";
 }
 
 bool IsEditorAiLotusBackend(EditorAiBackend backend)
 {
-    return backend == EditorAiBackend::LotusNormalD || backend == EditorAiBackend::LotusDepthD;
+    return backend == EditorAiBackend::PbrFusion4;
 }
 
 bool IsEditorAiDiffusionBackend(EditorAiBackend backend)
@@ -1574,10 +1825,6 @@ std::filesystem::path ResolveEditorAiModelPath(EditorAiBackend backend, const st
         candidates.push_back(std::filesystem::path(exeDir) / "models" / filename);
     }
     candidates.push_back(DefaultEditorAiModelsDir() / filename);
-    if (backend == EditorAiBackend::DeepBump)
-    {
-        candidates.push_back(UserAiCacheBaseDir() / filename);
-    }
 
     for (const std::filesystem::path &candidate : candidates)
     {
@@ -1639,11 +1886,10 @@ uint32_t RoundToGridAtLeast64(double val, uint32_t step)
 }
 
 void FillPreparedLotusTensorNchw(const std::vector<uint8_t> &diffuseRgba, uint32_t srcW,
-                                 uint32_t srcH, EdgeSampleMode edgeMode,
-                                 EditorAiLotusPrep &outPrep)
+                                 uint32_t srcH, bool seamless, EditorAiLotusPrep &outPrep)
 {
-    const uint32_t workW = outPrep.fitW + 2u * outPrep.haloX;
-    const uint32_t workH = outPrep.fitH + 2u * outPrep.haloY;
+    const uint32_t workW = outPrep.fitW + 2u * outPrep.halo;
+    const uint32_t workH = outPrep.fitH + 2u * outPrep.halo;
     const size_t plane = size_t(workW) * size_t(workH);
     outPrep.tensor.channels = 3;
     outPrep.tensor.height = int64_t(workH);
@@ -1652,12 +1898,12 @@ void FillPreparedLotusTensorNchw(const std::vector<uint8_t> &diffuseRgba, uint32
 
     for (uint32_t y = 0; y < workH; y++)
     {
-        const float v = (float(y) + 0.5f - float(outPrep.haloY)) / float(outPrep.fitH);
+        const float v = (float(y) + 0.5f - float(outPrep.halo)) / float(outPrep.fitH);
         for (uint32_t x = 0; x < workW; x++)
         {
-            const float u = (float(x) + 0.5f - float(outPrep.haloX)) / float(outPrep.fitW);
+            const float u = (float(x) + 0.5f - float(outPrep.halo)) / float(outPrep.fitW);
             float sample[4] = {};
-            SampleRgbaBilinearWithMode(diffuseRgba.data(), srcW, srcH, u, v, edgeMode, sample);
+            SampleRgbaBilinearWrapped(diffuseRgba.data(), srcW, srcH, u, v, seamless, sample);
             const size_t idx = size_t(y) * workW + x;
             outPrep.tensor.data[0u * plane + idx] = std::clamp(sample[0] / 255.0f, 0.0f, 1.0f);
             outPrep.tensor.data[1u * plane + idx] = std::clamp(sample[1] / 255.0f, 0.0f, 1.0f);
@@ -1746,15 +1992,14 @@ void AccumulateWrapHaloTiltEquations(const std::vector<float> &fullD, uint32_t w
                                       uint32_t workH, const EditorAiLotusPrep &prep,
                                       double (&AtA)[3][3], double (&Atb)[3])
 {
-    const uint32_t hx = prep.haloX > 0u ? prep.haloX : prep.halo;
-    const uint32_t hy = prep.haloY > 0u ? prep.haloY : prep.halo;
-    const uint32_t mX = std::min(hx, prep.fitW / 2u);
-    const uint32_t mY = std::min(hy, prep.fitH / 2u);
+    const uint32_t h = prep.halo;
+    const uint32_t mX = std::min(h, prep.fitW / 2u);
+    const uint32_t mY = std::min(h, prep.fitH / 2u);
 
-    for (uint32_t y = hy; y < hy + prep.fitH && y < workH; y++)
+    for (uint32_t y = h; y < h + prep.fitH && y < workH; y++)
     {
-        const double vy = (double(y) + 0.5 - double(hy)) / double(prep.fitH) * 2.0 - 1.0;
-        for (uint32_t x = hx - mX; x < hx + mX && x + prep.fitW < workW; x++)
+        const double vy = (double(y) + 0.5 - double(h)) / double(prep.fitH) * 2.0 - 1.0;
+        for (uint32_t x = h - mX; x < h + mX && x + prep.fitW < workW; x++)
         {
             const double row[3] = { 2.0, 0.0, 2.0 * vy };
             const double diff =
@@ -1762,11 +2007,11 @@ void AccumulateWrapHaloTiltEquations(const std::vector<float> &fullD, uint32_t w
             AccumulateNormalEq3x3(AtA, Atb, row, diff);
         }
     }
-    for (uint32_t y = hy - mY; y < hy + mY && y + prep.fitH < workH; y++)
+    for (uint32_t y = h - mY; y < h + mY && y + prep.fitH < workH; y++)
     {
-        for (uint32_t x = hx; x < hx + prep.fitW && x < workW; x++)
+        for (uint32_t x = h; x < h + prep.fitW && x < workW; x++)
         {
-            const double ux = (double(x) + 0.5 - double(hx)) / double(prep.fitW) * 2.0 - 1.0;
+            const double ux = (double(x) + 0.5 - double(h)) / double(prep.fitW) * 2.0 - 1.0;
             const double row[3] = { 0.0, 2.0, 2.0 * ux };
             const double diff =
                 double(fullD[size_t(y + prep.fitH) * workW + x]) - double(fullD[size_t(y) * workW + x]);
@@ -1775,198 +2020,102 @@ void AccumulateWrapHaloTiltEquations(const std::vector<float> &fullD, uint32_t w
     }
 }
 
-void AccumulateMirrorHaloTiltEquations(const std::vector<float> &fullD, uint32_t workW,
-                                        uint32_t workH, const EditorAiLotusPrep &prep,
-                                        double (&AtA)[3][3], double (&Atb)[3])
+void SolveWrapHaloTiltCoefs(const std::vector<float> &fullD, uint32_t workW, uint32_t workH,
+                            const EditorAiLotusPrep &prep, double coef[3])
 {
-    const uint32_t hx = prep.haloX > 0u ? prep.haloX : prep.halo;
-    const uint32_t hy = prep.haloY > 0u ? prep.haloY : prep.halo;
-    const auto uCoord = [hx, &prep](uint32_t x) {
-        return (double(x) + 0.5 - double(hx)) / double(prep.fitW) * 2.0 - 1.0;
-    };
-    const auto vCoord = [hy, &prep](uint32_t y) {
-        return (double(y) + 0.5 - double(hy)) / double(prep.fitH) * 2.0 - 1.0;
-    };
-    const auto valAt = [&fullD, workW](uint32_t x, uint32_t y) {
-        return double(fullD[size_t(y) * workW + x]);
-    };
-
-    const uint32_t mX = std::max(1u, std::min(hx / 2u, prep.fitW / 4u));
-    const uint32_t mY = std::max(1u, std::min(hy / 2u, prep.fitH / 4u));
-    for (uint32_t y = hy; y < hy + prep.fitH && y < workH; y++)
+    std::fill(coef, coef + 3, 0.0);
+    if (prep.halo < kMinDetrendHaloPx)
     {
-        const double vy = vCoord(y);
-        for (uint32_t k = 0; k < mX; k++)
-        {
-            const uint32_t xLIn = hx + k;
-            const uint32_t xLOut = hx - 1u - k;
-            const double tL = uCoord(xLIn) + 1.0;
-            const double rowL[3] = { 2.0 * tL, 0.0, 2.0 * tL * vy };
-            AccumulateNormalEq3x3(AtA, Atb, rowL, valAt(xLIn, y) - valAt(xLOut, y));
-
-            const uint32_t xROut = hx + prep.fitW + k;
-            const uint32_t xRIn = hx + prep.fitW - 1u - k;
-            const double tR = uCoord(xROut) - 1.0;
-            const double rowR[3] = { 2.0 * tR, 0.0, 2.0 * tR * vy };
-            AccumulateNormalEq3x3(AtA, Atb, rowR, valAt(xROut, y) - valAt(xRIn, y));
-        }
+        return;
     }
-    for (uint32_t k = 0; k < mY; k++)
+    double AtA[3][3] = {};
+    double Atb[3] = {};
+    AccumulateWrapHaloTiltEquations(fullD, workW, workH, prep, AtA, Atb);
+    if (!SolveLinearSystem3x3(AtA, Atb, coef))
     {
-        const uint32_t yTIn = hy + k;
-        const uint32_t yTOut = hy - 1u - k;
-        const double sT = vCoord(yTIn) + 1.0;
+        std::fill(coef, coef + 3, 0.0);
+    }
+}
 
-        const uint32_t yBOut = hy + prep.fitH + k;
-        const uint32_t yBIn = hy + prep.fitH - 1u - k;
-        const double sB = vCoord(yBOut) - 1.0;
+void ComputeMeanRgbPlane01(const EditorAiTensorNchw &pred, size_t plane,
+                           std::vector<float> &outPlane)
+{
+    outPlane.resize(plane);
+    for (size_t i = 0; i < plane; i++)
+    {
+        outPlane[i] =
+            (pred.data[0u * plane + i] + pred.data[1u * plane + i] + pred.data[2u * plane + i]) *
+            (1.0f / 3.0f);
+    }
+}
 
-        for (uint32_t x = hx; x < hx + prep.fitW && x < workW; x++)
+void CropDetrendedHeightPlane(const std::vector<float> &fullD, uint32_t workW,
+                              const EditorAiLotusPrep &prep, const double coef[3],
+                              std::vector<float> &outCropped)
+{
+    outCropped.resize(size_t(prep.fitW) * size_t(prep.fitH));
+    for (uint32_t y = 0; y < prep.fitH; y++)
+    {
+        const double vy = (double(y) + 0.5) / double(prep.fitH) * 2.0 - 1.0;
+        const size_t srcRow = size_t(prep.halo + y) * workW + prep.halo;
+        const size_t dstRow = size_t(y) * prep.fitW;
+        for (uint32_t x = 0; x < prep.fitW; x++)
         {
-            const double ux = uCoord(x);
-            const double rowT[3] = { 0.0, 2.0 * sT, 2.0 * sT * ux };
-            AccumulateNormalEq3x3(AtA, Atb, rowT, valAt(x, yTIn) - valAt(x, yTOut));
-
-            const double rowB[3] = { 0.0, 2.0 * sB, 2.0 * sB * ux };
-            AccumulateNormalEq3x3(AtA, Atb, rowB, valAt(x, yBOut) - valAt(x, yBIn));
+            const double ux = (double(x) + 0.5) / double(prep.fitW) * 2.0 - 1.0;
+            const double bias = coef[0] * ux + coef[1] * vy + coef[2] * ux * vy;
+            outCropped[dstRow + x] = float(double(fullD[srcRow + x]) - bias);
         }
     }
 }
 
-void BuildHaloTiltNormalEquations(const std::vector<float> &fullD, uint32_t workW, uint32_t workH,
-                                  const EditorAiLotusPrep &prep, double (&AtA)[3][3],
-                                  double (&Atb)[3])
+void ResampleHeightBoxDownsample(const std::vector<float> &src, uint32_t srcW, uint32_t srcH,
+                                 uint32_t dstW, uint32_t dstH, std::vector<float> &out)
 {
-    if (!prep.mirrorPad)
+    out.resize(size_t(dstW) * size_t(dstH));
+    const float scaleX = float(srcW) / float(dstW);
+    const float scaleY = float(srcH) / float(dstH);
+    for (uint32_t dy = 0; dy < dstH; dy++)
     {
-        AccumulateWrapHaloTiltEquations(fullD, workW, workH, prep, AtA, Atb);
-    }
-    else
-    {
-        AccumulateMirrorHaloTiltEquations(fullD, workW, workH, prep, AtA, Atb);
-    }
-}
-
-} // namespace
-
-void ComputeEditorAiUpscaleFitDimensions(uint32_t srcW, uint32_t srcH, uint32_t targetMaxSide,
-                                         uint32_t &outFitW, uint32_t &outFitH)
-{
-    if (srcW == 0 || srcH == 0)
-    {
-        outFitW = 0;
-        outFitH = 0;
-        return;
-    }
-    const uint32_t clampedTarget = std::clamp(targetMaxSide, kMinProcessingRes, kMaxProcessingRes);
-    const uint32_t maxSrc = std::max(srcW, srcH);
-    const double scale = double(clampedTarget) / double(maxSrc);
-    outFitW = RoundToGridAtLeast64(double(srcW) * scale, 64u);
-    outFitH = RoundToGridAtLeast64(double(srcH) * scale, 64u);
-}
-
-void ComputeEditorAiLotusDepthDimensions(uint32_t srcW, uint32_t srcH, uint32_t targetMaxSide,
-                                         bool seamless, EditorAiLotusDepthDims &outDims)
-{
-    outDims = {};
-    if (srcW == 0 || srcH == 0)
-    {
-        return;
-    }
-    const uint32_t clampedTarget = std::clamp(targetMaxSide, kMinProcessingRes, kMaxProcessingRes);
-    const uint32_t workTarget = clampedTarget + 128u;
-    const uint32_t maxSrc = std::max(srcW, srcH);
-
-    if (seamless)
-    {
-        const uint32_t maxFit = workTarget / 2u;
-        const double scale = double(maxFit) / double(maxSrc);
-        outDims.fitW = RoundToGridAtLeast64(double(srcW) * scale, 32u);
-        outDims.fitH = RoundToGridAtLeast64(double(srcH) * scale, 32u);
-        outDims.haloX = outDims.fitW / 2u;
-        outDims.haloY = outDims.fitH / 2u;
-        while (outDims.fitW + 2u * outDims.haloX < 256u)
+        const uint32_t sy0 = uint32_t(std::floor(float(dy) * scaleY));
+        const uint32_t sy1 =
+            std::min(srcH, std::max(sy0 + 1u, uint32_t(std::ceil(float(dy + 1u) * scaleY))));
+        for (uint32_t dx = 0; dx < dstW; dx++)
         {
-            outDims.haloX += 32u;
+            const uint32_t sx0 = uint32_t(std::floor(float(dx) * scaleX));
+            const uint32_t sx1 =
+                std::min(srcW, std::max(sx0 + 1u, uint32_t(std::ceil(float(dx + 1u) * scaleX))));
+            double sum = 0.0;
+            uint32_t count = 0u;
+            for (uint32_t sy = sy0; sy < sy1; sy++)
+            {
+                const size_t row = size_t(sy) * srcW;
+                for (uint32_t sx = sx0; sx < sx1; sx++)
+                {
+                    sum += double(src[row + sx]);
+                    count++;
+                }
+            }
+            out[size_t(dy) * dstW + dx] = count > 0u ? float(sum / double(count)) : 0.0f;
         }
-        while (outDims.fitH + 2u * outDims.haloY < 256u)
+    }
+}
+
+void ResampleHeightBilinear(const std::vector<float> &src, uint32_t srcW, uint32_t srcH,
+                            uint32_t dstW, uint32_t dstH, bool seamless, std::vector<float> &out)
+{
+    out.resize(size_t(dstW) * size_t(dstH));
+    for (uint32_t dy = 0; dy < dstH; dy++)
+    {
+        const float v = (float(dy) + 0.5f) / float(dstH);
+        const size_t row = size_t(dy) * dstW;
+        for (uint32_t dx = 0; dx < dstW; dx++)
         {
-            outDims.haloY += 32u;
+            const float u = (float(dx) + 0.5f) / float(dstW);
+            out[row + dx] = SampleGridBilinear(src, srcW, srcH, u, v, seamless);
         }
-        return;
-    }
-
-    const uint32_t maxFit = RoundToGridAtLeast64(double(workTarget) * (2.0 / 3.0), 64u);
-    const double scale = double(maxFit) / double(maxSrc);
-    outDims.fitW = RoundToGridAtLeast64(double(srcW) * scale, 64u);
-    outDims.fitH = RoundToGridAtLeast64(double(srcH) * scale, 64u);
-    outDims.haloX =
-        std::max<uint32_t>(32u, uint32_t(std::floor(double(outDims.fitW) * 0.25 / 32.0)) * 32u);
-    outDims.haloY =
-        std::max<uint32_t>(32u, uint32_t(std::floor(double(outDims.fitH) * 0.25 / 32.0)) * 32u);
-    while (outDims.fitW + 2u * outDims.haloX < 192u)
-    {
-        outDims.haloX += 32u;
-    }
-    while (outDims.fitH + 2u * outDims.haloY < 192u)
-    {
-        outDims.haloY += 32u;
     }
 }
 
-void PrepareEditorLotusInputNchw(const std::vector<uint8_t> &diffuseRgba, uint32_t srcW,
-                                 uint32_t srcH, uint32_t processingRes, bool seamless,
-                                 EditorAiLotusPrep &outPrep)
-{
-    outPrep = {};
-    if (srcW == 0 || srcH == 0 || diffuseRgba.size() != size_t(srcW) * size_t(srcH) * 4u)
-    {
-        return;
-    }
-
-    ComputeEditorAiUpscaleFitDimensions(srcW, srcH, processingRes, outPrep.fitW, outPrep.fitH);
-    if (seamless)
-    {
-        const uint32_t maxHalo = std::min({ kSeamlessHaloMaxPx, outPrep.fitW, outPrep.fitH });
-        outPrep.halo = (maxHalo / 32u) * 32u;
-    }
-    else
-    {
-        outPrep.halo = 0u;
-    }
-    outPrep.haloX = outPrep.halo;
-    outPrep.haloY = outPrep.halo;
-    outPrep.mirrorPad = false;
-
-    FillPreparedLotusTensorNchw(diffuseRgba, srcW, srcH,
-                                seamless ? EdgeSampleMode::Wrap : EdgeSampleMode::Clamp, outPrep);
-}
-
-void PrepareEditorLotusDepthInputNchw(const std::vector<uint8_t> &diffuseRgba, uint32_t srcW,
-                                      uint32_t srcH, uint32_t processingRes, bool seamless,
-                                      EditorAiLotusPrep &outPrep)
-{
-    outPrep = {};
-    if (srcW == 0 || srcH == 0 || diffuseRgba.size() != size_t(srcW) * size_t(srcH) * 4u)
-    {
-        return;
-    }
-
-    EditorAiLotusDepthDims dims;
-    ComputeEditorAiLotusDepthDimensions(srcW, srcH, processingRes, seamless, dims);
-    outPrep.fitW = dims.fitW;
-    outPrep.fitH = dims.fitH;
-    outPrep.haloX = dims.haloX;
-    outPrep.haloY = dims.haloY;
-    outPrep.halo = std::min(outPrep.haloX, outPrep.haloY);
-    outPrep.mirrorPad = !seamless;
-
-    FillPreparedLotusTensorNchw(
-        diffuseRgba, srcW, srcH, seamless ? EdgeSampleMode::Wrap : EdgeSampleMode::Mirror, outPrep);
-}
-
-namespace
-{
 void AverageNchwBoxToHwcPixel(const EditorAiTensorNchw &pred, uint32_t x0, uint32_t x1,
                               uint32_t y0, uint32_t y1, float *dstRgb)
 {
@@ -1990,14 +2139,125 @@ void AverageNchwBoxToHwcPixel(const EditorAiTensorNchw &pred, uint32_t x0, uint3
     dstRgb[1] = std::clamp(sum[1] * inv, 0.0f, 1.0f);
     dstRgb[2] = std::clamp(sum[2] * inv, 0.0f, 1.0f);
 }
+
+struct BilateralKernelTables
+{
+    int radius = 1;
+    int span = 3;
+    std::vector<float> spatial;
+    std::array<float, 513> rangeLut{};
+};
+
+BilateralKernelTables BuildBilateralKernel(float strength)
+{
+    BilateralKernelTables tbl;
+    tbl.radius = std::clamp(int(std::lround(1.0f + 3.0f * strength)), 1, 4);
+    tbl.span = 2 * tbl.radius + 1;
+    const float sigmaSpace = std::max(0.75f, float(tbl.radius) * 0.75f);
+    const float invTwoSpaceSq = 0.5f / (sigmaSpace * sigmaSpace);
+    tbl.spatial.resize(size_t(tbl.span) * size_t(tbl.span));
+    for (int dy = -tbl.radius; dy <= tbl.radius; dy++)
+    {
+        for (int dx = -tbl.radius; dx <= tbl.radius; dx++)
+        {
+            const float d2 = float(dx * dx + dy * dy);
+            tbl.spatial[size_t(dy + tbl.radius) * size_t(tbl.span) + size_t(dx + tbl.radius)] =
+                std::exp(-d2 * invTwoSpaceSq);
+        }
+    }
+
+    const float sigmaColor = 0.02f + 0.12f * strength;
+    const float invTwoColorSq = 0.5f / (sigmaColor * sigmaColor);
+    for (size_t i = 0; i < tbl.rangeLut.size(); i++)
+    {
+        const float diff = float(i) / 512.0f;
+        tbl.rangeLut[i] = std::exp(-(diff * diff) * invTwoColorSq);
+    }
+    return tbl;
+}
+
+std::vector<uint32_t> BuildBilateralCoordMap(uint32_t limit, int radius, bool seamless)
+{
+    const size_t total = size_t(limit) + size_t(2 * radius);
+    std::vector<uint32_t> coords(total);
+    for (size_t i = 0; i < total; i++)
+    {
+        coords[i] = uint32_t(WrapOrClampCoord(int(i) - radius, int(limit), seamless));
+    }
+    return coords;
+}
+
+float FilterBilateralPixel(const std::vector<float> &src, uint32_t width,
+                           const BilateralKernelTables &tbl, const std::vector<uint32_t> &xMap,
+                           const std::vector<uint32_t> &yMap, uint32_t x, uint32_t y)
+{
+    const float center = std::clamp(src[size_t(y) * width + x], 0.0f, 1.0f);
+    float sum = 0.0f;
+    float weightSum = 0.0f;
+    for (int dy = -tbl.radius; dy <= tbl.radius; dy++)
+    {
+        const uint32_t sy = yMap[size_t(int(y) + tbl.radius + dy)];
+        const float *srcRow = src.data() + size_t(sy) * width;
+        const float *spRow = tbl.spatial.data() + size_t(dy + tbl.radius) * size_t(tbl.span);
+        for (int dx = -tbl.radius; dx <= tbl.radius; dx++)
+        {
+            const uint32_t sx = xMap[size_t(int(x) + tbl.radius + dx)];
+            const float nVal = std::clamp(srcRow[sx], 0.0f, 1.0f);
+            const size_t lutIdx = std::min<size_t>(512u, size_t(std::abs(nVal - center) * 512.0f));
+            const float w = spRow[size_t(dx + tbl.radius)] * tbl.rangeLut[lutIdx];
+            sum += w * nVal;
+            weightSum += w;
+        }
+    }
+    return weightSum > 1e-6f ? std::clamp(sum / weightSum, 0.0f, 1.0f) : center;
+}
+
 } // namespace
+
+void ComputeEditorAiUpscaleFitDimensions(uint32_t srcW, uint32_t srcH, uint32_t targetMaxSide,
+                                         uint32_t &outFitW, uint32_t &outFitH)
+{
+    if (srcW == 0 || srcH == 0)
+    {
+        outFitW = 0;
+        outFitH = 0;
+        return;
+    }
+    const uint32_t clampedTarget = std::clamp(targetMaxSide, kMinProcessingRes, kMaxProcessingRes);
+    const uint32_t maxSrc = std::max(srcW, srcH);
+    const double scale = double(clampedTarget) / double(maxSrc);
+    outFitW = RoundToGridAtLeast64(double(srcW) * scale, 64u);
+    outFitH = RoundToGridAtLeast64(double(srcH) * scale, 64u);
+}
+
+void PrepareEditorLotusInputNchw(const std::vector<uint8_t> &diffuseRgba, uint32_t srcW,
+                                 uint32_t srcH, uint32_t processingRes, bool seamless,
+                                 EditorAiLotusPrep &outPrep)
+{
+    outPrep = {};
+    if (srcW == 0 || srcH == 0 || diffuseRgba.size() != size_t(srcW) * size_t(srcH) * 4u)
+    {
+        return;
+    }
+
+    ComputeEditorAiUpscaleFitDimensions(srcW, srcH, processingRes, outPrep.fitW, outPrep.fitH);
+    if (seamless)
+    {
+        const uint32_t maxHalo = std::min({ kSeamlessHaloMaxPx, outPrep.fitW, outPrep.fitH });
+        outPrep.halo = (maxHalo / 32u) * 32u;
+    }
+    else
+    {
+        outPrep.halo = 0u;
+    }
+
+    FillPreparedLotusTensorNchw(diffuseRgba, srcW, srcH, seamless, outPrep);
+}
 
 void DownsampleEditorLotusOutputNchw(const EditorAiTensorNchw &pred, const EditorAiLotusPrep &prep,
                                      uint32_t dstW, uint32_t dstH, std::vector<float> &outHwc01)
 {
     outHwc01.clear();
-    const uint32_t hx = prep.haloX > 0u ? prep.haloX : prep.halo;
-    const uint32_t hy = prep.haloY > 0u ? prep.haloY : prep.halo;
     if (pred.channels < 3 || pred.height <= 0 || pred.width <= 0 || prep.fitW == 0 ||
         prep.fitH == 0 || dstW == 0 || dstH == 0)
     {
@@ -2006,8 +2266,8 @@ void DownsampleEditorLotusOutputNchw(const EditorAiTensorNchw &pred, const Edito
     const uint32_t predW = uint32_t(pred.width);
     const uint32_t predH = uint32_t(pred.height);
     const size_t plane = size_t(predW) * size_t(predH);
-    if (pred.data.size() < 3u * plane || predW < prep.fitW + 2u * hx ||
-        predH < prep.fitH + 2u * hy)
+    if (pred.data.size() < 3u * plane || predW < prep.fitW + 2u * prep.halo ||
+        predH < prep.fitH + 2u * prep.halo)
     {
         return;
     }
@@ -2018,100 +2278,103 @@ void DownsampleEditorLotusOutputNchw(const EditorAiTensorNchw &pred, const Edito
 
     for (uint32_t dy = 0; dy < dstH; dy++)
     {
-        const uint32_t sy0 = hy + uint32_t(std::floor(float(dy) * scaleY));
+        const uint32_t sy0 = prep.halo + uint32_t(std::floor(float(dy) * scaleY));
         const uint32_t sy1 = std::min(
-            hy + prep.fitH,
-            std::max(sy0 + 1u, hy + uint32_t(std::ceil(float(dy + 1u) * scaleY))));
+            prep.halo + prep.fitH,
+            std::max(sy0 + 1u, prep.halo + uint32_t(std::ceil(float(dy + 1u) * scaleY))));
         for (uint32_t dx = 0; dx < dstW; dx++)
         {
-            const uint32_t sx0 = hx + uint32_t(std::floor(float(dx) * scaleX));
+            const uint32_t sx0 = prep.halo + uint32_t(std::floor(float(dx) * scaleX));
             const uint32_t sx1 = std::min(
-                hx + prep.fitW,
-                std::max(sx0 + 1u, hx + uint32_t(std::ceil(float(dx + 1u) * scaleX))));
+                prep.halo + prep.fitW,
+                std::max(sx0 + 1u, prep.halo + uint32_t(std::ceil(float(dx + 1u) * scaleX))));
             const size_t dstIdx = (size_t(dy) * dstW + dx) * 3u;
             AverageNchwBoxToHwcPixel(pred, sx0, sx1, sy0, sy1, outHwc01.data() + dstIdx);
         }
     }
 }
 
-void ComputeMeanRgbPlane01(const EditorAiTensorNchw &pred, size_t plane,
-                           std::vector<float> &outPlane)
+void HealHorizontalSeamBand(std::vector<float> &heightMap, uint32_t width, uint32_t height,
+                            uint32_t rx)
 {
-    outPlane.resize(plane);
-    for (size_t i = 0; i < plane; i++)
+    constexpr float kPi = 3.14159265358979323846f;
+    for (uint32_t y = 0u; y < height; y++)
     {
-        outPlane[i] =
-            (pred.data[0u * plane + i] + pred.data[1u * plane + i] + pred.data[2u * plane + i]) *
-            (1.0f / 3.0f);
-    }
-}
-
-void BoxDownsampleDetrendedHeight(const std::vector<float> &fullD, uint32_t workW,
-                                  const EditorAiLotusPrep &prep, const double coef[3],
-                                  uint32_t dstW, uint32_t dstH, std::vector<float> &outHeight)
-{
-    const uint32_t hx = prep.haloX > 0u ? prep.haloX : prep.halo;
-    const uint32_t hy = prep.haloY > 0u ? prep.haloY : prep.halo;
-    outHeight.resize(size_t(dstW) * size_t(dstH));
-    const float scaleX = float(prep.fitW) / float(dstW);
-    const float scaleY = float(prep.fitH) / float(dstH);
-    for (uint32_t dy = 0; dy < dstH; dy++)
-    {
-        const uint32_t sy0 = hy + uint32_t(std::floor(float(dy) * scaleY));
-        const uint32_t sy1 = std::min(
-            hy + prep.fitH,
-            std::max(sy0 + 1u, hy + uint32_t(std::ceil(float(dy + 1u) * scaleY))));
-        for (uint32_t dx = 0; dx < dstW; dx++)
+        float *row = heightMap.data() + size_t(y) * width;
+        const float dx = row[width - 1u] - row[0];
+        for (uint32_t i = 0u; i < rx; i++)
         {
-            const uint32_t sx0 = hx + uint32_t(std::floor(float(dx) * scaleX));
-            const uint32_t sx1 = std::min(
-                hx + prep.fitW,
-                std::max(sx0 + 1u, hx + uint32_t(std::ceil(float(dx + 1u) * scaleX))));
-            double sum = 0.0;
-            uint32_t count = 0u;
-            for (uint32_t sy = sy0; sy < sy1; sy++)
-            {
-                const double vy = (double(sy) + 0.5 - double(hy)) / double(prep.fitH) * 2.0 - 1.0;
-                for (uint32_t sx = sx0; sx < sx1; sx++)
-                {
-                    const double ux =
-                        (double(sx) + 0.5 - double(hx)) / double(prep.fitW) * 2.0 - 1.0;
-                    const double bias = coef[0] * ux + coef[1] * vy + coef[2] * ux * vy;
-                    sum += double(fullD[size_t(sy) * workW + sx]) - bias;
-                    count++;
-                }
-            }
-            outHeight[size_t(dy) * dstW + dx] = count > 0u ? float(sum / double(count)) : 0.0f;
+            const float w = 0.25f * (1.0f + std::cos(kPi * (float(i) + 0.5f) / float(rx)));
+            row[i] += w * dx;
+            row[width - 1u - i] -= w * dx;
         }
     }
 }
 
-void SolveHaloTiltCoefs(const std::vector<float> &fullD, uint32_t workW, uint32_t workH,
-                        const EditorAiLotusPrep &prep, double coef[3])
+void HealVerticalSeamBand(std::vector<float> &heightMap, uint32_t width, uint32_t height,
+                          uint32_t ry)
 {
-    std::fill(coef, coef + 3, 0.0);
-    const uint32_t hx = prep.haloX > 0u ? prep.haloX : prep.halo;
-    const uint32_t hy = prep.haloY > 0u ? prep.haloY : prep.halo;
-    if (hx == 0u || hy == 0u)
+    constexpr float kPi = 3.14159265358979323846f;
+    for (uint32_t x = 0u; x < width; x++)
     {
-        return;
-    }
-    double AtA[3][3] = {};
-    double Atb[3] = {};
-    BuildHaloTiltNormalEquations(fullD, workW, workH, prep, AtA, Atb);
-    if (!SolveLinearSystem3x3(AtA, Atb, coef))
-    {
-        std::fill(coef, coef + 3, 0.0);
+        const float dy = heightMap[size_t(height - 1u) * width + x] - heightMap[x];
+        for (uint32_t j = 0u; j < ry; j++)
+        {
+            const float w = 0.25f * (1.0f + std::cos(kPi * (float(j) + 0.5f) / float(ry)));
+            heightMap[size_t(j) * width + x] += w * dy;
+            heightMap[size_t(height - 1u - j) * width + x] -= w * dy;
+        }
     }
 }
 
-void ExtractDetrendedEditorLotusDepthHeight(const EditorAiTensorNchw &pred,
-                                            const EditorAiLotusPrep &prep, uint32_t dstW,
-                                            uint32_t dstH, std::vector<float> &outHeight)
+void HealEditorHeightPeriodicSeams(std::vector<float> &heightMap, uint32_t width, uint32_t height)
+{
+    if (width < 2u || height < 2u || heightMap.size() != size_t(width) * size_t(height))
+    {
+        return;
+    }
+    if (width > 8u)
+    {
+        for (uint32_t y = 0u; y < height; y++)
+        {
+            float *row = heightMap.data() + size_t(y) * width;
+            row[0] = row[2];
+            row[1] = 0.5f * (row[2] + row[3]);
+            row[width - 1u] = row[width - 3u];
+            row[width - 2u] = 0.5f * (row[width - 3u] + row[width - 4u]);
+        }
+    }
+    if (height > 8u)
+    {
+        for (uint32_t x = 0u; x < width; x++)
+        {
+            heightMap[x] = heightMap[size_t(2) * width + x];
+            heightMap[size_t(1) * width + x] =
+                0.5f * (heightMap[size_t(2) * width + x] + heightMap[size_t(3) * width + x]);
+            heightMap[size_t(height - 1u) * width + x] =
+                heightMap[size_t(height - 3u) * width + x];
+            heightMap[size_t(height - 2u) * width + x] =
+                0.5f * (heightMap[size_t(height - 3u) * width + x] +
+                        heightMap[size_t(height - 4u) * width + x]);
+        }
+    }
+
+    const uint32_t rx = std::min(width / 2u, std::max(2u, uint32_t(std::lround(double(width) * 0.05))));
+    const uint32_t ry =
+        std::min(height / 2u, std::max(2u, uint32_t(std::lround(double(height) * 0.05))));
+    HealHorizontalSeamBand(heightMap, width, height, rx);
+    HealVerticalSeamBand(heightMap, width, height, ry);
+    for (float &v : heightMap)
+    {
+        v = std::clamp(v, 0.0f, 1.0f);
+    }
+}
+
+void ExtractEditorPbrFusionHeight(const EditorAiTensorNchw &pred, const EditorAiLotusPrep &prep,
+                                  uint32_t dstW, uint32_t dstH, std::vector<float> &outHeight,
+                                  bool healSeamless)
 {
     outHeight.clear();
-    const uint32_t hx = prep.haloX > 0u ? prep.haloX : prep.halo;
-    const uint32_t hy = prep.haloY > 0u ? prep.haloY : prep.halo;
     if (pred.channels < 3 || pred.height <= 0 || pred.width <= 0 || prep.fitW == 0u ||
         prep.fitH == 0u || dstW == 0u || dstH == 0u)
     {
@@ -2120,7 +2383,8 @@ void ExtractDetrendedEditorLotusDepthHeight(const EditorAiTensorNchw &pred,
     const uint32_t workW = uint32_t(pred.width);
     const uint32_t workH = uint32_t(pred.height);
     const size_t plane = size_t(workW) * size_t(workH);
-    if (pred.data.size() < 3u * plane || workW < prep.fitW + 2u * hx || workH < prep.fitH + 2u * hy)
+    if (pred.data.size() < 3u * plane || workW < prep.fitW + 2u * prep.halo ||
+        workH < prep.fitH + 2u * prep.halo)
     {
         return;
     }
@@ -2129,82 +2393,159 @@ void ExtractDetrendedEditorLotusDepthHeight(const EditorAiTensorNchw &pred,
     ComputeMeanRgbPlane01(pred, plane, fullD);
 
     double coef[3] = {};
-    SolveHaloTiltCoefs(fullD, workW, workH, prep, coef);
+    SolveWrapHaloTiltCoefs(fullD, workW, workH, prep, coef);
 
-    BoxDownsampleDetrendedHeight(fullD, workW, prep, coef, dstW, dstH, outHeight);
+    std::vector<float> cropped;
+    CropDetrendedHeightPlane(fullD, workW, prep, coef, cropped);
+    const bool healed = (healSeamless && prep.halo == 0u);
+    if (healed)
+    {
+        HealEditorHeightPeriodicSeams(cropped, prep.fitW, prep.fitH);
+    }
+
+    if (dstW == prep.fitW && dstH == prep.fitH)
+    {
+        outHeight = std::move(cropped);
+    }
+    else if (dstW <= prep.fitW && dstH <= prep.fitH)
+    {
+        ResampleHeightBoxDownsample(cropped, prep.fitW, prep.fitH, dstW, dstH, outHeight);
+    }
+    else
+    {
+        ResampleHeightBilinear(cropped, prep.fitW, prep.fitH, dstW, dstH,
+                               prep.halo > 0u || healed, outHeight);
+    }
     NormalizePercentile01(outHeight);
 }
 
-void ConvertEditorNormals01ToQuakeRayRgba(const std::vector<float> &hwc01, uint32_t width,
-                                          uint32_t height, bool xIsLeft, bool yIsUp,
-                                          std::vector<uint8_t> &outRgba)
+void ApplyEditorHeightBilateralSmooth(const std::vector<float> &srcHeight, uint32_t width,
+                                      uint32_t height, float smoothStrength, bool seamless,
+                                      std::vector<float> &outHeight)
 {
-    outRgba.clear();
     const size_t pixels = size_t(width) * size_t(height);
-    if (width == 0 || height == 0 || hwc01.size() != pixels * 3u)
+    if (width == 0u || height == 0u || srcHeight.size() != pixels)
     {
+        outHeight.clear();
+        return;
+    }
+    const float clamped = std::clamp(smoothStrength, 0.0f, 1.0f);
+    if (!(clamped > 1e-4f))
+    {
+        outHeight = srcHeight;
         return;
     }
 
+    const BilateralKernelTables tbl = BuildBilateralKernel(clamped);
+    const std::vector<uint32_t> xMap = BuildBilateralCoordMap(width, tbl.radius, seamless);
+    const std::vector<uint32_t> yMap = BuildBilateralCoordMap(height, tbl.radius, seamless);
+
+    outHeight.resize(pixels);
+    for (uint32_t y = 0u; y < height; y++)
+    {
+        const size_t row = size_t(y) * width;
+        for (uint32_t x = 0u; x < width; x++)
+        {
+            outHeight[row + x] = FilterBilateralPixel(srcHeight, width, tbl, xMap, yMap, x, y);
+        }
+    }
+}
+
+void ComputeMacroDiffuseLuminance(const std::vector<uint8_t> &diffuseRgba, uint32_t width,
+                                  uint32_t height, bool seamless,
+                                  std::vector<float> &outMacroLuma)
+{
+    const size_t pixels = size_t(width) * size_t(height);
+    std::vector<float> rawLuma(pixels);
+    for (size_t i = 0; i < pixels; i++)
+    {
+        rawLuma[i] = RgbLuminance01(diffuseRgba[i * 4u + 0u], diffuseRgba[i * 4u + 1u],
+                                    diffuseRgba[i * 4u + 2u]);
+    }
+
+    const int blurRadius =
+        std::clamp(int(std::lround(double(std::min(width, height)) / 48.0)), 2, 16);
+    std::vector<float> pass1;
+    BoxBlurScalarPass(rawLuma, width, height, blurRadius, seamless, pass1);
+    BoxBlurScalarPass(pass1, width, height, blurRadius, seamless, outMacroLuma);
+}
+
+void ApplyEditorHeightIntensityBlend(const std::vector<float> &heightMap,
+                                     const std::vector<uint8_t> &diffuseRgba, uint32_t width,
+                                     uint32_t height, float intensityBlend,
+                                     std::vector<float> &outHeight, bool seamless)
+{
+    const size_t pixels = size_t(width) * size_t(height);
+    if (width == 0u || height == 0u || heightMap.size() != pixels ||
+        diffuseRgba.size() != pixels * 4u)
+    {
+        outHeight.clear();
+        return;
+    }
+
+    const float blend = std::clamp(intensityBlend, 0.0f, 0.6f);
+    if (!(blend > 1e-4f))
+    {
+        outHeight = heightMap;
+        return;
+    }
+
+    std::vector<float> macroLuma;
+    ComputeMacroDiffuseLuminance(diffuseRgba, width, height, seamless, macroLuma);
+
+    std::vector<float> sorted = macroLuma;
+    std::sort(sorted.begin(), sorted.end());
+    const float lo = sorted[(sorted.size() - 1u) / 100u];
+    const float hi = sorted[((sorted.size() - 1u) * 99u) / 100u];
+    const float span = hi - lo;
+    const float macroWeight = std::clamp((span - 0.02f) / 0.06f, 0.0f, 1.0f);
+    const float effBlend = blend * macroWeight;
+    if (!(effBlend > 1e-4f))
+    {
+        outHeight = heightMap;
+        return;
+    }
+
+    const float invSpan = 1.0f / std::max(span, 1e-4f);
+    outHeight.resize(pixels);
+    for (size_t i = 0; i < pixels; i++)
+    {
+        const float baseH = std::clamp(heightMap[i], 0.0f, 1.0f);
+        const float macroNorm = std::clamp((macroLuma[i] - lo) * invSpan, 0.0f, 1.0f);
+        outHeight[i] = (1.0f - effBlend) * baseH + effBlend * macroNorm;
+    }
+    NormalizePercentile01(outHeight);
+}
+
+void BuildEditorAdjustedHeightFieldAndRgba(const std::vector<float> &smoothedHeight,
+                                           uint32_t width, uint32_t height, bool invertHeight,
+                                           const EditorAiToneParams &tone,
+                                           std::vector<float> &outAdjHeight,
+                                           std::vector<uint8_t> &outRgba)
+{
+    const size_t pixels = size_t(width) * size_t(height);
+    if (width == 0u || height == 0u || smoothedHeight.size() != pixels)
+    {
+        outAdjHeight.clear();
+        outRgba.clear();
+        return;
+    }
+    const float gain = std::clamp(tone.contrastGain, 0.2f, 3.0f);
+    const float bias = std::clamp(tone.biasThreshold, -0.5f, 0.8f);
+    outAdjHeight.resize(pixels);
     outRgba.resize(pixels * 4u);
     for (size_t i = 0; i < pixels; i++)
     {
-        const float vx = hwc01[i * 3u + 0u] * 2.0f - 1.0f;
-        const float vy = hwc01[i * 3u + 1u] * 2.0f - 1.0f;
-        const float vz = hwc01[i * 3u + 2u] * 2.0f - 1.0f;
-        const float nx = xIsLeft ? -vx : vx;
-        const float ny = yIsUp ? -vy : vy;
-        const float nz = std::max(vz, 0.08f);
-        WriteNormalizedNormalPixel(nx, ny, nz, outRgba.data() + i * 4u);
+        const float clamped = std::clamp(smoothedHeight[i], 0.0f, 1.0f);
+        const float baseH = invertHeight ? (1.0f - clamped) : clamped;
+        const float adj = std::clamp((baseH - 0.5f) * gain + 0.5f + bias, 0.0f, 1.0f);
+        outAdjHeight[i] = adj;
+        const uint8_t v = FloatToByte(adj);
+        outRgba[i * 4u + 0u] = v;
+        outRgba[i * 4u + 1u] = v;
+        outRgba[i * 4u + 2u] = v;
+        outRgba[i * 4u + 3u] = 255u;
     }
-}
-
-void IntegrateEditorNormalMapHeight(const std::vector<uint8_t> &baseNormalRgba, uint32_t width,
-                                    uint32_t height, bool seamless, std::vector<float> &outHeight)
-{
-    outHeight.clear();
-    const size_t pixels = size_t(width) * size_t(height);
-    if (width == 0 || height == 0 || baseNormalRgba.size() != pixels * 4u)
-    {
-        return;
-    }
-
-    std::vector<PoissonGridLevel> levels;
-    levels.emplace_back();
-    levels.back().w = width;
-    levels.back().h = height;
-    levels.back().hVal.assign(pixels, 0.0f);
-    BuildPoissonDivergence(baseNormalRgba, width, height, seamless, levels.back().rhs);
-
-    while (levels.back().w > 4u || levels.back().h > 4u)
-    {
-        levels.push_back(CoarsenPoissonLevel(levels.back(), seamless));
-    }
-
-    for (size_t lvlIdx = levels.size(); lvlIdx > 0u; lvlIdx--)
-    {
-        const size_t i = lvlIdx - 1u;
-        PoissonGridLevel &cur = levels[i];
-        if (i + 1u < levels.size())
-        {
-            const PoissonGridLevel &coarse = levels[i + 1u];
-            for (uint32_t y = 0; y < cur.h; y++)
-            {
-                const float v = (float(y) + 0.5f) / float(cur.h);
-                for (uint32_t x = 0; x < cur.w; x++)
-                {
-                    const float u = (float(x) + 0.5f) / float(cur.w);
-                    cur.hVal[size_t(y) * cur.w + x] =
-                        SampleGridBilinear(coarse.hVal, coarse.w, coarse.h, u, v, seamless);
-                }
-            }
-        }
-        const int iters = (i == levels.size() - 1u) ? 64 : 28;
-        RelaxPoissonRedBlack(cur, seamless, iters);
-    }
-
-    outHeight = std::move(levels.front().hVal);
-    NormalizePercentile01(outHeight);
 }
 
 namespace
@@ -2223,11 +2564,7 @@ bool DispatchAiPredictionBackend(const EditorAiInferenceRequest &activeReq,
     {
         return RunRealPlksrUpscalePipeline(activeReq, workerExe, modelPath, cancelRequested, res);
     }
-    if (IsEditorAiLotusBackend(activeReq.backend))
-    {
-        return RunLotusPredictionPipeline(activeReq, workerExe, modelPath, cancelRequested, res);
-    }
-    return RunDeepBumpPredictionPipeline(activeReq, workerExe, modelPath, cancelRequested, res);
+    return RunPbrFusionPredictionPipeline(activeReq, workerExe, modelPath, cancelRequested, res);
 }
 } // namespace
 
@@ -2250,6 +2587,11 @@ EditorAiInferenceResult RunEditorAiTextureInference(const EditorAiInferenceReque
         res.providerLabel = "Native C++";
         res.ok = true;
         return res;
+    }
+
+    if (req.provider == EditorAiProvider::GeminiApi && req.mapKind != EditorAiMapKind::Delight)
+    {
+        return RunEditorAiGeminiInference(req, cancelRequested);
     }
 
     const std::filesystem::path workerExe = FindEditorAiWorkerExecutable(req.exeDir);
@@ -2408,58 +2750,6 @@ void BuildEditorNormalMapFromHeight(const std::vector<float> &heightMap, uint32_
     }
 }
 
-void AdjustEditorNormalMap(const std::vector<uint8_t> &rawNormalRgba, uint32_t width,
-                           uint32_t height, const std::vector<uint8_t> *diffuseRgba,
-                           const EditorAiNormalParams &params,
-                           std::vector<uint8_t> &outNormalRgba)
-{
-    outNormalRgba.clear();
-    const size_t pixels = size_t(width) * size_t(height);
-    if (width == 0 || height == 0 || rawNormalRgba.size() != pixels * 4u)
-    {
-        return;
-    }
-
-    std::vector<float> detailField;
-    if (diffuseRgba != nullptr && diffuseRgba->size() == pixels * 4u && params.microDetail > 0.0f)
-    {
-        detailField.assign(pixels, 0.0f);
-        AddDiffuseMicroDetailField(width, height, diffuseRgba, params, detailField);
-    }
-
-    outNormalRgba.resize(pixels * 4u);
-    const float strength = std::clamp(params.strength, 0.05f, 6.0f);
-    const float reliefSign = params.invertHeight ? -1.0f : 1.0f;
-    const float yChannelSign = params.invertY ? -1.0f : 1.0f;
-    const ScalarFieldView detailView{ detailField, width, height, params.seamless };
-
-    for (int y = 0; y < int(height); y++)
-    {
-        for (int x = 0; x < int(width); x++)
-        {
-            const size_t idx = size_t(y) * width + size_t(x);
-            const uint8_t *src = rawNormalRgba.data() + idx * 4u;
-            const float bx = (float(src[0]) - 128.0f) / 127.0f;
-            const float by = (float(src[1]) - 128.0f) / 127.0f;
-            const float bz = std::max(0.08f, (float(src[2]) - 128.0f) / 127.0f);
-
-            float nx = (bx / bz) * reliefSign * strength;
-            float ny = (by / bz) * reliefSign * yChannelSign * strength;
-
-            if (!detailField.empty())
-            {
-                float dhdx = 0.0f;
-                float dhdy = 0.0f;
-                ComputeScharrSlopeAt(detailView, x, y, dhdx, dhdy);
-                nx += -dhdx * (4.0f * strength);
-                ny += (params.invertY ? 1.0f : -1.0f) * dhdy * (4.0f * strength);
-            }
-
-            WriteNormalizedNormalPixel(nx, ny, 1.0f, outNormalRgba.data() + idx * 4u);
-        }
-    }
-}
-
 void BuildEditorHeightPreviewRgba(const std::vector<float> &heightMap, uint32_t width,
                                   uint32_t height, bool invertHeight,
                                   std::vector<uint8_t> &outRgba)
@@ -2542,6 +2832,16 @@ void ApplyEditorGlossAdjustments(const std::vector<uint8_t> &rawRgba, uint32_t w
                                  uint32_t height, const EditorAiToneParams &tone,
                                  std::vector<uint8_t> &outGlossRgba)
 {
+    EditorAiPbrGlossParams params;
+    params.tone = tone;
+    ApplyEditorGlossPostProcess(rawRgba, width, height, true, params, outGlossRgba);
+}
+
+void ApplyEditorGlossPostProcess(const std::vector<uint8_t> &rawRgba, uint32_t width,
+                                 uint32_t height, bool seamless,
+                                 const EditorAiPbrGlossParams &params,
+                                 std::vector<uint8_t> &outGlossRgba)
+{
     const size_t pixels = size_t(width) * size_t(height);
     if (width == 0 || height == 0 || rawRgba.size() != pixels * 4u)
     {
@@ -2549,13 +2849,24 @@ void ApplyEditorGlossAdjustments(const std::vector<uint8_t> &rawRgba, uint32_t w
         return;
     }
 
-    const float gain = std::clamp(tone.contrastGain, 0.1f, 4.0f);
-    const float bias = std::clamp(tone.biasThreshold, -1.0f, 1.0f);
+    std::vector<float> field(pixels);
+    for (size_t i = 0; i < pixels; i++)
+    {
+        field[i] = RgbLuminance01(rawRgba[i * 4u + 0u], rawRgba[i * 4u + 1u], rawRgba[i * 4u + 2u]);
+    }
+    if (params.smooth > 1e-4f)
+    {
+        std::vector<float> smoothed;
+        ApplyEditorHeightBilateralSmooth(field, width, height, params.smooth, seamless, smoothed);
+        field = std::move(smoothed);
+    }
+
+    const float gain = std::clamp(params.tone.contrastGain, 0.1f, 4.0f);
+    const float bias = std::clamp(params.tone.biasThreshold, -1.0f, 1.0f);
     outGlossRgba.resize(pixels * 4u);
     for (size_t i = 0; i < pixels; i++)
     {
-        const float lum =
-            RgbLuminance01(rawRgba[i * 4u + 0u], rawRgba[i * 4u + 1u], rawRgba[i * 4u + 2u]);
+        const float lum = params.invert ? (1.0f - field[i]) : field[i];
         const uint8_t v = FloatToByte((lum - 0.5f) * gain + 0.5f + bias);
         outGlossRgba[i * 4u + 0u] = v;
         outGlossRgba[i * 4u + 1u] = v;
@@ -3026,6 +3337,26 @@ bool WriteEditorRgbaTga(const std::filesystem::path &path, uint32_t width, uint3
     return out.good();
 }
 
+const char *EditorAiMapKindSubdir(EditorAiMapKind kind)
+{
+    switch (kind)
+    {
+    case EditorAiMapKind::Normals:
+        return "normal_map";
+    case EditorAiMapKind::Height:
+        return "height_map";
+    case EditorAiMapKind::Gloss:
+        return "gloss_map";
+    case EditorAiMapKind::Emissive:
+        return "emissive_map";
+    case EditorAiMapKind::Delight:
+        return "delit";
+    case EditorAiMapKind::Upscale:
+        return "upscaled";
+    }
+    return "normal_map";
+}
+
 std::string BuildGeneratedTextureRelativePath(const std::string &materialName, EditorAiMapKind kind)
 {
     static constexpr std::string_view kInvalidChars = ":*?\"<>| ";
@@ -3063,41 +3394,6 @@ std::string BuildGeneratedTextureRelativePath(const std::string &materialName, E
     {
         stem = "material";
     }
-    return "textures/ai_generated/" + stem + "_" + EditorAiMapKindId(kind) + ".tga";
-}
-
-std::string BuildUniqueGeneratedTextureRelativePath(
-    const std::filesystem::path &outRoot, const std::string &materialName, EditorAiMapKind kind,
-    const std::function<bool(const std::string &)> &extraExists)
-{
-    std::string base = BuildGeneratedTextureRelativePath(materialName, kind);
-    const auto isTaken = [&outRoot, &extraExists](const std::string &candidate) {
-        std::error_code ec;
-        if (std::filesystem::exists(outRoot / candidate, ec))
-        {
-            return true;
-        }
-        return extraExists && extraExists(candidate);
-    };
-
-    if (!isTaken(base))
-    {
-        return base;
-    }
-
-    const size_t dot = base.rfind(".tga");
-    const std::string prefix = (dot != std::string::npos) ? base.substr(0, dot) : base;
-    const std::string ext = (dot != std::string::npos) ? base.substr(dot) : ".tga";
-    for (uint32_t suffix = 2u; suffix < 100000u; suffix++)
-    {
-        std::string candidate = prefix;
-        candidate += '_';
-        candidate += std::to_string(suffix);
-        candidate += ext;
-        if (!isTaken(candidate))
-        {
-            return candidate;
-        }
-    }
-    return {};
+    return std::string("textures/") + EditorAiMapKindSubdir(kind) + "/" + stem + "_" +
+           EditorAiMapKindId(kind) + ".tga";
 }

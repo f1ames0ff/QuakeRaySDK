@@ -543,29 +543,13 @@ EditorAiModelDownloadSpec GetEditorAiModelDownloadSpec(EditorAiBackend backend)
 {
     switch (backend)
     {
-    case EditorAiBackend::LotusNormalD:
+    case EditorAiBackend::PbrFusion4:
         return {
-            "lotus-normal-d-v1-1-fp16.gguf",
-            "https://huggingface.co/f13d/lotus-normal-d-v1-1-fp16.gguf/resolve/main/"
-            "lotus-normal-d-v1-1-fp16.gguf",
-            "5be392eed0cf3bf6d3ad18b621896517764955a012f91ee99e149fb1c19edbc1",
-            1896418592ULL,
-        };
-    case EditorAiBackend::LotusDepthD:
-        return {
-            "lotus-depth-d-v2-0-disparity-fp16.gguf",
-            "https://huggingface.co/f13d/lotus-depth-d-v2-0-disparity-fp16.gguf/resolve/main/"
-            "lotus-depth-d-v2-0-disparity-fp16.gguf",
-            "8a6833f61391e97e3a33eb3a0fb9fda5243e83f7bacde1660a13bd418b0110c4",
-            1896418592ULL,
-        };
-    case EditorAiBackend::DeepBump:
-        return {
-            "deepbump256-fp16.gguf",
-            "https://huggingface.co/f13d/deepbump256-fp16.gguf/resolve/main/"
-            "deepbump256-fp16.gguf",
-            "dafc52f7219ec38b085c54a460017605b8b1eab4b6de274e6a584c4de839490d",
-            13267104ULL,
+            "pbrfusion4-fp16.gguf",
+            "https://huggingface.co/f13d/pbrfusion4-fp16.gguf/resolve/main/"
+            "pbrfusion4-fp16.gguf",
+            "d96e4e97a4f9cfc4e76867cc592aa6de415a7612e27098e53aebc84a63f8a123",
+            1896418560ULL,
         };
     case EditorAiBackend::StableDelight:
         return {
@@ -584,7 +568,7 @@ EditorAiModelDownloadSpec GetEditorAiModelDownloadSpec(EditorAiBackend backend)
             14854656ULL,
         };
     }
-    return GetEditorAiModelDownloadSpec(EditorAiBackend::DeepBump);
+    return GetEditorAiModelDownloadSpec(EditorAiBackend::PbrFusion4);
 }
 
 std::string ComputeEditorBufferSha256Hex(const uint8_t *data, size_t size)

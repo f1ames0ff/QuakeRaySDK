@@ -269,6 +269,7 @@ private:
     bool UpdateWorldSamplers(uint32_t frameIndex, const QrDrawFrameTexturesParams *pTexturesParams);
 
     VkCommandBuffer BeginFrame(const QrStartFrameInfo &startInfo);
+    void SubmitPendingPreFrameCmd();
     void AcquireFrameImage(bool allowRecreate);
     void CompleteAcquireForPresent();
     bool RenderThroughRhi(const QrDrawFrameInfo &drawInfo);

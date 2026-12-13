@@ -16,6 +16,7 @@
 //
 
 #include "Assets.h"
+#include "EditorAiGeminiClient.h"
 #include "EditorAiModelDownload.h"
 #include "EditorAiTexture.h"
 #include "EditorAiWorkerClient.h"
@@ -43,6 +44,10 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+
+#if !defined(_WIN32)
+#    include <sys/stat.h>
+#endif
 #include <string>
 #include <vector>
 
@@ -3669,6 +3674,32 @@ bool VerifyAiUpscaleFitDimensions()
                  "ComputeEditorAiUpscaleFitDimensions mismatch");
 }
 
+bool VerifyAiLocalConfigAliases(const std::filesystem::path &cfgPath)
+{
+    static constexpr const char *kLegacyNames[] = {
+        "deepbump",
+        "local",
+        "lotus_depth_d",
+        "lotus_normal_d",
+    };
+    for (const char *legacy : kLegacyNames)
+    {
+        {
+            std::ofstream f(cfgPath, std::ios::binary | std::ios::trunc);
+            f << "{\n  \"active_backend\": \"" << legacy << "\",\n  \"processing_res\": 768\n}\n";
+        }
+        EditorAiLocalConfig cfg;
+        std::string err;
+        if (!Check(LoadEditorAiLocalConfig(cfgPath, cfg, err) &&
+                       cfg.activeBackend == EditorAiBackend::PbrFusion4,
+                   (std::string("Legacy alias failed mapping to PbrFusion4: ") + legacy).c_str()))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool TestAiLocalConfigAndUpscaleFit()
 {
     ScopedTempTestDir tmp("qray_test_ai_local");
@@ -3677,41 +3708,57 @@ bool TestAiLocalConfigAndUpscaleFit()
     EditorAiLocalConfig cfg;
     std::string err;
     if (!Check(LoadEditorAiLocalConfig(cfgPath, cfg, err) &&
-                   cfg.activeBackend == EditorAiBackend::DeepBump && cfg.processingRes == 768u,
-               "missing ai_local.json should default to DeepBump at 768 px"))
+                   cfg.activeBackend == EditorAiBackend::PbrFusion4 && cfg.processingRes == 768u,
+               "missing ai_local.json should default to PbrFusion4 at 768 px"))
     {
         return false;
     }
 
-    cfg.activeBackend = EditorAiBackend::LotusDepthD;
+    const bool idOk =
+        std::string(EditorAiBackendId(EditorAiBackend::PbrFusion4)) == "pbrfusion4" &&
+        std::string(EditorAiBackendDisplayName(EditorAiBackend::PbrFusion4)) ==
+            "PBRFusion4 (GGUF)" &&
+        std::string(EditorAiBackendModelFilename(EditorAiBackend::PbrFusion4)) ==
+            "pbrfusion4-fp16.gguf";
+    if (!Check(idOk, "PbrFusion4 backend identifiers mismatch"))
+    {
+        return false;
+    }
+
+    cfg.activeBackend = EditorAiBackend::StableDelight;
     cfg.processingRes = 128u; // Should clamp to >= 512.
     cfg.modelsDir = tmp.dir.string();
     if (!Check(SaveEditorAiLocalConfig(cfgPath, cfg, err) &&
                    LoadEditorAiLocalConfig(cfgPath, cfg, err) &&
-                   cfg.activeBackend == EditorAiBackend::LotusDepthD &&
+                   cfg.activeBackend == EditorAiBackend::StableDelight &&
                    cfg.processingRes == 512u && cfg.modelsDir == tmp.dir.string(),
                "ai_local.json save/reload or processingRes clamping failed"))
     {
         return false;
     }
 
-    cfg.activeBackend = EditorAiBackend::DeepBump;
+    cfg.activeBackend = EditorAiBackend::PbrFusion4;
     cfg.processingRes = 1024u;
     if (!Check(SaveEditorAiLocalConfig(cfgPath, cfg, err) &&
                    LoadEditorAiLocalConfig(cfgPath, cfg, err) &&
-                   cfg.activeBackend == EditorAiBackend::DeepBump && cfg.processingRes == 1024u,
+                   cfg.activeBackend == EditorAiBackend::PbrFusion4 && cfg.processingRes == 1024u,
                "ai_local.json 1024 px round-trip failed"))
     {
         return false;
     }
 
-    const std::filesystem::path dummyModel = tmp.dir / "lotus-normal-d-v1-1-fp16.gguf";
+    if (!VerifyAiLocalConfigAliases(cfgPath))
+    {
+        return false;
+    }
+
+    const std::filesystem::path dummyModel = tmp.dir / "pbrfusion4-fp16.gguf";
     {
         std::ofstream mf(dummyModel, std::ios::binary);
         mf << "gguf";
     }
     const std::filesystem::path resolved =
-        ResolveEditorAiModelPath(EditorAiBackend::LotusNormalD, "", tmp.dir.string());
+        ResolveEditorAiModelPath(EditorAiBackend::PbrFusion4, "", tmp.dir.string());
     if (!Check(resolved == dummyModel.lexically_normal(),
                "ResolveEditorAiModelPath failed finding modelsDir GGUF file"))
     {
@@ -3784,22 +3831,6 @@ bool TestAiHeightToNormalAndInvertHeight()
                              norm[topIdx + 1] < 128u && inv[topIdx + 1] > 128u;
     if (!Check(centerFlat && signFlipped,
                "Invert Height must flip convex bump into concave recess"))
-    {
-        return false;
-    }
-
-    std::vector<uint8_t> adjInv;
-    p.strength = 1.0f;
-    p.invertHeight = true;
-    AdjustEditorNormalMap(norm, kSize, kSize, &diffuse, p, adjInv);
-
-    p.invertHeight = false;
-    p.invertY = true;
-    std::vector<uint8_t> adjFlipY;
-    AdjustEditorNormalMap(norm, kSize, kSize, &diffuse, p, adjFlipY);
-    if (!Check(adjInv[leftIdx + 0] > 128u && adjFlipY[leftIdx + 0] < 128u &&
-                   adjFlipY[topIdx + 1] > 128u,
-               "AdjustEditorNormalMap must support invertHeight and invertY directly"))
     {
         return false;
     }
@@ -3880,39 +3911,6 @@ bool VerifySkinnyLotusTrimAlignment()
                  "PrepareEditorLotusInputNchw must pad skinny 16x128 trims to multiples of 64");
 }
 
-bool VerifyNormalAxisAndPoisson()
-{
-    const std::vector<float> lotusSample = { 0.25f, 0.25f, 0.9f };
-    const std::vector<float> deepbumpSample = { 0.75f, 0.25f, 0.9f };
-    std::vector<uint8_t> lotusOut;
-    std::vector<uint8_t> dbOut;
-    ConvertEditorNormals01ToQuakeRayRgba(lotusSample, 1u, 1u, true, true, lotusOut);
-    ConvertEditorNormals01ToQuakeRayRgba(deepbumpSample, 1u, 1u, false, true, dbOut);
-    if (!Check(lotusOut.size() == 4u && lotusOut == dbOut && lotusOut[0] > 180u &&
-                   lotusOut[1] > 180u && lotusOut[2] > 180u,
-               "Lotus vs DeepBump normal axis orientation mismatch"))
-    {
-        return false;
-    }
-
-    constexpr uint32_t kSize = 32u;
-    std::vector<float> height;
-    std::vector<uint8_t> diffuse;
-    BuildTestBumpField(kSize, height, diffuse);
-    EditorAiNormalParams p;
-    p.strength = 1.0f;
-    p.microDetail = 0.0f;
-    std::vector<uint8_t> norm;
-    BuildEditorNormalMapFromHeight(height, kSize, kSize, &diffuse, p, norm);
-
-    std::vector<float> integrated;
-    IntegrateEditorNormalMapHeight(norm, kSize, kSize, true, integrated);
-    const float centerH = integrated[size_t(16) * kSize + 16u];
-    const float cornerH = integrated[size_t(2) * kSize + 2u];
-    return Check(integrated.size() == size_t(kSize) * kSize && centerH > cornerH + 0.25f,
-                 "IntegrateEditorNormalMapHeight must reconstruct convex bump higher at center");
-}
-
 void BuildSyntheticAiDiffuseTile(uint32_t size, std::vector<uint8_t> &diffuse)
 {
     diffuse.assign(size_t(size) * size * 4u, 48u);
@@ -3938,93 +3936,7 @@ void BuildSyntheticAiDiffuseTile(uint32_t size, std::vector<uint8_t> &diffuse)
     }
 }
 
-bool VerifyLiveWorkerModelForTest(EditorAiBackend backend, const std::vector<uint8_t> &diffuse,
-                                  uint32_t size, const char *label)
-{
-    if (!IsEditorAiWorkerAvailable(".") || ResolveEditorAiModelPath(backend, ".").empty())
-    {
-        return true;
-    }
-    EditorAiInferenceRequest req;
-    req.backend = backend;
-    req.mapKind = EditorAiMapKind::Normals;
-    req.width = size;
-    req.height = size;
-    req.processingRes = 512u;
-    req.diffuseRgba = diffuse;
-    int32_t lastPct = -1;
-    req.progressCb = [&lastPct](int32_t pct, const std::string &) { lastPct = pct; };
-    const EditorAiInferenceResult res = RunEditorAiTextureInference(req);
-    return Check(res.ok && lastPct >= 10 && res.rawNormalRgba.size() == size_t(size) * size * 4u &&
-                     res.rawHeight.size() == size_t(size) * size,
-                 (std::string(label) + ": " + res.errorMessage).c_str());
-}
-
-bool VerifyDeepBumpNonSeamlessUniformity()
-{
-    if (!IsEditorAiWorkerAvailable(".") ||
-        ResolveEditorAiModelPath(EditorAiBackend::DeepBump, ".").empty())
-    {
-        return true;
-    }
-
-    constexpr uint32_t kSize = 128u;
-    std::vector<uint8_t> diffuse(size_t(kSize) * kSize * 4u, 255u);
-    for (uint32_t y = 0; y < kSize; y++)
-    {
-        for (uint32_t x = 0; x < kSize; x++)
-        {
-            const float fx = std::abs(float(x % 16u) - 7.5f) / 7.5f;
-            const float fy = std::abs(float(y % 16u) - 7.5f) / 7.5f;
-            const float bump = std::max(0.0f, 1.0f - std::max(fx, fy));
-            const uint8_t lum = uint8_t(std::lround(24.0f + 56.0f * bump));
-            const size_t idx = (size_t(y) * kSize + x) * 4u;
-            diffuse[idx + 0u] = lum;
-            diffuse[idx + 1u] = lum;
-            diffuse[idx + 2u] = lum;
-        }
-    }
-
-    EditorAiInferenceRequest req;
-    req.backend = EditorAiBackend::DeepBump;
-    req.mapKind = EditorAiMapKind::Normals;
-    req.width = kSize;
-    req.height = kSize;
-    req.seamless = false;
-    req.diffuseRgba = diffuse;
-    const EditorAiInferenceResult res = RunEditorAiTextureInference(req);
-    if (!Check(res.ok && res.rawNormalRgba.size() == size_t(kSize) * kSize * 4u,
-               ("Live DeepBump non-seamless inference failed: " + res.errorMessage).c_str()))
-    {
-        return false;
-    }
-
-    const auto quadrantRedStd = [&](uint32_t x0, uint32_t y0) -> double {
-        double sum = 0.0;
-        double sumSq = 0.0;
-        const size_t count = size_t(64u) * 64u;
-        for (uint32_t y = y0; y < y0 + 64u; y++)
-        {
-            for (uint32_t x = x0; x < x0 + 64u; x++)
-            {
-                const double v = double(res.rawNormalRgba[(size_t(y) * kSize + x) * 4u]);
-                sum += v;
-                sumSq += v * v;
-            }
-        }
-        const double mean = sum / double(count);
-        return std::sqrt(std::max(0.0, sumSq / double(count) - mean * mean));
-    };
-
-    const double tlStd = quadrantRedStd(0u, 0u);
-    const double brStd = quadrantRedStd(64u, 64u);
-    const double ratio = (brStd > 1e-6) ? (tlStd / brStd) : 0.0;
-    return Check(tlStd > 4.0 && brStd > 4.0 && ratio >= 0.65 && ratio <= 1.55,
-                 "Non-seamless 128x128 DeepBump output must remain sharp and uniform across "
-                 "quadrants");
-}
-
-bool VerifyNativeAndLiveWorkerInference()
+bool VerifyNativeEmissiveInference()
 {
     constexpr uint32_t kSize = 64u;
     std::vector<uint8_t> diffuse;
@@ -4037,32 +3949,8 @@ bool VerifyNativeAndLiveWorkerInference()
     emissiveReq.diffuseRgba = diffuse;
     const EditorAiInferenceResult emRes = RunEditorAiTextureInference(emissiveReq);
     const size_t hotIdx = (size_t(32) * kSize + 32u) * 4u;
-    if (!Check(emRes.ok && emRes.rawColorRgba[0] == 0u && emRes.rawColorRgba[hotIdx] > 64u,
-               "Native Emissive extraction failed"))
-    {
-        return false;
-    }
-
-    if (!VerifyLiveWorkerModelForTest(EditorAiBackend::DeepBump, diffuse, kSize,
-                                      "Live C++ DeepBump GGUF inference failed"))
-    {
-        return false;
-    }
-
-    if (!VerifyDeepBumpNonSeamlessUniformity())
-    {
-        return false;
-    }
-
-    const char *testLotusEnv = std::getenv("QRAY_TEST_LOTUS_GGUF");
-    if (testLotusEnv != nullptr && std::string(testLotusEnv) == "1" &&
-        !VerifyLiveWorkerModelForTest(EditorAiBackend::LotusNormalD, diffuse, kSize,
-                                      "Live C++ Lotus GGUF inference failed"))
-    {
-        return false;
-    }
-
-    return true;
+    return Check(emRes.ok && emRes.rawColorRgba[0] == 0u && emRes.rawColorRgba[hotIdx] > 64u,
+                 "Native Emissive extraction failed");
 }
 
 bool VerifyDiffusePrepAndUniqueOverridePath()
@@ -4113,32 +4001,51 @@ bool VerifyDiffusePrepAndUniqueOverridePath()
     }
     PreprocessEditorAiDiffuse(checker, kStepSize, kStepSize, EditorAiDiffusePrepParams{ 0.0f, 1.0f, true },
                               out);
-    if (!Check(out[0] > 80u && out[4] < 180u, "Pre-smooth must damp high-frequency step contrast"))
-    {
-        return false;
-    }
-
-    ScopedTempTestDir tmp("qray_test_unique_ai_path");
-    const std::string p1 = BuildUniqueGeneratedTextureRelativePath(tmp.dir, "textures/base_wall/metal1",
-                                                                 EditorAiMapKind::Normals);
-    std::filesystem::create_directories((tmp.dir / p1).parent_path());
-    std::ofstream(tmp.dir / p1, std::ios::binary) << "tga";
-    const std::string p2 = BuildUniqueGeneratedTextureRelativePath(tmp.dir, "textures/base_wall/metal1",
-                                                                 EditorAiMapKind::Normals);
-    const std::string p3 = BuildUniqueGeneratedTextureRelativePath(
-        tmp.dir, "textures/base_wall/metal1", EditorAiMapKind::Normals,
-        [&p2](const std::string &c) { return c == p2; });
-    return Check(p1 == "textures/ai_generated/base_wall/metal1_normals.tga" &&
-                     p2 == "textures/ai_generated/base_wall/metal1_normals_2.tga" &&
-                     p3 == "textures/ai_generated/base_wall/metal1_normals_3.tga",
-                 "BuildUniqueGeneratedTextureRelativePath collision suffix mismatch");
+    return Check(out[0] > 80u && out[4] < 180u, "Pre-smooth must damp high-frequency step contrast");
 }
 
-bool TestAiCppLotusPrepPoissonAndWorker()
+bool VerifyPerKindAiOutputPathsAndOverwrite()
+{
+    const std::string pNorm =
+        BuildGeneratedTextureRelativePath("textures/base_wall/metal1", EditorAiMapKind::Normals);
+    const std::string pHeight =
+        BuildGeneratedTextureRelativePath("textures/base_wall/metal1", EditorAiMapKind::Height);
+    const std::string pGloss =
+        BuildGeneratedTextureRelativePath("textures/base_wall/metal1", EditorAiMapKind::Gloss);
+    const std::string pEmiss =
+        BuildGeneratedTextureRelativePath("textures/base_wall/metal1", EditorAiMapKind::Emissive);
+    const std::string pUp =
+        BuildGeneratedTextureRelativePath("textures/base_wall/metal1", EditorAiMapKind::Upscale);
+    const std::string pDelit =
+        BuildGeneratedTextureRelativePath("textures/base_wall/metal1", EditorAiMapKind::Delight);
+    const bool pathsOk =
+        pNorm == "textures/normal_map/base_wall/metal1_normals.tga" &&
+        pHeight == "textures/height_map/base_wall/metal1_height.tga" &&
+        pGloss == "textures/gloss_map/base_wall/metal1_gloss.tga" &&
+        pEmiss == "textures/emissive_map/base_wall/metal1_emissive.tga" &&
+        pUp == "textures/upscaled/base_wall/metal1_upscaled.tga" &&
+        pDelit == "textures/delit/base_wall/metal1_delit.tga" &&
+        BuildGeneratedTextureRelativePath("textures/base_wall/metal1", EditorAiMapKind::Normals) ==
+            pNorm;
+
+    ScopedTempTestDir tmp("qray_test_overwrite_ai_path");
+    const std::vector<uint8_t> first(16u * 4u, 42u);
+    const std::vector<uint8_t> second(16u * 4u, 199u);
+    const bool wroteBoth = WriteEditorRgbaTga(tmp.dir / pNorm, 4u, 4u, first) &&
+                           WriteEditorRgbaTga(tmp.dir / pNorm, 4u, 4u, second);
+    std::ifstream in(tmp.dir / pNorm, std::ios::binary | std::ios::ate);
+    const bool overwriteOk =
+        wroteBoth && in.good() && size_t(in.tellg()) == 18u + 16u * 4u &&
+        (in.seekg(18), uint8_t(in.get()) == 199u);
+    return Check(pathsOk && overwriteOk,
+                 "BuildGeneratedTextureRelativePath per-kind folders and overwrite failed");
+}
+
+bool TestAiCppLotusPrepAndWorker()
 {
     return VerifyLotusPrepAndDownsample() && VerifySkinnyLotusTrimAlignment() &&
-           VerifyNormalAxisAndPoisson() && VerifyDiffusePrepAndUniqueOverridePath() &&
-           VerifyNativeAndLiveWorkerInference();
+           VerifyDiffusePrepAndUniqueOverridePath() && VerifyPerKindAiOutputPathsAndOverwrite() &&
+           VerifyNativeEmissiveInference();
 }
 
 bool VerifyWorkerStdoutParsing()
@@ -4207,24 +4114,25 @@ bool VerifyOnlineDownloadBehavior()
     }
 
     ScopedTempTestDir tmp("qray_test_ai_online_dl");
-    const EditorAiModelDownloadSpec dbSpec = GetEditorAiModelDownloadSpec(EditorAiBackend::DeepBump);
-    const std::filesystem::path goodPath = tmp.dir / dbSpec.filename;
+    const EditorAiModelDownloadSpec upSpec =
+        GetEditorAiModelDownloadSpec(EditorAiBackend::RealPlksrPbrify);
+    const std::filesystem::path goodPath = tmp.dir / upSpec.filename;
     EditorAiDownloadProgress progress;
     const EditorAiDownloadResult okRes = DownloadEditorAiFile(
-        dbSpec.url, goodPath, dbSpec.sha256Hex, dbSpec.expectedBytes, &progress, nullptr);
+        upSpec.url, goodPath, upSpec.sha256Hex, upSpec.expectedBytes, &progress, nullptr);
     if (!Check(okRes.ok && std::filesystem::is_regular_file(goodPath) &&
-                   progress.bytesDownloaded.load() == dbSpec.expectedBytes &&
-                   okRes.actualSha256 == dbSpec.sha256Hex,
+                   progress.bytesDownloaded.load() == upSpec.expectedBytes &&
+                   okRes.actualSha256 == upSpec.sha256Hex,
                ("Online model download probe failed: " + okRes.errorMessage).c_str()))
     {
         return false;
     }
 
-    const std::filesystem::path badPath = tmp.dir / "bad_deepbump.gguf";
+    const std::filesystem::path badPath = tmp.dir / "bad_upscale.gguf";
     const EditorAiDownloadResult badRes = DownloadEditorAiFile(
-        dbSpec.url, badPath,
+        upSpec.url, badPath,
         "0000000000000000000000000000000000000000000000000000000000000000",
-        dbSpec.expectedBytes, nullptr, nullptr);
+        upSpec.expectedBytes, nullptr, nullptr);
     const std::filesystem::path partPath = badPath.string() + ".part";
     return Check(!badRes.ok && badRes.errorMessage.find("SHA-256") != std::string::npos &&
                      !std::filesystem::exists(badPath) && !std::filesystem::exists(partPath),
@@ -4233,11 +4141,8 @@ bool VerifyOnlineDownloadBehavior()
 
 bool VerifyExpectedGgufDownloadSpecs()
 {
-    const EditorAiModelDownloadSpec normSpec =
-        GetEditorAiModelDownloadSpec(EditorAiBackend::LotusNormalD);
-    const EditorAiModelDownloadSpec depthSpec =
-        GetEditorAiModelDownloadSpec(EditorAiBackend::LotusDepthD);
-    const EditorAiModelDownloadSpec dbSpec = GetEditorAiModelDownloadSpec(EditorAiBackend::DeepBump);
+    const EditorAiModelDownloadSpec pbrSpec =
+        GetEditorAiModelDownloadSpec(EditorAiBackend::PbrFusion4);
     const EditorAiModelDownloadSpec delightSpec =
         GetEditorAiModelDownloadSpec(EditorAiBackend::StableDelight);
     const EditorAiModelDownloadSpec upSpec =
@@ -4252,18 +4157,10 @@ bool VerifyExpectedGgufDownloadSpecs()
         uint64_t bytes;
     };
     const ExpectedSpec cases[] = {
-        { normSpec, "lotus-normal-d-v1-1-fp16.gguf",
-          "https://huggingface.co/f13d/lotus-normal-d-v1-1-fp16.gguf/resolve/main/"
-          "lotus-normal-d-v1-1-fp16.gguf",
-          "5be392eed0cf3bf6d3ad18b621896517764955a012f91ee99e149fb1c19edbc1", 1896418592ULL },
-        { depthSpec, "lotus-depth-d-v2-0-disparity-fp16.gguf",
-          "https://huggingface.co/f13d/lotus-depth-d-v2-0-disparity-fp16.gguf/resolve/main/"
-          "lotus-depth-d-v2-0-disparity-fp16.gguf",
-          "8a6833f61391e97e3a33eb3a0fb9fda5243e83f7bacde1660a13bd418b0110c4", 1896418592ULL },
-        { dbSpec, "deepbump256-fp16.gguf",
-          "https://huggingface.co/f13d/deepbump256-fp16.gguf/resolve/main/"
-          "deepbump256-fp16.gguf",
-          "dafc52f7219ec38b085c54a460017605b8b1eab4b6de274e6a584c4de839490d", 13267104ULL },
+        { pbrSpec, "pbrfusion4-fp16.gguf",
+          "https://huggingface.co/f13d/pbrfusion4-fp16.gguf/resolve/main/"
+          "pbrfusion4-fp16.gguf",
+          "d96e4e97a4f9cfc4e76867cc592aa6de415a7612e27098e53aebc84a63f8a123", 1896418560ULL },
         { delightSpec, "yoso-delight-v0-4-base-fp16.gguf",
           "https://huggingface.co/f13d/yoso-delight-v0-4-base-fp16.gguf/resolve/main/"
           "yoso-delight-v0-4-base-fp16.gguf",
@@ -4484,7 +4381,7 @@ bool VerifyDisplayFitButtonsAndCombos()
     }
 
     static constexpr const char *kComboA[] = { "768 px (Default)" };
-    static constexpr const char *kComboB[] = { "DeepBump (Fast GGUF)" };
+    static constexpr const char *kComboB[] = { "PBRFusion4 (GGUF)" };
     const float wA = EditorGuiComboWidth(kComboA, 1);
     const float needA = ImGui::CalcTextSize(kComboA[0], nullptr, true).x +
                         style.FramePadding.x * 2.0f + ImGui::GetFrameHeight();
@@ -5000,7 +4897,7 @@ bool TestRealPlksrUpscaleAdjustmentsAndLiveWorker()
             "4x-pbrify-rplksrd-v3-fp16.gguf" &&
         std::string(EditorAiMapKindId(EditorAiMapKind::Upscale)) == "upscaled" &&
         BuildGeneratedTextureRelativePath("textures/base_wall/brick1", EditorAiMapKind::Upscale) ==
-            "textures/ai_generated/base_wall/brick1_upscaled.tga";
+            "textures/upscaled/base_wall/brick1_upscaled.tga";
     if (!Check(idOk, "RealPLKSR backend/map kind identifiers mismatch"))
     {
         return false;
@@ -5032,21 +4929,8 @@ float EvalTestSyntheticRelief(int ix, int iy, uint32_t w, uint32_t h, bool seaml
         const int r = c % n;
         return r < 0 ? r + n : r;
     };
-    const auto mirror = [](int c, int n) -> int {
-        if (n <= 1)
-        {
-            return 0;
-        }
-        const int period = 2 * n;
-        int m = c % period;
-        if (m < 0)
-        {
-            m += period;
-        }
-        return m >= n ? (period - 1 - m) : m;
-    };
-    const uint32_t sx = uint32_t(seamless ? wrap(ix, int(w)) : mirror(ix, int(w)));
-    const uint32_t sy = uint32_t(seamless ? wrap(iy, int(h)) : mirror(iy, int(h)));
+    const uint32_t sx = uint32_t(seamless ? wrap(ix, int(w)) : std::clamp(ix, 0, int(w) - 1));
+    const uint32_t sy = uint32_t(seamless ? wrap(iy, int(h)) : std::clamp(iy, 0, int(h) - 1));
     const double u = (double(sx) + 0.5) / double(w);
     const double v = (double(sy) + 0.5) / double(h);
     constexpr double kTwoPi = 6.283185307179586;
@@ -5057,7 +4941,316 @@ float EvalTestSyntheticRelief(int ix, int iy, uint32_t w, uint32_t h, bool seaml
     return float(groove + wave);
 }
 
-bool VerifySyntheticLotusDetrendMode(bool mirrorPad)
+bool VerifyPbrFusionBilateralEdgePreservation(bool seamless)
+{
+    constexpr uint32_t kSize = 32u;
+    std::vector<float> noisy(size_t(kSize) * kSize, 0.0f);
+    for (uint32_t y = 0u; y < kSize; y++)
+    {
+        for (uint32_t x = 0u; x < kSize; x++)
+        {
+            const float base = (x < 16u) ? 0.15f : 0.85f;
+            const float ripple = (((x + y) & 1u) != 0u) ? 0.03f : -0.03f;
+            noisy[size_t(y) * kSize + x] = base + ripple;
+        }
+    }
+
+    std::vector<float> identity;
+    ApplyEditorHeightBilateralSmooth(noisy, kSize, kSize, 0.0f, seamless, identity);
+    if (!Check(identity == noisy, "Bilateral smooth with strength 0 must return exact copy"))
+    {
+        return false;
+    }
+
+    std::vector<float> smoothed;
+    ApplyEditorHeightBilateralSmooth(noisy, kSize, kSize, 0.25f, seamless, smoothed);
+    if (!Check(smoothed.size() == noisy.size(), "Bilateral output size mismatch"))
+    {
+        return false;
+    }
+
+    float maxFlatDev = 0.0f;
+    for (uint32_t y = 2u; y < 30u; y++)
+    {
+        for (uint32_t x = 2u; x < 14u; x++)
+        {
+            maxFlatDev = std::max(maxFlatDev, std::abs(smoothed[size_t(y) * kSize + x] - 0.15f));
+        }
+    }
+    const float edgeJump =
+        smoothed[size_t(16) * kSize + 16u] - smoothed[size_t(16) * kSize + 15u];
+    return Check(maxFlatDev < 0.015f && edgeJump > 0.60f,
+                 "Bilateral filter must damp flat ripple while preserving sharp relief step");
+}
+
+bool VerifyPbrFusionSyncedHeightAndNormals()
+{
+    constexpr uint32_t kSize = 32u;
+    std::vector<float> base(size_t(kSize) * kSize, 0.40f);
+    std::vector<uint8_t> diffuse(size_t(kSize) * kSize * 4u, 128u);
+    for (uint32_t y = 0u; y < kSize; y++)
+    {
+        for (uint32_t x = 0u; x < kSize; x++)
+        {
+            diffuse[(size_t(y) * kSize + x) * 4u + 3u] = 255u;
+            if (x >= 10u && x < 22u && y >= 10u && y < 22u)
+            {
+                base[size_t(y) * kSize + x] = 0.60f;
+            }
+        }
+    }
+
+    EditorAiNormalParams normCfg;
+    normCfg.strength = 1.0f;
+    normCfg.microDetail = 0.0f;
+    normCfg.invertHeight = false;
+
+    std::vector<float> adj1;
+    std::vector<float> adj2;
+    std::vector<float> adjInv;
+    std::vector<uint8_t> hRgba1;
+    std::vector<uint8_t> hRgba2;
+    std::vector<uint8_t> hRgbaInv;
+    BuildEditorAdjustedHeightFieldAndRgba(base, kSize, kSize, false, { 1.0f, 0.0f }, adj1, hRgba1);
+    BuildEditorAdjustedHeightFieldAndRgba(base, kSize, kSize, false, { 2.0f, 0.0f }, adj2, hRgba2);
+    BuildEditorAdjustedHeightFieldAndRgba(base, kSize, kSize, true, { 1.0f, 0.0f }, adjInv,
+                                          hRgbaInv);
+
+    std::vector<uint8_t> norm1;
+    std::vector<uint8_t> norm2;
+    std::vector<uint8_t> normInv;
+    BuildEditorNormalMapFromHeight(adj1, kSize, kSize, &diffuse, normCfg, norm1);
+    BuildEditorNormalMapFromHeight(adj2, kSize, kSize, &diffuse, normCfg, norm2);
+    BuildEditorNormalMapFromHeight(adjInv, kSize, kSize, &diffuse, normCfg, normInv);
+
+    const size_t leftIdx = (size_t(16) * kSize + 10u) * 4u;
+    const size_t topIdx = (size_t(10) * kSize + 16u) * 4u;
+    const size_t centerIdx = (size_t(16) * kSize + 16u) * 4u;
+    const bool gainSynced = (128 - int(norm2[leftIdx])) > (128 - int(norm1[leftIdx]) + 10);
+    const bool invertSynced = hRgbaInv[centerIdx] < hRgbaInv[0] && norm1[leftIdx] < 128u &&
+                              normInv[leftIdx] > 128u && norm1[topIdx + 1] < 128u &&
+                              normInv[topIdx + 1] > 128u;
+    return Check(gainSynced && invertSynced,
+                 "Contrast/Gain and Invert Height must propagate 1:1 from height to normals");
+}
+
+bool VerifyPbrFusionIntensityBlend()
+{
+    constexpr uint32_t kSize = 32u;
+    std::vector<float> flat(size_t(kSize) * kSize, 0.45f);
+    std::vector<uint8_t> diffuse(size_t(kSize) * kSize * 4u, 32u);
+    for (uint32_t y = 0u; y < kSize; y++)
+    {
+        for (uint32_t x = 0u; x < kSize; x++)
+        {
+            const size_t i = (size_t(y) * kSize + x) * 4u;
+            diffuse[i + 3u] = 255u;
+            if (x >= 10u && x < 22u && y >= 10u && y < 22u)
+            {
+                diffuse[i + 0u] = 200u;
+                diffuse[i + 1u] = 200u;
+                diffuse[i + 2u] = 200u;
+            }
+        }
+    }
+
+    std::vector<float> zeroBlend;
+    ApplyEditorHeightIntensityBlend(flat, diffuse, kSize, kSize, 0.0f, zeroBlend);
+    if (!Check(zeroBlend == flat, "IntensityBlend=0.0f must preserve height field verbatim"))
+    {
+        return false;
+    }
+
+    std::vector<float> lifted;
+    ApplyEditorHeightIntensityBlend(flat, diffuse, kSize, kSize, 0.25f, lifted);
+    const float centerH = lifted[size_t(16) * kSize + 16u];
+    const float bgH = lifted[size_t(2) * kSize + 2u];
+    return Check(lifted.size() == flat.size() && centerH > bgH + 0.5f,
+                 "IntensityBlend=0.25f must lift bright plateau relative to dark background");
+}
+
+void BuildSpeckledMacroDiffuse(uint32_t size, bool includeMacroPlateau,
+                               std::vector<uint8_t> &outDiffuse)
+{
+    outDiffuse.resize(size_t(size) * size * 4u);
+    for (uint32_t y = 0u; y < size; y++)
+    {
+        for (uint32_t x = 0u; x < size; x++)
+        {
+            const bool insidePlateau =
+                includeMacroPlateau && x >= 16u && x < 48u && y >= 16u && y < 48u;
+            const int base = includeMacroPlateau ? (insidePlateau ? 180 : 48) : 128;
+            const int grain = (((x & 2u) ^ (y & 2u)) != 0u) ? 45 : -45;
+            const uint8_t v = uint8_t(std::clamp(base + grain, 0, 255));
+            const size_t i = (size_t(y) * size + x) * 4u;
+            outDiffuse[i + 0u] = v;
+            outDiffuse[i + 1u] = v;
+            outDiffuse[i + 2u] = v;
+            outDiffuse[i + 3u] = 255u;
+        }
+    }
+}
+
+bool VerifyPbrFusionFrequencySeparation()
+{
+    constexpr uint32_t kSize = 64u;
+    const std::vector<float> flat(size_t(kSize) * kSize, 0.5f);
+    std::vector<uint8_t> macroSpeckled;
+    std::vector<uint8_t> flatNoisy;
+    BuildSpeckledMacroDiffuse(kSize, true, macroSpeckled);
+    BuildSpeckledMacroDiffuse(kSize, false, flatNoisy);
+
+    std::vector<float> blended;
+    ApplyEditorHeightIntensityBlend(flat, macroSpeckled, kSize, kSize, 0.25f, blended, true);
+    float maxAdjDelta = 0.0f;
+    double centerSum = 0.0;
+    double bgSum = 0.0;
+    size_t bgCount = 0u;
+    for (uint32_t y = 22u; y < 42u; y++)
+    {
+        for (uint32_t x = 22u; x < 41u; x++)
+        {
+            const size_t idx = size_t(y) * kSize + x;
+            maxAdjDelta = std::max(maxAdjDelta, std::abs(blended[idx + 1u] - blended[idx]));
+            centerSum += blended[idx];
+        }
+    }
+    for (uint32_t y = 0u; y < 9u; y++)
+    {
+        for (uint32_t x = 0u; x < 9u; x++)
+        {
+            bgSum += blended[size_t(y) * kSize + x];
+            bgCount++;
+        }
+    }
+    const bool macroSmooth =
+        maxAdjDelta < 0.03f && (centerSum / double(20u * 19u)) > (bgSum / double(bgCount)) + 0.5;
+
+    std::vector<float> flatNoisyOut;
+    ApplyEditorHeightIntensityBlend(flat, flatNoisy, kSize, kSize, 0.25f, flatNoisyOut, true);
+    const bool pureGrainIgnored = (flatNoisyOut == flat);
+
+    EditorAiNormalParams normCfg{};
+    normCfg.microDetail = 0.0f;
+    std::vector<uint8_t> normFlat;
+    BuildEditorNormalMapFromHeight(flat, kSize, kSize, &macroSpeckled, normCfg, normFlat);
+    normCfg.microDetail = 0.20f;
+    std::vector<uint8_t> normMicro;
+    BuildEditorNormalMapFromHeight(flat, kSize, kSize, &macroSpeckled, normCfg, normMicro);
+    const size_t p0 = (size_t(28) * kSize + 28u) * 4u;
+    const size_t p1 = (size_t(28) * kSize + 29u) * 4u;
+    const bool microToNormalsOnly =
+        normFlat[p0] == 128u && std::abs(int(normMicro[p0]) - int(normMicro[p1])) >= 8;
+
+    return Check(macroSmooth, "PBR Fusion height blend must keep macro plateau smooth") &&
+           Check(pureGrainIgnored, "PBR Fusion height blend must ignore flat diffuse grain") &&
+           Check(microToNormalsOnly, "PBR Fusion normals must capture diffuse micro-detail");
+}
+
+bool TestPbrFusionBilateralAndSyncedHeightNormal()
+{
+    return VerifyPbrFusionBilateralEdgePreservation(false) &&
+           VerifyPbrFusionBilateralEdgePreservation(true) &&
+           VerifyPbrFusionSyncedHeightAndNormals() && VerifyPbrFusionIntensityBlend() &&
+           VerifyPbrFusionFrequencySeparation();
+}
+
+bool TestGlossMapMasksMetalnessBake()
+{
+    EditorScene scene;
+    EditorTexture albedo{ "m_albedo", 4, 4, std::vector<uint8_t>(16u * 4u, 200u) };
+    EditorTexture gloss{ "m_gloss", 4, 4, std::vector<uint8_t>(16u * 4u, 255u) };
+    const uint8_t bands[5] = { 0u, 25u, 98u, 180u, 255u };
+    for (uint32_t i = 0; i < 16u; i++)
+    {
+        const uint8_t g = bands[std::min<uint32_t>(i, 4u)];
+        gloss.rgba[i * 4u + 0u] = g;
+        gloss.rgba[i * 4u + 1u] = g;
+        gloss.rgba[i * 4u + 2u] = g;
+    }
+    EditorTexture normal{ "m_norm", 4, 4, std::vector<uint8_t>(16u * 4u, 128u) };
+    for (uint32_t i = 0; i < 16u; i++)
+    {
+        normal.rgba[i * 4u + 2u] = 255u;
+        normal.rgba[i * 4u + 3u] = 200u;
+    }
+    scene.textures = { std::move(albedo), std::move(gloss), std::move(normal) };
+
+    const auto resolve = [](const std::string &n) -> int32_t {
+        if (n == "m_albedo")
+            return 0;
+        if (n == "m_gloss")
+            return 1;
+        return (n == "m_norm") ? 2 : -1;
+    };
+    const QrInstance dummyInstance = reinterpret_cast<QrInstance>(uintptr_t(1));
+    const std::vector<QrMaterial> pool = { 10, 11, 12 };
+
+    EditorMaterialParams params;
+    params.glossEnabled = true;
+    params.glossTexture = "m_gloss";
+    params.normalTexture = "m_norm";
+    params.metalnessFactor = 0.9f;
+    params.metalnessFromNormalAlpha = false;
+
+    EditorMaterialBakes bakes;
+    bakes.BeginPass();
+    g_lastBakedRme.clear();
+    const QrMaterial mMasked = bakes.Get(dummyInstance, "m_albedo", params, scene, pool, resolve);
+    const bool maskedOk = mMasked != QR_NO_MATERIAL && g_lastBakedRme.size() == 16u * 4u &&
+                          g_lastBakedRme[0 * 4u + 1u] == 0u &&
+                          g_lastBakedRme[1 * 4u + 1u] == 0u &&
+                          g_lastBakedRme[2 * 4u + 1u] > 20u &&
+                          g_lastBakedRme[2 * 4u + 1u] < 200u &&
+                          g_lastBakedRme[3 * 4u + 1u] >= 225u &&
+                          g_lastBakedRme[4 * 4u + 1u] >= 225u;
+
+    EditorMaterialParams normalAlphaParams = params;
+    normalAlphaParams.metalnessFromNormalAlpha = true;
+    g_lastBakedRme.clear();
+    bakes.Get(dummyInstance, "m_albedo", normalAlphaParams, scene, pool, resolve);
+    const bool normalAlphaOk =
+        g_lastBakedRme.size() == 16u * 4u && g_lastBakedRme[0 * 4u + 1u] > 100u;
+
+    EditorMaterialParams noGlossParams;
+    noGlossParams.glossEnabled = true;
+    noGlossParams.normalTexture = "m_norm";
+    noGlossParams.roughnessOverride = 0.7f;
+    noGlossParams.metalnessFactor = 0.9f;
+    g_lastBakedRme.clear();
+    bakes.Get(dummyInstance, "m_albedo", noGlossParams, scene, pool, resolve);
+    const bool noGlossOk = g_lastBakedRme.size() == 16u * 4u && g_lastBakedRme[1u] >= 225u;
+
+    return Check(maskedOk, "texture_gloss must mask metalness_factor") &&
+           Check(normalAlphaOk, "metalness_from_normal_alpha must override gloss mask") &&
+           Check(noGlossOk, "gloss-free baked material must preserve metalness_factor");
+}
+
+bool VerifyPbrFusionPrepModes()
+{
+    for (uint32_t res : { 512u, 768u, 1024u })
+    {
+        const std::vector<uint8_t> sqDiff(size_t(128u) * 128u * 4u, 96u);
+        EditorAiLotusPrep prep;
+        PrepareEditorLotusInputNchw(sqDiff, 128u, 128u, res, true, prep);
+        const bool ok = prep.fitW == res && prep.fitH == res && prep.halo == 64u &&
+                        prep.tensor.width == int64_t(res + 128u) &&
+                        prep.tensor.height == int64_t(res + 128u);
+        if (!Check(ok, "PrepareEditorLotusInputNchw must preserve full resolution + 64px wrap halo"))
+        {
+            return false;
+        }
+    }
+
+    const std::vector<uint8_t> atlasDiff(size_t(256u) * 256u * 4u, 96u);
+    EditorAiLotusPrep nonSeamless;
+    PrepareEditorLotusInputNchw(atlasDiff, 256u, 256u, 768u, false, nonSeamless);
+    return Check(nonSeamless.fitW == 768u && nonSeamless.fitH == 768u && nonSeamless.halo == 0u &&
+                     nonSeamless.tensor.width == 768 && nonSeamless.tensor.height == 768,
+                 "Non-seamless PrepareEditorLotusInputNchw must keep full 768px with 0 halo");
+}
+
+bool VerifySyntheticPbrFusionDetrendAndUpsample()
 {
     constexpr uint32_t kFit = 64u;
     constexpr uint32_t kHalo = 32u;
@@ -5067,9 +5260,6 @@ bool VerifySyntheticLotusDetrendMode(bool mirrorPad)
     prep.fitW = kFit;
     prep.fitH = kFit;
     prep.halo = kHalo;
-    prep.haloX = kHalo;
-    prep.haloY = kHalo;
-    prep.mirrorPad = mirrorPad;
 
     EditorAiTensorNchw pred;
     pred.channels = 3;
@@ -5084,7 +5274,7 @@ bool VerifySyntheticLotusDetrendMode(bool mirrorPad)
         for (uint32_t x = 0; x < kFit; x++)
         {
             expectedRaw[size_t(y) * kFit + x] =
-                EvalTestSyntheticRelief(int(x), int(y), kFit, kFit, !mirrorPad);
+                EvalTestSyntheticRelief(int(x), int(y), kFit, kFit, true);
         }
     }
     const std::vector<float> expectedNorm = NormalizeTestFieldPercentile01(expectedRaw);
@@ -5099,7 +5289,7 @@ bool VerifySyntheticLotusDetrendMode(bool mirrorPad)
             const double ux = (double(x) + 0.5 - double(kHalo)) / double(kFit) * 2.0 - 1.0;
             const double tilt = 0.08 * ux + 0.12 * vy + 0.05 * ux * vy;
             const float val =
-                float(double(EvalTestSyntheticRelief(ix, iy, kFit, kFit, !mirrorPad)) + tilt + 0.35);
+                float(double(EvalTestSyntheticRelief(ix, iy, kFit, kFit, true)) + tilt + 0.35);
             const size_t idx = size_t(y) * kWork + x;
             pred.data[0u * plane + idx] = val;
             pred.data[1u * plane + idx] = val;
@@ -5108,9 +5298,9 @@ bool VerifySyntheticLotusDetrendMode(bool mirrorPad)
     }
 
     std::vector<float> detrended;
-    ExtractDetrendedEditorLotusDepthHeight(pred, prep, kFit, kFit, detrended);
+    ExtractEditorPbrFusionHeight(pred, prep, kFit, kFit, detrended);
     if (!Check(detrended.size() == expectedNorm.size(),
-               "ExtractDetrendedEditorLotusDepthHeight output size mismatch"))
+               "ExtractEditorPbrFusionHeight output size mismatch"))
     {
         return false;
     }
@@ -5120,58 +5310,58 @@ bool VerifySyntheticLotusDetrendMode(bool mirrorPad)
     {
         maxErr = std::max(maxErr, std::abs(detrended[i] - expectedNorm[i]));
     }
-    return Check(maxErr < 0.01f,
-                 mirrorPad ? "Lotus mirror-halo quadratic detrend failed"
-                           : "Lotus wrap-halo quadratic detrend failed");
-}
-
-bool VerifyLotusDepthSquarePreps()
-{
-    for (uint32_t res : { 512u, 768u, 1024u })
+    if (!Check(maxErr < 0.01f, "PBRFusion4 wrap-halo linear detrend failed"))
     {
-        const std::vector<uint8_t> sqDiff(size_t(128u) * 128u * 4u, 96u);
-        EditorAiLotusPrep prep;
-        PrepareEditorLotusDepthInputNchw(sqDiff, 128u, 128u, res, true, prep);
-        const bool dimOk = !prep.mirrorPad && prep.fitW == prep.fitH &&
-                           prep.haloX == prep.fitW / 2u && prep.haloY == prep.fitH / 2u;
-        const bool alignOk = prep.tensor.width > 0 && (prep.tensor.width % 64) == 0 &&
-                             prep.tensor.height > 0 && (prep.tensor.height % 64) == 0;
-        if (!Check(dimOk && alignOk,
-                   "LotusDepth seamless prep failed 2x2 wrap & 64-alignment checks"))
+        return false;
+    }
+
+    std::vector<float> upsampled;
+    ExtractEditorPbrFusionHeight(pred, prep, 128u, 128u, upsampled);
+    if (!Check(upsampled.size() == size_t(128u) * 128u,
+               "ExtractEditorPbrFusionHeight upsampling output size mismatch"))
+    {
+        return false;
+    }
+
+    EditorAiLotusPrep noHaloPrep;
+    noHaloPrep.fitW = kFit;
+    noHaloPrep.fitH = kFit;
+    noHaloPrep.halo = 0u;
+    EditorAiTensorNchw jumpPred;
+    jumpPred.channels = 3;
+    jumpPred.width = int64_t(kFit);
+    jumpPred.height = int64_t(kFit);
+    const size_t noHaloPlane = size_t(kFit) * size_t(kFit);
+    jumpPred.data.resize(3u * noHaloPlane);
+    for (uint32_t y = 0u; y < kFit; y++)
+    {
+        for (uint32_t x = 0u; x < kFit; x++)
         {
-            return false;
+            const float val = 0.25f + 0.40f * (float(x) / float(kFit - 1u)) +
+                              0.25f * (float(y) / float(kFit - 1u));
+            const size_t idx = size_t(y) * kFit + x;
+            jumpPred.data[0u * noHaloPlane + idx] = val;
+            jumpPred.data[1u * noHaloPlane + idx] = val;
+            jumpPred.data[2u * noHaloPlane + idx] = val;
         }
     }
-    return true;
-}
-
-bool VerifyLotusDepthDimensionPrep()
-{
-    if (!VerifyLotusDepthSquarePreps())
+    std::vector<float> healed;
+    ExtractEditorPbrFusionHeight(jumpPred, noHaloPrep, kFit, kFit, healed, true);
+    double maxEdgeJump = 0.0;
+    for (uint32_t y = 0u; y < kFit; y++)
     {
-        return false;
+        maxEdgeJump =
+            std::max(maxEdgeJump, std::abs(double(healed[size_t(y) * kFit + kFit - 1u]) -
+                                           double(healed[size_t(y) * kFit])));
     }
-
-    const std::vector<uint8_t> skinnyDiff(size_t(16u) * 128u * 4u, 96u);
-    EditorAiLotusPrep skinnyPrep;
-    PrepareEditorLotusDepthInputNchw(skinnyDiff, 16u, 128u, 768u, true, skinnyPrep);
-    if (!Check(!skinnyPrep.mirrorPad && skinnyPrep.tensor.width >= 256 &&
-                   (skinnyPrep.tensor.width % 64) == 0 && (skinnyPrep.tensor.height % 64) == 0,
-               "LotusDepth skinny trim prep failed 64-alignment or minimum width"))
+    for (uint32_t x = 0u; x < kFit; x++)
     {
-        return false;
+        maxEdgeJump =
+            std::max(maxEdgeJump, std::abs(double(healed[size_t(kFit - 1u) * kFit + x]) -
+                                           double(healed[x])));
     }
-
-    const std::vector<uint8_t> atlasDiff(size_t(256u) * 256u * 4u, 96u);
-    EditorAiLotusPrep mirrorPrep;
-    PrepareEditorLotusDepthInputNchw(atlasDiff, 256u, 256u, 768u, false, mirrorPrep);
-    const bool mirrorDimsOk =
-        mirrorPrep.mirrorPad && mirrorPrep.fitW == 576u && mirrorPrep.haloX == 128u;
-    const bool mirrorAlignOk = mirrorPrep.tensor.width == 832 &&
-                               (mirrorPrep.tensor.width % 64) == 0 &&
-                               (mirrorPrep.tensor.height % 64) == 0;
-    return Check(mirrorDimsOk && mirrorAlignOk,
-                 "LotusDepth non-seamless mirror prep failed dimension checks");
+    return Check(maxEdgeJump < 0.05,
+                 "Periodic seam healing (halo=0) must reduce border discontinuity below 0.05");
 }
 
 std::vector<uint8_t> MakeDarkPanelTestDiffuse(uint32_t size)
@@ -5195,50 +5385,103 @@ std::vector<uint8_t> MakeDarkPanelTestDiffuse(uint32_t size)
     return img;
 }
 
-bool CheckBorderVsCenterDepthBias(const std::vector<float> &heights, uint32_t size)
+std::vector<uint8_t> MakeDarkMetalRaisedRuneDiffuse(uint32_t size)
 {
-    double bSum = 0.0;
-    size_t bCnt = 0u;
-    double cSum = 0.0;
-    size_t cCnt = 0u;
-    for (uint32_t y = 0; y < size; y++)
+    std::vector<uint8_t> img(size_t(size) * size * 4u, 255u);
+    for (uint32_t y = 0u; y < size; y++)
     {
-        for (uint32_t x = 0; x < size; x++)
+        for (uint32_t x = 0u; x < size; x++)
         {
-            const float hVal = heights[size_t(y) * size + x];
-            if (!std::isfinite(hVal))
+            const bool inVertOuter = (x >= 52u && x < 76u && y >= 28u && y < 100u);
+            const bool inHorzOuter = (x >= 32u && x < 96u && y >= 52u && y < 76u);
+            const bool inOuter = inVertOuter || inHorzOuter;
+            const bool inVertInner = (x >= 56u && x < 72u && y >= 32u && y < 96u);
+            const bool inHorzInner = (x >= 36u && x < 92u && y >= 56u && y < 72u);
+            const bool inInner = inVertInner || inHorzInner;
+            const uint8_t grain = uint8_t((x * 7u + y * 13u) % 9u);
+            const uint8_t lum = inInner ? 188u : (inOuter ? 160u : uint8_t(32u + grain));
+            const size_t i = (size_t(y) * size + x) * 4u;
+            img[i + 0u] = lum;
+            img[i + 1u] = uint8_t(inOuter ? (lum * 9u) / 10u : (lum > 2u ? lum - 2u : 0u));
+            img[i + 2u] = uint8_t(inOuter ? (lum * 3u) / 4u : (lum > 4u ? lum - 4u : 0u));
+        }
+    }
+    return img;
+}
+
+double MeanHeightInMask(const std::vector<float> &heights, uint32_t size,
+                        const std::function<bool(uint32_t, uint32_t)> &pred)
+{
+    double sum = 0.0;
+    size_t count = 0u;
+    for (uint32_t y = 0u; y < size; y++)
+    {
+        for (uint32_t x = 0u; x < size; x++)
+        {
+            if (pred(x, y))
             {
-                return Check(false, "Live LotusDepthD returned non-finite depth");
-            }
-            const bool isBorder = (x < 16u || x >= size - 16u || y < 16u || y >= size - 16u);
-            const bool isCenter = (x >= 32u && x < 96u && y >= 32u && y < 96u);
-            if (isBorder)
-            {
-                bSum += double(hVal);
-                bCnt++;
-            }
-            else if (isCenter)
-            {
-                cSum += double(hVal);
-                cCnt++;
+                sum += double(heights[size_t(y) * size + x]);
+                count++;
             }
         }
     }
-    const double bcBias = std::abs((bSum / double(bCnt)) - (cSum / double(cCnt)));
-    return Check(bcBias < 0.12, "Live dark-panel LotusDepthD border-vs-center bias too high");
+    return count > 0u ? (sum / double(count)) : 0.0;
 }
 
-bool VerifyLiveDarkPanelLotusDepth()
+bool CheckBorderVsCenterDepthBias(const std::vector<float> &heights, uint32_t size)
+{
+    for (float hVal : heights)
+    {
+        if (!std::isfinite(hVal))
+        {
+            return Check(false, "Live PBRFusion4 returned non-finite height");
+        }
+    }
+    const auto isSeam = [size](uint32_t x, uint32_t y) {
+        return x < 6u || x >= size - 6u || y < 6u || y >= size - 6u;
+    };
+    const auto isInner = [](uint32_t x, uint32_t y) {
+        return x >= 44u && x < 84u && y >= 44u && y < 84u;
+    };
+    const auto isBezel = [&](uint32_t x, uint32_t y) { return !isSeam(x, y) && !isInner(x, y); };
+    const double seamMean = MeanHeightInMask(heights, size, isSeam);
+    const double innerMean = MeanHeightInMask(heights, size, isInner);
+    const double bezelMean = MeanHeightInMask(heights, size, isBezel);
+    const double outerBezelMean = MeanHeightInMask(heights, size, [&](uint32_t x, uint32_t y) {
+        return isBezel(x, y) && (x < 24u || x >= size - 24u || y < 24u || y >= size - 24u);
+    });
+    const double innerBezelMean = MeanHeightInMask(heights, size, [&](uint32_t x, uint32_t y) {
+        return isBezel(x, y) && x >= 28u && x < 100u && y >= 28u && y < 100u;
+    });
+
+    double edgeGapSum = 0.0;
+    for (uint32_t y = 0u; y < size; y++)
+    {
+        edgeGapSum += std::abs(double(heights[size_t(y) * size]) -
+                               double(heights[size_t(y) * size + size - 1u]));
+    }
+    for (uint32_t x = 0u; x < size; x++)
+    {
+        edgeGapSum += std::abs(double(heights[x]) - double(heights[size_t(size - 1u) * size + x]));
+    }
+    const double wrapGap = edgeGapSum / double(2u * size);
+    const double bezelBias = std::abs(outerBezelMean - innerBezelMean);
+    return Check(bezelBias < 0.12 && seamMean < innerMean && innerMean < bezelMean &&
+                     wrapGap < 0.12,
+                 "Live dark-panel PBRFusion4 bezel uniformity, elevation order, or wrap seam failed");
+}
+
+bool VerifyLiveDarkPanelPbrFusion()
 {
     if (!IsEditorAiWorkerAvailable(".") ||
-        ResolveEditorAiModelPath(EditorAiBackend::LotusDepthD, ".").empty())
+        ResolveEditorAiModelPath(EditorAiBackend::PbrFusion4, ".").empty())
     {
         return true;
     }
 
     constexpr uint32_t kSize = 128u;
     EditorAiInferenceRequest req;
-    req.backend = EditorAiBackend::LotusDepthD;
+    req.backend = EditorAiBackend::PbrFusion4;
     req.mapKind = EditorAiMapKind::Height;
     req.width = kSize;
     req.height = kSize;
@@ -5247,17 +5490,107 @@ bool VerifyLiveDarkPanelLotusDepth()
     req.diffuseRgba = MakeDarkPanelTestDiffuse(kSize);
     const EditorAiInferenceResult res = RunEditorAiTextureInference(req);
     if (!Check(res.ok && res.rawHeight.size() == size_t(kSize) * kSize,
-               ("Live LotusDepthD inference failed: " + res.errorMessage).c_str()))
+               ("Live PBRFusion4 dark-panel inference failed: " + res.errorMessage).c_str()))
     {
         return false;
     }
     return CheckBorderVsCenterDepthBias(res.rawHeight, kSize);
 }
 
-bool TestLotusDepthPrepAndDetrend()
+double MeanRectChannelU8(const std::vector<uint8_t> &rgba, uint32_t stride, uint32_t x0,
+                         uint32_t x1, uint32_t y0, uint32_t y1, size_t ch)
 {
-    return VerifyLotusDepthDimensionPrep() && VerifySyntheticLotusDetrendMode(false) &&
-           VerifySyntheticLotusDetrendMode(true) && VerifyLiveDarkPanelLotusDepth();
+    double sum = 0.0;
+    size_t cnt = 0u;
+    for (uint32_t y = y0; y < y1; y++)
+    {
+        for (uint32_t x = x0; x < x1; x++)
+        {
+            sum += double(rgba[(size_t(y) * stride + x) * 4u + ch]);
+            cnt++;
+        }
+    }
+    return cnt > 0u ? (sum / double(cnt)) : 0.0;
+}
+
+bool VerifyLiveRaisedRunePbrFusion()
+{
+    if (!IsEditorAiWorkerAvailable(".") ||
+        ResolveEditorAiModelPath(EditorAiBackend::PbrFusion4, ".").empty())
+    {
+        return true;
+    }
+
+    constexpr uint32_t kSize = 128u;
+    const std::vector<uint8_t> diffuse = MakeDarkMetalRaisedRuneDiffuse(kSize);
+    EditorAiInferenceRequest req;
+    req.backend = EditorAiBackend::PbrFusion4;
+    req.mapKind = EditorAiMapKind::Height;
+    req.width = kSize;
+    req.height = kSize;
+    req.processingRes = 768u;
+    req.seamless = true;
+    req.diffuseRgba = diffuse;
+    const EditorAiInferenceResult res = RunEditorAiTextureInference(req);
+    if (!Check(res.ok && res.rawHeight.size() == size_t(kSize) * kSize,
+               ("Live PBRFusion4 raised-rune inference failed: " + res.errorMessage).c_str()))
+    {
+        return false;
+    }
+
+    std::vector<float> smoothed;
+    ApplyEditorHeightBilateralSmooth(res.rawHeight, kSize, kSize, 0.25f, true, smoothed);
+    std::vector<float> blended;
+    ApplyEditorHeightIntensityBlend(smoothed, diffuse, kSize, kSize, 0.25f, blended);
+    std::vector<float> adjHeight;
+    std::vector<uint8_t> heightRgba;
+    BuildEditorAdjustedHeightFieldAndRgba(blended, kSize, kSize, false, {}, adjHeight, heightRgba);
+
+    double runeSum = 0.0;
+    size_t runeCnt = 0u;
+    double bgSum = 0.0;
+    size_t bgCnt = 0u;
+    for (uint32_t y = 0u; y < kSize; y++)
+    {
+        for (uint32_t x = 0u; x < kSize; x++)
+        {
+            const float h = adjHeight[size_t(y) * kSize + x];
+            if (x >= 54u && x < 74u && y >= 54u && y < 74u)
+            {
+                runeSum += double(h);
+                runeCnt++;
+            }
+            else if (x < 24u || x >= 104u || y < 24u || y >= 104u)
+            {
+                bgSum += double(h);
+                bgCnt++;
+            }
+        }
+    }
+    const double runeMean = runeSum / double(runeCnt);
+    const double bgMean = bgSum / double(bgCnt);
+    if (!Check(runeMean > bgMean + 0.05,
+               "Live PBRFusion4 raised rune must be strictly higher than dark metal background"))
+    {
+        return false;
+    }
+
+    std::vector<uint8_t> normalRgba;
+    BuildEditorNormalMapFromHeight(adjHeight, kSize, kSize, &diffuse, EditorAiNormalParams{},
+                                   normalRgba);
+
+    const double leftNx = MeanRectChannelU8(normalRgba, kSize, 30u, 36u, 54u, 74u, 0u);
+    const double rightNx = MeanRectChannelU8(normalRgba, kSize, 92u, 98u, 54u, 74u, 0u);
+    const double topNy = MeanRectChannelU8(normalRgba, kSize, 54u, 74u, 26u, 32u, 1u);
+    const double bottomNy = MeanRectChannelU8(normalRgba, kSize, 54u, 74u, 96u, 102u, 1u);
+    return Check(leftNx < 127.0 && rightNx > 129.0 && topNy < 127.0 && bottomNy > 129.0,
+                 "Live PBRFusion4 derived normal edge signs must match convex raised rune");
+}
+
+bool TestPbrFusionPrepDetrendAndLiveWorker()
+{
+    return VerifyPbrFusionPrepModes() && VerifySyntheticPbrFusionDetrendAndUpsample() &&
+           VerifyLiveDarkPanelPbrFusion() && VerifyLiveRaisedRunePbrFusion();
 }
 
 struct ScopedFormatAdapterGuard
@@ -6888,6 +7221,401 @@ bool TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync()
     return clearedOk;
 }
 
+bool VerifyGeminiConfigRoundTrip()
+{
+    ScopedTempTestDir tmp("qray_test_gemini_cfg");
+    const std::filesystem::path cfgPath = tmp.dir / "ai_local.json";
+    std::string err;
+
+    {
+        std::ofstream legacy(cfgPath, std::ios::binary | std::ios::trunc);
+        legacy << "{\"active_backend\":\"pbrfusion4\",\"processing_res\":768,\"models_dir\":\"\"}";
+    }
+    EditorAiLocalConfig cfg;
+    const bool legacyOk =
+        LoadEditorAiLocalConfig(cfgPath, cfg, err) &&
+        cfg.provider == EditorAiProvider::LocalGguf &&
+        cfg.geminiModel == "gemini-nano-banana-3" && cfg.geminiImageSize == "1K";
+
+    cfg.provider = EditorAiProvider::GeminiApi;
+    cfg.geminiApiKey = "AIzaTestKey123";
+    cfg.geminiModel = "gemini-nano-banana-2.1";
+    cfg.geminiImageSize = "2K";
+    cfg.dialogParams.prompt = "металлические панели: ржавчина";
+    cfg.dialogParams.presetId = "metal_rust";
+    cfg.dialogParams.textureStyle = EditorAiTextureStyle::CartoonComic;
+    cfg.dialogParams.upscale = { 2, 0.75f, 0.35f, false };
+    cfg.dialogParams.delight = { 0.85f, 0.40f, false };
+    cfg.dialogParams.delightUseUpscaled = false;
+    cfg.dialogParams.pbrSeamless = false;
+    cfg.dialogParams.pbrUseUpscaled = false;
+    cfg.dialogParams.pbrUseDelit = false;
+    cfg.dialogParams.pbrHeight = { true, 0.2f, 0.55f, 0.12f, { 1.45f, -0.15f } };
+    cfg.dialogParams.pbrNormal = { false, true, 0.1f, 0.25f, 0.30f, { 1.10f, 0.05f }, 2.1f, 0.35f };
+    cfg.dialogParams.pbrGloss = { true, 0.3f, 0.65f, { 1.80f, 0.22f } };
+    cfg.dialogParams.emissiveTone = { 2.25f, 0.18f };
+    const bool savedOk = SaveEditorAiLocalConfig(cfgPath, cfg, err);
+
+    EditorAiLocalConfig reloaded;
+    const bool reloadOk = LoadEditorAiLocalConfig(cfgPath, reloaded, err) && reloaded == cfg &&
+                          reloaded.dialogParams.pbrHeight != EditorAiPbrHeightParams{} &&
+                          reloaded.dialogParams.pbrNormal != EditorAiPbrNormalParams{} &&
+                          reloaded.dialogParams.pbrGloss != EditorAiPbrGlossParams{};
+
+    // Updating only the Gemini API key (as System -> AI Providers -> Google Gemini does) must
+    // preserve saved provider, model, and all dialog parameters intact.
+    EditorAiLocalConfig keyOnlyUpdate;
+    const bool loadForKeyOk = LoadEditorAiLocalConfig(cfgPath, keyOnlyUpdate, err);
+    keyOnlyUpdate.geminiApiKey = "AIzaUpdatedFromSystemTab999";
+    const bool saveKeyOk = SaveEditorAiLocalConfig(cfgPath, keyOnlyUpdate, err);
+    EditorAiLocalConfig afterKeyUpdate;
+    const bool keyPreserveOk = loadForKeyOk && saveKeyOk &&
+                               LoadEditorAiLocalConfig(cfgPath, afterKeyUpdate, err) &&
+                               afterKeyUpdate.geminiApiKey == "AIzaUpdatedFromSystemTab999" &&
+                               afterKeyUpdate.provider == cfg.provider &&
+                               afterKeyUpdate.dialogParams == cfg.dialogParams;
+
+    {
+        const std::filesystem::path legacyStylePath = tmp.dir / "ai_legacy_px.json";
+        std::ofstream lf(legacyStylePath, std::ios::binary | std::ios::trunc);
+        lf << "{\"dialog_params\":{\"preserve_pixel_art\":true}}";
+        lf.close();
+        EditorAiLocalConfig legacyPx;
+        if (!LoadEditorAiLocalConfig(legacyStylePath, legacyPx, err) ||
+            legacyPx.dialogParams.textureStyle != EditorAiTextureStyle::PixelArt)
+        {
+            return Check(false, "Legacy preserve_pixel_art JSON migration failed");
+        }
+    }
+
+#if !defined(_WIN32)
+    struct stat st{};
+    const bool permOk = (::stat(cfgPath.c_str(), &st) == 0) && ((st.st_mode & 0777) == 0600);
+#else
+    const bool permOk = true;
+#endif
+    return Check(legacyOk && savedOk && reloadOk && keyPreserveOk && permOk,
+                 "Gemini Cloud config round-trip, defaults, or POSIX 0600 permissions failed");
+}
+
+bool VerifyGeminiPngBase64AndProtocol()
+{
+    std::vector<uint8_t> rgba(16u * 4u, 255u);
+    for (uint32_t i = 0; i < 16u; i++)
+    {
+        rgba[i * 4u + 0u] = uint8_t(10u + i * 12u);
+        rgba[i * 4u + 1u] = uint8_t(200u - i * 8u);
+        rgba[i * 4u + 2u] = 77u;
+    }
+    std::vector<uint8_t> png;
+    std::vector<uint8_t> dec;
+    uint32_t decW = 0u;
+    uint32_t decH = 0u;
+    const bool pngOk = EncodeEditorRgbPng(4u, 4u, rgba, png) &&
+                       DecodeEditorImageRgba(png, decW, decH, dec) && decW == 4u && decH == 4u &&
+                       dec == rgba;
+
+    const std::string b64 = EncodeBase64(png.data(), png.size());
+    std::vector<uint8_t> b64Back;
+    const bool b64Ok = !b64.empty() && DecodeBase64(b64, b64Back) && b64Back == png;
+
+    const bool ratioOk = SelectGeminiAspectRatio(128u, 128u) == "1:1" &&
+                         SelectGeminiAspectRatio(128u, 64u) == "16:9" &&
+                         SelectGeminiAspectRatio(64u, 256u) == "1:4";
+
+    EditorAiInferenceRequest req;
+    req.mapKind = EditorAiMapKind::Height;
+    req.seamless = true;
+    req.preservePixelArt = true;
+    req.userPrompt = "металлические панели: ржавчина вогнутая";
+    const std::string prompt = BuildGeminiPbrPrompt(req);
+    const bool promptOk = prompt.find("1:1 orthographic pixel alignment") != std::string::npos &&
+                          prompt.find("flat stone") != std::string::npos &&
+                          prompt.find("pixel-art") != std::string::npos &&
+                          prompt.find("seamless") != std::string::npos &&
+                          prompt.find("ржавчина вогнутая") != std::string::npos;
+
+    EditorAiInferenceRequest upscaleNoPixelReq;
+    upscaleNoPixelReq.mapKind = EditorAiMapKind::Upscale;
+    upscaleNoPixelReq.textureStyle = EditorAiTextureStyle::Realism;
+    const std::string upscaleRealisticPrompt = BuildGeminiPbrPrompt(upscaleNoPixelReq);
+    EditorAiInferenceRequest heightNoPixelReq;
+    heightNoPixelReq.mapKind = EditorAiMapKind::Height;
+    heightNoPixelReq.textureStyle = EditorAiTextureStyle::Realism;
+    const std::string heightSmoothPrompt = BuildGeminiPbrPrompt(heightNoPixelReq);
+    EditorAiInferenceRequest retroReq = upscaleNoPixelReq;
+    retroReq.textureStyle = EditorAiTextureStyle::RetroGame;
+    const std::string retroPrompt = BuildGeminiPbrPrompt(retroReq);
+    EditorAiInferenceRequest cartoonReq = upscaleNoPixelReq;
+    cartoonReq.textureStyle = EditorAiTextureStyle::CartoonComic;
+    const std::string cartoonPrompt = BuildGeminiPbrPrompt(cartoonReq);
+    const bool nonPixelPromptOk =
+        upscaleRealisticPrompt.find("Do NOT keep a pixelated or pixel-art look") !=
+            std::string::npos &&
+        upscaleRealisticPrompt.find("preserving its original pixel-art style") ==
+            std::string::npos &&
+        heightSmoothPrompt.find("without blocky pixel-art stair-stepping") != std::string::npos &&
+        heightSmoothPrompt.find("Respect the original pixel-art shapes") == std::string::npos &&
+        retroPrompt.find("classic retro game") != std::string::npos &&
+        cartoonPrompt.find("cartoon/comic") != std::string::npos;
+
+    const std::string reqJson = BuildGeminiGenerateContentJson(prompt, b64, "1:1", "1K");
+    const bool reqOk = reqJson.find("\"responseModalities\":[\"IMAGE\",\"TEXT\"]") != std::string::npos &&
+                       reqJson.find("\"aspectRatio\":\"1:1\"") != std::string::npos &&
+                       reqJson.find("ржавчина вогнутая") != std::string::npos;
+
+    ParsedGeminiImageResponse pCamel;
+    const std::string camelResp =
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":\"image/png\","
+        "\"data\":\"" +
+        b64 + "\"}}]}}]}";
+    ParsedGeminiImageResponse pSnake;
+    const std::string snakeResp =
+        "{\"candidates\":[{\"content\":{\"parts\":[{\"inline_data\":{\"mime_type\":\"image/png\","
+        "\"data\":\"" +
+        b64 + "\"}}]}}]}";
+    ParsedGeminiImageResponse pErr;
+    const bool parseOk =
+        ParseGeminiGenerateContentResponse(camelResp, pCamel) && pCamel.hasImage &&
+        pCamel.imageBytes == png && ParseGeminiGenerateContentResponse(snakeResp, pSnake) &&
+        pSnake.hasImage && pSnake.imageBytes == png &&
+        ParseGeminiGenerateContentResponse("{\"error\":{\"message\":\"Invalid key\"}}", pErr) &&
+        !pErr.hasImage && pErr.errorMessage == "Invalid key";
+
+    return Check(pngOk && b64Ok && ratioOk && promptOk && nonPixelPromptOk && reqOk && parseOk,
+                 "Gemini PNG/Base64/JSON protocol verification failed");
+}
+
+std::string MakeSyntheticGeminiImageJson(uint32_t w, uint32_t h, bool withCenterPlateau)
+{
+    std::vector<uint8_t> rgba(size_t(w) * size_t(h) * 4u, 255u);
+    for (uint32_t y = 0; y < h; y++)
+    {
+        for (uint32_t x = 0; x < w; x++)
+        {
+            uint8_t v = 30u;
+            if (withCenterPlateau && y >= 64u && y < 192u && x >= 128u && x < 384u)
+            {
+                v = 230u;
+            }
+            const size_t idx = (size_t(y) * w + x) * 4u;
+            rgba[idx + 0u] = v;
+            rgba[idx + 1u] = v;
+            rgba[idx + 2u] = v;
+        }
+    }
+    std::vector<uint8_t> png;
+    EncodeEditorRgbPng(w, h, rgba, png);
+    return "{\"candidates\":[{\"content\":{\"parts\":[{\"inlineData\":{\"mimeType\":"
+           "\"image/png\",\"data\":\"" +
+           EncodeBase64(png.data(), png.size()) + "\"}}]}}]}";
+}
+
+bool VerifyGeminiMockInferenceAndSeamless()
+{
+    EditorAiInferenceRequest missingKeyReq;
+    missingKeyReq.provider = EditorAiProvider::GeminiApi;
+    missingKeyReq.width = 64u;
+    missingKeyReq.height = 64u;
+    missingKeyReq.diffuseRgba.assign(64u * 64u * 4u, 128u);
+    const EditorAiInferenceResult failNoKey = RunEditorAiTextureInference(missingKeyReq);
+    if (!Check(!failNoKey.ok && failNoKey.errorMessage.find("API key") != std::string::npos,
+               "Missing Gemini API key must fail fast cleanly"))
+    {
+        return false;
+    }
+
+    const std::string synthJson = MakeSyntheticGeminiImageJson(512u, 512u, true);
+    bool sawSquareAspect = false;
+    bool sawEndpointAndKey = false;
+    const EditorAiGeminiTransportFn mockTransport =
+        [&](const std::string &url, const std::string &apiKey, const std::string &body,
+            const std::atomic<bool> *, EditorAiGeminiHttpResponse &resp) {
+            sawEndpointAndKey =
+                (url == "https://generativelanguage.googleapis.com/v1beta/models/"
+                        "gemini-nano-banana-3:generateContent" &&
+                 apiKey == "test-secret-key");
+            sawSquareAspect = body.find("\"aspectRatio\":\"1:1\"") != std::string::npos;
+            resp.statusCode = 200;
+            resp.body = synthJson;
+            return true;
+        };
+
+    EditorAiInferenceRequest heightReq;
+    heightReq.provider = EditorAiProvider::GeminiApi;
+    heightReq.mapKind = EditorAiMapKind::Height;
+    heightReq.width = 128u;
+    heightReq.height = 64u;
+    heightReq.seamless = true;
+    heightReq.geminiApiKey = "test-secret-key";
+    heightReq.geminiModel = "gemini-nano-banana-3";
+    heightReq.geminiImageSize = "1K";
+    heightReq.diffuseRgba.assign(128u * 64u * 4u, 96u);
+    const EditorAiInferenceResult hRes =
+        RunEditorAiGeminiInferenceWithTransport(heightReq, mockTransport);
+    const bool hOk = hRes.ok && sawEndpointAndKey && sawSquareAspect &&
+                     hRes.outputWidth == 128u && hRes.outputHeight == 64u &&
+                     hRes.rawHeight.size() == 128u * 64u &&
+                     hRes.rawHeight[size_t(32) * 128u + 64u] >
+                         hRes.rawHeight[size_t(4) * 128u + 4u] + 0.5f &&
+                     std::abs(hRes.rawHeight[0] - hRes.rawHeight[size_t(63) * 128u]) < 0.05f;
+
+    std::vector<uint8_t> normOut;
+    BuildEditorNormalMapFromHeight(hRes.rawHeight, 128u, 64u, nullptr, EditorAiNormalParams{},
+                                   normOut);
+    const bool normOk = normOut.size() == 128u * 64u * 4u;
+
+    EditorAiInferenceRequest glossReq = heightReq;
+    glossReq.mapKind = EditorAiMapKind::Gloss;
+    const EditorAiInferenceResult gRes =
+        RunEditorAiGeminiInferenceWithTransport(glossReq, mockTransport);
+    const bool gOk = gRes.ok && gRes.rawHeight.empty() &&
+                     gRes.rawColorRgba.size() == 128u * 64u * 4u &&
+                     gRes.rawColorRgba[(size_t(32) * 128u + 64u) * 4u] > 180u &&
+                     gRes.rawColorRgba[(size_t(4) * 128u + 4u) * 4u] < 60u;
+
+    EditorAiInferenceRequest upReq = heightReq;
+    upReq.mapKind = EditorAiMapKind::Upscale;
+    upReq.width = 64u;
+    upReq.height = 64u;
+    upReq.upscaleScale = 4;
+    upReq.diffuseRgba.assign(64u * 64u * 4u, 96u);
+    const EditorAiInferenceResult uRes =
+        RunEditorAiGeminiInferenceWithTransport(upReq, mockTransport);
+    const bool uOk = uRes.ok && uRes.outputWidth == 256u && uRes.outputHeight == 256u &&
+                     uRes.rawColorRgba.size() == 256u * 256u * 4u;
+
+    EditorAiInferenceRequest delightReq = heightReq;
+    delightReq.mapKind = EditorAiMapKind::Delight;
+    const EditorAiInferenceResult delightDisabledViaInference =
+        RunEditorAiTextureInference(delightReq);
+    const EditorAiInferenceResult delightDisabledViaGemini =
+        RunEditorAiGeminiInferenceWithTransport(delightReq, mockTransport);
+    const bool delightOk = !delightDisabledViaGemini.ok &&
+                           delightDisabledViaGemini.errorMessage.find("disabled for Gemini API") !=
+                               std::string::npos &&
+                           delightDisabledViaInference.errorMessage.find("Gemini") ==
+                               std::string::npos;
+
+    std::atomic<bool> cancelFlag{ true };
+    const EditorAiGeminiTransportFn cancelTransport =
+        [](const std::string &, const std::string &, const std::string &,
+           const std::atomic<bool> *cancelPtr, EditorAiGeminiHttpResponse &resp) {
+            if (cancelPtr != nullptr && cancelPtr->load(std::memory_order_relaxed))
+            {
+                resp.cancelled = true;
+                resp.transportError = "Cancelled";
+                return false;
+            }
+            return true;
+        };
+    const EditorAiInferenceResult cRes =
+        RunEditorAiGeminiInferenceWithTransport(heightReq, cancelTransport, &cancelFlag);
+    const bool cancelOk = !cRes.ok && cRes.cancelled;
+
+    auto extractUploadedCanvasMinMaxMid = [&](bool preservePixelArt) -> bool {
+        EditorAiInferenceRequest cbReq = upReq;
+        cbReq.preservePixelArt = preservePixelArt;
+        for (uint32_t y = 0; y < 64u; y++)
+        {
+            for (uint32_t x = 0; x < 64u; x++)
+            {
+                const uint8_t v = ((x + y) & 1u) != 0u ? 255u : 0u;
+                const size_t idx = (size_t(y) * 64u + x) * 4u;
+                cbReq.diffuseRgba[idx + 0u] = v;
+                cbReq.diffuseRgba[idx + 1u] = v;
+                cbReq.diffuseRgba[idx + 2u] = v;
+            }
+        }
+        std::string capturedPngB64;
+        const EditorAiGeminiTransportFn captureTransport =
+            [&](const std::string &, const std::string &, const std::string &body,
+                const std::atomic<bool> *, EditorAiGeminiHttpResponse &resp) {
+                const size_t marker = body.find("\"data\":\"");
+                if (marker != std::string::npos)
+                {
+                    const size_t start = marker + 8u;
+                    const size_t end = body.find('"', start);
+                    if (end != std::string::npos)
+                    {
+                        capturedPngB64 = body.substr(start, end - start);
+                    }
+                }
+                resp.statusCode = 200;
+                resp.body = synthJson;
+                return true;
+            };
+        const EditorAiInferenceResult r =
+            RunEditorAiGeminiInferenceWithTransport(cbReq, captureTransport);
+        std::vector<uint8_t> pngBytes;
+        uint32_t cw = 0u;
+        uint32_t ch = 0u;
+        std::vector<uint8_t> canvasRgba;
+        if (!r.ok || !DecodeBase64(capturedPngB64, pngBytes) ||
+            !DecodeEditorImageRgba(pngBytes, cw, ch, canvasRgba) || cw != 512u || ch != 512u)
+        {
+            return false;
+        }
+        bool hasIntermediate = false;
+        for (size_t i = 0; i < size_t(cw) * size_t(ch); i++)
+        {
+            const uint8_t v = canvasRgba[i * 4u];
+            if (v > 10u && v < 245u)
+            {
+                hasIntermediate = true;
+                break;
+            }
+        }
+        return preservePixelArt ? !hasIntermediate : hasIntermediate;
+    };
+    const bool resamplingOk =
+        extractUploadedCanvasMinMaxMid(true) && extractUploadedCanvasMinMaxMid(false);
+
+    std::vector<uint8_t> noisyGloss(32u * 32u * 4u, 255u);
+    for (uint32_t y = 0; y < 32u; y++)
+    {
+        for (uint32_t x = 0; x < 32u; x++)
+        {
+            const int base = (x < 16u) ? 40 : 210;
+            const int ripple = (((x + y) & 1u) != 0u) ? 8 : -8;
+            const uint8_t v = uint8_t(base + ripple);
+            const size_t i = (size_t(y) * 32u + x) * 4u;
+            noisyGloss[i + 0u] = v;
+            noisyGloss[i + 1u] = v;
+            noisyGloss[i + 2u] = v;
+        }
+    }
+    std::vector<uint8_t> smoothedGloss;
+    std::vector<uint8_t> invertedGloss;
+    EditorAiPbrGlossParams gpSmooth{ false, 0.0f, 0.35f, { 1.0f, 0.0f } };
+    EditorAiPbrGlossParams gpInv{ true, 0.0f, 0.0f, { 1.0f, 0.0f } };
+    ApplyEditorGlossPostProcess(noisyGloss, 32u, 32u, true, gpSmooth, smoothedGloss);
+    ApplyEditorGlossPostProcess(noisyGloss, 32u, 32u, true, gpInv, invertedGloss);
+    const size_t gLeft = (size_t(16) * 32u + 8u) * 4u;
+    const size_t gLeftNext = (size_t(16) * 32u + 9u) * 4u;
+    const size_t gRight = (size_t(16) * 32u + 24u) * 4u;
+    const bool glossPostOk =
+        smoothedGloss.size() == noisyGloss.size() && invertedGloss.size() == noisyGloss.size() &&
+        std::abs(int(smoothedGloss[gLeft]) - int(smoothedGloss[gLeftNext])) < 8 &&
+        int(smoothedGloss[gRight]) - int(smoothedGloss[gLeft]) > 140 &&
+        invertedGloss[gLeft] > invertedGloss[gRight] + 100;
+
+    return Check(hOk, "Gemini mock Cloud Height verification failed") &&
+           Check(normOk, "Gemini mock Cloud Normals verification failed") &&
+           Check(gOk, "Gemini mock Cloud Gloss verification failed") &&
+           Check(uOk, "Gemini mock Cloud Upscale verification failed") &&
+           Check(delightOk, "Gemini mock Cloud De-light guard verification failed") &&
+           Check(cancelOk, "Gemini mock Cloud cancel verification failed") &&
+           Check(resamplingOk, "Gemini mock Cloud resampling verification failed") &&
+           Check(glossPostOk, "Gemini mock Cloud Gloss post-process verification failed");
+}
+
+bool TestAiGeminiCloudClientAndConfig()
+{
+    return VerifyGeminiConfigRoundTrip() && VerifyGeminiPngBase64AndProtocol() &&
+           VerifyGeminiMockInferenceAndSeamless();
+}
+
 } // namespace
 
 int main()
@@ -6928,12 +7656,13 @@ int main()
         TestAiLocalConfigAndUpscaleFit,
         TestAiHeightToNormalAndInvertHeight,
         TestAiGlossAndEmissiveAdjustments,
-        TestAiCppLotusPrepPoissonAndWorker,
+        TestAiCppLotusPrepAndWorker,
         TestAiWorkerProtocolAndVramBudget,
         TestAiModelDownloadSpecsAndSha256,
         TestLevelEffectsYamlAndLavaClustering,
         TestRealPlksrUpscaleAdjustmentsAndLiveWorker,
-        TestLotusDepthPrepAndDetrend,
+        TestPbrFusionBilateralAndSyncedHeightNormal,
+        TestPbrFusionPrepDetrendAndLiveWorker,
         TestEditorGuiSpacingAndButtonFitConsistency,
         TestLazyBspLightExtraction,
         TestAliasTorchDlightAndLevelLightsSwitch,
@@ -6947,6 +7676,8 @@ int main()
         TestMaterialParticleMediumYamlRoundTrip,
         TestSceneMaterialMediumVolumesBspLeaves,
         TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync,
+        TestGlossMapMasksMetalnessBake,
+        TestAiGeminiCloudClientAndConfig,
     };
 
     for (TestFn test : kTests)

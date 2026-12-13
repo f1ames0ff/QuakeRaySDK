@@ -517,6 +517,7 @@ private:
     void DrawMaterialEditorEntitiesTab();
     void DrawMaterialEditorSystemTab();
     void DrawSystemTab();
+    void DrawSystemAiProvidersSection();
     void DrawPostProcessingSection();
     void TriggerTestShockwave();
     void TriggerTestWaterDrops();
@@ -624,9 +625,12 @@ private:
     void OpenAiTextureGeneratorDialog(int32_t materialIndex, EditorTextureSlot slot);
     void DrawAiTextureGeneratorDialog();
     void ApplyGeneratedAiTextureToMaterial(EditorAiDialogState &state);
+    void ApplyGeneratedAiAllPbrMapsToMaterial(EditorAiDialogState &state);
     bool IsAiTextureDialogOpen() const;
     bool CancelAiTextureGeneratorDialog();
     void ShutdownAiTextureGeneratorDialog();
+    void DeferDestroyMaterial(QrMaterial &mat);
+    void FlushDeferredDestroyMaterials();
     int32_t RegisterOrUpdateGeneratedTexture(const std::string &relPath, uint32_t width,
                                              uint32_t height, const std::vector<uint8_t> &rgba);
     void MarkMaterialsEdited();
@@ -845,6 +849,12 @@ private:
     std::vector<TextureBrowserItem> m_textureBrowserCatalog;
     std::vector<TextureBrowserFolder> m_textureBrowserFolders;
     std::unique_ptr<EditorAiDialogState, EditorAiDialogDeleter> m_aiDialog;
+    bool m_aiProviderConfigLoaded = false;
+    char m_sysGeminiApiKeyBuf[256] = {};
+    bool m_sysShowGeminiApiKey = false;
+    std::string m_sysGeminiApiKeySaved;
+    std::string m_sysAiProviderNotice;
+    std::string m_sysAiProviderError;
     // Set by an edit, cleared once the scene has been re-uploaded with the new values. The
     // rebuild waits for the pointer to leave the control so a drag does not rebuild per frame.
     bool m_materialsChanged = false;
@@ -969,4 +979,5 @@ private:
     float m_grabStart[2] = {};
     float m_grabLoggedPosition[3] = {};
     ParticleGizmoState m_particleGizmo;
+    std::vector<QrMaterial> m_deferredDestroyMaterials;
 };

@@ -263,7 +263,10 @@ Instead of writing external Python batch scripts or relying on CUDA-only tools,
 you click the icon next to `texture_base`, `texture_normals`, `texture_height`, or
 `texture_gloss` right while inspecting a wall in the level, generate updated maps
 locally, tweak strength/contrast/orientation in real time, and apply them as
-non-destructive override TGAs under `textures/ai_generated/`.
+fixed-path override TGAs grouped by map kind (`textures/normal_map/`,
+`textures/height_map/`, `textures/gloss_map/`, `textures/emissive_map/`,
+`textures/upscaled/`, `textures/delit/`), overwriting each base texture's slot
+in place instead of accumulating numbered copies.
 
 Everything runs locally on any Vulkan 1.2+ desktop GPU (tested on AMD Radeon
 graphics cards with 16 GB VRAM, with CPU fallback when needed). Because diffusion
@@ -273,24 +276,39 @@ UNet/ControlNet -> unload -> decode) and automatic tiling capped at 75% VRAM.
 Canceling frees memory immediately by terminating the worker without risking unsaved
 scene edits.
 
-Inside **AI Texture Generator**, four tabs follow the natural order for upgrading a
-legacy surface:
+Inside **AI Texture Generator**, you can switch providers between **Local (GGUF)**
+(fast offline `quakeray_ai_worker` on Vulkan Compute) and **Cloud (Gemini API)**
+(Nano Banana 3 / Gemini image models via `generativelanguage.googleapis.com` with
+a user-provided API key configured in **System -> AI Providers -> Google Gemini**
+and stored locally in `~/.config/quakeray/ai_local.json`, an optional shared material
+prompt, quick presets, and a **Style** selector supporting `Retro Game`, `Pixel Art`,
+`Cartoon / Comic`, and `Realism` on **Upscale** and **PBR Fusion**, while
+**De-lighting** runs strictly with local `StableDelight`). Controls follow an aligned
+two-column form grid with left-aligned labels, 50%/50% side-by-side preview panes,
+and commit-on-release sliders. All dialog generation and post-process parameters
+persist across consecutive textures and sessions (click red **Reset All** with
+confirmation to restore defaults), and clicking **Cancel** stops an active generation
+or model download without closing the dialog (use the title-bar `X` to close). Three
+tabs follow the natural order for upgrading a legacy surface (with a separate single-mode
+`Emissive` extraction dialog for `texture_emissive`):
 
 1. **Upscale (`4x-PBRify_RPLKSRd_V3`):** Enlarges small or DXT-compressed diffuse
    textures `2x` or `4x` while cleaning block artifacts. You can inspect a
    split before/after view or detail diff, blend strength against the original,
    and pass the result straight into the next tabs (*Use Upscaled diffuse*).
-2. **De-lighting (`StableDelight`):** Removes baked directional highlights and
-   shadows from `texture_base` while keeping albedo detail intact, so relit
-   materials do not double-shade under ray-traced lights.
-3. **Normals (`DeepBump`):** Produces crisp tangent-space detail normals from
-   high-frequency edges (with optional Poisson height integration for lit
-   previews and `texture_normals`).
-4. **Depth (`Lotus Depth v2`):** Estimates relative surface relief using a single-tile
-   FlashAttention pass on a wide seamless/mirror border canvas and halo-based tilt
-   removal so de-lit or low-contrast textures keep solid interior relief without
-   washed-out borders. Output can be applied as `texture_height` (Relief POM
-   parallax occlusion mapping), `texture_normals`, or synthesized `texture_gloss`.
+2. **De-lighting (`StableDelight`):** Runs locally via `StableDelight (GGUF)` to
+   remove baked directional highlights and shadows from `texture_base` while keeping
+   albedo detail intact, so relit materials do not double-shade under ray-traced
+   lights, and feeds directly into **PBR Fusion** (*Use De-lit diffuse*).
+3. **PBR Fusion (`PBRFusion4`):** Runs single-pass diffusion on the full working
+   canvas (`512`/`768`/`1024 px` with `halo = 0`), applies periodic border seam
+   healing when `Seamless` is enabled, and maintains completely independent per-map
+   post-processing parameters for **Height**, **Normals** (`Strength` + `Micro-detail`
+   + `Invert Y`), and **Gloss** (`Pre-smooth`, `Invert`, `Smooth`, `Contrast / Gain`,
+   `Bias / Threshold`) with direct `Height` / `Normal` / `Gloss` previews. Click
+   **Apply** to write the active slot, or **Apply All** to write `_height.tga`,
+   `_normals.tga`, and `_gloss.tga` into their per-kind folders and bind all three
+   slots in one click.
 
 Applied `texture_height` maps and the `parallax_scale` slider drive Relief Parallax
 Occlusion Mapping (linear ray march + binary search + cavity micro-AO) in primary

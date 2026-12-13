@@ -484,6 +484,32 @@ if(QR_BUILD_TESTS)
     set_tests_properties(qray_idtech8_lighting_gpu PROPERTIES TIMEOUT 240
         ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
 
+    add_executable(qray_material_lifetime_gpu Tests/MaterialLifetimeGpuSmoke.cpp)
+    target_compile_features(qray_material_lifetime_gpu PRIVATE cxx_std_20)
+    target_include_directories(qray_material_lifetime_gpu PRIVATE Include Source)
+    if(WIN32)
+        target_compile_definitions(qray_material_lifetime_gpu PRIVATE QR_STATIC QR_USE_SURFACE_WIN32 UNICODE _UNICODE)
+        target_link_libraries(qray_material_lifetime_gpu PRIVATE renderer nvrhi_vk nvrhi user32)
+        add_custom_command(TARGET qray_material_lifetime_gpu POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_RUNTIME_DLL}"
+                "$<TARGET_FILE_DIR:qray_material_lifetime_gpu>/amd_fidelityfx_vk.dll"
+            VERBATIM)
+    else()
+        find_package(X11 REQUIRED)
+        target_compile_definitions(qray_material_lifetime_gpu PRIVATE QR_STATIC QR_USE_SURFACE_XLIB)
+        target_link_libraries(qray_material_lifetime_gpu PRIVATE renderer nvrhi_vk nvrhi X11::X11)
+        add_custom_command(TARGET qray_material_lifetime_gpu POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${QR_FFX_VK_SO}"
+                "$<TARGET_FILE_DIR:qray_material_lifetime_gpu>/libamd_fidelityfx_vk.so"
+            VERBATIM)
+    endif()
+    add_test(NAME qray_material_lifetime_gpu COMMAND qray_material_lifetime_gpu
+        "${CMAKE_CURRENT_SOURCE_DIR}/Build")
+    set_tests_properties(qray_material_lifetime_gpu PROPERTIES TIMEOUT 120
+        ENVIRONMENT "VK_LOADER_LAYERS_DISABLE=~implicit~" LABELS gpu)
+
     # Prefer the Vulkan SDK's dxc. The Windows SDK also ships a dxc.exe on
     # PATH, but it is built without SPIR-V code generation and fails the
     # renderer probes with "SPIR-V CodeGen not available".
