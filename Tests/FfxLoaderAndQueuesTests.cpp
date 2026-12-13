@@ -320,6 +320,132 @@ void TestSpirvHalfImageLegalizer()
     TestSpirvHalfImageLegalizerSampleDedup();
 }
 
+std::vector<uint32_t> BuildInt64ImageSpirv(uint32_t sampledFlag, uint32_t formatOp)
+{
+    std::vector<uint32_t> spv = { 0x07230203u, 0x00010500u, 0u, 20u, 0u };
+    // IDs: 1=void, 2=fnTy, 3=uint(32,0), 4=ulong(64,0), 5=ulong_32, 6=v4ulong,
+    //      7=imgUlong, 8=ptrImg, 9=varImg, 10=fn, 11=lbl, 12=imgVal, 13=coord, 14=fetchRes
+    PushInst(spv, 19u, { 1u });
+    PushInst(spv, 33u, { 2u, 1u });
+    PushInst(spv, 21u, { 3u, 32u, 0u });
+    PushInst(spv, 21u, { 4u, 64u, 0u });
+    PushInst(spv, 43u, { 4u, 5u, 32u, 0u });
+    PushInst(spv, 23u, { 6u, 4u, 4u });
+    PushInst(spv, 25u, { 7u, 4u, 1u, 0u, 0u, 0u, sampledFlag, formatOp });
+    PushInst(spv, 32u, { 8u, 0u, 7u });
+    PushInst(spv, 59u, { 8u, 9u, 0u });
+    PushInst(spv, 54u, { 1u, 10u, 0u, 2u });
+    PushInst(spv, 248u, { 11u });
+    PushInst(spv, 61u, { 7u, 12u, 9u });
+    PushInst(spv, 1u, { 3u, 13u });
+    PushInst(spv, 95u, { 6u, 14u, 12u, 13u });
+    PushInst(spv, 253u, {});
+    PushInst(spv, 56u, {});
+    return spv;
+}
+
+struct Int64FetchAudit
+{
+    uint32_t vec4UintId = 0u;
+    uint32_t ulong0Id = 0u;
+    uint32_t extractCount = 0u;
+    uint32_t uconvertCount = 0u;
+    bool hasImgUint = false;
+    bool hasFetchV4Uint = false;
+    bool hasShiftLeft = false;
+    bool hasBitwiseOr = false;
+    bool hasConstructOrig = false;
+};
+
+void AuditInt64DeclAndFetchOp(const std::vector<uint32_t> &inst, Int64FetchAudit &audit)
+{
+    const uint16_t op = static_cast<uint16_t>(inst[0] & 0xFFFFu);
+    if (op == 43u && inst.size() == 5u && inst[1] == 4u && inst[3] == 0u)
+    {
+        audit.ulong0Id = inst[2];
+    }
+    else if (op == 25u && inst[1] == 7u && inst[2] == 3u)
+    {
+        audit.hasImgUint = true;
+    }
+    else if (op == 95u && inst[1] == audit.vec4UintId && inst[2] != 14u)
+    {
+        audit.hasFetchV4Uint = true;
+    }
+}
+
+void AuditInt64PackOp(const std::vector<uint32_t> &inst, Int64FetchAudit &audit)
+{
+    const uint16_t op = static_cast<uint16_t>(inst[0] & 0xFFFFu);
+    if (op == 81u && inst[1] == 3u)
+    {
+        audit.extractCount++;
+    }
+    else if (op == 113u && inst[1] == 4u)
+    {
+        audit.uconvertCount++;
+    }
+    else if (op == 196u && inst[4] == 5u)
+    {
+        audit.hasShiftLeft = true;
+    }
+    else if (op == 197u && inst[1] == 4u)
+    {
+        audit.hasBitwiseOr = true;
+    }
+    else if (op == 80u && inst[1] == 6u && inst[2] == 14u)
+    {
+        audit.hasConstructOrig = true;
+    }
+}
+
+void AssertInt64FetchSequence(const std::vector<std::vector<uint32_t>> &insts, uint32_t vec4UintId)
+{
+    Int64FetchAudit audit;
+    audit.vec4UintId = vec4UintId;
+    for (const auto &inst : insts)
+    {
+        AuditInt64DeclAndFetchOp(inst, audit);
+        AuditInt64PackOp(inst, audit);
+    }
+    assert(audit.ulong0Id >= 20u);
+    assert(audit.hasImgUint);
+    assert(audit.hasFetchV4Uint);
+    assert(audit.extractCount == 2u);
+    assert(audit.uconvertCount == 2u);
+    assert(audit.hasShiftLeft);
+    assert(audit.hasBitwiseOr);
+    assert(audit.hasConstructOrig);
+}
+
+void TestSpirvInt64SampledImageLegalizer()
+{
+    const std::vector<uint32_t> storageImgSpv = BuildInt64ImageSpirv(2u, 40u);
+    std::vector<uint32_t> out;
+    assert(!LegalizeInt64SampledImageSpirv(storageImgSpv.data(), storageImgSpv.size(), out));
+    assert(!LegalizeFfxSpirvForRadv(storageImgSpv.data(), storageImgSpv.size(), out));
+
+    const std::vector<uint32_t> sampledImgSpv = BuildInt64ImageSpirv(1u, 0u);
+    assert(LegalizeInt64SampledImageSpirv(sampledImgSpv.data(), sampledImgSpv.size(), out));
+    assert(out[3] > sampledImgSpv[3]);
+
+    const auto insts = DecodeInstructions(out);
+    uint32_t vec4UintId = 0u;
+    for (const auto &inst : insts)
+    {
+        if ((inst[0] & 0xFFFFu) == 23u && inst[2] == 3u && inst[3] == 4u)
+        {
+            vec4UintId = inst[1];
+        }
+    }
+    assert(vec4UintId >= 20u);
+    AssertInt64FetchSequence(insts, vec4UintId);
+
+    const std::vector<uint32_t> halfSpv = BuildPass151StyleSpirv();
+    assert(LegalizeFfxSpirvForRadv(halfSpv.data(), halfSpv.size(), out));
+    assert(LegalizeFfxSpirvForRadv(sampledImgSpv.data(), sampledImgSpv.size(), out));
+}
+
 }
 
 int main()
@@ -328,6 +454,7 @@ int main()
     TestProviderSelection();
     TestQueuePlanning();
     TestSpirvHalfImageLegalizer();
+    TestSpirvInt64SampledImageLegalizer();
     std::cout << "qray_ffx_loader_tests: PASS\n";
     return 0;
 }

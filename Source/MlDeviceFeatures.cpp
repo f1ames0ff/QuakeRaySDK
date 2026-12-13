@@ -94,6 +94,48 @@ void EnableCoreFeatures(VkPhysicalDevice physDevice,
     }
 }
 
+void EnableExtraMlExtensionFeatures(VkPhysicalDevice physDevice,
+                                    const std::vector<VkExtensionProperties> &supportedExtensions,
+                                    void **ppNextHead,
+                                    std::vector<const char *> &deviceExtensions,
+                                    MlDeviceFeatures &out)
+{
+    out.variablePointers.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES;
+    VkPhysicalDeviceFeatures2 extraQuery = {};
+    extraQuery.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    void *queryChain = nullptr;
+    Link(&queryChain, reinterpret_cast<VkBaseOutStructure *>(&out.variablePointers));
+
+#ifdef VK_EXT_shader_image_atomic_int64
+    out.imageAtomicInt64.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+    const bool hasImageInt64 =
+        HasExtension(supportedExtensions, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+    if (hasImageInt64)
+    {
+        Link(&queryChain, reinterpret_cast<VkBaseOutStructure *>(&out.imageAtomicInt64));
+    }
+#endif
+
+    extraQuery.pNext = queryChain;
+    vkGetPhysicalDeviceFeatures2(physDevice, &extraQuery);
+
+    if (out.variablePointers.variablePointersStorageBuffer == VK_TRUE ||
+        out.variablePointers.variablePointers == VK_TRUE)
+    {
+        Link(ppNextHead, reinterpret_cast<VkBaseOutStructure *>(&out.variablePointers));
+        out.variablePointersEnabled = true;
+    }
+#ifdef VK_EXT_shader_image_atomic_int64
+    if (hasImageInt64 && out.imageAtomicInt64.shaderImageInt64Atomics == VK_TRUE)
+    {
+        out.imageAtomicInt64.sparseImageInt64Atomics = VK_FALSE;
+        Link(ppNextHead, reinterpret_cast<VkBaseOutStructure *>(&out.imageAtomicInt64));
+        AddUnique(deviceExtensions, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+        out.imageAtomicInt64Enabled = true;
+    }
+#endif
+}
+
 }
 
 void EnableMlDeviceFeatures(VkPhysicalDevice physDevice,
@@ -105,6 +147,7 @@ void EnableMlDeviceFeatures(VkPhysicalDevice physDevice,
                             MlDeviceFeatures &out)
 {
     EnableCoreFeatures(physDevice, vulkan12, vulkan13, out);
+    EnableExtraMlExtensionFeatures(physDevice, supportedExtensions, ppNextHead, deviceExtensions, out);
 
     out.cooperativeMatrix.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
     out.computeDerivatives.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR;
@@ -188,6 +231,14 @@ std::string DescribeMlDeviceFeatures(const MlDeviceFeatures &features)
     if (features.float8Enabled)
     {
         text += " VK_EXT_shader_float8";
+    }
+    if (features.variablePointersEnabled)
+    {
+        text += " variablePointers";
+    }
+    if (features.imageAtomicInt64Enabled)
+    {
+        text += " VK_EXT_shader_image_atomic_int64";
     }
     return text;
 }

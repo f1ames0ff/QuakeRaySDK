@@ -34,13 +34,19 @@ struct MlDeviceFeatures
 {
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR         cooperativeMatrix = {};
     VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR  computeDerivatives = {};
+    VkPhysicalDeviceVariablePointersFeatures             variablePointers = {};
 #ifdef VK_EXT_shader_float8
     VkPhysicalDeviceShaderFloat8FeaturesEXT              float8 = {};
+#endif
+#ifdef VK_EXT_shader_image_atomic_int64
+    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT    imageAtomicInt64 = {};
 #endif
 
     bool cooperativeMatrixEnabled = false;
     bool computeDerivativesEnabled = false;
+    bool variablePointersEnabled = false;
     bool float8Enabled = false;
+    bool imageAtomicInt64Enabled = false;
 
     // Vulkan 1.2 / 1.3 core members that were switched on (for the log).
     std::vector<std::string> enabledCoreFeatures;

@@ -81,7 +81,7 @@ VKAPI_ATTR VkResult VKAPI_CALL FfxRadvCreateShaderModule(VkDevice device,
     std::vector<uint32_t> patched;
     if (pCreateInfo != nullptr && pCreateInfo->pCode != nullptr &&
         (pCreateInfo->codeSize % sizeof(uint32_t)) == 0 &&
-        LegalizeHalfSampledImageSpirv(pCreateInfo->pCode, pCreateInfo->codeSize / sizeof(uint32_t), patched))
+        LegalizeFfxSpirvForRadv(pCreateInfo->pCode, pCreateInfo->codeSize / sizeof(uint32_t), patched))
     {
         VkShaderModuleCreateInfo patchedInfo = *pCreateInfo;
         patchedInfo.codeSize = patched.size() * sizeof(uint32_t);

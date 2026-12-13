@@ -33,5 +33,17 @@ bool LegalizeHalfSampledImageSpirv(const uint32_t *words,
                                    size_t wordCount,
                                    std::vector<uint32_t> &outWords);
 
+// Legalizes SPIR-V shaders that declare a sampled (Sampled=1) OpTypeImage with a 64-bit
+// unsigned integer sampled type (e.g. R32G32_UINT bound as Texture2D<uint64_t>), which
+// Mesa RADV's spirv_to_nir rejects, by fetching v4uint and packing uvec2 into uint64.
+bool LegalizeInt64SampledImageSpirv(const uint32_t *words,
+                                    size_t wordCount,
+                                    std::vector<uint32_t> &outWords);
+
+// Runs all RADV compatibility SPIR-V legalizations needed by AMD FidelityFX providers.
+bool LegalizeFfxSpirvForRadv(const uint32_t *words,
+                             size_t wordCount,
+                             std::vector<uint32_t> &outWords);
+
 }
 }
