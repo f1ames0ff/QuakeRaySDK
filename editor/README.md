@@ -402,6 +402,12 @@ and the session lifecycle (`qray.materials.yaml`, `qray.lights.yaml` with explic
 `qray.models.yaml` with per-level `models:` placed decorative models) are
 implemented.
 
+## Volumetric shafts, DTAL spotlights & Light Editor fixes (`0.83.0`)
+
+- **Isolated local light shafts:** enabling **Light Shafts** without explicit **Level Fog** no longer fills dark rooms with global ambient haze; light-shaft scatter is restricted to the active shafts themselves (`mediumSigma = 0`).
+- **Soft rounded & compound DTAL spotlights:** spotlight edge softness tapers all polygon edges using smooth rounded SDF/planar falloff rather than only the far cone boundary, and contiguous multi-polygon compound `DTAL` surfaces merge automatically into one area-weighted directional spotlight in **Spotlight** mode.
+- **Clean `DTAL` gating & Group Edit parity:** clearing **Cast Area Light** disables the active `DTAL` group and all nested options (**Light Projector**, **Light Shafts**, **Light Styles**, **Heat Haze**); **System** material thresholds consistently use `detail_*` prefixes (`detail_proxy_min_area`, `model_detail_proxy_min_area`, `detail_model_max_polys`, `detail_model_light_budget`), and **Group Edit** / multi-selection synchronize `Heat Haze` and `Light Shafts` across entity light selections.
+
 ## Physics dismemberment authoring & 3D gizmo (`0.74.0`)
 
 - **Physics tab (`EditorPhysicsPanel` / `EditorDismember`)**: opens monster
