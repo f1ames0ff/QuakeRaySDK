@@ -446,9 +446,9 @@ void PrepareRemapAndFloatVectors(const uint32_t *words, size_t wordCount, SpirvS
 
     for (const uint32_t count : scan.needFloatVecCounts)
     {
-        if (scan.vecFloat.count(count) == 0u)
+        if (scan.vecFloat.try_emplace(count, bound).second)
         {
-            scan.vecFloat[count] = bound++;
+            ++bound;
         }
     }
 }
@@ -563,30 +563,40 @@ void EmitHalfImageInstruction(const uint32_t *words, size_t offset, const SpirvS
     }
 }
 
+void RecordUlongConstant(const uint32_t *inst, uint32_t wc, Int64Scan &scan)
+{
+    if (wc != 5u || scan.uint64ScalarId == 0u || inst[1] != scan.uint64ScalarId || inst[4] != 0u)
+    {
+        return;
+    }
+    if (inst[3] == 0u && scan.ulongConst0Id == 0u)
+    {
+        scan.ulongConst0Id = inst[2];
+    }
+    else if (inst[3] == 32u && scan.ulongConst32Id == 0u)
+    {
+        scan.ulongConst32Id = inst[2];
+    }
+}
+
 void RecordIntScalarOrConstant(const uint32_t *inst, uint32_t wc, uint16_t op, Int64Scan &scan)
 {
-    if (op == kOpTypeInt && wc == 4u && inst[3] == 0u)
+    if (op == kOpConstant)
     {
-        if (inst[2] == 64u && scan.uint64ScalarId == 0u)
-        {
-            scan.uint64ScalarId = inst[1];
-        }
-        else if (inst[2] == 32u && scan.uint32ScalarId == 0u)
-        {
-            scan.uint32ScalarId = inst[1];
-        }
+        RecordUlongConstant(inst, wc, scan);
+        return;
     }
-    else if (op == kOpConstant && wc == 5u && scan.uint64ScalarId != 0u && inst[1] == scan.uint64ScalarId &&
-             inst[4] == 0u)
+    if (op != kOpTypeInt || wc != 4u || inst[3] != 0u)
     {
-        if (inst[3] == 0u && scan.ulongConst0Id == 0u)
-        {
-            scan.ulongConst0Id = inst[2];
-        }
-        else if (inst[3] == 32u && scan.ulongConst32Id == 0u)
-        {
-            scan.ulongConst32Id = inst[2];
-        }
+        return;
+    }
+    if (inst[2] == 64u && scan.uint64ScalarId == 0u)
+    {
+        scan.uint64ScalarId = inst[1];
+    }
+    else if (inst[2] == 32u && scan.uint32ScalarId == 0u)
+    {
+        scan.uint32ScalarId = inst[1];
     }
 }
 
