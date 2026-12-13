@@ -7016,35 +7016,35 @@ bool VerifyInitialTabRoutingCases()
     struct RoutingExpectation
     {
         const char *arg;
-        EditorWorkspaceMode mode;
         int32_t tabIndex;
+        EditorWorkspaceMode mode;
         bool matched;
     };
     static constexpr RoutingExpectation kCases[] = {
-        { "Effects", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::Volumes), true },
-        { "volumes", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::Volumes), true },
-        { "Emitters", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::Emitters), true },
-        { "emitters", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::Emitters), true },
-        { "Fields", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::Fields), true },
-        { "VectorFields", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::Fields), true },
-        { "Bursts", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::Bursts), true },
-        { "BurstTester", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::Bursts), true },
-        { "Particles", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::Bursts), true },
-        { "vfx", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::Bursts), true },
-        { "EffectsGlobal", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::PostFx), true },
-        { "PostFX", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::PostFx), true },
-        { "Post-FX", EditorWorkspaceMode::Effects, int32_t(EditorEffectsTab::PostFx), true },
-        { "Physics", EditorWorkspaceMode::Physics, 0, true },
-        { "Dismember", EditorWorkspaceMode::Physics, 0, true },
-        { "Decorations", EditorWorkspaceMode::Decorations, 0, true },
-        { "Props", EditorWorkspaceMode::Decorations, 0, true },
-        { "ModelsLayer", EditorWorkspaceMode::Decorations, 0, true },
-        { "Entity", EditorWorkspaceMode::Light, 0, true },
-        { "LocalGI", EditorWorkspaceMode::Light, 4, true },
-        { "Models", EditorWorkspaceMode::Material, 1, true },
-        { "System", EditorWorkspaceMode::Material, 3, true },
-        { "UnknownTab", EditorWorkspaceMode::Material, 0, false },
-        { "", EditorWorkspaceMode::Material, 0, false },
+        { "Effects", int32_t(EditorEffectsTab::Volumes), EditorWorkspaceMode::Effects, true },
+        { "volumes", int32_t(EditorEffectsTab::Volumes), EditorWorkspaceMode::Effects, true },
+        { "Emitters", int32_t(EditorEffectsTab::Emitters), EditorWorkspaceMode::Effects, true },
+        { "emitters", int32_t(EditorEffectsTab::Emitters), EditorWorkspaceMode::Effects, true },
+        { "Fields", int32_t(EditorEffectsTab::Fields), EditorWorkspaceMode::Effects, true },
+        { "VectorFields", int32_t(EditorEffectsTab::Fields), EditorWorkspaceMode::Effects, true },
+        { "Bursts", int32_t(EditorEffectsTab::Bursts), EditorWorkspaceMode::Effects, true },
+        { "BurstTester", int32_t(EditorEffectsTab::Bursts), EditorWorkspaceMode::Effects, true },
+        { "Particles", int32_t(EditorEffectsTab::Bursts), EditorWorkspaceMode::Effects, true },
+        { "vfx", int32_t(EditorEffectsTab::Bursts), EditorWorkspaceMode::Effects, true },
+        { "EffectsGlobal", int32_t(EditorEffectsTab::PostFx), EditorWorkspaceMode::Effects, true },
+        { "PostFX", int32_t(EditorEffectsTab::PostFx), EditorWorkspaceMode::Effects, true },
+        { "Post-FX", int32_t(EditorEffectsTab::PostFx), EditorWorkspaceMode::Effects, true },
+        { "Physics", 0, EditorWorkspaceMode::Physics, true },
+        { "Dismember", 0, EditorWorkspaceMode::Physics, true },
+        { "Decorations", 0, EditorWorkspaceMode::Decorations, true },
+        { "Props", 0, EditorWorkspaceMode::Decorations, true },
+        { "ModelsLayer", 0, EditorWorkspaceMode::Decorations, true },
+        { "Entity", 0, EditorWorkspaceMode::Light, true },
+        { "LocalGI", 4, EditorWorkspaceMode::Light, true },
+        { "Models", 1, EditorWorkspaceMode::Material, true },
+        { "System", 3, EditorWorkspaceMode::Material, true },
+        { "UnknownTab", 0, EditorWorkspaceMode::Material, false },
+        { "", 0, EditorWorkspaceMode::Material, false },
     };
 
     for (const RoutingExpectation &tc : kCases)
