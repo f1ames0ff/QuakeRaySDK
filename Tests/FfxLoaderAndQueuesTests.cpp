@@ -49,6 +49,12 @@ void TestLoaderCandidateOrder()
 
     assert(candidates[2].origin == FfxLibraryOrigin::ExecutableDirectory);
     assert(candidates[2].isSignedLoader);
+    assert(candidates[3].origin == FfxLibraryOrigin::ExecutableDirectory);
+    assert(candidates[3].isSignedLoader);
+    assert(candidates[3].path == "/app/bin/ffx/amd_fidelityfx_loader_vk.dll");
+    assert(candidates[4].origin == FfxLibraryOrigin::ExecutableDirectory);
+    assert(!candidates[4].isSignedLoader);
+    assert(candidates[4].path == "/app/bin/amd_fidelityfx_vk.dll");
     assert(candidates.back().origin == FfxLibraryOrigin::SystemSearch);
 }
 
@@ -74,6 +80,11 @@ void TestProviderSelection()
     };
     assert(SelectFfxProvider(onlyFsr3, true) == 1);
     assert(SelectFfxAnalyticalFallback(onlyFsr3) == 1);
+
+    assert(HasFfxMlProvider(both));
+    assert(!HasFfxMlProvider(onlyFsr3));
+    const std::vector<FfxProviderVersion> zeroIdMl = { { 0, "4.1.2" } };
+    assert(!HasFfxMlProvider(zeroIdMl));
 }
 
 void TestQueuePlanning()

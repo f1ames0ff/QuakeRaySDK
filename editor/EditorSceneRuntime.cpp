@@ -931,6 +931,11 @@ void ApplyEditorResolutionParams(QrInstance instance, const EditorRenderSettings
     fgInfo.mode = (settings.frameGenMode >= 0 && settings.frameGenMode <= 2)
         ? static_cast<QrFrameGenerationMode>(settings.frameGenMode)
         : QR_FRAME_GENERATION_MODE_OFF;
+    if (fgInfo.mode != QR_FRAME_GENERATION_MODE_OFF &&
+        !qrIsFrameGenerationAvailable(instance, fgInfo.mode))
+    {
+        fgInfo.mode = QR_FRAME_GENERATION_MODE_OFF;
+    }
     fgInfo.allowAsyncCompute = settings.frameGenAsync ? QR_TRUE : QR_FALSE;
     qrSetFrameGeneration(instance, &fgInfo);
 }

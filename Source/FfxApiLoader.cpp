@@ -163,6 +163,27 @@ void AppendDirectoryCandidates(std::vector<FfxLibraryCandidate> &out, const std:
     out.push_back({ JoinPath(directory, FfxApiLoader::GetMonolithicFileName(windows)), origin, false });
 }
 
+void AppendDirectoryWithFfxSubdir(std::vector<FfxLibraryCandidate> &out, const std::string &directory,
+                                  FfxLibraryOrigin origin, bool windows)
+{
+    if (directory.empty())
+    {
+        return;
+    }
+
+    const std::string ffxSubdir = JoinPath(directory, "ffx");
+    const char *signedName = FfxApiLoader::GetSignedLoaderFileName(windows);
+    const char *monolithicName = FfxApiLoader::GetMonolithicFileName(windows);
+
+    // Check the signed AMD loader in both the base directory and `ffx/` before any bundled
+    // monolithic open-source provider, so dropping the FSR 4 / FG 4 add-on into `ffx/`
+    // overrides a bundled `amd_fidelityfx_vk.dll` placed next to the executable.
+    out.push_back({ JoinPath(directory, signedName), origin, true });
+    out.push_back({ JoinPath(ffxSubdir, signedName), origin, true });
+    out.push_back({ JoinPath(directory, monolithicName), origin, false });
+    out.push_back({ JoinPath(ffxSubdir, monolithicName), origin, false });
+}
+
 }
 
 const char *FfxApiLoader::GetSignedLoaderFileName(bool windows)
@@ -182,20 +203,13 @@ std::vector<FfxLibraryCandidate> FfxApiLoader::BuildCandidates(const FfxLibraryS
     AppendDirectoryCandidates(candidates, inputs.environmentDirectory, FfxLibraryOrigin::EnvironmentOverride,
                               inputs.windows);
 
-    if (!inputs.executableDirectory.empty())
-    {
-        AppendDirectoryCandidates(candidates, inputs.executableDirectory, FfxLibraryOrigin::ExecutableDirectory,
-                                  inputs.windows);
-        AppendDirectoryCandidates(candidates, JoinPath(inputs.executableDirectory, "ffx"),
-                                  FfxLibraryOrigin::ExecutableDirectory, inputs.windows);
-    }
+    AppendDirectoryWithFfxSubdir(candidates, inputs.executableDirectory, FfxLibraryOrigin::ExecutableDirectory,
+                                 inputs.windows);
 
     if (!inputs.moduleDirectory.empty() && inputs.moduleDirectory != inputs.executableDirectory)
     {
-        AppendDirectoryCandidates(candidates, inputs.moduleDirectory, FfxLibraryOrigin::ModuleDirectory,
-                                  inputs.windows);
-        AppendDirectoryCandidates(candidates, JoinPath(inputs.moduleDirectory, "ffx"),
-                                  FfxLibraryOrigin::ModuleDirectory, inputs.windows);
+        AppendDirectoryWithFfxSubdir(candidates, inputs.moduleDirectory, FfxLibraryOrigin::ModuleDirectory,
+                                     inputs.windows);
     }
 
     candidates.push_back({ GetSignedLoaderFileName(inputs.windows), FfxLibraryOrigin::SystemSearch, true });

@@ -270,6 +270,9 @@ bool FrameGeneration::IsAvailable(QrFrameGenerationMode mode) const
     {
         return true;
     }
+#ifndef _WIN32
+    return false;
+#else
     if (Ffx() == nullptr || m_queues == nullptr || !m_queues->GetFrameGenerationPlan().IsValid())
     {
         return false;
@@ -279,11 +282,16 @@ bool FrameGeneration::IsAvailable(QrFrameGenerationMode mode) const
     const auto fgVersions = QueryVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION);
     const auto scVersions = QueryVersions(FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK);
     return SelectFfxProvider(fgVersions, preferMl) >= 0 && SelectFfxProvider(scVersions, preferMl) >= 0;
+#endif
 }
 
 void FrameGeneration::SetRequestedConfig(const QrFrameGenerationInfo &info)
 {
     m_requestedInfo = info;
+#ifndef _WIN32
+    m_requestedInfo.mode = QR_FRAME_GENERATION_MODE_OFF;
+    m_requestedInfo.allowAsyncCompute = QR_FALSE;
+#endif
 }
 
 bool FrameGeneration::CreateSwapchainContext(const VkSwapchainCreateInfoKHR &createInfo,

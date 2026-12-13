@@ -146,5 +146,18 @@ inline int SelectFfxAnalyticalFallback(const std::vector<FfxProviderVersion> &ve
     return SelectFfxProvider(versions, false);
 }
 
+// Returns true if `versions` contains at least one machine-learning (4.x+) provider.
+inline bool HasFfxMlProvider(const std::vector<FfxProviderVersion> &versions)
+{
+    for (const FfxProviderVersion &v : versions)
+    {
+        if (v.id != 0 && GetFfxProviderFamily(v.name) == FfxProviderFamily::MachineLearning)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 }
 }

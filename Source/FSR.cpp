@@ -412,7 +412,15 @@ int qray::FidelityFX::FSR::SelectVersionIndex(const std::vector<FfxProviderVersi
     {
         return -1;
     }
+#ifdef _WIN32
     return SelectFfxProvider(versions, m_requestedTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4);
+#else
+    if (m_requestedTechnique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4)
+    {
+        return -1;
+    }
+    return SelectFfxProvider(versions, false);
+#endif
 }
 
 bool qray::FidelityFX::FSR::IsUpscaleVersionAvailable(QrRenderUpscaleTechnique technique) const
@@ -421,9 +429,15 @@ bool qray::FidelityFX::FSR::IsUpscaleVersionAvailable(QrRenderUpscaleTechnique t
     {
         return false;
     }
-    // Both FSR techniques are available as soon as any 3.x/4.x provider exists: FSR 4 falls back
-    // to the newest 3.x provider on hardware without ML support.
-    return SelectFfxProvider(QueryVersions(), true) >= 0;
+    if (technique == QR_RENDER_UPSCALE_TECHNIQUE_AMD_FSR4)
+    {
+#ifdef _WIN32
+        return HasFfxMlProvider(QueryVersions());
+#else
+        return false;
+#endif
+    }
+    return SelectFfxProvider(QueryVersions(), false) >= 0;
 }
 
 void qray::FidelityFX::FSR::EnsureContext()

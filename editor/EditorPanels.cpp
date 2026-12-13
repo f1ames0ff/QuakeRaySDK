@@ -2007,6 +2007,19 @@ void DrawSystemSurfaceAndPostControls(EditorRenderSettings &s, const EditorRende
 
 void DrawFrameGenerationControls(EditorRenderSettings &s, const EditorRenderSettings &b)
 {
+#ifndef _WIN32
+    (void)s;
+    (void)b;
+    static constexpr const char *kLinuxUnsupported[] = { "Not supported on Linux" };
+    int32_t unsupportedIdx = 0;
+    bool unsupportedAsync = false;
+    EditorGuiCombo("rt_upscale_fsr4", &unsupportedIdx, kLinuxUnsupported, 1,
+                   { false, false, "Not supported on Linux", nullptr, nullptr });
+    EditorGuiCombo("rt_framegen", &unsupportedIdx, kLinuxUnsupported, 1,
+                   { false, false, "Not supported on Linux", nullptr, nullptr });
+    EditorGuiCheckbox("rt_framegen_async", &unsupportedAsync,
+                      { false, false, "Not supported on Linux", nullptr, nullptr });
+#else
     static constexpr const char *kFsrItems[] = { "off", "native", "quality", "balanced", "performance", "ultra perf" };
     int32_t fsr4Mode = std::clamp(s.upscaleFsr4, 0, 5);
     bool fsr4Reset = false;
@@ -2035,6 +2048,7 @@ void DrawFrameGenerationControls(EditorRenderSettings &s, const EditorRenderSett
     EditorGuiCheckbox("rt_framegen_async", &s.frameGenAsync,
                       { s.frameGenAsync != b.frameGenAsync, true, nullptr, nullptr, &fgAsyncReset });
     ResetIfClicked(s.frameGenAsync, b.frameGenAsync, &fgAsyncReset);
+#endif
 }
 
 void DrawSystemRenderSection(EditorRenderSettings &s, const EditorRenderSettings &b)
