@@ -209,7 +209,7 @@ const RhiPresentParams PRESENT_PARAMS =
 
 // The constant buffer is written every frame, and up to two frames (the engine's pacing) plus the
 // swapchain's images can be in flight, so NVRHI keeps this many versions of it.
-const uint32_t PRESENT_PARAMS_VERSIONS = 4;
+const uint32_t PRESENT_PARAMS_VERSIONS = 8;
 
 constexpr uint32_t kLightShaftVolumeSizes[3][3] = {
     {  96u,  54u, 48u },

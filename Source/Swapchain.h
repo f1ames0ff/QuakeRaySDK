@@ -77,6 +77,7 @@ public:
 
     bool RequestPresentMode(QrPresentMode mode);
     void SetMaxFrameLatency(uint64_t frames);
+    uint64_t GetMaxFrameLatency() const { return maxFrameLatency; }
     void SetFullscreenExclusive(bool want, bool focus);
     void SetPrintFunction(PrintFunction pfnPrint);
     void SetHdrMetadataFunction(PFN_vkSetHdrMetadataEXT pfnSetHdrMetadata);
@@ -148,6 +149,7 @@ private:
 
     void WaitPresentFences();
     void PollPresentFences();
+    void PollFrameGenerationPresentCount();
     void ObservePresentCompletion();
 
     void CallCreateSubscribers();
@@ -217,8 +219,7 @@ private:
     uint64_t currentPresentId;
     uint64_t waitablePresentId;
     uint64_t maxFrameLatency;
-    uint64_t presentSampleStartUs;
-    uint32_t presentSampleFrames;
+    PresentFpsTracker presentFpsTracker;
     std::atomic<uint32_t> presentFpsX10;
 
     SwapchainRecreateState recreateState;

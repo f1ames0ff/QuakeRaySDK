@@ -2731,6 +2731,11 @@ bool VulkanDevice::RenderThroughRhi(const QrDrawFrameInfo &drawInfo)
     }
 
     FinishFrameGenerationAfterPresent();
+    if (swapchain->IsFrameGenerationActive() && swapchain->GetMaxFrameLatency() == 1 &&
+        rhiFrameContext != nullptr && rhiFrameContext->IsCreated())
+    {
+        rhiFrameContext->WaitForSlot(frameIndex, cpuProfiler);
+    }
     frameId++;
     return true;
 }

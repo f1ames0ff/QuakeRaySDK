@@ -93,8 +93,6 @@ Swapchain::Swapchain(
     , currentPresentId(0)
     , waitablePresentId(0)
     , maxFrameLatency(0)
-    , presentSampleStartUs(0)
-    , presentSampleFrames(0)
     , presentFpsX10(0)
     , recreatePending(false)
     , currentSwapchainIndex(UINT32_MAX)
@@ -190,7 +188,8 @@ VkExtent2D Swapchain::GetOptimalExtent() const
 
 bool Swapchain::RequestPresentMode(QrPresentMode mode)
 {
-    const VkPresentModeKHR vkMode = GetVkPresentMode(mode);
+    const QrPresentMode effectiveMode = ResolveEffectivePresentMode(mode, ShouldUseFrameGenerationSwapchain());
+    const VkPresentModeKHR vkMode = GetVkPresentMode(effectiveMode);
     if (std::find(supportedPresentModes.begin(), supportedPresentModes.end(), vkMode) == supportedPresentModes.end())
     {
         std::string message = std::string("Requested Vulkan present mode ") + VkPresentModeName(vkMode) + " is unsupported (surface supports:";
@@ -209,7 +208,7 @@ bool Swapchain::RequestPresentMode(QrPresentMode mode)
     }
 
     requestedPresentMode = mode;
-    return requestedPresentMode != isPresentMode;
+    return effectiveMode != isPresentMode;
 }
 
 void Swapchain::SetFullscreenExclusive(bool want, bool focus)
@@ -490,10 +489,11 @@ bool Swapchain::RecreateIfNeeded(bool allowRecreate)
 
     const bool wantFg = ShouldUseFrameGenerationSwapchain();
     fgRequested = wantFg;
+    const QrPresentMode effectivePresentMode = ResolveEffectivePresentMode(requestedPresentMode, wantFg);
     const bool wantPresentWait2 =
-        WantsPresentWait2(surfacePresentWait2Supported, maxFrameLatency, requestedPresentMode, wantFg);
+        WantsPresentWait2(surfacePresentWait2Supported, maxFrameLatency, effectivePresentMode, wantFg);
     const bool parametersChanged =
-        !AreExtentsEqual(requestedExtent, surfaceExtent) || requestedPresentMode != isPresentMode ||
+        !AreExtentsEqual(requestedExtent, surfaceExtent) || effectivePresentMode != isPresentMode ||
         usePresentWait2 != wantPresentWait2 || WantFullscreenExclusive() != createdExclusive ||
         hdrRecreatePending || (wantFg != fgSwapchainActive);
 
@@ -511,7 +511,7 @@ bool Swapchain::RecreateIfNeeded(bool allowRecreate)
     }
 
     recreatePending = false;
-    return TryRecreate(requestedExtent, requestedPresentMode, forceRecreate || wasPending);
+    return TryRecreate(requestedExtent, effectivePresentMode, forceRecreate || wasPending);
 }
 
 bool Swapchain::WaitForPresentWait2IfNeeded(bool allowRecreate, SwapchainAcquireTimings &timings)
@@ -711,6 +711,7 @@ SwapchainPresentTimings Swapchain::Present(const std::shared_ptr<Queues> &queues
         ? fgFunctions.queuePresent(queues->GetGraphics(), &presentInfo)
         : vkQueuePresentKHR(queues->GetGraphics(), &presentInfo);
     recreateState.Presented(r);
+    PollFrameGenerationPresentCount();
 
     if (usePresentFences)
     {
@@ -744,6 +745,8 @@ SwapchainPresentTimings Swapchain::Present(const std::shared_ptr<Queues> &queues
 
 void Swapchain::PollPresentFences()
 {
+    PollFrameGenerationPresentCount();
+
     if (!usePresentFences)
     {
         return;
@@ -769,32 +772,33 @@ void Swapchain::PollPresentFences()
     }
 }
 
+void Swapchain::PollFrameGenerationPresentCount()
+{
+    if (!fgSwapchainActive || swapchain == VK_NULL_HANDLE || fgFunctions.getLastPresentCount == nullptr)
+    {
+        return;
+    }
+
+    using Clock = std::chrono::steady_clock;
+    const uint64_t nowUs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count());
+    const uint64_t count = fgFunctions.getLastPresentCount(swapchain);
+    if (const std::optional<uint32_t> fpsX10 = presentFpsTracker.ObserveMonotonicCount(count, nowUs))
+    {
+        presentFpsX10.store(*fpsX10, std::memory_order_release);
+    }
+}
+
 void Swapchain::ObservePresentCompletion()
 {
     using Clock = std::chrono::steady_clock;
 
     const uint64_t nowUs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count());
-
-    if (presentSampleStartUs == 0)
+    if (const std::optional<uint32_t> fpsX10 = presentFpsTracker.ObserveFrames(1u, nowUs))
     {
-        presentSampleStartUs = nowUs;
+        presentFpsX10.store(*fpsX10, std::memory_order_release);
     }
-
-    presentSampleFrames++;
-
-    const uint64_t elapsedUs = nowUs - presentSampleStartUs;
-    if (elapsedUs < 500000)
-    {
-        return;
-    }
-
-    const double fps = static_cast<double>(presentSampleFrames) * 1000000.0 / static_cast<double>(elapsedUs);
-    const uint32_t fpsX10 = static_cast<uint32_t>(std::clamp(fps * 10.0, 0.0, 99999.0));
-    presentFpsX10.store(fpsX10, std::memory_order_release);
-
-    presentSampleStartUs = nowUs;
-    presentSampleFrames = 0;
 }
 
 bool Swapchain::TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, bool force)
@@ -806,10 +810,11 @@ bool Swapchain::TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, boo
 
     const bool wantFg = ShouldUseFrameGenerationSwapchain();
     fgRequested = wantFg;
+    const QrPresentMode effectiveMode = ResolveEffectivePresentMode(mode, wantFg);
     const bool wantPresentWait2 =
-        WantsPresentWait2(surfacePresentWait2Supported, maxFrameLatency, mode, wantFg);
+        WantsPresentWait2(surfacePresentWait2Supported, maxFrameLatency, effectiveMode, wantFg);
 
-    if (!force && AreExtentsEqual(surfaceExtent, newExtent) && isPresentMode == mode &&
+    if (!force && AreExtentsEqual(surfaceExtent, newExtent) && isPresentMode == effectiveMode &&
         usePresentWait2 == wantPresentWait2 && WantFullscreenExclusive() == createdExclusive &&
         !hdrRecreatePending && fgRequested == fgSwapchainActive)
     {
@@ -819,7 +824,7 @@ bool Swapchain::TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, boo
     cmdManager->WaitDeviceIdle();
 
     const VkSwapchainKHR oldSwapchain = DestroyWithoutSwapchain();
-    Create(newExtent.width, newExtent.height, mode, oldSwapchain);
+    Create(newExtent.width, newExtent.height, effectiveMode, oldSwapchain);
 
     return true;
 }
@@ -957,12 +962,13 @@ void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode
 {
     RefreshSurfaceFormats();
     SelectActiveSurfaceFormat();
-    isPresentMode = mode;
+    const bool useFgSwapchain = ShouldUseFrameGenerationSwapchain();
+    const QrPresentMode effectiveMode = ResolveEffectivePresentMode(mode, useFgSwapchain);
+    isPresentMode = effectiveMode;
     surfaceExtent = { newWidth, newHeight };
     currentPresentId = 0;
     waitablePresentId = 0;
-    presentSampleStartUs = 0;
-    presentSampleFrames = 0;
+    presentFpsTracker.Reset();
     presentFpsX10.store(0, std::memory_order_release);
     exclusiveAcquired = false;
 
@@ -994,10 +1000,9 @@ void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode
         imageCount = std::min(imageCount, surfCapabilities.maxImageCount);
     }
 
-    surfacePresentWait2Supported = QueryPresentWait2Support(mode);
+    surfacePresentWait2Supported = QueryPresentWait2Support(effectiveMode);
 
-    const bool useFgSwapchain = ShouldUseFrameGenerationSwapchain();
-    usePresentWait2 = WantsPresentWait2(surfacePresentWait2Supported, maxFrameLatency, mode, useFgSwapchain);
+    usePresentWait2 = WantsPresentWait2(surfacePresentWait2Supported, maxFrameLatency, effectiveMode, useFgSwapchain);
     usePresentFences = !useFgSwapchain && presentFencesSupported;
     if (print)
     {
@@ -1023,7 +1028,7 @@ void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode
     swapchainInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     swapchainInfo.preTransform = surfCapabilities.currentTransform;
     swapchainInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    swapchainInfo.presentMode = GetVkPresentMode(mode);
+    swapchainInfo.presentMode = GetVkPresentMode(effectiveMode);
     if (usePresentWait2)
     {
         swapchainInfo.flags |= VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR | VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR;
@@ -1228,6 +1233,8 @@ VkSwapchainKHR Swapchain::DestroyWithoutSwapchain()
         }
         fgSwapchainActive = false;
         fgFunctions = {};
+        presentFpsTracker.Reset();
+        presentFpsX10.store(0, std::memory_order_release);
         return VK_NULL_HANDLE;
     }
 
