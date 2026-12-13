@@ -1876,6 +1876,7 @@ bool RunScenarioGpuParticleFlood(ChaosGpuRunner &runner, const CliOptions &opts)
         std::thread vfMatChurnThread([&]() {
             const uint8_t tmpPx[16] = { 200u, 100u, 50u, 255u, 50u, 200u, 100u, 255u, 100u, 50u, 200u, 255u, 255u, 255u, 255u, 255u };
             std::vector<float> tmpVecs(4u * 4u * 4u * 3u, 0.35f);
+            uint32_t matCreated = 0u;
             while (!stopVfChurn.load(std::memory_order_acquire))
             {
                 QrVectorField tmpVf = QR_EMPTY_VECTOR_FIELD;
@@ -1884,13 +1885,17 @@ bool RunScenarioGpuParticleFlood(ChaosGpuRunner &runner, const CliOptions &opts)
                 {
                     qrDestroyVectorField(runner.Instance(), tmpVf);
                 }
-                QrMaterial tmpMat = QR_NO_MATERIAL;
-                QrMaterialCreateInfo mci = {};
-                mci.size = { 2u, 2u };
-                mci.textures.pDataAlbedoAlpha = tmpPx;
-                if (qrCreateMaterial(runner.Instance(), &mci, &tmpMat) == QR_SUCCESS)
+                if (matCreated < 64u)
                 {
-                    qrDestroyMaterial(runner.Instance(), tmpMat);
+                    QrMaterial tmpMat = QR_NO_MATERIAL;
+                    QrMaterialCreateInfo mci = {};
+                    mci.size = { 2u, 2u };
+                    mci.textures.pDataAlbedoAlpha = tmpPx;
+                    if (qrCreateMaterial(runner.Instance(), &mci, &tmpMat) == QR_SUCCESS)
+                    {
+                        qrDestroyMaterial(runner.Instance(), tmpMat);
+                        matCreated++;
+                    }
                 }
             }
         });
@@ -2852,9 +2857,12 @@ bool RunScenarioBackgroundDrawRace(ChaosGpuRunner &runner, const CliOptions &opt
 
     std::atomic<bool> stop{ false };
     std::atomic<uint64_t> activeRequestId{ 0u };
+    std::atomic<uint32_t> frameCounter{ 0u };
 
     std::thread matThread([&]() {
         uint32_t iter = 0u;
+        uint32_t lastFrame = 0u;
+        uint32_t createdThisFrame = 0u;
         while (!stop.load(std::memory_order_acquire))
         {
             QrMaterialUpdateInfo mui = {};
@@ -2862,13 +2870,23 @@ bool RunScenarioBackgroundDrawRace(ChaosGpuRunner &runner, const CliOptions &opt
             mui.textures.pDataAlbedoAlpha = (iter & 1u) ? pxB.data() : pxA.data();
             qrUpdateMaterialContents(runner.Instance(), &mui);
 
-            QrMaterialCreateInfo tmpCi = {};
-            tmpCi.size = { 2u, 2u };
-            tmpCi.textures.pDataAlbedoAlpha = (iter & 1u) ? pxA.data() : pxB.data();
-            QrMaterial tmp = QR_NO_MATERIAL;
-            if (qrCreateMaterial(runner.Instance(), &tmpCi, &tmp) == QR_SUCCESS)
+            const uint32_t curFrame = frameCounter.load(std::memory_order_acquire);
+            if (curFrame != lastFrame)
             {
-                qrDestroyMaterial(runner.Instance(), tmp);
+                lastFrame = curFrame;
+                createdThisFrame = 0u;
+            }
+            if (createdThisFrame < 64u)
+            {
+                QrMaterialCreateInfo tmpCi = {};
+                tmpCi.size = { 2u, 2u };
+                tmpCi.textures.pDataAlbedoAlpha = (iter & 1u) ? pxA.data() : pxB.data();
+                QrMaterial tmp = QR_NO_MATERIAL;
+                if (qrCreateMaterial(runner.Instance(), &tmpCi, &tmp) == QR_SUCCESS)
+                {
+                    qrDestroyMaterial(runner.Instance(), tmp);
+                    createdThisFrame++;
+                }
             }
             iter++;
         }
@@ -2975,6 +2993,7 @@ bool RunScenarioBackgroundDrawRace(ChaosGpuRunner &runner, const CliOptions &opt
             loopOk = false;
             break;
         }
+        frameCounter.fetch_add(1u, std::memory_order_release);
         if ((f % 10u) == 1u)
         {
             uint32_t rw = 0u, rh = 0u, rp = 0u;
