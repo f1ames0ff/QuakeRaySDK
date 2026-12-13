@@ -128,6 +128,12 @@ static void TestPresentModes()
     Check(UsesPresentWait2(QR_PRESENT_MODE_ADAPTIVE), "Adaptive must use present wait");
     Check(!UsesPresentWait2(QR_PRESENT_MODE_MAILBOX), "Mailbox must not use present wait");
     Check(!UsesPresentWait2(QR_PRESENT_MODE_IMMEDIATE), "Immediate must not use present wait");
+
+    Check(WantsPresentWait2(true, 1, QR_PRESENT_MODE_ADAPTIVE, false), "Adaptive wants presentWait2 when FG is off");
+    Check(WantsPresentWait2(true, 1, QR_PRESENT_MODE_VSYNC, false), "VSync wants presentWait2 when FG is off");
+    Check(!WantsPresentWait2(true, 1, QR_PRESENT_MODE_ADAPTIVE, true), "Adaptive must disable presentWait2 when FG is active");
+    Check(!WantsPresentWait2(true, 1, QR_PRESENT_MODE_VSYNC, true), "VSync must disable presentWait2 when FG is active");
+    Check(!WantsPresentWait2(true, 0, QR_PRESENT_MODE_ADAPTIVE, false), "Zero latency disables presentWait2");
 }
 
 static void TestHdrSurfaceSelection()

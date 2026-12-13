@@ -49,6 +49,14 @@ inline bool UsesPresentWait2(QrPresentMode mode) noexcept
     return mode == QR_PRESENT_MODE_VSYNC || mode == QR_PRESENT_MODE_ADAPTIVE;
 }
 
+inline bool WantsPresentWait2(bool surfacePresentWait2Supported,
+                              uint64_t maxFrameLatency,
+                              QrPresentMode mode,
+                              bool useFrameGeneration) noexcept
+{
+    return !useFrameGeneration && surfacePresentWait2Supported && maxFrameLatency > 0 && UsesPresentWait2(mode);
+}
+
 class SwapchainRecreateState
 {
 public:

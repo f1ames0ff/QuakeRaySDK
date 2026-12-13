@@ -470,11 +470,10 @@ bool Swapchain::RecreateIfNeeded(bool allowRecreate)
 
     const VkExtent2D requestedExtent = GetOptimalExtent();
 
-    const bool wantPresentWait2 =
-        surfacePresentWait2Supported && maxFrameLatency > 0 && IsWaitablePresentMode(requestedPresentMode);
-    const bool wantFg = frameGeneration != nullptr && frameGeneration->WantsEnabled() &&
-                        frameGeneration->IsAvailable(frameGeneration->GetRequestedConfig().mode);
+    const bool wantFg = ShouldUseFrameGenerationSwapchain();
     fgRequested = wantFg;
+    const bool wantPresentWait2 =
+        WantsPresentWait2(surfacePresentWait2Supported, maxFrameLatency, requestedPresentMode, wantFg);
     const bool parametersChanged =
         !AreExtentsEqual(requestedExtent, surfaceExtent) || requestedPresentMode != isPresentMode ||
         usePresentWait2 != wantPresentWait2 || WantFullscreenExclusive() != createdExclusive ||
@@ -782,8 +781,10 @@ void Swapchain::ObservePresentCompletion()
 
 bool Swapchain::TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, bool force)
 {
+    const bool wantFg = ShouldUseFrameGenerationSwapchain();
+    fgRequested = wantFg;
     const bool wantPresentWait2 =
-        surfacePresentWait2Supported && maxFrameLatency > 0 && IsWaitablePresentMode(mode);
+        WantsPresentWait2(surfacePresentWait2Supported, maxFrameLatency, mode, wantFg);
 
     if (!force && AreExtentsEqual(surfaceExtent, newExtent) && isPresentMode == mode &&
         usePresentWait2 == wantPresentWait2 && WantFullscreenExclusive() == createdExclusive &&
@@ -950,7 +951,7 @@ void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode
     surfacePresentWait2Supported = QueryPresentWait2Support(mode);
 
     const bool useFgSwapchain = ShouldUseFrameGenerationSwapchain();
-    usePresentWait2 = !useFgSwapchain && surfacePresentWait2Supported && maxFrameLatency > 0 && IsWaitablePresentMode(mode);
+    usePresentWait2 = WantsPresentWait2(surfacePresentWait2Supported, maxFrameLatency, mode, useFgSwapchain);
     usePresentFences = !useFgSwapchain && presentFencesSupported;
     if (print)
     {
@@ -1109,7 +1110,10 @@ void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode
 void Swapchain::Destroy()
 {
     const VkSwapchainKHR oldSwapchain = DestroyWithoutSwapchain();
-    vkDestroySwapchainKHR(device, oldSwapchain, nullptr);
+    if (oldSwapchain != VK_NULL_HANDLE)
+    {
+        vkDestroySwapchainKHR(device, oldSwapchain, nullptr);
+    }
 }
 
 VkSwapchainKHR Swapchain::DestroyWithoutSwapchain()
@@ -1154,14 +1158,11 @@ VkSwapchainKHR Swapchain::DestroyWithoutSwapchain()
         if (frameGeneration != nullptr)
         {
             frameGeneration->DestroyFrameGenerationContext(false);
+            frameGeneration->DestroySwapchainContext(false);
         }
         if (oldSwapchain != VK_NULL_HANDLE && fgFunctions.destroySwapchain != nullptr)
         {
-            fgFunctions.destroySwapchain(device, oldSwapchain, nullptr, fgFunctions.swapchainContext);
-        }
-        if (frameGeneration != nullptr)
-        {
-            frameGeneration->DestroySwapchainContext(false);
+            fgFunctions.destroySwapchain(device, oldSwapchain, nullptr, reinterpret_cast<void *>(oldSwapchain));
         }
         fgSwapchainActive = false;
         fgFunctions = {};

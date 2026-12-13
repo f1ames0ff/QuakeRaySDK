@@ -381,7 +381,8 @@ bool FrameGeneration::CreateSwapchainContext(const VkSwapchainCreateInfoKHR &cre
     ffxQueryGetProviderVersion pv = {};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
     Ffx()->query(&m_swapchainContext, &pv.header);
-    m_activeSwapchainProviderName = pv.versionName ? pv.versionName : "";
+    m_activeSwapchainProviderName =
+        (pv.versionName != nullptr && pv.versionName[0] != '\0') ? pv.versionName : scVersions[idx].name;
 
     char buf[192];
     snprintf(buf, sizeof(buf), "FSR FG: swapchain context created, provider \"%s\"",
@@ -391,7 +392,8 @@ bool FrameGeneration::CreateSwapchainContext(const VkSwapchainCreateInfoKHR &cre
 }
 
 bool FrameGeneration::CreateFrameGenerationContext(const FrameGenerationContextConfig &config,
-                                                   uint64_t versionId)
+                                                   uint64_t versionId,
+                                                   const std::string &fallbackName)
 {
     FfxState &s = *m_ffx;
     s.fgOverrideDesc = {};
@@ -443,7 +445,8 @@ bool FrameGeneration::CreateFrameGenerationContext(const FrameGenerationContextC
     ffxQueryGetProviderVersion pv = {};
     pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
     Ffx()->query(&m_fgContext, &pv.header);
-    m_activeFgProviderName = pv.versionName ? pv.versionName : "";
+    m_activeFgProviderName =
+        (pv.versionName != nullptr && pv.versionName[0] != '\0') ? pv.versionName : fallbackName;
 
     char buf[192];
     snprintf(buf, sizeof(buf), "FSR FG: context created, provider \"%s\" %ux%u%s",
@@ -478,7 +481,7 @@ bool FrameGeneration::EnsureFrameGenerationContext(const FrameGenerationContextC
         return false;
     }
 
-    return CreateFrameGenerationContext(config, fgVersions[idx].id);
+    return CreateFrameGenerationContext(config, fgVersions[idx].id, fgVersions[idx].name);
 }
 
 void FrameGeneration::PrepareFrame(const FrameGenerationPrepareParams &params)

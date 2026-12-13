@@ -152,7 +152,9 @@ public:
     const std::string &GetActiveSwapchainProviderName() const { return m_activeSwapchainProviderName; }
 
 private:
-    bool CreateFrameGenerationContext(const FrameGenerationContextConfig &config, uint64_t versionId);
+    bool CreateFrameGenerationContext(const FrameGenerationContextConfig &config,
+                                      uint64_t versionId,
+                                      const std::string &fallbackName);
     std::vector<FfxProviderVersion> QueryVersions(uint64_t createDescType) const;
     void Log(const char *message) const;
 

@@ -2420,12 +2420,11 @@ void VulkanDevice::SyncFrameGenerationBeforeRender()
     }
 
     const QrHdrDisplayStatus hdrStatus = swapchain->GetHdrDisplayStatus();
-    const ResolutionState resState = renderResolution.GetResolutionState();
     FidelityFX::FrameGenerationContextConfig fgConfig;
     fgConfig.displayWidth     = swapchain->GetWidth();
     fgConfig.displayHeight    = swapchain->GetHeight();
-    fgConfig.maxRenderWidth   = resState.renderWidth;
-    fgConfig.maxRenderHeight  = resState.renderHeight;
+    fgConfig.maxRenderWidth   = swapchain->GetWidth();
+    fgConfig.maxRenderHeight  = swapchain->GetHeight();
     fgConfig.backBufferFormat = swapchain->GetSurfaceFormat();
     fgConfig.hudlessFormat    = swapchain->GetSurfaceFormat();
     fgConfig.hdrActive        = hdrStatus.hdrActive != 0;
