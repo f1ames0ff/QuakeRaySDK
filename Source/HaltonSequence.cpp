@@ -1,78 +1,62 @@
-// Permission is hereby granted, free of charge, to any person obtaining a copy
-// of this software and associated documentation files (the "Software"), to deal
-// in the Software without restriction, including without limitation the rights
-// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-// copies of the Software, and to permit persons to whom the Software is
-// furnished to do so, subject to the following conditions:
-// 
-// The above copyright notice and this permission notice shall be included in all
-// copies or substantial portions of the Software.
-// 
-// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-// SOFTWARE.
+// Copyright (c) 2026 f1ames0ff <f1am3sdev.github@protonmail.com>
+//
+// This program is free software; you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation; either version 2 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License along
+// with this program; if not, write to the Free Software Foundation, Inc.,
+// 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
+//
 
 #include "HaltonSequence.h"
 
+#include <array>
 
-constexpr int JITTER_PHASE_COUNT = 128;
-
-static float halton2[JITTER_PHASE_COUNT];
-static float halton3[JITTER_PHASE_COUNT];
-
-static bool isInitialized = false;
-
-
-// Ray Tracing Gems II
-// 3.2.3 SUPERSAMPLING
-static void GenerateHaltonSequence(int b, float sequence[JITTER_PHASE_COUNT])
+namespace
 {
-    int n = 0, d = 1;
 
-    for (int i = 0; i < JITTER_PHASE_COUNT; ++i)
+constexpr uint32_t kJitterPeriod = 128u;
+
+constexpr float RadicalInverse(uint32_t oneBasedIndex, uint32_t base) noexcept
+{
+    uint32_t reversed = 0u;
+    uint32_t denominator = 1u;
+
+    for (uint32_t value = oneBasedIndex; value > 0u; value /= base)
     {
-        int x = d - n;
-        if (x == 1)
-        {
-            n = 1;
-            d *= b;
-        }
-        else
-        {
-            int y = d / b;
-            while (x <= y)
-            {
-                y /= b;
-            }
-            n = (b + 1) * y - x;
-        }
-        sequence[i] = (float)n / (float)d;
+        reversed = reversed * base + (value % base);
+        denominator *= base;
     }
+
+    return static_cast<float>(reversed) / static_cast<float>(denominator);
 }
 
-
-static void Initialize()
+consteval std::array<QrFloat2D, kJitterPeriod> BuildHalton23Table() noexcept
 {
-    GenerateHaltonSequence(2, halton2);
-    GenerateHaltonSequence(3, halton3);
-
-    isInitialized = true;
+    std::array<QrFloat2D, kJitterPeriod> table{};
+    for (uint32_t i = 0u; i < kJitterPeriod; ++i)
+    {
+        const uint32_t sampleIndex = i + 1u;
+        table[i] = QrFloat2D{{
+            RadicalInverse(sampleIndex, 2u) - 0.5f,
+            RadicalInverse(sampleIndex, 3u) - 0.5f,
+        }};
+    }
+    return table;
 }
 
+constexpr std::array<QrFloat2D, kJitterPeriod> kHalton23Jitter = BuildHalton23Table();
+
+} // namespace
 
 QrFloat2D qray::HaltonSequence::GetJitter_Halton23(uint32_t frameId)
 {
-    if (!isInitialized)
-    {
-        Initialize();
-    }
-
-    return {
-        halton2[frameId % JITTER_PHASE_COUNT] - 0.5f,
-        halton3[frameId % JITTER_PHASE_COUNT] - 0.5f
-    };
+    return kHalton23Jitter[frameId % kJitterPeriod];
 }

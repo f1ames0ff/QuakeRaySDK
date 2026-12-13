@@ -919,6 +919,11 @@ void VulkanDevice::DestroySwapchainAndFrameGeneration() noexcept
 
 void VulkanDevice::Destroy() noexcept
 {
+    if (amdFrameGeneration != nullptr)
+    {
+        amdFrameGeneration->WaitForPresents();
+    }
+
     if (device != VK_NULL_HANDLE)
         vkDeviceWaitIdle(device);
 

@@ -152,6 +152,7 @@ private:
 
     void CallCreateSubscribers();
     void CallDestroySubscribers();
+    void TransitionInitialSwapchainImages() const;
     bool WaitForPresentWait2IfNeeded(bool allowRecreate, SwapchainAcquireTimings &timings);
     void UpdateFullscreenExclusiveState();
     void RefreshSurfaceFormats();
@@ -236,6 +237,8 @@ private:
     FidelityFX::FrameGenerationSwapchainFunctions fgFunctions;
     bool fgSwapchainActive = false;
     bool fgRequested = false;
+    bool fgSwapchainFallbackFailed = false;
+    QrFrameGenerationMode fgFallbackFailedMode = QR_FRAME_GENERATION_MODE_OFF;
 };
 
 }

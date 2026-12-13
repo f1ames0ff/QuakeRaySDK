@@ -194,6 +194,36 @@ static void TestHdrSurfaceSelection()
     };
     const auto autoScrgb = SelectSwapchainSurfaceFormat(scrgbOnly, std::size(scrgbOnly), QR_HDR_DISPLAY_MODE_AUTO);
     Check(autoScrgb.activeMode == QR_HDR_DISPLAY_MODE_SCRGB, "AUTO falls back to scRGB before SDR");
+
+    const auto fgSdrUnorm = SelectSwapchainSurfaceFormat(sdrOnly, std::size(sdrOnly), QR_HDR_DISPLAY_MODE_OFF, true);
+    Check(fgSdrUnorm.activeMode == QR_HDR_DISPLAY_MODE_OFF && !fgSdrUnorm.hdrSupported,
+          "FG SDR reports HDR inactive");
+    Check(fgSdrUnorm.surfaceFormat.format == VK_FORMAT_B8G8R8A8_UNORM &&
+          fgSdrUnorm.surfaceFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+          "FG SDR prefers UNORM + sRGB nonlinear over SRGB");
+
+    const VkSurfaceFormatKHR unormRgba[] = {
+        { VK_FORMAT_R8G8B8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+    };
+    const auto fgRgbaUnorm = SelectSwapchainSurfaceFormat(unormRgba, std::size(unormRgba), QR_HDR_DISPLAY_MODE_OFF, true);
+    Check(fgRgbaUnorm.surfaceFormat.format == VK_FORMAT_R8G8B8A8_UNORM &&
+          fgRgbaUnorm.surfaceFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+          "FG SDR supports R8G8B8A8_UNORM");
+
+    const VkSurfaceFormatKHR srgbOnly[] = {
+        { VK_FORMAT_B8G8R8A8_SRGB, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
+        { VK_FORMAT_R16G16B16A16_SFLOAT, VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT },
+        { VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT },
+    };
+    const auto fgSrgbFallback = SelectSwapchainSurfaceFormat(srgbOnly, std::size(srgbOnly), QR_HDR_DISPLAY_MODE_OFF, true);
+    Check(fgSrgbFallback.surfaceFormat.format == VK_FORMAT_B8G8R8A8_SRGB,
+          "FG SDR falls back to SRGB when no UNORM exists");
+
+    const auto fgHdrPq = SelectSwapchainSurfaceFormat(srgbOnly, std::size(srgbOnly), QR_HDR_DISPLAY_MODE_HDR10_PQ, true);
+    Check(fgHdrPq.activeMode == QR_HDR_DISPLAY_MODE_HDR10_PQ &&
+          fgHdrPq.surfaceFormat.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+          "FG HDR10_PQ stays preserved when preferUnormSdr is true");
 }
 
 int main()

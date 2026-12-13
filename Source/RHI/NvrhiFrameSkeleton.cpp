@@ -930,19 +930,28 @@ static float FillPresentHdrParams(nvrhi::Format pipelineColorFormat, bool traced
 {
     const bool isPq = pipelineColorFormat == nvrhi::Format::R10G10B10A2_UNORM;
     const bool isScrgb = pipelineColorFormat == nvrhi::Format::RGBA16_FLOAT;
+    const bool isUnormSdr = pipelineColorFormat == nvrhi::Format::RGBA8_UNORM ||
+                            pipelineColorFormat == nvrhi::Format::BGRA8_UNORM;
     const float paperWhite = std::max(hdrPaperWhiteNits, 80.0f);
     presentParams.exposure[0] = (isPq || isScrgb) ? paperWhite : PRESENT_PARAMS.exposure[0];
     presentParams.exposure[1] = traced ? 1.0f : 0.0f;
     presentParams.exposure[2] = needsDirectTexture ? 1.0f : 0.0f;
     if (compose)
     {
-        presentParams.exposure[3] = isScrgb ? 3.0f : (isPq ? 2.0f : 1.0f);
+        presentParams.exposure[3] = isUnormSdr ? 4.0f : (isScrgb ? 3.0f : (isPq ? 2.0f : 1.0f));
     }
     else
     {
-        presentParams.exposure[3] = isScrgb ? -3.0f : (isPq ? -2.0f : 0.0f);
+        presentParams.exposure[3] = isUnormSdr ? -4.0f : (isScrgb ? -3.0f : (isPq ? -2.0f : 0.0f));
     }
     return paperWhite;
+}
+
+static nvrhi::ResourceStates ResolveSwapchainIdleState(const Swapchain *pSwapchain)
+{
+    return (pSwapchain != nullptr && pSwapchain->IsFrameGenerationActive())
+        ? nvrhi::ResourceStates::ShaderResource
+        : nvrhi::ResourceStates::Present;
 }
 
 QrResult NvrhiFrameSkeleton::GetFrameReadbackRequirements(QrFrameReadbackFormat format,
@@ -3183,7 +3192,8 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
             presentDirectDummyCleared = true;
         }
 
-        commandList->beginTrackingTextureState(backBuffer, nvrhi::AllSubresources, nvrhi::ResourceStates::Present);
+        const nvrhi::ResourceStates swapchainIdleState = ResolveSwapchainIdleState(pSwapchain);
+        commandList->beginTrackingTextureState(backBuffer, nvrhi::AllSubresources, swapchainIdleState);
         commandList->setTextureState(backBuffer, nvrhi::AllSubresources, nvrhi::ResourceStates::RenderTarget);
 
         nvrhi::GraphicsState state;
@@ -3266,7 +3276,7 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         }
         commandList->setTextureState(albedo, nvrhi::AllSubresources, nvrhi::ResourceStates::UnorderedAccess);
 
-        commandList->setTextureState(backBuffer, nvrhi::AllSubresources, nvrhi::ResourceStates::Present);
+        commandList->setTextureState(backBuffer, nvrhi::AllSubresources, swapchainIdleState);
 
         EndGpuPass(commandList, frameIndex, GPU_PASS_PRESENT);
     }
@@ -4094,6 +4104,10 @@ nvrhi::Format NvrhiFrameSkeleton::ConvertSurfaceFormat(VkFormat format)
 {
     switch (format)
     {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+            return nvrhi::Format::RGBA8_UNORM;
+        case VK_FORMAT_B8G8R8A8_UNORM:
+            return nvrhi::Format::BGRA8_UNORM;
         case VK_FORMAT_R8G8B8A8_SRGB:
             return nvrhi::Format::SRGBA8_UNORM;
         case VK_FORMAT_B8G8R8A8_SRGB:
@@ -4622,12 +4636,16 @@ bool NvrhiFrameSkeleton::TryRenderGodRaysShadowMap(nvrhi::ICommandList *pCommand
         asMgr->AppendInstancedShadowDrawInfos(frameIndex, instancedShadowDraws);
     }
 
-    return shadowMapPass->Render(
-        pCommandList, godRays.shadowLightDirection,
-        godRays.aabbMin, godRays.aabbMax,
-        godRays.staticCollector, godRays.dynamicCollector,
-        shadowGeometry, shadowMapVP, &shadowMapDepthScale,
-        instancedShadowDraws.empty() ? nullptr : &instancedShadowDraws);
+    RhiShadowMapPass::RenderInputs inputs = {};
+    inputs.sunDirection = godRays.shadowLightDirection;
+    inputs.aabbMin = godRays.aabbMin;
+    inputs.aabbMax = godRays.aabbMax;
+    inputs.staticCollector = godRays.staticCollector;
+    inputs.dynamicCollector = godRays.dynamicCollector;
+    inputs.geometryBuffers = shadowGeometry;
+    inputs.instancedDraws = instancedShadowDraws.empty() ? nullptr : &instancedShadowDraws;
+
+    return shadowMapPass->Render(pCommandList, inputs, shadowMapVP, &shadowMapDepthScale);
 }
 
 static bool DoFroxelsMatchVolumeSize(const uint32_t *froxelDims,

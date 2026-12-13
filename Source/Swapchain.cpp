@@ -243,6 +243,8 @@ void Swapchain::SetHdrMetadataFunction(PFN_vkSetHdrMetadataEXT pfnSetHdrMetadata
 void Swapchain::SetFrameGeneration(std::shared_ptr<FidelityFX::FrameGeneration> fg)
 {
     frameGeneration = std::move(fg);
+    fgSwapchainFallbackFailed = false;
+    fgFallbackFailedMode = QR_FRAME_GENERATION_MODE_OFF;
     const bool wantFg = frameGeneration != nullptr && frameGeneration->WantsEnabled() &&
                         frameGeneration->IsAvailable(frameGeneration->GetRequestedConfig().mode);
     if (wantFg != fgRequested)
@@ -280,7 +282,8 @@ bool Swapchain::RefreshHdrDisplayFormatSelection()
     }
 
     const SwapchainFormatSelection selection = SelectSwapchainSurfaceFormat(
-        cachedSurfaceFormats.data(), cachedSurfaceFormats.size(), requestedHdr.mode);
+        cachedSurfaceFormats.data(), cachedSurfaceFormats.size(), requestedHdr.mode,
+        ShouldUseFrameGenerationSwapchain());
     surfaceHdrSupported = selection.hdrSupported;
 
     const bool formatChanged = selection.surfaceFormat.format != surfaceFormat.format ||
@@ -297,7 +300,8 @@ bool Swapchain::RefreshHdrDisplayFormatSelection()
 void Swapchain::SelectActiveSurfaceFormat()
 {
     const SwapchainFormatSelection selection = SelectSwapchainSurfaceFormat(
-        cachedSurfaceFormats.data(), cachedSurfaceFormats.size(), requestedHdr.mode);
+        cachedSurfaceFormats.data(), cachedSurfaceFormats.size(), requestedHdr.mode,
+        ShouldUseFrameGenerationSwapchain());
     surfaceFormat = selection.surfaceFormat;
     activeHdrMode = selection.activeMode;
     surfaceHdrSupported = selection.hdrSupported;
@@ -398,7 +402,8 @@ QrHdrDisplayStatus Swapchain::GetEffectiveHdrStatus() const
     }
 
     const SwapchainFormatSelection selection = SelectSwapchainSurfaceFormat(
-        cachedSurfaceFormats.data(), cachedSurfaceFormats.size(), requestedHdr.mode);
+        cachedSurfaceFormats.data(), cachedSurfaceFormats.size(), requestedHdr.mode,
+        ShouldUseFrameGenerationSwapchain());
     QrHdrDisplayStatus status = {};
     status.hdrSupported = selection.hdrSupported ? QR_TRUE : QR_FALSE;
     status.hdrActive = selection.activeMode != QR_HDR_DISPLAY_MODE_OFF ? QR_TRUE : QR_FALSE;
@@ -469,6 +474,12 @@ bool Swapchain::RecreateIfNeeded(bool allowRecreate)
     ResetSurfaceCapabilitiesCache();
 
     const VkExtent2D requestedExtent = GetOptimalExtent();
+
+    if (!AreExtentsEqual(requestedExtent, surfaceExtent) ||
+        requestedPresentMode != isPresentMode || hdrRecreatePending)
+    {
+        fgSwapchainFallbackFailed = false;
+    }
 
     const bool wantFg = ShouldUseFrameGenerationSwapchain();
     fgRequested = wantFg;
@@ -781,6 +792,11 @@ void Swapchain::ObservePresentCompletion()
 
 bool Swapchain::TryRecreate(const VkExtent2D &newExtent, QrPresentMode mode, bool force)
 {
+    if (!AreExtentsEqual(surfaceExtent, newExtent) || isPresentMode != mode || hdrRecreatePending)
+    {
+        fgSwapchainFallbackFailed = false;
+    }
+
     const bool wantFg = ShouldUseFrameGenerationSwapchain();
     fgRequested = wantFg;
     const bool wantPresentWait2 =
@@ -857,8 +873,16 @@ bool Swapchain::QueryPresentWait2Support(QrPresentMode mode) const
 
 bool Swapchain::ShouldUseFrameGenerationSwapchain() const
 {
-    return frameGeneration != nullptr && frameGeneration->WantsEnabled() &&
-           frameGeneration->IsAvailable(frameGeneration->GetRequestedConfig().mode);
+    if (frameGeneration == nullptr || !frameGeneration->WantsEnabled())
+    {
+        return false;
+    }
+    const QrFrameGenerationMode mode = frameGeneration->GetRequestedConfig().mode;
+    if (fgSwapchainFallbackFailed && mode == fgFallbackFailedMode)
+    {
+        return false;
+    }
+    return frameGeneration->IsAvailable(mode);
 }
 
 void Swapchain::ApplyFrameGenerationSwapchainUsage(VkSwapchainCreateInfoKHR &swapchainInfo,
@@ -869,11 +893,21 @@ void Swapchain::ApplyFrameGenerationSwapchainUsage(VkSwapchainCreateInfoKHR &swa
     {
         return;
     }
-    if ((surfCapabilities.supportedUsageFlags & VK_IMAGE_USAGE_SAMPLED_BIT) != 0)
+    auto canAddUsage = [&](VkImageUsageFlagBits flag) {
+        if ((surfCapabilities.supportedUsageFlags & flag) == 0)
+        {
+            return false;
+        }
+        VkImageFormatProperties fmtProps = {};
+        return vkGetPhysicalDeviceImageFormatProperties(
+            physDevice, swapchainInfo.imageFormat, VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_OPTIMAL, swapchainInfo.imageUsage | flag, 0, &fmtProps) == VK_SUCCESS;
+    };
+    if (canAddUsage(VK_IMAGE_USAGE_SAMPLED_BIT))
     {
         swapchainInfo.imageUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     }
-    if ((surfCapabilities.supportedUsageFlags & VK_IMAGE_USAGE_STORAGE_BIT) != 0)
+    if (canAddUsage(VK_IMAGE_USAGE_STORAGE_BIT))
     {
         swapchainInfo.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
     }
@@ -889,6 +923,11 @@ VkResult Swapchain::CreateNativeOrFrameGenerationSwapchain(VkSwapchainCreateInfo
     if (useFgSwapchain)
     {
         fgSwapchainActive = TryCreateFrameGenerationSwapchain(swapchainInfo, oldSwapchain, result);
+        if (!fgSwapchainActive && frameGeneration != nullptr)
+        {
+            fgSwapchainFallbackFailed = true;
+            fgFallbackFailedMode = frameGeneration->GetRequestedConfig().mode;
+        }
     }
     else
     {
@@ -1091,20 +1130,31 @@ void Swapchain::Create(uint32_t newWidth, uint32_t newHeight, QrPresentMode mode
         }
     }
 
+    TransitionInitialSwapchainImages();
+
+    CallCreateSubscribers();
+}
+
+void Swapchain::TransitionInitialSwapchainImages() const
+{
+    const VkImageLayout targetLayout = fgSwapchainActive
+        ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    const VkAccessFlags dstAccess = fgSwapchainActive
+        ? VK_ACCESS_SHADER_READ_BIT
+        : 0;
     const VkCommandBuffer cmd = cmdManager->StartMaintenanceCmd();
 
-    for (uint32_t i = 0; i < imageCount; i++)
+    for (const VkImage image : swapchainImages)
     {
         Utils::BarrierImage(
-            cmd, swapchainImages[i],
-            0, 0,
-            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+            cmd, image,
+            0, dstAccess,
+            VK_IMAGE_LAYOUT_UNDEFINED, targetLayout);
     }
 
     cmdManager->SubmitMaintenance(cmd);
     cmdManager->WaitGraphicsIdle();
-
-    CallCreateSubscribers();
 }
 
 void Swapchain::Destroy()
@@ -1118,6 +1168,11 @@ void Swapchain::Destroy()
 
 VkSwapchainKHR Swapchain::DestroyWithoutSwapchain()
 {
+    if (fgSwapchainActive && frameGeneration != nullptr)
+    {
+        frameGeneration->WaitForPresents();
+    }
+
     vkDeviceWaitIdle(device);
 
     WaitPresentFences();

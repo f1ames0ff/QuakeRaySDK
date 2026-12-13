@@ -200,27 +200,49 @@ inline bool HasHdrSurfaceSupport(const VkSurfaceFormatKHR *formats, size_t count
                                   VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT).has_value();
 }
 
-inline VkSurfaceFormatKHR SelectSdrSurfaceFormat(const VkSurfaceFormatKHR *formats, size_t count)
+inline std::optional<VkSurfaceFormatKHR> FindPreferredSurfaceFormatList(
+    const VkSurfaceFormatKHR *formats, size_t count, const VkFormat (&wanted)[2])
 {
-    for (const VkFormat wanted : { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB })
+    for (const VkFormat fmt : wanted)
     {
-        if (const auto match = FindSurfaceFormatExact(formats, count, wanted, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR))
+        if (const auto match = FindSurfaceFormatExact(formats, count, fmt, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR))
         {
             return *match;
         }
     }
-    for (const VkFormat wanted : { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB })
+    for (const VkFormat fmt : wanted)
     {
-        if (const auto match = FindSurfaceFormatAnySpace(formats, count, wanted))
+        if (const auto match = FindSurfaceFormatAnySpace(formats, count, fmt))
         {
             return *match;
         }
+    }
+    return std::nullopt;
+}
+
+inline VkSurfaceFormatKHR SelectSdrSurfaceFormat(
+    const VkSurfaceFormatKHR *formats, size_t count, bool preferUnorm = false)
+{
+    static constexpr VkFormat UNORM_FORMATS[2] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_B8G8R8A8_UNORM };
+    static constexpr VkFormat SRGB_FORMATS[2]  = { VK_FORMAT_R8G8B8A8_SRGB,  VK_FORMAT_B8G8R8A8_SRGB };
+
+    if (preferUnorm)
+    {
+        if (const auto match = FindPreferredSurfaceFormatList(formats, count, UNORM_FORMATS))
+        {
+            return *match;
+        }
+    }
+    if (const auto match = FindPreferredSurfaceFormatList(formats, count, SRGB_FORMATS))
+    {
+        return *match;
     }
     return formats[0];
 }
 
 inline SwapchainFormatSelection SelectSwapchainSurfaceFormat(
-    const VkSurfaceFormatKHR *formats, size_t count, QrHdrDisplayMode requestedMode)
+    const VkSurfaceFormatKHR *formats, size_t count, QrHdrDisplayMode requestedMode,
+    bool preferUnormSdr = false)
 {
     SwapchainFormatSelection result{};
     if (formats == nullptr || count == 0)
@@ -251,7 +273,7 @@ inline SwapchainFormatSelection SelectSwapchainSurfaceFormat(
         return result;
     }
 
-    result.surfaceFormat = SelectSdrSurfaceFormat(formats, count);
+    result.surfaceFormat = SelectSdrSurfaceFormat(formats, count, preferUnormSdr);
     result.activeMode = QR_HDR_DISPLAY_MODE_OFF;
     return result;
 }
