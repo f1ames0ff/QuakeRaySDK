@@ -850,6 +850,19 @@ bool UploadOutOfFrameSceneWithMaterial(QrInstance instance, const uint8_t rgbaPi
     return true;
 }
 
+bool UploadAndCaptureFirstFrameStats(LifetimeHarness &h, QrMaterial &staticMat, const uint8_t px[4],
+                                     const char *label, ColorStats &outStats)
+{
+    if (!UploadOutOfFrameSceneWithMaterial(h.Instance(), px, staticMat) ||
+        !h.CaptureNextFrameAndWait(outStats))
+    {
+        return false;
+    }
+    std::printf("Test 1 %s first-frame ROI: rgb=(%.3f, %.3f, %.3f)\n", label, outStats.meanR,
+                outStats.meanG, outStats.meanB);
+    return true;
+}
+
 bool RunTest1OutOfFrameStaticUploads(LifetimeHarness &h, QrMaterial &staticMat)
 {
     static constexpr uint8_t kGreen[4] = { 20u, 240u, 20u, 255u };
@@ -862,35 +875,17 @@ bool RunTest1OutOfFrameStaticUploads(LifetimeHarness &h, QrMaterial &staticMat)
         return false;
     }
 
-    if (!UploadOutOfFrameSceneWithMaterial(h.Instance(), kGreen, staticMat))
-    {
-        return false;
-    }
     ColorStats greenStats;
-    if (!h.CaptureNextFrameAndWait(greenStats))
-    {
-        return false;
-    }
-    std::printf("Test 1 green first-frame ROI: rgb=(%.3f, %.3f, %.3f)\n",
-                greenStats.meanR, greenStats.meanG, greenStats.meanB);
-    if (!Require(greenStats.meanG > greenStats.meanB * 1.4 && greenStats.meanG > 0.15,
+    if (!UploadAndCaptureFirstFrameStats(h, staticMat, kGreen, "green", greenStats) ||
+        !Require(greenStats.meanG > greenStats.meanB * 1.4 && greenStats.meanG > 0.15,
                  "out-of-frame green texture visible on very first frame under async compute"))
     {
         return false;
     }
 
-    if (!UploadOutOfFrameSceneWithMaterial(h.Instance(), kBlue, staticMat))
-    {
-        return false;
-    }
     ColorStats blueStats;
-    if (!h.CaptureNextFrameAndWait(blueStats))
-    {
-        return false;
-    }
-    std::printf("Test 1 blue first-frame ROI: rgb=(%.3f, %.3f, %.3f)\n",
-                blueStats.meanR, blueStats.meanG, blueStats.meanB);
-    if (!Require(blueStats.meanB > blueStats.meanG * 1.4 && blueStats.meanB > 0.15,
+    if (!UploadAndCaptureFirstFrameStats(h, staticMat, kBlue, "blue", blueStats) ||
+        !Require(blueStats.meanB > blueStats.meanG * 1.4 && blueStats.meanB > 0.15,
                  "out-of-frame blue replacement visible on very first frame under async compute"))
     {
         return false;
@@ -986,12 +981,10 @@ int main(int argc, char **argv)
     if (staticMat != QR_NO_MATERIAL)
     {
         qrDestroyMaterial(harness.Instance(), staticMat);
-        staticMat = QR_NO_MATERIAL;
     }
     if (deferredUiMat != QR_NO_MATERIAL)
     {
         qrDestroyMaterial(harness.Instance(), deferredUiMat);
-        deferredUiMat = QR_NO_MATERIAL;
     }
 
     harness.Shutdown();

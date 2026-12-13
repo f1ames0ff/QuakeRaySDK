@@ -194,7 +194,7 @@ def _linear_1d(vec: Sequence[float], weight: object, bias: object | None) -> lis
         return [float(v) for v in arr.tolist()]
     out: list[float] = []
     for row_idx, row in enumerate(weight):
-        acc = sum(float(v) * float(w) for v, w in zip(vec, row))
+        acc = sum(float(v) * float(w) for v, w in zip(vec, row, strict=True))
         if bias is not None:
             acc += float(bias[row_idx])
         out.append(acc)
@@ -244,7 +244,7 @@ def _compute_lotus_fused_emb(
         weights.get("unet.class_embedding.linear_2.bias"),
     )
 
-    fused = [float(a) + float(b) for a, b in zip(temb, cemb)]
+    fused = [float(a) + float(b) for a, b in zip(temb, cemb, strict=True)]
     if importlib.util.find_spec("numpy") is not None:
         import numpy as np
 

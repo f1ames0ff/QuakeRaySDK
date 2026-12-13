@@ -258,6 +258,64 @@ bool ParseHex4(const std::string &src, size_t pos, uint32_t &outVal)
     return true;
 }
 
+bool DecodeJsonUnicodeEscape(JsonReader &r, std::string &out)
+{
+    uint32_t cp = 0u;
+    if (!ParseHex4(r.src, r.pos, cp))
+    {
+        return false;
+    }
+    r.pos += 4u;
+    if (cp >= 0xD800u && cp <= 0xDBFFu && r.pos + 6u <= r.src.size() &&
+        r.src[r.pos] == '\\' && r.src[r.pos + 1u] == 'u')
+    {
+        uint32_t low = 0u;
+        if (ParseHex4(r.src, r.pos + 2u, low) && low >= 0xDC00u && low <= 0xDFFFu)
+        {
+            r.pos += 6u;
+            cp = 0x10000u + (((cp - 0xD800u) << 10u) | (low - 0xDC00u));
+        }
+    }
+    AppendUtf8Codepoint(cp, out);
+    return true;
+}
+
+bool DecodeJsonEscapeChar(JsonReader &r, std::string &out)
+{
+    if (r.pos >= r.src.size())
+    {
+        return false;
+    }
+    const char esc = r.src[r.pos++];
+    switch (esc)
+    {
+    case '"':
+    case '\\':
+    case '/':
+        out.push_back(esc);
+        return true;
+    case 'b':
+        out.push_back('\b');
+        return true;
+    case 'f':
+        out.push_back('\f');
+        return true;
+    case 'n':
+        out.push_back('\n');
+        return true;
+    case 'r':
+        out.push_back('\r');
+        return true;
+    case 't':
+        out.push_back('\t');
+        return true;
+    case 'u':
+        return DecodeJsonUnicodeEscape(r, out);
+    default:
+        return false;
+    }
+}
+
 bool ParseJsonString(JsonReader &r, std::string &out)
 {
     if (!r.Consume('"'))
@@ -277,53 +335,8 @@ bool ParseJsonString(JsonReader &r, std::string &out)
             out.push_back(ch);
             continue;
         }
-        if (r.pos >= r.src.size())
+        if (!DecodeJsonEscapeChar(r, out))
         {
-            return false;
-        }
-        const char esc = r.src[r.pos++];
-        switch (esc)
-        {
-        case '"':
-        case '\\':
-        case '/':
-            out.push_back(esc);
-            break;
-        case 'b':
-            out.push_back('\b');
-            break;
-        case 'f':
-            out.push_back('\f');
-            break;
-        case 'n':
-            out.push_back('\n');
-            break;
-        case 'r':
-            out.push_back('\r');
-            break;
-        case 't':
-            out.push_back('\t');
-            break;
-        case 'u':
-        {
-            uint32_t cp = 0u;
-            if (!ParseHex4(r.src, r.pos, cp))
-                return false;
-            r.pos += 4u;
-            if (cp >= 0xD800u && cp <= 0xDBFFu && r.pos + 6u <= r.src.size() &&
-                r.src[r.pos] == '\\' && r.src[r.pos + 1u] == 'u')
-            {
-                uint32_t low = 0u;
-                if (ParseHex4(r.src, r.pos + 2u, low) && low >= 0xDC00u && low <= 0xDFFFu)
-                {
-                    r.pos += 6u;
-                    cp = 0x10000u + (((cp - 0xD800u) << 10u) | (low - 0xDC00u));
-                }
-            }
-            AppendUtf8Codepoint(cp, out);
-            break;
-        }
-        default:
             return false;
         }
     }
@@ -555,9 +568,8 @@ std::wstring ToWideAscii(std::string_view text)
     return out;
 }
 
-bool PostHttpsWinHttp(const std::string &url, const std::string &apiKey,
-                      const std::string &requestBody, const std::atomic<bool> *cancelRequested,
-                      EditorAiGeminiHttpResponse &outResp)
+bool CrackHttpsWinHttpUrl(const std::string &url, std::wstring &outHost, std::wstring &outPath,
+                          INTERNET_PORT &outPort, std::string &outErr)
 {
     const std::wstring wUrl = ToWideAscii(url);
     URL_COMPONENTS uc{};
@@ -567,61 +579,22 @@ bool PostHttpsWinHttp(const std::string &url, const std::string &apiKey,
     uc.dwExtraInfoLength = DWORD(-1);
     if (!WinHttpCrackUrl(wUrl.c_str(), DWORD(wUrl.size()), 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS)
     {
-        outResp.transportError = "Invalid Gemini HTTPS URL.";
+        outErr = "Invalid Gemini HTTPS URL.";
         return false;
     }
-
-    const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
-    std::wstring path =
-        uc.dwUrlPathLength > 0 ? std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) : L"/";
+    outHost.assign(uc.lpszHostName, uc.dwHostNameLength);
+    outPath = uc.dwUrlPathLength > 0 ? std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) : L"/";
     if (uc.dwExtraInfoLength > 0)
     {
-        path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+        outPath.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
     }
+    outPort = uc.nPort;
+    return true;
+}
 
-    ScopedWinHttp hSession{ WinHttpOpen(L"QuakeRayEditor/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0) };
-    if (!hSession.h)
-    {
-        outResp.transportError = "WinHttpOpen failed.";
-        return false;
-    }
-    WinHttpSetTimeouts(hSession.h, 20000, 20000, 30000, 120000);
-
-    ScopedWinHttp hConnect{ WinHttpConnect(hSession.h, host.c_str(), uc.nPort, 0) };
-    HINTERNET rawReq = hConnect.h ? WinHttpOpenRequest(hConnect.h, L"POST", path.c_str(), nullptr,
-                                                       WINHTTP_NO_REFERER,
-                                                       WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                                       WINHTTP_FLAG_SECURE)
-                                  : nullptr;
-    if (!rawReq)
-    {
-        outResp.transportError = "WinHttpOpenRequest failed.";
-        return false;
-    }
-
-    RegisterActiveWinHttpRequest(rawReq);
-    const std::wstring headers =
-        L"Content-Type: application/json\r\nx-goog-api-key: " + ToWideAscii(apiKey) + L"\r\n";
-    if (IsCancelled(cancelRequested))
-    {
-        CloseOrUnregisterWinHttpRequest(rawReq);
-        outResp.cancelled = true;
-        outResp.transportError = "Cancelled";
-        return false;
-    }
-    if (!WinHttpSendRequest(rawReq, headers.c_str(), DWORD(headers.size()),
-                            const_cast<char *>(requestBody.data()), DWORD(requestBody.size()),
-                            DWORD(requestBody.size()), 0) ||
-        !WinHttpReceiveResponse(rawReq, nullptr))
-    {
-        CloseOrUnregisterWinHttpRequest(rawReq);
-        outResp.cancelled = IsCancelled(cancelRequested);
-        outResp.transportError =
-            outResp.cancelled ? "Cancelled" : "Failed contacting Gemini API endpoint.";
-        return false;
-    }
-
+bool ReadWinHttpResponseBody(HINTERNET rawReq, const std::atomic<bool> *cancelRequested,
+                             EditorAiGeminiHttpResponse &outResp)
+{
     DWORD status = 0;
     DWORD statusSize = sizeof(status);
     if (WinHttpQueryHeaders(rawReq, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
@@ -657,6 +630,63 @@ bool PostHttpsWinHttp(const std::string &url, const std::string &apiKey,
     }
     CloseOrUnregisterWinHttpRequest(rawReq);
     return true;
+}
+
+bool PostHttpsWinHttp(const std::string &url, const std::string &apiKey,
+                      const std::string &requestBody, const std::atomic<bool> *cancelRequested,
+                      EditorAiGeminiHttpResponse &outResp)
+{
+    std::wstring host;
+    std::wstring path;
+    INTERNET_PORT port = 0;
+    if (!CrackHttpsWinHttpUrl(url, host, path, port, outResp.transportError))
+    {
+        return false;
+    }
+
+    ScopedWinHttp hSession{ WinHttpOpen(L"QuakeRayEditor/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                                        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0) };
+    if (!hSession.h)
+    {
+        outResp.transportError = "WinHttpOpen failed.";
+        return false;
+    }
+    WinHttpSetTimeouts(hSession.h, 20000, 20000, 30000, 120000);
+
+    ScopedWinHttp hConnect{ WinHttpConnect(hSession.h, host.c_str(), port, 0) };
+    HINTERNET rawReq = hConnect.h ? WinHttpOpenRequest(hConnect.h, L"POST", path.c_str(), nullptr,
+                                                       WINHTTP_NO_REFERER,
+                                                       WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                                       WINHTTP_FLAG_SECURE)
+                                  : nullptr;
+    if (!rawReq)
+    {
+        outResp.transportError = "WinHttpOpenRequest failed.";
+        return false;
+    }
+
+    RegisterActiveWinHttpRequest(rawReq);
+    if (IsCancelled(cancelRequested))
+    {
+        CloseOrUnregisterWinHttpRequest(rawReq);
+        outResp.cancelled = true;
+        outResp.transportError = "Cancelled";
+        return false;
+    }
+    const std::wstring headers =
+        L"Content-Type: application/json\r\nx-goog-api-key: " + ToWideAscii(apiKey) + L"\r\n";
+    if (!WinHttpSendRequest(rawReq, headers.c_str(), DWORD(headers.size()),
+                            const_cast<char *>(requestBody.data()), DWORD(requestBody.size()),
+                            DWORD(requestBody.size()), 0) ||
+        !WinHttpReceiveResponse(rawReq, nullptr))
+    {
+        CloseOrUnregisterWinHttpRequest(rawReq);
+        outResp.cancelled = IsCancelled(cancelRequested);
+        outResp.transportError =
+            outResp.cancelled ? "Cancelled" : "Failed contacting Gemini API endpoint.";
+        return false;
+    }
+    return ReadWinHttpResponseBody(rawReq, cancelRequested, outResp);
 }
 #else
 struct CurlPostApi
@@ -1430,6 +1460,42 @@ std::string SelectGeminiAspectRatio(uint32_t width, uint32_t height)
     return best;
 }
 
+namespace
+{
+struct StripAxisSpec
+{
+    bool horiz = true;
+    uint32_t targetAxis = 0u;
+    uint32_t otherAxis = 0u;
+    uint32_t minStrip = 0u;
+    uint32_t maxStrip = 0u;
+};
+
+bool TryEvalStripAspectCandidate(const GeminiAspectRatioEntry &entry, const StripAxisSpec &spec,
+                                 uint32_t &outCand, double &outErr)
+{
+    const long candRaw =
+        spec.horiz ? (std::lround(double(spec.otherAxis) * entry.ratio) - long(spec.targetAxis))
+                   : (std::lround(double(spec.otherAxis) / entry.ratio) - long(spec.targetAxis));
+    if (candRaw < long(spec.minStrip) || candRaw > long(spec.maxStrip))
+    {
+        return false;
+    }
+    const uint32_t cand = uint32_t(candRaw);
+    const double actualRatio = spec.horiz
+                                   ? (double(spec.targetAxis + cand) / double(spec.otherAxis))
+                                   : (double(spec.otherAxis) / double(spec.targetAxis + cand));
+    const double err = std::abs(std::log(actualRatio / entry.ratio));
+    if (err >= 0.015)
+    {
+        return false;
+    }
+    outCand = cand;
+    outErr = err;
+    return true;
+}
+} // namespace
+
 uint32_t SelectGeminiStitchedStripSize(uint32_t workW, uint32_t workH, uint32_t refScaledW,
                                        uint32_t refScaledH, EditorAiReferenceEdge edge)
 {
@@ -1447,27 +1513,20 @@ uint32_t SelectGeminiStitchedStripSize(uint32_t workW, uint32_t workH, uint32_t 
     const uint32_t maxStrip = std::min(maxRefAxis, targetAxis);
     const uint32_t idealStrip =
         std::clamp(std::max(targetAxis, otherAxis) / 2u, minStrip, maxStrip);
+    const StripAxisSpec spec{ horiz, targetAxis, otherAxis, minStrip, maxStrip };
 
     uint32_t bestStrip = idealStrip;
     long bestDiff = 1L << 30;
     double bestErr = 1e9;
     for (const GeminiAspectRatioEntry &entry : kGeminiAspectRatios)
     {
-        const long candRaw = horiz ? (std::lround(double(otherAxis) * entry.ratio) - long(targetAxis))
-                                   : (std::lround(double(otherAxis) / entry.ratio) - long(targetAxis));
-        if (candRaw < long(minStrip) || candRaw > long(maxStrip))
+        uint32_t cand = 0u;
+        double err = 0.0;
+        if (!TryEvalStripAspectCandidate(entry, spec, cand, err))
         {
             continue;
         }
-        const uint32_t cand = uint32_t(candRaw);
-        const double actualRatio = horiz ? (double(targetAxis + cand) / double(otherAxis))
-                                         : (double(otherAxis) / double(targetAxis + cand));
-        const double err = std::abs(std::log(actualRatio / entry.ratio));
-        if (err >= 0.015)
-        {
-            continue;
-        }
-        const long diff = std::abs(candRaw - long(idealStrip));
+        const long diff = std::abs(long(cand) - long(idealStrip));
         if (diff < bestDiff || (diff == bestDiff && err < bestErr))
         {
             bestDiff = diff;
@@ -2168,33 +2227,75 @@ bool PostGeminiGenerateContentHttps(const std::string &url, const std::string &a
 #endif
 }
 
+namespace
+{
+bool ValidateGeminiInferenceInputs(const EditorAiInferenceRequest &req,
+                                   const EditorAiGeminiTransportFn &transport,
+                                   std::string &outApiKey, std::string &outErr)
+{
+    if (req.mapKind == EditorAiMapKind::Delight)
+    {
+        outErr = "De-lighting uses local StableDelight (GGUF) and is disabled for Gemini API.";
+        return false;
+    }
+    const size_t expectedBytes = size_t(req.width) * size_t(req.height) * 4u;
+    if (req.width == 0u || req.height == 0u || req.diffuseRgba.size() != expectedBytes)
+    {
+        outErr = "Invalid diffuse texture buffer.";
+        return false;
+    }
+    outApiKey = TrimString(req.geminiApiKey);
+    if (outApiKey.empty())
+    {
+        outErr = "Missing Gemini API key. Configure it in System -> AI Providers -> Google Gemini "
+                 "(or set GEMINI_API_KEY).";
+        return false;
+    }
+    if (!transport)
+    {
+        outErr = "Gemini HTTPS transport unavailable.";
+        return false;
+    }
+    return true;
+}
+
+bool FinalizeDecodedGeminiOutput(const EditorAiInferenceRequest &normReq,
+                                 const PreparedGeminiCanvas &canvas, std::vector<uint8_t> &decRgba,
+                                 uint32_t decW, uint32_t decH, EditorAiInferenceResult &res)
+{
+    if (canvas.gridLayout.HasAnyStrip())
+    {
+        SplitGeminiGridImages split;
+        if (!SplitDecodedGridStitchedGeminiImages(decRgba, decW, decH, canvas.gridLayout, split))
+        {
+            res.errorMessage = "Failed splitting stitched Gemini output.";
+            return false;
+        }
+        if (normReq.mapKind == EditorAiMapKind::Upscale)
+        {
+            FinalizeGeminiInferenceOutput(normReq, split.targetRgba, split.targetW, split.targetH,
+                                          res);
+        }
+        else
+        {
+            FinalizeStitchedGridGeminiPbrOutput(normReq, canvas.gridLayout, split, res);
+        }
+        return true;
+    }
+    CropTiledImageIfNeeded(decRgba, decW, decH, canvas.tileCols, canvas.tileRows);
+    FinalizeGeminiInferenceOutput(normReq, decRgba, decW, decH, res);
+    return true;
+}
+} // namespace
+
 EditorAiInferenceResult RunEditorAiGeminiInferenceWithTransport(
     const EditorAiInferenceRequest &req, const EditorAiGeminiTransportFn &transport,
     const std::atomic<bool> *cancelRequested)
 {
     EditorAiInferenceResult res;
-    if (req.mapKind == EditorAiMapKind::Delight)
+    std::string apiKey;
+    if (!ValidateGeminiInferenceInputs(req, transport, apiKey, res.errorMessage))
     {
-        res.errorMessage = "De-lighting uses local StableDelight (GGUF) and is disabled for Gemini API.";
-        return res;
-    }
-    const size_t expectedBytes = size_t(req.width) * size_t(req.height) * 4u;
-    if (req.width == 0u || req.height == 0u || req.diffuseRgba.size() != expectedBytes)
-    {
-        res.errorMessage = "Invalid diffuse texture buffer.";
-        return res;
-    }
-
-    const std::string apiKey = TrimString(req.geminiApiKey);
-    if (apiKey.empty())
-    {
-        res.errorMessage =
-            "Missing Gemini API key. Configure it in System -> AI Providers -> Google Gemini (or set GEMINI_API_KEY).";
-        return res;
-    }
-    if (!transport)
-    {
-        res.errorMessage = "Gemini HTTPS transport unavailable.";
         return res;
     }
 
@@ -2210,11 +2311,10 @@ EditorAiInferenceResult RunEditorAiGeminiInferenceWithTransport(
     }
 
     const std::string model = SanitizeGeminiModelId(normReq.geminiModel);
-    const std::string prompt = BuildGeminiPbrPrompt(normReq);
-    const std::string aspect = SelectGeminiAspectRatio(canvas.canvasW, canvas.canvasH);
-    const std::string sizeOpt = TrimString(normReq.geminiImageSize);
-    const std::string payload =
-        BuildGeminiGenerateContentJsonWithImages(prompt, b64Images, aspect, sizeOpt);
+    const std::string payload = BuildGeminiGenerateContentJsonWithImages(
+        BuildGeminiPbrPrompt(normReq), b64Images,
+        SelectGeminiAspectRatio(canvas.canvasW, canvas.canvasH),
+        TrimString(normReq.geminiImageSize));
     const std::string url = std::string(kGeminiApiBase) + model + ":generateContent";
 
     ReportProgress(normReq.progressCb, 30, "Waiting for Gemini API response...");
@@ -2249,29 +2349,9 @@ EditorAiInferenceResult RunEditorAiGeminiInferenceWithTransport(
         res.errorMessage = "Failed decoding image returned by Gemini API.";
         return res;
     }
-
-    if (canvas.gridLayout.HasAnyStrip())
+    if (!FinalizeDecodedGeminiOutput(normReq, canvas, decRgba, decW, decH, res))
     {
-        SplitGeminiGridImages split;
-        if (!SplitDecodedGridStitchedGeminiImages(decRgba, decW, decH, canvas.gridLayout, split))
-        {
-            res.errorMessage = "Failed splitting stitched Gemini output.";
-            return res;
-        }
-        if (normReq.mapKind == EditorAiMapKind::Upscale)
-        {
-            FinalizeGeminiInferenceOutput(normReq, split.targetRgba, split.targetW, split.targetH,
-                                          res);
-        }
-        else
-        {
-            FinalizeStitchedGridGeminiPbrOutput(normReq, canvas.gridLayout, split, res);
-        }
-    }
-    else
-    {
-        CropTiledImageIfNeeded(decRgba, decW, decH, canvas.tileCols, canvas.tileRows);
-        FinalizeGeminiInferenceOutput(normReq, decRgba, decW, decH, res);
+        return res;
     }
     res.providerLabel = "Gemini API (" + model + ")";
     res.ok = true;
