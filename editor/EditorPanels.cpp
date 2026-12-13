@@ -2792,66 +2792,28 @@ void EditorApp::InitEditorSessionMode()
         return;
     }
 
-    struct InitialTabSpec
-    {
-        const char *name;
-        EditorMode mode;
-        int32_t tabIndex;
-    };
-    static constexpr InitialTabSpec kSpecs[] = {
-        { "Entity", EditorMode::Light, 0 },
-        { "Custom", EditorMode::Light, 1 },
-        { "Global", EditorMode::Light, 2 },
-        { "LocalGI", EditorMode::Light, 4 },
-        { "LocalVolumes", EditorMode::Light, 4 },
-        { "Models", EditorMode::Material, 1 },
-        { "MDL", EditorMode::Material, 1 },
-        { "Entities", EditorMode::Material, 2 },
-        { "Effects", EditorMode::Effects, 0 },
-        { "Volumes", EditorMode::Effects, 0 },
-        { "EffectsGlobal", EditorMode::Effects, 1 },
-        { "System", EditorMode::Material, 3 },
-        { "Render", EditorMode::Material, 3 },
-        { "Particles", EditorMode::Particles, 0 },
-        { "VFX", EditorMode::Particles, 0 },
-        { "Physics", EditorMode::Physics, 0 },
-        { "Dismember", EditorMode::Physics, 0 },
-        { "Decorations", EditorMode::Decorations, 0 },
-        { "Props", EditorMode::Decorations, 0 },
-        { "ModelsLayer", EditorMode::Decorations, 0 },
-    };
-
     m_choosingMode = false;
-    m_editorMode = EditorMode::Material;
+    const EditorInitialTabResolution resolved = ResolveEditorInitialTab(m_initialTab);
+    m_editorMode = resolved.mode;
     m_materialTab = 0;
-    for (const InitialTabSpec &spec : kSpecs)
+    if (resolved.matched)
     {
-        if (!EqualsIgnoreCase(m_initialTab, spec.name))
+        if (resolved.mode == EditorMode::Light)
         {
-            continue;
+            m_lightTab = resolved.tabIndex;
         }
-        m_editorMode = spec.mode;
-        if (spec.mode == EditorMode::Light)
+        else if (resolved.mode == EditorMode::Effects)
         {
-            m_lightTab = spec.tabIndex;
+            m_effectsTab = resolved.tabIndex;
         }
-        else if (spec.mode == EditorMode::Effects)
-        {
-            m_effectsTab = spec.tabIndex;
-        }
-        else if (spec.mode == EditorMode::Particles)
-        {
-            m_particleTab = spec.tabIndex;
-        }
-        else if (spec.mode == EditorMode::Physics)
+        else if (resolved.mode == EditorMode::Physics)
         {
             EnsurePhysicsPreviewReady();
         }
-        else if (spec.mode == EditorMode::Material)
+        else if (resolved.mode == EditorMode::Material)
         {
-            m_materialTab = spec.tabIndex;
+            m_materialTab = resolved.tabIndex;
         }
-        break;
     }
     SetCursorMode(true);
 }
@@ -2867,6 +2829,7 @@ void EditorApp::StartEditorMode(EditorMode mode)
     m_physics.clickToCutMode = false;
     m_decorPlacing = false;
     FinishEffectGizmoDrag(false);
+    FinishParticleGizmoDrag(false);
     FinishPhysicsGizmoDrag(false);
     FinishLocalVolumeGizmoDrag(false);
     if (mode == EditorMode::Physics)
@@ -2907,6 +2870,7 @@ void EditorApp::BackToChooser()
     m_effectPlacing = false;
     m_decorPlacing = false;
     FinishEffectGizmoDrag(false);
+    FinishParticleGizmoDrag(false);
     FinishLocalVolumeGizmoDrag(false);
     FinishDecorationGizmoDrag(false);
     FinishDecorationGrab(false);
@@ -3676,8 +3640,7 @@ void EditorApp::DrawModeMenu()
     static constexpr ModeMenuEntry kEntries[] = {
         { "Material Editor", EditorMode::Material },
         { "Light Editor", EditorMode::Light },
-        { "Effects Editor", EditorMode::Effects },
-        { "Particles & VFX", EditorMode::Particles },
+        { "Effects & VFX", EditorMode::Effects },
         { "Physics Editor", EditorMode::Physics },
         { "Models Editor", EditorMode::Decorations },
     };
@@ -4201,10 +4164,6 @@ void EditorApp::DrawEditorOverlay(float deltaSeconds)
         {
             DrawLightEditorPanel();
         }
-        else if (m_editorMode == EditorMode::Effects)
-        {
-            DrawEffectsEditorPanel();
-        }
         else if (m_editorMode == EditorMode::Physics)
         {
             DrawPhysicsEditorPanel();
@@ -4215,7 +4174,7 @@ void EditorApp::DrawEditorOverlay(float deltaSeconds)
         }
         else
         {
-            DrawParticleEditorPanel();
+            DrawEffectsEditorPanel();
         }
     }
     else
@@ -4232,21 +4191,20 @@ void EditorApp::DrawModeChooser()
 {
     EditorGuiBackdrop(float(m_clientWidth), float(m_clientHeight), 0.52f);
     static constexpr const char *kButtons[] = {
-        "Material Editor", "Light Editor", "Effects Editor", "Particles & VFX",
+        "Material Editor", "Light Editor", "Effects & VFX",
         "Physics Editor",  "Models Editor", "Exit",
     };
     static constexpr const char *kDescs[] = {
         "Edit texture overrides, PBR parameters, is_light emission and DTAL system cvars.",
         "Inspect entity lights, place custom spotlights/lights and adjust sky & sun.",
-        "Author 3D heat haze boxes (lava pools), plumes, and screen post-processing effects.",
-        "Author GPU physics particles, surface burst presets, and 3D vector fields.",
+        "Author 3D heat haze volumes, sprite/GPU particle emitters, vector fields, burst presets, and post-processing.",
         "Author bounded dismemberment cut planes and preview ragdoll piece separation.",
         "Place custom 3D models & props, animate natively, and link lights (qray.models.yaml).",
         "Quit QuakeRay Editor (prompts if there are unsaved session changes).",
     };
     const int32_t choice = EditorGuiDialogVertical(
         "##ModeChooser", "QuakeRay Editor", "Choose the editor to run on this level (Esc closes).",
-        kButtons, kDescs, 7);
+        kButtons, kDescs, 6);
     if (choice == 0)
     {
         StartEditorMode(EditorMode::Material);
@@ -4261,17 +4219,13 @@ void EditorApp::DrawModeChooser()
     }
     else if (choice == 3)
     {
-        StartEditorMode(EditorMode::Particles);
+        StartEditorMode(EditorMode::Physics);
     }
     else if (choice == 4)
     {
-        StartEditorMode(EditorMode::Physics);
-    }
-    else if (choice == 5)
-    {
         StartEditorMode(EditorMode::Decorations);
     }
-    else if (choice == 6)
+    else if (choice == 5)
     {
         RequestEditorExit();
     }

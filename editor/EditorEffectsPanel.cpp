@@ -1270,17 +1270,40 @@ bool DrawHeatShimmerControls(EditorLevelEffect &fx, const EditorLevelEffect *bas
     return edited;
 }
 
-void DrawEffectWireframe(ImDrawList *draw, const EditorCameraBasis &cam, const EditorLevelEffect &fx,
-                       bool isSel, bool isHov, bool isPeer)
+ImU32 EffectWireframeColor(const EditorLevelEffect &fx, bool activeVolumesTab, bool isSel,
+                          bool isHov, bool isPeer)
 {
-    ImU32 idleColor = fx.enabled ? IM_COL32(255, 148, 48, 210) : IM_COL32(128, 128, 128, 130);
+    if (!activeVolumesTab)
+    {
+        return fx.enabled ? IM_COL32(255, 148, 48, 110) : IM_COL32(128, 128, 128, 65);
+    }
+    if (isHov)
+    {
+        return IM_COL32(255, 214, 64, 255);
+    }
+    if (isSel)
+    {
+        return IM_COL32(255, 255, 255, 255);
+    }
     if (isPeer)
     {
-        idleColor = IM_COL32(96, 176, 255, 235);
+        return IM_COL32(96, 176, 255, 235);
     }
-    const ImU32 color =
-        isHov ? IM_COL32(255, 214, 64, 255) : (isSel ? IM_COL32(255, 255, 255, 255) : idleColor);
-    const float thick = (isSel || isHov || isPeer) ? 2.4f : 1.75f;
+    return fx.enabled ? IM_COL32(255, 148, 48, 210) : IM_COL32(128, 128, 128, 130);
+}
+
+void DrawEffectWireframe(ImDrawList *draw, const EditorCameraBasis &cam, const EditorLevelEffect &fx,
+                         bool activeVolumesTab, bool isSel, bool isHov, bool isPeer)
+{
+    const bool sel = activeVolumesTab && isSel;
+    const bool hov = activeVolumesTab && isHov;
+    const bool peer = activeVolumesTab && isPeer;
+    const ImU32 color = EffectWireframeColor(fx, activeVolumesTab, sel, hov, peer);
+    float thick = 1.2f;
+    if (activeVolumesTab)
+    {
+        thick = (sel || hov || peer) ? 2.4f : 1.75f;
+    }
 
     if (fx.shape == EditorEffectShape::HeatCylinder)
     {
@@ -1288,11 +1311,29 @@ void DrawEffectWireframe(ImDrawList *draw, const EditorCameraBasis &cam, const E
     }
     else if (fx.shape == EditorEffectShape::SpriteEmitter)
     {
-        DrawWireSpriteEmitter(draw, cam, fx, isSel, color, thick);
+        DrawWireSpriteEmitter(draw, cam, fx, sel, color, thick);
     }
     else
     {
         DrawWireHeatBox(draw, cam, fx, color, thick);
+    }
+}
+
+const char *EffectsTabResetTooltip(int32_t tab)
+{
+    switch (static_cast<EditorEffectsTab>(tab))
+    {
+    case EditorEffectsTab::Volumes:
+        return "Reset selected or all heat-haze volumes to baseline";
+    case EditorEffectsTab::Emitters:
+        return "Restore particle emitters to session baseline";
+    case EditorEffectsTab::Fields:
+        return "Restore vector fields to session baseline";
+    case EditorEffectsTab::Bursts:
+        return "Clear active bursts/stains and restore burst HDR bloom sliders";
+    case EditorEffectsTab::PostFx:
+    default:
+        return "Reset post-processing and system parameters to baseline";
     }
 }
 
@@ -1364,14 +1405,14 @@ int32_t EditorApp::CreateOrSelectReplacementEffect(const EditorSpriteMarker &mar
         if (own >= 0)
         {
             m_selectedEffect = own;
-            m_effectsTab = 0;
+            m_effectsTab = static_cast<int32_t>(EditorEffectsTab::Volumes);
             return m_selectedEffect;
         }
     }
 
     m_levelEffects.push_back(MakeSpriteMarkerEmitter(marker, m_levelEffects));
     m_selectedEffect = int32_t(m_levelEffects.size() - 1);
-    m_effectsTab = 0;
+    m_effectsTab = static_cast<int32_t>(EditorEffectsTab::Volumes);
     m_levelTouched = true;
     m_runtime.particlesDirty = true;
     PrintMessage(("effects: replaced " + m_levelEffects.back().name).c_str(), this);
@@ -1964,9 +2005,65 @@ void EditorApp::DrawEffectsVolumesTab()
     DrawSelectedEffectInspector();
 }
 
+void EditorApp::ResetActiveEffectsTab()
+{
+    switch (static_cast<EditorEffectsTab>(m_effectsTab))
+    {
+    case EditorEffectsTab::Volumes:
+        FinishEffectGizmoDrag(false);
+        if (m_selectedEffect >= 0 && size_t(m_selectedEffect) < m_levelEffects.size() &&
+            m_levelEffects.size() == m_baselineEffects.size())
+        {
+            m_levelEffects[size_t(m_selectedEffect)] = m_baselineEffects[size_t(m_selectedEffect)];
+        }
+        else
+        {
+            m_levelEffects = m_baselineEffects;
+            m_selectedEffect = m_levelEffects.empty() ? -1 : 0;
+        }
+        m_runtime.particlesDirty = true;
+        ClearDirtyFlagIfClean();
+        break;
+    case EditorEffectsTab::Emitters:
+        FinishParticleGizmoDrag(false);
+        m_runtime.particleEmitters = m_baselineParticleEmitters;
+        m_selectedParticleEmitter = m_runtime.particleEmitters.empty()
+                                        ? -1
+                                        : std::clamp(m_selectedParticleEmitter, 0,
+                                                     int32_t(m_runtime.particleEmitters.size()) - 1);
+        m_runtime.particlesDirty = true;
+        ClearDirtyFlagIfClean();
+        break;
+    case EditorEffectsTab::Fields:
+        FinishParticleGizmoDrag(false);
+        m_runtime.vectorFields = m_baselineVectorFields;
+        m_selectedVectorField = m_runtime.vectorFields.empty()
+                                    ? -1
+                                    : std::clamp(m_selectedVectorField, 0,
+                                                 int32_t(m_runtime.vectorFields.size()) - 1);
+        m_runtime.particlesDirty = true;
+        ClearDirtyFlagIfClean();
+        break;
+    case EditorEffectsTab::Bursts:
+        m_settings.bloomIntensity = m_baselineSettings.bloomIntensity;
+        m_settings.bloomThreshold = m_baselineSettings.bloomThreshold;
+        if (m_instance != nullptr)
+        {
+            qrResetGpuParticles(m_instance);
+            qrClearSurfaceStains(m_instance);
+        }
+        ClearDirtyFlagIfClean();
+        break;
+    case EditorEffectsTab::PostFx:
+    default:
+        ResetSystemTab();
+        break;
+    }
+}
+
 void EditorApp::DrawEffectsEditorPanel()
 {
-    if (!EditorGuiBeginPanel("EFFECTS EDITOR", float(m_clientWidth), float(m_clientHeight)))
+    if (!EditorGuiBeginPanel("EFFECTS & VFX", float(m_clientWidth), float(m_clientHeight)))
     {
         EditorGuiEndPanel();
         return;
@@ -1975,41 +2072,45 @@ void EditorApp::DrawEffectsEditorPanel()
     m_panelLeft = ImGui::GetWindowPos().x;
 
     DrawPanelActionBar(false);
-    static constexpr const char *kTabs[] = { "Effects", "Global" };
+    const int32_t prevTab = m_effectsTab;
     bool resetClicked = false;
-    EditorGuiTabs(kTabs, 2, &m_effectsTab, true, &resetClicked,
-                  "Reset current effects / global parameters to baseline");
+    EditorGuiTabs(kEditorEffectsTabLabels, static_cast<int32_t>(EditorEffectsTab::Count),
+                  &m_effectsTab, true, &resetClicked, EffectsTabResetTooltip(m_effectsTab));
+    if (m_effectsTab != prevTab)
+    {
+        m_effectPlacing = false;
+        FinishEffectGizmoDrag(false);
+        FinishParticleGizmoDrag(false);
+    }
     if (resetClicked)
     {
-        if (m_effectsTab == 0)
-        {
-            if (m_selectedEffect >= 0 && size_t(m_selectedEffect) < m_levelEffects.size() &&
-                m_levelEffects.size() == m_baselineEffects.size())
-            {
-                m_levelEffects[size_t(m_selectedEffect)] = m_baselineEffects[size_t(m_selectedEffect)];
-            }
-            else
-            {
-                m_levelEffects = m_baselineEffects;
-                m_selectedEffect = m_levelEffects.empty() ? -1 : 0;
-            }
-            m_runtime.particlesDirty = true;
-            ClearDirtyFlagIfClean();
-        }
-        else
-        {
-            ResetSystemTab();
-        }
+        ResetActiveEffectsTab();
+    }
+
+    if (IsEditorEffectsParticleTab(m_effectsTab))
+    {
+        DrawParticleGizmoToolbarBar();
     }
 
     EditorGuiBeginScroll("##EffectsScroll");
-    if (m_effectsTab == 0)
+    switch (static_cast<EditorEffectsTab>(m_effectsTab))
     {
+    case EditorEffectsTab::Volumes:
         DrawEffectsVolumesTab();
-    }
-    else
-    {
+        break;
+    case EditorEffectsTab::Emitters:
+        DrawParticleEmittersTab();
+        break;
+    case EditorEffectsTab::Fields:
+        DrawParticleVectorFieldsTab();
+        break;
+    case EditorEffectsTab::Bursts:
+        DrawParticleBurstsTab();
+        break;
+    case EditorEffectsTab::PostFx:
+    default:
         DrawPostProcessingSection();
+        break;
     }
     EditorGuiEndScroll();
     EditorGuiEndPanel();
@@ -2066,7 +2167,8 @@ void EditorApp::DrawSelectedEffectGizmo(ImDrawList *draw)
 
 void EditorApp::DrawEffectsEditorViewportExtras()
 {
-    if (m_choosingMode || m_editorMode != EditorMode::Effects || m_clientWidth == 0 ||
+    if (m_choosingMode || IsModelPreviewActive() || m_editorMode != EditorMode::Effects ||
+        !HasEditorEffectsViewportOverlays(m_effectsTab) || m_clientWidth == 0 ||
         m_clientHeight == 0)
     {
         return;
@@ -2079,15 +2181,22 @@ void EditorApp::DrawEffectsEditorViewportExtras()
     }
 
     const EditorCameraBasis cam = CameraBasis();
-    if (m_showMapFxMarkers)
+    const bool activeVolumesTab = IsEditorEffectsVolumeTab(m_effectsTab);
+    if (activeVolumesTab && m_showMapFxMarkers)
     {
         DrawMapSpriteMarkersViewport(draw, cam, m_scene.spriteMarkers, m_levelEffects);
     }
 
     for (size_t i = 0; i < m_levelEffects.size(); i++)
     {
-        DrawEffectWireframe(draw, cam, m_levelEffects[i], m_selectedEffect == int32_t(i),
-                            m_hoverEffect == int32_t(i), IsEffectGroupPeer(i));
+        DrawEffectWireframe(draw, cam, m_levelEffects[i], activeVolumesTab,
+                            m_selectedEffect == int32_t(i), m_hoverEffect == int32_t(i),
+                            IsEffectGroupPeer(i));
+    }
+
+    if (!activeVolumesTab)
+    {
+        return;
     }
 
     DrawSelectedEffectGizmo(draw);
@@ -2118,7 +2227,7 @@ void EditorApp::HandleEffectsModePick(const float direction[3], float surfaceDis
             ApplyLavaPoolPreset(m_levelEffects[size_t(m_selectedEffect)]);
         }
         m_effectPlacing = false;
-        m_effectsTab = 0;
+        m_effectsTab = static_cast<int32_t>(EditorEffectsTab::Volumes);
         SetCursorMode(true);
         return;
     }
@@ -2128,7 +2237,7 @@ void EditorApp::HandleEffectsModePick(const float direction[3], float surfaceDis
     if (hitIdx >= 0)
     {
         m_selectedEffect = hitIdx;
-        m_effectsTab = 0;
+        m_effectsTab = static_cast<int32_t>(EditorEffectsTab::Volumes);
         SetCursorMode(true);
         return;
     }
@@ -2148,6 +2257,11 @@ void EditorApp::UpdateEffectsHover()
 {
     m_hoverEffect = -1;
     m_hoverEffectGizmoAxis = -1;
+
+    if (m_editorMode != EditorMode::Effects || !IsEditorEffectsVolumeTab(m_effectsTab))
+    {
+        return;
+    }
 
     if (m_showPanel && m_ui.WantsMouse())
     {

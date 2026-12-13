@@ -28,6 +28,7 @@
 #include "EditorGui.h"
 #include "EditorLightSelection.h"
 #include "EditorMaterial.h"
+#include "EditorModes.h"
 #include "EditorSceneRuntime.h"
 #include "EditorSession.h"
 #include "EditorSettings.h"
@@ -7010,6 +7011,148 @@ bool TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync()
     return clearedOk;
 }
 
+bool VerifyInitialTabRoutingCases()
+{
+    struct RoutingExpectation
+    {
+        const char *arg;
+        int32_t tabIndex;
+        EditorWorkspaceMode mode;
+        bool matched;
+    };
+    static constexpr RoutingExpectation kCases[] = {
+        { "Effects", int32_t(EditorEffectsTab::Volumes), EditorWorkspaceMode::Effects, true },
+        { "volumes", int32_t(EditorEffectsTab::Volumes), EditorWorkspaceMode::Effects, true },
+        { "Emitters", int32_t(EditorEffectsTab::Emitters), EditorWorkspaceMode::Effects, true },
+        { "emitters", int32_t(EditorEffectsTab::Emitters), EditorWorkspaceMode::Effects, true },
+        { "Fields", int32_t(EditorEffectsTab::Fields), EditorWorkspaceMode::Effects, true },
+        { "VectorFields", int32_t(EditorEffectsTab::Fields), EditorWorkspaceMode::Effects, true },
+        { "Bursts", int32_t(EditorEffectsTab::Bursts), EditorWorkspaceMode::Effects, true },
+        { "BurstTester", int32_t(EditorEffectsTab::Bursts), EditorWorkspaceMode::Effects, true },
+        { "Particles", int32_t(EditorEffectsTab::Bursts), EditorWorkspaceMode::Effects, true },
+        { "vfx", int32_t(EditorEffectsTab::Bursts), EditorWorkspaceMode::Effects, true },
+        { "EffectsGlobal", int32_t(EditorEffectsTab::PostFx), EditorWorkspaceMode::Effects, true },
+        { "PostFX", int32_t(EditorEffectsTab::PostFx), EditorWorkspaceMode::Effects, true },
+        { "Post-FX", int32_t(EditorEffectsTab::PostFx), EditorWorkspaceMode::Effects, true },
+        { "Physics", 0, EditorWorkspaceMode::Physics, true },
+        { "Dismember", 0, EditorWorkspaceMode::Physics, true },
+        { "Decorations", 0, EditorWorkspaceMode::Decorations, true },
+        { "Props", 0, EditorWorkspaceMode::Decorations, true },
+        { "ModelsLayer", 0, EditorWorkspaceMode::Decorations, true },
+        { "Entity", 0, EditorWorkspaceMode::Light, true },
+        { "LocalGI", 4, EditorWorkspaceMode::Light, true },
+        { "Models", 1, EditorWorkspaceMode::Material, true },
+        { "System", 3, EditorWorkspaceMode::Material, true },
+        { "UnknownTab", 0, EditorWorkspaceMode::Material, false },
+        { "", 0, EditorWorkspaceMode::Material, false },
+    };
+
+    for (const RoutingExpectation &tc : kCases)
+    {
+        const EditorInitialTabResolution actual = ResolveEditorInitialTab(tc.arg);
+        if (!Check(actual.mode == tc.mode && actual.tabIndex == tc.tabIndex &&
+                       actual.matched == tc.matched,
+                   (std::string("ResolveEditorInitialTab mismatch for: ") + tc.arg).c_str()))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyEffectsTabPredicates()
+{
+    for (int32_t tab = 0; tab < int32_t(EditorEffectsTab::Count); ++tab)
+    {
+        const bool isVol = IsEditorEffectsVolumeTab(tab);
+        const bool isPart = IsEditorEffectsParticleTab(tab);
+        const bool hasOverlay = HasEditorEffectsViewportOverlays(tab);
+        if (!Check(!(isVol && isPart), "effects tab cannot be both volume and particle"))
+        {
+            return false;
+        }
+        const auto tabEnum = static_cast<EditorEffectsTab>(tab);
+        const bool expectVol = (tabEnum == EditorEffectsTab::Volumes);
+        const bool expectPart = (tabEnum == EditorEffectsTab::Emitters ||
+                                 tabEnum == EditorEffectsTab::Fields ||
+                                 tabEnum == EditorEffectsTab::Bursts);
+        const bool expectOverlay = (tabEnum != EditorEffectsTab::PostFx);
+        if (!Check(isVol == expectVol && isPart == expectPart && hasOverlay == expectOverlay,
+                   "unified Effects & VFX tab predicate mismatch"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyEffectsTabBarFitAtResolution(float displayW, float displayH)
+{
+    ImGuiIO &io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(displayW, displayH);
+    EditorGuiApplyStyle(displayW, displayH);
+    ImGui::NewFrame();
+
+    bool ok = EditorGuiBeginPanel("EFFECTS & VFX", displayW, displayH);
+    if (ok)
+    {
+        const ImGuiStyle &style = ImGui::GetStyle();
+        const float rowStartX = ImGui::GetCursorScreenPos().x;
+        const float rowAvail = ImGui::GetContentRegionAvail().x;
+        constexpr int32_t kTabCount = int32_t(EditorEffectsTab::Count);
+        const float trashW = EditorGuiIconButtonSize();
+        const float tabsAvail = rowAvail - (trashW + style.ItemSpacing.x);
+        const float tabW = std::max(
+            50.0f * EditorGuiScale(),
+            (tabsAvail - style.ItemSpacing.x * float(kTabCount - 1)) / float(kTabCount));
+
+        int32_t activeTab = int32_t(EditorEffectsTab::Volumes);
+        bool resetClicked = false;
+        EditorGuiTabs(kEditorEffectsTabLabels, kTabCount, &activeTab, true, &resetClicked, "Reset");
+        const ImVec2 trashMax = ImGui::GetItemRectMax();
+        ok &= Check(trashMax.x <= rowStartX + rowAvail + 1.0f,
+                    "unified Effects & VFX tab bar overflowed panel width");
+
+        for (int32_t i = 0; i < kTabCount; ++i)
+        {
+            const float needed =
+                ImGui::CalcTextSize(kEditorEffectsTabLabels[i], nullptr, true).x +
+                style.FramePadding.x * 2.0f;
+            ok &= Check(needed <= tabW + 0.5f,
+                        (std::string("Effects & VFX tab label clipped: ") +
+                         kEditorEffectsTabLabels[i])
+                            .c_str());
+        }
+    }
+    EditorGuiEndPanel();
+    ImGui::Render();
+    return ok;
+}
+
+bool TestUnifiedEffectsVfxModeTabsAndRouting()
+{
+    if (!VerifyInitialTabRoutingCases() || !VerifyEffectsTabPredicates())
+    {
+        return false;
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGuiTestContextGuard ctxGuard(ImGui::CreateContext());
+    ImGuiIO &io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DeltaTime = 1.0f / 60.0f;
+
+    unsigned char *pixels = nullptr;
+    int texW = 0;
+    int texH = 0;
+    io.Fonts->AddFontDefault();
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &texW, &texH);
+    io.Fonts->SetTexID(ImTextureID(uintptr_t(1)));
+
+    return VerifyEffectsTabBarFitAtResolution(1280.0f, 720.0f) &&
+           VerifyEffectsTabBarFitAtResolution(3840.0f, 2160.0f);
+}
+
 void AppendAliasPose(std::vector<uint8_t> &out, const char *name, uint8_t zTop)
 {
     for (int i = 0; i < 8; i++)
@@ -9649,6 +9792,7 @@ int main()
         TestMaterialParticleMediumYamlRoundTrip,
         TestSceneMaterialMediumVolumesBspLeaves,
         TestSceneMaterialMediumVolumesFallbackRaycastAndRuntimeSync,
+        TestUnifiedEffectsVfxModeTabsAndRouting,
         TestEditorCosmicCirrusAndPlanetSettings,
         TestDecorationsLayerEndToEnd,
         TestUndoRedoHistory,
