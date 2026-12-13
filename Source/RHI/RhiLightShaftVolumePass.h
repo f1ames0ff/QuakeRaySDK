@@ -43,6 +43,7 @@ class RhiTextureTable;
 struct DepthBoundsInput
 {
     const Framebuffers *framebuffers = nullptr;
+    nvrhi::ITexture *occluderDepth = nullptr;
     uint32_t renderWidth = 0;
     uint32_t renderHeight = 0;
 };
@@ -222,6 +223,8 @@ private:
         uint64_t depthWorldHandle = 0;
         uint32_t depthWorldWidth = 0;
         uint32_t depthWorldHeight = 0;
+        nvrhi::ITexture *occluderDepthTexture = nullptr;
+        uint64_t occluderDepthHandle = 0;
     };
 
     bool LoadShaders();
@@ -306,9 +309,11 @@ private:
     nvrhi::SamplerHandle sampler;
     nvrhi::SamplerHandle dummySmokeSampler;
     nvrhi::TextureHandle dummySmokeNoise3D;
+    nvrhi::TextureHandle dummyOccluderDepthTexture;
     nvrhi::BufferHandle dummySmokePuffBuffer;
     nvrhi::BufferHandle dummySmokeLitBuffer;
     bool dummySmokeCleared = false;
+    bool dummyOccluderDepthCleared = false;
     SmokeInput smokeInput;
 
     uint32_t volumeSizeX = 0;

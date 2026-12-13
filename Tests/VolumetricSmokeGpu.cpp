@@ -2062,6 +2062,7 @@ struct HalfResUpscaleRig
     nvrhi::TextureHandle q2DepthTex;
     nvrhi::TextureHandle surfPosTex;
     nvrhi::TextureHandle dummyFbTex;
+    nvrhi::TextureHandle dummyOccTex;
     nvrhi::TextureHandle volTex;
     nvrhi::TextureHandle noiseTex;
     nvrhi::TextureHandle bnTex;
@@ -2145,6 +2146,7 @@ void CreateHalfResUpscaleLayoutsAndPipelines(const SmokeTestEnv &baseEnv,
         nvrhi::BindingLayoutItem::Texture_SRV(2),
         nvrhi::BindingLayoutItem::Texture_SRV(3),
         nvrhi::BindingLayoutItem::Sampler(4),
+        nvrhi::BindingLayoutItem::Texture_SRV(5),
     });
     rig.histLayout = CreateTestComputeLayout(baseEnv.dev, {
         nvrhi::BindingLayoutItem::Texture_SRV(0),
@@ -2177,9 +2179,13 @@ void CreateHalfResUpscaleLayoutsAndPipelines(const SmokeTestEnv &baseEnv,
     rig.blurLayout = CreateTestComputeLayout(baseEnv.dev, {
         nvrhi::BindingLayoutItem::Texture_SRV(0),
         nvrhi::BindingLayoutItem::Texture_UAV(1),
+        nvrhi::BindingLayoutItem::Texture_SRV(2),
         nvrhi::BindingLayoutItem::PushConstants(0, sizeof(uint32_t)),
     });
-    rig.scatterLayout = CreateTestComputeLayout(baseEnv.dev, { nvrhi::BindingLayoutItem::Texture_SRV(0) });
+    rig.scatterLayout = CreateTestComputeLayout(baseEnv.dev, {
+        nvrhi::BindingLayoutItem::Texture_SRV(0),
+        nvrhi::BindingLayoutItem::Texture_SRV(1),
+    });
     rig.emptyLayout = CreateTestComputeLayout(baseEnv.dev, {});
 
     auto accumShader = qray::rhi::loadShader(
@@ -2238,6 +2244,8 @@ void CreateHalfResUpscaleTextures(const SmokeTestEnv &baseEnv, HalfResUpscaleRig
         baseEnv.dev, kW, kH, nvrhi::Format::RGBA32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
     rig.dummyFbTex = CreateTestTex2D(
         baseEnv.dev, kW, kH, nvrhi::Format::RGBA16_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
+    rig.dummyOccTex = CreateTestTex2D(
+        baseEnv.dev, 1u, 1u, nvrhi::Format::R32_FLOAT, false, nvrhi::ResourceStates::NonPixelShaderResource);
 
     nvrhi::TextureDesc volDesc;
     volDesc.dimension = nvrhi::TextureDimension::Texture3D;
@@ -2295,7 +2303,8 @@ void BuildHalfResBindingSets(const SmokeTestEnv &baseEnv,
             .addItem(nvrhi::BindingSetItem::Sampler(1, rig.linearClamp))
             .addItem(nvrhi::BindingSetItem::Texture_SRV(2, rig.volTex))
             .addItem(nvrhi::BindingSetItem::Texture_SRV(3, rig.noiseTex))
-            .addItem(nvrhi::BindingSetItem::Sampler(4, rig.linearClamp)),
+            .addItem(nvrhi::BindingSetItem::Sampler(4, rig.linearClamp))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(5, rig.dummyOccTex)),
         rig.volLayout);
     rig.histSet = baseEnv.dev->createBindingSet(
         nvrhi::BindingSetDesc()
@@ -2335,15 +2344,19 @@ void BuildHalfResBindingSets(const SmokeTestEnv &baseEnv,
     rig.blurHSet = baseEnv.dev->createBindingSet(
         nvrhi::BindingSetDesc()
             .addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.historyTex))
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, rig.blurTex)),
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, rig.blurTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(2, rig.dummyOccTex)),
         rig.blurLayout);
     rig.blurVSet = baseEnv.dev->createBindingSet(
         nvrhi::BindingSetDesc()
             .addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.blurTex))
-            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, rig.historyTex)),
+            .addItem(nvrhi::BindingSetItem::Texture_UAV(1, rig.historyTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(2, rig.dummyOccTex)),
         rig.blurLayout);
     rig.scatterSet = baseEnv.dev->createBindingSet(
-        nvrhi::BindingSetDesc().addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.historyTex)),
+        nvrhi::BindingSetDesc()
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(0, rig.historyTex))
+            .addItem(nvrhi::BindingSetItem::Texture_SRV(1, rig.dummyOccTex)),
         rig.scatterLayout);
     rig.emptySet = baseEnv.dev->createBindingSet(nvrhi::BindingSetDesc(), rig.emptyLayout);
 }
@@ -2401,6 +2414,9 @@ void DispatchHalfResUpscaleAndVerify(const SmokeTestEnv &baseEnv,
     cmd->clearTextureFloat(rig.historyPrevTex, nvrhi::AllSubresources, nvrhi::Color(0.0f, 0.0f, 0.0f, 1.0f));
     cmd->clearTextureUInt(rig.halfGodRaysTex, nvrhi::AllSubresources, 0u);
     cmd->clearTextureFloat(rig.dummyFbTex, nvrhi::AllSubresources, nvrhi::Color(0.0f, 0.0f, 0.0f, 0.0f));
+    const float zeroOcc = 0.0f;
+    cmd->writeTexture(rig.dummyOccTex, 0u, 0u, &zeroOcc, sizeof(zeroOcc));
+    cmd->setTextureState(rig.dummyOccTex, nvrhi::AllSubresources, nvrhi::ResourceStates::NonPixelShaderResource);
     cmd->clearTextureFloat(rig.noiseTex, nvrhi::AllSubresources, nvrhi::Color(0.5f, 0.5f, 0.5f, 0.5f));
     cmd->clearTextureFloat(rig.bnTex, nvrhi::AllSubresources, nvrhi::Color(0.5f, 0.5f, 0.5f, 0.5f));
     cmd->writeTexture(rig.depthWorldTex, 0u, 0u, depthBuf.data(), size_t(kW) * sizeof(float));

@@ -173,6 +173,7 @@ bool RhiLightShaftVolumePass::CreateBindingLayouts()
                                    .setUnorderedAccessViewOffset(0));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0));
         desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(1));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(2));
         depthBoundsLayout = device->createBindingLayout(desc);
     }
 
@@ -440,6 +441,8 @@ bool RhiLightShaftVolumePass::CreateTargetBindingSets(uint32_t slotIndex)
     target.depthWorldHandle = 0;
     target.depthWorldWidth = 0;
     target.depthWorldHeight = 0;
+    target.occluderDepthTexture = nullptr;
+    target.occluderDepthHandle = 0;
     target.uniformSet = nullptr;
     target.uniformBuffer = nullptr;
     target.tlasSet = nullptr;
@@ -612,6 +615,8 @@ void RhiLightShaftVolumePass::RetireDepthBoundsResources(Target &target)
     target.depthWorldHandle = 0;
     target.depthWorldWidth = 0;
     target.depthWorldHeight = 0;
+    target.occluderDepthTexture = nullptr;
+    target.occluderDepthHandle = 0;
 }
 
 bool RhiLightShaftVolumePass::PrepareDepthBoundsSet(Target &target,
@@ -629,16 +634,22 @@ bool RhiLightShaftVolumePass::PrepareDepthBoundsSet(Target &target,
         depthBounds.framebuffers->GetImageHandles(FB_IMAGE_INDEX_DEPTH_WORLD, frameIndex, resolutionState);
     const uint64_t imageHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
     const uint64_t imageView = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
+    nvrhi::ITexture *pEffectiveOccluder =
+        depthBounds.occluderDepth != nullptr ? depthBounds.occluderDepth : dummyOccluderDepthTexture.Get();
     if (imageHandle == 0 || extent.width != depthBounds.renderWidth ||
-        extent.height != depthBounds.renderHeight)
+        extent.height != depthBounds.renderHeight || pEffectiveOccluder == nullptr)
     {
         return false;
     }
 
+    const uint64_t occluderHandle =
+        pEffectiveOccluder->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
     const bool ready = target.depthWorldHandle == imageHandle &&
                        target.depthWorldWidth == extent.width &&
                        target.depthWorldHeight == extent.height &&
                        target.depthWorldTexture != nullptr &&
+                       target.occluderDepthTexture == pEffectiveOccluder &&
+                       target.occluderDepthHandle == occluderHandle &&
                        target.depthBoundsSet != nullptr;
     if (ready)
     {
@@ -661,6 +672,7 @@ bool RhiLightShaftVolumePass::PrepareDepthBoundsSet(Target &target,
     setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
         1, target.depthBoundsTexture, nvrhi::Format::R32_FLOAT, nvrhi::TextureSubresourceSet(),
         nvrhi::TextureDimension::Texture2D));
+    setDesc.addItem(nvrhi::BindingSetItem::Texture_SRV(2, pEffectiveOccluder));
     target.depthBoundsSet = device->createBindingSet(setDesc, depthBoundsLayout);
     if (target.depthBoundsSet == nullptr)
     {
@@ -671,6 +683,8 @@ bool RhiLightShaftVolumePass::PrepareDepthBoundsSet(Target &target,
     target.depthWorldHandle = imageHandle;
     target.depthWorldWidth = extent.width;
     target.depthWorldHeight = extent.height;
+    target.occluderDepthTexture = pEffectiveOccluder;
+    target.occluderDepthHandle = occluderHandle;
     return true;
 }
 
@@ -723,6 +737,30 @@ void RhiLightShaftVolumePass::EnsureDummySmokeResources(nvrhi::ICommandList *pCo
         rhi::writeBuffer(pCommandList, dummySmokeLitBuffer, &zeroLit, sizeof(zeroLit));
         pCommandList->writeTexture(dummySmokeNoise3D, 0, 0, zeroTexel, 4, 4);
         dummySmokeCleared = true;
+    }
+
+    if (dummyOccluderDepthTexture == nullptr)
+    {
+        nvrhi::TextureDesc desc;
+        desc.dimension = nvrhi::TextureDimension::Texture2D;
+        desc.format = nvrhi::Format::R32_FLOAT;
+        desc.width = 1;
+        desc.height = 1;
+        desc.mipLevels = 1;
+        desc.isUAV = false;
+        desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+        desc.keepInitialState = true;
+        dummyOccluderDepthTexture = rhi::createTexture(
+            device, desc, "RhiLightShaftVolumePass dummy occluderDepth");
+    }
+
+    if (!dummyOccluderDepthCleared && pCommandList != nullptr && dummyOccluderDepthTexture != nullptr)
+    {
+        const float zero = 0.0f;
+        pCommandList->writeTexture(dummyOccluderDepthTexture, 0, 0, &zero, sizeof(zero));
+        pCommandList->setTextureState(dummyOccluderDepthTexture, nvrhi::AllSubresources,
+                                      nvrhi::ResourceStates::NonPixelShaderResource);
+        dummyOccluderDepthCleared = true;
     }
 }
 

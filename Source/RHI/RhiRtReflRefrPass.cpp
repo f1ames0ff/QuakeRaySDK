@@ -81,13 +81,15 @@ constexpr uint32_t SET_VOLUMETRIC = 10;
 constexpr uint32_t SET_RAY_STATS = 11;
 constexpr uint32_t SET_SURFACE_STAINS = 12;
 constexpr uint32_t SET_LIQUID_WAVES = 13;
-constexpr uint32_t PIPELINE_SET_COUNT = 14;
+constexpr uint32_t SET_OCCLUDER_DEPTH = 14;
+constexpr uint32_t PIPELINE_SET_COUNT = 15;
 
 static_assert(SET_TLAS == 0 && SET_FRAMEBUFFERS == 1 && SET_GLOBAL_UNIFORM == 2 &&
               SET_VERTEX_DATA == 3 && SET_TEXTURES == 4 && SET_RANDOM == 5 &&
               SET_LIGHT_SOURCES == 6 && SET_CUBEMAPS == 7 && SET_RENDER_CUBEMAP == 8 &&
               SET_PORTALS == 9 && SET_VOLUMETRIC == 10 && SET_RAY_STATS == 11 &&
-              SET_SURFACE_STAINS == 12 && SET_LIQUID_WAVES == 13 && PIPELINE_SET_COUNT == 14,
+              SET_SURFACE_STAINS == 12 && SET_LIQUID_WAVES == 13 &&
+              SET_OCCLUDER_DEPTH == 14 && PIPELINE_SET_COUNT == 15,
               "the RT set order is frozen by the engine's RT shaders");
 
 // The 24 images `RtQ2ReflectRefract.rgen` references AFTER stream S1's fix: the 23 storage images
@@ -380,7 +382,9 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
         primaryPass->GetTlasLayout() == nullptr || primaryPass->GetUniformLayout() == nullptr ||
         primaryPass->GetVertexDataLayout() == nullptr || primaryPass->GetHoleLayout() == nullptr ||
         primaryPass->GetHoleSet() == nullptr || primaryPass->GetRayStatsLayout() == nullptr ||
-        primaryPass->GetRayStatsSet(0) == nullptr)
+        primaryPass->GetRayStatsSet(0) == nullptr ||
+        primaryPass->GetOccluderDepthLayout() == nullptr ||
+        primaryPass->GetOccluderDepthSet(0) == nullptr)
     {
         LogMessage(print, "Warning: RHI: the reflect/refract RT pass needs the created primary RT pass for its shared set layouts");
         return false;
@@ -1030,6 +1034,7 @@ void RhiRtReflRefrPass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(primaryPass->GetRayStatsSet(frameIndex)); // 11
     state.addBindingSet(surfaceStainBinding.GetSet());    // 12
     state.addBindingSet(liquidWaveBinding.GetSet(liquidWaveActiveAtlas)); // 13
+    state.addBindingSet(primaryPass->GetOccluderDepthSet(frameIndex)); // 14
 
     pCommandList->setRayTracingState(state);
 
@@ -1647,6 +1652,7 @@ bool RhiRtReflRefrPass::CreateRtPipeline()
     desc.addBindingLayout(primaryPass->GetRayStatsLayout());   // 11
     desc.addBindingLayout(surfaceStainBinding.GetLayout());    // 12
     desc.addBindingLayout(liquidWaveBinding.GetLayout());      // 13
+    desc.addBindingLayout(primaryPass->GetOccluderDepthLayout()); // 14
 
     desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
     desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);

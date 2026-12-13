@@ -284,20 +284,35 @@ struct FrameSample
 
 struct OverlayUploadSpec
 {
+    bool lookPlusZ = false;
+    float camX = 0.0f;
+
     bool uploadDepthOnlySky = false;
     bool backFacingSky = false;
     bool uploadSpriteBehind = false;
+    float spriteBehindX = 0.0f;
+    float spriteBehindHalfWidth = 2.0f;
     bool uploadSpriteInFront = false;
     bool uploadParticleBehind = false;
+
+    bool uploadGpuParticlesBehind = false;
+    float gpuParticlesBehindX = 0.0f;
+    float gpuParticlesBehindBoxX = 0.0f;
+    bool uploadGpuParticlesInFront = false;
+
+    bool uploadVolSmokeBehind = false;
+    float volSmokeBehindX = 0.0f;
+    bool uploadVolSmokeBehindWide = false;
+    bool uploadVolSmokeInFront = false;
 };
 
-void MakeQuadVertices(float halfSize, float z, QrVertex out[4])
+void MakeRectQuadVertices(float xMin, float xMax, float yMin, float yMax, float z, QrVertex out[4])
 {
     const float coords[4][2] = {
-        { -halfSize, -halfSize },
-        { +halfSize, -halfSize },
-        { +halfSize, +halfSize },
-        { -halfSize, +halfSize },
+        { xMin, yMin },
+        { xMax, yMin },
+        { xMax, yMax },
+        { xMin, yMax },
     };
     const float uvs[4][2] = {
         { 0.0f, 0.0f },
@@ -316,6 +331,11 @@ void MakeQuadVertices(float halfSize, float z, QrVertex out[4])
         out[i].texCoord[1] = uvs[i][1];
         out[i].packedColor = 0xFFFFFFFFu;
     }
+}
+
+void MakeQuadVertices(float halfSize, float z, QrVertex out[4])
+{
+    MakeRectQuadVertices(-halfSize, +halfSize, -halfSize, +halfSize, z, out);
 }
 
 QrTransform MakeIdentityTransform()
@@ -457,13 +477,24 @@ public:
             return false;
         }
 
+        if (!Check(qrSetSmokeRenderMode(m_instance, QR_SMOKE_RENDER_MODE_VOLUMETRIC),
+                   "set volumetric smoke mode"))
+        {
+            return false;
+        }
+
         return CreateMaterials() && UploadStaticScene();
     }
 
-    bool RunCase(const OverlayUploadSpec &spec, FrameSample &outSample)
+    bool RunCase(const OverlayUploadSpec &spec, FrameSample &outSample, bool resetGpu = true)
     {
         DrawFrameBundle bundle;
-        InitDrawFrameBundle(bundle);
+        InitDrawFrameBundle(bundle, spec);
+
+        if (resetGpu && !Check(qrResetGpuParticles(m_instance), "reset gpu particles"))
+        {
+            return false;
+        }
 
         uint64_t requestId = 0;
         bool requested = false;
@@ -489,13 +520,17 @@ public:
                 m_sized = true;
             }
 
-            // Pump 1 warmup frame before requesting readback so any previous frame's state is settled.
-            if (frame >= 1 && !requested && !TryRequestReadback(requestId, requested))
+            bundle.draw.currentTime = m_simTime;
+            m_simTime += 0.016;
+
+            // Pump warmup frames so GPU particle simulation and previous state settle before readback.
+            if (frame >= 2 && !requested && !TryRequestReadback(requestId, requested))
             {
                 return false;
             }
 
-            if (!UploadFrameOverlays(spec) || !Check(qrDrawFrame(m_instance, &bundle.draw), "draw frame"))
+            if (!UploadFrameOverlays(spec, resetGpu && frame == 0) ||
+                !Check(qrDrawFrame(m_instance, &bundle.draw), "draw frame"))
             {
                 return false;
             }
@@ -659,7 +694,7 @@ private:
         QrDrawFrameInfo draw = {};
     };
 
-    void InitDrawFrameBundle(DrawFrameBundle &bundle) const
+    void InitDrawFrameBundle(DrawFrameBundle &bundle, const OverlayUploadSpec &spec) const
     {
         bundle.res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
         bundle.res.sharpenTechnique = QR_RENDER_SHARPEN_TECHNIQUE_NONE;
@@ -709,12 +744,12 @@ private:
         bundle.illum.denoiserEnabled = QR_FALSE;
         bundle.illum.q2DepthGradMode = 1u;
 
-        // Identity right-handed view: camera at (0,0,0), +X right, +Y up, looking along -Z.
+        // Right-handed view: camX=0 looking -Z by default, or rotated 180 deg around Y to look +Z.
         const float identityView[16] = {
-            1.0f, 0.0f, 0.0f, 0.0f,
+            spec.lookPlusZ ? -1.0f : 1.0f, 0.0f, 0.0f, 0.0f,
             0.0f, 1.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 1.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 1.0f,
+            0.0f, 0.0f, spec.lookPlusZ ? -1.0f : 1.0f, 0.0f,
+            spec.lookPlusZ ? spec.camX : -spec.camX, 0.0f, 0.0f, 1.0f,
         };
 
         std::memcpy(bundle.draw.view, identityView, sizeof(identityView));
@@ -926,7 +961,7 @@ private:
         }
 
         QrVertex wallVerts[4] = {};
-        MakeQuadVertices(15.0f, -15.0f, wallVerts);
+        MakeRectQuadVertices(-15.0f, -3.1f, -15.0f, +15.0f, -15.0f, wallVerts);
 
         QrGeometryUploadInfo wallGeom = {};
         wallGeom.uniqueID = 101;
@@ -963,7 +998,111 @@ private:
                      "upload cluster sky visibility");
     }
 
-    bool UploadFrameOverlays(const OverlayUploadSpec &spec)
+    bool UploadFrameSprite(float xCenter, float halfWidth, float z, const uint32_t indices[6],
+                           const char *label)
+    {
+        QrVertex verts[4] = {};
+        MakeRectQuadVertices(xCenter - halfWidth, xCenter + halfWidth, -2.0f, +2.0f, z, verts);
+
+        QrRasterizedGeometryUploadInfo sprite = {};
+        sprite.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+        sprite.vertexCount = 4;
+        sprite.pVertices = verts;
+        sprite.indexCount = 6;
+        sprite.pIndices = indices;
+        sprite.transform = MakeIdentityTransform();
+        sprite.color = { 1.0f, 1.0f, 1.0f, 1.0f };
+        sprite.material = m_redMaterial;
+        sprite.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
+        return Check(qrUploadRasterizedGeometry(m_instance, &sprite, nullptr, nullptr), label);
+    }
+
+    bool UploadVolSmokeQuad(float xCenter, float z, bool wide)
+    {
+        QrVertex verts[4] = {};
+        const std::array<float, 4> posX = wide
+            ? std::array<float, 4>{ 1.0f, 2.2f, 3.4f, 4.5f }
+            : std::array<float, 4>{ xCenter - 0.3f, xCenter + 0.3f, xCenter, xCenter };
+        const std::array<float, 4> posY = wide
+            ? std::array<float, 4>{ 0.0f, 0.1f, -0.1f, 0.0f }
+            : std::array<float, 4>{ -0.25f, -0.25f, +0.25f, 0.0f };
+        for (int i = 0; i < 4; i++)
+        {
+            verts[i].position[0] = posX[i];
+            verts[i].position[1] = posY[i];
+            verts[i].position[2] = z;
+            verts[i].normal[0] = 0.25f;
+            verts[i].normal[1] = 1.6f;
+            verts[i].normal[2] = float(i + 1);
+            verts[i].texCoordLayer1[0] = 0.95f;
+            verts[i].texCoordLayer1[1] = 5.0f;
+            verts[i].packedColor = 0xFF0808FFu;
+            verts[i].cluster = 0xFFFFFFFFu;
+        }
+
+        const uint32_t indices[6] = { 0, 1, 2, 0, 2, 3 };
+        QrRasterizedGeometryUploadInfo smoke = {};
+        smoke.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+        smoke.vertexCount = 4;
+        smoke.pVertices = verts;
+        smoke.indexCount = 6;
+        smoke.pIndices = indices;
+        smoke.transform = MakeIdentityTransform();
+        smoke.color = { 1.0f, 1.0f, 1.0f, 1.0f };
+        smoke.material = QR_NO_MATERIAL;
+        smoke.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_SMOKE |
+                              QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                              QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
+        smoke.smokeNoise = { { 0.45f, 0.90f, 1.80f, 0.80f } };
+        smoke.smokeLook = { { 0.35f, 0.30f, 1.50f, 1.15f } };
+        if (!Check(qrUploadRasterizedGeometry(m_instance, &smoke, nullptr, nullptr),
+                   "upload volumetric smoke"))
+        {
+            return false;
+        }
+
+        const std::array<float, 2> lightXs = wide
+            ? std::array<float, 2>{ 1.0f, 4.5f }
+            : std::array<float, 2>{ xCenter, xCenter };
+        const int lightCount = wide ? 2 : 1;
+        for (int i = 0; i < lightCount; i++)
+        {
+            QrSphericalLightUploadInfo light = {};
+            light.uniqueID = uint64_t(201 + i);
+            light.color = { 45.0f, 45.0f, 45.0f };
+            light.position = { lightXs[i], 1.2f, z + 1.2f };
+            light.radius = 0.5f;
+            if (!Check(qrUploadSphericalLight(m_instance, &light), "upload smoke fill light"))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool SpawnRedGpuBurst(float xCenter, float z, float boxHalfX, uint32_t count)
+    {
+        QrParticleBurstInfo burst = {};
+        burst.origin = { xCenter, 0.0f, z };
+        burst.direction = { 0.0f, 0.0f, 1.0f };
+        burst.count = count;
+        burst.sizeStartMin = 2.0f;
+        burst.sizeStartMax = 2.0f;
+        burst.sizeEndScale = 1.0f;
+        burst.lifetimeMin = 10.0f;
+        burst.lifetimeMax = 10.0f;
+        burst.colorStart = { 1.0f, 0.02f, 0.02f, 1.0f };
+        burst.colorEnd = { 1.0f, 0.02f, 0.02f, 1.0f };
+        burst.emission = 6.0f;
+        burst.coreColorPreserve = 1.0f;
+        burst.material = QR_NO_MATERIAL;
+        burst.renderMode = QR_GPU_PARTICLE_RENDER_BILLBOARD;
+        burst.flags = QR_GPU_PARTICLE_FLAG_SELF_LIT_BIT;
+        burst.spawnBoxHalfExtents = { boxHalfX, 0.35f, 0.1f };
+        return Check(qrSpawnParticleBurst(m_instance, &burst), "spawn red gpu burst");
+    }
+
+    bool UploadFrameOverlays(const OverlayUploadSpec &spec, bool spawnGpuBurst)
     {
         QrDirectionalLightUploadInfo sun = {};
         sun.uniqueID = 200;
@@ -975,30 +1114,17 @@ private:
             return false;
         }
 
-        const uint32_t frontIndices[6] = { 0, 1, 2, 0, 2, 3 };
-        const uint32_t backIndices[6] = { 0, 2, 1, 0, 3, 2 };
-        const QrTransform identity = MakeIdentityTransform();
+        const uint32_t ccwIndices[6] = { 0, 1, 2, 0, 2, 3 };
+        const uint32_t cwIndices[6] = { 0, 2, 1, 0, 3, 2 };
+        const uint32_t *frontIndices = spec.lookPlusZ ? cwIndices : ccwIndices;
+        const uint32_t *backIndices = spec.lookPlusZ ? ccwIndices : cwIndices;
+        const float dirSign = spec.lookPlusZ ? +1.0f : -1.0f;
 
-        if (spec.uploadSpriteBehind)
+        if (spec.uploadSpriteBehind &&
+            !UploadFrameSprite(spec.spriteBehindX, spec.spriteBehindHalfWidth,
+                               10.0f * dirSign, frontIndices, "upload behind sprite"))
         {
-            QrVertex verts[4] = {};
-            MakeQuadVertices(2.0f, -10.0f, verts);
-
-            QrRasterizedGeometryUploadInfo sprite = {};
-            sprite.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
-            sprite.vertexCount = 4;
-            sprite.pVertices = verts;
-            sprite.indexCount = 6;
-            sprite.pIndices = frontIndices;
-            sprite.transform = identity;
-            sprite.color = { 1.0f, 1.0f, 1.0f, 1.0f };
-            sprite.material = m_redMaterial;
-            sprite.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
-            if (!Check(qrUploadRasterizedGeometry(m_instance, &sprite, nullptr, nullptr),
-                       "upload behind sprite"))
-            {
-                return false;
-            }
+            return false;
         }
 
         if (spec.uploadParticleBehind)
@@ -1006,7 +1132,7 @@ private:
             QrParticlePoint point = {};
             point.position[0] = -1.5f;
             point.position[1] = -1.5f;
-            point.position[2] = -10.0f;
+            point.position[2] = 10.0f * dirSign;
             point.packedColor = 0xFFFFFFFFu;
             point.size = 4.0f;
             point.cluster = 0xFFFFFFFFu;
@@ -1028,33 +1154,46 @@ private:
             }
         }
 
-        if (spec.uploadSpriteInFront)
+        if (spawnGpuBurst && spec.uploadGpuParticlesBehind)
         {
-            QrVertex verts[4] = {};
-            MakeQuadVertices(1.5f, -2.0f, verts);
-
-            QrRasterizedGeometryUploadInfo sprite = {};
-            sprite.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
-            sprite.vertexCount = 4;
-            sprite.pVertices = verts;
-            sprite.indexCount = 6;
-            sprite.pIndices = frontIndices;
-            sprite.transform = identity;
-            sprite.color = { 1.0f, 1.0f, 1.0f, 1.0f };
-            sprite.material = m_redMaterial;
-            sprite.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST;
-            if (!Check(qrUploadRasterizedGeometry(m_instance, &sprite, nullptr, nullptr),
-                       "upload front sprite"))
+            const float boxX = spec.gpuParticlesBehindBoxX;
+            const uint32_t count = (boxX > 0.0f) ? 64u : 16u;
+            if (!SpawnRedGpuBurst(spec.gpuParticlesBehindX, 10.0f * dirSign, boxX, count))
             {
                 return false;
             }
+        }
+
+        if (spawnGpuBurst && spec.uploadGpuParticlesInFront &&
+            !SpawnRedGpuBurst(0.0f, 2.5f * dirSign, 0.0f, 16u))
+        {
+            return false;
+        }
+
+        if (spec.uploadVolSmokeBehind &&
+            !UploadVolSmokeQuad(spec.volSmokeBehindX, 10.0f * dirSign,
+                                spec.uploadVolSmokeBehindWide))
+        {
+            return false;
+        }
+
+        if (spec.uploadVolSmokeInFront &&
+            !UploadVolSmokeQuad(0.0f, 2.5f * dirSign, false))
+        {
+            return false;
+        }
+
+        if (spec.uploadSpriteInFront &&
+            !UploadFrameSprite(0.0f, 1.5f, 2.0f * dirSign, frontIndices, "upload front sprite"))
+        {
+            return false;
         }
 
         // Upload the depth-only sky occluder AFTER visible overlays to also verify pass ordering.
         if (spec.uploadDepthOnlySky)
         {
             QrVertex skyVerts[4] = {};
-            MakeQuadVertices(3.0f, -5.0f, skyVerts);
+            MakeQuadVertices(3.0f, 5.0f * dirSign, skyVerts);
 
             QrRasterizedGeometryUploadInfo skyOcc = {};
             skyOcc.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
@@ -1062,7 +1201,7 @@ private:
             skyOcc.pVertices = skyVerts;
             skyOcc.indexCount = 6;
             skyOcc.pIndices = spec.backFacingSky ? backIndices : frontIndices;
-            skyOcc.transform = identity;
+            skyOcc.transform = MakeIdentityTransform();
             skyOcc.color = { 1.0f, 1.0f, 1.0f, 1.0f };
             skyOcc.material = QR_NO_MATERIAL;
             skyOcc.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
@@ -1196,6 +1335,7 @@ private:
     nvrhi::StagingTextureHandle m_depthStaging;
     uint32_t m_depthStagingWidth = 0;
     uint32_t m_depthStagingHeight = 0;
+    double m_simTime = 1.0;
 
     std::atomic<uint32_t> m_validationErrors{ 0 };
 };
@@ -1252,19 +1392,20 @@ bool VerifyPureSkyBaseline(SkyOccluderHarness &harness, FrameSample &outPureSky)
 }
 
 bool VerifyVisibleRedCase(SkyOccluderHarness &harness, const OverlayUploadSpec &spec,
-                          const FrameSample &pureSky, const char *label, FrameSample &outSample)
+                          const FrameSample &pureSky, const char *label, FrameSample &outSample,
+                          float minRedDelta = 40.0f, bool resetGpu = true)
 {
-    if (!harness.RunCase(spec, outSample))
+    if (!harness.RunCase(spec, outSample, resetGpu))
     {
         return false;
     }
 
     if (!CheckDepthIsSkyNdc(outSample, label) ||
-        outSample.centerMeanRgb[0] <= pureSky.centerMeanRgb[0] + 40.0f)
+        outSample.centerMeanRgb[0] <= pureSky.centerMeanRgb[0] + minRedDelta)
     {
-        std::fprintf(stderr, "%s failed: RGB=(%.1f, %.1f, %.1f)\n", label,
+        std::fprintf(stderr, "%s failed: RGB=(%.1f, %.1f, %.1f), pureSkyR=%.1f\n", label,
                      outSample.centerMeanRgb[0], outSample.centerMeanRgb[1],
-                     outSample.centerMeanRgb[2]);
+                     outSample.centerMeanRgb[2], pureSky.centerMeanRgb[0]);
         return false;
     }
 
@@ -1272,14 +1413,15 @@ bool VerifyVisibleRedCase(SkyOccluderHarness &harness, const OverlayUploadSpec &
 }
 
 bool VerifyMatchesSkyCase(SkyOccluderHarness &harness, const OverlayUploadSpec &spec,
-                          const FrameSample &pureSky, const char *label, FrameSample &outSample)
+                          const FrameSample &pureSky, const char *label, FrameSample &outSample,
+                          float maxDelta = 2.0f, bool resetGpu = true)
 {
-    if (!harness.RunCase(spec, outSample))
+    if (!harness.RunCase(spec, outSample, resetGpu))
     {
         return false;
     }
 
-    if (!CheckDepthIsSkyNdc(outSample, label) || !MatchesColor(outSample, pureSky, 2.0f))
+    if (!CheckDepthIsSkyNdc(outSample, label) || !MatchesColor(outSample, pureSky, maxDelta))
     {
         std::fprintf(stderr, "%s failed: got RGB=(%.1f, %.1f, %.1f), pureSky=(%.1f, %.1f, %.1f)\n",
                      label, outSample.centerMeanRgb[0], outSample.centerMeanRgb[1],
@@ -1291,11 +1433,61 @@ bool VerifyMatchesSkyCase(SkyOccluderHarness &harness, const OverlayUploadSpec &
     return true;
 }
 
+bool VerifyOpenVoidSkyBaseline(SkyOccluderHarness &harness, FrameSample &outOpenSky)
+{
+    if (!harness.RunCase({ .lookPlusZ = true }, outOpenSky))
+    {
+        return false;
+    }
+
+    if (!CheckDepthIsSkyNdc(outOpenSky, "Case D0 (open void sky)") ||
+        outOpenSky.centerMeanRgb[2] <= outOpenSky.centerMeanRgb[0] + 15.0f ||
+        outOpenSky.centerMeanRgb[2] <= outOpenSky.centerMeanRgb[1] + 10.0f)
+    {
+        std::fprintf(stderr, "Case D0 (open void sky) failed: RGB=(%.1f, %.1f, %.1f)\n",
+                     outOpenSky.centerMeanRgb[0], outOpenSky.centerMeanRgb[1],
+                     outOpenSky.centerMeanRgb[2]);
+        return false;
+    }
+    return true;
+}
+
+bool VerifyDynamicSkyPan(SkyOccluderHarness &harness, const FrameSample &pureSky)
+{
+    OverlayUploadSpec panHidden = {
+        .camX = 1.0f,
+        .uploadSpriteBehind = true,
+        .spriteBehindX = 2.75f,
+        .spriteBehindHalfWidth = 3.5f,
+        .uploadGpuParticlesBehind = true,
+        .gpuParticlesBehindX = 2.75f,
+        .gpuParticlesBehindBoxX = 2.2f,
+        .uploadVolSmokeBehind = true,
+        .uploadVolSmokeBehindWide = true,
+    };
+    OverlayUploadSpec panExposed = panHidden;
+    panExposed.camX = 4.5f;
+
+    FrameSample pan0, pan1, pan2;
+    return VerifyMatchesSkyCase(harness, panHidden, pureSky,
+                                "Case R7a (pan camX=1.0 behind sky quad)", pan0, 3.0f, true) &&
+           VerifyVisibleRedCase(harness, panExposed, pureSky,
+                                "Case R7b (pan camX=4.5 past sky edge)", pan1, 40.0f, false) &&
+           VerifyMatchesSkyCase(harness, panHidden, pureSky,
+                                "Case R7c (pan back camX=1.0 behind sky quad)", pan2, 3.0f, false);
+}
+
 struct SkyOccluderResults
 {
     FrameSample pureSky = {};
+    FrameSample openVoidSky = {};
+    FrameSample rtOccludedSprite = {};
+    FrameSample rtOccludedLegacyParticle = {};
+    FrameSample rtOccludedGpuParticles = {};
+    FrameSample rtFrontGpuParticles = {};
+    FrameSample rtOccludedVolSmoke = {};
+    FrameSample rtFrontVolSmoke = {};
     FrameSample spriteRepro = {};
-    FrameSample particleRepro = {};
     FrameSample occludedBehind = {};
     FrameSample visibleInFront = {};
     FrameSample backFacingSky = {};
@@ -1305,32 +1497,56 @@ struct SkyOccluderResults
 bool RunAllVerificationCases(SkyOccluderHarness &harness, SkyOccluderResults &results)
 {
     return VerifyPureSkyBaseline(harness, results.pureSky) &&
-           VerifyVisibleRedCase(harness, { .uploadSpriteBehind = true }, results.pureSky,
-                                "Case 1A (sprite repro)", results.spriteRepro) &&
-           VerifyVisibleRedCase(harness, { .uploadParticleBehind = true }, results.pureSky,
-                                "Case 1B (particle repro)", results.particleRepro) &&
+           // Part 1: Automatic RT TLAS sky-brush occlusion (no host DEPTH_ONLY).
+           VerifyMatchesSkyCase(harness, { .uploadSpriteBehind = true }, results.pureSky,
+                                "Case R1 (RT sky occludes sprite)", results.rtOccludedSprite) &&
+           VerifyMatchesSkyCase(harness, { .uploadParticleBehind = true }, results.pureSky,
+                                "Case R2 (RT sky occludes legacy particle)",
+                                results.rtOccludedLegacyParticle) &&
+           VerifyMatchesSkyCase(harness, { .uploadGpuParticlesBehind = true }, results.pureSky,
+                                "Case R3 (RT sky occludes GPU particles)",
+                                results.rtOccludedGpuParticles) &&
+           VerifyVisibleRedCase(harness, { .uploadGpuParticlesInFront = true }, results.pureSky,
+                                "Case R4 (GPU particles in front of RT sky)",
+                                results.rtFrontGpuParticles, 40.0f) &&
+           VerifyMatchesSkyCase(harness, { .uploadVolSmokeBehind = true }, results.pureSky,
+                                "Case R5 (RT sky occludes volumetric smoke)",
+                                results.rtOccludedVolSmoke, 3.0f) &&
+           VerifyVisibleRedCase(harness, { .uploadVolSmokeInFront = true }, results.pureSky,
+                                "Case R6 (volumetric smoke in front of RT sky)",
+                                results.rtFrontVolSmoke, 20.0f) &&
+           VerifyDynamicSkyPan(harness, results.pureSky) &&
+           // Part 2: Host DEPTH_ONLY occluder contract looking into open void sky (+Z).
+           VerifyOpenVoidSkyBaseline(harness, results.openVoidSky) &&
+           VerifyVisibleRedCase(harness, { .lookPlusZ = true, .uploadSpriteBehind = true },
+                                results.openVoidSky, "Case D1 (open sky sprite repro)",
+                                results.spriteRepro) &&
            VerifyMatchesSkyCase(harness,
-                                { .uploadDepthOnlySky = true,
+                                { .lookPlusZ = true,
+                                  .uploadDepthOnlySky = true,
                                   .backFacingSky = false,
                                   .uploadSpriteBehind = true,
                                   .uploadParticleBehind = true },
-                                results.pureSky, "Case 2 (occluded behind sky)",
+                                results.openVoidSky, "Case D2 (DEPTH_ONLY occluded behind)",
                                 results.occludedBehind) &&
            VerifyVisibleRedCase(harness,
-                                { .uploadDepthOnlySky = true,
+                                { .lookPlusZ = true,
+                                  .uploadDepthOnlySky = true,
                                   .backFacingSky = false,
                                   .uploadSpriteInFront = true },
-                                results.pureSky, "Case 3 (in front of sky)",
+                                results.openVoidSky, "Case D3 (DEPTH_ONLY in front of sky)",
                                 results.visibleInFront) &&
            VerifyVisibleRedCase(harness,
-                                { .uploadDepthOnlySky = true,
+                                { .lookPlusZ = true,
+                                  .uploadDepthOnlySky = true,
                                   .backFacingSky = true,
                                   .uploadSpriteBehind = true,
                                   .uploadParticleBehind = true },
-                                results.pureSky, "Case 4 (back-facing sky)",
+                                results.openVoidSky, "Case D4 (DEPTH_ONLY back-facing sky)",
                                 results.backFacingSky) &&
-           VerifyMatchesSkyCase(harness, { .uploadDepthOnlySky = true }, results.pureSky,
-                                "Case 5 (depth-only empty overlay)", results.depthOnlyEmpty) &&
+           VerifyMatchesSkyCase(harness, { .lookPlusZ = true, .uploadDepthOnlySky = true },
+                                results.openVoidSky, "Case D5 (DEPTH_ONLY empty overlay)",
+                                results.depthOnlyEmpty) &&
            harness.VerifyApiRejections();
 }
 
@@ -1388,17 +1604,24 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    std::printf("SkyOccluderGpu passed: pureSky=(%.1f,%.1f,%.1f) repro=(%.1f,%.1f,%.1f) "
-                "occluded=(%.1f,%.1f,%.1f) front=(%.1f,%.1f,%.1f) backface=(%.1f,%.1f,%.1f) "
-                "depthNdc=%.6f validationErrors=0\n",
+    std::printf("SkyOccluderGpu passed: pureSky=(%.1f,%.1f,%.1f) rtOccGpu=(%.1f,%.1f,%.1f) "
+                "rtFrontGpu=(%.1f,%.1f,%.1f) rtOccSmoke=(%.1f,%.1f,%.1f) rtFrontSmoke=(%.1f,%.1f,%.1f) "
+                "depthOnlyOcc=(%.1f,%.1f,%.1f) depthNdc=%.6f validationErrors=0\n",
                 results.pureSky.centerMeanRgb[0], results.pureSky.centerMeanRgb[1],
-                results.pureSky.centerMeanRgb[2], results.spriteRepro.centerMeanRgb[0],
-                results.spriteRepro.centerMeanRgb[1], results.spriteRepro.centerMeanRgb[2],
+                results.pureSky.centerMeanRgb[2], results.rtOccludedGpuParticles.centerMeanRgb[0],
+                results.rtOccludedGpuParticles.centerMeanRgb[1],
+                results.rtOccludedGpuParticles.centerMeanRgb[2],
+                results.rtFrontGpuParticles.centerMeanRgb[0],
+                results.rtFrontGpuParticles.centerMeanRgb[1],
+                results.rtFrontGpuParticles.centerMeanRgb[2],
+                results.rtOccludedVolSmoke.centerMeanRgb[0],
+                results.rtOccludedVolSmoke.centerMeanRgb[1],
+                results.rtOccludedVolSmoke.centerMeanRgb[2],
+                results.rtFrontVolSmoke.centerMeanRgb[0],
+                results.rtFrontVolSmoke.centerMeanRgb[1],
+                results.rtFrontVolSmoke.centerMeanRgb[2],
                 results.occludedBehind.centerMeanRgb[0], results.occludedBehind.centerMeanRgb[1],
-                results.occludedBehind.centerMeanRgb[2], results.visibleInFront.centerMeanRgb[0],
-                results.visibleInFront.centerMeanRgb[1], results.visibleInFront.centerMeanRgb[2],
-                results.backFacingSky.centerMeanRgb[0], results.backFacingSky.centerMeanRgb[1],
-                results.backFacingSky.centerMeanRgb[2],
+                results.occludedBehind.centerMeanRgb[2],
                 results.occludedBehind.centerMeanDepthNdc);
     return 0;
 }

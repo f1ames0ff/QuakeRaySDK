@@ -318,6 +318,7 @@ public:
         nvrhi::ICommandList *pCommandList = nullptr;
         uint32_t frameIndex = 0;
         const Framebuffers *pFramebuffers = nullptr;
+        nvrhi::ITexture *pOccluderDepth = nullptr;
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t upscaledWidth = 0;

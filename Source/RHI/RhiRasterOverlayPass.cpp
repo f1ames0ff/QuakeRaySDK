@@ -512,6 +512,9 @@ RhiRasterOverlayPass::~RhiRasterOverlayPass()
         target.uniformSet = nullptr;
         target.tonemappingSet = nullptr;
         target.depthCopySet = nullptr;
+        target.depthCopyOccluderSet = nullptr;
+        target.depthCopyOccluderTexture = nullptr;
+        target.depthCopyOccluderNativeHandle = 0;
         target.framebuffersSet = nullptr;
         target.smokeFramebuffersSet = nullptr;
         target.smokeTlasSet = nullptr;
@@ -519,10 +522,17 @@ RhiRasterOverlayPass::~RhiRasterOverlayPass()
         target.valid = false;
     }
 
+    for (nvrhi::ITexture *&texture : occluderDepthTextures)
+    {
+        texture = nullptr;
+    }
+    dummyOccluderDepthTexture = nullptr;
+    dummyOccluderDepthInitialized = false;
     worldFramebuffersLayout = nullptr;
     worldPushConstantLayout = nullptr;
     worldTonemappingLayout = nullptr;
     worldUniformLayout = nullptr;
+    depthCopyOccluderLayout = nullptr;
     depthCopyLayout = nullptr;
     worldHoleSet = nullptr;
     smokeTlasLayout = nullptr;
@@ -875,6 +885,14 @@ bool RhiRasterOverlayPass::Create(nvrhi::IDevice *pDevice,
 
         depthCopyLayout = rhi::createBindingLayout(device, layoutItems, "RhiRasterOverlay depth copy (DEPTH_NDC SRV)", &offsets);
     }
+    {
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::Pixel;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setShaderResourceOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_SRV(0));
+
+        depthCopyOccluderLayout = device->createBindingLayout(desc);
+    }
 
     // The smoke pipeline's own layouts 3..5 (sets 0..2 are the world pipeline's layouts, bound
     // identically). Set 3 is the world pass's hole idea with the smoke push range; the framebuffers
@@ -943,10 +961,28 @@ bool RhiRasterOverlayPass::Create(nvrhi::IDevice *pDevice,
 
     if (worldUniformLayout == nullptr || worldTonemappingLayout == nullptr ||
         worldPushConstantLayout == nullptr || worldFramebuffersLayout == nullptr ||
-        depthCopyLayout == nullptr)
+        depthCopyLayout == nullptr || depthCopyOccluderLayout == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create a raster overlay pipeline layout");
         return false;
+    }
+
+    {
+        nvrhi::TextureDesc occDesc;
+        occDesc.dimension = nvrhi::TextureDimension::Texture2D;
+        occDesc.width = 1;
+        occDesc.height = 1;
+        occDesc.format = nvrhi::Format::R32_FLOAT;
+        occDesc.isShaderResource = true;
+        occDesc.initialState = nvrhi::ResourceStates::ShaderResource;
+        occDesc.keepInitialState = true;
+        occDesc.debugName = "RhiRasterOverlay_DummyOccluderDepth";
+        dummyOccluderDepthTexture = rhi::createTexture(device, occDesc, occDesc.debugName);
+        if (dummyOccluderDepthTexture == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the raster overlay dummy occluder depth texture");
+            return false;
+        }
     }
 
     // The smoke layouts are optional, like the smoke shaders: a failure disables the smoke half.
@@ -1041,6 +1077,8 @@ bool RhiRasterOverlayPass::Create(nvrhi::IDevice *pDevice,
         // No blend state: the depth copy has no colour attachment (the legacy's render pass declares
         // one, DepthCopying.cpp:297-301, but with attachmentCount 0 the backend ignores it).
         desc.addBindingLayout(depthCopyLayout);
+        desc.addBindingLayout(worldUniformLayout);
+        desc.addBindingLayout(depthCopyOccluderLayout);
 
         nvrhi::FramebufferInfo framebufferInfo;
         framebufferInfo.setDepthFormat(DEPTH_FORMAT);
@@ -1161,6 +1199,14 @@ void RhiRasterOverlayPass::SetCustomOverlayCallback(CustomOverlayCallback callba
 void RhiRasterOverlayPass::SetCullBackFaces(bool enable)
 {
     cullBackFaces = enable;
+}
+
+void RhiRasterOverlayPass::SetOccluderDepthTexture(uint32_t frameIndex, nvrhi::ITexture *pTexture)
+{
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT)
+    {
+        occluderDepthTextures[frameIndex] = pTexture;
+    }
 }
 
 void RhiRasterOverlayPass::InvokeCustomOverlay(nvrhi::ICommandList *pCommandList,
@@ -1663,6 +1709,12 @@ bool RhiRasterOverlayPass::PrepareTarget(nvrhi::ICommandList *pCommandList, uint
     // TLAS) is not fatal to the world half.
     PrepareSmokeTlasSet(target, pSmokeTopLevel);
 
+    EnsureDummyOccluderDepthInitialized(pCommandList);
+    if (!PrepareDepthCopyOccluderSet(target, frameIndex))
+    {
+        return false;
+    }
+
     return UpdateBufferSets(target, frameIndex, pUniformBuffer);
 }
 
@@ -2010,6 +2062,60 @@ bool RhiRasterOverlayPass::UpdateBufferSets(Target &target, uint32_t frameIndex,
     return true;
 }
 
+void RhiRasterOverlayPass::EnsureDummyOccluderDepthInitialized(nvrhi::ICommandList *pCommandList)
+{
+    if (dummyOccluderDepthInitialized || pCommandList == nullptr || dummyOccluderDepthTexture == nullptr)
+    {
+        return;
+    }
+
+    const float zero = 0.0f;
+    pCommandList->writeTexture(dummyOccluderDepthTexture, 0, 0, &zero, sizeof(zero));
+    pCommandList->setTextureState(dummyOccluderDepthTexture, nvrhi::AllSubresources, nvrhi::ResourceStates::ShaderResource);
+    dummyOccluderDepthInitialized = true;
+}
+
+bool RhiRasterOverlayPass::PrepareDepthCopyOccluderSet(Target &target, uint32_t frameIndex)
+{
+    nvrhi::ITexture *pTexture =
+        (frameIndex < MAX_FRAMES_IN_FLIGHT && occluderDepthTextures[frameIndex] != nullptr)
+            ? occluderDepthTextures[frameIndex]
+            : dummyOccluderDepthTexture.Get();
+    if (pTexture == nullptr || depthCopyOccluderLayout == nullptr)
+    {
+        return false;
+    }
+
+    const uint64_t nativeHandle = pTexture->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
+    if (target.depthCopyOccluderSet != nullptr &&
+        target.depthCopyOccluderTexture == pTexture &&
+        target.depthCopyOccluderNativeHandle == nativeHandle)
+    {
+        return true;
+    }
+
+    if (target.depthCopyOccluderSet != nullptr && frameContext != nullptr)
+    {
+        frameContext->Retire(target.depthCopyOccluderSet);
+    }
+    target.depthCopyOccluderSet = nullptr;
+
+    nvrhi::BindingSetDesc desc;
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(0, pTexture));
+    target.depthCopyOccluderSet = device->createBindingSet(desc, depthCopyOccluderLayout);
+    if (target.depthCopyOccluderSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the raster overlay depth copy occluder set");
+        target.depthCopyOccluderTexture = nullptr;
+        target.depthCopyOccluderNativeHandle = 0;
+        return false;
+    }
+
+    target.depthCopyOccluderTexture = pTexture;
+    target.depthCopyOccluderNativeHandle = nativeHandle;
+    return true;
+}
+
 void RhiRasterOverlayPass::RecordDepthCopy(nvrhi::ICommandList *pCommandList, const Target &target,
                                            uint32_t width, uint32_t height)
 {
@@ -2026,9 +2132,9 @@ void RhiRasterOverlayPass::RecordDepthCopy(nvrhi::ICommandList *pCommandList, co
     state.framebuffer = target.depthCopyFramebuffer;
     state.viewport.addViewport(ToLegacyViewport(legacyViewport));
     state.viewport.addScissorRect(nvrhi::Rect(0, static_cast<int>(width), 0, static_cast<int>(height)));
-    // Set 0 is the only layout of this pipeline; it carries the DEPTH_NDC sampled view and the push
-    // block, and it has no other descriptors to bind.
     state.addBindingSet(target.depthCopySet);
+    state.addBindingSet(target.uniformSet);
+    state.addBindingSet(target.depthCopyOccluderSet);
 
     pCommandList->setGraphicsState(state);
 
@@ -2481,6 +2587,10 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
         {
             frameContext->Retire(target.depthCopySet);
         }
+        if (target.depthCopyOccluderSet != nullptr)
+        {
+            frameContext->Retire(target.depthCopyOccluderSet);
+        }
         if (target.framebuffersSet != nullptr)
         {
             frameContext->Retire(target.framebuffersSet);
@@ -2558,6 +2668,9 @@ void RhiRasterOverlayPass::ReleaseTarget(Target &target)
     target.uniformSet = nullptr;
     target.tonemappingSet = nullptr;
     target.depthCopySet = nullptr;
+    target.depthCopyOccluderSet = nullptr;
+    target.depthCopyOccluderTexture = nullptr;
+    target.depthCopyOccluderNativeHandle = 0;
     target.framebuffersSet = nullptr;
     target.smokeFramebuffersSet = nullptr;
     target.particleFramebuffersSet = nullptr;
@@ -2789,12 +2902,12 @@ nvrhi::GraphicsPipelineHandle RhiRasterOverlayPass::CreateWorldPipeline(uint32_t
                        .setSrcBlendAlpha(nvrhi::BlendFactor::One)
                        .setDestBlendAlpha(nvrhi::BlendFactor::One)
                        .setBlendOpAlpha(nvrhi::BlendOp::Add)
-                       .setColorWriteMask(nvrhi::ColorMask::All);
+                       .setColorWriteMask(depthOnly ? static_cast<nvrhi::ColorMask>(0) : nvrhi::ColorMask::All);
     }
     else
     {
         emisBlendTarget.setBlendEnable(false)
-                       .setColorWriteMask(nvrhi::ColorMask::All);
+                       .setColorWriteMask(depthOnly ? static_cast<nvrhi::ColorMask>(0) : nvrhi::ColorMask::All);
     }
 
     desc.renderState.blendState.setRenderTarget(0, blendTarget);

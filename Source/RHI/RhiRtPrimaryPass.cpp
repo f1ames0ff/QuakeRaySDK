@@ -81,13 +81,15 @@ constexpr uint32_t SET_VOLUMETRIC = 10;
 constexpr uint32_t SET_RAY_STATS = 11;
 constexpr uint32_t SET_SURFACE_STAINS = 12;
 constexpr uint32_t SET_LIQUID_WAVES = 13;
-constexpr uint32_t PIPELINE_SET_COUNT = 14;
+constexpr uint32_t SET_OCCLUDER_DEPTH = 14;
+constexpr uint32_t PIPELINE_SET_COUNT = 15;
 
 static_assert(SET_TLAS == 0 && SET_FRAMEBUFFERS == 1 && SET_GLOBAL_UNIFORM == 2 &&
               SET_VERTEX_DATA == 3 && SET_TEXTURES == 4 && SET_RANDOM == 5 &&
               SET_LIGHT_SOURCES == 6 && SET_CUBEMAPS == 7 && SET_RENDER_CUBEMAP == 8 &&
               SET_PORTALS == 9 && SET_VOLUMETRIC == 10 && SET_RAY_STATS == 11 &&
-              SET_SURFACE_STAINS == 12 && SET_LIQUID_WAVES == 13 && PIPELINE_SET_COUNT == 14,
+              SET_SURFACE_STAINS == 12 && SET_LIQUID_WAVES == 13 &&
+              SET_OCCLUDER_DEPTH == 14 && PIPELINE_SET_COUNT == 15,
               "the RT set order is frozen by the engine's RT shaders");
 
 // The 26 storage images `RtRaygenPrimary.rgen` writes, by the engine's image indices (measured with
@@ -249,6 +251,8 @@ RhiRtPrimaryPass::~RhiRtPrimaryPass()
 
     for (Target &target : targets)
     {
+        target.occluderDepthSet = nullptr;
+        target.occluderDepthTexture = nullptr;
         target.framebufferSet = nullptr;
         for (nvrhi::TextureHandle &texture : target.framebufferTextures)
         {
@@ -287,6 +291,8 @@ RhiRtPrimaryPass::~RhiRtPrimaryPass()
             handle = VK_NULL_HANDLE;
         }
     };
+    occluderDepthFallbackSet = nullptr;
+    occluderDepthFallbackTexture = nullptr;
     asyncRayStatsFallbackSet = nullptr;
     asyncRayStatsFallbackBuffer = nullptr;
     rayStatsFallbackSet = nullptr;
@@ -305,6 +311,7 @@ RhiRtPrimaryPass::~RhiRtPrimaryPass()
     dummyCubemapTexture = nullptr;
     cubemapTable = nullptr;
     holeSet = nullptr;
+    occluderDepthLayout = nullptr;
     rayStatsLayout = nullptr;
     renderCubemapLayout = nullptr;
     cubemapLayout = nullptr;
@@ -503,10 +510,19 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
 
         rayStatsLayout = device->createBindingLayout(desc);
     }
+    {
+        // Set 14: g_occluderDepth at raw binding 0 as RWTexture2D<float> (r32f).
+        nvrhi::BindingLayoutDesc desc;
+        desc.visibility = nvrhi::ShaderType::AllRayTracing;
+        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setUnorderedAccessViewOffset(0));
+        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(0));
+
+        occluderDepthLayout = device->createBindingLayout(desc);
+    }
 
     if (tlasLayout == nullptr || framebufferLayout == nullptr || uniformLayout == nullptr ||
         vertexDataLayout == nullptr || cubemapLayout == nullptr || renderCubemapLayout == nullptr ||
-        rayStatsLayout == nullptr)
+        rayStatsLayout == nullptr || occluderDepthLayout == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create a primary RT pass binding layout");
         return false;
@@ -580,6 +596,32 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
     if (!InitRayStatsResources())
     {
         return false;
+    }
+
+    {
+        nvrhi::TextureDesc occDesc;
+        occDesc.dimension = nvrhi::TextureDimension::Texture2D;
+        occDesc.width = 1;
+        occDesc.height = 1;
+        occDesc.format = nvrhi::Format::R32_FLOAT;
+        occDesc.isShaderResource = true;
+        occDesc.isUAV = true;
+        occDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        occDesc.keepInitialState = true;
+        occDesc.debugName = "RhiRtPrimaryPass_OccluderDepthFallback";
+
+        occluderDepthFallbackTexture = rhi::createTexture(device, occDesc, occDesc.debugName);
+        if (occluderDepthFallbackTexture != nullptr)
+        {
+            nvrhi::BindingSetDesc setDesc;
+            setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(0, occluderDepthFallbackTexture));
+            occluderDepthFallbackSet = device->createBindingSet(setDesc, occluderDepthLayout);
+        }
+        if (occluderDepthFallbackTexture == nullptr || occluderDepthFallbackSet == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the primary RT pass occluder depth fallback");
+            return false;
+        }
     }
 
     if (!CreateRtPipeline())
@@ -792,6 +834,27 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
             }
         }
 
+        {
+            nvrhi::TextureDesc occDesc;
+            occDesc.dimension = nvrhi::TextureDimension::Texture2D;
+            occDesc.width = width;
+            occDesc.height = height;
+            occDesc.format = nvrhi::Format::R32_FLOAT;
+            occDesc.isShaderResource = true;
+            occDesc.isUAV = true;
+            occDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+            occDesc.keepInitialState = true;
+            occDesc.debugName = "RhiRtPrimaryPass_OccluderDepth frame " + std::to_string(frameIndex);
+
+            target.occluderDepthTexture = rhi::createTexture(device, occDesc, occDesc.debugName);
+            if (target.occluderDepthTexture == nullptr)
+            {
+                LogMessage(print, "Warning: RHI: failed to create the primary RT pass occluder depth texture");
+                ReleaseFramebufferTarget(target);
+                return;
+            }
+        }
+
         std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
         target.width = width;
         target.height = height;
@@ -813,6 +876,18 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
         if (target.framebufferSet == nullptr)
         {
             LogMessage(print, "Warning: RHI: failed to create the primary RT pass framebuffer binding set");
+            return;
+        }
+    }
+
+    if (target.occluderDepthSet == nullptr && target.occluderDepthTexture != nullptr)
+    {
+        nvrhi::BindingSetDesc occSetDesc;
+        occSetDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(0, target.occluderDepthTexture));
+        target.occluderDepthSet = device->createBindingSet(occSetDesc, occluderDepthLayout);
+        if (target.occluderDepthSet == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the primary RT pass occluder depth binding set");
             return;
         }
     }
@@ -879,6 +954,7 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
     state.addBindingSet(GetRayStatsSet(frameIndex)); // 11
     state.addBindingSet(surfaceStainBinding.GetSet()); // 12
     state.addBindingSet(liquidWaveBinding.GetSet(liquidWaveActiveAtlas)); // 13
+    state.addBindingSet(GetOccluderDepthSet(frameIndex)); // 14
 
     pCommandList->setRayTracingState(state);
 
@@ -918,9 +994,20 @@ void RhiRtPrimaryPass::ReleaseFramebufferTarget(Target &target)
                 frameContext->Retire(texture);
             }
         }
+
+        if (target.occluderDepthSet != nullptr)
+        {
+            frameContext->Retire(target.occluderDepthSet);
+        }
+        if (target.occluderDepthTexture != nullptr)
+        {
+            frameContext->Retire(target.occluderDepthTexture);
+        }
     }
 
     target.framebufferSet = nullptr;
+    target.occluderDepthSet = nullptr;
+    target.occluderDepthTexture = nullptr;
 
     for (nvrhi::TextureHandle &texture : target.framebufferTextures)
     {
@@ -1179,6 +1266,26 @@ nvrhi::BindingSetHandle RhiRtPrimaryPass::GetAsyncRayStatsSet(uint32_t frameInde
     return asyncRayStatsFallbackSet;
 }
 
+nvrhi::BindingSetHandle RhiRtPrimaryPass::GetOccluderDepthSet(uint32_t frameIndex) const
+{
+    if (frameIndex < MAX_FRAMES_IN_FLIGHT && targets[frameIndex].occluderDepthSet != nullptr)
+    {
+        return targets[frameIndex].occluderDepthSet;
+    }
+
+    return occluderDepthFallbackSet;
+}
+
+nvrhi::ITexture *RhiRtPrimaryPass::GetOccluderDepthTexture(uint32_t frameIndex) const
+{
+    if (!created || frameIndex >= MAX_FRAMES_IN_FLIGHT)
+    {
+        return nullptr;
+    }
+
+    return targets[frameIndex].occluderDepthTexture.Get();
+}
+
 bool RhiRtPrimaryPass::InitRayStatsResources()
 {
     auto createFallbackRayStats = [&](nvrhi::BufferHandle &outBuf, nvrhi::BindingSetHandle &outSet,
@@ -1379,6 +1486,7 @@ bool RhiRtPrimaryPass::CreateRtPipeline()
     desc.addBindingLayout(rayStatsLayout);                  // 11
     desc.addBindingLayout(surfaceStainBinding.GetLayout()); // 12
     desc.addBindingLayout(liquidWaveBinding.GetLayout());   // 13
+    desc.addBindingLayout(occluderDepthLayout);             // 14
 
     desc.setMaxPayloadSize(MAX_PAYLOAD_SIZE);
     desc.setMaxAttributeSize(MAX_ATTRIBUTE_SIZE);

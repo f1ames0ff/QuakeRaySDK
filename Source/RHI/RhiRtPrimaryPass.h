@@ -179,6 +179,7 @@ public:
     nvrhi::BindingLayoutHandle GetVertexDataLayout() const { return vertexDataLayout; }
     nvrhi::BindingLayoutHandle GetHoleLayout() const { return holeLayout; }
     nvrhi::BindingLayoutHandle GetRayStatsLayout() const { return rayStatsLayout; }
+    nvrhi::BindingLayoutHandle GetOccluderDepthLayout() const { return occluderDepthLayout; }
     nvrhi::BindingSetHandle GetHoleSet() const { return holeSet; }
 
     // Set 11 is per frame slot, because the engine's RayStats has one host-visible buffer per engine
@@ -189,6 +190,8 @@ public:
     nvrhi::BindingSetHandle GetRayStatsSet(uint32_t frameIndex) const;
     nvrhi::BindingSetHandle GetAsyncRayStatsSet(uint32_t frameIndex) const;
     bool PrepareAsyncRayStatsSet(uint32_t frameIndex) const;
+    nvrhi::BindingSetHandle GetOccluderDepthSet(uint32_t frameIndex) const;
+    nvrhi::ITexture *GetOccluderDepthTexture(uint32_t frameIndex) const;
 
     // Set 8's real content: the coordinator's render cubemap and its sampler - stream S1's
     // RhiProceduralSkyPass objects, handed over as bare pointers (its `GetCubemapTexture()` and
@@ -318,6 +321,8 @@ private:
         uint32_t height = 0;
         nvrhi::TextureHandle framebufferTextures[29];
         nvrhi::BindingSetHandle framebufferSet;
+        nvrhi::TextureHandle occluderDepthTexture;
+        nvrhi::BindingSetHandle occluderDepthSet;
 
         // Set 0: the pointer is only the cache key that tells whether the set still addresses the
         // current AS; the set itself holds the reference that keeps the AS alive.
@@ -396,6 +401,7 @@ private:
     nvrhi::BindingLayoutHandle cubemapLayout;
     nvrhi::BindingLayoutHandle renderCubemapLayout;
     nvrhi::BindingLayoutHandle rayStatsLayout;
+    nvrhi::BindingLayoutHandle occluderDepthLayout;
 
     // The sets that do not depend on the frame: the four holes (one real empty set bound four
     // times), the cubemap placeholder table and the set-8 set (the render-cubemap placeholder or
@@ -436,6 +442,8 @@ private:
     nvrhi::BindingSetHandle rayStatsFallbackSet;
     nvrhi::BufferHandle asyncRayStatsFallbackBuffer;
     nvrhi::BindingSetHandle asyncRayStatsFallbackSet;
+    nvrhi::TextureHandle occluderDepthFallbackTexture;
+    nvrhi::BindingSetHandle occluderDepthFallbackSet;
 
     // One-shot for any per-slot ray-stats setup problem (a missing engine buffer, a failed wrap or
     // set); the fallback keeps set 11 valid and the warning is not repeated.

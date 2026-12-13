@@ -2424,6 +2424,9 @@ void NvrhiFrameSkeleton::InvokeComposeRasterOverlay(nvrhi::ICommandList *pOverla
 {
     rasterOverlayPass->SetParticleTimer(
         gpuTimersReady ? gpuPassQueries[frameIndex][GPU_PASS_PARTICLES].Get() : nullptr);
+    rasterOverlayPass->SetOccluderDepthTexture(
+        frameIndex,
+        rtPrimaryPass != nullptr ? rtPrimaryPass->GetOccluderDepthTexture(frameIndex) : nullptr);
 
     rasterOverlayPass->Render(
         pOverlayList, frameIndex, sky.framebuffers,
@@ -2982,6 +2985,9 @@ bool NvrhiFrameSkeleton::Render(const Swapchain *pSwapchain, uint32_t frameIndex
         if (godRaysReflectionsPending && godRaysPass != nullptr && godRaysPass->IsCreated())
         {
             BeginGpuPass(commandList, frameIndex, GPU_PASS_REFLGODR);
+            godRaysPass->SetOccluderDepthTexture(
+                frameIndex,
+                rtPrimaryPass != nullptr ? rtPrimaryPass->GetOccluderDepthTexture(frameIndex) : nullptr);
             godRaysPass->RenderReflections(commandList, frameIndex, sky.framebuffers, sky.width, sky.height,
                                            worldUniformBuffer.Get(), godRaysParams);
             EndGpuPass(commandList, frameIndex, GPU_PASS_REFLGODR);
@@ -3657,6 +3663,8 @@ void NvrhiFrameSkeleton::RecordComposePass(nvrhi::ICommandList *commandList,
     composeInputs.pCommandList = commandList;
     composeInputs.frameIndex = frameIndex;
     composeInputs.pFramebuffers = sky.framebuffers;
+    composeInputs.pOccluderDepth =
+        rtPrimaryPass != nullptr ? rtPrimaryPass->GetOccluderDepthTexture(frameIndex) : nullptr;
     composeInputs.width = sky.width;
     composeInputs.height = sky.height;
     composeInputs.upscaledWidth = sky.upscaledWidth;
@@ -4533,7 +4541,12 @@ bool NvrhiFrameSkeleton::PrepareLightShaftVolumeForGodRays(nvrhi::ICommandList *
     volumeInputs.pTopLevel = accelStructs != nullptr ? accelStructs->GetTopLevel(frameIndex) : nullptr;
     volumeInputs.pLightSet = volumeLightSet.Get();
     volumeInputs.pParams = &volumeParams;
-    volumeInputs.depthBounds = { sky.framebuffers, sky.width, sky.height };
+    volumeInputs.depthBounds = {
+        sky.framebuffers,
+        rtPrimaryPass != nullptr ? rtPrimaryPass->GetOccluderDepthTexture(frameIndex) : nullptr,
+        sky.width,
+        sky.height,
+    };
     volumeInputs.mediumActive = true;
     volumeInputs.froxelDims = froxelsMatchVolume ? froxelDims : nullptr;
     volumeInputs.froxelPrepopulated = (froxelDims != nullptr && !froxelsMatchVolume);
@@ -4603,6 +4616,9 @@ bool NvrhiFrameSkeleton::RecordGodRaysAndLightShafts(nvrhi::ICommandList *pComma
     godRaysInputs.pUniformBuffer = worldUniformBuffer.Get();
     godRaysInputs.pParams = &godRaysParams;
     godRaysInputs.debugShowGodRays = debugGodRays;
+    godRaysPass->SetOccluderDepthTexture(
+        frameIndex,
+        rtPrimaryPass != nullptr ? rtPrimaryPass->GetOccluderDepthTexture(frameIndex) : nullptr);
 
     if (!shadowRendered && !froxelVolumeNeeded)
     {

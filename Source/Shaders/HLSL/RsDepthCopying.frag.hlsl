@@ -25,17 +25,44 @@ struct DepthCopyingFrag_BT
 
 [[vk::push_constant]] ConstantBuffer<DepthCopyingFrag_BT> depthCopyingPush;
 
-#define CHECKERBOARD_FULL_WIDTH depthCopyingPush.renderWidth
-#define CHECKERBOARD_FULL_HEIGHT depthCopyingPush.renderHeight
-
 #define DESC_SET_FRAMEBUFFERS 0
+#define DESC_SET_GLOBAL_UNIFORM 1
+#define DESC_SET_OCCLUDER_DEPTH 2
 #include "ShaderCommonHLSLFunc.hlsli"
+
+[[vk::binding(0, DESC_SET_OCCLUDER_DEPTH)]] Texture2D<float> occluderDepthTex;
 
 void main(
     float4 fragCoord : SV_Position,
     out float depth : SV_Depth)
 {
     const int2 pix = int2(fragCoord.xy);
+    const float ndc = framebufDepthNdc_Sampled.Load(int3(pix, 0)).r;
+    if (ndc < 0.999999)
+    {
+        depth = ndc;
+        return;
+    }
 
-    depth = framebufDepthNdc_Sampled.Load(int3(pix, 0)).r;
+    uint occW = 0u;
+    uint occH = 0u;
+    occluderDepthTex.GetDimensions(occW, occH);
+    if (occW == uint(globalUniform.renderWidth) && occH == uint(globalUniform.renderHeight))
+    {
+        const float occDist = occluderDepthTex.Load(int3(pix, 0));
+        if (occDist > 0.0 && occDist < globalUniform.rayLength)
+        {
+            const float3 rayDir = getRayDir(getPixelUVWithJitter(pix));
+            const float3 worldPos = globalUniform.cameraPosition.xyz + rayDir * occDist;
+            const float4 viewPos = mul(globalUniform.view, float4(worldPos, 1.0));
+            const float4 clipPos = mul(globalUniform.projection, viewPos);
+            if (clipPos.w > 1e-6)
+            {
+                depth = clamp(clipPos.z / clipPos.w, 0.0, 1.0);
+                return;
+            }
+        }
+    }
+
+    depth = 1.0;
 }
