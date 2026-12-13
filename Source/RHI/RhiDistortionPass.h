@@ -178,6 +178,10 @@ private:
     bool PrepareFramebufferSets(Target &target, const RenderInputs &inputs);
     bool RebuildFramebufferWraps(Target &target, const RenderInputs &inputs);
     void EnsureDummyOccluderDepthInitialized(nvrhi::ICommandList *pCommandList);
+    nvrhi::ITexture *ResolveOccluderDepth(nvrhi::ICommandList *pCommandList, nvrhi::ITexture *pRequested);
+    bool EnsureAccumPassSet(Target &target, nvrhi::ITexture *pOccluderDepth, bool occluderChanged);
+    bool EnsureApplyPassSet(Target &target, nvrhi::ITexture *pHdrSource, uint64_t hdrNative,
+                            nvrhi::ITexture *pOccluderDepth);
     bool PreparePassSets(Target &target, const RenderInputs &inputs);
     bool PrepareUniformSet(Target &target, nvrhi::IBuffer *pUniformBuffer);
 

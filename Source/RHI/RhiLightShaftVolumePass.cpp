@@ -619,47 +619,33 @@ void RhiLightShaftVolumePass::RetireDepthBoundsResources(Target &target)
     target.occluderDepthHandle = 0;
 }
 
-bool RhiLightShaftVolumePass::PrepareDepthBoundsSet(Target &target,
-                                                    uint32_t frameIndex,
-                                                    const DepthBoundsInput &depthBounds)
+bool RhiLightShaftVolumePass::BuildDepthBoundsSet(Target &target,
+                                                   uint32_t frameIndex,
+                                                   const DepthBoundsInput &depthBounds,
+                                                   nvrhi::ITexture *pEffectiveOccluder)
 {
-    if (depthBounds.framebuffers == nullptr || depthBounds.renderWidth == 0 ||
-        depthBounds.renderHeight == 0 || target.depthBoundsTexture == nullptr)
-    {
-        return false;
-    }
-
     const ResolutionState resolutionState = { depthBounds.renderWidth, depthBounds.renderHeight, 0, 0 };
     const auto [image, view, format, extent] =
         depthBounds.framebuffers->GetImageHandles(FB_IMAGE_INDEX_DEPTH_WORLD, frameIndex, resolutionState);
     const uint64_t imageHandle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(image));
     const uint64_t imageView = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view));
-    nvrhi::ITexture *pEffectiveOccluder =
-        depthBounds.occluderDepth != nullptr ? depthBounds.occluderDepth : dummyOccluderDepthTexture.Get();
-    if (imageHandle == 0 || extent.width != depthBounds.renderWidth ||
-        extent.height != depthBounds.renderHeight || pEffectiveOccluder == nullptr)
+    if (imageHandle == 0 || extent.width != depthBounds.renderWidth || extent.height != depthBounds.renderHeight)
     {
         return false;
     }
 
     const uint64_t occluderHandle =
         pEffectiveOccluder->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
-    const bool ready = target.depthWorldHandle == imageHandle &&
-                       target.depthWorldWidth == extent.width &&
-                       target.depthWorldHeight == extent.height &&
-                       target.depthWorldTexture != nullptr &&
-                       target.occluderDepthTexture == pEffectiveOccluder &&
-                       target.occluderDepthHandle == occluderHandle &&
-                       target.depthBoundsSet != nullptr;
-    if (ready)
+    if (target.depthWorldHandle == imageHandle && target.depthWorldWidth == extent.width &&
+        target.depthWorldHeight == extent.height && target.depthWorldTexture != nullptr &&
+        target.occluderDepthTexture == pEffectiveOccluder && target.occluderDepthHandle == occluderHandle &&
+        target.depthBoundsSet != nullptr)
     {
         return true;
     }
 
     RetireDepthBoundsResources(target);
-
-    const std::string debugName =
-        "RhiLightShaftVolumePass depthWorld frame " + std::to_string(frameIndex);
+    const std::string debugName = "RhiLightShaftVolumePass depthWorld frame " + std::to_string(frameIndex);
     target.depthWorldTexture = rhi::wrapEngineStorageImage(
         device, imageHandle, imageView, format, extent.width, extent.height, debugName);
     if (target.depthWorldTexture == nullptr)
@@ -686,6 +672,20 @@ bool RhiLightShaftVolumePass::PrepareDepthBoundsSet(Target &target,
     target.occluderDepthTexture = pEffectiveOccluder;
     target.occluderDepthHandle = occluderHandle;
     return true;
+}
+
+bool RhiLightShaftVolumePass::PrepareDepthBoundsSet(Target &target,
+                                                    uint32_t frameIndex,
+                                                    const DepthBoundsInput &depthBounds)
+{
+    nvrhi::ITexture *pEffectiveOccluder =
+        depthBounds.occluderDepth != nullptr ? depthBounds.occluderDepth : dummyOccluderDepthTexture.Get();
+    if (depthBounds.framebuffers == nullptr || depthBounds.renderWidth == 0 ||
+        depthBounds.renderHeight == 0 || target.depthBoundsTexture == nullptr || pEffectiveOccluder == nullptr)
+    {
+        return false;
+    }
+    return BuildDepthBoundsSet(target, frameIndex, depthBounds, pEffectiveOccluder);
 }
 
 void RhiLightShaftVolumePass::EnsureDummySmokeResources(nvrhi::ICommandList *pCommandList)

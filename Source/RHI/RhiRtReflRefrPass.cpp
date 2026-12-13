@@ -334,6 +334,17 @@ RhiRtReflRefrPass::~RhiRtReflRefrPass()
     raygenShader = nullptr;
 }
 
+static bool HasRequiredPrimaryPassResources(const RhiRtPrimaryPass *pPrimaryPass)
+{
+    return pPrimaryPass != nullptr && pPrimaryPass->IsCreated() &&
+           pPrimaryPass->GetTlasLayout() != nullptr && pPrimaryPass->GetUniformLayout() != nullptr &&
+           pPrimaryPass->GetVertexDataLayout() != nullptr && pPrimaryPass->GetHoleLayout() != nullptr &&
+           pPrimaryPass->GetHoleSet() != nullptr && pPrimaryPass->GetRayStatsLayout() != nullptr &&
+           pPrimaryPass->GetRayStatsSet(0) != nullptr &&
+           pPrimaryPass->GetOccluderDepthLayout() != nullptr &&
+           pPrimaryPass->GetOccluderDepthSet(0) != nullptr;
+}
+
 bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
                                rhi::RhiFrameContext *pFrameContext,
                                rhi::RhiTextureTable *pTextureTable,
@@ -378,13 +389,7 @@ bool RhiRtReflRefrPass::Create(nvrhi::IDevice *pDevice,
     // handle the pipeline declared (validation-commandlist.cpp:509-520), so this module can share
     // those positions but not re-create them. The primary pass therefore has to be created first
     // and has to outlive this object.
-    if (primaryPass == nullptr || !primaryPass->IsCreated() ||
-        primaryPass->GetTlasLayout() == nullptr || primaryPass->GetUniformLayout() == nullptr ||
-        primaryPass->GetVertexDataLayout() == nullptr || primaryPass->GetHoleLayout() == nullptr ||
-        primaryPass->GetHoleSet() == nullptr || primaryPass->GetRayStatsLayout() == nullptr ||
-        primaryPass->GetRayStatsSet(0) == nullptr ||
-        primaryPass->GetOccluderDepthLayout() == nullptr ||
-        primaryPass->GetOccluderDepthSet(0) == nullptr)
+    if (!HasRequiredPrimaryPassResources(primaryPass))
     {
         LogMessage(print, "Warning: RHI: the reflect/refract RT pass needs the created primary RT pass for its shared set layouts");
         return false;

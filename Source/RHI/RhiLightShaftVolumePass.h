@@ -280,6 +280,8 @@ private:
     bool AreSmokeSetsValid(const Target &target, const ResolvedSmokeBindings &resolved) const;
     bool PrepareSmokeSets(Target &target, nvrhi::ICommandList *pCommandList);
     void DispatchDepthBounds(nvrhi::ICommandList *pCommandList, Target &target);
+    bool BuildDepthBoundsSet(Target &target, uint32_t frameIndex,
+                             const DepthBoundsInput &depthBounds, nvrhi::ITexture *pEffectiveOccluder);
 
     nvrhi::IDevice *device = nullptr;
     rhi::RhiFrameContext *frameContext = nullptr;

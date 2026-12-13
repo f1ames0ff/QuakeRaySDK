@@ -477,6 +477,11 @@ private:
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
+    bool CreateOccluderDepthResources();
+    void InitOptionalOverlayHalves();
+    bool CreateDepthCopyPipeline();
+    void BeginTrackingTargetTextures(nvrhi::ICommandList *pCommandList, const Target &target) const;
+    void RetireTargetHandles(Target &target);
 
     // Resolves the engine images, rebuilds the slot's wraps, depth, framebuffers and sets when one
     // of them or the size changed, announces the states and refreshes the slot's uniform and

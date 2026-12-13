@@ -510,19 +510,10 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
 
         rayStatsLayout = device->createBindingLayout(desc);
     }
-    {
-        // Set 14: g_occluderDepth at raw binding 0 as RWTexture2D<float> (r32f).
-        nvrhi::BindingLayoutDesc desc;
-        desc.visibility = nvrhi::ShaderType::AllRayTracing;
-        desc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setUnorderedAccessViewOffset(0));
-        desc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(0));
-
-        occluderDepthLayout = device->createBindingLayout(desc);
-    }
 
     if (tlasLayout == nullptr || framebufferLayout == nullptr || uniformLayout == nullptr ||
         vertexDataLayout == nullptr || cubemapLayout == nullptr || renderCubemapLayout == nullptr ||
-        rayStatsLayout == nullptr || occluderDepthLayout == nullptr)
+        rayStatsLayout == nullptr)
     {
         LogMessage(print, "Warning: RHI: failed to create a primary RT pass binding layout");
         return false;
@@ -538,93 +529,8 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
         return false;
     }
 
-    // The 1x1 placeholder cube of sets 7 and 8. The engine's cubemaps have no RHI accessor yet
-    // (CubemapManager.h:61-62, RenderCubemap.h:77-78) and their content is produced by the legacy
-    // sky path, so this pass binds a dummy: the sky modes this pass supports (COLOR / the raster
-    // sky) never sample it, and the first list that binds it transitions it out of Common, so even
-    // a wrong sky mode reads defined memory instead of undefined layouts. Its contents are
-    // undefined; set 8 gets the procedural-sky module's real cube through SetRenderCubemap, and
-    // the dummy stays the fallback and the set-7 slot (A5.4).
-    {
-        nvrhi::TextureDesc desc;
-        desc.dimension = nvrhi::TextureDimension::TextureCube;
-        desc.width = 1;
-        desc.height = 1;
-        desc.arraySize = 6;
-        desc.format = nvrhi::Format::RGBA8_UNORM;
-        desc.isShaderResource = true;
-        // The state a Texture_SRV binding requires is derived from the *layout's* visibility:
-        // without the pixel stage NVRHI demands NonPixelShaderResource (which maps to the same
-        // eShaderReadOnlyOptimal layout as ShaderResource, vulkan-constants.cpp:234-241), so the
-        // dummy declares that as its initial state - no transition is needed after the first list.
-        desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
-        desc.keepInitialState = true;
-        desc.debugName = "RhiRtPrimaryPass dummy cubemap";
-
-        dummyCubemapTexture = rhi::createTexture(device, desc, desc.debugName);
-        dummyCubemapSampler = rhi::createEngineTextureSampler(device, "RhiRtPrimaryPass dummy cubemap sampler");
-
-        if (dummyCubemapTexture == nullptr || dummyCubemapSampler == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the primary RT pass placeholder cubemap");
-            return false;
-        }
-
-        cubemapTable = rhi::createTextureTable(device, cubemapLayout, "RhiRtPrimaryPass cubemaps (placeholder)");
-        if (cubemapTable == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the primary RT pass cubemap table");
-            return false;
-        }
-
-        for (uint32_t slot = 0; slot < CUBEMAP_TABLE_CAPACITY; slot++)
-        {
-            if (!rhi::setTexture(device, cubemapTable, slot, dummyCubemapTexture) ||
-                !rhi::setSampler(device, cubemapTable, slot, dummyCubemapSampler))
-            {
-                LogMessage(print, "Warning: RHI: failed to fill the primary RT pass cubemap table");
-                return false;
-            }
-        }
-
-        if (!PrepareRenderCubemapSet())
-        {
-            return false;
-        }
-    }
-
-    if (!InitRayStatsResources())
-    {
-        return false;
-    }
-
-    {
-        nvrhi::TextureDesc occDesc;
-        occDesc.dimension = nvrhi::TextureDimension::Texture2D;
-        occDesc.width = 1;
-        occDesc.height = 1;
-        occDesc.format = nvrhi::Format::R32_FLOAT;
-        occDesc.isShaderResource = true;
-        occDesc.isUAV = true;
-        occDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-        occDesc.keepInitialState = true;
-        occDesc.debugName = "RhiRtPrimaryPass_OccluderDepthFallback";
-
-        occluderDepthFallbackTexture = rhi::createTexture(device, occDesc, occDesc.debugName);
-        if (occluderDepthFallbackTexture != nullptr)
-        {
-            nvrhi::BindingSetDesc setDesc;
-            setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(0, occluderDepthFallbackTexture));
-            occluderDepthFallbackSet = device->createBindingSet(setDesc, occluderDepthLayout);
-        }
-        if (occluderDepthFallbackTexture == nullptr || occluderDepthFallbackSet == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the primary RT pass occluder depth fallback");
-            return false;
-        }
-    }
-
-    if (!CreateRtPipeline())
+    if (!CreateCubemapPlaceholderResources() || !InitRayStatsResources() ||
+        !CreateOccluderDepthResources() || !CreateRtPipeline())
     {
         return false;
     }
@@ -657,6 +563,145 @@ bool RhiRtPrimaryPass::Create(nvrhi::IDevice *pDevice,
     }
 
     created = true;
+    return true;
+}
+
+bool RhiRtPrimaryPass::CreateCubemapPlaceholderResources()
+{
+    nvrhi::TextureDesc desc;
+    desc.dimension = nvrhi::TextureDimension::TextureCube;
+    desc.width = 1;
+    desc.height = 1;
+    desc.arraySize = 6;
+    desc.format = nvrhi::Format::RGBA8_UNORM;
+    desc.isShaderResource = true;
+    desc.initialState = nvrhi::ResourceStates::NonPixelShaderResource;
+    desc.keepInitialState = true;
+    desc.debugName = "RhiRtPrimaryPass dummy cubemap";
+
+    dummyCubemapTexture = rhi::createTexture(device, desc, desc.debugName);
+    dummyCubemapSampler = rhi::createEngineTextureSampler(device, "RhiRtPrimaryPass dummy cubemap sampler");
+    if (dummyCubemapTexture == nullptr || dummyCubemapSampler == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the primary RT pass placeholder cubemap");
+        return false;
+    }
+
+    cubemapTable = rhi::createTextureTable(device, cubemapLayout, "RhiRtPrimaryPass cubemaps (placeholder)");
+    if (cubemapTable == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the primary RT pass cubemap table");
+        return false;
+    }
+
+    for (uint32_t slot = 0; slot < CUBEMAP_TABLE_CAPACITY; slot++)
+    {
+        if (!rhi::setTexture(device, cubemapTable, slot, dummyCubemapTexture) ||
+            !rhi::setSampler(device, cubemapTable, slot, dummyCubemapSampler))
+        {
+            LogMessage(print, "Warning: RHI: failed to fill the primary RT pass cubemap table");
+            return false;
+        }
+    }
+
+    return PrepareRenderCubemapSet();
+}
+
+bool RhiRtPrimaryPass::CreateOccluderDepthResources()
+{
+    nvrhi::BindingLayoutDesc layoutDesc;
+    layoutDesc.visibility = nvrhi::ShaderType::AllRayTracing;
+    layoutDesc.setBindingOffsets(nvrhi::VulkanBindingOffsets().setUnorderedAccessViewOffset(0));
+    layoutDesc.addItem(nvrhi::BindingLayoutItem::Texture_UAV(0));
+    occluderDepthLayout = device->createBindingLayout(layoutDesc);
+    if (occluderDepthLayout == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the primary RT pass occluder depth layout");
+        return false;
+    }
+
+    nvrhi::TextureDesc occDesc;
+    occDesc.dimension = nvrhi::TextureDimension::Texture2D;
+    occDesc.width = 1;
+    occDesc.height = 1;
+    occDesc.format = nvrhi::Format::R32_FLOAT;
+    occDesc.isShaderResource = true;
+    occDesc.isUAV = true;
+    occDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+    occDesc.keepInitialState = true;
+    occDesc.debugName = "RhiRtPrimaryPass_OccluderDepthFallback";
+
+    occluderDepthFallbackTexture = rhi::createTexture(device, occDesc, occDesc.debugName);
+    if (occluderDepthFallbackTexture != nullptr)
+    {
+        nvrhi::BindingSetDesc setDesc;
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(0, occluderDepthFallbackTexture));
+        occluderDepthFallbackSet = device->createBindingSet(setDesc, occluderDepthLayout);
+    }
+    if (occluderDepthFallbackTexture == nullptr || occluderDepthFallbackSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the primary RT pass occluder depth fallback");
+        return false;
+    }
+    return true;
+}
+
+bool RhiRtPrimaryPass::EnsureOccluderDepthTarget(Target &target, uint32_t frameIndex,
+                                                 uint32_t width, uint32_t height)
+{
+    if (target.occluderDepthTexture == nullptr)
+    {
+        nvrhi::TextureDesc occDesc;
+        occDesc.dimension = nvrhi::TextureDimension::Texture2D;
+        occDesc.width = width;
+        occDesc.height = height;
+        occDesc.format = nvrhi::Format::R32_FLOAT;
+        occDesc.isShaderResource = true;
+        occDesc.isUAV = true;
+        occDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
+        occDesc.keepInitialState = true;
+        occDesc.debugName = "RhiRtPrimaryPass_OccluderDepth frame " + std::to_string(frameIndex);
+
+        target.occluderDepthTexture = rhi::createTexture(device, occDesc, occDesc.debugName);
+        if (target.occluderDepthTexture == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the primary RT pass occluder depth texture");
+            return false;
+        }
+    }
+
+    if (target.occluderDepthSet == nullptr)
+    {
+        nvrhi::BindingSetDesc occSetDesc;
+        occSetDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(0, target.occluderDepthTexture));
+        target.occluderDepthSet = device->createBindingSet(occSetDesc, occluderDepthLayout);
+        if (target.occluderDepthSet == nullptr)
+        {
+            LogMessage(print, "Warning: RHI: failed to create the primary RT pass occluder depth binding set");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool RhiRtPrimaryPass::EnsureFramebufferSet(Target &target)
+{
+    if (target.framebufferSet != nullptr)
+    {
+        return true;
+    }
+    nvrhi::BindingSetDesc setDesc;
+    for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
+    {
+        setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
+            ShFramebuffers_Bindings[FRAMEBUFFER_UAV_IMAGES[i]], target.framebufferTextures[i]));
+    }
+    target.framebufferSet = device->createBindingSet(setDesc, framebufferLayout);
+    if (target.framebufferSet == nullptr)
+    {
+        LogMessage(print, "Warning: RHI: failed to create the primary RT pass framebuffer binding set");
+        return false;
+    }
     return true;
 }
 
@@ -834,62 +879,14 @@ void RhiRtPrimaryPass::Render(nvrhi::ICommandList *pCommandList,
             }
         }
 
-        {
-            nvrhi::TextureDesc occDesc;
-            occDesc.dimension = nvrhi::TextureDimension::Texture2D;
-            occDesc.width = width;
-            occDesc.height = height;
-            occDesc.format = nvrhi::Format::R32_FLOAT;
-            occDesc.isShaderResource = true;
-            occDesc.isUAV = true;
-            occDesc.initialState = nvrhi::ResourceStates::UnorderedAccess;
-            occDesc.keepInitialState = true;
-            occDesc.debugName = "RhiRtPrimaryPass_OccluderDepth frame " + std::to_string(frameIndex);
-
-            target.occluderDepthTexture = rhi::createTexture(device, occDesc, occDesc.debugName);
-            if (target.occluderDepthTexture == nullptr)
-            {
-                LogMessage(print, "Warning: RHI: failed to create the primary RT pass occluder depth texture");
-                ReleaseFramebufferTarget(target);
-                return;
-            }
-        }
-
         std::memcpy(target.imageHandles, imageHandles, sizeof(target.imageHandles));
         target.width = width;
         target.height = height;
     }
 
-    // Set 1 over the wraps; rebuilt exactly when ReleaseFramebufferTarget nulled it.
-    if (target.framebufferSet == nullptr)
+    if (!EnsureFramebufferSet(target) || !EnsureOccluderDepthTarget(target, frameIndex, width, height))
     {
-        nvrhi::BindingSetDesc setDesc;
-
-        for (uint32_t i = 0; i < FRAMEBUFFER_UAV_COUNT; i++)
-        {
-            setDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(
-                ShFramebuffers_Bindings[FRAMEBUFFER_UAV_IMAGES[i]], target.framebufferTextures[i]));
-        }
-
-        target.framebufferSet = device->createBindingSet(setDesc, framebufferLayout);
-
-        if (target.framebufferSet == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the primary RT pass framebuffer binding set");
-            return;
-        }
-    }
-
-    if (target.occluderDepthSet == nullptr && target.occluderDepthTexture != nullptr)
-    {
-        nvrhi::BindingSetDesc occSetDesc;
-        occSetDesc.addItem(nvrhi::BindingSetItem::Texture_UAV(0, target.occluderDepthTexture));
-        target.occluderDepthSet = device->createBindingSet(occSetDesc, occluderDepthLayout);
-        if (target.occluderDepthSet == nullptr)
-        {
-            LogMessage(print, "Warning: RHI: failed to create the primary RT pass occluder depth binding set");
-            return;
-        }
+        return;
     }
 
     // The per-slot sets 0, 2 and 3. Their keys are the pointers the host passes, so a re-created AS

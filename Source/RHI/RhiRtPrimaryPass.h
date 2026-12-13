@@ -341,12 +341,17 @@ private:
     };
 
     bool LoadShader(const char *pFileName, nvrhi::ShaderType type, nvrhi::ShaderHandle &result);
+    bool CreateCubemapPlaceholderResources();
+    bool CreateOccluderDepthResources();
     bool CreateRtPipeline();
 
     // Retires the slot's image wraps and the framebuffer set over them (the framebuffer re-create
     // path), and the slot's TLAS/uniform/vertex-data sets (ReleaseTargets).
     void ReleaseFramebufferTarget(Target &target);
     void ReleaseTarget(Target &target);
+
+    bool EnsureOccluderDepthTarget(Target &target, uint32_t frameIndex, uint32_t width, uint32_t height);
+    bool EnsureFramebufferSet(Target &target);
 
     // The per-slot sets 0-3, rebuilt when their key changed. Return false when the input is
     // unusable for this frame (the caller skips the dispatch).

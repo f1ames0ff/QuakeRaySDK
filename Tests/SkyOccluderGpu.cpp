@@ -486,72 +486,119 @@ public:
         return CreateMaterials() && UploadStaticScene();
     }
 
-    bool RunCase(const OverlayUploadSpec &spec, FrameSample &outSample, bool resetGpu = true)
+    struct DrawFrameBundle
+    {
+        DrawFrameBundle() = default;
+        DrawFrameBundle(const DrawFrameBundle &) = delete;
+        DrawFrameBundle &operator=(const DrawFrameBundle &) = delete;
+
+        QrDrawFrameRenderResolutionParams res = {};
+        QrDrawFrameSkyParams sky = {};
+        QrDrawFrameTonemappingParams tonemapping = {};
+        QrDrawFrameBloomParams bloom = {};
+        QrDrawFrameTexturesParams textures = {};
+        QrDrawFrameIlluminationParams illum = {};
+        QrDrawFrameInfo draw = {};
+    };
+
+    bool EnsureReadbackSized(DrawFrameBundle &bundle)
+    {
+        if (m_sized)
+        {
+            return true;
+        }
+        if (!Check(qrGetFrameReadbackRequirements(
+                       m_instance, QR_FRAME_READBACK_FORMAT_RGBA8_UNORM, QR_TRUE,
+                       &m_renderWidth, &m_renderHeight, &m_rowPitch, &m_bufferSize),
+                   "readback requirements"))
+        {
+            return false;
+        }
+        m_readbackBuffer.resize(size_t(m_bufferSize));
+        bundle.res.customRenderSize = { m_renderWidth, m_renderHeight };
+        m_sized = true;
+        return true;
+    }
+
+    bool TryFinishReadback(uint64_t requestId, FrameSample &outSample, bool &completed)
+    {
+        completed = false;
+        QrBool32 done = QR_FALSE;
+        if (!Check(qrGetFrameReadbackStatus(m_instance, requestId, &done), "readback status"))
+        {
+            return false;
+        }
+        if (done != QR_TRUE)
+        {
+            return true;
+        }
+        m_gpuContext.pDevice->waitForIdle();
+        outSample.width = m_renderWidth;
+        outSample.height = m_renderHeight;
+        outSample.rowPitch = m_rowPitch;
+        outSample.pixels = m_readbackBuffer;
+        ComputeCenterRgb(outSample);
+        completed = true;
+        return ReadCenterDepthNdc(outSample);
+    }
+
+    struct CaseRunState
     {
         DrawFrameBundle bundle;
-        InitDrawFrameBundle(bundle, spec);
+        uint64_t requestId = 0;
+        bool requested = false;
+        bool resetGpu = true;
+        bool completed = false;
+    };
+
+    bool StepCaseFrame(uint32_t frame, const OverlayUploadSpec &spec, CaseRunState &state,
+                       FrameSample &outSample)
+    {
+        state.completed = false;
+        if (!BeginFrameWithFallback() || !Check(qrAcquireFrame(m_instance), "acquire frame") ||
+            !EnsureReadbackSized(state.bundle))
+        {
+            return false;
+        }
+
+        state.bundle.draw.currentTime = m_simTime;
+        m_simTime += 0.016;
+
+        // Pump warmup frames so GPU particle simulation and previous state settle before readback.
+        if (frame >= 2 && !state.requested && !TryRequestReadback(state.requestId, state.requested))
+        {
+            return false;
+        }
+
+        if (!UploadFrameOverlays(spec, state.resetGpu && frame == 0) ||
+            !Check(qrDrawFrame(m_instance, &state.bundle.draw), "draw frame"))
+        {
+            return false;
+        }
+
+        return !state.requested || TryFinishReadback(state.requestId, outSample, state.completed);
+    }
+
+    bool RunCase(const OverlayUploadSpec &spec, FrameSample &outSample, bool resetGpu = true)
+    {
+        CaseRunState state;
+        state.resetGpu = resetGpu;
+        InitDrawFrameBundle(state.bundle, spec);
 
         if (resetGpu && !Check(qrResetGpuParticles(m_instance), "reset gpu particles"))
         {
             return false;
         }
 
-        uint64_t requestId = 0;
-        bool requested = false;
-
         for (uint32_t frame = 0; frame < 16; frame++)
         {
-            if (!BeginFrameWithFallback() || !Check(qrAcquireFrame(m_instance), "acquire frame"))
+            if (!StepCaseFrame(frame, spec, state, outSample))
             {
                 return false;
             }
-
-            if (!m_sized)
+            if (state.completed)
             {
-                if (!Check(qrGetFrameReadbackRequirements(
-                               m_instance, QR_FRAME_READBACK_FORMAT_RGBA8_UNORM, QR_TRUE,
-                               &m_renderWidth, &m_renderHeight, &m_rowPitch, &m_bufferSize),
-                           "readback requirements"))
-                {
-                    return false;
-                }
-                m_readbackBuffer.resize(size_t(m_bufferSize));
-                bundle.res.customRenderSize = { m_renderWidth, m_renderHeight };
-                m_sized = true;
-            }
-
-            bundle.draw.currentTime = m_simTime;
-            m_simTime += 0.016;
-
-            // Pump warmup frames so GPU particle simulation and previous state settle before readback.
-            if (frame >= 2 && !requested && !TryRequestReadback(requestId, requested))
-            {
-                return false;
-            }
-
-            if (!UploadFrameOverlays(spec, resetGpu && frame == 0) ||
-                !Check(qrDrawFrame(m_instance, &bundle.draw), "draw frame"))
-            {
-                return false;
-            }
-
-            if (requested)
-            {
-                QrBool32 done = QR_FALSE;
-                if (!Check(qrGetFrameReadbackStatus(m_instance, requestId, &done), "readback status"))
-                {
-                    return false;
-                }
-                if (done == QR_TRUE)
-                {
-                    m_gpuContext.pDevice->waitForIdle();
-                    outSample.width = m_renderWidth;
-                    outSample.height = m_renderHeight;
-                    outSample.rowPitch = m_rowPitch;
-                    outSample.pixels = m_readbackBuffer;
-                    ComputeCenterRgb(outSample);
-                    return ReadCenterDepthNdc(outSample);
-                }
+                return true;
             }
         }
 
@@ -679,21 +726,6 @@ public:
     }
 
 private:
-    struct DrawFrameBundle
-    {
-        DrawFrameBundle() = default;
-        DrawFrameBundle(const DrawFrameBundle &) = delete;
-        DrawFrameBundle &operator=(const DrawFrameBundle &) = delete;
-
-        QrDrawFrameRenderResolutionParams res = {};
-        QrDrawFrameSkyParams sky = {};
-        QrDrawFrameTonemappingParams tonemapping = {};
-        QrDrawFrameBloomParams bloom = {};
-        QrDrawFrameTexturesParams textures = {};
-        QrDrawFrameIlluminationParams illum = {};
-        QrDrawFrameInfo draw = {};
-    };
-
     void InitDrawFrameBundle(DrawFrameBundle &bundle, const OverlayUploadSpec &spec) const
     {
         bundle.res.upscaleTechnique = QR_RENDER_UPSCALE_TECHNIQUE_NEAREST;
@@ -1068,7 +1100,7 @@ private:
         for (int i = 0; i < lightCount; i++)
         {
             QrSphericalLightUploadInfo light = {};
-            light.uniqueID = uint64_t(201 + i);
+            light.uniqueID = 201ull + uint64_t(i);
             light.color = { 45.0f, 45.0f, 45.0f };
             light.position = { lightXs[i], 1.2f, z + 1.2f };
             light.radius = 0.5f;
@@ -1102,6 +1134,76 @@ private:
         return Check(qrSpawnParticleBurst(m_instance, &burst), "spawn red gpu burst");
     }
 
+    bool UploadBehindParticle(float dirSign)
+    {
+        QrParticlePoint point = {};
+        point.position[0] = -1.5f;
+        point.position[1] = -1.5f;
+        point.position[2] = 10.0f * dirSign;
+        point.packedColor = 0xFFFFFFFFu;
+        point.size = 4.0f;
+        point.cluster = 0xFFFFFFFFu;
+
+        QrParticleUploadInfo particles = {};
+        particles.pPoints = &point;
+        particles.count = 1;
+        particles.material = m_redMaterial;
+        particles.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
+                                  QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
+                                  QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
+                                  QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
+        particles.smokeLook = { { 0.0f, 1.0f, 10.0f, 0.0f } };
+        particles.viewRight = { { 1.0f, 0.0f, 0.0f } };
+        particles.viewUp = { { 0.0f, 1.0f, 0.0f } };
+        return Check(qrUploadParticles(m_instance, &particles), "upload behind particle");
+    }
+
+    bool UploadGpuAndSmokeOverlays(const OverlayUploadSpec &spec, bool spawnGpuBurst, float dirSign)
+    {
+        if (spawnGpuBurst && spec.uploadGpuParticlesBehind)
+        {
+            const float boxX = spec.gpuParticlesBehindBoxX;
+            const uint32_t count = (boxX > 0.0f) ? 64u : 16u;
+            if (!SpawnRedGpuBurst(spec.gpuParticlesBehindX, 10.0f * dirSign, boxX, count))
+            {
+                return false;
+            }
+        }
+        if (spawnGpuBurst && spec.uploadGpuParticlesInFront &&
+            !SpawnRedGpuBurst(0.0f, 2.5f * dirSign, 0.0f, 16u))
+        {
+            return false;
+        }
+        if (spec.uploadVolSmokeBehind &&
+            !UploadVolSmokeQuad(spec.volSmokeBehindX, 10.0f * dirSign,
+                                spec.uploadVolSmokeBehindWide))
+        {
+            return false;
+        }
+        return !spec.uploadVolSmokeInFront || UploadVolSmokeQuad(0.0f, 2.5f * dirSign, false);
+    }
+
+    bool UploadDepthOnlySkyOccluder(float dirSign, const uint32_t *indices)
+    {
+        QrVertex skyVerts[4] = {};
+        MakeQuadVertices(3.0f, 5.0f * dirSign, skyVerts);
+
+        QrRasterizedGeometryUploadInfo skyOcc = {};
+        skyOcc.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
+        skyOcc.vertexCount = 4;
+        skyOcc.pVertices = skyVerts;
+        skyOcc.indexCount = 6;
+        skyOcc.pIndices = indices;
+        skyOcc.transform = MakeIdentityTransform();
+        skyOcc.color = { 1.0f, 1.0f, 1.0f, 1.0f };
+        skyOcc.material = QR_NO_MATERIAL;
+        skyOcc.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
+                               QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE |
+                               QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY;
+        return Check(qrUploadRasterizedGeometry(m_instance, &skyOcc, nullptr, nullptr),
+                     "upload depth-only sky occluder");
+    }
+
     bool UploadFrameOverlays(const OverlayUploadSpec &spec, bool spawnGpuBurst)
     {
         QrDirectionalLightUploadInfo sun = {};
@@ -1126,92 +1228,24 @@ private:
         {
             return false;
         }
-
-        if (spec.uploadParticleBehind)
-        {
-            QrParticlePoint point = {};
-            point.position[0] = -1.5f;
-            point.position[1] = -1.5f;
-            point.position[2] = 10.0f * dirSign;
-            point.packedColor = 0xFFFFFFFFu;
-            point.size = 4.0f;
-            point.cluster = 0xFFFFFFFFu;
-
-            QrParticleUploadInfo particles = {};
-            particles.pPoints = &point;
-            particles.count = 1;
-            particles.material = m_redMaterial;
-            particles.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_BLEND_ENABLE |
-                                      QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
-                                      QR_RASTERIZED_GEOMETRY_STATE_PARTICLE |
-                                      QR_RASTERIZED_GEOMETRY_STATE_PARTICLE_SPRITE;
-            particles.smokeLook = { { 0.0f, 1.0f, 10.0f, 0.0f } };
-            particles.viewRight = { { 1.0f, 0.0f, 0.0f } };
-            particles.viewUp = { { 0.0f, 1.0f, 0.0f } };
-            if (!Check(qrUploadParticles(m_instance, &particles), "upload behind particle"))
-            {
-                return false;
-            }
-        }
-
-        if (spawnGpuBurst && spec.uploadGpuParticlesBehind)
-        {
-            const float boxX = spec.gpuParticlesBehindBoxX;
-            const uint32_t count = (boxX > 0.0f) ? 64u : 16u;
-            if (!SpawnRedGpuBurst(spec.gpuParticlesBehindX, 10.0f * dirSign, boxX, count))
-            {
-                return false;
-            }
-        }
-
-        if (spawnGpuBurst && spec.uploadGpuParticlesInFront &&
-            !SpawnRedGpuBurst(0.0f, 2.5f * dirSign, 0.0f, 16u))
+        if (spec.uploadParticleBehind && !UploadBehindParticle(dirSign))
         {
             return false;
         }
-
-        if (spec.uploadVolSmokeBehind &&
-            !UploadVolSmokeQuad(spec.volSmokeBehindX, 10.0f * dirSign,
-                                spec.uploadVolSmokeBehindWide))
+        if (!UploadGpuAndSmokeOverlays(spec, spawnGpuBurst, dirSign))
         {
             return false;
         }
-
-        if (spec.uploadVolSmokeInFront &&
-            !UploadVolSmokeQuad(0.0f, 2.5f * dirSign, false))
-        {
-            return false;
-        }
-
         if (spec.uploadSpriteInFront &&
             !UploadFrameSprite(0.0f, 1.5f, 2.0f * dirSign, frontIndices, "upload front sprite"))
         {
             return false;
         }
-
         // Upload the depth-only sky occluder AFTER visible overlays to also verify pass ordering.
-        if (spec.uploadDepthOnlySky)
+        if (spec.uploadDepthOnlySky &&
+            !UploadDepthOnlySkyOccluder(dirSign, spec.backFacingSky ? backIndices : frontIndices))
         {
-            QrVertex skyVerts[4] = {};
-            MakeQuadVertices(3.0f, 5.0f * dirSign, skyVerts);
-
-            QrRasterizedGeometryUploadInfo skyOcc = {};
-            skyOcc.renderType = QR_RASTERIZED_GEOMETRY_RENDER_TYPE_DEFAULT;
-            skyOcc.vertexCount = 4;
-            skyOcc.pVertices = skyVerts;
-            skyOcc.indexCount = 6;
-            skyOcc.pIndices = spec.backFacingSky ? backIndices : frontIndices;
-            skyOcc.transform = MakeIdentityTransform();
-            skyOcc.color = { 1.0f, 1.0f, 1.0f, 1.0f };
-            skyOcc.material = QR_NO_MATERIAL;
-            skyOcc.pipelineState = QR_RASTERIZED_GEOMETRY_STATE_DEPTH_TEST |
-                                   QR_RASTERIZED_GEOMETRY_STATE_DEPTH_WRITE |
-                                   QR_RASTERIZED_GEOMETRY_STATE_DEPTH_ONLY;
-            if (!Check(qrUploadRasterizedGeometry(m_instance, &skyOcc, nullptr, nullptr),
-                       "upload depth-only sky occluder"))
-            {
-                return false;
-            }
+            return false;
         }
 
         return true;

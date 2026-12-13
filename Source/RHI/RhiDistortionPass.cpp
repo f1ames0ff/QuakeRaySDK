@@ -657,57 +657,49 @@ void RhiDistortionPass::EnsureDummyOccluderDepthInitialized(nvrhi::ICommandList 
     dummyOccluderDepthInitialized = true;
 }
 
-bool RhiDistortionPass::PreparePassSets(Target &target, const RenderInputs &inputs)
+nvrhi::ITexture *RhiDistortionPass::ResolveOccluderDepth(nvrhi::ICommandList *pCommandList,
+                                                         nvrhi::ITexture *pRequested)
 {
-    nvrhi::ITexture *const pHdrSource = inputs.pHdrSource;
-    nvrhi::ITexture *const pOccluderDepth =
-        (inputs.pOccluderDepth != nullptr) ? inputs.pOccluderDepth : dummyOccluderDepthTexture.Get();
-    if (pHdrSource == nullptr || pOccluderDepth == nullptr)
+    if (pRequested != nullptr)
     {
-        return false;
+        return pRequested;
     }
-
-    if (pOccluderDepth == dummyOccluderDepthTexture.Get())
+    if (dummyOccluderDepthTexture == nullptr)
     {
-        EnsureDummyOccluderDepthInitialized(inputs.pCommandList);
+        return nullptr;
     }
+    EnsureDummyOccluderDepthInitialized(pCommandList);
+    return dummyOccluderDepthTexture.Get();
+}
 
-    const uint64_t occluderNative =
-        pOccluderDepth->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
-    const bool occluderChanged =
-        target.occluderDepthPtr != pOccluderDepth || target.occluderDepthNative != occluderNative;
-
-    if (target.accumPassSet == nullptr || occluderChanged)
+bool RhiDistortionPass::EnsureAccumPassSet(Target &target,
+                                             nvrhi::ITexture *pOccluderDepth,
+                                             bool occluderChanged)
+{
+    if (target.accumPassSet != nullptr && !occluderChanged)
     {
-        if (target.accumPassSet != nullptr && frameContext != nullptr)
-        {
-            frameContext->Retire(std::move(target.accumPassSet));
-        }
-        target.accumPassSet = nullptr;
-
-        nvrhi::BindingSetDesc desc;
-        desc.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, target.paramsBuffer));
-        desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, target.primitivesBuffer));
-        desc.addItem(nvrhi::BindingSetItem::Texture_UAV(2, target.distortionFieldTexture));
-        desc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, pOccluderDepth));
-        target.accumPassSet = device->createBindingSet(desc, accumPassLayout);
-        if (target.accumPassSet == nullptr)
-        {
-            return false;
-        }
-    }
-
-    const uint64_t nativeHandle = pHdrSource->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
-    if (target.applyPassSet != nullptr &&
-        target.hdrSourcePtr == pHdrSource &&
-        target.hdrSourceNative == nativeHandle &&
-        !occluderChanged)
-    {
-        target.occluderDepthPtr = pOccluderDepth;
-        target.occluderDepthNative = occluderNative;
         return true;
     }
+    if (target.accumPassSet != nullptr && frameContext != nullptr)
+    {
+        frameContext->Retire(std::move(target.accumPassSet));
+    }
+    target.accumPassSet = nullptr;
 
+    nvrhi::BindingSetDesc desc;
+    desc.addItem(nvrhi::BindingSetItem::ConstantBuffer(0, target.paramsBuffer));
+    desc.addItem(nvrhi::BindingSetItem::StructuredBuffer_SRV(1, target.primitivesBuffer));
+    desc.addItem(nvrhi::BindingSetItem::Texture_UAV(2, target.distortionFieldTexture));
+    desc.addItem(nvrhi::BindingSetItem::Texture_SRV(3, pOccluderDepth));
+    target.accumPassSet = device->createBindingSet(desc, accumPassLayout);
+    return target.accumPassSet != nullptr;
+}
+
+bool RhiDistortionPass::EnsureApplyPassSet(Target &target,
+                                             nvrhi::ITexture *pHdrSource,
+                                             uint64_t hdrNative,
+                                             nvrhi::ITexture *pOccluderDepth)
+{
     if (target.applyPassSet != nullptr && frameContext != nullptr)
     {
         frameContext->Retire(std::move(target.applyPassSet));
@@ -729,7 +721,39 @@ bool RhiDistortionPass::PreparePassSets(Target &target, const RenderInputs &inpu
     }
 
     target.hdrSourcePtr = pHdrSource;
-    target.hdrSourceNative = nativeHandle;
+    target.hdrSourceNative = hdrNative;
+    return true;
+}
+
+bool RhiDistortionPass::PreparePassSets(Target &target, const RenderInputs &inputs)
+{
+    nvrhi::ITexture *const pHdrSource = inputs.pHdrSource;
+    nvrhi::ITexture *const pOccluderDepth = ResolveOccluderDepth(inputs.pCommandList, inputs.pOccluderDepth);
+    if (pHdrSource == nullptr || pOccluderDepth == nullptr)
+    {
+        return false;
+    }
+
+    const uint64_t occluderNative =
+        pOccluderDepth->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
+    const bool occluderChanged =
+        target.occluderDepthPtr != pOccluderDepth || target.occluderDepthNative != occluderNative;
+
+    if (!EnsureAccumPassSet(target, pOccluderDepth, occluderChanged))
+    {
+        return false;
+    }
+
+    const uint64_t nativeHandle = pHdrSource->getNativeObject(nvrhi::ObjectTypes::VK_Image).integer;
+    const bool applyValid = target.applyPassSet != nullptr &&
+                            target.hdrSourcePtr == pHdrSource &&
+                            target.hdrSourceNative == nativeHandle &&
+                            !occluderChanged;
+    if (!applyValid && !EnsureApplyPassSet(target, pHdrSource, nativeHandle, pOccluderDepth))
+    {
+        return false;
+    }
+
     target.occluderDepthPtr = pOccluderDepth;
     target.occluderDepthNative = occluderNative;
     return true;
