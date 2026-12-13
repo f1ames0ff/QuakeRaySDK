@@ -16,16 +16,19 @@
 # 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 #
 
-"""Convert Lotus Normal, Lotus Depth, DeepBump, StableDelight, and RealPLKSR models to unquantized FP16 GGUF v3."""
+"""Convert PBRFusion4, StableDelight, and RealPLKSR models to unquantized FP16 GGUF v3."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
+import json
 import math
 import os
 import struct
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,50 +43,34 @@ GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_MAX_NAME = 64
 
-DEFAULT_MODEL_KEYS = ("lotus-normal-d-v1-1", "lotus-depth-d-v2-0-disparity", "deepbump256")
+DEFAULT_MODEL_KEYS = ("pbrfusion4",)
 
 
 @dataclass(frozen=True)
 class ModelSpec:
-    """Metadata mapping local ONNX / HuggingFace / PyTorch sources to GGUF output filenames."""
+    """Metadata mapping HuggingFace / safetensors / PyTorch sources to GGUF output filenames."""
 
     key: str
-    onnx_name: str
     gguf_name: str
     arch: str
     variant: str
     hf_repo: str = ""
+    safetensors_name: str = ""
     pth_name: str = ""
     pth_url: str = ""
 
 
 MODEL_SPECS: dict[str, ModelSpec] = {
-    "lotus-normal-d-v1-1": ModelSpec(
-        key="lotus-normal-d-v1-1",
-        onnx_name="lotus-normal-d-v1-1.onnx",
-        gguf_name="lotus-normal-d-v1-1-fp16.gguf",
+    "pbrfusion4": ModelSpec(
+        key="pbrfusion4",
+        gguf_name="pbrfusion4-fp16.gguf",
         arch="lotus",
-        variant="normal",
-        hf_repo="jingheya/lotus-normal-d-v1-1",
-    ),
-    "lotus-depth-d-v2-0-disparity": ModelSpec(
-        key="lotus-depth-d-v2-0-disparity",
-        onnx_name="lotus-depth-d-v2-0-disparity.onnx",
-        gguf_name="lotus-depth-d-v2-0-disparity-fp16.gguf",
-        arch="lotus",
-        variant="depth",
-        hf_repo="jingheya/lotus-depth-d-v2-0-disparity",
-    ),
-    "deepbump256": ModelSpec(
-        key="deepbump256",
-        onnx_name="deepbump256.onnx",
-        gguf_name="deepbump256-fp16.gguf",
-        arch="deepbump",
-        variant="normal",
+        variant="pbrfusion4",
+        hf_repo="NightRaven109/PBRFusion4",
+        safetensors_name="PBRFusion4.safetensors",
     ),
     "yoso-delight-v0-4-base": ModelSpec(
         key="yoso-delight-v0-4-base",
-        onnx_name="",
         gguf_name="yoso-delight-v0-4-base-fp16.gguf",
         arch="delight",
         variant="delight",
@@ -91,7 +78,6 @@ MODEL_SPECS: dict[str, ModelSpec] = {
     ),
     "4x-pbrify-rplksrd-v3": ModelSpec(
         key="4x-pbrify-rplksrd-v3",
-        onnx_name="",
         gguf_name="4x-pbrify-rplksrd-v3-fp16.gguf",
         arch="realplksr",
         variant="upscale4x",
@@ -188,52 +174,82 @@ def write_gguf_file(
     tmp_path.replace(out_path)
 
 
-def fuse_conv_and_batchnorm(
-    conv_w: object,
-    conv_b: object | None,
-    gamma: object,
-    beta: object,
-    running_mean: object,
-    running_var: object,
-    eps: float = 1e-5,
-) -> tuple[object, object]:
-    """Fold Conv2d weights/bias with BatchNorm2d inference parameters in float64."""
-    import numpy as np
-
-    scale = gamma.astype(np.float64) / np.sqrt(running_var.astype(np.float64) + float(eps))
-    fused_w = conv_w.astype(np.float64) * scale.reshape((-1, 1, 1, 1))
-    base_b = np.zeros_like(running_mean, dtype=np.float64) if conv_b is None else conv_b.astype(np.float64)
-    fused_b = (base_b - running_mean.astype(np.float64)) * scale + beta.astype(np.float64)
-    return fused_w.astype(np.float16), fused_b.astype(np.float32)
-
-
 def _silu_f32(x: object) -> object:
     import numpy as np
 
     return x * (1.0 / (1.0 + np.exp(-x)))
 
 
-def _compute_lotus_fused_emb(inits: dict[str, object], freqs: object) -> object:
-    import numpy as np
+def _silu_scalar(x: float) -> float:
+    return x / (1.0 + math.exp(-x))
 
-    t_val = float(inits["t_step"].reshape(-1)[0])
-    args = (t_val * freqs.astype(np.float32)).reshape(-1)
-    t_emb = np.concatenate([np.cos(args), np.sin(args)], axis=0).astype(np.float32)
 
-    w1 = inits["unet.time_embedding.linear_1.weight"].astype(np.float32)
-    b1 = inits["unet.time_embedding.linear_1.bias"].astype(np.float32)
-    w2 = inits["unet.time_embedding.linear_2.weight"].astype(np.float32)
-    b2 = inits["unet.time_embedding.linear_2.bias"].astype(np.float32)
-    temb = _silu_f32(t_emb @ w1.T + b1) @ w2.T + b2
+def _linear_1d(vec: Sequence[float], weight: object, bias: object | None) -> list[float]:
+    if hasattr(weight, "T"):
+        import numpy as np
 
-    cw1 = inits["unet.class_embedding.linear_1.weight"].astype(np.float32)
-    cb1 = inits["unet.class_embedding.linear_1.bias"].astype(np.float32)
-    cw2 = inits["unet.class_embedding.linear_2.weight"].astype(np.float32)
-    cb2 = inits["unet.class_embedding.linear_2.bias"].astype(np.float32)
-    task = inits["task_emb"].astype(np.float32).reshape(-1)
-    cemb = _silu_f32(task @ cw1.T + cb1) @ cw2.T + cb2
+        arr = np.asarray(vec, dtype=np.float32) @ weight.astype(np.float32).T
+        if bias is not None:
+            arr = arr + bias.astype(np.float32)
+        return [float(v) for v in arr.tolist()]
+    out: list[float] = []
+    for row_idx, row in enumerate(weight):
+        acc = sum(float(v) * float(w) for v, w in zip(vec, row, strict=True))
+        if bias is not None:
+            acc += float(bias[row_idx])
+        out.append(acc)
+    return out
 
-    return (temb + cemb).astype(np.float32)
+
+def build_lotus_timestep_embedding(timestep: float = 999.0, half_dim: int = 160) -> list[float]:
+    """Compute SD2 sinusoidal timestep embedding with flip_sin_to_cos=True."""
+    freqs = [math.exp(-math.log(10000.0) * float(i) / float(half_dim)) for i in range(half_dim)]
+    args = [float(timestep) * freq for freq in freqs]
+    return [math.cos(a) for a in args] + [math.sin(a) for a in args]
+
+
+def build_pbrfusion4_task_embedding() -> list[float]:
+    """Compute PBRFusion4 single-pass Lotus task embedding [sin(1), sin(0), cos(1), cos(0)]."""
+    return [math.sin(1.0), math.sin(0.0), math.cos(1.0), math.cos(0.0)]
+
+
+def _compute_lotus_fused_emb(
+    weights: dict[str, object],
+    timestep: float = 999.0,
+    task_emb: Sequence[float] | None = None,
+) -> object:
+    """Fuse SD2 timestep MLP and Lotus class-projection MLP into lotus.emb [1280]."""
+    t_emb = build_lotus_timestep_embedding(timestep)
+    task = list(build_pbrfusion4_task_embedding() if task_emb is None else task_emb)
+
+    t_h = _linear_1d(
+        t_emb,
+        weights["unet.time_embedding.linear_1.weight"],
+        weights.get("unet.time_embedding.linear_1.bias"),
+    )
+    temb = _linear_1d(
+        [_silu_scalar(v) for v in t_h],
+        weights["unet.time_embedding.linear_2.weight"],
+        weights.get("unet.time_embedding.linear_2.bias"),
+    )
+
+    c_h = _linear_1d(
+        task,
+        weights["unet.class_embedding.linear_1.weight"],
+        weights.get("unet.class_embedding.linear_1.bias"),
+    )
+    cemb = _linear_1d(
+        [_silu_scalar(v) for v in c_h],
+        weights["unet.class_embedding.linear_2.weight"],
+        weights.get("unet.class_embedding.linear_2.bias"),
+    )
+
+    fused = [float(a) + float(b) for a, b in zip(temb, cemb, strict=True)]
+    if importlib.util.find_spec("numpy") is not None:
+        import numpy as np
+
+        return np.asarray(fused, dtype=np.float32)
+    return fused
 
 
 def compact_lotus_tensor_name(name: str) -> str:
@@ -268,22 +284,30 @@ def compact_lotus_tensor_name(name: str) -> str:
     return name
 
 
-def _map_lotus_anon_name(node_name: str) -> tuple[str, bool]:
-    parts = [p for p in node_name.split("/") if p]
-    op_leaf = parts[-1]
-    base = ".".join(parts[:-1])
-    if base.startswith("encoder.") or base.startswith("decoder.") or base in (
-        "quant_conv",
-        "post_quant_conv",
-    ):
-        base = "vae." + base
-    if "MatMul" in op_leaf:
-        return f"{base}.weight", True
-    if "Mul" in op_leaf:
-        return f"{base}.weight", False
-    if "Add" in op_leaf:
-        return f"{base}.bias", False
-    raise RuntimeError(f"Unexpected anonymous ONNX initializer consumer node: {node_name}")
+def classify_pbrfusion4_tensor(raw_name: str, ndim: int) -> tuple[str, int] | None:
+    """Filter and map a PBRFusion4 safetensors tensor key to (gguf_name, ggml_type)."""
+    if not (raw_name.startswith("vae.") or raw_name.startswith("unet.")):
+        return None
+    if "time_embedding" in raw_name or "class_embedding" in raw_name:
+        return None
+    short_name = compact_lotus_tensor_name(raw_name)
+    if len(short_name.encode("utf-8")) >= GGML_MAX_NAME:
+        raise ValueError(f"GGUF tensor name exceeds {GGML_MAX_NAME - 1} bytes: {short_name}")
+    ggml_type = GGML_TYPE_F32 if ndim == 1 else GGML_TYPE_F16
+    return short_name, ggml_type
+
+
+def normalize_text_encoder_key(raw_key: str, expected_keys: set[str]) -> str | None:
+    """Map a `text_encoder.*` safetensors key to CLIPTextModel's state_dict key."""
+    if not raw_key.startswith("text_encoder."):
+        return None
+    sub_key = raw_key[len("text_encoder.") :]
+    if sub_key in expected_keys:
+        return sub_key
+    prefixed = f"text_model.{sub_key}"
+    if prefixed in expected_keys:
+        return prefixed
+    return None
 
 
 def _to_tensor_entry(name: str, arr: object, ggml_type: int) -> GgufTensorEntry:
@@ -294,105 +318,111 @@ def _to_tensor_entry(name: str, arr: object, ggml_type: int) -> GgufTensorEntry:
     return GgufTensorEntry(name=name, dims_c=tuple(cont.shape), ggml_type=ggml_type, raw_bytes=cont.tobytes())
 
 
-def _collect_consumers_and_freqs(model: object, inits: dict[str, object]) -> tuple[dict[str, list[object]], object]:
+def _write_embedded_tokenizer(meta: dict[str, str], tok_dir: Path) -> None:
+    tok_dir.mkdir(parents=True, exist_ok=True)
+    wrote_any = False
+    for meta_key, content in meta.items():
+        if not meta_key.startswith("tokenizer/"):
+            continue
+        leaf = meta_key[len("tokenizer/") :]
+        if not leaf or "/" in leaf or "\\" in leaf or leaf in (".", ".."):
+            raise ValueError(f"Invalid embedded tokenizer filename in metadata: {meta_key}")
+        (tok_dir / leaf).write_text(content, encoding="utf-8")
+        wrote_any = True
+    if not wrote_any:
+        raise RuntimeError("PBRFusion4 safetensors __metadata__ is missing tokenizer/* files.")
+
+
+def _compute_pbrfusion4_context_f32(meta: dict[str, str], text_tensors: dict[str, object]) -> object:
     import numpy as np
+    import torch
+    from transformers import CLIPTextConfig, CLIPTextModel, CLIPTokenizer
 
-    consumers: dict[str, list[object]] = {}
-    freqs = None
-    for node in model.graph.node:
-        for inp in node.input:
-            if inp in inits:
-                consumers.setdefault(inp, []).append(node)
-        if node.op_type == "Constant" and node.name == "/unet/time_proj/Constant_1":
-            for attr in node.attribute:
-                if attr.name == "value":
-                    from onnx import numpy_helper
+    if "text_encoder/config.json" not in meta:
+        raise RuntimeError("PBRFusion4 safetensors __metadata__ is missing text_encoder/config.json.")
 
-                    freqs = numpy_helper.to_array(attr.t)
-    if freqs is None:
-        half_dim = 160
-        freqs = np.exp(-math.log(10000.0) * np.arange(half_dim, dtype=np.float32) / float(half_dim))
-    return consumers, freqs
+    with tempfile.TemporaryDirectory(prefix="pbrfusion4_tok_") as tmp:
+        tok_dir = Path(tmp) / "tokenizer"
+        _write_embedded_tokenizer(meta, tok_dir)
+        tokenizer = CLIPTokenizer.from_pretrained(str(tok_dir))
 
+    te_cfg = CLIPTextConfig(**json.loads(meta["text_encoder/config.json"]))
+    text_encoder = CLIPTextModel(te_cfg).to(dtype=torch.float32)
+    text_encoder.eval()
 
-def _is_skipped_lotus_init(init_name: str) -> bool:
-    return (
-        init_name in ("t_step", "task_emb")
-        or "time_embedding" in init_name
-        or "class_embedding" in init_name
+    expected_keys = set(text_encoder.state_dict().keys())
+    mapped_sd: dict[str, torch.Tensor] = {}
+    for raw_key, arr in text_tensors.items():
+        dst_key = normalize_text_encoder_key(raw_key, expected_keys)
+        if dst_key is None:
+            if raw_key.endswith("position_ids"):
+                continue
+            raise RuntimeError(f"Unexpected PBRFusion4 text_encoder tensor: {raw_key}")
+        mapped_sd[dst_key] = torch.from_numpy(np.ascontiguousarray(arr)).to(dtype=torch.float32)
+
+    missing, unexpected = text_encoder.load_state_dict(mapped_sd, strict=False)
+    real_missing = [k for k in missing if not k.endswith("position_ids")]
+    if real_missing or unexpected:
+        raise RuntimeError(
+            f"PBRFusion4 text_encoder state_dict mismatch (missing={real_missing}, unexpected={unexpected})"
+        )
+
+    tok = tokenizer(
+        "",
+        padding="max_length",
+        max_length=tokenizer.model_max_length,
+        truncation=True,
+        return_tensors="pt",
     )
+    with torch.no_grad():
+        emb = text_encoder(tok.input_ids, attention_mask=None)[0][0]
+    arr_out = emb.cpu().numpy().astype(np.float32)
+    if arr_out.shape != (77, 1024):
+        raise RuntimeError(f"Unexpected PBRFusion4 context shape {arr_out.shape}, expected (77, 1024)")
+    return arr_out
 
 
-def _resolve_lotus_names(
-    init_name: str,
-    consumers: dict[str, list[object]],
-    seen_names: set[str],
-) -> tuple[str, str, bool]:
-    canonical = init_name
-    need_transpose = False
-    if init_name.startswith("onnx::"):
-        nodes = consumers.get(init_name, [])
-        if len(nodes) != 1:
-            raise RuntimeError(f"Expected single consumer for {init_name}, got {len(nodes)}")
-        canonical, need_transpose = _map_lotus_anon_name(nodes[0].name)
-    if canonical in seen_names:
-        raise RuntimeError(f"Duplicate canonical tensor name: {canonical}")
-    seen_names.add(canonical)
+def convert_pbrfusion4_safetensors_to_gguf(
+    spec: ModelSpec, safetensors_path: Path, out_path: Path
+) -> Path:
+    """Convert a single-file PBRFusion4.safetensors checkpoint into unquantized FP16 GGUF v3."""
+    from safetensors import safe_open
 
-    short_name = compact_lotus_tensor_name(canonical)
-    if short_name in seen_names and short_name != canonical:
-        raise RuntimeError(f"Duplicate compacted tensor name: {short_name}")
-    seen_names.add(short_name)
-    return canonical, short_name, need_transpose
+    text_tensors: dict[str, object] = {}
+    emb_weights: dict[str, object] = {}
+    model_entries: list[GgufTensorEntry] = []
+    seen_names: set[str] = {"lotus.emb", "lotus.context"}
 
+    with safe_open(str(safetensors_path), framework="pt", device="cpu") as fp:
+        meta = fp.metadata() or {}
+        for raw_key in sorted(fp.keys()):
+            tensor = fp.get_tensor(raw_key)
+            arr = tensor.detach().float().cpu().numpy()
+            if raw_key.startswith("text_encoder."):
+                text_tensors[raw_key] = arr
+                continue
+            if raw_key.startswith("unet.time_embedding.") or raw_key.startswith("unet.class_embedding."):
+                emb_weights[raw_key] = arr
+                continue
+            classified = classify_pbrfusion4_tensor(raw_key, arr.ndim)
+            if classified is None:
+                continue
+            short_name, ggml_type = classified
+            if short_name in seen_names:
+                raise RuntimeError(f"Duplicate compacted PBRFusion4 tensor name: {short_name}")
+            seen_names.add(short_name)
+            model_entries.append(_to_tensor_entry(short_name, arr, ggml_type))
 
-def _convert_single_lotus_initializer(
-    init_name: str,
-    arr: object,
-    consumers: dict[str, list[object]],
-    seen_names: set[str],
-) -> GgufTensorEntry | None:
-    if _is_skipped_lotus_init(init_name):
-        return None
-    if init_name == "prompt_embeds":
-        ctx = arr[0] if arr.ndim == 3 else arr
-        seen_names.add("lotus.context")
-        return _to_tensor_entry("lotus.context", ctx, GGML_TYPE_F32)
-
-    canonical, short_name, need_transpose = _resolve_lotus_names(init_name, consumers, seen_names)
-    if need_transpose:
-        arr = arr.T
-    if arr.ndim > 1 and (
-        ".norm" in canonical or ".group_norm." in canonical or "conv_norm_out" in canonical
-    ):
-        arr = arr.reshape(-1)
-    is_f32 = arr.ndim == 1
-    return _to_tensor_entry(short_name, arr, GGML_TYPE_F32 if is_f32 else GGML_TYPE_F16)
-
-
-def _collect_lotus_tensors(model_path: Path) -> list[GgufTensorEntry]:
-    import onnx
-    from onnx import numpy_helper
-
-    model = onnx.load(str(model_path))
-    inits = {init.name: numpy_helper.to_array(init) for init in model.graph.initializer}
-    consumers, freqs = _collect_consumers_and_freqs(model, inits)
+    context_f32 = _compute_pbrfusion4_context_f32(meta, text_tensors)
+    emb_f32 = _compute_lotus_fused_emb(emb_weights, timestep=999.0)
+    if emb_f32.shape != (1280,):
+        raise RuntimeError(f"Unexpected PBRFusion4 fused embedding shape {emb_f32.shape}, expected (1280,)")
 
     tensors: list[GgufTensorEntry] = [
-        _to_tensor_entry("lotus.emb", _compute_lotus_fused_emb(inits, freqs), GGML_TYPE_F32)
+        _to_tensor_entry("lotus.emb", emb_f32, GGML_TYPE_F32),
+        _to_tensor_entry("lotus.context", context_f32, GGML_TYPE_F32),
+        *model_entries,
     ]
-    seen_names: set[str] = {"lotus.emb"}
-
-    for init_name, arr in inits.items():
-        entry = _convert_single_lotus_initializer(init_name, arr, consumers, seen_names)
-        if entry is not None:
-            tensors.append(entry)
-    return tensors
-
-
-def convert_lotus_onnx_to_gguf(spec: ModelSpec, onnx_path: Path, out_path: Path) -> Path:
-    """Repack a local Lotus FP16 ONNX file cleanly into FP16 GGUF v3 without quantization."""
-    tensors = _collect_lotus_tensors(onnx_path)
     metadata: dict[str, object] = {
         "general.architecture": spec.arch,
         "general.name": spec.key,
@@ -400,80 +430,6 @@ def convert_lotus_onnx_to_gguf(spec: ModelSpec, onnx_path: Path, out_path: Path)
         "lotus.vae_scale_factor": 0.18215,
         "lotus.vae_norm_eps": 1e-6,
         "lotus.unet_norm_eps": 1e-5,
-    }
-    write_gguf_file(out_path, metadata, tensors)
-    return out_path
-
-
-def _extract_single_conv_pair(
-    node: object,
-    by_input: dict[str, list[object]],
-    inits: dict[str, object],
-    consumed: set[str],
-) -> list[GgufTensorEntry]:
-    w_name = node.input[1]
-    b_name = node.input[2] if len(node.input) > 2 and node.input[2] in inits else None
-    consumed.add(w_name)
-    if b_name:
-        consumed.add(b_name)
-    prefix = w_name[: -len(".weight")]
-
-    next_nodes = by_input.get(node.output[0], [])
-    bn = next_nodes[0] if len(next_nodes) == 1 and next_nodes[0].op_type == "BatchNormalization" else None
-    if bn is None:
-        entries = [_to_tensor_entry(f"{prefix}.weight", inits[w_name], GGML_TYPE_F16)]
-        if b_name:
-            entries.append(_to_tensor_entry(f"{prefix}.bias", inits[b_name], GGML_TYPE_F32))
-        return entries
-
-    eps = next((float(attr.f) for attr in bn.attribute if attr.name == "epsilon"), 1e-5)
-    for idx in range(1, 5):
-        consumed.add(bn.input[idx])
-    fw, fb = fuse_conv_and_batchnorm(
-        inits[w_name],
-        inits[b_name] if b_name else None,
-        inits[bn.input[1]],
-        inits[bn.input[2]],
-        inits[bn.input[3]],
-        inits[bn.input[4]],
-        eps,
-    )
-    return [
-        _to_tensor_entry(f"{prefix}.weight", fw, GGML_TYPE_F16),
-        _to_tensor_entry(f"{prefix}.bias", fb, GGML_TYPE_F32),
-    ]
-
-
-def _extract_conv_to_bn_pairs(graph: object, inits: dict[str, object]) -> tuple[list[GgufTensorEntry], set[str]]:
-    by_input: dict[str, list[object]] = {}
-    for node in graph.node:
-        for inp in node.input:
-            by_input.setdefault(inp, []).append(node)
-
-    tensors: list[GgufTensorEntry] = []
-    consumed: set[str] = set()
-    for node in graph.node:
-        if node.op_type == "Conv":
-            tensors.extend(_extract_single_conv_pair(node, by_input, inits, consumed))
-    return tensors, consumed
-
-
-def convert_deepbump_onnx_to_gguf(spec: ModelSpec, onnx_path: Path, out_path: Path) -> Path:
-    """Convert DeepBump ONNX with fused Conv+BatchNorm weights into FP16 GGUF v3."""
-    import onnx
-    from onnx import numpy_helper
-
-    model = onnx.load(str(onnx_path))
-    inits = {init.name: numpy_helper.to_array(init) for init in model.graph.initializer}
-    tensors, consumed = _extract_conv_to_bn_pairs(model.graph, inits)
-    if consumed != set(inits.keys()):
-        missing = sorted(set(inits.keys()) - consumed)
-        raise RuntimeError(f"Unconsumed DeepBump initializers: {missing}")
-
-    metadata: dict[str, object] = {
-        "general.architecture": spec.arch,
-        "general.name": spec.key,
-        "deepbump.tile_size": 256,
     }
     write_gguf_file(out_path, metadata, tensors)
     return out_path
@@ -620,6 +576,17 @@ def _resolve_hf_snapshot(hf_repo: str, hf_cache_dir: Path | None) -> Path:
     return Path(snap)
 
 
+def _resolve_hf_safetensors(hf_repo: str, filename: str, hf_cache_dir: Path | None) -> Path:
+    from huggingface_hub import hf_hub_download
+
+    path = hf_hub_download(
+        repo_id=hf_repo,
+        filename=filename,
+        cache_dir=str(hf_cache_dir) if hf_cache_dir is not None else None,
+    )
+    return Path(path)
+
+
 def _download_pth_file(url: str, dst_path: Path) -> Path:
     import urllib.request
 
@@ -688,13 +655,17 @@ def convert_realplksr_pth_to_gguf(spec: ModelSpec, pth_path: Path, out_path: Pat
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse CLI arguments for GGUF model conversion."""
-    parser = argparse.ArgumentParser(description="Convert Lotus, DeepBump, StableDelight, & RealPLKSR models to FP16 GGUF")
-    parser.add_argument("--from-onnx", action="store_true", help="Convert local cached ONNX files into GGUF")
-    parser.add_argument("--from-hf", action="store_true", help="Download/convert HuggingFace Diffusers models into GGUF")
+    parser = argparse.ArgumentParser(
+        description="Convert PBRFusion4, StableDelight, & RealPLKSR models to FP16 GGUF"
+    )
+    parser.add_argument(
+        "--from-safetensors", action="store_true", help="Convert local .safetensors files into GGUF"
+    )
+    parser.add_argument("--from-hf", action="store_true", help="Download/convert HuggingFace models into GGUF")
     parser.add_argument("--from-pth", action="store_true", help="Download/convert PyTorch .pth models into GGUF")
     parser.add_argument("--model", action="append", choices=sorted(MODEL_SPECS.keys()), help="Model key(s) to convert")
     parser.add_argument("--all", action="store_true", help="Convert all supported models")
-    parser.add_argument("--input-dir", type=Path, default=default_models_dir(), help="ONNX/.pth input directory")
+    parser.add_argument("--input-dir", type=Path, default=default_models_dir(), help=".safetensors/.pth input directory")
     parser.add_argument("--output-dir", type=Path, default=default_models_dir(), help="GGUF output directory")
     parser.add_argument("--hf-cache-dir", type=Path, default=None, help="Optional HuggingFace cache directory")
     parser.add_argument("--force", action="store_true", help="Overwrite existing GGUF files")
@@ -709,9 +680,27 @@ def _select_model_keys(args: argparse.Namespace) -> list[str]:
         return list(MODEL_SPECS.keys())
     if args.from_pth:
         return [k for k, v in MODEL_SPECS.items() if v.pth_name]
+    if args.from_safetensors:
+        return [k for k, v in MODEL_SPECS.items() if v.safetensors_name]
     if args.from_hf:
         return [k for k, v in MODEL_SPECS.items() if v.hf_repo]
     return list(DEFAULT_MODEL_KEYS)
+
+
+def _export_pbrfusion4(args: argparse.Namespace, spec: ModelSpec, out_path: Path) -> bool:
+    if args.from_safetensors:
+        st_path = args.input_dir / spec.safetensors_name
+        if not st_path.is_file():
+            raise FileNotFoundError(f"Missing .safetensors source: {st_path}")
+        convert_pbrfusion4_safetensors_to_gguf(spec, st_path, out_path)
+        return True
+    if args.from_hf and spec.hf_repo and spec.safetensors_name:
+        st_path = _resolve_hf_safetensors(spec.hf_repo, spec.safetensors_name, args.hf_cache_dir)
+        convert_pbrfusion4_safetensors_to_gguf(spec, st_path, out_path)
+        return True
+    if args.model:
+        raise RuntimeError(f"Model {spec.key} requires --from-hf or --from-safetensors")
+    return False
 
 
 def _export_single_model(args: argparse.Namespace, key: str) -> None:
@@ -720,12 +709,19 @@ def _export_single_model(args: argparse.Namespace, key: str) -> None:
     if out_path.is_file() and not args.force:
         print(f"Skipping existing {out_path} ({out_path.stat().st_size} bytes)")
         return
-    if spec.arch == "delight":
+    if spec.arch == "lotus":
+        if not _export_pbrfusion4(args, spec, out_path):
+            return
+    elif spec.arch == "delight":
         if not args.from_hf or not spec.hf_repo:
-            raise RuntimeError(f"Model {key} requires --from-hf")
+            if args.model:
+                raise RuntimeError(f"Model {key} requires --from-hf")
+            return
         convert_delight_hf_to_gguf(spec, _resolve_hf_snapshot(spec.hf_repo, args.hf_cache_dir), out_path)
     elif spec.arch == "realplksr":
         if not args.from_pth or not spec.pth_name:
+            if args.model:
+                raise RuntimeError(f"Model {key} requires --from-pth")
             return
         pth_path = args.input_dir / spec.pth_name
         if not pth_path.is_file():
@@ -734,26 +730,18 @@ def _export_single_model(args: argparse.Namespace, key: str) -> None:
             _download_pth_file(spec.pth_url, pth_path)
         convert_realplksr_pth_to_gguf(spec, pth_path, out_path)
     else:
-        if not args.from_onnx:
-            return
-        onnx_path = args.input_dir / spec.onnx_name
-        if not onnx_path.is_file():
-            raise FileNotFoundError(f"Missing ONNX source: {onnx_path}")
-        if spec.arch == "lotus":
-            convert_lotus_onnx_to_gguf(spec, onnx_path, out_path)
-        else:
-            convert_deepbump_onnx_to_gguf(spec, onnx_path, out_path)
+        raise RuntimeError(f"Unsupported model architecture: {spec.arch}")
     print(f"Wrote {out_path} ({out_path.stat().st_size} bytes, sha256={_file_sha256(out_path)})")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for converting local ONNX, HuggingFace, or .pth models into FP16 GGUF."""
+    """CLI entry point for converting HuggingFace, local .safetensors, or .pth models into FP16 GGUF."""
     args = parse_args(argv)
     if args.self_test:
         print("export_ai_gguf.py self-test OK")
         return 0
-    if not args.from_onnx and not args.from_hf and not args.from_pth:
-        raise RuntimeError("Pass --from-onnx, --from-hf, or --from-pth to convert models to FP16 GGUF.")
+    if not args.from_safetensors and not args.from_hf and not args.from_pth:
+        raise RuntimeError("Pass --from-safetensors, --from-hf, or --from-pth to convert models to FP16 GGUF.")
     for key in _select_model_keys(args):
         _export_single_model(args, key)
     return 0

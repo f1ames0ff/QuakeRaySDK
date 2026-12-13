@@ -16,7 +16,6 @@
 //
 
 #include "AiWorkerVram.h"
-#include "DeepBumpPipeline.h"
 #include "EditorAiWorkerProtocol.h"
 #include "GgufLoader.h"
 #include "LotusPipeline.h"
@@ -102,7 +101,7 @@ bool ParseCliArgs(int argc, char **argv, CliArgs &outArgs, std::string &outError
         outArgs.outputPath.empty())
     {
         outError =
-            "Usage: quakeray_ai_worker --model <gguf> --arch <lotus|deepbump|delight|realplksr> "
+            "Usage: quakeray_ai_worker --model <gguf> --arch <lotus|delight|realplksr> "
             "--input <qrai> --output <qrai>";
         return false;
     }
@@ -147,10 +146,6 @@ bool ExecuteWorkerJob(CliArgs &args, WorkerRunResult &result, std::string &err)
     else if (args.arch == "delight")
     {
         ok = qray_ai::RunDelightGgufPipeline(model, vkDev, args.opts, input, result);
-    }
-    else if (args.arch == "deepbump")
-    {
-        ok = qray_ai::RunDeepBumpGgufPipeline(model, vkDev, args.opts, input, result);
     }
     else if (args.arch == "realplksr")
     {

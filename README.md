@@ -26,37 +26,51 @@ Start with [AGENTS.md](AGENTS.md) and [docs/agent-integration-guide.md](docs/age
 
 The renderer core does not include game logic, map loaders, or host-specific
 assets. Bundled SDK fallback textures (`BlueNoise_LDR_RGBA_128.png` and
-`WaterNormal_n.png`) ship under `Assets/textures/`, while host-specific game
-textures, materials, and UI artwork stay in the host repository. The optional
-`quakerayeditor` target is a standalone host around `qray::renderer`; it
-includes OBJ/BSP loading, archive mounting (`.pak`/`.pk3`/`.pkz`/`.zip`),
+`WaterNormal_n.png`) ship under `Assets/textures/` and the bundled neutral HRTF
+dataset ships under `Assets/audio/quakeray-neutral.mhr`, while host-specific
+game textures, materials, and UI artwork stay in the host repository. The
+optional `quakerayeditor` target is a standalone host around `qray::renderer`;
+it includes OBJ/BSP loading, archive mounting (`.pak`/`.pk3`/`.pkz`/`.zip`),
 pluggable `EditorFormatAdapter` hooks, meter conversion via `EditorSpatial`
-(`qrSetSpatialConvention` + 40 units/m boundary), picking, material/light/render
-and `Physics` dismemberment cut-plane authoring with a shared 3D translate/rotate
-gizmo, local Vulkan AI PBR texture generation, and `EditorSceneRuntime`
-shared with runtime hosts.
+(`qrSetSpatialConvention` + 40 units/m boundary), picking, material, light,
+render, unified `Effects & VFX`, `Decorations`, and `Physics` dismemberment
+cut-plane authoring with a shared 3D translate/rotate gizmo, centralized
+localized inspector field metadata (`EditorFieldCatalog`), 100-step Undo/Redo,
+hybrid local Vulkan + Cloud Gemini AI PBR texture generation with 3x3 seam grid,
+and `EditorSceneRuntime` shared with runtime hosts.
 
-## Renderer highlights (`0.74.0`)
+## Features & Renderer Highlights (`0.82.0`)
 
-- **id Tech 8-inspired real-time lighting pipeline (default ON)**: cascaded world-space GPU Light Grid (15-axis OBB culling + power-weighted tail reservoir), 2-pass temporal/spatial Direct ReSTIR, cascaded + streaming local Irradiance Volumes, World Radiance Cache with same-frame warmup, 3-tier Final Gather GI, hybrid Hi-Z SSR/RT specular, Relief POM SSDO + contact shadows, single-pass Wronski transparency froxels, and multi-window Async Compute overlap; legacy cluster light-list/stats paths ship disabled by default (see [docs/idtech8-architecture.md](docs/idtech8-architecture.md)).
-- **Analytic 4K procedural sky, 3D LUT clouds & cosmic backdrops**: cached 256px spherical atmosphere LUTs, native 4K primary/reflection-ray sun, phased moon, starfield, and tilted-ring planets, prebaked 3D cloud noise LUTs + high-altitude cirrus, and cached procedural cosmic backdrops (Milky Way, Nebula Rift, Alien Void, Deep Galaxies).
-- **Modern materials, HDR & GPU effects**: native HDR output with wide-gamut tone mapping and brightness-scaled bloom, 3D froxel volumetric smoke, viewmodel-scale heat haze distortion and smooth-threshold weapon heat glow, GPU-physics particles (liquid blood optics, medium physics with decal-floor pass-through guard, liquid splashes, rain shatter), local-space moving-brush surface stains, dynamic-only and movable-brush projected decals, thin-sheet waterfalls & lock-free coplanar water normal smoothing, Relief POM, real-time SSS, and source-built AMD FSR 3.1.
-- **Host-independent rig, dismemberment & Jolt physics (`qray::dismember` / `qray::physics`)**: optional CPU modules providing `.qrig`/MD5 rig loading, generic vertex-animation SSDR rig baking, capped bounded-plane mesh slicing, dependency-free `qray.dismember.yaml` preset I/O, Jolt Physics ragdolls, dismembered chunk simulation, and wall-pinning parameterized via `QR_PhysicsCore_InitEx`.
-- **Standalone editor (`quakerayeditor`)**: interactive **Physics** tab for `.mdl`/`.qrig` dismemberment preset authoring, bounded cut-plane manipulation via the shared 3D translate/rotate gizmo, live capped mesh slicing preview, and `qray.dismember.yaml` session persistence.
+- **id Tech 8-inspired Real-Time Lighting & GI (default ON)**: cascaded world-space GPU Light Grid (15-axis OBB culling + power-weighted tail reservoir), 2-pass temporal/spatial Direct ReSTIR, cascaded + streaming local Irradiance Volumes, World Radiance Cache with same-frame warmup, 3-tier Final Gather GI, stabilized non-NEE emissive GI + moving-brush/dirty-light invalidation, hybrid Hi-Z SSR/RT specular, single-pass Wronski transparency froxels, multi-window Async Compute overlap, and multithreaded dynamic upload reserve/populate split with a 64-slot deferred light queue; legacy cluster light-list/stats paths ship disabled by default (see [docs/idtech8-architecture.md](docs/idtech8-architecture.md)).
+- **Analytic 4K Procedural Sky, Volumetric Clouds & Sky Occlusion**: cached 256 px spherical atmosphere LUTs, native 4K primary/reflection-ray sun, phased moon with moon aura, starfield, tilted-ring planets, upgraded 3D cloud noise LUTs + high-altitude cirrus, cached cosmic backdrops (Milky Way, Nebula Rift, Alien Void, Deep Galaxies), volumetric fog & god-ray shafts, and depth-only sky occluder raster state.
+- **Modern Materials, Liquids, Stains & GPU VFX**: native HDR output with AgX wide-gamut tone mapping and brightness-scaled bloom, source-built AMD FSR 3.1, Relief POM (adaptive near-field layers, binary search, cavity micro-AO, SSDO & contact shadows), real-time SSS, gloss-modulated metalness, host-independent GPU volumetric liquid waves, thin-sheet waterfalls & lock-free coplanar water normal smoothing, 3D froxel volumetric smoke, viewmodel-scale heat haze & weapon barrel heat glow, GPU-physics particles (liquid blood optics, medium physics with decal-floor pass-through guard, liquid splashes, rain shatter), local-space moving-brush surface stains, and dynamic-only / movable-brush projected decals.
+- **Engine-Agnostic Level Effects & Sprite Effects (`level_effects.h` / `sprite_effects.h`)**: shared `qray.lights.yaml` effect authoring, multi-layer GPU emitters, Glow Orb, core whiteness, source sync, nozzle tracking, smoke simulation, and BSP group tags (see [docs/sprite-effects.md](docs/sprite-effects.md)).
+- **Host-Independent Audio, Rigging, Dismemberment & Jolt Physics**:
+  - `qray::audio` — OpenAL Soft HRTF (bundled `Assets/audio/quakeray-neutral.mhr`), EFX reverb, and ray-traced acoustics (`Include/qray/audio_*.h`).
+  - `qray::dismember` & `qray::physics` — `.qrig`/MD5 rig loading, generic vertex-animation SSDR rig baking, capped bounded-plane mesh slicing, dependency-free `qray.dismember.yaml` preset I/O, Jolt Physics ragdolls, dismembered chunk simulation, and wall-pinning parameterized via `QR_PhysicsCore_InitEx`.
+- **Standalone Editor (`quakerayeditor`) & Shared Scene Runtime (`EditorSceneRuntime`)**: unified static scene/material/DTAL/overlay pipeline shared 1:1 with runtime hosts, pluggable `EditorFormatAdapter` hooks and archive mounting (`.pak`/`.pk3`/`.pkz`/`.zip`), authoring tabs for **Scene / Render** (including cosmic/cirrus/planet sky controls), **Lights / Entities** (shared 3D translate/rotate gizmo), **Materials**, **Effects & VFX**, **Decorations** (`qray.models.yaml`), and **Physics** (dismemberment cut-plane authoring & live capped mesh slicing), plus centralized localized inspector field descriptions (`EditorFieldCatalog`) and 100-step two-stack Undo/Redo (`EditorUndoHistory`).
+- **Hybrid Local Vulkan + Cloud AI PBR Texture Pipeline**: 3-tab `Upscale (4x-PBRify) -> De-lighting (StableDelight) -> PBR Fusion (PBRFusion4 FP16 GGUF)` local Vulkan Compute workflow (`quakeray_ai_worker` on `ggml-vulkan`, 75% VRAM cap, pure-C++ bilateral height smoothing, deterministic per-kind folders `textures/{upscaled,delit,height_map,normal_map,gloss_map}/`), optional **Cloud (Gemini API / Nano Banana 3)** mode with API key storage under **System -> AI Providers**, 3x3 numpad **Seam Grid** stitching & `Bridge center from neighbors`, persistent **Style Refs** (up to 4), multi-strip Height/Gloss calibration, 4-corner Scharr normals, live `3x3 Preview`, live override refresh on Base `Apply`, and a virtualized `64x64` GPU thumbnail material picker with persistent search filter.
+- **Clean-Room GPLv2+ Core**: clean-room GPLv2+ renderer core, shaders, audio, physics, and editor with standalone CMake package export and automated CPU/GPU test suites.
 
 ## Package contents
 
-- Package version `0.74.0`; the independently versioned C ABI is
+- Package version `0.82.0`; the independently versioned C ABI is
   `QR_API_VERSION 1.10.0000`.
 - `Include/qray/qray.h` — public C ABI, `QR_API_VERSION 1.10.0000`.
 - `Include/qray/host_contract.h` — C++20 scene/frame/update/host/sidecar
   contracts over the C ABI.
 - `Include/qray/gpu_context.h` — SDK-owned shared NVRHI/Vulkan context,
   create-time requirements and render-frame host callbacks.
+- `Include/qray/{level_effects,sprite_effects,effects_policy}.h` —
+  engine-agnostic level/sprite GPU effects runtime & policy contracts.
+- `Include/qray/{audio_acoustics,audio_device,audio_efx}.h` — optional OpenAL
+  Soft HRTF, EFX, and acoustics C API.
 - `Include/qray/{rig,dismember_preset,mesh_cut,rig_baker,physics}.h` — optional
   rigging, mesh slicing, YAML preset, SSDR baker, and Jolt physics C/C++ APIs.
 - `Assets/textures/` — bundled fallback runtime textures
   (`BlueNoise_LDR_RGBA_128.png`, `WaterNormal_n.png`).
+- `Assets/audio/quakeray-neutral.mhr` — bundled neutral HRTF dataset for
+  `qray::audio`.
 - `Source/` — renderer, RHI passes, lighting, shaders, and the FidelityFX API.
 - `cmake/qray_rendererConfig.cmake.in` — installed package config.
 - `cmake/nvrhi-max-binding-layouts.patch` — required NVRHI pin adjustment for the RT pipelines.
@@ -76,6 +90,7 @@ shared with runtime hosts.
 - `docs/idtech8-architecture.md` — id Tech 8 lighting pipeline, GPU bindings and host-independent defaults.
 - `docs/host-feature-matrix.md` — feature-to-ABI cross-reference for new hosts.
 - `docs/spatial-contract.md` — meter-valued inputs, orientation, and conversion contract.
+- `docs/sprite-effects.md` — engine-agnostic sprite and level effects runtime, emitters, and YAML authoring.
 - `docs/embedding.md` — host integration guide.
 - `docs/editor-parity.md` — standalone editor feature parity checklist and verification notes.
 
@@ -143,11 +158,13 @@ cmake --build build --config Debug --target quakerayeditor quakeray_ai_worker
 
 The editor target is `OFF` by default and does not change the renderer package.
 Passing `-DQR_GGML_SOURCE_DIR` builds the standalone `quakeray_ai_worker` helper
-used by `quakerayeditor`'s Vulkan AI PBR texture pipeline (4x upscaling, diffuse
-de-lighting, normal generation, depth/height/gloss synthesis, and Relief POM
-authoring running locally on 16 GB desktop GPUs including AMD Radeon via
-`ggml-vulkan`). See [editor/README.md](editor/README.md) for its scene path,
-local AI workflow, and runtime options.
+used by `quakerayeditor`'s Vulkan AI PBR texture pipeline (`4x-PBRify_RPLKSRd_V3`
+upscaling, `StableDelight` diffuse de-lighting, and `PBRFusion4` FP16 GGUF normal,
+depth/height, and gloss synthesis with Relief POM authoring running locally on
+desktop GPUs including AMD Radeon via `ggml-vulkan`), alongside optional Cloud
+Gemini API (`Nano Banana 3`) generation with 3x3 seam-grid continuity tools. See
+[editor/README.md](editor/README.md) for its scene path, hybrid AI workflow, and
+runtime options.
 
 ## Install and consume
 

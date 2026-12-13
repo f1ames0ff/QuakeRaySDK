@@ -210,7 +210,7 @@ constexpr EditorFieldSpec kDefaultEnglishFields[] = {
     { "material.roughness_override", "Roughness Override",
       "Override surface roughness (-0.02 resets to default)." },
     { "material.metalness_factor", "Metalness Factor",
-      "Uniform surface metalness multiplier (0 = dielectric, 1 = metal)." },
+      "Uniform surface metalness multiplier (0 = dielectric, 1 = metal). Masked by gloss texture when bound." },
     { "material.metalness_from_normal_alpha", "Normal Alpha Metal",
       "Read per-texel metalness from the alpha channel of the normal map." },
     { "material.gloss_blocks", "Colors & Masks",
