@@ -21,11 +21,22 @@
 #include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <unordered_set>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <stb_image.h>
 
@@ -1343,6 +1354,224 @@ void AddSortedArchivesInDir(const std::string &directory, Pred &&matches, AddFn 
     }
 }
 
+void StripTrailingSeparators(std::string &path)
+{
+    while (!path.empty() && (path.back() == '/' || path.back() == '\\'))
+    {
+        path.pop_back();
+    }
+}
+
+bool ReadQuotedVdfValueAfterKey(const std::string &line, const char *quotedKey,
+                                std::string &outValue)
+{
+    const size_t keyPos = line.find(quotedKey);
+    if (keyPos == std::string::npos)
+    {
+        return false;
+    }
+
+    const size_t openQuote = line.find('"', keyPos + std::strlen(quotedKey));
+    if (openQuote == std::string::npos)
+    {
+        return false;
+    }
+
+    std::string parsed;
+    for (size_t i = openQuote + 1; i < line.size(); i++)
+    {
+        if (line[i] == '"')
+        {
+            StripTrailingSeparators(parsed);
+            outValue = std::move(parsed);
+            return !outValue.empty();
+        }
+        if (line[i] == '\\' && i + 1 < line.size() && line[i + 1] == '\\')
+        {
+            i++;
+        }
+        parsed.push_back(line[i]);
+    }
+    return false;
+}
+
+std::string NormalizeExistingDirectory(const std::filesystem::path &dir)
+{
+    std::error_code ec;
+    if (dir.empty() || !std::filesystem::is_directory(dir, ec))
+    {
+        return {};
+    }
+    const std::filesystem::path absPath = std::filesystem::absolute(dir, ec);
+    return (ec ? dir : absPath).lexically_normal().string();
+}
+
+std::string ReadSteamManifestInstallDir(const std::filesystem::path &manifestPath)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(manifestPath, ec))
+    {
+        return {};
+    }
+
+    std::ifstream stream(manifestPath);
+    if (!stream)
+    {
+        return {};
+    }
+
+    std::string line;
+    std::string installDir;
+    while (std::getline(stream, line))
+    {
+        if (ReadQuotedVdfValueAfterKey(line, "\"installdir\"", installDir))
+        {
+            return installDir;
+        }
+    }
+    return {};
+}
+
+std::string TrySteamLibraryForApp(const std::filesystem::path &library, uint32_t appId,
+                                  const char *fallbackInstallDir)
+{
+    if (library.empty())
+    {
+        return {};
+    }
+
+    const std::filesystem::path manifestPath =
+        library / "steamapps" / ("appmanifest_" + std::to_string(appId) + ".acf");
+    std::string installDir = ReadSteamManifestInstallDir(manifestPath);
+    if (installDir.empty() && fallbackInstallDir != nullptr && fallbackInstallDir[0] != '\0')
+    {
+        installDir = fallbackInstallDir;
+    }
+    if (installDir.empty())
+    {
+        return {};
+    }
+
+    return NormalizeExistingDirectory(library / "steamapps" / "common" / installDir);
+}
+
+std::string ScanSteamLibraryFolders(const std::filesystem::path &steamRoot, uint32_t appId,
+                                    const char *fallbackInstallDir)
+{
+    std::error_code ec;
+    std::filesystem::path vdfPath = steamRoot / "config" / "libraryfolders.vdf";
+    if (!std::filesystem::is_regular_file(vdfPath, ec))
+    {
+        vdfPath = steamRoot / "steamapps" / "libraryfolders.vdf";
+        if (!std::filesystem::is_regular_file(vdfPath, ec))
+        {
+            return {};
+        }
+    }
+
+    std::ifstream stream(vdfPath);
+    if (!stream)
+    {
+        return {};
+    }
+
+    std::string line;
+    std::string libraryStr;
+    while (std::getline(stream, line))
+    {
+        if (!ReadQuotedVdfValueAfterKey(line, "\"path\"", libraryStr))
+        {
+            continue;
+        }
+        std::string found = TrySteamLibraryForApp(libraryStr, appId, fallbackInstallDir);
+        if (!found.empty())
+        {
+            return found;
+        }
+    }
+    return {};
+}
+
+#ifdef _WIN32
+bool ReadWindowsRegString(HKEY root, const wchar_t *subkey, const wchar_t *value,
+                          std::string &outPath)
+{
+    wchar_t buf[1024] = {};
+    DWORD len = sizeof(buf);
+    if (RegGetValueW(root, subkey, value, RRF_RT_REG_SZ, nullptr, buf, &len) != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, buf, -1, nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 1)
+    {
+        return false;
+    }
+    std::string converted(size_t(utf8Len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, buf, -1, converted.data(), utf8Len, nullptr, nullptr);
+    if (!converted.empty() && converted.back() == '\0')
+    {
+        converted.pop_back();
+    }
+    StripTrailingSeparators(converted);
+    if (converted.empty())
+    {
+        return false;
+    }
+    outPath = std::move(converted);
+    return true;
+}
+#endif
+
+std::vector<std::string> CollectPlatformSteamRoots()
+{
+    std::vector<std::string> roots;
+#ifdef _WIN32
+    std::string regPath;
+    if (ReadWindowsRegString(HKEY_CURRENT_USER, L"Software\\Valve\\Steam", L"SteamPath", regPath))
+    {
+        roots.push_back(regPath);
+    }
+    if (ReadWindowsRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Valve\\Steam",
+                             L"InstallPath", regPath))
+    {
+        roots.push_back(regPath);
+    }
+    if (ReadWindowsRegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", L"InstallPath",
+                             regPath))
+    {
+        roots.push_back(regPath);
+    }
+    roots.emplace_back("C:/Program Files (x86)/Steam");
+    roots.emplace_back("C:/Program Files/Steam");
+#else
+    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg != nullptr && xdg[0] != '\0')
+    {
+        roots.push_back((std::filesystem::path(xdg) / "Steam").string());
+    }
+    if (const char *home = std::getenv("HOME"); home != nullptr && home[0] != '\0')
+    {
+        const std::filesystem::path homePath(home);
+        static constexpr const char *kRelRoots[] = {
+            ".local/share/Steam",
+            ".steam/steam",
+            ".steam/root",
+            ".steam/debian-installation",
+            ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+            "snap/steam/common/.local/share/Steam",
+#ifdef __APPLE__
+            "Library/Application Support/Steam",
+#endif
+        };
+        for (const char *rel : kRelRoots)
+        {
+            roots.push_back((homePath / rel).string());
+        }
+    }
+#endif
+    return roots;
+}
+
 } // namespace
 
 void MountEditorGameDirectory(EditorAssetSource &assets, const std::string &dir)
@@ -1388,4 +1617,77 @@ bool DecodeEditorImageRgba(const std::vector<uint8_t> &bytes, uint32_t &outWidth
     outRgba.assign(pixels, pixels + size_t(width) * size_t(height) * 4);
     stbi_image_free(pixels);
     return true;
+}
+
+std::string FindSteamAppInRoots(const std::vector<std::string> &steamRoots, uint32_t appId,
+                                const char *fallbackInstallDir)
+{
+    std::error_code ec;
+    for (const std::string &rootStr : steamRoots)
+    {
+        if (rootStr.empty())
+        {
+            continue;
+        }
+        const std::filesystem::path rootPath(rootStr);
+        if (!std::filesystem::is_directory(rootPath, ec))
+        {
+            continue;
+        }
+        std::string found = TrySteamLibraryForApp(rootPath, appId, fallbackInstallDir);
+        if (!found.empty())
+        {
+            return found;
+        }
+        found = ScanSteamLibraryFolders(rootPath, appId, fallbackInstallDir);
+        if (!found.empty())
+        {
+            return found;
+        }
+    }
+    return {};
+}
+
+std::string FindSteamAppDirectory(uint32_t appId, const char *fallbackInstallDir)
+{
+    return FindSteamAppInRoots(CollectPlatformSteamRoots(), appId, fallbackInstallDir);
+}
+
+std::string SelectQuakeGameDirectoryFromRoot(const std::string &quakeRoot)
+{
+    std::string normalizedRoot = NormalizeExistingDirectory(quakeRoot);
+    if (normalizedRoot.empty())
+    {
+        return {};
+    }
+
+    std::error_code ec;
+    const std::filesystem::path rerelease = std::filesystem::path(normalizedRoot) / "rerelease";
+    if (std::filesystem::is_directory(rerelease, ec) &&
+        (std::filesystem::is_regular_file(rerelease / "QuakeEX.kpf", ec) ||
+         std::filesystem::is_directory(rerelease / "id1", ec)))
+    {
+        return NormalizeExistingDirectory(rerelease);
+    }
+
+    return normalizedRoot;
+}
+
+std::string FindEditorDefaultGameDirectory()
+{
+    if (const EditorFormatAdapter *adapter = GetEditorFormatAdapter(); adapter != nullptr)
+    {
+        if (adapter->findDefaultGameDir != nullptr)
+        {
+            return NormalizeExistingDirectory(adapter->findDefaultGameDir());
+        }
+        return {};
+    }
+
+    return SelectQuakeGameDirectoryFromRoot(FindSteamAppDirectory(2310u, "Quake"));
+}
+
+std::string FormatEditorBrowserEntryLabel(const std::string &name, bool isDir)
+{
+    return isDir ? (name + "/") : name;
 }

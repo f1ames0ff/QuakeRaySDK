@@ -11994,6 +11994,157 @@ bool TestMapLightGroupEditAllProperties()
            CheckMultiLightHeatHazeBatch(lights[0], lights[2]);
 }
 
+struct SteamDiscoveryTestDir
+{
+    std::filesystem::path root;
+    explicit SteamDiscoveryTestDir(const char *name)
+        : root(std::filesystem::temp_directory_path() / name)
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        std::filesystem::create_directories(root, ec);
+    }
+    ~SteamDiscoveryTestDir()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+};
+
+std::string g_mockAdapterDefaultGameDir;
+
+std::string MockFindAdapterDefaultGameDir()
+{
+    return g_mockAdapterDefaultGameDir;
+}
+
+bool CheckBrowserEntryLabelFormatting()
+{
+    return Check(FormatEditorBrowserEntryLabel("ad", true) == "ad/", "dir label trailing slash") &&
+           Check(FormatEditorBrowserEntryLabel("e1m1.bsp", false) == "e1m1.bsp",
+                 "file label unchanged");
+}
+
+bool CheckSteamRootAndVdfLookup()
+{
+    SteamDiscoveryTestDir tmp("qray_steam_discovery_test");
+    std::error_code ec;
+
+    const std::filesystem::path directRoot = tmp.root / "steam_direct";
+    const std::filesystem::path customInstall =
+        directRoot / "steamapps" / "common" / "QuakeCustom";
+    std::filesystem::create_directories(customInstall, ec);
+    {
+        std::ofstream acf(directRoot / "steamapps" / "appmanifest_2310.acf");
+        acf << "\"AppState\"\n{\n\t\"installdir\"\t\t\"QuakeCustom\"\n}\n";
+    }
+
+    const std::string foundDirect =
+        FindSteamAppInRoots({ directRoot.string() }, 2310u, "Quake");
+    if (!Check(std::filesystem::weakly_canonical(foundDirect, ec) ==
+                   std::filesystem::weakly_canonical(customInstall, ec),
+               "direct appmanifest installdir lookup"))
+    {
+        return false;
+    }
+
+    const std::filesystem::path mainSteam = tmp.root / "steam_main";
+    const std::filesystem::path extraLib = tmp.root / "steam_extra";
+    const std::filesystem::path extraQuake = extraLib / "steamapps" / "common" / "Quake";
+    std::filesystem::create_directories(mainSteam / "config", ec);
+    std::filesystem::create_directories(extraQuake, ec);
+    {
+        std::string vdfLib = extraLib.string();
+        std::string escaped;
+        for (char c : vdfLib)
+        {
+            if (c == '\\')
+            {
+                escaped.push_back('\\');
+            }
+            escaped.push_back(c);
+        }
+        std::ofstream vdf(mainSteam / "config" / "libraryfolders.vdf");
+        vdf << "\"libraryfolders\"\n{\n\t\"1\"\n\t{\n\t\t\"path\"\t\t\"" << escaped
+            << "\"\n\t}\n}\n";
+    }
+
+    const std::string foundVdf = FindSteamAppInRoots({ mainSteam.string() }, 2310u, "Quake");
+    if (!Check(std::filesystem::weakly_canonical(foundVdf, ec) ==
+                   std::filesystem::weakly_canonical(extraQuake, ec),
+               "secondary libraryfolders.vdf lookup"))
+    {
+        return false;
+    }
+
+    const std::string missing =
+        FindSteamAppInRoots({ (tmp.root / "does_not_exist").string() }, 2310u, "Quake");
+    return Check(missing.empty(), "missing steam root returns empty");
+}
+
+bool CheckQuakeFlavorSelectionAndAdapterHook()
+{
+    SteamDiscoveryTestDir tmp("qray_steam_flavor_test");
+    std::error_code ec;
+
+    const std::filesystem::path classicOnly = tmp.root / "quake_classic";
+    std::filesystem::create_directories(classicOnly / "id1", ec);
+    if (!Check(std::filesystem::weakly_canonical(
+                   SelectQuakeGameDirectoryFromRoot(classicOnly.string()), ec) ==
+                   std::filesystem::weakly_canonical(classicOnly, ec),
+               "classic root selected when rerelease absent"))
+    {
+        return false;
+    }
+
+    const std::filesystem::path remasteredRoot = tmp.root / "quake_remastered";
+    const std::filesystem::path rereleaseDir = remasteredRoot / "rerelease";
+    std::filesystem::create_directories(rereleaseDir / "id1", ec);
+    {
+        std::ofstream kpf(rereleaseDir / "QuakeEX.kpf");
+        kpf << "KPF";
+    }
+    if (!Check(std::filesystem::weakly_canonical(
+                   SelectQuakeGameDirectoryFromRoot(remasteredRoot.string()), ec) ==
+                   std::filesystem::weakly_canonical(rereleaseDir, ec),
+               "rerelease preferred when QuakeEX.kpf or id1 exists"))
+    {
+        return false;
+    }
+
+    {
+        EditorFormatAdapter noHookAdapter;
+        ScopedFormatAdapterGuard guard(noHookAdapter);
+        if (!Check(FindEditorDefaultGameDirectory().empty(),
+                   "external adapter without findDefaultGameDir skips Q1 Steam fallback"))
+        {
+            return false;
+        }
+    }
+
+    {
+        g_mockAdapterDefaultGameDir = rereleaseDir.string();
+        EditorFormatAdapter customHookAdapter;
+        customHookAdapter.findDefaultGameDir = MockFindAdapterDefaultGameDir;
+        ScopedFormatAdapterGuard guard(customHookAdapter);
+        const std::string resolved = FindEditorDefaultGameDirectory();
+        if (!Check(std::filesystem::weakly_canonical(resolved, ec) ==
+                       std::filesystem::weakly_canonical(rereleaseDir, ec),
+                   "external adapter findDefaultGameDir honored"))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool TestSteamDiscoveryAndBrowserLabels()
+{
+    return CheckBrowserEntryLabelFormatting() && CheckSteamRootAndVdfLookup() &&
+           CheckQuakeFlavorSelectionAndAdapterHook();
+}
+
 } // namespace
 
 int main()
@@ -12076,6 +12227,7 @@ int main()
         TestCompoundDtalDirectionalMerge,
         TestCastAreaLightDisablesNestedDtalSettings,
         TestMapLightGroupEditAllProperties,
+        TestSteamDiscoveryAndBrowserLabels,
     };
 
     for (TestFn test : kTests)

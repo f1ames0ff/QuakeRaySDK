@@ -346,21 +346,35 @@ RsGpuParticleFragOutput main(
         return o;
     }
 
+    float3 particleAlbedo = baseRgb;
+    if (!selfLit && !isAdditive && globalUniform.fixedAlbedo.x != 0.0)
+    {
+        const bool sdrActive = globalUniform.sdrLightingParams.x > 0.0;
+        particleAlbedo = sdrActive
+            ? (float3)min(globalUniform.fixedAlbedo.x * 0.14, 0.28)
+            : (float3)globalUniform.fixedAlbedo.x;
+    }
+
     float3 lightFactor = (float3)1.0;
     if (!selfLit)
     {
+        const bool  isResting     = inLiquidInfo.x > 0.5;
+        const float anchorCamDist = inLiquidInfo.z;
         const float3 shNormal =
-            (mode == GPU_PARTICLE_MODE_DEBRIS_3D || mode == GPU_PARTICLE_MODE_NAIL_3D)
+            (mode == GPU_PARTICLE_MODE_DEBRIS_3D || mode == GPU_PARTICLE_MODE_NAIL_3D ||
+             (mode == GPU_PARTICLE_MODE_RETRO_SQUARE && isResting))
                 ? safeNormalize(inNormal)
                 : (float3)0.0;
         const float ambientScale =
-            (mode == GPU_PARTICLE_MODE_NAIL_3D && textureIndex != MATERIAL_NO_TEXTURE)
-                ? 0.85
-                : 0.25;
+            (mode == GPU_PARTICLE_MODE_NAIL_3D && textureIndex != MATERIAL_NO_TEXTURE) ? 0.85 :
+            (mode == GPU_PARTICLE_MODE_DEBRIS_3D ? 0.85 : 0.75);
         const float3 fallbackAmbient = evalParticleFallbackAmbient(inWorldPos, shNormal, fragCoord.xy, ambientScale);
+        const float3 sdrFloor = (globalUniform.sdrLightingParams.x > 0.0)
+            ? (float3)max(globalUniform.sdrLightingParams.w, 0.0)
+            : (float3)0.0;
 
-        const float3 baseLight = inLit + fallbackAmbient;
-        lightFactor = max(baseLight, (float3)0.015);
+        const float3 baseLight = max(inLit + fallbackAmbient + sdrFloor, (float3)0.0);
+        lightFactor = baseLight;
 
         if (globalUniform.transparencyFroxelParams.x != 0u)
         {
@@ -370,14 +384,15 @@ RsGpuParticleFragOutput main(
             {
                 if (globalUniform.transparencyFroxelParams.x == 2u)
                 {
-                    lightFactor = max(baseLight + float3(0.0, 10.0, 0.0), (float3)0.015);
+                    lightFactor = max(baseLight + float3(0.0, 10.0, 0.0), (float3)0.0);
                 }
                 else
                 {
                     const float froxelBlend = saturate(globalUniform.transparencyFroxelBlendParams.x) * froxelFade;
-                    const float froxelGain = (mode == GPU_PARTICLE_MODE_DEBRIS_3D) ? 0.45 : (mode == GPU_PARTICLE_MODE_NAIL_3D ? 0.65 : 0.35);
-                    const float3 froxelLit = (froxelIrr / M_PI) * froxelGain;
-                    lightFactor = max(lerp(baseLight, froxelLit, froxelBlend), (float3)0.015);
+                    const float froxelGain =
+                        (mode == GPU_PARTICLE_MODE_DEBRIS_3D || mode == GPU_PARTICLE_MODE_NAIL_3D) ? 0.85 : 0.75;
+                    const float3 froxelLit = max((froxelIrr / M_PI) * froxelGain + sdrFloor, (float3)0.0);
+                    lightFactor = max(lerp(baseLight, froxelLit, froxelBlend), (float3)0.0);
                 }
             }
         }
@@ -387,14 +402,17 @@ RsGpuParticleFragOutput main(
             float surfW = 0.0;
             float3 surfDirect = (float3)0.0;
             float3 surfIndirect = fallbackAmbient;
-            const float partDist = length(inWorldPos - globalUniform.cameraPosition.xyz);
+            const float refDist = isResting ? anchorCamDist : length(inWorldPos - globalUniform.cameraPosition.xyz);
             sampleParticleSurfaceIrradiance(
-                int2(fragCoord.xy), fallbackAmbient, partDist, 0.06, 0.16,
+                int2(fragCoord.xy), fallbackAmbient, refDist,
+                isResting ? 0.18 : 0.06,
+                isResting ? 0.45 : 0.16,
                 surfW, surfDirect, surfIndirect);
             if (surfW > 0.0)
             {
-                const float surfGain = (mode == GPU_PARTICLE_MODE_DEBRIS_3D) ? 0.55 : 0.45;
-                const float3 surfLight = max((surfDirect + surfIndirect) * surfGain, (float3)0.015);
+                const float surfGain =
+                    (mode == GPU_PARTICLE_MODE_DEBRIS_3D || mode == GPU_PARTICLE_MODE_NAIL_3D) ? 1.0 : 0.95;
+                const float3 surfLight = max((surfDirect + surfIndirect) * surfGain + sdrFloor, (float3)0.0);
                 lightFactor = lerp(lightFactor, surfLight, surfW);
             }
         }
@@ -415,7 +433,7 @@ RsGpuParticleFragOutput main(
     {
         const float3 litRgb = selfLit
             ? baseRgb * (0.85 * sceneExposure + surfaceEmisGain)
-            : (baseRgb * lightFactor + baseRgb * surfaceEmisGain);
+            : (particleAlbedo * lightFactor + baseRgb * surfaceEmisGain);
         o.outColor = float4(min(litRgb, (float3)32000.0), alpha);
     }
     return o;

@@ -572,6 +572,8 @@ struct EditorFormatAdapter
                                    const std::string &sourceName, const EditorScene &scene,
                                    std::vector<EditorLight> &outLights, std::string &error,
                                    const EditorSceneLoadOptions &options) = nullptr;
+
+    std::string (*findDefaultGameDir)() = nullptr;
 };
 
 void RegisterEditorFormatAdapter(const EditorFormatAdapter &adapter);

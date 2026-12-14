@@ -3939,7 +3939,7 @@ void DrawFsLevelQuickButtons(std::string &dir, char *buf, size_t bufSize,
 void DrawFsLevelEntryRow(const BrowserDirEntry &entry, std::string &dir, char *buf, size_t bufSize,
                          std::string &selectedFile, std::string &chosenPath)
 {
-    const std::string label = entry.isDir ? ("[DIR] " + entry.name) : entry.name;
+    const std::string label = FormatEditorBrowserEntryLabel(entry.name, entry.isDir);
     const bool selected = !entry.isDir && selectedFile == entry.fullPath;
     const bool clicked = ImGui::Selectable(label.c_str(), selected,
                                            ImGuiSelectableFlags_AllowDoubleClick);
@@ -4099,7 +4099,7 @@ void EditorApp::DrawModDirectoryList()
         for (const BrowserDirEntry &entry : ListBrowserDirectory(m_modBrowserDir, false))
         {
             const bool selected = (m_selectedModSubdir == entry.fullPath);
-            const std::string label = "[DIR] " + entry.name;
+            const std::string label = FormatEditorBrowserEntryLabel(entry.name, true);
             if (ImGui::Selectable(label.c_str(), selected, ImGuiSelectableFlags_AllowDoubleClick))
             {
                 m_selectedModSubdir = entry.fullPath;

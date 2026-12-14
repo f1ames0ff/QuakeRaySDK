@@ -189,12 +189,12 @@ void main(uint3 dispatchThreadId : SV_DispatchThreadID)
             cmd.originAndJitter.xyz, cmd.dirAndCone.xyz, cmd.originAndJitter.w, rng);
         if (sampledAlbedo.x >= 0.0)
         {
-            const float3 lifted = clamp(max(sampledAlbedo, (float3)0.015) * 1.9, (float3)0.035, (float3)1.25);
-            const float tone = lerp(0.86, 1.16, gpuRand01(rng));
+            const float3 baseAlbedo = clamp(sampledAlbedo, (float3)0.005, (float3)0.95);
+            const float tone = lerp(0.85, 1.10, gpuRand01(rng));
             const float startLum = max(getLuminance(cmd.colorStart.rgb), 1e-3);
             const float endRatio = clamp(getLuminance(cmd.colorEnd.rgb) / startLum, 0.15, 1.2);
-            colStart = float4(lifted * tone, cmd.colorStart.a);
-            colEnd   = float4(lifted * (tone * endRatio), cmd.colorEnd.a);
+            colStart = float4(baseAlbedo * tone, cmd.colorStart.a);
+            colEnd   = float4(baseAlbedo * (tone * endRatio), cmd.colorEnd.a);
         }
     }
 

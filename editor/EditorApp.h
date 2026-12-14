@@ -827,6 +827,7 @@ private:
     bool m_modUseOwnYaml = true;
     bool m_multiplayerMode = false;
     std::vector<std::string> m_discoveredMods;
+    std::string m_defaultGameDir;
 
     bool m_choosingMode = true;
     EditorMode m_editorMode = EditorMode::Material;

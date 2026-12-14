@@ -1270,6 +1270,189 @@ void VerifySurfaceShadowCase(nvrhi::IDevice *dev,
     shadowPass.ReleaseTargets();
 }
 
+void UploadDarkRoomChipBuffers(nvrhi::IDevice *dev, const SurfaceShadowTestResources &res)
+{
+    std::vector<uint32_t> giData(64u * 64u, 0u);
+    std::vector<uint16_t> ssdoData(64u * 64u * 4u, 0u);
+    const uint32_t litGi = PackE5B9G9R9(1.2f, 1.2f, 1.2f);
+    const uint32_t darkGi = PackE5B9G9R9(0.0005f, 0.0005f, 0.0005f);
+    for (uint32_t y = 0u; y < 64u; y++)
+    {
+        for (uint32_t x = 0u; x < 64u; x++)
+        {
+            const bool litHalf = (x < 32u);
+            giData[y * 64u + x] = litHalf ? litGi : darkGi;
+            const size_t base = (size_t(y) * 64u + x) * 4u;
+            ssdoData[base + 1u] = FloatToHalf(1.0f);
+            ssdoData[base + 3u] = FloatToHalf(litHalf ? 1.0f : 0.5f);
+        }
+    }
+    auto cmd = dev->createCommandList();
+    cmd->open();
+    cmd->writeTexture(res.giDiffTex, 0u, 0u, giData.data(), 64u * sizeof(uint32_t));
+    cmd->writeTexture(res.ssdoTex, 0u, 0u, ssdoData.data(), 64u * 4u * sizeof(uint16_t));
+    cmd->close();
+    dev->executeCommandList(cmd);
+    dev->waitForIdle();
+}
+
+void ReadbackAndVerifyDarkRoomChips(nvrhi::IDevice *dev, const SmokeSceneResources &r)
+{
+    nvrhi::TextureDesc colStageDesc = r.color0->getDesc();
+    colStageDesc.isRenderTarget = false;
+    colStageDesc.keepInitialState = false;
+    auto colStage = dev->createStagingTexture(colStageDesc, nvrhi::CpuAccessMode::Read);
+    auto copyCmd = dev->createCommandList();
+    copyCmd->open();
+    copyCmd->copyTexture(colStage, nvrhi::TextureSlice(), r.color0, nvrhi::TextureSlice());
+    copyCmd->close();
+    dev->executeCommandList(copyCmd);
+    dev->waitForIdle();
+
+    size_t pitch = 0;
+    const auto *px = static_cast<const uint8_t *>(
+        dev->mapStagingTexture(colStage, nvrhi::TextureSlice(), nvrhi::CpuAccessMode::Read, &pitch));
+    Require(px != nullptr, "map dark room chip color0");
+    double litSum = 0.0, darkSum = 0.0;
+    uint32_t litCnt = 0u, darkCnt = 0u;
+    for (uint32_t y = 0u; y < 64u; y++)
+    {
+        const auto *row = reinterpret_cast<const uint16_t *>(px + y * pitch);
+        for (uint32_t x = 0u; x < 64u; x++)
+        {
+            const float rC = HalfToFloat(row[x * 4u + 0u]);
+            const float gC = HalfToFloat(row[x * 4u + 1u]);
+            const float bC = HalfToFloat(row[x * 4u + 2u]);
+            const float aC = HalfToFloat(row[x * 4u + 3u]);
+            Require(std::isfinite(rC) && std::isfinite(gC) && std::isfinite(bC) && std::isfinite(aC) &&
+                        rC >= 0.0f && gC >= 0.0f && bC >= 0.0f,
+                    "dark room chip pixel must be finite non-negative");
+            if (aC <= 0.5f)
+            {
+                continue;
+            }
+            const float lum = rC * 0.2126f + gC * 0.7152f + bC * 0.0722f;
+            if (x < 30u)
+            {
+                litSum += double(lum);
+                litCnt++;
+            }
+            else if (x > 33u)
+            {
+                darkSum += double(lum);
+                darkCnt++;
+            }
+        }
+    }
+    dev->unmapStagingTexture(colStage);
+    Require(litCnt > 0u && darkCnt > 0u, "both lit and pitch-dark halves must draw resting RETRO_SQUARE chips");
+    const double litMean = litSum / double(litCnt);
+    const double darkMean = darkSum / double(darkCnt);
+    std::cout << "qray_gpu_particles_smoke [dark_room_chips]: litCnt=" << litCnt
+              << " litMean=" << litMean << " darkCnt=" << darkCnt
+              << " darkMean=" << darkMean << '\n';
+    Require(darkMean < 0.0015, "pitch-dark resting RETRO_SQUARE chips must not glow with a 0.015 floor");
+    Require(litMean > 0.15, "bright-floor resting RETRO_SQUARE chips must keep normal brightness");
+}
+
+void VerifyDarkRoomRestingChipParity(nvrhi::IDevice *dev,
+                                     qray::rhi::RhiFrameContext &frameCtx,
+                                     qray::rhi::RhiTextureTable &texTable,
+                                     const qray::RhiGpuParticlePass::CreateInfo &ci,
+                                     const SmokeSceneResources &r)
+{
+    qray::RhiGpuParticlePass pass;
+    Require(pass.Create(ci), "Create dark room chip pass");
+    pass.SetBorrowedLayouts(r.lightLayout, r.rayStatsLayout);
+
+    SurfaceShadowTestResources res;
+    CreateSurfaceShadowTestResources(dev, res);
+    UploadDarkRoomChipBuffers(dev, res);
+
+    const uint32_t restFlags = QR_GPU_PARTICLE_FLAG_COLLIDE_WORLD_BIT |
+                               QR_GPU_PARTICLE_FLAG_REST_ON_FLOOR_BIT |
+                               QR_GPU_PARTICLE_FLAG_CLASSIC_DISTANCE_SCALE_BIT;
+    std::array<qray::RhiGpuParticlePass::SpawnSubmission, 2> chipSpawns = {
+        MakeModeBurst(QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, -1.2f, 0.30f, -2.5f, restFlags),
+        MakeModeBurst(QR_GPU_PARTICLE_RENDER_RETRO_SQUARE,  1.2f, 0.30f, -2.5f, restFlags),
+    };
+    for (auto &sub : chipSpawns)
+    {
+        sub.burst.count = 16u;
+        sub.burst.sizeStartMin = 0.35f;
+        sub.burst.sizeStartMax = 0.35f;
+        sub.burst.emission = 0.0f;
+        sub.burst.stain.kind = QR_SURFACE_STAIN_NONE;
+        sub.burst.colorStart = { { 0.50f, 0.50f, 0.50f, 1.0f } };
+        sub.burst.colorEnd = { { 0.50f, 0.50f, 0.50f, 1.0f } };
+    }
+
+    qray::rhi::RhiAccelStructs::VertexDataBuffers vb = {};
+    vb.staticVertices = r.staticVerts;
+    vb.dynamicVertices = r.dynamicDummy;
+    vb.staticIndices = r.staticIndices;
+    vb.dynamicIndices = r.indexDummy;
+    vb.geometryInstances = r.geomInstances;
+    vb.geometryInstancesMatchPrev = r.matchPrev;
+    vb.previousDynamicVertices = r.dynamicDummy;
+    vb.previousDynamicIndices = r.indexDummy;
+
+    for (int step = 0; step < 18; step++)
+    {
+        const uint32_t fi = uint32_t(step % qray::MAX_FRAMES_IN_FLIGHT);
+        frameCtx.BeginSlot(fi);
+        nvrhi::ICommandList *cmd = frameCtx.GetCommandList(fi);
+        texTable.TrackPendingTextures(cmd);
+        if (step == 0)
+        {
+            cmd->clearTextureFloat(r.color0, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearTextureFloat(r.color1, nvrhi::AllSubresources, nvrhi::Color(0.0f));
+            cmd->clearDepthStencilTexture(r.depthTex, nvrhi::AllSubresources, true, 1.0f, false, 0u);
+        }
+        qray::RhiGpuParticlePass::SimInputs si = {};
+        si.frameIndex = fi;
+        si.pUniformBuffer = res.shadowUniform;
+        si.pTopLevel = r.tlas;
+        si.vertexData = vb;
+        si.pSpawns = step == 0 ? chipSpawns.data() : nullptr;
+        si.spawnCount = step == 0 ? 2u : 0u;
+        si.dt = 0.03f;
+        si.time = float(step) * 0.03f;
+        si.worldUp[1] = 1.0f;
+        si.enableCollision = true;
+        Require(pass.Simulate(cmd, si), "dark room chip Simulate");
+
+        if (step == 17)
+        {
+            qray::RhiGpuParticlePass::RenderInputs ri = {};
+            ri.frameIndex = fi;
+            ri.pFramebuffer = r.framebuffer;
+            ri.pDepthTexture = r.depthTex;
+            ri.pDepthWorldTexture = res.depthWorldTex;
+            ri.pPreFinalTexture = res.preFinalTex;
+            ri.pPingLfShTexture = r.pingSh;
+            ri.pPingLfCocgTexture = r.pingCocg;
+            ri.pPongHfTexture = res.pongHfTex;
+            ri.pGiDiffuseTexture = res.giDiffTex;
+            ri.pSsdoTexture = res.ssdoTex;
+            ri.pUniformBuffer = res.shadowUniform;
+            ri.pTopLevel = r.tlas;
+            ri.pLightSet = r.lightSet;
+            ri.pRayStatsSet = r.rayStatsSet;
+            ri.pViewProj = res.viewProj;
+            ri.width = 64u;
+            ri.height = 64u;
+            ri.color0Format = nvrhi::Format::RGBA16_FLOAT;
+            ri.color1Format = nvrhi::Format::RGBA16_FLOAT;
+            Require(pass.Render(cmd, ri), "dark room chip Render");
+        }
+        frameCtx.EndSlot(fi);
+    }
+    dev->waitForIdle();
+    ReadbackAndVerifyDarkRoomChips(dev, r);
+    pass.ReleaseTargets();
+}
+
 void UploadRetroLiquidPreFinal(nvrhi::IDevice *dev, const SurfaceShadowTestResources &res)
 {
     std::vector<uint16_t> preFinalData(64u * 64u * 4u, 0u);
@@ -2660,6 +2843,7 @@ int main(int argc, char **argv)
         VerifyFroxelDebrisLighting(dev, frameCtx, texTable, ci, r);
         VerifySurfaceShadowCase(dev, frameCtx, texTable, ci, r, QR_GPU_PARTICLE_RENDER_LIQUID, "liquid_blood");
         VerifySurfaceShadowCase(dev, frameCtx, texTable, ci, r, QR_GPU_PARTICLE_RENDER_RETRO_SQUARE, "retro_blood");
+        VerifyDarkRoomRestingChipParity(dev, frameCtx, texTable, ci, r);
         VerifyRetroLiquidBloodMaterial(dev, frameCtx, texTable, ci, r);
         VerifyImpactStainKillAndClear(dev, frameCtx, texTable, ci, r);
 

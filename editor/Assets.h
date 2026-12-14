@@ -113,3 +113,26 @@ bool DecodeEditorImageRgba(const std::vector<uint8_t> &bytes, uint32_t &outWidth
 
 // Returns the directory part of a path, without the trailing separator.
 std::string EditorDirectoryOf(const std::string &path);
+
+// Searches the given Steam root directories (and their libraryfolders.vdf libraries)
+// for an installed Steam app, returning its normalized install directory or empty.
+std::string FindSteamAppInRoots(const std::vector<std::string> &steamRoots, uint32_t appId,
+                                const char *fallbackInstallDir);
+
+// Searches platform-standard Steam roots (Windows registry / Linux & macOS paths)
+// for an installed Steam app.
+std::string FindSteamAppDirectory(uint32_t appId, const char *fallbackInstallDir);
+
+// Given a Quake install root, prefers its `rerelease/` directory when QuakeEX.kpf or
+// `rerelease/id1/` exists; otherwise returns the root itself.
+std::string SelectQuakeGameDirectoryFromRoot(const std::string &quakeRoot);
+
+// Resolves the default game directory for standalone editor browsers:
+// - If an external EditorFormatAdapter is registered, uses adapter->findDefaultGameDir()
+//   when provided (never falling back to Quake 1 Steam dir for non-Quake adapters).
+// - Otherwise (built-in Quake 1 mode), locates Steam Quake (AppID 2310) via
+//   FindSteamAppDirectory + SelectQuakeGameDirectoryFromRoot.
+std::string FindEditorDefaultGameDirectory();
+
+// Formats a directory/file browser entry label ("name/" for directories, "name" for files).
+std::string FormatEditorBrowserEntryLabel(const std::string &name, bool isDir);

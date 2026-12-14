@@ -999,7 +999,7 @@ bool EditDecorationModelPath(EditorModelDecoration &dec, const EditorModelDecora
 
 bool BrowseListEntrySelected(const ModelDirEntry &entry, bool isSelected, bool &outDoubleClicked)
 {
-    const std::string label = entry.isDir ? ("[DIR] " + entry.name) : entry.name;
+    const std::string label = FormatEditorBrowserEntryLabel(entry.name, entry.isDir);
     const bool clicked =
         ImGui::Selectable(label.c_str(), isSelected, ImGuiSelectableFlags_AllowDoubleClick);
     outDoubleClicked = clicked && ImGui::IsMouseDoubleClicked(0);
@@ -1137,11 +1137,23 @@ void EditorApp::OpenDecorationBrowseDialog(bool targetSelectedModel)
     s_browseTargetsSelectedModel = targetSelectedModel;
     if (m_decorBrowseDir.empty())
     {
-        const std::string fallback =
-            !m_gamePath.empty() ? m_gamePath
-                                : std::filesystem::path(m_scenePath).parent_path().string();
+        std::error_code ec;
+        std::string fallback;
+        if (!m_gamePath.empty())
+        {
+            fallback = m_gamePath;
+        }
+        else if (!m_defaultGameDir.empty())
+        {
+            fallback = m_defaultGameDir;
+        }
+        else
+        {
+            const std::filesystem::path current = std::filesystem::current_path(ec);
+            fallback = current.empty() ? std::string(".") : current.string();
+        }
         SetModelBrowseDir(m_decorBrowseDir, m_decorBrowsePathInput,
-                          sizeof(m_decorBrowsePathInput), fallback.empty() ? "." : fallback);
+                          sizeof(m_decorBrowsePathInput), fallback);
     }
     m_decorBrowseSelectedFile.clear();
     m_decorBrowseOpen = true;

@@ -462,7 +462,7 @@ void EditorApp::CloseFile(void *fileHandle, void *)
 
 bool EditorApp::CreateWindowInstance(int showCommand)
 {
-    return m_window.Create("QuakeRay Editor", 1280, 720, m_nativeInstance, showCommand);
+    return m_window.Create("QuakeRay Editor " QR_SDK_VERSION, 1280, 720, m_nativeInstance, showCommand);
 }
 
 bool EditorApp::CreateRenderer()
@@ -977,8 +977,21 @@ void MountDirectoryIfNew(EditorAssetSource &assets, const std::filesystem::path 
     MountEditorGameDirectory(assets, dir.string());
 }
 
+bool IsDefaultEditorScenePath(const std::string &scenePath)
+{
+    if (scenePath.empty())
+    {
+        return true;
+    }
+
+    const std::string filename =
+        LowercaseName(std::filesystem::path(scenePath).filename().string());
+    return filename == "editor_scene.obj";
+}
+
 void InitBrowserDirectory(std::string &dir, char *input, size_t inputSize,
-                          const std::string &scenePath, const std::string &gamePath)
+                          const std::string &scenePath, const std::string &gamePath,
+                          const std::string &defaultGameDir)
 {
     std::error_code ec;
 
@@ -988,7 +1001,7 @@ void InitBrowserDirectory(std::string &dir, char *input, size_t inputSize,
         return;
     }
 
-    if (!scenePath.empty())
+    if (!IsDefaultEditorScenePath(scenePath))
     {
         const std::filesystem::path p = std::filesystem::path(scenePath).parent_path();
 
@@ -1001,6 +1014,11 @@ void InitBrowserDirectory(std::string &dir, char *input, size_t inputSize,
     if (dir.empty() && !gamePath.empty() && std::filesystem::is_directory(gamePath, ec))
     {
         dir = std::filesystem::absolute(gamePath, ec).lexically_normal().string();
+    }
+
+    if (dir.empty() && !defaultGameDir.empty() && std::filesystem::is_directory(defaultGameDir, ec))
+    {
+        dir = std::filesystem::absolute(defaultGameDir, ec).lexically_normal().string();
     }
 
     if (dir.empty())
@@ -2099,6 +2117,13 @@ void EditorApp::RefreshDiscoveredMods()
         CollectModsInRoot(modRoot, m_discoveredMods);
     }
 
+    if (!m_defaultGameDir.empty())
+    {
+        const std::filesystem::path defaultPath(m_defaultGameDir);
+        CollectModsInRoot(defaultPath, m_discoveredMods);
+        CollectModsInRoot(defaultPath.parent_path(), m_discoveredMods);
+    }
+
     if (!m_modBrowserDir.empty())
     {
         const std::filesystem::path browserPath(m_modBrowserDir);
@@ -2442,7 +2467,7 @@ void EditorApp::OpenLevelBrowserDialog()
     m_openLevelDialog = true;
     m_openModDialog = false;
     InitBrowserDirectory(m_fileBrowserDir, m_fileBrowserPathInput, sizeof(m_fileBrowserPathInput),
-                         m_scenePath, m_gamePath);
+                         m_scenePath, m_gamePath, m_defaultGameDir);
     m_openLevelTab = m_mapCatalog.empty() ? 1 : 0;
 
     if (m_looking)
@@ -2459,7 +2484,7 @@ void EditorApp::OpenModBrowserDialog()
     m_openLevelDialog = false;
     m_selectedModSubdir.clear();
     InitBrowserDirectory(m_modBrowserDir, m_modBrowserPathInput, sizeof(m_modBrowserPathInput),
-                         m_scenePath, m_gamePath);
+                         m_scenePath, m_gamePath, m_defaultGameDir);
 
     if (!m_gamePath.empty())
     {
@@ -6989,7 +7014,7 @@ void EditorApp::DrawPanel(float deltaSeconds)
 
     // Tabs keep every group reachable: the panel is a fixed height now that there are
     // more sections than fit on a 720p screen at once.
-    if (ImGui::Begin("QuakeRay Editor", &m_showPanel,
+    if (ImGui::Begin("QuakeRay Editor " QR_SDK_VERSION "###QuakeRay Editor", &m_showPanel,
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                          ImGuiWindowFlags_NoCollapse))
     {
@@ -12203,6 +12228,7 @@ int EditorApp::Run(const std::vector<std::string> &args, int showCommand)
     m_blueNoisePath =
         config.hasBlueNoise ? config.blueNoisePath : ResolveDefaultAssetPath(config.blueNoisePath);
     m_waterNormalPath = ResolveDefaultAssetPath("textures/WaterNormal_n.png");
+    m_defaultGameDir = FindEditorDefaultGameDirectory();
     m_gamePath = config.gamePath;
     m_initialGamePath = config.gamePath;
     m_gameExecutableOverride = config.gameExecutable;
